@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kosten – RISE</title>
+<link rel="stylesheet" href="stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="index.html">Start</a>
+<a href="probleem.html">Probleem en doel</a>
+<a href="werking.html">Hoe het werkt</a>
+<a href="keuzes.html">Keuzes</a>
+<a href="kosten.html" aria-current="page">Kosten</a>
+<a href="metingen.html">Metingen</a>
+<a href="installeren.html">Installeren</a>
+<a href="begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>Kosten</h1>
+<p class="lead">De VM's van een examen zijn de grote kostenpost. De engine zelf kost weinig. Deze pagina laat zien wat een examen en de engine volgens het ontwerp kosten, hoe dat is berekend en waar het geld zit. Alle bedragen zijn berekend met prijzen van 19 december 2026 en niet gemeten.</p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>Voor een examen van 1.000 studenten rekent het ontwerp met ongeveer 738 USD aan VM-uren. Dat is 652 USD voor de VM's van de studenten en 86 USD voor 132 extra VM's. De engine komt daar nog bij.</li>
+<li>De engine zelf (de primary met de graph worker) kost ongeveer 3 tot 10 USD per maand vast en ongeveer 0,3 tot 0,5 USD per examen. De standby komt daar nog bij: ongeveer 0,1 tot 4,7 USD per maand. De variabele kosten zijn minder dan 0,1% van de VM-kosten van een examen. Met de vaste kosten erbij is dat bij één examen per maand ongeveer 0,4 tot 2%, zolang andere apps niets van de gratis hoeveelheid van Functions gebruiken.</li>
+<li>Elk procentpunt extra VM's kost bij 1.000 studenten 6,52 USD. Naarmate meer vergelijkbare eerste pogingen zonder fout zijn gelukt, daalt het aantal extra VM's van 132 naar 20. Dan kosten ze 13,0 USD.</li>
+<li>Elke 10 minuten dat de VM's langer klaarstaan of draaien, kosten 38,33 USD voor 1.000 VM's en 43,39 USD met de 132 extra VM's.</li>
+<li>Dit zijn berekeningen met aannames over de duur en over de prijs van de VM-size. Wat een examen echt kost, is niet gemeten.</li>
+</ul>
+</div>
+
+<h2 id="aannames">De aannames</h2>
+<ul>
+<li>Een examen van 1.000 studenten, met 2 uur examen, 30 minuten voorbereiding vooraf en 20 minuten opruimen achteraf. Elke VM draait dus 170 minuten.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>De VM-size is Standard_D4s_v5 in West Europe. De prijslijst van Azure heeft daarvoor een Linux-prijs van 0,23 USD per uur en een Windows-prijs van 0,414 USD per uur.<sup class="ref"><a href="#b1">[1]</a></sup> Microsoft schrijft dat voor Azure Virtual Desktop-VM's met Windows 11 en Windows 10 het Linux-tarief geldt.<sup class="ref"><a href="#b8">[8]</a></sup></li>
+<li>Het ontwerp rekent met 0,23 USD per uur. Of die prijs voor een instelling geldt, hangt af van de licentie van de instelling. De voorwaarden daarvoor zijn niet onderzocht.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Dit zijn lijstprijzen van Azure. Contractprijzen kunnen afwijken.</li>
+<li>Het bedrag van 737,69 USD telt alleen de VM-uren van de VM's van de studenten en van de extra VM's. Niet doorgerekend zijn de VM-uren van de test-VM's, de schijven en netwerkinterfaces van de VM's en de opslag van het image. Licentiekosten voor Windows en voor de examenapplicaties zijn ook niet meegerekend.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+</ul>
+
+<h2 id="examen">Wat een examen van 1.000 studenten kost</h2>
+<div class="tabel">
+<table>
+<tr><th>Post</th><th>Berekening</th><th>USD</th></tr>
+<tr><td>VM's voor 1.000 studenten</td><td>1.000 × 170 ÷ 60 × 0,23</td><td>651,67</td></tr>
+<tr><td>132 extra VM's bij het eerste examen</td><td>132 × 170 ÷ 60 × 0,23</td><td>86,02</td></tr>
+<tr><td><strong>Totaal zonder meetgegevens</strong></td><td></td><td><strong>737,69</strong></td></tr>
+<tr><td>Extra VM's na 100 foutloze eerste pogingen (66 VM's)</td><td>66 × 170 ÷ 60 × 0,23</td><td>43,0</td></tr>
+<tr><td>Extra VM's na 300 foutloze eerste pogingen (35 VM's)</td><td>35 × 170 ÷ 60 × 0,23</td><td>22,8</td></tr>
+<tr><td>Extra VM's vanaf 638 foutloze eerste pogingen (20 VM's, de ondergrens van 2%)</td><td>20 × 170 ÷ 60 × 0,23</td><td>13,0</td></tr>
+</table>
+</div>
+<p>De aantallen extra VM's komen uit een berekening van het ontwerp en zijn geen meting.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Er komen kosten bij als per examen extra tijd voor een failover is ingesteld (zie “Waar het geld zit”).</p>
+
+<h2 id="engine">Wat de engine zelf kost</h2>
+<h3>Vaste kosten per maand</h3>
+<p>Voor de raming rekenen we met 730 uur per maand. Als de timer elke 15 seconden een ronde start, zijn dat 175.200 rondes per maand.</p>
+<div class="tabel">
+<table>
+<tr><th>Post</th><th>Berekening</th><th>USD per maand</th></tr>
+<tr><td>Twee storage accounts van minder dan 1 GB, met ZRS</td><td>0,0562 USD per GB per maand voor tabellen; de opslag van blobs is niet apart geprijsd, het gaat om centen<sup class="ref"><a href="#b2">[2]</a></sup></td><td>ongeveer 0,1</td></tr>
+<tr><td>Function-app van de engine met 512 MB geheugen</td><td>175.200 rondes × 0,5 GB-seconde = 87.600 GB-seconden. Dat valt binnen de gratis 100.000 GB-seconden per maand, zolang andere apps die niet gebruiken.<sup class="ref"><a href="#b3">[3]</a></sup><sup class="ref"><a href="#b10">[10]</a></sup></td><td>0</td></tr>
+<tr><td>Dezelfde app met 2 GB geheugen</td><td>175.200 × 2 GB-seconden = 350.400 GB-seconden. Min de gratis 100.000, maal 0,000026 USD per GB-seconde.<sup class="ref"><a href="#b3">[3]</a></sup><sup class="ref"><a href="#b10">[10]</a></sup></td><td>6,51</td></tr>
+<tr><td>Uitvoeringen</td><td>175.200 per maand. Dat valt binnen de gratis 250.000 per maand.<sup class="ref"><a href="#b3">[3]</a></sup><sup class="ref"><a href="#b10">[10]</a></sup></td><td>0</td></tr>
+<tr><td>Function-app van de graph worker</td><td>Alleen een queue-trigger, geen uitvoeringen in rust</td><td>0</td></tr>
+<tr><td>Application Insights en Log Analytics</td><td>Volgens het ontwerp minder dan 1 GB per maand. De eerste 5 GB per maand zijn gratis; daarna kost het 2,99 USD per GB.<sup class="ref"><a href="#b4">[4]</a></sup></td><td>0</td></tr>
+<tr><td>Alarmen</td><td>Twee log-alarmen met een frequentie van 5 minuten, elk 1,50 USD per maand voor de eerste time series.<sup class="ref"><a href="#b5">[5]</a></sup> De metric-alarmen vallen binnen de gratis series.<sup class="ref"><a href="#b6">[6]</a></sup></td><td>3,00</td></tr>
+<tr><td><strong>Totaal</strong></td><td></td><td><strong>3,1 (512 MB) tot 9,6 (2 GB)</strong></td></tr>
+</table>
+</div>
+<p>De berekening van het totaal komt uit het ontwerp.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> De gratis hoeveelheid van Azure Functions geldt per subscription, voor alle Function-apps samen, en alleen voor de On Demand-meters op een betaalde subscription.<sup class="ref"><a href="#b10">[10]</a></sup> Is die door andere Flex-apps al opgebruikt, dan zijn de kosten ongeveer 5,5 tot 12,3 USD per maand.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>De gratis 5 GB aan logs geldt per billing account. Is die al verbruikt en blijft de engine onder 1 GB per maand, dan komt er hoogstens 2,99 USD per maand bij. Dat is ongeveer 12,6 USD met een engine van 2 GB (9,6 + 2,99). Is ook de gratis hoeveelheid van Functions op, dan is het ongeveer 15,3 USD (12,3 + 2,99). Het ontwerp noemt ook ongeveer 24,6 USD per maand, maar dat geldt voor 5 GB aan betaalde logs (14,95 USD extra).<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>Een extra regel voor de alarmen: volgens het ontwerp worden de twee log-alarmen uitgesplitst naar oorzaak. Voor elke extra time series die een alarm bewaakt, komt 0,15 USD per maand bij.<sup class="ref"><a href="#b11">[11]</a></sup><sup class="ref"><a href="#b14">[14]</a></sup> Bewaakt het eerste alarm twee oorzaken en het tweede drie, dan zijn dat drie extra time series. Het totaal is dan 3,00 + 3 × 0,15 = 3,45 USD per maand in plaats van 3,00.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>Niet meegerekend is het bewaren van logs langer dan 31 dagen. De eerste 31 dagen zijn in de prijs van het binnenhalen inbegrepen.<sup class="ref"><a href="#b12">[12]</a></sup> De tabellen van Application Insights en de tabellen Usage en AzureActivity bewaren hun gegevens 90 dagen zonder extra kosten.<sup class="ref"><a href="#b12">[12]</a></sup> Voor factureerbare gegevens in andere tabellen met Analytics Logs kost elke GB die langer dan 31 dagen wordt bewaard 0,13 USD per maand.<sup class="ref"><a href="#b12">[12]</a></sup><sup class="ref"><a href="#b13">[13]</a></sup> Het ontwerp bewaart de logs 90 dagen. Wordt bij gelijkmatige aanvoer per maand 1 GB aan factureerbare logs in andere tabellen opgeslagen, dan kost 90 dagen bewaren ongeveer 2 × 0,13 = 0,26 USD per maand.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>Niet meegerekend zijn de bewerkingen op queues en blobs in rustige rondes. Alleen het lezen van de drie queues in elke ronde is ongeveer 525.600 bewerkingen per maand (175.200 rondes × 3). Bij 0,004 USD per 10.000 bewerkingen is dat ongeveer 0,21 USD per maand.<sup class="ref"><a href="#b9">[9]</a></sup></p>
+
+<h3>Variabele kosten per examen</h3>
+<div class="tabel">
+<table>
+<tr><th>Post</th><th>USD bij 1.000 VM-plekken</th><th>USD bij 5.000 VM-plekken</th><th>Berekening</th></tr>
+<tr><td>Functie-uitvoering</td><td>ongeveer 0,26</td><td>ongeveer 0,52</td><td>1.000 VM-plekken: (11.520 − 1.440) GB-seconden × 0,000026. 5.000 VM-plekken: (21.600 − 1.440) GB-seconden × 0,000026.</td></tr>
+<tr><td>Tabelbewerkingen</td><td>0,0015</td><td>0,0072</td><td>41.000 en 200.000 bewerkingen × 0,00036 USD per 10.000</td></tr>
+<tr><td>Queue-bewerkingen</td><td>minder dan 0,01</td><td>minder dan 0,05</td><td>schatting van het ontwerp</td></tr>
+<tr><td>Telemetrie</td><td>0 tot 0,18</td><td>0 tot 0,9</td><td>60 MB en 300 MB × 2,99 USD per GB, boven de gratis 5 GB</td></tr>
+<tr><td><strong>Totaal, afgerond</strong></td><td><strong>0,3 tot 0,5</strong></td><td><strong>0,5 tot 1,5</strong></td><td></td></tr>
+</table>
+</div>
+<p>De berekening gaat uit van ongeveer 3 uur activiteit per examen en van een ronde die gemiddeld 8 seconden duurt, op een instantie van 2 GB. Bij 5.000 VM-plekken draait er nooit meer dan één ronde tegelijk, dus 3 uur aaneengesloten is 21.600 GB-seconden. De 1.440 GB-seconden van de rondes zonder examen zitten al in de vaste kosten en zijn daarom afgetrokken. Het ontwerp noemt voor 5.000 VM-plekken hoogstens 0,56 en in totaal 0,6 tot 1,5 USD. Daar is die aftrek niet toegepast.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> De 8 seconden zijn niet gemeten. In de opslagtest was de mediane duur van de opslagbewerkingen per ronde 3,62 seconden.<sup class="ref"><a href="#b-meting">[meting]</a></sup> Het volume van 60 MB telemetrie is een schatting.</p>
+<p>De bedragen in de tabel gelden voor een engine van 2 GB. Bij 2 GB is de gratis hoeveelheid GB-seconden al verbruikt door de rondes zonder examen. De functie-uitvoering komt er dan volledig bij. Bij een engine van 512 MB blijven na die rondes 100.000 − 87.600 = 12.400 GB-seconden gratis over. Bij dezelfde rondeduur verbruikt de functie-uitvoering van een examen een kwart van de GB-seconden bij 2 GB: (11.520 − 1.440) ÷ 4 = 2.520 GB-seconden. Dat past binnen de gratis hoeveelheid als de standby in een andere subscription staat. Het totaal komt dan bij 1.000 VM-plekken op ongeveer 0,01 USD, als ook de gratis 5 GB aan logs nog beschikbaar is.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>Staat een standby van 512 MB in dezelfde subscription, dan is de gratis hoeveelheid al op: 87.600 + 43.800 = 131.400 GB-seconden. De 2.520 GB-seconden kosten dan 2.520 × 0,000026 = 0,07 USD. Dan is ook het aantal gratis uitvoeringen overschreden: 175.200 + 87.600 = 262.800 tegen 250.000. De 12.800 uitvoeringen erboven kosten 1.280 × 0,000004 = 0,005 USD per maand.<sup class="ref"><a href="#b3">[3]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> De prijs van tabelbewerkingen staat ook op <a href="opslag.html">Opslag</a>.<sup class="ref"><a href="#b2">[2]</a></sup></p>
+<p>De variabele kosten van de engine zijn hoogstens 0,5 ÷ 737,69 = 0,07% van de VM-kosten van een examen. Met de vaste kosten erbij, bij één examen per maand, hangt het percentage af van het geheugen en van de standby.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<div class="tabel">
+<table>
+<tr><th>Engine</th><th>Zonder standby</th><th>Met standby</th></tr>
+<tr><td>512 MB</td><td>(3,1 + 0,01 tot 0,19) ÷ 737,69 = 0,42% tot 0,45%</td><td>(3,1 + 0,1 tot 1,3 + 0,01 tot 0,19) ÷ 737,69 = 0,44% tot 0,62%</td></tr>
+<tr><td>2 GB</td><td>(9,6 + 0,3 tot 0,5) ÷ 737,69 = 1,34% tot 1,37%</td><td>(9,6 + 2,1 tot 4,7 + 0,3 tot 0,5) ÷ 737,69 = 1,63% tot 2,0%</td></tr>
+</table>
+</div>
+<p>Dit zijn rekenvoorbeelden met de aantallen van het ontwerp, voor één examen per maand. De onderkant van een bereik rekent met gratis hoeveelheden die nog beschikbaar zijn. Dat zijn de gratis logs en de gratis hoeveelheid van Functions, ook voor de standby in een eigen subscription. De bovenkant rekent anders: voor de standby geldt het volledige tarief en de telemetrie van het examen wordt in rekening gebracht. In beide gevallen kan de engine zelf de gratis hoeveelheid van Functions gebruiken.</p>
+<p>Niet meegeteld is de functie-uitvoering van het examen bij 512 MB. Die verbruikt 2.520 GB-seconden. Ze kost 0 USD als er nog minstens 2.520 gratis GB-seconden beschikbaar zijn en ongeveer 0,07 USD als er geen meer over zijn (zie hierboven). Toeslagen en optionele kosten zijn evenmin meegeteld. Bij 2 GB zit de functie-uitvoering al in het hele bereik. Bij meer examens per maand is het aandeel van de vaste kosten kleiner.</p>
+
+<h2 id="hefbomen">Waar het geld zit</h2>
+<div class="tabel">
+<table>
+<tr><th>Wat verandert</th><th>Effect bij 1.000 studenten</th><th>Berekening</th></tr>
+<tr><td>Elke 10 minuten dat de VM's langer klaarstaan of draaien</td><td>38,33 USD voor 1.000 VM's, 43,39 USD met 132 extra VM's</td><td>1.000 × 10 ÷ 60 × 0,23 en 1.132 × 10 ÷ 60 × 0,23</td></tr>
+<tr><td>Elk procentpunt extra VM's (10 VM's)</td><td>6,52 USD</td><td>10 × 170 ÷ 60 × 0,23</td></tr>
+<tr><td>De Windows-prijs (0,414 USD per uur) in plaats van het Linux-tarief (0,23 USD per uur)</td><td>ongeveer 521 USD zonder extra VM's, ongeveer 590 USD met 132 extra VM's</td><td>(0,414 − 0,23) × 1.000 × 170 ÷ 60 en (0,414 − 0,23) × 1.132 × 170 ÷ 60</td></tr>
+<tr><td>5 minuten extra tijd voor een failover, alleen als die tijd per examen is ingesteld</td><td>21,70 USD</td><td>1.132 × 0,23 × 5 ÷ 60</td></tr>
+<tr><td>15 minuten extra tijd voor een failover, alleen als die tijd per examen is ingesteld</td><td>65,09 USD</td><td>1.132 × 0,23 × 15 ÷ 60</td></tr>
+<tr><td>Een grotere VM-size</td><td>volgens de prijs per uur</td><td></td></tr>
+</table>
+</div>
+<p>Wie een examen extra wil beschermen, kan per examen extra tijd voor een failover instellen. In het ontwerp heet dat failover headroom: extra tijd voor de planner vóór de start, voor het geval de engine uitvalt. Standaard staat die op 0.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<h2 id="optioneel">Kosten die erbij komen</h2>
+<ul>
+<li><strong>Standby.</strong> De standby hoort bij het ontwerp en staat niet in de vaste kosten hierboven. Ze kost ongeveer 0,1 tot 1,3 USD per maand met 512 MB geheugen en 2,1 tot 4,7 USD met 2 GB.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li><strong>Zone-redundante Function-apps (optioneel).</strong> Ongeveer 22 tot 58 USD per maand voor beide apps samen. Dat is een raming met de basiskosten van twee altijd klaarstaande instanties per functie over de hele maand.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li><strong>Een privénetwerk (optioneel).</strong> Ongeveer 37 tot 50 USD per maand, volgens het ontwerp. Het ontwerp rekent met vijf of zes private endpoints voor de twee storage accounts van één engine, plus DNS-zones. De accounts van de standby zijn niet meegerekend. De prijzen van Private Link en DNS zijn niet opnieuw nagelopen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li><strong>Defender for Storage (optioneel).</strong> Ongeveer 9,78 USD per maand per storage account (0,0134 USD per uur). Daar komen toeslagen bij voor meer dan 73 miljoen transacties per maand en voor het scannen op malware.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li><strong>Een altijd klaarstaande instantie voor de timer (optioneel).</strong> Die kan nodig zijn als de timer niet betrouwbaar genoeg op tijd een ronde start (zie <a href="durable.html">Waarom een timer en geen Durable Functions</a>). Voor een engine zonder lopende examens, met rondes van 1 seconde, kost dat 6,73 USD per maand bij 512 MB en 26,70 USD bij 2 GB. Dat vervangt de kosten van de engine op het On Demand-tarief in de tabel “Vaste kosten per maand” (0 bij 512 MB en 6,51 bij 2 GB). De vaste kosten stijgen daardoor met 6,73 USD (512 MB) of 20,19 USD (2 GB).<sup class="ref"><a href="#b7">[7]</a></sup>
+<p>Bij 512 MB bestaat dat uit drie delen. De basiskosten zijn 0,5 × 0,000004 × 2.628.000 = 5,26 USD, uitgaand van een instantie die de hele maand klaarstaat. De uitvoertijd is 175.200 × 0,5 × 0,000016 = 1,40 USD. De uitvoeringen kosten 0,07 USD. Microsoft rekent de basiskosten van een altijd klaarstaande instantie ook als er geen functie draait.<sup class="ref"><a href="#b10">[10]</a></sup><sup class="ref"><a href="#b15">[15]</a></sup></p></li>
+<li><strong>Extra tijd voor een failover (optioneel).</strong> Zie de tabel hierboven. Standaard 0.</li>
+</ul>
+
+<h2 id="onbekend">Wat nog niet bekend is</h2>
+<ul>
+<li>Wat een examen echt kost. Er is geen examen gedraaid.</li>
+<li>Welke prijs voor de VM's geldt. Dat hangt af van de licentie van de instelling.</li>
+<li>Welke korting een contract geeft op de lijstprijzen.</li>
+<li>Hoe lang een ronde gemiddeld duurt, en hoeveel telemetrie een examen geeft.</li>
+<li>Hoe lang de opruiming van een examen met honderden VM's duurt. In een proef met 20 kleine VM's duurde het verwijderen van de resource group ongeveer 5 minuten (zie <a href="metingen.html">Metingen</a>).<sup class="ref"><a href="#b-meting">[meting]</a></sup> Het ontwerp rekent met 20 minuten opruimen per examen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+</ul>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">Alle bronnen zijn bekeken op 19 december 2026. De prijzen van de VM's, Functions, opslag, logs en alarmen komen uit de Azure Retail Prices API, in USD, voor West Europe. De overige bedragen komen uit het ontwerp.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Virtual%20Machines%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20armSkuName%20eq%20%27Standard_D4s_v5%27%20and%20priceType%20eq%20%27Consumption%27">Azure Retail Prices API: Virtual Machines, Standard_D4s_v5</a></li>
+<li id="b2"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Storage%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20productName%20eq%20%27Tables%27%20and%20skuName%20eq%20%27Standard%20ZRS%27">Azure Retail Prices API: Tables, Standard ZRS</a></li>
+<li id="b3"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Functions%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20productName%20eq%20%27Flex%20Consumption%27%20and%20skuName%20eq%20%27On%20Demand%27">Azure Retail Prices API: Azure Functions, Flex Consumption, On Demand</a></li>
+<li id="b4"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Log%20Analytics%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20meterName%20eq%20%27Analytics%20Logs%20Data%20Ingestion%27">Azure Retail Prices API: Log Analytics, Analytics Logs Data Ingestion</a></li>
+<li id="b5"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Azure%20Monitor%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20meterName%20eq%20%27Alerts%20System%20Log%20Monitored%20at%205%20Minute%20Frequency%27">Azure Retail Prices API: Azure Monitor, log alerts met een frequentie van 5 minuten</a></li>
+<li id="b6"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Azure%20Monitor%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20meterName%20eq%20%27Alerts%20Metric%20Monitored%27">Azure Retail Prices API: Azure Monitor, metric alerts</a></li>
+<li id="b7"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Functions%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20productName%20eq%20%27Flex%20Consumption%27%20and%20skuName%20eq%20%27Always%20Ready%27">Azure Retail Prices API: Azure Functions, Flex Consumption, Always Ready</a></li>
+<li id="b8"><a href="https://azure.microsoft.com/en-us/pricing/details/virtual-desktop/">Azure Virtual Desktop Pricing</a> (Microsoft Azure)</li>
+<li id="b9"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Storage%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20productName%20eq%20%27Queues%20v2%27%20and%20skuName%20eq%20%27Standard%20ZRS%27%20and%20meterName%20eq%20%27ZRS%20Class%202%20Operations%27">Azure Retail Prices API: Queues v2, Standard ZRS, Class 2 Operations</a></li>
+<li id="b10"><a href="https://azure.microsoft.com/en-us/pricing/details/functions/">Azure Functions Pricing</a> (Microsoft Azure)</li>
+<li id="b11"><a href="https://azure.microsoft.com/en-us/pricing/details/monitor/">Azure Monitor Pricing</a> (Microsoft Azure)</li>
+<li id="b12"><a href="https://learn.microsoft.com/en-us/azure/azure-monitor/logs/data-retention-configure">Configure data retention and archive policies in Azure Monitor Logs</a> (Microsoft Learn)</li>
+<li id="b13"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Log%20Analytics%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20meterName%20eq%20%27Analytics%20Logs%20Data%20Retention%27">Azure Retail Prices API: Log Analytics, Analytics Logs Data Retention</a></li>
+<li id="b14"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Azure%20Monitor%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20meterName%20eq%20%27Alerts%20Resource%20Monitored%20at%205%20Minute%20Frequency%27">Azure Retail Prices API: Azure Monitor, extra time series bij log alerts met een frequentie van 5 minuten</a></li>
+<li id="b15"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/functions-consumption-costs">Estimating Consumption plan costs – Azure Functions</a> (Microsoft Learn)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp en metingen van RISE</h3>
+<p class="klein">Deze documenten zijn nog niet gepubliceerd.</p>
+<ul class="bronnen">
+<li id="b-ontwerp">Ontwerp van RISE (projectdocument). Aannames en VM-kosten: <span>de duur van een examen</span>, <span>de licentie</span>, <span>de VM-kosten</span> en <span>wat de kosten beïnvloedt</span>. Kosten van de engine: <span>de vaste kosten</span>, <span>de alarmen</span>, <span>de variabele kosten</span> en <span>het aandeel van de engine</span>. Opties: <span>de standby</span>, <span>zones, privénetwerk en Defender</span>, <span>de private endpoints</span>, <span>de prijs van Defender for Storage</span> en <span>de altijd klaarstaande instantie</span>.</li>
+<li id="b-meting">Meetresultaten: <span>de opslagtest</span> en het verwijderen van een resource group met 20 kleine VM's (<span>resultaat van 19 december 2026</span>).</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 19 december 2026.</p>
+</footer>
+</body>
+</html>

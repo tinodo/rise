@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keuzes – RISE</title>
+<link rel="stylesheet" href="stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="index.html">Start</a>
+<a href="probleem.html">Probleem en doel</a>
+<a href="werking.html">Hoe het werkt</a>
+<a href="keuzes.html" aria-current="page">Keuzes</a>
+<a href="kosten.html">Kosten</a>
+<a href="metingen.html">Metingen</a>
+<a href="installeren.html">Installeren</a>
+<a href="begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>Keuzes</h1>
+<p class="lead">Dit zijn de belangrijkste keuzes in het ontwerp van RISE: wat is gekozen, welke alternatieven zijn afgevallen en waarom. Twee keuzes hebben een eigen pagina met bronnen. De overige staan hier als samenvatting.</p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>Geen Cosmos DB: de engine bewaart zijn gegevens in Table Storage. Zie <a href="opslag.html">Waar de engine zijn gegevens bewaart</a>.</li>
+<li>Geen Durable Functions: de engine werkt met een timer met een interval van 15 seconden die een ronde start. Zie <a href="durable.html">Waarom een timer en geen Durable Functions</a>.</li>
+<li>Geen capacity reservations: RISE plant vooraf, maakt extra VM's en wijkt uit naar andere VM-sizes, zones, regio's en subscriptions. Zie <a href="probleem.html">Het probleem en het doel</a>.</li>
+</ul>
+</div>
+
+<p>Wat in de tabel niet uit een bron komt, hoort bij het ontwerp van RISE. Een aantal afwegingen is nog niet met een externe bron onderbouwd. Voor de keuzes met een eigen pagina is dat wel gedaan.</p>
+
+<div class="tabel">
+<table>
+<tr><th>Vraag</th><th>Gekozen</th><th>Afgevallen</th><th>Waarom</th></tr>
+<tr>
+<td>Wie draait de engine?</td>
+<td>Een eigen exemplaar per instelling, dat de instelling zelf uitrolt met de knop “Deploy to Azure”.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+<td>Eén gedeeld platform van RISE voor alle instellingen. Een exemplaar dat RISE beheert in de omgeving van de instelling. Een combinatie van beide.</td>
+<td>Een exemplaar per instelling heeft geen gedeelde toestand. Een storing in een exemplaar raakt één instelling en de gegevens blijven in de tenant van de instelling. Het ontwerp dekt geen uitval van een Azure-regio of van het control plane waarin alle gekozen combinaties zich bevinden. Het hostingmodel voor het hele platform staat nog niet vast. Dit ontwerp laat die keuze open.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+<tr>
+<td>Waar draait de engine?</td>
+<td>Azure Functions op het Flex Consumption-plan, in C# op .NET 10.</td>
+<td>Functions Consumption (klassiek), Functions Premium, App Service, Container Apps, Logic Apps, Azure Automation, AKS, VM's en Azure Batch.</td>
+<td>Het ontwerp stelt als eisen: betalen naar gebruik, zo min mogelijk kosten als er niets draait, geen Kubernetes, een managed identity en installatie met één sjabloon. Flex Consumption is een serverless plan waarin wordt betaald voor wat wordt gebruikt.<sup class="ref"><a href="#b1">[1]</a></sup> Elk alternatief heeft ten minste één nadeel, zoals vaste kosten of meer beheer. Sommige passen niet bij een veiligheidsregel van het ontwerp, worden niet lang meer ondersteund of zijn moeilijker te testen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+<tr>
+<td>Hoe werkt de engine?</td>
+<td>Een timer met een interval van 15 seconden die een ronde start, met de toestand in tabellen.</td>
+<td>Durable Functions met Azure Storage of de Durable Task Scheduler. Logic Apps. Een keten van queue-berichten. Container Apps.</td>
+<td>De voortgang staat op één plek, de engine is te testen zonder Azure en na een crash leest de engine in de volgende ronde de toestand en gaat hij verder.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Durable Functions blijft een terugvaloptie. Uitwerking: <a href="durable.html">Durable Functions</a>.</td>
+</tr>
+<tr>
+<td>Waar staan de gegevens?</td>
+<td>Azure Table Storage, met Blob Storage voor grote documenten.</td>
+<td>Cosmos DB, Azure SQL Database, alleen Blob Storage, tags en Azure Resource Graph.</td>
+<td>Table Storage gebruikt het storage account dat de Function-app toch nodig heeft. Daarom is er geen aparte database-dienst en geen apart storage account nodig. De tabellen komen in het bestaande account. Volgens het ontwerp is dit de enige optie die de eisen haalt zonder nieuwe dienst. De opslag en de bewerkingen kosten wel geld, maar weinig.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Uitwerking en kanttekeningen: <a href="opslag.html">Opslag</a>.</td>
+</tr>
+<tr>
+<td>Hoe worden de VM's gemaakt?</td>
+<td>Rechtstreekse aanroepen naar Azure Resource Manager, per VM-plek: een netwerkinterface, een VM en extensies.</td>
+<td>Compute Fleet, VM Scale Sets, Bulk Actions en AVD session host configuration.</td>
+<td>Rechtstreekse aanroepen geven volledige controle over identiteit, naam, tags, zone en VM-size van elke VM. Ze zijn te gebruiken voor elke toegestane combinatie in de uitwijkvolgorde. Dat garandeert niet dat Azure de VM toewijst.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Volgens het ontwerp beheert AVD session hosts als losse VM's en past de werking van een scale set daar niet bij. Microsoft schrijft dat je bij een Flexible scale set zelf de naam kiest van een VM die je maakt en eraan toevoegt. Voegt de scale set zelf VM's toe, dan geef je een voorvoegsel op en voegt Azure een uniek nummer toe.<sup class="ref"><a href="#b11">[11]</a></sup> Het ontwerp houdt Compute Fleet, Bulk Actions en AVD session host configuration achter dezelfde vaste koppeling als alternatief, elk met een datum om opnieuw te beoordelen. Compute Fleet en AVD session host configuration zijn volgens het ontwerp geen vervanger voor personal host pools.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> AVD session host configuration kan alleen met pooled host pools.<sup class="ref"><a href="#b6">[6]</a></sup> RISE gebruikt personal host pools.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+<tr>
+<td>Hoe krijgt elke student een eigen VM?</td>
+<td>Een personal host pool met automatische toewijzing per examen. Een host pool krijgt standaard hoogstens 5.000 VM's. Een groter examen krijgt meer host pools.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+<td>Directe toewijzing per student, een pooled host pool met een sessielimiet van één, Windows 365 en een pooled multi-session host pool.</td>
+<td>
+<ul>
+<li>Bij automatische toewijzing heeft de engine geen gebruikers-ID's van studenten nodig.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Bij automatische toewijzing krijgt een gebruiker bij de eerste verbinding een persoonlijk bureaublad.<sup class="ref"><a href="#b2">[2]</a></sup></li>
+<li>Bij directe toewijzing moet een gebruiker vóór de eerste verbinding aan een specifieke VM zijn toegewezen.<sup class="ref"><a href="#b2">[2]</a></sup> Het ontwerp wil geen gebruikers-ID's in de engine. Directe toewijzing blijft de terugvaloptie. Of AVD daarvoor een object-ID zonder UPN accepteert, is niet vastgesteld.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Bij een pooled host pool met een sessielimiet van één kan een volgende aanmelding op een andere host uitkomen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Voor Windows 365 Enterprise moet elke gebruiker licenties hebben voor Windows E3, Intune, Microsoft Entra ID P1 en Windows 365.<sup class="ref"><a href="#b8">[8]</a></sup> Windows 365 Flex heeft andere licentievormen, zoals een gedeelde Cloud PC met één licentie.<sup class="ref"><a href="#b9">[9]</a></sup> Het uitgangspunt van het project is AVD.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Een pooled multi-session host pool deelt een VM tussen studenten. Dat past niet bij de eis van een eigen VM.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+</ul>
+</td>
+</tr>
+<tr>
+<td>Hoe wordt een examen opgeruimd?</td>
+<td>Een resource group per examen, per subscription en regio, in een subscription die alleen voor RISE is. Opruimen is het verwijderen van die resource group, pas na het einde van het examen en alleen als het werk van de studenten veilig is.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+<td>Een gedeelde resource group met tags en verwijderen per resource, deployment stacks en door de instelling vooraf aangemaakte resource groups.</td>
+<td>Eén verwijderopdracht per resource group in plaats van een verwijdering per resource. De kosten die aan de resource group van een examen zijn toegerekend, zijn zichtbaar in Cost Management. Kosten buiten die groep, zoals de opslag van het image, komen daar niet bij.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Bij het verwijderen van een resource group worden alle resources erin verwijderd.<sup class="ref"><a href="#b3">[3]</a></sup> Daarom is de subscription alleen voor RISE en verwijdert de engine alleen een groep waarvan de naam en de tags kloppen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+<tr>
+<td>Hoe wordt vastgesteld dat een VM werkt?</td>
+<td>De gezondheidscontroles van AVD plus een controle in de VM met Run Command. De aanmelding wordt getest met een paar test-VM's in een eigen host pool.</td>
+<td>Alleen de AVD-status, een VM die zich zelf bij de engine meldt, Custom Script Extension en Azure Monitor Agent met aangepaste logs.</td>
+<td>De engine start de controle zelf via Azure Resource Manager. Daardoor hoeft de VM geen bericht naar de engine te sturen en heeft hij voor deze controle geen eigen identiteit nodig.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> De AVD-status alleen is niet genoeg: de status Available blijft staan als een session host zijn sessielimiet heeft bereikt maar de gezondheidscontroles heeft doorstaan.<sup class="ref"><a href="#b7">[7]</a></sup></td>
+</tr>
+<tr>
+<td>Hoe komt het image in elke regio?</td>
+<td>Azure Compute Gallery met replica's per regio en een vaste image-versie.</td>
+<td>Managed images en Marketplace-images zonder eigen applicaties.</td>
+<td>Een gallery kan een image naar meerdere regio's repliceren.<sup class="ref"><a href="#b4">[4]</a></sup> De instelling heeft eigen examenapplicaties, dus een Marketplace-image alleen is niet genoeg.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+<tr>
+<td>Hoe bepaalt de engine welke combinaties in aanmerking komen?</td>
+<td>Quota en gebruik per regio en VM-familie, en de beperkingen die Azure meldt per regio, zone en VM-size. Placement scores zijn alleen advies.<sup class="ref"><a href="#b5">[5]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+<td>Capacity reservations en alleen proberen.</td>
+<td>Het quota zegt niet of er capaciteit is. Voor een ongebruikte reservering geldt het tarief van de VM-size waarvoor zij capaciteit vasthoudt.<sup class="ref"><a href="#b10">[10]</a></sup> Wie alleen probeert, weet vooraf niet of er capaciteit is.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Uitwerking: <a href="probleem.html">Probleem en doel</a>.</td>
+</tr>
+<tr>
+<td>Hoeveel extra VM's maakt de engine?</td>
+<td>Een berekend aantal. Voor 1.000 studenten zonder bruikbare meetgegevens is dat 132 (13,2%). Het aantal daalt naarmate meer vergelijkbare eerste pogingen zonder fout zijn gelukt, maar blijft standaard minstens 2% van het aantal studenten. De doelkans is 99,99%.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+<td>Een vast percentage, alleen de berekening zonder ondergrens, een startwaarde van 10% en een voorspeldienst op basis van Azure Machine Learning.</td>
+<td>Een vast percentage past niet bij elke examengrootte. Zonder gegevens vraagt het model 13,2% bij 1.000 studenten, 17% bij 100 en 12,8% bij 5.000. Een vast percentage van 13,2% haalt de doelkans dus niet bij kleine examens. Een startwaarde van 10% haalt de doelkans zonder gegevens niet (99,888% bij 1.000 studenten). Een voorspeldienst is een extra dienst voor een model van drie parameters.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Uitwerking: <a href="kosten.html">Kosten</a>.</td>
+</tr>
+<tr>
+<td>Wat als de engine uitvalt?</td>
+<td>Opslag met ZRS in regio's met zones, hervatting van het werk in de volgende ronde na een herstart en een standby in een andere regio. De standby bewaakt de primary. Bij uitval of een gemiste start neemt hij automatisch het aanmaken, vervangen en instellen van drain mode over. Heeft een examen een gat in de opdrachten, dan neemt hij niet automatisch over. Opruimen door de standby wacht in de eerste versies op een beheerder.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+<td>Actief/actief over twee regio's met Cosmos DB, replicatie van het storage account met een failover door de instelling en geen standby. Bewaking door de aanvrager.</td>
+<td>Een standby met handmatige bevestiging meldt een gemiste start wel, maar neemt pas over na toestemming van een beheerder. Volgens het ontwerp haalt ze daarmee de goedgekeurde 5 minuten niet. Ook voldoet ze niet aan de eis dat de uitrol na een gemiste start onafhankelijk van de primary alsnog begint. Opnieuw uitrollen zonder standby noemt het ontwerp te traag. Dat is niet gemeten. Een zone-redundante Function-app en een standby met handmatige bevestiging blijven als opties beschikbaar. De gekozen opzet vraagt extra logica en de aanvrager moet elke opdracht aan beide engines aanbieden.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Dit is ontworpen en nog niet aangetoond in Azure. Een computermodel van de failover liet ook fouten zien: zie <a href="metingen.html#failover">Metingen</a>. Uitwerking: <a href="werking.html">Hoe het werkt</a>.</td>
+</tr>
+</table>
+</div>
+
+<h2 id="nog">Wat nog niet in detail is beschreven</h2>
+<p>Deze onderwerpen staan in het ontwerp. Op deze site zijn ze nog niet of maar kort beschreven. Het gaat om identiteiten en rechten, netwerk en gegevenstoegang, bewaking en alarmen, telemetrie en audit, en kostenbeheersing. De koppeling met de applicatie staat kort op <a href="werking.html">Hoe het werkt</a> en de belangrijkste kostenposten staan op <a href="kosten.html">Kosten</a>. Ook de repository, de pijplijn, governance en testen zonder Azure zijn nog niet in detail beschreven. De pijplijn staat kort op <a href="installeren.html">Installeren</a> en de simulator kort op <a href="durable.html">Waarom een timer en geen Durable Functions</a>.</p>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">Alle bronnen zijn bekeken op 19 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van RISE.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan">Azure Functions Flex Consumption plan hosting</a> (Microsoft Learn)</li>
+<li id="b2"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/configure-host-pool-personal-desktop-assignment-type">Configure personal desktop assignment type – Azure Virtual Desktop</a> (Microsoft Learn)</li>
+<li id="b3"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/overview">What is Azure Resource Manager?</a> (Microsoft Learn)</li>
+<li id="b4"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/azure-compute-gallery">Overview of Azure Compute Gallery</a> (Microsoft Learn)</li>
+<li id="b5"><a href="https://learn.microsoft.com/en-us/azure/quotas/per-vm-quota-requests">Increase VM-family vCPU quotas</a> (Microsoft Learn)</li>
+<li id="b6"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/host-pool-management-approaches">Host pool management approaches – Azure Virtual Desktop</a> (Microsoft Learn)</li>
+<li id="b7"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/session-host-status-health-checks">Session host statuses and health checks in Azure Virtual Desktop</a> (Microsoft Learn)</li>
+<li id="b8"><a href="https://learn.microsoft.com/en-us/windows-365/enterprise/requirements">Windows 365 requirements</a> (Microsoft Learn)</li>
+<li id="b9"><a href="https://learn.microsoft.com/en-us/windows-365/enterprise/windows-365-flex-license">Windows 365 Flex licensing</a> (Microsoft Learn)</li>
+<li id="b10"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/capacity-reservation-overview">On-demand capacity reservation in Azure</a> (Microsoft Learn)</li>
+<li id="b11"><a href="https://learn.microsoft.com/en-us/azure/virtual-machine-scale-sets/virtual-machine-scale-sets-orchestration-modes">Orchestration modes for Virtual Machine Scale Sets in Azure</a> (Microsoft Learn)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp van RISE</h3>
+<p class="klein">Dit document is nog niet gepubliceerd.</p>
+<ul class="bronnen">
+<li id="b-ontwerp">Ontwerp van RISE (projectdocument). Wie en waar: <span>het exemplaar per instelling</span>, <span>de keuze voor Flex Consumption</span> en <span>de herstart na een crash</span>. Gegevens: <span>de keuze voor de opslag</span>. VM's: <span>het maken van VM's</span> en <span>de host pool</span>. Opruimen en controle: <span>het opruimen</span>, <span>het bewijs van gereedheid</span>. Image en capaciteit: <span>het image</span>, <span>de capaciteit</span> en <span>het aantal extra VM's</span>. Uitval: <span>de standby</span> en <span>de eis aan een gemiste start</span>.</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 19 december 2026.</p>
+</footer>
+</body>
+</html>

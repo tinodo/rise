@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waarom een timer en geen Durable Functions – RISE</title>
+<link rel="stylesheet" href="stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="index.html">Start</a>
+<a href="probleem.html">Probleem en doel</a>
+<a href="werking.html">Hoe het werkt</a>
+<a href="keuzes.html" aria-current="page">Keuzes</a>
+<a href="kosten.html">Kosten</a>
+<a href="metingen.html">Metingen</a>
+<a href="installeren.html">Installeren</a>
+<a href="begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<p class="klein"><a href="keuzes.html">Keuzes</a> › Durable Functions</p>
+<h1>Waarom een timer en geen Durable Functions</h1>
+<p class="lead">Durable Functions is een uitbreiding van Azure Functions voor werk dat uit veel stappen bestaat en na een uitval kan worden hervat.<sup class="ref"><a href="#b1">[1]</a></sup> Het ontwerp van RISE gebruikt het niet. De engine werkt met een timer die standaard elke 15 seconden een ronde start.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Deze pagina legt uit waarom.</p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>Durable Functions bewaart de voortgang van elk werkproces (een orchestration) zelf, in een eigen backend. De engine bewaart zijn voortgang in de tabellen waar hij zijn gegevens toch al bewaart. Dan staat de voortgang op één plek. Bij Durable Functions zou hij op twee plekken staan: in de orchestration en in de tabellen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Durable Functions stelt eisen aan de code: een orchestrator moet bij herhaling hetzelfde resultaat geven.<sup class="ref"><a href="#b2">[2]</a></sup> Ook het bijwerken van de code vraagt een aanpak als er nog orchestrations lopen.<sup class="ref"><a href="#b3">[3]</a></sup> De ronde van de engine heeft die eisen niet. Ze vraagt wel stappen die veilig te herhalen zijn.</li>
+<li>Volgens de pagina over Flex Consumption zijn Azure Storage en de Durable Task Scheduler (DTS) de enige ondersteunde backends op dat plan.<sup class="ref"><a href="#b4">[4]</a></sup> Een andere pagina van Microsoft noemt ook MSSQL als volledig ondersteund op Flex Consumption.<sup class="ref"><a href="#b12">[12]</a></sup> De twee pagina's spreken elkaar dus tegen. Het ontwerp beoordeelt Azure Storage en DTS. DTS Consumption kost 0,00429 USD per actie.<sup class="ref"><a href="#b5">[5]</a></sup> Een actie is een bericht dat DTS naar de app stuurt. Een activiteit kost twee acties.<sup class="ref"><a href="#b10">[10]</a></sup> Voor een examen van 1.000 VM-plekken schat het ontwerp 33.000 acties. Dat is 141,57 USD per examen, zonder de kosten van Azure Functions zelf.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Durable Functions blijft een terugvaloptie. Blijkt de ronde van de engine in de praktijk tekort te schieten, dan kan het werk met één orchestration per examen worden uitgevoerd.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+</ul>
+</div>
+
+<h2 id="eisen">Wat de engine moet kunnen</h2>
+<p>De engine moet duizenden stappen met deadlines betrouwbaar uitvoeren en na een uitval kunnen hervatten. Het ontwerp stelt daarvoor deze eisen:<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<ul>
+<li>Elke stap moet idempotent zijn: een herhaalde stap mag geen schade aanrichten.</li>
+<li>Een examen wordt hoogstens door één uitvoerder tegelijk uitgevoerd.</li>
+<li>Wat de engine bewaart, moet opnieuw op te bouwen zijn uit de opdrachten van de instelling en uit Azure.</li>
+<li>De engine moet te testen zijn zonder Azure, met een simulator en een virtuele klok.</li>
+<li>De kosten blijven laag en de oplossing blijft eenvoudig.</li>
+</ul>
+
+<h2 id="durable">Wat Durable Functions is</h2>
+<p>Met Durable Functions wordt een workflow in code geschreven, met orchestrator-, activity- en entity-functies. Het Durable Functions-platform beheert de toestand, de controlepunten, de herhalingen en het herstel, zodat een workflow lang betrouwbaar kan draaien.<sup class="ref"><a href="#b1">[1]</a></sup> De toestand staat in een backend. De Azure Storage-backend bewaart de toestand en de queues van de orchestrations in een storage account.<sup class="ref"><a href="#b6">[6]</a></sup> De Durable Task Scheduler is een beheerde backend die de toestand intern bewaart, zonder apart storage account.<sup class="ref"><a href="#b7">[7]</a></sup></p>
+
+<h2 id="opties">De opties</h2>
+<p>Wat in de tabel niet uit een bron komt, hoort bij het ontwerp van RISE.</p>
+<div class="tabel">
+<table>
+<tr><th>Optie</th><th>Waarom wel of niet</th></tr>
+<tr>
+<td><strong>Een timer die elke ronde start, met de toestand in tabellen (gekozen)</strong></td>
+<td>Bij de eerste poging om een VM te maken heeft elke aanroep een vaste naam. Een herhaalde aanroep maakt daardoor geen tweede VM. Voor vervangingen en voor het verwijderen van apparaten in Microsoft Entra ID heeft het ontwerp aparte regels. De planner is een zuivere functie van de toestand, zodat de hele engine volgens het ontwerp in een simulator met een virtuele klok te testen is. Na een crash leest de engine in de volgende ronde de toestand en gaat hij verder. Dat is nog niet in Azure getest.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup>
+<p>Azure Functions voert een timer op één instantie tegelijk uit en start hem niet opnieuw zolang een uitvoering loopt.<sup class="ref"><a href="#b8">[8]</a></sup> Tabelbewerkingen kosten 0,00036 USD per 10.000.<sup class="ref"><a href="#b9">[9]</a></sup> De prijs is laag. Het eigen werk is groter: de engine moet zelf wachttijden, time-outs en herhalingen bijhouden. Dat zijn tijdstempels in de rij van de VM-plek. Het zijn gewone gegevens en geen verborgen toestand.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p></td>
+</tr>
+<tr>
+<td>Durable Functions met de Azure Storage-backend, één orchestration per VM-plek</td>
+<td>Volgens de pagina over Flex Consumption is dit een van de twee ondersteunde backends.<sup class="ref"><a href="#b4">[4]</a></sup> Voor een examen van 5.000 VM-plekken schat het ontwerp ongeveer 165.000 acties, met 30 acties per VM-plek plus 10% als voorstel.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Of de Azure Storage-backend zoveel acties op Flex Consumption snel genoeg verwerkt voor de deadline van een examen, is niet gemeten. Daarnaast gelden de regels voor herhaling van de code<sup class="ref"><a href="#b2">[2]</a></sup> en voor het bijwerken van lopende orchestrations.<sup class="ref"><a href="#b3">[3]</a></sup></td>
+</tr>
+<tr>
+<td>Durable Functions met de Azure Storage-backend, één orchestration per examen</td>
+<td>Volgens het ontwerp vermindert dit het aantal orchestrations en omzeilt het daarmee het doorvoerprobleem van een actie per VM-plek. Dat is niet gemeten. Ook bij één orchestration per examen lopen activiteiten en resultaten als berichten door de queues van de Azure Storage-backend.<sup class="ref"><a href="#b6">[6]</a></sup> De voortgang staat dan wel op twee plaatsen: in de orchestration en in de tabellen. De regels voor herhaling en versiebeheer blijven gelden. Het levert niets wat een lus met idempotente stappen niet al doet. Het is wel een geldige terugvaloptie als de lus tekortschiet.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+<tr>
+<td>Durable Task Scheduler</td>
+<td>DTS bewaart de voortgang zelf, zonder apart storage account.<sup class="ref"><a href="#b7">[7]</a></sup> DTS Consumption kost in West Europe 0,00429 USD per actie. Een Dedicated-eenheid kost 0,979453 USD per uur, ongeveer 715 USD per maand.<sup class="ref"><a href="#b5">[5]</a></sup> Een actie is een bericht dat DTS naar de app stuurt. Een activiteit kost twee acties: één om de activiteit te starten en één om het resultaat te verwerken.<sup class="ref"><a href="#b10">[10]</a></sup> Het ontwerp schat 33.000 acties voor een examen van 1.000 VM-plekken, met 30 acties per VM-plek plus 10%. Dat is 33.000 × 0,00429 = 141,57 USD per examen, zonder de kosten van Azure Functions zelf.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Dat is veel meer dan de ongeveer 0,0015 USD aan tabelbewerkingen die het ontwerp voor zo'n examen schat (zie <a href="opslag.html">Opslag</a>).</td>
+</tr>
+<tr>
+<td>Logic Apps als workflow</td>
+<td>Een visuele workflowdefinitie voor 1.000 VM-plekken is moeilijk te testen en te versioneren.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+<tr>
+<td>Een keten van queue-berichten die de engine zelf inplant</td>
+<td>Deze aanpak bestaat uit meer afzonderlijke onderdelen dan één timer. De volgorde van berichten is bovendien niet gegarandeerd.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+<tr>
+<td>Container Apps met een job per stap</td>
+<td>Een job in Container Apps kan volgens een schema starten of worden gestart door een bericht in een queue.<sup class="ref"><a href="#b11">[11]</a></sup> Voor RISE vraagt dit een image, een registry en een pijplijn. De bewaking door de standby heeft bovendien dezelfde altijd draaiende timer nodig. Een koude start per stap komt erbij.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+</table>
+</div>
+
+<h2 id="timer">Hoe betrouwbaar is de timer</h2>
+<p>De engine stelt eisen aan de timer. Het interval tussen twee rondes is de tijd tussen het begin van de ene ronde en het begin van de volgende. Het ontwerp vraagt onder meer dat bij minstens 99,9% van de rondes de starttijd hoogstens 20 seconden afwijkt van het geplande tijdstip. Het interval mag nooit langer zijn dan 60 seconden.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>In een proef van 61,7 minuten met twee Function-apps (512 MB en 2 GB geheugen) waren er per app 247 geplande momenten. De proef telde bij hoeveel geplande momenten een ronde binnen 7,5 seconden voor of na dat moment startte. Dat was bij de app van 512 MB 91,1% en bij de app van 2 GB 87,4%. De proef bevatte vier bewuste verstoringen. Buiten die verstoringen was het 97,2% en 94,3%.</p>
+<p>Dat tijdvenster is smaller dan de 20 seconden van de eis. De proef telt geplande momenten en de eis telt rondes. De maten zijn daarom niet rechtstreeks te vergelijken. Een tweede maat is het aantal rondes dat meer dan 20 seconden na het begin van de vorige ronde begon. Dat waren er 5 van de 224 (2,2%) bij de app van 512 MB en 5 van de 215 (2,3%) bij de app van 2 GB.</p>
+<p>Ook dat is niet precies de maat van de eis. Of de eis van 99,9% is gehaald, is met deze proef niet precies te zeggen. De eis voor het interval van hooguit 60 seconden is niet gehaald.<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
+<p>Het langste interval was bij de app van 512 MB 105,3 seconden en bij de app van 2 GB 195,1 seconden. Buiten de vier verstoringen waren de langste intervallen 46,3 en 59,0 seconden. Die intervallen vielen in de periode na de laatste verstoring, waarin ook de proef werd opgeruimd. Per app overlapten de gemeten rondes niet. De apps gebruikten een connection string met een account key. De uitkomsten staan met hun beperkingen op <a href="metingen.html#timer">Metingen</a>.<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
+
+<h2 id="opnieuw">Wanneer het ontwerp opnieuw kiest</h2>
+<ul>
+<li>Blijkt een ronde met 5.000 VM-plekken en 10 gelijktijdige examens niet binnen 25 seconden klaar te zijn, dan verdeelt het ontwerp het werk over queue-berichten. De rest verandert niet.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Blijkt de timer te onbetrouwbaar, dan krijgt de timerfunctie een instantie die altijd klaarstaat.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Schieten beide maatregelen tekort, dan is Durable Functions met één orchestration per examen de terugvaloptie.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+</ul>
+<p>Voor het eerste punt is alleen de opslag getest, met 10 nagebootste examens van elk 5.000 rijen voor VM's (zie <a href="opslag.html">Opslag</a>). De hele ronde is niet getest. Het tweede punt hangt af van de uitkomst van de timerproef die een week loopt. Het derde punt is niet beproefd.</p>
+
+<h2 id="onbekend">Wat nog niet bekend is</h2>
+<ul>
+<li>Hoe snel Durable Functions met de Azure Storage-backend op Flex Consumption stappen verwerkt bij duizenden VM-plekken.</li>
+<li>Hoe de timer zich over een hele week gedraagt. Die proef loopt tot 26 december 2026 en bevat ook het eerste uur met de vier verstoringen. Het weekresultaat wordt apart bekeken buiten die verstoringen.</li>
+<li>Hoeveel acties een examen echt vraagt. De 33.000 en 165.000 acties zijn schattingen van het ontwerp.</li>
+</ul>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">Alle bronnen zijn bekeken op 19 december 2026.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/azure/durable-task/durable-functions/durable-functions-overview">Durable Functions Overview: Stateful Serverless Workflows</a> (Microsoft Learn)</li>
+<li id="b2"><a href="https://learn.microsoft.com/en-us/azure/durable-task/common/durable-task-code-constraints">Durable orchestrator code constraints</a> (Microsoft Learn)</li>
+<li id="b3"><a href="https://learn.microsoft.com/en-us/azure/durable-task/durable-functions/durable-functions-versioning">Versioning in Durable Functions</a> (Microsoft Learn)</li>
+<li id="b4"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan">Azure Functions Flex Consumption plan hosting</a> (Microsoft Learn)</li>
+<li id="b5"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Durable%20Task%20Scheduler%27%20and%20armRegionName%20eq%20%27westeurope%27">Azure Retail Prices API: Durable Task Scheduler, West Europe</a> (prijzen in USD, opgevraagd op 19 december 2026)</li>
+<li id="b6"><a href="https://learn.microsoft.com/en-us/azure/durable-task/durable-functions/durable-functions-azure-storage-provider">Azure Storage Provider for Durable Functions</a> (Microsoft Learn)</li>
+<li id="b7"><a href="https://learn.microsoft.com/en-us/azure/durable-task/scheduler/durable-task-scheduler">Durable Task Scheduler</a> (Microsoft Learn)</li>
+<li id="b8"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-timer">Timer trigger for Azure Functions</a> (Microsoft Learn)</li>
+<li id="b9"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Storage%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20productName%20eq%20%27Tables%27%20and%20skuName%20eq%20%27Standard%20ZRS%27">Azure Retail Prices API: Tables, Standard ZRS, West Europe</a> (prijs in USD, opgevraagd op 19 december 2026)</li>
+<li id="b10"><a href="https://learn.microsoft.com/en-us/azure/durable-task/scheduler/durable-task-scheduler-billing">Durable Task Scheduler billing</a> (Microsoft Learn)</li>
+<li id="b11"><a href="https://learn.microsoft.com/en-us/azure/container-apps/jobs">Jobs in Azure Container Apps</a> (Microsoft Learn)</li>
+<li id="b12"><a href="https://learn.microsoft.com/en-us/azure/durable-task/common/durable-task-storage-providers">Storage Providers for Durable Task: Compare and Choose</a> (Microsoft Learn)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp en metingen van RISE</h3>
+<p class="klein">Deze documenten zijn nog niet gepubliceerd.</p>
+<ul class="bronnen">
+<li id="b-ontwerp">Ontwerp van RISE (projectdocument). Eisen en gekozen opzet: <span>de eisen</span>, <span>de timer van 15 seconden</span>, <span>de tijdstempels in de rij van de VM-plek</span>, <span>het herstel na een crash</span> en <span>de simulator</span>. Alternatieven: <span>de orchestration per examen</span>, <span>de maatregelen als de timer tekortschiet</span>, <span>Logic Apps</span>, <span>de keten van queue-berichten</span> en <span>Container Apps</span>. Aantallen: <span>de schatting van het aantal acties</span> en <span>de berekening voor 1.000 VM-plekken</span>.</li>
+<li id="b-meting">Meetresultaat van de timerproef (<span>resultaten van 19 december 2026</span>).</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 19 december 2026.</p>
+</footer>
+</body>
+</html>

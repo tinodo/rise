@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Installeren – RISE</title>
+<link rel="stylesheet" href="stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="index.html">Start</a>
+<a href="probleem.html">Probleem en doel</a>
+<a href="werking.html">Hoe het werkt</a>
+<a href="keuzes.html">Keuzes</a>
+<a href="kosten.html">Kosten</a>
+<a href="metingen.html">Metingen</a>
+<a href="installeren.html" aria-current="page">Installeren</a>
+<a href="begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>Installeren</h1>
+<p class="lead">Hier staat hoe een instelling RISE volgens het ontwerp installeert en welke onderdelen al zijn getest. Een instelling kan RISE nu nog niet installeren. De engine is nog niet gebouwd en in de repository van RISE staan nog geen sjabloon en geen code.</p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>Het ontwerp: een instelling klikt op de knop “Deploy to Azure” en krijgt een eigen exemplaar van RISE in de eigen tenant, met een primary en een standby. Eén stap blijft handwerk: een beheerder van Microsoft Entra ID geeft met een script de Graph-rechten.</li>
+<li>Wat in de proef lukte: het sjabloon maakte de infrastructuur aan, met uitgeschakelde account keys en zonder inkomend verkeer.</li>
+<li>Wat niet lukte: het uitrollen van de code gaf een 403-fout zodra een identiteit werd gebruikt voor toegang tot het storage account. Het storage account meldde dat er voor die identiteit geen roltoewijzing gold, terwijl de rol op het storage account stond. In een apart experiment lukte het uitrollen wel met een connection string en ingeschakelde account keys. De oorzaak is niet vastgesteld.</li>
+<li>Wat niet is getest: de knop zelf, het formulier in de Azure-portal en het script voor de Graph-rechten.</li>
+</ul>
+</div>
+
+<h2 id="ontwerp">Zo moet de installatie gaan</h2>
+<p>Dit is het ontwerp. Dat het zo werkt, is nog niet getest.</p>
+<ol>
+<li>De instelling klikt in de repository van RISE op de knop “Deploy to Azure”. De knop opent de Azure-portal met het sjabloon van een vaste versie. Een tag in de repository legt die versie vast.<sup class="ref"><a href="#b1">[1]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>De portal toont een paneel waarin de instelling de parameters van het sjabloon invult. Het ontwerp gebruikt daarvoor het standaardformulier van de portal.<sup class="ref"><a href="#b1">[1]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Het sjabloon maakt per uitrol één engine met zijn onderdelen aan. Dat zijn resource groups, twee Function-apps, twee storage accounts, een workspace en Application Insights, en de roltoewijzingen voor de identiteiten van de apps. De ene Function-app is de engine. De andere is de graph worker, die Microsoft Graph aanroept. De gegevens blijven in de tenant van de instelling.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup><sup class="ref"><a href="#b-meting">[meting]</a></sup></li>
+<li>Een uitbreiding op elke Function-app haalt de code uit een release op GitHub. Beide apps gebruiken hetzelfde pakket. De roltoewijzingen worden vóór de code aangemaakt: een app die start voordat haar toegang tot de opslag werkt, start niet.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Voor de standby wordt hetzelfde sjabloon daarna een tweede keer uitgerold, in een andere regio. De standby krijgt de rol Reader op de resource group van de primary, zodat ze de heartbeat kan lezen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Een beheerder van Microsoft Entra ID met de rol Privileged Role Administrator (of Global Administrator) voert eenmalig een script uit. Het script geeft de Graph-rechten aan de identiteit van de graph worker, van elke engine. Microsoft noemt Privileged Role Administrator de minst bevoorrechte ondersteunde rol voor Graph-app-rollen.<sup class="ref"><a href="#b3">[3]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>De instelling regelt zelf de rollen voor aanvragers, het netwerk en het delen van de Compute Gallery.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+</ol>
+<p>Wie het sjabloon uitrolt, heeft volgens het ontwerp de rol Owner nodig op elke subscription die het sjabloon raakt, of de rollen Contributor en User Access Administrator.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>Het ontwerp doet de Graph-rechten niet in het sjabloon. Er bestaat een Graph Bicep, maar of de gecompileerde JSON via de portalknop werkt, is niet vastgesteld. Daarom is stap 6 een script.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> De knop werkt met ARM JSON en niet met Bicep. Volgens het ontwerp schrijven ontwikkelaars het sjabloon daarom in Bicep. Een pipeline zet het om naar ARM JSON.<sup class="ref"><a href="#b1">[1]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<h2 id="stand">Stand van de installatie</h2>
+<p>De proef rolde het sjabloon uit via de command line, met een klein pakket als code. De resultaten staan met de beperkingen op <a href="metingen.html#installatie">Metingen</a>.<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
+<div class="tabel">
+<table>
+<tr><th>Onderdeel</th><th>Stand</th></tr>
+<tr><td>De infrastructuur aanmaken</td><td>Gelukt, voor een primary in West Europe en een standby in North Europe. Bij alle 4 storage accounts waren account keys uitgeschakeld en de apps weigerden inkomend verkeer.</td></tr>
+<tr><td>De rol waarmee de standby de heartbeat van de primary leest</td><td>Niet aangemaakt, doordat de uitrol eerder mislukte.</td></tr>
+<tr><td>De code uitrollen met een identiteit op het deployment storage account</td><td>Niet gelukt. Elke poging gaf een 403-fout bij de upload. Dat gebeurde met drie bronnen voor het pakket, ook na meer dan 10 minuten wachten en na een herstart van de apps. Een uitrol via de command line gaf dezelfde fout.</td></tr>
+<tr><td>De Functions-host met een identiteit laten werken op het storage account</td><td>Niet gelukt. De opslag weigerde de aanroepen van de host om dezelfde reden als bij de code-uitrol.</td></tr>
+<tr><td>De code uitrollen met een connection string en ingeschakelde account keys</td><td>Gelukt in een apart experiment met een pakket van ongeveer 4 MB (115 seconden) en bij een tweede app (94,5 seconden).</td></tr>
+<tr><td>Opnieuw uitrollen, upgraden en terugdraaien</td><td>Geprobeerd. De upload gaf steeds de 403-fout (79,1 seconden voor upgraden en 80,6 seconden voor terugdraaien). Er draaide geen versie. Herhaald uitrollen maakte geen dubbele apps, plannen of storage accounts.</td></tr>
+<tr><td>De knop en het formulier in de Azure-portal</td><td>Niet getest. Dat kan niet vanuit de command line.</td></tr>
+<tr><td>Het script voor de Graph-rechten</td><td>Niet getest.</td></tr>
+</table>
+</div>
+<p>Microsoft schrijft voor een identiteit op het deployment storage account de rol Storage Blob Data Contributor voor.<sup class="ref"><a href="#b2">[2]</a></sup> In de proef stond die rol op het storage account. De logs van het storage account tonen dat de opslag de aanvraag van de identiteit van de app weigert, met de reden <code>NoApplicablePolicy</code>: voor die identiteit gold geen roltoewijzing. Dat bleef zo, ook ruim twee uur na het toekennen van de rol en met de rol Storage Blob Data Owner op de container.<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
+<p>De oorzaak is niet vastgesteld. Het test-subscription wordt via Azure Lighthouse vanuit een andere tenant beheerd.<sup class="ref"><a href="#b4">[4]</a></sup> Of dat de weigering verklaart, is niet onderzocht.</p>
+
+<h2 id="nog">Wat er nog moet gebeuren</h2>
+<ul>
+<li>Vaststellen waarom de opslag voor de identiteit van de app geen roltoewijzing toepast. Dat kon niet worden herhaald in een subscription dat niet vanuit een andere tenant wordt beheerd. Zolang de oorzaak onbekend is, is ook onbekend of de code zonder account keys kan worden uitgerold.</li>
+<li>De knop en het standaardformulier testen. Voor een sjabloon in een privé GitHub-repository beschrijft Microsoft een aparte oplossing.<sup class="ref"><a href="#b1">[1]</a></sup></li>
+<li>Het script voor de Graph-rechten testen met een beheerder van Microsoft Entra ID.</li>
+<li>Opnieuw uitrollen, upgraden en terugdraaien testen zodra de code zich laat uitrollen.</li>
+<li>Een alternatief voor het uitrollen van de code. Het ontwerp noemt een script dat het pakket publiceert.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Ook de uitrol via de command line gaf dezelfde 403-fout. Of zo'n script het probleem oplost, is dus niet bekend.</li>
+</ul>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">Alle bronnen zijn bekeken op 19 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van RISE of is een meting.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/templates/deploy-to-azure-button">Use a deployment button to deploy remote templates</a> (Microsoft Learn)</li>
+<li id="b2"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to">Create and manage function apps in a Flex Consumption plan</a> (Microsoft Learn)</li>
+<li id="b3"><a href="https://learn.microsoft.com/en-us/graph/api/serviceprincipal-post-approleassignedto?view=graph-rest-1.0">Grant an appRoleAssignment for a service principal</a> (Microsoft Learn)</li>
+<li id="b4"><a href="https://learn.microsoft.com/en-us/azure/lighthouse/overview">What is Azure Lighthouse?</a> (Microsoft Learn) en <a href="https://learn.microsoft.com/en-us/rest/api/resources/subscriptions/get?view=rest-resources-2022-12-01">Subscriptions – Get (REST API)</a> (Microsoft Learn)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp en metingen van RISE</h3>
+<p class="klein">Deze documenten zijn nog niet gepubliceerd.</p>
+<ul class="bronnen">
+<li id="b-ontwerp">Ontwerp van RISE (projectdocument). Sjabloon: <span>de knop</span>, <span>het standaardformulier</span> en <span>de gegevens in de tenant</span>. Code: <span>de code uit een release</span>, <span>één pakket voor beide apps</span> en <span>de volgorde</span>. Standby: <span>de uitrol van de standby</span> en <span>de rol Reader voor de standby</span>. Rechten: <span>de rol voor de beheerder</span>, <span>het script</span>, <span>de Graph-rechten van elke engine</span>, <span>wat bij de instelling blijft</span> en <span>de rollen van de uitvoerder</span>. Overig: <span>waarom de Graph-rechten niet in het sjabloon staan</span>, <span>de knop vraagt JSON</span> en <span>het publicatiescript</span>.</li>
+<li id="b-meting">Meetresultaten van de installatieproef: <span>resultaten van 19 december 2026</span>, <span>het kleinere experiment</span> en <span>de tweede diagnose</span>.</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 19 december 2026.</p>
+</footer>
+</body>
+</html>

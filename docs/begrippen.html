@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Begrippen – RISE</title>
+<link rel="stylesheet" href="stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="index.html">Start</a>
+<a href="probleem.html">Probleem en doel</a>
+<a href="werking.html">Hoe het werkt</a>
+<a href="keuzes.html">Keuzes</a>
+<a href="kosten.html">Kosten</a>
+<a href="metingen.html">Metingen</a>
+<a href="installeren.html">Installeren</a>
+<a href="begrippen.html" aria-current="page">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>Begrippen</h1>
+<p class="lead">Uitleg van de termen die op deze pagina's voorkomen. Termen die ook in de documentatie van Microsoft staan, houden hun Engelse naam. Bij elke uitleg van een Azure-term staat de bron.</p>
+<ul>
+<li><a href="#rise">Termen van RISE</a></li>
+<li><a href="#azure">Termen van Azure</a></li>
+<li><a href="#metingen">Termen uit de metingen</a></li>
+</ul>
+
+<h2 id="rise">Termen van RISE</h2>
+<p>Deze termen komen uit het ontwerp van RISE.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<dl class="begrippen">
+<dt id="aanvrager">Aanvrager</dt>
+<dd>Het script of de applicatie waarmee de instelling opdrachten stuurt naar de primary en de standby van de engine, bijvoorbeeld om een examen aan te vragen of te annuleren.</dd>
+<dt id="doelkans">Doelkans</dt>
+<dd>De nagestreefde kans dat er voor een examen genoeg VM's klaarkomen. De standaardwaarde is 99,99%. Het rekenmodel van het ontwerp berekent per plan de kans op genoeg VM's, uitgaande van onafhankelijke uitval. Het model dekt geen gemeenschappelijke oorzaken, zoals uitval van een regio of de identiteitsdienst, of een probleem met een image.</dd>
+<dt id="engine">Engine</dt>
+<dd>De software van RISE die een examen plant, de VM's klaarzet, controleert of ze werken en daarna opruimt.</dd>
+<dt id="exemplaar">Exemplaar</dt>
+<dd>Alle onderdelen van RISE voor één instelling, in de Azure-omgeving van die instelling: een primary en een standby. Er wordt niets gedeeld tussen instellingen.</dd>
+<dt id="extra-vms">Extra VM's</dt>
+<dd><p>RISE maakt voor elke student één VM en zet daarnaast extra VM's klaar voor het geval een VM niet werkt. Bij 1.000 studenten rekent het ontwerp zonder meetgegevens met 132 extra VM's (13,2%). Na 100 vergelijkbare eerste pogingen zonder fout, die volledig meetellen, zijn dat er 66. Het aantal daalt naarmate meer vergelijkbare eerste pogingen foutloos zijn, tot een standaard ondergrens van 2% (20 VM's bij 1.000 studenten). Een nieuwe poging of een vervangende VM telt niet mee. Een proefpoging buiten een echt examen telt mee met een gewicht kleiner dan 1.</p>
+<p>Het ontwerp beschrijft niet overal op dezelfde manier wat vergelijkbaar is. De tabel met tellingen telt per regio, VM-size, batchklasse en dag de pogingen en de mislukkingen, en apart de proefpogingen en de mislukte proefpogingen. Het rekenmodel noemt de pool, de VM-klasse, de batchgrootteklasse en de periode. Een pool is een combinatie van subscription, regio, logische zone en VM-klasse waarin VM's gemaakt kunnen worden. Voor de hele combinatie moet aan alle voorwaarden voor het maken van VM's zijn voldaan, zoals voldoende quota en een policy die het maken toestaat. Het ontwerp noemt die voorwaarden samen het recht. Het recht is geen capaciteit: capaciteit is de fysieke voorraad die Azure op dat moment beschikbaar heeft voor VM's. Zie <a href="kosten.html">Kosten</a>.</p></dd>
+<dt id="failover">Failover</dt>
+<dd>Dat de standby het werk van de primary voortzet, omdat de primary is uitgevallen of een geplande start heeft gemist.</dd>
+<dt id="graph-worker">Graph worker</dt>
+<dd>De aparte Function-app van RISE die Microsoft Graph aanroept. Alleen de graph worker heeft Graph-rechten. Hij ruimt onder meer apparaten in Microsoft Entra ID op.</dd>
+<dt id="heartbeat">Heartbeat</dt>
+<dd>Een tag met een tijdstip die de primary elke 30 seconden op zijn eigen resource group schrijft. De standby leest die tag. Zo ziet de standby of de primary nog werkt.</dd>
+<dt id="primary-standby">Primary en standby</dt>
+<dd>De primary is de engine die normaal het werk voor de examens doet. De standby is een tweede engine in een andere regio. De standby bewaakt de primary en kan het werk overnemen als de primary uitvalt. Dat is ontworpen en nog niet in Azure getest.</dd>
+<dt id="ronde">Ronde</dt>
+<dd>Eén uitvoering van de timerfunctie van de engine. In een ronde loopt de engine de lopende examens langs. Volgens het ontwerp start de primary elke 15 seconden een ronde en lopen er nooit twee tegelijk. De standby start elke 30 seconden een ronde.</dd>
+<dt id="vm-plek">VM-plek</dt>
+<dd>De plek voor één student in een examen: een werkende examendesktop met een VM die bij Azure Virtual Desktop is geregistreerd. Een VM-plek telt pas mee als de controles slagen. De aanmelding van een student wordt op aparte test-VM's getest, niet op elke VM-plek.</dd>
+</dl>
+
+<h2 id="azure">Termen van Azure</h2>
+<dl class="begrippen">
+<dt id="account-key">Account key</dt>
+<dd>Een sleutel van een storage account. Azure maakt er twee per storage account.<sup class="ref"><a href="#b1">[1]</a></sup> Een storage account kan zo worden ingesteld dat het aanvragen met een account key afwijst.<sup class="ref"><a href="#b2">[2]</a></sup></dd>
+<dt id="always-ready">Always Ready</dt>
+<dd>Een mogelijkheid van Flex Consumption waarmee je instanties kiest die altijd draaien.<sup class="ref"><a href="#b3">[3]</a></sup></dd>
+<dt id="application-group">Application group</dt>
+<dd>Een application group bepaalt in Azure Virtual Desktop wie toegang heeft tot een volledig bureaublad, of tot een groep programma's op de session hosts van één host pool.<sup class="ref"><a href="#b4">[4]</a></sup></dd>
+<dt id="application-insights">Application Insights</dt>
+<dd>Een onderdeel van Azure Monitor dat laat zien hoe een toepassing presteert.<sup class="ref"><a href="#b5">[5]</a></sup></dd>
+<dt id="arm">ARM (Azure Resource Manager)</dt>
+<dd>De dienst waarmee je resources in Azure maakt, wijzigt en verwijdert.<sup class="ref"><a href="#b6">[6]</a></sup></dd>
+<dt id="availability-zone">Availability zone</dt>
+<dd>Een groep van een of meer datacenters binnen een regio, fysiek gescheiden van de andere zones en met eigen stroom, koeling en netwerk.<sup class="ref"><a href="#b7">[7]</a></sup></dd>
+<dt id="azure-functions">Azure Functions en Function-app</dt>
+<dd>Azure Functions is een serverless dienst waarmee je apps bouwt met minder code en minder infrastructuur.<sup class="ref"><a href="#b8">[8]</a></sup> Een Function-app is de omgeving in Azure waarin je functies draaien.<sup class="ref"><a href="#b9">[9]</a></sup></dd>
+<dt id="avd">Azure Virtual Desktop (AVD)</dt>
+<dd>Een dienst van Azure waarmee je Windows-bureaubladen en apps vanaf Azure aanbiedt.<sup class="ref"><a href="#b10">[10]</a></sup></dd>
+<dt id="bicep">Bicep</dt>
+<dd>Een taal waarin je Azure-resources beschrijft. Azure Resource Manager maakt de resources vervolgens aan.<sup class="ref"><a href="#b11">[11]</a></sup></dd>
+<dt id="blob-storage">Blob Storage</dt>
+<dd>De opslag van Azure voor grote hoeveelheden ongestructureerde gegevens, zoals bestanden.<sup class="ref"><a href="#b12">[12]</a></sup></dd>
+<dt id="capacity-reservation">Capacity reservation</dt>
+<dd>Een reservering van rekencapaciteit in een regio of availability zone, voor zolang je wilt.<sup class="ref"><a href="#b13">[13]</a></sup> Waarom RISE geen capacity reservations gebruikt, staat op <a href="keuzes.html">Keuzes</a>.</dd>
+<dt id="compute-gallery">Compute Gallery</dt>
+<dd>Een dienst van Azure om images en toepassingen te ordenen en van versies te voorzien.<sup class="ref"><a href="#b14">[14]</a></sup></dd>
+<dt id="connection-string">Connection string</dt>
+<dd>Een tekst met de gegevens waarmee een toepassing toegang krijgt tot een storage account. Die toegang loopt via een account key of via een SAS (shared access signature).<sup class="ref"><a href="#b15">[15]</a></sup></dd>
+<dt id="continuation-token">Continuation token</dt>
+<dd>Een code die hoort bij een deel van het resultaat van een query. Met die code vraagt een toepassing het volgende deel op.<sup class="ref"><a href="#b16">[16]</a></sup></dd>
+<dt id="cosmos-db">Cosmos DB en request unit (RU)</dt>
+<dd>Azure Cosmos DB is een database van Azure voor NoSQL- en vectorgegevens.<sup class="ref"><a href="#b17">[17]</a></sup> De kosten van elke bewerking worden uitgedrukt in request units (RU).<sup class="ref"><a href="#b18">[18]</a></sup> Waarom RISE geen Cosmos DB gebruikt, staat op <a href="opslag.html">Waar de engine zijn gegevens bewaart</a>.</dd>
+<dt id="deploy-knop">Deploy to Azure-knop</dt>
+<dd>Een knop die in de Azure-portal een ARM-sjabloon opent uit een GitHub-repository of een storage account.<sup class="ref"><a href="#b19">[19]</a></sup> Zie <a href="installeren.html">Installeren</a>.</dd>
+<dt id="drain-mode">Drain mode</dt>
+<dd>Een instelling van een session host in Azure Virtual Desktop. Een session host in drain mode neemt geen nieuwe sessies aan.<sup class="ref"><a href="#b20">[20]</a></sup></dd>
+<dt id="durable-functions">Durable Functions</dt>
+<dd>Een uitbreiding van Azure Functions voor werkstromen die hun toestand bewaren.<sup class="ref"><a href="#b21">[21]</a></sup> Waarom RISE ze niet gebruikt, staat op <a href="durable.html">Waarom een timer en geen Durable Functions</a>.</dd>
+<dt id="etag">ETag</dt>
+<dd>Een waarde die bij een rij in een tabel hoort. Bij een wijziging met een ETag-voorwaarde voert Table Storage de wijziging alleen uit als de ETag klopt.<sup class="ref"><a href="#b22">[22]</a></sup></dd>
+<dt id="flex-consumption">Flex Consumption</dt>
+<dd>Een hostingplan van Azure Functions op basis van Linux, dat voortbouwt op het Consumption-model: je betaalt voor wat je gebruikt. Always Ready-instanties zijn een apart onderdeel van de kosten.<sup class="ref"><a href="#b23">[23]</a></sup></dd>
+<dt id="host-pool">Host pool en session host</dt>
+<dd>Een host pool is een verzameling Azure-VM's die bij Azure Virtual Desktop zijn geregistreerd als session hosts. Een personal host pool is bedoeld voor één gebruiker per session host. Een gebruiker kan rechtstreeks aan een session host worden toegewezen of automatisch aan de eerste beschikbare session host.<sup class="ref"><a href="#b24">[24]</a></sup></dd>
+<dt id="koude-start">Koude start (cold start)</dt>
+<dd>De extra wachttijd bij het eerste verzoek nadat Azure de app heeft teruggeschaald naar nul instanties.<sup class="ref"><a href="#b25">[25]</a></sup></dd>
+<dt id="managed-identity">Managed identity (beheerde identiteit)</dt>
+<dd>Een identiteit die aan een Azure-compute-resource of aan een app-hostingplatform van Azure kan worden toegewezen.<sup class="ref"><a href="#b26">[26]</a></sup></dd>
+<dt id="entra-id">Microsoft Entra ID en tenant</dt>
+<dd>Microsoft Entra ID is een clouddienst voor identiteiten en toegang.<sup class="ref"><a href="#b27">[27]</a></sup> Een tenant is een eigen exemplaar van Microsoft Entra ID, dat bij één organisatie hoort.<sup class="ref"><a href="#b28">[28]</a></sup></dd>
+<dt id="graph">Microsoft Graph</dt>
+<dd>Een API voor toegang tot gegevens in Microsoft-clouddiensten zoals Microsoft Entra en Microsoft 365.<sup class="ref"><a href="#b29">[29]</a></sup> RISE gebruikt Microsoft Graph alleen via de graph worker, om apparaten in Microsoft Entra ID op te ruimen. Hoe beperkt de rechten daarvoor kunnen zijn, is nog niet vastgesteld.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></dd>
+<dt id="partition">PartitionKey, RowKey en partition</dt>
+<dd>Elke rij in een tabel van Table Storage heeft een PartitionKey en een RowKey. De PartitionKey bepaalt in welke partition een rij staat. De PartitionKey en de RowKey samen vormen de unieke sleutel van de rij.<sup class="ref"><a href="#b30">[30]</a></sup> Alleen op die twee velden heeft Table Storage een index.<sup class="ref"><a href="#b31">[31]</a></sup> Een point query zoekt met de PartitionKey en de RowKey. Een partition scan doorzoekt een partition, bijvoorbeeld bij een filter op een veld dat geen sleutel is.<sup class="ref"><a href="#b32">[32]</a></sup></dd>
+<dt id="queue">Queue Storage</dt>
+<dd>Een dienst van Azure om grote aantallen berichten te bewaren.<sup class="ref"><a href="#b33">[33]</a></sup></dd>
+<dt id="quota">Quota</dt>
+<dd>Het maximum aantal resources van een soort dat je met een subscription kunt gebruiken, bijvoorbeeld het aantal VM's of vCPU's in een regio.<sup class="ref"><a href="#b34">[34]</a></sup> Een quota is geen reservering van capaciteit.<sup class="ref"><a href="#b13">[13]</a></sup></dd>
+<dt id="resource-group">Resource group</dt>
+<dd>Een container voor resources die bij één oplossing horen.<sup class="ref"><a href="#b35">[35]</a></sup></dd>
+<dt id="run-command">Run Command</dt>
+<dd>Een functie van Azure om met de VM-agent een script in een VM uit te voeren.<sup class="ref"><a href="#b36">[36]</a></sup></dd>
+<dt id="sjabloon">Sjabloon (ARM-template)</dt>
+<dd>Een JSON-bestand dat beschrijft welke resources en instellingen Azure moet maken.<sup class="ref"><a href="#b37">[37]</a></sup></dd>
+<dt id="storage-account">Storage account</dt>
+<dd>Het account waarin je gegevens van Azure Storage bewaart: blobs, bestanden, queues en tabellen.<sup class="ref"><a href="#b38">[38]</a></sup> Welke mogelijkheden je hebt, hangt af van het type storage account.<sup class="ref"><a href="#b38">[38]</a></sup></dd>
+<dt id="subscription">Subscription</dt>
+<dd>Het abonnement waaronder je resources in Azure aanmaakt. In het algemeen is een subscription de eenheid waaronder de kosten van die resources worden berekend.<sup class="ref"><a href="#b39">[39]</a></sup></dd>
+<dt id="table-storage">Table Storage</dt>
+<dd>Een dienst van Azure die gegevens zonder vast schema in tabellen bewaart, met een sleutel en eigenschappen per rij.<sup class="ref"><a href="#b40">[40]</a></sup> Zie <a href="opslag.html">Waar de engine zijn gegevens bewaart</a>.</dd>
+<dt id="tag">Tag</dt>
+<dd>Een naam met een waarde die je aan een Azure-resource hangt, zodat je resources kunt herkennen.<sup class="ref"><a href="#b41">[41]</a></sup> RISE legt in tags ook vast welke engine een examen uitvoert en schrijft er de heartbeat in.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></dd>
+<dt id="throttling">Throttling</dt>
+<dd>Azure beperkt het aantal aanvragen dat je in korte tijd mag doen. Azure Resource Manager gebruikt daarvoor een token bucket, per subscription, per service principal en per soort bewerking.<sup class="ref"><a href="#b42">[42]</a></sup></dd>
+<dt id="timer-trigger">Timer trigger</dt>
+<dd>Een trigger waarmee je een functie volgens een schema laat draaien.<sup class="ref"><a href="#b43">[43]</a></sup></dd>
+<dt id="ttl">TTL (time to live)</dt>
+<dd>Een instelling waarmee gegevens na een bepaalde tijd vanzelf worden verwijderd. Cosmos DB heeft die instelling.<sup class="ref"><a href="#b44">[44]</a></sup> Wat dit voor Table Storage betekent, staat op <a href="opslag.html">Waar de engine zijn gegevens bewaart</a>.</dd>
+<dt id="vm-size">VM-size</dt>
+<dd>Het type VM, met onder meer een bepaalde processor, hoeveelheid geheugen, opslag en netwerksnelheid.<sup class="ref"><a href="#b45">[45]</a></sup></dd>
+<dt id="zrs">ZRS en LRS</dt>
+<dd>ZRS (zone-redundant storage) kopieert je gegevens tegelijk naar drie of meer availability zones in de primaire regio. LRS (locally redundant storage) kopieert ze binnen één datacenter in die regio.<sup class="ref"><a href="#b46">[46]</a></sup></dd>
+</dl>
+
+<h2 id="metingen">Termen uit de metingen</h2>
+<dl class="begrippen">
+<dt id="mediaan">Mediaan en percentiel</dt>
+<dd>De mediaan is de middelste meting als je de metingen van snel naar langzaam sorteert. Het 99e percentiel is de meting waarbij 99% van de metingen even snel of sneller is.</dd>
+<dt id="poll">Poll</dt>
+<dd>Steeds opnieuw vragen of iets klaar is.</dd>
+<dt id="sla">SLA (service level agreement)</dt>
+<dd>Een afspraak over het serviceniveau. De SLA's van Microsoft beschrijven wat Microsoft toezegt voor beschikbaarheid en bereikbaarheid van zijn diensten.<sup class="ref"><a href="#b47">[47]</a></sup></dd>
+<dt id="http">HTTP-statuscodes</dt>
+<dd>Het antwoord van een server op een verzoek bevat een code. Dit zijn de codes die op deze pagina's voorkomen:
+<div class="tabel">
+<table>
+<tr><th>Code</th><th>Betekenis</th></tr>
+<tr><td>200</td><td>Het verzoek is gelukt.<sup class="ref"><a href="#b48">[48]</a></sup></td></tr>
+<tr><td>201</td><td>Het verzoek is uitgevoerd en er zijn een of meer nieuwe resources gemaakt.<sup class="ref"><a href="#b48">[48]</a></sup></td></tr>
+<tr><td>400</td><td>De server kan of wil het verzoek niet verwerken, door iets dat als een fout van de aanvrager wordt gezien.<sup class="ref"><a href="#b48">[48]</a></sup></td></tr>
+<tr><td>403</td><td>De server begrijpt het verzoek, maar weigert het uit te voeren.<sup class="ref"><a href="#b48">[48]</a></sup></td></tr>
+<tr><td>409</td><td>Het verzoek kon niet worden afgerond door een conflict met de huidige toestand van de resource.<sup class="ref"><a href="#b48">[48]</a></sup></td></tr>
+<tr><td>412</td><td>Een of meer voorwaarden in de headers van het verzoek bleken bij het controleren op de server onwaar.<sup class="ref"><a href="#b48">[48]</a></sup></td></tr>
+<tr><td>429</td><td>De aanvrager heeft in korte tijd te veel verzoeken gestuurd.<sup class="ref"><a href="#b49">[49]</a></sup></td></tr>
+<tr><td>503</td><td>De server kan het verzoek tijdelijk niet afhandelen, door overbelasting of gepland onderhoud.<sup class="ref"><a href="#b48">[48]</a></sup></td></tr>
+</table>
+</div>
+</dd>
+</dl>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">Alle bronnen zijn bekeken op 19 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van RISE of is een algemene uitleg.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/azure/storage/common/storage-account-keys-manage">Manage storage account access keys</a> (Microsoft Learn)</li>
+<li id="b2"><a href="https://learn.microsoft.com/en-us/azure/storage/common/shared-key-authorization-prevent">Prevent authorization with Shared Key – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b3"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan">Azure Functions Flex Consumption plan hosting</a> (Microsoft Learn)</li>
+<li id="b4"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/terminology">Azure Virtual Desktop terminology</a> (Microsoft Learn)</li>
+<li id="b5"><a href="https://learn.microsoft.com/en-us/azure/azure-monitor/app/app-insights-overview">Application Insights overview</a> (Microsoft Learn)</li>
+<li id="b6"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/overview">What is Azure Resource Manager?</a> (Microsoft Learn)</li>
+<li id="b7"><a href="https://learn.microsoft.com/en-us/azure/reliability/availability-zones-overview">What are availability zones?</a> (Microsoft Learn)</li>
+<li id="b8"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview">Azure Functions overview</a> (Microsoft Learn)</li>
+<li id="b9"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/functions-reference">Guidance for developing Azure Functions</a> (Microsoft Learn)</li>
+<li id="b10"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/overview">What is Azure Virtual Desktop?</a> (Microsoft Learn)</li>
+<li id="b11"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/bicep/overview">What is Bicep?</a> (Microsoft Learn)</li>
+<li id="b12"><a href="https://learn.microsoft.com/en-us/azure/storage/blobs/storage-blobs-overview">Introduction to Azure Blob Storage</a> (Microsoft Learn)</li>
+<li id="b13"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/capacity-reservation-overview">On-demand capacity reservation in Azure</a> (Microsoft Learn)</li>
+<li id="b14"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/azure-compute-gallery">Azure Compute Gallery overview</a> (Microsoft Learn)</li>
+<li id="b15"><a href="https://learn.microsoft.com/en-us/azure/storage/common/storage-configure-connection-string">Configure Azure Storage connection strings</a> (Microsoft Learn)</li>
+<li id="b16"><a href="https://learn.microsoft.com/en-us/rest/api/storageservices/query-timeout-and-pagination">Query timeout and pagination (REST API) – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b17"><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/overview">Unified AI Database – Azure Cosmos DB</a> (Microsoft Learn)</li>
+<li id="b18"><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/request-units">Request Units as a throughput and performance currency – Azure Cosmos DB</a> (Microsoft Learn)</li>
+<li id="b19"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/templates/deploy-to-azure-button">Use a deployment button to deploy remote templates</a> (Microsoft Learn)</li>
+<li id="b20"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/drain-mode">Set drain mode for Azure Virtual Desktop session hosts</a> (Microsoft Learn)</li>
+<li id="b21"><a href="https://learn.microsoft.com/en-us/azure/durable-task/durable-functions/durable-functions-overview">Durable Functions overview: stateful serverless workflows</a> (Microsoft Learn)</li>
+<li id="b22"><a href="https://learn.microsoft.com/en-us/rest/api/storageservices/update-entity2">Update Entity (REST API) – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b23"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan">Azure Functions Flex Consumption plan hosting</a> (Microsoft Learn)</li>
+<li id="b24"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/terminology">Azure Virtual Desktop terminology</a> (Microsoft Learn)</li>
+<li id="b25"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/event-driven-scaling">Event-driven scaling in Azure Functions</a> (Microsoft Learn)</li>
+<li id="b26"><a href="https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/overview">What are managed identities for Azure resources?</a> (Microsoft Learn)</li>
+<li id="b27"><a href="https://learn.microsoft.com/en-us/entra/fundamentals/what-is-entra">What is Microsoft Entra?</a> (Microsoft Learn)</li>
+<li id="b28"><a href="https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-create-new-tenant">Set up a new Microsoft Entra tenant</a> (Microsoft Learn)</li>
+<li id="b29"><a href="https://learn.microsoft.com/en-us/graph/overview">Microsoft Graph overview</a> (Microsoft Learn)</li>
+<li id="b30"><a href="https://learn.microsoft.com/en-us/rest/api/storageservices/designing-a-scalable-partitioning-strategy-for-azure-table-storage">Designing a scalable partitioning strategy for Azure Table storage</a> (Microsoft Learn)</li>
+<li id="b31"><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/table/support">Azure Table Storage Support – Azure Cosmos DB for Table</a> (Microsoft Learn)</li>
+<li id="b32"><a href="https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-design-for-query">Design Azure Table storage for queries</a> (Microsoft Learn)</li>
+<li id="b33"><a href="https://learn.microsoft.com/en-us/azure/storage/queues/storage-queues-introduction">Introduction to Azure Queue Storage</a> (Microsoft Learn)</li>
+<li id="b34"><a href="https://learn.microsoft.com/en-us/azure/quotas/quotas-overview">Quotas overview</a> (Microsoft Learn)</li>
+<li id="b35"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/overview">What is Azure Resource Manager?</a> (Microsoft Learn)</li>
+<li id="b36"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/windows/run-command">Run scripts in a Windows VM in Azure using Run Command</a> (Microsoft Learn)</li>
+<li id="b37"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/templates/overview">What are ARM templates?</a> (Microsoft Learn)</li>
+<li id="b38"><a href="https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview">Storage account overview</a> (Microsoft Learn)</li>
+<li id="b39"><a href="https://learn.microsoft.com/en-us/azure/cost-management-billing/manage/view-all-accounts">Billing accounts and scopes in the Azure portal</a> (Microsoft Learn)</li>
+<li id="b40"><a href="https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-overview">What is Azure Table storage?</a> (Microsoft Learn)</li>
+<li id="b41"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/tag-resources">Use tags to organize your Azure resources</a> (Microsoft Learn)</li>
+<li id="b42"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/request-limits-and-throttling">Understand how Azure Resource Manager throttles requests</a> (Microsoft Learn)</li>
+<li id="b43"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-timer">Timer trigger for Azure Functions</a> (Microsoft Learn)</li>
+<li id="b44"><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/time-to-live">Time to Live in Azure Cosmos DB</a> (Microsoft Learn)</li>
+<li id="b45"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/overview">Sizes for virtual machines in Azure</a> (Microsoft Learn)</li>
+<li id="b46"><a href="https://learn.microsoft.com/en-us/azure/storage/common/storage-redundancy">Azure Storage redundancy</a> (Microsoft Learn)</li>
+<li id="b47"><a href="https://www.microsoft.com/licensing/docs/view/Service-Level-Agreements-SLA-for-Online-Services?lang=1">Service Level Agreements (SLA) for Online Services</a> (Microsoft)</li>
+<li id="b48"><a href="https://www.rfc-editor.org/rfc/rfc9110.html">RFC 9110: HTTP Semantics</a> (IETF)</li>
+<li id="b49"><a href="https://www.rfc-editor.org/rfc/rfc6585.html">RFC 6585: Additional HTTP Status Codes</a> (IETF)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp van RISE</h3>
+<p class="klein">Deze documenten zijn nog niet gepubliceerd.</p>
+<ul class="bronnen">
+<li id="b-ontwerp">Ontwerp van RISE (projectdocumenten). Eerste termen: <span>de aanvrager</span>, <span>de doelkans</span>, <span>de engine</span>, <span>het exemplaar</span>, <span>wat niet wordt gedeeld</span> en <span>de VM-plek</span>. Aantallen en uitval: <span>de extra VM's</span>, <span>de vergelijkbare pogingen</span>, <span>de telling per regio, VM-size, batchklasse en dag</span>, <span>de pool</span>. Daarnaast: <span>de ondergrens van de extra VM's</span>, <span>de failover</span>, <span>de heartbeat</span> en <span>de standby</span>. Rondes en onderdelen: <span>de ronde</span>, <span>de ronde van de standby</span>, <span>de test-VM's</span>, <span>de graph worker</span>, <span>de rechten voor Microsoft Graph</span> en <span>het eigenaarschap in een tag</span>.</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 19 december 2026.</p>
+</footer>
+</body>
+</html>

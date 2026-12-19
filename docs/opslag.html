@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waar de engine zijn gegevens bewaart – RISE</title>
+<link rel="stylesheet" href="stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="index.html">Start</a>
+<a href="probleem.html">Probleem en doel</a>
+<a href="werking.html">Hoe het werkt</a>
+<a href="keuzes.html" aria-current="page">Keuzes</a>
+<a href="kosten.html">Kosten</a>
+<a href="metingen.html">Metingen</a>
+<a href="installeren.html">Installeren</a>
+<a href="begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<p class="klein"><a href="keuzes.html">Keuzes</a> › Opslag</p>
+<h1>Waar de engine zijn gegevens bewaart</h1>
+<p class="lead">De engine van RISE zet de VM's voor een examen klaar, controleert ze en ruimt ze daarna op. Hij houdt per examen bij welke VM's er moeten komen, wat de toestand van elke VM is en wat er bij elke poging om een VM te maken is gebeurd. Deze pagina legt uit waar die gegevens staan en waarom daarvoor Table Storage is gekozen en niet Cosmos DB.</p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>De engine bewaart de gegevens in tabellen van Azure Table Storage. Het ontwerp zet die tabellen in het storage account van de engine, een Azure-resource voor opslag. Azure Functions heeft zo'n account al nodig voor de app van de engine.<sup class="ref"><a href="#b1">[1]</a></sup> Microsoft raadt voor productie een apart storage account voor de gegevens van de applicatie aan.<sup class="ref"><a href="#b1">[1]</a></sup> Het ontwerp volgt dat advies niet.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Cosmos DB is niet gekozen, maar niet vanwege de prijs. Cosmos DB is een extra dienst met een eigen werkwijze, en het ontwerp heeft de extra mogelijkheden niet nodig.</li>
+<li>Table Storage kan minder dan Cosmos DB. Wat de engine daardoor zelf moet doen, staat onder “Wat Table Storage niet kan”.</li>
+<li>De test had 10 nagebootste examens van elk 5.000 rijen voor VM's (VM's voor studenten, extra VM's en test-VM's). Het werk voor de opslag duurde in de langste ronde 7,92 seconden. In een ronde loopt de engine alle lopende examens één keer langs. Het ontwerp geeft een ronde 25 seconden voor al het werk. De test is gedaan vanaf een pc en niet vanuit Azure. Zie “Wat is gemeten”.<sup class="ref"><a href="#b-meting">[meting]</a></sup></li>
+</ul>
+</div>
+
+<div class="noot">
+<p>Deze pagina beschrijft het ontwerp van RISE. De nummers tussen vierkante haken, zoals [1], verwijzen naar de bronnen onderaan de pagina. Met [ontwerp] en [meting] verwijst de pagina naar het ontwerp van RISE en naar de meetresultaten. De resultaten van de test staan onder “Wat is gemeten”, met de beperkingen van de test. Uitleg van termen staat op de pagina <a href="begrippen.html">Begrippen</a>.</p>
+</div>
+
+<h2 id="werking">Wat de engine met de gegevens doet</h2>
+<p>Volgens het ontwerp start de timer standaard elke 15 seconden een ronde. In een ronde loopt de engine alle lopende examens langs. Hij leest wat er per VM is vastgelegd, bepaalt wat er moet gebeuren, voert dat uit en legt de uitkomst vast. Een ronde mag volgens het ontwerp hooguit 25 seconden duren.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> De timer start een ronde niet altijd precies op tijd. Wat daarover is gemeten, staat op <a href="metingen.html">Metingen</a>.</p>
+<p>Het ontwerp wil dat er per engine nooit twee rondes tegelijk lopen. Toch moet de opslag voorkomen dat een wijziging ongemerkt een andere wijziging van dezelfde rij overschrijft, mochten twee onderdelen dezelfde rij tegelijk wijzigen. Tussen de primary en de standby helpt dat niet: zij hebben elk eigen tabellen. Zie <a href="werking.html#uitval">Hoe het werkt</a>.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<h2 id="bewaart">Wat de engine bewaart</h2>
+<p>De engine bewaart voor elke plek een rij met de actuele toestand. Een plek is de plaats voor een VM van een student, voor een extra VM of voor een test-VM. Een vervangende VM neemt dezelfde plek in. Per poging om een VM te maken komt er een aparte rij bij. De instelling is de organisatie die RISE gebruikt, bijvoorbeeld een universiteit.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<div class="tabel">
+<table>
+<tr><th>Gegevens</th><th>Wat erin staat</th><th>Hoe lang ze blijven</th></tr>
+<tr><td>Examens</td><td>Status, tijden, aantal VM's en een verwijzing naar het plan.</td><td>Tot 90 dagen nadat het examen is afgerond. Daarna staan ze als JSON-bestand in een archief in Blob Storage.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td></tr>
+<tr><td>Plekken</td><td>Per plek de actuele toestand (bijvoorbeeld gepland, wordt gemaakt of klaar), de namen en ID's van de bijbehorende resources en het moment waarop de engine weer iets moet doen.</td><td>Net als de gegevens van het examen.</td></tr>
+<tr><td>Pogingen</td><td>Per poging om een VM te maken: de reden, de tijden, de gekozen regio en VM-size en een samenvatting van wat is waargenomen. Een poging wordt één keer vastgelegd en daarna niet meer gewijzigd.</td><td>Net als de gegevens van het examen.</td></tr>
+<tr><td>Mogelijkheden per regio</td><td>Per subscription, regio, zone en VM-size onder meer het quota, de beperkingen die Azure meldt en het moment van de laatste controle.</td><td>Tijdelijk. Dit is een cache: een tijdelijk bewaarde kopie van gegevens uit Azure die de engine regelmatig ververst.</td></tr>
+<tr><td>Statistieken</td><td>Per regio, VM-size, soort uitrol en dag het aantal pogingen en het aantal mislukte pogingen, met aparte tellingen voor proefpogingen. Volgens het ontwerp gebruikt de engine dit om te schatten hoeveel extra VM's een examen nodig heeft.</td><td>Blijven bewaard. Elke dag wordt een export naar Blob Storage gemaakt.</td></tr>
+<tr><td>Configuratie en opdrachten</td><td>Waarden die afwijken van de standaardwaarden, en de opdrachten van de instelling en van beheerders met de bijbehorende uitkomsten.</td><td>De configuratie blijft bewaard. De opdrachten blijven even lang als de gegevens van het examen.</td></tr>
+</table>
+</div>
+<p>In Blob Storage staan daarnaast grote specificaties, de volledige plannen, het archief en de dagelijkse export van de statistieken. Ook staat er een onveranderlijke auditkopie: een kopie die niet meer kan worden gewijzigd en bedoeld is voor controle achteraf.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<h2 id="eisen">Wat de opslag moet kunnen</h2>
+<p>Uit het ontwerp van de engine volgen deze eisen aan de opslag:<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<ol>
+<li>Een rij wijzigen met een voorwaarde: de wijziging slaagt alleen als niemand anders de rij sinds het lezen heeft gewijzigd.</li>
+<li>Snel opzoeken, zoals hieronder beschreven.</li>
+<li>Toegang zonder account key (de sleutel van het storage account), met een identiteit van Microsoft Entra ID.</li>
+<li>Vrijwel geen kosten als er geen examens zijn.</li>
+<li>Zo eenvoudig mogelijk: geen extra dienst die een instelling moet leren beheren.</li>
+<li>Te installeren met het sjabloon achter de knop “Deploy to Azure”, zonder handmatige stappen.</li>
+</ol>
+<p>Voor de VM's van een examen stelt de engine de opslag drie hoofdvragen:</p>
+<ol>
+<li>Welke VM's horen bij dit examen?</li>
+<li>Wat is de toestand van deze ene VM?</li>
+<li>Bij welke VM's moet de engine nu iets doen?</li>
+</ol>
+
+<h2 id="waarom">Waarom Table Storage</h2>
+<ol>
+<li><strong>Het storage account is er al.</strong> Azure Functions heeft een storage account nodig. Dat account moet volgens Microsoft Blob Storage, Queue Storage en Table Storage ondersteunen.<sup class="ref"><a href="#b1">[1]</a></sup> Er is daarom geen aparte databasedienst nodig. Er is wel een kanttekening. Microsoft zegt dat het account van een Function-app ook de gegevens van de applicatie kan bewaren, maar dat dit in productie niet altijd een goed idee is. Voor een applicatie die zelf met Azure Storage werkt, adviseert Microsoft een apart storage account.<sup class="ref"><a href="#b1">[1]</a></sup> Het ontwerp volgt dat advies niet: de tabellen staan in het storage account dat de Function-app toch nodig heeft.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Een apart account voor de gegevens van de engine zou een extra resource zijn en geen extra dienst.</li>
+<li><strong>De vragen passen bij de twee sleutelvelden.</strong> Elke rij heeft een PartitionKey en een RowKey. Alleen op die twee velden heeft Table Storage een index.<sup class="ref"><a href="#b2">[2]</a></sup> Rijen met dezelfde PartitionKey vormen samen een partition. De RowKey is de naam van een rij binnen die partition. De engine zet de rijen van de plekken van één examen in dezelfde partition en gebruikt het nummer van de plek als RowKey. De eerste twee vragen beantwoordt de engine daarom met een query op de sleutels.
+<p>Microsoft noemt een query op de exacte waarden van zowel PartitionKey als RowKey een point query. Een query met de PartitionKey en een filter op een ander veld noemt Microsoft een partition scan.<sup class="ref"><a href="#b3">[3]</a></sup> De derde vraag is een partition scan. Het ontwerp gaat uit van examens tot 5.000 studenten. Met de extra VM's heeft zo'n examen meer dan 5.000 rijen: bij 5.000 studenten rekent het ontwerp met 639 extra VM's.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> De test hieronder had 5.000 rijen per partition. Het effect van de extra rijen is niet gemeten.</p></li>
+<li><strong>Wijzigen met een voorwaarde kan.</strong> Elke rij heeft een ETag: een waarde die verandert zodra de rij wordt gewijzigd. De engine stuurt de ETag mee die hij eerder las, in de HTTP-header If-Match. Is de rij intussen gewijzigd, dan weigert Table Storage de wijziging met foutcode 412 (Precondition Failed). De rij moet dan opnieuw worden gelezen.<sup class="ref"><a href="#b4">[4]</a></sup> In het ontwerp slaat de engine de actie dan over en ziet hij de rij in een volgende ronde opnieuw.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Binnen de primaire regio geldt strong consistency: bij het lezen van een rij krijgt de engine de laatst voltooide wijziging.<sup class="ref"><a href="#b2">[2]</a></sup></li>
+<li><strong>De kosten zijn laag.</strong> Het ontwerp gebruikt ZRS (zone-redundant storage), en anders lokaal redundante opslag (LRS) als de regio geen zones heeft.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> ZRS bewaart de gegevens tegelijk in drie of meer availability zones: aparte fysieke locaties in dezelfde regio.<sup class="ref"><a href="#b5">[5]</a></sup> In West Europe kost opslag in tabellen met ZRS 0,0562 USD per GB per maand. Elke 10.000 bewerkingen kosten 0,00036 USD.<sup class="ref"><a href="#b6">[6]</a></sup> Bij Table Storage betaalt een instelling voor de opgeslagen gegevens en voor de bewerkingen, niet voor gereserveerde capaciteit.<sup class="ref"><a href="#b7">[7]</a></sup> Het ontwerp schat ongeveer 41.000 bewerkingen per examen bij 1.000 VM's. Voor 5.000 VM's noemt het twee schattingen: 100.000 en 200.000 bewerkingen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Dat is 0,0015 USD, 0,0036 USD en 0,0072 USD per examen. Dit zijn schattingen en geen metingen, en het is geen totaalprijs.</li>
+<li><strong>Toegang kan zonder account key.</strong> Table Storage ondersteunt autorisatie met Microsoft Entra ID.<sup class="ref"><a href="#b8">[8]</a></sup> Toegang met account keys kan voor het hele storage account worden uitgezet.<sup class="ref"><a href="#b9">[9]</a></sup> Of dat in RISE in de praktijk werkt, is nog niet gemeten (zie “Wat nog niet bekend is”).</li>
+</ol>
+
+<h2 id="niet-kan">Wat Table Storage niet kan</h2>
+<p>Table Storage heeft minder mogelijkheden dan Cosmos DB. De tabel laat zien wat dat betekent en wat de engine daarom zelf doet.</p>
+<div class="tabel">
+<table>
+<tr><th>Wat Table Storage niet heeft</th><th>Wat dat betekent</th><th>Wat de engine doet</th></tr>
+<tr>
+<td>Geen TTL</td>
+<td>TTL (time-to-live) is een instelling waarmee gegevens na een bepaalde tijd vanzelf worden verwijderd. Table Storage heeft die instelling niet: rijen blijven staan tot ze worden verwijderd. Zie de toelichting onder de tabel.</td>
+<td>De engine ruimt oude rijen elk uur zelf op. Rijen van examens die meer dan 90 dagen geleden zijn afgerond, worden eerst als JSON-bestand in Blob Storage gearchiveerd en daarna uit de tabel verwijderd.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+<tr>
+<td>Geen index op andere velden dan PartitionKey en RowKey</td>
+<td>Een query die binnen één partition op een ander veld filtert, leest alle rijen van die partition: een partition scan. Zonder PartitionKey in het filter leest de query de hele tabel: een table scan.<sup class="ref"><a href="#b3">[3]</a></sup> De service geeft hooguit 1.000 rijen per pagina terug en laat een query hooguit vijf seconden lopen. Een aanvraag heeft in totaal 30 seconden voor plannen en verwerken. Een pagina kan leeg zijn en toch aangeven dat er meer volgt.<sup class="ref"><a href="#b10">[10]</a></sup></td>
+<td>De engine zoekt alleen in de partitions van lopende examens. Hij leest per partition per ronde hooguit vijf pagina's en bewaart het continuation token voor de volgende ronde. Een continuation token is een code waarmee de volgende pagina wordt opgevraagd. De grens van vijf pagina's beperkt het aantal pagina's per ronde en moet de leestijd begrenzen. Ze garandeert niet dat de hele partition in één ronde is gelezen. Volgens het ontwerp bewaakt de engine het tijdbudget van de ronde apart. De geschiedenis van de pogingen staat in een aparte tabel, zodat de partition niet groeit.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td>
+</tr>
+<tr>
+<td>Geen gezamenlijke transactie voor tabellen, blobs, queues en Azure Resource Manager</td>
+<td>Een transactie binnen Table Storage kan alleen rijen uit dezelfde tabel en dezelfde partition bevatten, hooguit 100 rijen en 4 MiB.<sup class="ref"><a href="#b11">[11]</a></sup> Een stap van de engine kan een wijziging in een tabel combineren met een aanroep naar een queue, een blob of Azure Resource Manager. Een queue bewaart berichten die nog moeten worden verwerkt. Een blob is een bestand in Blob Storage. Die handelingen vormen samen geen transactie. Een stap kan daardoor halverwege stoppen.</td>
+<td>De engine legt eerst vast wat hij wil doen, roept dan Azure aan en legt daarna vast wat hij heeft waargenomen. Na een onderbreking controleert hij in een volgende ronde wat al is uitgevoerd en gaat hij verder waar dat kan.</td>
+</tr>
+<tr>
+<td>De engine kan niet rekenen op replicatie naar een tweede regio</td>
+<td>Table Storage kan gegevens wel naar een tweede regio kopiëren (geo-redundante opslag), maar dat gebeurt asynchroon. Bij een uitval van de primaire regio kunnen de laatste schrijfacties verloren gaan.<sup class="ref"><a href="#b5">[5]</a></sup> RPO (recovery point objective) is de periode van gegevensverlies die nog aanvaardbaar is. De documentatie noemt een RPO van hooguit 15 minuten alleen voor blokblobs met Geo Priority Replication, niet voor tabellen.<sup class="ref"><a href="#b5">[5]</a></sup> Een door de instelling zelf gestarte failover van het account naar de tweede regio (customer-managed unplanned failover) duurt gewoonlijk ongeveer een uur. Dat is een indicatie en geen bovengrens.<sup class="ref"><a href="#b12">[12]</a></sup></td>
+<td>RISE kiest niet voor replicatie van de tabellen naar een tweede regio. Het ontwerp heeft wel een standby-engine in een tweede regio, met eigen tabellen. Die ontvangt ook de opdrachten van de instelling en moet het werk met bestaande resources kunnen voortzetten (zie <a href="werking.html#uitval">Hoe het werkt</a>).<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Dat is nog niet in Azure getest.</td>
+</tr>
+<tr>
+<td>Geen back-up met herstel naar een eerder moment</td>
+<td>In de geraadpleegde documentatie is geen functie gevonden voor back-ups van tabellen of voor herstel van tabellen naar een eerder tijdstip (point-in-time restore). De ingebouwde point-in-time restore van Azure Storage is er voor blokblobs.<sup class="ref"><a href="#b13">[13]</a></sup></td>
+<td>Uit de opdrachten van de instelling en uit bestaande resources kan de engine werkgegevens opnieuw opbouwen, maar niet alle historie. Volgens het ontwerp exporteert de engine de statistieken elke dag naar Blob Storage.</td>
+</tr>
+</table>
+</div>
+
+<div class="let-op">
+<p><strong>Waar de uitspraak over TTL op berust.</strong> In de geraadpleegde documentatie van Table Storage staat geen TTL. De uitspraak berust op twee antwoorden op Microsoft Q&amp;A. Een medewerker van Microsoft die moderator is, schreef in 2023: “Currently we do not have any out of the box support for life cycle management of table entities.”<sup class="ref"><a href="#b14">[14]</a></sup></p>
+<p>Een tweede antwoord uit 2025 komt van een moderator met de aanduiding Microsoft External Staff. Daarin staat dat Lifecycle Management niet voor Table Storage werkt en dat opruimen met scripts of queries moet gebeuren.<sup class="ref"><a href="#b15">[15]</a></sup></p>
+<p>Volgens de documentatie van Lifecycle Management gelden de beleidsregels voor blokblobs en append blobs.<sup class="ref"><a href="#b16">[16]</a></sup> Het antwoord uit 2025 is het recentste dat hier wordt aangehaald.</p>
+</div>
+
+<h3 id="na-verlies">Wat er na verlies van de opslag overblijft</h3>
+<p>Het ontwerp wil dat de engine examens kan hervatten op basis van twee bronnen: de volledige opdrachten van de instelling en wat er in Azure bestaat. Het gebruikt daarvoor vaste namen en tags waar dat kan. Bij verlies van het storage account kunnen ook historie en nog niet veiliggestelde werkgegevens verloren gaan. Het is dan niet gegarandeerd dat een examen kan doorgaan. Dit volgt uit het ontwerp. Het opnieuw opbouwen is nog niet in Azure uitgeprobeerd.</p>
+
+<h2 id="cosmos">Waarom geen Cosmos DB</h2>
+<h3>Wat Cosmos DB meer kan</h3>
+<p>Microsoft vergelijkt Table Storage met Cosmos DB for Table, de variant van Cosmos DB met dezelfde API als Table Storage.<sup class="ref"><a href="#b2">[2]</a></sup></p>
+<div class="tabel">
+<table>
+<tr><th></th><th>Table Storage</th><th>Cosmos DB for Table</th></tr>
+<tr><td>Indexen</td><td>Alleen op PartitionKey en RowKey</td><td>Automatisch op alle velden</td></tr>
+<tr><td>Regio's</td><td>Eén regio, eventueel met een kopie in een tweede regio waaruit gelezen kan worden</td><td>Van één tot meer dan 30 regio's</td></tr>
+<tr><td>Consistentie</td><td>Strong binnen de primaire regio</td><td>Vijf niveaus om uit te kiezen</td></tr>
+<tr><td>Vertraging</td><td>Snel, maar zonder bovengrens aan de vertraging.<sup class="ref"><a href="#b2">[2]</a></sup> De SLA van Azure Storage noemt voor een query een maximale verwerkingstijd van 10 seconden (zie “Wat nog niet bekend is”).<sup class="ref"><a href="#b29">[29]</a></sup></td><td>Microsoft noemt minder dan 10 ms bij lezen en minder dan 15 ms bij schrijven, bij het 99e percentiel.<sup class="ref"><a href="#b2">[2]</a></sup> Bij een account met meer regio's en consistentieniveau Strong hangt de schrijfvertraging af van de afstand tussen de regio's.<sup class="ref"><a href="#b31">[31]</a></sup></td></tr>
+<tr><td>Betalen</td><td>Voor de opgeslagen gegevens en de bewerkingen, niet voor gereserveerde capaciteit<sup class="ref"><a href="#b7">[7]</a></sup></td><td>Volgens Microsoft betaal je bij Cosmos DB for Table voor de ingestelde capaciteit vanaf het moment dat de tabel bestaat, ook als de tabel niet wordt gebruikt.<sup class="ref"><a href="#b7">[7]</a></sup> Serverless (betalen naar gebruik) is er ook.<sup class="ref"><a href="#b2">[2]</a></sup></td></tr>
+</table>
+</div>
+<p>Voor grootschalig gebruik met een beschikbaarheids-SLA van 99,999% en automatische failover tussen regio's verwijst Microsoft naar Cosmos DB for NoSQL.<sup class="ref"><a href="#b2">[2]</a></sup> Ook die variant is bekeken. Een SLA (service level agreement) legt vast welk serviceniveau Microsoft biedt.</p>
+
+<h3>De prijs geeft niet de doorslag</h3>
+<p>In Cosmos DB verbruikt elke bewerking request units (RU). De capaciteit die je instelt, wordt uitgedrukt in RU per seconde (RU/s). Wat daarvoor wordt betaald, hangt af van de betaalwijze en van onder meer de opslag.<sup class="ref"><a href="#b17">[17]</a></sup> Dit zijn de feiten over de kosten:</p>
+<ul>
+<li>Er is een free tier: de eerste 1.000 RU/s en 25 GB opslag van een account zijn gratis. Per subscription kan de free tier voor één account worden ingeschakeld, en dat gebeurt bij het aanmaken van dat account. Voor serverless accounts bestaat de free tier niet.<sup class="ref"><a href="#b18">[18]</a></sup></li>
+<li>Een serverless account draait in één regio.<sup class="ref"><a href="#b19">[19]</a></sup></li>
+<li>Alleen de doorvoer kost in dit voorbeeld 46,72 USD per maand. Het voorbeeld gaat uit van handmatig ingestelde capaciteit, 400 RU/s per regio, twee regio's en één schrijfregio. Er is geen free tier, en opslag en dataoverdracht zijn niet meegerekend. De berekening is 4 × 0,008 USD per uur × 2 regio's × 730 uur.<sup class="ref"><a href="#b20">[20]</a></sup></li>
+</ul>
+<p>Cosmos DB kan gratis zijn, of in het voorbeeld hierboven ongeveer 47 USD per maand kosten voor alleen de doorvoer. Voor Table Storage schat het ontwerp 0,0015 tot 0,0072 USD per examen aan bewerkingen. De prijs is niet de reden om Cosmos DB af te wijzen. De redenen daarvoor staan hieronder.</p>
+
+<h3>Waarom dan toch niet</h3>
+<p>Dit zijn afwegingen van het ontwerp en geen uitspraken van Microsoft.</p>
+<ol>
+<li><strong>Een extra dienst met een eigen werkwijze.</strong> Bij Cosmos DB moeten de beheerder en de ontwikkelaars RU's, een partition key en een consistentieniveau begrijpen. Table Storage zit al in het storage account dat er toch is.</li>
+<li><strong>De free tier maakt de installatie ingewikkelder.</strong> Als het installatiesjabloon de free tier zou aanvragen, moet het rekening houden met een subscription waarin de free tier al voor een ander account wordt gebruikt.</li>
+<li><strong>Replicatie van de tabellen is niet nodig.</strong> Het ontwerp heeft een standby-engine in een tweede regio met eigen tabellen. De standby ontvangt ook de opdrachten van de instelling en moet het werk met bestaande resources kunnen voortzetten. Daardoor hoeven de tabellen zelf niet te worden gerepliceerd, terwijl een tweede regio bij Cosmos DB wel kennis van consistentie en failover vraagt. Of dit herstel werkt, is nog niet in Azure getest.</li>
+</ol>
+
+<h3>Cosmos DB for Table als terugvaloptie</h3>
+<p>Cosmos DB for Table gebruikt hetzelfde gegevensmodel als Table Storage en de gangbare bewerkingen komen overeen. De huidige Azure Tables-bibliotheken, zoals Azure.Data.Tables voor .NET, werken met beide diensten.<sup class="ref"><a href="#b2">[2]</a></sup> Niet alle bewerkingen en eigenschappen zijn gelijk. De resultaten van een query zijn niet gesorteerd op PartitionKey en RowKey. Een RowKey mag hooguit 255 bytes zijn en een batch hooguit 2 MB. Tabelnamen zijn hoofdlettergevoelig en vier eigenschapsnamen zijn gereserveerd.<sup class="ref"><a href="#b7">[7]</a></sup></p>
+<p>Als terugvaloptie plant het ontwerp een adapter voor Cosmos DB for Table, voor het geval het zoeken in de partition van een examen in de praktijk te traag blijkt.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Een adapter is het onderdeel van de engine dat zijn opslagopdrachten omzet in aanroepen naar de gekozen opslagdienst. Of alleen de adapter verandert, is niet beproefd. Volgorde, autorisatie, migratie van gegevens en doorvoer moeten eerst worden getest.</p>
+
+<h2 id="anders">Andere opties die zijn afgewogen</h2>
+<div class="tabel">
+<table>
+<tr><th>Optie</th><th>Waarom niet gekozen</th></tr>
+<tr>
+<td>Azure SQL Database</td>
+<td><p>Azure SQL Database draait onder een logische server.<sup class="ref"><a href="#b21">[21]</a></sup> Voor RISE zou een SQL-database een schema en een keuze voor de firewall vragen. Voor toegang zonder wachtwoord is een Microsoft Entra-beheerder nodig.<sup class="ref"><a href="#b22">[22]</a></sup> De drie vragen van de engine zijn met een tabel en een partition key al te beantwoorden. De relationele mogelijkheden zijn niet nodig.</p>
+<p>Het gratis aanbod heeft geen SLA. Is de gratis maandlimiet bereikt, dan kan de database pauzeren of kunnen er kosten in rekening worden gebracht.<sup class="ref"><a href="#b23">[23]</a></sup> Een serverless database die door inactiviteit is gepauzeerd, hervat volgens Microsoft gewoonlijk binnen ongeveer een minuut. De eerste verbindingspoging mislukt dan met foutcode 40613.<sup class="ref"><a href="#b24">[24]</a></sup> Het ontwerp wil bij de start van een examen niet op een gepauzeerde database wachten. De variant Basic pauzeert niet. Ze kost 0,161 USD per dag, ongeveer 4,90 USD per maand.<sup class="ref"><a href="#b25">[25]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p></td>
+</tr>
+<tr>
+<td>Alleen Blob Storage</td>
+<td>Blob Storage is bedoeld voor bestanden. Een tabel is beter geschikt voor duizenden kleine records die de engine vaak wijzigt en opzoekt. Dit is een afweging en geen meting. Blob Storage gebruikt de engine wel, voor grote documenten, plannen, het archief en een onveranderlijke auditkopie.</td>
+</tr>
+<tr>
+<td>Tags en Azure Resource Graph als opslag</td>
+<td>Elke wijziging van een tag is een schrijfactie bij Azure Resource Manager (ARM). Volgens het ontwerp zijn juist de limieten op schrijfacties bij ARM de beperkende factor voor het aanmaken van VM's. Resource Graph, waarmee tags zijn op te zoeken, werkt met eventual consistency. De uitkomst kan achterlopen op de werkelijkheid.<sup class="ref"><a href="#b26">[26]</a></sup> RISE bewaart in tags wel het eigenaarschap van een examen, de heartbeat en de laatst verwerkte opdrachtnummers, maar niet de toestand van elke VM.</td>
+</tr>
+</table>
+</div>
+
+<h2 id="gemeten">Wat is gemeten</h2>
+<p>De opslag is getest met een programma dat het werk van de engine nabootst. Het testprogramma draaide in de nacht van 18 op 19 december 2026 gedurende ongeveer 23 minuten. Het gebruikte een storage account in West Europe (Standard, ZRS).<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
+
+<h3>Wat de test deed</h3>
+<ul>
+<li>Gegevens: 10 nagebootste examens met samen 50.000 rijen voor VM's en 99.990 rijen voor pogingen. Elk examen had 5.000 rijen voor VM's, waaronder extra VM's en test-VM's voor de aanmelding. De rijen voor VM's zijn gemiddeld ongeveer 2,6 KB groot en die voor pogingen ongeveer 1,7 KB. Dat is een geschatte JSON-grootte; het opslagvolume is niet gemeten.</li>
+<li>Per ronde: eerst 10 gelijktijdige queries, een per examen, op de status van de VM (600 treffers per examen). Daarna 150 wijzigingen per examen met een ETag-voorwaarde, in groepen van 100 en 50. Tegelijk wijzigde een tweede onderdeel van het testprogramma per ronde één rij per examenpartition, dus tien rijen.</li>
+<li>Aantal rondes: 240. Daarvan volgden er 200 snel op elkaar en 40 met het vaste ritme van 15 seconden.</li>
+</ul>
+
+<h3>Uitkomst</h3>
+<div class="tabel">
+<table>
+<tr><th>Wat</th><th>Uitkomst</th></tr>
+<tr><td>Duur van een ronde, alleen het werk voor de opslag (240 rondes)</td><td>Mediaan 3,62 seconden. Het 95e percentiel was 4,80 seconden en het 99e percentiel 5,82 seconden. De langste ronde duurde 7,92 seconden.</td></tr>
+<tr><td>Grens voor een ronde</td><td>25 seconden, het ontwerpbudget voor al het werk in een ronde. Geen enkele van de 240 gemeten rondes kwam daarboven. Gemeten is alleen het werk voor de opslag.</td></tr>
+<tr><td>Zoeken in één partition van 5.000 rijen (600 gevonden)</td><td>Het 99e percentiel van de zoektijd was 3,95 seconden. De langste query duurde 6,38 seconden.</td></tr>
+<tr><td>Schrijfconflicten (foutcode 412)</td><td>In de test zijn 412 conflicten opzettelijk veroorzaakt. In de test is elk conflict opgelost door de rij opnieuw te lezen en de wijziging nog een keer te proberen. Er kwamen geen onverwachte conflicten voor.</td></tr>
+</table>
+</div>
+
+<h3>Lege pagina's</h3>
+<p>In de 2.400 queries van de rondes kwam geen lege pagina voor. Voor de lege pagina's is een aparte proef gedaan met pagina's van 100 rijen. Table Storage gaf daarbij één lege pagina terug. De SDK volgde de echte continuation tokens en ontving 600 rijen. Om te zien wat er misgaat als de code bij een lege pagina stopt, voegde het testprogramma in een nagebootste reeks na de eerste pagina zelf een lege pagina in. In die reeks vond de eenvoudige code, die bij de eerste lege pagina stopte, 100 van de 600 rijen. De code die het continuation token bleef volgen, vond er 600. Er is geen tweede proef gedaan met een lege pagina uit de service zelf op die plek.</p>
+
+<h3>Wat de test niet laat zien</h3>
+<ul>
+<li>Het testprogramma draaide vanaf een pc buiten Azure en niet vanuit een Azure Function in dezelfde regio. Hoe snel het vanuit Azure is, is niet gemeten.</li>
+<li>Het testprogramma gebruikte een account key en geen identiteit in Microsoft Entra ID.</li>
+<li>Het testprogramma zocht op de status van de VM. Het ontwerp zoekt op het moment waarop de engine weer iets moet doen. Beide zijn een partition scan.</li>
+<li>Alleen de opslag is getest. Azure Functions, Azure Resource Manager en Azure Virtual Desktop vielen buiten de test. Er is dus niet gemeten of al het werk van een ronde binnen 25 seconden kan worden afgerond.</li>
+<li>Het was één meetsessie. Hoe de opslag zich over dagen gedraagt, is niet gemeten.</li>
+</ul>
+
+<h2 id="onbekend">Wat nog niet bekend is</h2>
+<ul>
+<li>Hoe lang de opslagbewerkingen duren vanuit een Azure Function in dezelfde regio als het storage account.</li>
+<li>Of de engine zonder account key werkt, met alleen Microsoft Entra ID. In een installatieproef gaf het uitrollen van de code een 403-fout zodra een identiteit werd gebruikt voor toegang tot het storage account, ook met ingeschakelde account keys. Met een connection string lukte het uitrollen wel. De oorzaak is niet vastgesteld. In de timerproef startte de Functions-host met een identiteit geen functies. Die proef draaide met account keys. Zie <a href="installeren.html#stand">Installeren</a> en <a href="metingen.html">Metingen</a>.<sup class="ref"><a href="#b-meting">[meting]</a></sup></li>
+<li>Welke bovengrens Table Storage voor de vertraging garandeert. Op de ene Microsoft-pagina staat geen bovengrens aan de vertraging.<sup class="ref"><a href="#b2">[2]</a></sup> De SLA van Azure Storage noemt maximale verwerkingstijden per soort bewerking. Voor een query is dat 10 seconden om de verwerking te voltooien of een continuation token terug te geven. Voor een batch is het 30 seconden en voor een bewerking met één rij 2 seconden. De tijd waarin de aanvraag naar de service of het antwoord van de service wordt verstuurd, telt niet mee.<sup class="ref"><a href="#b29">[29]</a></sup>
+<p>De SLA noemt servicetegoed bij een uptime onder 99,9% voor leesaanvragen bij LRS, ZRS, GRS en GZRS in de Hot- en Transaction Optimized-tier. Of en hoe dat voor tabellen geldt, is niet uitgezocht.<sup class="ref"><a href="#b29">[29]</a></sup> Dat is geen garantie dat elke bewerking binnen die tijd klaar is, en ook geen garantie voor een hele ronde. De test laat alleen zien wat er in één sessie gebeurde. Het ontwerp geeft een ronde 25 seconden voor al het werk.</p></li>
+<li>Hoe de opslag zich gedraagt bij meer dan 10 examens tegelijk of bij examens met meer dan 5.000 rijen. Microsoft noemt als schaaldoelen 20.000 transacties per seconde per storage account en 2.000 entities per seconde per partition, bij rijen van 1 KiB. De werkelijke waarden hangen onder meer af van de grootte van de rijen; die waren in de test gemiddeld 2,6 KB. Wordt een partition te zwaar belast, dan geeft Azure Storage foutcode 503 (Server Busy) of 500 (Operation Timeout) terug. Microsoft adviseert dan opnieuw te proberen met een oplopende wachttijd (exponential backoff).<sup class="ref"><a href="#b27">[27]</a></sup> Of de engine daar bij veel gelijktijdige examens tegenaan loopt, is niet onderzocht.</li>
+<li>Wat de bewerkingen van een examen echt kosten. De 0,0015 tot 0,0072 USD per examen zijn schattingen van het ontwerp en geen metingen.</li>
+<li>Wat een andere versleuteling kost. Voor tabellen met een versleutelingssleutel die voor het hele storage account geldt, is er een andere prijslijst. Zo'n sleutel is nodig om door de instelling beheerde sleutels te kunnen gebruiken. Een storage account moet bij het maken worden ingesteld voor zo'n sleutel. Het bereik van de sleutel is daarna niet meer te wijzigen.<sup class="ref"><a href="#b30">[30]</a></sup> In West Europe kosten met ZRS 10.000 schrijfbewerkingen 0,0325 USD en 10.000 scanbewerkingen 0,117 USD. De prijzen op deze pagina gelden voor de standaardversleuteling met een sleutel van Microsoft.<sup class="ref"><a href="#b28">[28]</a></sup> Wat de andere prijslijst voor RISE betekent, is niet uitgerekend.</li>
+<li>Of een export in hetzelfde storage account genoeg is. Het ontwerp bewaart de dagelijkse export van de statistieken in een blob-container van het storage account van de engine zelf.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Dat is geen onafhankelijke back-up. Hoe lang de export bewaard blijft en of herstel eruit is beproefd, is niet vastgesteld.</li>
+<li>Of een apart storage account voor de gegevens van de engine nodig is, zoals Microsoft voor productie adviseert.<sup class="ref"><a href="#b1">[1]</a></sup> Het ontwerp gebruikt nu hetzelfde storage account als de Function-app.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Of Microsoft Table Storage blijft aanbieden. Op 18 december 2026 is geen aankondiging gevonden dat Microsoft de dienst stopt. Het ontbreken van zo'n aankondiging garandeert niet dat de dienst blijft bestaan. De volgende controle staat gepland op 18 januari 2027.</li>
+</ul>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">Alle bronnen zijn bekeken op 19 december 2026.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/storage-considerations">Storage considerations for Azure Functions</a> (Microsoft Learn)</li>
+<li id="b2"><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/table/support">Azure Table Storage Support – Azure Cosmos DB for Table</a> (Microsoft Learn)</li>
+<li id="b3"><a href="https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-design-for-query">Design Azure Table storage for queries</a> (Microsoft Learn)</li>
+<li id="b4"><a href="https://learn.microsoft.com/en-us/rest/api/storageservices/update-entity2">Update Entity (REST API) – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b5"><a href="https://learn.microsoft.com/en-us/azure/storage/common/storage-redundancy">Data redundancy – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b6"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Storage%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20productName%20eq%20%27Tables%27%20and%20skuName%20eq%20%27Standard%20ZRS%27">Azure Retail Prices API: Tables, Standard ZRS, West Europe</a> (prijzen in USD, opgevraagd op 19 december 2026)</li>
+<li id="b7"><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/table/faq">Frequently asked questions – Azure Cosmos DB for Table</a> (Microsoft Learn)</li>
+<li id="b8"><a href="https://learn.microsoft.com/en-us/azure/storage/tables/authorize-access-azure-active-directory">Authorize access to tables using Active Directory – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b9"><a href="https://learn.microsoft.com/en-us/azure/storage/common/shared-key-authorization-prevent">Prevent authorization with Shared Key – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b10"><a href="https://learn.microsoft.com/en-us/rest/api/storageservices/query-timeout-and-pagination">Query timeout and pagination (REST API) – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b11"><a href="https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions">Performing entity group transactions (REST API) – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b12"><a href="https://learn.microsoft.com/en-us/azure/storage/common/storage-failover-customer-managed-unplanned">How Azure Storage account customer-managed unplanned failover works</a> (Microsoft Learn)</li>
+<li id="b13"><a href="https://learn.microsoft.com/en-us/azure/storage/blobs/point-in-time-restore-overview">Point-in-time restore for block blobs – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b14"><a href="https://learn.microsoft.com/en-us/answers/questions/1394912/how-to-do-lifecycle-management-for-tables-in-stora">How to do lifecycle management for Tables in Storage Accounts?</a> (Microsoft Q&amp;A, antwoord van een medewerker van Microsoft die moderator is)</li>
+<li id="b15"><a href="https://learn.microsoft.com/en-us/answers/questions/5625466/need-guidance-to-how-to-delete-the-azure-storage-t">Need guidance to how to delete the Azure storage table data to cleanup my storage!</a> (Microsoft Q&amp;A, antwoord van een moderator met de aanduiding Microsoft External Staff)</li>
+<li id="b16"><a href="https://learn.microsoft.com/en-us/azure/storage/blobs/lifecycle-management-overview">Azure Blob Storage lifecycle management overview</a> (Microsoft Learn)</li>
+<li id="b17"><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/request-units">Request Units as a throughput and performance currency – Azure Cosmos DB</a> (Microsoft Learn)</li>
+<li id="b18"><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/free-tier">Lifetime Free Tier – Azure Cosmos DB</a> (Microsoft Learn)</li>
+<li id="b19"><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/serverless">Serverless Consumption-Based Account Type – Azure Cosmos DB</a> (Microsoft Learn)</li>
+<li id="b20"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Azure%20Cosmos%20DB%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20skuName%20eq%20%27RUs%27%20and%20meterName%20eq%20%27100%20RU%2Fs%27">Azure Retail Prices API: Azure Cosmos DB, 100 RU/s per uur, West Europe</a> (prijs in USD, opgevraagd op 19 december 2026)</li>
+<li id="b21"><a href="https://learn.microsoft.com/en-us/azure/azure-sql/database/logical-servers?view=azuresql">What is a server in Azure SQL Database?</a> (Microsoft Learn)</li>
+<li id="b22"><a href="https://learn.microsoft.com/en-us/azure/azure-sql/database/authentication-aad-configure?view=azuresql">Configure Microsoft Entra Authentication – Azure SQL Database</a> (Microsoft Learn)</li>
+<li id="b23"><a href="https://learn.microsoft.com/en-us/azure/azure-sql/database/free-tier?view=azuresql">Build and test apps with the Azure SQL Database free tier</a> (Microsoft Learn)</li>
+<li id="b24"><a href="https://learn.microsoft.com/en-us/azure/azure-sql/database/serverless-tier-auto-pause-resume?view=azuresql">Serverless auto-pause and auto-resume – Azure SQL Database</a> (Microsoft Learn)</li>
+<li id="b25"><a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27SQL%20Database%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20productName%20eq%20%27SQL%20Database%20Single%20Basic%27%20and%20skuName%20eq%20%27B%27">Azure Retail Prices API: SQL Database Single Basic, West Europe</a> (prijs in USD per dag, opgevraagd op 19 december 2026)</li>
+<li id="b26"><a href="https://learn.microsoft.com/en-us/azure/governance/resource-graph/choose-query-strategy">Choose the right query strategy for Azure Resource Graph</a> (Microsoft Learn)</li>
+<li id="b27"><a href="https://learn.microsoft.com/en-us/azure/storage/tables/scalability-targets">Scalability and performance targets for Table storage</a> (Microsoft Learn)</li>
+<li id="b28"><a href="https://azure.microsoft.com/en-us/pricing/details/storage/tables/">Azure Tables Storage Pricing</a> (Microsoft Azure) en <a href="https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20%27Storage%27%20and%20armRegionName%20eq%20%27westeurope%27%20and%20productName%20eq%20%27Tables%27%20and%20skuName%20eq%20%27Account%20Encrypted%20ZRS%27">Azure Retail Prices API: Tables, Account Encrypted ZRS, West Europe</a> (prijzen in USD, opgevraagd op 19 december 2026)</li>
+<li id="b29"><a href="https://www.microsoft.com/licensing/docs/view/Service-Level-Agreements-SLA-for-Online-Services">Service Level Agreement for Microsoft Online Services</a> (Microsoft, editie december 2026, onderdeel Storage Accounts). De automatische controle van deze site kan het Word-bestand niet lezen. Daarom staat het uittreksel in <span>een projectbestand</span>.</li>
+<li id="b30"><a href="https://learn.microsoft.com/en-us/azure/storage/common/account-encryption-key-create">Create an account that supports customer-managed keys for tables and queues – Azure Storage</a> (Microsoft Learn)</li>
+<li id="b31"><a href="https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels">Consistency levels in Azure Cosmos DB</a> (Microsoft Learn)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp en metingen van RISE</h3>
+<p class="klein">Deze documenten zijn nog niet gepubliceerd. De meetresultaten komen uit de proeven van 18 en 19 december 2026.</p>
+<ul class="bronnen">
+<li id="b-ontwerp">Ontwerp van RISE (projectdocument). Opslag: <span>het storage account van de Function-app</span>, <span>het gebruik van ZRS</span> en <span>de bewaartijd en de blobs</span>. Rijen en bescherming: <span>de rijen van VM's en pogingen</span> en <span>de bescherming tussen de primary en de standby</span>. Ronde: <span>de pagina's per ronde</span>, <span>de duur en het budget</span> en <span>het overslaan van een actie</span>. Aantallen: <span>de extra VM's bij 5.000 studenten</span>, <span>het aantal bewerkingen per examen</span> en <span>de eerdere schatting van 100.000 bewerkingen</span>. Alternatief: <span>Azure SQL Database</span>.</li>
+<li id="b-meting">Meetresultaat van de opslagtest: <span>resultaten van 19 december 2026</span>, <span>het testprogramma</span>, <span>de samenstelling van de rijen</span>. Installatieproef: <span>het resultaat</span> en <span>het kleinere experiment</span>. Timerproef: <span>de aantekeningen bij de timerproef</span>.</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 19 december 2026.</p>
+</footer>
+</body>
+</html>

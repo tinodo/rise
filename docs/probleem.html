@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Het probleem en het doel – RISE</title>
+<link rel="stylesheet" href="stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="index.html">Start</a>
+<a href="probleem.html" aria-current="page">Probleem en doel</a>
+<a href="werking.html">Hoe het werkt</a>
+<a href="keuzes.html">Keuzes</a>
+<a href="kosten.html">Kosten</a>
+<a href="metingen.html">Metingen</a>
+<a href="installeren.html">Installeren</a>
+<a href="begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>Het probleem en het doel</h1>
+<p class="lead">Een examen heeft een vast tijdstip. RISE moet ervoor zorgen dat op dat tijdstip voor elke student een werkende VM klaarstaat, zonder dat de instelling vooraf capaciteit reserveert.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>RISE is de voorlopige naam van een product dat nog in ontwerp is. Het moet een platform worden waarmee onderwijsinstellingen digitale examens kunnen organiseren en uitvoeren, in geïsoleerde, tijdelijke examenomgevingen op Azure Virtual Desktop (AVD).<sup class="ref"><a href="#b1">[1]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Het probleem: het kan gebeuren dat Azure op het moment van het examen in de gekozen regio geen capaciteit heeft voor de gekozen VM-size. Azure meldt dan een allocation failure, bijvoorbeeld bij het maken of starten van een VM of bij het wijzigen van de VM-size.<sup class="ref"><a href="#b2">[2]</a></sup> Zonder alternatief kan het examen dan niet doorgaan.</li>
+<li>RISE reserveert geen capaciteit. De engine plant het examen vooraf, maakt iets meer VM's dan er studenten zijn en wijkt zo nodig uit naar een andere VM-size, zone, regio of subscription.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>De engine is de basis van RISE: hij zet de VM's voor een examen klaar, controleert ze en ruimt ze daarna op. De rest van het platform komt later.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Stand van het project: er is een technisch ontwerp en er zijn kleine proeven gedaan (zie <a href="metingen.html">Metingen</a>). Er is nog geen werkend product.</li>
+</ul>
+</div>
+
+<h2 id="wordt">Wat RISE wordt</h2>
+<p>Op termijn moet RISE een platform worden waarmee een onderwijsinstelling examens kan plannen, voorbereiden, wijzigen, uitvoeren en afsluiten, zonder zelf voortdurend veel virtuele desktops beschikbaar te houden. RISE moet de infrastructuur automatisch voorbereiden, beschikbaar stellen en na het examen gecontroleerd opruimen. Het platform moet uiteindelijk geschikt zijn voor meerdere instellingen, met verschillende aantallen studenten, applicaties en beveiligingseisen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<h3>Wat nu is uitgewerkt</h3>
+<p>Het ontwerp werkt de basis uit: het klaarzetten van de VM's voor een examen, het controleren of ze werken en het opruimen daarna. Dat doet één kleine engine per instelling. Examenbeheer, schermen, het beheer van images en een beveiligde examenomgeving horen niet bij dit ontwerp. De engine laat er wel ruimte voor en heeft vaste koppelpunten.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<h2 id="probleem">Het probleem: capaciteit is er niet altijd</h2>
+<p>Voor het maken van een VM zijn quota en capaciteit nodig. Dat zijn twee verschillende zaken. Het quota is de toestemming van de subscription om resources te maken. Capaciteit is de infrastructuur die in een regio of zone beschikbaar is.<sup class="ref"><a href="#b3">[3]</a></sup> Een subscription kan dus genoeg quota hebben en toch geen VM kunnen maken. Voor standaard-VM's gelden per subscription en regio twee vCPU-quota tegelijk: een totaal voor de hele regio en een quota per VM-familie, zoals de D-serie.<sup class="ref"><a href="#b4">[4]</a></sup></p>
+<p>Microsoft beschrijft dat Azure soms een allocation failure meldt, omdat de vraag naar Azure-diensten in bepaalde regio's sterk is gegroeid. Voor een losse VM noemt Microsoft drie werkwijzen: opnieuw proberen, een andere VM-size kiezen of een andere regio of zone kiezen.<sup class="ref"><a href="#b2">[2]</a></sup> Een losse VM is een VM die niet in een availability set of proximity placement group zit.<sup class="ref"><a href="#b2">[2]</a></sup> Microsoft noemt ook on-demand capacity reservations, die capaciteit vooraf vasthouden.<sup class="ref"><a href="#b2">[2]</a></sup> Een voorbeeld van de melding is: “Allocation failed. We do not have sufficient capacity for the requested VM size in this region.”<sup class="ref"><a href="#b2">[2]</a></sup></p>
+<p>Voor een examen is dit een groot risico. Een examen heeft een harde deadline en honderden of duizenden studenten beginnen op hetzelfde tijdstip.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Wie wacht tot er capaciteit vrijkomt, loopt het risico dat het examen niet op tijd kan beginnen. Een oplossing die maar één VM-size en één regio gebruikt, heeft weinig mogelijkheden: opnieuw proberen of een andere zone kiezen. Daarom gebruikt RISE meerdere VM-sizes, zones en regio's.</p>
+
+<h2 id="reserveren">Waarom geen capacity reservations</h2>
+<p>Een capacity reservation houdt capaciteit voor een VM-size in een regio of zone vast.<sup class="ref"><a href="#b3">[3]</a></sup> Microsoft noemt het zelf als middel tegen allocation failures.<sup class="ref"><a href="#b2">[2]</a></sup> Het ontwerp van RISE gebruikt het niet. Dit zijn de redenen:</p>
+<ol>
+<li><strong>Het kost geld zolang het bestaat.</strong> Voor een reservering geldt hetzelfde tarief als voor de VM-size waarvoor zij capaciteit vasthoudt, ook als er geen VM's op draaien.<sup class="ref"><a href="#b3">[3]</a></sup> Zodra een VM de reservering gebruikt, betaal je alleen voor die VM en niet nog eens voor de reservering.<sup class="ref"><a href="#b3">[3]</a></sup> Een instelling die vooraf capaciteit reserveert, betaalt vanaf het moment van reserveren, ook zolang er geen examen draait.</li>
+<li><strong>De reservering zelf kan mislukken.</strong> Een reservering is zelf een aanvraag voor capaciteit. Heeft Azure die capaciteit niet, dan mislukt de reservering.<sup class="ref"><a href="#b3">[3]</a></sup> Wie pas kort voor het examen reserveert, kan dezelfde fout krijgen als wie op dat moment de VM's maakt. Wie veel eerder reserveert, betaalt vanaf dat moment, zoals bij de eerste reden.</li>
+<li><strong>Het is een uitgangspunt van het project.</strong> Het project heeft besloten geen capaciteit vast te houden. Zonder reservering betaalt de instelling niet voor vastgehouden capaciteit waar geen VM op draait. De VM's van een examen bestaan alleen van de voorbereiding tot het opruimen. De engine zelf heeft wel kleine vaste kosten, zie <a href="kosten.html">Kosten</a>.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+</ol>
+<p>De eerste twee redenen volgen uit de documentatie van Microsoft. De derde is een keuze van het project.</p>
+
+<h2 id="aanpak">Hoe RISE het aanpakt</h2>
+<p>RISE kijkt vooraf welke combinaties van regio, zone en VM-size de instelling kan gebruiken. Daarbij kijkt het naar het quota en naar beperkingen die Azure meldt. De engine verdeelt de VM's in het plan over de goedkoopste combinaties en rekent uit hoeveel extra VM's nodig zijn om de doelkans te halen. Die doelkans staat onder <a href="#doel">Het doel in cijfers</a>. Haalt geen samenstelling de doelkans, dan kiest de engine de samenstelling met de hoogste kans en meldt hij dat de doelkans niet wordt gehaald.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>De engine maakt iets meer VM's dan er studenten zijn. Lukt het maken in de ene combinatie niet, dan probeert hij een andere. Daarna controleert hij of elke VM werkt. Na het examen ruimt hij de VM's op, als het werk van de studenten veilig is. De stappen staan op <a href="werking.html">Hoe het werkt</a>.</p>
+
+<h2 id="doel">Het doel in cijfers</h2>
+<p>Dit zijn ontwerpdoelen en geen meetresultaten.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<ul>
+<li>Het doel per examen is een kans van 99,99% dat er genoeg VM's klaarkomen (de doelkans). De kans op te weinig VM's mag dan ten hoogste 0,01% zijn. Het rekenmodel van het ontwerp berekent per plan of dat lukt. Het model houdt rekening met onzekerheid over de kans dat een eerste poging om een VM klaar te krijgen mislukt. Een eerste poging telt als mislukt als de VM niet binnen het tijdvenster van zijn groep (batch) klaar is. Gegeven die kans mislukken de pogingen onafhankelijk van elkaar. Het model begint bij een gemiddelde van 2% voor die kans en past dat aan met de uitkomst van elke poging.</li>
+<li>Streefdoel over alle examens: minstens 99,9% van de examens heeft op de gereedheidsdeadline genoeg bruikbare VM's. Die deadline ligt een instelbare tijd vóór de starttijd van het examen. Bij dit doel tellen ook gemeenschappelijke oorzaken mee, zoals een probleem met een regio, een image of de identiteitsdienst. De extra VM's vangen de gevolgen van zulke oorzaken niet op.</li>
+<li>Een SLA is niet vastgesteld.</li>
+<li>Het streefdoel van 99,9% aantonen met 95% zekerheid vraagt 2.995 onafhankelijke, representatieve examens zonder een enkele mislukking. Dat kan pas bij klanten.</li>
+</ul>
+
+<h2 id="uitgangspunten">Uitgangspunten van het project</h2>
+<ul>
+<li>RISE wordt ontwikkeld binnen het Microsoft-ecosysteem: uitsluitend Microsoft-cloudservices en Microsoft-ontwikkeltechnologie, zoals .NET. Instellingen kunnen wel hun eigen examenapplicaties aanbieden, ook van derden.</li>
+<li>Azure Virtual Desktop is het uitgangspunt voor de examenomgevingen.</li>
+<li>De oplossing moet aansluiten op het Microsoft Cloud Adoption Framework en voldoen aan de principes van het Azure Well-Architected Framework. Ze houdt rekening met Azure landing zones.</li>
+<li>Beveiliging, privacy en integriteit worden niet opgeofferd om capaciteit te krijgen. Kostenoptimalisatie mag niet leiden tot een onaanvaardbaar groter risico dat een examen niet doorgaat.</li>
+</ul>
+<p>Voorlopig geldt deze volgorde van prioriteiten bij het afwegen van keuzes:<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<ol>
+<li>Tijdige beschikbaarheid van voldoende examencapaciteit.</li>
+<li>Continuïteit tijdens het examen.</li>
+<li>Integriteit en bescherming van examenwerk en studentgegevens.</li>
+<li>Beveiliging en isolatie van de examenomgeving.</li>
+<li>Schaalbaarheid.</li>
+<li>Beheerbaarheid en gebruiksgemak.</li>
+<li>Kostenefficiëntie.</li>
+</ol>
+
+<h2 id="onbekend">Wat nog niet bekend is</h2>
+<p>Hoe vaak Azure in de praktijk capaciteit tekortkomt voor deze VM-sizes, hoe goed de uitwijkroutes werken en wat een examen werkelijk kost, is nog niet gemeten. De uitkomsten van het rekenmodel, zoals het aantal extra VM's, zijn berekend uit het ontwerp en nog niet aangetoond in een echt examen. De streefpercentages zelf zijn een doel van het project.</p>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">Alle bronnen zijn bekeken op 19 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van RISE.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/overview">What is Azure Virtual Desktop?</a> (Microsoft Learn)</li>
+<li id="b2"><a href="https://learn.microsoft.com/en-us/troubleshoot/azure/virtual-machines/windows/allocation-failure">Troubleshooting Azure VM allocation failures</a> (Microsoft Learn)</li>
+<li id="b3"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/capacity-reservation-overview">On-demand capacity reservation in Azure</a> (Microsoft Learn)</li>
+<li id="b4"><a href="https://learn.microsoft.com/en-us/azure/quotas/per-vm-quota-requests">Increase VM-family vCPU quotas</a> (Microsoft Learn)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp van RISE</h3>
+<p class="klein">Deze documenten zijn nog niet gepubliceerd.</p>
+<ul class="bronnen">
+<li id="b-ontwerp">Visie, eisen en ontwerp van RISE (projectdocumenten). Doel: <span>de naam</span>, <span>het platform</span>, <span>de wensen voor later</span> en <span>het belangrijkste doel</span>. Uitgangspunten: <span>Microsoft-technologie</span>, <span>de frameworks van Microsoft</span> en <span>de voorlopige prioriteiten</span>. Eisen: <span>de doelkans en het streefdoel</span>. Ontwerp: <span>de grenzen van de basis</span>, <span>geen capacity reservations</span>, <span>het plan</span>, <span>de alternatieven</span> en <span>de aannames over uitval</span> en <span>het rekenmodel</span>.</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 19 december 2026.</p>
+</footer>
+</body>
+</html>

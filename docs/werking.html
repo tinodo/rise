@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hoe het werkt – RISE</title>
+<link rel="stylesheet" href="stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="index.html">Start</a>
+<a href="probleem.html">Probleem en doel</a>
+<a href="werking.html" aria-current="page">Hoe het werkt</a>
+<a href="keuzes.html">Keuzes</a>
+<a href="kosten.html">Kosten</a>
+<a href="metingen.html">Metingen</a>
+<a href="installeren.html">Installeren</a>
+<a href="begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>Hoe het werkt</h1>
+<p class="lead">Deze pagina beschrijft hoe de engine van RISE de omgeving voor een examen klaarzet, controleert en opruimt. De engine is geen examensysteem: het afnemen van het examen en het toezicht horen bij andere onderdelen van de applicatie.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Het is een ontwerp: de engine is nog niet gebouwd. Wat in een proef is getest, staat onder <a href="metingen.html">Metingen</a>.</p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>De engine is een kleine Function-app. Een timer start volgens het ontwerp standaard elke 15 seconden een ronde. In elke ronde vergelijkt de engine het plan met de resources in Azure en voert hij de benodigde stappen uit.<sup class="ref"><a href="#b1">[1]</a></sup><sup class="ref"><a href="#b2">[2]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Voor elk examen maakt de engine in Azure Virtual Desktop een of meer host pools en per student een VM, plus extra VM's voor het geval een VM niet werkt. De VM's komen in een resource group per examen, per subscription en regio.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Een VM telt pas mee als er bewijs is dat hij werkt. Het ontwerp vraagt bewijs voor zeven punten, onder meer dat AVD de VM als gezond meldt en dat een controle in de VM slaagt. De aanmelding van een student, het zevende punt, wordt op aparte test-VM's gecontroleerd en niet op elke VM.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Lukt het maken van een VM niet, dan probeert de engine alternatieven in een vaste volgorde. Eerst opnieuw, maar alleen na een tijdelijke fout. Daarna een andere zone, VM-size, regio of subscription.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Na het examen verwijdert de engine de resource groups van het examen, met alles erin, en ruimt hij de bijbehorende apparaten in Microsoft Entra ID op. Dat gebeurt alleen als het werk van de studenten veilig is of als een beheerder heeft verklaard dat er geen werk te bewaren is.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Valt de engine uit, dan kan een tweede engine (de standby) in een andere regio het werk overnemen. Dat heet een failover. Dit is ontworpen en nog niet in Azure getest. Een computermodel van de failover liet ook fouten zien. Zie <a href="metingen.html#failover">Metingen</a>.</li>
+</ul>
+</div>
+
+<h2 id="onderdelen">De onderdelen</h2>
+<p>Elke instelling krijgt een eigen exemplaar van RISE in haar eigen Azure-omgeving.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> De instelling is de organisatie die RISE gebruikt, bijvoorbeeld een universiteit. Een exemplaar bestaat uit deze onderdelen:</p>
+<div class="tabel">
+<table>
+<tr><th>Onderdeel</th><th>Wat het is</th><th>Wat het doet</th></tr>
+<tr><td>Engine (de primary)</td><td>Een Function-app op het Flex Consumption-plan, met één functie.<sup class="ref"><a href="#b1">[1]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td><td>Doet de rondes: leest opdrachten, leest de toestand in Azure, beslist en voert uit.</td></tr>
+<tr><td>Graph worker</td><td>Een aparte Function-app voor Microsoft Graph, met een eigen storage account.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td><td>Ruimt apparaten in Microsoft Entra ID op. Alleen dit onderdeel heeft Graph-rechten. Op de resources van de examens heeft het geen rechten. Het gebruikt alleen zijn eigen storage account. De engine geeft hem opdrachten via queues in dat account.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td></tr>
+<tr><td>Opslag</td><td>Een storage account per app.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td><td>Tabellen voor de toestand van examens en VM's, blobs voor plannen en archief en queues voor opdrachten. Zie <a href="opslag.html">Waar de engine zijn gegevens bewaart</a>.</td></tr>
+<tr><td>Metingen en alarmen</td><td>Application Insights, Log Analytics en Azure Monitor.</td><td>Verzamelen metingen en logs en sturen alarmen.</td></tr>
+<tr><td>Standby</td><td>Een tweede engine in een andere regio, met een eigen storage account.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td><td>Bewaakt de primary en kan bij uitval het werk overnemen.</td></tr>
+<tr><td>Examenomgeving</td><td>Een of meer subscriptions die alleen voor RISE-examens zijn.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></td><td>Hier staan de resource groups, host pools en VM's van de examens.</td></tr>
+</table>
+</div>
+<p>Het ontwerp kiest voor de graph worker het meest beperkte Graph-recht dat werkt. Of een recht dat beperkter is dan een recht op de hele tenant werkt, is nog niet vastgesteld.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<h2 id="stappen">De stappen van een examen</h2>
+<ol>
+<li><strong>De opdracht komt binnen.</strong> De aanvrager, een script of een applicatie van de instelling, zet een examenspecificatie of een opdracht als bericht op een queue van de engine. De engine heeft geen HTTP-eindpunt voor opdrachten: het eindpunt dat een Function-app zelf heeft, weigert inkomend verkeer. De engine leest de berichten in zijn ronde en zet de status in tabellen, die de aanvrager kan lezen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li><strong>De engine kiest waar de VM's komen.</strong> Eerst bepaalt hij welke combinaties van subscription, regio, zone en VM-size bruikbaar zijn. De instelling moet de combinaties mogen gebruiken en er moet quota zijn. Azure mag geen beperking melden. Een replica van het image moet er zijn of op tijd te maken zijn, en een controle vooraf moet laten zien dat het subnet werkt. Het quota garandeert niet dat Azure ook capaciteit heeft.<sup class="ref"><a href="#b3">[3]</a></sup> De engine sorteert de bruikbare combinaties op verwachte kosten per VM, inclusief mislukte pogingen, en verdeelt de VM's over de goedkoopste. Per combinatie geldt standaard een bovengrens van 50% van de VM's. Waar het kan, gebruikt de engine minstens twee combinaties, zodat niet alles afhangt van het allocatiegedrag van één combinatie.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li><strong>De engine berekent de extra VM's.</strong> Het doel is een kans van 99,99% dat er genoeg VM's zijn (de doelkans). Daarvoor rekent de engine uit hoeveel extra VM's nodig zijn. Haalt geen samenstelling de doelkans, dan kiest hij de samenstelling met de hoogste kans en meldt hij dat de kans onder het doel blijft. Voor 1.000 studenten en zonder bruikbare meetgegevens begint het ontwerp met 132 extra VM's (13,2%). Dat aantal daalt naarmate meer vergelijkbare eerste pogingen zonder fout zijn gelukt, maar blijft standaard minstens 2% van het aantal studenten. Dit zijn berekeningen van het ontwerp en geen metingen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li><strong>Het image staat klaar.</strong> Een examen gebruikt één vaste versie van het image uit een Azure Compute Gallery. De engine controleert vóór het maken van VM's of die versie in elke gekozen regio is gerepliceerd.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Een gallery kan een image naar meerdere regio's repliceren, en het aantal replica's is in te stellen.<sup class="ref"><a href="#b4">[4]</a></sup></li>
+<li><strong>De examenomgeving wordt gemaakt.</strong> Per examen maakt de engine in elke gekozen subscription en regio een resource group. Dat is een container voor resources die bij elkaar horen.<sup class="ref"><a href="#b5">[5]</a></sup> De VM's komen in die groepen. De host pools, hun application groups en de workspace van Azure Virtual Desktop komen in de resource group van het examen in de primaire subscription voor examens.
+<p>Een host pool krijgt standaard hoogstens 5.000 VM's. Dat aantal is instelbaar; het ontwerp noemt 10.000 als grens van het platform. Een groter examen krijgt meer host pools. Elke host pool krijgt één application group en het examen krijgt één workspace.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Een application group hoort bij één host pool.<sup class="ref"><a href="#b11">[11]</a></sup> Het zijn personal host pools. In een personal host pool krijgt een gebruiker een persoonlijk bureaublad. Bij automatische toewijzing gebeurt dat bij de eerste verbinding.<sup class="ref"><a href="#b6">[6]</a></sup></p></li>
+<li><strong>De VM's worden gemaakt.</strong> Per student maakt de engine een netwerkinterface, een VM en extensies, met rechtstreekse aanroepen naar Azure Resource Manager (ARM). Elke resource heeft bij de eerste poging een vaste naam. Een tweede aanroep voor dezelfde VM, in dezelfde resource group en met dezelfde poging, maakt daarom geen tweede VM.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup>
+<p>ARM begrenst het aantal aanroepen met een token bucket, per regio, per subscription, per service principal en per soort bewerking.<sup class="ref"><a href="#b7">[7]</a></sup> De resource providers voor Compute en Network hebben eigen limieten, per subscription en regio.<sup class="ref"><a href="#b7">[7]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> De engine houdt standaard 80% van de gedocumenteerde limiet aan. Hij rekent uit hoe lang het uitrollen van alle VM's daardoor duurt (de spreidingstijd) en maakt ze in groepen, verspreid over die tijd.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> De tijd die elke VM daarna nodig heeft om gereed te zijn, komt daar nog bij. Of dit tempo in de praktijk voldoende is, is nog niet op de schaal van een echt examen gemeten.</p></li>
+<li><strong>De engine controleert elke VM.</strong> Het ontwerp telt een VM pas als gereed als er bewijs is voor zeven punten:<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup>
+<ol>
+<li>De VM is gemaakt.</li>
+<li>De VM draait en alle extensies zijn geslaagd.</li>
+<li>Het netwerk en de identiteit kloppen.</li>
+<li>De session host is bij AVD geregistreerd, heeft de status Available en alle gezondheidscontroles zijn geslaagd. Hij zit in de juiste host pool en het aantal sessies blijft binnen de limiet.</li>
+<li>De programma's zijn getest.</li>
+<li>De opslag voor de gebruiker is bereikbaar.</li>
+<li>Aanmelden lukt en levert een werkend bureaublad op.</li>
+</ol>
+AVD geeft per session host de uitkomsten van zijn gezondheidscontroles.<sup class="ref"><a href="#b8">[8]</a></sup> Daarnaast voert de engine een controle uit in de VM zelf: met Run Command laat Azure een script in de VM uitvoeren via de VM-agent.<sup class="ref"><a href="#b9">[9]</a></sup> De aanmelding van een student (punt 7) wordt niet op elke VM getest, want de eerste aanmelding legt de toewijzing vast.<sup class="ref"><a href="#b6">[6]</a></sup> Daarvoor gebruikt de engine een paar test-VM's in een eigen host pool. Of die aanmelding betrouwbaar automatisch te testen is, is nog niet vastgesteld. Zolang de aanmelding niet betrouwbaar automatisch wordt getest, is punt 7 niet met een eigen test van die aanmelding vastgesteld. Het ontwerp noemt punt 7 dan afgeleid.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li><strong>De VM's gaan in drain mode tot ze zijn gecontroleerd.</strong> Bij automatische toewijzing wordt een student bij de eerste verbinding gekoppeld aan een beschikbare VM die nog niet aan iemand is toegewezen.<sup class="ref"><a href="#b6">[6]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Dat kan een VM zijn die nog niet is gecontroleerd. Zodra een VM zich registreert, zet de engine die VM daarom in drain mode en controleert hij in Azure of de instelling is toegepast. Een VM in drain mode neemt geen nieuwe sessies aan.<sup class="ref"><a href="#b10">[10]</a></sup> Alleen een VM waarvoor de punten 1 tot en met 6 zijn aangetoond, gaat uit drain mode.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li><strong>Studenten krijgen toegang.</strong> De studentgroep krijgt pas op het toegangsmoment toegang. Daarvoor krijgt ze twee rollen. Desktop Virtualization User krijgt ze op elke application group van de host pools voor studenten. Virtual Machine User Login krijgt ze op elke resource group met VM's van het examen, nooit op een bredere scope. Het ontwerp stelt voor dat moment standaard op 15 minuten voor de start te zetten, omdat het tot 10 minuten kan duren voordat een roltoewijzing werkt.<sup class="ref"><a href="#b13">[13]</a></sup> De engine wacht met het toegangsmoment tot elke VM die nog niet is gecontroleerd, in drain mode staat.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup>
+<p>Een vervangende VM die daarna wordt geregistreerd, is kort beschikbaar totdat de engine hem in drain mode heeft gezet. Daarom leest de engine dan elke 3 seconden de session hosts van de host pool, binnen het tijdbudget van een ronde. Dat is geen structurele garantie. Voor de personal host pools van RISE is voor zover bekend geen instelling om een VM al bij de registratie in drain mode te zetten, maar dat is niet vastgesteld. Bij session host configuration bestaat zo'n instelling wel, maar die kan alleen met pooled host pools.<sup class="ref"><a href="#b12">[12]</a></sup> Een proef moet nog laten zien dat bij gelijktijdige eerste aanmeldingen en vervangingen geen student op een niet-gecontroleerde VM terechtkomt.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p></li>
+<li><strong>Tot de start.</strong> Valt een VM uit of is hij niet op tijd klaar, dan telt een extra VM die al klaar is als gewone VM. Zijn er dan nog te weinig VM's, dan probeert de engine een nieuwe VM onder een nieuwe naam te maken. Dat doet hij zolang er tijd is en de volgorde van alternatieven nog een stap heeft. Lukt dat niet meer, dan waarschuwt hij een beheerder.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li><strong>Opruimen.</strong> Het opruimen begint pas na het einde van het examen, plus de verlenging en de bewaartijd. Zolang het deel van de applicatie dat het werk van de studenten bewaart, niet heeft gemeld dat dat werk veilig is, verwijdert de engine niets dat werk kan bevatten. Alleen een beheerder kan verklaren dat een examen geen werk bevat, bijvoorbeeld bij een testexamen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup>
+<p>Daarna koppelt de engine de application groups los van de workspace en zet hij alle VM's in drain mode. Dan verwijdert hij per subscription en regio de resource group van het examen. Een resource group verwijderen verwijdert ook alle resources erin.<sup class="ref"><a href="#b5">[5]</a></sup> De engine doet dat alleen als de naam en de tags van de groep kloppen en hij vlak voor de aanroep de eigenaarstag opnieuw heeft gelezen. Pas als vaststaat dat de VM's zijn verwijderd, ruimt de graph worker de bijbehorende apparaten in Microsoft Entra ID op. Hangt de verwijdering van de resource group, dan volgt een alarm en blijven de apparaten staan tot vaststaat dat de VM's weg zijn.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p></li>
+</ol>
+
+<h2 id="uitwijken">Als het maken van een VM niet lukt</h2>
+<p>Na een mislukte poging bepaalt de engine of de fout tijdelijk is of blijvend voor die combinatie van regio, zone en VM-size. Daarna volgt de eerstvolgende stap van deze volgorde. Elke stap mag alleen als de instelling daarvoor de nodige rechten heeft en de gekozen alternatieven gelijkwaardig zijn. Bij een blijvende weigering slaat de engine de eerste stap over.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<ol>
+<li>Opnieuw proberen met dezelfde combinatie, na een korte wachttijd. Dit gebeurt alleen bij tijdelijke fouten en hooguit een ingesteld aantal keer.</li>
+<li>Een andere zone in dezelfde regio en subscription.</li>
+<li>Een andere VM-size uit dezelfde klasse van gelijkwaardige VM-sizes, in dezelfde regio.</li>
+<li>Een andere regio. Het image en een subnet moeten daar klaarstaan.</li>
+<li>Een andere subscription waarvoor de instelling de benodigde rechten en voldoende quota heeft.</li>
+<li>De extra VM's gebruiken: extra VM's die al klaar zijn gemeld, tellen als gewone VM's.</li>
+<li>De rest van de uitrol opnieuw plannen op basis van het tekort.</li>
+<li>Een beheerder waarschuwen, met de opties, de kosten en de resterende tijd.</li>
+</ol>
+<p>Een VM die niet goed werkt, vervangt de engine door een nieuwe VM met een nieuwe naam, zolang er tijd is en de volgorde van alternatieven nog een stap heeft. De engine gebruikt de oude VM niet meer en ruimt hem later op. Mislukt een groep VM's bij een combinatie van regio, zone en VM-size, dan maakt de engine met die combinatie geen volgende groep.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<h2 id="ronde">Een ronde van de engine</h2>
+<p>De engine heeft één functie, met een timer. Het ontwerp stelt de timer standaard in op 15 seconden voor de primary en op 30 seconden voor de standby.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Volgens de documentatie voert Azure Functions een timerfunctie op één instantie tegelijk uit en start het haar niet opnieuw zolang een uitvoering loopt.<sup class="ref"><a href="#b2">[2]</a></sup> Een ronde kan daardoor later beginnen dan gepland. Een ronde mag volgens het ontwerp hooguit 25 seconden duren. Blijft er werk liggen, dan volgt het in de volgende ronde, met de vroegste deadline eerst. In een ronde doet de primary dit:</p>
+<ul>
+<li>Hij schrijft zijn heartbeat. Elke 30 seconden zet hij daarvoor een tag op de resource group van de engine. De standby leest die tag.</li>
+<li>Hij leest de opdrachten uit de queues, eerst die van beheerders.</li>
+<li>Hij kiest de examens die bezig zijn of binnenkort beginnen, met de vroegste deadline eerst.</li>
+<li>Per examen leest hij wat er in Azure staat (de VM's en de session hosts), bepaalt hij wat er moet gebeuren en voert hij dat uit. Voor elke actie legt hij eerst in de tabel vast dat hij de actie gaat uitvoeren, met een voorwaardelijke wijziging (zie <a href="opslag.html">Opslag</a>). Daarna roept hij Azure aan.</li>
+<li>Hij legt elke overgang vast als gebeurtenis voor de metingen.</li>
+<li>Elk uur doet hij onderhoud, zoals het archiveren en verwijderen van oude gegevens.</li>
+</ul>
+<p>De standby doet in zijn ronde twee dingen. Hij bewaart de opdrachten van de aanvragers zonder ze uit te voeren, en hij bewaakt de primary.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>Valt de engine midden in een ronde uit, dan hoeft volgens het ontwerp niets te worden hersteld. In de volgende ronde leest de engine de toestand en gaat hij verder. Een VM die al is aangemaakt maar niet is vastgelegd, zoekt hij eerst op naam op voordat hij een nieuwe maakt. Dit is nog niet in Azure getest.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<h2 id="uitval">Als de engine zelf uitvalt</h2>
+<ul>
+<li>Valt een instantie uit of wordt die herstart, dan leest de engine in de volgende ronde de toestand en gaat hij verder. Het ontwerp rekent erop dat dit hooguit één ronde kost.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> In de timerproef begon de eerste ronde 10,5 tot 12,4 seconden na het einde van de herstartopdracht. Na het weer starten van de gestopte app was dat 25,5 tot 26,0 seconden. Die tijden tellen de periode niet mee waarin de app uit stond. Het langste interval tussen twee rondes was 105,3 en 195,1 seconden. Zie <a href="metingen.html#timer">Metingen</a>.</li>
+<li>De gegevens staan in een storage account met ZRS, waar de regio zones heeft, en anders met LRS. Elke engine heeft een eigen storage account (zie <a href="opslag.html">Opslag</a>).<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>De standby draait in een andere regio. De aanvrager biedt elke opdracht aan beide engines aan. Lukt dat bij één engine niet, dan meldt de aanvrager een fout en herhaalt hij de opdracht. De standby bewaart de opdrachten in volgorde en voert ze niet uit.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+</ul>
+
+<p>De standby neemt examens over in twee gevallen. De tijden hieronder zijn standaardwaarden van het ontwerp en zijn in te stellen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<ul>
+<li>De standby leest in elke ronde de heartbeat-tag van de primary. Is de tag bij twee opeenvolgende geslaagde leesacties ouder dan 120 seconden, dan neemt de standby de examens over die binnenkort beginnen of al lopen. Een tag die niet te lezen is, bijvoorbeeld door een fout of een time-out, telt niet als uitval.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Het geplande startmoment van de uitrol van een gespiegeld examen is meer dan 60 seconden geleden en het examen is niet gepauzeerd en niet geannuleerd. Bovendien bestaat in Azure nog geen resource group van het examen met een eigenaar. De standby meldt dat dan en neemt na nog 60 seconden over, tenzij de primary de groep in die tijd maakt. Dat gebeurt ook als de primary nog draait en een verse heartbeat schrijft.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+</ul>
+<p>Heeft een examen een gat in de gespiegelde opdrachten, of een opdracht die op een eerdere opdracht wacht, dan neemt de standby het examen niet automatisch over. Hij meldt dat het examen niet automatisch kan worden overgenomen en wacht op een beheerder.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Een laatste opdracht die maar één engine bereikte, laat geen gat achter. Daarom publiceert de primary per examen het laatst toegepaste volgnummer in een tag. Zolang de primary dat volgnummer nog niet heeft gepubliceerd, is een achterstand niet te zien.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Dat gebeurde in het computermodel in 663 van de 1.000 runs van het scenario met een annulering die alleen de primary bereikte. De standby nam dan het examen over zonder die annulering te kennen. Zie <a href="metingen.html#failover">Metingen</a>.</p>
+
+<p>Een failover gaat in deze volgorde:</p>
+<ol>
+<li>De standby legt vast dat hij de eigenaar van het examen is. Welke engine een examen uitvoert, staat in een tag met een volgnummer (epoch) op de resource group van het examen. De standby zet zijn eigen naam en het volgende volgnummer in die tag en leest de tag terug. Bestaat de resource group nog niet, dan maakt hij de groep met die tag in één aanroep. Staat er een andere eigenaar, dan stopt hij voor dit examen.</li>
+<li>Hij leest de VM's, session hosts en host pools van het examen uit Azure en bouwt zijn administratie opnieuw op, zonder iets te wijzigen.</li>
+<li>Hij gaat verder met het aanmaken en vervangen van VM's en met het instellen van drain mode. Een vervanging plant hij pas nadat hij minstens één ronde na het vastleggen van zijn eigenaarschap de tag opnieuw heeft gelezen en nog steeds de eigenaar is.</li>
+<li>Verwijderen door de standby kan pas 90 seconden nadat hij het examen heeft overgenomen, en alleen voor een examen in de opruimfase. Automatisch verwijderen vraagt ook dat de instelling voor opruimen door de standby is ingeschakeld. In de eerste versies is die instelling uitgeschakeld, tot de proeven en de generale repetitie zijn geslaagd. De standby meldt dan dat het opruimen op bevestiging wacht. Hij ruimt pas op nadat een beheerder daarvoor toestemming geeft met de opdracht Promote.</li>
+</ol>
+<p>Een tag is geen slot. Azure werkt een tag zonder voorwaarde bij, dus twee engines kunnen kort tegelijk denken dat zij de eigenaar zijn. Een eerste poging voor een VM heeft een vaste naam in een vaste resource group. Twee engines die dezelfde VM tegelijk maken, maken er daarom samen één. Een vervangende VM krijgt een nieuwe naam. Twee engines die dezelfde VM-plek tegelijk vervangen, kunnen daarom allebei een VM maken. Het ontwerp verwacht hooguit een enkele dubbele vervanging. Volgens het ontwerp valt die VM onder de extra VM's en verdwijnt hij met de resource group. Zolang hij bestaat, kost hij wel VM-uren.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>Het doel is dat de standby binnen 5 minuten na de storing de eerste veilige handeling uitvoert. Dat is een handeling die niets verwijdert, zoals het maken van een VM. Het ontwerp schat dat op ongeveer 165 tot 200 seconden na de laatste heartbeat. Dat is een schatting en geen bovengrens.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+<p>Dit is ontworpen en nog niet in Azure getest. In een computermodel zonder Azure is de failover nagebootst. Het model liet ook fouten zien, onder meer een dubbele VM en tijdgrenzen die niet altijd werden gehaald. Zie <a href="metingen.html#failover">Metingen</a>.</p>
+
+<h2 id="onbekend">Wat nog niet bekend is</h2>
+<ul>
+<li>Of de aanmelding van een student automatisch te testen is.</li>
+<li>Of toewijzing en drain mode van AVD bij veel gelijktijdige aanmeldingen werken zoals bedoeld, met echte clients.</li>
+<li>Hoe snel Azure de aanvragen accepteert als honderden VM's tegelijk worden gemaakt.</li>
+<li>Of de standby en de failover in Azure werken.</li>
+<li>Of een Graph-recht dat beperkter is dan een recht op de hele tenant genoeg is om apparaten te verwijderen.</li>
+<li>Hoe studenten bij een examen met meer dan één host pool bij een VM terechtkomen. Het ontwerp geeft de studentgroep één toewijzing per application group en beschrijft de verdeling niet.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Of de installatie werkt. De knop is niet getest en het uitrollen van de code met een identiteit gaf een 403-fout. Zie <a href="installeren.html">Installeren</a>.</li>
+</ul>
+<p>Wat wel is gemeten, staat onder <a href="metingen.html">Metingen</a>.</p>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">Alle bronnen zijn bekeken op 19 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van RISE.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan">Azure Functions Flex Consumption plan hosting</a> (Microsoft Learn)</li>
+<li id="b2"><a href="https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-timer">Timer trigger for Azure Functions</a> (Microsoft Learn)</li>
+<li id="b3"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/capacity-reservation-overview">On-demand capacity reservation in Azure</a> (Microsoft Learn)</li>
+<li id="b4"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/azure-compute-gallery">Overview of Azure Compute Gallery</a> (Microsoft Learn)</li>
+<li id="b5"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/overview">What is Azure Resource Manager?</a> (Microsoft Learn)</li>
+<li id="b6"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/configure-host-pool-personal-desktop-assignment-type">Configure personal desktop assignment type – Azure Virtual Desktop</a> (Microsoft Learn)</li>
+<li id="b7"><a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/request-limits-and-throttling">Understand how Azure Resource Manager throttles requests</a> (Microsoft Learn)</li>
+<li id="b8"><a href="https://learn.microsoft.com/en-us/rest/api/desktopvirtualization/session-hosts/get?view=rest-desktopvirtualization-2026-04-16">Session Hosts – Get (REST API, Azure Desktop Virtualization)</a> (Microsoft Learn)</li>
+<li id="b9"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/windows/run-command-managed">Run scripts in a Windows VM in Azure using managed Run Commands</a> (Microsoft Learn)</li>
+<li id="b10"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/drain-mode">Drain session hosts for maintenance in Azure Virtual Desktop</a> (Microsoft Learn)</li>
+<li id="b11"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/terminology">Azure Virtual Desktop terminology</a> (Microsoft Learn)</li>
+<li id="b12"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/host-pool-management-approaches">Host pool management approaches – Azure Virtual Desktop</a> (Microsoft Learn)</li>
+<li id="b13"><a href="https://learn.microsoft.com/en-us/azure/role-based-access-control/troubleshooting">Troubleshoot Azure RBAC</a> (Microsoft Learn)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp van RISE</h3>
+<p class="klein">Dit document is nog niet gepubliceerd.</p>
+<ul class="bronnen">
+<li id="b-ontwerp">Ontwerp van RISE (projectdocument).
+<ul>
+<li><span>De engine is geen examensysteem</span>. Onderdelen: <span>het exemplaar per instelling</span>, <span>de engine met één functie</span>, <span>de graph worker</span>, <span>het meest beperkte Graph-recht</span>, <span>de storage accounts</span>, <span>ZRS of LRS</span> en <span>de subscriptions voor examens</span>.</li>
+<li>Ronde: <span>de timerintervallen</span>, <span>het vergelijken met Azure</span>, <span>wat een ronde doet</span> en <span>het herstel na een uitval</span>.</li>
+<li>Opdrachten: <span>het eindpunt van de Function-app</span>, <span>de queue en de tabellen</span> en <span>het aanbieden aan beide engines</span>.</li>
+<li>Plan: <span>de keuze van de combinaties</span>, <span>de extra VM's en de doelkans</span> en <span>de versie van het image</span>.</li>
+<li>Examenomgeving: <span>de resource groups</span>, <span>de host pools</span> en <span>het maken van VM's in groepen</span>.</li>
+<li>Controle en toegang: <span>de zeven punten</span>, <span>de controle in de VM</span>, <span>de test-VM's</span> en <span>drain mode en het toegangsmoment</span>.</li>
+<li>Als het maken niet lukt: <span>de volgorde van alternatieven</span>, <span>de extra VM's en het tekort</span> en <span>een mislukte VM</span>.</li>
+<li>Opruimen: <span>het begin en het werk van studenten</span>, <span>het verwijderen van de resource group</span> en <span>de apparaten in Microsoft Entra ID</span>.</li>
+<li>Failover: <span>ontworpen, niet aangetoond</span>, <span>uitval van de primary</span>, <span>een gemiste start</span>, <span>een gat in de opdrachten</span> en <span>de volgorde van een failover</span>.</li>
+<li>Daarna: <span>het verwijderen door de standby</span>, <span>een tag als eigenaar</span>, <span>dubbele VM's</span> en <span>de schatting van de tijd</span>.</li>
+</ul>
+</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 19 december 2026.</p>
+</footer>
+</body>
+</html>

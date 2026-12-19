@@ -1,0 +1,69 @@
+:root {
+  --ink: #1b1f24;
+  --mute: #59636e;
+  --line: #d0d7de;
+  --bg: #f6f8fa;
+  --card: #ffffff;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --warnbg: #fff8e1;
+  --info: #0b6bcb;
+  --infobg: #eef5fd;
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: 70px; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 17px/1.65 "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+.wrap { max-width: 900px; margin: 0 auto; }
+.top { background: var(--card); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+.top .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 22px; padding: 10px 20px; }
+.brand { font-weight: 700; font-size: 20px; color: var(--ink); text-decoration: none; }
+.top nav { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 15px; }
+.top nav a { color: var(--mute); text-decoration: none; padding: 2px 0; border-bottom: 2px solid transparent; }
+.top nav a:hover { color: var(--ink); }
+.top nav a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--info); font-weight: 600; }
+main.wrap { padding: 26px 20px 70px; }
+h1 { font-size: 32px; line-height: 1.2; margin: 0 0 8px; }
+h2 { font-size: 23px; margin: 40px 0 8px; padding-top: 12px; border-top: 2px solid var(--line); }
+h3 { font-size: 18.5px; margin: 24px 0 4px; }
+p { margin: 10px 0; }
+ul, ol { margin: 8px 0 8px 22px; padding: 0; }
+li { margin: 7px 0; }
+.lead { font-size: 18.5px; color: var(--mute); }
+.kort { background: var(--card); border: 1px solid var(--line); border-left: 6px solid var(--ok); border-radius: 8px; padding: 6px 22px 12px; margin: 20px 0; }
+.kort h2 { border: 0; margin: 12px 0 4px; padding: 0; font-size: 21px; }
+.kort li { margin: 9px 0; }
+.let-op { background: var(--warnbg); border: 1px solid #ecd9a0; border-left: 6px solid var(--warn); border-radius: 8px; padding: 4px 20px 8px; margin: 16px 0; }
+.noot { background: var(--infobg); border: 1px solid #c5dcf5; border-left: 6px solid var(--info); border-radius: 8px; padding: 4px 20px 8px; margin: 16px 0; }
+.tabel { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; background: var(--card); margin: 14px 0; font-size: 16px; }
+th, td { border: 1px solid var(--line); padding: 8px 12px; text-align: left; vertical-align: top; }
+th { background: #eef1f4; }
+td ul { margin: 4px 0 4px 18px; }
+code { background: #eef1f4; border-radius: 4px; padding: 1px 5px; font: 14.5px Consolas, "Courier New", monospace; }
+a { color: var(--info); }
+sup.ref { font-size: 12px; line-height: 0; }
+sup.ref a { text-decoration: none; padding: 0 1px; }
+ol.bronnen { padding-left: 26px; font-size: 15.5px; }
+ol.bronnen li { margin: 9px 0; }
+ul.bronnen { list-style: none; padding-left: 0; font-size: 15.5px; }
+ul.bronnen li { margin: 9px 0; }
+.klein { font-size: 14.5px; color: var(--mute); }
+dl.begrippen { margin: 10px 0; }
+dl.begrippen dt { font-weight: 600; margin: 18px 0 2px; scroll-margin-top: 70px; }
+dl.begrippen dd { margin: 0 0 0 0; }
+footer { border-top: 1px solid var(--line); color: var(--mute); font-size: 14.5px; padding: 18px 20px 40px; max-width: 900px; margin: 0 auto; }
+a:focus-visible { outline: 3px solid var(--info); outline-offset: 2px; }
+@media (max-width: 640px) {
+  body { font-size: 16px; }
+  h1 { font-size: 27px; }
+  table { font-size: 15px; }
+}
+@media print {
+  .top { position: static; }
+  body { background: #fff; }
+}

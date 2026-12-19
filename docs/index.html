@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RISE – documentatie</title>
+<link rel="stylesheet" href="stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="index.html" aria-current="page">Start</a>
+<a href="probleem.html">Probleem en doel</a>
+<a href="werking.html">Hoe het werkt</a>
+<a href="keuzes.html">Keuzes</a>
+<a href="kosten.html">Kosten</a>
+<a href="metingen.html">Metingen</a>
+<a href="installeren.html">Installeren</a>
+<a href="begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>RISE</h1>
+<p class="lead">Reliable Infrastructure for Scalable Examinations. RISE is de voorlopige naam van een product dat nog in ontwerp is. Het moet een platform worden waarmee universiteiten, hogescholen en mogelijk andere onderwijsinstellingen digitale examens kunnen organiseren en uitvoeren, in geïsoleerde, tijdelijke examenomgevingen op Azure Virtual Desktop (AVD).<sup class="ref"><a href="#b1">[1]</a></sup><sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>Het belangrijkste doel van RISE is dat een gepland examen op het afgesproken tijdstip kan plaatsvinden. Dat geldt ook als Azure in de gekozen regio onvoldoende capaciteit voor de gekozen VM-size heeft. Daarvoor moet er voor elke student een werkende VM klaarstaan.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Wat er nu is: een ontwerp van de engine, de basis van RISE, en een aantal kleine proeven. De engine moet de VM's voor een examen klaarzetten, controleren en daarna opruimen. Er is nog geen werkend product.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup><sup class="ref"><a href="#b-meting">[meting]</a></sup></li>
+<li>Wat nog moet komen: de rest van het platform, zoals een applicatie voor het beheer van examens. Het ontwerp van de engine laat daar ruimte voor: de applicatie geeft opdrachten via een queue, zonder dat de engine verandert.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+</ul>
+</div>
+
+<h2 id="beginnen">Waar je kunt beginnen</h2>
+<ul>
+<li><a href="probleem.html">Probleem en doel</a>: waarom een examen kan mislukken door gebrek aan capaciteit en wat RISE daaraan doet.</li>
+<li><a href="werking.html">Hoe het werkt</a>: de stappen van een examen, van opdracht tot opruimen.</li>
+<li><a href="keuzes.html">Keuzes</a>: welke Azure-diensten zijn gekozen, welke alternatieven zijn afgevallen en waarom.</li>
+<li><a href="opslag.html">Waar de engine zijn gegevens bewaart</a>: welke gegevens de engine bewaart en waarom in tabellen van een storage account en niet in Cosmos DB.</li>
+<li><a href="durable.html">Waarom een timer en geen Durable Functions</a>: waarom de engine met een timer werkt.</li>
+<li><a href="kosten.html">Kosten</a>: wat een examen en de engine kosten, en waar de kosten zitten.</li>
+<li><a href="metingen.html">Metingen</a>: wat in de proeven is gemeten en wat nog niet.</li>
+<li><a href="installeren.html">Installeren</a>: hoe de installatie met de knop “Deploy to Azure” moet gaan en wat daarvan al is getest.</li>
+<li><a href="begrippen.html">Begrippen</a>: uitleg van de termen die op deze pagina's voorkomen.</li>
+</ul>
+
+<h2 id="opbouw">Hoe deze documentatie is opgebouwd</h2>
+<ul>
+<li>Een uitspraak over Azure of over een Microsoft-dienst heeft een nummer tussen vierkante haken, zoals [1]. Onderaan de pagina staat bij dat nummer de bron, meestal een pagina van Microsoft Learn. Alle bronnen zijn bekeken op de datum die onderaan de pagina staat.</li>
+<li>Bij een uitspraak over het ontwerp van RISE staat [ontwerp]. Bij een uitspraak over een meting staat [meting] of een verwijzing naar de pagina Metingen. Wat niet uit een bron komt, hoort bij het ontwerp van RISE.</li>
+<li>De meetresultaten en hun beperkingen staan op de pagina <a href="metingen.html">Metingen</a> en bij de keuzes waarop de metingen betrekking hebben.</li>
+<li>Wat niet bekend is, staat als “nog niet bekend”. Het is dan niet gemeten of niet gevonden.</li>
+</ul>
+
+<h2 id="status">Stand van het project</h2>
+<p>Er is een technisch ontwerp van de engine. Een aantal onderdelen is in kleine proeven getest, soms in Azure en soms in een computermodel. De proeven lieten ook punten zien waarop het ontwerp nog niet klopt of nog niet getest is. Zo lukte het uitrollen van de code in een proef alleen met een connection string en ingeschakelde account keys. Met een identiteit gaf het een 403-fout. Het computermodel van de failover liet ook fouten zien. Zie <a href="metingen.html">Metingen</a> en <a href="installeren.html">Installeren</a>. De engine is nog niet gebouwd.<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">De bron is bekeken op 19 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van RISE.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/overview">What is Azure Virtual Desktop?</a> (Microsoft Learn)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp en metingen van RISE</h3>
+<p class="klein">Deze documenten zijn nog niet gepubliceerd.</p>
+<ul class="bronnen">
+<li id="b-ontwerp">Visie en ontwerp van RISE (projectdocumenten): <span>de naam</span>, <span>het platform</span>, <span>de examenomgevingen</span>, <span>het belangrijkste doel</span> en <span>de rest van het platform</span>.</li>
+<li id="b-meting">Meetresultaten van de proeven: <span>het uitrollen van de code</span> en <span>de failover in een computermodel</span>.</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 19 december 2026.</p>
+</footer>
+</body>
+</html>
