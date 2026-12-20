@@ -33,7 +33,7 @@
 <tr><td><a href="#opslag">Opslag in tabellen</a></td><td>Binnen de grens</td><td>Bij 10 nagebootste examens van elk 5.000 rijen duurde het opslagwerk van de langste testronde 7,92 seconden. De grens voor een hele ronde van de engine is 25 seconden.</td></tr>
 <tr><td><a href="#timer">Timer</a></td><td>Deels niet gehaald</td><td>De proef duurde 61,7 minuten en bevatte vier verstoringen. Bij de app van 512 MB startte bij 91,1% van de geplande momenten binnen 7,5 seconden voor of na dat moment een ronde. Bij de app van 2 GB was dat 87,4%. De eis van het ontwerp is anders: bij minstens 99,9% van de rondes hoogstens 20 seconden afwijking van het geplande tijdstip. Of die eis is gehaald, is niet precies te zeggen. De eis dat het interval tussen twee rondes nooit langer is dan 60 seconden is niet gehaald. De eis dat een ronde binnen 60 seconden zichtbaar is in Application Insights is bij de app van 512 MB niet gehaald, bij de app van 2 GB wel. De proef draaide met account keys. Een proef van een week loopt nog.</td></tr>
 <tr><td><a href="#failover">Failover in een computermodel</a></td><td>Fouten gevonden</td><td>Elke geteste regel bleek nodig. Het model vond ook fouten: onder meer een dubbele VM, een opdracht die maar één engine bereikte en tijdgrenzen die niet altijd werden gehaald. In Azure is de failover niet getest.</td></tr>
-<tr><td><a href="#installatie">Installatie met een sjabloon</a></td><td>Niet gelukt</td><td>De infrastructuur werd aangemaakt. Het uitrollen van de code gaf een 403-fout zodra een identiteit werd gebruikt voor toegang tot het storage account. De knop “Deploy to Azure” is niet getest.</td></tr>
+<tr><td><a href="#installatie">Installatie met een sjabloon</a></td><td>Niet gelukt</td><td>De infrastructuur werd aangemaakt. Het uitrollen van de code gaf een 403-fout zodra een identiteit werd gebruikt voor toegang tot het storage account. In een vervolgproef lukte het uitrollen zonder sleutels met een extra eigenschap in de roltoewijzing. De knop “Deploy to Azure” is niet getest.</td></tr>
 <tr><td><a href="#kleine-vms">Kleine VM's en aanroepen naar Azure</a></td><td>Niet afgerond</td><td>Er zijn tijden van 6 VM's gemeten. De proef met 20 VM's is onderbroken. In 925 aanroepen kwam geen enkele melding dat er te veel aanvragen waren.</td></tr>
 <tr><td><a href="#verwijderen">Verwijderen van een resource group</a></td><td>Eén meting</td><td>Een resource group met 20 VM's en 181 resources bleek na 314,8 seconden verwijderd, gemeten tot op 10 seconden nauwkeurig.</td></tr>
 </table>
@@ -96,7 +96,7 @@
 <p>Wat nog loopt: dezelfde twee apps blijven draaien tot 26 december 2026. Na het uur met verstoringen zijn er geen verdere verstoringen gepland. Het weekresultaat bevat dat eerste uur wel. De resultaten buiten de verstoringen worden daarom apart bekeken. Volgens het ontwerp laat een lange reeks gewone rondes niet zien of de timer de app uit scale-to-zero wekt, want de app blijft dan warm.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Pas na de week kan worden beslist of de timerfunctie een instantie nodig heeft die altijd klaarstaat. Dit uur is daarvoor niet genoeg. Waarom het ontwerp een timer kiest, staat op <a href="durable.html">Waarom een timer en geen Durable Functions</a>.<sup class="ref"><a href="#b2">[2]</a></sup></p>
 
 <h2 id="failover">Failover in een computermodel</h2>
-<p>De vraag: zet de standby het werk veilig voort als de primary uitvalt, zonder dubbele VM's en binnen 5 minuten?</p>
+<p>De vraag: zet de standby het werk veilig voort als de primary uitvalt, zonder dubbele VM's? Zet hij binnen 5 minuten de eerste veilige stap in de uitrol, zoals een VM maken?</p>
 <p>Dit is nagebootst in een computermodel van beide engines met de regels uit het ontwerp. Het model gebruikt geen Azure. Het speelt 13 situaties na, zoals een primary die stopt, een primary die even stilstaat en daarna verder gaat, een storage account dat niet bereikbaar is en een gemiste start. Elke situatie is 1.000 keer nagespeeld, met per run vertragingen die binnen vaste grenzen willekeurig zijn gekozen. In 2.136 van de 13.000 runs mislukte minstens één controle van het model.<sup class="ref"><a href="#b3">[3]</a></sup></p>
 <h3>Wat goed ging</h3>
 <ul>
@@ -135,11 +135,11 @@
 </table>
 </div>
 <ul>
-<li>De dubbele VM: het ontwerp verwacht hooguit een enkele dubbele vervanging. Volgens het ontwerp valt zo'n VM onder de extra VM's en verdwijnt hij met de resource group.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Het model telt elke tweede VM voor dezelfde plek als fout. In dit scenario is een late VM van de primary opzettelijk onderweg terwijl de standby al een vervanging maakt. Daarom gebeurde het in 991 van de 1.000 runs. Het zegt niet hoe vaak het in de praktijk gebeurt.<sup class="ref"><a href="#b3">[3]</a></sup></li>
+<li>De dubbele VM: een tweede VM voor dezelfde plek is een fout en geen extra plek. Het model telt elke tweede VM voor dezelfde plek als fout. In dit scenario is een late VM van de primary opzettelijk onderweg terwijl de standby al een vervanging maakt. Daarom gebeurde het in 991 van de 1.000 runs. Het zegt niet hoe vaak het in de praktijk gebeurt.<sup class="ref"><a href="#b3">[3]</a></sup> Het eerdere ontwerp rekende zo'n VM nog tot de extra VM's. Het ontwerp v1.1 doet dat niet meer. Die regel is nog niet opnieuw gesimuleerd.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
 <li>De opdracht die één engine bereikte: een opdracht zoals Annuleren moet naar beide engines. In dit scenario kwam de opdracht alleen bij de primary aan. De primary voerde hem uit en viel kort daarna uit. In 663 van de 1.000 runs zette de standby het examen voort zonder van die opdracht te weten. Het ontwerp zegt dat de standby zo'n examen niet automatisch voortzet.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup><sup class="ref"><a href="#b3">[3]</a></sup></li>
 <li>Een primary die even stilstaat en daarna verder gaat, kan nog één aanroep afmaken die hij vóór de failover al had gecontroleerd. Dat gebeurde in 994 van de 1.000 runs van die situatie, tot 85 seconden nadat de standby het eigenaarschap van het examen had vastgelegd (mediaan 27 seconden). Het ontwerp noemt dit een restrisico. Het model telt deze gevallen apart.<sup class="ref"><a href="#b3">[3]</a></sup></li>
 </ul>
-<p>Het model laat alleen zien of de regels kloppen onder de aangenomen vertragingen. Het meet niet hoe Azure zich gedraagt. Het ontwerp is op deze punten nog niet aangepast.</p>
+<p>Het model laat alleen zien of de regels kloppen onder de aangenomen vertragingen. Het meet niet hoe Azure zich gedraagt. De regels zijn in v1.1 aangepast. Zij zijn nog niet opnieuw gesimuleerd en niet in Azure gemeten.</p>
 
 <h2 id="installatie">Installatie met een sjabloon</h2>
 <p>De vraag: lukt het om een exemplaar van RISE, inclusief de code, in één keer uit te rollen met een sjabloon? Het sjabloon is via de command line getest. De knop “Deploy to Azure” en het standaardformulier in de Azure-portal zijn niet getest. Dat kan niet vanuit de command line.<sup class="ref"><a href="#b4">[4]</a></sup></p>
@@ -148,7 +148,7 @@
 <p>In een apart experiment met vijf kleine Flex-apps lukte het uitrollen van een pakket van ongeveer 4 MB alleen met een connection string en ingeschakelde account keys. Dat duurde 115 seconden. Met een identiteit mislukte het steeds. Dat gold voor een system-assigned identity, met uitgeschakelde en ingeschakelde account keys, en voor een user-assigned identity met de rol Storage Blob Data Owner, met uitgeschakelde account keys.</p>
 <p>Een tweede diagnose met de logs van het storage account laat zien wat er misgaat. De aanvraag komt van de identiteit van de app zelf, via het onderdeel dat de code uploadt (Kudu). Het token komt uit dezelfde tenant als de app en het storage account. Het storage account weigert de aanvraag met <code>AuthorizationPermissionMismatch</code> en de reden <code>NoApplicablePolicy</code>: voor die identiteit geldt geen roltoewijzing. Op het storage account stond wel de rol Storage Blob Data Contributor voor die identiteit. De weigering bleef bij drie pogingen, ongeveer 1 minuut, 15 minuten en ruim twee uur na het toekennen van de rol. Bij de derde poging stond ook de rol Storage Blob Data Owner op de container.<sup class="ref"><a href="#b4">[4]</a></sup></p>
 <p>Een tweede app, die voor zijn host storage een identiteit gebruikte, kreeg dezelfde weigering: 1.543 aanroepen van de Functions-host tussen 09:51 en 11:37 UTC. Een uitrol met een connection string en ingeschakelde account keys lukte in dezelfde omgeving wel (94,5 seconden).<sup class="ref"><a href="#b4">[4]</a></sup></p>
-<p>De oorzaak is niet vastgesteld. Het test-subscription wordt via Azure Lighthouse vanuit een andere tenant beheerd.<sup class="ref"><a href="#b7">[7]</a></sup> Of dat dit gedrag verklaart, is niet onderzocht. Een subscription dat niet vanuit een andere tenant wordt beheerd, is niet beschikbaar. Wat dit betekent voor de installatie, staat op <a href="installeren.html">Installeren</a>.</p>
+<p>De oorzaak is in een vervolgproef onderzocht. De test-subscription wordt via Azure Lighthouse vanuit een andere tenant beheerd.<sup class="ref"><a href="#b7">[7]</a></sup> In die vervolgproef lukte het uitrollen van de code zonder sleutels, met het pakket als <code>config-zip</code>, maar alleen als de roltoewijzing de eigenschap <code>delegatedManagedIdentityResourceId</code> bevatte. Zonder die eigenschap gaf de upload steeds de 403-fout. Dat geldt voor deze subscription, deze beheeridentiteit en deze configuratie. Er is geen subscription beschikbaar die niet vanuit een andere tenant wordt beheerd. Wat dit betekent voor de installatie, staat op <a href="installeren.html">Installeren</a>.</p>
 
 <h2 id="kleine-vms">Kleine VM's en aanroepen naar Azure</h2>
 <p>De vragen: hoe lang duurt het maken van een VM, en wat doet Azure Resource Manager met een reeks aanvragen? Voor de proef zijn met aanroepen rechtstreeks naar Azure Resource Manager VM's van de VM-size Standard_B1ls gemaakt. Die VM's zijn niet bedoeld voor Azure Virtual Desktop. De proef is onderbroken voordat de metingen met 20 VM's klaar waren.<sup class="ref"><a href="#b5">[5]</a></sup></p>
@@ -189,7 +189,7 @@
 <li>Of apparaten in Microsoft Entra ID kunnen worden verwijderd met alleen de strikt noodzakelijke rechten.</li>
 <li>De standby en de failover in Azure.</li>
 <li>De kosten van een echt examen.</li>
-<li>Het uitrollen van de code en het gebruik van een storage account met een identiteit in een subscription dat niet vanuit een andere tenant wordt beheerd.</li>
+<li>Het uitrollen van de code en het gebruik van een storage account met een identiteit in een subscription die niet vanuit een andere tenant wordt beheerd.</li>
 </ul>
 
 <h2 id="bronnen">Bronnen</h2>
@@ -198,7 +198,7 @@
 <li id="b1">Meetresultaat van de opslagtest: <span>resultaten van 19 december 2026</span> en <span>het testprogramma</span>.</li>
 <li id="b2">Meetresultaat van de timerproef: <span>tussenresultaat van 19 december 2026</span>, <span>de logs van de verstoringen</span>, <span>de aantekeningen bij de proef</span> en <span>de functie in de proef</span>.</li>
 <li id="b3">Meetresultaat van de failover in een computermodel: <span>resultaten van 18 december 2026</span>, <span>de situaties in het model</span> en <span>de controles van het model</span>. Verder: <span>de grenzen</span> en <span>de duur van de simulatie</span>.</li>
-<li id="b4">Meetresultaten van de installatieproef: <span>resultaten van 19 december 2026</span>, <span>het kleinere experiment</span>, <span>de tweede diagnose</span> en <span>de regels in de logs van het storage account</span>.</li>
+<li id="b4">Meetresultaten van de installatieproef: <span>resultaten van 19 december 2026</span>, <span>het kleinere experiment</span>, <span>de tweede diagnose</span>, <span>de vervolgproef</span> en <span>de regels in de logs van het storage account</span>.</li>
 <li id="b5">Meetresultaten van de kleine VM's: <span>stappen van het maken van 1 en 5 VM's</span>, <span>de logs van alle aanroepen naar Azure Resource Manager</span> en <span>de twee afgewezen aanvragen</span>.</li>
 <li id="b6">Meetresultaat van het verwijderen: <span>resultaat van 19 december 2026</span>.</li>
 <li id="b7"><a href="https://learn.microsoft.com/en-us/azure/lighthouse/overview">What is Azure Lighthouse?</a> (Microsoft Learn) en <a href="https://learn.microsoft.com/en-us/rest/api/resources/subscriptions/get?view=rest-resources-2022-12-01">Subscriptions – Get (REST API)</a> (Microsoft Learn)</li>
@@ -207,7 +207,7 @@
 <h3 id="projectbronnen">Ontwerp van RISE</h3>
 <p class="klein">Dit document is nog niet gepubliceerd.</p>
 <ul class="bronnen">
-<li id="b-ontwerp">Ontwerp van RISE (projectdocument): <span>de dubbele vervanging</span>, <span>de eisen aan de timer</span> en <span>de standby bij een gat in de opdrachten</span>, <span>de timer en scale-to-zero</span>.</li>
+<li id="b-ontwerp">Ontwerp van RISE (projectdocument). Dubbele VM: <span>de dubbele vervanging in het eerdere ontwerp</span> en <span>de dubbele plek in het ontwerp v1.1</span>. Timer: <span>de eisen aan de timer</span> en <span>de timer en scale-to-zero</span>. Standby: <span>de standby bij een gat in de opdrachten</span>.</li>
 </ul>
 </main>
 

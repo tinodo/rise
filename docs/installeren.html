@@ -23,14 +23,14 @@
 
 <main class="wrap">
 <h1>Installeren</h1>
-<p class="lead">Hier staat hoe een instelling RISE volgens het ontwerp installeert en welke onderdelen al zijn getest. Een instelling kan RISE nu nog niet installeren. De engine is nog niet gebouwd en in de repository van RISE staan nog geen sjabloon en geen code.</p>
+<p class="lead">Hier staat hoe een instelling RISE volgens het ontwerp installeert en welke onderdelen al zijn getest. Een instelling kan RISE nu nog niet installeren. De engine is nog niet af. In de repository van RISE staat nog geen sjabloon, maar wel code voor de eerste onderdelen van de engine.<sup class="ref"><a href="#b-code">[code]</a></sup></p>
 
 <div class="kort">
 <h2>Kort antwoord</h2>
 <ul>
 <li>Het ontwerp: een instelling klikt op de knop “Deploy to Azure” en krijgt een eigen exemplaar van RISE in de eigen tenant, met een primary en een standby. Eén stap blijft handwerk: een beheerder van Microsoft Entra ID geeft met een script de Graph-rechten.</li>
 <li>Wat in de proef lukte: het sjabloon maakte de infrastructuur aan, met uitgeschakelde account keys en zonder inkomend verkeer.</li>
-<li>Wat niet lukte: het uitrollen van de code gaf een 403-fout zodra een identiteit werd gebruikt voor toegang tot het storage account. Het storage account meldde dat er voor die identiteit geen roltoewijzing gold, terwijl de rol op het storage account stond. In een apart experiment lukte het uitrollen wel met een connection string en ingeschakelde account keys. De oorzaak is niet vastgesteld.</li>
+<li>Wat niet lukte: het uitrollen van de code gaf een 403-fout zodra een identiteit werd gebruikt voor toegang tot het storage account. Het storage account meldde dat er voor die identiteit geen roltoewijzing gold, terwijl de rol op het storage account stond. In een apart experiment lukte het uitrollen wel met een connection string en ingeschakelde account keys. In een vervolgproef lukte het uitrollen zonder sleutels ook, maar alleen met een extra eigenschap in de roltoewijzing voor identiteiten uit een andere tenant. In een gewone tenant laat het sjabloon die extra eigenschap weg.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Of de volledige sleutelvrije uitrol daar werkt, is nog niet gemeten.</li>
 <li>Wat niet is getest: de knop zelf, het formulier in de Azure-portal en het script voor de Graph-rechten.</li>
 </ul>
 </div>
@@ -65,15 +65,15 @@
 </table>
 </div>
 <p>Microsoft schrijft voor een identiteit op het deployment storage account de rol Storage Blob Data Contributor voor.<sup class="ref"><a href="#b2">[2]</a></sup> In de proef stond die rol op het storage account. De logs van het storage account tonen dat de opslag de aanvraag van de identiteit van de app weigert, met de reden <code>NoApplicablePolicy</code>: voor die identiteit gold geen roltoewijzing. Dat bleef zo, ook ruim twee uur na het toekennen van de rol en met de rol Storage Blob Data Owner op de container.<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
-<p>De oorzaak is niet vastgesteld. Het test-subscription wordt via Azure Lighthouse vanuit een andere tenant beheerd.<sup class="ref"><a href="#b4">[4]</a></sup> Of dat de weigering verklaart, is niet onderzocht.</p>
+<p>De oorzaak is in een vervolgproef onderzocht. De test-subscription wordt via Azure Lighthouse vanuit een andere tenant beheerd.<sup class="ref"><a href="#b4">[4]</a></sup> In die vervolgproef lukte het uitrollen van de code zonder sleutels, met het pakket als <code>config-zip</code>, maar alleen als de roltoewijzing de eigenschap <code>delegatedManagedIdentityResourceId</code> bevatte. Zonder die eigenschap gaf de upload steeds de 403-fout. Dat geldt voor deze subscription, deze beheeridentiteit en deze configuratie. De proef zegt niets over de knop, een gewone tenant of de aanmelding met OIDC.<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
 
 <h2 id="nog">Wat er nog moet gebeuren</h2>
 <ul>
-<li>Vaststellen waarom de opslag voor de identiteit van de app geen roltoewijzing toepast. Dat kon niet worden herhaald in een subscription dat niet vanuit een andere tenant wordt beheerd. Zolang de oorzaak onbekend is, is ook onbekend of de code zonder account keys kan worden uitgerold.</li>
+<li>Controleren of de code in een gewone tenant, zonder Azure Lighthouse, zonder account keys en zonder die extra eigenschap kan worden uitgerold. Dat kon nog niet worden herhaald. Er is geen subscription beschikbaar die niet vanuit een andere tenant wordt beheerd.</li>
 <li>De knop en het standaardformulier testen. Voor een sjabloon in een privé GitHub-repository beschrijft Microsoft een aparte oplossing.<sup class="ref"><a href="#b1">[1]</a></sup></li>
 <li>Het script voor de Graph-rechten testen met een beheerder van Microsoft Entra ID.</li>
 <li>Opnieuw uitrollen, upgraden en terugdraaien testen zodra de code zich laat uitrollen.</li>
-<li>Een alternatief voor het uitrollen van de code. Het ontwerp noemt een script dat het pakket publiceert.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Ook de uitrol via de command line gaf dezelfde 403-fout. Of zo'n script het probleem oplost, is dus niet bekend.</li>
+<li>Een alternatief voor het uitrollen van de code. Het ontwerp noemt een script dat het pakket publiceert.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Ook de uitrol via de command line gaf dezelfde 403-fout. In de vervolgproef lukte het uploaden van het pakket als <code>config-zip</code> met de extra eigenschap. Of dat ook zonder die eigenschap en in een andere tenant lukt, is niet bekend.</li>
 </ul>
 
 <h2 id="bronnen">Bronnen</h2>
@@ -88,13 +88,14 @@
 <h3 id="projectbronnen">Ontwerp en metingen van RISE</h3>
 <p class="klein">Deze documenten zijn nog niet gepubliceerd.</p>
 <ul class="bronnen">
-<li id="b-ontwerp">Ontwerp van RISE (projectdocument). Sjabloon: <span>de knop</span>, <span>het standaardformulier</span> en <span>de gegevens in de tenant</span>. Code: <span>de code uit een release</span>, <span>één pakket voor beide apps</span> en <span>de volgorde</span>. Standby: <span>de uitrol van de standby</span> en <span>de rol Reader voor de standby</span>. Rechten: <span>de rol voor de beheerder</span>, <span>het script</span>, <span>de Graph-rechten van elke engine</span>, <span>wat bij de instelling blijft</span> en <span>de rollen van de uitvoerder</span>. Overig: <span>waarom de Graph-rechten niet in het sjabloon staan</span>, <span>de knop vraagt JSON</span> en <span>het publicatiescript</span>.</li>
-<li id="b-meting">Meetresultaten van de installatieproef: <span>resultaten van 19 december 2026</span>, <span>het kleinere experiment</span> en <span>de tweede diagnose</span>.</li>
+<li id="b-ontwerp">Ontwerp van RISE (projectdocument). Sjabloon: <span>de knop</span>, <span>het standaardformulier</span> en <span>de gegevens in de tenant</span>. Code: <span>de code uit een release</span>, <span>één pakket voor beide apps</span> en <span>de volgorde</span>. Standby: <span>de uitrol van de standby</span> en <span>de rol Reader voor de standby</span>. Rechten: <span>de rol voor de beheerder</span>, <span>het script</span>, <span>de Graph-rechten van elke engine</span>, <span>wat bij de instelling blijft</span> en <span>de rollen van de uitvoerder</span>. Overig: <span>waarom de Graph-rechten niet in het sjabloon staan</span>, <span>de knop vraagt JSON</span> en <span>het publicatiescript</span>, <span>de extra eigenschap in de roltoewijzing</span>.</li>
+<li id="b-meting">Meetresultaten van de installatieproef: <span>resultaten van 19 december 2026</span>, <span>het kleinere experiment</span>, <span>de tweede diagnose</span> en <span>de vervolgproef met de extra eigenschap</span>.</li>
+<li id="b-code">Stand van de code (projectdocument): <span>de eerste onderdelen van de engine</span>.</li>
 </ul>
 </main>
 
 <footer>
-<p>Laatst bijgewerkt op 19 december 2026.</p>
+<p>Laatst bijgewerkt op 20 december 2026.</p>
 </footer>
 </body>
 </html>
