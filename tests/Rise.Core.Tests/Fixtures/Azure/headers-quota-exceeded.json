@@ -1,0 +1,21 @@
+{
+  "statusCode": 409,
+  "headers": {
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+    "x-ms-request-id": "00000000-0000-0000-0000-000000000000",
+    "x-ms-operation-identifier": "tenantId=00000000-0000-0000-0000-000000000000,objectId=00000000-0000-0000-0000-000000000000/switzerlandnorth/00000000-0000-0000-0000-000000000000",
+    "x-ms-ratelimit-remaining-subscription-writes": "799",
+    "x-ms-ratelimit-remaining-subscription-global-writes": "11999",
+    "x-ms-correlation-request-id": "00000000-0000-0000-0000-000000000000",
+    "x-ms-routing-request-id": "SWITZERLANDNORTH-FDWEB:20261220T000453Z:00000000-0000-0000-0000-000000000000",
+    "X-Content-Type-Options": "nosniff",
+    "X-Cache": "CONFIG_NOCACHE",
+    "X-MSEdge-Ref": "Ref A: 5664EF72C33D4EE1893C5CB5DF3F2AF3 Ref B: AMS231032604045 Ref C: 2026-12-20T00:04:51Z",
+    "Date": "Sun, 20 Dec 2026 00:04:52 GMT",
+    "Content-Length": "1158",
+    "Content-Type": "application/json; charset=utf-8",
+    "Expires": "-1"
+  }
+}

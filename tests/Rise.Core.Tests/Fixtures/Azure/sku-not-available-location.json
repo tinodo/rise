@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "SkuNotAvailable",
+    "message": "The requested VM size for resource 'Following SKUs have failed for Capacity Restrictions: Standard_DS1' is currently not available in location 'westeurope'. Please try another size or deploy to a different location or different zone. See https://aka.ms/azureskunotavailable for details.",
+    "target": "vmSize"
+  }
+}

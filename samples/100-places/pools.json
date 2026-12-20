@@ -1,0 +1,48 @@
+{
+  "pools": [
+    {
+      "subscriptionId": "00000000-0000-0000-0000-000000000111",
+      "region": "westeurope",
+      "zone": "1",
+      "vmSize": "Standard_D4s_v5",
+      "equivalenceClass": "E5",
+      "vmFamily": "Dsv5",
+      "freeQuotaVCpus": 400,
+      "vCpusPerVm": 4,
+      "hasEntitlement": true,
+      "restricted": false,
+      "policyAllowed": true,
+      "imageReplicaReady": true,
+      "subnetProven": true,
+      "residencyAllowed": true,
+      "pricePerHourUsd": 0.23,
+      "priceSource": "illustrative sample retail",
+      "priceTimestampUtc": "2035-02-01T00:00:00+00:00",
+      "assessedAtUtc": "2035-02-01T00:00:00+00:00",
+      "validitySeconds": 86400,
+      "bindingLimitation": null
+    },
+    {
+      "subscriptionId": "00000000-0000-0000-0000-000000000112",
+      "region": "northeurope",
+      "zone": "2",
+      "vmSize": "Standard_D4s_v5",
+      "equivalenceClass": "E5",
+      "vmFamily": "Dsv5",
+      "freeQuotaVCpus": 400,
+      "vCpusPerVm": 4,
+      "hasEntitlement": true,
+      "restricted": false,
+      "policyAllowed": true,
+      "imageReplicaReady": true,
+      "subnetProven": true,
+      "residencyAllowed": true,
+      "pricePerHourUsd": 0.22,
+      "priceSource": "illustrative sample retail",
+      "priceTimestampUtc": "2035-02-01T00:00:00+00:00",
+      "assessedAtUtc": "2035-02-01T00:00:00+00:00",
+      "validitySeconds": 86400,
+      "bindingLimitation": null
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "subscriptionId": "00000000-0000-0000-0000-000000000000",
+  "examName": "rise-b2-dry-run",
+  "owner": "rise-proof-owner",
+  "seatCount": 2,
+  "pools": [
+    {
+      "region": "westeurope",
+      "zones": ["1", "2"],
+      "vmSize": "Standard_B1s",
+      "pricePerHourUsd": 0.012
+    },
+    {
+      "region": "northeurope",
+      "zones": ["1", "2"],
+      "vmSize": "Standard_B1s",
+      "pricePerHourUsd": 0.012
+    }
+  ],
+  "maxMinutes": 10,
+  "tickIntervalSeconds": 2,
+  "probeEnabled": true,
+  "deleteAfter": "2026-12-21",
+  "resourceGroupPrefix": "rg-riseproof-"
+}

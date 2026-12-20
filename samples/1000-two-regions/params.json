@@ -1,0 +1,17 @@
+{
+  "maxPoolShare": 0.5,
+  "minPools": 2,
+  "batchSizeFraction": 0.25,
+  "maxHostsPerPool": 5000,
+  "l99Seconds": 900,
+  "headroomSeconds": 0,
+  "cohortGranularity": "regionSize",
+  "batchSizeClassLimits": [25, 100, 250, 1000],
+  "belowTargetAction": "warn",
+  "planningTimeUtc": "2034-12-01T00:00:00+00:00",
+  "variableCosts": {
+    "imageReplicaStorageUsd": 0.02,
+    "probeCostPerVmUsd": 0.001,
+    "engineCostPerVmUsd": 0.002
+  }
+}

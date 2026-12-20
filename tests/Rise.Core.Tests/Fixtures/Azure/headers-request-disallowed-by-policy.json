@@ -1,0 +1,19 @@
+{
+  "statusCode": 403,
+  "headers": {
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "x-ms-failure-cause": "gateway",
+    "x-ms-request-id": "00000000-0000-0000-0000-000000000000",
+    "x-ms-correlation-request-id": "00000000-0000-0000-0000-000000000000",
+    "x-ms-routing-request-id": "WESTEUROPE-FDWEB3:20261220T000517Z:00000000-0000-0000-0000-000000000000",
+    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+    "X-Content-Type-Options": "nosniff",
+    "X-Cache": "CONFIG_NOCACHE",
+    "X-MSEdge-Ref": "Ref A: AB2C99F0A9D44EA4A9ED0D7F7C7DB476 Ref B: AMS231032609053 Ref C: 2026-12-20T00:05:16Z",
+    "Date": "Sun, 20 Dec 2026 00:05:16 GMT",
+    "Content-Length": "1985",
+    "Content-Type": "application/json; charset=utf-8",
+    "Expires": "-1"
+  }
+}

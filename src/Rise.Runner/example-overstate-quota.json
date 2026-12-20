@@ -1,0 +1,25 @@
+{
+  "subscriptionId": "00000000-0000-0000-0000-000000000000",
+  "examName": "rise-b2-overstate-quota",
+  "owner": "rise-proof-owner",
+  "seatCount": 12,
+  "pools": [
+    {
+      "region": "westeurope",
+      "zones": ["1", "2"],
+      "vmSize": "Standard_B2s",
+      "pricePerHourUsd": 0.040
+    },
+    {
+      "region": "northeurope",
+      "zones": ["1"],
+      "vmSize": "Standard_B2s",
+      "pricePerHourUsd": 0.060
+    }
+  ],
+  "maxMinutes": 10,
+  "tickIntervalSeconds": 2,
+  "probeEnabled": true,
+  "deleteAfter": "2026-12-21",
+  "resourceGroupPrefix": "rg-riseproof-"
+}

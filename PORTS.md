@@ -1,0 +1,328 @@
+# RISE B1c-ii poortcontract
+
+Dit document beschrijft de BCL-poorten in `Rise.Core.Ports` die door Azure-
+adapters moeten worden geïmplementeerd. De pure planner/reconciler leest geen
+Azure en kent geen netwerk. `TickRunner` in `Rise.Core.Runtime` is de enige
+schil die deze poorten aanroept.
+
+## Algemene contracten
+
+- Alle poortmethoden zijn asynchroon, accepteren een `CancellationToken` en
+  retourneren een `Task`.
+- Een protocol- of Azure-fout wordt niet als uitzondering teruggegeven. Gebruik
+  `PortCallResult<T>.Succeeded=false` met de oorspronkelijke foutcode,
+  fouttekst, HTTP-status, `Retry-After` en limiterende antwoordkoppen.
+- Een uitzondering is gereserveerd voor niet-protocolfouten, zoals een
+  programmeerfout, onherstelbare serialisatiefout of annulering. Annulering
+  verlaat de methode via `OperationCanceledException`.
+- `PortCallResult<T>.CallCosts` bevat de werkelijk verbruikte
+  `GovernorCallCost`-soorten. Deze lijst mag niet anders worden afgekort of
+  hernoemd dan in `GovernorCallKind`.
+- `PortCallResult<T>.RemainingResourceCalls` bewaart de onderdelen van
+  `x-ms-ratelimit-remaining-resource` als exact policylabel + aantal. Voor
+  actuele Compute Put/Update/Delete-subscriptionlabels mag de governor deze
+  alleen gebruiken om het lokale saldo te verlagen.
+- Alle tijden zijn UTC. Geen implementatie mag lokale tijd of `DateTime.Now`
+  gebruiken.
+- Een `PUT`, een `POST` naar een Azure-bewerking en een delete moeten
+  idempotent zijn. De core herhaalt een create op dezelfde VM-name en attempt
+  nadat een response onzeker of te laat is.
+
+## `IClock`
+
+### `GetUtcNowAsync`
+
+Geeft de huidige monotone UTC-tijd. Een implementatie mag de tijd nooit
+achteruit laten lopen. De productie-implementatie leest alleen hier de
+systeemklok; tests gebruiken `VirtualClock` en zetten de tijd expliciet.
+
+## `ISeatStore`
+
+### `LoadExamAsync`
+
+Laadt één complete `ReconcileExamState`: plan, actuele Seat-rijen, geblokkeerde
+pools en batchvrijgaven. De lijst wordt stabiel gesorteerd door seatnummer.
+
+### `GetDueSeatsAsync`
+
+Geeft plekken met `nextActionAt == null` of `nextActionAt <= utcNow`. De order is
+oplopend op `SeatNumber`. Deze methoden mogen geen toestand wijzigen.
+
+### `TryReplaceSeatAsync`
+
+Dit is de enige plekclaim:
+
+1. lees de opgeslagen Seat,
+2. vergelijk exact op `expectedVersion`,
+3. schrijf alleen bij een match,
+4. de replacement krijgt een streng hogere `Version`.
+
+`VersionConflict` en `NotFound` zijn normale signalen; `TickRunner` slaat de
+actie over en gooit geen fout. `Succeeded` bevat de werkelijk opgeslagen Seat.
+Een adapter gebruikt hiervoor bijvoorbeeld ETag `If-Match`, maar de port kiest
+geen opslagtechnologie.
+`AttemptLimitReached` is een additief, normaal signaal: de Seat-versie zou
+meteen het examenbrede PI-14-pogingsplafond overschrijden. Ook dit is geen
+gateway- of opslagfout.
+
+### `SaveDecisionStateAsync`
+
+Schrijft alleen blocked-poolbesluiten en batchvrijgaven. Geen Seat wordt
+overschreven. Seat-updates gaan uitsluitend door `TryReplaceSeatAsync`.
+
+## `IComputeGateway`
+
+### `CreateAsync`
+
+Ontvangt `CreateSeatRequest` met de al geclaimde Seat. Maak NIC, VM en
+afhankelijke resources op de deterministische namen uit `Seat.Resources`.
+Hergebruik nooit een lagere attempt.
+De voorafgaande claim blijft `BeforeCreate` (of `RetryScheduled` bij een
+herhaling); hij is dus geen bewijs dat de PUT is begonnen. Zo kan een crash
+of annulering tussen claim en gateway-call dezelfde naam veilig opnieuw
+aanbieden. `CreateSubmitted` wordt pas na een teruggekeerde call vastgelegd.
+
+Bij acceptatie:
+
+- zet `Succeeded=true`;
+- geef `ComputeOperationResult.Operation` terug zodra Azure asynchroon werkt;
+- vul alleen `Observation` als er al een betrouwbare VM-waarneming is;
+- geef alle feitelijke call costs en beschikbare ARM remaining-headers terug.
+
+Een herhaling met dezelfde plek/attempt/name is toegestaan en moet
+idempotent zijn. Een time-out, 429 of 5xx is ongewis: de implementatie mag niet
+aannemen dat er geen VM bestaat.
+Als een response is teruggekomen, slaat de runtime vóór verdere verwerking de
+originele foutmetadata samen met `CreateSubmitted` op. Een crash na die save
+kan daardoor dezelfde bekende uitkomst herhalen zonder een tweede PUT.
+
+### `ObserveAsync`
+
+Leest alle VM-names uit `ObserveVmsRequest` in één lijstaanroep per
+subscription/regio. Een ontbrekende VM in de lijst is **geen** fout en **geen**
+bewijs dat een VM is verwijderd. De result bevat `VmObservation`-records met
+`provisioningState`, `powerState`, foutdata en tijd. Eventuele
+verwijderbevestiging moet expliciet `DeletionConfirmed=true` zijn.
+De namen kunnen uit meerdere pogingen van dezelfde Seat komen. De runner
+groepeert iedere poging op de in `SeatResourceNames.Pool` opgeslagen
+subscription en regio; een oude poging mag niet als request in de regio van
+de actieve vervangende poging verschijnen.
+
+### `ObserveOperationAsync`
+
+Vraagt alleen de bewerkingsverwijzing uit `OperationReference` op. De core
+gebruikt dit pas nadat een eerdere create is geclaimd en nog geen VM in de
+lijstwaarneming is gevonden.
+
+### `DeleteSeatAsync`
+
+Verwijdert de exacte resources van `DeleteSeatRequest.Resources`. Alleen
+`Succeeded=true, Value=true` is een bevestigde verwijdering. Een lege lijst of
+een request-time-out is geen bewijs.
+
+### `DeleteResourceGroupAsync`
+
+Start de gecontroleerde delete van één examen-resourcegroep. De port wordt in
+deze stap aangeboden voor de latere adapter; de huidige B1c-ii-0 runtime stuurt
+nog alleen per-plek delete omdat de reconciler die actie produceert.
+
+## `ICapacityProvider`
+
+### `GetAsync`
+
+Levert voor elke `CapacityRequest.Pools`-sleutel één `PoolCapacityAnswer`.
+Antwoorden bevatten de bestaande K1-velden: entitlement, restricties, quota,
+replica, subnet, residency, equivalence class, prijs en geldigheid. Dubbele of
+conflicterende antwoorden worden door de core geweigerd. De provider moet de
+geleverde `RequiredAtUtc` gebruiken om geldigheid eerlijk te beoordelen.
+
+## `IAvdGateway`
+
+### `ObserveAsync`
+
+Geeft per gevraagde VM maximaal één `AvdObservation`. `SessionHostReady=true`
+betekent `Available` zonder fatale healthwaarschuwing.
+`DrainConfirmed=true` betekent dat `DrainModeEnabled` expliciet is teruggelezen.
+`DrainModeEnabled=true` blokkeert nieuwe sessies; `false` laat ze toe.
+Registratie vraagt `true`, Ready vraagt `false`. Een ontbrekende host betekent alleen nog geen
+bewijs. `SessionHostObjectId` wordt opgeslagen voor later beheer.
+
+B1c-ii-0 voegt geen AVD-schrijfactie toe voor drain-inschakeling; die action
+wordt pas afzonderlijk ontworpen als de reconciler haar produceert.
+
+## `IProbeGateway`
+
+### `ObserveAsync`
+
+Leest het actuele in-guest bewijs per VM-name. `Succeeded=true` mag alleen
+worden gezet voor een geldig bewijsdocument dat bij de probeversie en poging
+hoort. Bij `avd.enabled=false` is een draaiende VM pas `Ready` als deze proef is
+geslaagd. Bestaat nog geen actieve proef, dan mag de adapter haar idempotent
+starten en eerst een niet-volledige waarneming teruggeven.
+`TickRunner` reserveert conservatief per gevraagde plek één ARM-write en één
+Compute-Update-call omdat die read ook de Run Command kan starten.
+De request bevat een stabiel gesorteerde, uitvoerbare deelverzameling: bij
+een te kleine ARM-write-emmer worden alleen de grootste toegestane prefix en
+later de rest verwerkt. Daarnaast blijft minimaal de volledige governorruimte
+voor één create beschikbaar. De adapter mag niet aannemen dat alle due Seats
+in één request zitten. Een Seat die niet in een deelrequest zat blijft
+"niet waargenomen"; dat is geen readiness-verlies.
+
+## `IIdentityGateway`
+
+### `ObserveAsync`
+
+Zoekt het Entra-apparaat dat bij de resource-name hoort en retourneert het
+exacte object-ID. Zoeken op naam is toegestaan voor reconstructie en
+verificatie. Verwijdering is dat niet.
+
+`GroupMembershipConfirmed=true` betekent dat apparaatregistratie en verplichte
+groepslidmaatschap zijn gecontroleerd; zonder dit bewijs wordt een AVD-plek
+niet `Ready`. `DeletionConfirmed=true` betekent dat het opgeslagen object-ID expliciet is
+gecontroleerd en ontbreekt. Een naam die niet wordt gevonden is pas bewijs als
+de adapter tegelijk vastlegt dat hij op het juiste examenobject zoekt.
+
+### `DeleteAsync`
+
+Verwijdert uitsluitend op `DeleteIdentityRequest.IdentityObjectId`. Een naam,
+VM-name of attempt is nooit voldoende. De delete wordt pas aangeroepen nadat
+VM-verwijdering is bevestigd. Alleen `Succeeded=true, Value=true` bevestigt
+voltooiing.
+Het object-ID is dat van de resources/attempt in het request. Een actieve
+nieuwere attempt mag nooit het object-ID voor een oudere cleanup leveren.
+De core kan die exacte ID, plus AVD-/operation references, per cleanup-intent
+bewaren; de adapter hoeft geen referentie uit de actieve poging te lenen.
+
+## `IEventSink`
+
+### `WriteAsync`
+
+Schrijft alleen events die bij een geslaagde Seat-claim horen. Events bevatten
+tijd, examen, seat, versie, overgang, volledige foutclassificatie, laddertrap
+en regel/parameter. Een event moet een stabiele deduplicatiecode krijgen uit
+de combinatie examen + seat + versie + actie + ladder; een implementatie moet
+een herhalende write idempotent verwerken.
+
+## `TickRunner` volgorde
+
+1. Lees de UTC-tijd op `IClock`.
+2. Laad het examen en de aan-de-beurt Seats.
+3. Lees K1, VM's, in-flight bewerkingen, AVD/probe en noodzakelijke
+   identity-status.
+4. Roep `Reconciler.Decide` één keer aan.
+5. Verwerk acties op deadline/seatnummer en met maximaal de ingestelde
+   gelijktijdigheid.
+6. Laat de pure reconciler de governorpermit bepalen; alleen zo'n actie wordt
+   in de store geclaimd op `Version`.
+7. Controleer vóór iedere gateway-call opnieuw het gemeten tickbudget, verse
+   K1 voor een PUT en een reeds toegepaste governorblokkade zonder opnieuw te
+   debiteren.
+8. Voer hoogstens één externe gatewayactie uit na de claim. Bij een create
+   blijft die claim vóór de PUT in `BeforeCreate`/`RetryScheduled`.
+9. Leg na een teruggekeerde response `CreateSubmitted`, operation reference
+   en, bij een fout, de oorspronkelijke fout opnieuw voorwaardelijk vast.
+10. Schrijf een create-event pas nadat de gateway-call is teruggekeerd; alleen
+    de reeds geslaagde pre-PUT-claim is niet voldoende.
+11. Schrijf alleen events van geslaagde claims en herhaalbare follow-upclaims.
+12. Stop met plannen van nieuw gatewaywerk zodra het gemeten klokbudget
+    (standaard 25 seconden) is verstreken.
+
+Als één pure reconcile-tick meerdere uitsluitend lokale overgangen voor
+dezelfde Seat produceert, wordt hun eindtoestand één atomische claim. Een
+externe gatewayactie krijgt altijd een eigen voorafgaande claim; op die manier
+bestaat er geen ongeclaimde call en geen dubbele claim voor dezelfde Seat.
+
+Bij een crash of annulering vóór het einde van de gateway-call blijft de Seat
+in de pre-PUT-fase. De volgende tick herhaalt dezelfde deterministische PUT
+na naamopzoek. Bij een teruggekeerde response blijft de Seat in
+`CreateSubmitted`; een 429 volgt `Retry-After`; 5xx/time-out zoekt eerst de
+deterministische VM-name/operation reference, adopteert late success en
+herhaalt anders dezelfde PUT. De attempt en name blijven gelijk.
+Een poolblokkade of conservatieve Azure-limiterfeedback die tijdens een
+seriële call binnenkomt, wordt vóór de volgende PUT opnieuw gecontroleerd.
+
+## Testimplementaties
+
+`InMemorySeatStore` en `VirtualClock` zijn voorbeeldimplementaties voor
+deterministische tests. Ze hebben geen duurzame opslag of systeemklok. De
+store hanteert exacte `Version`-conflicts; `VirtualClock` loopt alleen vooruit
+via `Advance`/`AdvanceTo`.
+
+## Wijzigingen
+
+### B1c-i-fix-2
+
+- Aan `PortCallResult<T>` zijn alleen optionele velden toegevoegd:
+  `AzureErrorMessage`, `RemainingResourceCalls` en het type
+  `RemainingResourceCall`, plus `RemainingArmGlobalWriteCalls`.
+  Bestaande constructor-aanroepen blijven geldig.
+- `AvdObservation` heeft optioneel `DrainModeEnabled` gekregen. Samen met
+  `DrainConfirmed` maakt dit onderscheid tussen "drain aan teruggelezen" en
+  "drain uit teruggelezen". De adapter vult beide.
+- `IdentityObservation` heeft optioneel `GroupMembershipConfirmed` gekregen.
+  `true` is readinessbewijs; `false` of leeg telt alleen als geen bewijs.
+- `PortCallResult<T>` heeft `RemainingResourceCall`-invoer en
+  `RemainingResourceCalls`-uitvoer gekregen voor Compute-limiterheaderdata;
+  de adapter hoeft labels niet te vertalen. `TickRunner` verlaagt uitsluitend
+  bekende subscription Put/Update/Delete-emmers.
+- Geen methode van `IClock`, `ISeatStore`, `IComputeGateway`,
+  `ICapacityProvider`, `IEventSink`, `IAvdGateway`, `IProbeGateway` of
+  `IIdentityGateway` is hernoemd of verwijderd. `TickRunner`,
+  `InMemorySeatStore` en `VirtualClock` hebben geen bestaande publieke member
+  verloren.
+
+### B1c-i-fix-3
+
+- Geen poortsignatuur of bestaand runtime-recordmember is verwijderd of
+  hernoemd. De aanvullende statemodellen `SeatCleanupIntent.IdentityObjectId`
+  en een 4-argument-overload voor cleanupintents zijn additief; oude
+  3-argument-aanroepen blijven geldig.
+- `Governor.EvaluateReserved` is additief toegevoegd om de live
+  Retry-After/windowblokkade te controleren nadat de pure reconciler de
+  aanroep al reserveerde. De runner debiteert daardoor niet opnieuw.
+- De semantiek van `IComputeGateway.CreateAsync` is aangescherpt: de vooraf
+  geclaimde Seat toont dat de call nog vóór de PUT is. Een adapter moet een
+  crash tussen claim en call dus als dezelfde idempotente PUT behandelen.
+- `IProbeGateway.ObserveAsync` mag door één tick in meerdere opeenvolgende
+  ticks worden aangeroepen met deelverzamelingen. Resultaten blijven per
+  VM-name/attempt.
+
+### B1c-i-fix-4
+
+- `SeatClaimStatus.AttemptLimitReached` is toegevoegd. Bestaande waarden zijn
+  ongewijzigd; een implementatie mag dit op dezelfde normale skip-/notifyweg
+  behandelen als een versieconflict.
+- `ReconcileExamInput` heeft optioneel `unobservedVmNames` gekregen. De runner
+  gebruikt dit om deelprobes te onderscheiden van expliciet verloren bewijs.
+  Bestaande constructor-aanroepen blijven geldig.
+- `Seat` heeft additief `NamingRole`, `PendingCreateFailure` en
+  `BufferPromotionForSeatNumber` gekregen. `NamingRole` blijft gekoppeld aan
+  de oorspronkelijke exam-code, ook als een buffer operationeel als Exam
+  wordt ingezet.
+- `SeatCleanupIntent` bewaart additief AVD- en operationreferences naast het
+  attempt-ID. De oude constructoren blijven beschikbaar.
+- `SeatStateMachine.RecordCreateResponse` is additief. Zij registreert een
+  teruggekeerde create-uitkomst voordat de ladder/follow-up wordt uitgevoerd.
+- `Governor.EvaluateReserved` controleert nu ook of Azure-feedback de reeds
+  gereserveerde reguliere aanroep onder de owner/heartbeat-reserve bracht.
+- Geen methode van `IClock`, `ISeatStore`, `IComputeGateway`,
+  `ICapacityProvider`, `IEventSink`, `IAvdGateway`, `IProbeGateway` of
+  `IIdentityGateway` is verwijderd of hernoemd.
+
+### B1c-i-fix-5
+
+- Er is geen publieke poortsignatuur of bestaand `TickRunner`-recordlid
+  toegevoegd, verwijderd of hernoemd. B1c-i-fix-5 verandert uitsluitend
+  runtime- en core-semantiek.
+- `TickRunner` mag een geweigerde governor-reservering persisteren. Een
+  adapter hoeft geen lege bucket opnieuw te herstellen; de volgende tick
+  gebruikt de vastgelegde monotone tijd voor hervulling.
+- `IProbeGateway.ObserveAsync` blijft een deelverzameling. Niet bevraagde
+  Seats zijn `unobserved`, niet "evidence lost"; dit onderscheid wordt door
+  de runner aan de pure reconciler doorgegeven.
+- Een onvolledige VM/K1-waarneming blokkeert nieuwe create- en
+  readiness-overgangen, maar niet het bevestigen, melden of afwerken van
+  reeds terminale cleanupintenties.
+- `DeleteSeatAsync`/`IIdentityGateway.DeleteAsync` kunnen dezelfde Seat in meerdere
+  opeenvolgende ticks opschonen voor verschillende attempts. Een ontbrekende
+  oude `UncertainOutcome` blokkeert geen later, expliciet actieve cleanup-intent.

@@ -1,0 +1,23 @@
+{
+  "statusCode": 409,
+  "headers": {
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "x-ms-ratelimit-remaining-resource": "Microsoft.Compute/PutVMSubscriptionMaximum;1498,Microsoft.Compute/PutVMResource;11",
+    "x-ms-need-to-refresh-epl-cache": "False",
+    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+    "x-ms-request-id": "00000000-0000-0000-0000-000000000000",
+    "x-ms-operation-identifier": "tenantId=00000000-0000-0000-0000-000000000000,objectId=00000000-0000-0000-0000-000000000000/westeurope/00000000-0000-0000-0000-000000000000",
+    "x-ms-ratelimit-remaining-subscription-writes": "799",
+    "x-ms-ratelimit-remaining-subscription-global-writes": "11999",
+    "x-ms-correlation-request-id": "00000000-0000-0000-0000-000000000000",
+    "x-ms-routing-request-id": "WESTEUROPE-FDWEB2:20261220T000506Z:00000000-0000-0000-0000-000000000000",
+    "X-Content-Type-Options": "nosniff",
+    "X-Cache": "CONFIG_NOCACHE",
+    "X-MSEdge-Ref": "Ref A: EFC459F3D2374532B5F51DD84FDBF694 Ref B: AMS231032609011 Ref C: 2026-12-20T00:05:04Z",
+    "Date": "Sun, 20 Dec 2026 00:05:06 GMT",
+    "Content-Length": "385",
+    "Content-Type": "application/json; charset=utf-8",
+    "Expires": "-1"
+  }
+}

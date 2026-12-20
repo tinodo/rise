@@ -1,0 +1,12 @@
+{
+  "maxPoolShare": 0.5,
+  "minPools": 2,
+  "batchSizeFraction": 0.25,
+  "maxHostsPerPool": 5000,
+  "cohortGranularity": "regionSize",
+  "batchSizeClassLimits": [25, 100, 250, 1000],
+  "belowTargetAction": "warn",
+  "l99Seconds": 1200,
+  "headroomSeconds": 0,
+  "planningTimeUtc": "2035-03-01T00:00:00+00:00"
+}

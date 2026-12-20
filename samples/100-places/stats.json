@@ -1,0 +1,24 @@
+{
+  "cohorts": [
+    {
+      "region": "westeurope",
+      "vmSize": "Standard_D4s_v5",
+      "batchSizeClass": "26-100",
+      "dayUtc": "2035-02-01",
+      "firstAttempts": 300,
+      "firstFailures": 0,
+      "probeAttempts": 0,
+      "probeFailures": 0
+    },
+    {
+      "region": "northeurope",
+      "vmSize": "Standard_D4s_v5",
+      "batchSizeClass": "26-100",
+      "dayUtc": "2035-02-01",
+      "firstAttempts": 300,
+      "firstFailures": 0,
+      "probeAttempts": 0,
+      "probeFailures": 0
+    }
+  ]
+}

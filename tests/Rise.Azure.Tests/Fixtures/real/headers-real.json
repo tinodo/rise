@@ -1,0 +1,33 @@
+{
+  "note": "Echte antwoordkoppen van Azure Resource Manager, opgevangen op 20 december 2026 (westeurope) bij een VM-PUT die werd geweigerd. Request-ID's zijn vervangen door nullen.",
+  "quota-exceeded": {
+    "statusCode": 409,
+    "headers": {
+      "x-ms-ratelimit-remaining-subscription-writes": "799",
+      "x-ms-ratelimit-remaining-subscription-global-writes": "11999",
+      "x-ms-request-id": "00000000-0000-0000-0000-000000000000",
+      "x-ms-correlation-request-id": "00000000-0000-0000-0000-000000000000",
+      "Content-Type": "application/json; charset=utf-8"
+    }
+  },
+  "sku-not-available-location": {
+    "statusCode": 409,
+    "headers": {
+      "x-ms-ratelimit-remaining-resource": "Microsoft.Compute/PutVMSubscriptionMaximum;1499,Microsoft.Compute/PutVMResource;11",
+      "x-ms-ratelimit-remaining-subscription-writes": "799",
+      "x-ms-ratelimit-remaining-subscription-global-writes": "11999",
+      "x-ms-request-id": "00000000-0000-0000-0000-000000000000",
+      "x-ms-correlation-request-id": "00000000-0000-0000-0000-000000000000",
+      "Content-Type": "application/json; charset=utf-8"
+    }
+  },
+  "request-disallowed-by-policy": {
+    "statusCode": 403,
+    "headers": {
+      "x-ms-failure-cause": "gateway",
+      "x-ms-request-id": "00000000-0000-0000-0000-000000000000",
+      "x-ms-correlation-request-id": "00000000-0000-0000-0000-000000000000",
+      "Content-Type": "application/json; charset=utf-8"
+    }
+  }
+}

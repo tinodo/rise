@@ -1,0 +1,897 @@
+{
+  "examId": "exam-1000",
+  "specification": {
+    "examId": "exam-1000",
+    "requiredPlaces": 1000,
+    "placesPerHost": 1,
+    "deadlineUtc": "2035-01-15T09:00:00+00:00",
+    "durationSeconds": 7200,
+    "preBufferSeconds": 1800,
+    "postBufferSeconds": 1200,
+    "timeZone": "Europe/Amsterdam",
+    "allowedRegions": [
+      "northeurope",
+      "westeurope"
+    ],
+    "residencyRequirement": "EU",
+    "image": {
+      "name": "rise-exam-windows",
+      "galleryVersion": "1.0.0",
+      "inGuestProbe": "C:\\RISE\\probe.ps1"
+    },
+    "equivalenceClasses": [
+      "E5"
+    ],
+    "workload": {
+      "vCpus": 4,
+      "memoryGiB": 16,
+      "gpuCount": 0,
+      "diskGiB": 128
+    },
+    "studentGroupId": "00000000-0000-0000-0000-000000000001",
+    "seatGroups": [
+      {
+        "id": "all",
+        "places": 1000
+      }
+    ],
+    "buffer": {
+      "mode": "adaptive",
+      "startBasisPoints": null,
+      "floorBasisPoints": 200,
+      "targetProbability": 0.9999,
+      "priorFailureProbability": 0.02,
+      "priorStrength": 100,
+      "strengthCap": 1000,
+      "probeWeight": 0.25,
+      "sensitivityMode": false,
+      "fixedExtraVms": null
+    }
+  },
+  "parameters": {
+    "maxPoolShare": 0.5,
+    "minPools": 2,
+    "batchSizeFraction": 0.25,
+    "maxHostsPerPool": 5000,
+    "preBufferSeconds": null,
+    "l99Seconds": 900,
+    "headroomSeconds": 0,
+    "cohortGranularity": "regionSize",
+    "throughput": {
+      "limitUtilization": 0.8,
+      "armBurst": 200,
+      "armRefillPerSecond": 10,
+      "armWritesPerVm": 7,
+      "networkLimitPerWindow": 1000,
+      "networkWindowSeconds": 300,
+      "networkWritesPerVm": 1,
+      "computeBurst": 1500,
+      "computeRefillPerSecond": 8.333333333333334,
+      "computePutPerVm": 1,
+      "computeUpdatePerVm": 4
+    },
+    "variableCosts": {
+      "imageReplicaStorageUsd": 0.02,
+      "probeCostPerVmUsd": 0.001,
+      "engineCostPerVmUsd": 0.002
+    },
+    "planningTimeUtc": "2034-12-01T00:00:00+00:00",
+    "buffer": null,
+    "maxVmsPerExam": null,
+    "maxVmsPerSubscription": null,
+    "belowTargetAction": "warn",
+    "batchSizeClassLimits": [
+      25,
+      100,
+      250,
+      1000
+    ],
+    "preferredPools": [],
+    "maxHostPoolsPerWorkspace": 400
+  },
+  "requiredVms": 1000,
+  "unassignedPlaces": 0,
+  "isFeasible": true,
+  "isReleased": true,
+  "hasBelowTargetWarning": false,
+  "hasNoHardBlockers": true,
+  "pools": [
+    {
+      "pool": {
+        "key": {
+          "subscriptionId": "00000000-0000-0000-0000-000000000101",
+          "region": "westeurope",
+          "zone": "1",
+          "vmSize": "standard_d4s_v5",
+          "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+        },
+        "equivalenceClass": "E5",
+        "vmFamily": "Dsv5",
+        "freeQuotaVCpus": 4000,
+        "vCpusPerVm": 4,
+        "hasEntitlement": true,
+        "restricted": false,
+        "policyAllowed": true,
+        "imageReplicaReady": true,
+        "subnetProven": true,
+        "residencyAllowed": true,
+        "pricePerHourUsd": 0.23,
+        "priceSource": "illustrative sample retail",
+        "priceTimestampUtc": "2034-12-01T00:00:00+00:00",
+        "assessedAtUtc": "2034-12-01T00:00:00+00:00",
+        "validitySeconds": 86400,
+        "quotaOrAccessRequestDeadlineUtcUnixSeconds": null,
+        "bindingLimitation": null,
+        "maximumHostsByQuota": 1000
+      },
+      "plannedPlaces": 500,
+      "requiredVms": 500,
+      "extraVms": 44,
+      "attemptVms": 544,
+      "evidence": {
+        "firstAttempts": 0,
+        "firstFailures": 0,
+        "probeAttempts": 0,
+        "probeFailures": 0
+      },
+      "posterior": {
+        "alpha": 2,
+        "beta": 98
+      },
+      "expectedCostPerPlaceUsd": 0.723639455782,
+      "hostPools": [
+        {
+          "number": 1,
+          "hostCount": 544,
+          "ruleOrParameter": "PI-63:maxHostsPerPool"
+        }
+      ],
+      "seatGroups": [
+        {
+          "seatGroupId": "all",
+          "plannedPlaces": 500,
+          "hostCount": 500
+        }
+      ],
+      "batches": [
+        {
+          "sequence": 1,
+          "tranche": 1,
+          "pool": {
+            "subscriptionId": "00000000-0000-0000-0000-000000000101",
+            "region": "westeurope",
+            "zone": "1",
+            "vmSize": "standard_d4s_v5",
+            "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+          },
+          "plannedPlaces": 125,
+          "attemptVms": 125,
+          "releaseOffsetSeconds": 0,
+          "releaseAtUtc": "2035-01-15T08:07:23.125+00:00"
+        },
+        {
+          "sequence": 3,
+          "tranche": 2,
+          "pool": {
+            "subscriptionId": "00000000-0000-0000-0000-000000000101",
+            "region": "westeurope",
+            "zone": "1",
+            "vmSize": "standard_d4s_v5",
+            "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+          },
+          "plannedPlaces": 125,
+          "attemptVms": 125,
+          "releaseOffsetSeconds": 104.88406795224977,
+          "releaseAtUtc": "2035-01-15T08:09:08.0090679+00:00"
+        },
+        {
+          "sequence": 5,
+          "tranche": 3,
+          "pool": {
+            "subscriptionId": "00000000-0000-0000-0000-000000000101",
+            "region": "westeurope",
+            "zone": "1",
+            "vmSize": "standard_d4s_v5",
+            "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+          },
+          "plannedPlaces": 125,
+          "attemptVms": 125,
+          "releaseOffsetSeconds": 209.76813590449953,
+          "releaseAtUtc": "2035-01-15T08:10:52.8931359+00:00"
+        },
+        {
+          "sequence": 7,
+          "tranche": 4,
+          "pool": {
+            "subscriptionId": "00000000-0000-0000-0000-000000000101",
+            "region": "westeurope",
+            "zone": "1",
+            "vmSize": "standard_d4s_v5",
+            "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+          },
+          "plannedPlaces": 125,
+          "attemptVms": 169,
+          "releaseOffsetSeconds": 314.65220385674934,
+          "releaseAtUtc": "2035-01-15T08:12:37.7772038+00:00"
+        }
+      ],
+      "decisions": [
+        {
+          "subject": "pool:00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5",
+          "choice": "selected",
+          "ruleOrParameter": "\u00A75.5 expected total cost per place"
+        },
+        {
+          "subject": "pool:00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5",
+          "choice": "500 places",
+          "ruleOrParameter": "PI-55:maxPoolShare and PI-56:minPools"
+        },
+        {
+          "subject": "pool:00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5",
+          "choice": "44 buffer VMs",
+          "ruleOrParameter": "TD-12 / BufferPolicy"
+        }
+      ]
+    },
+    {
+      "pool": {
+        "key": {
+          "subscriptionId": "00000000-0000-0000-0000-000000000102",
+          "region": "northeurope",
+          "zone": "2",
+          "vmSize": "standard_d4s_v5",
+          "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+        },
+        "equivalenceClass": "E5",
+        "vmFamily": "Dsv5",
+        "freeQuotaVCpus": 4000,
+        "vCpusPerVm": 4,
+        "hasEntitlement": true,
+        "restricted": false,
+        "policyAllowed": true,
+        "imageReplicaReady": true,
+        "subnetProven": true,
+        "residencyAllowed": true,
+        "pricePerHourUsd": 0.225,
+        "priceSource": "illustrative sample retail",
+        "priceTimestampUtc": "2034-12-01T00:00:00+00:00",
+        "assessedAtUtc": "2034-12-01T00:00:00+00:00",
+        "validitySeconds": 86400,
+        "quotaOrAccessRequestDeadlineUtcUnixSeconds": null,
+        "bindingLimitation": null,
+        "maximumHostsByQuota": 1000
+      },
+      "plannedPlaces": 500,
+      "requiredVms": 500,
+      "extraVms": 45,
+      "attemptVms": 545,
+      "evidence": {
+        "firstAttempts": 0,
+        "firstFailures": 0,
+        "probeAttempts": 0,
+        "probeFailures": 0
+      },
+      "posterior": {
+        "alpha": 2,
+        "beta": 98
+      },
+      "expectedCostPerPlaceUsd": 0.707908163265,
+      "hostPools": [
+        {
+          "number": 1,
+          "hostCount": 545,
+          "ruleOrParameter": "PI-63:maxHostsPerPool"
+        }
+      ],
+      "seatGroups": [
+        {
+          "seatGroupId": "all",
+          "plannedPlaces": 500,
+          "hostCount": 500
+        }
+      ],
+      "batches": [
+        {
+          "sequence": 2,
+          "tranche": 1,
+          "pool": {
+            "subscriptionId": "00000000-0000-0000-0000-000000000102",
+            "region": "northeurope",
+            "zone": "2",
+            "vmSize": "standard_d4s_v5",
+            "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+          },
+          "plannedPlaces": 125,
+          "attemptVms": 125,
+          "releaseOffsetSeconds": 0,
+          "releaseAtUtc": "2035-01-15T08:07:23.125+00:00"
+        },
+        {
+          "sequence": 4,
+          "tranche": 2,
+          "pool": {
+            "subscriptionId": "00000000-0000-0000-0000-000000000102",
+            "region": "northeurope",
+            "zone": "2",
+            "vmSize": "standard_d4s_v5",
+            "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+          },
+          "plannedPlaces": 125,
+          "attemptVms": 125,
+          "releaseOffsetSeconds": 104.88406795224977,
+          "releaseAtUtc": "2035-01-15T08:09:08.0090679+00:00"
+        },
+        {
+          "sequence": 6,
+          "tranche": 3,
+          "pool": {
+            "subscriptionId": "00000000-0000-0000-0000-000000000102",
+            "region": "northeurope",
+            "zone": "2",
+            "vmSize": "standard_d4s_v5",
+            "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+          },
+          "plannedPlaces": 125,
+          "attemptVms": 125,
+          "releaseOffsetSeconds": 209.76813590449953,
+          "releaseAtUtc": "2035-01-15T08:10:52.8931359+00:00"
+        },
+        {
+          "sequence": 8,
+          "tranche": 4,
+          "pool": {
+            "subscriptionId": "00000000-0000-0000-0000-000000000102",
+            "region": "northeurope",
+            "zone": "2",
+            "vmSize": "standard_d4s_v5",
+            "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+          },
+          "plannedPlaces": 125,
+          "attemptVms": 170,
+          "releaseOffsetSeconds": 314.65220385674934,
+          "releaseAtUtc": "2035-01-15T08:12:37.7772038+00:00"
+        }
+      ],
+      "decisions": [
+        {
+          "subject": "pool:00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5",
+          "choice": "selected",
+          "ruleOrParameter": "\u00A75.5 expected total cost per place"
+        },
+        {
+          "subject": "pool:00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5",
+          "choice": "500 places",
+          "ruleOrParameter": "PI-55:maxPoolShare and PI-56:minPools"
+        },
+        {
+          "subject": "pool:00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5",
+          "choice": "45 buffer VMs",
+          "ruleOrParameter": "TD-12 / BufferPolicy"
+        }
+      ]
+    }
+  ],
+  "poolDispositions": [
+    {
+      "pool": {
+        "key": {
+          "subscriptionId": "00000000-0000-0000-0000-000000000101",
+          "region": "westeurope",
+          "zone": "1",
+          "vmSize": "standard_d4s_v5",
+          "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+        },
+        "equivalenceClass": "E5",
+        "vmFamily": "Dsv5",
+        "freeQuotaVCpus": 4000,
+        "vCpusPerVm": 4,
+        "hasEntitlement": true,
+        "restricted": false,
+        "policyAllowed": true,
+        "imageReplicaReady": true,
+        "subnetProven": true,
+        "residencyAllowed": true,
+        "pricePerHourUsd": 0.23,
+        "priceSource": "illustrative sample retail",
+        "priceTimestampUtc": "2034-12-01T00:00:00+00:00",
+        "assessedAtUtc": "2034-12-01T00:00:00+00:00",
+        "validitySeconds": 86400,
+        "quotaOrAccessRequestDeadlineUtcUnixSeconds": null,
+        "bindingLimitation": null,
+        "maximumHostsByQuota": 1000
+      },
+      "eligible": true,
+      "reasonCodes": [],
+      "expectedCostPerPlaceUsd": 0.723639455782
+    },
+    {
+      "pool": {
+        "key": {
+          "subscriptionId": "00000000-0000-0000-0000-000000000102",
+          "region": "northeurope",
+          "zone": "2",
+          "vmSize": "standard_d4s_v5",
+          "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+        },
+        "equivalenceClass": "E5",
+        "vmFamily": "Dsv5",
+        "freeQuotaVCpus": 4000,
+        "vCpusPerVm": 4,
+        "hasEntitlement": true,
+        "restricted": false,
+        "policyAllowed": true,
+        "imageReplicaReady": true,
+        "subnetProven": true,
+        "residencyAllowed": true,
+        "pricePerHourUsd": 0.225,
+        "priceSource": "illustrative sample retail",
+        "priceTimestampUtc": "2034-12-01T00:00:00+00:00",
+        "assessedAtUtc": "2034-12-01T00:00:00+00:00",
+        "validitySeconds": 86400,
+        "quotaOrAccessRequestDeadlineUtcUnixSeconds": null,
+        "bindingLimitation": null,
+        "maximumHostsByQuota": 1000
+      },
+      "eligible": true,
+      "reasonCodes": [],
+      "expectedCostPerPlaceUsd": 0.707908163265
+    }
+  ],
+  "batches": [
+    {
+      "sequence": 1,
+      "tranche": 1,
+      "pool": {
+        "subscriptionId": "00000000-0000-0000-0000-000000000101",
+        "region": "westeurope",
+        "zone": "1",
+        "vmSize": "standard_d4s_v5",
+        "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+      },
+      "plannedPlaces": 125,
+      "attemptVms": 125,
+      "releaseOffsetSeconds": 0,
+      "releaseAtUtc": "2035-01-15T08:07:23.125+00:00"
+    },
+    {
+      "sequence": 2,
+      "tranche": 1,
+      "pool": {
+        "subscriptionId": "00000000-0000-0000-0000-000000000102",
+        "region": "northeurope",
+        "zone": "2",
+        "vmSize": "standard_d4s_v5",
+        "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+      },
+      "plannedPlaces": 125,
+      "attemptVms": 125,
+      "releaseOffsetSeconds": 0,
+      "releaseAtUtc": "2035-01-15T08:07:23.125+00:00"
+    },
+    {
+      "sequence": 3,
+      "tranche": 2,
+      "pool": {
+        "subscriptionId": "00000000-0000-0000-0000-000000000101",
+        "region": "westeurope",
+        "zone": "1",
+        "vmSize": "standard_d4s_v5",
+        "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+      },
+      "plannedPlaces": 125,
+      "attemptVms": 125,
+      "releaseOffsetSeconds": 104.88406795224977,
+      "releaseAtUtc": "2035-01-15T08:09:08.0090679+00:00"
+    },
+    {
+      "sequence": 4,
+      "tranche": 2,
+      "pool": {
+        "subscriptionId": "00000000-0000-0000-0000-000000000102",
+        "region": "northeurope",
+        "zone": "2",
+        "vmSize": "standard_d4s_v5",
+        "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+      },
+      "plannedPlaces": 125,
+      "attemptVms": 125,
+      "releaseOffsetSeconds": 104.88406795224977,
+      "releaseAtUtc": "2035-01-15T08:09:08.0090679+00:00"
+    },
+    {
+      "sequence": 5,
+      "tranche": 3,
+      "pool": {
+        "subscriptionId": "00000000-0000-0000-0000-000000000101",
+        "region": "westeurope",
+        "zone": "1",
+        "vmSize": "standard_d4s_v5",
+        "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+      },
+      "plannedPlaces": 125,
+      "attemptVms": 125,
+      "releaseOffsetSeconds": 209.76813590449953,
+      "releaseAtUtc": "2035-01-15T08:10:52.8931359+00:00"
+    },
+    {
+      "sequence": 6,
+      "tranche": 3,
+      "pool": {
+        "subscriptionId": "00000000-0000-0000-0000-000000000102",
+        "region": "northeurope",
+        "zone": "2",
+        "vmSize": "standard_d4s_v5",
+        "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+      },
+      "plannedPlaces": 125,
+      "attemptVms": 125,
+      "releaseOffsetSeconds": 209.76813590449953,
+      "releaseAtUtc": "2035-01-15T08:10:52.8931359+00:00"
+    },
+    {
+      "sequence": 7,
+      "tranche": 4,
+      "pool": {
+        "subscriptionId": "00000000-0000-0000-0000-000000000101",
+        "region": "westeurope",
+        "zone": "1",
+        "vmSize": "standard_d4s_v5",
+        "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+      },
+      "plannedPlaces": 125,
+      "attemptVms": 169,
+      "releaseOffsetSeconds": 314.65220385674934,
+      "releaseAtUtc": "2035-01-15T08:12:37.7772038+00:00"
+    },
+    {
+      "sequence": 8,
+      "tranche": 4,
+      "pool": {
+        "subscriptionId": "00000000-0000-0000-0000-000000000102",
+        "region": "northeurope",
+        "zone": "2",
+        "vmSize": "standard_d4s_v5",
+        "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+      },
+      "plannedPlaces": 125,
+      "attemptVms": 170,
+      "releaseOffsetSeconds": 314.65220385674934,
+      "releaseAtUtc": "2035-01-15T08:12:37.7772038+00:00"
+    }
+  ],
+  "buffer": {
+    "status": "targetMet",
+    "meetsTarget": true,
+    "requiredVms": 1000,
+    "extraVms": 89,
+    "successProbability": 0.9999015415659228,
+    "targetProbability": 0.9999,
+    "distanceToTarget": 1.5415659228024126E-06,
+    "allocations": [
+      {
+        "pool": {
+          "subscriptionId": "00000000-0000-0000-0000-000000000101",
+          "region": "westeurope",
+          "zone": "1",
+          "vmSize": "standard_d4s_v5",
+          "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+        },
+        "requiredVms": 500,
+        "extraVms": 44
+      },
+      {
+        "pool": {
+          "subscriptionId": "00000000-0000-0000-0000-000000000102",
+          "region": "northeurope",
+          "zone": "2",
+          "vmSize": "standard_d4s_v5",
+          "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+        },
+        "requiredVms": 500,
+        "extraVms": 45
+      }
+    ],
+    "causeCode": null,
+    "cause": null,
+    "singlePoolPolicyResult": null,
+    "calculatedExtraVms": 89,
+    "startExtraVms": 89,
+    "floorExtraVms": 20,
+    "policyExtraVms": 89
+  },
+  "spread": {
+    "spreadSeconds": 456.875,
+    "bindingLimit": "ArmWrites:00000000-0000-0000-0000-000000000102",
+    "buckets": [
+      {
+        "limit": "ArmWrites",
+        "scope": "00000000-0000-0000-0000-000000000101",
+        "calls": 3808,
+        "effectiveBurst": 160,
+        "effectiveRatePerSecond": 8,
+        "spreadSeconds": 456
+      },
+      {
+        "limit": "ArmWrites",
+        "scope": "00000000-0000-0000-0000-000000000102",
+        "calls": 3815,
+        "effectiveBurst": 160,
+        "effectiveRatePerSecond": 8,
+        "spreadSeconds": 456.875
+      },
+      {
+        "limit": "ComputePutVm",
+        "scope": "00000000-0000-0000-0000-000000000101|westeurope",
+        "calls": 544,
+        "effectiveBurst": 1200,
+        "effectiveRatePerSecond": 6.666666666666668,
+        "spreadSeconds": 0
+      },
+      {
+        "limit": "ComputePutVm",
+        "scope": "00000000-0000-0000-0000-000000000102|northeurope",
+        "calls": 545,
+        "effectiveBurst": 1200,
+        "effectiveRatePerSecond": 6.666666666666668,
+        "spreadSeconds": 0
+      },
+      {
+        "limit": "ComputeUpdateVm",
+        "scope": "00000000-0000-0000-0000-000000000101|westeurope",
+        "calls": 2176,
+        "effectiveBurst": 1200,
+        "effectiveRatePerSecond": 6.666666666666668,
+        "spreadSeconds": 146.39999999999998
+      },
+      {
+        "limit": "ComputeUpdateVm",
+        "scope": "00000000-0000-0000-0000-000000000102|northeurope",
+        "calls": 2180,
+        "effectiveBurst": 1200,
+        "effectiveRatePerSecond": 6.666666666666668,
+        "spreadSeconds": 146.99999999999997
+      },
+      {
+        "limit": "NetworkWrites",
+        "scope": "00000000-0000-0000-0000-000000000101|westeurope",
+        "calls": 544,
+        "effectiveBurst": 0,
+        "effectiveRatePerSecond": 2.6666666666666665,
+        "spreadSeconds": 204
+      },
+      {
+        "limit": "NetworkWrites",
+        "scope": "00000000-0000-0000-0000-000000000102|northeurope",
+        "calls": 545,
+        "effectiveBurst": 0,
+        "effectiveRatePerSecond": 2.6666666666666665,
+        "spreadSeconds": 204.375
+      }
+    ]
+  },
+  "start": {
+    "isDetermined": true,
+    "deadlineUtc": "2035-01-15T09:00:00+00:00",
+    "startUtc": "2035-01-15T08:07:23.125+00:00",
+    "preBufferSeconds": 1800,
+    "l99Seconds": 900,
+    "headroomSeconds": 0,
+    "spreadSeconds": 456.875,
+    "indeterminateReasonCode": null,
+    "modelLabel": "GEMETEN",
+    "isLate": false,
+    "riskCode": null,
+    "availableLeadSeconds": 3920400
+  },
+  "cost": {
+    "vmHoursBeforeDeadline": 954.954688,
+    "vmHoursDuringExam": 2178,
+    "vmHoursAfterDeadline": 363.000000,
+    "baseVmCostUsd": 730.330295,
+    "bufferVmCostUsd": 64.991371,
+    "imageReplicaStorageUsd": 0.04,
+    "probeCostUsd": 1.089,
+    "engineCostUsd": 2.178,
+    "totalUsd": 798.628666,
+    "isComplete": true,
+    "estimateBasis": "Modeled VM-hours from prebuffer \u002B L99 \u002B S \u002B headroom, exam duration, and post-buffer; variable costs from parameters.",
+    "pools": [
+      {
+        "pool": {
+          "subscriptionId": "00000000-0000-0000-0000-000000000101",
+          "region": "westeurope",
+          "zone": "1",
+          "vmSize": "standard_d4s_v5",
+          "stableId": "00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5"
+        },
+        "baseVmHours": 1605.121528,
+        "bufferVmHours": 141.250694,
+        "totalVmHours": 1746.372222,
+        "vmCostUsd": 401.665611
+      },
+      {
+        "pool": {
+          "subscriptionId": "00000000-0000-0000-0000-000000000102",
+          "region": "northeurope",
+          "zone": "2",
+          "vmSize": "standard_d4s_v5",
+          "stableId": "00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5"
+        },
+        "baseVmHours": 1605.121528,
+        "bufferVmHours": 144.460938,
+        "totalVmHours": 1749.582465,
+        "vmCostUsd": 393.656055
+      }
+    ]
+  },
+  "failureDomains": [
+    {
+      "domain": "zone",
+      "largestDomain": "00000000-0000-0000-0000-000000000101|westeurope|1",
+      "largestShare": 0.5,
+      "coveragePercent": 100,
+      "meetsTarget": true,
+      "assessment": "The assigned alternatives cover the largest domain.",
+      "largestEntitlementDomain": "00000000-0000-0000-0000-000000000101|westeurope|1",
+      "largestEntitlementShare": 0.5,
+      "entitlementCoveragePercent": 100,
+      "entitlementMeetsTarget": true
+    },
+    {
+      "domain": "region",
+      "largestDomain": "northeurope",
+      "largestShare": 0.5,
+      "coveragePercent": 100,
+      "meetsTarget": true,
+      "assessment": "The assigned alternatives cover the largest domain.",
+      "largestEntitlementDomain": "northeurope",
+      "largestEntitlementShare": 0.5,
+      "entitlementCoveragePercent": 100,
+      "entitlementMeetsTarget": true
+    },
+    {
+      "domain": "subscription",
+      "largestDomain": "00000000-0000-0000-0000-000000000101",
+      "largestShare": 0.5,
+      "coveragePercent": 100,
+      "meetsTarget": true,
+      "assessment": "The assigned alternatives cover the largest domain.",
+      "largestEntitlementDomain": "00000000-0000-0000-0000-000000000101",
+      "largestEntitlementShare": 0.5,
+      "entitlementCoveragePercent": 100,
+      "entitlementMeetsTarget": true
+    },
+    {
+      "domain": "vmFamily",
+      "largestDomain": "Dsv5",
+      "largestShare": 1,
+      "coveragePercent": 0,
+      "meetsTarget": false,
+      "assessment": "The assigned alternatives cover less than the largest domain.",
+      "largestEntitlementDomain": "Dsv5",
+      "largestEntitlementShare": 1,
+      "entitlementCoveragePercent": 0,
+      "entitlementMeetsTarget": false
+    }
+  ],
+  "uncovered": [
+    {
+      "code": "EngineFailureBeyondHeadroom",
+      "commonFailureDomain": "Engine",
+      "explanation": "An engine outage longer than the configured 0-second failover headroom is not covered."
+    },
+    {
+      "code": "InsufficientVmFamilyCoverage",
+      "commonFailureDomain": "VmFamily",
+      "explanation": "The available allocation outside Dsv5 is below the largest-domain share."
+    },
+    {
+      "code": "SharedExamImage",
+      "commonFailureDomain": "Image",
+      "explanation": "The selected pools use the same exam image and its common configuration."
+    },
+    {
+      "code": "SharedIdentityTenant",
+      "commonFailureDomain": "Identity",
+      "explanation": "Entra identity and tenant dependencies are shared by this plan."
+    },
+    {
+      "code": "SharedLicenseDependency",
+      "commonFailureDomain": "License",
+      "explanation": "Common licensing or application activation can affect every host."
+    },
+    {
+      "code": "SharedNetworkDependency",
+      "commonFailureDomain": "Network",
+      "explanation": "Common DNS, proxy, route, or egress dependencies are not diversified by the VM buffer."
+    }
+  ],
+  "limitViolations": [],
+  "decisions": [
+    {
+      "subject": "below-target-action",
+      "choice": "warn",
+      "ruleOrParameter": "PI-51:belowTargetAction"
+    },
+    {
+      "subject": "buffer",
+      "choice": "89 extra VMs, target 0.9999",
+      "ruleOrParameter": "TD-12 / BufferPolicy / NFR-K-02"
+    },
+    {
+      "subject": "host-pools",
+      "choice": "at most 5000 hosts each",
+      "ruleOrParameter": "PI-63:maxHostsPerPool / FR-K2-01"
+    },
+    {
+      "subject": "pool-count",
+      "choice": "at least 2 where capacity permits",
+      "ruleOrParameter": "PI-56:minPools"
+    },
+    {
+      "subject": "pool-filter:00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5",
+      "choice": "eligible",
+      "ruleOrParameter": "FR-K1-04 / \u00A75.5 pool filters"
+    },
+    {
+      "subject": "pool-filter:00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5",
+      "choice": "eligible",
+      "ruleOrParameter": "FR-K1-04 / \u00A75.5 pool filters"
+    },
+    {
+      "subject": "pool-order",
+      "choice": "eligible pools sorted by expected total cost per place",
+      "ruleOrParameter": "\u00A75.5 pool choice / FR-K2-01"
+    },
+    {
+      "subject": "pool-share",
+      "choice": "50 %",
+      "ruleOrParameter": "PI-55:maxPoolShare"
+    },
+    {
+      "subject": "pool:00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5",
+      "choice": "44 buffer VMs",
+      "ruleOrParameter": "TD-12 / BufferPolicy"
+    },
+    {
+      "subject": "pool:00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5",
+      "choice": "500 places",
+      "ruleOrParameter": "PI-55:maxPoolShare and PI-56:minPools"
+    },
+    {
+      "subject": "pool:00000000-0000-0000-0000-000000000101|westeurope|1|standard_d4s_v5",
+      "choice": "selected",
+      "ruleOrParameter": "\u00A75.5 expected total cost per place"
+    },
+    {
+      "subject": "pool:00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5",
+      "choice": "45 buffer VMs",
+      "ruleOrParameter": "TD-12 / BufferPolicy"
+    },
+    {
+      "subject": "pool:00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5",
+      "choice": "500 places",
+      "ruleOrParameter": "PI-55:maxPoolShare and PI-56:minPools"
+    },
+    {
+      "subject": "pool:00000000-0000-0000-0000-000000000102|northeurope|2|standard_d4s_v5",
+      "choice": "selected",
+      "ruleOrParameter": "\u00A75.5 expected total cost per place"
+    },
+    {
+      "subject": "spread",
+      "choice": "456.875 seconds via ArmWrites:00000000-0000-0000-0000-000000000102",
+      "ruleOrParameter": "\u00A77.1 throughput limits"
+    },
+    {
+      "subject": "start",
+      "choice": "D - (prebuffer \u002B L99 \u002B S \u002B headroom)",
+      "ruleOrParameter": "\u00A75.5 / FR-K2-11 / PI-46"
+    },
+    {
+      "subject": "tranches",
+      "choice": "250 places",
+      "ruleOrParameter": "FR-K2-03 / batchSizeFraction"
+    }
+  ]
+}

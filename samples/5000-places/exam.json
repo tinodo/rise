@@ -1,0 +1,36 @@
+{
+  "examId": "exam-5000",
+  "requiredPlaces": 5000,
+  "placesPerHost": 1,
+  "deadlineUtc": "2035-03-10T08:00:00+00:00",
+  "durationSeconds": 7200,
+  "preBufferSeconds": 1800,
+  "postBufferSeconds": 1200,
+  "timeZone": "Europe/Amsterdam",
+  "allowedRegions": [
+    "westeurope",
+    "northeurope"
+  ],
+  "residencyRequirement": "EU",
+  "image": {
+    "name": "rise-exam-windows",
+    "galleryVersion": "1.0.0",
+    "inGuestProbe": "C:\\RISE\\probe.ps1"
+  },
+  "equivalenceClasses": [
+    "E5"
+  ],
+  "workload": {
+    "vCpus": 8,
+    "memoryGiB": 32,
+    "gpuCount": 0,
+    "diskGiB": 128
+  },
+  "studentGroupId": "00000000-0000-0000-0000-000000000003",
+  "seatGroups": [
+    {
+      "id": "all",
+      "places": 5000
+    }
+  ]
+}

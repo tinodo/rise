@@ -1,0 +1,578 @@
+namespace Rise.Core.Ports;
+
+/// <summary>
+/// Levert UTC-tijd zonder dat runtimecode de systeemklok rechtstreeks leest.
+/// </summary>
+public interface IClock
+{
+    /// <summary>
+    /// Geeft de huidige monotone UTC-tijd voor de aanroep terug.
+    /// Een implementatie mag de tijd nooit terugzetten.
+    /// </summary>
+    Task<DateTimeOffset> GetUtcNowAsync(
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Resultaat van een voorwaardelijke plekupdate op basis van <c>Version</c>.
+/// </summary>
+public sealed record SeatClaimResult
+{
+    public SeatClaimResult(
+        SeatClaimStatus status,
+        Seat? currentSeat = null)
+    {
+        if (status == SeatClaimStatus.Succeeded
+            && currentSeat is null)
+        {
+            throw new ArgumentException(
+                "A successful claim must include the stored seat.",
+                nameof(currentSeat));
+        }
+
+        Status = status;
+        CurrentSeat = currentSeat;
+    }
+
+    /// <summary>
+    /// De uitkomst: geslaagd, conflict, niet gevonden of grensoverschrijding.
+    /// </summary>
+    public SeatClaimStatus Status { get; }
+
+    /// <summary>
+    /// De opgeslagen plek na de update of bij het versieconflict.
+    /// </summary>
+    public Seat? CurrentSeat { get; }
+
+    /// <summary>
+    /// Geeft aan of de versievoorwaarde is geslaagd.
+    /// </summary>
+    public bool Succeeded => Status == SeatClaimStatus.Succeeded;
+}
+
+/// <summary>
+/// Mogelijke uitkomsten van een voorwaardelijke opslagclaim.
+/// </summary>
+public enum SeatClaimStatus
+{
+    /// <summary>De plek is met exact de verwachte versie bijgewerkt.</summary>
+    Succeeded,
+    /// <summary>De verwachte versie kwam niet meer overeen; dit is geen fout.</summary>
+    VersionConflict,
+    /// <summary>De plek bestaat niet meer in het examen.</summary>
+    NotFound,
+    /// <summary>De examenbrede PI-14-pogingslimiet blokkeert de reservatie.</summary>
+    AttemptLimitReached,
+}
+
+/// <summary>
+/// Bewaard en claimt alle actuele toestanden van één examen.
+/// </summary>
+public interface ISeatStore
+{
+    /// <summary>
+    /// Laadt de planmomentopname en de volledige actuele plek- en batchtoestand.
+    /// </summary>
+    Task<ReconcileExamState?> LoadExamAsync(
+        string examId,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Geeft een stabiele lijst van plekken terug waarvan
+    /// <see cref="Seat.NextActionAt"/> op of vóór <paramref name="utcNow"/> ligt.
+    /// </summary>
+    Task<IReadOnlyList<Seat>> GetDueSeatsAsync(
+        string examId,
+        DateTimeOffset utcNow,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Vervangt één plek alleen als de opgeslagen versie exact
+    /// <paramref name="expectedVersion"/> is. De vervangende plek heeft een
+    /// streng hogere versie. Een conflict is een normale uitkomst.
+    /// </summary>
+    Task<SeatClaimResult> TryReplaceSeatAsync(
+        string examId,
+        long expectedVersion,
+        Seat replacement,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Werkt alleen batch- en poolbesluiten bij. Bestaande plekken worden
+    /// niet overschreven; die updates lopen uitsluitend via
+    /// <see cref="TryReplaceSeatAsync"/>.
+    /// </summary>
+    Task SaveDecisionStateAsync(
+        string examId,
+        IReadOnlyCollection<PoolKey> blockedPools,
+        IReadOnlyCollection<ReconcileBatchRelease> batchReleases,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Opaque verwijzing naar een lopende Azure-bewerking.
+/// De tekst wordt niet door de core geïnterpreteerd.
+/// </summary>
+public sealed record OperationReference
+{
+    public OperationReference(string value)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(value);
+        Value = value.Trim();
+    }
+
+    /// <summary>
+    /// De door de adapter opgegeven bewerkings-URI of token.
+    /// </summary>
+    public string Value { get; }
+
+    public override string ToString() => Value;
+}
+
+/// <summary>
+/// Eén resterende resourceprovider-emmer uit `x-ms-ratelimit-remaining-resource`.
+/// </summary>
+public sealed record RemainingResourceCall(
+    /// <summary>Exact policylabel zoals Azure het teruggeeft.</summary>
+    string Policy,
+    /// <summary>Resterend aantal aanroepen voor het policylabel.</summary>
+    long Count);
+
+/// <summary>
+/// Eén response van een externe poort, inclusief throttle- en foutmetadata.
+/// </summary>
+public sealed record PortCallResult<T>
+{
+    public PortCallResult(
+        bool succeeded,
+        T? value = default,
+        string? azureErrorCode = null,
+        int? httpStatus = null,
+        TimeSpan? retryAfter = null,
+        long? remainingArmReadCalls = null,
+        long? remainingArmWriteCalls = null,
+        long? remainingArmDeleteCalls = null,
+        IEnumerable<GovernorCallCost>? callCosts = null,
+        IEnumerable<RemainingResourceCall>? remainingResourceCalls = null,
+        string? azureErrorMessage = null,
+        long? remainingArmGlobalWriteCalls = null)
+    {
+        if (retryAfter is { } delay && delay < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(retryAfter));
+        }
+        ValidateRemaining(
+            remainingArmReadCalls,
+            nameof(remainingArmReadCalls));
+        ValidateRemaining(
+            remainingArmWriteCalls,
+            nameof(remainingArmWriteCalls));
+        ValidateRemaining(
+            remainingArmDeleteCalls,
+            nameof(remainingArmDeleteCalls));
+        ValidateRemaining(
+            remainingArmGlobalWriteCalls,
+            nameof(remainingArmGlobalWriteCalls));
+
+        Succeeded = succeeded;
+        Value = value;
+        AzureErrorCode = azureErrorCode?.Trim();
+        AzureErrorMessage = azureErrorMessage?.Trim();
+        HttpStatus = httpStatus;
+        RetryAfter = retryAfter;
+        RemainingArmReadCalls = remainingArmReadCalls;
+        RemainingArmWriteCalls = remainingArmWriteCalls;
+        RemainingArmDeleteCalls = remainingArmDeleteCalls;
+        RemainingArmGlobalWriteCalls = remainingArmGlobalWriteCalls;
+        CallCosts = RecordLists.Copy(
+            (callCosts ?? Array.Empty<GovernorCallCost>())
+                .Select(call =>
+                {
+                    ArgumentNullException.ThrowIfNull(call);
+                    if (call.Count <= 0)
+                    {
+                        throw new ArgumentException(
+                            "Port call costs must be positive.",
+                            nameof(callCosts));
+                    }
+
+                    return call;
+                })
+                .OrderBy(call => call.Kind)
+                .ThenBy(call => call.Count));
+        RemainingResourceCalls = RecordLists.Copy(
+            (remainingResourceCalls ?? Array.Empty<RemainingResourceCall>())
+                .Select(call =>
+                {
+                    ArgumentException.ThrowIfNullOrWhiteSpace(call.Policy);
+                    if (call.Count < 0)
+                    {
+                        throw new ArgumentException(
+                            "Remaining resource calls cannot be negative.",
+                            nameof(remainingResourceCalls));
+                    }
+
+                    return call;
+                })
+                .OrderBy(call => call.Policy, StringComparer.Ordinal)
+                .ThenBy(call => call.Count));
+    }
+
+    /// <summary>
+    /// Waar wanneer de aanroep op het protocolniveau is geslaagd of geaccepteerd.
+    /// Een aangemaakte asynchrone VM-bewerking kan geslaagd zijn terwijl de
+    /// VM nog niet gereed is.
+    /// </summary>
+    public bool Succeeded { get; }
+
+    /// <summary>
+    /// De domeinuitkomst. Bij een fout of onzekere uitkomst kan deze leeg zijn.
+    /// </summary>
+    public T? Value { get; }
+
+    /// <summary>
+    /// Ongewijzigde Azure-foutcode, bijvoorbeeld <c>AllocationFailed</c>.
+    /// </summary>
+    public string? AzureErrorCode { get; }
+
+    /// <summary>
+    /// Ongewijzigde Azure-fouttekst; kan details bevatten die de code aanvullen.
+    /// </summary>
+    public string? AzureErrorMessage { get; }
+
+    /// <summary>
+    /// HTTP-status van de externe response, indien aanwezig.
+    /// </summary>
+    public int? HttpStatus { get; }
+
+    /// <summary>
+    /// Ongewijzigde wachttijd uit <c>Retry-After</c>.
+    /// </summary>
+    public TimeSpan? RetryAfter { get; }
+
+    /// <summary>
+    /// Resterende ARM-leesaanroepen uit de antwoordkoppen.
+    /// </summary>
+    public long? RemainingArmReadCalls { get; }
+
+    /// <summary>
+    /// Resterende ARM-schrijfaanroepen uit de antwoordkoppen.
+    /// </summary>
+    public long? RemainingArmWriteCalls { get; }
+
+    /// <summary>
+    /// Resterende ARM-verwijderaanroepen uit de antwoordkoppen.
+    /// </summary>
+    public long? RemainingArmDeleteCalls { get; }
+
+    /// <summary>
+    /// Resterende globale subscription-schrijfaanroepen uit
+    /// `x-ms-ratelimit-remaining-subscription-global-writes`.
+    /// </summary>
+    public long? RemainingArmGlobalWriteCalls { get; }
+
+    /// <summary>
+    /// Feitelijk verbruikte aanroepsoorten voor de governor.
+    /// </summary>
+    public IReadOnlyList<GovernorCallCost> CallCosts { get; }
+
+    /// <summary>
+    /// Ongewijzigde onderdelen van `x-ms-ratelimit-remaining-resource`,
+    /// bijvoorbeeld `Microsoft.Compute/PutVMSubscriptionMaximum`.
+    /// </summary>
+    public IReadOnlyList<RemainingResourceCall>
+        RemainingResourceCalls
+    { get; }
+
+    private static void ValidateRemaining(
+        long? value,
+        string parameterName)
+    {
+        if (value < 0)
+        {
+            throw new ArgumentOutOfRangeException(parameterName);
+        }
+    }
+}
+
+/// <summary>
+/// Verzoek om één plek met een deterministische naam aan te maken.
+/// </summary>
+public sealed record CreateSeatRequest(
+    /// <summary>Examen waarvan de plek deel uitmaakt.</summary>
+    string ExamId,
+    /// <summary>De geclaimde plek; de versie en bewerkingsfase zijn leidend.</summary>
+    Seat Seat);
+
+/// <summary>
+/// Verzoek om VM-waarnemingen van één subscription/regio te lezen.
+/// </summary>
+public sealed record ObserveVmsRequest(
+    /// <summary>Examen dat wordt waargenomen.</summary>
+    string ExamId,
+    /// <summary>Subscription van de lijstaanroep.</summary>
+    string SubscriptionId,
+    /// <summary>Regio van de lijstaanroep.</summary>
+    string Region,
+    /// <summary>Namen van de actuele en oud-opgeslagen VM-pogingen.</summary>
+    IReadOnlyCollection<string> VmNames);
+
+/// <summary>
+/// Verzoek om de status van één lopende bewerking op te vragen.
+/// </summary>
+public sealed record ObserveOperationRequest(
+    /// <summary>VM-plek waarop de bewerking betrekking heeft.</summary>
+    Seat Seat,
+    /// <summary>Door de eerste aanmaak teruggegeven opaque bewerkingsverwijzing.</summary>
+    OperationReference Operation);
+
+/// <summary>
+/// Verzoek om één VM en zijn NIC/schijf voor een plek te verwijderen.
+/// </summary>
+public sealed record DeleteSeatRequest(
+    /// <summary>Examen waarvan de resource deel uitmaakt.</summary>
+    string ExamId,
+    /// <summary>Plek waarvoor de verwijdering is geclaimd.</summary>
+    Seat Seat,
+    /// <summary>Resources van de exacte te verwijderen poging.</summary>
+    SeatResourceNames Resources);
+
+/// <summary>
+/// Verzoek om de resourcegroep van een examen te verwijderen.
+/// </summary>
+public sealed record DeleteResourceGroupRequest(
+    /// <summary>Examen van de resourcegroep.</summary>
+    string ExamId,
+    /// <summary>Pool die subscription en regio van de groep bepaalt.</summary>
+    PoolKey Pool,
+    /// <summary>Deterministische naam van de resourcegroep.</summary>
+    string ResourceGroupName);
+
+/// <summary>
+/// Uitkomst voor een directe VM-PUT of verwijderbewerking.
+/// </summary>
+public sealed record ComputeOperationResult(
+    /// <summary>De bewerkingsverwijzing; leeg bij synchrone voltooiing.</summary>
+    OperationReference? Operation,
+    /// <summary>De best beschikbare waarneming op het moment van terugkeer.</summary>
+    VmObservation? Observation);
+
+/// <summary>
+/// Azure Compute-poort voor idempotente VM-bewerkingen en list-waarneming.
+/// </summary>
+public interface IComputeGateway
+{
+    /// <summary>
+    /// Start één idempotente create op de deterministische pleknaam.
+    /// Een herhaling met dezelfde plek en poging moet dezelfde bewerking of
+    /// een gelijkwaardige uitkomst opleveren.
+    /// </summary>
+    Task<PortCallResult<ComputeOperationResult>> CreateAsync(
+        CreateSeatRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Leest alle gevraagde VM's in één lijstaanroep per subscription/regio.
+    /// Ontbrekende namen zijn geen fout en geen verwijderbewijs.
+    /// </summary>
+    Task<PortCallResult<IReadOnlyList<VmObservation>>> ObserveAsync(
+        ObserveVmsRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Vraagt uitsluitend de bestaande in-flight bewerking op.
+    /// </summary>
+    Task<PortCallResult<VmObservation?>> ObserveOperationAsync(
+        ObserveOperationRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Verwijdert de exacte VM en afhankelijke compute-resources van een poging.
+    /// Alleen een expliciet bevestigd resultaat telt als verwijderd.
+    /// </summary>
+    Task<PortCallResult<bool>> DeleteSeatAsync(
+        DeleteSeatRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Start de gecontroleerde verwijdering van één examen-resourcegroep.
+    /// </summary>
+    Task<PortCallResult<ComputeOperationResult>> DeleteResourceGroupAsync(
+        DeleteResourceGroupRequest request,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Verzocht K1-antwoord voor alle pools van één examen.
+/// </summary>
+public sealed record CapacityRequest(
+    /// <summary>Examen voor het capaciteitsantwoord.</summary>
+    string ExamId,
+    /// <summary>Volledige, stabiel gesorteerde poolverzameling.</summary>
+    IReadOnlyCollection<PoolKey> Pools,
+    /// <summary>UTC-tijd van de tick die de frisheid vereist.</summary>
+    DateTimeOffset RequiredAtUtc);
+
+/// <summary>
+/// Levert K1-rechten, quota, restricties en gelijkwaardigheidsgegevens.
+/// </summary>
+public interface ICapacityProvider
+{
+    /// <summary>
+    /// Geeft één antwoord per gevraagde pool terug. Dubbele of conflicterende
+    /// sleutels worden door de core geweigerd.
+    /// </summary>
+    Task<PortCallResult<IReadOnlyList<PoolCapacityAnswer>>> GetAsync(
+        CapacityRequest request,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Verzoek om AVD-sessionhost- en drainstatus voor VM-namen.
+/// </summary>
+public sealed record AvdObservationRequest(
+    /// <summary>Examen van de session hosts.</summary>
+    string ExamId,
+    /// <summary>Plekken waarvan AVD-status nodig is.</summary>
+    IReadOnlyCollection<Seat> Seats);
+
+/// <summary>
+/// AVD-observatie van één VM-name.
+/// </summary>
+public sealed record AvdObservation(
+    /// <summary>Deterministische VM-name waarop de host is gebaseerd.</summary>
+    string VmName,
+    /// <summary>Waar als de sessionhost Available is zonder fatale healthwaarschuwing.</summary>
+    bool SessionHostReady,
+    /// <summary>Waar als de hier gerapporteerde drainstand expliciet is teruggelezen.</summary>
+    bool DrainConfirmed,
+    /// <summary>UTC-moment van deze AVD-waarneming.</summary>
+    DateTimeOffset ObservedAtUtc,
+    /// <summary>Sessionhostobject-ID; kan leeg zijn zolang registratie nog niet is gevonden.</summary>
+    string? SessionHostObjectId = null,
+    /// <summary>Werkelijke teruggelezen drainstand; true betekent dat nieuwe sessies zijn geblokkeerd.</summary>
+    bool? DrainModeEnabled = null);
+
+/// <summary>
+/// Leest de AVD-registratie en drainstatus zonder een AVD-schrijfactie uit te voeren.
+/// </summary>
+public interface IAvdGateway
+{
+    /// <summary>
+    /// Geeft maximaal één waarneming per gevraagde VM-name terug.
+    /// Een ontbrekende host betekent niet-bewijs, geen Azure-fout op zichzelf.
+    /// </summary>
+    Task<PortCallResult<IReadOnlyList<AvdObservation>>> ObserveAsync(
+        AvdObservationRequest request,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Verzoek om de in-guest gereedheidsproef te observeren.
+/// </summary>
+public sealed record ProbeObservationRequest(
+    /// <summary>Examen waarvoor de proef geldt.</summary>
+    string ExamId,
+    /// <summary>Plekken waarvan alleen de actuele VM-proef nodig is.</summary>
+    IReadOnlyCollection<Seat> Seats);
+
+/// <summary>
+/// Waarneming van één in-guest gereedheidsproef.
+/// </summary>
+public sealed record ProbeObservation(
+    /// <summary>Deterministische VM-name waarop de proef hoorde.</summary>
+    string VmName,
+    /// <summary>Waar alleen bij een geldig, geslaagd bewijsdocument.</summary>
+    bool Succeeded,
+    /// <summary>UTC-moment waarop het bewijs geldig is waargenomen.</summary>
+    DateTimeOffset ObservedAtUtc);
+
+/// <summary>
+/// Leest het resultaat van de in-guest gereedheidsproef.
+/// </summary>
+public interface IProbeGateway
+{
+    /// <summary>
+    /// Geeft maximaal één actuele proef per gevraagde VM-name terug. Als nog
+    /// geen proef loopt mag de adapter haar idempotent starten en daarna een
+    /// onvolledige uitkomst teruggeven.
+    /// </summary>
+    Task<PortCallResult<IReadOnlyList<ProbeObservation>>> ObserveAsync(
+        ProbeObservationRequest request,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Verzoek om een Entra-apparaat op de exacte opgeslagen identiteit op te ruimen.
+/// </summary>
+public sealed record DeleteIdentityRequest(
+    /// <summary>Examen waartoe de plek hoort.</summary>
+    string ExamId,
+    /// <summary>Plek met de opruimintentie.</summary>
+    Seat Seat,
+    /// <summary>Resources van de poging waarvan VM-verwijdering al is bevestigd.</summary>
+    SeatResourceNames Resources,
+    /// <summary>Exact object-ID van het Entra-apparaat; mag nooit uit de naam worden afgeleid.</summary>
+    string IdentityObjectId);
+
+/// <summary>
+/// Verzoek om de definitieve uitkomst van een Entra-verwijdering te controleren.
+/// </summary>
+public sealed record ObserveIdentityRequest(
+    /// <summary>Examen dat wordt gecontroleerd.</summary>
+    string ExamId,
+    /// <summary>
+    /// Resources waarvan het apparaatobject moet worden gevonden of bevestigd verwijderd.
+    /// De adapter mag zoeken op de naam, maar nooit verwijderen zonder object-ID.
+    /// </summary>
+    IReadOnlyCollection<SeatResourceNames> Resources);
+
+/// <summary>
+/// Entra-verwijderingsbewijs voor één VM-name.
+/// </summary>
+public sealed record IdentityObservation(
+    /// <summary>Deterministische VM-name als zoekhulp; verwijderen gebeurt niet alleen op naam.</summary>
+    string VmName,
+    /// <summary>Waar als het opgeslagen object-ID expliciet is bevestigd verwijderd.</summary>
+    bool DeletionConfirmed,
+    /// <summary>UTC-moment van de bevestiging.</summary>
+    DateTimeOffset ObservedAtUtc,
+    /// <summary>Exact object-ID wanneer gevonden; verplicht vóór een delete.</summary>
+    string? IdentityObjectId = null,
+    /// <summary>Waar als apparaatregistratie en verplichte groepsleden zijn bevestigd.</summary>
+    bool GroupMembershipConfirmed = false);
+
+/// <summary>
+/// Verwijdert en verifieert Entra-objecten die bij bevestigde VM-verwijdering horen.
+/// </summary>
+public interface IIdentityGateway
+{
+    /// <summary>
+    /// Verwijdert uitsluitend op het in de seat/adapteropslag gekoppelde object-ID.
+    /// Een naam alleen is nooit voldoende autorisatie.
+    /// </summary>
+    Task<PortCallResult<bool>> DeleteAsync(
+        DeleteIdentityRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Bevestigt dat elk eerder aangewezen apparaatobject daadwerkelijk ontbreekt.
+    /// </summary>
+    Task<PortCallResult<IReadOnlyList<IdentityObservation>>> ObserveAsync(
+        ObserveIdentityRequest request,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Schrijft reconciliatiegebeurtenissen nadat een plaatsclaim is bevestigd.
+/// </summary>
+public interface IEventSink
+{
+    /// <summary>
+    /// Schrijft de gebeurtenissen stabiel en volledig. De implementatie moet
+    /// herhaling idempotent of via een stabiele gebeurtenissleutel verwerken.
+    /// </summary>
+    Task WriteAsync(
+        IReadOnlyList<ReconcileEvent> events,
+        CancellationToken cancellationToken);
+}
