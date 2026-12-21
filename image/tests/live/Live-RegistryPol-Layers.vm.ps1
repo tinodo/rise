@@ -278,15 +278,20 @@ function Start-StudentLogon {
 }
 
 function Write-RegistryAcl {
-    param([string] $Path)
+    param([string] $Sid, [string] $RelativePath)
+    $key = $null
     try {
-        $acl = Get-Acl -LiteralPath $Path
-        Write-Measurement ('ACL van {0}: eigenaar {1}' -f $Path.Replace('Registry::', ''), $acl.Owner)
-        foreach ($rule in $acl.Access) {
+        $key = [Microsoft.Win32.Registry]::Users.OpenSubKey(($Sid + '\' + $RelativePath), [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree, [System.Security.AccessControl.RegistryRights]::ReadPermissions)
+        if ($null -eq $key) { Write-Measurement ('ACL: de sleutel van de student bestaat niet: ' + $RelativePath); return }
+        $sections = [System.Security.AccessControl.AccessControlSections]::Access -bor [System.Security.AccessControl.AccessControlSections]::Owner
+        $security = $key.GetAccessControl($sections)
+        Write-Measurement ('ACL van HKCU van de student, sleutel {0}: eigenaar {1}' -f $RelativePath, $security.GetOwner([System.Security.Principal.NTAccount]))
+        foreach ($rule in $security.GetAccessRules($true, $true, [System.Security.Principal.NTAccount])) {
             Write-Measurement ('ACL: {0} {1} {2} (geerfd: {3})' -f $rule.IdentityReference, $rule.AccessControlType, $rule.RegistryRights, $rule.IsInherited)
         }
     }
-    catch { Write-Measurement ('ACL van ' + $Path + ' niet te lezen: ' + $_.Exception.Message) }
+    catch { Write-Measurement ('ACL van ' + $RelativePath + ' niet te lezen: ' + $_.Exception.Message) }
+    finally { if ($null -ne $key) { $key.Close() } }
 }
 
 function Write-RdpDiagnostics {
@@ -412,8 +417,8 @@ try {
                 $problems = @(Get-LayerProblem -Settings $settings -Sid $logon.Sid)
             }
             Write-Measurement ("laag Niet-beheerders op een student bij het aanmelden: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
-            Write-RegistryAcl -Path ('Registry::HKEY_USERS\' + $logon.Sid + '\' + $testKey)
-            Write-RegistryAcl -Path ('Registry::HKEY_USERS\' + $logon.Sid + '\Software\Policies')
+            Write-RegistryAcl -Sid $logon.Sid -RelativePath $testKey
+            Write-RegistryAcl -Sid $logon.Sid -RelativePath 'Software\Policies'
             if ($problems.Count -gt 0) {
                 foreach ($problem in $problems) { ('MISMATCH: ' + $problem) | Out-Host }
                 Write-RdpDiagnostics -Logon $logon
