@@ -121,12 +121,14 @@ Invoke-ImageTest -Name 'JSON-bestanden zijn geldige JSON' -Action {
     }
 }
 
-Invoke-ImageTest -Name 'Scripts voor de VM: alleen ASCII, geldige syntaxis, geen syntaxis van PowerShell 7' -Action {
-    $payload = Join-Path $imageRoot 'payload'
-    $scripts = @(
-        Get-ChildItem -LiteralPath $payload -Recurse -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Extension -in '.ps1', '.psm1', '.psd1' }
-    )
+Invoke-ImageTest -Name 'Scripts voor de VM en de pakketten: alleen ASCII, geldige syntaxis, geen syntaxis van PowerShell 7' -Action {
+    $scripts = @()
+    foreach ($folder in @('payload', 'packs')) {
+        $scripts += @(
+            Get-ChildItem -LiteralPath (Join-Path $imageRoot $folder) -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -in '.ps1', '.psm1', '.psd1', '.cs' }
+        )
+    }
     foreach ($file in $scripts) {
         $bytes = [IO.File]::ReadAllBytes($file.FullName)
         foreach ($byte in $bytes) {
@@ -134,6 +136,7 @@ Invoke-ImageTest -Name 'Scripts voor de VM: alleen ASCII, geldige syntaxis, geen
                 throw "$($file.Name) bevat een teken buiten ASCII; Windows PowerShell 5.1 leest dat verkeerd."
             }
         }
+        if ($file.Extension -eq '.cs') { continue }
         $tokens = $null
         $errors = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile(
