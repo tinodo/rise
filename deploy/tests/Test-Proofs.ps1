@@ -498,6 +498,9 @@ Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goe
     Assert-True -Condition ($text -notmatch '(?m)^  (push|pull_request|schedule):') `
         -Message 'geen automatische start'
     Assert-True -Condition ($text -match '(?m)^    environment: azure-proof$') -Message 'de environment met goedkeuring'
+    Assert-Equal 1 ([regex]::Matches($text, '(?m)^\s+environment:')).Count 'alleen de Azure-job heeft een environment'
+    Assert-Equal 1 ([regex]::Matches($text, '(?m)^      id-token: write$')).Count 'alleen de Azure-job meldt zich aan bij Azure'
+    Assert-True -Condition ($text -match '(?m)^    needs: check$') -Message 'de Azure-job wacht op de controle zonder Azure'
     Assert-True -Condition ($text -match '(?m)^  group: rise-azure$' -and $text -match 'cancel-in-progress: false') `
         -Message 'de gedeelde wachtrij voor Azure'
     Assert-True -Condition ($text -match '(?m)^      id-token: write$') -Message 'OIDC op jobniveau'

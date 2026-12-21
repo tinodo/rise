@@ -145,7 +145,7 @@ De bootstrap plant een smalle deny-regel voor getagde RISE-VM's buiten de regio'
 
 ## Proef: VM's maken uit eisen (P-15)
 
-De workflow `.github/workflows/proof-vm-creation.yml` laat zien dat RISE uit eisen VM's in Azure maakt, en dat het een weigering van Azure opvangt. Een mens start hem met "Run workflow" op `main` en keurt de run daarna goed in de environment `azure-proof`. De invoer is het aantal VM's (standaard 12), de regio's met een testnetwerk, en twee keuzes (het spelen van een quotaprobleem en de beleidstest).
+De workflow `.github/workflows/proof-vm-creation.yml` laat zien dat RISE uit eisen VM's in Azure maakt, en dat het een weigering van Azure opvangt. Een mens start hem met "Run workflow" op `main`. Eerst draait de job `check`, die de proef zonder Azure test. Slaagt die, dan vraagt GitHub de eigenaar de Azure-job goed te keuren in de environment `azure-proof`. De invoer is het aantal VM's (standaard 12), de regio's met een testnetwerk, en twee keuzes (het spelen van een quotaprobleem en de beleidstest).
 
 Wat het script doet, in volgorde:
 
