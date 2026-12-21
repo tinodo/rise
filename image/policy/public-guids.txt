@@ -39,3 +39,9 @@ c50565e9-cccf-44b4-ba15-5ac5c6569197
 
 # Ingebouwde Azure-rol Contributor. Learn: Azure built-in roles, categorie Privileged (bijgewerkt op 2026-11-26).
 b24988ac-6180-42a0-ab88-20f7382dd24c
+
+# Extensie-ID (CSE) van Group Policy voor beleid in het register (Registry.pol). Learn: MS-GPREG, Standards Assignments. Staat in gpt.ini van de live test.
+35378eac-683f-11d2-a89a-00c04fbbcfa2
+
+# Tool-extensie-ID van Group Policy voor de instellingen van de computer. Learn: MS-GPREG, Standards Assignments. Staat in gpt.ini van de live test.
+d02b1f72-3407-48ae-ba88-e8213c6761f1

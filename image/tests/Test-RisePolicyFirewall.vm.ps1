@@ -552,15 +552,21 @@ Invoke-ImageTest -Name 'Stappen: de namen en waarden die het plan aan de NetSecu
     }
 }
 
-Invoke-ImageTest -Name 'Geen test van dit onderdeel past een firewall toe: -Apply staat alleen in de live-tests' -Action {
-    $self = [System.IO.Path]::GetFileName($PSCommandPath)
+Invoke-ImageTest -Name 'Geen gewone test van dit onderdeel past een firewall toe: -Apply staat alleen in de live-tests' -Action {
     $own = @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Name -like 'Test-RisePolicy*.vm.ps1' -or $_.Name -like 'Test-Settings*.ps1' })
     Assert-True ($own.Count -ge 3) 'de eigen testbestanden worden gevonden'
     foreach ($file in $own) {
-        if ($file.Name -ceq $self) { continue }
-        foreach ($line in (Get-Content -LiteralPath $file.FullName)) {
-            if ($line.TrimStart().StartsWith('#')) { continue }
-            Assert-True ($line -notmatch 'Invoke-RiseFirewallPlan.*-Apply\b') "$($file.Name) past een firewallplan toe"
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref] $tokens, [ref] $errors)
+        Assert-Equal 0 $errors.Count "geen syntaxfouten in $($file.Name)"
+        foreach ($command in @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+            if ($command.GetCommandName() -cne 'Invoke-RiseFirewallPlan') { continue }
+            $parameters = @($command.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] } | ForEach-Object { $_.ParameterName })
+            $splatted = @($command.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted })
+            Assert-Equal 0 $splatted.Count "$($file.Name): Invoke-RiseFirewallPlan krijgt zijn parameters niet via splatting"
+            $applies = @($parameters | Where-Object { 'Apply'.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) })
+            Assert-Equal 0 $applies.Count "$($file.Name) past een firewallplan toe"
         }
     }
 }
