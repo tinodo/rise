@@ -29,10 +29,11 @@ $plan = @(Get-RiseFirewallPlan -Rules $rules -Resolver $resolver)
 Invoke-RiseFirewallPlan -Plan $plan
 ```
 
-- `Invoke-RiseFirewallPlan` toont zonder `-Apply` alleen wat er zou gebeuren en verandert niets. Met `-Apply` voert het de stappen uit met de NetSecurity-cmdlets. Dat is alleen bedoeld voor de VM tijdens de eerste start en voor een wegwerp-runner. De tests gebruiken `-Apply` nooit.
+- `Invoke-RiseFirewallPlan` toont zonder `-Apply` alleen wat er zou gebeuren en verandert niets. Met `-Apply` voert het de stappen uit met de NetSecurity-cmdlets. Dat is alleen bedoeld voor de VM tijdens de eerste start en voor een wegwerp-runner. De gewone tests gebruiken `-Apply` nooit.
+- `-OnlySteps` beperkt het plan tot de stappen `RemoveRiseRules`, `CreateRule`, `SkipRule` en `Warning`. Elke andere stap (de profielen op Block zetten, vreemde regels weghalen of uitzetten) wordt geweigerd, ook zonder `-Apply` en voordat er iets gebeurt. Zo kan een live-test op de runner de regels meten zonder de firewall dicht te kunnen zetten: `Invoke-RiseFirewallPlan -Plan $plan -OnlySteps RemoveRiseRules,CreateRule -Apply`. Een test controleert dat de live-tests alleen die vorm gebruiken.
 - Het plan hangt niet af van de machine waarop het wordt gemaakt. Alleen de resolver levert adressen. De tests geven een nepresolver mee. Maak het plan voordat je het toepast: de echte resolver heeft dan nog DNS nodig.
 - `Get-RiseFirewallRules` laadt de `*.json`-bestanden direct in de map, niet in submappen. Het geeft de waarde van `localUser` ongecontroleerd door aan `New-NetFirewallRule -LocalUser`.
-- De volgorde van het plan is vast: drie profielen (Domain, Private, Public) op uitgaand en inkomend Block, daarna alle vreemde regels weg, daarna de regels van RISE weg en opnieuw maken (gesorteerd op naam). Het plan is zo gemaakt dat opnieuw toepassen dezelfde regels geeft. Dat is niet live getest.
+- De volgorde van het plan is vast: drie profielen (Domain, Private, Public) op uitgaand en inkomend Block, daarna alle vreemde regels weg, daarna de regels van RISE weg en opnieuw maken (gesorteerd op naam). Het plan is zo gemaakt dat opnieuw toepassen dezelfde regels geeft. Voor de regelstappen is dat live gemeten (zie hieronder).
 - Een host zonder adres is een fout. Met `-SkipUnresolved` geeft het plan een waarschuwing en slaat het de regel over (of laat alleen de adressen over die wel bekend zijn). De VM blijft dan dicht: dat is de veilige kant.
 - `-ProfileApps` (alias `-Packs`) laat regels van andere pakketten weg. Een regel van een pakket krijgt de eigenschap `pack` als het bestand in een map `packs` staat.
 - `Get-RiseEdgeFirewallRules` maakt de regels voor de websites van het profiel: exacte hosts, TCP 443, gebonden aan `msedge.exe` (standaardpad van de stabiele versie), in blokken van 50 hosts (`rise-edge-sites-1`, `-2`, ...).
@@ -78,6 +79,28 @@ De regel voor TURN is optioneel. Zonder deze regel gaat AVD via TCP.
 | `*.prod.warm.ingest.monitor.core.windows.net`, `gcs.prod.monitoring.core.windows.net` | Niet in de gegevens: het monitoringprogramma is niet vastgesteld. Open punt. |
 | 168.63.129.16 en 169.254.169.254 | De regels voor WireServer en metadata-service hierboven. |
 
+## Live gemeten
+
+De live-test `Live-Firewall-Rules.vm.ps1` past alleen de regelstappen toe (`RemoveRiseRules` en `CreateRule`, via `-OnlySteps`). Dat doet hij op de wegwerp-runner van GitHub (Windows Server 2025, gemeten op 21 december 2026), in de workflow `image-live-tests.yml`, nooit lokaal. Hij maakt de 13 regels van `base.json` en 1 regel voor Edge, met een nepresolver (10.x-adressen). De profielen gaan nooit dicht en vreemde regels worden nooit aangeraakt.
+
+| Onderwerp | Uitkomst |
+|---|---|
+| Regels | Elke regel is zo aangemaakt als het plan zegt: service of programma, protocol, poorten, adressen, uitgaand, Allow, alle profielen, geen gebruiker. Ze staan ook in de actieve opslag (`ActiveStore`). |
+| Namen van services | `Dnscache`, `Dhcp`, `RdAgent`, `WindowsAzureGuestAgent`, `CryptSvc`, `sppsvc` en `TermService` bestaan op de runner (een Azure-VM). Dat zegt niets over welke service het verkeer maakt. |
+| Een service die niet bestaat | `RDAgentBootLoader` bestaat niet op de runner en de regel is toch gemaakt. Een typfout in een servicenaam valt dus niet op bij het toepassen. |
+| CIDR | `51.5.0.0/16` komt terug als `51.5.0.0/255.255.0.0`. |
+| Opnieuw toepassen | Dezelfde regels, zonder dubbelen. |
+| Alleen `RemoveRiseRules` | Haalt alle regels van RISE weg en niets anders. |
+| `-WhatIf` | Maakt niets aan. |
+| Vreemde regels en profielen | 341 vreemde regels voor en na, de profielen onveranderd. |
+
+### Nog niet gemeten
+
+- Wat uitgaand standaard dicht doet met het verkeer. De runner mag nooit dicht.
+- Of verkeer van een service echt onder de regel van die service valt (de service-SID), ook voor kindprocessen.
+- Inkomend DHCP en al het echte verkeer van de VM.
+- De stappen die uitgaand dichtzetten en vreemde regels weghalen. Die draaien in geen enkele test.
+
 ## Open punten
 
 Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens gezet.
@@ -93,5 +116,5 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 - **Beleid en lokale opslag.** Beleid (GPO) gaat normaal boven lokale instellingen. Staat de standaardactie van de firewall ook in een beleid, bijvoorbeeld in de basislijn van Microsoft (besluit 17), dan geldt mogelijk niet wat `Set-NetFirewallProfile` in de lokale opslag zet. Het plan raakt alleen de lokale opslag aan, dus ook geen regels uit een beleid. Niet gemeten op dit image. De probe moet de actieve opslag controleren (`-PolicyStore ActiveStore`).
 - **Ingebouwde regels.** Een regel die Windows opnieuw maakt, bijvoorbeeld na het aanzetten van een onderdeel, is niet getest. Ook niet: vaste filters van Windows die geen regel in de opslag zijn.
 - **Inkomend DHCP.** Het ontwerp laat inkomend verkeer dicht. Een DHCP-antwoord op een aanvraag (UDP 68) hoort bij het kernverkeer van Windows. Niet vastgesteld is of het nog binnenkomt als de ingebouwde inkomende regels weg zijn, zeker na de herstart die de engine na de eerste start doet. Proef 5 meet het. Blokkeert de firewall het antwoord, dan past een inkomende toestemming voor de service `Dhcp` (UDP, bronpoort 67) binnen het schema.
-- **Toepassen is niet getest.** `Invoke-RiseFirewallPlan -Apply` draait in geen enkele test, want dat verandert de firewall van de machine. Een live-test op de wegwerp-runner kan alleen de stappen voor regels meten (`RemoveRiseRules` en `CreateRule`). De stappen die uitgaand dichtzetten en andere regels weghalen mogen daar nooit draaien.
+- **Toepassen is maar deels getest.** `Invoke-RiseFirewallPlan -Apply` draait in geen enkele gewone test, want dat verandert de firewall van de machine. De live-test op de wegwerp-runner meet alleen de stappen voor regels (zie Live gemeten). De stappen die uitgaand dichtzetten en andere regels weghalen mogen daar nooit draaien: `-OnlySteps` weigert ze.
 - **Edge.** Het standaardpad van `msedge.exe` is het pad van de stabiele versie volgens Learn. Een andere versie of een ander pad vraagt `-Program`.

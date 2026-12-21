@@ -128,9 +128,20 @@ function Add-LiveBlock {
     finally { if (Test-Path -LiteralPath $block) { Remove-Item -LiteralPath $block -Force } }
 }
 
+function Remove-PolicyFile {
+    param([string] $Path)
+    if (Test-Path -LiteralPath $Path) {
+        (Get-Item -LiteralPath $Path -Force).Attributes = 'Normal'
+        Remove-Item -LiteralPath $Path -Force
+    }
+}
+
+# Met -Clean begint de functie niet bij het bestaande Registry.pol van de runner maar bij een
+# computer zonder lokaal beleid.
 function Write-LivePolicy {
-    param($Settings, $Before)
-    Restore-FileState -State $state.Pol
+    param($Settings, $Before, [switch] $Clean)
+    if ($Clean) { Remove-PolicyFile -Path $polPath }
+    else { Restore-FileState -State $state.Pol }
     if ($null -ne $Before) { $null = Add-LiveBlock -Settings $Before }
     return Add-LiveBlock -Settings $Settings
 }
@@ -390,6 +401,71 @@ try {
         Write-Measurement ("zonder het beleid ruimt de engine de testwaarden onder Policies {0}" -f $(if ($left.Count -eq 1 -and $left[0] -like '(de sleutel*') { 'zelf op' } else { 'NIET op: ' + $left.Count + ' regels blijven staan' }))
         $keptLeft = $null -ne (Get-LiveValue -KeyPath $outsideKey -Name 'TestOutsideKept')
         Write-Measurement ("zonder het beleid blijft de waarde in de sleutel buiten Policies {0}" -f $(if ($keptLeft) { 'STAAN (de engine ruimt die niet op)' } else { 'niet staan (de engine ruimt ook die op)' }))
+    }
+
+    Invoke-ImageTest -Name 'Live: een computer zonder lokaal beleid (Registry.pol en gpt.ini tijdelijk weg): eerst zonder en dan met gpt.ini (meting)' -Action {
+        $settings = @(Get-FirstRound)
+        try {
+            Remove-PolicyFile -Path $gptPath
+            $null = Write-LivePolicy -Settings $settings -Clean
+            $first = Invoke-GpUpdate
+            Assert-Equal 0 $first.ExitCode 'gpupdate zonder gpt.ini'
+            $problems = @(Test-LiveSettings -Settings $settings)
+            Write-Measurement ("computer zonder lokaal beleid, Registry.pol zonder gpt.ini: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
+            [System.IO.File]::WriteAllText($gptPath, $gptText, [System.Text.Encoding]::ASCII)
+            $second = Invoke-GpUpdate
+            Assert-Equal 0 $second.ExitCode 'gpupdate met gpt.ini'
+            $problems = @(Test-LiveSettings -Settings $settings)
+            Write-Measurement ("computer zonder lokaal beleid, Registry.pol met gpt.ini: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
+            Assert-LiveSettings -Settings $settings -Message 'op een computer zonder lokaal beleid, met gpt.ini'
+        }
+        finally {
+            Restore-FileState -State $state.Pol
+            Restore-FileState -State $state.Gpt
+            $null = Invoke-GpUpdate
+            Remove-LiveKey -Path $testKey
+            Remove-LiveKey -Path $outsideKey
+        }
+    }
+
+    # AppLocker schrijft in hetzelfde lokale Registry.pol als RISE. De eerste start moet dus weten of
+    # Set-AppLockerPolicy de regels van RISE laat staan. Er gaat alleen een leeg AppLocker-beleid in.
+    Invoke-ImageTest -Name 'Live: Set-AppLockerPolicy na de regels van RISE in Registry.pol: blijven die staan en blijft het beleid werken (meting)' -Action {
+        $settings = @(Get-FirstRound)
+        $empty = Join-Path ([System.IO.Path]::GetTempPath()) 'rise-live-applocker-leeg.xml'
+        try {
+            $null = Write-LivePolicy -Settings $settings
+            $first = Invoke-GpUpdate
+            Assert-Equal 0 $first.ExitCode 'gpupdate voor Set-AppLockerPolicy'
+            Assert-LiveSettings -Settings $settings -Message 'voor Set-AppLockerPolicy'
+            $before = @(Read-RiseRegistryPol -Path $polPath)
+            $gptBefore = [System.IO.File]::ReadAllText($gptPath)
+
+            Set-Content -LiteralPath $empty -Value '<AppLockerPolicy Version="1" />' -Encoding UTF8
+            Import-Module AppLocker
+            $failure = $null
+            try { Set-AppLockerPolicy -XmlPolicy $empty }
+            catch { $failure = $_.Exception.Message }
+            if ($null -ne $failure) { Write-Measurement ('Set-AppLockerPolicy mislukte: ' + $failure) }
+
+            $after = @(Read-RiseRegistryPol -Path $polPath)
+            $ours = @($after | Where-Object { $_.key -like 'SOFTWARE\Policies\RiseLiveTest*' -or $_.key -like 'SOFTWARE\RiseLiveTestOutside*' })
+            $gptAfter = [System.IO.File]::ReadAllText($gptPath)
+            Write-Measurement ("Registry.pol na Set-AppLockerPolicy: {0} regels (voor: {1}); daarvan van RISE: {2} van {3}" -f $after.Count, $before.Count, $ours.Count, $settings.Count)
+            Write-Measurement ("gpt.ini na Set-AppLockerPolicy: {0}" -f $(if ($gptAfter -ceq $gptBefore) { 'ongewijzigd' } else { 'GEWIJZIGD' }))
+            $second = Invoke-GpUpdate
+            Assert-Equal 0 $second.ExitCode 'gpupdate na Set-AppLockerPolicy'
+            $problems = @(Test-LiveSettings -Settings $settings)
+            Write-Measurement ("na Set-AppLockerPolicy kloppen {0} van {1} waarden van RISE in het register" -f ($settings.Count - $problems.Count), $settings.Count)
+        }
+        finally {
+            if (Test-Path -LiteralPath $empty) { Remove-Item -LiteralPath $empty -Force }
+            Restore-FileState -State $state.Pol
+            Restore-FileState -State $state.Gpt
+            $null = Invoke-GpUpdate
+            Remove-LiveKey -Path $testKey
+            Remove-LiveKey -Path $outsideKey
+        }
     }
 }
 finally {

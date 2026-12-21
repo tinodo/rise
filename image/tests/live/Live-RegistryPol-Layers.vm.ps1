@@ -8,9 +8,9 @@ Assert-LiveEnvironment
 # Meet de lagen van het lokale groepsbeleid voor gebruikers (map GroupPolicyUsers). RISE zet het
 # beleid voor studenten in de laag Niet-beheerders (S-1-5-32-545). De runner heeft alleen een
 # beheerder. Daarom bewijst de laag Beheerders (S-1-5-32-544) het mechanisme, moet de laag
-# Niet-beheerders een beheerder met rust laten en laat een tijdelijke gewone gebruiker zien dat
-# de laag voor studenten werkt. Er wordt alleen de testsleutel HKCU\Software\Policies\RiseLiveTest
-# gezet, nooit een echte instelling van RISE.
+# Niet-beheerders een beheerder met rust laten en meet een tijdelijke gewone gebruiker, aangemeld
+# via Remote Desktop op dezelfde machine, de laag voor studenten. Er wordt alleen de testsleutel
+# HKCU\Software\Policies\RiseLiveTest gezet, nooit een echte instelling van RISE.
 Import-Module (Join-Path (Get-ImageRoot) 'payload\scripts\lib\RisePolicy.psm1') -Force
 
 $testKey = 'Software\Policies\RiseLiveTest'
@@ -20,7 +20,10 @@ $usersSid = 'S-1-5-32-545'
 # De Registry-extensie en de beheerextensie voor de gebruiker (MS-GPREG, Standards Assignments).
 $gptText = "[General]`r`ngPCUserExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F73-3407-48AE-BA88-E8213C6761F1}]`r`nVersion=65536`r`n"
 $studentName = 'risestudent'
-$workDirectory = Join-Path $env:ProgramData 'RiseLiveTest'
+$terminalPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+$clientPath = 'HKCU:\Software\Microsoft\Terminal Server Client'
+$rdpTarget = '127.0.0.1'
+$rdpCredential = 'TERMSRV/' + $rdpTarget
 $script:UserPolicyWorks = $true
 $script:GptNeeded = $false
 
@@ -127,9 +130,9 @@ function Write-LayerPolicy {
     finally { if (Test-Path -LiteralPath $block) { Remove-Item -LiteralPath $block -Force } }
 }
 
-function Get-UserText {
-    param([string] $KeyPath, [string] $Name)
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($KeyPath)
+function Get-RegistryText {
+    param($Root, [string] $KeyPath, [string] $Name)
+    $key = $Root.OpenSubKey($KeyPath)
     if ($null -eq $key) { return $null }
     try {
         if (@($key.GetValueNames()) -notcontains $Name) { return $null }
@@ -142,11 +145,13 @@ function Get-UserText {
     finally { $key.Close() }
 }
 
+# Met -Sid leest de functie de waarden van een andere gebruiker in HKEY_USERS (een aangemelde student).
 function Get-LayerProblem {
-    param($Settings)
+    param($Settings, [string] $Sid)
     $problems = New-Object System.Collections.Generic.List[string]
     foreach ($setting in $Settings) {
-        $actual = Get-UserText -KeyPath $setting.key -Name $setting.name
+        if ($Sid) { $actual = Get-RegistryText -Root ([Microsoft.Win32.Registry]::Users) -KeyPath ($Sid + '\' + $setting.key) -Name $setting.name }
+        else { $actual = Get-RegistryText -Root ([Microsoft.Win32.Registry]::CurrentUser) -KeyPath $setting.key -Name $setting.name }
         if ($null -eq $actual) { $problems.Add('ontbreekt: ' + $setting.key + '\' + $setting.name) }
         elseif ($actual -cne [string] $setting.value) { $problems.Add('andere waarde: ' + $setting.key + '\' + $setting.name + ' = ' + $actual) }
     }
@@ -162,18 +167,36 @@ function Remove-UserKey {
     }
 }
 
-function Write-LiveDiagnostics {
-    'DIAGNOSE: laatste gebeurtenissen van Group Policy' | Out-Host
+function Write-EventDiagnostics {
+    param([string] $LogName, [string] $Pattern, [int] $Minutes = 15, [int] $Max = 20, [int] $Length = 300)
+    ('DIAGNOSE: gebeurtenissen in ' + $LogName) | Out-Host
     try {
-        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-GroupPolicy/Operational'; StartTime = (Get-Date).AddMinutes(-10) } -ErrorAction Stop |
-                Select-Object -First 30)
-        foreach ($event in $events) {
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = $LogName; StartTime = (Get-Date).AddMinutes(-$Minutes) } -ErrorAction Stop)
+        if ($Pattern) { $events = @($events | Where-Object { $_.Message -match $Pattern }) }
+        foreach ($event in ($events | Select-Object -First $Max)) {
             $message = ($event.Message -replace '\s+', ' ')
-            if ($message.Length -gt 200) { $message = $message.Substring(0, 200) }
+            if ($message.Length -gt $Length) { $message = $message.Substring(0, $Length) }
             ('DIAGNOSE: {0} id={1} {2}' -f $event.TimeCreated.ToString('HH:mm:ss'), $event.Id, $message) | Out-Host
         }
+        if ($events.Count -eq 0) { 'DIAGNOSE: geen gebeurtenissen' | Out-Host }
     }
     catch { ('DIAGNOSE: geen gebeurtenissen gelezen: ' + $_.Exception.Message) | Out-Host }
+}
+
+function Write-LiveDiagnostics {
+    Write-EventDiagnostics -LogName 'Microsoft-Windows-GroupPolicy/Operational' -Minutes 10 -Max 30 -Length 200
+}
+
+function Invoke-NativeLines {
+    param([string] $FileName, [string[]] $Arguments)
+    $path = Join-Path $env:SystemRoot ('System32\' + $FileName)
+    if (-not (Test-Path -LiteralPath $path)) { return @('(' + $FileName + ' bestaat niet op deze machine)') }
+    $previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        return @(& $path @Arguments 2>&1 | ForEach-Object { $_.ToString().TrimEnd() } | Where-Object { $_ })
+    }
+    finally { $ErrorActionPreference = $previous }
 }
 
 function New-StudentAccount {
@@ -189,6 +212,107 @@ function Remove-StudentAccount {
     foreach ($profile in @(Get-CimInstance -ClassName Win32_UserProfile -ErrorAction SilentlyContinue | Where-Object { $_.LocalPath -like ('*\' + $studentName + '*') })) {
         try { Remove-CimInstance -InputObject $profile -ErrorAction Stop } catch { ('opruimen: profiel niet verwijderd: ' + $_.Exception.Message) | Out-Host }
     }
+}
+
+function Get-StudentSessionId {
+    $found = @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like ('*\' + $studentName) })
+    if ($found.Count -eq 0) { return $null }
+    return [int] $found[0].SessionId
+}
+
+# Een gewone gebruiker kan alleen in een eigen sessie worden gemeten: gpupdate voor een proces met
+# andere gegevens in de sessie van de beheerder geeft 'User Policy Update Failed'. De aanmelding
+# loopt daarom via Remote Desktop naar dezelfde machine (127.0.0.1) met een tijdelijk account. De
+# functie zet Remote Desktop aan, meldt de student aan en geeft het resultaat terug. Ze gooit nooit
+# een fout: de reden staat in Reason. Stop-StudentLogon zet alles terug.
+function Start-StudentLogon {
+    $logon = @{
+        Credential = $null; Sid = $null; SessionId = $null; Reason = $null; Mstsc = $null
+        Deny = $null; StartMode = $null; Override = $null; CmdKey = $false
+    }
+    try {
+        $logon.Credential = New-StudentAccount
+        Add-LocalGroupMember -SID 'S-1-5-32-555' -Member $studentName
+        $logon.Sid = (Get-LocalUser -Name $studentName).SID.Value
+
+        $logon.Deny = Get-ItemPropertyValue -Path $terminalPath -Name 'fDenyTSConnections' -ErrorAction SilentlyContinue
+        $nla = Get-ItemPropertyValue -Path ($terminalPath + '\WinStations\RDP-Tcp') -Name 'UserAuthentication' -ErrorAction SilentlyContinue
+        $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='TermService'"
+        $logon.StartMode = $service.StartMode
+        Write-Measurement ("Remote Desktop op de runner: fDenyTSConnections={0}; UserAuthentication={1}; TermService is {2} ({3}); sessie van deze test: {4}" -f $logon.Deny, $nla, $service.State, $service.StartMode, (Get-Process -Id $PID).SessionId)
+        Invoke-NativeLines -FileName 'quser.exe' -Arguments @() | ForEach-Object { ('METING: quser: ' + $_) | Out-Host }
+
+        Set-ItemProperty -Path $terminalPath -Name 'fDenyTSConnections' -Value 0 -Type DWord
+        if ($service.StartMode -eq 'Disabled') { Set-Service -Name 'TermService' -StartupType Manual }
+        if ($service.State -ne 'Running') { Start-Service -Name 'TermService' }
+        $listening = $false
+        $end = (Get-Date).AddSeconds(30)
+        while (-not $listening -and (Get-Date) -lt $end) {
+            $listening = @(Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue).Count -gt 0
+            if (-not $listening) { Start-Sleep -Seconds 2 }
+        }
+        Write-Measurement ('poort 3389 luistert: ' + $listening)
+
+        $logon.Override = Get-ItemPropertyValue -Path $clientPath -Name 'AuthenticationLevelOverride' -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $clientPath)) { New-Item -Path $clientPath -Force | Out-Null }
+        Set-ItemProperty -Path $clientPath -Name 'AuthenticationLevelOverride' -Value 0 -Type DWord
+        $logon.CmdKey = $true
+        $saved = Invoke-NativeLines -FileName 'cmdkey.exe' -Arguments @(
+            ('/generic:' + $rdpCredential),
+            ('/user:' + $logon.Credential.UserName),
+            ('/pass:' + $logon.Credential.GetNetworkCredential().Password))
+        foreach ($line in $saved) { ('METING: cmdkey: ' + $line) | Out-Host }
+
+        $logon.Mstsc = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\mstsc.exe') -ArgumentList @(('/v:' + $rdpTarget)) -PassThru
+        $end = (Get-Date).AddSeconds(150)
+        while ($null -eq $logon.SessionId -and $null -eq $logon.Reason -and (Get-Date) -lt $end) {
+            $logon.SessionId = Get-StudentSessionId
+            if ($null -ne $logon.SessionId) { break }
+            if ($logon.Mstsc.HasExited) { $logon.Reason = ('mstsc is gestopt met exitcode ' + $logon.Mstsc.ExitCode) }
+            else { Start-Sleep -Seconds 3 }
+        }
+        if ($null -eq $logon.SessionId -and $null -eq $logon.Reason) { $logon.Reason = 'na 150 seconden is er geen sessie van de student' }
+    }
+    catch { $logon.Reason = 'fout bij het voorbereiden: ' + $_.Exception.Message }
+    return $logon
+}
+
+function Write-RdpDiagnostics {
+    param($Logon)
+    if ($null -ne $Logon.Mstsc) {
+        $Logon.Mstsc.Refresh()
+        if ($Logon.Mstsc.HasExited) { ('DIAGNOSE: mstsc is gestopt met exitcode {0}' -f $Logon.Mstsc.ExitCode) | Out-Host }
+        else { ("DIAGNOSE: mstsc draait; venstertitel '{0}'" -f $Logon.Mstsc.MainWindowTitle) | Out-Host }
+    }
+    foreach ($line in (Invoke-NativeLines -FileName 'quser.exe' -Arguments @())) { ('DIAGNOSE: quser: ' + $line) | Out-Host }
+    foreach ($connection in @(Get-NetTCPConnection -LocalPort 3389 -ErrorAction SilentlyContinue)) {
+        ('DIAGNOSE: poort 3389: {0} {1}:{2} -> {3}:{4}' -f $connection.State, $connection.LocalAddress, $connection.LocalPort, $connection.RemoteAddress, $connection.RemotePort) | Out-Host
+    }
+    Write-EventDiagnostics -LogName 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational'
+    Write-EventDiagnostics -LogName 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'
+    Write-EventDiagnostics -LogName 'Security' -Pattern $studentName -Max 8 -Length 700
+    Write-LiveDiagnostics
+}
+
+function Stop-StudentLogon {
+    param($Logon)
+    $session = Get-StudentSessionId
+    if ($null -ne $session) {
+        $null = Invoke-NativeLines -FileName 'logoff.exe' -Arguments @([string] $session)
+        $end = (Get-Date).AddSeconds(60)
+        while ($null -ne (Get-StudentSessionId) -and (Get-Date) -lt $end) { Start-Sleep -Seconds 2 }
+    }
+    if ($null -ne $Logon.Mstsc) {
+        try { if (-not $Logon.Mstsc.HasExited) { Stop-Process -Id $Logon.Mstsc.Id -Force } } catch { ('opruimen: mstsc niet gestopt: ' + $_.Exception.Message) | Out-Host }
+    }
+    if ($Logon.CmdKey) {
+        $null = Invoke-NativeLines -FileName 'cmdkey.exe' -Arguments @(('/delete:' + $rdpCredential))
+        if ($null -eq $Logon.Override) { Remove-ItemProperty -Path $clientPath -Name 'AuthenticationLevelOverride' -ErrorAction SilentlyContinue }
+        else { Set-ItemProperty -Path $clientPath -Name 'AuthenticationLevelOverride' -Value $Logon.Override -Type DWord }
+    }
+    if ($null -ne $Logon.Deny) { Set-ItemProperty -Path $terminalPath -Name 'fDenyTSConnections' -Value $Logon.Deny -Type DWord }
+    if ($Logon.StartMode -eq 'Disabled') { Set-Service -Name 'TermService' -StartupType Disabled }
+    Remove-StudentAccount
 }
 
 $adminLayer = Get-LayerPath -Sid $adminSid
@@ -256,56 +380,33 @@ try {
         Assert-Equal 0 $applied 'de laag Niet-beheerders raakt een beheerder niet aan'
     }
 
-    Invoke-ImageTest -Name 'Live: de laag Niet-beheerders voor een gewone gebruiker (tijdelijk account, meting)' -Action {
+    Invoke-ImageTest -Name 'Live: de laag Niet-beheerders geeft een echte student het beleid (aanmelding via Remote Desktop op dezelfde machine, meting)' -Action {
         if (-not $script:UserPolicyWorks) { Write-Measurement 'overgeslagen: gpupdate voor de gebruiker werkt niet op de runner'; return }
-        try { $credential = New-StudentAccount }
-        catch {
-            Write-Measurement ('geen tijdelijk account te maken: ' + $_.Exception.Message)
-            return
-        }
+        $settings = @(Get-LayerSettings)
+        $null = Write-LayerPolicy -Path $usersLayer -Settings $settings -State $usersState
+        [System.IO.File]::WriteAllText($usersLayer.Gpt, $gptText, [System.Text.Encoding]::ASCII)
+        $logon = Start-StudentLogon
         try {
-            New-Item -ItemType Directory -Path $workDirectory -Force | Out-Null
-            $outFile = Join-Path $workDirectory 'student-out.txt'
-            $errFile = Join-Path $workDirectory 'student-err.txt'
-            $statements = @(
-                '& gpupdate.exe /target:user /force /wait:60',
-                "'GROUPS-BEGIN'",
-                "& whoami.exe /groups /fo csv /nh | Select-String 'S-1-5-32-54'",
-                "'GROUPS-END'",
-                "'RESULT-BEGIN'",
-                "& reg.exe query 'HKCU\Software\Policies\RiseLiveTest' /s",
-                "'RESULT-END'",
-                '& gpresult.exe /scope user /r | Select-Object -First 40'
-            )
-            $command = '& { ' + ($statements -join '; ') + ' }'
-            try {
-                $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
-                    -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -Command "' + $command + '"') `
-                    -Credential $credential -LoadUserProfile -WorkingDirectory $env:SystemRoot `
-                    -RedirectStandardOutput $outFile -RedirectStandardError $errFile -Wait -PassThru -WindowStyle Hidden
-            }
-            catch {
-                Write-Measurement ('proces als gewone gebruiker starten mislukt: ' + $_.Exception.Message)
+            if ($null -eq $logon.SessionId) {
+                Write-Measurement ('de aanmelding van een student is niet te meten op de runner: ' + $logon.Reason)
+                Write-RdpDiagnostics -Logon $logon
                 return
             }
-            Write-Measurement ("proces als gewone gebruiker: exitcode {0}" -f $process.ExitCode)
-            $out = @()
-            if (Test-Path -LiteralPath $outFile) { $out = @(Get-Content -LiteralPath $outFile) }
-            foreach ($line in $out) { if ($line.Trim()) { ('STUDENT: ' + $line.Trim()) | Out-Host } }
-            if (Test-Path -LiteralPath $errFile) { foreach ($line in @(Get-Content -LiteralPath $errFile)) { if ($line.Trim()) { ('STUDENT-FOUT: ' + $line.Trim()) | Out-Host } } }
-            $text = $out -join "`n"
-            if ($text -notmatch 'completed successfully') {
-                Write-Measurement 'gpupdate voor de gewone gebruiker mislukt: een proces met een ander account heeft op de runner geen echte inlogsessie. De laag voor studenten is hier niet te meten.'
-                Write-LiveDiagnostics
-                return
+            Write-Measurement ('de student is aangemeld in sessie {0}' -f $logon.SessionId)
+            $problems = @(Get-LayerProblem -Settings $settings -Sid $logon.Sid)
+            $end = (Get-Date).AddSeconds(120)
+            while ($problems.Count -gt 0 -and (Get-Date) -lt $end) {
+                Start-Sleep -Seconds 3
+                $problems = @(Get-LayerProblem -Settings $settings -Sid $logon.Sid)
             }
-            $hasString = ($text -match 'LayerString\s+REG_SZ\s+RISE laag')
-            $hasDword = ($text -match 'LayerDword\s+REG_DWORD\s+0x10e1')
-            $hasList = ($text -match 'LayerList') -and ($text -match 'https://\.a\.example\.nl') -and ($text -match 'https://\.b\.example\.nl')
-            Write-Measurement ("laag Niet-beheerders op een gewone gebruiker: tekst {0}; getal {1}; lijst {2}" -f $hasString, $hasDword, $hasList)
-            Assert-True ($hasString -and $hasDword -and $hasList) 'de laag Niet-beheerders geeft een gewone gebruiker het beleid'
+            Write-Measurement ("laag Niet-beheerders op een student bij het aanmelden: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
+            if ($problems.Count -gt 0) {
+                foreach ($problem in $problems) { ('MISMATCH: ' + $problem) | Out-Host }
+                Write-RdpDiagnostics -Logon $logon
+                throw "$($problems.Count) verschillen in HKEY_USERS van de student na de laag Niet-beheerders."
+            }
         }
-        finally { Remove-StudentAccount }
+        finally { Stop-StudentLogon -Logon $logon }
     }
 }
 finally {
@@ -314,7 +415,6 @@ finally {
     try { $null = Invoke-UserGpUpdate } catch { ('opruimen: gpupdate mislukt: ' + $_.Exception.Message) | Out-Host }
     Remove-UserKey
     Remove-StudentAccount
-    if (Test-Path -LiteralPath $workDirectory) { Remove-Item -LiteralPath $workDirectory -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Invoke-ImageTest -Name 'Live: na het opruimen staan de lagen zoals ze waren en zijn de testsleutel en het tijdelijke account weg' -Action {

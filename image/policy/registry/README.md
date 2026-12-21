@@ -48,7 +48,8 @@ ConvertTo-RiseRegistryPol -Settings $settings -Scope nonadmin -Path .\uit\gpo\no
 - `Get-RiseRegistrySettings` laadt de `*.json`-bestanden direct in de map, niet in submappen. Het weigert een ongeldig bestand en een conflict (dezelfde scope, key en naam met een andere waarde). De foutmelding noemt beide bestanden.
 - Zet het resultaat van deze functies altijd in `@()`. PowerShell pakt een lijst met een element anders uit.
 - `ConvertTo-RiseRegistryPol` schrijft alleen de instellingen van de gekozen scope. De volgorde is vast, dus dezelfde invoer geeft dezelfde bytes op Windows PowerShell 5.1 en PowerShell 7. Met `-WhatIf` schrijft de functie niets.
-- `Read-RiseRegistryPol` leest een bestand terug, voor tests en voor de probe.
+- `Read-RiseRegistryPol` leest een bestand terug, voor tests en voor de probe. Het leest ook bestanden van andere schrijvers, zoals het `Registry.pol` van Windows zelf met regels van het type `REG_NONE`.
+- `Merge-RiseRegistryPol -Path <doel> -Source <bestand van RISE>` zet de regels van RISE achter een bestaand `Registry.pol` en laat het bestaande ongewijzigd. Is er nog geen doel, dan wordt het een kopie van de bron. De functie controleert de bron volledig en weigert een doel dat geen `Registry.pol` is. Met `-WhatIf` schrijft ze niets. Dit is de volgorde die de live-test als werkend heeft gemeten (zie Live gemeten).
 
 ## Keuzes
 
@@ -57,6 +58,50 @@ ConvertTo-RiseRegistryPol -Settings $settings -Scope nonadmin -Path .\uit\gpo\no
 - De drie ASR-regels die de cloud nodig hebben, staan expliciet uit (waarde 0). De cloud is dicht (besluit 14).
 - `RequirePlatformSecurityFeatures` is 1 (alleen Secure Boot), nooit 3. Geheugenintegriteit en Credential Guard hebben eigen waarden. Ze staan in het directe pad en in het beleidspad, zodat een ander beleid niet wint.
 - De sessielimieten en het watermerk zijn voorlopige waarden: zie de open punten.
+
+## Live gemeten
+
+Twee live-tests laten de echte Group Policy-engine van Windows ons `Registry.pol` lezen: `Live-RegistryPol.vm.ps1` (computer) en `Live-RegistryPol-Layers.vm.ps1` (lagen voor gebruikers). Ze lopen alleen in de workflow `image-live-tests.yml`, op de wegwerp-runner van GitHub (Windows Server 2025, gemeten op 21 december 2026), nooit lokaal. Ze zetten alleen testsleutels (`RiseLiveTest` en `RiseLiveTestOutside`), nooit een echte instelling van RISE. Na elke test staat het lokale beleid van de runner weer zoals het was.
+
+### Computerbeleid
+
+| Onderwerp | Uitkomst |
+|---|---|
+| Typen | De engine zet String, ExpandString, MultiString (ook een lege), DWord en QWord goed in het register. Ook goed: een tekst van 1000 tekens, `é` en `€`, een sleutel met een spatie en een waardenaam met accolades. |
+| Lijsten | Een lijst met genummerde waarden (de vorm van de Edge-lijsten) en een lege lijst werken. |
+| Bestaand beleid | De live-test van AppLocker draait eerder in dezelfde job. Die zet met `Set-AppLockerPolicy` een leeg beleid. Daardoor had de runner al een lokaal beleid: een `Registry.pol` met één regel van het type `REG_NONE` (sleutel `SrpV2`) en een `gpt.ini` met de Registry-extensie. De regels van RISE komen erachter (`Merge-RiseRegistryPol`). De engine leest beide blokken. |
+| Conflict | Staat dezelfde waarde in twee blokken, dan wint het laatste blok. |
+| Tweede toepassing | Een kortere lijst laat de oude regel niet staan. Een waarde die wegvalt onder `Policies` verdwijnt. |
+| Beleid weghalen | De waarden onder `Policies` verdwijnen. |
+| Sleutel buiten `Policies` | De waarde blijft staan na een tweede toepassing zonder die waarde en na het weghalen van het beleid. De engine ruimt die niet op. |
+| `gpt.ini` zonder extensielijst | Het beleid is dan niet te zien: de waarde ontbreekt. De lijst met de Registry-extensie is nodig. |
+
+De metingen onder `Policies` gelden voor `HKLM\SOFTWARE\Policies\RiseLiveTest`.
+
+### Lagen voor gebruikers
+
+| Onderwerp | Uitkomst |
+|---|---|
+| Laag Beheerders (S-1-5-32-544) zonder `gpt.ini` | Geen van de 4 testwaarden komt in HKCU. |
+| Laag Beheerders met `gpt.ini` | Alle 4 komen in HKCU. De `gpt.ini` (ASCII, CRLF) is `[General]`, `gPCUserExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F73-3407-48AE-BA88-E8213C6761F1}]` en `Version=65536`. |
+| Laag weghalen | De engine ruimt de waarden van de gebruiker zelf op. |
+| Laag Niet-beheerders (S-1-5-32-545) op een beheerder | Geen enkele waarde komt in HKCU: de laag laat beheerders met rust. |
+
+### Wat dit betekent voor de eerste start
+
+- Zet de regels met `Merge-RiseRegistryPol` achter het beleid dat er al staat (de basislijn van Microsoft, AppLocker). Vervang het bestand niet.
+- Schrijf een `gpt.ini` met de Registry-extensie, voor de computer en voor elke laag. Zonder die lijst past de engine niets toe.
+- Een instelling buiten een Policies-sleutel blijft staan als het beleid verdwijnt. Dat geldt voor de waarden van VBS en Credential Guard (`DeviceGuard`, `Lsa`) en voor een deel van Office (`PackagerPrompt`, `WorkbookLinkWarnings`, `DontUpdateLinks`). Voor een VM die na het examen weggaat is dat geen probleem. Een VM die opnieuw wordt gebruikt met een ander beleid, moet die waarden zelf terugzetten.
+- Alle metingen gebruiken `gpupdate /force`.
+
+### Nog niet gemeten
+
+- De laag Niet-beheerders voor een gewone gebruiker (de student). Zie de open punten.
+- Een computer zonder lokaal beleid. De runner had al een `Registry.pol` en een `gpt.ini`. De `gpt.ini` voor de computer (`gPCMachineExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]`, `Version=1`) is afgeleid van de gemeten tekst voor de gebruiker.
+- Of de beheerextensie in de lijst nodig is. Alleen de Registry-extensie bleek te tellen: op de runner stond een andere tweede extensie in de lijst en het beleid werkte.
+- Het versienummer in `gpt.ini` en gpupdate zonder `/force`.
+- Of de engine een waarde buiten `Policies` terugzet bij de periodieke vernieuwing, nadat een student hem heeft gewijzigd.
+- Echte instellingen van RISE: die zet geen enkele live-test.
 
 ## Open punten
 
@@ -81,7 +126,7 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 - Het watermerk (`fEnableWatermarking` en vijf andere waarden): de namen en waarden komen uit een kopie van het AVD-beleidsbestand. Controleer ze tegen het officiële beleidsbestand.
 - Alle waarden van Office met de status `[ANECDOTE]`: controleer ze tegen de officiële ADMX van Office.
 - De hoofdschakelaar `ExploitGuard_ASR_Rules` komt alleen uit het ADMX-bestand van Windows. Het registerpad van de ASR-regels is afgeleid. Controleer het na het toepassen met `Get-MpPreference`.
-- `PackagerPrompt`: de waarde is betwist (2 volgens ASD ISM-1542, 0 volgens een GitHub-gids). Proef 6 beslist. De waarde staat buiten een Policies-sleutel, dus een student kan hem wijzigen.
+- `PackagerPrompt`: de waarde is betwist (2 volgens ASD ISM-1542, 0 volgens een GitHub-gids). Proef 6 beslist. De waarde staat buiten een Policies-sleutel, dus een student kan hem wijzigen en de engine ruimt hem niet op (live gemeten).
 - `d1e49aac-...` (PSExec en WMI) staat in blokmodus. De baseline voor 25H2 adviseert audit. Proef 9 meet het.
 - Sessielimieten (`MaxConnectionTime` 8 uur, `MaxIdleTime` en `MaxDisconnectionTime` 1 uur): aannames. Het examen bepaalt de echte waarden.
 - `fInheritInitialProgram`, `InitialProgram` en `WorkDirectory` per gebruiker, in AVD met Entra-aanmelding: proef 1.
@@ -91,5 +136,6 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 
 ### Werking van Registry.pol
 
-- Lijstbeleid (Edge) wordt als subsleutel met genummerde waarden geschreven. Het formaat kent `**delvals.` om oude waarden te wissen. Dat is niet gebouwd. Niet vastgesteld is of een kortere lijst bij een tweede toepassing de oude regels laat staan. De eerste start schrijft het beleid op een schone VM. Zo nodig meet een live-test het.
-- Waar en hoe de bestanden op de VM worden neergezet (lokale beleidslagen) is werk van de eerste start, niet van deze map.
+- Lijstbeleid (Edge) wordt als subsleutel met genummerde waarden geschreven. Het formaat kent `**delvals.` om oude waarden te wissen. Dat is niet gebouwd en onder `Policies` ook niet nodig: een tweede toepassing met een kortere lijst laat de oude regel niet staan (live gemeten). Of `**delvals.` helpt voor een sleutel buiten `Policies`, is niet gemeten.
+- Waar en hoe de bestanden op de VM worden neergezet (lokale beleidslagen) is werk van de eerste start, niet van deze map. Wat de engine daarvoor nodig heeft, staat onder Live gemeten.
+- De laag Niet-beheerders is nog nooit met een echte student gemeten. De runner heeft alleen een beheerder.
