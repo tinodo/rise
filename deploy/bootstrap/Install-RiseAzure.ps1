@@ -1833,12 +1833,25 @@ function Get-RiseBootstrapPlan {
             param($item)
             $item.Type -eq 'RoleDefinition'
         })
+        $contributorId = [string] (
+            Get-RiseObjectValue `
+                -InputObject $contributor `
+                -Name 'id' `
+                -Default ''
+        )
+        $contributorUsable = $null -ne $contributor -and
+            -not [string]::IsNullOrWhiteSpace($contributorId)
         Add-RiseBootstrapItem `
             -PlanItems $planItems `
             -Type 'RoleDefinition' `
             -Identifier 'Contributor' `
-            -Action 'show' `
-            -Reason 'ingebouwde rol; er wordt geen aangepaste rol gemaakt. Contributor sluit het schrijven en verwijderen van roltoewijzingen uit, maar niet het maken van managed identities.' `
+            -Action $(if ($contributorUsable) { 'show' } else { 'block' }) `
+            -Reason $(if ($contributorUsable) {
+                'ingebouwde rol; er wordt geen aangepaste rol gemaakt. Contributor sluit het schrijven en verwijderen van roltoewijzingen uit, maar niet het maken van managed identities.'
+            }
+            else {
+                'de ingebouwde rol Contributor is niet eenduidig leesbaar; de installatie kan hem dan niet toewijzen'
+            }) `
             -Permissions $permissions
     }
 
@@ -1947,6 +1960,37 @@ function Get-RiseBootstrapPlan {
                 'proof mag alleen id-rise-aib koppelen'
         }
     )
+    if (-not $UseBuiltInRoles -and $proofPrincipalId) {
+        $broadGrants = @($assignments | Where-Object {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'principalId' `
+                    -Default ''
+            ) -ieq $proofPrincipalId -and
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'roleDefinitionName' `
+                    -Default ''
+            ) -ieq 'Contributor' -and
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'scope' `
+                    -Default ''
+            ) -ieq $script:SubscriptionScope
+        })
+        if ($broadGrants.Count -gt 0) {
+            Add-RiseBootstrapItem `
+                -PlanItems $planItems `
+                -Type 'RoleAssignment' `
+                -Identifier "Contributor@$script:ProofIdentityName" `
+                -Action 'block' `
+                -Reason 'de proof-identiteit heeft al de ingebouwde rol Contributor op het hele subscription. Dat is ruimer dan de aangepaste rol. De installatie verwijdert die toewijzing niet; verwijder haar eerst met een aparte, goedgekeurde stap.' `
+                -Permissions $permissions
+        }
+    }
     if ($UseBuiltInRoles) {
         $assignmentDefinitions = @(
             $assignmentDefinitions |
@@ -1968,7 +2012,7 @@ function Get-RiseBootstrapPlan {
                 -Identifier ($galleryScope.TrimEnd('/').Split('/') |
                     Select-Object -Last 1) `
                 -Action 'block' `
-                -Reason 'de aangepaste rol van Image Builder bestaat niet met -UseBuiltInRoles. Geef geen -GalleryResourceGroup mee.' `
+                -Reason '-GalleryResourceGroup wordt met -UseBuiltInRoles niet ondersteund: de rol van Image Builder is een aangepaste rol en kan in dit subscription niet bestaan.' `
                 -Permissions $permissions
             continue
         }

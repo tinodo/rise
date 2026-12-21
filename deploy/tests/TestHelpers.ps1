@@ -1682,8 +1682,8 @@ function global:az {
                 return
             }
             $contributor = [pscustomobject]@{
-                id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c'
-                name = 'b24988ac-6180-42a0-ab88-20f7382dd24c'
+                id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000501'
+                name = '00000000-0000-0000-0000-000000000501'
                 roleName = 'Contributor'
                 permissions = @(
                     [pscustomobject]@{

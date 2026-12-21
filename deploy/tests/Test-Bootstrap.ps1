@@ -214,9 +214,34 @@ Invoke-RiseTest -Name 'Bootstrap: -UseBuiltInRoles blokkeert een Image Builder-t
         $plan.items | Where-Object {
             $_.type -eq 'GalleryAssignment' -and
             $_.action -eq 'block' -and
-            $_.reason -like '*bestaat niet met -UseBuiltInRoles*'
+            $_.reason -like '*niet ondersteund*'
         }
     ).Count 'de blokkade noemt de reden'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: een bestaande Contributor op het subscription blokkeert de installatie zonder -UseBuiltInRoles' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $contributor = [pscustomobject]@{
+        id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleAssignments/broad'
+        name = 'broad'
+        roleDefinitionId = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000501'
+        roleDefinitionName = 'Contributor'
+        principalId = 'principal-proof'
+        principalType = 'ServicePrincipal'
+        scope = '/subscriptions/00000000-0000-0000-0000-000000000000'
+        description = 'RISE-OWNED proof'
+    }
+    $global:RISE_FAKE.RoleAssignments.Add($contributor)
+    $run = Invoke-BootstrapScript -PlanName 'broad-contributor.json'
+    $plan = Read-Plan -Run $run
+    Assert-Equal 1 $run.ExitCode 'een ruimere bestaande toewijzing stopt het plan'
+    Assert-Equal 1 @(
+        $plan.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and
+            $_.identifier -eq 'Contributor@id-rise-proof' -and
+            $_.action -eq 'block'
+        }
+    ).Count 'de blokkade noemt de toewijzing'
 }
 
 Invoke-RiseTest -Name 'Bootstrap: uitvoering volgt veilige volgorde' -Action {
