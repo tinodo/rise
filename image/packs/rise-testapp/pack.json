@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "name": "rise-testapp",
+  "displayName": "RISE testapplicatie",
+  "publisher": "RISE (zelf gebouwd, niet ondertekend)",
+  "version": "1.0.0",
+  "installDir": "C:\\Program Files\\RISE Testapp",
+  "files": [],
+  "startFiles": [
+    {
+      "id": "rise-testapp",
+      "path": "testapp.exe",
+      "displayName": "Testapplicatie",
+      "arguments": []
+    }
+  ],
+  "children": [],
+  "endpoints": [],
+  "license": {
+    "kind": "none",
+    "note": "De testapplicatie heeft geen licentie en geen netwerk nodig."
+  },
+  "canExecuteCode": false,
+  "updatesDisabled": true,
+  "declares": {}
+}

@@ -91,6 +91,8 @@ files/           installatiebestanden, of een URL met controlesom in pack.json
 smoketest.ps1    start de applicatie en controleert dat ze werkt
 ```
 
+De scripts van een pakket zijn Windows PowerShell 5.1 en alleen ASCII (de hygiënetest dwingt dat af). `install.ps1` draait als beheerder op de build-VM, zonder verplichte parameters; een optionele parameter zoals `-InstallDir` is alleen voor tests. `smoketest.ps1` geeft exitcode 0 als de applicatie werkt en 1 als ze niet werkt, en schrijft een korte regel naar de uitvoer. Het voorbeeldpakket `rise-testapp` is een kleine WinForms-applicatie die met csc op de build-VM wordt gebouwd; het dient om de hele keten te meten zonder licentie of netwerk.
+
 De pipeline weigert een pakket dat de beveiliging verzwakt: een shell of scripthost als startbestand of kindproces, een installatie buiten Program Files, een jokerteken in een eindpunt, een installatiebestand zonder controlesom, een updater die aanstaat, een regel op een hele uitgever, en wijzigingen die het pakket niet noemt. Een applicatie die code kan uitvoeren, mag alleen de licentieserver bereiken. Een pakket draait als beheerder: de toets en de inventaris zijn een vangnet tegen vergissingen, geen bescherming tegen een kwaadwillend pakket. Daarom hoort een pakket bij een pull request met een tweede lezer.
 
 ## De probe
