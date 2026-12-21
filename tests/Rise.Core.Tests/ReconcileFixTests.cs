@@ -769,7 +769,7 @@ public sealed class ReconcileFixTests
 
         Assert.AreEqual(SeatState.Ready, readyAfter.State);
         Assert.AreEqual("westeurope", readyAfter.Pool.Region);
-        Assert.AreEqual("northeurope", plannedAfter.Pool.Region);
+        Assert.AreEqual("swedencentral", plannedAfter.Pool.Region);
         Assert.IsTrue(result.Actions.Any(
             action =>
                 action.Kind == ReconcileActionKind.ShiftRegion));
@@ -1047,7 +1047,7 @@ public sealed class ReconcileFixTests
                 assessedAtUtc: now),
             PlannerTestData.Pool(
                 "sub-a",
-                "northeurope",
+                "swedencentral",
                 "1",
                 1_000,
                 assessedAtUtc: now),

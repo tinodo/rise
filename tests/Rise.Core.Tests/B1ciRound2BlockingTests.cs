@@ -632,7 +632,7 @@ public sealed class B1ciRound2BlockingTests
                 assessedAtUtc: now),
             PlannerTestData.Pool(
                 "sub-a",
-                "northeurope",
+                "swedencentral",
                 "1",
                 100,
                 assessedAtUtc: now),

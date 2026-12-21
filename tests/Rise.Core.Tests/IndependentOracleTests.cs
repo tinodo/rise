@@ -18,7 +18,7 @@ public sealed class IndependentOracleTests
                 BufferEvidence.None,
                 44),
             new PoolBufferInput(
-                new PoolKey("sub-b", "northeurope", "2", "Standard_D4s_v5"),
+                new PoolKey("sub-b", "swedencentral", "2", "Standard_D4s_v5"),
                 500,
                 BufferEvidence.None,
                 45),
@@ -71,7 +71,7 @@ public sealed class IndependentOracleTests
                     new PoolKey("sub-a", "westeurope", "1", "Standard_D4s_v5"),
                     544),
                 new PoolAttemptLoad(
-                    new PoolKey("sub-b", "northeurope", "2", "Standard_D4s_v5"),
+                    new PoolKey("sub-b", "swedencentral", "2", "Standard_D4s_v5"),
                     545),
             ]);
         Assert.AreEqual(456.875, sample.SpreadSeconds, 1e-12);
@@ -84,7 +84,7 @@ public sealed class IndependentOracleTests
                     new PoolKey("sub-a", "westeurope", "1", "Standard_D8s_v5"),
                     2_711),
                 new PoolAttemptLoad(
-                    new PoolKey("sub-b", "northeurope", "2", "Standard_D8s_v5"),
+                    new PoolKey("sub-b", "swedencentral", "2", "Standard_D8s_v5"),
                     2_712),
             ]);
         Assert.AreEqual(2_353, large.SpreadSeconds, 1e-12);
@@ -131,7 +131,7 @@ public sealed class IndependentOracleTests
         var pools = new[]
         {
             PlannerTestData.Pool("sub-a", "westeurope", "1", 2_000),
-            PlannerTestData.Pool("sub-b", "northeurope", "2", 2_000),
+            PlannerTestData.Pool("sub-b", "swedencentral", "2", 2_000),
         };
         var plan = Planner.CreatePlan(
             exam,
@@ -201,7 +201,7 @@ public sealed class IndependentOracleTests
                 BufferEvidence.None,
                 firstExtra),
             new PoolBufferInput(
-                new PoolKey("sub-b", "northeurope", "2", "Standard_D4s_v5"),
+                new PoolKey("sub-b", "swedencentral", "2", "Standard_D4s_v5"),
                 secondRequired,
                 BufferEvidence.None,
                 secondExtra),

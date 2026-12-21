@@ -150,7 +150,7 @@ public sealed class GovernorTests
             GovernorCallKind.ArmWrite);
         var callB = new GovernorCall(
             "sub-a",
-            "northeurope",
+            "swedencentral",
             GovernorCallKind.ArmWrite);
 
         Assert.AreEqual(callA.Bucket, callB.Bucket);

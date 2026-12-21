@@ -44,7 +44,7 @@ public sealed class ScenarioConfigurationTests
             4,
             plan.Pools
                 .Where(pool =>
-                    pool.Pool.Key.Region == "northeurope")
+                    pool.Pool.Key.Region == "swedencentral")
                 .Sum(pool => pool.AttemptVms));
         Assert.AreEqual(
             8,
@@ -58,7 +58,7 @@ public sealed class ScenarioConfigurationTests
     {
         var fault = new RunnerFault(
             RunnerFaultKind.PolicyDeny,
-            "northeurope");
+            "swedencentral");
         var plan = Plan(
             "example-policy-deny.json",
             fault);
@@ -67,7 +67,7 @@ public sealed class ScenarioConfigurationTests
             8,
             plan.Pools
                 .Where(pool =>
-                    pool.Pool.Key.Region == "northeurope")
+                    pool.Pool.Key.Region == "swedencentral")
                 .Sum(pool => pool.AttemptVms));
         Assert.IsFalse(plan.Pools.Any(pool =>
             pool.Pool.Key.Region == "westeurope"
@@ -98,7 +98,7 @@ public sealed class ScenarioConfigurationTests
                     pool.Pool.Key.Region == "westeurope")
                 .Sum(pool => pool.AttemptVms));
         Assert.IsFalse(plan.Pools.Any(pool =>
-            pool.Pool.Key.Region == "northeurope"
+            pool.Pool.Key.Region == "swedencentral"
             && pool.AttemptVms > 0));
         Assert.AreEqual(
             6,

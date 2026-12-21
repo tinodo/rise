@@ -11,7 +11,7 @@
       "probeFailures": 0
     },
     {
-      "region": "northeurope",
+      "region": "swedencentral",
       "vmSize": "Standard_D4s_v5",
       "batchSizeClass": "26-100",
       "dayUtc": "2035-02-01",

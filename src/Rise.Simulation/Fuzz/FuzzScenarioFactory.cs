@@ -365,7 +365,7 @@ public static class FuzzScenarioFactory
     private static readonly string[] RegionNames =
     [
         "westeurope",
-        "northeurope",
+        "swedencentral",
         "francecentral",
     ];
 

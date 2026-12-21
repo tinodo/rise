@@ -425,14 +425,14 @@ public sealed partial class TickRunnerTests
     public async Task Q6_OldAttemptIsObservedInItsOwnRegion()
     {
         var fixture = Fixture(1);
-        var north = PlannerTestData.Pool(
+        var sweden = PlannerTestData.Pool(
             "sub-a",
-            "northeurope",
+            "swedencentral",
             "1",
             1_000,
             assessedAtUtc: fixture.Now);
         fixture.Capacity.SetAnswers(
-            fixture.Capacity.Answers.Append(north));
+            fixture.Capacity.Answers.Append(sweden));
         var first = fixture.Store.GetSeat(
             fixture.Plan.ExamId,
             1)!;
@@ -447,7 +447,7 @@ public sealed partial class TickRunnerTests
             FailureReason.AllocationFailed);
         var replacement = SeatStateMachine.BeginNextAttempt(
             failed,
-            north.Key,
+            sweden.Key,
             4,
             fixture.Now);
         var old = replacement.CleanupIntents.Single().Resources;
@@ -463,7 +463,7 @@ public sealed partial class TickRunnerTests
             fixture,
             initialGovernor: PrimeGovernorFor(
                 first.Pool,
-                north.Key));
+                sweden.Key));
 
         var result = await runner.RunAsync(
             new TickRequest(
@@ -497,14 +497,14 @@ public sealed partial class TickRunnerTests
     public async Task Q6_CurrentAttemptStillUsesItsNewRegion()
     {
         var fixture = Fixture(1);
-        var north = PlannerTestData.Pool(
+        var sweden = PlannerTestData.Pool(
             "sub-a",
-            "northeurope",
+            "swedencentral",
             "1",
             1_000,
             assessedAtUtc: fixture.Now);
         fixture.Capacity.SetAnswers(
-            fixture.Capacity.Answers.Append(north));
+            fixture.Capacity.Answers.Append(sweden));
         var first = fixture.Store.GetSeat(
             fixture.Plan.ExamId,
             1)!;
@@ -519,7 +519,7 @@ public sealed partial class TickRunnerTests
             FailureReason.AllocationFailed);
         var replacement = SeatStateMachine.BeginNextAttempt(
             failed,
-            north.Key,
+            sweden.Key,
             4,
             fixture.Now);
         var old = replacement.CleanupIntents.Single().Resources;
@@ -537,8 +537,8 @@ public sealed partial class TickRunnerTests
             fixture.Now);
         fixture.Compute.MarkExistingVm(
             replacement.Resources.VmName,
-            north.Key.SubscriptionId,
-            north.Key.Region);
+            sweden.Key.SubscriptionId,
+            sweden.Key.Region);
         await fixture.Store.SeedAsync(
             new ReconcileExamState(
                 fixture.Plan,
@@ -547,7 +547,7 @@ public sealed partial class TickRunnerTests
             fixture,
             initialGovernor: PrimeGovernorFor(
                 first.Pool,
-                north.Key));
+                sweden.Key));
 
         var result = await runner.RunAsync(
             new TickRequest(
@@ -556,7 +556,7 @@ public sealed partial class TickRunnerTests
             CancellationToken.None);
 
         Assert.IsTrue(fixture.Compute.ObserveRequests.Any(request =>
-            request.Region == north.Key.Region
+            request.Region == sweden.Key.Region
             && request.VmNames.Contains(
                 replacement.Resources.VmName)));
         Assert.AreEqual(

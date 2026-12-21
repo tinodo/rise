@@ -125,10 +125,10 @@ public sealed class AzureRunController
             allowedRegions =
             [
                 fault.Region.Equals(
-                    "northeurope",
+                    "swedencentral",
                     StringComparison.OrdinalIgnoreCase)
                     ? "westeurope"
-                    : "northeurope",
+                    : "swedencentral",
             ];
         }
 

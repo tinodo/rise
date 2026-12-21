@@ -24,7 +24,7 @@
     },
     {
       "subscriptionId": "00000000-0000-0000-0000-000000000142",
-      "region": "northeurope",
+      "region": "swedencentral",
       "zone": "2",
       "vmSize": "Standard_D4s_v5",
       "equivalenceClass": "E5",

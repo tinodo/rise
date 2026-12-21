@@ -136,7 +136,7 @@ public static class SimulationScenarios
             "healthy",
             [
                 Pool("sub-healthy-a", "westeurope", "1"),
-                Pool("sub-healthy-b", "northeurope", "1"),
+                Pool("sub-healthy-b", "swedencentral", "1"),
             ],
             placesPerHost: 1,
             batchSizeFraction: 0.25);
@@ -146,7 +146,7 @@ public static class SimulationScenarios
         var pools = new[]
         {
             Pool("sub-outage-a", "westeurope", "1"),
-            Pool("sub-outage-b", "northeurope", "1"),
+            Pool("sub-outage-b", "swedencentral", "1"),
         };
         return Scenario(
             "pool-outage",
@@ -186,7 +186,7 @@ public static class SimulationScenarios
             "restart-midway",
             [
                 Pool("sub-restart-a", "westeurope", "1"),
-                Pool("sub-restart-b", "northeurope", "1"),
+                Pool("sub-restart-b", "swedencentral", "1"),
             ],
             restartAfter: TimeSpan.FromMinutes(8));
 
@@ -222,7 +222,7 @@ public static class SimulationScenarios
                 "Standard_D4as_v5"),
             Pool(
                 "sub-sku-b",
-                "northeurope",
+                "swedencentral",
                 "1",
                 "Standard_D4as_v5"),
         };
@@ -246,7 +246,7 @@ public static class SimulationScenarios
         var pools = new[]
         {
             Pool("sub-throttle-a", "westeurope", "1"),
-            Pool("sub-throttle-b", "northeurope", "1"),
+            Pool("sub-throttle-b", "swedencentral", "1"),
         };
         var storm = new PoolFaultProfile(
             throttleEveryCreate: 37,
@@ -263,7 +263,7 @@ public static class SimulationScenarios
         var pools = new[]
         {
             Pool("sub-high-q-a", "westeurope", "1"),
-            Pool("sub-high-q-b", "northeurope", "1"),
+            Pool("sub-high-q-b", "swedencentral", "1"),
         };
         var q = new PoolFaultProfile(
             firstAttemptFailureProbability: 0.08);
@@ -280,7 +280,7 @@ public static class SimulationScenarios
         var pools = new[]
         {
             Pool("sub-slow-a", "westeurope", "1"),
-            Pool("sub-slow-b", "northeurope", "1"),
+            Pool("sub-slow-b", "swedencentral", "1"),
         };
         var slow = new PoolFaultProfile(
             medianCreateSeconds: 120,
@@ -300,7 +300,7 @@ public static class SimulationScenarios
         var pools = new[]
         {
             Pool("sub-infeasible-a", "westeurope", "1", assessedAt: BasePlanningTime),
-            Pool("sub-infeasible-b", "northeurope", "1", assessedAt: BasePlanningTime),
+            Pool("sub-infeasible-b", "swedencentral", "1", assessedAt: BasePlanningTime),
         };
         var specification = Specification(
             "infeasible-deadline",
@@ -373,7 +373,7 @@ public static class SimulationScenarios
             1_200,
             1_200,
             "Europe/Amsterdam",
-            ["westeurope", "northeurope"],
+            ["westeurope", "swedencentral"],
             "EU",
             new ExamImageProfile(
                 "rise-sim-image",

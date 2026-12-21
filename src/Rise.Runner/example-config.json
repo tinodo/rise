@@ -11,7 +11,7 @@
       "pricePerHourUsd": 0.012
     },
     {
-      "region": "northeurope",
+      "region": "swedencentral",
       "zones": ["1", "2"],
       "vmSize": "Standard_B1s",
       "pricePerHourUsd": 0.012

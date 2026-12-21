@@ -584,7 +584,7 @@ public sealed class RunProgressTests
                   "pricePerHourUsd": 0.012
                 },
                 {
-                  "region": "northeurope",
+                  "region": "swedencentral",
                   "zones": ["1"],
                   "vmSize": "Standard_B1s",
                   "pricePerHourUsd": 0.012
@@ -745,7 +745,7 @@ public sealed class RunProgressTests
                               "name": "Standard_B1s",
                               "resourceType": "virtualMachines",
                               "family": "standardBSFamily",
-                              "locations": ["westeurope", "northeurope"],
+                              "locations": ["westeurope", "swedencentral"],
                               "capabilities": [
                                 {"name": "vCPUs", "value": "1"},
                                 {"name": "HyperVGenerations", "value": "V2"}
@@ -753,7 +753,7 @@ public sealed class RunProgressTests
                               "restrictions": [],
                               "locationInfo": [
                                 {"location": "westeurope", "zones": ["1"]},
-                                {"location": "northeurope", "zones": ["1"]}
+                                {"location": "swedencentral", "zones": ["1"]}
                               ]
                             }
                           ]
@@ -774,7 +774,7 @@ public sealed class RunProgressTests
                           "Items": [
                             {
                               "armSkuName": "Standard_B1s",
-                              "armRegionName": "{{(path.Contains("northeurope", StringComparison.Ordinal) ? "northeurope" : "westeurope")}}",
+                              "armRegionName": "{{(path.Contains("swedencentral", StringComparison.Ordinal) ? "swedencentral" : "westeurope")}}",
                               "priceType": "Consumption",
                               "productName": "Virtual Machines BS Series",
                               "meterName": "B1s",

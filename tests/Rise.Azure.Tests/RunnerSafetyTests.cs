@@ -377,7 +377,7 @@ public sealed class RunnerSafetyTests
                 "--fault",
                 "policy-deny:westeurope",
                 "--fault",
-                "policy-deny:northeurope",
+                "policy-deny:swedencentral",
             ]));
 
         Assert.AreEqual("CliSyntax", exception.Rule);
@@ -812,7 +812,7 @@ public sealed class RunnerSafetyTests
             "/policyDefinitions/e56962a6-4747-49cd-b67b-bf8b01975c4c");
         StringAssert.Contains(
             assignment.Body,
-            "\"northeurope\"");
+            "\"swedencentral\"");
         using var assignmentBody =
             JsonDocument.Parse(assignment.Body!);
         var policyDefinitionId =
@@ -862,7 +862,7 @@ public sealed class RunnerSafetyTests
                 },
                 new RunPoolConfiguration
                 {
-                    Region = "northeurope",
+                    Region = "swedencentral",
                     Zones = ["1", "2"],
                     VmSize = vmSize,
                     PricePerHourUsd = price,

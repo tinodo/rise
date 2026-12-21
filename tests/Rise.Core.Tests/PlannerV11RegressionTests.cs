@@ -66,7 +66,7 @@ public sealed class PlannerV11RegressionTests
                     500),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     590),
             ],
@@ -104,7 +104,7 @@ public sealed class PlannerV11RegressionTests
                     1_000),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     1_000),
             ],
@@ -131,8 +131,8 @@ public sealed class PlannerV11RegressionTests
                     0,
                     TimeSpan.Zero)));
 
-        // Python model: west posterior (32,108), north prior (2,98);
-        // all 53 extras in the north cohort gives 0.9999280839759316,
+        // Python model: west posterior (32,108), Sweden prior (2,98);
+        // all 53 extras in the Sweden cohort gives 0.9999280839759316,
         // while k=52 gives 0.9998904047101321.
         Assert.AreEqual(53, plan.Buffer.ExtraVms);
         Assert.AreEqual(
@@ -146,7 +146,7 @@ public sealed class PlannerV11RegressionTests
         Assert.AreEqual(
             53,
             plan.Pools.Single(pool =>
-                pool.Pool.Key.Region == "northeurope").ExtraVms);
+                pool.Pool.Key.Region == "swedencentral").ExtraVms);
     }
 
     [TestMethod]
@@ -196,7 +196,7 @@ public sealed class PlannerV11RegressionTests
             [
                 new CohortStatistics(
                     CohortKey.ForBatchSize(
-                        "northeurope",
+                        "swedencentral",
                         "Standard_D4s_v5",
                         25,
                         utcDay: new DateOnly(2035, 1, 1)),
@@ -207,7 +207,7 @@ public sealed class PlannerV11RegressionTests
         Assert.IsTrue(plan.Uncovered.Any(risk =>
             risk.Code == "UnmatchedCohortStatistics"
             && risk.Explanation.Contains(
-                "northeurope|standard_d4s_v5|1-25")));
+                "swedencentral|standard_d4s_v5|1-25")));
     }
 
     [TestMethod]
@@ -242,7 +242,7 @@ public sealed class PlannerV11RegressionTests
                     validitySeconds: 60),
                 PlannerTestData.Pool(
                     "sub-valid",
-                    "northeurope",
+                    "swedencentral",
                     "1",
                     200,
                     validitySeconds: 86_400_000),
@@ -290,7 +290,7 @@ public sealed class PlannerV11RegressionTests
             0,
             1_200,
             "Europe/Amsterdam",
-            ["westeurope", "northeurope", "centraleurope"],
+            ["westeurope", "swedencentral", "centraleurope"],
             "EU",
             new ExamImageProfile(
                 "image",
@@ -312,7 +312,7 @@ public sealed class PlannerV11RegressionTests
                     validitySeconds: 86_400_000),
                 PlannerTestData.Pool(
                     "sub-a",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     2_000,
                     0.11m,
@@ -425,7 +425,7 @@ public sealed class PlannerV11RegressionTests
                     200),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     200),
             ],
@@ -555,7 +555,7 @@ public sealed class PlannerV11RegressionTests
                     0.23m),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     2_000,
                     0.22m),
@@ -639,7 +639,7 @@ public sealed class PlannerV11RegressionTests
                     49),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     49),
             ],
@@ -663,7 +663,7 @@ public sealed class PlannerV11RegressionTests
         // 52 attempts in 26-100 and 61 attempts in 1-25 at k=13 gives
         // 0.9999169352351627, so AC now fits the 115-VM exam cap.
         var plan = Planner.CreatePlan(
-            Exam(100, ["westeurope", "northeurope", "centraleurope"]),
+            Exam(100, ["westeurope", "swedencentral", "centraleurope"]),
             [
                 PlannerTestData.Pool(
                     "sub-a",
@@ -679,7 +679,7 @@ public sealed class PlannerV11RegressionTests
                     0.11m),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "1",
                     200,
                     0.90m),
@@ -759,7 +759,7 @@ public sealed class PlannerV11RegressionTests
     public void PreferredPools_PrecedeCostAfterTargetGate()
     {
         var preferred = Planner.CreatePlan(
-            Exam(100, ["westeurope", "northeurope"]),
+            Exam(100, ["westeurope", "swedencentral"]),
             [
                 PlannerTestData.Pool(
                     "sub-cheap",
@@ -769,7 +769,7 @@ public sealed class PlannerV11RegressionTests
                     0.10m),
                 PlannerTestData.Pool(
                     "sub-preferred",
-                    "northeurope",
+                    "swedencentral",
                     "1",
                     200,
                     0.20m),
@@ -800,7 +800,7 @@ public sealed class PlannerV11RegressionTests
         var plan = Planner.CreatePlan(
             Exam(
                 100,
-                ["westeurope", "northeurope", "centraleurope"]),
+                ["westeurope", "swedencentral", "centraleurope"]),
             [
                 PlannerTestData.Pool(
                     "sub-preferred",
@@ -810,7 +810,7 @@ public sealed class PlannerV11RegressionTests
                     0.10m),
                 PlannerTestData.Pool(
                     "sub-fallback",
-                    "northeurope",
+                    "swedencentral",
                     "1",
                     200,
                     0.20m),
@@ -866,7 +866,7 @@ public sealed class PlannerV11RegressionTests
             1_800,
             1_200,
             "Europe/Amsterdam",
-            ["westeurope", "northeurope"],
+            ["westeurope", "swedencentral"],
             "EU",
             new ExamImageProfile(
                 "image",
@@ -880,7 +880,7 @@ public sealed class PlannerV11RegressionTests
             specification,
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 200),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 200),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 200),
             ],
             parameters: new PlannerParameters(l99Seconds: 0));
 
@@ -1561,7 +1561,7 @@ public sealed class PlannerV11RegressionTests
                     500),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     590),
             ],
@@ -1623,7 +1623,7 @@ public sealed class PlannerV11RegressionTests
                 2_000),
             PlannerTestData.Pool(
                 "sub-b",
-                "northeurope",
+                "swedencentral",
                 "2",
                 2_000),
         };
@@ -1853,7 +1853,7 @@ public sealed class PlannerV11RegressionTests
         var plan = Planner.CreatePlan(
             PlannerTestData.Exam(
                 300,
-                regions: ["westeurope", "northeurope", "centraleurope"]),
+                regions: ["westeurope", "swedencentral", "centraleurope"]),
             [
                 PlannerTestData.Pool(
                     "sub-a",
@@ -1863,7 +1863,7 @@ public sealed class PlannerV11RegressionTests
                     0.10m),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     200,
                     0.20m),
@@ -1877,7 +1877,7 @@ public sealed class PlannerV11RegressionTests
             [
                 new CohortStatistics(
                     CohortKey.ForBatchSize(
-                        "northeurope",
+                        "swedencentral",
                         "Standard_D4s_v5",
                         75,
                         utcDay: new DateOnly(2035, 1, 1)),
@@ -1925,7 +1925,7 @@ public sealed class PlannerV11RegressionTests
         var plan = Planner.CreatePlan(
             PlannerTestData.Exam(
                 300,
-                regions: ["westeurope", "northeurope", "centraleurope"]),
+                regions: ["westeurope", "swedencentral", "centraleurope"]),
             [
                 PlannerTestData.Pool(
                     "sub-a",
@@ -1934,7 +1934,7 @@ public sealed class PlannerV11RegressionTests
                     101),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     101),
                 PlannerTestData.Pool(
@@ -1979,7 +1979,7 @@ public sealed class PlannerV11RegressionTests
         Assert.AreEqual(
             48,
             plan.Pools.Single(pool =>
-                pool.Pool.Key.Region == "northeurope").ExtraVms);
+                pool.Pool.Key.Region == "swedencentral").ExtraVms);
         Assert.AreEqual(
             0.9999251,
             plan.Buffer.SuccessProbability,
@@ -2019,7 +2019,7 @@ public sealed class PlannerV11RegressionTests
                     0.10m),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     1_000,
                     0.20m),
@@ -2068,7 +2068,7 @@ public sealed class PlannerV11RegressionTests
                     0.10m),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     1_000,
                     0.20m),
@@ -2141,7 +2141,7 @@ public sealed class PlannerV11RegressionTests
     {
         var specification = PlannerTestData.Exam(
             200,
-            regions: ["westeurope", "northeurope"]);
+            regions: ["westeurope", "swedencentral"]);
         return Planner.CreatePlan(
             specification,
             [
@@ -2153,7 +2153,7 @@ public sealed class PlannerV11RegressionTests
                     validitySeconds: 315_360_000),
                 PlannerTestData.Pool(
                     "sub-b",
-                    "northeurope",
+                    "swedencentral",
                     "2",
                     200,
                     validitySeconds: 315_360_000),
@@ -2185,7 +2185,7 @@ public sealed class PlannerV11RegressionTests
             PlannerTestData.Exam(100),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 200),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 200),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 200),
             ],
             parameters: new PlannerParameters(
                 l99Seconds: 0,

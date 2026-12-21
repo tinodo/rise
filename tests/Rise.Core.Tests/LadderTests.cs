@@ -217,7 +217,7 @@ public sealed class LadderTests
                 vmSize: "Standard_D8s_v5"),
             PlannerTestData.Pool(
                 "sub-a",
-                "northeurope",
+                "swedencentral",
                 "1",
                 100,
                 vmSize: "Standard_D4s_v5"),

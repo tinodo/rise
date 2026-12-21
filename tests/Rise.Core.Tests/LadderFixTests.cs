@@ -25,12 +25,12 @@ public sealed class LadderFixTests
             "Standard_D8s_v5");
         var region = Pool(
             "sub-a",
-            "northeurope",
+            "swedencentral",
             "1",
             "Standard_D4s_v5");
         var subscription = Pool(
             "sub-b",
-            "northeurope",
+            "swedencentral",
             "1",
             "Standard_D4s_v5");
         var all = new[] { source, zone, size, region, subscription };
@@ -219,7 +219,7 @@ public sealed class LadderFixTests
             "Standard_D4s_v5");
         var disallowed = Pool(
             "sub-a",
-            "northeurope",
+            "swedencentral",
             "1",
             "Standard_D4s_v5");
         var decision = Ladder.Decide(new LadderInput(

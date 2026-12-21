@@ -123,7 +123,7 @@ public sealed class PlannerDesignTests
         {
             PlannerTestData.Pool("sub-c", "westeurope", "3", 2_000, 0.30m),
             PlannerTestData.Pool("sub-a", "westeurope", "1", 2_000, 0.20m),
-            PlannerTestData.Pool("sub-b", "northeurope", "2", 2_000, 0.21m),
+            PlannerTestData.Pool("sub-b", "swedencentral", "2", 2_000, 0.21m),
         };
 
         var plan = Planner.CreatePlan(
@@ -146,7 +146,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(100),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 200, 0.20m),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 200, 0.21m),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 200, 0.21m),
             ],
             parameters: new PlannerParameters(
                 maxPoolShare: 1,
@@ -165,7 +165,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(60),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 25, 0.20m),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 25, 0.21m),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 25, 0.21m),
                 PlannerTestData.Pool("sub-c", "westeurope", "2", 25, 0.22m),
             ],
             parameters: new PlannerParameters(
@@ -187,7 +187,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 2_000),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 2_000),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 2_000),
             ],
             parameters: new PlannerParameters(l99Seconds: 0));
         var inputs = plan.Pools
@@ -233,7 +233,7 @@ public sealed class PlannerDesignTests
                     restricted: true),
                 PlannerTestData.Pool(
                     "sub-valid",
-                    "northeurope",
+                    "swedencentral",
                     "1",
                     200),
             ],
@@ -279,7 +279,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(100),
             [
                 blocked,
-                PlannerTestData.Pool("sub-valid", "northeurope", "2", 200),
+                PlannerTestData.Pool("sub-valid", "swedencentral", "2", 200),
             ],
             parameters: new PlannerParameters(l99Seconds: 0));
 
@@ -299,7 +299,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(100),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 50),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 50),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 50),
             ],
             parameters: new PlannerParameters(l99Seconds: 0));
 
@@ -342,7 +342,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(100),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 200),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 200),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 200),
             ]);
 
         Assert.IsFalse(plan.Start.IsDetermined);
@@ -359,7 +359,7 @@ public sealed class PlannerDesignTests
         var pools = new[]
         {
             PlannerTestData.Pool("sub-a", "westeurope", "1", 2_000, 0.23m),
-            PlannerTestData.Pool("sub-b", "northeurope", "2", 2_000, 0.22m),
+            PlannerTestData.Pool("sub-b", "swedencentral", "2", 2_000, 0.22m),
             PlannerTestData.Pool("sub-c", "westeurope", "3", 2_000, 0.21m),
         };
         var statistics = new[]
@@ -368,7 +368,7 @@ public sealed class PlannerDesignTests
                 new CohortKey("westeurope", "Standard_D4s_v5", 250),
                 new BufferEvidence(firstAttempts: 300)),
             new CohortStatistics(
-                new CohortKey("northeurope", "Standard_D4s_v5", 250),
+                new CohortKey("swedencentral", "Standard_D4s_v5", 250),
                 new BufferEvidence(firstAttempts: 100)),
         };
         var parameters = new PlannerParameters(l99Seconds: 0);
@@ -417,7 +417,7 @@ public sealed class PlannerDesignTests
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 50, 0.20m),
                 PlannerTestData.Pool("sub-b", "westeurope", "2", 50, 0.21m),
-                PlannerTestData.Pool("sub-c", "northeurope", "1", 200, 0.22m),
+                PlannerTestData.Pool("sub-c", "swedencentral", "1", 200, 0.22m),
             ],
             parameters: new PlannerParameters(l99Seconds: 0));
 
@@ -438,7 +438,7 @@ public sealed class PlannerDesignTests
                 new CohortKey("westeurope", "Standard_D4s_v5", 250),
                 new BufferEvidence(firstAttempts: 3_000)),
             new CohortStatistics(
-                new CohortKey("northeurope", "Standard_D4s_v5", 250),
+                new CohortKey("swedencentral", "Standard_D4s_v5", 250),
                 new BufferEvidence(firstAttempts: 3_000)),
         };
 
@@ -446,7 +446,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 2_000),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 2_000),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 2_000),
             ],
             statistics,
             new PlannerParameters(l99Seconds: 0));
@@ -464,7 +464,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(100),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 200),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 200),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 200),
             ],
             parameters: new PlannerParameters(
                 l99Seconds: 0,
@@ -486,14 +486,14 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 5_000),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 5_000),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 5_000),
             ],
             [
                 new CohortStatistics(
                     new CohortKey("westeurope", "Standard_D4s_v5", 250),
                     new BufferEvidence(300, 30)),
                 new CohortStatistics(
-                    new CohortKey("northeurope", "Standard_D4s_v5", 250),
+                    new CohortKey("swedencentral", "Standard_D4s_v5", 250),
                     new BufferEvidence(300, 30)),
             ],
             new PlannerParameters(
@@ -514,10 +514,10 @@ public sealed class PlannerDesignTests
         var plan = Planner.CreatePlan(
             PlannerTestData.Exam(
                 1_000,
-                regions: ["westeurope", "northeurope", "centraleurope"]),
+                regions: ["westeurope", "swedencentral", "centraleurope"]),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 2_000),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 2_000),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 2_000),
                 PlannerTestData.Pool("sub-c", "centraleurope", "3", 2_000),
             ],
             parameters: new PlannerParameters(
@@ -544,13 +544,13 @@ public sealed class PlannerDesignTests
                 regions:
                 [
                     "westeurope",
-                    "northeurope",
+                    "swedencentral",
                     "centraleurope",
                     "uksouth",
                 ]),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 10_000),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 10_000),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 10_000),
                 PlannerTestData.Pool("sub-c", "centraleurope", "3", 10_000),
                 PlannerTestData.Pool("sub-d", "uksouth", "4", 10_000),
             ],
@@ -628,7 +628,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(100),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 200),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 200),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 200),
             ],
             parameters: new PlannerParameters(
                 l99Seconds: 0,
@@ -703,7 +703,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(100),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 200),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 200),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 200),
             ],
             parameters: new PlannerParameters(
                 l99Seconds: 0,
@@ -726,7 +726,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(100),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 100),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 100),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 100),
             ],
             parameters: new PlannerParameters(
                 maxPoolShare: 0.49999999999999994,
@@ -753,7 +753,7 @@ public sealed class PlannerDesignTests
             1_800,
             1_200,
             "Europe/Amsterdam",
-            ["westeurope", "northeurope"],
+            ["westeurope", "swedencentral"],
             "EU",
             new ExamImageProfile("image", "1", "C:\\RISE\\probe.ps1"),
             ["E5"],
@@ -765,7 +765,7 @@ public sealed class PlannerDesignTests
             specification,
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 200),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 200),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 200),
                 PlannerTestData.Pool("sub-c", "westeurope", "3", 200),
             ],
             parameters: new PlannerParameters(l99Seconds: 0));
@@ -788,7 +788,7 @@ public sealed class PlannerDesignTests
             PlannerTestData.Exam(100),
             [
                 PlannerTestData.Pool("sub-a", "westeurope", "1", 200),
-                PlannerTestData.Pool("sub-b", "northeurope", "2", 200),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 200),
             ],
             parameters: new PlannerParameters(
                 l99Seconds: 0,
@@ -883,11 +883,11 @@ public sealed class PlannerDesignTests
         }
 
         var first = MakeSpec(
-            ["westeurope", "northeurope"],
+            ["westeurope", "swedencentral"],
             ["E6", "E5"],
             [new SeatGroup("a", 40), new SeatGroup("b", 60)]);
         var second = MakeSpec(
-            [" North Europe ", "WestEurope"],
+            [" Sweden Central ", "WestEurope"],
             ["E5", "E6"],
             [new SeatGroup("b", 60), new SeatGroup("a", 40)]);
         var pools = new[]
@@ -899,7 +899,7 @@ public sealed class PlannerDesignTests
                 200),
             PlannerTestData.Pool(
                 "sub-b",
-                "northeurope",
+                "swedencentral",
                 "2",
                 200),
         };

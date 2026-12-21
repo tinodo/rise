@@ -146,16 +146,16 @@
 ## Fault scenario attempt bounds
 
 - `example-healthy.json`: 8 initial B1s VM names, split four/four across
-  `westeurope` and `northeurope`. With no injected failure, the scenario needs
+  `westeurope` and `swedencentral`. With no injected failure, the scenario needs
   at most 8 unique VM names.
 - `example-policy-deny.json`: the planner places all 8 B1s VMs in the cheaper
-  `northeurope` pools (4 per zone). Policy denial can replace each with one
+  `swedencentral` pools (4 per zone). Policy denial can replace each with one
   `westeurope` attempt, for at most 16 unique VM names. The 20-name gateway cap
   remains binding.
 - `example-overstate-quota.json`: the planner reports 40 free vCPUs in
   `westeurope` and places 12 B2s VMs there (6 per zone). The real 20-vCPU
   regional quota permits 10 B2s VMs, so at most the remaining 2 fail with quota
-  evidence and each receives one `northeurope` replacement: at most 14 unique
+  evidence and each receives one `swedencentral` replacement: at most 14 unique
   VM names.
 
 ## Gaten in de poorten

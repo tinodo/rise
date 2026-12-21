@@ -16,7 +16,7 @@ internal static class PlannerTestData
             1_800,
             1_200,
             "Europe/Amsterdam",
-            regions ?? ["westeurope", "northeurope"],
+            regions ?? ["westeurope", "swedencentral"],
             "EU",
             new ExamImageProfile(
                 "rise-exam-windows",

@@ -10,7 +10,7 @@
     "postBufferSeconds": 1200,
     "timeZone": "Europe/Amsterdam",
     "allowedRegions": [
-      "northeurope",
+      "swedencentral",
       "westeurope"
     ],
     "residencyRequirement": "EU",
@@ -237,10 +237,10 @@
       "pool": {
         "key": {
           "subscriptionId": "00000000-0000-0000-0000-000000000122",
-          "region": "northeurope",
+          "region": "swedencentral",
           "zone": "2",
           "vmSize": "standard_d8s_v5",
-          "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+          "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
         },
         "equivalenceClass": "E5",
         "vmFamily": "Dsv5",
@@ -296,10 +296,10 @@
           "tranche": 1,
           "pool": {
             "subscriptionId": "00000000-0000-0000-0000-000000000122",
-            "region": "northeurope",
+            "region": "swedencentral",
             "zone": "2",
             "vmSize": "standard_d8s_v5",
-            "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+            "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
           },
           "plannedPlaces": 625,
           "attemptVms": 625,
@@ -311,10 +311,10 @@
           "tranche": 2,
           "pool": {
             "subscriptionId": "00000000-0000-0000-0000-000000000122",
-            "region": "northeurope",
+            "region": "swedencentral",
             "zone": "2",
             "vmSize": "standard_d8s_v5",
-            "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+            "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
           },
           "plannedPlaces": 625,
           "attemptVms": 625,
@@ -326,10 +326,10 @@
           "tranche": 3,
           "pool": {
             "subscriptionId": "00000000-0000-0000-0000-000000000122",
-            "region": "northeurope",
+            "region": "swedencentral",
             "zone": "2",
             "vmSize": "standard_d8s_v5",
-            "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+            "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
           },
           "plannedPlaces": 625,
           "attemptVms": 625,
@@ -341,10 +341,10 @@
           "tranche": 4,
           "pool": {
             "subscriptionId": "00000000-0000-0000-0000-000000000122",
-            "region": "northeurope",
+            "region": "swedencentral",
             "zone": "2",
             "vmSize": "standard_d8s_v5",
-            "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+            "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
           },
           "plannedPlaces": 625,
           "attemptVms": 836,
@@ -354,17 +354,17 @@
       ],
       "decisions": [
         {
-          "subject": "pool:00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5",
+          "subject": "pool:00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5",
           "choice": "selected",
           "ruleOrParameter": "\u00A75.5 expected total cost per place"
         },
         {
-          "subject": "pool:00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5",
+          "subject": "pool:00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5",
           "choice": "2500 places",
           "ruleOrParameter": "PI-55:maxPoolShare and PI-56:minPools"
         },
         {
-          "subject": "pool:00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5",
+          "subject": "pool:00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5",
           "choice": "211 buffer VMs",
           "ruleOrParameter": "TD-12 / BufferPolicy"
         }
@@ -408,10 +408,10 @@
       "pool": {
         "key": {
           "subscriptionId": "00000000-0000-0000-0000-000000000122",
-          "region": "northeurope",
+          "region": "swedencentral",
           "zone": "2",
           "vmSize": "standard_d8s_v5",
-          "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+          "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
         },
         "equivalenceClass": "E5",
         "vmFamily": "Dsv5",
@@ -458,10 +458,10 @@
       "tranche": 1,
       "pool": {
         "subscriptionId": "00000000-0000-0000-0000-000000000122",
-        "region": "northeurope",
+        "region": "swedencentral",
         "zone": "2",
         "vmSize": "standard_d8s_v5",
-        "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+        "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
       },
       "plannedPlaces": 625,
       "attemptVms": 625,
@@ -488,10 +488,10 @@
       "tranche": 2,
       "pool": {
         "subscriptionId": "00000000-0000-0000-0000-000000000122",
-        "region": "northeurope",
+        "region": "swedencentral",
         "zone": "2",
         "vmSize": "standard_d8s_v5",
-        "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+        "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
       },
       "plannedPlaces": 625,
       "attemptVms": 625,
@@ -518,10 +518,10 @@
       "tranche": 3,
       "pool": {
         "subscriptionId": "00000000-0000-0000-0000-000000000122",
-        "region": "northeurope",
+        "region": "swedencentral",
         "zone": "2",
         "vmSize": "standard_d8s_v5",
-        "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+        "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
       },
       "plannedPlaces": 625,
       "attemptVms": 625,
@@ -548,10 +548,10 @@
       "tranche": 4,
       "pool": {
         "subscriptionId": "00000000-0000-0000-0000-000000000122",
-        "region": "northeurope",
+        "region": "swedencentral",
         "zone": "2",
         "vmSize": "standard_d8s_v5",
-        "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+        "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
       },
       "plannedPlaces": 625,
       "attemptVms": 836,
@@ -582,10 +582,10 @@
       {
         "pool": {
           "subscriptionId": "00000000-0000-0000-0000-000000000122",
-          "region": "northeurope",
+          "region": "swedencentral",
           "zone": "2",
           "vmSize": "standard_d8s_v5",
-          "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+          "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
         },
         "requiredVms": 2500,
         "extraVms": 211
@@ -629,7 +629,7 @@
       },
       {
         "limit": "ComputePutVm",
-        "scope": "00000000-0000-0000-0000-000000000122|northeurope",
+        "scope": "00000000-0000-0000-0000-000000000122|swedencentral",
         "calls": 2711,
         "effectiveBurst": 1200,
         "effectiveRatePerSecond": 6.666666666666668,
@@ -645,7 +645,7 @@
       },
       {
         "limit": "ComputeUpdateVm",
-        "scope": "00000000-0000-0000-0000-000000000122|northeurope",
+        "scope": "00000000-0000-0000-0000-000000000122|swedencentral",
         "calls": 10844,
         "effectiveBurst": 1200,
         "effectiveRatePerSecond": 6.666666666666668,
@@ -661,7 +661,7 @@
       },
       {
         "limit": "NetworkWrites",
-        "scope": "00000000-0000-0000-0000-000000000122|northeurope",
+        "scope": "00000000-0000-0000-0000-000000000122|swedencentral",
         "calls": 2711,
         "effectiveBurst": 0,
         "effectiveRatePerSecond": 2.6666666666666665,
@@ -712,10 +712,10 @@
       {
         "pool": {
           "subscriptionId": "00000000-0000-0000-0000-000000000122",
-          "region": "northeurope",
+          "region": "swedencentral",
           "zone": "2",
           "vmSize": "standard_d8s_v5",
-          "stableId": "00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5"
+          "stableId": "00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5"
         },
         "baseVmHours": 9550.694444,
         "bufferVmHours": 806.078611,
@@ -739,12 +739,12 @@
     },
     {
       "domain": "region",
-      "largestDomain": "northeurope",
+      "largestDomain": "swedencentral",
       "largestShare": 0.5,
       "coveragePercent": 100,
       "meetsTarget": true,
       "assessment": "The assigned alternatives cover the largest domain.",
-      "largestEntitlementDomain": "northeurope",
+      "largestEntitlementDomain": "swedencentral",
       "largestEntitlementShare": 0.5,
       "entitlementCoveragePercent": 100,
       "entitlementMeetsTarget": true
@@ -834,7 +834,7 @@
       "ruleOrParameter": "FR-K1-04 / \u00A75.5 pool filters"
     },
     {
-      "subject": "pool-filter:00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5",
+      "subject": "pool-filter:00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5",
       "choice": "eligible",
       "ruleOrParameter": "FR-K1-04 / \u00A75.5 pool filters"
     },
@@ -864,17 +864,17 @@
       "ruleOrParameter": "\u00A75.5 expected total cost per place"
     },
     {
-      "subject": "pool:00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5",
+      "subject": "pool:00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5",
       "choice": "211 buffer VMs",
       "ruleOrParameter": "TD-12 / BufferPolicy"
     },
     {
-      "subject": "pool:00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5",
+      "subject": "pool:00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5",
       "choice": "2500 places",
       "ruleOrParameter": "PI-55:maxPoolShare and PI-56:minPools"
     },
     {
-      "subject": "pool:00000000-0000-0000-0000-000000000122|northeurope|2|standard_d8s_v5",
+      "subject": "pool:00000000-0000-0000-0000-000000000122|swedencentral|2|standard_d8s_v5",
       "choice": "selected",
       "ruleOrParameter": "\u00A75.5 expected total cost per place"
     },
