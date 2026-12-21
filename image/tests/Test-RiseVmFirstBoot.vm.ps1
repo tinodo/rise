@@ -234,59 +234,87 @@ Invoke-ImageTest -Name 'Taak: de XML van RISE First Boot' -Action {
     Assert-True (-not (Disable-RiseFirstBootTask -Apply -Disabler $broken)) 'een fout bij het uitzetten stopt de eerste start niet'
 }
 
-Invoke-ImageTest -Name 'Beleid samenvoegen: Merge-RiseRegistrySettings vervangt lijsten, wist wat niet meer geldt en bewaart de rest' -Action {
-    $edge = 'SOFTWARE\Policies\Microsoft\Edge'
-    $list = $edge + '\URLAllowlist'
-    # Read-RiseRegistryPol zonder -Scope geeft scope $null; zo ziet het bestaande beleid er na het lezen uit.
-    $existing = @(
-        [pscustomobject]@{ scope = $null; key = $list; name = '1'; type = 'String'; value = 'oud.example.nl' },
-        [pscustomobject]@{ scope = $null; key = $list; name = '2'; type = 'String'; value = 'oud2.example.nl' },
-        [pscustomobject]@{ scope = $null; key = 'SOFTWARE\Policies\Anders'; name = 'Instelling'; type = 'DWord'; value = [int64] 1 },
-        [pscustomobject]@{ scope = $null; key = 'SOFTWARE\Policies\Anders'; name = 'Lijst'; type = 'MultiString'; value = [string[]] @('een', 'twee') },
-        [pscustomobject]@{ scope = $null; key = $edge; name = 'HomepageLocation'; type = 'String'; value = 'https://oud.example.nl/' },
-        [pscustomobject]@{ scope = $null; key = $edge; name = 'RestoreOnStartup'; type = 'DWord'; value = [int64] 4 },
-        [pscustomobject]@{ scope = $null; key = ($edge + '\RestoreOnStartupURLs'); name = '1'; type = 'String'; value = 'https://oud.example.nl/' }
-    )
-    $new = @(
-        [pscustomobject]@{ scope = 'machine'; key = $list; name = '1'; type = 'String'; value = 'https://.exam.example.nl'; note = 'uitleg'; source = 'bron.json' },
-        [pscustomobject]@{ scope = 'nonadmin'; key = 'Software\Anders'; name = 'Andere laag'; type = 'String'; value = 'x' }
-    )
-    $purge = @(
-        [pscustomobject]@{ key = $edge; name = 'HomepageLocation' },
-        [pscustomobject]@{ key = $edge; name = 'RestoreOnStartup' },
-        [pscustomobject]@{ key = ($edge + '\RestoreOnStartupURLs'); name = '1' }
-    )
-    $merged = Merge-RiseRegistrySettings -Existing $existing -New $new -Purge $purge -Scope 'machine'
-    $texts = @($merged | ForEach-Object { $_.key + '|' + $_.name })
-    Assert-Equal 3 @($merged).Count 'een eigen instelling, een eigen lijst en de nieuwe lijstregel'
-    Assert-True ($texts -contains 'SOFTWARE\Policies\Anders|Instelling') 'andere instellingen blijven'
-    Assert-Equal 'een,twee' (@($merged | Where-Object { $_.name -eq 'Lijst' })[0].value -join ',') 'een MultiString blijft heel'
-    Assert-True ($texts -contains ($list + '|1')) 'nieuwe lijstregel'
-    Assert-True (@($merged | Where-Object { $_.value -is [string] -and $_.value -like '*oud*' }).Count -eq 0) 'oude waarden zijn weg, ook oud2 uit de lijst'
-    Assert-True (-not ($texts -contains ($edge + '|HomepageLocation'))) 'wat het profiel niet meer zet, wordt gewist (Purge)'
-    Assert-True (-not ($texts -match 'Andere laag')) 'een instelling van een andere laag telt niet mee'
-    foreach ($setting in $merged) {
-        Assert-Equal 'machine' $setting.scope 'elke instelling heeft de scope van de laag'
-        Assert-Equal 'scope,key,name,type,value' (@($setting.PSObject.Properties | ForEach-Object { $_.Name }) -join ',') 'nieuwe objecten zonder note en source'
+Invoke-ImageTest -Name 'Beleid samenvoegen: Merge-RisePolicyBytes laat wat er staat staan, vervangt lijsten en wist wat niet meer geldt' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RisePolicy.psm1')
+        $edge = 'SOFTWARE\Policies\Microsoft\Edge'
+        $list = $edge + '\URLAllowlist'
+        # Wat Windows en AppLocker zelf in het lokale beleid zetten, plus oude regels van RISE.
+        $none = New-PolEntryBytes 'Software\Policies\Microsoft\Windows\SrpV2' '' 0
+        $delete = New-PolEntryBytes $edge '**del.OudeWaarde' 1 (New-PolText ' ')
+        $binary = New-PolEntryBytes 'SOFTWARE\Policies\Anders' 'Blob' 3 ([byte[]] @(1, 2, 3))
+        $other = New-PolEntryBytes 'SOFTWARE\Policies\Anders' 'Instelling' 4 (New-PolDword 1)
+        $multi = New-PolEntryBytes 'SOFTWARE\Policies\Anders' 'Lijst' 7 ([Text.Encoding]::Unicode.GetBytes("een`0twee`0`0"))
+        $oldOne = New-PolEntryBytes $list '1' 1 (New-PolText 'oud.example.nl')
+        $oldTwo = New-PolEntryBytes $list '2' 1 (New-PolText 'oud2.example.nl')
+        $oldHome = New-PolEntryBytes $edge 'HomepageLocation' 1 (New-PolText 'https://oud.example.nl/')
+        $oldRestore = New-PolEntryBytes $edge 'RestoreOnStartup' 4 (New-PolDword 4)
+        $oldUrls = New-PolEntryBytes ($edge + '\RestoreOnStartupURLs') '1' 1 (New-PolText 'https://oud.example.nl/')
+        $existing = New-PolBytes @($none, $delete, $binary, $other, $multi, $oldOne, $oldTwo, $oldHome, $oldRestore, $oldUrls)
+
+        $new = @(
+            [pscustomobject]@{ scope = 'machine'; key = $list; name = '1'; type = 'String'; value = 'https://.exam.example.nl' },
+            [pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Nieuw'; name = 'Aan'; type = 'DWord'; value = 1 }
+        )
+        $purge = @(
+            [pscustomobject]@{ key = $edge; name = 'HomepageLocation' },
+            [pscustomobject]@{ key = $edge; name = 'RestoreOnStartup' },
+            [pscustomobject]@{ key = ($edge + '\RestoreOnStartupURLs'); name = '1' }
+        )
+        $blockFile = Join-Path $workspace 'block.pol'
+        $null = ConvertTo-RiseRegistryPol -Settings $new -Scope machine -Path $blockFile
+        $block = [IO.File]::ReadAllBytes($blockFile)
+
+        $merge = Merge-RisePolicyBytes -Existing $existing -Block $block -New $new -Purge $purge
+        $entries = Read-RisePolEntries -Bytes $merge.Bytes
+        Assert-Equal 7 $entries.Count 'vijf regels van anderen en twee nieuwe regels'
+        Assert-Equal 5 $merge.Kept 'vijf bestaande regels blijven staan'
+        Assert-Equal 5 $merge.Dropped 'de oude lijstregels en de gewiste instellingen vervallen'
+        Assert-Equal 2 $merge.Added 'twee nieuwe regels'
+        $keptRaw = @($entries | Select-Object -First 5 | ForEach-Object { [BitConverter]::ToString($_.Raw) })
+        $wantRaw = @($none, $delete, $binary, $other, $multi | ForEach-Object { [BitConverter]::ToString($_) })
+        Assert-Equal ($wantRaw -join '|') ($keptRaw -join '|') 'wat er stond blijft byte voor byte staan, in dezelfde volgorde, ook REG_NONE, een wisregel en Binary'
+        $tail = @($entries | Select-Object -Last 2 | ForEach-Object { $_.Key + '|' + $_.Name })
+        Assert-True ($tail -contains ($list + '|1')) 'de nieuwe lijstregel staat achteraan'
+        Assert-True ($tail -contains 'SOFTWARE\Policies\Nieuw|Aan') 'de nieuwe instelling staat achteraan'
+        $text = ($entries | ForEach-Object { $_.Key + '|' + $_.Name }) -join ';'
+        Assert-True ($text -notmatch 'URLAllowlist\|2') 'een lijst wordt helemaal vervangen: de oude tweede regel is weg'
+        Assert-True ($text -notmatch 'HomepageLocation|RestoreOnStartup') 'wat het profiel niet meer zet, wordt gewist (Purge)'
+
+        $again = Merge-RisePolicyBytes -Existing $merge.Bytes -Block $block -New $new -Purge $purge
+        Assert-True (Test-RiseBytesEqual -Left $merge.Bytes -Right $again.Bytes) 'twee keer samenvoegen geeft dezelfde bytes'
+        Assert-Equal 2 $again.Dropped 'de eigen regels van de vorige keer worden vervangen'
+
+        $fromNothing = Merge-RisePolicyBytes -Existing $null -Block $block -New $new -Purge $null
+        Assert-True (Test-RiseBytesEqual -Left $block -Right $fromNothing.Bytes) 'zonder bestaand bestand wordt het blok het bestand'
+        $fromEmpty = Merge-RisePolicyBytes -Existing ([byte[]] @()) -Block $block -New $new -Purge $null
+        Assert-True (Test-RiseBytesEqual -Left $block -Right $fromEmpty.Bytes) 'een leeg bestand telt als geen bestand'
+        $headerOnly = Merge-RisePolicyBytes -Existing (New-PolBytes @()) -Block $block -New $new -Purge $null
+        Assert-True (Test-RiseBytesEqual -Left $block -Right $headerOnly.Bytes) 'een bestand met alleen een kop'
+
+        $map = ConvertTo-RiseRegistryMap -Settings (ConvertFrom-RisePolBytes -Bytes $merge.Bytes -Scope machine) -Scope machine
+        Assert-Equal 'https://.exam.example.nl' $map[$list.ToLowerInvariant()]['1'] 'registerlijst voor de vergelijking'
+        Assert-Equal 2 @($map['software\policies\anders'].Keys).Count 'alleen regels van een bekend type tellen mee; Binary, REG_NONE en wisregels niet'
+
+        # Bij een conflict wint het laatste blok (gemeten met de Group Policy-engine op de runner).
+        $conflict = New-PolBytes @((New-PolEntryBytes 'SOFTWARE\Policies\Dubbel' 'Waarde' 4 (New-PolDword 1111)), (New-PolEntryBytes 'SOFTWARE\Policies\Dubbel' 'Waarde' 4 (New-PolDword 2222)))
+        $conflictMap = ConvertTo-RiseRegistryMap -Settings (ConvertFrom-RisePolBytes -Bytes $conflict -Scope machine) -Scope machine
+        Assert-Equal ([int64] 2222) ([int64] $conflictMap['software\policies\dubbel']['waarde']) 'het laatste blok wint'
+
+        foreach ($bad in @(
+                [byte[]] @(0x50, 0x52, 0x65),
+                [byte[]] @(0x50, 0x52, 0x65, 0x67, 2, 0, 0, 0),
+                [byte[]] @(0x41, 0x42, 0x43, 0x44, 1, 0, 0, 0),
+                ([byte[]] ((New-PolBytes @($none))[0..40]))
+            )) {
+            Assert-Throws { Merge-RisePolicyBytes -Existing $bad -Block $block -New $new -Purge $null } 'pol-invalid' 'een bestaand bestand dat geen geldig Registry.pol is, wordt niet overschreven'
+        }
+        Assert-Throws { Merge-RisePolicyBytes -Existing $existing -Block ([byte[]] @(1, 2, 3)) -New $new -Purge $null } 'pol-invalid' 'een ongeldig blok'
     }
-    Assert-Equal 'https://.exam.example.nl' (@($merged | Where-Object { $_.name -eq '1' })[0].value) 'de waarde van de nieuwe lijstregel'
-
-    $again = Merge-RiseRegistrySettings -Existing $merged -New $new -Purge $purge -Scope 'machine'
-    Assert-Equal (ConvertTo-Json -InputObject @($merged) -Depth 4 -Compress) (ConvertTo-Json -InputObject @($again) -Depth 4 -Compress) 'twee keer samenvoegen geeft hetzelfde'
-
-    $fromNothing = Merge-RiseRegistrySettings -Existing $null -New $new -Scope 'machine'
-    Assert-Equal 1 @($fromNothing).Count 'zonder bestaande instellingen'
-    $nothingNew = Merge-RiseRegistrySettings -Existing $existing -New @() -Scope 'machine'
-    Assert-Equal 7 @($nothingNew).Count 'zonder nieuwe instellingen blijft alles'
-    $nonAdmin = Merge-RiseRegistrySettings -Existing $null -New $new -Scope 'nonadmin'
-    Assert-Equal 'Andere laag' (@($nonAdmin)[0].name) 'de laag voor niet-beheerders neemt alleen haar eigen instellingen'
-
-    $map = ConvertTo-RiseRegistryMap -Settings $merged
-    Assert-Equal 'https://.exam.example.nl' $map[$list.ToLowerInvariant()]['1'] 'registerlijst voor de vergelijking'
-
-    Assert-Throws { Merge-RiseRegistrySettings -Existing @([pscustomobject]@{ scope = $null; key = 'K'; name = 'B'; type = 'Binary'; value = [byte[]] @(1) }) -New @() } 'pol-unsupported-type' 'een Binary-waarde kan niet terug worden geschreven'
-    Assert-Throws { Merge-RiseRegistrySettings -Existing @([pscustomobject]@{ scope = $null; key = 'K'; name = 'DWordBigEndian'; type = 'DWordBigEndian'; value = [int64] 1 }) -New @() } 'pol-unsupported-type' 'een DWordBigEndian ook niet'
-    Assert-Throws { Merge-RiseRegistrySettings -Existing @([pscustomobject]@{ scope = $null; key = 'K'; name = '**del.X'; type = 'String'; value = ' ' }) -New @() } 'pol-unsupported-entry' 'een wisregel ook niet'
+    finally {
+        Remove-RuntimeWorkspace -Path $workspace
+    }
 }
 
 Invoke-ImageTest -Name 'Firewall: verwachte regelnamen uit het plan en de regels van base, de pakketten en de websites van het profiel' -Action {
@@ -436,18 +464,42 @@ Invoke-ImageTest -Name 'Lagen van het beleid: de vaste instellingen van de build
             [pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Een'; name = 'Naam'; type = 'String'; value = 'waarde' },
             [pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Een'; name = 'Getal'; type = 'DWord'; value = [int64] 4294967295 }
         )
-        $info = Write-RisePolicyLayer -Path $layer -Settings $settings -Scope machine
-        Assert-Equal 2 $info.Entries 'twee regels geschreven'
+        $info = Write-RisePolicyLayer -Path $layer -Settings $settings -Purge $null -Scope machine
+        Assert-Equal 2 $info.Added 'twee regels geschreven'
+        Assert-True $info.Changed 'een nieuw bestand is veranderd'
         Assert-True (-not (Test-Path -LiteralPath ($layer + '.new'))) 'geen tijdelijk bestand'
         Assert-Equal 2 (Read-RisePolicyLayer -Path $layer -Scope machine).Count 'teruggelezen'
         $first = [IO.File]::ReadAllBytes($layer)
-        $null = Write-RisePolicyLayer -Path $layer -Settings $settings -Scope machine
+        $second = Write-RisePolicyLayer -Path $layer -Settings $settings -Purge $null -Scope machine
+        Assert-True (-not $second.Changed) 'opnieuw schrijven verandert niets'
         Assert-Equal ([BitConverter]::ToString($first)) ([BitConverter]::ToString([IO.File]::ReadAllBytes($layer))) 'opnieuw schrijven geeft dezelfde bytes'
-        $null = Write-RisePolicyLayer -Path $layer -Settings @($settings[0]) -Scope machine
-        Assert-Equal 1 (Read-RisePolicyLayer -Path $layer -Scope machine).Count 'een tweede keer vervangt het bestand'
-        Assert-Throws { Write-RisePolicyLayer -Path $layer -Settings @() -Scope machine } 'pol-readback-machine' 'een lege laag geldt als mislukt'
-        Assert-Equal 1 (Read-RisePolicyLayer -Path $layer -Scope machine).Count 'het oude bestand blijft staan na een mislukte poging'
+        $third = Write-RisePolicyLayer -Path $layer -Settings @([pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Een'; name = 'Naam'; type = 'String'; value = 'andere waarde' }) -Purge $null -Scope machine
+        Assert-True $third.Changed 'een andere waarde is wel een wijziging'
+        Assert-Equal 2 (Read-RisePolicyLayer -Path $layer -Scope machine).Count 'de regel die RISE niet meer zet, blijft staan: RISE wist alleen wat het zelf opnieuw zet of in Purge noemt'
+        $layerSettings = Read-RisePolicyLayer -Path $layer -Scope machine
+        Assert-Equal 'andere waarde' (@($layerSettings | Where-Object { $_.name -eq 'Naam' })[0].value) 'de nieuwe waarde wint'
+        Assert-Throws { Write-RisePolicyLayer -Path $layer -Settings @() -Purge $null -Scope machine } 'pol-empty-machine' 'een lege laag geldt als mislukt'
+        Assert-Equal 2 (Read-RisePolicyLayer -Path $layer -Scope machine).Count 'het oude bestand blijft staan na een mislukte poging'
         Assert-True (-not (Test-Path -LiteralPath ($layer + '.new'))) 'ook dan geen tijdelijk bestand'
+
+        # Een bestaande laag met regels van anderen (AppLocker zet REG_NONE) blijft staan, ook als het bestand Hidden is.
+        $foreign = Join-Path $workspace 'GroupPolicy2\Machine\Registry.pol'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $foreign) -Force | Out-Null
+        $none = New-PolEntryBytes 'Software\Policies\Microsoft\Windows\SrpV2' '' 0
+        [IO.File]::WriteAllBytes($foreign, (New-PolBytes @($none)))
+        [IO.File]::SetAttributes($foreign, ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::Archive))
+        $written = Write-RisePolicyLayer -Path $foreign -Settings $settings -Purge $null -Scope machine
+        Assert-Equal 1 $written.Kept 'de regel van AppLocker blijft staan'
+        Assert-True ([IO.File]::GetAttributes($foreign).HasFlag([IO.FileAttributes]::Hidden)) 'de kenmerken van het bestand komen terug'
+        Assert-Equal 3 (Read-RisePolEntries -Bytes ([IO.File]::ReadAllBytes($foreign))).Count 'een bestaande regel en twee van RISE'
+        Assert-Equal 2 (Read-RisePolicyLayer -Path $foreign -Scope machine).Count 'de lezer slaat regels van een ander type over'
+
+        # Een bestand dat geen Registry.pol is, blijft ongemoeid.
+        $broken = Join-Path $workspace 'GroupPolicy3\Machine\Registry.pol'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $broken) -Force | Out-Null
+        [IO.File]::WriteAllText($broken, 'dit is geen Registry.pol', [Text.Encoding]::ASCII)
+        Assert-Throws { Write-RisePolicyLayer -Path $broken -Settings $settings -Purge $null -Scope machine } 'pol-invalid' 'een bestand dat niet klopt, wordt niet overschreven'
+        Assert-Equal 'dit is geen Registry.pol' ([IO.File]::ReadAllText($broken)) 'het bestand is ongewijzigd'
 
         # De verwachte en de huidige inhoud samen, voor de probe.
         New-Item -ItemType Directory -Path (Join-Path $workspace 'GroupPolicyUsers') | Out-Null
@@ -455,9 +507,101 @@ Invoke-ImageTest -Name 'Lagen van het beleid: de vaste instellingen van de build
         Assert-True ($null -ne $files.MachineActual -and $null -eq $files.NonAdminActual) 'de laag van de computer is er, die voor niet-beheerders niet'
         Assert-True ($files.MachineActual.ContainsKey('software\policies\een')) 'de huidige inhoud is een tabel met sleutels in kleine letters'
         Assert-True (@($files.MachineExpected).Count -ge 1 -and @($files.NonAdminExpected).Count -ge 1) 'de verwachte inhoud'
+        Assert-True ($files.MachineGpt -eq $false -and $files.NonAdminGpt -eq $false) 'zonder gpt.ini klopt geen van beide lagen'
+        $null = Write-RiseGptIni -Path (Get-RiseGptPath -Scope machine -GroupPolicyRoot (Join-Path $workspace 'GroupPolicy')) -Scope machine -Changed $true
+        $files = Get-RisePolicyFiles -Profile $profile -PolicyRoot $policy -GroupPolicyRoot (Join-Path $workspace 'GroupPolicy') -GroupPolicyUsersRoot (Join-Path $workspace 'GroupPolicyUsers')
+        Assert-True ($files.MachineGpt -eq $true -and $files.NonAdminGpt -eq $false) 'de gpt.ini van de computer klopt, die van niet-beheerders niet'
     }
     finally {
         Set-RiseRoot -Path 'C:\RISE'
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'gpt.ini: de extensielijst van het register en het versienummer per laag' -Action {
+    $registry = '{35378EAC-683F-11D2-A89A-00C04FBBCFA2}'
+    $machineTool = '{D02B1F72-3407-48AE-BA88-E8213C6761F1}'
+    $userTool = '{D02B1F73-3407-48AE-BA88-E8213C6761F1}'
+    $crlf = "`r`n"
+
+    $machine = Get-RiseGptText -Existing $null -Scope machine -Changed $true
+    Assert-Equal ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf + 'Version=1' + $crlf) $machine.Text 'nieuwe gpt.ini voor de computer'
+    Assert-True ($machine.Changed -and $machine.ExtensionAdded -and -not $machine.Ready) 'een bestand dat er niet is, is niet klaar'
+    $user = Get-RiseGptText -Existing $null -Scope nonadmin -Changed $true
+    Assert-Equal ('[General]' + $crlf + 'gPCUserExtensionNames=[' + $registry + $userTool + ']' + $crlf + 'Version=65536' + $crlf) $user.Text 'nieuwe gpt.ini voor niet-beheerders (de tekst die de live-test op de runner mat)'
+
+    $again = Get-RiseGptText -Existing $machine.Text -Scope machine -Changed $false
+    Assert-True ($again.Ready -and -not $again.Changed -and $again.Version -eq 1) 'opnieuw zonder wijziging: dezelfde tekst, dezelfde versie'
+    $bump = Get-RiseGptText -Existing $machine.Text -Scope machine -Changed $true
+    Assert-True ($bump.Changed -and $bump.Version -eq 2) 'een wijziging van het beleid verhoogt de versie van de computer'
+    $userBump = Get-RiseGptText -Existing $user.Text -Scope nonadmin -Changed $true
+    Assert-Equal ([int64] 131072) $userBump.Version 'een wijziging voor niet-beheerders verhoogt de bovenste 16 bits'
+
+    # De gpt.ini die op de runner stond (met een andere tweede extensie in de lijst): de lijst met de Registry-extensie blijft zoals ze is.
+    $otherTool = '{00000000-0000-0000-0000-000000000062}'
+    $runner = '[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $otherTool + ']' + $crlf + 'Version=2' + $crlf
+    $unchanged = Get-RiseGptText -Existing $runner -Scope machine -Changed $false
+    Assert-True ($unchanged.Ready -and -not $unchanged.Changed -and $unchanged.Text -ceq $runner) 'een bestaande lijst met de Registry-extensie blijft ongemoeid'
+    $changed = Get-RiseGptText -Existing $runner -Scope machine -Changed $true
+    Assert-Equal ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $otherTool + ']' + $crlf + 'Version=3' + $crlf) $changed.Text 'alleen het versienummer gaat omhoog'
+    $viaUsers = Get-RiseGptText -Existing $runner -Scope nonadmin -Changed $false
+    Assert-True (-not $viaUsers.Ready -and $viaUsers.ExtensionAdded) 'de lijst voor de computer geldt niet voor de gebruikerslaag'
+    Assert-True ($viaUsers.Text.Contains('Version=65538') -and $viaUsers.Text.Contains('gPCMachineExtensionNames=')) 'de computerlijst en de onderste 16 bits blijven staan'
+
+    # Andere extensies blijven staan; de Registry-extensie komt erbij, gesorteerd op GUID.
+    $before = '[{00000000-0000-0000-0000-000000000011}{00000000-0000-0000-0000-000000000012}]'
+    $after = '[' + $machineTool + '{00000000-0000-0000-0000-000000000013}]'
+    $others = '[General]' + $crlf + 'gPCMachineExtensionNames=' + $before + $after + $crlf + 'Version=7' + $crlf
+    $added = Get-RiseGptText -Existing $others -Scope machine -Changed $false
+    Assert-True ($added.ExtensionAdded -and $added.Version -eq 8) 'de Registry-extensie ontbreekt: toevoegen en de versie verhogen'
+    Assert-True ($added.Text.Contains($before + '[' + $registry + $machineTool + ']' + $after)) 'op volgorde van GUID, de bestaande groepen ongewijzigd'
+    $garbage = '[General]' + $crlf + 'gPCMachineExtensionNames=iets onverwachts' + $crlf + 'Version=1' + $crlf
+    $kept = Get-RiseGptText -Existing $garbage -Scope machine -Changed $false
+    Assert-True ($kept.Text.Contains('gPCMachineExtensionNames=iets onverwachts[' + $registry + $machineTool + ']')) 'een lijst die niet te lezen is, blijft staan en de Registry-extensie komt erachter'
+
+    # Andere regels en andere kopjes blijven staan; ontbrekende regels komen in [General].
+    $mixed = '[Ander]' + $crlf + 'x=1' + $crlf
+    $fromOther = Get-RiseGptText -Existing $mixed -Scope machine -Changed $true
+    Assert-True ($fromOther.Text.StartsWith('[General]' + $crlf) -and $fromOther.Text.Contains('[Ander]' + $crlf + 'x=1')) 'zonder [General] komt het kopje bovenaan en blijft de rest staan'
+    $withName = Get-RiseGptText -Existing ('[General]' + $crlf + 'displayName=Lokaal beleid' + $crlf + '[Ander]' + $crlf + 'y=2' + $crlf) -Scope machine -Changed $true
+    Assert-Equal ('[General]' + $crlf + 'displayName=Lokaal beleid' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf + 'Version=1' + $crlf + '[Ander]' + $crlf + 'y=2' + $crlf) $withName.Text 'nieuwe regels komen aan het eind van [General]'
+    $lf = Get-RiseGptText -Existing ('[General]' + "`n" + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + "`n" + 'Version=4' + "`n") -Scope machine -Changed $false
+    Assert-True ($lf.Ready -and -not $lf.Changed) 'regeleinden met alleen LF zijn gelijk aan CRLF'
+
+    # Het versienummer: ontbrekend, onleesbaar, een lege helft en de rand van 16 bits.
+    $noVersion = Get-RiseGptText -Existing ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf) -Scope machine -Changed $false
+    Assert-True ($noVersion.Changed -and $noVersion.Version -eq 1 -and -not $noVersion.Ready) 'zonder Version komt er een bij'
+    $badVersion = Get-RiseGptText -Existing ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf + 'Version=abc' + $crlf) -Scope machine -Changed $false
+    Assert-True ($badVersion.Version -eq 1 -and $badVersion.Text.Contains('Version=1') -and -not $badVersion.Text.Contains('abc')) 'een onleesbare Version wordt vervangen'
+    $emptyHalf = Get-RiseGptText -Existing ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf + 'Version=65536' + $crlf) -Scope machine -Changed $false
+    Assert-Equal ([int64] 65537) $emptyHalf.Version 'een versie waarvan de computerhelft 0 is, krijgt een computerversie en houdt de gebruikershelft'
+    $wrap = Get-RiseGptText -Existing ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf + 'Version=65535' + $crlf) -Scope machine -Changed $true
+    Assert-Equal ([int64] 1) $wrap.Version 'na 65535 begint de computerhelft opnieuw bij 1'
+
+    # Schrijven en lezen: kenmerken blijven, een tweede keer zonder wijziging schrijft niets.
+    $workspace = New-RuntimeWorkspace
+    try {
+        $path = Join-Path $workspace 'GroupPolicy\gpt.ini'
+        Assert-True (-not (Test-RiseGptIni -Path $path -Scope machine)) 'een bestand dat er niet is, klopt niet'
+        $result = Write-RiseGptIni -Path $path -Scope machine -Changed $true
+        Assert-True ($result.Written -and $result.Version -eq 1) 'nieuw bestand geschreven'
+        Assert-True (Test-RiseGptIni -Path $path -Scope machine) 'het nieuwe bestand klopt'
+        Assert-True (-not (Test-RiseGptIni -Path $path -Scope nonadmin)) 'dezelfde tekst klopt niet voor de gebruikerslaag'
+        [IO.File]::SetAttributes($path, ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System))
+        $same = Write-RiseGptIni -Path $path -Scope machine -Changed $false
+        Assert-True (-not $same.Written -and $same.Version -eq 1) 'zonder wijziging wordt niets geschreven'
+        $next = Write-RiseGptIni -Path $path -Scope machine -Changed $true
+        Assert-True ($next.Written -and $next.Version -eq 2) 'met een wijziging gaat de versie omhoog, ook als het bestand Hidden en System is'
+        Assert-True ([IO.File]::GetAttributes($path).HasFlag([IO.FileAttributes]::Hidden)) 'de kenmerken komen terug'
+        $userPath = Get-RiseGptPath -Scope nonadmin -GroupPolicyUsersRoot (Join-Path $workspace 'GroupPolicyUsers')
+        Assert-Equal (Join-Path $workspace 'GroupPolicyUsers\S-1-5-32-545\gpt.ini') $userPath 'pad van de gpt.ini van niet-beheerders'
+        Assert-Equal (Join-Path $workspace 'GroupPolicy\gpt.ini') (Get-RiseGptPath -Scope machine -GroupPolicyRoot (Join-Path $workspace 'GroupPolicy')) 'pad van de gpt.ini van de computer'
+        $null = Write-RiseGptIni -Path $userPath -Scope nonadmin -Changed $true
+        Assert-True (Test-RiseGptIni -Path $userPath -Scope nonadmin) 'de gpt.ini van de gebruikerslaag klopt'
+        Assert-True ((Get-RiseGptPath -Scope machine) -match '\\(System32|Sysnative)\\GroupPolicy\\gpt\.ini\z') 'standaardpad van de computer'
+        Assert-True ((Get-RiseGptPath -Scope nonadmin) -match '\\(System32|Sysnative)\\GroupPolicyUsers\\S-1-5-32-545\\gpt\.ini\z') 'standaardpad van niet-beheerders'
+    }
+    finally {
         Remove-RuntimeWorkspace -Path $workspace
     }
 }

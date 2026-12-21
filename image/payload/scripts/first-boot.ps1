@@ -127,6 +127,8 @@ function Invoke-SelfCheck {
         if (Test-RiseObject $files) {
             $machineOk = Test-RisePolicyValues -Expected (Get-RisePropertyValue $files 'MachineExpected') -Actual (Get-RisePropertyValue $files 'MachineActual') -Scope 'machine'
             $nonAdminOk = Test-RisePolicyValues -Expected (Get-RisePropertyValue $files 'NonAdminExpected') -Actual (Get-RisePropertyValue $files 'NonAdminActual') -Scope 'nonadmin'
+            $machineOk = ($machineOk -and ((Get-RisePropertyValue $files 'MachineGpt') -eq $true))
+            $nonAdminOk = ($nonAdminOk -and ((Get-RisePropertyValue $files 'NonAdminGpt') -eq $true))
         }
     }
     catch {
@@ -184,7 +186,7 @@ function Invoke-FirstBoot {
         }
         Add-Line '3. Controleert dat niets luistert op TCP 5985 en 5986.'
         Add-Line ('4. Roept ' + (Join-Path $PSScriptRoot 'apply-profile.ps1') + ' -Apply aan (zie het plan van dat script).')
-        Add-Line '5. Eigen controle. Moet nu kloppen: firewall standaard dicht op de drie profielen, actieve regels gelijk aan de verwachte lijst, AppLocker-regels gelijk aan de vastgelegde vingerafdruk, Application Identity op automatisch, profiel toegepast, WinRM en Secondary Logon uit, de .cip-bestanden van applicatiecontrole (twee basisbeleiden en de aanvullingen) gekopieerd, beide lagen van Registry.pol compleet. Mag na de herstart pas actief zijn (pendingReboot): applicatiecontrole, de service Application Identity en het beleid van de computer.'
+        Add-Line '5. Eigen controle. Moet nu kloppen: firewall standaard dicht op de drie profielen, actieve regels gelijk aan de verwachte lijst, AppLocker-regels gelijk aan de vastgelegde vingerafdruk, Application Identity op automatisch, profiel toegepast, WinRM en Secondary Logon uit, de .cip-bestanden van applicatiecontrole (twee basisbeleiden en de aanvullingen) gekopieerd, beide lagen van Registry.pol compleet en elk met een gpt.ini met de extensielijst van het register. Mag na de herstart pas actief zijn (pendingReboot): applicatiecontrole, de service Application Identity en het beleid van de computer.'
         Add-Line ('6. Schrijft ' + (Get-RisePath -Name FirstBootFile) + ' (met pendingReboot en de opstarttijd) en zet de taak ''RISE First Boot'' uit. Het script registreert de host niet en herstart de machine niet; de probe zegt pas ready na een herstart als pendingReboot waar is.')
         if ($previousResult -eq 'success') { Add-Line 'Let op: de eerste start is al geslaagd; een uitvoering met -Apply doet niets meer.' }
         return 0

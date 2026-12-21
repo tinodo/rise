@@ -1,23 +1,28 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "Gegevens van de imageversie (C:\\RISE\\image.json)",
-  "description": "De build schrijft dit bestand in het image. De probe leest imageVersion en windowsBuild en geeft ze terug aan de engine.",
+  "title": "Gegevens van de imageversie (C:\\RISE\\build-info.json)",
+  "description": "Install-Payload.ps1 van de bouwketen schrijft dit bestand in het image. De probe leest imageVersion en windowsBuild en geeft ze terug aan de engine. imageVersion is leeg als de build geen versie kreeg.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "imageVersion", "windowsBuild", "builtTime"],
+  "required": ["schemaVersion", "imageVersion", "windowsBuild", "commit", "builtUtc"],
   "properties": {
     "schemaVersion": { "enum": [1] },
     "imageVersion": {
-      "description": "Het versienummer in de gallery, bijvoorbeeld 2026.12.1.",
+      "description": "Het versienummer in de gallery, bijvoorbeeld 2026.12.1. Leeg als de build geen versie kreeg.",
       "type": "string",
-      "pattern": "^[A-Za-z0-9._+-]{1,40}$"
+      "pattern": "^([A-Za-z0-9._+-]{1,40})?$"
     },
     "windowsBuild": {
-      "description": "Het buildnummer van Windows in het image, bijvoorbeeld 26200.1000.",
+      "description": "Het buildnummer van Windows in het image, bijvoorbeeld 26200.1000 (CurrentBuildNumber en UBR).",
       "type": "string",
       "pattern": "^[A-Za-z0-9._+-]{1,40}$"
     },
-    "builtTime": {
+    "commit": {
+      "description": "De commit van de repository waaruit het image is gebouwd.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "builtUtc": {
       "type": "string",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
     }

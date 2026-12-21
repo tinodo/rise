@@ -55,7 +55,7 @@ function Get-RisePath {
         'Packs' { return [System.IO.Path]::Combine($root, 'packs') }
         'Bin' { return [System.IO.Path]::Combine($root, 'bin') }
         'Vendor' { return [System.IO.Path]::Combine($root, 'vendor') }
-        'ImageFile' { return [System.IO.Path]::Combine($root, 'image.json') }
+        'ImageFile' { return [System.IO.Path]::Combine($root, 'build-info.json') }
         'ProfileFile' { return [System.IO.Path]::Combine($root, 'state\profile.json') }
         'FirstBootFile' { return [System.IO.Path]::Combine($root, 'state\first-boot.json') }
         'AppliedFile' { return [System.IO.Path]::Combine($root, 'state\applied-profile.json') }
@@ -273,6 +273,7 @@ function Get-RiseFileSha256 {
     return (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
 }
 
+# De gegevens van de imageversie uit C:\RISE\build-info.json (Install-Payload.ps1 van de build schrijft het).
 function Get-RiseImageInfo {
     [CmdletBinding()]
     param([string] $Path)
@@ -288,7 +289,7 @@ function Get-RiseImageInfo {
         }
     }
     catch {
-        Write-Verbose 'image.json onleesbaar'
+        Write-Verbose 'build-info.json onleesbaar'
     }
     return $result
 }
@@ -1261,7 +1262,8 @@ $script:RiseChecks = @(
             if (-not (Test-RiseObject $files)) { return $false }
             $machine = Test-RisePolicyValues -Expected (Get-RisePropertyValue $files 'MachineExpected') -Actual (Get-RisePropertyValue $files 'MachineActual') -Scope 'machine'
             $nonAdmin = Test-RisePolicyValues -Expected (Get-RisePropertyValue $files 'NonAdminExpected') -Actual (Get-RisePropertyValue $files 'NonAdminActual') -Scope 'nonadmin'
-            return [bool] ($machine -and $nonAdmin)
+            $gpt = ((Get-RisePropertyValue $files 'MachineGpt') -eq $true) -and ((Get-RisePropertyValue $files 'NonAdminGpt') -eq $true)
+            return [bool] ($machine -and $nonAdmin -and $gpt)
         }
     },
     @{ Name = 'shellPresent'; Code = 'shell-mismatch'; Test = {
@@ -1440,10 +1442,10 @@ function Read-RiseJsonSafe {
     }
 }
 
-# De hash van een bestand uit policy\manifest.json. Het formaat van het manifest staat niet in
-# image/schemas; de functie leest een lijst files met path (of name) en sha256 (of hash), of een
-# object files met per pad een hash. Staat het bestand er niet in of zijn de hashes tegenstrijdig,
-# dan is het antwoord $null.
+# De hash van een bestand uit policy\manifest.json. Het formaat van dat manifest staat nog niet vast (de build
+# schrijft het); de functie leest een lijst files met path (of name, file, target) en sha256 (of hash), of een
+# object files met per pad een hash. Het bestand wordt op de naam herkend. Staat het er niet in of zijn de hashes
+# tegenstrijdig, dan is het antwoord $null.
 function Get-RiseManifestHash {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string] $FileName, [string] $Path)
@@ -1455,7 +1457,7 @@ function Get-RiseManifestHash {
     if (Test-RiseArray $files) {
         foreach ($entry in $files) {
             [void] $entries.Add(@{
-                    Path = [string] (Get-RiseAnyProperty $entry @('path', 'name', 'file'))
+                    Path = [string] (Get-RiseAnyProperty $entry @('path', 'name', 'file', 'target'))
                     Hash = [string] (Get-RiseAnyProperty $entry @('sha256', 'hash'))
                 })
         }
@@ -1995,7 +1997,9 @@ function Get-RiseMachinePolPath {
 }
 
 # De laag voor niet-beheerders van het lokale groepsbeleid: de map van de groep Users (S-1-5-32-545).
-# Het pad komt uit een bron van derden; een live-test moet het bevestigen (zie de README, Open punten).
+# Gemeten op de runner van GitHub (live-test Live-RegistryPol-Layers): de laag Beheerders (S-1-5-32-544) heeft dezelfde
+# indeling en werkt met een gpt.ini naast de map User. De laag Niet-beheerders zelf is nog niet gemeten met een
+# gewone gebruiker (zie de README, Open punten).
 function Get-RiseNonAdminPolPath {
     [CmdletBinding()]
     param([string] $GroupPolicyUsersRoot)
@@ -2014,10 +2018,28 @@ function Get-RiseLayerPolPath {
     return (Get-RiseNonAdminPolPath -GroupPolicyUsersRoot $GroupPolicyUsersRoot)
 }
 
+# De gpt.ini van een laag: naast de map Machine (computer) of naast de map User van S-1-5-32-545 (niet-beheerders).
+# Zonder gpt.ini met de extensielijst van het register past de Group Policy-engine niets van het Registry.pol toe
+# (gemeten op de runner van GitHub).
+function Get-RiseGptPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope,
+        [string] $GroupPolicyRoot,
+        [string] $GroupPolicyUsersRoot
+    )
+    if ($Scope -eq 'machine') {
+        if (-not $GroupPolicyRoot) { $GroupPolicyRoot = Get-RiseNativePath -Relative 'GroupPolicy' }
+        return [System.IO.Path]::Combine($GroupPolicyRoot, 'gpt.ini')
+    }
+    if (-not $GroupPolicyUsersRoot) { $GroupPolicyUsersRoot = Get-RiseNativePath -Relative 'GroupPolicyUsers' }
+    return [System.IO.Path]::Combine($GroupPolicyUsersRoot, 'S-1-5-32-545', 'gpt.ini')
+}
+
 # Een instelling als nieuw object met scope, key, name, type en value. Read-RiseRegistryPol zet de scope niet;
-# $Scope vult hem aan. RisePolicy schrijft alleen String, ExpandString, MultiString, DWord en QWord. Binary,
-# DWordBigEndian en de regels om te wissen (naam begint met **) kunnen niet terug worden geschreven: dat is
-# een fout en geen stil verlies.
+# $Scope vult hem aan. Dit zijn de nieuwe instellingen van RISE: RisePolicy schrijft alleen String, ExpandString,
+# MultiString, DWord en QWord, dus een ander type of een wisregel (naam met **) is hier een fout. Wat al in het
+# bestand staat, wordt niet omgezet (zie Merge-RisePolicyBytes).
 function ConvertTo-RisePolicySetting {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Setting, [Parameter(Mandatory)][string] $Scope)
@@ -2055,33 +2077,163 @@ function Get-RiseListPolicyKeys {
     return $result
 }
 
-# Voegt het bestaande beleid van een laag samen met de nieuwe instellingen (de vaste instellingen van de build en
-# de dynamische van het profiel).
-# - Een bestaande regel met dezelfde sleutel en naam als een nieuwe regel vervalt: de nieuwe waarde wint.
-# - Een lijstbeleid (zoals URLAllowlist) wordt helemaal vervangen, zodat een tweede keer toepassen niets ophoopt
-#   en een lijst nooit breder wordt.
+# Registry.pol (PReg) op byteniveau.
+# Het lokale beleid bevat vaak regels van anderen: Set-AppLockerPolicy zet regels van het type REG_NONE in het
+# Registry.pol van de computer (gemeten op de runner van GitHub) en de basislijn van Microsoft kan er ook in staan.
+# RisePolicy kan zulke regels niet terugschrijven. Daarom werkt dit onderdeel op bytes: wat er al staat, blijft
+# byte voor byte staan en de regels van RISE komen erachter.
+$script:RisePolHeader = [byte[]] @(0x50, 0x52, 0x65, 0x67, 0x01, 0x00, 0x00, 0x00)
+
+function Test-RisePolChar {
+    param([byte[]] $Bytes, [int] $Position, [byte] $Code)
+    return ((($Position + 1) -lt $Bytes.Length) -and ($Bytes[$Position] -eq $Code) -and ($Bytes[$Position + 1] -eq 0))
+}
+
+function Read-RisePolString {
+    param([byte[]] $Bytes, [int] $Position)
+    $end = $Position
+    while ($true) {
+        if (($end + 1) -ge $Bytes.Length) { throw 'pol-invalid' }
+        if ($Bytes[$end] -eq 0 -and $Bytes[$end + 1] -eq 0) { break }
+        $end += 2
+    }
+    return @{ Text = [System.Text.Encoding]::Unicode.GetString($Bytes, $Position, $end - $Position); Next = $end + 2 }
+}
+
+# Splitst een Registry.pol in zijn regels, zonder het type te beperken. Elke regel heeft Key, Name, Type (getal),
+# Data en Raw (de bytes van de hele regel). Een bestand dat niet klopt, geeft de fout pol-invalid.
+# Gebruik: $entries = Read-RisePolEntries -Bytes $bytes (niet in @() zetten; het resultaat is een ingepakte lijst).
+function Read-RisePolEntries {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes)
+    if ($Bytes.Length -lt 8) { throw 'pol-invalid' }
+    for ($index = 0; $index -lt 8; $index++) {
+        if ($Bytes[$index] -ne $script:RisePolHeader[$index]) { throw 'pol-invalid' }
+    }
+    $entries = New-Object System.Collections.Generic.List[object]
+    $position = 8
+    while ($position -lt $Bytes.Length) {
+        $start = $position
+        if (-not (Test-RisePolChar $Bytes $position 0x5B)) { throw 'pol-invalid' }
+        $position += 2
+        $key = Read-RisePolString $Bytes $position
+        $position = $key.Next
+        if (-not (Test-RisePolChar $Bytes $position 0x3B)) { throw 'pol-invalid' }
+        $position += 2
+        $name = Read-RisePolString $Bytes $position
+        $position = $name.Next
+        if (-not (Test-RisePolChar $Bytes $position 0x3B)) { throw 'pol-invalid' }
+        $position += 2
+        if (($position + 4) -gt $Bytes.Length) { throw 'pol-invalid' }
+        $type = [System.BitConverter]::ToUInt32($Bytes, $position)
+        $position += 4
+        if (-not (Test-RisePolChar $Bytes $position 0x3B)) { throw 'pol-invalid' }
+        $position += 2
+        if (($position + 4) -gt $Bytes.Length) { throw 'pol-invalid' }
+        $size = [System.BitConverter]::ToUInt32($Bytes, $position)
+        $position += 4
+        if (-not (Test-RisePolChar $Bytes $position 0x3B)) { throw 'pol-invalid' }
+        $position += 2
+        if ([int64] $size -gt ([int64] $Bytes.Length - $position - 2)) { throw 'pol-invalid' }
+        $data = New-Object byte[] ([int] $size)
+        [System.Array]::Copy($Bytes, $position, $data, 0, [int] $size)
+        $position += [int] $size
+        if (-not (Test-RisePolChar $Bytes $position 0x5D)) { throw 'pol-invalid' }
+        $position += 2
+        $raw = New-Object byte[] ($position - $start)
+        [System.Array]::Copy($Bytes, $start, $raw, 0, $raw.Length)
+        [void] $entries.Add([pscustomobject]@{ Key = [string] $key.Text; Name = [string] $name.Text; Type = [uint32] $type; Data = $data; Raw = $raw })
+    }
+    return , $entries.ToArray()
+}
+
+# Een regel als instelling (scope, key, name, type, value). Alleen String, ExpandString, DWord, MultiString en QWord;
+# andere typen en de regels om te wissen (naam met **) geven $null: ze blijven in het bestand staan, maar tellen niet mee.
+function ConvertFrom-RisePolEntry {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Entry, [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope)
+    if ($Entry.Name.StartsWith('**')) { return $null }
+    $data = [byte[]] $Entry.Data
+    $type = [int64] $Entry.Type
+    if ($type -eq 1 -or $type -eq 2 -or $type -eq 7) {
+        if (($data.Length % 2) -ne 0) { return $null }
+        $text = [System.Text.Encoding]::Unicode.GetString($data)
+        if ($type -eq 7) {
+            $items = New-Object System.Collections.Generic.List[string]
+            foreach ($part in $text.Split([char] 0)) {
+                if ($part.Length -eq 0) { break }
+                [void] $items.Add($part)
+            }
+            return [pscustomobject]@{ scope = $Scope; key = $Entry.Key; name = $Entry.Name; type = 'MultiString'; value = [string[]] $items.ToArray() }
+        }
+        $end = $text.IndexOf([char] 0)
+        if ($end -ge 0) { $text = $text.Substring(0, $end) }
+        $typeName = 'String'
+        if ($type -eq 2) { $typeName = 'ExpandString' }
+        return [pscustomobject]@{ scope = $Scope; key = $Entry.Key; name = $Entry.Name; type = $typeName; value = $text }
+    }
+    if ($type -eq 4 -and $data.Length -eq 4) {
+        return [pscustomobject]@{ scope = $Scope; key = $Entry.Key; name = $Entry.Name; type = 'DWord'; value = [int64] [System.BitConverter]::ToUInt32($data, 0) }
+    }
+    if ($type -eq 11 -and $data.Length -eq 8) {
+        return [pscustomobject]@{ scope = $Scope; key = $Entry.Key; name = $Entry.Name; type = 'QWord'; value = [uint64] [System.BitConverter]::ToUInt64($data, 0) }
+    }
+    return $null
+}
+
+function ConvertFrom-RisePolBytes {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes, [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope)
+    $entries = Read-RisePolEntries -Bytes $Bytes
+    $settings = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in $entries) {
+        $setting = ConvertFrom-RisePolEntry -Entry $entry -Scope $Scope
+        if ($null -ne $setting) { [void] $settings.Add($setting) }
+    }
+    return , $settings.ToArray()
+}
+
+# Leest een Registry.pol als lijst instellingen, ook als er regels van een ander type in staan.
+function Read-RisePolSettings {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope)
+    return , (ConvertFrom-RisePolBytes -Bytes ([System.IO.File]::ReadAllBytes($Path)) -Scope $Scope)
+}
+
+function Test-RiseBytesEqual {
+    param([AllowNull()][byte[]] $Left, [AllowNull()][byte[]] $Right)
+    if ($null -eq $Left -or $null -eq $Right) { return ($null -eq $Left -and $null -eq $Right) }
+    if ($Left.Length -ne $Right.Length) { return $false }
+    for ($index = 0; $index -lt $Left.Length; $index++) {
+        if ($Left[$index] -ne $Right[$index]) { return $false }
+    }
+    return $true
+}
+
+# Zet de nieuwe regels van RISE (Block: het bestand dat ConvertTo-RiseRegistryPol maakt) achter wat er al staat.
+# - Wat er al staat, blijft byte voor byte staan (ook regels van een ander type, zoals REG_NONE van AppLocker),
+#   behalve de regels die RISE zelf opnieuw zet. Bij een conflict wint het laatste blok (gemeten met de engine);
+#   de regels van RISE staan daarom altijd achteraan.
+# - Een bestaande regel met dezelfde sleutel en naam als een nieuwe regel vervalt.
+# - Een lijstbeleid (alle namen zijn getallen, zoals URLAllowlist) wordt helemaal vervangen. Zo hoopt een tweede
+#   keer toepassen niets op en wordt een lijst nooit breder.
 # - Een bestaande regel die Purge noemt (instellingen die het profiel kan zetten maar nu niet zet) vervalt.
-# - Wat verder al in de laag staat, blijft staan.
-# Het resultaat zijn nieuwe objecten met scope, key, name, type en value.
-function Merge-RiseRegistrySettings {
+# Een bestaand bestand dat geen geldig Registry.pol is, geeft pol-invalid en blijft ongemoeid.
+function Merge-RisePolicyBytes {
     [CmdletBinding()]
     param(
-        [AllowNull()] $Existing,
+        [AllowNull()][byte[]] $Existing,
+        [Parameter(Mandatory)][byte[]] $Block,
         [AllowNull()] $New,
-        [AllowNull()] $Purge,
-        [ValidateSet('machine', 'nonadmin')][string] $Scope = 'machine'
+        [AllowNull()] $Purge
     )
-    $newSettings = New-Object System.Collections.Generic.List[object]
-    foreach ($setting in (ConvertTo-RiseFlatList $New)) {
-        $settingScope = Get-RiseAnyProperty $setting @('scope')
-        if ($null -ne $settingScope -and ([string] $settingScope) -ine $Scope) { continue }
-        [void] $newSettings.Add((ConvertTo-RisePolicySetting -Setting $setting -Scope $Scope))
-    }
+    $added = Read-RisePolEntries -Bytes $Block
     $replaced = @{}
-    foreach ($setting in $newSettings) {
-        $replaced[$setting.key.ToLowerInvariant() + "`n" + $setting.name.ToLowerInvariant()] = $true
+    $newList = ConvertTo-RiseFlatList $New
+    foreach ($setting in $newList) {
+        $replaced[([string] (Get-RiseAnyProperty $setting @('key'))).ToLowerInvariant() + "`n" + ([string] (Get-RiseAnyProperty $setting @('name'))).ToLowerInvariant()] = $true
     }
-    $replacedLists = Get-RiseListPolicyKeys -Settings $newSettings.ToArray()
+    $replacedLists = Get-RiseListPolicyKeys -Settings $newList
     $purged = @{}
     $purgeList = ConvertTo-RiseFlatList $Purge
     foreach ($setting in $purgeList) {
@@ -2089,18 +2241,25 @@ function Merge-RiseRegistrySettings {
     }
     $purgedLists = Get-RiseListPolicyKeys -Settings $purgeList
 
-    $merged = New-Object System.Collections.Generic.List[object]
-    foreach ($setting in (ConvertTo-RiseFlatList $Existing)) {
-        $settingScope = Get-RiseAnyProperty $setting @('scope')
-        if ($null -ne $settingScope -and ([string] $settingScope) -ine $Scope) { continue }
-        $key = ([string] (Get-RiseAnyProperty $setting @('key'))).ToLowerInvariant()
-        $id = $key + "`n" + ([string] (Get-RiseAnyProperty $setting @('name'))).ToLowerInvariant()
-        if ($replaced.ContainsKey($id) -or $replacedLists.ContainsKey($key)) { continue }
-        if ($purged.ContainsKey($id) -or $purgedLists.ContainsKey($key)) { continue }
-        [void] $merged.Add((ConvertTo-RisePolicySetting -Setting $setting -Scope $Scope))
+    $out = New-Object System.Collections.Generic.List[byte]
+    $out.AddRange($script:RisePolHeader)
+    $kept = 0
+    $dropped = 0
+    if ($null -ne $Existing -and $Existing.Length -gt 0) {
+        $existingEntries = Read-RisePolEntries -Bytes $Existing
+        foreach ($entry in $existingEntries) {
+            $key = $entry.Key.ToLowerInvariant()
+            $id = $key + "`n" + $entry.Name.ToLowerInvariant()
+            if ($replaced.ContainsKey($id) -or $replacedLists.ContainsKey($key) -or $purged.ContainsKey($id) -or $purgedLists.ContainsKey($key)) {
+                $dropped++
+                continue
+            }
+            $out.AddRange([byte[]] $entry.Raw)
+            $kept++
+        }
     }
-    foreach ($setting in $newSettings) { [void] $merged.Add($setting) }
-    return , @($merged.ToArray())
+    foreach ($entry in $added) { $out.AddRange([byte[]] $entry.Raw) }
+    return [pscustomobject]@{ Bytes = $out.ToArray(); Kept = $kept; Dropped = $dropped; Added = $added.Count }
 }
 
 # De vaste instellingen van de build voor een laag: policy\gpo\<scope>\Registry.pol, anders de bronnen in
@@ -2143,6 +2302,7 @@ function Get-RiseExpectedPolicySettings {
 }
 
 # Leest een laag van het lokale beleid. $null als het bestand ontbreekt; een bestand dat niet te lezen is, geeft een fout.
+# Regels van een ander type dan RISE zet (zoals REG_NONE van AppLocker) tellen niet mee en geven geen fout.
 function Read-RisePolicyLayer {
     [CmdletBinding()]
     param(
@@ -2151,12 +2311,13 @@ function Read-RisePolicyLayer {
         [scriptblock] $Reader
     )
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
-    if ($null -eq $Reader) { $Reader = { param($PolPath, $PolScope) Read-RiseRegistryPol -Path $PolPath -Scope $PolScope } }
+    if ($null -eq $Reader) { $Reader = { param($PolPath, $PolScope) Read-RisePolSettings -Path $PolPath -Scope $PolScope } }
     return , (ConvertTo-RiseFlatList (& $Reader $Path $Scope))
 }
 
 # De verwachte en de huidige inhoud van beide lagen, voor de probe en de eigen controle van de eerste start.
-# De huidige inhoud is een tabel sleutel -> naam -> waarde, of $null als het bestand ontbreekt.
+# De huidige inhoud is een tabel sleutel -> naam -> waarde, of $null als het bestand ontbreekt. MachineGpt en
+# NonAdminGpt zeggen of de gpt.ini van de laag de extensielijst van het register en een versienummer heeft.
 function Get-RisePolicyFiles {
     [CmdletBinding()]
     param(
@@ -2174,38 +2335,247 @@ function Get-RisePolicyFiles {
         $actual = Read-RisePolicyLayer -Path $path -Scope $scope -Reader $Reader
         $map = $null
         if ($null -ne $actual) { $map = ConvertTo-RiseRegistryMap -Settings $actual -Scope $scope }
+        $gptOk = $false
+        try { $gptOk = [bool] (Test-RiseGptIni -Path (Get-RiseGptPath -Scope $scope -GroupPolicyRoot $GroupPolicyRoot -GroupPolicyUsersRoot $GroupPolicyUsersRoot) -Scope $scope) }
+        catch { $gptOk = $false }
         $result[$label + 'Expected'] = Get-RiseExpectedPolicySettings -Scope $scope -Profile $Profile -PolicyRoot $PolicyRoot
         $result[$label + 'Actual'] = $map
+        $result[$label + 'Gpt'] = $gptOk
     }
     return [pscustomobject] $result
 }
 
-# Schrijft een laag van het lokale beleid: eerst een nieuw bestand naast het doel, dat wordt teruggelezen en
-# vergeleken; daarna vervangt het bestand het doel. Een fout laat het oude bestand ongemoeid.
+function Write-RiseFileBytes {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][byte[]] $Bytes)
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    if (-not [System.IO.Directory]::Exists($directory)) { [void] [System.IO.Directory]::CreateDirectory($directory) }
+    # Windows zet soms Hidden of System op deze bestanden; schrijven mislukt dan. Het origineel komt na het schrijven terug.
+    $attributes = $null
+    if ([System.IO.File]::Exists($Path)) {
+        $attributes = [System.IO.File]::GetAttributes($Path)
+        [System.IO.File]::SetAttributes($Path, [System.IO.FileAttributes]::Normal)
+    }
+    try { [System.IO.File]::WriteAllBytes($Path, $Bytes) }
+    finally {
+        if ($null -ne $attributes) { [System.IO.File]::SetAttributes($Path, $attributes) }
+    }
+}
+
+# Schrijft een laag van het lokale beleid: de nieuwe regels van RISE (Settings) komen achter wat er al staat
+# (zie Merge-RisePolicyBytes). Het resultaat wordt gecontroleerd voordat het bestand verandert en daarna teruggelezen.
+# Een lege lijst of een bestand dat niet klopt, geeft een fout en laat het bestand ongemoeid.
+# Het resultaat zegt of het bestand veranderd is (Changed): alleen dan hoort het versienummer in gpt.ini omhoog.
 function Write-RisePolicyLayer {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string] $Path,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Settings,
+        [AllowNull()] $Purge,
         [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope
     )
-    $directory = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
-    $temporary = $Path + '.new'
-    $info = ConvertTo-RiseRegistryPol -Settings $Settings -Scope $Scope -Path $temporary
-    $readBack = ConvertTo-RiseFlatList (Read-RiseRegistryPol -Path $temporary -Scope $Scope)
-    $map = ConvertTo-RiseRegistryMap -Settings $readBack -Scope $Scope
-    if (-not (Test-RisePolicyValues -Expected $Settings -Actual $map -Scope $Scope)) {
-        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
-        throw ('pol-readback-' + $Scope)
+    $new = New-Object System.Collections.Generic.List[object]
+    foreach ($setting in $Settings) {
+        $settingScope = Get-RiseAnyProperty $setting @('scope')
+        if ($null -ne $settingScope -and ([string] $settingScope) -ine $Scope) { continue }
+        [void] $new.Add((ConvertTo-RisePolicySetting -Setting $setting -Scope $Scope))
     }
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        [System.IO.File]::Replace($temporary, $Path, [NullString]::Value)
+    if ($new.Count -eq 0) { throw ('pol-empty-' + $Scope) }
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    if (-not [System.IO.Directory]::Exists($directory)) { [void] [System.IO.Directory]::CreateDirectory($directory) }
+    $blockFile = $Path + '.new'
+    try {
+        [void] (ConvertTo-RiseRegistryPol -Settings $new.ToArray() -Scope $Scope -Path $blockFile)
+        $block = [System.IO.File]::ReadAllBytes($blockFile)
     }
-    else {
-        [System.IO.File]::Move($temporary, $Path)
+    finally {
+        if (Test-Path -LiteralPath $blockFile) { Remove-Item -LiteralPath $blockFile -Force -ErrorAction SilentlyContinue }
     }
-    return $info
+    $existing = $null
+    if ([System.IO.File]::Exists($Path)) { $existing = [System.IO.File]::ReadAllBytes($Path) }
+    $merge = Merge-RisePolicyBytes -Existing $existing -Block $block -New $new.ToArray() -Purge $Purge
+    $map = ConvertTo-RiseRegistryMap -Settings (ConvertFrom-RisePolBytes -Bytes $merge.Bytes -Scope $Scope) -Scope $Scope
+    if (-not (Test-RisePolicyValues -Expected $new.ToArray() -Actual $map -Scope $Scope)) { throw ('pol-readback-' + $Scope) }
+    $changed = ($null -eq $existing) -or (-not (Test-RiseBytesEqual -Left $existing -Right $merge.Bytes))
+    if ($changed) {
+        Write-RiseFileBytes -Path $Path -Bytes $merge.Bytes
+        if (-not (Test-RiseBytesEqual -Left ([System.IO.File]::ReadAllBytes($Path)) -Right $merge.Bytes)) { throw ('pol-write-' + $Scope) }
+    }
+    return [pscustomobject]@{ Path = $Path; Bytes = $merge.Bytes.Length; Changed = [bool] $changed; Kept = $merge.Kept; Dropped = $merge.Dropped; Added = $merge.Added }
+}
+
+# gpt.ini van een laag van het lokale beleid. De Group Policy-engine past het Registry.pol alleen toe als de lijst
+# gPCMachineExtensionNames (computer) of gPCUserExtensionNames (gebruikers) de Registry-extensie noemt; zonder die
+# lijst behandelt hij het beleid als afwezig (gemeten op de runner van GitHub, 0 van 4 waarden). Version is een
+# getal van 32 bits: de onderste 16 bits horen bij de computer, de bovenste 16 bits bij de gebruiker. Het gaat
+# omhoog bij elke wijziging van het beleid.
+# Wat er al staat blijft staan: andere regels, en een bestaande lijst met de Registry-extensie blijft zoals ze is
+# (op de runner stond er een andere tweede extensie in en het beleid werkte).
+$script:RiseRegistryExtension = '{35378EAC-683F-11D2-A89A-00C04FBBCFA2}'
+$script:RiseGptGuidPattern = '\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}'
+
+# Berekent de nieuwe tekst van gpt.ini uit de bestaande tekst ($null als het bestand er niet is).
+# Changed: het beleid zelf is veranderd; dan gaat Version omhoog. Het resultaat heeft Text, Changed (is de tekst
+# anders dan de bestaande), Version, ExtensionAdded en Ready (klopt de bestaande tekst al: lijst en versie).
+function Get-RiseGptText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][string] $Existing,
+        [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope,
+        [bool] $Changed = $false
+    )
+    $extensionKey = 'gPCMachineExtensionNames'
+    $tool = '{D02B1F72-3407-48AE-BA88-E8213C6761F1}'
+    if ($Scope -eq 'nonadmin') {
+        $extensionKey = 'gPCUserExtensionNames'
+        $tool = '{D02B1F73-3407-48AE-BA88-E8213C6761F1}'
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $Existing -and $Existing.Length -gt 0) {
+        foreach ($line in ($Existing -split "\r?\n")) { [void] $lines.Add($line) }
+        while ($lines.Count -gt 0 -and $lines[$lines.Count - 1].Trim().Length -eq 0) { $lines.RemoveAt($lines.Count - 1) }
+    }
+    $before = ''
+    if ($lines.Count -gt 0) { $before = ($lines.ToArray() -join "`r`n") + "`r`n" }
+
+    $generalStart = -1
+    $generalEnd = $lines.Count
+    for ($index = 0; $index -lt $lines.Count; $index++) {
+        $trimmed = $lines[$index].Trim()
+        if ($trimmed -match '\A\[.*\]\z') {
+            if ($generalStart -ge 0) { $generalEnd = $index; break }
+            if ($trimmed -ieq '[General]') { $generalStart = $index }
+        }
+    }
+    if ($generalStart -lt 0) {
+        $lines.Insert(0, '[General]')
+        $generalStart = 0
+        $generalEnd = 1
+        for ($index = 1; $index -lt $lines.Count; $index++) {
+            if ($lines[$index].Trim() -match '\A\[.*\]\z') { $generalEnd = $index; break }
+            $generalEnd = $index + 1
+        }
+    }
+    $extensionIndex = -1
+    $versionIndex = -1
+    for ($index = $generalStart + 1; $index -lt $generalEnd; $index++) {
+        if ($lines[$index] -match '\A\s*([^=\s]+)\s*=') {
+            $name = $Matches[1]
+            if ($name -ieq $extensionKey -and $extensionIndex -lt 0) { $extensionIndex = $index }
+            elseif ($name -ieq 'Version' -and $versionIndex -lt 0) { $versionIndex = $index }
+        }
+    }
+
+    $extensionValue = ''
+    if ($extensionIndex -ge 0) { $extensionValue = $lines[$extensionIndex].Substring($lines[$extensionIndex].IndexOf('=') + 1).Trim() }
+    $groupPattern = '\[(' + $script:RiseGptGuidPattern + ')(?:' + $script:RiseGptGuidPattern + ')*\]'
+    $groups = [regex]::Matches($extensionValue, $groupPattern)
+    $hasRegistry = $false
+    foreach ($group in $groups) {
+        if ($group.Groups[1].Value -ieq $script:RiseRegistryExtension) { $hasRegistry = $true }
+    }
+    $extensionAdded = $false
+    $newValue = $extensionValue
+    if (-not $hasRegistry) {
+        $extensionAdded = $true
+        $newGroup = '[' + $script:RiseRegistryExtension + $tool + ']'
+        $leftover = [regex]::Replace($extensionValue, $groupPattern, '').Trim()
+        if ($leftover.Length -eq 0) {
+            $list = New-Object System.Collections.Generic.List[string]
+            foreach ($group in $groups) { [void] $list.Add($group.Value) }
+            [void] $list.Add($newGroup)
+            $sorted = $list.ToArray()
+            [System.Array]::Sort($sorted, [System.StringComparer]::OrdinalIgnoreCase)
+            $newValue = $sorted -join ''
+        }
+        else {
+            $newValue = $extensionValue + $newGroup
+        }
+    }
+
+    $version = $null
+    if ($versionIndex -ge 0 -and $lines[$versionIndex] -match '\A\s*[^=\s]+\s*=\s*([0-9]{1,10})\s*\z' -and [int64] $Matches[1] -le 4294967295) {
+        $version = [int64] $Matches[1]
+    }
+    $low = [int64] 0
+    $high = [int64] 0
+    if ($null -ne $version) {
+        $low = $version % 65536
+        $high = [int64] [math]::Floor($version / 65536)
+    }
+    $half = $low
+    if ($Scope -eq 'nonadmin') { $half = $high }
+    $versionReady = ($null -ne $version -and $half -ge 1)
+    $newVersion = $version
+    if ($null -eq $version -or $half -lt 1 -or $Changed -or $extensionAdded) {
+        if ($Scope -eq 'machine') {
+            $low = $low + 1
+            if ($low -gt 65535) { $low = 1 }
+        }
+        else {
+            $high = $high + 1
+            if ($high -gt 65535) { $high = 1 }
+        }
+        $newVersion = $high * 65536 + $low
+    }
+
+    if ($extensionIndex -ge 0) {
+        if ($extensionAdded) { $lines[$extensionIndex] = $extensionKey + '=' + $newValue }
+    }
+    if ($versionIndex -ge 0) {
+        if ($newVersion -ne $version) { $lines[$versionIndex] = 'Version=' + $newVersion }
+    }
+    $insertAt = $generalEnd
+    while ($insertAt -gt ($generalStart + 1) -and $lines[$insertAt - 1].Trim().Length -eq 0) { $insertAt-- }
+    if ($extensionIndex -lt 0) {
+        $lines.Insert($insertAt, $extensionKey + '=' + $newValue)
+        $insertAt++
+    }
+    if ($versionIndex -lt 0) {
+        $lines.Insert($insertAt, 'Version=' + $newVersion)
+    }
+    $text = ($lines.ToArray() -join "`r`n") + "`r`n"
+    return [pscustomobject]@{
+        Text           = $text
+        Changed        = ($text -cne $before)
+        Version        = [int64] $newVersion
+        ExtensionAdded = $extensionAdded
+        Ready          = ($hasRegistry -and $versionReady)
+    }
+}
+
+function Read-RiseGptText {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    if (-not [System.IO.File]::Exists($Path)) { return $null }
+    return [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($Path))
+}
+
+# Klopt de gpt.ini van een laag: de lijst met de Registry-extensie en een versienummer voor deze laag?
+function Test-RiseGptIni {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope)
+    $text = Read-RiseGptText -Path $Path
+    if ($null -eq $text) { return $false }
+    return [bool] (Get-RiseGptText -Existing $text -Scope $Scope -Changed $false).Ready
+}
+
+# Schrijft de gpt.ini van een laag. Changed: het Registry.pol van de laag is veranderd (Version gaat dan omhoog).
+function Write-RiseGptIni {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope,
+        [bool] $Changed = $false
+    )
+    $existing = Read-RiseGptText -Path $Path
+    $result = Get-RiseGptText -Existing $existing -Scope $Scope -Changed $Changed
+    if ($result.Changed) {
+        $encoding = [System.Text.Encoding]::GetEncoding(28591)
+        Write-RiseFileBytes -Path $Path -Bytes $encoding.GetBytes($result.Text)
+        if ((Read-RiseGptText -Path $Path) -cne $result.Text) { throw ('gpt-write-' + $Scope) }
+    }
+    return [pscustomobject]@{ Path = $Path; Written = [bool] $result.Changed; Version = $result.Version; ExtensionAdded = [bool] $result.ExtensionAdded }
 }
 
 # De namen van de regels die na het toepassen actief horen te zijn: de regels die het plan maakt (stap CreateRule).

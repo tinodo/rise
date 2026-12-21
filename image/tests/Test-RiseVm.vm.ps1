@@ -43,7 +43,7 @@ Invoke-ImageTest -Name 'Paden: Set-RiseRoot bepaalt alle paden' -Action {
         Assert-Equal 'D:\Proef\state\firewall-expected.json' (Get-RisePath -Name FirewallExpectedFile) 'firewall-expected.json'
         Assert-Equal 'D:\Proef\state\applocker.sha256' (Get-RisePath -Name AppLockerHashFile) 'applocker.sha256'
         Assert-Equal 'D:\Proef\policy\ceiling.json' (Get-RisePath -Name CeilingFile) 'ceiling.json'
-        Assert-Equal 'D:\Proef\image.json' (Get-RisePath -Name ImageFile) 'image.json'
+        Assert-Equal 'D:\Proef\build-info.json' (Get-RisePath -Name ImageFile) 'build-info.json'
         Assert-Equal 'D:\Proef\vendor' (Get-RisePath -Name Vendor) 'vendor'
     }
     finally {
@@ -145,17 +145,21 @@ Invoke-ImageTest -Name 'Hash: sha256 van tekst en bestand' -Action {
     }
 }
 
-Invoke-ImageTest -Name 'Imageinfo: versie en build uit image.json, ongeldige waarden worden null' -Action {
+Invoke-ImageTest -Name 'Imageinfo: versie en build uit build-info.json, ongeldige waarden worden null' -Action {
     $workspace = New-RuntimeWorkspace
     try {
-        $path = Join-Path $workspace 'image.json'
-        [IO.File]::WriteAllText($path, '{"schemaVersion":1,"imageVersion":"2026.12.1","windowsBuild":"26200.1000","builtTime":"2026-12-21T12:00:00Z"}')
+        $path = Join-Path $workspace 'build-info.json'
+        [IO.File]::WriteAllText($path, ('{"schemaVersion":1,"imageVersion":"2026.12.1","windowsBuild":"26200.1000","commit":"' + ('0' * 40) + '","builtUtc":"2026-12-21T12:00:00Z"}'))
         $info = Get-RiseImageInfo -Path $path
         Assert-Equal '2026.12.1' $info.ImageVersion 'versie'
         Assert-Equal '26200.1000' $info.WindowsBuild 'build'
         [IO.File]::WriteAllText($path, '{"imageVersion":"kwaad <script>","windowsBuild":12}')
         $info = Get-RiseImageInfo -Path $path
         Assert-True ($null -eq $info.ImageVersion -and $null -eq $info.WindowsBuild) 'ongeldige waarden'
+        [IO.File]::WriteAllText($path, '{"schemaVersion":1,"imageVersion":"","windowsBuild":"26100.1"}')
+        $info = Get-RiseImageInfo -Path $path
+        Assert-True ($null -eq $info.ImageVersion) 'een lege imageversie (de build kan hem leeg laten) is geen versie'
+        Assert-Equal '26100.1' $info.WindowsBuild 'de build blijft'
         $info = Get-RiseImageInfo -Path (Join-Path $workspace 'weg.json')
         Assert-True ($null -eq $info.ImageVersion) 'ontbrekend bestand'
     }

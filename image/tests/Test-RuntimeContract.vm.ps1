@@ -100,7 +100,7 @@ function New-RuntimeRoot {
     [IO.File]::WriteAllText((Join-Path $Path 'shell\RiseShell.exe'), 'nep-shell', [Text.Encoding]::ASCII)
     $shellHash = (Get-FileHash -LiteralPath (Join-Path $Path 'shell\RiseShell.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
     $files = @{
-        'image.json'                                    = '{"schemaVersion":1,"imageVersion":"2026.12.1","windowsBuild":"26200.1000","builtTime":"2026-12-21T12:00:00Z"}'
+        'build-info.json'                               = ('{"schemaVersion":1,"imageVersion":"2026.12.1","windowsBuild":"26200.1000","commit":"' + ('0' * 40) + '","builtUtc":"2026-12-21T12:00:00Z"}')
         'policy\ceiling.json'                           = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl","docs.example.nl"]}'
         'policy\manifest.json'                          = ('{"schemaVersion":1,"files":[{"path":"shell\\RiseShell.exe","sha256":"' + $shellHash + '"}]}')
         'policy\firewall\base.json'                     = '{"schemaVersion":1,"rules":[{"name":"rise-azure-wireserver","action":"Allow","direction":"Outbound","protocol":"TCP","remoteAddresses":["168.63.129.16"],"remotePorts":[80,32526],"service":"WindowsAzureGuestAgent"}]}'
@@ -133,6 +133,44 @@ function New-RuntimeGpoFiles {
     )
     $null = ConvertTo-RiseRegistryPol -Settings $settings -Scope machine -Path (Join-Path $Path 'machine\Registry.pol')
     $null = ConvertTo-RiseRegistryPol -Settings $settings -Scope nonadmin -Path (Join-Path $Path 'nonadmin\Registry.pol')
+}
+
+# Een regel van een Registry.pol op byteniveau, ook voor typen die RisePolicy niet schrijft (REG_NONE, Binary).
+function New-PolEntryBytes {
+    param([Parameter(Mandatory)][string] $Key, [Parameter(Mandatory)][AllowEmptyString()][string] $Name, [Parameter(Mandatory)][uint32] $Type, [byte[]] $Data = @())
+    $unicode = [Text.Encoding]::Unicode
+    $bytes = New-Object System.Collections.Generic.List[byte]
+    $bytes.AddRange($unicode.GetBytes('['))
+    $bytes.AddRange($unicode.GetBytes($Key)); $bytes.AddRange([byte[]] @(0, 0))
+    $bytes.AddRange($unicode.GetBytes(';'))
+    $bytes.AddRange($unicode.GetBytes($Name)); $bytes.AddRange([byte[]] @(0, 0))
+    $bytes.AddRange($unicode.GetBytes(';'))
+    $bytes.AddRange([BitConverter]::GetBytes($Type))
+    $bytes.AddRange($unicode.GetBytes(';'))
+    $bytes.AddRange([BitConverter]::GetBytes([uint32] $Data.Length))
+    $bytes.AddRange($unicode.GetBytes(';'))
+    $bytes.AddRange($Data)
+    $bytes.AddRange($unicode.GetBytes(']'))
+    return , $bytes.ToArray()
+}
+
+# Een Registry.pol uit losse regels (elke regel is de uitvoer van New-PolEntryBytes).
+function New-PolBytes {
+    param([object[]] $Entries = @())
+    $bytes = New-Object System.Collections.Generic.List[byte]
+    $bytes.AddRange([byte[]] @(0x50, 0x52, 0x65, 0x67, 1, 0, 0, 0))
+    foreach ($entry in $Entries) { $bytes.AddRange([byte[]] $entry) }
+    return , $bytes.ToArray()
+}
+
+function New-PolText {
+    param([string] $Text)
+    return , [Text.Encoding]::Unicode.GetBytes($Text + [char] 0)
+}
+
+function New-PolDword {
+    param([uint32] $Value)
+    return , [BitConverter]::GetBytes($Value)
 }
 
 # Een kleine controle van JSON tegen een schema van de repository: type, enum, pattern, lengtes, aantallen,
@@ -311,7 +349,7 @@ function New-RuntimeGoodProviders {
     }
     $p.PolicyFiles = {
         param($Profile)
-        [pscustomobject]@{ MachineExpected = $machineExpected; MachineActual = $machineActual; NonAdminExpected = $nonAdminExpected; NonAdminActual = $nonAdminActual }
+        [pscustomobject]@{ MachineExpected = $machineExpected; MachineActual = $machineActual; MachineGpt = $true; NonAdminExpected = $nonAdminExpected; NonAdminActual = $nonAdminActual; NonAdminGpt = $true }
     }.GetNewClosure()
     $p.Shell = { [pscustomobject]@{ Expected = ('b' * 64); Actual = ('b' * 64) } }
     return $p

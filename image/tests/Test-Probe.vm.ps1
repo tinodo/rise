@@ -34,8 +34,8 @@ Invoke-ImageTest -Name 'Probe: alles in orde geeft ready true, een regel JSON, g
         $probe = $output[0] | ConvertFrom-Json
         Assert-True $probe.ready 'ready'
         Assert-Equal 0 @($probe.reasons).Count 'geen redenen'
-        Assert-Equal '2026.12.1' $probe.imageVersion 'imageVersion uit image.json'
-        Assert-Equal '26200.1000' $probe.windowsBuild 'windowsBuild uit image.json'
+        Assert-Equal '2026.12.1' $probe.imageVersion 'imageVersion uit build-info.json'
+        Assert-Equal '26200.1000' $probe.windowsBuild 'windowsBuild uit build-info.json'
         Assert-Equal 'exam-sample' $probe.profile 'profiel-id'
         Assert-Equal 17 @($probe.checks.PSObject.Properties).Count 'zeventien checks: de vijftien vaste, rebootDone en policyFilesMatch'
         Assert-Equal 0 $LASTEXITCODE 'afsluitcode 0'

@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
 . (Join-Path $PSScriptRoot 'Test-RuntimeContract.vm.ps1')
+Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
 
 $applyScript = Join-Path $script:RuntimePayload 'scripts\apply-profile.ps1'
 $machinePol = 'Machine\Registry.pol'
@@ -100,7 +101,8 @@ function Get-PolEntry {
 
 function Read-TestLayer {
     param([string] $Path, [string] $Scope)
-    return @(Read-RiseRegistryPol -Path $Path -Scope $Scope)
+    $settings = Read-RisePolSettings -Path $Path -Scope $Scope
+    return @($settings)
 }
 
 function Write-TestLayer {
@@ -118,6 +120,7 @@ Invoke-ImageTest -Name 'apply-profile: het plan schrijft op wat er zou gebeuren 
         Assert-True ($result.Text.Contains((Join-Path $environment.Gpo $machinePol))) 'het plan noemt het pad van Registry.pol van de computer'
         Assert-True ($result.Text.Contains((Join-Path $environment.GpoUsers $nonAdminPol))) 'het plan noemt het pad van Registry.pol voor niet-beheerders'
         Assert-True ($result.Text -match 'gpupdate /target:computer /force') 'het plan noemt de beleidsverversing'
+        Assert-True ($result.Text.Contains((Join-Path $environment.Gpo 'gpt.ini')) -and $result.Text.Contains((Join-Path $environment.GpoUsers 'S-1-5-32-545\gpt.ini'))) 'het plan noemt de gpt.ini van beide lagen'
         Assert-True ($result.Text -match 'startpagina https://exam\.example\.nl/start') 'het plan noemt de startpagina van het profiel'
         foreach ($name in 'rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1') { Assert-True ($result.Text.Contains($name)) "het plan noemt de verwachte firewallregel $name" }
         Assert-True ($result.Text -match 'plan: Maak regel rise-edge-sites-1') 'het plan toont de stappen van het firewallplan'
@@ -189,6 +192,15 @@ Invoke-ImageTest -Name 'apply-profile: met -Apply worden de beleidsbestanden, Ap
             Assert-True (-not (Test-Path -LiteralPath ($path + '.new'))) 'de tijdelijke .new is weg'
         }
 
+        # gpt.ini: zonder de extensielijst van het register past de engine het beleid niet toe.
+        $machineGptPath = Join-Path $environment.Gpo 'gpt.ini'
+        $userGptPath = Join-Path $environment.GpoUsers 'S-1-5-32-545\gpt.ini'
+        $machineGpt = [IO.File]::ReadAllText($machineGptPath)
+        $userGpt = [IO.File]::ReadAllText($userGptPath)
+        Assert-True ($machineGpt -match '\A\[General\]\r\ngPCMachineExtensionNames=\[\{35378EAC-683F-11D2-A89A-00C04FBBCFA2\}\{[0-9A-F-]{36}\}\]\r\nVersion=1\r\n\z') 'gpt.ini van de computer: de Registry-extensie en versie 1'
+        Assert-True ($userGpt -match '\A\[General\]\r\ngPCUserExtensionNames=\[\{35378EAC-683F-11D2-A89A-00C04FBBCFA2\}\{[0-9A-F-]{36}\}\]\r\nVersion=65536\r\n\z') 'gpt.ini van niet-beheerders: de Registry-extensie en versie 65536 (gebruikersversie 1)'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Gpo 'User'))) 'de laag voor gebruikers van het lokale beleid (map User) is niet aangemaakt'
+
         # Firewall: het plan is toegepast en de verwachte namen zijn alleen de regels die het plan maakt.
         Assert-Equal 1 $environment.Seen.Plans.Count 'het firewallplan is toegepast'
         $created = @($environment.Seen.Plans[0] | Where-Object { $_.Operation -ceq 'CreateRule' } | ForEach-Object { $_.Name })
@@ -215,6 +227,8 @@ Invoke-ImageTest -Name 'apply-profile: met -Apply worden de beleidsbestanden, Ap
         Assert-True ($second.Text -match 'applicatiecontrole: \w+ base-allow: none') 'de beleidsbestanden zijn al gelijk: geen kopie'
         Assert-Equal ([BitConverter]::ToString($firstMachine)) ([BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $environment.Gpo $machinePol)))) 'Registry.pol van de computer blijft gelijk'
         Assert-Equal ([BitConverter]::ToString($firstNonAdmin)) ([BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $environment.GpoUsers $nonAdminPol)))) 'Registry.pol voor niet-beheerders blijft gelijk'
+        Assert-Equal $machineGpt ([IO.File]::ReadAllText($machineGptPath)) 'gpt.ini van de computer blijft gelijk: het versienummer gaat alleen omhoog bij een wijziging'
+        Assert-Equal $userGpt ([IO.File]::ReadAllText($userGptPath)) 'gpt.ini van niet-beheerders blijft gelijk'
     }
     finally {
         Remove-ApplyEnvironment -Environment $environment
@@ -239,9 +253,38 @@ Invoke-ImageTest -Name 'apply-profile: bestaand beleid blijft staan, lijsten wor
             [pscustomobject]@{ scope = 'nonadmin'; key = 'Software\Policies\Overig'; name = 'BlijftOok'; type = 'String'; value = 'ja' },
             [pscustomobject]@{ scope = 'nonadmin'; key = 'Software\Policies\Microsoft\Windows NT\Terminal Services'; name = 'WorkDirectory'; type = 'String'; value = 'D:\oud' }
         )
+        # Wat AppLocker en Windows zelf in het lokale beleid zetten: een regel van het type REG_NONE, een wisregel en
+        # een Binary-waarde. RisePolicy kan ze niet terugschrijven; ze moeten byte voor byte blijven staan.
+        $foreign = @(
+            (New-PolEntryBytes 'Software\Policies\Microsoft\Windows\SrpV2' '' 0),
+            (New-PolEntryBytes $edgeKey '**del.OudeWaarde' 1 (New-PolText ' ')),
+            (New-PolEntryBytes 'SOFTWARE\Policies\Binair' 'Blob' 3 ([byte[]] @(1, 2)))
+        )
+        $machineFile = Join-Path $environment.Gpo $machinePol
+        $existingBytes = New-Object System.Collections.Generic.List[byte]
+        $existingBytes.AddRange([IO.File]::ReadAllBytes($machineFile))
+        foreach ($entry in $foreign) { $existingBytes.AddRange([byte[]] $entry) }
+        [IO.File]::WriteAllBytes($machineFile, $existingBytes.ToArray())
+        [IO.File]::SetAttributes($machineFile, ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::Archive))
+        # De gpt.ini die AppLocker zet (op de runner met een andere tweede extensie): blijft staan, alleen de versie gaat omhoog.
+        $registryExtension = '{35378EAC-683F-11D2-A89A-00C04FBBCFA2}'
+        $otherTool = '{00000000-0000-0000-0000-000000000062}'
+        [IO.File]::WriteAllText((Join-Path $environment.Gpo 'gpt.ini'), ("[General]`r`ngPCMachineExtensionNames=[" + $registryExtension + $otherTool + "]`r`nVersion=2`r`n"), [Text.Encoding]::ASCII)
         $result = Invoke-Apply -Environment $environment -Apply
         Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
-        $machine = Read-TestLayer -Path (Join-Path $environment.Gpo $machinePol) -Scope machine
+        $machine = Read-TestLayer -Path $machineFile -Scope machine
+        $rawEntries = @((Read-RisePolEntries -Bytes ([IO.File]::ReadAllBytes($machineFile))) | ForEach-Object { [BitConverter]::ToString($_.Raw) })
+        foreach ($entry in $foreign) { Assert-True ($rawEntries -contains [BitConverter]::ToString([byte[]] $entry)) 'een regel van AppLocker of Windows blijft byte voor byte staan' }
+        $entryList = Read-RisePolEntries -Bytes ([IO.File]::ReadAllBytes($machineFile))
+        $lastForeign = -1
+        $firstRise = -1
+        for ($index = 0; $index -lt $entryList.Count; $index++) {
+            if ($rawEntries[$index] -in @($foreign | ForEach-Object { [BitConverter]::ToString([byte[]] $_) })) { $lastForeign = $index }
+            if ($entryList[$index].Key -ieq "$edgeKey\URLAllowlist" -and $firstRise -lt 0) { $firstRise = $index }
+        }
+        Assert-True ($firstRise -gt $lastForeign -and $lastForeign -ge 0) 'de regels van RISE staan achter wat er al stond: bij een conflict wint het laatste blok'
+        Assert-True ([IO.File]::GetAttributes($machineFile).HasFlag([IO.FileAttributes]::Hidden)) 'de kenmerken van het bestand komen terug'
+        Assert-Equal ("[General]`r`ngPCMachineExtensionNames=[" + $registryExtension + $otherTool + "]`r`nVersion=3`r`n") ([IO.File]::ReadAllText((Join-Path $environment.Gpo 'gpt.ini'))) 'gpt.ini blijft zoals ze was; alleen de versie gaat omhoog'
         Assert-Equal ([int64] 1) (Get-PolEntry $machine 'SOFTWARE\Policies\Overig' 'Blijft').value 'een andere instelling blijft'
         Assert-Equal 'een,twee' ((Get-PolEntry $machine 'SOFTWARE\Policies\Overig' 'Lijst').value -join ',') 'een MultiString blijft heel'
         Assert-Equal 'https://.exam.example.nl' (Get-PolEntry $machine "$edgeKey\URLAllowlist" '1').value 'de nieuwe website staat erin'
@@ -258,28 +301,45 @@ Invoke-ImageTest -Name 'apply-profile: bestaand beleid blijft staan, lijsten wor
     }
 }
 
-Invoke-ImageTest -Name 'apply-profile: een bestaande laag die niet terug te schrijven is, geeft een fout voordat de firewall verandert' -Action {
+Invoke-ImageTest -Name 'apply-profile: een bestaand bestand dat geen geldig Registry.pol is, geeft een fout voordat de firewall verandert en blijft ongemoeid' -Action {
     $environment = New-ApplyEnvironment
     try {
         $path = Join-Path $environment.Gpo $machinePol
         New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
-        # Een Registry.pol met een Binary-waarde (type 3): RisePolicy kan die niet terugschrijven.
-        $bytes = @([byte[]] @(0x50, 0x52, 0x65, 0x67, 1, 0, 0, 0)) + [Text.Encoding]::Unicode.GetBytes('[') + [Text.Encoding]::Unicode.GetBytes("SOFTWARE\Policies\Binair`0") + [Text.Encoding]::Unicode.GetBytes(';') + [Text.Encoding]::Unicode.GetBytes("Waarde`0") + [Text.Encoding]::Unicode.GetBytes(';') + [BitConverter]::GetBytes([int] 3) + [Text.Encoding]::Unicode.GetBytes(';') + [BitConverter]::GetBytes([int] 2) + [Text.Encoding]::Unicode.GetBytes(';') + [byte[]] @(1, 2) + [Text.Encoding]::Unicode.GetBytes(']')
-        [IO.File]::WriteAllBytes($path, [byte[]] $bytes)
+        $broken = [Text.Encoding]::ASCII.GetBytes('dit is geen Registry.pol')
+        [IO.File]::WriteAllBytes($path, $broken)
         $result = Invoke-Apply -Environment $environment -Apply
         Assert-Equal 1 $result.Exit 'afsluitcode 1'
-        Assert-True ($result.Text -match 'stap policy mislukt: pol-unsupported-type') 'de melding noemt de stap en de code'
+        Assert-True ($result.Text -match 'stap policy mislukt: pol-invalid') 'de melding noemt de stap en de code'
         Assert-Equal 0 $environment.Seen.Plans.Count 'de firewall is niet aangepast'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applied-profile.json'))) 'niet als toegepast vastgelegd'
-        Assert-Equal ([BitConverter]::ToString([byte[]] $bytes)) ([BitConverter]::ToString([IO.File]::ReadAllBytes($path))) 'het bestaande bestand is ongemoeid'
+        Assert-Equal ([BitConverter]::ToString($broken)) ([BitConverter]::ToString([IO.File]::ReadAllBytes($path))) 'het bestaande bestand is ongemoeid'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Gpo 'gpt.ini'))) 'en er is geen gpt.ini geschreven'
 
-        # Een regel om te wissen (naam met **) kan ook niet terug.
-        $text = [Text.Encoding]::Unicode
-        $deleteBytes = @([byte[]] @(0x50, 0x52, 0x65, 0x67, 1, 0, 0, 0)) + $text.GetBytes('[') + $text.GetBytes("SOFTWARE\Policies\Overig`0") + $text.GetBytes(';') + $text.GetBytes("**del.Waarde`0") + $text.GetBytes(';') + [BitConverter]::GetBytes([int] 1) + $text.GetBytes(';') + [BitConverter]::GetBytes([int] 2) + $text.GetBytes(';') + $text.GetBytes(' ') + $text.GetBytes(']')
-        [IO.File]::WriteAllBytes($path, [byte[]] $deleteBytes)
+        # Ook een afgekapte regel telt als ongeldig.
+        $truncated = (New-PolBytes @((New-PolEntryBytes 'SOFTWARE\Policies\Overig' 'Waarde' 4 (New-PolDword 1))))[0..30]
+        [IO.File]::WriteAllBytes($path, [byte[]] $truncated)
         $result = Invoke-Apply -Environment $environment -Apply
-        Assert-Equal 1 $result.Exit 'afsluitcode 1 bij een wisregel'
-        Assert-True ($result.Text -match 'pol-unsupported-entry') 'de melding noemt de wisregel'
+        Assert-Equal 1 $result.Exit 'afsluitcode 1 bij een afgekapt bestand'
+        Assert-True ($result.Text -match 'pol-invalid') 'de melding noemt de code'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: alles wat het profiel in het beleid zet, staat onder een Policies-sleutel (anders blijft het staan als het beleid verdwijnt)' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        $machine = Read-TestLayer -Path (Join-Path $environment.Gpo $machinePol) -Scope machine
+        $edge = @($machine | Where-Object { $_.key -like 'SOFTWARE\Policies\Microsoft\Edge*' })
+        Assert-True ($edge.Count -ge 4) 'de Edge-instellingen van het profiel staan in de laag'
+        $managed = Get-RiseEdgeManagedSettings
+        Assert-True (@($managed).Count -ge 4) 'alle instellingen die een profiel kan zetten'
+        $outside = @($managed | Where-Object { ([string] $_.key) -notmatch '\ASOFTWARE\\Policies\\' })
+        Assert-Equal 0 $outside.Count ('een instelling van het profiel buiten een Policies-sleutel verdwijnt niet als het beleid verdwijnt: ' + (($outside | ForEach-Object { $_.key + '\' + $_.name }) -join ', '))
     }
     finally {
         Remove-ApplyEnvironment -Environment $environment

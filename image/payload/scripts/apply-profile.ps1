@@ -6,11 +6,13 @@
 #      na een herstart
 #   3. AppLocker: de regels maken met alleen de applicaties van het profiel (met de kindprocessen van hun
 #      pakketten) en de RISE-shell op hash, en de vingerafdruk van het beleid vastleggen (state\applocker.sha256)
-#   4. het lokale groepsbeleid: twee lagen, elk samengevoegd uit wat er al staat, de vaste instellingen van de
-#      build (policy\gpo\<laag>\Registry.pol) en, voor de computer, de Edge-instellingen van het profiel
+#   4. het lokale groepsbeleid: twee lagen. De vaste instellingen van de build (policy\gpo\<laag>\Registry.pol) en, voor
+#      de computer, de Edge-instellingen van het profiel komen achter wat er al staat (bijvoorbeeld de regels die
+#      AppLocker zelf zet); bestaande regels blijven byte voor byte staan, behalve die RISE zelf zet
 #         computer          %SystemRoot%\System32\GroupPolicy\Machine\Registry.pol
 #         niet-beheerders   %SystemRoot%\System32\GroupPolicyUsers\S-1-5-32-545\User\Registry.pol
-#      daarna een beleidsverversing voor de computer (gpupdate /target:computer /force)
+#      Elke laag krijgt een gpt.ini met de extensielijst van het register; zonder die lijst past de engine niets toe.
+#      Daarna een beleidsverversing voor de computer (gpupdate /target:computer /force)
 #   5. de firewall: standaard dicht, alleen de regels van het systeem, van de pakketten en van de websites van het
 #      profiel; de namen van de verwachte regels komen in state\firewall-expected.json
 #   6. vastleggen dat dit profiel is toegepast (state\applied-profile.json)
@@ -180,17 +182,21 @@ function Invoke-ApplyProfile {
         $purge = Get-RiseEdgeManagedSettings
         foreach ($scope in 'machine', 'nonadmin') {
             $polPath = Get-RiseLayerPolPath -Scope $scope -GroupPolicyRoot $GroupPolicyRoot -GroupPolicyUsersRoot $GroupPolicyUsersRoot
+            $gptPath = Get-RiseGptPath -Scope $scope -GroupPolicyRoot $GroupPolicyRoot -GroupPolicyUsersRoot $GroupPolicyUsersRoot
             $expected = Get-RiseExpectedPolicySettings -Scope $scope -Profile $profile
-            $existing = Read-RisePolicyLayer -Path $polPath -Scope $scope
             $existingCount = 0
-            if ($null -ne $existing) { $existingCount = @($existing).Count }
+            if (Test-Path -LiteralPath $polPath -PathType Leaf) {
+                $existingCount = (Read-RisePolEntries -Bytes ([System.IO.File]::ReadAllBytes($polPath))).Count
+            }
             $purgeList = @()
             if ($scope -eq 'machine') { $purgeList = $purge }
-            $merged = Merge-RiseRegistrySettings -Existing $existing -New $expected -Purge $purgeList -Scope $scope
-            Add-Line ('- beleid ' + $scope + ': ' + @($expected).Count + ' instellingen van de build en het profiel samengevoegd met ' + $existingCount + ' bestaande; ' + $merged.Count + ' in ' + $polPath)
+            Add-Line ('- beleid ' + $scope + ': ' + @($expected).Count + ' instellingen van de build en het profiel komen achter de ' + $existingCount + ' bestaande regels in ' + $polPath + '; wat er al staat blijft staan, behalve wat RISE zelf zet')
+            Add-Line ('  gpt.ini ' + $scope + ': ' + $gptPath + ' krijgt de extensielijst van het register en een hoger versienummer')
             if ($Apply) {
-                [void] (Write-RisePolicyLayer -Path $polPath -Settings $merged -Scope $scope)
-                Write-RiseLog -Message ('Registry.pol van de laag ' + $scope + ' geschreven')
+                $written = Write-RisePolicyLayer -Path $polPath -Settings $expected -Purge $purgeList -Scope $scope
+                $gpt = Write-RiseGptIni -Path $gptPath -Scope $scope -Changed ([bool] $written.Changed)
+                Write-RiseLog -Message ('Registry.pol van de laag ' + $scope + ': ' + $written.Kept + ' bestaande regels behouden, ' + $written.Dropped + ' vervangen, ' + $written.Added + ' van RISE; veranderd ' + $written.Changed)
+                Write-RiseLog -Message ('gpt.ini van de laag ' + $scope + ': versie ' + $gpt.Version + '; geschreven ' + $gpt.Written)
             }
         }
         if ($Apply) {

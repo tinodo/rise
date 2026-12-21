@@ -55,14 +55,16 @@ Invoke-ImageTest -Name 'Schema ceiling: geldige en ongeldige plafonds' -Action {
     Assert-Invalid (Edit-Doc $good { param($d) $d.packs[0] | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'ceiling.schema.json' 'een onbekende eigenschap in een pakket'
 }
 
-Invoke-ImageTest -Name 'Schema image-info: geldige en ongeldige imagegegevens' -Action {
-    $good = '{"schemaVersion":1,"imageVersion":"2026.12.1","windowsBuild":"26200.1000","builtTime":"' + $time + '"}'
+Invoke-ImageTest -Name 'Schema image-info: geldige en ongeldige imagegegevens (build-info.json van de bouwketen)' -Action {
+    $good = '{"schemaVersion":1,"imageVersion":"2026.12.1","windowsBuild":"26200.1000","commit":"' + ('0' * 40) + '","builtUtc":"' + $time + '"}'
     Assert-Valid $good 'image-info.schema.json' 'de imagegegevens'
-    foreach ($name in 'imageVersion', 'windowsBuild', 'builtTime') {
+    Assert-Valid (Edit-Doc $good { param($d) $d.imageVersion = '' }) 'image-info.schema.json' 'een lege imageversie (de build kreeg er geen)'
+    foreach ($name in 'imageVersion', 'windowsBuild', 'commit', 'builtUtc') {
         Assert-Invalid (Edit-Doc $good { param($d) $d.PSObject.Properties.Remove($name) }.GetNewClosure()) 'image-info.schema.json' "zonder $name"
     }
-    Assert-Invalid (Edit-Doc $good { param($d) $d.builtTime = '2026-12-21 12:00' }) 'image-info.schema.json' 'een tijd zonder T en Z'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.builtUtc = '2026-12-21 12:00' }) 'image-info.schema.json' 'een tijd zonder T en Z'
     Assert-Invalid (Edit-Doc $good { param($d) $d.imageVersion = 'versie met spatie' }) 'image-info.schema.json' 'een versie met spaties'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.commit = 'main' }) 'image-info.schema.json' 'een commit die geen SHA is'
     Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'image-info.schema.json' 'een onbekende eigenschap'
 }
 
@@ -172,10 +174,10 @@ Invoke-ImageTest -Name 'RiseVm in PowerShell 7: wat de VM-code oplevert, volgt d
             Save-RiseFirstBootState -State $state
             Assert-Valid ([IO.File]::ReadAllText((Get-RisePath -Name FirstBootFile))) 'first-boot-state.schema.json' 'de geslaagde staat met pendingReboot'
 
-            [IO.File]::WriteAllText((Get-RisePath -Name ImageFile), '{"schemaVersion":1,"imageVersion":"2026.12.1","windowsBuild":"26200.1000","builtTime":"' + $time + '"}')
+            [IO.File]::WriteAllText((Get-RisePath -Name ImageFile), ('{"schemaVersion":1,"imageVersion":"2026.12.1","windowsBuild":"26200.1000","commit":"' + ('0' * 40) + '","builtUtc":"' + $time + '"}'))
             $read = Get-RiseImageInfo
-            Assert-Equal '2026.12.1' $read.ImageVersion 'imageVersion uit image.json'
-            Assert-Equal '26200.1000' $read.WindowsBuild 'windowsBuild uit image.json'
+            Assert-Equal '2026.12.1' $read.ImageVersion 'imageVersion uit build-info.json'
+            Assert-Equal '26200.1000' $read.WindowsBuild 'windowsBuild uit build-info.json'
         }
         finally {
             Set-RiseRoot -Path 'C:\RISE'

@@ -144,12 +144,18 @@ Invoke-ImageTest -Name 'Gereed: elke check wordt onwaar als de stand niet klopt 
     $machineExpected = @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'N'; type = 'DWord'; value = 1 })
     $nonAdminExpected = @([pscustomobject]@{ scope = 'nonadmin'; key = 'K'; name = 'N'; type = 'String'; value = 'x' })
     $files = {
-        param($MachineActual, $NonAdminActual)
-        return [pscustomobject]@{ MachineExpected = $machineExpected; MachineActual = $MachineActual; NonAdminExpected = $nonAdminExpected; NonAdminActual = $NonAdminActual }
+        param($MachineActual, $NonAdminActual, $MachineGpt = $true, $NonAdminGpt = $true)
+        return [pscustomobject]@{ MachineExpected = $machineExpected; MachineActual = $MachineActual; MachineGpt = $MachineGpt; NonAdminExpected = $nonAdminExpected; NonAdminActual = $NonAdminActual; NonAdminGpt = $NonAdminGpt }
     }
     $p = New-GoodProviders
     $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{ 'k' = @{ 'n' = 'x' } } }.GetNewClosure()
     Assert-True (Get-RiseReadiness -Providers $p).Ready 'beide lagen komen overeen'
+    $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{ 'k' = @{ 'n' = 'x' } } $false $true }.GetNewClosure()
+    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'de gpt.ini van de computer klopt niet (zonder die lijst past de engine het beleid niet toe)'
+    $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{ 'k' = @{ 'n' = 'x' } } $true $false }.GetNewClosure()
+    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'de gpt.ini van de laag voor niet-beheerders klopt niet'
+    $p.PolicyFiles = { param($Profile) [pscustomobject]@{ MachineExpected = $machineExpected; MachineActual = @{ 'k' = @{ 'n' = 1 } }; NonAdminExpected = $nonAdminExpected; NonAdminActual = @{ 'k' = @{ 'n' = 'x' } } } }.GetNewClosure()
+    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'zonder gegevens over de gpt.ini is het niet gelukt'
     $p.PolicyFiles = { param($Profile) & $files $null @{ 'k' = @{ 'n' = 'x' } } }.GetNewClosure()
     Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'het bestand van de computer ontbreekt'
     $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{ 'k' = @{ 'n' = 'y' } } }.GetNewClosure()
@@ -450,6 +456,8 @@ Invoke-ImageTest -Name 'Manifest: de hash van de shell uit verschillende vormen 
         Assert-Equal $hash (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path) 'object met pad en hash'
         [IO.File]::WriteAllText($path, ('{"files":[{"name":"RiseShell.exe","hash":"' + $hash + '"}]}'))
         Assert-Equal $hash (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path) 'name en hash'
+        [IO.File]::WriteAllText($path, ('{"schemaVersion":1,"commit":"x","files":[{"source":"a/b.ps1","target":"C:\\RISE\\bin\\b.ps1","sha256":"' + ('0' * 64) + '","class":"runtime"},{"source":"c","target":"C:\\Program Files\\RISE\\Shell\\RiseShell.exe","sha256":"' + $hash + '","class":"runtime"}]}'))
+        Assert-Equal $hash (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path) 'target en sha256, zoals het manifest van de bouwketen'
         [IO.File]::WriteAllText($path, ('{"files":[{"path":"a\\RiseShell.exe","sha256":"' + $hash + '"},{"path":"b\\RiseShell.exe","sha256":"' + ('c' * 64) + '"}]}'))
         Assert-True ($null -eq (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path)) 'tegenstrijdige hashes geven $null'
         [IO.File]::WriteAllText($path, '{"files":[{"path":"RiseShell.exe","sha256":"geen-hash"}]}')
