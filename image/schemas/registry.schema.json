@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Registerinstellingen van beleid (bron voor een Registry.pol)",
+  "description": "scope machine wordt Registry.pol van de computer. scope nonadmin wordt Registry.pol van de laag niet-beheerders (S-1-5-32-545), voor beleid dat alleen voor studenten geldt.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "settings"],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "settings": {
+      "type": "array",
+      "maxItems": 2000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope", "key", "name", "type", "value"],
+        "properties": {
+          "scope": { "enum": ["machine", "nonadmin"] },
+          "key": {
+            "description": "Pad onder HKLM (machine) of HKCU (nonadmin), met een enkele backslash.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "name": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "type": { "enum": ["String", "ExpandString", "MultiString", "DWord", "QWord"] },
+          "value": {
+            "description": "Een string, een getal of (MultiString) een lijst met strings.",
+            "type": ["string", "integer", "array"],
+            "items": { "type": "string" }
+          },
+          "note": {
+            "description": "Waarom deze instelling er staat en waar de waarde vandaan komt.",
+            "type": "string",
+            "maxLength": 300
+          }
+        }
+      }
+    }
+  }
+}

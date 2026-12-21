@@ -1,0 +1,154 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RISE applicatiepakket (pack.json)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "name",
+    "displayName",
+    "publisher",
+    "version",
+    "installDir",
+    "startFiles",
+    "canExecuteCode",
+    "updatesDisabled"
+  ],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$"
+    },
+    "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+    "publisher": {
+      "description": "Naam van de ondertekenaar van de bestanden.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+(\\.[0-9]+){0,3}([-+][0-9A-Za-z.-]+)?$"
+    },
+    "installDir": {
+      "description": "Alleen onder Program Files; een map waar een student kan schrijven is niet toegestaan.",
+      "type": "string",
+      "pattern": "^C:\\\\Program Files( \\(x86\\))?\\\\[^\\\\*?<>|\"]+(\\\\[^\\\\*?<>|\"]+)*$"
+    },
+    "files": {
+      "description": "Installatiebestanden en downloads. Elk bestand heeft een controlesom.",
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "sha256"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "url": { "type": "string", "pattern": "^https://[^\\s]+$" }
+        }
+      }
+    },
+    "startFiles": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "path", "displayName"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,38}[a-z0-9]$" },
+          "path": {
+            "description": "Pad relatief aan installDir.",
+            "type": "string",
+            "pattern": "^[^\\\\/:*?<>|\"][^:*?<>|\"]*$"
+          },
+          "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+          "arguments": {
+            "description": "Vaste argumenten. Een profiel kan er geen toevoegen.",
+            "type": "array",
+            "maxItems": 20,
+            "items": { "type": "string", "maxLength": 200 }
+          }
+        }
+      }
+    },
+    "children": {
+      "description": "Programma's die de applicatie zelf start. Een kindproces is niet aan zijn ouder gebonden; noem alleen programma's die op zichzelf veilig zijn.",
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "reason"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1, "maxLength": 260 },
+          "reason": { "type": "string", "minLength": 1, "maxLength": 200 }
+        }
+      }
+    },
+    "endpoints": {
+      "description": "Eindpunten die de applicatie mag bereiken. Geen jokertekens en geen heel netwerk.",
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["host", "ports", "protocol", "purpose"],
+        "properties": {
+          "host": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$"
+          },
+          "ports": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          },
+          "protocol": { "enum": ["tcp", "udp"] },
+          "purpose": { "type": "string", "minLength": 1, "maxLength": 200 }
+        }
+      }
+    },
+    "license": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["none", "server", "user", "device", "volume"] },
+        "note": { "type": "string", "maxLength": 200 }
+      }
+    },
+    "canExecuteCode": {
+      "description": "Ja voor MATLAB, Python, R en ontwikkelomgevingen. Dan gelden strengere regels.",
+      "type": "boolean"
+    },
+    "updatesDisabled": {
+      "description": "Moet true zijn. Een updater die aanstaat wordt geweigerd.",
+      "enum": [true]
+    },
+    "comObjects": {
+      "description": "COM-objecten die de applicatie nodig heeft, alleen uit de korte vaste lijst van de toets.",
+      "type": "array",
+      "maxItems": 10,
+      "items": { "type": "string", "pattern": "^\\{[0-9A-Fa-f-]{36}\\}$" }
+    },
+    "declares": {
+      "description": "Wijzigingen buiten installDir die de installatie mag doen. Alles wat hier niet staat, telt als ongenoemde wijziging en laat de build mislukken.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "services": { "type": "array", "maxItems": 20, "items": { "type": "string" } },
+        "scheduledTasks": { "type": "array", "maxItems": 20, "items": { "type": "string" } },
+        "startupKeys": { "type": "array", "maxItems": 20, "items": { "type": "string" } },
+        "localUsers": { "type": "array", "maxItems": 5, "items": { "type": "string" } },
+        "firewallRules": { "type": "array", "maxItems": 20, "items": { "type": "string" } },
+        "drivers": { "type": "array", "maxItems": 5, "items": { "type": "string" } }
+      }
+    }
+  }
+}

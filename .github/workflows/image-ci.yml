@@ -1,0 +1,49 @@
+# Deze workflow raakt Azure nooit.
+name: Image CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'image/**'
+      - '.github/workflows/image-ci.yml'
+  pull_request:
+    paths:
+      - 'image/**'
+      - '.github/workflows/image-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image-tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Noteer welke onderdelen de runner heeft
+        shell: pwsh
+        run: |
+          $configCi = @(powershell -NoProfile -Command "Get-Module -ListAvailable ConfigCI | Select-Object -First 1 -ExpandProperty Version").Count -gt 0
+          $csc = Test-Path (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe')
+          $bicep = [bool] (Get-Command bicep -ErrorAction SilentlyContinue)
+          $lines = @(
+            '### Onderdelen van de runner',
+            "- PowerShell 7: $($PSVersionTable.PSVersion)",
+            "- ConfigCI (Windows PowerShell): $configCi",
+            "- csc.exe (.NET Framework 4): $csc",
+            "- Bicep: $bicep"
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Test de code van het image
+        run: pwsh -File image\tests\Run-AllTests.ps1

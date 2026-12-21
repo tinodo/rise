@@ -1,0 +1,39 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RISE-profiel van een examen (userData van de VM)",
+  "description": "Klein en niet geheim. Een profiel kan alleen versmallen: alles moet in het plafond van het image staan (policy/ceiling.json).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "profileId", "packs", "apps", "sites"],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "profileId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"
+    },
+    "packs": {
+      "description": "Namen van de pakketten waarvan de aanvulling op de applicatiecontrole actief wordt.",
+      "type": "array",
+      "maxItems": 20,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$" }
+    },
+    "apps": {
+      "description": "Id's van de startbestanden die de RISE-shell toont. Geen argumenten.",
+      "type": "array",
+      "maxItems": 40,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,38}[a-z0-9]$" }
+    },
+    "sites": {
+      "description": "Hostnamen (zonder schema en zonder jokerteken) die Edge toestaat. De generator maakt er https-regels met een exacte host van.",
+      "type": "array",
+      "maxItems": 20,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$"
+      }
+    }
+  }
+}
