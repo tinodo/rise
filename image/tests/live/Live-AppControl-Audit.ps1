@@ -32,6 +32,257 @@ function Invoke-CiToolLive {
     return $output
 }
 
+function Invoke-WindowsPowerShellLive {
+    # Voor wat in Windows PowerShell 5.1 hoort (certificaten): een kindproces, zodat er geen vertaalde objecten zijn.
+    param([Parameter(Mandatory)] [string] $Script)
+    $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Script))
+    $previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded 2>&1 | ForEach-Object { $_.ToString() })
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($exitCode -ne 0) { throw ('Windows PowerShell gaf exitcode ' + $exitCode + ': ' + (($output | Select-Object -First 5) -join ' | ')) }
+    return $output
+}
+
+function Get-ThirdPartySignedNode {
+    # Een programma van een derde met een ingebouwde handtekening dat veilig te starten is: node.exe met --version.
+    $paths = New-Object System.Collections.Generic.List[string]
+    $command = Get-Command node.exe -ErrorAction SilentlyContinue
+    if ($null -ne $command) { $paths.Add($command.Source) }
+    foreach ($root in 'C:\hostedtoolcache\windows\node', 'C:\actions-runner\cached\externals', 'C:\Program Files\nodejs') {
+        if (Test-Path -LiteralPath $root) {
+            foreach ($file in @(Get-ChildItem -LiteralPath $root -Recurse -Filter node.exe -ErrorAction SilentlyContinue | Select-Object -First 3)) { $paths.Add($file.FullName) }
+        }
+    }
+    foreach ($path in ($paths | Select-Object -Unique)) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $path
+        if ($null -ne $signature.SignerCertificate -and $signature.SignerCertificate.Subject -notmatch 'Microsoft') {
+            return [pscustomobject]@{ Path = $path; Subject = $signature.SignerCertificate.Subject; Status = [string] $signature.Status }
+        }
+    }
+    return $null
+}
+
+function ConvertTo-SanitizedPath {
+    param([AllowEmptyString()] [string] $Path)
+    $result = $Path -replace '(?i)(\\Users\\)[^\\]+', '$1student'
+    $result = $result -replace '(?i)rise-image-test-[0-9a-f]{32}', 'rise-audit-test'
+    foreach ($pair in @(@($env:COMPUTERNAME, 'vm-test'), @($env:USERNAME, 'student'))) {
+        if (-not [string]::IsNullOrEmpty($pair[0])) { $result = $result -replace ('(?i)' + [regex]::Escape($pair[0])), $pair[1] }
+    }
+    return $result
+}
+
+function ConvertTo-FixtureEventText {
+    # Maakt van een echte gebeurtenis een tekst zonder gegevens van de machine: computernaam, gebruiker, SID,
+    # proces- en recordnummers, tijden, GUID's van het beleid en van de activiteit en de gebruikersmap.
+    param(
+        [Parameter(Mandatory)] [string] $EventXml,
+        [Parameter(Mandatory)] [hashtable] $Map,
+        [Parameter(Mandatory)] [int] $Index
+    )
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.LoadXml($EventXml)
+    $manager = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $manager.AddNamespace('e', 'http://schemas.microsoft.com/win/2004/08/events/event')
+    $system = $doc.SelectSingleNode('/e:Event/e:System', $manager)
+    $node = $system.SelectSingleNode('e:Computer', $manager)
+    if ($null -ne $node) { $node.InnerText = 'vm-test' }
+    $node = $system.SelectSingleNode('e:Security', $manager)
+    if ($null -ne $node) { $node.SetAttribute('UserID', 'S-1-5-18') }
+    $node = $system.SelectSingleNode('e:Execution', $manager)
+    if ($null -ne $node) { $node.SetAttribute('ProcessID', '4'); $node.SetAttribute('ThreadID', '8') }
+    $node = $system.SelectSingleNode('e:EventRecordID', $manager)
+    if ($null -ne $node) { $node.InnerText = [string] (1000 + $Index) }
+    $node = $system.SelectSingleNode('e:TimeCreated', $manager)
+    if ($null -ne $node) { $node.SetAttribute('SystemTime', ('2026-01-01T00:00:{0:D2}.0000000Z' -f $Index)) }
+    $node = $system.SelectSingleNode('e:Correlation', $manager)
+    if ($null -ne $node) {
+        $activity = $node.GetAttribute('ActivityID').Trim('{', '}').ToLowerInvariant()
+        if ($activity -ne '') {
+            if (-not $Map.Activities.ContainsKey($activity)) { $Map.Activities[$activity] = $Map.Activities.Count + 1 }
+            $node.SetAttribute('ActivityID', ('{{00000000-0000-0000-0000-{0:D12}}}' -f [int] $Map.Activities[$activity]))
+        }
+    }
+    foreach ($data in $doc.SelectNodes('/e:Event/e:EventData/e:Data', $manager)) {
+        $name = $data.GetAttribute('Name')
+        $value = $data.InnerText
+        if ($name -in 'File Name', 'Process Name') { $data.InnerText = ConvertTo-SanitizedPath -Path $value }
+        elseif ($name -eq 'PolicyGUID') {
+            $key = $value.Trim('{', '}').ToLowerInvariant()
+            if (-not $Map.Policies.ContainsKey($key)) { $Map.Policies[$key] = $Map.Policies.Count + 1 }
+            $data.InnerText = ('{{00000000-0000-0000-0000-{0:D12}}}' -f (900 + [int] $Map.Policies[$key]))
+        }
+        elseif ($name -eq 'USN') { $data.InnerText = '0' }
+    }
+    $settings = New-Object System.Xml.XmlWriterSettings
+    $settings.OmitXmlDeclaration = $true
+    $settings.Indent = $true
+    $settings.IndentChars = '  '
+    $writer = New-Object System.IO.StringWriter
+    $xmlWriter = [System.Xml.XmlWriter]::Create($writer, $settings)
+    $doc.Save($xmlWriter)
+    $xmlWriter.Close()
+    $text = $writer.ToString().Replace("`r`n", "`n")
+    foreach ($secret in @($env:COMPUTERNAME, $env:USERNAME)) {
+        if (-not [string]::IsNullOrEmpty($secret) -and $text -match ('(?i)' + [regex]::Escape($secret))) {
+            $text = $text -replace ('(?i)' + [regex]::Escape($secret)), 'x'
+        }
+    }
+    if ($text -match 'S-1-5-21-') { throw 'In de gebeurtenis staat nog een SID van een gebruiker.' }
+    return $text
+}
+
+function Get-DataNames {
+    param([Parameter(Mandatory)] [string] $EventXml)
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.LoadXml($EventXml)
+    return @($doc.GetElementsByTagName('Data') | ForEach-Object { $_.GetAttribute('Name') })
+}
+
+function Invoke-AuditEventMeasurement {
+    # Start een ongetekend en een door een derde ondertekend programma, leest de gebeurtenissen 3076 en 3089 en
+    # laat Get-AppControlAuditSigners.ps1 ze lezen. Alles blijft in auditmodus: er wordt niets geweigerd.
+    param(
+        [Parameter(Mandatory)] [string] $Work,
+        [Parameter(Mandatory)] [datetime] $Since,
+        [Parameter(Mandatory)] [string] $ImageRoot
+    )
+    $programs = Join-Path $Work 'rise-audit-programs'
+    New-Item -ItemType Directory -Path $programs | Out-Null
+    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    Assert-True (Test-Path -LiteralPath $csc) 'csc.exe staat op de runner'
+    $thumbprint = $null
+    $started = New-Object System.Collections.Generic.List[string]
+    try {
+        foreach ($name in 'unsigned', 'selfsigned') {
+            $source = Join-Path $programs ($name + '.cs')
+            Set-Content -LiteralPath $source -Encoding Ascii -Value ('public static class Program { public static int Main() { System.Console.WriteLine("rise-audit-' + $name + '"); return 0; } }')
+            $null = & $csc /nologo /target:exe ('/out:' + (Join-Path $programs ($name + '.exe'))) $source
+            Assert-True (Test-Path -LiteralPath (Join-Path $programs ($name + '.exe'))) "$name.exe is gecompileerd"
+        }
+        $signScript = @'
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=RISE Audit Test' -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
+$null = Set-AuthenticodeSignature -FilePath '@FILE@' -Certificate $cert
+$cert.Thumbprint
+'@
+        $thumbprint = (Invoke-WindowsPowerShellLive -Script $signScript.Replace('@FILE@', (Join-Path $programs 'selfsigned.exe')) | Select-Object -Last 1)
+        $thirdParty = Get-ThirdPartySignedNode
+        if ($null -ne $thirdParty) {
+            Copy-Item -LiteralPath $thirdParty.Path -Destination (Join-Path $programs 'thirdparty.exe')
+            "Programma van een derde: ondertekenaar $($thirdParty.Subject), status $($thirdParty.Status)" | Out-Host
+        }
+        else {
+            'Programma van een derde: geen gevonden op de runner' | Out-Host
+        }
+
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            foreach ($name in 'unsigned', 'selfsigned') {
+                $null = & (Join-Path $programs ($name + '.exe')) 2>&1
+                $started.Add($name + '.exe')
+            }
+            if ($null -ne $thirdParty) {
+                $null = & (Join-Path $programs 'thirdparty.exe') --version 2>&1
+                $started.Add('thirdparty.exe')
+            }
+        }
+        finally {
+            $ErrorActionPreference = $previous
+        }
+
+        # De gebeurtenissen komen met enige vertraging in het logboek.
+        $filter = @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3076, 3077, 3089; StartTime = $Since }
+        $deadline = (Get-Date).AddSeconds(40)
+        do {
+            Start-Sleep -Seconds 3
+            $events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue)
+            $texts = @($events | ForEach-Object { $_.ToXml() })
+            $missing = @($started | Where-Object { $name = $_; -not ($texts | Where-Object { $_ -match ('rise-audit-programs\\' + [regex]::Escape($name)) }) })
+        } while ($missing.Count -gt 0 -and (Get-Date) -lt $deadline)
+        "Gebeurtenissen gelezen: $($events.Count); programma's zonder gebeurtenis: $($missing -join ', ')" | Out-Host
+
+        # Veldnamen en versies zoals ze in de echte gebeurtenissen staan.
+        foreach ($id in 3076, 3077, 3089) {
+            $ofId = @($events | Where-Object { $_.Id -eq $id })
+            if ($ofId.Count -eq 0) { "Gemeten veldnamen $id : geen gebeurtenis gelezen" | Out-Host; continue }
+            $versions = @($ofId | ForEach-Object { [string] $_.Version } | Sort-Object -Unique)
+            ("Gemeten veldnamen $id (versie " + ($versions -join ',') + ', ' + $ofId.Count + ' gebeurtenissen): ' + ((Get-DataNames -EventXml $ofId[0].ToXml()) -join ' | ')) | Out-Host
+        }
+        $provider = Get-WinEvent -ListProvider 'Microsoft-Windows-CodeIntegrity'
+        foreach ($id in 3076, 3077, 3089) {
+            $latest = @($provider.Events | Where-Object { $_.Id -eq $id } | Sort-Object Version | Select-Object -Last 1)
+            if ($latest.Count -eq 1 -and $latest[0].Template) {
+                ("Providermetadata $id (versie $($latest[0].Version)): " + ((@([regex]::Matches($latest[0].Template, '<data name="([^"]+)"') | ForEach-Object { $_.Groups[1].Value })) -join ' | ')) | Out-Host
+            }
+        }
+
+        # Naar de tool: de ruwe gebeurtenissen blijven in de tijdelijke map en worden hier nooit afgedrukt.
+        $eventsDirectory = Join-Path $Work 'events'
+        New-Item -ItemType Directory -Path $eventsDirectory | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $eventsDirectory 'events.xml'), ($texts -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        $toolPath = Join-Path $ImageRoot 'tools\Get-AppControlAuditSigners.ps1'
+        $signersPath = Join-Path $ImageRoot 'policy\appcontrol\platform-signers.json'
+        $signersHashBefore = (Get-FileHash -LiteralPath $signersPath -Algorithm SHA256).Hash
+        $json = & $toolPath -Path $eventsDirectory -ExistingSigners $signersPath
+        Assert-Equal $signersHashBefore (Get-FileHash -LiteralPath $signersPath -Algorithm SHA256).Hash 'de tool wijzigt platform-signers.json niet'
+        $result = $json | ConvertFrom-Json
+        ("Tool: gelezen=$($result.events.read) 3076=$($result.events.audit3076) 3077=$($result.events.block3077) 3089=$($result.events.signature3089) " +
+            "niet gekoppeld=$($result.events.unlinked3089) kandidaten=$(@($result.candidates).Count) zonder handtekening=$(@($result.unsigned).Count)") | Out-Host
+        foreach ($note in @($result.notes)) { "Tool, opmerking: $note" | Out-Host }
+        foreach ($candidate in @($result.candidates)) {
+            $names = @($candidate.observed.files | Select-Object -First 3 | ForEach-Object { $_.fileName })
+            ('Kandidaat: ' + $candidate.classification + ' | ' + $candidate.signer.publisher + ' | CA ' + $candidate.signer.issuer + ' | TBS ' + $candidate.signer.certRoot.value +
+                ' | fouten ' + (@($candidate.observed.verificationErrors) -join ',') + ' | bestanden ' + @($candidate.observed.files).Count + ': ' + ($names -join ', ')) | Out-Host
+        }
+        foreach ($item in @($result.unsigned | Select-Object -First 25)) {
+            ('Zonder handtekening: ' + $item.classification + ' | ' + $item.fileName + ' | ' + $item.reason + ' | ' + $item.count + 'x') | Out-Host
+        }
+
+        # Onze eigen programma's als voorbeeldgebeurtenissen, zonder machinegegevens.
+        $map = @{ Activities = @{}; Policies = @{} }
+        $index = 0
+        foreach ($name in $started) {
+            $fileEvents = @($events | Where-Object { $_.Id -in 3076, 3077 -and $_.ToXml() -match ('rise-audit-programs\\' + [regex]::Escape($name)) })
+            "FIXTURE $name : $($fileEvents.Count) bestandsgebeurtenissen" | Out-Host
+            if ($fileEvents.Count -eq 0) { continue }
+            $activity = [string] $fileEvents[0].ActivityId
+            $related = @($events | Where-Object { $_.Id -eq 3089 -and [string] $_.ActivityId -eq $activity })
+            "=== FIXTURE $name BEGIN ($($related.Count) gebeurtenissen 3089 met dezelfde ActivityID)" | Out-Host
+            foreach ($event in @($fileEvents[0]) + $related) {
+                $index++
+                (ConvertTo-FixtureEventText -EventXml $event.ToXml() -Map $map -Index $index) | Out-Host
+            }
+            "=== FIXTURE $name END" | Out-Host
+        }
+
+        $unsignedItem = @($result.unsigned | Where-Object { $_.path -like '*\rise-audit-programs\unsigned.exe' })
+        Assert-Equal 1 $unsignedItem.Count 'de tool meldt unsigned.exe als bestand zonder handtekening'
+        Assert-Equal 'unsigned' $unsignedItem[0].reason 'reden: ongetekend'
+        $selfSigned = @($result.candidates | Where-Object { $_.signer.publisher -eq 'RISE Audit Test' })
+        Assert-Equal 1 $selfSigned.Count 'de tool meldt de zelf ondertekende uitgever als kandidaat'
+        if ($null -ne $thirdParty) {
+            $subject = $thirdParty.Subject
+            $match = [regex]::Match($subject, '(?:^|, )CN=(?<cn>[^,]+)')
+            $publisher = $match.Groups['cn'].Value
+            $others = @($result.candidates | Where-Object { $_.signer.publisher -eq $publisher })
+            Assert-True ($others.Count -ge 1) "de tool meldt de uitgever van het programma van een derde: $publisher"
+        }
+    }
+    finally {
+        if ($null -ne $thumbprint -and $thumbprint -match '^[0-9A-F]{40}$') {
+            try { $null = Invoke-WindowsPowerShellLive -Script ('Remove-Item -LiteralPath Cert:\CurrentUser\My\' + $thumbprint + ' -Force') } catch { "Waarschuwing: het testcertificaat kon niet worden verwijderd: $($_.Exception.Message)" | Out-Host }
+        }
+    }
+}
+
 Invoke-ImageTest -Name 'Live: basisbeleiden en aanvulling in auditmodus compileren, laden met CiTool en weer verwijderen' -Action {
     Assert-True (Test-RiseConfigCiAvailable) 'ConfigCI hoort op de runner te staan'
     $schema = Join-Path $env:WINDIR 'schemas\CodeIntegrity\cipolicy.xsd'
@@ -80,6 +331,7 @@ Invoke-ImageTest -Name 'Live: basisbeleiden en aanvulling in auditmodus compiler
             $deployed.Add($item.Id)
             "Geladen: $($item.Name) ($($item.Id))" | Out-Host
         }
+        $loadedAt = Get-Date
 
         $state = @(Get-RiseAppControlState -PackNames @('rise-live'))
         $state | Select-Object Role, PackName, Type, IsActive, Mode, ModeSource, Status | Format-Table -AutoSize | Out-String | Out-Host
@@ -109,6 +361,8 @@ Invoke-ImageTest -Name 'Live: basisbeleiden en aanvulling in auditmodus compiler
         }
         $baseStatus = @(Get-RiseAppControlBaseStatus -State $state)
         Assert-True (-not ($baseStatus | Where-Object { $_.Enforced })) 'geen van de basisbeleiden handhaaft'
+
+        Invoke-AuditEventMeasurement -Work $work -Since $loadedAt.AddSeconds(-2) -ImageRoot $imageRoot
     }
     finally {
         # Eerst de aanvulling, dan de basisbeleiden.
