@@ -8,7 +8,8 @@ $tests = @(
     'Test-Common.ps1',
     'Test-CliContracts.ps1',
     'Test-Teardown.ps1',
-    'Test-Bootstrap.ps1'
+    'Test-Bootstrap.ps1',
+    'Test-Proofs.ps1'
 )
 $powerShell = (Get-Process -Id $PID).Path
 $total = 0

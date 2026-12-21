@@ -872,9 +872,8 @@ Invoke-RiseTest -Name 'B18: existing environment needs exact reviewer and branch
     ) 'unreadable admin bypass is a report restriction, not a plan block'
 }
 
-Invoke-RiseTest -Name 'B19: Lighthouse assignments use delegated identity and read back' -Action {
+Invoke-RiseTest -Name 'B19: Lighthouse maakt geen roltoewijzing en meldt een handeling van de beheerder' -Action {
     Reset-FakeBootstrapCloud
-    $global:RISE_FAKE.LighthouseSucceeded = $true
     $global:RISE_FAKE.ArmTokenTenant =
         '00000000-0000-0000-0000-000000000011'
     $global:RISE_FAKE.Subscription.managedByTenants = @(
@@ -884,27 +883,123 @@ Invoke-RiseTest -Name 'B19: Lighthouse assignments use delegated identity and re
     )
     $dry = Invoke-BootstrapScript -PlanName 'lighthouse-plan.json'
     $plan = Read-Plan -Run $dry
+    Assert-Equal 0 $dry.ExitCode `
+        'een handeling van de beheerder blokkeert de dry run niet'
+    $ownerItems = @(
+        $plan.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and $_.action -eq 'owner'
+        }
+    )
+    Assert-Equal 2 $ownerItems.Count `
+        'beide roltoewijzingen wachten op een beheerder van het subscription'
+    Assert-True -Condition (
+        @($ownerItems | Where-Object {
+            $_.reason -like '*Azure Lighthouse*' -and
+            $_.reason -like '*eigen tenant*'
+        }).Count -eq 2
+    ) 'de reden noemt Lighthouse en de eigen tenant'
     $run = Invoke-BootstrapScript `
         -PlanName 'lighthouse-execute.json' `
         -Execute `
         -ConfirmPlanHash $plan.sha256
-    Assert-Equal 0 $run.ExitCode 'Lighthouse bootstrap succeeds'
-    $puts = @(
+    Assert-Equal 3 $run.ExitCode `
+        'de installatie is niet afgerond zolang de beheerder de rol niet gaf'
+    Assert-Equal 0 @(
         $global:RISE_FAKE.Calls | Where-Object {
             $line = $_ -join ' '
-            $line -like
-                'rest --method put *roleAssignments*'
+            $line -like 'role assignment create*' -or
+            $line -like 'rest --method put *roleAssignments*'
+        }
+    ).Count 'het script schrijft in Lighthouse geen roltoewijzing'
+    Assert-Equal 0 $global:RISE_FAKE.RoleAssignments.Count `
+        'er bestaat geen roltoewijzing'
+    Assert-True -Condition (
+        @($global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'lock create --name lock-rise-identity*'
+        }).Count -eq 1
+    ) 'de rest van de installatie loopt door'
+
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId = $global:RISE_FAKE.ArmTokenTenant
         }
     )
-    Assert-Equal 2 $puts.Count 'two UAMI assignments use REST PUT'
-    foreach ($assignment in @(
-        $global:RISE_FAKE.RoleAssignments
-    )) {
-        Assert-True -Condition (
-            -not [string]::IsNullOrWhiteSpace(
-                $assignment.delegatedManagedIdentityResourceId)
-        ) 'delegatedManagedIdentityResourceId is read back'
-    }
+    $global:RISE_FAKE.RoleAssignments.Clear()
+    $global:RISE_FAKE.RoleAssignments.Add(
+        [pscustomobject]@{
+            id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleAssignments/made-by-owner'
+            name = 'made-by-owner'
+            roleDefinitionId = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000501'
+            roleDefinitionName = 'Contributor'
+            principalId = 'principal-proof'
+            principalType = 'ServicePrincipal'
+            scope = '/subscriptions/00000000-0000-0000-0000-000000000000'
+            description = ''
+        })
+    $madeByOwner = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'lighthouse-made-by-owner.json' `
+            -UseBuiltInRoles
+    )
+    Assert-Equal 'existing' (
+        Get-PlanItem `
+            -Plan $madeByOwner `
+            -Type 'RoleAssignment' `
+            -Identifier 'Contributor@id-rise-proof'
+    ).action 'een door de beheerder gemaakte toewijzing zonder RISE-OWNED telt mee'
+
+    $global:RISE_FAKE.RoleAssignments.Clear()
+    $global:RISE_FAKE.RoleAssignments.Add(
+        [pscustomobject]@{
+            id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleAssignments/wrong-scope'
+            name = 'wrong-scope'
+            roleDefinitionId = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000501'
+            roleDefinitionName = 'Contributor'
+            principalId = 'principal-proof'
+            principalType = 'ServicePrincipal'
+            scope = '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-rise-identity-we'
+            description = ''
+        })
+    $wrongScope = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'lighthouse-wrong-scope.json' `
+            -UseBuiltInRoles
+    )
+    Assert-Equal 'owner' (
+        Get-PlanItem `
+            -Plan $wrongScope `
+            -Type 'RoleAssignment' `
+            -Identifier 'Contributor@id-rise-proof'
+    ).action 'een toewijzing op een andere scope telt niet mee'
+
+    $global:RISE_FAKE.RoleAssignments.Clear()
+    $global:RISE_FAKE.RoleAssignments.Add(
+        [pscustomobject]@{
+            id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleAssignments/conditioned'
+            name = 'conditioned'
+            roleDefinitionId = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000501'
+            roleDefinitionName = 'Contributor'
+            principalId = 'principal-proof'
+            principalType = 'ServicePrincipal'
+            scope = '/subscriptions/00000000-0000-0000-0000-000000000000'
+            description = ''
+            condition = '((!(ActionMatches{Microsoft.Compute/virtualMachines/write})))'
+            conditionVersion = '2.0'
+        })
+    $conditioned = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'lighthouse-conditioned.json' `
+            -UseBuiltInRoles
+    )
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $conditioned `
+            -Type 'RoleAssignment' `
+            -Identifier 'Contributor@id-rise-proof'
+    ).action 'een toewijzing met een voorwaarde is niet de gewone toewijzing'
 
     Reset-FakeBootstrapCloud
     $global:RISE_FAKE.ArmTokenTenant =
@@ -997,6 +1092,56 @@ Invoke-RiseTest -Name 'B19: Lighthouse assignments use delegated identity and re
             $_.action -eq 'block'
         }
     ).Count 'legacy text tenant remains accepted'
+}
+
+Invoke-RiseTest -Name 'B19b: een geweigerde lock stopt de installatie in Lighthouse niet, daarbuiten wel' -Action {
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId = $global:RISE_FAKE.ArmTokenTenant
+        }
+    )
+    $plan = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'lighthouse-lock-plan.json' `
+            -UseBuiltInRoles
+    )
+    $global:RISE_FAKE.FailAzPrefix = 'lock create'
+    $global:RISE_FAKE.Calls.Clear()
+    $run = Invoke-BootstrapScript `
+        -PlanName 'lighthouse-lock-execute.json' `
+        -UseBuiltInRoles `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 3 $run.ExitCode `
+        'een geweigerde lock laat de installatie onvolledig, niet mislukt'
+    Assert-Equal 2 @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'lock create*'
+        }
+    ).Count 'beide locks zijn geprobeerd'
+    Assert-Equal 0 $global:RISE_FAKE.Locks['rg-rise-identity-we'].Count `
+        'de geweigerde lock bestaat niet'
+    Assert-True -Condition (
+        @($global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'policy assignment create*'
+        }).Count -eq 1
+    ) 'de stappen na de lock lopen door'
+
+    Reset-FakeBootstrapCloud
+    $ordinary = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'ordinary-lock-plan.json'
+    )
+    $global:RISE_FAKE.FailAzPrefix = 'lock create'
+    $stopped = Invoke-BootstrapScript `
+        -PlanName 'ordinary-lock-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $ordinary.sha256
+    Assert-Equal 1 $stopped.ExitCode `
+        'buiten Lighthouse stopt een geweigerde lock de installatie'
+    $global:RISE_FAKE.FailAzPrefix = $null
 }
 
 Invoke-RiseTest -Name 'B20: Image Builder role requires exact gallery scopes' -Action {
@@ -1259,7 +1404,6 @@ Invoke-RiseTest -Name 'R3 B13: create-only recheck and REST preconditions' -Acti
     ).Count 'upsert is not called after the object appears'
 
     Reset-FakeBootstrapCloud
-    $global:RISE_FAKE.LighthouseSucceeded = $true
     $global:RISE_FAKE.ArmTokenTenant =
         '00000000-0000-0000-0000-000000000011'
     $global:RISE_FAKE.Subscription.managedByTenants = @(
@@ -1268,10 +1412,12 @@ Invoke-RiseTest -Name 'R3 B13: create-only recheck and REST preconditions' -Acti
         }
     )
     $dry = Invoke-BootstrapScript `
-        -PlanName 'r3-rest-precondition-plan.json'
+        -PlanName 'r3-rest-precondition-plan.json' `
+        -BudgetEmail 'nep-budget-ontvanger'
     $plan = Read-Plan -Run $dry
     [void] (Invoke-BootstrapScript `
         -PlanName 'r3-rest-precondition-execute.json' `
+        -BudgetEmail 'nep-budget-ontvanger' `
         -Execute `
         -ConfirmPlanHash $plan.sha256)
     $puts = @(
@@ -1419,9 +1565,8 @@ Invoke-RiseTest -Name 'R5: existing budget requires rise-owned notification mark
     ) 'created budget body contains rise-owned notification key'
 }
 
-Invoke-RiseTest -Name 'R3 B15: Lighthouse uses caller tenant facts and exact readback' -Action {
+Invoke-RiseTest -Name 'R3 B15: Lighthouse uses caller tenant facts' -Action {
     Reset-FakeBootstrapCloud
-    $global:RISE_FAKE.LighthouseSucceeded = $true
     $sameTenant = Read-Plan -Run (
         Invoke-BootstrapScript `
             -PlanName 'r3-lighthouse-same-tenant.json')
@@ -1435,6 +1580,11 @@ Invoke-RiseTest -Name 'R3 B15: Lighthouse uses caller tenant facts and exact rea
                 'rest --method put *roleAssignments*'
         }
     ).Count 'same-tenant caller uses ordinary assignment calls'
+    Assert-True -Condition (
+        @($global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'role assignment create*'
+        }).Count -gt 0
+    ) 'same-tenant caller makes the assignments itself'
 
     Reset-FakeBootstrapCloud
     $global:RISE_FAKE.ArmTokenTenant =
@@ -1451,26 +1601,6 @@ Invoke-RiseTest -Name 'R3 B15: Lighthouse uses caller tenant facts and exact rea
             $_.action -eq 'block'
         }
     ).Count 'managedByTenants with no tenantId blocks UAMI writes'
-
-    Reset-FakeBootstrapCloud
-    $global:RISE_FAKE.LighthouseSucceeded = $true
-    $global:RISE_FAKE.ArmTokenTenant =
-        '00000000-0000-0000-0000-000000000011'
-    $global:RISE_FAKE.Subscription.managedByTenants = @(
-        [pscustomobject]@{
-            tenantId = $global:RISE_FAKE.ArmTokenTenant
-        }
-    )
-    $dry = Invoke-BootstrapScript `
-        -PlanName 'r3-lighthouse-mismatch-plan.json'
-    $plan = Read-Plan -Run $dry
-    $global:RISE_FAKE.RoleAssignmentReadbackMismatch = $true
-    $run = Invoke-BootstrapScript `
-        -PlanName 'r3-lighthouse-mismatch-execute.json' `
-        -Execute `
-        -ConfirmPlanHash $plan.sha256
-    Assert-Equal 1 $run.ExitCode `
-        'delegated readback mismatch stops installation'
 }
 
 Invoke-RiseTest -Name 'R3 B16-B18: branch type, OIDC repository and assignment exceptions' -Action {

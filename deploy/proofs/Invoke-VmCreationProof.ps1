@@ -1,0 +1,379 @@
+<#
+.SYNOPSIS
+Proof P-15: RISE makes VMs from requirements, in subnets that a person designates,
+and routes around a refusal of Azure. Also P-13 (policy) and the quota half of P-14.
+
+.DESCRIPTION
+Runs only in the pipeline (workflow proof-vm-creation, environment azure-proof).
+It never runs from a workstation.
+
+1. Reads the regions that the installed policy allows and keeps the requested ones.
+2. Makes one test network per region: a resource group, a virtual network with one
+   subnet and an NSG. The subnets stand for what a person would designate.
+3. Collects the Azure data (SKUs, restrictions, quota, prices) with the read-only
+   collector and plans with rise-plan from requirements only: vCPU, memory, no GPU.
+   No size, no region and no zone is given.
+4. Creates the planned VMs with one ARM deployment per VM. A refusal is classified,
+   recorded as a restriction in the catalog, and the missing VMs are planned again.
+5. P-13: asks for a tagged VM in a region outside the policy list. Azure must refuse.
+6. Always deletes its resource groups again and checks that they are gone.
+
+All output is public: no IDs, no secrets. The summary goes to the job summary.
+
+.PARAMETER RequiredVms
+How many VMs must be ready (1 to 14). The proof never creates more than 20.
+
+.PARAMETER Regions
+Comma-separated regions that get a test network. Only regions that the policy allows are used.
+
+.PARAMETER InjectQuotaFailure
+Makes the catalog claim more vCPU quota than the subscription has, so that the plan
+places more VMs in a region than Azure accepts. It shows how RISE handles a refusal.
+
+.PARAMETER SkipPolicyTest
+Leaves out P-13.
+
+.PARAMETER CleanupOnly
+Deletes the groups of this run and the expired groups of earlier proofs, and nothing else.
+#>
+[CmdletBinding(DefaultParameterSetName = 'Run')]
+param(
+    [Parameter(Mandatory, ParameterSetName = 'Run')]
+    [ValidateRange(1, 14)]
+    [int] $RequiredVms,
+
+    [Parameter(Mandatory, ParameterSetName = 'Run')]
+    [string] $Regions,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch] $InjectQuotaFailure,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch] $SkipPolicyTest,
+
+    [Parameter(Mandatory, ParameterSetName = 'Cleanup')]
+    [switch] $CleanupOnly
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:RepositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+
+function Assert-ProofPipeline {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or
+        $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
+        $env:GITHUB_REF -ne 'refs/heads/main' -or
+        [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+        throw 'Deze proef draait alleen in de pipeline: een handmatige start van de workflow op main.'
+    }
+    $parsed = [guid]::Empty
+    if (-not [guid]::TryParse([string] $env:AZURE_SUBSCRIPTION_ID, [ref] $parsed)) {
+        throw 'AZURE_SUBSCRIPTION_ID ontbreekt of is geen GUID.'
+    }
+    $tag = ('r{0}a{1}' -f $env:GITHUB_RUN_ID, $env:GITHUB_RUN_ATTEMPT).ToLowerInvariant()
+    if ($tag -notmatch '^r[0-9]{1,14}a[0-9]{1,3}$') {
+        throw 'GITHUB_RUN_ID of GITHUB_RUN_ATTEMPT ontbreekt.'
+    }
+    return [pscustomobject]@{
+        SubscriptionId = $parsed.ToString('D').ToLowerInvariant()
+        RunTag = $tag
+    }
+}
+
+$context = Assert-ProofPipeline
+Import-Module (Join-Path $script:RepositoryRoot 'deploy\lib\RiseCommon.psm1') -Force
+Import-Module (Join-Path $script:RepositoryRoot 'deploy\lib\RiseProof.psm1') -Force
+
+$subscriptionId = $context.SubscriptionId
+$runTag = $context.RunTag
+
+function Write-ProofLog {
+    param(
+        [AllowNull()]
+        [string] $Message
+    )
+
+    Write-Host (Protect-RiseText -Text $Message)
+}
+
+function Write-ProofSummaryFile {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Markdown
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $Markdown -Encoding utf8
+    }
+}
+
+if ($CleanupOnly) {
+    $runNames = @(Get-ProofRunGroups -SubscriptionId $subscriptionId -RunTag $runTag)
+    $oldNames = @(Get-ProofExpiredGroups `
+        -SubscriptionId $subscriptionId `
+        -TodayUtc ([datetime]::UtcNow) `
+        -ExcludeRunTag $runTag)
+    Write-ProofLog "Opruimen: $($runNames.Count) resource group(s) van deze run en $($oldNames.Count) van eerdere proeven met een verstreken delete-after."
+    $mine = Remove-ProofGroups -Names $runNames -SubscriptionId $subscriptionId -RunTag $runTag
+    $older = Remove-ProofGroups -Names $oldNames -SubscriptionId $subscriptionId
+    $notDone = @(
+        @($mine.Remaining) + @($mine.Failed) + @($older.Remaining) + @($older.Failed)
+    )
+    foreach ($name in $notDone) {
+        Write-ProofLog "Niet verwijderd: $name"
+    }
+    $removed = @($mine.Requested).Count + @($older.Requested).Count -
+        @($mine.Remaining).Count - @($older.Remaining).Count
+    Write-ProofLog "Verwijderd en gecontroleerd: $removed."
+    if ($notDone.Count -gt 0) {
+        exit 1
+    }
+    exit 0
+}
+
+$workRoot = Join-Path $env:RUNNER_TEMP "rise-proof-$runTag"
+[void] [System.IO.Directory]::CreateDirectory($workRoot)
+$templatePath = Join-Path $PSScriptRoot 'vm.template.json'
+$subnetsPath = Join-Path $workRoot 'subnets.json'
+$adminSecret = New-ProofPassword
+Write-Host "::add-mask::$adminSecret"
+$deleteAfter = [datetime]::UtcNow.ToString(
+    'yyyy-MM-dd',
+    [System.Globalization.CultureInfo]::InvariantCulture)
+$tags = Get-ProofTags -RunTag $runTag -DeleteAfter $deleteAfter
+$injectedVCpus = 20
+$state = [pscustomobject]@{
+    Passed = $false
+    RequiredVms = $RequiredVms
+    ReadyVms = 0
+    Rounds = @()
+    RegionsUsed = @()
+    RegionsDropped = @()
+    InjectQuota = [bool] $InjectQuotaFailure
+    InjectedVCpus = $injectedVCpus
+    PolicyTest = 'Niet uitgevoerd.'
+    Cleanup = 'Niet uitgevoerd.'
+    EstimatedCost = [decimal] 0
+    Notes = [System.Collections.Generic.List[string]]::new()
+}
+$groupsToDelete = [System.Collections.Generic.List[string]]::new()
+$policyPassed = $SkipPolicyTest.IsPresent
+$failed = $false
+
+try {
+    $planFile = @(Get-ChildItem `
+        -LiteralPath (Join-Path $script:RepositoryRoot 'src\Rise.Plan\bin\Release') `
+        -Recurse -Filter 'rise-plan.dll' -File) |
+        Select-Object -First 1
+    if ($null -eq $planFile) {
+        throw 'rise-plan is niet gebouwd.'
+    }
+    $planDll = $planFile.FullName
+
+    Write-ProofLog '== Opruimen van eerdere proeven met een verstreken delete-after'
+    try {
+        $expired = @(Get-ProofExpiredGroups `
+            -SubscriptionId $subscriptionId `
+            -TodayUtc ([datetime]::UtcNow) `
+            -ExcludeRunTag $runTag)
+        if ($expired.Count -gt 0) {
+            [void] (Remove-ProofGroups -Names $expired -SubscriptionId $subscriptionId -TimeoutMinutes 1 -PollSeconds 5)
+            $state.Notes.Add("$($expired.Count) resource group(s) van eerdere proeven met een verstreken delete-after zijn verwijderd.")
+        }
+    }
+    catch {
+        $state.Notes.Add('De resource groups van eerdere proeven waren niet te lezen; het opruimen daarvan is overgeslagen.')
+    }
+
+    Write-ProofLog '== Regio''s uit het beleid'
+    $allowed = @(Get-ProofAllowedLocations -SubscriptionId $subscriptionId)
+    $requested = @(
+        $Regions -split ',' |
+            ForEach-Object { $_.Trim().ToLowerInvariant() } |
+            Where-Object { $_ } |
+            Sort-Object -Unique
+    )
+    $used = @($requested | Where-Object { $_ -in $allowed })
+    $state.RegionsDropped = @($requested | Where-Object { $_ -notin $allowed })
+    Write-ProofLog "Het beleid staat $($allowed.Count) regio's toe; gevraagd: $($requested.Count); bruikbaar: $($used.Count)."
+    if ($used.Count -lt 2) {
+        throw 'Er zijn minstens twee toegestane regio''s nodig om een verdeling te tonen.'
+    }
+
+    Write-ProofLog '== Testnetwerken (een aangewezen subnet per regio)'
+    $layout = @(Get-ProofLayout -Regions $used -SubscriptionId $subscriptionId -RunTag $runTag)
+    $networks = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in $layout) {
+        $groupsToDelete.Add($item.ResourceGroup)
+        try {
+            New-ProofNetwork -Item $item -SubscriptionId $subscriptionId -Tags $tags
+            $networks.Add($item)
+            Write-ProofLog "Netwerk in $($item.Region) is klaar."
+        }
+        catch {
+            $state.Notes.Add("In $($item.Region) kon geen testnetwerk worden gemaakt; die regio doet niet mee.")
+            Write-ProofLog "Netwerk in $($item.Region) mislukt."
+        }
+    }
+    if ($networks.Count -lt 2) {
+        throw 'Er zijn minder dan twee testnetwerken gemaakt.'
+    }
+    $state.RegionsUsed = @($networks | ForEach-Object { $_.Region })
+    [System.IO.File]::WriteAllText(
+        $subnetsPath,
+        (New-ProofSubnetsJson -Layout @($networks)),
+        [System.Text.UTF8Encoding]::new($false))
+
+    $collect = {
+        param($Round)
+        $directory = Join-Path $workRoot "catalog-r$Round"
+        Write-ProofLog "== Ronde ${Round}: Azure-gegevens verzamelen (alleen lezen)"
+        # A child process, so that every line of the collector and of az goes
+        # through the redaction before it reaches the public log.
+        $powerShell = (Get-Process -Id $PID).Path
+        $previousPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $lines = @(& $powerShell -NoProfile -File (Join-Path $script:RepositoryRoot 'tools\Collect-AzureCatalog.ps1') `
+                -SubnetFile $subnetsPath `
+                -OutputDirectory $directory 2>&1)
+            $collectorExit = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previousPreference
+        }
+        foreach ($line in $lines) {
+            Write-ProofLog ([string] $line)
+        }
+        if ($collectorExit -ne 0) {
+            throw "De verzamelaar stopte met exitcode $collectorExit."
+        }
+        return $directory
+    }
+    $plan = {
+        param($Round, $Need, $CatalogDirectory, $Share)
+        Write-ProofLog "== Ronde ${Round}: plannen voor $Need VM's"
+        $requirementsPath = Join-Path $workRoot "requirements-r$Round.json"
+        [System.IO.File]::WriteAllText(
+            $requirementsPath,
+            (New-ProofRequirementsJson `
+                -RequiredVms $Need `
+                -PlanningEnd ([datetime]::UtcNow.AddDays(7)) `
+                -MaxRegionShare $Share),
+            [System.Text.UTF8Encoding]::new($false))
+        $errorPath = Join-Path $workRoot "plan-r$Round.err"
+        $output = & dotnet $planDll `
+            --requirements $requirementsPath `
+            --subnets $subnetsPath `
+            --catalog-dir $CatalogDirectory `
+            --format json 2> $errorPath
+        if ($LASTEXITCODE -ne 0) {
+            $detail = Protect-RiseText -Text (Get-Content -LiteralPath $errorPath -Raw)
+            throw "rise-plan stopte met exitcode $LASTEXITCODE. $detail"
+        }
+        return (($output | ForEach-Object { [string] $_ }) -join "`n")
+    }
+    $runVms = {
+        param($Vms)
+        Write-ProofLog "== VM's maken: $(@($Vms).Count) aanvragen"
+        $results = Invoke-ProofVmRound `
+            -Vms $Vms `
+            -SubscriptionId $subscriptionId `
+            -TemplatePath $templatePath `
+            -Tags $tags `
+            -Password $adminSecret
+        foreach ($result in $results) {
+            Write-ProofLog ("{0} | {1} | {2} | {3} | {4} | {5}" -f @(
+                $result.Name, $result.Region, $result.Zone, $result.VmSize,
+                $result.Status, $result.Class))
+        }
+        return $results
+    }
+    $rounds = Invoke-ProofRounds `
+        -RequiredVms $RequiredVms `
+        -SubscriptionId $subscriptionId `
+        -Collect $collect `
+        -Plan $plan `
+        -RunVms $runVms `
+        -InjectQuotaFailure:$InjectQuotaFailure `
+        -InjectedVCpus $injectedVCpus `
+        -ReservedVms $(if ($SkipPolicyTest) { 0 } else { 1 }) `
+        -MaxMinutes 45
+    $state.Rounds = @($rounds.Rounds)
+    $state.ReadyVms = [int] $rounds.ReadyVms
+    foreach ($note in $rounds.Notes) {
+        $state.Notes.Add($note)
+    }
+    if ($rounds.Fatal) {
+        $failed = $true
+    }
+
+    if (-not $SkipPolicyTest) {
+        Write-ProofLog '== P-13: beleid weigert een VM buiten de regiolijst'
+        $policy = Invoke-ProofPolicyTest `
+            -SubscriptionId $subscriptionId `
+            -AllowedLocations $allowed `
+            -RunTag $runTag `
+            -TemplatePath $templatePath `
+            -Tags $tags `
+            -Password $adminSecret
+        foreach ($group in $policy.Groups) {
+            $groupsToDelete.Add($group)
+        }
+        $state.PolicyTest = $policy.Detail
+        $policyPassed = $policy.Verdict -eq 'geweigerd'
+    }
+    else {
+        $state.PolicyTest = 'Overgeslagen op verzoek.'
+    }
+}
+catch {
+    $failed = $true
+    $state.Notes.Add('Fout: ' + (Protect-RiseText -Text $_.Exception.Message))
+    Write-ProofLog ('Fout: ' + $_.Exception.Message)
+}
+finally {
+    $endUtc = [datetime]::UtcNow
+    try {
+        $state.EstimatedCost = Get-ProofCostEstimate -Rounds @($state.Rounds) -EndUtc $endUtc
+        Write-ProofLog '== Opruimen'
+        $everything = @(
+            @(
+                @($groupsToDelete) +
+                @(Get-ProofRunGroups -SubscriptionId $subscriptionId -RunTag $runTag)
+            ) | Sort-Object -Unique
+        )
+        $cleanup = Remove-ProofGroups -Names $everything -SubscriptionId $subscriptionId -RunTag $runTag
+        if (@($cleanup.Remaining).Count -eq 0 -and @($cleanup.Failed).Count -eq 0) {
+            $state.Cleanup = "Alle $(@($cleanup.Requested).Count) resource groups van de proef zijn verwijderd en daarna gecontroleerd."
+        }
+        else {
+            $failed = $true
+            $state.Cleanup = 'NIET alles is verwijderd of gecontroleerd: ' +
+                (@(@($cleanup.Remaining) + @($cleanup.Failed)) -join ', ') +
+                ". De tag delete-after staat op $deleteAfter; de volgende run ruimt ze op."
+        }
+    }
+    catch {
+        $failed = $true
+        $state.Cleanup = 'Het opruimen is mislukt: ' + (Protect-RiseText -Text $_.Exception.Message)
+    }
+    $state.Passed = (-not $failed) -and
+        $state.ReadyVms -ge $RequiredVms -and
+        $policyPassed
+    try {
+        $markdown = Format-ProofSummary -State $state
+        Write-ProofSummaryFile -Markdown $markdown
+        Write-ProofLog ($markdown -replace '\|', ' ')
+    }
+    catch {
+        Write-ProofLog 'De samenvatting kon niet worden gemaakt.'
+    }
+    Remove-RiseJsonArgumentFiles
+}
+
+if ($state.Passed) {
+    exit 0
+}
+exit 1

@@ -1,0 +1,91 @@
+# Deze workflow maakt VM's in Azure, in resource groups die hij zelf maakt en weer verwijdert.
+# Hij draait alleen na een handmatige start op main en na goedkeuring van de eigenaar in de
+# environment azure-proof. Het resultaat staat in de jobsamenvatting; die bevat geen ID's.
+name: Proof VM creation
+
+on:
+  workflow_dispatch:
+    inputs:
+      required_vms:
+        description: Aantal VM's dat klaar moet staan (1 tot 14).
+        required: true
+        default: '12'
+        type: string
+      regions:
+        description: Regio's met een testnetwerk, komma-gescheiden. Alleen regio's die het beleid toestaat doen mee.
+        required: true
+        default: northeurope,westeurope,swedencentral,germanywestcentral,francecentral,uksouth,switzerlandnorth,norwayeast
+        type: string
+      inject_quota_failure:
+        description: Laat de catalogus meer quota claimen dan er is, om te zien hoe RISE een weigering opvangt.
+        required: true
+        default: true
+        type: boolean
+      skip_policy_test:
+        description: Sla de beleidstest P-13 over.
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rise-azure
+  cancel-in-progress: false
+
+jobs:
+  vm-creation:
+    name: VM-creation proof
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 100
+    environment: azure-proof
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build rise-plan
+        run: dotnet build src/Rise.Plan/Rise.Plan.csproj -c Release
+
+      - name: Sign in to Azure
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Run proof
+        timeout-minutes: 65
+        shell: pwsh
+        env:
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          RISE_PROOF_REQUIRED_VMS: ${{ inputs.required_vms }}
+          RISE_PROOF_REGIONS: ${{ inputs.regions }}
+          RISE_PROOF_INJECT: ${{ inputs.inject_quota_failure }}
+          RISE_PROOF_SKIP_POLICY: ${{ inputs.skip_policy_test }}
+        run: |
+          ./deploy/proofs/Invoke-VmCreationProof.ps1 `
+            -RequiredVms ([int] $env:RISE_PROOF_REQUIRED_VMS) `
+            -Regions $env:RISE_PROOF_REGIONS `
+            -InjectQuotaFailure:([bool]::Parse($env:RISE_PROOF_INJECT)) `
+            -SkipPolicyTest:([bool]::Parse($env:RISE_PROOF_SKIP_POLICY))
+
+      - name: Clean up
+        if: always()
+        timeout-minutes: 25
+        shell: pwsh
+        env:
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: ./deploy/proofs/Invoke-VmCreationProof.ps1 -CleanupOnly

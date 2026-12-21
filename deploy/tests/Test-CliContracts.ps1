@@ -268,16 +268,9 @@ try {
             $bootstrapGh =
                 [System.Collections.Generic.List[string[]]]::new()
             Reset-FakeBootstrapCloud
-            $global:RISE_FAKE.LighthouseSucceeded = $true
-            $global:RISE_FAKE.ArmTokenTenant =
-                '00000000-0000-0000-0000-000000000011'
-            $global:RISE_FAKE.Subscription.managedByTenants = @(
-                [pscustomobject]@{
-                    tenantId = $global:RISE_FAKE.ArmTokenTenant
-                }
-            )
             $bootstrapDry = Invoke-BootstrapScript `
-                -PlanName 'cli-bootstrap-dry.json'
+                -PlanName 'cli-bootstrap-dry.json' `
+                -BudgetEmail 'nep-budget-ontvanger'
             Assert-Equal 0 $bootstrapDry.ExitCode `
                 'bootstrap contract dry run'
             $bootstrapPlan =
@@ -285,6 +278,7 @@ try {
                     ConvertFrom-Json
             $bootstrapExecute = Invoke-BootstrapScript `
                 -PlanName 'cli-bootstrap-execute.json' `
+                -BudgetEmail 'nep-budget-ontvanger' `
                 -Execute `
                 -ConfirmPlanHash $bootstrapPlan.sha256
             Assert-Equal 0 $bootstrapExecute.ExitCode `

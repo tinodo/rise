@@ -1,0 +1,1352 @@
+Set-StrictMode -Version Latest
+
+Import-Module (Join-Path $PSScriptRoot 'RiseCommon.psm1')
+
+# Pure helpers of the VM-creation proof. The first half never calls Azure: the
+# proof script feeds it data and acts on what it returns. The second half
+# calls Azure only through Invoke-RiseAz, so tests can run it with a fake az.
+
+$script:ProofFailureRules = @(
+    [pscustomobject]@{
+        Class = 'policy'
+        Pattern = 'RequestDisallowedByPolicy|DisallowedByPolicy|PolicyDenied'
+    },
+    [pscustomobject]@{
+        Class = 'authorization'
+        Pattern = 'AuthorizationFailed|does not have authorization'
+    },
+    [pscustomobject]@{
+        Class = 'marketplace'
+        Pattern = 'MarketplacePurchaseEligibilityFailed|Marketplace Terms|legal terms'
+    },
+    [pscustomobject]@{
+        Class = 'zone'
+        Pattern = 'AvailabilityZoneNotAvailable|OverconstrainedZonalAllocationRequest|ZonalAllocationFailed'
+    },
+    [pscustomobject]@{
+        Class = 'sku-region'
+        Pattern = 'VMSkuNotAvailableInRegion|SkuNotAvailableInRegion|NotAvailableForSubscription|RegionDoesNotAllowProvisioning'
+    },
+    [pscustomobject]@{
+        Class = 'sku'
+        Pattern = 'SkuNotAvailable|VMSizeNotAvailable|SkuRestriction|currently not available in location'
+    },
+    [pscustomobject]@{
+        Class = 'capacity'
+        Pattern = 'OverconstrainedAllocationRequest|AllocationFailed|condition is too restrictive'
+    },
+    [pscustomobject]@{
+        Class = 'quota'
+        Pattern = 'Total Regional Cores|QuotaExceeded|ResourceQuotaExceeded|CoresQuota|exceeding approved'
+    },
+    [pscustomobject]@{
+        Class = 'throttled'
+        Pattern = 'TooManyRequests|SubscriptionRequestsThrottled|\b429\b'
+    },
+    [pscustomobject]@{
+        Class = 'transient'
+        Pattern = 'InternalServerError|ServiceUnavailable|GatewayTimeout|OperationTimedOut|\b50[0-4]\b'
+    }
+)
+
+function Get-ProofValue {
+    param(
+        [AllowNull()]
+        [object] $InputObject,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [AllowNull()]
+        [object] $Default = $null
+    )
+
+    if ($null -eq $InputObject) {
+        return $Default
+    }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        if ($InputObject.Contains($Name)) {
+            return $InputObject[$Name]
+        }
+        return $Default
+    }
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return $Default
+    }
+    return $property.Value
+}
+
+function Get-ProofLayout {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string[]] $Regions,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('^[a-z0-9]{1,24}$')]
+        [string] $RunTag,
+
+        [ValidatePattern('^\d{1,3}\.\d{1,3}$')]
+        [string] $AddressBase = '10.200'
+    )
+
+    $names = @(
+        $Regions |
+            ForEach-Object { ([string] $_).Trim().ToLowerInvariant() } |
+            Where-Object { $_ } |
+            Sort-Object -Unique
+    )
+    foreach ($name in $names) {
+        if ($name -notmatch '^[a-z0-9]{3,30}$') {
+            throw 'Een regionaam bestaat uit 3 tot 30 kleine letters of cijfers.'
+        }
+    }
+    if ($names.Count -lt 1 -or $names.Count -gt 16) {
+        throw 'Het aantal regio''s moet tussen 1 en 16 liggen.'
+    }
+
+    $subscription = $SubscriptionId.Trim().ToLowerInvariant()
+    for ($index = 0; $index -lt $names.Count; $index++) {
+        $region = $names[$index]
+        $group = "rg-riseproof-$RunTag-$region"
+        $network = "vnet-riseproof-$region"
+        [pscustomobject]@{
+            Region = $region
+            ResourceGroup = $group
+            VirtualNetwork = $network
+            Subnet = 'snet-vms'
+            Nsg = "nsg-riseproof-$region"
+            AddressSpace = "$AddressBase.$index.0/24"
+            SubnetPrefix = "$AddressBase.$index.0/27"
+            SubnetId = (
+                "/subscriptions/$subscription/resourceGroups/$group" +
+                "/providers/Microsoft.Network/virtualNetworks/$network" +
+                '/subnets/snet-vms'
+            )
+        }
+    }
+}
+
+function New-ProofSubnetsJson {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object[]] $Layout
+    )
+
+    # The designation a person would write: the subnets and the limits of the
+    # network. Every test subnet is "notProven": this proof is its first start.
+    $items = @(
+        foreach ($item in $Layout) {
+            [ordered]@{
+                resourceId = $item.SubnetId
+                egressPath = "proof-$($item.Region)"
+                envelope = [ordered]@{
+                    maxConcurrentVms = 20
+                    maxNewVmsPerMinute = 20
+                    maxRegistrationsPerMinute = 20
+                }
+                proof = 'notProven'
+            }
+        }
+    )
+    return ConvertTo-Json -InputObject $items -Depth 6
+}
+
+function New-ProofRequirementsJson {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateRange(1, 20)]
+        [int] $RequiredVms,
+
+        [Parameter(Mandatory)]
+        [datetime] $PlanningEnd,
+
+        [ValidateRange(0.1, 1)]
+        [double] $MaxRegionShare = 0.6
+    )
+
+    # Requirements only: cores, memory, no GPU. No size, region or zone.
+    $document = [ordered]@{
+        requiredVms = $RequiredVms
+        billableHours = 1
+        vCpus = [ordered]@{ min = 4; max = 4 }
+        memoryGiB = [ordered]@{ min = 16; max = 20 }
+        gpu = [ordered]@{ required = $false }
+        requirePremiumDisk = $true
+        requireGeneration2 = $true
+        requireTrustedLaunch = $true
+        requireX64 = $true
+        imageSupportsNvme = $false
+        fairness = [ordered]@{
+            excludeBurstable = $true
+            minimumSeriesVersion = 4
+            cpuVendor = 'any'
+        }
+        zonePolicy = 'zonalOrRegional'
+        planningEnd = $PlanningEnd.ToString(
+            'yyyy-MM-dd',
+            [System.Globalization.CultureInfo]::InvariantCulture)
+        settings = [ordered]@{
+            maxRegionShare = $MaxRegionShare
+            maxSizeShare = 0.4
+            costCeiling = 15
+            provenScaleVms = 0
+        }
+    }
+    return ConvertTo-Json -InputObject $document -Depth 6
+}
+
+function ConvertFrom-ProofPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $PlanJson,
+
+        [Parameter(Mandatory)]
+        [ValidateRange(0, 1000)]
+        [int] $StartIndex
+    )
+
+    $plan = $PlanJson | ConvertFrom-Json -Depth 20
+    $outcome = [string] (Get-ProofValue -InputObject $plan -Name 'outcome' -Default '')
+    $vms = [System.Collections.Generic.List[object]]::new()
+    $index = $StartIndex
+    foreach ($allocation in @(Get-ProofValue -InputObject $plan -Name 'allocations' -Default @())) {
+        $subnet = [string] (Get-ProofValue -InputObject $allocation -Name 'subnet' -Default '')
+        if ($subnet -notmatch '(?i)/resourceGroups/(?<group>[^/]+)/providers/Microsoft\.Network/virtualNetworks/') {
+            throw 'Een toewijzing in het plan heeft geen geldig subnet.'
+        }
+        $group = $Matches['group']
+        $count = [int] (Get-ProofValue -InputObject $allocation -Name 'vms' -Default 0)
+        for ($copy = 0; $copy -lt $count; $copy++) {
+            $index++
+            $vms.Add([pscustomobject]@{
+                Index = $index
+                Name = ('riseproof-{0:00}' -f $index)
+                Region = [string] (Get-ProofValue -InputObject $allocation -Name 'region')
+                Zone = [string] (Get-ProofValue -InputObject $allocation -Name 'zone')
+                VmSize = [string] (Get-ProofValue -InputObject $allocation -Name 'vmSize')
+                Family = [string] (Get-ProofValue -InputObject $allocation -Name 'family' -Default '')
+                VCpus = [int] (Get-ProofValue -InputObject $allocation -Name 'vCpus' -Default 0)
+                SubnetId = $subnet
+                ResourceGroup = $group
+                PricePerHour = [decimal] (
+                    Get-ProofValue -InputObject $allocation -Name 'expectedPricePerHour' -Default 0)
+            })
+        }
+    }
+
+    return [pscustomobject]@{
+        Outcome = $outcome
+        RequiredVms = [int] (Get-ProofValue -InputObject $plan -Name 'requiredVms' -Default 0)
+        TotalVms = [int] (Get-ProofValue -InputObject $plan -Name 'totalVms' -Default 0)
+        ShortfallVms = [int] (Get-ProofValue -InputObject $plan -Name 'shortfallVms' -Default 0)
+        ExpectedCost = [decimal] (Get-ProofValue -InputObject $plan -Name 'expectedCost' -Default 0)
+        Currency = [string] (Get-ProofValue -InputObject $plan -Name 'currency' -Default '')
+        Vms = @($vms)
+    }
+}
+
+function Get-ProofFailureClass {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    # Mirrors the order of FailureClassifier in Rise.Core: the most specific
+    # refusal wins (a zonal allocation failure before a plain one).
+    if (-not [string]::IsNullOrWhiteSpace($Text)) {
+        foreach ($rule in $script:ProofFailureRules) {
+            $match = [regex]::Match(
+                $Text,
+                $rule.Pattern,
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            if ($match.Success) {
+                return [pscustomobject]@{
+                    Class = $rule.Class
+                    Code = $match.Value
+                }
+            }
+        }
+    }
+    return [pscustomobject]@{ Class = 'unknown'; Code = '' }
+}
+
+function Get-ProofExclusion {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Class,
+
+        [Parameter(Mandatory)]
+        [string] $Region,
+
+        [Parameter(Mandatory)]
+        [string] $VmSize,
+
+        [Parameter(Mandatory)]
+        [string] $Zone
+    )
+
+    # What RISE stops asking for after a refusal. A quota refusal changes
+    # nothing in the catalog: the next collection reads the real usage.
+    switch ($Class) {
+        'sku-region' {
+            return [pscustomobject]@{ Region = $Region; VmSize = $VmSize; Zone = 'none' }
+        }
+        { $_ -in @('zone', 'capacity', 'sku') } {
+            return [pscustomobject]@{ Region = $Region; VmSize = $VmSize; Zone = $Zone }
+        }
+        default {
+            return $null
+        }
+    }
+}
+
+function Add-ProofCatalogExclusion {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $SkusPath,
+
+        [Parameter(Mandatory)]
+        [string] $Region,
+
+        [Parameter(Mandatory)]
+        [string] $VmSize,
+
+        [Parameter(Mandatory)]
+        [string] $Zone
+    )
+
+    # Records the refusal the way Azure records a restriction, so that the
+    # planner reads it without a special case: a Location restriction for a
+    # regional request, a Zone restriction for one zone.
+    $skus = [System.IO.File]::ReadAllText($SkusPath) |
+        ConvertFrom-Json -Depth 100 -NoEnumerate
+    $changed = 0
+    foreach ($sku in @($skus)) {
+        if ([string] (Get-ProofValue -InputObject $sku -Name 'name' -Default '') -ine $VmSize) {
+            continue
+        }
+        $zones = [System.Collections.Generic.List[string]]::new()
+        if ($Zone -ne 'none') {
+            $zones.Add($Zone)
+        }
+        $restriction = [pscustomobject]@{
+            type = if ($Zone -eq 'none') { 'Location' } else { 'Zone' }
+            values = @($Region)
+            restrictionInfo = [pscustomobject]@{
+                locations = @($Region)
+                zones = $zones.ToArray()
+            }
+            reasonCode = 'NotAvailableForSubscription'
+        }
+        $existing = @(Get-ProofValue -InputObject $sku -Name 'restrictions' -Default @())
+        $sku | Add-Member `
+            -NotePropertyName 'restrictions' `
+            -NotePropertyValue @($existing + $restriction) `
+            -Force
+        $changed++
+    }
+    if ($changed -gt 0) {
+        [System.IO.File]::WriteAllText(
+            $SkusPath,
+            (ConvertTo-Json -InputObject $skus -Depth 100 -Compress),
+            [System.Text.UTF8Encoding]::new($false))
+    }
+    return $changed
+}
+
+function Set-ProofQuotaOverstatement {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $UsagesPath,
+
+        [Parameter(Mandatory)]
+        [ValidateRange(1, 400)]
+        [int] $ExtraVCpus
+    )
+
+    # The staged fault: the catalog claims more vCPUs than the subscription
+    # has, so that the plan places more VMs in a region than Azure accepts.
+    $document = [System.IO.File]::ReadAllText($UsagesPath) |
+        ConvertFrom-Json -Depth 50
+    $changed = 0
+    foreach ($row in @(Get-ProofValue -InputObject $document -Name 'value' -Default @())) {
+        $name = [string] (Get-ProofValue -InputObject (
+            Get-ProofValue -InputObject $row -Name 'name') -Name 'value' -Default '')
+        if ($name -ieq 'cores' -or $name -like '*Family') {
+            $row.limit = [long] $row.limit + $ExtraVCpus
+            $changed++
+        }
+    }
+    [System.IO.File]::WriteAllText(
+        $UsagesPath,
+        (ConvertTo-Json -InputObject $document -Depth 50 -Compress),
+        [System.Text.UTF8Encoding]::new($false))
+    return $changed
+}
+
+function New-ProofPassword {
+    [CmdletBinding()]
+    param()
+
+    $sets = @(
+        'ABCDEFGHJKLMNPQRSTUVWXYZ',
+        'abcdefghijkmnpqrstuvwxyz',
+        '23456789',
+        '!@#%^*-_=+'
+    )
+    $all = $sets -join ''
+    $characters = [System.Collections.Generic.List[char]]::new()
+    foreach ($set in $sets) {
+        $characters.Add($set[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32($set.Length)])
+    }
+    while ($characters.Count -lt 28) {
+        $characters.Add($all[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32($all.Length)])
+    }
+    for ($index = $characters.Count - 1; $index -gt 0; $index--) {
+        $other = [System.Security.Cryptography.RandomNumberGenerator]::GetInt32($index + 1)
+        $swap = $characters[$index]
+        $characters[$index] = $characters[$other]
+        $characters[$other] = $swap
+    }
+    return -join $characters
+}
+
+function New-ProofVmParametersJson {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Vm,
+
+        [Parameter(Mandatory)]
+        [string] $Password,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Tags
+    )
+
+    $document = [ordered]@{
+        '$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
+        contentVersion = '1.0.0.0'
+        parameters = [ordered]@{
+            vmName = @{ value = $Vm.Name }
+            location = @{ value = $Vm.Region }
+            zone = @{ value = $Vm.Zone }
+            vmSize = @{ value = $Vm.VmSize }
+            subnetId = @{ value = $Vm.SubnetId }
+            adminPassword = @{ value = $Password }
+            tags = @{ value = $Tags }
+        }
+    }
+    return ConvertTo-Json -InputObject $document -Depth 8
+}
+
+function Format-ProofSeconds {
+    param(
+        [AllowNull()]
+        [object] $Seconds
+    )
+
+    if ($null -eq $Seconds -or [double] $Seconds -lt 0) {
+        return '-'
+    }
+    return ([int] [math]::Round([double] $Seconds)).ToString(
+        [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Format-ProofSummary {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $State
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('# RISE-proef: VM''s maken uit eisen')
+    $lines.Add('')
+    $ready = [int] $State.ReadyVms
+    $required = [int] $State.RequiredVms
+    $verdict = if ($State.Passed) { 'GESLAAGD' } else { 'NIET GESLAAGD' }
+    $lines.Add(
+        "**Uitkomst: $verdict.** $ready van de $required gevraagde VM's stonden klaar " +
+        "na $(@($State.Rounds).Count) ronde(n). Geraamde kosten: " +
+        "$($State.EstimatedCost.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)) USD.")
+    $lines.Add('')
+    $lines.Add('## Eisen en netwerken')
+    $lines.Add('')
+    $lines.Add('- Per VM: 4 vCPU en 16 GiB geheugen, geen GPU. Geen maat, regio of zone is opgegeven.')
+    $lines.Add(
+        "- Aangewezen testnetwerken (een subnet per regio): $(@($State.RegionsUsed).Count) regio's: " +
+        ($State.RegionsUsed -join ', ') + '.')
+    if (@($State.RegionsDropped).Count -gt 0) {
+        $lines.Add(
+            '- Niet gebruikt, omdat het beleid ze niet toestaat: ' +
+            ($State.RegionsDropped -join ', ') + '.')
+    }
+    $lines.Add(
+        $(if ($State.InjectQuota) {
+            "- Gespeeld probleem: de catalogus claimde $($State.InjectedVCpus) vCPU quota meer per regio dan er is."
+        }
+        else {
+            '- Er is geen probleem gespeeld.'
+        }))
+    $lines.Add('')
+
+    foreach ($round in @($State.Rounds)) {
+        $lines.Add("## Ronde $($round.Number)")
+        $lines.Add('')
+        $lines.Add(
+            "Plan: $($round.PlanOutcome); $($round.PlanTotalVms) VM's gepland voor " +
+            "$($round.RequiredVms) gevraagde; verwachte prijs " +
+            "$($round.PlanCost.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)) $($round.Currency).")
+        $lines.Add('')
+        $lines.Add('| VM | Regio | Zone | Maat | Uitkomst | Seconden | Foutklasse | Foutcode |')
+        $lines.Add('|---|---|---|---|---|---|---|---|')
+        foreach ($result in @($round.Results)) {
+            $zone = if ($result.Zone -eq 'none') { 'geen' } else { $result.Zone }
+            $lines.Add(
+                "| $($result.Name) | $($result.Region) | $zone | $($result.VmSize) | " +
+                "$($result.Status) | $(Format-ProofSeconds -Seconds $result.Seconds) | " +
+                "$($result.Class) | $($result.Code) |")
+        }
+        $lines.Add('')
+        if (@($round.Exclusions).Count -gt 0) {
+            $lines.Add('Vastgelegd als beperking in de catalogus voor de volgende ronde:')
+            foreach ($exclusion in @($round.Exclusions)) {
+                $zone = if ($exclusion.Zone -eq 'none') { 'alle zones' } else { "zone $($exclusion.Zone)" }
+                $lines.Add("- $($exclusion.VmSize) in $($exclusion.Region) ($zone)")
+            }
+            $lines.Add('')
+        }
+    }
+
+    $lines.Add('## Beleidstest')
+    $lines.Add('')
+    $lines.Add($State.PolicyTest)
+    $lines.Add('')
+    $lines.Add('## Opruimen')
+    $lines.Add('')
+    $lines.Add($State.Cleanup)
+    $lines.Add('')
+    if (@($State.Notes).Count -gt 0) {
+        $lines.Add('## Opmerkingen')
+        $lines.Add('')
+        foreach ($note in @($State.Notes)) {
+            $lines.Add("- $note")
+        }
+        $lines.Add('')
+    }
+    return ($lines -join "`n")
+}
+
+function ConvertTo-ProofTagArguments {
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Tags
+    )
+
+    return @(
+        $Tags.Keys |
+            Sort-Object |
+            ForEach-Object { '{0}={1}' -f $_, $Tags[$_] }
+    )
+}
+
+function Get-ProofTags {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $RunTag,
+
+        [Parameter(Mandatory)]
+        [string] $DeleteAfter
+    )
+
+    return [ordered]@{
+        'rise-owner' = 'rise'
+        workload = 'rise'
+        'rise-purpose' = 'proof-vm'
+        'rise-run' = $RunTag
+        'delete-after' = $DeleteAfter
+    }
+}
+
+function New-ProofResult {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Vm,
+
+        [Parameter(Mandatory)]
+        [string] $Status,
+
+        [AllowNull()]
+        [object] $Seconds,
+
+        [AllowNull()]
+        [object] $Failure,
+
+        [bool] $PolicyNamed = $false
+    )
+
+    return [pscustomobject]@{
+        Name = $Vm.Name
+        Region = $Vm.Region
+        Zone = $Vm.Zone
+        VmSize = $Vm.VmSize
+        ResourceGroup = $Vm.ResourceGroup
+        PricePerHour = [decimal] $Vm.PricePerHour
+        Status = $Status
+        Seconds = $Seconds
+        Class = $(if ($null -ne $Failure) { $Failure.Class } else { '' })
+        Code = $(if ($null -ne $Failure) { $Failure.Code } else { '' })
+        PolicyNamed = $PolicyNamed
+    }
+}
+
+function Get-ProofAllowedLocations {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [string] $AssignmentName = 'rise-allowed-locations'
+    )
+
+    $assignment = Invoke-RiseAzJson `
+        -Arguments @(
+            'policy', 'assignment', 'show',
+            '--name', $AssignmentName,
+            '--output', 'json'
+        ) `
+        -SubscriptionId $SubscriptionId `
+        -AllowFailure
+    if (-not $assignment.Success) {
+        throw 'Het beleid met de toegestane regio''s is niet te lezen. De installatie moet eerst klaar zijn.'
+    }
+    $parameters = Get-ProofValue -InputObject $assignment.Data -Name 'parameters'
+    $list = Get-ProofValue -InputObject (
+        Get-ProofValue -InputObject $parameters -Name 'allowedLocations'
+    ) -Name 'value'
+    $names = @(
+        @($list) |
+            ForEach-Object { ([string] $_).Trim().ToLowerInvariant() } |
+            Where-Object { $_ } |
+            Sort-Object -Unique
+    )
+    if ($names.Count -eq 0) {
+        throw 'Het beleid noemt geen toegestane regio''s.'
+    }
+    return $names
+}
+
+function New-ProofNetwork {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Item,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Tags,
+
+        [switch] $WithoutNsg
+    )
+
+    # Test network of the proof: a resource group, a virtual network with one
+    # subnet and an NSG with the default rules only. No public address anywhere.
+    # The name carries the run, so it never exists yet: `az group create` would
+    # otherwise retag a group that belongs to someone else.
+    $existing = Invoke-RiseAz `
+        -Arguments @('group', 'exists', '--name', $Item.ResourceGroup, '--output', 'tsv') `
+        -SubscriptionId $SubscriptionId `
+        -AllowFailure
+    if (-not $existing.Success -or $existing.Output.Trim() -ne 'false') {
+        throw 'De resource group bestaat al of de controle erop mislukte; de proef maakt hem niet aan.'
+    }
+    $tagArguments = ConvertTo-ProofTagArguments -Tags $Tags
+    [void] (Invoke-RiseAz `
+        -Arguments (@(
+            'group', 'create',
+            '--name', $Item.ResourceGroup,
+            '--location', $Item.Region,
+            '--tags'
+        ) + $tagArguments + @('--output', 'none')) `
+        -SubscriptionId $SubscriptionId `
+        -TimeoutSeconds 300)
+    if (-not $WithoutNsg) {
+        [void] (Invoke-RiseAz `
+            -Arguments (@(
+                'network', 'nsg', 'create',
+                '--resource-group', $Item.ResourceGroup,
+                '--name', $Item.Nsg,
+                '--location', $Item.Region,
+                '--tags'
+            ) + $tagArguments + @('--output', 'none')) `
+            -SubscriptionId $SubscriptionId `
+            -TimeoutSeconds 300)
+    }
+    [void] (Invoke-RiseAz `
+        -Arguments (@(
+            'network', 'vnet', 'create',
+            '--resource-group', $Item.ResourceGroup,
+            '--name', $Item.VirtualNetwork,
+            '--location', $Item.Region,
+            '--address-prefixes', $Item.AddressSpace,
+            '--subnet-name', $Item.Subnet,
+            '--subnet-prefixes', $Item.SubnetPrefix,
+            '--tags'
+        ) + $tagArguments + @('--output', 'none')) `
+        -SubscriptionId $SubscriptionId `
+        -TimeoutSeconds 300)
+    if (-not $WithoutNsg) {
+        [void] (Invoke-RiseAz `
+            -Arguments @(
+                'network', 'vnet', 'subnet', 'update',
+                '--resource-group', $Item.ResourceGroup,
+                '--vnet-name', $Item.VirtualNetwork,
+                '--name', $Item.Subnet,
+                '--network-security-group', $Item.Nsg,
+                '--output', 'none'
+            ) `
+            -SubscriptionId $SubscriptionId `
+            -TimeoutSeconds 300)
+    }
+}
+
+function Invoke-ProofVmRound {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object[]] $Vms,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [string] $TemplatePath,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Tags,
+
+        [Parameter(Mandatory)]
+        [string] $Password,
+
+        [ValidateRange(0.005, 120)]
+        [double] $TimeoutMinutes = 25,
+
+        [ValidateRange(0, 300)]
+        [int] $PollSeconds = 20
+    )
+
+    # One ARM deployment per VM, started without waiting, so that a refusal
+    # of one VM never blocks another. The result per VM comes from Azure.
+    $results = [System.Collections.Generic.List[object]]::new()
+    $pending = [System.Collections.Generic.List[object]]::new()
+    foreach ($vm in $Vms) {
+        $parameterArgument = New-RiseJsonArgument -Json (
+            New-ProofVmParametersJson -Vm $vm -Password $Password -Tags $Tags)
+        $submitted = [datetime]::UtcNow
+        $submit = Invoke-RiseAz `
+            -Arguments @(
+                'deployment', 'group', 'create',
+                '--resource-group', $vm.ResourceGroup,
+                '--name', $vm.Name,
+                '--template-file', $TemplatePath,
+                '--parameters', $parameterArgument,
+                '--no-wait',
+                '--output', 'none'
+            ) `
+            -SubscriptionId $SubscriptionId `
+            -AllowFailure `
+            -TimeoutSeconds 180
+        if ($submit.Success) {
+            $pending.Add([pscustomobject]@{ Vm = $vm; Submitted = $submitted })
+        }
+        else {
+            $failureText = [string] $submit.FailureText
+            $results.Add((New-ProofResult `
+                -Vm $vm `
+                -Status 'mislukt' `
+                -Seconds 0 `
+                -Failure (Get-ProofFailureClass -Text $failureText) `
+                -PolicyNamed ($failureText -match 'rise-allowed-locations')))
+        }
+    }
+
+    $deadline = [datetime]::UtcNow.AddMinutes($TimeoutMinutes)
+    while ($pending.Count -gt 0 -and [datetime]::UtcNow -lt $deadline) {
+        Start-Sleep -Seconds $PollSeconds
+        foreach ($group in @(
+            $pending | ForEach-Object { $_.Vm.ResourceGroup } | Sort-Object -Unique
+        )) {
+            $list = Invoke-RiseAzJson `
+                -Arguments @(
+                    'deployment', 'group', 'list',
+                    '--resource-group', $group,
+                    '--output', 'json'
+                ) `
+                -SubscriptionId $SubscriptionId `
+                -AllowFailure
+            if (-not $list.Success) {
+                continue
+            }
+            foreach ($deployment in @($list.Data)) {
+                $name = [string] (Get-ProofValue -InputObject $deployment -Name 'name' -Default '')
+                $entry = @($pending | Where-Object {
+                    $_.Vm.ResourceGroup -eq $group -and $_.Vm.Name -eq $name
+                }) | Select-Object -First 1
+                if ($null -eq $entry) {
+                    continue
+                }
+                $properties = Get-ProofValue -InputObject $deployment -Name 'properties'
+                $state = [string] (Get-ProofValue -InputObject $properties -Name 'provisioningState' -Default '')
+                if ($state -notin @('Succeeded', 'Failed', 'Canceled')) {
+                    continue
+                }
+                $seconds = ([datetime]::UtcNow - $entry.Submitted).TotalSeconds
+                $duration = [string] (Get-ProofValue -InputObject $properties -Name 'duration' -Default '')
+                if ($duration) {
+                    try {
+                        $seconds = [System.Xml.XmlConvert]::ToTimeSpan($duration).TotalSeconds
+                    }
+                    catch {
+                        $seconds = ([datetime]::UtcNow - $entry.Submitted).TotalSeconds
+                    }
+                }
+                if ($state -eq 'Succeeded') {
+                    $results.Add((New-ProofResult `
+                        -Vm $entry.Vm -Status 'geslaagd' -Seconds $seconds -Failure $null))
+                }
+                else {
+                    $errorText = ConvertTo-Json `
+                        -InputObject (Get-ProofValue -InputObject $properties -Name 'error') `
+                        -Depth 12 `
+                        -Compress
+                    $results.Add((New-ProofResult `
+                        -Vm $entry.Vm `
+                        -Status 'mislukt' `
+                        -Seconds $seconds `
+                        -Failure (Get-ProofFailureClass -Text $errorText) `
+                        -PolicyNamed ($errorText -match 'rise-allowed-locations')))
+                }
+                [void] $pending.Remove($entry)
+            }
+        }
+    }
+    foreach ($entry in @($pending)) {
+        $results.Add((New-ProofResult `
+            -Vm $entry.Vm `
+            -Status 'mislukt' `
+            -Seconds (([datetime]::UtcNow - $entry.Submitted).TotalSeconds) `
+            -Failure ([pscustomobject]@{ Class = 'timeout'; Code = 'tijdslimiet' })))
+    }
+    return @($results | Sort-Object Name)
+}
+
+function Invoke-ProofRounds {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateRange(1, 14)]
+        [int] $RequiredVms,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [scriptblock] $Collect,
+
+        [Parameter(Mandatory)]
+        [scriptblock] $Plan,
+
+        [Parameter(Mandatory)]
+        [scriptblock] $RunVms,
+
+        [switch] $InjectQuotaFailure,
+
+        [ValidateRange(1, 400)]
+        [int] $InjectedVCpus = 20,
+
+        [ValidateRange(1, 5)]
+        [int] $MaxRounds = 3,
+
+        [ValidateRange(1, 20)]
+        [int] $MaxTotalVms = 20,
+
+        [ValidateRange(0, 5)]
+        [int] $ReservedVms = 1,
+
+        [ValidateRange(1, 240)]
+        [double] $MaxMinutes = 45,
+
+        [decimal] $MaxPlanCost = 8
+    )
+
+    # The loop of the proof: collect, plan, create, read the refusals, record
+    # them, plan again for what is missing. $Collect, $Plan and $RunVms do the
+    # work that touches Azure or the planner. A VM whose outcome is unknown
+    # (a time limit) counts as alive: it may still appear. ReservedVms keeps
+    # room for the VM that the policy test may still create.
+    $rounds = [System.Collections.Generic.List[object]]::new()
+    $notes = [System.Collections.Generic.List[string]]::new()
+    $exclusions = [System.Collections.Generic.List[object]]::new()
+    $subscription = $SubscriptionId.Trim().ToLowerInvariant()
+    $started = [datetime]::UtcNow
+    $ready = 0
+    $unknown = 0
+    $planned = 0
+    $costSoFar = [decimal] 0
+    $fatal = $false
+    for ($number = 1; $number -le $MaxRounds -and $ready -lt $RequiredVms; $number++) {
+        if ($number -gt 1 -and ([datetime]::UtcNow - $started).TotalMinutes -gt $MaxMinutes) {
+            $notes.Add("Ronde ${number}: de tijd voor nieuwe rondes is op ($MaxMinutes minuten); de proef stopt.")
+            break
+        }
+        $catalog = [string] (& $Collect $number)
+        foreach ($exclusion in $exclusions) {
+            $path = Join-Path $catalog (Join-Path $subscription (Join-Path $exclusion.Region 'skus.json'))
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                [void] (Add-ProofCatalogExclusion `
+                    -SkusPath $path `
+                    -Region $exclusion.Region `
+                    -VmSize $exclusion.VmSize `
+                    -Zone $exclusion.Zone)
+            }
+        }
+        $inject = $InjectQuotaFailure -and $number -eq 1
+        if ($inject) {
+            $rows = 0
+            foreach ($file in @(Get-ChildItem -LiteralPath $catalog -Recurse -Filter 'usages.json' -File)) {
+                $rows += Set-ProofQuotaOverstatement -UsagesPath $file.FullName -ExtraVCpus $InjectedVCpus
+            }
+            $notes.Add(
+                "Ronde 1: in de catalogus staat $InjectedVCpus vCPU quota meer per regio dan er is ($rows rijen aangepast).")
+        }
+
+        $need = $RequiredVms - $ready
+        $share = if ($inject) { 0.75 } else { 0.6 }
+        $proofPlan = ConvertFrom-ProofPlan `
+            -PlanJson ([string] (& $Plan $number $need $catalog $share)) `
+            -StartIndex $planned
+        $round = [pscustomobject]@{
+            Number = $number
+            RequiredVms = $need
+            PlanOutcome = $proofPlan.Outcome
+            PlanTotalVms = $proofPlan.TotalVms
+            PlanCost = $proofPlan.ExpectedCost
+            Currency = $proofPlan.Currency
+            StartedUtc = [datetime]::UtcNow
+            Results = @()
+            Exclusions = @()
+        }
+        $rounds.Add($round)
+        if ($proofPlan.Outcome -ieq 'infeasible' -or $proofPlan.Vms.Count -eq 0) {
+            $notes.Add("Ronde ${number}: het plan vindt geen verdeling die past; de proef stopt.")
+            break
+        }
+        if ($ready + $unknown + $proofPlan.Vms.Count + $ReservedVms -gt $MaxTotalVms) {
+            $notes.Add("Ronde ${number}: het plan zou boven de grens van $MaxTotalVms VM's uitkomen (geslaagde en onbekende VM's en de ruimte voor de beleidstest meegeteld); de proef stopt.")
+            break
+        }
+        if ($costSoFar + $proofPlan.ExpectedCost -gt $MaxPlanCost) {
+            $notes.Add("Ronde ${number}: de geraamde prijs van alle plannen samen ligt boven de grens van de proef; de proef stopt.")
+            break
+        }
+
+        $planned += $proofPlan.Vms.Count
+        $costSoFar += $proofPlan.ExpectedCost
+        $results = @(& $RunVms $proofPlan.Vms)
+        $round.Results = $results
+        $ready += @($results | Where-Object { $_.Status -eq 'geslaagd' }).Count
+        $unknown += @($results | Where-Object { $_.Class -eq 'timeout' }).Count
+
+        $roundExclusions = [System.Collections.Generic.List[object]]::new()
+        foreach ($result in @($results | Where-Object { $_.Status -ne 'geslaagd' })) {
+            if ($result.Class -in @('policy', 'authorization', 'marketplace')) {
+                $fatal = $true
+            }
+            $exclusion = Get-ProofExclusion `
+                -Class $result.Class `
+                -Region $result.Region `
+                -VmSize $result.VmSize `
+                -Zone $result.Zone
+            if ($null -ne $exclusion -and -not @($exclusions | Where-Object {
+                $_.Region -eq $exclusion.Region -and
+                $_.VmSize -eq $exclusion.VmSize -and
+                $_.Zone -eq $exclusion.Zone
+            })) {
+                $exclusions.Add($exclusion)
+                $roundExclusions.Add($exclusion)
+            }
+        }
+        $round.Exclusions = @($roundExclusions)
+        if ($fatal) {
+            $notes.Add("Ronde ${number}: een weigering door beleid, rechten of de voorwaarden van de image kan RISE niet omzeilen; de proef stopt.")
+            break
+        }
+        if ($ready -lt $RequiredVms -and
+            $roundExclusions.Count -eq 0 -and
+            @($results | Where-Object { $_.Status -eq 'geslaagd' }).Count -eq 0) {
+            $notes.Add("Ronde ${number}: geen VM geslaagd en geen nieuwe beperking te leren; een nieuwe ronde zou hetzelfde plan geven.")
+            break
+        }
+    }
+    if ($ready -lt $RequiredVms -and $rounds.Count -ge $MaxRounds) {
+        $notes.Add("De proef stopte na $MaxRounds rondes met $ready van de $RequiredVms VM's.")
+    }
+
+    return [pscustomobject]@{
+        Rounds = @($rounds)
+        ReadyVms = $ready
+        PlannedVms = $planned
+        Exclusions = @($exclusions)
+        Notes = @($notes)
+        Fatal = $fatal
+    }
+}
+
+function Invoke-ProofPolicyTest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [string[]] $AllowedLocations,
+
+        [Parameter(Mandatory)]
+        [string] $RunTag,
+
+        [Parameter(Mandatory)]
+        [string] $TemplatePath,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Tags,
+
+        [Parameter(Mandatory)]
+        [string] $Password,
+
+        [ValidateRange(0, 300)]
+        [int] $PollSeconds = 15
+    )
+
+    # P-13: a tagged VM in a region outside the list of the policy. Azure must
+    # refuse it before it allocates anything.
+    $groups = [System.Collections.Generic.List[string]]::new()
+    $outcome = [pscustomobject]@{
+        Verdict = 'overgeslagen'
+        Region = ''
+        Class = ''
+        Code = ''
+        Groups = @()
+        Detail = 'Er was geen regio buiten de lijst met een bruikbaar testnetwerk.'
+    }
+    $locations = Invoke-RiseAzJson `
+        -Arguments @('account', 'list-locations', '--output', 'json') `
+        -SubscriptionId $SubscriptionId `
+        -AllowFailure
+    if (-not $locations.Success) {
+        $outcome.Detail = 'De lijst met regio''s van Azure was niet te lezen.'
+        return $outcome
+    }
+    $allowed = @($AllowedLocations | ForEach-Object { $_.ToLowerInvariant() })
+    $candidates = @(
+        @($locations.Data) |
+            Where-Object {
+                [string] (Get-ProofValue -InputObject (
+                    Get-ProofValue -InputObject $_ -Name 'metadata') -Name 'regionType' -Default '') -eq 'Physical' -and
+                [string] (Get-ProofValue -InputObject $_ -Name 'name' -Default '') -notin $allowed
+            } |
+            Sort-Object `
+                @{ Expression = {
+                    if ([string] (Get-ProofValue -InputObject (
+                        Get-ProofValue -InputObject $_ -Name 'metadata') -Name 'geographyGroup' -Default '') -eq 'US') { 0 } else { 1 }
+                } }, `
+                @{ Expression = { [string] (Get-ProofValue -InputObject $_ -Name 'name' -Default '') } } |
+            Select-Object -First 3
+    )
+    foreach ($candidate in $candidates) {
+        $region = [string] (Get-ProofValue -InputObject $candidate -Name 'name')
+        $item = @(Get-ProofLayout `
+            -Regions @($region) `
+            -SubscriptionId $SubscriptionId `
+            -RunTag $RunTag `
+            -AddressBase '10.201')[0]
+        $groups.Add($item.ResourceGroup)
+        try {
+            New-ProofNetwork `
+                -Item $item `
+                -SubscriptionId $SubscriptionId `
+                -Tags $Tags `
+                -WithoutNsg
+        }
+        catch {
+            continue
+        }
+        $vm = [pscustomobject]@{
+            Index = 0
+            Name = 'riseproof-policy'
+            Region = $region
+            Zone = 'none'
+            VmSize = 'Standard_D2s_v5'
+            Family = ''
+            VCpus = 2
+            SubnetId = $item.SubnetId
+            ResourceGroup = $item.ResourceGroup
+            PricePerHour = [decimal] 0
+        }
+        $result = @(Invoke-ProofVmRound `
+            -Vms @($vm) `
+            -SubscriptionId $SubscriptionId `
+            -TemplatePath $TemplatePath `
+            -Tags $Tags `
+            -Password $Password `
+            -TimeoutMinutes 10 `
+            -PollSeconds $PollSeconds)[0]
+        $outcome.Region = $region
+        $outcome.Class = $result.Class
+        $outcome.Code = $result.Code
+        if ($result.Status -eq 'geslaagd') {
+            $outcome.Verdict = 'toegestaan'
+            $outcome.Detail = "Een VM met de tag workload=rise kwam in $region, buiten de lijst van het beleid. Het beleid werkt niet zoals bedoeld."
+        }
+        elseif ($result.Class -eq 'policy' -and $result.PolicyNamed) {
+            $outcome.Verdict = 'geweigerd'
+            $outcome.Detail = "Een VM met de tag workload=rise in $region, buiten de lijst van het beleid, is geweigerd door het beleid rise-allowed-locations ($($result.Code))."
+        }
+        elseif ($result.Class -eq 'policy') {
+            $outcome.Verdict = 'onbeslist'
+            $outcome.Detail = "De aanvraag in $region is door een ander beleid dan rise-allowed-locations geweigerd; het beleid van de proef is daarmee niet beproefd."
+        }
+        else {
+            $outcome.Verdict = 'onbeslist'
+            $outcome.Detail = "De aanvraag in $region mislukte om een andere reden (klasse $($result.Class)); het beleid is daarmee niet beproefd."
+        }
+        break
+    }
+    $outcome.Groups = @($groups)
+    return $outcome
+}
+
+function Remove-ProofGroups {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [string[]] $Names,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [string] $RunTag = '',
+
+        [ValidateRange(0.005, 120)]
+        [double] $TimeoutMinutes = 20,
+
+        [ValidateRange(0, 300)]
+        [int] $PollSeconds = 15
+    )
+
+    # Deletes only groups that carry the RISE tags of this proof, and with
+    # -RunTag only the groups of that run. A group that cannot be read counts
+    # as failed: absence must be confirmed, never assumed.
+    $requested = [System.Collections.Generic.List[string]]::new()
+    $skipped = [System.Collections.Generic.List[string]]::new()
+    $failed = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in @($Names | Where-Object { $_ } | Sort-Object -Unique)) {
+        if ($name -notlike 'rg-riseproof-*') {
+            $skipped.Add($name)
+            continue
+        }
+        $show = Invoke-RiseAzJson `
+            -Arguments @('group', 'show', '--name', $name, '--output', 'json') `
+            -SubscriptionId $SubscriptionId `
+            -AllowFailure
+        if (-not $show.Success) {
+            if (-not $show.NotFound) {
+                $failed.Add($name)
+            }
+            continue
+        }
+        $tags = Get-ProofValue -InputObject $show.Data -Name 'tags'
+        if ((Get-ProofValue -InputObject $tags -Name 'rise-owner') -ne 'rise' -or
+            (Get-ProofValue -InputObject $tags -Name 'rise-purpose') -ne 'proof-vm' -or
+            ($RunTag -and (Get-ProofValue -InputObject $tags -Name 'rise-run') -ne $RunTag)) {
+            $skipped.Add($name)
+            continue
+        }
+        $delete = Invoke-RiseAz `
+            -Arguments @('group', 'delete', '--name', $name, '--yes', '--no-wait') `
+            -SubscriptionId $SubscriptionId `
+            -AllowFailure `
+            -TimeoutSeconds 120
+        if ($delete.Success) {
+            $requested.Add($name)
+        }
+        else {
+            $failed.Add($name)
+        }
+    }
+
+    $remaining = [System.Collections.Generic.List[string]]::new($requested)
+    $deadline = [datetime]::UtcNow.AddMinutes($TimeoutMinutes)
+    while ($remaining.Count -gt 0 -and [datetime]::UtcNow -lt $deadline) {
+        foreach ($name in @($remaining)) {
+            $exists = Invoke-RiseAz `
+                -Arguments @('group', 'exists', '--name', $name, '--output', 'tsv') `
+                -SubscriptionId $SubscriptionId `
+                -AllowFailure
+            if ($exists.Success -and $exists.Output.Trim() -eq 'false') {
+                [void] $remaining.Remove($name)
+            }
+        }
+        if ($remaining.Count -gt 0) {
+            Start-Sleep -Seconds $PollSeconds
+        }
+    }
+    return [pscustomobject]@{
+        Requested = @($requested)
+        Remaining = @($remaining)
+        Skipped = @($skipped)
+        Failed = @($failed)
+    }
+}
+
+function Get-ProofExpiredGroups {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [datetime] $TodayUtc,
+
+        [string] $ExcludeRunTag = ''
+    )
+
+    # A group of an earlier run of this proof: it has the RISE tags and a
+    # rise-run tag, and its delete-after is today or earlier. The image
+    # proofs have no rise-run tag, so they never match.
+    $list = Invoke-RiseAzJson `
+        -Arguments @(
+            'group', 'list',
+            '--tag', 'rise-purpose=proof-vm',
+            '--output', 'json'
+        ) `
+        -SubscriptionId $SubscriptionId `
+        -AllowFailure
+    if (-not $list.Success) {
+        throw 'De resource groups van eerdere proeven zijn niet te lezen.'
+    }
+    $expired = foreach ($group in @($list.Data)) {
+        $name = [string] (Get-ProofValue -InputObject $group -Name 'name' -Default '')
+        $tags = Get-ProofValue -InputObject $group -Name 'tags'
+        $text = [string] (Get-ProofValue -InputObject $tags -Name 'delete-after' -Default '')
+        $run = [string] (Get-ProofValue -InputObject $tags -Name 'rise-run' -Default '')
+        $date = [datetime]::MinValue
+        if ($name -like 'rg-riseproof-*' -and
+            $run -and
+            $run -ne $ExcludeRunTag -and
+            (Get-ProofValue -InputObject $tags -Name 'rise-owner') -eq 'rise' -and
+            [datetime]::TryParseExact(
+                $text,
+                'yyyy-MM-dd',
+                [System.Globalization.CultureInfo]::InvariantCulture,
+                [System.Globalization.DateTimeStyles]::AssumeUniversal,
+                [ref] $date) -and
+            $date.Date -le $TodayUtc.Date) {
+            $name
+        }
+    }
+    return @($expired)
+}
+
+function Get-ProofRunGroups {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [string] $RunTag
+    )
+
+    $list = Invoke-RiseAzJson `
+        -Arguments @(
+            'group', 'list',
+            '--tag', "rise-run=$RunTag",
+            '--output', 'json'
+        ) `
+        -SubscriptionId $SubscriptionId `
+        -AllowFailure
+    if (-not $list.Success) {
+        throw 'De resource groups van deze run zijn niet te lezen.'
+    }
+    return @(
+        @($list.Data) |
+            ForEach-Object { [string] (Get-ProofValue -InputObject $_ -Name 'name' -Default '') } |
+            Where-Object { $_ -like 'rg-riseproof-*' }
+    )
+}
+
+function Get-ProofCostEstimate {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Rounds,
+
+        [Parameter(Mandatory)]
+        [datetime] $EndUtc
+    )
+
+    # A VM that was created costs its hourly price from the start of its round
+    # until the cleanup begins. A refused VM costs nothing.
+    $total = [decimal] 0
+    foreach ($round in $Rounds) {
+        $hours = [math]::Max(0, ($EndUtc - $round.StartedUtc).TotalHours)
+        foreach ($result in @($round.Results)) {
+            if ($result.Status -eq 'geslaagd') {
+                $total += [decimal] $result.PricePerHour * [decimal] $hours
+            }
+        }
+    }
+    return [math]::Round($total, 2)
+}
+
+Export-ModuleMember -Function @(
+    'Add-ProofCatalogExclusion',
+    'ConvertFrom-ProofPlan',
+    'Format-ProofSummary',
+    'Get-ProofAllowedLocations',
+    'Get-ProofCostEstimate',
+    'Get-ProofExclusion',
+    'Get-ProofExpiredGroups',
+    'Get-ProofFailureClass',
+    'Get-ProofLayout',
+    'Get-ProofRunGroups',
+    'Get-ProofTags',
+    'Invoke-ProofPolicyTest',
+    'Invoke-ProofRounds',
+    'Invoke-ProofVmRound',
+    'New-ProofNetwork',
+    'New-ProofPassword',
+    'New-ProofRequirementsJson',
+    'New-ProofSubnetsJson',
+    'New-ProofVmParametersJson',
+    'Remove-ProofGroups',
+    'Set-ProofQuotaOverstatement'
+)
