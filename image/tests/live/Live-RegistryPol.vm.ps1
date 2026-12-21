@@ -21,8 +21,7 @@ $groupPolicyRoot = Join-Path $env:SystemRoot 'System32\GroupPolicy'
 $machineDirectory = Join-Path $groupPolicyRoot 'Machine'
 $polPath = Join-Path $machineDirectory 'Registry.pol'
 $gptPath = Join-Path $groupPolicyRoot 'gpt.ini'
-# De Registry-extensie en de beheerextensie voor de computer (MS-GPREG, Standards Assignments).
-$gptText = "[General]`r`ngPCMachineExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]`r`nVersion=1`r`n"
+# De Registry-extensie en de beheerextensie voor de computer staan in Update-RiseGptIni.
 
 function Write-Measurement {
     param([string] $Text)
@@ -321,7 +320,7 @@ try {
             Assert-Equal 0 $first.ExitCode 'gpupdate zonder gpt.ini'
             $problems = @(Test-LiveSettings -Settings $settings)
             Write-Measurement ("Registry.pol zonder gpt.ini: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
-            [System.IO.File]::WriteAllText($gptPath, $gptText, [System.Text.Encoding]::ASCII)
+            $null = Update-RiseGptIni -Path $gptPath -Scope machine
             if ($problems.Count -gt 0) {
                 $second = Invoke-GpUpdate
                 Assert-Equal 0 $second.ExitCode 'gpupdate met gpt.ini'
@@ -333,7 +332,9 @@ try {
             }
         }
         else {
-            Write-Measurement 'gpt.ini bestond al en wordt niet aangepast'
+            # De route van de eerste start op een computer die al een lokaal beleid heeft (hier van AppLocker).
+            $gpt = Update-RiseGptIni -Path $gptPath -Scope machine
+            Write-Measurement ("gpt.ini bestond al; Update-RiseGptIni: lijst gewijzigd {0}; versie {1} naar {2}" -f $gpt.ListChanged, $gpt.OldVersion, $gpt.NewVersion)
             $only = Invoke-GpUpdate
             Assert-Equal 0 $only.ExitCode 'gpupdate'
         }
@@ -429,11 +430,12 @@ try {
             Assert-Equal 0 $first.ExitCode 'gpupdate zonder gpt.ini'
             $problems = @(Test-LiveSettings -Settings $settings)
             Write-Measurement ("computer zonder lokaal beleid, Registry.pol zonder gpt.ini: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
-            [System.IO.File]::WriteAllText($gptPath, $gptText, [System.Text.Encoding]::ASCII)
+            $gpt = Update-RiseGptIni -Path $gptPath -Scope machine
+            Write-Measurement ("computer zonder lokaal beleid; Update-RiseGptIni: lijst gewijzigd {0}; versie {1} naar {2}" -f $gpt.ListChanged, $gpt.OldVersion, $gpt.NewVersion)
             $second = Invoke-GpUpdate
             Assert-Equal 0 $second.ExitCode 'gpupdate met gpt.ini'
             $problems = @(Test-LiveSettings -Settings $settings)
-            Write-Measurement ("computer zonder lokaal beleid, Registry.pol met gpt.ini: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
+            Write-Measurement ("computer zonder lokaal beleid, Registry.pol met gpt.ini van Update-RiseGptIni: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
             Assert-LiveSettings -Settings $settings -Message 'op een computer zonder lokaal beleid, met gpt.ini'
         }
         finally {

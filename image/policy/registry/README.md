@@ -50,6 +50,18 @@ ConvertTo-RiseRegistryPol -Settings $settings -Scope nonadmin -Path .\uit\gpo\no
 - `ConvertTo-RiseRegistryPol` schrijft alleen de instellingen van de gekozen scope. De volgorde is vast, dus dezelfde invoer geeft dezelfde bytes op Windows PowerShell 5.1 en PowerShell 7. Met `-WhatIf` schrijft de functie niets.
 - `Read-RiseRegistryPol` leest een bestand terug, voor tests en voor de probe. Het leest ook bestanden van andere schrijvers, zoals het `Registry.pol` van Windows zelf met regels van het type `REG_NONE`.
 - `Merge-RiseRegistryPol -Path <doel> -Source <bestand van RISE>` zet de regels van RISE achter een bestaand `Registry.pol` en laat het bestaande ongewijzigd. Is er nog geen doel, dan wordt het een kopie van de bron. De functie controleert de bron volledig en weigert een doel dat geen `Registry.pol` is. Met `-WhatIf` schrijft ze niets. Dit is de volgorde die de live-test als werkend heeft gemeten (zie Live gemeten).
+- `Update-RiseGptIni -Path <gpt.ini> -Scope machine|nonadmin` zorgt dat `gpt.ini` de Registry-extensie noemt en verhoogt het versienummer. `machine` is de computer (`gPCMachineExtensionNames`, de lage helft van `Version`). `nonadmin` is een laag voor gebruikers (`gPCUserExtensionNames`, de hoge helft). Een bestaande lijst blijft zoals ze is, want AppLocker schrijft er ook in. Een nieuw bestand krijgt de tekst die de live-tests als werkend hebben gemeten. De functie weigert een lijst of versie die ze niet begrijpt en laat het bestand dan ongewijzigd. Met `-WhatIf` schrijft ze niets.
+
+Zo zet een live-test het beleid op een computer neer (de eerste start kan dezelfde twee stappen nemen):
+
+```powershell
+$machine = Join-Path $env:SystemRoot 'System32\GroupPolicy'
+Merge-RiseRegistryPol -Path (Join-Path $machine 'Machine\Registry.pol') -Source .\uit\gpo\machine\Registry.pol
+Update-RiseGptIni -Path (Join-Path $machine 'gpt.ini') -Scope machine
+gpupdate /target:computer /force
+```
+
+Een laag voor gebruikers staat in `System32\GroupPolicyUsers\<SID>` (`S-1-5-32-545` voor niet-beheerders): `User\Registry.pol` en `gpt.ini`, met `-Scope nonadmin`.
 
 ## Keuzes
 
@@ -61,7 +73,13 @@ ConvertTo-RiseRegistryPol -Settings $settings -Scope nonadmin -Path .\uit\gpo\no
 
 ## Live gemeten
 
-Twee live-tests laten de echte Group Policy-engine van Windows ons `Registry.pol` lezen: `Live-RegistryPol.vm.ps1` (computer) en `Live-RegistryPol-Layers.vm.ps1` (lagen voor gebruikers). Ze lopen alleen in de workflow `image-live-tests.yml`, op de wegwerp-runner van GitHub (Windows Server 2025, gemeten op 21 december 2026), nooit lokaal. Ze zetten alleen testsleutels (`RiseLiveTest` en `RiseLiveTestOutside`), nooit een echte instelling van RISE. Na elke test staat het lokale beleid van de runner weer zoals het was.
+Twee live-tests laten de echte Group Policy-engine van Windows ons `Registry.pol` lezen: `Live-RegistryPol.vm.ps1` (computer) en `Live-RegistryPol-Layers.vm.ps1` (lagen voor gebruikers). Ze lopen alleen in de workflow `image-live-tests.yml`, op de wegwerp-runner van GitHub (Windows Server 2025, gemeten op 21 december 2026), nooit lokaal. Ze zetten alleen testsleutels (`RiseLiveTest`, `RiseLiveTestOutside`), nooit een echte instelling van RISE. Na elke test staat het lokale beleid van de runner weer zoals het was.
+
+Er zijn drie soorten plaatsen voor een waarde. Dit zijn de namen in deze tekst:
+
+- `Policies`: de sleutel `Software\Policies` (HKLM of HKCU). Hier staan de meeste instellingen van RISE.
+- `CurrentVersion\Policies`: het oude beleidspad `Software\Microsoft\Windows\CurrentVersion\Policies`. Hier staan de beperkingen van de shell (Taakbeheer, Uitvoeren, registertools) en drie Paint-instellingen.
+- Buiten beide: bijvoorbeeld `DeviceGuard`, `Lsa` en een deel van Office (`PackagerPrompt`).
 
 De runner heeft alleen een beheerder. Voor de laag van de studenten maakt de test een tijdelijk lokaal account zonder beheerrechten. Dat account meldt zich aan via Remote Desktop op dezelfde machine (127.0.0.1). Een proces met andere gegevens in de sessie van de beheerder (`Start-Process -Credential`) werkt niet: `gpupdate` geeft dan `User Policy Update Failed` (de oorzaak is niet onderzocht).
 
@@ -73,32 +91,36 @@ De runner heeft alleen een beheerder. Voor de laag van de studenten maakt de tes
 | Lijsten | Een lijst met genummerde waarden (de vorm van de Edge-lijsten) en een lege lijst werken. |
 | Bestaand beleid | De live-test van AppLocker draait eerder in dezelfde job. Die zet met `Set-AppLockerPolicy` een leeg beleid. Daardoor had de runner al een lokaal beleid: een `Registry.pol` met één regel van het type `REG_NONE` (sleutel `SrpV2`) en een `gpt.ini` met de Registry-extensie. De regels van RISE komen erachter (`Merge-RiseRegistryPol`). De engine leest beide blokken. |
 | Conflict | Staat dezelfde waarde in twee blokken, dan wint het laatste blok. |
-| Tweede toepassing | Een kortere lijst laat de oude regel niet staan. Een waarde die wegvalt onder `Policies` verdwijnt. |
-| Beleid weghalen | De waarden onder `Policies` verdwijnen. |
-| Sleutel buiten `Policies` | De waarde blijft staan na een tweede toepassing zonder die waarde en na het weghalen van het beleid. De engine ruimt die niet op. |
+| Tweede toepassing | Een kortere lijst laat de oude regel niet staan. Een waarde die wegvalt onder `Policies` of onder `CurrentVersion\Policies` verdwijnt. Een waarde die wegvalt buiten beide blijft staan. |
+| Beleid weghalen | De waarden onder `Policies` en onder `CurrentVersion\Policies` verdwijnen. De waarden buiten beide blijven staan: de engine ruimt die niet op. |
 | `gpt.ini` zonder extensielijst | Het beleid is dan niet te zien: de waarde ontbreekt. De lijst met de Registry-extensie is nodig. |
-| Computer zonder lokaal beleid (`Registry.pol` en `gpt.ini` tijdelijk weg) | Alleen `Registry.pol`: geen van de 15 waarden komt in het register. Met `gpt.ini` komen alle 15. Die `gpt.ini` (ASCII, CRLF) is `[General]`, `gPCMachineExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]` en `Version=1`. De map `GroupPolicy\Machine` bestond nog. |
-| `Set-AppLockerPolicy` na de regels van RISE | De 15 regels van RISE blijven in `Registry.pol` staan en blijven werken. AppLocker zet het versienummer in `gpt.ini` één hoger (2 naar 3) en laat de extensielijst staan. Eerst AppLocker en dan RISE werkt ook (zie Bestaand beleid). |
-
-De metingen onder `Policies` gelden voor `HKLM\SOFTWARE\Policies\RiseLiveTest`.
+| Computer zonder lokaal beleid (`Registry.pol` en `gpt.ini` tijdelijk weg) | Alleen `Registry.pol`: geen van de 17 waarden komt in het register. Met `gpt.ini` komen alle 17. Die `gpt.ini` (ASCII, CRLF) is `[General]`, `gPCMachineExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]` en `Version=1`. De map `GroupPolicy\Machine` bestond nog. |
+| `Set-AppLockerPolicy` na de regels van RISE | De 17 regels van RISE blijven in `Registry.pol` staan en blijven werken. AppLocker zet het versienummer in `gpt.ini` één hoger (2 naar 3) en laat de extensielijst staan. Eerst AppLocker en dan RISE werkt ook (zie Bestaand beleid). |
 
 ### Lagen voor gebruikers
 
+De testlaag heeft 6 waarden: 4 onder `Policies`, 1 onder `CurrentVersion\Policies` en 1 buiten beide.
+
 | Onderwerp | Uitkomst |
 |---|---|
-| Laag Beheerders (S-1-5-32-544) zonder `gpt.ini` | Geen van de 5 testwaarden komt in HKCU (4 onder `Policies`, 1 erbuiten). |
-| Laag Beheerders met `gpt.ini` | Alle 5 komen in HKCU. De `gpt.ini` (ASCII, CRLF) is `[General]`, `gPCUserExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F73-3407-48AE-BA88-E8213C6761F1}]` en `Version=65536`. |
-| Laag weghalen | De 4 waarden onder `Policies` verdwijnen. De waarde buiten `Policies` blijft staan, net als bij het computerbeleid. |
-| Laag Niet-beheerders (S-1-5-32-545) op een beheerder | Geen enkele van de 5 waarden komt in HKCU: de laag laat beheerders met rust. |
-| Laag Niet-beheerders op een student (tijdelijk account, aangemeld via Remote Desktop) | Alle 5 testwaarden staan bij het aanmelden in zijn register (HKCU), ook de waarde buiten `Policies`. De laag had dezelfde `gpt.ini` als de laag Beheerders hierboven. |
-| Wie mag de waarden wijzigen | Onder `HKCU\Software\Policies` heeft de student alleen leesrechten (`ReadKey`). SYSTEM en Administrators hebben volledige controle. Een proces met de gegevens van de student kon een waarde onder `Policies` niet wijzigen (`Access is denied`, de waarde bleef staan). Een waarde buiten `Policies` kon hij wel wijzigen (`reg add` gaf exitcode 0 en de waarde was daarna anders). |
+| Laag Beheerders (S-1-5-32-544) zonder `gpt.ini` | Geen van de 6 waarden komt in HKCU. |
+| Laag Beheerders met `gpt.ini` | Alle 6 komen in HKCU. De `gpt.ini` (ASCII, CRLF) is `[General]`, `gPCUserExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F73-3407-48AE-BA88-E8213C6761F1}]` en `Version=65536`. |
+| Laag weghalen | De waarden onder `Policies` en onder `CurrentVersion\Policies` verdwijnen. De waarde buiten beide blijft staan, net als bij het computerbeleid. |
+| Laag Niet-beheerders (S-1-5-32-545) op een beheerder | Geen enkele van de 6 waarden komt in HKCU: de laag laat beheerders met rust. |
+| Laag Niet-beheerders op een student (tijdelijk account, aangemeld via Remote Desktop) | Alle 6 waarden staan bij het aanmelden in zijn register (HKCU), ook de waarde buiten beide plaatsen. De laag had dezelfde `gpt.ini` als de laag Beheerders hierboven. |
+| Rechten van de student | Op `HKCU\Software\Policies` en op `HKCU\Software\Microsoft\Windows\CurrentVersion\Policies` heeft hij alleen leesrechten (`ReadKey`). SYSTEM en Administrators hebben volledige controle. |
+| Waarden wijzigen door de student | Een proces met zijn gegevens kon een waarde onder `Policies` en een waarde onder `CurrentVersion\Policies` niet wijzigen (`Access is denied`, de waarde bleef staan). Een waarde buiten beide kon hij wel wijzigen (`reg add` gaf exitcode 0 en de waarde was daarna anders). |
 
 ### Wat dit betekent voor de eerste start
 
 - Zet de regels met `Merge-RiseRegistryPol` achter het beleid dat er al staat (de basislijn van Microsoft, AppLocker). Vervang het bestand niet.
-- Schrijf een `gpt.ini` met de Registry-extensie, voor de computer en voor elke laag. Zonder die lijst past de engine niets toe. Schrijf het bestand niet blind over: AppLocker (`Set-AppLockerPolicy`) schrijft er ook in. Staat de Registry-extensie al in de lijst, dan kan het bestand blijven zoals het is.
+- Schrijf een `gpt.ini` met de Registry-extensie, voor de computer en voor elke laag (`Update-RiseGptIni`). Zonder die lijst past de engine niets toe. Schrijf het bestand niet blind over: AppLocker (`Set-AppLockerPolicy`) schrijft er ook in. `Update-RiseGptIni` laat een bestaande lijst met de Registry-extensie staan. De live-tests gebruiken die functie voor alle `gpt.ini`-bestanden die ze maken.
 - Eerst AppLocker en dan RISE, of eerst RISE en dan AppLocker: beide volgorden zijn gemeten en werken.
-- Een student kan de waarden onder `Policies` niet wijzigen, maar een waarde buiten een Policies-sleutel wel (beide gemeten). Zo'n waarde blijft bovendien staan als het beleid verdwijnt (gemeten voor de computer en voor een laag). Dat geldt voor de waarden van VBS en Credential Guard (`DeviceGuard`, `Lsa`) en voor een deel van Office (`PackagerPrompt`, `WorkbookLinkWarnings`, `DontUpdateLinks`: een student kan een waarde als deze wijzigen). Voor een VM die na het examen weggaat is het tweede geen probleem. Een VM die opnieuw wordt gebruikt met een ander beleid, moet die waarden zelf terugzetten.
+- Zet de basislijn (LGPO, besluit 17) eerst en RISE erna. Zo wint RISE bij een conflict, want het laatste blok wint. Of `LGPO.exe` bestaand lokaal beleid samenvoegt of vervangt, is niet gemeten. Daarom komt RISE altijd als laatste.
+- Voeg de regels van RISE één keer toe. Een tweede aanroep met andere regels laat de regels van de eerste in het bestand staan en de engine past alle blokken toe (afgeleid uit 'het laatste blok wint', niet gemeten). Een ander profiel op dezelfde VM begint daarom weer bij een kopie van het `Registry.pol` van vóór RISE.
+- Volgorde van de lokale lagen voor gebruikers (Learn, [BRON]): eerst het lokale beleid, dan de laag Beheerders of Niet-beheerders, dan het beleid voor één gebruiker. De laatste wint. RISE gebruikt alleen de laag Niet-beheerders. De volgorde tussen lagen is niet gemeten. Gemeten is wie een laag krijgt: een beheerder alleen de laag Beheerders, een student alleen de laag Niet-beheerders.
+- De beperkingen van de shell staan onder `CurrentVersion\Policies`. Een student kan een waarde op die plaats in het register niet wijzigen. Dat is gemeten met een testsleutel op die plaats, niet met de echte sleutels `Explorer` en `System`. Het is een bescherming op het register: de beperkingen blijven een risicoverlager, geen grens (besluit 2).
+- Een waarde buiten `Policies` en `CurrentVersion\Policies` kan een student wel wijzigen, en de engine ruimt hem niet op als het beleid verdwijnt. Dat geldt voor een deel van Office (`PackagerPrompt`, `WorkbookLinkWarnings`, `DontUpdateLinks`) en voor de waarden van VBS en Credential Guard (`DeviceGuard`, `Lsa`). Voor een VM die na het examen weggaat is het tweede geen probleem. Een VM die opnieuw wordt gebruikt met een ander beleid, moet die waarden zelf terugzetten.
 - Alle metingen gebruiken `gpupdate /force`.
 
 ### Nog niet gemeten
@@ -107,7 +129,10 @@ De metingen onder `Policies` gelden voor `HKLM\SOFTWARE\Policies\RiseLiveTest`.
 - Een computer waar de map `GroupPolicy\Machine` zelf nog niet bestaat. De test haalt alleen de twee bestanden weg.
 - Of de beheerextensie in de lijst nodig is. Alleen de Registry-extensie bleek te tellen: op de runner stond een andere tweede extensie in de lijst en het beleid werkte.
 - gpupdate zonder `/force` en de rol van het versienummer in `gpt.ini`.
-- Of de engine een waarde buiten `Policies` terugzet bij de periodieke vernieuwing, nadat een student hem heeft gewijzigd.
+- Of `LGPO.exe` een bestaand lokaal beleid samenvoegt of vervangt.
+- Wie wint als de basislijn en de laag Niet-beheerders dezelfde waarde voor de gebruiker zetten. Learn noemt de volgorde ([Working with local Group Policy Objects](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/dn789197(v=ws.11))). Ze is niet gemeten.
+- Of de engine een waarde buiten beide plaatsen terugzet bij de periodieke vernieuwing, nadat een student hem heeft gewijzigd.
+- Of een student de waarden van een beperking in een sessie echt kan omzeilen. Alleen de rechten en het wijzigen in het register zijn gemeten, niet de werking van de beperkingen zelf.
 - Echte instellingen van RISE: die zet geen enkele live-test.
 
 ## Open punten
