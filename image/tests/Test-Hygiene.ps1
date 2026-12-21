@@ -195,4 +195,58 @@ Invoke-ImageTest -Name 'Workflows van het image: vaste versies, goedkeuring en c
     }
 }
 
+Invoke-ImageTest -Name 'Live tests: elke live test begint met de controle op de wegwerp-runner' -Action {
+    $liveRoot = Join-Path $imageRoot 'tests\live'
+    $liveTests = @(
+        Get-ChildItem -LiteralPath $liveRoot -Filter 'Live-*.ps1' -File -ErrorAction SilentlyContinue
+    )
+    foreach ($file in $liveTests) {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+            $file.FullName, [ref] $tokens, [ref] $errors)
+        Assert-True ($errors.Count -eq 0) "syntaxisfout in $($file.Name)"
+        $guardSeen = $false
+        $checked = $false
+        foreach ($statement in @($ast.EndBlock.Statements)) {
+            $text = $statement.Extent.Text.Trim()
+            if ($text -match '^\.\s+.*LiveGuard\.ps1') {
+                $guardSeen = $true
+                continue
+            }
+            if ($text -match '^Set-StrictMode\b' -or
+                $text -match '^\$ErrorActionPreference\s*=' -or
+                $text -match '^\.\s+.*TestHelpers\.ps1') {
+                continue
+            }
+            Assert-True ($guardSeen -and $text -match '^Assert-LiveEnvironment\b') `
+                "$($file.Name): de eerste stap moet LiveGuard.ps1 laden en Assert-LiveEnvironment aanroepen"
+            $checked = $true
+            break
+        }
+        Assert-True $checked "$($file.Name): ontbrekende controle Assert-LiveEnvironment"
+    }
+}
+
+Invoke-ImageTest -Name 'Live tests weigeren te draaien zonder de wegwerp-runner' -Action {
+    $previous = $env:RISE_LIVE_TESTS
+    $env:RISE_LIVE_TESTS = $null
+    try {
+        $pwshPath = (Get-Process -Id $PID).Path
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $output = @(
+            & $pwshPath -NoProfile -File (Join-Path $PSScriptRoot 'Run-LiveTests.ps1') 2>&1 |
+                ForEach-Object { $_.ToString() }
+        )
+        $exitCode = [int] $global:LASTEXITCODE
+        $ErrorActionPreference = $previousPreference
+    }
+    finally {
+        $env:RISE_LIVE_TESTS = $previous
+    }
+    Assert-True ($exitCode -ne 0) 'Run-LiveTests moet falen zonder RISE_LIVE_TESTS'
+    Assert-True ((($output -join "`n") -match 'Weigert een live test')) 'de foutmelding noemt de reden'
+}
+
 Write-TestSummary
