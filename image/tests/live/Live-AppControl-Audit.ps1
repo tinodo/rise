@@ -34,6 +34,10 @@ function Invoke-CiToolLive {
 
 Invoke-ImageTest -Name 'Live: basisbeleiden en aanvulling in auditmodus compileren, laden met CiTool en weer verwijderen' -Action {
     Assert-True (Test-RiseConfigCiAvailable) 'ConfigCI hoort op de runner te staan'
+    $schema = Join-Path $env:WINDIR 'schemas\CodeIntegrity\cipolicy.xsd'
+    ('Aanwezig op de runner: cipolicy.xsd=' + (Test-Path -LiteralPath $schema) +
+        '; DefaultWindows_Enforced=' + ($null -ne (Get-RiseCiTemplatePath -Name DefaultWindows_Enforced)) +
+        '; AllowAll=' + ($null -ne (Get-RiseCiTemplatePath -Name AllowAll))) | Out-Host
     $work = New-TestWorkspace
     $deployed = New-Object System.Collections.Generic.List[string]
     $cleanupErrors = New-Object System.Collections.Generic.List[string]
