@@ -553,6 +553,8 @@ function Reset-FakeCloud {
         GitHubEnvironment = $null
         GitHubBranchPolicies = @()
         GitHubSecrets = @()
+        GitHubSecretsNoList = $false
+        GhSecretSetNoEffect = $false
         GitHubRuns = @{
             queued = @()
             in_progress = @()
@@ -1992,6 +1994,10 @@ function global:gh {
             return
         }
         if ($path -like 'repos/*/environments/*/secrets') {
+            if ($global:RISE_FAKE.GitHubSecretsNoList) {
+                '{}'
+                return
+            }
             @{
                 secrets = @(
                     $global:RISE_FAKE.GitHubSecrets |
@@ -2054,7 +2060,8 @@ function global:gh {
     if ($words[0] -eq 'secret' -and $words[1] -eq 'set') {
         $global:RISE_FAKE.GhInput.Add(
             ($stdinLines -join [Environment]::NewLine))
-        if ([string] $words[2] -notin $global:RISE_FAKE.GitHubSecrets) {
+        if ([string] $words[2] -notin $global:RISE_FAKE.GitHubSecrets -and
+            -not $global:RISE_FAKE.GhSecretSetNoEffect) {
             $global:RISE_FAKE.GitHubSecrets =
                 @($global:RISE_FAKE.GitHubSecrets + [string] $words[2])
         }

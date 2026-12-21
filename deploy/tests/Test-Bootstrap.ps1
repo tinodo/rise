@@ -83,6 +83,75 @@ Invoke-RiseTest -Name 'Bootstrap: tweede run op volledige omgeving doet niets' -
     ).Count 'drie secrets worden bij Execute altijd opnieuw gezet'
 }
 
+Invoke-RiseTest -Name 'Bootstrap: bestaande environment met te weinig secrets blokkeert niet' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.GitHubSecrets = @('AZURE_CLIENT_ID')
+    $dry = Invoke-BootstrapScript -PlanName 'partial-secrets.json'
+    $plan = Read-Plan -Run $dry
+    Assert-Equal 0 $dry.ExitCode 'een deels uitgevoerde installatie kan doorgaan'
+    Assert-Equal 0 @(
+        $plan.items | Where-Object { $_.action -eq 'block' }
+    ).Count 'ontbrekende secrets geven geen blokkade'
+    $run = Invoke-BootstrapScript `
+        -PlanName 'partial-secrets-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'uitvoering zet de secrets'
+    Assert-Equal 3 @(
+        $global:RISE_FAKE.GhCalls | Where-Object {
+            $_.Count -gt 1 -and
+            $_[0] -eq 'secret' -and
+            $_[1] -eq 'set'
+        }
+    ).Count 'alle drie de secrets worden gezet'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: een onbekend secret in de environment blokkeert' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.GitHubSecrets = @(
+        'AZURE_CLIENT_ID',
+        'AZURE_TENANT_ID',
+        'AZURE_SUBSCRIPTION_ID',
+        'EXTRA_SECRET'
+    )
+    $run = Invoke-BootstrapScript -PlanName 'extra-secret.json'
+    $plan = Read-Plan -Run $run
+    Assert-Equal 1 $run.ExitCode 'een onbekend secret stopt de installatie'
+    Assert-Equal 1 @(
+        $plan.items | Where-Object {
+            $_.type -eq 'GitHubEnvironment' -and
+            $_.action -eq 'block' -and
+            $_.reason -like '*buiten de drie verwachte*'
+        }
+    ).Count 'de blokkade noemt het onbekende secret'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: een antwoord zonder secretlijst blokkeert en ontbrekende secrets na uitvoering geven exitcode 3' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.GitHubSecretsNoList = $true
+    $noList = Invoke-BootstrapScript -PlanName 'secrets-no-list.json'
+    $noListPlan = Read-Plan -Run $noList
+    Assert-Equal 1 $noList.ExitCode 'een antwoord zonder secretlijst stopt de installatie'
+    Assert-Equal 1 @(
+        $noListPlan.items | Where-Object {
+            $_.type -eq 'GitHubEnvironment' -and
+            $_.action -eq 'block' -and
+            $_.reason -like '*konden niet worden gelezen*'
+        }
+    ).Count 'de blokkade noemt de onleesbare secretlijst'
+
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.GitHubSecrets = @()
+    $dry = Invoke-BootstrapScript -PlanName 'secrets-lost-plan.json'
+    $plan = Read-Plan -Run $dry
+    $global:RISE_FAKE.GhSecretSetNoEffect = $true
+    $run = Invoke-BootstrapScript `
+        -PlanName 'secrets-lost-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 3 $run.ExitCode 'ontbrekende secrets na uitvoering geven exitcode 3'
+}
+
 Invoke-RiseTest -Name 'Bootstrap: uitvoering volgt veilige volgorde' -Action {
     Reset-FakeBootstrapCloud
     $dry = Invoke-BootstrapScript -PlanName 'order.json'

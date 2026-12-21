@@ -75,6 +75,11 @@ $script:GitHubBinding = [pscustomobject]@{
 }
 $script:BootstrapTarget = $null
 $script:ProviderDeadline = $null
+$script:RequiredSecrets = @(
+    'AZURE_CLIENT_ID',
+    'AZURE_TENANT_ID',
+    'AZURE_SUBSCRIPTION_ID'
+)
 $script:ProofExtraNotActions = @(
     'Microsoft.ManagedIdentity/userAssignedIdentities/write',
     'Microsoft.ManagedIdentity/userAssignedIdentities/delete',
@@ -146,6 +151,40 @@ function Get-RiseBootstrapGh {
     return Invoke-RiseGhJson `
         -Arguments @('api', $Path) `
         -AllowFailure
+}
+
+function Get-RiseSecretState {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Result
+    )
+
+    # Listed is true only for a real answer that holds a secrets list, empty
+    # or not. A bare object or a failed call is no inventory.
+    $listed = $Result.Success -and
+        $null -ne $Result.Data -and
+        $null -ne $Result.Data.PSObject.Properties['secrets']
+    $names = @()
+    if ($listed) {
+        $names = @(
+            ConvertTo-RiseArrayValue -Value (
+                Get-RiseObjectValue `
+                    -InputObject $Result.Data `
+                    -Name 'secrets'
+            ) |
+                ForEach-Object {
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'name' `
+                        -Default ''
+                } |
+                Where-Object { $_ }
+        )
+    }
+    return [pscustomobject]@{
+        Listed = [bool] $listed
+        Names = @($names)
+    }
 }
 
 function Get-RiseBootstrapPaginatedGh {
@@ -2619,41 +2658,31 @@ function Get-RiseBootstrapPlan {
     else {
         $unavailableGitHub
     }
-    $secretNames = @(
-        ConvertTo-RiseArrayValue -Value (
-            Get-RiseObjectValue `
-                -InputObject $secretResult.Data `
-                -Name 'secrets'
-        ) |
-            ForEach-Object {
-                Get-RiseObjectValue `
-                    -InputObject $_ `
-                    -Name 'name' `
-                    -Default ''
-            } |
-            Where-Object { $_ }
-    )
-    $requiredSecrets = @(
-        'AZURE_CLIENT_ID',
-        'AZURE_TENANT_ID',
-        'AZURE_SUBSCRIPTION_ID'
+    $secretState = Get-RiseSecretState -Result $secretResult
+    $secretNames = $secretState.Names
+    # A secret that is missing is no problem: every execution sets all three.
+    # A secret that the installation does not know, or a list that cannot be
+    # read, stops the installation.
+    $unexpectedSecrets = @(
+        $secretNames | Where-Object { $_ -notin $script:RequiredSecrets }
     )
     if ($environmentResult.Success -and
-        -not (
-            Test-RiseStringSetEqual `
-                -Actual $secretNames `
-                -Expected $requiredSecrets
-        )) {
+        (-not $secretState.Listed -or $unexpectedSecrets.Count -gt 0)) {
         Add-RiseBootstrapItem `
             -PlanItems $planItems `
             -Type 'GitHubEnvironment' `
             -Identifier $script:EnvironmentName `
             -Action 'block' `
-            -Reason 'bestaande environment heeft niet exact de drie verwachte secrets' `
+            -Reason $(if (-not $secretState.Listed) {
+                'de secrets van de bestaande environment konden niet worden gelezen; de installatie zet ze niet blind'
+            }
+            else {
+                'de bestaande environment heeft een secret buiten de drie verwachte; de installatie verwijdert niets'
+            }) `
             -Payload @{ Path = $environmentPath } `
             -Permissions $permissions
     }
-    foreach ($secretName in $requiredSecrets) {
+    foreach ($secretName in $script:RequiredSecrets) {
         Add-RiseBootstrapItem `
             -PlanItems $planItems `
             -Type 'GitHubSecret' `
@@ -4050,6 +4079,24 @@ function Invoke-RiseBootstrapMain {
             'register'
         )
     })
+    $postSecretResult = Get-RiseBootstrapGh -Path (
+        'repos/{0}/environments/{1}/secrets' -f @(
+            $GitHubRepository,
+            [Uri]::EscapeDataString($script:EnvironmentName)
+        )
+    )
+    $postSecretState = Get-RiseSecretState -Result $postSecretResult
+    $missingSecrets = @(
+        $script:RequiredSecrets |
+            Where-Object { $_ -notin $postSecretState.Names }
+    )
+    if (-not $postSecretState.Listed -or $missingSecrets.Count -gt 0) {
+        "Nog niet klaar: de drie GitHub-secrets van de environment zijn na de uitvoering niet alle drie terug te lezen." |
+            Out-Host
+        'De installatie is niet volledig afgerond. Controleer de secrets van de environment voordat je een nieuw plan maakt.' |
+            Out-Host
+        return 3
+    }
     if ($remaining.Count -gt 0) {
         foreach ($item in $remaining | Sort-Object Type, Identifier) {
             "Nog niet klaar: $($item.Type) $($item.Identifier). De benodigde actie of controle is nog niet afgerond." |
