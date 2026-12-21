@@ -282,6 +282,52 @@ Invoke-RiseTest -Name 'Bootstrap: ongeldige of lege regiolijst stopt vóór elke
     }
 }
 
+Invoke-RiseTest -Name 'Bootstrap: JSON gaat als bestand naar az en nooit met aanhalingstekens' -Action {
+    Reset-FakeBootstrapCloud
+    $plan = Read-Plan -Run (Invoke-BootstrapScript -PlanName 'json-files-plan.json')
+    $global:RISE_FAKE.Calls.Clear()
+    $run = Invoke-BootstrapScript `
+        -PlanName 'json-files.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'uitvoering met JSON-bestanden slaagt'
+    $calls = @($global:RISE_FAKE.Calls)
+    Assert-Equal 0 @(
+        $calls | ForEach-Object { $_ } | Where-Object { $_ -like '*"*' }
+    ).Count 'geen az-argument met een dubbel aanhalingsteken'
+    foreach ($option in @('--role-definition', '--rules', '--params')) {
+        $values = @(
+            $calls | ForEach-Object {
+                $words = @($_)
+                $index = [Array]::IndexOf($words, $option)
+                if ($index -ge 0) { $words[$index + 1] }
+            }
+        )
+        Assert-True -Condition ($values.Count -gt 0) `
+            -Message "$option wordt gebruikt"
+        Assert-Equal 0 @(
+            $values | Where-Object { -not $_.StartsWith('@') }
+        ).Count "$option krijgt een bestand mee"
+    }
+    $referenced = @(
+        $calls | ForEach-Object { $_ } |
+            Where-Object { $_.StartsWith('@') } |
+            ForEach-Object { $_.Substring(1) } |
+            Select-Object -Unique
+    )
+    Assert-True -Condition ($referenced.Count -gt 0) `
+        -Message 'de uitvoering gebruikt JSON-bestanden'
+    Assert-Equal 0 @(
+        $referenced | Where-Object { Test-Path -LiteralPath $_ }
+    ).Count 'tijdelijke JSON-bestanden zijn opgeruimd'
+    Assert-Equal 0 @(
+        $referenced |
+            ForEach-Object { Split-Path -Parent $_ } |
+            Select-Object -Unique |
+            Where-Object { Test-Path -LiteralPath $_ }
+    ).Count 'de tijdelijke map is opgeruimd'
+}
+
 Invoke-RiseTest -Name 'Bootstrap: zeven providers worden gecontroleerd' -Action {
     Reset-FakeBootstrapCloud
     $plan = Read-Plan -Run (Invoke-BootstrapScript `

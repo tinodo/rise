@@ -2958,7 +2958,7 @@ function Invoke-RisePlannedAssignment {
                 '--method', 'put',
                 '--url',
                 "https://management.azure.com$scope/providers/Microsoft.Authorization/roleAssignments/${name}?api-version=2022-04-01",
-                '--body', $body,
+                '--body', (New-RiseJsonArgument -Json $body),
                 '--headers', 'If-None-Match=*',
                 '--output', 'json'
             ) `
@@ -3533,7 +3533,7 @@ function Invoke-RiseBootstrapPlan {
         Invoke-RiseAz `
             -Arguments @(
                 'role', 'definition', 'create',
-                '--role-definition', $definition,
+                '--role-definition', (New-RiseJsonArgument -Json $definition),
                 '--output', 'json'
             ) `
             -SubscriptionId $SubscriptionId |
@@ -3625,15 +3625,15 @@ function Invoke-RiseBootstrapPlan {
                 '--description', $definition.description,
                 '--mode', $definition.mode,
                 '--rules',
-                (ConvertTo-Json `
+                (New-RiseJsonArgument -Json (ConvertTo-Json `
                     -InputObject $definition.policyRule `
                     -Depth 20 `
-                    -Compress),
+                    -Compress)),
                 '--params',
-                (ConvertTo-Json `
+                (New-RiseJsonArgument -Json (ConvertTo-Json `
                     -InputObject $definition.parameters `
                     -Depth 20 `
-                    -Compress),
+                    -Compress)),
                 '--output', 'json'
             ) `
             -SubscriptionId $SubscriptionId |
@@ -3661,10 +3661,10 @@ function Invoke-RiseBootstrapPlan {
                 '--policy', $script:PolicyDefinitionName,
                 '--scope', $script:SubscriptionScope,
                 '--params',
-                (ConvertTo-Json `
+                (New-RiseJsonArgument -Json (ConvertTo-Json `
                     -InputObject $policyAssignmentItem.Payload.Parameters `
                     -Depth 10 `
-                    -Compress),
+                    -Compress)),
                 '--enforcement-mode', 'Default',
                 '--output', 'json'
             ) `
@@ -3918,7 +3918,7 @@ function Invoke-RiseBootstrapPlan {
                 '--method', 'put',
                 '--url',
                 "${script:ArmSubscriptionUri}/providers/Microsoft.Consumption/budgets/$($budget.Identifier)?api-version=2024-08-01",
-                '--body', $body,
+                '--body', (New-RiseJsonArgument -Json $body),
                 '--headers', 'If-None-Match=*',
                 '--output', 'json'
             ) `
@@ -4072,6 +4072,9 @@ catch {
     'Fout: de installatie kon het plan niet veilig afronden. De foutdetails zijn niet op het scherm getoond. Controleer de genoemde onderdelen en maak een nieuwe dry run.' |
         Out-Host
     $exitCode = 1
+}
+finally {
+    Remove-RiseJsonArgumentFiles
 }
 if ($MyInvocation.InvocationName -eq '.') {
     $global:RISE_SCRIPT_EXIT_CODE = $exitCode

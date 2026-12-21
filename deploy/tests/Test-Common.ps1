@@ -8,6 +8,63 @@ $ErrorActionPreference = 'Stop'
 Initialize-TestRuntime
 
 try {
+Invoke-RiseTest -Name 'Common: een argument met een dubbel aanhalingsteken wordt geweigerd' -Action {
+    $refused = $false
+    try {
+        Assert-RiseNativeArguments -Arguments @(
+            'role', 'definition', 'create',
+            '--role-definition', '{"Name":"x"}')
+    }
+    catch {
+        $refused = $true
+    }
+    Assert-True -Condition $refused `
+        -Message 'inline JSON met dubbele aanhalingstekens wordt geweigerd'
+    Assert-RiseNativeArguments -Arguments @(
+        'policy', 'definition', 'list',
+        '--query', "[?policyType=='Custom']",
+        '--rules', '@C:\temp\rules.json')
+    Assert-RiseNativeArguments -Arguments @()
+}
+
+Invoke-RiseTest -Name 'Common: JSON-bestand met een spatie in het pad bereikt een .cmd als één argument' -Action {
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) (
+        'rise test ' + [guid]::NewGuid().ToString('N'))
+    [void] [System.IO.Directory]::CreateDirectory($root)
+    $previousTemp = $env:TEMP
+    $previousTmp = $env:TMP
+    try {
+        Set-Content `
+            -LiteralPath (Join-Path $root 'second.cmd') `
+            -Value '@echo %~2' `
+            -Encoding ASCII
+        $env:TEMP = $root
+        $env:TMP = $root
+        $json = '{"Name":"x y","Value":[1,2]}'
+        $argument = New-RiseJsonArgument -Json $json
+        Assert-True -Condition (
+            $argument.StartsWith('@') -and $argument.Contains('rise test ')
+        ) -Message 'het argument is @pad in de tijdelijke map'
+        $path = $argument.Substring(1)
+        Assert-Equal $json ([System.IO.File]::ReadAllText($path)) `
+            'het bestand bevat de JSON'
+        $echoed = @(& (Join-Path $root 'second.cmd') '--body' $argument)
+        Assert-Equal $argument (($echoed -join '').Trim()) `
+            'het pad met een spatie blijft één argument'
+        Remove-RiseJsonArgumentFiles
+        Assert-True -Condition (
+            -not (Test-Path -LiteralPath (Split-Path -Parent $path))
+        ) -Message 'de tijdelijke map is opgeruimd'
+    }
+    finally {
+        $env:TEMP = $previousTemp
+        $env:TMP = $previousTmp
+        Remove-RiseJsonArgumentFiles
+        Remove-Item -LiteralPath $root -Recurse -Force `
+            -ErrorAction SilentlyContinue
+    }
+}
+
 Invoke-RiseTest -Name 'Common: allowlist gebruikt objecten en toont geen ID in fouten' -Action {
     $allowed = New-TestAllowedSubscriptions
     $entry = Assert-RiseAllowedSubscription `

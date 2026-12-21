@@ -150,7 +150,14 @@ function Get-FakeOption {
     if ($index -lt 0 -or $index + 1 -ge $Words.Count) {
         return $null
     }
-    return $Words[$index + 1]
+    $value = $Words[$index + 1]
+    # The Azure CLI reads a value of the form @path from that file.
+    if ($value.StartsWith('@') -and
+        $value.Length -gt 1 -and
+        (Test-Path -LiteralPath $value.Substring(1) -PathType Leaf)) {
+        return Get-Content -LiteralPath $value.Substring(1) -Raw
+    }
+    return $value
 }
 
 function New-TestAllowedSubscriptions {
@@ -941,6 +948,9 @@ function global:az {
     $words = @($args | ForEach-Object { [string] $_ })
     $global:RISE_FAKE.Calls.Add($words)
     $global:LASTEXITCODE = 0
+    if (@($words | Where-Object { $_.Contains('"') }).Count -gt 0) {
+        throw 'Fake az: een argument bevat een dubbel aanhalingsteken; PowerShell geeft dat aan az.cmd op Windows verminkt door.'
+    }
     if ($global:RISE_FAKE.FailAzPrefix -and
         ($words -join ' ').StartsWith(
             [string] $global:RISE_FAKE.FailAzPrefix,

@@ -801,6 +801,83 @@ function Test-RiseJsonList {
     }
 }
 
+function Assert-RiseNativeArguments {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [string[]] $Arguments
+    )
+
+    # PowerShell on Windows passes the arguments for a .cmd file such as
+    # az.cmd the legacy way, in every version: the double quotes of an
+    # argument are dropped, so inline JSON arrives broken. Fail instead of
+    # sending a mangled value to Azure.
+    if (@($Arguments | Where-Object { $_.Contains('"') }).Count -gt 0) {
+        throw 'Een argument voor een native opdracht bevat een dubbel aanhalingsteken. PowerShell geeft dat aan az.cmd op Windows verminkt door. Geef JSON door als bestand met @pad.'
+    }
+}
+
+$script:JsonArgumentDirectory = $null
+
+function New-RiseJsonArgument {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Json
+    )
+
+    # The Azure CLI replaces an argument of the form @path by the content of
+    # that file before it parses the command, so JSON can reach it without a
+    # double quote on the command line. The files hold no secret and live in
+    # one private folder that Remove-RiseJsonArgumentFiles deletes.
+    if ($null -eq $script:JsonArgumentDirectory) {
+        $directory = Join-Path ([System.IO.Path]::GetTempPath()) (
+            'rise-json-' + [guid]::NewGuid().ToString('N'))
+        $script:JsonArgumentDirectory = $directory
+        [void] [System.IO.Directory]::CreateDirectory($directory)
+    }
+
+    $path = Join-Path $script:JsonArgumentDirectory (
+        [guid]::NewGuid().ToString('N') + '.json')
+    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Json)
+    $stream = [System.IO.File]::Open(
+        $path,
+        [System.IO.FileMode]::CreateNew,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::None)
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+    }
+    finally {
+        $stream.Dispose()
+    }
+    return "@$path"
+}
+
+function Remove-RiseJsonArgumentFiles {
+    [CmdletBinding()]
+    param()
+
+    $directory = $script:JsonArgumentDirectory
+    $script:JsonArgumentDirectory = $null
+    if ($null -eq $directory) {
+        return
+    }
+    try {
+        Remove-Item `
+            -LiteralPath $directory `
+            -Recurse `
+            -Force `
+            -ErrorAction Stop
+    }
+    catch [System.Management.Automation.ItemNotFoundException] {
+    }
+    catch {
+        Write-Warning 'Een tijdelijke map met JSON-bestanden (rise-json-…) kon niet worden verwijderd. Verwijder die map uit de tijdelijke map van de gebruiker.'
+    }
+}
+
 function Invoke-RiseAz {
     [CmdletBinding()]
     param(
@@ -834,6 +911,10 @@ function Invoke-RiseAz {
     }
     if (-not $tenantToken -and $commandWords -notcontains '--subscription') {
         $commandWords += @('--subscription', $SubscriptionId)
+    }
+    $azForCheck = Get-Command 'az' -ErrorAction SilentlyContinue
+    if ($null -ne $azForCheck -and $azForCheck.CommandType -eq 'Application') {
+        Assert-RiseNativeArguments -Arguments $commandWords
     }
 
     $rawOutput = @()
@@ -1647,6 +1728,9 @@ Export-ModuleMember -Function @(
     'Get-RiseEffectivePermissions',
     'Invoke-RiseAz',
     'Invoke-RiseAzJson',
+    'Assert-RiseNativeArguments',
+    'New-RiseJsonArgument',
+    'Remove-RiseJsonArgumentFiles',
     'Invoke-RiseGh',
     'Invoke-RiseGhJson',
     'Invoke-RiseGraph',
