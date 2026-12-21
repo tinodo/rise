@@ -6,8 +6,8 @@ $ErrorActionPreference = 'Stop'
 # De toets van de AppLocker-regels voor de studenten. Get-RiseAppLockerXml staat in de module voor de VM
 # (payload\scripts\lib\RiseAppControl.psm1); de gegevens staan in policy\applocker\applocker.json.
 # Er wordt geen beleid gezet: Set-AppLockerPolicy komt hier niet voor. Waar de module AppLocker van Windows
-# aanwezig is, leest een kindproces de XML met AppLockerPolicy.FromXml en vraagt Test-AppLockerPolicy wat er
-# met een bestand gebeurt. Anders drukt de toets 'SKIP: AppLocker ontbreekt' af en telt hij als geslaagd.
+# aanwezig is, vraagt een kindproces aan Test-AppLockerPolicy wat er met bestanden gebeurt (de cmdlet leest en
+# controleert ook de XML). Anders drukt de toets 'SKIP: AppLocker ontbreekt' af en telt hij als geslaagd.
 $moduleFile = Join-Path (Get-ImageRoot) 'payload\scripts\lib\RiseAppControl.psm1'
 Import-Module $moduleFile -Force
 $policyRoot = Join-Path (Get-ImageRoot) 'policy'
@@ -301,25 +301,33 @@ try {
     $appLockerChild = Join-Path $env:WINDIR 'SysNative\WindowsPowerShell\v1.0\powershell.exe'
     if (-not (Test-Path -LiteralPath $appLockerChild)) { $appLockerChild = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe' }
 
-    Invoke-ImageTest -Name 'AppLocker van Windows (als aanwezig): FromXml en Test-AppLockerPolicy bevestigen de regels' -Action {
+    Invoke-ImageTest -Name 'AppLocker van Windows (als aanwezig): Test-AppLockerPolicy bevestigt de regels en weigert ongeldige XML' -Action {
         $xmlPath = Join-Path $workspace 'applocker-check.xml'
         $realApps = @([pscustomobject]@{ Path = (Join-Path $env:WINDIR 'System32\whoami.exe') })
         Set-Content -LiteralPath $xmlPath -Value (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps $realApps) -Encoding UTF8
         $scriptPath = Join-Path $workspace 'applocker-check.ps1'
-        $lines = @(
-            '$ErrorActionPreference = ''Stop'''
-            'if (-not (Get-Module -ListAvailable -Name AppLocker)) { ''GEEN-APPLOCKER''; exit 0 }'
-            'Import-Module AppLocker'
-            '$xmlText = Get-Content -LiteralPath $args[0] -Raw'
-            '$policy = [Microsoft.Security.ApplicationId.PolicyManagement.PolicyModel.AppLockerPolicy]::FromXml($xmlText)'
-            '''PARSED'''
-            'foreach ($path in $args[1..($args.Count - 1)]) {'
-            '  if (-not (Test-Path -LiteralPath $path)) { ($path + ''|BESTAAT-NIET''); continue }'
-            '  $result = Test-AppLockerPolicy -XmlPolicy $args[0] -Path $path -User Everyone'
-            '  ($path + ''|'' + $result.PolicyDecision)'
-            '}'
-        )
-        Set-Content -LiteralPath $scriptPath -Value $lines -Encoding UTF8
+        $childScript = @'
+$ErrorActionPreference = 'Stop'
+if (-not (Get-Module -ListAvailable -Name AppLocker)) { 'GEEN-APPLOCKER'; exit 0 }
+Import-Module AppLocker
+$first = $true
+foreach ($path in $args[1..($args.Count - 1)]) {
+    if (-not (Test-Path -LiteralPath $path)) { ($path + '|BESTAAT-NIET'); continue }
+    $result = Test-AppLockerPolicy -XmlPolicy $args[0] -Path $path -User Everyone
+    if ($first) { 'PARSED'; $first = $false }
+    ($path + '|' + $result.PolicyDecision)
+}
+$bad = Join-Path (Split-Path -Parent $args[0]) 'bad.xml'
+Set-Content -LiteralPath $bad -Value '<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Streng" /></AppLockerPolicy>'
+try {
+    $null = Test-AppLockerPolicy -XmlPolicy $bad -Path $args[1] -User Everyone
+    'BAD-ACCEPTED'
+}
+catch {
+    'BAD-REJECTED'
+}
+'@
+        Set-Content -LiteralPath $scriptPath -Value $childScript -Encoding UTF8
         $system32 = Join-Path $env:WINDIR 'System32'
         $targets = @(
             (Join-Path $system32 'cmd.exe'), (Join-Path $system32 'WindowsPowerShell\v1.0\powershell.exe'),
@@ -336,7 +344,8 @@ try {
             'SKIP: AppLocker ontbreekt' | Out-Host
             return
         }
-        Assert-True ($output -contains 'PARSED') 'AppLocker leest de XML (AppLockerPolicy.FromXml)'
+        Assert-True ($output -contains 'PARSED') 'AppLocker leest de XML (Test-AppLockerPolicy -XmlPolicy)'
+        Assert-True ($output -contains 'BAD-REJECTED') 'AppLocker weigert een beleid met een ongeldige handhavingsmodus'
         $decisions = @{}
         foreach ($line in $output) {
             if ($line -match '^(?<path>.+)\|(?<decision>[A-Za-z-]+)$') { $decisions[$matches['path']] = $matches['decision'] }

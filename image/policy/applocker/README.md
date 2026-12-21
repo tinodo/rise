@@ -60,9 +60,9 @@ AppLocker handhaaft alleen als de service Application Identity (`appidsvc`) draa
 
 De stappen van `Set-RiseAppLockerPolicy -Apply`, in deze volgorde:
 
-1. `validate-policy`: `AppLockerPolicy.FromXml`.
+1. `validate-policy`: `Test-AppLockerPolicy -XmlPolicy <bestand>`. De cmdlet leest en controleert het beleid en geeft een fout bij ongeldige XML. Het .NET-type van AppLocker is niet nodig: na `Import-Module` is dat type niet op elke machine al geladen.
 2. `appid-auto`: `sc.exe config appidsvc start= auto`.
-3. `set-policy`: `Set-AppLockerPolicy -PolicyObject`.
+3. `set-policy`: `Set-AppLockerPolicy -XmlPolicy <bestand>`.
 4. `local-policy`: het lokale beleid teruglezen en de vingerafdruk vergelijken.
 
 De service gaat eerst. Een mislukking daarna laat een beleid achter dat nog niet handhaaft, nooit andersom. De vingerafdruk is een SHA-256 over de collecties en regels, zonder naam, beschrijving en ID. AppLocker mag de opmaak en de namen veranderen.
@@ -71,9 +71,9 @@ De service gaat eerst. Een mislukking daarna laat een beleid achter dat nog niet
 
 | Bestand | Wat |
 | --- | --- |
-| `image\tests\Test-AppLockerPolicy.ps1` | De XML, de regels per collectie, geen pad-regel voor de hulpprogramma's, de vormen `exceptions` en `deny`, foute invoer, determinisme. Waar de module AppLocker aanwezig is, leest een kindproces de XML met `AppLockerPolicy.FromXml` en vraagt `Test-AppLockerPolicy` wat er met bestanden gebeurt. Er wordt geen beleid gezet. |
+| `image\tests\Test-AppLockerPolicy.ps1` | De XML, de regels per collectie, geen pad-regel voor de hulpprogramma's, de vormen `exceptions` en `deny`, foute invoer, determinisme. Waar de module AppLocker aanwezig is, vraagt een kindproces aan `Test-AppLockerPolicy` wat er met bestanden gebeurt en of ongeldige XML wordt geweigerd. Er wordt geen beleid gezet. |
 | `image\tests\Test-RiseAppControl.vm.ps1` | De module in Windows PowerShell 5.1: plan-modus, de stappen met een vervangende runner, de staat. |
-| `image\tests\live\Live-AppControl-AppLocker.ps1` | Alleen op de runner van GitHub: zet het beleid in **auditmodus**, leest het terug en maakt het leeg. Nooit lokaal. |
+| `image\tests\live\Live-AppControl-AppLocker.vm.ps1` | Alleen op de runner van GitHub, in Windows PowerShell 5.1: zet het beleid in **auditmodus**, leest het terug en maakt het leeg. Nooit lokaal. |
 
 ## Open punten
 

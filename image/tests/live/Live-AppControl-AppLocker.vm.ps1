@@ -5,10 +5,11 @@ $ErrorActionPreference = 'Stop'
 Assert-LiveEnvironment
 . (Join-Path $PSScriptRoot '..\TestHelpers.ps1')
 
-# Live toets op de wegwerp-runner van GitHub: het AppLocker-beleid voor de studenten wordt in AUDITMODUS
-# (AuditOnly) gezet, teruggelezen en weer leeggemaakt. Handhaving (Enabled) komt hier nooit voor: de toets
-# weigert dat voordat er iets gebeurt. Het meet ook of AppLocker het beleid teruggeeft zoals Set-RiseAppLockerPolicy
-# het verwacht (de vingerafdruk), en of de service Application Identity via sc.exe op automatisch gaat.
+# Live toets op de wegwerp-runner van GitHub, in Windows PowerShell 5.1 zoals op de VM: het AppLocker-beleid voor
+# de studenten wordt in AUDITMODUS (AuditOnly) gezet, teruggelezen en weer leeggemaakt. Handhaving (Enabled) komt
+# hier nooit voor: de toets weigert dat voordat er iets gebeurt. Het meet ook of AppLocker het beleid teruggeeft
+# zoals Set-RiseAppLockerPolicy verwacht (de vingerafdruk), en of de service Application Identity via sc.exe op
+# automatisch gaat.
 $imageRoot = Get-ImageRoot
 Import-Module (Join-Path $imageRoot 'payload\scripts\lib\RiseAppControl.psm1') -Force
 
@@ -18,11 +19,35 @@ Invoke-ImageTest -Name 'Live: het AppLocker-beleid in auditmodus zetten, terugle
     $xml = Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps $apps -AuditOnly
     Assert-True ($xml -notmatch 'EnforcementMode="Enabled"') 'het beleid bevat geen gehandhaafde collectie'
     $expected = Get-RiseAppLockerFingerprint -Xml $xml
+    Import-Module AppLocker
+    $module = Get-Module AppLocker
+    "AppLocker-module $($module.Version) in Windows PowerShell $($PSVersionTable.PSVersion)" | Out-Host
+    function Get-RuleLines {
+        param([Parameter(Mandatory)] [string] $Xml)
+        $summary = Get-RiseAppLockerSummary -Xml $Xml
+        foreach ($collection in $summary.Collections) {
+            foreach ($rule in $collection.Rules) {
+                $collection.Type + '|' + $collection.EnforcementMode + '|' + $rule.Kind + '|' + $rule.Action + '|' + $rule.Sid + '|' + $rule.Condition + '|' + ($rule.Exceptions -join ';')
+            }
+        }
+    }
 
-    $applied = $false
+    # Elke poging telt: ook een mislukte poging kan het beleid hebben gezet.
+    $applied = $true
     try {
-        $result = Set-RiseAppLockerPolicy -Xml $xml -Apply
-        $applied = $true
+        try {
+            $result = Set-RiseAppLockerPolicy -Xml $xml -Apply
+        }
+        catch {
+            "Set-RiseAppLockerPolicy: $($_.Exception.Message)" | Out-Host
+            $local = ''
+            try { $local = [string] (Get-AppLockerPolicy -Local -Xml) } catch { $local = '' }
+            if ($local -ne '') {
+                'Verschil tussen het gezette beleid (<=) en het teruggelezen beleid (=>):' | Out-Host
+                Compare-Object @(Get-RuleLines -Xml $xml) @(Get-RuleLines -Xml $local) | Format-Table -AutoSize | Out-String -Width 300 | Out-Host
+            }
+            throw
+        }
         Assert-Equal 'applied' $result.Mode 'het beleid is gezet en teruggelezen'
 
         $state = Get-RiseAppLockerState

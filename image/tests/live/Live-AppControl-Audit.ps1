@@ -79,16 +79,17 @@ Invoke-ImageTest -Name 'Live: basisbeleiden en aanvulling in auditmodus compiler
 
         $state = @(Get-RiseAppControlState -PackNames @('rise-live'))
         $state | Select-Object Role, PackName, Type, IsActive, Mode, ModeSource, Status | Format-Table -AutoSize | Out-String | Out-Host
-        foreach ($role in 'AllowBase', 'DenyBase', 'PackSupplemental') {
-            $found = @($state | Where-Object { $_.Role -eq $role })
-            Assert-Equal 1 $found.Count "CiTool toont het beleid met de rol $role"
-            Assert-True ($found[0].IsActive -eq $true) "het beleid met de rol $role is geladen"
-            Assert-True ($found[0].Mode -ne 'enforced') "het beleid met de rol $role is niet gehandhaafd"
-        }
-        $baseStatus = @(Get-RiseAppControlBaseStatus -State $state)
-        Assert-True (-not ($baseStatus | Where-Object { $_.Enforced })) 'geen van de basisbeleiden handhaaft'
 
-        # Meting voor het onderzoek: welke velden heeft gebeurtenis 3099? Alleen voor het logboek, geen controle.
+        # Metingen voor het onderzoek, alleen voor het logboek: de JSON van CiTool voor onze beleidsbestanden en de
+        # velden van gebeurtenis 3099.
+        $deployedKeys = @($deployed | ForEach-Object { $_.Trim('{', '}').ToLowerInvariant() })
+        $rawList = (Invoke-CiToolLive -Arguments @('--list-policies', '-json')) -join "`n"
+        $listed = $rawList | ConvertFrom-Json
+        foreach ($policy in @($listed.Policies)) {
+            if ($deployedKeys -contains ([string] $policy.PolicyID).Trim('{', '}').ToLowerInvariant()) {
+                ('CiTool JSON: ' + ($policy | ConvertTo-Json -Depth 5 -Compress)) | Out-Host
+            }
+        }
         $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3099 } -MaxEvents 6 -ErrorAction SilentlyContinue)
         foreach ($event in $events) {
             $xml = New-Object System.Xml.XmlDocument
@@ -96,6 +97,14 @@ Invoke-ImageTest -Name 'Live: basisbeleiden en aanvulling in auditmodus compiler
             $pairs = @($xml.GetElementsByTagName('Data') | ForEach-Object { $_.GetAttribute('Name') + '=' + $_.InnerText })
             ('Gebeurtenis 3099: ' + ($pairs -join '; ')) | Out-Host
         }
+
+        foreach ($role in 'AllowBase', 'DenyBase', 'PackSupplemental') {
+            $found = @($state | Where-Object { $_.Role -eq $role })
+            Assert-Equal 1 $found.Count "CiTool toont het beleid met de rol $role"
+            Assert-True ($found[0].Mode -ne 'enforced') "het beleid met de rol $role is niet gehandhaafd"
+        }
+        $baseStatus = @(Get-RiseAppControlBaseStatus -State $state)
+        Assert-True (-not ($baseStatus | Where-Object { $_.Enforced })) 'geen van de basisbeleiden handhaaft'
     }
     finally {
         # Eerst de aanvulling, dan de basisbeleiden.

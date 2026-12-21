@@ -864,6 +864,15 @@ function Get-RiseAppLockerFingerprint {
     return (Get-RiseAppLockerSummary -Xml $Xml).Fingerprint
 }
 
+function New-RiseTempPolicyFile {
+    # AppLocker leest het beleid uit een bestand (-XmlPolicy). Dat is de gedocumenteerde weg en heeft het .NET-type
+    # van AppLocker niet nodig: dat type is na Import-Module niet op elke machine al geladen.
+    param([Parameter(Mandatory)] [string] $Xml)
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-applocker-' + [guid]::NewGuid().ToString('N') + '.xml')
+    [System.IO.File]::WriteAllText($path, $Xml, (New-Object System.Text.UTF8Encoding($false)))
+    return $path
+}
+
 function Invoke-RiseAppLocker {
     # De echte uitvoering. Een test geeft zijn eigen Runner mee met dezelfde vorm: param($Action, $Arguments).
     param(
@@ -873,13 +882,26 @@ function Invoke-RiseAppLocker {
     switch ($Action) {
         'validate-policy' {
             Import-Module AppLocker -ErrorAction Stop
-            [void] [Microsoft.Security.ApplicationId.PolicyManagement.PolicyModel.AppLockerPolicy]::FromXml([string] $Arguments['Xml'])
+            $file = New-RiseTempPolicyFile -Xml ([string] $Arguments['Xml'])
+            try {
+                # Test-AppLockerPolicy leest en controleert het beleid en geeft een fout bij ongeldige XML.
+                $probe = Join-Path $env:WINDIR 'System32\cmd.exe'
+                [void] (Test-AppLockerPolicy -XmlPolicy $file -Path $probe -User Everyone -ErrorAction Stop)
+            }
+            finally {
+                Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            }
             return 'ok'
         }
         'set-policy' {
             Import-Module AppLocker -ErrorAction Stop
-            $policy = [Microsoft.Security.ApplicationId.PolicyManagement.PolicyModel.AppLockerPolicy]::FromXml([string] $Arguments['Xml'])
-            Set-AppLockerPolicy -PolicyObject $policy -ErrorAction Stop
+            $file = New-RiseTempPolicyFile -Xml ([string] $Arguments['Xml'])
+            try {
+                Set-AppLockerPolicy -XmlPolicy $file -ErrorAction Stop
+            }
+            finally {
+                Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            }
             return 'ok'
         }
         'local-policy' {
@@ -936,9 +958,9 @@ function Set-RiseAppLockerPolicy {
         if (@('NotConfigured', 'AuditOnly', 'Enabled') -notcontains $collection.EnforcementMode) { throw "Onbekende handhavingsmodus in $($collection.Type): $($collection.EnforcementMode)" }
     }
     $items = @(
-        [pscustomobject]@{ Order = 1; Id = 'validate-policy'; Description = 'De XML laten controleren door AppLocker (AppLockerPolicy.FromXml).'; Command = '[AppLockerPolicy]::FromXml(<xml>)' }
+        [pscustomobject]@{ Order = 1; Id = 'validate-policy'; Description = 'De XML laten controleren door AppLocker (Test-AppLockerPolicy leest en controleert het beleid).'; Command = 'Test-AppLockerPolicy -XmlPolicy <bestand> -Path <programma> -User Everyone' }
         [pscustomobject]@{ Order = 2; Id = 'appid-auto'; Description = 'De service Application Identity op automatisch zetten.'; Command = 'sc.exe config appidsvc start= auto' }
-        [pscustomobject]@{ Order = 3; Id = 'set-policy'; Description = 'Het lokale AppLocker-beleid zetten.'; Command = 'Set-AppLockerPolicy -PolicyObject <beleid>' }
+        [pscustomobject]@{ Order = 3; Id = 'set-policy'; Description = 'Het lokale AppLocker-beleid zetten.'; Command = 'Set-AppLockerPolicy -XmlPolicy <bestand>' }
         [pscustomobject]@{ Order = 4; Id = 'local-policy'; Description = 'Het lokale beleid teruglezen en de vingerafdruk vergelijken.'; Command = 'Get-AppLockerPolicy -Local -Xml' }
     )
     $mode = 'plan'
