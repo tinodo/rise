@@ -218,8 +218,7 @@ Invoke-RiseTest -Name 'Bootstrap: beleid is smal, getagd en regiospecifiek' -Act
 
 Invoke-RiseTest -Name 'Bootstrap: regiolijst komt van de operator en wordt genormaliseerd' -Action {
     $list = @(
-        'PolandCentral',
-        'northeurope',
+        'PolandCentral,northeurope',
         'westeurope',
         'northeurope',
         'italynorth'
@@ -264,18 +263,19 @@ Invoke-RiseTest -Name 'Bootstrap: andere regiolijst dan het bestaande beleid blo
 }
 
 Invoke-RiseTest -Name 'Bootstrap: ongeldige of lege regiolijst stopt vóór elke az-aanroep' -Action {
-    foreach ($bad in @(@('west europe'), @('west-europe'), @())) {
+    foreach ($bad in @(@('west europe'), @('west-europe'), @(','), @())) {
         Reset-FakeBootstrapCloud
-        $threw = $false
+        $refused = $false
         try {
-            [void] (Invoke-BootstrapScript `
+            $run = Invoke-BootstrapScript `
                 -PlanName 'locations-invalid.json' `
-                -AllowedLocation $bad)
+                -AllowedLocation $bad
+            $refused = $run.ExitCode -eq 1
         }
         catch {
-            $threw = $true
+            $refused = $true
         }
-        Assert-True -Condition $threw `
+        Assert-True -Condition $refused `
             -Message "regiolijst '$($bad -join ',')' wordt geweigerd"
         Assert-Equal 0 @($global:RISE_FAKE.Calls).Count `
             'geen az-aanroep bij ongeldige regiolijst'

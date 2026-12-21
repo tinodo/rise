@@ -14,7 +14,7 @@ param(
 
     [Parameter(Mandatory)]
     [ValidateCount(1, 100)]
-    [ValidatePattern('^[A-Za-z0-9]+$')]
+    [ValidatePattern('^[A-Za-z0-9,]+$')]
     [string[]] $AllowedLocation,
 
     [string] $FederatedSubject,
@@ -56,9 +56,12 @@ $script:PolicyDefinitionName =
 $script:PolicyAssignmentName = 'rise-allowed-locations'
 # The operator names the regions. They are a safety net for tagged RISE VMs and
 # no choice of RISE itself: the regions of a plan follow from the subnets that
-# a person designates. Spelling and order do not matter.
+# a person designates. Spelling and order do not matter. A comma-separated
+# value counts as a list: pwsh -File passes -AllowedLocation a,b as one string.
 $script:AllowedLocations = @(
     $AllowedLocation |
+        ForEach-Object { $_ -split ',' } |
+        Where-Object { $_ } |
         ForEach-Object { $_.ToLowerInvariant() } |
         Sort-Object -Unique
 )
@@ -3926,6 +3929,10 @@ function Invoke-RiseBootstrapPlan {
 }
 
 function Invoke-RiseBootstrapMain {
+    if ($script:AllowedLocations.Count -lt 1 -or
+        $script:AllowedLocations.Count -gt 100) {
+        throw '-AllowedLocation moet 1 tot 100 regio''s noemen.'
+    }
     $allowed = Assert-RiseAllowedSubscription `
         -SubscriptionId $SubscriptionId `
         -AllowedSubscriptionsFile $AllowedSubscriptionsFile

@@ -116,12 +116,12 @@ pwsh -File .\deploy\bootstrap\Install-RiseAzure.ps1 `
   -AllowedSubscriptionsFile '..\allowed-subscriptions.json' `
   -GitHubRepository 'owner/repository' `
   -OwnerGitHubLogin 'owner' `
-  -AllowedLocation 'westeurope','swedencentral'
+  -AllowedLocation 'westeurope,swedencentral'
 ```
 
 Dat is een dry run. Uitvoeren vraagt dezelfde opties plus `-Execute` en `-ConfirmPlanHash '<hash-uit-de-dry-run>'`, en mag alleen op uitdrukkelijke opdracht van de eigenaar. Andere opties:
 
-- `-AllowedLocation` is verplicht. Het zijn de regio's waarin VM's met de tag `workload=rise` mogen komen. De operator noemt ze (kleine letters en cijfers, bijvoorbeeld `westeurope`); het script heeft geen standaardlijst. Spelling en volgorde maken niet uit. De lijst telt mee in de hash van het plan. Geef bij een volgende run dezelfde lijst mee: het script past een bestaand beleid niet aan, en een bestaand beleid met een andere lijst blokkeert de installatie.
+- `-AllowedLocation` is verplicht. Het zijn de regio's waarin VM's met de tag `workload=rise` mogen komen. De operator noemt ze (kleine letters en cijfers, bijvoorbeeld `westeurope`); het script heeft geen standaardlijst. Met `pwsh -File` geef je de lijst als één komma-gescheiden waarde mee, zoals hierboven; vanuit een PowerShell-sessie kan het ook als array (`-AllowedLocation @('westeurope','swedencentral')`). Spelling en volgorde maken niet uit. De lijst telt mee in de hash van het plan. Geef bij een volgende run dezelfde lijst mee: het script past een bestaand beleid niet aan, en een bestaand beleid met een andere lijst blokkeert de installatie.
 
 - `-FederatedSubject` is alleen nodig als het script het subject van het aanmeldtoken van de GitHub-job niet met zekerheid kan bepalen. Bevat het de numerieke ID's van eigenaar en repository, dan moeten die kloppen met wat GitHub teruggeeft.
 - `-GalleryResourceGroup <namen of ID's>` noemt de resource groups van de bron- en doelgalleries. De rol van Image Builder krijgt alleen op die scopes rechten. Zonder opgave slaat het script die toewijzing over en meldt dat.
