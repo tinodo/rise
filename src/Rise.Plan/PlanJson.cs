@@ -16,6 +16,14 @@ public static class PlanJson
             .Replace("\r\n", "\n", StringComparison.Ordinal);
     }
 
+    public static string SerializeValue(object value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return JsonSerializer
+            .Serialize(value, Options)
+            .Replace("\r\n", "\n", StringComparison.Ordinal);
+    }
+
     public static JsonSerializerOptions CreateInputOptions()
     {
         return new JsonSerializerOptions

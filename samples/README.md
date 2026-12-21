@@ -125,6 +125,27 @@ choice with its rule or parameter.
 | `blocked-pool` | cheapest pool has a restriction and is skipped | `expected.json` |
 | `below-target` | quota is sufficient for base VMs but leaves no buffer capacity | `expected.json` |
 
+## Requirements-mode sample
+
+`requirements-demo` is the input of `rise-plan --requirements`. It has no
+`expected.json`: the tests check the outcome and the structure, not every byte.
+All IDs are zero GUIDs and all prices are made up.
+
+| File | Meaning |
+|---|---|
+| `requirements.json` | what a person states: `requiredVms`, `billableHours`, the range of `vCpus` and `memoryGiB`, GPU, platform requirements, `fairness` (burstable, lowest series version, processor vendor) and optional `settings`. It never names a VM size, a region or a zone; `rise-plan` refuses those fields |
+| `subnets.json` | the existing subnets that a person designates, by `resourceId`, with what only a person knows: the egress path, its `envelope` from the network team (all three limits), the `proof` state and, optionally, `reservedAddresses` (addresses that other work will use soon and that the usages do not show yet). It has no `region` and no `addresses` field: `rise-plan` refuses them |
+| `catalog\subnets.json` | the region and the addresses of those subnets as Azure gives them (the location of the virtual network and its usages) |
+| `catalog\<subscriptionId>\<region>\skus.json` | the Resource SKUs API (`Microsoft.Compute/skus`): sizes, zones and the restrictions of the subscription |
+| `catalog\<subscriptionId>\<region>\usages.json` | the Compute usages API: the regional vCPU total and one row per VM family |
+| `catalog\prices\<region>.json` | the Azure Retail Prices API: hourly prices per size |
+| `catalog\collected.json` (written by the collector, absent in this sample) | the pairs of subscription and region, and the regions with prices, that the collector finished; `rise-plan` refuses what is not listed |
+| `evidence.json` (optional) | first attempts and failures per region and size, which move the buffer calculation |
+
+`tools\Collect-AzureCatalog.ps1` saves everything in `catalog` from Azure with
+read-only requests, starting from the subnet file. It first removes what an
+earlier run left in that folder. Keep that output outside the repository.
+
 The tests run each sample and compare its JSON output byte-for-byte.
 `expected.json` contains the exact JSON and one LF terminator.
 

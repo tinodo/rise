@@ -1,0 +1,20 @@
+[
+  {
+    "resourceId": "/subscriptions/00000000-0000-0000-0000-000000000101/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-swedencentral/subnets/avd",
+    "egressPath": "hub-sweden",
+    "envelope": { "maxConcurrentVms": 400, "maxNewVmsPerMinute": 60, "maxRegistrationsPerMinute": 120 },
+    "proof": "proven"
+  },
+  {
+    "resourceId": "/subscriptions/00000000-0000-0000-0000-000000000101/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-germanywestcentral/subnets/avd",
+    "egressPath": "hub-germany",
+    "envelope": { "maxConcurrentVms": 300, "maxNewVmsPerMinute": 60, "maxRegistrationsPerMinute": 120 },
+    "proof": "proven"
+  },
+  {
+    "resourceId": "/subscriptions/00000000-0000-0000-0000-000000000101/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-northeurope/subnets/avd",
+    "egressPath": "hub-north",
+    "envelope": { "maxConcurrentVms": 200, "maxNewVmsPerMinute": 60, "maxRegistrationsPerMinute": 120 },
+    "proof": "proven"
+  }
+]

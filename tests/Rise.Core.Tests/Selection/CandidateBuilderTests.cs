@@ -1,0 +1,219 @@
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Rise.Core.Selection;
+using static Rise.Core.Tests.Selection.SelectionTestData;
+
+namespace Rise.Core.Tests.Selection;
+
+[TestClass]
+public sealed class CandidateBuilderTests
+{
+    private static readonly WorkloadRequirements FourCores = new(4, 8, 16, 32);
+
+    [TestMethod]
+    public void Build_AnyRegionWithData_GivesCandidates_NoListExcludesARegion()
+    {
+        var regions = new[] { "northeurope", "swedencentral", "westeurope" };
+        var subnets = regions.Select(region => Subnet(region, region)).ToArray();
+        var catalogs = regions.Select(region =>
+            Catalog(region, SubscriptionA, Size())).ToArray();
+        var quotas = regions.Select(region =>
+            Quota(region, families: [(DsFamily, 100, 0)])).ToArray();
+        var prices = regions.Select(region =>
+            Prices(region, ("Standard_D4s_v5", 0.2m))).ToArray();
+
+        var set = CandidateBuilder.Build(
+            FourCores,
+            subnets,
+            catalogs,
+            quotas,
+            prices);
+
+        CollectionAssert.AreEquivalent(
+            regions,
+            set.Candidates.Select(candidate => candidate.Region).Distinct().ToArray());
+        Assert.AreEqual(9, set.Candidates.Count);
+        Assert.AreEqual(0, set.Exclusions.Count);
+        Assert.IsTrue(set.Candidates.All(candidate => !candidate.NeedsCanary));
+    }
+
+    [TestMethod]
+    public void Build_NarrowsDownInTheOrderOfTheDesign()
+    {
+        var sizes = new[]
+        {
+            Size("Standard_D4s_v5"),
+            Size("Standard_D4as_v5", DasFamily, zones: ["1", "2", "3"], restrictions: [ZoneRestriction("2")]),
+            Size("Standard_D8s_v5", vCpus: 8, memoryGiB: 32),
+            Size("Standard_D4ds_v5", restrictions: [LocationRestriction()]),
+            Size("Standard_D4ls_v5", "standardDLSv5Family"),
+            Size("Standard_D4lds_v5", "standardDLDSv5Family", zones: []),
+            Size("Standard_D4d_v5", "standardDDv5Family", zones: ["1", "2"], restrictions: [ZoneRestriction("1", "2")]),
+            Size("Standard_D4_v5", "standardDv5Family"),
+            Size("Standard_D2s_v5", vCpus: 2, memoryGiB: 8),
+        };
+        var catalog = Catalog("swedencentral", SubscriptionA, sizes);
+        var quota = Quota(
+            "swedencentral",
+            regionalLimit: 100,
+            regionalCurrent: 20,
+            families:
+            [
+                (DsFamily, 100, 0),
+                (DasFamily, 100, 0),
+                ("standardDLSv5Family", 100, 98),
+                ("standardDLDSv5Family", 100, 0),
+                ("standardDDv5Family", 100, 0),
+                ("standardDv5Family", 100, 0),
+            ]);
+        var prices = Prices(
+            "swedencentral",
+            ("Standard_D4s_v5", 0.2m),
+            ("Standard_D4as_v5", 0.19m),
+            ("Standard_D8s_v5", 0.4m),
+            ("Standard_D4lds_v5", 0.18m),
+            ("Standard_D4d_v5", 0.2m));
+
+        var set = CandidateBuilder.Build(
+            FourCores,
+            [Subnet("sweden", "swedencentral")],
+            [catalog],
+            [quota],
+            [prices]);
+
+        var summary = set.Summaries.Single();
+        Assert.AreEqual(9, summary.CatalogSizes);
+        Assert.AreEqual(8, summary.FitSizes);
+        Assert.AreEqual(1, summary.LocationRestricted);
+        Assert.AreEqual(1, summary.NoQuota);
+        Assert.AreEqual(1, summary.NoPrice);
+        Assert.AreEqual(6, summary.RemainingSizes);
+        Assert.AreEqual(1, summary.SizesWithoutZones);
+        Assert.AreEqual(3 + 2 + 3 + 1 + 3, summary.SizeZoneCandidates);
+
+        var ids = set.Candidates.Select(candidate => candidate.Id).ToArray();
+        Assert.AreEqual(3 + 2 + 3 + 1, ids.Length);
+        Assert.IsTrue(ids.Any(id => id.EndsWith("|1|standard_d4as_v5", StringComparison.Ordinal)));
+        Assert.IsFalse(ids.Any(id => id.EndsWith("|2|standard_d4as_v5", StringComparison.Ordinal)));
+        Assert.IsTrue(ids.Any(id => id.EndsWith("|none|standard_d4lds_v5", StringComparison.Ordinal)));
+
+        var reasons = set.Exclusions.ToDictionary(
+            exclusion => exclusion.SizeName,
+            exclusion => exclusion.Reason);
+        Assert.AreEqual(CandidateExclusionReason.LocationRestricted, reasons["Standard_D4ds_v5"]);
+        Assert.AreEqual(CandidateExclusionReason.NoFamilyQuota, reasons["Standard_D4ls_v5"]);
+        Assert.AreEqual(CandidateExclusionReason.AllZonesRestricted, reasons["Standard_D4d_v5"]);
+        Assert.AreEqual(CandidateExclusionReason.NoPrice, reasons["Standard_D4_v5"]);
+    }
+
+    [TestMethod]
+    public void Build_ZonalOnly_LeavesOutSizesWithoutZones()
+    {
+        var requirements = new WorkloadRequirements(
+            4,
+            8,
+            16,
+            32,
+            zonePolicy: ZonePolicy.ZonalOnly);
+        var set = CandidateBuilder.Build(
+            requirements,
+            [Subnet("sweden", "swedencentral")],
+            [Catalog("swedencentral", SubscriptionA, Size(zones: []))],
+            [Quota("swedencentral", families: [(DsFamily, 100, 0)])],
+            [Prices("swedencentral", ("Standard_D4s_v5", 0.2m))]);
+
+        Assert.AreEqual(0, set.Candidates.Count);
+        Assert.AreEqual(
+            CandidateExclusionReason.RegionalNotAllowed,
+            set.Exclusions.Single().Reason);
+    }
+
+    [TestMethod]
+    public void Build_SubnetStates_DecideWhoGetsCandidates()
+    {
+        var subnets = new[]
+        {
+            Subnet("proven", "swedencentral", proof: SubnetProof.Proven),
+            Subnet("new", "swedencentral", proof: SubnetProof.NotProven),
+            Subnet("failed", "swedencentral", proof: SubnetProof.Failed),
+            Subnet("full", "swedencentral", ipLimit: 251, ipCurrent: 251),
+            Subnet("nodata", "francecentral"),
+        };
+
+        var set = CandidateBuilder.Build(
+            FourCores,
+            subnets,
+            [Catalog("swedencentral", SubscriptionA, Size(zones: ["1"]))],
+            [Quota("swedencentral", families: [(DsFamily, 100, 0)])],
+            [Prices("swedencentral", ("Standard_D4s_v5", 0.2m))]);
+
+        Assert.AreEqual(2, set.Candidates.Count);
+        Assert.IsFalse(set.Candidates.Single(c => c.Subnet.VirtualNetwork == "vnet-proven").NeedsCanary);
+        Assert.IsTrue(set.Candidates.Single(c => c.Subnet.VirtualNetwork == "vnet-new").NeedsCanary);
+
+        var reasons = set.Exclusions.ToDictionary(
+            exclusion => exclusion.SubnetId.Split('/')[8],
+            exclusion => exclusion.Reason);
+        Assert.AreEqual(CandidateExclusionReason.SubnetFailed, reasons["vnet-failed"]);
+        Assert.AreEqual(CandidateExclusionReason.SubnetFull, reasons["vnet-full"]);
+        Assert.AreEqual(CandidateExclusionReason.NoCatalog, reasons["vnet-nodata"]);
+    }
+
+    [TestMethod]
+    public void Build_SubnetWithoutUsableAddresses_IsFullAfterTheReserve()
+    {
+        // 6 addresses are free, but the reserve of 10 leaves none.
+        var set = CandidateBuilder.Build(
+            FourCores,
+            [Subnet("sweden", "swedencentral", ipLimit: 251, ipCurrent: 245)],
+            [Catalog("swedencentral", SubscriptionA, Size(zones: ["1"]))],
+            [Quota("swedencentral", families: [(DsFamily, 100, 0)])],
+            [Prices("swedencentral", ("Standard_D4s_v5", 0.2m))],
+            subnetReserveMinimumIps: 10,
+            subnetReservePercent: 0.05);
+
+        Assert.AreEqual(0, set.Candidates.Count);
+        Assert.AreEqual(
+            CandidateExclusionReason.SubnetFull,
+            set.Exclusions.Single().Reason);
+    }
+
+    [TestMethod]
+    public void Build_NoQuotaSnapshot_ExcludesTheSubnet()
+    {
+        var set = CandidateBuilder.Build(
+            FourCores,
+            [Subnet("sweden", "swedencentral")],
+            [Catalog("swedencentral", SubscriptionA, Size())],
+            [],
+            [Prices("swedencentral", ("Standard_D4s_v5", 0.2m))]);
+
+        Assert.AreEqual(0, set.Candidates.Count);
+        Assert.AreEqual(
+            CandidateExclusionReason.NoQuotaSnapshot,
+            set.Exclusions.Single().Reason);
+    }
+
+    [TestMethod]
+    public void Build_TwoSubscriptionsInOneRegion_AreSeparateCandidates()
+    {
+        var set = CandidateBuilder.Build(
+            FourCores,
+            [
+                Subnet("a", "swedencentral", SubscriptionA),
+                Subnet("b", "swedencentral", SubscriptionB),
+            ],
+            [
+                Catalog("swedencentral", SubscriptionA, Size(zones: ["1"])),
+                Catalog("swedencentral", SubscriptionB, Size(zones: ["1"], restrictions: [LocationRestriction()])),
+            ],
+            [
+                Quota("swedencentral", families: [(DsFamily, 100, 0)]),
+                Quota("swedencentral", subscriptionId: SubscriptionB, families: [(DsFamily, 100, 0)]),
+            ],
+            [Prices("swedencentral", ("Standard_D4s_v5", 0.2m))]);
+
+        Assert.AreEqual(1, set.Candidates.Count);
+        Assert.AreEqual(SubscriptionA, set.Candidates[0].SubscriptionId);
+        Assert.AreEqual(2, set.Summaries.Count);
+    }
+}

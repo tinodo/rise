@@ -1,0 +1,4 @@
+[
+  { "region": "swedencentral", "vmSize": "Standard_D4s_v5", "firstAttempts": 400, "firstFailures": 8 },
+  { "region": "northeurope", "vmSize": "Standard_D4as_v5", "firstAttempts": 120, "firstFailures": 30 }
+]

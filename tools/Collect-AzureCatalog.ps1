@@ -1,0 +1,323 @@
+<#
+.SYNOPSIS
+Reads the Azure data that rise-plan needs, and saves it as files. Read-only.
+
+.DESCRIPTION
+Two ways to start it:
+
+1. With -SubnetFile (the normal way). The file lists the subnets that a person
+   designates (rise-plan --subnets). The script reads each subnet from Azure:
+   the region follows from the location of its virtual network, and the
+   addresses in use from the usages of that network. It then collects the
+   catalog of every subscription and region that the subnets need. A person
+   never types a region.
+2. With -SubscriptionId and -Regions, to look at a subscription without
+   designated subnets.
+
+It saves, in the layout that `rise-plan --catalog-dir` reads:
+
+  <OutputDirectory>\subnets.json                           region and addresses of the designated subnets (mode 1)
+  <OutputDirectory>\<subscriptionId>\<region>\skus.json    VM sizes, zones and the restrictions of the subscription
+  <OutputDirectory>\<subscriptionId>\<region>\usages.json  vCPU quota: the regional total and one row per VM family
+  <OutputDirectory>\prices\<region>.json                   hourly retail prices of VM sizes (public API, no sign-in)
+  <OutputDirectory>\collected.json                         the pairs of subscription and region, and the prices, that are finished
+
+The script writes only into a folder that is new, empty, or holds the output of an
+earlier run (its incomplete.txt or collected.json). It first removes what that earlier
+run left (subnets.json, collected.json, prices\ and the subscription folders), so that
+nothing of an older run can mix with this one. Use one output folder per run; two runs
+at the same time in one folder are not supported. While it runs,
+<OutputDirectory>\incomplete.txt exists. rise-plan refuses a folder with that file.
+
+The script only sends GET requests. It never calls `az login` or
+`az account set`: the subscription is always passed with --subscription.
+The output belongs to subscriptions, so it must stay outside the repository.
+
+.PARAMETER SubnetFile
+The JSON file with the designated subnets (an array, or { "subnets": [...] }).
+Only the resourceId of every item is used.
+
+.PARAMETER SubscriptionId
+Mode 2: the subscription whose restrictions and quota are read.
+
+.PARAMETER Regions
+Mode 2: one or more regions, for example swedencentral or "Sweden Central".
+
+.PARAMETER OutputDirectory
+A folder outside the repository.
+
+.PARAMETER SkipPrices
+Leaves out the retail prices (rise-plan cannot select without prices).
+
+.EXAMPLE
+pwsh -File tools\Collect-AzureCatalog.ps1 -SubnetFile C:\work\subnets.json -OutputDirectory C:\work\catalog
+
+.EXAMPLE
+pwsh -File tools\Collect-AzureCatalog.ps1 -SubscriptionId 00000000-0000-0000-0000-000000000000 `
+    -Regions swedencentral,germanywestcentral -OutputDirectory C:\work\catalog
+#>
+[CmdletBinding(DefaultParameterSetName = 'Subnets')]
+param(
+    [Parameter(Mandatory, ParameterSetName = 'Subnets')]
+    [string]$SubnetFile,
+
+    [Parameter(Mandatory, ParameterSetName = 'Explicit')]
+    [ValidatePattern('^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')]
+    [string]$SubscriptionId,
+
+    [Parameter(Mandatory, ParameterSetName = 'Explicit')]
+    [string[]]$Regions,
+
+    [Parameter(Mandatory)]
+    [string]$OutputDirectory,
+
+    [switch]$SkipPrices
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$SkuApiVersion = '2021-07-01'
+$UsageApiVersion = '2025-04-01'
+$NetworkApiVersion = '2024-05-01'
+$PriceApiVersion = '2023-01-01-preview'
+
+$repositoryRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+$output = [System.IO.Path]::GetFullPath($OutputDirectory)
+if ($output.TrimEnd('\') -eq $repositoryRoot.TrimEnd('\') -or
+    $output.StartsWith($repositoryRoot.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "The output directory '$output' is inside the repository. The data belongs to a subscription and must not reach a public repository."
+}
+
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+
+# The script writes only into a folder that is new, empty, or holds the output of an
+# earlier run (its marker or its manifest). It never wipes a folder with other content,
+# and it never overwrites the subnet file that it reads.
+if (Test-Path -LiteralPath $output) {
+    $existing = @(Get-ChildItem -LiteralPath $output -Force)
+    $earlierRun = (Test-Path -LiteralPath (Join-Path $output 'incomplete.txt')) -or
+        (Test-Path -LiteralPath (Join-Path $output 'collected.json'))
+    if ($existing.Count -gt 0 -and -not $earlierRun) {
+        throw "The output directory '$output' is not empty and does not hold the output of an earlier run. Use a new or an empty folder."
+    }
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'Subnets') {
+    $subnetPath = [System.IO.Path]::GetFullPath($SubnetFile)
+    if ($subnetPath.StartsWith($output.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "The subnet file '$subnetPath' lies inside the output directory. Keep it outside, because the output directory is wiped and rewritten."
+    }
+}
+
+function Save-Text([string]$Path, [string]$Text) {
+    New-Item -ItemType Directory -Force (Split-Path -Parent $Path) | Out-Null
+    [System.IO.File]::WriteAllText($Path, $Text, $utf8)
+}
+
+function Invoke-AzGet([string]$Url, [string]$Subscription, [string]$What) {
+    $file = [System.IO.Path]::GetTempFileName()
+    try {
+        # The URL is quoted on purpose: az is a .cmd file, and cmd.exe splits an
+        # unquoted URL at every '&' (which would drop the $filter and return
+        # the data of every region).
+        & az rest --method get --subscription $Subscription --url ('"' + $Url + '"') --output-file $file --only-show-errors | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "az rest failed for the $What request (exit code $LASTEXITCODE)."
+        }
+
+        return ([System.IO.File]::ReadAllText($file, $utf8) | ConvertFrom-Json -Depth 100)
+    }
+    finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-PriceGet([string]$Url) {
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        try {
+            return Invoke-RestMethod -Method Get -Uri $Url -TimeoutSec 90
+        }
+        catch {
+            if ($attempt -eq 4) { throw }
+            Start-Sleep -Seconds (2 * $attempt)
+        }
+    }
+}
+
+function Read-SubnetIds([string]$Path) {
+    # -NoEnumerate keeps an array of one subnet an array.
+    $document = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json -Depth 20 -NoEnumerate
+    $items = if ($document -is [System.Array]) { $document }
+             elseif ($document.PSObject.Properties.Name -contains 'subnets') { $document.subnets }
+             else { throw "The subnet file must be an array or have a 'subnets' array." }
+    foreach ($item in $items) {
+        $id = [string]$item.resourceId
+        if (-not ($id -match '(?i)^/subscriptions/(?<sub>[^/]+)/resourceGroups/(?<rg>[^/]+)/providers/Microsoft\.Network/virtualNetworks/(?<vnet>[^/]+)/subnets/(?<subnet>[^/]+)$')) {
+            throw "'$id' is not a subnet resource ID."
+        }
+
+        [pscustomobject]@{
+            ResourceId = $id
+            Subscription = $Matches['sub'].ToLowerInvariant()
+            ResourceGroup = $Matches['rg']
+            VirtualNetwork = $Matches['vnet']
+            Subnet = $Matches['subnet']
+        }
+    }
+}
+
+# What to collect: pairs of subscription and region.
+$targets = New-Object System.Collections.Generic.List[object]
+$facts = New-Object System.Collections.Generic.List[object]
+if ($PSCmdlet.ParameterSetName -eq 'Subnets') {
+    foreach ($subnet in (Read-SubnetIds $SubnetFile)) {
+        Write-Host "[subnet] $($subnet.VirtualNetwork)/$($subnet.Subnet)"
+        $base = "https://management.azure.com/subscriptions/$($subnet.Subscription)/resourceGroups/$($subnet.ResourceGroup)" +
+            "/providers/Microsoft.Network/virtualNetworks/$($subnet.VirtualNetwork)"
+        $network = Invoke-AzGet "${base}?api-version=$NetworkApiVersion" $subnet.Subscription 'virtual network'
+        $known = @($network.properties.subnets | ForEach-Object { $_.name })
+        if ($known -notcontains $subnet.Subnet) {
+            throw "The virtual network '$($subnet.VirtualNetwork)' has no subnet '$($subnet.Subnet)'."
+        }
+
+        $region = ([string]$network.location).Replace(' ', '').ToLowerInvariant()
+        $usage = Invoke-AzGet "$base/usages?api-version=$NetworkApiVersion" $subnet.Subscription 'virtual network usages'
+        $row = @($usage.value | Where-Object { ([string]$_.id).ToLowerInvariant() -eq $subnet.ResourceId.ToLowerInvariant() })
+        if ($row.Count -ne 1) {
+            throw "The usages of the virtual network '$($subnet.VirtualNetwork)' have no row for the subnet '$($subnet.Subnet)'."
+        }
+
+        $facts.Add([ordered]@{
+            resourceId = $subnet.ResourceId
+            region     = $region
+            addresses  = [ordered]@{ limit = [long]$row[0].limit; current = [long]$row[0].currentValue }
+        })
+        if (-not ($targets | Where-Object { $_.Subscription -eq $subnet.Subscription -and $_.Region -eq $region })) {
+            $targets.Add([pscustomobject]@{ Subscription = $subnet.Subscription; Region = $region })
+        }
+    }
+}
+else {
+    $Regions = @($Regions | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($Regions.Count -eq 0) {
+        throw 'Give at least one region.'
+    }
+
+    foreach ($name in $Regions) {
+        $region = ($name -replace '\s', '').ToLowerInvariant()
+        if ($region -notmatch '^[a-z0-9]+$') {
+            throw "'$name' is not a region name."
+        }
+
+        $targets.Add([pscustomobject]@{ Subscription = $SubscriptionId.ToLowerInvariant(); Region = $region })
+    }
+}
+
+# From here on the folder holds a run that is not finished, until the end.
+New-Item -ItemType Directory -Force $output | Out-Null
+$marker = Join-Path $output 'incomplete.txt'
+Save-Text $marker 'A run of Collect-AzureCatalog.ps1 is in progress or was interrupted.'
+
+# Remove what an earlier run left, so that nothing of an older run can mix with this one.
+foreach ($name in 'subnets.json', 'collected.json') {
+    Remove-Item -LiteralPath (Join-Path $output $name) -Force -ErrorAction SilentlyContinue
+}
+
+$oldPrices = Join-Path $output 'prices'
+if (Test-Path -LiteralPath $oldPrices) {
+    Remove-Item -LiteralPath $oldPrices -Recurse -Force
+}
+
+Get-ChildItem -LiteralPath $output -Directory |
+    Where-Object { $_.Name -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' } |
+    Remove-Item -Recurse -Force
+
+$manifestPath = Join-Path $output 'collected.json'
+if ($facts.Count -gt 0) {
+    Save-Text (Join-Path $output 'subnets.json') (ConvertTo-Json -InputObject $facts.ToArray() -Depth 10)
+}
+
+$collected = New-Object System.Collections.Generic.List[object]
+$pricedRegions = New-Object System.Collections.Generic.List[object]
+$priced = New-Object System.Collections.Generic.HashSet[string]
+foreach ($target in $targets) {
+    $subscription = $target.Subscription
+    $region = $target.Region
+    $folder = Join-Path $output (Join-Path $subscription $region)
+
+    Write-Host "[$region] VM sizes (Resource SKUs API)"
+    $skuUrl = "https://management.azure.com/subscriptions/$subscription/providers/Microsoft.Compute/skus" +
+        "?api-version=$SkuApiVersion&`$filter=location%20eq%20%27$region%27"
+    $sizes = New-Object System.Collections.Generic.List[object]
+    while ($skuUrl) {
+        $page = Invoke-AzGet $skuUrl $subscription 'Resource SKUs'
+        foreach ($item in $page.value) {
+            $inRegion = @($item.locations | ForEach-Object { ([string]$_).Replace(' ', '').ToLowerInvariant() }) -contains $region
+            if ($item.resourceType -eq 'virtualMachines' -and $inRegion) { $sizes.Add($item) }
+        }
+
+        $skuUrl = if ($page.PSObject.Properties.Name -contains 'nextLink') { $page.nextLink } else { $null }
+    }
+
+    Save-Text (Join-Path $folder 'skus.json') (ConvertTo-Json -InputObject $sizes.ToArray() -Depth 50 -Compress)
+
+    Write-Host "[$region] quota (Compute usages API)"
+    $usageUrl = "https://management.azure.com/subscriptions/$subscription/providers/Microsoft.Compute/locations/$region/usages" +
+        "?api-version=$UsageApiVersion"
+    $usages = New-Object System.Collections.Generic.List[object]
+    while ($usageUrl) {
+        $page = Invoke-AzGet $usageUrl $subscription 'Compute usages'
+        foreach ($item in $page.value) { $usages.Add($item) }
+        $usageUrl = if ($page.PSObject.Properties.Name -contains 'nextLink') { $page.nextLink } else { $null }
+    }
+
+    Save-Text (Join-Path $folder 'usages.json') (ConvertTo-Json -InputObject @{ value = $usages.ToArray() } -Depth 50 -Compress)
+
+    $priceRows = 0
+    if (-not $SkipPrices -and $priced.Add($region)) {
+        Write-Host "[$region] hourly prices (Azure Retail Prices API)"
+        $filter = [System.Uri]::EscapeDataString(
+            "serviceName eq 'Virtual Machines' and armRegionName eq '$region' and priceType eq 'Consumption'")
+        $priceUrl = "https://prices.azure.com/api/retail/prices?api-version=$PriceApiVersion" +
+            "&meterRegion='primary'&`$filter=$filter"
+        $rows = New-Object System.Collections.Generic.List[object]
+        $billing = $null
+        while ($priceUrl) {
+            $page = Invoke-PriceGet $priceUrl
+            if ($null -eq $billing -and $page.PSObject.Properties.Name -contains 'BillingCurrency') {
+                $billing = [string]$page.BillingCurrency
+            }
+
+            foreach ($item in $page.Items) {
+                if ($item.unitOfMeasure -eq '1 Hour' -and $item.armSkuName) { $rows.Add($item) }
+            }
+
+            $priceUrl = $page.NextPageLink
+        }
+
+        $priceRows = $rows.Count
+        $priceFile = [ordered]@{ Items = $rows.ToArray() }
+        if ($billing) { $priceFile['BillingCurrency'] = $billing }
+        Save-Text (Join-Path $output (Join-Path 'prices' "$region.json")) (
+            ConvertTo-Json -InputObject $priceFile -Depth 20 -Compress)
+        $pricedRegions.Add([pscustomobject]@{ region = $region; rows = $priceRows })
+    }
+
+    $collected.Add([pscustomobject]@{
+        subscription = $subscription
+        region       = $region
+        vmSizes      = $sizes.Count
+        usageRows    = $usages.Count
+    })
+    Write-Host ("[$region] done: {0} VM sizes, {1} usage rows, {2} price rows" -f $sizes.Count, $usages.Count, $priceRows)
+}
+
+$summary = [pscustomobject]@{
+    collectedAtUtc = [DateTime]::UtcNow.ToString('o')
+    sets           = $collected.ToArray()
+    prices         = $pricedRegions.ToArray()
+}
+Save-Text $manifestPath (ConvertTo-Json -InputObject $summary -Depth 10)
+Remove-Item -LiteralPath $marker -Force
+Write-Host "Saved to $output"

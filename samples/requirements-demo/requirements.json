@@ -1,0 +1,25 @@
+{
+  "requiredVms": 60,
+  "billableHours": 4,
+  "vCpus": { "min": 4, "max": 8 },
+  "memoryGiB": { "min": 16, "max": 32 },
+  "gpu": { "required": false },
+  "requirePremiumDisk": true,
+  "requireGeneration2": true,
+  "requireTrustedLaunch": true,
+  "requireX64": true,
+  "imageSupportsNvme": false,
+  "fairness": {
+    "excludeBurstable": true,
+    "minimumSeriesVersion": 4,
+    "cpuVendor": "any"
+  },
+  "zonePolicy": "zonalOrRegional",
+  "planningEnd": "2027-03-01",
+  "settings": {
+    "maxRegionShare": 0.5,
+    "maxSizeShare": 0.4,
+    "costCeiling": 1000,
+    "provenScaleVms": 0
+  }
+}

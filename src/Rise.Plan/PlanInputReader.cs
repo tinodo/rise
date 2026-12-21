@@ -246,7 +246,7 @@ public static class PlanInputReader
             input.EngineCostPerVmUsd ?? 0);
     }
 
-    private static BufferParameters? ReadBuffer(
+    internal static BufferParameters? ReadBuffer(
         BufferInput? input,
         string path,
         string field,
@@ -371,7 +371,7 @@ public static class PlanInputReader
             $"veld '{prefix}.batchSizeClass' moet een positief getal of een klassenaam zijn");
     }
 
-    private static IReadOnlyList<JsonElement> ReadDocumentArray(
+    internal static IReadOnlyList<JsonElement> ReadDocumentArray(
         string path,
         params string[] objectProperties)
     {
@@ -429,7 +429,7 @@ public static class PlanInputReader
             .ToArray();
     }
 
-    private static T Deserialize<T>(string path)
+    internal static T Deserialize<T>(string path)
         where T : class
     {
         var text = File.ReadAllText(path);
@@ -447,7 +447,7 @@ public static class PlanInputReader
             ?? throw InputError(path, "het JSON-document mag niet null zijn");
     }
 
-    private static string Required(
+    internal static string Required(
         string? value,
         string field,
         string path)
@@ -478,7 +478,7 @@ public static class PlanInputReader
             ?? throw InputError(path, $"verplicht veld '{field}' ontbreekt");
     }
 
-    private static bool Required(
+    internal static bool Required(
         bool? value,
         string field,
         string path)
@@ -487,7 +487,7 @@ public static class PlanInputReader
             ?? throw InputError(path, $"verplicht veld '{field}' ontbreekt");
     }
 
-    private static long RequiredNonNegative(
+    internal static long RequiredNonNegative(
         long? value,
         string field,
         string path)
@@ -523,7 +523,7 @@ public static class PlanInputReader
                 $"veld '{field}' moet een niet-negatief geheel getal zijn");
     }
 
-    private static long RequiredPositive(
+    internal static long RequiredPositive(
         long? value,
         string field,
         string path)
@@ -567,7 +567,7 @@ public static class PlanInputReader
             .ToArray();
     }
 
-    private static ArgumentException InputError(
+    internal static ArgumentException InputError(
         string path,
         string message)
     {
@@ -781,7 +781,7 @@ public static class PlanInputReader
         public decimal? EngineCostPerVmUsd { get; init; }
     }
 
-    private sealed class BufferInput
+    internal sealed class BufferInput
     {
         public string? Mode { get; init; }
 

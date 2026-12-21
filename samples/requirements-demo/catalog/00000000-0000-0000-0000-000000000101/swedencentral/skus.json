@@ -1,0 +1,414 @@
+[
+  {
+    "resourceType": "virtualMachines",
+    "name": "Standard_D4s_v5",
+    "tier": "Standard",
+    "family": "standardDSv5Family",
+    "locations": [
+      "swedencentral"
+    ],
+    "locationInfo": [
+      {
+        "location": "swedencentral",
+        "zones": [
+          "1",
+          "2",
+          "3"
+        ]
+      }
+    ],
+    "capabilities": [
+      {
+        "name": "vCPUs",
+        "value": "4"
+      },
+      {
+        "name": "vCPUsAvailable",
+        "value": "4"
+      },
+      {
+        "name": "MemoryGB",
+        "value": "16"
+      },
+      {
+        "name": "HyperVGenerations",
+        "value": "V1,V2"
+      },
+      {
+        "name": "PremiumIO",
+        "value": "True"
+      },
+      {
+        "name": "CpuArchitectureType",
+        "value": "x64"
+      },
+      {
+        "name": "DiskControllerTypes",
+        "value": "SCSI"
+      }
+    ],
+    "restrictions": []
+  },
+  {
+    "resourceType": "virtualMachines",
+    "name": "Standard_D4as_v5",
+    "tier": "Standard",
+    "family": "standardDASv5Family",
+    "locations": [
+      "swedencentral"
+    ],
+    "locationInfo": [
+      {
+        "location": "swedencentral",
+        "zones": [
+          "1",
+          "2",
+          "3"
+        ]
+      }
+    ],
+    "capabilities": [
+      {
+        "name": "vCPUs",
+        "value": "4"
+      },
+      {
+        "name": "vCPUsAvailable",
+        "value": "4"
+      },
+      {
+        "name": "MemoryGB",
+        "value": "16"
+      },
+      {
+        "name": "HyperVGenerations",
+        "value": "V1,V2"
+      },
+      {
+        "name": "PremiumIO",
+        "value": "True"
+      },
+      {
+        "name": "CpuArchitectureType",
+        "value": "x64"
+      },
+      {
+        "name": "DiskControllerTypes",
+        "value": "SCSI"
+      }
+    ],
+    "restrictions": []
+  },
+  {
+    "resourceType": "virtualMachines",
+    "name": "Standard_D4ds_v5",
+    "tier": "Standard",
+    "family": "standardDDSv5Family",
+    "locations": [
+      "swedencentral"
+    ],
+    "locationInfo": [
+      {
+        "location": "swedencentral",
+        "zones": [
+          "1",
+          "2",
+          "3"
+        ]
+      }
+    ],
+    "capabilities": [
+      {
+        "name": "vCPUs",
+        "value": "4"
+      },
+      {
+        "name": "vCPUsAvailable",
+        "value": "4"
+      },
+      {
+        "name": "MemoryGB",
+        "value": "16"
+      },
+      {
+        "name": "HyperVGenerations",
+        "value": "V1,V2"
+      },
+      {
+        "name": "PremiumIO",
+        "value": "True"
+      },
+      {
+        "name": "CpuArchitectureType",
+        "value": "x64"
+      },
+      {
+        "name": "DiskControllerTypes",
+        "value": "SCSI"
+      }
+    ],
+    "restrictions": [
+      {
+        "reasonCode": "NotAvailableForSubscription",
+        "type": "Zone",
+        "values": [
+          "swedencentral"
+        ],
+        "restrictionInfo": {
+          "zones": [
+            "2"
+          ],
+          "locations": [
+            "swedencentral"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "resourceType": "virtualMachines",
+    "name": "Standard_D8s_v5",
+    "tier": "Standard",
+    "family": "standardDSv5Family",
+    "locations": [
+      "swedencentral"
+    ],
+    "locationInfo": [
+      {
+        "location": "swedencentral",
+        "zones": [
+          "1",
+          "2",
+          "3"
+        ]
+      }
+    ],
+    "capabilities": [
+      {
+        "name": "vCPUs",
+        "value": "8"
+      },
+      {
+        "name": "vCPUsAvailable",
+        "value": "8"
+      },
+      {
+        "name": "MemoryGB",
+        "value": "32"
+      },
+      {
+        "name": "HyperVGenerations",
+        "value": "V1,V2"
+      },
+      {
+        "name": "PremiumIO",
+        "value": "True"
+      },
+      {
+        "name": "CpuArchitectureType",
+        "value": "x64"
+      },
+      {
+        "name": "DiskControllerTypes",
+        "value": "SCSI"
+      }
+    ],
+    "restrictions": []
+  },
+  {
+    "resourceType": "virtualMachines",
+    "name": "Standard_E4s_v5",
+    "tier": "Standard",
+    "family": "standardESv5Family",
+    "locations": [
+      "swedencentral"
+    ],
+    "locationInfo": [
+      {
+        "location": "swedencentral",
+        "zones": [
+          "1",
+          "2",
+          "3"
+        ]
+      }
+    ],
+    "capabilities": [
+      {
+        "name": "vCPUs",
+        "value": "4"
+      },
+      {
+        "name": "vCPUsAvailable",
+        "value": "4"
+      },
+      {
+        "name": "MemoryGB",
+        "value": "32"
+      },
+      {
+        "name": "HyperVGenerations",
+        "value": "V1,V2"
+      },
+      {
+        "name": "PremiumIO",
+        "value": "True"
+      },
+      {
+        "name": "CpuArchitectureType",
+        "value": "x64"
+      },
+      {
+        "name": "DiskControllerTypes",
+        "value": "SCSI"
+      }
+    ],
+    "restrictions": []
+  },
+  {
+    "resourceType": "virtualMachines",
+    "name": "Standard_B4ms",
+    "tier": "Standard",
+    "family": "standardBSFamily",
+    "locations": [
+      "swedencentral"
+    ],
+    "locationInfo": [
+      {
+        "location": "swedencentral",
+        "zones": []
+      }
+    ],
+    "capabilities": [
+      {
+        "name": "vCPUs",
+        "value": "4"
+      },
+      {
+        "name": "vCPUsAvailable",
+        "value": "4"
+      },
+      {
+        "name": "MemoryGB",
+        "value": "16"
+      },
+      {
+        "name": "HyperVGenerations",
+        "value": "V1,V2"
+      },
+      {
+        "name": "PremiumIO",
+        "value": "True"
+      },
+      {
+        "name": "CpuArchitectureType",
+        "value": "x64"
+      },
+      {
+        "name": "DiskControllerTypes",
+        "value": "SCSI"
+      }
+    ],
+    "restrictions": []
+  },
+  {
+    "resourceType": "virtualMachines",
+    "name": "Standard_D2s_v5",
+    "tier": "Standard",
+    "family": "standardDSv5Family",
+    "locations": [
+      "swedencentral"
+    ],
+    "locationInfo": [
+      {
+        "location": "swedencentral",
+        "zones": [
+          "1",
+          "2",
+          "3"
+        ]
+      }
+    ],
+    "capabilities": [
+      {
+        "name": "vCPUs",
+        "value": "2"
+      },
+      {
+        "name": "vCPUsAvailable",
+        "value": "2"
+      },
+      {
+        "name": "MemoryGB",
+        "value": "8"
+      },
+      {
+        "name": "HyperVGenerations",
+        "value": "V1,V2"
+      },
+      {
+        "name": "PremiumIO",
+        "value": "True"
+      },
+      {
+        "name": "CpuArchitectureType",
+        "value": "x64"
+      },
+      {
+        "name": "DiskControllerTypes",
+        "value": "SCSI"
+      }
+    ],
+    "restrictions": []
+  },
+  {
+    "resourceType": "virtualMachines",
+    "name": "Standard_D4ps_v5",
+    "tier": "Standard",
+    "family": "standardDPSv5Family",
+    "locations": [
+      "swedencentral"
+    ],
+    "locationInfo": [
+      {
+        "location": "swedencentral",
+        "zones": [
+          "1",
+          "2",
+          "3"
+        ]
+      }
+    ],
+    "capabilities": [
+      {
+        "name": "vCPUs",
+        "value": "4"
+      },
+      {
+        "name": "vCPUsAvailable",
+        "value": "4"
+      },
+      {
+        "name": "MemoryGB",
+        "value": "16"
+      },
+      {
+        "name": "HyperVGenerations",
+        "value": "V1,V2"
+      },
+      {
+        "name": "PremiumIO",
+        "value": "True"
+      },
+      {
+        "name": "CpuArchitectureType",
+        "value": "Arm64"
+      },
+      {
+        "name": "DiskControllerTypes",
+        "value": "SCSI"
+      }
+    ],
+    "restrictions": []
+  }
+]

@@ -23,6 +23,11 @@ public static class RisePlanApplication
                 return 0;
             }
 
+            if (options.RequirementsPath is not null)
+            {
+                return RunRequirements(options, output);
+            }
+
             var specification = PlanInputReader.ReadExam(
                 options.ExamPath,
                 options.Sensitivity);
@@ -102,6 +107,30 @@ public static class RisePlanApplication
         }
     }
 
+    private static int RunRequirements(
+        CommandOptions options,
+        TextWriter output)
+    {
+        var input = RequirementsInputReader.Read(
+            options.RequirementsPath!,
+            options.SubnetsPath!,
+            options.CatalogDirectory!,
+            options.EvidencePath,
+            options.Sensitivity);
+        var report = RequirementsReport.Create(input);
+        if (options.Format == OutputFormat.Json)
+        {
+            output.Write(RequirementsReportFormatter.FormatJson(report));
+            output.Write('\n');
+        }
+        else
+        {
+            output.Write(RequirementsReportFormatter.Format(report));
+        }
+
+        return 0;
+    }
+
     private static CommandOptions ParseArguments(string[] args)
     {
         var values = new Dictionary<string, string>(
@@ -132,7 +161,11 @@ public static class RisePlanApplication
                 and not "--pools"
                 and not "--stats"
                 and not "--params"
-                and not "--format")
+                and not "--format"
+                and not "--requirements"
+                and not "--subnets"
+                and not "--catalog-dir"
+                and not "--evidence")
             {
                 throw new ArgumentException(
                     $"onbekend argument '{argument}'");
@@ -155,19 +188,11 @@ public static class RisePlanApplication
                 string.Empty,
                 string.Empty,
                 null,
+                null,
+                null,
+                null,
+                null,
                 null);
-        }
-
-        if (!values.TryGetValue("--exam", out var exam)
-            || string.IsNullOrWhiteSpace(exam))
-        {
-            throw new ArgumentException("--exam <bestand> is verplicht");
-        }
-
-        if (!values.TryGetValue("--pools", out var pools)
-            || string.IsNullOrWhiteSpace(pools))
-        {
-            throw new ArgumentException("--pools <bestand> is verplicht");
         }
 
         var format = OutputFormat.Text;
@@ -182,6 +207,74 @@ public static class RisePlanApplication
             };
         }
 
+        if (values.TryGetValue("--requirements", out var requirements))
+        {
+            foreach (var argument in new[] { "--exam", "--pools", "--stats", "--params" })
+            {
+                if (values.ContainsKey(argument))
+                {
+                    throw new ArgumentException(
+                        $"{argument} hoort bij de vorm met --exam en --pools en kan niet samen met --requirements");
+                }
+            }
+
+            if (flags.Contains("explain"))
+            {
+                throw new ArgumentException(
+                    "--explain hoort bij de vorm met --exam en --pools");
+            }
+
+            if (!values.TryGetValue("--subnets", out var subnets)
+                || string.IsNullOrWhiteSpace(subnets))
+            {
+                throw new ArgumentException(
+                    "--subnets <bestand> is verplicht bij --requirements");
+            }
+
+            if (!values.TryGetValue("--catalog-dir", out var catalog)
+                || string.IsNullOrWhiteSpace(catalog))
+            {
+                throw new ArgumentException(
+                    "--catalog-dir <map> is verplicht bij --requirements");
+            }
+
+            values.TryGetValue("--evidence", out var evidence);
+            return new CommandOptions(
+                false,
+                format,
+                false,
+                flags.Contains("sensitivity"),
+                string.Empty,
+                string.Empty,
+                null,
+                null,
+                requirements,
+                subnets,
+                catalog,
+                evidence);
+        }
+
+        foreach (var argument in new[] { "--subnets", "--catalog-dir", "--evidence" })
+        {
+            if (values.ContainsKey(argument))
+            {
+                throw new ArgumentException(
+                    $"{argument} hoort bij --requirements");
+            }
+        }
+
+        if (!values.TryGetValue("--exam", out var exam)
+            || string.IsNullOrWhiteSpace(exam))
+        {
+            throw new ArgumentException("--exam <bestand> is verplicht");
+        }
+
+        if (!values.TryGetValue("--pools", out var pools)
+            || string.IsNullOrWhiteSpace(pools))
+        {
+            throw new ArgumentException("--pools <bestand> is verplicht");
+        }
+
         values.TryGetValue("--stats", out var stats);
         values.TryGetValue("--params", out var parameters);
         return new CommandOptions(
@@ -192,7 +285,11 @@ public static class RisePlanApplication
             exam,
             pools,
             stats,
-            parameters);
+            parameters,
+            null,
+            null,
+            null,
+            null);
     }
 
     private static string ReadValue(string[] args, ref int index)
@@ -217,8 +314,11 @@ public static class RisePlanApplication
         """
         Gebruik:
           rise-plan --exam <bestand> --pools <bestand> [--stats <bestand>] [--params <bestand>] [--format json|text] [--explain] [--sensitivity]
+          rise-plan --requirements <bestand> --subnets <bestand> --catalog-dir <map> [--evidence <bestand>] [--format json|text] [--sensitivity]
 
-        Standaard is Nederlands tekstformaat. --format json levert het volledige plan als JSON. --explain voegt bij tekst de keuzegronden toe. --sensitivity staat alleen voor een gevoeligheidsanalyse een probe-gewicht van 1,00 toe.
+        De eerste vorm plant een examen op vaste pools. De tweede vorm krijgt alleen eisen (vCPU, geheugen, GPU) en de subnetten die een mens aanwijst. RISE kiest dan zelf maten, zones en regio's uit de Azure-gegevens in de catalogusmap.
+
+        Standaard is Nederlands tekstformaat. --format json levert het volledige plan als JSON. --explain voegt bij tekst de keuzegronden toe (alleen bij --exam). --sensitivity staat alleen voor een gevoeligheidsanalyse een probe-gewicht van 1,00 toe.
 
         """;
 
@@ -230,7 +330,11 @@ public static class RisePlanApplication
         string ExamPath,
         string PoolsPath,
         string? StatsPath,
-        string? ParamsPath);
+        string? ParamsPath,
+        string? RequirementsPath,
+        string? SubnetsPath,
+        string? CatalogDirectory,
+        string? EvidencePath);
 
     private enum OutputFormat
     {

@@ -1,0 +1,67 @@
+{
+  "value": [
+    {
+      "name": {
+        "localizedValue": "Total Regional vCPUs",
+        "value": "cores"
+      },
+      "unit": "Count",
+      "currentValue": 20,
+      "limit": 120
+    },
+    {
+      "name": {
+        "localizedValue": "standardBSFamily",
+        "value": "standardBSFamily"
+      },
+      "unit": "Count",
+      "currentValue": 0,
+      "limit": 100
+    },
+    {
+      "name": {
+        "localizedValue": "standardDASv5Family",
+        "value": "standardDASv5Family"
+      },
+      "unit": "Count",
+      "currentValue": 0,
+      "limit": 100
+    },
+    {
+      "name": {
+        "localizedValue": "standardDDSv5Family",
+        "value": "standardDDSv5Family"
+      },
+      "unit": "Count",
+      "currentValue": 0,
+      "limit": 100
+    },
+    {
+      "name": {
+        "localizedValue": "standardDPSv5Family",
+        "value": "standardDPSv5Family"
+      },
+      "unit": "Count",
+      "currentValue": 0,
+      "limit": 100
+    },
+    {
+      "name": {
+        "localizedValue": "standardDSv5Family",
+        "value": "standardDSv5Family"
+      },
+      "unit": "Count",
+      "currentValue": 0,
+      "limit": 100
+    },
+    {
+      "name": {
+        "localizedValue": "standardESv5Family",
+        "value": "standardESv5Family"
+      },
+      "unit": "Count",
+      "currentValue": 0,
+      "limit": 100
+    }
+  ]
+}
