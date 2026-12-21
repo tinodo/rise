@@ -14,6 +14,9 @@ Import-Module (Join-Path (Get-ImageRoot) 'payload\scripts\lib\RisePolicy.psm1') 
 $testKey = 'SOFTWARE\Policies\RiseLiveTest'
 # Een tweede testsleutel buiten Policies: meet of de engine zulke waarden ook opruimt.
 $outsideKey = 'SOFTWARE\RiseLiveTestOutside'
+# Een derde testsleutel onder het oude beleidspad van Windows (CurrentVersion\Policies), waar de
+# beperkingen van de shell en een deel van de Windows-instellingen van RISE staan.
+$legacyKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\RiseLiveTest'
 $groupPolicyRoot = Join-Path $env:SystemRoot 'System32\GroupPolicy'
 $machineDirectory = Join-Path $groupPolicyRoot 'Machine'
 $polPath = Join-Path $machineDirectory 'Registry.pol'
@@ -164,7 +167,9 @@ function Get-FirstRound {
         (New-LiveSetting ($testKey + '\TestList') '3' 'String' 'https://.c.example.nl'),
         (New-LiveSetting ($testKey + '\Sub Key') 'Update{00000000-0000-0000-0000-000000000000}' 'DWord' 0),
         (New-LiveSetting $outsideKey 'TestOutsideDropped' 'DWord' 11),
-        (New-LiveSetting $outsideKey 'TestOutsideKept' 'DWord' 22)
+        (New-LiveSetting $outsideKey 'TestOutsideKept' 'DWord' 22),
+        (New-LiveSetting $legacyKey 'TestLegacyDropped' 'DWord' 33),
+        (New-LiveSetting $legacyKey 'TestLegacyKept' 'DWord' 44)
     )
 }
 
@@ -173,6 +178,7 @@ function Get-SecondRound {
     foreach ($setting in (Get-FirstRound)) {
         if ($setting.name -ceq 'TestLong') { continue }
         if ($setting.name -ceq 'TestOutsideDropped') { continue }
+        if ($setting.name -ceq 'TestLegacyDropped') { continue }
         if ($setting.key -ceq ($testKey + '\TestList') -and $setting.name -ceq '3') { continue }
         if ($setting.name -ceq 'TestDword') { $setting = New-LiveSetting $setting.key $setting.name $setting.type 5678 }
         $settings.Add($setting)
@@ -258,6 +264,7 @@ function Assert-LiveSettings {
         foreach ($problem in $problems) { ('MISMATCH: ' + $problem) | Out-Host }
         foreach ($line in @(Get-LiveDump -KeyPath $testKey)) { ('DUMP: ' + $line) | Out-Host }
         foreach ($line in @(Get-LiveDump -KeyPath $outsideKey)) { ('DUMP: ' + $line) | Out-Host }
+        foreach ($line in @(Get-LiveDump -KeyPath $legacyKey)) { ('DUMP: ' + $line) | Out-Host }
         Write-LiveDiagnostics
         throw "${Message}: $($problems.Count) verschillen in het register."
     }
@@ -271,6 +278,10 @@ function Remove-LiveKey {
         $probe.Close()
         $root.DeleteSubKeyTree($Path)
     }
+}
+
+function Remove-LiveKeys {
+    foreach ($path in @($testKey, $outsideKey, $legacyKey)) { Remove-LiveKey -Path $path }
 }
 
 function Get-LiveText {
@@ -341,9 +352,11 @@ try {
         $longLeft = $null -ne (Get-LiveValue -KeyPath $testKey -Name 'TestLong')
         $thirdLeft = $null -ne (Get-LiveValue -KeyPath ($testKey + '\TestList') -Name '3')
         $outsideLeft = $null -ne (Get-LiveValue -KeyPath $outsideKey -Name 'TestOutsideDropped')
+        $legacyLeft = $null -ne (Get-LiveValue -KeyPath $legacyKey -Name 'TestLegacyDropped')
         Write-Measurement ("tweede toepassing met een kortere lijst: de oude lijstregel 3 {0}" -f $(if ($thirdLeft) { 'BLIJFT STAAN' } else { 'is verwijderd' }))
         Write-Measurement ("tweede toepassing zonder TestLong: de oude waarde {0}" -f $(if ($longLeft) { 'BLIJFT STAAN' } else { 'is verwijderd' }))
         Write-Measurement ("tweede toepassing zonder TestOutsideDropped (sleutel buiten Policies): de oude waarde {0}" -f $(if ($outsideLeft) { 'BLIJFT STAAN' } else { 'is verwijderd' }))
+        Write-Measurement ("tweede toepassing zonder TestLegacyDropped (sleutel onder CurrentVersion\Policies): de oude waarde {0}" -f $(if ($legacyLeft) { 'BLIJFT STAAN' } else { 'is verwijderd' }))
     }
 
     Invoke-ImageTest -Name 'Live: regels van RISE achter andere regels in een Registry.pol: de engine leest beide blokken (meting bij een conflict)' -Action {
@@ -401,14 +414,15 @@ try {
         Write-Measurement ("zonder het beleid ruimt de engine de testwaarden onder Policies {0}" -f $(if ($left.Count -eq 1 -and $left[0] -like '(de sleutel*') { 'zelf op' } else { 'NIET op: ' + $left.Count + ' regels blijven staan' }))
         $keptLeft = $null -ne (Get-LiveValue -KeyPath $outsideKey -Name 'TestOutsideKept')
         Write-Measurement ("zonder het beleid blijft de waarde in de sleutel buiten Policies {0}" -f $(if ($keptLeft) { 'STAAN (de engine ruimt die niet op)' } else { 'niet staan (de engine ruimt ook die op)' }))
+        $legacyKept = $null -ne (Get-LiveValue -KeyPath $legacyKey -Name 'TestLegacyKept')
+        Write-Measurement ("zonder het beleid blijft de waarde in de sleutel onder CurrentVersion\Policies {0}" -f $(if ($legacyKept) { 'STAAN (de engine ruimt die niet op)' } else { 'niet staan (de engine ruimt die op)' }))
     }
 
     Invoke-ImageTest -Name 'Live: een computer zonder lokaal beleid (Registry.pol en gpt.ini tijdelijk weg): eerst zonder en dan met gpt.ini (meting)' -Action {
         $settings = @(Get-FirstRound)
         try {
-            # Eerdere tests laten in de sleutel buiten Policies waarden staan: die zouden het resultaat vertekenen.
-            Remove-LiveKey -Path $testKey
-            Remove-LiveKey -Path $outsideKey
+            # Eerdere tests laten in de sleutels buiten Policies waarden staan: die zouden het resultaat vertekenen.
+            Remove-LiveKeys
             Remove-PolicyFile -Path $gptPath
             $null = Write-LivePolicy -Settings $settings -Clean
             $first = Invoke-GpUpdate
@@ -426,8 +440,7 @@ try {
             Restore-FileState -State $state.Pol
             Restore-FileState -State $state.Gpt
             $null = Invoke-GpUpdate
-            Remove-LiveKey -Path $testKey
-            Remove-LiveKey -Path $outsideKey
+            Remove-LiveKeys
         }
     }
 
@@ -437,8 +450,7 @@ try {
         $settings = @(Get-FirstRound)
         $empty = Join-Path ([System.IO.Path]::GetTempPath()) 'rise-live-applocker-leeg.xml'
         try {
-            Remove-LiveKey -Path $testKey
-            Remove-LiveKey -Path $outsideKey
+            Remove-LiveKeys
             $null = Write-LivePolicy -Settings $settings
             $first = Invoke-GpUpdate
             Assert-Equal 0 $first.ExitCode 'gpupdate voor Set-AppLockerPolicy'
@@ -454,7 +466,7 @@ try {
             if ($null -ne $failure) { Write-Measurement ('Set-AppLockerPolicy mislukte: ' + $failure) }
 
             $after = @(Read-RiseRegistryPol -Path $polPath)
-            $ours = @($after | Where-Object { $_.key -like 'SOFTWARE\Policies\RiseLiveTest*' -or $_.key -like 'SOFTWARE\RiseLiveTestOutside*' })
+            $ours = @($after | Where-Object { $_.key -like 'SOFTWARE\Policies\RiseLiveTest*' -or $_.key -like 'SOFTWARE\RiseLiveTestOutside*' -or $_.key -like 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\RiseLiveTest*' })
             $gptAfter = [System.IO.File]::ReadAllText($gptPath)
             Write-Measurement ("Registry.pol na Set-AppLockerPolicy: {0} regels (voor: {1}); daarvan van RISE: {2} van {3}" -f $after.Count, $before.Count, $ours.Count, $settings.Count)
             if ($gptAfter -ceq $gptBefore) { Write-Measurement 'gpt.ini na Set-AppLockerPolicy: ongewijzigd' }
@@ -473,21 +485,20 @@ try {
             Restore-FileState -State $state.Pol
             Restore-FileState -State $state.Gpt
             $null = Invoke-GpUpdate
-            Remove-LiveKey -Path $testKey
-            Remove-LiveKey -Path $outsideKey
+            Remove-LiveKeys
         }
     }
 }
 finally {
     Restore-LiveState -State $state
     try { $null = Invoke-GpUpdate } catch { ('opruimen: gpupdate mislukt: ' + $_.Exception.Message) | Out-Host }
-    Remove-LiveKey -Path $testKey
-    Remove-LiveKey -Path $outsideKey
+    Remove-LiveKeys
 }
 
 Invoke-ImageTest -Name 'Live: na het opruimen staat het lokale beleid weer zoals het was en zijn de testsleutels weg' -Action {
     Assert-True ($null -eq [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($testKey)) 'de testsleutel is weg'
     Assert-True ($null -eq [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($outsideKey)) 'de testsleutel buiten Policies is weg'
+    Assert-True ($null -eq [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($legacyKey)) 'de testsleutel onder CurrentVersion\Policies is weg'
     foreach ($file in @($state.Pol, $state.Gpt)) {
         $exists = Test-Path -LiteralPath $file.Path
         Assert-Equal $file.Existed $exists "bestaat $($file.Path) zoals voor de test"

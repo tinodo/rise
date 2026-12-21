@@ -91,14 +91,14 @@ De metingen onder `Policies` gelden voor `HKLM\SOFTWARE\Policies\RiseLiveTest`.
 | Laag weghalen | De 4 waarden onder `Policies` verdwijnen. De waarde buiten `Policies` blijft staan, net als bij het computerbeleid. |
 | Laag Niet-beheerders (S-1-5-32-545) op een beheerder | Geen enkele van de 5 waarden komt in HKCU: de laag laat beheerders met rust. |
 | Laag Niet-beheerders op een student (tijdelijk account, aangemeld via Remote Desktop) | Alle 5 testwaarden staan bij het aanmelden in zijn register (HKCU), ook de waarde buiten `Policies`. De laag had dezelfde `gpt.ini` als de laag Beheerders hierboven. |
-| Wie mag de waarden wijzigen | Onder `HKCU\Software\Policies` heeft de student alleen leesrechten (`ReadKey`). SYSTEM en Administrators hebben volledige controle. Hij kan de waarden onder `Policies` dus niet wijzigen. Andere sleutels van HKCU zijn niet gemeten. Afgeleid: HKCU is zijn eigen hive, dus daar kan hij waarden meestal wel wijzigen. |
+| Wie mag de waarden wijzigen | Onder `HKCU\Software\Policies` heeft de student alleen leesrechten (`ReadKey`). SYSTEM en Administrators hebben volledige controle. Een proces met de gegevens van de student kon een waarde onder `Policies` niet wijzigen (`Access is denied`, de waarde bleef staan). Een waarde buiten `Policies` kon hij wel wijzigen (`reg add` gaf exitcode 0 en de waarde was daarna anders). |
 
 ### Wat dit betekent voor de eerste start
 
 - Zet de regels met `Merge-RiseRegistryPol` achter het beleid dat er al staat (de basislijn van Microsoft, AppLocker). Vervang het bestand niet.
 - Schrijf een `gpt.ini` met de Registry-extensie, voor de computer en voor elke laag. Zonder die lijst past de engine niets toe. Schrijf het bestand niet blind over: AppLocker (`Set-AppLockerPolicy`) schrijft er ook in. Staat de Registry-extensie al in de lijst, dan kan het bestand blijven zoals het is.
 - Eerst AppLocker en dan RISE, of eerst RISE en dan AppLocker: beide volgorden zijn gemeten en werken.
-- De waarden onder `Policies` kan een student niet wijzigen. Voor waarden in andere sleutels van HKCU geldt dat waarschijnlijk niet (afgeleid, niet gemeten). Een instelling buiten een Policies-sleutel blijft bovendien staan als het beleid verdwijnt (gemeten voor de computer en voor een laag). Dat geldt voor de waarden van VBS en Credential Guard (`DeviceGuard`, `Lsa`) en voor een deel van Office (`PackagerPrompt`, `WorkbookLinkWarnings`, `DontUpdateLinks`). Voor een VM die na het examen weggaat is het tweede geen probleem. Een VM die opnieuw wordt gebruikt met een ander beleid, moet die waarden zelf terugzetten.
+- Een student kan de waarden onder `Policies` niet wijzigen, maar een waarde buiten een Policies-sleutel wel (beide gemeten). Zo'n waarde blijft bovendien staan als het beleid verdwijnt (gemeten voor de computer en voor een laag). Dat geldt voor de waarden van VBS en Credential Guard (`DeviceGuard`, `Lsa`) en voor een deel van Office (`PackagerPrompt`, `WorkbookLinkWarnings`, `DontUpdateLinks`: een student kan een waarde als deze wijzigen). Voor een VM die na het examen weggaat is het tweede geen probleem. Een VM die opnieuw wordt gebruikt met een ander beleid, moet die waarden zelf terugzetten.
 - Alle metingen gebruiken `gpupdate /force`.
 
 ### Nog niet gemeten
@@ -133,7 +133,7 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 - Het watermerk (`fEnableWatermarking` en vijf andere waarden): de namen en waarden komen uit een kopie van het AVD-beleidsbestand. Controleer ze tegen het officiële beleidsbestand.
 - Alle waarden van Office met de status `[ANECDOTE]`: controleer ze tegen de officiële ADMX van Office.
 - De hoofdschakelaar `ExploitGuard_ASR_Rules` komt alleen uit het ADMX-bestand van Windows. Het registerpad van de ASR-regels is afgeleid. Controleer het na het toepassen met `Get-MpPreference`.
-- `PackagerPrompt`: de waarde is betwist (2 volgens ASD ISM-1542, 0 volgens een GitHub-gids). Proef 6 beslist. De waarde staat buiten een Policies-sleutel. De engine ruimt hem niet op (live gemeten) en een student kan hem waarschijnlijk wijzigen (afgeleid, niet gemeten).
+- `PackagerPrompt`: de waarde is betwist (2 volgens ASD ISM-1542, 0 volgens een GitHub-gids). Proef 6 beslist. De waarde staat buiten een Policies-sleutel. Een student kan zo'n waarde wijzigen en de engine ruimt hem niet op (beide live gemeten, met een testwaarde).
 - `d1e49aac-...` (PSExec en WMI) staat in blokmodus. De baseline voor 25H2 adviseert audit. Proef 9 meet het.
 - Sessielimieten (`MaxConnectionTime` 8 uur, `MaxIdleTime` en `MaxDisconnectionTime` 1 uur): aannames. Het examen bepaalt de echte waarden.
 - `fInheritInitialProgram`, `InitialProgram` en `WorkDirectory` per gebruiker, in AVD met Entra-aanmelding: proef 1.
