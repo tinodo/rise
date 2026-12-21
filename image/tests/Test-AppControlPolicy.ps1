@@ -1,0 +1,636 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+
+# Deze toets maakt de beleidsbestanden van App Control met de generators en leest ze met een eigen
+# XML-lezer terug. Hij heeft ConfigCI niet nodig; de toets met ConfigCI staat in Test-AppControlConfigCi.ps1.
+$policyRoot = Join-Path (Get-ImageRoot) 'policy\appcontrol'
+Import-Module (Join-Path $policyRoot 'RiseAppControlPolicy.psm1') -Force
+$workspace = New-TestWorkspace
+
+$ciNamespace = 'urn:schemas-microsoft-com:sipolicy'
+
+# Optienummers volgens Microsoft Learn (select-types-of-rules-to-create), los van de module.
+$optionNumbers = @{
+    'Enabled:UMCI' = 0
+    'Enabled:Boot Menu Protection' = 1
+    'Required:WHQL' = 2
+    'Enabled:Audit Mode' = 3
+    'Disabled:Flight Signing' = 4
+    'Enabled:Inherit Default Policy' = 5
+    'Enabled:Unsigned System Integrity Policy' = 6
+    'Allowed:Debug Policy Augmented' = 7
+    'Required:EV Signers' = 8
+    'Enabled:Advanced Boot Options Menu' = 9
+    'Enabled:Boot Audit On Failure' = 10
+    'Disabled:Script Enforcement' = 11
+    'Required:Enforce Store Applications' = 12
+    'Enabled:Managed Installer' = 13
+    'Enabled:Intelligent Security Graph Authorization' = 14
+    'Enabled:Invalidate EAs on Reboot' = 15
+    'Enabled:Update Policy No Reboot' = 16
+    'Enabled:Allow Supplemental Policies' = 17
+    'Disabled:Runtime FilePath Rule Protection' = 18
+    'Enabled:Dynamic Code Security' = 19
+    'Enabled:Revoked Expired As Unsigned' = 20
+}
+$optionNames = @{}
+foreach ($key in $optionNumbers.Keys) { $optionNames[[int] $optionNumbers[$key]] = [string] $key }
+
+function Get-PolicyDocument {
+    param([Parameter(Mandatory)] [string] $Path)
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.Load($Path)
+    return $doc
+}
+
+function Select-PolicyNodes {
+    # Geeft de knopen een voor een terug; wikkel de aanroep in @() voor een array.
+    param(
+        [Parameter(Mandatory)] [System.Xml.XmlDocument] $Doc,
+        [Parameter(Mandatory)] [string] $XPath
+    )
+    $manager = New-Object System.Xml.XmlNamespaceManager($Doc.NameTable)
+    $manager.AddNamespace('ci', $ciNamespace)
+    foreach ($node in $Doc.SelectNodes($XPath, $manager)) { $node }
+}
+
+function Get-PolicyText {
+    param(
+        [Parameter(Mandatory)] [System.Xml.XmlDocument] $Doc,
+        [Parameter(Mandatory)] [string] $XPath
+    )
+    $nodes = @(Select-PolicyNodes -Doc $Doc -XPath $XPath)
+    if ($nodes.Count -ne 1) { throw "Verwachtte een knoop voor $XPath en kreeg er $($nodes.Count)." }
+    return $nodes[0].InnerText.Trim().Trim('{', '}').ToLowerInvariant()
+}
+
+function Add-PolicyElement {
+    param(
+        [Parameter(Mandatory)] [System.Xml.XmlDocument] $Doc,
+        [Parameter(Mandatory)] [string] $ParentXPath,
+        [Parameter(Mandatory)] [string] $Name,
+        [hashtable] $Attributes = @{},
+        [string] $Text
+    )
+    $parent = @(Select-PolicyNodes -Doc $Doc -XPath $ParentXPath)[0]
+    $element = $Doc.CreateElement($Name, $ciNamespace)
+    foreach ($key in $Attributes.Keys) { $element.SetAttribute([string] $key, [string] $Attributes[$key]) }
+    if ($Text) { $element.InnerText = $Text }
+    [void] $parent.AppendChild($element)
+    return $element
+}
+
+$userRefsPath = "/ci:SiPolicy/ci:SigningScenarios/ci:SigningScenario[@Value='12']/ci:ProductSigners/ci:FileRulesRef"
+
+function Add-PolicyOption {
+    param([System.Xml.XmlDocument] $Doc, [string] $Name)
+    $rule = Add-PolicyElement -Doc $Doc -ParentXPath '/ci:SiPolicy/ci:Rules' -Name 'Rule'
+    $option = $Doc.CreateElement('Option', $ciNamespace)
+    $option.InnerText = $Name
+    [void] $rule.AppendChild($option)
+}
+
+function Add-PolicyFileRule {
+    # Voegt een Allow- of Deny-regel toe en verwijst ernaar in het scenario voor gebruikersmodus.
+    param([System.Xml.XmlDocument] $Doc, [string] $Kind, [hashtable] $Attributes)
+    [void] (Add-PolicyElement -Doc $Doc -ParentXPath '/ci:SiPolicy/ci:FileRules' -Name $Kind -Attributes $Attributes)
+    [void] (Add-PolicyElement -Doc $Doc -ParentXPath $userRefsPath -Name 'FileRuleRef' -Attributes @{ RuleID = $Attributes['ID'] })
+}
+
+function Add-PolicyComSetting {
+    param([System.Xml.XmlDocument] $Doc, [string] $Provider, [string] $Key, [string] $Value)
+    $setting = Add-PolicyElement -Doc $Doc -ParentXPath '/ci:SiPolicy/ci:Settings' -Name 'Setting' -Attributes @{ Provider = $Provider; Key = $Key; ValueName = 'EnterpriseDefinedClsId' }
+    $valueElement = $Doc.CreateElement('Value', $ciNamespace)
+    $boolean = $Doc.CreateElement('Boolean', $ciNamespace)
+    $boolean.InnerText = $Value
+    [void] $valueElement.AppendChild($boolean)
+    [void] $setting.AppendChild($valueElement)
+}
+
+function Remove-PolicyNodes {
+    param([System.Xml.XmlDocument] $Doc, [string] $XPath)
+    foreach ($node in @(Select-PolicyNodes -Doc $Doc -XPath $XPath)) { [void] $node.ParentNode.RemoveChild($node) }
+}
+
+function Set-PolicyAttribute {
+    param([System.Xml.XmlDocument] $Doc, [string] $XPath, [string] $Name, [string] $Value)
+    foreach ($node in @(Select-PolicyNodes -Doc $Doc -XPath $XPath)) { $node.SetAttribute($Name, $Value) }
+}
+
+function Add-PolicyKernelReference {
+    # Een verwijzing naar een bestaande regel in het scenario voor kernelmodus (131).
+    param([System.Xml.XmlDocument] $Doc)
+    $ruleId = @(Select-PolicyNodes -Doc $Doc -XPath '//ci:FileRules/ci:Allow[@Hash]')[0].GetAttribute('ID')
+    $kernelPath = "/ci:SiPolicy/ci:SigningScenarios/ci:SigningScenario[@Value='131']/ci:ProductSigners"
+    [void] (Add-PolicyElement -Doc $Doc -ParentXPath $kernelPath -Name 'FileRulesRef')
+    [void] (Add-PolicyElement -Doc $Doc -ParentXPath ($kernelPath + '/ci:FileRulesRef') -Name 'FileRuleRef' -Attributes @{ RuleID = $ruleId })
+}
+
+function Get-PolicyOptions {
+    param([Parameter(Mandatory)] [string] $Path)
+    $doc = Get-PolicyDocument -Path $Path
+    $numbers = @()
+    foreach ($node in (Select-PolicyNodes -Doc $doc -XPath '/ci:SiPolicy/ci:Rules/ci:Rule/ci:Option')) {
+        $name = $node.InnerText.Trim()
+        if (-not $optionNumbers.ContainsKey($name)) { throw "Onbekende optie in het beleid: $name" }
+        $numbers += [int] $optionNumbers[$name]
+    }
+    return (@($numbers | Sort-Object) -join ',')
+}
+
+function New-TemplateFile {
+    # Een zelf geschreven sjabloon, met bewust te veel opties, zodat de toets ziet dat de generator ze weghaalt.
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [int[]] $Options,
+        [switch] $AllowAll
+    )
+    $rules = (($Options | ForEach-Object { '    <Rule><Option>' + $optionNames[[int] $_] + '</Option></Rule>' }) -join "`n")
+    $fileRules = ''
+    $signers = ''
+    $user = ''
+    $kernel = ''
+    $settings = '<Settings />'
+    if ($AllowAll) {
+        $fileRules = '<Allow ID="ID_ALLOW_A_1" FileName="*" /><Allow ID="ID_ALLOW_A_2" FileName="*" />'
+        $kernel = '<FileRulesRef><FileRuleRef RuleID="ID_ALLOW_A_1" /></FileRulesRef>'
+        $user = '<FileRulesRef><FileRuleRef RuleID="ID_ALLOW_A_2" /></FileRulesRef>'
+        $settings = '<Settings><Setting Provider="AllHostIds" Key="AllKeys" ValueName="EnterpriseDefinedClsId"><Value><Boolean>true</Boolean></Value></Setting></Settings>'
+    }
+    else {
+        $signers = '<Signer ID="ID_SIGNER_TEMPLATE_1" Name="Ondertekenaar uit het sjabloon"><CertRoot Type="TBS" Value="' + ('EF' * 32) + '" /><CertPublisher Value="Sjabloon" /></Signer>'
+        $user = '<AllowedSigners><AllowedSigner SignerId="ID_SIGNER_TEMPLATE_1" /></AllowedSigners>'
+    }
+    $text = @'
+<?xml version="1.0" encoding="utf-8"?>
+<SiPolicy xmlns="urn:schemas-microsoft-com:sipolicy" PolicyType="Base Policy">
+  <VersionEx>10.0.0.0</VersionEx>
+  <PlatformID>{2E07F7E4-194C-4D20-B7C9-6F44A6C5A234}</PlatformID>
+  <Rules>
+@RULES@
+  </Rules>
+  <EKUs />
+  <FileRules>@FILERULES@</FileRules>
+  <Signers>@SIGNERS@</Signers>
+  <SigningScenarios>
+    <SigningScenario Value="131" ID="ID_SIGNINGSCENARIO_DRIVERS_1" FriendlyName="Kernel"><ProductSigners>@KERNEL@</ProductSigners></SigningScenario>
+    <SigningScenario Value="12" ID="ID_SIGNINGSCENARIO_WINDOWS" FriendlyName="User"><ProductSigners>@USER@</ProductSigners></SigningScenario>
+  </SigningScenarios>
+  <UpdatePolicySigners />
+  <CiSigners />
+  <HvciOptions>0</HvciOptions>
+  @SETTINGS@
+</SiPolicy>
+'@
+    $text = $text.Replace('@RULES@', $rules).Replace('@FILERULES@', $fileRules).Replace('@SIGNERS@', $signers)
+    $text = $text.Replace('@KERNEL@', $kernel).Replace('@USER@', $user).Replace('@SETTINGS@', $settings)
+    Set-Content -LiteralPath $Path -Value $text -Encoding UTF8
+}
+
+function Get-FileSha256 {
+    param([Parameter(Mandatory)] [string] $Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+function Get-NameGuid {
+    # Een eigen uitwerking van een GUID op naam (SHA-1, versie 5), om de module te controleren.
+    param([Parameter(Mandatory)] [string] $Name)
+    $sha1 = [System.Security.Cryptography.SHA1]::Create()
+    $hash = $sha1.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Name))
+    $sha1.Dispose()
+    $bytes = New-Object byte[] 16
+    [Array]::Copy($hash, 0, $bytes, 0, 16)
+    $bytes[6] = [byte](($bytes[6] -band 0x0F) -bor 0x50)
+    $bytes[8] = [byte](($bytes[8] -band 0x3F) -bor 0x80)
+    $hex = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+    return [guid]::Parse(('{0}-{1}-{2}-{3}-{4}' -f $hex.Substring(0, 8), $hex.Substring(8, 4), $hex.Substring(12, 4), $hex.Substring(16, 4), $hex.Substring(20, 12)))
+}
+
+# Sjablonen die we zelf schrijven: precies de vorm van DefaultWindows_Enforced en AllowAll, met extra opties.
+$defaultTemplate = Join-Path $workspace 'default-template.xml'
+$allowAllTemplate = Join-Path $workspace 'allowall-template.xml'
+New-TemplateFile -Path $defaultTemplate -Options @(0, 3, 5, 6, 9, 11, 13, 14, 16, 17, 18, 19, 20)
+New-TemplateFile -Path $allowAllTemplate -Options @(3, 6, 11, 17, 18) -AllowAll
+
+# Een RISE-inventaris en een inventaris voor een pakket, zonder ConfigCI.
+$riseHash = ('AB' * 32)
+$riseInventory = New-RiseCiInventory -Hashes @(
+    [pscustomobject]@{ Name = 'rise-check.ps1 Hash Sha256'; Hash = $riseHash; Source = 'rise-check.ps1' }
+    [pscustomobject]@{ Name = 'RiseShell.exe Hash Sha256'; Hash = ('CD' * 32); Source = 'RiseShell.exe' }
+)
+$packInventory = New-RiseCiInventory -Hashes @(
+    [pscustomobject]@{ Name = 'app.exe Hash Sha256'; Hash = ('12' * 32); Source = 'app.exe' }
+    [pscustomobject]@{ Name = 'helper.exe Hash Sha256'; Hash = ('34' * 32); Source = 'bin\helper.exe' }
+) -Signers @(
+    [pscustomobject]@{
+        Name = 'Test CA'; RootType = 'TBS'; RootValue = ('56' * 32); Publisher = 'CN=Test Uitgever, O=Test, C=NL'
+        Issuer = ''; Ekus = @(); Source = ''
+        Files = @([pscustomobject]@{ FileName = 'lib.dll'; MinimumFileVersion = '1.0.0.0'; ProductName = 'Test Product'; Source = 'lib.dll' })
+    }
+)
+$demoPack = @{
+    name = 'demo-pack'
+    version = '1.0.0'
+    installDir = 'C:\Program Files\Demo'
+    startFiles = @(@{ path = 'app.exe' })
+    children = @(@{ path = 'bin\helper.exe' })
+}
+
+try {
+    Invoke-ImageTest -Name 'Toegestane lijst: precies de opties van bijlage C, ook als het sjabloon er meer heeft' -Action {
+        $path = Join-Path $workspace 'allow-enforced.xml'
+        $result = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate `
+            -AllowUnresolvedPlatformSigners -RiseFileInventory $riseInventory
+        Assert-Equal '0,4,6,10,12,16,17,19,20' (Get-PolicyOptions -Path $path) 'opties van de toegestane lijst'
+        Assert-Equal 'enforced' $result.Mode 'modus'
+        $options = (Get-PolicyOptions -Path $path) -split ','
+        foreach ($forbidden in '3', '11', '13', '14', '18') {
+            Assert-True ($options -notcontains $forbidden) "optie $forbidden hoort er niet in"
+        }
+        $doc = Get-PolicyDocument -Path $path
+        Assert-Equal 'Base Policy' $doc.DocumentElement.GetAttribute('PolicyType') 'basisbeleid'
+        Assert-Equal 1 @(Select-PolicyNodes -Doc $doc -XPath "//ci:Signer[@ID='ID_SIGNER_TEMPLATE_1']").Count 'de regels van het sjabloon blijven staan'
+    }
+
+    Invoke-ImageTest -Name 'Verbodsbasis: precies de opties van bijlage C, zonder 11 en zonder 17' -Action {
+        $path = Join-Path $workspace 'deny-enforced.xml'
+        $result = New-RiseAppControlDenyPolicy -OutputPath $path -TemplatePath $allowAllTemplate
+        Assert-Equal '0,4,6,19,20' (Get-PolicyOptions -Path $path) 'opties van de verbodsbasis'
+        $options = (Get-PolicyOptions -Path $path) -split ','
+        foreach ($forbidden in '3', '11', '17', '18') {
+            Assert-True ($options -notcontains $forbidden) "optie $forbidden hoort er niet in"
+        }
+        Assert-Equal 'enforced' $result.Mode 'modus'
+    }
+
+    Invoke-ImageTest -Name 'Auditvariant: optie 3 komt alleen in de auditversies en verder blijft alles gelijk' -Action {
+        $allowAudit = Join-Path $workspace 'allow-audit.xml'
+        $denyAudit = Join-Path $workspace 'deny-audit.xml'
+        $allowEnforced = Join-Path $workspace 'allow-enforced.xml'
+        $denyEnforced = Join-Path $workspace 'deny-enforced.xml'
+        $null = New-RiseAppControlAllowPolicy -OutputPath $allowAudit -TemplatePath $defaultTemplate -Audit
+        $null = New-RiseAppControlDenyPolicy -OutputPath $denyAudit -TemplatePath $allowAllTemplate -Audit
+        Assert-Equal '0,3,4,6,10,12,16,17,19,20' (Get-PolicyOptions -Path $allowAudit) 'auditversie van de toegestane lijst'
+        Assert-Equal '0,3,4,6,19,20' (Get-PolicyOptions -Path $denyAudit) 'auditversie van de verbodsbasis'
+        Assert-True (((Get-PolicyOptions -Path $allowEnforced) -split ',') -notcontains '3') 'gehandhaafde toegestane lijst zonder optie 3'
+        Assert-True (((Get-PolicyOptions -Path $denyEnforced) -split ',') -notcontains '3') 'gehandhaafde verbodsbasis zonder optie 3'
+    }
+
+    Invoke-ImageTest -Name 'Test-RiseAppControlPolicyMode meldt enforced of audit per basisbeleid en weigert audit in een productiebouw' -Action {
+        $modes = @(Test-RiseAppControlPolicyMode -Path @(
+                (Join-Path $workspace 'allow-enforced.xml'), (Join-Path $workspace 'deny-enforced.xml'),
+                (Join-Path $workspace 'allow-audit.xml'), (Join-Path $workspace 'deny-audit.xml')))
+        Assert-Equal 'enforced,enforced,audit,audit' (($modes | ForEach-Object { $_.Mode }) -join ',') 'modus per beleid'
+        $production = @(Test-RiseAppControlPolicyMode -Path @((Join-Path $workspace 'allow-enforced.xml'), (Join-Path $workspace 'deny-enforced.xml')) -RequireEnforced)
+        Assert-Equal 2 $production.Count 'een productiebouw zonder optie 3 slaagt'
+        Assert-Throws -Action { Test-RiseAppControlPolicyMode -Path (Join-Path $workspace 'allow-audit.xml') -RequireEnforced } `
+            -Pattern 'optie 3' -Message 'audit in een productiebouw (toegestane lijst)'
+        Assert-Throws -Action { Test-RiseAppControlPolicyMode -Path (Join-Path $workspace 'deny-audit.xml') -RequireEnforced } `
+            -Pattern 'optie 3' -Message 'audit in een productiebouw (verbodsbasis)'
+    }
+
+    Invoke-ImageTest -Name 'Een gehandhaafde toegestane lijst weigert zonder platformonderdelen of RISE-bestanden; de auditversie niet' -Action {
+        $path = Join-Path $workspace 'allow-refused.xml'
+        Assert-Throws -Action { New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -RiseFileInventory $riseInventory } `
+            -Pattern 'proef 2' -Message 'onopgeloste platformonderdelen'
+        Assert-Throws -Action { New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -AllowUnresolvedPlatformSigners } `
+            -Pattern 'RISE' -Message 'zonder RISE-bestanden'
+        Assert-True (-not (Test-Path -LiteralPath $path)) 'een geweigerd beleid laat geen bestand achter'
+        $audit = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -Audit
+        Assert-Equal 'audit' $audit.Mode 'een auditversie mag zonder'
+        Assert-True ($audit.PlatformSignersUnresolved.Count -ge 1) 'de onopgeloste onderdelen worden gemeld'
+    }
+
+    Invoke-ImageTest -Name 'Platformonderdelen: placeholders blijven open en een bevestigd onderdeel wordt een regel' -Action {
+        $signers = @(Get-RiseAppControlPlatformSigners)
+        Assert-True ($signers.Count -ge 4) 'het gegevensbestand noemt de platformonderdelen'
+        foreach ($signer in $signers) {
+            Assert-True (-not $signer.IsResolved) "$($signer.Id) is niet vastgesteld"
+            Assert-True ($signer.Status -like 'niet vastgesteld*') "$($signer.Id) heeft de status niet vastgesteld"
+        }
+        $json = @{
+            schemaVersion = 1
+            entries = @(
+                @{
+                    id = 'test-agent'; onderdeel = 'Testagent'; status = 'bevestigd: test'
+                    signer = @{
+                        name = 'Test CA'; publisher = 'CN=Test Agent, O=Test, C=NL'
+                        certRoot = @{ type = 'TBS'; value = ('78' * 32) }
+                        files = @(@{ fileName = 'agent.exe'; minimumFileVersion = '2.0.0.0' })
+                    }
+                }
+                @{
+                    id = 'test-uitgever'; onderdeel = 'Testuitgever'; status = 'bevestigd: test'
+                    signer = @{ name = 'Test CA 2'; publisher = 'CN=Test Updater, O=Test, C=NL'; certRoot = @{ type = 'TBS'; value = ('9A' * 32) }; files = @() }
+                }
+            )
+        } | ConvertTo-Json -Depth 8
+        $signersPath = Join-Path $workspace 'signers-test.json'
+        Set-Content -LiteralPath $signersPath -Value $json -Encoding UTF8
+        $resolved = @(Get-RiseAppControlPlatformSigners -Path $signersPath)
+        Assert-Equal 2 @($resolved | Where-Object { $_.IsResolved }).Count 'beide onderdelen zijn vastgesteld'
+
+        $path = Join-Path $workspace 'allow-signers.xml'
+        $result = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -PlatformSignersPath $signersPath -RiseFileInventory $riseInventory
+        Assert-Equal 'enforced' $result.Mode 'met alle onderdelen vastgesteld mag een gehandhaafde bouw'
+        $doc = Get-PolicyDocument -Path $path
+        $agent = @(Select-PolicyNodes -Doc $doc -XPath "//ci:Signer[@Name='Test CA']")
+        Assert-Equal 1 $agent.Count 'de ondertekenaar van de agent staat in het beleid'
+        Assert-Equal 1 @(Select-PolicyNodes -Doc $doc -XPath "//ci:Signer[@Name='Test CA']/ci:FileAttribRef").Count 'de agent heeft een regel op bestandsnaam'
+        Assert-Equal 0 @(Select-PolicyNodes -Doc $doc -XPath "//ci:Signer[@Name='Test CA 2']/ci:FileAttribRef").Count 'zonder bestanden is het een regel op uitgeversniveau'
+        Assert-Equal 2 @(Select-PolicyNodes -Doc $doc -XPath '//ci:CiSigners/ci:CiSigner').Count 'elke ondertekenaar van gebruikersmodus staat ook in CiSigners'
+        $hashes = @(Select-PolicyNodes -Doc $doc -XPath '//ci:FileRules/ci:Allow[@Hash]' | ForEach-Object { $_.GetAttribute('Hash') })
+        Assert-True ($hashes -contains $riseHash.ToUpperInvariant()) 'het RISE-script staat op hash in het beleid'
+
+        $incomplete = Join-Path $workspace 'signers-incomplete.json'
+        Set-Content -LiteralPath $incomplete -Encoding UTF8 -Value (@{
+                schemaVersion = 1
+                entries = @(@{ id = 'half'; status = 'bevestigd: test'; signer = @{ name = 'X'; publisher = ''; certRoot = @{ type = 'TBS'; value = 'AB' }; files = @() } })
+            } | ConvertTo-Json -Depth 8)
+        Assert-Throws -Action { Get-RiseAppControlPlatformSigners -Path $incomplete } -Pattern 'onvolledig' -Message 'een onvolledige ondertekenaar'
+    }
+
+    Invoke-ImageTest -Name 'Verbodslijst: bron, geen versiegrens, niet cmd, powershell of pwsh, en de bekende omzeilprogramma''s' -Action {
+        $list = Get-RiseAppControlBlockList
+        Assert-True ($list.SourceUrl -like 'https://learn.microsoft.com/*applications-that-can-bypass-appcontrol') 'de bron is de pagina van Learn'
+        Assert-True ($list.SourceDate -match '^\d{4}-\d{2}-\d{2}$') 'de leesdatum staat erbij'
+        $names = @($list.FileNames | ForEach-Object { $_.ToLowerInvariant() })
+        foreach ($forbidden in 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll') {
+            Assert-True ($names -notcontains $forbidden) "$forbidden hoort niet in de verbodslijst van het apparaat"
+        }
+        foreach ($expected in 'msbuild.exe', 'mshta.exe', 'wscript.exe', 'cscript.exe', 'bash.exe', 'wsl.exe', 'installutil.exe', '.net host', 'wmic.exe') {
+            Assert-True ($names -contains $expected) "$expected staat op de verbodslijst"
+        }
+        $raw = Get-Content -LiteralPath (Join-Path $policyRoot 'block-list.json') -Raw | ConvertFrom-Json
+        foreach ($entry in $raw.entries) {
+            foreach ($property in $entry.PSObject.Properties.Name) {
+                Assert-True ($property -in 'fileName', 'source', 'note') "onverwachte eigenschap $property bij $($entry.fileName)"
+                Assert-True ($property -notmatch '(?i)version|versie|max|min') "versiegrens bij $($entry.fileName)"
+            }
+        }
+        $bad = Join-Path $workspace 'block-bad.json'
+        Set-Content -LiteralPath $bad -Encoding UTF8 -Value '{ "schemaVersion": 1, "entries": [ { "fileName": "x.exe", "maximumFileVersion": "1.0.0.0" } ] }'
+        Assert-Throws -Action { Get-RiseAppControlBlockList -Path $bad } -Pattern 'versiegrens' -Message 'een versiegrens'
+        $shell = Join-Path $workspace 'block-shell.json'
+        Set-Content -LiteralPath $shell -Encoding UTF8 -Value '{ "schemaVersion": 1, "entries": [ { "fileName": "PowerShell.exe" } ] }'
+        Assert-Throws -Action { Get-RiseAppControlBlockList -Path $shell } -Pattern 'hoort niet in de verbodslijst' -Message 'powershell in de lijst'
+    }
+
+    Invoke-ImageTest -Name 'Verbodsbasis: een Deny-regel per programma, voor alle versies en alleen voor gebruikersmodus' -Action {
+        $list = Get-RiseAppControlBlockList
+        $doc = Get-PolicyDocument -Path (Join-Path $workspace 'deny-enforced.xml')
+        $denies = @(Select-PolicyNodes -Doc $doc -XPath '//ci:FileRules/ci:Deny')
+        Assert-Equal @($list.FileNames).Count $denies.Count 'een regel per vermelding'
+        $ids = @{}
+        foreach ($deny in $denies) {
+            Assert-True ($list.FileNames -contains $deny.GetAttribute('FileName')) "onbekende regel $($deny.GetAttribute('FileName'))"
+            Assert-Equal '0.0.0.0' $deny.GetAttribute('MinimumFileVersion') "ondergrens van $($deny.GetAttribute('FileName'))"
+            Assert-Equal '65535.65535.65535.65535' $deny.GetAttribute('MaximumFileVersion') "bovengrens van $($deny.GetAttribute('FileName'))"
+            Assert-True (-not $ids.ContainsKey($deny.GetAttribute('ID'))) 'regel-ID is uniek'
+            $ids[$deny.GetAttribute('ID')] = $true
+        }
+        $userRefs = @(Select-PolicyNodes -Doc $doc -XPath "//ci:SigningScenario[@Value='12']//ci:FileRuleRef" | ForEach-Object { $_.GetAttribute('RuleID') })
+        foreach ($id in $ids.Keys) { Assert-True ($userRefs -contains $id) "regel $id hoort bij het scenario voor gebruikersmodus" }
+        $kernelRefs = @(Select-PolicyNodes -Doc $doc -XPath "//ci:SigningScenario[@Value='131']//ci:FileRuleRef" | ForEach-Object { $_.GetAttribute('RuleID') })
+        foreach ($id in $ids.Keys) { Assert-True ($kernelRefs -notcontains $id) "regel $id hoort niet bij kernelmodus" }
+    }
+
+    Invoke-ImageTest -Name 'COM: de objecten van scrrun.dll worden geweigerd, in de volgorde van ASCII' -Action {
+        $doc = Get-PolicyDocument -Path (Join-Path $workspace 'deny-enforced.xml')
+        $settings = @(Select-PolicyNodes -Doc $doc -XPath '//ci:Settings/ci:Setting')
+        $keys = @($settings | ForEach-Object { $_.GetAttribute('Provider') + [char] 0 + $_.GetAttribute('Key') + [char] 0 + $_.GetAttribute('ValueName') })
+        $sorted = [string[]] $keys.Clone()
+        [Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+        Assert-Equal ($sorted -join '|') ($keys -join '|') 'de instellingen staan op ASCII-volgorde'
+        foreach ($clsid in '{0D43FE01-F093-11CF-8940-00A0C9054228}', '{EE09B103-97E0-11CF-978F-00A02463E06F}') {
+            $denied = @($settings | Where-Object { $_.GetAttribute('Key') -eq $clsid -and $_.GetAttribute('ValueName') -eq 'EnterpriseDefinedClsId' })
+            Assert-True ($denied.Count -ge 6) "COM-object $clsid is voor elke provider geweigerd"
+            foreach ($setting in $denied) {
+                Assert-Equal 'false' $setting.SelectSingleNode('*[local-name()=''Value'']/*[local-name()=''Boolean'']').InnerText.Trim() "waarde van $clsid"
+            }
+        }
+        $providers = @($settings | Where-Object { $_.GetAttribute('Key') -eq '{0D43FE01-F093-11CF-8940-00A0C9054228}' } | ForEach-Object { $_.GetAttribute('Provider') })
+        foreach ($provider in 'AllHostIds', 'IE', 'MSI', 'PowerShell', 'VBA', 'WSH') {
+            Assert-True ($providers -contains $provider) "provider $provider ontbreekt"
+        }
+        $allowDoc = Get-PolicyDocument -Path (Join-Path $workspace 'allow-enforced.xml')
+        $allowCom = @(Select-PolicyNodes -Doc $allowDoc -XPath "//ci:Settings/ci:Setting[@ValueName='EnterpriseDefinedClsId']")
+        Assert-Equal 0 $allowCom.Count 'de toegestane lijst bevat geen COM-instellingen'
+    }
+
+    Invoke-ImageTest -Name 'Beleids-ID''s zijn vast, verschillend en gelijk voor audit en gehandhaafd' -Action {
+        $allowId = (Get-RiseAppControlPolicyId -Role AllowBase).ToString('D')
+        $denyId = (Get-RiseAppControlPolicyId -Role DenyBase).ToString('D')
+        Assert-Equal (Get-NameGuid -Name 'rise-appcontrol/allow-base').ToString('D') $allowId 'ID van de toegestane lijst'
+        Assert-Equal (Get-NameGuid -Name 'rise-appcontrol/deny-base').ToString('D') $denyId 'ID van de verbodsbasis'
+        Assert-True ($allowId -ne $denyId) 'de twee basisbeleiden hebben een verschillend ID'
+        Assert-Equal (Get-NameGuid -Name 'rise-appcontrol/pack/demo-pack').ToString('D') (Get-RiseAppControlPolicyId -Role PackSupplemental -Name 'Demo-Pack').ToString('D') 'ID van een pakket (hoofdletters tellen niet)'
+        Assert-True ((Get-RiseAppControlPolicyId -Role PackSupplemental -Name 'a-pack') -ne (Get-RiseAppControlPolicyId -Role PackSupplemental -Name 'b-pack')) 'pakketten hebben elk een eigen ID'
+        Assert-Throws -Action { Get-RiseAppControlPolicyId -Role PackSupplemental } -Pattern 'naam' -Message 'een pakket zonder naam'
+        foreach ($file in 'allow-enforced.xml', 'allow-audit.xml') {
+            $doc = Get-PolicyDocument -Path (Join-Path $workspace $file)
+            Assert-Equal $allowId (Get-PolicyText -Doc $doc -XPath '/ci:SiPolicy/ci:PolicyID') "PolicyID in $file"
+            Assert-Equal $allowId (Get-PolicyText -Doc $doc -XPath '/ci:SiPolicy/ci:BasePolicyID') "BasePolicyID in $file"
+        }
+        foreach ($file in 'deny-enforced.xml', 'deny-audit.xml') {
+            $doc = Get-PolicyDocument -Path (Join-Path $workspace $file)
+            Assert-Equal $denyId (Get-PolicyText -Doc $doc -XPath '/ci:SiPolicy/ci:PolicyID') "PolicyID in $file"
+        }
+    }
+
+    Invoke-ImageTest -Name 'Dezelfde invoer geeft dezelfde bytes' -Action {
+        $first = Join-Path $workspace 'det-allow-1.xml'
+        $second = Join-Path $workspace 'det-allow-2.xml'
+        $null = New-RiseAppControlAllowPolicy -OutputPath $first -TemplatePath $defaultTemplate -AllowUnresolvedPlatformSigners -RiseFileInventory $riseInventory
+        $null = New-RiseAppControlAllowPolicy -OutputPath $second -TemplatePath $defaultTemplate -AllowUnresolvedPlatformSigners -RiseFileInventory $riseInventory
+        Assert-Equal (Get-FileSha256 $first) (Get-FileSha256 $second) 'toegestane lijst'
+        $firstDeny = Join-Path $workspace 'det-deny-1.xml'
+        $secondDeny = Join-Path $workspace 'det-deny-2.xml'
+        $null = New-RiseAppControlDenyPolicy -OutputPath $firstDeny -TemplatePath $allowAllTemplate
+        $null = New-RiseAppControlDenyPolicy -OutputPath $secondDeny -TemplatePath $allowAllTemplate
+        Assert-Equal (Get-FileSha256 $firstDeny) (Get-FileSha256 $secondDeny) 'verbodsbasis'
+        $firstPack = Join-Path $workspace 'det-pack-1.xml'
+        $secondPack = Join-Path $workspace 'det-pack-2.xml'
+        $baseId = (Get-RiseAppControlPolicyId -Role AllowBase).ToString('B')
+        $null = New-RisePackSupplemental -Pack $demoPack -BasePolicyId $baseId -OutputPath $firstPack -Inventory $packInventory
+        $null = New-RisePackSupplemental -Pack $demoPack -BasePolicyId $baseId -OutputPath $secondPack -Inventory $packInventory
+        Assert-Equal (Get-FileSha256 $firstPack) (Get-FileSha256 $secondPack) 'aanvulling'
+    }
+
+    $supplementalPath = Join-Path $workspace 'pack-demo.xml'
+    $baseGuid = (Get-RiseAppControlPolicyId -Role AllowBase).ToString('B')
+    $comObject = '{00000000-0000-0000-0000-000000000201}'
+
+    Invoke-ImageTest -Name 'Aanvulling: opties, basis-ID en regels op bestand (FilePublisher of hash, nooit de hele uitgever)' -Action {
+        $pack = @{} + $demoPack
+        $pack['comObjects'] = @($comObject)
+        $result = New-RisePackSupplemental -Pack $pack -BasePolicyId $baseGuid -OutputPath $supplementalPath -Inventory $packInventory -AllowedComObjects @($comObject)
+        Assert-Equal 'demo-pack' $result.Pack 'pakketnaam'
+        Assert-Equal '6' (Get-PolicyOptions -Path $supplementalPath) 'alleen optie 6'
+        $doc = Get-PolicyDocument -Path $supplementalPath
+        Assert-Equal 'Supplemental Policy' $doc.DocumentElement.GetAttribute('PolicyType') 'type'
+        $expectedBase = Get-PolicyText -Doc $doc -XPath '/ci:SiPolicy/ci:BasePolicyID'
+        Assert-Equal (Get-RiseAppControlPolicyId -Role AllowBase).ToString('D') $expectedBase 'de aanvulling hoort bij de toegestane lijst'
+        Assert-Equal 2 @(Select-PolicyNodes -Doc $doc -XPath '//ci:FileRules/ci:Allow[@Hash]').Count 'twee hash-regels'
+        Assert-Equal 1 @(Select-PolicyNodes -Doc $doc -XPath '//ci:Signers/ci:Signer').Count 'een ondertekenaar'
+        Assert-Equal 1 @(Select-PolicyNodes -Doc $doc -XPath '//ci:Signers/ci:Signer/ci:FileAttribRef').Count 'de ondertekenaar heeft een regel op bestandsnaam'
+        $attrib = @(Select-PolicyNodes -Doc $doc -XPath '//ci:FileRules/ci:FileAttrib')
+        Assert-Equal 1 $attrib.Count 'een bestandsattribuut'
+        Assert-Equal 'lib.dll' $attrib[0].GetAttribute('FileName') 'bestandsnaam'
+        Assert-Equal 'Test Product' $attrib[0].GetAttribute('ProductName') 'productnaam'
+        Assert-Equal 0 @(Select-PolicyNodes -Doc $doc -XPath '//ci:FileRules/ci:Deny').Count 'geen Deny in een aanvulling'
+        $com = @(Select-PolicyNodes -Doc $doc -XPath "//ci:Settings/ci:Setting[@ValueName='EnterpriseDefinedClsId']")
+        Assert-True ($com.Count -ge 1) 'het toegestane COM-object staat erin'
+        foreach ($setting in $com) { Assert-Equal $comObject $setting.GetAttribute('Key') 'alleen het genoemde COM-object' }
+        Assert-Equal 0 @(Select-PolicyNodes -Doc $doc -XPath "//ci:Setting[@Key='AllKeys']").Count 'geen COM voor alle objecten'
+        $lint = Test-RiseAppControlSupplemental -Path $supplementalPath -AllowedComObjects @($comObject) -ExpectedBasePolicyId $baseGuid
+        Assert-True $lint.IsValid ('de toets accepteert een schone aanvulling: ' + ($lint.Errors -join '; '))
+        Assert-Equal 0 $lint.Errors.Count 'geen fouten'
+    }
+
+    Invoke-ImageTest -Name 'Aanvulling: de toets weigert elk verboden geval' -Action {
+        $cleanXml = Get-Content -LiteralPath $supplementalPath -Raw
+        $userFolder = 'C:\' + 'Users\student'
+        $cases = @(
+            @{ Code = 'optie-13'; Edit = { param($d) Add-PolicyOption $d 'Enabled:Managed Installer' } }
+            @{ Code = 'optie-14'; Edit = { param($d) Add-PolicyOption $d 'Enabled:Intelligent Security Graph Authorization' } }
+            @{ Code = 'optie-18'; Edit = { param($d) Add-PolicyOption $d 'Disabled:Runtime FilePath Rule Protection' } }
+            @{ Code = 'optie-niet-toegestaan'; Edit = { param($d) Add-PolicyOption $d 'Enabled:Audit Mode' } }
+            @{ Code = 'optie-niet-toegestaan'; Edit = { param($d) Add-PolicyOption $d 'Enabled:Allow Supplemental Policies' } }
+            @{ Code = 'com-alles'; Edit = { param($d) Add-PolicyComSetting $d 'AllHostIds' 'AllKeys' 'true' } }
+            @{ Code = 'com-niet-in-lijst'; Edit = { param($d) Add-PolicyComSetting $d 'WSH' '{00000000-0000-0000-0000-000000000202}' 'true' } }
+            @{ Code = 'com-onbekende-sleutel'; Edit = { param($d) Add-PolicyComSetting $d 'WSH' 'Scripting.FileSystemObject' 'true' } }
+            @{ Code = 'pad-schrijfbaar'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FilePath = ($userFolder + '\tool.exe') } } }
+            @{ Code = 'pad-schrijfbaar'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FilePath = 'C:\Temp\tool.exe' } } }
+            @{ Code = 'pad-schrijfbaar'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FilePath = 'C:\ProgramData\Demo\*' } } }
+            @{ Code = 'pad-schrijfbaar'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FilePath = '*\tool.exe' } } }
+            @{ Code = 'pad-schrijfbaar'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FilePath = 'C:\Program Files\..\Temp\tool.exe' } } }
+            @{ Code = 'allow-alles'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FileName = '*' } } }
+            @{ Code = 'regel-op-naam'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FileName = 'tool.exe' } } }
+            @{ Code = 'verboden-programma'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FileName = 'cmd.exe' } } }
+            @{ Code = 'verboden-programma'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FileName = 'MSBuild.exe' } } }
+            @{ Code = 'hash-ongeldig'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; Hash = 'ABCD' } } }
+            @{ Code = 'hele-uitgever'; Edit = { param($d) Remove-PolicyNodes $d '//ci:Signer/ci:FileAttribRef' } }
+            @{ Code = 'uitgever-ontbreekt'; Edit = { param($d) Remove-PolicyNodes $d '//ci:Signer/ci:CertPublisher' } }
+            @{ Code = 'bestandsattribuut-zonder-naam'; Edit = { param($d) Set-PolicyAttribute $d '//ci:FileRules/ci:FileAttrib' 'FileName' '*.dll' } }
+            @{ Code = 'bestandsattribuut-zonder-naam'; Edit = { param($d) Set-PolicyAttribute $d '//ci:FileRules/ci:FileAttrib' 'FileName' 'SignedScript' } }
+            @{ Code = 'deny-in-aanvulling'; Edit = { param($d) Add-PolicyFileRule $d 'Deny' @{ ID = 'ID_DENY_T1'; FileName = 'tool.exe' } } }
+            @{ Code = 'kernel-scenario'; Edit = { param($d) Add-PolicyKernelReference $d } }
+            @{ Code = 'verkeerde-basis'; Edit = { param($d) @(Select-PolicyNodes -Doc $d -XPath '/ci:SiPolicy/ci:BasePolicyID')[0].InnerText = '{00000000-0000-0000-0000-000000000101}' } }
+            @{ Code = 'geen-aanvulling'; Edit = { param($d) $d.DocumentElement.SetAttribute('PolicyType', 'Base Policy') } }
+            @{ Code = 'beleidsondertekenaar'; Edit = { param($d) [void] (Add-PolicyElement -Doc $d -ParentXPath '/ci:SiPolicy/ci:UpdatePolicySigners' -Name 'UpdatePolicySigner' -Attributes @{ SignerId = 'ID_SIGNER_RISE_1' }) } }
+            @{ Code = 'ref-onbekend'; Edit = { param($d) Set-PolicyAttribute $d '//ci:AllowedSigner' 'SignerId' 'ID_SIGNER_BESTAAT_NIET' } }
+        )
+        foreach ($case in $cases) {
+            $doc = New-Object System.Xml.XmlDocument
+            $doc.LoadXml($cleanXml)
+            & $case.Edit $doc
+            $result = Test-RiseAppControlSupplemental -Xml $doc.OuterXml -AllowedComObjects @($comObject) -ExpectedBasePolicyId $baseGuid
+            Assert-True (-not $result.IsValid) "de toets moet het geval '$($case.Code)' weigeren"
+            $codes = @($result.Errors | ForEach-Object { ($_ -split ':', 2)[0] })
+            Assert-True ($codes -contains $case.Code) ("verwachte code '$($case.Code)', kreeg: " + ($codes -join ', '))
+        }
+        Assert-Throws -Action { Test-RiseAppControlSupplemental -Xml '<nietxml' -ThrowOnError } -Pattern 'geweigerd' -Message 'ongeldige XML met -ThrowOnError'
+        $broken = Test-RiseAppControlSupplemental -Xml '<nietxml'
+        Assert-True (-not $broken.IsValid) 'ongeldige XML wordt geweigerd'
+    }
+
+    Invoke-ImageTest -Name 'Aanvulling: de toets staat een pad onder Program Files toe en een COM-verbod is alleen een waarschuwing' -Action {
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.LoadXml((Get-Content -LiteralPath $supplementalPath -Raw))
+        Add-PolicyFileRule $doc 'Allow' @{ ID = 'ID_ALLOW_T1'; FilePath = 'C:\Program Files\Demo\*' }
+        $result = Test-RiseAppControlSupplemental -Xml $doc.OuterXml -AllowedComObjects @($comObject)
+        Assert-True $result.IsValid ('een pad onder Program Files mag: ' + ($result.Errors -join '; '))
+
+        @(Select-PolicyNodes -Doc $doc -XPath "//ci:Setting[@ValueName='EnterpriseDefinedClsId']/ci:Value/ci:Boolean") | ForEach-Object { $_.InnerText = 'false' }
+        $denied = Test-RiseAppControlSupplemental -Xml $doc.OuterXml -AllowedComObjects @($comObject)
+        Assert-True $denied.IsValid 'een COM-verbod in een aanvulling is geen fout'
+        Assert-True (@($denied.Warnings | Where-Object { $_ -like 'com-verbod-in-aanvulling:*' }).Count -ge 1) 'maar wel een waarschuwing'
+    }
+
+    Invoke-ImageTest -Name 'Aanvulling: een pakket zonder regel voor het startbestand, met een vreemd kind of met een onbekend COM-object wordt geweigerd' -Action {
+        $output = Join-Path $workspace 'pack-refused.xml'
+        $noStart = @{} + $demoPack
+        $noStart['startFiles'] = @(@{ path = 'ontbreekt.exe' })
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $noStart -BasePolicyId $baseGuid -OutputPath $output -Inventory $packInventory } `
+            -Pattern 'geen regel voor het startbestand' -Message 'startbestand zonder regel'
+        $outside = @{} + $demoPack
+        $outside['children'] = @(@{ path = 'C:\Program Files\Ander\helper.exe' })
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $outside -BasePolicyId $baseGuid -OutputPath $output -Inventory $packInventory } `
+            -Pattern 'buiten de installatiemap' -Message 'kindproces buiten de installatiemap'
+        $com = @{} + $demoPack
+        $com['comObjects'] = @($comObject)
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $com -BasePolicyId $baseGuid -OutputPath $output -Inventory $packInventory -AllowedComObjects @('{00000000-0000-0000-0000-000000000203}') } `
+            -Pattern 'niet in de vaste lijst' -Message 'COM-object buiten de vaste lijst'
+        $badName = @{} + $demoPack
+        $badName['name'] = 'Ongeldig Pakket'
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $badName -BasePolicyId $baseGuid -OutputPath $output -Inventory $packInventory } `
+            -Pattern 'Ongeldige pakketnaam' -Message 'ongeldige pakketnaam'
+        $publisherLevel = New-RiseCiInventory -Hashes @($packInventory.Hashes) -Signers @(
+            [pscustomobject]@{ Name = 'Test CA'; RootType = 'TBS'; RootValue = ('56' * 32); Publisher = 'CN=Test Uitgever, O=Test, C=NL'; Issuer = ''; Ekus = @(); Source = ''; Files = @() })
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $demoPack -BasePolicyId $baseGuid -OutputPath $output -Inventory $publisherLevel } `
+            -Pattern 'hele uitgever' -Message 'een regel op de hele uitgever'
+        Assert-True (-not (Test-Path -LiteralPath $output)) 'een geweigerde aanvulling laat geen bestand achter'
+    }
+
+    $schemaPath = Join-Path $env:WINDIR 'schemas\CodeIntegrity\cipolicy.xsd'
+    function Get-SchemaMessages {
+        param([Parameter(Mandatory)] [string] $PolicyPath)
+        $messages = New-Object System.Collections.Generic.List[string]
+        $settings = New-Object System.Xml.XmlReaderSettings
+        $settings.ValidationType = [System.Xml.ValidationType]::Schema
+        [void] $settings.Schemas.Add($ciNamespace, $schemaPath)
+        $settings.add_ValidationEventHandler([System.Xml.Schema.ValidationEventHandler] { param($sender, $e) $messages.Add($e.Message) })
+        $reader = [System.Xml.XmlReader]::Create($PolicyPath, $settings)
+        try {
+            while ($reader.Read()) { }
+        }
+        finally {
+            $reader.Close()
+        }
+        return , @($messages)
+    }
+
+    Invoke-ImageTest -Name 'Schema: de beleidsbestanden voldoen aan cipolicy.xsd van Windows' -Action {
+        if (-not (Test-Path -LiteralPath $schemaPath)) {
+            'SKIP: cipolicy.xsd ontbreekt' | Out-Host
+            return
+        }
+        foreach ($file in 'allow-enforced.xml', 'allow-audit.xml', 'deny-enforced.xml', 'deny-audit.xml', 'pack-demo.xml') {
+            $messages = Get-SchemaMessages -PolicyPath (Join-Path $workspace $file)
+            Assert-Equal 0 $messages.Count ("$file voldoet aan het schema: " + ($messages -join '; '))
+        }
+    }
+
+    Invoke-ImageTest -Name 'Sjablonen van Windows (als ze er zijn): dezelfde opties en een geldig schema' -Action {
+        $default = Get-RiseCiTemplatePath -Name DefaultWindows_Enforced
+        $allowAll = Get-RiseCiTemplatePath -Name AllowAll
+        if ($null -eq $default -or $null -eq $allowAll) {
+            'SKIP: de voorbeeldbeleiden van Windows ontbreken' | Out-Host
+            return
+        }
+        $allow = Join-Path $workspace 'windows-allow.xml'
+        $deny = Join-Path $workspace 'windows-deny.xml'
+        $allowResult = New-RiseAppControlAllowPolicy -OutputPath $allow -AllowUnresolvedPlatformSigners -RiseFileInventory $riseInventory
+        $denyResult = New-RiseAppControlDenyPolicy -OutputPath $deny
+        Assert-Equal 'windows' $allowResult.TemplateSource 'het sjabloon van Windows is gebruikt'
+        Assert-Equal 'windows' $denyResult.TemplateSource 'het sjabloon van Windows is gebruikt'
+        Assert-Equal '0,4,6,10,12,16,17,19,20' (Get-PolicyOptions -Path $allow) 'opties van de toegestane lijst'
+        Assert-Equal '0,4,6,19,20' (Get-PolicyOptions -Path $deny) 'opties van de verbodsbasis'
+        $templateDoc = Get-PolicyDocument -Path $allowAll
+        Assert-True (@(Select-PolicyNodes -Doc $templateDoc -XPath '//ci:Rules/ci:Rule/ci:Option' | Where-Object { $_.InnerText.Trim() -eq 'Disabled:Script Enforcement' }).Count -ge 1) 'AllowAll zet zelf optie 11; de generator haalt die weg'
+        if (Test-Path -LiteralPath $schemaPath) {
+            foreach ($file in $allow, $deny) {
+                $messages = Get-SchemaMessages -PolicyPath $file
+                Assert-Equal 0 $messages.Count ("$file voldoet aan het schema: " + ($messages -join '; '))
+            }
+        }
+    }
+}
+finally {
+    Remove-TestWorkspace -Path $workspace
+}
+
+Write-TestSummary

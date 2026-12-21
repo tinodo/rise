@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "beschrijving": "Platformonderdelen die de toegestane lijst (eerste basisbeleid) op ondertekenaar moet toestaan: de Azure-agent, de AVD-agent en de boot loader, en de handlers van VM-extensies. Een regel telt pas mee als status met 'bevestigd' begint en 'signer' is ingevuld. Elke regel met 'niet vastgesteld' levert geen regel op: de onderzoeksnotitie (i2, par. 3.3) kon de ondertekenaars niet lezen, want de werkplek heeft de agent niet. Proef 2 leest ze uit een test-VM; de eerste bouw draait daarom in auditmodus en een gehandhaafd beleid weigert zolang er een regel niet vastgesteld is.",
+  "invullen": "Vul 'signer' met name (naam van de CA onder het bladcertificaat), certRoot (type TBS en de TBS-hash van die CA, of type Wellknown), publisher (de CN van het bladcertificaat) en files. Een lege lijst files geeft een regel op uitgeversniveau (alles van die uitgever): het ontwerp kiest dat voor de agent, want de agent werkt zichzelf bij en nieuwe bestanden komen later. Een lijst met bestanden geeft FilePublisher-regels (uitgever en bestandsnaam). Zet daarna status op 'bevestigd: ' en de bron (testrun en datum).",
+  "entries": [
+    {
+      "id": "azure-guest-agent",
+      "onderdeel": "Azure Windows Guest Agent (WindowsAzureGuestAgent, WaAppAgent)",
+      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
+      "hint": "Staat onder C:\\WindowsAzure\\GuestAgent_* en werkt zichzelf bij (notitie i2, par. 3.3). De ondertekenaar is niet gedocumenteerd.",
+      "signer": null
+    },
+    {
+      "id": "azure-extension-handlers",
+      "onderdeel": "Handlers van VM-extensies (AADLoginForWindows, Run Command, Custom Script Extension)",
+      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
+      "hint": "Staan onder C:\\Packages\\Plugins\\<handler>\\<versie> (Learn, aangehaald in notitie i2). De ondertekenaar is niet gedocumenteerd.",
+      "signer": null
+    },
+    {
+      "id": "avd-agent",
+      "onderdeel": "Remote Desktop Services Infrastructure Agent (RDAgent)",
+      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
+      "hint": "Een van de vier onderdelen die de installatie van de agent aanmaakt (Learn). De map C:\\Program Files\\Microsoft RDInfra is niet op een VM gezien (notitie i2, par. 3.3).",
+      "signer": null
+    },
+    {
+      "id": "avd-boot-loader",
+      "onderdeel": "Remote Desktop Agent Boot Loader (RDAgentBootLoader)",
+      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
+      "hint": "De installatiebestanden van de agent liggen in het image; de agent wordt pas bij de registratie geinstalleerd (besluit 6).",
+      "signer": null
+    },
+    {
+      "id": "avd-sxs-network-stack",
+      "onderdeel": "Remote Desktop Services SxS Network Stack",
+      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
+      "hint": "Een van de vier onderdelen van de agentinstallatie (Learn, notitie i2).",
+      "signer": null
+    },
+    {
+      "id": "avd-geneva-agent",
+      "onderdeel": "Remote Desktop Services Infrastructure Geneva Agent",
+      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
+      "hint": "Draait als geplande taak (GenevaTask) en werkt zichzelf bij (notitie i2, par. 3.3).",
+      "signer": null
+    }
+  ]
+}

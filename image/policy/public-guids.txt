@@ -2,6 +2,14 @@
 # De publicatiescan (RISE-REPO-STAGE) laat ze toe met --allow-guid-file image\policy\public-guids.txt.
 # Een regel per GUID. Zet bij elke nieuwe GUID wat het is en waar het vandaan komt.
 
+# Applicatiecontrole: het PlatformID dat elk beleidsbestand heeft (voorbeeldbeleid van Windows en Learn, applications-that-can-bypass-appcontrol).
+2e07f7e4-194c-4d20-b7c9-6f44a6c5a234
+# Applicatiecontrole: de COM-objecten van scrrun.dll uit de standaardlijst van Learn (allow-com-object-registration-in-appcontrol-policy).
+# Scripting.FileSystemObject
+0d43fe01-f093-11cf-8940-00a0c9054228
+# Scripting.Dictionary
+ee09b103-97e0-11cf-978f-00a02463e06f
+
 # Regels van Attack Surface Reduction (Microsoft Defender), uit de referentiepagina van Microsoft.
 56a863a9-875e-4185-98a7-b882c64b5ce5
 9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2
