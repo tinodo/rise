@@ -1,0 +1,42 @@
+# Werkafspraken voor image/
+
+Deze map hoort bij het veilige Windows 11-examenimage voor Azure Virtual Desktop. De afspraken van de hele repository staan in `AGENTS.md` in de hoofdmap en gelden hier ook. Dit bestand voegt toe wat alleen voor `image/` geldt.
+
+## Eigendom en samenwerking
+
+Aan RISE werken twee sessies tegelijk: die van de engine en die van het image. Om conflicten te voorkomen heeft elk pad één eigenaar.
+
+- De image-sessie is eigenaar van `image/**`, van `.github/workflows/image-*.yml` en van nieuwe bestanden onder `docs/image/`.
+- De RISE-sessie is eigenaar van al het andere: `src/`, `tests/`, `tools/`, `deploy/`, de bestaande bestanden in `docs/`, `.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, `README.md`, `AGENTS.md` en `Rise.sln`.
+- Wijzig niets in een pad van de ander. Heb je daar een wijziging nodig, vraag die dan aan met een bericht met de exacte tekst. De eigenaar van het pad voert haar zelf door.
+- Werk op een branch `image/<onderwerp>`, open een PR en laat CI groen worden. Merge met squash na een rebase op `origin/main`. Push nooit direct naar `main`.
+- Azure-jobs van beide sessies gebruiken `concurrency: group: rise-azure` met `cancel-in-progress: false`, zodat er nooit twee runs tegelijk in het subscription werken. Het subscription heeft een quotum van 20 vCPU per regio.
+
+## Azure
+
+- Alles wat in Azure iets maakt of wijzigt, loopt via een workflow met de environment `azure-proof` en OIDC. Vanaf een werkplek of een runner zonder die goedkeuring maak je niets in Azure.
+- Een proef of build telt mee in het plafond van de repository: hoogstens 20 VM's per proef en 100 USD voor alle proeven samen.
+- Resource groups van het image heten `rg-rise-...` of `rg-riseproof-image-...` en hebben de tag `rise-owner=rise`, zodat het verwijderscript ze herkent.
+
+## Geheimen, ID's en publiek
+
+- Deze repository is publiek en moet dat blijven. Een private repository is niet toegestaan.
+- Geen geheimen, wachtwoorden, sleutels of tokens in de repository. Azure-toegang loopt via GitHub-secrets in de environment en via een federated identity (OIDC).
+- Geen echte subscription-, tenant-, client- of andere Azure-ID's en geen persoonlijke paden of adressen. Testdata gebruikt GUID's met nullen.
+- Logs en artifacts van een publieke repository kan iedereen lezen. Een workflow bewaart alleen rapporten waaruit ID's zijn verwijderd. Ruwe logboeken van een VM gaan nooit als artifact naar buiten.
+
+## Code
+
+- Scripts die op de VM draaien (`image/payload`) draaien in Windows PowerShell 5.1, zonder extra modules, en bevatten alleen ASCII. Ze hebben een plan-modus die opschrijft wat ze zouden doen zonder het te doen. Tests draaien in die plan-modus: een test verandert nooit de firewall, de applicatiecontrole of het register van de runner of van een werkplek.
+- Scripts voor de repository zelf (`image/tools`, `image/build`, `image/tests`) draaien in PowerShell 7.
+- Gebruik alleen Microsoft-technologie en ingebouwde onderdelen van Windows. Haal geen pakketten uit publieke registries.
+- Gebruik geen mappen met de namen `bin`, `obj`, `.vs`, `testresults`, `scratch`, `node_modules` of `__pycache__` en geen bestanden `*.log`, `*.jsonl`, `*-report.json` of `*-ledger*`. De publicatiescan slaat ze over. Een test controleert dit.
+- Publieke GUID's van Microsoft (zoals de regels van Attack Surface Reduction) staan met uitleg in `image/policy/public-guids.txt`. Andere GUID's dan die lijst en GUID's met nullen komen niet in de repository.
+- Commits krijgen het noreply-adres van GitHub als auteur en committer (`<nummer>+<login>@users.noreply.github.com`), nooit een werk- of privéadres. Zet dat vóór je eerste commit met `git config --local`.
+- Tests: `pwsh -File image\tests\Run-AllTests.ps1`. Het script vindt zelf elk bestand `Test-*.ps1` (pwsh) en `Test-*.vm.ps1` (Windows PowerShell 5.1, zoals op de VM). Je hoeft het niet aan te passen om een test toe te voegen.
+- Schrijf alleen commentaar waar de code uitleg nodig heeft.
+
+## Documentatie
+
+- Gewoon, correct Nederlands en korte zinnen. Engelse vaktermen blijven Engels.
+- Schrijf alleen wat klopt. Wat niet gemeten is, staat erbij als aanname of als open punt.

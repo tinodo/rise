@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "profileId": "exam-sample",
+  "packs": ["rise-testapp"],
+  "apps": ["rise-testapp"],
+  "sites": ["exam.example.nl"]
+}

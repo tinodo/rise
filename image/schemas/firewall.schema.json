@@ -1,0 +1,58 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Firewallregels van de VM (policy/firewall/*.json)",
+  "description": "Uitgaand is standaard dicht. Een regel noemt een service of een programma, nooit allebei leeg voor een toestemming. De hosts worden bij de eerste start omgezet naar adressen.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "rules"],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "rules": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "action", "direction", "protocol"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^rise-[a-z0-9-]{1,100}$" },
+          "description": { "type": "string", "maxLength": 200 },
+          "action": { "enum": ["Allow", "Block"] },
+          "direction": { "enum": ["Outbound", "Inbound"] },
+          "protocol": { "enum": ["TCP", "UDP", "Any"] },
+          "remoteAddresses": {
+            "description": "Letterlijke IP-adressen of CIDR-blokken.",
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "pattern": "^[0-9a-fA-F:./]{3,60}$" }
+          },
+          "hosts": {
+            "description": "Hostnamen zonder jokerteken; het eerste-start-script zet ze om in adressen.",
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$" }
+          },
+          "remotePorts": {
+            "type": "array",
+            "maxItems": 20,
+            "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          },
+          "service": {
+            "description": "Korte naam van een Windows-service; de regel geldt voor de service-SID, niet voor een programma of pad.",
+            "type": ["string", "null"],
+            "maxLength": 100
+          },
+          "program": {
+            "type": ["string", "null"],
+            "maxLength": 260
+          },
+          "localUser": {
+            "description": "Alleen voor expliciete blokregels voor studenten. Of dat op uitgaand verkeer werkt, is niet vastgesteld.",
+            "type": ["string", "null"],
+            "maxLength": 100
+          }
+        }
+      }
+    }
+  }
+}
