@@ -36,13 +36,24 @@ jobs:
           $configCi = @(powershell -NoProfile -Command "Get-Module -ListAvailable ConfigCI | Select-Object -First 1 -ExpandProperty Version").Count -gt 0
           $csc = Test-Path (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe')
           $bicep = [bool] (Get-Command bicep -ErrorAction SilentlyContinue)
+          $azBicep = ''
+          if (Get-Command az -ErrorAction SilentlyContinue) { $azBicep = (az bicep version 2>&1 | Select-Object -First 1) }
+          $citool = Test-Path (Join-Path $env:WINDIR 'System32\CiTool.exe')
+          $appLocker = @(powershell -NoProfile -Command "Get-Module -ListAvailable AppLocker | Select-Object -First 1 -ExpandProperty Version").Count -gt 0
+          $netSecurity = @(powershell -NoProfile -Command "Get-Command New-NetFirewallRule -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Name").Count -gt 0
+          $os = (Get-CimInstance Win32_OperatingSystem)
           $lines = @(
             '### Onderdelen van de runner',
+            "- Windows: $($os.Caption) $($os.Version) ($($os.BuildNumber))",
             "- PowerShell 7: $($PSVersionTable.PSVersion)",
             "- ConfigCI (Windows PowerShell): $configCi",
+            "- AppLocker-module: $appLocker",
+            "- NetSecurity (firewallcmdlets): $netSecurity",
+            "- CiTool.exe: $citool",
             "- csc.exe (.NET Framework 4): $csc",
-            "- Bicep: $bicep"
+            "- Bicep (los): $bicep; az bicep: $azBicep"
           )
+          $lines | Out-Host
           $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Test de code van het image

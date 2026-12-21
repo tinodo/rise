@@ -107,4 +107,6 @@ Elk script dat op de VM iets verandert, kent een plan-modus die opschrijft wat h
 pwsh -File image\tests\Run-AllTests.ps1
 ```
 
-Het script draait elk `Test-*.ps1` in PowerShell 7 en elk `Test-*.vm.ps1` in Windows PowerShell 5.1, zoals op de VM. Een test voeg je toe door een bestand met die naam in `image/tests/` te zetten.
+Het script draait elk `Test-*.ps1` in PowerShell 7 en elk `Test-*.vm.ps1` in Windows PowerShell 5.1, zoals op de VM. Een test voeg je toe door een bestand met die naam in `image/tests/` te zetten. Tests in `image/tests/live/` (`Live-*.ps1`) horen niet bij deze suite en draaien alleen op de wegwerp-runner van GitHub (zie `image/AGENTS.md`).
+
+Gemeten op 21 december 2026: de runner `windows-latest` is Windows Server 2025 Datacenter (build 26100) met PowerShell 7.6, ConfigCI, de AppLocker-module, de firewallcmdlets, `CiTool.exe`, `csc.exe` van .NET Framework 4 en Bicep 0.48.1. Lokaal ontbreken ConfigCI en Bicep soms: tests die ze nodig hebben, slaan dan zichtbaar over en draaien wel in CI.
