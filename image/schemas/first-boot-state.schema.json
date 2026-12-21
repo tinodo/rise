@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Staat van de eerste start (C:\\RISE\\state\\first-boot.json)",
+  "description": "first-boot.ps1 schrijft stappen en uitkomst. Het bestand bevat nooit een token of een andere geheime waarde. Alleen SYSTEM schrijft het.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "result", "attempts", "startedTime", "finishedTime", "profileId", "profileSha256", "failure", "pendingReboot", "pending", "bootTime", "steps", "checks"],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "result": { "enum": ["running", "success", "failed"] },
+    "attempts": { "type": "integer", "minimum": 1, "maximum": 1000 },
+    "startedTime": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "finishedTime": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "profileId": { "type": ["string", "null"], "maxLength": 64 },
+    "profileSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "failure": {
+      "description": "Korte code van de mislukte stap. Null zolang er geen fout is.",
+      "type": ["string", "null"],
+      "pattern": "^[a-z0-9-]{1,48}$"
+    },
+    "pendingReboot": {
+      "description": "True als een deel van het beleid pas na een herstart actief is. De probe zegt dan pas ready als de machine na bootTime opnieuw is opgestart.",
+      "type": "boolean"
+    },
+    "pending": {
+      "description": "Korte codes van wat pas na de herstart actief wordt (bijvoorbeeld appcontrol-allow, appcontrol-deny, applocker-service, group-policy). Leeg als pendingReboot false is.",
+      "type": "array",
+      "maxItems": 10,
+      "items": { "type": "string", "pattern": "^[a-z0-9-]{1,48}$" }
+    },
+    "bootTime": {
+      "description": "De opstarttijd van de machine (UTC) op het moment van de eigen controle. Null zolang de eigen controle niet is gedaan.",
+      "type": ["string", "null"],
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "steps": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "status", "time", "code"],
+        "properties": {
+          "name": { "enum": ["entra-join", "profile", "services", "apply-profile", "self-check"] },
+          "status": { "enum": ["success", "failed", "skipped"] },
+          "time": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+          "code": { "type": "string", "pattern": "^[a-z0-9-]{1,48}$" }
+        }
+      }
+    },
+    "checks": {
+      "description": "Wat de eigen controle (stap self-check) vond: per controle true of false.",
+      "type": "object",
+      "maxProperties": 30,
+      "additionalProperties": { "type": "boolean" }
+    }
+  }
+}

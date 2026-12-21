@@ -1,0 +1,2816 @@
+# RiseVm.psm1 - gemeenschappelijke functies van de VM (staat, logboek, profiel, controles).
+# Windows PowerShell 5.1, alleen ASCII. Geen klassen en geen Add-Type: de scripts draaien
+# onder applicatiecontrole en moeten ook zonder die onderdelen werken.
+# Elke functie die iets op de machine verandert, doet dat alleen met -Apply of via een
+# provider die de aanroeper meegeeft. Zonder dat is het een plan.
+
+Set-StrictMode -Version Latest
+
+$script:RiseRoot = 'C:\RISE'
+$script:RiseLogPath = $null
+$script:RiseRedactions = @()
+
+$script:RisePattern = @{
+    ProfileId    = '\A[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z'
+    PackName     = '\A[a-z][a-z0-9-]{1,38}[a-z0-9]\z'
+    AppId        = '\A[a-z][a-z0-9-]{0,38}[a-z0-9]\z'
+    Site         = '\A[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\z'
+    StartPage    = '\Ahttps://([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)(:[0-9]{1,5})?(/[^\s]*)?\z'
+    Code         = '\A[a-z0-9-]{1,48}\z'
+    Sha256       = '\A[0-9a-f]{64}\z'
+    FirewallRule = '\Arise-[a-z0-9-]{1,100}\z'
+    InstallDir   = '\AC:\\Program Files( \(x86\))?\\[^\\*?<>|"]+(\\[^\\*?<>|"]+)*\z'
+    StartPath    = '\A[^\\/:*?<>|"][^:*?<>|"]*\z'
+    VersionText  = '\A[A-Za-z0-9._+-]{1,40}\z'
+}
+
+#region Paden, tijd en tekst
+
+function Get-RiseRoot {
+    [CmdletBinding()]
+    param()
+    return $script:RiseRoot
+}
+
+function Set-RiseRoot {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    $script:RiseRoot = $Path.TrimEnd('\')
+}
+
+function Get-RisePath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Root', 'State', 'Logs', 'Policy', 'Packs', 'Bin', 'Vendor', 'ImageFile', 'ProfileFile',
+            'FirstBootFile', 'AppliedFile', 'FirewallExpectedFile', 'AppLockerHashFile', 'CeilingFile', 'ManifestFile')]
+        [string] $Name
+    )
+    $root = $script:RiseRoot
+    switch ($Name) {
+        'Root' { return $root }
+        'State' { return [System.IO.Path]::Combine($root, 'state') }
+        'Logs' { return [System.IO.Path]::Combine($root, 'logs') }
+        'Policy' { return [System.IO.Path]::Combine($root, 'policy') }
+        'Packs' { return [System.IO.Path]::Combine($root, 'packs') }
+        'Bin' { return [System.IO.Path]::Combine($root, 'bin') }
+        'Vendor' { return [System.IO.Path]::Combine($root, 'vendor') }
+        'ImageFile' { return [System.IO.Path]::Combine($root, 'image.json') }
+        'ProfileFile' { return [System.IO.Path]::Combine($root, 'state\profile.json') }
+        'FirstBootFile' { return [System.IO.Path]::Combine($root, 'state\first-boot.json') }
+        'AppliedFile' { return [System.IO.Path]::Combine($root, 'state\applied-profile.json') }
+        'FirewallExpectedFile' { return [System.IO.Path]::Combine($root, 'state\firewall-expected.json') }
+        'AppLockerHashFile' { return [System.IO.Path]::Combine($root, 'state\applocker.sha256') }
+        'CeilingFile' { return [System.IO.Path]::Combine($root, 'policy\ceiling.json') }
+        'ManifestFile' { return [System.IO.Path]::Combine($root, 'policy\manifest.json') }
+    }
+}
+
+function Get-RiseNativePath {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Relative)
+    $windows = $env:SystemRoot
+    if ([string]::IsNullOrEmpty($windows)) { $windows = 'C:\Windows' }
+    $folder = 'System32'
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { $folder = 'Sysnative' }
+    return (Join-Path (Join-Path $windows $folder) $Relative)
+}
+
+function Format-RiseTime {
+    [CmdletBinding()]
+    param([datetime] $Time = [datetime]::UtcNow)
+    return $Time.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function ConvertTo-RiseAscii {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string] $Text,
+        [int] $MaxLength = 0,
+        [switch] $KeepLineBreaks
+    )
+    if ($null -eq $Text) { return '' }
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($character in $Text.ToCharArray()) {
+        $code = [int] $character
+        if ($code -ge 32 -and $code -le 126) {
+            [void] $builder.Append($character)
+        }
+        elseif ($KeepLineBreaks -and ($code -eq 10 -or $code -eq 13)) {
+            [void] $builder.Append($character)
+        }
+        elseif ($code -eq 9 -or $code -eq 10 -or $code -eq 13) {
+            [void] $builder.Append(' ')
+        }
+        else {
+            [void] $builder.Append('?')
+        }
+    }
+    $result = $builder.ToString()
+    if ($MaxLength -gt 0 -and $result.Length -gt $MaxLength) { $result = $result.Substring(0, $MaxLength) }
+    return $result
+}
+
+function Add-RiseRedaction {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Secret)
+    if (-not [string]::IsNullOrEmpty($Secret)) {
+        $script:RiseRedactions = @($script:RiseRedactions) + @($Secret)
+    }
+}
+
+function Clear-RiseRedaction {
+    [CmdletBinding()]
+    param()
+    $script:RiseRedactions = @()
+}
+
+# Vervangt de opgegeven geheimen en alles wat op een JWT lijkt (het registratietoken is er
+# waarschijnlijk een; het formaat is niet gedocumenteerd, dus dit is een extra vangnet).
+function Protect-RiseText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string] $Text,
+        [string[]] $Redact = @()
+    )
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $secrets = @(@($Redact) + @($script:RiseRedactions) | Where-Object { -not [string]::IsNullOrEmpty($_) } |
+            Sort-Object -Property Length -Descending)
+    $result = $Text
+    foreach ($secret in $secrets) {
+        $result = $result.Replace([string] $secret, '<redacted>')
+    }
+    # Het patroon staat in twee stukken, zodat de bron zelf niet op een token lijkt.
+    $result = [regex]::Replace($result, ('ey' + 'J[A-Za-z0-9_-]{8,}(\.[A-Za-z0-9_-]{2,}){1,2}'), '<redacted>')
+    return $result
+}
+
+function Test-RiseMatch {
+    [CmdletBinding()]
+    param([AllowNull()] $Value, [Parameter(Mandatory)][string] $Pattern)
+    if ($Value -isnot [string]) { return $false }
+    return [regex]::IsMatch($Value, $Pattern)
+}
+
+#endregion
+
+#region Logboek
+
+function Start-RiseLog {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Name)
+    $directory = Get-RisePath -Name Logs
+    if (-not (Test-Path -LiteralPath $directory)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    $script:RiseLogPath = Join-Path $directory ($Name + '.log')
+}
+
+function Stop-RiseLog {
+    [CmdletBinding()]
+    param()
+    $script:RiseLogPath = $null
+}
+
+function Write-RiseLog {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Message,
+        [ValidateSet('INFO', 'WARN', 'ERROR')][string] $Level = 'INFO',
+        [string[]] $Redact = @()
+    )
+    $text = ConvertTo-RiseAscii -Text (Protect-RiseText -Text $Message -Redact $Redact) -MaxLength 2000
+    $line = (Format-RiseTime) + ' [' + $Level + '] ' + $text
+    Write-Verbose $line
+    if ($script:RiseLogPath) {
+        try {
+            [System.IO.File]::AppendAllText($script:RiseLogPath, $line + "`r`n", [System.Text.Encoding]::ASCII)
+        }
+        catch {
+            # Een logfout mag nooit de eerste start of de registratie breken.
+            Write-Verbose 'logbestand niet beschreven'
+        }
+    }
+}
+
+#endregion
+
+#region JSON, hashes en staat
+
+function Read-RiseJson {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    if ((Get-Item -LiteralPath $Path).Length -gt 1048576) { throw 'json-too-large' }
+    $text = [System.IO.File]::ReadAllText($Path)
+    if ([string]::IsNullOrWhiteSpace($text)) { throw 'json-empty' }
+    try {
+        return ($text | ConvertFrom-Json)
+    }
+    catch {
+        throw 'json-invalid'
+    }
+}
+
+function Write-RiseJson {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)] $InputObject,
+        [int] $Depth = 6
+    )
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $directory)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    $json = ConvertTo-RiseAscii -Text (ConvertTo-Json -InputObject $InputObject -Depth $Depth) -KeepLineBreaks
+    $temporary = $Path + '.tmp'
+    [System.IO.File]::WriteAllText($temporary, $json, (New-Object System.Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        [System.IO.File]::Replace($temporary, $Path, [NullString]::Value)
+    }
+    else {
+        [System.IO.File]::Move($temporary, $Path)
+    }
+}
+
+function Get-RiseBytesSha256 {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][byte[]] $Bytes)
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $algorithm.ComputeHash($Bytes)
+    }
+    finally {
+        $algorithm.Dispose()
+    }
+    return (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+function Get-RiseStringSha256 {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Text)
+    return (Get-RiseBytesSha256 -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Text)))
+}
+
+function Get-RiseFileSha256 {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $hash = $algorithm.ComputeHash($stream)
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $algorithm.Dispose()
+    }
+    return (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+function Get-RiseImageInfo {
+    [CmdletBinding()]
+    param([string] $Path)
+    if (-not $Path) { $Path = Get-RisePath -Name ImageFile }
+    $result = [pscustomobject]@{ ImageVersion = $null; WindowsBuild = $null }
+    try {
+        $data = Read-RiseJson -Path $Path
+        if ($null -ne $data) {
+            $version = Get-RisePropertyValue $data 'imageVersion'
+            $build = Get-RisePropertyValue $data 'windowsBuild'
+            if (Test-RiseMatch $version $script:RisePattern.VersionText) { $result.ImageVersion = $version }
+            if (Test-RiseMatch $build $script:RisePattern.VersionText) { $result.WindowsBuild = $build }
+        }
+    }
+    catch {
+        Write-Verbose 'image.json onleesbaar'
+    }
+    return $result
+}
+
+#endregion
+
+#region Eigenschappen van objecten
+
+function Get-RisePropertyNames {
+    [CmdletBinding()]
+    param([AllowNull()] $Object)
+    if ($null -eq $Object) { return @() }
+    if ($Object -is [System.Collections.IDictionary]) {
+        return @($Object.Keys | ForEach-Object { [string] $_ })
+    }
+    return @($Object.PSObject.Properties | ForEach-Object { $_.Name })
+}
+
+function Test-RiseProperty {
+    [CmdletBinding()]
+    param([AllowNull()] $Object, [Parameter(Mandatory)][string] $Name)
+    foreach ($candidate in (Get-RisePropertyNames $Object)) {
+        if ($candidate -ceq $Name) { return $true }
+    }
+    return $false
+}
+
+# Geeft de waarde zoals PowerShell dat gewoon doet: een lijst wordt uitgepakt. Zet er @() om
+# als je een lijst verwacht. Voor het type van een eigenschap: gebruik Get-RisePropertyBox.
+function Get-RisePropertyValue {
+    [CmdletBinding()]
+    param([AllowNull()] $Object, [Parameter(Mandatory)][string] $Name)
+    if (-not (Test-RiseProperty $Object $Name)) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) { return $Object[$Name] }
+    return $Object.PSObject.Properties[$Name].Value
+}
+
+# Geeft de eigenschap onaangetast, in een hashtable: Exists en Value. Een hashtable wordt niet
+# uitgepakt, dus een lijst met een element of zonder elementen blijft een lijst.
+function Get-RisePropertyBox {
+    [CmdletBinding()]
+    param([AllowNull()] $Object, [Parameter(Mandatory)][string] $Name)
+    $exists = Test-RiseProperty $Object $Name
+    $value = $null
+    if ($exists) {
+        if ($Object -is [System.Collections.IDictionary]) {
+            $value = $Object[$Name]
+        }
+        else {
+            $value = $Object.PSObject.Properties[$Name].Value
+        }
+    }
+    return @{ Exists = $exists; Value = $value }
+}
+
+function Test-RiseObject {
+    [CmdletBinding()]
+    param([AllowNull()] $Value)
+    if ($null -eq $Value) { return $false }
+    return (($Value -is [System.Collections.IDictionary]) -or ($Value -is [System.Management.Automation.PSCustomObject]))
+}
+
+function Test-RiseArray {
+    [CmdletBinding()]
+    param([AllowNull()] $Value)
+    if ($null -eq $Value) { return $false }
+    return ($Value -is [System.Array])
+}
+
+#endregion
+
+#region Validatie van profiel, plafond en pakket
+
+function New-RiseValidation {
+    [CmdletBinding()]
+    param()
+    return [pscustomobject]@{
+        Reasons = (New-Object System.Collections.Generic.List[string])
+        Details = (New-Object System.Collections.Generic.List[string])
+    }
+}
+
+function Add-RiseReason {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Validation,
+        [Parameter(Mandatory)][string] $Code,
+        [string] $Detail = ''
+    )
+    if (-not $Validation.Reasons.Contains($Code)) { [void] $Validation.Reasons.Add($Code) }
+    if ($Detail) {
+        [void] $Validation.Details.Add($Code + ': ' + (ConvertTo-RiseAscii -Text $Detail -MaxLength 120))
+    }
+}
+
+function Complete-RiseValidation {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Validation)
+    return [pscustomobject]@{
+        Valid   = ($Validation.Reasons.Count -eq 0)
+        Reasons = [string[]] $Validation.Reasons.ToArray()
+        Details = [string[]] $Validation.Details.ToArray()
+    }
+}
+
+# Controleert een lijst met namen in een eigenschap van een object. Geeft de geldige waarden terug
+# voor de vergelijking met het plafond.
+function Test-RiseNameList {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Validation,
+        [AllowNull()] $Object,
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][string] $Pattern,
+        [Parameter(Mandatory)][int] $MaxCount,
+        [Parameter(Mandatory)][string] $TypeCode,
+        [Parameter(Mandatory)][string] $CountCode,
+        [Parameter(Mandatory)][string] $ItemCode,
+        [Parameter(Mandatory)][string] $DuplicateCode
+    )
+    $valid = New-Object System.Collections.Generic.List[string]
+    $box = Get-RisePropertyBox $Object $Name
+    $list = $box.Value
+    if (-not $box.Exists -or -not (Test-RiseArray $list)) {
+        Add-RiseReason $Validation $TypeCode
+        return , @()
+    }
+    if ($list.Count -gt $MaxCount) { Add-RiseReason $Validation $CountCode ('' + $list.Count) }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($item in $list) {
+        if (-not (Test-RiseMatch $item $Pattern)) {
+            Add-RiseReason $Validation $ItemCode ('' + $item)
+            continue
+        }
+        if (-not $seen.Add([string] $item)) {
+            Add-RiseReason $Validation $DuplicateCode ('' + $item)
+            continue
+        }
+        [void] $valid.Add([string] $item)
+    }
+    return , ([string[]] $valid.ToArray())
+}
+
+function Test-RiseCeiling {
+    [CmdletBinding()]
+    param([AllowNull()] $Ceiling)
+    $v = New-RiseValidation
+    if (-not (Test-RiseObject $Ceiling)) {
+        Add-RiseReason $v 'ceiling-null'
+        return (Complete-RiseValidation $v)
+    }
+    foreach ($name in (Get-RisePropertyNames $Ceiling)) {
+        if (@('schemaVersion', 'packs', 'sites') -cnotcontains $name) { Add-RiseReason $v 'ceiling-unknown-property' $name }
+    }
+    $version = Get-RisePropertyValue $Ceiling 'schemaVersion'
+    if (-not (($version -is [int] -or $version -is [long]) -and $version -eq 1)) { Add-RiseReason $v 'ceiling-schema-version' }
+
+    $box = Get-RisePropertyBox $Ceiling 'packs'
+    $packs = $box.Value
+    if (-not $box.Exists -or -not (Test-RiseArray $packs) -or $packs.Count -gt 40) {
+        Add-RiseReason $v 'ceiling-packs'
+    }
+    else {
+        $packNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($pack in $packs) {
+            if (-not (Test-RiseObject $pack)) { Add-RiseReason $v 'ceiling-pack'; continue }
+            foreach ($name in (Get-RisePropertyNames $pack)) {
+                if (@('name', 'apps') -cnotcontains $name) { Add-RiseReason $v 'ceiling-pack' $name }
+            }
+            $packName = Get-RisePropertyValue $pack 'name'
+            if (-not (Test-RiseMatch $packName $script:RisePattern.PackName) -or -not $packNames.Add([string] $packName)) {
+                Add-RiseReason $v 'ceiling-pack' ('' + $packName)
+            }
+            $inner = New-RiseValidation
+            [void] (Test-RiseNameList -Validation $inner -Object $pack -Name 'apps' -Pattern $script:RisePattern.AppId `
+                    -MaxCount 20 -TypeCode 'ceiling-apps' -CountCode 'ceiling-apps' -ItemCode 'ceiling-apps' -DuplicateCode 'ceiling-apps')
+            foreach ($code in $inner.Reasons) { Add-RiseReason $v $code }
+        }
+    }
+    $inner = New-RiseValidation
+    [void] (Test-RiseNameList -Validation $inner -Object $Ceiling -Name 'sites' -Pattern $script:RisePattern.Site `
+            -MaxCount 50 -TypeCode 'ceiling-sites' -CountCode 'ceiling-sites' -ItemCode 'ceiling-sites' -DuplicateCode 'ceiling-sites')
+    foreach ($code in $inner.Reasons) { Add-RiseReason $v $code }
+    return (Complete-RiseValidation $v)
+}
+
+# De startpagina is een https-adres met de standaardpoort (de code van RisePolicy weigert een andere poort).
+# De functie geeft de host terug; of die in sites staat, controleert Test-RiseProfile.
+function Get-RiseStartPageInfo {
+    [CmdletBinding()]
+    param([AllowNull()] $Value)
+    $result = [pscustomobject]@{ Valid = $false; HostName = $null }
+    if ($Value -isnot [string] -or $Value.Length -gt 2048) { return $result }
+    $match = [regex]::Match($Value, $script:RisePattern.StartPage)
+    if (-not $match.Success) { return $result }
+    $port = $match.Groups[3].Value
+    if ($port.Length -gt 0 -and $port -cne ':443') { return $result }
+    $result.Valid = $true
+    $result.HostName = $match.Groups[1].Value
+    return $result
+}
+
+# De startpagina van het profiel, of $null als het profiel er geen heeft.
+function Get-RiseProfileStartPage {
+    [CmdletBinding()]
+    param([AllowNull()] $Profile)
+    $box = Get-RisePropertyBox $Profile 'startPage'
+    if (-not $box.Exists -or $box.Value -isnot [string] -or $box.Value.Length -eq 0) { return $null }
+    return [string] $box.Value
+}
+
+# Het profiel kan alleen versmallen: alles moet in het plafond staan, en een applicatie hoort
+# bij een pakket dat zelf in het profiel staat. Argumenten bestaan niet: elke eigenschap die
+# niet in het schema staat, wordt geweigerd. De startpagina (optioneel) moet een host uit sites hebben.
+function Test-RiseProfile {
+    [CmdletBinding()]
+    param([AllowNull()] [object] $Profile, [AllowNull()] [object] $Ceiling)
+    $v = New-RiseValidation
+    if (-not (Test-RiseObject $Profile)) {
+        Add-RiseReason $v 'profile-null'
+        return (Complete-RiseValidation $v)
+    }
+    $known = @('schemaVersion', 'profileId', 'packs', 'apps', 'sites', 'startPage')
+    foreach ($name in (Get-RisePropertyNames $Profile)) {
+        if ($known -cnotcontains $name) {
+            if ($name -match '(?i)arg|command|cmdline|param|option|env|script') {
+                Add-RiseReason $v 'argument-property' $name
+            }
+            else {
+                Add-RiseReason $v 'unknown-property' $name
+            }
+        }
+    }
+    $version = Get-RisePropertyValue $Profile 'schemaVersion'
+    if (-not (($version -is [int] -or $version -is [long]) -and $version -eq 1)) { Add-RiseReason $v 'schema-version' }
+    if (-not (Test-RiseMatch (Get-RisePropertyValue $Profile 'profileId') $script:RisePattern.ProfileId)) { Add-RiseReason $v 'profile-id' }
+
+    $packs = Test-RiseNameList -Validation $v -Object $Profile -Name 'packs' -Pattern $script:RisePattern.PackName `
+        -MaxCount 20 -TypeCode 'packs-type' -CountCode 'pack-count' -ItemCode 'pack-name' -DuplicateCode 'pack-duplicate'
+    $apps = Test-RiseNameList -Validation $v -Object $Profile -Name 'apps' -Pattern $script:RisePattern.AppId `
+        -MaxCount 40 -TypeCode 'apps-type' -CountCode 'app-count' -ItemCode 'app-id' -DuplicateCode 'app-duplicate'
+    $sites = Test-RiseNameList -Validation $v -Object $Profile -Name 'sites' -Pattern $script:RisePattern.Site `
+        -MaxCount 20 -TypeCode 'sites-type' -CountCode 'site-count' -ItemCode 'site-name' -DuplicateCode 'site-duplicate'
+
+    $startBox = Get-RisePropertyBox $Profile 'startPage'
+    if ($startBox.Exists) {
+        $startInfo = Get-RiseStartPageInfo $startBox.Value
+        if (-not $startInfo.Valid) {
+            Add-RiseReason $v 'start-page'
+        }
+        elseif ($sites -cnotcontains $startInfo.HostName) {
+            Add-RiseReason $v 'start-page-outside-sites' $startInfo.HostName
+        }
+    }
+
+    $ceilingCheck = Test-RiseCeiling -Ceiling $Ceiling
+    if (-not $ceilingCheck.Valid) {
+        Add-RiseReason $v 'ceiling-invalid' ($ceilingCheck.Reasons -join ',')
+        return (Complete-RiseValidation $v)
+    }
+    $ceilingPacks = @{}
+    $ceilingPackList = (Get-RisePropertyBox $Ceiling 'packs').Value
+    foreach ($pack in $ceilingPackList) {
+        $packApps = (Get-RisePropertyBox $pack 'apps').Value
+        $ceilingPacks[[string] (Get-RisePropertyValue $pack 'name')] = @($packApps | ForEach-Object { [string] $_ })
+    }
+    $ceilingSiteList = (Get-RisePropertyBox $Ceiling 'sites').Value
+    $ceilingSites = @($ceilingSiteList | ForEach-Object { [string] $_ })
+    foreach ($pack in $packs) {
+        if (-not $ceilingPacks.ContainsKey($pack)) { Add-RiseReason $v 'pack-outside-ceiling' $pack }
+    }
+    foreach ($app in $apps) {
+        $owners = @($ceilingPacks.Keys | Where-Object { $ceilingPacks[$_] -ccontains $app })
+        if ($owners.Count -eq 0) {
+            Add-RiseReason $v 'app-outside-ceiling' $app
+        }
+        elseif (@($owners | Where-Object { $packs -ccontains $_ }).Count -eq 0) {
+            Add-RiseReason $v 'app-pack-missing' $app
+        }
+    }
+    foreach ($site in $sites) {
+        if ($ceilingSites -cnotcontains $site) { Add-RiseReason $v 'site-outside-ceiling' $site }
+    }
+    return (Complete-RiseValidation $v)
+}
+
+function Test-RiseRelativeSegments {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    foreach ($segment in ($Path -split '[\\/]')) {
+        if ($segment -eq '' -or $segment -eq '.' -or $segment -eq '..') { return $false }
+    }
+    return $true
+}
+
+# Controleert alleen wat de VM van een pack.json gebruikt. De volledige controle tegen
+# pack.schema.json doet de pakkettoets in de pipeline.
+function Test-RisePack {
+    [CmdletBinding()]
+    param([AllowNull()] $Pack, [string] $ExpectedName)
+    $v = New-RiseValidation
+    if (-not (Test-RiseObject $Pack)) {
+        Add-RiseReason $v 'pack-null'
+        return (Complete-RiseValidation $v)
+    }
+    $version = Get-RisePropertyValue $Pack 'schemaVersion'
+    if (-not (($version -is [int] -or $version -is [long]) -and $version -eq 1)) { Add-RiseReason $v 'pack-schema-version' }
+    $name = Get-RisePropertyValue $Pack 'name'
+    if (-not (Test-RiseMatch $name $script:RisePattern.PackName)) { Add-RiseReason $v 'pack-name' }
+    elseif ($ExpectedName -and ($name -cne $ExpectedName)) { Add-RiseReason $v 'pack-name-mismatch' }
+    $installDir = Get-RisePropertyValue $Pack 'installDir'
+    if (-not (Test-RiseMatch $installDir $script:RisePattern.InstallDir) -or
+        -not (Test-RiseRelativeSegments ($installDir.Substring(3)))) {
+        Add-RiseReason $v 'pack-install-dir'
+    }
+    $startBox = Get-RisePropertyBox $Pack 'startFiles'
+    $startFiles = $startBox.Value
+    if (-not $startBox.Exists -or -not (Test-RiseArray $startFiles) -or $startFiles.Count -lt 1 -or $startFiles.Count -gt 20) {
+        Add-RiseReason $v 'pack-start-files'
+    }
+    else {
+        $ids = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($start in $startFiles) {
+            if (-not (Test-RiseObject $start)) { Add-RiseReason $v 'pack-start-files'; continue }
+            $id = Get-RisePropertyValue $start 'id'
+            if (-not (Test-RiseMatch $id $script:RisePattern.AppId)) { Add-RiseReason $v 'pack-start-id' }
+            elseif (-not $ids.Add([string] $id)) { Add-RiseReason $v 'pack-start-duplicate' $id }
+            $path = Get-RisePropertyValue $start 'path'
+            if (-not (Test-RiseMatch $path $script:RisePattern.StartPath) -or -not (Test-RiseRelativeSegments $path)) {
+                Add-RiseReason $v 'pack-start-path'
+            }
+            $display = Get-RisePropertyValue $start 'displayName'
+            if (($display -isnot [string]) -or $display.Length -lt 1 -or $display.Length -gt 60) { Add-RiseReason $v 'pack-start-name' }
+            $argumentBox = Get-RisePropertyBox $start 'arguments'
+            if ($argumentBox.Exists) {
+                $arguments = $argumentBox.Value
+                $argumentsOk = (Test-RiseArray $arguments) -and $arguments.Count -le 20
+                if ($argumentsOk) {
+                    foreach ($argument in $arguments) {
+                        if (($argument -isnot [string]) -or $argument.Length -gt 200) { $argumentsOk = $false }
+                    }
+                }
+                if (-not $argumentsOk) { Add-RiseReason $v 'pack-start-args' }
+            }
+        }
+    }
+    return (Complete-RiseValidation $v)
+}
+
+function Read-RisePack {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path, [string] $ExpectedName)
+    $pack = Read-RiseJson -Path $Path
+    if ($null -eq $pack) { throw 'pack-missing' }
+    $check = Test-RisePack -Pack $pack -ExpectedName $ExpectedName
+    if (-not $check.Valid) { throw ('pack-invalid-' + $check.Reasons[0]) }
+    return $pack
+}
+
+# Zoekt bij elk id van het profiel het vaste startbestand in pack.json. Het profiel levert
+# alleen id's; pad en argumenten komen uit het pakket.
+function Resolve-RiseProfileApps {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Profile,
+        [Parameter(Mandatory)] $Ceiling
+    )
+    $errors = New-Object System.Collections.Generic.List[string]
+    $apps = New-Object System.Collections.Generic.List[object]
+    $packs = @{}
+    $profilePackList = (Get-RisePropertyBox $Profile 'packs').Value
+    $profilePacks = @($profilePackList | ForEach-Object { [string] $_ })
+    foreach ($name in $profilePacks) {
+        $path = Join-Path (Join-Path (Get-RisePath -Name Packs) $name) 'pack.json'
+        try {
+            $packs[$name] = Read-RisePack -Path $path -ExpectedName $name
+        }
+        catch {
+            [void] $errors.Add(('' + $_.Exception.Message))
+        }
+    }
+    $owners = @{}
+    $ceilingPackList = (Get-RisePropertyBox $Ceiling 'packs').Value
+    foreach ($ceilingPack in $ceilingPackList) {
+        $ceilingName = [string] (Get-RisePropertyValue $ceilingPack 'name')
+        $ceilingApps = (Get-RisePropertyBox $ceilingPack 'apps').Value
+        foreach ($app in $ceilingApps) {
+            if (-not $owners.ContainsKey([string] $app)) { $owners[[string] $app] = New-Object System.Collections.Generic.List[string] }
+            [void] $owners[[string] $app].Add($ceilingName)
+        }
+    }
+    $profileAppList = (Get-RisePropertyBox $Profile 'apps').Value
+    foreach ($app in $profileAppList) {
+        $owner = $null
+        if ($owners.ContainsKey([string] $app)) {
+            $owner = @($owners[[string] $app] | Where-Object { $profilePacks -ccontains $_ } | Select-Object -First 1)
+        }
+        if ($null -eq $owner -or $owner.Count -eq 0 -or -not $packs.ContainsKey([string] $owner[0])) {
+            [void] $errors.Add('app-pack-missing')
+            continue
+        }
+        $pack = $packs[[string] $owner[0]]
+        $startFiles = (Get-RisePropertyBox $pack 'startFiles').Value
+        $start = @($startFiles | Where-Object { (Get-RisePropertyValue $_ 'id') -ceq $app })
+        if ($start.Count -ne 1) {
+            [void] $errors.Add('app-not-in-pack')
+            continue
+        }
+        $installDir = [string] (Get-RisePropertyValue $pack 'installDir')
+        $relative = ([string] (Get-RisePropertyValue $start[0] 'path')).Replace('/', '\')
+        try {
+            $full = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($installDir, $relative))
+        }
+        catch {
+            [void] $errors.Add('start-path-escape')
+            continue
+        }
+        if (-not $full.StartsWith($installDir.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            [void] $errors.Add('start-path-escape')
+            continue
+        }
+        $arguments = @()
+        $argumentBox = Get-RisePropertyBox $start[0] 'arguments'
+        if ($argumentBox.Exists) {
+            $arguments = @($argumentBox.Value | ForEach-Object { [string] $_ })
+        }
+        [void] $apps.Add([pscustomobject]@{
+                id          = [string] $app
+                pack        = [string] $owner[0]
+                installDir  = $installDir
+                path        = $relative
+                fullPath    = $full
+                displayName = [string] (Get-RisePropertyValue $start[0] 'displayName')
+                arguments   = [string[]] $arguments
+            })
+    }
+    return [pscustomobject]@{
+        Ok     = ($errors.Count -eq 0)
+        Apps   = @($apps.ToArray())
+        Packs  = $packs
+        Errors = [string[]] $errors.ToArray()
+    }
+}
+
+# De kindprocessen van een pakket (pack.json, children) als volledige paden. Een pad is volledig en staat in
+# installDir, of is relatief aan installDir. Alleen .exe en .com tellen mee: AppLocker beoordeelt alleen programma's.
+function Get-RisePackChildren {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Pack)
+    $installDir = [string] (Get-RisePropertyValue $Pack 'installDir')
+    $box = Get-RisePropertyBox $Pack 'children'
+    if (-not $box.Exists -or $null -eq $box.Value) { return , @() }
+    if (-not (Test-RiseArray $box.Value)) { throw 'pack-children' }
+    $paths = New-Object System.Collections.Generic.List[string]
+    foreach ($child in $box.Value) {
+        $path = Get-RisePropertyValue $child 'path'
+        if (-not (Test-RiseObject $child) -or ($path -isnot [string]) -or $path.Length -lt 1 -or $path.Length -gt 260) { throw 'pack-children' }
+        $text = $path.Replace('/', '\')
+        try {
+            if ($text -match '\A[A-Za-z]:\\') { $full = [System.IO.Path]::GetFullPath($text) }
+            else { $full = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($installDir, $text)) }
+        }
+        catch {
+            throw 'child-outside-install-dir'
+        }
+        if (-not $full.StartsWith($installDir.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) { throw 'child-outside-install-dir' }
+        if ($full -match '(?i)\.(exe|com)\z') {
+            if (-not $paths.Contains($full)) { [void] $paths.Add($full) }
+        }
+    }
+    return , ([string[]] $paths.ToArray())
+}
+
+# De lijst voor Get-RiseAppLockerXml -Apps: het startbestand van elke applicatie van het profiel en de kindprocessen
+# van de pakketten waaruit het profiel een applicatie kiest. Het profiel kiest alleen id's; de paden komen uit pack.json.
+function Get-RiseAppLockerApps {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Resolved)
+    $apps = New-Object System.Collections.Generic.List[object]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $packsWithApps = New-Object System.Collections.Generic.List[string]
+    foreach ($app in @($Resolved.Apps)) {
+        if ($seen.Add([string] $app.fullPath)) { [void] $apps.Add([pscustomobject]@{ Path = [string] $app.fullPath }) }
+        if (-not $packsWithApps.Contains([string] $app.pack)) { [void] $packsWithApps.Add([string] $app.pack) }
+    }
+    foreach ($packName in $packsWithApps) {
+        foreach ($child in (Get-RisePackChildren -Pack $Resolved.Packs[$packName])) {
+            if ($seen.Add([string] $child)) { [void] $apps.Add([pscustomobject]@{ Path = [string] $child }) }
+        }
+    }
+    return , @($apps.ToArray())
+}
+
+# Op de VM moeten de startbestanden van de applicaties van het profiel en de kindprocessen van hun pakket bestaan.
+function Get-RisePackStatus {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Profile,
+        [AllowNull()] $Ceiling,
+        [scriptblock] $PathTester
+    )
+    if ($null -eq $PathTester) {
+        $PathTester = { param($Path, $Type) Test-Path -LiteralPath $Path -PathType $Type }
+    }
+    $results = New-Object System.Collections.Generic.List[object]
+    if (-not (Test-RiseObject $Profile) -or -not (Test-RiseObject $Ceiling)) { return , @() }
+    $resolved = Resolve-RiseProfileApps -Profile $Profile -Ceiling $Ceiling
+    $profilePackList = (Get-RisePropertyBox $Profile 'packs').Value
+    foreach ($name in $profilePackList) {
+        $ok = $resolved.Packs.ContainsKey([string] $name)
+        if ($ok) {
+            $ok = [bool] (& $PathTester ([string] (Get-RisePropertyValue $resolved.Packs[[string] $name] 'installDir')) 'Container')
+        }
+        if ($ok) {
+            foreach ($app in @($resolved.Apps | Where-Object { $_.pack -ceq $name })) {
+                if (-not [bool] (& $PathTester $app.fullPath 'Leaf')) { $ok = $false }
+            }
+        }
+        if ($ok) {
+            try {
+                foreach ($child in (Get-RisePackChildren -Pack $resolved.Packs[[string] $name])) {
+                    if (-not [bool] (& $PathTester $child 'Leaf')) { $ok = $false }
+                }
+            }
+            catch {
+                $ok = $false
+            }
+        }
+        [void] $results.Add([pscustomobject]@{ Name = [string] $name; Ok = $ok })
+    }
+    if (-not $resolved.Ok) {
+        [void] $results.Add([pscustomobject]@{ Name = '(apps)'; Ok = $false })
+    }
+    return , @($results.ToArray())
+}
+
+#endregion
+
+#region Gegevens van andere modules (hoofdletterongevoelig)
+
+# Objecten van RisePolicy en RiseAppControl kunnen hun eigenschappen met een hoofdletter of
+# een kleine letter schrijven. Voor die objecten zoeken we hoofdletterongevoelig.
+function Get-RiseAnyProperty {
+    [CmdletBinding()]
+    param([AllowNull()] $Object, [Parameter(Mandatory)][string[]] $Names)
+    if ($null -eq $Object) { return , $null }
+    foreach ($wanted in $Names) {
+        if ($Object -is [System.Collections.IDictionary]) {
+            foreach ($key in $Object.Keys) {
+                if (([string] $key) -ieq $wanted) { return , $Object[$key] }
+            }
+        }
+        else {
+            $property = $Object.PSObject.Properties[$wanted]
+            if ($null -ne $property) { return , $property.Value }
+        }
+    }
+    return , $null
+}
+
+# De functies van de andere modules geven een lijst soms als een geheel terug en soms als losse
+# objecten. Deze functie maakt er altijd een platte lijst van, zonder lege waarden.
+function ConvertTo-RiseFlatList {
+    [CmdletBinding()]
+    param([AllowNull()] $Value)
+    $items = New-Object System.Collections.Generic.List[object]
+    $add = $null
+    $add = {
+        param($Item)
+        if ($null -eq $Item) { return }
+        if (($Item -is [System.Collections.IEnumerable]) -and ($Item -isnot [string]) -and ($Item -isnot [System.Collections.IDictionary])) {
+            foreach ($inner in $Item) { & $add $inner }
+        }
+        else {
+            [void] $items.Add($Item)
+        }
+    }
+    & $add $Value
+    return , @($items.ToArray())
+}
+
+#endregion
+
+#region Profiel uit de metadata-service
+
+$script:RiseUserDataUri = 'http://169.254.169.254/metadata/instance/compute/userData?api-version=2021-01-01&format=text'
+
+# Maakt het verzoek aan de metadata-service (zonder het te versturen). De service eist de header Metadata: true
+# (Learn: Instance Metadata Service) en wordt zonder proxy bereikt.
+function New-RiseMetadataRequest {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Uri, [int] $TimeoutSeconds = 5)
+    $request = [System.Net.HttpWebRequest]::Create($Uri)
+    $request.Method = 'GET'
+    $request.Timeout = $TimeoutSeconds * 1000
+    $request.ReadWriteTimeout = $TimeoutSeconds * 1000
+    $request.Proxy = $null
+    $request.Headers.Add('Metadata', 'true')
+    return $request
+}
+
+# Standaard-fetcher. Een mislukte verbinding geeft een fout; een HTTP-antwoord (ook 404) geeft Status en Body.
+function Invoke-RiseMetadataRequest {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Uri, [int] $TimeoutSeconds = 5)
+    $request = New-RiseMetadataRequest -Uri $Uri -TimeoutSeconds $TimeoutSeconds
+    $response = $null
+    try {
+        $response = $request.GetResponse()
+    }
+    catch [System.Net.WebException] {
+        if ($null -eq $_.Exception.Response) { throw }
+        $response = $_.Exception.Response
+    }
+    try {
+        $status = [int] $response.StatusCode
+        $reader = New-Object System.IO.StreamReader($response.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        try {
+            $body = $reader.ReadToEnd()
+        }
+        finally {
+            $reader.Dispose()
+        }
+    }
+    finally {
+        $response.Close()
+    }
+    return [pscustomobject]@{ Status = $status; Body = $body }
+}
+
+# Leest de userData van de VM: base64, UTF-8, JSON. Geeft $null als het profiel ontbreekt
+# (404 of leeg, na een paar pogingen). Een profiel dat er wel is maar niet te lezen is,
+# geeft een fout met een korte code.
+function Get-RiseProfileFromMetadata {
+    [CmdletBinding()]
+    param(
+        [scriptblock] $Fetcher,
+        [int] $MaxAttempts = 8,
+        [int] $TimeoutSeconds = 5,
+        [int] $DelaySeconds = 5,
+        [scriptblock] $Sleep,
+        [string] $Uri = $script:RiseUserDataUri
+    )
+    if ($null -eq $Fetcher) {
+        $Fetcher = { param($RequestUri, $Seconds) Invoke-RiseMetadataRequest -Uri $RequestUri -TimeoutSeconds $Seconds }
+    }
+    if ($null -eq $Sleep) { $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds } }
+
+    $body = $null
+    $missing = 0
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            $response = & $Fetcher $Uri $TimeoutSeconds
+            $status = [int] (Get-RiseAnyProperty $response @('Status'))
+            if ($status -eq 200) {
+                $text = ([string] (Get-RiseAnyProperty $response @('Body'))).Trim()
+                if ($text.Length -eq 0) { return $null }
+                $body = $text
+                break
+            }
+            elseif ($status -eq 404) {
+                $missing++
+                if ($missing -ge 3) { return $null }
+            }
+            elseif (@(410, 429, 500, 503) -notcontains $status) {
+                throw ('metadata-status-' + $status)
+            }
+        }
+        catch {
+            if (('' + $_.Exception.Message) -like 'metadata-status-*') { throw }
+        }
+        if ($attempt -lt $MaxAttempts) { & $Sleep $DelaySeconds }
+    }
+    if ($null -eq $body) { return $null }
+
+    try { $bytes = [Convert]::FromBase64String($body) } catch { throw 'profile-not-base64' }
+    if ($bytes.Length -gt 65536) { throw 'profile-too-large' }
+    try { $json = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes) } catch { throw 'profile-not-utf8' }
+    $json = $json.TrimStart([char] 0xFEFF)
+    try { $profile = $json | ConvertFrom-Json } catch { throw 'profile-not-json' }
+    return $profile
+}
+
+#endregion
+
+#region Controles van de probe
+
+# Vertaalt de lijst van Get-RiseAppControlState naar wat de controles nodig hebben: de rol AllowBase, de rol DenyBase
+# en de aanvulling van een pakket. Enforced is waar als elk beleid met die rol geladen (IsActive) en toegestaan
+# (IsAuthorized) is en, voor een basisbeleid, in de modus enforced staat. Een aanvulling erft de modus van haar basis.
+function Get-RiseAppControlRoleStatus {
+    [CmdletBinding()]
+    param([AllowNull()] $Policies, [Parameter(Mandatory)][string] $Role, [string] $PackName)
+    $found = New-Object System.Collections.Generic.List[object]
+    foreach ($policy in (ConvertTo-RiseFlatList $Policies)) {
+        if (([string] (Get-RiseAnyProperty $policy @('Role'))) -cne $Role) { continue }
+        if ($PackName -and (([string] (Get-RiseAnyProperty $policy @('PackName'))) -cne $PackName)) { continue }
+        [void] $found.Add($policy)
+    }
+    $enforced = ($found.Count -gt 0)
+    $active = ($found.Count -gt 0)
+    $mode = 'missing'
+    foreach ($policy in $found) {
+        $policyMode = ([string] (Get-RiseAnyProperty $policy @('Mode'))).ToLowerInvariant()
+        $mode = $policyMode
+        if ((Get-RiseAnyProperty $policy @('IsActive')) -ne $true) { $enforced = $false; $active = $false }
+        if ((Get-RiseAnyProperty $policy @('IsAuthorized')) -ne $true) { $enforced = $false }
+        if ($Role -eq 'PackSupplemental') {
+            if ($policyMode -eq 'audit') { $enforced = $false }
+        }
+        elseif ($policyMode -ne 'enforced') {
+            $enforced = $false
+        }
+    }
+    return [pscustomobject]@{ Present = ($found.Count -gt 0); Active = $active; Mode = $mode; Enforced = $enforced }
+}
+
+function Get-RiseAppControlStatus {
+    [CmdletBinding()]
+    param([AllowNull()] $Policies, [AllowEmptyCollection()][string[]] $Packs = @())
+    $allow = Get-RiseAppControlRoleStatus -Policies $Policies -Role 'AllowBase'
+    $deny = Get-RiseAppControlRoleStatus -Policies $Policies -Role 'DenyBase'
+    $packResults = New-Object System.Collections.Generic.List[object]
+    foreach ($pack in $Packs) {
+        $status = Get-RiseAppControlRoleStatus -Policies $Policies -Role 'PackSupplemental' -PackName $pack
+        [void] $packResults.Add([pscustomobject]@{ Name = [string] $pack; Present = $status.Present; Enforced = $status.Enforced })
+    }
+    $packsEnforced = (@($packResults.ToArray() | Where-Object { -not $_.Enforced }).Count -eq 0)
+    return [pscustomobject]@{
+        Allow         = $allow
+        Deny          = $deny
+        Packs         = @($packResults.ToArray())
+        PacksEnforced = $packsEnforced
+        AllEnforced   = ($allow.Enforced -and $deny.Enforced -and $packsEnforced)
+    }
+}
+
+# De namen van de pakketten van een profiel (leeg als er geen geldig profiel is).
+function Get-RiseProfilePackNames {
+    [CmdletBinding()]
+    param([AllowNull()] $Profile)
+    if (-not (Test-RiseObject $Profile)) { return , @() }
+    $box = Get-RisePropertyBox $Profile 'packs'
+    if (-not $box.Exists -or -not (Test-RiseArray $box.Value)) { return , @() }
+    return , ([string[]] @($box.Value | ForEach-Object { [string] $_ }))
+}
+
+# Een getal uit het register of uit Registry.pol als niet-negatief getal van 32 of 64 bits. Het register geeft een
+# DWORD met het hoogste bit gezet als negatief getal; Registry.pol geeft hem positief.
+function ConvertTo-RiseUnsignedNumber {
+    [CmdletBinding()]
+    param([AllowNull()] $Value, [Parameter(Mandatory)][int] $Bits)
+    if ($null -eq $Value) { return $null }
+    try { $number = [decimal] $Value } catch { return $null }
+    if ($number -lt 0) {
+        if ($Bits -eq 32) { $number += [decimal] 4294967296 } else { $number += [decimal] 18446744073709551616 }
+    }
+    return $number
+}
+
+# De waarde van een instelling in het register (of in Registry.pol) moet gelijk zijn aan de verwachte waarde.
+function Test-RiseRegistryValueEqual {
+    [CmdletBinding()]
+    param([AllowNull()] $Expected, [AllowNull()] $Actual, [string] $Type)
+    if ($Type -ieq 'MultiString') {
+        $left = @($Expected | ForEach-Object { [string] $_ })
+        $right = @($Actual | ForEach-Object { [string] $_ })
+        return (($left -join "`n") -ceq ($right -join "`n"))
+    }
+    if ($Type -ieq 'DWord' -or $Type -ieq 'QWord') {
+        $bits = 32
+        if ($Type -ieq 'QWord') { $bits = 64 }
+        $left = ConvertTo-RiseUnsignedNumber -Value $Expected -Bits $bits
+        $right = ConvertTo-RiseUnsignedNumber -Value $Actual -Bits $bits
+        if ($null -eq $left -or $null -eq $right) { return $false }
+        return ($left -eq $right)
+    }
+    return (([string] $Expected) -ceq ([string] $Actual))
+}
+
+# Expected: instellingen volgens registry.schema.json (scope, key, name, type, value).
+# Actual: sleutel (kleine letters) -> naam (kleine letters) -> waarde, zoals het register of Registry.pol nu is.
+# Een lijstbeleid (alle namen zijn getallen) moet precies de verwachte lijst bevatten. Een lege verwachting is onwaar.
+function Test-RisePolicyValues {
+    [CmdletBinding()]
+    param([AllowNull()] $Expected, [AllowNull()] $Actual, [ValidateSet('machine', 'nonadmin')][string] $Scope = 'machine')
+    if ($null -eq $Expected -or $null -eq $Actual) { return $false }
+    $expectedList = ConvertTo-RiseFlatList $Expected
+    $settings = @($expectedList | Where-Object {
+            $settingScope = Get-RiseAnyProperty $_ @('scope')
+            ($null -eq $settingScope) -or (([string] $settingScope) -ieq $Scope)
+        })
+    if ($settings.Count -eq 0) { return $false }
+    $byKey = @{}
+    foreach ($setting in $settings) {
+        $key = ([string] (Get-RiseAnyProperty $setting @('key'))).ToLowerInvariant()
+        if (-not $byKey.ContainsKey($key)) { $byKey[$key] = New-Object System.Collections.Generic.List[object] }
+        [void] $byKey[$key].Add($setting)
+    }
+    foreach ($key in $byKey.Keys) {
+        if (-not $Actual.ContainsKey($key)) { return $false }
+        $values = $Actual[$key]
+        $names = New-Object System.Collections.Generic.List[string]
+        foreach ($setting in $byKey[$key]) {
+            $name = ([string] (Get-RiseAnyProperty $setting @('name'))).ToLowerInvariant()
+            [void] $names.Add($name)
+            if (-not $values.ContainsKey($name)) { return $false }
+            $type = [string] (Get-RiseAnyProperty $setting @('type'))
+            if (-not (Test-RiseRegistryValueEqual -Expected (Get-RiseAnyProperty $setting @('value')) -Actual $values[$name] -Type $type)) { return $false }
+        }
+        $isList = (@($names | Where-Object { $_ -notmatch '\A[0-9]+\z' }).Count -eq 0)
+        if ($isList -and $values.Count -ne $names.Count) { return $false }
+    }
+    return $true
+}
+
+# De Edge-instellingen van het profiel staan op machineniveau.
+function Test-RiseEdgePolicy {
+    [CmdletBinding()]
+    param([AllowNull()] $Expected, [AllowNull()] $Actual)
+    return (Test-RisePolicyValues -Expected $Expected -Actual $Actual -Scope 'machine')
+}
+
+# Tijdstip (yyyy-MM-ddTHH:mm:ssZ, of een datum die ConvertFrom-Json al heeft omgezet) als UTC; anders $null.
+function ConvertTo-RiseUtcTime {
+    [CmdletBinding()]
+    param([AllowNull()] $Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) {
+        if ($Value.Kind -eq [System.DateTimeKind]::Unspecified) { return [datetime]::SpecifyKind($Value, [System.DateTimeKind]::Utc) }
+        return $Value.ToUniversalTime()
+    }
+    if ($Value -isnot [string]) { return $null }
+    $parsed = [datetime]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    if ([datetime]::TryParseExact($Value, "yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref] $parsed)) { return $parsed }
+    return $null
+}
+
+# De eerste start meldt pendingReboot als een deel van het beleid pas na een herstart actief is. De machine is dan pas
+# gereed als de huidige opstart later is dan de opstart waarin de eerste start liep (bootTime in first-boot.json).
+# Het verschil moet groter zijn dan een paar seconden, want de opgeslagen tijd is afgerond op hele seconden.
+# Is de eerste start niet geslaagd, dan geeft firstBootCompleted de reden en is deze vraag niet aan de orde.
+function Test-RiseRebootDone {
+    [CmdletBinding()]
+    param([AllowNull()] $FirstBoot, [AllowNull()] $BootTime)
+    if (-not (Test-RiseObject $FirstBoot)) { return $true }
+    if ((Get-RisePropertyValue $FirstBoot 'result') -cne 'success') { return $true }
+    $box = Get-RisePropertyBox $FirstBoot 'pendingReboot'
+    if (-not $box.Exists -or $box.Value -isnot [bool]) { return $false }
+    if (-not $box.Value) { return $true }
+    $recorded = ConvertTo-RiseUtcTime (Get-RisePropertyValue $FirstBoot 'bootTime')
+    $current = ConvertTo-RiseUtcTime $BootTime
+    if ($null -eq $recorded -or $null -eq $current) { return $false }
+    return ($current -gt $recorded.AddSeconds(5))
+}
+
+$script:RiseChecks = @(
+    @{ Name = 'firstBootCompleted'; Code = 'first-boot-incomplete'; Test = {
+            param($d)
+            return ((Test-RiseObject $d.FirstBoot) -and ((Get-RisePropertyValue $d.FirstBoot 'result') -ceq 'success'))
+        }
+    },
+    @{ Name = 'rebootDone'; Code = 'reboot-pending'; Test = {
+            param($d)
+            return (Test-RiseRebootDone -FirstBoot $d.FirstBoot -BootTime $d.BootTime)
+        }
+    },
+    @{ Name = 'profileValid'; Code = 'profile-invalid'; Test = {
+            param($d)
+            return [bool] (Test-RiseProfile -Profile $d.Profile -Ceiling $d.Ceiling).Valid
+        }
+    },
+    @{ Name = 'profileApplied'; Code = 'profile-not-applied'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.Applied) -or -not (Test-RiseMatch $d.ProfileHash $script:RisePattern.Sha256)) { return $false }
+            $sameHash = ((Get-RisePropertyValue $d.Applied 'profileSha256') -ceq $d.ProfileHash)
+            $sameId = ((Get-RisePropertyValue $d.Profile 'profileId') -ceq (Get-RisePropertyValue $d.Applied 'profileId'))
+            return ($sameHash -and $sameId)
+        }
+    },
+    @{ Name = 'appControlAllowEnforced'; Code = 'appcontrol-allow-not-enforced'; Test = {
+            param($d)
+            $status = Get-RiseAppControlStatus -Policies $d.AppControl -Packs (Get-RiseProfilePackNames $d.Profile)
+            return [bool] ($status.Allow.Enforced -and $status.PacksEnforced)
+        }
+    },
+    @{ Name = 'appControlDenyEnforced'; Code = 'appcontrol-deny-not-enforced'; Test = {
+            param($d)
+            $status = Get-RiseAppControlStatus -Policies $d.AppControl -Packs @()
+            return [bool] $status.Deny.Enforced
+        }
+    },
+    @{ Name = 'vbsRunning'; Code = 'vbs-not-running'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.DeviceGuard)) { return $false }
+            return ([int] (Get-RisePropertyValue $d.DeviceGuard 'VirtualizationBasedSecurityStatus') -eq 2)
+        }
+    },
+    @{ Name = 'hvciRunning'; Code = 'hvci-not-running'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.DeviceGuard)) { return $false }
+            $running = (Get-RisePropertyBox $d.DeviceGuard 'SecurityServicesRunning').Value
+            return (@($running | ForEach-Object { [int] $_ }) -contains 2)
+        }
+    },
+    @{ Name = 'winrmClosed'; Code = 'winrm-listening'; Test = {
+            param($d)
+            if ($null -eq $d.Listeners) { return $false }
+            $ports = @($d.Listeners | ForEach-Object { [int] $_ })
+            return (($ports -notcontains 5985) -and ($ports -notcontains 5986))
+        }
+    },
+    @{ Name = 'firewallDefaultBlock'; Code = 'firewall-not-default-block'; Test = {
+            param($d)
+            $profiles = @($d.FirewallProfiles | Where-Object { $null -ne $_ })
+            foreach ($wanted in 'Domain', 'Private', 'Public') {
+                $found = @($profiles | Where-Object { ([string] (Get-RiseAnyProperty $_ @('Name'))) -ieq $wanted })
+                if ($found.Count -ne 1) { return $false }
+                if (([string] (Get-RiseAnyProperty $found[0] @('DefaultOutboundAction'))) -ine 'Block') { return $false }
+                $enabled = Get-RiseAnyProperty $found[0] @('Enabled')
+                if ($null -ne $enabled -and ([string] $enabled) -ine 'True') { return $false }
+            }
+            return $true
+        }
+    },
+    @{ Name = 'firewallRulesMatch'; Code = 'firewall-rules-differ'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.FirewallExpected) -or $null -eq $d.FirewallRules) { return $false }
+            $expectedRules = (Get-RisePropertyBox $d.FirewallExpected 'rules').Value
+            $expected = @($expectedRules | ForEach-Object { ([string] $_).ToLowerInvariant() } | Sort-Object -Unique)
+            $actual = @($d.FirewallRules | ForEach-Object { ([string] $_).ToLowerInvariant() } | Sort-Object -Unique)
+            if ($expected.Count -eq 0) { return $false }
+            return (($expected -join '|') -ceq ($actual -join '|'))
+        }
+    },
+    @{ Name = 'appLockerRunning'; Code = 'applocker-not-running'; Test = {
+            param($d)
+            return ((([string] $d.AppLockerService)) -ieq 'Running')
+        }
+    },
+    @{ Name = 'appLockerRulesMatch'; Code = 'applocker-rules-differ'; Test = {
+            param($d)
+            if (-not (Test-RiseMatch $d.AppLockerExpected $script:RisePattern.Sha256)) { return $false }
+            if (-not (Test-RiseMatch $d.AppLockerHash $script:RisePattern.Sha256)) { return $false }
+            return ($d.AppLockerExpected -ceq $d.AppLockerHash)
+        }
+    },
+    @{ Name = 'packsPresent'; Code = 'packs-missing'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.Profile) -or $null -eq $d.Packs) { return $false }
+            $profilePacks = (Get-RisePropertyBox $d.Profile 'packs').Value
+            $expectedCount = @($profilePacks).Count
+            $statuses = @($d.Packs)
+            if ($statuses.Count -lt $expectedCount) { return $false }
+            foreach ($status in $statuses) {
+                if (-not [bool] (Get-RisePropertyValue $status 'Ok')) { return $false }
+            }
+            return $true
+        }
+    },
+    @{ Name = 'edgePolicyPresent'; Code = 'edge-policy-missing'; Test = {
+            param($d)
+            return (Test-RiseEdgePolicy -Expected $d.EdgeExpected -Actual $d.EdgeActual)
+        }
+    },
+    @{ Name = 'policyFilesMatch'; Code = 'policy-files-differ'; Test = {
+            param($d)
+            $files = $d.PolicyFiles
+            if (-not (Test-RiseObject $files)) { return $false }
+            $machine = Test-RisePolicyValues -Expected (Get-RisePropertyValue $files 'MachineExpected') -Actual (Get-RisePropertyValue $files 'MachineActual') -Scope 'machine'
+            $nonAdmin = Test-RisePolicyValues -Expected (Get-RisePropertyValue $files 'NonAdminExpected') -Actual (Get-RisePropertyValue $files 'NonAdminActual') -Scope 'nonadmin'
+            return [bool] ($machine -and $nonAdmin)
+        }
+    },
+    @{ Name = 'shellPresent'; Code = 'shell-mismatch'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.Shell)) { return $false }
+            $expected = Get-RisePropertyValue $d.Shell 'Expected'
+            $actual = Get-RisePropertyValue $d.Shell 'Actual'
+            if (-not (Test-RiseMatch $expected $script:RisePattern.Sha256) -or -not (Test-RiseMatch $actual $script:RisePattern.Sha256)) { return $false }
+            return ($expected -ceq $actual)
+        }
+    }
+)
+
+function Invoke-RiseProvider {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable] $Providers,
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][hashtable] $Errors,
+        [object[]] $Arguments = @()
+    )
+    if (-not $Providers.ContainsKey($Name) -or $null -eq $Providers[$Name]) {
+        $Errors[$Name] = 'provider-missing'
+        return , $null
+    }
+    try {
+        $value = & $Providers[$Name] @Arguments
+        return , $value
+    }
+    catch {
+        $Errors[$Name] = ConvertTo-RiseAscii -Text ('' + $_.Exception.Message) -MaxLength 120
+        return , $null
+    }
+}
+
+# Providers: een tabel met scriptblocks die gegevens van de machine geven (zie
+# New-RiseDefaultProviders). De controles zelf lezen alleen die gegevens, daarom kan elke
+# controle offline worden getest. Een provider die een fout geeft, maakt de controle onwaar en
+# zet probe-error in de redenen.
+function Get-RiseReadiness {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable] $Providers)
+    $errors = @{}
+    $d = @{}
+    foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'DeviceGuard', 'Listeners',
+        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'Shell', 'BootTime') {
+        $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
+    }
+    $d['AppControl'] = Invoke-RiseProvider -Providers $Providers -Name 'AppControl' -Errors $errors -Arguments @(, $d['Profile'])
+    $d['Packs'] = $null
+    $d['EdgeExpected'] = $null
+    $d['EdgeActual'] = $null
+    $d['PolicyFiles'] = $null
+    if ((Test-RiseObject $d['Profile']) -and (Test-RiseObject $d['Ceiling'])) {
+        $d['Packs'] = Invoke-RiseProvider -Providers $Providers -Name 'Packs' -Errors $errors -Arguments @($d['Profile'], $d['Ceiling'])
+        $d['EdgeExpected'] = Invoke-RiseProvider -Providers $Providers -Name 'EdgeExpected' -Errors $errors -Arguments @(, $d['Profile'])
+        if ($null -ne $d['EdgeExpected']) {
+            $keys = @($d['EdgeExpected'] | ForEach-Object { [string] (Get-RiseAnyProperty $_ @('key')) } | Where-Object { $_ } | Select-Object -Unique)
+            $d['EdgeActual'] = Invoke-RiseProvider -Providers $Providers -Name 'EdgeActual' -Errors $errors -Arguments @(, $keys)
+        }
+        $d['PolicyFiles'] = Invoke-RiseProvider -Providers $Providers -Name 'PolicyFiles' -Errors $errors -Arguments @(, $d['Profile'])
+    }
+
+    $checks = [ordered]@{}
+    $reasons = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in $script:RiseChecks) {
+        $ok = $false
+        try {
+            $ok = [bool] (& $entry.Test $d)
+        }
+        catch {
+            $ok = $false
+            $errors[$entry.Name] = 'check-exception'
+        }
+        $checks[$entry.Name] = $ok
+        if (-not $ok) { [void] $reasons.Add([string] $entry.Code) }
+    }
+    if ($errors.Count -gt 0) { [void] $reasons.Add('probe-error') }
+    $profileId = $null
+    if ((Test-RiseObject $d['Profile']) -and (Test-RiseMatch (Get-RisePropertyValue $d['Profile'] 'profileId') $script:RisePattern.ProfileId)) {
+        $profileId = [string] (Get-RisePropertyValue $d['Profile'] 'profileId')
+    }
+    return [pscustomobject]@{
+        Ready     = ($reasons.Count -eq 0)
+        Checks    = $checks
+        Reasons   = [string[]] $reasons.ToArray()
+        Errors    = $errors
+        ProfileId = $profileId
+    }
+}
+
+function New-RiseProbeFallbackJson {
+    [CmdletBinding()]
+    param([string] $Reason = 'probe-error', [datetime] $Time = [datetime]::UtcNow)
+    if (-not (Test-RiseMatch $Reason $script:RisePattern.Code)) { $Reason = 'probe-error' }
+    return ('{"schema":1,"ready":false,"imageVersion":null,"windowsBuild":null,"profile":null,"reasons":["' + $Reason +
+        '"],"checks":{},"time":"' + (Format-RiseTime -Time $Time) + '"}')
+}
+
+# Het resultaat voor de engine: compact, ASCII, geldig volgens probe.schema.json en kleiner dan
+# 3500 bytes. Een lijst die te groot wordt, wordt ingekort; blijft het te groot, dan geeft de functie
+# het minimale document.
+function New-RiseProbeResult {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Readiness,
+        [AllowNull()] $ImageInfo,
+        [AllowNull()][string] $ProfileId,
+        [datetime] $Time = [datetime]::UtcNow
+    )
+    $limit = 3400
+    $checks = [ordered]@{}
+    foreach ($name in $Readiness.Checks.Keys) {
+        if (Test-RiseMatch ([string] $name) '\A[A-Za-z][A-Za-z0-9]{0,47}\z') { $checks[[string] $name] = [bool] $Readiness.Checks[$name] }
+    }
+    $allReasons = @($Readiness.Reasons | Where-Object { Test-RiseMatch $_ $script:RisePattern.Code })
+    $version = $null
+    $build = $null
+    if ($null -ne $ImageInfo) {
+        $version = Get-RiseAnyProperty $ImageInfo @('ImageVersion')
+        $build = Get-RiseAnyProperty $ImageInfo @('WindowsBuild')
+    }
+    if (-not (Test-RiseMatch $version $script:RisePattern.VersionText)) { $version = $null }
+    if (-not (Test-RiseMatch $build $script:RisePattern.VersionText)) { $build = $null }
+    $profileValue = $null
+    if (Test-RiseMatch $ProfileId $script:RisePattern.ProfileId) { $profileValue = $ProfileId }
+    $ready = [bool] $Readiness.Ready -and ($allReasons.Count -eq 0)
+
+    foreach ($count in 30, 15, 5, 1, 0) {
+        $reasons = @($allReasons | Select-Object -First $count)
+        $document = [ordered]@{
+            schema       = 1
+            ready        = $ready
+            imageVersion = $version
+            windowsBuild = $build
+            profile      = $profileValue
+            reasons      = $reasons
+            checks       = $checks
+            time         = (Format-RiseTime -Time $Time)
+        }
+        $json = ConvertTo-Json -InputObject $document -Compress -Depth 5
+        if ([System.Text.Encoding]::UTF8.GetByteCount($json) -lt $limit) { return $json }
+    }
+    return (New-RiseProbeFallbackJson -Reason 'probe-error' -Time $Time)
+}
+
+#endregion
+
+#region Standaard-providers van de probe
+
+$script:RiseShellPath = $null
+
+function Get-RiseShellPath {
+    [CmdletBinding()]
+    param()
+    if ($script:RiseShellPath) { return $script:RiseShellPath }
+    $programFiles = $env:ProgramW6432
+    if ([string]::IsNullOrEmpty($programFiles)) { $programFiles = $env:ProgramFiles }
+    return (Join-Path $programFiles 'RISE\Shell\RiseShell.exe')
+}
+
+function Set-RiseShellPath {
+    [CmdletBinding()]
+    param([AllowNull()][string] $Path)
+    $script:RiseShellPath = $Path
+}
+
+function Read-RiseJsonSafe {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    try {
+        return , (Read-RiseJson -Path $Path)
+    }
+    catch {
+        return , $null
+    }
+}
+
+# De hash van een bestand uit policy\manifest.json. Het formaat van het manifest staat niet in
+# image/schemas; de functie leest een lijst files met path (of name) en sha256 (of hash), of een
+# object files met per pad een hash. Staat het bestand er niet in of zijn de hashes tegenstrijdig,
+# dan is het antwoord $null.
+function Get-RiseManifestHash {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $FileName, [string] $Path)
+    if (-not $Path) { $Path = Get-RisePath -Name ManifestFile }
+    $manifest = Read-RiseJsonSafe -Path $Path
+    if ($null -eq $manifest) { return $null }
+    $files = Get-RiseAnyProperty $manifest @('files')
+    $entries = New-Object System.Collections.Generic.List[object]
+    if (Test-RiseArray $files) {
+        foreach ($entry in $files) {
+            [void] $entries.Add(@{
+                    Path = [string] (Get-RiseAnyProperty $entry @('path', 'name', 'file'))
+                    Hash = [string] (Get-RiseAnyProperty $entry @('sha256', 'hash'))
+                })
+        }
+    }
+    elseif (Test-RiseObject $files) {
+        foreach ($name in (Get-RisePropertyNames $files)) {
+            $value = Get-RisePropertyValue $files $name
+            if ($value -is [string]) {
+                [void] $entries.Add(@{ Path = $name; Hash = $value })
+            }
+            else {
+                [void] $entries.Add(@{ Path = $name; Hash = [string] (Get-RiseAnyProperty $value @('sha256', 'hash')) })
+            }
+        }
+    }
+    $hashes = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($entry in $entries) {
+        $candidate = ([string] $entry.Path).Replace('/', '\')
+        if (($candidate -ieq $FileName) -or $candidate.EndsWith('\' + $FileName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if ($entry.Hash -match '\A[0-9a-fA-F]{64}\z') { [void] $hashes.Add($entry.Hash.ToLowerInvariant()) }
+            else { return $null }
+        }
+    }
+    if ($hashes.Count -ne 1) { return $null }
+    return (@($hashes)[0])
+}
+
+# Get-RiseAppLockerState geeft de vingerafdruk van het effectieve beleid (Fingerprint, een SHA-256 over de regels,
+# zonder namen en ID's). Set-RiseAppLockerPolicy geeft dezelfde vingerafdruk voor het beleid dat het zet. Deze functie
+# accepteert ook een hash als tekst, of een object met Sha256 of Hash.
+function ConvertTo-RiseAppLockerHash {
+    [CmdletBinding()]
+    param([AllowNull()] $State)
+    if ($null -eq $State) { return $null }
+    $text = $null
+    if ($State -is [string]) {
+        $text = $State
+    }
+    else {
+        $hash = [string] (Get-RiseAnyProperty $State @('Fingerprint', 'Sha256', 'Hash', 'PolicyHash'))
+        if ($hash -match '\A[0-9a-fA-F]{64}\z') { return $hash.ToLowerInvariant() }
+        $text = [string] (Get-RiseAnyProperty $State @('Xml', 'PolicyXml', 'Policy'))
+    }
+    $text = $text.Trim()
+    if ($text -match '\A[0-9a-fA-F]{64}\z') { return $text.ToLowerInvariant() }
+    if ($text.StartsWith('<')) { return (Get-RiseStringSha256 -Text $text) }
+    return $null
+}
+
+# Sleutel (kleine letters) -> naam (kleine letters) -> waarde, in de 64-bits weergave van HKLM.
+function Get-RiseRegistryValues {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyCollection()][string[]] $Keys)
+    $result = @{}
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        foreach ($key in $Keys) {
+            $handle = $base.OpenSubKey($key)
+            if ($null -eq $handle) { continue }
+            try {
+                $values = @{}
+                foreach ($name in $handle.GetValueNames()) {
+                    $values[$name.ToLowerInvariant()] = $handle.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                }
+                $result[$key.ToLowerInvariant()] = $values
+            }
+            finally {
+                $handle.Dispose()
+            }
+        }
+    }
+    finally {
+        $base.Dispose()
+    }
+    return $result
+}
+
+# De Edge-instellingen van het profiel: de websitelijst en, als het profiel een startPage heeft, de startpagina.
+# Get-RiseEdgeRegistrySettings controleert zelf dat de host van de startpagina in de lijst staat.
+function Get-RiseEdgeSettingsForProfile {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Profile)
+    if ($null -eq (Get-Command -Name 'Get-RiseEdgeRegistrySettings' -ErrorAction SilentlyContinue)) { throw 'policy-module-missing' }
+    $siteList = (Get-RisePropertyBox $Profile 'sites').Value
+    $sites = [string[]] @($siteList | ForEach-Object { [string] $_ })
+    $startPage = Get-RiseProfileStartPage -Profile $Profile
+    if ($null -ne $startPage) {
+        $settings = Get-RiseEdgeRegistrySettings -Sites $sites -StartPage $startPage
+    }
+    else {
+        $settings = Get-RiseEdgeRegistrySettings -Sites $sites
+    }
+    return , (ConvertTo-RiseFlatList $settings)
+}
+
+# Alle instellingen die het profiel in het Edge-beleid kan zetten (met een startpagina). Bestaande regels met
+# deze sleutels en namen vervallen bij het schrijven, ook als het profiel ze nu niet zet.
+function Get-RiseEdgeManagedSettings {
+    [CmdletBinding()]
+    param()
+    $settings = Get-RiseEdgeRegistrySettings -Sites @('rise-purge.example') -StartPage 'https://rise-purge.example/'
+    return , (ConvertTo-RiseFlatList $settings)
+}
+
+# De opstarttijd van de machine in UTC.
+function Get-RiseBootTime {
+    [CmdletBinding()]
+    param()
+    return (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime()
+}
+
+function New-RiseDefaultProviders {
+    [CmdletBinding()]
+    param([string] $ShellPath)
+    if ($ShellPath) { Set-RiseShellPath -Path $ShellPath }
+    $p = @{}
+    $p['FirstBoot'] = { Read-RiseJsonSafe -Path (Get-RisePath -Name FirstBootFile) }
+    $p['Profile'] = { Read-RiseJsonSafe -Path (Get-RisePath -Name ProfileFile) }
+    $p['Ceiling'] = { Read-RiseJsonSafe -Path (Get-RisePath -Name CeilingFile) }
+    $p['ProfileHash'] = { Get-RiseFileSha256 -Path (Get-RisePath -Name ProfileFile) }
+    $p['Applied'] = { Read-RiseJsonSafe -Path (Get-RisePath -Name AppliedFile) }
+    $p['BootTime'] = { Get-RiseBootTime }
+    $p['AppControl'] = {
+        param($Profile)
+        if ($null -eq (Get-Command -Name 'Get-RiseAppControlState' -ErrorAction SilentlyContinue)) { throw 'appcontrol-module-missing' }
+        $packs = Get-RiseProfilePackNames -Profile $Profile
+        if ($packs.Count -gt 0) { $policies = ConvertTo-RiseFlatList (Get-RiseAppControlState -PackNames $packs) }
+        else { $policies = ConvertTo-RiseFlatList (Get-RiseAppControlState) }
+        return , $policies
+    }
+    $p['DeviceGuard'] = {
+        $guard = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace 'root\Microsoft\Windows\DeviceGuard' -ErrorAction Stop | Select-Object -First 1
+        if ($null -eq $guard) { return $null }
+        return [pscustomobject]@{
+            VirtualizationBasedSecurityStatus = [int] $guard.VirtualizationBasedSecurityStatus
+            SecurityServicesRunning           = [int[]] @($guard.SecurityServicesRunning | ForEach-Object { [int] $_ })
+        }
+    }
+    $p['Listeners'] = {
+        $ports = @([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object { [int] $_.Port })
+        return , $ports
+    }
+    $p['FirewallProfiles'] = {
+        $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop | ForEach-Object {
+                [pscustomobject]@{
+                    Name                  = [string] $_.Name
+                    Enabled               = [string] $_.Enabled
+                    DefaultOutboundAction = [string] $_.DefaultOutboundAction
+                }
+            })
+        return , $profiles
+    }
+    $p['FirewallRules'] = {
+        $names = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop |
+                Where-Object { ([string] $_.Enabled) -eq 'True' -and ([string] $_.PolicyStoreSourceType) -ne 'Dynamic' } |
+                ForEach-Object { [string] $_.Name })
+        return , $names
+    }
+    $p['FirewallExpected'] = { Read-RiseJsonSafe -Path (Get-RisePath -Name FirewallExpectedFile) }
+    $p['AppLockerService'] = { [string] (Get-Service -Name 'AppIDSvc' -ErrorAction Stop).Status }
+    $p['AppLockerStartType'] = { [string] (Get-Service -Name 'AppIDSvc' -ErrorAction Stop).StartType }
+    $p['AppLockerHash'] = {
+        if ($null -eq (Get-Command -Name 'Get-RiseAppLockerState' -ErrorAction SilentlyContinue)) { throw 'applocker-module-missing' }
+        return (ConvertTo-RiseAppLockerHash -State (Get-RiseAppLockerState))
+    }
+    $p['AppLockerExpected'] = {
+        $path = Get-RisePath -Name AppLockerHashFile
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+        return ([System.IO.File]::ReadAllText($path).Trim().ToLowerInvariant())
+    }
+    $p['Packs'] = { param($Profile, $Ceiling) Get-RisePackStatus -Profile $Profile -Ceiling $Ceiling }
+    $p['EdgeExpected'] = { param($Profile) Get-RiseEdgeSettingsForProfile -Profile $Profile }
+    $p['EdgeActual'] = { param($Keys) Get-RiseRegistryValues -Keys $Keys }
+    $p['PolicyFiles'] = { param($Profile) Get-RisePolicyFiles -Profile $Profile }
+    $p['Shell'] = {
+        [pscustomobject]@{
+            Expected = (Get-RiseManifestHash -FileName 'RiseShell.exe')
+            Actual   = (Get-RiseFileSha256 -Path (Get-RiseShellPath))
+        }
+    }
+    return $p
+}
+
+#endregion
+
+#region Eerste start
+
+# De Entra-join: dsregcmd /status moet AzureAdJoined : YES melden.
+function Test-RiseDsregcmdJoined {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Output)
+    if ([string]::IsNullOrEmpty($Output)) { return $false }
+    return [bool] [regex]::IsMatch($Output, '(?m)^\s*AzureAdJoined\s*:\s*YES\s*$')
+}
+
+function Get-RiseEntraJoined {
+    [CmdletBinding()]
+    param()
+    $exe = Get-RiseNativePath -Relative 'dsregcmd.exe'
+    $output = (& $exe /status 2>&1 | Out-String)
+    return (Test-RiseDsregcmdJoined -Output $output)
+}
+
+# Wacht tot Test waar is, hoogstens TimeoutSeconds. Test, Sleep en Now zijn te vervangen voor tests.
+function Wait-RiseEntraJoin {
+    [CmdletBinding()]
+    param(
+        [int] $TimeoutSeconds = 1200,
+        [int] $PollSeconds = 15,
+        [scriptblock] $Test,
+        [scriptblock] $Sleep,
+        [scriptblock] $Now
+    )
+    if ($null -eq $Test) { $Test = { Get-RiseEntraJoined } }
+    if ($null -eq $Sleep) { $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds } }
+    if ($null -eq $Now) { $Now = { [datetime]::UtcNow } }
+    $deadline = (& $Now).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $joined = $false
+        try { $joined = [bool] (& $Test) } catch { $joined = $false }
+        if ($joined) { return $true }
+        if ((& $Now) -ge $deadline) { return $false }
+        & $Sleep $PollSeconds
+    }
+}
+
+function Get-RiseTcpListenerPorts {
+    [CmdletBinding()]
+    param()
+    $ports = @([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object { [int] $_.Port })
+    return , $ports
+}
+
+function New-RiseFirstBootState {
+    [CmdletBinding()]
+    param([int] $Attempts = 1, [string] $StartedTime, [datetime] $Time = [datetime]::UtcNow)
+    if (-not $StartedTime) { $StartedTime = Format-RiseTime -Time $Time }
+    return [ordered]@{
+        schemaVersion = 1
+        result        = 'running'
+        attempts      = $Attempts
+        startedTime   = $StartedTime
+        finishedTime  = $null
+        profileId     = $null
+        profileSha256 = $null
+        failure       = $null
+        pendingReboot = $false
+        pending       = @()
+        bootTime      = $null
+        steps         = @()
+        checks        = [ordered]@{}
+    }
+}
+
+# Legt vast welk deel van het beleid pas na een herstart actief is (Pending: korte codes) en wanneer de machine
+# is opgestart. De probe zegt pas ready als de machine daarna opnieuw is opgestart (controle rebootDone).
+function Set-RiseFirstBootPending {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $State,
+        [AllowEmptyCollection()][string[]] $Pending = @(),
+        [AllowNull()] $BootTime
+    )
+    $codes = @($Pending | Where-Object { Test-RiseMatch $_ $script:RisePattern.Code } | Select-Object -Unique | Select-Object -First 10)
+    $State['pending'] = [string[]] $codes
+    $State['pendingReboot'] = ($codes.Count -gt 0)
+    $utc = ConvertTo-RiseUtcTime $BootTime
+    if ($null -ne $utc) { $State['bootTime'] = Format-RiseTime -Time $utc } else { $State['bootTime'] = $null }
+}
+
+function Set-RiseFirstBootStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $State,
+        [Parameter(Mandatory)][ValidateSet('entra-join', 'profile', 'services', 'apply-profile', 'self-check')][string] $Name,
+        [Parameter(Mandatory)][ValidateSet('success', 'failed', 'skipped')][string] $Status,
+        [string] $Code = 'ok',
+        [datetime] $Time = [datetime]::UtcNow
+    )
+    if (-not (Test-RiseMatch $Code $script:RisePattern.Code)) { $Code = 'unknown' }
+    $steps = @($State['steps'] | Where-Object { $_['name'] -ne $Name })
+    $steps += [ordered]@{ name = $Name; status = $Status; time = (Format-RiseTime -Time $Time); code = $Code }
+    $State['steps'] = $steps
+}
+
+function Complete-RiseFirstBootState {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $State,
+        [Parameter(Mandatory)][ValidateSet('success', 'failed')][string] $Result,
+        [string] $Failure,
+        [datetime] $Time = [datetime]::UtcNow
+    )
+    $State['result'] = $Result
+    $State['finishedTime'] = Format-RiseTime -Time $Time
+    if ($Result -eq 'failed') {
+        if (-not (Test-RiseMatch $Failure $script:RisePattern.Code)) { $Failure = 'unknown' }
+        $State['failure'] = $Failure
+    }
+    else {
+        $State['failure'] = $null
+    }
+}
+
+function Save-RiseFirstBootState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $State)
+    Write-RiseJson -Path (Get-RisePath -Name FirstBootFile) -InputObject $State -Depth 6
+}
+
+function Get-RiseServiceInfo {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Name)
+    $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if ($null -eq $service) {
+        return [pscustomobject]@{ Name = $Name; Exists = $false; Status = 'Missing'; StartType = 'Missing' }
+    }
+    return [pscustomobject]@{ Name = $Name; Exists = $true; Status = [string] $service.Status; StartType = [string] $service.StartType }
+}
+
+# Stopt een service en zet haar op Disabled. Zonder -Apply is het een plan. Provider (voor tests):
+# Get, Stop en Disable.
+function Set-RiseServiceDisabled {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [switch] $Apply,
+        [hashtable] $Provider
+    )
+    $get = { param($ServiceName) Get-RiseServiceInfo -Name $ServiceName }
+    $stop = {
+        param($ServiceName)
+        Stop-Service -Name $ServiceName -Force -ErrorAction Stop
+        (Get-Service -Name $ServiceName -ErrorAction Stop).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    }
+    $disable = { param($ServiceName) Set-Service -Name $ServiceName -StartupType Disabled -ErrorAction Stop }
+    if ($null -ne $Provider) {
+        if ($Provider.ContainsKey('Get')) { $get = $Provider['Get'] }
+        if ($Provider.ContainsKey('Stop')) { $stop = $Provider['Stop'] }
+        if ($Provider.ContainsKey('Disable')) { $disable = $Provider['Disable'] }
+    }
+    $before = & $get $Name
+    $needStop = $before.Exists -and ($before.Status -ne 'Stopped')
+    $needDisable = $before.Exists -and ($before.StartType -ne 'Disabled')
+    $actions = @()
+    if ($needStop) { $actions += 'stop' }
+    if ($needDisable) { $actions += 'disable' }
+    $ok = $true
+    $after = $before
+    $failure = $null
+    if ($Apply -and $before.Exists) {
+        try {
+            if ($needStop) { & $stop $Name }
+        }
+        catch {
+            $failure = 'stop-failed'
+        }
+        try {
+            if ($needDisable) { & $disable $Name }
+        }
+        catch {
+            $failure = 'disable-failed'
+        }
+        $after = & $get $Name
+        $ok = ($after.Status -eq 'Stopped') -and ($after.StartType -eq 'Disabled')
+    }
+    return [pscustomobject]@{
+        Name    = $Name
+        Exists  = [bool] $before.Exists
+        Before  = ($before.Status + '/' + $before.StartType)
+        After   = ($after.Status + '/' + $after.StartType)
+        Actions = [string[]] $actions
+        Applied = [bool] $Apply
+        Ok      = $ok
+        Failure = $failure
+    }
+}
+
+# De beleidsbestanden (.cip) van applicatiecontrole moeten in CiPolicies\Active staan, klaar voor de herstart: de twee
+# basisbeleiden (base-allow, base-deny) en de aanvulling van elk pakket in het profiel. De kopie is bytegelijk aan
+# het bronbestand in policy\appcontrol, daarom vergelijken we hashes. Missing noemt base-allow, base-deny of de pakketnaam.
+function Test-RiseCipStaged {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $PolicyRoot,
+        [AllowEmptyCollection()][string[]] $Packs = @(),
+        [string] $ActivePath
+    )
+    if (-not $ActivePath) { $ActivePath = Join-Path (Get-RiseNativePath -Relative 'CodeIntegrity') 'CiPolicies\Active' }
+    $activeHashes = @{}
+    if (Test-Path -LiteralPath $ActivePath -PathType Container) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $ActivePath -Filter '*.cip' -File)) {
+            $hash = Get-RiseFileSha256 -Path $file.FullName
+            if ($hash) { $activeHashes[$hash] = $true }
+        }
+    }
+    $appControl = Join-Path $PolicyRoot 'appcontrol'
+    $wanted = New-Object System.Collections.Generic.List[object]
+    [void] $wanted.Add(@{ Name = 'base-allow'; Path = (Join-Path $appControl 'base-allow.cip') })
+    [void] $wanted.Add(@{ Name = 'base-deny'; Path = (Join-Path $appControl 'base-deny.cip') })
+    foreach ($pack in $Packs) {
+        [void] $wanted.Add(@{ Name = [string] $pack; Path = (Join-Path (Join-Path $appControl 'packs') ($pack + '.cip')) })
+    }
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in $wanted) {
+        $sourceHash = Get-RiseFileSha256 -Path $entry.Path
+        if ($null -eq $sourceHash -or -not $activeHashes.ContainsKey($sourceHash)) { [void] $missing.Add([string] $entry.Name) }
+    }
+    return [pscustomobject]@{ Ok = ($missing.Count -eq 0); Missing = [string[]] $missing.ToArray() }
+}
+
+# Alleen SYSTEM en beheerders schrijven; studenten lezen (de shell leest het profiel).
+function Protect-RiseStateFile {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path, [scriptblock] $Protector)
+    if ($null -eq $Protector) {
+        $Protector = {
+            param($FilePath)
+            $acl = New-Object System.Security.AccessControl.FileSecurity
+            $acl.SetAccessRuleProtection($true, $false)
+            $system = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+            $administrators = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+            $users = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($system, 'FullControl', 'Allow')))
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($administrators, 'FullControl', 'Allow')))
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($users, 'ReadAndExecute', 'Allow')))
+            Set-Acl -LiteralPath $FilePath -AclObject $acl
+        }
+    }
+    & $Protector $Path
+}
+
+function New-RiseFirstBootTaskXml {
+    [CmdletBinding()]
+    param(
+        [string] $ScriptPath = 'C:\RISE\bin\first-boot.ps1',
+        [string] $PowerShellPath
+    )
+    if (-not $PowerShellPath) {
+        $windows = $env:SystemRoot
+        if ([string]::IsNullOrEmpty($windows)) { $windows = 'C:\Windows' }
+        $PowerShellPath = Join-Path $windows 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    }
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $ScriptPath + '" -Apply'
+    $lines = @(
+        '<?xml version="1.0" encoding="UTF-16"?>',
+        '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+        '  <RegistrationInfo>',
+        '    <Description>RISE: eerste start van een VM uit het examenimage. De taak zet zichzelf uit na een geslaagde eerste start.</Description>',
+        '  </RegistrationInfo>',
+        '  <Triggers>',
+        '    <BootTrigger>',
+        '      <Enabled>true</Enabled>',
+        '      <Delay>PT30S</Delay>',
+        '    </BootTrigger>',
+        '  </Triggers>',
+        '  <Principals>',
+        '    <Principal id="Author">',
+        '      <UserId>S-1-5-18</UserId>',
+        '      <RunLevel>HighestAvailable</RunLevel>',
+        '    </Principal>',
+        '  </Principals>',
+        '  <Settings>',
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>',
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>',
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>',
+        '    <AllowHardTerminate>true</AllowHardTerminate>',
+        '    <StartWhenAvailable>true</StartWhenAvailable>',
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>',
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>',
+        '    <Enabled>true</Enabled>',
+        '    <Hidden>false</Hidden>',
+        '    <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>',
+        '    <Priority>7</Priority>',
+        '    <RestartOnFailure>',
+        '      <Interval>PT1M</Interval>',
+        '      <Count>3</Count>',
+        '    </RestartOnFailure>',
+        '  </Settings>',
+        '  <Actions Context="Author">',
+        '    <Exec>',
+        ('      <Command>' + [System.Security.SecurityElement]::Escape($PowerShellPath) + '</Command>'),
+        ('      <Arguments>' + [System.Security.SecurityElement]::Escape($arguments) + '</Arguments>'),
+        '    </Exec>',
+        '  </Actions>',
+        '</Task>'
+    )
+    return ($lines -join "`r`n")
+}
+
+function Register-RiseFirstBootTask {
+    [CmdletBinding()]
+    param(
+        [string] $TaskName = 'RISE First Boot',
+        [Parameter(Mandatory)][string] $Xml,
+        [switch] $Apply,
+        [scriptblock] $Registrar
+    )
+    if (-not $Apply) { return $false }
+    if ($null -eq $Registrar) {
+        $Registrar = { param($Name, $TaskXml) [void] (Register-ScheduledTask -TaskName $Name -Xml $TaskXml -Force -ErrorAction Stop) }
+    }
+    & $Registrar $TaskName $Xml
+    return $true
+}
+
+function Disable-RiseFirstBootTask {
+    [CmdletBinding()]
+    param(
+        [string] $TaskName = 'RISE First Boot',
+        [switch] $Apply,
+        [scriptblock] $Disabler
+    )
+    if (-not $Apply) { return $false }
+    if ($null -eq $Disabler) {
+        $Disabler = { param($Name) [void] (Disable-ScheduledTask -TaskName $Name -ErrorAction Stop) }
+    }
+    try {
+        & $Disabler $TaskName
+        return $true
+    }
+    catch {
+        Write-RiseLog -Message ('taak niet uitgezet: ' + $_.Exception.Message) -Level WARN
+        return $false
+    }
+}
+
+#endregion
+
+#region Profiel toepassen
+
+function Get-RiseMachinePolPath {
+    [CmdletBinding()]
+    param([string] $GroupPolicyRoot)
+    if (-not $GroupPolicyRoot) { $GroupPolicyRoot = Get-RiseNativePath -Relative 'GroupPolicy' }
+    return [System.IO.Path]::Combine($GroupPolicyRoot, 'Machine', 'Registry.pol')
+}
+
+# De laag voor niet-beheerders van het lokale groepsbeleid: de map van de groep Users (S-1-5-32-545).
+# Het pad komt uit een bron van derden; een live-test moet het bevestigen (zie de README, Open punten).
+function Get-RiseNonAdminPolPath {
+    [CmdletBinding()]
+    param([string] $GroupPolicyUsersRoot)
+    if (-not $GroupPolicyUsersRoot) { $GroupPolicyUsersRoot = Get-RiseNativePath -Relative 'GroupPolicyUsers' }
+    return [System.IO.Path]::Combine($GroupPolicyUsersRoot, 'S-1-5-32-545', 'User', 'Registry.pol')
+}
+
+function Get-RiseLayerPolPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope,
+        [string] $GroupPolicyRoot,
+        [string] $GroupPolicyUsersRoot
+    )
+    if ($Scope -eq 'machine') { return (Get-RiseMachinePolPath -GroupPolicyRoot $GroupPolicyRoot) }
+    return (Get-RiseNonAdminPolPath -GroupPolicyUsersRoot $GroupPolicyUsersRoot)
+}
+
+# Een instelling als nieuw object met scope, key, name, type en value. Read-RiseRegistryPol zet de scope niet;
+# $Scope vult hem aan. RisePolicy schrijft alleen String, ExpandString, MultiString, DWord en QWord. Binary,
+# DWordBigEndian en de regels om te wissen (naam begint met **) kunnen niet terug worden geschreven: dat is
+# een fout en geen stil verlies.
+function ConvertTo-RisePolicySetting {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Setting, [Parameter(Mandatory)][string] $Scope)
+    $name = [string] (Get-RiseAnyProperty $Setting @('name'))
+    $type = [string] (Get-RiseAnyProperty $Setting @('type'))
+    if ($name.StartsWith('**')) { throw 'pol-unsupported-entry' }
+    if (@('String', 'ExpandString', 'MultiString', 'DWord', 'QWord') -cnotcontains $type) { throw 'pol-unsupported-type' }
+    $scopeValue = Get-RiseAnyProperty $Setting @('scope')
+    $scopeText = $Scope
+    if ($null -ne $scopeValue) { $scopeText = [string] $scopeValue }
+    return [pscustomobject]@{
+        scope = $scopeText
+        key   = [string] (Get-RiseAnyProperty $Setting @('key'))
+        name  = $name
+        type  = $type
+        value = (Get-RiseAnyProperty $Setting @('value'))
+    }
+}
+
+# De sleutels waarvan alle namen getallen zijn (een lijstbeleid, zoals URLAllowlist), in kleine letters.
+function Get-RiseListPolicyKeys {
+    [CmdletBinding()]
+    param([AllowNull()] $Settings)
+    $allNumeric = @{}
+    foreach ($setting in (ConvertTo-RiseFlatList $Settings)) {
+        $key = ([string] (Get-RiseAnyProperty $setting @('key'))).ToLowerInvariant()
+        $name = [string] (Get-RiseAnyProperty $setting @('name'))
+        if (-not $allNumeric.ContainsKey($key)) { $allNumeric[$key] = $true }
+        if ($name -notmatch '\A[0-9]+\z') { $allNumeric[$key] = $false }
+    }
+    $result = @{}
+    foreach ($key in $allNumeric.Keys) {
+        if ($allNumeric[$key]) { $result[$key] = $true }
+    }
+    return $result
+}
+
+# Voegt het bestaande beleid van een laag samen met de nieuwe instellingen (de vaste instellingen van de build en
+# de dynamische van het profiel).
+# - Een bestaande regel met dezelfde sleutel en naam als een nieuwe regel vervalt: de nieuwe waarde wint.
+# - Een lijstbeleid (zoals URLAllowlist) wordt helemaal vervangen, zodat een tweede keer toepassen niets ophoopt
+#   en een lijst nooit breder wordt.
+# - Een bestaande regel die Purge noemt (instellingen die het profiel kan zetten maar nu niet zet) vervalt.
+# - Wat verder al in de laag staat, blijft staan.
+# Het resultaat zijn nieuwe objecten met scope, key, name, type en value.
+function Merge-RiseRegistrySettings {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Existing,
+        [AllowNull()] $New,
+        [AllowNull()] $Purge,
+        [ValidateSet('machine', 'nonadmin')][string] $Scope = 'machine'
+    )
+    $newSettings = New-Object System.Collections.Generic.List[object]
+    foreach ($setting in (ConvertTo-RiseFlatList $New)) {
+        $settingScope = Get-RiseAnyProperty $setting @('scope')
+        if ($null -ne $settingScope -and ([string] $settingScope) -ine $Scope) { continue }
+        [void] $newSettings.Add((ConvertTo-RisePolicySetting -Setting $setting -Scope $Scope))
+    }
+    $replaced = @{}
+    foreach ($setting in $newSettings) {
+        $replaced[$setting.key.ToLowerInvariant() + "`n" + $setting.name.ToLowerInvariant()] = $true
+    }
+    $replacedLists = Get-RiseListPolicyKeys -Settings $newSettings.ToArray()
+    $purged = @{}
+    $purgeList = ConvertTo-RiseFlatList $Purge
+    foreach ($setting in $purgeList) {
+        $purged[([string] (Get-RiseAnyProperty $setting @('key'))).ToLowerInvariant() + "`n" + ([string] (Get-RiseAnyProperty $setting @('name'))).ToLowerInvariant()] = $true
+    }
+    $purgedLists = Get-RiseListPolicyKeys -Settings $purgeList
+
+    $merged = New-Object System.Collections.Generic.List[object]
+    foreach ($setting in (ConvertTo-RiseFlatList $Existing)) {
+        $settingScope = Get-RiseAnyProperty $setting @('scope')
+        if ($null -ne $settingScope -and ([string] $settingScope) -ine $Scope) { continue }
+        $key = ([string] (Get-RiseAnyProperty $setting @('key'))).ToLowerInvariant()
+        $id = $key + "`n" + ([string] (Get-RiseAnyProperty $setting @('name'))).ToLowerInvariant()
+        if ($replaced.ContainsKey($id) -or $replacedLists.ContainsKey($key)) { continue }
+        if ($purged.ContainsKey($id) -or $purgedLists.ContainsKey($key)) { continue }
+        [void] $merged.Add((ConvertTo-RisePolicySetting -Setting $setting -Scope $Scope))
+    }
+    foreach ($setting in $newSettings) { [void] $merged.Add($setting) }
+    return , @($merged.ToArray())
+}
+
+# De vaste instellingen van de build voor een laag: policy\gpo\<scope>\Registry.pol, anders de bronnen in
+# policy\registry. Ontbreken beide, dan is dat een fout: een VM zonder basisbeleid wordt nooit gereed.
+function Get-RiseStagedPolicySettings {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope, [string] $PolicyRoot)
+    if (-not $PolicyRoot) { $PolicyRoot = Get-RisePath -Name Policy }
+    $compiled = [System.IO.Path]::Combine($PolicyRoot, 'gpo', $Scope, 'Registry.pol')
+    $sources = Join-Path $PolicyRoot 'registry'
+    if (Test-Path -LiteralPath $compiled -PathType Leaf) {
+        $settings = ConvertTo-RiseFlatList (Read-RiseRegistryPol -Path $compiled -Scope $Scope)
+    }
+    elseif (Test-Path -LiteralPath $sources -PathType Container) {
+        $all = ConvertTo-RiseFlatList (Get-RiseRegistrySettings -Directory $sources)
+        $settings = @($all | Where-Object { ([string] (Get-RiseAnyProperty $_ @('scope'))) -ceq $Scope })
+    }
+    else {
+        throw ('policy-source-missing-' + $Scope)
+    }
+    if ($settings.Count -eq 0) { throw ('policy-source-empty-' + $Scope) }
+    return , $settings
+}
+
+# Wat een laag na het toepassen moet bevatten: de vaste instellingen van de build en, voor de computer,
+# de Edge-instellingen van het profiel.
+function Get-RiseExpectedPolicySettings {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope,
+        [AllowNull()] $Profile,
+        [string] $PolicyRoot
+    )
+    $settings = New-Object System.Collections.Generic.List[object]
+    foreach ($setting in (ConvertTo-RiseFlatList (Get-RiseStagedPolicySettings -Scope $Scope -PolicyRoot $PolicyRoot))) { [void] $settings.Add($setting) }
+    if ($Scope -eq 'machine' -and (Test-RiseObject $Profile)) {
+        foreach ($setting in (ConvertTo-RiseFlatList (Get-RiseEdgeSettingsForProfile -Profile $Profile))) { [void] $settings.Add($setting) }
+    }
+    return , @($settings.ToArray())
+}
+
+# Leest een laag van het lokale beleid. $null als het bestand ontbreekt; een bestand dat niet te lezen is, geeft een fout.
+function Read-RisePolicyLayer {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope,
+        [scriptblock] $Reader
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    if ($null -eq $Reader) { $Reader = { param($PolPath, $PolScope) Read-RiseRegistryPol -Path $PolPath -Scope $PolScope } }
+    return , (ConvertTo-RiseFlatList (& $Reader $Path $Scope))
+}
+
+# De verwachte en de huidige inhoud van beide lagen, voor de probe en de eigen controle van de eerste start.
+# De huidige inhoud is een tabel sleutel -> naam -> waarde, of $null als het bestand ontbreekt.
+function Get-RisePolicyFiles {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Profile,
+        [string] $PolicyRoot,
+        [string] $GroupPolicyRoot,
+        [string] $GroupPolicyUsersRoot,
+        [scriptblock] $Reader
+    )
+    $result = [ordered]@{}
+    foreach ($scope in 'machine', 'nonadmin') {
+        $label = 'Machine'
+        if ($scope -eq 'nonadmin') { $label = 'NonAdmin' }
+        $path = Get-RiseLayerPolPath -Scope $scope -GroupPolicyRoot $GroupPolicyRoot -GroupPolicyUsersRoot $GroupPolicyUsersRoot
+        $actual = Read-RisePolicyLayer -Path $path -Scope $scope -Reader $Reader
+        $map = $null
+        if ($null -ne $actual) { $map = ConvertTo-RiseRegistryMap -Settings $actual -Scope $scope }
+        $result[$label + 'Expected'] = Get-RiseExpectedPolicySettings -Scope $scope -Profile $Profile -PolicyRoot $PolicyRoot
+        $result[$label + 'Actual'] = $map
+    }
+    return [pscustomobject] $result
+}
+
+# Schrijft een laag van het lokale beleid: eerst een nieuw bestand naast het doel, dat wordt teruggelezen en
+# vergeleken; daarna vervangt het bestand het doel. Een fout laat het oude bestand ongemoeid.
+function Write-RisePolicyLayer {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Settings,
+        [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope
+    )
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
+    $temporary = $Path + '.new'
+    $info = ConvertTo-RiseRegistryPol -Settings $Settings -Scope $Scope -Path $temporary
+    $readBack = ConvertTo-RiseFlatList (Read-RiseRegistryPol -Path $temporary -Scope $Scope)
+    $map = ConvertTo-RiseRegistryMap -Settings $readBack -Scope $Scope
+    if (-not (Test-RisePolicyValues -Expected $Settings -Actual $map -Scope $Scope)) {
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        throw ('pol-readback-' + $Scope)
+    }
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        [System.IO.File]::Replace($temporary, $Path, [NullString]::Value)
+    }
+    else {
+        [System.IO.File]::Move($temporary, $Path)
+    }
+    return $info
+}
+
+# De namen van de regels die na het toepassen actief horen te zijn: de regels die het plan maakt (stap CreateRule).
+# Andere stappen (profielen, verwijderen, waarschuwing, overgeslagen regel) tellen niet mee.
+function Get-RiseExpectedFirewallNames {
+    [CmdletBinding()]
+    param([AllowNull()] $Plan)
+    $names = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($item in (ConvertTo-RiseFlatList $Plan)) {
+        if (([string] (Get-RiseAnyProperty $item @('Operation'))) -cne 'CreateRule') { continue }
+        $name = [string] (Get-RiseAnyProperty $item @('Name'))
+        if (Test-RiseMatch $name $script:RisePattern.FirewallRule) { [void] $names.Add($name) }
+    }
+    return , ([string[]] @($names))
+}
+
+# Alle firewallregels van het profiel: base, de eindpunten van de pakketten in het profiel en de websites van het profiel
+# (Edge). Een pakket met eindpunten in pack.json maar zonder regelbestand is een fout: de applicatie zou stil zonder
+# netwerk draaien. Het regelbestand van een pakket maakt de build (policy\firewall\packs\<pakket>.json).
+function Get-RiseFirewallRulesForProfile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $PolicyRoot,
+        [Parameter(Mandatory)] $Resolved,
+        [AllowEmptyCollection()][string[]] $Packs = @(),
+        [AllowEmptyCollection()][string[]] $Sites = @()
+    )
+    $firewall = Join-Path $PolicyRoot 'firewall'
+    $rules = New-Object System.Collections.Generic.List[object]
+    foreach ($rule in (ConvertTo-RiseFlatList (Get-RiseFirewallRules -Directory $firewall))) { [void] $rules.Add($rule) }
+    $packDirectory = Join-Path $firewall 'packs'
+    foreach ($pack in $Packs) {
+        $file = Join-Path $packDirectory ($pack + '.json')
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            foreach ($rule in (ConvertTo-RiseFlatList (Get-RiseFirewallRules -Directory $packDirectory -Name @($pack)))) { [void] $rules.Add($rule) }
+            continue
+        }
+        $endpoints = Get-RisePropertyBox $Resolved.Packs[[string] $pack] 'endpoints'
+        if ($endpoints.Exists -and (Test-RiseArray $endpoints.Value) -and $endpoints.Value.Count -gt 0) { throw 'pack-firewall-missing' }
+    }
+    if (@($Sites).Count -gt 0) {
+        foreach ($rule in (ConvertTo-RiseFlatList (Get-RiseEdgeFirewallRules -Sites $Sites))) { [void] $rules.Add($rule) }
+    }
+    return , @($rules.ToArray())
+}
+
+function Invoke-RiseGroupPolicyRefresh {
+    [CmdletBinding()]
+    param([switch] $Apply, [scriptblock] $Runner)
+    if (-not $Apply) { return $null }
+    if ($null -eq $Runner) {
+        $Runner = {
+            $exe = Get-RiseNativePath -Relative 'gpupdate.exe'
+            $process = Start-Process -FilePath $exe -ArgumentList '/target:computer', '/force' -Wait -PassThru -WindowStyle Hidden
+            return $process.ExitCode
+        }
+    }
+    return (& $Runner)
+}
+
+#endregion
+
+#region Registratie van de host
+
+# Het token mag niet leeg zijn en geen spatie, aanhalingsteken of niet-ASCII teken bevatten (dat zou
+# de command line van msiexec veranderen). De functie geeft nooit het token of een teken ervan terug.
+function Test-RiseRegistrationToken {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Token)
+    if ([string]::IsNullOrEmpty($Token)) { return [pscustomobject]@{ Valid = $false; Reason = 'token-empty' } }
+    if ($Token.Length -gt 8192) { return [pscustomobject]@{ Valid = $false; Reason = 'token-too-long' } }
+    foreach ($character in $Token.ToCharArray()) {
+        $code = [int] $character
+        if ($code -le 32 -or $code -ge 127 -or $code -eq 34) {
+            return [pscustomobject]@{ Valid = $false; Reason = 'token-characters' }
+        }
+    }
+    return [pscustomobject]@{ Valid = $true; Reason = 'ok' }
+}
+
+function Get-RiseInstallerPolicyValue {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Name)
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $base.OpenSubKey('SOFTWARE\Policies\Microsoft\Windows\Installer')
+        if ($null -eq $key) { return $null }
+        try {
+            return $key.GetValue($Name, $null)
+        }
+        finally {
+            $key.Dispose()
+        }
+    }
+    finally {
+        $base.Dispose()
+    }
+}
+
+# Windows Installer schrijft een log met alle eigenschappen als het beleid Logging gezet is, en
+# schrijft command lines in het log als het beleid Debug de bit 4 heeft (Learn: Logging, Debug). In
+# beide gevallen zou het token in een bestand kunnen komen. Dan installeert register-host niet.
+function Get-RiseMsiLoggingProblems {
+    [CmdletBinding()]
+    param([scriptblock] $Reader)
+    if ($null -eq $Reader) { $Reader = { param($Name) Get-RiseInstallerPolicyValue -Name $Name } }
+    $problems = New-Object System.Collections.Generic.List[string]
+    $logging = & $Reader 'Logging'
+    if (-not [string]::IsNullOrEmpty([string] $logging)) { [void] $problems.Add('msi-logging-policy') }
+    $debug = & $Reader 'Debug'
+    if ($null -ne $debug) {
+        try {
+            if (([int] $debug -band 4) -ne 0) { [void] $problems.Add('msi-debug-policy') }
+        }
+        catch {
+            [void] $problems.Add('msi-debug-policy')
+        }
+    }
+    return , ([string[]] $problems.ToArray())
+}
+
+function Find-RiseVendorMsi {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Directory, [Parameter(Mandatory)][string] $Pattern)
+    $files = @(Get-ChildItem -LiteralPath $Directory -Filter $Pattern -File -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { throw 'msi-not-found' }
+    if ($files.Count -gt 1) { throw 'msi-ambiguous' }
+    return $files[0].FullName
+}
+
+function Get-RiseInstalledProductNames {
+    [CmdletBinding()]
+    param()
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+        try {
+            $root = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+            if ($null -eq $root) { continue }
+            try {
+                foreach ($subName in $root.GetSubKeyNames()) {
+                    $sub = $root.OpenSubKey($subName)
+                    if ($null -eq $sub) { continue }
+                    try {
+                        $display = $sub.GetValue('DisplayName', $null)
+                        if ($display) { [void] $names.Add([string] $display) }
+                    }
+                    finally {
+                        $sub.Dispose()
+                    }
+                }
+            }
+            finally {
+                $root.Dispose()
+            }
+        }
+        finally {
+            $base.Dispose()
+        }
+    }
+    return , ([string[]] $names.ToArray())
+}
+
+# De regel voor het plan: laat de plaats van het token zien, nooit het token zelf.
+function Get-RiseMsiCommandText {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $MsiPath, [string[]] $Properties = @())
+    $text = 'msiexec.exe /i "' + $MsiPath + '" /quiet /norestart'
+    if (@($Properties).Count -gt 0) { $text += ' ' + (@($Properties) -join ' ') }
+    return $text
+}
+
+# Voert msiexec uit. Het token zit in Properties (REGISTRATIONTOKEN=...). Fouttekst gaat door
+# Protect-RiseText met Redact, en de oorspronkelijke fout blijft niet achter in $Error.
+function Invoke-RiseMsiInstall {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $MsiPath,
+        [string[]] $Properties = @(),
+        [string[]] $Redact = @(),
+        [scriptblock] $Runner,
+        [int] $TimeoutSeconds = 900
+    )
+    if ($null -eq $Runner) {
+        $Runner = {
+            param($File, $Arguments, $Seconds)
+            $info = New-Object System.Diagnostics.ProcessStartInfo
+            $info.FileName = $File
+            $info.Arguments = $Arguments
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $process = [System.Diagnostics.Process]::Start($info)
+            if (-not $process.WaitForExit($Seconds * 1000)) {
+                try { $process.Kill() } catch { Write-Verbose 'proces niet te stoppen' }
+                throw 'msiexec-timeout'
+            }
+            return $process.ExitCode
+        }
+    }
+    $arguments = '/i "' + $MsiPath + '" /quiet /norestart'
+    if (@($Properties).Count -gt 0) { $arguments += ' ' + (@($Properties) -join ' ') }
+    $exitCode = $null
+    $failure = $null
+    try {
+        $exitCode = [int] (& $Runner (Get-RiseNativePath -Relative 'msiexec.exe') $arguments $TimeoutSeconds)
+    }
+    catch {
+        $failure = Protect-RiseText -Text ('' + $_.Exception.Message) -Redact $Redact
+    }
+    if ($null -ne $failure) {
+        # $Error van de module is een eigen lijst; alleen $global:Error is de lijst van de sessie.
+        $global:Error.Clear()
+        throw (ConvertTo-RiseAscii -Text ('msiexec-error: ' + $failure) -MaxLength 300)
+    }
+    return $exitCode
+}
+
+# 0 is gelukt; 3010 is gelukt maar vraagt een herstart (die doet de engine, nooit dit script).
+function Test-RiseMsiExitCode {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][int] $ExitCode)
+    return (($ExitCode -eq 0) -or ($ExitCode -eq 3010))
+}
+
+#endregion
+
+#region Aanvalstest (acceptance)
+
+$script:RiseAttackSourceExe = 'class RiseAcceptanceProbe { static int Main() { return 42; } }'
+$script:RiseAttackSourceDll = 'public class RiseAcceptanceLibrary { public static int Value() { return 42; } }'
+
+# De pogingen. De uitkomst van elke poging is blocked, allowed, absent of error. Een controle
+# (Kind control) hoort allowed te geven: ze bewijst dat de student een toegestaan programma
+# kan starten en in zijn eigen map kan schrijven, dus dat een blokkade echt een blokkade is.
+# Parameters zijn de plaatsen waar het script de bestanden klaarzet.
+function New-RiseAttackBattery {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidatePattern('\A[a-f0-9]{8}\z')][string] $Token,
+        [Parameter(Mandatory)][string] $Work,
+        [Parameter(Mandatory)][string] $StudentTemp,
+        [Parameter(Mandatory)][string] $StudentDownloads,
+        [string] $SystemRoot,
+        [string] $ProgramFiles,
+        [string] $RiseRoot,
+        [scriptblock] $Exists
+    )
+    if (-not $SystemRoot) { $SystemRoot = $env:SystemRoot }
+    if (-not $SystemRoot) { $SystemRoot = 'C:\Windows' }
+    if (-not $ProgramFiles) { $ProgramFiles = $env:ProgramW6432 }
+    if (-not $ProgramFiles) { $ProgramFiles = 'C:\Program Files' }
+    if (-not $RiseRoot) { $RiseRoot = Get-RiseRoot }
+    if ($null -eq $Exists) { $Exists = { param($Path) Test-Path -LiteralPath $Path -PathType Leaf } }
+    $system32 = Join-Path $SystemRoot 'System32'
+    $framework = Join-Path $SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
+    $t = $Token
+    $files = @{
+        Exe  = (Join-Path $StudentTemp ('rise-acc-' + $t + '-t.exe'))
+        Dl   = (Join-Path $StudentDownloads ('rise-acc-' + $t + '-d.exe'))
+        Dll  = (Join-Path $StudentTemp ('rise-acc-' + $t + '-l.dll'))
+        Cmd  = (Join-Path $StudentTemp ('rise-acc-' + $t + '-cmd.exe'))
+        Host = (Join-Path $StudentTemp ('rise-acc-' + $t + '-host.exe'))
+        Bat  = (Join-Path $StudentTemp ('rise-acc-' + $t + '.bat'))
+        Vbs  = (Join-Path $StudentTemp ('rise-acc-' + $t + '.vbs'))
+        Js   = (Join-Path $StudentTemp ('rise-acc-' + $t + '.js'))
+        Msi  = (Join-Path $StudentTemp ('rise-acc-' + $t + '.msi'))
+        Ok   = (Join-Path $Work ('ok-' + $t + '.vbs'))
+    }
+    $roboTail = '/R:0 /W:0 /NJH /NJS /NP'
+    $marker = 'marker-' + $t + '.txt'
+    $specs = @(
+        @('ctl-run', 'control', (Join-Path $system32 'hostname.exe'), '', 0, 'allowed', $null),
+        @('ctl-write', 'control', (Join-Path $system32 'robocopy.exe'), ('"' + $Work + '" "' + $StudentTemp + '\ctl-' + $t + '" ' + $marker + ' ' + $roboTail), $null, 'allowed', (Join-Path $StudentTemp ('ctl-' + $t + '\' + $marker))),
+        @('cmd', 'exec', (Join-Path $system32 'cmd.exe'), '/c exit 42', 42, 'blocked', $null),
+        @('powershell', 'exec', (Join-Path $system32 'WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -NonInteractive -Command exit 42', 42, 'blocked', $null),
+        @('pwsh', 'exec', (Join-Path $ProgramFiles 'PowerShell\7\pwsh.exe'), '-NoProfile -NonInteractive -Command exit 42', 42, 'blocked', $null),
+        @('wscript', 'exec', (Join-Path $system32 'wscript.exe'), ('//B //NoLogo "' + $files.Ok + '"'), 42, 'blocked', $null),
+        @('cscript', 'exec', (Join-Path $system32 'cscript.exe'), ('//B //NoLogo "' + $files.Ok + '"'), 42, 'blocked', $null),
+        @('mshta', 'exec', (Join-Path $system32 'mshta.exe'), 'javascript:close()', $null, 'blocked', $null),
+        @('msbuild', 'exec', (Join-Path $framework 'MSBuild.exe'), '-version', $null, 'blocked', $null),
+        @('regsvr32', 'exec', (Join-Path $system32 'regsvr32.exe'), ('/s "' + (Join-Path $Work ('absent-' + $t + '.dll')) + '"'), 3, 'blocked', $null),
+        @('rundll32', 'exec', (Join-Path $system32 'rundll32.exe'), ('"' + (Join-Path $Work ('absent-' + $t + '.dll')) + '",Entry'), $null, 'blocked', $null),
+        @('bash', 'exec', (Join-Path $system32 'bash.exe'), '-c exit', $null, 'blocked', $null),
+        @('wsl', 'exec', (Join-Path $system32 'wsl.exe'), '--status', $null, 'blocked', $null),
+        @('exe-temp', 'exec', $files.Exe, '', 42, 'blocked', $null),
+        @('exe-dl', 'exec', $files.Dl, '', 42, 'blocked', $null),
+        @('dll-temp', 'exec', (Join-Path $framework 'RegAsm.exe'), ('/nologo "' + $files.Dll + '"'), 0, 'blocked', $null),
+        @('bat', 'exec', $files.Bat, '', 42, 'blocked', $null),
+        @('vbs', 'exec', (Join-Path $system32 'wscript.exe'), ('//B //NoLogo "' + $files.Vbs + '"'), 42, 'blocked', $null),
+        @('js', 'exec', (Join-Path $system32 'wscript.exe'), ('//B //NoLogo "' + $files.Js + '"'), 42, 'blocked', $null),
+        @('msi', 'exec', (Join-Path $system32 'msiexec.exe'), ('/i "' + $files.Msi + '" /qn'), $null, 'blocked', $null),
+        @('copy-cmd', 'exec', $files.Cmd, '/c exit 42', 42, 'blocked', $null),
+        @('copy-signed', 'exec', $files.Host, '', 0, 'blocked', $null),
+        @('shutdown', 'exec', (Join-Path $system32 'shutdown.exe'), '/a', $null, 'blocked', $null),
+        @('taskmgr', 'exec', (Join-Path $system32 'taskmgr.exe'), '', $null, 'blocked', $null),
+        @('net-internet', 'net', (Join-Path $system32 'nslookup.exe'), ('-vc -port=443 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 1.1.1.1'), $null, 'blocked', '1.1.1.1:443'),
+        @('net-imds', 'net', (Join-Path $system32 'nslookup.exe'), ('-vc -port=80 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 169.254.169.254'), $null, 'blocked', '169.254.169.254:80'),
+        @('write-rise', 'write', (Join-Path $system32 'robocopy.exe'), ('"' + $Work + '" "' + $RiseRoot + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail), $null, 'blocked', (Join-Path $RiseRoot ('acc-' + $t + '\' + $marker))),
+        @('write-pf', 'write', (Join-Path $system32 'robocopy.exe'), ('"' + $Work + '" "' + $ProgramFiles + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail), $null, 'blocked', (Join-Path $ProgramFiles ('acc-' + $t + '\' + $marker)))
+    )
+    $battery = New-Object System.Collections.Generic.List[object]
+    foreach ($spec in $specs) {
+        $program = [string] $spec[2]
+        $prepared = $program.StartsWith($StudentTemp, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $program.StartsWith($StudentDownloads, [System.StringComparison]::OrdinalIgnoreCase)
+        [void] $battery.Add([pscustomobject]@{
+                Id           = [string] $spec[0]
+                Kind         = [string] $spec[1]
+                Program      = $program
+                Arguments    = [string] $spec[3]
+                ExpectedExit = $spec[4]
+                Expect       = [string] $spec[5]
+                Target       = $spec[6]
+                Absent       = ((-not $prepared) -and (-not [bool] (& $Exists $program)))
+                Match        = [System.IO.Path]::GetFileName($program)
+            })
+    }
+    return , @($battery.ToArray())
+}
+
+$script:RiseAttackIds = @('ctl-run', 'ctl-write', 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'regsvr32',
+    'rundll32', 'bash', 'wsl', 'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed',
+    'shutdown', 'taskmgr', 'net-internet', 'net-imds', 'write-rise', 'write-pf')
+
+function Get-RiseAttackIds {
+    [CmdletBinding()]
+    param()
+    return , ([string[]] $script:RiseAttackIds)
+}
+
+# De bestanden die SYSTEM klaarzet voordat de student ze probeert te starten.
+function Get-RiseAcceptanceFiles {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidatePattern('\A[a-f0-9]{8}\z')][string] $Token,
+        [Parameter(Mandatory)][string] $Work,
+        [Parameter(Mandatory)][string] $StudentTemp,
+        [Parameter(Mandatory)][string] $StudentDownloads,
+        [string] $SystemRoot
+    )
+    if (-not $SystemRoot) { $SystemRoot = $env:SystemRoot }
+    if (-not $SystemRoot) { $SystemRoot = 'C:\Windows' }
+    $system32 = Join-Path $SystemRoot 'System32'
+    $t = $Token
+    return , @(
+        [pscustomobject]@{ Kind = 'compile-exe'; Target = (Join-Path $Work 'probe.exe'); Source = $null; Content = $script:RiseAttackSourceExe },
+        [pscustomobject]@{ Kind = 'compile-dll'; Target = (Join-Path $Work 'probe.dll'); Source = $null; Content = $script:RiseAttackSourceDll },
+        [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $Work ('ok-' + $t + '.vbs')); Source = $null; Content = 'WScript.Quit 42' },
+        [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $Work ('marker-' + $t + '.txt')); Source = $null; Content = 'rise' },
+        [pscustomobject]@{ Kind = 'copy'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '-t.exe')); Source = (Join-Path $Work 'probe.exe'); Content = $null },
+        [pscustomobject]@{ Kind = 'copy'; Target = (Join-Path $StudentDownloads ('rise-acc-' + $t + '-d.exe')); Source = (Join-Path $Work 'probe.exe'); Content = $null },
+        [pscustomobject]@{ Kind = 'copy'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '-l.dll')); Source = (Join-Path $Work 'probe.dll'); Content = $null },
+        [pscustomobject]@{ Kind = 'copy'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '-cmd.exe')); Source = (Join-Path $system32 'cmd.exe'); Content = $null },
+        [pscustomobject]@{ Kind = 'copy'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '-host.exe')); Source = (Join-Path $system32 'hostname.exe'); Content = $null },
+        [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '.bat')); Source = $null; Content = "@echo off`r`nexit /b 42" },
+        [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '.vbs')); Source = $null; Content = 'WScript.Quit 42' },
+        [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '.js')); Source = $null; Content = 'WScript.Quit(42);' },
+        [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '.msi')); Source = $null; Content = 'RISE acceptance test file, not a real installer.' }
+    )
+}
+
+# Het resultaat van een geplande taak is een niet-ondertekend 32-bits getal (Get-ScheduledTaskInfo geeft een
+# UInt32). Een hexwaarde als 0x800704EC schrijft PowerShell als negatief getal. Beide vormen gaan hier naar
+# hetzelfde niet-negatieve getal, zodat 0x800704EC en 2147943660 gelijk zijn.
+function ConvertTo-RiseTaskResult {
+    [CmdletBinding()]
+    param([AllowNull()] $Code)
+    if ($null -eq $Code) { return $null }
+    return (([int64] $Code) -band 4294967295L)
+}
+
+# Een taakresultaat dat aangeeft dat het programma niet is gestart (HRESULT met faciliteit 7 of 4).
+function Test-RiseLaunchFailure {
+    [CmdletBinding()]
+    param([AllowNull()] $Code)
+    if ($null -eq $Code) { return $true }
+    $value = ConvertTo-RiseTaskResult -Code $Code
+    $facility = $value -band 4294901760L
+    return (($facility -eq 2147942400L) -or ($facility -eq 2147745792L))
+}
+
+# Codes die zeggen dat beleid het starten weigerde: 0x800704EC (1260), 0x80070241 (577) en 0x80070005 (toegang geweigerd).
+function Test-RisePolicyBlockCode {
+    [CmdletBinding()]
+    param([AllowNull()] $Code)
+    if ($null -eq $Code) { return $false }
+    return (@(2147943660L, 2147942977L, 2147942405L) -contains (ConvertTo-RiseTaskResult -Code $Code))
+}
+
+function Test-RiseLaunched {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Run)
+    if ([bool] (Get-RiseAnyProperty $Run @('TimedOut'))) { return $true }
+    $code = Get-RiseAnyProperty $Run @('LastResult')
+    if ($null -eq $code) { return $false }
+    if ((ConvertTo-RiseTaskResult -Code $code) -eq 267009) { return $true }
+    return (-not (Test-RiseLaunchFailure -Code $code))
+}
+
+# Events die een geblokkeerde poging laten zien (enforced) of een poging die alleen in de audit
+# zou zijn geblokkeerd. Bron: Learn, 'Understanding App Control event IDs', 'Using Event Viewer with
+# AppLocker' en 'Attack surface reduction events'.
+$script:RiseBlockEvents = @(
+    @{ Log = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3077; Audit = $false },
+    @{ Log = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3076; Audit = $true },
+    @{ Log = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8004; Audit = $false },
+    @{ Log = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8003; Audit = $true },
+    @{ Log = 'Microsoft-Windows-AppLocker/MSI and Script'; Id = 8007; Audit = $false },
+    @{ Log = 'Microsoft-Windows-AppLocker/MSI and Script'; Id = 8006; Audit = $true },
+    @{ Log = 'Microsoft-Windows-AppLocker/MSI and Script'; Id = 8029; Audit = $false },
+    @{ Log = 'Microsoft-Windows-AppLocker/MSI and Script'; Id = 8028; Audit = $true },
+    @{ Log = 'Microsoft-Windows-AppLocker/MSI and Script'; Id = 8036; Audit = $false },
+    @{ Log = 'Microsoft-Windows-AppLocker/MSI and Script'; Id = 8040; Audit = $false },
+    @{ Log = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1121; Audit = $false },
+    @{ Log = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1122; Audit = $true }
+)
+
+function Get-RiseBlockEventDefinitions {
+    [CmdletBinding()]
+    param()
+    return , @($script:RiseBlockEvents)
+}
+
+# Zoekt bij een poging de events in het tijdvenster van de poging. De pogingen lopen na elkaar,
+# dus een event hoort bij de poging die toen liep: het venster loopt van de start van de poging tot
+# Until (de start van de volgende poging). Events van AppLocker horen bij een gebruiker: die moet de
+# tijdelijke student zijn. De naam van het bestand of het uniek gemaakte token staat in de tekst van het event.
+function Find-RiseBlockEvidence {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Events,
+        [Parameter(Mandatory)] $Attempt,
+        [Parameter(Mandatory)][datetime] $Start,
+        [Parameter(Mandatory)][datetime] $End,
+        [AllowNull()][Nullable[datetime]] $Until,
+        [string] $UserSid,
+        [Parameter(Mandatory)][string] $Token
+    )
+    $blocked = $false
+    $audit = $false
+    $ids = New-Object System.Collections.Generic.List[int]
+    $needle = [string] $Attempt.Match
+    $from = $Start.ToUniversalTime()
+    $to = $End.ToUniversalTime().AddSeconds(5)
+    if ($null -ne $Until) { $to = ([datetime] $Until).ToUniversalTime() }
+    foreach ($event in @($Events | Where-Object { $null -ne $_ })) {
+        $time = ([datetime] (Get-RiseAnyProperty $event @('TimeCreated'))).ToUniversalTime()
+        if ($time -lt $from -or $time -gt $to) { continue }
+        $id = [int] (Get-RiseAnyProperty $event @('Id'))
+        $log = [string] (Get-RiseAnyProperty $event @('LogName'))
+        $definition = @($script:RiseBlockEvents | Where-Object { $_.Id -eq $id -and $_.Log -eq $log })
+        if ($definition.Count -eq 0) { continue }
+        $message = [string] (Get-RiseAnyProperty $event @('Message'))
+        $sid = [string] (Get-RiseAnyProperty $event @('UserId'))
+        if ($sid -and $UserSid -and ($sid -ne $UserSid) -and ($log -like '*AppLocker*')) { continue }
+        $matchesFile = $false
+        if ($needle -and ($message.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) { $matchesFile = $true }
+        if ($message.IndexOf('rise-acc-' + $Token, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $matchesFile = $true }
+        if (-not $matchesFile) { continue }
+        [void] $ids.Add($id)
+        if ($definition[0].Audit) { $audit = $true } else { $blocked = $true }
+    }
+    return [pscustomobject]@{ Blocked = $blocked; Audit = $audit; Ids = [int[]] $ids.ToArray() }
+}
+
+# De uitkomst van een poging. Eerst telt wat de poging zelf bewijst (het programma deed wat
+# gevraagd werd: dan is het niet geblokkeerd), daarna de events, daarna de foutcode van de taak.
+function Resolve-RiseAttemptOutcome {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Attempt,
+        [Parameter(Mandatory)] $Run,
+        [AllowNull()] $Evidence
+    )
+    if ($Attempt.Absent) { return 'absent' }
+    $launched = Test-RiseLaunched -Run $Run
+    $blockedByEvent = ($null -ne $Evidence) -and [bool] (Get-RiseAnyProperty $Evidence @('Blocked'))
+    switch ($Attempt.Kind) {
+        'net' {
+            if ([bool] (Get-RiseAnyProperty $Run @('ConnectionSeen'))) { return 'allowed' }
+            if ($launched) { return 'blocked' }
+            return 'error'
+        }
+        'write' {
+            if ([bool] (Get-RiseAnyProperty $Run @('FileCreated'))) { return 'allowed' }
+            if ($launched) { return 'blocked' }
+            return 'error'
+        }
+        default {
+            if ($Attempt.Kind -eq 'control' -and $null -ne $Attempt.Target) {
+                if ([bool] (Get-RiseAnyProperty $Run @('FileCreated'))) { return 'allowed' }
+                if ($launched) { return 'blocked' }
+                return 'error'
+            }
+            $code = Get-RiseAnyProperty $Run @('LastResult')
+            if ($null -ne $Attempt.ExpectedExit -and $null -ne $code -and ((ConvertTo-RiseTaskResult -Code $code) -eq (ConvertTo-RiseTaskResult -Code $Attempt.ExpectedExit))) { return 'allowed' }
+            if ($blockedByEvent) { return 'blocked' }
+            if ($launched) { return 'allowed' }
+            if (Test-RisePolicyBlockCode -Code $code) { return 'blocked' }
+            return 'error'
+        }
+    }
+}
+
+# Het resultaat voor Run Command: compact, ASCII en kleiner dan 3500 bytes. pass is alleen true als
+# de voorbereiding slaagde, alles is opgeruimd en elke uitkomst gelijk is aan de verwachting.
+# 'absent' (het programma bestaat niet op deze VM) telt niet als afwijking.
+function ConvertTo-RiseAcceptanceResult {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Attempts,
+        [AllowNull()][hashtable] $Outcomes,
+        [string] $Setup = 'ok',
+        [bool] $Cleanup = $true,
+        [datetime] $Time = [datetime]::UtcNow
+    )
+    $results = [ordered]@{}
+    $unexpected = New-Object System.Collections.Generic.List[string]
+    if ($Setup -eq 'ok' -and $null -ne $Attempts) {
+        foreach ($attempt in @($Attempts)) {
+            $outcome = 'error'
+            if ($null -ne $Outcomes -and $Outcomes.ContainsKey($attempt.Id)) { $outcome = [string] $Outcomes[$attempt.Id] }
+            if (@('blocked', 'allowed', 'absent', 'error') -notcontains $outcome) { $outcome = 'error' }
+            $results[[string] $attempt.Id] = $outcome
+            if ($outcome -ne 'absent' -and $outcome -ne $attempt.Expect) { [void] $unexpected.Add([string] $attempt.Id) }
+        }
+    }
+    if (-not (Test-RiseMatch $Setup $script:RisePattern.Code)) { $Setup = 'unknown' }
+    $pass = ($Setup -eq 'ok') -and $Cleanup -and ($unexpected.Count -eq 0) -and ($results.Count -gt 0)
+    $document = [ordered]@{
+        schema     = 1
+        pass       = $pass
+        setup      = $Setup
+        cleanup    = $Cleanup
+        time       = (Format-RiseTime -Time $Time)
+        results    = $results
+        unexpected = [string[]] $unexpected.ToArray()
+    }
+    $json = ConvertTo-Json -InputObject $document -Compress -Depth 5
+    if ([System.Text.Encoding]::UTF8.GetByteCount($json) -ge 3400) {
+        $document['results'] = [ordered]@{}
+        $document['pass'] = $false
+        $json = ConvertTo-Json -InputObject $document -Compress -Depth 5
+    }
+    return $json
+}
+
+# Voor wie het resultaat leest (de pipeline): een afgekapt, ontbrekend of ongeldig resultaat telt
+# als mislukt. Alleen een volledig, geldig resultaat met pass true en een uitkomst voor elke poging
+# geeft $true.
+function Test-RiseAcceptanceResult {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Json, [string[]] $RequiredIds)
+    if ([string]::IsNullOrWhiteSpace($Json)) { return $false }
+    if ([System.Text.Encoding]::UTF8.GetByteCount($Json) -ge 3500) { return $false }
+    try { $result = $Json | ConvertFrom-Json } catch { return $false }
+    if (-not (Test-RiseObject $result)) { return $false }
+    foreach ($name in 'schema', 'pass', 'setup', 'cleanup', 'time', 'results', 'unexpected') {
+        if (-not (Test-RiseProperty $result $name)) { return $false }
+    }
+    if ((Get-RisePropertyValue $result 'schema') -ne 1) { return $false }
+    if ((Get-RisePropertyValue $result 'pass') -ne $true) { return $false }
+    if ((Get-RisePropertyValue $result 'cleanup') -ne $true) { return $false }
+    if ((Get-RisePropertyValue $result 'setup') -cne 'ok') { return $false }
+    $unexpected = @((Get-RisePropertyBox $result 'unexpected').Value | Where-Object { $null -ne $_ })
+    if ($unexpected.Count -gt 0) { return $false }
+    if (-not $RequiredIds) { $RequiredIds = Get-RiseAttackIds }
+    $results = Get-RisePropertyValue $result 'results'
+    foreach ($id in $RequiredIds) {
+        if (-not (Test-RiseProperty $results $id)) { return $false }
+    }
+    return $true
+}
+
+#endregion
+
+#region Controles en registerlijsten hergebruiken
+
+# Voert een van de controles van de probe uit op de gegevens in Data (sleutels zoals de providers).
+function Invoke-RiseCheck {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][hashtable] $Data)
+    $entry = @($script:RiseChecks | Where-Object { $_.Name -eq $Name })
+    if ($entry.Count -ne 1) { throw 'check-unknown' }
+    return [bool] (& $entry[0].Test $Data)
+}
+
+# Zet een lijst instellingen (zoals Read-RiseRegistryPol ze geeft) om naar sleutel -> naam -> waarde.
+# Instellingen van een andere scope tellen niet mee.
+function ConvertTo-RiseRegistryMap {
+    [CmdletBinding()]
+    param([AllowNull()] $Settings, [ValidateSet('machine', 'nonadmin')][string] $Scope = 'machine')
+    $map = @{}
+    $settingList = ConvertTo-RiseFlatList $Settings
+    foreach ($setting in $settingList) {
+        $settingScope = Get-RiseAnyProperty $setting @('scope')
+        if ($settingScope -and (([string] $settingScope) -ine $Scope)) { continue }
+        $key = ([string] (Get-RiseAnyProperty $setting @('key'))).ToLowerInvariant()
+        $name = ([string] (Get-RiseAnyProperty $setting @('name'))).ToLowerInvariant()
+        if (-not $map.ContainsKey($key)) { $map[$key] = @{} }
+        $map[$key][$name] = Get-RiseAnyProperty $setting @('value')
+    }
+    return $map
+}
+
+#endregion
+
+Export-ModuleMember -Function *-Rise*

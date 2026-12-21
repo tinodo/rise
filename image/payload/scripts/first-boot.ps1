@@ -1,0 +1,362 @@
+# first-boot.ps1 - de eerste start van een VM uit het examenimage (op de VM: C:\RISE\bin\first-boot.ps1).
+# Volgorde (zie image/README.md):
+#   1. wachten op de Entra-join
+#   2. het profiel uit de userData lezen, tegen het plafond controleren en wegschrijven (state\profile.json)
+#   3. WinRM en Secondary Logon uitzetten
+#   4. apply-profile.ps1 aanroepen
+#   5. controleren wat meteen actief is en of de rest klaarstaat voor de herstart
+#   6. de staat wegschrijven (state\first-boot.json), met pendingReboot en de opstarttijd
+# Het script registreert de host niet en herstart de machine niet: de engine roept register-host.ps1 aan
+# en herstart de VM na het succes van die extensie. Wat pas na de herstart actief wordt (applicatiecontrole,
+# de service Application Identity, het beleid van de computer), staat als pendingReboot in de staat; de probe zegt
+# dan pas ready als de machine daarna is herstart.
+# Zonder -Apply is dit een plan: het script leest de huidige stand en schrijft op wat het zou doen.
+# Het is herhaalbaar: een tweede keer na een geslaagde eerste start doet niets, en na een fout gaat het
+# verder zonder de metadata-service opnieuw te lezen als het profiel al is vastgelegd.
+[CmdletBinding()]
+param(
+    [string] $Root = 'C:\RISE',
+    [string] $LibPath = (Join-Path $PSScriptRoot 'lib'),
+    [switch] $Apply,
+    [int] $JoinTimeoutSeconds = 1200,
+    [int] $JoinPollSeconds = 15,
+    [int] $MaxAttempts = 5,
+    [string] $GroupPolicyRoot,
+    [string] $GroupPolicyUsersRoot,
+    [string] $ShellPath,
+    [string] $CiPolicyActivePath,
+    [hashtable] $Providers
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+Import-Module -Name (Join-Path $LibPath 'RiseVm.psm1') -Force -Global -DisableNameChecking -ErrorAction Stop
+$script:ModulesMissing = $false
+foreach ($moduleName in 'RisePolicy', 'RiseAppControl') {
+    try {
+        Import-Module -Name (Join-Path $LibPath ($moduleName + '.psm1')) -Force -Global -DisableNameChecking -ErrorAction Stop
+    }
+    catch {
+        $script:ModulesMissing = $true
+    }
+}
+Set-RiseRoot -Path $Root
+
+$script:Lines = New-Object System.Collections.Generic.List[string]
+
+function Add-Line {
+    param([string] $Text)
+    [void] $script:Lines.Add((ConvertTo-RiseAscii -Text $Text -MaxLength 400))
+}
+
+function Get-Provider {
+    param([string] $Name, [scriptblock] $Default)
+    if ($null -ne $Providers -and $Providers.ContainsKey($Name) -and $null -ne $Providers[$Name]) { return $Providers[$Name] }
+    return $Default
+}
+
+function Get-ErrorCode {
+    param([string] $Message, [string] $Fallback)
+    if (Test-RiseMatch $Message '\A[a-z0-9-]{1,48}\z') { return $Message }
+    return $Fallback
+}
+
+function Stop-WithFailure {
+    param($State, [string] $Step, [string] $Code)
+    Set-RiseFirstBootStep -State $State -Name $Step -Status failed -Code $Code
+    Complete-RiseFirstBootState -State $State -Result failed -Failure $Code
+    Save-RiseFirstBootState -State $State
+    Write-RiseLog -Message ('eerste start mislukt: stap ' + $Step + ', code ' + $Code) -Level ERROR
+    Add-Line ('FOUT: stap ' + $Step + ': ' + $Code)
+    return 1
+}
+
+# De providers van de probe, aangevuld met wat de tests meegeven (dezelfde namen).
+function Get-ReadinessProviders {
+    $merged = New-RiseDefaultProviders -ShellPath $ShellPath
+    $policyRoot = Get-RisePath -Name Policy
+    $groupPolicyRoot = $GroupPolicyRoot
+    $groupPolicyUsersRoot = $GroupPolicyUsersRoot
+    $merged['PolicyFiles'] = {
+        param($Profile)
+        Get-RisePolicyFiles -Profile $Profile -PolicyRoot $policyRoot -GroupPolicyRoot $groupPolicyRoot -GroupPolicyUsersRoot $groupPolicyUsersRoot
+    }.GetNewClosure()
+    if ($null -ne $Providers) {
+        foreach ($name in @($merged.Keys)) {
+            if ($Providers.ContainsKey($name) -and $null -ne $Providers[$name]) { $merged[$name] = $Providers[$name] }
+        }
+    }
+    return $merged
+}
+
+function Get-Fact {
+    param($ReadinessProviders, [string] $Name, [hashtable] $Errors, [object[]] $Arguments = @())
+    return (Invoke-RiseProvider -Providers $ReadinessProviders -Name $Name -Errors $Errors -Arguments $Arguments)
+}
+
+# Stap 5: wat nu al werkt, wat klaarstaat voor de herstart en wat pas na de herstart actief wordt.
+# Checks zijn de dingen die nu moeten kloppen; elke onwaar is een fout. Pending noemt wat pas na de herstart actief is:
+# de beleidsbestanden van applicatiecontrole, de service Application Identity en het beleid van de computer.
+# Daarvan staat dan alleen vast dat het klaarstaat (cipStaged, appLockerAutoStart, machinePolicyStaged);
+# de probe controleert het na de herstart.
+function Invoke-SelfCheck {
+    param($Profile, $Ceiling, $ServiceResults)
+    $readinessProviders = Get-ReadinessProviders
+    $errors = @{}
+    $checks = [ordered]@{}
+    $d = @{}
+    foreach ($name in 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'Listeners', 'FirewallProfiles', 'FirewallRules',
+        'FirewallExpected', 'AppLockerExpected', 'AppLockerHash', 'AppLockerService', 'AppLockerStartType', 'BootTime') {
+        $d[$name] = Get-Fact -ReadinessProviders $readinessProviders -Name $name -Errors $errors
+    }
+    foreach ($name in 'firewallDefaultBlock', 'winrmClosed', 'appLockerRulesMatch', 'firewallRulesMatch', 'profileApplied') {
+        try { $checks[$name] = [bool] (Invoke-RiseCheck -Name $name -Data $d) } catch { $checks[$name] = $false }
+    }
+    $checks['servicesDisabled'] = (@($ServiceResults | Where-Object { -not $_.Ok }).Count -eq 0)
+    $checks['appLockerAutoStart'] = ((([string] $d['AppLockerStartType'])) -ieq 'Automatic')
+
+    $packNames = Get-RiseProfilePackNames -Profile $Profile
+    $staged = Test-RiseCipStaged -PolicyRoot (Get-RisePath -Name Policy) -Packs $packNames -ActivePath $CiPolicyActivePath
+    $checks['cipStaged'] = [bool] $staged.Ok
+
+    $files = Get-Fact -ReadinessProviders $readinessProviders -Name 'PolicyFiles' -Errors $errors -Arguments @(, $Profile)
+    $machineOk = $false
+    $nonAdminOk = $false
+    try {
+        if (Test-RiseObject $files) {
+            $machineOk = Test-RisePolicyValues -Expected (Get-RisePropertyValue $files 'MachineExpected') -Actual (Get-RisePropertyValue $files 'MachineActual') -Scope 'machine'
+            $nonAdminOk = Test-RisePolicyValues -Expected (Get-RisePropertyValue $files 'NonAdminExpected') -Actual (Get-RisePropertyValue $files 'NonAdminActual') -Scope 'nonadmin'
+        }
+    }
+    catch {
+        $machineOk = $false
+        $nonAdminOk = $false
+    }
+    $checks['machinePolicyStaged'] = [bool] $machineOk
+    $checks['nonAdminPolicyStaged'] = [bool] $nonAdminOk
+
+    $pending = New-Object System.Collections.Generic.List[string]
+    $policies = Get-Fact -ReadinessProviders $readinessProviders -Name 'AppControl' -Errors $errors -Arguments @(, $Profile)
+    $status = Get-RiseAppControlStatus -Policies $policies -Packs $packNames
+    if (-not ($status.Allow.Enforced -and $status.PacksEnforced)) { [void] $pending.Add('appcontrol-allow') }
+    if (-not $status.Deny.Enforced) { [void] $pending.Add('appcontrol-deny') }
+    if ((([string] $d['AppLockerService'])) -ine 'Running') { [void] $pending.Add('applocker-service') }
+    $edgeEffective = $false
+    try {
+        $edgeExpected = Get-Fact -ReadinessProviders $readinessProviders -Name 'EdgeExpected' -Errors $errors -Arguments @(, $Profile)
+        if ($null -ne $edgeExpected) {
+            $keys = @($edgeExpected | ForEach-Object { [string] (Get-RiseAnyProperty $_ @('key')) } | Where-Object { $_ } | Select-Object -Unique)
+            $edgeActual = Get-Fact -ReadinessProviders $readinessProviders -Name 'EdgeActual' -Errors $errors -Arguments @(, $keys)
+            $edgeEffective = Test-RiseEdgePolicy -Expected $edgeExpected -Actual $edgeActual
+        }
+    }
+    catch {
+        $edgeEffective = $false
+    }
+    if (-not $edgeEffective) { [void] $pending.Add('group-policy') }
+    foreach ($name in $errors.Keys) { Write-RiseLog -Message ('eigen controle: provider ' + $name + ': ' + $errors[$name]) -Level WARN }
+    return [pscustomobject]@{ Checks = $checks; Pending = [string[]] $pending.ToArray(); BootTime = $d['BootTime'] }
+}
+
+function Invoke-FirstBoot {
+    $ceilingFile = Get-RisePath -Name CeilingFile
+    $profileFile = Get-RisePath -Name ProfileFile
+    $previous = Read-RiseJsonSafe -Path (Get-RisePath -Name FirstBootFile)
+    $previousResult = [string] (Get-RisePropertyValue $previous 'result')
+    $joinTest = Get-Provider 'JoinTest' { Get-RiseEntraJoined }
+    $sleep = Get-Provider 'Sleep' { param($Seconds) Start-Sleep -Seconds $Seconds }
+    $now = Get-Provider 'Now' { [datetime]::UtcNow }
+    $listeners = Get-Provider 'Listeners' { Get-RiseTcpListenerPorts }
+    $serviceProvider = $null
+    if ($null -ne $Providers -and $Providers.ContainsKey('Service')) { $serviceProvider = $Providers['Service'] }
+    $state = $null
+
+    if (-not $Apply) {
+        $joined = $false
+        try { $joined = [bool] (& $joinTest) } catch { $joined = $false }
+        Add-Line 'Plan voor first-boot.ps1 (er wordt niets gewijzigd; met -Apply voert het script dit uit):'
+        Add-Line ('1. Entra-join: wacht tot dsregcmd /status AzureAdJoined : YES meldt, hoogstens ' + $JoinTimeoutSeconds + ' seconden, elke ' + $JoinPollSeconds + ' seconden. Nu: ' + $(if ($joined) { 'gejoind' } else { 'nog niet gejoind' }) + '.')
+        Add-Line ('2. Profiel: leest de userData uit de metadata-service (169.254.169.254), controleert het tegen ' + $ceilingFile + ' en schrijft ' + $profileFile + ' (alleen SYSTEM en beheerders schrijven). Is het profiel al vastgelegd, dan wordt het niet opnieuw gelezen.')
+        foreach ($name in 'WinRM', 'seclogon') {
+            $info = Get-RiseServiceInfo -Name $name
+            Add-Line ('3. Dienst ' + $name + ': stoppen en op Disabled zetten (nu: ' + $info.Status + '/' + $info.StartType + ').')
+        }
+        Add-Line '3. Controleert dat niets luistert op TCP 5985 en 5986.'
+        Add-Line ('4. Roept ' + (Join-Path $PSScriptRoot 'apply-profile.ps1') + ' -Apply aan (zie het plan van dat script).')
+        Add-Line '5. Eigen controle. Moet nu kloppen: firewall standaard dicht op de drie profielen, actieve regels gelijk aan de verwachte lijst, AppLocker-regels gelijk aan de vastgelegde vingerafdruk, Application Identity op automatisch, profiel toegepast, WinRM en Secondary Logon uit, de .cip-bestanden van applicatiecontrole (twee basisbeleiden en de aanvullingen) gekopieerd, beide lagen van Registry.pol compleet. Mag na de herstart pas actief zijn (pendingReboot): applicatiecontrole, de service Application Identity en het beleid van de computer.'
+        Add-Line ('6. Schrijft ' + (Get-RisePath -Name FirstBootFile) + ' (met pendingReboot en de opstarttijd) en zet de taak ''RISE First Boot'' uit. Het script registreert de host niet en herstart de machine niet; de probe zegt pas ready na een herstart als pendingReboot waar is.')
+        if ($previousResult -eq 'success') { Add-Line 'Let op: de eerste start is al geslaagd; een uitvoering met -Apply doet niets meer.' }
+        return 0
+    }
+
+    Start-RiseLog -Name 'first-boot'
+    try {
+        if ($previousResult -eq 'success') {
+            Write-RiseLog -Message 'eerste start was al geslaagd; niets te doen'
+            Add-Line 'De eerste start was al geslaagd. Niets te doen.'
+            [void] (Disable-RiseFirstBootTask -Apply -Disabler (Get-Provider 'TaskDisabler' $null))
+            return 0
+        }
+        $attempts = 1
+        $startedTime = $null
+        if (Test-RiseObject $previous) {
+            $count = Get-RisePropertyValue $previous 'attempts'
+            if ($count -is [int] -or $count -is [long]) { $attempts = [int] $count + 1 }
+            $started = Get-RisePropertyValue $previous 'startedTime'
+            if (Test-RiseMatch $started '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z') { $startedTime = $started }
+        }
+        $state = New-RiseFirstBootState -Attempts $attempts -StartedTime $startedTime -Time (& $now)
+        Save-RiseFirstBootState -State $state
+        Write-RiseLog -Message ('eerste start, poging ' + $attempts)
+        if ($attempts -gt $MaxAttempts) {
+            return (Stop-WithFailure -State $state -Step 'entra-join' -Code 'attempts-exhausted')
+        }
+        if ($script:ModulesMissing) {
+            return (Stop-WithFailure -State $state -Step 'entra-join' -Code 'modules-missing')
+        }
+
+        # 1. Entra-join
+        $joined = Wait-RiseEntraJoin -TimeoutSeconds $JoinTimeoutSeconds -PollSeconds $JoinPollSeconds -Test $joinTest -Sleep $sleep -Now $now
+        if (-not $joined) { return (Stop-WithFailure -State $state -Step 'entra-join' -Code 'entra-join-timeout') }
+        Set-RiseFirstBootStep -State $state -Name 'entra-join' -Status success -Code 'joined' -Time (& $now)
+        Save-RiseFirstBootState -State $state
+
+        # 2. Profiel
+        $ceiling = Read-RiseJsonSafe -Path $ceilingFile
+        if (-not (Test-RiseObject $ceiling)) { return (Stop-WithFailure -State $state -Step 'profile' -Code 'ceiling-missing') }
+        $profile = $null
+        $reuse = $false
+        $recordedHash = [string] (Get-RisePropertyValue $previous 'profileSha256')
+        if ($recordedHash -and (Test-Path -LiteralPath $profileFile -PathType Leaf) -and ((Get-RiseFileSha256 -Path $profileFile) -ceq $recordedHash)) {
+            $existing = Read-RiseJsonSafe -Path $profileFile
+            if ((Test-RiseProfile -Profile $existing -Ceiling $ceiling).Valid) {
+                $profile = $existing
+                $reuse = $true
+            }
+        }
+        if (-not $reuse) {
+            $fetchArguments = @{}
+            $fetcher = Get-Provider 'Fetcher' $null
+            if ($null -ne $fetcher) { $fetchArguments['Fetcher'] = $fetcher }
+            $fetchArguments['Sleep'] = $sleep
+            try {
+                $profile = Get-RiseProfileFromMetadata @fetchArguments
+            }
+            catch {
+                return (Stop-WithFailure -State $state -Step 'profile' -Code (Get-ErrorCode -Message ('' + $_.Exception.Message) -Fallback 'profile-unreadable'))
+            }
+            if ($null -eq $profile) { return (Stop-WithFailure -State $state -Step 'profile' -Code 'profile-missing') }
+            $validation = Test-RiseProfile -Profile $profile -Ceiling $ceiling
+            if (-not $validation.Valid) {
+                Write-RiseLog -Message ('profiel ongeldig: ' + ($validation.Reasons -join ',')) -Level ERROR
+                return (Stop-WithFailure -State $state -Step 'profile' -Code 'profile-invalid')
+            }
+            Write-RiseJson -Path $profileFile -InputObject $profile
+            Protect-RiseStateFile -Path $profileFile -Protector (Get-Provider 'Protector' $null)
+        }
+        $profileHash = Get-RiseFileSha256 -Path $profileFile
+        $state['profileId'] = [string] (Get-RisePropertyValue $profile 'profileId')
+        $state['profileSha256'] = $profileHash
+        $profileStepCode = 'read'
+        if ($reuse) { $profileStepCode = 'reused' }
+        Set-RiseFirstBootStep -State $state -Name 'profile' -Status success -Code $profileStepCode -Time (& $now)
+        Save-RiseFirstBootState -State $state
+        Write-RiseLog -Message ('profiel ' + $state['profileId'] + ' vastgelegd')
+
+        # 3. Diensten
+        $serviceResults = @()
+        foreach ($name in 'WinRM', 'seclogon') {
+            $arguments = @{ Name = $name; Apply = $true }
+            if ($null -ne $serviceProvider) { $arguments['Provider'] = $serviceProvider }
+            $result = Set-RiseServiceDisabled @arguments
+            $serviceResults += $result
+            Write-RiseLog -Message ('dienst ' + $name + ': ' + $result.Before + ' -> ' + $result.After)
+            if (-not $result.Ok) { return (Stop-WithFailure -State $state -Step 'services' -Code ('service-' + $name.ToLowerInvariant())) }
+        }
+        $portList = & $listeners
+        $ports = @($portList)
+        if (($ports -contains 5985) -or ($ports -contains 5986)) { return (Stop-WithFailure -State $state -Step 'services' -Code 'winrm-listening') }
+        Set-RiseFirstBootStep -State $state -Name 'services' -Status success -Code 'disabled' -Time (& $now)
+        Save-RiseFirstBootState -State $state
+
+        # 4. Profiel toepassen
+        $appliedHash = $null
+        $applied = Read-RiseJsonSafe -Path (Get-RisePath -Name AppliedFile)
+        if ((Test-RiseObject $applied) -and ((Get-RisePropertyValue $applied 'profileSha256') -ceq $profileHash)) {
+            Set-RiseFirstBootStep -State $state -Name 'apply-profile' -Status skipped -Code 'already-applied' -Time (& $now)
+        }
+        else {
+            $apply = Get-Provider 'ApplyProfile' {
+                param($ApplyRoot, $ApplyLibPath)
+                $arguments = @{ Root = $ApplyRoot; LibPath = $ApplyLibPath; Apply = $true }
+                if ($GroupPolicyRoot) { $arguments['GroupPolicyRoot'] = $GroupPolicyRoot }
+                if ($GroupPolicyUsersRoot) { $arguments['GroupPolicyUsersRoot'] = $GroupPolicyUsersRoot }
+                if ($CiPolicyActivePath) { $arguments['ActivePolicyDirectory'] = $CiPolicyActivePath }
+                if ($ShellPath) { $arguments['ShellPath'] = $ShellPath }
+                $output = & (Join-Path $PSScriptRoot 'apply-profile.ps1') @arguments
+                return [int] $LASTEXITCODE
+            }
+            $code = [int] (& $apply $Root $LibPath)
+            # apply-profile.ps1 laadt de modules opnieuw en sluit het logboek af; hier gaat het eigen logboek verder.
+            Set-RiseRoot -Path $Root
+            Start-RiseLog -Name 'first-boot'
+            if ($code -ne 0) { return (Stop-WithFailure -State $state -Step 'apply-profile' -Code 'apply-profile-failed') }
+            Set-RiseFirstBootStep -State $state -Name 'apply-profile' -Status success -Code 'applied' -Time (& $now)
+        }
+        Save-RiseFirstBootState -State $state
+
+        # 5. Eigen controle
+        $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults
+        $checks = $self.Checks
+        $state['checks'] = $checks
+        $failed = @($checks.Keys | Where-Object { -not $checks[$_] })
+        if ($failed.Count -gt 0) {
+            Write-RiseLog -Message ('eigen controle mislukt: ' + ($failed -join ',')) -Level ERROR
+            return (Stop-WithFailure -State $state -Step 'self-check' -Code 'self-check-failed')
+        }
+        # Wat pas na de herstart actief is, staat als pendingReboot in de staat. De opstarttijd is de ijkwaarde voor de probe.
+        $bootTime = $self.BootTime
+        if ($null -eq (ConvertTo-RiseUtcTime $bootTime)) { $bootTime = & $now }
+        Set-RiseFirstBootPending -State $state -Pending $self.Pending -BootTime $bootTime
+        $selfCode = 'ok'
+        if ($state['pendingReboot']) { $selfCode = 'pending-reboot' }
+        Set-RiseFirstBootStep -State $state -Name 'self-check' -Status success -Code $selfCode -Time (& $now)
+
+        # 6. Klaar
+        Complete-RiseFirstBootState -State $state -Result success -Time (& $now)
+        Save-RiseFirstBootState -State $state
+        [void] (Disable-RiseFirstBootTask -Apply -Disabler (Get-Provider 'TaskDisabler' $null))
+        if ($state['pendingReboot']) {
+            Write-RiseLog -Message ('eerste start geslaagd; pas na de herstart actief: ' + (@($state['pending']) -join ','))
+            Add-Line ('Eerste start geslaagd. Pas na een herstart actief: ' + (@($state['pending']) -join ',') + '. De host is niet geregistreerd en de machine is niet herstart.')
+        }
+        else {
+            Write-RiseLog -Message 'eerste start geslaagd'
+            Add-Line 'Eerste start geslaagd. De host is niet geregistreerd en de machine is niet herstart.'
+        }
+        return 0
+    }
+    catch {
+        $unexpected = ConvertTo-RiseAscii -Text ('' + $_.Exception.Message) -MaxLength 200
+        Write-RiseLog -Message ('onverwachte fout: ' + $unexpected) -Level ERROR
+        try {
+            if ($null -ne $state) {
+                Complete-RiseFirstBootState -State $state -Result failed -Failure 'unexpected-error'
+                Save-RiseFirstBootState -State $state
+            }
+        }
+        catch {
+            Write-Verbose 'staat niet bijgewerkt'
+        }
+        Add-Line ('FOUT: onverwachte fout: ' + $unexpected)
+        return 1
+    }
+    finally {
+        Stop-RiseLog
+    }
+}
+
+$exitCode = Invoke-FirstBoot
+foreach ($line in $script:Lines) { Write-Output $line }
+exit $exitCode

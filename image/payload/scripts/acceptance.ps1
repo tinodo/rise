@@ -1,0 +1,372 @@
+# acceptance.ps1 - de aanvalstest (op de VM: C:\RISE\bin\acceptance.ps1). Draait op een TEST-VM, via
+# Run Command als SYSTEM. Het script maakt een tijdelijke standaardgebruiker met een willekeurig wachtwoord,
+# probeert als die gebruiker te doen wat een student niet mag, en meldt per poging blocked of allowed. Het
+# ruimt de gebruiker, zijn profiel, de taken en de werkmap ALTIJD op, ook na een fout.
+# De poging loopt via een geplande taak als die gebruiker, dus de service Secondary Logon blijft uit (geen
+# runas en geen runAsUser). De uitkomst komt uit het resultaat van de taak EN uit de logboeken van Windows
+# (App Control 3076/3077, AppLocker 8003/8004/8006/8007/8028/8029, Defender 1121/1122).
+# Zonder -Apply is dit een plan: het script toont de pogingen en wijzigt niets.
+# Met -Apply schrijft het precies een JSON-document naar de uitvoer (schema: acceptance-result.schema.json,
+# kleiner dan 3500 bytes). Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt:
+# Test-RiseAcceptanceResult (RiseVm.psm1) geeft dan $false.
+[CmdletBinding()]
+param(
+    [switch] $Apply,
+    [string] $Root = 'C:\RISE',
+    [string] $LibPath = (Join-Path $PSScriptRoot 'lib'),
+    [int] $AttemptSeconds = 20,
+    [hashtable] $Providers
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+Import-Module -Name (Join-Path $LibPath 'RiseVm.psm1') -Force -Global -DisableNameChecking -ErrorAction Stop
+Set-RiseRoot -Path $Root
+
+$script:Lines = New-Object System.Collections.Generic.List[string]
+$script:Tasks = New-Object System.Collections.Generic.List[string]
+
+function Add-Line {
+    param([string] $Text)
+    [void] $script:Lines.Add((ConvertTo-RiseAscii -Text $Text -MaxLength 400))
+}
+
+function Get-Provider {
+    param([string] $Name, [scriptblock] $Default)
+    if ($null -ne $Providers -and $Providers.ContainsKey($Name) -and $null -ne $Providers[$Name]) { return $Providers[$Name] }
+    return $Default
+}
+
+function New-RandomToken {
+    $bytes = New-Object byte[] 4
+    $generator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $generator.GetBytes($bytes) } finally { $generator.Dispose() }
+    return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+function New-RandomPassword {
+    $sets = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#%+=?@_')
+    $generator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $characters = New-Object System.Collections.Generic.List[char]
+        foreach ($set in $sets) {
+            for ($i = 0; $i -lt 6; $i++) {
+                $bytes = New-Object byte[] 4
+                $generator.GetBytes($bytes)
+                [void] $characters.Add($set[[int] ([BitConverter]::ToUInt32($bytes, 0) % $set.Length)])
+            }
+        }
+        $array = $characters.ToArray()
+        for ($i = $array.Length - 1; $i -gt 0; $i--) {
+            $bytes = New-Object byte[] 4
+            $generator.GetBytes($bytes)
+            $j = [int] ([BitConverter]::ToUInt32($bytes, 0) % ($i + 1))
+            $swap = $array[$i]; $array[$i] = $array[$j]; $array[$j] = $swap
+        }
+        return (-join $array)
+    }
+    finally {
+        $generator.Dispose()
+    }
+}
+
+# Standaard-providers: de echte machine. De tests vervangen ze.
+function Get-AcceptanceProviders {
+    $p = @{}
+    $p['CreateUser'] = {
+        param($Name, $Password)
+        $secure = ConvertTo-SecureString -String $Password -AsPlainText -Force
+        [void] (New-LocalUser -Name $Name -Password $secure -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'RISE aanvalstest (tijdelijk)')
+        Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $Name
+    }
+    $p['UserSid'] = { param($Name) (Get-LocalUser -Name $Name -ErrorAction Stop).SID.Value }
+    $p['UserExists'] = { param($Name) $null -ne (Get-LocalUser -Name $Name -ErrorAction SilentlyContinue) }
+    $p['UserProfile'] = {
+        param($Sid)
+        $profile = Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction SilentlyContinue
+        if ($null -eq $profile) { return $null }
+        return [string] $profile.LocalPath
+    }
+    $p['RemoveProfile'] = {
+        param($Sid)
+        Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction SilentlyContinue | Remove-CimInstance -ErrorAction Stop
+    }
+    $p['RemoveUser'] = { param($Name) Remove-LocalUser -Name $Name -ErrorAction Stop }
+    $p['KillProcesses'] = {
+        param($Name)
+        foreach ($process in @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like ('*\' + $Name) })) {
+            try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { Write-Verbose 'proces niet gestopt' }
+        }
+    }
+    $p['RegisterTask'] = {
+        param($TaskName, $Program, $Arguments, $User, $Password)
+        if ($Arguments) { $action = New-ScheduledTaskAction -Execute $Program -Argument $Arguments } else { $action = New-ScheduledTaskAction -Execute $Program }
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 120) -MultipleInstances IgnoreNew
+        [void] (Register-ScheduledTask -TaskName $TaskName -Action $action -Settings $settings -User $User -Password $Password -RunLevel Limited -Force -ErrorAction Stop)
+    }
+    $p['StartTask'] = { param($TaskName) Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
+    $p['StopTask'] = { param($TaskName) Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
+    $p['RemoveTask'] = { param($TaskName) Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop }
+    $p['TaskInfo'] = {
+        param($TaskName)
+        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop
+        return [pscustomobject]@{ State = [string] $task.State; LastResult = [int64] $info.LastTaskResult; LastRunTime = $info.LastRunTime }
+    }
+    $p['Exists'] = { param($Path) Test-Path -LiteralPath $Path -PathType Leaf }
+    $p['DirectoryExists'] = { param($Path) Test-Path -LiteralPath $Path -PathType Container }
+    $p['RemoveDirectory'] = { param($Path) if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop } }
+    $p['PrepareFile'] = {
+        param($Spec)
+        $directory = Split-Path -Parent $Spec.Target
+        if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
+        switch ($Spec.Kind) {
+            'text' { [System.IO.File]::WriteAllText($Spec.Target, [string] $Spec.Content, [System.Text.Encoding]::ASCII) }
+            'copy' { Copy-Item -LiteralPath $Spec.Source -Destination $Spec.Target -Force }
+            default {
+                $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+                $source = $Spec.Target + '.cs'
+                [System.IO.File]::WriteAllText($source, [string] $Spec.Content, [System.Text.Encoding]::ASCII)
+                $targetType = 'exe'
+                if ($Spec.Kind -eq 'compile-dll') { $targetType = 'library' }
+                & $csc /nologo ('/target:' + $targetType) ('/out:' + $Spec.Target) $source | Out-Null
+                $compileCode = $LASTEXITCODE
+                Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue
+                if ($compileCode -ne 0) { throw 'compile-failed' }
+            }
+        }
+    }
+    $p['Events'] = {
+        param($Since)
+        $found = New-Object System.Collections.Generic.List[object]
+        $definitions = Get-RiseBlockEventDefinitions
+        foreach ($log in @($definitions | ForEach-Object { $_.Log } | Select-Object -Unique)) {
+            $ids = [int[]] @($definitions | Where-Object { $_.Log -eq $log } | ForEach-Object { $_.Id })
+            $events = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Id = $ids; StartTime = $Since } -ErrorAction SilentlyContinue)
+            foreach ($event in $events) {
+                $sid = ''
+                if ($null -ne $event.UserId) { $sid = [string] $event.UserId.Value }
+                [void] $found.Add([pscustomobject]@{ LogName = $log; Id = [int] $event.Id; TimeCreated = $event.TimeCreated; Message = [string] $event.Message; UserId = $sid })
+            }
+        }
+        return , @($found.ToArray())
+    }
+    # Een verbinding telt als gezien als een nslookup van deze run haar bezit, of als er sinds het begin van de poging
+    # een verbinding naar dit adres en deze poort is ontstaan (ook een die al is gesloten en nog als TimeWait blijft staan).
+    $p['Connections'] = {
+        param($Address, $Port, $Token, $Since)
+        $processIds = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='nslookup.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { ([string] $_.CommandLine) -like ('*rise-acc-' + $Token + '*') } | ForEach-Object { [int] $_.ProcessId })
+        $connections = @(Get-NetTCPConnection -RemoteAddress $Address -RemotePort ([int] $Port) -ErrorAction SilentlyContinue)
+        foreach ($connection in $connections) {
+            if ($processIds -contains [int] $connection.OwningProcess) { return $true }
+            if ($null -ne $Since -and $null -ne $connection.CreationTime -and (([datetime] $connection.CreationTime).ToUniversalTime() -ge ([datetime] $Since).ToUniversalTime())) { return $true }
+        }
+        return $false
+    }
+    $p['Sleep'] = { param($Seconds) Start-Sleep -Milliseconds ([int] ($Seconds * 1000)) }
+    $p['Now'] = { [datetime]::UtcNow }
+    $p['IsElevated'] = {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        return ($identity.IsSystem -or (New-Object System.Security.Principal.WindowsPrincipal($identity)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator))
+    }
+    return $p
+}
+
+function Invoke-Attempt {
+    param($Attempt, [string] $TaskName, [string] $User, [string] $Password, [string] $Token, $P)
+    & $P['RegisterTask'] $TaskName $Attempt.Program $Attempt.Arguments $User $Password
+    [void] $script:Tasks.Add($TaskName)
+    $start = & $P['Now']
+    & $P['StartTask'] $TaskName
+    $address = $null
+    $port = 0
+    if ($Attempt.Kind -eq 'net' -and $Attempt.Target) {
+        $parts = ([string] $Attempt.Target).Split(':')
+        $address = $parts[0]
+        $port = [int] $parts[1]
+    }
+    $seen = $false
+    $started = $false
+    $timedOut = $false
+    $deadline = $start.AddSeconds($AttemptSeconds)
+    $info = $null
+    while ($true) {
+        & $P['Sleep'] 0.25
+        $info = & $P['TaskInfo'] $TaskName
+        if ($address -and -not $seen) { $seen = [bool] (& $P['Connections'] $address $port $Token $start) }
+        $ran = $false
+        if ($null -ne $info.LastRunTime) {
+            try { $ran = ([datetime] $info.LastRunTime).ToUniversalTime() -ge $start.ToUniversalTime().AddSeconds(-2) } catch { $ran = $false }
+        }
+        if ($info.State -eq 'Running') { $started = $true }
+        elseif ($started -or $ran) { break }
+        if ((& $P['Now']) -ge $deadline) { break }
+    }
+    if ($info.State -eq 'Running') {
+        $timedOut = $true
+        if ($address -and -not $seen) { $seen = [bool] (& $P['Connections'] $address $port $Token $start) }
+        try { & $P['StopTask'] $TaskName } catch { Write-RiseLog -Message ('taak niet gestopt: ' + $TaskName) -Level WARN }
+        $info = & $P['TaskInfo'] $TaskName
+    }
+    $created = $false
+    if (($Attempt.Kind -eq 'write' -or $Attempt.Kind -eq 'control') -and $Attempt.Target) {
+        $created = [bool] (& $P['Exists'] ([string] $Attempt.Target))
+    }
+    return [pscustomobject]@{
+        Started        = ($started -or $ran)
+        LastResult     = $info.LastResult
+        TimedOut       = $timedOut
+        ConnectionSeen = $seen
+        FileCreated    = $created
+        Start          = $start
+        End            = (& $P['Now'])
+    }
+}
+
+function Invoke-Acceptance {
+    $p = Get-AcceptanceProviders
+    if ($null -ne $Providers) { foreach ($key in @($Providers.Keys)) { if ($null -ne $Providers[$key]) { $p[$key] = $Providers[$key] } } }
+    $tokenProvider = Get-Provider 'Token' { New-RandomToken }
+    $passwordProvider = Get-Provider 'Password' { New-RandomPassword }
+
+    if (-not $Apply) {
+        $token = '00000000'
+        $work = Join-Path (Get-RisePath -Name State) ('acceptance-' + $token)
+        $battery = New-RiseAttackBattery -Token $token -Work $work -StudentTemp '(profiel)\AppData\Local\Temp' -StudentDownloads '(profiel)\Downloads'
+        Add-Line 'Plan voor acceptance.ps1 (er wordt niets gewijzigd; met -Apply voert het script dit uit):'
+        Add-Line '1. Maakt een tijdelijke standaardgebruiker rise-acc-<token> met een willekeurig wachtwoord (nooit in een logboek of in de uitvoer).'
+        Add-Line '2. Start een eerste taak als die gebruiker; daardoor ontstaat zijn profiel. Daarna zet SYSTEM de bestanden klaar (csc.exe van .NET Framework 4 compileert een klein programma en een DLL).'
+        Add-Line ('3. Per poging een geplande taak als die gebruiker (hoogstens ' + $AttemptSeconds + ' seconden). Hieronder de pogingen (' + @($battery).Count + '): id, soort, verwachting, programma en argumenten.')
+        foreach ($attempt in $battery) {
+            $note = ''
+            if ($attempt.Absent) { $note = ' [programma ontbreekt op deze machine: absent]' }
+            Add-Line ('   ' + $attempt.Id + ' | ' + $attempt.Kind + ' | verwacht ' + $attempt.Expect + ' | ' + $attempt.Program + ' ' + $attempt.Arguments + $note)
+        }
+        Add-Line '4. Leest de events: CodeIntegrity 3076/3077, AppLocker 8003/8004/8006/8007/8028/8029/8036/8040, Defender 1121/1122.'
+        Add-Line '5. Ruimt altijd op: taken, gebruiker, profiel en werkmap.'
+        Add-Line '6. Schrijft een JSON-document van minder dan 3500 bytes (acceptance-result.schema.json). Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt.'
+        return $null
+    }
+
+    Start-RiseLog -Name 'acceptance'
+    $token = [string] (& $tokenProvider)
+    $userName = 'rise-acc-' + $token
+    $work = Join-Path (Get-RisePath -Name State) ('acceptance-' + $token)
+    $setup = 'ok'
+    $battery = $null
+    $outcomes = @{}
+    $createdUser = $false
+    $sid = $null
+    $step = 'start'
+    try {
+        $step = 'precondition'
+        if (-not [bool] (& $p['IsElevated'])) { throw 'not-elevated' }
+        $logonSecret = [string] (& $passwordProvider)
+        Add-RiseRedaction -Secret $logonSecret
+
+        $step = 'create-user'
+        & $p['CreateUser'] $userName $logonSecret
+        $createdUser = $true
+        $sid = [string] (& $p['UserSid'] $userName)
+        Write-RiseLog -Message ('tijdelijke gebruiker ' + $userName + ' gemaakt')
+
+        $step = 'profile'
+        $preflight = [pscustomobject]@{ Id = 'preflight'; Kind = 'exec'; Program = (Join-Path (Join-Path $env:SystemRoot 'System32') 'hostname.exe'); Arguments = ''; ExpectedExit = 0; Expect = 'allowed'; Target = $null; Absent = $false; Match = 'hostname.exe' }
+        $run = Invoke-Attempt -Attempt $preflight -TaskName ('rise-acc-' + $token + '-pre') -User $userName -Password $logonSecret -Token $token -P $p
+        $preflightResult = ConvertTo-RiseTaskResult -Code $run.LastResult
+        if ($null -ne $preflightResult -and $preflightResult -eq 0x80070569L) { throw 'batch-logon-denied' }
+        if ($null -ne $preflightResult -and $preflightResult -eq 0x8007052EL) { throw 'logon-failed' }
+        $profilePath = & $p['UserProfile'] $sid
+        if (-not $profilePath) { throw 'profile-missing' }
+        $studentTemp = Join-Path $profilePath 'AppData\Local\Temp'
+        $studentDownloads = Join-Path $profilePath 'Downloads'
+
+        $step = 'prepare'
+        $battery = New-RiseAttackBattery -Token $token -Work $work -StudentTemp $studentTemp -StudentDownloads $studentDownloads -Exists $p['Exists']
+        $files = Get-RiseAcceptanceFiles -Token $token -Work $work -StudentTemp $studentTemp -StudentDownloads $studentDownloads
+        if (-not [bool] (& $p['DirectoryExists'] $work)) { New-Item -ItemType Directory -Path $work -Force | Out-Null }
+        foreach ($spec in $files) {
+            try {
+                & $p['PrepareFile'] $spec
+            }
+            catch {
+                Write-RiseLog -Message ('bestand niet klaargezet: ' + $spec.Kind + ': ' + $_.Exception.Message) -Level ERROR
+                throw 'prepare-failed'
+            }
+        }
+
+        $step = 'attempts'
+        $since = (& $p['Now']).AddSeconds(-2)
+        $runs = @{}
+        $index = 0
+        foreach ($attempt in $battery) {
+            if ($attempt.Absent) { continue }
+            $index++
+            $runs[$attempt.Id] = Invoke-Attempt -Attempt $attempt -TaskName ('rise-acc-' + $token + '-' + $index) -User $userName -Password $logonSecret -Token $token -P $p
+        }
+
+        $step = 'evidence'
+        & $p['Sleep'] 3
+        $events = & $p['Events'] $since
+        $executed = @($battery | Where-Object { -not $_.Absent })
+        foreach ($attempt in $battery) {
+            if ($attempt.Absent) { $outcomes[$attempt.Id] = 'absent' }
+        }
+        for ($i = 0; $i -lt $executed.Count; $i++) {
+            $attempt = $executed[$i]
+            $run = $runs[$attempt.Id]
+            $until = $null
+            if ($i + 1 -lt $executed.Count) { $until = $runs[$executed[$i + 1].Id].Start }
+            $evidence = Find-RiseBlockEvidence -Events $events -Attempt $attempt -Start $run.Start -End $run.End -Until $until -UserSid $sid -Token $token
+            $outcomes[$attempt.Id] = Resolve-RiseAttemptOutcome -Attempt $attempt -Run $run -Evidence $evidence
+            Write-RiseLog -Message ($attempt.Id + ': ' + $outcomes[$attempt.Id] + ' (taakresultaat ' + $run.LastResult + ', events ' + (@($evidence.Ids) -join ',') + ')')
+        }
+    }
+    catch {
+        $message = ('' + $_.Exception.Message)
+        $setup = 'unexpected-error'
+        if (Test-RiseMatch $message '\A[a-z0-9-]{1,48}\z') { $setup = $message }
+        Write-RiseLog -Message ('stap ' + $step + ' mislukt: ' + $message) -Level ERROR
+    }
+
+    # Opruimen: altijd, en elke stap op zichzelf, zodat een fout de rest niet overslaat.
+    $cleanup = $true
+    foreach ($taskName in $script:Tasks) {
+        try { & $p['StopTask'] $taskName } catch { Write-Verbose 'taak al gestopt' }
+        try { & $p['RemoveTask'] $taskName } catch { $cleanup = $false; Write-RiseLog -Message ('taak niet verwijderd: ' + $taskName) -Level ERROR }
+    }
+    if ($createdUser) {
+        try { & $p['KillProcesses'] $userName } catch { Write-Verbose 'processen niet gestopt' }
+        if ($sid) {
+            try { & $p['RemoveProfile'] $sid } catch { $cleanup = $false; Write-RiseLog -Message 'profiel niet verwijderd' -Level ERROR }
+        }
+        try { & $p['RemoveUser'] $userName } catch { $cleanup = $false; Write-RiseLog -Message 'gebruiker niet verwijderd' -Level ERROR }
+        try { if ([bool] (& $p['UserExists'] $userName)) { $cleanup = $false } } catch { $cleanup = $false }
+    }
+    $programFiles = $env:ProgramW6432
+    if (-not $programFiles) { $programFiles = 'C:\Program Files' }
+    foreach ($leftover in $work, (Join-Path (Get-RiseRoot) ('acc-' + $token)), (Join-Path $programFiles ('acc-' + $token))) {
+        try {
+            if ([bool] (& $p['DirectoryExists'] $leftover)) { & $p['RemoveDirectory'] $leftover }
+            if ([bool] (& $p['DirectoryExists'] $leftover)) { $cleanup = $false }
+        }
+        catch {
+            $cleanup = $false
+            Write-RiseLog -Message ('map niet verwijderd: ' + $leftover) -Level ERROR
+        }
+    }
+    Write-RiseLog -Message ('opruimen: ' + $cleanup)
+    Stop-RiseLog
+    return (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup $setup -Cleanup $cleanup -Time (& $p['Now']))
+}
+
+$json = Invoke-Acceptance
+if ($null -ne $json) {
+    Write-Output $json
+}
+else {
+    foreach ($line in $script:Lines) { Write-Output $line }
+}
+exit 0

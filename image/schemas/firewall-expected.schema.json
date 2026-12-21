@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Verwachte firewallregels (C:\\RISE\\state\\firewall-expected.json)",
+  "description": "apply-profile.ps1 noteert hier de namen van de regels die na het toepassen actief horen te zijn. De probe vergelijkt de actieve regels met deze lijst.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "time", "rules"],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "time": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^rise-[a-z0-9-]{1,100}$" }
+    }
+  }
+}

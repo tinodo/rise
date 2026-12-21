@@ -1,0 +1,37 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Plafond van het image (policy/ceiling.json)",
+  "description": "De packs, applicaties en websites die dit image toestaat. Een profiel kiest hieruit en kan alleen versmallen. De build schrijft het bestand; op de VM is het alleen te wijzigen door SYSTEM en beheerders.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "packs", "sites"],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "packs": {
+      "description": "Per pakket de id's van zijn startbestanden (pack.json: startFiles[].id).",
+      "type": "array",
+      "maxItems": 40,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "apps"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$" },
+          "apps": {
+            "type": "array",
+            "maxItems": 20,
+            "uniqueItems": true,
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,38}[a-z0-9]$" }
+          }
+        }
+      }
+    },
+    "sites": {
+      "description": "Hostnamen (zonder schema en zonder jokerteken) die een profiel mag kiezen.",
+      "type": "array",
+      "maxItems": 50,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$" }
+    }
+  }
+}

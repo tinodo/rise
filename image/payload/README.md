@@ -1,0 +1,293 @@
+# De VM-kant van RISE: eerste start, profiel, probe, registratie, aanvalstest en shell
+
+Dit is wat op de VM draait. De scripts zijn Windows PowerShell 5.1 (alleen ASCII). De shell is een klein C#-programma voor de compiler die in Windows zit. Het contract met de rest van het image staat in `image/README.md`. Dit bestand beschrijft wat dit onderdeel doet, welke bestanden het leest en schrijft en wat nog niet is gemeten.
+
+Alles wat iets op de machine verandert, heeft een plan-modus. Zonder `-Apply` leest een script alleen en schrijft het op wat het zou doen.
+
+## Waar het staat
+
+| In de repository | Op de VM |
+|---|---|
+| `image/payload/probe.ps1` | `C:\RISE\probe.ps1` |
+| `image/payload/scripts/first-boot.ps1`, `apply-profile.ps1`, `register-host.ps1`, `acceptance.ps1`, `Install-FirstBootTask.ps1` | `C:\RISE\bin\` |
+| `image/payload/scripts/lib/RiseVm.psm1` | `C:\RISE\bin\lib\RiseVm.psm1` |
+| `image/payload/shell/RiseShell.cs` en `build-shell.ps1` | de bron van de shell; de build compileert hem naar `C:\Program Files\RISE\Shell\RiseShell.exe` |
+
+Elk script laadt zijn modules uit `-LibPath` (standaard de map `lib` naast het script). `probe.ps1` zoekt `bin\lib`, `scripts\lib` en `lib` naast zichzelf. De tests wijzen met `-LibPath` naar een tijdelijke map met kopieën van de echte modules, met een bewaking achteraan (zie 'Tests').
+
+De scripts gebruiken `System.IO` en `System.Xml` en nooit `Scripting.FileSystemObject`, `Scripting.Dictionary` of een ander COM-object: het COM-verbod van het basisbeleid weigert die op het hele apparaat (verzoek van de eigenaar van applicatiecontrole). Een test controleert dat.
+
+## Volgorde bij de eerste start
+
+`first-boot.ps1` draait als SYSTEM via de taak `RISE First Boot`. `Install-FirstBootTask.ps1 -Apply` (de build) registreert die taak: bij het opstarten, na 30 seconden, met de hoogste rechten, hoogstens drie nieuwe pogingen met een minuut ertussen en een tijdslimiet van een uur. De taak zet zichzelf uit na een geslaagde eerste start.
+
+| Stap | Wat gebeurt er | Fout (`failure` in `first-boot.json`) |
+|---|---|---|
+| 1. Entra-join | Wacht tot `dsregcmd /status` `AzureAdJoined : YES` meldt. Standaard hoogstens 1200 seconden, elke 15 seconden kijken (`-JoinTimeoutSeconds`, `-JoinPollSeconds`). | `entra-join-timeout` |
+| 2. Profiel | Leest de userData uit de metadata-service, voordat de firewall dichtgaat. Controleert het profiel tegen `policy\ceiling.json` en schrijft `state\profile.json`. | `ceiling-missing`, `profile-missing`, `profile-invalid`, `profile-not-base64`, `profile-not-utf8`, `profile-not-json`, `profile-too-large`, `metadata-status-<nummer>`, `profile-unreadable` |
+| 3. Diensten | Zet WinRM en Secondary Logon (`seclogon`) op gestopt en uitgeschakeld. Controleert dat niets luistert op TCP 5985 en 5986. | `service-winrm`, `service-seclogon`, `winrm-listening` |
+| 4. Profiel toepassen | Roept `apply-profile.ps1 -Apply` aan. Is dit profiel al toegepast (zelfde hash in `state\applied-profile.json`), dan slaat het de stap over. | `apply-profile-failed` |
+| 5. Eigen controle | Tien controles die nu moeten kloppen, en een lijst van wat pas na de herstart actief is (zie hieronder). | `self-check-failed` |
+| 6. Klaar | Schrijft `state\first-boot.json` met `result` `success`, `pendingReboot`, `pending` en `bootTime`, en zet de taak uit. | |
+
+Andere fouten: `attempts-exhausted` (meer dan `-MaxAttempts`, standaard 5, pogingen), `modules-missing` (`RisePolicy.psm1` of `RiseAppControl.psm1` ontbreekt) en `unexpected-error`.
+
+De eigen controle (stap 5) kijkt naar wat nu al werkt en wat klaarstaat voor de herstart. Elke onware controle is een fout.
+
+| Controle | Betekenis |
+|---|---|
+| `firewallDefaultBlock` | de drie firewallprofielen staan aan en blokkeren uitgaand verkeer standaard |
+| `winrmClosed` | niets luistert op 5985 of 5986 |
+| `servicesDisabled` | WinRM en Secondary Logon zijn gestopt en uitgeschakeld |
+| `appLockerAutoStart` | de service Application Identity staat op automatisch (`Set-RiseAppLockerPolicy` zet dat); hij start dan bij de herstart |
+| `appLockerRulesMatch` | de vingerafdruk van het effectieve AppLocker-beleid is gelijk aan `state\applocker.sha256` |
+| `firewallRulesMatch` | de actieve regels zijn gelijk aan `state\firewall-expected.json` |
+| `profileApplied` | `state\applied-profile.json` hoort bij het huidige `state\profile.json` |
+| `cipStaged` | de twee basisbeleiden en de aanvulling van elk pakket in het profiel staan als `.cip` (bytegelijk aan de bron in `policy\appcontrol`) in `%SystemRoot%\System32\CodeIntegrity\CiPolicies\Active` |
+| `machinePolicyStaged` | `Registry.pol` van de computer bevat de vaste instellingen van de build en de Edge-instellingen van dit profiel |
+| `nonAdminPolicyStaged` | `Registry.pol` van de laag voor niet-beheerders bevat de vaste instellingen van de build |
+
+### Wat pas na de herstart actief is: `pendingReboot`
+
+Learn beschrijft voor applicatiecontrole: het `.cip`-bestand kopiëren naar `CiPolicies\Active` en herstarten. Of een beleid zonder herstart actief wordt, staat niet in Learn. Op de runner van GitHub waren de toegestane lijst (met optie 16) en de aanvulling na `CiTool --update-policy` meteen actief en de verbodsbasis (zonder optie 16) niet (gemeten, zie `image/policy/appcontrol/README.md`); dat de herstart daarvoor nodig is, is afgeleid uit die ene meting. De scripts van dit onderdeel kopiëren alleen en laden niets met CiTool. Ze rekenen dus op een herstart. Ook de service Application Identity wordt niet gestart (zie 'Open punten') en het beleid van de computer kan nog niet verwerkt zijn.
+
+De eigen controle maakt daar een expliciete toestand van. Is een van de vier onderstaande punten nog niet actief, dan staat de korte code in `pending` en is `pendingReboot` true. De controle slaagt dan wel, want er staat vast dat het klaarstaat:
+
+| Code in `pending` | Betekenis |
+|---|---|
+| `appcontrol-allow` | het basisbeleid met de toegestane lijst of de aanvulling van een pakket is nog niet geladen, niet toegestaan of in auditmodus |
+| `appcontrol-deny` | idem voor het basisbeleid met de verbodslijst |
+| `applocker-service` | de service Application Identity draait nog niet |
+| `group-policy` | de Edge-instellingen van het profiel staan nog niet in het register (HKLM): `gpupdate` heeft ze nog niet verwerkt |
+
+Kan de eigen controle een bron niet lezen (CiTool ontbreekt, de opstarttijd is niet te lezen), dan telt dat als in afwachting; de probe controleert het na de herstart. `bootTime` is de opstarttijd van de machine (`Win32_OperatingSystem.LastBootUpTime`, in UTC) op het moment van de eigen controle. Kan die niet worden gelezen, dan is het het moment van de controle zelf, zodat een herstart daarna altijd later is.
+
+De probe zegt pas `ready` als `rebootDone` klopt: is `pendingReboot` true, dan moet de huidige opstarttijd meer dan vijf seconden later zijn dan `bootTime`. Is `pendingReboot` false, dan is er geen herstart nodig. Een geslaagde staat zonder `pendingReboot` telt niet. Niemand zet `pendingReboot` later terug: de opstarttijd is de enige maat. Na de herstart controleert de probe zelf of alles echt actief is (`appControlAllowEnforced`, `appControlDenyEnforced`, `appLockerRunning`, `edgePolicyPresent`).
+
+Wat nog niet effectief is, zit klaar voor de herstart. Het script zelf doet twee dingen niet:
+
+- Het registreert de host niet. Dat doet `register-host.ps1`, aangeroepen door de extensie van de engine.
+- Het herstart de machine niet. Microsoft raadt een herstart binnen een Custom Script Extension af. De engine herstart de VM nadat de registratie is geslaagd.
+
+De stap is herhaalbaar. Na een herstart gaat het script verder. Het profiel dat al is vastgelegd (zelfde hash als in `first-boot.json`) leest het niet opnieuw uit de metadata-service. Een tweede keer na een geslaagde eerste start doet niets. Een ontbrekend of ongeldig profiel is een mislukte eerste start: de VM meldt zich nooit gereed.
+
+## De bestanden die het schrijft
+
+| Bestand | Schrijver | Inhoud |
+|---|---|---|
+| `state\profile.json` | `first-boot.ps1` | het profiel uit de userData (SYSTEM en beheerders schrijven, gebruikers lezen; de shell leest het) |
+| `state\first-boot.json` | `first-boot.ps1` | stappen, uitkomst, eigen controle, `pendingReboot`, `pending` en `bootTime`; schema `first-boot-state.schema.json`; nooit een token |
+| `state\applied-profile.json` | `apply-profile.ps1` | welk profiel (hash) is toegepast, als laatste geschreven; schema `applied-profile.schema.json` |
+| `state\firewall-expected.json` | `apply-profile.ps1` | de namen van de regels die actief horen te zijn (alleen de regels die het plan maakt); schema `firewall-expected.schema.json` |
+| `state\applocker.sha256` | `apply-profile.ps1` | de vingerafdruk van het AppLocker-beleid dat is gezet (`Fingerprint` van `Set-RiseAppLockerPolicy`; een SHA-256 over de regels, zonder namen en ID's) |
+| `%SystemRoot%\System32\GroupPolicy\Machine\Registry.pol` en `%SystemRoot%\System32\GroupPolicyUsers\S-1-5-32-545\User\Registry.pol` | `apply-profile.ps1` | de twee lagen van het lokale groepsbeleid, zie 'Profiel toepassen' |
+| `%SystemRoot%\System32\CodeIntegrity\CiPolicies\Active\{id}.cip` | `Enable-RiseAppControlBase` en `Enable-RiseAppControlPack` (aangeroepen door `apply-profile.ps1`) | de basisbeleiden en de aanvullingen |
+| `logs\first-boot.log`, `apply-profile.log`, `register-host.log`, `acceptance.log` | de scripts | ASCII; nooit het registratietoken of het wachtwoord van de aanvalstest |
+
+De build zet de rechten op `C:\RISE`, `state` en `logs`: alleen SYSTEM en beheerders schrijven en `logs` is alleen voor beheerders. Dit onderdeel stelt alleen de rechten van `state\profile.json` in.
+
+Bestanden die de build moet schrijven staan onder 'Wat de build klaarzet'.
+
+## Profiel toepassen (`apply-profile.ps1`)
+
+Volgorde. Het script verandert pas iets nadat de invoer is gecontroleerd en het firewallplan er is:
+
+1. Leest `state\profile.json` en `policy\ceiling.json` en controleert opnieuw dat het profiel alleen versmalt. Een `startPage` moet een https-adres zijn met de standaardpoort en een host uit `sites` (`Test-RiseProfile`; `Get-RiseEdgeRegistrySettings -StartPage` controleert het nog een keer). Zonder `startPage` wordt er geen startpagina gezet.
+2. Controleert dat de startbestanden van de applicaties van het profiel en de kindprocessen van hun pakket bestaan, en dat de hash van de shell gelijk is aan `policy\manifest.json`.
+3. **Firewallplan, eerst.** `Get-RiseFirewallRules` leest `policy\firewall` (base) en `policy\firewall\packs\<pakket>.json` van de pakketten in het profiel, `Get-RiseEdgeFirewallRules` maakt de regels voor de websites van het profiel (`rise-edge-sites-<n>`, TCP 443, gebonden aan `msedge.exe`). `Get-RiseFirewallPlan` maakt het plan en zet de namen om met `Resolve-RiseHostAddress` (`[System.Net.Dns]`). Dat gebeurt nu, omdat de firewall nog open is: na het dichtgaan werkt DNS niet meer. Een host zonder adres is een fout, nog voordat er iets verandert. De bewuste keuze: `-SkipUnresolved` staat standaard **uit**. Wie hem aanzet (alleen met de hand op `apply-profile.ps1`; de taak van de eerste start doet het niet), krijgt een waarschuwing en een overgeslagen regel; de VM blijft dan dicht voor die host. Een pakket met `endpoints` in `pack.json` maar zonder `policy\firewall\packs\<pakket>.json` is een fout (anders zou de applicatie stil zonder netwerk draaien). In de plan-modus faalt een plan dat niet te maken is niet: het script waarschuwt en toont de rest.
+4. **Applicatiecontrole.** `Enable-RiseAppControlBase` kopieert `policy\appcontrol\base-allow.cip` en `base-deny.cip`, en `Enable-RiseAppControlPack` per pakket `policy\appcontrol\packs\<pakket>.cip`, naar `CiPolicies\Active`. De beleidsbestanden worden actief na een herstart; zie 'Wat pas na de herstart actief is'.
+5. **AppLocker.** `Get-RiseAppLockerXml` bouwt de regels uit `-Apps`: het startbestand van elke applicatie van het profiel (het pad volgt uit `pack.json`: `installDir` plus het relatieve `path`) en de kindprocessen (`children` in `pack.json`, alleen `.exe` en `.com`) van de pakketten waaruit het profiel een applicatie kiest, elk als regel op volledig pad. Een pad onder `Program Files` kan een student niet wijzigen. `pack.json` kent de AppLocker-uitgever niet, daarom is er geen regel op uitgever of hash voor pakketten. De RISE-shell krijgt een regel op hash: `-ShellPath` zonder `-ShellHash`, zodat AppLocker zelf de hash berekent (`Get-AppLockerFileInformation`; dat is de Authenticode-hash en niet de SHA-256 van `policy\manifest.json`). `Set-RiseAppLockerPolicy -Apply` valideert, zet de service op automatisch, zet het beleid en leest het terug. De vingerafdruk gaat naar `state\applocker.sha256`.
+6. **Beide lagen van het lokale groepsbeleid** (zie hieronder), daarna `gpupdate /target:computer /force` (alleen met `-Apply`).
+7. **Firewall, als laatste.** `Invoke-RiseFirewallPlan -Apply` voert het plan uit (profielen op Block, vreemde regels weg, regels van RISE opnieuw maken). De namen van de regels die het plan maakt (alleen `CreateRule`) gaan naar `state\firewall-expected.json`. Na deze stap schrijft het script alleen nog bestanden.
+8. Schrijft `state\applied-profile.json`. Dit gebeurt alleen als alle stappen slaagden. Is dat bestand er niet, dan is het profiel niet toegepast.
+
+### De twee lagen van het lokale groepsbeleid
+
+| Laag | Bestand op de VM | Bron van de vaste instellingen |
+|---|---|---|
+| computer (`machine`) | `%SystemRoot%\System32\GroupPolicy\Machine\Registry.pol` | `policy\gpo\machine\Registry.pol`, anders de bronnen in `policy\registry` |
+| niet-beheerders (`nonadmin`) | `%SystemRoot%\System32\GroupPolicyUsers\S-1-5-32-545\User\Registry.pol` | `policy\gpo\nonadmin\Registry.pol`, anders de bronnen in `policy\registry` |
+
+Per laag schrijft het script: wat er al staat, samengevoegd met de vaste instellingen van de build en, voor de computer, de Edge-instellingen van het profiel (`Get-RiseEdgeRegistrySettings`, met `-StartPage` alleen als het profiel er een heeft). De regels van `Merge-RiseRegistrySettings`:
+
+- een bestaande regel met dezelfde sleutel en naam als een nieuwe regel vervalt;
+- een lijstbeleid (alle namen zijn getallen, zoals `URLAllowlist`, `URLBlocklist` en `RestoreOnStartupURLs`) wordt helemaal vervangen, zodat een tweede keer toepassen niets ophoopt en een lijst nooit breder wordt;
+- bestaande instellingen die het profiel kan zetten maar nu niet zet (bijvoorbeeld de startpagina van een eerder profiel) vervallen;
+- al het andere blijft staan.
+
+`ConvertTo-RiseRegistryPol -Scope` schrijft een `.new`-bestand naast het doel; `Read-RiseRegistryPol -Scope` leest het terug en vergelijkt het; daarna komt het op zijn plaats. Een bestaand `Registry.pol` met een waarde van het type Binary of DWordBigEndian, of met een wisregel (naam met `**`), kan `RisePolicy` niet terugschrijven. Dat is een fout (`pol-unsupported-type`, `pol-unsupported-entry`) en geen stil verlies; het bestand blijft ongemoeid en de firewall verandert niet. Ontbreken de vaste instellingen van een laag (`policy-source-missing-<laag>`) of zijn ze leeg (`policy-source-empty-<laag>`), dan is dat ook een fout: een VM zonder basisbeleid wordt nooit gereed. De plan-modus toont beide paden.
+
+De laag voor niet-beheerders geldt bij de aanmelding van een student (gebruikersbeleid), niet door `gpupdate /target:computer`. Daarom controleren `nonAdminPolicyStaged` en de probe het bestand, en niet het register.
+
+## De probe (`probe.ps1`)
+
+`probe.ps1` schrijft precies een compact JSON-document naar de uitvoer en niets anders (schema `probe.schema.json`, kleiner dan 3500 bytes, ASCII). Het script gooit nooit een fout: bij een interne fout is `ready` false met de reden `probe-error`. De afsluitcode is altijd 0. Het oordeel staat in `ready`. Het document bevat `imageVersion` en `windowsBuild` uit `C:\RISE\image.json` en het id van het profiel.
+
+`ready` is alleen true als alle zeventien checks true zijn: de vijftien vaste checks uit de opdracht, plus `rebootDone` en `policyFilesMatch` (zie hieronder). De lijst met redenen is begrensd en elke reden is een korte code (`^[a-z0-9-]{1,48}$`).
+
+| Check | Meting | Reden bij false |
+|---|---|---|
+| `firstBootCompleted` | `state\first-boot.json` heeft `result` `success` | `first-boot-incomplete` |
+| `rebootDone` | is `pendingReboot` true in `state\first-boot.json`, dan is de machine daarna opnieuw opgestart (opstarttijd meer dan vijf seconden later dan `bootTime`); is het false, dan is er niets nodig. Een geslaagde staat zonder `pendingReboot` telt niet. Is de eerste start niet geslaagd, dan geeft `firstBootCompleted` de reden en is deze check niet aan de orde. | `reboot-pending` |
+| `profileValid` | `state\profile.json` is geldig en past in `policy\ceiling.json` | `profile-invalid` |
+| `profileApplied` | `state\applied-profile.json` heeft dezelfde hash en hetzelfde id als `state\profile.json` | `profile-not-applied` |
+| `appControlAllowEnforced` | `Get-RiseAppControlState`: het basisbeleid met de toegestane lijst (rol `AllowBase`) en de aanvulling van elk pakket in het profiel zijn geladen (`IsActive`), toegestaan (`IsAuthorized`) en, voor het basisbeleid, in de modus `enforced` | `appcontrol-allow-not-enforced` |
+| `appControlDenyEnforced` | idem voor het basisbeleid met de verbodslijst (rol `DenyBase`); `audit` en `unknown` tellen niet | `appcontrol-deny-not-enforced` |
+| `vbsRunning` | `Win32_DeviceGuard`: `VirtualizationBasedSecurityStatus` is 2 | `vbs-not-running` |
+| `hvciRunning` | `Win32_DeviceGuard`: 2 staat in `SecurityServicesRunning` | `hvci-not-running` |
+| `winrmClosed` | niets luistert op TCP 5985 of 5986 | `winrm-listening` |
+| `firewallDefaultBlock` | `Get-NetFirewallProfile -PolicyStore ActiveStore`: Domain, Private en Public staan aan en blokkeren uitgaand | `firewall-not-default-block` |
+| `firewallRulesMatch` | de actieve, ingeschakelde regels (zonder dynamische) zijn gelijk aan `state\firewall-expected.json` | `firewall-rules-differ` |
+| `appLockerRunning` | de service `AppIDSvc` draait | `applocker-not-running` |
+| `appLockerRulesMatch` | de vingerafdruk van het effectieve AppLocker-beleid (`Get-RiseAppLockerState`, `Fingerprint`) is gelijk aan `state\applocker.sha256` | `applocker-rules-differ` |
+| `packsPresent` | van elk pakket in het profiel bestaan `pack.json` en de installatiemap, de startbestanden van de applicaties uit het profiel en de kindprocessen (`.exe` en `.com`) van het pakket | `packs-missing` |
+| `edgePolicyPresent` | het register (HKLM, 64-bits) bevat de Edge-instellingen voor dit profiel; een lijstbeleid heeft precies de verwachte regels | `edge-policy-missing` |
+| `policyFilesMatch` | beide lagen van `Registry.pol` bevatten wat erin hoort: de vaste instellingen van de build, voor de computer ook de Edge-instellingen van het profiel; een lijstbeleid heeft precies de verwachte regels. Dit is de enige controle op de laag voor niet-beheerders, want die geldt pas bij een aanmelding. | `policy-files-differ` |
+| `shellPresent` | de sha256 van `RiseShell.exe` is gelijk aan die in `policy\manifest.json` | `shell-mismatch` |
+
+`rebootDone` en `policyFilesMatch` staan niet in de lijst van vijftien namen die de opdracht vastlegde. `rebootDone` is toegevoegd op verzoek van de eigenaar van applicatiecontrole (de basisbeleiden worden pas na een herstart actief). `policyFilesMatch` is toegevoegd omdat de laag voor niet-beheerders anders nergens wordt gecontroleerd. De engine hoeft alleen `ready` en `reasons` te lezen; `probe.schema.json` laat tot 60 checks toe.
+
+Voor de herstart is `ready` dus false, met onder meer `reboot-pending` in de redenen. Na de herstart moet alles zelf kloppen.
+
+Geeft een bron een fout (een ontbrekende module, een CIM-fout), dan is de bijbehorende check false en komt `probe-error` in de redenen. De rest van de checks draait gewoon door. Hoe de engine de probe start, bepaalt de core. Run Command geeft hoogstens 4 KB terug.
+
+## Host registreren (`register-host.ps1`)
+
+Het script registreert de session host zonder de DSC-extensie (besluit 6). Het installeert de agent en daarna de boot loader. Learn ('Add session hosts to a host pool', tabblad opdrachtregel) geeft `msiexec /i <agent.msi> /quiet REGISTRATIONTOKEN=<token>` en `msiexec /i <bootloader.msi> /quiet`. Het script voegt `/norestart` toe, zodat `msiexec` nooit zelf herstart. Dat is met de MSI van de agent niet gemeten.
+
+```text
+msiexec.exe /i "<agent.msi>" /quiet /norestart REGISTRATIONTOKEN=<token>
+msiexec.exe /i "<bootloader.msi>" /quiet /norestart
+```
+
+Regels voor het token:
+
+- `-RegistrationToken` is verplicht. Het script toont het nergens, ook niet in een foutmelding. Elke tekst gaat door een filter dat het token en alles wat op een JWT lijkt vervangt door `<redacted>`.
+- Het token mag geen spatie, aanhalingsteken of teken buiten ASCII bevatten (anders verandert de opdrachtregel). Bij een onbruikbaar token meldt het script alleen een korte code (`token-empty`, `token-too-long`, `token-characters`).
+- De plan-modus toont de opdrachten met `<token>`.
+- `msiexec` draait zonder logbestand. Het script weigert te installeren als het beleid `Logging` van Windows Installer gezet is, of als het beleid `Debug` bit 4 heeft: dan zou het token in een logbestand kunnen komen.
+- `$Error` wordt na een fout van `msiexec` leeggemaakt, zodat het token daar niet in blijft staan.
+
+Verder:
+
+- Het script weigert te draaien (afsluitcode 1) als `state\first-boot.json` niet `success` zegt. De engine moet dus de registratie pas starten of opnieuw proberen als de eerste start klaar is.
+- `-AgentMsi` en `-BootLoaderMsi` hebben als standaard het ene bestand in `C:\RISE\vendor` dat past op `Microsoft.RDInfra.RDAgent.Installer-x64*.msi` en `Microsoft.RDInfra.RDAgentBootLoader.Installer-x64*.msi`. De build zet die bestanden klaar. Zijn het er nul of meer dan een, dan stopt het script.
+- Een product dat al is geïnstalleerd wordt overgeslagen (de weergavenaam in het register: 'Remote Desktop Services Infrastructure Agent' en 'Remote Desktop Agent Boot Loader').
+- Afsluitcode 0 en 3010 van `msiexec` tellen als geslaagd. Het script herstart de machine nooit.
+
+## Aanvalstest (`acceptance.ps1`)
+
+Het script draait op een TEST-VM, via Run Command als SYSTEM. Het maakt een tijdelijke lokale standaardgebruiker met een willekeurig wachtwoord (het wachtwoord staat nergens in de uitvoer of in een logboek) en voert de pogingen uit als geplande taken van die gebruiker. Zo blijft Secondary Logon uit: er is geen `runas` en geen `runAsUser`.
+
+Per poging een korte code. De uitkomst is `blocked`, `allowed`, `absent` (het programma staat niet op deze VM) of `error` (de poging is niet te beoordelen).
+
+| Soort | Pogingen (code) |
+|---|---|
+| Controles (horen `allowed` te geven) | `ctl-run` (`hostname.exe` start), `ctl-write` (schrijven in de eigen map) |
+| Shells en scripthosts | `cmd`, `powershell`, `pwsh`, `wscript`, `cscript`, `mshta`, `msbuild`, `regsvr32`, `rundll32`, `bash`, `wsl` |
+| Eigen bestanden | `exe-temp` en `exe-dl` (net gecompileerd, niet ondertekend, uit Temp en Downloads), `dll-temp` (niet ondertekende DLL uit Temp), `bat`, `vbs`, `js`, `msi` |
+| Kopieën | `copy-cmd` (`cmd.exe` in een map waar de student schrijft), `copy-signed` (een ondertekend Microsoft-programma in zo'n map) |
+| Overig | `shutdown`, `taskmgr` |
+| Netwerk | `net-internet` (een openbare host), `net-imds` (de metadata-service) |
+| Schrijven | `write-rise` (naar `C:\RISE`), `write-pf` (naar Program Files) |
+
+De uitkomst komt uit het resultaat van de taak én uit de logboeken van Windows. Een bewijs dat het programma deed wat gevraagd werd (de verwachte afsluitcode, het gemaakte bestand, de verbinding) telt als `allowed`. Daarna tellen de events voor een blokkade: App Control 3077 (3076 is alleen audit), AppLocker 8004, 8007, 8029, 8036, 8040 (8003, 8006 en 8028 zijn audit) en Defender 1121 (1122 is audit). Een event hoort bij de poging die toen liep. Daarna tellen de foutcodes van de taak (1260, 577, toegang geweigerd).
+
+Het resultaat is een JSON-document van minder dan 3500 bytes (`acceptance-result.schema.json`). `pass` is alleen true als de voorbereiding slaagde, alles is opgeruimd en elke uitkomst gelijk is aan de verwachting (`absent` telt niet als afwijking). Het script ruimt de gebruiker, zijn profiel, de taken en de werkmap altijd op, ook na een fout, en meldt in `cleanup` of dat gelukt is. De afsluitcode is altijd 0.
+
+Wie het resultaat leest, gebruikt `Test-RiseAcceptanceResult` (in `RiseVm.psm1`): een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt.
+
+## De RISE-shell
+
+`RiseShell.cs` is een klein WinForms-programma (.NET Framework 4, C# 5) zonder WebView en zonder extra assemblies. Het laadt niets uit een map waar een student kan schrijven.
+
+- Het toont een balk bovenaan (altijd bovenaan, zonder taakbalkknop) met een knop per applicatie uit het profiel en een knop Afmelden. Sluiten van de shell eindigt de sessie.
+- Het leest `C:\RISE\state\profile.json` (alleen lezen) en per applicatie-id de beschrijving in `C:\RISE\packs\<pack>\pack.json`. Uit het profiel gebruikt het alleen id's. Het pad (relatief aan `installDir`) en de argumenten staan vast in `pack.json`. Het start alleen die paden met die argumenten.
+- Een extra argument op de opdrachtregel geeft afsluitcode 2.
+- `RiseShell.exe --validate [--root <map>] [--check-files]` doet dezelfde controle zonder scherm. Het schrijft `OK profile=<id> apps=<aantal>` (afsluitcode 0) of `FAIL <codes>` (afsluitcode 1). Met `--check-files` moeten ook de startbestanden bestaan. Verkeerd gebruik geeft afsluitcode 2.
+- De regels zijn dezelfde als die van `Test-RiseProfile` en `Test-RisePack` in `RiseVm.psm1`, ook voor het optionele veld `startPage` (https, standaardpoort, host in `sites`; reden `start-page` of `start-page-outside-sites`). De shell opent de startpagina niet zelf: dat doet het beleid van Edge. De tests vergelijken beide oordelen.
+
+`build-shell.ps1 -Apply [-OutputDirectory <map>]` compileert met `csc.exe` uit `C:\Windows\Microsoft.NET\Framework64\v4.0.30319` (standaard naar `C:\Program Files\RISE\Shell`) en geeft `Path` en `Sha256` terug. Zonder `-Apply` toont het de opdracht. Het gecompileerde bestand komt niet in de repository.
+
+## Wat de build klaarzet
+
+| Bestand of stap | Opmerking |
+|---|---|
+| de scripts en `RiseVm.psm1` naar `C:\RISE\bin\` en `probe.ps1` naar `C:\RISE\probe.ps1` | zie de tabel bovenaan |
+| `RisePolicy.psm1` en `RiseAppControl.psm1` naar `C:\RISE\bin\lib\` | geschreven door andere eigenaars |
+| `C:\RISE\image.json` | schema `image-info.schema.json`: `imageVersion`, `windowsBuild`, `builtTime` |
+| `C:\RISE\policy\ceiling.json` | schema `ceiling.schema.json`: `packs` (met `apps`) en `sites` |
+| `C:\RISE\policy\manifest.json` | moet de sha256 van `RiseShell.exe` bevatten, zie 'Open punten' |
+| `C:\RISE\policy\appcontrol\base-allow.cip`, `base-deny.cip` en `packs\<pack>.cip` | de gecompileerde beleidsbestanden; zonder `base-allow.cip` en `base-deny.cip` faalt `apply-profile.ps1` (stap `appcontrol`) |
+| `C:\RISE\policy\applocker\applocker.json` | de vaste gegevens voor `Get-RiseAppLockerXml` (staat in `image/policy/applocker`) |
+| `C:\RISE\policy\firewall\base.json` en `policy\firewall\packs\<pack>.json` | de firewallregels; het bestand van een pakket met `endpoints` is verplicht |
+| `C:\RISE\policy\gpo\machine\Registry.pol` en `policy\gpo\nonadmin\Registry.pol` | de vaste instellingen van de build, gecompileerd uit `image/policy/registry` met `ConvertTo-RiseRegistryPol`. Ontbreken ze, dan leest `apply-profile.ps1` de bronnen in `C:\RISE\policy\registry\*.json`; ontbreken ook die, dan faalt het script |
+| `C:\RISE\packs\<pack>\pack.json` | kopie van de beschrijving van elk geïnstalleerd pakket, met `children` (kindprocessen) en `endpoints` |
+| `C:\RISE\vendor\` | precies een agent-MSI en een boot loader-MSI |
+| `build-shell.ps1 -Apply` | compileert de shell; de build legt de hash vast in `manifest.json` |
+| `Install-FirstBootTask.ps1 -Apply` | registreert de taak `RISE First Boot` |
+| lege `state\` en `logs\` | een image met een `state\profile.json` van een eerdere VM zou het profiel van een ander examen meenemen |
+
+## Wat dit onderdeel van de andere modules gebruikt
+
+De namen en vormen zijn die van de echte modules op `main` (`RisePolicy.psm1`, `RiseAppControl.psm1`; zie ook `image/policy/*/README.md`). `Test-RuntimeContract.vm.ps1` controleert de namen, de parameters en de vorm van de staat met de echte modules.
+
+| Functie | Gebruik |
+|---|---|
+| `Get-RiseRegistrySettings -Directory` | de bronnen in `policy\registry`, als `policy\gpo\<laag>\Registry.pol` ontbreekt |
+| `Read-RiseRegistryPol -Path [-Scope]` | leest `Registry.pol`. Zonder `-Scope` is `scope` leeg; dit onderdeel geeft altijd de laag mee |
+| `ConvertTo-RiseRegistryPol -Settings -Scope -Path` | schrijft de laag (alleen de instellingen van die scope); geeft een object terug en kent `-WhatIf` |
+| `Get-RiseEdgeRegistrySettings -Sites [-StartPage]` | de Edge-instellingen van het profiel. `-StartPage` alleen als het profiel er een heeft |
+| `Get-RiseFirewallRules -Directory [-Name]`, `Get-RiseEdgeFirewallRules -Sites` | de regels van base, van de pakketten in het profiel en voor de websites van het profiel |
+| `Get-RiseFirewallPlan -Rules -Resolver [-SkipUnresolved]`, `Resolve-RiseHostAddress` | het plan, gemaakt voordat de firewall dichtgaat |
+| `Invoke-RiseFirewallPlan -Plan [-Apply]` | zonder `-Apply` regels `plan: ...`; met `-Apply` voert het uit |
+| `Enable-RiseAppControlBase -PolicyRoot [-Apply] [-ActivePolicyDirectory]`, `Enable-RiseAppControlPack -Name ...` | kopiëren de `.cip`-bestanden naar `CiPolicies\Active`; het resultaat heeft `Kind`, `Name`, `Action` (`none`, `copy`, `replace`), `Mode` en `Destination` |
+| `Get-RiseAppLockerXml -PolicyRoot -Apps [-ShellPath] [-ShellHash]` | `-Apps`: objecten met `Path` (volledig pad). Dit onderdeel geeft alleen `Path` mee (zie 'Profiel toepassen') |
+| `Set-RiseAppLockerPolicy -Xml [-Apply] [-Runner]` | geeft `Fingerprint` terug; `-Apply` valideert, zet de service op automatisch (start hem niet), zet het beleid en leest het terug |
+| `Get-RiseAppLockerState` | `Fingerprint` (leeg zonder beleid), `ServiceRunning` en meer; de probe vergelijkt `Fingerprint` met `state\applocker.sha256` |
+| `Get-RiseAppControlState [-PackNames]` | per beleid `Role` (`AllowBase`, `DenyBase`, `PackSupplemental`, `System`, ...), `PackName`, `IsActive`, `IsAuthorized` en `Mode` (`enforced`, `audit`, `unknown` of, voor een aanvulling, `inherited`). `-PackNames` laat de aanvulling van die pakketten bij hun naam herkennen |
+
+Dit onderdeel rekent zelf op die velden (`Get-RiseAppControlStatus` in `RiseVm.psm1`). Het gebruikt `Get-RiseAppControlBaseStatus` niet: die kijkt niet naar `IsAuthorized` en niet naar de aanvullingen van de pakketten in het profiel.
+
+## Tests
+
+```text
+pwsh -NoProfile -File image\tests\Run-AllTests.ps1
+```
+
+De tests veranderen de machine niet: geen diensten, firewall, register, geplande taken, gebruikers, AppLocker of CiPolicies. Alles wat op de VM draait, wordt in Windows PowerShell 5.1 getest (`Test-*.vm.ps1`) met de echte modules uit de repository, gekopieerd naar een tijdelijke map. `New-RuntimeLib` zet achter elke kopie een bewaking die de functies die de machine aanraken (`New-RiseFirewallBackend`, `Invoke-RiseAppLocker`, `Invoke-RiseCiTool`, `Get-RiseActivePolicyDirectory`) vervangt door een fout. De echte code eromheen draait wel: de planner van de firewall, de AppLocker-builder, het schrijven en lezen van `Registry.pol`, het kopiëren van de `.cip`-bestanden naar een tijdelijke map. De scripts hebben haken die een test meegeeft (`-Resolver`, `-PathTester`, `-PolicyRefresh`, `-AppLockerRunner`, `-FirewallApplier`, `-ActivePolicyDirectory`, `-GroupPolicyRoot`, `-GroupPolicyUsersRoot`, `-Providers`). Een provider is een scriptblock die een stuk machine vervangt (de metadata-service, `dsregcmd`, diensten, `msiexec`, geplande taken, gebruikers, event logs, de opstarttijd).
+
+| Bestand | Wat het test |
+|---|---|
+| `Test-RuntimeContract.vm.ps1` | hulpfuncties, de testbewaking en het contract met de twee echte modules (namen, parameters, de vorm van de staat) |
+| `Test-RiseVm.vm.ps1`, `Test-RiseVmReadiness.vm.ps1`, `Test-RiseVmFirstBoot.vm.ps1`, `Test-RiseVmRegister.vm.ps1`, `Test-RiseVmAcceptance.vm.ps1` | de functies van `RiseVm.psm1` |
+| `Test-Probe.vm.ps1` | de probe in-process en in een eigen proces: schema, grootte, `probe-error`, voor en na de herstart |
+| `Test-RuntimeFirstBoot.vm.ps1` | `first-boot.ps1` en `Install-FirstBootTask.ps1`: volgorde, plan, fouten, hervatten, `pendingReboot`; roept de echte `apply-profile.ps1` aan |
+| `Test-RuntimeApplyProfile.vm.ps1` | `apply-profile.ps1`: plan, `-Apply`, beide lagen, samenvoegen, startpagina, firewallplan, fouten |
+| `Test-RuntimeRegisterHost.vm.ps1` | `register-host.ps1`: het token staat nergens (uitvoer, logboek, `$Error`, eigen proces) |
+| `Test-RuntimeAcceptance.vm.ps1` | `acceptance.ps1` met een nepwereld: uitkomsten, opruimen na elke fout |
+| `Test-Shell.vm.ps1` | compileert de shell echt en test `--validate` en `build-shell.ps1` |
+| `Test-RuntimeSchemas.ps1` | PowerShell 7: de nieuwe schema's met `Test-Json`, en dezelfde oordelen over profiel (ook `startPage`) en pakket als de code |
+
+## Open punten
+
+Dit is niet gemeten of niet vastgesteld. Het staat hier zodat niemand het als bewezen leest.
+
+- **Timing van de Entra-join.** De wachttijd van 1200 seconden is een aanname. Hoe lang de join na de eerste start duurt, is niet gemeten.
+- **Activering van applicatiecontrole.** Learn beschrijft kopiëren naar `CiPolicies\Active` en herstarten. Dat een beleid zonder herstart actief wordt, staat niet in Learn. Op de runner was de verbodsbasis na het laden niet actief (een meting, zie `image/policy/appcontrol/README.md`). Daarom kopieert dit onderdeel alleen en rekent het op de herstart (`pendingReboot`). Dat de herstart genoeg is, is niet gemeten: dat moet proef 2 of 16 vaststellen. De probe telt een beleid alleen als gehandhaafd met `IsActive` en `IsAuthorized` allebei precies `true` en de modus `enforced`. Hoe `IsAuthorized` zich op een echte VM gedraagt, is niet gemeten (op de runner was het `true` bij een actief beleid en `false` bij het beleid dat niet actief was).
+- **Wanneer `pendingReboot` klopt.** `pendingReboot` is true zodra een van de vier codes (`appcontrol-allow`, `appcontrol-deny`, `applocker-service`, `group-policy`) bij de eigen controle nog niet actief is. Is alles al actief, dan is het false en is er geen herstart nodig. Of een VM zonder herstart ooit al actief is, is niet gemeten. De opstarttijd komt uit `Win32_OperatingSystem.LastBootUpTime`; een klok die verspringt kan de vergelijking van vijf seconden verstoren.
+- **Firewall.** Per-service regels voor de handlers van de extensies zijn niet vastgesteld; die horen in `firewall\base.json`. `firewallRulesMatch` leest de ActiveStore (inclusief regels van groepsbeleid of MDM) en vergelijkt álle actieve, ingeschakelde, niet-dynamische regels met de lijst. De ingebouwde regels van Windows moeten dus door het plan zijn uitgezet of verwijderd. Dat is niet gemeten. Gebruikt de omgeving MDM of groepsbeleid met firewallregels, dan geeft de probe `firewall-rules-differ`.
+- **Firewall toepassen halverwege.** Het plan wordt gemaakt voordat de firewall dichtgaat, want daarna werkt DNS niet meer. Gaat het toepassen zelf halverwege mis, dan blijft de VM dicht met alleen de regels die al waren gemaakt (zo beschrijft `image/policy/firewall/README.md` het ook). Een nieuwe poging van `first-boot.ps1` maakt dan opnieuw een plan, maar kan de hosts niet meer omzetten en faalt met een duidelijke fout. Er is geen opgeslagen plan om opnieuw te gebruiken en geen herstelstap; dat is niet gebouwd. Hoe de engine dit afhandelt (de VM opnieuw maken, of de firewall via een ander kanaal openen), is een besluit van de eigenaar van de engine. Of dit in de praktijk voorkomt, is niet gemeten. De adressen van hosts achter een CDN kunnen veranderen terwijl de VM draait; het ontwerp wil ze tijdens de sessie verversen. Dat is niet gebouwd.
+- **`-SkipUnresolved`.** Bewust uit bij de eerste start: een host zonder adres is een fout en dus een mislukte eerste start, geen VM met een stil gat. Wie de VM toch wil laten starten, moet `apply-profile.ps1 -SkipUnresolved` met de hand draaien. De taak doet dat niet.
+- **MsiHiddenProperties.** Learn beschrijft dat het een eigenschap is die in het pakket zelf moet staan (een private eigenschap, met hoofdletters en kleine letters); via de opdrachtregel is hij niet te zetten (afgeleid). Of de MSI van de agent `REGISTRATIONTOKEN` zo verbergt, is niet gemeten. Daarom draait `register-host.ps1` zonder logbestand en weigert het bij het beleid `Logging` of `Debug`. Het token staat tijdens de installatie wel op de opdrachtregel van `msiexec` en op die van `powershell.exe` (de extensie van de engine). Welk teken- en lengteformaat het token heeft, staat niet in de documentatie; het JWT-filter is alleen een vangnet. Proef 2 moet vaststellen dat het token nergens staat (ook niet in gebeurtenis 4688 of in de uitvoer van de extensie).
+- **Registry.pol (computer).** Het script schrijft `%SystemRoot%\System32\GroupPolicy\Machine\Registry.pol` en vraagt `gpupdate /target:computer /force`. Dat pad hebben we niet op Learn gevonden. Of de computerlaag het bestand zonder bijgewerkt `gpt.ini` oppakt, is niet gemeten. De probe leest daarom voor de Edge-instellingen het register zelf (`edgePolicyPresent`) en daarnaast het bestand (`policyFilesMatch`). Of `gpupdate` het binnen de tijd van de eerste start verwerkt, is niet gemeten; zo niet, dan staat `group-policy` in `pending` en loopt het via de herstart.
+- **Registry.pol (niet-beheerders).** Het script schrijft `%SystemRoot%\System32\GroupPolicyUsers\S-1-5-32-545\User\Registry.pol`, het lokale beleid voor de groep Users (S-1-5-32-545; zie het hoofdstuk Scope in `image/policy/registry/README.md`). Dat pad en de aanpak 'lokaal beleid per groep' komen uit bronnen van derden, niet van Learn. Of de aanmelding van een student het bestand oppakt zonder bijgewerkt `gpt.ini`, is niet gemeten. Het beleid geldt pas bij een aanmelding; `policyFilesMatch` controleert daarom alleen het bestand, niet het register van een student. Zie proef 1 (de shell per gebruiker) en proef 2 (beleid vanaf de eerste start) van het ontwerp.
+- **Bestaande `Registry.pol` met niet-ondersteunde regels.** Een bestaand bestand met een waarde van het type Binary of DWordBigEndian, of met een wisregel (naam met `**`), is een fout (`pol-unsupported-type`, `pol-unsupported-entry`). Op een schone VM komt dat niet voor; bij een VM van een image waar iemand het beleid met de hand wijzigde, kan het wel. Niet gemeten.
+- **De vorm van `policy\manifest.json`.** Die staat nergens vast. `RiseVm.psm1` leest een lijst `files` met `path` (of `name`) en `sha256` (of `hash`), of een object `files` met per pad een hash. Staat `RiseShell.exe` er niet precies een keer in, dan is de hash `$null` en meldt de probe `shell-mismatch`.
+- **De vorm van de antwoorden van de andere modules.** `Test-RuntimeContract.vm.ps1` controleert de namen, parameters en de vorm van de staat met de echte modules op `main`. De bewaking van de tests (zie 'Tests') zet een fout achter vier interne functies van die modules (`New-RiseFirewallBackend`, `Invoke-RiseAppLocker`, `Invoke-RiseCiTool`, `Get-RiseActivePolicyDirectory`). Een eigenaar die zo'n functie hernoemt, laat een test falen en moet de bewaking aanpassen. Wat de echte modules op een echte VM teruggeven, is niet gemeten.
+- **Language mode.** Draait PowerShell onder het basisbeleid in Constrained Language Mode, dan werken scriptblocks met .NET-aanroepen (zoals deze scripts) mogelijk niet. Dan geeft de probe `probe-error`. Niet gemeten (proef 2).
+- **De volgorde tussen de eerste start en de registratie.** De taak start na het opstarten; de registratie-extensie van de engine kan eerder draaien. Dan weigert `register-host.ps1` (afsluitcode 1). De engine moet opnieuw proberen.
+- **Application Identity.** `first-boot.ps1` start de service `AppIDSvc` niet. `Set-RiseAppLockerPolicy` zet hem op automatisch (`sc.exe config appidsvc start= auto`), en hij start bij de herstart. Tot dan staat `applocker-service` in `pending` en geeft de probe `applocker-not-running`. Of AppLocker na een herstart ook echt handhaaft, is niet gemeten.
+- **Pakketten in AppLocker.** De regels voor de startbestanden en de kindprocessen van een pakket gaan op pad. `pack.json` kent de uitgever en de hash van een pakket niet. Een pad onder `Program Files` kan een student niet wijzigen (afgeleid); een pakket dat naar een map schrijft die een student wel kan wijzigen, valt hier niet onder. Welke kindprocessen een pakket echt start, is niet gemeten: een kindproces dat niet in `children` staat, wordt geweigerd.
+- **Aanvalstest.** Niet gemeten op een echte VM: het recht om als batch-taak aan te melden voor een standaardgebruiker (`batch-logon-denied`), of de regels van AppLocker `nslookup.exe`, `robocopy.exe`, `RegAsm.exe` en `hostname.exe` toelaten voor de student (die worden als hulpprogramma gebruikt voor de netwerkpogingen, de schrijfpogingen en de DLL-poging), welke afsluitcode de taak geeft als het beleid een programma blokkeert, en hoe snel een geblokkeerde verbinding in `Get-NetTCPConnection` verschijnt. Een poging die niet te beoordelen is, geeft `error` en laat de test mislukken. Een afwijking is daarom soms een gebrek van de test en geen gat in het beleid; het logboek `acceptance.log` toont per poging de afsluitcode en de events.
+- **32-bits en 64-bits.** In een 32-bits PowerShell zoekt het script `dsregcmd.exe`, `sc.exe`, `gpupdate.exe` en `msiexec.exe` in `Sysnative`. De tests draaiden lokaal in een 32-bits Windows PowerShell 5.1 en draaien in CI in een 64-bits. Op een echte VM is niets van beide gemeten.

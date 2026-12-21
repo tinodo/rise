@@ -1,0 +1,250 @@
+# apply-profile.ps1 - past het profiel van de VM toe (op de VM: C:\RISE\bin\apply-profile.ps1).
+# first-boot.ps1 roept dit script aan. Het leest state\profile.json en policy\ceiling.json en doet dan:
+#   1. het firewallplan maken (de namen worden nu omgezet, voordat het verkeer wordt beperkt)
+#   2. applicatiecontrole: de twee basisbeleiden en de aanvulling van elk pakket in het profiel naar
+#      CiPolicies\Active kopieren (Enable-RiseAppControlBase en Enable-RiseAppControlPack); ze worden actief
+#      na een herstart
+#   3. AppLocker: de regels maken met alleen de applicaties van het profiel (met de kindprocessen van hun
+#      pakketten) en de RISE-shell op hash, en de vingerafdruk van het beleid vastleggen (state\applocker.sha256)
+#   4. het lokale groepsbeleid: twee lagen, elk samengevoegd uit wat er al staat, de vaste instellingen van de
+#      build (policy\gpo\<laag>\Registry.pol) en, voor de computer, de Edge-instellingen van het profiel
+#         computer          %SystemRoot%\System32\GroupPolicy\Machine\Registry.pol
+#         niet-beheerders   %SystemRoot%\System32\GroupPolicyUsers\S-1-5-32-545\User\Registry.pol
+#      daarna een beleidsverversing voor de computer (gpupdate /target:computer /force)
+#   5. de firewall: standaard dicht, alleen de regels van het systeem, van de pakketten en van de websites van het
+#      profiel; de namen van de verwachte regels komen in state\firewall-expected.json
+#   6. vastleggen dat dit profiel is toegepast (state\applied-profile.json)
+# Zonder -Apply is dit een plan: het script leest alleen, schrijft op wat het zou doen en wijzigt niets.
+# -SkipUnresolved laat het plan hosts zonder adres overslaan (de VM blijft dan dicht voor die host). Standaard is
+# een host zonder adres een fout, nog voordat er iets verandert.
+[CmdletBinding()]
+param(
+    [string] $Root = 'C:\RISE',
+    [string] $LibPath = (Join-Path $PSScriptRoot 'lib'),
+    [switch] $Apply,
+    [switch] $SkipUnresolved,
+    [string] $GroupPolicyRoot,
+    [string] $GroupPolicyUsersRoot,
+    [string] $ShellPath,
+    [string] $ShellHash,
+    [string] $ActivePolicyDirectory,
+    [scriptblock] $Resolver,
+    [scriptblock] $PathTester,
+    [scriptblock] $PolicyRefresh,
+    [scriptblock] $AppLockerRunner,
+    [scriptblock] $FirewallApplier
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+foreach ($moduleName in 'RiseVm', 'RisePolicy', 'RiseAppControl') {
+    try {
+        Import-Module -Name (Join-Path $LibPath ($moduleName + '.psm1')) -Force -Global -DisableNameChecking -ErrorAction Stop
+    }
+    catch {
+        Write-Output ('FOUT: de module ' + $moduleName + ' is niet te laden uit ' + $LibPath + '.')
+        exit 1
+    }
+}
+Set-RiseRoot -Path $Root
+
+$script:Lines = New-Object System.Collections.Generic.List[string]
+
+function Add-Line {
+    param([string] $Text)
+    [void] $script:Lines.Add((ConvertTo-RiseAscii -Text $Text -MaxLength 400))
+}
+
+function Write-StateText {
+    param([string] $Path, [string] $Text)
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
+    [System.IO.File]::WriteAllText($Path, $Text + "`r`n", [System.Text.Encoding]::ASCII)
+}
+
+function Invoke-ApplyProfile {
+    $step = 'start'
+    $mode = 'plan'
+    if ($Apply) {
+        $mode = 'apply'
+        Start-RiseLog -Name 'apply-profile'
+    }
+    try {
+        Add-Line ('apply-profile.ps1 (' + $mode + ')' + $(if (-not $Apply) { ': er wordt niets gewijzigd; met -Apply past het script dit toe.' } else { '' }))
+        $policyRoot = Get-RisePath -Name Policy
+
+        $step = 'profile'
+        $profile = Read-RiseJsonSafe -Path (Get-RisePath -Name ProfileFile)
+        $ceiling = Read-RiseJsonSafe -Path (Get-RisePath -Name CeilingFile)
+        $check = Test-RiseProfile -Profile $profile -Ceiling $ceiling
+        if (-not $check.Valid) {
+            Add-Line ('FOUT: het profiel is ongeldig: ' + ($check.Reasons -join ','))
+            Write-RiseLog -Message ('profiel ongeldig: ' + ($check.Reasons -join ',')) -Level ERROR
+            return 1
+        }
+        $profileHash = Get-RiseFileSha256 -Path (Get-RisePath -Name ProfileFile)
+        $profileId = [string] (Get-RisePropertyValue $profile 'profileId')
+        $profilePacks = [string[]] @((Get-RisePropertyBox $profile 'packs').Value | ForEach-Object { [string] $_ })
+        $profileApps = [string[]] @((Get-RisePropertyBox $profile 'apps').Value | ForEach-Object { [string] $_ })
+        $profileSites = [string[]] @((Get-RisePropertyBox $profile 'sites').Value | ForEach-Object { [string] $_ })
+        $startPage = Get-RiseProfileStartPage -Profile $profile
+        $startText = 'geen'
+        if ($null -ne $startPage) { $startText = $startPage }
+        Add-Line ('profiel ' + $profileId + ': pakketten ' + ($profilePacks -join ',') + '; applicaties ' + ($profileApps -join ',') + '; websites ' + ($profileSites -join ',') + '; startpagina ' + $startText)
+
+        $step = 'apps'
+        $resolved = Resolve-RiseProfileApps -Profile $profile -Ceiling $ceiling
+        if (-not $resolved.Ok) {
+            Add-Line ('FOUT: de pakketbeschrijvingen kloppen niet: ' + ($resolved.Errors -join ','))
+            return 1
+        }
+        $exists = $PathTester
+        if ($null -eq $exists) { $exists = { param($Path, $Type) Test-Path -LiteralPath $Path -PathType $Type } }
+        $apps = Get-RiseAppLockerApps -Resolved $resolved
+        foreach ($app in @($apps)) {
+            if (-not [bool] (& $exists $app.Path 'Leaf')) {
+                Add-Line ('FOUT: het programma ontbreekt: ' + $app.Path)
+                return 1
+            }
+        }
+
+        $step = 'shell'
+        $shellPath = $ShellPath
+        if (-not $shellPath) { $shellPath = Get-RiseShellPath }
+        $shellExpected = Get-RiseManifestHash -FileName 'RiseShell.exe'
+        $shellActual = Get-RiseFileSha256 -Path $shellPath
+        if (-not $shellExpected -or $shellExpected -cne $shellActual) {
+            Add-Line ('FOUT: de hash van ' + $shellPath + ' komt niet overeen met policy\manifest.json.')
+            return 1
+        }
+
+        # Het firewallplan komt eerst: DNS werkt nu nog. Na het sluiten van de firewall zou het omzetten van namen mislukken.
+        $step = 'firewall-plan'
+        $plan = @()
+        $expectedNames = @()
+        $planFailure = $null
+        try {
+            $rules = Get-RiseFirewallRulesForProfile -PolicyRoot $policyRoot -Resolved $resolved -Packs $profilePacks -Sites $profileSites
+            $resolver = $Resolver
+            if ($null -eq $resolver) { $resolver = { param($HostName) Resolve-RiseHostAddress -HostName $HostName } }
+            $planArguments = @{ Rules = $rules; Resolver = $resolver }
+            if ($SkipUnresolved) { $planArguments['SkipUnresolved'] = $true }
+            $plan = @(Get-RiseFirewallPlan @planArguments)
+            $expectedNames = Get-RiseExpectedFirewallNames -Plan $plan
+        }
+        catch {
+            if ($Apply) { throw }
+            $planFailure = ConvertTo-RiseAscii -Text ('' + $_.Exception.Message) -MaxLength 250
+        }
+        if ($null -ne $planFailure) {
+            Add-Line ('WAARSCHUWING: het firewallplan is niet te maken: ' + $planFailure)
+        }
+        else {
+            Add-Line ('- firewall: plan met ' + $plan.Count + ' stappen; verwachte regels: ' + ($expectedNames -join ','))
+            foreach ($line in @(Invoke-RiseFirewallPlan -Plan $plan)) { Add-Line ('    ' + $line) }
+        }
+
+        $step = 'appcontrol'
+        $copyArguments = @{ PolicyRoot = $policyRoot }
+        if ($Apply) { $copyArguments['Apply'] = $true }
+        if ($ActivePolicyDirectory) { $copyArguments['ActivePolicyDirectory'] = $ActivePolicyDirectory }
+        $copies = New-Object System.Collections.Generic.List[object]
+        foreach ($copy in @(Enable-RiseAppControlBase @copyArguments)) { [void] $copies.Add($copy) }
+        foreach ($pack in $profilePacks) {
+            foreach ($copy in @(Enable-RiseAppControlPack -Name $pack @copyArguments)) { [void] $copies.Add($copy) }
+        }
+        foreach ($copy in $copies) {
+            Add-Line ('- applicatiecontrole: ' + $copy.Kind + ' ' + $copy.Name + ': ' + $copy.Action + ' (' + $copy.Mode + ') naar ' + $copy.Destination)
+        }
+        Add-Line '  De beleidsbestanden van applicatiecontrole worden actief na een herstart; de engine herstart de VM na de registratie.'
+        if ($Apply) { Write-RiseLog -Message ('applicatiecontrole: ' + $copies.Count + ' beleidsbestanden klaargezet') }
+
+        $step = 'applocker'
+        $xmlArguments = @{ PolicyRoot = $policyRoot; Apps = @($apps); ShellPath = $shellPath }
+        if ($ShellHash) { $xmlArguments['ShellHash'] = $ShellHash }
+        $xml = Get-RiseAppLockerXml @xmlArguments
+        $setArguments = @{ Xml = $xml }
+        if ($Apply) { $setArguments['Apply'] = $true }
+        if ($null -ne $AppLockerRunner) { $setArguments['Runner'] = $AppLockerRunner }
+        $applocker = Set-RiseAppLockerPolicy @setArguments
+        $fingerprint = ConvertTo-RiseAppLockerHash -State $applocker
+        if (-not $fingerprint) { throw 'applocker-fingerprint-invalid' }
+        Add-Line ('- AppLocker: ' + @($apps).Count + ' programma''s van het profiel (met kindprocessen) en de RISE-shell; vingerafdruk ' + $fingerprint.Substring(0, 12))
+        if ($Apply) {
+            Write-StateText -Path (Get-RisePath -Name AppLockerHashFile) -Text $fingerprint
+            Write-RiseLog -Message 'vingerafdruk van het AppLocker-beleid vastgelegd'
+        }
+
+        $step = 'policy'
+        $purge = Get-RiseEdgeManagedSettings
+        foreach ($scope in 'machine', 'nonadmin') {
+            $polPath = Get-RiseLayerPolPath -Scope $scope -GroupPolicyRoot $GroupPolicyRoot -GroupPolicyUsersRoot $GroupPolicyUsersRoot
+            $expected = Get-RiseExpectedPolicySettings -Scope $scope -Profile $profile
+            $existing = Read-RisePolicyLayer -Path $polPath -Scope $scope
+            $existingCount = 0
+            if ($null -ne $existing) { $existingCount = @($existing).Count }
+            $purgeList = @()
+            if ($scope -eq 'machine') { $purgeList = $purge }
+            $merged = Merge-RiseRegistrySettings -Existing $existing -New $expected -Purge $purgeList -Scope $scope
+            Add-Line ('- beleid ' + $scope + ': ' + @($expected).Count + ' instellingen van de build en het profiel samengevoegd met ' + $existingCount + ' bestaande; ' + $merged.Count + ' in ' + $polPath)
+            if ($Apply) {
+                [void] (Write-RisePolicyLayer -Path $polPath -Settings $merged -Scope $scope)
+                Write-RiseLog -Message ('Registry.pol van de laag ' + $scope + ' geschreven')
+            }
+        }
+        if ($Apply) {
+            $refreshArguments = @{ Apply = $true }
+            if ($null -ne $PolicyRefresh) { $refreshArguments['Runner'] = $PolicyRefresh }
+            $refresh = Invoke-RiseGroupPolicyRefresh @refreshArguments
+            Write-RiseLog -Message ('gpupdate gaf ' + $refresh)
+            if ($refresh -ne 0) { Add-Line ('WAARSCHUWING: gpupdate gaf code ' + $refresh + '; het beleid van de computer geldt uiterlijk na de herstart.') }
+        }
+        else {
+            Add-Line '  Daarna vraagt het script een beleidsverversing voor de computer: gpupdate /target:computer /force (alleen met -Apply). Het beleid voor niet-beheerders geldt bij de aanmelding van een student.'
+        }
+
+        # De firewall gaat als laatste dicht. Na deze stap zijn er alleen nog bestanden te schrijven.
+        $step = 'firewall'
+        if ($Apply) {
+            if ($expectedNames.Count -lt 1) { throw 'firewall-expected-empty' }
+            if ($null -ne $FirewallApplier) { [void] (& $FirewallApplier $plan) }
+            else { [void] (Invoke-RiseFirewallPlan -Plan $plan -Apply) }
+            Write-RiseJson -Path (Get-RisePath -Name FirewallExpectedFile) -InputObject ([ordered]@{
+                    schemaVersion = 1
+                    time          = (Format-RiseTime)
+                    rules         = [string[]] $expectedNames
+                })
+            Write-RiseLog -Message ('firewall toegepast: ' + $expectedNames.Count + ' regels')
+        }
+
+        $step = 'record'
+        if ($Apply) {
+            Write-RiseJson -Path (Get-RisePath -Name AppliedFile) -InputObject ([ordered]@{
+                    schemaVersion = 1
+                    profileId     = $profileId
+                    profileSha256 = $profileHash
+                    appliedTime   = (Format-RiseTime)
+                    packs         = $profilePacks
+                    apps          = $profileApps
+                    sites         = $profileSites
+                })
+            Write-RiseLog -Message ('profiel ' + $profileId + ' toegepast')
+            Add-Line ('Profiel ' + $profileId + ' toegepast.')
+        }
+        return 0
+    }
+    catch {
+        $message = ConvertTo-RiseAscii -Text ('' + $_.Exception.Message) -MaxLength 250
+        Write-RiseLog -Message ('stap ' + $step + ' mislukt: ' + $message) -Level ERROR
+        Add-Line ('FOUT: stap ' + $step + ' mislukt: ' + $message)
+        return 1
+    }
+    finally {
+        Stop-RiseLog
+    }
+}
+
+$exitCode = Invoke-ApplyProfile
+foreach ($line in $script:Lines) { Write-Output $line }
+exit $exitCode

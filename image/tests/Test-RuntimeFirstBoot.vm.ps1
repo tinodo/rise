@@ -1,0 +1,681 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+. (Join-Path $PSScriptRoot 'Test-RuntimeContract.vm.ps1')
+
+$firstBootScript = Join-Path $script:RuntimePayload 'scripts\first-boot.ps1'
+$applyScript = Join-Path $script:RuntimePayload 'scripts\apply-profile.ps1'
+$installScript = Join-Path $script:RuntimePayload 'scripts\Install-FirstBootTask.ps1'
+$sampleProfileJson = [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples 'profile.sample.json'))
+
+function New-FirstBootEnvironment {
+    $workspace = New-RuntimeWorkspace
+    $root = Join-Path $workspace 'RISE'
+    $shellHash = New-RuntimeRoot -Path $root
+    $lib = Join-Path $workspace 'lib'
+    New-RuntimeLib -Path $lib
+    $ciActive = Join-Path $workspace 'CiActive'
+    return @{
+        Workspace          = $workspace
+        Root               = $root
+        Lib                = $lib
+        Gpo                = (Join-Path $workspace 'GroupPolicy')
+        GpoUsers           = (Join-Path $workspace 'GroupPolicyUsers')
+        CiActive           = $ciActive
+        ApplyActive        = $ciActive
+        Shell              = (Join-Path $root 'shell\RiseShell.exe')
+        ShellHash          = $shellHash
+        Events             = (New-Object System.Collections.Generic.List[string])
+        Clock              = @{ Now = [datetime]::SpecifyKind([datetime] '2026-12-21T12:00:00', 'Utc'); Boot = [datetime]::SpecifyKind([datetime] '2026-12-21T11:55:00', 'Utc'); Sleeps = 0; JoinCalls = 0; Fetches = 0; Applies = 0; Disables = 0 }
+        Seen               = @{ AppLocker = (New-Object System.Collections.Generic.List[string]); Xml = $null; Plans = (New-Object System.Collections.Generic.List[object]) }
+        # Wat de machine na het toepassen laat zien. Standaard zoals op een echte VM voor de herstart: applicatiecontrole
+        # is nog niet geladen en Application Identity draait nog niet; het beleid van de computer is wel verwerkt.
+        AppControl         = (New-RuntimeAppControlState -AllowActive $false -DenyActive $false -PacksActive $false)
+        AppLockerStatus    = 'Stopped'
+        AppLockerStartType = 'Automatic'
+        GroupPolicyApplied = $true
+    }
+}
+
+function Remove-FirstBootEnvironment {
+    param($Environment)
+    Set-RiseRoot -Path 'C:\RISE'
+    Remove-RuntimeWorkspace -Path $Environment.Workspace
+}
+
+function New-FakeServices {
+    param($Events)
+    $states = @{
+        winrm    = @{ Status = 'Running'; StartType = 'Automatic'; Exists = $true }
+        seclogon = @{ Status = 'Running'; StartType = 'Manual'; Exists = $true }
+    }
+    $provider = @{
+        Get     = { param($ServiceName) $s = $states[$ServiceName.ToLowerInvariant()]; [pscustomobject]@{ Name = $ServiceName; Exists = $s.Exists; Status = $s.Status; StartType = $s.StartType } }.GetNewClosure()
+        Stop    = { param($ServiceName) [void] $Events.Add('stop ' + $ServiceName); $states[$ServiceName.ToLowerInvariant()].Status = 'Stopped' }.GetNewClosure()
+        Disable = { param($ServiceName) [void] $Events.Add('disable ' + $ServiceName); $states[$ServiceName.ToLowerInvariant()].StartType = 'Disabled' }.GetNewClosure()
+    }
+    return @{ States = $states; Provider = $provider }
+}
+
+# Alle haken die first-boot.ps1 kent. Wat hier ontbreekt, zou first-boot.ps1 echt uitvoeren (de metadata-service,
+# dsregcmd, diensten, de firewall, AppLocker, CiTool, het register): daarom staat hier alles in, en vervangt een test
+# er hooguit een. De echte modules draaien wel; apply-profile.ps1 draait echt met zijn eigen haken.
+function New-FirstBootProviders {
+    param($Environment, [string] $UserData = $null, [bool] $Joined = $true)
+    $events = $Environment.Events
+    $clock = $Environment.Clock
+    $seen = $Environment.Seen
+    if ([string]::IsNullOrEmpty($UserData)) { $UserData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($sampleProfileJson)) }
+    $services = New-FakeServices -Events $events
+    $applyScriptPath = $applyScript
+    $gpo = $Environment.Gpo
+    $gpoUsers = $Environment.GpoUsers
+    $shell = $Environment.Shell
+    $appLockerRunner = {
+        param($Action, $Arguments)
+        $seen.AppLocker.Add($Action)
+        if ($Action -eq 'set-policy') { $seen.Xml = [string] $Arguments['Xml'] }
+        if ($Action -eq 'local-policy') { return $seen.Xml }
+        return 'ok'
+    }.GetNewClosure()
+    $firewallApplier = { param($Plan) $seen.Plans.Add($Plan) }.GetNewClosure()
+    $providers = @{
+        JoinTest           = { $clock.JoinCalls++; [void] $events.Add('join'); $Joined }.GetNewClosure()
+        Sleep              = { param($Seconds) $clock.Sleeps++; $clock.Now = $clock.Now.AddSeconds($Seconds) }.GetNewClosure()
+        Now                = { $clock.Now }.GetNewClosure()
+        Fetcher            = { param($Uri, $Seconds)
+            $clock.Fetches++
+            [void] $events.Add('fetch')
+            [pscustomobject]@{ Status = 200; Body = $UserData }
+        }.GetNewClosure()
+        Service            = $services.Provider
+        Protector          = { param($Path) [void] $events.Add('protect ' + [IO.Path]::GetFileName($Path)) }.GetNewClosure()
+        TaskDisabler       = { param($Name) $clock.Disables++; [void] $events.Add('disable-task ' + $Name) }.GetNewClosure()
+        ApplyProfile       = { param($ApplyRoot, $ApplyLibPath)
+            $clock.Applies++
+            [void] $events.Add('apply-profile')
+            $arguments = @{
+                Root                  = $ApplyRoot
+                LibPath               = $ApplyLibPath
+                Apply                 = $true
+                GroupPolicyRoot       = $gpo
+                GroupPolicyUsersRoot  = $gpoUsers
+                ActivePolicyDirectory = $Environment.ApplyActive
+                ShellPath             = $shell
+                ShellHash             = ('c' * 64)
+                Resolver              = { param($HostName) return '192.0.2.10' }
+                PathTester            = { param($Path, $Type) $true }
+                PolicyRefresh         = { return 0 }
+                AppLockerRunner       = $appLockerRunner
+                FirewallApplier       = $firewallApplier
+            }
+            $null = & $applyScriptPath @arguments
+            return [int] $LASTEXITCODE
+        }.GetNewClosure()
+        Listeners          = { , @(135, 445, 3389) }
+        FirewallProfiles   = { , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'Block' },
+                [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultOutboundAction = 'Block' },
+                [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultOutboundAction = 'Block' }) }
+        FirewallRules      = {
+            if ($seen.Plans.Count -eq 0) { return , @() }
+            $plan = $seen.Plans[$seen.Plans.Count - 1]
+            return , @($plan | Where-Object { $_.Operation -ceq 'CreateRule' } | ForEach-Object { $_.Name })
+        }.GetNewClosure()
+        AppLockerHash      = { if ($null -eq $seen.Xml) { return $null }; return (Get-RiseAppLockerSummary -Xml $seen.Xml).Fingerprint }.GetNewClosure()
+        AppLockerService   = { $Environment.AppLockerStatus }.GetNewClosure()
+        AppLockerStartType = { $Environment.AppLockerStartType }.GetNewClosure()
+        AppControl         = { param($Profile) , $Environment.AppControl }.GetNewClosure()
+        BootTime           = { $clock.Boot }.GetNewClosure()
+        EdgeActual         = {
+            param($Keys)
+            if (-not $Environment.GroupPolicyApplied) { return @{} }
+            $pol = Join-Path $gpo 'Machine\Registry.pol'
+            if (-not (Test-Path -LiteralPath $pol)) { return @{} }
+            return (ConvertTo-RiseRegistryMap -Settings (Read-RiseRegistryPol -Path $pol -Scope machine) -Scope machine)
+        }.GetNewClosure()
+    }
+    return @{ Providers = $providers; Services = $services }
+}
+
+function Invoke-FirstBoot {
+    param($Environment, [hashtable] $Providers, [switch] $Apply, [int] $JoinTimeoutSeconds = 60, [int] $MaxAttempts = 5)
+    $arguments = @{
+        Root                 = $Environment.Root
+        LibPath              = $Environment.Lib
+        GroupPolicyRoot      = $Environment.Gpo
+        GroupPolicyUsersRoot = $Environment.GpoUsers
+        ShellPath            = $Environment.Shell
+        CiPolicyActivePath   = $Environment.CiActive
+        JoinTimeoutSeconds   = $JoinTimeoutSeconds
+        JoinPollSeconds      = 15
+        MaxAttempts          = $MaxAttempts
+        Providers            = $Providers
+    }
+    if ($Apply) { $arguments['Apply'] = $true }
+    $output = & $firstBootScript @arguments
+    return [pscustomobject]@{ Exit = $LASTEXITCODE; Lines = @($output); Text = (@($output) -join "`n") }
+}
+
+function Read-FirstBootState {
+    param($Environment)
+    $path = Join-Path $Environment.Root 'state\first-boot.json'
+    $json = [IO.File]::ReadAllText($path)
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'first-boot-state.schema.json').Count 'first-boot.json volgens het schema'
+    return ($json | ConvertFrom-Json)
+}
+
+function Get-EventIndex {
+    param($Events, [string] $Name)
+    return [array]::IndexOf(@($Events), $Name)
+}
+
+function Set-EnvironmentEffective {
+    param($Environment)
+    $Environment.AppControl = New-RuntimeAppControlState
+    $Environment.AppLockerStatus = 'Running'
+}
+
+Invoke-ImageTest -Name 'first-boot: het plan leest alleen en wijzigt niets' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        Assert-True ($result.Text -match 'Plan voor first-boot\.ps1') 'het is een plan'
+        foreach ($step in '1\. Entra-join', '2\. Profiel', '3\. Dienst WinRM', '3\. Dienst seclogon', '4\. Roept', '5\. Eigen controle', '6\. Schrijft') {
+            Assert-True ($result.Text -match $step) "het plan noemt stap $step"
+        }
+        Assert-True ($result.Text -match 'registreert de host niet en herstart de machine niet') 'het plan zegt dat er niet wordt geregistreerd of herstart'
+        Assert-True ($result.Text -match 'pendingReboot') 'het plan noemt pendingReboot'
+        Assert-Equal 0 $environment.Clock.Fetches 'de metadata-service is niet gelezen'
+        Assert-Equal 0 $environment.Clock.Applies 'apply-profile is niet aangeroepen'
+        Assert-Equal 0 @($environment.Events | Where-Object { $_ -like 'stop *' -or $_ -like 'disable *' }).Count 'geen dienst is gewijzigd'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\first-boot.json'))) 'geen first-boot.json'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\profile.json'))) 'geen profile.json'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'logs'))) 'geen logboek'
+        foreach ($line in $result.Lines) { Assert-True (([string] $line) -cmatch '\A[\x20-\x7e]{0,400}\z') 'ASCII en niet te lang' }
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: de hele volgorde slaagt, in de goede volgorde, met pendingReboot en zonder te registreren of te herstarten' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        Assert-True ($result.Text -match 'Eerste start geslaagd\. Pas na een herstart actief: appcontrol-allow,appcontrol-deny,applocker-service') 'melding met wat pas na de herstart actief is'
+
+        $order = @('join', 'fetch', 'protect profile.json', 'stop WinRM', 'disable WinRM', 'stop seclogon', 'disable seclogon', 'apply-profile', 'disable-task RISE First Boot')
+        $previous = -1
+        foreach ($name in $order) {
+            $index = Get-EventIndex -Events $environment.Events -Name $name
+            Assert-True ($index -gt $previous) ("volgorde: $name hoort na de vorige stap (index $index, vorige $previous)")
+            $previous = $index
+        }
+        Assert-Equal 1 $environment.Clock.Fetches 'de metadata-service is een keer gelezen'
+        Assert-True ((Get-EventIndex -Events $environment.Events -Name 'fetch') -lt (Get-EventIndex -Events $environment.Events -Name 'apply-profile')) 'het profiel is gelezen voordat de firewall dichtgaat'
+
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'success' $state.result 'result'
+        Assert-True ($null -eq $state.failure) 'geen fout'
+        Assert-Equal 1 $state.attempts 'een poging'
+        Assert-Equal 'exam-sample' $state.profileId 'profiel-id'
+        Assert-Equal (Get-RiseFileSha256 -Path (Join-Path $environment.Root 'state\profile.json')) $state.profileSha256 'hash van profile.json'
+        Assert-Equal 'entra-join,profile,services,apply-profile,self-check' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'stappen'
+        Assert-True (@($state.steps | Where-Object { $_.status -ne 'success' }).Count -eq 0) 'alle stappen geslaagd'
+        Assert-Equal 'pending-reboot' (@($state.steps | Where-Object { $_.name -eq 'self-check' })[0]).code 'de eigen controle meldt pending-reboot'
+        $names = @($state.checks.PSObject.Properties | ForEach-Object { $_.Name }) | Sort-Object
+        Assert-Equal 'appLockerAutoStart,appLockerRulesMatch,cipStaged,firewallDefaultBlock,firewallRulesMatch,machinePolicyStaged,nonAdminPolicyStaged,profileApplied,servicesDisabled,winrmClosed' ($names -join ',') 'de tien controles van de eigen controle'
+        foreach ($property in $state.checks.PSObject.Properties) { Assert-True ($property.Value -eq $true) ('controle ' + $property.Name) }
+        Assert-True ($state.pendingReboot -eq $true) 'pendingReboot'
+        Assert-Equal 'appcontrol-allow,appcontrol-deny,applocker-service' (@($state.pending) -join ',') 'wat pas na de herstart actief is'
+        Assert-Equal '2026-12-21T11:55:00Z' $state.bootTime 'de opstarttijd van de machine'
+
+        $profileFile = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\profile.json'))
+        Assert-Equal 'exam-sample' ($profileFile | ConvertFrom-Json).profileId 'state\profile.json bevat het profiel'
+        Assert-True (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applied-profile.json')) 'het profiel is toegepast'
+        Assert-True (Test-Path -LiteralPath (Join-Path $environment.Root 'state\firewall-expected.json')) 'de verwachte firewallregels staan er'
+        Assert-Equal 3 @(Get-ChildItem -LiteralPath $environment.CiActive -Filter '*.cip').Count 'de twee basisbeleiden en de aanvulling zijn gekopieerd voor de herstart'
+        Assert-True (Test-Path -LiteralPath (Join-Path $environment.Gpo 'Machine\Registry.pol')) 'beleid van de computer'
+        Assert-True (Test-Path -LiteralPath (Join-Path $environment.GpoUsers 'S-1-5-32-545\User\Registry.pol')) 'beleid voor niet-beheerders'
+
+        Assert-Equal 'Stopped/Disabled' ($setup.Services.States['winrm'].Status + '/' + $setup.Services.States['winrm'].StartType) 'WinRM uit'
+        Assert-Equal 'Stopped/Disabled' ($setup.Services.States['seclogon'].Status + '/' + $setup.Services.States['seclogon'].StartType) 'Secondary Logon uit'
+        Assert-Equal 1 $environment.Clock.Disables 'de taak is een keer uitgezet'
+
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))
+        Assert-True ($log -cmatch '\A[\x20-\x7e\r\n]+\z') 'logboek in ASCII'
+        Assert-True ($log -match 'pas na de herstart actief') 'het logboek noemt wat pas na de herstart actief is'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: is alles al actief, dan is er geen herstart nodig' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        Set-EnvironmentEffective -Environment $environment
+        $setup = New-FirstBootProviders -Environment $environment
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'success' $state.result 'geslaagd'
+        Assert-True ($state.pendingReboot -eq $false) 'geen pendingReboot'
+        Assert-Equal 0 @($state.pending).Count 'niets in afwachting'
+        Assert-Equal 'ok' (@($state.steps | Where-Object { $_.name -eq 'self-check' })[0]).code 'de eigen controle meldt ok'
+        Assert-Equal '2026-12-21T11:55:00Z' $state.bootTime 'de opstarttijd staat er ook dan'
+        Assert-True ($result.Text -notmatch 'Pas na een herstart') 'de melding zegt niets over een herstart'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: elk deel dat pas na de herstart actief wordt, staat apart in pending; een onleesbare staat telt als in afwachting' -Action {
+    $cases = @(
+        @{ Name = 'alleen applicatiecontrole van de toegestane lijst'; Expect = 'appcontrol-allow'; Setup = { param($e) $e.AppControl = New-RuntimeAppControlState -AllowActive $false } },
+        @{ Name = 'alleen de verbodslijst'; Expect = 'appcontrol-deny'; Setup = { param($e) $e.AppControl = New-RuntimeAppControlState -DenyActive $false } },
+        @{ Name = 'de aanvulling van het pakket'; Expect = 'appcontrol-allow'; Setup = { param($e) $e.AppControl = New-RuntimeAppControlState -PacksActive $false } },
+        @{ Name = 'een basisbeleid in auditmodus'; Expect = 'appcontrol-deny'; Setup = { param($e) $e.AppControl = New-RuntimeAppControlState -DenyMode 'audit' } },
+        @{ Name = 'Application Identity draait nog niet'; Expect = 'applocker-service'; Setup = { param($e) $e.AppLockerStatus = 'Stopped' } },
+        @{ Name = 'het beleid van de computer is nog niet verwerkt'; Expect = 'group-policy'; Setup = { param($e) $e.GroupPolicyApplied = $false } }
+    )
+    foreach ($case in $cases) {
+        $environment = New-FirstBootEnvironment
+        try {
+            Set-EnvironmentEffective -Environment $environment
+            & $case.Setup $environment
+            $setup = New-FirstBootProviders -Environment $environment
+            $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+            Assert-Equal 0 $result.Exit ($case.Name + ': ' + $result.Text)
+            $state = Read-FirstBootState -Environment $environment
+            Assert-Equal 'success' $state.result ($case.Name + ': geslaagd')
+            Assert-True ($state.pendingReboot -eq $true) ($case.Name + ': pendingReboot')
+            Assert-Equal $case.Expect (@($state.pending) -join ',') ($case.Name + ': pending')
+        }
+        finally {
+            Remove-FirstBootEnvironment -Environment $environment
+        }
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        Set-EnvironmentEffective -Environment $environment
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['AppControl'] = { param($Profile) throw 'CiTool ontbreekt' }
+        $setup.Providers['BootTime'] = { throw 'cim stuk' }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('een onleesbare staat maakt de eerste start niet mislukt: ' + $result.Text)
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'appcontrol-allow,appcontrol-deny' (@($state.pending) -join ',') 'onleesbaar telt als in afwachting; de probe controleert het na de herstart'
+        Assert-Equal '2026-12-21T12:00:00Z' $state.bootTime 'zonder opstarttijd telt het moment van de controle, zodat een herstart daarna altijd later is'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: een tweede keer na het succes doet niets meer' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $first = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $first.Exit 'eerste keer'
+        $before = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\first-boot.json'))
+        $environment.Events.Clear()
+        $environment.Clock.Fetches = 0
+        $environment.Clock.Applies = 0
+        $second = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $second.Exit 'tweede keer'
+        Assert-Equal 0 $environment.Clock.Fetches 'geen metadata-service'
+        Assert-Equal 0 $environment.Clock.Applies 'geen apply-profile'
+        Assert-Equal 0 @($environment.Events | Where-Object { $_ -like 'stop *' -or $_ -eq 'join' }).Count 'geen diensten en geen join'
+        Assert-Equal $before ([IO.File]::ReadAllText((Join-Path $environment.Root 'state\first-boot.json'))) 'de staat is gelijk gebleven'
+        Assert-True ($second.Text -match 'al geslaagd') 'melding'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: wacht begrensd op de Entra-join en leest het profiel pas daarna' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $calls = $environment.Clock
+        $setup.Providers['JoinTest'] = { $calls.JoinCalls++; [void] $environment.Events.Add('join'); ($calls.JoinCalls -ge 3) }.GetNewClosure()
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        Assert-Equal 3 $environment.Clock.JoinCalls 'drie keer gevraagd'
+        Assert-Equal 2 $environment.Clock.Sleeps 'twee keer gewacht'
+        Assert-True ((Get-EventIndex -Events $environment.Events -Name 'fetch') -gt 2) 'de metadata-service komt na de laatste join-controle'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment -Joined $false
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply -JoinTimeoutSeconds 60
+        Assert-Equal 1 $result.Exit 'time-out: afsluitcode 1'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'failed' $state.result 'mislukt'
+        Assert-Equal 'entra-join-timeout' $state.failure 'code'
+        Assert-True ($state.pendingReboot -eq $false) 'een mislukte eerste start meldt geen pendingReboot'
+        Assert-Equal 0 $environment.Clock.Fetches 'de metadata-service is niet gelezen zonder join'
+        Assert-True ($environment.Clock.Sleeps -le 4) 'begrensd aantal keren wachten'
+        Assert-Equal 0 $environment.Clock.Disables 'de taak blijft aan zodat de volgende start het opnieuw probeert'
+
+        $setup = New-FirstBootProviders -Environment $environment -Joined $true
+        $again = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $again.Exit ('hervatten slaagt: ' + $again.Text)
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'success' $state.result 'daarna geslaagd'
+        Assert-Equal 2 $state.attempts 'tweede poging'
+        Assert-Equal '2026-12-21T12:00:00Z' $state.startedTime 'de starttijd van de eerste poging blijft'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: een ontbrekend of ongeldig profiel geeft een mislukte staat en de VM wordt nooit gereed' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['Fetcher'] = { param($Uri, $Seconds) [pscustomobject]@{ Status = 404; Body = '' } }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'geen profiel: afsluitcode 1'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'failed' $state.result 'mislukt'
+        Assert-Equal 'profile-missing' $state.failure 'code'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\profile.json'))) 'er is geen profiel weggeschreven'
+        Assert-Equal 0 @($environment.Events | Where-Object { $_ -like 'stop *' }).Count 'diensten zijn niet aangeraakt'
+        Assert-Equal 0 $environment.Clock.Applies 'niets toegepast'
+        Assert-Equal 0 $environment.Clock.Disables 'taak blijft aan'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $cases = @(
+        @{ Name = 'buiten het plafond'; Json = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["evil.example.org"]}'; Code = 'profile-invalid' },
+        @{ Name = 'met argumenten'; Json = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[],"arguments":["/c","calc"]}'; Code = 'profile-invalid' },
+        @{ Name = 'startpagina buiten de websites'; Json = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"],"startPage":"https://docs.example.nl/"}'; Code = 'profile-invalid' },
+        @{ Name = 'geen JSON'; Json = 'dit is geen json'; Code = 'profile-not-json' }
+    )
+    foreach ($case in $cases) {
+        $environment = New-FirstBootEnvironment
+        try {
+            $userData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($case.Json))
+            $setup = New-FirstBootProviders -Environment $environment -UserData $userData
+            $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+            Assert-Equal 1 $result.Exit ($case.Name + ': afsluitcode 1')
+            $state = Read-FirstBootState -Environment $environment
+            Assert-Equal $case.Code $state.failure ($case.Name + ': code')
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\profile.json'))) ($case.Name + ': niets weggeschreven')
+            Assert-Equal 0 $environment.Clock.Applies ($case.Name + ': niets toegepast')
+        }
+        finally {
+            Remove-FirstBootEnvironment -Environment $environment
+        }
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        Remove-Item -LiteralPath (Join-Path $environment.Root 'policy\ceiling.json')
+        $setup = New-FirstBootProviders -Environment $environment
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'zonder plafond: afsluitcode 1'
+        Assert-Equal 'ceiling-missing' (Read-FirstBootState -Environment $environment).failure 'zonder plafond kan het profiel niet worden gecontroleerd'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: hervatten na een fout leest het vastgelegde profiel niet opnieuw' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $failingApply = { param($ApplyRoot, $ApplyLibPath) return 1 }
+        $setup.Providers['ApplyProfile'] = $failingApply
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'apply-profile mislukt'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'apply-profile-failed' $state.failure 'code'
+        Assert-Equal 'failed' $state.result 'mislukt'
+        Assert-Equal 1 $environment.Clock.Fetches 'een keer gelezen'
+        Assert-True (Test-Path -LiteralPath (Join-Path $environment.Root 'state\profile.json')) 'profiel is vastgelegd'
+        Assert-Equal 0 $environment.Clock.Disables 'taak blijft aan'
+
+        $setup2 = New-FirstBootProviders -Environment $environment
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup2.Providers -Apply
+        Assert-Equal 0 $result.Exit ('hervatten slaagt: ' + $result.Text)
+        Assert-Equal 1 $environment.Clock.Fetches 'de metadata-service is niet opnieuw gelezen'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'success' $state.result 'geslaagd'
+        Assert-Equal 2 $state.attempts 'tweede poging'
+        $profileStep = @($state.steps | Where-Object { $_.name -eq 'profile' })[0]
+        Assert-Equal 'reused' $profileStep.code 'profiel hergebruikt'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: een dienst die niet uit wil, luisterende WinRM-poorten en te veel pogingen stoppen de eerste start' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $stubborn = @{
+            Get     = { param($ServiceName) [pscustomobject]@{ Name = $ServiceName; Exists = $true; Status = 'Running'; StartType = 'Automatic' } }
+            Stop    = { param($ServiceName) }
+            Disable = { param($ServiceName) }
+        }
+        $setup.Providers['Service'] = $stubborn
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'dienst blijft draaien'
+        Assert-Equal 'service-winrm' (Read-FirstBootState -Environment $environment).failure 'code'
+        Assert-Equal 0 $environment.Clock.Applies 'apply-profile is niet aangeroepen'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['Listeners'] = { , @(135, 5985) }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'poort 5985 luistert'
+        Assert-Equal 'winrm-listening' (Read-FirstBootState -Environment $environment).failure 'code'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        $existing = '{"schemaVersion":1,"result":"failed","attempts":5,"startedTime":"2026-12-21T11:00:00Z","finishedTime":"2026-12-21T11:30:00Z","profileId":null,"profileSha256":null,"failure":"entra-join-timeout","steps":[],"checks":{}}'
+        [IO.File]::WriteAllText((Join-Path $environment.Root 'state\first-boot.json'), $existing)
+        $setup = New-FirstBootProviders -Environment $environment
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply -MaxAttempts 5
+        Assert-Equal 1 $result.Exit 'te veel pogingen'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'attempts-exhausted' $state.failure 'code'
+        Assert-Equal 6 $state.attempts 'poging zes'
+        Assert-Equal 0 $environment.Clock.JoinCalls 'er is niets meer geprobeerd'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: de eigen controle meldt een afwijking en dan is de eerste start mislukt' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['FirewallProfiles'] = { , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'Allow' },
+                [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultOutboundAction = 'Block' },
+                [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultOutboundAction = 'Block' }) }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'firewall niet standaard dicht'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'self-check-failed' $state.failure 'code'
+        Assert-True ($state.checks.firewallDefaultBlock -eq $false) 'de afwijkende controle staat in de staat'
+        Assert-True ($state.checks.winrmClosed -eq $true) 'de goede controles ook'
+        Assert-True ($state.pendingReboot -eq $false) 'geen pendingReboot bij een mislukte eigen controle'
+        Assert-Equal 0 $environment.Clock.Disables 'de taak blijft aan'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['FirewallRules'] = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1', 'ingebouwde-regel') }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'een extra regel'
+        Assert-True ((Read-FirstBootState -Environment $environment).checks.firewallRulesMatch -eq $false) 'firewallRulesMatch onwaar'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        $environment.AppLockerStartType = 'Manual'
+        $setup = New-FirstBootProviders -Environment $environment
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'Application Identity staat niet op automatisch: hij start na de herstart niet'
+        Assert-True ((Read-FirstBootState -Environment $environment).checks.appLockerAutoStart -eq $false) 'appLockerAutoStart onwaar'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['AppLockerHash'] = { 'f' * 64 }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'het effectieve AppLocker-beleid wijkt af van wat is vastgelegd'
+        Assert-True ((Read-FirstBootState -Environment $environment).checks.appLockerRulesMatch -eq $false) 'appLockerRulesMatch onwaar'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        $environment.ApplyActive = Join-Path $environment.Workspace 'ergens-anders'
+        $setup = New-FirstBootProviders -Environment $environment
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'de beleidsbestanden staan niet waar de eerste start ze verwacht'
+        Assert-True ((Read-FirstBootState -Environment $environment).checks.cipStaged -eq $false) 'cipStaged onwaar'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $layerChecks = @{ Machine = 'machinePolicyStaged'; NonAdmin = 'nonAdminPolicyStaged' }
+    foreach ($layer in 'Machine', 'NonAdmin') {
+        $environment = New-FirstBootEnvironment
+        try {
+            $setup = New-FirstBootProviders -Environment $environment
+            $gpo = $environment.Gpo
+            $gpoUsers = $environment.GpoUsers
+            $root = $environment.Root
+            $setup.Providers['PolicyFiles'] = {
+                param($Profile)
+                $files = Get-RisePolicyFiles -Profile $Profile -PolicyRoot (Join-Path $root 'policy') -GroupPolicyRoot $gpo -GroupPolicyUsersRoot $gpoUsers
+                if ($layer -eq 'Machine') { $files.MachineActual = $null } else { $files.NonAdminActual = $null }
+                return $files
+            }.GetNewClosure()
+            $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+            Assert-Equal 1 $result.Exit ("laag $layer ontbreekt")
+            $checks = (Read-FirstBootState -Environment $environment).checks
+            Assert-True ($checks.($layerChecks[$layer]) -eq $false) "de controle van laag $layer is onwaar"
+            $other = @($layerChecks.Values | Where-Object { $_ -ne $layerChecks[$layer] })[0]
+            Assert-True ($checks.$other -eq $true) 'de controle van de andere laag blijft waar'
+        }
+        finally {
+            Remove-FirstBootEnvironment -Environment $environment
+        }
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: zonder de twee beleidsmodules mislukt de eerste start met een duidelijke code' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        Remove-Item -LiteralPath (Join-Path $environment.Lib 'RisePolicy.psm1')
+        $setup = New-FirstBootProviders -Environment $environment
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'module ontbreekt'
+        Assert-Equal 'modules-missing' (Read-FirstBootState -Environment $environment).failure 'code'
+        Assert-Equal 0 $environment.Clock.Fetches 'niets gelezen'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: de code registreert de host niet en herstart de machine niet' -Action {
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($firstBootScript, [ref] $tokens, [ref] $errors)
+    Assert-Equal 0 $errors.Count 'syntaxis'
+    $forbidden = '(?i)restart|shutdown|stop-computer|msiexec|register-host|REGISTRATIONTOKEN|Start-Process'
+    $commands = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true))
+    foreach ($command in $commands) {
+        $name = $command.GetCommandName()
+        if ($name) { Assert-True ($name -notmatch $forbidden) "first-boot.ps1 roept $name niet aan" }
+    }
+    $strings = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true))
+    foreach ($string in $strings) {
+        Assert-True ($string.Value -notmatch '(?i)restart-computer|shutdown\.exe|msiexec|REGISTRATIONTOKEN') ("tekst in de code wijst op herstarten of registreren: " + $string.Value)
+    }
+}
+
+Invoke-ImageTest -Name 'Install-FirstBootTask: plan toont de taak, -Apply registreert hem' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        $lib = Join-Path $workspace 'lib'
+        New-RuntimeLib -Path $lib
+        $registered = New-Object System.Collections.Generic.List[string]
+        $registrar = { param($Name, $TaskXml) [void] $registered.Add($Name + '|' + $TaskXml.Length) }.GetNewClosure()
+
+        $plan = @(& $installScript -LibPath $lib -Providers @{ Register = $registrar })
+        Assert-Equal 0 $LASTEXITCODE 'plan: afsluitcode 0'
+        $planText = $plan -join "`n"
+        Assert-Equal 0 $registered.Count 'plan registreert niets'
+        Assert-True ($planText -match 'Plan \(er wordt niets gewijzigd\)') 'het is een plan'
+        foreach ($needle in 'S-1-5-18', 'HighestAvailable', 'BootTrigger', 'RestartOnFailure', 'first-boot.ps1', '<Count>3</Count>') {
+            Assert-True ($planText.Contains($needle)) "plan toont $needle"
+        }
+
+        $applied = @(& $installScript -LibPath $lib -Apply -Providers @{ Register = $registrar })
+        Assert-Equal 0 $LASTEXITCODE '-Apply: afsluitcode 0'
+        Assert-Equal 1 $registered.Count 'een registratie'
+        Assert-True ($registered[0] -like 'RISE First Boot|*') 'taaknaam'
+        Assert-True (($applied -join ' ') -match 'geregistreerd') 'melding'
+
+        $failing = { param($Name, $TaskXml) throw 'geen toegang' }
+        $failed = @(& $installScript -LibPath $lib -Apply -Providers @{ Register = $failing })
+        Assert-Equal 1 $LASTEXITCODE 'fout bij registreren: afsluitcode 1'
+        Assert-True (($failed -join ' ') -match 'Taak niet geregistreerd') 'foutmelding'
+    }
+    finally {
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Write-TestSummary

@@ -1,0 +1,441 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+. (Join-Path $PSScriptRoot 'Test-RuntimeContract.vm.ps1')
+
+$applyScript = Join-Path $script:RuntimePayload 'scripts\apply-profile.ps1'
+$machinePol = 'Machine\Registry.pol'
+$nonAdminPol = 'S-1-5-32-545\User\Registry.pol'
+$edgeKey = 'SOFTWARE\Policies\Microsoft\Edge'
+$appPath = 'C:\Program Files\RISE Testapp\testapp.exe'
+$childPath = 'C:\Program Files\RISE Testapp\helper\testhelper.exe'
+
+function New-ApplyEnvironment {
+    $workspace = New-RuntimeWorkspace
+    $root = Join-Path $workspace 'RISE'
+    $shellHash = New-RuntimeRoot -Path $root -WithProfile
+    $lib = Join-Path $workspace 'lib'
+    New-RuntimeLib -Path $lib
+    return @{
+        Workspace = $workspace
+        Root      = $root
+        Lib       = $lib
+        Gpo       = (Join-Path $workspace 'GroupPolicy')
+        GpoUsers  = (Join-Path $workspace 'GroupPolicyUsers')
+        Active    = (Join-Path $workspace 'CiActive')
+        Shell     = (Join-Path $root 'shell\RiseShell.exe')
+        ShellHash = $shellHash
+        Seen      = @{ AppLocker = (New-Object System.Collections.Generic.List[string]); Xml = $null; Plans = (New-Object System.Collections.Generic.List[object]); Refresh = 0 }
+    }
+}
+
+function Remove-ApplyEnvironment {
+    param($Environment)
+    Set-RiseRoot -Path 'C:\RISE'
+    Remove-RuntimeWorkspace -Path $Environment.Workspace
+}
+
+function Invoke-Apply {
+    param(
+        $Environment,
+        [switch] $Apply,
+        [switch] $SkipUnresolved,
+        [scriptblock] $PathTester,
+        [scriptblock] $Resolver,
+        [scriptblock] $AppLockerRunner,
+        [scriptblock] $FirewallApplier
+    )
+    $seen = $Environment.Seen
+    $seen.AppLocker.Clear()
+    $seen.Plans.Clear()
+    if ($null -eq $Resolver) { $Resolver = { param($HostName) return '192.0.2.10' } }
+    if ($null -eq $PathTester) { $PathTester = { param($Path, $Type) $true } }
+    if ($null -eq $AppLockerRunner) {
+        $AppLockerRunner = {
+            param($Action, $Arguments)
+            $seen.AppLocker.Add($Action)
+            if ($Action -eq 'set-policy') { $seen.Xml = [string] $Arguments['Xml'] }
+            if ($Action -eq 'local-policy') { return $seen.Xml }
+            return 'ok'
+        }.GetNewClosure()
+    }
+    if ($null -eq $FirewallApplier) { $FirewallApplier = { param($Plan) $seen.Plans.Add($Plan) }.GetNewClosure() }
+    $refresh = { $seen.Refresh++; return 0 }.GetNewClosure()
+    $arguments = @{
+        Root                 = $Environment.Root
+        LibPath              = $Environment.Lib
+        GroupPolicyRoot      = $Environment.Gpo
+        GroupPolicyUsersRoot = $Environment.GpoUsers
+        ActivePolicyDirectory = $Environment.Active
+        ShellPath            = $Environment.Shell
+        ShellHash            = ('c' * 64)
+        Resolver             = $Resolver
+        PathTester           = $PathTester
+        PolicyRefresh        = $refresh
+        AppLockerRunner      = $AppLockerRunner
+        FirewallApplier      = $FirewallApplier
+    }
+    if ($Apply) { $arguments['Apply'] = $true }
+    if ($SkipUnresolved) { $arguments['SkipUnresolved'] = $true }
+    $output = & $applyScript @arguments
+    return [pscustomobject]@{ Exit = $LASTEXITCODE; Lines = @($output); Text = (@($output) -join "`n") }
+}
+
+function Reset-ApplyOutputs {
+    param($Environment)
+    foreach ($path in $Environment.Gpo, $Environment.GpoUsers, $Environment.Active) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+    foreach ($name in 'applocker.sha256', 'firewall-expected.json', 'applied-profile.json') {
+        $path = Join-Path $Environment.Root ('state\' + $name)
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    }
+}
+
+function Get-PolEntry {
+    param($Settings, [string] $Key, [string] $Name)
+    return @($Settings | Where-Object { $_.key -ieq $Key -and $_.name -ieq $Name }) | Select-Object -First 1
+}
+
+function Read-TestLayer {
+    param([string] $Path, [string] $Scope)
+    return @(Read-RiseRegistryPol -Path $Path -Scope $Scope)
+}
+
+function Write-TestLayer {
+    param([string] $Path, [string] $Scope, [object[]] $Settings)
+    Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RisePolicy.psm1')
+    $null = ConvertTo-RiseRegistryPol -Settings $Settings -Scope $Scope -Path $Path
+}
+
+Invoke-ImageTest -Name 'apply-profile: het plan schrijft op wat er zou gebeuren en wijzigt niets' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $result = Invoke-Apply -Environment $environment
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        Assert-True ($result.Text -match 'apply-profile\.ps1 \(plan\)') 'het is een plan'
+        Assert-True ($result.Text.Contains((Join-Path $environment.Gpo $machinePol))) 'het plan noemt het pad van Registry.pol van de computer'
+        Assert-True ($result.Text.Contains((Join-Path $environment.GpoUsers $nonAdminPol))) 'het plan noemt het pad van Registry.pol voor niet-beheerders'
+        Assert-True ($result.Text -match 'gpupdate /target:computer /force') 'het plan noemt de beleidsverversing'
+        Assert-True ($result.Text -match 'startpagina https://exam\.example\.nl/start') 'het plan noemt de startpagina van het profiel'
+        foreach ($name in 'rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1') { Assert-True ($result.Text.Contains($name)) "het plan noemt de verwachte firewallregel $name" }
+        Assert-True ($result.Text -match 'plan: Maak regel rise-edge-sites-1') 'het plan toont de stappen van het firewallplan'
+        foreach ($name in 'base-allow', 'base-deny', 'rise-testapp') { Assert-True ($result.Text -match ('applicatiecontrole: \w+ ' + $name + ': copy \(plan\)')) "het plan noemt het beleidsbestand $name" }
+        Assert-True ($result.Text -match 'AppLocker: 2 programma') 'het plan noemt de programma''s voor AppLocker: het startbestand en het kindproces'
+        foreach ($line in $result.Lines) { Assert-True (([string] $line) -cmatch '\A[\x20-\x7e]{0,400}\z') 'ASCII en niet te lang' }
+
+        foreach ($path in 'state\applocker.sha256', 'state\firewall-expected.json', 'state\applied-profile.json', 'logs') {
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root $path))) "$path bestaat niet na een plan"
+        }
+        foreach ($path in $environment.Gpo, $environment.GpoUsers, $environment.Active) {
+            Assert-True (-not (Test-Path -LiteralPath $path)) "$path is niet aangemaakt"
+        }
+        Assert-Equal 0 $environment.Seen.Refresh 'geen beleidsverversing'
+        Assert-Equal 0 $environment.Seen.AppLocker.Count 'AppLocker is niet aangeroepen'
+        Assert-Equal 0 $environment.Seen.Plans.Count 'de firewall is niet aangepast'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: met -Apply worden de beleidsbestanden, AppLocker, beide lagen van het beleid, de firewall en de staat geschreven' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        Assert-True ($result.Text -match 'toegepast') 'meldt dat het profiel is toegepast'
+        Assert-Equal 1 $environment.Seen.Refresh 'een beleidsverversing'
+
+        # Applicatiecontrole: twee basisbeleiden en de aanvulling van het pakket, bytegelijk aan de bron.
+        $policy = Join-Path $environment.Root 'policy\appcontrol'
+        $sourceHashes = @(
+            (Get-RiseFileSha256 -Path (Join-Path $policy 'base-allow.cip')),
+            (Get-RiseFileSha256 -Path (Join-Path $policy 'base-deny.cip')),
+            (Get-RiseFileSha256 -Path (Join-Path $policy 'packs\rise-testapp.cip'))
+        )
+        $copied = @(Get-ChildItem -LiteralPath $environment.Active -Filter '*.cip' | ForEach-Object { Get-RiseFileSha256 -Path $_.FullName })
+        Assert-Equal 3 $copied.Count 'drie beleidsbestanden in de map CiPolicies\Active van de test'
+        foreach ($hash in $sourceHashes) { Assert-True ($copied -contains $hash) 'elk beleidsbestand is bytegelijk gekopieerd' }
+        Assert-Equal 3 @(Get-ChildItem -LiteralPath $environment.Active -Filter '{*}.cip').Count 'de bestandsnaam is het beleids-ID tussen accolades'
+
+        # AppLocker: de stappen van Set-RiseAppLockerPolicy, de regels en de vingerafdruk.
+        Assert-Equal 'validate-policy,appid-auto,set-policy,local-policy' ($environment.Seen.AppLocker -join ',') 'de stappen van AppLocker'
+        $applockerXml = [xml] $environment.Seen.Xml
+        $exe = $applockerXml.SelectSingleNode('//RuleCollection[@Type="Exe"]')
+        $paths = @($exe.SelectNodes('FilePathRule/Conditions/FilePathCondition') | ForEach-Object { $_.GetAttribute('Path') })
+        Assert-True ($paths -contains $appPath) 'regel voor het startbestand van de applicatie'
+        Assert-True ($paths -contains $childPath) 'regel voor het kindproces van het pakket'
+        Assert-True (@($paths | Where-Object { $_ -like '*Program Files*\*' -and $_ -notlike '*RISE Testapp*' }).Count -eq 0) 'geen standaardregel voor heel Program Files'
+        $hashRules = @($exe.SelectNodes('FileHashRule/Conditions/FileHashCondition/FileHash'))
+        Assert-Equal 1 $hashRules.Count 'een hash-regel: de RISE-shell'
+        Assert-Equal 'RiseShell.exe' $hashRules[0].GetAttribute('SourceFileName') 'de hash-regel is voor de shell'
+        $fingerprint = (Get-RiseAppLockerSummary -Xml $environment.Seen.Xml).Fingerprint
+        Assert-Equal ($fingerprint + "`r`n") ([IO.File]::ReadAllText((Join-Path $environment.Root 'state\applocker.sha256'))) 'vingerafdruk van het AppLocker-beleid vastgelegd'
+
+        # Beide lagen van het lokale beleid.
+        $machine = Read-TestLayer -Path (Join-Path $environment.Gpo $machinePol) -Scope machine
+        Assert-Equal ([int64] 1) (Get-PolEntry $machine 'SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot').value 'vaste instelling van de build in de laag van de computer'
+        Assert-Equal 'https://.exam.example.nl' (Get-PolEntry $machine "$edgeKey\URLAllowlist" '1').value 'website van het profiel'
+        Assert-Equal '*' (Get-PolEntry $machine "$edgeKey\URLBlocklist" '1').value 'al het andere geblokkeerd'
+        Assert-Equal 'https://exam.example.nl/start' (Get-PolEntry $machine $edgeKey 'HomepageLocation').value 'startpagina van het profiel (niet de eerste website)'
+        Assert-Equal 'https://exam.example.nl/start' (Get-PolEntry $machine "$edgeKey\RestoreOnStartupURLs" '1').value 'startpagina bij het starten'
+        Assert-True ($null -eq (Get-PolEntry $machine 'Software\Policies\Microsoft\Windows NT\Terminal Services' 'WorkDirectory')) 'geen instelling van de laag voor niet-beheerders in de laag van de computer'
+        $nonAdmin = Read-TestLayer -Path (Join-Path $environment.GpoUsers $nonAdminPol) -Scope nonadmin
+        Assert-Equal 'C:\RISE' (Get-PolEntry $nonAdmin 'Software\Policies\Microsoft\Windows NT\Terminal Services' 'WorkDirectory').value 'instelling voor niet-beheerders'
+        Assert-True ($null -eq (Get-PolEntry $nonAdmin "$edgeKey\URLAllowlist" '1')) 'geen Edge-lijst in de laag voor niet-beheerders'
+        foreach ($path in (Join-Path $environment.Gpo $machinePol), (Join-Path $environment.GpoUsers $nonAdminPol)) {
+            Assert-True (-not (Test-Path -LiteralPath ($path + '.new'))) 'de tijdelijke .new is weg'
+        }
+
+        # Firewall: het plan is toegepast en de verwachte namen zijn alleen de regels die het plan maakt.
+        Assert-Equal 1 $environment.Seen.Plans.Count 'het firewallplan is toegepast'
+        $created = @($environment.Seen.Plans[0] | Where-Object { $_.Operation -ceq 'CreateRule' } | ForEach-Object { $_.Name })
+        Assert-Equal 'rise-azure-wireserver,rise-edge-sites-1,rise-testapp-license' ($created -join ',') 'de regels van het plan'
+        $expectedJson = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\firewall-expected.json'))
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json $expectedJson -SchemaFile 'firewall-expected.schema.json').Count 'firewall-expected.json volgens het schema'
+        Assert-Equal 'rise-azure-wireserver,rise-edge-sites-1,rise-testapp-license' (@(($expectedJson | ConvertFrom-Json).rules) -join ',') 'verwachte regelnamen'
+
+        $appliedJson = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\applied-profile.json'))
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json $appliedJson -SchemaFile 'applied-profile.schema.json').Count 'applied-profile.json volgens het schema'
+        $applied = $appliedJson | ConvertFrom-Json
+        Assert-Equal (Get-RiseFileSha256 -Path (Join-Path $environment.Root 'state\profile.json')) $applied.profileSha256 'hash van het profiel'
+        Assert-Equal 'exam-sample' $applied.profileId 'profiel-id'
+        Assert-Equal 'exam.example.nl' (@($applied.sites) -join ',') 'websites'
+
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\apply-profile.log'))
+        Assert-True ($log -cmatch '\A[\x20-\x7e\r\n]+\z') 'logboek in ASCII'
+
+        # Een tweede keer geeft hetzelfde.
+        $firstMachine = [IO.File]::ReadAllBytes((Join-Path $environment.Gpo $machinePol))
+        $firstNonAdmin = [IO.File]::ReadAllBytes((Join-Path $environment.GpoUsers $nonAdminPol))
+        $second = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $second.Exit 'een tweede keer toepassen gaat goed'
+        Assert-True ($second.Text -match 'applicatiecontrole: \w+ base-allow: none') 'de beleidsbestanden zijn al gelijk: geen kopie'
+        Assert-Equal ([BitConverter]::ToString($firstMachine)) ([BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $environment.Gpo $machinePol)))) 'Registry.pol van de computer blijft gelijk'
+        Assert-Equal ([BitConverter]::ToString($firstNonAdmin)) ([BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $environment.GpoUsers $nonAdminPol)))) 'Registry.pol voor niet-beheerders blijft gelijk'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: bestaand beleid blijft staan, lijsten worden vervangen en de startpagina van een eerder profiel verdwijnt' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $profilePath = Join-Path $environment.Root 'state\profile.json'
+        [IO.File]::WriteAllText($profilePath, '{"schemaVersion":1,"profileId":"exam-sample","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"]}')
+        Write-TestLayer -Path (Join-Path $environment.Gpo $machinePol) -Scope machine -Settings @(
+            [pscustomobject]@{ scope = 'machine'; key = "$edgeKey\URLAllowlist"; name = '1'; type = 'String'; value = 'oud.example.nl' },
+            [pscustomobject]@{ scope = 'machine'; key = "$edgeKey\URLAllowlist"; name = '2'; type = 'String'; value = 'nog-een-oude.example.nl' },
+            [pscustomobject]@{ scope = 'machine'; key = "$edgeKey\RestoreOnStartupURLs"; name = '1'; type = 'String'; value = 'https://oud.example.nl/' },
+            [pscustomobject]@{ scope = 'machine'; key = $edgeKey; name = 'HomepageLocation'; type = 'String'; value = 'https://oud.example.nl/' },
+            [pscustomobject]@{ scope = 'machine'; key = $edgeKey; name = 'RestoreOnStartup'; type = 'DWord'; value = 4 },
+            [pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Overig'; name = 'Blijft'; type = 'DWord'; value = 1 },
+            [pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Overig'; name = 'Lijst'; type = 'MultiString'; value = @('een', 'twee') }
+        )
+        Write-TestLayer -Path (Join-Path $environment.GpoUsers $nonAdminPol) -Scope nonadmin -Settings @(
+            [pscustomobject]@{ scope = 'nonadmin'; key = 'Software\Policies\Overig'; name = 'BlijftOok'; type = 'String'; value = 'ja' },
+            [pscustomobject]@{ scope = 'nonadmin'; key = 'Software\Policies\Microsoft\Windows NT\Terminal Services'; name = 'WorkDirectory'; type = 'String'; value = 'D:\oud' }
+        )
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        $machine = Read-TestLayer -Path (Join-Path $environment.Gpo $machinePol) -Scope machine
+        Assert-Equal ([int64] 1) (Get-PolEntry $machine 'SOFTWARE\Policies\Overig' 'Blijft').value 'een andere instelling blijft'
+        Assert-Equal 'een,twee' ((Get-PolEntry $machine 'SOFTWARE\Policies\Overig' 'Lijst').value -join ',') 'een MultiString blijft heel'
+        Assert-Equal 'https://.exam.example.nl' (Get-PolEntry $machine "$edgeKey\URLAllowlist" '1').value 'de nieuwe website staat erin'
+        Assert-True ($null -eq (Get-PolEntry $machine "$edgeKey\URLAllowlist" '2')) 'de oude lijst is helemaal vervangen'
+        Assert-True ($null -eq (Get-PolEntry $machine $edgeKey 'HomepageLocation')) 'de startpagina van een eerder profiel is weg'
+        Assert-True ($null -eq (Get-PolEntry $machine $edgeKey 'RestoreOnStartup')) 'RestoreOnStartup van een eerder profiel is weg'
+        Assert-True ($null -eq (Get-PolEntry $machine "$edgeKey\RestoreOnStartupURLs" '1')) 'de startlijst van een eerder profiel is weg'
+        $nonAdmin = Read-TestLayer -Path (Join-Path $environment.GpoUsers $nonAdminPol) -Scope nonadmin
+        Assert-Equal 'ja' (Get-PolEntry $nonAdmin 'Software\Policies\Overig' 'BlijftOok').value 'een bestaande instelling voor niet-beheerders blijft'
+        Assert-Equal 'C:\RISE' (Get-PolEntry $nonAdmin 'Software\Policies\Microsoft\Windows NT\Terminal Services' 'WorkDirectory').value 'de vaste instelling van de build wint van de oude waarde'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: een bestaande laag die niet terug te schrijven is, geeft een fout voordat de firewall verandert' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $path = Join-Path $environment.Gpo $machinePol
+        New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+        # Een Registry.pol met een Binary-waarde (type 3): RisePolicy kan die niet terugschrijven.
+        $bytes = @([byte[]] @(0x50, 0x52, 0x65, 0x67, 1, 0, 0, 0)) + [Text.Encoding]::Unicode.GetBytes('[') + [Text.Encoding]::Unicode.GetBytes("SOFTWARE\Policies\Binair`0") + [Text.Encoding]::Unicode.GetBytes(';') + [Text.Encoding]::Unicode.GetBytes("Waarde`0") + [Text.Encoding]::Unicode.GetBytes(';') + [BitConverter]::GetBytes([int] 3) + [Text.Encoding]::Unicode.GetBytes(';') + [BitConverter]::GetBytes([int] 2) + [Text.Encoding]::Unicode.GetBytes(';') + [byte[]] @(1, 2) + [Text.Encoding]::Unicode.GetBytes(']')
+        [IO.File]::WriteAllBytes($path, [byte[]] $bytes)
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $result.Exit 'afsluitcode 1'
+        Assert-True ($result.Text -match 'stap policy mislukt: pol-unsupported-type') 'de melding noemt de stap en de code'
+        Assert-Equal 0 $environment.Seen.Plans.Count 'de firewall is niet aangepast'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applied-profile.json'))) 'niet als toegepast vastgelegd'
+        Assert-Equal ([BitConverter]::ToString([byte[]] $bytes)) ([BitConverter]::ToString([IO.File]::ReadAllBytes($path))) 'het bestaande bestand is ongemoeid'
+
+        # Een regel om te wissen (naam met **) kan ook niet terug.
+        $text = [Text.Encoding]::Unicode
+        $deleteBytes = @([byte[]] @(0x50, 0x52, 0x65, 0x67, 1, 0, 0, 0)) + $text.GetBytes('[') + $text.GetBytes("SOFTWARE\Policies\Overig`0") + $text.GetBytes(';') + $text.GetBytes("**del.Waarde`0") + $text.GetBytes(';') + [BitConverter]::GetBytes([int] 1) + $text.GetBytes(';') + [BitConverter]::GetBytes([int] 2) + $text.GetBytes(';') + $text.GetBytes(' ') + $text.GetBytes(']')
+        [IO.File]::WriteAllBytes($path, [byte[]] $deleteBytes)
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $result.Exit 'afsluitcode 1 bij een wisregel'
+        Assert-True ($result.Text -match 'pol-unsupported-entry') 'de melding noemt de wisregel'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: zonder startpagina wordt er geen startpagina gezet' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        [IO.File]::WriteAllText((Join-Path $environment.Root 'state\profile.json'), '{"schemaVersion":1,"profileId":"exam-sample","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"]}')
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        Assert-True ($result.Text -match 'startpagina geen') 'het overzicht noemt geen startpagina'
+        $machine = Read-TestLayer -Path (Join-Path $environment.Gpo $machinePol) -Scope machine
+        Assert-Equal 'https://.exam.example.nl' (Get-PolEntry $machine "$edgeKey\URLAllowlist" '1').value 'de websitelijst staat er wel'
+        foreach ($name in 'HomepageLocation', 'HomepageIsNewTabPage', 'NewTabPageLocation', 'RestoreOnStartup') {
+            Assert-True ($null -eq (Get-PolEntry $machine $edgeKey $name)) "geen $name zonder startpagina"
+        }
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: een startpagina buiten de websites van het profiel wordt geweigerd' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        [IO.File]::WriteAllText((Join-Path $environment.Root 'state\profile.json'), '{"schemaVersion":1,"profileId":"exam-sample","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"],"startPage":"https://docs.example.nl/"}')
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $result.Exit 'afsluitcode 1'
+        Assert-True ($result.Text -match 'FOUT: het profiel is ongeldig: start-page-outside-sites') 'de melding noemt de reden'
+        Assert-Equal 0 $environment.Seen.AppLocker.Count 'er is niets gewijzigd'
+        Assert-True (-not (Test-Path -LiteralPath $environment.Gpo)) 'geen beleid geschreven'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: het firewallplan komt eerst; een host zonder adres is een fout voordat er iets verandert, tenzij -SkipUnresolved' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $failing = { param($HostName) if ($HostName -eq 'license.example.nl') { throw 'dns-down' }; return '192.0.2.10' }
+        $result = Invoke-Apply -Environment $environment -Apply -Resolver $failing
+        Assert-Equal 1 $result.Exit 'afsluitcode 1'
+        Assert-True ($result.Text -match 'stap firewall-plan mislukt: .*geen adres voor host license\.example\.nl') 'de melding noemt de stap en de host'
+        Assert-True (-not (Test-Path -LiteralPath $environment.Active)) 'geen beleidsbestanden gekopieerd'
+        Assert-Equal 0 $environment.Seen.AppLocker.Count 'AppLocker is niet aangeroepen'
+        Assert-True (-not (Test-Path -LiteralPath $environment.Gpo)) 'geen beleid geschreven'
+        Assert-Equal 0 $environment.Seen.Plans.Count 'de firewall is niet aangepast'
+
+        $plan = Invoke-Apply -Environment $environment -Resolver $failing
+        Assert-Equal 0 $plan.Exit 'een plan zonder DNS faalt niet'
+        Assert-True ($plan.Text -match 'WAARSCHUWING: het firewallplan is niet te maken') 'het plan waarschuwt'
+
+        $skipped = Invoke-Apply -Environment $environment -Apply -Resolver $failing -SkipUnresolved
+        Assert-Equal 0 $skipped.Exit ('met -SkipUnresolved: ' + $skipped.Text)
+        Assert-True ($skipped.Text -match 'Waarschuwing bij regel rise-testapp-license') 'het plan toont de waarschuwing'
+        $expected = (([IO.File]::ReadAllText((Join-Path $environment.Root 'state\firewall-expected.json'))) | ConvertFrom-Json).rules
+        Assert-Equal 'rise-azure-wireserver,rise-edge-sites-1' (@($expected) -join ',') 'de overgeslagen regel staat niet in de verwachte lijst'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: een pakket met eindpunten maar zonder firewallbestand is een fout' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        Remove-Item -LiteralPath (Join-Path $environment.Root 'policy\firewall\packs\rise-testapp.json')
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $result.Exit 'afsluitcode 1'
+        Assert-True ($result.Text -match 'pack-firewall-missing') 'de melding noemt de reden'
+        Assert-Equal 0 $environment.Seen.AppLocker.Count 'er is niets gewijzigd'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: een ongeldig profiel, een afwijkende shell of een ontbrekend programma wijzigt niets' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $profilePath = Join-Path $environment.Root 'state\profile.json'
+        $original = [IO.File]::ReadAllText($profilePath)
+
+        [IO.File]::WriteAllText($profilePath, $original.Replace('"sites": ["exam.example.nl"]', '"sites": ["evil.example.org"]'))
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $result.Exit 'profiel buiten het plafond: afsluitcode 1'
+        Assert-True ($result.Text -match 'FOUT: het profiel is ongeldig') 'melding'
+        Assert-Equal 0 $environment.Seen.AppLocker.Count 'er is niets aangeroepen'
+        [IO.File]::WriteAllText($profilePath, $original)
+
+        Remove-Item -LiteralPath (Join-Path $environment.Root 'policy\ceiling.json')
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $result.Exit 'zonder plafond: afsluitcode 1'
+        Assert-True ($result.Text -match 'FOUT: het profiel is ongeldig') 'melding zonder plafond'
+        [IO.File]::WriteAllText((Join-Path $environment.Root 'policy\ceiling.json'), '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl","docs.example.nl"]}')
+
+        [IO.File]::WriteAllText($environment.Shell, 'een andere shell')
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $result.Exit 'shell wijkt af van het manifest'
+        Assert-True ($result.Text -match 'komt niet overeen met policy\\manifest\.json') 'melding over de hash'
+        [IO.File]::WriteAllText($environment.Shell, 'nep-shell')
+
+        $result = Invoke-Apply -Environment $environment -Apply -PathTester { param($Path, $Type) $false }
+        Assert-Equal 1 $result.Exit 'startbestand ontbreekt'
+        Assert-True ($result.Text -match 'het programma ontbreekt: .*testapp\.exe') 'melding over het startbestand'
+
+        $result = Invoke-Apply -Environment $environment -Apply -PathTester { param($Path, $Type) $Path -notlike '*testhelper.exe' }
+        Assert-Equal 1 $result.Exit 'kindproces ontbreekt'
+        Assert-True ($result.Text -match 'het programma ontbreekt: .*testhelper\.exe') 'melding over het kindproces'
+
+        Assert-Equal 0 $environment.Seen.AppLocker.Count 'niets aangeroepen na al deze fouten'
+        foreach ($path in 'state\applocker.sha256', 'state\firewall-expected.json', 'state\applied-profile.json') {
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root $path))) "$path bestaat niet na een fout"
+        }
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: een fout in een stap geeft afsluitcode 1 en legt het profiel niet vast als toegepast' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $result = Invoke-Apply -Environment $environment -Apply -FirewallApplier { param($Plan) throw 'firewall-kapot' }
+        Assert-Equal 1 $result.Exit 'fout in de firewall'
+        Assert-True ($result.Text -match 'stap firewall mislukt: firewall-kapot') 'de stap staat in de melding'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applied-profile.json'))) 'niet als toegepast vastgelegd'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\firewall-expected.json'))) 'geen verwachte regels na een fout'
+
+        $broken = { param($Action, $Arguments) if ($Action -eq 'set-policy') { throw 'applocker-kapot' }; return 'ok' }
+        Reset-ApplyOutputs -Environment $environment
+        $result = Invoke-Apply -Environment $environment -Apply -AppLockerRunner $broken
+        Assert-Equal 1 $result.Exit 'fout bij AppLocker'
+        Assert-True ($result.Text -match 'stap applocker mislukt: applocker-kapot') 'de stap staat in de melding'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applocker.sha256'))) 'geen vingerafdruk na een fout'
+        Assert-True (-not (Test-Path -LiteralPath $environment.Gpo)) 'het beleid is niet geschreven na de fout'
+
+        Remove-Item -LiteralPath (Join-Path $environment.Root 'policy\appcontrol\packs\rise-testapp.cip')
+        Reset-ApplyOutputs -Environment $environment
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $result.Exit 'fout bij het klaarzetten van een beleidsbestand'
+        Assert-True ($result.Text -match 'stap appcontrol mislukt') 'de stap staat in de melding'
+        Assert-Equal 0 $environment.Seen.AppLocker.Count 'AppLocker is niet verder gegaan na de fout'
+
+        $empty = Join-Path $environment.Workspace 'leeg'
+        New-Item -ItemType Directory -Path $empty | Out-Null
+        $output = & $applyScript -Root $environment.Root -LibPath $empty
+        Assert-Equal 1 $LASTEXITCODE 'ontbrekende module: afsluitcode 1'
+        Assert-True ((@($output) -join ' ') -match 'FOUT: de module RiseVm is niet te laden') 'melding over de module'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Write-TestSummary
