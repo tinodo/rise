@@ -9,6 +9,12 @@ $script:RuntimeRoot = $null
 $script:RuntimeOwned = $false
 $script:TestCount = 0
 $script:PassedCount = 0
+# The installer has no default regions: the operator names them.
+$script:TestAllowedLocations = @(
+    'westeurope',
+    'swedencentral',
+    'germanywestcentral'
+)
 
 function Assert-True {
     param(
@@ -2193,6 +2199,8 @@ function Invoke-BootstrapScript {
 
         [string] $BudgetEmail,
 
+        [string[]] $AllowedLocation = $script:TestAllowedLocations,
+
         [string] $SubscriptionId =
             '00000000-0000-0000-0000-000000000000',
 
@@ -2208,6 +2216,7 @@ function Invoke-BootstrapScript {
         PlanFile = Get-TestRuntimePath -Name $PlanName
         GitHubRepository = 'owner/repository'
         OwnerGitHubLogin = 'owner'
+        AllowedLocation = $AllowedLocation
         ProviderTimeoutMinutes = 1
     }
     if ($Execute) {

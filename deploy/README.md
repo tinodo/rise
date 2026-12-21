@@ -115,10 +115,13 @@ pwsh -File .\deploy\bootstrap\Install-RiseAzure.ps1 `
   -SubscriptionId '00000000-0000-0000-0000-000000000000' `
   -AllowedSubscriptionsFile '..\allowed-subscriptions.json' `
   -GitHubRepository 'owner/repository' `
-  -OwnerGitHubLogin 'owner'
+  -OwnerGitHubLogin 'owner' `
+  -AllowedLocation 'westeurope','swedencentral'
 ```
 
 Dat is een dry run. Uitvoeren vraagt dezelfde opties plus `-Execute` en `-ConfirmPlanHash '<hash-uit-de-dry-run>'`, en mag alleen op uitdrukkelijke opdracht van de eigenaar. Andere opties:
+
+- `-AllowedLocation` is verplicht. Het zijn de regio's waarin VM's met de tag `workload=rise` mogen komen. De operator noemt ze (kleine letters en cijfers, bijvoorbeeld `westeurope`); het script heeft geen standaardlijst. Spelling en volgorde maken niet uit. De lijst telt mee in de hash van het plan. Geef bij een volgende run dezelfde lijst mee: het script past een bestaand beleid niet aan, en een bestaand beleid met een andere lijst blokkeert de installatie.
 
 - `-FederatedSubject` is alleen nodig als het script het subject van het aanmeldtoken van de GitHub-job niet met zekerheid kan bepalen. Bevat het de numerieke ID's van eigenaar en repository, dan moeten die kloppen met wat GitHub teruggeeft.
 - `-GalleryResourceGroup <namen of ID's>` noemt de resource groups van de bron- en doelgalleries. De rol van Image Builder krijgt alleen op die scopes rechten. Zonder opgave slaat het script die toewijzing over en meldt dat.
@@ -135,7 +138,7 @@ Wat het script wel en niet doet met bestaande objecten:
 
 Lighthouse: `managedByTenants` is de lijst met tenants die het subscription beheren. Het veld `tenantId` noemt per vermelding de tenant. Het script vergelijkt die tenants met de tenant van het aanmeldtoken. Is het token van dezelfde tenant als het subscription, dan gebruikt het script de gewone aanroep voor de roltoewijzingen. Komt het token van een tenant uit die lijst en niet van de tenant van het subscription zelf, dan krijgen de roltoewijzingen voor de twee beheerde identiteiten de eigenschap `delegatedManagedIdentityResourceId`. Het script leest ze dan terug. Lukt de vergelijking niet, of heeft een element geen geldige `tenantId`, dan schrijft het die roltoewijzingen niet. Dat de identiteit daarna werkt, bewijst de installatie niet. Dat toetsen later de proeven P-13 (de pipeline-identiteit) en P-12 (Image Builder) uit het ontwerp.
 
-De bootstrap plant een smalle deny-regel voor getagde RISE-VM's buiten een vaste lijst: `westeurope`, `swedencentral` en `germanywestcentral` (`$script:AllowedLocations` in `Install-RiseAzure.ps1`). Die lijst is een vangnet voor de test-subscription en geen keuze van RISE. Volgens het ontwerp volgen de regio's uit de subnetten die een mens aanwijst. Het beleid weigert een VM in elke regio die niet in de lijst staat, ook in North Europe. Open punt: voor de installatie moet de lijst passen bij de aangewezen subnetten. De proef P-13 gebruikt `francecentral` als negatieve testinvoer: een getagde VM-aanvraag die het beleid moet weigeren. Daarvoor is een regio nodig waarin geen subnet is aangewezen. Of het beleid in Azure zo werkt, is met deze scripts nog niet beproefd.
+De bootstrap plant een smalle deny-regel voor getagde RISE-VM's buiten de regio's die de operator met `-AllowedLocation` noemt. Die lijst is een vangnet voor het subscription en geen keuze van RISE: volgens het ontwerp volgen de regio's van een plan uit de subnetten die een mens aanwijst. Het beleid weigert een VM met de tag `workload=rise` in elke regio die niet in de lijst staat, ook in North Europe als die er niet in staat. Noem daarom alle regio's waar de aangewezen subnetten kunnen liggen. De proef P-13 gebruikt een regio buiten de lijst als negatieve testinvoer: een getagde VM-aanvraag die het beleid moet weigeren. Daarvoor is een regio nodig waarin geen subnet is aangewezen. Of het beleid in Azure zo werkt, is met deze scripts nog niet beproefd.
 
 ## Wat het niet garandeert
 

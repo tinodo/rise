@@ -12,6 +12,11 @@ param(
     [Parameter(Mandatory)]
     [string] $OwnerGitHubLogin,
 
+    [Parameter(Mandatory)]
+    [ValidateCount(1, 100)]
+    [ValidatePattern('^[A-Za-z0-9]+$')]
+    [string[]] $AllowedLocation,
+
     [string] $FederatedSubject,
 
     [string] $IdentityExceptionsFile,
@@ -49,10 +54,13 @@ $script:ImageBuilderRoleName = 'RISE Image Builder'
 $script:PolicyDefinitionName =
     'rise-deny-vm-outside-allowed-regions'
 $script:PolicyAssignmentName = 'rise-allowed-locations'
+# The operator names the regions. They are a safety net for tagged RISE VMs and
+# no choice of RISE itself: the regions of a plan follow from the subnets that
+# a person designates. Spelling and order do not matter.
 $script:AllowedLocations = @(
-    'westeurope',
-    'swedencentral',
-    'germanywestcentral'
+    $AllowedLocation |
+        ForEach-Object { $_.ToLowerInvariant() } |
+        Sort-Object -Unique
 )
 $script:OwnershipTags = @{
     'rise-owner' = 'rise'
@@ -697,6 +705,7 @@ function Get-RiseBootstrapContext {
             galleryResourceGroups = @(
                 $GalleryResourceGroup | Sort-Object -Unique
             )
+            allowedLocations = @($script:AllowedLocations)
             budgetRequested = -not [string]::IsNullOrWhiteSpace($BudgetEmail)
             budgetEmailFingerprint = if (
                 [string]::IsNullOrWhiteSpace($BudgetEmail)
@@ -2132,7 +2141,7 @@ function Get-RiseBootstrapPlan {
         -Type 'PolicyDefinition' `
         -Identifier $script:PolicyDefinitionName `
         -Action $policyDefinitionAction `
-        -Reason 'eigen Indexed-beleid: alleen VM''s met workload=rise buiten de drie regio''s worden geweigerd' `
+        -Reason 'eigen Indexed-beleid: alleen VM''s met workload=rise buiten de opgegeven regiolijst worden geweigerd' `
         -Payload @{ Definition = $desiredPolicy } `
         -Fingerprint $(if ($null -ne $policyDefinition) {
             Get-RiseObjectFingerprint -Value $policyDefinition
@@ -2281,7 +2290,7 @@ function Get-RiseBootstrapPlan {
         -Type 'PolicyAssignment' `
         -Identifier $script:PolicyAssignmentName `
         -Action $policyAssignmentAction `
-        -Reason 'Het eigen VM-beleid is bedoeld om VM-aanvragen met de tag workload=rise buiten de drie toegestane regio''s te weigeren.' `
+        -Reason 'Het eigen VM-beleid is bedoeld om VM-aanvragen met de tag workload=rise buiten de opgegeven regio''s te weigeren.' `
         -Payload @{
             Name = $script:PolicyAssignmentName
             Policy = $script:PolicyDefinitionName

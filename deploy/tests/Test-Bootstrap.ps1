@@ -216,6 +216,72 @@ Invoke-RiseTest -Name 'Bootstrap: beleid is smal, getagd en regiospecifiek' -Act
     ) 'exacte toegestane regio''s'
 }
 
+Invoke-RiseTest -Name 'Bootstrap: regiolijst komt van de operator en wordt genormaliseerd' -Action {
+    $list = @(
+        'PolandCentral',
+        'northeurope',
+        'westeurope',
+        'northeurope',
+        'italynorth'
+    )
+    Reset-FakeBootstrapCloud
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'locations-plan.json' `
+        -AllowedLocation $list)
+    $run = Invoke-BootstrapScript `
+        -PlanName 'locations-execute.json' `
+        -AllowedLocation $list `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'beleid met eigen regiolijst kan worden gemaakt'
+    $locations = @(
+        $global:RISE_FAKE.PolicyAssignments[0].parameters.allowedLocations.value
+    )
+    Assert-Equal 'italynorth,northeurope,polandcentral,westeurope' (
+        $locations -join ','
+    ) 'kleine letters, zonder dubbelen, op volgorde'
+
+    Reset-FakeBootstrapCloud
+    $other = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'locations-other-plan.json')
+    Assert-True -Condition ($other.sha256 -ne $plan.sha256) `
+        -Message 'de regiolijst telt mee in de hash van het plan'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: andere regiolijst dan het bestaande beleid blokkeert' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $run = Invoke-BootstrapScript `
+        -PlanName 'locations-drift.json' `
+        -AllowedLocation ($script:TestAllowedLocations + 'northeurope')
+    $plan = Read-Plan -Run $run
+    Assert-Equal 1 $run.ExitCode 'afwijkende regiolijst stopt de installatie'
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'PolicyAssignment' `
+            -Identifier 'rise-allowed-locations'
+    ).action 'bestaand beleid met andere regio''s wordt niet aangepast'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: ongeldige of lege regiolijst stopt vóór elke az-aanroep' -Action {
+    foreach ($bad in @(@('west europe'), @('west-europe'), @())) {
+        Reset-FakeBootstrapCloud
+        $threw = $false
+        try {
+            [void] (Invoke-BootstrapScript `
+                -PlanName 'locations-invalid.json' `
+                -AllowedLocation $bad)
+        }
+        catch {
+            $threw = $true
+        }
+        Assert-True -Condition $threw `
+            -Message "regiolijst '$($bad -join ',')' wordt geweigerd"
+        Assert-Equal 0 @($global:RISE_FAKE.Calls).Count `
+            'geen az-aanroep bij ongeldige regiolijst'
+    }
+}
+
 Invoke-RiseTest -Name 'Bootstrap: zeven providers worden gecontroleerd' -Action {
     Reset-FakeBootstrapCloud
     $plan = Read-Plan -Run (Invoke-BootstrapScript `
@@ -453,6 +519,7 @@ Invoke-RiseTest -Name 'Bootstrap: allowlist en planpad beschermen' -Action {
         AllowedSubscriptionsFile = New-TestAllowedSubscriptions
         GitHubRepository = 'owner/repository'
         OwnerGitHubLogin = 'owner'
+        AllowedLocation = $script:TestAllowedLocations
         PlanFile = Join-Path $script:RepositoryRoot `
             'deploy\tests\forbidden-bootstrap-plan.json'
     }
@@ -895,6 +962,7 @@ Invoke-RiseTest -Name 'B25: bootstrap plan file is optional and CreateNew' -Acti
         AllowedSubscriptionsFile = New-TestAllowedSubscriptions
         GitHubRepository = 'owner/repository'
         OwnerGitHubLogin = 'owner'
+        AllowedLocation = $script:TestAllowedLocations
     }
     $global:RISE_SCRIPT_EXIT_CODE = 1
     [void] (. (Join-Path $script:RepositoryRoot `
@@ -1313,6 +1381,7 @@ Invoke-RiseTest -Name 'R3 B19/B20: shared provider deadline and existing secrets
         AllowedSubscriptionsFile = New-TestAllowedSubscriptions
         GitHubRepository = 'owner/repository'
         OwnerGitHubLogin = 'owner'
+        AllowedLocation = $script:TestAllowedLocations
         ProviderTimeoutMinutes = 1
     }
     [void] (. (Join-Path $script:RepositoryRoot `
