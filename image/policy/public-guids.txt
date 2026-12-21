@@ -28,3 +28,6 @@ c1db55ab-c21a-4637-bb3f-a12568109d35
 
 # Product-ID van Microsoft Edge Update voor de Copilot-app. Learn: Edge Update-beleid (Install{GUID} en Update{GUID}).
 c50565e9-cccf-44b4-ba15-5ac5c6569197
+
+# Ingebouwde Azure-rol Contributor. Learn: Azure built-in roles, categorie Privileged (bijgewerkt op 2026-11-26).
+b24988ac-6180-42a0-ab88-20f7382dd24c

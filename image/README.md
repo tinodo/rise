@@ -78,7 +78,7 @@ Volgorde, zoals het ontwerp die vastlegt:
 
 ## Het profiel
 
-Het image bevat alle applicaties en websites die de instelling toestaat: het plafond (`policy\ceiling.json`). Een profiel kiest daaruit en kan alleen versmallen. De engine geeft het profiel mee in de userData van de VM. Het schema is `profile.schema.json`. Een profiel is klein, bevat niets geheims en geeft nooit argumenten door aan een applicatie.
+Het image bevat alle applicaties en websites die de instelling toestaat: het plafond (`policy\ceiling.json`). Een profiel kiest daaruit en kan alleen versmallen. De engine geeft het profiel mee in de userData van de VM. Het schema is `profile.schema.json`. Een profiel is klein, bevat niets geheims en geeft nooit argumenten door aan een applicatie. Het veld `startPage` is optioneel: een https-URL waarvan de host in `sites` staat; Edge opent die pagina bij het starten. De code van de VM controleert dat de host in `sites` staat (`Get-RiseEdgeRegistrySettings -StartPage`).
 
 ## Het pakket
 

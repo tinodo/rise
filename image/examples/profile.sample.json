@@ -3,5 +3,6 @@
   "profileId": "exam-sample",
   "packs": ["rise-testapp"],
   "apps": ["rise-testapp"],
-  "sites": ["exam.example.nl"]
+  "sites": ["exam.example.nl"],
+  "startPage": "https://exam.example.nl/start"
 }
