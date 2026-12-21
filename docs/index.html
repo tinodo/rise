@@ -17,6 +17,7 @@
 <a href="kosten.html">Kosten</a>
 <a href="metingen.html">Metingen</a>
 <a href="installeren.html">Installeren</a>
+<a href="image/index.html">Examenimage</a>
 <a href="begrippen.html">Begrippen</a>
 </nav>
 </div></header>
@@ -44,6 +45,7 @@
 <li><a href="kosten.html">Kosten</a>: wat een examen en de engine kosten, en waar de kosten zitten.</li>
 <li><a href="metingen.html">Metingen</a>: wat in de proeven is gemeten en wat nog niet.</li>
 <li><a href="installeren.html">Installeren</a>: hoe de installatie met de knop “Deploy to Azure” moet gaan en wat daarvan al is getest.</li>
+<li><a href="image/index.html">Examenimage</a>: het Windows 11-image waarin een student een examen maakt. Het beschrijft wat een student wel en niet kan, hoe een instelling een applicatie toevoegt en hoe het image wordt gebouwd en getest. Het is nog in bouw: er is een ontwerp en code, maar nog niets in Azure gemeten.</li>
 <li><a href="begrippen.html">Begrippen</a>: uitleg van de termen die op deze pagina's voorkomen.</li>
 </ul>
 
@@ -58,6 +60,7 @@
 <h2 id="status">Stand van het project</h2>
 <p>Er is een technisch ontwerp van de engine. Een aantal onderdelen is in kleine proeven getest, soms in Azure en soms in een computermodel. De proeven lieten ook punten zien waarop het ontwerp nog niet klopt of nog niet getest is. Zo lukte het uitrollen van de code in een proef alleen met een connection string en ingeschakelde account keys. Met een identiteit gaf het een 403-fout. In een vervolgproef lukte het uitrollen ook zonder sleutels, maar alleen met een extra eigenschap in de roltoewijzing voor identiteiten uit een andere tenant. Die proef gebruikte het pakket als <code>config-zip</code> en niet de knop Deploy to Azure. Het computermodel van de failover liet ook fouten zien. Zie <a href="metingen.html">Metingen</a> en <a href="installeren.html">Installeren</a>.<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
 <p>De engine is nog niet af. De repository van RISE bevat code voor de eerste onderdelen van de engine.<sup class="ref"><a href="#b-code">[code]</a></sup></p>
+<p>Voor het examenimage is een ontwerp en code; een deel is getest op een Windows-computer van GitHub, in Azure is nog niets gebouwd of gemeten. Zie <a href="image/index.html">Examenimage</a>.</p>
 
 <h2 id="bronnen">Bronnen</h2>
 <p class="klein">De bron is bekeken op 19 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van RISE.</p>
