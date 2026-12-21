@@ -22,3 +22,9 @@ c0033c00-d16d-4114-a5a0-dc9b3a7d2ceb
 a8f5898e-1dc8-49a9-9878-85004b8a61e6
 92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b
 c1db55ab-c21a-4637-bb3f-a12568109d35
+
+# Product-ID van Microsoft Edge Update voor het kanaal Stable. Learn: Edge Update-beleid (Update{GUID}).
+56eb18f8-b008-4cbd-b6d2-8c97fe7e9062
+
+# Product-ID van Microsoft Edge Update voor de Copilot-app. Learn: Edge Update-beleid (Install{GUID} en Update{GUID}).
+c50565e9-cccf-44b4-ba15-5ac5c6569197

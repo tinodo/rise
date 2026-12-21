@@ -1,0 +1,129 @@
+{
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "name": "rise-dns-client-udp",
+      "description": "Naamresolutie (UDP 53) voor de DNS Client-service. De DNS-server is 168.63.129.16 of een eigen server van het netwerk: daarom geen adres.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "UDP",
+      "remotePorts": [53],
+      "service": "Dnscache"
+    },
+    {
+      "name": "rise-dns-client-tcp",
+      "description": "Naamresolutie (TCP 53) voor de DNS Client-service. Zelfde reden als bij UDP: de DNS-server hoort bij het netwerk.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "remotePorts": [53],
+      "service": "Dnscache"
+    },
+    {
+      "name": "rise-dhcp-client",
+      "description": "DHCP-aanvraag en verlenging (UDP 67) voor de DHCP Client-service. Geen adres: de eerste aanvraag is een broadcast.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "UDP",
+      "remotePorts": [67],
+      "service": "Dhcp"
+    },
+    {
+      "name": "rise-wireserver-guest-agent",
+      "description": "WireServer voor de Azure Guest Agent (TCP 80 en 32526). Learn: de VM-agent moet dit kunnen bereiken. Geen blokregel voor studenten (zie README).",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "remoteAddresses": ["168.63.129.16"],
+      "remotePorts": [80, 32526],
+      "service": "WindowsAzureGuestAgent"
+    },
+    {
+      "name": "rise-wireserver-rdagent",
+      "description": "WireServer voor de service RdAgent van de Azure VM-agent: heartbeats naar de host (TCP 80 en 32526).",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "remoteAddresses": ["168.63.129.16"],
+      "remotePorts": [80, 32526],
+      "service": "RdAgent"
+    },
+    {
+      "name": "rise-imds-guest-agent",
+      "description": "Metadata-service (TCP 80) voor de Guest Agent en de extensies, onder meer de Entra-join. Binding aan de agentservice is een aanname: proef 5.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "remoteAddresses": ["169.254.169.254"],
+      "remotePorts": [80],
+      "service": "WindowsAzureGuestAgent"
+    },
+    {
+      "name": "rise-imds-avd-agent",
+      "description": "Metadata-service (TCP 80) voor de AVD-agent; staat in de lijst van de session host op Learn. Binding aan RDAgentBootLoader is een aanname: proef 5.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "remoteAddresses": ["169.254.169.254"],
+      "remotePorts": [80],
+      "service": "RDAgentBootLoader"
+    },
+    {
+      "name": "rise-azure-https-guest-agent",
+      "description": "Uitgaand TCP 443 voor de Guest Agent: resultaat van Run Command, extensies en Entra-join. De adresset AzureCloud is geen vaste lijst: open punt, daarom geen adres.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "remotePorts": [443],
+      "service": "WindowsAzureGuestAgent"
+    },
+    {
+      "name": "rise-avd-agent-https",
+      "description": "AVD-agent naar de AVD-hosts (TCP 443). De lijst heeft jokertekens en Learn geeft geen IP-bereiken: daarom geen adres. De grens op hostnaam ligt bij de netwerkbeheerder.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "remotePorts": [443],
+      "service": "RDAgentBootLoader"
+    },
+    {
+      "name": "rise-avd-session-https",
+      "description": "Verbinding van de sessie naar de AVD-gateway (reverse connect, TCP 443). Welke service dat verkeer maakt is niet vastgesteld; aanname TermService, proef 5.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "remotePorts": [443],
+      "service": "TermService"
+    },
+    {
+      "name": "rise-avd-turn-optional",
+      "description": "OPTIONEEL: relayverbinding (TURN) naar 51.5.0.0/16 (UDP 3478). Zonder deze regel gaat AVD via TCP. Binding aan TermService is een aanname: proef 5.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "UDP",
+      "remoteAddresses": ["51.5.0.0/16"],
+      "remotePorts": [3478],
+      "service": "TermService"
+    },
+    {
+      "name": "rise-activation-kms",
+      "description": "Windows-activering bij azkms.core.windows.net (TCP 1688) voor de Software Protection-service. Aanname dat deze service het verkeer maakt: proef 5.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "hosts": ["azkms.core.windows.net"],
+      "remotePorts": [1688],
+      "service": "sppsvc"
+    },
+    {
+      "name": "rise-cert-root-update",
+      "description": "Lijst met vertrouwde basiscertificaten (ctldl.windowsupdate.com, TCP 80). Aanname: CryptSvc maakt dit verkeer (proef 5). Andere certificaathosts: open punt (README).",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "hosts": ["ctldl.windowsupdate.com"],
+      "remotePorts": [80],
+      "service": "CryptSvc"
+    }
+  ]
+}
