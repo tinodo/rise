@@ -32,6 +32,7 @@ dotnet format Rise.sln --verify-no-changes
 ## Image
 
 - De map `image/` heeft een eigen eigenaar, de image-sessie, en eigen werkafspraken in `image/AGENTS.md`. Wijzig daar niets zonder overleg; vraag het aan met een bericht.
+- De workflows van het image heten `image-ci.yml`, `image-live-tests.yml` en `image-build.yml`. Alleen `image-build.yml` raakt Azure. Hij gebruikt dezelfde environment `azure-proof` en dezelfde groep `rise-azure` als de proef-workflow, zodat nooit twee runs tegelijk in het subscription werken.
 
 ## Documentatie
 
