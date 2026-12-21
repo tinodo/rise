@@ -338,26 +338,35 @@ function ConvertFrom-RiseCiToolOutput {
     return $result.ToArray()
 }
 
+function ConvertFrom-RiseCiPolicyEventXml {
+    # Leest een gebeurtenis 3099 (beleid geladen). Gemeten op Windows Server 2025 (build 26100): het veld PolicyGUID
+    # (met accolades) en het veld Options (hex); OptionsV2 telt niet mee. Een gebeurtenis zonder GUID of zonder
+    # opties geeft $null.
+    param([Parameter(Mandatory)] [string] $EventXml)
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.LoadXml($EventXml)
+    $namespace = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+    $namespace.AddNamespace('e', 'http://schemas.microsoft.com/win/2004/08/events/event')
+    $id = $null
+    $hex = $null
+    foreach ($data in $xml.SelectNodes('//e:EventData/e:Data', $namespace)) {
+        $name = $data.GetAttribute('Name')
+        $value = $data.InnerText.Trim()
+        if ($null -eq $id -and $value -match '^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$') { $id = ConvertTo-RiseGuidKey $value }
+        if ($name -match 'Options$' -and $value -match '^(0[xX])?[0-9A-Fa-f]{1,8}$') { $hex = $value }
+    }
+    if ($null -eq $id -or $null -eq $hex) { return $null }
+    return [pscustomobject]@{ PolicyId = $id; Options = @(ConvertFrom-RiseCiOptionsHex -Hex $hex) }
+}
+
 function Get-RiseCiPolicyEventOptions {
-    # Leest gebeurtenis 3099 (beleid geladen) en geeft per beleids-ID de opties terug. Learn noemt het veld 'Options' maar
-    # geeft de veldnamen van de XML niet; de zoektocht is daarom tolerant en slaat een gebeurtenis zonder GUID of zonder
-    # opties over. Niet gemeten op een echte VM.
+    # Leest gebeurtenis 3099 en geeft per beleids-ID de opties terug. Op de runner kwam er voor beleid dat met CiTool
+    # was geladen geen gebeurtenis; PolicyOptions in de JSON van CiTool is daarom de eerste bron.
     $result = @{}
     $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3099 } -ErrorAction Stop)
     foreach ($event in $events) {
-        $xml = New-Object System.Xml.XmlDocument
-        $xml.LoadXml($event.ToXml())
-        $namespace = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
-        $namespace.AddNamespace('e', 'http://schemas.microsoft.com/win/2004/08/events/event')
-        $id = $null
-        $hex = $null
-        foreach ($data in $xml.SelectNodes('//e:EventData/e:Data', $namespace)) {
-            $name = $data.GetAttribute('Name')
-            $value = $data.InnerText.Trim()
-            if ($null -eq $id -and $value -match '^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$') { $id = ConvertTo-RiseGuidKey $value }
-            if ($name -match 'Options$' -and $value -match '^(0[xX])?[0-9A-Fa-f]{1,8}$') { $hex = $value }
-        }
-        if ($null -ne $id -and $null -ne $hex -and -not $result.ContainsKey($id)) { $result[$id] = (ConvertFrom-RiseCiOptionsHex -Hex $hex) }
+        $parsed = ConvertFrom-RiseCiPolicyEventXml -EventXml $event.ToXml()
+        if ($null -ne $parsed -and -not $result.ContainsKey($parsed.PolicyId)) { $result[$parsed.PolicyId] = $parsed.Options }
     }
     return $result
 }

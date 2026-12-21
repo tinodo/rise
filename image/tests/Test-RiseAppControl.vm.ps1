@@ -211,6 +211,26 @@ try {
         Assert-Throws -Action { ConvertFrom-RiseCiOptionsHex -Hex '123456789' } -Pattern 'Geen geldige hex-waarde' -Message 'te lang'
     }
 
+    Invoke-ImageTest -Name 'Gebeurtenis 3099: de velden die op de runner zijn gemeten (PolicyGUID en Options) worden gelezen' -Action {
+        $module = Get-Module RiseAppControl
+        $template = @'
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>3099</EventID></System><EventData>
+<Data Name="PolicyNameLength">13</Data><Data Name="PolicyNameBuffer">Beleid voor de toets</Data>
+<Data Name="PolicyIdLength">12</Data><Data Name="PolicyIdBuffer">1.0.0.0</Data>
+<Data Name="PolicyGUID">@GUID@</Data><Data Name="Status">0x0</Data>
+<Data Name="Options">@OPTIONS@</Data><Data Name="OptionsV2">0x0</Data>
+</EventData></Event>
+'@
+        $xml = $template.Replace('@GUID@', '{00000000-0000-0000-0000-000000000303}').Replace('@OPTIONS@', '0x10004')
+        $parsed = & $module { param($text) ConvertFrom-RiseCiPolicyEventXml -EventXml $text } $xml
+        Assert-Equal '00000000-0000-0000-0000-000000000303' $parsed.PolicyId 'het beleids-ID'
+        Assert-Equal 'Enabled:UMCI,Enabled:Audit Mode' ($parsed.Options -join ',') 'de opties uit het veld Options en niet uit OptionsV2'
+        $noGuid = $template.Replace('@GUID@', 'geen guid').Replace('@OPTIONS@', '0x10004')
+        Assert-True ($null -eq (& $module { param($text) ConvertFrom-RiseCiPolicyEventXml -EventXml $text } $noGuid)) 'zonder GUID geen resultaat'
+        $noOptions = $template.Replace('@GUID@', '{00000000-0000-0000-0000-000000000303}').Replace('@OPTIONS@', 'onbekend')
+        Assert-True ($null -eq (& $module { param($text) ConvertFrom-RiseCiPolicyEventXml -EventXml $text } $noOptions)) 'zonder opties geen resultaat'
+    }
+
     Invoke-ImageTest -Name 'Get-RiseAppControlBaseStatus: aanwezig, actief, modus en handhaving per basisbeleid' -Action {
         $enforcedJson = New-CiToolJson -AllowOptionText 'Enabled:UMCI'
         $state = @(Get-RiseAppControlState -Runner { param($Arguments) $enforcedJson }.GetNewClosure() -EventReader { @{ $generatorIds['Deny'] = @('Enabled:UMCI', 'Enabled:Audit Mode') } }.GetNewClosure())

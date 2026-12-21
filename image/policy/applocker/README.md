@@ -75,10 +75,19 @@ De service gaat eerst. Een mislukking daarna laat een beleid achter dat nog niet
 | `image\tests\Test-RiseAppControl.vm.ps1` | De module in Windows PowerShell 5.1: plan-modus, de stappen met een vervangende runner, de staat. |
 | `image\tests\live\Live-AppControl-AppLocker.vm.ps1` | Alleen op de runner van GitHub, in Windows PowerShell 5.1: zet het beleid in **auditmodus**, leest het terug en maakt het leeg. Nooit lokaal. |
 
+## Gemeten op de runner
+
+De live toets `Live-AppControl-AppLocker.vm.ps1` zet het beleid in auditmodus, leest het terug en maakt het leeg. Gemeten op de runner van GitHub: Windows Server 2025 Datacenter, build 26100, 21 december 2026, Windows PowerShell 5.1 en AppLocker-module 2.0.0.0.
+
+- `Set-RiseAppLockerPolicy -Apply` slaagde. `Get-AppLockerPolicy -Local -Xml` en het effectieve beleid hebben daarna dezelfde vingerafdruk als het gezette beleid.
+- De service Application Identity ging met `sc.exe config appidsvc start= auto` op `Automatic`. Hij bleef `Stopped`, zoals bedoeld.
+- `Set-AppLockerPolicy -XmlPolicy` met `<AppLockerPolicy Version="1" />` maakte het beleid weer leeg.
+- In PowerShell 7 laadt `Import-Module AppLocker` de module in een compatibiliteitssessie van Windows PowerShell. Het .NET-type van AppLocker is daar en na `Import-Module` in Windows PowerShell niet altijd geladen. De module gebruikt daarom alleen cmdlets.
+
 ## Open punten
 
 1. **Beheerders zonder verhoging.** AppLocker behandelt een beheerder die niet verhoogd draait als gewone gebruiker (UAC). Voor zo'n proces geldt dan de regel voor Everyone. Het ontwerp gaat uit van SYSTEM en verhoogde processen; dit is niet gemeten.
 2. **Packaged apps van Windows zelf.** Voor studenten staat er alleen een regel voor de apps van het profiel. Onderdelen van Windows die als packaged app draaien (bijvoorbeeld de invoerlaag) kunnen daardoor geweigerd worden. Proef 4 meet dit; de uitgevers en pakketnamen komen dan in `-Apps`.
 3. **De map Windows is breed.** `%WINDIR%\*` omvat ook mappen waar een gebruiker kan schrijven. Dat is de bekende zwakte van de standaardregel. App Control is hier de tweede laag; AppLocker doet het niet alleen.
-4. **Terugleesvingerafdruk.** Dat AppLocker het beleid zo teruggeeft dat de vingerafdruk gelijk blijft, is niet gedocumenteerd. De live toets meet het op de runner. Wijkt het af, dan faalt `Set-RiseAppLockerPolicy -Apply` met een duidelijke melding.
+4. **Andere Windows-builds.** De vingerafdruk bleef gelijk na het teruglezen op de runner (Windows Server 2025, build 26100). Dat AppLocker het beleid op een andere build ook zo teruggeeft, is niet gemeten. Wijkt het af, dan faalt `Set-RiseAppLockerPolicy -Apply` met een duidelijke melding.
 5. **Kindprocessen.** `-Apps` moet de kindprocessen van de pakketten noemen. De module kan ze niet raden.
