@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Veilig examenimage – RISE</title>
+<link rel="stylesheet" href="../stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="../index.html">Start</a>
+<a href="../probleem.html">Probleem en doel</a>
+<a href="../werking.html">Hoe het werkt</a>
+<a href="../keuzes.html">Keuzes</a>
+<a href="../kosten.html">Kosten</a>
+<a href="../metingen.html">Metingen</a>
+<a href="../installeren.html">Installeren</a>
+<a href="index.html" aria-current="page">Examenimage</a>
+<a href="../begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>Het veilige examenimage</h1>
+<p class="lead">Het examenimage is het Windows 11-image waarin een student een examen maakt, op Azure Virtual Desktop (AVD). Een student kan er alleen doen wat het examen toestaat. Het image is nog in bouw. Er is een ontwerp en er is code. Een deel van die code is getest op een Windows-computer van GitHub. In Azure is nog niets gebouwd of gemeten.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup><sup class="ref"><a href="#b-code-image">[code-image]</a></sup></p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>Wat het is: één Windows 11 Enterprise-image voor één student per VM, voor een personal host pool in AVD. Azure Image Builder bouwt het image. Het komt in twee Azure Compute Galleries, een primaire en een standby.<sup class="ref"><a href="#b2">[2]</a></sup><sup class="ref"><a href="#b3">[3]</a></sup><sup class="ref"><a href="#b5">[5]</a></sup><sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>Wat een student kan: alleen de goedgekeurde applicaties starten, en ook die zijn beperkt. Er is geen internet buiten een lijst, er zijn geen downloads, geen OneDrive of SharePoint en geen zoekfunctie of functie met kunstmatige intelligentie (AI) die informatie ophaalt.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>Waar de grens ligt: bij applicatiecontrole (App Control for Business). Microsoft ontwierp die als beveiligingsfunctie. AppLocker noemt Microsoft zelf een extra laag en geen beveiligingsgrens. Daarom is AppLocker hier een extra laag.<sup class="ref"><a href="#b1">[1]</a></sup></li>
+<li>Applicaties toevoegen: een instelling levert een pakket, bijvoorbeeld voor MATLAB. De pipeline installeert het, maakt de regels en weigert een pakket dat de beveiliging zou verzwakken. Zie <a href="applicatie-toevoegen.html">Een applicatie toevoegen</a>.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup><sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li>Wat het niet kan: het beschermt de VM. Het apparaat van de student, de kamer en een telefoon die meekijkt vallen erbuiten. Absolute veiligheid wordt niet beloofd.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>Stand: zie <a href="#stand">Stand</a>. Niets is nog op een VM in Azure gemeten.<sup class="ref"><a href="#b-meting-runner">[meting-runner]</a></sup></li>
+</ul>
+</div>
+
+<h2 id="wensen">Wat een student wel en niet kan</h2>
+<p>De tabel zet de eisen naast de maatregelen. Wat een maatregel precies doet op een VM, is nog niet gemeten. Een maatregel die op de Windows-computer van GitHub is getest, staat bij <a href="#stand">Stand</a>.</p>
+<div class="tabel">
+<table>
+<tr><th>Eis</th><th>Wat het image doet</th></tr>
+<tr><td>Niet zomaar het internet op.</td><td>Uitgaand verkeer op de VM staat standaard dicht, op alle drie de profielen van de firewall. Alleen het systeem (AVD, activering) en per applicatie de eindpunten uit het pakket komen erdoor. Een student kan geen netwerkinstelling wijzigen. De netwerkbeheerder blokkeert daarnaast op een eigen laag. Een firewallregel die blokkeert, wint van een regel die toestaat. Daarom werkt een lijst met uitzonderingen alleen met standaard blokkeren.<sup class="ref"><a href="#b10">[10]</a></sup><sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></td></tr>
+<tr><td>Geen bestanden downloaden of starten.</td><td>Edge staat downloads, bestandsvensters en afdrukken niet toe. Wat toch op schijf komt, start niet: alleen programma's op de toegestane lijst draaien, ook als de student ze zelf meebrengt of hernoemt.<sup class="ref"><a href="#b11">[11]</a></sup><sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></td></tr>
+<tr><td>Alleen goedgekeurde applicaties, en die zelf ook beperkt.</td><td>Drie lijsten bepalen wat start: toegestaan, verboden en per student. Elke applicatie draait met eigen beperkingen: Office en Edge met vast beleid, extra applicaties met de regels van hun pakket.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></td></tr>
+<tr><td>Niet delen via OneDrive of een SharePoint-bibliotheek.</td><td>OneDrive en Teams gaan uit het image. Office verbergt de cloudlocaties en zet de verbonden ervaringen uit. Het netwerk blokkeert SharePoint en OneDrive. Microsoft beschrijft geen schakelaar die Office elke verbinding met het internet verbiedt. Daarom is het netwerk de echte grens.<sup class="ref"><a href="#b9">[9]</a></sup><sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></td></tr>
+<tr><td>Een document uit OneDrive met een ingebed programma.</td><td>Het document is er niet, want er is geen cloud. Staat zo'n bestand toch op schijf, dan blokkeert het beleid van Office het ingebedde programma en laat de applicatiecontrole het niet starten. Alleen de applicatiecontrole is zeker. De andere maatregelen zijn extra en kunnen falen.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></td></tr>
+<tr><td>Een zoek- of AI-functie die informatie ophaalt die de student niet mag zien.</td><td>AI en zoeken staan op vier plaatsen uit: Windows, Office, Edge en het netwerk. Mag een examen een AI-assistent toestaan, dan is dat een website op de lijst van de browser, met een opening in de firewall van de VM en in het netwerk voor die ene host.<sup class="ref"><a href="#b9">[9]</a></sup><sup class="ref"><a href="#b11">[11]</a></sup><sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></td></tr>
+<tr><td>Instellingen voegen zelf applicaties toe, zoals MATLAB.</td><td>Een instelling schrijft een pakket. Zie <a href="applicatie-toevoegen.html">Een applicatie toevoegen</a>.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></td></tr>
+<tr><td>Het moet op Azure Virtual Desktop draaien.</td><td>Het image is bedoeld voor een personal host pool. Het is gegeneraliseerd, bevat de AVD-agent alleen als installatiebestand en gebruikt Generation 2 met Trusted Launch. De registratie bij de host pool gebeurt na het aanmaken van de VM.<sup class="ref"><a href="#b4">[4]</a></sup><sup class="ref"><a href="#b5">[5]</a></sup><sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></td></tr>
+</table>
+</div>
+
+<h2 id="lagen">De zeven lagen</h2>
+<p>Een poging van een student gaat door alle lagen heen. Laag 2 is de grens. De andere lagen verkleinen wat een student kan proberen en vangen fouten op. Werkt de applicatiecontrole na de eerste start van een VM niet, dan is die imageversie ongeldig en komt ze niet op de lijst met goedgekeurde versies.<sup class="ref"><a href="#b1">[1]</a></sup><sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></p>
+<ol>
+<li><strong>Sessie (AVD).</strong> Klembord, bestanden, printer en USB gaan niet naar het apparaat van de student. Dat staat in het beleid van de VM zelf en niet alleen in het RDP-bestand. Screen capture protection en een watermerk beperken schermafbeeldingen op een ondersteunde client.<sup class="ref"><a href="#b6">[6]</a></sup><sup class="ref"><a href="#b7">[7]</a></sup><sup class="ref"><a href="#b8">[8]</a></sup></li>
+<li><strong>Applicatiecontrole en de RISE-shell.</strong> Er is geen Verkenner en geen Startmenu: de RISE-shell toont alleen de applicaties van het examen. Alleen programma's op de toegestane lijst starten. Een tweede lijst met verboden programma's gaat voor alles. cmd en PowerShell starten niet voor studenten.<sup class="ref"><a href="#b1">[1]</a></sup></li>
+<li><strong>Applicaties met eigen beperkingen.</strong> Office en Edge hebben vast beleid: geen cloudlocaties, geen AI, geen macro's of ingebedde programma's en geen downloads. Extra applicaties volgen de regels van hun pakket.<sup class="ref"><a href="#b9">[9]</a></sup><sup class="ref"><a href="#b11">[11]</a></sup></li>
+<li><strong>Netwerk op de VM.</strong> Uitgaand verkeer staat dicht, behalve wat het systeem en de applicaties nodig hebben. Studenten bereiken de metadata van Azure niet. De netwerkbeheerder blijft de eerste grens.<sup class="ref"><a href="#b10">[10]</a></sup></li>
+<li><strong>Besturingssysteem.</strong> Onnodige onderdelen zijn verwijderd of uitgezet: OneDrive, Copilot, widgets en zoeken met internet. Er zijn geen automatische updates tijdens het examen. De beveiligingsbaseline van Microsoft is nog niet in de keten opgenomen.</li>
+<li><strong>VM-platform.</strong> Trusted Launch met Secure Boot en vTPM. Studenten zijn geen beheerder. Elk examen krijgt een nieuwe VM, die aan het eind wordt verwijderd.<sup class="ref"><a href="#b4">[4]</a></sup></li>
+<li><strong>Controle.</strong> Logboeken van applicatiecontrole, firewall en processen, een controlescript op de VM en bij elke build een test met aanvallen als student.</li>
+</ol>
+
+<h2 id="grenzen">Waar de bescherming ophoudt</h2>
+<ul>
+<li>Het apparaat en de omgeving van de student: een tweede scherm, een telefoon die meekijkt, iemand die meezegt. Screen capture protection stopt schermafbeeldingen, maar geen foto. Het watermerk maakt een foto herleidbaar, maar houdt hem niet tegen.<sup class="ref"><a href="#b6">[6]</a></sup><sup class="ref"><a href="#b7">[7]</a></sup></li>
+<li>Onbekende kwetsbaarheden in Windows, Office of Edge. Maandelijkse builds en geheugenintegriteit verkleinen het risico, maar geven geen garantie.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>Toegestane applicaties die zelf code uitvoeren, zoals MATLAB. De regels van het pakket beperken ze, maar sluiten ze niet uit. Een examen met zulke applicaties heeft meer restrisico.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>Een instelling die haar eigen pipeline wijzigt. De toets van de pipeline is dan geen grens meer. De aanvalstest op het eindresultaat laat zien wat er nog geldt.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>Bewijs buiten de VM. De logboeken van de VM verdwijnen met de VM, tenzij de instelling een logroute opent.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+</ul>
+
+<h2 id="stand">Stand</h2>
+<p>Dit is de stand op 21 december 2026. Wat nog niet bekend is, staat als “nog niet bekend”.</p>
+<div class="tabel">
+<table>
+<tr><th>Onderdeel</th><th>Stand</th></tr>
+<tr><td>Ontwerp</td><td>Klaar (versie 1.1). Twee andere modellen hebben het in twee rondes nagekeken. De laatste wijzigingen zijn niet in een derde ronde nagekeken.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></td></tr>
+<tr><td>Applicatiecontrole en AppLocker</td><td>De code staat in de repository. Op een Windows-computer van GitHub zijn de beleidsbestanden gecompileerd en alleen in auditmodus geladen. Een aanvulling per pakket was samen met de toegestane lijst actief. De verbodslijst werd niet meteen actief: dat is afgeleid uit een meting en vraagt een herstart. Handhaving op een VM is nog niet bekend.<sup class="ref"><a href="#b-meting-runner">[meting-runner]</a></sup></td></tr>
+<tr><td>Instellingen en firewall</td><td>De code staat in de repository. De Group Policy-engine van Windows leest het bestand dat de code schrijft, voor alle waardetypen en voor lijsten. Een tweede toepassing met een kortere lijst verwijdert de oude regel. De firewallregels worden zo aangemaakt als het plan zegt. Het standaard dichtzetten van de firewall is nooit op de GitHub-computer gedraaid. Of de AVD-agent en de extensies met uitgaand verkeer standaard dicht werken, is nog niet bekend.<sup class="ref"><a href="#b-meting-runner">[meting-runner]</a></sup></td></tr>
+<tr><td>Bouwketen</td><td>De code staat in de repository en is getest met een nagebootste <code>az</code>. In Azure is de keten nog niet gedraaid. Er staat ook nog niets in Azure.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></td></tr>
+<tr><td>Scripts op de VM (eerste start, controlescript, registratie, RISE-shell)</td><td>In bouw.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></td></tr>
+<tr><td>Test na de build (test-VM, aanvalstest, aanmelding via AVD)</td><td>Nog niet gebouwd.</td></tr>
+<tr><td>Office-pakket, baseline van Microsoft</td><td>Nog niet gebouwd.</td></tr>
+</table>
+</div>
+
+<h2 id="meer">Meer lezen</h2>
+<ul>
+<li><a href="applicatie-toevoegen.html">Een applicatie toevoegen</a>: hoe een instelling een applicatie zoals MATLAB aan het image toevoegt en wat de pipeline weigert.</li>
+<li><a href="bouwen-en-testen.html">Bouwen en testen</a>: hoe het image wordt gebouwd, wat er bij elke stap wordt getest en wat tot nu toe is gemeten.</li>
+</ul>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">De bronnen zijn bekeken op 21 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van het examenimage.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/appcontrol-and-applocker-overview">App Control for Business and AppLocker overview</a> (Microsoft Learn)</li>
+<li id="b2"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/image-builder-overview">Azure VM Image Builder overview</a> (Microsoft Learn)</li>
+<li id="b3"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/azure-compute-gallery">Azure Compute Gallery overview</a> (Microsoft Learn)</li>
+<li id="b4"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/trusted-launch">Trusted Launch for Azure virtual machines</a> (Microsoft Learn)</li>
+<li id="b5"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/terminology">Azure Virtual Desktop terminology</a> (Microsoft Learn)</li>
+<li id="b6"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/screen-capture-protection">Screen capture protection in Azure Virtual Desktop</a> (Microsoft Learn)</li>
+<li id="b7"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/watermarking">Watermarking in Azure Virtual Desktop</a> (Microsoft Learn)</li>
+<li id="b8"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/redirection-remote-desktop-protocol">Redirection over the Remote Desktop Protocol</a> (Microsoft Learn)</li>
+<li id="b9"><a href="https://learn.microsoft.com/en-us/microsoft-365-apps/privacy/manage-privacy-controls">Manage privacy controls for Microsoft 365 Apps</a> (Microsoft Learn)</li>
+<li id="b10"><a href="https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/rules">Windows Firewall rules</a> (Microsoft Learn)</li>
+<li id="b11"><a href="https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies">Microsoft Edge policies</a> (Microsoft Learn)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp, code en metingen van het examenimage</h3>
+<p class="klein">Het ontwerp is nog niet gepubliceerd. De code en de tests staan wel in de repository van RISE.</p>
+<ul class="bronnen">
+<li id="b-ontwerp-image">Ontwerp van het veilige examenimage (projectdocument, versie 1.1 van 21 december 2026): <span>de zeven lagen</span>, <span>de besluiten</span>, <span>de grenzen</span> en <span>de lijst met proeven</span>.</li>
+<li id="b-code-image">Code en tests van het examenimage: de map <code>image</code> in de repository van RISE.</li>
+<li id="b-meting-runner">Metingen op de Windows-computer van GitHub (Windows Server 2025, build 26100): de live tests in <code>image/tests/live</code>. Dat is geen VM in Azure.</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 21 december 2026.</p>
+</footer>
+</body>
+</html>

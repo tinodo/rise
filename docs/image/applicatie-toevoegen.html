@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Een applicatie toevoegen – RISE</title>
+<link rel="stylesheet" href="../stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="../index.html">Start</a>
+<a href="../probleem.html">Probleem en doel</a>
+<a href="../werking.html">Hoe het werkt</a>
+<a href="../keuzes.html">Keuzes</a>
+<a href="../kosten.html">Kosten</a>
+<a href="../metingen.html">Metingen</a>
+<a href="../installeren.html">Installeren</a>
+<a href="index.html" aria-current="page">Examenimage</a>
+<a href="../begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>Een applicatie toevoegen</h1>
+<p class="lead">Niet elke instelling gebruikt dezelfde applicaties. MATLAB is een voorbeeld: veel gebruikt, maar niet overal. Een instelling voegt zelf een applicatie aan het <a href="index.html">examenimage</a> toe met een pakket. De pipeline maakt de regels en weigert een pakket dat de beveiliging zou verzwakken. Dit is hoe het werkt volgens het ontwerp en de code. Het is nog niet in Azure gebouwd of gemeten.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup><sup class="ref"><a href="#b-code-image">[code-image]</a></sup></p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>Een pakket is een map in de repository: een beschrijving (<code>pack.json</code>), een installatiescript, de installatiebestanden en een rooktest.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li>De pipeline installeert de applicatie in de build, maakt zelf de regels voor applicatiecontrole en de firewall en weigert een pakket dat de beveiliging zou verzwakken. Een uitzondering is niet mogelijk.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li>Een applicatie die zelf code uitvoert, zoals MATLAB, houdt een restrisico. De regels beperken haar, maar sluiten haar niet uit. Of MATLAB met alleen de licentieserver bereikbaar werkt, is nog niet bekend.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup><sup class="ref"><a href="#b-mathworks">[3]</a></sup></li>
+<li>Een pakket draait tijdens de build als beheerder. De toets en de vergelijking van wat het pakket veranderde, vangen vergissingen op. Ze beschermen niet tegen een kwaadwillend pakket. Daarom hoort een pakket bij een pull request met een tweede lezer.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+</ul>
+</div>
+
+<h2 id="pakket">Het pakket</h2>
+<p>Een instelling maakt een map <code>image/packs/&lt;naam&gt;/</code> met:</p>
+<div class="tabel">
+<table>
+<tr><th>Bestand</th><th>Wat het is</th></tr>
+<tr><td><code>pack.json</code></td><td>De beschrijving van de applicatie. Het schema staat in <code>image/schemas/pack.schema.json</code>.</td></tr>
+<tr><td><code>install.ps1</code></td><td>Installeert de applicatie stil, als beheerder, in Windows PowerShell 5.1 op de build-VM, zonder verplichte parameters. Het script bevat alleen ASCII-tekens.</td></tr>
+<tr><td><code>files/</code></td><td>De installatiebestanden. Een bestand dat niet in de repository staat, krijgt in <code>pack.json</code> een https-adres en een controlesom (SHA-256).</td></tr>
+<tr><td><code>smoketest.ps1</code></td><td>Start de applicatie en controleert dat ze werkt. Exitcode 0 betekent dat het werkt, 1 dat het niet werkt.</td></tr>
+</table>
+</div>
+
+<h3 id="packjson">Wat in pack.json staat</h3>
+<div class="tabel">
+<table>
+<tr><th>Veld</th><th>Betekenis</th></tr>
+<tr><td><code>name</code>, <code>displayName</code>, <code>publisher</code>, <code>version</code></td><td>De naam van het pakket (kleine letters, cijfers en streepjes), de naam voor de student, de ondertekenaar van de bestanden en de versie.</td></tr>
+<tr><td><code>installDir</code></td><td>De map waar de applicatie komt. Alleen onder <code>C:\Program Files</code> of <code>C:\Program Files (x86)</code>, want daar kan een student niet schrijven.</td></tr>
+<tr><td><code>files</code></td><td>Installatiebestanden en downloads, elk met een SHA-256.</td></tr>
+<tr><td><code>startFiles</code></td><td>De programma's die de student kan starten. Elk heeft een <code>id</code>, een pad binnen <code>installDir</code>, een naam en vaste argumenten. Een examen kan geen argumenten toevoegen.</td></tr>
+<tr><td><code>children</code></td><td>Programma's die de applicatie zelf start, met de reden. Een kindproces is niet aan zijn ouder gebonden. Noem daarom alleen programma's die op zichzelf veilig zijn.</td></tr>
+<tr><td><code>endpoints</code></td><td>De eindpunten die de applicatie mag bereiken: host, poorten, protocol en doel. Geen jokertekens en geen heel netwerk.</td></tr>
+<tr><td><code>license</code></td><td>De licentievorm: geen, server, gebruiker, apparaat of volume.</td></tr>
+<tr><td><code>canExecuteCode</code></td><td>Ja voor applicaties die code uitvoeren, zoals MATLAB, Python en R. Dan gelden strengere regels.</td></tr>
+<tr><td><code>updatesDisabled</code></td><td>Moet <code>true</code> zijn. Een updater die aanstaat, wordt geweigerd.</td></tr>
+<tr><td><code>comObjects</code></td><td>COM-objecten die de applicatie nodig heeft, alleen uit een korte vaste lijst.</td></tr>
+<tr><td><code>declares</code></td><td>Wijzigingen buiten <code>installDir</code> die de installatie mag doen: services, geplande taken, opstartsleutels, lokale gebruikers, firewallregels en drivers. Wat hier niet staat, telt als ongenoemde wijziging en laat de build mislukken.</td></tr>
+</table>
+</div>
+<p>Het voorbeeldpakket <code>rise-testapp</code> in de repository is een kleine applicatie die de pipeline met de compiler van Windows bouwt. Ze heeft geen licentie en geen netwerk nodig. Ze dient om de hele keten te meten.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></p>
+
+<h2 id="pipeline">Wat de pipeline met een pakket doet</h2>
+<ol>
+<li><strong>Toets.</strong> Voor de build controleert de toets <code>image/tools/Test-Pack.ps1</code> het pakket tegen het schema en tegen de regels hieronder. Elke overtreding heeft een code en een melding in het Nederlands. Een geweigerd pakket stopt de build.</li>
+<li><strong>Installeren.</strong> De build draait <code>install.ps1</code> als beheerder, hoogstens 90 minuten, met een lijst van wat het systeem voor en na de installatie bevat.</li>
+<li><strong>Vergelijken.</strong> Alles wat nieuw is en niet in <code>declares</code> staat, laat de build mislukken. Dat geldt voor services, geplande taken, opstartsleutels, lokale gebruikers, firewallregels en drivers. Beleidsbestanden, WMI-abonnementen, programma's buiten <code>Program Files</code> en wijzigingen in de RISE-mappen zijn altijd een fout. Na alle pakketten controleert <code>sfc /verifyonly</code> de systeembestanden.</li>
+<li><strong>Regels voor applicatiecontrole.</strong> Elk pakket krijgt een eigen aanvulling op de toegestane lijst. De regels volgen de bestanden van het pakket: uitgever, productnaam en bestandsnaam waar het bestand is ondertekend, anders de hash. Elke DLL van de applicatie krijgt een regel. Er is nooit een regel op een hele uitgever. De startbestanden en kindprocessen uit <code>pack.json</code> moeten een regel hebben. Een aanvulling kan alleen toestaan. De verbodslijst is een tweede basisbeleid en een programma moet door beide basisbeleiden worden toegestaan.<sup class="ref"><a href="#b2">[2]</a></sup> Wat er gebeurt met een programma dat een aanvulling toestaat en de verbodslijst weigert, beschrijft Microsoft niet uitdrukkelijk. Dat is nog niet gemeten.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li><strong>Regels voor de firewall.</strong> De eindpunten uit <code>pack.json</code> worden toestemmingen voor het programma van het pakket. Verder blijft uitgaand verkeer dicht.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li><strong>Profiel.</strong> Een examen kiest uit de pakketten die in het image zitten. Het profiel bepaalt welke aanvullingen en welke applicaties actief zijn. Het kan alleen verkleinen: een applicatie of website die niet in het image staat, kan een profiel niet toevoegen.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li><strong>Rooktest.</strong> De rooktest van het pakket draait op de test-VM. Die stap is nog niet gebouwd.</li>
+</ol>
+
+<h2 id="geweigerd">Wat de pipeline weigert</h2>
+<ul>
+<li>Een shell of scripthost als startbestand of kindproces, zoals <code>cmd</code>, <code>powershell</code>, <code>wscript</code>, <code>mshta</code>, <code>msiexec</code>, <code>regsvr32</code> en <code>rundll32</code>, en elk programma op de lijst van Microsoft met programma's die applicatiecontrole omzeilen.<sup class="ref"><a href="#b1">[1]</a></sup><sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li>Een installatie buiten <code>Program Files</code>.</li>
+<li>Een jokerteken of een heel netwerk in een eindpunt, en een poort zonder host.</li>
+<li>Een installatiebestand of download zonder controlesom, een download die niet via https loopt en een updater die aanstaat.</li>
+<li>Een applicatie die code kan uitvoeren en meer vraagt dan de licentieserver, die kindprocessen heeft die het pakket niet noemt of die zelf een shell, scripthost of compiler zijn, of die bestanden laadt uit mappen waar een student kan schrijven.</li>
+<li>Een aanvulling voor applicatiecontrole met een optie die de grens verzwakt (een managed installer, cloudreputatie of het uitzetten van de bescherming van padregels), met COM voor alle objecten, met een pad waar een student kan schrijven, met een regel op een hele uitgever of met een verbodsregel. De toets <code>Test-RiseAppControlSupplemental</code> doet dat.</li>
+<li>Elke eigenschap die op een uitzondering lijkt, zoals <code>exception</code>, <code>waiver</code>, <code>override</code> en <code>approvedBy</code>. Er is geen uitzondering met een tweede goedkeurder.</li>
+</ul>
+
+<h2 id="matlab">Voorbeeld: MATLAB</h2>
+<p>MATLAB voert zelf code uit en laadt eigen bestanden. Het pakket noemt <code>matlab.exe</code> als startbestand, de licentieserver als enig eindpunt en <code>canExecuteCode</code> als waar. De lagen sluiten de uitgangen die een student probeert. <code>system</code> en <code>!</code> starten cmd, en dat blokkeert AppLocker voor studenten. Een MEX-bestand of DLL uit een map waar de student schrijft, laadt niet, want applicatiecontrole laat alleen ondertekende of vastgelegde bestanden toe. Java en .NET in MATLAB kunnen het netwerk niet op, want de firewall laat alleen de licentieserver toe.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></p>
+<p>Wat MATLAB zelf tijdens het examen wil compileren en uitvoeren, kan een pakket niet toestaan. MATLAB blijft een toegestane applicatie die zelf code uitvoert. Het restrisico staat bij <a href="index.html#grenzen">Waar de bescherming ophoudt</a>.</p>
+<div class="let-op">
+<p><strong>Nog niet bekend.</strong> Vanaf MATLAB R2024a heeft elke installatie MathWorks Service Host nodig: achtergrondprocessen, en bij elke start van MATLAB komt er een eigen clientproces bij.<sup class="ref"><a href="#b-mathworks">[3]</a></sup> Die processen zijn kindprocessen en zijn ook netwerkclients. Of MATLAB werkt als naast de licentieserver niets bereikbaar is, is niet gemeten. Werkt het niet, dan voldoet MATLAB niet aan de regels hierboven. Dan is een andere werkwijze voor dat examen nodig, of een bewuste wijziging van de regel. Die wijziging is een besluit van de eigenaar van het examen en geen instelling van het pakket.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></p>
+</div>
+
+<h2 id="meer">Meer lezen</h2>
+<ul>
+<li><a href="index.html">Het veilige examenimage</a>: wat een student kan, de lagen en de stand.</li>
+<li><a href="bouwen-en-testen.html">Bouwen en testen</a>: hoe het image wordt gebouwd en wat er is gemeten.</li>
+</ul>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">De bronnen zijn bekeken op 21 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van het examenimage.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/applications-that-can-bypass-appcontrol">Applications that can bypass App Control and how to block them</a> (Microsoft Learn)</li>
+<li id="b2"><a href="https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/deploy-multiple-appcontrol-policies">Use multiple App Control for Business policies</a> (Microsoft Learn)</li>
+<li id="b-mathworks"><a href="https://www.mathworks.com/help/install/ug/what-is-mathworks-service-host.html">What Is MathWorks Service Host?</a> (MathWorks)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp en code van het examenimage</h3>
+<p class="klein">Het ontwerp is nog niet gepubliceerd. De code en de tests staan wel in de repository van RISE.</p>
+<ul class="bronnen">
+<li id="b-ontwerp-image">Ontwerp van het veilige examenimage (projectdocument, versie 1.1 van 21 december 2026): <span>het pakket</span>, <span>wat de pipeline weigert</span> en <span>MATLAB als voorbeeld</span>.</li>
+<li id="b-code-image">Code en tests van het examenimage: de map <code>image</code> in de repository van RISE, met <code>image/packs</code>, <code>image/tools</code> en <code>image/policy</code>.</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 21 december 2026.</p>
+</footer>
+</body>
+</html>
