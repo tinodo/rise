@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "imageDefinition": "rise-win11-exam",
+  "windows": {
+    "publisher": "MicrosoftWindowsDesktop",
+    "offer": "windows-11",
+    "sku": "win11-25h2-ent",
+    "version": "latest"
+  },
+  "buildVm": {
+    "size": "Standard_D4ds_v5",
+    "osDiskSizeGB": 128,
+    "buildTimeoutMinutes": 240
+  },
+  "galleries": [
+    {
+      "name": "rise_exam_primary",
+      "resourceGroup": "rg-rise-gallery-primary",
+      "location": "westeurope",
+      "targetRegions": [
+        { "name": "westeurope", "replicaCount": 1 }
+      ]
+    },
+    {
+      "name": "rise_exam_standby",
+      "resourceGroup": "rg-rise-gallery-standby",
+      "location": "swedencentral",
+      "targetRegions": [
+        { "name": "swedencentral", "replicaCount": 1 }
+      ]
+    }
+  ],
+  "network": {
+    "mode": "own",
+    "resourceGroup": "rg-rise-aibnet",
+    "virtualNetwork": "vnet-rise-aib",
+    "buildSubnet": "snet-build",
+    "containerInstanceSubnet": "snet-aci"
+  },
+  "packs": ["rise-testapp"],
+  "edge": {
+    "allowedSites": ["exam.example.nl"]
+  },
+  "office": {
+    "licensing": "user"
+  },
+  "versioning": {
+    "endOfLifeDays": 30
+  }
+}

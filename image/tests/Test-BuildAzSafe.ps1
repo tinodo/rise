@@ -1,0 +1,200 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+. (Join-Path (Get-ImageRoot) 'build\Invoke-AzSafe.ps1')
+
+$subscription = '00000000-0000-0000-0000-000000000101'
+# De ID's die de test wil afschermen, worden opgebouwd. Zo staat er geen echt lijkend ID in de repository.
+$requestId = ('11111111', '2222', '3333', '4444', '555555555555') -join '-'
+$objectId = ('AAAAAAAA', 'BBBB', 'CCCC', 'DDDD', 'EEEEEEEEEEEE') -join '-'
+$bareId = '0123456789abcdef' + '0123456789ABCDEF'
+
+# De test gebruikt een nepuitvoerder. Geen enkele test roept az aan.
+function Set-FakeRunner {
+    param([Parameter(Mandatory)] [scriptblock] $Handler)
+
+    $script:Calls = [System.Collections.Generic.List[object]]::new()
+    $script:Handler = $Handler
+    Set-AzSafeRunner -Runner {
+        param($Arguments)
+        $script:Calls.Add(@($Arguments))
+        & $script:Handler $Arguments
+    }
+}
+
+function New-FakeAnswer {
+    param([int] $ExitCode = 0, [string[]] $StdOut = @(), [string[]] $StdErr = @())
+    return [pscustomobject]@{ ExitCode = $ExitCode; StdOut = $StdOut; StdErr = $StdErr }
+}
+
+function Invoke-Captured {
+    param([scriptblock] $Action)
+
+    $result = [ordered]@{ Output = ''; Error = ''; Value = $null }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    try {
+        & $Action *>&1 | ForEach-Object { $lines.Add($_.ToString()) }
+    }
+    catch {
+        $result.Error = $_.Exception.Message
+    }
+    $result.Output = ($lines -join "`n")
+    return [pscustomobject]$result
+}
+
+Invoke-ImageTest -Name 'Afscherming: elke GUID wordt <id>, ook in een pad, in hoofdletters en zonder streepjes' -Action {
+    $text = "Request $requestId failed. Correlation: $objectId. Scope /subscriptions/$subscription/resourceGroups/rg-x. Raw $bareId end. Zero 00000000-0000-0000-0000-000000000000."
+    $safe = ConvertTo-SafeText -Text $text
+    Assert-True ($safe -notmatch '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}') 'geen GUID meer'
+    Assert-True ($safe -notmatch '0123456789abcdef') 'ook een ID zonder streepjes is weg'
+    Assert-True ($safe.Contains('/subscriptions/<id>/resourceGroups/rg-x')) 'het subscription-ID in een pad wordt <id>'
+    Assert-Equal 5 ([regex]::Matches($safe, '<id>').Count) 'vijf vervangingen'
+    Assert-Equal '' (ConvertTo-SafeText -Text $null) 'null geeft een lege tekst'
+    Assert-Equal 'rg-rise-aibnet en vnet-rise-aib' (ConvertTo-SafeText -Text 'rg-rise-aibnet en vnet-rise-aib') 'namen blijven staan'
+}
+
+Invoke-ImageTest -Name 'Aanroep: --subscription en --only-show-errors staan er altijd bij' -Action {
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('true') }
+    $answer = Invoke-AzSafe -Arguments @('group', 'exists', '--name', 'rg-rise-test') -SubscriptionId $subscription -Quiet
+    Assert-True $answer.Success 'gelukt'
+    Assert-Equal 1 $script:Calls.Count 'een aanroep'
+    $call = @($script:Calls[0])
+    Assert-Equal 1 @($call | Where-Object { $_ -eq '--subscription' }).Count 'precies een --subscription'
+    Assert-Equal $subscription $call[([array]::IndexOf($call, '--subscription')) + 1] 'het subscription-ID volgt'
+    Assert-True ($call -contains '--only-show-errors') 'alleen fouten tonen'
+    Assert-Equal 'group' $call[0] 'de opdracht blijft vooraan'
+}
+
+Invoke-ImageTest -Name 'Aanroep: het subscription komt uit AZURE_SUBSCRIPTION_ID en moet een GUID zijn' -Action {
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer }
+    $previous = $env:AZURE_SUBSCRIPTION_ID
+    try {
+        $env:AZURE_SUBSCRIPTION_ID = $subscription.ToUpperInvariant()
+        [void] (Invoke-AzSafe -Arguments @('group', 'list') -Quiet)
+        Assert-True ($script:Calls[0] -contains $subscription.ToUpperInvariant()) 'omgevingsvariabele gebruikt'
+        $env:AZURE_SUBSCRIPTION_ID = ''
+        Assert-Throws { Invoke-AzSafe -Arguments @('group', 'list') -Quiet } 'AZURE_SUBSCRIPTION_ID' 'zonder subscription geen aanroep'
+        $env:AZURE_SUBSCRIPTION_ID = 'mijn-abonnement'
+        Assert-Throws { Invoke-AzSafe -Arguments @('group', 'list') -Quiet } 'AZURE_SUBSCRIPTION_ID' 'een naam is geen GUID'
+    }
+    finally {
+        $env:AZURE_SUBSCRIPTION_ID = $previous
+    }
+}
+
+Invoke-ImageTest -Name 'Aanroep: aanmelden, het standaard-subscription en andere opdrachten worden geweigerd' -Action {
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer }
+    foreach ($words in @(
+            @('login'), @('logout'), @('account', 'set', '--subscription', 'x'), @('account', 'show'),
+            @('role', 'assignment', 'create'), @('role', 'definition', 'create'), @('group', 'lock', 'create'), @('group', 'lock', 'delete'),
+            @('provider', 'register', '--namespace', 'Microsoft.Compute'), @('provider', 'unregister', '--namespace', 'Microsoft.Compute'),
+            @('vm', 'create'), @('keyvault', 'secret', 'show'),
+            @('group', 'list', '--subscription', 'ander'), @('--version'))) {
+        $thrown = $false
+        try { [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
+        Assert-True $thrown "geweigerd: $($words -join ' ')"
+    }
+    Assert-Equal 0 $script:Calls.Count 'geweigerde opdrachten bereiken az niet'
+    foreach ($words in @(
+            @('group', 'create', '--name', 'x'), @('group', 'delete', '--name', 'x', '--yes'), @('group', 'exists', '--name', 'x'),
+            @('deployment', 'group', 'create', '--name', 'x'), @('image', 'builder', 'run', '--name', 'x'),
+            @('image', 'builder', 'delete', '--name', 'x'), @('sig', 'image-version', 'update', '--gallery-name', 'x'),
+            @('sig', 'image-version', 'list'), @('resource', 'list'),
+            @('provider', 'show', '--namespace', 'Microsoft.Compute'), @('monitor', 'activity-log', 'list', '--resource-group', 'x'))) {
+        [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet)
+    }
+    Assert-Equal 11 $script:Calls.Count 'de toegestane opdrachten gaan door; de provider wordt alleen gelezen en nooit geregistreerd'
+}
+
+Invoke-ImageTest -Name 'Uitvoer: bij succes staat de ruwe uitvoer niet in het log en wel in het antwoord' -Action {
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @("{""id"": ""/subscriptions/$subscription/x"", ""name"": ""$requestId""}") }
+    $captured = Invoke-Captured -Action { Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription }
+    Assert-Equal '' $captured.Error 'geen fout'
+    Assert-True ($captured.Output -notmatch [regex]::Escape($subscription)) 'het subscription-ID staat niet in het log'
+    Assert-True ($captured.Output -notmatch [regex]::Escape($requestId)) 'de ruwe uitvoer staat niet in het log'
+    Assert-True ($captured.Output -match 'az: ') 'alleen een korte regel over de aanroep'
+    $answer = Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -Quiet
+    Assert-True ($answer.Raw.Contains($requestId)) 'de ruwe uitvoer is wel beschikbaar voor de logica, in het geheugen'
+    $shown = Invoke-Captured -Action { Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -ShowOutput }
+    Assert-True ($shown.Output -notmatch [regex]::Escape($requestId)) 'ook met -ShowOutput gaat de uitvoer door de afscherming'
+    Assert-True ($shown.Output.Contains('<id>')) 'met <id> in de plaats'
+}
+
+Invoke-ImageTest -Name 'Fouten: de melding wordt afgeschermd gelogd en de aanroep mislukt zonder ID''s' -Action {
+    $message = "ERROR: (AuthorizationFailed) The client '$objectId' with object id '$objectId' does not have authorization to perform action 'Microsoft.Network/virtualNetworks/subnets/join/action' over scope '/subscriptions/$subscription/resourceGroups/rg-rise-aibnet' or the scope is invalid. RequestId: $requestId"
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -ExitCode 1 -StdErr @($message) }
+    Reset-AzSafeState
+    $captured = Invoke-Captured -Action { Invoke-AzSafe -Arguments @('deployment', 'group', 'create', '--name', 'x') -SubscriptionId $subscription -Description 'uitrol x' }
+    Assert-True ($captured.Error -match 'mislukt') 'de aanroep mislukt'
+    Assert-True ($captured.Error -notmatch [regex]::Escape($requestId)) 'de foutmelding bevat geen ID'
+    Assert-True ($captured.Output -notmatch [regex]::Escape($requestId)) 'het log bevat geen request-ID'
+    Assert-True ($captured.Output -notmatch [regex]::Escape($subscription)) 'het log bevat geen subscription-ID'
+    Assert-True ($captured.Output.Contains('does not have authorization')) 'de rest van de melding blijft leesbaar'
+    $answer = Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -AllowFailure -Quiet
+    Assert-True (-not $answer.Success) 'met -AllowFailure geeft de helper het mislukte antwoord terug'
+    Assert-True $answer.AuthorizationFailure 'weigering herkend'
+    Assert-True ($answer.SafeError -notmatch [regex]::Escape($objectId)) 'de afgeschermde tekst bevat geen ID'
+    $actions = @(Get-AzSafeRoleAction)
+    Assert-Equal 1 $actions.Count 'een rolactie onthouden'
+    Assert-Equal 'Microsoft.Network/virtualNetworks/subnets/join/action' $actions[0] 'de actie die ontbrak'
+}
+
+Invoke-ImageTest -Name 'Fouten: niet gevonden wordt herkend en een gewone fout niet als weigering' -Action {
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -ExitCode 3 -StdErr @("ERROR: (ResourceGroupNotFound) Resource group 'x' could not be found.") }
+    $answer = Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -AllowFailure -Quiet
+    Assert-True $answer.NotFound 'niet gevonden'
+    Assert-True (-not $answer.AuthorizationFailure) 'geen weigering'
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -ExitCode 1 -StdErr @('ERROR: BadRequest something else') }
+    $other = Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -AllowFailure -Quiet
+    Assert-True (-not $other.NotFound -and -not $other.AuthorizationFailure) 'een gewone fout is geen van beide'
+}
+
+Invoke-ImageTest -Name 'Rolacties: alleen uit een weigering, zonder dubbelen' -Action {
+    Assert-Equal 0 @(Get-RoleActionsFromText -Text "Succes: Microsoft.Compute/galleries/read").Count 'zonder weigering geen acties'
+    $text = "AuthorizationFailed: 'Microsoft.Compute/galleries/images/versions/write' en 'Microsoft.Network/virtualNetworks/read' en nog eens 'Microsoft.Network/virtualNetworks/read'"
+    $actions = @(Get-RoleActionsFromText -Text $text)
+    Assert-Equal 2 $actions.Count 'twee verschillende acties'
+    Assert-True ($actions -contains 'Microsoft.Network/virtualNetworks/read') 'actie gevonden'
+}
+
+Invoke-ImageTest -Name 'Geen directe az-aanroep buiten Invoke-AzSafe.ps1 in de scripts van de keten' -Action {
+    $buildRoot = Join-Path (Get-ImageRoot) 'build'
+    $files = @(Get-ChildItem -LiteralPath $buildRoot -Filter '*.ps1' -File)
+    Assert-True ($files.Count -ge 6) 'de scripts van de keten zijn gevonden'
+    $pattern = '(^|[;&|(\s])(az|az\.cmd|az\.exe)(\s+(group|deployment|image|sig|login|account|resource|role|provider|monitor|bicep|vm|network|lock|tag)\b|\s+@)'
+    foreach ($file in $files) {
+        $code = @(Get-Content -LiteralPath $file.FullName | Where-Object { $_ -notmatch '^\s*#' })
+        $hits = @($code | Where-Object { $_ -match $pattern })
+        if ($file.Name -eq 'Invoke-AzSafe.ps1') {
+            Assert-Equal 1 $hits.Count 'Invoke-AzSafe.ps1 roept az op op een plek'
+        }
+        else {
+            Assert-Equal 0 $hits.Count "$($file.Name) roept az niet rechtstreeks aan"
+        }
+    }
+}
+
+Invoke-ImageTest -Name 'De keten maakt geen rollen en geen sloten en registreert geen providers' -Action {
+    $files = @(Get-ChildItem -LiteralPath (Join-Path (Get-ImageRoot) 'build') -Filter '*.ps1' -File) +
+        @(Get-ChildItem -LiteralPath (Join-Path (Get-ImageRoot) 'bicep') -Filter '*.bicep' -File) +
+        @(Get-Item -LiteralPath (Join-Path (Get-RepositoryRoot) '.github\workflows\image-build.yml'))
+    Assert-True ($files.Count -ge 11) 'de scripts, de Bicep-bestanden en de workflow zijn gevonden'
+    $patterns = @(
+        "'role'\s*,\s*'(assignment|definition)'",
+        "'lock'\s*,",
+        "'provider'\s*,\s*'(un)?register'",
+        '\baz\s+(role|lock)\b',
+        '\baz\s+provider\s+(un)?register\b',
+        'Microsoft\.Authorization/(roleDefinitions|roleAssignments|locks)'
+    )
+    foreach ($file in $files) {
+        $code = @(Get-Content -LiteralPath $file.FullName | Where-Object { $_ -notmatch '^\s*(#|//)' })
+        foreach ($pattern in $patterns) {
+            $hits = @($code | Where-Object { $_ -match $pattern })
+            Assert-Equal 0 $hits.Count "$($file.Name) bevat niets van de vorm $pattern"
+        }
+    }
+}
+
+Write-TestSummary

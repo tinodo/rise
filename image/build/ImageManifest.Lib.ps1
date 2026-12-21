@@ -1,0 +1,240 @@
+Set-StrictMode -Version Latest
+
+# Bibliotheek zonder param-blok: een script met een param-blok wist bij dot-sourcing de variabelen van de aanroeper
+# met dezelfde naam. New-ImageManifest.ps1 is het script erboven.
+. (Join-Path $PSScriptRoot 'ImageBuild.Lib.ps1')
+
+# Wat de build op de VM zet. De kolom Class zegt of een bestand in het image blijft (runtime) of alleen tijdens
+# de build nodig is (build). De doelpaden volgen de tabel in image/README.md. Bestanden die niet in git staan,
+# zoals uitvoer van generatoren in binaire vorm, kan de VM niet ophalen: die maken de stappen op de VM zelf.
+$script:ManifestMaxFileBytes = 1MB
+$script:ManifestNamePattern = '^[A-Za-z0-9._-]+$'
+
+function ConvertTo-ManifestTarget {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Prefix,
+
+        [Parameter(Mandatory)]
+        [string] $RelativePath
+    )
+
+    return $Prefix + ($RelativePath -replace '/', '\')
+}
+
+function Get-ManifestRepositoryFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $RepositoryRoot,
+
+        [Parameter(Mandatory)]
+        [string] $RelativeDirectory,
+
+        [string[]] $Extension = @(),
+
+        [switch] $Recurse
+    )
+
+    $directory = Join-Path $RepositoryRoot ($RelativeDirectory -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        return @()
+    }
+    $base = [IO.Path]::GetFullPath($directory).TrimEnd('\') + '\'
+    $files = @(Get-ChildItem -LiteralPath $directory -File -Recurse:$Recurse -Force)
+    $result = [System.Collections.Generic.List[object]]::new()
+    foreach ($file in $files) {
+        if ($Extension.Count -gt 0 -and $Extension -notcontains $file.Extension.ToLowerInvariant()) {
+            continue
+        }
+        $inner = $file.FullName.Substring($base.Length) -replace '\\', '/'
+        $result.Add([pscustomobject]@{
+                Path = $file.FullName
+                Inner = $inner
+                Source = "$RelativeDirectory/$inner"
+            })
+    }
+    return @($result)
+}
+
+function Get-ImageManifestEntry {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $RepositoryRoot,
+
+        [string[]] $Packs = @()
+    )
+
+    $entries = [System.Collections.Generic.List[object]]::new()
+    $add = {
+        param($File, $Target, $Class)
+        $entries.Add([pscustomobject]@{ File = $File; Target = $Target; Class = $Class })
+    }
+
+    $probe = Join-Path $RepositoryRoot 'image\payload\probe.ps1'
+    if (Test-Path -LiteralPath $probe -PathType Leaf) {
+        & $add ([pscustomobject]@{ Path = $probe; Source = 'image/payload/probe.ps1' }) 'C:\RISE\probe.ps1' 'runtime'
+    }
+    foreach ($file in Get-ManifestRepositoryFile -RepositoryRoot $RepositoryRoot -RelativeDirectory 'image/payload/scripts' -Extension '.ps1') {
+        & $add $file (ConvertTo-ManifestTarget 'C:\RISE\bin\' $file.Inner) 'runtime'
+    }
+    foreach ($file in Get-ManifestRepositoryFile -RepositoryRoot $RepositoryRoot -RelativeDirectory 'image/payload/scripts/lib' -Extension '.psm1', '.psd1', '.ps1') {
+        & $add $file (ConvertTo-ManifestTarget 'C:\RISE\bin\lib\' $file.Inner) 'runtime'
+    }
+    foreach ($file in Get-ManifestRepositoryFile -RepositoryRoot $RepositoryRoot -RelativeDirectory 'image/payload/shell' -Recurse) {
+        & $add $file (ConvertTo-ManifestTarget 'C:\RISE-build\shell\' $file.Inner) 'build'
+    }
+    foreach ($file in Get-ManifestRepositoryFile -RepositoryRoot $RepositoryRoot -RelativeDirectory 'image/policy' -Extension '.json', '.xml', '.psm1', '.psd1', '.ps1' -Recurse) {
+        & $add $file (ConvertTo-ManifestTarget 'C:\RISE-build\policy\' $file.Inner) 'build'
+    }
+    foreach ($file in Get-ManifestRepositoryFile -RepositoryRoot $RepositoryRoot -RelativeDirectory 'image/build/vm' -Extension '.ps1') {
+        if ($file.Inner -ne 'Install-Payload.ps1') {
+            & $add $file (ConvertTo-ManifestTarget 'C:\RISE-build\vm\' $file.Inner) 'build'
+        }
+    }
+    foreach ($pack in $Packs) {
+        if ($pack -notmatch '^[a-z][a-z0-9-]{1,38}[a-z0-9]$') {
+            throw "Ongeldige pakketnaam: $pack"
+        }
+        $found = @(Get-ManifestRepositoryFile -RepositoryRoot $RepositoryRoot -RelativeDirectory "image/packs/$pack" -Recurse)
+        if ($found.Count -eq 0) {
+            throw "Pakket $pack heeft geen bestanden onder image/packs/$pack."
+        }
+        foreach ($file in $found) {
+            & $add $file (ConvertTo-ManifestTarget "C:\RISE-build\packs\$pack\" $file.Inner) 'build'
+            if ($file.Inner -eq 'pack.json') {
+                & $add $file "C:\RISE\packs\$pack\pack.json" 'runtime'
+            }
+        }
+    }
+    return @($entries)
+}
+
+function ConvertTo-ManifestJsonString {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Value
+    )
+
+    return '"' + ($Value.Replace('\', '\\').Replace('"', '\"')) + '"'
+}
+
+function New-ImageManifest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $RepositoryRoot,
+
+        [Parameter(Mandatory)]
+        [string] $CommitSha,
+
+        [string[]] $Packs = @(),
+
+        [Parameter(Mandatory)]
+        [datetime] $GeneratedUtc
+    )
+
+    if ($CommitSha -notmatch '^[0-9a-f]{40}$') {
+        throw 'Het manifest hoort bij een volledige commit-SHA van 40 tekens.'
+    }
+    $records = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in Get-ImageManifestEntry -RepositoryRoot $RepositoryRoot -Packs $Packs) {
+        $source = $entry.File.Source
+        if ($source -notmatch '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' -or $source -match '(^|/)\.\.?(/|$)') {
+            throw "Het pad past niet in een URL of in het manifest: $source. Gebruik alleen letters, cijfers, punt, streepje en underscore."
+        }
+        $length = (Get-Item -LiteralPath $entry.File.Path).Length
+        if ($length -gt $script:ManifestMaxFileBytes) {
+            throw "Het bestand is te groot voor het manifest (meer dan 1 MB): $source"
+        }
+        $records.Add([pscustomobject]@{
+                source = $source
+                target = $entry.Target
+                sha256 = Get-FileSha256Lf -Path $entry.File.Path
+                class = $entry.Class
+            })
+    }
+    $comparer = [StringComparer]::Ordinal
+    $list = [System.Collections.Generic.List[object]]::new($records)
+    $list.Sort([Comparison[object]] {
+            param($a, $b)
+            $first = $comparer.Compare($a.source, $b.source)
+            if ($first -ne 0) { return $first }
+            return $comparer.Compare($a.target, $b.target)
+        })
+
+    $targets = @($list | ForEach-Object { $_.target.ToLowerInvariant() })
+    if (@($targets | Select-Object -Unique).Count -ne $targets.Count) {
+        throw 'Twee bestanden in het manifest hebben hetzelfde doelpad.'
+    }
+
+    $generated = $GeneratedUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('{')
+    $lines.Add('  "schemaVersion": 1,')
+    $lines.Add('  "commit": ' + (ConvertTo-ManifestJsonString $CommitSha) + ',')
+    $lines.Add('  "generatedUtc": ' + (ConvertTo-ManifestJsonString $generated) + ',')
+    if ($list.Count -eq 0) {
+        $lines.Add('  "files": []')
+    }
+    else {
+        $lines.Add('  "files": [')
+        for ($index = 0; $index -lt $list.Count; $index++) {
+            $record = $list[$index]
+            $comma = if ($index -lt ($list.Count - 1)) { ',' } else { '' }
+            $lines.Add('    { "source": ' + (ConvertTo-ManifestJsonString $record.source) +
+                ', "target": ' + (ConvertTo-ManifestJsonString $record.target) +
+                ', "sha256": ' + (ConvertTo-ManifestJsonString $record.sha256) +
+                ', "class": ' + (ConvertTo-ManifestJsonString $record.class) + ' }' + $comma)
+        }
+        $lines.Add('  ]')
+    }
+    $lines.Add('}')
+
+    return [pscustomobject]@{
+        Json = (($lines -join "`n") + "`n")
+        Files = @($list)
+    }
+}
+
+function Test-ImageManifest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Json,
+
+        [string] $RepositoryRoot
+    )
+
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $schema = Test-JsonAgainstSchema -Json $Json -SchemaFile (Join-Path $script:ImageBuildImageRoot 'schemas\manifest.schema.json')
+    if (-not $schema.Valid) {
+        $problems.Add('Het manifest volgt het schema niet.')
+        return [pscustomobject]@{ Valid = $false; Problems = @($problems) }
+    }
+    $manifest = $Json | ConvertFrom-Json
+    $previous = $null
+    foreach ($file in $manifest.files) {
+        $key = $file.source + "`n" + $file.target
+        if ($null -ne $previous -and [StringComparer]::Ordinal.Compare($previous, $key) -ge 0) {
+            $problems.Add("De lijst is niet gesorteerd of heeft een dubbele regel bij $($file.source).")
+        }
+        $previous = $key
+        if ($file.target -match '(^|\\)\.\.(\\|$)') {
+            $problems.Add("Het doelpad bevat '..': $($file.target)")
+        }
+        if ($RepositoryRoot) {
+            $path = Join-Path $RepositoryRoot ($file.source -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                $problems.Add("Het bronbestand bestaat niet: $($file.source)")
+            }
+            elseif ((Get-FileSha256Lf -Path $path) -ne $file.sha256) {
+                $problems.Add("De SHA-256 klopt niet voor $($file.source)")
+            }
+        }
+    }
+    return [pscustomobject]@{ Valid = ($problems.Count -eq 0); Problems = @($problems) }
+}

@@ -1,0 +1,125 @@
+name: Image build (Azure)
+
+# Bouwt een nieuwe imageversie met Image Builder, of ruimt achtergebleven objecten op (mode cleanup).
+# De Azure-job start pas na goedkeuring van de eigenaar in de environment azure-proof. Die environment laat alleen
+# de branch main toe, dus deze workflow draait alleen na een merge. Er is geen opgeslagen wachtwoord: de aanmelding
+# gebruikt OpenID Connect. Alle uitvoer van az gaat door image/build/Invoke-AzSafe.ps1, dat ID's uit het log houdt.
+# Deze workflow uploadt geen artifacts: de repository is publiek en iedereen kan ze lezen.
+
+on:
+  workflow_dispatch:
+    inputs:
+      config:
+        description: Pad van de configuratie in de repository
+        type: string
+        required: false
+        default: image/config/rise-test.json
+      mode:
+        description: build bouwt een nieuwe imageversie, cleanup ruimt achtergebleven objecten van het project op
+        type: choice
+        required: false
+        default: build
+        options:
+          - build
+          - cleanup
+      cleanup_older_than_hours:
+        description: Alleen bij cleanup. Ruim alleen objecten op die ouder zijn dan dit aantal uren. 0 betekent alles van het project.
+        type: string
+        required: false
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: Controles zonder Azure
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      INPUT_CONFIG: ${{ inputs.config }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Voer de tests van het image uit
+        shell: pwsh
+        run: ./image/tests/Run-AllTests.ps1
+
+      - name: Controleer de configuratie, de pakketten, het manifest en de Bicep-bestanden
+        shell: pwsh
+        run: |
+          ./image/build/Invoke-ImageBuild.ps1 `
+            -PreflightOnly `
+            -Config $env:INPUT_CONFIG `
+            -Repository $env:GITHUB_REPOSITORY `
+            -CommitSha $env:GITHUB_SHA `
+            -Ref $env:GITHUB_REF `
+            -RunId $env:GITHUB_RUN_ID `
+            -RunAttempt ([int] $env:GITHUB_RUN_ATTEMPT) `
+            -WorkDirectory (Join-Path $env:RUNNER_TEMP 'rise-build-offline')
+
+  azure:
+    name: Azure
+    needs: offline
+    runs-on: windows-latest
+    timeout-minutes: 420
+    environment: azure-proof
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: rise-azure
+      cancel-in-progress: false
+    env:
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      INPUT_CONFIG: ${{ inputs.config }}
+      INPUT_MODE: ${{ inputs.mode }}
+      INPUT_OLDER_THAN_HOURS: ${{ inputs.cleanup_older_than_hours }}
+      RISE_POSTBUILD_TESTS: 'false'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Meld aan bij Azure met OpenID Connect
+        id: login
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Bouw het image
+        if: ${{ inputs.mode == 'build' }}
+        shell: pwsh
+        timeout-minutes: 360
+        run: |
+          $arguments = @{
+            Config = $env:INPUT_CONFIG
+            Repository = $env:GITHUB_REPOSITORY
+            CommitSha = $env:GITHUB_SHA
+            Ref = $env:GITHUB_REF
+            RunId = $env:GITHUB_RUN_ID
+            RunAttempt = [int] $env:GITHUB_RUN_ATTEMPT
+            WorkDirectory = (Join-Path $env:RUNNER_TEMP 'rise-build')
+            PostBuildTests = ($env:RISE_POSTBUILD_TESTS -eq 'true')
+          }
+          ./image/build/Invoke-ImageBuild.ps1 @arguments
+
+      - name: Herstelrun, ruim achtergebleven objecten op
+        if: ${{ inputs.mode == 'cleanup' }}
+        shell: pwsh
+        timeout-minutes: 240
+        run: |
+          ./image/build/Invoke-ImageCleanup.ps1 -Mode Leftovers -OlderThanHours ([int] $env:INPUT_OLDER_THAN_HOURS)
+
+      - name: Ruim het sjabloon en de resource groups van deze run op
+        if: ${{ always() && steps.login.outcome == 'success' && inputs.mode == 'build' }}
+        shell: pwsh
+        timeout-minutes: 120
+        run: |
+          ./image/build/Invoke-ImageCleanup.ps1 -Mode Run -RunId $env:GITHUB_RUN_ID -RunAttempt ([int] $env:GITHUB_RUN_ATTEMPT)
