@@ -82,6 +82,7 @@ Invoke-ImageTest -Name 'Module: de vaste functienamen en parameters, en alles wa
         $required = @{
             'ConvertTo-RiseRegistryPol' = @('Settings', 'Scope', 'Path')
             'Read-RiseRegistryPol' = @('Path')
+            'Merge-RiseRegistryPol' = @('Path', 'Source')
             'Get-RiseRegistrySettings' = @('Directory')
             'Get-RiseEdgeRegistrySettings' = @('Sites', 'StartPage')
             'Get-RiseFirewallRules' = @('Directory')
@@ -99,6 +100,7 @@ Invoke-ImageTest -Name 'Module: de vaste functienamen en parameters, en alles wa
         Assert-True (-not $apply.Attributes.Where({ $_ -is [System.Management.Automation.ParameterAttribute] -and $_.Mandatory })) 'Apply is niet verplicht: zonder is het een plan'
         Assert-True ($commands['Invoke-RiseFirewallPlan'].Parameters.ContainsKey('WhatIf')) 'Invoke-RiseFirewallPlan kent -WhatIf'
         Assert-True ($commands['ConvertTo-RiseRegistryPol'].Parameters.ContainsKey('WhatIf')) 'ConvertTo-RiseRegistryPol kent -WhatIf'
+        Assert-True ($commands['Merge-RiseRegistryPol'].Parameters.ContainsKey('WhatIf')) 'Merge-RiseRegistryPol kent -WhatIf'
         Assert-True ($commands['Get-RiseFirewallPlan'].Parameters['Resolver'].ParameterType -eq [scriptblock]) 'de resolver is een scriptblock'
     }
     finally { Remove-Module RisePolicy -Force -ErrorAction SilentlyContinue }

@@ -257,7 +257,7 @@ Invoke-ImageTest -Name 'Lezer: afgekapte of ongeldige bestanden worden geweigerd
         [System.Array]::Copy($good, $short, $cut)
         Assert-Throws -Action { ConvertFrom-RiseRegistryPolBytes -Bytes $short } -Pattern 'afgekapt|verwacht' -Message "afgekapt op $cut"
     }
-    $unknown = Join-Bytes $header (Get-ExpectedEntry 'SOFTWARE\A' 'B' 9 ([byte[]] @(1, 2)))
+    $unknown = Join-Bytes $header (Get-ExpectedEntry 'SOFTWARE\A' 'B' 12 ([byte[]] @(1, 2)))
     Assert-Throws -Action { ConvertFrom-RiseRegistryPolBytes -Bytes $unknown } -Pattern 'onbekend type' -Message 'onbekend type'
     $dword = Join-Bytes $header (Get-ExpectedEntry 'SOFTWARE\A' 'B' 4 ([byte[]] @(1, 2)))
     Assert-Throws -Action { ConvertFrom-RiseRegistryPolBytes -Bytes $dword } -Pattern '4 bytes' -Message 'DWORD van 2 bytes'
@@ -281,6 +281,123 @@ Invoke-ImageTest -Name 'Lezer: bestanden van een andere schrijver worden gelezen
     Assert-Equal 'zonder' $read[2].value 'tekst zonder NUL'
     Assert-Equal 'x' (@($read[3].value) -join '|') 'multi-sz'
     Assert-Equal 0 @($read[4].value).Count 'lege multi-sz van twee bytes'
+}
+
+Invoke-ImageTest -Name 'Lezer: REG_NONE en de andere zeldzame types uit echte bestanden worden gelezen, ook met een lege naam' -Action {
+    # De runner van GitHub had een lokaal Registry.pol met zo'n regel onder SrpV2 (AppLocker).
+    $entries = Join-Bytes $header `
+    (Get-ExpectedEntry 'Software\Policies\Microsoft\Windows\SrpV2' '' 0 ([byte[]] @())) `
+    (Get-ExpectedEntry 'SOFTWARE\A' 'None' 0 ([byte[]] @(1, 2))) `
+    (Get-ExpectedEntry 'SOFTWARE\A' 'Link' 6 (Get-Utf16 'x')) `
+    (Get-ExpectedEntry 'SOFTWARE\A' 'Res' 8 ([byte[]] @(5))) `
+    (Get-ExpectedEntry 'SOFTWARE\A' 'Full' 9 ([byte[]] @(6))) `
+    (Get-ExpectedEntry 'SOFTWARE\A' 'Req' 10 ([byte[]] @(7)))
+    $read = @(ConvertFrom-RiseRegistryPolBytes -Bytes $entries)
+    Assert-Equal 6 $read.Count 'aantal'
+    Assert-Equal 'None,None,Link,ResourceList,FullResourceDescriptor,ResourceRequirementsList' (($read | ForEach-Object { $_.type }) -join ',') 'typen'
+    Assert-Equal '' $read[0].name 'lege naam'
+    Assert-Equal 'Software\Policies\Microsoft\Windows\SrpV2' $read[0].key 'key'
+    Assert-Equal 0 @($read[0].value).Count 'geen data'
+    Assert-Equal '1,2' ($read[1].value -join ',') 'data van REG_NONE'
+    Assert-Equal '5' ($read[3].value -join ',') 'data van een resourcelijst'
+}
+
+Invoke-ImageTest -Name 'Merge: de regels komen achter een bestaand Registry.pol en het bestaande blijft ongewijzigd' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $target = Join-Path $workspace 'lokaal\Registry.pol'
+        $sourceA = Join-Path $workspace 'a.pol'
+        $sourceB = Join-Path $workspace 'b.pol'
+        $null = ConvertTo-RiseRegistryPol -Settings @((New-Setting 'machine' 'SOFTWARE\A' 'X' 'DWord' 1), (New-Setting 'machine' 'SOFTWARE\A' 'Y' 'String' 'a')) -Scope machine -Path $sourceA
+        $null = ConvertTo-RiseRegistryPol -Settings @((New-Setting 'machine' 'SOFTWARE\A' 'X' 'DWord' 2), (New-Setting 'machine' 'SOFTWARE\B' 'Z' 'DWord' 3)) -Scope machine -Path $sourceB
+        $a = [System.IO.File]::ReadAllBytes($sourceA)
+        $b = [System.IO.File]::ReadAllBytes($sourceB)
+
+        $first = Merge-RiseRegistryPol -Path $target -Source $sourceA
+        Assert-Equal 2 $first.Added 'twee regels erbij'
+        Assert-Equal ([System.BitConverter]::ToString($a)) ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($target))) 'zonder bestaand doel is het resultaat een kopie'
+
+        $second = Merge-RiseRegistryPol -Path $target -Source $sourceB
+        Assert-Equal 2 $second.Added 'twee regels erbij'
+        $merged = [System.IO.File]::ReadAllBytes($target)
+        Assert-Equal ($a.Length + $b.Length - 8) $merged.Length 'een kop, de regels van beide'
+        Assert-Equal $second.Bytes $merged.Length 'de uitkomst noemt de lengte'
+        $prefix = New-Object byte[] $a.Length
+        [System.Array]::Copy($merged, $prefix, $a.Length)
+        Assert-Equal ([System.BitConverter]::ToString($a)) ([System.BitConverter]::ToString($prefix)) 'het bestaande blijft ongewijzigd vooraan'
+        $tail = New-Object byte[] ($b.Length - 8)
+        [System.Array]::Copy($merged, $a.Length, $tail, 0, $tail.Length)
+        $bTail = New-Object byte[] ($b.Length - 8)
+        [System.Array]::Copy($b, 8, $bTail, 0, $bTail.Length)
+        Assert-Equal ([System.BitConverter]::ToString($bTail)) ([System.BitConverter]::ToString($tail)) 'de nieuwe regels staan erachter, zonder tweede kop'
+        $read = @(ConvertFrom-RiseRegistryPolBytes -Bytes $merged)
+        Assert-Equal 'X=1,Y=a,X=2,Z=3' (($read | ForEach-Object { $_.name + '=' + $_.value }) -join ',') 'volgorde van de regels: eerst het bestaande, dan het nieuwe'
+        Assert-Equal ($second.Sha256) (Get-Sha256Hex $merged) 'hash van de uitkomst'
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
+Invoke-ImageTest -Name 'Merge: een leeg doel, een doel met rare regels, kenmerken en -WhatIf' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $source = Join-Path $workspace 's.pol'
+        $null = ConvertTo-RiseRegistryPol -Settings @(New-Setting 'machine' 'SOFTWARE\A' 'X' 'DWord' 1) -Scope machine -Path $source
+        $sourceBytes = [System.IO.File]::ReadAllBytes($source)
+
+        $empty = Join-Path $workspace 'leeg.pol'
+        [System.IO.File]::WriteAllBytes($empty, [byte[]] @())
+        $null = Merge-RiseRegistryPol -Path $empty -Source $source
+        Assert-Equal ([System.BitConverter]::ToString($sourceBytes)) ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($empty))) 'een leeg doel wordt een kopie'
+
+        $odd = Join-Path $workspace 'echt.pol'
+        $oddBytes = Join-Bytes $header (Get-ExpectedEntry 'Software\Policies\Microsoft\Windows\SrpV2' '' 0 ([byte[]] @())) (Get-ExpectedEntry 'SOFTWARE\A' '**del.Oud' 1 (Get-Utf16 ' '))
+        [System.IO.File]::WriteAllBytes($odd, $oddBytes)
+        [System.IO.File]::SetAttributes($odd, [System.IO.FileAttributes]::Hidden)
+        $result = Merge-RiseRegistryPol -Path $odd -Source $source
+        Assert-Equal 1 $result.Added 'een regel erbij'
+        Assert-Equal 3 @(Read-RiseRegistryPol -Path $odd).Count 'twee bestaande en een nieuwe regel'
+        Assert-Equal 'Hidden' ([string] [System.IO.File]::GetAttributes($odd)) 'de kenmerken blijven zoals ze waren'
+
+        $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($odd))
+        $null = Merge-RiseRegistryPol -Path $odd -Source $source -WhatIf
+        Assert-Equal $before ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($odd))) '-WhatIf schrijft niets'
+        $nowhere = Join-Path $workspace 'nieuw\Registry.pol'
+        $planned = Merge-RiseRegistryPol -Path $nowhere -Source $source -WhatIf
+        Assert-True (-not (Test-Path -LiteralPath $nowhere)) '-WhatIf maakt het bestand niet'
+        Assert-Equal 1 $planned.Added '-WhatIf meldt wat er bij zou komen'
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
+Invoke-ImageTest -Name 'Merge: een ongeldig doel of een ongeldige bron wordt geweigerd en laat het doel ongewijzigd' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $source = Join-Path $workspace 's.pol'
+        $null = ConvertTo-RiseRegistryPol -Settings @(New-Setting 'machine' 'SOFTWARE\A' 'X' 'DWord' 1) -Scope machine -Path $source
+        $target = Join-Path $workspace 't.pol'
+        [System.IO.File]::WriteAllBytes($target, [byte[]] @(1, 2, 3, 4, 5, 6, 7, 8, 9))
+        $before = [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($target))
+        Assert-Throws -Action { Merge-RiseRegistryPol -Path $target -Source $source } -Pattern 'geen Registry.pol' -Message 'doel zonder kop'
+        $short = Join-Path $workspace 'kort.pol'
+        [System.IO.File]::WriteAllBytes($short, [byte[]] @(0x50, 0x52))
+        Assert-Throws -Action { Merge-RiseRegistryPol -Path $short -Source $source } -Pattern 'geen Registry.pol' -Message 'doel dat te kort is'
+        $version2 = Join-Path $workspace 'v2.pol'
+        [System.IO.File]::WriteAllBytes($version2, [byte[]] @(0x50, 0x52, 0x65, 0x67, 2, 0, 0, 0))
+        Assert-Throws -Action { Merge-RiseRegistryPol -Path $version2 -Source $source } -Pattern 'versie 1' -Message 'doel van versie 2'
+        Assert-Equal $before ([System.BitConverter]::ToString([System.IO.File]::ReadAllBytes($target))) 'het doel is niet veranderd'
+
+        $broken = Join-Path $workspace 'kapot.pol'
+        $good = [System.IO.File]::ReadAllBytes($source)
+        $cut = New-Object byte[] ($good.Length - 3)
+        [System.Array]::Copy($good, $cut, $cut.Length)
+        [System.IO.File]::WriteAllBytes($broken, $cut)
+        $fresh = Join-Path $workspace 'nieuw.pol'
+        Assert-Throws -Action { Merge-RiseRegistryPol -Path $fresh -Source $broken } -Pattern 'afgekapt|verwacht' -Message 'afgekapte bron'
+        Assert-True (-not (Test-Path -LiteralPath $fresh)) 'er is niets geschreven'
+        Assert-Throws -Action { Merge-RiseRegistryPol -Path $fresh -Source (Join-Path $workspace 'bestaat-niet.pol') } -Pattern 'niet gevonden' -Message 'bron ontbreekt'
+        Assert-Throws -Action { Merge-RiseRegistryPol -Path $source -Source $source } -Pattern 'hetzelfde bestand' -Message 'bron en doel zijn gelijk'
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
 }
 
 Write-TestSummary

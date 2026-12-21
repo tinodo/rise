@@ -112,27 +112,27 @@ function New-LiveSetting {
     return [pscustomobject]@{ scope = 'machine'; key = $Key; name = $Name; type = $Type; value = $Value }
 }
 
-# De testregels komen na een eventueel bestaand Registry.pol. Dat blijft ongewijzigd, zodat de
-# engine tijdens de test niets van het bestaande beleid terugdraait. Met -Before komt er een
-# blok met andere regels tussen: zo ziet de engine een conflict tussen twee blokken.
+# De testregels komen achter het bestaande Registry.pol van de runner (Merge-RiseRegistryPol,
+# de route die ook de eerste start zou nemen). Dat blijft ongewijzigd, zodat de engine tijdens de
+# test niets van het bestaande beleid terugdraait. Elke aanroep begint weer bij het bestaande
+# bestand. Met -Before komt er eerst een blok met andere regels: zo ziet de engine een conflict
+# tussen twee blokken.
+function Add-LiveBlock {
+    param($Settings)
+    $block = Join-Path ([System.IO.Path]::GetTempPath()) 'rise-live-block.pol'
+    try {
+        $written = ConvertTo-RiseRegistryPol -Settings $Settings -Scope machine -Path $block
+        $null = Merge-RiseRegistryPol -Path $polPath -Source $block
+        return $written
+    }
+    finally { if (Test-Path -LiteralPath $block) { Remove-Item -LiteralPath $block -Force } }
+}
+
 function Write-LivePolicy {
     param($Settings, $Before)
-    if (Test-Path -LiteralPath $polPath) { (Get-Item -LiteralPath $polPath -Force).Attributes = 'Normal' }
-    $written = ConvertTo-RiseRegistryPol -Settings $Settings -Scope machine -Path $polPath
-    $hasOriginal = ($state.Pol.Existed -and $state.Pol.Bytes.Length -gt 8)
-    if ($hasOriginal -or $null -ne $Before) {
-        $ours = [System.IO.File]::ReadAllBytes($polPath)
-        $combined = New-Object System.Collections.Generic.List[byte]
-        if ($hasOriginal) { $combined.AddRange([byte[]] $state.Pol.Bytes) }
-        else { $combined.AddRange([byte[]] @($ours | Select-Object -First 8)) }
-        if ($null -ne $Before) {
-            $block = ConvertTo-RiseRegistryPolBytes -Settings $Before -Scope machine
-            $combined.AddRange([byte[]] @($block | Select-Object -Skip 8))
-        }
-        $combined.AddRange([byte[]] @($ours | Select-Object -Skip 8))
-        [System.IO.File]::WriteAllBytes($polPath, $combined.ToArray())
-    }
-    return $written
+    Restore-FileState -State $state.Pol
+    if ($null -ne $Before) { $null = Add-LiveBlock -Settings $Before }
+    return Add-LiveBlock -Settings $Settings
 }
 
 function Get-FirstRound {

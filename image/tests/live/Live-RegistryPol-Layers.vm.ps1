@@ -112,20 +112,19 @@ function Get-LayerSettings {
     )
 }
 
-# Het Registry.pol van de laag wordt met de functie van RISE gemaakt (scope nonadmin). Een bestaand
-# Registry.pol van de laag blijft staan: de regels van RISE komen erachter.
+# Het Registry.pol van de laag wordt met de functie van RISE gemaakt (scope nonadmin) en met
+# Merge-RiseRegistryPol achter een bestaand Registry.pol van de laag gezet. Elke aanroep begint
+# weer bij het bestaande bestand.
 function Write-LayerPolicy {
     param($Path, $Settings, $State)
-    if (Test-Path -LiteralPath $Path.Pol) { (Get-Item -LiteralPath $Path.Pol -Force).Attributes = 'Normal' }
-    $written = ConvertTo-RiseRegistryPol -Settings $Settings -Scope nonadmin -Path $Path.Pol
-    if ($State.Pol.Existed -and $State.Pol.Bytes.Length -gt 8) {
-        $ours = [System.IO.File]::ReadAllBytes($Path.Pol)
-        $combined = New-Object System.Collections.Generic.List[byte]
-        $combined.AddRange([byte[]] $State.Pol.Bytes)
-        $combined.AddRange([byte[]] @($ours | Select-Object -Skip 8))
-        [System.IO.File]::WriteAllBytes($Path.Pol, $combined.ToArray())
+    Restore-FileState -State $State.Pol
+    $block = Join-Path ([System.IO.Path]::GetTempPath()) 'rise-live-layer.pol'
+    try {
+        $written = ConvertTo-RiseRegistryPol -Settings $Settings -Scope nonadmin -Path $block
+        $null = Merge-RiseRegistryPol -Path $Path.Pol -Source $block
+        return $written
     }
-    return $written
+    finally { if (Test-Path -LiteralPath $block) { Remove-Item -LiteralPath $block -Force } }
 }
 
 function Get-UserText {
@@ -257,7 +256,7 @@ try {
         Assert-Equal 0 $applied 'de laag Niet-beheerders raakt een beheerder niet aan'
     }
 
-    Invoke-ImageTest -Name 'Live: de laag Niet-beheerders geeft een gewone gebruiker het beleid van RISE (tijdelijk account)' -Action {
+    Invoke-ImageTest -Name 'Live: de laag Niet-beheerders voor een gewone gebruiker (tijdelijk account, meting)' -Action {
         if (-not $script:UserPolicyWorks) { Write-Measurement 'overgeslagen: gpupdate voor de gebruiker werkt niet op de runner'; return }
         try { $credential = New-StudentAccount }
         catch {
@@ -268,7 +267,17 @@ try {
             New-Item -ItemType Directory -Path $workDirectory -Force | Out-Null
             $outFile = Join-Path $workDirectory 'student-out.txt'
             $errFile = Join-Path $workDirectory 'student-err.txt'
-            $command = "& { & gpupdate.exe /target:user /force /wait:60; 'RESULT-BEGIN'; & reg.exe query 'HKCU\Software\Policies\RiseLiveTest' /s; 'RESULT-END' }"
+            $statements = @(
+                '& gpupdate.exe /target:user /force /wait:60',
+                "'GROUPS-BEGIN'",
+                "& whoami.exe /groups /fo csv /nh | Select-String 'S-1-5-32-54'",
+                "'GROUPS-END'",
+                "'RESULT-BEGIN'",
+                "& reg.exe query 'HKCU\Software\Policies\RiseLiveTest' /s",
+                "'RESULT-END'",
+                '& gpresult.exe /scope user /r | Select-Object -First 40'
+            )
+            $command = '& { ' + ($statements -join '; ') + ' }'
             try {
                 $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
                     -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -Command "' + $command + '"') `
@@ -285,6 +294,11 @@ try {
             foreach ($line in $out) { if ($line.Trim()) { ('STUDENT: ' + $line.Trim()) | Out-Host } }
             if (Test-Path -LiteralPath $errFile) { foreach ($line in @(Get-Content -LiteralPath $errFile)) { if ($line.Trim()) { ('STUDENT-FOUT: ' + $line.Trim()) | Out-Host } } }
             $text = $out -join "`n"
+            if ($text -notmatch 'completed successfully') {
+                Write-Measurement 'gpupdate voor de gewone gebruiker mislukt: een proces met een ander account heeft op de runner geen echte inlogsessie. De laag voor studenten is hier niet te meten.'
+                Write-LiveDiagnostics
+                return
+            }
             $hasString = ($text -match 'LayerString\s+REG_SZ\s+RISE laag')
             $hasDword = ($text -match 'LayerDword\s+REG_DWORD\s+0x10e1')
             $hasList = ($text -match 'LayerList') -and ($text -match 'https://\.a\.example\.nl') -and ($text -match 'https://\.b\.example\.nl')
