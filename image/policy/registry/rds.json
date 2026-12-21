@@ -1,0 +1,181 @@
+{
+  "schemaVersion": 1,
+  "settings": [
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fDisableClip",
+      "type": "DWord",
+      "value": 1,
+      "note": "Klembord tussen client en VM uit, beide richtingen (TS_CLIENT_CLIPBOARD). Ontwerp bijlage B; in-box ADMX [BRON]. Klembord binnen de sessie tussen twee apps: afgeleid, proef 10."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fDisableCdm",
+      "type": "DWord",
+      "value": 1,
+      "note": "Schijven niet doorgeven (TS_CLIENT_DRIVE_M). Ontwerp bijlage B; in-box ADMX TerminalServer.admx [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fDisableCpm",
+      "type": "DWord",
+      "value": 1,
+      "note": "Printers niet doorgeven (TS_CLIENT_PRINTER). Ontwerp bijlage B; in-box ADMX [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fDisableCcm",
+      "type": "DWord",
+      "value": 1,
+      "note": "COM-poorten niet doorgeven (TS_CLIENT_COM). Ontwerp bijlage B; in-box ADMX [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fDisableLPT",
+      "type": "DWord",
+      "value": 1,
+      "note": "LPT-poorten niet doorgeven (TS_CLIENT_LPT). Ontwerp bijlage B; in-box ADMX [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fDisablePNPRedir",
+      "type": "DWord",
+      "value": 1,
+      "note": "Plug and Play-apparaten niet doorgeven (TS_CLIENT_PNP). Ontwerp bijlage B; in-box ADMX [BRON]. USB via RemoteFX staat hier niet bij (open punt)."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fDisableAudioCapture",
+      "type": "DWord",
+      "value": 1,
+      "note": "Geluid opnemen niet doorgeven (TS_CLIENT_AUDIO_CAPTURE, omgekeerd: beleid uit schrijft 1). Ontwerp bijlage B; in-box ADMX [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fEnableSmartCard",
+      "type": "DWord",
+      "value": 0,
+      "note": "Smartcards niet doorgeven (TS_SMART_CARD): het beleid 'aan' schrijft 0. Ontwerp bijlage B; in-box ADMX [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fDisableWebAuthn",
+      "type": "DWord",
+      "value": 1,
+      "note": "WebAuthn niet doorgeven (TS_WEBAUTHN). Ontwerp bijlage B; in-box ADMX [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fDisableCameraRedir",
+      "type": "DWord",
+      "value": 1,
+      "note": "Camera niet doorgeven (TS_CAMERA_REDIRECTION). Ontwerp bijlage B; in-box ADMX [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fDisableLocationRedir",
+      "type": "DWord",
+      "value": 1,
+      "note": "Locatie niet doorgeven (TS_LOCATION_REDIRECTION). Ontwerp bijlage B; in-box ADMX [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fEnableScreenCaptureProtect",
+      "type": "DWord",
+      "value": 2,
+      "note": "Screen capture protection op client en VM (1 = alleen client). Ontwerp bijlage B; Learn en AVD-ADMX-kopie [BRON]. Werkt alleen op een ondersteunde client; een foto blijft mogelijk."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "MaxConnectionTime",
+      "type": "DWord",
+      "value": 28800000,
+      "note": "AANNAME: 8 uur, in milliseconden. Het examen bepaalt de echte limiet. Naam en eenheid: ontwerp bijlage B, in-box ADMX [BRON]; de waarde is een aanname."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "MaxIdleTime",
+      "type": "DWord",
+      "value": 3600000,
+      "note": "AANNAME: 1 uur zonder invoer, in milliseconden. Het examen bepaalt de echte limiet. Naam en eenheid: ontwerp bijlage B, in-box ADMX [BRON]; de waarde is een aanname."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "MaxDisconnectionTime",
+      "type": "DWord",
+      "value": 3600000,
+      "note": "AANNAME: 1 uur, in milliseconden, zodat een student na een verbroken verbinding kan terugkomen. Naam en eenheid: ontwerp bijlage B, in-box ADMX [BRON]; de waarde is een aanname."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fResetBroken",
+      "type": "DWord",
+      "value": 1,
+      "note": "De sessie beëindigen in plaats van verbreken bij de limiet (TS_Session_End_On_Limit_2). Ontwerp bijlage B; in-box ADMX [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fEnableWatermarking",
+      "type": "DWord",
+      "value": 1,
+      "note": "Watermerk aan. Namen en waarden uit een kopie van het AVD-beleidsbestand (Azure/FederalAVD), niet uit het officiële bestand: de build controleert ze [ANECDOTE]. Alleen clients met watermerk kunnen verbinden (Learn)."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "WatermarkingQrScale",
+      "type": "DWord",
+      "value": 4,
+      "note": "Schaal van de QR-code (1 tot 10); 4 is de standaard op Learn. Naam uit de ADMX-kopie: de build controleert tegen het officiële beleidsbestand [ANECDOTE]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "WatermarkingOpacity",
+      "type": "DWord",
+      "value": 2000,
+      "note": "Dekking van het watermerk (100 tot 9999); 2000 is de standaard op Learn. Naam uit de ADMX-kopie: de build controleert tegen het officiële beleidsbestand [ANECDOTE]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "WatermarkingWidthFactor",
+      "type": "DWord",
+      "value": 320,
+      "note": "Breedte van het raster in procenten (100 tot 1000); 320 is de standaard op Learn. Naam uit de ADMX-kopie: de build controleert tegen het officiële beleidsbestand [ANECDOTE]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "WatermarkingHeightFactor",
+      "type": "DWord",
+      "value": 180,
+      "note": "Hoogte van het raster in procenten (100 tot 1000); 180 is de standaard op Learn. Naam uit de ADMX-kopie: de build controleert tegen het officiële beleidsbestand [ANECDOTE]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "WatermarkingContent",
+      "type": "DWord",
+      "value": 1,
+      "note": "1 = apparaat-ID (0 = connection-ID) volgens de ADMX-kopie; besluit 11 kiest het apparaat-ID. Alleen voor een personal pool met Entra-join (Learn). De build controleert de waarde [ANECDOTE]."
+    }
+  ]
+}

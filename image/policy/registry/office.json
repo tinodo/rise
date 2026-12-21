@@ -1,0 +1,405 @@
+{
+  "schemaVersion": 1,
+  "settings": [
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\privacy",
+      "name": "disconnectedstate",
+      "type": "DWord",
+      "value": 2,
+      "note": "Hoofdschakelaar verbonden ervaringen uit: het beleid 'uitgeschakeld' schrijft 2 (omgekeerd). Zet ook online opslag, co-authoring en Copilot uit (Learn, besluit 8). Waarde uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\privacy",
+      "name": "usercontentdisabled",
+      "type": "DWord",
+      "value": 2,
+      "note": "Ervaringen die inhoud analyseren uit (2 = uit, 1 = aan; omgekeerd). Naam: Learn [BRON]; waarde uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\privacy",
+      "name": "downloadcontentdisabled",
+      "type": "DWord",
+      "value": 2,
+      "note": "Ervaringen die online inhoud downloaden uit (2 = uit, 1 = aan; omgekeerd). Naam: Learn [BRON]; waarde uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\signin",
+      "name": "signinoptions",
+      "type": "DWord",
+      "value": 2,
+      "note": "Alleen aanmelden met een organisatieaccount (2; 1 = alleen MSA, 3 = niets). Licentie per gebruiker vraagt aanmelden (besluit 8). ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\general",
+      "name": "skydrivesigninoption",
+      "type": "DWord",
+      "value": 0,
+      "note": "De aanmeldvraag van OneDrive verbergen (0). ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\general",
+      "name": "disableboottoofficestart",
+      "type": "DWord",
+      "value": 1,
+      "note": "Geen Office-startscherm met sjablonen en cloudbestanden. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\general",
+      "name": "writingassistantadminchoice",
+      "type": "DWord",
+      "value": 0,
+      "note": "Schrijfhulp (Writing Assistant) uit (0). ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\internet",
+      "name": "onlinestorage",
+      "type": "DWord",
+      "value": 233,
+      "note": "Cloudlocaties verbergen: bitmasker 233 = OneDrive 1, SharePoint on-prem 8, SharePoint 32, OneDrive voor Bedrijven 64, externe diensten 128. Bit 4 (Deze pc) blijft vrij. Een getypte https-link werkt nog: het netwerk is de grens. ADMX-kopie; build controleert."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\fileio",
+      "name": "blockinsecureprotocols",
+      "type": "DWord",
+      "value": 1,
+      "note": "Geen bestanden openen via HTTP of FTP (HTTPS blijft werken). ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common",
+      "name": "vbaoff",
+      "type": "DWord",
+      "value": 1,
+      "note": "VBA voor alle Office-apps uit (besluit 8). ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\security",
+      "name": "blockmotwmacrointrustedorsigned",
+      "type": "DWord",
+      "value": 1,
+      "note": "Macro's uit internetbestanden altijd blokkeren, ook uit vertrouwde locaties en van vertrouwde uitgevers. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\security",
+      "name": "blockvbamacrotrusteddocument",
+      "type": "DWord",
+      "value": 1,
+      "note": "Macro's in vertrouwde documenten blokkeren. Het pad staat in de notitie niet eenduidig (i4 §1.2). ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\security",
+      "name": "blockolegraph",
+      "type": "DWord",
+      "value": 1,
+      "note": "OLE Graph blokkeren. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\common\\security",
+      "name": "blockedextensions",
+      "type": "String",
+      "value": "exe;bat;cmd;com;scr;js;jse;vbs;vbe;wsf;hta;msi;ps1;lnk;jar",
+      "note": "Extra extensies die Office niet als OLE-pakket inbedt, gescheiden door ;. Alleen voor abonnementsversies; niet getest (besluit 8). Standaardlijst onbekend. ADMX-kopie; build controleert tegen de officiële ADMX."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\common\\security",
+      "name": "disableallactivex",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle ActiveX uit. Dit pad heeft geen 16.0. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\common\\smart tag",
+      "name": "disabledocumentassemblies",
+      "type": "DWord",
+      "value": 1,
+      "note": "Word en Excel laden geen beheerde code uit documenten. Dit pad heeft geen 16.0. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\access\\security",
+      "name": "blockcontentexecutionfrominternet",
+      "type": "DWord",
+      "value": 1,
+      "note": "Macro's in Access-bestanden van internet blokkeren. Naam en gedrag: Learn (macro's van internet) [BRON]; pad uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\excel\\security",
+      "name": "blockcontentexecutionfrominternet",
+      "type": "DWord",
+      "value": 1,
+      "note": "Macro's in Excel-bestanden van internet blokkeren. Naam en gedrag: Learn (macro's van internet) [BRON]; pad uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\powerpoint\\security",
+      "name": "blockcontentexecutionfrominternet",
+      "type": "DWord",
+      "value": 1,
+      "note": "Macro's in PowerPoint-bestanden van internet blokkeren. Naam en gedrag: Learn (macro's van internet) [BRON]; pad uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\project\\security",
+      "name": "blockcontentexecutionfrominternet",
+      "type": "DWord",
+      "value": 1,
+      "note": "Macro's in Project-bestanden van internet blokkeren. Naam en gedrag: Learn (macro's van internet) [BRON]; pad uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\publisher\\security",
+      "name": "blockcontentexecutionfrominternet",
+      "type": "DWord",
+      "value": 1,
+      "note": "Macro's in Publisher-bestanden van internet blokkeren. Naam en gedrag: Learn (macro's van internet) [BRON]; pad uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\visio\\security",
+      "name": "blockcontentexecutionfrominternet",
+      "type": "DWord",
+      "value": 1,
+      "note": "Macro's in Visio-bestanden van internet blokkeren. Naam en gedrag: Learn (macro's van internet) [BRON]; pad uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\word\\security",
+      "name": "blockcontentexecutionfrominternet",
+      "type": "DWord",
+      "value": 1,
+      "note": "Macro's in Word-bestanden van internet blokkeren. Naam en gedrag: Learn (macro's van internet) [BRON]; pad uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\word\\security\\trusted locations",
+      "name": "alllocationsdisabled",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle vertrouwde locaties van Word uit: de standaardlocaties omzeilen Protected View en de macrobeveiliging (Learn) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\word\\security\\trusted locations",
+      "name": "allownetworklocations",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen vertrouwde locaties op het netwerk voor Word (Learn adviseert dat) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\excel\\security\\trusted locations",
+      "name": "alllocationsdisabled",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle vertrouwde locaties van Excel uit: de standaardlocaties omzeilen Protected View en de macrobeveiliging (Learn) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\excel\\security\\trusted locations",
+      "name": "allownetworklocations",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen vertrouwde locaties op het netwerk voor Excel (Learn adviseert dat) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\powerpoint\\security\\trusted locations",
+      "name": "alllocationsdisabled",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle vertrouwde locaties van PowerPoint uit: de standaardlocaties omzeilen Protected View en de macrobeveiliging (Learn) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\powerpoint\\security\\trusted locations",
+      "name": "allownetworklocations",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen vertrouwde locaties op het netwerk voor PowerPoint (Learn adviseert dat) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\access\\security\\trusted locations",
+      "name": "alllocationsdisabled",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle vertrouwde locaties van Access uit: de standaardlocaties omzeilen Protected View en de macrobeveiliging (Learn) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\access\\security\\trusted locations",
+      "name": "allownetworklocations",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen vertrouwde locaties op het netwerk voor Access (Learn adviseert dat) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\visio\\security\\trusted locations",
+      "name": "alllocationsdisabled",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle vertrouwde locaties van Visio uit: de standaardlocaties omzeilen Protected View en de macrobeveiliging (Learn) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\visio\\security\\trusted locations",
+      "name": "allownetworklocations",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen vertrouwde locaties op het netwerk voor Visio (Learn adviseert dat) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\project\\security\\trusted locations",
+      "name": "alllocationsdisabled",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle vertrouwde locaties van Project uit: de standaardlocaties omzeilen Protected View en de macrobeveiliging (Learn) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\project\\security\\trusted locations",
+      "name": "allownetworklocations",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen vertrouwde locaties op het netwerk voor Project (Learn adviseert dat) [BRON]. Pad uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\word\\security",
+      "name": "disablealladdins",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle invoegtoepassingen van Word uit. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\excel\\security",
+      "name": "disablealladdins",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle invoegtoepassingen van Excel uit. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\powerpoint\\security",
+      "name": "disablealladdins",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle invoegtoepassingen van PowerPoint uit. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\access\\security",
+      "name": "disablealladdins",
+      "type": "DWord",
+      "value": 1,
+      "note": "Alle invoegtoepassingen van Access uit. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\word\\security\\trusted documents",
+      "name": "disabletrusteddocuments",
+      "type": "DWord",
+      "value": 1,
+      "note": "Word onthoudt 'Inhoud inschakelen' niet (geen vertrouwde documenten). Concept: Learn [BRON]; pad uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\word\\security\\trusted documents",
+      "name": "disablenetworktrusteddocuments",
+      "type": "DWord",
+      "value": 1,
+      "note": "Ook geen vertrouwde documenten van het netwerk voor Word. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\excel\\security\\trusted documents",
+      "name": "disabletrusteddocuments",
+      "type": "DWord",
+      "value": 1,
+      "note": "Excel onthoudt 'Inhoud inschakelen' niet (geen vertrouwde documenten). Concept: Learn [BRON]; pad uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\excel\\security\\trusted documents",
+      "name": "disablenetworktrusteddocuments",
+      "type": "DWord",
+      "value": 1,
+      "note": "Ook geen vertrouwde documenten van het netwerk voor Excel. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\powerpoint\\security\\trusted documents",
+      "name": "disabletrusteddocuments",
+      "type": "DWord",
+      "value": 1,
+      "note": "PowerPoint onthoudt 'Inhoud inschakelen' niet (geen vertrouwde documenten). Concept: Learn [BRON]; pad uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\powerpoint\\security\\trusted documents",
+      "name": "disablenetworktrusteddocuments",
+      "type": "DWord",
+      "value": 1,
+      "note": "Ook geen vertrouwde documenten van het netwerk voor PowerPoint. ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Office\\16.0\\Word\\Security",
+      "name": "PackagerPrompt",
+      "type": "DWord",
+      "value": 2,
+      "note": "OLE-pakketactivatie: 2 = blokkeren (ASD ISM-1542); een GitHub-gids schrijft 0. WAARDE BETWIST, OPEN: proef 6. Gebruikersdeel van het register, een student kan het wijzigen. Geen ADMX-beleid [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Office\\16.0\\Excel\\Security",
+      "name": "PackagerPrompt",
+      "type": "DWord",
+      "value": 2,
+      "note": "OLE-pakketactivatie: 2 = blokkeren (ASD ISM-1542); een GitHub-gids schrijft 0. WAARDE BETWIST, OPEN: proef 6. Gebruikersdeel van het register, een student kan het wijzigen. Geen ADMX-beleid [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Office\\16.0\\PowerPoint\\Security",
+      "name": "PackagerPrompt",
+      "type": "DWord",
+      "value": 2,
+      "note": "OLE-pakketactivatie: 2 = blokkeren (ASD ISM-1542); een GitHub-gids schrijft 0. WAARDE BETWIST, OPEN: proef 6. Gebruikersdeel van het register, een student kan het wijzigen. Geen ADMX-beleid [ANECDOTE]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Office\\16.0\\Excel\\Security",
+      "name": "WorkbookLinkWarnings",
+      "type": "DWord",
+      "value": 2,
+      "note": "Koppelingen in Excel: waarschuwing aan (2). Microsoft-advies over DDE, Learn (2022) [BRON]. Gebruikersdeel van het register, een student kan het wijzigen."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Office\\16.0\\Word\\Options",
+      "name": "DontUpdateLinks",
+      "type": "DWord",
+      "value": 1,
+      "note": "Word werkt koppelingen niet automatisch bij (1). Microsoft-advies over DDE, Learn (2022) [BRON]. Gebruikersdeel van het register, een student kan het wijzigen."
+    }
+  ]
+}

@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 1,
+  "settings": [
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+      "name": "NoRun",
+      "type": "DWord",
+      "value": 1,
+      "note": "Uitvoeren-venster uit. Besluit 2; notitie i2 §1.4, in-box ADMX StartMenu.admx [BRON]. Risicoverkleining, geen grens: applicatiecontrole is de grens."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+      "name": "NoControlPanel",
+      "type": "DWord",
+      "value": 1,
+      "note": "Configuratiescherm en Instellingen uit. Besluit 2; notitie i2 §1.4, in-box ADMX ControlPanel.admx [BRON]. Risicoverkleining, geen grens."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+      "name": "NoClose",
+      "type": "DWord",
+      "value": 1,
+      "note": "Afsluiten en herstarten uit de menu's halen. Besluit 2; notitie i2 §1.4, in-box ADMX StartMenu.admx [BRON]. Stopt shutdown.exe niet: dat doen AppLocker en het afgenomen recht."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+      "name": "DisableTaskMgr",
+      "type": "DWord",
+      "value": 1,
+      "note": "Taakbeheer uit. Besluit 2; notitie i2 §1.4, in-box ADMX CtrlAltDel.admx [BRON]. Taakbeheer leest de waarde zelf."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+      "name": "DisableRegistryTools",
+      "type": "DWord",
+      "value": 2,
+      "note": "Registertools uit; 2 blokkeert ook stil importeren van .reg-bestanden (1 alleen het scherm). Besluit 2; notitie i2 §1.4, in-box ADMX Shell-CommandPrompt-RegEditTools.admx [BRON]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+      "name": "DisableLockWorkstation",
+      "type": "DWord",
+      "value": 1,
+      "note": "Vergrendelen uit. Besluit 2; notitie i2 §1.4, in-box ADMX CtrlAltDel.admx [BRON]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+      "name": "DisableChangePassword",
+      "type": "DWord",
+      "value": 1,
+      "note": "Wachtwoord wijzigen uit. Besluit 2; notitie i2 §1.4, in-box ADMX CtrlAltDel.admx [BRON]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Windows\\System",
+      "name": "DisableCMD",
+      "type": "DWord",
+      "value": 1,
+      "note": "Opdrachtprompt uit; 1 blokkeert ook batchbestanden (2 alleen cmd.exe). Besluit 2; in-box ADMX Shell-CommandPrompt-RegEditTools.admx [BRON]. AppLocker blokkeert cmd.exe al: extra laag."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "fInheritInitialProgram",
+      "type": "DWord",
+      "value": 1,
+      "note": "Start a program on connection, per gebruiker (TS_START_PROGRAM_1). Besluit 2, bijlage B; in-box ADMX [BRON]. Werking in AVD met Entra-aanmelding: proef 1. De variant per computer (TS_START_PROGRAM_2) geldt ook voor beheerders: niet gebruikt."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "InitialProgram",
+      "type": "String",
+      "value": "C:\\Program Files\\RISE\\Shell\\RiseShell.exe",
+      "note": "Pad van de RISE-shell: vast pad onder Program Files, waar alleen beheerders kunnen schrijven. Besluit 2; in-box ADMX [BRON]. De shell zelf moet nog worden gebouwd."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+      "name": "WorkDirectory",
+      "type": "String",
+      "value": "C:\\Program Files\\RISE\\Shell",
+      "note": "Werkmap van de RISE-shell. Besluit 2 en bijlage B; in-box ADMX TerminalServer.admx [BRON]."
+    }
+  ]
+}

@@ -1,0 +1,845 @@
+{
+  "schemaVersion": 1,
+  "settings": [
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DeveloperToolsAvailability",
+      "type": "DWord",
+      "value": 2,
+      "note": "Ontwikkelaarstools uit (2). Geldt ook voor de debugpoorten van de opdrachtregel. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "RemoteDebuggingAllowed",
+      "type": "DWord",
+      "value": 0,
+      "note": "Remote debugging uit. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge\\ExtensionInstallBlocklist",
+      "name": "1",
+      "type": "String",
+      "value": "*",
+      "note": "Alle extensies blokkeren; al geïnstalleerde worden uitgezet. Lijstbeleid. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "BlockExternalExtensions",
+      "type": "DWord",
+      "value": 1,
+      "note": "Geen extensies van buiten de winkel. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge\\NativeMessagingBlocklist",
+      "name": "1",
+      "type": "String",
+      "value": "*",
+      "note": "Geen native messaging naar andere programma's. Lijstbeleid. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "WebAppInstallByUserEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen web-apps (PWA's) installeren. Vanaf Edge 145; oudere versies negeren het. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ClickOnceEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "ClickOnce-handler uit. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "InternetExplorerIntegrationLevel",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen Internet Explorer-modus (0 = geen). Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DefaultPopupsSetting",
+      "type": "DWord",
+      "value": 2,
+      "note": "Pop-ups blokkeren (2). Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "TaskManagerEndProcessEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Alleen de taakbeheerder van de browser, niet die van Windows. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ExternalProtocolDialogShowAlwaysOpenCheckbox",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen keuzevakje 'altijd openen' voor externe protocollen. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "AutoLaunchProtocolsFromOrigins",
+      "type": "String",
+      "value": "[]",
+      "note": "Lege lijst met externe protocollen die zonder vraag mogen starten (besluit 9). Een JSON-lijst als REG_SZ. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DownloadRestrictions",
+      "type": "DWord",
+      "value": 3,
+      "note": "Alle downloads blokkeren (3). Dekt 'Opslaan als' en 'Opslaan als PDF' niet. Learn Edge-beleid; notitie i4 §2.2 B. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "AllowFileSelectionDialogs",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen bestandsvensters; stopt ook uploads. Learn Edge-beleid; notitie i4 §2.2 B. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DefaultFileSystemReadGuardSetting",
+      "type": "DWord",
+      "value": 2,
+      "note": "File System API: lezen blokkeren (2; 3 = vragen). Learn Edge-beleid; notitie i4 §2.2 B. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DefaultFileSystemWriteGuardSetting",
+      "type": "DWord",
+      "value": 2,
+      "note": "File System API: schrijven blokkeren (2; 3 = vragen). Learn Edge-beleid; notitie i4 §2.2 B. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "AlwaysOpenPdfExternally",
+      "type": "DWord",
+      "value": 0,
+      "note": "PDF's in de ingebouwde viewer houden; 1 zou ze tot downloads maken. Learn Edge-beleid; notitie i4 §2.2 B. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "PrintingEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Afdrukken uit. Plug-ins kunnen dit omzeilen. Learn Edge-beleid; notitie i4 §2.2 B. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ScreenCaptureAllowed",
+      "type": "DWord",
+      "value": 0,
+      "note": "Blokkeert alleen schermopname door webpagina's, geen schermafbeelding van Windows. Learn Edge-beleid; notitie i4 §2.2 B. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DisableScreenshots",
+      "type": "DWord",
+      "value": 1,
+      "note": "Schermafbeeldingen van de browserpagina uit. Learn Edge-beleid; notitie i4 §2.2 B. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "WebCaptureEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "De functie 'Schermafbeelding' (webopname) uit. Learn Edge-beleid; notitie i4 §2.2 B. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DefaultClipboardSetting",
+      "type": "DWord",
+      "value": 2,
+      "note": "Alleen de siterechten voor het klembord (async API); gewoon kopiëren en plakken blijft werken. Klembord zelf: beleid van de VM. Learn Edge-beleid; notitie i4 §2.2 B. Naam [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EnableMediaRouter",
+      "type": "DWord",
+      "value": 0,
+      "note": "Cast uit. Learn Edge-beleid; notitie i4 §2.2 B. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "BrowserSignin",
+      "type": "DWord",
+      "value": 0,
+      "note": "Aanmelden in de browser uit (0). Learn Edge-beleid; notitie i4 §2.2 C. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "NonRemovableProfileEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "De pagina van BrowserSignin vraagt dit er ook bij te zetten. Learn Edge-beleid; notitie i4 §2.2 C. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "SyncDisabled",
+      "type": "DWord",
+      "value": 1,
+      "note": "Synchronisatie uit. Learn Edge-beleid; notitie i4 §2.2 C. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ImplicitSignInEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen impliciete aanmelding. Vanaf Edge 93. Learn Edge-beleid; notitie i4 §2.2 C. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "HideFirstRunExperience",
+      "type": "DWord",
+      "value": 1,
+      "note": "Geen welkomstscherm bij de eerste start. Learn Edge-beleid; notitie i4 §2.2 C. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "BrowserAddProfileEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen extra profielen toevoegen. Learn Edge-beleid; notitie i4 §2.2 C. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "BrowserGuestModeEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen gastmodus. Learn Edge-beleid; notitie i4 §2.2 C. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ForceEphemeralProfiles",
+      "type": "DWord",
+      "value": 1,
+      "note": "Profielen verdwijnen bij het sluiten; geldt voor alle profielen. Learn Edge-beleid; notitie i4 §2.2 C. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "InPrivateModeAvailability",
+      "type": "DWord",
+      "value": 1,
+      "note": "InPrivate uit (1; 0 aan, 2 verplicht). Kioskmodus draait in InPrivate: samengaan met dit beleid is niet vastgesteld. Learn Edge-beleid; notitie i4 §2.2 C. Naam [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "SavingBrowserHistoryDisabled",
+      "type": "DWord",
+      "value": 1,
+      "note": "Geen browsegeschiedenis bewaren; zet ook het synchroniseren van tabbladen uit. Learn Edge-beleid; notitie i4 §2.2 C. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "PasswordManagerEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Wachtwoordbeheer uit. Learn Edge-beleid; notitie i4 §2.2 C. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "HubsSidebarEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Zijbalk uit (Edge 99+). Learn zegt dat dit Copilot Chat uitzet; de beleidspagina zegt dat sinds Edge 141 alleen Microsoft365CopilotChatIconEnabled de knop regelt. Beide gezet; test. Notitie i4 §2.2 D [BRON, tegenstrijdig]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "Microsoft365CopilotChatIconEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Copilot Chat-icoon in de werkbalk uit (Edge 139+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EdgeEntraCopilotPageContext",
+      "type": "DWord",
+      "value": 0,
+      "note": "Copilot leest de inhoud van de pagina niet (Entra-profielen, Edge 130+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "CopilotPageContext",
+      "type": "DWord",
+      "value": 0,
+      "note": "Idem voor een MSA-account in een werkprofiel (Edge 124+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "CopilotCoworkToolActionsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Copilot voert geen acties in de browser uit (Edge 152+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "CopilotNewTabPageEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Copilot op de pagina voor een nieuw tabblad uit (Edge 148+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "CopilotAddressBarSuggestionsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Copilot-suggesties in de adresbalk uit (Edge 149+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "CommercialCopilotContextMenuEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Copilot in het contextmenu uit (Edge 159+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "M365LinksAutoOpenCopilotEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Links uit Outlook openen het Copilot-paneel niet (Edge 148+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ShareBrowsingHistoryWithCopilotSearchAllowed",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geschiedenis niet delen met M365 Copilot Search (Edge 143+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ComposeInlineEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Schrijfhulp in tekstvelden uit (Edge 115+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EdgeHistoryAISearchEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Zoeken in de geschiedenis met AI uit (Edge 138+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "NewTabPageBingChatEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Bing Chat op de pagina voor een nieuw tabblad uit (Edge 117+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "TabServicesEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Dienst voor het ordenen van tabbladen uit; stuurt adressen en titels door (Edge 113+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "SearchInSidebarEnabled",
+      "type": "DWord",
+      "value": 2,
+      "note": "Zoeken in de zijbalk uit: 2 = uitzetten (0 aan, 1 uit voor Kids Mode). Edge 110+. Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EdgeOpenInSidebarEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Openen in de zijbalk uit (Edge 122+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EdgeSidebarCustomizeEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Zijbalk aanpassen uit (Edge 122+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "StandaloneHubsSidebarEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Losse zijbalk uit (Edge 114+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge\\EdgeSidebarAppUrlHostBlockList",
+      "name": "1",
+      "type": "String",
+      "value": "*",
+      "note": "Alle apps in de zijbalk blokkeren (Edge 127+). Lijstbeleid. Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "GenAILocalFoundationalModelSettings",
+      "type": "DWord",
+      "value": 1,
+      "note": "1 = lokaal AI-model niet toegestaan (0 downloadt het). Edge 132+. Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "BuiltInAIAPIsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Web-API's voor ingebouwde AI (LanguageModel, Summarization, Writer, Rewriter) uit (Edge 138+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "AIGenThemesEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Thema's gemaakt met AI uit (Edge 122+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EdgeAutofillMlEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Automatisch invullen met machine learning uit (Edge 132+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "VisualSearchEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Visueel zoeken uit (Edge 95+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "SearchForImageEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Zoeken op afbeelding uit (Edge 115+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "QuickSearchShowMiniMenu",
+      "type": "DWord",
+      "value": 0,
+      "note": "Minimenu bij selecteren van tekst uit (Edge 104+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "MicrosoftEditorProofingEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Editor in de cloud uit (Edge 105+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "MicrosoftEditorSynonymsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Synoniemen van Editor uit (Edge 105+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "TextPredictionEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Tekstvoorspelling uit (Edge 104+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EdgeAssetDeliveryServiceEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Levering van modellen en configuratie voor functies uit (Edge 101+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ReadAloudEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Hardop voorlezen uit (Edge 113+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ConfigureOnlineTextToSpeech",
+      "type": "DWord",
+      "value": 0,
+      "note": "Tekst-naar-spraak via de cloud uit (Edge 77+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "SpeechRecognitionEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Spraakherkenning via de cloud uit (Edge 87+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "LiveCaptionsAllowed",
+      "type": "DWord",
+      "value": 0,
+      "note": "Live-ondertiteling uit (Edge 103+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "TranslateEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Vertalen uit (Edge 77+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EdgeWorkspacesEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Werkruimten uit (Edge 106+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EdgeEDropEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Drop (delen via de cloud) uit (Edge 104+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "SplitScreenEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Gesplitst scherm uit (Edge 117+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "QRCodeGeneratorEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "QR-codegenerator uit (Edge 125+). Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "SearchSuggestEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Zoeksuggesties uit; wat de student typt gaat dan niet naar de zoekdienst. Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DefaultSearchProviderEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen standaardzoekmachine: vanuit de adresbalk kan niet worden gezocht. Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "NewTabPageContentEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen inhoud van Microsoft op de pagina voor een nieuw tabblad (Edge 91+). Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "NewTabPageQuickLinksEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen snelkoppelingen op de pagina voor een nieuw tabblad (Edge 91+). Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "NewTabPageAppLauncherEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen app-starter op de pagina voor een nieuw tabblad (Edge 108+). Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "NewTabPageHideDefaultTopSites",
+      "type": "DWord",
+      "value": 1,
+      "note": "Standaard topsites verbergen. Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "NewTabPageAllowedBackgroundTypes",
+      "type": "DWord",
+      "value": 3,
+      "note": "Alle achtergronden van de pagina voor een nieuw tabblad uit (3). Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ShowHomeButton",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen Home-knop. De startpagina zelf komt uit Get-RiseEdgeRegistrySettings. Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EdgeShoppingAssistantEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Winkelassistent uit (Edge 87+). Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ShowMicrosoftRewards",
+      "type": "DWord",
+      "value": 0,
+      "note": "Microsoft Rewards uit (Edge 88+). Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "SpotlightExperiencesAndRecommendationsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Spotlight en aanbevelingen uit (Edge 86+). Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ShowRecommendationsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Aanbevelingen van Microsoft uit (Edge 89+). Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "WebWidgetAllowed",
+      "type": "DWord",
+      "value": 0,
+      "note": "Zoekbalk op het bureaublad (web widget) uit (Edge 88+). Learn Edge-beleid; notitie i4 §2.2 E. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DnsOverHttpsMode",
+      "type": "String",
+      "value": "off",
+      "note": "Versleutelde DNS (DNS-over-HTTPS) uit, zodat het netwerk de naamvragen ziet (besluit 9). Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "BuiltInDnsClientEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Edge gebruikt de resolver van Windows (DNS Client-service): de firewallregel voor DNS geldt dan ook voor Edge. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "QuicAllowed",
+      "type": "DWord",
+      "value": 0,
+      "note": "QUIC uit, zodat proxy en firewall TCP zien (besluit 9). Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "WebRtcLocalhostIpHandling",
+      "type": "String",
+      "value": "DisableNonProxiedUdp",
+      "note": "WebRTC: geen UDP buiten de proxy om. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ResolveNavigationErrorsUseWebService",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen webdienst voor navigatiefouten. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "AlternateErrorPagesEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen alternatieve foutpagina's via een webdienst. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DiagnosticData",
+      "type": "DWord",
+      "value": 0,
+      "note": "Diagnostische gegevens uit (0); Microsoft raadt dat af. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "PersonalizationReportingEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen rapportage voor personalisatie. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "UserFeedbackAllowed",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen feedback aan Microsoft sturen. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "UrlDiagnosticDataEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen adressen als diagnostische gegevens. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ExperimentationAndConfigurationServiceControl",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen contact met de dienst voor experimenten en configuratie (0 = beperkte modus). Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ComponentUpdatesEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen componentupdates tijdens het examen (besluit 14). Vanaf Edge 158 wint ComponentUpdatesMode. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ComponentUpdatesMode",
+      "type": "DWord",
+      "value": 2,
+      "note": "2 = geen componentupdates (0 alles, 1 alleen kritiek). Edge 158+. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "BackgroundModeEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Edge draait niet door op de achtergrond. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "StartupBoostEnabled",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen opstartversnelling (Edge start niet voor bij het aanmelden). Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "VideoCaptureAllowed",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen camera voor websites. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "AudioCaptureAllowed",
+      "type": "DWord",
+      "value": 0,
+      "note": "Geen microfoon voor websites. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DefaultSerialGuardSetting",
+      "type": "DWord",
+      "value": 2,
+      "note": "Geen seriële poorten voor websites (2 = blokkeren). Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "DefaultWebHidGuardSetting",
+      "type": "DWord",
+      "value": 2,
+      "note": "Geen HID-apparaten voor websites (2 = blokkeren). Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+    }
+  ]
+}
