@@ -23,6 +23,8 @@ param(
 
     [string[]] $GalleryResourceGroup = @(),
 
+    [switch] $UseBuiltInRoles,
+
     [string] $BudgetEmail,
 
     [switch] $Execute,
@@ -51,6 +53,13 @@ $script:ImageBuilderIdentityName = 'id-rise-aib'
 $script:FederatedCredentialName = 'fic-rise-azure-proof'
 $script:ProofRoleName = 'RISE Proof Contributor'
 $script:ImageBuilderRoleName = 'RISE Image Builder'
+# A subscription that a managing tenant reaches through Azure Lighthouse cannot
+# get custom roles: Azure answers RoleDefinitionLimitExceeded. With
+# -UseBuiltInRoles the installation makes no role definition and gives the
+# proof identity the built-in role Contributor instead.
+if ($UseBuiltInRoles) {
+    $script:ProofRoleName = 'Contributor'
+}
 $script:PolicyDefinitionName =
     'rise-deny-vm-outside-allowed-regions'
 $script:PolicyAssignmentName = 'rise-allowed-locations'
@@ -748,6 +757,7 @@ function Get-RiseBootstrapContext {
                 $GalleryResourceGroup | Sort-Object -Unique
             )
             allowedLocations = @($script:AllowedLocations)
+            useBuiltInRoles = [bool] $UseBuiltInRoles
             budgetRequested = -not [string]::IsNullOrWhiteSpace($BudgetEmail)
             budgetEmailFingerprint = if (
                 [string]::IsNullOrWhiteSpace($BudgetEmail)
@@ -1818,6 +1828,20 @@ function Get-RiseBootstrapPlan {
         ) `
         -Permissions $permissions
 
+    if ($UseBuiltInRoles) {
+        [void] $planItems.RemoveAll([Predicate[object]] {
+            param($item)
+            $item.Type -eq 'RoleDefinition'
+        })
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'RoleDefinition' `
+            -Identifier 'Contributor' `
+            -Action 'show' `
+            -Reason 'ingebouwde rol; er wordt geen aangepaste rol gemaakt. Contributor sluit het schrijven en verwijderen van roltoewijzingen uit, maar niet het maken van managed identities.' `
+            -Permissions $permissions
+    }
+
     $assignmentResult = Get-RiseBootstrapAz -Arguments @(
         'role', 'assignment', 'list',
         '--all',
@@ -1923,7 +1947,31 @@ function Get-RiseBootstrapPlan {
                 'proof mag alleen id-rise-aib koppelen'
         }
     )
+    if ($UseBuiltInRoles) {
+        $assignmentDefinitions = @(
+            $assignmentDefinitions |
+                Where-Object { $_.Role -ne 'Managed Identity Operator' }
+        )
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'RoleAssignment' `
+            -Identifier "Managed Identity Operator@$script:ImageBuilderIdentityName" `
+            -Action 'show' `
+            -Reason 'niet gedaan: de ingebouwde rol Contributor omvat het koppelen van een managed identity al' `
+            -Permissions $permissions
+    }
     foreach ($galleryScope in @($galleryScopes)) {
+        if ($UseBuiltInRoles) {
+            Add-RiseBootstrapItem `
+                -PlanItems $planItems `
+                -Type 'GalleryAssignment' `
+                -Identifier ($galleryScope.TrimEnd('/').Split('/') |
+                    Select-Object -Last 1) `
+                -Action 'block' `
+                -Reason 'de aangepaste rol van Image Builder bestaat niet met -UseBuiltInRoles. Geef geen -GalleryResourceGroup mee.' `
+                -Permissions $permissions
+            continue
+        }
         $assignmentDefinitions += [pscustomobject]@{
             Identifier = (
                 "$script:ImageBuilderRoleName@$script:ImageBuilderIdentityName#" +

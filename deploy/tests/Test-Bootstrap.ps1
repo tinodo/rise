@@ -152,6 +152,73 @@ Invoke-RiseTest -Name 'Bootstrap: een antwoord zonder secretlijst blokkeert en o
     Assert-Equal 3 $run.ExitCode 'ontbrekende secrets na uitvoering geven exitcode 3'
 }
 
+Invoke-RiseTest -Name 'Bootstrap: -UseBuiltInRoles maakt geen rol en geeft Contributor aan de proof-identiteit' -Action {
+    Reset-FakeBootstrapCloud
+    $custom = Read-Plan -Run (Invoke-BootstrapScript -PlanName 'roles-custom.json')
+    Reset-FakeBootstrapCloud
+    $dry = Invoke-BootstrapScript -PlanName 'roles-builtin.json' -UseBuiltInRoles
+    $plan = Read-Plan -Run $dry
+    Assert-Equal 0 $dry.ExitCode 'het plan met ingebouwde rollen is uitvoerbaar'
+    Assert-True -Condition ($plan.sha256 -ne $custom.sha256) `
+        -Message 'de schakelaar telt mee in de hash van het plan'
+    Assert-Equal 0 @(
+        $plan.items | Where-Object {
+            $_.type -eq 'RoleDefinition' -and $_.action -ne 'show'
+        }
+    ).Count 'er is geen rol te maken'
+    Assert-Equal 'create' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'RoleAssignment' `
+            -Identifier 'Contributor@id-rise-proof'
+    ).action 'de proof-identiteit krijgt de ingebouwde rol Contributor'
+    Assert-Equal 'show' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'RoleAssignment' `
+            -Identifier 'Managed Identity Operator@id-rise-aib'
+    ).action 'Managed Identity Operator vervalt: Contributor omvat het al'
+    $global:RISE_FAKE.Calls.Clear()
+    $run = Invoke-BootstrapScript `
+        -PlanName 'roles-builtin-execute.json' `
+        -UseBuiltInRoles `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'uitvoering met ingebouwde rollen slaagt'
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'role definition create*'
+        }
+    ).Count 'er is geen aangepaste rol gemaakt'
+    Assert-Equal 1 @(
+        $global:RISE_FAKE.RoleAssignments | Where-Object {
+            $_.roleDefinitionName -eq 'Contributor'
+        }
+    ).Count 'Contributor is een keer toegewezen'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: -UseBuiltInRoles blokkeert een Image Builder-toewijzing met de aangepaste rol' -Action {
+    Reset-FakeBootstrapCloud
+    $galleryId =
+        '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-gallery'
+    $global:RISE_FAKE.Groups.Add((
+        New-FakeObject -Name 'rg-gallery' -Id $galleryId
+    ))
+    $run = Invoke-BootstrapScript `
+        -PlanName 'roles-builtin-gallery.json' `
+        -UseBuiltInRoles `
+        -GalleryResourceGroup @($galleryId)
+    $plan = Read-Plan -Run $run
+    Assert-Equal 1 $run.ExitCode 'een gallery-toewijzing zonder aangepaste rol stopt het plan'
+    Assert-Equal 1 @(
+        $plan.items | Where-Object {
+            $_.type -eq 'GalleryAssignment' -and
+            $_.action -eq 'block' -and
+            $_.reason -like '*bestaat niet met -UseBuiltInRoles*'
+        }
+    ).Count 'de blokkade noemt de reden'
+}
+
 Invoke-RiseTest -Name 'Bootstrap: uitvoering volgt veilige volgorde' -Action {
     Reset-FakeBootstrapCloud
     $dry = Invoke-BootstrapScript -PlanName 'order.json'

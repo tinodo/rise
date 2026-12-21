@@ -1682,6 +1682,8 @@ function global:az {
                 return
             }
             $contributor = [pscustomobject]@{
+                id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c'
+                name = 'b24988ac-6180-42a0-ab88-20f7382dd24c'
                 roleName = 'Contributor'
                 permissions = @(
                     [pscustomobject]@{
@@ -2214,6 +2216,8 @@ function Invoke-BootstrapScript {
 
         [string[]] $GalleryResourceGroup = @(),
 
+        [switch] $UseBuiltInRoles,
+
         [string] $BudgetEmail,
 
         [string[]] $AllowedLocation = $script:TestAllowedLocations,
@@ -2235,6 +2239,9 @@ function Invoke-BootstrapScript {
         OwnerGitHubLogin = 'owner'
         AllowedLocation = $AllowedLocation
         ProviderTimeoutMinutes = 1
+    }
+    if ($UseBuiltInRoles) {
+        $arguments.UseBuiltInRoles = $true
     }
     if ($Execute) {
         $arguments.Execute = $true
