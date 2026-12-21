@@ -45,3 +45,6 @@ b24988ac-6180-42a0-ab88-20f7382dd24c
 
 # Tool-extensie-ID van Group Policy voor de instellingen van de computer. Learn: MS-GPREG, Standards Assignments. Staat in gpt.ini van de live test.
 d02b1f72-3407-48ae-ba88-e8213c6761f1
+
+# Tool-extensie-ID van Group Policy voor de instellingen van de gebruiker. Learn: MS-GPREG, Standards Assignments. Staat in gpt.ini van de live test voor de lagen.
+d02b1f73-3407-48ae-ba88-e8213c6761f1

@@ -579,6 +579,7 @@ function ConvertFrom-RisePregData {
     )
 
     switch ([int] $TypeCode) {
+        0 { return @{ Type = 'None'; Value = $Data } }
         { $_ -eq 1 -or $_ -eq 2 } {
             $text = ConvertFrom-RisePregText -Data $Data -Where $Where
             $end = $text.IndexOf([char] 0)
@@ -604,6 +605,10 @@ function ConvertFrom-RisePregData {
                 $items.Add($part)
             }
             return @{ Type = 'MultiString'; Value = $items.ToArray() }
+        }
+        { $_ -eq 6 -or $_ -eq 8 -or $_ -eq 9 -or $_ -eq 10 } {
+            $typeNames = @{ 6 = 'Link'; 8 = 'ResourceList'; 9 = 'FullResourceDescriptor'; 10 = 'ResourceRequirementsList' }
+            return @{ Type = $typeNames[[int] $TypeCode]; Value = $Data }
         }
         11 {
             if ($Data.Length -ne 8) { throw "Registry.pol: een QWORD bij $Where moet 8 bytes zijn." }
@@ -675,6 +680,68 @@ function Read-RiseRegistryPol {
         return ConvertFrom-RiseRegistryPolBytes -Bytes $bytes -Scope $Scope
     }
     return ConvertFrom-RiseRegistryPolBytes -Bytes $bytes
+}
+
+# Zet de regels van een Registry.pol achter die van een bestaand Registry.pol, bijvoorbeeld het
+# lokale beleid met de basislijn. Het bestaande blijft ongewijzigd. Bij een conflict wint het
+# laatste blok (gemeten met de Group Policy-engine op de runner van GitHub).
+function Merge-RiseRegistryPol {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $Source
+    )
+
+    $targetFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $sourceFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Source)
+    if ($targetFull -ieq $sourceFull) { throw 'De bron en het doel zijn hetzelfde bestand.' }
+    if (-not [System.IO.File]::Exists($sourceFull)) { throw "Registry.pol niet gevonden: $Source" }
+    $sourceBytes = [System.IO.File]::ReadAllBytes($sourceFull)
+    $added = @(ConvertFrom-RiseRegistryPolBytes -Bytes $sourceBytes)
+
+    $existing = $null
+    if ([System.IO.File]::Exists($targetFull)) { $existing = [System.IO.File]::ReadAllBytes($targetFull) }
+    $combined = New-Object System.Collections.Generic.List[byte]
+    if ($null -eq $existing -or $existing.Length -eq 0) {
+        $combined.AddRange($sourceBytes)
+    }
+    else {
+        if ($existing.Length -lt 8 -or $existing[0] -ne 0x50 -or $existing[1] -ne 0x52 -or $existing[2] -ne 0x65 -or $existing[3] -ne 0x67) {
+            throw "Het doelbestand is geen Registry.pol: $Path"
+        }
+        if ((ConvertFrom-RiseLittleEndian -Bytes $existing -Offset 4 -Size 4) -ne 1) {
+            throw "Het doelbestand is geen Registry.pol van versie 1: $Path"
+        }
+        $combined.AddRange($existing)
+        $tail = New-Object byte[] ($sourceBytes.Length - 8)
+        [System.Array]::Copy($sourceBytes, 8, $tail, 0, $tail.Length)
+        $combined.AddRange($tail)
+    }
+    $bytes = $combined.ToArray()
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash($bytes) }
+    finally { $sha.Dispose() }
+
+    if ($PSCmdlet.ShouldProcess($targetFull, 'Registry.pol samenvoegen')) {
+        $directory = [System.IO.Path]::GetDirectoryName($targetFull)
+        if (-not [System.IO.Directory]::Exists($directory)) { [void] [System.IO.Directory]::CreateDirectory($directory) }
+        $attributes = $null
+        if ($null -ne $existing) {
+            $attributes = [System.IO.File]::GetAttributes($targetFull)
+            [System.IO.File]::SetAttributes($targetFull, [System.IO.FileAttributes]::Normal)
+        }
+        try { [System.IO.File]::WriteAllBytes($targetFull, $bytes) }
+        finally {
+            if ($null -ne $attributes) { [System.IO.File]::SetAttributes($targetFull, $attributes) }
+        }
+    }
+    return [pscustomobject]@{
+        Path = $targetFull
+        Added = $added.Count
+        Bytes = $bytes.Length
+        Sha256 = ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -1451,6 +1518,7 @@ Export-ModuleMember -Function @(
     'ConvertTo-RiseRegistryPolBytes',
     'ConvertFrom-RiseRegistryPolBytes',
     'Read-RiseRegistryPol',
+    'Merge-RiseRegistryPol',
     'Get-RiseRegistrySettings',
     'Get-RiseEdgeRegistrySettings',
     'Get-RiseFirewallRules',
