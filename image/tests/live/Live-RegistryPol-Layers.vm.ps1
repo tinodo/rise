@@ -14,6 +14,8 @@ Assert-LiveEnvironment
 Import-Module (Join-Path (Get-ImageRoot) 'payload\scripts\lib\RisePolicy.psm1') -Force
 
 $testKey = 'Software\Policies\RiseLiveTest'
+# Een testsleutel buiten Policies: Office zet zijn waarden voor studenten ook buiten Policies.
+$outsideKey = 'Software\RiseLiveTestOutside'
 $layerRoot = Join-Path $env:SystemRoot 'System32\GroupPolicyUsers'
 $adminSid = 'S-1-5-32-544'
 $usersSid = 'S-1-5-32-545'
@@ -111,7 +113,8 @@ function Get-LayerSettings {
         (New-LayerSetting $testKey 'LayerString' 'String' 'RISE laag'),
         (New-LayerSetting $testKey 'LayerDword' 'DWord' 4321),
         (New-LayerSetting ($testKey + '\LayerList') '1' 'String' 'https://.a.example.nl'),
-        (New-LayerSetting ($testKey + '\LayerList') '2' 'String' 'https://.b.example.nl')
+        (New-LayerSetting ($testKey + '\LayerList') '2' 'String' 'https://.b.example.nl'),
+        (New-LayerSetting $outsideKey 'LayerOutside' 'DWord' 77)
     )
 }
 
@@ -160,10 +163,12 @@ function Get-LayerProblem {
 
 function Remove-UserKey {
     $root = [Microsoft.Win32.Registry]::CurrentUser
-    $probe = $root.OpenSubKey($testKey)
-    if ($null -ne $probe) {
-        $probe.Close()
-        $root.DeleteSubKeyTree($testKey)
+    foreach ($path in @($testKey, $outsideKey)) {
+        $probe = $root.OpenSubKey($path)
+        if ($null -ne $probe) {
+            $probe.Close()
+            $root.DeleteSubKeyTree($path)
+        }
     }
 }
 
@@ -344,6 +349,7 @@ Write-Measurement ("start: de gebruiker is {0}; is lid van Beheerders: {1}" -f $
 try {
     Invoke-ImageTest -Name 'Live: de laag Beheerders van het lokale beleid (S-1-5-32-544) geeft een beheerder het beleid van RISE' -Action {
         Assert-True ($null -eq [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testKey)) 'de testsleutel bestaat nog niet'
+        Assert-True ($null -eq [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($outsideKey)) 'de testsleutel buiten Policies bestaat nog niet'
         $settings = @(Get-LayerSettings)
         $written = Write-LayerPolicy -Path $adminLayer -Settings $settings -State $adminState
         Write-Measurement ("Registry.pol van de laag: {0} regels, {1} bytes" -f $written.Entries, $written.Bytes)
@@ -379,8 +385,12 @@ try {
         Restore-LayerState -State $adminState
         $result = Invoke-UserGpUpdate
         Assert-Equal 0 $result.ExitCode 'gpupdate zonder de laag'
-        $left = @(Get-LayerProblem -Settings (Get-LayerSettings)).Count -lt @(Get-LayerSettings).Count
-        Write-Measurement ("zonder de laag Beheerders ruimt de engine de testwaarden van de gebruiker {0}" -f $(if ($left) { 'NIET op: een deel blijft staan' } else { 'zelf op' }))
+        $all = @(Get-LayerSettings)
+        $underPolicies = @($all | Where-Object { $_.key -like 'Software\Policies\*' })
+        $outsidePolicies = @($all | Where-Object { $_.key -notlike 'Software\Policies\*' })
+        $leftUnder = $underPolicies.Count - @(Get-LayerProblem -Settings $underPolicies).Count
+        $leftOutside = $outsidePolicies.Count - @(Get-LayerProblem -Settings $outsidePolicies).Count
+        Write-Measurement ("zonder de laag Beheerders blijven {0} van {1} waarden onder Policies staan en {2} van {3} waarden buiten Policies" -f $leftUnder, $underPolicies.Count, $leftOutside, $outsidePolicies.Count)
         Remove-UserKey
     }
 
@@ -438,6 +448,7 @@ finally {
 
 Invoke-ImageTest -Name 'Live: na het opruimen staan de lagen zoals ze waren en zijn de testsleutel en het tijdelijke account weg' -Action {
     Assert-True ($null -eq [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testKey)) 'de testsleutel is weg'
+    Assert-True ($null -eq [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($outsideKey)) 'de testsleutel buiten Policies is weg'
     Assert-True ($null -eq (Get-LocalUser -Name $studentName -ErrorAction SilentlyContinue)) 'het tijdelijke account is weg'
     foreach ($layer in @($adminState, $usersState)) {
         foreach ($file in @($layer.Pol, $layer.Gpt)) {

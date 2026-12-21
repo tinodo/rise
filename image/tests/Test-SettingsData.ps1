@@ -74,6 +74,18 @@ Invoke-ImageTest -Name 'README: de open punten staan erin, ook dat regels per ge
     Assert-True ($registryReadme -match 'TS_START_PROGRAM_2') 'registry: legt uit waarom de machinevariant van het startprogramma niet is gebruikt'
 }
 
+Invoke-ImageTest -Name 'README: de live-metingen, de samenvoeg-route en de veilige route voor de firewall staan erin' -Action {
+    $registryReadme = [System.IO.File]::ReadAllText((Join-Path $policyDirectory 'registry\README.md'))
+    $firewallReadme = [System.IO.File]::ReadAllText((Join-Path $policyDirectory 'firewall\README.md'))
+    Assert-True ($registryReadme -match '(?m)^## Live gemeten') 'registry: kopje Live gemeten'
+    Assert-True ($registryReadme -match '(?m)^### Nog niet gemeten') 'registry: kopje Nog niet gemeten'
+    Assert-True ($registryReadme -match 'Merge-RiseRegistryPol') 'registry: noemt Merge-RiseRegistryPol'
+    Assert-True ($registryReadme -match 'gpt\.ini') 'registry: noemt gpt.ini'
+    Assert-True ($firewallReadme -match '(?m)^## Live gemeten') 'firewall: kopje Live gemeten'
+    Assert-True ($firewallReadme -match '(?m)^### Nog niet gemeten') 'firewall: kopje Nog niet gemeten'
+    Assert-True ($firewallReadme -match '-OnlySteps') 'firewall: noemt -OnlySteps'
+}
+
 Invoke-ImageTest -Name 'Module: de vaste functienamen en parameters, en alles wat de machine verandert is standaard een plan' -Action {
     Import-Module $modulePath -Force
     try {
