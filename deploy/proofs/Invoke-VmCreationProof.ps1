@@ -171,6 +171,9 @@ try {
     }
     $planDll = $planFile.FullName
 
+    Write-ProofLog '== Rechten van de pipeline-identiteit'
+    Assert-ProofAccess -SubscriptionId $subscriptionId
+
     Write-ProofLog '== Opruimen van eerdere proeven met een verstreken delete-after'
     try {
         $expired = @(Get-ProofExpiredGroups `

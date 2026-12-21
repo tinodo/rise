@@ -614,6 +614,41 @@ function New-ProofResult {
     }
 }
 
+function Assert-ProofAccess {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [scriptblock] $PermissionReader = {
+            param($Id)
+            Get-RiseEffectivePermissions -SubscriptionId $Id -AllowFailure
+        }
+    )
+
+    # In a subscription that a managing tenant reaches through Azure Lighthouse
+    # the role assignment of this identity cannot be read back from that
+    # tenant. The first call of the identity itself shows whether it works.
+    $permissions = & $PermissionReader $SubscriptionId
+    $items = @(Get-ProofValue -InputObject $permissions -Name 'Items')
+    $required = @(
+        'Microsoft.Resources/subscriptions/resourceGroups/write',
+        'Microsoft.Compute/virtualMachines/write',
+        'Microsoft.Network/virtualNetworks/write'
+    )
+    $missing = @(
+        $required | Where-Object {
+            -not (
+                [bool] (Get-ProofValue -InputObject $permissions -Name 'Success') -and
+                (Test-RiseActionAllowed -RequiredAction $_ -Permissions $items)
+            )
+        }
+    )
+    if ($missing.Count -gt 0) {
+        throw 'De pipeline-identiteit heeft niet de rechten om resource groups, netwerken en VM''s te maken. Controleer de roltoewijzing Contributor van de proof-identiteit. In een subscription dat via Azure Lighthouse wordt beheerd, is die toewijzing vanuit de beherende tenant niet terug te lezen.'
+    }
+}
+
 function Get-ProofAllowedLocations {
     [CmdletBinding()]
     param(
@@ -1329,6 +1364,7 @@ function Get-ProofCostEstimate {
 
 Export-ModuleMember -Function @(
     'Add-ProofCatalogExclusion',
+    'Assert-ProofAccess',
     'ConvertFrom-ProofPlan',
     'Format-ProofSummary',
     'Get-ProofAllowedLocations',

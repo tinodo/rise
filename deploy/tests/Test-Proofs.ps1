@@ -1003,6 +1003,45 @@ Invoke-RiseTest -Name 'Proof: rise-plan leest de beperking die de proef in de ca
     Assert-True -Condition ($null -ne $played.outcome) -Message 'rise-plan leest de aangepaste quota'
 }
 
+Invoke-RiseTest -Name 'Proof: de proef toetst eerst of de identiteit mag schrijven en zegt anders wat er mist' -Action {
+    $contributor = {
+        param($Id)
+        [pscustomobject]@{
+            Success = $true
+            Items = @([pscustomobject]@{
+                actions = @('*')
+                notActions = @('Microsoft.Authorization/*/Write', 'Microsoft.Authorization/*/Delete')
+            })
+        }
+    }
+    Assert-Equal 'ok' (
+        & { Assert-ProofAccess -SubscriptionId 'x' -PermissionReader $contributor; 'ok' }
+    ) 'Contributor mag door'
+
+    $reader = {
+        param($Id)
+        [pscustomobject]@{
+            Success = $true
+            Items = @([pscustomobject]@{ actions = @('*/read'); notActions = @() })
+        }
+    }
+    $thrown = $null
+    try { Assert-ProofAccess -SubscriptionId 'x' -PermissionReader $reader }
+    catch { $thrown = $_.Exception.Message }
+    Assert-True -Condition ($null -ne $thrown -and $thrown -like '*Lighthouse*') `
+        -Message 'Reader stopt de proef met een uitleg over Lighthouse'
+
+    $unreadable = {
+        param($Id)
+        [pscustomobject]@{ Success = $false; Items = @() }
+    }
+    $thrown = $null
+    try { Assert-ProofAccess -SubscriptionId 'x' -PermissionReader $unreadable }
+    catch { $thrown = $_.Exception.Message }
+    Assert-True -Condition ($null -ne $thrown) `
+        -Message 'onleesbare rechten stoppen de proef'
+}
+
 Get-TestCounts | ConvertTo-Json -Compress
 }
 finally {
