@@ -86,11 +86,11 @@ De metingen onder `Policies` gelden voor `HKLM\SOFTWARE\Policies\RiseLiveTest`.
 
 | Onderwerp | Uitkomst |
 |---|---|
-| Laag Beheerders (S-1-5-32-544) zonder `gpt.ini` | Geen van de 4 testwaarden komt in HKCU. |
-| Laag Beheerders met `gpt.ini` | Alle 4 komen in HKCU. De `gpt.ini` (ASCII, CRLF) is `[General]`, `gPCUserExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F73-3407-48AE-BA88-E8213C6761F1}]` en `Version=65536`. |
-| Laag weghalen | De engine ruimt de waarden van de gebruiker zelf op. |
-| Laag Niet-beheerders (S-1-5-32-545) op een beheerder | Geen enkele waarde komt in HKCU: de laag laat beheerders met rust. |
-| Laag Niet-beheerders op een student (tijdelijk account, aangemeld via Remote Desktop) | Alle 4 testwaarden staan bij het aanmelden in zijn register (HKCU). De laag had dezelfde `gpt.ini` als de laag Beheerders hierboven. |
+| Laag Beheerders (S-1-5-32-544) zonder `gpt.ini` | Geen van de 5 testwaarden komt in HKCU (4 onder `Policies`, 1 erbuiten). |
+| Laag Beheerders met `gpt.ini` | Alle 5 komen in HKCU. De `gpt.ini` (ASCII, CRLF) is `[General]`, `gPCUserExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F73-3407-48AE-BA88-E8213C6761F1}]` en `Version=65536`. |
+| Laag weghalen | De 4 waarden onder `Policies` verdwijnen. De waarde buiten `Policies` blijft staan, net als bij het computerbeleid. |
+| Laag Niet-beheerders (S-1-5-32-545) op een beheerder | Geen enkele van de 5 waarden komt in HKCU: de laag laat beheerders met rust. |
+| Laag Niet-beheerders op een student (tijdelijk account, aangemeld via Remote Desktop) | Alle 5 testwaarden staan bij het aanmelden in zijn register (HKCU), ook de waarde buiten `Policies`. De laag had dezelfde `gpt.ini` als de laag Beheerders hierboven. |
 | Wie mag de waarden wijzigen | Onder `HKCU\Software\Policies` heeft de student alleen leesrechten (`ReadKey`). SYSTEM en Administrators hebben volledige controle. Hij kan de waarden onder `Policies` dus niet wijzigen. Andere sleutels van HKCU zijn niet gemeten. Afgeleid: HKCU is zijn eigen hive, dus daar kan hij waarden meestal wel wijzigen. |
 
 ### Wat dit betekent voor de eerste start
@@ -98,7 +98,7 @@ De metingen onder `Policies` gelden voor `HKLM\SOFTWARE\Policies\RiseLiveTest`.
 - Zet de regels met `Merge-RiseRegistryPol` achter het beleid dat er al staat (de basislijn van Microsoft, AppLocker). Vervang het bestand niet.
 - Schrijf een `gpt.ini` met de Registry-extensie, voor de computer en voor elke laag. Zonder die lijst past de engine niets toe. Schrijf het bestand niet blind over: AppLocker (`Set-AppLockerPolicy`) schrijft er ook in. Staat de Registry-extensie al in de lijst, dan kan het bestand blijven zoals het is.
 - Eerst AppLocker en dan RISE, of eerst RISE en dan AppLocker: beide volgorden zijn gemeten en werken.
-- De waarden onder `Policies` kan een student niet wijzigen. Voor waarden in andere sleutels van HKCU geldt dat waarschijnlijk niet (afgeleid, niet gemeten). Een instelling buiten een Policies-sleutel blijft bovendien staan als het beleid verdwijnt. Dat geldt voor de waarden van VBS en Credential Guard (`DeviceGuard`, `Lsa`) en voor een deel van Office (`PackagerPrompt`, `WorkbookLinkWarnings`, `DontUpdateLinks`). Voor een VM die na het examen weggaat is het tweede geen probleem. Een VM die opnieuw wordt gebruikt met een ander beleid, moet die waarden zelf terugzetten.
+- De waarden onder `Policies` kan een student niet wijzigen. Voor waarden in andere sleutels van HKCU geldt dat waarschijnlijk niet (afgeleid, niet gemeten). Een instelling buiten een Policies-sleutel blijft bovendien staan als het beleid verdwijnt (gemeten voor de computer en voor een laag). Dat geldt voor de waarden van VBS en Credential Guard (`DeviceGuard`, `Lsa`) en voor een deel van Office (`PackagerPrompt`, `WorkbookLinkWarnings`, `DontUpdateLinks`). Voor een VM die na het examen weggaat is het tweede geen probleem. Een VM die opnieuw wordt gebruikt met een ander beleid, moet die waarden zelf terugzetten.
 - Alle metingen gebruiken `gpupdate /force`.
 
 ### Nog niet gemeten

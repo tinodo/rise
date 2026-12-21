@@ -282,6 +282,24 @@ function Start-StudentLogon {
     return $logon
 }
 
+function Invoke-AsStudent {
+    param($Credential, [string] $FileName, [string[]] $Arguments)
+    $directory = Join-Path $env:ProgramData 'RiseLiveTest'
+    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    $out = Join-Path $directory 'student-out.txt'
+    $err = Join-Path $directory 'student-err.txt'
+    try {
+        $process = Start-Process -FilePath (Join-Path $env:SystemRoot ('System32\' + $FileName)) -ArgumentList $Arguments `
+            -Credential $Credential -LoadUserProfile -WorkingDirectory $env:SystemRoot `
+            -RedirectStandardOutput $out -RedirectStandardError $err -Wait -PassThru -WindowStyle Hidden
+        $lines = @(@(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue) + @(Get-Content -LiteralPath $err -ErrorAction SilentlyContinue))
+        $text = @($lines | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim() })
+        return [pscustomobject]@{ ExitCode = [int] $process.ExitCode; Text = ($text -join ' | ') }
+    }
+    catch { return [pscustomobject]@{ ExitCode = -1; Text = ('niet gestart: ' + $_.Exception.Message) } }
+    finally { Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 function Write-RegistryAcl {
     param([string] $Sid, [string] $RelativePath)
     $key = $null
@@ -429,6 +447,17 @@ try {
             Write-Measurement ("laag Niet-beheerders op een student bij het aanmelden: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
             Write-RegistryAcl -Sid $logon.Sid -RelativePath $testKey
             Write-RegistryAcl -Sid $logon.Sid -RelativePath 'Software\Policies'
+            # Meting: kan de student zijn eigen waarden wijzigen? Een proces met zijn gegevens past het register
+            # van zijn lopende sessie aan (zijn hive is geladen).
+            $attempts = @(
+                @{ Label = 'een waarde buiten Policies'; Path = $outsideKey; Name = 'LayerOutside' },
+                @{ Label = 'een waarde onder Policies'; Path = $testKey; Name = 'LayerDword' }
+            )
+            foreach ($attempt in $attempts) {
+                $change = Invoke-AsStudent -Credential $logon.Credential -FileName 'reg.exe' -Arguments @('add', ('HKCU\' + $attempt.Path), '/v', $attempt.Name, '/t', 'REG_DWORD', '/d', '1', '/f')
+                $after = Get-RegistryText -Root ([Microsoft.Win32.Registry]::Users) -KeyPath ($logon.Sid + '\' + $attempt.Path) -Name $attempt.Name
+                Write-Measurement ("de student wijzigt {0}: reg.exe exitcode {1} ({2}); de waarde is daarna {3}" -f $attempt.Label, $change.ExitCode, $change.Text, $after)
+            }
             if ($problems.Count -gt 0) {
                 foreach ($problem in $problems) { ('MISMATCH: ' + $problem) | Out-Host }
                 Write-RdpDiagnostics -Logon $logon
