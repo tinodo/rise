@@ -33,6 +33,8 @@ De websitelijst en de startpagina van Edge staan niet in `edge.json`. Ze komen u
 | `[ANECDOTE]` | Bron van derden, zoals een kopie van een ADMX-bestand of een gids. De build controleert de waarde tegen het officiële bestand. |
 | `AANNAME` | De waarde hangt van het examen af. Het is een voorlopige keuze. |
 
+Verwijzingen naar een besluit, bijlage of proef gaan over het ontwerp (versie 1.1), dat bij de eigenaar staat (zie `image/README.md`). `notitie i2`, `i3` en `i4` zijn de onderzoeksnotities bij dat ontwerp. Ze staan niet in deze repository.
+
 ## Zo bouw je de bestanden
 
 ```powershell

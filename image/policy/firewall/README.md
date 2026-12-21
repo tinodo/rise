@@ -4,6 +4,8 @@ Uitgaand verkeer op de VM staat standaard dicht (besluit 7). Deze map bevat de r
 
 De netwerkbeheerder blijft de eerste grens. De firewall van de VM is een tweede laag, onafhankelijk van die van het netwerk.
 
+Verwijzingen naar een besluit, § of proef gaan over het ontwerp (versie 1.1), dat bij de eigenaar staat (zie `image/README.md`).
+
 ## Bestanden
 
 | Bestand | Inhoud |
@@ -90,5 +92,6 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 - **Volgorde bij een fout.** Het plan sluit eerst en maakt daarna de regels. Gaat het toepassen halverwege mis, dan blijft de VM dicht, met alleen de regels die al waren gemaakt. Dat is veilig, maar de VM is dan niet bruikbaar. Het alternatief (eerst de regels maken) laat een VM achter die deels open is.
 - **Beleid en lokale opslag.** Beleid (GPO) gaat normaal boven lokale instellingen. Staat de standaardactie van de firewall ook in een beleid, bijvoorbeeld in de basislijn van Microsoft (besluit 17), dan geldt mogelijk niet wat `Set-NetFirewallProfile` in de lokale opslag zet. Het plan raakt alleen de lokale opslag aan, dus ook geen regels uit een beleid. Niet gemeten op dit image. De probe moet de actieve opslag controleren (`-PolicyStore ActiveStore`).
 - **Ingebouwde regels.** Een regel die Windows opnieuw maakt, bijvoorbeeld na het aanzetten van een onderdeel, is niet getest. Ook niet: vaste filters van Windows die geen regel in de opslag zijn.
+- **Inkomend DHCP.** Het ontwerp laat inkomend verkeer dicht. Een DHCP-antwoord op een aanvraag (UDP 68) hoort bij het kernverkeer van Windows. Niet vastgesteld is of het nog binnenkomt als de ingebouwde inkomende regels weg zijn, zeker na de herstart die de engine na de eerste start doet. Proef 5 meet het. Blokkeert de firewall het antwoord, dan past een inkomende toestemming voor de service `Dhcp` (UDP, bronpoort 67) binnen het schema.
 - **Toepassen is niet getest.** `Invoke-RiseFirewallPlan -Apply` draait in geen enkele test, want dat verandert de firewall van de machine. Een live-test op de wegwerp-runner kan alleen de stappen voor regels meten (`RemoveRiseRules` en `CreateRule`). De stappen die uitgaand dichtzetten en andere regels weghalen mogen daar nooit draaien.
 - **Edge.** Het standaardpad van `msedge.exe` is het pad van de stabiele versie volgens Learn. Een andere versie of een ander pad vraagt `-Program`.
