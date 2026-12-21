@@ -277,6 +277,18 @@ function Start-StudentLogon {
     return $logon
 }
 
+function Write-RegistryAcl {
+    param([string] $Path)
+    try {
+        $acl = Get-Acl -LiteralPath $Path
+        Write-Measurement ('ACL van {0}: eigenaar {1}' -f $Path.Replace('Registry::', ''), $acl.Owner)
+        foreach ($rule in $acl.Access) {
+            Write-Measurement ('ACL: {0} {1} {2} (geerfd: {3})' -f $rule.IdentityReference, $rule.AccessControlType, $rule.RegistryRights, $rule.IsInherited)
+        }
+    }
+    catch { Write-Measurement ('ACL van ' + $Path + ' niet te lezen: ' + $_.Exception.Message) }
+}
+
 function Write-RdpDiagnostics {
     param($Logon)
     if ($null -ne $Logon.Mstsc) {
@@ -400,6 +412,8 @@ try {
                 $problems = @(Get-LayerProblem -Settings $settings -Sid $logon.Sid)
             }
             Write-Measurement ("laag Niet-beheerders op een student bij het aanmelden: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
+            Write-RegistryAcl -Path ('Registry::HKEY_USERS\' + $logon.Sid + '\' + $testKey)
+            Write-RegistryAcl -Path ('Registry::HKEY_USERS\' + $logon.Sid + '\Software\Policies')
             if ($problems.Count -gt 0) {
                 foreach ($problem in $problems) { ('MISMATCH: ' + $problem) | Out-Host }
                 Write-RdpDiagnostics -Logon $logon

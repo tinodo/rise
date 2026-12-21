@@ -406,6 +406,9 @@ try {
     Invoke-ImageTest -Name 'Live: een computer zonder lokaal beleid (Registry.pol en gpt.ini tijdelijk weg): eerst zonder en dan met gpt.ini (meting)' -Action {
         $settings = @(Get-FirstRound)
         try {
+            # Eerdere tests laten in de sleutel buiten Policies waarden staan: die zouden het resultaat vertekenen.
+            Remove-LiveKey -Path $testKey
+            Remove-LiveKey -Path $outsideKey
             Remove-PolicyFile -Path $gptPath
             $null = Write-LivePolicy -Settings $settings -Clean
             $first = Invoke-GpUpdate
@@ -434,6 +437,8 @@ try {
         $settings = @(Get-FirstRound)
         $empty = Join-Path ([System.IO.Path]::GetTempPath()) 'rise-live-applocker-leeg.xml'
         try {
+            Remove-LiveKey -Path $testKey
+            Remove-LiveKey -Path $outsideKey
             $null = Write-LivePolicy -Settings $settings
             $first = Invoke-GpUpdate
             Assert-Equal 0 $first.ExitCode 'gpupdate voor Set-AppLockerPolicy'
@@ -452,7 +457,12 @@ try {
             $ours = @($after | Where-Object { $_.key -like 'SOFTWARE\Policies\RiseLiveTest*' -or $_.key -like 'SOFTWARE\RiseLiveTestOutside*' })
             $gptAfter = [System.IO.File]::ReadAllText($gptPath)
             Write-Measurement ("Registry.pol na Set-AppLockerPolicy: {0} regels (voor: {1}); daarvan van RISE: {2} van {3}" -f $after.Count, $before.Count, $ours.Count, $settings.Count)
-            Write-Measurement ("gpt.ini na Set-AppLockerPolicy: {0}" -f $(if ($gptAfter -ceq $gptBefore) { 'ongewijzigd' } else { 'GEWIJZIGD' }))
+            if ($gptAfter -ceq $gptBefore) { Write-Measurement 'gpt.ini na Set-AppLockerPolicy: ongewijzigd' }
+            else {
+                Write-Measurement 'gpt.ini na Set-AppLockerPolicy: GEWIJZIGD'
+                foreach ($line in ($gptBefore -split "\r?\n")) { if ($line.Trim()) { Write-Measurement ('gpt.ini voor Set-AppLockerPolicy: ' + $line.Trim()) } }
+                foreach ($line in ($gptAfter -split "\r?\n")) { if ($line.Trim()) { Write-Measurement ('gpt.ini na Set-AppLockerPolicy: ' + $line.Trim()) } }
+            }
             $second = Invoke-GpUpdate
             Assert-Equal 0 $second.ExitCode 'gpupdate na Set-AppLockerPolicy'
             $problems = @(Test-LiveSettings -Settings $settings)
