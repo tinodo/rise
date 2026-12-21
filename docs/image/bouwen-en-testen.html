@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bouwen en testen van het examenimage – RISE</title>
+<link rel="stylesheet" href="../stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="../index.html">Start</a>
+<a href="../probleem.html">Probleem en doel</a>
+<a href="../werking.html">Hoe het werkt</a>
+<a href="../keuzes.html">Keuzes</a>
+<a href="../kosten.html">Kosten</a>
+<a href="../metingen.html">Metingen</a>
+<a href="../installeren.html">Installeren</a>
+<a href="index.html" aria-current="page">Examenimage</a>
+<a href="../begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>Bouwen en testen van het examenimage</h1>
+<p class="lead">Het examenimage wordt gebouwd door Azure Image Builder, met een pipeline uit de publieke repository, en komt in twee Azure Compute Galleries. Hier staat hoe dat gaat, wat bij elke stap wordt getest en wat tot nu toe is gemeten. De pipeline is nog niet in Azure gedraaid.<sup class="ref"><a href="#b2">[2]</a></sup><sup class="ref"><a href="#b3">[3]</a></sup><sup class="ref"><a href="#b-code-image">[code-image]</a></sup></p>
+
+<div class="kort">
+<h2>Kort antwoord</h2>
+<ul>
+<li>De pipeline start alleen na goedkeuring van de eigenaar, alleen vanaf de hoofdbranch, met aanmelden via OpenID Connect en zonder opgeslagen wachtwoord. Er is nooit meer dan één Azure-run tegelijk.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li>De tests zonder Azure draaien op een Windows-computer van GitHub. Daar is een deel van het beleid echt getest: App Control en AppLocker in auditmodus, de Group Policy-engine van Windows en de firewallregels.<sup class="ref"><a href="#b-meting-runner">[meting-runner]</a></sup></li>
+<li>Wat een student op een VM kan doen, is nog niet gemeten. Dat gebeurt in een test op een VM met aanvallen als student, bij elke build. Die test is nog niet gebouwd.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>Een eerste ronde bestaat uit twee builds en drie test-VM's en kost naar schatting ongeveer 4 euro, plus de opslag van de replica's. De afspraak is hoogstens 20 VM's per proef en 100 USD voor alle proeven samen.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+</ul>
+</div>
+
+<h2 id="stappen">De stappen van een build</h2>
+<ol>
+<li><strong>Wijziging.</strong> Een wijziging van de code of van een pakket komt in de repository, met een pull request.</li>
+<li><strong>Controle zonder Azure.</strong> Een Windows-computer van GitHub voert de tests uit: de Bicep-bestanden worden gebouwd, de scripts worden gelezen, de beleidsbestanden worden gecompileerd, de toets van pakketten weigert wat ze moet weigeren en het beleid wordt getest met tijdelijke gebruikers en regels. Gehandhaafde applicatiecontrole en een firewall die uitgaand standaard blokkeert, draaien daar nooit: dat breekt de computer zelf.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li><strong>Goedkeuring.</strong> De Azure-stappen draaien in een GitHub-omgeving waarin de eigenaar goedkeurt. Die omgeving laat alleen de hoofdbranch toe.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li><strong>Image Builder.</strong> Image Builder start een build-VM uit een Windows 11-image van de Marketplace. De stappen zijn: herstart, Windows Update, herstart, de RISE-bestanden, de pakketten, de RISE-bestanden nog een keer (zodat een pakket ze niet kan verzwakken), en daarna de stappen voor beleid en lockdown. Na de laatste stap voert Image Builder zelf sysprep uit.<sup class="ref"><a href="#b2">[2]</a></sup><sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li><strong>Gallery.</strong> Image Builder zet de nieuwe versie in beide galleries. De pipeline zet een einddatum op de versie.<sup class="ref"><a href="#b3">[3]</a></sup><sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li><strong>Test-VM.</strong> Op een nieuwe VM van de nieuwe versie draaien het controlescript, de rooktest en de aanvalstest. Daarna volgt een echte aanmelding via AVD. Deze stap is nog niet gebouwd.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li><strong>Lijst.</strong> Alleen een versie waarvoor alles slaagt, komt op de lijst met goedgekeurde versies.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+</ol>
+<p>Het bouwnetwerk is een eigen netwerk met een NAT gateway voor uitgaand verkeer, omdat een nieuw virtueel netwerk volgens Learn geen standaard uitgaande verbinding meer heeft. Image Builder start de build via een Azure Container Instance in een eigen subnet, die de build-VM bestuurt.<sup class="ref"><a href="#b1">[1]</a></sup><sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></p>
+<p>Het opruimen gebeurt altijd, ook na een fout: de pipeline verwijdert het sjabloon van Image Builder, wacht tot de tijdelijke resource group van Image Builder weg is en verwijdert daarna de resource group van de run. Blijft er iets staan, dan mislukt de stap en staat het in de samenvatting. Een herstelrun ruimt alleen op wat van het project is en ouder is dan een gekozen aantal uren.<sup class="ref"><a href="#b2">[2]</a></sup><sup class="ref"><a href="#b-code-image">[code-image]</a></sup></p>
+
+<h2 id="niveaus">Wat er op welk niveau wordt getest</h2>
+<div class="tabel">
+<table>
+<tr><th>Niveau</th><th>Wat</th><th>Stand</th></tr>
+<tr><td>Zonder Azure, op een Windows-computer van GitHub</td><td>Bicep bouwen, scripts lezen, beleid compileren, de toets van pakketten, tests van de firewall en van AppLocker met tijdelijke regels, de Group Policy-engine met een testsleutel. Applicatiecontrole alleen in auditmodus.</td><td>Er zijn meer dan 200 tests, die bij elke wijziging draaien.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></td></tr>
+<tr><td>In de build</td><td>Een lijst van wat het systeem voor en na de installatie van een pakket bevat, en de vergelijking met wat het pakket noemt. Daarna <code>sfc /verifyonly</code>.</td><td>De code is er en is getest met nagebootste gegevens. Niet gedraaid in Azure.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></td></tr>
+<tr><td>Op de test-VM</td><td>Het controlescript, de rooktest en een aanvalstest als student op het eindresultaat.</td><td>De scripts voor de VM zijn in bouw. De stap in de pipeline is nog niet gebouwd.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></td></tr>
+<tr><td>Met een echte aanmelding via AVD</td><td>Aanmelden als student en als beheerder in een host pool.</td><td>Nog niet gebouwd. Het hangt af van een testaanmelding in de rest van RISE.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></td></tr>
+</table>
+</div>
+
+<h2 id="gemeten">Wat op de Windows-computer van GitHub is gemeten</h2>
+<p>Dit is gemeten op een Windows-computer van GitHub (Windows Server 2025, build 26100), op 21 december 2026. Dat is geen VM in Azure en ook geen Windows 11. Wat daar werkt, hoeft op een VM nog niet te werken.<sup class="ref"><a href="#b-meting-runner">[meting-runner]</a></sup></p>
+<ul>
+<li>De beleidsbestanden van applicatiecontrole (de toegestane lijst, de verbodslijst en een aanvulling per pakket) compileren met de ConfigCI-module van Windows en laden met CiTool in auditmodus.</li>
+<li>De aanvulling en de toegestane lijst waren meteen actief. De verbodslijst, die de optie voor bijwerken zonder herstart niet heeft, werd niet meteen actief. Dat volgt uit één meting en betekent dat een herstart nodig lijkt.</li>
+<li>Het AppLocker-beleid is in auditmodus gezet, teruggelezen en weer leeggemaakt.</li>
+<li>De Group Policy-engine van Windows leest het beleidsbestand (<code>Registry.pol</code>) dat de code schrijft, voor tekst, getallen van 32 en 64 bits, uitbreidbare tekst, lijsten met meerdere waarden, een genummerde lijst en een lege lijst. Een tweede toepassing met een kortere lijst verwijdert de oude regel.</li>
+<li>De firewallregels worden zo aangemaakt als het plan zegt: gebonden aan een service of programma, met de juiste poort, het juiste protocol en de juiste adressen. Een tweede toepassing geeft dezelfde regels zonder dubbelen. De 344 regels van Windows op de computer bleven ongemoeid.</li>
+</ul>
+
+<h2 id="rechten">Rechten en kosten</h2>
+<ul>
+<li>De pipeline meldt zich aan met een beheerde identiteit via OpenID Connect. Image Builder gebruikt een eigen identiteit.<sup class="ref"><a href="#b4">[4]</a></sup></li>
+<li>In het testsubscription kunnen geen eigen rollen worden gemaakt: de limiet van de tenant is bereikt. Daarom krijgt de identiteit van Image Builder ingebouwde rollen op alleen de eigen resource groups: Contributor op de twee gallery-groepen en Network Contributor op de groep van het bouwnetwerk. Dat is meer dan de smalle rol die het ontwerp wilde. De sloten tegen verwijderen op de gallery-groepen kan de pipeline niet wijzigen, omdat Contributor geen sloten kan schrijven. Een instelling in een eigen tenant kan een smalle eigen rol blijven gebruiken.<sup class="ref"><a href="#b4">[4]</a></sup><sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>Elke run schrijft een samenvatting met het aantal VM's en een schatting van de kosten, zodat het budget van alle proeven samen kan worden opgeteld. Een Windows-VM voor de build kost naar schatting 0,83 euro voor twee uur. De schatting telt de NAT gateway, de Container Instance en de opslag niet mee.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li>De uitvoer van elke Azure-opdracht gaat door een filter dat ID's verwijdert voordat iets in een log komt. De pipeline bewaart geen bestanden uit de run, want de repository is publiek.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+</ul>
+
+<h2 id="onbekend">Nog niet bekend</h2>
+<ul>
+<li>Of de applicatiecontrole na sysprep en de eerste start werkt met de Azure-extensies en de AVD-agent. Is dat niet zo, dan is die imageversie ongeldig.</li>
+<li>Of de AVD-agent, de extensies en het bijwerken van de agent werken met uitgaand verkeer standaard dicht.</li>
+<li>Of een firewallregel per gebruiker op uitgaand verkeer werkt. Daarom bevat het image geen blokregel voor studenten richting de metadata van Azure. De bescherming is standaard dicht, met toestemmingen die aan een service zijn gebonden.</li>
+<li>Of een lock op de resource group van het bouwnetwerk het opruimen van de Container Instance van Image Builder blokkeert. Dat staat niet in de documentatie. De eerste build meet het.</li>
+<li>Welke acties de identiteiten echt nodig hebben. De samenvatting van de eerste build noemt de acties die de run gebruikte.</li>
+</ul>
+<p>Deze punten staan in de lijst met proeven van het ontwerp. Zodra een proef is gedraaid, komt de uitkomst op de pagina <a href="../metingen.html">Metingen</a>.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></p>
+
+<h2 id="meer">Meer lezen</h2>
+<ul>
+<li><a href="index.html">Het veilige examenimage</a>: wat een student kan, de lagen en de stand.</li>
+<li><a href="applicatie-toevoegen.html">Een applicatie toevoegen</a>: het pakket en wat de pipeline weigert.</li>
+</ul>
+
+<h2 id="bronnen">Bronnen</h2>
+<p class="klein">De bronnen zijn bekeken op 21 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van het examenimage.</p>
+<ol class="bronnen">
+<li id="b1"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/linux/image-builder-networking">Azure VM Image Builder networking options</a> (Microsoft Learn)</li>
+<li id="b2"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/image-builder-overview">Azure VM Image Builder overview</a> (Microsoft Learn)</li>
+<li id="b3"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/azure-compute-gallery">Azure Compute Gallery overview</a> (Microsoft Learn)</li>
+<li id="b4"><a href="https://learn.microsoft.com/en-us/azure/virtual-machines/linux/image-builder-permissions-powershell">Configure Azure VM Image Builder permissions by using PowerShell</a> (Microsoft Learn)</li>
+</ol>
+
+<h3 id="projectbronnen">Ontwerp, code en metingen van het examenimage</h3>
+<p class="klein">Het ontwerp is nog niet gepubliceerd. De code en de tests staan wel in de repository van RISE.</p>
+<ul class="bronnen">
+<li id="b-ontwerp-image">Ontwerp van het veilige examenimage (projectdocument, versie 1.1 van 21 december 2026): <span>bouwen en publiceren</span>, <span>kosten</span> en <span>de lijst met proeven</span>.</li>
+<li id="b-code-image">Code en tests van het examenimage: de map <code>image</code> en de workflows <code>image-ci.yml</code>, <code>image-live-tests.yml</code> en <code>image-build.yml</code> in de repository van RISE.</li>
+<li id="b-meting-runner">Metingen op de Windows-computer van GitHub (Windows Server 2025, build 26100): de live tests in <code>image/tests/live</code>. Dat is geen VM in Azure.</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 21 december 2026.</p>
+</footer>
+</body>
+</html>
