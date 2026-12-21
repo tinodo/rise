@@ -568,6 +568,9 @@ function Reset-FakeCloud {
         AzListJsonPrefix = ''
         LighthouseSucceeded = $false
         LighthouseResponseMode = 'Normal'
+        DelegatedAssignments = [System.Collections.Generic.List[object]]::new()
+        DelegatedPutNotStored = $false
+        DelegatedProbeFailure = $false
         RoleAssignmentReadbackMismatch = $false
         RoleAssignmentReadCount = 0
         MutateRoleAssignmentOnReadNumber = $null
@@ -1172,36 +1175,53 @@ function global:az {
         $roleDefinitionId = [string] (
             $body.properties.roleDefinitionId
         )
-        $roleName = @(
-            $global:RISE_FAKE.Roles |
-                Where-Object {
-                    $roleDefinitionId.EndsWith(
-                        "/$($_.name)",
-                        [StringComparison]::OrdinalIgnoreCase)
-                } |
-                ForEach-Object { $_.roleName }
+        # Measured in Azure: an assignment with a delegated identity is
+        # stored but cannot be read back from the managing tenant, and a
+        # second name for the same role, principal and scope is answered with
+        # RoleAssignmentExists.
+        $key = (
+            "$scope|$roleDefinitionId|$($body.properties.principalId)"
+        ).ToLowerInvariant()
+        if ($global:RISE_FAKE.DelegatedProbeFailure -and
+            $words -notcontains '--headers') {
+            $global:LASTEXITCODE = 1
+            'ERROR: ServiceUnavailable'
+            return
+        }
+        $existingDelegated = @(
+            $global:RISE_FAKE.DelegatedAssignments |
+                Where-Object { $_.key -eq $key }
         ) | Select-Object -First 1
-        if (-not $roleName) {
-            $roleName = 'Managed Identity Operator'
+        if ($null -ne $existingDelegated -and
+            $existingDelegated.name -ne $name) {
+            $global:LASTEXITCODE = 1
+            'ERROR: Conflict({"error":{"code":"RoleAssignmentExists","message":"The role assignment already exists. The ID of the existing role assignment is ' +
+                $existingDelegated.name.Replace('-', '') + '."}})'
+            return
+        }
+        if ($null -eq $existingDelegated -and
+            -not $global:RISE_FAKE.DelegatedPutNotStored) {
+            $global:RISE_FAKE.DelegatedAssignments.Add(
+                [pscustomobject]@{ key = $key; name = $name })
         }
         $assignment = [pscustomobject]@{
             id = "$scope/providers/Microsoft.Authorization/roleAssignments/$name"
             name = $name
-            roleDefinitionId = $roleDefinitionId
-            roleDefinitionName = $roleName
-            principalId = [string] $body.properties.principalId
-            principalType = [string] $body.properties.principalType
-            scope = $scope
-            description = [string] $body.properties.description
-            delegatedManagedIdentityResourceId =
-                if ($global:RISE_FAKE.RoleAssignmentReadbackMismatch) {
-                    '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/wrong/providers/Microsoft.ManagedIdentity/userAssignedIdentities/wrong'
-                }
-                else {
-                    [string] $body.properties.delegatedManagedIdentityResourceId
-                }
+            properties = [pscustomobject]@{
+                roleDefinitionId = $roleDefinitionId
+                principalId = [string] $body.properties.principalId
+                principalType = [string] $body.properties.principalType
+                scope = $scope
+                description = [string] $body.properties.description
+                delegatedManagedIdentityResourceId =
+                    if ($global:RISE_FAKE.RoleAssignmentReadbackMismatch) {
+                        '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/wrong/providers/Microsoft.ManagedIdentity/userAssignedIdentities/wrong'
+                    }
+                    else {
+                        [string] $body.properties.delegatedManagedIdentityResourceId
+                    }
+            }
         }
-        $global:RISE_FAKE.RoleAssignments.Add($assignment)
         $assignment | ConvertTo-Json -Depth 12 -Compress
         return
     }
@@ -1577,10 +1597,15 @@ function global:az {
             description = Get-FakeOption `
                 -Words $words `
                 -Name '--description'
-            policyDefinitionId = (
+            policyDefinitionId = if (
+                (Get-FakeOption -Words $words -Name '--policy').StartsWith('/')
+            ) {
+                Get-FakeOption -Words $words -Name '--policy'
+            }
+            else {
                 '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/policyDefinitions/' +
-                (Get-FakeOption -Words $words -Name '--policy')
-            )
+                    (Get-FakeOption -Words $words -Name '--policy')
+            }
             scope = Get-FakeOption -Words $words -Name '--scope'
             parameters = (
                 Get-FakeOption -Words $words -Name '--params' |
@@ -1596,6 +1621,20 @@ function global:az {
         $global:RISE_FAKE.PolicyAssignments.Clear()
         $global:RISE_FAKE.PolicyAssignments.Add($assignment)
         $assignment | ConvertTo-Json -Depth 10 -Compress
+        return
+    }
+    if ($subCommand.StartsWith('policy definition show')) {
+        $showName = Get-FakeOption -Words $words -Name '--name'
+        $shown = @(
+            $global:RISE_FAKE.PolicyDefinitions |
+                Where-Object { $_.name -eq $showName }
+        ) | Select-Object -First 1
+        if ($null -eq $shown) {
+            $global:LASTEXITCODE = 1
+            'PolicyDefinitionNotFound: the policy definition could not be found.'
+            return
+        }
+        $shown | ConvertTo-Json -Depth 10 -Compress
         return
     }
     if ($subCommand.StartsWith('policy definition list')) {

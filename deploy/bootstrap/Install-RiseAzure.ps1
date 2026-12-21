@@ -54,14 +54,12 @@ $script:FederatedCredentialName = 'fic-rise-azure-proof'
 $script:ProofRoleName = 'RISE Proof Contributor'
 $script:ImageBuilderRoleName = 'RISE Image Builder'
 # A subscription that a managing tenant reaches through Azure Lighthouse takes
-# no authorization writes from that tenant that would count in the tenant of
-# the subscription: a custom role fails with RoleDefinitionLimitExceeded, and a
-# role assignment for an identity of that tenant answers 201 but is not found
-# afterwards and gives the identity no access (checkAccess: NotAllowed). With
-# -UseBuiltInRoles the installation makes no role definition and plans the
-# built-in role Contributor for the proof identity. In a Lighthouse
-# subscription a person in the tenant of the subscription makes that
-# assignment (plan action "owner").
+# no custom role from that tenant: Azure answers RoleDefinitionLimitExceeded.
+# With -UseBuiltInRoles the installation makes no role definition and plans the
+# built-in role Contributor for the proof identity. A role assignment for an
+# identity of the tenant of the subscription gets the property
+# delegatedManagedIdentityResourceId in that route; see
+# Invoke-RiseDelegatedAssignment for what can and cannot be read back.
 if ($UseBuiltInRoles) {
     $script:ProofRoleName = 'Contributor'
 }
@@ -90,6 +88,7 @@ $script:GitHubBinding = [pscustomobject]@{
 $script:BootstrapTarget = $null
 $script:LighthouseRoute = ''
 $script:DeferredSteps = [System.Collections.Generic.List[string]]::new()
+$script:ConfirmedDelegated = [System.Collections.Generic.List[string]]::new()
 $script:ProviderDeadline = $null
 $script:RequiredSecrets = @(
     'AZURE_CLIENT_ID',
@@ -1012,7 +1011,10 @@ function Test-RiseRoleAssignment {
         [Parameter(Mandatory)]
         [string] $Scope,
 
-        [bool] $OwnerCreated = $false
+        [bool] $OwnerCreated = $false,
+
+        [AllowNull()]
+        [string] $ExpectedDelegated = $null
     )
 
     if ($null -eq $Assignment) {
@@ -1033,14 +1035,21 @@ function Test-RiseRoleAssignment {
             -InputObject $Assignment `
             -Name 'condition' `
             -Default '')
-    # A person in the tenant of a Lighthouse-managed subscription makes the
-    # assignment by hand: it has no RISE-OWNED description, and the exact
-    # role, principal and scope are what count. A condition or a delegated
-    # marker never matches: the assignment has to be the plain grant.
+    # In a Lighthouse subscription a person in the tenant of the subscription
+    # may have made the assignment by hand. It then has no RISE-OWNED
+    # description, and the exact role, principal and scope are what count. A
+    # condition never matches: the assignment has to be the plain grant. The
+    # delegated marker may only name the identity of the principal itself.
     $descriptionMatches = $OwnerCreated -or $description.StartsWith(
         'RISE-OWNED',
         [StringComparison]::OrdinalIgnoreCase)
-    $plainGrant = [string]::IsNullOrWhiteSpace($delegated) -and
+    $delegatedMatches = [string]::IsNullOrWhiteSpace($delegated) -or (
+        $OwnerCreated -and
+        -not [string]::IsNullOrWhiteSpace($ExpectedDelegated) -and
+        $delegated.Equals(
+            $ExpectedDelegated,
+            [StringComparison]::OrdinalIgnoreCase))
+    $plainGrant = $delegatedMatches -and
         [string]::IsNullOrWhiteSpace($condition)
     return (
         Get-RiseObjectValue `
@@ -1241,7 +1250,7 @@ function Get-RiseLighthouseState {
             CrossTenant = $route -eq 'Delegated'
             Route = $route
             Reason = if ($route -eq 'Delegated') {
-                'ARM-token-tenant staat aantoonbaar in managedByTenants; gedelegeerde route. Roltoewijzingen voor identiteiten maakt dit script hier niet: een beheerder in de eigen tenant van het subscription maakt die.'
+                'ARM-token-tenant staat aantoonbaar in managedByTenants; gedelegeerde route'
             }
             else {
                 'De tenant van het ARM-aanmeldtoken is gelijk aan die van het subscription. Het script gebruikt voor de roltoewijzingen de Azure-aanroep zonder Lighthouse-koppeling.'
@@ -2077,9 +2086,6 @@ function Get-RiseBootstrapPlan {
                 $lighthouse.State -eq 'Unknown') {
                 'block'
             }
-            elseif ($lighthouse.CrossTenant) {
-                'owner'
-            }
             else {
                 'create'
             }
@@ -2090,7 +2096,21 @@ function Get-RiseBootstrapPlan {
                 -Role $definition.Role `
                 -PrincipalId $definition.PrincipalId `
                 -Scope $definition.Scope `
-                -OwnerCreated $lighthouse.CrossTenant
+                -OwnerCreated $lighthouse.CrossTenant `
+                -ExpectedDelegated $(if (
+                    $definition.Identifier -like
+                        "$script:ImageBuilderRoleName@*"
+                ) {
+                    $aibIdentityResourceId
+                }
+                else {
+                    [string] (
+                        Get-RiseObjectValue `
+                            -InputObject $proofIdentity `
+                            -Name 'id' `
+                            -Default ''
+                    )
+                })
         ) {
             'existing'
         }
@@ -2105,19 +2125,8 @@ function Get-RiseBootstrapPlan {
         else {
             $script:ProofIdentityName
         }
-        $scopeLabel = if (
-            $definition.Scope -ieq $script:SubscriptionScope
-        ) {
-            'het hele subscription'
-        }
-        else {
-            'de scope ' + (
-                $definition.Scope.TrimEnd('/').Split('/') |
-                    Select-Object -Last 1
-            )
-        }
-        $reason = if ($action -eq 'owner') {
-            "niet gedaan door dit script: dit subscription wordt via Azure Lighthouse vanuit een andere tenant beheerd, en een roltoewijzing voor een identiteit in de eigen tenant van het subscription komt vanuit die beherende tenant niet tot stand. Een beheerder in de eigen tenant van het subscription moet de rol $($definition.Role) toewijzen aan de identiteit $assigneeName op $scopeLabel. Een nieuwe dry run toont de toewijzing daarna als 'staat al'."
+        $reason = if ($action -eq 'create' -and $lighthouse.CrossTenant) {
+            "$($definition.Reason); beschrijving RISE-OWNED. Lighthouse: de toewijzing krijgt de eigenschap delegatedManagedIdentityResourceId. Een toewijzing voor een identiteit van de eigen tenant is vanuit de beherende tenant niet te lezen, dus een volgende dry run toont haar opnieuw als 'maken'. Het script bevestigt haar bestaan met een tweede aanvraag onder een andere naam (Azure antwoordt dan RoleAssignmentExists) en maakt haar veilig opnieuw met dezelfde naam. Of de identiteit werkt, toetst de eerste run van de pipeline."
         }
         else {
             "$($definition.Reason); beschrijving RISE-OWNED"
@@ -2985,6 +2994,162 @@ function Get-RiseIdentity {
     )
 }
 
+function Get-RiseExistingAssignmentName {
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    # Azure answers RoleAssignmentExists with the name (without dashes) of the
+    # assignment that already has the same role, principal and scope.
+    if ([string]::IsNullOrWhiteSpace($Text) -or
+        $Text -notmatch 'RoleAssignmentExists') {
+        return $null
+    }
+    $match = [regex]::Match(
+        $Text,
+        'existing role assignment is ([0-9a-fA-F]{32})')
+    if ($match.Success) {
+        return $match.Groups[1].Value.ToLowerInvariant()
+    }
+    return ''
+}
+
+function Invoke-RiseDelegatedAssignment {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Item,
+
+        [Parameter(Mandatory)]
+        [string] $PrincipalId,
+
+        [Parameter(Mandatory)]
+        [string] $Scope,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $RoleDefinitionId
+    )
+
+    # Measured in the test subscription: Azure stores an assignment that has
+    # delegatedManagedIdentityResourceId, but the managing tenant can neither
+    # get it by name nor list it, and checkAccess does not show it. A second
+    # request with another name for the same role, principal and scope is
+    # answered with RoleAssignmentExists. That answer is the only readback
+    # here. Whether the identity can then work is for the first pipeline run
+    # to show.
+    $delegatedId = [string] $Item.Payload.DelegatedIdentityResourceId
+    if ([string]::IsNullOrWhiteSpace($delegatedId)) {
+        throw 'De identiteit voor de Lighthouse-koppeling ontbreekt. De installatie stopt.'
+    }
+    $body = [ordered]@{
+        properties = [ordered]@{
+            roleDefinitionId = $RoleDefinitionId
+            principalId = $PrincipalId
+            principalType = 'ServicePrincipal'
+            description =
+                'RISE-OWNED: deterministic scoped Lighthouse assignment'
+            delegatedManagedIdentityResourceId = $delegatedId
+        }
+    } | ConvertTo-Json -Depth 10 -Compress
+    $baseUrl =
+        "https://management.azure.com$Scope/providers/Microsoft.Authorization/roleAssignments"
+    $put = Invoke-RiseAz `
+        -Arguments @(
+            'rest',
+            '--method', 'put',
+            '--url', "$baseUrl/${Name}?api-version=2022-04-01",
+            '--body', (New-RiseJsonArgument -Json $body),
+            '--headers', 'If-None-Match=*',
+            '--output', 'json'
+        ) `
+        -SubscriptionId $SubscriptionId `
+        -TimeoutSeconds 120 `
+        -AllowFailure
+    if ($put.Success) {
+        $response = $null
+        try {
+            $response = $put.Output | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            throw 'Het antwoord op de roltoewijzing is geen geldige JSON. De installatie stopt.'
+        }
+        $properties = Get-RiseObjectValue `
+            -InputObject $response `
+            -Name 'properties' `
+            -Default $null
+        $valid = $null -ne $properties -and
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $response `
+                    -Name 'name' `
+                    -Default ''
+            ) -ieq $Name -and
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $properties `
+                    -Name 'principalId' `
+                    -Default ''
+            ) -ieq $PrincipalId -and
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $properties `
+                    -Name 'scope' `
+                    -Default ''
+            ) -ieq $Scope -and
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $properties `
+                    -Name 'roleDefinitionId' `
+                    -Default ''
+            ) -ieq $RoleDefinitionId -and
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $properties `
+                    -Name 'delegatedManagedIdentityResourceId' `
+                    -Default ''
+            ) -ieq $delegatedId
+        if (-not $valid) {
+            throw 'Het antwoord op de roltoewijzing komt niet overeen met rol, principal, scope en Lighthouse-koppeling. De installatie stopt.'
+        }
+    }
+    elseif ($null -eq (Get-RiseExistingAssignmentName -Text $put.FailureText)) {
+        throw 'De roltoewijzing via Lighthouse is geblokkeerd of niet aangemaakt.'
+    }
+    else {
+        # The same role, principal and scope already exist under some name.
+        $script:ConfirmedDelegated.Add([string] $Item.Identifier)
+        return
+    }
+
+    $probeName = Get-RiseDeterministicGuid `
+        -Value "$Scope|$($Item.Payload.Role)|$PrincipalId|probe"
+    $probe = Invoke-RiseAz `
+        -Arguments @(
+            'rest',
+            '--method', 'put',
+            '--url', "$baseUrl/${probeName}?api-version=2022-04-01",
+            '--body', (New-RiseJsonArgument -Json $body),
+            '--output', 'json'
+        ) `
+        -SubscriptionId $SubscriptionId `
+        -TimeoutSeconds 120 `
+        -AllowFailure
+    if ($probe.Success) {
+        # Azure had not stored the first assignment, so the second one is the
+        # grant now. The state is the intended one under another name.
+        $script:ConfirmedDelegated.Add([string] $Item.Identifier)
+        return
+    }
+    $existing = Get-RiseExistingAssignmentName -Text $probe.FailureText
+    if ($null -eq $existing) {
+        throw 'Het script kan niet bevestigen dat de roltoewijzing via Lighthouse bestaat. De installatie stopt. De roltoewijzing kan al bestaan.'
+    }
+    $script:ConfirmedDelegated.Add([string] $Item.Identifier)
+}
+
 function Invoke-RisePlannedAssignment {
     param(
         [Parameter(Mandatory)]
@@ -3063,7 +3228,16 @@ function Invoke-RisePlannedAssignment {
         throw 'De volledige roleDefinitionId ontbreekt.'
     }
     if ([string] $Item.Action -ne 'create') {
-        throw 'Dit script maakt alleen een roltoewijzing die het plan als "maken" markeert. Een toewijzing voor een Lighthouse-subscription maakt een beheerder in de eigen tenant.'
+        throw 'Dit script maakt alleen een roltoewijzing die het plan als "maken" markeert.'
+    }
+    if ($script:LighthouseRoute -eq 'Delegated') {
+        Invoke-RiseDelegatedAssignment `
+            -Item $Item `
+            -PrincipalId $PrincipalId `
+            -Scope $scope `
+            -Name $name `
+            -RoleDefinitionId $roleDefinitionId
+        return $null
     }
     Invoke-RiseAz `
         -Arguments @(
@@ -3157,6 +3331,48 @@ function Invoke-RisePlannedAssignment {
         throw 'De teruggelezen roltoewijzing komt niet exact overeen met scope, rol, principal en type.'
     }
     return $assignment
+}
+
+function Wait-RisePolicyDefinition {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [ValidateRange(5, 600)]
+        [int] $TimeoutSeconds = 120
+    )
+
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds)
+    do {
+        $show = Invoke-RiseAz `
+            -Arguments @(
+                'policy', 'definition', 'show',
+                '--name', $Name,
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId `
+            -TimeoutSeconds 60 `
+            -AllowFailure
+        if ($show.Success) {
+            $definition = $null
+            try {
+                $definition = $show.Output | ConvertFrom-Json -ErrorAction Stop
+            }
+            catch {
+                $definition = $null
+            }
+            if ($null -ne $definition -and [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $definition `
+                        -Name 'name' `
+                        -Default ''
+                ) -ieq $Name) {
+                return $true
+            }
+        }
+        Start-Sleep -Seconds 5
+    } while ([DateTimeOffset]::UtcNow -lt $deadline)
+    return $false
 }
 
 function Invoke-RisePlannedLock {
@@ -3676,6 +3892,12 @@ function Invoke-RiseBootstrapPlan {
         )) {
             throw 'De rechten om de proof-roltoewijzing aan te maken zijn niet bevestigd. De installatie stopt.'
         }
+        $proofAssignment.Payload.DelegatedIdentityResourceId = [string] (
+            Get-RiseObjectValue `
+                -InputObject $proofIdentity.Data `
+                -Name 'id' `
+                -Default ''
+        )
         Invoke-RisePlannedAssignment `
             -Item $proofAssignment `
             -PrincipalId $proofPrincipal |
@@ -3748,6 +3970,12 @@ function Invoke-RiseBootstrapPlan {
         )) {
             throw 'De rechten om de policy assignment aan te maken zijn niet bevestigd. De installatie stopt.'
         }
+        # A policy definition is not always visible at once after it was made;
+        # the CLI then fails to resolve it by name. Wait until it can be read
+        # and name it by its full ID.
+        if (-not (Wait-RisePolicyDefinition -Name $script:PolicyDefinitionName)) {
+            throw 'De policy-definitie is na het aanmaken niet binnen de tijd leesbaar geworden. De installatie stopt.'
+        }
         Invoke-RiseAz `
             -Arguments @(
                 'policy', 'assignment', 'create',
@@ -3755,7 +3983,12 @@ function Invoke-RiseBootstrapPlan {
                 '--display-name', 'RISE Allowed locations',
                 '--description',
                 'RISE-OWNED: only RISE workload virtual machines in approved regions',
-                '--policy', $script:PolicyDefinitionName,
+                '--policy',
+                (
+                    "$script:SubscriptionScope/providers/" +
+                    'Microsoft.Authorization/policyDefinitions/' +
+                    $script:PolicyDefinitionName
+                ),
                 '--scope', $script:SubscriptionScope,
                 '--params',
                 (New-RiseJsonArgument -Json (ConvertTo-Json `
@@ -3870,6 +4103,20 @@ function Invoke-RiseBootstrapPlan {
         }
         if ($assignment.Payload.Role -eq 'Managed Identity Operator') {
             $assignment.Payload.Scope = $aibResourceId
+        }
+        $assignment.Payload.DelegatedIdentityResourceId = if (
+            $assignment.Payload.PrincipalName -eq
+                $script:ImageBuilderIdentityName
+        ) {
+            $aibResourceId
+        }
+        else {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $proofIdentity.Data `
+                    -Name 'id' `
+                    -Default ''
+            )
         }
         Invoke-RisePlannedAssignment `
             -Item $assignment `
@@ -4125,8 +4372,15 @@ function Invoke-RiseBootstrapMain {
         $_.Action -in @(
             'block',
             'create',
-            'register',
-            'owner'
+            'register'
+        ) -and -not (
+            # A Lighthouse assignment cannot be read back from the managing
+            # tenant, so the plan keeps it as "maken"; the confirmation of
+            # this run counts instead.
+            $script:LighthouseRoute -eq 'Delegated' -and
+            $_.Type -eq 'RoleAssignment' -and
+            $_.Action -eq 'create' -and
+            $script:ConfirmedDelegated.Contains([string] $_.Identifier)
         )
     })
     $postSecretResult = Get-RiseBootstrapGh -Path (
@@ -4149,11 +4403,6 @@ function Invoke-RiseBootstrapMain {
     }
     if ($remaining.Count -gt 0) {
         foreach ($item in $remaining | Sort-Object Type, Identifier) {
-            if ($item.Action -eq 'owner') {
-                "Nog niet klaar: $($item.Type) $($item.Identifier). Een beheerder in de eigen tenant van het subscription moet deze stap uitvoeren. $($item.Reason)" |
-                    Out-Host
-                continue
-            }
             if ($item.Type -eq 'Lock' -and
                 $script:LighthouseRoute -eq 'Delegated') {
                 "Nog niet klaar: Lock $($item.Identifier). Vanuit de beherende tenant (Azure Lighthouse) lukt een lock niet. Een beheerder in de eigen tenant van het subscription maakt hem met de hand: naam $($item.Payload.Name), soort $($item.Payload.Level), op de resource group $($item.Payload.ResourceGroup), met een notitie die met RISE-OWNED begint." |
@@ -4166,6 +4415,11 @@ function Invoke-RiseBootstrapMain {
         'De installatie is niet volledig afgerond. Controleer de onderdelen die hierboven staan voordat je een nieuw plan maakt.' |
             Out-Host
         return 3
+    }
+    if ($script:ConfirmedDelegated.Count -gt 0) {
+        'Installatie afgerond. De roltoewijzingen zijn via Azure Lighthouse gemaakt. Vanuit de beherende tenant zijn ze niet terug te lezen; hun bestaan is bevestigd doordat Azure een tweede aanvraag met RoleAssignmentExists weigerde. Of de pipeline-identiteit werkt, moet blijken uit de eerste run van de pipeline; voor Image Builder geldt P-12. Bestaande objecten zijn niet dubbel gemaakt.' |
+            Out-Host
+        return 0
     }
     'Installatie afgerond: de toewijzing bestaat. Of de pipeline-identiteit werkt, moet blijken uit P-13; voor Image Builder geldt P-12. Bestaande objecten zijn niet dubbel gemaakt.' |
         Out-Host

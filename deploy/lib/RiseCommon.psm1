@@ -1672,7 +1672,6 @@ function Show-RisePlan {
         block = 'blokkeren'
         set = 'instellen'
         register = 'registreren'
-        owner = 'door beheerder subscription'
     }
 
     $rows = @(

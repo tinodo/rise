@@ -872,7 +872,7 @@ Invoke-RiseTest -Name 'B18: existing environment needs exact reviewer and branch
     ) 'unreadable admin bypass is a report restriction, not a plan block'
 }
 
-Invoke-RiseTest -Name 'B19: Lighthouse maakt geen roltoewijzing en meldt een handeling van de beheerder' -Action {
+Invoke-RiseTest -Name 'B19: Lighthouse maakt de roltoewijzing gedelegeerd en bevestigt haar via RoleAssignmentExists' -Action {
     Reset-FakeBootstrapCloud
     $global:RISE_FAKE.ArmTokenTenant =
         '00000000-0000-0000-0000-000000000011'
@@ -883,41 +883,94 @@ Invoke-RiseTest -Name 'B19: Lighthouse maakt geen roltoewijzing en meldt een han
     )
     $dry = Invoke-BootstrapScript -PlanName 'lighthouse-plan.json'
     $plan = Read-Plan -Run $dry
-    Assert-Equal 0 $dry.ExitCode `
-        'een handeling van de beheerder blokkeert de dry run niet'
-    $ownerItems = @(
+    Assert-Equal 0 $dry.ExitCode 'de dry run in Lighthouse is uitvoerbaar'
+    $creates = @(
         $plan.items | Where-Object {
-            $_.type -eq 'RoleAssignment' -and $_.action -eq 'owner'
+            $_.type -eq 'RoleAssignment' -and $_.action -eq 'create'
         }
     )
-    Assert-Equal 2 $ownerItems.Count `
-        'beide roltoewijzingen wachten op een beheerder van het subscription'
+    Assert-Equal 2 $creates.Count 'beide roltoewijzingen worden gemaakt'
     Assert-True -Condition (
-        @($ownerItems | Where-Object {
-            $_.reason -like '*Azure Lighthouse*' -and
-            $_.reason -like '*eigen tenant*'
+        @($creates | Where-Object {
+            $_.reason -like '*delegatedManagedIdentityResourceId*' -and
+            $_.reason -like '*RoleAssignmentExists*'
         }).Count -eq 2
-    ) 'de reden noemt Lighthouse en de eigen tenant'
+    ) 'de reden noemt de gedelegeerde koppeling en de bevestiging'
     $run = Invoke-BootstrapScript `
         -PlanName 'lighthouse-execute.json' `
         -Execute `
         -ConfirmPlanHash $plan.sha256
-    Assert-Equal 3 $run.ExitCode `
-        'de installatie is niet afgerond zolang de beheerder de rol niet gaf'
+    Assert-Equal 0 $run.ExitCode `
+        'de installatie rondt af met een niet terug te lezen toewijzing'
+    $puts = @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'rest --method put *roleAssignments*'
+        }
+    )
+    Assert-Equal 4 $puts.Count 'elke toewijzing krijgt een aanvraag en een bevestiging'
+    Assert-Equal 2 @(
+        $puts | Where-Object { $_ -contains 'If-None-Match=*' }
+    ).Count 'alleen de eigenlijke aanvraag is voorwaardelijk'
     Assert-Equal 0 @(
         $global:RISE_FAKE.Calls | Where-Object {
-            $line = $_ -join ' '
-            $line -like 'role assignment create*' -or
-            $line -like 'rest --method put *roleAssignments*'
+            ($_ -join ' ') -like 'role assignment create*'
         }
-    ).Count 'het script schrijft in Lighthouse geen roltoewijzing'
+    ).Count 'de gewone aanroep voor een toewijzing wordt niet gebruikt'
     Assert-Equal 0 $global:RISE_FAKE.RoleAssignments.Count `
-        'er bestaat geen roltoewijzing'
-    Assert-True -Condition (
-        @($global:RISE_FAKE.Calls | Where-Object {
-            ($_ -join ' ') -like 'lock create --name lock-rise-identity*'
-        }).Count -eq 1
-    ) 'de rest van de installatie loopt door'
+        'de toewijzingen zijn vanuit de beherende tenant niet te lezen'
+    Assert-Equal 2 $global:RISE_FAKE.DelegatedAssignments.Count `
+        'Azure bewaart de twee toewijzingen'
+
+    $again = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'lighthouse-plan-again.json')
+    Assert-Equal 2 @(
+        $again.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and $_.action -eq 'create'
+        }
+    ).Count 'een volgende dry run toont de toewijzingen opnieuw als maken'
+    $second = Invoke-BootstrapScript `
+        -PlanName 'lighthouse-execute-again.json' `
+        -Execute `
+        -ConfirmPlanHash $again.sha256
+    Assert-Equal 0 $second.ExitCode 'een tweede uitvoering is veilig herhaalbaar'
+    Assert-Equal 2 $global:RISE_FAKE.DelegatedAssignments.Count `
+        'een tweede uitvoering maakt niets dubbel'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId = $global:RISE_FAKE.ArmTokenTenant
+        }
+    )
+    $mismatchPlan = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'lighthouse-mismatch-plan.json')
+    $global:RISE_FAKE.RoleAssignmentReadbackMismatch = $true
+    $mismatch = Invoke-BootstrapScript `
+        -PlanName 'lighthouse-mismatch-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $mismatchPlan.sha256
+    Assert-Equal 1 $mismatch.ExitCode `
+        'een antwoord met een andere koppeling stopt de installatie'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId = $global:RISE_FAKE.ArmTokenTenant
+        }
+    )
+    $probePlan = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'lighthouse-probe-plan.json')
+    $global:RISE_FAKE.DelegatedProbeFailure = $true
+    $probeRun = Invoke-BootstrapScript `
+        -PlanName 'lighthouse-probe-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $probePlan.sha256
+    Assert-Equal 1 $probeRun.ExitCode `
+        'zonder bevestiging van het bestaan stopt de installatie'
 
     Reset-FakeBootstrapCloud -Full
     $global:RISE_FAKE.ArmTokenTenant =
@@ -949,7 +1002,7 @@ Invoke-RiseTest -Name 'B19: Lighthouse maakt geen roltoewijzing en meldt een han
             -Plan $madeByOwner `
             -Type 'RoleAssignment' `
             -Identifier 'Contributor@id-rise-proof'
-    ).action 'een door de beheerder gemaakte toewijzing zonder RISE-OWNED telt mee'
+    ).action 'een door een beheerder gemaakte toewijzing zonder RISE-OWNED telt mee'
 
     $global:RISE_FAKE.RoleAssignments.Clear()
     $global:RISE_FAKE.RoleAssignments.Add(
@@ -968,7 +1021,7 @@ Invoke-RiseTest -Name 'B19: Lighthouse maakt geen roltoewijzing en meldt een han
             -PlanName 'lighthouse-wrong-scope.json' `
             -UseBuiltInRoles
     )
-    Assert-Equal 'owner' (
+    Assert-Equal 'create' (
         Get-PlanItem `
             -Plan $wrongScope `
             -Type 'RoleAssignment' `
@@ -1404,13 +1457,6 @@ Invoke-RiseTest -Name 'R3 B13: create-only recheck and REST preconditions' -Acti
     ).Count 'upsert is not called after the object appears'
 
     Reset-FakeBootstrapCloud
-    $global:RISE_FAKE.ArmTokenTenant =
-        '00000000-0000-0000-0000-000000000011'
-    $global:RISE_FAKE.Subscription.managedByTenants = @(
-        [pscustomobject]@{
-            tenantId = $global:RISE_FAKE.ArmTokenTenant
-        }
-    )
     $dry = Invoke-BootstrapScript `
         -PlanName 'r3-rest-precondition-plan.json' `
         -BudgetEmail 'nep-budget-ontvanger'

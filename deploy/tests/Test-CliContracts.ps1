@@ -294,6 +294,31 @@ try {
                 $bootstrapGh.Count -gt 0
             ) 'bootstrap records dry-run and execute calls'
 
+            Reset-FakeBootstrapCloud
+            $global:RISE_FAKE.ArmTokenTenant =
+                '00000000-0000-0000-0000-000000000011'
+            $global:RISE_FAKE.Subscription.managedByTenants = @(
+                [pscustomobject]@{
+                    tenantId = $global:RISE_FAKE.ArmTokenTenant
+                }
+            )
+            $lighthouseDry = Invoke-BootstrapScript `
+                -PlanName 'cli-lighthouse-dry.json'
+            Assert-Equal 0 $lighthouseDry.ExitCode `
+                'lighthouse contract dry run'
+            $lighthousePlan =
+                Get-Content $lighthouseDry.PlanPath -Raw |
+                    ConvertFrom-Json
+            $lighthouseExecute = Invoke-BootstrapScript `
+                -PlanName 'cli-lighthouse-execute.json' `
+                -Execute `
+                -ConfirmPlanHash $lighthousePlan.sha256
+            Assert-Equal 0 $lighthouseExecute.ExitCode `
+                'lighthouse contract execute'
+            foreach ($call in $global:RISE_FAKE.Calls) {
+                $bootstrapAz.Add([string[]] @($call))
+            }
+
             $allAz =
                 [System.Collections.Generic.List[string[]]]::new()
             foreach ($call in $teardownAz) {
