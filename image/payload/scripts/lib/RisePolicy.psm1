@@ -1293,6 +1293,21 @@ function Test-RiseFirewallStep {
     }
 }
 
+function Assert-RiseFirewallPlanAllowed {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Plan,
+        [string[]] $OnlySteps
+    )
+
+    foreach ($step in $Plan) {
+        Test-RiseFirewallStep -Step $step
+        if ($null -ne $OnlySteps -and $OnlySteps -notcontains [string] $step.Operation) {
+            throw ("Het plan bevat de stap $($step.Operation) ($($step.Name)), en -OnlySteps staat alleen toe: " +
+                ($OnlySteps -join ', ') + '. Er is niets toegepast.')
+        }
+    }
+}
+
 function Get-RiseFirewallStepText {
     param([Parameter(Mandatory)] [object] $Step)
 
@@ -1391,14 +1406,25 @@ function Invoke-RiseFirewallStep {
     }
 }
 
+# -OnlySteps is de veilige route voor machines die open moeten blijven, zoals de
+# wegwerp-runner van de live tests. Het plan mag dan alleen de genoemde stappen
+# bevatten. Bevat het een andere stap, dan faalt de functie voordat iets wordt
+# toegepast, ook zonder -Apply. De waarden SetProfile en RemoveForeignRules
+# (het dichtzetten van de profielen en het weghalen van vreemde regels) kun je
+# daar niet opgeven.
 function Invoke-RiseFirewallPlan {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Plan,
-        [switch] $Apply
+        [switch] $Apply,
+        [ValidateSet('RemoveRiseRules', 'CreateRule', 'SkipRule', 'Warning')]
+        [ValidateCount(1, 4)]
+        [string[]] $OnlySteps
     )
 
-    foreach ($step in $Plan) { Test-RiseFirewallStep -Step $step }
+    $allowedSteps = $null
+    if ($PSBoundParameters.ContainsKey('OnlySteps')) { $allowedSteps = $OnlySteps }
+    Assert-RiseFirewallPlanAllowed -Plan $Plan -OnlySteps $allowedSteps
 
     $lines = New-Object System.Collections.Generic.List[string]
     if (-not $Apply) {
