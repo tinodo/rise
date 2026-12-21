@@ -1,0 +1,4065 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [string] $SubscriptionId,
+
+    [Parameter(Mandatory)]
+    [string] $AllowedSubscriptionsFile,
+
+    [Parameter(Mandatory)]
+    [string] $GitHubRepository,
+
+    [Parameter(Mandatory)]
+    [string] $OwnerGitHubLogin,
+
+    [string] $FederatedSubject,
+
+    [string] $IdentityExceptionsFile,
+
+    [string[]] $GalleryResourceGroup = @(),
+
+    [string] $BudgetEmail,
+
+    [switch] $Execute,
+
+    [string] $ConfirmPlanHash,
+
+    [ValidateRange(1, 240)]
+    [int] $ProviderTimeoutMinutes = 30,
+
+    [string] $PlanFile
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+Import-Module (Join-Path $PSScriptRoot '..\lib\RiseCommon.psm1') -Force
+
+$script:SubscriptionScope = "/subscriptions/$SubscriptionId"
+$script:ArmSubscriptionUri =
+    "https://management.azure.com$script:SubscriptionScope"
+$script:EnvironmentName = 'azure-proof'
+$script:IdentityResourceGroup = 'rg-rise-identity-we'
+$script:ImageBuilderResourceGroup = 'rg-rise-aib-we'
+$script:ProofIdentityName = 'id-rise-proof'
+$script:ImageBuilderIdentityName = 'id-rise-aib'
+$script:FederatedCredentialName = 'fic-rise-azure-proof'
+$script:ProofRoleName = 'RISE Proof Contributor'
+$script:ImageBuilderRoleName = 'RISE Image Builder'
+$script:PolicyDefinitionName =
+    'rise-deny-vm-outside-allowed-regions'
+$script:PolicyAssignmentName = 'rise-allowed-locations'
+$script:AllowedLocations = @(
+    'westeurope',
+    'swedencentral',
+    'germanywestcentral'
+)
+$script:OwnershipTags = @{
+    'rise-owner' = 'rise'
+    workload = 'rise'
+}
+$script:GitHubBinding = [pscustomobject]@{
+    Success = $true
+    Reason = ''
+}
+$script:BootstrapTarget = $null
+$script:ProviderDeadline = $null
+$script:ProofExtraNotActions = @(
+    'Microsoft.ManagedIdentity/userAssignedIdentities/write',
+    'Microsoft.ManagedIdentity/userAssignedIdentities/delete',
+    'Microsoft.ManagedIdentity/userAssignedIdentities/assign/action',
+    'Microsoft.ManagedIdentity/userAssignedIdentities/*/assign/action',
+    'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write',
+    'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/delete'
+)
+$script:ImageBuilderActions = @(
+    'Microsoft.Compute/galleries/read',
+    'Microsoft.Compute/galleries/images/read',
+    'Microsoft.Compute/galleries/images/versions/read',
+    'Microsoft.Compute/galleries/images/versions/write',
+    'Microsoft.Compute/images/write',
+    'Microsoft.Compute/images/read',
+    'Microsoft.Compute/images/delete'
+)
+$script:RequiredProviders = @(
+    'Microsoft.Storage',
+    'Microsoft.Compute',
+    'Microsoft.Network',
+    'Microsoft.DesktopVirtualization',
+    'Microsoft.VirtualMachineImages',
+    'Microsoft.ContainerInstance',
+    'Microsoft.KeyVault'
+)
+$script:ProofGroupWrite =
+    'Microsoft.Resources/subscriptions/resourceGroups/write'
+$script:PolicyDefinitionPath = Join-Path $PSScriptRoot `
+    'policy\rise-deny-vm-outside-allowed-regions.json'
+
+function ConvertTo-RiseArrayValue {
+    param(
+        [AllowNull()]
+        [object] $Value
+    )
+
+    if ($null -eq $Value) {
+        return @()
+    }
+    if ($Value -is [System.Collections.IEnumerable] -and
+        $Value -isnot [string] -and
+        $Value -isnot [System.Collections.IDictionary]) {
+        return @($Value)
+    }
+    return @($Value)
+}
+
+function Get-RiseBootstrapAz {
+    param(
+        [Parameter(Mandatory)]
+        [string[]] $Arguments,
+
+        [switch] $AllowFailure
+    )
+
+    return Invoke-RiseAzJson `
+        -Arguments $Arguments `
+        -SubscriptionId $SubscriptionId `
+        -AllowFailure:$AllowFailure
+}
+
+function Get-RiseBootstrapGh {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Path
+    )
+
+    return Invoke-RiseGhJson `
+        -Arguments @('api', $Path) `
+        -AllowFailure
+}
+
+function Get-RiseBootstrapPaginatedGh {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Path
+    )
+
+    $result = Invoke-RiseGhJson `
+        -Arguments @(
+            'api',
+            "${Path}?per_page=100",
+            '--paginate',
+            '--slurp'
+        ) `
+        -AllowFailure
+    if (-not $result.Success) {
+        return $result
+    }
+    $pages = @(ConvertTo-RiseArrayValue -Value $result.Data)
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($page in $pages) {
+        $hasBranchPolicies = $null -ne
+            $page.PSObject.Properties['branch_policies']
+        $direct = @(
+            ConvertTo-RiseArrayValue -Value (
+                Get-RiseObjectValue `
+                    -InputObject $page `
+                    -Name 'branch_policies' `
+                    -Default $null
+            ) |
+                Where-Object { $null -ne $_ }
+        )
+        if ($hasBranchPolicies) {
+            foreach ($item in $direct) {
+                $items.Add($item)
+            }
+            continue
+        }
+        foreach ($item in @(ConvertTo-RiseArrayValue -Value $page)) {
+            if ($item -is [System.Collections.IDictionary] -or
+                $item -is [pscustomobject]) {
+                $items.Add($item)
+            }
+        }
+    }
+    return [pscustomobject]@{
+        Success = $true
+        ExitCode = 0
+        Data = @($items)
+    }
+}
+
+function Get-RiseTagValue {
+    param(
+        [AllowNull()]
+        [object] $Tags,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    if ($null -eq $Tags) {
+        return $null
+    }
+    if ($Tags -is [System.Collections.IDictionary]) {
+        foreach ($key in $Tags.Keys) {
+            if ([string] $key -ieq $Name) {
+                return [string] $Tags[$key]
+            }
+        }
+        return $null
+    }
+    foreach ($property in $Tags.PSObject.Properties) {
+        if ($property.Name -ieq $Name) {
+            return [string] $property.Value
+        }
+    }
+    return $null
+}
+
+function Test-RiseOwnershipTags {
+    param(
+        [AllowNull()]
+        [object] $Tags
+    )
+
+    return (
+        (Get-RiseTagValue -Tags $Tags -Name 'rise-owner') -ieq 'rise'
+    ) -and (
+        (Get-RiseTagValue -Tags $Tags -Name 'workload') -ieq 'rise'
+    )
+}
+
+function Test-RiseStringSetEqual {
+    param(
+        [AllowNull()]
+        [object] $Actual,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [string[]] $Expected
+    )
+
+    $actualValues = @(
+        ConvertTo-RiseArrayValue -Value $Actual |
+            ForEach-Object { [string] $_ } |
+            Sort-Object -Unique
+    )
+    $expectedValues = @($Expected | Sort-Object -Unique)
+    if ($actualValues.Count -ne $expectedValues.Count) {
+        return $false
+    }
+    for ($index = 0; $index -lt $expectedValues.Count; $index++) {
+        if (-not $actualValues[$index].Equals(
+                $expectedValues[$index],
+                [StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Get-RiseRolePermissionView {
+    param(
+        [AllowNull()]
+        [object] $Permissions
+    )
+
+    $sets = @{
+        Actions = [System.Collections.Generic.HashSet[string]]::new(
+            [StringComparer]::OrdinalIgnoreCase)
+        NotActions = [System.Collections.Generic.HashSet[string]]::new(
+            [StringComparer]::OrdinalIgnoreCase)
+        DataActions = [System.Collections.Generic.HashSet[string]]::new(
+            [StringComparer]::OrdinalIgnoreCase)
+        NotDataActions = [System.Collections.Generic.HashSet[string]]::new(
+            [StringComparer]::OrdinalIgnoreCase)
+    }
+    foreach ($permission in @(
+        ConvertTo-RiseArrayValue -Value $Permissions
+    )) {
+        foreach ($kind in @(
+            'actions',
+            'notActions',
+            'dataActions',
+            'notDataActions'
+        )) {
+            $setName = switch ($kind) {
+                'actions' { 'Actions' }
+                'notActions' { 'NotActions' }
+                'dataActions' { 'DataActions' }
+                'notDataActions' { 'NotDataActions' }
+            }
+            foreach ($value in @(
+                ConvertTo-RiseArrayValue -Value (
+                    Get-RiseObjectValue `
+                        -InputObject $permission `
+                        -Name $kind
+                )
+            )) {
+                [void] $sets[$setName].Add([string] $value)
+            }
+        }
+    }
+    return [ordered]@{
+        Actions = @($sets.Actions | Sort-Object)
+        NotActions = @($sets.NotActions | Sort-Object)
+        DataActions = @($sets.DataActions | Sort-Object)
+        NotDataActions = @($sets.NotDataActions | Sort-Object)
+    }
+}
+
+function New-RiseCustomRoleDefinition {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $Description,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [string[]] $Actions,
+
+        [string[]] $NotActions = @(),
+
+        [string[]] $DataActions = @(),
+
+        [string[]] $NotDataActions = @()
+    )
+
+    return [ordered]@{
+        Name = $Name
+        IsCustom = $true
+        Description = $Description
+        Actions = @($Actions | Sort-Object -Unique)
+        NotActions = @($NotActions | Sort-Object -Unique)
+        DataActions = @($DataActions | Sort-Object -Unique)
+        NotDataActions = @($NotDataActions | Sort-Object -Unique)
+        AssignableScopes = @($script:SubscriptionScope)
+    }
+}
+
+function Test-RiseRoleDefinition {
+    param(
+        [AllowNull()]
+        [object] $Role,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Expected
+    )
+
+    if ($null -eq $Role) {
+        return $false
+    }
+    $view = Get-RiseRolePermissionView -Permissions (
+        Get-RiseObjectValue -InputObject $Role -Name 'permissions'
+    )
+    $description = [string] (
+        Get-RiseObjectValue `
+            -InputObject $Role `
+            -Name 'description' `
+            -Default '')
+    return (
+        Test-RiseStringSetEqual `
+            -Actual $view.Actions `
+            -Expected $Expected.Actions
+    ) -and (
+        Test-RiseStringSetEqual `
+            -Actual $view.NotActions `
+            -Expected $Expected.NotActions
+    ) -and (
+        Test-RiseStringSetEqual `
+            -Actual $view.DataActions `
+            -Expected $Expected.DataActions
+    ) -and (
+        Test-RiseStringSetEqual `
+            -Actual $view.NotDataActions `
+            -Expected $Expected.NotDataActions
+    ) -and (
+        Test-RiseStringSetEqual `
+            -Actual (
+                Get-RiseObjectValue `
+                    -InputObject $Role `
+                    -Name 'assignableScopes'
+            ) `
+            -Expected $Expected.AssignableScopes
+    ) -and $description.StartsWith(
+        'RISE-OWNED',
+        [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Resolve-RiseFederatedSubject {
+    param(
+        [AllowNull()]
+        [object] $OidcConfiguration,
+
+        [AllowNull()]
+        [object] $Repository,
+
+        [AllowNull()]
+        [string] $Override
+    )
+
+    $repositoryName = [string] (
+        Get-RiseObjectValue `
+            -InputObject $Repository `
+            -Name 'full_name' `
+            -Default ''
+    )
+    $ownerName = [string] (
+        Get-RiseObjectValue `
+            -InputObject (
+                Get-RiseObjectValue `
+                    -InputObject $Repository `
+                    -Name 'owner'
+            ) `
+            -Name 'login' `
+            -Default ''
+    )
+    $parts = $GitHubRepository -split '/', 2
+    if ($repositoryName -and -not $repositoryName.Equals(
+            $GitHubRepository,
+            [StringComparison]::OrdinalIgnoreCase)) {
+        return [pscustomobject]@{
+            Subject = $null
+            Certain = $false
+            Source = 'repositorygegevens botsen met parameter'
+        }
+    }
+    if ($ownerName -and -not $ownerName.Equals(
+            $parts[0],
+            [StringComparison]::OrdinalIgnoreCase)) {
+        return [pscustomobject]@{
+            Subject = $null
+            Certain = $false
+            Source = 'eigenaarsgegevens botsen met repository'
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Override)) {
+        $numericPattern = (
+            '^repo:(?<owner>[^@]+)@(?<ownerId>\d+)/' +
+            '(?<repo>[^@]+)@(?<repoId>\d+):environment:(?<environment>.+)$'
+        )
+        $numericOverride = $Override -cmatch $numericPattern
+        $legacyOverride = $Override -ceq (
+            "repo:$GitHubRepository:environment:$script:EnvironmentName"
+        )
+        $validOverride = $legacyOverride -or (
+            $numericOverride -and
+            $Matches.owner -eq $parts[0] -and
+            $Matches.repo -eq $parts[1] -and
+            $Matches.environment -eq $script:EnvironmentName
+        )
+        $readOwnerId = Get-RiseObjectValue `
+            -InputObject (
+                Get-RiseObjectValue `
+                    -InputObject $Repository `
+                    -Name 'owner'
+            ) `
+            -Name 'id' `
+            -Default $null
+        $readRepositoryId = Get-RiseObjectValue `
+            -InputObject $Repository `
+            -Name 'id' `
+            -Default $null
+        if ($validOverride -and $numericOverride -and
+            $null -ne $readOwnerId -and
+            $null -ne $readRepositoryId -and
+            (
+                [string] $Matches.ownerId -ne [string] $readOwnerId -or
+                [string] $Matches.repoId -ne [string] $readRepositoryId
+            )) {
+            return [pscustomobject]@{
+                Subject = $null
+                Certain = $false
+                Source = '-FederatedSubject bevat andere numerieke repository-ID''s dan de repositorylezing'
+            }
+        }
+        if (-not $validOverride) {
+            return [pscustomobject]@{
+                Subject = $null
+                Certain = $false
+                Source = '-FederatedSubject verschilt van repository en environment'
+            }
+        }
+        return [pscustomobject]@{
+            Subject = $Override
+            Certain = $true
+            Source = 'expliciet -FederatedSubject'
+        }
+    }
+    $useDefaultProperty = if ($null -ne $OidcConfiguration) {
+        $OidcConfiguration.PSObject.Properties['use_default']
+    }
+    $immutableProperty = if ($null -ne $OidcConfiguration) {
+        $OidcConfiguration.PSObject.Properties['use_immutable_subject']
+    }
+    if ($null -eq $useDefaultProperty -or
+        $null -eq $immutableProperty -or
+        -not [bool] $useDefaultProperty.Value) {
+        return [pscustomobject]@{
+            Subject = $null
+            Certain = $false
+            Source = 'OIDC-configuratie ontbreekt of is aangepast'
+        }
+    }
+    $repositoryPart = $parts[1]
+    $ownerId = Get-RiseObjectValue `
+        -InputObject (
+            Get-RiseObjectValue `
+                -InputObject $Repository `
+                -Name 'owner'
+        ) `
+        -Name 'id' `
+        -Default $null
+    $repositoryId = Get-RiseObjectValue `
+        -InputObject $Repository `
+        -Name 'id' `
+        -Default $null
+    if ([string]::IsNullOrWhiteSpace($repositoryName) -or
+        [string]::IsNullOrWhiteSpace($ownerName) -or
+        $null -eq $ownerId -or
+        $null -eq $repositoryId) {
+        return [pscustomobject]@{
+            Subject = $null
+            Certain = $false
+            Source = 'repositorylezing mist de numerieke identiteit'
+        }
+    }
+    $immutable = [bool] $immutableProperty.Value
+    $derived = $null
+    if ($immutable) {
+        $derived = (
+            'repo:{0}@{1}/{2}@{3}:environment:{4}' -f @(
+                $parts[0],
+                $ownerId,
+                $repositoryPart,
+                $repositoryId,
+                $script:EnvironmentName
+            )
+        )
+    }
+    else {
+        $derived = (
+            'repo:{0}/{1}:environment:{2}' -f @(
+                $parts[0],
+                $repositoryPart,
+                $script:EnvironmentName
+            )
+        )
+    }
+    if ([string]::IsNullOrWhiteSpace($derived)) {
+        return [pscustomobject]@{
+            Subject = $null
+            Certain = $false
+            Source = 'immutable subject zonder repository-identiteit'
+        }
+    }
+    return [pscustomobject]@{
+        Subject = $derived
+        Certain = $true
+        Source = 'GitHub OIDC-documentatie'
+    }
+}
+
+function Test-RiseGitHubEnvironment {
+    param(
+        [AllowNull()]
+        [object] $Environment,
+
+        [Parameter(Mandatory)]
+        [long] $OwnerId
+    )
+
+    if ($null -eq $Environment) {
+        return $false
+    }
+    $branchPolicy = Get-RiseObjectValue `
+        -InputObject $Environment `
+        -Name 'deployment_branch_policy'
+    $reviewers = @(
+        ConvertTo-RiseArrayValue -Value (
+            Get-RiseObjectValue `
+                -InputObject $Environment `
+                -Name 'protection_rules'
+        ) |
+            Where-Object {
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'type' `
+                        -Default ''
+                ) -ieq 'required_reviewers'
+            } |
+            ForEach-Object {
+                ConvertTo-RiseArrayValue -Value (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'reviewers'
+                )
+            }
+    )
+    $reviewerIds = [System.Collections.Generic.List[string]]::new()
+    foreach ($reviewer in $reviewers) {
+        $id = Get-RiseObjectValue -InputObject $reviewer -Name 'id'
+        if ($null -eq $id) {
+            $id = Get-RiseObjectValue `
+                -InputObject (
+                    Get-RiseObjectValue `
+                        -InputObject $reviewer `
+                        -Name 'reviewer'
+                ) `
+                -Name 'id'
+        }
+        $type = [string] (
+            Get-RiseObjectValue `
+                -InputObject $reviewer `
+                -Name 'type' `
+                -Default '')
+        if ($type -ieq 'User' -and [long] $id -eq $OwnerId) {
+            $reviewerIds.Add([string] $id)
+        }
+        else {
+            $reviewerIds.Add(
+                ('other:{0}:{1}' -f $type, $id))
+        }
+    }
+    $bypassProperty = $Environment.PSObject.Properties[
+        'can_admins_bypass']
+    $bypassAllowed = $null -eq $bypassProperty -or
+        -not [bool] $bypassProperty.Value
+    return [bool] (
+        Get-RiseObjectValue `
+            -InputObject $branchPolicy `
+            -Name 'custom_branch_policies' `
+            -Default $false
+    ) -and -not [bool] (
+        Get-RiseObjectValue `
+            -InputObject $branchPolicy `
+            -Name 'protected_branches' `
+            -Default $true
+    ) -and $reviewers.Count -eq 1 -and
+        $reviewerIds.Count -eq 1 -and
+        $reviewerIds[0] -eq [string] $OwnerId -and
+        $bypassAllowed
+}
+
+function Test-RiseBranchPolicies {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Policies
+    )
+
+    if ($Policies.Count -ne 1) {
+        return $false
+    }
+    $policy = $Policies[0]
+    $name = [string] (
+        Get-RiseObjectValue `
+            -InputObject $policy `
+            -Name 'name' `
+            -Default '')
+    $type = [string] (
+        Get-RiseObjectValue `
+            -InputObject $policy `
+            -Name 'type' `
+            -Default '')
+    return $name -ceq 'main' -and $type -ieq 'branch'
+}
+
+function Get-RiseBootstrapContext {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Target
+    )
+
+    return [ordered]@{
+        operation = 'bootstrap'
+        target = [ordered]@{
+            subscriptionId = $Target.SubscriptionId
+            subscriptionDisplayName = $Target.DisplayName
+            directoryTenantId = $Target.DirectoryTenantId
+        }
+        switches = [ordered]@{
+            gitHubRepository = $GitHubRepository
+            ownerGitHubLogin = $OwnerGitHubLogin
+            identityExceptionsFileHash = if (
+                [string]::IsNullOrWhiteSpace($IdentityExceptionsFile)
+            ) {
+                ''
+            }
+            else {
+                Get-RiseSha256 -Text (
+                    Get-Content -LiteralPath $IdentityExceptionsFile -Raw
+                )
+            }
+            galleryResourceGroups = @(
+                $GalleryResourceGroup | Sort-Object -Unique
+            )
+            budgetRequested = -not [string]::IsNullOrWhiteSpace($BudgetEmail)
+            budgetEmailFingerprint = if (
+                [string]::IsNullOrWhiteSpace($BudgetEmail)
+            ) {
+                ''
+            }
+            else {
+                Get-RiseFingerprint -Value $BudgetEmail
+            }
+            providerTimeoutMinutes = $ProviderTimeoutMinutes
+        }
+    }
+}
+
+function Get-RiseIdentityExceptions {
+        if ([string]::IsNullOrWhiteSpace($IdentityExceptionsFile)) {
+            return @()
+        }
+        $items = @(
+            Get-Content -LiteralPath $IdentityExceptionsFile -Raw |
+                ConvertFrom-Json
+        )
+        $set = [System.Collections.Generic.HashSet[string]]::new(
+            [StringComparer]::OrdinalIgnoreCase)
+        foreach ($item in $items) {
+            $identityResourceId = [string] (
+                Get-RiseObjectValue `
+                    -InputObject $item `
+                    -Name 'identityResourceId' `
+                    -Default ''
+            )
+            $assignmentHash = [string] (
+                Get-RiseObjectValue `
+                    -InputObject $item `
+                    -Name 'assignmentHash' `
+                    -Default ''
+            )
+            if (-not $identityResourceId.StartsWith(
+                    "$script:SubscriptionScope/",
+                    [StringComparison]::OrdinalIgnoreCase) -or
+                $assignmentHash -notmatch '^[0-9a-fA-F]{64}$') {
+                throw 'Elke uitzondering moet een identityResourceId in dit subscription en een SHA-256 assignmentHash bevatten.'
+            }
+            if (-not $set.Add(
+                "$identityResourceId|$assignmentHash")) {
+                throw 'Het uitzonderingenbestand bevat een dubbele regel.'
+            }
+        }
+        return @($set | Sort-Object)
+}
+
+function Get-RiseBootstrapMissingPermission {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [string[]] $Actions,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Permissions
+    )
+
+    return @(
+        foreach ($action in @($Actions | Sort-Object -Unique)) {
+            if (-not (
+                Test-RiseActionAllowed `
+                    -RequiredAction $action `
+                    -Permissions $Permissions
+            )) {
+                $action
+            }
+        }
+    )
+}
+
+function Add-RiseBootstrapItem {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [System.Collections.Generic.List[object]] $PlanItems,
+
+        [Parameter(Mandatory)]
+        [string] $Type,
+
+        [Parameter(Mandatory)]
+        [string] $Identifier,
+
+        [Parameter(Mandatory)]
+        [string] $Action,
+
+        [Parameter(Mandatory)]
+        [string] $Reason,
+
+        [AllowNull()]
+        [object] $Payload = $null,
+
+        [string] $Fingerprint = '',
+
+        [string[]] $RequiredActions = @(),
+
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Permissions
+    )
+
+    $effectiveAction = $Action
+    $effectiveReason = $Reason
+    if ($Type -in @(
+            'GitHubEnvironment',
+            'GitHubBranchPolicy',
+            'GitHubSecret'
+        ) -and
+        $Action -in @('create', 'set') -and
+        -not $script:GitHubBinding.Success) {
+        $effectiveAction = 'block'
+        $effectiveReason = $script:GitHubBinding.Reason
+    }
+    $missing = @(
+        Get-RiseBootstrapMissingPermission `
+            -Actions $RequiredActions `
+            -Permissions $Permissions
+    )
+    if ($Action -in @('create', 'register', 'set') -and
+        $missing.Count -gt 0) {
+        $effectiveAction = 'block'
+        $effectiveReason =
+            "niet uitvoerbaar: deze rechten konden niet worden bevestigd: $($missing -join ', '). Deze stap wordt niet uitgevoerd. Controleer de rechten en maak een nieuw plan."
+    }
+    if ($null -ne $Payload) {
+        if ($Payload -is [System.Collections.IDictionary]) {
+            $Payload['RequiredActions'] = @($RequiredActions)
+        }
+        else {
+            $Payload | Add-Member `
+                -NotePropertyName RequiredActions `
+                -NotePropertyValue @($RequiredActions) `
+                -Force
+        }
+    }
+    $PlanItems.Add((
+        New-RisePlanItem `
+            -Type $Type `
+            -Identifier $Identifier `
+            -Action $effectiveAction `
+            -Reason $effectiveReason `
+            -Payload $Payload `
+            -Fingerprint $Fingerprint
+    ))
+}
+
+function Get-RiseDesiredPolicyDefinition {
+    return Get-Content -LiteralPath $script:PolicyDefinitionPath -Raw |
+        ConvertFrom-Json
+}
+
+function Test-RisePolicyDefinition {
+    param(
+        [AllowNull()]
+        [object] $Actual,
+
+        [Parameter(Mandatory)]
+        [object] $Expected
+    )
+
+    if ($null -eq $Actual) {
+        return $false
+    }
+    $actualProperties = Get-RiseObjectValue `
+        -InputObject $Actual `
+        -Name 'properties' `
+        -Default $Actual
+    $actualComparable = [ordered]@{
+        displayName = [string] (
+            Get-RiseObjectValue `
+                -InputObject $Actual `
+                -Name 'displayName' `
+                -Default (
+                    Get-RiseObjectValue `
+                        -InputObject $actualProperties `
+                        -Name 'displayName' `
+                        -Default ''
+                ))
+        description = [string] (
+            Get-RiseObjectValue `
+                -InputObject $Actual `
+                -Name 'description' `
+                -Default (
+                    Get-RiseObjectValue `
+                        -InputObject $actualProperties `
+                        -Name 'description' `
+                        -Default ''
+                ))
+        mode = [string] (
+            Get-RiseObjectValue `
+                -InputObject $Actual `
+                -Name 'mode' `
+                -Default (
+                    Get-RiseObjectValue `
+                        -InputObject $actualProperties `
+                        -Name 'mode' `
+                        -Default ''
+                ))
+        parameters = Get-RiseObjectValue `
+            -InputObject $Actual `
+            -Name 'parameters' `
+            -Default (
+                Get-RiseObjectValue `
+                    -InputObject $actualProperties `
+                    -Name 'parameters'
+            )
+        policyRule = Get-RiseObjectValue `
+            -InputObject $Actual `
+            -Name 'policyRule' `
+            -Default (
+                Get-RiseObjectValue `
+                    -InputObject $actualProperties `
+                    -Name 'policyRule'
+            )
+    }
+    $expectedComparable = [ordered]@{
+        displayName = $Expected.displayName
+        description = $Expected.description
+        mode = $Expected.mode
+        parameters = $Expected.parameters
+        policyRule = $Expected.policyRule
+    }
+    return (
+        ConvertTo-RiseCanonicalJson -Value $actualComparable
+    ) -ceq (
+        ConvertTo-RiseCanonicalJson -Value $expectedComparable
+    )
+}
+
+function Test-RiseRoleAssignment {
+    param(
+        [AllowNull()]
+        [object] $Assignment,
+
+        [Parameter(Mandatory)]
+        [string] $Role,
+
+        [Parameter(Mandatory)]
+        [string] $PrincipalId,
+
+        [Parameter(Mandatory)]
+        [string] $Scope,
+
+        [bool] $RequireDelegated = $false,
+
+        [AllowNull()]
+        [string] $ExpectedDelegated = $null
+    )
+
+    if ($null -eq $Assignment) {
+        return $false
+    }
+    $description = [string] (
+        Get-RiseObjectValue `
+            -InputObject $Assignment `
+            -Name 'description' `
+            -Default '')
+    $delegated = [string] (
+        Get-RiseObjectValue `
+            -InputObject $Assignment `
+            -Name 'delegatedManagedIdentityResourceId' `
+            -Default '')
+    $delegatedMatches = if ($RequireDelegated) {
+        $delegated.Equals(
+            [string] $ExpectedDelegated,
+            [StringComparison]::OrdinalIgnoreCase)
+    }
+    else {
+        [string]::IsNullOrWhiteSpace($delegated)
+    }
+    return (
+        Get-RiseObjectValue `
+            -InputObject $Assignment `
+            -Name 'roleDefinitionName' `
+            -Default ''
+    ) -ieq $Role -and (
+        Get-RiseObjectValue `
+            -InputObject $Assignment `
+            -Name 'principalId' `
+            -Default ''
+    ) -ieq $PrincipalId -and (
+        Get-RiseObjectValue `
+            -InputObject $Assignment `
+            -Name 'principalType' `
+            -Default ''
+    ) -ieq 'ServicePrincipal' -and (
+        Get-RiseObjectValue `
+            -InputObject $Assignment `
+            -Name 'scope' `
+            -Default ''
+    ) -ieq $Scope -and $description.StartsWith(
+        'RISE-OWNED',
+        [StringComparison]::OrdinalIgnoreCase) -and
+        $delegatedMatches
+}
+
+function Get-RiseLockState {
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $result = Get-RiseBootstrapAz -Arguments @(
+        'lock', 'list',
+        '--resource-group', $ResourceGroup,
+        '--output', 'json'
+    ) -AllowFailure
+    $scope = "$script:SubscriptionScope/resourceGroups/$ResourceGroup"
+    $list = Test-RiseJsonList `
+        -JsonKind $result.JsonKind `
+        -Data $result.Data `
+        -ScopePrefix $scope
+    if (-not $result.Success -or -not $list.Success) {
+        return [pscustomobject]@{
+            Success = $false
+            Items = @()
+        }
+    }
+    $nameMatches = @(
+        $list.Items | Where-Object {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'name' `
+                    -Default ''
+            ) -ieq $Name
+        }
+    )
+    $exactMatches = @(
+        $nameMatches | Where-Object {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'id' `
+                    -Default ''
+            ) -like (
+                "$scope/providers/Microsoft.Authorization/locks/*"
+            )
+        }
+    )
+    if ($nameMatches.Count -ne $exactMatches.Count) {
+        return [pscustomobject]@{
+            Success = $false
+            Items = @()
+        }
+    }
+    return [pscustomobject]@{
+        Success = $true
+        Items = @($exactMatches)
+    }
+}
+
+function Test-RiseLock {
+    param(
+        [AllowNull()]
+        [object] $Lock,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('ReadOnly', 'CanNotDelete')]
+        [string] $Level
+    )
+
+    if ($null -eq $Lock) {
+        return $false
+    }
+    $actual = [string] (
+        Get-RiseObjectValue `
+            -InputObject $Lock `
+            -Name 'level' `
+            -Default (
+                Get-RiseObjectValue -InputObject $Lock -Name 'lockType'
+            )
+    )
+    $notes = [string] (
+        Get-RiseObjectValue -InputObject $Lock -Name 'notes' -Default ''
+    )
+    return $actual -ieq $Level -and
+        $notes.StartsWith(
+            'RISE-OWNED',
+            [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-RiseGalleryScopes {
+        $scopes = [System.Collections.Generic.HashSet[string]]::new(
+            [StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in @($GalleryResourceGroup | Sort-Object -Unique)) {
+            $value = [string] $entry
+            if ([string]::IsNullOrWhiteSpace($value)) {
+                continue
+            }
+            $scope = if ($value.StartsWith(
+                    '/subscriptions/',
+                    [StringComparison]::OrdinalIgnoreCase)) {
+                $value.TrimEnd('/')
+            }
+            elseif ($value -notmatch '/') {
+                "$script:SubscriptionScope/resourceGroups/$value"
+            }
+            else {
+                ''
+            }
+            if (-not $scope.StartsWith(
+                    "$script:SubscriptionScope/resourceGroups/",
+                    [StringComparison]::OrdinalIgnoreCase) -or
+                $scope -match '/providers/') {
+                throw '-GalleryResourceGroup accepteert alleen goedgekeurde namen of resource-group-ID''s in dit subscription.'
+            }
+            [void] $scopes.Add($scope)
+        }
+        return @($scopes | Sort-Object)
+}
+
+function Get-RiseLighthouseState {
+        $target = $script:BootstrapTarget
+        $token = Get-RiseArmAccessToken `
+            -SubscriptionId $SubscriptionId `
+            -AllowFailure
+        $tokenTenant = [string] (
+            Get-RiseObjectValue `
+                -InputObject $token `
+                -Name 'Tenant' `
+                -Default ''
+        )
+        $tokenTenantGuid = [guid]::Empty
+        $targetTenantGuid = [guid]::Empty
+        if (-not $token.Success -or
+            $null -eq $target -or
+            -not [guid]::TryParse($tokenTenant, [ref] $tokenTenantGuid) -or
+            -not [guid]::TryParse(
+                [string] $target.DirectoryTenantId,
+                [ref] $targetTenantGuid) -or
+            -not [bool] $target.ManagedByTenantsKnown) {
+            return [pscustomobject]@{
+                State = 'Unknown'
+                CrossTenant = $false
+                Route = 'Unknown'
+                Reason = 'De tenant van het ARM-aanmeldtoken, de tenant van het subscription of de lijst managedByTenants kon niet volledig worden gecontroleerd. Het script maakt de bijbehorende roltoewijzingen niet. Controleer de inlog en de tenantgegevens.'
+            }
+        }
+        $route = if ($tokenTenantGuid.Equals($targetTenantGuid)) {
+            'SameTenant'
+        }
+        elseif (@(
+            $target.ManagedByTenants | Where-Object {
+                $managedTenantGuid = [guid]::Empty
+                [guid]::TryParse(
+                    [string] $_,
+                    [ref] $managedTenantGuid) -and
+                    $managedTenantGuid.Equals($tokenTenantGuid)
+            }
+        ).Count -eq 1) {
+            'Delegated'
+        }
+        else {
+            'Unknown'
+        }
+        if ($route -eq 'Unknown') {
+            return [pscustomobject]@{
+                State = 'Unknown'
+                CrossTenant = $false
+                Route = $route
+                Reason = 'De tenant van het ARM-aanmeldtoken komt niet aantoonbaar overeen met de tenant van het subscription of een tenant in managedByTenants. Het script maakt de bijbehorende roltoewijzingen niet. Controleer de inlog en de tenantgegevens.'
+            }
+        }
+        return [pscustomobject]@{
+            State = 'Present'
+            CrossTenant = $route -eq 'Delegated'
+            Route = $route
+            Reason = if ($route -eq 'Delegated') {
+                'ARM-token-tenant staat aantoonbaar in managedByTenants; gedelegeerde route'
+            }
+            else {
+                'De tenant van het ARM-aanmeldtoken is gelijk aan die van het subscription. Het script gebruikt voor de roltoewijzingen de Azure-aanroep zonder Lighthouse-koppeling.'
+            }
+        }
+}
+
+function Get-RiseBootstrapPlan {
+    $planItems = [System.Collections.Generic.List[object]]::new()
+    $permissionResult = Get-RiseEffectivePermissions `
+        -SubscriptionId $SubscriptionId `
+        -AllowFailure
+    $permissions = if ($permissionResult.Success) {
+        @($permissionResult.Items)
+    }
+    else {
+        @()
+    }
+    if (-not $permissionResult.Success) {
+        $planItems.Add((
+            New-RisePlanItem `
+                -Type 'PermissionCheck' `
+                -Identifier 'Microsoft.Authorization/permissions' `
+                -Action 'block' `
+                -Reason 'niet uitvoerbaar: de effectieve rechten zijn niet te controleren. Deze stap wordt niet uitgevoerd.'
+        ))
+    }
+
+    $unavailableGitHub = [pscustomobject]@{
+        Success = $false
+        NotFound = $false
+        Data = $null
+        JsonKind = ''
+    }
+    $ownerResult = if ($script:GitHubBinding.Success) {
+        Get-RiseBootstrapGh -Path "users/$OwnerGitHubLogin"
+    }
+    else {
+        $unavailableGitHub
+    }
+    $ownerId = [long] (
+        Get-RiseObjectValue `
+            -InputObject $ownerResult.Data `
+            -Name 'id' `
+            -Default 0)
+    if (-not $ownerResult.Success -or $ownerId -le 0) {
+        $planItems.Add((
+            New-RisePlanItem `
+                -Type 'GitHubOwner' `
+                -Identifier $OwnerGitHubLogin `
+                -Action 'block' `
+                -Reason 'De GitHub-gebruiker voor de eigenaar kon niet worden opgehaald. De installatie kan niet doorgaan. Controleer -OwnerGitHubLogin en de verbinding met GitHub.'
+        ))
+    }
+    $repositoryResult = if ($script:GitHubBinding.Success) {
+        Get-RiseBootstrapGh -Path "repos/$GitHubRepository"
+    }
+    else {
+        $unavailableGitHub
+    }
+    $oidcResult = if ($script:GitHubBinding.Success) {
+        Get-RiseBootstrapGh `
+            -Path "repos/$GitHubRepository/actions/oidc/customization/sub"
+    }
+    else {
+        $unavailableGitHub
+    }
+    $subject = Resolve-RiseFederatedSubject `
+        -OidcConfiguration $oidcResult.Data `
+        -Repository $repositoryResult.Data `
+        -Override $FederatedSubject
+    if (-not $subject.Certain) {
+        $planItems.Add((
+            New-RisePlanItem `
+                -Type 'FederatedSubject' `
+                -Identifier $script:FederatedCredentialName `
+                -Action 'block' `
+                -Reason 'Het subject, de identiteit van de GitHub-job in het aanmeldtoken, is niet met zekerheid te bepalen. De installatie kan niet doorgaan. Controleer de juiste waarde en geef die mee met -FederatedSubject.'
+        ))
+    }
+
+    $environmentPath = 'repos/{0}/environments/{1}' -f @(
+        $GitHubRepository,
+        [Uri]::EscapeDataString($script:EnvironmentName)
+    )
+    $environmentResult = if ($script:GitHubBinding.Success) {
+        Get-RiseBootstrapGh -Path $environmentPath
+    }
+    else {
+        $unavailableGitHub
+    }
+    $environmentAction = if (
+        $environmentResult.Success -and
+        (Test-RiseGitHubEnvironment `
+            -Environment $environmentResult.Data `
+            -OwnerId $ownerId)
+    ) {
+        'existing'
+    }
+    elseif ($environmentResult.Success) {
+        'block'
+    }
+    elseif ($environmentResult.NotFound) {
+        'create'
+    }
+    else {
+        'block'
+    }
+    Add-RiseBootstrapItem `
+        -PlanItems $planItems `
+        -Type 'GitHubEnvironment' `
+        -Identifier $script:EnvironmentName `
+        -Action $environmentAction `
+        -Reason $(if ($environmentAction -eq 'block' -and
+                -not $environmentResult.Success -and
+                -not $environmentResult.NotFound) {
+            'niet te controleren: de GitHub-environment kon niet betrouwbaar worden gelezen; de installatie wijzigt haar niet'
+        }
+        else {
+            'alleen branch main; eigenaar keurt goed. Omzeilen door beheerders hoort uit te staan, maar dat kan het script niet altijd controleren.'
+        }) `
+        -Payload @{
+            Path = $environmentPath
+            OwnerId = $ownerId
+        } `
+        -Fingerprint $(if ($environmentResult.Success) {
+            Get-RiseObjectFingerprint -Value $environmentResult.Data
+        }
+        else {
+            ''
+        }) `
+        -Permissions $permissions
+
+    $branchResult = if ($script:GitHubBinding.Success) {
+        Get-RiseBootstrapPaginatedGh `
+            -Path "$environmentPath/deployment-branch-policies"
+    }
+    else {
+        $unavailableGitHub
+    }
+    $branchPolicies = if ($branchResult.Success) {
+        @(ConvertTo-RiseArrayValue -Value $branchResult.Data)
+    }
+    else {
+        @()
+    }
+    if ($environmentResult.Success -and
+        (-not $branchResult.Success -or
+            -not (Test-RiseBranchPolicies -Policies $branchPolicies))) {
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'GitHubEnvironment' `
+            -Identifier $script:EnvironmentName `
+            -Action 'block' `
+            -Reason 'De bestaande environment heeft niet precies één branchregel voor main. De installatie kan niet doorgaan. Controleer de branchregels van de environment.' `
+            -Payload @{
+                Path = $environmentPath
+                OwnerId = $ownerId
+            } `
+            -Permissions $permissions
+    }
+    $mainPolicies = @($branchPolicies | Where-Object {
+        [string] (
+            Get-RiseObjectValue -InputObject $_ -Name 'name' -Default ''
+        ) -eq 'main'
+    })
+    if ($environmentResult.NotFound -and
+        $mainPolicies.Count -eq 0) {
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'GitHubBranchPolicy' `
+            -Identifier 'main' `
+            -Action 'create' `
+            -Reason 'de environment laat alleen main toe' `
+            -Payload @{
+                Path = "$environmentPath/deployment-branch-policies"
+            } `
+            -Permissions $permissions
+    }
+    foreach ($branch in @($branchPolicies | Where-Object {
+        [string] (
+            Get-RiseObjectValue -InputObject $_ -Name 'name' -Default ''
+        ) -ne 'main'
+    })) {
+        $branchId = [string] (
+            Get-RiseObjectValue -InputObject $branch -Name 'id' -Default '')
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'GitHubBranchPolicy' `
+            -Identifier [string] (
+                Get-RiseObjectValue `
+                    -InputObject $branch `
+                    -Name 'name' `
+                    -Default ''
+            ) `
+            -Action 'block' `
+            -Reason 'extra branch policy; installatie wijzigt of verwijdert haar nooit' `
+            -Payload @{
+                Path = (
+                    "$environmentPath/deployment-branch-policies/$branchId"
+                )
+            } `
+            -Permissions $permissions
+    }
+
+    $groupResult = Get-RiseBootstrapAz -Arguments @(
+        'group', 'list',
+        '--output', 'json'
+    ) -AllowFailure
+    $groupList = Test-RiseJsonList `
+        -JsonKind $groupResult.JsonKind `
+        -Data $groupResult.Data `
+        -ScopePrefix $script:SubscriptionScope
+    $groups = @($groupList.Items)
+    $groupInventoryComplete =
+        $groupResult.Success -and $groupList.Success
+    $groupObjects = @{}
+    foreach ($groupDefinition in @(
+        [pscustomobject]@{
+            Name = $script:IdentityResourceGroup
+            Reason = 'pipeline-identiteit in westeurope'
+        },
+        [pscustomobject]@{
+            Name = $script:ImageBuilderResourceGroup
+            Reason = 'Image Builder-identiteit in westeurope'
+        }
+    )) {
+        $matchingGroups = @($groups | Where-Object {
+            [string] (
+                Get-RiseObjectValue -InputObject $_ -Name 'name' -Default ''
+            ) -ieq $groupDefinition.Name
+        })
+        $group = $matchingGroups | Select-Object -First 1
+        $groupObjects[$groupDefinition.Name] = $group
+        $action = if (-not $groupInventoryComplete -or
+            $matchingGroups.Count -gt 1) {
+            'block'
+        }
+        elseif ($null -eq $group) {
+            'create'
+        }
+        elseif (
+            ([string] (
+                Get-RiseObjectValue `
+                    -InputObject $group `
+                    -Name 'location' `
+                    -Default ''
+            )) -ine 'westeurope' -or
+            -not [string]::IsNullOrWhiteSpace([string] (
+                Get-RiseObjectValue `
+                    -InputObject $group `
+                    -Name 'managedBy' `
+                    -Default ''
+            ))
+        ) {
+            'block'
+        }
+        elseif (-not (
+            Test-RiseOwnershipTags -Tags (
+                Get-RiseObjectValue -InputObject $group -Name 'tags'
+            )
+        )) {
+            'block'
+        }
+        else {
+            'existing'
+        }
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'ResourceGroup' `
+            -Identifier $groupDefinition.Name `
+            -Action $action `
+            -Reason $(if ($action -eq 'block') {
+                'Het script kan het bestaande object niet als passend RISE-object bevestigen. Het past dit object niet aan.'
+            }
+            else {
+                "$($groupDefinition.Reason); tags rise-owner=rise en workload=rise"
+            }) `
+            -Payload @{
+                Name = $groupDefinition.Name
+                Location = 'westeurope'
+                Tags = $script:OwnershipTags
+            } `
+            -Fingerprint $(if ($null -ne $group) {
+                Get-RiseObjectFingerprint -Value $group
+            }
+            else {
+                ''
+            }) `
+            -RequiredActions @($script:ProofGroupWrite) `
+            -Permissions $permissions
+    }
+
+    $identityObjects = @{}
+    foreach ($identityDefinition in @(
+        [pscustomobject]@{
+            Name = $script:ProofIdentityName
+            ResourceGroup = $script:IdentityResourceGroup
+            Reason = 'OIDC-identiteit van de pipeline'
+        },
+        [pscustomobject]@{
+            Name = $script:ImageBuilderIdentityName
+            ResourceGroup = $script:ImageBuilderResourceGroup
+            Reason = 'identiteit van Azure Image Builder'
+        }
+    )) {
+        $identity = $null
+        $identityReadUnknown = $false
+        if ($null -ne $groupObjects[$identityDefinition.ResourceGroup]) {
+            $identityResult = Get-RiseBootstrapAz -Arguments @(
+                'identity', 'show',
+                '--resource-group', $identityDefinition.ResourceGroup,
+                '--name', $identityDefinition.Name,
+                '--output', 'json'
+            ) -AllowFailure
+            if ($identityResult.Success) {
+                $identity = $identityResult.Data
+            }
+            elseif (-not $identityResult.NotFound) {
+                $identityReadUnknown = $true
+            }
+        }
+        $identityObjects[$identityDefinition.Name] = $identity
+        $action = if ($identityReadUnknown) {
+            'block'
+        }
+        elseif ($null -eq $identity) {
+            'create'
+        }
+        elseif (-not (
+            Test-RiseOwnershipTags -Tags (
+                Get-RiseObjectValue -InputObject $identity -Name 'tags'
+            )
+        )) {
+            'block'
+        }
+        else {
+            'existing'
+        }
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'ManagedIdentity' `
+            -Identifier $identityDefinition.Name `
+            -Action $action `
+            -Reason "$($identityDefinition.Reason); tags rise-owner=rise en workload=rise" `
+            -Payload @{
+                Name = $identityDefinition.Name
+                ResourceGroup = $identityDefinition.ResourceGroup
+                Tags = $script:OwnershipTags
+            } `
+            -Fingerprint $(if ($null -ne $identity) {
+                Get-RiseObjectFingerprint -Value $identity
+            }
+            else {
+                ''
+            }) `
+            -RequiredActions @(
+                'Microsoft.ManagedIdentity/userAssignedIdentities/write'
+            ) `
+            -Permissions $permissions
+    }
+
+    $federatedCredential = $null
+    $federatedReadUnknown = $false
+    if ($null -ne $identityObjects[$script:ProofIdentityName]) {
+        $credentialResult = Get-RiseBootstrapAz -Arguments @(
+            'identity', 'federated-credential', 'show',
+            '--identity-name', $script:ProofIdentityName,
+            '--resource-group', $script:IdentityResourceGroup,
+            '--name', $script:FederatedCredentialName,
+            '--output', 'json'
+        ) -AllowFailure
+        if ($credentialResult.Success) {
+            $federatedCredential = $credentialResult.Data
+        }
+        elseif (-not $credentialResult.NotFound) {
+            $federatedReadUnknown = $true
+        }
+    }
+    $credentialMatches = $false
+    if ($null -ne $federatedCredential -and $subject.Certain) {
+        $credentialMatches = (
+            Get-RiseObjectValue `
+                -InputObject $federatedCredential `
+                -Name 'issuer' `
+                -Default ''
+        ) -ieq 'https://token.actions.githubusercontent.com' -and
+        (
+            Get-RiseObjectValue `
+                -InputObject $federatedCredential `
+                -Name 'subject' `
+                -Default ''
+        ) -ceq $subject.Subject -and
+        (
+            Test-RiseStringSetEqual `
+                -Actual (
+                    Get-RiseObjectValue `
+                        -InputObject $federatedCredential `
+                        -Name 'audiences'
+                ) `
+                -Expected @('api://AzureADTokenExchange')
+        )
+    }
+    $credentialAction = if ($federatedReadUnknown) {
+        'block'
+    }
+    elseif ($null -eq $federatedCredential) {
+        'create'
+    }
+    elseif ($credentialMatches) {
+        'existing'
+    }
+    else {
+        'block'
+    }
+    $subjectFingerprint = if ($subject.Certain) {
+        Get-RiseFingerprint -Value $subject.Subject
+    }
+    else {
+        'onzeker'
+    }
+    Add-RiseBootstrapItem `
+        -PlanItems $planItems `
+        -Type 'FederatedCredential' `
+        -Identifier "$script:FederatedCredentialName#$subjectFingerprint" `
+        -Action $credentialAction `
+        -Reason 'GitHub OIDC-subject; de volledige waarde bevat repository-ID''s en blijft buiten het plan' `
+        -Payload @{
+            Issuer = 'https://token.actions.githubusercontent.com'
+            Subject = $subject.Subject
+            Audiences = @('api://AzureADTokenExchange')
+        } `
+        -Fingerprint $(if ($null -ne $federatedCredential) {
+            Get-RiseObjectFingerprint -Value $federatedCredential
+        }
+        else {
+            ''
+        }) `
+        -RequiredActions @(
+            'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write'
+        ) `
+        -Permissions $permissions
+
+    $contributorResult = Get-RiseBootstrapAz -Arguments @(
+        'role', 'definition', 'list',
+        '--name', 'Contributor',
+        '--output', 'json'
+    )
+    $contributor = @(
+        ConvertTo-RiseArrayValue -Value $contributorResult.Data
+    ) | Select-Object -First 1
+    $customRoleResult = Get-RiseBootstrapAz -Arguments @(
+        'role', 'definition', 'list',
+        '--custom-role-only', 'true',
+        '--output', 'json'
+    ) -AllowFailure
+    $customRoleList = Test-RiseJsonList `
+        -JsonKind $customRoleResult.JsonKind `
+        -Data $customRoleResult.Data `
+        -ScopePrefix $script:SubscriptionScope
+    $customRoles = @($customRoleList.Items)
+    $customRolesComplete =
+        $customRoleResult.Success -and $customRoleList.Success
+    $proofRoleDefinition = $null
+    if ($null -eq $contributor) {
+        $planItems.Add((
+            New-RisePlanItem `
+                -Type 'RoleDefinition' `
+                -Identifier $script:ProofRoleName `
+                -Action 'block' `
+                -Reason 'de ingebouwde rol Contributor is niet leesbaar'
+        ))
+    }
+    else {
+        $contributorPermissions = Get-RiseRolePermissionView `
+            -Permissions (
+                Get-RiseObjectValue `
+                    -InputObject $contributor `
+                    -Name 'permissions'
+            )
+        $proofRoleDefinition = New-RiseCustomRoleDefinition `
+            -Name $script:ProofRoleName `
+            -Description 'RISE-OWNED: pipeline Contributor without managed identity write or assignment rights' `
+            -Actions $contributorPermissions.Actions `
+            -NotActions @(
+                $contributorPermissions.NotActions +
+                $script:ProofExtraNotActions
+            ) `
+            -DataActions $contributorPermissions.DataActions `
+            -NotDataActions $contributorPermissions.NotDataActions
+        $proofRoles = @($customRoles | Where-Object {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'roleName' `
+                    -Default ''
+            ) -eq $script:ProofRoleName
+        })
+        $proofRole = $proofRoles | Select-Object -First 1
+        $proofRoleAction = if (-not $customRolesComplete -or
+            $proofRoles.Count -gt 1) {
+            'block'
+        }
+        elseif ($null -eq $proofRole) {
+            'create'
+        }
+        elseif (
+            Test-RiseRoleDefinition `
+                -Role $proofRole `
+                -Expected $proofRoleDefinition
+        ) {
+            'existing'
+        }
+        else {
+            'block'
+        }
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'RoleDefinition' `
+            -Identifier $script:ProofRoleName `
+            -Action $proofRoleAction `
+            -Reason $(if ($proofRoleAction -eq 'block') {
+                'Het script kan de bestaande rol niet als passende RISE-rol bevestigen. Het past deze rol niet aan.'
+            }
+            else {
+                'Contributor-NotActions plus precies zes managed-identity uitsluitingen'
+            }) `
+            -Payload @{ Definition = $proofRoleDefinition } `
+            -Fingerprint $(if ($null -ne $proofRole) {
+                Get-RiseObjectFingerprint -Value $proofRole
+            }
+            else {
+                Get-RiseObjectFingerprint -Value $proofRoleDefinition
+            }) `
+            -RequiredActions @(
+                'Microsoft.Authorization/roleDefinitions/write'
+            ) `
+            -Permissions $permissions
+    }
+
+    $imageRoleDefinition = New-RiseCustomRoleDefinition `
+        -Name $script:ImageBuilderRoleName `
+        -Description 'RISE-OWNED: minimum Azure Image Builder gallery permissions from Microsoft Learn' `
+        -Actions $script:ImageBuilderActions
+    $imageRoles = @($customRoles | Where-Object {
+        [string] (
+            Get-RiseObjectValue `
+                -InputObject $_ `
+                -Name 'roleName' `
+                -Default ''
+        ) -eq $script:ImageBuilderRoleName
+    })
+    $imageRole = $imageRoles | Select-Object -First 1
+    $imageRoleAction = if (-not $customRolesComplete -or
+        $imageRoles.Count -gt 1) {
+        'block'
+    }
+    elseif ($null -eq $imageRole) {
+        'create'
+    }
+    elseif (
+        Test-RiseRoleDefinition `
+            -Role $imageRole `
+            -Expected $imageRoleDefinition
+    ) {
+        'existing'
+    }
+    else {
+        'block'
+    }
+    Add-RiseBootstrapItem `
+        -PlanItems $planItems `
+        -Type 'RoleDefinition' `
+        -Identifier $script:ImageBuilderRoleName `
+        -Action $imageRoleAction `
+        -Reason $(if ($imageRoleAction -eq 'block') {
+            'Het script kan de bestaande rol niet als passende RISE-rol bevestigen. Het past deze rol niet aan.'
+        }
+        else {
+            'zeven minimale gallery-acties; geen Contributor'
+        }) `
+        -Payload @{ Definition = $imageRoleDefinition } `
+        -Fingerprint $(if ($null -ne $imageRole) {
+            Get-RiseObjectFingerprint -Value $imageRole
+        }
+        else {
+            Get-RiseObjectFingerprint -Value $imageRoleDefinition
+        }) `
+        -RequiredActions @(
+            'Microsoft.Authorization/roleDefinitions/write'
+        ) `
+        -Permissions $permissions
+
+    $assignmentResult = Get-RiseBootstrapAz -Arguments @(
+        'role', 'assignment', 'list',
+        '--all',
+        '--include-inherited',
+        '--output', 'json'
+    ) -AllowFailure
+    $assignmentList = Test-RiseJsonList `
+        -JsonKind $assignmentResult.JsonKind `
+        -Data $assignmentResult.Data `
+        -RequiredProperties @(
+            'scope',
+            'principalId',
+            'roleDefinitionId'
+        ) `
+        -NoScopeValidation
+    $assignments = @($assignmentList.Items)
+    $assignmentInventoryComplete =
+        $assignmentResult.Success -and $assignmentList.Success
+    if (-not $assignmentInventoryComplete) {
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'RoleAssignmentInventory' `
+            -Identifier 'Microsoft.Authorization/roleAssignments' `
+            -Action 'block' `
+            -Reason 'niet te controleren: de volledige roltoewijzingslijst kon niet worden vastgesteld' `
+            -Permissions $permissions
+    }
+    $lighthouse = Get-RiseLighthouseState
+    if ($lighthouse.State -eq 'Unknown') {
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'LighthouseRegistration' `
+            -Identifier 'ManagedServices/registrationAssignments' `
+            -Action 'block' `
+            -Reason 'roltoewijzingen geblokkeerd: Lighthouse-stand is niet leesbaar' `
+            -Permissions $permissions
+    }
+    else {
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'LighthouseRegistration' `
+            -Identifier 'ManagedServices/registrationAssignments' `
+            -Action 'show' `
+            -Reason $lighthouse.Reason `
+            -Permissions $permissions
+    }
+    $proofIdentity = $identityObjects[$script:ProofIdentityName]
+    $aibIdentity = $identityObjects[$script:ImageBuilderIdentityName]
+    $proofPrincipalId = [string] (
+        Get-RiseObjectValue `
+            -InputObject $proofIdentity `
+            -Name 'principalId' `
+            -Default '')
+    $aibPrincipalId = [string] (
+        Get-RiseObjectValue `
+            -InputObject $aibIdentity `
+            -Name 'principalId' `
+            -Default '')
+    $aibIdentityResourceId = [string] (
+        Get-RiseObjectValue `
+            -InputObject $aibIdentity `
+            -Name 'id' `
+            -Default '')
+    $galleryScopes = [System.Collections.Generic.List[string]]::new()
+    foreach ($scope in @(Get-RiseGalleryScopes)) {
+        $matchingGroups = @($groups | Where-Object {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'id' `
+                    -Default ''
+            ) -ieq $scope
+        })
+        if ($matchingGroups.Count -ne 1) {
+            Add-RiseBootstrapItem `
+                -PlanItems $planItems `
+                -Type 'GalleryAssignment' `
+                -Identifier ($scope.TrimEnd('/').Split('/') |
+                    Select-Object -Last 1) `
+                -Action 'block' `
+                -Reason 'gallery-scope bestaat niet aantoonbaar in dit subscription' `
+                -Permissions $permissions
+            continue
+        }
+        $galleryScopes.Add($scope)
+    }
+    $assignmentDefinitions = @(
+        [pscustomobject]@{
+            Identifier = "$script:ProofRoleName@$script:ProofIdentityName"
+            Role = $script:ProofRoleName
+            PrincipalId = $proofPrincipalId
+            Scope = $script:SubscriptionScope
+            Reason =
+                'proof-identiteit op subscriptionniveau'
+        },
+        [pscustomobject]@{
+            Identifier =
+                "Managed Identity Operator@$script:ImageBuilderIdentityName"
+            Role = 'Managed Identity Operator'
+            PrincipalId = $proofPrincipalId
+            Scope = $aibIdentityResourceId
+            Reason =
+                'proof mag alleen id-rise-aib koppelen'
+        }
+    )
+    foreach ($galleryScope in @($galleryScopes)) {
+        $assignmentDefinitions += [pscustomobject]@{
+            Identifier = (
+                "$script:ImageBuilderRoleName@$script:ImageBuilderIdentityName#" +
+                (Get-RiseFingerprint -Value $galleryScope)
+            )
+            Role = $script:ImageBuilderRoleName
+            PrincipalId = $aibPrincipalId
+            Scope = $galleryScope
+            Reason =
+                'Image Builder op een exact opgegeven gallery-scope'
+        }
+    }
+    if ($galleryScopes.Count -eq 0) {
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'GalleryAssignment' `
+            -Identifier $script:ImageBuilderIdentityName `
+            -Action 'show' `
+            -Reason 'niet gedaan: er is geen gallery-scope opgegeven. Het script slaat de Image Builder-roltoewijzing daarom bewust over. Geef -GalleryResourceGroup mee als deze roltoewijzing nodig is.' `
+            -Permissions $permissions
+    }
+    $plannedAssignments = @{}
+    foreach ($definition in $assignmentDefinitions) {
+        $matchingAssignments = @($assignments | Where-Object {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'roleDefinitionName' `
+                    -Default ''
+            ) -ieq $definition.Role -and
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'principalId' `
+                    -Default ''
+            ) -ieq $definition.PrincipalId -and
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'scope' `
+                    -Default ''
+            ) -ieq $definition.Scope
+        })
+        $assignment = $matchingAssignments |
+            Select-Object -First 1
+        $action = if ($matchingAssignments.Count -gt 1) {
+            'block'
+        }
+        elseif ($null -eq $assignment) {
+            if (-not $assignmentInventoryComplete -or
+                $lighthouse.State -eq 'Unknown') {
+                'block'
+            }
+            else {
+                'create'
+            }
+        }
+        elseif (
+            Test-RiseRoleAssignment `
+                -Assignment $assignment `
+                -Role $definition.Role `
+                -PrincipalId $definition.PrincipalId `
+                -Scope $definition.Scope `
+                -RequireDelegated $lighthouse.CrossTenant `
+                -ExpectedDelegated $(if (
+                    $definition.PrincipalId -eq $aibPrincipalId
+                ) {
+                    $aibIdentityResourceId
+                }
+                else {
+                    [string] (
+                        Get-RiseObjectValue `
+                            -InputObject $proofIdentity `
+                            -Name 'id' `
+                            -Default ''
+                    )
+                })
+        ) {
+            'existing'
+        }
+        else {
+            'block'
+        }
+        $plannedAssignments[$definition.Identifier] = $assignment
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'RoleAssignment' `
+            -Identifier $definition.Identifier `
+            -Action $action `
+            -Reason "$($definition.Reason); beschrijving RISE-OWNED" `
+            -Payload @{
+                Role = $definition.Role
+                PrincipalType = 'ServicePrincipal'
+                Scope = $definition.Scope
+                PrincipalName = if (
+                    $definition.Identifier -like
+                        "$script:ImageBuilderRoleName@*"
+                ) {
+                    $script:ImageBuilderIdentityName
+                }
+                else {
+                    $script:ProofIdentityName
+                }
+                ExistingId = if ($null -ne $assignment) {
+                    [string] (
+                        Get-RiseObjectValue `
+                            -InputObject $assignment `
+                            -Name 'id' `
+                            -Default ''
+                    )
+                }
+                else {
+                    ''
+                }
+                CrossTenant = $lighthouse.CrossTenant
+                DelegatedIdentityResourceId = if (
+                    $definition.PrincipalId -eq $aibPrincipalId
+                ) {
+                    $aibIdentityResourceId
+                }
+                else {
+                    [string] (
+                        Get-RiseObjectValue `
+                            -InputObject $proofIdentity `
+                            -Name 'id' `
+                            -Default ''
+                    )
+                }
+            } `
+            -Fingerprint $(if ($null -ne $assignment) {
+                Get-RiseObjectFingerprint -Value $assignment
+            }
+            else {
+                ''
+            }) `
+            -RequiredActions @(
+                'Microsoft.Authorization/roleAssignments/write'
+            ) `
+            -Permissions $permissions
+    }
+
+    foreach ($lockDefinition in @(
+        [pscustomobject]@{
+            ResourceGroup = $script:IdentityResourceGroup
+            Name = 'lock-rise-identity'
+            Level = 'ReadOnly'
+        },
+        [pscustomobject]@{
+            ResourceGroup = $script:ImageBuilderResourceGroup
+            Name = 'lock-rise-aib'
+            Level = 'CanNotDelete'
+        }
+    )) {
+        $locks = @()
+        $lockReadSucceeded = $true
+        if ($null -ne $groupObjects[$lockDefinition.ResourceGroup]) {
+            $lockState = Get-RiseLockState `
+                -ResourceGroup $lockDefinition.ResourceGroup `
+                -Name $lockDefinition.Name
+            $lockReadSucceeded = [bool] $lockState.Success
+            $locks = @($lockState.Items)
+        }
+        $lock = $locks | Select-Object -First 1
+        $action = if (-not $lockReadSucceeded -or $locks.Count -gt 1) {
+            'block'
+        }
+        elseif ($null -eq $lock) {
+            'create'
+        }
+        elseif (Test-RiseLock `
+            -Lock $lock `
+            -Level $lockDefinition.Level) {
+            'existing'
+        }
+        else {
+            'block'
+        }
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'Lock' `
+            -Identifier "$($lockDefinition.ResourceGroup)/$($lockDefinition.Name)" `
+            -Action $action `
+            -Reason "$($lockDefinition.Level)-lock om de identiteit van de groep te beschermen" `
+            -Payload @{
+                ResourceGroup = $lockDefinition.ResourceGroup
+                Name = $lockDefinition.Name
+                Level = $lockDefinition.Level
+                Existing = $lock
+            } `
+            -Fingerprint $(if ($null -ne $lock) {
+                Get-RiseObjectFingerprint -Value $lock
+            }
+            else {
+                ''
+            }) `
+            -RequiredActions @(
+                'Microsoft.Authorization/locks/write'
+            ) `
+            -Permissions $permissions
+    }
+
+    $desiredPolicy = Get-RiseDesiredPolicyDefinition
+    $policyDefinitionResult = Get-RiseBootstrapAz -Arguments @(
+        'policy', 'definition', 'list',
+        '--query', "[?policyType=='Custom']",
+        '--output', 'json'
+    ) -AllowFailure
+    $policyDefinitionList = Test-RiseJsonList `
+        -JsonKind $policyDefinitionResult.JsonKind `
+        -Data $policyDefinitionResult.Data `
+        -ScopePrefix $script:SubscriptionScope
+    $policyDefinitions = @(
+        $policyDefinitionList.Items |
+            Where-Object {
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'name' `
+                        -Default ''
+                ) -ieq $script:PolicyDefinitionName
+            }
+    )
+    $policyDefinition = $policyDefinitions | Select-Object -First 1
+    $expectedPolicyDefinitionId = (
+        "$script:SubscriptionScope/providers/" +
+        'Microsoft.Authorization/policyDefinitions/' +
+        $script:PolicyDefinitionName
+    )
+    $policyDefinitionMatches = $null -ne $policyDefinition -and (
+        Test-RisePolicyDefinition `
+            -Actual $policyDefinition `
+            -Expected $desiredPolicy
+    ) -and (
+        [string] (
+            Get-RiseObjectValue `
+                -InputObject $policyDefinition `
+                -Name 'id' `
+                -Default ''
+        )
+    ) -ieq $expectedPolicyDefinitionId
+    $policyDefinitionAction = if (-not $policyDefinitionResult.Success -or
+        -not $policyDefinitionList.Success -or
+        $policyDefinitions.Count -gt 1) {
+        'block'
+    }
+    elseif ($null -eq $policyDefinition) {
+        'create'
+    }
+    elseif ($policyDefinitionMatches) {
+        'existing'
+    }
+    else {
+        'block'
+    }
+    Add-RiseBootstrapItem `
+        -PlanItems $planItems `
+        -Type 'PolicyDefinition' `
+        -Identifier $script:PolicyDefinitionName `
+        -Action $policyDefinitionAction `
+        -Reason 'eigen Indexed-beleid: alleen VM''s met workload=rise buiten de drie regio''s worden geweigerd' `
+        -Payload @{ Definition = $desiredPolicy } `
+        -Fingerprint $(if ($null -ne $policyDefinition) {
+            Get-RiseObjectFingerprint -Value $policyDefinition
+        }
+        else {
+            Get-RiseObjectFingerprint -Value $desiredPolicy
+        }) `
+        -RequiredActions @(
+            'Microsoft.Authorization/policyDefinitions/write'
+        ) `
+        -Permissions $permissions
+
+    $policyAssignmentResult = Get-RiseBootstrapAz -Arguments @(
+        'policy', 'assignment', 'list',
+        '--output', 'json'
+    ) -AllowFailure
+    $policyAssignmentList = Test-RiseJsonList `
+        -JsonKind $policyAssignmentResult.JsonKind `
+        -Data $policyAssignmentResult.Data `
+        -ScopePrefix $script:SubscriptionScope
+    $policyAssignments = @(
+        $policyAssignmentList.Items |
+            Where-Object {
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'name' `
+                        -Default ''
+                ) -ieq $script:PolicyAssignmentName
+            }
+    )
+    $policyAssignment = $policyAssignments | Select-Object -First 1
+    $policyParameters = @{
+        allowedLocations = @{
+            value = @($script:AllowedLocations)
+        }
+    }
+    $policyAssignmentMatches = $false
+    if ($null -ne $policyAssignment) {
+        $description = [string] (
+            Get-RiseObjectValue `
+                -InputObject $policyAssignment `
+                -Name 'description' `
+                -Default ''
+        )
+        $definitionId = [string] (
+            Get-RiseObjectValue `
+                -InputObject $policyAssignment `
+                -Name 'policyDefinitionId' `
+                -Default ''
+        )
+        $parameterValue = Get-RiseObjectValue `
+            -InputObject (
+                Get-RiseObjectValue `
+                    -InputObject (
+                        Get-RiseObjectValue `
+                            -InputObject $policyAssignment `
+                            -Name 'parameters'
+                    ) `
+                    -Name 'allowedLocations'
+            ) `
+            -Name 'value'
+        $enforcementMode = [string] (
+            Get-RiseObjectValue `
+                -InputObject $policyAssignment `
+                -Name 'enforcementMode' `
+                -Default 'Default'
+        )
+        $notScopes = @(
+            ConvertTo-RiseArrayValue -Value (
+                Get-RiseObjectValue `
+                    -InputObject $policyAssignment `
+                    -Name 'notScopes' `
+                    -Default @()
+            )
+        )
+        $assignmentId = [string] (
+            Get-RiseObjectValue `
+                    -InputObject $policyAssignment `
+                    -Name 'id' `
+                    -Default ''
+        )
+        $assignmentScope = [string] (
+            Get-RiseObjectValue `
+                    -InputObject $policyAssignment `
+                    -Name 'scope' `
+                    -Default ''
+        )
+        $overrides = @(
+            ConvertTo-RiseArrayValue -Value (
+                    Get-RiseObjectValue `
+                        -InputObject $policyAssignment `
+                        -Name 'overrides' `
+                        -Default @()
+            )
+        )
+        $resourceSelectors = @(
+            ConvertTo-RiseArrayValue -Value (
+                Get-RiseObjectValue `
+                    -InputObject $policyAssignment `
+                    -Name 'resourceSelectors' `
+                    -Default @()
+            )
+        )
+        $policyAssignmentMatches = $description.StartsWith(
+                'RISE-OWNED',
+                [StringComparison]::OrdinalIgnoreCase
+            ) -and
+            $definitionId -ieq $expectedPolicyDefinitionId -and
+            $assignmentId -ieq (
+                "$script:SubscriptionScope/providers/" +
+                'Microsoft.Authorization/policyAssignments/' +
+                $script:PolicyAssignmentName
+            ) -and
+            $assignmentScope -ieq $script:SubscriptionScope -and
+            $enforcementMode.Equals(
+                'Default',
+                [StringComparison]::OrdinalIgnoreCase
+            ) -and
+            $notScopes.Count -eq 0 -and
+            $overrides.Count -eq 0 -and
+            $resourceSelectors.Count -eq 0 -and
+            (
+                Test-RiseStringSetEqual `
+                    -Actual $parameterValue `
+                    -Expected $script:AllowedLocations
+            )
+    }
+    $policyAssignmentAction = if (
+        -not $policyAssignmentResult.Success -or
+        -not $policyAssignmentList.Success -or
+        $policyAssignments.Count -gt 1) {
+        'block'
+    }
+    elseif ($null -eq $policyAssignment) {
+        'create'
+    }
+    elseif ($policyAssignmentMatches) {
+        'existing'
+    }
+    else {
+        'block'
+    }
+    Add-RiseBootstrapItem `
+        -PlanItems $planItems `
+        -Type 'PolicyAssignment' `
+        -Identifier $script:PolicyAssignmentName `
+        -Action $policyAssignmentAction `
+        -Reason 'Het eigen VM-beleid is bedoeld om VM-aanvragen met de tag workload=rise buiten de drie toegestane regio''s te weigeren.' `
+        -Payload @{
+            Name = $script:PolicyAssignmentName
+            Policy = $script:PolicyDefinitionName
+            Parameters = $policyParameters
+            EnforcementMode = 'Default'
+            NotScopes = @()
+        } `
+        -Fingerprint $(if ($null -ne $policyAssignment) {
+            Get-RiseObjectFingerprint -Value $policyAssignment
+        }
+        else {
+            Get-RiseObjectFingerprint -Value @{
+                Policy = $script:PolicyDefinitionName
+                Parameters = $policyParameters
+            }
+        }) `
+        -RequiredActions @(
+            'Microsoft.Authorization/policyAssignments/write'
+        ) `
+        -Permissions $permissions
+
+    $providerResult = Get-RiseBootstrapAz -Arguments @(
+        'provider', 'list',
+        '--query',
+        '[].{namespace:namespace,registrationState:registrationState}',
+        '--output', 'json'
+    )
+    $providers = @(ConvertTo-RiseArrayValue -Value $providerResult.Data)
+    foreach ($namespace in $script:RequiredProviders) {
+        $provider = @($providers | Where-Object {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'namespace' `
+                    -Default ''
+            ) -ieq $namespace
+        }) | Select-Object -First 1
+        $state = [string] (
+            Get-RiseObjectValue `
+                -InputObject $provider `
+                -Name 'registrationState' `
+                -Default 'Onbekend'
+        )
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'Provider' `
+            -Identifier $namespace `
+            -Action $(if ($state -ieq 'Registered') {
+                'existing'
+            }
+            elseif ($state -ieq 'NotRegistered') {
+                'register'
+            }
+            else {
+                'block'
+            }) `
+            -Reason $(if ($state -in @('Registering', 'RegisteringFeatures')) {
+                "De status van de resource provider is $state. De installatie kan niet doorgaan. Maak een nieuwe dry run zodra de registratie is afgerond en gebruik daarna de nieuwe hash. -ProviderTimeoutMinutes geldt alleen voor een registratie die dit script start."
+            }
+            elseif ($state -ieq 'Onbekend') {
+                'De status van de resource provider is onbekend. Het script registreert de provider niet. Controleer de registratie en maak een nieuw plan.'
+            }
+            else {
+                "Status van de resource provider: $state. Zie de actie in het plan."
+            }) `
+            -Payload @{ Namespace = $namespace } `
+            -Fingerprint (Get-RiseFingerprint `
+                -Value "$namespace|$state") `
+            -RequiredActions @("$namespace/register/action") `
+            -Permissions $permissions
+    }
+
+    $identityListResult = Get-RiseBootstrapAz -Arguments @(
+        'identity', 'list',
+        '--output', 'json'
+    ) -AllowFailure
+    $identityListCheck = Test-RiseJsonList `
+        -JsonKind $identityListResult.JsonKind `
+        -Data $identityListResult.Data `
+        -ScopePrefix $script:SubscriptionScope
+    $identityList = @($identityListCheck.Items)
+    if (-not $identityListResult.Success -or
+        -not $identityListCheck.Success) {
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'IdentityInventory' `
+            -Identifier 'Microsoft.ManagedIdentity' `
+            -Action 'block' `
+            -Reason 'niet te controleren: de volledige identiteitsinventaris is niet beschikbaar. Nieuwe uitzonderingen worden niet vrijgegeven.' `
+            -Permissions $permissions
+    }
+    $resourceListResult = Get-RiseBootstrapAz -Arguments @(
+        'resource', 'list',
+        '--output', 'json'
+    ) -AllowFailure
+    $resourceListCheck = Test-RiseJsonList `
+        -JsonKind $resourceListResult.JsonKind `
+        -Data $resourceListResult.Data `
+        -ScopePrefix $script:SubscriptionScope `
+        -RequiredProperties @('type') `
+        -RequireScopeDescendant
+    $resources = @($resourceListCheck.Items)
+    if (-not $resourceListResult.Success -or
+        -not $resourceListCheck.Success) {
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'IdentityInventory' `
+            -Identifier 'SystemManagedIdentities' `
+            -Action 'block' `
+            -Reason 'niet te controleren: de resource-inventaris voor system-assigned identities is niet beschikbaar.' `
+            -Permissions $permissions
+    }
+    $observedIdentities = @{}
+    foreach ($identity in $identityList) {
+        $name = [string] (
+            Get-RiseObjectValue `
+                -InputObject $identity `
+                -Name 'name' `
+                -Default ''
+        )
+        if ($name) {
+            $identityResourceId = [string] (
+                Get-RiseObjectValue `
+                    -InputObject $identity `
+                    -Name 'id' `
+                    -Default ''
+            )
+            $observedIdentities[$identityResourceId] = [pscustomobject]@{
+                Name = $name
+                PrincipalId = [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $identity `
+                        -Name 'principalId' `
+                        -Default ''
+                )
+                Scope = $identityResourceId
+            }
+        }
+    }
+    foreach ($resource in $resources) {
+        $identity = Get-RiseObjectValue `
+            -InputObject $resource `
+            -Name 'identity'
+        if ($null -eq $identity) {
+            continue
+        }
+        $principalId = [string] (
+            Get-RiseObjectValue `
+                -InputObject $identity `
+                -Name 'principalId' `
+                -Default ''
+        )
+        $resourceName = [string] (
+            Get-RiseObjectValue `
+                -InputObject $resource `
+                -Name 'name' `
+                -Default 'resource'
+        )
+        if ($principalId) {
+            $resourceId = [string] (
+                Get-RiseObjectValue `
+                    -InputObject $resource `
+                    -Name 'id' `
+                    -Default "system:$resourceName"
+            )
+            $observedIdentities[$resourceId] = [pscustomobject]@{
+                Name = "system:$resourceName"
+                PrincipalId = $principalId
+                Scope = $resourceId
+            }
+        }
+    }
+    $proofAssignments = [System.Collections.Generic.HashSet[string]]::new(
+        [StringComparer]::OrdinalIgnoreCase)
+    foreach ($assignment in $assignments) {
+        $principal = [string] (
+            Get-RiseObjectValue `
+                -InputObject $assignment `
+                -Name 'principalId' `
+                -Default ''
+        )
+        if ($proofPrincipalId -and $principal -eq $proofPrincipalId) {
+            $roleName = [string] (
+                Get-RiseObjectValue `
+                    -InputObject $assignment `
+                    -Name 'roleDefinitionName' `
+                    -Default ''
+            )
+            if ($roleName) {
+                $assignmentScope = [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $assignment `
+                        -Name 'scope' `
+                        -Default ''
+                )
+                $condition = [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $assignment `
+                        -Name 'condition' `
+                        -Default ''
+                )
+                [void] $proofAssignments.Add(
+                    "$roleName|$assignmentScope|$condition")
+            }
+        }
+    }
+    $accepted = [System.Collections.Generic.HashSet[string]]::new(
+        [StringComparer]::OrdinalIgnoreCase)
+    foreach ($exception in @(Get-RiseIdentityExceptions)) {
+        [void] $accepted.Add([string] $exception)
+    }
+    foreach ($entry in $observedIdentities.GetEnumerator() |
+        Sort-Object Key) {
+        $displayName = [string] $entry.Value.Name
+        $principalId = [string] $entry.Value.PrincipalId
+        $identityScope = [string] $entry.Value.Scope
+        $assignmentRows = @(
+            $assignments |
+                Where-Object {
+                    $principalId -and
+                    [string] (
+                        Get-RiseObjectValue `
+                            -InputObject $_ `
+                            -Name 'principalId' `
+                            -Default ''
+                    ) -eq $principalId
+                } |
+                ForEach-Object {
+                    $roleName = [string] (
+                        Get-RiseObjectValue `
+                            -InputObject $_ `
+                            -Name 'roleDefinitionName' `
+                            -Default ''
+                    )
+                    $assignmentScope = [string] (
+                        Get-RiseObjectValue `
+                            -InputObject $_ `
+                            -Name 'scope' `
+                            -Default ''
+                    )
+                    $condition = [string] (
+                        Get-RiseObjectValue `
+                            -InputObject $_ `
+                            -Name 'condition' `
+                            -Default ''
+                    )
+                    if ($roleName) {
+                        [ordered]@{
+                            role = $roleName
+                            scope = $assignmentScope
+                            condition = $condition
+                        }
+                    }
+                } |
+                Where-Object { $_ } |
+                Sort-Object role, scope, condition
+        )
+        $assignmentHash = Get-RiseSha256 `
+            -Text (ConvertTo-RiseCanonicalJson -Value @($assignmentRows))
+        $roleText = if ($assignmentRows.Count -gt 0) {
+            @(
+                $assignmentRows | ForEach-Object {
+                    "$($_.role)#$(Get-RiseFingerprint -Value (ConvertTo-RiseCanonicalJson -Value $_))"
+                }
+            ) -join ', '
+        }
+        else {
+            'geen zichtbare rol'
+        }
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'IdentityObservation' `
+            -Identifier (
+                "$displayName#$(Get-RiseFingerprint -Value $identityScope)"
+            ) `
+            -Action 'show' `
+            -Reason "momentopname van rollen: $roleText" `
+            -Permissions $permissions
+        $knownRise = $identityScope -in @(
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $proofIdentity `
+                    -Name 'id' `
+                    -Default ''
+            ),
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $aibIdentity `
+                    -Name 'id' `
+                    -Default ''
+            )
+        )
+        $unexpected = @($assignmentRows)
+        $isAccepted = $accepted.Contains(
+            "$identityScope|$assignmentHash")
+        if (-not $knownRise -and
+            -not $isAccepted -and
+            $unexpected.Count -gt 0) {
+            Add-RiseBootstrapItem `
+                -PlanItems $planItems `
+                -Type 'IdentityAcceptance' `
+                -Identifier $displayName `
+                -Action 'block' `
+                -Reason 'deze identiteit heeft rolrechten buiten de beoordeelde RISE-toewijzingen. Een uitzondering moet exact het resource-ID en de hash van de beoordeelde toewijzingen bevatten en bewijst geen isolatie' `
+                -Permissions $permissions
+        }
+        elseif ($isAccepted) {
+            Add-RiseBootstrapItem `
+                -PlanItems $planItems `
+                -Type 'IdentityException' `
+                -Identifier $displayName `
+                -Action 'show' `
+                -Reason "uitzondering voor deze exacte identityResourceId en beoordeling bevestigd; dit bewijst geen isolatie" `
+                -Fingerprint (Get-RiseFingerprint `
+                    -Value "$identityScope|$assignmentHash") `
+                -Permissions $permissions
+        }
+    }
+
+    $secretResult = if ($script:GitHubBinding.Success) {
+        Get-RiseBootstrapGh -Path "$environmentPath/secrets"
+    }
+    else {
+        $unavailableGitHub
+    }
+    $secretNames = @(
+        ConvertTo-RiseArrayValue -Value (
+            Get-RiseObjectValue `
+                -InputObject $secretResult.Data `
+                -Name 'secrets'
+        ) |
+            ForEach-Object {
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'name' `
+                    -Default ''
+            } |
+            Where-Object { $_ }
+    )
+    $requiredSecrets = @(
+        'AZURE_CLIENT_ID',
+        'AZURE_TENANT_ID',
+        'AZURE_SUBSCRIPTION_ID'
+    )
+    if ($environmentResult.Success -and
+        -not (
+            Test-RiseStringSetEqual `
+                -Actual $secretNames `
+                -Expected $requiredSecrets
+        )) {
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'GitHubEnvironment' `
+            -Identifier $script:EnvironmentName `
+            -Action 'block' `
+            -Reason 'bestaande environment heeft niet exact de drie verwachte secrets' `
+            -Payload @{ Path = $environmentPath } `
+            -Permissions $permissions
+    }
+    foreach ($secretName in $requiredSecrets) {
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'GitHubSecret' `
+            -Identifier $secretName `
+            -Action 'set' `
+            -Reason 'secret wordt bij elke uitvoering opnieuw gezet; waarde alleen via standaardinvoer' `
+            -Permissions $permissions
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($BudgetEmail)) {
+        $budgetResult = Get-RiseBootstrapAz -Arguments @(
+            'consumption', 'budget', 'list',
+            '--output', 'json'
+        ) -AllowFailure
+        $budgets = @(
+            ConvertTo-RiseArrayValue -Value $budgetResult.Data |
+                Where-Object {
+                    [string] (
+                        Get-RiseObjectValue `
+                            -InputObject $_ `
+                            -Name 'name' `
+                            -Default ''
+                    ) -ieq 'rise-proof-budget'
+                }
+        )
+        $budget = $budgets | Select-Object -First 1
+        $budgetMatches = $false
+        if ($null -ne $budget) {
+            $properties = Get-RiseObjectValue `
+                -InputObject $budget `
+                -Name 'properties'
+            $notifications = Get-RiseObjectValue `
+                -InputObject $budget `
+                -Name 'notifications'
+            if ($null -eq $notifications) {
+                $notifications = Get-RiseObjectValue `
+                    -InputObject $properties `
+                    -Name 'notifications'
+            }
+            $budgetMatches =
+                [decimal] (
+                    Get-RiseObjectValue `
+                        -InputObject $budget `
+                        -Name 'amount' `
+                        -Default (
+                            Get-RiseObjectValue `
+                                -InputObject $properties `
+                                -Name 'amount' `
+                                -Default 0
+                        )
+                ) -eq 100 -and
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $budget `
+                        -Name 'timeGrain' `
+                        -Default (
+                            Get-RiseObjectValue `
+                                -InputObject $properties `
+                                -Name 'timeGrain' `
+                                -Default ''
+                        )
+                ) -ieq 'Monthly'
+            if ($null -ne $notifications) {
+                $notificationMatches = @(
+                    $notifications.PSObject.Properties |
+                        ForEach-Object { $_.Value } |
+                        Where-Object {
+                            @(
+                                Get-RiseObjectValue `
+                                    -InputObject $_ `
+                                    -Name 'contactEmails' `
+                                    -Default @()
+                            ) -contains $BudgetEmail
+                        }
+                )
+                $ownedNotification = @(
+                    $notifications.PSObject.Properties |
+                        Where-Object {
+                            $_.Name.StartsWith(
+                                'rise-owned-',
+                                [StringComparison]::OrdinalIgnoreCase)
+                        }
+                ).Count -gt 0
+                $budgetMatches =
+                    $budgetMatches -and
+                    $notificationMatches.Count -gt 0 -and
+                    $ownedNotification
+            }
+        }
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'Budget' `
+            -Identifier 'rise-proof-budget' `
+            -Action $(if (-not $budgetResult.Success -or
+                    $budgets.Count -gt 1) {
+                'block'
+            }
+            elseif ($null -eq $budget) {
+                'create'
+            }
+            elseif ($budgetMatches) {
+                'existing'
+            }
+            else {
+                'block'
+            }) `
+            -Reason $(if ($budgets.Count -gt 1) {
+                'meerdere exact gelijknamige budgetten; niet overnemen'
+            }
+            elseif ($null -ne $budget -and -not $budgetMatches) {
+                'Het bestaande budget heeft geen meldingsnaam die met rise-owned- begint, of de inhoud wijkt af. De installatie vervangt het budget niet.'
+            }
+            else {
+                '100 USD; melding aan ontvanger #' +
+                    (Get-RiseFingerprint -Value $BudgetEmail)
+            }) `
+            -Payload @{
+                Name = 'rise-proof-budget'
+                ContactEmail = $BudgetEmail
+            } `
+            -Fingerprint $(if ($null -ne $budget) {
+                Get-RiseObjectFingerprint -Value $budget
+            }
+            else {
+                ''
+            }) `
+            -RequiredActions @(
+                'Microsoft.Consumption/budgets/write'
+            ) `
+            -Permissions $permissions
+    }
+
+    return [pscustomobject]@{
+        PlanItems = @($planItems)
+        EnvironmentPath = $environmentPath
+        OwnerId = $ownerId
+        Subject = $subject.Subject
+        ProofRoleDefinition = $proofRoleDefinition
+        ImageBuilderRoleDefinition = $imageRoleDefinition
+        PolicyDefinition = $desiredPolicy
+        PolicyParameters = $policyParameters
+    }
+}
+
+function Get-RiseEnvironmentBody {
+    param(
+        [Parameter(Mandatory)]
+        [long] $OwnerId
+    )
+
+    return [ordered]@{
+        wait_timer = 0
+        prevent_self_review = $false
+        reviewers = @(
+            [ordered]@{
+                type = 'User'
+                id = $OwnerId
+            }
+        )
+        deployment_branch_policy = [ordered]@{
+            protected_branches = $false
+            custom_branch_policies = $true
+        }
+        can_admins_bypass = $false
+    } | ConvertTo-Json -Depth 8 -Compress
+}
+
+function Test-RiseBootstrapPermission {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Item
+    )
+
+    $actions = @(
+        Get-RiseObjectValue `
+            -InputObject $Item.Payload `
+            -Name 'RequiredActions' `
+            -Default @()
+    )
+    if ($actions.Count -eq 0) {
+        return $true
+    }
+    $result = Get-RiseEffectivePermissions `
+        -SubscriptionId $SubscriptionId `
+        -AllowFailure
+    return $result.Success -and @(
+        Get-RiseBootstrapMissingPermission `
+            -Actions $actions `
+            -Permissions @($result.Items)
+    ).Count -eq 0
+}
+
+function Get-RiseIdentity {
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    return Get-RiseBootstrapAz -Arguments @(
+        'identity', 'show',
+        '--resource-group', $ResourceGroup,
+        '--name', $Name,
+        '--output', 'json'
+    )
+}
+
+function Invoke-RisePlannedAssignment {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Item,
+
+        [Parameter(Mandatory)]
+        [string] $PrincipalId
+    )
+
+    $scope = [string] $Item.Payload.Scope
+    $name = Get-RiseDeterministicGuid `
+        -Value "$scope|$($Item.Payload.Role)|$PrincipalId"
+    $assignmentResultBefore = Get-RiseBootstrapAz -Arguments @(
+        'role', 'assignment', 'list',
+        '--scope', $scope,
+        '--output', 'json'
+    ) -AllowFailure
+    $assignmentListBefore = Test-RiseJsonList `
+        -JsonKind $assignmentResultBefore.JsonKind `
+        -Data $assignmentResultBefore.Data `
+        -RequiredProperties @(
+            'scope',
+            'principalId',
+            'roleDefinitionId'
+        ) `
+        -NoScopeValidation
+    if (-not $assignmentResultBefore.Success -or
+        -not $assignmentListBefore.Success) {
+        throw 'De exacte roltoewijzing kan vlak vóór het aanmaken niet betrouwbaar worden gelezen.'
+    }
+    $existingExact = @(
+        $assignmentListBefore.Items | Where-Object {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'name' `
+                    -Default ''
+            ) -ieq $name
+        }
+    )
+    if ($existingExact.Count -gt 0) {
+        throw 'De geplande roltoewijzing bestaat inmiddels. Bestaande objecten worden niet overschreven.'
+    }
+    $roleResult = Get-RiseBootstrapAz -Arguments @(
+        'role', 'definition', 'list',
+        '--name', $Item.Payload.Role,
+        '--output', 'json'
+    )
+    $roleList = Test-RiseJsonList `
+        -JsonKind $roleResult.JsonKind `
+        -Data $roleResult.Data `
+        -ScopePrefix $script:SubscriptionScope
+    $roles = @(
+        $roleList.Items |
+            Where-Object {
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'roleName' `
+                        -Default ''
+                ) -ieq $Item.Payload.Role
+            }
+    )
+    if (-not $roleResult.Success -or
+        -not $roleList.Success -or
+        $roles.Count -ne 1) {
+        throw 'De bedoelde rol kon niet eenduidig worden vastgesteld. De installatie stopt.'
+    }
+    $roleDefinitionId = [string] (
+        Get-RiseObjectValue `
+            -InputObject $roles[0] `
+            -Name 'id' `
+            -Default ''
+    )
+    if ([string]::IsNullOrWhiteSpace($roleDefinitionId)) {
+        throw 'De volledige roleDefinitionId ontbreekt.'
+    }
+    if ([bool] $Item.Payload.CrossTenant) {
+        $body = [ordered]@{
+            properties = [ordered]@{
+                roleDefinitionId = $roleDefinitionId
+                principalId = $PrincipalId
+                principalType = 'ServicePrincipal'
+                description =
+                    'RISE-OWNED: deterministic scoped Lighthouse assignment'
+                delegatedManagedIdentityResourceId =
+                    [string] $Item.Payload.DelegatedIdentityResourceId
+            }
+        } | ConvertTo-Json -Depth 10 -Compress
+        $put = Invoke-RiseAz `
+            -Arguments @(
+                'rest',
+                '--method', 'put',
+                '--url',
+                "https://management.azure.com$scope/providers/Microsoft.Authorization/roleAssignments/${name}?api-version=2022-04-01",
+                '--body', $body,
+                '--headers', 'If-None-Match=*',
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId `
+            -TimeoutSeconds 120 `
+            -AllowFailure
+        if (-not $put.Success) {
+            throw 'De voorwaardelijke roltoewijzing is geblokkeerd of niet aangemaakt.'
+        }
+    }
+    else {
+        Invoke-RiseAz `
+            -Arguments @(
+                'role', 'assignment', 'create',
+                '--name', $name,
+                '--role', $Item.Payload.Role,
+                '--scope', $scope,
+                '--assignee-object-id', $PrincipalId,
+                '--assignee-principal-type', 'ServicePrincipal',
+                '--description',
+                'RISE-OWNED: deterministic scoped assignment',
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId `
+            -TimeoutSeconds 120 |
+            Out-Null
+    }
+
+    $assignmentResult = Get-RiseBootstrapAz -Arguments @(
+        'role', 'assignment', 'list',
+        '--scope', $scope,
+        '--output', 'json'
+    ) -AllowFailure
+    $assignmentList = Test-RiseJsonList `
+        -JsonKind $assignmentResult.JsonKind `
+        -Data $assignmentResult.Data `
+        -RequiredProperties @(
+            'scope',
+            'principalId',
+            'roleDefinitionId'
+        ) `
+        -NoScopeValidation
+    $assignment = @(
+        $assignmentList.Items |
+            Where-Object {
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'name' `
+                        -Default ''
+                ) -ieq $name
+            }
+    ) | Select-Object -First 1
+    if (-not $assignmentResult.Success -or
+        -not $assignmentList.Success -or
+        $null -eq $assignment) {
+        throw 'Het script kan niet controleren of de roltoewijzing correct is aangemaakt. De installatie stopt. De roltoewijzing kan al bestaan.'
+    }
+    $actualDelegated = [string] (
+        Get-RiseObjectValue `
+            -InputObject $assignment `
+            -Name 'delegatedManagedIdentityResourceId' `
+            -Default ''
+    )
+    $delegatedExpected = if ([bool] $Item.Payload.CrossTenant) {
+        [string] $Item.Payload.DelegatedIdentityResourceId
+    }
+    else {
+        ''
+    }
+    if (-not $actualDelegated.Equals(
+            $delegatedExpected,
+            [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'De Lighthouse-koppeling van de roltoewijzing is niet bevestigd. Het veld delegatedManagedIdentityResourceId is niet met de verwachte waarde teruggelezen. De installatie stopt.'
+    }
+    $expectedId = (
+        "$scope/providers/Microsoft.Authorization/" +
+        "roleAssignments/$name"
+    )
+    $roleMatches = if ([bool] $Item.Payload.CrossTenant) {
+        [string] (
+            Get-RiseObjectValue `
+                -InputObject $assignment `
+                -Name 'roleDefinitionId' `
+                -Default ''
+        ) -ieq $roleDefinitionId
+    }
+    else {
+        [string] (
+            Get-RiseObjectValue `
+                -InputObject $assignment `
+                -Name 'roleDefinitionName' `
+                -Default ''
+        ) -ieq $Item.Payload.Role
+    }
+    $validReadback =
+        [string] (
+            Get-RiseObjectValue `
+                -InputObject $assignment `
+                -Name 'id' `
+                -Default ''
+        ) -ieq $expectedId -and
+        $roleMatches -and
+        [string] (
+            Get-RiseObjectValue `
+                -InputObject $assignment `
+                -Name 'principalId' `
+                -Default ''
+        ) -ieq $PrincipalId -and
+        [string] (
+            Get-RiseObjectValue `
+                -InputObject $assignment `
+                -Name 'principalType' `
+                -Default ''
+        ) -ieq 'ServicePrincipal' -and
+        [string] (
+            Get-RiseObjectValue `
+                -InputObject $assignment `
+                -Name 'scope' `
+                -Default ''
+        ) -ieq $scope
+    if (-not $validReadback) {
+        throw 'De teruggelezen roltoewijzing komt niet exact overeen met scope, rol, principal en type.'
+    }
+    return $assignment
+}
+
+function Wait-RiseProvider {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Namespace,
+
+        [Parameter(Mandatory)]
+        [DateTimeOffset] $Deadline
+    )
+
+    do {
+        $remainingSeconds = [int] [Math]::Ceiling(
+            ($Deadline - [DateTimeOffset]::UtcNow).TotalSeconds)
+        if ($remainingSeconds -le 0) {
+            return [pscustomobject]@{
+                Complete = $false
+                State = 'TimeExpired'
+            }
+        }
+        $callTimeout = [Math]::Min(120, $remainingSeconds)
+        $result = Invoke-RiseAz -Arguments @(
+            'provider', 'show',
+            '--namespace', $Namespace,
+            '--query', 'registrationState',
+            '--output', 'tsv'
+        ) `
+            -SubscriptionId $SubscriptionId `
+            -AllowFailure `
+            -TimeoutSeconds $callTimeout
+        $state = if ($result.Success) {
+            [string] $result.Output
+        }
+        else {
+            [string] $result.Output
+        }
+        if ($state -ieq 'Registered') {
+            return [pscustomobject]@{
+                Complete = $true
+                State = $state
+            }
+        }
+        if ([DateTimeOffset]::UtcNow -ge $Deadline) {
+            return [pscustomobject]@{
+                Complete = $false
+                State = if ($state) { $state } else { 'Onbekend' }
+            }
+        }
+        Start-Sleep -Seconds (
+            [Math]::Min(
+                10,
+                [Math]::Max(1, $remainingSeconds)
+            )
+        )
+    }
+    while ($true)
+}
+
+function Assert-RiseProviderDeadline {
+    param(
+        [Parameter(Mandatory)]
+        [DateTimeOffset] $Deadline
+    )
+
+    $remainingSeconds = [int] [Math]::Ceiling(
+        ($Deadline - [DateTimeOffset]::UtcNow).TotalSeconds)
+    if ($remainingSeconds -le 0) {
+        throw 'De gezamenlijke providerdeadline is verstreken. Er wordt geen volgende providerlezing of -registratie gestart.'
+    }
+    return $remainingSeconds
+}
+
+function New-RiseBudgetBody {
+    param(
+        [Parameter(Mandatory)]
+        [string] $ContactEmail
+    )
+
+    return [ordered]@{
+        properties = [ordered]@{
+            category = 'Cost'
+            amount = 100
+            timeGrain = 'Monthly'
+            timePeriod = [ordered]@{
+                startDate = [DateTime]::UtcNow.Date.ToString(
+                    'yyyy-MM-ddT00:00:00Z',
+                    [Globalization.CultureInfo]::InvariantCulture)
+                endDate = '2099-12-31T00:00:00Z'
+            }
+            notifications = [ordered]@{
+                'rise-owned-actual-80' = [ordered]@{
+                    enabled = $true
+                    operator = 'GreaterThan'
+                    threshold = 80
+                    contactEmails = @($ContactEmail)
+                    contactRoles = @()
+                    contactGroups = @()
+                    thresholdType = 'Actual'
+                    locale = 'nl-nl'
+                }
+            }
+        }
+    } | ConvertTo-Json -Depth 12 -Compress
+}
+
+function Assert-RisePlannedTargetAbsent {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Item
+    )
+
+    $absent = $false
+    switch ($Item.Type) {
+        'ResourceGroup' {
+            $state = Get-RiseBootstrapAz -Arguments @(
+                'group', 'show',
+                '--name', $Item.Payload.Name,
+                '--output', 'json'
+            ) -AllowFailure
+            $absent = $state.NotFound
+        }
+        'ManagedIdentity' {
+            $state = Get-RiseBootstrapAz -Arguments @(
+                'identity', 'show',
+                '--resource-group', $Item.Payload.ResourceGroup,
+                '--name', $Item.Payload.Name,
+                '--output', 'json'
+            ) -AllowFailure
+            $absent = $state.NotFound
+        }
+        'FederatedCredential' {
+            $state = Get-RiseBootstrapAz -Arguments @(
+                'identity', 'federated-credential', 'show',
+                '--identity-name', $script:ProofIdentityName,
+                '--resource-group', $script:IdentityResourceGroup,
+                '--name', $script:FederatedCredentialName,
+                '--output', 'json'
+            ) -AllowFailure
+            $absent = $state.NotFound
+        }
+        'Lock' {
+            $state = Get-RiseLockState `
+                -ResourceGroup $Item.Payload.ResourceGroup `
+                -Name $Item.Payload.Name
+            $absent = $state.Success -and @($state.Items).Count -eq 0
+        }
+        'RoleDefinition' {
+            $state = Get-RiseBootstrapAz -Arguments @(
+                'role', 'definition', 'list',
+                '--custom-role-only', 'true',
+                '--output', 'json'
+            ) -AllowFailure
+            $list = Test-RiseJsonList `
+                -JsonKind $state.JsonKind `
+                -Data $state.Data `
+                -ScopePrefix $script:SubscriptionScope
+            $matches = @($list.Items | Where-Object {
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'roleName' `
+                        -Default ''
+                ) -ieq $Item.Identifier
+            })
+            $absent = $state.Success -and $list.Success -and
+                $matches.Count -eq 0
+        }
+        'PolicyDefinition' {
+            $state = Get-RiseBootstrapAz -Arguments @(
+                'policy', 'definition', 'list',
+                '--query', "[?policyType=='Custom']",
+                '--output', 'json'
+            ) -AllowFailure
+            $list = Test-RiseJsonList `
+                -JsonKind $state.JsonKind `
+                -Data $state.Data `
+                -ScopePrefix $script:SubscriptionScope
+            $matches = @($list.Items | Where-Object {
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'name' `
+                        -Default ''
+                ) -ieq $Item.Identifier
+            })
+            $absent = $state.Success -and $list.Success -and
+                $matches.Count -eq 0
+        }
+        'PolicyAssignment' {
+            $state = Get-RiseBootstrapAz -Arguments @(
+                'policy', 'assignment', 'list',
+                '--output', 'json'
+            ) -AllowFailure
+            $list = Test-RiseJsonList `
+                -JsonKind $state.JsonKind `
+                -Data $state.Data `
+                -ScopePrefix $script:SubscriptionScope
+            $matches = @($list.Items | Where-Object {
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'name' `
+                        -Default ''
+                ) -ieq $Item.Identifier
+            })
+            $absent = $state.Success -and $list.Success -and
+                $matches.Count -eq 0
+        }
+        'Budget' {
+            $state = Get-RiseBootstrapAz -Arguments @(
+                'consumption', 'budget', 'list',
+                '--output', 'json'
+            ) -AllowFailure
+            $list = Test-RiseJsonList `
+                -JsonKind $state.JsonKind `
+                -Data $state.Data `
+                -ScopePrefix $script:SubscriptionScope
+            $matches = @($list.Items | Where-Object {
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'name' `
+                        -Default ''
+                ) -ieq $Item.Identifier
+            })
+            $absent = $state.Success -and $list.Success -and
+                $matches.Count -eq 0
+        }
+        default {
+            return
+        }
+    }
+    if (-not $absent) {
+        throw 'Het geplande doel bestaat inmiddels of de afwezigheid is niet aantoonbaar. De stap is geblokkeerd.'
+    }
+}
+
+function Invoke-RiseBootstrapPlan {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Plan,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [System.Collections.Generic.List[string]] $Created
+    )
+
+    $environmentItem = @(
+        $Plan.PlanItems |
+            Where-Object { $_.Type -eq 'GitHubEnvironment' }
+    ) | Select-Object -First 1
+    if ($environmentItem.Action -eq 'create') {
+        $environmentBefore = Get-RiseBootstrapGh `
+            -Path $environmentItem.Payload.Path
+        if (-not $environmentBefore.NotFound) {
+            throw 'De GitHub-environment bestaat inmiddels of de afwezigheid is niet aantoonbaar. De stap is geblokkeerd.'
+        }
+        Invoke-RiseGh `
+            -Arguments @(
+                'api',
+                '--method', 'PUT',
+                $environmentItem.Payload.Path,
+                '--input', '-'
+            ) `
+            -InputText (Get-RiseEnvironmentBody -OwnerId $Plan.OwnerId) |
+            Out-Null
+        $Created.Add('GitHub environment azure-proof')
+    }
+    foreach ($branch in @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'GitHubBranchPolicy' -and
+                $_.Action -eq 'create'
+            } |
+            Sort-Object Identifier
+    )) {
+        $branchesBefore = Get-RiseBootstrapPaginatedGh `
+            -Path $branch.Payload.Path
+        if (-not $branchesBefore.Success) {
+            throw 'De branchregels konden vlak vóór het aanmaken niet worden gelezen.'
+        }
+        if (@($branchesBefore.Data | Where-Object {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'name' `
+                    -Default ''
+            ) -ieq 'main'
+        }).Count -gt 0) {
+            throw 'De geplande branchregel bestaat inmiddels. Bestaande objecten worden niet gewijzigd.'
+        }
+        Invoke-RiseGh `
+            -Arguments @(
+                'api',
+                '--method', 'POST',
+                $branch.Payload.Path,
+                '--input', '-'
+            ) `
+            -InputText '{"name":"main"}' |
+            Out-Null
+    }
+    $verifiedEnvironment = Get-RiseBootstrapGh `
+        -Path $environmentItem.Payload.Path
+    $verifiedBranches = Get-RiseBootstrapPaginatedGh `
+        -Path "$($environmentItem.Payload.Path)/deployment-branch-policies"
+    if (-not $verifiedEnvironment.Success -or
+        -not (
+                Test-RiseGitHubEnvironment `
+                    -Environment $verifiedEnvironment.Data `
+                    -OwnerId $Plan.OwnerId
+        ) -or
+        -not $verifiedBranches.Success -or
+        -not (
+                Test-RiseBranchPolicies `
+                    -Policies @($verifiedBranches.Data)
+        )) {
+        throw 'De beschermingsregels van de GitHub-environment konden na het opslaan niet worden bevestigd. De installatie stopt.'
+    }
+    $bypassProperty =
+        $verifiedEnvironment.Data.PSObject.Properties[
+                'can_admins_bypass'
+        ]
+    if ($null -eq $bypassProperty) {
+        'Restrisico: het script kan niet controleren of beheerders de goedkeuringsregels kunnen omzeilen. De installatie gaat ondanks dit risico verder.' |
+                Out-Host
+    }
+
+    foreach ($group in @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'ResourceGroup' -and
+                $_.Identifier -eq $script:IdentityResourceGroup -and
+                $_.Action -eq 'create'
+            } |
+            Sort-Object @{
+                Expression = {
+                    if ($_.Identifier -eq $script:IdentityResourceGroup) {
+                        0
+                    }
+                    else {
+                        1
+                    }
+                }
+            }
+    )) {
+        Assert-RisePlannedTargetAbsent -Item $group
+        if (-not (Test-RiseBootstrapPermission -Item $group)) {
+            throw 'De rechten om de resource group aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        Invoke-RiseAz `
+            -Arguments @(
+                'group', 'create',
+                '--name', $group.Payload.Name,
+                '--location', $group.Payload.Location,
+                '--tags', 'rise-owner=rise', 'workload=rise',
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add("resource group $($group.Identifier)")
+    }
+
+    $proofIdentityItem = @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'ManagedIdentity' -and
+                $_.Identifier -eq $script:ProofIdentityName
+            }
+    ) | Select-Object -First 1
+    if ($proofIdentityItem.Action -eq 'create') {
+        Assert-RisePlannedTargetAbsent -Item $proofIdentityItem
+        if (-not (
+            Test-RiseBootstrapPermission -Item $proofIdentityItem
+        )) {
+            throw 'De rechten om de proof-identiteit aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        Invoke-RiseAz `
+            -Arguments @(
+                'identity', 'create',
+                '--resource-group',
+                $proofIdentityItem.Payload.ResourceGroup,
+                '--name', $proofIdentityItem.Payload.Name,
+                '--location', 'westeurope',
+                '--tags', 'rise-owner=rise', 'workload=rise',
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add("identiteit $script:ProofIdentityName")
+    }
+
+    $credentialItem = @(
+        $Plan.PlanItems |
+            Where-Object { $_.Type -eq 'FederatedCredential' }
+    ) | Select-Object -First 1
+    if ($credentialItem.Action -eq 'create') {
+        Assert-RisePlannedTargetAbsent -Item $credentialItem
+        if (-not (
+            Test-RiseBootstrapPermission -Item $credentialItem
+        )) {
+            throw 'De rechten om de federated identity credential aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        Invoke-RiseAz `
+            -Arguments @(
+                'identity', 'federated-credential', 'create',
+                '--identity-name', $script:ProofIdentityName,
+                '--resource-group', $script:IdentityResourceGroup,
+                '--name', $script:FederatedCredentialName,
+                '--issuer', $credentialItem.Payload.Issuer,
+                '--subject', $credentialItem.Payload.Subject,
+                '--audiences',
+                ($credentialItem.Payload.Audiences -join ' '),
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add(
+            "federated identity credential $script:FederatedCredentialName")
+    }
+
+    $roleItems = @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'RoleDefinition' -and
+                $_.Action -eq 'create'
+            } |
+            Sort-Object @{
+                Expression = {
+                    if ($_.Identifier -eq $script:ProofRoleName) {
+                        0
+                    }
+                    else {
+                        1
+                    }
+                }
+            }
+    )
+    foreach ($roleItem in $roleItems) {
+        Assert-RisePlannedTargetAbsent -Item $roleItem
+        if (-not (Test-RiseBootstrapPermission -Item $roleItem)) {
+            throw 'De rechten om de aangepaste rol aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        $definition = ConvertTo-Json `
+            -InputObject $roleItem.Payload.Definition `
+            -Depth 15 `
+            -Compress
+        Invoke-RiseAz `
+            -Arguments @(
+                'role', 'definition', 'create',
+                '--role-definition', $definition,
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add("rol $($roleItem.Identifier)")
+    }
+
+    $proofIdentity = Get-RiseIdentity `
+        -ResourceGroup $script:IdentityResourceGroup `
+        -Name $script:ProofIdentityName
+    $proofPrincipal = [string] (
+        Get-RiseObjectValue `
+            -InputObject $proofIdentity.Data `
+            -Name 'principalId' `
+            -Default '')
+    $proofAssignment = @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'RoleAssignment' -and
+                $_.Identifier -eq
+                    "$script:ProofRoleName@$script:ProofIdentityName" -and
+                $_.Action -eq 'create'
+            }
+    ) | Select-Object -First 1
+    if ($null -ne $proofAssignment) {
+        if (-not (
+            Test-RiseBootstrapPermission -Item $proofAssignment
+        )) {
+            throw 'De rechten om de proof-roltoewijzing aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        $proofAssignment.Payload.DelegatedIdentityResourceId =
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $proofIdentity.Data `
+                    -Name 'id' `
+                    -Default ''
+            )
+        Invoke-RisePlannedAssignment `
+            -Item $proofAssignment `
+            -PrincipalId $proofPrincipal |
+            Out-Null
+        $Created.Add("roltoewijzing $script:ProofRoleName")
+    }
+
+    $identityLock = @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'Lock' -and
+                $_.Payload.Name -eq 'lock-rise-identity'
+            }
+    ) | Select-Object -First 1
+    if ($identityLock.Action -eq 'create') {
+        Assert-RisePlannedTargetAbsent -Item $identityLock
+        if (-not (Test-RiseBootstrapPermission -Item $identityLock)) {
+            throw 'De rechten om de lock voor de identiteit aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        Invoke-RiseAz `
+            -Arguments @(
+                'lock', 'create',
+                '--name', $identityLock.Payload.Name,
+                '--resource-group',
+                $identityLock.Payload.ResourceGroup,
+                '--lock-type', $identityLock.Payload.Level,
+                '--notes', 'RISE-OWNED identity protection'
+            ) `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add('lock lock-rise-identity')
+    }
+
+    $policyDefinitionItem = @(
+        $Plan.PlanItems |
+            Where-Object { $_.Type -eq 'PolicyDefinition' }
+    ) | Select-Object -First 1
+    if ($policyDefinitionItem.Action -eq 'create') {
+        Assert-RisePlannedTargetAbsent -Item $policyDefinitionItem
+        if (-not (
+            Test-RiseBootstrapPermission -Item $policyDefinitionItem
+        )) {
+            throw 'De rechten om de policy-definitie aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        $definition = $policyDefinitionItem.Payload.Definition
+        Invoke-RiseAz `
+            -Arguments @(
+                'policy', 'definition',
+                'create',
+                '--name', $script:PolicyDefinitionName,
+                '--display-name', $definition.displayName,
+                '--description', $definition.description,
+                '--mode', $definition.mode,
+                '--rules',
+                (ConvertTo-Json `
+                    -InputObject $definition.policyRule `
+                    -Depth 20 `
+                    -Compress),
+                '--params',
+                (ConvertTo-Json `
+                    -InputObject $definition.parameters `
+                    -Depth 20 `
+                    -Compress),
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add('policy-definitie')
+    }
+    $policyAssignmentItem = @(
+        $Plan.PlanItems |
+            Where-Object { $_.Type -eq 'PolicyAssignment' }
+    ) | Select-Object -First 1
+    if ($policyAssignmentItem.Action -eq 'create') {
+        Assert-RisePlannedTargetAbsent -Item $policyAssignmentItem
+        if (-not (
+            Test-RiseBootstrapPermission -Item $policyAssignmentItem
+        )) {
+            throw 'De rechten om de policy assignment aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        Invoke-RiseAz `
+            -Arguments @(
+                'policy', 'assignment', 'create',
+                '--name', $script:PolicyAssignmentName,
+                '--display-name', 'RISE Allowed locations',
+                '--description',
+                'RISE-OWNED: only RISE workload virtual machines in approved regions',
+                '--policy', $script:PolicyDefinitionName,
+                '--scope', $script:SubscriptionScope,
+                '--params',
+                (ConvertTo-Json `
+                    -InputObject $policyAssignmentItem.Payload.Parameters `
+                    -Depth 10 `
+                    -Compress),
+                '--enforcement-mode', 'Default',
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add('policy assignment')
+    }
+
+    $aibGroupItem = @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'ResourceGroup' -and
+                $_.Identifier -eq $script:ImageBuilderResourceGroup -and
+                $_.Action -eq 'create'
+            }
+    ) | Select-Object -First 1
+    if ($null -ne $aibGroupItem) {
+        Assert-RisePlannedTargetAbsent -Item $aibGroupItem
+        if (-not (Test-RiseBootstrapPermission -Item $aibGroupItem)) {
+            throw 'De rechten om de Image Builder-resource group aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        $groupVerb = 'create'
+        $aibGroupArguments = @(
+            'group', $groupVerb,
+            '--name', $aibGroupItem.Payload.Name
+        )
+        if ($groupVerb -eq 'create') {
+            $aibGroupArguments += @(
+                '--location', $aibGroupItem.Payload.Location
+            )
+        }
+        $aibGroupArguments += @(
+            '--tags', 'rise-owner=rise', 'workload=rise',
+            '--output', 'json'
+        )
+        Invoke-RiseAz `
+            -Arguments $aibGroupArguments `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add("resource group $script:ImageBuilderResourceGroup")
+    }
+
+    $aibIdentityItem = @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'ManagedIdentity' -and
+                $_.Identifier -eq $script:ImageBuilderIdentityName
+            }
+    ) | Select-Object -First 1
+    if ($aibIdentityItem.Action -eq 'create') {
+        Assert-RisePlannedTargetAbsent -Item $aibIdentityItem
+        if (-not (
+            Test-RiseBootstrapPermission -Item $aibIdentityItem
+        )) {
+            throw 'De rechten om de Image Builder-identiteit aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        Invoke-RiseAz `
+            -Arguments @(
+                'identity', 'create',
+                '--resource-group',
+                $aibIdentityItem.Payload.ResourceGroup,
+                '--name', $aibIdentityItem.Payload.Name,
+                '--location', 'westeurope',
+                '--tags', 'rise-owner=rise', 'workload=rise',
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add("identiteit $script:ImageBuilderIdentityName")
+    }
+
+    $aibIdentity = Get-RiseIdentity `
+        -ResourceGroup $script:ImageBuilderResourceGroup `
+        -Name $script:ImageBuilderIdentityName
+    $aibPrincipal = [string] (
+        Get-RiseObjectValue `
+            -InputObject $aibIdentity.Data `
+            -Name 'principalId' `
+            -Default '')
+    $aibResourceId = [string] (
+        Get-RiseObjectValue `
+            -InputObject $aibIdentity.Data `
+            -Name 'id' `
+            -Default '')
+    foreach ($assignment in @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'RoleAssignment' -and
+                $_.Action -eq 'create' -and
+                $_.Identifier -ne
+                    "$script:ProofRoleName@$script:ProofIdentityName"
+            } |
+            Sort-Object Identifier
+    )) {
+        if (-not (Test-RiseBootstrapPermission -Item $assignment)) {
+            throw 'De rechten om deze roltoewijzing aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        $principal = if (
+            $assignment.Payload.PrincipalName -eq
+                $script:ImageBuilderIdentityName
+        ) {
+            $aibPrincipal
+        }
+        else {
+            $proofPrincipal
+        }
+        if ($assignment.Payload.Role -eq 'Managed Identity Operator') {
+            $assignment.Payload.Scope = $aibResourceId
+            $assignment.Payload.DelegatedIdentityResourceId =
+                [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $proofIdentity.Data `
+                        -Name 'id' `
+                        -Default ''
+                )
+        }
+        elseif ($assignment.Payload.PrincipalName -eq
+            $script:ImageBuilderIdentityName) {
+            $assignment.Payload.DelegatedIdentityResourceId =
+                $aibResourceId
+        }
+        Invoke-RisePlannedAssignment `
+            -Item $assignment `
+            -PrincipalId $principal |
+            Out-Null
+        $Created.Add("roltoewijzing $($assignment.Payload.Role)")
+    }
+
+    $aibLock = @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'Lock' -and
+                $_.Payload.Name -eq 'lock-rise-aib'
+            }
+    ) | Select-Object -First 1
+    if ($aibLock.Action -eq 'create') {
+        Assert-RisePlannedTargetAbsent -Item $aibLock
+        if (-not (Test-RiseBootstrapPermission -Item $aibLock)) {
+            throw 'De rechten om de Image Builder-lock aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        Invoke-RiseAz `
+            -Arguments @(
+                'lock', 'create',
+                '--name', $aibLock.Payload.Name,
+                '--resource-group', $aibLock.Payload.ResourceGroup,
+                '--lock-type', $aibLock.Payload.Level,
+                '--notes', 'RISE-OWNED Image Builder identity protection'
+            ) `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add('lock lock-rise-aib')
+    }
+
+    $script:ProviderDeadline =
+        [DateTimeOffset]::UtcNow.AddMinutes($ProviderTimeoutMinutes)
+    foreach ($provider in @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'Provider' -and $_.Action -eq 'register'
+            } |
+            Sort-Object Identifier
+    )) {
+        $remainingSeconds = Assert-RiseProviderDeadline `
+            -Deadline $script:ProviderDeadline
+        $providerBefore = Invoke-RiseAz `
+            -Arguments @(
+                'provider', 'show',
+                '--namespace', $provider.Payload.Namespace,
+                '--query', 'registrationState',
+                '--output', 'tsv'
+            ) `
+            -SubscriptionId $SubscriptionId `
+            -AllowFailure `
+            -TimeoutSeconds ([Math]::Min(120, $remainingSeconds))
+        if (-not $providerBefore.Success -or
+            [string] $providerBefore.Output -ine 'NotRegistered') {
+            throw 'De providerstatus is vlak vóór registratie veranderd of onbekend; registratie wordt geblokkeerd.'
+        }
+        if (-not (Test-RiseBootstrapPermission -Item $provider)) {
+            throw 'De rechten om de provider te registreren zijn niet bevestigd. De installatie stopt. Controleer de rechten en maak een nieuwe dry run.'
+        }
+        $remainingSeconds = Assert-RiseProviderDeadline `
+            -Deadline $script:ProviderDeadline
+        Invoke-RiseAz `
+            -Arguments @(
+                'provider', 'register',
+                '--namespace', $provider.Payload.Namespace
+            ) `
+            -SubscriptionId $SubscriptionId `
+            -TimeoutSeconds ([Math]::Min(120, $remainingSeconds)) |
+            Out-Null
+        $providerState = Wait-RiseProvider `
+            -Namespace $provider.Payload.Namespace `
+            -Deadline $script:ProviderDeadline
+        if (-not $providerState.Complete) {
+            "De registratie van provider $($provider.Payload.Namespace) is niet afgerond. Status: $($providerState.State). De installatie stopt. Laat de providerregistratie controleren." |
+                Out-Host
+            throw "Providerregistratie duurde te lang."
+        }
+        $Created.Add("provider $($provider.Payload.Namespace)")
+    }
+
+    $currentProof = Get-RiseIdentity `
+        -ResourceGroup $script:IdentityResourceGroup `
+        -Name $script:ProofIdentityName
+    $secretValues = [ordered]@{
+        AZURE_CLIENT_ID = [string] (
+            Get-RiseObjectValue `
+                -InputObject $currentProof.Data `
+                -Name 'clientId' `
+                -Default '')
+        AZURE_TENANT_ID = [string] (
+            Get-RiseObjectValue `
+                -InputObject $currentProof.Data `
+                -Name 'tenantId' `
+                -Default '')
+        AZURE_SUBSCRIPTION_ID = $SubscriptionId
+    }
+    foreach ($secret in @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'GitHubSecret' -and $_.Action -eq 'set'
+            }
+    )) {
+        Invoke-RiseGh `
+            -Arguments @(
+                'secret', 'set', $secret.Identifier,
+                '--env', $script:EnvironmentName,
+                '--repo', $GitHubRepository
+            ) `
+            -InputText ([string] $secretValues[$secret.Identifier]) |
+            Out-Null
+        $Created.Add("secret $($secret.Identifier)")
+    }
+
+    foreach ($budget in @(
+        $Plan.PlanItems |
+            Where-Object {
+                $_.Type -eq 'Budget' -and $_.Action -eq 'create'
+            }
+    )) {
+        Assert-RisePlannedTargetAbsent -Item $budget
+        if (-not (Test-RiseBootstrapPermission -Item $budget)) {
+            throw 'De rechten om het budget aan te maken zijn niet bevestigd. De installatie stopt.'
+        }
+        $body = New-RiseBudgetBody `
+            -ContactEmail $budget.Payload.ContactEmail
+        Invoke-RiseAz `
+            -Arguments @(
+                'rest',
+                '--method', 'put',
+                '--url',
+                "${script:ArmSubscriptionUri}/providers/Microsoft.Consumption/budgets/$($budget.Identifier)?api-version=2024-08-01",
+                '--body', $body,
+                '--headers', 'If-None-Match=*',
+                '--output', 'json'
+            ) `
+            -SubscriptionId $SubscriptionId |
+            Out-Null
+        $Created.Add("budget $($budget.Identifier)")
+    }
+}
+
+function Invoke-RiseBootstrapMain {
+    $allowed = Assert-RiseAllowedSubscription `
+        -SubscriptionId $SubscriptionId `
+        -AllowedSubscriptionsFile $AllowedSubscriptionsFile
+    $script:GitHubBinding = Assert-RiseGitHubRepository `
+        -AllowedEntry $allowed `
+        -GitHubRepository $GitHubRepository
+    Assert-RiseExecutionParameters `
+        -Execute:$Execute `
+        -ConfirmPlanHash $ConfirmPlanHash
+    if (-not [string]::IsNullOrWhiteSpace($PlanFile)) {
+        $script:PlanFile = Assert-RiseNewPlanPath -Path $PlanFile
+    }
+    if (-not [string]::IsNullOrWhiteSpace($IdentityExceptionsFile)) {
+        $IdentityExceptionsFile = Assert-RisePathOutsideRepository `
+            -Path $IdentityExceptionsFile
+        if (-not (
+            Test-Path -LiteralPath $IdentityExceptionsFile -PathType Leaf
+        )) {
+            throw '-IdentityExceptionsFile bestaat niet.'
+        }
+        [void] (Get-RiseIdentityExceptions)
+    }
+    if ($GitHubRepository -notmatch '^[^/\s]+/[^/\s]+$') {
+        throw '-GitHubRepository moet de vorm owner/repository hebben.'
+    }
+    Assert-RiseCommandAvailable -Name 'az'
+    Assert-RiseCommandAvailable -Name 'gh'
+
+    $subscription = Get-RiseBootstrapAz -Arguments @(
+        'rest',
+        '--method', 'get',
+        '--url',
+        "${script:ArmSubscriptionUri}?api-version=2022-12-01",
+        '--output', 'json'
+    )
+    $target = Assert-RiseLiveSubscription `
+        -SubscriptionId $SubscriptionId `
+        -AllowedEntry $allowed `
+        -LiveSubscription $subscription.Data
+    $script:BootstrapTarget = $target
+    $context = Get-RiseBootstrapContext -Target $target
+    $firstPlan = Get-RiseBootstrapPlan
+    $firstDocument = Get-RisePlanDocument `
+        -PlanItems $firstPlan.PlanItems `
+        -Context $context
+    if (-not [string]::IsNullOrWhiteSpace($PlanFile)) {
+        Write-RisePlanFile `
+            -Path $script:PlanFile `
+            -PlanItems $firstPlan.PlanItems `
+            -PlanHash $firstDocument.Hash `
+            -Context $context
+    }
+    if (-not $Execute) {
+        Show-RisePlan `
+            -PlanItems $firstPlan.PlanItems `
+            -PlanHash $firstDocument.Hash
+        'Dry run: er is niets gewijzigd in Azure of GitHub. Als -PlanFile is opgegeven, is een nieuw planbestand buiten de repository geschreven. Azure CLI kan op deze computer een opgeslagen toegangstoken vernieuwen.' |
+            Out-Host
+        if (@($firstPlan.PlanItems | Where-Object {
+            $_.Action -eq 'block'
+        }).Count -gt 0) {
+            return 1
+        }
+        return 0
+    }
+
+    $secondPlan = Get-RiseBootstrapPlan
+    $secondContext = Get-RiseBootstrapContext -Target $target
+    $secondDocument = Get-RisePlanDocument `
+        -PlanItems $secondPlan.PlanItems `
+        -Context $secondContext
+    if (-not $firstDocument.Hash.Equals(
+            $ConfirmPlanHash,
+            [StringComparison]::OrdinalIgnoreCase) -or
+        -not $secondDocument.Hash.Equals(
+            $ConfirmPlanHash,
+            [StringComparison]::OrdinalIgnoreCase) -or
+        -not $firstDocument.Hash.Equals(
+            $secondDocument.Hash,
+            [StringComparison]::Ordinal)) {
+        'De opgegeven hash komt niet overeen met het huidige plan, of het plan is tijdens de controle veranderd. Het script voert het plan niet uit. Maak een nieuwe dry run en gebruik de nieuwe hash.' |
+            Out-Host
+        return 1
+    }
+    if (@($secondPlan.PlanItems | Where-Object {
+        $_.Action -eq 'block'
+    }).Count -gt 0) {
+        'Installatie geweigerd: het plan bevat een geblokkeerde stap of onbeoordeelde identiteit. De installatie voert niets uit. Herstel de genoemde oorzaak en maak een nieuwe dry run.' |
+            Out-Host
+        return 1
+    }
+
+    $created = [System.Collections.Generic.List[string]]::new()
+    try {
+        Invoke-RiseBootstrapPlan -Plan $secondPlan -Created $created
+    }
+    catch {
+        'Installatie gestopt. Het script ruimt de al gemaakte objecten niet automatisch op. Hieronder staan de objecten die het al kent, gevonden of gemaakt:' |
+            Out-Host
+        foreach ($name in $created | Sort-Object -Unique) {
+            "  $name" | Out-Host
+        }
+        'Het overzicht is geen bewijs dat er verder niets is aangemaakt.' |
+            Out-Host
+        'De technische foutdetails zijn niet getoond, omdat ze gevoelige gegevens kunnen bevatten. Gebruik een nieuwe dry run voor de vervolgcontrole.' |
+            Out-Host
+        return 1
+    }
+
+    $postPlan = Get-RiseBootstrapPlan
+    $remaining = @($postPlan.PlanItems | Where-Object {
+        $_.Action -in @(
+            'block',
+            'create',
+            'register'
+        )
+    })
+    if ($remaining.Count -gt 0) {
+        foreach ($item in $remaining | Sort-Object Type, Identifier) {
+            "Nog niet klaar: $($item.Type) $($item.Identifier). De benodigde actie of controle is nog niet afgerond." |
+                Out-Host
+        }
+        'De installatie is niet volledig afgerond. Controleer de onderdelen die hierboven staan voordat je een nieuw plan maakt.' |
+            Out-Host
+        return 3
+    }
+    'Installatie afgerond: de toewijzing bestaat. Of de pipeline-identiteit werkt, moet blijken uit P-13; voor Image Builder geldt P-12. Bestaande objecten zijn niet dubbel gemaakt.' |
+        Out-Host
+    return 0
+}
+
+$exitCode = 1
+try {
+    $exitCode = Invoke-RiseBootstrapMain
+}
+catch {
+    'Fout: de installatie kon het plan niet veilig afronden. De foutdetails zijn niet op het scherm getoond. Controleer de genoemde onderdelen en maak een nieuwe dry run.' |
+        Out-Host
+    $exitCode = 1
+}
+if ($MyInvocation.InvocationName -eq '.') {
+    $global:RISE_SCRIPT_EXIT_CODE = $exitCode
+}
+else {
+    exit $exitCode
+}

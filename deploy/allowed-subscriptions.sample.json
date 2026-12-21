@@ -1,0 +1,8 @@
+[
+  {
+    "subscriptionId": "00000000-0000-0000-0000-000000000000",
+    "displayName": "voorbeeld-subscription",
+    "directoryTenantId": "00000000-0000-0000-0000-000000000000",
+    "githubRepository": "owner/repository"
+  }
+]

@@ -1,0 +1,1415 @@
+[CmdletBinding()]
+param()
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+Initialize-TestRuntime
+
+try {
+function Read-Plan {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Run
+    )
+
+    return Get-Content -LiteralPath $Run.PlanPath -Raw | ConvertFrom-Json
+}
+
+function Get-PlanItem {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Plan,
+
+        [Parameter(Mandatory)]
+        [string] $Type,
+
+        [Parameter(Mandatory)]
+        [string] $Identifier
+    )
+
+    return @($Plan.items | Where-Object {
+        $_.type -eq $Type -and $_.identifier -eq $Identifier
+    }) | Select-Object -First 1
+}
+
+Invoke-RiseTest -Name 'Bootstrap: lege omgeving wordt volledig gepland' -Action {
+    Reset-FakeBootstrapCloud
+    $run = Invoke-BootstrapScript -PlanName 'empty.json'
+    Assert-Equal 0 $run.ExitCode 'lege dry run'
+    $plan = Read-Plan -Run $run
+    foreach ($typeAndName in @(
+        @('GitHubEnvironment', 'azure-proof'),
+        @('ResourceGroup', 'rg-rise-identity-we'),
+        @('ManagedIdentity', 'id-rise-proof'),
+        @('FederatedCredential', 'fic-rise-azure-proof#a5f2849abfcb'),
+        @('RoleDefinition', 'RISE Proof Contributor'),
+        @('Lock', 'rg-rise-identity-we/lock-rise-identity'),
+        @('PolicyDefinition', 'rise-deny-vm-outside-allowed-regions'),
+        @('PolicyAssignment', 'rise-allowed-locations'),
+        @('ResourceGroup', 'rg-rise-aib-we'),
+        @('ManagedIdentity', 'id-rise-aib'),
+        @('Lock', 'rg-rise-aib-we/lock-rise-aib')
+    )) {
+        $item = Get-PlanItem `
+            -Plan $plan `
+            -Type $typeAndName[0] `
+            -Identifier $typeAndName[1]
+        Assert-True -Condition ($null -ne $item) `
+            -Message "plan bevat $($typeAndName -join '/')"
+        Assert-True -Condition (
+            $item.action -in @('create', 'update', 'set')
+        ) -Message "$($typeAndName[1]) wordt gemaakt"
+    }
+}
+
+Invoke-RiseTest -Name 'Bootstrap: tweede run op volledige omgeving doet niets' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $run = Invoke-BootstrapScript -PlanName 'full.json'
+    $plan = Read-Plan -Run $run
+    Assert-Equal 0 $run.ExitCode 'volledige omgeving is idempotent'
+    $changes = @($plan.items | Where-Object {
+        $_.action -in @(
+            'create',
+            'update',
+            'register',
+            'block'
+        )
+    })
+    Assert-Equal 0 $changes.Count 'volledige omgeving maakt alleen de drie secrets opnieuw'
+    Assert-Equal 3 @(
+        $plan.items | Where-Object { $_.action -eq 'set' }
+    ).Count 'drie secrets worden bij Execute altijd opnieuw gezet'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: uitvoering volgt veilige volgorde' -Action {
+    Reset-FakeBootstrapCloud
+    $dry = Invoke-BootstrapScript -PlanName 'order.json'
+    $plan = Read-Plan -Run $dry
+    $global:RISE_FAKE.Calls.Clear()
+    $global:RISE_FAKE.GhCalls.Clear()
+    $run = Invoke-BootstrapScript `
+        -PlanName 'order-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'bootstrap-uitvoering slaagt'
+    $commands = @(
+        $global:RISE_FAKE.Calls |
+            ForEach-Object { $_ -join ' ' }
+    )
+    $ghCommands = @(
+        $global:RISE_FAKE.GhCalls |
+            ForEach-Object { $_ -join ' ' }
+    )
+    Assert-True -Condition (
+        @($ghCommands | Where-Object {
+            $_ -like 'api --method PUT repos/*/environments/*'
+        }).Count -gt 0
+    ) 'GitHub-environment staat eerst in de uitvoering'
+    Assert-Sequence -Commands $commands -ExpectedInOrder @(
+        'group create --name rg-rise-identity-we',
+        'identity create --resource-group rg-rise-identity-we --name id-rise-proof',
+        'identity federated-credential create',
+        'role definition create',
+        'role assignment create',
+        'lock create --name lock-rise-identity',
+        'policy definition create',
+        'policy assignment create',
+        'group create --name rg-rise-aib-we',
+        'identity create --resource-group rg-rise-aib-we --name id-rise-aib',
+        'lock create --name lock-rise-aib',
+        'provider register'
+    ) 'Azure-volgorde volgt het veiligheidspatroon'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: Contributor ontvangt de zes uitsluitingen' -Action {
+    Reset-FakeBootstrapCloud
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'roles.json')
+    [void] (Invoke-BootstrapScript `
+        -PlanName 'roles-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256)
+    $proofRole = @(
+        $global:RISE_FAKE.Roles |
+            Where-Object { $_.roleName -eq 'RISE Proof Contributor' }
+    ) | Select-Object -First 1
+    Assert-True -Condition ($null -ne $proofRole) 'proof-rol bestaat'
+    $actual = @(
+        $proofRole.permissions[0].notActions
+    )
+    $required = @(
+        'Microsoft.Authorization/*/Write',
+        'Microsoft.Authorization/*/Delete',
+        'Microsoft.ManagedIdentity/userAssignedIdentities/write',
+        'Microsoft.ManagedIdentity/userAssignedIdentities/delete',
+        'Microsoft.ManagedIdentity/userAssignedIdentities/assign/action',
+        'Microsoft.ManagedIdentity/userAssignedIdentities/*/assign/action',
+        'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write',
+        'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/delete'
+    )
+    foreach ($action in $required) {
+        Assert-True -Condition ($action -in $actual) `
+            -Message "NotAction bevat $action"
+    }
+    Assert-True -Condition (
+        $proofRole.description.StartsWith('RISE-OWNED')
+    ) 'rol heeft RISE-kenmerk'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: beleid is smal, getagd en regiospecifiek' -Action {
+    $path = Join-Path $script:RepositoryRoot `
+        'deploy\bootstrap\policy\rise-deny-vm-outside-allowed-regions.json'
+    $policy = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $json = ConvertTo-RiseCanonicalJson -Value $policy
+    Assert-Equal 'Indexed' $policy.mode 'mode Indexed'
+    Assert-True -Condition (
+        $policy.description.StartsWith('RISE-OWNED')
+    ) 'definitie heeft RISE-kenmerk'
+    $conditions = @($policy.policyRule.if.allOf)
+    Assert-Equal 3 $conditions.Count 'precies drie voorwaarden'
+    Assert-True -Condition (
+        @($conditions | Where-Object {
+            $_.field -eq 'type' -and
+            $_.equals -eq 'Microsoft.Compute/virtualMachines'
+        }).Count -eq 1
+    ) 'VM-typevoorwaarde'
+    Assert-True -Condition (
+        @($conditions | Where-Object {
+            $_.field -eq "tags['workload']" -and
+            $_.equals -eq 'rise'
+        }).Count -eq 1
+    ) 'workload-tagvoorwaarde'
+    Assert-True -Condition (
+        @($conditions | Where-Object {
+            $_.field -eq 'location' -and
+            $_.notIn -eq "[parameters('allowedLocations')]"
+        }).Count -eq 1
+    ) 'locatievoorwaarde'
+    Assert-Equal 'deny' $policy.policyRule.then.effect 'effect deny'
+    Reset-FakeBootstrapCloud
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'policy-execute-plan.json')
+    $run = Invoke-BootstrapScript `
+        -PlanName 'policy-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'beleid kan worden gemaakt'
+    $assignment = $global:RISE_FAKE.PolicyAssignments[0]
+    Assert-Equal 'Default' $assignment.enforcementMode 'enforcement Default'
+    Assert-Equal 0 @($assignment.notScopes).Count 'geen notScopes'
+    $locations = @(
+        $assignment.parameters.allowedLocations.value
+    )
+    Assert-Equal 3 $locations.Count 'precies drie regio''s'
+    $expectedLocations = @(
+        'westeurope',
+        'swedencentral',
+        'germanywestcentral'
+    )
+    Assert-True -Condition (
+        @(
+            $expectedLocations |
+                Where-Object { $_ -in $locations }
+        ).Count -eq 3 -and $locations.Count -eq 3
+    ) 'exacte toegestane regio''s'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: zeven providers worden gecontroleerd' -Action {
+    Reset-FakeBootstrapCloud
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'providers.json')
+    $providers = @($plan.items | Where-Object { $_.type -eq 'Provider' })
+    Assert-Equal 7 $providers.Count 'alle zeven providers worden gecontroleerd'
+    $names = @($providers.identifier | Sort-Object)
+    Assert-True -Condition (
+        'Microsoft.Storage' -in $names -and
+        'Microsoft.Compute' -in $names -and
+        'Microsoft.Network' -in $names
+    ) 'ook bestaande providers worden gecontroleerd'
+    Assert-Equal 4 @(
+        $providers | Where-Object { $_.action -eq 'register' }
+    ).Count 'ontbrekende providers worden geregistreerd'
+    Assert-Equal 3 @(
+        $providers | Where-Object { $_.action -eq 'existing' }
+    ).Count 'drie reeds geregistreerde providers blijven existing'
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls |
+            Where-Object {
+                ($_ -join ' ') -like 'provider register *'
+            }
+    ).Count 'dry run registreert niets'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: secrets alleen via standaardinvoer' -Action {
+    Reset-FakeBootstrapCloud
+    $dry = Invoke-BootstrapScript -PlanName 'secrets-plan.json'
+    $plan = Read-Plan -Run $dry
+    $run = Invoke-BootstrapScript `
+        -PlanName 'secrets-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'secrets kunnen worden gezet'
+    $secretCalls = @(
+        $global:RISE_FAKE.GhCalls |
+            Where-Object {
+                $_.Count -gt 1 -and $_[0] -eq 'secret' -and $_[1] -eq 'set'
+            }
+    )
+    Assert-Equal 3 $secretCalls.Count 'drie environment-secrets'
+    foreach ($call in $secretCalls) {
+        Assert-True -Condition (
+            -not ($call -contains 'client-proof') -and
+            -not ($call -contains
+                '00000000-0000-0000-0000-000000000000')
+        ) 'geen ID of clientwaarde op de opdrachtregel'
+    }
+    $secretInputs = @(
+        $global:RISE_FAKE.GhInput |
+            Where-Object { $_ -match 'client-id-rise-proof|00000000-' }
+    )
+    Assert-Equal 3 $secretInputs.Count 'waarden gaan via standaardinvoer'
+    Assert-True -Condition (
+        -not $run.Output.Contains('client-proof')
+    ) 'geen secret op console-uitvoer'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: deterministische role assignment-namen' -Action {
+    Reset-FakeBootstrapCloud
+    $dry = Invoke-BootstrapScript -PlanName 'assignment-plan.json'
+    $plan = Read-Plan -Run $dry
+    [void] (Invoke-BootstrapScript `
+        -PlanName 'assignment-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256)
+    Assert-Equal 2 $global:RISE_FAKE.RoleAssignments.Count `
+        -Message 'proof en Managed Identity Operator bestaan; gallery ontbreekt bewust'
+    foreach ($assignment in $global:RISE_FAKE.RoleAssignments) {
+        $expected = Get-RiseDeterministicGuid `
+            -Value "$($assignment.scope)|$($assignment.roleDefinitionName)|$($assignment.principalId)"
+        Assert-Equal $expected $assignment.name `
+            -Message 'naam is GUID over scope, rol en principal'
+        Assert-True -Condition (
+            $assignment.description.StartsWith('RISE-OWNED')
+        ) 'toewijzing heeft RISE-kenmerk'
+    }
+}
+
+Invoke-RiseTest -Name 'Bootstrap: rechten vooraf kunnen blokkeren' -Action {
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.Permissions = @(
+        [pscustomobject]@{
+            actions = @('*')
+            notActions = @('Microsoft.Authorization/locks/write')
+        }
+    )
+    $dry = Invoke-BootstrapScript -PlanName 'rights.json'
+    $plan = Read-Plan -Run $dry
+    $item = Get-PlanItem `
+        -Plan $plan `
+        -Type 'Lock' `
+        -Identifier 'rg-rise-aib-we/lock-rise-aib'
+    Assert-Equal 'block' $item.action 'locks/write ontbreekt'
+    Assert-Equal 1 $dry.ExitCode 'rechtblokkerende dry run weigert'
+    $before = $global:RISE_FAKE.Calls.Count
+    $run = Invoke-BootstrapScript `
+        -PlanName 'rights-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 1 $run.ExitCode 'uitvoering met block weigert'
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls[$before..(
+            $global:RISE_FAKE.Calls.Count - 1)] |
+            Where-Object {
+                ($_ -join ' ') -match
+                    ' (create|update|register|delete) '
+            }
+    ).Count 'geen schrijfactie na rechtblok'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: uitzonderingen zijn per identiteit en scope' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $foreignGroup = 'rg-shared'
+    $global:RISE_FAKE.Identities[$foreignGroup] =
+        [System.Collections.Generic.List[object]]::new()
+    $foreign = [pscustomobject]@{
+        id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/$foreignGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities/foreign-id"
+        name = 'foreign-id'
+        resourceGroup = $foreignGroup
+        principalId = 'principal-foreign'
+        tags = @{}
+    }
+    $global:RISE_FAKE.Identities[$foreignGroup].Add($foreign)
+    $global:RISE_FAKE.RoleAssignments.Add(
+        [pscustomobject]@{
+            id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleAssignments/foreign'
+            name = 'foreign-assignment'
+            roleDefinitionId =
+                '/providers/Microsoft.Authorization/roleDefinitions/owner'
+            roleDefinitionName = 'Owner'
+            principalId = 'principal-foreign'
+            principalType = 'ServicePrincipal'
+            scope =
+                '/subscriptions/00000000-0000-0000-0000-000000000000'
+            description = 'external'
+        })
+    $blocked = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'exception-blocked.json')
+    $acceptance = Get-PlanItem `
+        -Plan $blocked `
+        -Type 'IdentityAcceptance' `
+        -Identifier 'foreign-id'
+    Assert-Equal 'block' $acceptance.action 'zonder scope-uitzondering stoppen'
+
+    $file = Get-TestRuntimePath -Name 'identity-exceptions.json'
+    $assignmentHash = Get-RiseSha256 `
+        -Text (ConvertTo-RiseCanonicalJson -Value @(
+            [ordered]@{
+                role = 'Owner'
+                scope =
+                    '/subscriptions/00000000-0000-0000-0000-000000000000'
+                condition = ''
+            }
+        ))
+    @(
+        @{
+            identityResourceId = $foreign.id
+            assignmentHash = $assignmentHash
+        }
+    ) | ConvertTo-Json -Depth 5 |
+        Set-Content -LiteralPath $file -Encoding utf8NoBOM
+    $accepted = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'exception-accepted.json' `
+        -IdentityExceptionsFile $file)
+    Assert-Equal 'show' (
+        Get-PlanItem `
+            -Plan $accepted `
+            -Type 'IdentityException' `
+            -Identifier 'foreign-id'
+    ).action 'exacte identiteit plus scope accepteert'
+    Assert-True -Condition (
+        (Get-PlanItem `
+            -Plan $accepted `
+            -Type 'IdentityException' `
+            -Identifier 'foreign-id').reason -like '*bewijst geen isolatie*'
+    ) 'melding vermeldt geen isolatiebewijs'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: verkeerde hash schrijft niets' -Action {
+    Reset-FakeBootstrapCloud
+    $run = Invoke-BootstrapScript `
+        -PlanName 'wrong-hash.json' `
+        -Execute `
+        -ConfirmPlanHash ('0' * 64)
+    Assert-Equal 1 $run.ExitCode 'hash mismatch'
+    $mutations = @(
+        $global:RISE_FAKE.Calls |
+            Where-Object {
+                $line = $_ -join ' '
+                $line -match
+                    ' (create|update|register|delete) '
+            }
+    )
+    Assert-Equal 0 $mutations.Count 'geen Azure-wijziging'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: mislukte stap meldt wat al bestaat' -Action {
+    Reset-FakeBootstrapCloud
+    $dry = Invoke-BootstrapScript -PlanName 'failure-plan.json'
+    $plan = Read-Plan -Run $dry
+    $global:RISE_FAKE.FailAzPrefix = 'lock create --name lock-rise-identity'
+    $transcript = Get-TestRuntimePath -Name 'failure-output.txt'
+    Start-Transcript -Path $transcript -Force | Out-Null
+    try {
+        $run = Invoke-BootstrapScript `
+            -PlanName 'failure-execute.json' `
+            -Execute `
+            -ConfirmPlanHash $plan.sha256
+    }
+    finally {
+        Stop-Transcript | Out-Null
+    }
+    Assert-Equal 1 $run.ExitCode 'mislukte stap stopt netjes'
+    $text = Get-Content -LiteralPath $transcript -Raw
+    Assert-True -Condition (
+        $text -like '*GitHub environment azure-proof*' -and
+        $text -like '*resource group rg-rise-identity-we*'
+    ) 'rapport noemt al gemaakte onderdelen'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: allowlist en planpad beschermen' -Action {
+    Reset-FakeBootstrapCloud
+    $run = Invoke-BootstrapScript `
+        -PlanName 'subscription.json' `
+        -SubscriptionId '00000000-0000-0000-0000-000000000999'
+    Assert-Equal 1 $run.ExitCode 'niet-toegestane subscription'
+    Assert-Equal 0 $global:RISE_FAKE.Calls.Count 'geen az vóór allowlist'
+
+    Reset-FakeBootstrapCloud
+    $arguments = @{
+        SubscriptionId =
+            '00000000-0000-0000-0000-000000000000'
+        AllowedSubscriptionsFile = New-TestAllowedSubscriptions
+        GitHubRepository = 'owner/repository'
+        OwnerGitHubLogin = 'owner'
+        PlanFile = Join-Path $script:RepositoryRoot `
+            'deploy\tests\forbidden-bootstrap-plan.json'
+    }
+    $global:RISE_SCRIPT_EXIT_CODE = 1
+    [void] (. (Join-Path $script:RepositoryRoot `
+        'deploy\bootstrap\Install-RiseAzure.ps1') @arguments *>&1)
+    Assert-Equal 1 $global:RISE_SCRIPT_EXIT_CODE 'plan in repo weigeren'
+}
+
+Invoke-RiseTest -Name 'Bootstrap: alle az-aanroepen hebben subscription' -Action {
+    Reset-FakeBootstrapCloud
+    [void] (Invoke-BootstrapScript -PlanName 'subscription-option.json')
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls |
+            Where-Object { $_ -notcontains '--subscription' }
+    ).Count 'elke az-aanroep heeft --subscription'
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls |
+            Where-Object {
+                ($_ -join ' ') -match '(^|\s)account set(\s|$)'
+            }
+    ).Count 'geen account set'
+}
+
+Invoke-RiseTest -Name 'B16: existing objects are never claimed or updated' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $group = @(
+        $global:RISE_FAKE.Groups |
+            Where-Object { $_.name -eq 'rg-rise-identity-we' }
+    )[0]
+    $group.tags = @{}
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'existing-group.json')
+    $item = Get-PlanItem `
+        -Plan $plan `
+        -Type 'ResourceGroup' `
+        -Identifier 'rg-rise-identity-we'
+    Assert-Equal 'block' $item.action 'missing tag blocks takeover'
+
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.Identities['rg-rise-aib-we'][0].tags = @{}
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'existing-identity.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'ManagedIdentity' `
+            -Identifier 'id-rise-aib'
+    ).action 'identity is not retagged'
+
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.Roles[0].description = 'foreign role'
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'existing-role.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'RoleDefinition' `
+            -Identifier 'RISE Proof Contributor'
+    ).action 'foreign role is not overwritten'
+}
+
+Invoke-RiseTest -Name 'B17: bootstrap never deletes assignments or locks' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.RoleAssignments[0].description = ''
+    $global:RISE_FAKE.Locks['rg-rise-aib-we'][0].level = 'ReadOnly'
+    $dry = Invoke-BootstrapScript -PlanName 'no-delete.json'
+    $plan = Read-Plan -Run $dry
+    Assert-True -Condition (
+        @($plan.items | Where-Object {
+            $_.type -in @('RoleAssignment', 'Lock') -and
+            $_.action -eq 'block'
+        }).Count -ge 2
+    ) 'mismatches block'
+    $global:RISE_FAKE.Calls.Clear()
+    $run = Invoke-BootstrapScript `
+        -PlanName 'no-delete-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 1 $run.ExitCode 'block refuses execution'
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls |
+            Where-Object {
+                ($_ -join ' ') -match
+                    ' (delete|update) '
+            }
+    ).Count 'no installation delete/update'
+}
+
+Invoke-RiseTest -Name 'B18: existing environment needs exact reviewer and branch policy' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.GitHubEnvironment.protection_rules[0].reviewers += @{
+        type = 'User'
+        reviewer = @{ id = 99 }
+    }
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'environment-reviewer.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'GitHubEnvironment' `
+            -Identifier 'azure-proof'
+    ).action 'extra reviewer blocks existing environment'
+
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.GitHubBranchPolicies = @(
+        [pscustomobject]@{
+            id = 1
+            name = 'main'
+            type = 'tag'
+        }
+    )
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'environment-tag.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'GitHubEnvironment' `
+            -Identifier 'azure-proof'
+    ).action 'main tag is not the branch'
+
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.GitHubBranchPolicies +=
+        [pscustomobject]@{ id = 2; name = 'release'; type = 'branch' }
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'environment-pages.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'GitHubEnvironment' `
+            -Identifier 'azure-proof'
+    ).action 'second policy blocks without deletion'
+
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.GitHubEnvironment.Remove('can_admins_bypass')
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'environment-bypass-unknown.json')
+    Assert-True -Condition (
+        (Get-PlanItem `
+            -Plan $plan `
+            -Type 'GitHubEnvironment' `
+            -Identifier 'azure-proof').action -eq 'existing'
+    ) 'unreadable admin bypass is a report restriction, not a plan block'
+}
+
+Invoke-RiseTest -Name 'B19: Lighthouse assignments use delegated identity and read back' -Action {
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.LighthouseSucceeded = $true
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId = $global:RISE_FAKE.ArmTokenTenant
+        }
+    )
+    $dry = Invoke-BootstrapScript -PlanName 'lighthouse-plan.json'
+    $plan = Read-Plan -Run $dry
+    $run = Invoke-BootstrapScript `
+        -PlanName 'lighthouse-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'Lighthouse bootstrap succeeds'
+    $puts = @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            $line = $_ -join ' '
+            $line -like
+                'rest --method put *roleAssignments*'
+        }
+    )
+    Assert-Equal 2 $puts.Count 'two UAMI assignments use REST PUT'
+    foreach ($assignment in @(
+        $global:RISE_FAKE.RoleAssignments
+    )) {
+        Assert-True -Condition (
+            -not [string]::IsNullOrWhiteSpace(
+                $assignment.delegatedManagedIdentityResourceId)
+        ) 'delegatedManagedIdentityResourceId is read back'
+    }
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId =
+                '00000000-0000-0000-0000-000000000022'
+        }
+    )
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'lighthouse-nonmatching-tenant.json')
+    $blocked = @(
+        $plan.items |
+            Where-Object {
+                $_.type -eq 'RoleAssignment' -and
+                $_.action -eq 'block'
+            }
+    )
+    Assert-Equal 2 $blocked.Count `
+        'non-matching object tenant leaves the route unknown and blocks'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{}
+    )
+    $missingTenant = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'lighthouse-missing-tenant.json'
+    )
+    Assert-Equal 2 @(
+        $missingTenant.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and
+            $_.action -eq 'block'
+        }
+    ).Count 'managedByTenants object without tenantId blocks'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{ tenantId = 'niet-een-guid' }
+    )
+    $invalidTenant = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'lighthouse-invalid-tenant.json'
+    )
+    Assert-Equal 2 @(
+        $invalidTenant.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and
+            $_.action -eq 'block'
+        }
+    ).Count 'invalid tenantId is unknown, not silently ignored'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000000'
+    $sameTenant = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'lighthouse-same-tenant-object.json'
+    )
+    Assert-Equal 2 @(
+        $sameTenant.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and
+            $_.action -eq 'create'
+        }
+    ).Count 'equal tenant uses the ordinary route'
+    Assert-Equal 0 @(
+        $sameTenant.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and
+            $_.action -eq 'block'
+        }
+    ).Count 'equal tenant is not blocked by managedByTenants'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        $global:RISE_FAKE.ArmTokenTenant
+    )
+    $legacyText = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'lighthouse-legacy-text.json'
+    )
+    Assert-Equal 0 @(
+        $legacyText.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and
+            $_.action -eq 'block'
+        }
+    ).Count 'legacy text tenant remains accepted'
+}
+
+Invoke-RiseTest -Name 'B20: Image Builder role requires exact gallery scopes' -Action {
+    Reset-FakeBootstrapCloud
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'gallery-none.json')
+    Assert-Equal 'show' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'GalleryAssignment' `
+            -Identifier 'id-rise-aib'
+    ).action 'missing gallery scope is reported and skipped'
+
+    $gallery = New-FakeObject `
+        -Name 'rg-gallery' `
+        -Id '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-gallery'
+    $global:RISE_FAKE.Groups.Add($gallery)
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'gallery-one.json' `
+        -GalleryResourceGroup @('rg-gallery'))
+    $galleryItems = @(
+        $plan.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and
+            $_.identifier -like 'RISE Image Builder@id-rise-aib*'
+        }
+    )
+    Assert-Equal 1 $galleryItems.Count 'exactly one gallery assignment'
+    Assert-Equal 0 @(
+        $galleryItems | Where-Object {
+            $_.identifier -like '*rg-rise-aib-we*'
+        }
+    ).Count 'identity group is never a silent gallery scope'
+
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'gallery-missing.json' `
+        -GalleryResourceGroup @('rg-gallery-missing'))
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'GalleryAssignment' `
+            -Identifier 'rg-gallery-missing'
+    ).action 'unknown gallery scope blocks'
+}
+
+Invoke-RiseTest -Name 'B21: OIDC subject requires complete immutable configuration' -Action {
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.GitHubOidc.Remove('use_immutable_subject')
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'oidc-missing.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'FederatedSubject' `
+            -Identifier 'fic-rise-azure-proof'
+    ).action 'missing immutable field blocks'
+
+    Reset-FakeBootstrapCloud
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'oidc-override-mismatch.json' `
+        -FederatedSubject 'repo:wrong/repo:environment:azure-proof')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'FederatedSubject' `
+            -Identifier 'fic-rise-azure-proof'
+    ).action 'override must match repository and environment'
+
+    Reset-FakeBootstrapCloud
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'oidc-override-numeric-mismatch.json' `
+        -FederatedSubject 'repo:owner@271/repository@315:environment:azure-proof')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'FederatedSubject' `
+            -Identifier 'fic-rise-azure-proof'
+    ).action 'numeric override must match the read repository IDs'
+}
+
+Invoke-RiseTest -Name 'B22: identity observations are keyed by resource ID and assignment scope' -Action {
+    Reset-FakeBootstrapCloud -Full
+    foreach ($suffix in @('one', 'two')) {
+        $group = "foreign-$suffix"
+        $global:RISE_FAKE.Identities[$group] =
+            [System.Collections.Generic.List[object]]::new()
+        $global:RISE_FAKE.Identities[$group].Add(
+            [pscustomobject]@{
+                id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/$group/providers/Microsoft.ManagedIdentity/userAssignedIdentities/shared-name"
+                name = 'shared-name'
+                principalId = "principal-$suffix"
+                tags = @{}
+            })
+        $global:RISE_FAKE.RoleAssignments.Add(
+            [pscustomobject]@{
+                id = "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleAssignments/foreign-$suffix"
+                name = "foreign-$suffix"
+                roleDefinitionId = '/roleDefinitions/foreign'
+                roleDefinitionName = 'Contributor'
+                principalId = "principal-$suffix"
+                scope =
+                    '/subscriptions/00000000-0000-0000-0000-000000000000'
+                condition = if ($suffix -eq 'one') { 'condition-one' } else { 'condition-two' }
+                description = 'external'
+            })
+    }
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'identity-full-id.json')
+    $observations = @(
+        $plan.items | Where-Object {
+            $_.type -eq 'IdentityObservation' -and
+            $_.identifier -like 'shared-name#*'
+        }
+    )
+    Assert-Equal 2 $observations.Count 'duplicate names remain two identities'
+    Assert-Equal 2 @(
+        $plan.items | Where-Object {
+            $_.type -eq 'IdentityAcceptance' -and
+            $_.action -eq 'block'
+        }
+    ).Count 'each identity scope is independently blocked'
+}
+
+Invoke-RiseTest -Name 'B23-B24: providers seven, no wait, secrets always set' -Action {
+    Reset-FakeBootstrapCloud
+    $dry = Invoke-BootstrapScript -PlanName 'providers-seven.json'
+    $plan = Read-Plan -Run $dry
+    Assert-Equal 7 @(
+        $plan.items | Where-Object { $_.type -eq 'Provider' }
+    ).Count 'all seven providers are checked'
+    $run = Invoke-BootstrapScript `
+        -PlanName 'providers-seven-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'registration and secrets finish'
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls |
+            Where-Object {
+                $_ -contains '--wait'
+            }
+    ).Count 'provider registration never uses unbounded --wait'
+    Assert-Equal 3 @(
+        $global:RISE_FAKE.GhCalls |
+            Where-Object {
+                $_.Count -gt 1 -and
+                $_[0] -eq 'secret' -and
+                $_[1] -eq 'set'
+            }
+    ).Count 'all three secrets are set every Execute'
+
+    foreach ($state in @('Registering', 'Onbekend')) {
+        Reset-FakeBootstrapCloud
+        $global:RISE_FAKE.Providers[
+            'Microsoft.DesktopVirtualization'] = $state
+        $plan = Read-Plan -Run (Invoke-BootstrapScript `
+            -PlanName "provider-$state.json")
+        Assert-Equal 'block' (
+            Get-PlanItem `
+                -Plan $plan `
+                -Type 'Provider' `
+                -Identifier 'Microsoft.DesktopVirtualization'
+        ).action "$state wordt apart gemeld en niet vrijgegeven"
+    }
+}
+
+Invoke-RiseTest -Name 'B25: bootstrap plan file is optional and CreateNew' -Action {
+    Reset-FakeBootstrapCloud
+    $arguments = @{
+        SubscriptionId =
+            '00000000-0000-0000-0000-000000000000'
+        AllowedSubscriptionsFile = New-TestAllowedSubscriptions
+        GitHubRepository = 'owner/repository'
+        OwnerGitHubLogin = 'owner'
+    }
+    $global:RISE_SCRIPT_EXIT_CODE = 1
+    [void] (. (Join-Path $script:RepositoryRoot `
+        'deploy\bootstrap\Install-RiseAzure.ps1') @arguments *>&1)
+    Assert-Equal 0 $global:RISE_SCRIPT_EXIT_CODE `
+        'no PlanFile is required'
+
+    $existing = Get-TestRuntimePath -Name 'bootstrap-existing.json'
+    'existing' | Set-Content -LiteralPath $existing -Encoding utf8NoBOM
+    $arguments.PlanFile = $existing
+    $global:RISE_SCRIPT_EXIT_CODE = 1
+    [void] (. (Join-Path $script:RepositoryRoot `
+        'deploy\bootstrap\Install-RiseAzure.ps1') @arguments *>&1)
+    Assert-Equal 1 $global:RISE_SCRIPT_EXIT_CODE `
+        'existing plan is not overwritten'
+}
+
+Invoke-RiseTest -Name 'R3 B10/B12: allowlist and GitHub read state block writes' -Action {
+    Reset-FakeBootstrapCloud
+    $allowed = New-TestAllowedSubscriptions `
+        -GitHubRepository 'owner/allowed'
+    $plan = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'r3-bootstrap-repository-binding.json' `
+            -AllowedSubscriptionsFile $allowed
+    )
+    Assert-True -Condition (
+        @($plan.items | Where-Object {
+            $_.type -in @('GitHubEnvironment', 'GitHubSecret') -and
+            $_.action -eq 'block'
+        }).Count -gt 0
+    ) 'allowlist mismatch blocks GitHub writes'
+    Assert-Equal 0 @($global:RISE_FAKE.GhCalls).Count `
+        'allowlist mismatch prevents every GitHub action'
+
+    foreach ($failure in @(
+        'HTTP 403: Forbidden',
+        'HTTP 503: temporary failure'
+    )) {
+        Reset-FakeBootstrapCloud
+        $global:RISE_FAKE.GhFailEnvironmentRead = $true
+        $global:RISE_FAKE.GhFailEnvironmentText = $failure
+        $dry = Invoke-BootstrapScript `
+            -PlanName "r3-github-read-$($failure.Substring(5,3)).json"
+        $plan = Read-Plan -Run $dry
+        Assert-Equal 'block' (
+            Get-PlanItem `
+                -Plan $plan `
+                -Type 'GitHubEnvironment' `
+                -Identifier 'azure-proof'
+        ).action "$failure never plans a create"
+        $global:RISE_FAKE.GhCalls.Clear()
+        [void] (Invoke-BootstrapScript `
+            -PlanName "r3-github-read-execute-$($failure.Substring(5,3)).json" `
+            -Execute `
+            -ConfirmPlanHash $plan.sha256)
+        Assert-Equal 0 @(
+            $global:RISE_FAKE.GhCalls |
+                Where-Object {
+                    ($_ -join ' ') -like
+                        'api --method PUT *environments*'
+                }
+        ).Count "$failure reaches no GitHub PUT"
+    }
+}
+
+Invoke-RiseTest -Name 'R3 B13: create-only recheck and REST preconditions' -Action {
+    Reset-FakeBootstrapCloud
+    $dry = Invoke-BootstrapScript `
+        -PlanName 'r3-create-race-plan.json'
+    $plan = Read-Plan -Run $dry
+    $global:RISE_FAKE.AppearGroupOnShow =
+        'rg-rise-identity-we'
+    $global:RISE_FAKE.Calls.Clear()
+    $run = Invoke-BootstrapScript `
+        -PlanName 'r3-create-race-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 1 $run.ExitCode `
+        'object appearing after hash blocks the create'
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls |
+            Where-Object {
+                ($_ -join ' ') -like
+                    'group create --name rg-rise-identity-we*'
+            }
+    ).Count 'upsert is not called after the object appears'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.LighthouseSucceeded = $true
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId = $global:RISE_FAKE.ArmTokenTenant
+        }
+    )
+    $dry = Invoke-BootstrapScript `
+        -PlanName 'r3-rest-precondition-plan.json'
+    $plan = Read-Plan -Run $dry
+    [void] (Invoke-BootstrapScript `
+        -PlanName 'r3-rest-precondition-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256)
+    $puts = @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            $line = $_ -join ' '
+            $line -like 'rest --method put *'
+        }
+    )
+    Assert-True -Condition ($puts.Count -gt 0) `
+        'the contract run reaches ARM PUT calls'
+    foreach ($put in $puts) {
+        Assert-True -Condition (
+            ($put -contains '--headers') -and
+            ($put -contains 'If-None-Match=*')
+        ) 'every ARM PUT has an If-None-Match create precondition'
+    }
+}
+
+Invoke-RiseTest -Name 'R3 B14: locks and policy use exact paths and complete fields' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.Locks['rg-rise-aib-we'].Clear()
+    $global:RISE_FAKE.Locks['rg-rise-aib-we'].Add(
+        [pscustomobject]@{
+            id = '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-rise-aib-we/providers/Microsoft.Compute/virtualMachines/child/providers/Microsoft.Authorization/locks/lock-rise-aib'
+            name = 'lock-rise-aib'
+            level = 'CanNotDelete'
+            notes = 'RISE-OWNED wrong scope'
+        })
+    $lockPlan = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'r3-lock-exact-scope.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $lockPlan `
+            -Type 'Lock' `
+            -Identifier 'rg-rise-aib-we/lock-rise-aib'
+    ).action 'same lock name on child scope blocks'
+
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.PolicyAssignments[0].id =
+        '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/other/providers/Microsoft.Authorization/policyAssignments/rise-allowed-locations'
+    $global:RISE_FAKE.PolicyAssignments[0].scope =
+        '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/other'
+    $policyPlan = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'r3-policy-exact-scope.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $policyPlan `
+            -Type 'PolicyAssignment' `
+            -Identifier 'rise-allowed-locations'
+    ).action 'group-scoped assignment is not the target'
+
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.PolicyDefinitions[0].id =
+        '/providers/Microsoft.Management/managementGroups/example/providers/Microsoft.Authorization/policyDefinitions/rise-deny-vm-outside-allowed-regions'
+    $definitionPlan = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'r3-policy-definition-scope.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $definitionPlan `
+            -Type 'PolicyDefinition' `
+            -Identifier `
+                'rise-deny-vm-outside-allowed-regions'
+    ).action 'same definition name at higher scope blocks'
+}
+
+Invoke-RiseTest -Name 'R5: existing budget requires rise-owned notification marker' -Action {
+    $budgetId =
+        '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Consumption/budgets/rise-proof-budget'
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.Budgets.Add(
+        [pscustomobject]@{
+            id = $budgetId
+            name = 'rise-proof-budget'
+            amount = 100
+            timeGrain = 'Monthly'
+            notifications = @{
+                Actual_GreaterThan_80_Percent = @{
+                    contactEmails = @('nep-budget-ontvanger')
+                }
+            }
+        })
+    $withoutMarker = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'budget-no-rise-owned-marker.json' `
+            -BudgetEmail 'nep-budget-ontvanger'
+    )
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $withoutMarker `
+            -Type 'Budget' `
+            -Identifier 'rise-proof-budget'
+    ).action 'same budget without marker is not owned'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.Budgets.Add(
+        [pscustomobject]@{
+            id = $budgetId
+            name = 'rise-proof-budget'
+            amount = 100
+            timeGrain = 'Monthly'
+            notifications = @{
+                'rise-owned-actual-80' = @{
+                    contactEmails = @('nep-budget-ontvanger')
+                }
+            }
+        })
+    $withMarker = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'budget-rise-owned-marker.json' `
+            -BudgetEmail 'nep-budget-ontvanger'
+    )
+    Assert-Equal 'existing' (
+        Get-PlanItem `
+            -Plan $withMarker `
+            -Type 'Budget' `
+            -Identifier 'rise-proof-budget'
+    ).action 'matching budget with marker is existing'
+
+    Reset-FakeBootstrapCloud
+    $create = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'budget-create-marker-plan.json' `
+            -BudgetEmail 'nep-budget-ontvanger'
+    )
+    Assert-Equal 'create' (
+        Get-PlanItem `
+            -Plan $create `
+            -Type 'Budget' `
+            -Identifier 'rise-proof-budget'
+    ).action 'missing matching budget is planned as create'
+    [void] (Invoke-BootstrapScript `
+        -PlanName 'budget-create-marker-execute.json' `
+        -BudgetEmail 'nep-budget-ontvanger' `
+        -Execute `
+        -ConfirmPlanHash $create.sha256)
+    Assert-True -Condition (
+        @(
+            $global:RISE_FAKE.Budgets[0].
+                properties.notifications.PSObject.Properties |
+                Where-Object { $_.Name.StartsWith('rise-owned-') }
+        ).Count -gt 0
+    ) 'created budget body contains rise-owned notification key'
+}
+
+Invoke-RiseTest -Name 'R3 B15: Lighthouse uses caller tenant facts and exact readback' -Action {
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.LighthouseSucceeded = $true
+    $sameTenant = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'r3-lighthouse-same-tenant.json')
+    [void] (Invoke-BootstrapScript `
+        -PlanName 'r3-lighthouse-same-tenant-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $sameTenant.sha256)
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like
+                'rest --method put *roleAssignments*'
+        }
+    ).Count 'same-tenant caller uses ordinary assignment calls'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{}
+    )
+    $incomplete = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'r3-lighthouse-incomplete.json')
+    Assert-Equal 2 @(
+        $incomplete.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and
+            $_.action -eq 'block'
+        }
+    ).Count 'managedByTenants with no tenantId blocks UAMI writes'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.LighthouseSucceeded = $true
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId = $global:RISE_FAKE.ArmTokenTenant
+        }
+    )
+    $dry = Invoke-BootstrapScript `
+        -PlanName 'r3-lighthouse-mismatch-plan.json'
+    $plan = Read-Plan -Run $dry
+    $global:RISE_FAKE.RoleAssignmentReadbackMismatch = $true
+    $run = Invoke-BootstrapScript `
+        -PlanName 'r3-lighthouse-mismatch-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 1 $run.ExitCode `
+        'delegated readback mismatch stops installation'
+}
+
+Invoke-RiseTest -Name 'R3 B16-B18: branch type, OIDC repository and assignment exceptions' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $global:RISE_FAKE.GitHubBranchPolicies[0].PSObject.Properties.Remove(
+        'type')
+    $branchPlan = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'r3-branch-type.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $branchPlan `
+            -Type 'GitHubEnvironment' `
+            -Identifier 'azure-proof'
+    ).action 'missing branch type is not accepted'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.GhFailRepositoryRead = $true
+    $oidc = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'r3-repository-read-failed.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $oidc `
+            -Type 'FederatedSubject' `
+            -Identifier 'fic-rise-azure-proof'
+    ).action 'failed repository read requires explicit subject'
+
+    Reset-FakeBootstrapCloud -Full
+    $foreignGroup = 'rg-exception'
+    $global:RISE_FAKE.Identities[$foreignGroup] =
+        [System.Collections.Generic.List[object]]::new()
+    $foreign = [pscustomobject]@{
+        id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/$foreignGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities/accepted"
+        name = 'accepted'
+        principalId = 'principal-accepted'
+        tags = @{}
+    }
+    $global:RISE_FAKE.Identities[$foreignGroup].Add($foreign)
+    $global:RISE_FAKE.RoleAssignments.Add(
+        [pscustomobject]@{
+            id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleAssignments/accepted'
+            name = 'accepted'
+            roleDefinitionId =
+                '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/reader'
+            roleDefinitionName = 'Reader'
+            principalId = 'principal-accepted'
+            principalType = 'ServicePrincipal'
+            scope =
+                '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/accepted-scope'
+            condition = ''
+            description = 'external'
+        })
+    $hash = Get-RiseSha256 `
+        -Text (ConvertTo-RiseCanonicalJson -Value @(
+            [ordered]@{
+                role = 'Reader'
+                scope =
+                    '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/accepted-scope'
+                condition = ''
+            }
+        ))
+    $exceptionFile = Get-TestRuntimePath `
+        -Name 'r3-exceptions.json'
+    @(
+        @{
+            identityResourceId = $foreign.id
+            assignmentHash = $hash
+        }
+    ) | ConvertTo-Json -Depth 5 |
+        Set-Content -LiteralPath $exceptionFile -Encoding utf8NoBOM
+    $acceptedPlan = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'r3-exception-exact.json' `
+            -IdentityExceptionsFile $exceptionFile)
+    Assert-Equal 1 @(
+        $acceptedPlan.items | Where-Object {
+            $_.type -eq 'IdentityException' -and
+            $_.identifier -eq 'accepted'
+        }
+    ).Count 'exact identity and assignment hash is accepted'
+
+    $global:RISE_FAKE.RoleAssignments.Add(
+        [pscustomobject]@{
+            id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleAssignments/new-grant'
+            name = 'new-grant'
+            roleDefinitionId =
+                '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/contributor'
+            roleDefinitionName = 'Contributor'
+            principalId = 'principal-accepted'
+            principalType = 'ServicePrincipal'
+            scope =
+                '/subscriptions/00000000-0000-0000-0000-000000000000'
+            condition = ''
+            description = 'external'
+        })
+    $changed = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'r3-exception-new-grant.json' `
+            -IdentityExceptionsFile $exceptionFile)
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $changed `
+            -Type 'IdentityAcceptance' `
+            -Identifier 'accepted'
+    ).action 'new grant invalidates the exception'
+}
+
+Invoke-RiseTest -Name 'R3 B19/B20: shared provider deadline and existing secrets' -Action {
+    $expired = [DateTimeOffset]::UtcNow.AddSeconds(-1)
+    Reset-FakeBootstrapCloud
+    $bootstrapArguments = @{
+        SubscriptionId =
+            '00000000-0000-0000-0000-000000000000'
+        AllowedSubscriptionsFile = New-TestAllowedSubscriptions
+        GitHubRepository = 'owner/repository'
+        OwnerGitHubLogin = 'owner'
+        ProviderTimeoutMinutes = 1
+    }
+    [void] (. (Join-Path $script:RepositoryRoot `
+        'deploy\bootstrap\Install-RiseAzure.ps1') `
+        @bootstrapArguments *>&1)
+    foreach ($provider in @(
+        'Microsoft.ContainerInstance',
+        'Microsoft.KeyVault'
+    )) {
+        $state = Wait-RiseProvider `
+            -Namespace $provider `
+            -Deadline $expired
+        Assert-True -Condition (-not $state.Complete) `
+            "$provider shares the expired deadline"
+    }
+    $global:RISE_FAKE.Calls.Clear()
+    try {
+        [void] (Assert-RiseProviderDeadline -Deadline $expired)
+        throw 'expired deadline was not rejected'
+    }
+    catch {
+        if ($_.Exception.Message -notlike
+            'De gezamenlijke providerdeadline is verstreken*') {
+            throw
+        }
+    }
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'provider *'
+        }
+    ).Count 'no provider read or registration starts after the deadline'
+
+    Reset-FakeBootstrapCloud -Full
+    $dry = Invoke-BootstrapScript `
+        -PlanName 'r3-existing-secrets-plan.json'
+    $plan = Read-Plan -Run $dry
+    $run = Invoke-BootstrapScript `
+        -PlanName 'r3-existing-secrets-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode `
+        'full environment can rotate existing secrets'
+    Assert-Equal 3 @(
+        $global:RISE_FAKE.GhCalls | Where-Object {
+            $_.Count -gt 1 -and
+            $_[0] -eq 'secret' -and
+            $_[1] -eq 'set'
+        }
+    ).Count 'all three existing secrets are set again'
+}
+
+Invoke-RiseTest -Name 'R3 A9/B10: plan and console redact IDs and preserve fixed fields' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $condition =
+        "condition 00000000-0000-0000-0000-000000000011 " +
+        "/subscriptions/00000000-0000-0000-0000-000000000099"
+    $global:RISE_FAKE.RoleAssignments[0] | Add-Member `
+        -NotePropertyName condition `
+        -NotePropertyValue $condition `
+        -Force
+    $galleryId =
+        '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-gallery'
+    $global:RISE_FAKE.Groups.Add((
+        New-FakeObject -Name 'rg-gallery' -Id $galleryId
+    ))
+    $run = Invoke-BootstrapScript `
+        -PlanName 'r3-redaction.json' `
+        -GalleryResourceGroup @($galleryId)
+    $text = (
+        Get-Content -LiteralPath $run.PlanPath -Raw
+    ) + $run.Output
+    Assert-True -Condition (
+        -not $text.Contains(
+            '00000000-0000-0000-0000-000000000011') -and
+        -not $text.Contains(
+            '00000000-0000-0000-0000-000000000099') -and
+        -not $text.Contains($condition)
+    ) 'console and plan do not disclose marked GUID or condition'
+    $plan = Read-Plan -Run $run
+    Assert-True -Condition (
+        @($plan.items | Where-Object {
+            $names = @($_.PSObject.Properties.Name)
+            @($names | Where-Object {
+                $_ -notin @(
+                    'type',
+                    'identifier',
+                    'action',
+                    'reason',
+                    'outcome'
+                )
+            }).Count -gt 0
+        }).Count -eq 0
+    ) 'public plan items contain only fixed public fields'
+}
+
+Get-TestCounts | ConvertTo-Json -Compress
+}
+finally {
+    Remove-TestRuntime
+}

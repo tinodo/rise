@@ -38,5 +38,8 @@ jobs:
       - name: Test
         run: dotnet test Rise.sln --no-build -c Release
 
+      - name: Test deployment scripts
+        run: pwsh -File deploy\tests\Run-AllTests.ps1
+
       - name: Format
         run: dotnet format Rise.sln --verify-no-changes --no-restore

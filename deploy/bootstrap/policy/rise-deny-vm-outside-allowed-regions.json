@@ -1,0 +1,36 @@
+{
+  "name": "rise-deny-vm-outside-allowed-regions",
+  "displayName": "RISE: deny tagged VMs outside allowed regions",
+  "description": "RISE-OWNED: denies RISE virtual machines outside the approved regions.",
+  "mode": "Indexed",
+  "parameters": {
+    "allowedLocations": {
+      "type": "Array",
+      "metadata": {
+        "displayName": "Allowed locations",
+        "description": "Allowed Azure regions for RISE virtual machines."
+      }
+    }
+  },
+  "policyRule": {
+    "if": {
+      "allOf": [
+        {
+          "field": "type",
+          "equals": "Microsoft.Compute/virtualMachines"
+        },
+        {
+          "field": "tags['workload']",
+          "equals": "rise"
+        },
+        {
+          "field": "location",
+          "notIn": "[parameters('allowedLocations')]"
+        }
+      ]
+    },
+    "then": {
+      "effect": "deny"
+    }
+  }
+}

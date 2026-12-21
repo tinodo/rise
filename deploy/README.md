@@ -1,0 +1,169 @@
+# Azure-scripts voor RISE
+
+Deze map bevat twee scripts, een gedeelde module en tests. De scripts gebruiken PowerShell 7, `az` en `gh`. Ze gebruiken geen module uit de PowerShell Gallery.
+
+| Script | Wat het doet |
+|---|---|
+| `bootstrap\Install-RiseAzure.ps1` | De eenmalige installatie voor de pipeline. Alleen op opdracht van de eigenaar. |
+| `teardown\Remove-RiseAzure.ps1` | Ruimt objecten op die het script als van RISE herkent. |
+
+## Status
+
+De scripts zijn nog niet met `-Execute` in Azure uitgevoerd. De tests simuleren Azure, GitHub en directe HTTP met nepversies van `az` en `gh`. Een geslaagde dry run van het verwijderscript tegen een echt subscription is vastgelegd. De dry run gebruikte alleen leesaanroepen. Een filter liet alleen aantoonbare leesaanroepen door: 16 doorgelaten, 0 geweigerd. Eerdere pogingen brachten een fout aan het licht die de nepversies niet toonden: een waarschuwing van `az` op stderr liet een aanroep mislukken. Die fout is hersteld. Een aparte test vergelijkt de opties van de aanroepen die in de nepuitvoeringen voorkomen met de lokale help van de geïnstalleerde `az` en `gh`. Die test dwingt geen netwerkisolatie af en bewijst niet dat de scripts in Azure werken. Er is geen echte installatie of verwijdering met deze scripts aangetoond. Twee andere modellen hebben de code in meerdere rondes gecontroleerd. Eén van die twee vindt de scripts nog niet klaar voor `-Execute`. Het verwijderscript is niet vrijgegeven voor `-Execute`. De open punten staan onder "Open punten uit de laatste controle".
+
+## Veiligheid
+
+- **Dry run.** Een dry run wijzigt niets in Azure of GitHub. Hij toont wat het script zou doen en berekent een hash. Met `-PlanFile` schrijft het script een nieuw planbestand buiten de repository. Azure CLI kan op deze computer een opgeslagen toegangstoken vernieuwen.
+- **Hash.** De hash is een code die uit de inhoud van het plan wordt berekend. Voor uitvoeren zijn `-Execute` en de hash uit de dry run nodig. Het script maakt het plan dan opnieuw. Is de hash anders, dan stopt het.
+- **Lijst met toegestane subscriptions (allowlist).** Het bestand staat buiten de repository. Elk record heeft `subscriptionId`, `displayName`, optioneel `directoryTenantId` en `githubRepository`. Zie `allowed-subscriptions.sample.json`. Het script vergelijkt het subscription-ID en de naam met de gegevens uit Azure. Het vergelijkt de tenant alleen als `directoryTenantId` is opgegeven. De tenant van het subscription moet wel altijd kunnen worden vastgesteld. Staat `githubRepository` er niet in, of wijkt `-GitHubRepository` ervan af, dan doet het script niets met GitHub. Het script zet voor elke aanroep van `gh` de host op `github.com`.
+- **Subscription.** Elke `az`-aanroep krijgt `--subscription` mee. Het script gebruikt nooit `az account set` of `az login`. Eén aanroep wijkt af: de aanvraag van een Graph-token voor de directory-tenant geeft `--tenant` mee en geen `--subscription`.
+- **Afscherming van ID's in de uitvoer.** In de uitvoer en in het planbestand vervangt het script het subscription-ID in een pad (`/subscriptions/...`) door `<subscription>` en elke andere GUID door `<id>`. Dat geldt voor de gewone weergave van het plan en de uitkomsten. Enkele andere meldingen met een naam gaan nog niet door die vervanging. Plan- en logbestanden mogen niet in de git-werkmap staan.
+- **Een hash is geen lock.** Voor het verwijderen van een resource group is geen voorwaarde gedocumenteerd waarmee Azure kan eisen dat het object sinds het laatste lezen ongewijzigd is. Vlak vóór elke verwijdering controleert het script daarom opnieuw de naam, het kenmerk en de hash van het object. Daarna kan het object nog veranderen voordat Azure het verwijdert. Dat heet een race. Hij blijft mogelijk.
+- **Herkenning.** Het script verwijdert alleen objecten die volgens zijn herkenningsregels bij RISE horen. Die regels bewijzen niet altijd van wie een object is. Een naam of een kenmerk kan ook een ander gebruiken. De regels staan onder "Verwijderen".
+
+## Verwijderen
+
+`teardown\Remove-RiseAzure.ps1` maakt eerst een plan voor de gevraagde scope. Een scope is het afgebakende deel dat het script bekijkt, bijvoorbeeld één resource group. Afhankelijk van de opties kan het plan ook Entra en GitHub omvatten. Het plan toont per object wat het script zou verwijderen, wat het bewust overslaat, wat geblokkeerd is en wat het niet kan controleren.
+
+Dry run. Geef `-GitHubRepository` al hier op, want de waarde zit in de hash:
+
+```powershell
+pwsh -File .\deploy\teardown\Remove-RiseAzure.ps1 `
+  -SubscriptionId '00000000-0000-0000-0000-000000000000' `
+  -AllowedSubscriptionsFile '..\allowed-subscriptions.json' `
+  -GitHubRepository 'owner/repository'
+```
+
+Uitvoeren. Dit mag alleen op uitdrukkelijke opdracht van de eigenaar. Gebruik dezelfde opties en voeg `-Execute` en de hash toe:
+
+```powershell
+pwsh -File .\deploy\teardown\Remove-RiseAzure.ps1 `
+  -SubscriptionId '00000000-0000-0000-0000-000000000000' `
+  -AllowedSubscriptionsFile '..\allowed-subscriptions.json' `
+  -GitHubRepository 'owner/repository' `
+  -Execute `
+  -ConfirmPlanHash '<hash-uit-de-dry-run>'
+```
+
+Opties:
+
+- `-OnlyResourceGroup <naam>` kiest één resource group. Het plan kan ook de locks van die groep en haar Image Builder-templates bevatten. Objecten van het hele subscription (beleid, rollen, budget) en Entra vallen dan buiten het plan. Controleer het plan: staat er iets in dat je niet verwacht, voer het dan niet uit.
+- `-IgnoreDeleteAfter` slaat de controle van het tijdstip in de tag `delete-after` over. Zonder deze optie blijft een proefgroep staan als het tijdstip nog niet is bereikt of als de tag ontbreekt of onleesbaar is.
+- `-ExcludeResourceGroup <namen>` slaat de genoemde groepen over.
+- `-LegacyInventoryFile <pad>` wijst naar een bestand buiten de repository met voor oudere proefgroepen (tag-sleutel `rise-proof`) de resources die de run destijds maakte: naam en soort. Alleen een resource op die lijst, met exact dezelfde naam en soort, telt dan als van RISE. Zie `legacy-inventory.sample.json`.
+- `-DeviceIdFile <pad>` wijst naar een bestand buiten de repository met per Entra-apparaat `deviceId`, `displayName`, `vmName` en `directoryTenantId`.
+- `-SkipEntra` slaat Entra over.
+- `-GitHubRepository <owner/repository>` is verplicht bij `-Execute`, ook met `-OnlyResourceGroup`. Het script controleert dan of er nog GitHub-runs lopen of wachten. Is die lijst niet volledig leesbaar, dan verwijdert het niets. Het verwijdert met `-OnlyResourceGroup` geen GitHub-environment.
+- `-IncludeGitHub` met `-ConfirmGitHubRepository <owner/repository>` staat toe dat het script de GitHub-environment verwijdert (zie hieronder). Gebruik het niet samen met `-OnlyResourceGroup`.
+- `-GitHubEnvironment <naam>` is de naam van de environment. Standaard `azure-proof`. Het is geen afgedwongen naam: laat `-IncludeGitHub` weg als je niet zeker weet welke environment je bedoelt.
+- `-WaitMinutes` is de tijd die het script na het verwijderen van een image template wacht tot de staging-resource group weg is. Standaard 45.
+- `-PlanFile <pad>` schrijft het plan, zonder subscription-ID, naar een nieuw bestand buiten de repository. Een bestaand bestand overschrijft het nooit.
+
+Een paar termen uit de tabel hieronder:
+
+| Term | Uitleg |
+|---|---|
+| `exactStagingResourceGroup` | Het volledige ID van de staging-resource group dat Azure bij het image template vastlegt. Het script vergelijkt dit met het ID van de groep. |
+| `managedBy` | Een verwijzing naar de resource die een andere resource beheert. |
+| `assignableScopes` | De bereiken waarop een rol kan worden toegewezen. Hier alleen het doel-subscription. |
+| deterministische naam | Een naam die het script volgens een vaste regel berekent. Dezelfde invoer geeft dezelfde naam. |
+
+Herkenningsregels per soort object:
+
+| Soort | Het script herkent het aan |
+|---|---|
+| Resource group | een naam die met `rg-riseproof-` of `rg-rise-` begint, en de tag `rise-owner=rise` (bij oudere proefgroepen de tag-sleutel `rise-proof`) |
+| Resource in een groep | de tag `rise-owner=rise`, de tag-sleutel `rise-proof` of de tag `workload=rise`. Een andere resource maakt de groep gemengd, tenzij een geldige inventaris voor een oudere proefgroep haar herkent. Een gemengde groep wordt nooit als groep verwijderd. Een niet volledig leesbare lijst met resources maakt de groep ook gemengd. |
+| Lock | de naam begint met `lock-rise-`, de notitie begint met `RISE-OWNED` en de lock zit op een groep in het plan of op een resource die in de inventaris van die groep staat |
+| Image template | het template staat in een groep die het script als van RISE herkent, en zijn `exactStagingResourceGroup` is de staging-groep met een naam die met `IT_rg-rise` begint |
+| Staging-resource group van Image Builder | het script verwijdert zo'n groep nooit zelf. Het verwijdert het image template via de service. |
+| Beleidsdefinitie en beleidstoewijzing | de vaste naam en de beschrijving `RISE-OWNED`, op het volledige ID in het doel-subscription |
+| Aangepaste rol | de vaste naam, de beschrijving `RISE-OWNED` en `assignableScopes` die exact het doel-subscription zijn |
+| Roltoewijzing | de beschrijving `RISE-OWNED`, een deterministische naam, een ID in het doel-subscription en een eigen RISE-rol die in hetzelfde plan staat |
+| Budget | de vaste naam `rise-proof-budget`, het volledige ID in het doel-subscription en minstens één meldingsnaam die met `rise-owned-` begint |
+| GitHub-environment | alleen de opgegeven naam (standaard `azure-proof`) in de repository uit de allowlist, en alleen met `-IncludeGitHub` |
+
+Daarbij gelden deze regels:
+
+- **Image Builder.** Een image template en haar staging-resource group zijn één besluit. Is de staging-groep uitgesloten, aan meer dan één template gekoppeld, niet leesbaar of beschermd door een lock zonder RISE-herkenning, dan blokkeert dat ook het template en de groep waarin het staat. Heeft een groep meer templates, dan geldt dat voor alle templates samen. Dit is de beoogde werkwijze. Het script controleert nog niet in alle gevallen of de resource group van het template volgens het definitieve plan mag worden verwijderd. Ook stelt het niet altijd vast van wie de staging-resource group is en wat haar actuele toestand is. De Image Builder-service hoort een door de service gemaakte staging-groep op te ruimen als het template via de service wordt verwijderd. Een vooraf aangemaakte groep laat de service staan. Het script verwijdert een staging-groep nooit zelf. Bestaat de staging-resource group na `-WaitMinutes` nog, dan is het opruimen niet afgerond en eindigt het script met `Azure onvolledig`.
+- **Locks.** Een lock die het script niet als van RISE herkent, blijft staan en blokkeert de groep. Het script verwijdert eigen locks een voor een en controleert na elke verwijdering de rest.
+- **Roltoewijzingen in een groep.** Een roltoewijzing met een scope binnen een groep die wordt verwijderd, verdwijnt met de groep. Begint de beschrijving van zo'n toewijzing niet met `RISE-OWNED`, dan blokkeert dat de groep. Het script verwijdert dan de groep, haar locks en haar templates niet. Een toewijzing waarvan de beschrijving met `RISE-OWNED` begint, toont het plan alleen. Die beschrijving is een kenmerk en geen bewijs van wie de toewijzing maakte. Deze controle draait ook met `-OnlyResourceGroup`. Vlak vóór het verwijderen van de groep, haar locks en haar templates leest het script de roltoewijzingen opnieuw. Die herlezing vergelijkt ze niet met het goedgekeurde plan. Ze controleert alleen of er een toewijzing is zonder die beschrijving. Kan het de lijst niet volledig lezen, dan blokkeert dat de groep. Een toewijzing met een scope boven de groep, bijvoorbeeld geërfd van het subscription, telt niet mee.
+- **Entra-apparaten.** Het script verwijdert een apparaat alleen als het in het `-DeviceIdFile` staat, het join-ID, de naam en het type (`AzureAd`) kloppen, alle Azure-verwijderingen van dit plan zijn nagekeken en de VM uit de verse inventaris is verdwenen. Een gewone verwijdering van een apparaat kan onomkeerbaar zijn. Het script geeft geen aparte opdracht om een apparaat definitief uit de prullenbak te verwijderen.
+- **Geen Graph-token.** Zonder een geldig Graph-token met passende rechten in de tenant van het subscription controleert en verwijdert het script geen Entra-apparaten. De Azure-onderdelen kunnen wel doorgaan. In het testsubscription van het project, dat via Azure Lighthouse wordt beheerd, was zo'n token niet te krijgen.
+- **GitHub-environment.** De environment blijft standaard staan. Verwijderen vraagt `-IncludeGitHub` met `-ConfirmGitHubRepository`, een volledig leesbare en lege lijst met niet-afgeronde runs, en bewijs dat de Azure-identiteit en haar federated identity credential weg zijn. Een onbekende uitkomst telt niet als weg. Een workflow die naar een ontbrekende environment verwijst, maakt die zonder beschermingsregels opnieuw aan. Het script verwijdert de environment pas als tot dan toe geen verplichte Azure-stap is overgeslagen, geblokkeerd of niet te controleren en de environment nog dezelfde is als in het plan. Daarna volgt de eindcontrole van alle Azure-onderdelen.
+- **Resource providers.** Een geregistreerde resource provider blijft geregistreerd. Hij hoort niet alleen bij RISE.
+- **Afwezigheid.** Het script rekent een object alleen als afwezig als Azure of GitHub dat met een duidelijke foutcode meldt, bijvoorbeeld `ResourceNotFound`, en er geen andere fout of weigering in dezelfde uitvoer staat. Ook een volledig gelezen lijst die het exacte object niet bevat, telt als afwezig. Een weigering, een time-out of een onleesbaar antwoord betekent dat het script de toestand niet kan controleren.
+- **Lijsten.** Een lijst die het script niet betrouwbaar kan lezen, telt als niet te controleren. Dat geldt voor een antwoord zonder inhoud of een antwoord dat geen lijst is. Ook geldt het voor een item zonder ID, soort of verplicht veld, een dubbel ID en een resource buiten de gevraagde groep. Een lege JSON-lijst is op zichzelf wel geldig. Andere controles kunnen alsnog vaststellen dat een vereist object ontbreekt. Een roltoewijzing met een scope boven het subscription, bijvoorbeeld geërfd van een management group, is geldig maar nooit een verwijderkandidaat.
+
+De eindmelding hoort bij de gevraagde scope. Controleer altijd ook de uitkomsten per object:
+
+| Melding | Betekenis | Exitcode |
+|---|---|---|
+| `Azure klaar en nagekeken.` | De objecten die volgens het plan in Azure verwijderd moesten worden, waren bij de eindcontrole afwezig. | 0; 3 als de GitHub-controle onvolledig is |
+| `Azure klaar, Entra niet geverifieerd.` | Hetzelfde voor Azure, maar het script kon Entra niet volledig controleren. Het is geen volledige reset. | 3 |
+| `Azure onvolledig.` | Minstens één verplichte Azure-actie is overgeslagen, geblokkeerd of niet te controleren. Bekijk de meldingen om te zien wat nog aandacht vraagt. | 3 |
+| `Schoon: …` | De gevraagde scope is nagekeken. De objecten die volgens het plan moesten verdwijnen, waren bij de eindcontrole afwezig. Binnen die scope is niets overgeslagen, geblokkeerd of niet te controleren. | 0 |
+
+Een run voor één groep zegt niets over Entra of andere objecten van het subscription. Een geweigerde of afgebroken uitvoering geeft exitcode 1 of 3.
+
+## Installeren
+
+`bootstrap\Install-RiseAzure.ps1` maakt in deze volgorde: de GitHub-environment met zijn regels, de pipeline-identiteit met haar federated identity credential, de aangepaste rol en de roltoewijzingen, de locks, het smalle beleid, de identiteit van Image Builder en de ontbrekende resource providers. Daarna zet het de drie secrets voor de pipeline. Met `-BudgetEmail` maakt het ook het budget `rise-proof-budget` met een e-mailmelding. Elke melding van dat budget heeft een naam die met `rise-owned-` begint. De environment komt eerst, zodat het vertrouwen en de rechten pas bestaan als de regels gelden. Het script leest die regels terug voordat het de rest maakt.
+
+```powershell
+pwsh -File .\deploy\bootstrap\Install-RiseAzure.ps1 `
+  -SubscriptionId '00000000-0000-0000-0000-000000000000' `
+  -AllowedSubscriptionsFile '..\allowed-subscriptions.json' `
+  -GitHubRepository 'owner/repository' `
+  -OwnerGitHubLogin 'owner'
+```
+
+Dat is een dry run. Uitvoeren vraagt dezelfde opties plus `-Execute` en `-ConfirmPlanHash '<hash-uit-de-dry-run>'`, en mag alleen op uitdrukkelijke opdracht van de eigenaar. Andere opties:
+
+- `-FederatedSubject` is alleen nodig als het script het subject van het aanmeldtoken van de GitHub-job niet met zekerheid kan bepalen. Bevat het de numerieke ID's van eigenaar en repository, dan moeten die kloppen met wat GitHub teruggeeft.
+- `-GalleryResourceGroup <namen of ID's>` noemt de resource groups van de bron- en doelgalleries. De rol van Image Builder krijgt alleen op die scopes rechten. Zonder opgave slaat het script die toewijzing over en meldt dat.
+- `-IdentityExceptionsFile <pad>` wijst naar een bestand buiten de repository met uitzonderingen voor bestaande identiteiten van anderen. Een uitzondering geldt alleen voor de exacte combinatie van identiteit, rol, scope en voorwaarde die is beoordeeld. Ze verandert geen Azure-rechten en bewijst geen isolatie.
+- `-ProviderTimeoutMinutes` is de gezamenlijke wachttijd voor de registratie van alle ontbrekende resource providers. Een provider die al op `Registering` staat, blokkeert het plan. Maak een nieuwe dry run als de registratie klaar is.
+
+Wat het script wel en niet doet met bestaande objecten:
+
+- Een bestaand object zonder exact RISE-kenmerk of met afwijkende inhoud blokkeert de installatie. Het script voert geen updates of deletes uit om bestaande Azure-objecten te repareren.
+- Voordat het script een object aanmaakt, leest het het exacte doel nog een keer. Verschijnt het object ertussen, dan stopt de stap. Bij REST-aanroepen stuurt het `If-None-Match: *` mee. Een upsert kan een object aanmaken of een bestaand object bijwerken. `az group create` gebruikt zo'n aanroep. Een race tussen de laatste controle en die aanroep blijft mogelijk.
+- Is een GitHub-lezing mislukt, dan telt dat niet als "bestaat niet". Het script maakt dan geen environment aan.
+- De drie GitHub-secrets zet het script bij elke `-Execute` opnieuw in, ook als de namen al bestaan. De waarden gaan via standaardinvoer.
+- Elke lock die de installatie maakt, heet `lock-rise-…` en heeft een notitie die met `RISE-OWNED` begint.
+
+Lighthouse: `managedByTenants` is de lijst met tenants die het subscription beheren. Het veld `tenantId` noemt per vermelding de tenant. Het script vergelijkt die tenants met de tenant van het aanmeldtoken. Is het token van dezelfde tenant als het subscription, dan gebruikt het script de gewone aanroep voor de roltoewijzingen. Komt het token van een tenant uit die lijst en niet van de tenant van het subscription zelf, dan krijgen de roltoewijzingen voor de twee beheerde identiteiten de eigenschap `delegatedManagedIdentityResourceId`. Het script leest ze dan terug. Lukt de vergelijking niet, of heeft een element geen geldige `tenantId`, dan schrijft het die roltoewijzingen niet. Dat de identiteit daarna werkt, bewijst de installatie niet. Dat toetsen later de proeven P-13 (de pipeline-identiteit) en P-12 (Image Builder) uit het ontwerp.
+
+De bootstrap plant een smalle deny-regel voor getagde RISE-VM's buiten `westeurope`, `swedencentral` en `germanywestcentral`. De proef P-13 gebruikt `francecentral` als negatieve testinvoer: een getagde VM-aanvraag die het beleid moet weigeren. Die regio is nooit een pool of uitwijkregio. Of het beleid in Azure zo werkt, is met deze scripts nog niet beproefd.
+
+## Wat het niet garandeert
+
+- Namen en kenmerken bewijzen niet van wie een object is. Een lock zonder verdere herkomst en de GitHub-environment worden vooral op naam herkend.
+- Een race tussen de laatste controle en de verwijdering of het aanmaken blijft mogelijk.
+- Een Lighthouse-toewijzing die bestaat, bewijst niet dat de identiteit werkt.
+- Een Entra-apparaat dat is verwijderd, kan onherstelbaar weg zijn. Zonder Graph-token blijven Entra-apparaten staan.
+- GitHub meldt niet in elke situatie terug of beheerders de regels van een environment kunnen omzeilen. De installatie meldt dat als restrisico.
+- Het script verwijdert een staging-resource group nooit zelf. Blijft ze na het verwijderen van het template bestaan, dan blijft ze staan. De proef P-12 meet wie zo'n groep maakt en welke tags en `managedBy`-waarden de resources erin hebben.
+
+## Open punten uit de laatste controle
+
+Twee andere modellen controleerden de scripts. Deze punten zijn nog niet opgelost. Het verwijderscript is daarom niet vrijgegeven voor `-Execute`.
+
+- **Image Builder.** De gezamenlijke veiligheidscontroles voor het template en de staging-resource group worden nog niet in alle gevallen afgedwongen. De service kan de staging-resource group opruimen wanneer het script het template verwijdert. Het script toont vooraf niet aan dat die groep bij het template hoort en door de service is gemaakt. Het leest de groep vlak vóór het verwijderen ook niet opnieuw.
+- **Velden.** Velden in antwoorden van `az` worden gecontroleerd op aanwezigheid, nog niet overal op type. Een getal in een verplicht tekstveld wordt niet overal geweigerd. Ook de controle op scope en paginering is nog niet voor elke lijst even streng.
+- **Afwezig.** Of een object ontbreekt, leidt het script af uit foutcodes in de tekst van `az` en `gh`. Die tekst is niet overal eenduidig. Bij GitHub kan een ontbrekende toegang ook als "niet gevonden" terugkomen.
+- **Stderr.** Stderr is het uitvoerkanaal voor foutmeldingen en waarschuwingen. Bij afsluitcode 0 gebruikt het script alleen de standaarduitvoer. Een echte foutmelding op stderr kan dan onopgemerkt blijven. De gemeten waarschuwing van `az consumption budget list` wordt wel goed gescheiden.
+- **Lighthouse.** `managedByTenants` hoort een lijst met objecten te zijn. Een los object met een geldige `tenantId` leest het script nu ook als één vermelding. Een vermelding als tekst blijft toegestaan.
+- **Budget.** De installatie vergelijkt een bestaand budget zonder meldingen alleen op bedrag en tijdseenheid (`timeGrain`). Ze toetst ook het exacte budget-ID niet en bindt de meldingsnaam niet aan de ontvanger.
+- **Identiteiten.** De installatie hergebruikt een bestaande identiteit met de juiste tags zonder te controleren of die extra rechten heeft.
+- **GitHub-environment.** De laatste controle van alle Azure-onderdelen volgt na het verwijderen van de environment, niet ervoor.
+- **Namen.** De gewone weergave van het plan en de uitkomsten vervangt een GUID in een naam door `<id>`. Enkele andere meldingen die een naam tonen, gaan nog niet door die vervanging.
+
+## Testen
+
+De tests simuleren Azure, GitHub en directe HTTP met nepversies van `az` en `gh`. Er is geen Pester nodig. De test `Test-CliContracts.ps1` roept ook de echte `az` en `gh` aan, maar alleen met `--help`. Hij vergelijkt de opties van de aanroepen die in de nepuitvoeringen voorkomen met die help. Hij dwingt geen netwerkisolatie af en bewijst geen werking in Azure.
+
+```powershell
+pwsh -File .\deploy\tests\Run-AllTests.ps1
+```

@@ -1,0 +1,9 @@
+{
+  "description": "Voorbeeld voor resources uit een oudere RISE-proef. Pas deze nepnamen alleen aan in een extern bestand.",
+  "rg-riseproof-example-we": [
+    {
+      "name": "vm-example",
+      "type": "Microsoft.Compute/virtualMachines"
+    }
+  ]
+}
