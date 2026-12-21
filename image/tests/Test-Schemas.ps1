@@ -120,6 +120,17 @@ Invoke-ImageTest -Name 'Profiel: jokertekens, schema en onbekende sleutels worde
     $profile = Copy-Deep $base
     $profile | Add-Member -NotePropertyName arguments -NotePropertyValue @('-x')
     Assert-True (-not (Test-AgainstSchema ($profile | ConvertTo-Json -Depth 20) 'profile.schema.json')) 'een profiel geeft geen argumenten door'
+
+    $withUser = 'https://user' + [char] 64 + 'exam.example.nl/start'
+    foreach ($bad in @('http://exam.example.nl/start', $withUser, 'https://*.example.nl/', 'exam.example.nl', 'https://exam.example.nl/a b')) {
+        $profile = Copy-Deep $base
+        $profile.startPage = $bad
+        Assert-True (-not (Test-AgainstSchema ($profile | ConvertTo-Json -Depth 20) 'profile.schema.json')) "ongeldige startpagina: $bad"
+    }
+
+    $profile = Copy-Deep $base
+    $profile.PSObject.Properties.Remove('startPage')
+    Assert-True (Test-AgainstSchema ($profile | ConvertTo-Json -Depth 20) 'profile.schema.json') 'de startpagina is optioneel'
 }
 
 Invoke-ImageTest -Name 'Pakket: een geldig pakket slaagt' -Action {
