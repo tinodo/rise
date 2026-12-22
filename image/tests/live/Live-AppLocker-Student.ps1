@@ -21,7 +21,8 @@ function Invoke-Net {
     $previous = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $output = @(& (Join-Path $env:WINDIR 'System32\net.exe') @Arguments 2>&1 | ForEach-Object { $_.ToString() })
+        # De invoer 'Y' beantwoordt een vraag van net.exe; zonder invoer wacht het op een toets.
+        $output = @('Y' | & (Join-Path $env:WINDIR 'System32\net.exe') @Arguments 2>&1 | ForEach-Object { $_.ToString() })
         $exitCode = $LASTEXITCODE
     }
     finally {
@@ -35,7 +36,8 @@ Invoke-ImageTest -Name 'Live: een echt studentenaccount (alleen offline geevalue
     $userName = 'risestu' + [guid]::NewGuid().ToString('N').Substring(0, 8)
     $created = $false
     try {
-        $password = 'Rs-' + [guid]::NewGuid().ToString('N') + '-Aa1!'
+        # Een wachtwoord van hoogstens 14 tekens: net user vraagt anders om een bevestiging.
+        $password = 'Rs-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + 'Z9!'
         $add = Invoke-Net -Arguments @('user', $userName, $password, '/add', '/comment:RISE test (tijdelijk)')
         Assert-Equal 0 $add.ExitCode ('net user /add: ' + ($add.Output -join ' | '))
         $created = $true
@@ -102,6 +104,33 @@ Invoke-ImageTest -Name 'Live: een echt studentenaccount (alleen offline geevalue
                 if ($allowedNames.Count -gt 0) { ('STUDENT: andere programma''s in de map van Edge die wel mogen: ' + ($allowedNames -join ', ')) | Out-Host }
             }
         }
+
+        # De standaardregel van AppLocker voor Program Files: dekt %PROGRAMFILES%\* ook de map van de 32-bits programma's?
+        $pfXml = @'
+<AppLockerPolicy Version="1">
+  <RuleCollection Type="Exe" EnforcementMode="Enabled">
+    <FilePathRule Id="00000000-0000-0000-0000-000000000903" Name="Program Files" Description="Alleen voor de toets." UserOrGroupSid="S-1-1-0" Action="Allow">
+      <Conditions><FilePathCondition Path="%PROGRAMFILES%\*" /></Conditions>
+    </FilePathRule>
+  </RuleCollection>
+</AppLockerPolicy>
+'@
+        $pfPath = Join-Path $work 'programfiles-policy.xml'
+        Set-Content -LiteralPath $pfPath -Value $pfXml -Encoding UTF8
+        $pfFiles = New-Object System.Collections.Generic.List[object]
+        $x64Root = $env:ProgramW6432
+        if (-not $x64Root) { $x64Root = $env:ProgramFiles }
+        $x64 = @(Get-ChildItem -LiteralPath $x64Root -Filter '*.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($x64.Count -eq 1) { $pfFiles.Add(@{ Label = 'C:\Program Files'; Path = $x64[0].FullName }) }
+        $pfFiles.Add(@{ Label = 'C:\Program Files (x86)'; Path = $edge })
+        $pfFiles.Add(@{ Label = 'C:\Windows\System32'; Path = (Join-Path $env:WINDIR 'System32\whoami.exe') })
+        $pfQueries = @($pfFiles | ForEach-Object { [pscustomobject]@{ Id = $_.Label; Xml = $pfPath; User = $studentAccount; Path = $_.Path } })
+        $pfAnswers = Invoke-AppLockerQueries -Queries $pfQueries -Workspace $work
+        foreach ($item in $pfQueries) {
+            ('PROGRAMFILES: %PROGRAMFILES%\* en een programma in ' + $item.Id + ': ' + $pfAnswers[$item.Id].Decision) | Out-Host
+        }
+        Assert-Equal 'Allowed' $pfAnswers['C:\Program Files'].Decision '%PROGRAMFILES%\* dekt C:\Program Files'
+        Assert-Equal 'DeniedByDefault' $pfAnswers['C:\Windows\System32'].Decision '%PROGRAMFILES%\* dekt niets in Windows'
     }
     finally {
         if ($created) {

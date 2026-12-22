@@ -147,7 +147,10 @@ Invoke-ImageTest -Name 'Live: Edge onder de toegestane lijst in auditmodus (meti
             $result = Start-Measured -FilePath $run.File -Arguments $run.Arguments -OutputFile (Join-Path $work ('edge-run-' + $index + '.txt')) -TimeoutSeconds $run.Timeout
             $outputText = ''
             $outputPath = Join-Path $work ('edge-run-' + $index + '.txt')
-            if (Test-Path -LiteralPath $outputPath) { $outputText = ((Get-Content -LiteralPath $outputPath -Raw -ErrorAction SilentlyContinue) -replace '\s+', ' ').Trim() }
+            if (Test-Path -LiteralPath $outputPath) {
+                $raw = Get-Content -LiteralPath $outputPath -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $raw) { $outputText = (([string] $raw) -replace '\s+', ' ').Trim() }
+            }
             if ($outputText.Length -gt 80) { $outputText = $outputText.Substring(0, 80) }
             ('EDGE: gestart: ' + $run.Label + ' | klaar=' + $result.Exited + ' | exitcode ' + $result.ExitCode + ' | uitvoer: ' + $outputText) | Out-Host
         }
