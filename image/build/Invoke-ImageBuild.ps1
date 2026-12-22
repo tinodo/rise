@@ -446,7 +446,7 @@ function Invoke-ImageBuildAzure {
             [void] (Assert-AzChainGroup -Name $config.network.resourceGroup -Purpose 'image-network' -What 'het bouwnetwerk')
         }
 
-        # Meetpunt P-12: alleen lezen. De pipeline maakt of verwijdert nooit een slot, en Contributor kan het ook niet.
+        # Meetpunt P-12: alleen lezen. De pipeline maakt of verwijdert nooit een slot, en haar rol kan het ook niet.
         $lockGroups = [System.Collections.Generic.List[string]]::new()
         foreach ($gallery in $config.galleries) { $lockGroups.Add($gallery.resourceGroup) }
         if ($config.network.mode -eq 'own') { $lockGroups.Add($config.network.resourceGroup) }
