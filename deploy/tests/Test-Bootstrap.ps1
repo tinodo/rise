@@ -489,24 +489,25 @@ Invoke-RiseTest -Name 'Bootstrap: JSON gaat als bestand naar az en nooit met aan
     ).Count 'de tijdelijke map is opgeruimd'
 }
 
-Invoke-RiseTest -Name 'Bootstrap: zeven providers worden gecontroleerd' -Action {
+Invoke-RiseTest -Name 'Bootstrap: acht providers worden gecontroleerd' -Action {
     Reset-FakeBootstrapCloud
     $plan = Read-Plan -Run (Invoke-BootstrapScript `
         -PlanName 'providers.json')
     $providers = @($plan.items | Where-Object { $_.type -eq 'Provider' })
-    Assert-Equal 7 $providers.Count 'alle zeven providers worden gecontroleerd'
+    Assert-Equal 8 $providers.Count 'alle acht providers worden gecontroleerd'
     $names = @($providers.identifier | Sort-Object)
     Assert-True -Condition (
         'Microsoft.Storage' -in $names -and
         'Microsoft.Compute' -in $names -and
-        'Microsoft.Network' -in $names
+        'Microsoft.Network' -in $names -and
+        'Microsoft.ManagedIdentity' -in $names
     ) 'ook bestaande providers worden gecontroleerd'
     Assert-Equal 4 @(
         $providers | Where-Object { $_.action -eq 'register' }
     ).Count 'ontbrekende providers worden geregistreerd'
-    Assert-Equal 3 @(
+    Assert-Equal 4 @(
         $providers | Where-Object { $_.action -eq 'existing' }
-    ).Count 'drie reeds geregistreerde providers blijven existing'
+    ).Count 'vier reeds geregistreerde providers blijven existing'
     Assert-Equal 0 @(
         $global:RISE_FAKE.Calls |
             Where-Object {
@@ -1197,6 +1198,355 @@ Invoke-RiseTest -Name 'B19b: een geweigerde lock stopt de installatie in Lightho
     $global:RISE_FAKE.FailAzPrefix = $null
 }
 
+Invoke-RiseTest -Name 'B19c: een toewijzing onder een vreemde naam wordt niet overgenomen en een antwoord zonder naam bewijst niets' -Action {
+    $lighthouse = {
+        Reset-FakeBootstrapCloud
+        $global:RISE_FAKE.ArmTokenTenant =
+            '00000000-0000-0000-0000-000000000011'
+        $global:RISE_FAKE.Subscription.managedByTenants = @(
+            [pscustomobject]@{
+                tenantId = $global:RISE_FAKE.ArmTokenTenant
+            }
+        )
+    }
+    & $lighthouse
+    $plan = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'foreign-plan.json')
+    $global:RISE_FAKE.DelegatedForeignConflict = 'foreign'
+    $transcript = Get-TestRuntimePath -Name 'foreign-output.txt'
+    Start-Transcript -Path $transcript -Force | Out-Null
+    try {
+        $run = Invoke-BootstrapScript `
+            -PlanName 'foreign-execute.json' `
+            -Execute `
+            -ConfirmPlanHash $plan.sha256
+    }
+    finally {
+        Stop-Transcript | Out-Null
+    }
+    Assert-Equal 3 $run.ExitCode 'een vreemde toewijzing blijft onbevestigd'
+    $text = Get-Content -LiteralPath $transcript -Raw
+    Assert-True -Condition (
+        $text -like '*Nog niet klaar: RoleAssignment*onder een andere naam*'
+    ) 'de melding legt uit dat de toewijzing van iemand anders kan zijn'
+    Assert-Equal 0 $global:RISE_FAKE.DelegatedAssignments.Count `
+        'het script maakt of neemt niets over'
+
+    & $lighthouse
+    $plan = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'noid-plan.json')
+    $global:RISE_FAKE.DelegatedForeignConflict = 'noid'
+    $run = Invoke-BootstrapScript `
+        -PlanName 'noid-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 1 $run.ExitCode `
+        'RoleAssignmentExists zonder naam van de bestaande toewijzing bevestigt niets'
+}
+
+Invoke-RiseTest -Name 'B19d: een controle die zelf een toewijzing maakt bevestigt niets en de volgende run herkent haar als eigen' -Action {
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId = $global:RISE_FAKE.ArmTokenTenant
+        }
+    )
+    $plan = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'probe-created-plan.json')
+    $global:RISE_FAKE.DelegatedSkipStores = 1
+    $transcript = Get-TestRuntimePath -Name 'probe-created-output.txt'
+    Start-Transcript -Path $transcript -Force | Out-Null
+    try {
+        $run = Invoke-BootstrapScript `
+            -PlanName 'probe-created-execute.json' `
+            -Execute `
+            -ConfirmPlanHash $plan.sha256
+    }
+    finally {
+        Stop-Transcript | Out-Null
+    }
+    Assert-Equal 3 $run.ExitCode `
+        'de eerste aanvraag is niet bewaard: de installatie is niet bevestigd'
+    Assert-True -Condition (
+        (Get-Content -LiteralPath $transcript -Raw) -like
+            '*controle-aanvraag heeft de toewijzing zelf gemaakt*'
+    ) 'de melding zegt dat de controle de toewijzing maakte'
+    Assert-Equal 2 $global:RISE_FAKE.DelegatedAssignments.Count `
+        'de controle heeft een toewijzing gemaakt, de andere is bewaard'
+
+    $again = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'probe-created-plan-again.json')
+    $second = Invoke-BootstrapScript `
+        -PlanName 'probe-created-execute-again.json' `
+        -Execute `
+        -ConfirmPlanHash $again.sha256
+    Assert-Equal 0 $second.ExitCode `
+        'Azure noemt de controle-toewijzing en het script herkent haar als eigen'
+    Assert-Equal 2 $global:RISE_FAKE.DelegatedAssignments.Count `
+        'er is niets dubbel gemaakt'
+}
+
+Invoke-RiseTest -Name 'B19e: ontbrekende lock-rechten stellen de lock in Lighthouse uit en blokkeren daarbuiten' -Action {
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId = $global:RISE_FAKE.ArmTokenTenant
+        }
+    )
+    $global:RISE_FAKE.Permissions = @(
+        [pscustomobject]@{
+            actions = @('*')
+            notActions = @('Microsoft.Authorization/locks/write')
+        }
+    )
+    $dry = Invoke-BootstrapScript `
+        -PlanName 'lighthouse-lock-rights-plan.json' `
+        -UseBuiltInRoles
+    $plan = Read-Plan -Run $dry
+    $item = Get-PlanItem `
+        -Plan $plan `
+        -Type 'Lock' `
+        -Identifier 'rg-rise-aib-we/lock-rise-aib'
+    Assert-Equal 'create' $item.action `
+        'in Lighthouse blijft de lock gepland, zonder te blokkeren'
+    Assert-True -Condition ($item.reason -like '*uitgesteld*') `
+        'de reden zegt dat de lock wordt uitgesteld'
+    Assert-Equal 0 $dry.ExitCode 'de dry run is uitvoerbaar'
+    $global:RISE_FAKE.Calls.Clear()
+    $run = Invoke-BootstrapScript `
+        -PlanName 'lighthouse-lock-rights-execute.json' `
+        -UseBuiltInRoles `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 3 $run.ExitCode 'de installatie blijft onvolledig, niet mislukt'
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'lock create*'
+        }
+    ).Count 'zonder het recht wordt geen lock geprobeerd'
+    Assert-Equal 1 @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'policy assignment create*'
+        }
+    ).Count 'de stappen na de lock lopen door'
+}
+
+function New-TestImageChainFile {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $Json
+    )
+
+    $path = Get-TestRuntimePath -Name $Name
+    [System.IO.File]::WriteAllText(
+        $path,
+        $Json,
+        [System.Text.UTF8Encoding]::new($false))
+    return $path
+}
+
+$script:ChainJson = '{"galleryGroups":[{"name":"rg-rise-gallery-primary","location":"westeurope"},{"name":"rg-rise-gallery-standby","location":"swedencentral"}],"buildNetworkGroup":{"name":"rg-rise-aibnet","location":"westeurope"}}'
+
+Invoke-RiseTest -Name 'Image-keten: het invoerbestand wordt streng gelezen' -Action {
+    Reset-FakeBootstrapCloud
+    $good = New-TestImageChainFile -Name 'chain-good.json' -Json $script:ChainJson
+    $noRoles = Invoke-BootstrapScript `
+        -PlanName 'chain-no-roles-plan.json' `
+        -ImageChainFile $good
+    Assert-Equal 1 $noRoles.ExitCode '-ImageChainFile vraagt -UseBuiltInRoles'
+    foreach ($case in @(
+        @{ Name = 'prefix'; Json = $script:ChainJson.Replace('rg-rise-gallery-primary', 'rg-gallery-primary') },
+        @{ Name = 'region'; Json = $script:ChainJson.Replace('"swedencentral"', '"mars"') },
+        @{ Name = 'duplicate'; Json = $script:ChainJson.Replace('rg-rise-gallery-standby', 'rg-rise-gallery-primary') },
+        @{ Name = 'unknown'; Json = $script:ChainJson.Replace('"galleryGroups"', '"extra":1,"galleryGroups"') },
+        @{ Name = 'installer'; Json = $script:ChainJson.Replace('rg-rise-aibnet', 'rg-rise-aib-we') },
+        @{ Name = 'nonetwork'; Json = '{"galleryGroups":[{"name":"rg-rise-gallery-primary","location":"westeurope"}]}' }
+    )) {
+        $path = New-TestImageChainFile -Name "chain-$($case.Name).json" -Json $case.Json
+        $run = Invoke-BootstrapScript `
+            -PlanName "chain-$($case.Name)-plan.json" `
+            -UseBuiltInRoles `
+            -ImageChainFile $path
+        Assert-Equal 1 $run.ExitCode "een ongeldig bestand ($($case.Name)) stopt het script"
+    }
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'group create*'
+        }
+    ).Count 'een ongeldig bestand maakt niets'
+}
+
+Invoke-RiseTest -Name 'Image-keten: groepen, sloten en rollen voor id-rise-aib' -Action {
+    Reset-FakeBootstrapCloud
+    $path = New-TestImageChainFile -Name 'chain-plan-input.json' -Json $script:ChainJson
+    $dry = Invoke-BootstrapScript `
+        -PlanName 'chain-plan.json' `
+        -UseBuiltInRoles `
+        -ImageChainFile $path
+    $plan = Read-Plan -Run $dry
+    Assert-Equal 0 $dry.ExitCode 'het plan met de image-keten is uitvoerbaar'
+    foreach ($name in @('rg-rise-gallery-primary', 'rg-rise-gallery-standby', 'rg-rise-aibnet')) {
+        Assert-Equal 'create' (
+            Get-PlanItem -Plan $plan -Type 'ResourceGroup' -Identifier $name
+        ).action "de groep $name wordt gemaakt"
+    }
+    Assert-Equal 'create' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'Lock' `
+            -Identifier 'rg-rise-gallery-primary/lock-rise-gallery-primary'
+    ).action 'de gallery krijgt een lock'
+    Assert-Equal 0 @(
+        $plan.items | Where-Object {
+            $_.type -eq 'Lock' -and $_.identifier -like 'rg-rise-aibnet/*'
+        }
+    ).Count 'het bouwnetwerk krijgt zonder verzoek geen lock'
+    $chainRoles = @(
+        $plan.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and $_.identifier -like '*@id-rise-aib#*'
+        }
+    )
+    Assert-Equal 3 $chainRoles.Count 'drie rollen voor id-rise-aib'
+    Assert-Equal 2 @($chainRoles | Where-Object { $_.identifier -like 'Contributor@*' }).Count `
+        'Contributor op de twee gallery-groepen'
+    Assert-Equal 1 @($chainRoles | Where-Object { $_.identifier -like 'Network Contributor@*' }).Count `
+        'Network Contributor op het bouwnetwerk'
+    Assert-Equal 1 @(
+        $plan.items | Where-Object {
+            $_.type -eq 'Provider' -and $_.identifier -eq 'Microsoft.ManagedIdentity'
+        }
+    ).Count 'ook ManagedIdentity wordt gecontroleerd'
+
+    $global:RISE_FAKE.Calls.Clear()
+    $run = Invoke-BootstrapScript `
+        -PlanName 'chain-execute.json' `
+        -UseBuiltInRoles `
+        -ImageChainFile $path `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'de uitvoering met de image-keten slaagt'
+    $commands = @($global:RISE_FAKE.Calls | ForEach-Object { $_ -join ' ' })
+    Assert-Sequence -Commands $commands -ExpectedInOrder @(
+        'group create --name rg-rise-gallery-primary',
+        'role assignment create',
+        'lock create --name lock-rise-gallery-primary'
+    ) 'groepen komen vóór de rollen en de sloten'
+    $groupCalls = @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'group create --name rg-rise-*' -and
+            ($_ -join ' ') -notlike '*rg-rise-identity-we*' -and
+            ($_ -join ' ') -notlike '*rg-rise-aib-we*'
+        }
+    )
+    Assert-Equal 3 $groupCalls.Count 'drie groepen van de keten zijn gemaakt'
+    Assert-Equal 2 @($groupCalls | Where-Object { $_ -contains 'rise-purpose=gallery' }).Count `
+        'de gallery-groepen krijgen rise-purpose=gallery'
+    Assert-Equal 1 @($groupCalls | Where-Object { $_ -contains 'rise-purpose=image-network' }).Count `
+        'het bouwnetwerk krijgt rise-purpose=image-network'
+    Assert-Equal 2 @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'lock create --name lock-rise-gallery-*'
+        }
+    ).Count 'twee gallery-sloten'
+    $global:RISE_FAKE.Calls.Clear()
+    $again = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'chain-plan-again.json' `
+            -UseBuiltInRoles `
+            -ImageChainFile $path
+    )
+    Assert-Equal 0 @(
+        $again.items | Where-Object {
+            $_.action -eq 'create' -and (
+                $_.type -in @('ResourceGroup', 'Lock') -or
+                $_.identifier -like '*@id-rise-aib#*'
+            )
+        }
+    ).Count 'een tweede dry run vindt de keten compleet'
+}
+
+Invoke-RiseTest -Name 'Image-keten: een slot op het bouwnetwerk alleen op verzoek, en afwijkende groepen blokkeren' -Action {
+    Reset-FakeBootstrapCloud
+    $withLock = New-TestImageChainFile `
+        -Name 'chain-lock.json' `
+        -Json $script:ChainJson.Replace('}}', '},"lockBuildNetworkGroup":true}')
+    $plan = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'chain-lock-plan.json' `
+            -UseBuiltInRoles `
+            -ImageChainFile $withLock
+    )
+    Assert-Equal 'create' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'Lock' `
+            -Identifier 'rg-rise-aibnet/lock-rise-aibnet'
+    ).action 'op verzoek krijgt het bouwnetwerk een slot'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.Groups.Add([pscustomobject]@{
+        name = 'rg-rise-gallery-primary'
+        id = '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-rise-gallery-primary'
+        location = 'westeurope'
+        tags = @{ 'rise-owner' = 'rise'; workload = 'rise' }
+        managedBy = ''
+    })
+    $global:RISE_FAKE.Locks['rg-rise-gallery-primary'] =
+        [System.Collections.Generic.List[object]]::new()
+    $path = New-TestImageChainFile -Name 'chain-existing.json' -Json $script:ChainJson
+    $missingPurpose = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'chain-existing-plan.json' `
+            -UseBuiltInRoles `
+            -ImageChainFile $path
+    )
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $missingPurpose `
+            -Type 'ResourceGroup' `
+            -Identifier 'rg-rise-gallery-primary'
+    ).action 'een bestaande groep zonder rise-purpose wordt niet overgenomen'
+}
+
+Invoke-RiseTest -Name 'Image-keten: in Lighthouse krijgen de rollen van id-rise-aib de gedelegeerde koppeling' -Action {
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.ArmTokenTenant =
+        '00000000-0000-0000-0000-000000000011'
+    $global:RISE_FAKE.Subscription.managedByTenants = @(
+        [pscustomobject]@{
+            tenantId = $global:RISE_FAKE.ArmTokenTenant
+        }
+    )
+    $path = New-TestImageChainFile -Name 'chain-lighthouse.json' -Json $script:ChainJson
+    $plan = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'chain-lighthouse-plan.json' `
+            -UseBuiltInRoles `
+            -ImageChainFile $path
+    )
+    $run = Invoke-BootstrapScript `
+        -PlanName 'chain-lighthouse-execute.json' `
+        -UseBuiltInRoles `
+        -ImageChainFile $path `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'de uitvoering in Lighthouse slaagt'
+    Assert-Equal 4 $global:RISE_FAKE.DelegatedAssignments.Count `
+        'Azure bewaart de toewijzing van de proof-identiteit en de drie van Image Builder'
+    Assert-Equal 8 @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'rest --method put *roleAssignments*'
+        }
+    ).Count 'elke toewijzing krijgt een aanvraag en een bevestiging'
+}
+
 Invoke-RiseTest -Name 'B20: Image Builder role requires exact gallery scopes' -Action {
     Reset-FakeBootstrapCloud
     $plan = Read-Plan -Run (Invoke-BootstrapScript `
@@ -1317,15 +1667,15 @@ Invoke-RiseTest -Name 'B22: identity observations are keyed by resource ID and a
     ).Count 'each identity scope is independently blocked'
 }
 
-Invoke-RiseTest -Name 'B23-B24: providers seven, no wait, secrets always set' -Action {
+Invoke-RiseTest -Name 'B23-B24: providers eight, no wait, secrets always set' -Action {
     Reset-FakeBootstrapCloud
-    $dry = Invoke-BootstrapScript -PlanName 'providers-seven.json'
+    $dry = Invoke-BootstrapScript -PlanName 'providers-eight.json'
     $plan = Read-Plan -Run $dry
-    Assert-Equal 7 @(
+    Assert-Equal 8 @(
         $plan.items | Where-Object { $_.type -eq 'Provider' }
-    ).Count 'all seven providers are checked'
+    ).Count 'all eight providers are checked'
     $run = Invoke-BootstrapScript `
-        -PlanName 'providers-seven-execute.json' `
+        -PlanName 'providers-eight-execute.json' `
         -Execute `
         -ConfirmPlanHash $plan.sha256
     Assert-Equal 0 $run.ExitCode 'registration and secrets finish'
@@ -1357,6 +1707,62 @@ Invoke-RiseTest -Name 'B23-B24: providers seven, no wait, secrets always set' -A
                 -Identifier 'Microsoft.DesktopVirtualization'
         ).action "$state wordt apart gemeld en niet vrijgegeven"
     }
+}
+
+Invoke-RiseTest -Name 'B24b: Microsoft.ManagedIdentity wordt vóór de eerste identiteit geregistreerd en een registratie door de CLI blokkeert niet' -Action {
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.Providers['Microsoft.ManagedIdentity'] =
+        'NotRegistered'
+    $plan = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'identity-provider-plan.json')
+    Assert-Equal 'register' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'Provider' `
+            -Identifier 'Microsoft.ManagedIdentity'
+    ).action 'een niet geregistreerde identiteitenprovider wordt gepland'
+    $global:RISE_FAKE.Calls.Clear()
+    $run = Invoke-BootstrapScript `
+        -PlanName 'identity-provider-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'de installatie rondt af'
+    $commands = @(
+        $global:RISE_FAKE.Calls | ForEach-Object { $_ -join ' ' }
+    )
+    Assert-Sequence -Commands $commands -ExpectedInOrder @(
+        'group create --name rg-rise-identity-we',
+        'provider register --namespace Microsoft.ManagedIdentity',
+        'identity create --resource-group rg-rise-identity-we --name id-rise-proof'
+    ) 'de provider staat vóór de eerste identiteit'
+    Assert-Equal 1 @(
+        $commands | Where-Object {
+            $_ -like 'provider register --namespace Microsoft.ManagedIdentity*'
+        }
+    ).Count 'de provider wordt maar een keer geregistreerd'
+
+    Reset-FakeBootstrapCloud
+    $plan = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'implicit-provider-plan.json')
+    Assert-Equal 'register' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'Provider' `
+            -Identifier 'Microsoft.KeyVault'
+    ).action 'de plannende dry run ziet de provider als niet geregistreerd'
+    $global:RISE_FAKE.ProviderImplicit = @('Microsoft.KeyVault')
+    $global:RISE_FAKE.Calls.Clear()
+    $implicit = Invoke-BootstrapScript `
+        -PlanName 'implicit-provider-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $implicit.ExitCode `
+        'een provider die al geregistreerd is, stopt de installatie niet'
+    Assert-Equal 0 @(
+        $global:RISE_FAKE.Calls | Where-Object {
+            ($_ -join ' ') -like 'provider register --namespace Microsoft.KeyVault*'
+        }
+    ).Count 'het script registreert haar niet nog eens'
 }
 
 Invoke-RiseTest -Name 'B25: bootstrap plan file is optional and CreateNew' -Action {

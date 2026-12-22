@@ -77,6 +77,33 @@ function Get-ProofValue {
     return $property.Value
 }
 
+function Get-ProofRegionList {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Regions
+    )
+
+    # The names reach the public log and the summary, so only the shape of a
+    # region name passes, and the message never repeats the input.
+    $names = @(
+        $Regions -split ',' |
+            ForEach-Object { $_.Trim().ToLowerInvariant() } |
+            Where-Object { $_ } |
+            Sort-Object -Unique
+    )
+    if ($names.Count -lt 2 -or $names.Count -gt 16) {
+        throw 'Regions moet 2 tot 16 verschillende regionamen noemen, gescheiden door komma''s.'
+    }
+    foreach ($name in $names) {
+        if ($name -notmatch '^[a-z]{4,30}[0-9]{0,2}$') {
+            throw 'Een regionaam bestaat uit kleine letters, met hooguit twee cijfers aan het eind.'
+        }
+    }
+    return $names
+}
+
 function Get-ProofLayout {
     [CmdletBinding()]
     param(
@@ -633,8 +660,12 @@ function Assert-ProofAccess {
     $items = @(Get-ProofValue -InputObject $permissions -Name 'Items')
     $required = @(
         'Microsoft.Resources/subscriptions/resourceGroups/write',
+        'Microsoft.Resources/subscriptions/resourceGroups/delete',
+        'Microsoft.Resources/deployments/write',
         'Microsoft.Compute/virtualMachines/write',
-        'Microsoft.Network/virtualNetworks/write'
+        'Microsoft.Network/virtualNetworks/write',
+        'Microsoft.Network/networkSecurityGroups/write',
+        'Microsoft.Network/networkInterfaces/write'
     )
     $missing = @(
         $required | Where-Object {
@@ -645,7 +676,7 @@ function Assert-ProofAccess {
         }
     )
     if ($missing.Count -gt 0) {
-        throw 'De pipeline-identiteit heeft niet de rechten om resource groups, netwerken en VM''s te maken. Controleer de roltoewijzing Contributor van de proof-identiteit. In een subscription dat via Azure Lighthouse wordt beheerd, is die toewijzing vanuit de beherende tenant niet terug te lezen.'
+        throw 'De pipeline-identiteit heeft niet de rechten om resource groups, netwerken en VM''s te maken en weer te verwijderen. Controleer de roltoewijzing Contributor van de proof-identiteit. In een subscription dat via Azure Lighthouse wordt beheerd, is die toewijzing vanuit de beherende tenant niet terug te lezen.'
     }
 }
 
@@ -1373,6 +1404,7 @@ Export-ModuleMember -Function @(
     'Get-ProofExpiredGroups',
     'Get-ProofFailureClass',
     'Get-ProofLayout',
+    'Get-ProofRegionList',
     'Get-ProofRunGroups',
     'Get-ProofTags',
     'Invoke-ProofPolicyTest',

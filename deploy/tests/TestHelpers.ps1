@@ -570,7 +570,10 @@ function Reset-FakeCloud {
         LighthouseResponseMode = 'Normal'
         DelegatedAssignments = [System.Collections.Generic.List[object]]::new()
         DelegatedPutNotStored = $false
+        DelegatedSkipStores = 0
+        DelegatedForeignConflict = ''
         DelegatedProbeFailure = $false
+        ProviderImplicit = @()
         RoleAssignmentReadbackMismatch = $false
         RoleAssignmentReadCount = 0
         MutateRoleAssignmentOnReadNumber = $null
@@ -795,7 +798,8 @@ function Reset-FakeCloud {
         'Microsoft.Compute',
         'Microsoft.Network',
         'Microsoft.ContainerInstance',
-        'Microsoft.KeyVault'
+        'Microsoft.KeyVault',
+        'Microsoft.ManagedIdentity'
     )) {
         $global:RISE_FAKE.Providers[$provider] = 'Registered'
     }
@@ -1200,6 +1204,23 @@ function global:az {
             return
         }
         if ($null -eq $existingDelegated -and
+            $global:RISE_FAKE.DelegatedForeignConflict) {
+            # An assignment of someone else with the same role, principal and
+            # scope, under a name that is not one of this script's.
+            $global:LASTEXITCODE = 1
+            if ($global:RISE_FAKE.DelegatedForeignConflict -eq 'noid') {
+                'ERROR: Conflict({"error":{"code":"RoleAssignmentExists","message":"The role assignment already exists."}})'
+            }
+            else {
+                'ERROR: Conflict({"error":{"code":"RoleAssignmentExists","message":"The role assignment already exists. The ID of the existing role assignment is ffffffffffffffffffffffffffffffff."}})'
+            }
+            return
+        }
+        if ($null -eq $existingDelegated -and
+            $global:RISE_FAKE.DelegatedSkipStores -gt 0) {
+            $global:RISE_FAKE.DelegatedSkipStores--
+        }
+        elseif ($null -eq $existingDelegated -and
             -not $global:RISE_FAKE.DelegatedPutNotStored) {
             $global:RISE_FAKE.DelegatedAssignments.Add(
                 [pscustomobject]@{ key = $key; name = $name })
@@ -1279,14 +1300,30 @@ function global:az {
         return
     }
     if ($subCommand.StartsWith('group create')) {
+        $createdTags = @{}
+        $tagIndex = [Array]::IndexOf($words, '--tags')
+        if ($tagIndex -ge 0) {
+            for ($tagWord = $tagIndex + 1;
+                $tagWord -lt $words.Count -and
+                -not $words[$tagWord].StartsWith('--');
+                $tagWord++) {
+                $pair = $words[$tagWord].Split('=', 2)
+                if ($pair.Count -eq 2) {
+                    $createdTags[$pair[0]] = $pair[1]
+                }
+            }
+        }
+        if ($createdTags.Count -eq 0) {
+            $createdTags = @{
+                'rise-owner' = 'rise'
+                workload = 'rise'
+            }
+        }
         $group = [pscustomobject]@{
             name = $name
             id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/$name"
             location = (Get-FakeOption -Words $words -Name '--location')
-            tags = @{
-                'rise-owner' = 'rise'
-                workload = 'rise'
-            }
+            tags = $createdTags
             managedBy = ''
         }
         $global:RISE_FAKE.Groups.Add($group)
@@ -1916,6 +1953,14 @@ function global:az {
         return
     }
     if ($subCommand.StartsWith('provider show')) {
+        # A provider that the CLI registers by itself during a run: from the
+        # first resource group that the run creates it is registered.
+        if (@($global:RISE_FAKE.ProviderImplicit) -contains $namespace -and
+            @($global:RISE_FAKE.Calls | Where-Object {
+                ($_ -join ' ') -like 'group create*'
+            }).Count -gt 0) {
+            $global:RISE_FAKE.Providers[$namespace] = 'Registered'
+        }
         if ($global:RISE_FAKE.Providers.ContainsKey($namespace)) {
             $global:RISE_FAKE.Providers[$namespace]
         }
@@ -2259,6 +2304,8 @@ function Invoke-BootstrapScript {
 
         [string] $BudgetEmail,
 
+        [string] $ImageChainFile,
+
         [string[]] $AllowedLocation = $script:TestAllowedLocations,
 
         [string] $SubscriptionId =
@@ -2297,6 +2344,9 @@ function Invoke-BootstrapScript {
     }
     if ($BudgetEmail) {
         $arguments.BudgetEmail = $BudgetEmail
+    }
+    if ($ImageChainFile) {
+        $arguments.ImageChainFile = $ImageChainFile
     }
 
     $scriptPath = Join-Path $script:RepositoryRoot `

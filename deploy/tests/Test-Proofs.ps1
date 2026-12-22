@@ -530,6 +530,8 @@ Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goe
     }
     Assert-True -Condition ($text -match '(?s)- name: Clean up\s+if: always\(\)') `
         -Message 'het opruimen draait altijd'
+    Assert-True -Condition ($text -match '(?s)\n  check:.*Get-ProofRegionList.*\n  vm-creation:') `
+        -Message 'de invoer wordt gecontroleerd in de job vóór de goedkeuring'
 }
 
 Invoke-RiseTest -Name 'Proof: Nederlandse tekst bevat de verboden woorden niet' -Action {
@@ -1043,6 +1045,48 @@ Invoke-RiseTest -Name 'Proof: de proef toetst eerst of de identiteit mag schrijv
     catch { $thrown = $_.Exception.Message }
     Assert-True -Condition ($null -ne $thrown) `
         -Message 'onleesbare rechten stoppen de proef'
+
+    $noDelete = {
+        param($Id)
+        [pscustomobject]@{
+            Success = $true
+            Items = @([pscustomobject]@{
+                actions = @('*')
+                notActions = @('Microsoft.Resources/subscriptions/resourceGroups/delete')
+            })
+        }
+    }
+    $thrown = $null
+    try { Assert-ProofAccess -SubscriptionId 'x' -PermissionReader $noDelete }
+    catch { $thrown = $_.Exception.Message }
+    Assert-True -Condition ($null -ne $thrown) `
+        -Message 'zonder het recht om resource groups te verwijderen start de proef niet'
+}
+
+Invoke-RiseTest -Name 'Proof: de regiolijst bestaat alleen uit regionamen en de melding herhaalt de invoer niet' -Action {
+    Assert-Equal 'swedencentral,westeurope' (
+        (Get-ProofRegionList -Regions ' WestEurope, swedencentral ,westeurope') -join ','
+    ) 'namen worden getrimd, klein gemaakt, gesorteerd en ontdubbeld'
+    Assert-Equal 'eastus2,westus3' (
+        (Get-ProofRegionList -Regions 'eastus2,westus3') -join ','
+    ) 'een cijfer aan het eind is toegestaan'
+    $secret = '0123456789abcdef0123456789abcdef'
+    foreach ($bad in @(
+        'westeurope',
+        'westeurope,' + $secret,
+        'westeurope,swedencentral,00000000-0000-0000-0000-000000000000',
+        'westeurope,west europe',
+        'westeurope,x',
+        ((1..17 | ForEach-Object { 'region' + ('abcdefghijklmnopq'[$_ - 1]) }) -join ',')
+    )) {
+        $thrown = $null
+        try { [void] (Get-ProofRegionList -Regions $bad) }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown) -Message 'een ongeldige lijst wordt geweigerd'
+        Assert-True -Condition (
+            $thrown -notlike "*$secret*" -and $thrown -notmatch '[0-9a-f]{8}-[0-9a-f]{4}'
+        ) -Message 'de melding herhaalt de invoer niet'
+    }
 }
 
 Get-TestCounts | ConvertTo-Json -Compress

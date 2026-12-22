@@ -1,6 +1,7 @@
 # Deze workflow maakt VM's in Azure, in resource groups die hij zelf maakt en weer verwijdert.
-# Hij draait alleen na een handmatige start op main. Eerst test de job "check" de proef zonder Azure,
-# zodat de eigenaar niets hoeft goed te keuren als de code of de tests falen. Pas daarna wacht de
+# Hij draait alleen na een handmatige start op main. Eerst controleert de job "check" de invoer
+# en test hij de proef zonder Azure, zodat de eigenaar niets hoeft goed te keuren als de invoer,
+# de code of de tests falen. Pas daarna wacht de
 # Azure-job op de goedkeuring van de eigenaar in de environment azure-proof. Het resultaat staat in
 # de jobsamenvatting; die bevat geen ID's.
 name: Proof VM creation
@@ -50,6 +51,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Check the inputs
+        shell: pwsh
+        env:
+          RISE_PROOF_REQUIRED_VMS: ${{ inputs.required_vms }}
+          RISE_PROOF_REGIONS: ${{ inputs.regions }}
+        run: |
+          $vms = 0
+          if (-not [int]::TryParse($env:RISE_PROOF_REQUIRED_VMS, [ref] $vms) -or $vms -lt 1 -or $vms -gt 14) {
+            throw 'required_vms moet een geheel getal van 1 tot 14 zijn.'
+          }
+          Import-Module ./deploy/lib/RiseProof.psm1 -Force
+          [void] (Get-ProofRegionList -Regions $env:RISE_PROOF_REGIONS)
 
       - name: Set up .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0

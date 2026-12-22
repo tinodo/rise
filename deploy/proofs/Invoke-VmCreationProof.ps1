@@ -132,6 +132,9 @@ if ($CleanupOnly) {
     exit 0
 }
 
+# Before anything is made or read in Azure: the names reach the public log.
+$requested = @(Get-ProofRegionList -Regions $Regions)
+
 $workRoot = Join-Path $env:RUNNER_TEMP "rise-proof-$runTag"
 [void] [System.IO.Directory]::CreateDirectory($workRoot)
 $templatePath = Join-Path $PSScriptRoot 'vm.template.json'
@@ -191,12 +194,6 @@ try {
 
     Write-ProofLog '== Regio''s uit het beleid'
     $allowed = @(Get-ProofAllowedLocations -SubscriptionId $subscriptionId)
-    $requested = @(
-        $Regions -split ',' |
-            ForEach-Object { $_.Trim().ToLowerInvariant() } |
-            Where-Object { $_ } |
-            Sort-Object -Unique
-    )
     $used = @($requested | Where-Object { $_ -in $allowed })
     $state.RegionsDropped = @($requested | Where-Object { $_ -notin $allowed })
     Write-ProofLog "Het beleid staat $($allowed.Count) regio's toe; gevraagd: $($requested.Count); bruikbaar: $($used.Count)."
@@ -366,7 +363,7 @@ finally {
         $state.ReadyVms -ge $RequiredVms -and
         $policyPassed
     try {
-        $markdown = Format-ProofSummary -State $state
+        $markdown = Protect-RiseText -Text (Format-ProofSummary -State $state)
         Write-ProofSummaryFile -Markdown $markdown
         Write-ProofLog ($markdown -replace '\|', ' ')
     }
