@@ -77,7 +77,7 @@ $script:PollSeconds = 5
 $script:NotStartedSeconds = 90
 $script:FinishedGraceSeconds = 15
 $script:LingerSeconds = 120
-$script:ProfileTries = 6
+$script:ProfileTries = 3
 $script:TaskNeverRan = 267011
 $script:AdministratorsSid = '*S-1-5-32-544'
 $script:DeniedBatchSids = @('*S-1-5-32-544', '*S-1-5-32-545', '*S-1-1-0', '*S-1-5-11')
@@ -272,6 +272,23 @@ function New-DefaultProvider {
         foreach ($item in @(Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction Stop)) {
             Remove-CimInstance -InputObject $item -ErrorAction Stop
         }
+    }
+    # reg.exe schrijft een weigering naar stderr; met ErrorActionPreference Stop zou 2>&1 in Windows PowerShell 5.1 dan een fout geven.
+    $p['UnloadProfileHive'] = {
+        param($Sid)
+        $ErrorActionPreference = 'Continue'
+        $reg = Join-Path $env:WINDIR 'System32\reg.exe'
+        foreach ($suffix in '_Classes', '') { $null = & $reg unload ('HKU\' + $Sid + $suffix) 2>&1 }
+        return (-not (Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $Sid)))
+    }
+    # Het laatste redmiddel: de profielmap en de sleutel in ProfileList zelf wissen. De aanroeper heeft het pad al gecontroleerd.
+    $p['RemoveProfileLeftovers'] = {
+        param($Sid, $Path)
+        $busy = (Clear-Directory -Path $Path -KeepFile '' -CountOnly $false).Busy
+        if ($busy -gt 0) { throw ('in de profielmap staan ' + $busy + ' bestanden in gebruik') }
+        if ([System.IO.Directory]::Exists($Path)) { [System.IO.Directory]::Delete($Path, $false) }
+        $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $Sid
+        if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop }
     }
     $p['GetSysprepCommand'] = {
         return [pscustomobject]@{ Path = (Join-Path $WindowsDirectory 'System32\Sysprep\sysprep.exe'); Arguments = $script:SysprepArguments }
@@ -738,6 +755,36 @@ function Wait-ForSysprep {
     return ''
 }
 
+# Het profiel van het tijdelijke account. Gemeten op de runner: nadat de taak is afgelopen blijft het profiel geladen en
+# Win32_UserProfile.Delete weigert dan. Daarom: Delete (een paar keer), dan de hive losmaken (reg unload) en Delete opnieuw, en als
+# laatste redmiddel de profielmap en de sleutel in ProfileList zelf wissen (alleen als de map echt die van dit account is). Geeft een
+# lege tekst als het profiel weg is en anders de code cleanup-profile.
+function Remove-TempProfile {
+    param([hashtable] $P, [string] $Sid)
+    $found = & $P['GetProfile'] $Sid
+    if ($null -eq $found) { return '' }
+    $path = [string] $found.LocalPath
+    for ($try = 1; $try -le $script:ProfileTries; $try++) {
+        try { [void] (& $P['RemoveProfile'] $Sid) } catch { $null = $_ }
+        if ($null -eq (& $P['GetProfile'] $Sid)) { Add-Line 'OK: profiel van het tijdelijke account verwijderd'; return '' }
+        if ($try -lt $script:ProfileTries) { [void] (& $P['Sleep'] $script:PollSeconds) }
+    }
+    Add-Line 'Het profiel blijft geladen: de hive wordt losgemaakt (reg unload) en het verwijderen opnieuw geprobeerd'
+    try { [void] (& $P['UnloadProfileHive'] $Sid) } catch { $null = $_ }
+    try { [void] (& $P['RemoveProfile'] $Sid) } catch { $null = $_ }
+    if ($null -eq (& $P['GetProfile'] $Sid)) { Add-Line 'OK: profiel verwijderd nadat de hive is losgemaakt'; return '' }
+    $expected = '^[A-Za-z]:\\Users\\' + [regex]::Escape($AccountName) + '(\.[A-Za-z0-9_-]{1,64})?$'
+    if ($path -match $expected) {
+        try { [void] (& $P['RemoveProfileLeftovers'] $Sid $path) } catch { Add-Line ('FOUT: de profielmap met de hand wissen mislukte: ' + [string] $_.Exception.Message) }
+        if ($null -eq (& $P['GetProfile'] $Sid)) { Add-Line 'OK: profielmap en sleutel in ProfileList met de hand verwijderd'; return '' }
+    }
+    else {
+        Add-Line ('FOUT: de profielmap past niet bij het account en wordt niet met de hand gewist: ' + $path)
+    }
+    Add-Line 'FOUT: het profiel van het tijdelijke account staat er nog'
+    return 'cleanup-profile'
+}
+
 # Ruimt taak, profiel en account op, in die volgorde, en meldt per onderdeel een code als het niet lukt. Het kan altijd
 # draaien: wat er niet is, wordt overgeslagen (ook de resten van een eerdere run die niet is afgemaakt).
 function Remove-TempAccount {
@@ -763,21 +810,9 @@ function Remove-TempAccount {
     if ($null -ne $account) {
         $sid = [string] $account.Sid
         if ($sid -cmatch '^S-1-5-21-[0-9-]{1,100}$') {
-            try {
-                $tries = 0
-                while ($null -ne (& $P['GetProfile'] $sid)) {
-                    $tries++
-                    try { [void] (& $P['RemoveProfile'] $sid) } catch { $null = $_ }
-                    if ($null -eq (& $P['GetProfile'] $sid)) { break }
-                    if ($tries -ge $script:ProfileTries) { throw 'profiel staat er nog' }
-                    [void] (& $P['Sleep'] $script:PollSeconds)
-                }
-                Add-Line 'OK: profiel van het tijdelijke account verwijderd of afwezig'
-            }
-            catch {
-                Add-Line ('FOUT: het profiel verwijderen mislukte: ' + [string] $_.Exception.Message)
-                [void] $codes.Add('cleanup-profile')
-            }
+            $profileCode = 'cleanup-profile'
+            try { $profileCode = Remove-TempProfile -P $P -Sid $sid } catch { Add-Line ('FOUT: het profiel verwijderen mislukte: ' + [string] $_.Exception.Message) }
+            if ($profileCode -ne '') { [void] $codes.Add($profileCode) }
         }
         else {
             [void] $codes.Add('cleanup-profile')

@@ -72,6 +72,33 @@ function Get-MachineSettings {
     return ($parts -join ';')
 }
 
+# Meet wat het profiel geladen houdt na een taak met een opgeslagen wachtwoord: de staat in Win32_UserProfile en ProfileList, de hive in
+# HKEY_USERS, de aanmeldsessies en de processen van het account. Een fout hier is geen fout van de toets: ze wordt alleen getoond.
+function Show-ProfileDiagnostics {
+    param([string] $Sid, [string] $Name)
+    $read = { param($Object, $Property) $found = $Object.PSObject.Properties[$Property]; if ($null -eq $found) { return '(afwezig)' }; return [string] $found.Value }
+    try {
+        $cim = Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'")
+        if ($null -eq $cim) { 'METING: Win32_UserProfile: geen profiel' | Out-Host }
+        else { ('METING: Win32_UserProfile: Loaded=' + (& $read $cim 'Loaded') + ' Status=' + (& $read $cim 'Status') + ' LocalPath=' + (& $read $cim 'LocalPath') + ' LastUseTime=' + (& $read $cim 'LastUseTime')) | Out-Host }
+        $item = Get-ItemProperty -LiteralPath ('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $Sid) -ErrorAction SilentlyContinue
+        if ($null -eq $item) { 'METING: ProfileList: de sleutel ontbreekt' | Out-Host }
+        else { ('METING: ProfileList: RefCount=' + (& $read $item 'RefCount') + ' State=' + (& $read $item 'State') + ' ProfileImagePath=' + (& $read $item 'ProfileImagePath')) | Out-Host }
+        ('METING: HKEY_USERS\<SID> bestaat: ' + (Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $Sid))) | Out-Host
+        $sessions = @(Get-CimInstance -ClassName Win32_LoggedOnUser | Where-Object { $_.Antecedent.Name -eq $Name } | ForEach-Object { [string] $_.Dependent.LogonId })
+        ('METING: aanmeldsessies van het account: ' + $sessions.Count + ' (' + ($sessions -join ',') + ')') | Out-Host
+        $owned = New-Object System.Collections.Generic.List[string]
+        foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
+            $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+            if ($null -ne $owner -and [string] $owner.Sid -eq $Sid) { [void] $owned.Add($process.Name + '(' + $process.ProcessId + ')') }
+        }
+        ('METING: processen van het account: ' + $owned.Count + ' ' + ($owned -join ', ')) | Out-Host
+    }
+    catch {
+        ('METING: de diagnose van het profiel mislukte: ' + $_.Exception.Message) | Out-Host
+    }
+}
+
 try {
     Invoke-ImageTest -Name 'Live: Prepare-Capture zonder -Apply leest de echte machine, geeft alle controles en een geldige planregel en wijzigt niets' -Action {
         $directory = Join-Path $workspace 'plan'
@@ -138,7 +165,6 @@ try {
         $AccountName = $liveAccount
         $script:SysprepArguments = '/c exit 0'
         $script:PollSeconds = 3
-        $script:ProfileTries = 10
         $script:TimeoutSeconds = 180
         $p = New-DefaultProvider
         $full = $env:COMPUTERNAME + '\' + $AccountName
@@ -195,6 +221,7 @@ try {
             Assert-Equal 0L $final.LastTaskResult 'cmd /c exit 0 als het tijdelijke account eindigt met 0'
             $userProfile = & $p['GetProfile'] $account.Sid
             if ($null -eq $userProfile) { 'METING: het profiel van het account is niet gemaakt door de taak' | Out-Host } else { ('METING: profiel gemaakt: ' + $userProfile.LocalPath + ' (geladen ' + $userProfile.Loaded + ')') | Out-Host }
+            Show-ProfileDiagnostics -Sid $account.Sid -Name $AccountName
         }
         finally {
             $cleanup = Remove-TempAccount -P $p

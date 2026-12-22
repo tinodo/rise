@@ -15,6 +15,8 @@ $targetState = 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE'
 $accountName = 'rise-sysprep'
 $fullAccount = $env:COMPUTERNAME + '\' + $accountName
 $accountSid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+# De map van het profiel, opgebouwd tijdens de run: de hygienetoets weigert een vast pad onder Users in een bestand.
+$profileFolder = Join-Path (Join-Path 'C:\' 'Users') $accountName
 
 function Write-TestFile {
     param([string] $Path, [string] $Text = 'x', [int] $AgeSeconds = 0)
@@ -98,6 +100,9 @@ function New-World {
         AccountRemoveIgnored = $false
         Profile = $null
         ProfileRemoveFailures = 0
+        HiveLoaded = $false
+        LeftoversFail = $false
+        ProfilePath = $profileFolder
         CreatesProfile = $true
         RegisterFails = $false
         RegisterIgnored = $false
@@ -171,7 +176,7 @@ function New-Provider {
         if ($w.StartIgnored) { return }
         $w.Tasks[$Name] = 'Running'
         $w.RunLeft = $w.RunSeconds
-        if ($w.CreatesProfile) { $w.Profile = [pscustomobject]@{ LocalPath = 'D:\Profielen\rise-sysprep'; Loaded = $true } }
+        if ($w.CreatesProfile) { $w.Profile = [pscustomobject]@{ LocalPath = $w.ProfilePath; Loaded = $true } }
     }.GetNewClosure()
     $p['StopTask'] = {
         param($Name)
@@ -244,7 +249,20 @@ function New-Provider {
     $p['RemoveProfile'] = {
         param($Sid)
         [void] $w.Calls.Add('RemoveProfile ' + $Sid)
+        if ($w.HiveLoaded) { throw 'het profiel is geladen' }
         if ($w.ProfileRemoveFailures -gt 0) { $w.ProfileRemoveFailures = $w.ProfileRemoveFailures - 1; throw 'profiel is in gebruik' }
+        $w.Profile = $null
+    }.GetNewClosure()
+    $p['UnloadProfileHive'] = {
+        param($Sid)
+        [void] $w.Calls.Add('UnloadProfileHive ' + $Sid)
+        $w.HiveLoaded = $false
+        return $true
+    }.GetNewClosure()
+    $p['RemoveProfileLeftovers'] = {
+        param($Sid, $Path)
+        [void] $w.Calls.Add('RemoveProfileLeftovers ' + $Sid + ' ' + $Path)
+        if ($w.LeftoversFail) { throw 'bestanden in gebruik' }
         $w.Profile = $null
     }.GetNewClosure()
     $p['Sleep'] = {
@@ -369,7 +387,7 @@ try {
         }
         foreach ($provider in 'IsElevated', 'Is64BitProcess', 'GetService', 'StopService', 'ProcessRunning', 'GetTask', 'RegisterTask', 'StartTask', 'StopTask', 'UnregisterTask', 'RegistryKeyExists',
             'GetRegistryValue', 'SetRegistryValue', 'GetImageState', 'GetEncryptedVolumes', 'GetUserRights', 'ResetWinHttpProxy', 'GetAccount', 'CreateAccount', 'RemoveAccount',
-            'GetProfile', 'RemoveProfile', 'GetSysprepCommand', 'Sleep', 'Now') {
+            'GetProfile', 'RemoveProfile', 'UnloadProfileHive', 'RemoveProfileLeftovers', 'GetSysprepCommand', 'Sleep', 'Now') {
             Assert-True ($text -match ("\`$p\['" + $provider + "'\]")) "provider $provider bestaat"
         }
     }
@@ -496,7 +514,7 @@ try {
         }
 
         $case = New-Case 'oud'
-        $world = New-World @{ Account = @{ Name = $accountName; Sid = $accountSid }; Profile = [pscustomobject]@{ LocalPath = 'D:\Profielen\rise-sysprep'; Loaded = $false }; Tasks = @{ 'RISE First Boot' = 'Ready'; 'RISE Sysprep' = 'Ready' } }
+        $world = New-World @{ Account = @{ Name = $accountName; Sid = $accountSid }; Profile = [pscustomobject]@{ LocalPath = $profileFolder; Loaded = $false }; Tasks = @{ 'RISE First Boot' = 'Ready'; 'RISE Sysprep' = 'Ready' } }
         $run = Invoke-Capture -Case $case -World $world -Apply
         Assert-Equal 0 $run.Exit ('een oude taak en een oud account: ' + $run.Text)
         $order = @($world.Calls | Where-Object { $_ -like 'UnregisterTask*' -or $_ -like 'RemoveAccount*' -or $_ -like 'CreateAccount*' })
@@ -734,14 +752,51 @@ try {
         $world = New-World @{ ProfileRemoveFailures = 2 }
         $run = Invoke-Capture -Case $case -World $world -Apply
         Assert-Equal 0 $run.Exit ('het profiel is bij de derde poging weg: ' + $run.Text)
-        Assert-Equal 3 @(Get-Calls $world 'RemoveProfile*').Count 'drie pogingen'
+        Assert-Equal 3 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen'
+        Assert-Equal 0 @(Get-Calls $world 'UnloadProfileHive*').Count 'de hive is niet losgemaakt: dat was niet nodig'
         Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'profiel en account zijn weg'
 
+        # Gemeten op de runner: het profiel blijft geladen nadat de taak is afgelopen. Dan helpt de hive losmaken.
+        $case = New-Case 'profiel-hive'
+        $world = New-World @{ HiveLoaded = $true }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Equal 0 $run.Exit ('het profiel is weg nadat de hive is losgemaakt: ' + $run.Text)
+        Assert-Equal 4 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen, de hive los, nog een poging'
+        Assert-Equal 1 @(Get-Calls $world 'UnloadProfileHive*').Count 'de hive is een keer losgemaakt'
+        Assert-Equal 0 @(Get-Calls $world 'RemoveProfileLeftovers*').Count 'de map is niet met de hand gewist'
+        Assert-True ($run.Text -match 'OK: profiel verwijderd nadat de hive is losgemaakt') 'de uitvoer zegt hoe het ging'
+        Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'profiel en account zijn weg'
+
+        # Delete blijft weigeren: dan wist het script de map van het account en de sleutel in ProfileList zelf, ook bij een map met een achtervoegsel.
+        $case = New-Case 'profiel-met-de-hand'
+        $suffixFolder = $profileFolder + '.TESTPC'
+        $world = New-World @{ ProfileRemoveFailures = 99; ProfilePath = $suffixFolder }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Equal 0 $run.Exit ('het profiel is met de hand verwijderd: ' + $run.Text)
+        Assert-Equal ('RemoveProfileLeftovers ' + $accountSid + ' ' + $suffixFolder) @(Get-Calls $world 'RemoveProfileLeftovers*')[0] 'de map en de sleutel van dit account'
+        Assert-True ($run.Text -match 'OK: profielmap en sleutel in ProfileList met de hand verwijderd') 'de uitvoer zegt hoe het ging'
+        Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'profiel en account zijn weg'
+
+        # Een pad dat niet bij het account past, wordt nooit met de hand gewist.
+        $index = 0
+        foreach ($strange in ($profileFolder + 'x'), ($profileFolder + '\sub'), ($profileFolder + '..x'), (Join-Path (Join-Path 'C:\' 'Users') 'iemand-anders'), 'D:\Gegevens\rise-sysprep') {
+            $index++
+            $case = New-Case ('profiel-vreemd-' + $index)
+            $world = New-World @{ ProfileRemoveFailures = 99; ProfilePath = $strange }
+            $run = Invoke-Capture -Case $case -World $world -Apply
+            Assert-Failure $run 'cleanup-profile' ('een profielmap die niet bij het account past: ' + $strange)
+            Assert-Equal 0 @(Get-Calls $world 'RemoveProfileLeftovers*').Count ('niets met de hand gewist: ' + $strange)
+            Assert-True ($run.Text -match 'FOUT: de profielmap past niet bij het account') ('de uitvoer zegt waarom: ' + $strange)
+            Assert-True ($null -eq $world.Account) 'het account wordt toch verwijderd'
+        }
+
         $case = New-Case 'profiel-nooit'
-        $world = New-World @{ ProfileRemoveFailures = 99 }
+        $world = New-World @{ ProfileRemoveFailures = 99; LeftoversFail = $true }
         $run = Invoke-Capture -Case $case -World $world -Apply
         Assert-Failure $run 'cleanup-profile' 'het profiel blijft staan'
-        Assert-Equal 6 @(Get-Calls $world 'RemoveProfile*').Count 'zes pogingen'
+        Assert-Equal 4 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen en een na het losmaken van de hive'
+        Assert-Equal 1 @(Get-Calls $world 'RemoveProfileLeftovers*').Count 'een poging met de hand'
+        Assert-True ($run.Text -match 'FOUT: de profielmap met de hand wissen mislukte: bestanden in gebruik') 'de uitvoer zegt wat er mislukte'
         Assert-True ($null -eq $world.Account) 'het account wordt toch verwijderd'
     }
 
