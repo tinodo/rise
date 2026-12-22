@@ -5,11 +5,15 @@
 # Sysprep draait hier NIET als SYSTEM en ook niet via een taak als SYSTEM: Learn (Sysprep Overview, Unsupported Scenarios) noemt
 # dat niet ondersteund. Het script maakt daarom een tijdelijk lokaal account (standaard rise-sysprep, lid van Administrators,
 # met een eigen willekeurig wachtwoord dat nergens wordt getoond, gelogd of bewaard), laat een eenmalige taak als dat account
-# sysprep draaien en ruimt taak, account en profiel daarna op, ook bij een fout. De taak heeft standaard het logontype S4U
-# (Service-for-User): Task Scheduler bewaart dan geen wachtwoord, zodat er hopelijk geen aanmeldsessie met een geladen hive
-# achterblijft (gemeten op de runner: met een opgeslagen wachtwoord blijft de hive geladen en is het profiel niet te verwijderen).
-# -TaskLogonType Password is alleen een terugvalpad. Sysprep krijgt geen /shutdown en geen /mode:vm: het script sluit de VM niet
-# af en wacht niet op afsluiten. De orchestrator doet az vm deallocate en az vm generalize.
+# sysprep draaien en ruimt taak en account daarna op, ook bij een fout. De taak heeft standaard het logontype Password;
+# -TaskLogonType S4U kan ook (het wachtwoord gaat dan bij het registreren mee en wordt niet bewaard). Gemeten op de runner, ook als
+# SYSTEM zoals Run Command: beide geven een verhoogd beheerderstoken en laten het profiel van het account geladen achter (hive in
+# HKEY_USERS, 0 aanmeldsessies en 0 processen), zodat Win32_UserProfile.Delete het profiel niet kan verwijderen; Windows Search is niet
+# de oorzaak. Het profiel van het tijdelijke account blijft dan als losse map (C:\Users\rise-sysprep) in het image: dat is een
+# WAARSCHUWING en geen mislukking (account, taak en ImageState zijn goed). De eerste start van de examen-VM (first-boot.ps1) verwijdert
+# zo'n verweesd profiel en de probe controleert dat (captureLeftoverProfile). Met -RequireProfileRemoval is het een mislukking
+# (cleanup-profile). Sysprep krijgt geen /shutdown en geen /mode:vm: het script sluit de VM niet af en wacht niet op afsluiten.
+# De orchestrator doet az vm deallocate en az vm generalize.
 #
 # Eerst de controles (er verandert nog niets). Een controle die faalt, stopt het script zonder iets te wijzigen; alle controles
 # staan in de uitvoer, de eerste die faalt geeft de reden:
@@ -41,7 +45,8 @@
 # dat de taak en het sysprep-proces zijn geeindigd en dat het resultaat van de taak leesbaar 0 is; draait sysprep nog 2 minuten
 # nadat ImageState is bereikt, dan is dat een mislukking (sysprep-still-running) en blijven taak en account staan (de taak wordt
 # niet gestopt: de VM mag dan niet worden vastgelegd). Tot slot taak, account en profiel opruimen en controleren dat ImageState
-# nog steeds het doel is en dat er geen rise-account of -profiel bestaat. Bij een mislukte sysprep staan de staarten van
+# nog steeds het doel is en dat er geen rise-account en geen ander rise-profiel bestaat (het profiel van het eigen account mag
+# blijven staan, zie boven). Bij een mislukte sysprep staan de staarten van
 # setuperr.log en setupact.log (elk hoogstens 600 tekens) en de pakketten uit regels met 0x80073cf2 in de uitvoer. Het script wist
 # niets van de VM-agent of van Run Command: geen mappen, geen logboeken, geen scripts.
 #
@@ -62,7 +67,8 @@ param(
     [string[]] $TempDirectory,
     [string] $TaskName = 'RISE Sysprep',
     [string] $AccountName = 'rise-sysprep',
-    [ValidateSet('S4U', 'Password')] [string] $TaskLogonType = 'S4U',
+    [ValidateSet('S4U', 'Password')] [string] $TaskLogonType = 'Password',
+    [switch] $RequireProfileRemoval,
     [hashtable] $Providers
 )
 
@@ -879,10 +885,10 @@ function Wait-ForSysprep {
     return ''
 }
 
-# Het profiel van het tijdelijke account. Met S4U wordt er geen profiel geladen en is er niets te verwijderen. Is er toch een profiel
-# (bijvoorbeeld met -TaskLogonType Password), dan probeert dit Win32_UserProfile.Delete een paar keer; een geladen profiel is niet
-# te verwijderen (gemeten op de runner met een opgeslagen wachtwoord: de hive bleef minstens 270 seconden geladen, reg unload werd
-# geweigerd en de bestanden waren in gebruik) en dat is dan een mislukking (cleanup-profile). Geeft een lege tekst als het profiel weg is.
+# Het profiel van het tijdelijke account. Dit probeert Win32_UserProfile.Delete een paar keer. Een geladen profiel is niet te
+# verwijderen (gemeten op de runner, ook als SYSTEM en met S4U: de hive blijft geladen zonder aanmeldsessie of proces, reg unload
+# wordt geweigerd en de bestanden zijn in gebruik). Geeft een lege tekst als het profiel weg is, anders de code cleanup-profile;
+# Remove-TempAccount beslist of dat een waarschuwing of een mislukking is.
 function Remove-TempProfile {
     param([hashtable] $P, [string] $Sid)
     $found = & $P['GetProfile'] $Sid
@@ -894,12 +900,14 @@ function Remove-TempProfile {
         if ($null -eq (& $P['GetProfile'] $Sid)) { Add-Line ('OK: profiel van het tijdelijke account verwijderd (poging ' + $try + ' van ' + $script:ProfileTries + ')'); return '' }
         if ($try -lt $script:ProfileTries) { [void] (& $P['Sleep'] $script:PollSeconds) }
     }
-    Add-Line ('FOUT: het profiel van het tijdelijke account staat er nog: ' + $path + ' (geladen ' + [string] $found.Loaded + '; Delete: ' + $firstError + ')')
+    Add-Line ('Het profiel van het tijdelijke account staat er nog: ' + $path + ' (geladen ' + [string] $found.Loaded + '; Delete: ' + $firstError + ')')
     return 'cleanup-profile'
 }
 
 # Ruimt taak, profiel en account op, in die volgorde, en meldt per onderdeel een code als het niet lukt. Het kan altijd
-# draaien: wat er niet is, wordt overgeslagen (ook de resten van een eerdere run die niet is afgemaakt).
+# draaien: wat er niet is, wordt overgeslagen (ook de resten van een eerdere run die niet is afgemaakt). Een profiel dat blijft
+# staan is een WAARSCHUWING (het account en de taak zijn weg; de eerste start van de examen-VM ruimt het op); met
+# -RequireProfileRemoval is het de code cleanup-profile.
 function Remove-TempAccount {
     param([hashtable] $P)
     $codes = New-Object System.Collections.Generic.List[string]
@@ -924,8 +932,16 @@ function Remove-TempAccount {
         $sid = [string] $account.Sid
         if ($sid -cmatch '^S-1-5-21-[0-9-]{1,100}$') {
             $profileCode = 'cleanup-profile'
-            try { $profileCode = Remove-TempProfile -P $P -Sid $sid } catch { Add-Line ('FOUT: het profiel verwijderen mislukte: ' + [string] $_.Exception.Message) }
-            if ($profileCode -ne '') { [void] $codes.Add($profileCode) }
+            try { $profileCode = Remove-TempProfile -P $P -Sid $sid } catch { Add-Line ('Het profiel verwijderen mislukte: ' + [string] $_.Exception.Message) }
+            if ($profileCode -ne '') {
+                if ($RequireProfileRemoval) {
+                    Add-Line ('FOUT: het profiel van ' + $AccountName + ' staat er nog')
+                    [void] $codes.Add($profileCode)
+                }
+                else {
+                    Add-Line ('WAARSCHUWING: het profiel van ' + $AccountName + ' blijft als losse map in het image staan; de eerste start van de examen-VM verwijdert het en de probe controleert dat (captureLeftoverProfile)')
+                }
+            }
         }
         else {
             [void] $codes.Add('cleanup-profile')
@@ -943,10 +959,12 @@ function Remove-TempAccount {
     return , $codes.ToArray()
 }
 
-# Na het opruimen: ImageState is nog steeds het doel en er is geen account en geen profiel(map) dat met rise- begint. Geeft een lege
-# tekst als alles klopt, anders een code.
+# Na het opruimen: ImageState is nog steeds het doel, er is geen rise-account meer en er is geen profiel(map) dat met rise- begint, op
+# dat van het eigen account na (dat is al als waarschuwing gemeld; met -RequireProfileRemoval telt het mee). Geeft een lege tekst als
+# alles klopt, anders een code.
 function Test-CaptureFinalState {
     param([hashtable] $P)
+    $tolerated = 0
     try {
         $state = [string] (& $P['GetImageState'])
         if ($state -cne $script:TargetImageState) {
@@ -958,9 +976,15 @@ function Test-CaptureFinalState {
             Add-Line ('FOUT: er staat nog een account: ' + (Join-Names -Names @($accounts | ForEach-Object { [string] $_ })))
             return 'rise-account-left'
         }
-        $profiles = ConvertTo-List (& $P['GetRiseProfileLeftovers'])
-        if ($profiles.Count -gt 0) {
-            Add-Line ('FOUT: er staat nog een profiel: ' + (Join-Names -Names @($profiles | ForEach-Object { [string] $_ })))
+        $own = '^' + [regex]::Escape($AccountName) + '(\..+)?$'
+        $left = New-Object System.Collections.Generic.List[string]
+        foreach ($path in (ConvertTo-List (& $P['GetRiseProfileLeftovers']))) {
+            $leaf = [System.IO.Path]::GetFileName(([string] $path).TrimEnd('\'))
+            if (-not $RequireProfileRemoval -and $leaf -match $own) { $tolerated++; continue }
+            [void] $left.Add([string] $path)
+        }
+        if ($left.Count -gt 0) {
+            Add-Line ('FOUT: er staat nog een profiel: ' + (Join-Names -Names $left.ToArray()))
             return 'rise-profile-left'
         }
     }
@@ -968,7 +992,12 @@ function Test-CaptureFinalState {
         Add-Line ('FOUT: de eindcontrole mislukte: ' + [string] $_.Exception.Message)
         return 'final-check-failed'
     }
-    Add-Line ('OK: na het opruimen is ImageState nog ' + $script:TargetImageState + ' en er staat geen rise-account of -profiel meer')
+    if ($tolerated -gt 0) {
+        Add-Line ('OK: na het opruimen is ImageState nog ' + $script:TargetImageState + ' en er staat geen rise-account meer; het profiel van ' + $AccountName + ' blijft staan; de eerste start ruimt het op')
+    }
+    else {
+        Add-Line ('OK: na het opruimen is ImageState nog ' + $script:TargetImageState + ' en er staat geen rise-account of -profiel meer')
+    }
     return ''
 }
 
@@ -1012,7 +1041,7 @@ function Invoke-Capture {
         Add-Line ('PLAN: taak ' + $TaskName + ' registreren als dat account met de hoogste rechten en logontype ' + $TaskLogonType + ': ' + $sysprepPath + ' ' + [string] $command.Arguments)
         foreach ($line in (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath -Arguments ([string] $command.Arguments) -LogonType $TaskLogonType)) { Add-Line ('XML: ' + $line) }
         Add-Line ('PLAN: taak starten en wachten tot ImageState ' + $script:TargetImageState + ' is en tot taak en sysprep zijn geeindigd (hoogstens ' + ($script:TimeoutSeconds / 60) + ' minuten)')
-        Add-Line 'PLAN: taak, account en profiel opruimen en nagaan dat ImageState nog klopt en dat er geen rise-account of -profiel bestaat; de VM wordt niet afgesloten en niet herstart'
+        Add-Line 'PLAN: taak, account en profiel opruimen (een profiel dat blijft staan is een waarschuwing) en ImageState nalezen; de VM wordt niet afgesloten en niet herstart'
         Add-Line 'RISE capture-voorbereiding (PLAN): er is niets gewijzigd.'
         return [pscustomobject]@{ Ok = ($reason -eq ''); Reason = $reason; State = '' }
     }

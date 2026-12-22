@@ -7,14 +7,15 @@ Assert-LiveEnvironment
 
 # Live toets op de wegwerp-runner van GitHub, in Windows PowerShell 5.1 zoals op de build-VM. Er draait GEEN sysprep. Hij toetst wat
 # de gewone toets met een nepwereld niet kan toetsen: de echte providers van Prepare-Capture.ps1.
-#   1. Het plan (zonder -Apply) leest de echte machine, geeft alle controles en een geldige planregel en wijzigt niets.
-#   2. Een meting van de taak van het tijdelijke account met de echte providers, de echte wachtlus en de echte opruiming, met
-#      cmd.exe en whoami in plaats van sysprep: eerst als de beheerder van de runner, dan als SYSTEM (zoals Run Command op de
-#      build-VM; een taak voor een ander account met S4U registreren kan alleen daar, vermoedelijk vanwege SeTcbPrivilege). De
-#      meting zet nooit iets op het spel: ze schrijft regels METING en RESULT en toetst pas in 4.
+#   1. Een meting van de taak van het tijdelijke account met de echte providers, de echte wachtlus en de echte opruiming, met
+#      cmd.exe en whoami in plaats van sysprep, als SYSTEM (zoals Run Command op de build-VM): met een opgeslagen wachtwoord (P1),
+#      met S4U en het wachtwoord bij het registreren (S1) en met S4U zonder wachtwoord (S2). De meting schrijft regels METING en
+#      RESULT; de eisen staan in 4. Het plan draait ook als SYSTEM.
+#   2. Het plan (zonder -Apply) leest de echte machine, geeft alle controles en een geldige planregel en wijzigt niets.
 #   3. De overige providers: de Store-autoupdate als DWORD 2 (daarna teruggezet), de RDP-waarde, de WinHTTP-proxy en de leesopdrachten.
-#   4. De eis: een taak met S4U als SYSTEM geregistreerd draait met een verhoogd beheerderstoken en laat geen geladen hive, geen
-#      profiel en geen profielmap achter, en het opruimen is dan triviaal.
+#   4. De eis: een taak voor het tijdelijke account, als SYSTEM geregistreerd, draait met een verhoogd beheerderstoken (met een
+#      opgeslagen wachtwoord en met S4U) en het account en de taak zijn na het opruimen weg. Gemeten, niet afgedwongen: het profiel van
+#      het account blijft geladen staan (zie de README), ook met S4U, en dat is een waarschuwing van het script.
 # De functies en de $script:-waarden komen uit het script zelf (de parser leest ze eruit), dus de toets draait de code die op de
 # VM draait. Wat hij meet, staat in de uitvoer (regels METING); de README noemt het onder 'Wat niet is gemeten'.
 $captureScript = Join-Path (Get-ImageRoot) 'build\vm\Prepare-Capture.ps1'
@@ -166,11 +167,6 @@ function Get-ProfileEvidence {
         }
         $facts['processes'] = [string] $owned.Count
         Write-Meting ('METING: aanmeldsessies ' + $sessions.Count + ' (' + ($sessions -join ',') + '), processen ' + $owned.Count + ' ' + ($owned -join ', '))
-        $searchProcesses = @(Get-Process -Name 'SearchIndexer', 'SearchProtocolHost', 'SearchFilterHost' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + '(' + $_.Id + ')' })
-        $searchService = Get-Service -Name 'WSearch' -ErrorAction SilentlyContinue
-        $searchText = 'afwezig'
-        if ($null -ne $searchService) { $searchText = [string] $searchService.Status }
-        Write-Meting ('METING: Windows Search: dienst ' + $searchText + ', processen ' + ($searchProcesses -join ', '))
     }
     catch {
         Write-Meting ('METING: de diagnose van het profiel mislukte: ' + ([string] $_.Exception.Message).Trim())
@@ -183,7 +179,7 @@ function Get-ProfileEvidence {
 # token draait de taak (whoami) en wat blijft er na afloop over van de aanmeldsessie, de hive en het profiel. Schrijft regels METING
 # en regels RESULT <id> <sleutel>=<waarde>; geeft dezelfde waarden terug. Gooit nooit: wat misgaat, staat als sleutel error.
 function Measure-TaskLogon {
-    param([string] $Id, [string] $Logon, [bool] $WithPassword, [string] $Directory, [bool] $StopSearch = $false, [bool] $ReleaseTest = $false)
+    param([string] $Id, [string] $Logon, [bool] $WithPassword, [string] $Directory)
     $AccountName = 'rise-lt-' + $Id.ToLowerInvariant()
     $TaskName = 'RISE LiveTest ' + $Id
     $full = $env:COMPUTERNAME + '\' + $AccountName
@@ -205,26 +201,9 @@ function Measure-TaskLogon {
     $userFile = Join-Path $Directory ($Id + '-user.csv')
     $groupsFile = Join-Path $Directory ($Id + '-groups.csv')
     $sid = ''
-    $searchWasRunning = $false
     try {
         [void] (Remove-TempAccount -P $p)
         $script:Lines.Clear()
-        # Windows Search meldt een nieuw profiel aan bij zijn eigen dienst (gebeurtenis Microsoft-Windows-Search-ProfileNotify); is die dienst
-        # gestopt, dan kan hij geen handle op de hive van het nieuwe profiel openen.
-        if ($StopSearch) {
-            $searchService = Get-Service -Name 'WSearch' -ErrorAction SilentlyContinue
-            if ($null -eq $searchService) {
-                Add-Fact 'searchBefore' 'afwezig'
-            }
-            else {
-                Add-Fact 'searchBefore' ([string] $searchService.Status + '/' + [string] $searchService.StartType)
-                if ([string] $searchService.Status -eq 'Running') {
-                    $searchWasRunning = $true
-                    Stop-Service -Name 'WSearch' -Force
-                    Add-Fact 'searchStopped' ([string] (Get-Service -Name 'WSearch').Status)
-                }
-            }
-        }
         & $p['CreateAccount'] $AccountName $tempSecret
         $sid = [string] (& $p['GetAccount'] $AccountName).Sid
         Add-Fact 'sid' $sid
@@ -277,21 +256,6 @@ function Measure-TaskLogon {
             foreach ($key in @($evidence.Keys | Sort-Object)) { Add-Fact $key $evidence[$key] }
             foreach ($line in (Get-ProfileEvents -Since $since)) { Write-Meting ('METING: [' + $Id + '] gebeurtenis ' + $line) }
             foreach ($line in (Get-ProfileEvents -Since $since -LogName 'Microsoft-Windows-User Profile Service/Operational')) { Write-Meting ('METING: [' + $Id + '] profielservice ' + $line) }
-
-            # Lost het stoppen van Windows Search een profiel dat al geladen blijft staan, achteraf nog los?
-            if ($ReleaseTest) {
-                $searchService = Get-Service -Name 'WSearch' -ErrorAction SilentlyContinue
-                if ($null -ne $searchService -and [string] $searchService.Status -eq 'Running') {
-                    $searchWasRunning = $true
-                    Stop-Service -Name 'WSearch' -Force
-                    Start-Sleep -Seconds 10
-                    Add-Fact 'hiveAfterSearchStop' ([string] (Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $sid)))
-                    Add-Fact 'profileLoadedAfterSearchStop' ([string] (@(Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "' AND Loaded=TRUE")).Count -gt 0))
-                }
-                else {
-                    Add-Fact 'hiveAfterSearchStop' 'dienst draaide niet'
-                }
-            }
         }
     }
     catch {
@@ -299,16 +263,19 @@ function Measure-TaskLogon {
     }
     finally {
         $codes = @()
-        try { $codes = @(Remove-TempAccount -P $p) } catch { Add-Fact 'cleanupError' (([string] $_.Exception.Message) -replace '\s+', ' ') }
+        try { $codes = ConvertTo-List (Remove-TempAccount -P $p) } catch { Add-Fact 'cleanupError' (([string] $_.Exception.Message) -replace '\s+', ' ') }
         Add-Fact 'cleanupCodes' ($codes -join ',')
-        if ($searchWasRunning) { try { Start-Service -Name 'WSearch' } catch { Add-Fact 'searchRestartError' (([string] $_.Exception.Message) -replace '\s+', ' ') } }
         foreach ($line in $script:Lines) { Write-Meting ('METING: [' + $Id + '] opruimen: ' + $line) }
         $script:Lines.Clear()
         try {
-            $leftAccounts = @(ConvertTo-List (& $p['GetRiseAccounts']) | Where-Object { [string] $_ -eq $AccountName })
-            $leftProfiles = @(ConvertTo-List (& $p['GetRiseProfileLeftovers']) | Where-Object { ([System.IO.Path]::GetFileName(([string] $_).TrimEnd('\'))) -like ($AccountName + '*') })
-            Add-Fact 'leftAccounts' $leftAccounts.Count
-            Add-Fact 'leftProfiles' $leftProfiles.Count
+            $leftAccounts = 0
+            foreach ($name in (ConvertTo-List (& $p['GetRiseAccounts']))) { if ([string] $name -eq $AccountName) { $leftAccounts++ } }
+            $leftProfiles = 0
+            foreach ($path in (ConvertTo-List (& $p['GetRiseProfileLeftovers']))) {
+                if (([System.IO.Path]::GetFileName(([string] $path).TrimEnd('\'))) -like ($AccountName + '*')) { $leftProfiles++ }
+            }
+            Add-Fact 'leftAccounts' $leftAccounts
+            Add-Fact 'leftProfiles' $leftProfiles
         }
         catch {
             Add-Fact 'leftError' (([string] $_.Exception.Message) -replace '\s+', ' ')
@@ -423,7 +390,7 @@ try {
         Assert-True ($lines -contains 'PLAN: account rise-sysprep maken (lid van Administrators, willekeurig wachtwoord van 32 tekens, nergens getoond)') 'het plan noemt het account'
         $xmlText = (($lines | Where-Object { $_.StartsWith('XML: ') } | ForEach-Object { $_.Substring(5) }) -join "`r`n")
         $xml = [xml] ($xmlText -replace 'encoding="UTF-16"', 'encoding="UTF-8"')
-        Assert-Equal 'S4U' $xml.Task.Principals.Principal.LogonType 'de taak in het plan heeft het logontype S4U'
+        Assert-Equal 'Password' $xml.Task.Principals.Principal.LogonType 'de taak in het plan heeft het logontype Password (S4U kan met -TaskLogonType)'
         Assert-Equal 'HighestAvailable' $xml.Task.Principals.Principal.RunLevel 'met de hoogste rechten'
         Assert-True ($xml.Task.Actions.Exec.WorkingDirectory -like '*\System32\Sysprep') 'met de Sysprep-map als werkmap'
         Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^PLAN: de waarde SSLCertificateSHA1Hash onder .*RDP-Tcp verwijderen als ze bestaat \(nu (aanwezig|ontbreekt)\)$' }).Count 'het plan noemt de RDP-certificaatverwijzing'
@@ -433,11 +400,10 @@ try {
     }
 
     # Geen toets maar een meting: de taak van het tijdelijke account met de echte providers als SYSTEM, want zo draait Prepare-Capture.ps1 in
-    # Run Command. P1 is een opgeslagen wachtwoord (logontype Password) en is de basis, met erachteraan een proef: komt het profiel los als
-    # Windows Search wordt gestopt? W1 is hetzelfde met Windows Search gestopt voor de taak. S1 is S4U met het wachtwoord bij het registreren (en
-    # Windows Search gestopt) en S2 is S4U zonder wachtwoord. Het plan draait ook als SYSTEM. De uitkomsten staan in $script:Measured en
-    # worden pas in een toets hieronder afgedwongen.
-    Invoke-ImageTest -Name 'Live: meting van de taak van het tijdelijke account als SYSTEM: een opgeslagen wachtwoord, S4U en Windows Search' -Action {
+    # Run Command. P1 is een opgeslagen wachtwoord (logontype Password, de standaard), S1 is S4U met het wachtwoord bij het registreren en
+    # S2 is S4U zonder wachtwoord (de Taakplanner weigert dat voor een ander account: Learn, Security Contexts for Tasks). Het plan draait
+    # ook als SYSTEM. De uitkomsten staan in $script:Measured en worden in de toets hieronder getoetst.
+    Invoke-ImageTest -Name 'Live: meting van de taak van het tijdelijke account als SYSTEM: een opgeslagen wachtwoord en S4U' -Action {
         foreach ($definition in (Get-ScriptDefinition $captureScript)) { . ([scriptblock]::Create($definition)) }
         $script:PollSeconds = 2
         $script:TimeoutSeconds = 150
@@ -458,7 +424,8 @@ try {
                     '$TaskName = ''RISE LiveTest''',
                     '$AccountName = ''rise-livetest''',
                     '$Apply = $true',
-                    '$TaskLogonType = ''S4U''',
+                    '$TaskLogonType = ''Password''',
+                    '$RequireProfileRemoval = $false',
                     '$WindowsDirectory = $env:WINDIR',
                     'try {',
                     '    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()',
@@ -467,9 +434,8 @@ try {
                     ('    $planOutput = @(& ''' + $captureScript + ''' -Root ''' + (Join-Path $directory 'RISE') + ''' -StagingRoot ''' + (Join-Path $directory 'RISE-build') + ''' -TempDirectory @(''' + (Join-Path $directory 'Temp') + ''') | ForEach-Object { [string] $_ })'),
                     '    Write-Meting (''PLANEXIT '' + $global:LASTEXITCODE)',
                     '    foreach ($line in $planOutput) { if (-not $line.StartsWith(''XML: '')) { Write-Meting (''PLAN '' + $line) } }',
-                    ('    [void] (Measure-TaskLogon -Id ''P1'' -Logon ''Password'' -WithPassword $true -Directory ''' + $directory + ''' -ReleaseTest $true)'),
-                    ('    [void] (Measure-TaskLogon -Id ''W1'' -Logon ''Password'' -WithPassword $true -Directory ''' + $directory + ''' -StopSearch $true)'),
-                    ('    [void] (Measure-TaskLogon -Id ''S1'' -Logon ''S4U'' -WithPassword $true -Directory ''' + $directory + ''' -StopSearch $true)'),
+                    ('    [void] (Measure-TaskLogon -Id ''P1'' -Logon ''Password'' -WithPassword $true -Directory ''' + $directory + ''')'),
+                    ('    [void] (Measure-TaskLogon -Id ''S1'' -Logon ''S4U'' -WithPassword $true -Directory ''' + $directory + ''')'),
                     ('    [void] (Measure-TaskLogon -Id ''S2'' -Logon ''S4U'' -WithPassword $false -Directory ''' + $directory + ''')'),
                     '}',
                     'catch {',
@@ -479,7 +445,7 @@ try {
                     '    Write-Meting ''KLAAR''',
                     '}')) { [void] $text.Add($line) }
 
-            $run = Invoke-AsSystem -ScriptText ($text -join "`r`n") -Directory $directory -TimeoutSeconds 540
+            $run = Invoke-AsSystem -ScriptText ($text -join "`r`n") -Directory $directory -TimeoutSeconds 420
             ('METING: het meetscript als SYSTEM: klaar ' + $run.Finished + ', resultaat van de taak 0x' + ([int64] $run.TaskResult).ToString('x') + ', ' + $run.Lines.Count + ' regels') | Out-Host
             $plan = New-Object System.Collections.Generic.List[string]
             $planExit = ''
@@ -587,9 +553,10 @@ try {
     }
 
     # Wat vaststaat na de meting hierboven: de taak van het tijdelijke account draait als SYSTEM geregistreerd met een verhoogd beheerderstoken,
-    # zowel met een opgeslagen wachtwoord als met S4U (met het wachtwoord bij het registreren); het account en de taak zijn daarna weg. Of het
-    # profiel na afloop verdwijnt, staat in de regels METING en wordt hier nog niet afgedwongen.
-    Invoke-ImageTest -Name 'Live: een taak voor het tijdelijke account, als SYSTEM geregistreerd, draait verhoogd als beheerder (opgeslagen wachtwoord en S4U) en het account gaat weg' -Action {
+    # zowel met een opgeslagen wachtwoord als met S4U (met het wachtwoord bij het registreren); S4U zonder wachtwoord wordt geweigerd; het
+    # account en de taak zijn na het opruimen weg en het opruimen geeft geen fout (een profiel dat geladen blijft staan is een waarschuwing).
+    # Dat profiel zelf wordt hier niet afgedwongen: het blijft op de runner geladen staan (zie de regels METING en de README).
+    Invoke-ImageTest -Name 'Live: een taak voor het tijdelijke account, als SYSTEM geregistreerd, draait verhoogd als beheerder (opgeslagen wachtwoord en S4U) en account en taak gaan weg' -Action {
         Assert-True ($null -ne $script:SystemPlan) 'het plan als SYSTEM heeft gedraaid'
         Assert-Equal '0' $script:SystemPlan.Exit 'het plan als SYSTEM geeft afsluitcode 0'
         Assert-True ($script:SystemPlan.Lines.Count -gt 0) 'het plan als SYSTEM heeft uitvoer'
@@ -609,10 +576,16 @@ try {
             Assert-Equal 'True' $m['userIsAccount'] ($id + ': de taak draait als het tijdelijke account')
             Assert-Equal 'True' $m['highIntegrity'] ($id + ': het token is verhoogd (High Mandatory Level)')
             Assert-Equal 'True' $m['administratorsEnabled'] ($id + ': Administrators staat aan in het token')
+            Assert-Equal '' $m['cleanupCodes'] ($id + ': het opruimen geeft geen fout (een profiel dat blijft staan is een waarschuwing)')
             Assert-Equal '0' $m['leftAccounts'] ($id + ': het account is weg')
+            ('METING: ' + $id + ': het profiel na het opruimen: geladen ' + $m['profileLoaded'] + ', hive ' + $m['hiveLoaded'] + ', profielmap ' + $m['profileFolder'] + ', blijft staan ' + $m['leftProfiles']) | Out-Host
         }
         Assert-True ($script:Measured.ContainsKey('S2')) 'de meting van S2 (S4U zonder wachtwoord) heeft resultaten'
-        ('METING: S4U zonder wachtwoord als SYSTEM: geregistreerd ' + $script:Measured['S2']['registered'] + '; ' + [string] $script:Measured['S2']['registerError']) | Out-Host
+        $s2 = $script:Measured['S2']
+        Assert-Equal 'False' $s2['registered'] 'S4U zonder wachtwoord voor een ander account wordt geweigerd, ook als SYSTEM'
+        Assert-True (([string] $s2['registerError']) -match 'E_ACCESSDENIED|0x80070005|Access is denied') ('de fout is toegang geweigerd: ' + [string] $s2['registerError'])
+        Assert-Equal '' $s2['cleanupCodes'] 'S2: het opruimen geeft geen fout'
+        Assert-Equal '0' $s2['leftAccounts'] 'S2: het account is weg'
     }
 }
 finally {

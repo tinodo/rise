@@ -410,9 +410,9 @@ try {
         Assert-True ($code -notmatch '(?i)Restart-Computer|Stop-Computer|shutdown\.exe|\bshutdown\s') 'geen herstart en geen afsluiten'
         Assert-True ($code -notmatch '(?i)Read-Host|Get-Credential') 'niets dat een vraag kan stellen'
         $comObjects = @([regex]::Matches($code, '(?i)-ComObject\s+(\S+)') | ForEach-Object { $_.Groups[1].Value.Trim() })
-        Assert-True ($comObjects.Count -ge 1) 'de Taakplanner via COM, voor het logontype S4U'
+        Assert-True ($comObjects.Count -ge 1) 'de Taakplanner via COM, voor het logontype'
         foreach ($comObject in $comObjects) { Assert-Equal "'Schedule.Service'" $comObject 'COM alleen voor de Taakplanner' }
-        Assert-True ($text -match "\[string\] \`$TaskLogonType = 'S4U'") 'het standaard logontype is S4U'
+        Assert-True ($text -match "\[string\] \`$TaskLogonType = 'Password'") 'het standaard logontype is Password (S4U is gemeten en geeft hetzelfde profiel; zie de README)'
         Assert-True ($text.Contains("'/oobe /generalize /quiet /quit'")) 'het sysprep-commando'
         Assert-True ($code -notmatch '/shutdown|/mode:vm|/reboot') 'geen /shutdown, /mode:vm of /reboot in de code'
         Assert-True ($code -notmatch 'S-1-5-18\b') 'de taak loopt nooit als SYSTEM'
@@ -451,7 +451,7 @@ try {
         Assert-True ($run.Text -match 'PLAN: account rise-sysprep maken \(lid van Administrators, willekeurig wachtwoord van 32 tekens, nergens getoond\)') 'het plan noemt het account'
         Assert-True ($run.Text -match 'PLAN: taak starten en wachten tot ImageState IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE is en tot taak en sysprep zijn geeindigd \(hoogstens 20 minuten\)') 'het plan noemt het doel en de tijd'
         Assert-True ($run.Text -match 'PLAN: de waarde SSLCertificateSHA1Hash onder .*RDP-Tcp verwijderen als ze bestaat \(nu ontbreekt\)') 'het plan noemt de RDP-certificaatverwijzing'
-        Assert-True ($run.Text -match 'PLAN: taak RISE Sysprep registreren als dat account met de hoogste rechten en logontype S4U: ') 'het plan noemt het logontype'
+        Assert-True ($run.Text -match 'PLAN: taak RISE Sysprep registreren als dat account met de hoogste rechten en logontype Password: ') 'het plan noemt het logontype'
         Assert-True ($run.Text -match 'de VM wordt niet afgesloten en niet herstart') 'het plan zegt dat de VM blijft draaien'
         Assert-True ($run.Text -match 'CONTROLE geen-rise-resten: OK') 'het plan toont de controle op resten van rise-'
         foreach ($line in $run.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line); Assert-True ($line.Length -le 200) 'hoogstens 200 tekens' }
@@ -463,7 +463,7 @@ try {
         Assert-Equal (Join-Path $case.Windows 'System32\Sysprep\sysprep.exe') $xml.SelectSingleNode('//t:Exec/t:Command', $ns).InnerText 'het programma'
         Assert-Equal '/oobe /generalize /quiet /quit' $xml.SelectSingleNode('//t:Exec/t:Arguments', $ns).InnerText 'de argumenten'
         Assert-Equal $fullAccount $xml.SelectSingleNode('//t:Principal/t:UserId', $ns).InnerText 'als het tijdelijke account, niet als SYSTEM'
-        Assert-Equal 'S4U' $xml.SelectSingleNode('//t:Principal/t:LogonType', $ns).InnerText 'met S4U: geen opgeslagen wachtwoord'
+        Assert-Equal 'Password' $xml.SelectSingleNode('//t:Principal/t:LogonType', $ns).InnerText 'met het logontype Password (S4U kan met -TaskLogonType)'
         Assert-Equal 'HighestAvailable' $xml.SelectSingleNode('//t:Principal/t:RunLevel', $ns).InnerText 'met de hoogste rechten'
         Assert-Equal (Join-Path $case.Windows 'System32\Sysprep') $xml.SelectSingleNode('//t:Exec/t:WorkingDirectory', $ns).InnerText 'de werkmap is de Sysprep-map'
         Assert-True ($null -eq $xml.SelectSingleNode('//t:Triggers', $ns)) 'geen trigger: de taak wordt met de hand gestart'
@@ -497,12 +497,12 @@ try {
         Assert-Equal 0 @($oldWorld.Calls).Count 'ook dan verandert het plan niets'
         Assert-True ($old.Text -match 'CONTROLE geen-rise-resten: OK') 'het eigen account en profiel van een vorige run blokkeren niet'
 
-        $fallback = New-Case 'plan-terugval'
+        $fallback = New-Case 'plan-s4u'
         $fallbackWorld = New-World @{ RdpHash = 'aanwezig' }
-        $fallbackPlan = Invoke-Capture -Case $fallback -World $fallbackWorld -Extra @{ TaskLogonType = 'Password' }
-        Assert-Equal 'RISE-CAPTURE {"ok":true,"plan":true}' $fallbackPlan.Last 'een plan met het terugvalpad'
-        Assert-True ($fallbackPlan.Text -match 'registreren als dat account met de hoogste rechten en logontype Password: ') 'het plan noemt het terugvalpad'
-        Assert-True ($fallbackPlan.Text -match 'XML: +<LogonType>Password</LogonType>') 'de XML heeft het logontype Password'
+        $fallbackPlan = Invoke-Capture -Case $fallback -World $fallbackWorld -Extra @{ TaskLogonType = 'S4U' }
+        Assert-Equal 'RISE-CAPTURE {"ok":true,"plan":true}' $fallbackPlan.Last 'een plan met S4U'
+        Assert-True ($fallbackPlan.Text -match 'registreren als dat account met de hoogste rechten en logontype S4U: ') 'het plan noemt het logontype S4U'
+        Assert-True ($fallbackPlan.Text -match 'XML: +<LogonType>S4U</LogonType>') 'de XML heeft het logontype S4U'
         Assert-True ($fallbackPlan.Text -match 'RDP-Tcp verwijderen als ze bestaat \(nu aanwezig\)') 'het plan ziet dat de RDP-certificaatverwijzing er is'
         Assert-Equal 0 @($fallbackWorld.Calls).Count 'ook dan verandert het plan niets'
     }
@@ -516,8 +516,8 @@ try {
         $expected = @(
             'StopService wuauserv', 'StopService usosvc', 'SetRegistryValue AutoDownload=2', 'ResetWinHttpProxy', 'CreateAccount rise-sysprep',
             ('RegisterTask RISE Sysprep ' + $fullAccount), 'StartTask RISE Sysprep', 'UnregisterTask RISE Sysprep', 'RemoveAccount rise-sysprep')
-        Assert-Equal ($expected -join ',') ($world.Calls -join ',') 'de volgorde: diensten, Store, proxy, account, taak, start, en dan opruimen (met S4U is er geen profiel te verwijderen)'
-        Assert-Equal 'S4U' ([string] $world.RegisterLogonTypes[0]) 'de taak is met het logontype S4U geregistreerd'
+        Assert-Equal ($expected -join ',') ($world.Calls -join ',') 'de volgorde: diensten, Store, proxy, account, taak, start, en dan opruimen (de nepwereld maakt hier geen profiel)'
+        Assert-Equal 'Password' ([string] $world.RegisterLogonTypes[0]) 'de taak is met het logontype Password geregistreerd'
         Assert-Equal 2 $world.StoreValue 'de Store-autoupdate staat uit'
         Assert-True ($null -eq $world.Account) 'het account is weg'
         Assert-True ($null -eq $world.Profile) 'het profiel is weg'
@@ -531,7 +531,7 @@ try {
         Assert-True ((Get-OutputBytes $run) -lt 3500) 'de uitvoer is korter dan 3500 bytes'
 
         $xml = [string] $world.Registered['RISE Sysprep']
-        Assert-True ($xml.Contains('<UserId>' + $fullAccount + '</UserId>') -and $xml.Contains('<LogonType>S4U</LogonType>')) 'de geregistreerde taak is van het account met S4U'
+        Assert-True ($xml.Contains('<UserId>' + $fullAccount + '</UserId>') -and $xml.Contains('<LogonType>Password</LogonType>')) 'de geregistreerde taak is van het account met een wachtwoord'
         Assert-True ($xml.Contains('<Arguments>/oobe /generalize /quiet /quit</Arguments>')) 'met de afgesproken argumenten'
         Assert-True ($xml.Contains('<WorkingDirectory>' + (Join-Path $case.Windows 'System32\Sysprep') + '</WorkingDirectory>')) 'met de Sysprep-map als werkmap'
 
@@ -835,25 +835,37 @@ try {
         Assert-True ($run.Text -match 'OK: profiel van het tijdelijke account verwijderd \(poging 3 van 3\)') 'de uitvoer zegt hoe het ging'
         Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'profiel en account zijn weg'
 
-        # Gemeten op de runner met een opgeslagen wachtwoord: het profiel blijft geladen en is niet te verwijderen. Dat is een mislukking: een
-        # geladen profiel of een profielmap mag niet in het image terechtkomen. Het account en de taak gaan wel weg.
+        # Gemeten op de runner (ook als SYSTEM, met een opgeslagen wachtwoord en met S4U): het profiel blijft geladen en is niet te verwijderen.
+        # Dat is een WAARSCHUWING: account, taak en ImageState zijn goed; de eerste start van de examen-VM verwijdert het verweesde profiel.
         $case = New-Case 'profiel-nooit'
         $world = New-World @{ CreatesProfile = $true; ProfileRemoveFailures = 99 }
         $run = Invoke-Capture -Case $case -World $world -Apply
-        Assert-Failure $run 'cleanup-profile' 'een profiel dat blijft staan is een mislukking'
-        Assert-Equal $targetState $world.ImageState 'sysprep zelf was gelukt'
+        Assert-Equal 0 $run.Exit ('een profiel dat blijft staan is een waarschuwing, geen mislukking: ' + $run.Text)
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'de laatste regel is een succes'
         Assert-Equal 3 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen'
-        Assert-True ($run.Text -match ('FOUT: het profiel van het tijdelijke account staat er nog: ' + [regex]::Escape($profileFolder) + ' \(geladen True; Delete: profiel is in gebruik\)')) 'de uitvoer noemt de map en de foutmelding'
+        Assert-True ($run.Text -match ('Het profiel van het tijdelijke account staat er nog: ' + [regex]::Escape($profileFolder) + ' \(geladen True; Delete: profiel is in gebruik\)')) 'de uitvoer noemt de map en de foutmelding'
+        Assert-True ($run.Text -match 'WAARSCHUWING: het profiel van rise-sysprep blijft als losse map in het image staan; de eerste start van de examen-VM verwijdert het en de probe controleert dat \(captureLeftoverProfile\)') 'een duidelijke waarschuwing met de vervolgstap'
+        Assert-True ($run.Text -match 'OK: na het opruimen is ImageState nog IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE en er staat geen rise-account meer; het profiel van rise-sysprep blijft staan; de eerste start ruimt het op') 'de eindcontrole noemt het profiel dat blijft staan'
         Assert-True ($null -eq $world.Account -and -not $world.Tasks.ContainsKey('RISE Sysprep')) 'account en taak zijn toch verwijderd'
-        Assert-True ($run.Text -notmatch 'WAARSCHUWING') 'geen waarschuwing: een profiel dat blijft staan is een fout'
+        Assert-True ($null -ne $world.Profile) 'het profiel staat er nog (de nepwereld laat het niet los)'
 
-        # Het terugvalpad met een opgeslagen wachtwoord: de taak is met Password geregistreerd en het profiel is na afloop te verwijderen.
-        $case = New-Case 'terugval-wachtwoord'
+        # Met -RequireProfileRemoval is hetzelfde een mislukking.
+        $case = New-Case 'profiel-nooit-streng'
+        $world = New-World @{ CreatesProfile = $true; ProfileRemoveFailures = 99 }
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ RequireProfileRemoval = $true }
+        Assert-Failure $run 'cleanup-profile' 'met -RequireProfileRemoval is een profiel dat blijft staan een mislukking'
+        Assert-True ($run.Text -match 'FOUT: het profiel van rise-sysprep staat er nog') 'de uitvoer zegt het'
+        Assert-True ($run.Text -notmatch 'WAARSCHUWING') 'dan geen waarschuwing'
+        Assert-True ($null -eq $world.Account -and -not $world.Tasks.ContainsKey('RISE Sysprep')) 'account en taak zijn toch verwijderd'
+
+        # S4U is een gemeten alternatief voor het logontype: de taak wordt met S4U geregistreerd (het wachtwoord gaat mee) en de rest is gelijk.
+        $case = New-Case 'logontype-s4u'
         $world = New-World @{ CreatesProfile = $true }
-        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ TaskLogonType = 'Password' }
-        Assert-Equal 0 $run.Exit ('het terugvalpad: ' + $run.Text)
-        Assert-Equal 'Password' ([string] $world.RegisterLogonTypes[0]) 'de taak is met het logontype Password geregistreerd'
-        Assert-True (([string] $world.Registered['RISE Sysprep']).Contains('<LogonType>Password</LogonType>')) 'de XML heeft het logontype Password'
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ TaskLogonType = 'S4U' }
+        Assert-Equal 0 $run.Exit ('S4U: ' + $run.Text)
+        Assert-Equal 'S4U' ([string] $world.RegisterLogonTypes[0]) 'de taak is met het logontype S4U geregistreerd'
+        Assert-True (([string] $world.Registered['RISE Sysprep']).Contains('<LogonType>S4U</LogonType>')) 'de XML heeft het logontype S4U'
+        Assert-Equal $world.CreatePasswords[0] $world.RegisterPasswords[0] 'het wachtwoord gaat ook bij S4U mee (Learn: voor een ander account vraagt de Taakplanner erom)'
         Assert-Equal 1 @(Get-Calls $world 'RemoveProfile S-*').Count 'het profiel is verwijderd'
         Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'profiel en account zijn weg'
     }
@@ -948,12 +960,26 @@ try {
         Assert-Failure $run 'rise-account-left' 'er staat na het opruimen nog een rise-account'
         Assert-True ($run.Text -match 'FOUT: er staat nog een account: rise-student') 'de uitvoer noemt het account'
 
-        $case = New-Case 'eind-profiel'
+        $case = New-Case 'eind-profiel-eigen'
         $world = New-World @{ ProfileFolderAfterStart = $true }
         $run = Invoke-Capture -Case $case -World $world -Apply
-        Assert-Failure $run 'rise-profile-left' 'er staat na het opruimen nog een profielmap'
-        Assert-True ($run.Text -match ('FOUT: er staat nog een profiel: ' + [regex]::Escape($profileFolder))) 'de uitvoer noemt de map'
+        Assert-Equal 0 $run.Exit ('een profielmap van het eigen account blijft toegestaan: ' + $run.Text)
+        Assert-True ($run.Text -match 'het profiel van rise-sysprep blijft staan; de eerste start ruimt het op') 'de eindcontrole noemt het'
         Assert-True ($null -eq $world.Account) 'het account is wel verwijderd'
+
+        $case = New-Case 'eind-profiel-vreemd'
+        $foreignFolder = Join-Path (Join-Path 'C:\' 'Users') 'rise-student'
+        $world = New-World @{ ProfileFolderAfterStart = $true; ProfilePath = $foreignFolder }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'rise-profile-left' 'er staat na het opruimen nog de profielmap van een ander rise-account'
+        Assert-True ($run.Text -match ('FOUT: er staat nog een profiel: ' + [regex]::Escape($foreignFolder))) 'de uitvoer noemt de map'
+        Assert-True ($null -eq $world.Account) 'het account is wel verwijderd'
+
+        $case = New-Case 'eind-profiel-streng'
+        $world = New-World @{ ProfileFolderAfterStart = $true }
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ RequireProfileRemoval = $true }
+        Assert-Failure $run 'rise-profile-left' 'met -RequireProfileRemoval telt ook de profielmap van het eigen account'
+        Assert-True ($run.Text -match ('FOUT: er staat nog een profiel: ' + [regex]::Escape($profileFolder))) 'de uitvoer noemt de map'
 
         $case = New-Case 'eind-lijst'
         $world = New-World @{ RiseListThrows = $true }
