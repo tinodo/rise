@@ -172,7 +172,7 @@ function New-CleanupSummaryLine {
         $lines.Add("- Opruimen van sjabloon, Container Instance en IT_-groep: $(if ($failed.Count -eq 0 -and -not $blocked) { 'geslaagd' } else { 'NIET geslaagd' })")
     }
     if ($blocked -or $failed.Count -gt 0) {
-        $lines.Add('- Een slot op de resource group van het bouwnetwerk kan het opruimen van de Container Instance blokkeren. Dat staat niet in de documentatie. Contributor kan geen sloten verwijderen. Zie de melding van de mislukte actie hieronder.')
+        $lines.Add('- Een slot op de resource group van het bouwnetwerk kan het opruimen van de Container Instance blokkeren. Dat staat niet in de documentatie. De rol van de pipeline kan geen sloten verwijderen. Zie de melding van de mislukte actie hieronder.')
     }
     foreach ($text in $Note) { $lines.Add("- $text") }
     $actions = @(Get-AzSafeRoleAction)

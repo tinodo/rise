@@ -1034,7 +1034,7 @@ function Remove-AzVirtualMachine {
     return $false
 }
 
-# Leest alleen de sloten van een resource group. De pipeline maakt of verwijdert nooit een slot (Contributor kan dat ook niet).
+# Leest alleen de sloten van een resource group. De pipeline maakt of verwijdert nooit een slot (haar rol kan dat ook niet).
 function Get-AzLockSummary {
     [CmdletBinding()]
     param(
