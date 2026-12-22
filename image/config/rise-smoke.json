@@ -14,7 +14,8 @@
   "buildVm": {
     "size": "Standard_D4ds_v5",
     "osDiskSizeGB": 128,
-    "buildTimeoutMinutes": 90
+    "buildTimeoutMinutes": 90,
+    "continueAfterStepFailure": true
   },
   "galleries": [
     {

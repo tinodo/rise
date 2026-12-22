@@ -297,6 +297,9 @@ function Assert-ImageConfig {
     if ($method -eq 'aib' -and -not $updateEnabled) {
         $problems.Add('windowsUpdate.enabled false werkt alleen bij buildMethod vm: het Image Builder-sjabloon voert Windows Update altijd uit.')
     }
+    if ($method -eq 'aib' -and (Get-OptionalProperty -InputObject $config.buildVm -Name 'continueAfterStepFailure' -Default $false) -eq $true) {
+        $problems.Add('buildVm.continueAfterStepFailure werkt alleen bij buildMethod vm: Image Builder stopt bij de eerste mislukte stap.')
+    }
     if ($method -eq 'aib' -and $null -eq $network) {
         $problems.Add('De sectie network is verplicht bij buildMethod aib.')
     }

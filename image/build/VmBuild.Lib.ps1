@@ -81,7 +81,10 @@ function New-VmBuildSession {
 
         [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
 
-        [scriptblock] $Clock = { [DateTime]::UtcNow }
+        [scriptblock] $Clock = { [DateTime]::UtcNow },
+
+        # De diagnosemodus (buildVm.continueAfterStepFailure): na een mislukte stap gaat de build door met de volgende stappen.
+        [bool] $Diagnose = $false
     )
 
     return [pscustomobject]@{
@@ -93,11 +96,13 @@ function New-VmBuildSession {
         BuildTimeoutMinutes = $BuildTimeoutMinutes
         Sleep = $Sleep
         Clock = $Clock
+        Diagnose = $Diagnose
         Counter = 0
         BootTime = ''
         VmCreatedUtc = $null
         LargestScript = 0
         Timings = [System.Collections.Generic.List[object]]::new()
+        StepResults = [System.Collections.Generic.List[object]]::new()
         Notes = [System.Collections.Generic.List[string]]::new()
         Warnings = [System.Collections.Generic.List[string]]::new()
         SeenVmWarnings = [System.Collections.Generic.HashSet[string]]::new()
@@ -195,6 +200,54 @@ function Get-VmWarningLine {
     return @($found | Select-Object -First $MaxLines)
 }
 
+# --- Mislukte stappen en de diagnosemodus ---
+
+# Een stap die klaar is en een afsluitcode anders dan 0 gaf, is een stapfout. Alleen daarmee gaat de diagnosemodus
+# (buildVm.continueAfterStepFailure) door met de volgende stap: een fout van de omgeving (een tijdslimiet, een onderbroken of herstarte
+# VM, een Run Command die niet start, een verkeerd beveiligingstype) breekt altijd af. De uitzondering draagt de gegevens van de stap in
+# Data, als tekst (alleen eenvoudige typen).
+function New-VmStepFailure {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Message,
+
+        [Parameter(Mandatory)]
+        [string] $Label,
+
+        [AllowNull()]
+        [object] $ExitCode,
+
+        [AllowEmptyCollection()]
+        [string[]] $Tail = @()
+    )
+
+    $exception = [System.Exception]::new($Message)
+    $exception.Data['RiseStepFailure.Label'] = $Label
+    $exception.Data['RiseStepFailure.ExitCode'] = $(if ($null -eq $ExitCode) { '' } else { [string] $ExitCode })
+    $exception.Data['RiseStepFailure.Tail'] = (@($Tail) -join "`n")
+    return $exception
+}
+
+# De gegevens van een stapfout uit een fout die is opgevangen, of $null als het geen stapfout is (dan is het een fout van de omgeving).
+function Get-VmStepFailure {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $ErrorRecord
+    )
+
+    $exception = $ErrorRecord.Exception
+    if ($null -eq $exception -or -not $exception.Data.Contains('RiseStepFailure.Label')) {
+        return $null
+    }
+    return [pscustomobject]@{
+        Label = [string] $exception.Data['RiseStepFailure.Label']
+        ExitCode = [string] $exception.Data['RiseStepFailure.ExitCode']
+        Tail = @(([string] $exception.Data['RiseStepFailure.Tail']) -split "`n" | Where-Object { $_ })
+    }
+}
+
 # --- Het script van een Run Command ---
 
 # Elk script op de bouw-VM is een omhulsel rond de regels van een stap. De regels gaan naar een tijdelijk bestand en draaien daar met &,
@@ -239,6 +292,25 @@ function ConvertTo-VmRunScript {
     $lines.Add('    $text = ([string] $_.Exception.Message) -replace ''\s+'', '' ''')
     $lines.Add('    if ($text.Length -gt 300) { $text = $text.Substring(0, 300) }')
     $lines.Add('    Write-Output (''FOUT: '' + $text)')
+    # De plek van de fout: bestand (zonder map), regelnummer en de regel zelf, en de eerste drie regels van de aanroepstapel. Elke
+    # regel is ASCII en hoogstens 190 tekens, zodat Get-VmOutputTail ze heel laat zien.
+    $lines.Add('    try {')
+    $lines.Add('        $info = $_.InvocationInfo')
+    $lines.Add('        $place = ''''')
+    $lines.Add('        if ($null -ne $info) {')
+    $lines.Add('            $leaf = [IO.Path]::GetFileName([string] $info.ScriptName)')
+    $lines.Add('            if (-not $leaf) { $leaf = ''inline'' }')
+    $lines.Add('            $place = $leaf + '':'' + [string] $info.ScriptLineNumber + '' '' + [string] $info.Line')
+    $lines.Add('        }')
+    $lines.Add('        $stack = (([string] $_.ScriptStackTrace) -split ''\r?\n'' | Select-Object -First 3) -join '' < ''')
+    $lines.Add('        $stack = $stack -replace ''[A-Za-z]:\\(?:[^\\:]+\\)*'', ''''')
+    $lines.Add('        foreach ($pair in @(@(''PLEK'', $place), @(''STAPEL'', $stack))) {')
+    $lines.Add('            $value = ([string] $pair[1]) -replace ''\s+'', '' '' -replace ''[^\x20-\x7E]'', ''?''')
+    $lines.Add('            if ($value.Length -gt 190) { $value = $value.Substring(0, 190) }')
+    $lines.Add('            Write-Output ($pair[0] + '': '' + $value.Trim())')
+    $lines.Add('        }')
+    $lines.Add('    }')
+    $lines.Add('    catch { }')
     $lines.Add('    $code = 1')
     $lines.Add('}')
     $lines.Add('finally {')
@@ -457,6 +529,7 @@ function Invoke-VmScript {
     $timeout = Get-VmStepTimeoutMinutes -Session $Session -MaxMinutes $MaxMinutes -What $Label
     $result = Invoke-VmRunCommand -Session $Session -ScriptText (ConvertTo-VmRunScript -Label $Label -Line $Line) -TimeoutMinutes $timeout -Label $Label
     $problem = ''
+    $stepFailure = $false
     if ($result.PollTimedOut) {
         $problem = "zonder eindstaat na $timeout minuten (de Run Command is verwijderd)"
     }
@@ -471,12 +544,20 @@ function Invoke-VmScript {
     }
     elseif ($result.State -ne 'Succeeded' -or $null -eq $result.ExitCode -or $result.ExitCode -ne 0 -or $result.ExitLine -ne 0) {
         $problem = "staat $($result.State), afsluitcode $(if ($null -eq $result.ExitCode) { 'onbekend' } else { $result.ExitCode }), EXIT=$($result.ExitLine)"
+        # Alleen een stap die klaar is en een afsluitcode gaf, is een stapfout (zie New-VmStepFailure). Een Run Command die op zijn
+        # eigen tijdslimiet stuitte of werd geannuleerd, en het lezen van de boottijd, zijn fouten van de omgeving.
+        $stepFailure = ($BootCheck -eq 'strict' -and $result.State -in 'Succeeded', 'Failed')
     }
     if ($problem -ne '') {
-        foreach ($line in @(Get-VmOutputTail -Text ($result.Output + "`n" + $result.Error))) {
+        $tail = @(Get-VmOutputTail -Text ($result.Output + "`n" + $result.Error))
+        foreach ($line in $tail) {
             Write-Host "  vm: $line"
         }
-        throw "Stap $Label is mislukt: $problem. De laatste regels van de VM staan in het log."
+        $message = "Stap $Label is mislukt: $problem. De laatste regels van de VM staan in het log."
+        if ($stepFailure) {
+            throw (New-VmStepFailure -Message $message -Label $Label -ExitCode $result.ExitLine -Tail $tail)
+        }
+        throw $message
     }
     if ($Session.BootTime -eq '' -and $result.BootStart -ne '') {
         $Session.BootTime = $result.BootStart
@@ -653,14 +734,17 @@ function Invoke-VmWindowsUpdate {
         $pass++
         if ($pass -gt $maxPasses) {
             $last = $reports[$reports.Count - 1]
-            throw "Windows Update is na $maxPasses passes niet klaar: de laatste pass installeerde nog $($last.Installed) update(s) (nog te doen: $($last.Remaining), herstart nodig: $($last.RebootRequired)) en een pass zonder werk is niet gezien. Verhoog windowsUpdate.maxPasses of onderzoek de update."
+            $message = "Windows Update is na $maxPasses passes niet klaar: de laatste pass installeerde nog $($last.Installed) update(s) (nog te doen: $($last.Remaining), herstart nodig: $($last.RebootRequired)) en een pass zonder werk is niet gezien. Verhoog windowsUpdate.maxPasses of onderzoek de update."
+            throw (New-VmStepFailure -Message $message -Label 'windows-update' -ExitCode $null -Tail @(Get-ShortText -Text $message -MaxLength 220))
         }
         $answer = Invoke-VmScript -Session $Session -Label "windows-update, pass $pass" -Line @(ConvertTo-VmWindowsUpdateLine -Step $Step) -MaxMinutes $script:VmWindowsUpdatePassMinutes
         $report = Get-VmSentinel -Output $answer.Output -Name 'WU'
         if ($null -eq $report -or $null -eq (Get-OptionalProperty -InputObject $report -Name 'remaining') -or
             $null -eq (Get-OptionalProperty -InputObject $report -Name 'installed') -or $null -eq (Get-OptionalProperty -InputObject $report -Name 'rebootRequired')) {
-            foreach ($line in @(Get-VmOutputTail -Text $answer.Output)) { Write-Host "  vm: $line" }
-            throw "Windows Update, pass ${pass}: het script meldde geen regel RISE-WU met installed, failed, remaining en rebootRequired."
+            $tail = @(Get-VmOutputTail -Text $answer.Output)
+            foreach ($line in $tail) { Write-Host "  vm: $line" }
+            $message = "Windows Update, pass ${pass}: het script meldde geen regel RISE-WU met installed, failed, remaining en rebootRequired."
+            throw (New-VmStepFailure -Message $message -Label 'windows-update' -ExitCode $null -Tail $tail)
         }
         $entry = [pscustomobject]@{
             Pass = $pass
@@ -683,7 +767,8 @@ function Invoke-VmWindowsUpdate {
             break
         }
         if ($entry.Installed -eq 0) {
-            throw "Windows Update maakt geen voortgang: pass $pass installeerde niets en er zijn er nog $($entry.Remaining) te doen (mislukt: $($entry.Failed))."
+            $message = "Windows Update maakt geen voortgang: pass $pass installeerde niets en er zijn er nog $($entry.Remaining) te doen (mislukt: $($entry.Failed))."
+            throw (New-VmStepFailure -Message $message -Label 'windows-update' -ExitCode $null -Tail @(Get-ShortText -Text $message -MaxLength 220))
         }
     }
     $Session.Notes.Add("Windows Update: $($reports.Count) pass(es); " + ((@($reports | ForEach-Object { "pass $($_.Pass): $($_.Installed) geinstalleerd, $($_.Failed) mislukt" })) -join '; ') + '.')
@@ -728,6 +813,46 @@ function Invoke-VmBuildStep {
                 }
             }
         })
+}
+
+# Voert een stap uit en legt de uitkomst vast in de sessie (StepResults, voor de samenvatting). Een stap die klaar is en een afsluitcode
+# gaf (een stapfout, zie New-VmStepFailure) stopt de build, behalve in de diagnosemodus: dan gaat de build door met de volgende stap en
+# geeft deze functie $null terug. -NoContinue stopt altijd. Een stap die na een eerdere fout draaide, is daarvoor gemarkeerd
+# (AfterFailure). Elke andere fout is een fout van de omgeving en breekt altijd af. Geeft het resultaat van de stap terug.
+function Invoke-VmGuardedStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object] $Step,
+
+        [int] $MaxMinutes = 0,
+
+        [switch] $NoContinue
+    )
+
+    $name = [string] $Step['name']
+    $afterFailure = (@($Session.StepResults | Where-Object { $_.Outcome -eq 'mislukt' }).Count -gt 0)
+    try {
+        $answer = Invoke-VmBuildStep -Session $Session -Step $Step -MaxMinutes $MaxMinutes
+    }
+    catch {
+        $failure = Get-VmStepFailure -ErrorRecord $_
+        if ($null -eq $failure) {
+            throw
+        }
+        $Session.StepResults.Add([pscustomobject]@{ Name = $name; Outcome = 'mislukt'; ExitCode = $failure.ExitCode; AfterFailure = $afterFailure; Tail = @($failure.Tail) })
+        if (-not $Session.Diagnose -or $NoContinue) {
+            throw
+        }
+        $code = if ($failure.ExitCode -ne '') { "afsluitcode $($failure.ExitCode)" } else { 'geen afsluitcode' }
+        Write-SafeLine "Stap $name is mislukt ($code). Diagnosemodus (buildVm.continueAfterStepFailure): de build gaat door met de volgende stap; er komt geen imageversie en geen test-VM."
+        return $null
+    }
+    $Session.StepResults.Add([pscustomobject]@{ Name = $name; Outcome = 'gelukt'; ExitCode = '0'; AfterFailure = $afterFailure; Tail = @() })
+    return $answer
 }
 
 # --- Extensies die een beleid op de bouw-VM zette ---
@@ -1017,6 +1142,69 @@ function Assert-VmStandardSecurity {
     throw "De bouw-VM heeft het beveiligingstype $(Get-SafeName -Value $type -MaxLength 40), geen standaard. Een capture van een Trusted Launch-VM bevat guest state en past niet bij een imagedefinitie met TrustedLaunchSupported. Controleer of het subscription Trusted launch als standaard instelt (TrustedLaunchByDefaultPreview)."
 }
 
+# Of de uitvoer van Prepare-Capture.ps1 de resultaatregel RISE-CAPTURE heeft met ok true en de ImageState van sysprep: het enige bewijs dat
+# sysprep klaar is.
+function Test-VmCaptureReport {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output
+    )
+
+    $report = Get-VmSentinel -Output $Output -Name 'CAPTURE'
+    if ($null -eq $report) {
+        return $false
+    }
+    $state = [string] (Get-OptionalProperty -InputObject $report -Name 'state' -Default '')
+    return ((Get-OptionalProperty -InputObject $report -Name 'ok') -eq $true -and $state -ceq $script:VmCaptureImageState)
+}
+
+# De diagnosemodus na een mislukte stap (buildVm.continueAfterStepFailure): de pipeline draait nog het opruimen van het bouwaccount en
+# Prepare-Capture (met de labels diagnose-...), om te zien of sysprep als tijdelijk account werkt, en legt daarna niets vast: geen
+# deallocate, geen generalize, geen imageversie en geen test-VM. De galleries hebben sloten; een versie is niet door de pipeline te
+# verwijderen. Een mislukking van deze stappen wordt vastgelegd in plaats van dat ze de build stopt; een fout van de omgeving breekt af.
+function Invoke-VmDiagnoseCapture {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object[]] $CaptureStep
+    )
+
+    Write-SafeLine 'Diagnose: er is een stap mislukt. De pipeline draait nog het opruimen van het bouwaccount en Prepare-Capture om te zien of sysprep werkt, maar legt niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM.'
+    Wait-VmMinimumAge -Session $Session
+    [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-voor-sysprep' -Clock $Session.Clock -Action {
+            Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
+        })
+    $answer = $null
+    foreach ($step in $CaptureStep) {
+        $diagnose = [ordered]@{}
+        foreach ($key in $step.Keys) { $diagnose[$key] = $step[$key] }
+        $diagnose['name'] = 'diagnose-' + [string] $step['name']
+        $answer = Invoke-VmGuardedStep -Session $Session -Step $diagnose -MaxMinutes $script:VmCaptureStepMinutes
+    }
+    if ($null -ne $answer) {
+        if (Test-VmCaptureReport -Output $answer.Output) {
+            Write-SafeLine "Diagnose: sysprep klaar, de VM meldt $($script:VmCaptureImageState)."
+        }
+        else {
+            $tail = @(Get-VmOutputTail -Text $answer.Output)
+            foreach ($line in $tail) { Write-Host "  vm: $line" }
+            $Session.StepResults.Add([pscustomobject]@{ Name = 'diagnose-prepare-capture-resultaat'; Outcome = 'mislukt'; ExitCode = '0'; AfterFailure = $true; Tail = $tail })
+            Write-SafeLine "Diagnose: Prepare-Capture.ps1 meldde niet RISE-CAPTURE met ok true en state $($script:VmCaptureImageState)."
+        }
+    }
+    try {
+        Assert-VmNoForeignExtension -Session $Session -Stage 'na Prepare-Capture, diagnose'
+    }
+    catch {
+        $Session.StepResults.Add([pscustomobject]@{ Name = 'extensies-na-prepare-capture'; Outcome = 'mislukt'; ExitCode = ''; AfterFailure = $true; Tail = @(Get-ShortText -Text $_.Exception.Message -MaxLength 220) })
+        Write-SafeLine "Diagnose: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)"
+    }
+}
+
 # Legt de bouw-VM vast, in deze volgorde: wachten tot de VM minstens VmMinimumAgeMinutes bestaat, de extensies van het beleid weg (en de
 # mappen ervan; de laatste verwijderronde), het bouwaccount weg en Prepare-Capture.ps1 (sysprep met een tijdelijk beheerdersaccount; de VM
 # sluit zelf niet af), de extensies nog eens controleren (alleen lezen, via ARM: na sysprep schrijft de pipeline niets meer in de gast),
@@ -1041,11 +1229,9 @@ function Invoke-VmCapture {
         })
     $answer = $null
     foreach ($step in $CaptureStep) {
-        $answer = Invoke-VmBuildStep -Session $Session -Step $step -MaxMinutes $script:VmCaptureStepMinutes
+        $answer = Invoke-VmGuardedStep -Session $Session -Step $step -MaxMinutes $script:VmCaptureStepMinutes -NoContinue
     }
-    $report = Get-VmSentinel -Output $answer.Output -Name 'CAPTURE'
-    $state = if ($null -ne $report) { [string] (Get-OptionalProperty -InputObject $report -Name 'state' -Default '') } else { '' }
-    if ($null -eq $report -or (Get-OptionalProperty -InputObject $report -Name 'ok') -ne $true -or $state -cne $script:VmCaptureImageState) {
+    if (-not (Test-VmCaptureReport -Output $answer.Output)) {
         foreach ($line in @(Get-VmOutputTail -Text $answer.Output)) { Write-Host "  vm: $line" }
         throw "Prepare-Capture.ps1 meldde niet RISE-CAPTURE met ok true en state $($script:VmCaptureImageState): sysprep is niet klaar. Dat de VM stilstaat, is geen bewijs."
     }
@@ -1449,10 +1635,15 @@ function Invoke-VmImageBuild {
             -Parameters $vmParameters -WorkDirectory $Context.WorkDirectory -RemoveParameterFile)
 
     $started = & $clock
-    $Facts.BuildStarted = $true
+    $diagnose = ((Get-OptionalProperty -InputObject $config.buildVm -Name 'continueAfterStepFailure' -Default $false) -eq $true)
     $session = New-VmBuildSession -ResourceGroup $group -VmName $vmName -Location $Parameters.Location -WorkDirectory $Context.WorkDirectory `
         -BuildDeadlineUtc $started.AddMinutes($Parameters.BuildTimeoutMinutes) -BuildTimeoutMinutes $Parameters.BuildTimeoutMinutes `
-        -Sleep $Context.Sleep -Clock $clock
+        -Sleep $Context.Sleep -Clock $clock -Diagnose $diagnose
+    $Facts.BuildStarted = $true
+    if ($diagnose) {
+        $session.Notes.Add('Diagnosemodus (buildVm.continueAfterStepFailure): een stap die mislukt, stopt de build niet. Er komt dan nooit een imageversie en nooit een test-VM.')
+        Write-SafeLine 'Diagnosemodus aan (buildVm.continueAfterStepFailure): een mislukte stap stopt de build niet; er komt dan geen imageversie en geen test-VM.'
+    }
     $versionSink = [System.Collections.Generic.List[object]]::new()
     try {
         $Facts.RunSubState = 'bouw-VM maken'
@@ -1483,7 +1674,16 @@ function Invoke-VmImageBuild {
                         Remove-VmForeignExtension -Session $session -Stage 'voor de pakketten' -FolderCheck warn
                     })
             }
-            [void] (Invoke-VmBuildStep -Session $session -Step $step)
+            [void] (Invoke-VmGuardedStep -Session $session -Step $step)
+        }
+
+        $failedSteps = @($session.StepResults | Where-Object { $_.Outcome -eq 'mislukt' })
+        if ($failedSteps.Count -gt 0) {
+            # Alleen in de diagnosemodus: anders had de eerste mislukte stap de build al gestopt.
+            $Facts.RunSubState = 'diagnose'
+            Invoke-VmDiagnoseCapture -Session $session -CaptureStep @($Parameters.CaptureSteps)
+            $failedSteps = @($session.StepResults | Where-Object { $_.Outcome -eq 'mislukt' })
+            throw "De build mislukte in $($failedSteps.Count) stap(pen): $((@($failedSteps | ForEach-Object { $_.Name }) -join ', ')). Er is geen imageversie gemaakt en er komt geen test-VM (diagnosemodus, buildVm.continueAfterStepFailure)."
         }
 
         $Facts.RunSubState = 'vastleggen'
@@ -1502,6 +1702,7 @@ function Invoke-VmImageBuild {
     finally {
         $Facts.Versions = @($versionSink)
         $Facts.BuildSteps = @($session.Timings)
+        $Facts.StepResults = @($session.StepResults)
         $session.Notes.Add("Run Commands: $($session.Counter), elk na het lezen verwijderd; het grootste script was $($session.LargestScript) tekens.")
         $Facts.BuildNotes = @($session.Notes)
         $Facts.Warnings = @($Facts.Warnings) + @($session.Warnings)
