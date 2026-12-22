@@ -89,12 +89,22 @@ function Measure-Msi {
                 $exampleSignature = Get-AuthenticodeSignature -LiteralPath $examplePath
                 if ($null -ne $exampleSignature.SignerCertificate) {
                     ($prefix + '  EKU''s van het bladcertificaat van ' + $example[0].FileName + ': ' + ((Get-CertificateEkus -Certificate $exampleSignature.SignerCertificate) -join '; ')) | Out-Host
+                    $exampleChain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+                    $exampleChain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+                    $null = $exampleChain.Build($exampleSignature.SignerCertificate)
+                    $exampleNames = @($exampleChain.ChainElements | ForEach-Object { Get-SimpleName -Certificate $_.Certificate -Issuer $false })
+                    ($prefix + '  keten van ' + $example[0].FileName + ' (blad eerst): ' + ($exampleNames -join ' > ')) | Out-Host
                 }
             }
         }
     }
     $unsigned = @($inventory.Hashes | ForEach-Object { $_.Source } | Sort-Object -Unique)
-    if ($unsigned.Count -gt 0) { ($prefix + 'zonder bruikbare handtekening (hash): ' + ($unsigned -join '; ')) | Out-Host }
+    if ($unsigned.Count -gt 0) {
+        $byExtension = @($unsigned | Group-Object { [System.IO.Path]::GetExtension($_).ToLowerInvariant() } | Sort-Object Name | ForEach-Object { $_.Name + '=' + $_.Count })
+        ($prefix + 'zonder bruikbare handtekening (hash): ' + $unsigned.Count + ' bestand(en), ' + @($inventory.Hashes).Count + ' hashregel(s); per soort: ' + ($byExtension -join ', ')) | Out-Host
+        $libraries = @($unsigned | Where-Object { $_ -match '\.(exe|dll)$' })
+        if ($libraries.Count -gt 0) { ($prefix + '  programma''s en bibliotheken zonder handtekening: ' + ($libraries -join '; ')) | Out-Host }
+    }
     return [pscustomobject]@{ Signers = $signers.Count; Unsigned = $unsigned.Count; Files = $files.Count }
 }
 
