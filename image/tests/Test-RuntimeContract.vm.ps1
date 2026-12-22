@@ -42,6 +42,7 @@ $script:ModuleContract = [ordered]@{
     RisePolicy     = [ordered]@{
         'ConvertTo-RiseRegistryPol'    = @('Settings', 'Scope', 'Path')
         'Read-RiseRegistryPol'         = @('Path', 'Scope')
+        'Update-RiseGptIni'            = @('Path', 'Scope')
         'Get-RiseRegistrySettings'     = @('Directory')
         'Get-RiseEdgeRegistrySettings' = @('Sites', 'StartPage')
         'Get-RiseFirewallRules'        = @('Directory', 'Name')

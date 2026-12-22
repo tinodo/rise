@@ -2406,143 +2406,11 @@ function Write-RisePolicyLayer {
 
 # gpt.ini van een laag van het lokale beleid. De Group Policy-engine past het Registry.pol alleen toe als de lijst
 # gPCMachineExtensionNames (computer) of gPCUserExtensionNames (gebruikers) de Registry-extensie noemt; zonder die
-# lijst behandelt hij het beleid als afwezig (gemeten op de runner van GitHub, 0 van 4 waarden). Version is een
-# getal van 32 bits: de onderste 16 bits horen bij de computer, de bovenste 16 bits bij de gebruiker. Het gaat
-# omhoog bij elke wijziging van het beleid.
-# Wat er al staat blijft staan: andere regels, en een bestaande lijst met de Registry-extensie blijft zoals ze is
-# (op de runner stond er een andere tweede extensie in en het beleid werkte).
+# lijst behandelt hij het beleid als afwezig (gemeten op de runner van GitHub). Het bijwerken doet Update-RiseGptIni
+# in RisePolicy.psm1 (een bestaande lijst blijft zoals ze is, andere regels blijven staan); die verhoogt het
+# versienummer bij elke aanroep. Version is een getal van 32 bits: de onderste 16 bits horen bij de computer, de
+# bovenste 16 bits bij de gebruiker. De functies hieronder lezen alleen.
 $script:RiseRegistryExtension = '{35378EAC-683F-11D2-A89A-00C04FBBCFA2}'
-$script:RiseGptGuidPattern = '\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}'
-
-# Berekent de nieuwe tekst van gpt.ini uit de bestaande tekst ($null als het bestand er niet is).
-# Changed: het beleid zelf is veranderd; dan gaat Version omhoog. Het resultaat heeft Text, Changed (is de tekst
-# anders dan de bestaande), Version, ExtensionAdded en Ready (klopt de bestaande tekst al: lijst en versie).
-function Get-RiseGptText {
-    [CmdletBinding()]
-    param(
-        [AllowNull()][string] $Existing,
-        [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope,
-        [bool] $Changed = $false
-    )
-    $extensionKey = 'gPCMachineExtensionNames'
-    $tool = '{D02B1F72-3407-48AE-BA88-E8213C6761F1}'
-    if ($Scope -eq 'nonadmin') {
-        $extensionKey = 'gPCUserExtensionNames'
-        $tool = '{D02B1F73-3407-48AE-BA88-E8213C6761F1}'
-    }
-    $lines = New-Object System.Collections.Generic.List[string]
-    if ($null -ne $Existing -and $Existing.Length -gt 0) {
-        foreach ($line in ($Existing -split "\r?\n")) { [void] $lines.Add($line) }
-        while ($lines.Count -gt 0 -and $lines[$lines.Count - 1].Trim().Length -eq 0) { $lines.RemoveAt($lines.Count - 1) }
-    }
-    $before = ''
-    if ($lines.Count -gt 0) { $before = ($lines.ToArray() -join "`r`n") + "`r`n" }
-
-    $generalStart = -1
-    $generalEnd = $lines.Count
-    for ($index = 0; $index -lt $lines.Count; $index++) {
-        $trimmed = $lines[$index].Trim()
-        if ($trimmed -match '\A\[.*\]\z') {
-            if ($generalStart -ge 0) { $generalEnd = $index; break }
-            if ($trimmed -ieq '[General]') { $generalStart = $index }
-        }
-    }
-    if ($generalStart -lt 0) {
-        $lines.Insert(0, '[General]')
-        $generalStart = 0
-        $generalEnd = 1
-        for ($index = 1; $index -lt $lines.Count; $index++) {
-            if ($lines[$index].Trim() -match '\A\[.*\]\z') { $generalEnd = $index; break }
-            $generalEnd = $index + 1
-        }
-    }
-    $extensionIndex = -1
-    $versionIndex = -1
-    for ($index = $generalStart + 1; $index -lt $generalEnd; $index++) {
-        if ($lines[$index] -match '\A\s*([^=\s]+)\s*=') {
-            $name = $Matches[1]
-            if ($name -ieq $extensionKey -and $extensionIndex -lt 0) { $extensionIndex = $index }
-            elseif ($name -ieq 'Version' -and $versionIndex -lt 0) { $versionIndex = $index }
-        }
-    }
-
-    $extensionValue = ''
-    if ($extensionIndex -ge 0) { $extensionValue = $lines[$extensionIndex].Substring($lines[$extensionIndex].IndexOf('=') + 1).Trim() }
-    $groupPattern = '\[(' + $script:RiseGptGuidPattern + ')(?:' + $script:RiseGptGuidPattern + ')*\]'
-    $groups = [regex]::Matches($extensionValue, $groupPattern)
-    $hasRegistry = $false
-    foreach ($group in $groups) {
-        if ($group.Groups[1].Value -ieq $script:RiseRegistryExtension) { $hasRegistry = $true }
-    }
-    $extensionAdded = $false
-    $newValue = $extensionValue
-    if (-not $hasRegistry) {
-        $extensionAdded = $true
-        $newGroup = '[' + $script:RiseRegistryExtension + $tool + ']'
-        $leftover = [regex]::Replace($extensionValue, $groupPattern, '').Trim()
-        if ($leftover.Length -eq 0) {
-            $list = New-Object System.Collections.Generic.List[string]
-            foreach ($group in $groups) { [void] $list.Add($group.Value) }
-            [void] $list.Add($newGroup)
-            $sorted = $list.ToArray()
-            [System.Array]::Sort($sorted, [System.StringComparer]::OrdinalIgnoreCase)
-            $newValue = $sorted -join ''
-        }
-        else {
-            $newValue = $extensionValue + $newGroup
-        }
-    }
-
-    $version = $null
-    if ($versionIndex -ge 0 -and $lines[$versionIndex] -match '\A\s*[^=\s]+\s*=\s*([0-9]{1,10})\s*\z' -and [int64] $Matches[1] -le 4294967295) {
-        $version = [int64] $Matches[1]
-    }
-    $low = [int64] 0
-    $high = [int64] 0
-    if ($null -ne $version) {
-        $low = $version % 65536
-        $high = [int64] [math]::Floor($version / 65536)
-    }
-    $half = $low
-    if ($Scope -eq 'nonadmin') { $half = $high }
-    $versionReady = ($null -ne $version -and $half -ge 1)
-    $newVersion = $version
-    if ($null -eq $version -or $half -lt 1 -or $Changed -or $extensionAdded) {
-        if ($Scope -eq 'machine') {
-            $low = $low + 1
-            if ($low -gt 65535) { $low = 1 }
-        }
-        else {
-            $high = $high + 1
-            if ($high -gt 65535) { $high = 1 }
-        }
-        $newVersion = $high * 65536 + $low
-    }
-
-    if ($extensionIndex -ge 0) {
-        if ($extensionAdded) { $lines[$extensionIndex] = $extensionKey + '=' + $newValue }
-    }
-    if ($versionIndex -ge 0) {
-        if ($newVersion -ne $version) { $lines[$versionIndex] = 'Version=' + $newVersion }
-    }
-    $insertAt = $generalEnd
-    while ($insertAt -gt ($generalStart + 1) -and $lines[$insertAt - 1].Trim().Length -eq 0) { $insertAt-- }
-    if ($extensionIndex -lt 0) {
-        $lines.Insert($insertAt, $extensionKey + '=' + $newValue)
-        $insertAt++
-    }
-    if ($versionIndex -lt 0) {
-        $lines.Insert($insertAt, 'Version=' + $newVersion)
-    }
-    $text = ($lines.ToArray() -join "`r`n") + "`r`n"
-    return [pscustomobject]@{
-        Text           = $text
-        Changed        = ($text -cne $before)
-        Version        = [int64] $newVersion
-        ExtensionAdded = $extensionAdded
-        Ready          = ($hasRegistry -and $versionReady)
-    }
-}
 
 function Read-RiseGptText {
     [CmdletBinding()]
@@ -2551,31 +2419,29 @@ function Read-RiseGptText {
     return [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($Path))
 }
 
-# Klopt de gpt.ini van een laag: de lijst met de Registry-extensie en een versienummer voor deze laag?
+# Klopt de gpt.ini van een laag: de lijst met de Registry-extensie en een versienummer voor deze laag? Leest alleen.
 function Test-RiseGptIni {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope)
     $text = Read-RiseGptText -Path $Path
     if ($null -eq $text) { return $false }
-    return [bool] (Get-RiseGptText -Existing $text -Scope $Scope -Changed $false).Ready
-}
-
-# Schrijft de gpt.ini van een laag. Changed: het Registry.pol van de laag is veranderd (Version gaat dan omhoog).
-function Write-RiseGptIni {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][string] $Path,
-        [Parameter(Mandatory)][ValidateSet('machine', 'nonadmin')][string] $Scope,
-        [bool] $Changed = $false
-    )
-    $existing = Read-RiseGptText -Path $Path
-    $result = Get-RiseGptText -Existing $existing -Scope $Scope -Changed $Changed
-    if ($result.Changed) {
-        $encoding = [System.Text.Encoding]::GetEncoding(28591)
-        Write-RiseFileBytes -Path $Path -Bytes $encoding.GetBytes($result.Text)
-        if ((Read-RiseGptText -Path $Path) -cne $result.Text) { throw ('gpt-write-' + $Scope) }
+    $listKey = 'gPCMachineExtensionNames'
+    if ($Scope -eq 'nonadmin') { $listKey = 'gPCUserExtensionNames' }
+    $inGeneral = $false
+    $hasRegistry = $false
+    $version = $null
+    foreach ($line in ($text -split "\r?\n")) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '\A\[.*\]\z') { $inGeneral = ($trimmed -ieq '[General]'); continue }
+        if (-not $inGeneral -or $line.IndexOf('=') -lt 0) { continue }
+        $name = $line.Substring(0, $line.IndexOf('=')).Trim()
+        $value = $line.Substring($line.IndexOf('=') + 1).Trim()
+        if ($name -ieq $listKey -and $value.IndexOf('[' + $script:RiseRegistryExtension, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $hasRegistry = $true }
+        elseif ($name -ieq 'Version' -and $value -match '\A[0-9]{1,10}\z' -and [int64] $value -le 4294967295) { $version = [int64] $value }
     }
-    return [pscustomobject]@{ Path = $Path; Written = [bool] $result.Changed; Version = $result.Version; ExtensionAdded = [bool] $result.ExtensionAdded }
+    if (-not $hasRegistry -or $null -eq $version) { return $false }
+    if ($Scope -eq 'machine') { return (($version % 65536) -ge 1) }
+    return ($version -ge 65536)
 }
 
 # De namen van de regels die na het toepassen actief horen te zijn: de regels die het plan maakt (stap CreateRule).
