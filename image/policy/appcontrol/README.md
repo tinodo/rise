@@ -16,7 +16,9 @@ Het ontwerp (besluiten 3, 4, 5 en 12, par. 6 en bijlage C) is leidend. De bronne
 | --- | --- |
 | `RiseAppControlPolicy.psm1` | De generators, de toets op aanvullingen en de controle op de modus. Windows PowerShell 5.1 en PowerShell 7. |
 | `block-list.json` | De programma's die App Control kunnen omzeilen, als verbodsregels op bestandsnaam. |
-| `platform-signers.json` | De ondertekenaars van de platformonderdelen (Azure-agent, AVD-agent, extensies). Nu nog leeg: zie Open punten. |
+| `platform-signers.json` | De ondertekenaars van de platformonderdelen (Azure-agent, AVD-agent, extensies). Nog niet vastgesteld: zie *Platformonderdelen vaststellen*. |
+| `..\..\tools\Get-AppControlAuditSigners.ps1` | Haalt kandidaat-ondertekenaars uit auditgebeurtenissen (proef 2). PowerShell 7, zonder Azure. |
+| `..\..\tests\fixtures\appcontrol-audit\` | Gemeten voorbeeldgebeurtenissen van de runner (tekst-XML, zonder machinegegevens). |
 | `..\..\payload\scripts\lib\RiseAppControl.psm1` | De module voor de VM: activeren (plan-modus) en de staat lezen voor de probe. |
 | `..\applocker\` | De AppLocker-regels voor de studenten (eigen README). |
 
@@ -98,9 +100,84 @@ De scan gebruikt een lege catroot. Dat scheelt minuten per aanroep. Een bestand 
 
 ## Platformonderdelen
 
-`platform-signers.json` noemt de onderdelen die de toegestane lijst op ondertekenaar moet toestaan: de Azure-agent, de AVD-agent met de boot loader, en de handlers van VM-extensies. Een regel telt pas mee als `status` met `bevestigd` begint en `signer` is ingevuld. De ondertekenaar is een `name`, een `certRoot` (type `TBS` of `Wellknown`), een `publisher` en een lijst `files`. Een lege lijst geeft een regel op de hele uitgever: dat is bij de platformonderdelen toegestaan, omdat de agent zichzelf bijwerkt.
+`platform-signers.json` noemt de onderdelen die de toegestane lijst op ondertekenaar moet toestaan: de Azure-agent, de AVD-agent met de boot loader, en de handlers van VM-extensies. Een regel telt pas mee als `status` met `vastgesteld` begint en `signer` is ingevuld. De ondertekenaar is een `name`, een `certRoot` (type `TBS` of `Wellknown`), een `publisher` en een lijst `files`. Een lege lijst geeft een regel op de hele uitgever. Het ontwerp kiest dat voor de platformonderdelen, omdat de agent zichzelf bijwerkt. Bij een uitgever die ook andere software tekent, is dat veel breder dan de agent (zie *Gemeten* en Open punt 1). Een lijst met bestanden geeft FilePublisher-regels.
 
-Alle zes onderdelen staan op `niet vastgesteld; proef 2 leest dit uit een test-VM`. De notities konden de ondertekenaars niet lezen. Zolang een onderdeel zo staat, weigert een gehandhaafde toegestane lijst (`-AllowUnresolvedPlatformSigners` is alleen voor tests). De eerste bouw is een auditbouw.
+Alle zes onderdelen staan op `niet vastgesteld; proef 2 leest dit uit een test-VM`. De notities konden de ondertekenaars niet lezen. Zolang een onderdeel zo staat, weigert een gehandhaafde toegestane lijst (`-AllowUnresolvedPlatformSigners` is alleen voor tests). De eerste bouw is een auditbouw. Hoe iemand de ondertekenaars uit die bouw haalt, staat in het volgende hoofdstuk.
+
+## Platformonderdelen vaststellen (proef 2)
+
+De ondertekenaars van de platformonderdelen staan niet in de documentatie. Ze worden gemeten op een test-VM. Een mens beslist wat vastgesteld is. De tool zet nooit zelf een status en wijzigt `platform-signers.json` niet.
+
+1. **Auditbouw.** De test-VM start met de toegestane lijst in auditmodus (`-Audit`), zonder de ondertekenaars van de platformonderdelen. Elk bestand dat het beleid zou weigeren, geeft een gebeurtenis 3076 in het logboek `Microsoft-Windows-CodeIntegrity/Operational`. Bij een gehandhaafd beleid is dat een gebeurtenis 3077. Bij elke 3076 en 3077 hoort per handtekening een gebeurtenis 3089, met dezelfde `Correlation ActivityID`.
+2. **Het logboek groter maken, vóór de auditbouw.** Het logboek is standaard 1 MB en overschrijft de oudste gebeurtenissen (zie *Gemeten*). Zet het op de test-VM groter: `wevtutil sl Microsoft-Windows-CodeIntegrity/Operational /ms:67108864`.
+3. **De onderdelen laten draaien.** Alleen wat tijdens de auditbouw laadt, geeft gebeurtenissen: de agent, een update van de agent, de installatie van een extensie, de registratie bij AVD. Een onderdeel dat niet draait, staat niet in het resultaat.
+4. **De gebeurtenissen ophalen** op de test-VM, als XML in een bestand (Windows PowerShell 5.1 of PowerShell 7):
+
+```powershell
+$filter = @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3076, 3077, 3089 }
+$events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue)
+$text = '<Events>' + (($events | ForEach-Object { $_.ToXml() }) -join "`n") + '</Events>'
+[System.IO.File]::WriteAllText('events.xml', $text, (New-Object System.Text.UTF8Encoding($false)))
+```
+
+5. **De tool draaien**, op een willekeurige machine met PowerShell 7 (geen Azure nodig). `-Path` is een XML-bestand of een map met XML-bestanden, ook in submappen:
+
+```powershell
+pwsh -NoProfile -File image\tools\Get-AppControlAuditSigners.ps1 -Path events.xml `
+    -ExistingSigners image\policy\appcontrol\platform-signers.json > signers.json
+```
+
+6. **Het resultaat lezen en beslissen** (zie hieronder).
+7. **Opnieuw een auditbouw.** De gebeurtenissen van het onderdeel horen dan weg te zijn. Anders is de regel niet goed.
+
+### Het resultaat lezen
+
+1. Kijk eerst naar `events` en `notes`. Staat er een 3077? Dan was de bouw niet in auditmodus. Is `unlinked3089` groter dan 0? Dan ontbreken gebeurtenissen, bijvoorbeeld omdat het logboek te klein was.
+2. Loop door `candidates`, `platform` eerst. Kijk per kandidaat naar `observed.files` (welk bestand, welk pad, hoe vaak), `signer.publisher` en `signer.name`.
+3. Neem een kandidaat alleen over als u de bestanden herkent als platformonderdeel. `gemengd` en `onbekend` kunnen ook een gewone applicatie zijn.
+4. Controleer `certRoot` als de keten van het certificaat langer is dan drie certificaten (blad, CA, root). `IssuerTBSHash` is de TBS-hash van het certificaat dat het bladcertificaat heeft uitgegeven. Het CertRoot dat ConfigCI maakt, is het hoogste certificaat onder de root. Bij drie certificaten zijn ze gelijk; bij vier niet (gemeten, zie *Gemeten*). Draai met een bestand van het onderdeel `Get-RiseCiFileInventory -Files <bestand> -Level FilePublisher` (uit `RiseAppControlPolicy.psm1`). `Signers[].RootValue` is de waarde die ConfigCI zelf in een regel zet. Verschilt die van `certRoot.value`, neem dan `RootValue`.
+5. Kopieer het object `signer` van de kandidaat in het veld `signer` van de regel in `platform-signers.json`. Zet `status` op `vastgesteld: ` en de bron (testrun en datum). De generator leest `name`, `certRoot`, `publisher` en `files`. `issuer` en `ekus` zijn alleen informatie.
+6. Kies het niveau. De lijst `signer.files` geeft regels op uitgever, bestandsnaam en minimale versie (FilePublisher). Een lege lijst geeft een regel op de hele uitgever. Dat laatste staat alles toe wat deze uitgever met deze CA tekent. Neem bij een uitgever als *Microsoft Corporation* de bestanden op.
+7. Staat een bestand in `unsigned`? Dan geeft het geen ondertekenaar. De reden staat erbij. Een mens beslist: een hash-regel of het bestand hoort niet in het image.
+
+### De uitvoer
+
+JSON op de uitvoer, zuiver ASCII (tekens als het registered-teken worden `\uXXXX`, zodat een omleiding niets verandert). De uitvoer bevat geen paden van de machine waarop de tool draait, geen computernaam en geen SID. Dezelfde invoer geeft dezelfde uitvoer, ook bij een andere volgorde of een andere map. Het pad van een bestand op de VM blijft staan; het volume met de mappen van Windows wordt `C:`.
+
+| Veld | Inhoud |
+| --- | --- |
+| `events` | Tellers: `read`, `duplicates`, `skipped`, `audit3076`, `block3077`, `signature3089`, `unlinked3089` en de gevonden versies per gebeurtenis. |
+| `policies` | De namen van de beleidsbestanden die de gebeurtenissen gaven. |
+| `candidates` | De ondertekenaars (zie hieronder), eerst `platform`, dan `gemengd`, `RISE` en `onbekend`. |
+| `unsigned` | Bestanden zonder bruikbare ondertekenaar, met `reason`, hashes en pad. |
+| `notes` | Opmerkingen, bijvoorbeeld over een 3077 (gehandhaafd) of ontbrekende EKU's. |
+
+Een kandidaat heeft deze velden:
+
+| Veld | Inhoud |
+| --- | --- |
+| `signer` | Klaar om te kopiëren naar `platform-signers.json`: `name` (de CA onder het bladcertificaat), `publisher` (de CN van het bladcertificaat), `certRoot` (`type` `TBS` en de TBS-hash van die CA), `issuer`, `ekus` (OID en waarde voor een beleidsbestand) en `files` (`fileName` uit de originele bestandsnaam, `minimumFileVersion`, `productName`). Heeft de ondertekenaar platformbestanden, dan staan in `files` alleen die. |
+| `classification` | `platform`, `gemengd` (platformbestanden en andere), `RISE` of `onbekend`. Een aanwijzing op grond van het pad, geen besluit. |
+| `component` | `azure-guest-agent`, `azure-extension-handlers` of `avd`, als alle platformbestanden daarbij horen. Anders `null`. |
+| `coverage`, `knownBy` | `none`, `partial` of `full`: hoeveel bestanden al in `platform-signers.json` staan met status `vastgesteld`, en onder welke regel. |
+| `observed` | Wat de gebeurtenissen lieten zien: `events`, `policies`, `validFrom`, `validTo`, `verificationErrors`, `signatureProblems`, `signatureTypes`, `knownRoot` en `files` (pad, aantal, `enforced`, klasse, versie, product, `known`). |
+
+De klasse volgt uit het pad zonder volume: `platform` is `\WindowsAzure\` (component `azure-guest-agent` bij `GuestAgent_`), `\Packages\Plugins\` (`azure-extension-handlers`), `\Program Files\Microsoft RDInfra\` of `\DeployAgent\` (`avd`). `RISE` is `\RISE\` of `\Program Files\RISE\`. De rest is `onbekend`. De paden van de AVD-agent op een VM zijn niet gezien (Open punt 1).
+
+Een bestand staat in `unsigned` met een van deze redenen:
+
+| `reason` | Betekenis | Wat nu |
+| --- | --- | --- |
+| `unsigned` | Er is een gebeurtenis 3089, zonder certificaat (`SignatureType` 0, uitgever `Unknown`, lege TBS-hashes). Een gebeurtenis met `TotalSignatureCount` 0 telt ook. | Een hash-regel, of het bestand hoort niet in het image. |
+| `self-signed` | Wel de TBS-hash van het eigen certificaat (`PublisherTBSHash`), geen TBS-hash van een CA (`IssuerTBSHash` leeg). `signature` heeft de uitgever. | Geen ondertekenaarsregel mogelijk. Hash-regel of buiten het image. |
+| `no-signature-event` | Er is geen 3089 voor dit bestand gevonden. | Haal de gebeurtenissen opnieuw op; het logboek was mogelijk te klein. |
+
+### Let op
+
+- `VerificationError` 21 (Learn: *Failed to pass App Control policy*) staat bij elk bestand dat het beleid weigert, ook als de handtekening goed is. Gemeten. Een andere waarde dan 0, 21 of 26 staat in `signatureProblems`: dat is een echt probleem met de handtekening, bijvoorbeeld 4 (ingetrokken), 5 (verlopen) of 7 (ongeldig rootcertificaat).
+- `validFrom` en `validTo` zeggen weinig bij certificaten met een korte looptijd (Trusted Signing: drie dagen, gemeten). App Control weigert een verlopen certificaat alleen bij de EKU Lifetime Signing (Learn, gebeurtenis 3033).
+- Een onderdeel dat niet draait tijdens de auditbouw, staat niet in het resultaat. Een nieuwe versie van de agent kan een andere bestandsnaam of een andere ondertekenaar hebben. Controleer dat bij elke nieuwe versie van het platform.
+- `-ExistingSigners` meldt alleen wat al in `platform-signers.json` staat met status `vastgesteld`. Een regel met status `niet vastgesteld` telt niet, ook niet als er een `signer` in staat.
 
 ## Aanvulling per pakket
 
@@ -142,7 +219,8 @@ Learn beschrijft dit pad (kopiëren, herstarten). Of een nieuw beleid zonder her
 | `image\tests\Test-AppControlPolicy.ps1` | Opties, verbodslijst, COM, ID's, determinisme, de toets op aanvullingen, schema `cipolicy.xsd`. Zonder ConfigCI. |
 | `image\tests\Test-AppControlConfigCi.ps1` | Compileren en scannen met ConfigCI. Zonder ConfigCI staat er `SKIP: ConfigCI ontbreekt` en telt de toets als geslaagd. |
 | `image\tests\Test-RiseAppControl.vm.ps1` | De module voor de VM in Windows PowerShell 5.1, met vervangende runners. |
-| `image\tests\live\Live-AppControl-Audit.ps1` | Alleen op de runner van GitHub: laadt de beleidsbestanden in **auditmodus** met CiTool en verwijdert ze weer. Nooit lokaal. |
+| `image\tests\Test-AppControlAuditSigners.ps1` | De tool voor de ondertekenaars: invoervormen, de gemeten voorbeeldgebeurtenissen (`image\tests\fixtures\appcontrol-audit`), classificatie, ongetekend en zelf ondertekend, bekende ondertekenaars, deterministische uitvoer en de stap naar de generator. |
+| `image\tests\live\Live-AppControl-Audit.ps1` | Alleen op de runner van GitHub: laadt de beleidsbestanden in **auditmodus** met CiTool en verwijdert ze weer. Meet daarna de gebeurtenissen 3076 en 3089 van een ongetekend, een zelf ondertekend en een door een derde ondertekend programma, en de ondertekenaars van de Azure Guest Agent. Nooit lokaal. |
 
 ## Gemeten op de runner
 
@@ -153,11 +231,66 @@ De live toets `Live-AppControl-Audit.ps1` compileert de twee basisbeleiden (audi
 - De toegestane lijst (met optie 16) en de aanvulling hadden direct `IsEnforced` en `IsAuthorized` op `true`. De verbodsbasis (zonder optie 16) had beide op `false`.
 - Gebeurtenis 3099 (logboek `Microsoft-Windows-CodeIntegrity/Operational`) heeft de velden `PolicyNameBuffer`, `PolicyIdBuffer` (een versie), `PolicyGUID` (met accolades), `Status`, `Options` (hex), `PolicyHash` en `OptionsV2`. Direct na het laden stonden in de zes nieuwste gebeurtenissen alleen systeembeleiden, geen van de drie beleidsbestanden. Dat deze gebeurtenis voor beleid dat met CiTool is geladen nooit wordt geschreven, is niet vastgesteld. Voor de modus is `PolicyOptions` de bron.
 
+## Gemeten: de gebeurtenissen 3076, 3077 en 3089
+
+Gemeten met de live toets `Live-AppControl-Audit.ps1` op de runner van GitHub (Windows Server 2025 Datacenter, build 26100, PowerShell 7.6, 21 en 22 december 2026). De toets laadt de toegestane lijst, de verbodslijst en een aanvulling in **auditmodus**. Daarna start hij drie programma's uit een tijdelijke map: `unsigned.exe` en `selfsigned.exe` (met een eigen certificaat `CN=RISE Audit Test`), allebei gebouwd met `csc.exe`, en `thirdparty.exe`, een kopie van `node.exe` van OpenJS Foundation. Er wordt niets gehandhaafd. De toets leest de gebeurtenissen, geeft ze aan de tool en ruimt alles op. De voorbeeldgebeurtenissen staan zonder machinegegevens in `image\tests\fixtures\appcontrol-audit\`.
+
+### Veldnamen
+
+| Gebeurtenis | Versie | Velden (in de volgorde van de gebeurtenis) |
+| --- | --- | --- |
+| 3076 (audit) | 5 | `FileNameLength`, `File Name`, `ProcessNameLength`, `Process Name`, `Requested Signing Level`, `Validated Signing Level`, `Status`, `SHA1 Hash Size`, `SHA1 Hash`, `SHA256 Hash Size`, `SHA256 Hash`, `SHA1 Flat Hash Size`, `SHA1 Flat Hash`, `SHA256 Flat Hash Size`, `SHA256 Flat Hash`, `USN`, `SI Signing Scenario`, `PolicyNameLength`, `PolicyName`, `PolicyIDLength`, `PolicyID`, `PolicyHashSize`, `PolicyHash`, `OriginalFileNameLength`, `OriginalFileName`, `InternalNameLength`, `InternalName`, `FileDescriptionLength`, `FileDescription`, `ProductNameLength`, `ProductName`, `FileVersion`, `PolicyGUID`, `UserWriteable`, `PackageFamilyNameLength`, `PackageFamilyName` |
+| 3089 | 3 | `TotalSignatureCount`, `Signature`, `CacheState`, `Hash Size`, `Hash`, `PageHash`, `SignatureType`, `ValidatedSigningLevel`, `VerificationError`, `Flags`, `PolicyBits`, `NotValidBefore`, `NotValidAfter`, `PublisherNameLength`, `PublisherName`, `IssuerNameLength`, `IssuerName`, `PublisherTBSHashSize`, `PublisherTBSHash`, `IssuerTBSHashSize`, `IssuerTBSHash`, `OPUSInfoLength`, `OPUSInfo`, `EKUsSize`, `EKUs`, `KnownRoot` |
+| 3077 (gehandhaafd) | 5 | Niet gemeten in een echte gebeurtenis: er wordt niets gehandhaafd. De providermetadata van Windows (`Get-WinEvent -ListProvider Microsoft-Windows-CodeIntegrity`) geeft voor 3077 versie 5 dezelfde veldnamen als voor 3076. |
+
+De tool zoekt velden zonder te letten op hoofdletters en spaties, en kent ook de namen uit andere versies (`FileNameBuffer`, `PolicyNameBuffer`). Het provider-ID in elke gebeurtenis is `{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}`.
+
+### Wat de gebeurtenissen laten zien
+
+- **Koppeling.** Een 3089 heeft dezelfde `Correlation ActivityID` (deel `System` van de gebeurtenis) als zijn 3076. Alle 24 gebeurtenissen 3089 hadden een 3076 met hetzelfde ID.
+- **Ongetekend bestand.** Learn zegt: één gebeurtenis 3089 met `TotalSignatureCount` 0. Gemeten: `TotalSignatureCount` 1, `SignatureType` 0, `PublisherName` en `IssuerName` `Unknown`, lege TBS-hashes, `EKUsSize` 0 en `KnownRoot` 0. De tool herkent beide vormen als `unsigned`.
+- **Zelf ondertekend bestand.** `SignatureType` 1, `PublisherTBSHash` gevuld, `IssuerTBSHash` leeg (`IssuerTBSHashSize` 0) en `KnownRoot` 2 (Self-Signed). Zo'n bestand geeft geen ondertekenaar met een CA.
+- **`VerificationError`.** 21 (*Failed to pass App Control policy*) bij elk bestand dat het beleid weigerde, ook bij een ongetekend bestand (niet 3, *File isn't signed*) en bij een geldige handtekening.
+- **Pad.** `File Name` is een apparaatpad: `\Device\HarddiskVolume3\...`. Volume 3 was het systeemvolume. De tool toont het als `C:`.
+- **Bestandsnaam.** `OriginalFileName`, `FileVersion` en `ProductName` staan in de 3076 en komen uit de versie-informatie van het bestand. Een regel op bestandsnaam gebruikt de originele naam. Die kan afwijken van de naam op schijf: `WaAppAgent.exe` heeft `MonitoringAgent` (statisch gemeten, zie hieronder) en de stubs `api-ms-win-*.dll` van de Guest Agent hebben `apisetstub`, zonder extensie. `ProductName` kan niet-ASCII-tekens hebben (`Microsoft® Windows® Operating System`).
+- **EKU's.** `EKUs` is een blob: eerst het aantal, daarna per EKU de lengte en de bytes van de OID. Per EKU is `01` + de lengte + de bytes gelijk aan het attribuut `Value` van een EKU in een beleidsbestand (afgeleid uit de voorbeeldbeleiden van Windows).
+- **TBS-hashes.** `PublisherTBSHash` is de TBS-hash van het bladcertificaat. `IssuerTBSHash` is die van het certificaat dat het blad heeft uitgegeven (gemeten voor het programma van een derde: ketenelement 1 en 2). Het algoritme verschilt per certificaat: SHA-384 (48 bytes) voor de certificaten van OpenJS Foundation en voor Microsoft Code Signing PCA 2024, SHA-256 (32 bytes) voor het blad van Microsoft Corporation en voor oudere CA's.
+- **`KnownRoot`.** Decimaal in de gebeurtenis. De tabel op Learn noemt hexadecimale waarden: 22 is id `16`, *Microsoft Identity Verification Root Certificate Authority 2020*. Dat is het rootcertificaat van `node.exe` (gemeten keten hieronder).
+
+### De TBS-hash van de tool tegen ConfigCI
+
+De live toets vergelijkt `certRoot.value` van de tool met het `CertRoot` dat `New-CIPolicy -Level FilePublisher` (via `Get-RiseCiFileInventory`) voor hetzelfde bestand maakt, en telt de certificaten in de keten.
+
+| Bestand | Keten | Tool tegen ConfigCI |
+| --- | --- | --- |
+| vier bestanden van Microsoft, .NET en Azure (CA's *Microsoft Code Signing PCA 2024* en *Azure RSA Public Services Code Signing PCA*) | 3 certificaten | gelijk |
+| `node.exe` van OpenJS Foundation | 4 certificaten: *OpenJS Foundation*, *Microsoft ID Verified CS EOC CA 03*, *Microsoft ID Verified Code Signing PCA 2021*, *Microsoft Identity Verification Root Certificate Authority 2020* | **niet gelijk**: de tool heeft de TBS-hash van ketenelement 2 (`IssuerTBSHash`), ConfigCI die van element 3, het hoogste certificaat onder de root |
+
+Bij drie certificaten is de CA onder het blad ook het hoogste certificaat onder de root; dan is de tool goed. Bij vier of meer niet. Daarom staat in *Het resultaat lezen* de controle met `Get-RiseCiFileInventory`. Welke van beide waarden een beleid bij vier certificaten laat werken, is niet gemeten; de waarde van ConfigCI is die van het gedocumenteerde pad.
+
+### Het logboek
+
+`Microsoft-Windows-CodeIntegrity/Operational` heeft `LogMode` Circular en `MaximumSizeInBytes` 1052672 (1 MB, het minimum). Na 24 geweigerde bestanden en het laden van de beleidsbestanden was `FileSize` gelijk aan dat maximum (181 gebeurtenissen): de oudste gebeurtenissen worden dan overschreven. Een gebeurtenis was gemiddeld 2304 tekens XML. `wevtutil sl Microsoft-Windows-CodeIntegrity/Operational /ms:67108864` zette de grootte op 64 MB; de toets zette hem daarna terug.
+
+### Platformonderdelen op de runner
+
+- `C:\WindowsAzure` bestaat (onder meer `GuestAgent_2.7.41491.1243_2026-12-13_210341`, `Config`, `Events`, `Logs` en `SecAgent`). `C:\Packages\Plugins` bestaat maar is leeg. `C:\Program Files\Microsoft RDInfra` bestaat niet.
+- De stubs `api-ms-win-*.dll` in de map van de Guest Agent gaven bij het laden gebeurtenissen: classificatie `platform`, component `azure-guest-agent`, ondertekenaar *Microsoft Corporation* met CA *Microsoft Code Signing PCA 2024*.
+- Statisch gemeten (handtekening en ConfigCI van de bestanden zelf, zonder gebeurtenissen): de programma's van de Guest Agent zijn geldig ondertekend door *Microsoft Corporation* met CA *Microsoft Code Signing PCA 2024*. `CertRoot` van ConfigCI: `B52C1E712CF71D080614DDF95F8258BE0738C0722BD8A55F0AF4361BACEE35B6D73DCACB1B9DE10B5FD28508A3A50EAE` (SHA-384 van de TBS van die CA). Dezelfde ondertekenaar tekent ook PowerShell 7 en andere Microsoft-software: een regel op de hele uitgever staat dus veel meer toe dan de agent. De namen van de programma's staan in het CI-logboek van de live toets; de lijst hierboven in het regelbestand blijft leeg tot een mens beslist.
+
+### Wat de runner niet kan vaststellen
+
+- De ondertekenaars van de AVD-agent, de boot loader, de SxS-stack en de Geneva-agent: die onderdelen staan niet op de runner. Ze worden pas geïnstalleerd bij de registratie van de host (besluit 6) en zijn dus ook in het image niet te meten.
+- De handlers van VM-extensies: `C:\Packages\Plugins` is leeg.
+- Een echte gebeurtenis 3077: dat vraagt een gehandhaafd beleid, en dat is op de runner verboden.
+- Wat de agent doet na een update: andere bestandsnamen of een andere ondertekenaar. Daarvoor zijn twee versies van de agent nodig.
+- Het gedrag van een gehandhaafd beleid. Alles hierboven is in auditmodus gemeten.
+
 ## Open punten
 
 Wat niet is vastgesteld, staat hier en is niet als feit in de code gezet.
 
-1. **Platformonderdelen.** De ondertekenaars van de Azure-agent, de AVD-agent, de boot loader en de extensies zijn niet vastgesteld. Proef 2 leest ze uit een test-VM op basis van wat de auditbouw zou blokkeren.
+1. **Platformonderdelen.** De ondertekenaars van de Azure-agent, de AVD-agent, de boot loader en de extensies staan nog op `niet vastgesteld` in `platform-signers.json`: een mens beslist (zie *Platformonderdelen vaststellen*). Gemeten op de runner is alleen de ondertekenaar van de programma's van de Azure Guest Agent (*Microsoft Corporation*, CA *Microsoft Code Signing PCA 2024*). Die ondertekenaar is veel breder dan de agent. Het ontwerp kiest een regel op ondertekenaar voor de platformonderdelen; dat staat dan alle code toe die Microsoft met deze CA tekent, ook PowerShell 7. Of een regel op bestandsnaam (FilePublisher) volstaat, hangt af van hoe vaak de bestandsnamen van de agent veranderen. Dat is een besluit van de eigenaar van het ontwerp. De AVD-onderdelen en de handlers van extensies zijn op de runner niet te meten. De paden van de AVD-agent en de component `avd` van de tool zijn afgeleid uit Learn en niet op een VM gezien.
 2. **Activeren zonder herstart.** Learn beschrijft kopiëren naar `CiPolicies\Active` en herstarten, en `CiTool --update-policy` als methode. Dat een nieuw beleid daarmee zonder herstart actief wordt, is niet gedocumenteerd. De live toets laat zien wat er op de runner gebeurt (zie *Gemeten op de runner*): de toegestane lijst (met optie 16) en de aanvulling waren direct actief, de verbodsbasis (zonder optie 16) niet. Dat de herstart daarvoor nodig is en dat optie 16 het verschil maakt, is afgeleid uit één meting. Proef 2 en 16 meten het op een VM.
 3. **COM-verbod naast AllKeys.** Het voorbeeldbeleid AllowAll heeft `AllKeys = true`. De verbodslijst laat dat staan en weigert de twee objecten van `scrrun.dll` (Scripting.FileSystemObject en Scripting.Dictionary) per provider. Of een verbod op één object wint van `AllKeys` in hetzelfde beleid, is niet gedocumenteerd. Proef 13 meet het.
 4. **ProductName naast FileName.** Een FilePublisher-regel krijgt `FileName`, `MinimumFileVersion` en `ProductName` in één `FileAttrib`. Het schema staat dat toe en het compileert. Dat de voorwaarden samen gelden (EN), is afgeleid en niet gedocumenteerd. Gebruik `-NoProductName` als de proef iets anders laat zien.
@@ -171,3 +304,4 @@ Wat niet is vastgesteld, staat hier en is niet als feit in de code gezet.
 - **Runtime (first-boot, probe, shell, register):** de RISE-scripts mogen `Scripting.FileSystemObject` en `Scripting.Dictionary` niet gebruiken. Die objecten zijn apparaatbreed geweigerd. Gebruik `Enable-RiseAppControlBase`, `Enable-RiseAppControlPack`, `Get-RiseAppControlState` en `Get-RiseAppControlBaseStatus` met deze namen. Reken op een herstart na het activeren: de verbodsbasis was op de runner direct na het laden nog niet actief (afgeleid: pas na een herstart; zie *Gemeten op de runner*). `Get-RiseAppControlBaseStatus` meldt tot die tijd `Active = false`.
 - **Windows-beleid (registry en services):** Microsoft raadt aan de service `WebClient` uit te zetten als de WebDAV-bestanden `davsvc.dll` en `webclnt.dll` worden geweigerd. Dat is een instelling voor de eigenaar van `image\policy\registry`.
 - **Pakketten:** `pack.json` moet de kindprocessen noemen. Zonder regel in de aanvulling start een kindproces niet.
+- **De teststap van de build (`image\build`, `image\tools`):** zet het logboek `Microsoft-Windows-CodeIntegrity/Operational` op de test-VM groter vóór de auditbouw (`wevtutil sl Microsoft-Windows-CodeIntegrity/Operational /ms:67108864`), haal de gebeurtenissen 3076, 3077 en 3089 op als XML (zie *Platformonderdelen vaststellen*, stap 4: `Get-WinEvent`, UTF-8) en roep `image\tools\Get-AppControlAuditSigners.ps1` aan. Het resultaat is JSON zonder machinegegevens; het mag in het logboek van de run, maar de ruwe gebeurtenissen niet (ze hebben computernaam, gebruikersnamen en paden).

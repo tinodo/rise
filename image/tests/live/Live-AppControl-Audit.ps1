@@ -536,7 +536,7 @@ Invoke-ImageTest -Name 'Live: de ondertekenaars van de programma''s van de Azure
         'Statische meting: geen map C:\WindowsAzure\GuestAgent_* op de runner' | Out-Host
         return
     }
-    $files = @(Get-ChildItem -LiteralPath $agentDirectory[0].FullName -File -Filter '*.exe' -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 6)
+    $files = @(Get-ChildItem -LiteralPath $agentDirectory[0].FullName -File -Filter '*.exe' -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 20)
     "Statische meting: $($agentDirectory[0].Name), $($files.Count) programma's" | Out-Host
     $nameType = [System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName
     foreach ($file in $files) {
