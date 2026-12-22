@@ -9,6 +9,8 @@ $buildRoot = Join-Path (Get-ImageRoot) 'build'
 $subscription = '00000000-0000-0000-0000-000000000101'
 $stagingId = '00000000-0000-0000-0000-000000000777'
 $sha = ('a' * 40)
+# Een e-mailadres wordt opgebouwd: de publicatiecontrole weigert elk adres dat in een bestand staat.
+$mail = 'jan' + '@' + 'example.com'
 $runGroup = 'rg-riseproof-image-1234567890'
 $stagingName = "IT_${runGroup}_it-rise_$stagingId"
 $baseTime = [datetime]::Parse('2026-12-21T20:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
@@ -88,10 +90,12 @@ function New-BuildHandler {
         [string] $Message = '',
         [hashtable] $ProviderState = @{},
         [hashtable] $ValidateOutcome = @{},
+        [hashtable] $GroupTags = @{},
         [switch] $UnreadableActivityLog
     )
 
     $script:ValidateOutcome = $ValidateOutcome
+    $script:GroupTags = $GroupTags
     $script:Existing = @{
         'rg-rise-gallery-primary' = (-not $Missing.ContainsKey('rg-rise-gallery-primary'))
         'rg-rise-gallery-standby' = $true
@@ -105,7 +109,7 @@ function New-BuildHandler {
     $script:RunMessage = $Message
     $script:ProviderState = $ProviderState
     $script:UnreadableActivityLog = $UnreadableActivityLog.IsPresent
-    $script:LockMessage = "ScopeLocked: The scope '/subscriptions/$subscription/resourcegroups/rg-rise-aibnet/providers/Microsoft.Network/virtualNetworks/vnet-rise-aib' cannot perform delete operation because following scope(s) are locked"
+    $script:LockMessage = "{""status"":""Failed"",""error"":{""code"":""ScopeLocked"",""message"":""The scope '/subscriptions/$subscription/resourcegroups/rg-rise-aibnet/providers/Microsoft.Network/virtualNetworks/vnet-rise-aib' cannot perform delete operation because following scope(s) are locked""}}"
     $script:ActivityByGroup = @{
         'rg-rise-gallery-primary' = @(@{ operation = 'Microsoft.Compute/galleries/images/versions/write'; status = 'Succeeded' })
         'rg-rise-gallery-standby' = @(@{ operation = 'Microsoft.Compute/galleries/images/versions/write'; status = 'Succeeded' })
@@ -168,7 +172,7 @@ function New-BuildHandler {
                 $deployment = Get-OptionValue -Arguments $Arguments -Name '--name'
                 $outcome = if ($script:ValidateOutcome.ContainsKey($deployment)) { $script:ValidateOutcome[$deployment] } else { '' }
                 if ($outcome -eq 'template') {
-                    return New-Answer -ExitCode 1 -Error "ERROR: {""code"": ""InvalidTemplateDeployment"", ""message"": ""The template deployment '$deployment' is not valid according to the validation procedure. The tracking id is '$stagingId'. See inner errors for details."", ""details"": [{""code"": ""InvalidTemplate"", ""message"": ""Deployment template validation failed: The property 'osDiskSizeGb' is not valid on resource 'imageTemplates'.""}]}"
+                    return New-Answer -ExitCode 1 -Error "ERROR: {""code"": ""InvalidTemplateDeployment"", ""message"": ""The template deployment '$deployment' is not valid according to the validation procedure. The tracking id is '$stagingId'. See inner errors for details."", ""details"": [{""code"": ""InvalidTemplate"", ""message"": ""Deployment template validation failed: 'Could not find member 'osDiskSizeGb' on object of type 'ImageTemplateVmProfile'. Path 'properties.vmProfile.osDiskSizeGb', line 1, position 410.'.""}]}"
                 }
                 if ($outcome -eq 'unavailable') {
                     return New-Answer -ExitCode 1 -Error "ERROR: (ServiceUnavailable) De dienst is tijdelijk niet bereikbaar voor de validatie. RequestId: $stagingId"
@@ -206,7 +210,21 @@ function New-BuildHandler {
                 return New-Answer -Json ($outputs | ConvertTo-Json -Depth 5 -Compress)
             }
             'group show' {
-                $group = [ordered]@{ name = $stagingName; managedBy = "/subscriptions/$subscription/resourceGroups/x/providers/Microsoft.VirtualMachineImages/imageTemplates/it-rise"; tags = [ordered]@{ imageTemplateName = 'it-rise'; 'rise-owner' = 'rise'; trace = $stagingId } }
+                $name = Get-OptionValue -Arguments $Arguments -Name '--name'
+                $managedBy = "/subscriptions/$subscription/resourceGroups/x/providers/Microsoft.VirtualMachineImages/imageTemplates/it-rise"
+                if ($name -eq $stagingName) {
+                    $group = [ordered]@{ name = $stagingName; managedBy = $managedBy; tags = [ordered]@{ imageTemplateName = 'it-rise'; 'rise-owner' = 'rise'; trace = $stagingId } }
+                    return New-Answer -Json ($group | ConvertTo-Json -Depth 5 -Compress)
+                }
+                if (-not ($script:Existing.ContainsKey($name) -and $script:Existing[$name])) {
+                    return New-Answer -ExitCode 3 -Error "ERROR: (ResourceGroupNotFound) Resource group '$name' could not be found."
+                }
+                $tags = if ($script:GroupTags.ContainsKey($name)) { $script:GroupTags[$name] }
+                elseif ($name -eq $runGroup) { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-run' = '1234567890'; 'rise-created-utc' = '2026-12-21T20:00:00Z'; 'delete-after' = '2026-12-22T02:00:00Z' } }
+                elseif ($name -eq 'rg-rise-aibnet') { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-purpose' = 'image-network' } }
+                elseif ($name -eq 'rg-rise-aib-we') { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise' } }
+                else { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-purpose' = 'gallery' } }
+                $group = [ordered]@{ name = $name; managedBy = $null; tags = $tags }
                 return New-Answer -Json ($group | ConvertTo-Json -Depth 5 -Compress)
             }
             'image builder delete' { $script:TemplateDeleted = $true; return $null }
@@ -259,20 +277,28 @@ try {
         $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context }
         Assert-Equal '' $captured.Error 'de build slaagt'
 
-        $groupExists = Get-FirstCallIndex 'group exists'
+        $groupShow = Get-FirstCallIndex 'group show'
         $network = Get-FirstCallIndex 'deployment group create'
         $galleryOne = Get-FirstCallIndex 'deployment group create' $network
         $galleryTwo = Get-FirstCallIndex 'deployment group create' $galleryOne
         $versions = Get-FirstCallIndex 'sig image-version list'
+        $runGroupExists = Get-FirstCallIndex 'group exists'
         $groupCreate = Get-FirstCallIndex 'group create'
         $template = Get-FirstCallIndex 'deployment group create' $galleryTwo
         $run = Get-FirstCallIndex 'image builder run'
         $show = Get-FirstCallIndex 'image builder show' $run
         $runs = Get-FirstCallIndex 'image builder show-runs'
         $update = Get-FirstCallIndex 'sig image-version update'
-        $order = @($groupExists, $network, $galleryOne, $galleryTwo, $versions, $groupCreate, $template, $run, $show, $runs, $update)
+        $order = @($groupShow, $network, $galleryOne, $galleryTwo, $versions, $runGroupExists, $groupCreate, $template, $run, $show, $runs, $update)
         Assert-True (@($order | Where-Object { $_ -lt 0 }).Count -eq 0) 'elke stap komt voor'
         for ($i = 1; $i -lt $order.Count; $i++) { Assert-True ($order[$i] -gt $order[$i - 1]) "stap $i komt na stap $($i - 1)" }
+        Assert-Equal $runGroup (Get-OptionValue -Arguments $script:CallArgs[$runGroupExists] -Name '--name') 'de groep van de run wordt eerst gecontroleerd en pas daarna gemaakt'
+        $shownGroups = @(for ($i = 0; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'group show' -and $i -lt $groupCreate) { Get-OptionValue -Arguments $script:CallArgs[$i] -Name '--name' } })
+        foreach ($expected in 'rg-rise-gallery-primary', 'rg-rise-gallery-standby', 'rg-rise-aibnet') {
+            Assert-True ($shownGroups -contains $expected) "de groep $expected is gelezen met zijn tags voordat er iets naartoe gaat"
+        }
+        $afterCreate = @(for ($i = $groupCreate + 1; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'group show' -and (Get-OptionValue -Arguments $script:CallArgs[$i] -Name '--name') -eq $runGroup) { $i } })
+        Assert-True ($afterCreate.Count -ge 1 -and $afterCreate[0] -lt $template) 'de tags van de groep van de run worden na het maken gecontroleerd, voor het sjabloon'
 
         $createArgs = @($script:CallArgs[$groupCreate])
         Assert-Equal $runGroup (Get-OptionValue -Arguments $createArgs -Name '--name') 'groep van deze run'
@@ -328,7 +354,7 @@ try {
         Assert-True ($summary -notmatch 'niet uitgevoerd') 'geen validatie die niet kon draaien'
         $providerCalls = @(for ($i = 0; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'provider show') { $i } })
         Assert-Equal 7 $providerCalls.Count 'alle zeven resource providers zijn gelezen'
-        Assert-True ($providerCalls[-1] -lt $groupExists) 'de providers zijn gelezen voordat de groepen zijn gecontroleerd'
+        Assert-True ($providerCalls[-1] -lt $groupShow) 'de providers zijn gelezen voordat de groepen zijn gecontroleerd'
         $namespaces = @($providerCalls | ForEach-Object { Get-OptionValue -Arguments $script:CallArgs[$_] -Name '--namespace' })
         foreach ($expected in 'Microsoft.VirtualMachineImages', 'Microsoft.Compute', 'Microsoft.KeyVault', 'Microsoft.Storage', 'Microsoft.Network', 'Microsoft.ContainerInstance', 'Microsoft.ManagedIdentity') {
             Assert-True ($namespaces -contains $expected) "provider $expected is gelezen"
@@ -371,14 +397,16 @@ try {
         Set-FakeAz -Handler (New-BuildHandler -ValidateOutcome @{ 'rise-template-1234567890' = 'template' })
         $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'v1')) }
         Assert-True ($captured.Error -match 'De validatie van uitrol rise-template-1234567890 is mislukt, voordat er iets is gemaakt') 'de melding noemt de uitrol'
-        Assert-True ($captured.Error -match "osDiskSizeGb' is not valid") 'en de reden uit Azure, zoals een verkeerde eigenschapsnaam'
+        Assert-True ($captured.Error -match 'InvalidTemplateDeployment, InvalidTemplate') 'en de foutcodes uit Azure'
+        Assert-True ($captured.Error -match "onbekende eigenschap 'osDiskSizeGb' op type 'ImageTemplateVmProfile'") 'en de verkeerde eigenschapsnaam, in een vaste vorm'
+        Assert-True ($captured.Error -notmatch 'tracking id|validation procedure|inner errors') 'maar niet de tekst van Azure'
         Assert-True (-not (Test-TextContainsGuid -Text $captured.Error)) 'zonder ID''s in de melding'
         Assert-Equal 3 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'het sjabloon is niet uitgerold; alleen het netwerk en de galleries'
         Assert-Equal (-1) (Get-FirstCallIndex 'image builder run') 'de build is niet gestart'
         $summary = Get-Content -LiteralPath $summaryFile -Raw
         Assert-True ($summary -match '- Geslaagd: 3 van 4') 'drie validaties slaagden'
         Assert-True ($summary -match '- rise-aibnet-1234567890: geslaagd') 'het netwerk slaagde'
-        Assert-True ($summary -match "- rise-template-1234567890: mislukt \(.*InvalidTemplate.*osDiskSizeGb' is not valid") 'het sjabloon mislukte, met de reden'
+        Assert-True ($summary -match "- rise-template-1234567890: mislukt \(.*InvalidTemplate.*onbekende eigenschap 'osDiskSizeGb'") 'het sjabloon mislukte, met de reden'
         Assert-True ($summary -match '\| Resultaat \| mislukt \|') 'de samenvatting meldt de mislukking'
         Assert-True ($summary -match 'RISE-BUDGET vms=0 ') 'er is geen VM gemaakt'
         Assert-True (-not (Test-TextContainsGuid -Text ($summary + $captured.Output))) 'geen ID''s in de samenvatting en het log'
@@ -437,13 +465,19 @@ try {
         $summaryFile = Join-Path $work 'summary-failed.md'
         $env:GITHUB_STEP_SUMMARY = $summaryFile
         Reset-AzSafeState
-        $message = "Failed: AuthorizationFailed ($stagingId) does not have authorization to perform action 'Microsoft.Network/virtualNetworks/subnets/join/action'"
+        $message = "Failed: AuthorizationFailed ($stagingId) does not have authorization to perform action 'Microsoft.Network/virtualNetworks/subnets/join/action'. Stap install-payload faalde voor tenant Contoso Directory, mail $mail, beleid 'Contoso allowed locations'."
         Set-FakeAz -Handler (New-BuildHandler -FinalState 'Failed' -Message $message)
         $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'c')) }
         Assert-True ($captured.Error -match 'Failed') 'de fout noemt de staat'
+        Assert-True ($captured.Error -match 'AuthorizationFailed') 'en de foutcode uit de melding'
+        Assert-True ($captured.Error -match 'genoemde stap\(pen\): install-payload') 'en onze eigen stap die erin voorkomt'
+        Assert-True ($captured.Error -notmatch 'Contoso|jan@|Directory|does not have authorization|allowed locations') 'maar niet de tekst van Image Builder'
         Assert-True (-not (Test-TextContainsGuid -Text $captured.Error)) 'de fout bevat geen ID'
         Assert-Equal (-1) (Get-FirstCallIndex 'sig image-version update') 'bij een mislukte run geen metadata'
         $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -notmatch 'Contoso|jan@|Directory|allowed locations') 'ook de samenvatting bevat de tekst van Image Builder niet'
+        Assert-True ($summary -match '1 andere tag\(s\), niet getoond') 'een tag die niet op de lijst staat, wordt geteld en niet getoond'
+        Assert-True ($summary -notmatch 'trace=') 'en de naam en waarde ervan staan er niet in'
         Assert-True ($summary -match 'RISE-BUDGET vms=1 ') 'de build-VM telt mee'
         Assert-True ($summary.Contains('Microsoft.Network/virtualNetworks/subnets/join/action')) 'de rolactie die ontbrak'
         Assert-True (-not (Test-TextContainsGuid -Text $summary)) 'geen ID''s in de samenvatting'
@@ -453,9 +487,23 @@ try {
         $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-timeout.md'
         Set-FakeAz -Handler (New-BuildHandler -RunningPolls 100000)
         $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'd')) }
-        Assert-True ($captured.Error -match 'langer dan 270 minuten') 'tijdslimiet: bouwtijd 240 plus 30 minuten'
+        Assert-True ($captured.Error -match 'langer dan 210 minuten') 'tijdslimiet: bouwtijd 180 plus 30 minuten'
         Assert-True ((Get-FirstCallIndex 'image builder cancel') -gt 0) 'de run wordt geannuleerd'
         Assert-True ($script:ShowCount -le 400) 'het aantal metingen is begrensd'
+    }
+
+    Invoke-ImageTest -Name 'Build: de wachttijd is nooit langer dan wat de bouwstap nog heeft; daarna wordt de build geannuleerd' -Action {
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-deadline.md'
+        Set-FakeAz -Handler (New-BuildHandler -RunningPolls 100000)
+        $context = New-TestContext -WorkDirectory (Join-Path $work 'd2')
+        Assert-Equal ($script:BuildStepTimeoutMinutes - $script:BuildStepReserveMinutes) ([int] ($context.DeadlineUtc - $context.StartedUtc).TotalMinutes) 'het einde van de run is de bouwstap min de reserve'
+        # Een stap die lang over de voorbereiding deed: er zijn nog ongeveer 55 minuten over, minder dan de 210 van de configuratie.
+        $script:Now = $script:Now.AddMinutes(200)
+        $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context }
+        Assert-True ($captured.Error -match 'langer dan (5[0-5]) minuten en is geannuleerd') "de wachttijd is hoogstens de tijd die over was, niet 210: $($captured.Error)"
+        Assert-True ((Get-FirstCallIndex 'image builder cancel') -gt 0) 'de run wordt geannuleerd, nog binnen de tijd van de stap'
+        Assert-True ($script:ShowCount -le 70) 'het wachten stopte binnen een uur'
+        Assert-True ($null -eq $script:RunDeadlineUtc) 'het einde van de run blijft niet hangen voor een volgende run'
     }
 
     Invoke-ImageTest -Name 'Build: de tests na de build staan uit zolang postBuild.enabled niet true is' -Action {
@@ -709,8 +757,8 @@ try {
         Assert-True ($summary -match 'Container Instance: aanwezig voor het verwijderen: ja; daarna: nog aanwezig \(1\)') 'de Container Instance blijft staan'
         Assert-True ($summary -match 'Opruimen van sjabloon, Container Instance en IT_-groep: NIET geslaagd') 'de samenvatting zegt dat het opruimen niet slaagde'
         Assert-True ($summary -match 'slot op de resource group van het bouwnetwerk kan het opruimen van de Container Instance blokkeren') 'de samenvatting noemt het slot als mogelijke oorzaak'
-        Assert-True ($summary.Contains('Microsoft.ContainerInstance/containerGroups/delete: MISLUKT (Conflict: ScopeLocked')) 'de mislukte actie met de reden uit het logboek'
-        Assert-True ($summary -match 'rg-rise-aibnet/providers/Microsoft\.Network/virtualNetworks/vnet-rise-aib') 'de reden noemt het scope zonder ID''s'
+        Assert-True ($summary.Contains('Microsoft.ContainerInstance/containerGroups/delete: MISLUKT (Conflict: foutcode(s): ScopeLocked)')) 'de mislukte actie met de HTTP-status en de foutcode uit het logboek'
+        Assert-True ($summary -notmatch 'vnet-rise-aib|cannot perform delete|following scope') 'de tekst van het logboek staat er niet in, ook niet het scope'
         Assert-True (-not (Test-TextContainsGuid -Text $summary)) 'geen ID''s in de samenvatting'
     }
 
@@ -722,20 +770,28 @@ try {
         Assert-Equal (-1) (Get-FirstCallIndex 'group delete') 'niets verwijderd'
     }
 
-    Invoke-ImageTest -Name 'Herstelrun: alleen objecten van het project, met de tag en ouder dan het aantal uren' -Action {
+    Invoke-ImageTest -Name 'Herstelrun: alleen objecten van het project, met de tags die bij de naam passen en ouder dan het aantal uren' -Action {
         $summaryFile = Join-Path $work 'summary-left.md'
         $env:GITHUB_STEP_SUMMARY = $summaryFile
         Reset-FakeClock
         $old = $baseTime.AddHours(-10).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
         $young = $baseTime.AddHours(-1).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
         $groups = @(
-            [ordered]@{ name = 'rg-riseproof-image-1'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-created-utc' = $old } },
-            [ordered]@{ name = 'rg-riseproof-image-2'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-created-utc' = $young } },
-            [ordered]@{ name = 'rg-riseproof-image-3'; tags = [ordered]@{ 'rise-created-utc' = $old } },
-            [ordered]@{ name = 'rg-riseproof-image-4'; tags = [ordered]@{ 'rise-owner' = 'rise' } },
-            [ordered]@{ name = 'rg-van-een-ander'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-created-utc' = $old } },
-            [ordered]@{ name = "IT_rg-riseproof-image-9_it-rise_$stagingId"; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-created-utc' = $old } },
-            [ordered]@{ name = 'IT_rg-ander_it_x'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-created-utc' = $old } }
+            [ordered]@{ name = 'rg-riseproof-image-1'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '1'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = 'rg-riseproof-image-2'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '2'; 'rise-created-utc' = $young } },
+            [ordered]@{ name = 'rg-riseproof-image-3'; tags = [ordered]@{ 'rise-run' = '3'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = 'rg-riseproof-image-4'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '4' } },
+            [ordered]@{ name = 'rg-riseproof-image-5'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = 'rg-riseproof-image-6'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '99'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = 'rg-riseproof-image-7'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '7'; 'rise-created-utc' = 'gisteren' } },
+            [ordered]@{ name = 'rg-riseproof-image-abc'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = 'abc'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = 'rg-riseproof-image-12-x'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '12'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = 'rg-riseproof-image-13'; tags = $null },
+            [ordered]@{ name = 'rg-van-een-ander'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '1'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = "IT_rg-riseproof-image-9_it-rise_$stagingId"; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '9'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = "IT_rg-riseproof-image-8_it-rise_$stagingId"; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '77'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = "IT_rg-riseproof-image-10_it-rise_$stagingId"; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = 'IT_rg-ander_it_x'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '5'; 'rise-created-utc' = $old } }
         )
         $script:Alive = @{}
         foreach ($group in $groups) { $script:Alive[$group.name] = $true }
@@ -753,22 +809,192 @@ try {
         Invoke-LeftoverCleanup -OlderThanHours 3 -Sleep { param($s) $script:Now = $script:Now.AddSeconds($s) } -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now } *>&1 | Out-Null
         $deleted = @($script:CallArgs | Where-Object { $_[0] -eq 'group' -and $_[1] -eq 'delete' } | ForEach-Object { Get-OptionValue -Arguments $_ -Name '--name' })
         Assert-Equal 2 $deleted.Count 'twee objecten verwijderd'
-        Assert-True ($deleted -contains 'rg-riseproof-image-1') 'de oude groep met de tag'
-        Assert-True ($deleted -contains "IT_rg-riseproof-image-9_it-rise_$stagingId") 'de achtergebleven staging-groep met de tag'
-        foreach ($untouched in 'rg-riseproof-image-2', 'rg-riseproof-image-3', 'rg-riseproof-image-4', 'rg-van-een-ander', 'IT_rg-ander_it_x') {
+        Assert-True ($deleted -contains 'rg-riseproof-image-1') 'de oude groep met alle tags'
+        Assert-True ($deleted -contains "IT_rg-riseproof-image-9_it-rise_$stagingId") 'de achtergebleven staging-groep met alle tags'
+        foreach ($untouched in 'rg-riseproof-image-2', 'rg-riseproof-image-3', 'rg-riseproof-image-4', 'rg-riseproof-image-5', 'rg-riseproof-image-6', 'rg-riseproof-image-7',
+            'rg-riseproof-image-abc', 'rg-riseproof-image-12-x', 'rg-riseproof-image-13', 'rg-van-een-ander', 'IT_rg-ander_it_x', "IT_rg-riseproof-image-8_it-rise_$stagingId", "IT_rg-riseproof-image-10_it-rise_$stagingId") {
             Assert-True ($deleted -notcontains $untouched) "$untouched blijft staan"
         }
         $summary = Get-Content -LiteralPath $summaryFile -Raw
         Assert-True (-not (Test-TextContainsGuid -Text $summary)) 'geen ID''s in de samenvatting'
         Assert-True ($summary -match 'jonger dan 3 uur') 'de samenvatting zegt waarom iets is overgeslagen'
+        Assert-True ($summary -match 'rg-riseproof-image-3 heeft de tag rise-owner=rise niet') 'zonder eigenaarstag blijft een groep staan'
+        Assert-True ($summary -match 'rg-riseproof-image-4 heeft geen leesbare tag rise-created-utc') 'zonder leeftijd blijft een groep staan'
+        Assert-True ($summary -match 'rg-riseproof-image-7 heeft geen leesbare tag rise-created-utc') 'een onleesbare leeftijd telt als geen leeftijd'
+        Assert-True ($summary -match 'tag rise-run van rg-riseproof-image-5 past niet bij de naam') 'zonder rise-run blijft een groep staan'
+        Assert-True ($summary -match 'tag rise-run van rg-riseproof-image-6 past niet bij de naam') 'met de rise-run van een andere run blijft een groep staan'
+        Assert-True ($summary -match 'niet de naam van een groep van een run') 'een naam die niet de vorm van een groep van een run heeft, blijft staan'
 
         $script:Alive = @{}
         foreach ($group in $groups) { $script:Alive[$group.name] = $true }
         Invoke-LeftoverCleanup -OlderThanHours 0 -Sleep { param($s) $script:Now = $script:Now.AddSeconds($s) } -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now } *>&1 | Out-Null
         $everything = @($script:CallArgs | Where-Object { $_[0] -eq 'group' -and $_[1] -eq 'delete' } | ForEach-Object { Get-OptionValue -Arguments $_ -Name '--name' })
-        Assert-True ($everything -contains 'rg-riseproof-image-2' -and $everything -contains 'rg-riseproof-image-4') 'met 0 uur telt de leeftijd niet'
+        Assert-True ($everything -contains 'rg-riseproof-image-2') 'met 0 uur telt de leeftijd niet'
+        Assert-True ($everything -notcontains 'rg-riseproof-image-4' -and $everything -notcontains 'rg-riseproof-image-7') 'maar een leesbare leeftijd is er altijd bij nodig, ook met 0 uur'
         Assert-True ($everything -notcontains 'rg-riseproof-image-3' -and $everything -notcontains 'rg-van-een-ander') 'zonder tag of voorvoegsel blijft het staan'
         Assert-Throws { Invoke-LeftoverCleanup -OlderThanHours 5000 } 'tussen 0 en 720' 'het aantal uren is begrensd'
+    }
+
+    Invoke-ImageTest -Name 'Build: de groepen van de galleries en het bouwnetwerk moeten van de installatie zijn voordat er iets naartoe gaat' -Action {
+        $cases = @(
+            @{ Name = 'zonder rise-purpose'; Tags = @{ 'rg-rise-gallery-primary' = [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise' } }; Expect = 'rg-rise-gallery-primary.*de tag rise-purpose ontbreekt \(verwacht: gallery\)' },
+            @{ Name = 'zonder rise-owner'; Tags = @{ 'rg-rise-gallery-standby' = [ordered]@{ 'rise-purpose' = 'gallery' } }; Expect = 'rg-rise-gallery-standby.*de tag rise-owner=rise ontbreekt' },
+            @{ Name = 'zonder tags'; Tags = @{ 'rg-rise-aibnet' = $null }; Expect = 'rg-rise-aibnet.*de tag rise-owner=rise ontbreekt; de tag rise-purpose ontbreekt \(verwacht: image-network\)' },
+            @{ Name = 'met het doel van een ander soort groep'; Tags = @{ 'rg-rise-aibnet' = [ordered]@{ 'rise-owner' = 'rise'; 'rise-purpose' = 'gallery' } }; Expect = 'rg-rise-aibnet.*de tag rise-purpose is gallery en moet image-network zijn' },
+            @{ Name = 'met een eigenaar die geen rise is'; Tags = @{ 'rg-rise-gallery-primary' = [ordered]@{ 'rise-owner' = 'iemand-anders'; 'rise-purpose' = 'gallery' } }; Expect = 'rg-rise-gallery-primary.*de tag rise-owner=rise ontbreekt' }
+        )
+        $number = 0
+        foreach ($case in $cases) {
+            $number++
+            $env:GITHUB_STEP_SUMMARY = Join-Path $work "summary-provenance-$number.md"
+            Set-FakeAz -Handler (New-BuildHandler -GroupTags $case.Tags)
+            $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work "pv$number")) }
+            Assert-True ($captured.Error -match 'niet zoals de eenmalige installatie hem maakt') "$($case.Name): de melding legt uit wat er mist"
+            Assert-True ($captured.Error -match $case.Expect) "$($case.Name): de melding noemt de groep en de tag: $($captured.Error)"
+            Assert-Equal (-1) (Get-FirstCallIndex 'deployment group create') "$($case.Name): er is niets naar een groep geschreven"
+            Assert-Equal (-1) (Get-FirstCallIndex 'group create') "$($case.Name): er is geen groep gemaakt"
+            Assert-Equal (-1) (Get-FirstCallIndex 'image builder run') "$($case.Name): de build is niet gestart"
+        }
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-provenance-free.md'
+        Set-FakeAz -Handler (New-BuildHandler -GroupTags @{ 'rg-rise-gallery-primary' = [ordered]@{ 'rise-owner' = 'rise'; 'rise-purpose' = 'Geheime tekst van iemand' } })
+        $free = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'pvfree')) }
+        Assert-True ($free.Error -match 'de tag rise-purpose is \(andere waarde, niet getoond\) en moet gallery zijn') 'een andere waarde wordt niet getoond'
+        Assert-True ($free.Error -notmatch 'Geheime') 'vrije tekst uit een tag komt niet in de melding'
+    }
+
+    Invoke-ImageTest -Name 'Build: de groep van de run wordt alleen gemaakt als hij nog niet bestaat en wordt nooit overgenomen' -Action {
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-existing-run-group.md'
+        Set-FakeAz -Handler (New-BuildHandler)
+        $script:Existing[$runGroup] = $true
+        $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'rg1')) }
+        Assert-True ($captured.Error -match 'bestaat al.*neemt een bestaande groep niet over') 'een duidelijke melding: geen overname'
+        Assert-Equal (-1) (Get-FirstCallIndex 'group create') 'az group create is niet aangeroepen: dat zou de tags van een bestaande groep wijzigen'
+        Assert-Equal 3 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'het sjabloon is niet uitgerold'
+        Assert-Equal (-1) (Get-FirstCallIndex 'image builder run') 'de build is niet gestart'
+        Assert-Equal (-1) (Get-FirstCallIndex 'group delete') 'er is niets verwijderd'
+
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-wrong-run-tags.md'
+        Set-FakeAz -Handler (New-BuildHandler -GroupTags @{ $runGroup = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '5' } })
+        $wrong = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'rg2')) }
+        Assert-True ($wrong.Error -match 'na het maken niet de tags van deze run.*hoort bij een andere run') 'tags die niet van deze run zijn, worden na het maken herkend'
+        Assert-Equal 3 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'het sjabloon wordt niet in zo''n groep uitgerold'
+        Assert-Equal (-1) (Get-FirstCallIndex 'image builder run') 'de build is niet gestart'
+        Assert-True ($wrong.Error -notmatch '\b5\b') 'de waarde van een tag komt niet in de melding'
+    }
+
+    function New-ScriptedShowHandler {
+        param([string[]] $State)
+
+        $script:ScriptedStates = [System.Collections.Generic.Queue[string]]::new()
+        foreach ($item in $State) { $script:ScriptedStates.Enqueue($item) }
+        $script:LastScripted = $State[$State.Count - 1]
+        $script:ScriptedBase = New-BuildHandler
+        $script:Existing[$runGroup] = $true
+        $script:RunStarted = $true
+        return {
+            param($Command, $Arguments)
+            if ($Command -eq 'image builder show') {
+                $current = if ($script:ScriptedStates.Count -gt 0) { $script:ScriptedStates.Dequeue() } else { $script:LastScripted }
+                $template = [ordered]@{
+                    name = 'it-rise'
+                    exactStagingResourceGroup = "/subscriptions/$subscription/resourceGroups/$stagingName"
+                    source = [ordered]@{ type = 'PlatformImage'; exactVersion = '26200.1234.5678' }
+                }
+                if ($current) {
+                    $template['lastRunStatus'] = [ordered]@{ runState = $current; runSubState = 'Customizing'; message = ''; startTime = $script:Now.AddMinutes(-30).ToString('o') }
+                }
+                return New-Answer -Json ($template | ConvertTo-Json -Depth 8 -Compress)
+            }
+            & $script:ScriptedBase $Command $Arguments
+        }
+    }
+
+    Invoke-ImageTest -Name 'Opruimen van de run: een lopende build wordt eerst geannuleerd en het sjabloon pas verwijderd na een eindstatus' -Action {
+        $summaryFile = Join-Path $work 'summary-cancel-first.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        Reset-FakeClock
+        Set-FakeAz -Handler (New-ScriptedShowHandler -State @('Running', 'Running', 'Canceling', 'Canceled'))
+        $captured = Invoke-Capture -Action { Invoke-RunCleanup -RunId '1234567890' -ActivityDelaySeconds 0 -Sleep { param($s) $script:Now = $script:Now.AddSeconds($s) } -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now } }
+        Assert-Equal '' $captured.Error 'het opruimen slaagt'
+        $cancel = Get-FirstCallIndex 'image builder cancel'
+        $delete = Get-FirstCallIndex 'image builder delete'
+        $groupDelete = Get-FirstCallIndex 'group delete'
+        Assert-True ($cancel -gt 0 -and $delete -gt $cancel -and $groupDelete -gt $delete) 'eerst annuleren, dan het sjabloon, dan de groep'
+        Assert-Equal 1 @($script:Calls | Where-Object { $_ -eq 'image builder cancel' }).Count 'een aanvraag om te annuleren'
+        $showsBetween = @(for ($i = $cancel + 1; $i -lt $delete; $i++) { if ($script:Calls[$i] -eq 'image builder show') { $i } })
+        Assert-True ($showsBetween.Count -ge 2) 'tussen annuleren en verwijderen wordt de status gelezen tot er een eindstatus is'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match 'de build draaide nog \(staat Running\)\. Annuleren aangevraagd: ja; eindstatus: Canceled') 'de samenvatting meldt het annuleren en de eindstatus'
+        Assert-True ($summary -match 'Opruimen van sjabloon, Container Instance en IT_-groep: geslaagd') 'en dat het opruimen slaagde'
+
+        Reset-FakeClock
+        Set-FakeAz -Handler (New-ScriptedShowHandler -State @('Canceling', 'Canceled'))
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-canceling.md'
+        $second = Invoke-Capture -Action { Invoke-RunCleanup -RunId '1234567890' -ActivityDelaySeconds 0 -Sleep { param($s) $script:Now = $script:Now.AddSeconds($s) } -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now } }
+        Assert-Equal '' $second.Error 'ook een build die al wordt geannuleerd, wordt opgeruimd'
+        Assert-Equal (-1) (Get-FirstCallIndex 'image builder cancel') 'een build in de staat Canceling krijgt geen tweede aanvraag'
+        Assert-True ((Get-FirstCallIndex 'image builder delete') -gt 0) 'het sjabloon wordt daarna verwijderd'
+
+        foreach ($quiet in @(@('Succeeded'), @('Failed'), @('Canceled'), @('PartiallySucceeded'), @(''))) {
+            Reset-FakeClock
+            Set-FakeAz -Handler (New-ScriptedShowHandler -State $quiet)
+            $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-quiet.md'
+            $done = Invoke-Capture -Action { Invoke-RunCleanup -RunId '1234567890' -ActivityDelaySeconds 0 -Sleep { param($s) $script:Now = $script:Now.AddSeconds($s) } -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now } }
+            Assert-Equal '' $done.Error "een sjabloon in de staat '$($quiet[0])' wordt opgeruimd"
+            Assert-Equal (-1) (Get-FirstCallIndex 'image builder cancel') "geen annuleren bij de staat '$($quiet[0])' (een eindstatus of een build die nooit liep)"
+            Assert-True ((Get-FirstCallIndex 'image builder delete') -gt 0) "het sjabloon in de staat '$($quiet[0])' wordt verwijderd"
+        }
+    }
+
+    Invoke-ImageTest -Name 'Opruimen van de run: heeft de build na het annuleren geen eindstatus, dan blijft het sjabloon en de groep staan en mislukt de stap' -Action {
+        $summaryFile = Join-Path $work 'summary-cancel-stuck.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        Reset-FakeClock
+        Set-FakeAz -Handler (New-ScriptedShowHandler -State @('Running', 'Canceling'))
+        $captured = Invoke-Capture -Action { Invoke-RunCleanup -RunId '1234567890' -CancelWaitMinutes 3 -ActivityDelaySeconds 0 -Sleep { param($s) $script:Now = $script:Now.AddSeconds($s) } -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now } }
+        Assert-True ($captured.Error -match 'achtergebleven') 'de stap faalt'
+        Assert-True ((Get-FirstCallIndex 'image builder cancel') -gt 0) 'er is wel geannuleerd'
+        Assert-Equal (-1) (Get-FirstCallIndex 'image builder delete') 'het sjabloon is niet verwijderd terwijl de build nog draaide'
+        Assert-Equal (-1) (Get-FirstCallIndex 'group delete') 'de groep van de run blijft staan'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match 'is NIET verwijderd: de build had na het annuleren geen eindstatus') 'de samenvatting zegt waarom'
+        Assert-True ($summary -match 'eindstatus: nog geen na') 'en dat er geen eindstatus kwam'
+        Assert-True ($summary -match 'NIET opgeruimd: sjabloon it-rise: de build draait nog na het annuleren') 'en wat er blijft staan'
+    }
+
+    Invoke-ImageTest -Name 'Opruimen van de run: een groep die niet van deze run is, wordt niet aangeraakt' -Action {
+        $cases = @(
+            @{ Name = 'met de rise-run van een andere run'; Tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '999' }; Expect = 'hoort bij een andere run' },
+            @{ Name = 'zonder rise-run'; Tags = [ordered]@{ 'rise-owner' = 'rise' }; Expect = 'de tag rise-run ontbreekt' },
+            @{ Name = 'zonder rise-owner'; Tags = [ordered]@{ 'rise-run' = '1234567890' }; Expect = 'de tag rise-owner=rise ontbreekt' },
+            @{ Name = 'zonder tags'; Tags = $null; Expect = 'de tag rise-owner=rise ontbreekt' }
+        )
+        $number = 0
+        foreach ($case in $cases) {
+            $number++
+            $summaryFile = Join-Path $work "summary-refuse-$number.md"
+            $env:GITHUB_STEP_SUMMARY = $summaryFile
+            Reset-FakeClock
+            Set-FakeAz -Handler (New-BuildHandler -GroupTags @{ $runGroup = $case.Tags })
+            $script:Existing[$runGroup] = $true
+            $script:RunStarted = $true
+            $captured = Invoke-Capture -Action { Invoke-RunCleanup -RunId '1234567890' -ActivityDelaySeconds 0 }
+            Assert-True ($captured.Error -match 'niet de tags van deze run') "$($case.Name): de stap weigert"
+            Assert-True ($captured.Error -match $case.Expect) "$($case.Name): de melding noemt wat er mist"
+            foreach ($forbidden in 'group delete', 'image builder delete', 'image builder cancel', 'vm delete') {
+                Assert-Equal (-1) (Get-FirstCallIndex $forbidden) "$($case.Name): geen aanroep van $forbidden"
+            }
+            Assert-True ((Get-Content -LiteralPath $summaryFile -Raw) -match 'GEWEIGERD') "$($case.Name): de samenvatting meldt de weigering"
+        }
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-refuse-unreadable.md'
+        Set-FakeAz -Handler {
+            param($Command, $Arguments)
+            if ($Command -eq 'group show') { return New-Answer -ExitCode 1 -Error "ERROR: (AuthorizationFailed) The client '$stagingId' does not have authorization" }
+            return $null
+        }
+        $unreadable = Invoke-Capture -Action { Invoke-RunCleanup -RunId '1234567890' -ActivityDelaySeconds 0 }
+        Assert-True ($unreadable.Error -match 'niet te lezen.*Er is niets verwijderd') 'een groep die niet te lezen is, wordt ook niet verwijderd'
+        Assert-Equal (-1) (Get-FirstCallIndex 'group delete') 'niets verwijderd'
     }
 
     Invoke-ImageTest -Name 'Opruimen: de pipeline verwijdert alleen groepen met het voorvoegsel van het project' -Action {

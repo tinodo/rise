@@ -5,7 +5,10 @@ name: Image build (Azure)
 # Mode check leest en valideert alleen: er wordt niets gemaakt en er zijn geen kosten. Draai die eerst, voordat een build draait.
 # De Azure-job start pas na goedkeuring van de eigenaar in de environment azure-proof. Die environment laat alleen
 # de branch main toe, dus deze workflow draait alleen na een merge. Er is geen opgeslagen wachtwoord: de aanmelding
-# gebruikt OpenID Connect. Alle uitvoer van az gaat door image/build/Invoke-AzSafe.ps1, dat ID's uit het log houdt.
+# gebruikt OpenID Connect.
+# Alle uitvoer van az gaat door image/build/Invoke-AzSafe.ps1: dat toont van een foutmelding alleen foutcodes van een toegestane lijst, en
+# houdt ID's uit het log. De actie azure/login loopt niet door dat script. Daarom maskeert een stap vóór de aanmelding de drie ID's
+# (client, tenant en subscription) in elke vorm; wat de actie zelf afdrukt staat in image/build/README.md.
 # De tests na de build (test-VM, probe en aanvalstest) draaien alleen als postBuild.enabled in de configuratie op true staat.
 # Deze workflow uploadt geen artifacts: de repository is publiek en iedereen kan ze lezen.
 
@@ -69,7 +72,10 @@ jobs:
     name: Azure
     needs: offline
     runs-on: windows-latest
-    timeout-minutes: 420
+    # Een job op een door GitHub gehoste runner draait hoogstens 360 minuten. De bouwstap (270) en de opruimstap (80) passen daarin;
+    # de run eindigt zelf 15 minuten voor het einde van de bouwstap. De getallen staan ook in image/build/ImageBuild.Lib.ps1 en het schema;
+    # image/tests/Test-BuildWorkflow.ps1 controleert dat ze bij elkaar passen.
+    timeout-minutes: 360
     environment: azure-proof
     permissions:
       id-token: write
@@ -88,6 +94,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Maskeer de ID's in het log, voor de aanmelding
+        shell: pwsh
+        env:
+          RISE_ID_CLIENT: ${{ secrets.AZURE_CLIENT_ID }}
+          RISE_ID_TENANT: ${{ secrets.AZURE_TENANT_ID }}
+          RISE_ID_SUBSCRIPTION: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: ./image/build/Add-LogMask.ps1 -EnvironmentVariable RISE_ID_CLIENT, RISE_ID_TENANT, RISE_ID_SUBSCRIPTION
+
       - name: Meld aan bij Azure met OpenID Connect
         id: login
         uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
@@ -95,11 +109,12 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          mask-client-id: true
 
       - name: Bouw het image
         if: ${{ inputs.mode == 'build' }}
         shell: pwsh
-        timeout-minutes: 360
+        timeout-minutes: 270
         run: |
           $arguments = @{
             Config = $env:INPUT_CONFIG
@@ -139,6 +154,6 @@ jobs:
       - name: Ruim het sjabloon en de resource groups van deze run op
         if: ${{ always() && steps.login.outcome == 'success' && inputs.mode == 'build' }}
         shell: pwsh
-        timeout-minutes: 120
+        timeout-minutes: 80
         run: |
           ./image/build/Invoke-ImageCleanup.ps1 -Mode Run -RunId $env:GITHUB_RUN_ID -RunAttempt ([int] $env:GITHUB_RUN_ATTEMPT)

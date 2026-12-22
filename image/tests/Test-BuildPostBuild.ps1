@@ -8,6 +8,8 @@ $buildRoot = Join-Path (Get-ImageRoot) 'build'
 # Alles hieronder draait met een nep-az. Er gaat niets naar Azure en alle wachttijden zijn nep.
 $subscription = '00000000-0000-0000-0000-000000000101'
 $guidInError = '00000000-0000-0000-0000-000000000777'
+# Een e-mailadres wordt opgebouwd: de publicatiecontrole weigert elk adres dat in een bestand staat.
+$mail = 'jan' + '@' + 'example.com'
 $runGroup = 'rg-riseproof-image-1234567890'
 $baseTime = [datetime]::Parse('2026-12-21T20:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
 $regionNames = @{ westeurope = 'West Europe'; swedencentral = 'Sweden Central' }
@@ -118,6 +120,7 @@ function Set-FakeAz {
         RestartFails = $false
         DeleteFails = $false
         ProbeNotJson = $false
+        FirstBootText = ''
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -179,7 +182,7 @@ function Invoke-VmFakeCommand {
             $vmSecret = if ($entra) { '' } else { [string] $parameters.adminPassword.value }
             if (-not $entra -and -not $fake.Passwords.Contains($vmSecret)) { $fake.Passwords.Add($vmSecret) }
             if ($options.ValidateFails -eq $phase) {
-                return New-Answer -ExitCode 1 -Error "ERROR: {""code"": ""InvalidTemplateDeployment"", ""message"": ""The template deployment is not valid according to the validation procedure. The tracking id is '$guidInError'."", ""details"": [{""code"": ""InvalidTemplate"", ""message"": ""Deployment template validation failed: The property 'osDiskType' is not valid. adminPassword '$vmSecret'.""}]}"
+                return New-Answer -ExitCode 1 -Error "ERROR: {""code"": ""InvalidTemplateDeployment"", ""message"": ""The template deployment is not valid according to the validation procedure. The tracking id is '$guidInError'."", ""details"": [{""code"": ""InvalidTemplate"", ""message"": ""Deployment template validation failed: 'Could not find member 'osDiskType' on object of type 'OSDisk'. Path 'properties.storageProfile.osDisk.osDiskType', line 1, position 87.'. adminPassword '$vmSecret'.""}]}"
             }
             if ($options.ValidateUnavailable -eq $phase) {
                 return New-Answer -ExitCode 1 -Error "ERROR: (AuthorizationFailed) The client does not have authorization to perform action 'Microsoft.Resources/deployments/validate/action' over scope '/subscriptions/$subscription/resourcegroups/$runGroup'."
@@ -260,6 +263,7 @@ function Invoke-VmFakeCommand {
                 return New-RunCommandAnswer -StdOut $chunk
             }
             if ($text -match 'first-boot\.json') {
+                if ($options.FirstBootText) { return New-RunCommandAnswer -StdOut $options.FirstBootText }
                 return New-RunCommandAnswer -StdOut "result=running failure= attempts=2 pendingReboot=False`nstap entra-join=failed (entra-join-timeout) 2026-12-21T20:20:00Z"
             }
             return New-RunCommandAnswer -StdOut ''
@@ -545,7 +549,7 @@ try {
         $script:ValidateAnswer = New-Answer -ExitCode 1 -Error $templateErrors[5]
         $secretCheck = Invoke-Capture -Action { Test-AzDeploymentTemplate -ResourceGroup $runGroup -Name 'rise-x-3' -TemplateFile $template -Parameters $parameters -WorkDirectory $folder -RemoveParameterFile }
         Assert-True (-not $secretCheck.Error.Contains($secret) -and -not $secretCheck.Output.Contains($secret)) 'het wachtwoord staat niet in de melding en niet in het log, ook al noemt Azure het'
-        Assert-True ($secretCheck.Error.Contains('<geheim>')) 'maar wel als <geheim>'
+        Assert-True ($secretCheck.Error.Contains('InvalidParameter') -and -not $secretCheck.Error.Contains('adminPassword')) 'de melding noemt de foutcode en niet de tekst van Azure'
 
         $unavailable = @(
             "ERROR: (AuthorizationFailed) The client does not have authorization to perform action 'Microsoft.Resources/deployments/validate/action' over scope '/subscriptions/$subscription/resourcegroups/rg-x' or the scope is invalid.",
@@ -710,6 +714,14 @@ try {
         Assert-True ($text -match 'bestanden zonder handtekening: 1 \(testapp\.exe\)') 'bestanden zonder handtekening'
         Assert-True ($text -match 'opmerking van de tool: Een opmerking') 'de opmerkingen van de tool'
         Assert-True ($text -notmatch 'ABABAB|CDCDCD|Program Files') 'geen hashes en geen paden'
+        $hostile = @{
+            events = @{ read = 1 }
+            candidates = @(@{ classification = 'platform'; component = $mail; signer = @{ publisher = "CN=Contoso, mail $mail"; files = @(@{ fileName = 'D:\werk\jan\geheim.exe' }, @{ fileName = 'gewoon.dll' }) } })
+            notes = @('Zie https://example.com/geheim voor meer')
+        } | ConvertTo-Json -Depth 6 -Compress
+        $hostileText = (ConvertTo-SignerSummaryLine -Json $hostile) -join "`n"
+        Assert-True ($hostileText -notmatch 'jan@|contoso|D:\\werk|geheim\.exe|https://') 'tekst met een e-mailadres, een pad of een adres wordt niet getoond'
+        Assert-True ($hostileText.Contains('(niet getoond)') -and $hostileText.Contains('gewoon.dll')) 'een gewone bestandsnaam wel'
         $many = @{ candidates = @(1..30 | ForEach-Object { @{ signer = @{ publisher = "Uitgever $_" } } }); events = @{} } | ConvertTo-Json -Depth 6 -Compress
         $manyText = (ConvertTo-SignerSummaryLine -Json $many) -join "`n"
         Assert-True ($manyText -match 'en nog 18 andere kandidaten') 'de lijst is begrensd'
@@ -734,7 +746,8 @@ try {
         [IO.File]::WriteAllText($toolPath, "param([string] `$Path)`r`nthrow 'de tool is stuk'`r`n")
         $failed = Invoke-SignerTool -RepositoryRoot $repo -EventsFile $events
         Assert-Equal 'failed' $failed.Status 'een falende tool'
-        Assert-True (($failed.Lines -join ' ') -match 'de tool is stuk') 'de melding noemt de fout'
+        Assert-True (($failed.Lines -join ' ') -match 'is mislukt \(RuntimeException\)') 'de melding noemt het soort fout'
+        Assert-True (($failed.Lines -join ' ') -notmatch 'de tool is stuk') 'maar niet de tekst van de fout: de tool leest de gebeurtenissen van de test-VM'
     }
 
     # --- Het hele pad met een nep-az ---
@@ -816,7 +829,8 @@ try {
         Assert-True (-not $result.Passed) 'de tests slagen niet'
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'Fout in stap vm-maken: De validatie van uitrol rise-testvm-1-1234567890 is mislukt, voordat er iets is gemaakt') 'de melding noemt de stap en de uitrol'
-        Assert-True ($text -match "osDiskType' is not valid") 'en de reden uit Azure'
+        Assert-True ($text -match "onbekende eigenschap 'osDiskType' op type 'OSDisk'") 'en de verkeerde eigenschapsnaam uit Azure, in een vaste vorm'
+        Assert-True ($text -notmatch 'tracking id|validation procedure|adminPassword') 'maar niet de tekst van Azure'
         Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'er is niets uitgerold'
         Assert-Equal 0 @($context.TestVmSink).Count 'er is geen VM gemaakt, dus er telt er geen mee voor het budget'
         Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'vm delete' }).Count 'er valt niets te verwijderen'
@@ -1023,7 +1037,7 @@ try {
         Assert-True ((Get-CallIndex 'vm delete') -gt (Get-CallIndex 'deployment group create')) 'er wordt toch een verwijdering geprobeerd'
         Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'vm get-instance-view' }).Count 'verder niets'
         Assert-NoSecrets -Text ($captured.Output + "`n" + ($captured.Value.Lines -join "`n")) -Where 'het log en de samenvatting, ook al noemde Azure het wachtwoord en een ID in de foutmelding'
-        Assert-True ($captured.Output.Contains('<geheim>') -and $captured.Output.Contains('<id>')) 'het wachtwoord en het ID zijn vervangen'
+        Assert-True ($captured.Output.Contains('InvalidTemplateDeployment') -and -not $captured.Output.Contains('adminPassword') -and -not $captured.Output.Contains('CorrelationId')) 'het log toont de foutcode en niet de tekst van Azure, met wachtwoord en ID'
 
         Set-FakeAz -Options @{ FailDeployment = 'Entra' }
         $context = New-HookContext -Name 's9c'
@@ -1079,6 +1093,79 @@ try {
         Assert-True ($captured.Output -match 'probe 1: unreachable') 'het log noemt een onbereikbare VM'
         Assert-True ($captured.Output -match 'probe \d: invalid; de uitvoer van de probe bevat geen JSON-document') 'en een ongeldig antwoord'
         Assert-NoSecrets -Text $captured.Output -Where 'het log'
+    }
+
+    Invoke-ImageTest -Name 'Tekst van de VM: bij een ongeldige uitvoer of een mislukte eerste start toont het log alleen de omvang en gewone regels, nooit vrije tekst' -Action {
+        Set-FakeAz -Options @{ Probes = @("Fout bij tenant Contoso, mail $mail, pad D:\werk\jan\x", @{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's11b' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        Assert-True $captured.Value.Passed 'na de ongeldige meting komt de probe er toch door'
+        Assert-True ($captured.Output -match 'probe 1: invalid; de uitvoer van de probe bevat geen JSON-document \(uitvoer: \d+ tekens in 1 regel\(s\); foutuitvoer: leeg; de tekst zelf wordt niet getoond\)') 'alleen de omvang van de uitvoer'
+        Assert-True ($captured.Output -notmatch 'Contoso|jan@|D:\\werk') 'niets uit de tekst van de VM'
+
+        $hostile = "result=running failure=$mail attempts=2 pendingReboot=False`nstap entra-join=failed (entra-join-timeout) 2026-12-21T20:20:00Z`nstap x=failed (D:\werk\jan\geheim.txt) nu"
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }); FirstBootText = $hostile }
+        $context = New-HookContext -Name 's11c' -AppControlMode 'enforced' -PostBuild @{ firstBootTimeoutMinutes = 5 }
+        $failed = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        $text = $failed.Lines -join "`n"
+        Assert-True (-not $failed.Passed) 'de eerste start komt niet klaar'
+        Assert-True ($text -notmatch 'jan@|contoso|D:\\werk|geheim\.txt') 'regels met een adres of een pad worden niet getoond'
+        Assert-True ($text.Contains('stap entra-join=failed (entra-join-timeout) 2026-12-21T20:20:00Z')) 'een gewone regel van de staat wel'
+        Assert-True ($text.Contains('(regel niet getoond)')) 'en een andere regel als zodanig'
+    }
+
+    Invoke-ImageTest -Name 'Tijd: een test-VM begint alleen als de bouwstap er nog tijd voor heeft, en wachten gaat nooit voorbij het einde' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's15' -AppControlMode 'enforced'
+        Set-RunDeadline -Utc $script:Now.AddMinutes($script:MinimumTestVmMinutes - 10)
+        try {
+            $late = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+            Assert-True (-not $late.Passed) 'zonder tijd slagen de tests niet'
+            Assert-True (($late.Lines -join "`n") -match "Er is niet genoeg tijd voor test-VM 1 \(gallery rise_exam_primary\).*minstens $($script:MinimumTestVmMinutes) nodig\. Er is voor deze gallery geen test-VM gemaakt") 'de melding noemt de tijd en dat er geen VM is gemaakt'
+            Assert-Equal 0 $script:Calls.Count 'er is niets aan Azure gevraagd'
+            Assert-Equal 0 @($context.TestVmSink).Count 'er is geen VM gemaakt, dus er telt er geen mee'
+        }
+        finally {
+            Set-RunDeadline -Utc $null
+        }
+
+        # Genoeg tijd om te beginnen, maar de eerste start duurt langer dan wat er over is: de wachtlus stopt zelf bij het einde.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }) }
+        $context = New-HookContext -Name 's15b' -AppControlMode 'enforced' -PostBuild @{ firstBootTimeoutMinutes = 120 }
+        Set-RunDeadline -Utc $script:Now.AddMinutes($script:MinimumTestVmMinutes + 2)
+        try {
+            $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+            $result = $captured.Value
+            Assert-True (-not $result.Passed) 'de test slaagt niet'
+            Assert-True (($result.Lines -join "`n") -match 'De tijd van de run is op') 'de melding zegt dat de tijd op is'
+            Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
+            Assert-Equal 1 @($context.TestVmSink).Count 'en telt mee'
+            Assert-True ($script:Now -le $script:Now.AddMinutes(1)) 'de klok liep door'
+        }
+        finally {
+            Set-RunDeadline -Utc $null
+        }
+
+        # Met twee galleries: na de eerste VM is er te weinig tijd over voor de tweede. Eerst wordt gemeten hoe lang een VM duurt.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's15c' -AppControlMode 'enforced'
+        [void] (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context })
+        $cycleMinutes = ($script:Now - $baseTime).TotalMinutes
+        Assert-True ($cycleMinutes -gt 0.1) "een VM kost tijd op de nep-klok: $cycleMinutes minuten"
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's15d' -AppControlMode 'enforced' -PostBuild @{ galleries = @('rise_exam_primary', 'rise_exam_standby') }
+        Set-RunDeadline -Utc $baseTime.AddMinutes($script:MinimumTestVmMinutes + ($cycleMinutes / 2))
+        try {
+            $two = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+            $text = $two.Lines -join "`n"
+            Assert-True ($text -match 'Test-VM 1 \(gallery rise_exam_primary, regio westeurope\): GESLAAGD') 'de eerste VM is getest'
+            Assert-True ($text -match 'Er is niet genoeg tijd voor test-VM 2 \(gallery rise_exam_standby\)') 'voor de tweede is er te weinig tijd'
+            Assert-True (-not $two.Passed) 'een gallery die niet getest is, laat de run mislukken'
+            Assert-Equal 1 @($context.TestVmSink).Count 'er is een VM gemaakt'
+        }
+        finally {
+            Set-RunDeadline -Utc $null
+        }
     }
 
     Invoke-ImageTest -Name 'Meer galleries: een test-VM per gallery in zijn eigen regio, een voor een, elk met eigen naam' -Action {

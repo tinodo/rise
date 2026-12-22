@@ -283,6 +283,10 @@ function Invoke-PostBuildTests {
         $postProfile = New-PostBuildProfile -Config $Context.Config -RepositoryRoot $effective.RepositoryRoot
         $lines.Add("- Test-VM's: $($plans.Count) van maat $($settings.VmSize), elk in de resource group van de run met een eigen tijdelijk testnetwerk; zonder AVD-registratie")
         foreach ($plan in $plans) {
+            $remaining = Get-RunRemainingMinutes -Clock $effective.Clock
+            if ($null -ne $remaining -and $remaining -lt $script:MinimumTestVmMinutes) {
+                throw "Er is niet genoeg tijd voor test-VM $($plan.Index) (gallery $($plan.Gallery)): de bouwstap heeft nog $([int] [math]::Floor([math]::Max(0, $remaining))) minuten en een test-VM heeft er minstens $($script:MinimumTestVmMinutes) nodig. Er is voor deze gallery geen test-VM gemaakt."
+            }
             $entry = @($Context.Versions | Where-Object { $_.Gallery -ieq $plan.Gallery -and $_.Ok }) | Select-Object -First 1
             $version = if ($null -ne $entry) { [string] $entry.Version } else { '' }
             if (-not $version) {

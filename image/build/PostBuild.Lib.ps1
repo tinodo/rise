@@ -156,6 +156,37 @@ function Invoke-TimedStep {
 
 # --- De probe ---
 
+# De omvang van een tekst van de VM, voor een melding: de tekst zelf is vrije tekst en komt niet in het log.
+function Get-OutputShape {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return 'leeg'
+    }
+    $lineCount = @($Text -split "`r?`n" | Where-Object { $_.Trim() }).Count
+    return "$($Text.Length) tekens in $lineCount regel(s)"
+}
+
+# Waar in het document een fout tegen het schema zit, als pad (bij /results/naam). De rest van de melding van Test-Json kan waarden uit
+# het document bevatten en blijft weg.
+function Get-SchemaErrorLocation {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Message
+    )
+
+    $match = [regex]::Match([string] $Message, " at '(?<path>/[A-Za-z0-9_/.\[\]-]{0,100})'")
+    if ($match.Success) {
+        return " (bij $($match.Groups['path'].Value))"
+    }
+    return ''
+}
+
 function Get-JsonDocumentText {
     [CmdletBinding()]
     param(
@@ -184,14 +215,14 @@ function ConvertFrom-ProbeOutput {
 
     $json = Get-JsonDocumentText -Text $Text
     if ($null -eq $json) {
-        return [pscustomobject]@{ Valid = $false; Probe = $null; Problem = 'de uitvoer van de probe bevat geen JSON-document'; Excerpt = (Get-ShortText -Text $Text -MaxLength 120) }
+        return [pscustomobject]@{ Valid = $false; Probe = $null; Problem = 'de uitvoer van de probe bevat geen JSON-document'; Shape = (Get-OutputShape -Text $Text) }
     }
     $check = Test-JsonAgainstSchema -Json $json -SchemaFile $script:ProbeSchemaFile
     if (-not $check.Valid) {
-        $detail = if (@($check.Errors).Count -gt 0) { ': ' + (Get-ShortText -Text @($check.Errors)[0] -MaxLength 160) } else { '' }
-        return [pscustomobject]@{ Valid = $false; Probe = $null; Problem = "de uitvoer van de probe volgt probe.schema.json niet$detail"; Excerpt = (Get-ShortText -Text $Text -MaxLength 120) }
+        $detail = if (@($check.Errors).Count -gt 0) { Get-SchemaErrorLocation -Message @($check.Errors)[0] } else { '' }
+        return [pscustomobject]@{ Valid = $false; Probe = $null; Problem = "de uitvoer van de probe volgt probe.schema.json niet$detail"; Shape = (Get-OutputShape -Text $Text) }
     }
-    return [pscustomobject]@{ Valid = $true; Probe = ($json | ConvertFrom-Json); Problem = ''; Excerpt = '' }
+    return [pscustomobject]@{ Valid = $true; Probe = ($json | ConvertFrom-Json); Problem = ''; Shape = '' }
 }
 
 # ready, daarna de toestanden waarin de pipeline nog wacht of herstart, en not-ready voor een eindtoestand die niet klopt.
@@ -232,10 +263,8 @@ function Invoke-ProbeOnce {
     }
     $parsed = ConvertFrom-ProbeOutput -Text $run.StdOut
     if (-not $parsed.Valid) {
-        $detail = $parsed.Problem
-        if ($parsed.Excerpt) { $detail += " (begin van de uitvoer: $($parsed.Excerpt))" }
-        $stderr = Get-ShortText -Text $run.StdErr -MaxLength 120
-        if ($stderr) { $detail += " (foutuitvoer: $stderr)" }
+        # De tekst die de VM teruggaf wordt niet getoond: het is vrije tekst van een VM in het subscription. Alleen de omvang telt.
+        $detail = "$($parsed.Problem) (uitvoer: $($parsed.Shape); foutuitvoer: $(Get-OutputShape -Text $run.StdErr); de tekst zelf wordt niet getoond)"
         return [pscustomobject]@{ Kind = 'invalid'; Probe = $null; Detail = $detail }
     }
     return [pscustomobject]@{ Kind = (Get-ProbeKind -Probe $parsed.Probe); Probe = $parsed.Probe; Detail = '' }
@@ -308,14 +337,14 @@ function ConvertFrom-AcceptanceOutput {
 
     $json = Get-JsonDocumentText -Text $Text
     if ($null -eq $json) {
-        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = 'de uitvoer van de aanvalstest bevat geen JSON-document'; Excerpt = (Get-ShortText -Text $Text -MaxLength 120) }
+        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = 'de uitvoer van de aanvalstest bevat geen JSON-document'; Shape = (Get-OutputShape -Text $Text) }
     }
     $problem = ''
     if (Test-Path -LiteralPath $script:AcceptanceSchemaFile -PathType Leaf) {
         $check = Test-JsonAgainstSchema -Json $json -SchemaFile $script:AcceptanceSchemaFile
         if (-not $check.Valid) {
             $problem = 'de uitvoer van de aanvalstest volgt acceptance-result.schema.json niet'
-            if (@($check.Errors).Count -gt 0) { $problem += ': ' + (Get-ShortText -Text @($check.Errors)[0] -MaxLength 160) }
+            if (@($check.Errors).Count -gt 0) { $problem += Get-SchemaErrorLocation -Message @($check.Errors)[0] }
         }
     }
     $document = $null
@@ -346,9 +375,9 @@ function ConvertFrom-AcceptanceOutput {
         }
     }
     if ($problem) {
-        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = $problem; Excerpt = (Get-ShortText -Text $Text -MaxLength 120) }
+        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = $problem; Shape = (Get-OutputShape -Text $Text) }
     }
-    return [pscustomobject]@{ Valid = $true; Result = $document; Problem = ''; Excerpt = '' }
+    return [pscustomobject]@{ Valid = $true; Result = $document; Problem = ''; Shape = '' }
 }
 
 function Invoke-AcceptanceRun {
@@ -365,10 +394,7 @@ function Invoke-AcceptanceRun {
     }
     $parsed = ConvertFrom-AcceptanceOutput -Text $run.StdOut
     if (-not $parsed.Valid) {
-        $detail = $parsed.Problem
-        if ($parsed.Excerpt) { $detail += " (begin van de uitvoer: $($parsed.Excerpt))" }
-        $stderr = Get-ShortText -Text $run.StdErr -MaxLength 120
-        if ($stderr) { $detail += " (foutuitvoer: $stderr)" }
+        $detail = "$($parsed.Problem) (uitvoer: $($parsed.Shape); foutuitvoer: $(Get-OutputShape -Text $run.StdErr); de tekst zelf wordt niet getoond)"
         return [pscustomobject]@{ Valid = $false; Result = $null; Problem = $detail }
     }
     return [pscustomobject]@{ Valid = $true; Result = $parsed.Result; Problem = '' }
@@ -649,7 +675,7 @@ function Receive-VmEvidence {
     }
     $header = ConvertFrom-EvidenceHeader -Text $export.StdOut
     if ($null -eq $header) {
-        throw "De VM gaf geen kopregel van het bewijs terug. Begin van de uitvoer: $(Get-ShortText -Text ($export.StdOut + ' ' + $export.StdErr) -MaxLength 200)"
+        throw "De VM gaf geen kopregel van het bewijs terug (uitvoer: $(Get-OutputShape -Text $export.StdOut); foutuitvoer: $(Get-OutputShape -Text $export.StdErr); de tekst zelf wordt niet getoond)."
     }
     if ($header.Length -gt $script:EvidenceMaxChars) {
         throw "Het bewijs is $($header.Length) tekens lang. De grens is $($script:EvidenceMaxChars)."
@@ -688,8 +714,29 @@ function Receive-VmEvidence {
     return [pscustomobject]@{ Header = $header; Chunks = $chunkCount; File = $OutputFile; Events = $header.Kept }
 }
 
+# Een naam uit de gegevens van de test-VM die de samenvatting toont (uitgever, bestandsnaam): alleen letters, cijfers en gewone leestekens.
+# Een andere tekst is vrije tekst uit het logboek van een VM in het subscription en wordt niet getoond.
+function Get-SafeLabel {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Value,
+
+        [int] $MaxLength = 80
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return '(zonder naam)'
+    }
+    $text = (ConvertTo-SafeText -Text $Value).Trim()
+    if ($text.Length -le $MaxLength -and $text -match "^[A-Za-z0-9 .,&'()_+<>-]+$") {
+        return $text
+    }
+    return '(niet getoond)'
+}
+
 # Zet de uitvoer van image/tools/Get-AppControlAuditSigners.ps1 om in een korte lijst voor de samenvatting: de uitgever, de
-# bestandsnamen en de dekking, zonder ID's of hashes.
+# bestandsnamen en de dekking, zonder ID's of hashes. Namen gaan door Get-SafeLabel.
 function ConvertTo-SignerSummaryLine {
     [CmdletBinding()]
     param(
@@ -709,7 +756,7 @@ function ConvertTo-SignerSummaryLine {
         $document = $null
     }
     if ($null -eq $document -or $null -eq (Get-OptionalProperty -InputObject $document -Name 'candidates')) {
-        return @("De tool gaf geen lijst met kandidaten terug. Begin van de uitvoer: $(Get-ShortText -Text $Json -MaxLength 200)")
+        return @("De tool gaf geen lijst met kandidaten terug (uitvoer: $(Get-OutputShape -Text $Json); de tekst zelf wordt niet getoond).")
     }
     $lines = [System.Collections.Generic.List[string]]::new()
     $events = Get-OptionalProperty -InputObject $document -Name 'events'
@@ -718,28 +765,28 @@ function ConvertTo-SignerSummaryLine {
     $lines.Add("kandidaat-ondertekenaars: $($candidates.Count)")
     foreach ($candidate in @($candidates | Select-Object -First $MaxCandidates)) {
         $signer = Get-OptionalProperty -InputObject $candidate -Name 'signer'
-        $publisher = Get-ShortText -Text ([string] (Get-OptionalProperty -InputObject $signer -Name 'publisher' -Default '(zonder naam)')) -MaxLength 80
+        $publisher = Get-SafeLabel -Value ([string] (Get-OptionalProperty -InputObject $signer -Name 'publisher' -Default '')) -MaxLength 80
         $names = @(Get-OptionalProperty -InputObject $signer -Name 'files' -Default @()) |
             ForEach-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'fileName' -Default '') } |
             Where-Object { $_ } | Select-Object -Unique
-        $shown = @($names | Select-Object -First $MaxFiles)
+        $shown = @($names | Select-Object -First $MaxFiles | ForEach-Object { Get-SafeLabel -Value $_ -MaxLength 100 })
         $more = if (@($names).Count -gt $shown.Count) { " en nog $(@($names).Count - $shown.Count)" } else { '' }
-        $class = [string] (Get-OptionalProperty -InputObject $candidate -Name 'classification' -Default 'onbekend')
+        $class = Get-SafeLabel -Value ([string] (Get-OptionalProperty -InputObject $candidate -Name 'classification' -Default 'onbekend')) -MaxLength 40
         $component = [string] (Get-OptionalProperty -InputObject $candidate -Name 'component' -Default '')
         $coverage = [string] (Get-OptionalProperty -InputObject $candidate -Name 'coverage' -Default '')
-        $detail = "$class$(if ($component) { ", $component" } else { '' })$(if ($coverage) { "; dekking $coverage" } else { '' })"
-        $lines.Add("  - $publisher ($detail): $(Get-ShortText -Text ($shown -join ', ') -MaxLength 200)$more")
+        $detail = "$class$(if ($component) { ', ' + (Get-SafeLabel -Value $component -MaxLength 60) } else { '' })$(if ($coverage) { '; dekking ' + (Get-SafeLabel -Value $coverage -MaxLength 40) } else { '' })"
+        $lines.Add("  - $publisher ($detail): $($shown -join ', ')$more")
     }
     if ($candidates.Count -gt $MaxCandidates) {
         $lines.Add("  - en nog $($candidates.Count - $MaxCandidates) andere kandidaten")
     }
     $unsigned = @(Get-OptionalProperty -InputObject $document -Name 'unsigned' -Default @())
     if ($unsigned.Count -gt 0) {
-        $unsignedNames = @($unsigned | ForEach-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'fileName' -Default '') } | Where-Object { $_ } | Select-Object -Unique | Select-Object -First 8)
-        $lines.Add("bestanden zonder handtekening: $($unsigned.Count) ($(Get-ShortText -Text ($unsignedNames -join ', ') -MaxLength 200))")
+        $unsignedNames = @($unsigned | ForEach-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'fileName' -Default '') } | Where-Object { $_ } | Select-Object -Unique | Select-Object -First 8 | ForEach-Object { Get-SafeLabel -Value $_ -MaxLength 100 })
+        $lines.Add("bestanden zonder handtekening: $($unsigned.Count) ($($unsignedNames -join ', '))")
     }
     foreach ($note in @(Get-OptionalProperty -InputObject $document -Name 'notes' -Default @() | Select-Object -First 5)) {
-        $lines.Add("opmerking van de tool: $(Get-ShortText -Text ([string] $note) -MaxLength 220)")
+        $lines.Add("opmerking van de tool: $(Get-SafeLabel -Value ([string] $note) -MaxLength 220)")
     }
     return @($lines)
 }
@@ -773,7 +820,7 @@ function Invoke-SignerTool {
         $output = @(& $tool @arguments)
     }
     catch {
-        return [pscustomobject]@{ Status = 'failed'; Lines = @("De tool voor de ondertekenaars is mislukt: $(Get-ShortText -Text $_.Exception.Message -MaxLength 240)") }
+        return [pscustomobject]@{ Status = 'failed'; Lines = @("De tool voor de ondertekenaars is mislukt ($($_.Exception.GetType().Name)). De tekst van de fout wordt niet getoond: de tool leest de gebeurtenissen van de test-VM.") }
     }
     $text = ($output | ForEach-Object { [string] $_ }) -join "`n"
     return [pscustomobject]@{ Status = 'ok'; Lines = @(ConvertTo-SignerSummaryLine -Json $text) }
@@ -791,7 +838,11 @@ function Get-FirstBootStateLine {
     if (-not $run.Success) {
         return @("niet te lezen: $($run.Detail)")
     }
-    return @($run.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 12 | ForEach-Object { Get-ShortText -Text $_ -MaxLength 160 })
+    # De regels komen uit de staat van de eerste start op de VM. Alleen een regel met gewone tekens gaat door; een andere is vrije tekst.
+    return @($run.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 12 | ForEach-Object {
+            $line = (ConvertTo-SafeText -Text $_).Trim()
+            if ($line.Length -le 160 -and $line -match "^[A-Za-z0-9 =_.:()'<>/-]+$") { $line } else { '(regel niet getoond)' }
+        })
 }
 
 # --- Het oordeel ---

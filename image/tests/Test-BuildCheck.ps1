@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $subscription = '00000000-0000-0000-0000-000000000101'
 $leak = '00000000-0000-0000-0000-000000000777'
 $sha = ('a' * 40)
-$readCommands = @('group list', 'provider show', 'group exists', 'lock list', 'deployment group validate')
+$readCommands = @('group list', 'provider show', 'group show', 'lock list', 'deployment group validate')
 $galleryLocks = @{
     'rg-rise-gallery-primary' = @(@{ name = 'lock-gallery-primary'; level = 'CanNotDelete' })
     'rg-rise-gallery-standby' = @(@{ name = 'lock-gallery-standby'; level = 'CanNotDelete' })
@@ -68,6 +68,7 @@ function New-CheckHandler {
         [hashtable] $ProviderState = @{},
         [hashtable] $ValidateOutcome = @{},
         [hashtable] $Locks = @{},
+        [hashtable] $GroupTags = @{},
         [switch] $GroupListFails,
         [switch] $LocksUnreadable,
         [switch] $ProbeGuard
@@ -80,6 +81,7 @@ function New-CheckHandler {
         'rg-rise-aib-we' = $true
     }
     foreach ($name in $Missing.Keys) { $script:Existing[$name] = $false }
+    $script:GroupTags = $GroupTags
     $script:ProviderState = $ProviderState
     $script:ValidateOutcome = $ValidateOutcome
     $script:LockData = $Locks
@@ -107,9 +109,16 @@ function New-CheckHandler {
                 $state = if ($script:ProviderState.ContainsKey($namespace)) { $script:ProviderState[$namespace] } else { 'Registered' }
                 return New-Answer -Text $state
             }
-            'group exists' {
+            'group show' {
                 $name = Get-OptionValue -Arguments $Arguments -Name '--name'
-                return New-Answer -Text $(if ($script:Existing.ContainsKey($name) -and $script:Existing[$name]) { 'true' } else { 'false' })
+                if (-not ($script:Existing.ContainsKey($name) -and $script:Existing[$name])) {
+                    return New-Answer -ExitCode 3 -Error "ERROR: (ResourceGroupNotFound) Resource group '$name' could not be found."
+                }
+                $tags = if ($script:GroupTags.ContainsKey($name)) { $script:GroupTags[$name] }
+                elseif ($name -eq 'rg-rise-aibnet') { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-purpose' = 'image-network' } }
+                elseif ($name -eq 'rg-rise-aib-we') { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise' } }
+                else { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-purpose' = 'gallery' } }
+                return New-Answer -Text (([ordered]@{ name = $name; managedBy = $null; tags = $tags }) | ConvertTo-Json -Depth 5 -Compress)
             }
             'lock list' {
                 if ($script:LocksUnreadable) {
@@ -123,7 +132,7 @@ function New-CheckHandler {
                 $deployment = Get-OptionValue -Arguments $Arguments -Name '--name'
                 $outcome = if ($script:ValidateOutcome.ContainsKey($deployment)) { $script:ValidateOutcome[$deployment] } else { '' }
                 if ($outcome -eq 'template') {
-                    return New-Answer -ExitCode 1 -Error "ERROR: {""code"": ""InvalidTemplateDeployment"", ""message"": ""The template deployment '$deployment' is not valid according to the validation procedure. The tracking id is '$leak'. See inner errors for details."", ""details"": [{""code"": ""InvalidTemplate"", ""message"": ""Deployment template validation failed: The property 'osDiskSizeGb' is not valid on resource 'imageTemplates'.""}]}"
+                    return New-Answer -ExitCode 1 -Error "ERROR: {""code"": ""InvalidTemplateDeployment"", ""message"": ""The template deployment '$deployment' is not valid according to the validation procedure. The tracking id is '$leak'. See inner errors for details."", ""details"": [{""code"": ""InvalidTemplate"", ""message"": ""Deployment template validation failed: 'Could not find member 'osDiskSizeGb' on object of type 'ImageTemplateVmProfile'. Path 'properties.vmProfile.osDiskSizeGb', line 1, position 410.'.""}]}"
                 }
                 if ($outcome -eq 'unavailable') {
                     return New-Answer -ExitCode 1 -Error "ERROR: (ServiceUnavailable) De dienst is tijdelijk niet bereikbaar voor de validatie. RequestId: $leak"
@@ -207,7 +216,7 @@ try {
         Assert-True ($script:GuardOutcome -match 'De controle leest en valideert alleen') 'tijdens de controle weigert de helper zelf een opdracht die iets maakt'
         Assert-Equal 1 (Get-CallCount 'group list') 'de aanmelding en de leesrechten zijn een keer getoetst'
         Assert-Equal 7 (Get-CallCount 'provider show') 'alle zeven resource providers zijn gelezen'
-        Assert-Equal 4 (Get-CallCount 'group exists') 'twee galleries, het netwerk en de identiteit'
+        Assert-Equal 4 (Get-CallCount 'group show') 'twee galleries, het netwerk en de identiteit, met hun tags'
         Assert-Equal 3 (Get-CallCount 'lock list') 'sloten van de twee galleries en het netwerk'
         Assert-Equal 4 (Get-CallCount 'deployment group validate') 'twee galleries, het netwerk en het sjabloon'
         foreach ($call in $script:CallArgs) {
@@ -254,10 +263,10 @@ try {
         Assert-True ($run.Error -match 'rg-rise-gallery-primary' -and $run.Error -match 'rg-rise-aib-we') 'en de groepen'
         $summary = $run.Summary
         Assert-True ($summary -match '\*\*Uitkomst: mislukt\.\*\* Gelukt: 8, mislukt: 2, niet beantwoord: 4 \(van 14 controles\)\.') 'de telling'
-        Assert-Equal 'mislukt' (Get-RowState -Summary $summary -NamePattern 'Resource group rg-rise-gallery-primary bestaat \(gallery rise_exam_primary\)') 'de gallery-groep ontbreekt'
-        Assert-True ((Get-RowDetail -Summary $summary -NamePattern 'Resource group rg-rise-gallery-primary bestaat \(gallery rise_exam_primary\)') -match 'deploy/bootstrap.*Deze controle maakt niets aan') 'de melding verwijst naar de installatie en zegt dat de controle niets maakt'
-        Assert-Equal 'mislukt' (Get-RowState -Summary $summary -NamePattern 'Resource group rg-rise-aib-we bestaat \(identiteit van Image Builder\)') 'de identiteitsgroep ontbreekt'
-        Assert-Equal 'gelukt' (Get-RowState -Summary $summary -NamePattern 'Resource group rg-rise-aibnet bestaat \(bouwnetwerk\)') 'het netwerk is er wel'
+        Assert-Equal 'mislukt' (Get-RowState -Summary $summary -NamePattern 'Resource group rg-rise-gallery-primary is van de installatie \(gallery rise_exam_primary\)') 'de gallery-groep ontbreekt'
+        Assert-True ((Get-RowDetail -Summary $summary -NamePattern 'Resource group rg-rise-gallery-primary is van de installatie \(gallery rise_exam_primary\)') -match 'deploy/bootstrap.*Deze controle maakt niets aan') 'de melding verwijst naar de installatie en zegt dat de controle niets maakt'
+        Assert-Equal 'mislukt' (Get-RowState -Summary $summary -NamePattern 'Resource group rg-rise-aib-we is van de installatie \(identiteit van Image Builder\)') 'de identiteitsgroep ontbreekt'
+        Assert-Equal 'gelukt' (Get-RowState -Summary $summary -NamePattern 'Resource group rg-rise-aibnet is van de installatie \(bouwnetwerk\)') 'het netwerk is er wel'
         Assert-Equal 'niet beantwoord' (Get-RowState -Summary $summary -NamePattern 'Validatie van gallery rise_exam_primary in rg-rise-gallery-primary') 'geen validatie in een groep die er niet is'
         Assert-Equal 'niet beantwoord' (Get-RowState -Summary $summary -NamePattern 'Validatie van het Image Builder-sjabloon in rg-rise-aib-we \(de groep van een run bestaat nog niet\)') 'het sjabloon is niet gevalideerd zonder bestaande groep'
         Assert-True ((Get-RowDetail -Summary $summary -NamePattern 'Validatie van het Image Builder-sjabloon in rg-rise-aib-we \(de groep van een run bestaat nog niet\)') -match 'Deze controle maakt geen groep') 'en dat staat erbij'
@@ -287,7 +296,8 @@ try {
         Assert-True ($run.Error -match 'De controle is mislukt\. Mislukte controles \(1 van 14\)') 'een controle is mislukt'
         $name = 'Validatie van het Image Builder-sjabloon in rg-rise-aib-we \(de groep van een run bestaat nog niet\)'
         Assert-Equal 'mislukt' (Get-RowState -Summary $run.Summary -NamePattern $name) 'het sjabloon is mislukt'
-        Assert-True ((Get-RowDetail -Summary $run.Summary -NamePattern $name) -match "InvalidTemplate.*osDiskSizeGb' is not valid") 'met de reden uit Azure'
+        Assert-True ((Get-RowDetail -Summary $run.Summary -NamePattern $name) -match "InvalidTemplate.*onbekende eigenschap 'osDiskSizeGb' op type 'ImageTemplateVmProfile'") 'met de foutcodes en de verkeerde eigenschapsnaam uit Azure'
+        Assert-True ((Get-RowDetail -Summary $run.Summary -NamePattern $name) -notmatch 'tracking id|validation procedure|inner errors') 'maar niet de tekst van Azure'
         Assert-Equal 'gelukt' (Get-RowState -Summary $run.Summary -NamePattern 'Mag de identiteit van de workflow in de groepen schrijven\? \(afgeleid uit de validaties\)') 'het schrijfantwoord komt uit de groepen van de galleries en het netwerk'
         Assert-True (-not (Test-TextContainsGuid -Text ($run.Summary + $run.Output + $run.Error))) 'geen ID''s in de melding'
     }
@@ -314,7 +324,7 @@ try {
         Assert-True ($detail -match 'rg-rise-gallery-primary' -and $detail -match 'Microsoft\.Compute/galleries/write') 'de groep en de rolactie die ontbreekt'
         Assert-True ($run.Summary -match 'Rolrechten die Azure weigerde tijdens deze controle: Microsoft\.Compute/galleries/write') 'de rolactie staat ook bij de rolrechten'
         Assert-True (-not (Test-TextContainsGuid -Text ($run.Summary + $run.Output + $run.Error))) 'geen ID''s'
-        Assert-True ($run.Summary.Contains('<id>')) 'de ID''s in de melding van Azure zijn <id> geworden'
+        Assert-True ($run.Summary -notmatch 'does not have authorization|the scope is invalid') 'de tekst van Azure staat er niet in, alleen de code en de actie'
     }
 
     Invoke-ImageTest -Name 'Check: als aanmelden of lezen niet lukt, staat de reden zonder ID''s in de samenvatting' -Action {
@@ -393,6 +403,30 @@ try {
         Assert-Equal '' $run.Summary 'geen samenvatting van de controle'
     }
 
+    Invoke-ImageTest -Name 'Check: een groep die bestaat maar niet van de installatie is (naam en tags), is een fout en er wordt niets naartoe gevalideerd' -Action {
+        $tags = @{
+            'rg-rise-gallery-primary' = [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise' }
+            'rg-rise-aibnet' = [ordered]@{ 'rise-owner' = 'rise'; 'rise-purpose' = 'Geheime tekst van iemand' }
+            'rg-rise-aib-we' = $null
+        }
+        $run = Invoke-CheckRun -Name 'provenance' -Handler (New-CheckHandler -Locks $galleryLocks -GroupTags $tags)
+        Assert-True ($run.Error -match 'De controle is mislukt\. Mislukte controles \(3 van 14\)') 'drie groepen zijn niet van de installatie'
+        $summary = $run.Summary
+        $gallery = 'Resource group rg-rise-gallery-primary is van de installatie \(gallery rise_exam_primary\)'
+        Assert-Equal 'mislukt' (Get-RowState -Summary $summary -NamePattern $gallery) 'de gallery-groep zonder rise-purpose'
+        Assert-True ((Get-RowDetail -Summary $summary -NamePattern $gallery) -match 'de tag rise-purpose ontbreekt \(verwacht: gallery\).*De pipeline schrijft er niets naartoe') 'met wat er mist en dat er niets naartoe gaat'
+        $network = 'Resource group rg-rise-aibnet is van de installatie \(bouwnetwerk\)'
+        Assert-Equal 'mislukt' (Get-RowState -Summary $summary -NamePattern $network) 'het bouwnetwerk met een vreemd doel'
+        Assert-True ((Get-RowDetail -Summary $summary -NamePattern $network) -match 'de tag rise-purpose is \(andere waarde, niet getoond\) en moet image-network zijn') 'een andere waarde wordt niet getoond'
+        Assert-True ($summary -notmatch 'Geheime') 'de tekst van een tag staat niet in de samenvatting'
+        $identity = 'Resource group rg-rise-aib-we is van de installatie \(identiteit van Image Builder\)'
+        Assert-Equal 'mislukt' (Get-RowState -Summary $summary -NamePattern $identity) 'de identiteitsgroep zonder tags'
+        Assert-Equal 'niet beantwoord' (Get-RowState -Summary $summary -NamePattern 'Validatie van gallery rise_exam_primary in rg-rise-gallery-primary') 'er wordt niets gevalideerd in een groep die niet van de installatie is'
+        Assert-Equal 1 (Get-CallCount 'deployment group validate') 'alleen de tweede gallery is gevalideerd'
+        Assert-Equal 0 $script:Unexpected.Count 'er is niets gemaakt'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output + $run.Error))) 'geen ID''s'
+    }
+
     Invoke-ImageTest -Name 'Check: de bouwstenen (uitkomst van een stap, schrijfantwoord, sloten, tabelcel)' -Action {
         $checks = [System.Collections.Generic.List[object]]::new()
         $none = Invoke-CheckStep -Checks $checks -Name 'a' -Action { param($x) }
@@ -445,7 +479,7 @@ try {
         $run = Invoke-CheckRun -Name 'weird' -Handler $weird -ContextOption @{}
         Assert-True ($run.Error.Length -gt 0) 'de run faalt'
         Assert-True (-not (Test-TextContainsGuid -Text ($run.Summary + $run.Output + $run.Error))) 'geen GUID in de samenvatting, het log en de fout'
-        Assert-True ($run.Summary.Contains('<id>')) 'de ID''s zijn <id> geworden'
+        Assert-True ($run.Summary -notmatch 'tracking id|does not have authorization|validation procedure') 'de tekst van Azure staat er niet in'
         Assert-True ($run.Summary -notmatch '00000000-0000-0000') 'ook de gereserveerde ID''s zijn weg'
     }
 }

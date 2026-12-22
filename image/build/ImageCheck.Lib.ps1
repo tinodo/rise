@@ -93,20 +93,31 @@ function Get-CheckVerdict {
     }
 }
 
-# Bestaat een resource group? Known is false als Azure geen antwoord gaf (bijvoorbeeld door ontbrekende rechten); Error is dan de melding
-# zonder ID's.
+# Is een resource group er en is hij zoals de eenmalige installatie hem maakt (naam, tags en doel)? Known is false als Azure geen antwoord
+# gaf (bijvoorbeeld door ontbrekende rechten); Error is dan de melding zonder ID's. Problems noemt wat er aan de groep niet klopt.
 function Get-CheckResourceGroupState {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [string] $Name
+        [string] $Name,
+
+        [AllowEmptyString()]
+        [string] $Purpose = ''
     )
 
-    $answer = Invoke-AzSafe -Arguments @('group', 'exists', '--name', $Name) -AllowFailure -Quiet -Description 'controleer of een resource group bestaat'
-    if (-not $answer.Success) {
-        return [pscustomobject]@{ Known = $false; Exists = $false; Error = (Get-ShortText -Text $answer.SafeError -MaxLength 400) }
+    $detail = Get-AzGroupDetail -Name $Name
+    if (-not $detail.Found) {
+        if ($detail.NotFound) {
+            return [pscustomobject]@{ Known = $true; Exists = $false; Problems = @(); Error = '' }
+        }
+        return [pscustomobject]@{ Known = $false; Exists = $false; Problems = @(); Error = $detail.Error }
     }
-    return [pscustomobject]@{ Known = $true; Exists = ($answer.Raw.Trim().ToLowerInvariant() -eq 'true'); Error = '' }
+    return [pscustomobject]@{
+        Known = $true
+        Exists = $true
+        Problems = @(Get-AzGroupProvenanceProblem -Name $Name -Tags $detail.Tags -Purpose $Purpose)
+        Error = ''
+    }
 }
 
 # Valideert een uitrol in een bestaande resource group voor de controle. Is de groep er niet, dan wordt er niets gevalideerd en maakt de

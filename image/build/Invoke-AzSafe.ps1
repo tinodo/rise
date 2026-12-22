@@ -1,7 +1,8 @@
 Set-StrictMode -Version Latest
 
 # Dit is de enige plek in de repository waar `az` wordt aangeroepen. Elke andere stap gebruikt Invoke-AzSafe.
-# De helper geeft altijd --subscription mee, drukt nooit ruwe uitvoer af en vervangt elke GUID door <id>.
+# De helper geeft altijd --subscription mee en drukt nooit ruwe uitvoer af. Van een foutmelding toont ze alleen foutcodes van een
+# toegestane lijst, rolacties en een paar vaste eigenschappen (zie Get-AzSafeErrorInfo), nooit de tekst zelf. Elke GUID wordt <id>.
 
 $script:GuidBody = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 $script:GuidPattern = '(?i)' + $script:GuidBody
@@ -129,6 +130,182 @@ function Add-AzSafeRoleActionFromText {
     }
 }
 
+# --- Wat de pipeline van een melding van Azure laat zien ---
+#
+# De tekst van een foutmelding, een tag of een regel in het activiteitenlogboek is vrije tekst: namen van het subscription, de tenant,
+# beleid en resources, e-mailadressen, paden. Een filter dat ID's vervangt, beschermt daar niet tegen, en de uitvoer van deze
+# pipeline staat in het log van een publieke repository. De pipeline toont daarom nooit de tekst van Azure. Ze leest er alleen uit:
+#   - foutcodes die op de lijst $script:KnownAzureErrorCodes staan, en Entra-foutnummers (AADSTS en cijfers);
+#   - de namen van rolacties (Microsoft.Compute/virtualMachines/write), alleen bij een weigering;
+#   - een paar eigenschappen van het sjabloon in een vaste vorm (de naam van een onbekende eigenschap en het pad ernaartoe);
+#   - een soort fout die de pipeline zelf afleidt (Timeout, ConnectionError, ...).
+# Een code die niet op de lijst staat, wordt alleen geteld. Is een code nodig voor een diagnose, dan komt hij op de lijst, met een test.
+# De eerste groep staat in Learn (Troubleshoot common Azure deployment errors); de tweede zijn gebruikelijke codes van Azure
+# Resource Manager, Compute en Network die de keten kan tegenkomen. Geen enkele code uit deze lijst is een aanname over de tekst.
+$script:KnownAzureErrorCodes = @(
+    # Learn: common deployment errors
+    'AccountNameInvalid', 'AccountPropertyCannotBeSet', 'AllocationFailed', 'AnotherOperationInProgress', 'AuthorizationFailed',
+    'BadRequest', 'Conflict', 'DeploymentActiveAndUneditable', 'DeploymentFailed', 'DeploymentFailedCleanUp', 'DeploymentJobSizeExceeded',
+    'DeploymentNameInvalidCharacters', 'DeploymentNameLengthLimitExceeded', 'DeploymentQuotaExceeded', 'DnsRecordInUse', 'ImageNotFound',
+    'InaccessibleImage', 'InternalServerError', 'InUseSubnetCannotBeDeleted', 'InvalidAuthenticationTokenTenant', 'InvalidContentLink',
+    'InvalidDeploymentLocation', 'InvalidParameter', 'InvalidRequestContent', 'InvalidRequestFormat', 'InvalidResourceLocation',
+    'InvalidResourceNamespace', 'InvalidResourceReference', 'InvalidResourceType', 'InvalidSubscriptionRegistrationState',
+    'InvalidTemplateCircularDependency', 'JobSizeExceeded', 'LinkedAuthorizationFailed', 'LinkedInvalidPropertyId', 'LocationRequired',
+    'MismatchingResourceSegments', 'MissingRegistrationForLocation', 'MissingSubscriptionRegistration', 'NoRegisteredProviderFound',
+    'NotFound', 'OperationNotAllowed', 'OperationNotAllowedOnVMImageAsVMsBeingProvisioned', 'ParentResourceNotFound', 'PasswordTooLong',
+    'PrivateIPAddressInReservedRange', 'PrivateIPAddressNotInSubnet', 'PropertyChangeNotAllowed', 'PublicIPCountLimitReached',
+    'RegionDoesNotAllowProvisioning', 'RequestDisallowedByPolicy', 'ReservedResourceName', 'ResourceGroupBeingDeleted', 'ResourceGroupNotFound',
+    'ResourceNotFound', 'ResourceQuotaExceeded', 'SkuNotAvailable', 'StorageAccountInAnotherResourceGroup', 'StorageAccountNotFound',
+    'SubnetIsFull', 'SubnetsNotInSameVnet', 'SubscriptionNotFound', 'SubscriptionNotRegistered', 'SubscriptionRequestsThrottled',
+    'TemplateResourceCircularDependency', 'TooManyTargetResourceGroups',
+    # Gebruikelijke codes van Resource Manager, Compute en Network
+    'BadGateway', 'ExpiredAuthenticationToken', 'Forbidden', 'GatewayTimeout', 'InvalidAuthenticationToken', 'InvalidTemplate',
+    'InvalidTemplateDeployment', 'NotImplemented', 'OSProvisioningTimedOut', 'OverconstrainedAllocationRequest', 'QuotaExceeded',
+    'RequestTimeout', 'ResourceDeploymentFailure', 'ScopeLocked', 'ServiceUnavailable', 'TooManyRequests', 'Unauthorized',
+    'VMExtensionProvisioningError', 'VMExtensionProvisioningTimeout', 'ZonalAllocationFailed'
+)
+$script:KnownAzureErrorCodeSet = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($knownCode in $script:KnownAzureErrorCodes) {
+    $script:KnownAzureErrorCodeSet[$knownCode] = $knownCode
+}
+
+# Waar een foutcode in de tekst staat: "ERROR: (Code) tekst", een regel "Code: Naam" en "code": "Naam" in JSON (ook met aanhalingstekens
+# die zelf zijn ontsnapt, zoals in het statusbericht van het activiteitenlogboek).
+$script:AzureErrorCodePatterns = @(
+    '(?m)^\s*(?:ERROR:\s*)?\((?<c>[A-Za-z][A-Za-z0-9_.]{2,80})\)(?=\s)',
+    '(?mi)^\s*Code:\s*(?<c>[A-Za-z][A-Za-z0-9_.]{2,80})\s*$',
+    '\\?"(?:code|errorCode|provisioningErrorCode)\\?"\s*:\s*\\?"(?<c>[A-Za-z][A-Za-z0-9_.]{2,80})\\?"'
+)
+
+# Eigenschappen van het sjabloon die een melding noemt. Elke vorm laat alleen groepen met een vaste, korte vorm door: een naam van een
+# eigenschap, een type, een pad, een regel en een kolom. Wat de pipeline niet zo herkent, blijft weg.
+$script:AzureFactPatterns = @(
+    @{ Pattern = "Could not find member '(?<member>[A-Za-z][A-Za-z0-9_]{0,60})' on object of type '(?<type>[A-Za-z][A-Za-z0-9_.]{0,80})'"; Format = "onbekende eigenschap '{member}' op type '{type}'" },
+    @{ Pattern = "Path '(?<path>[A-Za-z0-9_.\[\]-]{1,120})', line (?<line>[0-9]{1,6}), position (?<position>[0-9]{1,6})"; Format = "pad '{path}', regel {line}, positie {position}" },
+    @{ Pattern = "language expression property '(?<property>[A-Za-z][A-Za-z0-9_]{0,60})' doesn't exist"; Format = "eigenschap '{property}' bestaat niet in een expressie" },
+    @{ Pattern = "(?:in|at) line '(?<line>[0-9]{1,6})' and column '(?<column>[0-9]{1,6})'"; Format = 'regel {line}, kolom {column}' },
+    @{ Pattern = '(?<status>[45][0-9]{2}) (?:Client|Server) Error'; Format = 'HTTP-status {status}' }
+)
+
+# Een soort fout die de pipeline zelf herkent. De naam is van de pipeline; de tekst van Azure komt er niet in terug.
+$script:AzureErrorKindPatterns = [ordered]@{
+    Timeout = '(?i)\btimed out\b|\bRequestTimeout\b|ReadTimeout|ConnectTimeout'
+    ConnectionError = '(?i)Connection aborted|Max retries exceeded|ConnectionError|Connection reset|Failed to establish a new connection|getaddrinfo failed'
+    ValidationNotSupported = '(?i)\bValidationNotSupported\b|does not support validation|validation is not supported'
+    CliInternalError = '(?i)The command failed with an unexpected error|Traceback \(most recent call last\)'
+}
+
+# Wat er van een tekst van Azure te lezen is, en een samenvatting die de pipeline mag tonen (Summary). Codes zijn de codes van de
+# lijst, Unlisted telt de andere, Actions zijn rolacties, Facts de eigenschappen van het sjabloon en Kinds de soorten fouten.
+function Get-AzSafeErrorInfo {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    $codes = [System.Collections.Generic.List[string]]::new()
+    $unlisted = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $facts = [System.Collections.Generic.List[string]]::new()
+    $kinds = [System.Collections.Generic.List[string]]::new()
+    $actions = @()
+    if (-not [string]::IsNullOrWhiteSpace($Text)) {
+        foreach ($pattern in $script:AzureErrorCodePatterns) {
+            foreach ($match in [regex]::Matches($Text, $pattern)) {
+                $candidate = $match.Groups['c'].Value
+                if ($script:KnownAzureErrorCodeSet.ContainsKey($candidate)) {
+                    $canonical = $script:KnownAzureErrorCodeSet[$candidate]
+                    if (-not $codes.Contains($canonical)) { $codes.Add($canonical) }
+                }
+                else {
+                    [void] $unlisted.Add($candidate)
+                }
+            }
+        }
+        foreach ($match in [regex]::Matches($Text, '\bAADSTS(?<n>[0-9]{4,7})\b')) {
+            $number = 'AADSTS' + $match.Groups['n'].Value
+            if (-not $codes.Contains($number)) { $codes.Add($number) }
+        }
+        # Een code van de lijst die ergens in de tekst staat, ook zonder een van de vormen hierboven (de melding van Image Builder heeft
+        # geen vaste vorm). Alleen een code van meer dan een woord telt (BadRequest, niet Conflict), zodat een gewoon woord geen code is.
+        foreach ($match in [regex]::Matches($Text, '(?<![A-Za-z0-9_])[A-Z][A-Za-z0-9]{4,80}(?![A-Za-z0-9_])')) {
+            $token = $match.Value
+            if ($token -cmatch '[a-z0-9][A-Z]' -and $script:KnownAzureErrorCodeSet.ContainsKey($token) -and $script:KnownAzureErrorCodeSet[$token] -ceq $token) {
+                if (-not $codes.Contains($token)) { $codes.Add($token) }
+            }
+        }
+        foreach ($fact in $script:AzureFactPatterns) {
+            $regex = [regex]::new($fact.Pattern)
+            foreach ($match in $regex.Matches($Text)) {
+                $line = [string] $fact.Format
+                foreach ($groupName in $regex.GetGroupNames()) {
+                    if ($groupName -cmatch '^[a-z]+$') {
+                        $line = $line.Replace('{' + $groupName + '}', $match.Groups[$groupName].Value)
+                    }
+                }
+                if (-not $facts.Contains($line) -and $facts.Count -lt 6) { $facts.Add($line) }
+            }
+        }
+        foreach ($kind in $script:AzureErrorKindPatterns.Keys) {
+            if ($Text -match $script:AzureErrorKindPatterns[$kind]) { $kinds.Add($kind) }
+        }
+        $actions = @(Get-RoleActionsFromText -Text $Text | Select-Object -First 10)
+    }
+
+    $parts = [System.Collections.Generic.List[string]]::new()
+    if ($codes.Count -gt 0) { $parts.Add("foutcode(s): $($codes -join ', ')") }
+    if ($actions.Count -gt 0) { $parts.Add("geweigerde actie(s): $($actions -join ', ')") }
+    foreach ($fact in $facts) { $parts.Add($fact) }
+    if ($kinds.Count -gt 0) { $parts.Add("soort fout: $($kinds -join ', ')") }
+    if ($unlisted.Count -gt 0) { $parts.Add("$($unlisted.Count) andere foutcode(s) niet getoond") }
+    $summary = if ([string]::IsNullOrWhiteSpace($Text)) {
+        ''
+    }
+    elseif ($parts.Count -eq 0) {
+        'geen foutcode uit de toegestane lijst (de tekst van Azure wordt bewust niet getoond)'
+    }
+    else {
+        $parts -join '; '
+    }
+    return [pscustomobject]@{
+        Codes = @($codes)
+        Unlisted = $unlisted.Count
+        Actions = @($actions)
+        Facts = @($facts)
+        Kinds = @($kinds)
+        Recognized = ($codes.Count + $actions.Count + $facts.Count + $kinds.Count + $unlisted.Count) -gt 0
+        Summary = (ConvertTo-SafeText -Text $summary)
+    }
+}
+
+# De samenvatting van een melding van een dienst die geen az-fout is (de melding van de laatste run van Image Builder, het statusbericht
+# in het activiteitenlogboek), plus de namen van de eigen stappen die de melding noemt. De namen komen van de pipeline zelf (KnownName).
+function Get-AzSafeMessageSummary {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text,
+
+        [string[]] $KnownName = @()
+    )
+
+    $info = Get-AzSafeErrorInfo -Text $Text
+    $named = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($Text)) {
+        foreach ($name in @($KnownName | Where-Object { $_ -match '^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$' } | Select-Object -Unique)) {
+            if ($Text -match ('(?i)(?<![A-Za-z0-9_-])' + [regex]::Escape($name) + '(?![A-Za-z0-9_-])')) { $named.Add($name) }
+        }
+    }
+    if ($named.Count -eq 0) {
+        return $info.Summary
+    }
+    $stepText = "genoemde stap(pen): $($named -join ', ')"
+    if (-not $info.Recognized) {
+        return $stepText
+    }
+    return "$($info.Summary); $stepText"
+}
+
 function Reset-AzSafeState {
     [CmdletBinding()]
     param()
@@ -245,9 +422,7 @@ function Invoke-AzSafe {
 
         [switch] $AllowFailure,
 
-        [switch] $Quiet,
-
-        [switch] $ShowOutput
+        [switch] $Quiet
     )
 
     if ($SubscriptionId -notmatch ('(?i)^' + $script:GuidBody + '$')) {
@@ -291,24 +466,20 @@ function Invoke-AzSafe {
 
     Add-AzSafeRoleActionFromText -Text $combined
 
-    $safeError = ConvertTo-SafeText -Text $errorText
-    if ($safeError.Length -gt 3000) {
-        $safeError = $safeError.Substring(0, 3000) + ' ...(ingekort)'
-    }
+    # De tekst van Azure zelf gaat nooit naar het log of de samenvatting: alleen wat Get-AzSafeErrorInfo er veilig uit leest.
+    $errorInfo = Get-AzSafeErrorInfo -Text $(if ($success) { $null } else { $combined })
+    $safeError = $errorInfo.Summary
     $notFound = -not $success -and $combined -match '(?i)ResourceNotFound|ResourceGroupNotFound|ParentResourceNotFound|could not be found|\(NotFound\)'
     $authorizationFailure = -not $success -and $combined -match '(?i)AuthorizationFailed|does not have authorization|not authorized'
 
     if (-not $Quiet) {
         Write-Host "az: $label"
-        if (-not $success -and $safeError) {
-            Write-Host $safeError
-        }
-        if ($success -and $ShowOutput -and $raw) {
-            Write-Host (ConvertTo-SafeText -Text $raw)
+        if (-not $success) {
+            Write-Host "fout: $(if ($safeError) { $safeError } else { 'exitcode ' + $result.ExitCode + ', zonder melding' })"
         }
     }
     if (-not $success -and -not $AllowFailure) {
-        throw "De az-opdracht is mislukt: $label (exitcode $($result.ExitCode))."
+        throw "De az-opdracht is mislukt: $label (exitcode $($result.ExitCode))$(if ($safeError) { ': ' + $safeError } else { '.' })"
     }
 
     return [pscustomobject]@{
@@ -316,6 +487,7 @@ function Invoke-AzSafe {
         ExitCode = [int] $result.ExitCode
         Raw = $raw
         SafeError = $safeError
+        ErrorInfo = $errorInfo
         NotFound = $notFound
         AuthorizationFailure = $authorizationFailure
     }

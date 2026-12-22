@@ -88,7 +88,9 @@ $sources = @(
     @{ Source = 'image/payload/shell/Program.cs'; Target = 'C:\RISE-build\shell\Program.cs'; Class = 'build'; Content = "class P {}`n" },
     @{ Source = 'image/build/vm/Install-Packs.ps1'; Target = 'C:\RISE-build\vm\Install-Packs.ps1'; Class = 'build'; Content = "# pakketten`n" },
     @{ Source = 'image/packs/demo/pack.json'; Target = 'C:\RISE-build\packs\demo\pack.json'; Class = 'build'; Content = "{}`n" },
-    @{ Source = 'image/packs/demo/pack.json'; Target = 'C:\RISE\packs\demo\pack.json'; Class = 'runtime'; Content = "{}`n" }
+    @{ Source = 'image/packs/demo/pack.json'; Target = 'C:\RISE\packs\demo\pack.json'; Class = 'runtime'; Content = "{}`n" },
+    @{ Source = 'image/policy/appcontrol/block-list.json'; Target = 'C:\RISE-build\policy\appcontrol\block-list.json'; Class = 'build'; Content = "{`"blocked`":[]}`n" },
+    @{ Source = 'image/config/rise-test.json'; Target = 'C:\RISE-build\config.json'; Class = 'build'; Content = "{`"appControl`":{`"mode`":`"audit`"}}`n" }
 )
 
 $workspace = New-TestWorkspace
@@ -159,6 +161,64 @@ try {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Staging 'vm'))) 'de map vm onder de bouwmap is weg'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Staging 'packs'))) 'de map packs onder de bouwmap is weg'
         Assert-True (Test-Path -LiteralPath (Join-Path $case.Staging 'shell\Program.cs')) 'de bron van de shell blijft voor de volgende stappen'
+    }
+
+    Invoke-ImageTest -Name 'Payload: -Class all -SkipBuildFolder vm,packs -Clean haalt shell, beleid, config en runtime opnieuw op en laat niets staan wat een pakket toevoegde' -Action {
+        $case = New-Case 'clean'
+        $manifest = New-TestManifest -Directory $case.Directory -Files $sources
+        [void] (Invoke-Script -Script $payloadScript -Parameters (Get-Parameters $case $manifest @{ Apply = $true; SkipAcl = $true; Class = 'all' }))
+
+        # Wat een pakket (dat als beheerder draait) kan doen: een bestand aanpassen, een bestand toevoegen, een map vervangen.
+        $tampered = @(
+            'bin\first-boot.ps1', 'bin\lib\RiseVm.psm1', 'probe.ps1', 'packs\demo\pack.json')
+        foreach ($relative in $tampered) { [System.IO.File]::WriteAllText((Join-Path $case.Root $relative), "Write-Output 'aangepast door een pakket'`n") }
+        foreach ($relative in 'shell\Program.cs', 'policy\appcontrol\block-list.json', 'config.json') { [System.IO.File]::WriteAllText((Join-Path $case.Staging $relative), "aangepast door een pakket`n") }
+        [System.IO.File]::WriteAllText((Join-Path $case.Root 'bin\extra.ps1'), "Write-Output 'toegevoegd'`n")
+        [System.IO.File]::WriteAllText((Join-Path $case.Root 'bin\lib\extra.psm1'), "function Get-Extra { 1 }`n")
+        [System.IO.File]::WriteAllText((Join-Path $case.Staging 'shell\extra.cs'), "class Extra {}`n")
+        [System.IO.File]::WriteAllText((Join-Path $case.Staging 'policy\extra.xml'), "<x/>`n")
+        [System.IO.File]::WriteAllText((Join-Path $case.Staging 'vm\Install-Packs.ps1'), "# door een pakket aangepast`n")
+        New-Item -ItemType Directory -Path (Join-Path $case.Root 'state') | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $case.Root 'state\bewaren.txt'), "niet van de payload`n")
+
+        $global:TestDownloadCalls = 0
+        $result = Invoke-Script -Script $payloadScript -Parameters (Get-Parameters $case $manifest @{
+                Apply = $true; SkipAcl = $true; Class = 'all'; SkipBuildFolder = @('vm', 'packs'); Clean = $true })
+        Assert-Equal '' $result.Error "de stap slaagt: $($result.Error)"
+        Assert-Equal 7 $global:TestDownloadCalls 'alles behalve de mappen vm en packs onder de bouwmap wordt opnieuw opgehaald (4 runtime, shell, beleid en config)'
+        foreach ($file in $sources) {
+            if ($file.Target -match '^C:\\RISE-build\\(vm|packs)\\') { continue }
+            $relative = $file.Target.Substring($(if ($file.Class -eq 'build') { 'C:\RISE-build\'.Length } else { 'C:\RISE\'.Length }))
+            $path = Join-Path $(if ($file.Class -eq 'build') { $case.Staging } else { $case.Root }) $relative
+            Assert-Equal (Get-HashHex (ConvertTo-AsciiBytes $file.Content)) (Get-HashHex ([System.IO.File]::ReadAllBytes($path))) "hersteld: $relative"
+        }
+        foreach ($extra in @((Join-Path $case.Root 'bin\extra.ps1'), (Join-Path $case.Root 'bin\lib\extra.psm1'), (Join-Path $case.Staging 'shell\extra.cs'), (Join-Path $case.Staging 'policy\extra.xml'))) {
+            Assert-True (-not (Test-Path -LiteralPath $extra)) "een toegevoegd bestand is weg: $(Split-Path -Leaf $extra)"
+        }
+        Assert-Equal "# door een pakket aangepast`n" ([System.IO.File]::ReadAllText((Join-Path $case.Staging 'vm\Install-Packs.ps1'))) 'de map vm blijft buiten beeld: niet opnieuw opgehaald en niet verwijderd'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Staging 'packs\demo\pack.json')) 'de map packs onder de bouwmap blijft staan'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'state\bewaren.txt')) 'wat niet van de payload is (state), blijft staan'
+        Assert-True ($result.Output -match 'OK: .*bin verwijderd \(-Clean\)') 'de uitvoer noemt wat is verwijderd'
+        $info = Get-Content -LiteralPath (Join-Path $case.Root 'build-info.json') -Raw | ConvertFrom-Json
+        Assert-Equal '2026.12.2' $info.imageVersion 'build-info.json is opnieuw geschreven'
+    }
+
+    Invoke-ImageTest -Name 'Payload: zonder -Apply toont -Clean wat er zou verdwijnen en doet het niets; een ongeldige mapnaam wordt geweigerd' -Action {
+        $case = New-Case 'cleanplan'
+        $manifest = New-TestManifest -Directory $case.Directory -Files $sources
+        [void] (Invoke-Script -Script $payloadScript -Parameters (Get-Parameters $case $manifest @{ Apply = $true; SkipAcl = $true; Class = 'all' }))
+        [System.IO.File]::WriteAllText((Join-Path $case.Root 'bin\extra.ps1'), "x`n")
+        $global:TestDownloadCalls = 0
+        $result = Invoke-Script -Script $payloadScript -Parameters (Get-Parameters $case $manifest @{ Class = 'all'; SkipBuildFolder = @('vm', 'packs'); Clean = $true })
+        Assert-Equal '' $result.Error 'het plan slaagt'
+        Assert-True ($result.Output -match 'PLAN: .*\\bin verwijderen en opnieuw ophalen \(-Clean\)') 'het plan noemt de map bin'
+        Assert-True ($result.Output -match 'PLAN: .*\\config\.json verwijderen') 'en het bestand config.json'
+        Assert-True ($result.Output -match 'zonder de mappen vm, packs onder de bouwmap') 'en de overgeslagen mappen'
+        Assert-True ($result.Output -notmatch 'PLAN: image/build/vm/Install-Packs\.ps1') 'een overgeslagen bestand staat niet in het plan'
+        Assert-Equal 0 $global:TestDownloadCalls 'niets opgehaald'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'bin\extra.ps1')) 'niets verwijderd'
+        $bad = Invoke-Script -Script $payloadScript -Parameters (Get-Parameters $case $manifest @{ Apply = $true; SkipAcl = $true; SkipBuildFolder = @('..\RISE') })
+        Assert-True ($bad.Error -match 'Ongeldige mapnaam') 'een pad als mapnaam wordt geweigerd'
     }
 
     Invoke-ImageTest -Name 'Payload: een afwijkende SHA-256 stopt het script; er komt niets meer op de VM' -Action {

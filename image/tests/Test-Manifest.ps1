@@ -216,6 +216,37 @@ Invoke-ImageTest -Name 'Manifest: namen die niet in een URL passen, te grote bes
     }
 }
 
+Invoke-ImageTest -Name 'Manifest: alleen tekst; een binair bestand laat het manifest falen' -Action {
+    $root = New-TestWorkspace
+    try {
+        New-FakeRepository -Root $root
+        $manifest = New-ImageManifest -RepositoryRoot $root -CommitSha $sha -GeneratedUtc $time
+        Assert-True (Test-ImageManifest -Json $manifest.Json -RepositoryRoot $root).Valid 'tekst is geen probleem'
+        Assert-True (Test-ManifestTextBytes -Bytes ([Text.Encoding]::UTF8.GetBytes("regel een`r`nregel twee`n"))) 'CRLF en LF zijn tekst'
+        Assert-True (Test-ManifestTextBytes -Bytes ([byte[]] @(0xEF, 0xBB, 0xBF, 0x61))) 'UTF-8 met BOM is tekst'
+        Assert-True (Test-ManifestTextBytes -Bytes ([byte[]] @())) 'een leeg bestand is tekst'
+        $path = Join-Path $root 'image\payload\shell\Logo.dat'
+        foreach ($case in @(
+                @{ Label = 'een NUL-byte'; Bytes = [byte[]] @(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00) },
+                @{ Label = 'UTF-16'; Bytes = [Text.Encoding]::Unicode.GetBytes("tekst`r`n") },
+                @{ Label = 'bytes die geen UTF-8 zijn'; Bytes = [byte[]] @(0x61, 0xFF, 0xFE, 0x62, 0x0D, 0x0A) })) {
+            [IO.File]::WriteAllBytes($path, $case.Bytes)
+            Assert-Throws { New-ImageManifest -RepositoryRoot $root -CommitSha $sha -GeneratedUtc $time } 'geen tekst.*Logo\.dat.*alleen tekst' "het manifest weigert $($case.Label)"
+            Assert-True (-not (Test-ManifestTextBytes -Bytes $case.Bytes)) "de controle herkent $($case.Label)"
+        }
+        # Ook een manifest dat al bestaat, controleert dat de bron nog tekst is.
+        Remove-Item -LiteralPath $path
+        $before = New-ImageManifest -RepositoryRoot $root -CommitSha $sha -GeneratedUtc $time
+        Write-RepoFile $root 'image/payload/scripts/first-boot.ps1' "first`n"
+        [IO.File]::WriteAllBytes((Join-Path $root 'image\payload\scripts\first-boot.ps1'), [byte[]] @(0x00, 0x01, 0x02))
+        $check = Test-ImageManifest -Json $before.Json -RepositoryRoot $root
+        Assert-True (-not $check.Valid -and ($check.Problems -join ' ') -match 'geen tekst: image/payload/scripts/first-boot\.ps1') 'Test-ImageManifest meldt een bronbestand dat geen tekst meer is'
+    }
+    finally {
+        Remove-TestWorkspace -Path $root
+    }
+}
+
 Invoke-ImageTest -Name 'Manifest: het script schrijft het bestand en meldt aantal en SHA-256' -Action {
     $root = New-TestWorkspace
     try {

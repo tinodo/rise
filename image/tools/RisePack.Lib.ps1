@@ -108,6 +108,116 @@ function Get-RisePropertyNameDeep {
     return @($result)
 }
 
+# Een pakket mag het platform nooit adresseren: de eigen machine, interne netwerken, de metadata-service van Azure (169.254.169.254)
+# en de WireServer (168.63.129.16). Een openbaar IPv4-adres mag wel: een licentieserver heeft vaak een vast adres. De documentatiebereiken
+# (192.0.2.0/24, 198.51.100.0/24 en 203.0.113.0/24) zijn niet te routeren en blijven toegestaan, voor voorbeelden.
+# De toets ziet de naam en niet het adres waarnaar een naam verwijst. Een tweede controle op de omgezette adressen hoort bij het plan van
+# de firewallregels op de VM (de instellingen).
+$script:RisePlatformRange = @(
+    @{ Network = '0.0.0.0'; Bits = 8; Label = '0.0.0.0/8 (dit netwerk)' },
+    @{ Network = '10.0.0.0'; Bits = 8; Label = '10.0.0.0/8 (intern netwerk, RFC 1918)' },
+    @{ Network = '100.64.0.0'; Bits = 10; Label = '100.64.0.0/10 (gedeeld adresbereik van providers)' },
+    @{ Network = '127.0.0.0'; Bits = 8; Label = '127.0.0.0/8 (loopback, de machine zelf)' },
+    @{ Network = '168.63.129.16'; Bits = 32; Label = '168.63.129.16 (WireServer van Azure)' },
+    @{ Network = '169.254.0.0'; Bits = 16; Label = '169.254.0.0/16 (link-local, met de metadata-service van Azure)' },
+    @{ Network = '172.16.0.0'; Bits = 12; Label = '172.16.0.0/12 (intern netwerk, RFC 1918)' },
+    @{ Network = '192.0.0.0'; Bits = 24; Label = '192.0.0.0/24 (gereserveerd voor het protocol)' },
+    @{ Network = '192.168.0.0'; Bits = 16; Label = '192.168.0.0/16 (intern netwerk, RFC 1918)' },
+    @{ Network = '198.18.0.0'; Bits = 15; Label = '198.18.0.0/15 (meetbereik)' },
+    @{ Network = '224.0.0.0'; Bits = 4; Label = '224.0.0.0/4 (multicast)' },
+    @{ Network = '240.0.0.0'; Bits = 4; Label = '240.0.0.0/4 (gereserveerd, met het broadcastadres)' }
+)
+$script:RisePlatformSuffix = @('.localhost', '.local', '.localdomain', '.internal')
+
+# Leest een tekst als IPv4-adres, ook in de vormen die een besturingssysteem accepteert (een getal, hexadecimaal, octaal, drie delen).
+# Geeft $null als de tekst geen IPv4-adres is. Canonical is waar bij vier decimale delen zonder voorloopnul.
+function ConvertTo-RiseIPv4 {
+    param([AllowNull()] [string] $Text)
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return $null
+    }
+    $parts = @($Text.Split('.'))
+    if ($parts.Count -gt 4) {
+        return $null
+    }
+    $numbers = [System.Collections.Generic.List[double]]::new()
+    $canonical = $parts.Count -eq 4
+    foreach ($part in $parts) {
+        if ($part -match '^0x[0-9a-f]{1,8}$') {
+            $numbers.Add([double] [Convert]::ToUInt64($part.Substring(2), 16))
+            $canonical = $false
+        }
+        elseif ($part -match '^0[0-7]+$') {
+            if ($part.Length -gt 12) { return $null }
+            $numbers.Add([double] [Convert]::ToUInt64($part, 8))
+            $canonical = $false
+        }
+        elseif ($part -match '^[0-9]{1,10}$') {
+            $numbers.Add([double] [uint64] $part)
+            if ($part.Length -gt 1 -and $part.StartsWith('0')) { $canonical = $false }
+            if ($part -match '^[0-9]{4,}$') { $canonical = $false }
+        }
+        else {
+            return $null
+        }
+    }
+    $count = $numbers.Count
+    for ($index = 0; $index -lt $count - 1; $index++) {
+        if ($numbers[$index] -gt 255) { return $null }
+    }
+    if ($numbers[$count - 1] -gt ([math]::Pow(256, 5 - $count) - 1)) {
+        return $null
+    }
+    $value = [double] 0
+    for ($index = 0; $index -lt $count - 1; $index++) {
+        $value += $numbers[$index] * [math]::Pow(256, 3 - $index)
+    }
+    $value += $numbers[$count - 1]
+    if ($canonical) {
+        foreach ($number in $numbers) {
+            if ($number -gt 255) { $canonical = $false }
+        }
+    }
+    return [pscustomobject]@{ Value = [uint64] $value; Canonical = $canonical }
+}
+
+# Geeft $null als de host geen platform adresseert, anders een object met Code en Message.
+function Get-RiseEndpointHostProblem {
+    param([Parameter(Mandatory)] [string] $HostName)
+
+    $name = $HostName.Trim().TrimEnd('.').ToLowerInvariant()
+    if ($name -eq 'localhost' -or $name.EndsWith('.localhost')) {
+        return [pscustomobject]@{ Code = 'eindpunt-platform'; Message = "Eindpunt '$HostName' is localhost: de machine zelf. Een pakket mag het platform nooit adresseren." }
+    }
+    if ($name -match '^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+)){0,3}$') {
+        $address = ConvertTo-RiseIPv4 -Text $name
+        if ($null -eq $address -or -not $address.Canonical) {
+            return [pscustomobject]@{ Code = 'eindpunt-ip-vorm'; Message = "Eindpunt '$HostName' is geen IPv4-adres in de gewone vorm a.b.c.d. Een getal, een hexadecimale of octale vorm wordt geweigerd: zo is een intern adres te verbergen." }
+        }
+        foreach ($range in $script:RisePlatformRange) {
+            $network = (ConvertTo-RiseIPv4 -Text $range.Network).Value
+            $size = [math]::Pow(2, 32 - $range.Bits)
+            if ($address.Value -ge $network -and $address.Value -lt ($network + $size)) {
+                return [pscustomobject]@{ Code = 'eindpunt-platform'; Message = "Eindpunt '$HostName' ligt in $($range.Label). Een pakket mag het platform en interne netwerken nooit adresseren." }
+            }
+        }
+        return $null
+    }
+    if ($name -notmatch '\.') {
+        return [pscustomobject]@{ Code = 'eindpunt-platform'; Message = "Eindpunt '$HostName' is geen volledige hostnaam (er staat geen punt in). Zo'n naam verwijst naar een machine op het interne netwerk." }
+    }
+    foreach ($suffix in $script:RisePlatformSuffix) {
+        if ($name.EndsWith($suffix)) {
+            return [pscustomobject]@{ Code = 'eindpunt-platform'; Message = "Eindpunt '$HostName' eindigt op ${suffix}: een naam voor het interne netwerk. Een pakket mag het platform nooit adresseren." }
+        }
+    }
+    if (($name.Split('.')[-1]) -match '^[0-9]+$') {
+        return [pscustomobject]@{ Code = 'eindpunt-ip-vorm'; Message = "Eindpunt '$HostName' eindigt op een getal en is geen geldige hostnaam of geen IPv4-adres." }
+    }
+    return $null
+}
+
 function Test-RisePack {
     [CmdletBinding()]
     param(
@@ -240,6 +350,12 @@ function Test-RisePack {
         }
         elseif ($hostName -match '[/\\:]' -or $hostName -match '^(0\.0\.0\.0|255\.255\.255\.255|any|all|internet)$') {
             & $add 'eindpunt-heel-netwerk' "Eindpunt '$hostName' is een heel netwerk of geen enkele host. Noem een vaste host."
+        }
+        else {
+            $problem = Get-RiseEndpointHostProblem -HostName $hostName
+            if ($null -ne $problem) {
+                & $add $problem.Code $problem.Message
+            }
         }
         if ($ports.Count -eq 0) {
             & $add 'eindpunt-poorten' "Eindpunt '$hostName' noemt geen poorten."
