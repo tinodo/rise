@@ -339,36 +339,129 @@ function ConvertFrom-RiseCiToolOutput {
 }
 
 function ConvertFrom-RiseCiPolicyEventXml {
-    # Leest een gebeurtenis 3099 (beleid geladen). Gemeten op Windows Server 2025 (build 26100): het veld PolicyGUID
-    # (met accolades) en het veld Options (hex); OptionsV2 telt niet mee. Een gebeurtenis zonder GUID of zonder
-    # opties geeft $null.
+    # Leest een gebeurtenis 3099 (beleid geladen). Gemeten op Windows Server 2025 (build 26100): de velden PolicyNameBuffer
+    # (de naam van het beleid), PolicyIdBuffer (de Id uit de beleidsinformatie), PolicyGUID (met accolades), Status (hex),
+    # Options (hex) en PolicyHash; OptionsV2 telt niet mee. Het tijdstip is TimeCreated (UTC). Een gebeurtenis zonder
+    # GUID of zonder opties geeft $null.
     param([Parameter(Mandatory)] [string] $EventXml)
     $xml = New-Object System.Xml.XmlDocument
     $xml.LoadXml($EventXml)
     $namespace = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
     $namespace.AddNamespace('e', 'http://schemas.microsoft.com/win/2004/08/events/event')
     $id = $null
+    $fallbackId = $null
     $hex = $null
+    $name = ''
+    $infoId = ''
+    $status = $null
     foreach ($data in $xml.SelectNodes('//e:EventData/e:Data', $namespace)) {
-        $name = $data.GetAttribute('Name')
+        $field = $data.GetAttribute('Name')
         $value = $data.InnerText.Trim()
-        if ($null -eq $id -and $value -match '^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$') { $id = ConvertTo-RiseGuidKey $value }
-        if ($name -match 'Options$' -and $value -match '^(0[xX])?[0-9A-Fa-f]{1,8}$') { $hex = $value }
+        $isGuid = ($value -match '^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$')
+        if ($field -eq 'PolicyGUID' -and $isGuid) { $id = ConvertTo-RiseGuidKey $value }
+        elseif ($null -eq $fallbackId -and $isGuid) { $fallbackId = ConvertTo-RiseGuidKey $value }
+        if ($field -match 'Options$' -and $value -match '^(0[xX])?[0-9A-Fa-f]{1,8}$') { $hex = $value }
+        if ($field -eq 'PolicyNameBuffer') { $name = $value }
+        if ($field -eq 'PolicyIdBuffer') { $infoId = $value }
+        if ($field -eq 'Status' -and $value -match '^(0[xX])?[0-9A-Fa-f]{1,8}$') { $status = [Convert]::ToInt64(($value -replace '^0[xX]', ''), 16) }
     }
+    if ($null -eq $id) { $id = $fallbackId }
     if ($null -eq $id -or $null -eq $hex) { return $null }
-    return [pscustomobject]@{ PolicyId = $id; Options = @(ConvertFrom-RiseCiOptionsHex -Hex $hex) }
+    $time = $null
+    $created = $xml.SelectSingleNode('//e:System/e:TimeCreated', $namespace)
+    if ($null -ne $created) {
+        $parsedTime = [datetime]::MinValue
+        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        if ([datetime]::TryParse($created.GetAttribute('SystemTime'), [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref] $parsedTime)) { $time = $parsedTime }
+    }
+    return [pscustomobject]@{
+        PolicyId = $id
+        Options = @(ConvertFrom-RiseCiOptionsHex -Hex $hex)
+        Time = $time
+        Name = $name
+        InfoId = $infoId
+        Status = $status
+    }
 }
 
-function Get-RiseCiPolicyEventOptions {
-    # Leest gebeurtenis 3099 en geeft per beleids-ID de opties terug. Op de runner kwam er voor beleid dat met CiTool
-    # was geladen geen gebeurtenis; PolicyOptions in de JSON van CiTool is daarom de eerste bron.
+function Get-RiseBootTime {
+    # Het tijdstip waarop Windows is gestart (UTC), uit Win32_OperatingSystem. $null als het niet te lezen is.
+    try {
+        $system = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $boot = $system.LastBootUpTime
+        if ($null -ne $boot) { return ([datetime] $boot).ToUniversalTime() }
+    }
+    catch {
+        return $null
+    }
+    return $null
+}
+
+function ConvertTo-RiseCiEvidenceMap {
+    # Zet gebeurtenissen 3099 (XML-tekst) om in een hashtable van beleids-ID naar het nieuwste bewijs. Een gebeurtenis
+    # zonder tijdstip telt niet mee.
+    param([AllowEmptyCollection()] [string[]] $EventXml)
     $result = @{}
-    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3099 } -ErrorAction Stop)
-    foreach ($event in $events) {
-        $parsed = ConvertFrom-RiseCiPolicyEventXml -EventXml $event.ToXml()
-        if ($null -ne $parsed -and -not $result.ContainsKey($parsed.PolicyId)) { $result[$parsed.PolicyId] = $parsed.Options }
+    foreach ($text in @($EventXml)) {
+        $parsed = ConvertFrom-RiseCiPolicyEventXml -EventXml $text
+        if ($null -eq $parsed -or $null -eq $parsed.Time) { continue }
+        if (-not $result.ContainsKey($parsed.PolicyId) -or $parsed.Time -gt $result[$parsed.PolicyId].Time) { $result[$parsed.PolicyId] = $parsed }
     }
     return $result
+}
+
+function Get-RiseCiPolicyEventEvidence {
+    # Leest gebeurtenis 3099 sinds -Since (UTC) en geeft per beleids-ID het nieuwste bewijs terug (zie
+    # ConvertFrom-RiseCiPolicyEventXml). Een auditversie en een gehandhaafde versie hebben hetzelfde beleids-ID; daarom
+    # leest dit alleen de gebeurtenissen van de huidige start van Windows. Op de runner kwam er voor beleid dat met CiTool
+    # was geladen geen gebeurtenis; PolicyOptions in de JSON van CiTool is daarom de eerste bron.
+    param([Parameter(Mandatory)] [datetime] $Since)
+    $filter = @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3099; StartTime = $Since.ToLocalTime() }
+    try {
+        $events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop)
+    }
+    catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { return @{} }
+        throw
+    }
+    return (ConvertTo-RiseCiEvidenceMap -EventXml @($events | ForEach-Object { $_.ToXml() }))
+}
+
+function Get-RiseExpectedPolicyInfoId {
+    # De Id in de beleidsinformatie van de twee basisbeleiden van RISE is 'RISE-' en de versie (de generator in
+    # policy\appcontrol\RiseAppControlPolicy.psm1 zet hem zo; een test vergelijkt ze). Voor een ander beleid is er geen
+    # verwachte waarde.
+    param([string] $Role, [string] $Version)
+    if (($Role -eq 'AllowBase' -or $Role -eq 'DenyBase') -and -not [string]::IsNullOrWhiteSpace($Version)) { return ('RISE-' + $Version.Trim()) }
+    return $null
+}
+
+function Test-RiseCiPolicyEvidence {
+    # Beslist of een gebeurtenis 3099 de modus van het nu geladen beleid bewijst. Het beleids-ID is voor de auditversie en
+    # de gehandhaafde versie gelijk, dus het ID alleen bewijst niets. Een gebeurtenis telt alleen als hij van de huidige
+    # start van Windows is, het laden gelukt is en de naam (audit of gehandhaafd) en de versie die van het geladen beleid
+    # zijn. Anders blijft de modus onbekend en telt het beleid niet als gehandhaafd.
+    param(
+        [Parameter(Mandatory)] [object] $Record,
+        [Parameter(Mandatory)] [string] $Role,
+        [AllowNull()] [object] $Evidence,
+        [AllowNull()] [object] $BootTimeUtc
+    )
+    $reject = { param($Reason) [pscustomobject]@{ Accepted = $false; Reason = $Reason } }
+    if ($null -eq $BootTimeUtc) { return (& $reject 'de starttijd van Windows is niet te lezen') }
+    $time = Get-RiseValue $Evidence 'Time' $null
+    $name = [string] (Get-RiseValue $Evidence 'Name' '')
+    $infoId = [string] (Get-RiseValue $Evidence 'InfoId' '')
+    $options = Get-RiseValue $Evidence 'Options' $null
+    if ($null -eq $time -or $name -eq '' -or $infoId -eq '' -or $null -eq $options) { return (& $reject 'de gebeurtenis heeft geen tijd, naam, versie of opties') }
+    if (([datetime] $time).ToUniversalTime() -lt ([datetime] $BootTimeUtc).ToUniversalTime()) { return (& $reject 'de gebeurtenis is van een eerdere start van Windows') }
+    $status = Get-RiseValue $Evidence 'Status' $null
+    if ($null -eq $status -or [int64] $status -ne 0) { return (& $reject 'het laden van het beleid is niet gelukt of de Status ontbreekt') }
+    if (-not [string]::Equals($name, [string] $Record.FriendlyName, [StringComparison]::OrdinalIgnoreCase)) { return (& $reject 'de naam in de gebeurtenis is niet die van het geladen beleid') }
+    $expected = Get-RiseExpectedPolicyInfoId -Role $Role -Version ([string] $Record.Version)
+    if ($null -eq $expected) { return (& $reject 'de versie van dit beleid is niet aan een gebeurtenis te koppelen') }
+    if (-not [string]::Equals($infoId, $expected, [StringComparison]::OrdinalIgnoreCase)) { return (& $reject 'de versie in de gebeurtenis is niet die van het geladen beleid') }
+    return [pscustomobject]@{ Accepted = $true; Reason = '' }
 }
 
 function Get-RiseAppControlState {
@@ -376,16 +469,21 @@ function Get-RiseAppControlState {
     .SYNOPSIS
     Leest de actieve applicatiecontrole van de VM (CiTool) en geeft per beleid een object terug, voor de probe.
     .DESCRIPTION
-    -Runner vervangt CiTool (een scriptblock met param($Arguments) dat de uitvoerregels teruggeeft); -EventReader vervangt
-    het lezen van gebeurtenis 3099. Mode is 'audit' of 'enforced' als de opties van het beleid bekend zijn, anders
-    'unknown'. IsActive is 'Is Currently Enforced' van CiTool: het beleid is geladen. Dat zegt niets over de auditmodus.
+    -Runner vervangt CiTool (een scriptblock met param($Arguments) dat de uitvoerregels teruggeeft). Mode is 'audit' of
+    'enforced' als de opties van het beleid bekend zijn, anders 'unknown' (dat telt niet als gehandhaafd). De bron is
+    PolicyOptions in de JSON van CiTool. Ontbreekt die, dan geldt alleen een gebeurtenis 3099 van de huidige start van
+    Windows (na -BootTime, standaard LastBootUpTime) met dezelfde naam en versie als het geladen beleid. -EventReader
+    vervangt het lezen van die gebeurtenissen: een scriptblock met param($Since) dat een hashtable teruggeeft van
+    beleids-ID naar bewijs (Options, Time, Name, InfoId, Status). ModeNote zegt waarom een gebeurtenis niet is gebruikt.
+    IsActive is 'Is Currently Enforced' van CiTool: het beleid is geladen. Dat zegt niets over de auditmodus.
     -PackNames laat de aanvulling van die pakketten bij hun naam herkennen.
     #>
     [CmdletBinding()]
     param(
         [scriptblock] $Runner,
         [scriptblock] $EventReader,
-        [string[]] $PackNames = @()
+        [string[]] $PackNames = @(),
+        [object] $BootTime = $null
     )
     if ($null -eq $Runner) { $Runner = { param($Arguments) Invoke-RiseCiTool -Arguments $Arguments } }
     $lines = @(& $Runner @('--list-policies', '-json'))
@@ -396,26 +494,51 @@ function Get-RiseAppControlState {
     $packIds = @{}
     foreach ($pack in $PackNames) { $packIds[(Get-RiseAppControlPolicyId -Role PackSupplemental -Name $pack).ToString('D').ToLowerInvariant()] = $pack }
 
-    $eventOptions = $null
+    $evidence = $null
+    $bootUtc = $null
     $needEvents = @($records | Where-Object { $null -eq $_.Options -and $_.IsSystemPolicy -ne $true }).Count -gt 0
     if ($needEvents) {
-        try {
-            if ($null -eq $EventReader) { $EventReader = { Get-RiseCiPolicyEventOptions } }
-            $eventOptions = & $EventReader
-        }
-        catch {
-            $eventOptions = $null
+        if ($null -ne $BootTime) { $bootUtc = ([datetime] $BootTime).ToUniversalTime() } else { $bootUtc = Get-RiseBootTime }
+        if ($null -ne $bootUtc) {
+            try {
+                if ($null -eq $EventReader) { $EventReader = { param($Since) Get-RiseCiPolicyEventEvidence -Since $Since } }
+                $evidence = & $EventReader $bootUtc
+            }
+            catch {
+                $evidence = $null
+            }
         }
     }
 
     foreach ($record in $records) {
         $type = 'Base'
         if ($record.BasePolicyId -ne '' -and $record.BasePolicyId -ne $record.PolicyId) { $type = 'Supplemental' }
+
+        $role = 'Other'
+        $packName = $null
+        if ($record.IsSystemPolicy -eq $true) { $role = 'System' }
+        elseif ($record.PolicyId -eq $allowId) { $role = 'AllowBase' }
+        elseif ($record.PolicyId -eq $denyId) { $role = 'DenyBase' }
+        elseif ($packIds.ContainsKey($record.PolicyId)) { $role = 'PackSupplemental'; $packName = $packIds[$record.PolicyId] }
+        elseif ($type -eq 'Supplemental') { $role = 'Supplemental' }
+
         $options = $record.Options
         $source = 'citool-options'
-        if ($null -eq $options -and $null -ne $eventOptions -and $eventOptions.ContainsKey($record.PolicyId)) {
-            $options = @($eventOptions[$record.PolicyId])
-            $source = 'event-3099'
+        $note = ''
+        if ($null -eq $options -and $type -eq 'Base' -and $record.IsSystemPolicy -ne $true) {
+            if ($null -eq $bootUtc) {
+                $note = 'geen gebeurtenis 3099 gebruikt: de starttijd van Windows is niet te lezen'
+            }
+            elseif ($null -ne $evidence -and $evidence.ContainsKey($record.PolicyId)) {
+                $verdict = Test-RiseCiPolicyEvidence -Record $record -Role $role -Evidence $evidence[$record.PolicyId] -BootTimeUtc $bootUtc
+                if ($verdict.Accepted) {
+                    $options = @($evidence[$record.PolicyId].Options)
+                    $source = 'event-3099'
+                }
+                else {
+                    $note = 'gebeurtenis 3099 geweigerd: ' + $verdict.Reason
+                }
+            }
         }
         $mode = 'unknown'
         if ($null -ne $options) {
@@ -426,14 +549,6 @@ function Get-RiseAppControlState {
             $source = 'none'
         }
         if ($type -eq 'Supplemental') { $mode = 'inherited' }
-
-        $role = 'Other'
-        $packName = $null
-        if ($record.IsSystemPolicy -eq $true) { $role = 'System' }
-        elseif ($record.PolicyId -eq $allowId) { $role = 'AllowBase' }
-        elseif ($record.PolicyId -eq $denyId) { $role = 'DenyBase' }
-        elseif ($packIds.ContainsKey($record.PolicyId)) { $role = 'PackSupplemental'; $packName = $packIds[$record.PolicyId] }
-        elseif ($type -eq 'Supplemental') { $role = 'Supplemental' }
 
         [pscustomobject]@{
             PolicyId = $record.PolicyId
@@ -452,6 +567,7 @@ function Get-RiseAppControlState {
             Options = $options
             Mode = $mode
             ModeSource = $source
+            ModeNote = $note
         }
     }
 }
@@ -606,6 +722,48 @@ function ConvertTo-RiseAlHashData {
     return ('0x' + $text.ToUpperInvariant())
 }
 
+function Test-RiseAlNameMatch {
+    # In de naamvelden van een uitgeversregel kent AppLocker het jokerteken *. Geeft $true als de twee namen (of patronen)
+    # een bestand gemeen kunnen hebben: het ene past op het andere, hoofdletters tellen niet.
+    param([string] $A, [string] $B)
+    $toRegex = { param($Pattern) '^' + ([regex]::Escape($Pattern) -replace '\\\*', '.*') + '$' }
+    return ([regex]::IsMatch($B, (& $toRegex $A), [System.Text.RegularExpressions.RegexOptions]::IgnoreCase) -or
+        [regex]::IsMatch($A, (& $toRegex $B), [System.Text.RegularExpressions.RegexOptions]::IgnoreCase))
+}
+
+function Find-RiseAlToolOverlap {
+    <#
+    .SYNOPSIS
+    Geeft de hulpprogramma's terug die een uitgeversregel voor een applicatie zou toestaan.
+    .DESCRIPTION
+    Een uitzondering op de toestemmingsregel voor de map Windows geldt alleen voor die ene regel. Een andere
+    toestemmingsregel voor Everyone die hetzelfde programma noemt, laat het toch starten. Deze toets vergelijkt de regel
+    van een applicatie (uitgever, productnaam, originele bestandsnaam) met elk hulpprogramma. Een hulpprogramma met
+    BinaryName * (ssh.exe: alle programma's van een product) overlapt als de applicatie dat product noemt, of als de
+    bestandsnaam van het hulpprogramma op de bestandsnaam van de applicatie past.
+    #>
+    param(
+        [Parameter(Mandatory)] [string] $Publisher,
+        [Parameter(Mandatory)] [string] $Product,
+        [Parameter(Mandatory)] [string] $Binary,
+        [Parameter(Mandatory)] [string] $ToolPublisher,
+        [Parameter(Mandatory)] [object[]] $Tools
+    )
+    foreach ($tool in $Tools) {
+        if (-not (Test-RiseAlNameMatch -A $Publisher -B $ToolPublisher)) { continue }
+        $toolProduct = [string] $tool.productName
+        $toolBinary = [string] $tool.binaryName
+        $productMatches = ($toolProduct -eq '*') -or (Test-RiseAlNameMatch -A $Product -B $toolProduct)
+        if ($toolBinary -eq '*') {
+            $representative = ([string] $tool.file).ToUpperInvariant()
+            if (($Product -ne '*' -and $productMatches) -or (Test-RiseAlNameMatch -A $Binary -B $representative)) { $tool }
+        }
+        elseif ($productMatches -and (Test-RiseAlNameMatch -A $Binary -B $toolBinary)) {
+            $tool
+        }
+    }
+}
+
 function Get-RiseAppLockerFileHash {
     <#
     .SYNOPSIS
@@ -692,6 +850,20 @@ function Get-RiseAppLockerXml {
         if ($path -notmatch '(?i)\.(exe|com)$') { throw "Een toestemmingsregel voor programma's heeft een .exe of .com als doel: $path" }
         $leaf = [System.IO.Path]::GetFileName($path)
         if ($toolFiles.ContainsKey($leaf.ToLowerInvariant())) { throw "$leaf is een hulpprogramma dat studenten niet mogen starten; het kan geen applicatie van het profiel zijn." }
+        $appHash = [string] (Get-RiseValue $app 'Hash' '')
+        $appPublisherName = [string] (Get-RiseValue $app 'Publisher' '')
+        if ($appHash -eq '' -and $appPublisherName -ne '') {
+            # Een regel op uitgever en bestandsnaam geldt voor elk bestand met die handtekening, waar het ook staat. Hij mag
+            # geen hulpprogramma toestaan: een uitzondering op de regel voor de map Windows geldt alleen voor die regel.
+            if ($appPublisherName.Trim() -eq '*') { throw "Applicatie ${path}: een uitgever is verplicht en mag geen * zijn." }
+            $appBinaryName = [string] (Get-RiseValue $app 'BinaryName' '')
+            if ($appBinaryName -eq '') { $appBinaryName = $leaf }
+            if ($appBinaryName -match '[\*\?]') { throw "Applicatie ${path}: de originele bestandsnaam mag geen jokerteken hebben." }
+            $overlap = @(Find-RiseAlToolOverlap -Publisher $appPublisherName -Product ([string] (Get-RiseValue $app 'ProductName' '*')) -Binary $appBinaryName -ToolPublisher $publisher -Tools $tools)
+            if ($overlap.Count -gt 0) {
+                throw "Applicatie ${path}: de regel op uitgever en bestandsnaam staat ook het hulpprogramma $($overlap[0].file) toe. Een uitzondering op de regel voor de map Windows geldt alleen voor die regel; een andere toestemmingsregel laat het programma toch starten."
+            }
+        }
         $key = 'exe|' + $path.ToLowerInvariant()
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true

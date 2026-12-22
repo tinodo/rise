@@ -2,6 +2,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+. (Join-Path $PSScriptRoot 'AppLockerEvalHelpers.ps1')
 
 # De toets van de AppLocker-regels voor de studenten. Get-RiseAppLockerXml staat in de module voor de VM
 # (payload\scripts\lib\RiseAppControl.psm1); de gegevens staan in policy\applocker\applocker.json.
@@ -360,6 +361,220 @@ catch {
             }
         }
         Assert-True ($decisions.Count -ge 3) 'er zijn bestanden getoetst'
+    }
+
+    # Een uitzondering op een toestemmingsregel geldt alleen voor die ene regel. Een andere toestemmingsregel voor Everyone die
+    # hetzelfde programma noemt, laat het toch starten. Deze toetsen laten zien dat het beleid van RISE zo'n regel niet heeft en
+    # dat de generator zo'n regel weigert.
+    Invoke-ImageTest -Name 'Een uitzondering op de regel voor de map Windows wordt niet omzeild: de generator weigert een applicatie die een hulpprogramma toestaat' -Action {
+        $demoPath = 'C:\Program Files\Demo\demo.exe'
+        $refused = @(
+            @{ Name = 'uitgever van de hulpprogramma''s met de bestandsnaam van cmd.exe'; App = @{ Path = $demoPath; Publisher = $microsoft; BinaryName = 'CMD.EXE' }; Pattern = 'cmd\.exe' }
+            @{ Name = 'dezelfde bestandsnaam in kleine letters'; App = @{ Path = $demoPath; Publisher = $microsoft; BinaryName = 'powershell.exe' }; Pattern = 'powershell\.exe' }
+            @{ Name = 'de tweede originele naam van pwsh'; App = @{ Path = $demoPath; Publisher = $microsoft; BinaryName = 'PWSH.DLL' }; Pattern = 'pwsh\.exe' }
+            @{ Name = 'een patroon voor de uitgever'; App = @{ Path = $demoPath; Publisher = 'O=MICROSOFT*'; BinaryName = 'MSHTA.EXE' }; Pattern = 'mshta\.exe' }
+            @{ Name = 'het product van ssh.exe (alle programma''s van OpenSSH)'; App = @{ Path = 'C:\Program Files\OpenSSH\sftp.exe'; Publisher = $microsoft; ProductName = 'OPENSSH FOR WINDOWS' }; Pattern = 'ssh\.exe' }
+            @{ Name = 'een jokerteken als bestandsnaam'; App = @{ Path = $demoPath; Publisher = $microsoft; BinaryName = '*' }; Pattern = 'jokerteken' }
+            @{ Name = 'een jokerteken als uitgever'; App = @{ Path = $demoPath; Publisher = '*'; BinaryName = 'DEMO.EXE' }; Pattern = 'verplicht' }
+            @{ Name = 'een pad met de naam van cmd.exe in Program Files'; App = @{ Path = 'C:\Program Files\Demo\cmd.exe' }; Pattern = 'hulpprogramma' }
+            @{ Name = 'een pad met een macro naar cmd.exe'; App = @{ Path = '%WINDIR%\System32\cmd.exe' }; Pattern = 'hulpprogramma' }
+            @{ Name = 'een pad met een jokerteken'; App = @{ Path = 'C:\Program Files\Demo\*' }; Pattern = 'jokerteken' }
+        )
+        foreach ($case in $refused) {
+            $apps = @([pscustomobject] $case.App)
+            Assert-Throws -Action { Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps $apps } -Pattern $case.Pattern -Message ('geweigerd: ' + $case.Name)
+        }
+        $accepted = @(
+            @{ Name = 'een Microsoft-applicatie met een eigen bestandsnaam'; App = @{ Path = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; Publisher = $microsoft; ProductName = '*'; BinaryName = 'MSEDGE.EXE' } }
+            @{ Name = 'een Microsoft-applicatie met productnaam'; App = @{ Path = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge_proxy.exe'; Publisher = $microsoft; ProductName = 'MICROSOFT EDGE' } }
+            @{ Name = 'een andere uitgever met de bestandsnaam van cmd.exe'; App = @{ Path = 'C:\Program Files\Vendor\terminal.exe'; Publisher = 'O=VENDOR, L=PLACE, S=STATE, C=NL'; BinaryName = 'CMD.EXE' } }
+        )
+        foreach ($case in $accepted) {
+            $result = Get-AppLockerDocument -Xml (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @([pscustomobject] $case.App))
+            Assert-Equal 1 @(Get-Rules -Doc $result -Collection 'Exe' | Where-Object { $_.GetAttribute('Name') -like 'Profiel:*' }).Count ('geaccepteerd: ' + $case.Name)
+        }
+    }
+
+    Invoke-ImageTest -Name 'Alleen de regel voor de map Windows heeft uitzonderingen; geen andere toestemmingsregel voor Everyone kan een verboden hulpprogramma toestaan' -Action {
+        $apps = @(
+            [pscustomobject]@{ Path = 'C:\Program Files\Demo\path-app.exe' }
+            [pscustomobject]@{ Path = 'C:\Program Files\Demo\hash-app.exe'; Hash = ('AB' * 32) }
+            [pscustomobject]@{ Path = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; Publisher = $microsoft; ProductName = '*'; BinaryName = 'MSEDGE.EXE' }
+            [pscustomobject]@{ Path = 'C:\Program Files\Vendor\vendor.exe'; Publisher = 'O=VENDOR, L=PLACE, S=STATE, C=NL'; ProductName = 'VENDOR APP' }
+        )
+        $scanDoc = Get-AppLockerDocument -Xml (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps $apps -ShellPath 'C:\Program Files\RISE\RiseShell.exe' -ShellHash ('CD' * 32))
+        $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
+        $toolFiles = @($data.toolRules.tools | ForEach-Object { ([string] $_.file).ToLowerInvariant() })
+        $toolBinaries = @($data.toolRules.tools | ForEach-Object { if ($_.binaryName -eq '*') { ([string] $_.file).ToUpperInvariant() } else { ([string] $_.binaryName).ToUpperInvariant() } })
+        $checked = 0
+        foreach ($type in 'Exe', 'Msi', 'Script', 'Appx') {
+            foreach ($rule in (Get-Rules -Doc $scanDoc -Collection $type)) {
+                if ($rule.GetAttribute('UserOrGroupSid') -eq $administrators) { continue }
+                $name = $rule.GetAttribute('Name')
+                $isWindowsRule = ($type -eq 'Exe' -and $rule.LocalName -eq 'FilePathRule' -and $rule.SelectSingleNode('Conditions/FilePathCondition').GetAttribute('Path') -eq '%WINDIR%\*')
+                if (-not $isWindowsRule) {
+                    Assert-Equal 0 @($rule.SelectNodes('Exceptions/*')).Count "alleen de regel voor de map Windows heeft uitzonderingen ($name)"
+                }
+                if ($type -ne 'Exe' -or $isWindowsRule) { continue }
+                $checked++
+                Assert-Equal 'Allow' $rule.GetAttribute('Action') "een toestemmingsregel ($name)"
+                switch ($rule.LocalName) {
+                    'FileHashRule' { }
+                    'FilePathRule' {
+                        $path = $rule.SelectSingleNode('Conditions/FilePathCondition').GetAttribute('Path')
+                        Assert-True ($path -notmatch '[\*\?]') "een pad zonder jokerteken ($name)"
+                        Assert-True ($toolFiles -notcontains ([System.IO.Path]::GetFileName($path).ToLowerInvariant())) "het pad noemt geen hulpprogramma ($name)"
+                    }
+                    'FilePublisherRule' {
+                        $condition = $rule.SelectSingleNode('Conditions/FilePublisherCondition')
+                        $binary = $condition.GetAttribute('BinaryName')
+                        Assert-True ($binary -notmatch '[\*\?]') "een vaste bestandsnaam ($name)"
+                        Assert-True ($condition.GetAttribute('PublisherName') -ne '*') "een vaste uitgever ($name)"
+                        if ($condition.GetAttribute('PublisherName') -eq $microsoft) {
+                            Assert-True ($toolBinaries -notcontains $binary.ToUpperInvariant()) "de bestandsnaam is niet die van een hulpprogramma ($name)"
+                        }
+                    }
+                    default { throw "onbekende regel: $name" }
+                }
+            }
+        }
+        Assert-True ($checked -ge 5) 'de toestemmingsregels zijn gecontroleerd'
+    }
+
+    $studentsSid = 'S-1-5-32-545'
+    $sandboxRoot = Join-Path $workspace 'sandbox'
+    $sandbox = New-AppLockerSandbox -Root $sandboxRoot
+    $toolPaths = Get-AppLockerToolPaths -PolicyRoot $policyRoot
+
+    Invoke-ImageTest -Name 'AppLocker van Windows (als aanwezig): welk programma een student wel en niet start, voor kopieen en voor de originelen' -Action {
+        $apps = @(
+            [pscustomobject]@{ Path = $sandbox['app'] }
+            [pscustomobject]@{ Path = $sandbox['vendor-whoami']; Publisher = $microsoft; ProductName = '*'; BinaryName = 'WHOAMI.EXE' }
+        )
+        $policyPath = Join-Path $workspace 'student-policy.xml'
+        Set-Content -LiteralPath $policyPath -Value (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps $apps) -Encoding UTF8
+
+        $expectations = New-Object System.Collections.Generic.List[object]
+        $queries = New-Object System.Collections.Generic.List[object]
+        $add = {
+            param($Label, $Path, $User, $Expected)
+            $id = $Label + '|' + $User
+            $queries.Add([pscustomobject]@{ Id = $id; Xml = $policyPath; User = $User; Path = $Path })
+            $expectations.Add([pscustomobject]@{ Id = $id; Label = $Label; Path = $Path; User = $User; Expected = $Expected })
+        }
+        $system32 = Join-Path $env:WINDIR 'System32'
+        foreach ($label in 'app', 'vendor-whoami') { if ($sandbox.ContainsKey($label)) { & $add $label $sandbox[$label] $studentsSid 'Allowed' } }
+        foreach ($label in 'app-sibling-cmd', 'app-sibling-other', 'vendor-cmd', 'student-cmd', 'student-powershell', 'student-reg') {
+            if ($sandbox.ContainsKey($label)) { & $add $label $sandbox[$label] $studentsSid 'Denied' }
+        }
+        foreach ($file in $toolPaths.Keys) { & $add ('tool ' + $file) $toolPaths[$file] $studentsSid 'Denied' }
+        foreach ($file in 'whoami.exe', 'hostname.exe', 'ipconfig.exe') {
+            if (Test-Path -LiteralPath (Join-Path $system32 $file)) { & $add ('windows ' + $file) (Join-Path $system32 $file) $studentsSid 'Allowed' }
+        }
+        foreach ($label in 'app', 'app-sibling-cmd', 'student-cmd') { if ($sandbox.ContainsKey($label)) { & $add $label $sandbox[$label] $administrators 'Allowed' } }
+        foreach ($file in $toolPaths.Keys) { & $add ('tool ' + $file) $toolPaths[$file] $administrators 'Allowed' }
+        Assert-True ($queries.Count -ge 10) 'er zijn genoeg vragen'
+
+        $answers = Invoke-AppLockerQueries -Queries $queries.ToArray() -Workspace $workspace
+        if ($null -eq $answers) {
+            'SKIP: AppLocker ontbreekt' | Out-Host
+            return
+        }
+        foreach ($item in $expectations) {
+            $answer = $answers[$item.Id]
+            Assert-True ($null -ne $answer) ('geen antwoord voor ' + $item.Id)
+            Assert-True ($answer.Decision -ne 'FOUT') ('Test-AppLockerPolicy gaf een fout voor ' + $item.Id + ': ' + $answer.Rule)
+            if ($answer.Decision -eq 'BESTAAT-NIET') { continue }
+            ('METING: ' + $item.Id + ' | ' + $answer.Decision + $(if ($answer.Rule) { ' | ' + $answer.Rule } else { '' })) | Out-Host
+            if ($item.Expected -eq 'Allowed') { Assert-Equal 'Allowed' $answer.Decision ($item.Id + ' mag starten') }
+            else { Assert-True ($answer.Decision -in 'Denied', 'DeniedByDefault') ($item.Id + ' mag niet starten, kreeg ' + $answer.Decision) }
+        }
+    }
+
+    Invoke-ImageTest -Name 'AppLocker van Windows (als aanwezig): een overlappende toestemmingsregel omzeilt de uitzondering voor een kopie, niet voor het origineel' -Action {
+        $overlapXml = New-Object System.Xml.XmlDocument
+        $overlapXml.LoadXml((Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @([pscustomobject]@{ Path = $sandbox['app'] })))
+        $exeCollection = $overlapXml.SelectSingleNode("/AppLockerPolicy/RuleCollection[@Type='Exe']")
+        $extra = $overlapXml.CreateElement('FilePathRule')
+        $extra.SetAttribute('Id', '00000000-0000-0000-0000-000000000901')
+        $extra.SetAttribute('Name', 'Overlap: map van de student')
+        $extra.SetAttribute('Description', 'Alleen voor de toets.')
+        $extra.SetAttribute('UserOrGroupSid', $everyone)
+        $extra.SetAttribute('Action', 'Allow')
+        $conditions = $overlapXml.CreateElement('Conditions')
+        $condition = $overlapXml.CreateElement('FilePathCondition')
+        $condition.SetAttribute('Path', (Join-Path $sandboxRoot 'student\*'))
+        [void] $conditions.AppendChild($condition)
+        [void] $extra.AppendChild($conditions)
+        [void] $exeCollection.AppendChild($extra)
+        $overlapPath = Join-Path $workspace 'overlap-policy.xml'
+        $overlapXml.Save($overlapPath)
+        $cleanPath = Join-Path $workspace 'clean-policy.xml'
+        Set-Content -LiteralPath $cleanPath -Value (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @([pscustomobject]@{ Path = $sandbox['app'] })) -Encoding UTF8
+
+        $queries = New-Object System.Collections.Generic.List[object]
+        foreach ($policy in @(@{ Name = 'clean'; Path = $cleanPath }, @{ Name = 'overlap'; Path = $overlapPath })) {
+            foreach ($label in 'student-cmd', 'student-powershell', 'student-reg') {
+                if ($sandbox.ContainsKey($label)) { $queries.Add([pscustomobject]@{ Id = $policy.Name + '|' + $label; Xml = $policy.Path; User = $studentsSid; Path = $sandbox[$label] }) }
+            }
+            foreach ($file in $toolPaths.Keys) { $queries.Add([pscustomobject]@{ Id = $policy.Name + '|tool ' + $file; Xml = $policy.Path; User = $studentsSid; Path = $toolPaths[$file] }) }
+        }
+        $answers = Invoke-AppLockerQueries -Queries $queries.ToArray() -Workspace $workspace
+        if ($null -eq $answers) {
+            'SKIP: AppLocker ontbreekt' | Out-Host
+            return
+        }
+        foreach ($query in $queries) {
+            $answer = $answers[$query.Id]
+            Assert-True ($null -ne $answer -and $answer.Decision -ne 'FOUT') ('antwoord voor ' + $query.Id)
+            if ($answer.Decision -eq 'BESTAAT-NIET') { continue }
+            ('METING: ' + $query.Id + ' | ' + $answer.Decision + $(if ($answer.Rule) { ' | ' + $answer.Rule } else { '' })) | Out-Host
+            $inStudentFolder = $query.Id -like '*|student-*'
+            if ($query.Id -like 'overlap|*' -and $inStudentFolder) {
+                Assert-Equal 'Allowed' $answer.Decision ($query.Id + ': de overlappende regel laat de kopie starten')
+            }
+            else {
+                Assert-True ($answer.Decision -in 'Denied', 'DeniedByDefault') ($query.Id + ' blijft geweigerd, kreeg ' + $answer.Decision)
+            }
+        }
+    }
+
+    Invoke-ImageTest -Name 'AppLocker van Windows (als aanwezig): %PROGRAMFILES%\* dekt C:\Program Files en C:\Program Files (x86), en niets in Windows (meting)' -Action {
+        $pfXml = @'
+<AppLockerPolicy Version="1">
+  <RuleCollection Type="Exe" EnforcementMode="Enabled">
+    <FilePathRule Id="00000000-0000-0000-0000-000000000902" Name="Program Files" Description="Alleen voor de toets." UserOrGroupSid="S-1-1-0" Action="Allow">
+      <Conditions><FilePathCondition Path="%PROGRAMFILES%\*" /></Conditions>
+    </FilePathRule>
+  </RuleCollection>
+</AppLockerPolicy>
+'@
+        $pfPath = Join-Path $workspace 'programfiles-policy.xml'
+        Set-Content -LiteralPath $pfPath -Value $pfXml -Encoding UTF8
+        $files = New-Object System.Collections.Generic.List[object]
+        # In een 32-bits proces wijst ProgramFiles naar de x86-map; ProgramW6432 is altijd de 64-bits map.
+        $x64Root = $env:ProgramW6432
+        if (-not $x64Root) { $x64Root = $env:ProgramFiles }
+        $x64 = @(Get-ChildItem -LiteralPath $x64Root -Filter '*.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($x64.Count -eq 1) { $files.Add(@{ Label = 'x64'; Path = $x64[0].FullName; Expected = 'Allowed' }) }
+        $x86Root = ${env:ProgramFiles(x86)}
+        if ($x86Root -and (Test-Path -LiteralPath $x86Root)) {
+            $x86 = @(Get-ChildItem -LiteralPath $x86Root -Filter '*.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($x86.Count -eq 1) { $files.Add(@{ Label = 'x86'; Path = $x86[0].FullName; Expected = 'Allowed' }) }
+        }
+        $files.Add(@{ Label = 'windows'; Path = (Join-Path $env:WINDIR 'System32\whoami.exe'); Expected = 'DeniedByDefault' })
+        $queries = @($files | ForEach-Object { [pscustomobject]@{ Id = $_.Label; Xml = $pfPath; User = $studentsSid; Path = $_.Path } })
+        $answers = Invoke-AppLockerQueries -Queries $queries -Workspace $workspace
+        if ($null -eq $answers) {
+            'SKIP: AppLocker ontbreekt' | Out-Host
+            return
+        }
+        foreach ($file in $files) {
+            $answer = $answers[$file.Label]
+            Assert-True ($null -ne $answer -and $answer.Decision -ne 'FOUT') ('antwoord voor ' + $file.Label)
+            ('METING: %PROGRAMFILES%\* en een programma in ' + $file.Label + ': ' + $answer.Decision) | Out-Host
+            Assert-Equal $file.Expected $answer.Decision ('%PROGRAMFILES%\* en ' + $file.Label)
+        }
     }
 }
 finally {
