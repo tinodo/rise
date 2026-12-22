@@ -1113,6 +1113,18 @@ function Test-RiseEdgePolicy {
     return (Test-RisePolicyValues -Expected $Expected -Actual $Actual -Scope 'machine')
 }
 
+# De sleutels (zonder dubbelen, hoofdletterongevoelig) van een lijst instellingen.
+function Get-RiseSettingKeys {
+    [CmdletBinding()]
+    param([AllowNull()] $Settings)
+    $keys = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($setting in (ConvertTo-RiseFlatList $Settings)) {
+        $key = [string] (Get-RiseAnyProperty $setting @('key'))
+        if ($key) { [void] $keys.Add($key) }
+    }
+    return , ([string[]] @($keys))
+}
+
 # Tijdstip (yyyy-MM-ddTHH:mm:ssZ, of een datum die ConvertFrom-Json al heeft omgezet) als UTC; anders $null.
 function ConvertTo-RiseUtcTime {
     [CmdletBinding()]
@@ -1266,6 +1278,13 @@ $script:RiseChecks = @(
             return [bool] ($machine -and $nonAdmin -and $gpt)
         }
     },
+    @{ Name = 'machinePolicyEffective'; Code = 'machine-policy-not-effective'; Test = {
+            param($d)
+            $files = $d.PolicyFiles
+            if (-not (Test-RiseObject $files) -or $null -eq $d.MachineRegistry) { return $false }
+            return [bool] (Test-RisePolicyValues -Expected (Get-RisePropertyValue $files 'MachineExpected') -Actual $d.MachineRegistry -Scope 'machine')
+        }
+    },
     @{ Name = 'shellPresent'; Code = 'shell-mismatch'; Test = {
             param($d)
             if (-not (Test-RiseObject $d.Shell)) { return $false }
@@ -1317,6 +1336,7 @@ function Get-RiseReadiness {
     $d['EdgeExpected'] = $null
     $d['EdgeActual'] = $null
     $d['PolicyFiles'] = $null
+    $d['MachineRegistry'] = $null
     if ((Test-RiseObject $d['Profile']) -and (Test-RiseObject $d['Ceiling'])) {
         $d['Packs'] = Invoke-RiseProvider -Providers $Providers -Name 'Packs' -Errors $errors -Arguments @($d['Profile'], $d['Ceiling'])
         $d['EdgeExpected'] = Invoke-RiseProvider -Providers $Providers -Name 'EdgeExpected' -Errors $errors -Arguments @(, $d['Profile'])
@@ -1325,6 +1345,14 @@ function Get-RiseReadiness {
             $d['EdgeActual'] = Invoke-RiseProvider -Providers $Providers -Name 'EdgeActual' -Errors $errors -Arguments @(, $keys)
         }
         $d['PolicyFiles'] = Invoke-RiseProvider -Providers $Providers -Name 'PolicyFiles' -Errors $errors -Arguments @(, $d['Profile'])
+        # De echte registerwaarden van alle instellingen van de computer. De uitkomst van gpupdate zegt niets: zonder
+        # gpt.ini gaf gpupdate op de runner code 0 terwijl geen enkele waarde was toegepast.
+        if (Test-RiseObject $d['PolicyFiles']) {
+            $machineKeys = Get-RiseSettingKeys -Settings (Get-RisePropertyValue $d['PolicyFiles'] 'MachineExpected')
+            if ($machineKeys.Count -gt 0) {
+                $d['MachineRegistry'] = Invoke-RiseProvider -Providers $Providers -Name 'MachineRegistry' -Errors $errors -Arguments @(, $machineKeys)
+            }
+        }
     }
 
     $checks = [ordered]@{}
@@ -1631,6 +1659,7 @@ function New-RiseDefaultProviders {
     $p['Packs'] = { param($Profile, $Ceiling) Get-RisePackStatus -Profile $Profile -Ceiling $Ceiling }
     $p['EdgeExpected'] = { param($Profile) Get-RiseEdgeSettingsForProfile -Profile $Profile }
     $p['EdgeActual'] = { param($Keys) Get-RiseRegistryValues -Keys $Keys }
+    $p['MachineRegistry'] = { param($Keys) Get-RiseRegistryValues -Keys $Keys }
     $p['PolicyFiles'] = { param($Profile) Get-RisePolicyFiles -Profile $Profile }
     $p['Shell'] = {
         [pscustomobject]@{

@@ -37,7 +37,7 @@ Invoke-ImageTest -Name 'Probe: alles in orde geeft ready true, een regel JSON, g
         Assert-Equal '2026.12.1' $probe.imageVersion 'imageVersion uit build-info.json'
         Assert-Equal '26200.1000' $probe.windowsBuild 'windowsBuild uit build-info.json'
         Assert-Equal 'exam-sample' $probe.profile 'profiel-id'
-        Assert-Equal 17 @($probe.checks.PSObject.Properties).Count 'zeventien checks: de vijftien vaste, rebootDone en policyFilesMatch'
+        Assert-Equal 18 @($probe.checks.PSObject.Properties).Count 'achttien checks: de vijftien vaste, rebootDone, policyFilesMatch en machinePolicyEffective'
         Assert-Equal 0 $LASTEXITCODE 'afsluitcode 0'
     }
     finally {
@@ -74,13 +74,16 @@ Invoke-ImageTest -Name 'Probe: een mislukte check geeft ready false met de juist
             @{ Name = 'AppControl'; Block = { param($Profile) , $auditDeny }.GetNewClosure(); Check = 'appControlDenyEnforced'; Reason = 'appcontrol-deny-not-enforced' },
             @{ Name = 'AppControl'; Block = { param($Profile) , $withoutDeny }.GetNewClosure(); Check = 'appControlDenyEnforced'; Reason = 'appcontrol-deny-not-enforced' },
             @{ Name = 'Packs'; Block = { param($Profile, $Ceiling) , @([pscustomobject]@{ Name = 'rise-testapp'; Ok = $false }) }; Check = 'packsPresent'; Reason = 'packs-missing' },
-            @{ Name = 'PolicyFiles'; Block = { param($Profile) $noMachine }.GetNewClosure(); Check = 'policyFilesMatch'; Reason = 'policy-files-differ' },
-            @{ Name = 'PolicyFiles'; Block = { param($Profile) $differentMachine }.GetNewClosure(); Check = 'policyFilesMatch'; Reason = 'policy-files-differ' },
+            @{ Name = 'PolicyFiles'; Block = { param($Profile) $noMachine }.GetNewClosure(); Check = 'policyFilesMatch'; Reason = 'policy-files-differ'; Also = @{ Name = 'MachineRegistry'; Block = { param($Keys) @{ 'k' = @{ 'n' = 1 } } } } },
+            @{ Name = 'PolicyFiles'; Block = { param($Profile) $differentMachine }.GetNewClosure(); Check = 'policyFilesMatch'; Reason = 'policy-files-differ'; Also = @{ Name = 'MachineRegistry'; Block = { param($Keys) @{ 'k' = @{ 'n' = 1 } } } } },
+            @{ Name = 'MachineRegistry'; Block = { param($Keys) @{} }; Check = 'machinePolicyEffective'; Reason = 'machine-policy-not-effective' },
+            @{ Name = 'MachineRegistry'; Block = { param($Keys) @{ 'software\policies\microsoft\edge' = @{ 'downloadrestrictions' = 0 } } }; Check = 'machinePolicyEffective'; Reason = 'machine-policy-not-effective' },
             @{ Name = 'Shell'; Block = { [pscustomobject]@{ Expected = ('b' * 64); Actual = ('c' * 64) } }; Check = 'shellPresent'; Reason = 'shell-mismatch' }
         )
         foreach ($case in $cases) {
             $providers = New-RuntimeGoodProviders
             $providers[$case.Name] = $case.Block
+            if ($case.ContainsKey('Also')) { $providers[$case.Also.Name] = $case.Also.Block }
             $output = Invoke-Probe -Root $root -Lib $lib -Providers $providers
             Assert-Equal 1 $output.Count ('een regel voor ' + $case.Check)
             Assert-ValidProbeJson -Json $output[0] -Message $case.Check
@@ -244,7 +247,7 @@ Invoke-ImageTest -Name 'Probe: met de echte providers en zonder de andere module
         Assert-True (-not $probe.ready) 'een machine zonder eerste start is niet gereed'
         Assert-True (@($probe.reasons) -contains 'first-boot-incomplete') 'eerste start niet gedaan'
         Assert-True (@($probe.reasons) -contains 'probe-error') 'ontbrekende modules geven probe-error'
-        Assert-Equal 17 @($probe.checks.PSObject.Properties).Count 'alle checks aanwezig'
+        Assert-Equal 18 @($probe.checks.PSObject.Properties).Count 'alle checks aanwezig'
     }
     finally {
         Remove-RuntimeWorkspace -Path $workspace
