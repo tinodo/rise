@@ -1,0 +1,976 @@
+# Prepare-Capture.ps1 - het laatste script voor het vastleggen van het image, voor de bouwmethode zonder Image Builder. De
+# orchestrator roept het aan met Run Command (als SYSTEM), nadat de lockdown klaar is en nadat hij de Azure-extensies heeft
+# verwijderd. Windows PowerShell 5.1, alleen ASCII, geen modules, geen Add-Type en geen Reflection.Emit.
+#
+# Sysprep draait hier NIET als SYSTEM en ook niet via een taak als SYSTEM: Learn (Sysprep Overview, Unsupported Scenarios) noemt
+# dat niet ondersteund. Het script maakt daarom een tijdelijk lokaal account (standaard rise-sysprep, lid van Administrators,
+# met een eigen willekeurig wachtwoord dat nergens wordt getoond, gelogd of bewaard), laat een eenmalige taak als dat account
+# sysprep draaien en ruimt taak, profiel en account daarna op, ook bij een fout. Sysprep krijgt geen /shutdown en geen /mode:vm:
+# het script sluit de VM niet af en wacht niet op afsluiten. De orchestrator doet az vm deallocate en az vm generalize.
+#
+# Eerst de controles (er verandert nog niets). Een controle die faalt, stopt het script zonder iets te wijzigen; alle controles
+# staan in de uitvoer, de eerste die faalt geeft de reden:
+#   - het proces is 64-bit (een 32-bit PowerShell ziet System32 als SysWOW64 en mist de cmdlets voor lokale accounts);
+#   - de lockdown is klaar: C:\RISE\state\lockdown.json bestaat (Lockdown.ps1 schrijft dat bestand als allerlaatste, alleen na
+#     een lockdown die volledig slaagde; schema lockdown-state.schema.json);
+#   - er is geen openstaande staat van RISE: state bevat niets anders dan lockdown.json, logs is leeg, er is geen *.rise-tmp en
+#     de taak 'RISE First Boot' bestaat, staat aan en draait niet (er is geen Windows-dienst RISE);
+#   - C:\RISE-build is weg;
+#   - er wacht geen herstart (CBS RebootPending, Windows Update RebootRequired, PendingFileRenameOperations) en er is geen
+#     openstaande servicing (CBS RebootInProgress en PackagesPending, een draaiende TiWorker);
+#   - er staan geen Azure-extensies meer in C:\Packages\Plugins, op Microsoft.CPlat.Core.* na (dat is Run Command zelf). Ze
+#     worden bij naam gemeld; de orchestrator verwijdert ze. Dit script verwijdert ze NIET;
+#   - geen enkel volume is versleuteld (Learn: Sysprep vraagt volledig ontsleutelde schijven);
+#   - de dvd-driver cdrom staat aan (Start = 1; Azure koppelt bij de inrichting een ISO, zonder driver blijft de VM in OOBE);
+#   - de Azure VM-agent is aanwezig (de diensten WindowsAzureGuestAgent en RdAgent);
+#   - ImageState is IMAGE_STATE_COMPLETE (een andere staat betekent dat Setup niet klaar is of dat sysprep al liep);
+#   - Administrators hebben het recht Aanmelden als batchtaak en niemand die telt heeft het weigerrecht (de taak loopt als
+#     beheerder; zie README: de lockdown laat dat recht ongemoeid);
+#   - sysprep.exe bestaat en draait niet al.
+# Daarna (alleen met -Apply): wuauserv en usosvc stoppen, de Store-autoupdate uitzetten (HKLM\SOFTWARE\Policies\Microsoft\
+# WindowsStore AutoDownload = 2), de WinHTTP-proxy terugzetten, wissen wat sysprep niet mag zien (C:\Windows\Panther, de logs van
+# een eerdere sysprep, het cachemapje van Windows Update en de tijdelijke mappen van SYSTEM), het account en de taak maken, de
+# taak starten en wachten tot HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State ImageState gelijk is aan
+# IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE (hoogstens 20 minuten) en tot slot taak, profiel en account opruimen. Het script wist
+# niets van de VM-agent of van Run Command: geen mappen, geen logboeken, geen scripts.
+#
+# Zonder -Apply is dit een plan: het leest, toont de controles, telt wat het zou wissen en toont de taak (als XML). De afsluitcode
+# is dan 0, ook als een controle faalt.
+#
+# De laatste regel is altijd het resultaat:
+#   RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}   (afsluitcode 0)
+#   RISE-CAPTURE {"ok":false,"reason":"<code>"}                                (afsluitcode 1)
+# Een plan geeft {"ok":true,"plan":true} of ok:false met erbij "plan":true.
+[CmdletBinding()]
+param(
+    [switch] $Apply,
+    [string] $Root = 'C:\RISE',
+    [string] $StagingRoot = 'C:\RISE-build',
+    [string] $WindowsDirectory,
+    [string] $PackagesRoot,
+    [string[]] $TempDirectory,
+    [string] $TaskName = 'RISE Sysprep',
+    [string] $AccountName = 'rise-sysprep',
+    [hashtable] $Providers
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$WarningPreference = 'SilentlyContinue'
+$InformationPreference = 'SilentlyContinue'
+$ConfirmPreference = 'None'
+
+$script:Lines = New-Object System.Collections.Generic.List[string]
+$script:Checks = New-Object System.Collections.Generic.List[object]
+$script:Secrets = New-Object System.Collections.Generic.List[string]
+$script:OwnPath = [string] $PSCommandPath
+$script:FirstBootTaskName = 'RISE First Boot'
+$script:SysprepArguments = '/oobe /generalize /quiet /quit'
+$script:TargetImageState = 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE'
+$script:ServiceNames = @('wuauserv', 'usosvc')
+$script:AgentServiceNames = @('WindowsAzureGuestAgent', 'RdAgent')
+$script:ListLimit = 10
+$script:PasswordLength = 32
+$script:TimeoutSeconds = 1200
+$script:PollSeconds = 5
+$script:NotStartedSeconds = 90
+$script:FinishedGraceSeconds = 15
+$script:LingerSeconds = 120
+$script:ProfileTries = 6
+$script:TaskNeverRan = 267011
+$script:AdministratorsSid = '*S-1-5-32-544'
+$script:DeniedBatchSids = @('*S-1-5-32-544', '*S-1-5-32-545', '*S-1-1-0', '*S-1-5-11')
+$script:CbsRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+$script:WuKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+$script:SessionManagerKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+$script:CdromKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\cdrom'
+$script:SetupStateKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State'
+$script:StoreKey = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore'
+
+function ConvertTo-AsciiText {
+    param([AllowNull()][string] $Text, [int] $MaxLength = 200)
+    if ($null -eq $Text) { return '' }
+    $clean = ($Text -replace '[\r\n\t]+', ' ') -replace '[^\x20-\x7E]', '?'
+    if ($clean.Length -gt $MaxLength) { $clean = $clean.Substring(0, $MaxLength - 3) + '...' }
+    return $clean
+}
+
+# Een regel voor de uitvoer. Een functie die een waarde teruggeeft, schrijft nooit zelf: de regels gaan eerst in een lijst. Wat
+# in $script:Secrets staat (het wachtwoord van het tijdelijke account) komt er nooit in, ook niet in een foutmelding.
+function Add-Line {
+    param([string] $Text)
+    $line = $Text
+    foreach ($secret in $script:Secrets) {
+        if ($secret) { $line = $line.Replace($secret, '***') }
+    }
+    [void] $script:Lines.Add((ConvertTo-AsciiText -Text $line))
+}
+
+# Een lijst uit een provider: geen waarde of een enkele waarde of een array wordt altijd een array zonder lege plekken.
+function ConvertTo-List {
+    param($Value)
+    $items = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $Value) {
+        foreach ($item in $Value) {
+            if ($null -ne $item) { [void] $items.Add($item) }
+        }
+    }
+    return , $items.ToArray()
+}
+
+# Met -Apply blijft de uitvoer onder de 3500 bytes van Run Command: de eerste zes regels en zoveel van het eind als past.
+function Write-Report {
+    param([string] $Final)
+    $lines = $script:Lines.ToArray()
+    if ($Apply) {
+        $budget = 3000
+        $total = 0
+        foreach ($line in $lines) { $total += $line.Length + 2 }
+        if ($total -gt $budget) {
+            $kept = New-Object System.Collections.Generic.List[string]
+            $head = [Math]::Min(6, $lines.Count)
+            for ($i = 0; $i -lt $head; $i++) { [void] $kept.Add($lines[$i]) }
+            [void] $kept.Add('... (uitvoer ingekort)')
+            $used = 0
+            foreach ($line in $kept) { $used += $line.Length + 2 }
+            $tail = New-Object System.Collections.Generic.List[string]
+            for ($i = $lines.Count - 1; $i -ge $head; $i--) {
+                if ($used + $lines[$i].Length + 2 -gt $budget) { break }
+                $used += $lines[$i].Length + 2
+                $tail.Insert(0, $lines[$i])
+            }
+            $lines = @($kept.ToArray()) + @($tail.ToArray())
+        }
+    }
+    foreach ($line in $lines) { Write-Output $line }
+    Write-Output $Final
+}
+
+# De machine. De tests vervangen elk onderdeel: een provider is een scriptblock; een onbekende naam is een fout.
+function New-DefaultProvider {
+    $p = @{}
+    $p['IsElevated'] = {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        return ($identity.IsSystem -or (New-Object System.Security.Principal.WindowsPrincipal($identity)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator))
+    }
+    # Een 32-bit PowerShell op 64-bit Windows ziet System32 als SysWOW64 en heeft de cmdlets voor lokale accounts niet.
+    $p['Is64BitProcess'] = { return ([Environment]::Is64BitProcess -or -not [Environment]::Is64BitOperatingSystem) }
+    $p['GetService'] = {
+        param($Name)
+        $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+        if ($null -eq $service) { return [pscustomobject]@{ Exists = $false; Status = ''; StartType = '' } }
+        return [pscustomobject]@{ Exists = $true; Status = [string] $service.Status; StartType = [string] $service.StartType }
+    }
+    $p['StopService'] = { param($Name) Stop-Service -Name $Name -Force -ErrorAction Stop }
+    $p['ProcessRunning'] = { param($Name) return (@(Get-Process -Name $Name -ErrorAction SilentlyContinue).Count -gt 0) }
+    $p['GetTask'] = {
+        param($Name)
+        $task = @(Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue)
+        if ($task.Count -eq 0) { return $null }
+        $result = 0
+        $info = Get-ScheduledTaskInfo -TaskName $Name -ErrorAction SilentlyContinue
+        if ($null -ne $info) { $result = [int64] $info.LastTaskResult }
+        return [pscustomobject]@{ State = [string] $task[0].State; LastTaskResult = $result }
+    }
+    $p['RegisterTask'] = {
+        param($Name, $Xml, $Account, $Password)
+        [void] (Register-ScheduledTask -TaskName $Name -Xml $Xml -User $Account -Password $Password -Force -ErrorAction Stop)
+    }
+    $p['StartTask'] = { param($Name) Start-ScheduledTask -TaskName $Name -ErrorAction Stop }
+    $p['StopTask'] = { param($Name) Stop-ScheduledTask -TaskName $Name -ErrorAction Stop }
+    $p['UnregisterTask'] = { param($Name) Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction Stop }
+    $p['RegistryKeyExists'] = { param($Path) Test-Path -LiteralPath $Path }
+    $p['GetRegistryValue'] = {
+        param($Key, $Name)
+        $item = Get-ItemProperty -LiteralPath $Key -Name $Name -ErrorAction SilentlyContinue
+        if ($null -eq $item) { return $null }
+        return , $item.$Name
+    }
+    $p['SetRegistryValue'] = {
+        param($Key, $Name, $Value)
+        if (-not (Test-Path -LiteralPath $Key)) { [void] (New-Item -Path $Key -Force) }
+        [void] (New-ItemProperty -LiteralPath $Key -Name $Name -PropertyType DWord -Value ([int] $Value) -Force)
+    }
+    $p['GetImageState'] = {
+        $item = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' -Name 'ImageState' -ErrorAction SilentlyContinue
+        if ($null -eq $item) { return '' }
+        return [string] $item.ImageState
+    }
+    # Per volume de ConversionStatus van BitLocker (0 = FullyDecrypted). Zonder de BitLocker-onderdelen bestaat de WMI-naamruimte
+    # niet: dan is er niets versleuteld.
+    $p['GetEncryptedVolumes'] = {
+        $namespace = 'root\CIMV2\Security\MicrosoftVolumeEncryption'
+        try {
+            $volumes = @(Get-CimInstance -Namespace $namespace -ClassName Win32_EncryptableVolume -ErrorAction Stop)
+        }
+        catch {
+            $native = ''
+            if ($_.Exception.GetType().FullName -eq 'Microsoft.Management.Infrastructure.CimException') { $native = [string] $_.Exception.NativeErrorCode }
+            if ($native -eq 'InvalidNamespace' -or $native -eq 'InvalidClass') { return , @() }
+            throw
+        }
+        $result = New-Object System.Collections.Generic.List[object]
+        foreach ($volume in $volumes) {
+            $status = $null
+            $call = Invoke-CimMethod -InputObject $volume -MethodName 'GetConversionStatus' -Arguments @{ PrecisionFactor = [uint32] 0 } -ErrorAction Stop
+            if ([int64] $call.ReturnValue -eq 0) { $status = [int] $call.ConversionStatus }
+            [void] $result.Add([pscustomobject]@{ Volume = [string] $volume.DriveLetter; ConversionStatus = $status })
+        }
+        return , $result.ToArray()
+    }
+    # De gebruikersrechten (alleen lezen): secedit /export schrijft ze naar een tijdelijke map en die gaat daarna weg.
+    $p['GetUserRights'] = {
+        $directory = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-secedit-' + [guid]::NewGuid().ToString('N'))
+        [void] [System.IO.Directory]::CreateDirectory($directory)
+        try {
+            $file = Join-Path $directory 'rights.inf'
+            $null = & (Join-Path $env:WINDIR 'System32\secedit.exe') /export /cfg $file /areas USER_RIGHTS
+            if ($LASTEXITCODE -ne 0) { throw ('secedit /export mislukte (exitcode ' + $LASTEXITCODE + ')') }
+            $rights = @{}
+            $inSection = $false
+            foreach ($line in [System.IO.File]::ReadAllLines($file)) {
+                $text = $line.Trim()
+                if ($text.StartsWith('[')) { $inSection = ($text -ieq '[Privilege Rights]'); continue }
+                if (-not $inSection) { continue }
+                $match = [regex]::Match($text, '^(Se[A-Za-z]+)\s*=\s*(.*)$')
+                if (-not $match.Success) { continue }
+                $rights[$match.Groups[1].Value] = @($match.Groups[2].Value.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+            }
+            return $rights
+        }
+        finally {
+            try { [System.IO.Directory]::Delete($directory, $true) } catch { $null = $_ }
+        }
+    }
+    $p['ResetWinHttpProxy'] = {
+        $null = & (Join-Path $env:WINDIR 'System32\netsh.exe') winhttp reset proxy
+        if ($LASTEXITCODE -ne 0) { throw ('netsh mislukte (exitcode ' + $LASTEXITCODE + ')') }
+    }
+    $p['GetAccount'] = {
+        param($Name)
+        $user = Get-LocalUser -Name $Name -ErrorAction SilentlyContinue
+        if ($null -eq $user) { return $null }
+        return [pscustomobject]@{ Name = [string] $user.Name; Sid = [string] $user.SID.Value }
+    }
+    $p['CreateAccount'] = {
+        param($Name, $Password)
+        $secure = ConvertTo-SecureString -String $Password -AsPlainText -Force
+        [void] (New-LocalUser -Name $Name -Password $secure -PasswordNeverExpires -UserMayNotChangePassword -AccountNeverExpires -Description 'RISE: tijdelijk account voor sysprep (Prepare-Capture.ps1), wordt verwijderd' -ErrorAction Stop)
+        $group = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction Stop
+        Add-LocalGroupMember -Group $group -Member $Name -ErrorAction Stop
+    }
+    $p['RemoveAccount'] = { param($Name) Remove-LocalUser -Name $Name -ErrorAction Stop }
+    $p['GetProfile'] = {
+        param($Sid)
+        $found = @(Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction Stop)
+        if ($found.Count -eq 0) { return $null }
+        return [pscustomobject]@{ LocalPath = [string] $found[0].LocalPath; Loaded = [bool] $found[0].Loaded }
+    }
+    $p['RemoveProfile'] = {
+        param($Sid)
+        foreach ($item in @(Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction Stop)) {
+            Remove-CimInstance -InputObject $item -ErrorAction Stop
+        }
+    }
+    $p['GetSysprepCommand'] = {
+        return [pscustomobject]@{ Path = (Join-Path $WindowsDirectory 'System32\Sysprep\sysprep.exe'); Arguments = $script:SysprepArguments }
+    }
+    $p['Sleep'] = { param($Seconds) Start-Sleep -Seconds $Seconds }
+    $p['Now'] = { return [DateTimeOffset]::Now }
+    return $p
+}
+
+function Add-Check {
+    param([string] $Name, [string] $Code, [string] $Detail)
+    $ok = ($Code -eq '')
+    [void] $script:Checks.Add([pscustomobject]@{ Name = $Name; Ok = $ok; Code = $Code })
+    if ($ok) {
+        Add-Line ('CONTROLE ' + $Name + ': OK')
+    }
+    elseif ($Detail) {
+        Add-Line ('CONTROLE ' + $Name + ': FOUT ' + $Code + ' (' + $Detail + ')')
+    }
+    else {
+        Add-Line ('CONTROLE ' + $Name + ': FOUT ' + $Code)
+    }
+}
+
+function Get-JsonProperty {
+    param($Object, [string] $Name)
+    if ($null -eq $Object) { return $null }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+# De staat die Lockdown.ps1 als allerlaatste schrijft: schemaVersion 1, mode apply, dataSha256 en de stappen, de laatste is
+# remove-staging. Geeft een code, of een lege tekst als de staat klopt.
+function Get-LockdownStateCode {
+    param([string] $Path)
+    if (-not [System.IO.File]::Exists($Path)) { return 'lockdown-state-missing' }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        $offset = 0
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $offset = 3 }
+        if ($bytes.Length - $offset -gt 1MB) { return 'lockdown-state-invalid' }
+        $state = [System.Text.Encoding]::UTF8.GetString($bytes, $offset, $bytes.Length - $offset) | ConvertFrom-Json
+    }
+    catch {
+        return 'lockdown-state-invalid'
+    }
+    if ($null -eq $state) { return 'lockdown-state-invalid' }
+    if ((Get-JsonProperty $state 'schemaVersion') -ne 1) { return 'lockdown-state-invalid' }
+    if ([string] (Get-JsonProperty $state 'mode') -cne 'apply') { return 'lockdown-state-invalid' }
+    if ([string] (Get-JsonProperty $state 'dataSha256') -cnotmatch '^[0-9a-f]{64}$') { return 'lockdown-state-invalid' }
+    $steps = @(Get-JsonProperty $state 'steps' | Where-Object { $null -ne $_ })
+    if ($steps.Count -lt 1) { return 'lockdown-state-invalid' }
+    if ([string] (Get-JsonProperty ($steps[$steps.Count - 1]) 'name') -cne 'remove-staging') { return 'lockdown-state-invalid' }
+    return ''
+}
+
+function Get-ChildName {
+    param([string] $Path, [string] $Except = '')
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return , @() }
+    $names = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne $Except } | ForEach-Object { $_.Name })
+    return , $names
+}
+
+function Join-Names {
+    param([string[]] $Names, [int] $Max = 5)
+    $shown = @($Names | Select-Object -First $Max)
+    $text = $shown -join ', '
+    if ($Names.Count -gt $Max) { $text += ', ... (' + $Names.Count + ' in totaal)' }
+    return $text
+}
+
+# De mappen in C:\Packages\Plugins die niet van Microsoft.CPlat.Core zijn: dat zijn Azure-extensies.
+function Get-ExtensionName {
+    $plugins = Join-Path $PackagesRoot 'Plugins'
+    if (-not (Test-Path -LiteralPath $plugins -PathType Container)) { return , @() }
+    $names = @(Get-ChildItem -LiteralPath $plugins -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike 'Microsoft.CPlat.Core.*' } | ForEach-Object { $_.Name } | Sort-Object)
+    return , $names
+}
+
+# Het rechtenrecord uit secedit is een hashtable van naam naar de lijst met SID's ('*S-1-5-32-544').
+function Get-RightPrincipal {
+    param($Rights, [string] $Name)
+    if ($Rights -is [hashtable] -and $Rights.ContainsKey($Name)) { return ConvertTo-List $Rights[$Name] }
+    return , @()
+}
+
+# Een willekeurig wachtwoord van 32 tekens met een hoofdletter, een kleine letter, een cijfer en een teken, uit
+# RNGCryptoServiceProvider (zonder vertekening: verwerpen in plaats van afronden). Geen tekens die een opdrachtregel of XML
+# storen. Het wachtwoord gaat alleen naar de providers CreateAccount en RegisterTask.
+function New-RandomPassword {
+    $classes = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#*+=?@_-')
+    $all = $classes -join ''
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    try {
+        $buffer = New-Object byte[] 1
+        $next = {
+            param([int] $Count)
+            $limit = 256 - (256 % $Count)
+            while ($true) {
+                $rng.GetBytes($buffer)
+                if ($buffer[0] -lt $limit) { return ([int] $buffer[0] % $Count) }
+            }
+        }
+        $chars = New-Object System.Collections.Generic.List[char]
+        foreach ($class in $classes) { [void] $chars.Add($class[(& $next $class.Length)]) }
+        while ($chars.Count -lt $script:PasswordLength) { [void] $chars.Add($all[(& $next $all.Length)]) }
+        for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+            $j = & $next ($i + 1)
+            $swap = $chars[$i]
+            $chars[$i] = $chars[$j]
+            $chars[$j] = $swap
+        }
+        return (-join $chars.ToArray())
+    }
+    finally {
+        $rng.Dispose()
+    }
+}
+
+function Invoke-CaptureCheck {
+    param([hashtable] $P, [string] $SysprepPath)
+
+    $code = ''
+    if (-not [bool] (& $P['Is64BitProcess'])) { $code = 'process-not-64-bit' }
+    Add-Check -Name 'proces-64-bit' -Code $code -Detail ''
+
+    if ($Apply) {
+        $code = ''
+        if (-not [bool] (& $P['IsElevated'])) { $code = 'not-elevated' }
+        Add-Check -Name 'beheerder' -Code $code -Detail ''
+    }
+
+    $statePath = Join-Path (Join-Path $Root 'state') 'lockdown.json'
+    Add-Check -Name 'lockdown-klaar' -Code (Get-LockdownStateCode -Path $statePath) -Detail $statePath
+
+    $code = ''
+    $detail = ''
+    $others = Get-ChildName -Path (Join-Path $Root 'state') -Except 'lockdown.json'
+    if ($others.Count -gt 0) { $code = 'state-not-empty'; $detail = Join-Names -Names $others }
+    Add-Check -Name 'rise-state-leeg' -Code $code -Detail $detail
+
+    $code = ''
+    $detail = ''
+    $logs = Get-ChildName -Path (Join-Path $Root 'logs')
+    if ($logs.Count -gt 0) { $code = 'rise-logs-not-empty'; $detail = Join-Names -Names $logs }
+    Add-Check -Name 'rise-logs-leeg' -Code $code -Detail $detail
+
+    $code = ''
+    $detail = ''
+    $temporary = @()
+    if (Test-Path -LiteralPath $Root -PathType Container) {
+        $temporary = @(Get-ChildItem -LiteralPath $Root -Filter '*.rise-tmp' -File -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    }
+    if ($temporary.Count -gt 0) { $code = 'rise-temp-files'; $detail = Join-Names -Names $temporary }
+    Add-Check -Name 'rise-tijdelijke-bestanden' -Code $code -Detail $detail
+
+    $code = ''
+    $task = & $P['GetTask'] $script:FirstBootTaskName
+    if ($null -eq $task) { $code = 'first-boot-task-missing' }
+    elseif ([string] $task.State -eq 'Disabled') { $code = 'first-boot-task-disabled' }
+    elseif ([string] $task.State -eq 'Running') { $code = 'first-boot-task-running' }
+    Add-Check -Name 'eerste-start-taak' -Code $code -Detail ''
+
+    $code = ''
+    if (Test-Path -LiteralPath $StagingRoot) { $code = 'staging-present' }
+    Add-Check -Name 'bouwmap-weg' -Code $code -Detail $StagingRoot
+
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ([bool] (& $P['RegistryKeyExists'] ($script:CbsRoot + '\RebootPending'))) { [void] $reasons.Add('CBS RebootPending') }
+    if ([bool] (& $P['RegistryKeyExists'] $script:WuKey)) { [void] $reasons.Add('Windows Update RebootRequired') }
+    $pending = $false
+    foreach ($entry in (ConvertTo-List (& $P['GetRegistryValue'] $script:SessionManagerKey 'PendingFileRenameOperations'))) {
+        foreach ($text in @($entry)) {
+            if (-not [string]::IsNullOrEmpty([string] $text)) { $pending = $true }
+        }
+    }
+    if ($pending) { [void] $reasons.Add('PendingFileRenameOperations') }
+    $code = ''
+    if ($reasons.Count -gt 0) { $code = 'reboot-pending' }
+    Add-Check -Name 'geen-herstart-nodig' -Code $code -Detail ($reasons -join ', ')
+
+    $reasons = New-Object System.Collections.Generic.List[string]
+    foreach ($name in 'RebootInProgress', 'PackagesPending') {
+        if ([bool] (& $P['RegistryKeyExists'] ($script:CbsRoot + '\' + $name))) { [void] $reasons.Add('CBS ' + $name) }
+    }
+    if ([bool] (& $P['ProcessRunning'] 'TiWorker')) { [void] $reasons.Add('TiWorker draait') }
+    $code = ''
+    if ($reasons.Count -gt 0) { $code = 'servicing-pending' }
+    Add-Check -Name 'geen-openstaande-servicing' -Code $code -Detail ($reasons -join ', ')
+
+    $extensions = Get-ExtensionName
+    $code = ''
+    if ($extensions.Count -gt 0) { $code = 'extensions-present' }
+    Add-Check -Name 'geen-extensies' -Code $code -Detail ''
+    $shown = 0
+    foreach ($name in $extensions) {
+        if ($shown -ge $script:ListLimit) { Add-Line ('... en ' + ($extensions.Count - $shown) + ' extensie(s) meer'); break }
+        Add-Line ('EXTENSIE: ' + $name + ' (de orchestrator moet deze verwijderen)')
+        $shown++
+    }
+
+    $code = ''
+    $detail = ''
+    try {
+        $volumes = ConvertTo-List (& $P['GetEncryptedVolumes'])
+        $bad = New-Object System.Collections.Generic.List[string]
+        foreach ($volume in $volumes) {
+            $status = Get-JsonProperty $volume 'ConversionStatus'
+            if ($null -eq $status) { [void] $bad.Add(([string] (Get-JsonProperty $volume 'Volume')) + ' onbekend') }
+            elseif ([int] $status -ne 0) { [void] $bad.Add(([string] (Get-JsonProperty $volume 'Volume')) + ' status ' + [int] $status) }
+        }
+        if ($bad.Count -gt 0) { $code = 'bitlocker-not-decrypted'; $detail = $bad -join ', ' }
+    }
+    catch {
+        $code = 'bitlocker-unknown'
+        $detail = [string] $_.Exception.Message
+    }
+    Add-Check -Name 'bitlocker-ontsleuteld' -Code $code -Detail $detail
+
+    $code = ''
+    $start = & $P['GetRegistryValue'] $script:CdromKey 'Start'
+    $detail = 'Start=afwezig'
+    if ($null -ne $start) { $detail = 'Start=' + [string] $start }
+    if ($null -eq $start -or [string] $start -ne '1') { $code = 'cdrom-disabled' }
+    Add-Check -Name 'dvd-driver-aan' -Code $code -Detail $detail
+
+    $code = ''
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $script:AgentServiceNames) {
+        if (-not [bool] (& $P['GetService'] $name).Exists) { [void] $missing.Add($name) }
+    }
+    if ($missing.Count -gt 0) { $code = 'vm-agent-missing' }
+    Add-Check -Name 'vm-agent-aanwezig' -Code $code -Detail ($missing -join ', ')
+
+    $code = ''
+    $imageState = [string] (& $P['GetImageState'])
+    if ($imageState -cne 'IMAGE_STATE_COMPLETE') { $code = 'image-state-unexpected' }
+    Add-Check -Name 'image-state-klaar' -Code $code -Detail ('ImageState=' + $imageState)
+
+    $code = ''
+    $detail = ''
+    try {
+        $rights = & $P['GetUserRights']
+        $allowed = Get-RightPrincipal -Rights $rights -Name 'SeBatchLogonRight'
+        $denied = Get-RightPrincipal -Rights $rights -Name 'SeDenyBatchLogonRight'
+        if ($allowed -notcontains $script:AdministratorsSid) {
+            $code = 'batch-logon-right-missing'
+        }
+        else {
+            foreach ($sid in $script:DeniedBatchSids) {
+                if ($denied -contains $sid) { $code = 'batch-logon-right-denied'; $detail = 'SeDenyBatchLogonRight bevat ' + $sid }
+            }
+        }
+    }
+    catch {
+        $code = 'user-rights-unreadable'
+        $detail = [string] $_.Exception.Message
+    }
+    Add-Check -Name 'aanmeldrecht-batchtaak' -Code $code -Detail $detail
+
+    $code = ''
+    if (-not [System.IO.File]::Exists($SysprepPath)) { $code = 'sysprep-missing' }
+    elseif ([bool] (& $P['ProcessRunning'] 'sysprep')) { $code = 'sysprep-running' }
+    Add-Check -Name 'sysprep' -Code $code -Detail $SysprepPath
+}
+
+# Wist de bestanden onder een map en laat de map zelf staan. Een koppeling (junction of symlink) wordt nooit gevolgd. Een
+# bestand dat in gebruik is, blijft staan en telt als Busy; -KeepFile blijft ook staan (Kept). De lege submappen verdwijnen mee.
+# Met -CountOnly wordt er niets gewist: Removed is dan het aantal bestanden dat verdwijnt.
+function Clear-Directory {
+    param([string] $Path, [string] $KeepFile, [bool] $CountOnly)
+    $result = [pscustomobject]@{ Present = $false; Removed = 0; Busy = 0; Kept = 0 }
+    if (-not [System.IO.Directory]::Exists($Path)) { return $result }
+    $result.Present = $true
+    $rootInfo = New-Object System.IO.DirectoryInfo($Path)
+    if (($rootInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { $result.Busy++; return $result }
+    $directories = New-Object System.Collections.Generic.List[string]
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        $info = New-Object System.IO.DirectoryInfo($stack.Pop())
+        try { $files = @($info.EnumerateFiles()) } catch { $result.Busy++; continue }
+        foreach ($file in $files) {
+            if ($KeepFile -and [string]::Equals($file.FullName, $KeepFile, [StringComparison]::OrdinalIgnoreCase)) { $result.Kept++; continue }
+            if ($CountOnly) { $result.Removed++; continue }
+            try {
+                if (($file.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) { $file.Attributes = [System.IO.FileAttributes]::Normal }
+                $file.Delete()
+                $result.Removed++
+            }
+            catch {
+                $result.Busy++
+            }
+        }
+        try { $children = @($info.EnumerateDirectories()) } catch { $result.Busy++; continue }
+        foreach ($child in $children) {
+            if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                if (-not $CountOnly) {
+                    try { $child.Delete(); $result.Removed++ } catch { $result.Busy++ }
+                }
+                continue
+            }
+            [void] $directories.Add($child.FullName)
+            $stack.Push($child.FullName)
+        }
+    }
+    if (-not $CountOnly) {
+        for ($i = $directories.Count - 1; $i -ge 0; $i--) {
+            # Een map die niet leeg is (een bestand in gebruik) blijft staan; dat is geen fout.
+            try { [System.IO.Directory]::Delete($directories[$i], $false) } catch { $null = $_ }
+        }
+    }
+    return $result
+}
+
+# Wat er gewist wordt. Fatal: blijft er iets staan, dan stopt het script (Panther kan sysprep storen en kan gegevens van de
+# inrichting van de VM bevatten; de logs van een eerdere sysprep zijn het bewijs bij een fout in deze run).
+function Get-CleanupTarget {
+    $targets = New-Object System.Collections.Generic.List[object]
+    $add = {
+        param($Label, $Path, $Fatal)
+        [void] $targets.Add([pscustomobject]@{ Label = $Label; Path = $Path; Fatal = $Fatal })
+    }
+    & $add 'Panther' (Join-Path $WindowsDirectory 'Panther') $true
+    & $add 'Sysprep Panther' (Join-Path $WindowsDirectory 'System32\Sysprep\Panther') $true
+    & $add 'Windows Update Download' (Join-Path $WindowsDirectory 'SoftwareDistribution\Download') $false
+    foreach ($directory in $TempDirectory) { & $add 'Temp' $directory $false }
+    return , $targets.ToArray()
+}
+
+# De laatste regels van een logbestand, ASCII, samen (met het voorvoegsel) hoogstens $MaxChars tekens.
+function Get-LogTail {
+    param([string] $Path, [int] $MaxChars, [string] $Prefix)
+    if (-not [System.IO.File]::Exists($Path)) { return , @() }
+    $text = ''
+    try {
+        $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+        $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+        try {
+            $take = [int] [Math]::Min($stream.Length, 8192)
+            [void] $stream.Seek(-1 * $take, [System.IO.SeekOrigin]::End)
+            $buffer = New-Object byte[] $take
+            $read = $stream.Read($buffer, 0, $take)
+            $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read)
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    catch {
+        return , @()
+    }
+    $lines = @($text -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+    $budget = $MaxChars
+    $tail = New-Object System.Collections.Generic.List[string]
+    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+        $line = ConvertTo-AsciiText -Text $lines[$i].Trim() -MaxLength (200 - $Prefix.Length)
+        if ($line.Length + $Prefix.Length -gt $budget) { break }
+        $tail.Insert(0, $Prefix + $line)
+        $budget -= $line.Length + $Prefix.Length
+    }
+    return , $tail.ToArray()
+}
+
+# De taak: een eenmalige taak zonder trigger (hij wordt met de hand gestart), als het tijdelijke account, met een opgeslagen
+# wachtwoord (LogonType Password) en de hoogste rechten. Geen wachtwoord in de XML: dat gaat apart naar RegisterTask.
+function New-SysprepTaskXml {
+    param([string] $Account, [string] $SysprepPath)
+    $lines = @(
+        '<?xml version="1.0" encoding="UTF-16"?>',
+        '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+        '  <RegistrationInfo>',
+        '    <Description>RISE: eenmalig sysprep als tijdelijk account (Prepare-Capture.ps1). De taak wordt na afloop verwijderd.</Description>',
+        '  </RegistrationInfo>',
+        '  <Principals>',
+        '    <Principal id="Author">',
+        ('      <UserId>' + [System.Security.SecurityElement]::Escape($Account) + '</UserId>'),
+        '      <LogonType>Password</LogonType>',
+        '      <RunLevel>HighestAvailable</RunLevel>',
+        '    </Principal>',
+        '  </Principals>',
+        '  <Settings>',
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>',
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>',
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>',
+        '    <StartWhenAvailable>false</StartWhenAvailable>',
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>',
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>',
+        '    <Enabled>true</Enabled>',
+        '    <Hidden>false</Hidden>',
+        '    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>',
+        '    <Priority>5</Priority>',
+        '  </Settings>',
+        '  <Actions Context="Author">',
+        '    <Exec>',
+        ('      <Command>' + [System.Security.SecurityElement]::Escape($SysprepPath) + '</Command>'),
+        ('      <Arguments>' + [System.Security.SecurityElement]::Escape($script:SysprepArguments) + '</Arguments>'),
+        '    </Exec>',
+        '  </Actions>',
+        '</Task>'
+    )
+    return , $lines
+}
+
+function Test-SysprepActive {
+    param([hashtable] $P)
+    $task = & $P['GetTask'] $TaskName
+    if ($null -ne $task) {
+        $state = [string] $task.State
+        if ($state -eq 'Running' -or $state -eq 'Queued') { return $true }
+    }
+    return [bool] (& $P['ProcessRunning'] 'sysprep')
+}
+
+# Wacht tot ImageState het doel heeft bereikt. Geeft een lege tekst bij succes, anders een code: task-not-started (de taak is
+# na 90 seconden niet gestart), sysprep-failed (de taak is geeindigd en ImageState is niet bereikt, na een respijt van 15
+# seconden voor het register) of sysprep-timeout (20 minuten). Daarna wacht het hoogstens twee minuten tot sysprep zelf klaar is.
+function Wait-ForSysprep {
+    param([hashtable] $P)
+    $start = & $P['Now']
+    $deadline = $start.AddSeconds($script:TimeoutSeconds)
+    $started = $false
+    $finishedAt = $null
+    $reported = $start
+    while ($true) {
+        $now = & $P['Now']
+        if (([string] (& $P['GetImageState'])) -ceq $script:TargetImageState) { break }
+        $task = & $P['GetTask'] $TaskName
+        $active = Test-SysprepActive -P $P
+        if ($active) { $started = $true }
+        elseif ($null -ne $task -and [int64] $task.LastTaskResult -ne $script:TaskNeverRan) { $started = $true }
+        if ($active) {
+            $finishedAt = $null
+        }
+        elseif ($started) {
+            if ($null -eq $finishedAt) { $finishedAt = $now }
+            elseif (($now - $finishedAt).TotalSeconds -ge $script:FinishedGraceSeconds) {
+                $result = 0
+                if ($null -ne $task) { $result = [int64] $task.LastTaskResult }
+                Add-Line ('SYSPREP: de taak is geeindigd met resultaat 0x' + $result.ToString('x') + ' zonder dat ImageState is bereikt')
+                return 'sysprep-failed'
+            }
+        }
+        elseif (($now - $start).TotalSeconds -ge $script:NotStartedSeconds) {
+            return 'task-not-started'
+        }
+        if ($now -ge $deadline) {
+            Add-Line ('SYSPREP: na ' + $script:TimeoutSeconds + ' seconden is ImageState niet bereikt')
+            return 'sysprep-timeout'
+        }
+        if (($now - $reported).TotalSeconds -ge 60) {
+            Add-Line ('WACHT: ' + [int] ($now - $start).TotalSeconds + ' seconden, ImageState ' + [string] (& $P['GetImageState']))
+            $reported = $now
+        }
+        [void] (& $P['Sleep'] $script:PollSeconds)
+    }
+    $limit = (& $P['Now']).AddSeconds($script:LingerSeconds)
+    while (Test-SysprepActive -P $P) {
+        if ((& $P['Now']) -ge $limit) { Add-Line 'WAARSCHUWING: sysprep draait nog; de taak wordt gestopt'; break }
+        [void] (& $P['Sleep'] $script:PollSeconds)
+    }
+    return ''
+}
+
+# Ruimt taak, profiel en account op, in die volgorde, en meldt per onderdeel een code als het niet lukt. Het kan altijd
+# draaien: wat er niet is, wordt overgeslagen (ook de resten van een eerdere run die niet is afgemaakt).
+function Remove-TempAccount {
+    param([hashtable] $P)
+    $codes = New-Object System.Collections.Generic.List[string]
+
+    try {
+        $task = & $P['GetTask'] $TaskName
+        if ($null -ne $task) {
+            if ([string] $task.State -eq 'Running' -or [string] $task.State -eq 'Queued') { try { [void] (& $P['StopTask'] $TaskName) } catch { $null = $_ } }
+            [void] (& $P['UnregisterTask'] $TaskName)
+            if ($null -ne (& $P['GetTask'] $TaskName)) { throw 'taak staat er nog' }
+            Add-Line ('OK: taak ' + $TaskName + ' verwijderd')
+        }
+    }
+    catch {
+        Add-Line ('FOUT: de taak verwijderen mislukte: ' + [string] $_.Exception.Message)
+        [void] $codes.Add('cleanup-task')
+    }
+
+    $account = $null
+    try { $account = & $P['GetAccount'] $AccountName } catch { [void] $codes.Add('cleanup-account') }
+    if ($null -ne $account) {
+        $sid = [string] $account.Sid
+        if ($sid -cmatch '^S-1-5-21-[0-9-]{1,100}$') {
+            try {
+                $tries = 0
+                while ($null -ne (& $P['GetProfile'] $sid)) {
+                    $tries++
+                    try { [void] (& $P['RemoveProfile'] $sid) } catch { $null = $_ }
+                    if ($null -eq (& $P['GetProfile'] $sid)) { break }
+                    if ($tries -ge $script:ProfileTries) { throw 'profiel staat er nog' }
+                    [void] (& $P['Sleep'] $script:PollSeconds)
+                }
+                Add-Line 'OK: profiel van het tijdelijke account verwijderd of afwezig'
+            }
+            catch {
+                Add-Line ('FOUT: het profiel verwijderen mislukte: ' + [string] $_.Exception.Message)
+                [void] $codes.Add('cleanup-profile')
+            }
+        }
+        else {
+            [void] $codes.Add('cleanup-profile')
+        }
+        try {
+            [void] (& $P['RemoveAccount'] $AccountName)
+            if ($null -ne (& $P['GetAccount'] $AccountName)) { throw 'account staat er nog' }
+            Add-Line ('OK: account ' + $AccountName + ' verwijderd')
+        }
+        catch {
+            Add-Line ('FOUT: het account verwijderen mislukte: ' + [string] $_.Exception.Message)
+            [void] $codes.Add('cleanup-account')
+        }
+    }
+    return , $codes.ToArray()
+}
+
+function Invoke-Capture {
+    param([hashtable] $P)
+
+    $mode = 'PLAN'
+    if ($Apply) { $mode = 'UITVOEREN' }
+    Add-Line ('RISE capture-voorbereiding (' + $mode + ')')
+    $command = & $P['GetSysprepCommand']
+    $sysprepPath = [string] $command.Path
+    Invoke-CaptureCheck -P $P -SysprepPath $sysprepPath
+    $failedChecks = @($script:Checks | Where-Object { -not $_.Ok })
+    $reason = ''
+    if ($failedChecks.Count -gt 0) { $reason = [string] $failedChecks[0].Code }
+
+    $targets = Get-CleanupTarget
+    $account = $env:COMPUTERNAME + '\' + $AccountName
+
+    if (-not $Apply) {
+        foreach ($name in $script:ServiceNames) {
+            $service = & $P['GetService'] $name
+            if ([bool] $service.Exists) { Add-Line ('PLAN: dienst ' + $name + ' stoppen (nu ' + [string] $service.Status + ')') } else { Add-Line ('AFWEZIG: dienst ' + $name) }
+        }
+        $storeNow = & $P['GetRegistryValue'] $script:StoreKey 'AutoDownload'
+        $storeText = 'afwezig'
+        if ($null -ne $storeNow) { $storeText = [string] $storeNow }
+        Add-Line ('PLAN: Store-autoupdate uitzetten: HKLM\SOFTWARE\Policies\Microsoft\WindowsStore AutoDownload = 2 (nu ' + $storeText + ')')
+        Add-Line 'PLAN: WinHTTP-proxy terugzetten: netsh.exe winhttp reset proxy'
+        foreach ($target in $targets) {
+            $count = Clear-Directory -Path $target.Path -KeepFile $script:OwnPath -CountOnly $true
+            if ($count.Present) { Add-Line ('PLAN: ' + $target.Label + ': ' + $count.Removed + ' bestand(en) wissen, ' + $count.Kept + ' blijven (' + $target.Path + ')') }
+        }
+        if ($null -ne (& $P['GetTask'] $TaskName)) { Add-Line ('PLAN: een oude taak ' + $TaskName + ' wordt eerst verwijderd') }
+        if ($null -ne (& $P['GetAccount'] $AccountName)) { Add-Line ('PLAN: een oud account ' + $AccountName + ' wordt eerst verwijderd') }
+        Add-Line ('PLAN: account ' + $AccountName + ' maken (lid van Administrators, willekeurig wachtwoord van ' + $script:PasswordLength + ' tekens, nergens getoond)')
+        Add-Line ('PLAN: taak ' + $TaskName + ' registreren als dat account met de hoogste rechten: ' + $sysprepPath + ' ' + [string] $command.Arguments)
+        foreach ($line in (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath)) { Add-Line ('XML: ' + $line) }
+        Add-Line ('PLAN: taak starten en wachten tot ImageState ' + $script:TargetImageState + ' is (hoogstens ' + ($script:TimeoutSeconds / 60) + ' minuten)')
+        Add-Line 'PLAN: taak, profiel en account opruimen; de VM wordt niet afgesloten en niet herstart'
+        Add-Line 'RISE capture-voorbereiding (PLAN): er is niets gewijzigd.'
+        return [pscustomobject]@{ Ok = ($reason -eq ''); Reason = $reason; State = '' }
+    }
+
+    if ($reason -ne '') {
+        Add-Line ('Gestopt: er is niets gewijzigd (' + $reason + ')')
+        return [pscustomobject]@{ Ok = $false; Reason = $reason; State = '' }
+    }
+
+    $failure = ''
+    $cleanup = @()
+    try {
+        $leftover = Remove-TempAccount -P $P
+        if ($leftover.Count -gt 0) { throw [string] $leftover[0] }
+
+        foreach ($name in $script:ServiceNames) {
+            $service = & $P['GetService'] $name
+            if (-not [bool] $service.Exists) { Add-Line ('AFWEZIG: dienst ' + $name); continue }
+            if ([string] $service.Status -ne 'Stopped') {
+                try { [void] (& $P['StopService'] $name) } catch { throw ('service-stop-' + $name) }
+                $after = & $P['GetService'] $name
+                if ([string] $after.Status -ne 'Stopped') { throw ('service-stop-' + $name) }
+            }
+            Add-Line ('OK: dienst ' + $name + ' staat stil')
+        }
+
+        try { [void] (& $P['SetRegistryValue'] $script:StoreKey 'AutoDownload' 2) } catch { throw 'store-policy-failed' }
+        if ([string] (& $P['GetRegistryValue'] $script:StoreKey 'AutoDownload') -ne '2') { throw 'store-policy-failed' }
+        Add-Line 'OK: Store-autoupdate staat uit (AutoDownload = 2)'
+
+        try { [void] (& $P['ResetWinHttpProxy']) } catch { throw 'winhttp-reset-failed' }
+        Add-Line 'OK: WinHTTP-proxy teruggezet'
+
+        foreach ($target in $targets) {
+            $done = Clear-Directory -Path $target.Path -KeepFile $script:OwnPath -CountOnly $false
+            if (-not $done.Present) { continue }
+            Add-Line ('OK: ' + $target.Label + ': ' + $done.Removed + ' gewist, ' + $done.Busy + ' in gebruik, ' + $done.Kept + ' blijven (' + $target.Path + ')')
+            if ($target.Fatal -and $done.Busy -gt 0) { throw 'cleanup-panther' }
+        }
+
+        $tempSecret = New-RandomPassword
+        [void] $script:Secrets.Add($tempSecret)
+        try { [void] (& $P['CreateAccount'] $AccountName $tempSecret) } catch { throw 'account-create-failed' }
+        Add-Line ('OK: account ' + $AccountName + ' gemaakt (Administrators); het wachtwoord wordt niet getoond')
+
+        $xml = (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath) -join "`r`n"
+        try { [void] (& $P['RegisterTask'] $TaskName $xml $account $tempSecret) } catch { throw 'task-register-failed' }
+        if ($null -eq (& $P['GetTask'] $TaskName)) { throw 'task-register-failed' }
+        Add-Line ('OK: taak ' + $TaskName + ' geregistreerd als ' + $account)
+
+        try { [void] (& $P['StartTask'] $TaskName) } catch { throw 'task-start-failed' }
+        Add-Line ('OK: taak gestart: ' + $sysprepPath + ' ' + [string] $command.Arguments)
+
+        $outcome = Wait-ForSysprep -P $P
+        if ($outcome -ne '') {
+            if ($outcome -eq 'sysprep-failed' -or $outcome -eq 'sysprep-timeout') {
+                $logPath = Join-Path $WindowsDirectory 'System32\Sysprep\Panther\setuperr.log'
+                foreach ($line in (Get-LogTail -Path $logPath -MaxChars 600 -Prefix 'SETUPERR: ')) { Add-Line $line }
+            }
+            throw $outcome
+        }
+        Add-Line ('OK: ImageState is ' + $script:TargetImageState)
+    }
+    catch {
+        $message = [string] $_.Exception.Message
+        if ($message -cmatch '^[a-z0-9-]{1,48}$') {
+            $failure = $message
+        }
+        else {
+            $failure = 'unexpected-error'
+            Add-Line ('FOUT: ' + $message)
+        }
+    }
+    finally {
+        $cleanup = Remove-TempAccount -P $P
+    }
+    if ($failure -eq '' -and $cleanup.Count -gt 0) { $failure = [string] $cleanup[0] }
+    if ($failure -ne '') { return [pscustomobject]@{ Ok = $false; Reason = $failure; State = '' } }
+    return [pscustomobject]@{ Ok = $true; Reason = ''; State = $script:TargetImageState }
+}
+
+$exitCode = 0
+$final = ''
+try {
+    if ($TaskName -cnotmatch '^RISE [A-Za-z0-9 ._-]{1,59}$' -or $TaskName -eq $script:FirstBootTaskName) { throw 'invalid-task-name' }
+    if ($AccountName -cnotmatch '^rise-[a-z0-9-]{1,14}$') { throw 'invalid-account-name' }
+    if (-not $WindowsDirectory) { $WindowsDirectory = $env:WINDIR }
+    if (-not $WindowsDirectory) { $WindowsDirectory = 'C:\Windows' }
+    $systemDrive = $env:SystemDrive
+    if (-not $systemDrive) { $systemDrive = 'C:' }
+    if (-not $PackagesRoot) { $PackagesRoot = $systemDrive + '\Packages' }
+    if (-not $PSBoundParameters.ContainsKey('TempDirectory')) {
+        $TempDirectory = @((Join-Path $WindowsDirectory 'Temp'), (Join-Path $WindowsDirectory 'System32\config\systemprofile\AppData\Local\Temp'), [System.IO.Path]::GetTempPath())
+    }
+    if ((Split-Path -Leaf $Root.TrimEnd('\')) -ne 'RISE') { throw 'invalid-root' }
+    if ((Split-Path -Leaf $StagingRoot.TrimEnd('\')) -ne 'RISE-build') { throw 'invalid-staging-root' }
+    $seen = @{}
+    $directories = New-Object System.Collections.Generic.List[string]
+    foreach ($directory in $TempDirectory) {
+        $normalized = ([string] $directory).TrimEnd('\')
+        if ($normalized.Length -le 3 -or $normalized -ieq $WindowsDirectory.TrimEnd('\') -or $normalized -ieq $Root.TrimEnd('\')) { throw 'invalid-temp-directory' }
+        if (-not $seen.ContainsKey($normalized.ToLowerInvariant())) {
+            $seen[$normalized.ToLowerInvariant()] = $true
+            [void] $directories.Add($normalized)
+        }
+    }
+    $TempDirectory = $directories.ToArray()
+
+    $provider = New-DefaultProvider
+    if ($null -ne $Providers) {
+        foreach ($key in @($Providers.Keys)) {
+            if (-not $provider.ContainsKey($key)) { throw 'provider-unknown' }
+            $provider[$key] = $Providers[$key]
+        }
+    }
+
+    # Een functie die per ongeluk iets naar de pijplijn schrijft, mag het resultaat niet vervuilen: het laatste object telt.
+    $captureOutput = @(Invoke-Capture -P $provider)
+    $result = $captureOutput[$captureOutput.Count - 1]
+    $planText = ''
+    if (-not $Apply) { $planText = ',"plan":true' }
+    if ($result.Ok -and $Apply) {
+        $final = 'RISE-CAPTURE {"ok":true,"state":"' + $result.State + '"}'
+    }
+    elseif ($result.Ok) {
+        $final = 'RISE-CAPTURE {"ok":true' + $planText + '}'
+    }
+    else {
+        $final = 'RISE-CAPTURE {"ok":false,"reason":"' + $result.Reason + '"' + $planText + '}'
+        if ($Apply) { $exitCode = 1 }
+    }
+}
+catch {
+    $message = [string] $_.Exception.Message
+    $code = 'unexpected-error'
+    if ($message -cmatch '^[a-z0-9-]{1,48}$') { $code = $message } else { Add-Line ('FOUT: ' + $message) }
+    $final = 'RISE-CAPTURE {"ok":false,"reason":"' + $code + '"}'
+    $exitCode = 1
+}
+
+Write-Report -Final $final
+exit $exitCode
