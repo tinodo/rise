@@ -56,12 +56,13 @@ function Get-Tree {
     return ($entries | Sort-Object) -join "`n"
 }
 
-# Wat een plan niet mag veranderen: de diensten, de Store-autoupdate, het account en de taak van sysprep en de WinHTTP-proxy.
+# Wat een plan niet mag veranderen: de starttypes van de diensten (de status van wuauserv en usosvc wisselt vanzelf), de Store-autoupdate,
+# het account en de taak van sysprep en de WinHTTP-proxy.
 function Get-MachineSettings {
     $parts = New-Object System.Collections.Generic.List[string]
     foreach ($name in 'wuauserv', 'usosvc') {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
-        if ($null -eq $service) { [void] $parts.Add($name + '=afwezig') } else { [void] $parts.Add($name + '=' + [string] $service.Status + '/' + [string] $service.StartType) }
+        if ($null -eq $service) { [void] $parts.Add($name + '=afwezig') } else { [void] $parts.Add($name + '=' + [string] $service.StartType) }
     }
     $store = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore' -Name 'AutoDownload' -ErrorAction SilentlyContinue
     if ($null -eq $store) { [void] $parts.Add('store=afwezig') } else { [void] $parts.Add('store=' + [string] $store.AutoDownload) }
@@ -91,17 +92,19 @@ try {
 
         $checks = @{}
         foreach ($line in $lines) {
-            $match = [regex]::Match($line, '^CONTROLE ([a-z-]+): (OK|FOUT ([a-z0-9-]+))')
+            $match = [regex]::Match($line, '^CONTROLE ([a-z0-9-]+): (OK|FOUT ([a-z0-9-]+))')
             if ($match.Success) {
                 $outcome = 'OK'
-                if ($match.Groups[1].Success -and $match.Groups[2].Value -ne 'OK') { $outcome = $match.Groups[3].Value }
+                if ($match.Groups[3].Success) { $outcome = $match.Groups[3].Value }
                 $checks[$match.Groups[1].Value] = $outcome
             }
         }
-        foreach ($name in 'proces-64-bit', 'lockdown-klaar', 'rise-state-leeg', 'rise-logs-leeg', 'rise-tijdelijke-bestanden', 'eerste-start-taak', 'bouwmap-weg', 'geen-herstart-nodig', 'geen-openstaande-servicing',
-            'geen-extensies', 'bitlocker-ontsleuteld', 'dvd-driver-aan', 'vm-agent-aanwezig', 'image-state-klaar', 'aanmeldrecht-batchtaak', 'sysprep') {
+        $expectedChecks = @('proces-64-bit', 'lockdown-klaar', 'rise-state-leeg', 'rise-logs-leeg', 'rise-tijdelijke-bestanden', 'eerste-start-taak', 'bouwmap-weg', 'geen-herstart-nodig', 'geen-openstaande-servicing',
+            'geen-extensies', 'bitlocker-ontsleuteld', 'dvd-driver-aan', 'vm-agent-aanwezig', 'image-state-klaar', 'aanmeldrecht-batchtaak', 'sysprep')
+        foreach ($name in $expectedChecks) {
             Assert-True ($checks.ContainsKey($name)) "de controle $name staat in de uitvoer"
         }
+        Assert-Equal $expectedChecks.Count $checks.Count 'het plan toont alle controles en geen andere, ook als de eerste al faalt'
         Assert-Equal 'lockdown-state-missing' $checks['lockdown-klaar'] 'de staat van de lockdown ontbreekt in de tijdelijke map'
         foreach ($name in 'rise-state-leeg', 'rise-logs-leeg', 'rise-tijdelijke-bestanden', 'bouwmap-weg') { Assert-Equal 'OK' $checks[$name] "controle $name in een lege tijdelijke map" }
         Assert-True (@('OK', 'first-boot-task-missing', 'first-boot-task-disabled', 'first-boot-task-running') -contains $checks['eerste-start-taak']) 'de echte taaklezer geeft een bekende uitkomst'
@@ -134,7 +137,8 @@ try {
         $TaskName = $liveTask
         $AccountName = $liveAccount
         $script:SysprepArguments = '/c exit 0'
-        $script:PollSeconds = 2
+        $script:PollSeconds = 3
+        $script:ProfileTries = 10
         $script:TimeoutSeconds = 180
         $p = New-DefaultProvider
         $full = $env:COMPUTERNAME + '\' + $AccountName
@@ -151,14 +155,21 @@ try {
             $account = & $p['GetAccount'] $AccountName
             Assert-True ($null -ne $account) 'het account bestaat'
             Assert-True ($account.Sid -cmatch '\AS-1-5-21-[0-9-]+\z') ('de SID van het account: ' + $account.Sid)
-            $members = @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { [string] $_.Name })
+            $members = @()
+            try {
+                $members = @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { [string] $_.Name })
+            }
+            catch {
+                # Een groep met een SID die niet te herleiden is, laat Get-LocalGroupMember falen; net.exe leest hem wel.
+                $members = @(& (Join-Path $env:WINDIR 'System32\net.exe') localgroup Administrators | ForEach-Object { $env:COMPUTERNAME + '\' + ([string] $_).Trim() })
+            }
             Assert-True ($members -contains $full) ('het account is lid van Administrators: ' + ($members -join ', '))
 
             $xml = (New-SysprepTaskXml -Account $full -SysprepPath $cmd) -join "`r`n"
             & $p['RegisterTask'] $TaskName $xml $full $tempSecret
             $registered = & $p['GetTask'] $TaskName
             Assert-True ($null -ne $registered) 'de taak is geregistreerd'
-            Assert-Equal 267011 $registered.LastTaskResult 'de taak heeft nog nooit gedraaid (0x41303)'
+            Assert-Equal 267011L $registered.LastTaskResult 'de taak heeft nog nooit gedraaid (0x41303)'
             $real = Get-ScheduledTask -TaskName $TaskName
             Assert-Equal 'Password' ([string] $real.Principal.LogonType) 'de taak heeft een opgeslagen wachtwoord'
             Assert-Equal 'Highest' ([string] $real.Principal.RunLevel) 'met de hoogste rechten'
@@ -181,9 +192,9 @@ try {
             Assert-Equal '' $outcome ('de wachtlus ziet de taak slagen: ' + ($script:Lines -join ' | '))
             $final = & $p['GetTask'] $TaskName
             ('METING: de taak eindigde met resultaat 0x' + ([int64] $final.LastTaskResult).ToString('x') + ' en staat op ' + $final.State) | Out-Host
-            Assert-Equal 0 $final.LastTaskResult 'cmd /c exit 0 als het tijdelijke account eindigt met 0'
-            $profile = & $p['GetProfile'] $account.Sid
-            if ($null -eq $profile) { 'METING: het profiel van het account is niet gemaakt door de taak' | Out-Host } else { ('METING: profiel gemaakt: ' + $profile.LocalPath + ' (geladen ' + $profile.Loaded + ')') | Out-Host }
+            Assert-Equal 0L $final.LastTaskResult 'cmd /c exit 0 als het tijdelijke account eindigt met 0'
+            $userProfile = & $p['GetProfile'] $account.Sid
+            if ($null -eq $userProfile) { 'METING: het profiel van het account is niet gemaakt door de taak' | Out-Host } else { ('METING: profiel gemaakt: ' + $userProfile.LocalPath + ' (geladen ' + $userProfile.Loaded + ')') | Out-Host }
         }
         finally {
             $cleanup = Remove-TempAccount -P $p

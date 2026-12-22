@@ -359,6 +359,9 @@ try {
         Assert-True ($code -notmatch 'S-1-5-18\b') 'de taak loopt nooit als SYSTEM'
         Assert-True ($code -notmatch '(?i)Remove-Item[^\r\n]*Packages|Remove-Item[^\r\n]*WindowsAzure') 'geen Remove-Item op de mappen van de VM-agent'
         Assert-True ($code -match 'RNGCryptoServiceProvider') 'het wachtwoord komt uit RNGCryptoServiceProvider'
+        $description = [regex]::Match($code, "New-LocalUser[^\r\n]*-Description\s+'([^']*)'")
+        Assert-True $description.Success 'het account heeft een omschrijving'
+        Assert-True ($description.Groups[1].Value.Length -le 48) ('Learn (New-LocalUser): de omschrijving is hoogstens 48 tekens, hier ' + $description.Groups[1].Value.Length)
         Assert-True ($code -notmatch '(?i)Get-Random|System\.Random|\[Random\]') 'geen voorspelbare generator'
         Assert-True ($code -match '\$script:PasswordLength = (\d+)' -and [int] $Matches[1] -ge 24) 'het wachtwoord is minstens 24 tekens'
         foreach ($line in @($codeLines | Where-Object { $_ -cmatch '\$tempSecret\b' })) {
@@ -410,6 +413,18 @@ try {
         $plan = Invoke-Capture -Case $failing -World (New-World)
         Assert-Equal 0 $plan.Exit 'een plan faalt nooit: afsluitcode 0'
         Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"lockdown-state-missing","plan":true}' $plan.Last 'het plan meldt wat er niet klopt'
+
+        $several = New-Case 'plan-meer'
+        Remove-Item -LiteralPath (Join-Path $several.Root 'state\lockdown.json')
+        $severalWorld = New-World @{ CbsRebootPending = $true; TiWorker = $true }
+        $severalPlan = Invoke-Capture -Case $several -World $severalWorld
+        Assert-Equal 0 $severalPlan.Exit 'meer fouten in een plan: afsluitcode 0'
+        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"lockdown-state-missing","plan":true}' $severalPlan.Last 'de eerste reden staat in de resultaatregel'
+        Assert-Equal 16 @($severalPlan.Lines | Where-Object { $_ -cmatch '^CONTROLE [a-z0-9-]+: (OK|FOUT )' }).Count 'een plan toont alle 16 controles, ook na de eerste die faalt (proces-64-bit heeft cijfers in de naam)'
+        Assert-True ($severalPlan.Text -match 'CONTROLE proces-64-bit: OK') 'de controle met cijfers in de naam staat erbij'
+        Assert-True ($severalPlan.Text -match 'CONTROLE geen-herstart-nodig: FOUT reboot-pending \(CBS RebootPending\)') 'een latere fout: een herstart wacht'
+        Assert-True ($severalPlan.Text -match 'CONTROLE geen-openstaande-servicing: FOUT servicing-pending \(TiWorker draait\)') 'een latere fout: servicing loopt'
+        Assert-Equal 0 @($severalWorld.Calls).Count 'ook dan verandert het plan niets'
 
         $leftover = New-Case 'plan-oud'
         $oldWorld = New-World @{ Account = @{ Name = $accountName; Sid = $accountSid }; Tasks = @{ 'RISE First Boot' = 'Ready'; 'RISE Sysprep' = 'Ready' } }

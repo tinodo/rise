@@ -256,7 +256,7 @@ function New-DefaultProvider {
     $p['CreateAccount'] = {
         param($Name, $Password)
         $secure = ConvertTo-SecureString -String $Password -AsPlainText -Force
-        [void] (New-LocalUser -Name $Name -Password $secure -PasswordNeverExpires -UserMayNotChangePassword -AccountNeverExpires -Description 'RISE: tijdelijk account voor sysprep (Prepare-Capture.ps1), wordt verwijderd' -ErrorAction Stop)
+        [void] (New-LocalUser -Name $Name -Password $secure -PasswordNeverExpires -UserMayNotChangePassword -AccountNeverExpires -Description 'RISE tijdelijk account voor sysprep' -ErrorAction Stop)
         $group = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction Stop
         Add-LocalGroupMember -Group $group -Member $Name -ErrorAction Stop
     }
