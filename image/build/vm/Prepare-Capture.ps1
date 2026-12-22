@@ -9,7 +9,7 @@
 # -TaskLogonType S4U kan ook (het wachtwoord gaat dan bij het registreren mee en wordt niet bewaard). Gemeten op de runner, ook als
 # SYSTEM zoals Run Command: beide geven een verhoogd beheerderstoken en laten het profiel van het account geladen achter (hive in
 # HKEY_USERS, 0 aanmeldsessies en 0 processen), zodat Win32_UserProfile.Delete het profiel niet kan verwijderen; Windows Search is niet
-# de oorzaak. Het profiel van het tijdelijke account blijft dan als losse map (C:\Users\rise-sysprep) in het image: dat is een
+# de oorzaak. Het profiel van het tijdelijke account blijft dan als losse map (rise-sysprep onder Users) in het image: dat is een
 # WAARSCHUWING en geen mislukking (account, taak en ImageState zijn goed). De eerste start van de examen-VM (first-boot.ps1) verwijdert
 # zo'n verweesd profiel en de probe controleert dat (captureLeftoverProfile). Met -RequireProfileRemoval is het een mislukking
 # (cleanup-profile). Sysprep krijgt geen /shutdown en geen /mode:vm: het script sluit de VM niet af en wacht niet op afsluiten.
