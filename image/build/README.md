@@ -448,15 +448,16 @@ De standaardregels van een NSG laten toe wat Learn eist (verkeer binnen het netw
 
 ## Beleid van de omgeving
 
-Een subscription onder beheergroepen met beleid (Azure landing zones, de beveiligingsregels van een organisatie) kan de keten raken. Het beleid van de beheergroepen boven een subscription is te lezen met `az policy assignment list --scope /providers/Microsoft.Management/managementGroups/<naam>`, en de regel achter een toewijzing met een GET op de `policyDefinitionId`. Kijk bij elke toewijzing die afdwingt naar het effect `Deny`, `Modify`, `Append` en `DeployIfNotExists`. Drie soorten regels raken deze keten:
+Een subscription onder beheergroepen met beleid (Azure landing zones, de beveiligingsregels van een organisatie) kan de keten raken. Het beleid van de beheergroepen boven een subscription is te lezen met `az policy assignment list --scope /providers/Microsoft.Management/managementGroups/<naam>`, en de regel achter een toewijzing met een GET op de `policyDefinitionId`. Kijk bij elke toewijzing die afdwingt naar het effect `Deny`, `Modify`, `Append` en `DeployIfNotExists`. Vier soorten regels raken deze keten:
 
 | Regel | Wat er gebeurt | Wat de keten doet | Status |
 |---|---|---|---|
 | Subnets moeten een NSG hebben (`Deny`) | Een netwerk met een subnet zonder NSG wordt geweigerd. | De NSG staat in dezelfde aanvraag (zie "Bouwnetwerk"). | Gemeten door proef P-15. |
-| Opslagaccounts zonder sleutels en zonder openbaar netwerk (`Deny` of `Modify`) | Image Builder schrijft zijn logs naar een opslagaccount in de staging-groep (Learn, "Isolated Image Builds"). Zo'n regel kan dat account weigeren, of het aanpassen zodat Image Builder er niet meer bij kan. | Niets: de keten maakt geen opslagaccount en de staging-groep is van Image Builder. | Niet gemeten. De eerste build laat het zien. |
-| Back-up van VM's (`DeployIfNotExists`) | Een VM van een marketplace-image krijgt na ongeveer tien minuten een Recovery Services-vault met een beveiligd item in dezelfde resource group. Zo'n vault blokkeert het verwijderen van die groep. Een VM uit een gallery-image heeft geen uitgever en valt buiten zo'n regel; de build-VM van Image Builder niet. | Niets: de build-VM leeft uren. | Niet gemeten. De opruimstap meldt een staging-groep die blijft staan. |
+| Opslagaccounts zonder sleutels en zonder openbaar netwerk (`Deny` of `Modify`) | Image Builder maakt een opslagaccount zonder firewall in de staging-groep en gebruikt Azure Files (Learn, "Troubleshoot Azure VM Image Builder"). Een regel die elk opslagaccount dichtzet of aanpast, past daar niet bij. | Niets. Zo'n omgeving past niet bij Image Builder: kies een omgeving zonder die regel. | Gelezen in Learn en in het beleid. Niet gemeten. |
+| Back-up van VM's (`DeployIfNotExists`) | Een VM van een marketplace-image krijgt na ongeveer tien minuten een Recovery Services-vault met een beveiligd item in dezelfde resource group. Zo'n vault blokkeert het verwijderen van die groep. Een VM uit een gallery-image heeft geen uitgever en valt buiten zo'n regel; de build-VM niet. | Niets. Kies een subscription zonder die regel. | Niet gemeten. |
+| Extensies en identiteiten door beleid (`DeployIfNotExists` en `Modify`) | Een regel kan op een VM van een Windows-client-image een systeemidentiteit en een extensie (bijvoorbeeld Guest Configuration) zetten. Zo'n extensie hoort niet in het image. | Niets. De bouw moet de extensies van de build-VM verwijderen voordat het image wordt vastgelegd en daarna controleren wat er op de schijf staat. | Gelezen in het beleid. Niet gemeten. |
 
-De keten omzeilt geen beleid. Een uitzondering (een Waiver of een tag die het beleid zelf noemt) is een besluit van de eigenaar van het beleid, niet van de pipeline.
+De keten omzeilt geen beleid en vraagt niet om een uitzondering. Zulke regels los je op door een subscription te kiezen waar ze niet gelden.
 
 ## Tests
 
