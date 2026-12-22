@@ -181,6 +181,14 @@ Invoke-ImageTest -Name 'Pakket: onveilige beschrijvingen worden geweigerd' -Acti
     $pack = New-BasePack
     $pack | Add-Member -NotePropertyName autoStart -NotePropertyValue $true
     Assert-True (-not (Test-Pack $pack)) 'onbekende sleutel'
+
+    $pack = New-BasePack
+    $pack.startFiles[0].id = 'edge'
+    Assert-True (-not (Test-Pack $pack)) 'het id edge is voor de platformapplicatie en geen pakket'
+
+    $pack = New-BasePack
+    $pack.startFiles[0].id = 'edge-viewer'
+    Assert-True (Test-Pack $pack) 'een id dat met edge begint is geen reservering'
 }
 
 Invoke-ImageTest -Name 'Probe: schema en grootte' -Action {

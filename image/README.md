@@ -78,7 +78,7 @@ Volgorde, zoals het ontwerp die vastlegt:
 
 ## Het profiel
 
-Het image bevat alle applicaties en websites die de instelling toestaat: het plafond (`policy\ceiling.json`). Een profiel kiest daaruit en kan alleen versmallen. De engine geeft het profiel mee in de userData van de VM. Het schema is `profile.schema.json`. Een profiel is klein, bevat niets geheims en geeft nooit argumenten door aan een applicatie. Het veld `startPage` is optioneel: een https-URL waarvan de host in `sites` staat; Edge opent die pagina bij het starten. De code van de VM controleert dat de host in `sites` staat (`Get-RiseEdgeRegistrySettings -StartPage`).
+Het image bevat alle applicaties en websites die de instelling toestaat: het plafond (`policy\ceiling.json`). Een profiel kiest daaruit en kan alleen versmallen. De engine geeft het profiel mee in de userData van de VM. Het schema is `profile.schema.json`. Een profiel is klein, bevat niets geheims en geeft nooit argumenten door aan een applicatie. Het veld `startPage` is optioneel: een https-URL waarvan de host in `sites` staat; Edge opent die pagina bij het starten. De code van de VM controleert dat de host in `sites` staat (`Get-RiseEdgeRegistrySettings -StartPage`). In `apps` staan de id's van de startbestanden die de shell toont. Het id `edge` is de ingebouwde platformapplicatie Microsoft Edge: vast pad, geen argumenten en geen pakket; het mag alleen als het profiel websites kiest en het plafond websites heeft. Het veld `tenantId` is optioneel: de Entra-tenant waarin de VM moet zijn gejoind. De eerste start vergelijkt het met `dsregcmd /status` en stopt bij een afwijking. De engine hoort het te zetten als de tenant gecontroleerd moet worden.
 
 ## Het pakket
 
@@ -95,9 +95,23 @@ De scripts van een pakket zijn Windows PowerShell 5.1 en alleen ASCII (de hygië
 
 De pipeline weigert een pakket dat de beveiliging verzwakt: een shell of scripthost als startbestand of kindproces, een installatie buiten Program Files, een jokerteken in een eindpunt, een installatiebestand zonder controlesom, een updater die aanstaat, een regel op een hele uitgever, en wijzigingen die het pakket niet noemt. Een applicatie die code kan uitvoeren, mag alleen de licentieserver bereiken. Een pakket draait als beheerder: de toets en de inventaris zijn een vangnet tegen vergissingen, geen bescherming tegen een kwaadwillend pakket. Daarom hoort een pakket bij een pull request met een tweede lezer.
 
+Een pakket is ook de grens van de toestemming. Staat een pakket in het profiel, dan vertrouwt applicatiecontrole alle bestanden van dat pakket, ook de applicaties die het profiel niet kiest. AppLocker en de shell beperken wat een student start tot de gekozen applicaties, maar dat is een extra laag en geen grens. Wie twee applicaties echt van elkaar wil scheiden, maakt twee pakketten.
+
 ## De probe
 
 `C:\RISE\probe.ps1` geeft één JSON-document van minder dan 3500 bytes (schema: `probe.schema.json`). `ready` is alleen true als alle checks true zijn. Een afgekapt, ontbrekend of ongeldig resultaat telt als niet-gereed.
+
+## Wat de engine moet doen
+
+Het image beschermt de VM, maar het bepaalt niet wie er wanneer op komt. Dat doet de engine. Zonder deze stappen kan een student op een VM komen die nog niet dicht is.
+
+1. **VM maken.** Beveiligingstype Trusted Launch (Secure Boot en vTPM), licentietype `Windows_Client`, een systeemtoegewezen identiteit zonder enige rol en een VM-maat die Trusted Launch en VBS ondersteunt. Het profiel gaat als base64 van de JSON in de userData. Zet `tenantId` in het profiel als de tenant van de join gecontroleerd moet worden.
+2. **Extensies in deze volgorde.** Eerst `AADLoginForWindows`, daarna de registratie-extensie die `C:\RISE\bin\register-host.ps1 -RegistrationToken <token> -Apply` aanroept. Het token gaat als beschermde instelling mee, is kort geldig en wordt na de registratie ingetrokken. Het script weigert zolang de eerste start niet is geslaagd; probeer het dan later opnieuw.
+3. **Herstarten.** Na het succes van de extensie herstart de engine de VM. Het script doet dat nooit zelf.
+4. **Drain mode.** Zet de host direct na de registratie in drain mode en laat hem daarin tot `C:\RISE\probe.ps1` (via Run Command, na de herstart) `ready` true meldt. Een host met `pendingReboot` of met `ready` false krijgt geen studenten.
+5. **Toewijzen.** Wijs de studentgroep pas aan de bureaublad-applicatiegroep toe als alle hosts van het examen gereed zijn. Hergebruik je een host pool, maak dan eerst de toewijzingen van studenten aan hosts vrij.
+6. **Eén profiel per VM.** Een tweede profiel op dezelfde VM wordt geweigerd (`profile-change-refused`). Maak een nieuwe VM.
+7. **Logboeken en opdrachtregel.** Logboeken van de VM gaan nooit naar een openbaar artifact. Zet command-line-auditing niet aan: het registratietoken staat tijdens de installatie op de opdrachtregel, en `register-host.ps1` weigert als die auditing aanstaat.
 
 ## De plan-modus
 

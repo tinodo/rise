@@ -11,19 +11,11 @@ Deze map heeft de scripts die op de build-VM draaien. `Install-Payload.ps1`, `In
 
 Alles is Windows PowerShell 5.1 en alleen ASCII. Zonder `-Apply` is elk script een plan: het leest en controleert, schrijft op wat het zou doen en wijzigt niets. Een fout geeft afsluitcode 1 en een korte regel `FOUT: <code>: <uitleg>`.
 
-## Let op: Image Builder roept de stappen zonder -Apply aan
+## Hoe Image Builder de stappen aanroept
 
-Het sjabloon (`image/bicep/image-template.bicep`) maakt van elke stap een PowerShell-stap met `scriptUri`. Image Builder kent voor zo'n stap geen argumenten, dus de stappen draaien nu als plan en doen niets. Dat is een gat in het contract. Het sjabloon hoort de stappen op dezelfde manier aan te roepen als `install-payload`: een stap `File` die het script op een vast pad zet, en een stap `PowerShell` met `inline` die het met `-Apply` aanroept. Voorstel voor `postPackCustomizers` (de naam van een stap is `step.name`):
+Het sjabloon (`image/bicep/image-template.bicep`) maakt van elke stap twee Image Builder-stappen, zodat het script met `-Apply` draait: een stap `File` die het script met `sha256Checksum` op een vast pad zet (`C:\Windows\Temp\rise-step-<naam>.ps1`), en een stap `PowerShell` met `inline` die het met `-Apply` aanroept en de afsluitcode doorgeeft. Image Builder kent voor een stap met `scriptUri` geen argumenten, daarom werkt dit zo. Argumenten van een stap staan in `image/build/post-pack-steps.json` (`arguments`, bijvoorbeeld `AppControlMode` voor `policy`, uit de configuratie). De stap `install-payload-final` haalt vlak ervoor alles opnieuw op behalve `vm` en `packs`, zodat een pakket dat als beheerder draaide de bronnen niet kan hebben veranderd. Een test leidt uit het gebouwde sjabloon af dat elke stap `-Apply` heeft. Dit is nog niet in Azure gedraaid.
 
-```text
-{ type: 'File', name: 'file-<naam>', sourceUri: step.scriptUri, sha256Checksum: step.sha256Checksum, destination: 'C:\\Windows\\Temp\\rise-step-<naam>.ps1' }
-{ type: 'PowerShell', name: '<naam>', runElevated: true, runAsSystem: true,
-  inline: [ '$ErrorActionPreference = ''Stop''', '& ''C:\\Windows\\Temp\\rise-step-<naam>.ps1'' -Apply' ] }
-```
-
-Dat is een wijziging van de eigenaar van `image/bicep` en `ImageBuild.Lib.ps1`. Tot dan bouwt een echte build geen beleid; de eerste start faalt dan met `appcontrol` (zie `image/payload/README.md`).
-
-De lockdown dekt zich daartegen in: zonder `-Apply` en zonder `-Plan` voert `Lockdown.ps1` uit zodra `C:\RISE-build\policy\lockdown.json` bestaat en er geen `-DataPath` is. Het voorstel hierboven werkt dus ook: de lockdown kent `-Apply` en de automodus. Voor `shell`, `policy` en `firstboot` geldt dat niet.
+De lockdown dekt zich daarnaast in: zonder `-Apply` en zonder `-Plan` voert `Lockdown.ps1` uit zodra `C:\RISE-build\policy\lockdown.json` bestaat en er geen `-DataPath` is. Voor `shell`, `policy` en `firstboot` geldt dat niet.
 
 ## Build-Shell.ps1
 
