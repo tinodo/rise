@@ -144,19 +144,22 @@ function Invoke-SelfCheck {
     if (-not ($status.Allow.Enforced -and $status.PacksEnforced)) { [void] $pending.Add('appcontrol-allow') }
     if (-not $status.Deny.Enforced) { [void] $pending.Add('appcontrol-deny') }
     if ((([string] $d['AppLockerService'])) -ine 'Running') { [void] $pending.Add('applocker-service') }
-    $edgeEffective = $false
+    # Staat het beleid van de computer echt in het register? De uitkomst van gpupdate zegt daar niets over.
+    $policyEffective = $false
     try {
-        $edgeExpected = Get-Fact -ReadinessProviders $readinessProviders -Name 'EdgeExpected' -Errors $errors -Arguments @(, $Profile)
-        if ($null -ne $edgeExpected) {
-            $keys = @($edgeExpected | ForEach-Object { [string] (Get-RiseAnyProperty $_ @('key')) } | Where-Object { $_ } | Select-Object -Unique)
-            $edgeActual = Get-Fact -ReadinessProviders $readinessProviders -Name 'EdgeActual' -Errors $errors -Arguments @(, $keys)
-            $edgeEffective = Test-RiseEdgePolicy -Expected $edgeExpected -Actual $edgeActual
+        if (Test-RiseObject $files) {
+            $machineExpected = Get-RisePropertyValue $files 'MachineExpected'
+            $machineKeys = Get-RiseSettingKeys -Settings $machineExpected
+            if ($machineKeys.Count -gt 0) {
+                $machineRegistry = Get-Fact -ReadinessProviders $readinessProviders -Name 'MachineRegistry' -Errors $errors -Arguments @(, $machineKeys)
+                $policyEffective = [bool] (Test-RisePolicyValues -Expected $machineExpected -Actual $machineRegistry -Scope 'machine')
+            }
         }
     }
     catch {
-        $edgeEffective = $false
+        $policyEffective = $false
     }
-    if (-not $edgeEffective) { [void] $pending.Add('group-policy') }
+    if (-not $policyEffective) { [void] $pending.Add('group-policy') }
     foreach ($name in $errors.Keys) { Write-RiseLog -Message ('eigen controle: provider ' + $name + ': ' + $errors[$name]) -Level WARN }
     return [pscustomobject]@{ Checks = $checks; Pending = [string[]] $pending.ToArray(); BootTime = $d['BootTime'] }
 }

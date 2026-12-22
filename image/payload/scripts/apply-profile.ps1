@@ -194,9 +194,15 @@ function Invoke-ApplyProfile {
             Add-Line ('  gpt.ini ' + $scope + ': ' + $gptPath + ' krijgt de extensielijst van het register en een hoger versienummer')
             if ($Apply) {
                 $written = Write-RisePolicyLayer -Path $polPath -Settings $expected -Purge $purgeList -Scope $scope
-                $gpt = Write-RiseGptIni -Path $gptPath -Scope $scope -Changed ([bool] $written.Changed)
+                # Update-RiseGptIni (RisePolicy) verhoogt het versienummer bij elke aanroep: alleen als het beleid
+                # veranderd is of de gpt.ini nog niet klopt, zodat een tweede keer toepassen dezelfde bestanden geeft.
+                $gptText = 'ongewijzigd'
+                if ([bool] $written.Changed -or -not (Test-RiseGptIni -Path $gptPath -Scope $scope)) {
+                    $gpt = Update-RiseGptIni -Path $gptPath -Scope $scope
+                    $gptText = 'versie ' + $gpt.OldVersion + ' naar ' + $gpt.NewVersion
+                }
                 Write-RiseLog -Message ('Registry.pol van de laag ' + $scope + ': ' + $written.Kept + ' bestaande regels behouden, ' + $written.Dropped + ' vervangen, ' + $written.Added + ' van RISE; veranderd ' + $written.Changed)
-                Write-RiseLog -Message ('gpt.ini van de laag ' + $scope + ': versie ' + $gpt.Version + '; geschreven ' + $gpt.Written)
+                Write-RiseLog -Message ('gpt.ini van de laag ' + $scope + ': ' + $gptText)
             }
         }
         if ($Apply) {

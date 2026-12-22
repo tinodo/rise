@@ -127,7 +127,7 @@ function New-FirstBootProviders {
         AppLockerStartType = { $Environment.AppLockerStartType }.GetNewClosure()
         AppControl         = { param($Profile) , $Environment.AppControl }.GetNewClosure()
         BootTime           = { $clock.Boot }.GetNewClosure()
-        EdgeActual         = {
+        MachineRegistry    = {
             param($Keys)
             if (-not $Environment.GroupPolicyApplied) { return @{} }
             $pol = Join-Path $gpo 'Machine\Registry.pol'

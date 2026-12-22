@@ -508,7 +508,7 @@ Invoke-ImageTest -Name 'Lagen van het beleid: de vaste instellingen van de build
         Assert-True ($files.MachineActual.ContainsKey('software\policies\een')) 'de huidige inhoud is een tabel met sleutels in kleine letters'
         Assert-True (@($files.MachineExpected).Count -ge 1 -and @($files.NonAdminExpected).Count -ge 1) 'de verwachte inhoud'
         Assert-True ($files.MachineGpt -eq $false -and $files.NonAdminGpt -eq $false) 'zonder gpt.ini klopt geen van beide lagen'
-        $null = Write-RiseGptIni -Path (Get-RiseGptPath -Scope machine -GroupPolicyRoot (Join-Path $workspace 'GroupPolicy')) -Scope machine -Changed $true
+        $null = Update-RiseGptIni -Path (Get-RiseGptPath -Scope machine -GroupPolicyRoot (Join-Path $workspace 'GroupPolicy')) -Scope machine
         $files = Get-RisePolicyFiles -Profile $profile -PolicyRoot $policy -GroupPolicyRoot (Join-Path $workspace 'GroupPolicy') -GroupPolicyUsersRoot (Join-Path $workspace 'GroupPolicyUsers')
         Assert-True ($files.MachineGpt -eq $true -and $files.NonAdminGpt -eq $false) 'de gpt.ini van de computer klopt, die van niet-beheerders niet'
     }
@@ -518,88 +518,80 @@ Invoke-ImageTest -Name 'Lagen van het beleid: de vaste instellingen van de build
     }
 }
 
-Invoke-ImageTest -Name 'gpt.ini: de extensielijst van het register en het versienummer per laag' -Action {
+Invoke-ImageTest -Name 'gpt.ini: Test-RiseGptIni leest alleen; Update-RiseGptIni (RisePolicy) bewaart wat er staat en verhoogt de helft van Version die bij de laag hoort' -Action {
     $registry = '{35378EAC-683F-11D2-A89A-00C04FBBCFA2}'
     $machineTool = '{D02B1F72-3407-48AE-BA88-E8213C6761F1}'
     $userTool = '{D02B1F73-3407-48AE-BA88-E8213C6761F1}'
-    $crlf = "`r`n"
-
-    $machine = Get-RiseGptText -Existing $null -Scope machine -Changed $true
-    Assert-Equal ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf + 'Version=1' + $crlf) $machine.Text 'nieuwe gpt.ini voor de computer'
-    Assert-True ($machine.Changed -and $machine.ExtensionAdded -and -not $machine.Ready) 'een bestand dat er niet is, is niet klaar'
-    $user = Get-RiseGptText -Existing $null -Scope nonadmin -Changed $true
-    Assert-Equal ('[General]' + $crlf + 'gPCUserExtensionNames=[' + $registry + $userTool + ']' + $crlf + 'Version=65536' + $crlf) $user.Text 'nieuwe gpt.ini voor niet-beheerders (de tekst die de live-test op de runner mat)'
-
-    $again = Get-RiseGptText -Existing $machine.Text -Scope machine -Changed $false
-    Assert-True ($again.Ready -and -not $again.Changed -and $again.Version -eq 1) 'opnieuw zonder wijziging: dezelfde tekst, dezelfde versie'
-    $bump = Get-RiseGptText -Existing $machine.Text -Scope machine -Changed $true
-    Assert-True ($bump.Changed -and $bump.Version -eq 2) 'een wijziging van het beleid verhoogt de versie van de computer'
-    $userBump = Get-RiseGptText -Existing $user.Text -Scope nonadmin -Changed $true
-    Assert-Equal ([int64] 131072) $userBump.Version 'een wijziging voor niet-beheerders verhoogt de bovenste 16 bits'
-
-    # De gpt.ini die op de runner stond (met een andere tweede extensie in de lijst): de lijst met de Registry-extensie blijft zoals ze is.
     $otherTool = '{00000000-0000-0000-0000-000000000062}'
-    $runner = '[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $otherTool + ']' + $crlf + 'Version=2' + $crlf
-    $unchanged = Get-RiseGptText -Existing $runner -Scope machine -Changed $false
-    Assert-True ($unchanged.Ready -and -not $unchanged.Changed -and $unchanged.Text -ceq $runner) 'een bestaande lijst met de Registry-extensie blijft ongemoeid'
-    $changed = Get-RiseGptText -Existing $runner -Scope machine -Changed $true
-    Assert-Equal ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $otherTool + ']' + $crlf + 'Version=3' + $crlf) $changed.Text 'alleen het versienummer gaat omhoog'
-    $viaUsers = Get-RiseGptText -Existing $runner -Scope nonadmin -Changed $false
-    Assert-True (-not $viaUsers.Ready -and $viaUsers.ExtensionAdded) 'de lijst voor de computer geldt niet voor de gebruikerslaag'
-    Assert-True ($viaUsers.Text.Contains('Version=65538') -and $viaUsers.Text.Contains('gPCMachineExtensionNames=')) 'de computerlijst en de onderste 16 bits blijven staan'
-
-    # Andere extensies blijven staan; de Registry-extensie komt erbij, gesorteerd op GUID.
-    $before = '[{00000000-0000-0000-0000-000000000011}{00000000-0000-0000-0000-000000000012}]'
-    $after = '[' + $machineTool + '{00000000-0000-0000-0000-000000000013}]'
-    $others = '[General]' + $crlf + 'gPCMachineExtensionNames=' + $before + $after + $crlf + 'Version=7' + $crlf
-    $added = Get-RiseGptText -Existing $others -Scope machine -Changed $false
-    Assert-True ($added.ExtensionAdded -and $added.Version -eq 8) 'de Registry-extensie ontbreekt: toevoegen en de versie verhogen'
-    Assert-True ($added.Text.Contains($before + '[' + $registry + $machineTool + ']' + $after)) 'op volgorde van GUID, de bestaande groepen ongewijzigd'
-    $garbage = '[General]' + $crlf + 'gPCMachineExtensionNames=iets onverwachts' + $crlf + 'Version=1' + $crlf
-    $kept = Get-RiseGptText -Existing $garbage -Scope machine -Changed $false
-    Assert-True ($kept.Text.Contains('gPCMachineExtensionNames=iets onverwachts[' + $registry + $machineTool + ']')) 'een lijst die niet te lezen is, blijft staan en de Registry-extensie komt erachter'
-
-    # Andere regels en andere kopjes blijven staan; ontbrekende regels komen in [General].
-    $mixed = '[Ander]' + $crlf + 'x=1' + $crlf
-    $fromOther = Get-RiseGptText -Existing $mixed -Scope machine -Changed $true
-    Assert-True ($fromOther.Text.StartsWith('[General]' + $crlf) -and $fromOther.Text.Contains('[Ander]' + $crlf + 'x=1')) 'zonder [General] komt het kopje bovenaan en blijft de rest staan'
-    $withName = Get-RiseGptText -Existing ('[General]' + $crlf + 'displayName=Lokaal beleid' + $crlf + '[Ander]' + $crlf + 'y=2' + $crlf) -Scope machine -Changed $true
-    Assert-Equal ('[General]' + $crlf + 'displayName=Lokaal beleid' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf + 'Version=1' + $crlf + '[Ander]' + $crlf + 'y=2' + $crlf) $withName.Text 'nieuwe regels komen aan het eind van [General]'
-    $lf = Get-RiseGptText -Existing ('[General]' + "`n" + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + "`n" + 'Version=4' + "`n") -Scope machine -Changed $false
-    Assert-True ($lf.Ready -and -not $lf.Changed) 'regeleinden met alleen LF zijn gelijk aan CRLF'
-
-    # Het versienummer: ontbrekend, onleesbaar, een lege helft en de rand van 16 bits.
-    $noVersion = Get-RiseGptText -Existing ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf) -Scope machine -Changed $false
-    Assert-True ($noVersion.Changed -and $noVersion.Version -eq 1 -and -not $noVersion.Ready) 'zonder Version komt er een bij'
-    $badVersion = Get-RiseGptText -Existing ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf + 'Version=abc' + $crlf) -Scope machine -Changed $false
-    Assert-True ($badVersion.Version -eq 1 -and $badVersion.Text.Contains('Version=1') -and -not $badVersion.Text.Contains('abc')) 'een onleesbare Version wordt vervangen'
-    $emptyHalf = Get-RiseGptText -Existing ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf + 'Version=65536' + $crlf) -Scope machine -Changed $false
-    Assert-Equal ([int64] 65537) $emptyHalf.Version 'een versie waarvan de computerhelft 0 is, krijgt een computerversie en houdt de gebruikershelft'
-    $wrap = Get-RiseGptText -Existing ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']' + $crlf + 'Version=65535' + $crlf) -Scope machine -Changed $true
-    Assert-Equal ([int64] 1) $wrap.Version 'na 65535 begint de computerhelft opnieuw bij 1'
-
-    # Schrijven en lezen: kenmerken blijven, een tweede keer zonder wijziging schrijft niets.
+    $crlf = "`r`n"
     $workspace = New-RuntimeWorkspace
     try {
+        Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RisePolicy.psm1')
         $path = Join-Path $workspace 'GroupPolicy\gpt.ini'
-        Assert-True (-not (Test-RiseGptIni -Path $path -Scope machine)) 'een bestand dat er niet is, klopt niet'
-        $result = Write-RiseGptIni -Path $path -Scope machine -Changed $true
-        Assert-True ($result.Written -and $result.Version -eq 1) 'nieuw bestand geschreven'
-        Assert-True (Test-RiseGptIni -Path $path -Scope machine) 'het nieuwe bestand klopt'
-        Assert-True (-not (Test-RiseGptIni -Path $path -Scope nonadmin)) 'dezelfde tekst klopt niet voor de gebruikerslaag'
-        [IO.File]::SetAttributes($path, ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System))
-        $same = Write-RiseGptIni -Path $path -Scope machine -Changed $false
-        Assert-True (-not $same.Written -and $same.Version -eq 1) 'zonder wijziging wordt niets geschreven'
-        $next = Write-RiseGptIni -Path $path -Scope machine -Changed $true
-        Assert-True ($next.Written -and $next.Version -eq 2) 'met een wijziging gaat de versie omhoog, ook als het bestand Hidden en System is'
-        Assert-True ([IO.File]::GetAttributes($path).HasFlag([IO.FileAttributes]::Hidden)) 'de kenmerken komen terug'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $path) | Out-Null
+        $check = {
+            param([string] $Text, [string] $Scope)
+            [IO.File]::WriteAllText($path, $Text, [Text.Encoding]::ASCII)
+            return [bool] (Test-RiseGptIni -Path $path -Scope $Scope)
+        }.GetNewClosure()
+        $machineList = 'gPCMachineExtensionNames=[' + $registry + $machineTool + ']'
+        $userList = 'gPCUserExtensionNames=[' + $registry + $userTool + ']'
+
+        # Test-RiseGptIni: de lijst met de Registry-extensie en een versienummer voor deze laag. Alleen lezen.
+        Assert-True (-not (Test-RiseGptIni -Path (Join-Path $workspace 'weg.ini') -Scope machine)) 'een bestand dat er niet is, klopt niet'
+        Assert-True (& $check ('[General]' + $crlf + $machineList + $crlf + 'Version=1' + $crlf) 'machine') 'de gemeten tekst voor de computer klopt'
+        Assert-True (& $check ('[General]' + $crlf + $userList + $crlf + 'Version=65536' + $crlf) 'nonadmin') 'de gemeten tekst voor niet-beheerders klopt'
+        Assert-True (-not (& $check ('[General]' + $crlf + $machineList + $crlf + 'Version=1' + $crlf) 'nonadmin')) 'de lijst en de versie voor de computer gelden niet voor de gebruikerslaag'
+        Assert-True (-not (& $check ('[General]' + $crlf + $userList + $crlf + 'Version=65536' + $crlf) 'machine')) 'en andersom'
+        Assert-True (& $check ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $otherTool + ']' + $crlf + 'Version=2' + $crlf) 'machine') 'een andere tweede extensie (zoals op de runner) telt'
+        Assert-True (& $check ('[General]' + "`n" + $machineList + "`n" + 'Version=4' + "`n") 'machine') 'regeleinden met alleen LF'
+        Assert-True (& $check ('[general]' + $crlf + 'gpcmachineextensionnames=[' + $registry.ToLowerInvariant() + $machineTool + ']' + $crlf + 'version=3' + $crlf) 'machine') 'namen en GUID zijn niet hoofdlettergevoelig'
+        Assert-True (-not (& $check ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $otherTool + $machineTool + ']' + $crlf + 'Version=1' + $crlf) 'machine')) 'zonder de Registry-extensie klopt het niet'
+        Assert-True (-not (& $check ('[General]' + $crlf + $machineList + $crlf) 'machine')) 'zonder Version klopt het niet'
+        Assert-True (-not (& $check ('[General]' + $crlf + $machineList + $crlf + 'Version=abc' + $crlf) 'machine')) 'met een onleesbare Version klopt het niet'
+        Assert-True (-not (& $check ('[General]' + $crlf + $machineList + $crlf + 'Version=65536' + $crlf) 'machine')) 'een versie waarvan de computerhelft 0 is, klopt niet voor de computer'
+        Assert-True (-not (& $check ('[Ander]' + $crlf + $machineList + $crlf + 'Version=1' + $crlf) 'machine')) 'regels buiten [General] tellen niet'
+
+        # Update-RiseGptIni schrijft wat Test-RiseGptIni verwacht, bewaart wat er staat en verhoogt de goede helft.
+        Remove-Item -LiteralPath $path -Force
+        $new = Update-RiseGptIni -Path $path -Scope machine
+        Assert-Equal ('[General]' + $crlf + $machineList + $crlf + 'Version=1' + $crlf) ([IO.File]::ReadAllText($path)) 'een nieuw bestand voor de computer'
+        Assert-True (Test-RiseGptIni -Path $path -Scope machine) 'dat klopt voor Test-RiseGptIni'
+        $next = Update-RiseGptIni -Path $path -Scope machine
+        Assert-True ($next.OldVersion -eq 1 -and $next.NewVersion -eq 2 -and -not $next.ListChanged) 'een tweede aanroep verhoogt alleen de versie'
         $userPath = Get-RiseGptPath -Scope nonadmin -GroupPolicyUsersRoot (Join-Path $workspace 'GroupPolicyUsers')
         Assert-Equal (Join-Path $workspace 'GroupPolicyUsers\S-1-5-32-545\gpt.ini') $userPath 'pad van de gpt.ini van niet-beheerders'
-        Assert-Equal (Join-Path $workspace 'GroupPolicy\gpt.ini') (Get-RiseGptPath -Scope machine -GroupPolicyRoot (Join-Path $workspace 'GroupPolicy')) 'pad van de gpt.ini van de computer'
-        $null = Write-RiseGptIni -Path $userPath -Scope nonadmin -Changed $true
-        Assert-True (Test-RiseGptIni -Path $userPath -Scope nonadmin) 'de gpt.ini van de gebruikerslaag klopt'
+        $null = Update-RiseGptIni -Path $userPath -Scope nonadmin
+        Assert-Equal ('[General]' + $crlf + $userList + $crlf + 'Version=65536' + $crlf) ([IO.File]::ReadAllText($userPath)) 'een nieuw bestand voor niet-beheerders'
+        Assert-True (Test-RiseGptIni -Path $userPath -Scope nonadmin) 'dat klopt voor Test-RiseGptIni'
+        $userNext = Update-RiseGptIni -Path $userPath -Scope nonadmin
+        Assert-True ($userNext.OldVersion -eq 65536 -and $userNext.NewVersion -eq 131072) 'voor niet-beheerders gaat de bovenste helft omhoog'
+
+        $runner = '[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $otherTool + ']' + $crlf + 'Version=2' + $crlf
+        [IO.File]::WriteAllText($path, $runner, [Text.Encoding]::ASCII)
+        [IO.File]::SetAttributes($path, ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System))
+        $kept = Update-RiseGptIni -Path $path -Scope machine
+        Assert-Equal ('[General]' + $crlf + 'gPCMachineExtensionNames=[' + $registry + $otherTool + ']' + $crlf + 'Version=3' + $crlf) ([IO.File]::ReadAllText($path)) 'een bestaande lijst met de Registry-extensie blijft zoals ze is; alleen de versie gaat omhoog'
+        Assert-True ([IO.File]::GetAttributes($path).HasFlag([IO.FileAttributes]::Hidden)) 'de kenmerken van het bestand komen terug'
+        [IO.File]::SetAttributes($path, [IO.FileAttributes]::Normal)
+
+        $others = '[General]' + $crlf + 'displayName=Lokaal beleid' + $crlf + 'gPCMachineExtensionNames=[' + $otherTool + ']' + $crlf + 'Version=7' + $crlf + '[Ander]' + $crlf + 'x=1' + $crlf
+        [IO.File]::WriteAllText($path, $others, [Text.Encoding]::ASCII)
+        $added = Update-RiseGptIni -Path $path -Scope machine
+        $text = [IO.File]::ReadAllText($path)
+        Assert-True ($added.ListChanged -and $added.NewVersion -eq 8) 'ontbreekt de Registry-extensie, dan komt ze erbij en gaat de versie omhoog'
+        Assert-True ($text.Contains('displayName=Lokaal beleid' + $crlf) -and $text.Contains('[Ander]' + $crlf + 'x=1' + $crlf) -and $text.Contains('[' + $otherTool + ']')) 'andere regels, kopjes en extensies blijven staan'
+        Assert-True (Test-RiseGptIni -Path $path -Scope machine) 'daarna klopt het voor Test-RiseGptIni'
+
+        # Een lijst of versie die de functie niet begrijpt, is een fout en laat het bestand ongewijzigd.
+        $garbage = '[General]' + $crlf + 'gPCMachineExtensionNames=iets onverwachts' + $crlf + 'Version=1' + $crlf
+        [IO.File]::WriteAllText($path, $garbage, [Text.Encoding]::ASCII)
+        Assert-Throws { Update-RiseGptIni -Path $path -Scope machine } 'gpt.ini' 'een lijst die niet te lezen is'
+        Assert-Equal $garbage ([IO.File]::ReadAllText($path)) 'het bestand is ongewijzigd'
+
         Assert-True ((Get-RiseGptPath -Scope machine) -match '\\(System32|Sysnative)\\GroupPolicy\\gpt\.ini\z') 'standaardpad van de computer'
         Assert-True ((Get-RiseGptPath -Scope nonadmin) -match '\\(System32|Sysnative)\\GroupPolicyUsers\\S-1-5-32-545\\gpt\.ini\z') 'standaardpad van niet-beheerders'
+        Assert-Equal (Join-Path $workspace 'GroupPolicy\gpt.ini') (Get-RiseGptPath -Scope machine -GroupPolicyRoot (Join-Path $workspace 'GroupPolicy')) 'pad van de gpt.ini van de computer'
     }
     finally {
         Remove-RuntimeWorkspace -Path $workspace

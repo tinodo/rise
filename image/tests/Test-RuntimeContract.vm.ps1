@@ -42,6 +42,7 @@ $script:ModuleContract = [ordered]@{
     RisePolicy     = [ordered]@{
         'ConvertTo-RiseRegistryPol'    = @('Settings', 'Scope', 'Path')
         'Read-RiseRegistryPol'         = @('Path', 'Scope')
+        'Update-RiseGptIni'            = @('Path', 'Scope')
         'Get-RiseRegistrySettings'     = @('Directory')
         'Get-RiseEdgeRegistrySettings' = @('Sites', 'StartPage')
         'Get-RiseFirewallRules'        = @('Directory', 'Name')
@@ -351,6 +352,7 @@ function New-RuntimeGoodProviders {
         param($Profile)
         [pscustomobject]@{ MachineExpected = $machineExpected; MachineActual = $machineActual; MachineGpt = $true; NonAdminExpected = $nonAdminExpected; NonAdminActual = $nonAdminActual; NonAdminGpt = $true }
     }.GetNewClosure()
+    $p.MachineRegistry = { param($Keys) $machineActual }.GetNewClosure()
     $p.Shell = { [pscustomobject]@{ Expected = ('b' * 64); Actual = ('b' * 64) } }
     return $p
 }

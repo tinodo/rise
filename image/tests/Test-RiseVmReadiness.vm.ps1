@@ -9,7 +9,7 @@ $sampleProfileJson = [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples '
 $ceilingJson = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
 $fixedCheckNames = @('firstBootCompleted', 'rebootDone', 'profileValid', 'profileApplied', 'appControlAllowEnforced', 'appControlDenyEnforced',
     'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
-    'appLockerRulesMatch', 'packsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'shellPresent')
+    'appLockerRulesMatch', 'packsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent')
 
 # Providers waarbij alles klopt. Een test verandert een provider om een fout na te bootsen.
 function New-GoodProviders {
@@ -28,7 +28,7 @@ Invoke-ImageTest -Name 'Gereed: alle checks waar, in de vaste volgorde en met de
     $readiness = Get-RiseReadiness -Providers (New-GoodProviders)
     Assert-True $readiness.Ready ('gereed: ' + ($readiness.Reasons -join ','))
     Assert-Equal 0 $readiness.Reasons.Count 'geen redenen'
-    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 17 checks'
+    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 18 checks'
     foreach ($name in $fixedCheckNames) { Assert-True ($readiness.Checks[$name] -eq $true) "$name is waar" }
     Assert-Equal 'exam-sample' $readiness.ProfileId 'profiel-id'
     Assert-Equal 0 $readiness.Errors.Count 'geen providerfouten'
@@ -148,6 +148,7 @@ Invoke-ImageTest -Name 'Gereed: elke check wordt onwaar als de stand niet klopt 
         return [pscustomobject]@{ MachineExpected = $machineExpected; MachineActual = $MachineActual; MachineGpt = $MachineGpt; NonAdminExpected = $nonAdminExpected; NonAdminActual = $NonAdminActual; NonAdminGpt = $NonAdminGpt }
     }
     $p = New-GoodProviders
+    $p.MachineRegistry = { param($Keys) @{ 'k' = @{ 'n' = 1 } } }
     $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{ 'k' = @{ 'n' = 'x' } } }.GetNewClosure()
     Assert-True (Get-RiseReadiness -Providers $p).Ready 'beide lagen komen overeen'
     $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{ 'k' = @{ 'n' = 'x' } } $false $true }.GetNewClosure()
@@ -163,7 +164,8 @@ Invoke-ImageTest -Name 'Gereed: elke check wordt onwaar als de stand niet klopt 
     $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{} }.GetNewClosure()
     Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'de laag voor niet-beheerders mist de sleutel'
     $p.PolicyFiles = { param($Profile) $null }
-    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'geen gegevens'
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'policy-files-differ,machine-policy-not-effective' ($readiness.Reasons -join ',') 'geen gegevens over het beleid: beide controles van het beleid mislukken'
 }
 
 Invoke-ImageTest -Name 'Gereed: de Edge-controle vergelijkt het register met wat het profiel vraagt' -Action {
@@ -195,6 +197,45 @@ Invoke-ImageTest -Name 'Gereed: de Edge-controle vergelijkt het register met wat
     Assert-True (Get-RiseReadiness -Providers $p).Ready 'hoofdletters in de eigenschappen van de andere module (Key, Name, Value) en MultiString'
     $p.EdgeActual = { param($Keys) @{ 'software\policies\microsoft\edge' = @{ 'lijst' = [string[]] @('b', 'a') } } }
     Assert-OnlyFails $p 'edgePolicyPresent' 'edge-policy-missing' 'MultiString in een andere volgorde'
+}
+
+Invoke-ImageTest -Name 'Gereed: de controle van de computer vergelijkt de echte registerwaarden met alle instellingen van de computer, ook buiten Policies' -Action {
+    $outside = [pscustomobject]@{ scope = 'machine'; key = 'SYSTEM\CurrentControlSet\Control\DeviceGuard'; name = 'EnableVirtualizationBasedSecurity'; type = 'DWord'; value = 1 }
+    $edge = [pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Microsoft\Edge'; name = 'DownloadRestrictions'; type = 'DWord'; value = 3 }
+    $nonAdmin = @([pscustomobject]@{ scope = 'nonadmin'; key = 'Software\Policies\Microsoft\Windows NT\Terminal Services'; name = 'fInheritInitialProgram'; type = 'DWord'; value = 0 })
+    $files = [pscustomobject]@{
+        MachineExpected  = @($edge, $outside)
+        MachineActual    = @{ 'software\policies\microsoft\edge' = @{ 'downloadrestrictions' = 3 }; 'system\currentcontrolset\control\deviceguard' = @{ 'enablevirtualizationbasedsecurity' = 1 } }
+        MachineGpt       = $true
+        NonAdminExpected = $nonAdmin
+        NonAdminActual   = @{ 'software\policies\microsoft\windows nt\terminal services' = @{ 'finheritinitialprogram' = 0 } }
+        NonAdminGpt      = $true
+    }
+    $captured = @{ Keys = $null }
+    $p = New-GoodProviders
+    $p.PolicyFiles = { param($Profile) $files }.GetNewClosure()
+    $p.MachineRegistry = {
+        param($Keys)
+        $captured.Keys = $Keys
+        @{ 'software\policies\microsoft\edge' = @{ 'downloadrestrictions' = 3 }; 'system\currentcontrolset\control\deviceguard' = @{ 'enablevirtualizationbasedsecurity' = [int] 1 } }
+    }.GetNewClosure()
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'alle waarden staan in het register'
+    Assert-Equal 'SOFTWARE\Policies\Microsoft\Edge,SYSTEM\CurrentControlSet\Control\DeviceGuard' ($captured.Keys -join ',') 'de provider krijgt de sleutels van alle instellingen van de computer, ook die buiten Policies'
+
+    $p.MachineRegistry = { param($Keys) @{ 'software\policies\microsoft\edge' = @{ 'downloadrestrictions' = 3 } } }
+    Assert-OnlyFails $p 'machinePolicyEffective' 'machine-policy-not-effective' 'een waarde buiten Policies ontbreekt in het register'
+    $p.MachineRegistry = { param($Keys) @{ 'software\policies\microsoft\edge' = @{ 'downloadrestrictions' = 3 }; 'system\currentcontrolset\control\deviceguard' = @{ 'enablevirtualizationbasedsecurity' = 0 } } }
+    Assert-OnlyFails $p 'machinePolicyEffective' 'machine-policy-not-effective' 'een waarde buiten Policies is gewijzigd'
+    $p.MachineRegistry = { param($Keys) $null }
+    Assert-OnlyFails $p 'machinePolicyEffective' 'machine-policy-not-effective' 'geen gegevens uit het register'
+    $p.MachineRegistry = { param($Keys) throw 'register onleesbaar' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'machine-policy-not-effective,probe-error' ($readiness.Reasons -join ',') 'een fout bij het lezen geeft ook probe-error'
+
+    # Een laag voor niet-beheerders (HKCU van een student) is niet te lezen zonder aangemelde student: daar geldt alleen het bestand.
+    $p = New-GoodProviders
+    $p.PolicyFiles = { param($Profile) [pscustomobject]@{ MachineExpected = @($edge); MachineActual = @{ 'software\policies\microsoft\edge' = @{ 'downloadrestrictions' = 3 } }; MachineGpt = $true; NonAdminExpected = $nonAdmin; NonAdminActual = @{ 'software\policies\microsoft\windows nt\terminal services' = @{ 'finheritinitialprogram' = 0 } }; NonAdminGpt = $true } }.GetNewClosure()
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'de laag voor niet-beheerders hoeft niet in het register te staan'
 }
 
 Invoke-ImageTest -Name 'Gereed: een providerfout maakt de check onwaar en voegt probe-error toe' -Action {
@@ -240,7 +281,7 @@ Invoke-ImageTest -Name 'Probe-resultaat: geldig volgens het schema, compact, ASC
     Assert-Equal '2026.12.1' $parsed.imageVersion 'imageVersion'
     Assert-Equal '26200.1000' $parsed.windowsBuild 'windowsBuild'
     Assert-Equal 'exam-sample' $parsed.profile 'profiel'
-    Assert-Equal 17 @($parsed.checks.PSObject.Properties).Count 'zeventien checks'
+    Assert-Equal 18 @($parsed.checks.PSObject.Properties).Count 'achttien checks'
 
     $p = New-GoodProviders; $p.Listeners = { , @(5986) }
     $json = New-RiseProbeResult -Readiness (Get-RiseReadiness -Providers $p) -ImageInfo $info -ProfileId 'exam-sample'
