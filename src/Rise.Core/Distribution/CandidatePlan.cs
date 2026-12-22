@@ -116,6 +116,10 @@ public sealed record CandidatePlan
 
     public double TargetProbability { get; }
 
+    /// <summary>
+    /// The VMs in the order in which they are requested: the cheapest
+    /// first. The VMs of one size in one subnet follow each other, by zone.
+    /// </summary>
     public IReadOnlyList<CandidateAllocation> Allocations { get; }
 
     /// <summary>The cost at the expected (Linux) price.</summary>

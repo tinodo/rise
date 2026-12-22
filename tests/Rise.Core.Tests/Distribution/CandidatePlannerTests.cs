@@ -86,6 +86,33 @@ public sealed class CandidatePlannerTests
     }
 
     [TestMethod]
+    public void Plan_ListsTheAllocationsCheapestFirst_NotByName()
+    {
+        var world = new World();
+        world.Pool("regiona", "a1", 0.20m);
+        world.Pool("regionb", "b1", 0.30m);
+        world.Pool("regionc", "c1", 0.10m);
+
+        var plan = CandidatePlanner.Plan(world.Request(
+            30,
+            new PlannerSettings(8, maxSizeShare: 1)));
+
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                ("regionc", "1"), ("regionc", "2"), ("regionc", "3"),
+                ("regiona", "1"), ("regiona", "2"), ("regiona", "3"),
+            },
+            plan.Allocations
+                .Select(item => (item.Candidate.Region, item.Candidate.Zone))
+                .ToArray());
+        var prices = plan.Allocations
+            .Select(item => item.Candidate.ExpectedPricePerHour)
+            .ToArray();
+        CollectionAssert.AreEqual(prices.Order().ToArray(), prices);
+    }
+
+    [TestMethod]
     public void Plan_FailureEvidence_MakesASizeLessAttractive()
     {
         var world = new World();

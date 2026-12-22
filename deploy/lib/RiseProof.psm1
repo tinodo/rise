@@ -493,6 +493,26 @@ function Format-ProofSeconds {
         [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
+function Test-ProofCheapestFirst {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()]
+        [object[]] $Results
+    )
+
+    # The results are in the order of the requests (riseproof-01, 02, ...).
+    # The plan lists the cheapest first, so the hourly price never drops.
+    $previous = [decimal] 0
+    foreach ($result in $Results) {
+        $price = [decimal] $result.PricePerHour
+        if ($price -lt $previous) {
+            return $false
+        }
+        $previous = $price
+    }
+    return $true
+}
+
 function Format-ProofSummary {
     [CmdletBinding()]
     param(
@@ -540,12 +560,21 @@ function Format-ProofSummary {
             "$($round.RequiredVms) gevraagde; verwachte prijs " +
             "$($round.PlanCost.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)) $($round.Currency).")
         $lines.Add('')
-        $lines.Add('| VM | Regio | Zone | Maat | Uitkomst | Seconden | Foutklasse | Foutcode |')
-        $lines.Add('|---|---|---|---|---|---|---|---|')
+        $lines.Add(
+            $(if (Test-ProofCheapestFirst -Results @($round.Results)) {
+                "De VM's staan in de volgorde waarin RISE ze aanvroeg: de goedkoopste eerst. De uurprijs staat in $($round.Currency)."
+            }
+            else {
+                "Let op: de VM's zijn niet aangevraagd van goedkoop naar duur. De uurprijs staat in $($round.Currency)."
+            }))
+        $lines.Add('')
+        $lines.Add('| VM | Regio | Zone | Maat | Uurprijs | Uitkomst | Seconden | Foutklasse | Foutcode |')
+        $lines.Add('|---|---|---|---|---|---|---|---|---|')
         foreach ($result in @($round.Results)) {
             $zone = if ($result.Zone -eq 'none') { 'geen' } else { $result.Zone }
+            $price = ([decimal] $result.PricePerHour).ToString('0.0000', [System.Globalization.CultureInfo]::InvariantCulture)
             $lines.Add(
-                "| $($result.Name) | $($result.Region) | $zone | $($result.VmSize) | " +
+                "| $($result.Name) | $($result.Region) | $zone | $($result.VmSize) | $price | " +
                 "$($result.Status) | $(Format-ProofSeconds -Seconds $result.Seconds) | " +
                 "$($result.Class) | $($result.Code) |")
         }

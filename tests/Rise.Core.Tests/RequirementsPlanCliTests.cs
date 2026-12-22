@@ -29,6 +29,13 @@ public sealed class RequirementsPlanCliTests
         Assert.AreEqual(
             root.GetProperty("totalVms").GetInt64(),
             allocations.Sum(item => item.GetProperty("vms").GetInt64()));
+        var prices = allocations
+            .Select(item => item.GetProperty("expectedPricePerHour").GetDecimal())
+            .ToArray();
+        CollectionAssert.AreEqual(
+            prices.Order().ToArray(),
+            prices,
+            "De VM's staan in de volgorde van de aanvragen: de goedkoopste eerst.");
         Assert.IsTrue(
             allocations.Select(item => item.GetProperty("region").GetString()).Distinct().Count() >= 2);
         Assert.IsTrue(
@@ -54,6 +61,7 @@ public sealed class RequirementsPlanCliTests
             lines[1]);
         StringAssert.Contains(output, "start pas na een besluit van een mens");
         StringAssert.Contains(output, "Hoe de keuze versmalt");
+        StringAssert.Contains(output, "in de volgorde waarin RISE de VM's aanvraagt: de goedkoopste eerst");
         StringAssert.Contains(output, "northeurope");
         StringAssert.Contains(output, "Wat blijft er over als een domein helemaal uitvalt");
     }

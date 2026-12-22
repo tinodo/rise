@@ -10,6 +10,11 @@ namespace Rise.Core.Distribution;
 /// meets the target probability with the exact beta-binomial model of
 /// the buffer policy. It finds a cheap plan that fits, not a proven
 /// minimum. The result is pure: the same request gives the same plan.
+/// The allocations of the plan are listed in the order that the planner
+/// filled them: the cheapest first. That is the order in which the VMs
+/// are requested. Cheapest is the hourly price divided by the chance that
+/// a request succeeds. Without observations every candidate has the same
+/// chance, so then it is the hourly price.
 /// </remarks>
 public static class CandidatePlanner
 {
@@ -299,6 +304,7 @@ public static class CandidatePlanner
         private readonly long[][] _useWeight;
         private readonly long[] _singleCap;
         private readonly int[] _cheapOrder;
+        private readonly int[] _groupRank;
         private readonly int[][] _fillOrders;
         private readonly int[] _bestFillOrder;
         private readonly Fill _maximumFill;
@@ -381,6 +387,20 @@ public static class CandidatePlanner
                 .ThenBy(index => _candidates[index].VCpus)
                 .ThenBy(index => _candidates[index].Id, StringComparer.Ordinal)
                 .ToArray();
+
+            // The place of a group (one size in one subnet, all its zones)
+            // in the cheap order. The plan lists its allocations by it.
+            _groupRank = new int[_groupMembers.Length];
+            Array.Fill(_groupRank, int.MaxValue);
+            for (var position = 0; position < _cheapOrder.Length; position++)
+            {
+                var group = _groupOf[_cheapOrder[position]];
+                if (_groupRank[group] == int.MaxValue)
+                {
+                    _groupRank[group] = position;
+                }
+            }
+
             _fillOrders =
             [
                 Enumerable.Range(0, _candidates.Length)
@@ -880,13 +900,12 @@ public static class CandidatePlanner
             decimal expected = 0;
             decimal? conservative = 0;
             var hours = (decimal)_request.Settings.BillableHours;
-            for (var index = 0; index < _candidates.Length; index++)
+            var listed = Enumerable.Range(0, _candidates.Length)
+                .Where(index => allocation[index] > 0)
+                .OrderBy(index => _groupRank[_groupOf[index]])
+                .ThenBy(index => index);
+            foreach (var index in listed)
             {
-                if (allocation[index] == 0)
-                {
-                    continue;
-                }
-
                 var candidate = _candidates[index];
                 allocations.Add(new CandidateAllocation(
                     candidate,

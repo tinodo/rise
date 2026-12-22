@@ -288,7 +288,8 @@ function New-TestAllocation {
         [string] $Size,
 
         [string] $Zone = '1',
-        [int] $Vms = 2
+        [int] $Vms = 2,
+        [decimal] $Price = 0.2
     )
 
     return [ordered]@{
@@ -300,7 +301,7 @@ function New-TestAllocation {
         family = 'standardDSv5Family'
         vCpus = 4
         vms = $Vms
-        expectedPricePerHour = 0.2
+        expectedPricePerHour = $Price
     }
 }
 
@@ -417,6 +418,61 @@ Invoke-RiseTest -Name 'Proof: een plan wordt een lijst VM''s met doorlopende nam
         $refused = $true
     }
     Assert-True -Condition $refused -Message 'een toewijzing zonder subnet wordt geweigerd'
+}
+
+Invoke-RiseTest -Name 'Proof: de VM''s worden in de volgorde van het plan aangevraagd en de samenvatting toont de prijs' -Action {
+    $json = New-TestPlanJson -Allocations @(
+        (New-TestAllocation -Region 'swedencentral' -Size 'Standard_D4as_v5' -Vms 2 -Price 0.184),
+        (New-TestAllocation -Region 'northeurope' -Size 'Standard_D4s_v4' -Vms 1 -Price 0.214)
+    ) -Required 3
+    $plan = ConvertFrom-ProofPlan -PlanJson $json -StartIndex 0
+    Assert-Equal 'swedencentral,swedencentral,northeurope' (
+        ($plan.Vms | ForEach-Object { $_.Region }) -join ','
+    ) 'de volgorde van het plan is de volgorde van de aanvragen'
+
+    $newState = {
+        param($Vms)
+        [pscustomobject]@{
+            Passed = $true
+            RequiredVms = 3
+            ReadyVms = 3
+            Rounds = @([pscustomobject]@{
+                Number = 1
+                RequiredVms = 3
+                PlanOutcome = 'feasibleWithTarget'
+                PlanTotalVms = 3
+                PlanCost = [decimal] 0.58
+                Currency = 'USD'
+                Exclusions = @()
+                Results = @($Vms | ForEach-Object {
+                    [pscustomobject]@{
+                        Name = $_.Name; Region = $_.Region; Zone = $_.Zone; VmSize = $_.VmSize
+                        PricePerHour = $_.PricePerHour; Status = 'geslaagd'; Seconds = 10
+                        Class = ''; Code = ''
+                    }
+                })
+            })
+            RegionsUsed = @('northeurope', 'swedencentral')
+            RegionsDropped = @()
+            InjectQuota = $false
+            InjectedVCpus = 0
+            PolicyTest = 'Niet uitgevoerd.'
+            Cleanup = 'Alles is verwijderd.'
+            EstimatedCost = [decimal] 0.5
+            Notes = @()
+        }
+    }
+    $ordered = Format-ProofSummary -State (& $newState $plan.Vms)
+    Assert-True -Condition ($ordered -like '*de goedkoopste eerst. De uurprijs staat in USD.*') `
+        -Message 'de samenvatting zegt dat de goedkoopste eerst kwam'
+    Assert-True -Condition ($ordered -like '*| riseproof-01 | swedencentral | 1 | Standard_D4as_v5 | 0.1840 | geslaagd |*') `
+        -Message 'de eerste aanvraag is de goedkoopste, met de prijs erbij'
+    Assert-True -Condition ($ordered -like '*| riseproof-03 | northeurope | 1 | Standard_D4s_v4 | 0.2140 | geslaagd |*') `
+        -Message 'de duurste aanvraag staat achteraan'
+
+    $reversed = Format-ProofSummary -State (& $newState @($plan.Vms[2], $plan.Vms[0], $plan.Vms[1]))
+    Assert-True -Condition ($reversed -like '*Let op: de VM''s zijn niet aangevraagd van goedkoop naar duur.*') `
+        -Message 'een andere volgorde valt op in de samenvatting'
 }
 
 Invoke-RiseTest -Name 'Proof: foutklassen volgen de volgorde van FailureClassifier' -Action {
@@ -1006,8 +1062,8 @@ Invoke-RiseTest -Name 'Proof: de rondes leggen een weigering vast, plannen opnie
     Assert-True -Condition ($summaryState.EstimatedCost -gt 0) -Message 'geslaagde VM''s kosten geld'
     $markdown = Format-ProofSummary -State $summaryState
     Assert-True -Condition ($markdown -like '*GESLAAGD*4 van de 4*') -Message 'de uitkomst staat bovenaan'
-    Assert-True -Condition ($markdown -like '*| riseproof-04 | westeurope | geen | Standard_D4as_v5 | mislukt |*capacity | AllocationFailed |*') `
-        -Message 'een mislukte VM staat in de tabel met klasse en code'
+    Assert-True -Condition ($markdown -like '*| riseproof-04 | westeurope | geen | Standard_D4as_v5 | 0.2000 | mislukt |*capacity | AllocationFailed |*') `
+        -Message 'een mislukte VM staat in de tabel met prijs, klasse en code'
     Assert-True -Condition ($markdown -like '*Standard_D4as_v5 in westeurope (alle zones)*') `
         -Message 'de beperking staat in de samenvatting'
     Assert-True -Condition ($markdown -notmatch '(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') `

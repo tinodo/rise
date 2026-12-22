@@ -171,12 +171,9 @@ public static class RequirementsReportFormatter
                 plan.Allocations.GroupBy(item => item.Candidate.VmSizeName));
 
             writer.WriteLine();
-            writer.WriteLine("Verdeling");
+            writer.WriteLine("Verdeling, in de volgorde waarin RISE de VM's aanvraagt: de goedkoopste eerst");
             writer.WriteLine("Regio | Maat | Zone | VM's | Uurprijs");
-            foreach (var item in plan.Allocations
-                .OrderBy(allocation => allocation.Candidate.Region, StringComparer.Ordinal)
-                .ThenBy(allocation => allocation.Candidate.VmSize, StringComparer.Ordinal)
-                .ThenBy(allocation => allocation.Candidate.Zone, StringComparer.Ordinal))
+            foreach (var item in plan.Allocations)
             {
                 writer.WriteLine(
                     $"{item.Candidate.Region} | {item.Candidate.VmSizeName} | "
