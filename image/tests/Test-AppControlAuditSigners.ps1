@@ -404,18 +404,34 @@ try {
         Assert-True ($null -eq $plain.signature) 'geen gegevens over een handtekening'
     }
 
-    Invoke-ImageTest -Name 'Gemeten gebeurtenissen van de runner: ondertekenaar van een derde, zelf ondertekend en ongetekend' -Action {
-        $result = Get-Result -Path $fixtureRoot
-        Assert-Number 6 $result.events.read 'zes gebeurtenissen gelezen'
-        Assert-Number 3 $result.events.audit3076 'drie gebeurtenissen 3076'
-        Assert-Number 3 $result.events.signature3089 'drie gebeurtenissen 3089'
+    Invoke-ImageTest -Name 'Gemeten gebeurtenissen van de runner: bestand van het platform, ondertekenaar van een derde, zelf ondertekend en ongetekend' -Action {
+        $text = Invoke-Tool -Path $fixtureRoot
+        Assert-True ($text -cmatch '^[\x00-\x7F]*$') 'de uitvoer is zuiver ASCII, ook met tekens als het registered-teken in de productnaam'
+        $result = $text | ConvertFrom-Json
+        Assert-Number 8 $result.events.read 'acht gebeurtenissen gelezen'
+        Assert-Number 4 $result.events.audit3076 'vier gebeurtenissen 3076'
+        Assert-Number 4 $result.events.signature3089 'vier gebeurtenissen 3089'
         Assert-Number 0 $result.events.unlinked3089 'elke 3089 hoort bij een 3076 (zelfde ActivityID)'
         Assert-Equal '5' (@($result.events.versions.'3076') -join ',') 'versie van 3076'
         Assert-Equal '3' (@($result.events.versions.'3089') -join ',') 'versie van 3089'
         Assert-Equal 'RISE-AppControl-Allow-Audit' ($result.policies -join ',') 'het auditbeleid'
 
-        Assert-Equal 1 @($result.candidates).Count 'een kandidaat-ondertekenaar: alleen het bestand van de derde partij'
-        $candidate = $result.candidates[0]
+        Assert-Equal 2 @($result.candidates).Count 'twee kandidaat-ondertekenaars: het platformbestand en het bestand van de derde partij'
+        $platform = $result.candidates[0]
+        Assert-Equal 'platform' $platform.classification 'een bestand onder WindowsAzure\GuestAgent_ is platform'
+        Assert-Equal 'azure-guest-agent' $platform.component 'component'
+        Assert-Equal 'Microsoft Corporation' $platform.signer.publisher 'uitgever'
+        Assert-Equal 'Microsoft Code Signing PCA 2024' $platform.signer.name 'de CA onder het bladcertificaat'
+        Assert-Equal 96 $platform.signer.certRoot.value.Length 'een TBS-hash van 48 bytes (SHA-384)'
+        Assert-Equal '1.3.6.1.5.5.7.3.3,1.3.6.1.4.1.311.76.8.1' (@($platform.signer.ekus | ForEach-Object { $_.oid }) -join ',') 'twee EKU''s uit een blob met twee waarden'
+        Assert-Equal 'apisetstub' $platform.signer.files[0].fileName 'de originele bestandsnaam heeft geen extensie'
+        Assert-Equal '10.0.18362.1' $platform.signer.files[0].minimumFileVersion 'versie'
+        $registered = [string] [char] 0xAE
+        Assert-Equal ('Microsoft' + $registered + ' Windows' + $registered + ' Operating System') $platform.signer.files[0].productName 'de productnaam met niet-ASCII-tekens komt ongeschonden terug'
+        Assert-Equal 'C:\WindowsAzure\GuestAgent_2.7.41491.1243_2026-12-13_210341\api-ms-win-core-file-l2-1-0.dll' $platform.observed.files[0].path 'het pad met C:'
+        Assert-Equal '7' (@($platform.observed.knownRoot) -join ',') 'KnownRoot 7'
+
+        $candidate = $result.candidates[1]
         Assert-Equal 'OpenJS Foundation' $candidate.signer.publisher 'uitgever'
         Assert-Equal 'Microsoft ID Verified CS EOC CA 03' $candidate.signer.name 'de CA onder het bladcertificaat'
         Assert-Equal 'TBS' $candidate.signer.certRoot.type 'type'

@@ -1,0 +1,102 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-CodeIntegrity" Guid="{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}" />
+    <EventID>3076</EventID>
+    <Version>5</Version>
+    <Level>4</Level>
+    <Task>18</Task>
+    <Opcode>118</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-01-01T00:00:07.0000000Z" />
+    <EventRecordID>1007</EventRecordID>
+    <Correlation ActivityID="{00000000-0000-0000-0000-000000000004}" />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>Microsoft-Windows-CodeIntegrity/Operational</Channel>
+    <Computer>vm-test</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="FileNameLength">112</Data>
+    <Data Name="File Name">\Device\HarddiskVolume3\WindowsAzure\GuestAgent_2.7.41491.1243_2026-12-13_210341\api-ms-win-core-file-l2-1-0.dll</Data>
+    <Data Name="ProcessNameLength">59</Data>
+    <Data Name="Process Name">\Device\HarddiskVolume3\Program Files\PowerShell\7\pwsh.exe</Data>
+    <Data Name="Requested Signing Level">2</Data>
+    <Data Name="Validated Signing Level">8</Data>
+    <Data Name="Status">0xc0e90002</Data>
+    <Data Name="SHA1 Hash Size">20</Data>
+    <Data Name="SHA1 Hash">A9E7762A55BC352C2D24E48A23F80CB074CDBE89</Data>
+    <Data Name="SHA256 Hash Size">32</Data>
+    <Data Name="SHA256 Hash">AB873F6351C364FD25F6AEBF138AD233C664C1854F8167A8B06E7DDB1B69CA48</Data>
+    <Data Name="SHA1 Flat Hash Size">20</Data>
+    <Data Name="SHA1 Flat Hash">E56BBCB304FE3F32830263ABF683889BE0598227</Data>
+    <Data Name="SHA256 Flat Hash Size">32</Data>
+    <Data Name="SHA256 Flat Hash">215BCB0BA15426C1EC7B7DA3FEF615AF5DDC8EF8C39BB5D0CAB66CA94307A1CA</Data>
+    <Data Name="USN">0</Data>
+    <Data Name="SI Signing Scenario">1</Data>
+    <Data Name="PolicyNameLength">27</Data>
+    <Data Name="PolicyName">RISE-AppControl-Allow-Audit</Data>
+    <Data Name="PolicyIDLength">12</Data>
+    <Data Name="PolicyID">RISE-1.0.0.0</Data>
+    <Data Name="PolicyHashSize">32</Data>
+    <Data Name="PolicyHash">63BEFA0F85D4633CCF400E6791DD065020FC93144AC0F9D70257344AE5ABA26D</Data>
+    <Data Name="OriginalFileNameLength">10</Data>
+    <Data Name="OriginalFileName">apisetstub</Data>
+    <Data Name="InternalNameLength">10</Data>
+    <Data Name="InternalName">apisetstub</Data>
+    <Data Name="FileDescriptionLength">15</Data>
+    <Data Name="FileDescription">ApiSet Stub DLL</Data>
+    <Data Name="ProductNameLength">36</Data>
+    <Data Name="ProductName">Microsoft® Windows® Operating System</Data>
+    <Data Name="FileVersion">10.0.18362.1</Data>
+    <Data Name="PolicyGUID">{00000000-0000-0000-0000-000000000901}</Data>
+    <Data Name="UserWriteable">false</Data>
+    <Data Name="PackageFamilyNameLength">0</Data>
+    <Data Name="PackageFamilyName"></Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-CodeIntegrity" Guid="{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}" />
+    <EventID>3089</EventID>
+    <Version>3</Version>
+    <Level>4</Level>
+    <Task>1</Task>
+    <Opcode>130</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-01-01T00:00:08.0000000Z" />
+    <EventRecordID>1008</EventRecordID>
+    <Correlation ActivityID="{00000000-0000-0000-0000-000000000004}" />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>Microsoft-Windows-CodeIntegrity/Operational</Channel>
+    <Computer>vm-test</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="TotalSignatureCount">1</Data>
+    <Data Name="Signature">0</Data>
+    <Data Name="CacheState">3</Data>
+    <Data Name="Hash Size">32</Data>
+    <Data Name="Hash">AB873F6351C364FD25F6AEBF138AD233C664C1854F8167A8B06E7DDB1B69CA48</Data>
+    <Data Name="PageHash">false</Data>
+    <Data Name="SignatureType">1</Data>
+    <Data Name="ValidatedSigningLevel">8</Data>
+    <Data Name="VerificationError">21</Data>
+    <Data Name="Flags">4</Data>
+    <Data Name="PolicyBits">128</Data>
+    <Data Name="NotValidBefore">2026-04-16T18:59:43.0000000Z</Data>
+    <Data Name="NotValidAfter">2027-04-15T18:59:43.0000000Z</Data>
+    <Data Name="PublisherNameLength">21</Data>
+    <Data Name="PublisherName">Microsoft Corporation</Data>
+    <Data Name="IssuerNameLength">31</Data>
+    <Data Name="IssuerName">Microsoft Code Signing PCA 2024</Data>
+    <Data Name="PublisherTBSHashSize">32</Data>
+    <Data Name="PublisherTBSHash">0EB1986829A492F40F9A0422EEDE73D5850705638165FE3C8AAE1D130B356F7A</Data>
+    <Data Name="IssuerTBSHashSize">48</Data>
+    <Data Name="IssuerTBSHash">B52C1E712CF71D080614DDF95F8258BE0738C0722BD8A55F0AF4361BACEE35B6D73DCACB1B9DE10B5FD28508A3A50EAE</Data>
+    <Data Name="OPUSInfoLength">9</Data>
+    <Data Name="OPUSInfo">Microsoft</Data>
+    <Data Name="EKUsSize">21</Data>
+    <Data Name="EKUs">020A2B0601040182374C0801082B06010505070303</Data>
+    <Data Name="KnownRoot">7</Data>
+  </EventData>
+</Event>

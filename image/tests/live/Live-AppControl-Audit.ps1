@@ -177,6 +177,12 @@ $cert.Thumbprint
         if ($null -ne $thirdParty) {
             Copy-Item -LiteralPath $thirdParty.Path -Destination (Join-Path $programs 'thirdparty.exe')
             "Programma van een derde: ondertekenaar $($thirdParty.Subject), status $($thirdParty.Status)" | Out-Host
+            # De keten van het bladcertificaat, om KnownRoot en IssuerTBSHash in de gebeurtenis te begrijpen.
+            $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+            $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+            $null = $chain.Build((Get-AuthenticodeSignature -LiteralPath $thirdParty.Path).SignerCertificate)
+            $chainNames = @($chain.ChainElements | ForEach-Object { $_.Certificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) })
+            "Keten van het programma van een derde (blad eerst): $($chainNames -join ' > ')" | Out-Host
         }
         else {
             'Programma van een derde: geen gevonden op de runner' | Out-Host
@@ -340,8 +346,10 @@ $cert.Thumbprint
         # Meting: is de TBS-hash van de tool gelijk aan het CertRoot dat ConfigCI voor hetzelfde bestand schrijft?
         # Alleen de uitgever en de eerste 16 tekens van de hashes gaan naar het logboek.
         $compared = 0
-        foreach ($candidate in @($result.candidates)) {
-            if ($compared -ge 4) { break }
+        $thirdPartyFirst = @($result.candidates | Where-Object { $thirdPartyPublisher -ne '' -and $_.signer.publisher -eq $thirdPartyPublisher }) +
+            @($result.candidates | Where-Object { $thirdPartyPublisher -eq '' -or $_.signer.publisher -ne $thirdPartyPublisher })
+        foreach ($candidate in $thirdPartyFirst) {
+            if ($compared -ge 5) { break }
             $existing = @($candidate.observed.files | Where-Object { Test-Path -LiteralPath $_.path -PathType Leaf } | Select-Object -First 1)
             if ($existing.Count -eq 0) { continue }
             $compared++
@@ -466,6 +474,39 @@ Invoke-ImageTest -Name 'Live: basisbeleiden en aanvulling in auditmodus compiler
     $remaining = @(Get-RiseAppControlState -PackNames @('rise-live') | Where-Object { $_.Role -in 'AllowBase', 'DenyBase', 'PackSupplemental' -and $_.IsActive -eq $true })
     $remaining | Select-Object Role, IsActive, Status | Format-Table -AutoSize | Out-String | Out-Host
     Assert-Equal 0 $remaining.Count 'na het verwijderen is er geen beleid van RISE meer actief'
+}
+
+Invoke-ImageTest -Name 'Live: de ondertekenaars van de programma''s van de Azure Guest Agent op de runner, zonder gebeurtenissen' -Action {
+    # Een meting voor proef 2, geen controle: de handtekening van de bestanden zelf en het CertRoot dat ConfigCI ervoor
+    # maakt. platform-signers.json blijft ongewijzigd; een mens zet de status.
+    Assert-True (Test-RiseConfigCiAvailable) 'ConfigCI hoort op de runner te staan'
+    $agentDirectory = @(Get-ChildItem -Path 'C:\WindowsAzure\GuestAgent_*' -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1)
+    if ($agentDirectory.Count -eq 0) {
+        'Statische meting: geen map C:\WindowsAzure\GuestAgent_* op de runner' | Out-Host
+        return
+    }
+    $files = @(Get-ChildItem -LiteralPath $agentDirectory[0].FullName -File -Filter '*.exe' -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 6)
+    "Statische meting: $($agentDirectory[0].Name), $($files.Count) programma's" | Out-Host
+    $nameType = [System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName
+    foreach ($file in $files) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+        $leaf = ''
+        $issuer = ''
+        if ($null -ne $signature.SignerCertificate) {
+            $leaf = $signature.SignerCertificate.GetNameInfo($nameType, $false)
+            $issuer = $signature.SignerCertificate.GetNameInfo($nameType, $true)
+        }
+        $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($file.FullName)
+        $roots = @()
+        try {
+            $inventory = Get-RiseCiFileInventory -Files @($file.FullName) -Level FilePublisher -NoProductName
+            $roots = @($inventory.Signers | ForEach-Object { [string] $_.RootValue } | Where-Object { $_ } | Select-Object -Unique)
+        }
+        catch {
+            "  ConfigCI-scan niet gelukt voor $($file.Name): $($_.Exception.Message)" | Out-Host
+        }
+        "  $($file.Name) | versie $($info.FileVersion) | origineel $($info.OriginalFilename) | status $($signature.Status) | uitgever $leaf | CA $issuer | CertRoot (ConfigCI) $($roots -join ',')" | Out-Host
+    }
 }
 
 Write-TestSummary

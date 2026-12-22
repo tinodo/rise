@@ -1,3 +1,4 @@
+#Requires -Version 7.1
 [CmdletBinding()]
 param(
     # Een XML-bestand met gebeurtenissen, of een map met zulke bestanden (ook in submappen).
@@ -706,6 +707,8 @@ $result = [ordered]@{
     notes = @($notes)
 }
 
-if ($Compress) { $json = ConvertTo-Json -InputObject $result -Depth 10 -Compress }
-else { $json = ConvertTo-Json -InputObject $result -Depth 10 }
+if ($Compress) { $json = ConvertTo-Json -InputObject $result -Depth 10 -Compress -EscapeHandling EscapeNonAscii }
+else { $json = ConvertTo-Json -InputObject $result -Depth 10 -EscapeHandling EscapeNonAscii }
+# De uitvoer is zuiver ASCII (tekens als het registered-teken worden \uXXXX): een omleiding met > verandert dan niets,
+# wat de codepagina van de console ook is. ConvertFrom-Json en JSON-bestanden lezen \uXXXX weer als het teken.
 Write-Output ($json -replace "`r`n", "`n")
