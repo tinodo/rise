@@ -6,7 +6,7 @@ De lockdown haalt ingebouwde apps weg, deinstalleert OneDrive, zet WebClient en 
 
 ## Hoe het draait
 
-Image Builder start de stap **zonder parameters** (`post-pack-steps.json` kent alleen `name` en `path`). Een script dat standaard alleen plant, zou in de build niets doen. Daarom kiest het script zelf de modus.
+Image Builder start de stap **zonder parameters** (`post-pack-steps.json` kent alleen `name` en `path`; zie ook *Let op: Image Builder roept de stappen zonder -Apply aan* in `image/build/vm/README.md`). Een script dat standaard alleen plant, zou in de build niets doen. Daarom kiest het script zelf de modus. Gaat het sjabloon de stappen later met `-Apply` aanroepen (het voorstel in dat bestand), dan werkt het script ook zo.
 
 | Aanroep | Modus |
 |---|---|
@@ -36,8 +36,8 @@ Elke fout laat het script falen, maar eerst draaien de andere punten door, zodat
 | 4 | `features` | optionele onderdelen uitzetten (`Disable-WindowsOptionalFeature -NoRestart`) |
 | 5 | `capabilities` | Features on Demand verwijderen (`Remove-WindowsCapability`) |
 | 6 | `audit` | alleen lezen: de opdrachtregel van procescreatie mag niet aan staan |
-| 7 | `temp-files` | alleen `rise-*` en `*.rise-tmp` in de mappen voor tijdelijke bestanden, en `*.rise-tmp` onder `C:\RISE` |
-| 8 | `logs` | `C:\RISE\logs` leegmaken |
+| 7 | `temp-files` | alleen `rise-*` en `*.rise-tmp` in de mappen voor tijdelijke bestanden (ook `rise-step-<naam>.ps1`, als het sjabloon de stappen zo neerzet), en `*.rise-tmp` onder `C:\RISE` |
+| 8 | `logs` | `C:\RISE\logs` leegmaken, aanmaken als hij ontbreekt en de rechten zetten: alleen SYSTEM en beheerders, geen erfelijkheid. De build hoort dat te doen (`image/payload/README.md`); anders maakt de eerste start de map aan met de rechten van `C:\RISE` en kan een student de logs lezen. Het script leest de rechten terug en faalt als er iemand anders bij kan |
 | 9 | `state-empty` | controleren dat `C:\RISE\state` niets van een eerdere VM bevat |
 | 10 | `event-logs` | de logboeken van de build leegmaken |
 | 11 | `remove-staging` | `C:\RISE-build` verwijderen (drie pogingen) |
@@ -106,32 +106,47 @@ De lockdown zet **de opdrachtregel in procescreatie (gebeurtenis 4688) niet aan*
 
 | Bestand | Host | Wat |
 |---|---|---|
-| `image/tests/Test-Lockdown.vm.ps1` | Windows PowerShell 5.1 | het script met nepproviders in een tijdelijke map: plan verandert niets (schrijffuncties geven een fout), modi en weigeringen, apps, OneDrive, diensten, onderdelen, mogelijkheden, audit, opruimen, `state`, logboeken, volgorde en staat, ongeldige gegevens, en de controle op ASCII, syntaxis en verboden opdrachten |
+| `image/tests/Test-Lockdown.vm.ps1` | Windows PowerShell 5.1 | het script met nepproviders in een tijdelijke map: plan verandert niets (schrijffuncties geven een fout), modi en weigeringen, apps, OneDrive, diensten, onderdelen, mogelijkheden, audit, opruimen, `state`, `logs` (ook de echte functies voor de rechten, op een tijdelijke map), logboeken, volgorde en staat, ongeldige gegevens, dat de nepproviders alle providers van het script dekken, en de controle op ASCII, syntaxis en verboden opdrachten |
 | `image/tests/Test-LockdownData.ps1` | PowerShell 7 | het schema, de lijsten 'niet aanraken', de koppeling met de firewall en `windows.json`, het schema van de staat, `Read-PostPackStep` en het manifest, en het script in PowerShell 7 |
-| `image/tests/live/Live-Lockdown-Inventory.vm.ps1` | Windows PowerShell 5.1, alleen op de runner | het plan met de echte leesfuncties; meldt wat van de lijst bestaat; een momentopname voor en na bewijst dat er niets veranderde |
+| `image/tests/live/Live-Lockdown-Inventory.vm.ps1` | Windows PowerShell 5.1, alleen op de runner | het plan met de echte leesfuncties en schrijffuncties die een fout geven; meldt wat van de lijst bestaat; een momentopname voor en na (apps, opstarttypes van diensten, onderdelen, aantal gebeurtenissen per logboek) bewijst dat er niets veranderde. De toets verwijdert of zet niets uit |
 
 Elke test van het script draait in een tijdelijke map en raakt deze machine niet aan.
 
 ## Gemeten op de runner
 
-(Wordt ingevuld na de eerste run van `image-live-tests.yml`.)
+De live toets draaide op de runner van GitHub: Windows Server 2025 Datacenter, build 26100, Windows PowerShell 5.1 (geen Windows 11). Het plan met de echte leesfuncties slaagde zonder fout en zonder 'niet gelezen': het lezen van apps, diensten, onderdelen, mogelijkheden, register en logboeken werkt.
+
+| Wat | Gemeten |
+|---|---|
+| Apps | 6 pakketten in de provisioning en 50 voor alle gebruikers. Van de 25 namen uit de lijst bestaat er een: `Microsoft.WindowsFeedbackHub` (provisioning en alle gebruikers). Een Windows 11-image is niet gemeten |
+| OneDrive | `OneDriveSetup.exe` ontbreekt in `SysWOW64` en `System32` |
+| WebClient | bestaat niet als dienst |
+| Onderdelen die bestaan | `SMB1Protocol` (DisabledWithPayloadRemoved), `TelnetClient` (Disabled), `TFTP` (Disabled), `Microsoft-Windows-Subsystem-Linux` (Enabled), `Printing-PrintToPDFServices-Features` (Enabled) en `Printing-XPSServices-Features` (Disabled) |
+| Onderdelen die niet bestaan | `MicrosoftWindowsPowerShellV2`, `MicrosoftWindowsPowerShellV2Root` (past bij KB5065506) en `Containers-DisposableClientVM` |
+| Mogelijkheden | `App.StepsRecorder` bestaat en is geïnstalleerd; `App.Support.QuickAssist` bestaat niet |
+| Audit | `ProcessCreationIncludeCmdLine_Enabled` is niet gezet |
+| Logboeken | alle 7 logboeken uit de lijst bestaan |
+| Wat vanzelf verandert | de status (Running of Stopped) van diensten op aanvraag, zoals `WaaSMedicSvc` en `TrustedInstaller`, veranderde tijdens de eerste run van de toets. De toets vergelijkt daarom het opstarttype. Het aantal gebeurtenissen per logboek loopt vanzelf op; de toets eist dat het niet daalt |
+
+De namen van de onderdelen bestaan dus op Windows Server 2025. Dat bevestigt de namen, niet dat ze op een Windows 11-client bestaan of aan staan.
 
 ## Open punten
 
-Wat alleen een build-VM kan bevestigen. De schrijffuncties van het script (alles wat iets verwijdert of uitzet) zijn nergens echt uitgeprobeerd: de tests gebruiken nepproviders en de live test leest alleen.
+Wat alleen een build-VM kan bevestigen. De schrijffuncties van het script (alles wat iets verwijdert of uitzet) zijn nergens echt uitgeprobeerd: de tests gebruiken nepproviders en de live test leest alleen. Alleen de functies voor de rechten van `logs` zijn echt uitgeprobeerd, op een tijdelijke map.
 
 1. **Apps verwijderen op een echte image.** Of `Remove-AppxProvisionedPackage` en `Remove-AppxPackage -AllUsers` alle 25 namen aankunnen, en of sysprep daarna slaagt. Vooral `MicrosoftWindows.CrossDevice`, `MicrosoftWindows.Client.WebExperience` en `Microsoft.YourPhone` zijn niet beschreven. Of Start en zoeken blijven werken zonder `WebExperience` ook.
-2. **OneDrive.** Geen Microsoft-procedure gevonden (notitie i3 [OPEN]). `OneDriveSetup.exe /uninstall` is een aanname, de betekenis van een exitcode is niet gemeten, en de naam van de Run-waarde `OneDriveSetup` staat niet in Learn. Of de Marketplace-image `OneDriveSetup.exe` in `SysWOW64` of `System32` heeft, is niet gemeten. De test van het ontwerp (een nieuw profiel toont geen OneDrive) beslist.
-3. **Namen van onderdelen.** De namen van PowerShell 2.0 en van de printeronderdelen komen van een derde. Een naam die niet bestaat, is geen fout, maar dan blijft het onderdeel aan. De namen die de build-VM meldt (`Get-WindowsOptionalFeature -Online`), beslissen.
+2. **OneDrive.** Geen Microsoft-procedure gevonden (notitie i3 [OPEN]). `OneDriveSetup.exe /uninstall` is een aanname, de betekenis van een exitcode is niet gemeten, en de naam van de Run-waarde `OneDriveSetup` staat niet in Learn. Of de Marketplace-image `OneDriveSetup.exe` in `SysWOW64` of `System32` heeft, is niet gemeten (op de runner ontbreekt het). De test van het ontwerp (een nieuw profiel toont geen OneDrive) beslist.
+3. **Namen van onderdelen op Windows 11.** De namen bestaan op de runner (Windows Server 2025). Of ze op Windows 11 25H2 bestaan en aan staan, meldt `Get-WindowsOptionalFeature -Online` op de build-VM. Een naam die niet bestaat, is geen fout, maar dan blijft het onderdeel aan.
 4. **Herstart bij onderdelen.** Een onderdeel dat een herstart vraagt, blijft `DisablePending`. Of dat sysprep stoort, en of het na de eerste start klaar is, is niet gemeten.
-5. **Steps Recorder.** Of Windows 11 25H2 het onderdeel nog heeft, is niet geverifieerd.
-6. **Logboeken leegmaken.** Learn zegt dat `Sysprep /generalize` de logboeken ook wist. Deze stap is dus een extra veiligheid. Niet gemeten of de logboeken bij de eerste start inderdaad leeg zijn. De naam van het klassieke logboek `Windows PowerShell` komt uit de opdracht en is niet in Learn gelezen.
+5. **Steps Recorder.** Het onderdeel bestaat op Windows Server 2025 (build 26100). Op Windows 11 25H2 is het niet gemeten.
+6. **Logboeken leegmaken.** Learn zegt dat `Sysprep /generalize` de logboeken ook wist. Deze stap is dus een extra veiligheid. Niet gemeten of de logboeken bij de eerste start inderdaad leeg zijn. De naam van het klassieke logboek `Windows PowerShell` komt uit de opdracht; op de runner bestaat het.
 7. **Trusted Launch, VBS en HVCI.** Dat de lockdown ze niet raakt, volgt uit wat de lijsten laten staan (Hyper-V en platformonderdelen). Niet gemeten.
 8. **Image Builder start het script zonder parameters.** Dat de automodus daardoor uitvoert, volgt uit `image/build/README.md` en de bicep-sjabloon. Niet in Azure gemeten.
 9. **Andere diensten.** De notities (i3 par. 3.3) noemen `RemoteRegistry`, SSDP en UPnP, `WinHttpAutoProxySvc` en de NetBT-dienst als [OPEN]. De Xbox-diensten (`XblAuthManager`, `XblGameSave`, `XboxGipSvc`, `XboxNetApiSvc`) staan niet in de notities. De lockdown raakt geen van allen aan.
 10. **Het recht om af te sluiten.** Ontwerp besluit 2 zegt dat studenten het recht om de computer af te sluiten missen. Nergens in de repository staat een instelling die dat doet (`NoClose` in `shell.json` verbergt alleen de knop). Dat valt buiten deze stap; het vraagt een besluit wie het zet en wanneer (build of eerste start).
+11. **Rechten van `logs`.** De functies zijn op een tijdelijke map geprobeerd (erfelijkheid uit, alleen SYSTEM en Administrators, volledige controle). Op de build-VM en na sysprep is niet gemeten dat de rechten blijven en dat de eerste start (SYSTEM) erin kan schrijven. Dat laatste volgt uit de rechten van SYSTEM.
 
 ## Verzoeken aan andere eigenaars
 
-- **Bouwketen** (`image/build/post-pack-steps.json`): de lockdown moet de **laatste** stap zijn: `{ "name": "lockdown", "path": "image/build/vm/Lockdown.ps1" }`. De stap werkt zonder parameters, zolang `C:\RISE-build\policy\lockdown.json` er staat (dat levert het manifest) en `C:\RISE\build-info.json` bestaat. Wil de bouwketen liever expliciet `-Apply` meegeven, dan kan dat; het script kent beide.
+- **Bouwketen** (`image/build/post-pack-steps.json`): de lockdown moet de **laatste** stap zijn (dat is hij al: `shell`, `policy`, `firstboot`, `lockdown`). De stap werkt zonder parameters, zolang `C:\RISE-build\policy\lockdown.json` er staat (dat levert het manifest) en `C:\RISE\build-info.json` bestaat. Het voorstel van `image/build/vm/README.md` (de stappen met `-Apply` aanroepen) werkt ook: het script kent beide.
 - **Runtime en probe**: een controle dat `ProcessCreationIncludeCmdLine_Enabled` niet op 1 staat, omdat een ander beleid de waarde later kan aanzetten. Optioneel: `state\lockdown.json` als bewijs dat de lockdown slaagde.

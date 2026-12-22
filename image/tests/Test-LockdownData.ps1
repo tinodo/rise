@@ -259,6 +259,8 @@ Invoke-ImageTest -Name 'Script: de staat die het script in PowerShell 7 schrijft
             RunProgram = { param($Path, $Arguments) 0 }
             TestDefaultUserValue = { param($Hive, $Key, $Name) $false }
             RemoveDefaultUserValue = { param($Hive, $Key, $Name) }
+            ProtectDirectory = { param($Path) }
+            GetDirectoryAccess = { param($Path) [pscustomobject]@{ Protected = $true; Sids = @('S-1-5-18', 'S-1-5-32-544') } }
             GetService = { param($Name) $null }
             DisableService = { param($Name) $true }
             GetFeatures = { @() }

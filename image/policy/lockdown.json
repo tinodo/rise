@@ -471,55 +471,55 @@
       {
         "name": "SMB1Protocol",
         "reason": "SMBv1 is verouderd. Windows 11 installeert het niet; dit vangt een image waar het wel aan staat.",
-        "source": "notitie i3 par. 3.3 (S47); Learn windows-server/storage/file-server/troubleshoot/detect-enable-and-disable-smbv1-v2-v3",
+        "source": "notitie i3 par. 3.3 (S47); Learn windows-server/storage/file-server/troubleshoot/detect-enable-and-disable-smbv1-v2-v3. Gemeten op de runner (Windows Server 2025, build 26100): het onderdeel bestaat, DisabledWithPayloadRemoved.",
         "evidence": "BRON"
       },
       {
         "name": "MicrosoftWindowsPowerShellV2",
         "reason": "Windows PowerShell 2.0 is verouderd. Microsoft haalt het uit Windows 11 vanaf 24H2 (augustus 2025). Dit vangt een build waar het nog aan staat.",
-        "source": "Microsoft Support KB5065506 (PowerShell 2.0 removal from Windows). De naam komt uit een discussie op GitHub (PowerShell/PowerShell #25413).",
+        "source": "Microsoft Support KB5065506 (PowerShell 2.0 removal from Windows). De naam komt uit een discussie op GitHub (PowerShell/PowerShell #25413). Gemeten op de runner (Windows Server 2025, build 26100): het onderdeel bestaat niet.",
         "evidence": "ANECDOTE"
       },
       {
         "name": "MicrosoftWindowsPowerShellV2Root",
         "reason": "Hoofdonderdeel van Windows PowerShell 2.0; zie MicrosoftWindowsPowerShellV2.",
-        "source": "Microsoft Support KB5065506. De naam komt uit een discussie op GitHub (PowerShell/PowerShell #25413); notitie i3 par. 1.5 noemt hem [OPEN].",
+        "source": "Microsoft Support KB5065506. De naam komt uit een discussie op GitHub (PowerShell/PowerShell #25413); notitie i3 par. 1.5 noemt hem [OPEN]. Gemeten op de runner (Windows Server 2025, build 26100): het onderdeel bestaat niet.",
         "evidence": "ANECDOTE"
       },
       {
         "name": "TelnetClient",
         "reason": "Telnet-client: onversleuteld protocol dat in een examen-image niets te zoeken heeft.",
-        "source": "Learn powershell/dsc/reference/resources/microsoft/windows/optionalfeaturelist/examples/get-optional-feature (naam); opdracht A2",
+        "source": "Learn powershell/dsc/reference/resources/microsoft/windows/optionalfeaturelist/examples/get-optional-feature (naam); opdracht A2. Gemeten op de runner (Windows Server 2025, build 26100): de naam bestaat, Disabled.",
         "evidence": "AFGELEID"
       },
       {
         "name": "TFTP",
         "reason": "TFTP-client: onversleuteld protocol dat in een examen-image niets te zoeken heeft.",
-        "source": "Learn windows-hardware/manufacture/desktop/enable-or-disable-windows-features-using-dism (naam); opdracht A2",
+        "source": "Learn windows-hardware/manufacture/desktop/enable-or-disable-windows-features-using-dism (naam); opdracht A2. Gemeten op de runner (Windows Server 2025, build 26100): de naam bestaat, Disabled.",
         "evidence": "AFGELEID"
       },
       {
         "name": "Containers-DisposableClientVM",
         "reason": "Windows Sandbox start een tweede, niet gecontroleerde omgeving.",
-        "source": "Learn windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-install (naam); opdracht A2",
+        "source": "Learn windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-install (naam); opdracht A2. Gemeten op de runner (Windows Server 2025, build 26100): het onderdeel bestaat niet; op Windows 11 niet gemeten.",
         "evidence": "AFGELEID"
       },
       {
         "name": "Microsoft-Windows-Subsystem-Linux",
         "reason": "WSL start Linux-programma's buiten de applicatiecontrole om; de aanvalstest probeert bash en wsl.",
-        "source": "Learn windows/wsl/install-manual (naam); ontwerp bijlage (aanvallen als student); opdracht A2",
+        "source": "Learn windows/wsl/install-manual (naam); ontwerp bijlage (aanvallen als student); opdracht A2. Gemeten op de runner (Windows Server 2025, build 26100): de naam bestaat, Enabled.",
         "evidence": "AFGELEID"
       },
       {
         "name": "Printing-PrintToPDFServices-Features",
         "reason": "Microsoft Print to PDF. Besluit 11: het Windows-onderdeel is verwijderd.",
-        "source": "ontwerp besluit 11. De naam komt uit een antwoord op Microsoft Q&A; notitie i3 par. 1.5 noemt hem [OPEN].",
+        "source": "ontwerp besluit 11. De naam komt uit een antwoord op Microsoft Q&A; notitie i3 par. 1.5 noemt hem [OPEN]. Gemeten op de runner (Windows Server 2025, build 26100): de naam bestaat, Enabled.",
         "evidence": "ANECDOTE"
       },
       {
         "name": "Printing-XPSServices-Features",
         "reason": "Microsoft XPS Document Writer. Besluit 11: het Windows-onderdeel is verwijderd.",
-        "source": "ontwerp besluit 11. De naam komt uit een lijst van Get-WindowsOptionalFeature van een derde; notitie i3 par. 1.5 noemt hem [OPEN].",
+        "source": "ontwerp besluit 11. De naam komt uit een lijst van Get-WindowsOptionalFeature van een derde; notitie i3 par. 1.5 noemt hem [OPEN]. Gemeten op de runner (Windows Server 2025, build 26100): de naam bestaat, Disabled.",
         "evidence": "ANECDOTE"
       }
     ],
@@ -561,13 +561,13 @@
       {
         "name": "App.Support.QuickAssist",
         "reason": "Quick Assist als Feature on Demand. Besluit 2: Quick Assist is uit het image. Op nieuwere builds is het een app (zie appx).",
-        "source": "ontwerp besluit 2; notitie i3 par. 1.4 en 1.5 (S23: App.Support.QuickAssist~~~~0.0.1.0)",
+        "source": "ontwerp besluit 2; notitie i3 par. 1.4 en 1.5 (S23: App.Support.QuickAssist~~~~0.0.1.0). Gemeten op de runner (Windows Server 2025, build 26100): de mogelijkheid bestaat niet.",
         "evidence": "BRON"
       },
       {
         "name": "App.StepsRecorder",
-        "reason": "Steps Recorder legt schermafbeeldingen van een sessie vast. Of 25H2 het onderdeel nog heeft, is niet geverifieerd.",
-        "source": "notitie i3 par. 1.4 en 1.5 (S23: App.StepsRecorder~~~~0.0.1.0; verwijderstatus [OPEN])",
+        "reason": "Steps Recorder legt schermafbeeldingen van een sessie vast. Op de runner (Windows Server 2025, build 26100) bestaat het onderdeel en is het geinstalleerd; op Windows 11 25H2 is het niet gemeten.",
+        "source": "notitie i3 par. 1.4 en 1.5 (S23: App.StepsRecorder~~~~0.0.1.0; verwijderstatus [OPEN]); gemeten op de runner.",
         "evidence": "AFGELEID"
       }
     ],

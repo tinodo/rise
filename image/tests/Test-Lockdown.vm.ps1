@@ -16,7 +16,7 @@ $expectedSteps = @(
 )
 $writeProviders = @(
     'RemoveProvisionedApp', 'RemoveInstalledApp', 'RunProgram', 'TestDefaultUserValue', 'RemoveDefaultUserValue',
-    'DisableService', 'DisableFeature', 'RemoveCapability', 'ClearEventLog'
+    'DisableService', 'DisableFeature', 'RemoveCapability', 'ClearEventLog', 'ProtectDirectory'
 )
 
 function Invoke-Script {
@@ -59,6 +59,8 @@ function New-World {
         FeatureRestart = @()
         CapabilityRestart = @()
         ClearFails = @()
+        AccessProtected = $true
+        AccessSids = @('S-1-5-18', 'S-1-5-32-544')
     }
     if (-not $Empty) {
         foreach ($name in 'Microsoft.Copilot', 'Microsoft.Todos', 'Microsoft.WindowsStore', 'Microsoft.WindowsCalculator', 'Microsoft.XboxGamingOverlay') {
@@ -197,6 +199,16 @@ function New-FakeProvider {
     $p.Sleep = {
         param([int] $Seconds)
         [void] $global:LockdownWorld.Calls.Add('Sleep ' + $Seconds)
+    }
+    $p.ProtectDirectory = {
+        param([string] $Path)
+        $w = $global:LockdownWorld
+        [void] $w.Calls.Add('ProtectDirectory ' + $Path + ' staging=' + (Test-Path -LiteralPath $w.Staging))
+    }
+    $p.GetDirectoryAccess = {
+        param([string] $Path)
+        $w = $global:LockdownWorld
+        return [pscustomobject]@{ Protected = [bool] $w.AccessProtected; Sids = [string[]] @($w.AccessSids) }
     }
     return $p
 }
@@ -744,6 +756,90 @@ try {
                 $ErrorActionPreference = $previous
             }
             Assert-Equal 'True' ($answer -join '') 'de staat van Windows PowerShell 5.1 volgt het schema (gecontroleerd door PowerShell 7)'
+        }
+    }
+
+    Invoke-ImageTest -Name 'Logs: de map wordt aangemaakt als hij ontbreekt en krijgt alleen SYSTEM en beheerders; elke andere toegang laat het script falen' -Action {
+        $case = New-Case 'logs-acl'
+        $world = New-World $case
+        Remove-Item -LiteralPath (Join-Path $case.Root 'logs') -Recurse -Force
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-Equal '' $result.Error "uitvoeren slaagt: $($result.Output)"
+        $logsPath = Join-Path $case.Root 'logs'
+        Assert-Equal 1 @(Get-WorldCalls 'ProtectDirectory *').Count 'de rechten zijn een keer gezet'
+        Assert-True (@(Get-WorldCalls 'ProtectDirectory *')[0] -eq ('ProtectDirectory ' + $logsPath + ' staging=True')) 'op C:\RISE\logs, voordat C:\RISE-build weggaat'
+        Assert-True (Test-Path -LiteralPath $logsPath -PathType Container) 'de map logs is aangemaakt'
+        $step = Get-Step (Get-State $case) 'logs'
+        Assert-True (@($step.changed) -contains 'map logs aangemaakt') 'de staat noemt het aanmaken'
+        Assert-True (@($step.changed) -contains 'rechten: alleen SYSTEM en beheerders') 'en de rechten'
+
+        $case = New-Case 'logs-acl-users'
+        $world = New-World $case
+        $world.AccessSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545')
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-True ($result.Output -match 'FOUT: de rechten van logs zetten mislukte: de rechten van logs zijn niet alleen SYSTEM en beheerders .*S-1-5-32-545') 'een gebruiker met toegang is een fout'
+        Assert-True ($result.Error -match 'De lockdown is mislukt na het opruimen') 'het script faalt'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Staging 'shell\Program.cs')) 'C:\RISE-build blijft staan'
+
+        $case = New-Case 'logs-acl-inherited'
+        $world = New-World $case
+        $world.AccessProtected = $false
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-True ($result.Output -match 'FOUT: de rechten van logs zetten mislukte: .*overerving aan') 'erfelijkheid die aan blijft, is een fout'
+
+        $case = New-Case 'logs-acl-plan'
+        $world = New-World $case
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Plan = $true } -ReadOnly)
+        Assert-Equal '' $result.Error 'plan-modus slaagt'
+        Assert-True ($result.Output -match 'PLAN: .*logs aanmaken als hij ontbreekt en de rechten zetten: alleen SYSTEM en beheerders') 'het plan noemt de rechten'
+        Assert-Equal 0 @(Get-WorldCalls 'ProtectDirectory *').Count 'het plan zet niets'
+    }
+
+    Invoke-ImageTest -Name 'Logs: de echte functies voor de rechten werken op een map (alleen SYSTEM en beheerders, geen erfelijkheid)' -Action {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($lockdownScript, [ref] $tokens, [ref] $errors)
+        $names = @('Set-LockdownDirectoryAcl', 'Get-LockdownDirectoryAccess')
+        $definitions = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $names -contains $node.Name }, $true))
+        Assert-Equal 2 $definitions.Count 'beide functies staan in het script'
+        foreach ($definition in $definitions) { . ([scriptblock]::Create($definition.Extent.Text)) }
+
+        $directory = Join-Path $workspace 'acl-echt'
+        New-Item -ItemType Directory -Path $directory | Out-Null
+        try {
+            $before = Get-LockdownDirectoryAccess -Path $directory
+            Assert-True (-not $before.Protected) 'een nieuwe map erft de rechten van zijn bovenliggende map'
+            Set-LockdownDirectoryAcl -Path $directory
+            $after = Get-LockdownDirectoryAccess -Path $directory
+            Assert-True $after.Protected 'de erfelijkheid staat uit'
+            Assert-Equal 'S-1-5-18,S-1-5-32-544' (@($after.Sids) -join ',') 'alleen SYSTEM en Administrators'
+            $rules = @((New-Object System.IO.DirectoryInfo($directory)).GetAccessControl().GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+            Assert-True (@($rules | Where-Object { [string] $_.FileSystemRights -ne 'FullControl' }).Count -eq 0) 'beide met volledige controle'
+        }
+        finally {
+            # De test ruimt de map op: de erfelijkheid gaat terug, zodat de gebruiker hem weer kan wissen.
+            $acl = (New-Object System.IO.DirectoryInfo($directory)).GetAccessControl()
+            $acl.SetAccessRuleProtection($false, $false)
+            (New-Object System.IO.DirectoryInfo($directory)).SetAccessControl($acl)
+        }
+    }
+
+    Invoke-ImageTest -Name 'Providers: de nepproviders van de test dekken precies de providers van het script' -Action {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($lockdownScript, [ref] $tokens, [ref] $errors)
+        $assignments = @($ast.FindAll({
+                    param($node)
+                    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                    $node.Left -is [System.Management.Automation.Language.MemberExpressionAst] -and
+                    $node.Left.Expression.Extent.Text -eq '$provider'
+                }, $true))
+        $scriptNames = @($assignments | ForEach-Object { [string] $_.Left.Member.Value } | Sort-Object)
+        Assert-True ($scriptNames.Count -ge 18) 'de providers van het script zijn gevonden'
+        $fakeNames = @((New-FakeProvider).Keys | Sort-Object)
+        Assert-Equal ($scriptNames -join ',') ($fakeNames -join ',') 'een provider die de test mist, zou op de echte machine draaien'
+        foreach ($name in $writeProviders) {
+            Assert-True ($scriptNames -contains $name) "$name is een provider van het script"
         }
     }
 

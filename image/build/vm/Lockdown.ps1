@@ -107,6 +107,38 @@ function Invoke-LockdownDefaultHive {
     return $present
 }
 
+# Zet de rechten van een map: erfelijkheid uit, alleen SYSTEM en beheerders (volledig). Zoals Set-RiseDirectoryAcl in
+# Install-Payload.ps1. SetAccessControl schrijft alleen de lijst met toegangsregels; Set-Acl vraagt ook het recht voor het
+# auditlogboek.
+function Set-LockdownDirectoryAcl {
+    param([string] $Path)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $propagation = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($text in 'S-1-5-18', 'S-1-5-32-544') {
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($text)
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inherit, $propagation, $allow)))
+    }
+    (New-Object System.IO.DirectoryInfo($Path)).SetAccessControl($acl)
+}
+
+# Leest wie toegang heeft: of de erfelijkheid uit staat en de SID's met een toestemming, op volgorde.
+function Get-LockdownDirectoryAccess {
+    param([string] $Path)
+    $acl = (New-Object System.IO.DirectoryInfo($Path)).GetAccessControl()
+    $sids = New-Object System.Collections.Generic.List[string]
+    foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and -not $sids.Contains([string] $rule.IdentityReference.Value)) {
+            $sids.Add([string] $rule.IdentityReference.Value)
+        }
+    }
+    $sorted = $sids.ToArray()
+    [System.Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    return [pscustomobject]@{ Protected = [bool] $acl.AreAccessRulesProtected; Sids = $sorted }
+}
+
 # Alles wat de machine leest of verandert zit in een provider. De tests vervangen ze allemaal.
 function New-LockdownProvider {
     $provider = @{}
@@ -157,6 +189,14 @@ function New-LockdownProvider {
     $provider.RemoveDefaultUserValue = {
         param([string] $Hive, [string] $Key, [string] $Name)
         $null = Invoke-LockdownDefaultHive -Hive $Hive -Key $Key -Name $Name -Remove $true
+    }
+    $provider.ProtectDirectory = {
+        param([string] $Path)
+        Set-LockdownDirectoryAcl -Path $Path
+    }
+    $provider.GetDirectoryAccess = {
+        param([string] $Path)
+        return (Get-LockdownDirectoryAccess -Path $Path)
     }
 
     $provider.GetService = {
@@ -897,17 +937,14 @@ function Invoke-LockdownTempFiles {
 
 function Invoke-LockdownLogs {
     param([hashtable] $Context)
-    Write-RiseLine 'Stap 8: C:\RISE\logs leegmaken'
+    $p = $Context.P
+    Write-RiseLine 'Stap 8: C:\RISE\logs leegmaken en alleen toegankelijk maken voor SYSTEM en beheerders'
     $step = New-LockdownStep -Name 'logs'
     [void] $Context.Steps.Add($step)
     $logs = Join-Path $Context.Root 'logs'
     $children = @()
     if (Test-Path -LiteralPath $logs -PathType Container) {
         $children = @(Get-ChildItem -LiteralPath $logs -Force)
-    }
-    if ($children.Count -eq 0) {
-        Write-RiseLine 'AFWEZIG: de map logs is leeg of bestaat niet'
-        return
     }
     $removedCount = 0
     foreach ($child in $children) {
@@ -926,6 +963,30 @@ function Invoke-LockdownLogs {
     }
     if ($removedCount -gt 0) {
         [void] $step.changed.Add($removedCount.ToString() + ' item(s) uit logs')
+    }
+
+    # De build zet de rechten van logs (image/payload/README.md): alleen SYSTEM en beheerders. Zonder deze stap maakt de
+    # eerste start de map zelf aan, met de rechten van C:\RISE, en dan kan een student de logs lezen.
+    if (-not $Context.Apply) {
+        Write-RiseLine ('PLAN: ' + $logs + ' aanmaken als hij ontbreekt en de rechten zetten: alleen SYSTEM en beheerders')
+        return
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $logs -PathType Container)) {
+            New-Item -ItemType Directory -Path $logs -Force | Out-Null
+            [void] $step.changed.Add('map logs aangemaakt')
+        }
+        $null = & $p.ProtectDirectory $logs
+        $access = & $p.GetDirectoryAccess $logs
+        $sids = @($access.Sids | ForEach-Object { [string] $_ }) -join ','
+        if (-not [bool] $access.Protected -or $sids -ne 'S-1-5-18,S-1-5-32-544') {
+            throw ('de rechten van logs zijn niet alleen SYSTEM en beheerders (overerving ' + $(if ([bool] $access.Protected) { 'uit' } else { 'aan' }) + ', toegang voor ' + $sids + ')')
+        }
+        [void] $step.changed.Add('rechten: alleen SYSTEM en beheerders')
+        Write-RiseLine ('OK: ' + $logs + ' is alleen toegankelijk voor SYSTEM en beheerders')
+    }
+    catch {
+        Add-LockdownFailure -Context $Context -Message ('de rechten van logs zetten mislukte: ' + (Get-LockdownErrorText $_))
     }
 }
 

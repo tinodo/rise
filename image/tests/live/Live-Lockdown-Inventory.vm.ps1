@@ -78,7 +78,7 @@ Invoke-ImageTest -Name 'Live: Lockdown.ps1 -Plan leest de runner, meldt wat van 
         $provider = @{
             RemoveProvisionedApp = $refuse; RemoveInstalledApp = $refuse; RunProgram = $refuse
             TestDefaultUserValue = $refuse; RemoveDefaultUserValue = $refuse; DisableService = $refuse
-            DisableFeature = $refuse; RemoveCapability = $refuse; ClearEventLog = $refuse
+            DisableFeature = $refuse; RemoveCapability = $refuse; ClearEventLog = $refuse; ProtectDirectory = $refuse
         }
         $lines = @(
             & $lockdownScript -Plan -DataPath $dataFile -Root (Join-Path $workspace 'RISE') `

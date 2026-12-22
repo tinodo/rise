@@ -292,6 +292,6 @@ Niets hiervan is in Azure gemeten.
 ## Verzoeken aan andere eigenaren
 
 - **De eenmalige installatie (`deploy/`):** de ingebouwde rollen en scopes uit "Wat de eenmalige installatie moet leveren" (Contributor voor `id-rise-aib` op beide gallery-groepen, Network Contributor voor `id-rise-aib` op `rg-rise-aibnet`, Contributor voor `id-rise-proof` op het subscription), de zeven resource providers op `Registered`, en de resource groups van de galleries en het netwerk met tags en sloten. Vraag niet om een eigen rol: die kan niet worden gemaakt.
-- **De lockdown-stap (beleid en lockdown):** verwijder `C:\RISE-build` als laatste. De laatste `Install-Payload.ps1` verwijdert daar alleen `vm` en `packs`. `shell` en `policy` blijven staan voor de stappen na de pakketten.
+- **De lockdown-stap (beleid en lockdown):** verwijder `C:\RISE-build` als laatste. De laatste `Install-Payload.ps1` verwijdert daar alleen `vm` en `packs`. `shell` en `policy` blijven staan voor de stappen na de pakketten. Dat doet `image/build/vm/Lockdown.ps1`.
 - **De applicatiecontrole (`image/policy/appcontrol`):** `Test-Pack` leest `block-list.json` zonder vast formaat: elke tekst die op een programmanaam lijkt telt als verboden. Meld het formaat en de lijst met toegestane COM-objecten als de toets die moet gebruiken.
 - **De eerste start en de probe (`image/payload`):** `C:\RISE\build-info.json` bestaat na de build (`imageVersion`, `windowsBuild`, `commit`, `builtUtc`). De probe kan het lezen.
