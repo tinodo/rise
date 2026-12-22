@@ -114,13 +114,18 @@ function New-FirstBootProviders {
             return [int] $LASTEXITCODE
         }.GetNewClosure()
         Listeners          = { , @(135, 445, 3389) }
-        FirewallProfiles   = { , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'Block' },
-                [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultOutboundAction = 'Block' },
-                [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultOutboundAction = 'Block' }) }
+        FirewallProfiles   = { , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
+                [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
+                [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' }) }
         FirewallRules      = {
             if ($seen.Plans.Count -eq 0) { return , @() }
             $plan = $seen.Plans[$seen.Plans.Count - 1]
             return , @($plan | Where-Object { $_.Operation -ceq 'CreateRule' } | ForEach-Object { $_.Name })
+        }.GetNewClosure()
+        FirewallDetails    = {
+            param($Names)
+            if ($seen.Plans.Count -eq 0) { return , @() }
+            return , (ConvertTo-RuntimeActualFirewallDetails -Plan $seen.Plans[$seen.Plans.Count - 1])
         }.GetNewClosure()
         AppLockerHash      = { if ($null -eq $seen.Xml) { return $null }; return (Get-RiseAppLockerSummary -Xml $seen.Xml).Fingerprint }.GetNewClosure()
         AppLockerService   = { $Environment.AppLockerStatus }.GetNewClosure()

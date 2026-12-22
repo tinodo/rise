@@ -238,6 +238,162 @@ Invoke-ImageTest -Name 'Gereed: de controle van de computer vergelijkt de echte 
     Assert-True (Get-RiseReadiness -Providers $p).Ready 'de laag voor niet-beheerders hoeft niet in het register te staan'
 }
 
+Invoke-ImageTest -Name 'Firewall: de probe vergelijkt per regel richting, actie, protocol, poorten, adressen en binding, en de standaardacties van alle profielen' -Action {
+    $inbound = {
+        param([string] $Domain, [string] $Private, [string] $Public)
+        , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultInboundAction = $Domain; DefaultOutboundAction = 'Block' },
+            [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultInboundAction = $Private; DefaultOutboundAction = 'Block' },
+            [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultInboundAction = $Public; DefaultOutboundAction = 'Block' })
+    }
+    foreach ($case in @(@('Allow', 'Block', 'Block'), @('Block', 'NotConfigured', 'Block'), @('Block', 'Block', ''))) {
+        $p = New-GoodProviders
+        $profiles = & $inbound $case[0] $case[1] $case[2]
+        $p.FirewallProfiles = { , $profiles }.GetNewClosure()
+        Assert-OnlyFails $p 'firewallDefaultBlock' 'firewall-not-default-block' ('inkomend verkeer is niet overal Block: ' + ($case -join '/'))
+    }
+    $p = New-GoodProviders
+    $p.FirewallProfiles = { , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'Block' }, [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultOutboundAction = 'Block' }, [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultOutboundAction = 'Block' }) }
+    Assert-OnlyFails $p 'firewallDefaultBlock' 'firewall-not-default-block' 'zonder de standaardactie voor inkomend verkeer is het niet gelukt'
+
+    # Windows geeft de poorten en adressen in een andere volgorde en schrijfwijze: de goede stand blijft gereed.
+    Assert-True (Get-RiseReadiness -Providers (New-GoodProviders)).Ready 'de goede stand, met een masker en een andere volgorde, is gereed'
+
+    $changes = @(
+        @{ Rule = 'rise-testapp-license'; Field = 'Direction'; Value = 'Inbound'; Name = 'een andere richting' },
+        @{ Rule = 'rise-testapp-license'; Field = 'Action'; Value = 'Block'; Name = 'een andere actie' },
+        @{ Rule = 'rise-testapp-license'; Field = 'Protocol'; Value = 'UDP'; Name = 'een ander protocol' },
+        @{ Rule = 'rise-testapp-license'; Field = 'Protocol'; Value = 'Any'; Name = 'elk protocol' },
+        @{ Rule = 'rise-testapp-license'; Field = 'RemotePort'; Value = @('27000', '27001'); Name = 'een extra poort' },
+        @{ Rule = 'rise-testapp-license'; Field = 'RemotePort'; Value = @('Any'); Name = 'elke poort' },
+        @{ Rule = 'rise-testapp-license'; Field = 'RemoteAddress'; Value = @('Any'); Name = 'elk adres' },
+        @{ Rule = 'rise-testapp-license'; Field = 'RemoteAddress'; Value = @('192.0.2.10', '198.51.100.7'); Name = 'een extra adres' },
+        @{ Rule = 'rise-edge-sites-1'; Field = 'RemoteAddress'; Value = @('192.0.2.10', '192.0.2.0/255.255.0.0'); Name = 'een breder blok' },
+        @{ Rule = 'rise-testapp-license'; Field = 'Program'; Value = 'Any'; Name = 'niet meer aan het programma gebonden' },
+        @{ Rule = 'rise-testapp-license'; Field = 'Program'; Value = 'C:\Windows\System32\cmd.exe'; Name = 'een ander programma' },
+        @{ Rule = 'rise-azure-wireserver'; Field = 'Service'; Value = 'Any'; Name = 'niet meer aan de service gebonden' },
+        @{ Rule = 'rise-azure-wireserver'; Field = 'Service'; Value = 'Dnscache'; Name = 'een andere service' },
+        @{ Rule = 'rise-testapp-license'; Field = 'Enabled'; Value = 'False'; Name = 'de regel staat uit' }
+    )
+    foreach ($case in $changes) {
+        $actual = New-RuntimeFirewallActualDetails
+        $rule = @($actual | Where-Object { $_.Name -eq $case.Rule })[0]
+        $rule.($case.Field) = $case.Value
+        $p = New-GoodProviders
+        $p.FirewallDetails = { param($Names) , $actual }.GetNewClosure()
+        Assert-OnlyFails $p 'firewallRulesMatch' 'firewall-rules-differ' $case.Name
+    }
+
+    $all = New-RuntimeFirewallActualDetails
+    $actual = @($all | Where-Object { $_.Name -ne 'rise-edge-sites-1' })
+    $p = New-GoodProviders; $p.FirewallDetails = { param($Names) , $actual }.GetNewClosure()
+    Assert-OnlyFails $p 'firewallRulesMatch' 'firewall-rules-differ' 'de gegevens van een regel ontbreken'
+    $p = New-GoodProviders; $p.FirewallDetails = { param($Names) $null }
+    Assert-OnlyFails $p 'firewallRulesMatch' 'firewall-rules-differ' 'geen gegevens van de regels'
+    $p = New-GoodProviders; $p.FirewallDetails = { param($Names) throw 'netwerkstack onleesbaar' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'firewall-rules-differ,probe-error' ($readiness.Reasons -join ',') 'een fout bij het lezen van de filters geeft ook probe-error'
+    $p = New-GoodProviders
+    $p.FirewallExpected = { [pscustomobject]@{ schemaVersion = 1; time = 'x'; rules = @('rise-testapp-license', 'rise-azure-wireserver', 'rise-edge-sites-1') } }
+    Assert-OnlyFails $p 'firewallRulesMatch' 'firewall-rules-differ' 'een bestand zonder details kan niet worden gecontroleerd'
+    $allExpected = New-RuntimeFirewallExpectedDetails
+    $expectedDetails = @($allExpected | Where-Object { $_.name -ne 'rise-edge-sites-1' })
+    $p.FirewallExpected = { [pscustomobject]@{ schemaVersion = 1; time = 'x'; rules = @('rise-testapp-license', 'rise-azure-wireserver', 'rise-edge-sites-1'); details = $expectedDetails } }.GetNewClosure()
+    Assert-OnlyFails $p 'firewallRulesMatch' 'firewall-rules-differ' 'details van een regel ontbreken'
+
+    $captured = @{ Names = $null }
+    $p = New-GoodProviders
+    $p.FirewallDetails = { param($Names) $captured.Names = $Names; , (New-RuntimeFirewallActualDetails) }.GetNewClosure()
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'gereed met een provider die de namen vastlegt'
+    Assert-Equal 'rise-testapp-license,rise-azure-wireserver,rise-edge-sites-1' (@($captured.Names) -join ',') 'de provider krijgt de verwachte namen'
+}
+
+Invoke-ImageTest -Name 'Firewall: adressen, poorten, protocol en binding worden voor de vergelijking naar een vaste vorm gebracht' -Action {
+    Assert-Equal '51.5.0.0/16' (ConvertTo-RiseFirewallAddressKey '51.5.0.0/255.255.0.0') 'masker naar prefix'
+    Assert-Equal '51.5.0.0/16' (ConvertTo-RiseFirewallAddressKey '51.5.0.0/16') 'prefix blijft'
+    Assert-Equal '1.2.3.4' (ConvertTo-RiseFirewallAddressKey '1.2.3.4/32') '/32 is een adres'
+    Assert-Equal '1.2.3.4' (ConvertTo-RiseFirewallAddressKey '1.2.3.4/255.255.255.255') 'volledig masker is een adres'
+    Assert-Equal '1.2.3.4' (ConvertTo-RiseFirewallAddressKey '1.2.3.4') 'een adres'
+    Assert-Equal 'fe80::/64' (ConvertTo-RiseFirewallAddressKey 'FE80::/64') 'IPv6 met prefix'
+    Assert-Equal '2001:db8::1' (ConvertTo-RiseFirewallAddressKey '2001:0db8:0:0:0:0:0:1/128') 'IPv6 in de korte vorm'
+    Assert-Equal 'localsubnet' (ConvertTo-RiseFirewallAddressKey 'LocalSubnet') 'een trefwoord blijft tekst'
+    Assert-Equal '10.0.0.0/255.0.255.0' (ConvertTo-RiseFirewallAddressKey '10.0.0.0/255.0.255.0') 'een masker dat niet aaneengesloten is, blijft tekst'
+    Assert-Equal 'any' (ConvertTo-RiseFirewallAddressKey 'Any') 'Any'
+    Assert-Equal 'any' (ConvertTo-RiseFirewallAddressKey $null) 'leeg'
+    Assert-Equal 'any' (ConvertTo-RiseFirewallSetKey -Values @() -Kind port) 'geen poorten is elke poort'
+    Assert-Equal '443,80' (ConvertTo-RiseFirewallSetKey -Values @('80', '443') -Kind port) 'een vaste volgorde'
+    Assert-Equal '443,80' (ConvertTo-RiseFirewallSetKey -Values '443, 80' -Kind port) 'een lijst als een tekst'
+    Assert-Equal '1.2.3.4,5.6.7.0/24' (ConvertTo-RiseFirewallSetKey -Values @('5.6.7.0/255.255.255.0', '1.2.3.4') -Kind address) 'adressen in een vaste volgorde'
+    Assert-Equal 'tcp' (ConvertTo-RiseFirewallProtocolKey '6') 'protocol 6'
+    Assert-Equal 'udp' (ConvertTo-RiseFirewallProtocolKey 'UDP') 'protocol UDP'
+    Assert-Equal 'any' (ConvertTo-RiseFirewallProtocolKey '') 'geen protocol'
+    Assert-Equal 'icmpv6' (ConvertTo-RiseFirewallProtocolKey 'ICMPv6') 'een ander protocol blijft'
+    Assert-Equal 'any' (ConvertTo-RiseFirewallBindingKey 'Any' -Path) 'geen binding'
+    Assert-Equal ((Join-Path $env:SystemRoot 'system32\svchost.exe').ToLowerInvariant()) (ConvertTo-RiseFirewallBindingKey '%SystemRoot%\System32\SvcHost.exe' -Path) 'omgevingsvariabele en hoofdletters'
+    Assert-Equal 'dnscache' (ConvertTo-RiseFirewallBindingKey 'DnsCache') 'een service zonder hoofdletters'
+
+    $rule = [pscustomobject]@{ Name = 'rise-x'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True' }
+    $detail = ConvertTo-RiseFirewallDetail -Rule $rule -Port ([pscustomobject]@{ Protocol = 'TCP'; RemotePort = @('443', '80') }) -Address ([pscustomobject]@{ RemoteAddress = '1.2.3.4' }) -Application ([pscustomobject]@{ Program = 'Any' }) -Service ([pscustomobject]@{ Service = 'Dnscache' })
+    Assert-Equal 'rise-x|Outbound|Allow|True|TCP|443,80|1.2.3.4|Any|Dnscache' (@($detail.Name, $detail.Direction, $detail.Action, $detail.Enabled, $detail.Protocol, ($detail.RemotePort -join ','), ($detail.RemoteAddress -join ','), $detail.Program, $detail.Service) -join '|') 'de velden van een actieve regel'
+    Assert-True ($detail.RemotePort -is [string[]] -and $detail.RemoteAddress -is [string[]]) 'poorten en adressen zijn altijd een lijst'
+    $empty = ConvertTo-RiseFirewallDetail -Rule $rule -Port $null -Address $null -Application $null -Service $null
+    Assert-Equal 0 $empty.RemotePort.Count 'geen filter geeft een lege lijst'
+
+    $plan = @(
+        [pscustomobject]@{ Operation = 'SetProfile'; Name = 'Domain'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
+        [pscustomobject]@{ Operation = 'CreateRule'; Name = 'rise-b'; DisplayName = 'rise-b'; Description = ''; Direction = 'Outbound'; Action = 'Allow'; Protocol = 'TCP'; RemoteAddress = [string[]] @('1.2.3.4'); RemotePort = [string[]] @('443'); Service = $null; Program = 'C:\Program Files\B\b.exe'; LocalUser = $null; Hosts = @(); Profile = 'Any'; Enabled = 'True' },
+        [pscustomobject]@{ Operation = 'CreateRule'; Name = 'rise-a'; DisplayName = 'rise-a'; Description = ''; Direction = 'Outbound'; Action = 'Allow'; Protocol = 'UDP'; RemoteAddress = [string[]] @(); RemotePort = [string[]] @('53'); Service = 'Dnscache'; Program = $null; LocalUser = $null; Hosts = @(); Profile = 'Any'; Enabled = 'True' },
+        [pscustomobject]@{ Operation = 'SkipRule'; Name = 'rise-c'; Reason = 'x' }
+    )
+    $expected = Get-RiseExpectedFirewallRules -Plan $plan
+    Assert-Equal 'rise-a,rise-b' (@($expected | ForEach-Object { $_.name }) -join ',') 'alleen de regels die het plan maakt, op naam gesorteerd'
+    Assert-Equal 'UDP|53|Dnscache' ($expected[0].protocol + '|' + ($expected[0].remotePort -join ',') + '|' + $expected[0].service) 'een regel gebonden aan een service'
+    Assert-True ($null -eq $expected[0].program -and $null -eq $expected[1].service) 'een lege binding is null'
+    Assert-Equal 'C:\Program Files\B\b.exe' $expected[1].program 'een regel gebonden aan een programma'
+    Assert-Equal 0 (Get-RiseExpectedFirewallRules -Plan $null).Count 'zonder plan geen regels'
+}
+
+Invoke-ImageTest -Name 'Gereed: een provider die HKLM leest geeft het type van elke waarde, en het type telt mee' -Action {
+    $leaf = New-RiseRegistryLeaf -Kind 'DWord' -Value 1
+    Assert-True (Test-RiseRegistryLeaf $leaf) 'een waarde met type'
+    Assert-True (-not (Test-RiseRegistryLeaf 1)) 'een kale waarde is geen waarde met type'
+    $expected = @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'N'; type = 'DWord'; value = 1 })
+    Assert-True (Test-RisePolicyValues -Expected $expected -Actual @{ 'k' = @{ 'n' = (New-RiseRegistryLeaf -Kind 'DWord' -Value 1) } }) 'DWORD 1 is gelijk aan DWORD 1'
+    Assert-True (-not (Test-RisePolicyValues -Expected $expected -Actual @{ 'k' = @{ 'n' = (New-RiseRegistryLeaf -Kind 'String' -Value '1') } })) 'een tekst 1 is geen DWORD 1'
+    Assert-True (-not (Test-RisePolicyValues -Expected $expected -Actual @{ 'k' = @{ 'n' = (New-RiseRegistryLeaf -Kind 'QWord' -Value 1) } })) 'QWORD 1 is geen DWORD 1'
+    Assert-True (-not (Test-RisePolicyValues -Expected $expected -Actual @{ 'k' = @{ 'n' = (New-RiseRegistryLeaf -Kind 'Binary' -Value ([byte[]] @(1, 0, 0, 0))) } })) 'Binary is geen DWORD'
+    Assert-True (Test-RisePolicyValues -Expected $expected -Actual @{ 'k' = @{ 'n' = (New-RiseRegistryLeaf -Kind 'dword' -Value 1) } }) 'de naam van het type is niet hoofdlettergevoelig'
+    $text = @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'N'; type = 'String'; value = '1' })
+    Assert-True (-not (Test-RisePolicyValues -Expected $text -Actual @{ 'k' = @{ 'n' = (New-RiseRegistryLeaf -Kind 'DWord' -Value 1) } })) 'een DWORD 1 is geen tekst 1'
+    $list = @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'N'; type = 'MultiString'; value = @('a', 'b') })
+    Assert-True (Test-RisePolicyValues -Expected $list -Actual @{ 'k' = @{ 'n' = (New-RiseRegistryLeaf -Kind 'MultiString' -Value ([string[]] @('a', 'b'))) } }) 'MultiString met dezelfde regels'
+    Assert-True (-not (Test-RisePolicyValues -Expected $list -Actual @{ 'k' = @{ 'n' = (New-RiseRegistryLeaf -Kind 'String' -Value 'a b') } })) 'een tekst is geen MultiString'
+
+    # Het type komt uit het register en uit Registry.pol, niet uit de waarde.
+    $values = Get-RiseRegistryValues -Keys @('SOFTWARE\Microsoft\Windows NT\CurrentVersion')
+    $leafProduct = $values['software\microsoft\windows nt\currentversion']['productname']
+    Assert-True (Test-RiseRegistryLeaf $leafProduct) 'het register geeft waarden met type'
+    Assert-Equal 'String' $leafProduct['Kind'] 'ProductName is een tekst'
+    Assert-Equal 'DWord' $values['software\microsoft\windows nt\currentversion']['currentmajorversionnumber']['Kind'] 'CurrentMajorVersionNumber is een DWORD'
+    $dword = [pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'N'; type = 'DWord'; value = [int64] 1 }
+    $map = ConvertTo-RiseRegistryMap -Settings @($dword)
+    Assert-Equal 'DWord' $map['k']['n']['Kind'] 'Registry.pol geeft ook het type'
+    $wrongType = [pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'N'; type = 'String'; value = '1' }
+    Assert-True (-not (Test-RisePolicyValues -Expected @($dword) -Actual (ConvertTo-RiseRegistryMap -Settings @($wrongType)))) 'een tekst in Registry.pol voor een DWORD telt niet'
+
+    # De probe weigert een tekst op de plaats van een DWORD.
+    $outside = [pscustomobject]@{ scope = 'machine'; key = 'SYSTEM\CurrentControlSet\Control\DeviceGuard'; name = 'EnableVirtualizationBasedSecurity'; type = 'DWord'; value = 1 }
+    $files = [pscustomobject]@{
+        MachineExpected = @($outside); MachineActual = @{ 'system\currentcontrolset\control\deviceguard' = @{ 'enablevirtualizationbasedsecurity' = (New-RiseRegistryLeaf -Kind 'DWord' -Value 1) } }; MachineGpt = $true
+        NonAdminExpected = @([pscustomobject]@{ scope = 'nonadmin'; key = 'K'; name = 'N'; type = 'DWord'; value = 0 }); NonAdminActual = @{ 'k' = @{ 'n' = (New-RiseRegistryLeaf -Kind 'DWord' -Value 0) } }; NonAdminGpt = $true
+    }
+    $p = New-GoodProviders
+    $p.PolicyFiles = { param($Profile) $files }.GetNewClosure()
+    $p.MachineRegistry = { param($Keys) @{ 'system\currentcontrolset\control\deviceguard' = @{ 'enablevirtualizationbasedsecurity' = (New-RiseRegistryLeaf -Kind 'DWord' -Value 1) } } }
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'een DWORD 1 uit het register is goed'
+    $p.MachineRegistry = { param($Keys) @{ 'system\currentcontrolset\control\deviceguard' = @{ 'enablevirtualizationbasedsecurity' = (New-RiseRegistryLeaf -Kind 'String' -Value '1') } } }
+    Assert-OnlyFails $p 'machinePolicyEffective' 'machine-policy-not-effective' 'een tekst 1 op de plaats van een DWORD 1'
+}
+
 Invoke-ImageTest -Name 'Gereed: een providerfout maakt de check onwaar en voegt probe-error toe' -Action {
     $p = New-GoodProviders; $p.Listeners = { throw 'boem' }
     $readiness = Get-RiseReadiness -Providers $p
@@ -391,8 +547,22 @@ Invoke-ImageTest -Name 'Providers: de machinegegevens zijn lezers zonder nevenef
     $profiles = & $p.FirewallProfiles
     Assert-Equal 'Domain,Private,Public' ((@($profiles | ForEach-Object { $_.Name }) | Sort-Object) -join ',') 'drie firewallprofielen'
     foreach ($profile in $profiles) { Assert-True ($profile.DefaultOutboundAction -is [string] -and $profile.DefaultOutboundAction.Length -gt 0) 'standaardactie uitgaand' }
+    foreach ($profile in $profiles) { Assert-True ($profile.DefaultInboundAction -is [string] -and $profile.DefaultInboundAction.Length -gt 0) 'standaardactie inkomend' }
     $rules = & $p.FirewallRules
     Assert-True ($rules -is [array]) 'firewallregels zijn een lijst'
+    $sample = @($rules | Select-Object -First 3)
+    if ($sample.Count -gt 0) {
+        $details = & $p.FirewallDetails $sample
+        Assert-Equal ($sample.Count) @($details).Count 'van elke gevraagde regel komen de gegevens'
+        foreach ($detail in @($details)) {
+            Assert-True ($sample -contains $detail.Name) 'alleen gevraagde regels'
+            Assert-True (@('Inbound', 'Outbound') -contains $detail.Direction -and @('Allow', 'Block') -contains $detail.Action) 'richting en actie'
+            Assert-True ($detail.RemotePort -is [string[]] -and $detail.RemoteAddress -is [string[]]) 'poorten en adressen zijn een lijst'
+            Assert-True ($detail.Protocol.Length -gt 0 -and $detail.Program.Length -gt 0 -and $detail.Service.Length -gt 0) 'protocol en binding zijn gevuld (Any als er geen is)'
+        }
+    }
+    $none = & $p.FirewallDetails @('rise-bestaat-niet-echt')
+    Assert-Equal 0 @($none).Count 'een regel die niet bestaat geeft niets'
     $service = & $p.AppLockerService
     Assert-True ($service -is [string] -and $service.Length -gt 0) 'status van Application Identity'
     $guard = & $p.DeviceGuard

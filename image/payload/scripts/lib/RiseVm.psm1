@@ -1050,6 +1050,20 @@ function ConvertTo-RiseUnsignedNumber {
     return $number
 }
 
+# Een waarde uit het register of uit Registry.pol met haar type (Kind: String, ExpandString, MultiString, DWord of
+# QWord). Het type telt mee: een tekst '1' is niet gelijk aan een DWORD 1.
+function New-RiseRegistryLeaf {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Kind, [AllowNull()] $Value)
+    return @{ Kind = $Kind; Value = $Value }
+}
+
+function Test-RiseRegistryLeaf {
+    [CmdletBinding()]
+    param([AllowNull()] $Leaf)
+    return (($Leaf -is [System.Collections.IDictionary]) -and $Leaf.ContainsKey('Kind') -and $Leaf.ContainsKey('Value'))
+}
+
 # De waarde van een instelling in het register (of in Registry.pol) moet gelijk zijn aan de verwachte waarde.
 function Test-RiseRegistryValueEqual {
     [CmdletBinding()]
@@ -1072,6 +1086,8 @@ function Test-RiseRegistryValueEqual {
 
 # Expected: instellingen volgens registry.schema.json (scope, key, name, type, value).
 # Actual: sleutel (kleine letters) -> naam (kleine letters) -> waarde, zoals het register of Registry.pol nu is.
+# De providers geven elke waarde met haar type (New-RiseRegistryLeaf): type en waarde moeten allebei kloppen.
+# Een waarde zonder type (alleen in tests) wordt alleen op waarde vergeleken.
 # Een lijstbeleid (alle namen zijn getallen) moet precies de verwachte lijst bevatten. Een lege verwachting is onwaar.
 function Test-RisePolicyValues {
     [CmdletBinding()]
@@ -1098,7 +1114,12 @@ function Test-RisePolicyValues {
             [void] $names.Add($name)
             if (-not $values.ContainsKey($name)) { return $false }
             $type = [string] (Get-RiseAnyProperty $setting @('type'))
-            if (-not (Test-RiseRegistryValueEqual -Expected (Get-RiseAnyProperty $setting @('value')) -Actual $values[$name] -Type $type)) { return $false }
+            $actualValue = $values[$name]
+            if (Test-RiseRegistryLeaf $actualValue) {
+                if (([string] $actualValue['Kind']) -ine $type) { return $false }
+                $actualValue = $actualValue['Value']
+            }
+            if (-not (Test-RiseRegistryValueEqual -Expected (Get-RiseAnyProperty $setting @('value')) -Actual $actualValue -Type $type)) { return $false }
         }
         $isList = (@($names | Where-Object { $_ -notmatch '\A[0-9]+\z' }).Count -eq 0)
         if ($isList -and $values.Count -ne $names.Count) { return $false }
@@ -1158,6 +1179,172 @@ function Test-RiseRebootDone {
     if ($null -eq $recorded -or $null -eq $current) { return $false }
     return ($current -gt $recorded.AddSeconds(5))
 }
+
+#region Firewallregels vergelijken
+
+# apply-profile.ps1 legt per regel vast wat er na het toepassen moet staan (state\firewall-expected.json, details).
+# De probe leest de regels uit de ActiveStore en vergelijkt per regel: richting, actie, protocol, poorten, adressen en
+# de binding aan een service of programma. De namen alleen zijn niet genoeg: een regel met dezelfde naam kan breder zijn.
+
+# Een adres of blok zoals Windows het teruggeeft (1.2.3.4, 51.5.0.0/255.255.0.0, fe80::/64) en zoals het plan het
+# schrijft (1.2.3.4, 51.5.0.0/16): beide naar dezelfde vorm. Een trefwoord (LocalSubnet) of bereik blijft tekst.
+function ConvertTo-RiseFirewallAddressKey {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return 'any' }
+    $value = $Text.Trim()
+    if ($value -ieq 'Any') { return 'any' }
+    $parts = $value.Split('/')
+    $address = $null
+    if ($parts.Count -le 2 -and [System.Net.IPAddress]::TryParse($parts[0], [ref] $address)) {
+        $max = 32
+        if ($address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { $max = 128 }
+        $prefix = $max
+        if ($parts.Count -eq 2) {
+            $mask = $null
+            if ($parts[1] -match '\A[0-9]{1,3}\z') {
+                $prefix = [int] $parts[1]
+            }
+            elseif ($max -eq 32 -and [System.Net.IPAddress]::TryParse($parts[1], [ref] $mask)) {
+                # Een masker als 255.255.0.0: het aantal bits vooraan; geen aaneengesloten masker blijft tekst.
+                $bits = 0
+                $ended = $false
+                foreach ($octet in $mask.GetAddressBytes()) {
+                    for ($bit = 7; $bit -ge 0; $bit--) {
+                        $set = (($octet -shr $bit) -band 1) -eq 1
+                        if ($set -and $ended) { return $value.ToLowerInvariant() }
+                        if ($set) { $bits++ } else { $ended = $true }
+                    }
+                }
+                $prefix = $bits
+            }
+            else {
+                return $value.ToLowerInvariant()
+            }
+        }
+        if ($prefix -ge $max) { return $address.ToString() }
+        return ($address.ToString() + '/' + $prefix)
+    }
+    return $value.ToLowerInvariant()
+}
+
+# Een lijst adressen of poorten als een vaste tekst, om twee lijsten te vergelijken. Leeg betekent 'any'.
+function ConvertTo-RiseFirewallSetKey {
+    [CmdletBinding()]
+    param([AllowNull()] $Values, [Parameter(Mandatory)][ValidateSet('address', 'port')][string] $Kind)
+    $keys = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($item in (ConvertTo-RiseFlatList $Values)) {
+        foreach ($part in ([string] $item).Split(',')) {
+            $text = $part.Trim()
+            if ($text.Length -eq 0) { continue }
+            if ($Kind -eq 'address') { [void] $keys.Add((ConvertTo-RiseFirewallAddressKey $text)) }
+            else { [void] $keys.Add($text.ToLowerInvariant()) }
+        }
+    }
+    if ($keys.Count -eq 0) { return 'any' }
+    return (@($keys) -join ',')
+}
+
+function ConvertTo-RiseFirewallProtocolKey {
+    [CmdletBinding()]
+    param([AllowNull()] $Value)
+    $text = ([string] $Value).Trim().ToLowerInvariant()
+    if ($text -eq '' -or $text -eq '*' -or $text -eq '256') { return 'any' }
+    if ($text -eq '6') { return 'tcp' }
+    if ($text -eq '17') { return 'udp' }
+    return $text
+}
+
+# Een programma of service: leeg, Any of * betekent 'any'. Een pad wordt uitgebreid (%SystemRoot%) en vergeleken zonder
+# hoofdletters.
+function ConvertTo-RiseFirewallBindingKey {
+    [CmdletBinding()]
+    param([AllowNull()] $Value, [switch] $Path)
+    $text = ([string] $Value).Trim()
+    if ($text.Length -eq 0 -or $text -ieq 'Any' -or $text -eq '*') { return 'any' }
+    if ($Path) {
+        $text = [System.Environment]::ExpandEnvironmentVariables($text).Replace('/', '\').TrimEnd('\')
+    }
+    return $text.ToLowerInvariant()
+}
+
+# De velden waarin een actieve regel afwijkt van wat het plan wilde (korte namen). Expected heeft name, direction,
+# action, protocol, remoteAddress, remotePort, program en service (state\firewall-expected.json). Actual komt uit de
+# ActiveStore (ConvertTo-RiseFirewallDetail).
+function Get-RiseFirewallRuleDifferences {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Expected, [Parameter(Mandatory)] $Actual)
+    $differences = New-Object System.Collections.Generic.List[string]
+    foreach ($field in 'direction', 'action') {
+        if (([string] (Get-RiseAnyProperty $Expected @($field))) -ine ([string] (Get-RiseAnyProperty $Actual @($field)))) { [void] $differences.Add($field) }
+    }
+    $enabled = Get-RiseAnyProperty $Actual @('enabled')
+    if ($null -ne $enabled -and ([string] $enabled) -ine 'True') { [void] $differences.Add('enabled') }
+    if ((ConvertTo-RiseFirewallProtocolKey (Get-RiseAnyProperty $Expected @('protocol'))) -cne (ConvertTo-RiseFirewallProtocolKey (Get-RiseAnyProperty $Actual @('protocol')))) { [void] $differences.Add('protocol') }
+    if ((ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Expected @('remotePort')) -Kind port) -cne (ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Actual @('remotePort')) -Kind port)) { [void] $differences.Add('remote-port') }
+    if ((ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Expected @('remoteAddress')) -Kind address) -cne (ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Actual @('remoteAddress')) -Kind address)) { [void] $differences.Add('remote-address') }
+    if ((ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Expected @('program')) -Path) -cne (ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Actual @('program')) -Path)) { [void] $differences.Add('program') }
+    if ((ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Expected @('service'))) -cne (ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Actual @('service')))) { [void] $differences.Add('service') }
+    return , ([string[]] $differences.ToArray())
+}
+
+# Vergelijkt per verwachte regel (Names, kleine letters) wat het plan vastlegde met wat de ActiveStore heeft.
+# Elke naam moet precies een keer bij beide voorkomen. Differences noemt naam:veld.
+function Test-RiseFirewallDetails {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $ExpectedDetails,
+        [AllowNull()] $ActualDetails,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]] $Names
+    )
+    $differences = New-Object System.Collections.Generic.List[string]
+    $index = {
+        param($List, [string] $Field)
+        $table = @{}
+        foreach ($item in (ConvertTo-RiseFlatList $List)) {
+            $name = ([string] (Get-RiseAnyProperty $item @($Field))).ToLowerInvariant()
+            if ($table.ContainsKey($name)) { [void] $differences.Add($name + ':double') } else { $table[$name] = $item }
+        }
+        return $table
+    }
+    $expectedByName = & $index $ExpectedDetails 'name'
+    $actualByName = & $index $ActualDetails 'name'
+    foreach ($name in $Names) {
+        if (-not $expectedByName.ContainsKey($name)) { [void] $differences.Add($name + ':expected-missing'); continue }
+        if (-not $actualByName.ContainsKey($name)) { [void] $differences.Add($name + ':actual-missing'); continue }
+        foreach ($field in (Get-RiseFirewallRuleDifferences -Expected $expectedByName[$name] -Actual $actualByName[$name])) { [void] $differences.Add($name + ':' + $field) }
+    }
+    foreach ($name in $expectedByName.Keys) {
+        if ($Names -cnotcontains $name) { [void] $differences.Add($name + ':expected-extra') }
+    }
+    return [pscustomobject]@{ Ok = ($differences.Count -eq 0); Differences = [string[]] $differences.ToArray() }
+}
+
+# Een actieve regel met haar filters (Get-NetFirewallRule en de filters voor poort, adres, programma en service) als een
+# object voor Get-RiseFirewallRuleDifferences.
+function ConvertTo-RiseFirewallDetail {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Rule, [AllowNull()] $Port, [AllowNull()] $Address, [AllowNull()] $Application, [AllowNull()] $Service)
+    $list = {
+        param($Value)
+        $texts = New-Object System.Collections.Generic.List[string]
+        foreach ($item in (ConvertTo-RiseFlatList $Value)) { [void] $texts.Add([string] $item) }
+        return , ([string[]] $texts.ToArray())
+    }
+    return [pscustomobject]@{
+        Name          = [string] (Get-RiseAnyProperty $Rule @('Name'))
+        Direction     = [string] (Get-RiseAnyProperty $Rule @('Direction'))
+        Action        = [string] (Get-RiseAnyProperty $Rule @('Action'))
+        Enabled       = [string] (Get-RiseAnyProperty $Rule @('Enabled'))
+        Protocol      = [string] (Get-RiseAnyProperty $Port @('Protocol'))
+        RemotePort    = (& $list (Get-RiseAnyProperty $Port @('RemotePort')))
+        RemoteAddress = (& $list (Get-RiseAnyProperty $Address @('RemoteAddress')))
+        Program       = [string] (Get-RiseAnyProperty $Application @('Program'))
+        Service       = [string] (Get-RiseAnyProperty $Service @('Service'))
+    }
+}
+
+#endregion
 
 $script:RiseChecks = @(
     @{ Name = 'firstBootCompleted'; Code = 'first-boot-incomplete'; Test = {
@@ -1222,6 +1409,7 @@ $script:RiseChecks = @(
                 $found = @($profiles | Where-Object { ([string] (Get-RiseAnyProperty $_ @('Name'))) -ieq $wanted })
                 if ($found.Count -ne 1) { return $false }
                 if (([string] (Get-RiseAnyProperty $found[0] @('DefaultOutboundAction'))) -ine 'Block') { return $false }
+                if (([string] (Get-RiseAnyProperty $found[0] @('DefaultInboundAction'))) -ine 'Block') { return $false }
                 $enabled = Get-RiseAnyProperty $found[0] @('Enabled')
                 if ($null -ne $enabled -and ([string] $enabled) -ine 'True') { return $false }
             }
@@ -1235,7 +1423,11 @@ $script:RiseChecks = @(
             $expected = @($expectedRules | ForEach-Object { ([string] $_).ToLowerInvariant() } | Sort-Object -Unique)
             $actual = @($d.FirewallRules | ForEach-Object { ([string] $_).ToLowerInvariant() } | Sort-Object -Unique)
             if ($expected.Count -eq 0) { return $false }
-            return (($expected -join '|') -ceq ($actual -join '|'))
+            if (($expected -join '|') -cne ($actual -join '|')) { return $false }
+            # De namen kloppen. Elke regel moet ook doen wat het plan wilde: richting, actie, protocol, poorten,
+            # adressen en de binding aan een service of programma.
+            $details = Test-RiseFirewallDetails -ExpectedDetails (Get-RisePropertyBox $d.FirewallExpected 'details').Value -ActualDetails $d.FirewallDetails -Names $expected
+            return [bool] $details.Ok
         }
     },
     @{ Name = 'appLockerRunning'; Code = 'applocker-not-running'; Test = {
@@ -1332,6 +1524,13 @@ function Get-RiseReadiness {
         $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
     }
     $d['AppControl'] = Invoke-RiseProvider -Providers $Providers -Name 'AppControl' -Errors $errors -Arguments @(, $d['Profile'])
+    $d['FirewallDetails'] = $null
+    if (Test-RiseObject $d['FirewallExpected']) {
+        $firewallNames = @((Get-RisePropertyBox $d['FirewallExpected'] 'rules').Value | ForEach-Object { [string] $_ })
+        if ($firewallNames.Count -gt 0) {
+            $d['FirewallDetails'] = Invoke-RiseProvider -Providers $Providers -Name 'FirewallDetails' -Errors $errors -Arguments @(, $firewallNames)
+        }
+    }
     $d['Packs'] = $null
     $d['EdgeExpected'] = $null
     $d['EdgeActual'] = $null
@@ -1535,7 +1734,8 @@ function ConvertTo-RiseAppLockerHash {
     return $null
 }
 
-# Sleutel (kleine letters) -> naam (kleine letters) -> waarde, in de 64-bits weergave van HKLM.
+# Sleutel (kleine letters) -> naam (kleine letters) -> waarde met type (New-RiseRegistryLeaf), in de 64-bits
+# weergave van HKLM. Het type komt uit GetValueKind: zonder type kan een tekst '1' een DWORD 1 vervangen.
 function Get-RiseRegistryValues {
     [CmdletBinding()]
     param([Parameter(Mandatory)][AllowEmptyCollection()][string[]] $Keys)
@@ -1548,7 +1748,9 @@ function Get-RiseRegistryValues {
             try {
                 $values = @{}
                 foreach ($name in $handle.GetValueNames()) {
-                    $values[$name.ToLowerInvariant()] = $handle.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                    $kind = [string] $handle.GetValueKind($name)
+                    $value = $handle.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                    $values[$name.ToLowerInvariant()] = New-RiseRegistryLeaf -Kind $kind -Value $value
                 }
                 $result[$key.ToLowerInvariant()] = $values
             }
@@ -1633,6 +1835,7 @@ function New-RiseDefaultProviders {
                 [pscustomobject]@{
                     Name                  = [string] $_.Name
                     Enabled               = [string] $_.Enabled
+                    DefaultInboundAction  = [string] $_.DefaultInboundAction
                     DefaultOutboundAction = [string] $_.DefaultOutboundAction
                 }
             })
@@ -1643,6 +1846,31 @@ function New-RiseDefaultProviders {
                 Where-Object { ([string] $_.Enabled) -eq 'True' -and ([string] $_.PolicyStoreSourceType) -ne 'Dynamic' } |
                 ForEach-Object { [string] $_.Name })
         return , $names
+    }
+    # De regels van de verwachte lijst met hun filters. De filters komen per regel terug in een andere volgorde dan de
+    # regels (gemeten); InstanceID is de naam van de regel.
+    $p['FirewallDetails'] = {
+        param($Names)
+        $wanted = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($name in @($Names)) { [void] $wanted.Add([string] $name) }
+        $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop |
+                Where-Object { $wanted.Contains([string] $_.Name) -and ([string] $_.Enabled) -eq 'True' -and ([string] $_.PolicyStoreSourceType) -ne 'Dynamic' })
+        $details = New-Object System.Collections.Generic.List[object]
+        if ($rules.Count -gt 0) {
+            $port = @{}
+            $address = @{}
+            $application = @{}
+            $service = @{}
+            foreach ($filter in @($rules | Get-NetFirewallPortFilter -ErrorAction Stop)) { $port[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
+            foreach ($filter in @($rules | Get-NetFirewallAddressFilter -ErrorAction Stop)) { $address[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
+            foreach ($filter in @($rules | Get-NetFirewallApplicationFilter -ErrorAction Stop)) { $application[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
+            foreach ($filter in @($rules | Get-NetFirewallServiceFilter -ErrorAction Stop)) { $service[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
+            foreach ($rule in $rules) {
+                $id = ([string] $rule.InstanceID).ToLowerInvariant()
+                [void] $details.Add((ConvertTo-RiseFirewallDetail -Rule $rule -Port $port[$id] -Address $address[$id] -Application $application[$id] -Service $service[$id]))
+            }
+        }
+        return , $details.ToArray()
     }
     $p['FirewallExpected'] = { Read-RiseJsonSafe -Path (Get-RisePath -Name FirewallExpectedFile) }
     $p['AppLockerService'] = { [string] (Get-Service -Name 'AppIDSvc' -ErrorAction Stop).Status }
@@ -2487,6 +2715,37 @@ function Get-RiseExpectedFirewallNames {
     return , ([string[]] @($names))
 }
 
+# Per regel die het plan maakt (stap CreateRule) wat er na het toepassen moet staan: richting, actie, protocol, adressen,
+# poorten en de binding aan een service of programma. De probe vergelijkt de actieve regels hiermee (state\firewall-expected.json).
+function Get-RiseExpectedFirewallRules {
+    [CmdletBinding()]
+    param([AllowNull()] $Plan)
+    $byName = New-Object 'System.Collections.Generic.SortedDictionary[string,object]' ([System.StringComparer]::Ordinal)
+    foreach ($item in (ConvertTo-RiseFlatList $Plan)) {
+        if (([string] (Get-RiseAnyProperty $item @('Operation'))) -cne 'CreateRule') { continue }
+        $name = [string] (Get-RiseAnyProperty $item @('Name'))
+        if (-not (Test-RiseMatch $name $script:RisePattern.FirewallRule)) { continue }
+        $addresses = New-Object System.Collections.Generic.List[string]
+        foreach ($address in (ConvertTo-RiseFlatList (Get-RiseAnyProperty $item @('RemoteAddress')))) { [void] $addresses.Add([string] $address) }
+        $ports = New-Object System.Collections.Generic.List[string]
+        foreach ($port in (ConvertTo-RiseFlatList (Get-RiseAnyProperty $item @('RemotePort')))) { [void] $ports.Add([string] $port) }
+        $program = [string] (Get-RiseAnyProperty $item @('Program'))
+        $service = [string] (Get-RiseAnyProperty $item @('Service'))
+        $detail = [ordered]@{
+            name          = $name
+            direction     = [string] (Get-RiseAnyProperty $item @('Direction'))
+            action        = [string] (Get-RiseAnyProperty $item @('Action'))
+            protocol      = [string] (Get-RiseAnyProperty $item @('Protocol'))
+            remoteAddress = [string[]] $addresses.ToArray()
+            remotePort    = [string[]] $ports.ToArray()
+            program       = $(if ($program) { $program } else { $null })
+            service       = $(if ($service) { $service } else { $null })
+        }
+        $byName[$name] = $detail
+    }
+    return , @($byName.Values)
+}
+
 # Alle firewallregels van het profiel: base, de eindpunten van de pakketten in het profiel en de websites van het profiel
 # (Edge). Een pakket met eindpunten in pack.json maar zonder regelbestand is een fout: de applicatie zou stil zonder
 # netwerk draaien. Het regelbestand van een pakket maakt de build (policy\firewall\packs\<pakket>.json).
@@ -3058,7 +3317,7 @@ function Invoke-RiseCheck {
     return [bool] (& $entry[0].Test $Data)
 }
 
-# Zet een lijst instellingen (zoals Read-RiseRegistryPol ze geeft) om naar sleutel -> naam -> waarde.
+# Zet een lijst instellingen (zoals Read-RiseRegistryPol ze geeft) om naar sleutel -> naam -> waarde met type.
 # Instellingen van een andere scope tellen niet mee.
 function ConvertTo-RiseRegistryMap {
     [CmdletBinding()]
@@ -3071,7 +3330,7 @@ function ConvertTo-RiseRegistryMap {
         $key = ([string] (Get-RiseAnyProperty $setting @('key'))).ToLowerInvariant()
         $name = ([string] (Get-RiseAnyProperty $setting @('name'))).ToLowerInvariant()
         if (-not $map.ContainsKey($key)) { $map[$key] = @{} }
-        $map[$key][$name] = Get-RiseAnyProperty $setting @('value')
+        $map[$key][$name] = New-RiseRegistryLeaf -Kind ([string] (Get-RiseAnyProperty $setting @('type'))) -Value (Get-RiseAnyProperty $setting @('value'))
     }
     return $map
 }

@@ -208,6 +208,14 @@ Invoke-ImageTest -Name 'apply-profile: met -Apply worden de beleidsbestanden, Ap
         $expectedJson = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\firewall-expected.json'))
         Assert-Equal 0 @(Test-JsonAgainstSchema -Json $expectedJson -SchemaFile 'firewall-expected.schema.json').Count 'firewall-expected.json volgens het schema'
         Assert-Equal 'rise-azure-wireserver,rise-edge-sites-1,rise-testapp-license' (@(($expectedJson | ConvertFrom-Json).rules) -join ',') 'verwachte regelnamen'
+        # Per regel wat het plan wilde: de probe vergelijkt de actieve regels hiermee (richting, actie, protocol, poorten, adressen, binding).
+        $expectedDetails = @(($expectedJson | ConvertFrom-Json).details)
+        Assert-Equal 'rise-azure-wireserver,rise-edge-sites-1,rise-testapp-license' (@($expectedDetails | ForEach-Object { $_.name }) -join ',') 'details van elke regel, op naam'
+        $wire = $expectedDetails | Where-Object { $_.name -eq 'rise-azure-wireserver' }
+        Assert-Equal 'Outbound|Allow|TCP|168.63.129.16|80,32526|WindowsAzureGuestAgent|' ($wire.direction + '|' + $wire.action + '|' + $wire.protocol + '|' + (@($wire.remoteAddress) -join ',') + '|' + (@($wire.remotePort) -join ',') + '|' + $wire.service + '|' + $wire.program) 'regel gebonden aan een service'
+        $edgeRule = $expectedDetails | Where-Object { $_.name -eq 'rise-edge-sites-1' }
+        Assert-Equal 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe|192.0.2.10|443' ($edgeRule.program + '|' + (@($edgeRule.remoteAddress) -join ',') + '|' + (@($edgeRule.remotePort) -join ',')) 'regel gebonden aan Edge, met het adres van de website'
+        Assert-True ($null -eq $edgeRule.service -and $null -eq $wire.program) 'een lege binding is null'
 
         $appliedJson = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\applied-profile.json'))
         Assert-Equal 0 @(Test-JsonAgainstSchema -Json $appliedJson -SchemaFile 'applied-profile.schema.json').Count 'applied-profile.json volgens het schema'

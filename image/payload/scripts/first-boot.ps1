@@ -110,6 +110,13 @@ function Invoke-SelfCheck {
         'FirewallExpected', 'AppLockerExpected', 'AppLockerHash', 'AppLockerService', 'AppLockerStartType', 'BootTime') {
         $d[$name] = Get-Fact -ReadinessProviders $readinessProviders -Name $name -Errors $errors
     }
+    $d['FirewallDetails'] = $null
+    if (Test-RiseObject $d['FirewallExpected']) {
+        $firewallNames = @((Get-RisePropertyBox $d['FirewallExpected'] 'rules').Value | ForEach-Object { [string] $_ })
+        if ($firewallNames.Count -gt 0) {
+            $d['FirewallDetails'] = Get-Fact -ReadinessProviders $readinessProviders -Name 'FirewallDetails' -Errors $errors -Arguments @(, $firewallNames)
+        }
+    }
     foreach ($name in 'firewallDefaultBlock', 'winrmClosed', 'appLockerRulesMatch', 'firewallRulesMatch', 'profileApplied') {
         try { $checks[$name] = [bool] (Invoke-RiseCheck -Name $name -Data $d) } catch { $checks[$name] = $false }
     }

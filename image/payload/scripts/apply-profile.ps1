@@ -125,6 +125,7 @@ function Invoke-ApplyProfile {
         $step = 'firewall-plan'
         $plan = @()
         $expectedNames = @()
+        $expectedRules = @()
         $planFailure = $null
         try {
             $rules = Get-RiseFirewallRulesForProfile -PolicyRoot $policyRoot -Resolved $resolved -Packs $profilePacks -Sites $profileSites
@@ -134,6 +135,7 @@ function Invoke-ApplyProfile {
             if ($SkipUnresolved) { $planArguments['SkipUnresolved'] = $true }
             $plan = @(Get-RiseFirewallPlan @planArguments)
             $expectedNames = Get-RiseExpectedFirewallNames -Plan $plan
+            $expectedRules = Get-RiseExpectedFirewallRules -Plan $plan
         }
         catch {
             if ($Apply) { throw }
@@ -226,6 +228,7 @@ function Invoke-ApplyProfile {
                     schemaVersion = 1
                     time          = (Format-RiseTime)
                     rules         = [string[]] $expectedNames
+                    details       = @($expectedRules)
                 })
             Write-RiseLog -Message ('firewall toegepast: ' + $expectedNames.Count + ' regels')
         }
