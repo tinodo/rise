@@ -722,7 +722,7 @@ function New-WindowsBuildCheckCustomizer {
 $script:ReservedCustomizerNames = @(
     'restart-before-updates', 'windows-update', 'restart-after-updates', 'verify-windows-build',
     'file-install-payload', 'install-payload', 'install-packs', 'file-install-payload-final', 'install-payload-final',
-    'file-prepare-capture', 'prepare-capture')
+    'remove-build-account', 'file-prepare-capture', 'prepare-capture')
 
 function Assert-UniqueCustomizerName {
     [CmdletBinding()]
@@ -755,6 +755,52 @@ $script:BuildComputerName = 'risebuild'
 $script:BuildAdminUsername = 'risebuilder'
 # Het beheerdersaccount van een test-VM (de standaardwaarde van adminUsername in test-vm.bicep).
 $script:TestVmAdminUsername = 'riseadmin'
+
+# De stap die het beheerdersaccount van de bouw-VM uit het image haalt, vlak voor Prepare-Capture.ps1. Dat script verwijdert alleen zijn eigen
+# tijdelijke account; het account waarmee Azure de bouw-VM inrichtte, blijft na sysprep in het image staan en zou in elke VM
+# uit het image staan, met hetzelfde wachtwoord. De regels zijn Windows PowerShell 5.1 en gebruiken alleen cmdlets. De naam is de vaste naam
+# van de bouw, nooit een invoer, en het profiel wordt alleen verwijderd als zijn pad op deze naam eindigt.
+function New-BuildAccountRemovalStep {
+    [CmdletBinding()]
+    param()
+
+    $name = ConvertTo-PowerShellLiteral -Text $script:BuildAdminUsername
+    return [ordered]@{
+        type = 'PowerShell'
+        name = 'remove-build-account'
+        runElevated = $true
+        runAsSystem = $true
+        inline = @(
+            '$ErrorActionPreference = ''Stop''',
+            "`$name = $name",
+            '$present = $false',
+            '$removed = $false',
+            '$profiles = 0',
+            '$user = Get-LocalUser -Name $name -ErrorAction SilentlyContinue',
+            'if ($null -ne $user) {',
+            '    $present = $true',
+            '    Remove-LocalUser -Name $name',
+            '    $removed = $true',
+            '}',
+            '$left = Get-LocalUser -Name $name -ErrorAction SilentlyContinue',
+            'if ($null -ne $left) {',
+            '    Write-Output ''FOUT: het beheerdersaccount van de bouw staat er nog.''',
+            '    exit 1',
+            '}',
+            'try {',
+            '    foreach ($item in @(Get-CimInstance -ClassName Win32_UserProfile | Where-Object { $_.LocalPath -like (''*\'' + $name) })) {',
+            '        Remove-CimInstance -InputObject $item',
+            '        $profiles++',
+            '    }',
+            '}',
+            'catch {',
+            '    Write-Output ''WAARSCHUWING: het profiel van het bouwaccount is niet verwijderd.''',
+            '}',
+            '$presentText = if ($present) { ''true'' } else { ''false'' }',
+            '$removedText = if ($removed) { ''true'' } else { ''false'' }',
+            'Write-Output (''RISE-ACCOUNT {"present":'' + $presentText + '',"removed":'' + $removedText + '',"profilesRemoved":'' + $profiles + ''}'')')
+    }
+}
 
 # De scripts voor de VM die de bouwmethode vm naast het payload-script nodig heeft: Update-Windows.ps1 (alleen als Windows Update aan
 # staat) en Prepare-Capture.ps1. Ze komen op de VM via een File-stap: de URL op de commit en de SHA-256 (LF) rekent deze functie uit.
@@ -1160,7 +1206,7 @@ function New-ImageBuildParameters {
             Galleries = @($galleryParameters)
             Template = $null
             Steps = $vmStepList
-            CaptureSteps = @(ConvertTo-PostPackCustomizer -Step ([pscustomobject]@{
+            CaptureSteps = @(New-BuildAccountRemovalStep) + @(ConvertTo-PostPackCustomizer -Step ([pscustomobject]@{
                         name = 'prepare-capture'
                         scriptUri = [string] $capture.scriptUri
                         sha256Checksum = [string] $capture.sha256Checksum

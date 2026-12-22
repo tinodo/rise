@@ -557,6 +557,75 @@ try {
         Assert-Throws { ConvertTo-VmDownloadLine -SourceUri $uri -Sha256 'abc' -Destination 'C:\x.ps1' } 'controlesom' 'een controlesom van 64 tekens'
     }
 
+    Invoke-ImageTest -Name 'Bouwaccount: de stap haalt alleen het account van de bouw weg, ook zijn profiel, en slaagt als het er niet is; blijft het staan, dan mislukt de stap (Windows PowerShell 5.1, met nep-cmdlets)' -Action {
+        if (-not (Test-Path -LiteralPath $windowsPowerShell)) { 'SKIP: Windows PowerShell 5.1 ontbreekt op deze machine.' | Out-Host; return }
+        $directory = Join-Path $work 'bouwaccount'
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+        $step = New-BuildAccountRemovalStep
+        Assert-Equal 'remove-build-account' $step['name'] 'de naam van de stap'
+        Assert-True ($step['runAsSystem'] -eq $true) 'als SYSTEM'
+        Assert-True (($step['inline'] -join "`n") -match "name = 'risebuilder'") 'de naam is de vaste naam van het beheerdersaccount van de bouw'
+        $run = {
+            param([string] $Mode, [string] $Name)
+            $shadow = @(
+                "`$global:Mode = '$Mode'",
+                '$global:Gone = $false',
+                'function Get-LocalUser {',
+                '    param($Name, $ErrorAction)',
+                "    if (`$global:Mode -eq 'absent' -or `$global:Gone) { return `$null }",
+                '    return [pscustomobject]@{ Name = $Name }',
+                '}',
+                'function Remove-LocalUser {',
+                '    param($Name)',
+                "    if (`$global:Mode -eq 'removefails') { throw 'toegang geweigerd' }",
+                "    if (`$global:Mode -ne 'stuck') { `$global:Gone = `$true }",
+                '    Write-Output (''NEP Remove-LocalUser '' + $Name)',
+                '}',
+                'function Get-CimInstance {',
+                '    param($ClassName)',
+                "    if (`$global:Mode -eq 'cimfails') { throw 'WMI is stuk' }",
+                '    return @([pscustomobject]@{ LocalPath = ''C:\Users\risebuilder'' }, [pscustomobject]@{ LocalPath = ''C:\Users\riseadmin'' }, [pscustomobject]@{ LocalPath = ''C:\Users\risebuilder2'' }, [pscustomobject]@{ LocalPath = ''C:\Windows\system32\config\systemprofile'' })',
+                '}',
+                'function Remove-CimInstance {',
+                '    param($InputObject)',
+                '    Write-Output (''NEP Remove-CimInstance '' + $InputObject.LocalPath)',
+                '}') -join "`n"
+            $script = $shadow + "`n" + (ConvertTo-VmRunScript -Label 'remove-build-account' -Line @($step['inline'])) + "`n"
+            $file = Join-Path $directory "$Name.run.ps1"
+            [IO.File]::WriteAllText($file, $script, [Text.UTF8Encoding]::new($false))
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { $out = @(& $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $file 2>&1 | ForEach-Object { $_.ToString() }) } finally { $ErrorActionPreference = $previous }
+            [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
+        }
+        $present = & $run 'present' 'present'
+        Assert-Equal 0 $present.Code "het account is weg: $($present.Output -join ' | ')"
+        Assert-Equal 1 @($present.Output | Where-Object { $_ -like 'NEP Remove-LocalUser *' }).Count 'een account verwijderd'
+        Assert-True ($present.Output -contains 'NEP Remove-LocalUser risebuilder') 'precies het account van de bouw'
+        Assert-True ($present.Output -contains 'NEP Remove-CimInstance C:\Users\risebuilder') 'en zijn profiel'
+        Assert-Equal 1 @($present.Output | Where-Object { $_ -like 'NEP Remove-CimInstance *' }).Count 'geen ander profiel: niet riseadmin, niet risebuilder2 en niet dat van SYSTEM'
+        Assert-True ($present.Output -contains 'RISE-ACCOUNT {"present":true,"removed":true,"profilesRemoved":1}') 'de resultaatregel'
+        Assert-Equal 'EXIT=0' $present.Output[-1] 'EXIT=0 als laatste regel'
+
+        $absent = & $run 'absent' 'absent'
+        Assert-Equal 0 $absent.Code 'een account dat er niet is, is geen fout'
+        Assert-Equal 0 @($absent.Output | Where-Object { $_ -like 'NEP Remove-LocalUser *' }).Count 'er wordt niets verwijderd'
+        Assert-True ($absent.Output -contains 'RISE-ACCOUNT {"present":false,"removed":false,"profilesRemoved":1}') 'de resultaatregel zegt dat het account er niet stond'
+
+        $stuck = & $run 'stuck' 'stuck'
+        Assert-Equal 1 $stuck.Code 'een account dat blijft staan laat de stap mislukken'
+        Assert-True (@($stuck.Output | Where-Object { $_ -like 'FOUT: het beheerdersaccount van de bouw staat er nog*' }).Count -eq 1) 'met de melding'
+        Assert-Equal 'EXIT=1' $stuck.Output[-1] 'en EXIT=1'
+
+        $denied = & $run 'removefails' 'denied'
+        Assert-Equal 1 $denied.Code 'een weigering bij het verwijderen laat de stap mislukken'
+
+        $cim = & $run 'cimfails' 'cim'
+        Assert-Equal 0 $cim.Code 'een profiel dat niet te verwijderen is, is een waarschuwing'
+        Assert-True (@($cim.Output | Where-Object { $_ -like 'WAARSCHUWING: het profiel van het bouwaccount is niet verwijderd*' }).Count -eq 1) 'met de waarschuwing'
+        Assert-True ($cim.Output -contains 'RISE-ACCOUNT {"present":true,"removed":true,"profilesRemoved":0}') 'en het account is toch weg'
+    }
+
     Invoke-ImageTest -Name 'Uitvoer: de laatste regels, de sentinelregels en de twee vormen van het antwoord van az' -Action {
         Assert-Equal 'a' (Get-VmSentinel -Output "x`nRISE-WU {""a"":""x""}`ny`nRISE-WU {""a"":""a""}" -Name 'WU').a 'de laatste regel met het voorvoegsel telt'
         Assert-True ($null -eq (Get-VmSentinel -Output 'RISE-WU {kapot' -Name 'WU')) 'ongeldige JSON is geen resultaat'
