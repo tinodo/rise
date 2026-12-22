@@ -202,7 +202,8 @@ function Get-VmWarningLine {
 
 # --- Mislukte stappen en de diagnosemodus ---
 
-# Een stap die klaar is en een afsluitcode anders dan 0 gaf, is een stapfout. Alleen daarmee gaat de diagnosemodus
+# Een stap die klaar is en een afsluitcode anders dan 0 gaf, is een stapfout. Ook een stap die klaar is maar waarvan de uitvoer niet met
+# EXIT= eindigt (Reason 'uitvoer onvolledig', alleen in de diagnosemodus) is er een. Alleen daarmee gaat de diagnosemodus
 # (buildVm.continueAfterStepFailure) door met de volgende stap: een fout van de omgeving (een tijdslimiet, een onderbroken of herstarte
 # VM, een Run Command die niet start, een verkeerd beveiligingstype) breekt altijd af. De uitzondering draagt de gegevens van de stap in
 # Data, als tekst (alleen eenvoudige typen).
@@ -219,13 +220,16 @@ function New-VmStepFailure {
         [object] $ExitCode,
 
         [AllowEmptyCollection()]
-        [string[]] $Tail = @()
+        [string[]] $Tail = @(),
+
+        [string] $Reason = ''
     )
 
     $exception = [System.Exception]::new($Message)
     $exception.Data['RiseStepFailure.Label'] = $Label
     $exception.Data['RiseStepFailure.ExitCode'] = $(if ($null -eq $ExitCode) { '' } else { [string] $ExitCode })
     $exception.Data['RiseStepFailure.Tail'] = (@($Tail) -join "`n")
+    $exception.Data['RiseStepFailure.Reason'] = $Reason
     return $exception
 }
 
@@ -245,6 +249,7 @@ function Get-VmStepFailure {
         Label = [string] $exception.Data['RiseStepFailure.Label']
         ExitCode = [string] $exception.Data['RiseStepFailure.ExitCode']
         Tail = @(([string] $exception.Data['RiseStepFailure.Tail']) -split "`n" | Where-Object { $_ })
+        Reason = [string] $exception.Data['RiseStepFailure.Reason']
     }
 }
 
@@ -254,6 +259,16 @@ function Get-VmStepFailure {
 # zodat een exit in de stap alleen de stap beëindigt. Het omhulsel legt de boottijd bij het begin en het einde vast en schrijft aan het
 # eind de resultaatregels: RISE-BOOT, RISE-STEP en als laatste regel EXIT=<code>. Een fout (throw) in de stap telt als afsluitcode 1. Het
 # script gebruikt alleen ASCII. Een regel van de stap mag niet met '@ beginnen: dat sluit de here-string.
+#
+# Alle uitvoer van de stap gaat als gewone tekstregels door Write-RiseText. Reden: in de eerste echte run verdwenen bij de stap shell de
+# tabel en de regels RISE-BOOT, RISE-STEP en EXIT=; die stap gaf een object terug (Build-Shell.ps1: een pscustomobject). Lokaal gemeten in
+# Windows PowerShell 5.1: een object op de pijplijn laat de uitvoer vasthouden voor de opmaak van een tabel. Wat vastzit, wordt pas
+# weggeschreven als er meer dan ongeveer 300 milliseconden zijn verstreken of de pijplijn eindigt; stopt het script eerder met exit, dan
+# verdwijnen de tabel en alle regels erna. De opdrachten van het omhulsel na de stap (Remove-Item, Get-CimInstance) halen die 300
+# milliseconden lokaal meestal, zodat het daar niet misgaat; dat ze op de VM sneller waren, is afgeleid en niet op de VM gemeten.
+# Daarom wordt elk object apart naar tekst gemaakt (Out-String met een vaste breedte, dus zonder de host te vragen) voordat het de
+# pijplijn van het hele script bereikt; een tekst blijft zoals ze is. Er komen geen lege regels, geen tekens buiten ASCII en geen
+# staartspaties in de uitvoer (een lege regel is ook de eerste regel van elke tabel).
 function ConvertTo-VmRunScript {
     [CmdletBinding()]
     param(
@@ -276,6 +291,16 @@ function ConvertTo-VmRunScript {
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add('try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction Stop } catch { }')
     $lines.Add('$global:LASTEXITCODE = 0')
+    $lines.Add('function Write-RiseText {')
+    $lines.Add('    process {')
+    $lines.Add('        if ($null -eq $_) { return }')
+    $lines.Add('        $text = if ($_ -is [string]) { $_ } else { Out-String -InputObject $_ -Width 200 }')
+    $lines.Add('        foreach ($line in ($text -split ''\r?\n'')) {')
+    $lines.Add('            $clean = ($line -replace ''[^\x20-\x7E]'', ''?'').TrimEnd()')
+    $lines.Add('            if ($clean.Length -gt 0) { Write-Output $clean }')
+    $lines.Add('        }')
+    $lines.Add('    }')
+    $lines.Add('}')
     $lines.Add('$bootStart = ''''')
     $lines.Add("try { `$bootStart = $boot } catch { `$bootStart = '' }")
     $lines.Add('$file = Join-Path ([IO.Path]::GetTempPath()) ''rise-run.ps1''')
@@ -285,7 +310,7 @@ function ConvertTo-VmRunScript {
     $lines.Add('[IO.File]::WriteAllText($file, $body, (New-Object System.Text.UTF8Encoding($false)))')
     $lines.Add('$code = 0')
     $lines.Add('try {')
-    $lines.Add('    & $file')
+    $lines.Add('    & $file | Write-RiseText')
     $lines.Add('    $code = [int] $LASTEXITCODE')
     $lines.Add('}')
     $lines.Add('catch {')
@@ -530,11 +555,24 @@ function Invoke-VmScript {
     $result = Invoke-VmRunCommand -Session $Session -ScriptText (ConvertTo-VmRunScript -Label $Label -Line $Line) -TimeoutMinutes $timeout -Label $Label
     $problem = ''
     $stepFailure = $false
+    $failureCode = $result.ExitLine
+    $failureReason = ''
+    # De exitCode van de Run Command zelf (de afsluitcode van het hele script), naast de regel EXIT= uit de uitvoer.
+    $runExit = if ($null -eq $result.ExitCode) { 'onbekend' } else { [string] $result.ExitCode }
     if ($result.PollTimedOut) {
         $problem = "zonder eindstaat na $timeout minuten (de Run Command is verwijderd)"
     }
     elseif ($null -eq $result.ExitLine) {
-        $problem = "onderbroken: de uitvoer eindigt niet met EXIT=<code> (staat $($result.State)); de VM is mogelijk herstart tijdens de stap"
+        $problem = "onderbroken: de uitvoer eindigt niet met EXIT=<code> (staat $($result.State), exitCode $runExit van de Run Command); de VM is mogelijk herstart tijdens de stap"
+        # Alleen in de diagnosemodus: een Run Command die klaar is (Succeeded of Failed) maar waarvan de uitvoer niet met EXIT= eindigt, telt
+        # als stapfout met de reden 'uitvoer onvolledig', tenzij de boottijd veranderd is. Dan is de VM herstart en blijft het een fout
+        # van de omgeving, net als een Run Command die geen eindstaat bereikte of werd geannuleerd.
+        if ($Session.Diagnose -and $BootCheck -eq 'strict' -and $result.State -in 'Succeeded', 'Failed' -and (Test-VmBootUnchanged -Session $Session)) {
+            $problem = "uitvoer onvolledig: de uitvoer eindigt niet met EXIT=<code> (staat $($result.State), exitCode $runExit van de Run Command); de VM is niet herstart (de boottijd is gelijk)"
+            $stepFailure = $true
+            $failureCode = $result.ExitCode
+            $failureReason = 'uitvoer onvolledig'
+        }
     }
     elseif ($BootCheck -eq 'strict' -and $result.BootStart -ne '' -and $result.BootEnd -ne '' -and $result.BootStart -ne $result.BootEnd) {
         $problem = 'de VM is tijdens de stap herstart (de boottijd bij het begin en het einde van het script verschilt)'
@@ -555,7 +593,7 @@ function Invoke-VmScript {
         }
         $message = "Stap $Label is mislukt: $problem. De laatste regels van de VM staan in het log."
         if ($stepFailure) {
-            throw (New-VmStepFailure -Message $message -Label $Label -ExitCode $result.ExitLine -Tail $tail)
+            throw (New-VmStepFailure -Message $message -Label $Label -ExitCode $failureCode -Tail $tail -Reason $failureReason)
         }
         throw $message
     }
@@ -585,6 +623,27 @@ function Get-VmBootTime {
         throw 'De boottijd van de bouw-VM is niet te lezen: het script meldde geen RISE-BOOT.'
     }
     return $answer.BootStart
+}
+
+# Of de boottijd van de VM nog die is die de pipeline kent. Alleen voor de diagnosemodus, na een Run Command waarvan de uitvoer niet met
+# EXIT= eindigde: is de VM niet herstart, dan is de stap zelf klaar en de uitvoer onvolledig. Is hij herstart, of is de boottijd niet te
+# lezen (de agent is er na een herstart nog niet), dan is het een fout van de omgeving.
+function Test-VmBootUnchanged {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    if ($Session.BootTime -eq '') {
+        return $false
+    }
+    try {
+        return ((Get-VmBootTime -Session $Session) -eq $Session.BootTime)
+    }
+    catch {
+        return $false
+    }
 }
 
 # Herstart de VM tussen twee Run Commands en wacht op een agent die Ready is EN op een veranderde boottijd. Valt het lezen van de
@@ -843,15 +902,16 @@ function Invoke-VmGuardedStep {
         if ($null -eq $failure) {
             throw
         }
-        $Session.StepResults.Add([pscustomobject]@{ Name = $name; Outcome = 'mislukt'; ExitCode = $failure.ExitCode; AfterFailure = $afterFailure; Tail = @($failure.Tail) })
+        $Session.StepResults.Add([pscustomobject]@{ Name = $name; Outcome = 'mislukt'; ExitCode = $failure.ExitCode; Reason = $failure.Reason; AfterFailure = $afterFailure; Tail = @($failure.Tail) })
         if (-not $Session.Diagnose -or $NoContinue) {
             throw
         }
         $code = if ($failure.ExitCode -ne '') { "afsluitcode $($failure.ExitCode)" } else { 'geen afsluitcode' }
+        if ($failure.Reason -ne '') { $code = "$($failure.Reason), exitCode $($failure.ExitCode) van de Run Command" }
         Write-SafeLine "Stap $name is mislukt ($code). Diagnosemodus (buildVm.continueAfterStepFailure): de build gaat door met de volgende stap; er komt geen imageversie en geen test-VM."
         return $null
     }
-    $Session.StepResults.Add([pscustomobject]@{ Name = $name; Outcome = 'gelukt'; ExitCode = '0'; AfterFailure = $afterFailure; Tail = @() })
+    $Session.StepResults.Add([pscustomobject]@{ Name = $name; Outcome = 'gelukt'; ExitCode = '0'; Reason = ''; AfterFailure = $afterFailure; Tail = @() })
     return $answer
 }
 
@@ -1192,7 +1252,7 @@ function Invoke-VmDiagnoseCapture {
         else {
             $tail = @(Get-VmOutputTail -Text $answer.Output)
             foreach ($line in $tail) { Write-Host "  vm: $line" }
-            $Session.StepResults.Add([pscustomobject]@{ Name = 'diagnose-prepare-capture-resultaat'; Outcome = 'mislukt'; ExitCode = '0'; AfterFailure = $true; Tail = $tail })
+            $Session.StepResults.Add([pscustomobject]@{ Name = 'diagnose-prepare-capture-resultaat'; Outcome = 'mislukt'; ExitCode = '0'; Reason = ''; AfterFailure = $true; Tail = $tail })
             Write-SafeLine "Diagnose: Prepare-Capture.ps1 meldde niet RISE-CAPTURE met ok true en state $($script:VmCaptureImageState)."
         }
     }
@@ -1200,7 +1260,7 @@ function Invoke-VmDiagnoseCapture {
         Assert-VmNoForeignExtension -Session $Session -Stage 'na Prepare-Capture, diagnose'
     }
     catch {
-        $Session.StepResults.Add([pscustomobject]@{ Name = 'extensies-na-prepare-capture'; Outcome = 'mislukt'; ExitCode = ''; AfterFailure = $true; Tail = @(Get-ShortText -Text $_.Exception.Message -MaxLength 220) })
+        $Session.StepResults.Add([pscustomobject]@{ Name = 'extensies-na-prepare-capture'; Outcome = 'mislukt'; ExitCode = ''; Reason = ''; AfterFailure = $true; Tail = @(Get-ShortText -Text $_.Exception.Message -MaxLength 220) })
         Write-SafeLine "Diagnose: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)"
     }
 }

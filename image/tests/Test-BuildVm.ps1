@@ -408,9 +408,17 @@ $work = New-TestWorkspace
 $previousSubscription = $env:AZURE_SUBSCRIPTION_ID
 $previousSummary = $env:GITHUB_STEP_SUMMARY
 $previousDisk = $env:RISE_DISK_CONTROLLERS
+$previousTemp = $env:TEMP
+$previousTmp = $env:TMP
 $env:AZURE_SUBSCRIPTION_ID = $subscription
 $env:RISE_DISK_CONTROLLERS = ''
 $env:GITHUB_STEP_SUMMARY = ''
+# Een eigen tijdelijke map voor deze run (ook voor de kindprocessen): het omhulsel schrijft elke stap naar rise-run.ps1 in de tijdelijke
+# map. Op een gedeelde werkplek kunnen twee testruns tegelijk draaien; dan zou het kindproces van de ene run de stap van de andere draaien.
+$privateTemp = Join-Path $work 'tmp'
+New-Item -ItemType Directory -Path $privateTemp -Force | Out-Null
+$env:TEMP = $privateTemp
+$env:TMP = $privateTemp
 
 function New-VmFixture {
     $repo = Join-Path $work 'repo'
@@ -566,6 +574,83 @@ try {
         Assert-Equal 0 @($syntax).Count 'het omhulsel is geldige PowerShell'
     }
 
+    Invoke-ImageTest -Name 'Omhulsel: een object, veel uitvoer, Write-Host door tekst en een exit laten niets verdwijnen; RISE-BOOT, RISE-STEP en EXIT=<code> staan er altijd als laatste regels, zonder lege regels (echt omhulsel in een kindproces van Windows PowerShell 5.1 met de uitvoer naar een bestand)' -Action {
+        if (-not (Test-Path -LiteralPath $windowsPowerShell)) { 'SKIP: Windows PowerShell 5.1 ontbreekt op deze machine.' | Out-Host; return }
+        $directory = Join-Path $work 'verlies'
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+        # Windows PowerShell 5.1 houdt de uitvoer van een object vast voor de opmaak van een tabel, tot er ongeveer 300 milliseconden zijn
+        # verstreken of de pijplijn eindigt. Stopt het script eerder met exit, dan verdwijnen de tabel en alle regels erna. Get-CimInstance
+        # en Remove-Item van het omhulsel duren op een trage machine langer dan die 300 milliseconden (en spoelen de uitvoer dan toevallig
+        # leeg), op een snelle VM niet. Deze nep-opdrachten zijn direct klaar, zodat het geval hier elke keer optreedt.
+        $fast = @'
+function Get-CimInstance { param([string] $ClassName) [pscustomobject]@{ LastBootUpTime = [datetime]::UtcNow } }
+function Remove-Item { param([string] $LiteralPath, [switch] $Force, $ErrorAction) try { [IO.File]::Delete($LiteralPath) } catch { $null = $_ } }
+
+'@
+        # Het reproductiegeval van run 2 (stap shell): een script dat Write-Host schrijft, een object teruggeeft en met exit 0 eindigt.
+        $inner = Join-Path $directory 'inner.ps1'
+        [IO.File]::WriteAllText($inner, "Write-Host 'host line'`n[pscustomobject]@{ Path = 'C:\Program Files\RISE\Shell\RiseShell.exe'; Sha256 = ('a' * 64) }`nexit 0`n")
+        $run = {
+            param([string] $Name, [string[]] $Line, [switch] $WithoutConversion)
+            $text = ConvertTo-VmRunScript -Label 'proef' -Line $Line
+            if ($WithoutConversion) { $text = $text.Replace('    & $file | Write-RiseText', '    & $file') }
+            $file = Join-Path $directory "$Name.ps1"
+            [IO.File]::WriteAllText($file, ($fast + $text), [Text.UTF8Encoding]::new($false))
+            $out = Join-Path $directory "$Name.out"
+            $global:LASTEXITCODE = 0
+            & $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $file *> $out
+            [pscustomobject]@{ Code = [int] $global:LASTEXITCODE; Lines = @(Get-Content -LiteralPath $out) }
+        }
+        $check = {
+            param($Result, [int] $Code, [string] $What)
+            $lines = @($Result.Lines)
+            Assert-Equal $Code $Result.Code "${What}: de afsluitcode van het proces"
+            Assert-True ($lines.Count -ge 3) "${What}: er is uitvoer"
+            Assert-Equal "EXIT=$Code" $lines[$lines.Count - 1] "${What}: EXIT= is de laatste regel"
+            Assert-True ($lines[$lines.Count - 2] -like 'RISE-STEP *') "${What}: RISE-STEP staat ervoor"
+            Assert-True ($lines[$lines.Count - 3] -like 'RISE-BOOT *') "${What}: RISE-BOOT staat daarvoor"
+            Assert-Equal 0 @($lines | Where-Object { $_.Trim() -eq '' }).Count "${What}: geen lege regels"
+            Assert-Equal 0 @($lines | Where-Object { $_ -cmatch '[^\x20-\x7E]' -or $_ -cmatch '\s$' }).Count "${What}: alleen ASCII en geen staartspaties"
+        }
+
+        $literal = & $run 'letterlijk' @("& '$inner'")
+        & $check $literal 0 'het reproductiegeval (Write-Host, object, exit 0)'
+        Assert-True ($literal.Lines -contains 'host line') 'de regel van Write-Host staat erin'
+        Assert-Equal 1 @($literal.Lines | Where-Object { $_ -match '^Path\s+Sha256$' }).Count 'en de kop van de tabel van het object'
+        Assert-Equal 1 @($literal.Lines | Where-Object { $_ -match '^C:\\Program Files\\RISE\\Shell\\RiseShell\.exe\s+a{64}$' }).Count 'en de rij'
+
+        $object = & $run 'object' @("[pscustomobject]@{ Path = 'p'; Sha256 = ('a' * 64) }")
+        & $check $object 0 'een stap die een object teruggeeft'
+        Assert-Equal 1 @($object.Lines | Where-Object { $_ -match '^p\s+a{64}$' }).Count 'het object staat als tabel in de uitvoer'
+
+        $shapes = & $run 'vormen' @('[pscustomobject]@{ a = 1 }', "'tekst'", '[pscustomobject]@{ b = 2 }')
+        & $check $shapes 0 'objecten van verschillende vorm met tekst ertussen'
+        $order = @($shapes.Lines | Where-Object { $_ -in 'a', 'tekst', 'b' })
+        Assert-Equal 'a,tekst,b' ($order -join ',') 'elk object staat erin, in de volgorde van het schrijven'
+
+        $many = & $run 'veel' @('1..400 | ForEach-Object { ''regel '' + $_ + '' '' + (''x'' * 60) }')
+        & $check $many 0 'veel uitvoer'
+        Assert-True ((($many.Lines -join "`n").Length) -gt 4096) 'meer dan 4 KB uitvoer'
+        Assert-True ($many.Lines[0].StartsWith('regel 1 ')) 'de eerste regel staat erin'
+
+        $mixed = & $run 'door-elkaar' @("Write-Host 'h1'", "'t1'", "Write-Host 'h2'", "'t2'")
+        & $check $mixed 0 'Write-Host en tekst door elkaar'
+        Assert-Equal 'h1,t1,h2,t2' (@($mixed.Lines | Where-Object { $_ -in 'h1', 't1', 'h2', 't2' }) -join ',') 'in de volgorde van het schrijven'
+
+        $exit = & $run 'exit3' @("'voor'", '[pscustomobject]@{ a = 1 }', 'exit 3')
+        & $check $exit 3 'exit 3 na een object'
+
+        $clean = & $run 'schoon' @("''", "'   '", "'tekst met spaties   '", "('x' + [char] 0xE9)", "'laatste'")
+        & $check $clean 0 'lege regels, staartspaties en een teken buiten ASCII'
+        Assert-True ($clean.Lines -contains 'tekst met spaties') 'de staartspaties zijn weg'
+        Assert-True ($clean.Lines -contains 'x?') 'een teken buiten ASCII is een vraagteken'
+
+        # Alleen ter informatie: hoe het omhulsel van run 2 (zonder de omzetting naar tekst) hier uitpakt.
+        $before = & $run 'zonder-omzetting' @("& '$inner'") -WithoutConversion
+        $complete = ($before.Lines.Count -ge 3 -and $before.Lines[$before.Lines.Count - 1] -eq 'EXIT=0')
+        ('METING: zonder Write-RiseText (het omhulsel van run 2), met snelle opdrachten: ' + $before.Lines.Count + ' regel(s) in het uitvoerbestand; EXIT= als laatste regel: ' + $complete) | Out-Host
+    }
+
     Invoke-ImageTest -Name 'Download: de controlesom van een bestand voor de VM wordt gecontroleerd, een mismatch stopt de stap en een mislukte download wordt opnieuw geprobeerd (Windows PowerShell 5.1)' -Action {
         if (-not (Test-Path -LiteralPath $windowsPowerShell)) { 'SKIP: Windows PowerShell 5.1 ontbreekt op deze machine.' | Out-Host; return }
         $directory = Join-Path $work 'download'
@@ -710,7 +795,7 @@ function Remove-Item {
         $left = & $run -Mode 'absent' -Name 'left' -Folders @('risebuilder', 'Public')
         Assert-Equal 0 $left.Code "een account dat weg is maar zijn profiel en map nog heeft: de stap ruimt ze op ($($left.Output -join ' | '))"
         Assert-Equal 0 @($left.Output | Where-Object { $_ -like 'NEP Remove-LocalUser *' }).Count 'zonder account geen Remove-LocalUser'
-        Assert-True ($left.Output -contains 'RISE-ACCOUNT {"present":false,"profilesRemoved":2,"foldersRemoved":1}') 'wel de profielen en de map'
+        Assert-True ($left.Output -contains 'RISE-ACCOUNT {"present":false,"profilesRemoved":2,"foldersRemoved":1}') "wel de profielen en de map ($($left.Output -join ' | '))"
 
         $guard = 0
         foreach ($badSid in 'S-1-5-21-1111111111-2222222222-3333333333-500', 'S-1-5-21-1111111111-2222222222-3333333333-501', 'S-1-5-21-1111111111-2222222222-3333333333-999', 'S-1-5-32-544', 'S-1-12-1-1111111111-2222222222-3333333333-1001', '') {
@@ -1565,6 +1650,28 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
                 Assert-True ($record.Exception.Message -match 'Stap proef is mislukt: staat Failed, afsluitcode 1, EXIT=1') 'de melding is dezelfde als voorheen'
             }
         }
+        # Diagnosemodus: een Run Command die klaar is maar waarvan de uitvoer niet met EXIT= eindigt, is een stapfout (uitvoer onvolledig),
+        # tenzij de boottijd veranderd is: dan is de VM herstart en is het een fout van de omgeving.
+        foreach ($case in @(@{ Options = @{ MissingExit = 'proef' }; Typed = $true }, @{ Options = @{ MissingExit = 'proef'; UnplannedRestartBefore = 'proef' }; Typed = $false }, @{ Options = @{ InterruptLabel = 'proef' }; Typed = $false })) {
+            New-VmFake -Options $case.Options
+            Set-FakeAz
+            $session = New-Session
+            $session.Diagnose = $true
+            $session.BootTime = Get-VmBootTime -Session $session
+            $record = $null
+            try { [void] (Invoke-VmScript -Session $session -Label 'proef' -Line @('Write-Output 1') -MaxMinutes 2) } catch { $record = $_ }
+            Assert-True ($null -ne $record) "er is een fout in de diagnosemodus bij $(($case.Options.Keys | Sort-Object) -join ',')"
+            $failure = Get-VmStepFailure -ErrorRecord $record
+            Assert-Equal $case.Typed ($null -ne $failure) "diagnosemodus: stapfout of fout van de omgeving bij $(($case.Options.Keys | Sort-Object) -join ',')"
+            if ($case.Typed) {
+                Assert-Equal 'uitvoer onvolledig' $failure.Reason 'de reden'
+                Assert-Equal '0' $failure.ExitCode 'met de exitCode van de Run Command'
+                Assert-True ($record.Exception.Message -match 'uitvoer onvolledig: de uitvoer eindigt niet met EXIT=<code> \(staat Succeeded, exitCode 0 van de Run Command\); de VM is niet herstart') 'de melding noemt de staat en de exitCode van de Run Command'
+            }
+            else {
+                Assert-True ($record.Exception.Message -match 'onderbroken: de uitvoer eindigt niet met EXIT=<code> \(staat \w+, exitCode \S+ van de Run Command\)') 'een fout van de omgeving noemt ook de exitCode'
+            }
+        }
         New-VmFake -Options @{ FailLabel = 'boottijd' }
         Set-FakeAz
         $session = New-Session
@@ -1644,6 +1751,27 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
             Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes "$($case.Why): elke Run Command is verwijderd"
         }
         Assert-True ($run.Summary -match '\| install-packs \| mislukt \| 1 \| +\|') 'de samenvatting noemt de stapfout van voor de onderbreking nog'
+    }
+
+    Invoke-ImageTest -Name 'Diagnose: een stap waarvan de Run Command klaar is maar de uitvoer niet met EXIT= eindigt, is een stapfout (uitvoer onvolledig) en de build gaat door; een veranderde boottijd blijft een fout van de omgeving; zonder diagnosemodus verandert er niets' -Action {
+        $run = Invoke-VmRun -Name 'dg7' -Config $diagnoseConfig -Option @{ MissingExit = 'install-packs' }
+        Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): install-packs\.') "de run eindigt als mislukt met de stap (fout: '$($run.Error)')"
+        Assert-True ($script:Vm.Executed -contains 'file-install-payload-final' -and $script:Vm.Executed -contains 'diagnose-prepare-capture') 'de volgende stappen en Prepare-Capture draaien toch'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create' }).Count 'geen versie'
+        Assert-True ($run.Summary -match '\| install-packs \| mislukt \| 0 \| uitvoer onvolledig \|') 'de samenvatting noemt de reden en de exitCode van de Run Command'
+        Assert-True ($run.Output -match 'Stap install-packs is mislukt \(uitvoer onvolledig, exitCode 0 van de Run Command\)\. Diagnosemodus') 'het log noemt de reden'
+
+        $run = Invoke-VmRun -Name 'dg8' -Config $diagnoseConfig -Option @{ MissingExit = 'install-packs'; UnplannedRestartBefore = 'install-packs' }
+        Assert-True ($run.Error -match 'Stap install-packs is mislukt: onderbroken: de uitvoer eindigt niet met EXIT=<code> \(staat Succeeded, exitCode 0 van de Run Command\)') "een veranderde boottijd breekt af (fout: '$($run.Error)')"
+        Assert-True ($run.Error -notmatch 'De build mislukte in') 'zonder de afronding van de diagnose'
+        Assert-True ($script:Vm.Executed -notcontains 'file-install-payload-final' -and @($script:Vm.Executed | Where-Object { $_ -like 'diagnose-*' }).Count -eq 0) 'de volgende stappen draaien niet'
+        Assert-True (-not $script:Vm.Exists) 'de bouw-VM is weg'
+
+        $run = Invoke-VmRun -Name 'dg9' -Option @{ MissingExit = 'install-packs' }
+        Assert-True ($run.Error -match 'Stap install-packs is mislukt: onderbroken: de uitvoer eindigt niet met EXIT=<code> \(staat Succeeded, exitCode 0 van de Run Command\); de VM is mogelijk herstart') "zonder diagnosemodus is het nog steeds een fout van de omgeving, nu met de exitCode (fout: '$($run.Error)')"
+        Assert-True ($script:Vm.Executed -notcontains 'file-install-payload-final') 'de build stopt bij de eerste fout'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
     }
 
     Invoke-ImageTest -Name 'Mislukte stap zonder diagnosemodus: de build stopt bij de eerste fout; de samenvatting noemt de stap met zijn laatste regels en geen stap draait daarna nog' -Action {
@@ -1796,6 +1924,8 @@ finally {
     $env:AZURE_SUBSCRIPTION_ID = $previousSubscription
     $env:GITHUB_STEP_SUMMARY = $previousSummary
     $env:RISE_DISK_CONTROLLERS = $previousDisk
+    $env:TEMP = $previousTemp
+    $env:TMP = $previousTmp
     Remove-TestWorkspace -Path $work
 }
 
