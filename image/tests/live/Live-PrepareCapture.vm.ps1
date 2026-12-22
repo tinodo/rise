@@ -326,7 +326,9 @@ function Invoke-AsSystem {
 }
 
 try {
-    Invoke-ImageTest -Name 'Live: Prepare-Capture zonder -Apply leest de echte machine, geeft alle controles en een geldige planregel en wijzigt niets' -Action {
+    # De toets van het plan staat hier als scriptblok en draait pas na de meting hieronder: een fout in een toets stopt de rest van het
+    # bestand en de meting is het kostbaarste deel van de run.
+    $planAction = {
         $directory = Join-Path $workspace 'plan'
         Write-LiveFile (Join-Path $directory 'Temp\oud.tmp') 'x'
         $before = Get-MachineSettings
@@ -384,7 +386,7 @@ try {
         Assert-Equal 'S4U' $xml.Task.Principals.Principal.LogonType 'de taak in het plan heeft het logontype S4U'
         Assert-Equal 'HighestAvailable' $xml.Task.Principals.Principal.RunLevel 'met de hoogste rechten'
         Assert-True ($xml.Task.Actions.Exec.WorkingDirectory -like '*\System32\Sysprep') 'met de Sysprep-map als werkmap'
-        Assert-True ($lines -match '^PLAN: de waarde SSLCertificateSHA1Hash onder .*RDP-Tcp verwijderen als ze bestaat \(nu (aanwezig|ontbreekt)\)$') 'het plan noemt de RDP-certificaatverwijzing'
+        Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^PLAN: de waarde SSLCertificateSHA1Hash onder .*RDP-Tcp verwijderen als ze bestaat \(nu (aanwezig|ontbreekt)\)$' }).Count 'het plan noemt de RDP-certificaatverwijzing'
 
         Assert-Equal $before (Get-MachineSettings) 'de diensten, de Store-autoupdate, het account, de taak en de proxy zijn ongewijzigd'
         Assert-Equal $treeBefore (Get-Tree $directory) 'de tijdelijke map is ongewijzigd'
@@ -469,6 +471,8 @@ try {
         Assert-Equal 0 @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'RISE LiveTest*' -or $_.TaskName -eq 'RISE LiveSystem' }).Count 'er blijft geen taak van de meting staan'
         Assert-Equal 0 @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'rise-lt-*' }).Count 'er blijft geen account van de meting staan'
     }
+
+    Invoke-ImageTest -Name 'Live: Prepare-Capture zonder -Apply leest de echte machine, geeft alle controles en een geldige planregel en wijzigt niets' -Action $planAction
 
     Invoke-ImageTest -Name 'Live: de echte providers voor de Store-autoupdate, de RDP-waarde, de WinHTTP-proxy en de leesopdrachten' -Action {
         foreach ($definition in (Get-ScriptDefinition $captureScript)) { . ([scriptblock]::Create($definition)) }
