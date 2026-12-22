@@ -69,6 +69,8 @@ try {
         foreach ($using in $usings) { Assert-True ($using -like 'System*') "alleen System-namespaces: $using" }
         Assert-True ($text -match '(?m)^namespace Rise\.Shell') 'eigen namespace'
         Assert-True ($text -notmatch 'GetCommandLineArgs|Environment\.CommandLine') 'argumenten van de opdrachtregel komen niet bij de applicaties'
+        Assert-True ($text -match 'FileMode\.CreateNew' -and $text -notmatch 'FileMode\.(Create|OpenOrCreate|Truncate|Append)\b') '--privileges overschrijft nooit een bestand'
+        Assert-Equal 1 ([regex]::Matches($text, 'new FileStream\(path, FileMode\.CreateNew').Count) 'een plek waar de shell een bestand schrijft'
     }
 
     Invoke-ImageTest -Name 'build-shell: het plan bouwt niets' -Action {
@@ -177,11 +179,52 @@ try {
 
     Invoke-ImageTest -Name 'Shell: verkeerd gebruik geeft afsluitcode 2 (zonder de balk te openen)' -Action {
         foreach ($arguments in @(@('extra'), @('--validate', 'extra'), @('--validate', '--root'), @('--root', 'C:\x'), @('--validate', '--bogus'),
-                @('/validate'), @('--VALIDATE'), @('--validate', '--check-files', 'x'), @('-validate'), @('--validate', '--root', 'a', 'b'))) {
+                @('/validate'), @('--VALIDATE'), @('--validate', '--check-files', 'x'), @('-validate'), @('--validate', '--root', 'a', 'b'),
+                @('--privileges'), @('--privileges', 'relatief.txt'), @('--privileges', 'C:\x.txt', 'extra'), @('--PRIVILEGES', 'C:\x.txt'),
+                @('--privileges', ('C:\' + ('a' * 300))), @('--validate', '--privileges', 'C:\x.txt'))) {
             $result = Invoke-Shell -Exe $exe -Arguments $arguments
             Assert-Equal 2 $result.ExitCode ('afsluitcode 2 voor: ' + ($arguments -join ' '))
             Assert-Equal '' $result.Output ('geen uitvoer voor: ' + ($arguments -join ' '))
         }
+    }
+
+    Invoke-ImageTest -Name 'Shell --privileges: schrijft de rechten van het eigen token naar een nieuw bestand, zoals whoami /priv' -Action {
+        $file = Join-Path $workspace ('rechten-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
+        $result = Invoke-Shell -Exe $exe -Arguments @('--privileges', $file)
+        Assert-Equal 0 $result.ExitCode ('afsluitcode: ' + $result.Output + $result.Error)
+        Assert-Equal '' $result.Output 'geen uitvoer'
+        $text = [IO.File]::ReadAllText($file)
+        Assert-True ($text -cmatch '\A[\x0d\x0a\x20-\x7e]+\z') 'ASCII'
+        Assert-True ($text.EndsWith("END`r`n")) 'de slotregel'
+        $lines = @([IO.File]::ReadAllLines($file))
+        Assert-Equal 'RISE-PRIVILEGES 1' $lines[0] 'de kop'
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $ownSid = $identity.User.Value } finally { $identity.Dispose() }
+        Assert-Equal ('sid=' + $ownSid) $lines[1] 'de SID van de gebruiker van het token'
+        $names = @($lines[2..($lines.Count - 2)])
+        Assert-True ($names.Count -ge 1) 'minstens een recht'
+        Assert-Equal $names.Count @($names | Select-Object -Unique).Count 'geen dubbele rechten'
+        Assert-True ($names -contains 'SeChangeNotifyPrivilege') 'elke gebruiker heeft SeChangeNotifyPrivilege'
+
+        # Dezelfde lijst als whoami /priv voor dit proces (het kindproces erft het token).
+        $rows = @(& (Join-Path $env:SystemRoot 'System32\whoami.exe') /priv /fo csv /nh)
+        $listed = @($rows | ForEach-Object { ($_ -split '","')[0].Trim('"') } | Where-Object { $_ -cmatch '\ASe[A-Za-z]+Privilege\z' })
+        Assert-True ($listed.Count -ge 1) 'whoami /priv toont rechten'
+        Assert-Equal (($listed | Sort-Object) -join ',') (($names | Sort-Object) -join ',') 'dezelfde lijst als whoami /priv'
+
+        # De lezer van de aanvalstest accepteert het bestand en weigert het voor een andere gebruiker.
+        $report = ConvertFrom-RisePrivilegeReport -Text $text -UserSid $ownSid
+        Assert-True $report.Valid ('de lezer: ' + $report.Reason)
+        Assert-Equal (($names | Sort-Object) -join ',') (($report.Names | Sort-Object) -join ',') 'de lezer geeft dezelfde namen'
+        Assert-Equal 'report-other-user' (ConvertFrom-RisePrivilegeReport -Text $text -UserSid 'S-1-5-18').Reason 'een andere gebruiker'
+
+        # Een bestaand bestand wordt nooit overschreven; een map die niet bestaat geeft afsluitcode 1.
+        $again = Invoke-Shell -Exe $exe -Arguments @('--privileges', $file)
+        Assert-Equal 1 $again.ExitCode 'een tweede keer: het bestand bestaat al'
+        Assert-Equal $text ([IO.File]::ReadAllText($file)) 'het bestand is ongewijzigd'
+        $missing = Invoke-Shell -Exe $exe -Arguments @('--privileges', (Join-Path $workspace 'bestaat-niet\rechten.txt'))
+        Assert-Equal 1 $missing.ExitCode 'de map bestaat niet'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $workspace 'bestaat-niet'))) 'de shell maakt geen mappen'
     }
 
     Invoke-ImageTest -Name 'Shell --validate: Edge is een platformapplicatie met een vast pad, zonder pakket' -Action {

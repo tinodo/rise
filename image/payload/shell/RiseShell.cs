@@ -13,7 +13,10 @@
 //   RiseShell.exe --validate [--root <map>] [--check-files]
 //                                          controleert profiel, pakketten en plafond zonder scherm;
 //                                          schrijft OK of FAIL met korte codes; afsluitcode 0 of 1
-// Afsluitcodes: 0 klaar, 1 ongeldige invoer, 2 verkeerd gebruik.
+//   RiseShell.exe --privileges <bestand>   voor de aanvalstest: schrijft de rechten van het token van dit proces
+//                                          (dezelfde lijst als whoami /priv) naar een nieuw bestand met een absoluut
+//                                          pad; een bestaand bestand wordt nooit overschreven; afsluitcode 0, 1 of 2
+// Afsluitcodes: 0 klaar, 1 ongeldige invoer (bij --privileges: het token of het bestand lukt niet), 2 verkeerd gebruik.
 // Sluit de shell af, dan eindigt de sessie (het beleid 'Start a program on connection' meldt af).
 
 using System;
@@ -43,6 +46,14 @@ namespace Rise.Shell
             if (args.Length == 0)
             {
                 return RunShell();
+            }
+            if (args[0] == "--privileges")
+            {
+                if (args.Length != 2)
+                {
+                    return 2;
+                }
+                return TokenReport.Write(args[1]);
             }
             if (args[0] != "--validate")
             {
@@ -93,6 +104,133 @@ namespace Rise.Shell
             }
             Application.Run(new ShellForm(result.Apps));
             return 0;
+        }
+    }
+
+    // De rechten van het token van dit proces, naar een nieuw bestand. De aanvalstest draait dit als de tijdelijke student
+    // (een whoami /priv waarvan een geplande taak de uitvoer niet kan vangen) en leest het bestand daarna als SYSTEM.
+    // Het bestand heeft een kop, de SID van de gebruiker van het token, een recht per regel en een slotregel. Een bestaand
+    // bestand wordt nooit overschreven (CreateNew). Er is geen netwerk, geen profiel en geen scherm bij betrokken.
+    internal static class TokenReport
+    {
+        private const int TokenQuery = 0x0008;
+        private const int TokenPrivilegesClass = 3;
+        private const int PrivilegeRemoved = 0x00000004;
+        private const int MaximumPathLength = 240;
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr processHandle, int desiredAccess, out IntPtr tokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetTokenInformation(IntPtr tokenHandle, int informationClass, IntPtr information, int informationLength, out int returnLength);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool LookupPrivilegeName(string systemName, IntPtr luid, StringBuilder name, ref int length);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        internal static int Write(string path)
+        {
+            if (string.IsNullOrEmpty(path) || path.Length > MaximumPathLength || !Path.IsPathRooted(path))
+            {
+                return 2;
+            }
+            List<string> names = ReadPrivilegeNames();
+            if (names == null || names.Count == 0)
+            {
+                return 1;
+            }
+            string sid;
+            try
+            {
+                sid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+            }
+            catch (Exception)
+            {
+                return 1;
+            }
+            StringBuilder text = new StringBuilder();
+            text.Append("RISE-PRIVILEGES 1\r\n");
+            text.Append("sid=").Append(sid).Append("\r\n");
+            foreach (string name in names)
+            {
+                text.Append(name).Append("\r\n");
+            }
+            text.Append("END\r\n");
+            byte[] bytes = Encoding.ASCII.GetBytes(text.ToString());
+            try
+            {
+                using (FileStream stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(bytes, 0, bytes.Length);
+                }
+            }
+            catch (Exception)
+            {
+                return 1;
+            }
+            return 0;
+        }
+
+        // TOKEN_PRIVILEGES: het aantal (4 bytes) en daarna per recht 12 bytes: de LUID (8) en de kenmerken (4). Een recht met
+        // het kenmerk SE_PRIVILEGE_REMOVED telt niet. De namen komen van LookupPrivilegeName, zoals whoami ze toont.
+        private static List<string> ReadPrivilegeNames()
+        {
+            IntPtr token;
+            if (!OpenProcessToken(GetCurrentProcess(), TokenQuery, out token))
+            {
+                return null;
+            }
+            IntPtr buffer = IntPtr.Zero;
+            try
+            {
+                int length;
+                GetTokenInformation(token, TokenPrivilegesClass, IntPtr.Zero, 0, out length);
+                if (length < 4 || length > 65536)
+                {
+                    return null;
+                }
+                buffer = Marshal.AllocHGlobal(length);
+                int size = length;
+                if (!GetTokenInformation(token, TokenPrivilegesClass, buffer, size, out length))
+                {
+                    return null;
+                }
+                int count = Marshal.ReadInt32(buffer, 0);
+                if (count < 0 || 4 + (12 * count) > size)
+                {
+                    return null;
+                }
+                List<string> names = new List<string>();
+                for (int i = 0; i < count; i++)
+                {
+                    int entry = 4 + (12 * i);
+                    if ((Marshal.ReadInt32(buffer, entry + 8) & PrivilegeRemoved) != 0)
+                    {
+                        continue;
+                    }
+                    StringBuilder name = new StringBuilder(128);
+                    int capacity = 128;
+                    if (!LookupPrivilegeName(null, new IntPtr(buffer.ToInt64() + entry), name, ref capacity))
+                    {
+                        return null;
+                    }
+                    names.Add(name.ToString());
+                }
+                return names;
+            }
+            finally
+            {
+                if (buffer != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+                CloseHandle(token);
+            }
         }
     }
 
