@@ -197,13 +197,16 @@ try {
             $entry = @($data.toolRules.tools | Where-Object { ([string] $_.file) -eq $file })[0]
             Assert-True ($null -ne $entry -and $null -ne $entry.PSObject.Properties['toegankelijkheid'] -and $entry.toegankelijkheid -eq $true) "$file is gemarkeerd als toegankelijkheidsprogramma"
         }
-        # Een hulpprogramma zonder originele bestandsnaam heeft een vast pad onder Windows, zonder jokerteken.
+        # Een hulpprogramma zonder originele bestandsnaam heeft een vast pad onder Windows, zonder jokerteken. Alleen een kopie in een
+        # componentmap van WinSxS heeft een * voor de map.
         foreach ($tool in $data.toolRules.tools) {
             if ($null -eq $tool.PSObject.Properties['binaryName']) {
                 Assert-True (@($tool.paths).Count -gt 0) "$($tool.file) heeft geen binaryName en dus een pad"
-                foreach ($path in @($tool.paths)) { Assert-True ($path -match '^%WINDIR%\\[^\*\?]+$') "$($tool.file): $path is een vast pad" }
+                foreach ($path in @($tool.paths)) { Assert-True ($path -match '^%WINDIR%\\[^\*\?]+$' -or $path -match '^%WINDIR%\\WinSxS\\\*\\[^\\\*\?]+$') "$($tool.file): $path is een vast pad" }
             }
         }
+        $pcalua = @($data.toolRules.tools | Where-Object { ([string] $_.file) -eq 'pcalua.exe' })[0]
+        Assert-True (@($pcalua.paths) -contains '%WINDIR%\WinSxS\*\pcalua.exe') 'pcalua.exe is ook geweigerd in de componentmappen van WinSxS (daar heeft het bestand geen naam om op te letten)'
     }
 
     Invoke-ImageTest -Name 'Applicaties van het profiel: hash, uitgever of volledig pad, en de RISE-shell op hash' -Action {
@@ -329,6 +332,8 @@ try {
             @{ Name = 'tool-no-name-no-path'; Pattern = 'geen binaryName en geen paths'; Edit = { param($data) $data.toolRules.tools[0].PSObject.Properties.Remove('binaryName') } }
             @{ Name = 'tool-bad-path'; Pattern = 'verwacht een volledig pad'; Edit = { param($data) $data.toolRules.tools[0] | Add-Member -NotePropertyName paths -NotePropertyValue @('C:\Windows\System32\x.exe') -Force } }
             @{ Name = 'tool-wildcard-path'; Pattern = 'verwacht een volledig pad'; Edit = { param($data) $data.toolRules.tools[0] | Add-Member -NotePropertyName paths -NotePropertyValue @('%WINDIR%\System32\*.exe') -Force } }
+            @{ Name = 'tool-pattern-elsewhere'; Pattern = 'verwacht een volledig pad'; Edit = { param($data) $data.toolRules.tools[0] | Add-Member -NotePropertyName paths -NotePropertyValue @('%WINDIR%\*\cmd.exe') -Force } }
+            @{ Name = 'tool-pattern-two-wildcards'; Pattern = 'verwacht een volledig pad'; Edit = { param($data) $data.toolRules.tools[0] | Add-Member -NotePropertyName paths -NotePropertyValue @('%WINDIR%\WinSxS\*\*.exe') -Force } }
         )
         foreach ($case in $cases) {
             $root = New-PolicyRootCopy -Name $case.Name -Edit $case.Edit
@@ -718,21 +723,25 @@ catch {
         $winRoot = Join-Path $workspace 'win-sim'
         $items = New-Object System.Collections.Generic.List[object]
         $addCopy = {
-            param($Relative, $Expected)
+            param($Relative, $Expected, $Control)
             $target = Join-Path $winRoot $Relative
             New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
             Copy-Item -LiteralPath $source -Destination $target
-            $items.Add([pscustomobject]@{ Label = $Relative; Path = $target; Expected = $Expected })
+            $items.Add([pscustomobject]@{ Label = $Relative; Path = $target; Expected = $Expected; Control = $Control })
         }
         foreach ($folder in $data.windowsFolder.pathExceptions) {
             $relative = ([string] $folder.path).Substring('%WINDIR%\'.Length).TrimEnd('*').TrimEnd('\')
-            & $addCopy ($relative + '\w1.exe') 'Denied'
-            & $addCopy ($relative + '\diep\w2.exe') 'Denied'
+            & $addCopy ($relative + '\w1.exe') 'Denied' 'Allowed'
+            & $addCopy ($relative + '\diep\w2.exe') 'Denied' 'Allowed'
         }
         # Wat ernaast staat, mag wel: ook een map waarvan de naam met een uitgesloten map begint.
         foreach ($relative in 'w3.exe', 'System32\w4.exe', 'System32\spool\w5.exe', 'System32\spool\drivers\x64\w6.exe', 'SysWOW64\w7.exe', 'Microsoft.NET\Framework64\v4.0.30319\w8.exe', 'TempX\w9.exe', 'Tasks2\w10.exe') {
-            & $addCopy $relative 'Allowed'
+            & $addCopy $relative 'Allowed' 'Allowed'
         }
+        # Een hulpprogramma zonder originele bestandsnaam (pcalua.exe) is op pad geweigerd, ook de kopie in een componentmap van WinSxS.
+        # De tegenproef haalt alleen de mappen weg, dus die blijft geweigerd.
+        foreach ($relative in 'System32\pcalua.exe', 'WinSxS\amd64_component_1\pcalua.exe', 'WinSxS\amd64_component_1\r\pcalua.exe') { & $addCopy $relative 'Denied' 'Denied' }
+        foreach ($relative in 'WinSxS\amd64_component_1\other.exe', 'WinSxS\pcalua.exe') { & $addCopy $relative 'Allowed' 'Allowed' }
         $realXml = Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @()
         $realSim = ConvertTo-AppLockerSimulatedXml -Xml $realXml -WindowsRoot $winRoot
         Assert-True ($realSim -notmatch '%WINDIR%|%SYSTEM32%') 'alle macro''s zijn vervangen'
@@ -763,15 +772,20 @@ catch {
             foreach ($answer in $real, $control, $admin) { Assert-True ($null -ne $answer -and $answer.Decision -ne 'FOUT') ('antwoord voor ' + $item.Label + ': ' + $(if ($null -ne $answer) { $answer.Rule } else { 'geen' })) }
             if ($item.Expected -eq 'Denied') {
                 Assert-True ($real.Decision -in 'Denied', 'DeniedByDefault') ($item.Label + ' mag niet starten voor een student, kreeg ' + $real.Decision)
-                Assert-Equal 'Allowed' $control.Decision ($item.Label + ' start wel zonder de uitzonderingen op pad (tegenproef)')
-                $denied++
+                if ($item.Control -eq 'Allowed') {
+                    Assert-Equal 'Allowed' $control.Decision ($item.Label + ' start wel zonder de uitzonderingen op pad (tegenproef)')
+                    $denied++
+                }
+                else {
+                    Assert-True ($control.Decision -in 'Denied', 'DeniedByDefault') ($item.Label + ' blijft ook zonder de mappen geweigerd, kreeg ' + $control.Decision)
+                }
             }
             else {
                 Assert-Equal 'Allowed' $real.Decision ($item.Label + ' mag wel starten voor een student')
             }
             Assert-Equal 'Allowed' $admin.Decision ($item.Label + ' mag voor beheerders')
         }
-        ('METING: ' + $denied + ' kopieen in beschrijfbare mappen geweigerd, ' + ($items.Count - $denied) + ' ernaast toegestaan') | Out-Host
+        ('METING: ' + $denied + ' kopieen in beschrijfbare mappen geweigerd (de tegenproef zonder de uitzonderingen laat ze starten), ' + ($items.Count - $denied) + ' andere kopieen getoetst') | Out-Host
         Assert-Equal (2 * @($data.windowsFolder.pathExceptions).Count) $denied 'twee kopieen per map zijn getoetst'
     }
 

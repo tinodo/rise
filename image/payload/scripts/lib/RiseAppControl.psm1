@@ -642,7 +642,11 @@ function Read-RiseAppLockerData {
         if ($binaryName -match '\\|/') { throw "applocker.json: $file heeft een pad als binaryName; gebruik de originele bestandsnaam." }
         foreach ($toolPath in $toolPaths) {
             $text = [string] $toolPath
-            if ($text -notmatch $macroPattern -or $text -match '[\*\?]|\.\.') { throw "applocker.json: $file heeft het pad '$text'; verwacht een volledig pad onder %WINDIR% of %SYSTEM32%, zonder jokerteken." }
+            # Een pad is volledig en zonder jokerteken. Alleen een bestand in een componentmap van WinSxS mag met een * voor die map.
+            $winsxsPattern = ($text -match '^%WINDIR%\\WinSxS\\\*\\[^\\\*\?]+$')
+            if (-not $winsxsPattern -and ($text -notmatch $macroPattern -or $text -match '[\*\?]|\.\.')) {
+                throw "applocker.json: $file heeft het pad '$text'; verwacht een volledig pad onder %WINDIR% of %SYSTEM32%, zonder jokerteken (alleen %WINDIR%\WinSxS\*\<bestand> mag een *)."
+            }
         }
         $origin = [string] (Get-RiseValue $tool 'origin' '')
         if ($sourceKeys.Count -gt 0 -and ($origin -eq '' -or $sourceKeys -notcontains $origin)) { throw "applocker.json: $file heeft origin '$origin', dat niet in bronnen staat." }
@@ -772,6 +776,14 @@ function Expand-RiseAlMacro {
     if ($Path.StartsWith('%WINDIR%', [System.StringComparison]::OrdinalIgnoreCase)) { return ($windows + $Path.Substring(8)) }
     if ($Path.StartsWith('%SYSTEM32%', [System.StringComparison]::OrdinalIgnoreCase)) { return ($windows + '\System32' + $Path.Substring(10)) }
     return $Path
+}
+
+function Test-RiseAlPathMatch {
+    # Past dit pad op een padvoorwaarde van AppLocker? Het jokerteken * staat voor elke reeks tekens, ook over mappen heen
+    # (gemeten met Test-AppLockerPolicy). Hoofdletters tellen niet.
+    param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [string] $Pattern)
+    $regex = '^' + ([regex]::Escape($Pattern) -replace '\\\*', '.*') + '$'
+    return [regex]::IsMatch($Path, $regex, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
 }
 
 function Get-RiseWritableWindowsFolders {
@@ -1036,7 +1048,7 @@ function Get-RiseAppLockerXml {
                 throw "Applicatie ${path}: staat in $prefix, een map onder Windows waarin gebruikers kunnen schrijven. AppLocker sluit die map uit voor studenten; een regel voor dit pad zou dat omzeilen."
             }
         }
-        if (@($toolExactPaths | Where-Object { $_ -ieq $expandedPath }).Count -gt 0) {
+        if (@($toolExactPaths | Where-Object { Test-RiseAlPathMatch -Path $expandedPath -Pattern $_ }).Count -gt 0) {
             throw "Applicatie ${path}: dit pad is een hulpprogramma dat studenten niet mogen starten."
         }
         $appHash = [string] (Get-RiseValue $app 'Hash' '')

@@ -103,6 +103,11 @@ Invoke-ImageTest -Name 'Live: Edge onder de toegestane lijst in auditmodus (meti
         foreach ($name in $edgeNames) {
             $found = Find-EdgeFile -Name $name
             ('EDGE: ' + $name + ' aanwezig: ' + ($null -ne $found)) | Out-Host
+            if ($null -ne $found) {
+                $signature = Get-AuthenticodeSignature -LiteralPath $found
+                $signer = $(if ($null -ne $signature.SignerCertificate) { 'onderwerp ' + $signature.SignerCertificate.Subject + ' | uitgever van het certificaat ' + $signature.SignerCertificate.Issuer } else { 'geen ondertekenaar' })
+                ('EDGE: handtekening van ' + $name + ': ' + $signature.Status + ' | ' + $signer) | Out-Host
+            }
         }
 
         # De toegestane lijst, zoals de bouw hem maakt, in auditmodus. Er zijn nog geen platformonderdelen vastgesteld.
