@@ -36,9 +36,9 @@ Invoke-ImageTest -Name 'Live: een echt studentenaccount (alleen offline geevalue
     $userName = 'risestu' + [guid]::NewGuid().ToString('N').Substring(0, 8)
     $created = $false
     try {
-        # Een wachtwoord van hoogstens 14 tekens: net user vraagt anders om een bevestiging.
-        $password = 'Rs-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + 'Z9!'
-        $add = Invoke-Net -Arguments @('user', $userName, $password, '/add', '/comment:RISE test (tijdelijk)')
+        # Een geheim van hoogstens 14 tekens: net user vraagt anders om een bevestiging.
+        $accountSecret = 'Rs-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + 'Z9!'
+        $add = Invoke-Net -Arguments @('user', $userName, $accountSecret, '/add', '/comment:RISE test (tijdelijk)')
         Assert-Equal 0 $add.ExitCode ('net user /add: ' + ($add.Output -join ' | '))
         $created = $true
         $details = Invoke-Net -Arguments @('user', $userName)

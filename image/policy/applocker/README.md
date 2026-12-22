@@ -105,7 +105,7 @@ Een uitzondering op een toestemmingsregel geldt alleen voor die ene regel. Een a
 
 - Het beleid van RISE heeft maar één regel voor Everyone met uitzonderingen: die voor de map Windows. De andere regels (applicaties van het profiel, de RISE-shell) hebben er geen, en een toets controleert dat.
 - `Get-RiseAppLockerXml` weigert een applicatie op uitgever en bestandsnaam die ook een hulpprogramma toestaat (zelfde bestandsnaam of een product van een hulpprogramma, ook met een `*`), een uitgever `*` en een jokerteken in de bestandsnaam.
-- Wat niet offline te toetsen is: een applicatie met een **hash** die gelijk is aan die van een hulpprogramma. De generator kent de hash van de hulpprogramma's niet en vergelijkt dus niet. Dat vraagt dat het profiel alleen applicaties noemt die een pakket levert (open punt 4).
+- Wat niet offline te toetsen is: een applicatie met een **hash** die gelijk is aan die van een hulpprogramma. De generator kent de hash van de hulpprogramma's niet en vergelijkt dus niet. Dat vraagt dat het profiel alleen applicaties noemt die een pakket levert (open punt 7).
 - Gemeten met `Test-AppLockerPolicy` (alleen lezen): een kopie van `cmd.exe` in een map die een extra toestemmingsregel voor Everyone dekt, krijgt `Allowed`; de originelen in `System32` blijven `DeniedByDefault`. De toets `Test-AppLockerPolicy.ps1` laat dat zien.
 - `%PROGRAMFILES%\*` dekt op 64-bits Windows zowel `C:\Program Files` als `C:\Program Files (x86)` (beide `Allowed`) en niets in `C:\Windows` (`DeniedByDefault`). Gemeten op de werkplek en op de runner.
 

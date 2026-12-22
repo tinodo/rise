@@ -219,7 +219,7 @@ Invoke-ImageTest -Name 'Live: Edge onder de toegestane lijst in auditmodus (meti
             $fields = Get-EventFields -EventXml $event.ToXml()
             $path = [string] $fields['File Name']
             if ($path -match '(?i)\\Microsoft\\Edge(WebView)?\\Application\\') { continue }
-            $others.Add(('EDGE: ander bestand gemeld | ' + ($path -replace '^.*\\', '') + ' | in ' + (Split-Path -Parent $path).Replace($env:USERPROFILE, '%USERPROFILE%') + ' | geladen door ' + (([string] $fields['Process Name']) -replace '^.*\\', '') +
+            $others.Add(('EDGE: ander bestand gemeld | ' + ($path -replace '^.*\\', '') + ' | in ' + (Split-Path -Parent $path).Replace($env:USERPROFILE, '<profiel>') + ' | geladen door ' + (([string] $fields['Process Name']) -replace '^.*\\', '') +
                     ' | origineel ' + $fields['OriginalFileName'] + ' | product ' + ([string] $fields['ProductName'] -replace '[^\x20-\x7E]', '?') + ' | niveau gevraagd ' + $fields['Requested Signing Level'] + ' / gevalideerd ' + $fields['Validated Signing Level']))
         }
         ('EDGE: andere gemelde bestanden (geen Edge): ' + $others.Count) | Out-Host
