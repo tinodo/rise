@@ -334,7 +334,7 @@ De sectie `appControl` met `mode` (`audit` of `enforced`) staat in het schema en
 
 ### De test-VM
 
-`image/bicep/test-vm.bicep` maakt in de resource group van de run, met de tags van de run: een tijdelijk testnetwerk (VNet, een subnet, een NAT gateway met een Standard publiek IP), een netwerkkaart en de VM. De VM is Gen2 met Trusted Launch (Secure Boot en vTPM), heeft `licenseType` `Windows_Client`, een systeemtoegewezen identiteit waaraan niets is toegewezen, en geen openbaar IP-adres en geen NSG-regel die verkeer van buiten toelaat: er is geen RDP-route. De NAT gateway is er voor het uitgaande verkeer: Run Command en de Entra-join hebben dat nodig, en nieuwe netwerken hebben sinds 31 maart 2026 geen standaard uitgaande verbinding. De schijf en de netwerkkaart gaan met de VM mee weg (`deleteOption`). De VM komt uit de exacte versie in de gallery, nooit `latest`. Er is geen AVD-registratie: er is geen host pool in deze test.
+`image/bicep/test-vm.bicep` maakt in de resource group van de run, met de tags van de run: een tijdelijk testnetwerk (VNet, een subnet met een eigen NSG zonder eigen regels in dezelfde aanvraag, een NAT gateway met een Standard publiek IP), een netwerkkaart en de VM. De VM is Gen2 met Trusted Launch (Secure Boot en vTPM), heeft `licenseType` `Windows_Client`, een systeemtoegewezen identiteit waaraan niets is toegewezen, en geen openbaar IP-adres en geen NSG-regel die verkeer van buiten toelaat: er is geen RDP-route. De NAT gateway is er voor het uitgaande verkeer: Run Command en de Entra-join hebben dat nodig, en nieuwe netwerken hebben sinds 31 maart 2026 geen standaard uitgaande verbinding. De schijf en de netwerkkaart gaan met de VM mee weg (`deleteOption`). De VM komt uit de exacte versie in de gallery, nooit `latest`. Er is geen AVD-registratie: er is geen host pool in deze test.
 
 Het beheerderswachtwoord is willekeurig (32 tekens), staat alleen in het parameterbestand van de uitrol (dat meteen daarna weggaat) en gaat door de lijst met geheimen van `Invoke-AzSafe`. Het komt nergens in het log.
 
@@ -439,7 +439,23 @@ Contributor kan geen sloten schrijven of verwijderen. De `CanNotDelete`-sloten o
 
 Nieuwe netwerken hebben sinds 31 maart 2026 geen standaard uitgaande verbinding meer (nota i5). Het bouwnetwerk heeft daarom een NAT gateway met een Standard publiek IP op beide subnetten, en `defaultOutboundAccess: false`. Het ene subnet is voor de build-VM. Het andere is voor de Container Instance van Image Builder en is gedelegeerd aan `Microsoft.ContainerInstance/containerGroups`.
 
-Learn eist dat het Container Instance-subnet uitgaand 443 en 445 naar internet toelaat en 5986 naar het bouwsubnet, en dat het bouwsubnet 5986 van dat subnet toelaat. Er is geen NSG. Zonder NSG blokkeert niets die verbindingen. Dat is een afleiding en niet gemeten. Voeg een NSG pas toe als de eerste run laat zien dat het nodig is. De netwerkrechten van `id-rise-aib` gelden voor de hele resource group van het netwerk en dekken dus beide subnetten.
+Learn eist dat het Container Instance-subnet uitgaand 443 en 445 naar internet toelaat en 5986 naar het bouwsubnet, en dat het bouwsubnet 5986 van dat subnet toelaat.
+
+Elk subnet krijgt in dezelfde aanvraag als het netwerk een eigen NSG zonder eigen regels. De reden is een beleid dat subnets zonder NSG weigert (in de Azure landing zones: "Subnets should have a Network Security Group", effect Deny). Zo'n beleid weigert het hele netwerk als een subnet bij het aanmaken geen NSG heeft. Een NSG die daarna wordt gekoppeld, komt te laat. De RISE-proef P-15 zag precies dit in een omgeving met dat beleid: elke poging om een netwerk te maken werd geweigerd, 8 keer in het activiteitenlogboek (`Microsoft.Authorization/policies/deny/action` bij `virtualNetworks/write`). Een test (`Test-BuildBicep.ps1`) eist daarom dat elk subnet in elk Bicep-bestand met een netwerk naar een NSG verwijst.
+
+De standaardregels van een NSG laten toe wat Learn eist (verkeer binnen het netwerk, dus 5986, en uitgaand naar internet, dus 443 en 445) en weigeren al het inkomende verkeer van buiten het netwerk. Dat is een afleiding uit de standaardregels (Learn, "Network security groups", paragraaf "Default security rules") en niet gemeten. De eerste echte build moet laten zien dat de Container Instance en de build-VM elkaar bereiken. Voeg alleen eigen regels toe als die stromen open blijven. De netwerkrechten van `id-rise-aib` gelden voor de hele resource group van het netwerk en dekken dus beide subnetten en beide NSG's.
+
+## Beleid van de omgeving
+
+Een subscription onder beheergroepen met beleid (Azure landing zones, de beveiligingsregels van een organisatie) kan de keten raken. Het beleid van de beheergroepen boven een subscription is te lezen met `az policy assignment list --scope /providers/Microsoft.Management/managementGroups/<naam>`, en de regel achter een toewijzing met een GET op de `policyDefinitionId`. Kijk bij elke toewijzing die afdwingt naar het effect `Deny`, `Modify`, `Append` en `DeployIfNotExists`. Drie soorten regels raken deze keten:
+
+| Regel | Wat er gebeurt | Wat de keten doet | Status |
+|---|---|---|---|
+| Subnets moeten een NSG hebben (`Deny`) | Een netwerk met een subnet zonder NSG wordt geweigerd. | De NSG staat in dezelfde aanvraag (zie "Bouwnetwerk"). | Gemeten door proef P-15. |
+| Opslagaccounts zonder sleutels en zonder openbaar netwerk (`Deny` of `Modify`) | Image Builder schrijft zijn logs naar een opslagaccount in de staging-groep (Learn, "Isolated Image Builds"). Zo'n regel kan dat account weigeren, of het aanpassen zodat Image Builder er niet meer bij kan. | Niets: de keten maakt geen opslagaccount en de staging-groep is van Image Builder. | Niet gemeten. De eerste build laat het zien. |
+| Back-up van VM's (`DeployIfNotExists`) | Een VM van een marketplace-image krijgt na ongeveer tien minuten een Recovery Services-vault met een beveiligd item in dezelfde resource group. Zo'n vault blokkeert het verwijderen van die groep. Een VM uit een gallery-image heeft geen uitgever en valt buiten zo'n regel; de build-VM van Image Builder niet. | Niets: de build-VM leeft uren. | Niet gemeten. De opruimstap meldt een staging-groep die blijft staan. |
+
+De keten omzeilt geen beleid. Een uitzondering (een Waiver of een tag die het beleid zelf noemt) is een besluit van de eigenaar van het beleid, niet van de pipeline.
 
 ## Tests
 

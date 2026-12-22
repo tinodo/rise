@@ -1,7 +1,9 @@
 // Test-VM voor de teststap na de build (besluit 15 van het ontwerp).
 // De VM komt uit een versie in de Compute Gallery en volgt de eisen van paragraaf 8: Gen2 met Trusted Launch (Secure Boot en vTPM),
 // licentietype Windows_Client, een systeemtoegewezen identiteit zonder enige rol en geen openbaar IP-adres. Er is geen RDP-route:
-// de VM heeft geen openbaar adres en dit bestand maakt geen NSG-regel die verkeer van buiten toelaat.
+// de VM heeft geen openbaar adres en de NSG van het subnet heeft geen eigen regels, dus geen regel die verkeer van buiten toelaat.
+// De NSG staat in dezelfde aanvraag als het netwerk: een beleid dat subnets zonder NSG weigert (zoals "Subnets should have a Network
+// Security Group" in de Azure landing zones) weigert anders het hele netwerk.
 // De VM krijgt een eigen testnetwerk met een NAT gateway. Run Command en de Entra-join hebben uitgaand verkeer nodig, en een
 // nieuw netwerk heeft sinds 31 maart 2026 geen standaard uitgaande verbinding (Learn). Alles staat in de resource group van de run en
 // verdwijnt met die groep. Er is geen AVD-registratie: deze test heeft geen host pool.
@@ -23,6 +25,7 @@ param subnetName string = 'snet-test'
 param subnetPrefix string = '10.240.0.0/26'
 param natGatewayName string = '${networkName}-nat'
 param publicIpName string = '${networkName}-nat-pip'
+param networkSecurityGroupName string = '${networkName}-${subnetName}-nsg'
 
 param galleryResourceGroup string
 param galleryName string
@@ -77,6 +80,15 @@ resource natGateway 'Microsoft.Network/natGateways@2025-05-01' = if (deployVm) {
   }
 }
 
+resource networkSecurityGroup 'Microsoft.Network/networkSecurityGroups@2025-05-01' = if (deployVm) {
+  name: networkSecurityGroupName
+  location: location
+  tags: tags
+  properties: {
+    securityRules: []
+  }
+}
+
 resource virtualNetwork 'Microsoft.Network/virtualNetworks@2025-05-01' = if (deployVm) {
   name: networkName
   location: location
@@ -93,6 +105,9 @@ resource virtualNetwork 'Microsoft.Network/virtualNetworks@2025-05-01' = if (dep
         properties: {
           addressPrefix: subnetPrefix
           defaultOutboundAccess: false
+          networkSecurityGroup: {
+            id: networkSecurityGroup.id
+          }
           natGateway: {
             id: natGateway.id
           }
