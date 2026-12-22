@@ -1,8 +1,15 @@
 # De bouwketen van het image
 
-Deze map bevat wat de pipeline nodig heeft om een nieuwe imageversie te bouwen. Image Builder maakt het image uit een Marketplace-image van Windows 11 en de bestanden van deze repository. Het resultaat komt in twee Azure Compute Galleries: een primaire en een standby.
+Deze map bevat wat de pipeline nodig heeft om een nieuwe imageversie te bouwen. De build begint met een Marketplace-image van Windows 11 en de bestanden van deze repository. Het resultaat komt in twee Azure Compute Galleries: een primaire en een standby. Er zijn twee bouwmethoden, te kiezen met `buildMethod` in de configuratie:
 
-Status: de keten is niet in Azure uitgevoerd. De tests draaien zonder Azure, met een nep-`az`. Wat daarmee niet is aangetoond, staat onder "Open punten" en bij "Niet vastgesteld" in de paragraaf over de teststap na de build. De eerste Azure-run hoort `mode: check` te zijn: die leest en valideert alleen, maakt niets en kost niets (zie "Controle zonder iets te maken").
+| `buildMethod` | Wat |
+|---|---|
+| `vm` (standaard) | de pipeline bouwt op een eigen bouw-VM in de resource group van de run en stuurt die aan met managed Run Commands. Er is geen Image Builder en geen enkel opslagonderdeel (geen opslagaccount, blob, SAS, file share of private endpoint). Zie "De bouwmethode vm". |
+| `aib` | Azure VM Image Builder: sjabloon, Container Instance, staging-groep en een opslagaccount van de dienst. De sectie `network` is dan verplicht. De voorbeeldconfiguratie is `image/config/rise-test-aib.json`. |
+
+Welke methode een run gebruikt, bepaalt alleen de bouw zelf. De controles vooraf, de galleries, de metadata, de tests na de build, de samenvatting en het opruimen zijn voor beide gelijk. Waar een paragraaf hieronder over Image Builder gaat (sjabloon, staging-groep, `IT_`-groep, bouwnetwerk), geldt ze alleen voor `aib`.
+
+Status: de keten is niet in Azure uitgevoerd. De tests draaien zonder Azure, met een nep-`az`. Wat daarmee niet is aangetoond, staat onder "Open punten", bij "Niet gemeten (bouwmethode vm)" en bij "Niet vastgesteld" in de paragraaf over de teststap na de build. De eerste Azure-run hoort `mode: check` te zijn: die leest en valideert alleen, maakt niets en kost niets (zie "Controle zonder iets te maken").
 
 ## Onderdelen
 
@@ -10,10 +17,12 @@ Status: de keten is niet in Azure uitgevoerd. De tests draaien zonder Azure, met
 |---|---|
 | `.github/workflows/image-build.yml` | de workflow: tests, controles, bouwen, controleren zonder iets te maken of opruimen |
 | `image/bicep/gallery.bicep` | een Compute Gallery met één image-definitie |
-| `image/bicep/build-network.bicep` | het bouwnetwerk met NAT gateway |
-| `image/bicep/image-template.bicep` | het Image Builder-sjabloon |
+| `image/bicep/build-vm.bicep` | de bouw-VM met een eigen netwerk (bouwmethode `vm`) |
+| `image/bicep/build-network.bicep` | het bouwnetwerk met NAT gateway (bouwmethode `aib`) |
+| `image/bicep/image-template.bicep` | het Image Builder-sjabloon (bouwmethode `aib`) |
 | `image/bicep/test-vm.bicep` | de test-VM met een eigen testnetwerk, voor de teststap na de build |
 | `image/build/Invoke-ImageBuild.ps1` | de volgorde van de Azure-stappen (`-Mode build`) en van de controle (`-Mode check`) |
+| `image/build/VmBuild.Lib.ps1` | de bouwmethode `vm`: Run Command, herstarten, Windows Update in passes, extensies via ARM, sysprep, capture en de versies in de galleries |
 | `image/build/ImageCheck.Lib.ps1` | de controle zonder iets te maken: de uitkomst per controle, het schrijfantwoord en de samenvatting |
 | `image/build/Invoke-ImageCleanup.ps1` | opruimen van een run en herstelrun |
 | `image/build/Invoke-AzSafe.ps1` | de enige plek waar `az` wordt aangeroepen, en wat de pipeline van een melding van Azure toont |
@@ -24,8 +33,11 @@ Status: de keten is niet in Azure uitgevoerd. De tests draaien zonder Azure, met
 | `image/build/runcommand/*.ps1` | scripts die Run Command op de test-VM uitvoert (niet in het image en niet in het manifest) |
 | `image/build/post-pack-steps.json` | de stappen na de pakketten (beleid, schil, lockdown) |
 | `image/build/vm/Install-Payload.ps1`, `Install-Packs.ps1`, `Inventory.ps1` | scripts die op de build-VM draaien |
+| `image/build/vm/Update-Windows.ps1`, `Prepare-Capture.ps1` | de scripts van de bouwmethode `vm` voor Windows Update en voor sysprep; de runtime-bijdrage schrijft ze, dit bestand beschrijft het contract (zie "Het contract met de VM-scripts") |
 | `image/tools/Test-Pack.ps1`, `RisePack.Lib.ps1` | de toets van een applicatiepakket |
-| `image/config/rise-test.json` | de configuratie voor het testsubscription |
+| `image/config/rise-test.json` | de configuratie voor het testsubscription (bouwmethode `vm`, met Windows Update) |
+| `image/config/rise-smoke.json` | een rooktest van ongeveer een uur: `vm`, zonder Windows Update, een gallery, met de tests na de build |
+| `image/config/rise-test-aib.json` | dezelfde configuratie voor de bouwmethode `aib`, met de sectie `network` |
 | `image/config/profile-test.json` | het testprofiel van de test-VM (een voorbeeld; de pipeline maakt het uit de configuratie) |
 | `image/schemas/manifest.schema.json` | het schema van het manifest |
 
@@ -41,7 +53,7 @@ De workflow start alleen met `workflow_dispatch`. De environment `azure-proof` l
 | `mode` | `build` bouwt een versie, `check` leest en valideert alleen (niets gemaakt, geen kosten), `cleanup` ruimt achtergebleven objecten op |
 | `cleanup_older_than_hours` | alleen bij `cleanup`; standaard 3; 0 betekent alles van het project |
 
-De configuratie volgt `image/schemas/image-config.schema.json` en bevat alleen namen, geen ID's: de Windows-bron (publisher, offer, sku, versie), de grootte van de build-VM, per gallery de naam, de resource group en de doelregio's met replica's, het netwerk, de lijst met pakketten, `versioning.endOfLifeDays` en de sectie `postBuild` voor de teststap na de build. De regio's staan in de configuratie en niet in de code. De preflight weigert wat geen effect heeft: `office.licensing` mag alleen `user` zijn, want de beleidsbouwer leest de waarde niet en er is geen andere variant. `buildVm.buildTimeoutMinutes` is hoogstens 210 (zie "Tijden").
+De configuratie volgt `image/schemas/image-config.schema.json` en bevat alleen namen, geen ID's: de bouwmethode (`buildMethod`, standaard `vm`), de Windows-bron (publisher, offer, sku, versie), bij `vm` de instellingen van Windows Update (`windowsUpdate.enabled`, standaard `true`, en `windowsUpdate.maxPasses`, standaard 6, hoogstens 12), de grootte van de build-VM, per gallery de naam, de resource group en de doelregio's met replica's, bij `aib` het netwerk (verplicht bij `aib`, bij `vm` niet nodig en niet gelezen), de lijst met pakketten, `versioning.endOfLifeDays` en de sectie `postBuild` voor de teststap na de build. De regio's staan in de configuratie en niet in de code. De preflight weigert wat geen effect heeft: `office.licensing` mag alleen `user` zijn, want de beleidsbouwer leest de waarde niet en er is geen andere variant, en `windowsUpdate.enabled: false` mag alleen bij `vm` (bij `aib` draait het sjabloon Windows Update altijd). `buildVm.buildTimeoutMinutes` is hoogstens 210 (zie "Tijden").
 
 De Azure-job gebruikt de drie secrets van de environment: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` en `AZURE_SUBSCRIPTION_ID`. Er is geen client secret en geen certificaat. De aanmelding gebruikt OpenID Connect via `azure/login`. Of de tests na de build draaien, staat in de configuratie (`postBuild.enabled`) en niet in een omgevingsvariabele. Verder is er een instelling in de omgeving van de scripts:
 
@@ -56,11 +68,11 @@ De Azure-job gebruikt de drie secrets van de environment: `AZURE_CLIENT_ID`, `AZ
 Deze job heeft geen environment en geen toegang tot Azure.
 
 1. `image/tests/Run-AllTests.ps1`.
-2. `Invoke-ImageBuild.ps1 -PreflightOnly`: leest en controleert de configuratie (schema en inhoud), toetst elk pakket met `Test-Pack`, leest de stappen na de pakketten, maakt het manifest en controleert het, controleert de sectie `postBuild` (ook als de tests uit staan), de grens van 20 VM's en het testprofiel, compileert de vier Bicep-bestanden met `bicep build` en maakt de parameters (een proefrun, zonder ze uit te rollen).
+2. `Invoke-ImageBuild.ps1 -PreflightOnly`: leest en controleert de configuratie (schema en inhoud), toetst elk pakket met `Test-Pack`, leest de stappen na de pakketten, maakt het manifest en controleert het, controleert de sectie `postBuild` (ook als de tests uit staan), de grens van 20 VM's en het testprofiel, bij `vm` ook dat `Prepare-Capture.ps1` (en bij Windows Update `Update-Windows.ps1`) in `image/build/vm` staan, compileert de vijf Bicep-bestanden met `bicep build` en maakt de parameters (een proefrun, zonder ze uit te rollen).
 
 ### Azure (job `azure`, `mode: build`)
 
-De job start na goedkeuring van de eigenaar. Er draait nooit meer dan één Azure-run tegelijk (`concurrency: rise-azure`, zonder annuleren).
+De job start na goedkeuring van de eigenaar. Er draait nooit meer dan één Azure-run tegelijk (`concurrency: rise-azure`, zonder annuleren). De stappen 1 tot en met 7 zijn voor beide bouwmethoden gelijk; bij `vm` leest stap 2 alleen de providers `Microsoft.Compute` en `Microsoft.Network`, is er in stap 3 en 5 geen bouwnetwerk en vervangen de stappen uit "De bouwmethode vm" de stappen 8 tot en met 10 (stap 10 begint daar met de versies in de galleries, die de bouw zelf maakt).
 
 1. Controles op de run: de ref is `refs/heads/main`, de commit-SHA is 40 tekens, `HEAD` is die commit en de werkmap is schoon.
 2. Controle van de resource providers `Microsoft.VirtualMachineImages`, `Microsoft.Compute`, `Microsoft.KeyVault`, `Microsoft.Storage`, `Microsoft.Network`, `Microsoft.ContainerInstance` en `Microsoft.ManagedIdentity` (Learn). De workflow leest alleen (`az provider show`). Staat er een niet op `Registered` of is de staat niet te lezen, dan stopt de run met een melding die alle providers noemt, nog voor er iets is gemaakt. Registreren doet de eenmalige installatie, nooit de workflow.
@@ -90,7 +102,9 @@ Een job op een door GitHub gehoste runner draait hoogstens 360 minuten. De getal
 
 De run kent zijn einde (`DeadlineUtc`). Elke wachtlus (de build, de replicatie, de VM-agent en de probe) stopt met een fout als de volgende pauze voorbij dat einde gaat. De wachttijd voor de build is hoogstens wat er nog over is; bij die limiet annuleert de run de build. Een test-VM die dan nog bestaat, verwijdert de run zelf (`finally`) en anders de opruimstap.
 
-Het opruimen annuleert eerst een build die nog draait (`az image builder cancel`) en wacht op een eindstatus voordat het sjabloon wordt verwijderd: een sjabloon dat wordt verwijderd terwijl de build draait, laat de build-VM en de staging-groep achter. Een build in de staat `Canceling` krijgt geen tweede aanvraag. Is er na de wachttijd geen eindstatus, dan blijft het sjabloon (en de groep van de run) staan en faalt de stap; de herstelrun ruimt het later op.
+Bij de bouwmethode `vm` is `buildVm.buildTimeoutMinutes` de tijd vanaf het maken van de bouw-VM tot en met `generalize`; elke stap op de VM krijgt hoogstens wat er van die tijd en van de bouwstap over is, en een overschrijding stopt de build, verwijdert de bouw-VM en maakt niets in de galleries. Het wachten op de replicatie van de versies komt daarna en is begrensd door het einde van de run (255 minuten), niet door `buildTimeoutMinutes`. Reken voor een eerste volledige run met Windows Update en twee galleries op 2 tot 6 uur (de replicatie kan uren duren; de tweede gallery wordt pas gekopieerd als de eerste klaar is). Past dat niet in de 255 minuten, dan stopt de run zichzelf, is de bouw-VM weg en kan een versie nog repliceren: de herstelrun en de galleries tonen wat er staat. Een eerste rooktest zonder Windows Update en met een gallery (`image/config/rise-smoke.json`) kost ongeveer een uur.
+
+Het opruimen annuleert eerst een build die nog draait (`az image builder cancel`) en wacht op een eindstatus voordat het sjabloon wordt verwijderd: een sjabloon dat wordt verwijderd terwijl de build draait, laat de build-VM en de staging-groep achter. Een build in de staat `Canceling` krijgt geen tweede aanvraag. Is er na de wachttijd geen eindstatus, dan blijft het sjabloon (en de groep van de run) staan en faalt de stap; de herstelrun ruimt het later op. Bij de bouwmethode `vm` is er geen sjabloon, geen Container Instance en geen `IT_`-groep: de opruimstap verwijdert de VM's in de groep van de run (de bouw-VM met zijn schijf en netwerkkaart, en de test-VM's) en daarna de groep, en meldt dat er geen sjabloon was.
 
 ### Valideren voor het uitrollen
 
@@ -120,9 +134,9 @@ Dit is de eerste Azure-run: gratis, en zonder iets te maken. De run leest en val
 | Zonder Azure | dezelfde controles als de job `offline`: configuratie, pakketten, manifest, Bicep | `bicep build` |
 | Aanmelding en leesrechten | de aanmelding met OpenID Connect werkt en de identiteit kan de resource groups van het subscription lezen (alleen het aantal komt in het log) | `az group list` |
 | Resource providers | de zeven providers staan op `Registered` | `az provider show` |
-| Resource groups | de groepen van de galleries, van het bouwnetwerk (modus `own`) en van de identiteit (`rg-rise-aib-we`) bestaan en zijn van de installatie: de naam begint met `rg-rise`, de tag `rise-owner=rise` staat erop en bij een gallery of het bouwnetwerk ook `rise-purpose` (`gallery` of `image-network`). Bestaat een groep maar klopt dat niet, dan is de controle `mislukt` en wordt er niets naartoe gevalideerd. | `az group show` |
-| Sloten (P-12) | naam en niveau van de sloten op de twee gallery-groepen en de netwerkgroep, alleen lezen. Een gallery-groep zonder `CanNotDelete` en een slot op de netwerkgroep krijgen een opmerking. Dat is geen fout. | `az lock list` |
-| Validatie | elke gallery in haar eigen groep, het bouwnetwerk in de netwerkgroep en het Image Builder-sjabloon in de groep van de identiteit | `az deployment group validate` |
+| Resource groups | de groepen van de galleries, van het bouwnetwerk (alleen `aib`, modus `own`) en van de identiteit (`rg-rise-aib-we`) bestaan en zijn van de installatie: de naam begint met `rg-rise`, de tag `rise-owner=rise` staat erop en bij een gallery of het bouwnetwerk ook `rise-purpose` (`gallery` of `image-network`). Bestaat een groep maar klopt dat niet, dan is de controle `mislukt` en wordt er niets naartoe gevalideerd. | `az group show` |
+| Sloten (P-12) | naam en niveau van de sloten op de twee gallery-groepen en (bij `aib`) de netwerkgroep, alleen lezen. Een gallery-groep zonder `CanNotDelete` en een slot op de netwerkgroep krijgen een opmerking. Dat is geen fout. | `az lock list` |
+| Validatie | elke gallery in haar eigen groep; bij `aib` ook het bouwnetwerk in de netwerkgroep en het Image Builder-sjabloon in de groep van de identiteit; bij `vm` geen van die twee, maar `build-vm.bicep` in de groep van de identiteit, met de exacte Marketplace-versie die de controle eerst leest en een willekeurig wachtwoord dat nergens wordt gebruikt | `az vm image show`, `az deployment group validate` |
 | Schrijfantwoord | mag de identiteit van de workflow in de groepen schrijven? Zie hieronder. | afgeleid uit de validaties |
 
 Elke controle heeft een van deze uitkomsten:
@@ -139,11 +153,104 @@ De run is rood als een controle `mislukt` is. `niet beantwoord` is geen fout maa
 
 **Mag de identiteit schrijven?** Dat is te beantwoorden zonder te schrijven met `az deployment group validate` op de gallery-groepen en de netwerkgroep. Learn zegt dat validate ook toetst of de aanroeper de resources in het sjabloon mag maken of wijzigen (`Preflight: Server-side validation before deployment`). Weigert Azure de uitrol wegens ontbrekende rechten, dan is het antwoord `mislukt` en noemt de samenvatting de groep en de rolactie. Weigert Azure niets, dan is het `gelukt`. Dat is een toets vooraf (best effort) en geen bewijs dat schrijven lukt. Learn zegt dat een preflight-controle op tenant- of managementgroepscope roltoewijzingen die via een managementgroep zijn geërfd niet altijd herkent, terwijl de echte uitrol ze wel eerbiedigt. Voor een uitrol in een resource group staat dat er niet. Of de preflight de roltoewijzingen van `id-rise-proof` herkent, is niet vastgesteld.
 
-**Wat deze run niet laat zien.** Of `id-rise-aib` (de identiteit van Image Builder) echt werkt: haar rechten zijn alleen in een echte build te zien. Verder het quotum en de beschikbaarheid van VM-maten, en de test-VM en de tests na de build.
+**Wat deze run niet laat zien.** Bij `aib`: of `id-rise-aib` (de identiteit van Image Builder) echt werkt: haar rechten zijn alleen in een echte build te zien. Bij `vm` is die identiteit niet nodig, maar ook dan geldt: of de bouw-VM start, of Run Command werkt, of sysprep slaagt en of de capture lukt, toont alleen een echte build (zie "Niet gemeten (bouwmethode vm)"). Verder het quotum en de beschikbaarheid van VM-maten, en de test-VM en de tests na de build.
 
-**Alleen lezen, ook in de code.** Zolang de controle draait, weigert `Invoke-AzSafe` elke opdracht die niet lezen of valideren is (`Enable-AzSafeCheckOnly`). De controle gebruikt vijf opdrachten: `group list`, `group show`, `provider show`, `lock list` en `deployment group validate`. Een test controleert dat dit de enige opdrachten zijn die uitgaan, en dat de helper `group create`, `deployment group create`, `image builder run`, `vm run-command invoke` en de andere schrijfopdrachten weigert.
+**Alleen lezen, ook in de code.** Zolang de controle draait, weigert `Invoke-AzSafe` elke opdracht die niet lezen of valideren is (`Enable-AzSafeCheckOnly`). De controle gebruikt vijf opdrachten: `group list`, `group show`, `provider show`, `lock list` en `deployment group validate`, en bij `vm` ook `vm image show` (de exacte Marketplace-versie, alleen lezen). Een test controleert dat dit de enige opdrachten zijn die uitgaan, en dat de helper `group create`, `deployment group create`, `image builder run`, `vm run-command invoke` en de andere schrijfopdrachten weigert.
 
 **De samenvatting** (`$GITHUB_STEP_SUMMARY`) heeft de uitkomst, een tabel met per controle `gelukt`, `mislukt` of `niet beantwoord` en een toelichting, de sloten, de rolacties die Azure weigerde, wat de controle niet laat zien, de volgende stap en de telling voor het budget: `RISE-BUDGET vms=0 eur=0.00`. Er staan geen ID's in.
+
+## De bouwmethode vm
+
+`buildMethod: vm` is de standaard. De pipeline bouwt dan zelf op een bouw-VM, zonder Image Builder. De reden (besluit van de eigenaar, 22 december 2026): Image Builder maakt een opslagaccount zonder firewall in de `IT_`-groep en gebruikt Azure Files (Learn, "Troubleshoot Azure VM Image Builder"), en de regels van een subscription kunnen de build-VM in de `IT_`-groep van buitenaf wijzigen. Een omgeving die elk opslagaccount dichtzet, past daar niet bij. De bouwmethode `vm` gebruikt **geen enkel onderdeel van `Microsoft.Storage`**: geen opslagaccount, blob, SAS, file share of private endpoint, en bij Run Command nooit een `scriptUri`, `outputBlobUri` of `errorBlobUri`. Een test (`Test-BuildBicep.ps1`) eist dat er in de Bicep-bestanden van deze methode geen opslagwoorden staan, en `Test-BuildVm.ps1` dat geen `az`-aanroep en geen script er een noemt. De boot diagnostics van de VM zijn de beheerde variant (zonder opslagaccount van ons).
+
+### De stappen van een run
+
+`Invoke-VmImageBuild` (in `VmBuild.Lib.ps1`) doet na de controles en de groep van de run:
+
+| Stap | Wat |
+|---|---|
+| Marketplace-versie | `az vm image show` geeft de exacte versie voor `latest` (of de vaste versie uit de configuratie), en de image moet Gen2 zijn. De versie komt in de samenvatting, in de tags van de bouw-VM en als tag `rise-source-version` op elke imageversie. |
+| bouw-VM | `build-vm.bicep` (eerst gevalideerd, dan uitgerold) in de groep van de run: een eigen VNet met een subnet met een eigen NSG zonder regels in dezelfde aanvraag (zie "Bouwnetwerk"), een NAT gateway met een Standard publiek IP, een netwerkkaart zonder openbaar IP, `defaultOutboundAccess: false`, Windows 11 uit de Marketplace met de exacte versie van hierboven, `licenseType: Windows_Client`, een schijf en netwerkkaart met `deleteOption: Delete`, een willekeurig beheerderswachtwoord (nooit in een log, op dezelfde manier als bij de test-VM) en geen identiteit, geen extensie en geen opslag. Het beveiligingstype is standaard (zie hieronder). |
+| VM-agent en boottijd | wachten tot de VM-agent `Ready` is en de boottijd vastleggen (`RISE-BOOT`). |
+| de stappen van besluit 13 | dezelfde geordende lijst als de customizers van `image-template.bicep` (`Get-ImageBuildStepList`; `Test-BuildBicep.ps1` toetst dat namen, soorten en volgorde gelijk zijn): `restart-before-updates`, `windows-update`, `restart-after-updates`, `verify-windows-build`, `file-install-payload`, `install-payload`, `install-packs`, `file-install-payload-final`, `install-payload-final`, en de stappen na de pakketten (`shell`, `policy`, `firstboot`, `lockdown`, elk als File- en PowerShell-stap). Een herstart is `az vm restart`; een File-stap downloadt in de VM; een PowerShell-stap draait als Run Command, als SYSTEM; Windows Update draait in passes. |
+| extensies | zie "Extensies die het beleid op de bouw-VM zet". |
+| vastleggen | extensies nog eens weg, `Prepare-Capture.ps1` (sysprep), de extensies controleren, `az vm deallocate`, wachten op `PowerState/deallocated`, `az vm generalize`. |
+| versies | een versie met `--virtual-machine` in de eerste gallery, wachten op `Succeeded` en op de replicatie, dan de kopie voor de tweede gallery. Zie "De versies". |
+| de VM weg | de bouw-VM wordt expliciet verwijderd, ook na een fout (`finally`), voor de metadata, de tests en de samenvatting. |
+| daarna | einddatum en bronversie als tag, de tests na de build, de samenvatting en het opruimen: zoals bij `aib`. |
+
+De duur van elke stap staat in de samenvatting, met het aantal Run Commands en het grootste script.
+
+### Run Command: managed in plaats van `invoke`
+
+De keuze volgt uit Learn ("Run scripts in a Windows VM in Azure using managed Run Commands" en de pagina over de oorspronkelijke Run Command). De oorspronkelijke actie (`az vm run-command invoke`, wat de test-VM gebruikt) kan een lopend script niet annuleren, heeft hoogstens 90 minuten, en geeft een resultaat dat van de uitgaande verbinding van de VM afhangt. Een managed Run Command is een resource van de VM en biedt een eigen time-out per script, asynchrone uitvoering en lange scripts (uren), en de staat staat in de instance view van de resource. Daarom gebruikt de bouwmethode `vm` managed Run Commands:
+
+- `az vm run-command create --script @<bestand> --timeout-in-seconds <n> --async-execution true --no-wait`, daarna `show --expand instanceView` pollen (elke 20 seconden) en na het lezen `delete --yes --no-wait`. Er staan hoogstens 25 Run Commands per VM (Learn); de pipeline verwijdert elk na het lezen, ook na een fout, en de tests toetsen dat er na elke stap en na de hele run geen blijft staan.
+- Alleen een inline script in een bestand, nooit een URL en nooit een blob. De pipeline weigert een script met tekens buiten ASCII en een script van meer dan 200000 tekens (Learn noemt geen plafond; de grens is een eigen veiligheid). Het inline deel blijft klein: een bestand voor de VM komt via een File-stap, waarin de VM het zelf downloadt van `raw.githubusercontent.com` bij de vaste commit en de SHA-256 controleert (drie pogingen; een andere controlesom verwijdert het bestand en stopt de build).
+- **Slagen betekent drie dingen:** `executionState` is `Succeeded`, `exitCode` is 0 en de laatste regel van de uitvoer is `EXIT=0`. `provisioningState` `Succeeded` zegt niets over het script (Learn). Elk script heeft hetzelfde omhulsel: het schrijft `RISE-BOOT` (de boottijd bij begin en einde), `RISE-STEP` (de naam en de afsluitcode) en als allerlaatste regel `EXIT=<code>`. Een uitvoer zonder die regel geldt als onderbroken.
+- Run Command geeft hoogstens de laatste 4 KB uitvoer terug (Learn). De scripts schrijven daarom een korte resultaatregel (`RISE-WU`, `RISE-CAPTURE`, `RISE-FOLDERS`) vlak voor `EXIT=`. Bij een mislukte stap toont het log de laatste regels van de VM, zonder ID's en zonder het wachtwoord.
+- **Een herstart gebeurt nooit binnen een Run Command en nooit gelijktijdig met er een.** Er draait een command per boot. De herstart doet de orchestrator (`az vm restart`), die wacht op een veranderde boottijd én een VM-agent die `Ready` is, en dan pas het volgende command start. Een script dat zelf een herstart veroorzaakt of een VM die onverwacht herstart (de boottijd verschilt van die van de sessie of van het begin van het script) laat de stap mislukken. Wat Run Command doet als de VM midden in een script herstart, staat niet in Learn; de opzet vermijdt het daarom.
+
+### Windows Update
+
+`Update-Windows.ps1 -Apply -ExcludeTitle <patronen> -Limit <n>` draait een pas (zoeken, downloaden, installeren) en schrijft als laatste resultaatregel `RISE-WU {"installed":N,"failed":M,"remaining":R,"rebootRequired":true|false}`. De pipeline herhaalt na een herstart tot `remaining` 0 is en geen herstart meer nodig is, hoogstens `windowsUpdate.maxPasses` keer (standaard 6) en binnen de tijd van de bouw. Een pas die niets installeert terwijl er nog iets te doen is, een ontbrekende resultaatregel en een overschreden aantal passes laten de build mislukken; `failed` groter dan 0 is een waarschuwing. De uitgesloten titels zijn `*Preview*` en `*Feature update*`. Met `windowsUpdate.enabled: false` slaat de build de stap en de herstarten eromheen over (een rooktest). Daarna controleert `verify-windows-build` het buildnummer, zoals hierboven beschreven.
+
+### Het contract met de VM-scripts
+
+De runtime-bijdrage schrijft `image/build/vm/Update-Windows.ps1` en `Prepare-Capture.ps1`; de pipeline bouwt tegen dit contract, en de tests gebruiken een nep van beide. Ontbreekt `Prepare-Capture.ps1` (of, met Windows Update, `Update-Windows.ps1`), dan stopt de preflight met een melding. Zodra ze er zijn, roept de pipeline ze aan met de URL bij de vaste commit en de SHA-256 die `ImageBuild.Lib.ps1` berekent: dezelfde werkwijze als bij de stappen na de pakketten.
+
+`Prepare-Capture.ps1 -Apply` legt sysprep vast, zo:
+
+- Het controleert dat er geen herstart wacht, maakt een tijdelijk lokaal beheerdersaccount (het wachtwoord ontstaat in het script en komt nooit in een uitvoer) en voert `sysprep.exe /oobe /generalize /quiet /quit` uit in een verhoogde geplande taak als dat account. Learn zegt dat sysprep niet onder het SYSTEM-account mag draaien, ook niet via Task Scheduler of PSExec ("Sysprep Overview"), en dat `/mode:vm` alleen voor identieke hardware is (de opties van de opdrachtregel).
+- Het wacht tot de `ImageState` `IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE` bereikt is (hoogstens ongeveer 20 minuten; bij een gestopt proces zonder die staat meldt het een fout met de laatste regels van `Panther\setuperr.log`), ruimt dan de taak, het account en het profiel op en schrijft de laatste resultaatregel `RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}`.
+- De VM sluit zelf **niet** af. De pipeline legt daarna `az vm deallocate` op, wacht tot de power state `deallocated` is (hoogstens 15 minuten) en doet `az vm generalize`. "Stopped" is nooit bewijs: alleen die resultaatregel telt, met `ok` waar en precies die `state`. Een andere uitkomst laat de build mislukken, zonder deallocate en zonder versie.
+- De bouw-VM heeft een eigen beheerdersaccount (`risebuilder`). Het account moet na `Prepare-Capture.ps1` niet in het image zitten. De test-VM controleert dat (zie "Image-controle op de test-VM"). Dat de runtime-bijdrage het account in het script verwijdert, is een aanname van deze keten; het is niet gemeten.
+
+### Extensies die het beleid op de bouw-VM zet
+
+Het beleid van de omgeving kan op de bouw-VM Guest Configuration en een systeemidentiteit zetten (de rij "Extensies en identiteiten door beleid" onder "Beleid van de omgeving"). Zo'n extensie hoort niet in het image. De pipeline:
+
+- leest de extensies (`az vm extension list` en de instance view) en verwijdert alles wat niet van ons is, **via ARM** (`az vm extension delete`), nooit met een Run Command. Van ons is alleen de Run Command-extensie (de naam bevat `RunCommand`): dat is platformsoftware die de RISE-engine op elke examen-VM ook gebruikt, en de pipeline heeft haar nodig;
+- wacht tot de instance view ze niet meer toont en de VM-agent weer `Ready` is, wacht dan 60 seconden en kijkt nog eens, voor het geval het beleid ze terugzet. Komt er een terug, dan verwijdert de pipeline ze opnieuw, hoogstens drie keer; daarna stopt de build met een duidelijke fout en wordt er niets gepubliceerd;
+- doet dat **voor de eerste stap met pakketten**, **vlak voor `Prepare-Capture.ps1`** (dan ook met een controle dat er geen map van een extensie met bestanden in `C:\Packages\Plugins` staat; zo'n map zou in het image komen, en de build stopt als ze er na vijf minuten nog is) en **na `Prepare-Capture.ps1` en vóór `deallocate`** (alleen via ARM; na sysprep draait er geen Run Command meer). De samenvatting noemt per moment wat er stond en wat is verwijderd;
+- kan een systeemidentiteit die het beleid zet niet verwijderen met de toegestane opdrachten. Dat de identiteit na generalize niet in het image komt, is niet gemeten.
+
+### Het beveiligingstype: standaard, geen Trusted Launch
+
+De bouw-VM is Gen2 met het standaard beveiligingstype: `build-vm.bicep` laat `securityProfile` weg. Learn ("Trusted launch", de paragraaf over Trusted Launch-images) zegt dat een capture van een Trusted Launch-VM de VM guest state bevat, een imagedefinitie met `SecurityType` `TrustedLaunch` vraagt en alleen Trusted Launch-VM's geeft. Een standaard-Gen2-bron in een `TrustedLaunchSupported`-definitie (wat `gallery.bicep` maakt) laat beide toe, en dat is ook de route van Image Builder. De test-VM blijft Trusted Launch (Secure Boot en vTPM) en komt uit de gallery-versie. Omdat een subscription Trusted launch als standaard kan instellen (`TrustedLaunchByDefaultPreview`), leest de pipeline na de uitrol `securityProfile.securityType`: is het `TrustedLaunch`, dan stopt de build voordat er een stap draait. Kan het type niet worden gelezen, dan is dat een waarschuwing.
+
+### De versies
+
+- Eerst **een** versie in de eerste gallery, met `az sig image-version create --virtual-machine <ID van de bouw-VM>`. De regio van de bouw-VM staat altijd in `--target-regions` (vorm `regio=aantal`; Learn: de thuisregio van de bron). De versie krijgt `--exclude-from-latest true` en de tags van de run (met `rise-source-version`); het versienummer is het volgende `jjjj.m.n` en de einddatum zet de pipeline na de build, zoals bij `aib`. De aanroep gebruikt `--no-wait`: de pipeline leest zelf `provisioningState` en `ReplicationStatus` van elke doelregio (`az sig image-version show --expand ReplicationStatus`) tot alles `Succeeded` en `Completed` is of de tijd op is.
+- Dan pas de tweede gallery, met `--image-version <ID van de eerste versie>` en `--replication-mode Full`: een kopie van de eerste versie, niet een tweede capture van de VM. Twee `--virtual-machine`-captures tegelijk gebeuren nooit.
+- De versies blijven `excludeFromLatest` tot de tests slagen, en de test-VM gebruikt de resource-ID van de versie, nooit `latest`. De pipeline zet `excludeFromLatest` na de tests niet om: de goedkeuring van een versie is een besluit van de eigenaar (zie "Open punten").
+- Een versie die `Failed` wordt, niet gemaakt kan worden of niet op tijd klaar is, stopt de build. De pipeline annuleert geen versie; de samenvatting toont de staat per gallery en de gallery's staan buiten de groep van de run, dus het opruimen raakt ze niet.
+
+### Image-controle op de test-VM
+
+De tests na de build hebben een extra stap, `image-controle`, een goedkope Run Command op de test-VM (alleen cmdlets en `net.exe`, dus ook in Constrained Language Mode). Een afwijking laat de test mislukken (de versie komt niet op de goedgekeurde lijst); wat niet te lezen was, is `niet gemeten` en geeft een waarschuwing. De samenvatting noemt elk punt apart:
+
+1. de computernaam is nieuw (de naam van de uitrol, niet die van de bouw-VM);
+2. het beheerdersaccount van de bouw (`risebuilder`) staat niet in de lokale gebruikers en niet in de groep Administrators;
+3. er is geen ander lokaal account of lid van Administrators dan de ingebouwde accounts, het beheerdersaccount van de test-VM en wat `postBuild.allowedLocalUsers` toestaat (zo valt ook het tijdelijke sysprep-account op);
+4. in `C:\Packages\Plugins` staat geen map van Guest Configuration of een andere beleidsextensie die ouder is dan de uitrol van de VM (de Run Command-extensie en de Entra-join mogen);
+5. de service `cdrom` heeft `Start` 1.
+
+### Niet gemeten (bouwmethode vm)
+
+Niets hiervan is in Azure gedraaid. De eerste echte run toont het.
+
+- **Run Command over een herstart heen.** De opzet herstart nooit binnen een command, dus wat Run Command bij een herstart doet, is niet nodig en niet gemeten. Of een command dat vlak voor een herstart is gelezen en verwijderd, geen restanten achterlaat, ook niet.
+- **De vorm van `az vm run-command show`.** De pipeline leest `instanceView.executionState`, `exitCode`, `output` en `error`, en kent zowel de platte vorm als de vorm met `properties`. Welke vorm de CLI geeft en of `--expand instanceView` precies zo heet, is gelezen in de referentie en niet uitgevoerd. Of de Run Command-extensie in `az vm extension list` verschijnt (en onder welke naam), en het pad `C:\Packages\Plugins\<uitgever>.<type>`, zijn aannames.
+- **Sysprep als tijdelijk beheerdersaccount na de lockdown.** De lockdown past gebruikersrechten aan; of een tijdelijk lokaal account daarna nog een geplande taak kan draaien en sysprep kan starten, controleert de runtime-bijdrage in `Prepare-Capture.ps1`. De werkelijke duur van sysprep is niet gemeten.
+- **Capture van een standaard-Gen2-VM naar een imagedefinitie met `TrustedLaunchSupported`**, en of de versie daarna als Trusted Launch-VM start (dat toont de test-VM).
+- **De kopie naar de tweede gallery** met `--image-version` en `--replication-mode Full`: de vlaggen staan in de referentie van Azure CLI; dat de kopie uit de eerste versie slaagt terwijl die nog repliceert of al klaar is, is niet gemeten. De pipeline wacht tot de eerste versie klaar is.
+- **`--no-wait` met zelf pollen** van de versie, en dat `ReplicationStatus` per regio zo heet als de pipeline leest (de weergavenaam van de regio wordt kleine letters zonder spaties).
+- **Beheerde boot diagnostics** (zonder opslagaccount) en `enableAutomaticUpdates: false` op de bouw-VM: of de omgeving ze toelaat, en of de laatste instelling invloed heeft op de Windows Update-API, is niet gemeten.
+- **Het beleid.** Wat het beleid van de omgeving op de bouw-VM zet (extensies, identiteit), en hoe snel het terugkomt, is gelezen en niet gemeten. De wachttijd van 60 seconden is een aanname.
+- **`TrustedLaunchByDefaultPreview`.** Of het subscription Trusted launch als standaard instelt, is niet gelezen; de pipeline leest het resultaat na de uitrol.
+- **De tijd.** Een eerste volledige run duurt naar schatting 2 tot 6 uur en kan de 255 minuten van de run overschrijden; wat de replicatie van twee galleries kost, is niet gemeten.
+- **Een echte AVD-aanmelding als examenstudent** is pas gemeten na de eerste echte VM-ronde. Een probe als SYSTEM bewijst niet dat een student kan aanmelden.
 
 ## Geen ID's en geen vrije tekst in het log
 
@@ -152,7 +259,7 @@ De uitvoer van deze pipeline staat in het log van een publieke repository. Een f
 Elke `az`-aanroep loopt via `Invoke-AzSafe.ps1`. Het script:
 
 - geeft altijd `--subscription` en `--only-show-errors` mee en weigert `az login`, `az account` en een eigen `--subscription`;
-- staat alleen de opdrachten toe die de keten nodig heeft: lezen, uitrollen, het sjabloon uitvoeren, annuleren en verwijderen, de groepen van de run beheren en voor de test-VM de opdrachten `vm get-instance-view`, `vm run-command invoke`, `vm restart`, `vm delete` en `vm list`. Bij uitrollen mogen alleen `create`, `show` en `validate` in een resource group; verwijderen, annuleren, what-if en uitrollen op een ander niveau niet. Sloten mag de keten alleen lezen (`lock list`): een slot maken of verwijderen is geweigerd. Rollen en `az provider register` horen er niet bij. Alleen de woorden vóór de eerste optie tellen als opdracht, zodat een waarde achter een optie nooit voor een deel van de opdracht doorgaat;
+- staat alleen de opdrachten toe die de keten nodig heeft: lezen, uitrollen, het sjabloon uitvoeren, annuleren en verwijderen, de groepen van de run beheren en voor de test-VM de opdrachten `vm get-instance-view`, `vm run-command invoke`, `vm restart`, `vm delete` en `vm list`. Voor de bouwmethode `vm` komen daar `vm run-command create`, `show` en `delete` (managed Run Commands), `vm extension list` en `delete`, `vm deallocate`, `vm generalize`, `vm image show` en `sig image-version create` bij. Een onbekend woord erachter (`vm extension set`, `vm run-command update`, `vm capture`) is geweigerd, en bij de controle gaat alleen `vm image show` door. Bij uitrollen mogen alleen `create`, `show` en `validate` in een resource group; verwijderen, annuleren, what-if en uitrollen op een ander niveau niet. Sloten mag de keten alleen lezen (`lock list`): een slot maken of verwijderen is geweigerd. Rollen en `az provider register` horen er niet bij. Alleen de woorden vóór de eerste optie tellen als opdracht, zodat een waarde achter een optie nooit voor een deel van de opdracht doorgaat;
 - kent een modus alleen lezen en valideren (`Enable-AzSafeCheckOnly`) die de controle (`mode: check`) aanzet. Dan gaan alleen `group exists`, `group list`, `group show`, `deployment group show`, `deployment group validate`, `provider show`, `lock list`, `image builder show`, `show-runs` en `list`, `sig image-version list` en `show`, `resource list`, `monitor activity-log list`, `vm get-instance-view` en `vm list` door. Elke andere opdracht weigert de helper, ook als hij anders mag;
 - vangt stdout en stderr op en toont nooit de ruwe uitvoer. Van een mislukte aanroep leest `Get-AzSafeErrorInfo` alleen: de foutcodes die op de lijst `$script:KnownAzureErrorCodes` staan (de codes uit Learn, "Troubleshoot common Azure deployment errors", en een paar gebruikelijke van Resource Manager, Compute en Network) en de Entra-foutnummers (`AADSTS` met cijfers); de namen van rolacties (`Microsoft.Compute/virtualMachines/write`), alleen bij een weigering; een paar eigenschappen van het sjabloon in een vaste vorm (de naam van een onbekende eigenschap en het type, het pad, de regel en de kolom, de HTTP-status); en een soort fout die de pipeline zelf afleidt (`Timeout`, `ConnectionError`, `ValidationNotSupported`, `CliInternalError`). Een code die niet op de lijst staat, wordt alleen geteld (`2 andere foutcode(s) niet getoond`). Zonder iets herkenbaars blijft een vaste zin over. Een code die voor een diagnose nodig blijkt, komt op de lijst, met een test;
 - vervangt elke GUID (ook zonder streepjes) door `<id>` in alles wat de pipeline schrijft;

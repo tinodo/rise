@@ -118,6 +118,7 @@ function New-VmFake {
         DeallocatePolls = 1
         PowerStateAfterCapture = 'PowerState/running'
         DeleteVmFails = $false
+        GroupDeleteStays = $false
         ValidateFails = ''
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
@@ -198,7 +199,11 @@ function Invoke-FakeCommand {
             return New-Answer -Json $(if ($vm.Groups.ContainsKey($name) -and $vm.Groups[$name]) { 'true' } else { 'false' })
         }
         'group create' { $vm.Groups[(Get-OptionValue -Arguments $Arguments -Name '--name')] = $true; return $null }
-        'group delete' { $vm.Groups[(Get-OptionValue -Arguments $Arguments -Name '--name')] = $false; return $null }
+        'group delete' {
+            if ($o.GroupDeleteStays) { return $null }
+            $vm.Groups[(Get-OptionValue -Arguments $Arguments -Name '--name')] = $false
+            return $null
+        }
         'group show' {
             $name = Get-OptionValue -Arguments $Arguments -Name '--name'
             if (-not ($vm.Groups.ContainsKey($name) -and $vm.Groups[$name])) { return New-Answer -ExitCode 3 -Error "ERROR: (ResourceGroupNotFound) Resource group '$name' could not be found." }
@@ -1100,6 +1105,113 @@ try {
             [IO.File]::WriteAllText($update, $updateText)
             [IO.File]::WriteAllText($capture, $captureText)
         }
+    }
+
+    # --- Mode check, opruimen en kosten bij de bouwmethode vm ---
+
+    Invoke-ImageTest -Name 'Check (vm): alleen lezen en valideren, de bouw-VM wordt in de groep van de identiteit gevalideerd, er is geen bouwnetwerk en er staan geen ID''s of wachtwoorden in de samenvatting' -Action {
+        $allowed = @('group list', 'provider show', 'group show', 'lock list', 'deployment group validate', 'vm image show')
+        $run = Invoke-VmRun -Name 'c1' -Mode check
+        Assert-Equal '' $run.Error "de controle slaagt (fout: '$($run.Error)')"
+        foreach ($command in @($script:Calls | Select-Object -Unique)) {
+            Assert-True ($allowed -contains $command) "alleen lezen en valideren: $command"
+        }
+        Assert-Equal 2 @($script:Calls | Where-Object { $_ -eq 'provider show' }).Count 'twee providers: Compute en Network'
+        $groupsShown = @(for ($i = 0; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'group show') { Get-OptionValue -Arguments $script:CallArgs[$i] -Name '--name' } })
+        Assert-True ((($groupsShown | Sort-Object) -join ',') -eq 'rg-rise-aib-we,rg-rise-gallery-primary,rg-rise-gallery-standby') 'de galleries en de groep van de identiteit, geen bouwnetwerk'
+        $byName = @{}
+        for ($i = 0; $i -lt $script:Calls.Count; $i++) {
+            if ($script:Calls[$i] -ne 'deployment group validate') { continue }
+            $byName[(Get-OptionValue -Arguments $script:CallArgs[$i] -Name '--name')] = Get-OptionValue -Arguments $script:CallArgs[$i] -Name '--resource-group'
+        }
+        Assert-Equal 3 $byName.Count 'drie validaties: twee galleries en de bouw-VM'
+        Assert-Equal 'rg-rise-aib-we' $byName['rise-check-buildvm-1234567890'] 'build-vm.bicep wordt in de groep van de identiteit gevalideerd, die al bestaat'
+        Assert-True (@($byName.Keys | Where-Object { $_ -match 'aibnet|template' }).Count -eq 0) 'geen validatie van een bouwnetwerk of een Image Builder-sjabloon'
+        Assert-Equal 0 @($script:Vm.Deployments).Count 'er is niets uitgerold'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $run.Directory -Filter '*buildvm*.parameters.json' -ErrorAction SilentlyContinue).Count 'het parameterbestand met het wachtwoord is verwijderd'
+        $summary = $run.Summary
+        Assert-True ($summary -match '\*\*Uitkomst: gelukt\.\*\* Gelukt: \d+, mislukt: 0, niet beantwoord: 0 ') 'alle controles zijn gelukt'
+        Assert-True ($summary -match 'Validatie van de bouw-VM \(build-vm\.bicep\) in rg-rise-aib-we') 'de samenvatting noemt de validatie van de bouw-VM'
+        Assert-True ($summary -match 'Exacte versie van de Marketplace-image gelezen') 'de exacte Marketplace-versie is gelezen'
+        Assert-True ($summary -notmatch 'id-rise-aib|Image Builder-sjabloon|bouwnetwerk') 'geen controle van de rechten voor Image Builder en geen bouwnetwerk'
+        Assert-True ($summary -match 'RISE-BUDGET vms=0 eur=0\.00') 'er is niets gemaakt en er zijn geen kosten'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) 'geen ID''s in de samenvatting en het log'
+
+        $fail = Invoke-VmRun -Name 'c2' -Mode check -Option @{ ValidateFails = 'rise-check-buildvm-1234567890' }
+        Assert-True ($fail.Error -match 'De controle is mislukt') 'een fout in build-vm.bicep valt in de controle op'
+        Assert-True ($fail.Summary -match 'InvalidTemplate') 'met de reden uit Azure'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -notin $allowed }).Count 'ook bij een mislukte controle alleen lezen en valideren'
+        $gen1 = Invoke-VmRun -Name 'c3' -Mode check -Option @{ Generation = 'V1' }
+        Assert-True ($gen1.Error -match 'De controle is mislukt') 'een Gen1-image valt in de controle op'
+        Assert-True ($gen1.Summary -match 'geen Gen2') 'met de reden'
+        Assert-Equal 2 @($script:Calls | Where-Object { $_ -eq 'deployment group validate' }).Count 'zonder exacte versie wordt de bouw-VM niet gevalideerd'
+    }
+
+    Invoke-ImageTest -Name 'Opruimen (vm): de bouw-VM gaat expliciet weg, dan de groep van de run; er is geen sjabloon en geen IT_-groep, en blijft de groep staan, dan mislukt de stap met de kosten erbij' -Action {
+        $clock = { $script:Now = $script:Now.AddSeconds(5); $script:Now }
+        $sleep = { param($s) $script:Now = $script:Now.AddSeconds($s) }
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-clean-vm.md'
+        New-VmFake
+        Set-FakeAz
+        $script:Now = $baseTime
+        $script:Vm.Groups[$runGroup] = $true
+        $script:Vm.Exists = $true
+        $captured = Invoke-Capture -Action { Invoke-RunCleanup -RunId '1234567890' -WaitMinutes 45 -Sleep $sleep -Clock $clock }
+        Assert-Equal '' $captured.Error "het opruimen slaagt (fout: '$($captured.Error)')"
+        $calls = @($script:Calls)
+        $vmDelete = [array]::IndexOf($calls, 'vm delete')
+        $groupDelete = [array]::IndexOf($calls, 'group delete')
+        Assert-True ($vmDelete -ge 0 -and $groupDelete -gt $vmDelete) 'eerst de bouw-VM, dan de groep'
+        Assert-Equal 0 @($calls | Where-Object { $_ -like 'image builder*' -and $_ -ne 'image builder list' }).Count 'geen sjabloon om te annuleren of te verwijderen'
+        Assert-Equal $runGroup (Get-OptionValue -Arguments $script:CallArgs[$groupDelete] -Name '--name') 'alleen de groep van deze run'
+        Assert-True (-not $script:Vm.Exists -and -not $script:Vm.Groups[$runGroup]) 'de VM en de groep zijn weg'
+        $summary = Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Raw
+        Assert-True ($summary -match 'Opruimen van de VM''s en de resource group van de run: geslaagd') 'de samenvatting zegt dat het opruimen slaagde'
+        Assert-True ($summary -match 'expliciet verwijderd: 1 \(vm-risebuild\)') 'de bouw-VM is expliciet verwijderd'
+        Assert-True ($summary -match 'Er stond geen Image Builder-sjabloon in de groep') 'en de samenvatting legt uit waarom er geen sjabloon is'
+        Assert-True ($summary -notmatch 'slot op de resource group') 'zonder sjabloon geen verwijzing naar het slot van het bouwnetwerk'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $captured.Output))) 'geen ID''s'
+
+        New-VmFake -Options @{ DeleteVmFails = $true }
+        Set-FakeAz
+        $script:Now = $baseTime
+        $script:Vm.Groups[$runGroup] = $true
+        $script:Vm.Exists = $true
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-clean-vm2.md'
+        $captured = Invoke-Capture -Action { Invoke-RunCleanup -RunId '1234567890' -WaitMinutes 45 -Sleep $sleep -Clock $clock }
+        Assert-Equal '' $captured.Error 'een VM die niet expliciet weggaat, houdt het opruimen niet tegen: de groep gaat er mee weg'
+        $summary = Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Raw
+        Assert-True ($summary -match 'NIET expliciet verwijderd: VM vm-risebuild') 'de VM wordt genoemd'
+
+        New-VmFake -Options @{ GroupDeleteStays = $true }
+        Set-FakeAz
+        $script:Now = $baseTime
+        $script:Vm.Groups[$runGroup] = $true
+        $script:Vm.Exists = $true
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-clean-vm3.md'
+        $captured = Invoke-Capture -Action { Invoke-RunCleanup -RunId '1234567890' -WaitMinutes 2 -Sleep $sleep -Clock $clock }
+        Assert-True ($captured.Error -match 'achtergebleven') 'een groep die blijft staan laat de stap mislukken'
+        $summary = Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Raw
+        Assert-True ($summary -match 'Opruimen van de VM''s en de resource group van de run: NIET geslaagd') 'de samenvatting zegt dat het niet slaagde'
+        Assert-True ($summary -match 'met de bouw-VM en zijn schijf, staat nog\. Dat kost geld') 'en dat het geld kost'
+        Assert-True ($summary -notmatch 'Container Instance blokkeren') 'zonder sjabloon geen tekst over de Container Instance'
+    }
+
+    Invoke-ImageTest -Name 'Kosten (vm): de bouw-VM met zijn netwerk telt mee in de schatting en in de telling voor het budget; een run maakt hoogstens 20 VM''s' -Action {
+        $none = Get-RunCostEstimate -BuildStarted $true -BuildVmSize 'Standard_D4ds_v5' -BuildMinutes 120
+        $network = Get-RunCostEstimate -BuildStarted $true -BuildVmSize 'Standard_D4ds_v5' -BuildMinutes 120 -BuildNetworkMinutes 120
+        Assert-Equal 1 $network.VmCount 'de bouw-VM telt als een VM'
+        Assert-True ($network.VmEur -gt 0 -and $network.VmEur -eq $none.VmEur) 'de prijs van de D4ds_v5 uit de configuratie'
+        Assert-True ($none.NetworkEur -eq 0 -and $network.NetworkEur -gt 0) 'de NAT gateway en het openbare IP-adres tellen alleen mee als de pipeline ze maakte'
+        Assert-True ($network.Eur -gt $none.Eur) 'het totaal is hoger met het netwerk'
+        $withTest = Get-RunCostEstimate -BuildStarted $true -BuildVmSize 'Standard_D4ds_v5' -BuildMinutes 120 -BuildNetworkMinutes 120 -TestVms @(@{ Size = 'Standard_D4s_v5'; Minutes = 30 }, @{ Size = 'Standard_D4s_v5'; Minutes = 30 })
+        Assert-Equal 3 $withTest.VmCount 'de bouw-VM en twee test-VM''s'
+        Assert-True ($withTest.Eur -gt $network.Eur) 'de test-VM''s tellen mee'
+        $notStarted = Get-RunCostEstimate -BuildStarted $false -BuildVmSize 'Standard_D4ds_v5'
+        Assert-Equal 0 $notStarted.VmCount 'zonder start geen VM en geen kosten'
+        Assert-Equal 0.0 $notStarted.Eur 'geen kosten'
+        Assert-Equal 20 (Assert-VmBudget -TestVmCount 19) 'de bouw-VM en 19 test-VM''s zijn precies 20'
+        Assert-Throws { Assert-VmBudget -TestVmCount 20 } '21 VM''s' 'meer dan 20 VM''s per run wordt geweigerd'
     }
 }
 finally {
