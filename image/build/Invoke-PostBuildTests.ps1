@@ -64,6 +64,7 @@ function Invoke-TestVmCycle {
         Probe = $null
         Acceptance = $null
         Evidence = $null
+        Hygiene = $null
         FirstBootState = @()
         Restarted = $false
         TimeToReadySeconds = $null
@@ -114,6 +115,7 @@ function Invoke-TestVmCycle {
             throw "De VM-agent van de test-VM was na $($script:AgentTimeoutMinutes) minuten niet Ready (laatste status: $($agent.Status))."
         }
 
+
         if ($Settings.EntraJoin) {
             $result.Stage = 'entra-join'
             [void] (Invoke-TimedStep -Steps $steps -Name 'entra-join' -Clock $clock -Action {
@@ -163,6 +165,23 @@ function Invoke-TestVmCycle {
         $result.Probe = $final.Probe
         if ($final.Kind -eq 'ready') {
             $result.TimeToReadySeconds = [int] ((& $clock) - $started).TotalSeconds
+        }
+
+        # De controle van het image (computernaam, bouwaccounts, extensies, cdrom en de resten van het vastleggen: geen map rise-* onder Users en
+        # de probe-check captureLeftoverProfile). Een map van een extensie telt alleen als hij ouder is dan
+        # de uitrol van deze VM, dus het tijdstip van de controle doet er niet toe. Een afwijking is een mislukte test.
+        $result.Stage = 'image-controle'
+        $deployedUtc = $started
+        $result.Hygiene = Invoke-TimedStep -Steps $steps -Name 'image-controle' -Clock $clock -Action {
+            Get-TestVmHygiene -Session $session -Plan $Plan -Settings $Settings -DeployedUtc $deployedUtc -Probe $final.Probe
+        }
+        foreach ($point in @($result.Hygiene.Points)) {
+            if ($point.State -eq 'afwijking') {
+                $problems.Add("Controle van het image, $($point.Name): $($point.Detail).")
+            }
+        }
+        if (@($result.Hygiene.Points | Where-Object { $_.State -eq 'niet gemeten' }).Count -gt 0) {
+            $warnings.Add('Een deel van de controle van het image is niet gemeten; zie de punten in de samenvatting.')
         }
 
         if ($Mode -eq 'audit') {

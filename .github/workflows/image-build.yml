@@ -1,7 +1,8 @@
 name: Image build (Azure)
 
-# Bouwt een nieuwe imageversie met Image Builder (mode build), ruimt achtergebleven objecten op (mode cleanup) of controleert alleen de
-# installatie en de sjablonen (mode check).
+# Bouwt een nieuwe imageversie (mode build) met een eigen bouw-VM zonder Image Builder (buildMethod vm, de standaard) of met Image Builder
+# (buildMethod aib), ruimt achtergebleven objecten op (mode cleanup) of controleert alleen de installatie en de sjablonen (mode check).
+# Welke bouwmethode een run gebruikt, staat in de configuratie; de stappen van deze workflow zijn voor beide gelijk.
 # Mode check leest en valideert alleen: er wordt niets gemaakt en er zijn geen kosten. Draai die eerst, voordat een build draait.
 # De Azure-job start pas na goedkeuring van de eigenaar in de environment azure-proof. Die environment laat alleen
 # de branch main toe, dus deze workflow draait alleen na een merge. Er is geen opgeslagen wachtwoord: de aanmelding

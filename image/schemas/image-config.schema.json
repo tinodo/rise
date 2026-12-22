@@ -4,9 +4,25 @@
   "description": "Alles wat per instelling verschilt. Regio's, versies en aantallen zijn instellingen en staan niet in de code. Geen subscription-, tenant- of client-ID's in dit bestand: die komen uit de GitHub-secrets van de environment.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "imageDefinition", "windows", "buildVm", "galleries", "network", "packs", "edge"],
+  "required": ["schemaVersion", "imageDefinition", "windows", "buildVm", "galleries", "packs", "edge"],
+  "anyOf": [
+    {
+      "description": "Bij buildMethod aib is de sectie network verplicht; bij vm (de standaard, ook als de sleutel ontbreekt) is ze niet nodig. Bewust geschreven met not en anyOf in plaats van if en then: de oudere Test-Json-versies negeren if.",
+      "required": ["network"]
+    },
+    {
+      "not": {
+        "required": ["buildMethod"],
+        "properties": { "buildMethod": { "enum": ["aib"] } }
+      }
+    }
+  ],
   "properties": {
     "schemaVersion": { "enum": [1] },
+    "buildMethod": {
+      "description": "vm (standaard): de pipeline bouwt op een eigen bouw-VM en stuurt die aan met Run Command, zonder Image Builder en zonder opslagonderdeel van ons (geen opslagaccount, blob, SAS, bestandsshare of private endpoint); de sectie network is dan niet nodig. aib: Azure VM Image Builder (sjabloon, Container Instance, staging-groep en een opslagaccount van de dienst); de sectie network is dan verplicht.",
+      "enum": ["vm", "aib"]
+    },
     "imageDefinition": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,78}$"
@@ -22,6 +38,23 @@
         "version": { "type": "string", "minLength": 1 }
       }
     },
+    "windowsUpdate": {
+      "description": "Windows Update tijdens de build. Alleen voor buildMethod vm: de stap draait in passes met een herstart ertussen tot er niets meer te installeren is. Bij aib voert het sjabloon Windows Update altijd uit.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "Standaard true. Met false slaat de build Windows Update en de herstarten eromheen over, bijvoorbeeld voor een eerste rooktest.",
+          "type": "boolean"
+        },
+        "maxPasses": {
+          "description": "Het hoogste aantal passes (zoeken, downloaden en installeren). Standaard 6. Is er daarna nog iets te installeren, dan mislukt de build.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12
+        }
+      }
+    },
     "buildVm": {
       "type": "object",
       "additionalProperties": false,
@@ -30,7 +63,7 @@
         "size": { "type": "string", "minLength": 1 },
         "osDiskSizeGB": { "type": "integer", "minimum": 64, "maximum": 1024 },
         "buildTimeoutMinutes": {
-          "description": "Hoe lang Image Builder aan de build mag werken. Het maximum van 210 past in de bouwstap van de workflow (270 minuten, zie image/build/README.md): 15 minuten voor de voorbereiding, 30 minuten voor de verdeling en de controle erna en 15 minuten voor het opruimen en de samenvatting.",
+          "description": "Hoe lang de build aan de bouw-VM mag werken (bij vm: vanaf het maken van de VM tot en met generalize; bij aib: de tijdslimiet van Image Builder). Het maximum van 210 past in de bouwstap van de workflow (270 minuten, zie image/build/README.md): 15 minuten voor de voorbereiding, 30 minuten voor de verdeling en de controle erna en 15 minuten voor het opruimen en de samenvatting.",
           "type": "integer",
           "minimum": 30,
           "maximum": 210
@@ -68,7 +101,7 @@
       }
     },
     "network": {
-      "description": "own: Image Builder gebruikt twee subnets die een mens aanwijst (build en Container Instance), met uitgaande verbinding via NAT of een firewall. managed: Image Builder maakt zelf een netwerk.",
+      "description": "Alleen voor buildMethod aib (verplicht daar). own: Image Builder gebruikt twee subnets die een mens aanwijst (build en Container Instance), met uitgaande verbinding via NAT of een firewall. managed: Image Builder maakt zelf een netwerk. Bij vm maakt de pipeline een eigen netwerk in de resource group van de run en wordt deze sectie niet gelezen.",
       "type": "object",
       "additionalProperties": false,
       "required": ["mode"],
@@ -162,6 +195,13 @@
           "type": "string",
           "maxLength": 2048,
           "pattern": "^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(/[^\\s]*)?$"
+        },
+        "allowedLocalUsers": {
+          "description": "Optioneel. Namen van lokale gebruikers die het image bewust bevat, naast de ingebouwde accounts en het beheerdersaccount van de test-VM. De controle van het image op de test-VM telt elke andere lokale gebruiker of beheerder als afwijking (het tijdelijke sysprep-account en het beheerdersaccount van de bouw horen er niet te zijn).",
+          "type": "array",
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$" }
         }
       }
     }

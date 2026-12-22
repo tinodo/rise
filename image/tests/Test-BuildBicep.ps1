@@ -26,7 +26,7 @@ function New-TestParameterSet {
     param([object] $Config, [int] $RunAttempt = 1, [string[]] $DiskControllerTypes = @('SCSI'), [object[]] $PostPackSteps = @())
 
     if ($null -eq $Config) {
-        $Config = Read-ImageConfig -Path 'image/config/rise-test.json'
+        $Config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
     }
     $manifest = '{"schemaVersion":1,"commit":"' + $sha + '","generatedUtc":"2026-12-21T20:00:00Z","files":[]}'
     return New-ImageBuildParameters -Config $Config -RunId '1234567890' -RunAttempt $RunAttempt -Repository 'tinodo/rise' `
@@ -37,7 +37,7 @@ function New-TestParameterSet {
 Invoke-ImageTest -Name 'Bicep: elk bestand compileert met bicep build' -Action {
     $bicep = Get-Command bicep -ErrorAction SilentlyContinue
     $files = @(Get-ChildItem -LiteralPath $bicepDirectory -Filter '*.bicep' -File)
-    Assert-True ($files.Count -eq 4) 'vier Bicep-bestanden: gallery, build-network, image-template en test-vm'
+    Assert-True ($files.Count -eq 5) 'vijf Bicep-bestanden: gallery, build-network, image-template, build-vm en test-vm'
     if ($null -eq $bicep) {
         'SKIP: bicep ontbreekt op deze machine. De test draait wel in CI (Bicep staat op de runner).' | Out-Host
         return
@@ -61,9 +61,10 @@ Invoke-ImageTest -Name 'Bicep: de gegenereerde parameters passen bij de paramete
     $gallery = Get-BicepParameter -Path (Join-Path $bicepDirectory 'gallery.bicep')
     $network = Get-BicepParameter -Path (Join-Path $bicepDirectory 'build-network.bicep')
     $testVm = Get-BicepParameter -Path (Join-Path $bicepDirectory 'test-vm.bicep')
+    $buildVm = Get-BicepParameter -Path (Join-Path $bicepDirectory 'build-vm.bicep')
     Assert-True ($template.Count -ge 20) 'de parameters van het sjabloon zijn gelezen'
 
-    $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+    $config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
     $settings = Get-PostBuildSettings -Config $config
     $plan = @(Get-TestVmPlan -Config $config -Settings $settings)[0]
     $sample = 'Voorbeeld' + '-wachtwoord-1'
@@ -71,10 +72,12 @@ Invoke-ImageTest -Name 'Bicep: de gegenereerde parameters passen bij de paramete
         Plan = $plan; Settings = $settings; ImageDefinitionName = $config.imageDefinition; ImageVersion = '2026.12.2'
         Tags = $set.RunResourceGroupTags; ProfileJson = '{}'; AdminPassword = $sample
     }
+    $buildVmKeys = @((New-BuildVmParameters -Config $config -Tags $set.RunResourceGroupTags -SourceVersion '26200.1.1' -AdminPassword $sample).Keys)
     $pairs = @(
         @{ Name = 'sjabloon'; Declared = $template; Supplied = @($set.Template.Keys) },
         @{ Name = 'gallery'; Declared = $gallery; Supplied = @($set.Galleries[0].Parameters.Keys) },
         @{ Name = 'netwerk'; Declared = $network; Supplied = @($set.Network.Parameters.Keys) },
+        @{ Name = 'bouw-VM'; Declared = $buildVm; Supplied = $buildVmKeys },
         @{ Name = 'test-VM (fase VM)'; Declared = $testVm; Supplied = @((New-TestVmParameters @vmArguments -Phase Vm).Keys) },
         @{ Name = 'test-VM (fase Entra)'; Declared = $testVm; Supplied = @((New-TestVmParameters @vmArguments -Phase Entra).Keys) }
     )
@@ -157,7 +160,7 @@ Invoke-ImageTest -Name 'Parameters: namen, tags, regio''s en uitvoer per gallery
 }
 
 Invoke-ImageTest -Name 'Parameters: netwerk managed laat het netwerk weg en SCSI is de standaard' -Action {
-    $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+    $config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
     $config.network = [pscustomobject]@{ mode = 'managed' }
     $set = New-TestParameterSet -Config $config
     Assert-True ($null -eq $set.Network) 'geen netwerk bij mode managed'
@@ -224,7 +227,7 @@ Invoke-ImageTest -Name 'Bicep: elk subnet heeft in dezelfde aanvraag een NSG (be
         Assert-Equal $subnets $groups "$($file.Name): elk subnet verwijst in dezelfde aanvraag naar een NSG"
         Assert-True ($text -match 'Microsoft\.Network/networkSecurityGroups@') "$($file.Name): de NSG staat in dit bestand"
     }
-    Assert-Equal 2 $withNetwork 'het bouwnetwerk en het testnetwerk zijn gecontroleerd'
+    Assert-Equal 3 $withNetwork 'het bouwnetwerk, het netwerk van de bouw-VM en het testnetwerk zijn gecontroleerd'
 }
 
 Invoke-ImageTest -Name 'Versienummer: jjjj.m.n zonder voorloopnul, over beide galleries' -Action {
@@ -240,9 +243,9 @@ Invoke-ImageTest -Name 'Versienummer: jjjj.m.n zonder voorloopnul, over beide ga
 }
 
 Invoke-ImageTest -Name 'Configuratie: het voorbeeld voor het testsubscription en de regels van de controle' -Action {
-    $text = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test.json') -Raw
+    $text = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test-aib.json') -Raw
     Assert-True (-not (Test-TextContainsGuid -Text $text)) 'de configuratie noemt geen ID''s'
-    $config = Read-ImageConfig -Path 'image/config/rise-test.json' -CheckPacks
+    $config = Read-ImageConfig -Path 'image/config/rise-test-aib.json' -CheckPacks
     Assert-Equal 'rg-rise-gallery-primary' $config.galleries[0].resourceGroup 'primaire gallery'
     Assert-Equal 'rise_exam_standby' $config.galleries[1].name 'reservegallery'
     Assert-Equal 'rg-rise-aibnet' $config.network.resourceGroup 'netwerkgroep'
@@ -261,13 +264,13 @@ Invoke-ImageTest -Name 'Configuratie: het voorbeeld voor het testsubscription en
         @{ Pattern = 'office\.licensing .volume. heeft geen effect'; Change = { param($c) $c.office.licensing = 'volume' } }
     )
     foreach ($mutation in $mutations) {
-        $copy = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test.json') -Raw | ConvertFrom-Json
+        $copy = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test-aib.json') -Raw | ConvertFrom-Json
         & $mutation.Change $copy
         $json = $copy | ConvertTo-Json -Depth 10
         Assert-Throws { Assert-ImageConfig -ConfigText $json -CheckPacks } $mutation.Pattern "de configuratie weigert: $($mutation.Pattern)"
     }
-    $user = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test.json') -Raw | ConvertFrom-Json
-    Assert-Equal 'user' $user.office.licensing 'rise-test.json kiest de enige variant die effect heeft'
+    $user = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test-aib.json') -Raw | ConvertFrom-Json
+    Assert-Equal 'user' $user.office.licensing 'rise-test-aib.json kiest de enige variant die effect heeft'
     $user.PSObject.Properties.Remove('office')
     Assert-ImageConfig -ConfigText ($user | ConvertTo-Json -Depth 10) -CheckPacks
     Assert-True $true 'zonder de sectie office is de configuratie geldig'
@@ -402,6 +405,158 @@ Invoke-ImageTest -Name 'Wachtlus: het einde van de bouwstap gaat voor, en een ru
     $script:ticks = 0
     $free = Invoke-WithPolling -Probe { $script:ticks++; [pscustomobject]@{ Done = ($script:ticks -ge 3); Value = $script:ticks } } -TimeoutSeconds 600 -IntervalSeconds 60 -Sleep $fakeSleep -Clock $fakeClock
     Assert-True (-not $free.TimedOut) 'na het wissen van het einde geldt alleen de eigen limiet weer'
+}
+
+Invoke-ImageTest -Name 'Bicep: de bouw-VM is Gen2 zonder Trusted Launch, zonder identiteit en zonder route van buiten' -Action {
+    $text = (Get-Content -LiteralPath (Join-Path $bicepDirectory 'build-vm.bicep') | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+    Assert-True ($text -notmatch 'securityProfile|securityType|TrustedLaunch|uefiSettings|secureBootEnabled|vTpmEnabled') 'geen Trusted Launch: een capture daarvan past niet bij TrustedLaunchSupported en geeft alleen Trusted Launch-VM''s'
+    Assert-True ($text -match "licenseType: 'Windows_Client'") 'licentietype Windows_Client'
+    Assert-True ($text -notmatch 'identity:') 'de bouw-VM heeft geen identiteit'
+    Assert-True ($text -notmatch 'Microsoft\.Authorization') 'geen enkele rol'
+    Assert-True ($text -notmatch 'extensions@|Microsoft\.Compute/virtualMachines/extensions') 'de bouw-VM krijgt geen extensies van ons'
+    Assert-True ($text -match 'Microsoft\.Network/natGateways') 'NAT gateway voor het uitgaande verkeer'
+    Assert-True ($text -match 'defaultOutboundAccess: false') 'geen standaard uitgaande verbinding'
+    Assert-True ($text -match 'Microsoft\.Network/networkSecurityGroups') 'het subnet krijgt een NSG'
+    Assert-True ($text -match 'securityRules: \[\]') 'de NSG heeft geen eigen regels'
+    Assert-True ($text -notmatch "access: 'Allow'") 'geen regel die verkeer van buiten toelaat'
+    Assert-Equal 0 @([regex]::Matches($text, 'publicIPAddress\b')).Count 'de netwerkkaart verwijst niet naar een openbaar IP-adres'
+    Assert-Equal 2 @([regex]::Matches($text, "deleteOption: 'Delete'")).Count 'de schijf en de netwerkkaart verdwijnen met de VM'
+    Assert-True ($text -match 'version: imageVersion' -and $text -notmatch '/latest|''latest''') 'de Marketplace-versie komt van de pipeline, nooit latest'
+    Assert-True ($text -match 'publisher: imagePublisher' -and $text -match 'offer: imageOffer' -and $text -match 'sku: imageSku') 'de Marketplace-image komt uit de configuratie'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $bicepDirectory 'build-vm.bicep') -Raw) -match '@secure\(\)[^\r\n]*\r?\n(@description[^\r\n]*\r?\n)?param adminPassword string') 'het wachtwoord is een secure parameter'
+    Assert-True ($text -match 'diskSizeGB: osDiskSizeGB == 0 \? null : osDiskSizeGB') 'de grootte van de schijf komt uit de configuratie'
+    Assert-True ($text -match "securityType: 'TrustedLaunch'" -eq $false) 'de bouw-VM kent geen securityType'
+    $testVm = (Get-Content -LiteralPath (Join-Path $bicepDirectory 'test-vm.bicep') | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+    Assert-True ($testVm -match "securityType: 'TrustedLaunch'" -and $testVm -match 'secureBootEnabled: true' -and $testVm -match 'vTpmEnabled: true') 'de test-VM blijft een Trusted Launch-VM met Secure Boot en vTPM'
+}
+
+Invoke-ImageTest -Name 'Bicep: de bouwmethode vm heeft geen opslagonderdeel van ons (account, blob, SAS, bestandsshare, private endpoint)' -Action {
+    $forbidden = '(?i)Microsoft\.Storage|storageAccounts|\bblob|\bsas\b|fileshare|privateEndpoint|storageUri|scriptUri|outputBlobUri|errorBlobUri|stagingResourceGroup'
+    foreach ($name in 'build-vm', 'gallery', 'test-vm') {
+        $text = (Get-Content -LiteralPath (Join-Path $bicepDirectory "$name.bicep") | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+        Assert-True ($text -notmatch $forbidden) "$name.bicep bevat geen opslagwoorden"
+    }
+    $comments = (Get-Content -LiteralPath (Join-Path $bicepDirectory 'build-vm.bicep') | Where-Object { $_ -match '^\s*//' }) -join "`n"
+    Assert-True ($comments -notmatch $forbidden) 'ook de uitleg in build-vm.bicep noemt ze niet'
+    $source = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'build\VmBuild.Lib.ps1') -Raw
+    foreach ($word in 'scriptUri', 'outputBlobUri', 'errorBlobUri', 'ScriptUri', 'sas-token', 'az storage') {
+        $codeLines = @($source -split "`n" | Where-Object { $_ -notmatch '^\s*#' -and $_ -match [regex]::Escape($word) })
+        Assert-Equal 0 $codeLines.Count "de code van de bouwmethode vm gebruikt $word niet"
+    }
+}
+
+Invoke-ImageTest -Name 'Parameters: de bouw-VM krijgt een exacte versie, een eigen beheerdersnaam en geen ID''s' -Action {
+    $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+    $tags = [ordered]@{ 'rise-owner' = 'rise' }
+    $sample = 'Voorbeeld' + '-wachtwoord-2'
+    $parameters = New-BuildVmParameters -Config $config -Tags $tags -SourceVersion '26200.7462.251207' -AdminPassword $sample
+    Assert-Equal '26200.7462.251207' $parameters.imageVersion 'de exacte versie'
+    Assert-Equal 'westeurope' $parameters.location 'de regio van de primaire gallery'
+    Assert-Equal 'Standard_D4ds_v5' $parameters.vmSize 'de maat uit de configuratie'
+    Assert-Equal 128 $parameters.osDiskSizeGB 'de schijf uit de configuratie'
+    Assert-Equal 'risebuilder' $parameters.adminUsername 'het beheerdersaccount van de bouw'
+    Assert-True ($parameters.adminUsername -cne $script:TestVmAdminUsername) 'anders dan dat van een test-VM, zodat de controle op de test-VM het verschil ziet'
+    Assert-True ($parameters.computerName.Length -le 15 -and $parameters.computerName -cne 'risetest1') 'de computernaam van de bouw-VM past in 15 tekens'
+    $json = ConvertTo-DeploymentParameterFile -Parameters $parameters
+    Assert-True (-not (Test-TextContainsGuid -Text $json)) 'geen GUID in de parameters'
+    Assert-True (-not $json.Contains('subscriptions/')) 'geen resource-ID in de parameters'
+    Assert-Throws { New-BuildVmParameters -Config $config -Tags $tags -SourceVersion 'latest' -AdminPassword $sample } 'exacte versie' 'latest is geen versie'
+    Assert-Throws { New-BuildVmParameters -Config $config -Tags $tags -SourceVersion '26200.1.1' -AdminPassword '' } 'wachtwoord' 'zonder wachtwoord geen VM'
+    $generated = New-TestVmPassword
+    Assert-True ($generated.Length -ge 24) 'een willekeurig wachtwoord van genoeg lengte'
+}
+
+Invoke-ImageTest -Name 'Configuratie: bouwmethode vm is de standaard en heeft geen network nodig; aib vraagt erom' -Action {
+    $vm = Read-ImageConfig -Path 'image/config/rise-test.json' -CheckPacks
+    Assert-Equal 'vm' (Get-BuildMethod -Config $vm) 'rise-test.json bouwt met een eigen VM'
+    Assert-True ($null -eq (Get-OptionalProperty -InputObject $vm -Name 'network')) 'zonder sectie network'
+    Assert-True ($vm.buildVm.buildTimeoutMinutes -le $script:MaxBuildTimeoutMinutes) 'de bouwtijd past in de bouwstap'
+    $update = Get-WindowsUpdateSettings -Config $vm
+    Assert-True ($update.Enabled -and $update.MaxPasses -eq 6) 'Windows Update aan met hoogstens 6 passes'
+    $smoke = Read-ImageConfig -Path 'image/config/rise-smoke.json' -CheckPacks
+    Assert-Equal 'vm' (Get-BuildMethod -Config $smoke) 'de rooktest bouwt met een eigen VM'
+    Assert-True (-not (Get-WindowsUpdateSettings -Config $smoke).Enabled) 'de rooktest slaat Windows Update over'
+    Assert-Equal 1 @($smoke.galleries).Count 'de rooktest heeft een gallery'
+    Assert-True ((Get-PostBuildSettings -Config $smoke).Enabled) 'de rooktest draait de tests na de build'
+    Assert-Equal 'rise-testapp' ($smoke.packs -join ',') 'met het minimale pakket'
+    Assert-True ($smoke.buildVm.buildTimeoutMinutes -le 90) 'een rooktest van ongeveer een uur'
+    $aib = Read-ImageConfig -Path 'image/config/rise-test-aib.json' -CheckPacks
+    Assert-Equal 'aib' (Get-BuildMethod -Config $aib) 'rise-test-aib.json gebruikt Image Builder'
+
+    $withoutMethod = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test.json') -Raw | ConvertFrom-Json
+    $withoutMethod.PSObject.Properties.Remove('buildMethod')
+    Assert-Equal 'vm' (Get-BuildMethod -Config $withoutMethod) 'zonder buildMethod geldt vm'
+    $text = $withoutMethod | ConvertTo-Json -Depth 10
+    Assert-ImageConfig -ConfigText $text
+    $withNetwork = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test-aib.json') -Raw | ConvertFrom-Json
+    $withNetwork.buildMethod = 'vm'
+    Assert-ImageConfig -ConfigText ($withNetwork | ConvertTo-Json -Depth 10)
+    $withNetwork.buildMethod = 'aib'
+    $withNetwork.PSObject.Properties.Remove('network')
+    Assert-Throws { Assert-ImageConfig -ConfigText ($withNetwork | ConvertTo-Json -Depth 10) } 'schema|network' 'aib heeft een netwerk nodig (zonder weigert het schema)'
+    $withNetwork.buildMethod = 'x'
+    Assert-Throws { Assert-ImageConfig -ConfigText ($withNetwork | ConvertTo-Json -Depth 10) } 'schema' 'een onbekende bouwmethode volgt het schema niet'
+    $noUpdate = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test-aib.json') -Raw | ConvertFrom-Json
+    $noUpdate | Add-Member -NotePropertyName windowsUpdate -NotePropertyValue ([pscustomobject]@{ enabled = $false })
+    Assert-Throws { Assert-ImageConfig -ConfigText ($noUpdate | ConvertTo-Json -Depth 10) } 'alleen bij buildMethod vm' 'het sjabloon van Image Builder voert Windows Update altijd uit'
+    $passes = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test.json') -Raw | ConvertFrom-Json
+    $passes.windowsUpdate.maxPasses = 13
+    Assert-Throws { Assert-ImageConfig -ConfigText ($passes | ConvertTo-Json -Depth 10) } 'schema' 'hoogstens 12 passes'
+}
+
+Invoke-ImageTest -Name 'Stappen: de lijst van de bouw-VM heeft dezelfde namen, soorten en volgorde als de customizers van image-template.bicep' -Action {
+    $text = (Get-Content -LiteralPath (Join-Path $bicepDirectory 'image-template.bicep') | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+    $listFromBicep = {
+        param([string] $Variable)
+        $block = [regex]::Match($text, "(?ms)^var $Variable = \[\r?\n(?<body>.*?)^\]")
+        Assert-True $block.Success "var $Variable staat in image-template.bicep"
+        @([regex]::Matches($block.Groups['body'].Value, "type: '(?<type>[A-Za-z]+)'\s+name: '(?<name>[a-z0-9-]+)'") | ForEach-Object { "$($_.Groups['type'].Value):$($_.Groups['name'].Value)" })
+    }
+    Assert-True ($text.Contains('customize: concat(updateCustomizers, afterUpdateCustomizers, installCustomizers, postPackCustomizers)')) 'de volgorde van de groepen in het sjabloon'
+    $config = Read-ImageConfig -Path 'image/config/rise-test.json' -CheckPacks
+    $manifest = '{"schemaVersion":1,"commit":"' + $sha + '","generatedUtc":"2026-12-21T20:00:00Z","files":[]}'
+    $postPack = @(
+        [pscustomobject]@{ name = 'beleid'; scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/payload/steps/policy.ps1"; sha256Checksum = ('c' * 64); arguments = @() },
+        [pscustomobject]@{ name = 'lockdown'; scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/payload/steps/lockdown.ps1"; sha256Checksum = ('d' * 64); arguments = @() })
+    $update = [pscustomobject]@{ scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/Update-Windows.ps1"; sha256Checksum = ('e' * 64) }
+    $steps = @(Get-ImageBuildStepList -Config $config -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest `
+            -PayloadScriptSha256 ('b' * 64) -PostPackSteps $postPack -UpdateWindowsScript $update)
+    $expected = @(& $listFromBicep 'updateCustomizers') + @('PowerShell:verify-windows-build') + @(& $listFromBicep 'installCustomizers') +
+        @('File:file-beleid', 'PowerShell:beleid', 'File:file-lockdown', 'PowerShell:lockdown')
+    Assert-Equal ($expected -join ',') (@($steps | ForEach-Object { "$($_['type']):$($_['name'])" }) -join ',') 'namen, soorten en volgorde zijn gelijk aan die van het sjabloon'
+    Assert-Equal 'PowerShell:lockdown' (@($steps | ForEach-Object { "$($_['type']):$($_['name'])" })[-1]) 'de lockdown is de laatste stap'
+
+    # De vaste getallen en de argumenten van het payload-script zijn dezelfde als in het sjabloon.
+    Assert-True ($text -match "param restartTimeout string = '$([regex]::Escape($script:BuildRestartTimeout))'") 'de wachttijd van een herstart'
+    Assert-True ($text -match "param windowsUpdateLimit int = $($script:WindowsUpdateLimit)\b") 'de limiet van Windows Update'
+    $patterns = @([regex]::Matches($text, "exclude:\`$_\.Title -like \\'(?<p>[^\\]+)\\'") | ForEach-Object { $_.Groups['p'].Value })
+    Assert-Equal (@($script:WindowsUpdateExcludeTitles) -join '|') ($patterns -join '|') 'de uitsluitingen van Windows Update'
+    Assert-True ($text -match "var tempDirectory = '$([regex]::Escape($script:BuildTempDirectory.Replace('\', '\\')))'") 'de tijdelijke map'
+    Assert-True ($text -match "var packsScriptPath = '$([regex]::Escape($script:BuildPacksScriptPath.Replace('\', '\\')))'") 'het script voor de pakketten'
+    Assert-True ($text -match "var manifestChunkSize = $($script:BuildManifestChunkSize)\b") 'de stukken van het manifest'
+    $bicepArguments = [regex]::Match($text, "var payloadArguments = '(?<a>.*)'\r?\n").Groups['a'].Value.Replace("\'", "'")
+    $install = @($steps | Where-Object { $_['name'] -eq 'install-payload' })[0]
+    $last = [string] @($install['inline'])[-1]
+    $manifestSha = Get-BytesSha256Hex -Bytes ([Text.Encoding]::UTF8.GetBytes($manifest))
+    $shape = $last.Replace("'tinodo/rise'", "'`${repository}'").Replace("'$sha'", "'`${commitSha}'").Replace("'$($script:BuildTempDirectory)\rise-manifest.json'", "'`${manifestPath}'").Replace("'$manifestSha'", "'`${manifestSha256}'").Replace("'2026.12.2'", "'`${imageVersion}'")
+    Assert-Equal "& '$($script:BuildTempDirectory)\rise-install-payload.ps1' $bicepArguments -Class all" $shape 'het payload-script krijgt dezelfde argumenten als in het sjabloon'
+    $bicepFinal = [regex]::Match($text, "var finalPayloadArguments = '(?<a>.*)'\r?\n").Groups['a'].Value
+    Assert-Equal '${payloadArguments} -Class all -SkipBuildFolder \''vm\'',\''packs\'' -Clean' $bicepFinal.Replace("''", "''") 'de laatste payload-stap heeft dezelfde extra argumenten'
+    $final = @($steps | Where-Object { $_['name'] -eq 'install-payload-final' })[0]
+    Assert-True ([string] @($final['inline'])[-2] -match " -Class all -SkipBuildFolder 'vm','packs' -Clean$") 'de laatste payload-stap sluit de mappen vm en packs uit en ruimt eerst op'
+    $packs = @($steps | Where-Object { $_['name'] -eq 'install-packs' })[0]
+    Assert-Equal "& '$($script:BuildPacksScriptPath)' -Apply -Packs @('rise-testapp')" ([string] @($packs['inline'])[-1]) 'de pakketten'
+}
+
+Invoke-ImageTest -Name 'Stappen: zonder Windows Update vallen de drie stappen eromheen weg en het buildnummer blijft gecontroleerd' -Action {
+    $config = Read-ImageConfig -Path 'image/config/rise-smoke.json' -CheckPacks
+    $manifest = '{"schemaVersion":1,"commit":"' + $sha + '","generatedUtc":"2026-12-21T20:00:00Z","files":[]}'
+    $steps = @(Get-ImageBuildStepList -Config $config -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest -PayloadScriptSha256 ('b' * 64))
+    $names = @($steps | ForEach-Object { $_['name'] })
+    Assert-Equal 'verify-windows-build,file-install-payload,install-payload,install-packs,file-install-payload-final,install-payload-final' ($names -join ',') 'alleen de stappen van RISE'
+    $vm = Read-ImageConfig -Path 'image/config/rise-test.json' -CheckPacks
+    Assert-Throws { Get-ImageBuildStepList -Config $vm -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest -PayloadScriptSha256 ('b' * 64) } 'Update-Windows.ps1' 'met Windows Update aan is het script nodig'
+    Assert-Throws { Get-ImageBuildStepList -Config $vm -Repository 'tinodo/rise' -CommitSha 'main' -ImageVersion '2026.12.2' -ManifestJson $manifest -PayloadScriptSha256 ('b' * 64) -UpdateWindowsScript ([pscustomobject]@{ scriptUri = 'x'; sha256Checksum = 'y' }) } 'commit-SHA' 'een branchnaam is geen commit'
 }
 
 Write-TestSummary

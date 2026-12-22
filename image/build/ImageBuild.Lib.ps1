@@ -25,6 +25,22 @@ $script:RequiredResourceProviders = @(
     'Microsoft.ManagedIdentity'
 )
 
+# De bouwmethode vm maakt alleen een VM en een netwerk (en de galleries van de installatie): meer providers hoeven niet op Registered.
+$script:VmMethodResourceProviders = @('Microsoft.Compute', 'Microsoft.Network')
+
+function Get-RequiredResourceProvider {
+    [CmdletBinding()]
+    param(
+        [ValidateSet('vm', 'aib')]
+        [string] $Method = 'aib'
+    )
+
+    if ($Method -eq 'vm') {
+        return @($script:VmMethodResourceProviders)
+    }
+    return @($script:RequiredResourceProviders)
+}
+
 # Retailprijzen van 21 december 2026 voor West Europe, in euro per uur, met de Windows-meter (nota i5, ontwerp 7).
 $script:VmHourlyPriceEur = @{
     'Standard_D4ds_v5' = 0.4157
@@ -106,6 +122,47 @@ function Get-OptionalProperty {
         return $Default
     }
     return $property.Value
+}
+
+# De bouwmethode van een build. vm (standaard) bouwt op een eigen bouw-VM die de pipeline met Run Command aanstuurt, zonder
+# opslagonderdeel van ons. aib gebruikt Azure VM Image Builder (sjabloon, Container Instance, staging-groep en opslagaccount).
+function Get-BuildMethod {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Config
+    )
+
+    $method = [string] (Get-OptionalProperty -InputObject $Config -Name 'buildMethod' -Default '')
+    if ($method -eq '') {
+        return 'vm'
+    }
+    if ($method -cnotin 'vm', 'aib') {
+        throw "buildMethod is vm of aib, niet '$method'."
+    }
+    return $method
+}
+
+# Windows Update bij de bouwmethode vm. De uitsluitingen en de limiet zijn die van het Image Builder-sjabloon (image-template.bicep).
+$script:DefaultWindowsUpdatePasses = 6
+$script:WindowsUpdateExcludeTitles = @('*Preview*', '*Feature update*')
+$script:WindowsUpdateLimit = 100
+$script:BuildRestartTimeout = '10m'
+
+function Get-WindowsUpdateSettings {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Config
+    )
+
+    $section = Get-OptionalProperty -InputObject $Config -Name 'windowsUpdate'
+    return [pscustomobject]@{
+        Enabled = (Get-OptionalProperty -InputObject $section -Name 'enabled' -Default $true) -ne $false
+        MaxPasses = [int] (Get-OptionalProperty -InputObject $section -Name 'maxPasses' -Default $script:DefaultWindowsUpdatePasses)
+        ExcludeTitles = @($script:WindowsUpdateExcludeTitles)
+        Limit = [int] $script:WindowsUpdateLimit
+    }
 }
 
 function Test-TextContainsGuid {
@@ -234,8 +291,16 @@ function Assert-ImageConfig {
         $problems.Add("office.licensing '$licensing' heeft geen effect: de beleidsbouwer leest de instelling niet. Alleen 'user' is toegestaan zolang er geen andere variant is.")
     }
 
-    $network = $config.network
-    if ($network.mode -eq 'own') {
+    $network = Get-OptionalProperty -InputObject $config -Name 'network'
+    $method = Get-BuildMethod -Config $config
+    $updateEnabled = (Get-WindowsUpdateSettings -Config $config).Enabled
+    if ($method -eq 'aib' -and -not $updateEnabled) {
+        $problems.Add('windowsUpdate.enabled false werkt alleen bij buildMethod vm: het Image Builder-sjabloon voert Windows Update altijd uit.')
+    }
+    if ($method -eq 'aib' -and $null -eq $network) {
+        $problems.Add('De sectie network is verplicht bij buildMethod aib.')
+    }
+    if ($method -eq 'aib' -and $null -ne $network -and $network.mode -eq 'own') {
         foreach ($field in 'resourceGroup', 'virtualNetwork', 'buildSubnet', 'containerInstanceSubnet') {
             $value = Get-OptionalProperty -InputObject $network -Name $field
             if ([string]::IsNullOrWhiteSpace([string] $value)) {
@@ -652,10 +717,12 @@ function New-WindowsBuildCheckCustomizer {
     }
 }
 
-# Deze namen horen bij de vaste stappen in image-template.bicep en de stap hierboven. Een stap na de pakketten mag ze niet hebben.
+# Deze namen horen bij de vaste stappen in image-template.bicep en de stap hierboven, en bij de stappen van de bouwmethode vm. Een
+# stap na de pakketten mag ze niet hebben.
 $script:ReservedCustomizerNames = @(
     'restart-before-updates', 'windows-update', 'restart-after-updates', 'verify-windows-build',
-    'file-install-payload', 'install-payload', 'install-packs', 'file-install-payload-final', 'install-payload-final')
+    'file-install-payload', 'install-payload', 'install-packs', 'file-install-payload-final', 'install-payload-final',
+    'remove-build-account', 'file-prepare-capture', 'prepare-capture')
 
 function Assert-UniqueCustomizerName {
     [CmdletBinding()]
@@ -673,6 +740,305 @@ function Assert-UniqueCustomizerName {
     }
     if (@($names | Select-Object -Unique).Count -ne $names.Count) {
         throw 'Twee stappen in het sjabloon hebben dezelfde naam.'
+    }
+}
+
+# --- De stappen van de bouwmethode vm ---
+
+$script:BuildTempDirectory = 'C:\Windows\Temp'
+$script:BuildManifestChunkSize = 1000
+$script:BuildPacksScriptPath = 'C:\RISE-build\vm\Install-Packs.ps1'
+# De namen van de bouw-VM. Het beheerdersaccount van de bouw heet anders dan dat van een test-VM (riseadmin), zodat de controle op de
+# test-VM kan zien of het bouwaccount in het image is blijven staan.
+$script:BuildVmName = 'vm-risebuild'
+$script:BuildComputerName = 'risebuild'
+$script:BuildAdminUsername = 'risebuilder'
+# Het beheerdersaccount van een test-VM (de standaardwaarde van adminUsername in test-vm.bicep).
+$script:TestVmAdminUsername = 'riseadmin'
+
+# De stap die het beheerdersaccount van de bouw-VM uit het image haalt, vlak voor Prepare-Capture.ps1. Dat script verwijdert alleen zijn eigen
+# tijdelijke account; het account waarmee Azure de bouw-VM inrichtte, blijft na sysprep in het image staan en zou in elke VM
+# uit het image staan, met hetzelfde wachtwoord. De regels zijn Windows PowerShell 5.1 en gebruiken alleen cmdlets. De naam is de vaste naam
+# van de bouw, nooit een invoer. De stap werkt op de SID, niet op de naam: ze leest de SID van het account vóór het verwijderen, weigert een
+# SID die niet van een gewoon lokaal account is (het laatste deel kleiner dan 1000; -500 is de ingebouwde beheerder), verwijdert het account
+# op die SID, de profielen via Win32_UserProfile op die SID (en op een pad dat op de naam eindigt) en elke map met de naam van het account,
+# of de naam met een punt en een achtervoegsel, in de map Users op de systeemschijf. Blijft er daarna een account, een profiel of een map
+# staan, dan MISLUKT de stap (afsluitcode 1): geen waarschuwing waarmee de build doorgaat.
+function New-BuildAccountRemovalStep {
+    [CmdletBinding()]
+    param()
+
+    $name = $script:BuildAdminUsername
+    $escaped = [regex]::Escape($name)
+    $folderPattern = '^' + $escaped + '(\.[A-Za-z0-9_-]+)?$'
+    $profilePattern = '\\' + $escaped + '(\.[A-Za-z0-9_-]+)?$'
+    return [ordered]@{
+        type = 'PowerShell'
+        name = 'remove-build-account'
+        runElevated = $true
+        runAsSystem = $true
+        inline = @(
+            '$ErrorActionPreference = ''Stop''',
+            "`$name = $(ConvertTo-PowerShellLiteral -Text $name)",
+            "`$folderPattern = $(ConvertTo-PowerShellLiteral -Text $folderPattern)",
+            "`$profilePattern = $(ConvertTo-PowerShellLiteral -Text $profilePattern)",
+            '$usersRoot = Join-Path $env:SystemDrive ''Users''',
+            '$sid = ''''',
+            '$user = Get-LocalUser -Name $name -ErrorAction SilentlyContinue',
+            'if ($null -ne $user) {',
+            '    $sid = [string] $user.SID.Value',
+            '    $rid = -1',
+            '    if ($sid -match ''^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-([0-9]+)$'') { $rid = [int] $Matches[1] }',
+            '    if ($rid -lt 1000) {',
+            '        Write-Output ''FOUT: het account heeft niet de SID van een gewoon lokaal account (het laatste deel moet minstens 1000 zijn; -500 is de ingebouwde beheerder). De stap verwijdert niets.''',
+            '        exit 1',
+            '    }',
+            '}',
+            'function Get-BuildProfile {',
+            '    @(Get-CimInstance -ClassName Win32_UserProfile | Where-Object { ($sid -ne '''' -and $_.SID -eq $sid) -or $_.LocalPath -match $profilePattern })',
+            '}',
+            'function Get-BuildFolder {',
+            '    @(Get-ChildItem -LiteralPath $usersRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $folderPattern })',
+            '}',
+            'if ($null -ne $user) {',
+            '    Remove-LocalUser -SID $user.SID',
+            '}',
+            '$profilesRemoved = 0',
+            'foreach ($item in @(Get-BuildProfile)) {',
+            '    Remove-CimInstance -InputObject $item',
+            '    $profilesRemoved++',
+            '}',
+            '$foldersRemoved = 0',
+            'foreach ($item in @(Get-BuildFolder)) {',
+            '    Remove-Item -LiteralPath $item.FullName -Recurse -Force',
+            '    $foldersRemoved++',
+            '}',
+            '$stillUser = Get-LocalUser -Name $name -ErrorAction SilentlyContinue',
+            '$stillProfiles = @(Get-BuildProfile).Count',
+            '$stillFolders = @(Get-BuildFolder).Count',
+            'if ($null -ne $stillUser -or $stillProfiles -gt 0 -or $stillFolders -gt 0) {',
+            '    Write-Output (''FOUT: na het verwijderen staat er nog van het bouwaccount: account '' + [int] ($null -ne $stillUser) + '', profielen '' + $stillProfiles + '', mappen '' + $stillFolders + ''.'')',
+            '    exit 1',
+            '}',
+            '$presentText = if ($null -ne $user) { ''true'' } else { ''false'' }',
+            'Write-Output (''RISE-ACCOUNT {"present":'' + $presentText + '',"profilesRemoved":'' + $profilesRemoved + '',"foldersRemoved":'' + $foldersRemoved + ''}'')')
+    }
+}
+
+# De scripts voor de VM die de bouwmethode vm naast het payload-script nodig heeft: Update-Windows.ps1 (alleen als Windows Update aan
+# staat) en Prepare-Capture.ps1. Ze komen op de VM via een File-stap: de URL op de commit en de SHA-256 (LF) rekent deze functie uit.
+function Get-VmBuildScriptInfo {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $RepositoryRoot,
+
+        [Parameter(Mandatory)]
+        [string] $Repository,
+
+        [Parameter(Mandatory)]
+        [string] $CommitSha,
+
+        [bool] $WindowsUpdate = $true
+    )
+
+    $info = @{}
+    $wanted = [System.Collections.Generic.List[string]]::new()
+    $wanted.Add('Prepare-Capture.ps1')
+    if ($WindowsUpdate) {
+        $wanted.Add('Update-Windows.ps1')
+    }
+    foreach ($name in $wanted) {
+        $relative = "image/build/vm/$name"
+        $full = Join-Path $RepositoryRoot ($relative -replace '/', '\')
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+            throw "$relative ontbreekt. De bouwmethode vm heeft dit script voor de VM nodig."
+        }
+        foreach ($byte in [IO.File]::ReadAllBytes($full)) {
+            if ($byte -gt 127) {
+                throw "$relative bevat tekens buiten ASCII. Een script voor de VM bevat alleen ASCII."
+            }
+        }
+        $info[$name] = [pscustomobject]@{
+            name = $name
+            scriptUri = Get-RawGitHubUrl -Repository $Repository -CommitSha $CommitSha -RelativePath $relative
+            sha256Checksum = Get-FileSha256Lf -Path $full
+        }
+    }
+    return [pscustomobject]@{
+        UpdateWindows = if ($info.ContainsKey('Update-Windows.ps1')) { $info['Update-Windows.ps1'] } else { $null }
+        PrepareCapture = $info['Prepare-Capture.ps1']
+    }
+}
+
+# De geordende stappen van de build op de bouw-VM, als gegevens. Het zijn dezelfde stappen, met dezelfde namen en in dezelfde
+# volgorde (besluit 13) als de customizers van image-template.bicep; een test vergelijkt ze. De types zijn die van Image Builder:
+#   File           download naar de VM (sourceUri) en controleer de SHA-256 (sha256Checksum), naar destination
+#   PowerShell     de regels van inline als script, als SYSTEM
+#   WindowsRestart herstart de VM
+#   WindowsUpdate  Update-Windows.ps1 in passes met een herstart ertussen (zie VmBuild.Lib.ps1)
+# De hulpstappen van de bouwmethode (extensies verwijderen, het vastleggen) zijn geen onderdeel van deze lijst.
+function Get-ImageBuildStepList {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Config,
+
+        [Parameter(Mandatory)]
+        [string] $Repository,
+
+        [Parameter(Mandatory)]
+        [string] $CommitSha,
+
+        [Parameter(Mandatory)]
+        [string] $ImageVersion,
+
+        [Parameter(Mandatory)]
+        [string] $ManifestJson,
+
+        [Parameter(Mandatory)]
+        [string] $PayloadScriptSha256,
+
+        [AllowEmptyCollection()]
+        [object[]] $PostPackSteps = @(),
+
+        [AllowNull()]
+        [object] $UpdateWindowsScript = $null,
+
+        [string] $TempDirectory = $script:BuildTempDirectory
+    )
+
+    if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+        throw 'De repository heeft de vorm eigenaar/naam.'
+    }
+    if ($CommitSha -notmatch '^[0-9a-f]{40}$') {
+        throw 'Een build gebruikt een volledige commit-SHA van 40 tekens.'
+    }
+    if ($ImageVersion -notmatch '^[0-9]{4}\.[0-9]{1,2}\.[0-9]+$') {
+        throw 'De imageversie heeft de vorm jjjj.m.n.'
+    }
+    if ($PayloadScriptSha256 -notmatch '^[0-9a-f]{64}$') {
+        throw 'De SHA-256 van het script voor de VM bestaat uit 64 kleine hexadecimale tekens.'
+    }
+    $update = Get-WindowsUpdateSettings -Config $Config
+    if ($update.Enabled -and $null -eq $UpdateWindowsScript) {
+        throw 'Windows Update staat aan, dus de bouwmethode vm heeft het script Update-Windows.ps1 nodig (image/build/vm).'
+    }
+
+    $temp = $TempDirectory.TrimEnd('\')
+    $payloadPath = "$temp\rise-install-payload.ps1"
+    $payloadFinalPath = "$temp\rise-install-payload-final.ps1"
+    $manifestPath = "$temp\rise-manifest.json"
+    $manifestBytes = [Text.Encoding]::UTF8.GetBytes($ManifestJson)
+    $manifestBase64 = [Convert]::ToBase64String($manifestBytes)
+    $manifestSha256 = Get-BytesSha256Hex -Bytes $manifestBytes
+    $payloadUri = Get-RawGitHubUrl -Repository $Repository -CommitSha $CommitSha -RelativePath $script:PayloadScriptRelativePath
+    $payloadArguments = "-Apply -Repository '$Repository' -CommitSha '$CommitSha' -ManifestPath '$manifestPath' -ManifestSha256 '$manifestSha256' -ImageVersion '$ImageVersion'"
+    $finalArguments = "$payloadArguments -Class all -SkipBuildFolder 'vm','packs' -Clean"
+    $packList = (@($Config.packs | ForEach-Object { "'$_'" }) -join ',')
+
+    $manifestLines = [System.Collections.Generic.List[string]]::new()
+    $manifestLines.Add('$ErrorActionPreference = ''Stop''')
+    $manifestLines.Add('$m = ''''')
+    for ($offset = 0; $offset -lt $manifestBase64.Length; $offset += $script:BuildManifestChunkSize) {
+        $length = [math]::Min($script:BuildManifestChunkSize, $manifestBase64.Length - $offset)
+        $manifestLines.Add('$m += ''' + $manifestBase64.Substring($offset, $length) + '''')
+    }
+    $manifestLines.Add("[IO.File]::WriteAllBytes('$manifestPath', [Convert]::FromBase64String(`$m))")
+
+    $steps = [System.Collections.Generic.List[object]]::new()
+    if ($update.Enabled) {
+        $steps.Add([ordered]@{ type = 'WindowsRestart'; name = 'restart-before-updates'; restartTimeout = $script:BuildRestartTimeout })
+        $steps.Add([ordered]@{
+                type = 'WindowsUpdate'
+                name = 'windows-update'
+                excludeTitles = @($update.ExcludeTitles)
+                updateLimit = $update.Limit
+                maxPasses = $update.MaxPasses
+                sourceUri = [string] $UpdateWindowsScript.scriptUri
+                sha256Checksum = [string] $UpdateWindowsScript.sha256Checksum
+                destination = "$temp\rise-step-update-windows.ps1"
+            })
+        $steps.Add([ordered]@{ type = 'WindowsRestart'; name = 'restart-after-updates'; restartTimeout = $script:BuildRestartTimeout })
+    }
+    $steps.Add((New-WindowsBuildCheckCustomizer -ExpectedBuild (Get-ExpectedWindowsBuild -Sku $Config.windows.sku)))
+    $steps.Add([ordered]@{ type = 'File'; name = 'file-install-payload'; sourceUri = $payloadUri; sha256Checksum = $PayloadScriptSha256; destination = $payloadPath })
+    $steps.Add([ordered]@{
+            type = 'PowerShell'
+            name = 'install-payload'
+            runElevated = $true
+            runAsSystem = $true
+            inline = @($manifestLines) + @("& '$payloadPath' $payloadArguments -Class all")
+        })
+    $steps.Add([ordered]@{
+            type = 'PowerShell'
+            name = 'install-packs'
+            runElevated = $true
+            runAsSystem = $true
+            inline = @('$ErrorActionPreference = ''Stop''', "& '$script:BuildPacksScriptPath' -Apply -Packs @($packList)")
+        })
+    $steps.Add([ordered]@{ type = 'File'; name = 'file-install-payload-final'; sourceUri = $payloadUri; sha256Checksum = $PayloadScriptSha256; destination = $payloadFinalPath })
+    $steps.Add([ordered]@{
+            type = 'PowerShell'
+            name = 'install-payload-final'
+            runElevated = $true
+            runAsSystem = $true
+            inline = @($manifestLines) + @(
+                "& '$payloadFinalPath' $finalArguments",
+                "Remove-Item -LiteralPath '$manifestPath', '$payloadPath', '$payloadFinalPath' -Force -ErrorAction SilentlyContinue")
+        })
+
+    $stepValues = @{ appControlMode = (Get-AppControlMode -Config $Config).Mode }
+    $postPack = [System.Collections.Generic.List[object]]::new()
+    foreach ($step in $PostPackSteps) {
+        foreach ($customizer in @(ConvertTo-PostPackCustomizer -Step $step -Value $stepValues -TempDirectory $temp)) {
+            $postPack.Add($customizer)
+        }
+    }
+    Assert-UniqueCustomizerName -Customizer @($postPack)
+    foreach ($customizer in $postPack) {
+        $steps.Add($customizer)
+    }
+    return @($steps)
+}
+
+# De parameters voor build-vm.bicep. De exacte versie van de Marketplace-image komt van de pipeline (zie VmBuild.Lib.ps1); het
+# beheerderswachtwoord is voor deze VM gemaakt en gaat vooraf naar Register-AzSafeSecret. Er staan geen ID's in.
+function New-BuildVmParameters {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Config,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Tags,
+
+        [Parameter(Mandatory)]
+        [string] $SourceVersion,
+
+        [AllowEmptyString()]
+        [string] $AdminPassword = ''
+    )
+
+    if ($SourceVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+        throw 'De build-VM gebruikt een exacte versie van de Marketplace-image in de vorm 26200.1234.5678, nooit latest.'
+    }
+    if ([string]::IsNullOrEmpty($AdminPassword)) {
+        throw 'Zonder beheerderswachtwoord maakt de pipeline geen build-VM.'
+    }
+    return [ordered]@{
+        location = [string] $Config.galleries[0].location
+        tags = $Tags
+        vmName = $script:BuildVmName
+        computerName = $script:BuildComputerName
+        vmSize = [string] $Config.buildVm.size
+        osDiskSizeGB = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'osDiskSizeGB' -Default 0)
+        imagePublisher = [string] $Config.windows.publisher
+        imageOffer = [string] $Config.windows.offer
+        imageSku = [string] $Config.windows.sku
+        imageVersion = $SourceVersion
+        adminUsername = $script:BuildAdminUsername
+        adminPassword = $AdminPassword
     }
 }
 
@@ -723,6 +1089,10 @@ function New-ImageBuildParameters {
 
         [AllowEmptyCollection()]
         [object[]] $PostPackSteps = @(),
+
+        # Alleen voor de bouwmethode vm: de scripts Update-Windows.ps1 en Prepare-Capture.ps1 (Get-VmBuildScriptInfo).
+        [AllowNull()]
+        [object] $VmScripts = $null,
 
         [Parameter(Mandatory)]
         [datetime] $Now,
@@ -814,14 +1184,16 @@ function New-ImageBuildParameters {
     }
 
     $network = $null
-    if ($Config.network.mode -eq 'own') {
+    $networkConfig = Get-OptionalProperty -InputObject $Config -Name 'network'
+    $method = Get-BuildMethod -Config $Config
+    if ($method -eq 'aib' -and $networkConfig.mode -eq 'own') {
         $network = [pscustomobject]@{
-            ResourceGroup = $Config.network.resourceGroup
+            ResourceGroup = $networkConfig.resourceGroup
             Parameters = [ordered]@{
                 location = $primary.location
-                virtualNetworkName = $Config.network.virtualNetwork
-                buildSubnetName = $Config.network.buildSubnet
-                containerInstanceSubnetName = $Config.network.containerInstanceSubnet
+                virtualNetworkName = $networkConfig.virtualNetwork
+                buildSubnetName = $networkConfig.buildSubnet
+                containerInstanceSubnetName = $networkConfig.containerInstanceSubnet
                 tags = $projectTags
             }
         }
@@ -837,6 +1209,38 @@ function New-ImageBuildParameters {
     }
     $windowsBuildCheck = New-WindowsBuildCheckCustomizer -ExpectedBuild (Get-ExpectedWindowsBuild -Sku $Config.windows.sku)
     Assert-UniqueCustomizerName -Customizer @($postPackCustomizers)
+
+    if ($method -eq 'vm') {
+        $vmStepList = @(Get-ImageBuildStepList -Config $Config -Repository $Repository -CommitSha $CommitSha -ImageVersion $ImageVersion `
+                -ManifestJson $ManifestJson -PayloadScriptSha256 $PayloadScriptSha256 -PostPackSteps $PostPackSteps `
+                -UpdateWindowsScript (Get-OptionalProperty -InputObject $VmScripts -Name 'UpdateWindows'))
+        $capture = Get-OptionalProperty -InputObject $VmScripts -Name 'PrepareCapture'
+        if ($null -eq $capture) {
+            throw 'De bouwmethode vm heeft het script Prepare-Capture.ps1 nodig (image/build/vm).'
+        }
+        return [pscustomobject]@{
+            BuildMethod = 'vm'
+            RunResourceGroup = $runResourceGroup
+            RunResourceGroupTags = $runGroupTags
+            TemplateName = $null
+            Location = $primary.location
+            ImageVersion = $ImageVersion
+            Network = $null
+            Galleries = @($galleryParameters)
+            Template = $null
+            Steps = $vmStepList
+            CaptureSteps = @(New-BuildAccountRemovalStep) + @(ConvertTo-PostPackCustomizer -Step ([pscustomobject]@{
+                        name = 'prepare-capture'
+                        scriptUri = [string] $capture.scriptUri
+                        sha256Checksum = [string] $capture.sha256Checksum
+                        arguments = @()
+                    }) -Value $stepValues)
+            ArtifactTags = $artifactTags
+            TargetGalleries = @($templateGalleries)
+            BuildTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'buildTimeoutMinutes' -Default $script:DefaultBuildTimeoutMinutes)
+        }
+    }
+
     $template = [ordered]@{
         location = $primary.location
         templateName = $script:TemplateName
@@ -851,7 +1255,7 @@ function New-ImageBuildParameters {
         vmSize = $Config.buildVm.size
         osDiskSizeGB = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'osDiskSizeGB' -Default 0)
         buildTimeoutInMinutes = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'buildTimeoutMinutes' -Default $script:DefaultBuildTimeoutMinutes)
-        networkMode = $Config.network.mode
+        networkMode = $networkConfig.mode
         imageDefinitionName = $Config.imageDefinition
         imageVersion = $ImageVersion
         galleries = @($templateGalleries)
@@ -867,14 +1271,15 @@ function New-ImageBuildParameters {
         afterUpdateCustomizers = @($windowsBuildCheck)
         postPackCustomizers = @($postPackCustomizers)
     }
-    if ($Config.network.mode -eq 'own') {
-        $template['networkResourceGroup'] = $Config.network.resourceGroup
-        $template['virtualNetworkName'] = $Config.network.virtualNetwork
-        $template['buildSubnetName'] = $Config.network.buildSubnet
-        $template['containerInstanceSubnetName'] = $Config.network.containerInstanceSubnet
+    if ($networkConfig.mode -eq 'own') {
+        $template['networkResourceGroup'] = $networkConfig.resourceGroup
+        $template['virtualNetworkName'] = $networkConfig.virtualNetwork
+        $template['buildSubnetName'] = $networkConfig.buildSubnet
+        $template['containerInstanceSubnetName'] = $networkConfig.containerInstanceSubnet
     }
 
     return [pscustomobject]@{
+        BuildMethod = 'aib'
         RunResourceGroup = $runResourceGroup
         RunResourceGroupTags = $runGroupTags
         TemplateName = $script:TemplateName
@@ -883,6 +1288,11 @@ function New-ImageBuildParameters {
         Network = $network
         Galleries = @($galleryParameters)
         Template = $template
+        Steps = @()
+        CaptureSteps = @()
+        ArtifactTags = $artifactTags
+        TargetGalleries = @($templateGalleries)
+        BuildTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'buildTimeoutMinutes' -Default $script:DefaultBuildTimeoutMinutes)
     }
 }
 
@@ -926,6 +1336,7 @@ function Get-PostBuildSettings {
         FirstBootTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $section -Name 'firstBootTimeoutMinutes' -Default 30)
         EntraJoin = (Get-OptionalProperty -InputObject $section -Name 'entraJoin' -Default $true) -ne $false
         StartPage = [string] (Get-OptionalProperty -InputObject $section -Name 'startPage' -Default '')
+        AllowedLocalUsers = @(@(Get-OptionalProperty -InputObject $section -Name 'allowedLocalUsers' -Default @()) | Where-Object { $_ } | ForEach-Object { [string] $_ })
     }
 }
 
@@ -1116,6 +1527,10 @@ function Get-RunCostEstimate {
 
         [double] $BuildMinutes = 0,
 
+        # De NAT gateway en het openbare IP-adres van het netwerk van de build-VM (alleen bouwmethode vm). Image Builder gebruikt het
+        # bouwnetwerk van de installatie; dat staat niet in de schatting.
+        [double] $BuildNetworkMinutes = 0,
+
         [object[]] $TestVms = @()
     )
 
@@ -1128,7 +1543,7 @@ function Get-RunCostEstimate {
     $items = [System.Collections.Generic.List[object]]::new()
     if ($BuildStarted) {
         $minutes = if ($measured) { $BuildMinutes } else { [double] $script:AssumedBuildMinutes }
-        $items.Add(@{ Role = 'build-VM'; Size = $BuildVmSize; Minutes = $minutes; NetworkMinutes = [double] 0 })
+        $items.Add(@{ Role = 'build-VM'; Size = $BuildVmSize; Minutes = $minutes; NetworkMinutes = $BuildNetworkMinutes })
     }
     foreach ($vm in $TestVms) {
         $vmMinutes = [double] (Get-OptionalProperty -InputObject $vm -Name 'Minutes' -Default 0)

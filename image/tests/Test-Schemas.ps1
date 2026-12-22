@@ -92,7 +92,7 @@ Invoke-ImageTest -Name 'Voorbeeldconfiguratie en voorbeeldprofiel volgen hun sch
     Assert-True (Test-AgainstSchema $profile 'profile.schema.json') 'profiel'
 }
 
-Invoke-ImageTest -Name 'Configuratie: onbekende sleutel, lege gallerylijst en ontbrekend netwerk worden geweigerd' -Action {
+Invoke-ImageTest -Name 'Configuratie: onbekende sleutel en lege gallerylijst worden geweigerd; een ontbrekend netwerk alleen bij buildMethod aib' -Action {
     $config = Copy-Deep (Get-Content -LiteralPath (Join-Path $exampleDirectory 'image.sample.json') -Raw | ConvertFrom-Json)
     $config | Add-Member -NotePropertyName subscriptionId -NotePropertyValue 'x'
     Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'subscriptionId hoort niet in de configuratie'
@@ -102,8 +102,38 @@ Invoke-ImageTest -Name 'Configuratie: onbekende sleutel, lege gallerylijst en on
     Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'minstens een gallery'
 
     $config = Copy-Deep (Get-Content -LiteralPath (Join-Path $exampleDirectory 'image.sample.json') -Raw | ConvertFrom-Json)
-    $config.PSObject.Properties.Remove('network')
-    Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'netwerk is verplicht'
+    $config.buildMethod = 'docker'
+    Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een onbekende bouwmethode'
+
+    $config = Copy-Deep (Get-Content -LiteralPath (Join-Path $exampleDirectory 'image.sample.json') -Raw | ConvertFrom-Json)
+    $config.windowsUpdate.maxPasses = 13
+    Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'hoogstens 12 passes van Windows Update'
+}
+
+Invoke-ImageTest -Name 'Configuratie: bij buildMethod vm is network niet nodig, bij aib is het verplicht' -Action {
+    $sample = Get-Content -LiteralPath (Join-Path $exampleDirectory 'image.sample.json') -Raw
+    Assert-True (Test-AgainstSchema $sample 'image-config.schema.json') 'het voorbeeld (vm) is geldig zonder network'
+    $aib = Copy-Deep (Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'config\rise-test-aib.json') -Raw | ConvertFrom-Json)
+    Assert-Equal 'aib' $aib.buildMethod 'rise-test-aib.json is de aib-configuratie'
+    Assert-True (Test-AgainstSchema ($aib | ConvertTo-Json -Depth 20) 'image-config.schema.json') 'aib met network is geldig'
+
+    $withoutNetwork = Copy-Deep $aib
+    $withoutNetwork.PSObject.Properties.Remove('network')
+    Assert-True (-not (Test-AgainstSchema ($withoutNetwork | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'netwerk is verplicht bij aib'
+
+    $vm = Copy-Deep $aib
+    $vm.buildMethod = 'vm'
+    $vm.PSObject.Properties.Remove('network')
+    Assert-True (Test-AgainstSchema ($vm | ConvertTo-Json -Depth 20) 'image-config.schema.json') 'netwerk is niet nodig bij vm'
+
+    $default = Copy-Deep $vm
+    $default.PSObject.Properties.Remove('buildMethod')
+    Assert-True (Test-AgainstSchema ($default | ConvertTo-Json -Depth 20) 'image-config.schema.json') 'zonder buildMethod geldt vm en is network niet nodig'
+
+    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-test-aib.json') {
+        $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw
+        Assert-True (Test-AgainstSchema $json 'image-config.schema.json') "de configuratie $name voldoet aan het schema"
+    }
 }
 
 Invoke-ImageTest -Name 'Profiel: jokertekens, schema en onbekende sleutels worden geweigerd' -Action {

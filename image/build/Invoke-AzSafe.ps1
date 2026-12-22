@@ -15,17 +15,23 @@ $script:AzSafeSecrets = [System.Collections.Generic.List[string]]::new()
 # lezen. Een slot maken of verwijderen, een rol maken of toewijzen en een provider registreren staat er bewust niet op.
 # Bij uitrollen mogen alleen create, show en validate in een resource group. validate maakt niets: het controleert het sjabloon
 # vooraf. Een uitrol verwijderen of annuleren, what-if en uitrollen op een ander niveau (subscription, tenant) staan er niet op.
+# De bouwmethode vm (zie VmBuild.Lib.ps1) voegt toe: een versie in een gallery maken (sig image-version create), de exacte versie
+# van een Marketplace-image lezen (vm image show), de bouw-VM stilleggen en generaliseren (vm deallocate, vm generalize),
+# Run Command met een inline script (vm run-command create, show en delete) en de extensies op de bouw-VM lezen en verwijderen
+# (vm extension list en delete). Een VM maken, starten of wijzigen en een extensie zetten kan niet: dat gaat alleen via een uitrol.
 $script:AllowedAzCommands = @(
     '^group (create|delete|exists|list|show|wait)$',
     '^deployment group (create|show|validate)$',
     '^image builder (run|show|show-runs|cancel|delete|list)$',
-    '^sig image-version (list|show|update)$',
+    '^sig image-version (create|list|show|update)$',
     '^resource list$',
     '^provider show$',
     '^monitor activity-log list$',
     '^lock list$',
-    '^vm (get-instance-view|restart|delete|list)$',
-    '^vm run-command invoke$'
+    '^vm (get-instance-view|restart|delete|list|deallocate|generalize)$',
+    '^vm image show$',
+    '^vm run-command (invoke|create|show|delete)$',
+    '^vm extension (list|delete)$'
 )
 
 # De controle (mode check) leest en valideert alleen. Zolang Enable-AzSafeCheckOnly aan staat, weigert de helper elke opdracht die niet
@@ -39,7 +45,8 @@ $script:CheckOnlyAzCommands = @(
     '^provider show$',
     '^monitor activity-log list$',
     '^lock list$',
-    '^vm (get-instance-view|list)$'
+    '^vm (get-instance-view|list)$',
+    '^vm image show$'
 )
 $script:AzSafeCheckOnly = $false
 

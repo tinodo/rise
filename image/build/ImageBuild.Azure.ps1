@@ -401,10 +401,15 @@ function Get-AzImageTemplateName {
         if ($result.NotFound) {
             return @()
         }
+        # Staat Microsoft.VirtualMachineImages niet op Registered (de bouwmethode vm heeft die provider niet nodig), dan bestaat er geen sjabloon.
+        $codes = @(Get-OptionalProperty -InputObject $result.ErrorInfo -Name 'Codes' -Default @())
+        if (@($codes | Where-Object { $_ -in 'MissingSubscriptionRegistration', 'SubscriptionNotRegistered', 'NoRegisteredProviderFound' }).Count -gt 0) {
+            return @()
+        }
         throw 'De lijst met image templates is niet te lezen.'
     }
     $names = ConvertFrom-AzJson -Raw $result.Raw
-    return @($names)
+    return @($names | Where-Object { -not [string]::IsNullOrWhiteSpace([string] $_) })
 }
 
 function Get-ResourceNameFromId {
