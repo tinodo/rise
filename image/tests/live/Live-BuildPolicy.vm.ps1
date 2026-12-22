@@ -107,6 +107,9 @@ Invoke-ImageTest -Name 'Live: Build-Shell.ps1 en Build-Policy.ps1 bouwen de boom
             Assert-True ($plan.Text -match ('applicatiecontrole: \w+ ' + $name + ': copy \(plan\)')) "apply-profile.ps1 vindt het beleidsbestand $name"
         }
 
+        # Apply-profile laadt de modules met de testbewaking in de sessie; zet de echte module terug voor CiTool.
+        Import-Module (Join-Path $imageRoot 'payload\scripts\lib\RiseAppControl.psm1') -Force -Global -DisableNameChecking
+
         # 4. Laden in auditmodus. Alleen de auditversies gaan verder; de basisbeleiden zijn hierboven gecontroleerd.
         $items = @(
             [pscustomobject]@{ Name = 'base-allow'; Cip = (Join-Path $policy 'appcontrol\base-allow.cip'); Id = (Get-RiseAppControlPolicyId -Role AllowBase).ToString('B').ToUpperInvariant() }

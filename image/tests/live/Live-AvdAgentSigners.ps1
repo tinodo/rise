@@ -67,6 +67,19 @@ function Measure-Msi {
         ($prefix + 'ondertekenaar | uitgever ' + $signer.Publisher + ' | CA ' + $signer.Name + ' | CertRoot ' + $signer.RootType + ' ' + $signer.RootValue + ' | ' + $fileNames.Count + ' bestand(en): ' + ($fileNames -join '; ')) | Out-Host
         $products = @($signer.Files | ForEach-Object { $_.ProductName } | Where-Object { $_ } | Sort-Object -Unique)
         if ($products.Count -gt 0) { ($prefix + '  producten: ' + ($products -join '; ')) | Out-Host }
+        $ruleEkus = @($signer.Ekus | ForEach-Object { $_.Value + ' ' + $_.FriendlyName })
+        ($prefix + '  EKU''s in de regel van ConfigCI: ' + $(if ($ruleEkus.Count -gt 0) { $ruleEkus -join '; ' } else { 'geen' })) | Out-Host
+        $example = @($signer.Files | Select-Object -First 1)
+        if ($example.Count -eq 1 -and $example[0].Source) {
+            $examplePath = Join-Path $target $example[0].Source
+            if (Test-Path -LiteralPath $examplePath -PathType Leaf) {
+                $exampleSignature = Get-AuthenticodeSignature -LiteralPath $examplePath
+                if ($null -ne $exampleSignature.SignerCertificate) {
+                    $leafEkus = @($exampleSignature.SignerCertificate.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId.Value + ' ' + $_.FriendlyName })
+                    ($prefix + '  EKU''s van het bladcertificaat van ' + $example[0].Source + ': ' + ($leafEkus -join '; ')) | Out-Host
+                }
+            }
+        }
     }
     $unsigned = @($inventory.Hashes | ForEach-Object { $_.Source } | Sort-Object -Unique)
     if ($unsigned.Count -gt 0) { ($prefix + 'zonder bruikbare handtekening (hash): ' + ($unsigned -join '; ')) | Out-Host }
