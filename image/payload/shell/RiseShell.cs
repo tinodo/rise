@@ -5,6 +5,8 @@
 // De shell leest C:\RISE\state\profile.json (alleen lezen), policy\ceiling.json en per pakket
 // packs\<naam>\pack.json. Het profiel levert alleen id's van applicaties. Het pad en de argumenten van elke
 // applicatie komen uit pack.json en zijn vast. De shell start alleen die vaste paden met die vaste argumenten.
+// Een uitzondering is de platformapplicatie edge: het profiel noemt het id, het pad staat vast in de shell en Edge
+// krijgt nooit argumenten (de startpagina en de lijst met websites komen uit het beleid van Edge).
 //
 // Gebruik:
 //   RiseShell.exe                          toont de balk; een extra argument geeft afsluitcode 2
@@ -127,6 +129,11 @@ namespace Rise.Shell
     // Test-RiseProfile en Test-RisePack in RiseVm.psm1.
     internal static class Loader
     {
+        // Een platformapplicatie hoort bij geen pakket: het profiel noemt het id, het pad staat vast.
+        // De startpagina en de lijst met websites van Edge komen uit het beleid, nooit uit het profiel.
+        private const string EdgeId = "edge";
+        private const string EdgeDisplayName = "Microsoft Edge";
+        private const string EdgePath = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
         private static readonly Regex ProfileIdPattern = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z", RegexOptions.CultureInvariant);
         private static readonly Regex PackNamePattern = new Regex(@"\A[a-z][a-z0-9-]{1,38}[a-z0-9]\z", RegexOptions.CultureInvariant);
         private static readonly Regex AppIdPattern = new Regex(@"\A[a-z][a-z0-9-]{0,38}[a-z0-9]\z", RegexOptions.CultureInvariant);
@@ -168,6 +175,12 @@ namespace Rise.Shell
             }
             foreach (string app in apps)
             {
+                if (app == EdgeId)
+                {
+                    if (ceilingSites.Count == 0) { result.Fail("app-outside-ceiling"); }
+                    else if (sites.Count == 0) { result.Fail("edge-without-sites"); }
+                    continue;
+                }
                 bool inCeiling = false;
                 bool inProfilePack = false;
                 foreach (KeyValuePair<string, List<string>> entry in ceilingPacks)
@@ -207,6 +220,18 @@ namespace Rise.Shell
 
             foreach (string app in apps)
             {
+                if (app == EdgeId)
+                {
+                    AppEntry edge = new AppEntry();
+                    edge.Id = EdgeId;
+                    edge.DisplayName = EdgeDisplayName;
+                    edge.FullPath = EdgePath;
+                    edge.WorkingDirectory = Path.GetDirectoryName(EdgePath);
+                    edge.Arguments = new string[0];
+                    if (checkFiles && !File.Exists(edge.FullPath)) { result.Fail("start-file-missing"); continue; }
+                    result.Apps.Add(edge);
+                    continue;
+                }
                 string owner = null;
                 foreach (KeyValuePair<string, List<string>> entry in ceilingPacks)
                 {
@@ -353,6 +378,7 @@ namespace Rise.Shell
                     }
                     List<string> apps = new List<string>();
                     if (!StringList(pack, "apps", AppIdPattern, 20, apps, null, null, null, null, null)) { ok = false; }
+                    if (apps.Contains(EdgeId)) { ok = false; }
                     packs[name] = apps;
                 }
             }
@@ -386,7 +412,7 @@ namespace Rise.Shell
                 Dictionary<string, object> start = item as Dictionary<string, object>;
                 if (start == null) { return "start-files"; }
                 string id = start.TryGetValue("id", out value) ? value as string : null;
-                if (id == null || !AppIdPattern.IsMatch(id) || ids.Contains(id)) { return "start-id"; }
+                if (id == null || !AppIdPattern.IsMatch(id) || id == EdgeId || ids.Contains(id)) { return "start-id"; }
                 ids.Add(id);
                 string path = start.TryGetValue("path", out value) ? value as string : null;
                 if (path == null || !StartPathPattern.IsMatch(path) || !SafeSegments(path)) { return "start-path"; }

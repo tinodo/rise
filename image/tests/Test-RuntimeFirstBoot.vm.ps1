@@ -106,6 +106,7 @@ function New-FirstBootProviders {
                 ShellHash             = ('c' * 64)
                 Resolver              = { param($HostName) return '192.0.2.10' }
                 PathTester            = { param($Path, $Type) $true }
+                PathProtector         = { param($Path) [pscustomobject]@{ Ok = $true; Problems = @() } }
                 PolicyRefresh         = { return 0 }
                 AppLockerRunner       = $appLockerRunner
                 FirewallApplier       = $firewallApplier
@@ -469,6 +470,94 @@ Invoke-ImageTest -Name 'first-boot: hervatten na een fout leest het vastgelegde 
         Assert-Equal 2 $state.attempts 'tweede poging'
         $profileStep = @($state.steps | Where-Object { $_.name -eq 'profile' })[0]
         Assert-Equal 'reused' $profileStep.code 'profiel hergebruikt'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: een profiel dat al is toegepast wordt alleen overgeslagen als de eigen controle nu slaagt, anders opnieuw toegepast' -Action {
+    # Een eerste poging die op de eigen controle strandt (de firewall heeft een extra regel), en een tweede poging waarin
+    # dat is hersteld: de controle slaagt, dus de stap wordt overgeslagen.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $good = $setup.Providers['FirewallRules']
+        $setup.Providers['FirewallRules'] = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1', 'ingebouwde-regel') }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'de eerste poging strandt op de eigen controle'
+        Assert-Equal 1 $environment.Clock.Applies 'het profiel is een keer toegepast'
+        Assert-True (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applied-profile.json')) 'en als toegepast vastgelegd'
+
+        $setup.Providers['FirewallRules'] = $good
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('tweede poging: ' + $result.Text)
+        Assert-Equal 1 $environment.Clock.Applies 'de eigen controle slaagt: het profiel wordt niet opnieuw toegepast'
+        $step = @((Read-FirstBootState -Environment $environment).steps | Where-Object { $_.name -eq 'apply-profile' })[0]
+        Assert-Equal 'skipped|already-applied' ($step.status + '|' + $step.code) 'de stap is overgeslagen'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Blijft de eigen controle mislukken, dan wordt het profiel opnieuw toegepast en is de fout daarna definitief.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['FirewallRules'] = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1', 'ingebouwde-regel') }
+        [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        Assert-Equal 1 $environment.Clock.Applies 'eerste poging'
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'de controle mislukt nog steeds'
+        Assert-Equal 2 $environment.Clock.Applies 'het profiel is opnieuw toegepast'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'self-check-failed' $state.failure 'een duidelijke definitieve fout'
+        $step = @($state.steps | Where-Object { $_.name -eq 'apply-profile' })[0]
+        Assert-Equal 'success|reapplied' ($step.status + '|' + $step.code) 'de stap meldt dat het opnieuw is toegepast'
+        Assert-True ($state.checks.firewallRulesMatch -eq $false) 'de afwijkende controle staat in de staat'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Herstelt het opnieuw toepassen wat mis was, dan slaagt de eerste start.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $clock = $environment.Clock
+        $seen = $environment.Seen
+        $setup.Providers['FirewallRules'] = {
+            if ($clock.Applies -lt 2) { return , @('ingebouwde-regel') }
+            $plan = $seen.Plans[$seen.Plans.Count - 1]
+            return , @($plan | Where-Object { $_.Operation -ceq 'CreateRule' } | ForEach-Object { $_.Name })
+        }.GetNewClosure()
+        [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('na het opnieuw toepassen klopt alles: ' + $result.Text)
+        Assert-Equal 2 $environment.Clock.Applies 'opnieuw toegepast'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'success' $state.result 'geslaagd'
+        $step = @($state.steps | Where-Object { $_.name -eq 'apply-profile' })[0]
+        Assert-Equal 'reapplied' $step.code 'de stap meldt reapplied'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Een ander profiel dan het toegepaste: apply-profile.ps1 weigert, dus de eerste start mislukt.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['FirewallRules'] = { , @('ingebouwde-regel') }
+        [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        $other = '{"schemaVersion":1,"profileId":"ander","packs":[],"apps":[],"sites":["docs.example.nl"]}'
+        [IO.File]::WriteAllText((Join-Path $environment.Root 'state\profile.json'), $other)
+        $state = Read-FirstBootState -Environment $environment
+        $otherUserData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($other))
+        $setup2 = New-FirstBootProviders -Environment $environment -UserData $otherUserData
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup2.Providers -Apply
+        Assert-Equal 1 $result.Exit 'een ander profiel op dezelfde VM'
+        Assert-Equal 'apply-profile-failed' (Read-FirstBootState -Environment $environment).failure 'apply-profile weigert het'
     }
     finally {
         Remove-FirstBootEnvironment -Environment $environment

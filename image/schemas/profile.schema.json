@@ -19,7 +19,7 @@
       "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$" }
     },
     "apps": {
-      "description": "Id's van de startbestanden die de RISE-shell toont. Geen argumenten.",
+      "description": "Id's van de startbestanden die de RISE-shell toont. Geen argumenten. Het id edge is de ingebouwde platformapplicatie Microsoft Edge: ze heeft een vast pad en hoort bij geen pakket. De code van de VM staat edge alleen toe als sites niet leeg is en het plafond websites heeft; een JSON-schema kan dat niet uitdrukken.",
       "type": "array",
       "maxItems": 40,
       "uniqueItems": true,

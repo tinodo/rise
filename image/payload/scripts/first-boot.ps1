@@ -195,7 +195,7 @@ function Invoke-FirstBoot {
             Add-Line ('3. Dienst ' + $name + ': stoppen en op Disabled zetten (nu: ' + $info.Status + '/' + $info.StartType + ').')
         }
         Add-Line '3. Controleert dat niets luistert op TCP 5985 en 5986.'
-        Add-Line ('4. Roept ' + (Join-Path $PSScriptRoot 'apply-profile.ps1') + ' -Apply aan (zie het plan van dat script).')
+        Add-Line ('4. Roept ' + (Join-Path $PSScriptRoot 'apply-profile.ps1') + ' -Apply aan (zie het plan van dat script). Is dit profiel al toegepast en slaagt de eigen controle (stap 5) nu, dan wordt de stap overgeslagen; anders wordt het profiel opnieuw toegepast.')
         Add-Line '5. Eigen controle. Moet nu kloppen: firewall standaard dicht op de drie profielen, actieve regels gelijk aan de verwachte lijst, AppLocker-regels gelijk aan de vastgelegde vingerafdruk, Application Identity op automatisch, profiel toegepast, WinRM en Secondary Logon uit, de .cip-bestanden van applicatiecontrole (twee basisbeleiden en de aanvullingen) gekopieerd, beide lagen van Registry.pol compleet en elk met een gpt.ini met de extensielijst van het register. Mag na de herstart pas actief zijn (pendingReboot): applicatiecontrole, de service Application Identity en het beleid van de computer.'
         Add-Line ('6. Schrijft ' + (Get-RisePath -Name FirstBootFile) + ' (met pendingReboot en de opstarttijd) en zet de taak ''RISE First Boot'' uit. Het script registreert de host niet en herstart de machine niet; de probe zegt pas ready na een herstart als pendingReboot waar is.')
         if ($previousResult -eq 'success') { Add-Line 'Let op: de eerste start is al geslaagd; een uitvoering met -Apply doet niets meer.' }
@@ -293,9 +293,26 @@ function Invoke-FirstBoot {
         Save-RiseFirstBootState -State $state
 
         # 4. Profiel toepassen
-        $appliedHash = $null
+        # Is dit profiel al toegepast (dezelfde hash), dan slaat een nieuwe poging de stap alleen over als de eigen controle
+        # nu slaagt. Strandde de vorige poging op de firewall of het beleid, dan klopt de controle niet en wordt het profiel
+        # opnieuw toegepast: apply-profile.ps1 is herhaalbaar voor hetzelfde profiel. Een ander profiel weigert het script.
+        $self = $null
+        $skipApply = $false
+        $reapply = $false
         $applied = Read-RiseJsonSafe -Path (Get-RisePath -Name AppliedFile)
         if ((Test-RiseObject $applied) -and ((Get-RisePropertyValue $applied 'profileSha256') -ceq $profileHash)) {
+            $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults
+            $failedBefore = @($self.Checks.Keys | Where-Object { -not $self.Checks[$_] })
+            if ($failedBefore.Count -eq 0) {
+                $skipApply = $true
+            }
+            else {
+                Write-RiseLog -Message ('profiel was al toegepast maar de eigen controle mislukt (' + ($failedBefore -join ',') + '); het wordt opnieuw toegepast') -Level WARN
+                $reapply = $true
+                $self = $null
+            }
+        }
+        if ($skipApply) {
             Set-RiseFirstBootStep -State $state -Name 'apply-profile' -Status skipped -Code 'already-applied' -Time (& $now)
         }
         else {
@@ -314,12 +331,14 @@ function Invoke-FirstBoot {
             Set-RiseRoot -Path $Root
             Start-RiseLog -Name 'first-boot'
             if ($code -ne 0) { return (Stop-WithFailure -State $state -Step 'apply-profile' -Code 'apply-profile-failed') }
-            Set-RiseFirstBootStep -State $state -Name 'apply-profile' -Status success -Code 'applied' -Time (& $now)
+            $applyCode = 'applied'
+            if ($reapply) { $applyCode = 'reapplied' }
+            Set-RiseFirstBootStep -State $state -Name 'apply-profile' -Status success -Code $applyCode -Time (& $now)
         }
         Save-RiseFirstBootState -State $state
 
         # 5. Eigen controle
-        $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults
+        if ($null -eq $self) { $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults }
         $checks = $self.Checks
         $state['checks'] = $checks
         $failed = @($checks.Keys | Where-Object { -not $checks[$_] })

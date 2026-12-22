@@ -8,7 +8,7 @@
   "properties": {
     "schemaVersion": { "enum": [1] },
     "packs": {
-      "description": "Per pakket de id's van zijn startbestanden (pack.json: startFiles[].id).",
+      "description": "Per pakket de id's van zijn startbestanden (pack.json: startFiles[].id). De lijst mag leeg zijn: een image met alleen websites en Edge heeft geen pakketten.",
       "type": "array",
       "maxItems": 40,
       "items": {
@@ -18,16 +18,17 @@
         "properties": {
           "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$" },
           "apps": {
+            "description": "Het id edge is gereserveerd voor de ingebouwde platformapplicatie Microsoft Edge en mag hier niet staan.",
             "type": "array",
             "maxItems": 20,
             "uniqueItems": true,
-            "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,38}[a-z0-9]$" }
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,38}[a-z0-9]$", "not": { "enum": ["edge"] } }
           }
         }
       }
     },
     "sites": {
-      "description": "Hostnamen (zonder schema en zonder jokerteken) die een profiel mag kiezen.",
+      "description": "Hostnamen (zonder schema en zonder jokerteken) die een profiel mag kiezen. Heeft het plafond geen websites, dan mag een profiel de platformapplicatie edge niet kiezen.",
       "type": "array",
       "maxItems": 50,
       "uniqueItems": true,

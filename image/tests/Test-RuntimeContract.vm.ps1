@@ -370,6 +370,8 @@ function New-RuntimeGoodProviders {
     $p.AppLockerHash = { $hash }.GetNewClosure()
     $p.AppLockerExpected = { $hash }.GetNewClosure()
     $p.Packs = { param($Profile, $Ceiling) , @([pscustomobject]@{ Name = 'rise-testapp'; Ok = $true }) }
+    $p.PlatformApps = { param($Profile) , @() }
+    $p.ForeignPacks = { param($Profile, $Ceiling) , [string[]] @() }
     $p.EdgeExpected = {
         param($Profile)
         , @([pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Microsoft\Edge\URLBlocklist'; name = '1'; type = 'String'; value = '*' },

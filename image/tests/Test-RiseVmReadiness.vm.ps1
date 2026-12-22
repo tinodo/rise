@@ -8,8 +8,8 @@ Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
 $sampleProfileJson = [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples 'profile.sample.json'))
 $ceilingJson = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
 $fixedCheckNames = @('firstBootCompleted', 'rebootDone', 'profileValid', 'profileApplied', 'appControlAllowEnforced', 'appControlDenyEnforced',
-    'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
-    'appLockerRulesMatch', 'packsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent')
+    'appControlNoForeignPacks', 'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
+    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent')
 
 # Providers waarbij alles klopt. Een test verandert een provider om een fout na te bootsen.
 function New-GoodProviders {
@@ -28,7 +28,7 @@ Invoke-ImageTest -Name 'Gereed: alle checks waar, in de vaste volgorde en met de
     $readiness = Get-RiseReadiness -Providers (New-GoodProviders)
     Assert-True $readiness.Ready ('gereed: ' + ($readiness.Reasons -join ','))
     Assert-Equal 0 $readiness.Reasons.Count 'geen redenen'
-    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 18 checks'
+    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 20 checks'
     foreach ($name in $fixedCheckNames) { Assert-True ($readiness.Checks[$name] -eq $true) "$name is waar" }
     Assert-Equal 'exam-sample' $readiness.ProfileId 'profiel-id'
     Assert-Equal 0 $readiness.Errors.Count 'geen providerfouten'
@@ -394,6 +394,45 @@ Invoke-ImageTest -Name 'Gereed: een provider die HKLM leest geeft het type van e
     Assert-OnlyFails $p 'machinePolicyEffective' 'machine-policy-not-effective' 'een tekst 1 op de plaats van een DWORD 1'
 }
 
+Invoke-ImageTest -Name 'Gereed: Edge als platformapplicatie moet op zijn pad staan, en een aanvulling van een ander pakket mag er niet zijn' -Action {
+    $edgeProfile = '{"schemaVersion":1,"profileId":"web","packs":[],"apps":["edge"],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/start"}'
+    $edgeCeiling = '{"schemaVersion":1,"packs":[],"sites":["exam.example.nl"]}'
+    $webApplied = [pscustomobject]@{ schemaVersion = 1; profileId = 'web'; profileSha256 = ('a' * 64) }
+    $noPackState = New-RuntimeAppControlState -Packs @()
+    $make = {
+        param($Applied, $State)
+        $p = New-RuntimeGoodProviders -ProfileJson $edgeProfile -CeilingJson $edgeCeiling
+        $p.Applied = { $Applied }.GetNewClosure()
+        $p.AppControl = { param($Profile) , $State }.GetNewClosure()
+        $p.Packs = { param($Profile, $Ceiling) , @() }
+        $p.PlatformApps = { param($Profile) , @([pscustomobject]@{ Name = 'edge'; Ok = $true }) }
+        return $p
+    }
+    $readiness = Get-RiseReadiness -Providers (& $make $webApplied $noPackState)
+    Assert-True $readiness.Ready ('een profiel met alleen Edge, zonder pakketten, is gereed: ' + ($readiness.Reasons -join ','))
+    $p = & $make $webApplied $noPackState; $p.PlatformApps = { param($Profile) , @([pscustomobject]@{ Name = 'edge'; Ok = $false }) }
+    Assert-OnlyFails $p 'platformAppsPresent' 'platform-app-missing' 'Edge staat niet op zijn vaste pad'
+    $p = & $make $webApplied $noPackState; $p.PlatformApps = { param($Profile) , @() }
+    Assert-OnlyFails $p 'platformAppsPresent' 'platform-app-missing' 'de status van Edge ontbreekt'
+    $p = & $make $webApplied $noPackState; $p.PlatformApps = { param($Profile) $null }
+    Assert-OnlyFails $p 'platformAppsPresent' 'platform-app-missing' 'geen gegevens over Edge'
+    $p = & $make $webApplied $noPackState; $p.PlatformApps = { param($Profile) throw 'pad onleesbaar' }
+    Assert-Equal 'platform-app-missing,probe-error' ((Get-RiseReadiness -Providers $p).Reasons -join ',') 'een fout bij het lezen geeft ook probe-error'
+    Assert-True (Get-RiseReadiness -Providers (New-GoodProviders)).Ready 'een profiel zonder platformapplicatie heeft geen status nodig'
+
+    $p = New-GoodProviders; $p.ForeignPacks = { param($Profile, $Ceiling) , [string[]] @('rise-matlab') }
+    Assert-OnlyFails $p 'appControlNoForeignPacks' 'appcontrol-foreign-pack' 'de aanvulling van een pakket dat niet in het profiel zit staat in CiPolicies\Active'
+    $p = New-GoodProviders; $p.ForeignPacks = { param($Profile, $Ceiling) $null }
+    Assert-OnlyFails $p 'appControlNoForeignPacks' 'appcontrol-foreign-pack' 'geen gegevens over de aanvullingen'
+    $p = New-GoodProviders; $p.ForeignPacks = { param($Profile, $Ceiling) throw 'map onleesbaar' }
+    Assert-Equal 'appcontrol-foreign-pack,probe-error' ((Get-RiseReadiness -Providers $p).Reasons -join ',') 'een fout bij het lezen geeft ook probe-error'
+    $captured = @{ Profile = $null; Ceiling = $null }
+    $p = New-GoodProviders; $p.ForeignPacks = { param($Profile, $Ceiling) $captured.Profile = $Profile; $captured.Ceiling = $Ceiling; , [string[]] @() }.GetNewClosure()
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'gereed'
+    Assert-Equal 'exam-sample' $captured.Profile.profileId 'de provider krijgt het profiel'
+    Assert-Equal 'rise-testapp' $captured.Ceiling.packs[0].name 'en het plafond'
+}
+
 Invoke-ImageTest -Name 'Gereed: een providerfout maakt de check onwaar en voegt probe-error toe' -Action {
     $p = New-GoodProviders; $p.Listeners = { throw 'boem' }
     $readiness = Get-RiseReadiness -Providers $p
@@ -437,7 +476,7 @@ Invoke-ImageTest -Name 'Probe-resultaat: geldig volgens het schema, compact, ASC
     Assert-Equal '2026.12.1' $parsed.imageVersion 'imageVersion'
     Assert-Equal '26200.1000' $parsed.windowsBuild 'windowsBuild'
     Assert-Equal 'exam-sample' $parsed.profile 'profiel'
-    Assert-Equal 18 @($parsed.checks.PSObject.Properties).Count 'achttien checks'
+    Assert-Equal 20 @($parsed.checks.PSObject.Properties).Count 'twintig checks'
 
     $p = New-GoodProviders; $p.Listeners = { , @(5986) }
     $json = New-RiseProbeResult -Readiness (Get-RiseReadiness -Providers $p) -ImageInfo $info -ProfileId 'exam-sample'

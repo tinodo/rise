@@ -396,6 +396,67 @@ Invoke-ImageTest -Name 'Pakket: Get-RisePackStatus controleert het startbestand'
     }
 }
 
+Invoke-ImageTest -Name 'Edge: een platformapplicatie zonder pakket, met een vast pad en alleen als er websites zijn' -Action {
+    $good = '{"schemaVersion":1,"profileId":"web","packs":[],"apps":["edge"],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/start"}'
+    Assert-Equal 0 (Get-ProfileReasons $good).Count 'Edge zonder pakket'
+    Assert-Equal 0 (Get-ProfileReasons '{"schemaVersion":1,"profileId":"met-pakket","packs":["rise-testapp"],"apps":["rise-testapp","edge"],"sites":["exam.example.nl"]}').Count 'Edge naast de applicatie van een pakket'
+
+    # Het plafond mag geen pakketten hebben: een profiel met alleen websites en Edge past erin.
+    $noPacks = '{"schemaVersion":1,"packs":[],"sites":["exam.example.nl"]}'
+    Assert-True (Test-RiseCeiling -Ceiling ($noPacks | ConvertFrom-Json)).Valid 'een plafond met lege packs is geldig'
+    Assert-Equal 0 (Get-ProfileReasons $good $noPacks).Count 'een profiel met Edge past in een plafond zonder pakketten'
+
+    Assert-True ((Get-ProfileReasons $good '{"schemaVersion":1,"packs":[],"sites":[]}') -contains 'app-outside-ceiling') 'het plafond heeft geen websites: Edge mag niet'
+    Assert-True ((Get-ProfileReasons '{"schemaVersion":1,"profileId":"web","packs":[],"apps":["edge"],"sites":[]}') -contains 'edge-without-sites') 'Edge zonder websites in het profiel'
+    Assert-True ((Get-ProfileReasons '{"schemaVersion":1,"profileId":"web","packs":[],"apps":["edge","edge"],"sites":["exam.example.nl"]}') -contains 'app-duplicate') 'Edge twee keer'
+    Assert-True ((Get-ProfileReasons '{"schemaVersion":1,"profileId":"web","packs":[],"apps":["Edge"],"sites":["exam.example.nl"]}') -contains 'app-id') 'hoofdletters in het id'
+    Assert-True ((Get-ProfileReasons '{"schemaVersion":1,"profileId":"web","packs":[],"apps":["msedge"],"sites":["exam.example.nl"]}') -contains 'app-outside-ceiling') 'een ander id is geen platformapplicatie'
+    Assert-Equal 0 (Get-ProfileReasons '{"schemaVersion":1,"profileId":"zonder","packs":[],"apps":[],"sites":["exam.example.nl"]}').Count 'websites zonder Edge blijven geldig: ze doen dan niets, want de student kan Edge niet starten'
+
+    $reserved = '{"schemaVersion":1,"packs":[{"name":"rise-x1","apps":["edge"]}],"sites":["exam.example.nl"]}'
+    Assert-True ((Test-RiseCeiling -Ceiling ($reserved | ConvertFrom-Json)).Reasons -contains 'ceiling-app-reserved') 'een pakket mag het id edge niet gebruiken (plafond)'
+    $base = '{"schemaVersion":1,"name":"rise-testapp","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"edge","path":"testapp.exe","displayName":"Test"}]}'
+    Assert-True ((Test-RisePack -Pack ($base | ConvertFrom-Json) -ExpectedName 'rise-testapp').Reasons -contains 'pack-start-id-reserved') 'een pakket mag het id edge niet gebruiken (startbestand)'
+
+    Assert-Equal 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' (Get-RisePlatformApp -Id 'edge').Path 'het vaste pad van Edge'
+    Assert-True ($null -eq (Get-RisePlatformApp -Id 'rise-testapp') -and $null -eq (Get-RisePlatformApp -Id $null) -and $null -eq (Get-RisePlatformApp -Id 'EDGE')) 'alleen het id edge, in kleine letters'
+
+    $workspace = New-RuntimeWorkspace
+    try {
+        [void] (New-RuntimeRoot -Path $workspace -WithProfile)
+        Set-RiseRoot -Path $workspace
+        $ceiling = $ceilingJson | ConvertFrom-Json
+        $edgeOnly = $good | ConvertFrom-Json
+        $resolved = Resolve-RiseProfileApps -Profile $edgeOnly -Ceiling $ceiling
+        Assert-True $resolved.Ok ('opgelost zonder pakket: ' + ($resolved.Errors -join ','))
+        $app = @($resolved.Apps)[0]
+        Assert-Equal 'edge|C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe|Microsoft Edge||True' ($app.id + '|' + $app.fullPath + '|' + $app.displayName + '|' + ($app.arguments -join ',') + '|' + $app.platform) 'het vaste pad, de naam en geen argumenten'
+        Assert-Equal 0 $app.arguments.Count 'Edge krijgt nooit argumenten'
+        $lockerApps = Get-RiseAppLockerApps -Resolved $resolved
+        Assert-Equal 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' (@($lockerApps | ForEach-Object { $_.Path }) -join ',') 'alleen het pad van Edge voor AppLocker, zonder kindprocessen'
+
+        $both = '{"schemaVersion":1,"profileId":"beide","packs":["rise-testapp"],"apps":["edge","rise-testapp"],"sites":["exam.example.nl"]}' | ConvertFrom-Json
+        $resolved = Resolve-RiseProfileApps -Profile $both -Ceiling $ceiling
+        Assert-True $resolved.Ok ('opgelost met pakket: ' + ($resolved.Errors -join ','))
+        $lockerApps = Get-RiseAppLockerApps -Resolved $resolved
+        Assert-Equal 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe,C:\Program Files\RISE Testapp\testapp.exe,C:\Program Files\RISE Testapp\helper\testhelper.exe' (@($lockerApps | ForEach-Object { $_.Path }) -join ',') 'Edge, het startbestand en het kindproces'
+
+        $status = Get-RisePlatformAppStatus -Profile $edgeOnly -PathTester { param($Path, $Type) $Path -like '*msedge.exe' }
+        Assert-Equal 'edge|True' (@($status)[0].Name + '|' + @($status)[0].Ok) 'Edge staat er'
+        $status = Get-RisePlatformAppStatus -Profile $edgeOnly -PathTester { param($Path, $Type) $false }
+        Assert-True (-not @($status)[0].Ok) 'Edge ontbreekt'
+        $none = Get-RisePlatformAppStatus -Profile ($sampleProfileJson | ConvertFrom-Json)
+        Assert-Equal 0 $none.Count 'zonder platformapplicatie geen status'
+        Assert-Equal 0 (Get-RisePlatformAppStatus -Profile $null).Count 'zonder profiel geen status'
+        $packStatus = Get-RisePackStatus -Profile $edgeOnly -Ceiling $ceiling -PathTester { param($Path, $Type) $true }
+        Assert-Equal 0 @($packStatus).Count 'een profiel zonder pakketten heeft geen pakketstatus'
+    }
+    finally {
+        Set-RiseRoot -Path 'C:\RISE'
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
 Invoke-ImageTest -Name 'Metadata: het verzoek heeft de header Metadata: true, geen proxy en de vaste URL' -Action {
     $request = New-RiseMetadataRequest -Uri 'http://169.254.169.254/metadata/instance/compute/userData?api-version=2021-01-01&format=text' -TimeoutSeconds 7
     Assert-Equal 'true' $request.Headers['Metadata'] 'header Metadata'

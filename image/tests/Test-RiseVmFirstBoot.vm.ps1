@@ -149,6 +149,53 @@ Invoke-ImageTest -Name 'Kopie van de beleidsbestanden: Test-RiseCipStaged vergel
     }
 }
 
+Invoke-ImageTest -Name 'Tweede profiel: Get-RiseForeignPackPolicies vindt de aanvulling van een pakket dat niet in het profiel zit' -Action {
+    Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseAppControl.psm1')
+    $workspace = New-RuntimeWorkspace
+    try {
+        $policyRoot = Join-Path $workspace 'policy'
+        $packs = Join-Path $policyRoot 'appcontrol\packs'
+        $active = Join-Path $workspace 'active'
+        New-Item -ItemType Directory -Path $packs -Force | Out-Null
+        [IO.File]::WriteAllBytes((Join-Path $packs 'rise-a1.cip'), [byte[]] (1..40))
+        [IO.File]::WriteAllBytes((Join-Path $packs 'rise-b1.cip'), [byte[]] (41..90))
+        $ceiling = '{"schemaVersion":1,"packs":[{"name":"rise-a1","apps":["a-app"]},{"name":"rise-b1","apps":["b-app"]},{"name":"rise-c1","apps":["c-app"]}],"sites":[]}' | ConvertFrom-Json
+        $profileA = '{"schemaVersion":1,"profileId":"p","packs":["rise-a1"],"apps":["a-app"],"sites":[]}' | ConvertFrom-Json
+        $fileFor = { param([string] $Name) Join-Path $active ('{' + (Get-RiseAppControlPolicyId -Role PackSupplemental -Name $Name).ToString('D').ToUpperInvariant() + '}.cip') }
+
+        $missing = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 0 @($missing).Count 'zonder map Active is er niets vreemds'
+        New-Item -ItemType Directory -Path $active | Out-Null
+        [IO.File]::WriteAllBytes((Join-Path $active '{00000000-0000-0000-0000-000000000009}.cip'), [byte[]] (1..5))
+        $system = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 0 @($system).Count 'een beleid dat niet van RISE is, telt niet'
+        [IO.File]::WriteAllBytes((& $fileFor 'rise-a1'), [byte[]] (1..40))
+        $own = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 0 @($own).Count 'de aanvulling van het eigen pakket is goed'
+
+        [IO.File]::WriteAllBytes((& $fileFor 'rise-b1'), [byte[]] (41..90))
+        $foreign = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 'rise-b1' (@($foreign) -join ',') 'de aanvulling van een ander pakket uit de map met pakketten'
+        [IO.File]::WriteAllBytes((& $fileFor 'rise-c1'), [byte[]] (1..9))
+        $foreign = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 'rise-b1,rise-c1' (@($foreign) -join ',') 'ook een pakket dat alleen in het plafond staat'
+        $lower = Join-Path $active ((Split-Path -Leaf (& $fileFor 'rise-c1')).ToLowerInvariant())
+        Move-Item -LiteralPath (& $fileFor 'rise-c1') -Destination $lower
+        $lowerCase = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 'rise-b1,rise-c1' (@($lowerCase) -join ',') 'hoofdletters in de bestandsnaam maken niets uit'
+
+        $profileNone = '{"schemaVersion":1,"profileId":"leeg","packs":[],"apps":[],"sites":[]}' | ConvertFrom-Json
+        $withoutPacks = Get-RiseForeignPackPolicies -Profile $profileNone -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 'rise-a1,rise-b1,rise-c1' (@($withoutPacks) -join ',') 'zonder pakketten in het profiel is elke aanvulling vreemd'
+        $withoutCeiling = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $null -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 'rise-b1' (@($withoutCeiling) -join ',') 'zonder plafond blijven de pakketten uit de map over (c1 is dan onbekend)'
+    }
+    finally {
+        Remove-Module -Name RiseAppControl -Force -ErrorAction SilentlyContinue
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
 Invoke-ImageTest -Name 'Staat van de eerste start: stappen, fout en schema' -Action {
     $workspace = New-RuntimeWorkspace
     try {

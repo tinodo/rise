@@ -22,6 +22,29 @@ $script:RisePattern = @{
     InstallDir   = '\AC:\\Program Files( \(x86\))?\\[^\\*?<>|"]+(\\[^\\*?<>|"]+)*\z'
     StartPath    = '\A[^\\/:*?<>|"][^:*?<>|"]*\z'
     VersionText  = '\A[A-Za-z0-9._+-]{1,40}\z'
+    TenantId     = '\A[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\z'
+}
+
+# Ingebouwde platformapplicaties. Ze horen niet bij een pakket: het id staat in apps van het profiel en het pad en de
+# naam staan hier vast. De shell toont ze en AppLocker staat het pad toe. Een pakket mag zo'n id niet gebruiken.
+# Edge heeft geen argumenten van het profiel: de startpagina en de lijst met websites komen uit het beleid.
+$script:RisePlatformApps = [ordered]@{
+    edge = [pscustomobject]@{ Id = 'edge'; DisplayName = 'Microsoft Edge'; Path = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' }
+}
+
+function Get-RisePlatformApp {
+    [CmdletBinding()]
+    param([AllowNull()] $Id)
+    if ($Id -isnot [string] -or -not $script:RisePlatformApps.Contains($Id)) { return $null }
+    $app = $script:RisePlatformApps[$Id]
+    if ($app.Id -cne $Id) { return $null }
+    return $app
+}
+
+function Test-RisePlatformAppId {
+    [CmdletBinding()]
+    param([AllowNull()] $Id)
+    return ($null -ne (Get-RisePlatformApp -Id $Id))
 }
 
 #region Paden, tijd en tekst
@@ -464,9 +487,12 @@ function Test-RiseCeiling {
                 Add-RiseReason $v 'ceiling-pack' ('' + $packName)
             }
             $inner = New-RiseValidation
-            [void] (Test-RiseNameList -Validation $inner -Object $pack -Name 'apps' -Pattern $script:RisePattern.AppId `
-                    -MaxCount 20 -TypeCode 'ceiling-apps' -CountCode 'ceiling-apps' -ItemCode 'ceiling-apps' -DuplicateCode 'ceiling-apps')
+            $packApps = Test-RiseNameList -Validation $inner -Object $pack -Name 'apps' -Pattern $script:RisePattern.AppId `
+                -MaxCount 20 -TypeCode 'ceiling-apps' -CountCode 'ceiling-apps' -ItemCode 'ceiling-apps' -DuplicateCode 'ceiling-apps'
             foreach ($code in $inner.Reasons) { Add-RiseReason $v $code }
+            foreach ($packApp in $packApps) {
+                if (Test-RisePlatformAppId $packApp) { Add-RiseReason $v 'ceiling-app-reserved' $packApp }
+            }
         }
     }
     $inner = New-RiseValidation
@@ -562,6 +588,13 @@ function Test-RiseProfile {
         if (-not $ceilingPacks.ContainsKey($pack)) { Add-RiseReason $v 'pack-outside-ceiling' $pack }
     }
     foreach ($app in $apps) {
+        # Een platformapplicatie (Edge) hoort bij geen pakket. Ze mag alleen als het plafond websites heeft en het
+        # profiel er zelf ook kiest: Edge zonder websites heeft niets om te tonen.
+        if (Test-RisePlatformAppId $app) {
+            if ($ceilingSites.Count -eq 0) { Add-RiseReason $v 'app-outside-ceiling' $app }
+            elseif ($sites.Count -eq 0) { Add-RiseReason $v 'edge-without-sites' $app }
+            continue
+        }
         $owners = @($ceilingPacks.Keys | Where-Object { $ceilingPacks[$_] -ccontains $app })
         if ($owners.Count -eq 0) {
             Add-RiseReason $v 'app-outside-ceiling' $app
@@ -616,6 +649,7 @@ function Test-RisePack {
             if (-not (Test-RiseObject $start)) { Add-RiseReason $v 'pack-start-files'; continue }
             $id = Get-RisePropertyValue $start 'id'
             if (-not (Test-RiseMatch $id $script:RisePattern.AppId)) { Add-RiseReason $v 'pack-start-id' }
+            elseif (Test-RisePlatformAppId $id) { Add-RiseReason $v 'pack-start-id-reserved' $id }
             elseif (-not $ids.Add([string] $id)) { Add-RiseReason $v 'pack-start-duplicate' $id }
             $path = Get-RisePropertyValue $start 'path'
             if (-not (Test-RiseMatch $path $script:RisePattern.StartPath) -or -not (Test-RiseRelativeSegments $path)) {
@@ -650,7 +684,7 @@ function Read-RisePack {
 }
 
 # Zoekt bij elk id van het profiel het vaste startbestand in pack.json. Het profiel levert
-# alleen id's; pad en argumenten komen uit het pakket.
+# alleen id's; pad en argumenten komen uit het pakket. Een platformapplicatie (Edge) heeft een vast pad en geen pakket.
 function Resolve-RiseProfileApps {
     [CmdletBinding()]
     param(
@@ -683,6 +717,20 @@ function Resolve-RiseProfileApps {
     }
     $profileAppList = (Get-RisePropertyBox $Profile 'apps').Value
     foreach ($app in $profileAppList) {
+        $platform = Get-RisePlatformApp -Id $app
+        if ($null -ne $platform) {
+            [void] $apps.Add([pscustomobject]@{
+                    id          = [string] $platform.Id
+                    pack        = ''
+                    installDir  = [System.IO.Path]::GetDirectoryName($platform.Path)
+                    path        = [System.IO.Path]::GetFileName($platform.Path)
+                    fullPath    = [string] $platform.Path
+                    displayName = [string] $platform.DisplayName
+                    arguments   = [string[]] @()
+                    platform    = $true
+                })
+            continue
+        }
         $owner = $null
         if ($owners.ContainsKey([string] $app)) {
             $owner = @($owners[[string] $app] | Where-Object { $profilePacks -ccontains $_ } | Select-Object -First 1)
@@ -724,6 +772,7 @@ function Resolve-RiseProfileApps {
                 fullPath    = $full
                 displayName = [string] (Get-RisePropertyValue $start[0] 'displayName')
                 arguments   = [string[]] $arguments
+                platform    = $false
             })
     }
     return [pscustomobject]@{
@@ -773,7 +822,7 @@ function Get-RiseAppLockerApps {
     $packsWithApps = New-Object System.Collections.Generic.List[string]
     foreach ($app in @($Resolved.Apps)) {
         if ($seen.Add([string] $app.fullPath)) { [void] $apps.Add([pscustomobject]@{ Path = [string] $app.fullPath }) }
-        if (-not $packsWithApps.Contains([string] $app.pack)) { [void] $packsWithApps.Add([string] $app.pack) }
+        if ($app.pack -and -not $packsWithApps.Contains([string] $app.pack)) { [void] $packsWithApps.Add([string] $app.pack) }
     }
     foreach ($packName in $packsWithApps) {
         foreach ($child in (Get-RisePackChildren -Pack $Resolved.Packs[$packName])) {
@@ -824,6 +873,156 @@ function Get-RisePackStatus {
         [void] $results.Add([pscustomobject]@{ Name = '(apps)'; Ok = $false })
     }
     return , @($results.ToArray())
+}
+
+# De platformapplicaties van het profiel (Edge) moeten op hun vaste pad staan. Ze horen bij geen pakket.
+function Get-RisePlatformAppStatus {
+    [CmdletBinding()]
+    param([AllowNull()] $Profile, [scriptblock] $PathTester)
+    if ($null -eq $PathTester) {
+        $PathTester = { param($Path, $Type) Test-Path -LiteralPath $Path -PathType $Type }
+    }
+    $results = New-Object System.Collections.Generic.List[object]
+    if (-not (Test-RiseObject $Profile)) { return , @() }
+    foreach ($app in @((Get-RisePropertyBox $Profile 'apps').Value)) {
+        $platform = Get-RisePlatformApp -Id $app
+        if ($null -eq $platform) { continue }
+        [void] $results.Add([pscustomobject]@{ Name = [string] $platform.Id; Ok = [bool] (& $PathTester ([string] $platform.Path) 'Leaf') })
+    }
+    return , @($results.ToArray())
+}
+
+#endregion
+
+#region Beschermde paden
+
+# Een pad onder Program Files is geen bewijs dat een student een programma niet kan vervangen: een map kan een
+# koppeling (junction of symbolische koppeling) naar een andere plek zijn, en een bestand of map kan schrijfrechten hebben
+# voor gebruikers. AppLocker staat een programma toe op pad. apply-profile.ps1 controleert daarom voor elk startbestand en
+# kindproces dat het bestand en elke map tot en met Program Files (1) geen koppeling is, (2) geen schrijf-, wijzig-,
+# eigenaar- of rechtenrecht geeft aan Everyone, Authenticated Users, Users en de groepen waar een student bij hoort, en
+# (3) een eigenaar heeft die SYSTEM, Administrators of TrustedInstaller is (de eigenaar mag altijd de rechten wijzigen).
+$script:RiseBroadPrincipals = [ordered]@{
+    'S-1-1-0'      = 'Everyone'
+    'S-1-5-11'     = 'Authenticated Users'
+    'S-1-5-32-545' = 'Users'
+    'S-1-5-4'      = 'Interactive'
+    'S-1-5-14'     = 'Remote Interactive Logon'
+    'S-1-5-32-555' = 'Remote Desktop Users'
+}
+
+# FileSystemRights: GenericAll, GenericWrite, TakeOwnership, ChangePermissions, Delete, WriteAttributes,
+# DeleteSubdirectoriesAndFiles, WriteExtendedAttributes, AppendData (maakt een map) en WriteData (maakt een bestand).
+$script:RiseWriteRightsMask = (0x10000000 -bor 0x40000000 -bor 0x80000 -bor 0x40000 -bor 0x10000 -bor 0x100 -bor 0x40 -bor 0x10 -bor 0x4 -bor 0x2)
+
+# De eigenaren die geen probleem zijn. De SID van TrustedInstaller wordt op de machine opgezocht.
+function Get-RiseTrustedOwnerSids {
+    [CmdletBinding()]
+    param()
+    $sids = New-Object System.Collections.Generic.List[string]
+    [void] $sids.Add('S-1-5-18')
+    [void] $sids.Add('S-1-5-32-544')
+    try {
+        $account = New-Object System.Security.Principal.NTAccount('NT SERVICE\TrustedInstaller')
+        [void] $sids.Add($account.Translate([System.Security.Principal.SecurityIdentifier]).Value)
+    }
+    catch {
+        Write-Verbose 'TrustedInstaller is niet op te zoeken'
+    }
+    return , ([string[]] $sids.ToArray())
+}
+
+# De gegevens van een bestand of map voor Test-RiseProtectedPath: bestaat het, is het een koppeling, wie is de eigenaar
+# en welke toestemmingsregels (Allow) heeft het. Rights is het toegangsmasker; InheritOnly betekent dat de regel alleen
+# voor onderliggende bestanden en mappen geldt en niet voor dit pad zelf. Dit is de standaardprovider; een test geeft
+# een eigen provider mee.
+function Get-RisePathSecurity {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    $isDirectory = [System.IO.Directory]::Exists($Path)
+    if (-not $isDirectory -and -not [System.IO.File]::Exists($Path)) {
+        return [pscustomobject]@{ Path = $Path; Exists = $false; IsDirectory = $false; ReparsePoint = $false; Owner = $null; Rules = @() }
+    }
+    $attributes = [System.IO.File]::GetAttributes($Path)
+    $reparse = (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    if ($isDirectory) { $security = (New-Object System.IO.DirectoryInfo($Path)).GetAccessControl() }
+    else { $security = (New-Object System.IO.FileInfo($Path)).GetAccessControl() }
+    $owner = $null
+    $ownerIdentity = $security.GetOwner([System.Security.Principal.SecurityIdentifier])
+    if ($null -ne $ownerIdentity) { $owner = $ownerIdentity.Value }
+    $rules = New-Object System.Collections.Generic.List[object]
+    foreach ($rule in $security.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+        $inheritOnly = (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0)
+        [void] $rules.Add([pscustomobject]@{ Sid = [string] $rule.IdentityReference.Value; Rights = [int] $rule.FileSystemRights; InheritOnly = $inheritOnly })
+    }
+    return [pscustomobject]@{ Path = $Path; Exists = $true; IsDirectory = $isDirectory; ReparsePoint = $reparse; Owner = $owner; Rules = @($rules.ToArray()) }
+}
+
+# De map Program Files waaronder een pad staat (C:\Program Files of C:\Program Files (x86)), of $null.
+function Get-RiseProtectedRoot {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    $match = [regex]::Match($Path, '\A(?i:C:\\Program Files( \(x86\))?)(?=\\)')
+    if ($match.Success) { return $match.Value }
+    return $null
+}
+
+# Controleert een bestand en elke map erboven tot en met Root. Zonder Root is dat C:\Program Files of
+# C:\Program Files (x86), volgens het pad. Provider (een scriptblock met param($Path) dat Get-RisePathSecurity nabootst)
+# en TrustedOwner (extra eigenaren, alleen voor tests) bestaan voor tests. Het resultaat heeft Ok en Problems; een
+# probleem is een korte tekst als writable:Users:<pad>, reparse:<pad>, owner:<sid>:<pad>, missing:<pad> of outside-root:<pad>.
+function Test-RiseProtectedPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [string] $Root,
+        [scriptblock] $Provider,
+        [string[]] $TrustedOwner = @()
+    )
+    if ($null -eq $Provider) { $Provider = { param($Item) Get-RisePathSecurity -Path $Item } }
+    $problems = New-Object System.Collections.Generic.List[string]
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if (-not $Root) { $Root = Get-RiseProtectedRoot -Path $full }
+    $rootFull = $null
+    if ($Root) { $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\') }
+    if (-not $rootFull -or -not $full.StartsWith($rootFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        [void] $problems.Add('outside-root:' + $full)
+        return [pscustomobject]@{ Ok = $false; Problems = [string[]] $problems.ToArray() }
+    }
+    $trusted = New-Object System.Collections.Generic.List[string]
+    foreach ($sid in (Get-RiseTrustedOwnerSids)) { [void] $trusted.Add([string] $sid) }
+    foreach ($sid in @($TrustedOwner)) { [void] $trusted.Add([string] $sid) }
+    $current = $full
+    while ($true) {
+        $info = & $Provider $current
+        if (-not [bool] (Get-RiseAnyProperty $info @('Exists'))) {
+            # Een pad dat er niet is, valt niet te beschermen; het eerste ontbrekende pad stopt de controle.
+            [void] $problems.Add('missing:' + $current)
+            break
+        }
+        else {
+            if ([bool] (Get-RiseAnyProperty $info @('ReparsePoint'))) { [void] $problems.Add('reparse:' + $current) }
+            $owner = [string] (Get-RiseAnyProperty $info @('Owner'))
+            if ($owner -cnotin $trusted) {
+                if (-not $owner) { $owner = 'unknown' }
+                [void] $problems.Add('owner:' + $owner + ':' + $current)
+            }
+            foreach ($rule in (ConvertTo-RiseFlatList (Get-RiseAnyProperty $info @('Rules')))) {
+                if ([bool] (Get-RiseAnyProperty $rule @('InheritOnly'))) { continue }
+                $sid = [string] (Get-RiseAnyProperty $rule @('Sid'))
+                if (-not $script:RiseBroadPrincipals.Contains($sid)) { continue }
+                if (([int] (Get-RiseAnyProperty $rule @('Rights')) -band $script:RiseWriteRightsMask) -ne 0) {
+                    [void] $problems.Add('writable:' + $script:RiseBroadPrincipals[$sid] + ':' + $current)
+                }
+            }
+        }
+        if ($current -ieq $rootFull) { break }
+        $parent = [System.IO.Path]::GetDirectoryName($current)
+        if ([string]::IsNullOrEmpty($parent)) { break }
+        $current = $parent
+    }
+    return [pscustomobject]@{ Ok = ($problems.Count -eq 0); Problems = [string[]] $problems.ToArray() }
 }
 
 #endregion
@@ -1382,6 +1581,12 @@ $script:RiseChecks = @(
             return [bool] $status.Deny.Enforced
         }
     },
+    @{ Name = 'appControlNoForeignPacks'; Code = 'appcontrol-foreign-pack'; Test = {
+            param($d)
+            if ($null -eq $d.ForeignPacks) { return $false }
+            return (@($d.ForeignPacks).Count -eq 0)
+        }
+    },
     @{ Name = 'vbsRunning'; Code = 'vbs-not-running'; Test = {
             param($d)
             if (-not (Test-RiseObject $d.DeviceGuard)) { return $false }
@@ -1449,6 +1654,18 @@ $script:RiseChecks = @(
             $expectedCount = @($profilePacks).Count
             $statuses = @($d.Packs)
             if ($statuses.Count -lt $expectedCount) { return $false }
+            foreach ($status in $statuses) {
+                if (-not [bool] (Get-RisePropertyValue $status 'Ok')) { return $false }
+            }
+            return $true
+        }
+    },
+    @{ Name = 'platformAppsPresent'; Code = 'platform-app-missing'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.Profile) -or $null -eq $d.PlatformApps) { return $false }
+            $wanted = @((Get-RisePropertyBox $d.Profile 'apps').Value | Where-Object { Test-RisePlatformAppId $_ })
+            $statuses = @($d.PlatformApps)
+            if ($statuses.Count -lt $wanted.Count) { return $false }
             foreach ($status in $statuses) {
                 if (-not [bool] (Get-RisePropertyValue $status 'Ok')) { return $false }
             }
@@ -1532,12 +1749,15 @@ function Get-RiseReadiness {
         }
     }
     $d['Packs'] = $null
+    $d['PlatformApps'] = $null
+    $d['ForeignPacks'] = Invoke-RiseProvider -Providers $Providers -Name 'ForeignPacks' -Errors $errors -Arguments @($d['Profile'], $d['Ceiling'])
     $d['EdgeExpected'] = $null
     $d['EdgeActual'] = $null
     $d['PolicyFiles'] = $null
     $d['MachineRegistry'] = $null
     if ((Test-RiseObject $d['Profile']) -and (Test-RiseObject $d['Ceiling'])) {
         $d['Packs'] = Invoke-RiseProvider -Providers $Providers -Name 'Packs' -Errors $errors -Arguments @($d['Profile'], $d['Ceiling'])
+        $d['PlatformApps'] = Invoke-RiseProvider -Providers $Providers -Name 'PlatformApps' -Errors $errors -Arguments @(, $d['Profile'])
         $d['EdgeExpected'] = Invoke-RiseProvider -Providers $Providers -Name 'EdgeExpected' -Errors $errors -Arguments @(, $d['Profile'])
         if ($null -ne $d['EdgeExpected']) {
             $keys = @($d['EdgeExpected'] | ForEach-Object { [string] (Get-RiseAnyProperty $_ @('key')) } | Where-Object { $_ } | Select-Object -Unique)
@@ -1885,6 +2105,8 @@ function New-RiseDefaultProviders {
         return ([System.IO.File]::ReadAllText($path).Trim().ToLowerInvariant())
     }
     $p['Packs'] = { param($Profile, $Ceiling) Get-RisePackStatus -Profile $Profile -Ceiling $Ceiling }
+    $p['PlatformApps'] = { param($Profile) Get-RisePlatformAppStatus -Profile $Profile }
+    $p['ForeignPacks'] = { param($Profile, $Ceiling) Get-RiseForeignPackPolicies -Profile $Profile -Ceiling $Ceiling }
     $p['EdgeExpected'] = { param($Profile) Get-RiseEdgeSettingsForProfile -Profile $Profile }
     $p['EdgeActual'] = { param($Keys) Get-RiseRegistryValues -Keys $Keys }
     $p['MachineRegistry'] = { param($Keys) Get-RiseRegistryValues -Keys $Keys }
@@ -2124,6 +2346,51 @@ function Test-RiseCipStaged {
         if ($null -eq $sourceHash -or -not $activeHashes.ContainsKey($sourceHash)) { [void] $missing.Add([string] $entry.Name) }
     }
     return [pscustomobject]@{ Ok = ($missing.Count -eq 0); Missing = [string[]] $missing.ToArray() }
+}
+
+# De namen van pakketten waarvan de RISE-aanvulling van applicatiecontrole in CiPolicies\Active staat terwijl het pakket niet
+# in het profiel zit. Een tweede profiel op dezelfde VM laat de aanvullingen van het eerste staan; apply-profile.ps1 weigert dat
+# (profile-change-refused) en de probe meldt het toch. Het beleids-ID van een aanvulling volgt uit de naam van het pakket
+# (Get-RiseAppControlPolicyId), dus we herkennen alleen pakketten die we kennen: die van het plafond en die van policy\appcontrol\packs.
+function Get-RiseForeignPackPolicies {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Profile,
+        [AllowNull()] $Ceiling,
+        [string] $PolicyRoot,
+        [string] $ActivePath
+    )
+    if ($null -eq (Get-Command -Name 'Get-RiseAppControlPolicyId' -ErrorAction SilentlyContinue)) { throw 'appcontrol-module-missing' }
+    if (-not $PolicyRoot) { $PolicyRoot = Get-RisePath -Name Policy }
+    if (-not $ActivePath) { $ActivePath = Join-Path (Get-RiseNativePath -Relative 'CodeIntegrity') 'CiPolicies\Active' }
+    $known = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
+    if (Test-RiseObject $Ceiling) {
+        $ceilingPacks = (Get-RisePropertyBox $Ceiling 'packs').Value
+        if (Test-RiseArray $ceilingPacks) {
+            foreach ($pack in $ceilingPacks) {
+                $name = Get-RisePropertyValue $pack 'name'
+                if (Test-RiseMatch $name $script:RisePattern.PackName) { [void] $known.Add([string] $name) }
+            }
+        }
+    }
+    $packDirectory = Join-Path (Join-Path $PolicyRoot 'appcontrol') 'packs'
+    if (Test-Path -LiteralPath $packDirectory -PathType Container) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $packDirectory -Filter '*.cip' -File)) {
+            if (Test-RiseMatch $file.BaseName $script:RisePattern.PackName) { [void] $known.Add([string] $file.BaseName) }
+        }
+    }
+    $active = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $ActivePath -PathType Container) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $ActivePath -Filter '*.cip' -File)) { [void] $active.Add($file.BaseName.Trim('{', '}')) }
+    }
+    $own = Get-RiseProfilePackNames -Profile $Profile
+    $foreign = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $known) {
+        if ($own -ccontains $name) { continue }
+        $id = (Get-RiseAppControlPolicyId -Role PackSupplemental -Name $name).ToString('D')
+        if ($active.Contains($id)) { [void] $foreign.Add($name) }
+    }
+    return , ([string[]] $foreign.ToArray())
 }
 
 # Alleen SYSTEM en beheerders schrijven; studenten lezen (de shell leest het profiel).

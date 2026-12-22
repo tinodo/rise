@@ -184,6 +184,41 @@ try {
         }
     }
 
+    Invoke-ImageTest -Name 'Shell --validate: Edge is een platformapplicatie met een vast pad, zonder pakket' -Action {
+        $edgePath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+        $root = New-ShellRoot
+        Set-RootFile $root 'policy\ceiling.json' '{"schemaVersion":1,"packs":[],"sites":["exam.example.nl"]}'
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"web","packs":[],"apps":["edge"],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/start"}'
+        $result = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)
+        Assert-Equal 0 $result.ExitCode ('een profiel met alleen Edge en een plafond zonder pakketten: ' + $result.Output + $result.Error)
+        Assert-Equal 'OK profile=web apps=1' $result.Output 'een applicatie, zonder pakket'
+        $files = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root, '--check-files')
+        if (Test-Path -LiteralPath $edgePath -PathType Leaf) {
+            Assert-Equal 'OK profile=web apps=1' $files.Output 'Edge staat op zijn vaste pad'
+        }
+        else {
+            Assert-Equal 1 $files.ExitCode 'Edge staat niet op deze machine'
+            Assert-Equal 'FAIL start-file-missing' $files.Output 'code'
+        }
+
+        Set-RootFile $root 'policy\ceiling.json' '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"beide","packs":["rise-testapp"],"apps":["rise-testapp","edge"],"sites":["exam.example.nl"]}'
+        Assert-Equal 'OK profile=beide apps=2' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'Edge naast de applicatie van een pakket'
+
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"zonder","packs":[],"apps":["edge"],"sites":[]}'
+        Assert-Equal 'FAIL edge-without-sites' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'Edge zonder websites in het profiel'
+        Set-RootFile $root 'policy\ceiling.json' '{"schemaVersion":1,"packs":[],"sites":[]}'
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"zonder","packs":[],"apps":["edge"],"sites":[]}'
+        Assert-Equal 'FAIL app-outside-ceiling' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'het plafond heeft geen websites: Edge mag niet'
+        Set-RootFile $root 'policy\ceiling.json' '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["edge"]}],"sites":["exam.example.nl"]}'
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[]}'
+        Assert-Equal 'FAIL ceiling-invalid' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'een pakket in het plafond mag het id edge niet gebruiken'
+        Set-RootFile $root 'policy\ceiling.json' '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
+        Set-RootFile $root 'packs\rise-testapp\pack.json' '{"schemaVersion":1,"name":"rise-testapp","displayName":"x","publisher":"x","version":"1","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"edge","path":"testapp.exe","displayName":"x"}],"canExecuteCode":false,"updatesDisabled":true}'
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[]}'
+        Assert-Equal 'FAIL pack-invalid-start-id' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'een pakket mag het id edge niet als startbestand gebruiken'
+    }
+
     Invoke-ImageTest -Name 'Shell en Test-RiseProfile geven hetzelfde oordeel over profielen' -Action {
         $ceiling = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]},{"name":"rise-matlab","apps":["matlab","matlab-doc"]}],"sites":["exam.example.nl","docs.example.nl"]}' | ConvertFrom-Json
         $long = 'a' * 63
@@ -216,6 +251,12 @@ try {
             @{ Json = '{"schemaVersion":1,"profileId":"x","packs":"rise-testapp","apps":[],"sites":[]}'; Valid = $false },
             @{ Json = '{"profileId":"x","packs":[],"apps":[],"sites":[]}'; Valid = $false },
             @{ Json = '{"schemaVersion":1,"Profileid":"x","packs":[],"apps":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":["edge"],"sites":["exam.example.nl"]}'; Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp","edge"],"sites":["exam.example.nl"]}'; Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":["edge"],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":["edge","edge"],"sites":["exam.example.nl"]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":["Edge"],"sites":["exam.example.nl"]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":["msedge"],"sites":["exam.example.nl"]}'; Valid = $false },
             @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/start"}'; Valid = $true },
             @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl"}'; Valid = $true },
             @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl:443/start?a=1#top"}'; Valid = $true },
