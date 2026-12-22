@@ -55,6 +55,7 @@ $script:ImageBuilderIdentityName = 'id-rise-aib'
 $script:FederatedCredentialName = 'fic-rise-azure-proof'
 $script:ProofRoleName = 'RISE Proof Contributor'
 $script:ImageBuilderRoleName = 'RISE Image Builder'
+$script:ImageBuilderNetworkRoleName = 'RISE Image Builder Network'
 # A subscription that a managing tenant reaches through Azure Lighthouse takes
 # no custom role from that tenant: Azure answers RoleDefinitionLimitExceeded.
 # With -UseBuiltInRoles the installation makes no role definition and plans the
@@ -117,6 +118,11 @@ $script:ImageBuilderActions = @(
     'Microsoft.Compute/images/write',
     'Microsoft.Compute/images/read',
     'Microsoft.Compute/images/delete'
+)
+$script:ImageBuilderNetworkActions = @(
+    'Microsoft.Network/virtualNetworks/read',
+    'Microsoft.Network/virtualNetworks/subnets/read',
+    'Microsoft.Network/virtualNetworks/subnets/join/action'
 )
 $script:RequiredProviders = @(
     'Microsoft.Storage',
@@ -2028,54 +2034,74 @@ function Get-RiseBootstrapPlan {
         -Name $script:ImageBuilderRoleName `
         -Description 'RISE-OWNED: minimum Azure Image Builder gallery permissions from Microsoft Learn' `
         -Actions $script:ImageBuilderActions
-    $imageRoles = @($customRoles | Where-Object {
-        [string] (
-            Get-RiseObjectValue `
-                -InputObject $_ `
-                -Name 'roleName' `
-                -Default ''
-        ) -eq $script:ImageBuilderRoleName
-    })
-    $imageRole = $imageRoles | Select-Object -First 1
-    $imageRoleAction = if (-not $customRolesComplete -or
-        $imageRoles.Count -gt 1) {
-        'block'
+    $imageRoleSpecs = @(
+        [pscustomobject]@{
+            Name = $script:ImageBuilderRoleName
+            Definition = $imageRoleDefinition
+            Reason = 'zeven minimale gallery-acties; geen Contributor'
+        }
+    )
+    if ($null -ne $script:ImageChain) {
+        $networkRoleDefinition = New-RiseCustomRoleDefinition `
+            -Name $script:ImageBuilderNetworkRoleName `
+            -Description 'RISE-OWNED: minimum Azure Image Builder build-network permissions from Microsoft Learn' `
+            -Actions $script:ImageBuilderNetworkActions
+        $imageRoleSpecs += [pscustomobject]@{
+            Name = $script:ImageBuilderNetworkRoleName
+            Definition = $networkRoleDefinition
+            Reason = 'drie minimale netwerkacties voor het build-subnet; geen Network Contributor'
+        }
     }
-    elseif ($null -eq $imageRole) {
-        'create'
-    }
-    elseif (
-        Test-RiseRoleDefinition `
-            -Role $imageRole `
-            -Expected $imageRoleDefinition
-    ) {
-        'existing'
-    }
-    else {
-        'block'
-    }
-    Add-RiseBootstrapItem `
-        -PlanItems $planItems `
-        -Type 'RoleDefinition' `
-        -Identifier $script:ImageBuilderRoleName `
-        -Action $imageRoleAction `
-        -Reason $(if ($imageRoleAction -eq 'block') {
-            'Het script kan de bestaande rol niet als passende RISE-rol bevestigen. Het past deze rol niet aan.'
+    foreach ($imageRoleSpec in $imageRoleSpecs) {
+        $imageRoles = @($customRoles | Where-Object {
+            [string] (
+                Get-RiseObjectValue `
+                    -InputObject $_ `
+                    -Name 'roleName' `
+                    -Default ''
+            ) -eq $imageRoleSpec.Name
+        })
+        $imageRole = $imageRoles | Select-Object -First 1
+        $imageRoleAction = if (-not $customRolesComplete -or
+            $imageRoles.Count -gt 1) {
+            'block'
+        }
+        elseif ($null -eq $imageRole) {
+            'create'
+        }
+        elseif (
+            Test-RiseRoleDefinition `
+                -Role $imageRole `
+                -Expected $imageRoleSpec.Definition
+        ) {
+            'existing'
         }
         else {
-            'zeven minimale gallery-acties; geen Contributor'
-        }) `
-        -Payload @{ Definition = $imageRoleDefinition } `
-        -Fingerprint $(if ($null -ne $imageRole) {
-            Get-RiseObjectFingerprint -Value $imageRole
+            'block'
         }
-        else {
-            Get-RiseObjectFingerprint -Value $imageRoleDefinition
-        }) `
-        -RequiredActions @(
-            'Microsoft.Authorization/roleDefinitions/write'
-        ) `
-        -Permissions $permissions
+        Add-RiseBootstrapItem `
+            -PlanItems $planItems `
+            -Type 'RoleDefinition' `
+            -Identifier $imageRoleSpec.Name `
+            -Action $imageRoleAction `
+            -Reason $(if ($imageRoleAction -eq 'block') {
+                'Het script kan de bestaande rol niet als passende RISE-rol bevestigen. Het past deze rol niet aan.'
+            }
+            else {
+                $imageRoleSpec.Reason
+            }) `
+            -Payload @{ Definition = $imageRoleSpec.Definition } `
+            -Fingerprint $(if ($null -ne $imageRole) {
+                Get-RiseObjectFingerprint -Value $imageRole
+            }
+            else {
+                Get-RiseObjectFingerprint -Value $imageRoleSpec.Definition
+            }) `
+            -RequiredActions @(
+                'Microsoft.Authorization/roleDefinitions/write'
+            ) `
+            -Permissions $permissions
+    }
 
     if ($UseBuiltInRoles) {
         [void] $planItems.RemoveAll([Predicate[object]] {
@@ -2253,30 +2279,41 @@ function Get-RiseBootstrapPlan {
             -Action 'show' `
             -Reason 'niet gedaan: de ingebouwde rol Contributor omvat het koppelen van een managed identity al' `
             -Permissions $permissions
-        if ($null -ne $script:ImageChain) {
-            foreach ($chainGroup in @($script:ImageChain.Groups)) {
-                $chainRole = if ($chainGroup.Purpose -eq 'gallery') {
-                    'Contributor'
-                }
-                else {
+    }
+    if ($null -ne $script:ImageChain) {
+        foreach ($chainGroup in @($script:ImageChain.Groups)) {
+            # Without -UseBuiltInRoles both groups get a narrow custom role: the
+            # gallery groups the role for writing versions, the build network
+            # the role for joining the build subnet.
+            $chainRole = if ($chainGroup.Purpose -ne 'gallery') {
+                if ($UseBuiltInRoles) {
                     'Network Contributor'
                 }
-                $assignmentDefinitions += [pscustomobject]@{
-                    Identifier = (
-                        "$chainRole@$script:ImageBuilderIdentityName#" +
-                        (Get-RiseFingerprint -Value $chainGroup.Scope)
-                    )
-                    Role = $chainRole
-                    PrincipalId = $aibPrincipalId
-                    Scope = $chainGroup.Scope
-                    Assignee = $script:ImageBuilderIdentityName
-                    Reason = $(if ($chainGroup.Purpose -eq 'gallery') {
-                        'Image Builder schrijft versies in deze gallery'
-                    }
-                    else {
-                        'Image Builder koppelt het build-subnet in dit bouwnetwerk'
-                    })
+                else {
+                    $script:ImageBuilderNetworkRoleName
                 }
+            }
+            elseif ($UseBuiltInRoles) {
+                'Contributor'
+            }
+            else {
+                $script:ImageBuilderRoleName
+            }
+            $assignmentDefinitions += [pscustomobject]@{
+                Identifier = (
+                    "$chainRole@$script:ImageBuilderIdentityName#" +
+                    (Get-RiseFingerprint -Value $chainGroup.Scope)
+                )
+                Role = $chainRole
+                PrincipalId = $aibPrincipalId
+                Scope = $chainGroup.Scope
+                Assignee = $script:ImageBuilderIdentityName
+                Reason = $(if ($chainGroup.Purpose -eq 'gallery') {
+                    'Image Builder schrijft versies in deze gallery'
+                }
+                else {
+                    'Image Builder koppelt het build-subnet in dit bouwnetwerk'
+                })
             }
         }
     }
@@ -2304,7 +2341,7 @@ function Get-RiseBootstrapPlan {
                 'Image Builder op een exact opgegeven gallery-scope'
         }
     }
-    if ($galleryScopes.Count -eq 0) {
+    if ($galleryScopes.Count -eq 0 -and $null -eq $script:ImageChain) {
         Add-RiseBootstrapItem `
             -PlanItems $planItems `
             -Type 'GalleryAssignment' `
@@ -4872,8 +4909,8 @@ function Invoke-RiseBootstrapMain {
         [void] (Get-RiseIdentityExceptions)
     }
     if (-not [string]::IsNullOrWhiteSpace($ImageChainFile)) {
-        if (-not $UseBuiltInRoles) {
-            throw '-ImageChainFile werkt alleen met -UseBuiltInRoles: de rollen van Image Builder zijn dan ingebouwde rollen.'
+        if (@($GalleryResourceGroup).Count -gt 0) {
+            throw '-ImageChainFile en -GalleryResourceGroup sluiten elkaar uit: de keten noemt de gallery-groepen zelf.'
         }
         $ImageChainFile = Assert-RisePathOutsideRepository `
             -Path $ImageChainFile

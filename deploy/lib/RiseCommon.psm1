@@ -9,6 +9,7 @@ $script:RiseManagedObjectNames = [ordered]@{
     PolicyAssignment = 'rise-allowed-locations'
     ProofRole = 'RISE Proof Contributor'
     ImageBuilderRole = 'RISE Image Builder'
+    ImageBuilderNetworkRole = 'RISE Image Builder Network'
 }
 
 function Get-RiseRepositoryRoot {

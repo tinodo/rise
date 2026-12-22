@@ -1834,11 +1834,10 @@ function global:az {
                 -Name 'Name' `
                 -Default ''
         )
-        $roleGuid = if ($definitionName -eq 'RISE Proof Contributor') {
-            'role-proof-guid'
-        }
-        else {
-            'role-aib-guid'
+        $roleGuid = switch ($definitionName) {
+            'RISE Proof Contributor' { 'role-proof-guid' }
+            'RISE Image Builder Network' { 'role-aibnet-guid' }
+            default { 'role-aib-guid' }
         }
         $role = [pscustomobject]@{
             id = "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/$roleGuid"

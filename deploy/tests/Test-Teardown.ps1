@@ -798,6 +798,65 @@ try {
         ).action 'role from another subscription is not deleted'
     }
 
+    Invoke-RiseTest -Name 'A9b: de smalle netwerkrol van Image Builder wordt als RISE-rol aangewezen' -Action {
+        Reset-FakeCloud
+        $global:RISE_FAKE.Roles.Add(
+            [pscustomobject]@{
+                id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/role-definition-network'
+                name = 'role-definition-network'
+                roleName = 'RISE Image Builder Network'
+                description = 'RISE-OWNED Image Builder Network'
+                assignableScopes = @(
+                    '/subscriptions/00000000-0000-0000-0000-000000000000'
+                )
+                permissions = @(
+                    [pscustomobject]@{
+                        actions = @(
+                            'Microsoft.Network/virtualNetworks/read'
+                        )
+                        notActions = @()
+                        dataActions = @()
+                        notDataActions = @()
+                    }
+                )
+            })
+        $plan = Read-Plan -Run (
+            Invoke-TeardownScript `
+                -PlanName 'network-role.json' `
+                -SkipEntra
+        )
+        Assert-Equal 'delete' (
+            Item `
+                -Plan $plan `
+                -Type 'RoleDefinition' `
+                -Identifier 'RISE Image Builder Network'
+        ).action 'de netwerkrol met RISE-OWNED-kenmerk wordt verwijderd'
+
+        Reset-FakeCloud
+        $global:RISE_FAKE.Roles.Add(
+            [pscustomobject]@{
+                id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/role-definition-network'
+                name = 'role-definition-network'
+                roleName = 'RISE Image Builder Network'
+                description = 'zonder kenmerk'
+                assignableScopes = @(
+                    '/subscriptions/00000000-0000-0000-0000-000000000000'
+                )
+                permissions = @()
+            })
+        $unowned = Read-Plan -Run (
+            Invoke-TeardownScript `
+                -PlanName 'network-role-unowned.json' `
+                -SkipEntra
+        )
+        Assert-True -Condition (
+            (Item `
+                -Plan $unowned `
+                -Type 'RoleDefinition' `
+                -Identifier 'RISE Image Builder Network').action -ne 'delete'
+        ) 'een rol met die naam maar zonder RISE-OWNED-kenmerk blijft staan'
+    }
+
     Invoke-RiseTest -Name 'A10: role is blocked by an unplanned assignment in skipped scope' -Action {
         Reset-FakeCloud
         $assignment = [pscustomobject]@{

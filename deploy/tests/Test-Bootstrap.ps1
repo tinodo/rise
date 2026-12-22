@@ -1403,7 +1403,12 @@ Invoke-RiseTest -Name 'Image-keten: het invoerbestand wordt streng gelezen' -Act
     $noRoles = Invoke-BootstrapScript `
         -PlanName 'chain-no-roles-plan.json' `
         -ImageChainFile $good
-    Assert-Equal 1 $noRoles.ExitCode '-ImageChainFile vraagt -UseBuiltInRoles'
+    Assert-Equal 0 $noRoles.ExitCode '-ImageChainFile werkt ook zonder -UseBuiltInRoles'
+    $withGalleryGroup = Invoke-BootstrapScript `
+        -PlanName 'chain-with-gallery-group-plan.json' `
+        -ImageChainFile $good `
+        -GalleryResourceGroup @('rg-gallery')
+    Assert-Equal 1 $withGalleryGroup.ExitCode '-ImageChainFile en -GalleryResourceGroup sluiten elkaar uit'
     foreach ($case in @(
         @{ Name = 'prefix'; Json = $script:ChainJson.Replace('rg-rise-gallery-primary', 'rg-gallery-primary') },
         @{ Name = 'region'; Json = $script:ChainJson.Replace('"swedencentral"', '"mars"') },
@@ -1539,6 +1544,82 @@ Invoke-RiseTest -Name 'Image-keten: groepen, sloten en rollen voor id-rise-aib' 
     ) 'een bestaande groep van de keten toont hoeveel resources erin staan'
     Assert-True -Condition ($filled.sha256 -ne $again.sha256) `
         'de inhoud van de groep telt mee in de hash van het plan'
+}
+
+Invoke-RiseTest -Name 'Image-keten: zonder -UseBuiltInRoles krijgt id-rise-aib smalle rollen op de gallery-groepen en het bouwnetwerk' -Action {
+    Reset-FakeBootstrapCloud
+    $path = New-TestImageChainFile -Name 'chain-custom-input.json' -Json $script:ChainJson
+    $dry = Invoke-BootstrapScript `
+        -PlanName 'chain-custom-plan.json' `
+        -ImageChainFile $path
+    $plan = Read-Plan -Run $dry
+    Assert-Equal 0 $dry.ExitCode 'het plan met de keten en aangepaste rollen is uitvoerbaar'
+    $chainRoles = @(
+        $plan.items | Where-Object {
+            $_.type -eq 'RoleAssignment' -and $_.identifier -like '*@id-rise-aib#*'
+        }
+    )
+    Assert-Equal 3 $chainRoles.Count 'drie rollen voor id-rise-aib'
+    Assert-Equal 2 @($chainRoles | Where-Object { $_.identifier -like 'RISE Image Builder@*' }).Count `
+        'de smalle rol op de twee gallery-groepen'
+    Assert-Equal 1 @($chainRoles | Where-Object { $_.identifier -like 'RISE Image Builder Network@*' }).Count `
+        'de smalle netwerkrol op het bouwnetwerk'
+    Assert-Equal 0 @($chainRoles | Where-Object { $_.identifier -like 'Contributor@*' -or $_.identifier -like 'Network Contributor@*' }).Count `
+        'id-rise-aib krijgt geen brede rol'
+    Assert-Equal 0 @($plan.items | Where-Object { $_.type -eq 'GalleryAssignment' }).Count `
+        'de keten vervangt de melding dat er geen gallery-scope is'
+    foreach ($roleName in @('RISE Image Builder', 'RISE Image Builder Network')) {
+        Assert-Equal 'create' (
+            Get-PlanItem -Plan $plan -Type 'RoleDefinition' -Identifier $roleName
+        ).action "de rol $roleName wordt gemaakt"
+    }
+
+    $global:RISE_FAKE.Calls.Clear()
+    $run = Invoke-BootstrapScript `
+        -PlanName 'chain-custom-execute.json' `
+        -ImageChainFile $path `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'de uitvoering met de smalle rollen slaagt'
+    $commands = @($global:RISE_FAKE.Calls | ForEach-Object { $_ -join ' ' })
+    Assert-Sequence -Commands $commands -ExpectedInOrder @(
+        'role definition create',
+        'group create --name rg-rise-gallery-primary',
+        'role assignment create',
+        'lock create --name lock-rise-gallery-primary'
+    ) 'de rol en de groep bestaan vóór de toewijzing, het slot komt daarna'
+    foreach ($gallery in @('rg-rise-gallery-primary', 'rg-rise-gallery-standby')) {
+        Assert-Equal 1 @(
+            $commands | Where-Object {
+                $_ -like "role assignment create*--role RISE Image Builder --scope */resourceGroups/$gallery --assignee-object-id*"
+            }
+        ).Count "de smalle rol staat op $gallery"
+    }
+    Assert-Equal 1 @(
+        $commands | Where-Object {
+            $_ -like 'role assignment create*--role RISE Image Builder Network --scope */resourceGroups/rg-rise-aibnet --assignee-object-id*'
+        }
+    ).Count 'de smalle netwerkrol staat op het bouwnetwerk'
+    $networkRole = @(
+        $global:RISE_FAKE.Roles | Where-Object { $_.roleName -eq 'RISE Image Builder Network' }
+    ) | Select-Object -First 1
+    Assert-True -Condition ($null -ne $networkRole) 'de netwerkrol is gemaakt'
+    Assert-Equal 'Microsoft.Network/virtualNetworks/read,Microsoft.Network/virtualNetworks/subnets/join/action,Microsoft.Network/virtualNetworks/subnets/read' `
+        (@($networkRole.permissions[0].actions | Sort-Object) -join ',') 'precies drie netwerkacties'
+    Assert-Equal 0 (
+        @($networkRole.permissions[0].notActions).Count +
+        @($networkRole.permissions[0].dataActions).Count
+    ) 'de netwerkrol heeft geen uitsluitingen en geen data-acties'
+
+    $global:RISE_FAKE.Calls.Clear()
+    $withoutChain = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'no-chain-roles-plan.json'
+    )
+    Assert-Equal 0 @(
+        $withoutChain.items | Where-Object {
+            $_.type -eq 'RoleDefinition' -and $_.identifier -eq 'RISE Image Builder Network'
+        }
+    ).Count 'zonder keten bestaat de netwerkrol niet in het plan'
 }
 
 Invoke-RiseTest -Name 'Image-keten: een slot op het bouwnetwerk alleen op verzoek, en afwijkende groepen blokkeren' -Action {

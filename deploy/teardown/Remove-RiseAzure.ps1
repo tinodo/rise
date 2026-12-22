@@ -2312,7 +2312,8 @@ function Build-Plan {
         if ($roleState.State -ne 'Present') {
             foreach ($roleName in @(
                 $script:Names.ProofRole,
-                $script:Names.ImageBuilderRole
+                $script:Names.ImageBuilderRole,
+                $script:Names.ImageBuilderNetworkRole
             )) {
                 Add-Item `
                     -Items $items `
@@ -2326,7 +2327,8 @@ function Build-Plan {
         else {
             foreach ($roleName in @(
                 $script:Names.ProofRole,
-                $script:Names.ImageBuilderRole
+                $script:Names.ImageBuilderRole,
+                $script:Names.ImageBuilderNetworkRole
             )) {
                 $before = $items.Count
                 Plan-ExactObject `
