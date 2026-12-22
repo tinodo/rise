@@ -149,6 +149,53 @@ Invoke-ImageTest -Name 'Kopie van de beleidsbestanden: Test-RiseCipStaged vergel
     }
 }
 
+Invoke-ImageTest -Name 'Tweede profiel: Get-RiseForeignPackPolicies vindt de aanvulling van een pakket dat niet in het profiel zit' -Action {
+    Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseAppControl.psm1')
+    $workspace = New-RuntimeWorkspace
+    try {
+        $policyRoot = Join-Path $workspace 'policy'
+        $packs = Join-Path $policyRoot 'appcontrol\packs'
+        $active = Join-Path $workspace 'active'
+        New-Item -ItemType Directory -Path $packs -Force | Out-Null
+        [IO.File]::WriteAllBytes((Join-Path $packs 'rise-a1.cip'), [byte[]] (1..40))
+        [IO.File]::WriteAllBytes((Join-Path $packs 'rise-b1.cip'), [byte[]] (41..90))
+        $ceiling = '{"schemaVersion":1,"packs":[{"name":"rise-a1","apps":["a-app"]},{"name":"rise-b1","apps":["b-app"]},{"name":"rise-c1","apps":["c-app"]}],"sites":[]}' | ConvertFrom-Json
+        $profileA = '{"schemaVersion":1,"profileId":"p","packs":["rise-a1"],"apps":["a-app"],"sites":[]}' | ConvertFrom-Json
+        $fileFor = { param([string] $Name) Join-Path $active ('{' + (Get-RiseAppControlPolicyId -Role PackSupplemental -Name $Name).ToString('D').ToUpperInvariant() + '}.cip') }
+
+        $missing = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 0 @($missing).Count 'zonder map Active is er niets vreemds'
+        New-Item -ItemType Directory -Path $active | Out-Null
+        [IO.File]::WriteAllBytes((Join-Path $active '{00000000-0000-0000-0000-000000000009}.cip'), [byte[]] (1..5))
+        $system = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 0 @($system).Count 'een beleid dat niet van RISE is, telt niet'
+        [IO.File]::WriteAllBytes((& $fileFor 'rise-a1'), [byte[]] (1..40))
+        $own = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 0 @($own).Count 'de aanvulling van het eigen pakket is goed'
+
+        [IO.File]::WriteAllBytes((& $fileFor 'rise-b1'), [byte[]] (41..90))
+        $foreign = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 'rise-b1' (@($foreign) -join ',') 'de aanvulling van een ander pakket uit de map met pakketten'
+        [IO.File]::WriteAllBytes((& $fileFor 'rise-c1'), [byte[]] (1..9))
+        $foreign = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 'rise-b1,rise-c1' (@($foreign) -join ',') 'ook een pakket dat alleen in het plafond staat'
+        $lower = Join-Path $active ((Split-Path -Leaf (& $fileFor 'rise-c1')).ToLowerInvariant())
+        Move-Item -LiteralPath (& $fileFor 'rise-c1') -Destination $lower
+        $lowerCase = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 'rise-b1,rise-c1' (@($lowerCase) -join ',') 'hoofdletters in de bestandsnaam maken niets uit'
+
+        $profileNone = '{"schemaVersion":1,"profileId":"leeg","packs":[],"apps":[],"sites":[]}' | ConvertFrom-Json
+        $withoutPacks = Get-RiseForeignPackPolicies -Profile $profileNone -Ceiling $ceiling -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 'rise-a1,rise-b1,rise-c1' (@($withoutPacks) -join ',') 'zonder pakketten in het profiel is elke aanvulling vreemd'
+        $withoutCeiling = Get-RiseForeignPackPolicies -Profile $profileA -Ceiling $null -PolicyRoot $policyRoot -ActivePath $active
+        Assert-Equal 'rise-b1' (@($withoutCeiling) -join ',') 'zonder plafond blijven de pakketten uit de map over (c1 is dan onbekend)'
+    }
+    finally {
+        Remove-Module -Name RiseAppControl -Force -ErrorAction SilentlyContinue
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
 Invoke-ImageTest -Name 'Staat van de eerste start: stappen, fout en schema' -Action {
     $workspace = New-RuntimeWorkspace
     try {
@@ -294,13 +341,14 @@ Invoke-ImageTest -Name 'Beleid samenvoegen: Merge-RisePolicyBytes laat wat er st
         Assert-True (Test-RiseBytesEqual -Left $block -Right $headerOnly.Bytes) 'een bestand met alleen een kop'
 
         $map = ConvertTo-RiseRegistryMap -Settings (ConvertFrom-RisePolBytes -Bytes $merge.Bytes -Scope machine) -Scope machine
-        Assert-Equal 'https://.exam.example.nl' $map[$list.ToLowerInvariant()]['1'] 'registerlijst voor de vergelijking'
+        Assert-Equal 'https://.exam.example.nl' $map[$list.ToLowerInvariant()]['1']['Value'] 'registerlijst voor de vergelijking'
+        Assert-Equal 'String' $map[$list.ToLowerInvariant()]['1']['Kind'] 'met het type uit Registry.pol'
         Assert-Equal 2 @($map['software\policies\anders'].Keys).Count 'alleen regels van een bekend type tellen mee; Binary, REG_NONE en wisregels niet'
 
         # Bij een conflict wint het laatste blok (gemeten met de Group Policy-engine op de runner).
         $conflict = New-PolBytes @((New-PolEntryBytes 'SOFTWARE\Policies\Dubbel' 'Waarde' 4 (New-PolDword 1111)), (New-PolEntryBytes 'SOFTWARE\Policies\Dubbel' 'Waarde' 4 (New-PolDword 2222)))
         $conflictMap = ConvertTo-RiseRegistryMap -Settings (ConvertFrom-RisePolBytes -Bytes $conflict -Scope machine) -Scope machine
-        Assert-Equal ([int64] 2222) ([int64] $conflictMap['software\policies\dubbel']['waarde']) 'het laatste blok wint'
+        Assert-Equal ([int64] 2222) ([int64] $conflictMap['software\policies\dubbel']['waarde']['Value']) 'het laatste blok wint'
 
         foreach ($bad in @(
                 [byte[]] @(0x50, 0x52, 0x65),
@@ -612,10 +660,10 @@ Invoke-ImageTest -Name 'Lijsten van andere modules: ConvertTo-RiseFlatList maakt
 
     $nested = , @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = '1'; type = 'String'; value = 'x' })
     $map = ConvertTo-RiseRegistryMap -Settings $nested
-    Assert-Equal 'x' $map['k']['1'] 'ConvertTo-RiseRegistryMap leest ook een lijst in een lijst'
+    Assert-Equal 'x' $map['k']['1']['Value'] 'ConvertTo-RiseRegistryMap leest ook een lijst in een lijst'
     $mixed = @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = '1'; type = 'String'; value = 'm' }, [pscustomobject]@{ scope = 'nonadmin'; key = 'K'; name = '1'; type = 'String'; value = 'n' }, [pscustomobject]@{ scope = $null; key = 'Z'; name = 'a'; type = 'String'; value = 'z' })
-    Assert-Equal 'm' (ConvertTo-RiseRegistryMap -Settings $mixed)['k']['1'] 'standaard de laag van de computer'
-    Assert-Equal 'n' (ConvertTo-RiseRegistryMap -Settings $mixed -Scope nonadmin)['k']['1'] 'de laag voor niet-beheerders'
+    Assert-Equal 'm' (ConvertTo-RiseRegistryMap -Settings $mixed)['k']['1']['Value'] 'standaard de laag van de computer'
+    Assert-Equal 'n' (ConvertTo-RiseRegistryMap -Settings $mixed -Scope nonadmin)['k']['1']['Value'] 'de laag voor niet-beheerders'
     Assert-True ((ConvertTo-RiseRegistryMap -Settings $mixed -Scope nonadmin).ContainsKey('z')) 'een instelling zonder scope telt voor elke laag'
 }
 

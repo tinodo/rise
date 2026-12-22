@@ -62,7 +62,7 @@ function New-FakeServices {
 # dsregcmd, diensten, de firewall, AppLocker, CiTool, het register): daarom staat hier alles in, en vervangt een test
 # er hooguit een. De echte modules draaien wel; apply-profile.ps1 draait echt met zijn eigen haken.
 function New-FirstBootProviders {
-    param($Environment, [string] $UserData = $null, [bool] $Joined = $true)
+    param($Environment, [string] $UserData = $null, [bool] $Joined = $true, [string] $Tenant = '00000000-0000-0000-0000-000000000007')
     $events = $Environment.Events
     $clock = $Environment.Clock
     $seen = $Environment.Seen
@@ -82,6 +82,7 @@ function New-FirstBootProviders {
     $firewallApplier = { param($Plan) $seen.Plans.Add($Plan) }.GetNewClosure()
     $providers = @{
         JoinTest           = { $clock.JoinCalls++; [void] $events.Add('join'); $Joined }.GetNewClosure()
+        TenantReader       = { $Tenant }.GetNewClosure()
         Sleep              = { param($Seconds) $clock.Sleeps++; $clock.Now = $clock.Now.AddSeconds($Seconds) }.GetNewClosure()
         Now                = { $clock.Now }.GetNewClosure()
         Fetcher            = { param($Uri, $Seconds)
@@ -106,6 +107,7 @@ function New-FirstBootProviders {
                 ShellHash             = ('c' * 64)
                 Resolver              = { param($HostName) return '192.0.2.10' }
                 PathTester            = { param($Path, $Type) $true }
+                PathProtector         = { param($Path) [pscustomobject]@{ Ok = $true; Problems = @() } }
                 PolicyRefresh         = { return 0 }
                 AppLockerRunner       = $appLockerRunner
                 FirewallApplier       = $firewallApplier
@@ -114,13 +116,18 @@ function New-FirstBootProviders {
             return [int] $LASTEXITCODE
         }.GetNewClosure()
         Listeners          = { , @(135, 445, 3389) }
-        FirewallProfiles   = { , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'Block' },
-                [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultOutboundAction = 'Block' },
-                [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultOutboundAction = 'Block' }) }
+        FirewallProfiles   = { , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
+                [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
+                [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' }) }
         FirewallRules      = {
             if ($seen.Plans.Count -eq 0) { return , @() }
             $plan = $seen.Plans[$seen.Plans.Count - 1]
             return , @($plan | Where-Object { $_.Operation -ceq 'CreateRule' } | ForEach-Object { $_.Name })
+        }.GetNewClosure()
+        FirewallDetails    = {
+            param($Names)
+            if ($seen.Plans.Count -eq 0) { return , @() }
+            return , (ConvertTo-RuntimeActualFirewallDetails -Plan $seen.Plans[$seen.Plans.Count - 1])
         }.GetNewClosure()
         AppLockerHash      = { if ($null -eq $seen.Xml) { return $null }; return (Get-RiseAppLockerSummary -Xml $seen.Xml).Fingerprint }.GetNewClosure()
         AppLockerService   = { $Environment.AppLockerStatus }.GetNewClosure()
@@ -385,6 +392,78 @@ Invoke-ImageTest -Name 'first-boot: wacht begrensd op de Entra-join en leest het
     }
 }
 
+Invoke-ImageTest -Name 'first-boot: heeft het profiel een tenantId, dan moet de tenant van de join gelijk zijn; anders wordt hij alleen gelogd' -Action {
+    $tenantA = '00000000-0000-0000-0000-0000000000' + 'aa'
+    $tenantB = '00000000-0000-0000-0000-0000000000' + 'bb'
+    $withTenant = $sampleProfileJson | ConvertFrom-Json
+    $withTenant | Add-Member -NotePropertyName 'tenantId' -NotePropertyValue $tenantA.ToUpperInvariant()
+    $withTenantJson = $withTenant | ConvertTo-Json -Compress
+    $withTenantData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($withTenantJson))
+
+    # Zonder tenantId in het profiel: alleen melden.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment -Tenant $tenantB
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('zonder tenantId slaagt de eerste start: ' + $result.Text)
+        $step = @((Read-FirstBootState -Environment $environment).steps | Where-Object { $_.name -eq 'entra-join' })[0]
+        Assert-Equal 'joined' $step.code 'de join-stap blijft joined: de tenant is niet vergeleken'
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))
+        Assert-True ($log.Contains('geen tenantId') -and $log.Contains($tenantB)) 'het logboek meldt de gevonden tenant'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Gelijk (hoofdletterongevoelig): ok.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment -UserData $withTenantData -Tenant $tenantA
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('dezelfde tenant: ' + $result.Text)
+        $step = @((Read-FirstBootState -Environment $environment).steps | Where-Object { $_.name -eq 'entra-join' })[0]
+        Assert-Equal 'tenant-ok' $step.code 'de join-stap meldt dat de tenant klopt'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Een andere tenant of een tenant die niet te lezen is: de eerste start mislukt, voordat er iets verandert.
+    foreach ($case in @(@{ Name = 'andere tenant'; Tenant = $tenantB; Code = 'tenant-mismatch' }, @{ Name = 'tenant onleesbaar'; Tenant = ''; Code = 'tenant-unreadable' })) {
+        $environment = New-FirstBootEnvironment
+        try {
+            $setup = New-FirstBootProviders -Environment $environment -UserData $withTenantData -Tenant $case.Tenant
+            $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+            Assert-Equal 1 $result.Exit ($case.Name + ': afsluitcode 1')
+            $state = Read-FirstBootState -Environment $environment
+            Assert-Equal $case.Code $state.failure ($case.Name + ': code')
+            $step = @($state.steps | Where-Object { $_.name -eq 'entra-join' })[0]
+            Assert-Equal 'failed' $step.status ($case.Name + ': de join-stap is mislukt')
+            Assert-Equal 0 $environment.Clock.Applies ($case.Name + ': niets toegepast')
+            Assert-Equal 0 @($environment.Events | Where-Object { $_ -like 'stop *' -or $_ -like 'disable *' }).Count ($case.Name + ': geen dienst aangeraakt')
+            Assert-Equal 0 $environment.Clock.Disables ($case.Name + ': de taak blijft aan')
+        }
+        finally {
+            Remove-FirstBootEnvironment -Environment $environment
+        }
+    }
+
+    # Een tenantId dat geen GUID is, maakt het profiel ongeldig.
+    $environment = New-FirstBootEnvironment
+    try {
+        $bad = $sampleProfileJson | ConvertFrom-Json
+        $bad | Add-Member -NotePropertyName 'tenantId' -NotePropertyValue 'contoso.onmicrosoft.com'
+        $badData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($bad | ConvertTo-Json -Compress)))
+        $setup = New-FirstBootProviders -Environment $environment -UserData $badData
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'een tenantId zonder GUID'
+        Assert-Equal 'profile-invalid' (Read-FirstBootState -Environment $environment).failure 'code'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
 Invoke-ImageTest -Name 'first-boot: een ontbrekend of ongeldig profiel geeft een mislukte staat en de VM wordt nooit gereed' -Action {
     $environment = New-FirstBootEnvironment
     try {
@@ -464,6 +543,94 @@ Invoke-ImageTest -Name 'first-boot: hervatten na een fout leest het vastgelegde 
         Assert-Equal 2 $state.attempts 'tweede poging'
         $profileStep = @($state.steps | Where-Object { $_.name -eq 'profile' })[0]
         Assert-Equal 'reused' $profileStep.code 'profiel hergebruikt'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: een profiel dat al is toegepast wordt alleen overgeslagen als de eigen controle nu slaagt, anders opnieuw toegepast' -Action {
+    # Een eerste poging die op de eigen controle strandt (de firewall heeft een extra regel), en een tweede poging waarin
+    # dat is hersteld: de controle slaagt, dus de stap wordt overgeslagen.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $good = $setup.Providers['FirewallRules']
+        $setup.Providers['FirewallRules'] = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1', 'ingebouwde-regel') }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'de eerste poging strandt op de eigen controle'
+        Assert-Equal 1 $environment.Clock.Applies 'het profiel is een keer toegepast'
+        Assert-True (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applied-profile.json')) 'en als toegepast vastgelegd'
+
+        $setup.Providers['FirewallRules'] = $good
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('tweede poging: ' + $result.Text)
+        Assert-Equal 1 $environment.Clock.Applies 'de eigen controle slaagt: het profiel wordt niet opnieuw toegepast'
+        $step = @((Read-FirstBootState -Environment $environment).steps | Where-Object { $_.name -eq 'apply-profile' })[0]
+        Assert-Equal 'skipped|already-applied' ($step.status + '|' + $step.code) 'de stap is overgeslagen'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Blijft de eigen controle mislukken, dan wordt het profiel opnieuw toegepast en is de fout daarna definitief.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['FirewallRules'] = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1', 'ingebouwde-regel') }
+        [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        Assert-Equal 1 $environment.Clock.Applies 'eerste poging'
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'de controle mislukt nog steeds'
+        Assert-Equal 2 $environment.Clock.Applies 'het profiel is opnieuw toegepast'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'self-check-failed' $state.failure 'een duidelijke definitieve fout'
+        $step = @($state.steps | Where-Object { $_.name -eq 'apply-profile' })[0]
+        Assert-Equal 'success|reapplied' ($step.status + '|' + $step.code) 'de stap meldt dat het opnieuw is toegepast'
+        Assert-True ($state.checks.firewallRulesMatch -eq $false) 'de afwijkende controle staat in de staat'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Herstelt het opnieuw toepassen wat mis was, dan slaagt de eerste start.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $clock = $environment.Clock
+        $seen = $environment.Seen
+        $setup.Providers['FirewallRules'] = {
+            if ($clock.Applies -lt 2) { return , @('ingebouwde-regel') }
+            $plan = $seen.Plans[$seen.Plans.Count - 1]
+            return , @($plan | Where-Object { $_.Operation -ceq 'CreateRule' } | ForEach-Object { $_.Name })
+        }.GetNewClosure()
+        [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('na het opnieuw toepassen klopt alles: ' + $result.Text)
+        Assert-Equal 2 $environment.Clock.Applies 'opnieuw toegepast'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'success' $state.result 'geslaagd'
+        $step = @($state.steps | Where-Object { $_.name -eq 'apply-profile' })[0]
+        Assert-Equal 'reapplied' $step.code 'de stap meldt reapplied'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Een ander profiel dan het toegepaste: apply-profile.ps1 weigert, dus de eerste start mislukt.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['FirewallRules'] = { , @('ingebouwde-regel') }
+        [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        $other = '{"schemaVersion":1,"profileId":"ander","packs":[],"apps":[],"sites":["docs.example.nl"]}'
+        [IO.File]::WriteAllText((Join-Path $environment.Root 'state\profile.json'), $other)
+        $state = Read-FirstBootState -Environment $environment
+        $otherUserData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($other))
+        $setup2 = New-FirstBootProviders -Environment $environment -UserData $otherUserData
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup2.Providers -Apply
+        Assert-Equal 1 $result.Exit 'een ander profiel op dezelfde VM'
+        Assert-Equal 'apply-profile-failed' (Read-FirstBootState -Environment $environment).failure 'apply-profile weigert het'
     }
     finally {
         Remove-FirstBootEnvironment -Environment $environment

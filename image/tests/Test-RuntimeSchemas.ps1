@@ -39,6 +39,8 @@ Invoke-ImageTest -Name 'Schema ceiling: geldige en ongeldige plafonds' -Action {
     $good = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl","docs.example.nl"]}'
     Assert-Valid $good 'ceiling.schema.json' 'het basisplafond'
     Assert-Valid '{"schemaVersion":1,"packs":[],"sites":[]}' 'ceiling.schema.json' 'een leeg plafond'
+    Assert-Valid '{"schemaVersion":1,"packs":[],"sites":["exam.example.nl"]}' 'ceiling.schema.json' 'een plafond met alleen websites, zonder pakketten'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.packs[0].apps = @('edge') }) 'ceiling.schema.json' 'het gereserveerde id edge in een pakket'
     Assert-Invalid '{"schemaVersion":2,"packs":[],"sites":[]}' 'ceiling.schema.json' 'schemaVersion 2'
     Assert-Invalid '{"schemaVersion":1,"packs":[]}' 'ceiling.schema.json' 'zonder sites'
     Assert-Invalid '{"schemaVersion":1,"sites":[]}' 'ceiling.schema.json' 'zonder packs'
@@ -101,12 +103,20 @@ Invoke-ImageTest -Name 'Schema applied-profile en firewall-expected' -Action {
     Assert-Invalid (Edit-Doc $applied { param($d) $d.PSObject.Properties.Remove('appliedTime') }) 'applied-profile.schema.json' 'zonder tijd'
     Assert-Invalid (Edit-Doc $applied { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'applied-profile.schema.json' 'een onbekende eigenschap'
 
-    $expected = '{"schemaVersion":1,"time":"' + $time + '","rules":["rise-azure-wireserver","rise-testapp-license"]}'
+    $expected = '{"schemaVersion":1,"time":"' + $time + '","rules":["rise-azure-wireserver","rise-testapp-license"],"details":[{"name":"rise-azure-wireserver","direction":"Outbound","action":"Allow","protocol":"TCP","remoteAddress":["168.63.129.16"],"remotePort":["80","32526"],"program":null,"service":"WindowsAzureGuestAgent"},{"name":"rise-testapp-license","direction":"Outbound","action":"Allow","protocol":"TCP","remoteAddress":["192.0.2.10"],"remotePort":["27000"],"program":"C:\\Program Files\\RISE Testapp\\testapp.exe","service":null}]}'
     Assert-Valid $expected 'firewall-expected.schema.json' 'verwachte regels'
     Assert-Invalid (Edit-Doc $expected { param($d) $d.rules = @() }) 'firewall-expected.schema.json' 'zonder regels'
     Assert-Invalid (Edit-Doc $expected { param($d) $d.rules = @('rise-a', 'rise-a') }) 'firewall-expected.schema.json' 'dubbele regels'
     Assert-Invalid (Edit-Doc $expected { param($d) $d.rules = @('azure-wireserver') }) 'firewall-expected.schema.json' 'een regel zonder voorvoegsel rise-'
     Assert-Invalid (Edit-Doc $expected { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'firewall-expected.schema.json' 'een onbekende eigenschap'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.PSObject.Properties.Remove('details') }) 'firewall-expected.schema.json' 'zonder details: de probe kan de regels dan niet per veld vergelijken'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0].direction = 'Sideways' }) 'firewall-expected.schema.json' 'een onbekende richting'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0].action = 'Maybe' }) 'firewall-expected.schema.json' 'een onbekende actie'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0].protocol = 'ICMP' }) 'firewall-expected.schema.json' 'een ander protocol'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0].remotePort = @('http') }) 'firewall-expected.schema.json' 'een poort die geen getal is'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0].PSObject.Properties.Remove('service') }) 'firewall-expected.schema.json' 'zonder de binding aan een service'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0] | Add-Member -NotePropertyName localUser -NotePropertyValue 'x' }) 'firewall-expected.schema.json' 'een onbekende eigenschap in een regel'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0].name = 'azure-wireserver' }) 'firewall-expected.schema.json' 'een regel zonder voorvoegsel rise- bij de details'
 }
 
 Invoke-ImageTest -Name 'Schema acceptance-result: uitkomsten en grenzen' -Action {
@@ -200,6 +210,9 @@ Invoke-ImageTest -Name 'Profiel: Test-RiseProfile en profile.schema.json zijn he
 
         Add-Case 'basis' $base $true
         Add-Case 'lege lijsten' '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[]}' $true
+        Add-Case 'Edge als platformapplicatie zonder pakket' '{"schemaVersion":1,"profileId":"web","packs":[],"apps":["edge"],"sites":["exam.example.nl"]}' $true
+        Add-Case 'Edge naast de applicatie van een pakket' '{"schemaVersion":1,"profileId":"web","packs":["rise-testapp"],"apps":["rise-testapp","edge"],"sites":["exam.example.nl"]}' $true
+        Add-Case 'Edge zonder websites in het profiel' '{"schemaVersion":1,"profileId":"web","packs":[],"apps":["edge"],"sites":[]}' $false -CodeOnly
         Add-Case 'meer pakketten en websites' '{"schemaVersion":1,"profileId":"exam.2026-12_a","packs":["rise-testapp","rise-matlab"],"apps":["rise-testapp","matlab"],"sites":["exam.example.nl","docs.example.nl"]}' $true
         Add-Case 'profileId van 63 tekens' ((Edit-Doc $base { param($d) $d.profileId = 'a' * 63 })) $true
         Add-Case 'profileId van 64 tekens' ((Edit-Doc $base { param($d) $d.profileId = 'a' * 64 })) $false
@@ -249,6 +262,18 @@ Invoke-ImageTest -Name 'Profiel: Test-RiseProfile en profile.schema.json zijn he
         Add-Case 'startPage buiten de websites van het profiel' (& $startPage 'https://docs.example.nl/') $false -CodeOnly
         Add-Case 'startPage met een andere poort' (& $startPage 'https://exam.example.nl:8443/') $false -CodeOnly
 
+        # tenantId: een GUID zoals dsregcmd hem toont (hoofdletters en kleine letters).
+        $tenantId = { param($Value) (Edit-Doc $base { param($d) $d | Add-Member -NotePropertyName tenantId -NotePropertyValue $Value }.GetNewClosure()) }
+        Add-Case 'tenantId' (& $tenantId '00000000-0000-0000-0000-000000000001') $true
+        Add-Case 'tenantId met hoofdletters' (& $tenantId ('00000000-0000-0000-0000-0000000000' + 'AB')) $true
+        Add-Case 'tenantId met accolades' (& $tenantId '{00000000-0000-0000-0000-000000000001}') $false
+        Add-Case 'tenantId zonder streepjes' (& $tenantId (('0' * 31) + '1')) $false
+        Add-Case 'tenantId met een letter buiten hex' (& $tenantId '00000000-0000-0000-0000-00000000000g') $false
+        Add-Case 'tenantId als domeinnaam' (& $tenantId 'contoso.onmicrosoft.com') $false
+        Add-Case 'lege tenantId' (& $tenantId '') $false
+        Add-Case 'tenantId null' (& $tenantId $null) $false
+        Add-Case 'tenantId als getal' (& $tenantId 5)  $false
+
         foreach ($case in $cases) {
             $profileObject = $case.Json | ConvertFrom-Json
             $byCode = [bool] (Test-RiseProfile -Profile $profileObject -Ceiling $ceiling).Valid
@@ -269,6 +294,7 @@ Invoke-ImageTest -Name 'Plafond en pakket: de code wijst niet af wat het schema 
     try {
         $ceilings = @(
             '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}',
+            '{"schemaVersion":1,"packs":[],"sites":["exam.example.nl"]}',
             '{"schemaVersion":1,"packs":[],"sites":[]}'
         )
         foreach ($json in $ceilings) {
@@ -276,7 +302,8 @@ Invoke-ImageTest -Name 'Plafond en pakket: de code wijst niet af wat het schema 
             Assert-True ([bool] (Test-RiseCeiling -Ceiling ($json | ConvertFrom-Json)).Valid) 'plafond volgens de code'
         }
         foreach ($json in '{"schemaVersion":1,"packs":[],"sites":["*.example.nl"]}', '{"schemaVersion":1,"packs":[{"name":"Hoofdletters","apps":[]}],"sites":[]}',
-            '{"schemaVersion":1,"packs":[],"sites":[],"extra":1}', '{"schemaVersion":1,"packs":[]}') {
+            '{"schemaVersion":1,"packs":[],"sites":[],"extra":1}', '{"schemaVersion":1,"packs":[]}',
+            '{"schemaVersion":1,"packs":[{"name":"rise-a1","apps":["edge"]}],"sites":["exam.example.nl"]}') {
             Assert-True (-not (Test-Doc -Json $json -Schema 'ceiling.schema.json')) 'ongeldig plafond volgens het schema'
             Assert-True (-not [bool] (Test-RiseCeiling -Ceiling ($json | ConvertFrom-Json)).Valid) 'ongeldig plafond volgens de code'
         }

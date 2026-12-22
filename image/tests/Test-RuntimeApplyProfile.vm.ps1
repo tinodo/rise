@@ -27,7 +27,7 @@ function New-ApplyEnvironment {
         Active    = (Join-Path $workspace 'CiActive')
         Shell     = (Join-Path $root 'shell\RiseShell.exe')
         ShellHash = $shellHash
-        Seen      = @{ AppLocker = (New-Object System.Collections.Generic.List[string]); Xml = $null; Plans = (New-Object System.Collections.Generic.List[object]); Refresh = 0 }
+        Seen      = @{ AppLocker = (New-Object System.Collections.Generic.List[string]); Xml = $null; Plans = (New-Object System.Collections.Generic.List[object]); Refresh = 0; Protected = (New-Object System.Collections.Generic.List[string]) }
     }
 }
 
@@ -43,6 +43,8 @@ function Invoke-Apply {
         [switch] $Apply,
         [switch] $SkipUnresolved,
         [scriptblock] $PathTester,
+        [scriptblock] $PathProtector,
+        [switch] $RealProtector,
         [scriptblock] $Resolver,
         [scriptblock] $AppLockerRunner,
         [scriptblock] $FirewallApplier
@@ -50,8 +52,12 @@ function Invoke-Apply {
     $seen = $Environment.Seen
     $seen.AppLocker.Clear()
     $seen.Plans.Clear()
+    $seen.Protected = (New-Object System.Collections.Generic.List[string])
     if ($null -eq $Resolver) { $Resolver = { param($HostName) return '192.0.2.10' } }
     if ($null -eq $PathTester) { $PathTester = { param($Path, $Type) $true } }
+    if ($null -eq $PathProtector) { $PathProtector = { param($Path) [pscustomobject]@{ Ok = $true; Problems = @() } } }
+    $checked = $seen.Protected
+    $protector = { param($Path) [void] $checked.Add($Path); & $PathProtector $Path }.GetNewClosure()
     if ($null -eq $AppLockerRunner) {
         $AppLockerRunner = {
             param($Action, $Arguments)
@@ -73,10 +79,12 @@ function Invoke-Apply {
         ShellHash            = ('c' * 64)
         Resolver             = $Resolver
         PathTester           = $PathTester
+        PathProtector        = $protector
         PolicyRefresh        = $refresh
         AppLockerRunner      = $AppLockerRunner
         FirewallApplier      = $FirewallApplier
     }
+    if ($RealProtector) { $arguments.Remove('PathProtector') }
     if ($Apply) { $arguments['Apply'] = $true }
     if ($SkipUnresolved) { $arguments['SkipUnresolved'] = $true }
     $output = & $applyScript @arguments
@@ -208,6 +216,14 @@ Invoke-ImageTest -Name 'apply-profile: met -Apply worden de beleidsbestanden, Ap
         $expectedJson = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\firewall-expected.json'))
         Assert-Equal 0 @(Test-JsonAgainstSchema -Json $expectedJson -SchemaFile 'firewall-expected.schema.json').Count 'firewall-expected.json volgens het schema'
         Assert-Equal 'rise-azure-wireserver,rise-edge-sites-1,rise-testapp-license' (@(($expectedJson | ConvertFrom-Json).rules) -join ',') 'verwachte regelnamen'
+        # Per regel wat het plan wilde: de probe vergelijkt de actieve regels hiermee (richting, actie, protocol, poorten, adressen, binding).
+        $expectedDetails = @(($expectedJson | ConvertFrom-Json).details)
+        Assert-Equal 'rise-azure-wireserver,rise-edge-sites-1,rise-testapp-license' (@($expectedDetails | ForEach-Object { $_.name }) -join ',') 'details van elke regel, op naam'
+        $wire = $expectedDetails | Where-Object { $_.name -eq 'rise-azure-wireserver' }
+        Assert-Equal 'Outbound|Allow|TCP|168.63.129.16|80,32526|WindowsAzureGuestAgent|' ($wire.direction + '|' + $wire.action + '|' + $wire.protocol + '|' + (@($wire.remoteAddress) -join ',') + '|' + (@($wire.remotePort) -join ',') + '|' + $wire.service + '|' + $wire.program) 'regel gebonden aan een service'
+        $edgeRule = $expectedDetails | Where-Object { $_.name -eq 'rise-edge-sites-1' }
+        Assert-Equal 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe|192.0.2.10|443' ($edgeRule.program + '|' + (@($edgeRule.remoteAddress) -join ',') + '|' + (@($edgeRule.remotePort) -join ',')) 'regel gebonden aan Edge, met het adres van de website'
+        Assert-True ($null -eq $edgeRule.service -and $null -eq $wire.program) 'een lege binding is null'
 
         $appliedJson = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\applied-profile.json'))
         Assert-Equal 0 @(Test-JsonAgainstSchema -Json $appliedJson -SchemaFile 'applied-profile.schema.json').Count 'applied-profile.json volgens het schema'
@@ -346,6 +362,47 @@ Invoke-ImageTest -Name 'apply-profile: alles wat het profiel in het beleid zet, 
     }
 }
 
+Invoke-ImageTest -Name 'apply-profile: een profiel met alleen Edge en een plafond zonder pakketten (Edge als platformapplicatie)' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $edgePath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+        [IO.File]::WriteAllText((Join-Path $environment.Root 'state\profile.json'), '{"schemaVersion":1,"profileId":"web","packs":[],"apps":["edge"],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/start"}')
+        [IO.File]::WriteAllText((Join-Path $environment.Root 'policy\ceiling.json'), '{"schemaVersion":1,"packs":[],"sites":["exam.example.nl"]}')
+
+        $plan = Invoke-Apply -Environment $environment
+        Assert-Equal 0 $plan.Exit ('het plan: ' + $plan.Text)
+        Assert-True ($plan.Text -match 'AppLocker: 1 programma') 'het plan noemt een programma voor AppLocker: Edge'
+        Assert-True ($plan.Text -match 'pakketten ; applicaties edge;') 'het plan noemt geen pakketten en de applicatie edge'
+
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        $applockerXml = [xml] $environment.Seen.Xml
+        $exe = $applockerXml.SelectSingleNode('//RuleCollection[@Type="Exe"]')
+        $paths = @($exe.SelectNodes('FilePathRule/Conditions/FilePathCondition') | ForEach-Object { $_.GetAttribute('Path') })
+        Assert-True ($paths -contains $edgePath) 'AppLocker staat het vaste pad van Edge toe'
+        Assert-True (@($paths | Where-Object { $_ -like '*RISE Testapp*' }).Count -eq 0) 'geen regel voor een pakket dat niet in het profiel zit'
+
+        $copied = @(Get-ChildItem -LiteralPath $environment.Active -Filter '*.cip')
+        Assert-Equal 2 $copied.Count 'zonder pakketten alleen de twee basisbeleiden'
+
+        $machine = Read-TestLayer -Path (Join-Path $environment.Gpo $machinePol) -Scope machine
+        Assert-Equal 'https://.exam.example.nl' (Get-PolEntry $machine "$edgeKey\URLAllowlist" '1').value 'de websitelijst van Edge staat in het beleid'
+        Assert-Equal 'https://exam.example.nl/start' (Get-PolEntry $machine $edgeKey 'HomepageLocation').value 'de startpagina komt uit het beleid, niet uit een argument'
+
+        $expected = (([IO.File]::ReadAllText((Join-Path $environment.Root 'state\firewall-expected.json'))) | ConvertFrom-Json)
+        Assert-Equal 'rise-azure-wireserver,rise-edge-sites-1' (@($expected.rules) -join ',') 'de regels van base en van de websites, geen regel van een pakket'
+        $edgeRule = @($expected.details | Where-Object { $_.name -eq 'rise-edge-sites-1' })[0]
+        Assert-Equal $edgePath $edgeRule.program 'de firewallregel van de websites is aan Edge gebonden'
+
+        $applied = ([IO.File]::ReadAllText((Join-Path $environment.Root 'state\applied-profile.json'))) | ConvertFrom-Json
+        Assert-Equal 0 @($applied.packs).Count 'geen pakketten toegepast'
+        Assert-Equal 'edge' (@($applied.apps) -join ',') 'de applicatie edge'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
 Invoke-ImageTest -Name 'apply-profile: zonder startpagina wordt er geen startpagina gezet' -Action {
     $environment = New-ApplyEnvironment
     try {
@@ -457,6 +514,93 @@ Invoke-ImageTest -Name 'apply-profile: een ongeldig profiel, een afwijkende shel
         foreach ($path in 'state\applocker.sha256', 'state\firewall-expected.json', 'state\applied-profile.json') {
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root $path))) "$path bestaat niet na een fout"
         }
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: een startbestand of kindproces dat een student kan wijzigen of omleiden is een fout voordat er iets verandert (profile-path-writable)' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $good = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $good.Exit ('een schoon pad: ' + $good.Text)
+        Assert-Equal ($appPath + '|' + $childPath) ($environment.Seen.Protected -join '|') 'elk startbestand en elk kindproces is gecontroleerd'
+        Reset-ApplyOutputs -Environment $environment
+
+        $writable = { param($Path) if ($Path -like '*testhelper.exe') { return [pscustomobject]@{ Ok = $false; Problems = @('writable:Users:C:\Program Files\RISE Testapp\helper') } }; return [pscustomobject]@{ Ok = $true; Problems = @() } }
+        foreach ($mode in 'apply', 'plan') {
+            if ($mode -eq 'apply') { $result = Invoke-Apply -Environment $environment -Apply -PathProtector $writable } else { $result = Invoke-Apply -Environment $environment -PathProtector $writable }
+            Assert-Equal 1 $result.Exit ($mode + ': afsluitcode 1')
+            Assert-True ($result.Text -match 'FOUT: profile-path-writable: een student kan C:\\Program Files\\RISE Testapp\\helper\\testhelper\.exe .* wijzigen of omleiden \(writable:Users:') ($mode + ': de melding noemt de code, het pad en het probleem: ' + $result.Text)
+            Assert-Equal 0 $environment.Seen.AppLocker.Count ($mode + ': AppLocker is niet aangeroepen')
+            Assert-Equal 0 $environment.Seen.Plans.Count ($mode + ': de firewall is niet aangepast')
+            Assert-True (-not (Test-Path -LiteralPath $environment.Active)) ($mode + ': geen beleidsbestanden gekopieerd')
+            Assert-True (-not (Test-Path -LiteralPath $environment.Gpo)) ($mode + ': geen beleid geschreven')
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applied-profile.json'))) ($mode + ': niet als toegepast vastgelegd')
+        }
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\apply-profile.log'))
+        Assert-True ($log -match 'ERROR\] profile-path-writable: ') 'het logboek noemt de fout'
+
+        $reparse = { param($Path) [pscustomobject]@{ Ok = $false; Problems = @(('reparse:' + $Path), 'owner:S-1-5-21-1-2-3-1001:C:\Program Files\RISE Testapp') } }
+        $linked = Invoke-Apply -Environment $environment -Apply -PathProtector $reparse
+        Assert-Equal 1 $linked.Exit 'een koppeling in het pad'
+        Assert-True ($linked.Text -match 'profile-path-writable: .*testapp\.exe .*reparse:.*owner:S-1-5-21') 'de melding noemt alle problemen van het eerste pad'
+
+        $unknown = Invoke-Apply -Environment $environment -Apply -PathProtector { param($Path) [pscustomobject]@{ Ok = $false } }
+        Assert-Equal 1 $unknown.Exit 'afgekeurd zonder reden'
+        Assert-True ($unknown.Text -match 'wijzigen of omleiden \(unknown\)') 'de reden is onbekend maar de fout blijft'
+
+        $missing = Invoke-Apply -Environment $environment -Apply -PathProtector { param($Path) [pscustomobject]@{ Ok = $false; Problems = @(('missing:' + $Path)) } }
+        Assert-Equal 0 $missing.Exit 'een ontbrekend pad is geen schrijfrecht: of het bestand bestaat, controleert de stap daarvoor al'
+
+        # De echte functie op de testpaden: die staan niet op deze machine, dus er valt niets te controleren.
+        Reset-ApplyOutputs -Environment $environment
+        $real = Invoke-Apply -Environment $environment -Apply -RealProtector
+        Assert-Equal 0 $real.Exit ('de echte functie op paden die niet bestaan: ' + $real.Text)
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: een ander profiel dan het toegepaste wordt geweigerd (profile-change-refused), hetzelfde profiel mag opnieuw' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $first = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $first.Exit ('het eerste profiel: ' + $first.Text)
+        $same = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $same.Exit ('hetzelfde profiel opnieuw: ' + $same.Text)
+        $appliedPath = Join-Path $environment.Root 'state\applied-profile.json'
+        $appliedBefore = [IO.File]::ReadAllText($appliedPath)
+        $polBefore = [BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $environment.Gpo $machinePol)))
+        $cipBefore = @(Get-ChildItem -LiteralPath $environment.Active -Filter '*.cip' | ForEach-Object { $_.Name } | Sort-Object) -join ','
+
+        $profilePath = Join-Path $environment.Root 'state\profile.json'
+        $firstProfile = [IO.File]::ReadAllText($profilePath)
+        [IO.File]::WriteAllText($profilePath, '{"schemaVersion":1,"profileId":"ander","packs":[],"apps":[],"sites":["docs.example.nl"]}')
+        foreach ($mode in 'apply', 'plan') {
+            if ($mode -eq 'apply') { $other = Invoke-Apply -Environment $environment -Apply } else { $other = Invoke-Apply -Environment $environment }
+            Assert-Equal 1 $other.Exit ($mode + ': een ander profiel: afsluitcode 1')
+            Assert-True ($other.Text -match 'FOUT: profile-change-refused: ') ($mode + ': de melding noemt de code: ' + $other.Text)
+            Assert-Equal 0 $environment.Seen.AppLocker.Count ($mode + ': AppLocker is niet aangeroepen')
+            Assert-Equal 0 $environment.Seen.Plans.Count ($mode + ': de firewall is niet aangepast')
+        }
+        Assert-Equal $appliedBefore ([IO.File]::ReadAllText($appliedPath)) 'applied-profile.json is niet veranderd'
+        Assert-Equal $polBefore ([BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $environment.Gpo $machinePol)))) 'het beleid is niet veranderd'
+        Assert-Equal $cipBefore ((@(Get-ChildItem -LiteralPath $environment.Active -Filter '*.cip' | ForEach-Object { $_.Name } | Sort-Object)) -join ',') 'de beleidsbestanden van applicatiecontrole zijn niet veranderd'
+        Assert-True ([IO.File]::ReadAllText((Join-Path $environment.Root 'logs\apply-profile.log')) -match 'ERROR\] profile-change-refused') 'het logboek noemt de fout'
+
+        # Een toegepast-bestand dat niet te lezen is, geeft geen vrijbrief.
+        [IO.File]::WriteAllText($profilePath, $firstProfile)
+        [IO.File]::WriteAllText($appliedPath, '{ kapot')
+        $broken = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $broken.Exit 'een kapot applied-profile.json'
+        Assert-True ($broken.Text -match 'profile-change-refused') 'wordt geweigerd'
+        [IO.File]::WriteAllText($appliedPath, '{"schemaVersion":1,"profileId":"exam-sample","profileSha256":"geen-hash"}')
+        Assert-Equal 1 (Invoke-Apply -Environment $environment -Apply).Exit 'een toegepast-bestand zonder geldige hash'
+        Remove-Item -LiteralPath $appliedPath
+        Assert-Equal 0 (Invoke-Apply -Environment $environment -Apply).Exit 'zonder toegepast-bestand is er niets dat in de weg zit'
     }
     finally {
         Remove-ApplyEnvironment -Environment $environment

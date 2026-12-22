@@ -297,6 +297,39 @@ function New-RuntimeAppControlState {
     return , @($records.ToArray())
 }
 
+# De verwachte firewallregels zoals apply-profile ze vastlegt (state\firewall-expected.json, details) en de actieve regels
+# zoals de ActiveStore ze geeft. Windows schrijft een blok als 168.0.0.0/255.255.0.0 en een lijst poorten als tekst.
+function New-RuntimeFirewallExpectedDetails {
+    return , @(
+        [pscustomobject]@{ name = 'rise-azure-wireserver'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @('168.63.129.16'); remotePort = @('80', '32526'); program = $null; service = 'WindowsAzureGuestAgent' },
+        [pscustomobject]@{ name = 'rise-edge-sites-1'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @('192.0.2.0/24', '192.0.2.10'); remotePort = @('443'); program = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; service = $null },
+        [pscustomobject]@{ name = 'rise-testapp-license'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @('192.0.2.10'); remotePort = @('27000'); program = 'C:\Program Files\RISE Testapp\testapp.exe'; service = $null }
+    )
+}
+
+# Wat Windows na het toepassen van een plan laat zien: de regels die het plan maakt, in de vorm van de ActiveStore.
+function ConvertTo-RuntimeActualFirewallDetails {
+    param([Parameter(Mandatory)][object[]] $Plan)
+    $details = New-Object System.Collections.Generic.List[object]
+    foreach ($step in $Plan) {
+        if ($step.Operation -cne 'CreateRule') { continue }
+        $program = 'Any'
+        if ($step.Program) { $program = [string] $step.Program }
+        $service = 'Any'
+        if ($step.Service) { $service = [string] $step.Service }
+        [void] $details.Add([pscustomobject]@{ Name = $step.Name; Direction = $step.Direction; Action = $step.Action; Enabled = 'True'; Protocol = $step.Protocol; RemotePort = [string[]] @($step.RemotePort); RemoteAddress = [string[]] @($step.RemoteAddress); Program = $program; Service = $service })
+    }
+    return $details.ToArray()
+}
+
+function New-RuntimeFirewallActualDetails {
+    return , @(
+        [pscustomobject]@{ Name = 'rise-testapp-license'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('27000'); RemoteAddress = @('192.0.2.10'); Program = 'C:\Program Files\RISE Testapp\testapp.exe'; Service = 'Any' },
+        [pscustomobject]@{ Name = 'rise-azure-wireserver'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('32526', '80'); RemoteAddress = @('168.63.129.16'); Program = 'Any'; Service = 'WindowsAzureGuestAgent' },
+        [pscustomobject]@{ Name = 'rise-edge-sites-1'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('443'); RemoteAddress = @('192.0.2.10', '192.0.2.0/255.255.255.0'); Program = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; Service = 'Any' }
+    )
+}
+
 # Providers waarbij alles klopt (de sleutels van Get-RiseReadiness). Een test verandert een provider
 # om een fout na te bootsen. Het profiel en het plafond zijn tekst met JSON.
 function New-RuntimeGoodProviders {
@@ -323,17 +356,23 @@ function New-RuntimeGoodProviders {
     $p.DeviceGuard = { [pscustomobject]@{ VirtualizationBasedSecurityStatus = 2; SecurityServicesRunning = @(1, 2) } }
     $p.Listeners = { , @(135, 445, 3389) }
     $p.FirewallProfiles = {
-        , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'Block' },
-            [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultOutboundAction = 'Block' },
-            [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultOutboundAction = 'Block' })
+        , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
+            [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
+            [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' })
     }
     $p.FirewallRules = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1') }
-    $p.FirewallExpected = { [pscustomobject]@{ schemaVersion = 1; time = '2026-12-21T12:00:00Z'; rules = @('rise-testapp-license', 'rise-azure-wireserver', 'rise-edge-sites-1') } }
+    $firewallExpected = New-RuntimeFirewallExpectedDetails
+    $firewallActual = New-RuntimeFirewallActualDetails
+    $p.FirewallExpected = { [pscustomobject]@{ schemaVersion = 1; time = '2026-12-21T12:00:00Z'; rules = @('rise-testapp-license', 'rise-azure-wireserver', 'rise-edge-sites-1'); details = $firewallExpected } }.GetNewClosure()
+    $p.FirewallDetails = { param($Names) , $firewallActual }.GetNewClosure()
     $p.AppLockerService = { 'Running' }
     $p.AppLockerStartType = { 'Automatic' }
     $p.AppLockerHash = { $hash }.GetNewClosure()
     $p.AppLockerExpected = { $hash }.GetNewClosure()
     $p.Packs = { param($Profile, $Ceiling) , @([pscustomobject]@{ Name = 'rise-testapp'; Ok = $true }) }
+    $p.PlatformApps = { param($Profile) , @() }
+    $p.ForeignPacks = { param($Profile, $Ceiling) , [string[]] @() }
+    $p.CommandLineAudit = { , [string[]] @() }
     $p.EdgeExpected = {
         param($Profile)
         , @([pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Microsoft\Edge\URLBlocklist'; name = '1'; type = 'String'; value = '*' },

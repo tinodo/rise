@@ -4,10 +4,14 @@
 # Volgorde (Learn: 'Add session hosts to a host pool', tabblad Command line):
 #   msiexec /i <agent.msi> /quiet /norestart REGISTRATIONTOKEN=<token>
 #   msiexec /i <bootloader.msi> /quiet /norestart
+# Daarna controleert het script de echte registratiestatus (Learn: 'Troubleshoot Azure Virtual Desktop Agent Issues'):
+# in HKLM\SOFTWARE\Microsoft\RDInfraAgent is IsRegistered 1 en RegistrationToken leeg. Geinstalleerd is niet geregistreerd:
+# zonder die status slaagt het script niet, ook niet als beide MSI's er al stonden.
 # Het script herstart de machine nooit: de engine herstart de VM nadat de extensie is geslaagd.
 # Het token wordt nergens getoond of weggeschreven: niet in de uitvoer, niet in het logboek en niet in
 # een foutmelding. Zonder -Apply is dit een plan: de commando's staan er met <token> in plaats van het token.
-# Het script weigert te draaien als de eerste start niet is geslaagd.
+# Het script weigert te draaien als de eerste start niet is geslaagd, als Windows Installer logt, en als de
+# opdrachtregel van nieuwe processen in het beveiligingslogboek komt (het token staat op de opdrachtregel van msiexec).
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
@@ -16,6 +20,8 @@ param(
     [string] $BootLoaderMsi,
     [string] $Root = 'C:\RISE',
     [string] $LibPath = (Join-Path $PSScriptRoot 'lib'),
+    [ValidateRange(0, 3600)] [int] $RegistrationTimeoutSeconds = 300,
+    [ValidateRange(1, 300)] [int] $RegistrationPollSeconds = 5,
     [switch] $Apply,
     [hashtable] $Providers
 )
@@ -38,6 +44,14 @@ function Get-Provider {
     param([string] $Name, [scriptblock] $Default)
     if ($null -ne $Providers -and $Providers.ContainsKey($Name) -and $null -ne $Providers[$Name]) { return $Providers[$Name] }
     return $Default
+}
+
+# De huidige registratiestatus, zonder te wachten. Een lezer die faalt, geeft 'unreadable'.
+function Get-RegistrationVerdict {
+    $reader = Get-Provider 'RegistrationReader' { Get-RiseHostRegistrationState }
+    $state = $null
+    try { $state = & $reader } catch { $state = $null }
+    return (Test-RiseHostRegistered -State $state)
 }
 
 function Invoke-Register {
@@ -68,6 +82,15 @@ function Invoke-Register {
             return 1
         }
 
+        # Het token staat op de opdrachtregel van msiexec. Met 'Include command line in process creation events' aan komt die
+        # opdrachtregel in gebeurtenis 4688 van het beveiligingslogboek (zodra 'Audit Process Creation' ook aan staat).
+        $auditProblems = Get-RiseCommandLineAuditingProblems -Reader (Get-Provider 'AuditReader' $null)
+        if (@($auditProblems).Count -gt 0) {
+            Add-Line ('FOUT: ' + (@($auditProblems) -join ',') + ': de opdrachtregel van nieuwe processen komt (of kan komen) in het beveiligingslogboek (Policies\System\Audit\ProcessCreationIncludeCmdLine_Enabled); het token staat op de opdrachtregel van msiexec. De host wordt niet geregistreerd.')
+            Write-RiseLog -Message ('registratie geweigerd: ' + (@($auditProblems) -join ',')) -Level ERROR
+            return 1
+        }
+
         $vendor = Get-RisePath -Name Vendor
         $agent = $AgentMsi
         $bootLoader = $BootLoaderMsi
@@ -94,8 +117,13 @@ function Invoke-Register {
         $agentProperties = @('REGISTRATIONTOKEN=' + $RegistrationToken)
         Add-Line ('1. ' + (Get-RiseMsiCommandText -MsiPath $agent -Properties @('REGISTRATIONTOKEN=<token>')) + $(if ($agentInstalled) { ' (staat er al: wordt overgeslagen)' } else { '' }))
         Add-Line ('2. ' + (Get-RiseMsiCommandText -MsiPath $bootLoader) + $(if ($bootLoaderInstalled) { ' (staat er al: wordt overgeslagen)' } else { '' }))
-        Add-Line '3. Geen herstart: de engine herstart de VM na het succes van de extensie.'
-        if (-not $Apply) { return 0 }
+        Add-Line ('3. Controleert de registratiestatus in HKLM\SOFTWARE\Microsoft\RDInfraAgent (IsRegistered 1 en RegistrationToken leeg), hoogstens ' + $RegistrationTimeoutSeconds + ' seconden, elke ' + $RegistrationPollSeconds + ' seconden. Zonder die status is het script mislukt, ook als agent en boot loader er al stonden.')
+        Add-Line '4. Geen herstart: de engine herstart de VM na het succes van de extensie.'
+        if (-not $Apply) {
+            $current = Get-RegistrationVerdict
+            Add-Line ('Registratiestatus nu: ' + $current.Reason + '.')
+            return 0
+        }
 
         $runner = Get-Provider 'Runner' $null
         $timeout = 900
@@ -125,7 +153,33 @@ function Invoke-Register {
         else {
             Write-RiseLog -Message 'boot loader staat er al; overgeslagen'
         }
-        Add-Line 'Agent en boot loader zijn geinstalleerd. De host meldt zich bij AVD; de engine herstart de VM.'
+
+        # Geinstalleerd is niet geregistreerd. De agent registreert zich bij het starten; Learn noemt geen tijd, dus de wachttijd
+        # is een bovengrens. Dit geldt ook voor een tweede poging waarin beide MSI's er al stonden.
+        $waitArguments = @{ TimeoutSeconds = $RegistrationTimeoutSeconds; PollSeconds = $RegistrationPollSeconds }
+        $readerProvider = Get-Provider 'RegistrationReader' $null
+        if ($null -ne $readerProvider) { $waitArguments['Reader'] = $readerProvider }
+        $sleepProvider = Get-Provider 'Sleep' $null
+        if ($null -ne $sleepProvider) { $waitArguments['Sleep'] = $sleepProvider }
+        $nowProvider = Get-Provider 'Now' $null
+        if ($null -ne $nowProvider) { $waitArguments['Now'] = $nowProvider }
+        $registration = Wait-RiseHostRegistration @waitArguments
+        Write-RiseLog -Message ('registratiestatus: ' + $registration.Reason + ' na ' + $registration.Polls + ' controle(s)')
+        if (-not $registration.Registered) {
+            if ($agentInstalled -and $bootLoaderInstalled) {
+                Add-Line ('FOUT: registration-not-confirmed: agent en boot loader stonden er al, maar de host is niet geregistreerd (' + $registration.Reason + '). Dit script herregistreert niet.')
+            }
+            else {
+                Add-Line ('FOUT: registration-not-confirmed: agent en boot loader zijn geinstalleerd, maar de host is niet geregistreerd binnen ' + $RegistrationTimeoutSeconds + ' seconden (' + $registration.Reason + ').')
+            }
+            return 1
+        }
+        if ($agentInstalled -and $bootLoaderInstalled) {
+            Add-Line 'Agent en boot loader stonden er al en de host is geregistreerd (IsRegistered 1, RegistrationToken leeg). Niets te doen.'
+        }
+        else {
+            Add-Line 'Agent en boot loader zijn geinstalleerd en de host is geregistreerd (IsRegistered 1, RegistrationToken leeg). De engine herstart de VM.'
+        }
         return 0
     }
     catch {

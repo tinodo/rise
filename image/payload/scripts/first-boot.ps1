@@ -1,7 +1,8 @@
 # first-boot.ps1 - de eerste start van een VM uit het examenimage (op de VM: C:\RISE\bin\first-boot.ps1).
 # Volgorde (zie image/README.md):
 #   1. wachten op de Entra-join
-#   2. het profiel uit de userData lezen, tegen het plafond controleren en wegschrijven (state\profile.json)
+#   2. het profiel uit de userData lezen, tegen het plafond controleren en wegschrijven (state\profile.json);
+#      heeft het profiel een tenantId, dan moet de tenant van de join daaraan gelijk zijn
 #   3. WinRM en Secondary Logon uitzetten
 #   4. apply-profile.ps1 aanroepen
 #   5. controleren wat meteen actief is en of de rest klaarstaat voor de herstart
@@ -110,6 +111,13 @@ function Invoke-SelfCheck {
         'FirewallExpected', 'AppLockerExpected', 'AppLockerHash', 'AppLockerService', 'AppLockerStartType', 'BootTime') {
         $d[$name] = Get-Fact -ReadinessProviders $readinessProviders -Name $name -Errors $errors
     }
+    $d['FirewallDetails'] = $null
+    if (Test-RiseObject $d['FirewallExpected']) {
+        $firewallNames = @((Get-RisePropertyBox $d['FirewallExpected'] 'rules').Value | ForEach-Object { [string] $_ })
+        if ($firewallNames.Count -gt 0) {
+            $d['FirewallDetails'] = Get-Fact -ReadinessProviders $readinessProviders -Name 'FirewallDetails' -Errors $errors -Arguments @(, $firewallNames)
+        }
+    }
     foreach ($name in 'firewallDefaultBlock', 'winrmClosed', 'appLockerRulesMatch', 'firewallRulesMatch', 'profileApplied') {
         try { $checks[$name] = [bool] (Invoke-RiseCheck -Name $name -Data $d) } catch { $checks[$name] = $false }
     }
@@ -182,13 +190,13 @@ function Invoke-FirstBoot {
         try { $joined = [bool] (& $joinTest) } catch { $joined = $false }
         Add-Line 'Plan voor first-boot.ps1 (er wordt niets gewijzigd; met -Apply voert het script dit uit):'
         Add-Line ('1. Entra-join: wacht tot dsregcmd /status AzureAdJoined : YES meldt, hoogstens ' + $JoinTimeoutSeconds + ' seconden, elke ' + $JoinPollSeconds + ' seconden. Nu: ' + $(if ($joined) { 'gejoind' } else { 'nog niet gejoind' }) + '.')
-        Add-Line ('2. Profiel: leest de userData uit de metadata-service (169.254.169.254), controleert het tegen ' + $ceilingFile + ' en schrijft ' + $profileFile + ' (alleen SYSTEM en beheerders schrijven). Is het profiel al vastgelegd, dan wordt het niet opnieuw gelezen.')
+        Add-Line ('2. Profiel: leest de userData uit de metadata-service (169.254.169.254), controleert het tegen ' + $ceilingFile + ' en schrijft ' + $profileFile + ' (alleen SYSTEM en beheerders schrijven). Is het profiel al vastgelegd, dan wordt het niet opnieuw gelezen. Heeft het profiel een tenantId, dan moet TenantId van dsregcmd /status daaraan gelijk zijn; anders wordt de tenant alleen gelogd.')
         foreach ($name in 'WinRM', 'seclogon') {
             $info = Get-RiseServiceInfo -Name $name
             Add-Line ('3. Dienst ' + $name + ': stoppen en op Disabled zetten (nu: ' + $info.Status + '/' + $info.StartType + ').')
         }
         Add-Line '3. Controleert dat niets luistert op TCP 5985 en 5986.'
-        Add-Line ('4. Roept ' + (Join-Path $PSScriptRoot 'apply-profile.ps1') + ' -Apply aan (zie het plan van dat script).')
+        Add-Line ('4. Roept ' + (Join-Path $PSScriptRoot 'apply-profile.ps1') + ' -Apply aan (zie het plan van dat script). Is dit profiel al toegepast en slaagt de eigen controle (stap 5) nu, dan wordt de stap overgeslagen; anders wordt het profiel opnieuw toegepast.')
         Add-Line '5. Eigen controle. Moet nu kloppen: firewall standaard dicht op de drie profielen, actieve regels gelijk aan de verwachte lijst, AppLocker-regels gelijk aan de vastgelegde vingerafdruk, Application Identity op automatisch, profiel toegepast, WinRM en Secondary Logon uit, de .cip-bestanden van applicatiecontrole (twee basisbeleiden en de aanvullingen) gekopieerd, beide lagen van Registry.pol compleet en elk met een gpt.ini met de extensielijst van het register. Mag na de herstart pas actief zijn (pendingReboot): applicatiecontrole, de service Application Identity en het beleid van de computer.'
         Add-Line ('6. Schrijft ' + (Get-RisePath -Name FirstBootFile) + ' (met pendingReboot en de opstarttijd) en zet de taak ''RISE First Boot'' uit. Het script registreert de host niet en herstart de machine niet; de probe zegt pas ready na een herstart als pendingReboot waar is.')
         if ($previousResult -eq 'success') { Add-Line 'Let op: de eerste start is al geslaagd; een uitvoering met -Apply doet niets meer.' }
@@ -269,6 +277,25 @@ function Invoke-FirstBoot {
         Save-RiseFirstBootState -State $state
         Write-RiseLog -Message ('profiel ' + $state['profileId'] + ' vastgelegd')
 
+        # Tenant van de join. AzureAdJoined : YES zegt niet in welke tenant het apparaat zit. Alleen als het profiel een
+        # tenantId heeft, is een afwijking een fout; anders wordt de tenant alleen gemeld.
+        $tenantReader = Get-Provider 'TenantReader' { Get-RiseEntraTenantId }
+        $actualTenant = $null
+        try { $actualTenant = [string] (& $tenantReader) } catch { $actualTenant = $null }
+        $tenant = Test-RiseEntraTenant -Profile $profile -Actual $actualTenant
+        if ($tenant.Result -ceq 'not-checked') {
+            Write-RiseLog -Message ('het profiel heeft geen tenantId; de tenant van de join is niet vergeleken (gevonden: ' + $(if ($actualTenant) { $actualTenant } else { 'onbekend' }) + ')') -Level WARN
+        }
+        elseif ($tenant.Result -ceq 'match') {
+            Write-RiseLog -Message 'de tenant van de join is gelijk aan het tenantId van het profiel'
+            Set-RiseFirstBootStep -State $state -Name 'entra-join' -Status success -Code 'tenant-ok' -Time (& $now)
+            Save-RiseFirstBootState -State $state
+        }
+        else {
+            Write-RiseLog -Message ('tenant van de join: ' + $tenant.Result + ' (profiel: ' + [string] (Get-RisePropertyValue $profile 'tenantId') + ', join: ' + $(if ($actualTenant) { $actualTenant } else { 'onbekend' }) + ')') -Level ERROR
+            return (Stop-WithFailure -State $state -Step 'entra-join' -Code $tenant.Code)
+        }
+
         # 3. Diensten
         $serviceResults = @()
         foreach ($name in 'WinRM', 'seclogon') {
@@ -286,9 +313,26 @@ function Invoke-FirstBoot {
         Save-RiseFirstBootState -State $state
 
         # 4. Profiel toepassen
-        $appliedHash = $null
+        # Is dit profiel al toegepast (dezelfde hash), dan slaat een nieuwe poging de stap alleen over als de eigen controle
+        # nu slaagt. Strandde de vorige poging op de firewall of het beleid, dan klopt de controle niet en wordt het profiel
+        # opnieuw toegepast: apply-profile.ps1 is herhaalbaar voor hetzelfde profiel. Een ander profiel weigert het script.
+        $self = $null
+        $skipApply = $false
+        $reapply = $false
         $applied = Read-RiseJsonSafe -Path (Get-RisePath -Name AppliedFile)
         if ((Test-RiseObject $applied) -and ((Get-RisePropertyValue $applied 'profileSha256') -ceq $profileHash)) {
+            $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults
+            $failedBefore = @($self.Checks.Keys | Where-Object { -not $self.Checks[$_] })
+            if ($failedBefore.Count -eq 0) {
+                $skipApply = $true
+            }
+            else {
+                Write-RiseLog -Message ('profiel was al toegepast maar de eigen controle mislukt (' + ($failedBefore -join ',') + '); het wordt opnieuw toegepast') -Level WARN
+                $reapply = $true
+                $self = $null
+            }
+        }
+        if ($skipApply) {
             Set-RiseFirstBootStep -State $state -Name 'apply-profile' -Status skipped -Code 'already-applied' -Time (& $now)
         }
         else {
@@ -307,12 +351,14 @@ function Invoke-FirstBoot {
             Set-RiseRoot -Path $Root
             Start-RiseLog -Name 'first-boot'
             if ($code -ne 0) { return (Stop-WithFailure -State $state -Step 'apply-profile' -Code 'apply-profile-failed') }
-            Set-RiseFirstBootStep -State $state -Name 'apply-profile' -Status success -Code 'applied' -Time (& $now)
+            $applyCode = 'applied'
+            if ($reapply) { $applyCode = 'reapplied' }
+            Set-RiseFirstBootStep -State $state -Name 'apply-profile' -Status success -Code $applyCode -Time (& $now)
         }
         Save-RiseFirstBootState -State $state
 
         # 5. Eigen controle
-        $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults
+        if ($null -eq $self) { $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults }
         $checks = $self.Checks
         $state['checks'] = $checks
         $failed = @($checks.Keys | Where-Object { -not $checks[$_] })

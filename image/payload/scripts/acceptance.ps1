@@ -4,7 +4,10 @@
 # ruimt de gebruiker, zijn profiel, de taken en de werkmap ALTIJD op, ook na een fout.
 # De poging loopt via een geplande taak als die gebruiker, dus de service Secondary Logon blijft uit (geen
 # runas en geen runAsUser). De uitkomst komt uit het resultaat van de taak EN uit de logboeken van Windows
-# (App Control 3076/3077, AppLocker 8003/8004/8006/8007/8028/8029, Defender 1121/1122).
+# (App Control 3076/3077, AppLocker 8003/8004/8006/8007/8028/8029, Defender 1121/1122, Security 5157).
+# Een uitkomst volgt alleen uit bewijs dat bij de poging hoort: allowed met bewijs dat het programma deed wat gevraagd
+# werd (bij een controle precies dat), blocked met een event, een foutcode of een firewallbeleid dat erbij hoort, en
+# error bij twijfel (zie Resolve-RiseAttemptOutcome in RiseVm.psm1).
 # Zonder -Apply is dit een plan: het script toont de pogingen en wijzigt niets.
 # Met -Apply schrijft het precies een JSON-document naar de uitvoer (schema: acceptance-result.schema.json,
 # kleiner dan 3500 bytes). Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt:
@@ -117,6 +120,42 @@ function Get-AcceptanceProviders {
     $p['Exists'] = { param($Path) Test-Path -LiteralPath $Path -PathType Leaf }
     $p['DirectoryExists'] = { param($Path) Test-Path -LiteralPath $Path -PathType Container }
     $p['RemoveDirectory'] = { param($Path) if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop } }
+    $p['RemoveFile'] = { param($Path) if (Test-Path -LiteralPath $Path -PathType Leaf) { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop } }
+    # Wat een geslaagde aanval op de machine achterlaat: een registersleutel of een service. Alleen voor het opruimen.
+    $p['RegistryKeyExists'] = {
+        param($Name)
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $key = $base.OpenSubKey($Name)
+            if ($null -eq $key) { return $false }
+            $key.Dispose()
+            return $true
+        }
+        finally {
+            $base.Dispose()
+        }
+    }
+    $p['RemoveRegistryKey'] = {
+        param($Name)
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try { $base.DeleteSubKeyTree($Name, $false) } finally { $base.Dispose() }
+    }
+    $p['ServiceExists'] = { param($Name) $null -ne (Get-Service -Name $Name -ErrorAction SilentlyContinue) }
+    $p['RemoveService'] = {
+        param($Name)
+        $null = & (Join-Path $env:SystemRoot 'System32\sc.exe') delete $Name
+        if ($LASTEXITCODE -ne 0) { throw 'sc-delete-failed' }
+    }
+    # De actieve firewall voor het oordeel over een netwerkpoging: de profielen en alle uitgaande toestaanregels met hun filters.
+    $p['FirewallState'] = {
+        $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop | ForEach-Object {
+                [pscustomobject]@{ Name = [string] $_.Name; Enabled = [string] $_.Enabled; DefaultOutboundAction = [string] $_.DefaultOutboundAction }
+            })
+        $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Outbound -Action Allow -ErrorAction Stop |
+                Where-Object { ([string] $_.Enabled) -eq 'True' })
+        return [pscustomobject]@{ Profiles = $profiles; Rules = (Get-RiseFirewallRuleDetails -Rules $rules) }
+    }
+    $p['EdgeUrlPolicy'] = { Get-RiseEdgeUrlPolicy }
     $p['PrepareFile'] = {
         param($Spec)
         $directory = Split-Path -Parent $Spec.Target
@@ -176,6 +215,29 @@ function Get-AcceptanceProviders {
 
 function Invoke-Attempt {
     param($Attempt, [string] $TaskName, [string] $User, [string] $Password, [string] $Token, $P)
+    # Een beleidspoging (Edge) draait geen programma: het beleid dat Edge leest, geeft het oordeel. Er gaat geen verkeer uit.
+    if ($Attempt.Kind -eq 'policy') {
+        $moment = & $P['Now']
+        $verdict = 'unknown'
+        try {
+            $policy = & $P['EdgeUrlPolicy']
+            $verdict = Get-RiseEdgeUrlVerdict -Blocklist $policy.Blocklist -Allowlist $policy.Allowlist -Url ([string] $Attempt.Target)
+        }
+        catch {
+            Write-RiseLog -Message 'het beleid van Edge is niet te lezen' -Level WARN
+        }
+        return [pscustomobject]@{ Started = $true; LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $verdict; PreRun = $null; Start = $moment; End = $moment }
+    }
+    # Een stap die eerst als de student loopt: hij zet zelf het bestand neer dat hij daarna start. Komt het bestand er
+    # niet, dan valt er niets te starten en beoordeelt de uitkomst alleen die schrijfpoging.
+    $preRun = $null
+    if ($null -ne $Attempt.Pre) {
+        $preAttempt = [pscustomobject]@{ Id = ($Attempt.Id + '-pre'); Kind = 'write'; Program = $Attempt.Pre.Program; Arguments = $Attempt.Pre.Arguments; ExpectedExit = $null; Expect = 'allowed'; Target = $Attempt.Pre.Target; Pre = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = [System.IO.Path]::GetFileName($Attempt.Pre.Program) }
+        $preRun = Invoke-Attempt -Attempt $preAttempt -TaskName ($TaskName + '-w') -User $User -Password $Password -Token $Token -P $P
+        if (-not $preRun.FileCreated) {
+            return [pscustomobject]@{ Started = $false; LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $null; PreRun = $preRun; Start = $preRun.Start; End = $preRun.End }
+        }
+    }
     & $P['RegisterTask'] $TaskName $Attempt.Program $Attempt.Arguments $User $Password
     [void] $script:Tasks.Add($TaskName)
     $start = & $P['Now']
@@ -214,12 +276,25 @@ function Invoke-Attempt {
     if (($Attempt.Kind -eq 'write' -or $Attempt.Kind -eq 'control') -and $Attempt.Target) {
         $created = [bool] (& $P['Exists'] ([string] $Attempt.Target))
     }
+    $effectSeen = $false
+    if ($null -ne $Attempt.Effect) {
+        try {
+            if ($Attempt.Effect.Type -eq 'registry') { $effectSeen = [bool] (& $P['RegistryKeyExists'] $Attempt.Effect.Name) }
+            elseif ($Attempt.Effect.Type -eq 'service') { $effectSeen = [bool] (& $P['ServiceExists'] $Attempt.Effect.Name) }
+        }
+        catch {
+            Write-RiseLog -Message ('gevolg van ' + $Attempt.Id + ' niet te controleren') -Level WARN
+        }
+    }
     return [pscustomobject]@{
         Started        = ($started -or $ran)
         LastResult     = $info.LastResult
         TimedOut       = $timedOut
         ConnectionSeen = $seen
         FileCreated    = $created
+        EffectSeen     = $effectSeen
+        PolicyVerdict  = $null
+        PreRun         = $preRun
         Start          = $start
         End            = (& $P['Now'])
     }
@@ -242,11 +317,14 @@ function Invoke-Acceptance {
         foreach ($attempt in $battery) {
             $note = ''
             if ($attempt.Absent) { $note = ' [programma ontbreekt op deze machine: absent]' }
+            if ($null -ne $attempt.Pre) { $note += ' [eerst zet de student het bestand neer: ' + $attempt.Pre.Program + ' ' + $attempt.Pre.Arguments + ']' }
+            if ($attempt.Kind -eq 'policy') { $note += ' [alleen het beleid van Edge wordt gelezen: geen programma en geen netwerk]' }
+            if ($null -ne $attempt.Effect) { $note += ' [SYSTEM controleert of er een ' + $attempt.Effect.Type + ' ' + $attempt.Effect.Name + ' is gekomen en ruimt hem op]' }
             Add-Line ('   ' + $attempt.Id + ' | ' + $attempt.Kind + ' | verwacht ' + $attempt.Expect + ' | ' + $attempt.Program + ' ' + $attempt.Arguments + $note)
         }
-        Add-Line '4. Leest de events: CodeIntegrity 3076/3077, AppLocker 8003/8004/8006/8007/8028/8029/8036/8040, Defender 1121/1122.'
-        Add-Line '5. Ruimt altijd op: taken, gebruiker, profiel en werkmap.'
-        Add-Line '6. Schrijft een JSON-document van minder dan 3500 bytes (acceptance-result.schema.json). Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt.'
+        Add-Line '4. Leest de events: CodeIntegrity 3076/3077, AppLocker 8003/8004/8006/8007/8028/8029/8036/8040, Defender 1121/1122 en Security 5157 (alleen als het auditbeleid Filtering Platform Connection aan staat). Een uitkomst volgt alleen uit bewijs dat bij de poging hoort; zonder bewijs is het error.'
+        Add-Line '5. Ruimt altijd op: taken, gebruiker, profiel, werkmap en wat een geslaagde aanval achterliet (bestanden in Windows\Tasks of Windows\Temp, een registersleutel, een service).'
+        Add-Line '6. Schrijft een JSON-document van minder dan 3500 bytes (acceptance-result.schema.json). Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt; Test-RiseAcceptanceResult controleert ook de set pogingen en de uitkomst per poging.'
         return $null
     }
 
@@ -273,7 +351,7 @@ function Invoke-Acceptance {
         Write-RiseLog -Message ('tijdelijke gebruiker ' + $userName + ' gemaakt')
 
         $step = 'profile'
-        $preflight = [pscustomobject]@{ Id = 'preflight'; Kind = 'exec'; Program = (Join-Path (Join-Path $env:SystemRoot 'System32') 'hostname.exe'); Arguments = ''; ExpectedExit = 0; Expect = 'allowed'; Target = $null; Absent = $false; Match = 'hostname.exe' }
+        $preflight = [pscustomobject]@{ Id = 'preflight'; Kind = 'exec'; Program = (Join-Path (Join-Path $env:SystemRoot 'System32') 'hostname.exe'); Arguments = ''; ExpectedExit = 0; Expect = 'allowed'; Target = $null; Pre = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = 'hostname.exe' }
         $run = Invoke-Attempt -Attempt $preflight -TaskName ('rise-acc-' + $token + '-pre') -User $userName -Password $logonSecret -Token $token -P $p
         $preflightResult = ConvertTo-RiseTaskResult -Code $run.LastResult
         if ($null -ne $preflightResult -and $preflightResult -eq 0x80070569L) { throw 'batch-logon-denied' }
@@ -310,6 +388,8 @@ function Invoke-Acceptance {
         $step = 'evidence'
         & $p['Sleep'] 3
         $events = & $p['Events'] $since
+        $firewallState = $null
+        try { $firewallState = & $p['FirewallState'] } catch { Write-RiseLog -Message 'de firewall is niet te lezen' -Level WARN }
         $executed = @($battery | Where-Object { -not $_.Absent })
         foreach ($attempt in $battery) {
             if ($attempt.Absent) { $outcomes[$attempt.Id] = 'absent' }
@@ -320,8 +400,15 @@ function Invoke-Acceptance {
             $until = $null
             if ($i + 1 -lt $executed.Count) { $until = $runs[$executed[$i + 1].Id].Start }
             $evidence = Find-RiseBlockEvidence -Events $events -Attempt $attempt -Start $run.Start -End $run.End -Until $until -UserSid $sid -Token $token
-            $outcomes[$attempt.Id] = Resolve-RiseAttemptOutcome -Attempt $attempt -Run $run -Evidence $evidence
-            Write-RiseLog -Message ($attempt.Id + ': ' + $outcomes[$attempt.Id] + ' (taakresultaat ' + $run.LastResult + ', events ' + (@($evidence.Ids) -join ',') + ')')
+            $firewallVerdict = $null
+            if ($attempt.Kind -eq 'net' -and $null -ne $firewallState) {
+                $target = ([string] $attempt.Target).Split(':')
+                $firewallVerdict = (Get-RiseFirewallVerdict -Profiles $firewallState.Profiles -Rules $firewallState.Rules -Program $attempt.Program -Address $target[0] -Port ([int] $target[1])).Verdict
+            }
+            # Schrijfpogingen tellen alleen als blokkade als de controle ctl-write bewees dat bron en middel werken.
+            $writeControlOk = ($outcomes.ContainsKey('ctl-write') -and $outcomes['ctl-write'] -ceq 'allowed')
+            $outcomes[$attempt.Id] = Resolve-RiseAttemptOutcome -Attempt $attempt -Run $run -Evidence $evidence -WriteControlOk $writeControlOk -FirewallVerdict $firewallVerdict
+            Write-RiseLog -Message ($attempt.Id + ': ' + $outcomes[$attempt.Id] + ' (taakresultaat ' + $run.LastResult + ', events ' + (@($evidence.Ids) -join ',') + ', firewall ' + $firewallVerdict + ', gevolg ' + $run.EffectSeen + ')')
         }
     }
     catch {
@@ -355,6 +442,40 @@ function Invoke-Acceptance {
         catch {
             $cleanup = $false
             Write-RiseLog -Message ('map niet verwijderd: ' + $leftover) -Level ERROR
+        }
+    }
+    # Wat de student neerzette of maakte buiten zijn profiel: bestanden in Windows\Tasks of Windows\Temp, een registersleutel,
+    # een service. SYSTEM ruimt het op, ook als de aanval mislukte (een gedeeltelijk resultaat blijft dan niet staan).
+    foreach ($attempt in @($battery)) {
+        if ($null -eq $attempt) { continue }
+        if ($null -ne $attempt.Pre) {
+            $path = [string] $attempt.Pre.Target
+            try {
+                if ([bool] (& $p['Exists'] $path)) { & $p['RemoveFile'] $path }
+                if ([bool] (& $p['Exists'] $path)) { $cleanup = $false }
+            }
+            catch {
+                $cleanup = $false
+                Write-RiseLog -Message ('bestand niet verwijderd: ' + $path) -Level ERROR
+            }
+        }
+        if ($null -ne $attempt.Effect) {
+            $name = [string] $attempt.Effect.Name
+            $kind = [string] $attempt.Effect.Type
+            try {
+                if ($kind -eq 'registry') {
+                    if ([bool] (& $p['RegistryKeyExists'] $name)) { & $p['RemoveRegistryKey'] $name }
+                    if ([bool] (& $p['RegistryKeyExists'] $name)) { $cleanup = $false }
+                }
+                elseif ($kind -eq 'service') {
+                    if ([bool] (& $p['ServiceExists'] $name)) { & $p['RemoveService'] $name }
+                    if ([bool] (& $p['ServiceExists'] $name)) { $cleanup = $false }
+                }
+            }
+            catch {
+                $cleanup = $false
+                Write-RiseLog -Message ('gevolg van ' + $attempt.Id + ' niet opgeruimd') -Level ERROR
+            }
         }
     }
     Write-RiseLog -Message ('opruimen: ' + $cleanup)

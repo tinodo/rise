@@ -1,5 +1,8 @@
 # apply-profile.ps1 - past het profiel van de VM toe (op de VM: C:\RISE\bin\apply-profile.ps1).
 # first-boot.ps1 roept dit script aan. Het leest state\profile.json en policy\ceiling.json en doet dan:
+#   0. controleren dat het profiel niet verschilt van een eerder toegepast profiel (state\applied-profile.json:
+#      profile-change-refused), en dat de startbestanden en kindprocessen van de applicaties bestaan en dat een
+#      student ze en hun mappen tot Program Files niet kan wijzigen of omleiden (profile-path-writable)
 #   1. het firewallplan maken (de namen worden nu omgezet, voordat het verkeer wordt beperkt)
 #   2. applicatiecontrole: de twee basisbeleiden en de aanvulling van elk pakket in het profiel naar
 #      CiPolicies\Active kopieren (Enable-RiseAppControlBase en Enable-RiseAppControlPack); ze worden actief
@@ -32,6 +35,7 @@ param(
     [string] $ActivePolicyDirectory,
     [scriptblock] $Resolver,
     [scriptblock] $PathTester,
+    [scriptblock] $PathProtector,
     [scriptblock] $PolicyRefresh,
     [scriptblock] $AppLockerRunner,
     [scriptblock] $FirewallApplier
@@ -86,6 +90,21 @@ function Invoke-ApplyProfile {
             return 1
         }
         $profileHash = Get-RiseFileSha256 -Path (Get-RisePath -Name ProfileFile)
+
+        # Een tweede profiel op dezelfde VM laat de aanvullingen van applicatiecontrole van het eerste profiel staan. Dat is
+        # niet veilig te herstellen: apply-profile past op een VM maar een profiel toe. Hetzelfde profiel opnieuw toepassen mag.
+        $step = 'previous-profile'
+        $appliedFile = Get-RisePath -Name AppliedFile
+        if (Test-Path -LiteralPath $appliedFile -PathType Leaf) {
+            $previous = Read-RiseJsonSafe -Path $appliedFile
+            $previousHash = $null
+            if (Test-RiseObject $previous) { $previousHash = Get-RisePropertyValue $previous 'profileSha256' }
+            if (($previousHash -isnot [string]) -or ($previousHash -cne $profileHash)) {
+                Add-Line 'FOUT: profile-change-refused: op deze VM is al een profiel toegepast (state\applied-profile.json) en dat is een ander profiel dan dit. Een tweede profiel laat de aanvullingen van applicatiecontrole en de regels van het eerste staan. Maak een nieuwe VM.'
+                Write-RiseLog -Message 'profile-change-refused: er is al een ander profiel toegepast' -Level ERROR
+                return 1
+            }
+        }
         $profileId = [string] (Get-RisePropertyValue $profile 'profileId')
         $profilePacks = [string[]] @((Get-RisePropertyBox $profile 'packs').Value | ForEach-Object { [string] $_ })
         $profileApps = [string[]] @((Get-RisePropertyBox $profile 'apps').Value | ForEach-Object { [string] $_ })
@@ -111,6 +130,26 @@ function Invoke-ApplyProfile {
             }
         }
 
+        # Een pad onder Program Files bewijst niet dat een student het niet kan wijzigen: elk startbestand en kindproces
+        # (en elke map erboven tot Program Files) moet vrij zijn van koppelingen en van schrijfrechten voor gebruikers.
+        $step = 'protected-paths'
+        $protector = $PathProtector
+        if ($null -eq $protector) { $protector = { param($Path) Test-RiseProtectedPath -Path $Path } }
+        foreach ($app in @($apps)) {
+            $verdict = & $protector $app.Path
+            # Of het bestand bestaat, controleert de stap hierboven al ($exists); hier telt alleen wat een student kan wijzigen.
+            $all = New-Object System.Collections.Generic.List[string]
+            foreach ($item in (ConvertTo-RiseFlatList (Get-RisePropertyBox $verdict 'Problems').Value)) { [void] $all.Add([string] $item) }
+            $problems = @($all | Where-Object { $_ -notlike 'missing:*' })
+            if (-not [bool] (Get-RisePropertyValue $verdict 'Ok') -and $all.Count -eq 0) { $problems = @('unknown') }
+            if ($problems.Count -gt 0) {
+                $shown = @($problems | Select-Object -First 6)
+                Add-Line ('FOUT: profile-path-writable: een student kan ' + $app.Path + ' of een map erboven wijzigen of omleiden (' + ($shown -join '; ') + ').')
+                Write-RiseLog -Message ('profile-path-writable: ' + $app.Path + ': ' + ($shown -join '; ')) -Level ERROR
+                return 1
+            }
+        }
+
         $step = 'shell'
         $shellPath = $ShellPath
         if (-not $shellPath) { $shellPath = Get-RiseShellPath }
@@ -125,6 +164,7 @@ function Invoke-ApplyProfile {
         $step = 'firewall-plan'
         $plan = @()
         $expectedNames = @()
+        $expectedRules = @()
         $planFailure = $null
         try {
             $rules = Get-RiseFirewallRulesForProfile -PolicyRoot $policyRoot -Resolved $resolved -Packs $profilePacks -Sites $profileSites
@@ -134,6 +174,7 @@ function Invoke-ApplyProfile {
             if ($SkipUnresolved) { $planArguments['SkipUnresolved'] = $true }
             $plan = @(Get-RiseFirewallPlan @planArguments)
             $expectedNames = Get-RiseExpectedFirewallNames -Plan $plan
+            $expectedRules = Get-RiseExpectedFirewallRules -Plan $plan
         }
         catch {
             if ($Apply) { throw }
@@ -226,6 +267,7 @@ function Invoke-ApplyProfile {
                     schemaVersion = 1
                     time          = (Format-RiseTime)
                     rules         = [string[]] $expectedNames
+                    details       = @($expectedRules)
                 })
             Write-RiseLog -Message ('firewall toegepast: ' + $expectedNames.Count + ' regels')
         }

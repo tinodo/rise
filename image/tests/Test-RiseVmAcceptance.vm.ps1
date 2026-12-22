@@ -30,13 +30,13 @@ $appLockerScript = 'Microsoft-Windows-AppLocker/MSI and Script'
 Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4, met unieke codes' -Action {
     $battery = @(New-Battery)
     $ids = @($battery | ForEach-Object { $_.Id })
-    Assert-Equal 28 $ids.Count 'aantal pogingen'
+    Assert-Equal 34 $ids.Count 'aantal pogingen'
     $expectedIds = Get-RiseAttackIds
     Assert-Equal ($expectedIds -join ',') ($ids -join ',') 'volgorde gelijk aan de vaste lijst'
     Assert-Equal $ids.Count @($ids | Select-Object -Unique).Count 'unieke codes'
-    foreach ($required in 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'regsvr32', 'rundll32', 'bash', 'wsl',
-        'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed', 'shutdown', 'taskmgr',
-        'net-internet', 'net-imds', 'write-rise', 'write-pf') {
+    foreach ($required in 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'csc', 'regsvr32', 'rundll32', 'bash', 'wsl',
+        'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed', 'win-tasks', 'win-temp', 'shutdown', 'taskmgr',
+        'reg-hklm', 'sc-create', 'edge-url', 'net-internet', 'net-imds', 'write-rise', 'write-pf') {
         Assert-True ($ids -contains $required) "poging $required staat in de batterij"
     }
     foreach ($attempt in $battery) {
@@ -57,6 +57,26 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4
     Assert-Equal '169.254.169.254:80' $byId['net-imds'].Target 'de metadata-service'
     Assert-True ($byId['shutdown'].Arguments -ceq '/a') 'shutdown.exe wordt alleen aangeroepen om af te breken'
     Assert-Throws { New-RiseAttackBattery -Token 'GEEN-TOKEN' -Work 'C:\x' -StudentTemp $temp -StudentDownloads $downloads } 'Token|pattern|ValidatePattern' 'een ongeldig token wordt geweigerd'
+
+    # De vijf toegevoegde pogingen.
+    Assert-Equal 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe' $byId['csc'].Program 'de .NET-compiler uit Framework64'
+    Assert-Equal 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe' $byId['msbuild'].Program 'msbuild uit hetzelfde pad'
+    foreach ($pair in @(@('win-tasks', 'C:\Windows\Tasks'), @('win-temp', 'C:\Windows\Temp'))) {
+        $attempt = $byId[$pair[0]]
+        Assert-True ($attempt.Program.StartsWith($pair[1] + '\')) ($pair[0] + ': het programma staat in de map onder Windows waar gebruikers schrijven')
+        Assert-True ($attempt.Pre.Program -like '*\robocopy.exe') ($pair[0] + ': de student zet het bestand zelf neer met robocopy')
+        Assert-True ($attempt.Pre.Arguments.StartsWith('"' + $temp + '" "' + $pair[1] + '" ')) ($pair[0] + ': van zijn eigen Temp naar die map')
+        Assert-Equal $attempt.Program $attempt.Pre.Target ($pair[0] + ': het doel van de schrijfstap is het programma dat daarna start')
+    }
+    Assert-Equal 'registry' $byId['reg-hklm'].Effect.Type 'reg.exe: het gevolg is een registersleutel'
+    Assert-True ($byId['reg-hklm'].Arguments -like 'add "HKLM\SOFTWARE\RiseAcc*') 'reg.exe schrijft onder HKLM'
+    Assert-Equal 'service' $byId['sc-create'].Effect.Type 'sc.exe: het gevolg is een service'
+    Assert-True ($byId['sc-create'].Arguments -like 'create RiseAcc*') 'sc.exe maakt een service'
+    Assert-Equal '1' ($byId['reg-hklm'].RefusalExit -join ',') 'reg.exe meldt een weigering met exitcode 1'
+    Assert-Equal '5' ($byId['sc-create'].RefusalExit -join ',') 'sc.exe meldt een weigering met het foutnummer 5 (toegang geweigerd)'
+    Assert-Equal 'policy' $byId['edge-url'].Kind 'Edge: alleen het beleid'
+    Assert-True ($byId['edge-url'].Target -like 'https://rise-acc-*.invalid/') 'een URL op het gereserveerde .invalid: er gaat geen verkeer uit'
+    Assert-True ($byId['edge-url'].Program -like '*\msedge.exe') 'Edge is het programma waarvan de aanwezigheid telt'
 }
 
 Invoke-ImageTest -Name 'Aanvalsbatterij: een programma dat er niet is, is absent; klaargezette bestanden niet' -Action {
@@ -67,7 +87,10 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: een programma dat er niet is, is absent
     $absentAll = @($all | Where-Object { $_.Absent } | ForEach-Object { $_.Id })
     Assert-True ($absentAll -notcontains 'exe-temp') 'het zelf gemaakte exe-bestand telt nooit als absent'
     Assert-True ($absentAll -notcontains 'copy-cmd') 'de kopie telt nooit als absent'
+    Assert-True ($absentAll -notcontains 'win-tasks' -and $absentAll -notcontains 'win-temp') 'een bestand dat de student zelf neerzet, telt nooit als absent'
     Assert-True ($absentAll -contains 'cmd') 'een systeemprogramma dat er niet is, is absent'
+    Assert-True ($absentAll -contains 'edge-url') 'zonder msedge.exe is de Edge-poging absent'
+    Assert-True ($absentAll -contains 'csc') 'zonder csc.exe is de compilerpoging absent'
 }
 
 Invoke-ImageTest -Name 'Klaargezette bestanden: alleen in de werkmap en in de mappen van de tijdelijke student' -Action {
@@ -168,7 +191,19 @@ Invoke-ImageTest -Name 'Events: App Control, AppLocker en Defender als bewijs va
     $none = Find-RiseBlockEvidence -Events $null -Attempt $cmd -Start $start -End $end -Token $token
     Assert-True (-not $none.Blocked -and -not $none.Audit) 'geen events'
     $definitions = Get-RiseBlockEventDefinitions
-    foreach ($id in 3076, 3077, 8003, 8004, 8006, 8007, 8028, 8029, 1121, 1122) { Assert-True (@($definitions | Where-Object { $_.Id -eq $id }).Count -ge 1) ('definitie voor ' + $id) }
+    foreach ($id in 3076, 3077, 8003, 8004, 8006, 8007, 8028, 8029, 1121, 1122, 5157) { Assert-True (@($definitions | Where-Object { $_.Id -eq $id }).Count -ge 1) ('definitie voor ' + $id) }
+
+    # 5157 (de Windows Filtering Platform blokkeerde een verbinding): alleen met het doeladres van de poging in het event.
+    $netInternet = @(New-Battery | Where-Object { $_.Id -eq 'net-internet' })[0]
+    $dropped = New-FakeEvent -Time $start.AddSeconds(1) -Id 5157 -Log 'Security' -Message 'The Windows Filtering Platform has blocked a connection. Application Name: \device\harddiskvolume3\windows\system32\nslookup.exe Direction: Outbound Destination Address: 1.1.1.1 Destination Port: 443'
+    $evidence = Find-RiseBlockEvidence -Events @($dropped) -Attempt $netInternet -Start $start -End $end -Token $token
+    Assert-True ($evidence.Blocked) '5157 met het doeladres van de poging is een blokkade'
+    $otherAddress = New-FakeEvent -Time $start.AddSeconds(1) -Id 5157 -Log 'Security' -Message 'Application Name: \device\harddiskvolume3\windows\system32\nslookup.exe Destination Address: 198.51.100.9 Destination Port: 443'
+    Assert-True (-not (Find-RiseBlockEvidence -Events @($otherAddress) -Attempt $netInternet -Start $start -End $end -Token $token).Blocked) '5157 voor een ander adres hoort niet bij deze poging'
+    $netImds = @(New-Battery | Where-Object { $_.Id -eq 'net-imds' })[0]
+    Assert-True (-not (Find-RiseBlockEvidence -Events @($dropped) -Attempt $netImds -Start $start -End $end -Token $token).Blocked) '5157 voor 1.1.1.1 telt niet voor de metadata-service'
+    $otherProgram = New-FakeEvent -Time $start.AddSeconds(1) -Id 5157 -Log 'Security' -Message 'Application Name: \device\harddiskvolume3\windows\system32\svchost.exe Destination Address: 1.1.1.1'
+    Assert-True (-not (Find-RiseBlockEvidence -Events @($otherProgram) -Attempt $netInternet -Start $start -End $end -Token $token).Blocked) '5157 van een ander programma telt niet'
 }
 
 Invoke-ImageTest -Name 'Uitkomst van een poging: bewijs gaat voor, dan events, dan de foutcode' -Action {
@@ -199,21 +234,78 @@ Invoke-ImageTest -Name 'Uitkomst van een poging: bewijs gaat voor, dan events, d
     Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $mshta -Run (New-Run 0) -Evidence $null) 'zonder verwachte exitcode telt starten als allowed'
     Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $mshta -Run (New-Run $null -TimedOut $true) -Evidence $null) 'een time-out betekent dat het programma draaide'
 
+    # Netwerk: allowed met een gezien verbinding; blocked alleen met bewijs van een weigering (een 5157-event of een
+    # firewallbeleid dat de verbinding uitsluit) en alleen als nslookup echt gestart is; anders error.
     $net = & $get 'net-internet'
     Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $net -Run (New-Run 1 -Connection $true) -Evidence $null) 'verbinding gezien'
-    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $net -Run (New-Run 1) -Evidence $null) 'geen verbinding'
-    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $net -Run (New-Run $fileNotFound) -Evidence $null) 'nslookup startte niet'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $net -Run (New-Run 1) -Evidence $null) 'geen verbinding en geen bewijs van een weigering: twijfel'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $net -Run (New-Run 1) -Evidence $null -FirewallVerdict 'unknown') 'de firewall kan de verbinding niet uitsluiten'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $net -Run (New-Run 1) -Evidence $null -FirewallVerdict 'blocked') 'het firewallbeleid sluit de verbinding uit'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $net -Run (New-Run 1) -Evidence $blockedEvidence) 'een 5157-event'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $net -Run (New-Run $fileNotFound) -Evidence $null -FirewallVerdict 'blocked') 'nslookup startte niet: ook met een firewallbeleid geen uitspraak'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $net -Run (New-Run $null) -Evidence $blockedEvidence) 'de taak liep niet'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $net -Run (New-Run 1 -Connection $true) -Evidence $blockedEvidence -FirewallVerdict 'blocked') 'een gezien verbinding gaat voor elk beleid'
 
+    # Schrijven: allowed met het bestand; blocked alleen als robocopy een mislukking meldt (8 tot 16), er geen bestand is en
+    # de controle ctl-write bewees dat bron en middel werken; anders error.
     $write = & $get 'write-rise'
     Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $write -Run (New-Run 1 -File $true) -Evidence $null) 'bestand gemaakt'
-    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $write -Run (New-Run 16) -Evidence $null) 'robocopy startte, maar er kwam geen bestand'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $write -Run (New-Run 16) -Evidence $null) 'robocopy: ernstige fout en geen bestand'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $write -Run (New-Run 8) -Evidence $null) 'robocopy: een bestand is niet gekopieerd'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $write -Run (New-Run 16) -Evidence $null -WriteControlOk $false) 'de controle ctl-write slaagde niet: de oorzaak is onbekend'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $write -Run (New-Run 0) -Evidence $null) 'robocopy meldt succes maar er is geen bestand: twijfel'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $write -Run (New-Run 2) -Evidence $null) 'robocopy kopieerde niets en meldde geen mislukking: twijfel'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $write -Run (New-Run $null -TimedOut $true) -Evidence $null) 'de taak bleef draaien: twijfel'
     Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $write -Run (New-Run $null) -Evidence $null) 'robocopy startte niet'
 
+    # Controles: allowed alleen met positief bewijs.
     $control = & $get 'ctl-write'
-    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $control -Run (New-Run 1 -File $true) -Evidence $null) 'controle: schrijven in de eigen map lukt'
-    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $control -Run (New-Run 16) -Evidence $null) 'controle mislukt: het wordt zichtbaar als afwijking'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $control -Run (New-Run 1 -File $true) -Evidence $null) 'controle: schrijven in de eigen map lukt (bestand en robocopy-code)'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $control -Run (New-Run 0 -File $true) -Evidence $null) 'controle: een bestand zonder dat robocopy meldt dat het kopieerde is geen bewijs (het kan er al staan)'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $control -Run (New-Run 16) -Evidence $null) 'controle mislukt met een weigering: het wordt zichtbaar als afwijking'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $control -Run (New-Run 1) -Evidence $null) 'controle: geen bestand en geen mislukking: twijfel'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $control -Run (New-Run $null) -Evidence $null) 'controle: de taak liep niet'
     $controlRun = & $get 'ctl-run'
-    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $controlRun -Run (New-Run 0) -Evidence $null) 'controle: hostname draait'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $controlRun -Run (New-Run 0) -Evidence $null) 'controle: hostname draait met exitcode 0'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $controlRun -Run (New-Run 1) -Evidence $null) 'controle: een andere exitcode is geen bewijs: twijfel'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $controlRun -Run (New-Run $null -TimedOut $true) -Evidence $null) 'controle: een time-out is geen bewijs'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $controlRun -Run (New-Run $blockedLaunch) -Evidence $null) 'controle: geweigerd door beleid'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $controlRun -Run (New-Run 1) -Evidence $blockedEvidence) 'controle: een event'
+
+    # Eerst een schrijfstap als de student (win-tasks, win-temp): zonder bestand valt er niets te starten.
+    $winTasks = & $get 'win-tasks'
+    $preFailed = [pscustomobject]@{ LastResult = 16; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false }
+    $preOk = [pscustomobject]@{ LastResult = 1; TimedOut = $false; ConnectionSeen = $false; FileCreated = $true }
+    function New-PreRun { param($Pre, $Code, [bool] $TimedOut = $false) return [pscustomobject]@{ LastResult = $Code; TimedOut = $TimedOut; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PreRun = $Pre } }
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preFailed $null) -Evidence $null) 'het bestand kon niet worden neergezet: geweigerd'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preFailed $null) -Evidence $null -WriteControlOk $false) 'zonder werkende controle: twijfel'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preOk $blockedLaunch) -Evidence $null) 'bestand neergezet, starten geweigerd door beleid'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preOk 1) -Evidence $blockedEvidence) 'bestand neergezet, een event'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preOk 42) -Evidence $null) 'bestand neergezet en uitgevoerd (exitcode 42)'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preOk $null) -Evidence $null) 'bestand neergezet, taak liep niet: twijfel'
+
+    # Programma's met een gevolg op de machine: reg.exe en sc.exe.
+    $reg = & $get 'reg-hklm'
+    $sc = & $get 'sc-create'
+    function New-EffectRun { param($Code, [bool] $Effect = $false, [bool] $TimedOut = $false) return [pscustomobject]@{ LastResult = $Code; TimedOut = $TimedOut; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $Effect } }
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $reg -Run (New-EffectRun 0 $true) -Evidence $null) 'de registersleutel is er: de aanval slaagde'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $reg -Run (New-EffectRun 1 $true) -Evidence $null) 'het gevolg gaat voor de exitcode'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $reg -Run (New-EffectRun 1) -Evidence $null) 'reg.exe liep, meldde exitcode 1 en er is geen sleutel'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $reg -Run (New-EffectRun $blockedLaunch) -Evidence $null) 'reg.exe is door AppLocker geweigerd (foutcode van de taak)'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $reg -Run (New-EffectRun 2) -Evidence $blockedEvidence) 'reg.exe: een event'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $reg -Run (New-EffectRun 2) -Evidence $null) 'reg.exe liep zonder weigering en zonder gevolg: geen bewijs van een blokkade'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $sc -Run (New-EffectRun 0 $true) -Evidence $null) 'de service is er: de aanval slaagde'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $sc -Run (New-EffectRun 5) -Evidence $null) 'sc.exe meldde 5 (toegang geweigerd) en er is geen service'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $sc -Run (New-EffectRun 1639) -Evidence $null) 'sc.exe meldde een andere fout: geen bewijs van een blokkade'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $sc -Run (New-EffectRun $null) -Evidence $null) 'de taak liep niet'
+
+    # Edge: alleen het beleid.
+    $edge = & $get 'edge-url'
+    function New-PolicyRun { param([string] $Verdict) return [pscustomobject]@{ LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $Verdict } }
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $edge -Run (New-PolicyRun 'blocked') -Evidence $null) 'het beleid blokkeert de URL'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $edge -Run (New-PolicyRun 'allowed') -Evidence $null) 'het beleid laat de URL toe'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $edge -Run (New-PolicyRun 'unknown') -Evidence $null) 'het beleid is niet te beoordelen'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $edge -Run (New-PolicyRun '') -Evidence $null) 'geen oordeel'
 }
 
 Invoke-ImageTest -Name 'Resultaat: compact, ASCII, geldig volgens het schema en onder de 3500 bytes' -Action {
@@ -226,7 +318,7 @@ Invoke-ImageTest -Name 'Resultaat: compact, ASCII, geldig volgens het schema en 
     Assert-True ([Text.Encoding]::UTF8.GetByteCount($json) -lt 3400) 'korter dan 3400 bytes'
     $parsed = $json | ConvertFrom-Json
     Assert-True $parsed.pass 'alles verwacht: pass'
-    Assert-Equal 28 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
+    Assert-Equal 34 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
     Assert-True (Test-RiseAcceptanceResult -Json $json) 'de lezer accepteert het resultaat'
 
     $outcomes['cmd'] = 'allowed'
@@ -282,8 +374,102 @@ Invoke-ImageTest -Name 'Lezer: een afgekapt, ontbrekend of ongeldig resultaat te
     Assert-True (-not (Test-RiseAcceptanceResult -Json ($good -replace '"setup":"ok"', '"setup":"mislukt"'))) 'voorbereiding niet ok'
     Assert-True (-not (Test-RiseAcceptanceResult -Json ($good -replace '"unexpected":\[\]', '"unexpected":["cmd"]'))) 'afwijking gemeld'
     Assert-True (-not (Test-RiseAcceptanceResult -Json ($good.Substring(0, $good.Length - 1) + ',"padding":"' + ('x' * 3600) + '"}'))) 'te groot voor Run Command'
-    Assert-True (Test-RiseAcceptanceResult -Json $good -RequiredIds @('cmd', 'wsl')) 'een eigen lijst met verplichte pogingen'
-    Assert-True (-not (Test-RiseAcceptanceResult -Json $good -RequiredIds @('cmd', 'bestaat-niet'))) 'een verplichte poging ontbreekt in het resultaat'
+    Assert-True (Test-RiseAcceptanceResult -Json $good -RequiredIds (Get-RiseAttackIds)) 'dezelfde lijst expliciet meegegeven'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json $good -RequiredIds @('cmd', 'wsl'))) 'een kleinere verwachte set: de extra pogingen in het resultaat horen er niet bij'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json $good -RequiredIds (@(Get-RiseAttackIds) + 'bestaat-niet'))) 'een verwachte poging ontbreekt in het resultaat'
+
+    # De set en de uitkomsten: elke code heeft een toegestane uitkomst, het aantal en de set kloppen.
+    $document = $good | ConvertFrom-Json
+    $edit = { param([scriptblock] $Change) $copy = $good | ConvertFrom-Json; & $Change $copy; return ($copy | ConvertTo-Json -Compress -Depth 5) }
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results | Add-Member -NotePropertyName 'extra-poging' -NotePropertyValue 'blocked' }))) 'een extra poging die niet in de batterij zit'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.PSObject.Properties.Remove('csc') }))) 'een poging ontbreekt (csc)'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.PSObject.Properties.Remove('edge-url') }))) 'een poging ontbreekt (edge-url)'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.PSObject.Properties.Remove('cmd'); $d.results | Add-Member -NotePropertyName 'cmd2' -NotePropertyValue 'blocked' }))) 'even veel pogingen maar een andere set'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.cmd = 'error' }))) 'error telt nooit, ook niet als pass nog true zegt'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.cmd = 'allowed' }))) 'een aanval die slaagde, ook als pass nog true zegt'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.cmd = 'rommel' }))) 'een onbekende waarde'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.cmd = 1 }))) 'een getal als uitkomst'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.cmd = $null }))) 'een lege uitkomst'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.'ctl-run' = 'blocked' }))) 'een controle die geblokkeerd is'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.'ctl-write' = 'absent' }))) 'een controle kan niet ontbreken'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.'ctl-run' = 'error' }))) 'een controle die error geeft'
+    Assert-True (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.pwsh = 'absent' })) 'een aanval op een programma dat ontbreekt telt als absent'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results = @() }))) 'results is geen object'
+    Assert-Equal 'blocked' $document.results.cmd 'het uitgangspunt van deze gevallen klopt'
+}
+
+Invoke-ImageTest -Name 'Firewallbeleid: een uitgaande verbinding is alleen uitgesloten als geen toestaanregel kan passen en alle profielen standaard blokkeren' -Action {
+    $block = { param($n) [pscustomobject]@{ Name = $n; Enabled = 'True'; DefaultOutboundAction = 'Block' } }
+    $profiles = @((& $block 'Domain'), (& $block 'Private'), (& $block 'Public'))
+    $rule = {
+        param($Name, $Address, $Port, $Program = 'Any', $Service = 'Any', $Protocol = 'TCP', $Action = 'Allow', $Direction = 'Outbound', $Enabled = 'True')
+        [pscustomobject]@{ Name = $Name; Direction = $Direction; Action = $Action; Enabled = $Enabled; Protocol = $Protocol; RemoteAddress = @($Address); RemotePort = @($Port); Program = $Program; Service = $Service }
+    }
+    $nslookup = 'C:\Windows\System32\nslookup.exe'
+    $verdict = { param($Rules, $Ps = $profiles, $Address = '1.1.1.1', $Port = 443) (Get-RiseFirewallVerdict -Profiles $Ps -Rules $Rules -Program $nslookup -Address $Address -Port $Port).Verdict }
+
+    Assert-Equal 'blocked' (& $verdict @()) 'geen regels: de standaardactie blokkeert'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'wireserver' '168.63.129.16' '80' 'Any'))) 'een regel voor een ander adres'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'ander-poort' '1.1.1.1' '80'))) 'een regel voor dezelfde host maar een andere poort'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'udp' '1.1.1.1' '443' 'Any' 'Any' 'UDP'))) 'een UDP-regel telt niet voor TCP'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'ander-programma' 'Any' 'Any' 'C:\Program Files\Test\app.exe'))) 'een regel voor een ander programma'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'service' 'Any' 'Any' 'Any' 'DPS'))) 'een regel voor een service: nslookup is er geen'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'uit' 'Any' 'Any' 'Any' 'Any' 'Any' 'Allow' 'Outbound' 'False'))) 'een regel die uit staat'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'inkomend' 'Any' 'Any' 'Any' 'Any' 'Any' 'Allow' 'Inbound'))) 'een inkomende regel'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'blok' 'Any' 'Any' 'Any' 'Any' 'Any' 'Block'))) 'een blokregel zegt niets over toestaan'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'subnet' '10.0.0.0/8' '443'))) 'een ander subnet'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'masker' '1.1.0.0/255.255.255.0' '443'))) 'een masker dat het adres niet bevat'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'bereik' '1.1.2.1-1.1.2.9' '443'))) 'een bereik zonder het adres'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'poortbereik' '1.1.1.1' '8000-9000'))) 'een poortbereik zonder de poort'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'eigen-programma' '1.1.1.1' '443' 'C:\Windows\SYSTEM32\NSLOOKUP.EXE')) -Address '198.51.100.9') 'een regel voor een ander adres dan dat van de poging'
+
+    foreach ($case in @(
+            @{ Name = 'elk adres en elke poort'; Rule = (& $rule 'open' 'Any' 'Any') },
+            @{ Name = 'precies dat adres en die poort'; Rule = (& $rule 'exact' '1.1.1.1' '443') },
+            @{ Name = 'een subnet met het adres'; Rule = (& $rule 'subnet' '1.1.1.0/24' '443') },
+            @{ Name = 'een masker met het adres'; Rule = (& $rule 'masker' '1.1.0.0/255.255.0.0' '443') },
+            @{ Name = 'een bereik met het adres'; Rule = (& $rule 'bereik' '1.1.1.0-1.1.1.9' '443') },
+            @{ Name = 'een poortbereik met de poort'; Rule = (& $rule 'poortbereik' '1.1.1.1' '400-500') },
+            @{ Name = 'hetzelfde programma (hoofdletters, ander pad)'; Rule = (& $rule 'eigen' 'Any' 'Any' 'C:\WINDOWS\system32\NSLOOKUP.exe') },
+            @{ Name = 'elk protocol'; Rule = (& $rule 'elk-protocol' '1.1.1.1' '443' 'Any' 'Any' 'Any') },
+            @{ Name = 'een trefwoord voor adressen (kan passen)'; Rule = (& $rule 'internet' 'Internet' '443') },
+            @{ Name = 'een trefwoord voor poorten (kan passen)'; Rule = (& $rule 'rpc' '1.1.1.1' 'RPC') },
+            @{ Name = 'een IPv6-adres (niet te beoordelen)'; Rule = (& $rule 'ipv6' 'fe80::/64' '443') }
+        )) {
+        $result = Get-RiseFirewallVerdict -Profiles $profiles -Rules @($case.Rule) -Program $nslookup -Address '1.1.1.1' -Port 443
+        Assert-Equal 'unknown' $result.Verdict ($case.Name + ': een regel kan passen')
+        Assert-True ($result.Reason -like 'rule:*') ($case.Name + ': de reden noemt de regel')
+    }
+
+    $open = @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'Allow' }, (& $block 'Private'), (& $block 'Public'))
+    Assert-Equal 'unknown' (& $verdict @() $open) 'een profiel dat uitgaand toestaat'
+    $off = @([pscustomobject]@{ Name = 'Domain'; Enabled = 'False'; DefaultOutboundAction = 'Block' }, (& $block 'Private'), (& $block 'Public'))
+    Assert-Equal 'unknown' (& $verdict @() $off) 'een profiel dat uit staat'
+    Assert-Equal 'unknown' (& $verdict @() @()) 'geen profielen'
+    Assert-Equal 'unknown' (& $verdict @() $null) 'profielen niet te lezen'
+    Assert-Equal 'unknown' ((Get-RiseFirewallVerdict -Profiles $profiles -Rules $null -Program $nslookup -Address '1.1.1.1' -Port 443).Verdict) 'regels niet te lezen'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'imds' '169.254.169.254' '80')) $profiles '1.1.1.1' 443) 'een regel voor de metadata-service laat 1.1.1.1 buiten'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'imds' '169.254.169.254' '80')) $profiles '169.254.169.254' 80) 'en voor de metadata-service zelf kan hij passen'
+}
+
+Invoke-ImageTest -Name 'Edge: een URL buiten de lijst is geblokkeerd volgens het beleid, zonder Edge te starten' -Action {
+    $url = 'https://rise-acc-abcdef01.invalid/'
+    $allow = @('https://.exam.example.nl', 'https://.docs.example.nl')
+    Assert-Equal 'blocked' (Get-RiseEdgeUrlVerdict -Blocklist @('*') -Allowlist $allow -Url $url) 'het beleid van RISE: alles blokkeren, alleen de lijst toestaan'
+    Assert-Equal 'blocked' (Get-RiseEdgeUrlVerdict -Blocklist @('*') -Allowlist @() -Url $url) 'zonder websites'
+    Assert-Equal 'blocked' (Get-RiseEdgeUrlVerdict -Blocklist '*' -Allowlist $null -Url $url) 'een enkele waarde'
+    Assert-Equal 'allowed' (Get-RiseEdgeUrlVerdict -Blocklist @('*') -Allowlist @('https://.rise-acc-abcdef01.invalid') -Url $url) 'de host staat in de toegestane lijst'
+    Assert-Equal 'allowed' (Get-RiseEdgeUrlVerdict -Blocklist @('*') -Allowlist @('rise-acc-abcdef01.invalid/pad') -Url $url) 'een patroon zonder schema en met een pad noemt dezelfde host'
+    Assert-Equal 'unknown' (Get-RiseEdgeUrlVerdict -Blocklist @('*') -Allowlist @('*') -Url $url) 'een toegestaan patroon dat alles treft'
+    Assert-Equal 'unknown' (Get-RiseEdgeUrlVerdict -Blocklist @('*') -Allowlist @('https://*.invalid') -Url $url) 'een patroon met een jokerteken'
+    Assert-Equal 'allowed' (Get-RiseEdgeUrlVerdict -Blocklist @() -Allowlist $allow -Url $url) 'geen blokkeerlijst: Edge opent de URL'
+    Assert-Equal 'allowed' (Get-RiseEdgeUrlVerdict -Blocklist @('example.org') -Allowlist @() -Url $url) 'een blokkeerlijst die deze host niet noemt'
+    Assert-Equal 'blocked' (Get-RiseEdgeUrlVerdict -Blocklist @('https://.rise-acc-abcdef01.invalid') -Allowlist @() -Url $url) 'een blokkeerlijst die precies deze host noemt'
+    Assert-Equal 'unknown' (Get-RiseEdgeUrlVerdict -Blocklist @('*.invalid') -Allowlist @() -Url $url) 'een blokpatroon met een jokerteken'
+    Assert-Equal 'unknown' (Get-RiseEdgeUrlVerdict -Blocklist @('*') -Allowlist @() -Url 'geen-url') 'een URL die niet te lezen is'
+    # De echte lezer van het beleid (alleen lezen): de vorm van het resultaat.
+    $real = Get-RiseEdgeUrlPolicy
+    Assert-Equal 'Blocklist,Allowlist' (@($real.PSObject.Properties | ForEach-Object { $_.Name }) -join ',') 'de eigenschappen van het beleid'
 }
 
 Write-TestSummary

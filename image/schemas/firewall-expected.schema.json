@@ -1,10 +1,10 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Verwachte firewallregels (C:\\RISE\\state\\firewall-expected.json)",
-  "description": "apply-profile.ps1 noteert hier de namen van de regels die na het toepassen actief horen te zijn. De probe vergelijkt de actieve regels met deze lijst.",
+  "description": "apply-profile.ps1 noteert hier de regels die na het toepassen actief horen te zijn: de namen (rules) en per regel wat het plan wilde (details). De probe vergelijkt de actieve regels uit de ActiveStore met beide: de namen en per regel richting, actie, protocol, poorten, adressen en de binding aan een service of programma.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "time", "rules"],
+  "required": ["schemaVersion", "time", "rules", "details"],
   "properties": {
     "schemaVersion": { "enum": [1] },
     "time": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
@@ -14,6 +14,27 @@
       "maxItems": 500,
       "uniqueItems": true,
       "items": { "type": "string", "pattern": "^rise-[a-z0-9-]{1,100}$" }
+    },
+    "details": {
+      "description": "Per regel in rules een object met dezelfde naam. Een lege lijst met adressen of poorten betekent elk adres of elke poort. program en service zijn null als de regel niet aan een programma of service gebonden is.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "direction", "action", "protocol", "remoteAddress", "remotePort", "program", "service"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^rise-[a-z0-9-]{1,100}$" },
+          "direction": { "enum": ["Outbound", "Inbound"] },
+          "action": { "enum": ["Allow", "Block"] },
+          "protocol": { "enum": ["TCP", "UDP", "Any"] },
+          "remoteAddress": { "type": "array", "maxItems": 500, "items": { "type": "string", "maxLength": 64 } },
+          "remotePort": { "type": "array", "maxItems": 20, "items": { "type": "string", "pattern": "^[0-9]{1,5}$" } },
+          "program": { "type": ["string", "null"], "maxLength": 260 },
+          "service": { "type": ["string", "null"], "maxLength": 100 }
+        }
+      }
     }
   }
 }
