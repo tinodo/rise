@@ -159,7 +159,7 @@ try {
 
         $manifest = '{"schemaVersion":1,"commit":"' + $sha + '","generatedUtc":"2026-12-21T20:00:00Z","files":[]}'
         $config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
-        foreach ($reserved in 'install-packs', 'install-payload', 'windows-update', 'verify-windows-build', 'install-payload-final', 'prepare-capture', 'file-prepare-capture') {
+        foreach ($reserved in 'install-packs', 'install-payload', 'windows-update', 'verify-windows-build', 'install-payload-final', 'remove-build-account', 'prepare-capture', 'file-prepare-capture') {
             $step = [pscustomobject]@{ name = $reserved; scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/a.ps1"; sha256Checksum = ('c' * 64); arguments = @() }
             Assert-Throws {
                 New-ImageBuildParameters -Config $config -RunId '1234567890' -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest `
@@ -230,7 +230,7 @@ try {
             Assert-True ($script:ReservedCustomizerNames -contains $name) "de naam $name staat op de lijst met gereserveerde namen"
         }
         foreach ($reserved in $script:ReservedCustomizerNames) {
-            Assert-True (($names -contains $reserved) -or $reserved -eq 'verify-windows-build' -or $reserved -in 'prepare-capture', 'file-prepare-capture') "de gereserveerde naam $reserved komt in het sjabloon voor (prepare-capture hoort alleen bij de bouwmethode vm)"
+            Assert-True (($names -contains $reserved) -or $reserved -eq 'verify-windows-build' -or $reserved -in 'remove-build-account', 'prepare-capture', 'file-prepare-capture') "de gereserveerde naam $reserved komt in het sjabloon voor (remove-build-account en prepare-capture horen alleen bij de bouwmethode vm)"
         }
         $final = [regex]::Match($text, "name: 'install-payload-final'[\s\S]*?\n  \}\n\]").Value
         Assert-True ($final -ne '') 'de laatste payload-stap is te vinden'
