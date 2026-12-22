@@ -63,7 +63,9 @@ function Invoke-RiseDownload {
 }
 
 function Invoke-RisePackInstall {
-    param([string] $PackDirectory, [int] $TimeoutMinutes)
+    # Geeft alleen de afsluitcode van install.ps1 terug (een getal) en schrijft niets naar de uitvoer: alles wat een functie naar
+    # de uitvoer schrijft, wordt onderdeel van wat ze teruggeeft. De regels van install.ps1 komen in $Lines; de aanroeper schrijft ze.
+    param([string] $PackDirectory, [int] $TimeoutMinutes, [System.Collections.Generic.List[string]] $Lines)
 
     $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $script = Join-Path $PackDirectory 'install.ps1'
@@ -73,17 +75,29 @@ function Invoke-RisePackInstall {
         $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $script + '"'))
         $process = Start-Process -FilePath $powershell -ArgumentList $arguments -WorkingDirectory $PackDirectory `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -WindowStyle Hidden
+        # Windows PowerShell 5.1 geeft bij omleiding naar een bestand een $null als ExitCode, tenzij de handle van het proces meteen
+        # is vastgelegd. Zonder die regel leest de aanroeper een mislukte installatie als een geslaagde.
+        $null = $process.Handle
         $finished = $process.WaitForExit($TimeoutMinutes * 60 * 1000)
         if (-not $finished) {
             & taskkill.exe /PID $process.Id /T /F | Out-Null
-            throw "install.ps1 duurde langer dan $TimeoutMinutes minuten en is gestopt."
+            $process.WaitForExit(30000) | Out-Null
         }
         foreach ($file in $stdout, $stderr) {
             if (Test-Path -LiteralPath $file) {
-                Get-Content -LiteralPath $file | ForEach-Object { Write-RiseLine "  | $_" }
+                foreach ($line in @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue)) {
+                    if ($null -ne $Lines) { $Lines.Add("  | $line") }
+                }
             }
         }
-        return $process.ExitCode
+        if (-not $finished) {
+            throw "install.ps1 duurde langer dan $TimeoutMinutes minuten en is gestopt."
+        }
+        $code = $process.ExitCode
+        if ($null -eq $code) {
+            throw 'install.ps1 is klaar, maar het proces gaf geen afsluitcode.'
+        }
+        return [int] $code
     }
     finally {
         foreach ($file in $stdout, $stderr) {
@@ -95,9 +109,33 @@ function Invoke-RisePackInstall {
 }
 
 function Invoke-RiseSfcVerify {
+    # Net als Invoke-RisePackInstall: alleen de afsluitcode, een getal, en niets naar de uitvoer.
     $sfc = Join-Path $env:WINDIR 'System32\sfc.exe'
     $process = Start-Process -FilePath $sfc -ArgumentList '/verifyonly' -Wait -PassThru -WindowStyle Hidden
-    return $process.ExitCode
+    $code = $process.ExitCode
+    if ($null -eq $code) {
+        throw 'sfc.exe is klaar, maar het proces gaf geen afsluitcode.'
+    }
+    return [int] $code
+}
+
+# Het contract van een uitvoerder (de haken PackRunner en SfcRunner en hun standaardwaarden): ze geven precies een afsluitcode terug,
+# een getal, en niets anders. Het script pakt niet het laatste element van wat er terugkomt en zet geen tekst om in een getal: een
+# uitvoerder die ook tekst teruggeeft, of niets, of geen getal, is een fout en laat de build stoppen, in plaats van dat een fout in de
+# uitvoerder als een afsluitcode 0 doorgaat.
+function Get-RiseExitCode {
+    param([object[]] $Result, [string] $What)
+
+    $values = @($Result)
+    if ($values.Count -ne 1) {
+        throw "$What gaf $($values.Count) waarden terug in plaats van precies een afsluitcode (een getal). Een uitvoerder schrijft niets naar de uitvoer."
+    }
+    $value = $values[0]
+    if ($value -isnot [int]) {
+        $kind = if ($null -eq $value) { 'niets' } else { $value.GetType().Name }
+        throw "$What gaf $kind terug in plaats van een afsluitcode (een getal)."
+    }
+    return [int] $value
 }
 
 function Test-RisePackFileName {
@@ -173,7 +211,11 @@ if ($null -eq $download) {
 }
 $runner = $PackRunner
 if ($null -eq $runner) {
-    $runner = { param($PackDirectory, $TimeoutMinutes) Invoke-RisePackInstall -PackDirectory $PackDirectory -TimeoutMinutes $TimeoutMinutes }
+    # De standaarduitvoerder geeft alleen de afsluitcode terug; de regels van install.ps1 gaan via $script:RunnerLines naar de uitvoer.
+    $runner = {
+        param($PackDirectory, $TimeoutMinutes)
+        return (Invoke-RisePackInstall -PackDirectory $PackDirectory -TimeoutMinutes $TimeoutMinutes -Lines $script:RunnerLines)
+    }
 }
 $sfcRunner = $SfcRunner
 if ($null -eq $sfcRunner) {
@@ -215,7 +257,15 @@ foreach ($name in $Packs) {
 
     $before = Get-RiseInventory -Provider $Provider
     Write-RiseLine 'Inventaris vooraf vastgelegd.'
-    $exitCode = [int] (& $runner $packDirectory $PackTimeoutMinutes)
+    $script:RunnerLines = New-Object System.Collections.Generic.List[string]
+    try {
+        $runnerResult = @(& $runner $packDirectory $PackTimeoutMinutes)
+    }
+    finally {
+        # De uitvoer van install.ps1 blijft zichtbaar in de uitvoer van de stap, ook als de uitvoerder een fout geeft.
+        foreach ($line in $script:RunnerLines) { Write-RiseLine $line }
+    }
+    $exitCode = Get-RiseExitCode -Result $runnerResult -What "De uitvoerder van install.ps1 van $name"
     if ($exitCode -ne 0) {
         throw "install.ps1 van $name eindigde met exitcode $exitCode."
     }
@@ -241,7 +291,7 @@ if (-not $Apply) {
     return
 }
 
-$sfcExit = [int] (& $sfcRunner)
+$sfcExit = Get-RiseExitCode -Result @(& $sfcRunner) -What 'De uitvoerder van sfc /verifyonly'
 if ($sfcExit -ne 0) {
     throw "sfc /verifyonly meldt schendingen (exitcode $sfcExit). Dat kan door een pakket komen of door de basisimage zelf. Zie CBS.log in Windows\Logs\CBS."
 }

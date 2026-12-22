@@ -356,7 +356,8 @@ try {
         param(
             [string] $Name,
             [hashtable] $Pack = @{},
-            [hashtable] $LocalFiles = @{}
+            [hashtable] $LocalFiles = @{},
+            [string] $InstallScript = "# installatie`n"
         )
 
         $case = New-Case $Name
@@ -369,7 +370,7 @@ try {
         }
         foreach ($key in $Pack.Keys) { $definition[$key] = $Pack[$key] }
         [System.IO.File]::WriteAllText((Join-Path $packDirectory 'pack.json'), ($definition | ConvertTo-Json -Depth 8))
-        [System.IO.File]::WriteAllText((Join-Path $packDirectory 'install.ps1'), "# installatie`n")
+        [System.IO.File]::WriteAllText((Join-Path $packDirectory 'install.ps1'), $InstallScript)
         foreach ($name in $LocalFiles.Keys) {
             [System.IO.File]::WriteAllBytes((Join-Path (Join-Path $packDirectory 'files') $name), (ConvertTo-AsciiBytes $LocalFiles[$name]))
         }
@@ -396,11 +397,13 @@ try {
     $runner = { param($PackDirectory, $TimeoutMinutes) $global:TestRunnerCalls++; & $global:TestInstallEffect; return $global:TestRunnerExit }
     $sfc = { $global:TestSfcCalls++; return $global:TestSfcExit }
     function Get-PackParameters {
-        param([object] $Case, [hashtable] $Extra = @{})
+        param([object] $Case, [hashtable] $Extra = @{}, [switch] $RealRunner)
         $parameters = @{
             Packs = @('demo'); Root = $Case.Root; StagingRoot = $Case.Staging; Provider = (Get-FakeProvider)
             PackRunner = $runner; SfcRunner = $sfc; Downloader = $script:Downloader
         }
+        # Zonder PackRunner draait het script zijn echte uitvoerder: install.ps1 in een eigen Windows PowerShell-proces.
+        if ($RealRunner) { $parameters.Remove('PackRunner') }
         foreach ($key in $Extra.Keys) { $parameters[$key] = $Extra[$key] }
         return $parameters
     }
@@ -483,6 +486,60 @@ try {
         $case = New-PackCase 'pdir' -Pack @{ installDir = 'C:\Tools\Demo' }
         Assert-True ((Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true })).Error -match 'buiten Program Files') 'installatie buiten Program Files'
         Assert-True ((Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true; Packs = @('Demo App') })).Error -match 'Ongeldige pakketnaam') 'een ongeldige pakketnaam'
+    }
+
+    Invoke-ImageTest -Name 'Pakketten: zonder PackRunner draait de echte uitvoerder install.ps1 in een eigen proces; de regels komen in de uitvoer, de afsluitcode is een getal en een andere code dan 0 laat de build mislukken' -Action {
+        # Het echte standaardpad van Invoke-RisePackInstall (Start-Process met Windows PowerShell). Alleen de inventaris en sfc zijn nep.
+        Reset-FakeMachine
+        $good = "Write-Output 'regel van stdout'`nWrite-Host 'regel van host'`n[Console]::Error.WriteLine('regel van stderr')`nexit 0`n"
+        $case = New-PackCase 'preal' -InstallScript $good
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case -RealRunner @{ Apply = $true })
+        Assert-Equal '' $result.Error "de echte uitvoerder slaagt met afsluitcode 0 ($($result.Output))"
+        foreach ($line in 'regel van stdout', 'regel van host', 'regel van stderr') {
+            Assert-True ($result.Output -match "(?m)^  \| $line`$") "de regel '$line' van install.ps1 staat in de uitvoer van de stap"
+        }
+        Assert-True ($result.Output -match 'alleen genoemde wijzigingen') 'daarna volgt de vergelijking van de inventaris'
+        Assert-Equal 0 $global:TestRunnerCalls 'de nep-uitvoerder is niet gebruikt'
+        Assert-Equal 1 $global:TestSfcCalls 'sfc draait na het pakket'
+        Assert-True ($result.Output -match 'RISE pakketten klaar') 'het script komt aan het einde'
+
+        Reset-FakeMachine
+        $case = New-PackCase 'preal3' -InstallScript "Write-Output 'iets ging mis'`nexit 3`n"
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case -RealRunner @{ Apply = $true })
+        Assert-True ($result.Error -match 'install\.ps1 van demo eindigde met exitcode 3') "de afsluitcode staat in de melding (fout: '$($result.Error)')"
+        Assert-True ($result.Output -match '(?m)^  \| iets ging mis$') 'de uitvoer van install.ps1 is ook bij een fout zichtbaar'
+        Assert-Equal 0 $global:TestSfcCalls 'sfc draait niet na een fout'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Staging 'packs')) 'de pakketbestanden blijven staan voor onderzoek'
+
+        Reset-FakeMachine
+        $case = New-PackCase 'preal1' -InstallScript "throw 'installatie kapot'`n"
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case -RealRunner @{ Apply = $true })
+        Assert-True ($result.Error -match 'exitcode 1') "een fout in install.ps1 geeft afsluitcode 1 (fout: '$($result.Error)')"
+        Assert-True ($result.Output -match 'installatie kapot') 'met de melding van install.ps1 in de uitvoer'
+    }
+
+    Invoke-ImageTest -Name 'Pakketten: een uitvoerder geeft precies een afsluitcode terug; tekst erbij, niets, een tekst of een array laat de build stoppen, ook voor sfc' -Action {
+        $bad = @(
+            @{ Name = 'pc1'; Runner = { param($PackDirectory, $TimeoutMinutes) 'een regel'; 0 }; Pattern = 'install\.ps1 van demo gaf 2 waarden terug' },
+            @{ Name = 'pc2'; Runner = { param($PackDirectory, $TimeoutMinutes) }; Pattern = 'install\.ps1 van demo gaf 0 waarden terug' },
+            @{ Name = 'pc3'; Runner = { param($PackDirectory, $TimeoutMinutes) '0' }; Pattern = 'gaf String terug' },
+            @{ Name = 'pc4'; Runner = { param($PackDirectory, $TimeoutMinutes) $null }; Pattern = 'gaf niets terug' },
+            @{ Name = 'pc5'; Runner = { param($PackDirectory, $TimeoutMinutes) 0; 0 }; Pattern = 'gaf 2 waarden terug' })
+        foreach ($case in $bad) {
+            Reset-FakeMachine
+            $pack = New-PackCase $case.Name
+            $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $pack @{ Apply = $true; PackRunner = $case.Runner })
+            Assert-True ($result.Error -match $case.Pattern) "$($case.Name): de uitvoerder is een fout (fout: '$($result.Error)')"
+            Assert-Equal 0 $global:TestSfcCalls "$($case.Name): sfc draait niet"
+        }
+        Reset-FakeMachine
+        $pack = New-PackCase 'pcsfc'
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $pack @{ Apply = $true; SfcRunner = { 'tekst'; 0 } })
+        Assert-True ($result.Error -match 'sfc /verifyonly gaf 2 waarden terug') "ook de uitvoerder van sfc (fout: '$($result.Error)')"
+        Reset-FakeMachine
+        $pack = New-PackCase 'pcsfc2'
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $pack @{ Apply = $true; SfcRunner = { $null } })
+        Assert-True ($result.Error -match 'sfc /verifyonly gaf niets terug') 'een lege afsluitcode van sfc is geen slagen'
     }
 
     Invoke-ImageTest -Name 'Pakketten: installatiebestanden en downloads hebben een SHA-256 die klopt, en een download gaat alleen over https' -Action {
