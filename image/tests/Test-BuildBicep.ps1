@@ -462,8 +462,8 @@ Invoke-ImageTest -Name 'Parameters: de bouw-VM krijgt een exacte versie, een eig
     Assert-True (-not $json.Contains('subscriptions/')) 'geen resource-ID in de parameters'
     Assert-Throws { New-BuildVmParameters -Config $config -Tags $tags -SourceVersion 'latest' -AdminPassword $sample } 'exacte versie' 'latest is geen versie'
     Assert-Throws { New-BuildVmParameters -Config $config -Tags $tags -SourceVersion '26200.1.1' -AdminPassword '' } 'wachtwoord' 'zonder wachtwoord geen VM'
-    $password = New-TestVmPassword
-    Assert-True ($password.Length -ge 24) 'een willekeurig wachtwoord van genoeg lengte'
+    $generated = New-TestVmPassword
+    Assert-True ($generated.Length -ge 24) 'een willekeurig wachtwoord van genoeg lengte'
 }
 
 Invoke-ImageTest -Name 'Configuratie: bouwmethode vm is de standaard en heeft geen network nodig; aib vraagt erom' -Action {

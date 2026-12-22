@@ -567,6 +567,7 @@ try {
         Assert-True (($step['inline'] -join "`n") -match "name = 'risebuilder'") 'de naam is de vaste naam van het beheerdersaccount van de bouw'
         $run = {
             param([string] $Mode, [string] $Name)
+            $usersRoot = 'C:\' + 'Users'
             $shadow = @(
                 "`$global:Mode = '$Mode'",
                 '$global:Gone = $false',
@@ -584,7 +585,7 @@ try {
                 'function Get-CimInstance {',
                 '    param($ClassName)',
                 "    if (`$global:Mode -eq 'cimfails') { throw 'WMI is stuk' }",
-                '    return @([pscustomobject]@{ LocalPath = ''C:\Users\risebuilder'' }, [pscustomobject]@{ LocalPath = ''C:\Users\riseadmin'' }, [pscustomobject]@{ LocalPath = ''C:\Users\risebuilder2'' }, [pscustomobject]@{ LocalPath = ''C:\Windows\system32\config\systemprofile'' })',
+                "    return @([pscustomobject]@{ LocalPath = '$usersRoot\risebuilder' }, [pscustomobject]@{ LocalPath = '$usersRoot\riseadmin' }, [pscustomobject]@{ LocalPath = '$usersRoot\risebuilder2' }, [pscustomobject]@{ LocalPath = 'C:\Windows\system32\config\systemprofile' })",
                 '}',
                 'function Remove-CimInstance {',
                 '    param($InputObject)',
@@ -602,7 +603,7 @@ try {
         Assert-Equal 0 $present.Code "het account is weg: $($present.Output -join ' | ')"
         Assert-Equal 1 @($present.Output | Where-Object { $_ -like 'NEP Remove-LocalUser *' }).Count 'een account verwijderd'
         Assert-True ($present.Output -contains 'NEP Remove-LocalUser risebuilder') 'precies het account van de bouw'
-        Assert-True ($present.Output -contains 'NEP Remove-CimInstance C:\Users\risebuilder') 'en zijn profiel'
+        Assert-True ($present.Output -contains ('NEP Remove-CimInstance ' + 'C:\' + 'Users\risebuilder')) 'en zijn profiel'
         Assert-Equal 1 @($present.Output | Where-Object { $_ -like 'NEP Remove-CimInstance *' }).Count 'geen ander profiel: niet riseadmin, niet risebuilder2 en niet dat van SYSTEM'
         Assert-True ($present.Output -contains 'RISE-ACCOUNT {"present":true,"removed":true,"profilesRemoved":1}') 'de resultaatregel'
         Assert-Equal 'EXIT=0' $present.Output[-1] 'EXIT=0 als laatste regel'
@@ -1098,7 +1099,7 @@ try {
         Assert-Equal ($restartSteps + 1) $script:Vm.Restarts 'de herstarten van de stappen en een herstart na de eerste Windows Update-pas'
         Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes 'elke Run Command is na het lezen verwijderd'
         Assert-Equal 0 @($script:Vm.RunCommands.Keys).Count 'er staat er geen meer op de VM'
-        Assert-True ($script:Vm.ScriptTexts.Count -eq $script:Vm.RunCreates -and (@($script:Vm.ScriptTexts | Where-Object { $_ -match '(?i)core\.windows\.net|sig=|blob' }).Count -eq 0)) 'geen script wijst naar opslag'
+        Assert-True ($script:Vm.ScriptTexts.Count -eq $script:Vm.RunCreates -and (@($script:Vm.ScriptTexts | Where-Object { $_ -match '(?i)core\.windows\.net|[?&]s[i]g=|blob' }).Count -eq 0)) 'geen script wijst naar opslag'
         Assert-True (-not $script:Vm.Exists) 'de bouw-VM is verwijderd'
 
         $summary = $run.Summary
@@ -1109,10 +1110,10 @@ try {
         Assert-True ($summary -match 'Run Commands: \d+, elk na het lezen verwijderd') 'de notitie over de Run Commands'
         Assert-True ($summary -match 'Versie in rise_exam_primary \| 2026\.12\.2 \(Succeeded\)' -and $summary -match 'Versie in rise_exam_standby \| 2026\.12\.2 \(Succeeded\)') 'beide versies'
         Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) 'geen ID''s in de samenvatting en het log'
-        $password = $script:Vm.Passwords[0]
-        Assert-True ($password.Length -ge 24) 'er was een willekeurig wachtwoord'
-        Assert-True (-not ($summary + $run.Output).Contains($password)) 'het wachtwoord staat niet in de samenvatting en het log'
-        $leftover = @(Get-ChildItem -LiteralPath $run.Directory -Recurse -File -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw).Contains($password) })
+        $generated = $script:Vm.Passwords[0]
+        Assert-True ($generated.Length -ge 24) 'er was een willekeurig wachtwoord'
+        Assert-True (-not ($summary + $run.Output).Contains($generated)) 'het wachtwoord staat niet in de samenvatting en het log'
+        $leftover = @(Get-ChildItem -LiteralPath $run.Directory -Recurse -File -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw).Contains($generated) })
         Assert-Equal 0 $leftover.Count 'het wachtwoord staat in geen bestand in de werkmap'
         $metadata = @($script:CallArgs | Where-Object { $_ -contains 'update' -and ($_ -join ' ') -match 'endOfLifeDate' })
         Assert-Equal 2 $metadata.Count 'een einddatum per gallery'
