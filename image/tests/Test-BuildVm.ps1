@@ -118,6 +118,7 @@ function New-VmFake {
         DeallocatePolls = 1
         PowerStateAfterCapture = 'PowerState/running'
         DeleteVmFails = $false
+        ValidateFails = ''
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     $script:Vm = [pscustomobject]@{
@@ -206,7 +207,12 @@ function Invoke-FakeCommand {
             else { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-purpose' = 'gallery' } }
             return New-Answer -Json (([ordered]@{ name = $name; managedBy = $null; tags = $tags }) | ConvertTo-Json -Depth 5 -Compress)
         }
-        'deployment group validate' { return $null }
+        'deployment group validate' {
+            if ($o.ValidateFails -and (Get-OptionValue -Arguments $Arguments -Name '--name') -eq $o.ValidateFails) {
+                return New-Answer -ExitCode 1 -Error 'ERROR: {"code": "InvalidTemplateDeployment", "details": [{"code": "InvalidTemplate", "message": "Deployment template validation failed: Could not find member osDiskSizeGb."}]}'
+            }
+            return $null
+        }
         'deployment group create' {
             $file = ([string] (Get-OptionValue -Arguments $Arguments -Name '--parameters')).TrimStart('@')
             $parameters = (Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).parameters
@@ -1036,6 +1042,64 @@ try {
         Assert-Equal 0 $leftover.Count 'het wachtwoord staat in geen bestand in de werkmap'
         $metadata = @($script:CallArgs | Where-Object { $_ -contains 'update' -and ($_ -join ' ') -match 'endOfLifeDate' })
         Assert-Equal 2 $metadata.Count 'een einddatum per gallery'
+    }
+
+    Invoke-ImageTest -Name 'Run (vm): bij elke fout gaat de bouw-VM weg, wordt er niets onbedoeld vastgelegd, en staat de fout zonder ID''s of wachtwoord in de samenvatting' -Action {
+        $cases = @(
+            @{ Name = 'f1'; Why = 'een stap faalt'; Option = @{ FailLabel = 'install-packs' }; Pattern = 'install-packs'; VmMade = $true; Deallocate = 0; Creates = 0 },
+            @{ Name = 'f2'; Why = 'een stap hangt'; Option = @{ NeverTerminal = 'install-packs' }; Pattern = 'install-packs'; VmMade = $true; Deallocate = 0; Creates = 0 },
+            @{ Name = 'f3'; Why = 'een beleid zet extensies steeds terug'; Option = @{ Reappear = 99 }; Pattern = 'steeds terug'; VmMade = $true; Deallocate = 0; Creates = 0 },
+            @{ Name = 'f4'; Why = 'sysprep meldt niet ok'; Option = @{ Capture = 'notok' }; Pattern = 'RISE-CAPTURE'; VmMade = $true; Deallocate = 0; Creates = 0 },
+            @{ Name = 'f5'; Why = 'de eerste versie wordt Failed'; Option = @{ VersionFails = 'rise_exam_primary' }; Pattern = 'niet gelukt'; VmMade = $true; Deallocate = 1; Creates = 1 },
+            @{ Name = 'f6'; Why = 'de tweede gallery kan niet worden gemaakt'; Option = @{ VersionCreateFails = 'rise_exam_standby' }; Pattern = 'kon niet worden gemaakt'; VmMade = $true; Deallocate = 1; Creates = 2 },
+            @{ Name = 'f7'; Why = 'de bouw-VM heeft Trusted Launch gekregen'; Option = @{ SecurityType = 'TrustedLaunch' }; Pattern = 'beveiligingstype TrustedLaunch'; VmMade = $true; Deallocate = 0; Creates = 0 },
+            @{ Name = 'f8'; Why = 'de Marketplace-image is Gen1'; Option = @{ Generation = 'V1' }; Pattern = 'geen Gen2'; VmMade = $false; Deallocate = 0; Creates = 0 },
+            @{ Name = 'f9'; Why = 'de validatie van de bouw-VM faalt'; Option = @{ ValidateFails = 'rise-buildvm-1234567890' }; Pattern = 'rise-buildvm-1234567890|InvalidTemplate'; VmMade = $false; Deallocate = 0; Creates = 0 }
+        )
+        foreach ($case in $cases) {
+            $run = Invoke-VmRun -Name $case.Name -Option $case.Option
+            $text = $run.Summary + $run.Output
+            Assert-True ($run.Error -match $case.Pattern) "$($case.Why): de run faalt met de reden (fout: '$($run.Error)')"
+            Assert-True (-not $script:Vm.Exists) "$($case.Why): de bouw-VM is weg"
+            Assert-Equal $(if ($case.VmMade) { 1 } else { 0 }) @($script:Vm.Passwords).Count "$($case.Why): de bouw-VM is wel of niet gemaakt"
+            Assert-Equal $case.Deallocate $script:Vm.DeallocateCalls "$($case.Why): aantal keer deallocate"
+            Assert-Equal $case.Creates @($script:Calls | Where-Object { $_ -eq 'sig image-version create' }).Count "$($case.Why): aantal versies dat is aangemaakt of geprobeerd"
+            Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'sig image-version update' }).Count "$($case.Why): geen metadata op versies van een mislukte run"
+            Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes "$($case.Why): elke Run Command is verwijderd, ook de hangende"
+            Assert-True ($run.Summary -match '\| Resultaat \| mislukt \|') "$($case.Why): de samenvatting zegt mislukt"
+            Assert-True ($run.Summary -match "RISE-BUDGET vms=$(if ($case.VmMade) { 1 } else { 0 }) ") "$($case.Why): de VM telt mee voor het budget als hij is gemaakt"
+            Assert-True (-not (Test-TextContainsGuid -Text $text)) "$($case.Why): geen ID's"
+            if ($case.VmMade) { Assert-True (-not $text.Contains($script:Vm.Passwords[0])) "$($case.Why): geen wachtwoord" }
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $run.Directory -Filter 'rise-buildvm-*.parameters.json' -ErrorAction SilentlyContinue).Count "$($case.Why): het parameterbestand met het wachtwoord is verwijderd"
+        }
+        $run = Invoke-VmRun -Name 'f6b' -Option @{ VersionCreateFails = 'rise_exam_standby' }
+        Assert-True ($run.Summary -match 'Versie in rise_exam_primary \| 2026\.12\.2 \(Succeeded\)') 'de eerste versie staat in de samenvatting, ook als de tweede mislukt'
+        Assert-True ($run.Summary -match 'Versie in rise_exam_standby \| 2026\.12\.2 \(niet gestart\)') 'de tweede staat als niet gestart'
+    }
+
+    Invoke-ImageTest -Name 'Run (vm): de preflight weigert een build zonder de VM-scripts van het contract, en Update-Windows.ps1 is alleen nodig als Windows Update aan staat' -Action {
+        $update = Join-Path $script:Repo 'image\build\vm\Update-Windows.ps1'
+        $capture = Join-Path $script:Repo 'image\build\vm\Prepare-Capture.ps1'
+        $updateText = Get-Content -LiteralPath $update -Raw
+        $captureText = Get-Content -LiteralPath $capture -Raw
+        try {
+            Remove-Item -LiteralPath $capture
+            $run = Invoke-VmRun -Name 'p1' -Mode build
+            Assert-True ($run.Error -match 'Prepare-Capture\.ps1') "zonder Prepare-Capture.ps1 stopt de preflight (fout: '$($run.Error)')"
+            Assert-Equal 0 @($script:Calls).Count 'en er is niets naar Azure gegaan'
+            [IO.File]::WriteAllText($capture, $captureText)
+            Remove-Item -LiteralPath $update
+            $run = Invoke-VmRun -Name 'p2'
+            Assert-True ($run.Error -match 'Update-Windows\.ps1') 'zonder Update-Windows.ps1 stopt de preflight als Windows Update aan staat'
+            Assert-Equal 0 @($script:Calls).Count 'en er is niets naar Azure gegaan'
+            $smokePreflight = Invoke-Capture -Action { Invoke-ImageBuildPreflight -Context (New-VmContext -Config 'image/config/rise-smoke.json' -Directory 'p3') }
+            Assert-Equal '' $smokePreflight.Error "een rooktest zonder Windows Update heeft Update-Windows.ps1 niet nodig (fout: '$($smokePreflight.Error)')"
+            Assert-True ($smokePreflight.Output -match 'Windows Update staat uit') 'en de preflight zegt dat Windows Update uit staat'
+        }
+        finally {
+            [IO.File]::WriteAllText($update, $updateText)
+            [IO.File]::WriteAllText($capture, $captureText)
+        }
     }
 }
 finally {

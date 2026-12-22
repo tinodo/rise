@@ -1166,7 +1166,7 @@ function New-VmImageVersion {
             '--target-regions') + $regions + @(
             '--exclude-from-latest', $(if ($ExcludeFromLatest) { 'true' } else { 'false' })) + (ConvertTo-AzTagArgument -Tags $Parameters.ArtifactTags) + @(
             '--no-wait', '--output', 'none')
-        $entry = [ordered]@{ Gallery = [string] $gallery.name; ResourceGroup = [string] $gallery.resourceGroup; Version = ''; State = 'niet gemaakt'; Ok = $false }
+        $entry = [ordered]@{ Gallery = [string] $gallery.name; ResourceGroup = [string] $gallery.resourceGroup; Version = $version; State = 'niet gemaakt'; Ok = $false }
         $create = Invoke-TimedStep -Steps $Session.Timings -Name "versie-$($gallery.name)" -Clock $Session.Clock -Action {
             $started = Invoke-AzSafe -Arguments $arguments -AllowFailure -Quiet -Description "versie $version maken in gallery $($gallery.name)"
             if (-not $started.Success) {
