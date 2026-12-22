@@ -116,32 +116,79 @@ function Save-Text([string]$Path, [string]$Text) {
 }
 
 function Invoke-AzGet([string]$Url, [string]$Subscription, [string]$What) {
-    $file = [System.IO.Path]::GetTempFileName()
-    try {
-        # The URL is quoted on purpose: az is a .cmd file, and cmd.exe splits an
-        # unquoted URL at every '&' (which would drop the $filter and return
-        # the data of every region).
-        & az rest --method get --subscription $Subscription --url ('"' + $Url + '"') --output-file $file --only-show-errors | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "az rest failed for the $What request (exit code $LASTEXITCODE)."
+    # A transient failure of Azure Resource Manager must not end a long
+    # collection; a permanent one only costs two short waits.
+    $attempts = 3
+    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+        $file = [System.IO.Path]::GetTempFileName()
+        try {
+            # The URL is quoted on purpose: az is a .cmd file, and cmd.exe splits an
+            # unquoted URL at every '&' (which would drop the $filter and return
+            # the data of every region).
+            & az rest --method get --subscription $Subscription --url ('"' + $Url + '"') --output-file $file --only-show-errors | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                return ([System.IO.File]::ReadAllText($file, $utf8) | ConvertFrom-Json -Depth 100)
+            }
+        }
+        finally {
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
         }
 
-        return ([System.IO.File]::ReadAllText($file, $utf8) | ConvertFrom-Json -Depth 100)
+        if ($attempt -lt $attempts) {
+            Write-Host "az rest failed for the $What request (exit code $LASTEXITCODE); trying again in $(10 * $attempt) s."
+            Start-Sleep -Seconds (10 * $attempt)
+        }
     }
-    finally {
-        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-    }
+
+    throw "az rest failed for the $What request after $attempts attempts (exit code $LASTEXITCODE)."
 }
 
 function Invoke-PriceGet([string]$Url) {
-    for ($attempt = 1; $attempt -le 4; $attempt++) {
+    # The public Retail Prices API answers 429 now and then, certainly to the
+    # shared addresses of a hosted runner. Wait and try again, longer each time
+    # and at least as long as Retry-After says. Status 0 is a failed connection.
+    # Any other client error is final.
+    $delays = 5, 10, 20, 40, 60, 90, 120
+    for ($attempt = 0; $attempt -le $delays.Count; $attempt++) {
+        $status = 0
+        $headers = $null
+        $body = $null
         try {
-            return Invoke-RestMethod -Method Get -Uri $Url -TimeoutSec 90
+            $body = Invoke-RestMethod -Method Get -Uri $Url -TimeoutSec 90 -SkipHttpErrorCheck `
+                -StatusCodeVariable 'status' -ResponseHeadersVariable 'headers'
         }
         catch {
-            if ($attempt -eq 4) { throw }
-            Start-Sleep -Seconds (2 * $attempt)
+            $status = 0
         }
+
+        if ($status -ge 200 -and $status -lt 300) {
+            return $body
+        }
+
+        if (-not ($status -in 0, 408, 429 -or $status -ge 500)) {
+            throw "The Retail Prices API answered with status $status."
+        }
+
+        if ($attempt -eq $delays.Count) {
+            throw "The Retail Prices API still answered with status $status after $($delays.Count + 1) attempts."
+        }
+
+        $wait = $delays[$attempt]
+        $retryAfter = 0
+        $headerName = $null
+        if ($null -ne $headers) {
+            $headerName = $headers.Keys | Where-Object { $_ -ieq 'Retry-After' } | Select-Object -First 1
+        }
+
+        if ($headerName) {
+            $headerValue = @($headers[$headerName]) | Select-Object -First 1
+            if ([int]::TryParse([string]$headerValue, [ref]$retryAfter)) {
+                $wait = [Math]::Min([Math]::Max($wait, $retryAfter), 300)
+            }
+        }
+
+        Write-Host "The Retail Prices API answered with status $status; trying again in $wait s (attempt $($attempt + 2) of $($delays.Count + 1))."
+        Start-Sleep -Seconds $wait
     }
 }
 

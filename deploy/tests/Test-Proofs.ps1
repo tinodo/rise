@@ -745,6 +745,83 @@ Invoke-RiseTest -Name 'Proof: een mislukte netwerkstap noemt de stap en de klass
     }
 }
 
+Invoke-RiseTest -Name 'Collector: de prijs-API wordt na een 429 opnieuw geprobeerd, en een andere clientfout is definitief' -Action {
+    $collector = Join-Path $script:Repository 'tools\Collect-AzureCatalog.ps1'
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($collector, [ref] $tokens, [ref] $parseErrors)
+    $definition = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Invoke-PriceGet'
+    }, $true)
+    Assert-True -Condition ($null -ne $definition) -Message 'Invoke-PriceGet staat in het script'
+    . ([scriptblock]::Create($definition.Extent.Text))
+
+    function Invoke-RestMethod {
+        param($Method, $Uri, $TimeoutSec, [switch] $SkipHttpErrorCheck, $StatusCodeVariable, $ResponseHeadersVariable)
+        $fake = $global:PRICE_FAKE
+        $fake.Calls++
+        $answer = $fake.Answers[[Math]::Min($fake.Calls - 1, $fake.Answers.Count - 1)]
+        if ($answer.ContainsKey('Throw')) {
+            throw 'netwerkfout'
+        }
+        Set-Variable -Name $StatusCodeVariable -Value $answer.Status -Scope 1
+        Set-Variable -Name $ResponseHeadersVariable -Value $answer.Headers -Scope 1
+        return $answer.Body
+    }
+    function Start-Sleep {
+        param($Seconds)
+        $global:PRICE_FAKE.Sleeps.Add([int] $Seconds)
+    }
+    function Write-Host {
+        param([Parameter(ValueFromRemainingArguments)] $Object)
+    }
+
+    $busy = @{ Status = 429; Headers = @{}; Body = 'Too many requests' }
+    $global:PRICE_FAKE = @{
+        Calls = 0
+        Sleeps = [System.Collections.Generic.List[int]]::new()
+        Answers = @(
+            $busy,
+            @{ Status = 429; Headers = @{ 'retry-after' = @('30') }; Body = 'Too many requests' },
+            @{ Status = 200; Headers = @{}; Body = 'prijzen' }
+        )
+    }
+    Assert-Equal 'prijzen' (Invoke-PriceGet 'https://example.invalid/prices') 'na twee keer 429 komt het antwoord'
+    Assert-Equal '5,30' ($global:PRICE_FAKE.Sleeps -join ',') 'de tweede wachttijd volgt Retry-After'
+
+    $global:PRICE_FAKE = @{
+        Calls = 0
+        Sleeps = [System.Collections.Generic.List[int]]::new()
+        Answers = @(@{ Throw = $true }, @{ Status = 200; Headers = @{}; Body = 'prijzen' })
+    }
+    Assert-Equal 'prijzen' (Invoke-PriceGet 'https://example.invalid/prices') 'een mislukte verbinding wordt opnieuw geprobeerd'
+    Assert-Equal '5' ($global:PRICE_FAKE.Sleeps -join ',') 'een wachttijd na de mislukte verbinding'
+
+    $global:PRICE_FAKE = @{
+        Calls = 0
+        Sleeps = [System.Collections.Generic.List[int]]::new()
+        Answers = @(@{ Status = 400; Headers = @{}; Body = 'Bad request' })
+    }
+    $final = $false
+    try { [void] (Invoke-PriceGet 'https://example.invalid/prices') } catch { $final = $true }
+    Assert-True -Condition $final -Message 'status 400 is definitief'
+    Assert-Equal 1 $global:PRICE_FAKE.Calls 'status 400 wordt niet opnieuw geprobeerd'
+
+    $global:PRICE_FAKE = @{
+        Calls = 0
+        Sleeps = [System.Collections.Generic.List[int]]::new()
+        Answers = @($busy)
+    }
+    $gaveUp = $false
+    try { [void] (Invoke-PriceGet 'https://example.invalid/prices') } catch { $gaveUp = $true }
+    Assert-True -Condition $gaveUp -Message 'het blijft niet eeuwig proberen'
+    Assert-Equal 8 $global:PRICE_FAKE.Calls 'acht pogingen'
+    Assert-Equal '5,10,20,40,60,90,120' ($global:PRICE_FAKE.Sleeps -join ',') 'de wachttijden lopen op'
+    Remove-Variable -Name PRICE_FAKE -Scope Global
+}
+
 Invoke-RiseTest -Name 'Proof: P-13 kiest een regio buiten de lijst en toetst of het beleid weigert' -Action {
     foreach ($case in @(
         @{ Behavior = { param($P) @{ Outcome = 'SubmitFailure'; Text = '(RequestDisallowedByPolicy) disallowed by policy. Policy identifiers: policyAssignments/rise-allowed-locations' } }; Verdict = 'geweigerd' },
