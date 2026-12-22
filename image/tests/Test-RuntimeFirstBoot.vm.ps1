@@ -91,6 +91,7 @@ function New-FirstBootProviders {
             [pscustomobject]@{ Status = 200; Body = $UserData }
         }.GetNewClosure()
         Service            = $services.Provider
+        CaptureCleanup     = { param($ApplyIt) [void] $events.Add('capture-cleanup ' + $ApplyIt); return , @() }.GetNewClosure()
         Protector          = { param($Path) [void] $events.Add('protect ' + [IO.Path]::GetFileName($Path)) }.GetNewClosure()
         TaskDisabler       = { param($Name) $clock.Disables++; [void] $events.Add('disable-task ' + $Name) }.GetNewClosure()
         ApplyProfile       = { param($ApplyRoot, $ApplyLibPath)
@@ -190,9 +191,11 @@ Invoke-ImageTest -Name 'first-boot: het plan leest alleen en wijzigt niets' -Act
         $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers
         Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
         Assert-True ($result.Text -match 'Plan voor first-boot\.ps1') 'het is een plan'
-        foreach ($step in '1\. Entra-join', '2\. Profiel', '3\. Dienst WinRM', '3\. Dienst seclogon', '4\. Roept', '5\. Eigen controle', '6\. Schrijft') {
+        foreach ($step in '0\. Verweesde profielen', '1\. Entra-join', '2\. Profiel', '3\. Dienst WinRM', '3\. Dienst seclogon', '4\. Roept', '5\. Eigen controle', '6\. Schrijft') {
             Assert-True ($result.Text -match $step) "het plan noemt stap $step"
         }
+        Assert-True ($result.Text -match 'Nu gevonden: 0\.') 'het plan noemt hoeveel verweesde profielen er nu staan'
+        Assert-Equal 'capture-cleanup False' (@($environment.Events | Where-Object { $_ -like 'capture-cleanup*' }) -join ',') 'het plan vraagt alleen een plan en verandert niets'
         Assert-True ($result.Text -match 'registreert de host niet en herstart de machine niet') 'het plan zegt dat er niet wordt geregistreerd of herstart'
         Assert-True ($result.Text -match 'pendingReboot') 'het plan noemt pendingReboot'
         Assert-Equal 0 $environment.Clock.Fetches 'de metadata-service is niet gelezen'
@@ -257,6 +260,62 @@ Invoke-ImageTest -Name 'first-boot: de hele volgorde slaagt, in de goede volgord
         $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))
         Assert-True ($log -cmatch '\A[\x20-\x7e\r\n]+\z') 'logboek in ASCII'
         Assert-True ($log -match 'pas na de herstart actief') 'het logboek noemt wat pas na de herstart actief is'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: verweesde profielen van het vastleggen worden bij de start opgeruimd, in het logboek gemeld en een fout daarin stopt de eerste start niet' -Action {
+    $results = @(
+        [pscustomobject]@{ Name = 'rise-sysprep'; Path = 'x'; Sid = 'S-1-5-21-1-2-3-1001'; Source = 'profile'; Result = 'removed'; Detail = '' },
+        [pscustomobject]@{ Name = 'rise-lt-p1'; Path = 'y'; Sid = 'S-1-5-21-1-2-3-1002'; Source = 'profile'; Result = 'loaded'; Detail = 'het profiel is geladen' },
+        [pscustomobject]@{ Name = 'rise-vast'; Path = 'z'; Sid = 'S-1-5-21-1-2-3-1003'; Source = 'folder'; Result = 'failed'; Detail = 'staat er nog' })
+
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $events = $environment.Events
+        $setup.Providers['CaptureCleanup'] = { param($ApplyIt) [void] $events.Add('capture-cleanup ' + $ApplyIt); return , $results }.GetNewClosure()
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('de eerste start slaagt ook met profielen die blijven staan: ' + $result.Text)
+        $cleanupIndex = Get-EventIndex -Events $environment.Events -Name 'capture-cleanup True'
+        Assert-True ($cleanupIndex -ge 0) 'de opruiming is aangeroepen met -Apply'
+        Assert-True ($cleanupIndex -lt (Get-EventIndex -Events $environment.Events -Name 'join')) 'de opruiming gebeurt voor het wachten op de Entra-join'
+        Assert-Equal 1 @($environment.Events | Where-Object { $_ -like 'capture-cleanup*' }).Count 'een keer'
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))
+        Assert-True ($log -match 'verweesd profiel van het vastleggen verwijderd: rise-sysprep') 'het logboek meldt wat is verwijderd'
+        Assert-True ($log -match 'verweesd profiel van het vastleggen blijft staan: rise-lt-p1 \(loaded: het profiel is geladen\)') 'het logboek meldt een geladen profiel'
+        Assert-True ($log -match 'verweesd profiel van het vastleggen blijft staan: rise-vast \(failed: staat er nog\)') 'het logboek meldt een mislukking met de reden'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'success' $state.result 'de staat is success'
+        Assert-Equal 'entra-join,profile,services,apply-profile,self-check' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de opruiming is geen stap in de staat'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['CaptureCleanup'] = { param($ApplyIt) throw 'WMI geweigerd' }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('een fout in de opruiming stopt de eerste start niet: ' + $result.Text)
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))
+        Assert-True ($log -match 'verweesde profielen van het vastleggen: opruimen niet gelukt: WMI geweigerd') 'het logboek meldt de fout'
+        Assert-Equal 'success' (Read-FirstBootState -Environment $environment).result 'de staat is success'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('zonder verweesde profielen: ' + $result.Text)
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))
+        Assert-True ($log -match 'geen verweesde profielen van het vastleggen') 'het logboek meldt dat er niets stond'
     }
     finally {
         Remove-FirstBootEnvironment -Environment $environment

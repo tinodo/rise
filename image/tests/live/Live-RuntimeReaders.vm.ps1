@@ -5,10 +5,12 @@ $ErrorActionPreference = 'Stop'
 Assert-LiveEnvironment
 . (Join-Path $PSScriptRoot '..\TestHelpers.ps1')
 
-# Live toets op de wegwerp-runner van GitHub, in Windows PowerShell 5.1 zoals op de VM. Alleen lezen: er verandert niets.
+# Live toets op de wegwerp-runner van GitHub, in Windows PowerShell 5.1 zoals op de VM. Bijna alleen lezen: er verandert niets, op de
+# laatste toets na (die maakt een nagemaakt verweesd profiel en laat het door de code verwijderen).
 # Hij laat de lezers van de VM-code draaien die anders alleen met nepproviders getest zijn: de registratiestatus van de
-# agent, de registerwaarde van de opdrachtregelauditing, het beleid van Edge, TenantId uit dsregcmd en de filters van de
-# actieve firewallregels. Wat hij meet, staat in de uitvoer; de README noemt het onder 'Open punten'.
+# agent, de registerwaarde van de opdrachtregelauditing, het beleid van Edge, TenantId uit dsregcmd, de filters van de
+# actieve firewallregels en de verweesde profielen van het vastleggen. Wat hij meet, staat in de uitvoer; de README noemt het
+# onder 'Open punten'.
 $imageRoot = Get-ImageRoot
 Import-Module (Join-Path $imageRoot 'payload\scripts\lib\RiseVm.psm1') -Force -DisableNameChecking
 
@@ -71,6 +73,67 @@ Invoke-ImageTest -Name 'Live: de filters van de actieve uitgaande toestaanregels
     Assert-True (@('blocked', 'unknown') -contains $verdict.Verdict) 'het oordeel is blocked of unknown'
     # De runner staat uitgaand open: het oordeel mag hier nooit blocked zijn.
     if (@($profiles | Where-Object { $_.DefaultOutboundAction -ne 'Block' }).Count -gt 0) { Assert-Equal 'unknown' $verdict.Verdict 'een open firewall sluit niets uit' }
+}
+
+# De verweesde profielen van het vastleggen. Op de runner staan er na Live-PrepareCapture profielen van tijdelijke accounts die geladen
+# blijven: die moeten gemeld worden en blijven staan. Een profiel dat niet geladen is, wordt echt verwijderd: daarvoor maakt de toets
+# een nagemaakt profiel (een invoer in ProfileList en een map van een account dat niet bestaat). Telt Windows de invoer niet als profiel,
+# dan slaat de toets dat deel over.
+Invoke-ImageTest -Name 'Live: verweesde profielen van het vastleggen: de echte lezers, een geladen profiel blijft staan en een profiel dat niet geladen is, wordt echt verwijderd' -Action {
+    $found = Get-RiseCaptureLeftoverProfile
+    ('verweesde profielen van het vastleggen: ' + @($found).Count + ' (' + (@($found | ForEach-Object { $_.Name + ' geladen ' + $_.Loaded + ' ' + $_.Source }) -join ', ') + ')') | Out-Host
+    Assert-True ($found -is [array]) 'een lijst'
+    foreach ($item in $found) {
+        Assert-True (([string] $item.Name) -cmatch '\Arise-[A-Za-z0-9-]{1,30}(\.[A-Za-z0-9_-]{1,64})?\z') ('een naam van een rise-map: ' + $item.Name)
+        Assert-True (([string] $item.Sid) -cmatch '\AS-1-5-21-') ('een lokale SID: ' + $item.Sid)
+        Assert-True (@('profile', 'folder') -contains [string] $item.Source) 'de bron is profile of folder'
+    }
+
+    $loaded = @($found | Where-Object { $_.Loaded })
+    if ($loaded.Count -gt 0) {
+        $plan = Remove-RiseCaptureLeftoverProfile
+        Assert-Equal @($found).Count @($plan).Count 'het plan noemt elk gevonden profiel'
+        foreach ($path in @($loaded | ForEach-Object { $_.Path })) { Assert-True (Test-Path -LiteralPath $path) ('een plan verandert niets: ' + $path) }
+    }
+
+    $users = Join-Path $env:SystemDrive 'Users'
+    $folder = Join-Path $users 'rise-lt-orphan'
+    $sid = 'S-1-5-21-1000000001-1000000002-1000000003-1999'
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $sid
+    try {
+        [void] [System.IO.Directory]::CreateDirectory((Join-Path $folder 'AppData'))
+        [System.IO.File]::WriteAllText((Join-Path $folder 'AppData\x.txt'), 'x')
+        [void] (New-Item -Path $key -Force)
+        [void] (New-ItemProperty -LiteralPath $key -Name 'ProfileImagePath' -PropertyType ExpandString -Value $folder -Force)
+        [void] (New-ItemProperty -LiteralPath $key -Name 'Flags' -PropertyType DWord -Value 0 -Force)
+        [void] (New-ItemProperty -LiteralPath $key -Name 'State' -PropertyType DWord -Value 0 -Force)
+        $listed = @(Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'"))
+        ('nagemaakt profiel: Win32_UserProfile telt het mee ' + ($listed.Count -gt 0) + ' (geladen ' + $(if ($listed.Count -gt 0) { [string] $listed[0].Loaded } else { '-' }) + ')') | Out-Host
+        if ($listed.Count -eq 0) {
+            'SKIP: Windows telt een nagemaakte invoer in ProfileList niet als profiel; het echte verwijderen is hier niet te toetsen' | Out-Host
+        }
+        else {
+            $all = Get-RiseCaptureLeftoverProfile
+            $mine = @($all | Where-Object { $_.Sid -eq $sid })
+            Assert-Equal 1 $mine.Count 'het nagemaakte profiel wordt gevonden'
+            Assert-Equal 'profile' $mine[0].Source 'als profiel'
+            Assert-True (-not $mine[0].Loaded) 'niet geladen'
+            $results = Remove-RiseCaptureLeftoverProfile -Apply
+            $own = @($results | Where-Object { $_.Sid -eq $sid })
+            Assert-Equal 1 $own.Count 'een resultaat voor het nagemaakte profiel'
+            ('nagemaakt profiel: ' + $own[0].Result + ' ' + $own[0].Detail) | Out-Host
+            Assert-Equal 'removed' $own[0].Result ('het profiel is verwijderd: ' + $own[0].Detail)
+            Assert-True (-not (Test-Path -LiteralPath $folder)) 'de map is weg'
+            Assert-True (-not (Test-Path -LiteralPath $key)) 'de invoer in ProfileList is weg'
+            foreach ($result in $results) {
+                if ($result.Sid -ne $sid) { Assert-True (@('loaded', 'removed', 'failed') -contains $result.Result) ('een bekend resultaat voor ' + $result.Name) }
+            }
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-TestSummary
