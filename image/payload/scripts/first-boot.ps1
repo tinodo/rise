@@ -1,5 +1,7 @@
 # first-boot.ps1 - de eerste start van een VM uit het examenimage (op de VM: C:\RISE\bin\first-boot.ps1).
 # Volgorde (zie image/README.md):
+#   0. verweesde profielen van het vastleggen opruimen (rise-* onder Users van een lokaal account dat niet meer bestaat; geen stap in
+#      de staat, een fout stopt niets: de probe meldt het met captureLeftoverProfile)
 #   1. wachten op de Entra-join
 #   2. het profiel uit de userData lezen, tegen het plafond controleren en wegschrijven (state\profile.json);
 #      heeft het profiel een tenantId, dan moet de tenant van de join daaraan gelijk zijn
@@ -96,6 +98,39 @@ function Get-Fact {
     return (Invoke-RiseProvider -Providers $ReadinessProviders -Name $Name -Errors $Errors -Arguments $Arguments)
 }
 
+# De provider van de opruiming van verweesde profielen: een scriptblock met een parameter die zegt of er echt iets verandert (true) of
+# dat het een plan is (false). De tests vervangen hem met Providers['CaptureCleanup'].
+function Get-CaptureCleanupProvider {
+    return (Get-Provider 'CaptureCleanup' { param($ApplyIt) if ($ApplyIt) { Remove-RiseCaptureLeftoverProfile -Apply } else { Remove-RiseCaptureLeftoverProfile } })
+}
+
+# Het profiel van het tijdelijke account waarmee het image is vastgelegd (Prepare-Capture.ps1) blijft als losse map in het image staan.
+# Hier bestaat het account niet meer en staat er niets geladen: verwijder zulke verweesde profielen (alleen rise-* onder Users van een
+# lokaal account dat niet meer bestaat). Een fout hierin stopt de eerste start niet: de probe (captureLeftoverProfile) meldt wat blijft staan.
+function Invoke-CaptureLeftoverCleanup {
+    try {
+        $results = & (Get-CaptureCleanupProvider) $true
+        $count = 0
+        foreach ($result in @($results)) {
+            if ($null -eq $result) { continue }
+            $count++
+            $name = [string] (Get-RisePropertyValue $result 'Name')
+            $outcome = [string] (Get-RisePropertyValue $result 'Result')
+            $detail = [string] (Get-RisePropertyValue $result 'Detail')
+            if ($outcome -ceq 'removed') {
+                Write-RiseLog -Message ('verweesd profiel van het vastleggen verwijderd: ' + $name)
+            }
+            else {
+                Write-RiseLog -Message ('verweesd profiel van het vastleggen blijft staan: ' + $name + ' (' + $outcome + $(if ($detail) { ': ' + $detail } else { '' }) + ')') -Level WARN
+            }
+        }
+        if ($count -eq 0) { Write-RiseLog -Message 'geen verweesde profielen van het vastleggen' }
+    }
+    catch {
+        Write-RiseLog -Message ('verweesde profielen van het vastleggen: opruimen niet gelukt: ' + $_.Exception.Message) -Level WARN
+    }
+}
+
 # Stap 5: wat nu al werkt, wat klaarstaat voor de herstart en wat pas na de herstart actief wordt.
 # Checks zijn de dingen die nu moeten kloppen; elke onwaar is een fout. Pending noemt wat pas na de herstart actief is:
 # de beleidsbestanden van applicatiecontrole, de service Application Identity en het beleid van de computer.
@@ -189,6 +224,15 @@ function Invoke-FirstBoot {
         $joined = $false
         try { $joined = [bool] (& $joinTest) } catch { $joined = $false }
         Add-Line 'Plan voor first-boot.ps1 (er wordt niets gewijzigd; met -Apply voert het script dit uit):'
+        $leftoverCount = 'onbekend'
+        try {
+            $planned = & (Get-CaptureCleanupProvider) $false
+            $leftoverCount = [string] @($planned | Where-Object { $null -ne $_ }).Count
+        }
+        catch {
+            $leftoverCount = 'onbekend'
+        }
+        Add-Line ('0. Verweesde profielen van het vastleggen: verwijdert een profiel rise-* onder Users van een lokaal account dat niet meer bestaat (nooit een geladen profiel, een Entra-profiel of een map van een bestaand account). Nu gevonden: ' + $leftoverCount + '. Een fout stopt de eerste start niet; de probe (captureLeftoverProfile) meldt wat blijft staan.')
         Add-Line ('1. Entra-join: wacht tot dsregcmd /status AzureAdJoined : YES meldt, hoogstens ' + $JoinTimeoutSeconds + ' seconden, elke ' + $JoinPollSeconds + ' seconden. Nu: ' + $(if ($joined) { 'gejoind' } else { 'nog niet gejoind' }) + '.')
         Add-Line ('2. Profiel: leest de userData uit de metadata-service (169.254.169.254), controleert het tegen ' + $ceilingFile + ' en schrijft ' + $profileFile + ' (alleen SYSTEM en beheerders schrijven). Is het profiel al vastgelegd, dan wordt het niet opnieuw gelezen. Heeft het profiel een tenantId, dan moet TenantId van dsregcmd /status daaraan gelijk zijn; anders wordt de tenant alleen gelogd.')
         foreach ($name in 'WinRM', 'seclogon') {
@@ -222,6 +266,7 @@ function Invoke-FirstBoot {
         $state = New-RiseFirstBootState -Attempts $attempts -StartedTime $startedTime -Time (& $now)
         Save-RiseFirstBootState -State $state
         Write-RiseLog -Message ('eerste start, poging ' + $attempts)
+        Invoke-CaptureLeftoverCleanup
         if ($attempts -gt $MaxAttempts) {
             return (Stop-WithFailure -State $state -Step 'entra-join' -Code 'attempts-exhausted')
         }

@@ -1736,6 +1736,14 @@ $script:RiseChecks = @(
             if (-not (Test-RiseMatch $expected $script:RisePattern.Sha256) -or -not (Test-RiseMatch $actual $script:RisePattern.Sha256)) { return $false }
             return ($expected -ceq $actual)
         }
+    },
+    # Het profiel van het tijdelijke account waarmee het image is vastgelegd (Prepare-Capture.ps1) is bij de eerste start opgeruimd. Een
+    # provider die niet antwoordt, telt als niet in orde: dan is niet vast te stellen dat het weg is.
+    @{ Name = 'captureLeftoverProfile'; Code = 'capture-leftover-profile'; Test = {
+            param($d)
+            if ($null -eq $d.CaptureLeftovers) { return $false }
+            return (@($d.CaptureLeftovers).Count -eq 0)
+        }
     }
 )
 
@@ -1772,7 +1780,7 @@ function Get-RiseReadiness {
     $d = @{}
     foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'DeviceGuard', 'Listeners',
         'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'Shell', 'BootTime',
-        'CommandLineAudit') {
+        'CommandLineAudit', 'CaptureLeftovers') {
         $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
     }
     $d['AppControl'] = Invoke-RiseProvider -Providers $Providers -Name 'AppControl' -Errors $errors -Arguments @(, $d['Profile'])
@@ -2126,6 +2134,8 @@ function New-RiseDefaultProviders {
     # De opdrachtregel van procescreatie (gebeurtenis 4688) mag niet aan staan: het registratietoken staat tijdens de
     # installatie op de opdrachtregel van msiexec, en een ander beleid kan de waarde na de lockdown aanzetten.
     $p['CommandLineAudit'] = { Get-RiseCommandLineAuditingProblems }
+    # De verweesde profielen van het tijdelijke account waarmee het image is vastgelegd: de eerste start ruimt ze op.
+    $p['CaptureLeftovers'] = { Get-RiseCaptureLeftoverProfile }
     $p['PlatformApps'] = { param($Profile) Get-RisePlatformAppStatus -Profile $Profile }
     $p['ForeignPacks'] = { param($Profile, $Ceiling) Get-RiseForeignPackPolicies -Profile $Profile -Ceiling $Ceiling }
     $p['EdgeExpected'] = { param($Profile) Get-RiseEdgeSettingsForProfile -Profile $Profile }
@@ -2564,6 +2574,209 @@ function Disable-RiseFirstBootTask {
         Write-RiseLog -Message ('taak niet uitgezet: ' + $_.Exception.Message) -Level WARN
         return $false
     }
+}
+
+#endregion
+
+#region Resten van het vastleggen
+
+# Prepare-Capture.ps1 (image/build/vm) legt het image vast met een tijdelijk lokaal account (standaard rise-sysprep). Het profiel van dat
+# account blijft op de bouw-VM geladen en is daar niet te verwijderen (gemeten op de runner, zie image/build/vm/README.md), dus het
+# blijft als losse map in het image staan: de map rise-sysprep onder Users, met een profielinvoer. Bij de eerste start van de examen-VM bestaat
+# het account niet meer en staat er niets geladen; dan kan het profiel weg. De functies hieronder zoeken zulke verweesde profielen en
+# verwijderen ze. Ze raken alleen aan:
+#   - een map direct onder <systeemschijf>\Users waarvan de naam met rise- begint (met of zonder achtervoegsel .COMPUTERNAAM), die geen
+#     koppeling is;
+#   - een profiel met een lokale SID (S-1-5-21-...): nooit een Entra-profiel (S-1-12-1-...), nooit een dienst of een ander soort account;
+#   - alleen als het account niet meer bestaat: er is geen lokaal account met die SID en geen lokaal account met de naam van de map;
+#   - nooit een profiel dat geladen is: dat wordt gemeld en blijft staan.
+# Een map zonder profielinvoer telt alleen mee als de eigenaar een lokale SID is die niet meer bestaat.
+$script:RiseCaptureLeafPattern = '\Arise-[A-Za-z0-9-]{1,30}(\.[A-Za-z0-9_-]{1,64})?\z'
+$script:RiseLocalSidPattern = '\AS-1-5-21-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}\z'
+
+# Verwijdert een map met alles erin zonder een koppeling (junction of symlink) te volgen: een koppeling zelf gaat weg, wat erachter staat
+# blijft. Een alleen-lezen bestand wordt eerst beschrijfbaar gemaakt.
+function Remove-RiseTree {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    $info = New-Object System.IO.DirectoryInfo($Path)
+    if (-not $info.Exists) { return }
+    if (($info.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        $info.Delete()
+        return
+    }
+    foreach ($file in @($info.EnumerateFiles())) {
+        if (($file.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) { $file.Attributes = [System.IO.FileAttributes]::Normal }
+        $file.Delete()
+    }
+    foreach ($child in @($info.EnumerateDirectories())) { Remove-RiseTree -Path $child.FullName }
+    $info.Delete()
+}
+
+# De providers van de opruiming (voor tests te vervangen met -Provider; een naam die niet bestaat, is een fout):
+#   ProfileEntries    de profielen volgens Windows (Win32_UserProfile): Sid, Path, Loaded
+#   ProfileFolders    de mappen rise-* onder de gebruikersmap: Path, OwnerSid, ReparsePoint
+#   LocalAccounts     de lokale accounts: Name, Sid
+#   RemoveProfile     verwijdert een profiel met Win32_UserProfile.Delete (map en invoer in ProfileList)
+#   RemoveProfileKey  verwijdert de invoer van een profiel in ProfileList, alleen als ProfileImagePath bij de map past
+function New-RiseCaptureProviders {
+    [CmdletBinding()]
+    param([AllowNull()][hashtable] $Override)
+    $p = @{}
+    $p['ProfileEntries'] = {
+        $entries = @(Get-CimInstance -ClassName Win32_UserProfile -ErrorAction Stop | ForEach-Object {
+                [pscustomobject]@{ Sid = [string] $_.SID; Path = [string] $_.LocalPath; Loaded = [bool] $_.Loaded }
+            })
+        return , $entries
+    }
+    $p['ProfileFolders'] = {
+        param($UsersRoot)
+        $folders = New-Object System.Collections.Generic.List[object]
+        if (Test-Path -LiteralPath $UsersRoot -PathType Container) {
+            foreach ($directory in @(Get-ChildItem -LiteralPath $UsersRoot -Directory -Force -Filter 'rise-*' -ErrorAction Stop)) {
+                $reparse = (($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+                $owner = $null
+                try { $owner = [string] $directory.GetAccessControl().GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { $owner = $null }
+                [void] $folders.Add([pscustomobject]@{ Path = $directory.FullName; OwnerSid = $owner; ReparsePoint = $reparse })
+            }
+        }
+        return , $folders.ToArray()
+    }
+    $p['LocalAccounts'] = {
+        $accounts = @(Get-LocalUser -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ Name = [string] $_.Name; Sid = [string] $_.SID.Value } })
+        return , $accounts
+    }
+    $p['RemoveProfile'] = {
+        param($Sid)
+        foreach ($item in @(Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction Stop)) {
+            Remove-CimInstance -InputObject $item -ErrorAction Stop
+        }
+    }
+    $p['RemoveProfileKey'] = {
+        param($Sid, $Path)
+        $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $Sid
+        if (-not (Test-Path -LiteralPath $key)) { return }
+        $item = Get-ItemProperty -LiteralPath $key -Name 'ProfileImagePath' -ErrorAction SilentlyContinue
+        $image = ''
+        if ($null -ne $item -and $null -ne $item.PSObject.Properties['ProfileImagePath']) { $image = [string] $item.ProfileImagePath }
+        if (-not [string]::Equals($image.TrimEnd('\'), $Path.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) { throw 'profile-key-path-differs' }
+        Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop
+    }
+    if ($null -ne $Override) {
+        foreach ($name in @($Override.Keys)) {
+            if (-not $p.ContainsKey($name)) { throw 'provider-unknown' }
+            $p[$name] = $Override[$name]
+        }
+    }
+    return $p
+}
+
+# De naam van het account bij een profielmap: de naam van de map zonder een achtervoegsel (rise-sysprep.PCNAAM wordt rise-sysprep).
+function Get-RiseCaptureAccountName {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    $leaf = [System.IO.Path]::GetFileName($Path.TrimEnd('\'))
+    return ($leaf -split '\.', 2)[0]
+}
+
+# Staat de map direct onder de gebruikersmap en heet ze rise-...?
+function Test-RiseCaptureLeafPath {
+    [CmdletBinding()]
+    param([AllowNull()][string] $Path, [Parameter(Mandatory)][string] $UsersRoot)
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+    $trimmed = $Path.TrimEnd('\')
+    $parent = [System.IO.Path]::GetDirectoryName($trimmed)
+    if (-not [string]::Equals($parent, $UsersRoot.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return [bool] [regex]::IsMatch([System.IO.Path]::GetFileName($trimmed), $script:RiseCaptureLeafPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+}
+
+# De verweesde profielen van het vastleggen (zie hierboven): objecten met Name (de mapnaam), Path, Sid, Source (profile of folder) en
+# Loaded. Een lege lijst als er geen zijn. Een provider die een fout geeft, geeft een fout: het is dan niet vast te stellen.
+function Get-RiseCaptureLeftoverProfile {
+    [CmdletBinding()]
+    param([AllowNull()][hashtable] $Provider, [string] $UsersRoot)
+    $p = New-RiseCaptureProviders -Override $Provider
+    if (-not $UsersRoot) {
+        $drive = [string] $env:SystemDrive
+        if (-not $drive) { $drive = 'C:' }
+        $UsersRoot = $drive + '\Users'
+    }
+    $accountSids = @{}
+    $accountNames = @{}
+    foreach ($account in (ConvertTo-RiseFlatList (& $p['LocalAccounts']))) {
+        $accountSids[([string] (Get-RiseAnyProperty $account @('Sid'))).ToUpperInvariant()] = $true
+        $accountNames[([string] (Get-RiseAnyProperty $account @('Name'))).ToLowerInvariant()] = $true
+    }
+    $found = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    foreach ($entry in (ConvertTo-RiseFlatList (& $p['ProfileEntries']))) {
+        $path = [string] (Get-RiseAnyProperty $entry @('Path'))
+        $sid = [string] (Get-RiseAnyProperty $entry @('Sid'))
+        $loaded = [bool] (Get-RiseAnyProperty $entry @('Loaded'))
+        if (-not (Test-RiseCaptureLeafPath -Path $path -UsersRoot $UsersRoot)) { continue }
+        if (-not [regex]::IsMatch($sid, $script:RiseLocalSidPattern)) { continue }
+        $name = Get-RiseCaptureAccountName -Path $path
+        if ($accountSids.ContainsKey($sid.ToUpperInvariant()) -or $accountNames.ContainsKey($name.ToLowerInvariant())) { continue }
+        [void] $found.Add([pscustomobject]@{ Name = [System.IO.Path]::GetFileName($path.TrimEnd('\')); Path = $path; Sid = $sid; Source = 'profile'; Loaded = $loaded })
+        $seen[$path.TrimEnd('\').ToLowerInvariant()] = $true
+    }
+    foreach ($folder in (ConvertTo-RiseFlatList (& $p['ProfileFolders'] $UsersRoot))) {
+        $path = [string] (Get-RiseAnyProperty $folder @('Path'))
+        $owner = [string] (Get-RiseAnyProperty $folder @('OwnerSid'))
+        if ([bool] (Get-RiseAnyProperty $folder @('ReparsePoint'))) { continue }
+        if ($seen.ContainsKey($path.TrimEnd('\').ToLowerInvariant())) { continue }
+        if (-not (Test-RiseCaptureLeafPath -Path $path -UsersRoot $UsersRoot)) { continue }
+        if (-not [regex]::IsMatch($owner, $script:RiseLocalSidPattern)) { continue }
+        $name = Get-RiseCaptureAccountName -Path $path
+        if ($accountSids.ContainsKey($owner.ToUpperInvariant()) -or $accountNames.ContainsKey($name.ToLowerInvariant())) { continue }
+        [void] $found.Add([pscustomobject]@{ Name = [System.IO.Path]::GetFileName($path.TrimEnd('\')); Path = $path; Sid = $owner; Source = 'folder'; Loaded = $false })
+    }
+    return , $found.ToArray()
+}
+
+# Verwijdert de verweesde profielen van het vastleggen. Zonder -Apply is het een plan (Result planned). Per profiel: Result is removed,
+# loaded (geladen: niet verwijderd), failed (Detail zegt waarom) of planned. Eerst Win32_UserProfile.Delete (map en invoer in
+# ProfileList); staat er daarna nog een map of een invoer, dan worden die zelf verwijderd (de invoer alleen als ProfileImagePath bij de
+# map past). Na afloop wordt opnieuw gezocht: alleen wat dan weg is, telt als removed.
+function Remove-RiseCaptureLeftoverProfile {
+    [CmdletBinding()]
+    param([switch] $Apply, [AllowNull()][hashtable] $Provider, [string] $UsersRoot)
+    $p = New-RiseCaptureProviders -Override $Provider
+    $results = New-Object System.Collections.Generic.List[object]
+    $items = Get-RiseCaptureLeftoverProfile -Provider $Provider -UsersRoot $UsersRoot
+    foreach ($item in $items) {
+        $result = [pscustomobject]@{ Name = [string] $item.Name; Path = [string] $item.Path; Sid = [string] $item.Sid; Source = [string] $item.Source; Result = 'planned'; Detail = '' }
+        if ([bool] $item.Loaded) {
+            $result.Result = 'loaded'
+            $result.Detail = 'het profiel is geladen'
+        }
+        elseif ($Apply) {
+            $firstError = ''
+            try {
+                if ([string] $item.Source -eq 'profile') {
+                    try { & $p['RemoveProfile'] ([string] $item.Sid) } catch { $firstError = ConvertTo-RiseAscii -Text ('' + $_.Exception.Message) -MaxLength 120 }
+                }
+                if (Test-Path -LiteralPath $item.Path) { Remove-RiseTree -Path ([string] $item.Path) }
+                if ([string] $item.Source -eq 'profile') { & $p['RemoveProfileKey'] ([string] $item.Sid) ([string] $item.Path) }
+            }
+            catch {
+                $firstError = ConvertTo-RiseAscii -Text ('' + $_.Exception.Message) -MaxLength 120
+            }
+            $path = [string] $item.Path
+            $still = Get-RiseCaptureLeftoverProfile -Provider $Provider -UsersRoot $UsersRoot
+            $remaining = @($still | Where-Object { [string]::Equals([string] $_.Path, $path, [System.StringComparison]::OrdinalIgnoreCase) })
+            if ($remaining.Count -eq 0 -and -not (Test-Path -LiteralPath $path)) {
+                $result.Result = 'removed'
+            }
+            else {
+                $result.Result = 'failed'
+                $result.Detail = $firstError
+                if (-not $result.Detail) { $result.Detail = 'staat er nog' }
+            }
+        }
+        [void] $results.Add($result)
+    }
+    return , $results.ToArray()
 }
 
 #endregion

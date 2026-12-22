@@ -9,7 +9,7 @@ $sampleProfileJson = [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples '
 $ceilingJson = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
 $fixedCheckNames = @('firstBootCompleted', 'rebootDone', 'profileValid', 'profileApplied', 'appControlAllowEnforced', 'appControlDenyEnforced',
     'appControlNoForeignPacks', 'commandLineAuditingOff', 'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
-    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent')
+    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent', 'captureLeftoverProfile')
 
 # Providers waarbij alles klopt. Een test verandert een provider om een fout na te bootsen.
 function New-GoodProviders {
@@ -28,7 +28,7 @@ Invoke-ImageTest -Name 'Gereed: alle checks waar, in de vaste volgorde en met de
     $readiness = Get-RiseReadiness -Providers (New-GoodProviders)
     Assert-True $readiness.Ready ('gereed: ' + ($readiness.Reasons -join ','))
     Assert-Equal 0 $readiness.Reasons.Count 'geen redenen'
-    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 21 checks'
+    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 22 checks'
     foreach ($name in $fixedCheckNames) { Assert-True ($readiness.Checks[$name] -eq $true) "$name is waar" }
     Assert-Equal 'exam-sample' $readiness.ProfileId 'profiel-id'
     Assert-Equal 0 $readiness.Errors.Count 'geen providerfouten'
@@ -140,6 +140,21 @@ Invoke-ImageTest -Name 'Gereed: elke check wordt onwaar als de stand niet klopt 
     Assert-OnlyFails $p 'shellPresent' 'shell-mismatch' 'andere shell'
     $p = New-GoodProviders; $p.Shell = { [pscustomobject]@{ Expected = $null; Actual = ('e' * 64) } }
     Assert-OnlyFails $p 'shellPresent' 'shell-mismatch' 'geen hash in het manifest'
+
+    # Het profiel van het tijdelijke account waarmee het image is vastgelegd moet na de eerste start weg zijn.
+    $leftover = [pscustomobject]@{ Name = 'rise-sysprep'; Path = (Join-Path (Join-Path 'C:\' 'Users') 'rise-sysprep'); Sid = 'S-1-5-21-1-2-3-1001'; Source = 'profile'; Loaded = $false }
+    $p = New-GoodProviders; $p.CaptureLeftovers = { , @($leftover) }.GetNewClosure()
+    Assert-OnlyFails $p 'captureLeftoverProfile' 'capture-leftover-profile' 'een verweesd profiel van het vastleggen staat er nog'
+    $p = New-GoodProviders; $p.CaptureLeftovers = { , @([pscustomobject]@{ Name = 'rise-sysprep'; Path = 'x'; Sid = 'S-1-5-21-1-2-3-1001'; Source = 'profile'; Loaded = $true }) }
+    Assert-OnlyFails $p 'captureLeftoverProfile' 'capture-leftover-profile' 'ook een geladen profiel telt'
+    $p = New-GoodProviders; $p.CaptureLeftovers = { throw 'WMI geweigerd' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-True ($readiness.Checks['captureLeftoverProfile'] -eq $false) 'een provider die niet antwoordt: niet vast te stellen, dus onwaar'
+    Assert-Equal 'capture-leftover-profile,probe-error' ($readiness.Reasons -join ',') 'de reden en probe-error'
+    $p = New-GoodProviders; $p.CaptureLeftovers = { $null }
+    Assert-OnlyFails $p 'captureLeftoverProfile' 'capture-leftover-profile' 'geen antwoord (null) is niet vast te stellen'
+    $p = New-GoodProviders; $p.CaptureLeftovers = { , @() }
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'een lege lijst is in orde'
 
     $machineExpected = @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'N'; type = 'DWord'; value = 1 })
     $nonAdminExpected = @([pscustomobject]@{ scope = 'nonadmin'; key = 'K'; name = 'N'; type = 'String'; value = 'x' })
@@ -488,7 +503,7 @@ Invoke-ImageTest -Name 'Probe-resultaat: geldig volgens het schema, compact, ASC
     Assert-Equal '2026.12.1' $parsed.imageVersion 'imageVersion'
     Assert-Equal '26200.1000' $parsed.windowsBuild 'windowsBuild'
     Assert-Equal 'exam-sample' $parsed.profile 'profiel'
-    Assert-Equal 21 @($parsed.checks.PSObject.Properties).Count 'eenentwintig checks'
+    Assert-Equal 22 @($parsed.checks.PSObject.Properties).Count 'tweeentwintig checks'
 
     $p = New-GoodProviders; $p.Listeners = { , @(5986) }
     $json = New-RiseProbeResult -Readiness (Get-RiseReadiness -Providers $p) -ImageInfo $info -ProfileId 'exam-sample'
