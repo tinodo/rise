@@ -826,12 +826,14 @@ function Invoke-SignerTool {
     return [pscustomobject]@{ Status = 'ok'; Lines = @(ConvertTo-SignerSummaryLine -Json $text) }
 }
 
-# --- Controle van het image op de test-VM (bouwaccounts, extensies en de service cdrom) ---
+# --- Controle van het image op de test-VM (bouwaccounts, extensies, resten van het vastleggen en de service cdrom) ---
 
 # De regels voor een Run Command op de test-VM, in een taal die ook onder Constrained Language Mode draait (de gehandhaafde ronde): alleen
 # cmdlets, operatoren en net.exe, geen .NET-aanroepen. De test-VM krijgt van een beleid van het subscription ook extensies, maar die komen
 # pas na het maken van de VM. Een map in C:\Packages\Plugins telt daarom alleen als hij ouder is dan het moment waarop de pipeline de VM
-# uitrolde: die komt dan uit het image. De Run Command-extensie en de extensie voor de Entra-join zijn van ons.
+# uitrolde: die komt dan uit het image. De Run Command-extensie en de extensie voor de Entra-join zijn van ons. Het laatste punt: Prepare-Capture.ps1
+# laat het profiel van het tijdelijke account van sysprep als losse map (rise-sysprep, ook met het achtervoegsel .COMPUTERNAAM) in het image
+# achter; de eerste start van de examen-VM ruimt dat op. Na de eerste start mag er dus geen map rise-* meer onder Users staan.
 function New-TestVmHygieneLine {
     [CmdletBinding()]
     param(
@@ -869,12 +871,66 @@ function New-TestVmHygieneLine {
         '$folders = @(Get-ChildItem -LiteralPath ''C:\Packages\Plugins'' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -lt $deployed } | ForEach-Object { $_.Name } | Where-Object { $_ -notmatch ''RunCommand|AADLoginForWindows'' })',
         '$cdrom = $null',
         'try { $cdrom = (Get-ItemProperty -LiteralPath ''HKLM:\SYSTEM\CurrentControlSet\Services\cdrom'' -ErrorAction Stop).Start } catch { $cdrom = $null }',
-        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = (($users -contains $buildAdmin) -or ($localMembers -contains $buildAdmin)); users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom }',
+        '$riseFolders = $null',
+        'try { $riseFolders = @(Get-ChildItem -LiteralPath ($env:SystemDrive + ''\Users'') -Directory -Force -ErrorAction Stop | Where-Object { $_.Name -like ''rise-*'' } | ForEach-Object { $_.Name }) } catch { $riseFolders = $null }',
+        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = (($users -contains $buildAdmin) -or ($localMembers -contains $buildAdmin)); users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom; riseFolders = $riseFolders }',
         'Write-Output (''RISE-HYGIENE '' + (ConvertTo-Json -InputObject $result -Compress))')
 }
 
+# Het laatste punt van de controle van het image: geen resten van het vastleggen. Twee metingen, allebei nodig: de lijst met mappen rise-*
+# onder Users (uit het script op de VM) en de check captureLeftoverProfile van de probe (de laatste meting van de probe, na de eerste start
+# en de herstart). Wijkt een van de twee af, dan is het een afwijking. Is er geen afwijking maar is een van de twee niet gemeten, dan is het
+# punt niet gemeten: de probe meldt de check dan niet, of het script kon de map Users niet lezen.
+function Get-CaptureLeftoverPoint {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [AllowNull()]
+        [object] $RiseFolders,
+
+        [Parameter(Mandatory)]
+        [bool] $FoldersRead,
+
+        [AllowNull()]
+        [object] $Probe
+    )
+
+    $folders = @($RiseFolders | Where-Object { $null -ne $_ })
+    $probeValue = $null
+    if ($null -ne $Probe) {
+        $checks = Get-OptionalProperty -InputObject $Probe -Name 'checks'
+        if ($null -ne $checks) {
+            $probeValue = Get-OptionalProperty -InputObject $checks -Name 'captureLeftoverProfile'
+        }
+    }
+    $bad = [System.Collections.Generic.List[string]]::new()
+    $unknown = [System.Collections.Generic.List[string]]::new()
+    if (-not $FoldersRead) {
+        $unknown.Add('de mappen onder Users zijn niet gelezen')
+    }
+    elseif ($folders.Count -gt 0) {
+        $bad.Add("map(pen) rise-* onder Users: $(@($folders | ForEach-Object { Get-SafeName -Value ([string] $_) }) -join ', ')")
+    }
+    if ($probeValue -isnot [bool]) {
+        $unknown.Add('de probe meldt de check captureLeftoverProfile niet')
+    }
+    elseif (-not $probeValue) {
+        $bad.Add('de probe meldt capture-leftover-profile (de check captureLeftoverProfile is onwaar)')
+    }
+    if ($bad.Count -gt 0) {
+        return [pscustomobject]@{ Name = $Name; State = 'afwijking'; Detail = ($bad -join '; ') }
+    }
+    if ($unknown.Count -gt 0) {
+        return [pscustomobject]@{ Name = $Name; State = 'niet gemeten'; Detail = ($unknown -join '; ') }
+    }
+    return [pscustomobject]@{ Name = $Name; State = 'ok'; Detail = 'geen map rise-* onder Users en de probe-check captureLeftoverProfile is waar' }
+}
+
 # Leest de regel RISE-HYGIENE {json} uit de uitvoer van het script en geeft per punt ok, afwijking of niet gemeten. Een punt dat het
-# script niet kon lezen (geen waarde in het antwoord) is niet gemeten, geen afwijking.
+# script niet kon lezen (geen waarde in het antwoord) is niet gemeten, geen afwijking. Het laatste punt gebruikt ook de laatste meting van
+# de probe (Probe), zie Get-CaptureLeftoverPoint.
 function Get-TestVmHygienePoint {
     [CmdletBinding()]
     param(
@@ -885,7 +941,10 @@ function Get-TestVmHygienePoint {
         [string] $ExpectedComputerName,
 
         [Parameter(Mandatory)]
-        [string] $BuildComputerName
+        [string] $BuildComputerName,
+
+        [AllowNull()]
+        [object] $Probe = $null
     )
 
     $report = $null
@@ -896,12 +955,14 @@ function Get-TestVmHygienePoint {
         }
     }
     $names = @('Computernaam is nieuw', 'Bouwaccount staat niet in het image', 'Geen overige lokale gebruikers of beheerders (ook het tijdelijke sysprep-account)',
-        'Geen map van een beleidsextensie in C:\Packages\Plugins (ouder dan de uitrol van de VM)', 'Start van de service cdrom is 1')
+        'Geen map van een beleidsextensie in C:\Packages\Plugins (ouder dan de uitrol van de VM)', 'Start van de service cdrom is 1',
+        'Geen resten van het vastleggen (geen map rise-* onder Users, probe-check captureLeftoverProfile waar)')
     $points = [System.Collections.Generic.List[object]]::new()
     if ($null -eq $report) {
-        foreach ($name in $names) {
+        foreach ($name in $names[0..4]) {
             $points.Add([pscustomobject]@{ Name = $name; State = 'niet gemeten'; Detail = 'het script op de VM gaf geen geldige regel RISE-HYGIENE' })
         }
+        $points.Add((Get-CaptureLeftoverPoint -Name $names[5] -RiseFolders $null -FoldersRead $false -Probe $Probe))
         return @($points)
     }
     $computer = Get-OptionalProperty -InputObject $report -Name 'computerName'
@@ -959,10 +1020,14 @@ function Get-TestVmHygienePoint {
     else {
         $points.Add([pscustomobject]@{ Name = $names[4]; State = 'afwijking'; Detail = "Start is $(Get-SafeName -Value ([string] $cdrom) -MaxLength 12), verwacht 1" })
     }
+    $riseProperty = $report.PSObject.Properties['riseFolders']
+    $foldersRead = ($null -ne $riseProperty) -and ($null -ne $riseProperty.Value)
+    $points.Add((Get-CaptureLeftoverPoint -Name $names[5] -RiseFolders $(if ($foldersRead) { $riseProperty.Value } else { $null }) -FoldersRead $foldersRead -Probe $Probe))
     return @($points)
 }
 
-# Draait de controle op de test-VM met één Run Command. Mislukt de Run Command, dan zijn alle punten niet gemeten (geen afwijking).
+# Draait de controle op de test-VM met één Run Command. Mislukt de Run Command, dan zijn alle punten niet gemeten (geen afwijking), op een
+# afwijking in de probe na: die heeft de Run Command niet nodig.
 function Get-TestVmHygiene {
     [CmdletBinding()]
     param(
@@ -976,7 +1041,11 @@ function Get-TestVmHygiene {
         [object] $Settings,
 
         [Parameter(Mandatory)]
-        [datetime] $DeployedUtc
+        [datetime] $DeployedUtc,
+
+        # De laatste meting van de probe, voor de check captureLeftoverProfile.
+        [AllowNull()]
+        [object] $Probe = $null
     )
 
     $allowed = @('Administrator', 'DefaultAccount', 'Guest', 'WDAGUtilityAccount', $script:TestVmAdminUsername) + @(Get-OptionalProperty -InputObject $Settings -Name 'AllowedLocalUsers' -Default @())
@@ -984,9 +1053,11 @@ function Get-TestVmHygiene {
     $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
         -ScriptText (($lines -join "`n") + "`n") -Description 'controle van het image op de test-VM'
     $output = if ($run.Success) { $run.StdOut } else { '' }
-    $points = @(Get-TestVmHygienePoint -Output $output -ExpectedComputerName $Plan.ComputerName -BuildComputerName $script:BuildComputerName)
+    $points = @(Get-TestVmHygienePoint -Output $output -ExpectedComputerName $Plan.ComputerName -BuildComputerName $script:BuildComputerName -Probe $Probe)
     if (-not $run.Success) {
-        $points = @($points | ForEach-Object { [pscustomobject]@{ Name = $_.Name; State = 'niet gemeten'; Detail = "de Run Command mislukte: $($run.Detail)" } })
+        $points = @($points | ForEach-Object {
+                if ($_.State -eq 'afwijking') { $_ } else { [pscustomobject]@{ Name = $_.Name; State = 'niet gemeten'; Detail = "de Run Command mislukte: $($run.Detail)" } }
+            })
     }
     return [pscustomobject]@{ Run = [bool] $run.Success; Points = $points }
 }

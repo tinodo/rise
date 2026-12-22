@@ -100,6 +100,7 @@ function New-VmBuildSession {
         Timings = [System.Collections.Generic.List[object]]::new()
         Notes = [System.Collections.Generic.List[string]]::new()
         Warnings = [System.Collections.Generic.List[string]]::new()
+        SeenVmWarnings = [System.Collections.Generic.HashSet[string]]::new()
     }
 }
 
@@ -156,6 +157,42 @@ function Get-VmOutputTail {
         }
     }
     return @($lines | Select-Object -Last $MaxLines)
+}
+
+# De regels die een script van ons als WAARSCHUWING meldt (de regel begint met WAARSCHUWING, zoals Update-Windows.ps1 en
+# Prepare-Capture.ps1 dat doen). Zo'n regel is geen fout: het oordeel over een stap blijft de afsluitcode, EXIT= en de resultaatregel
+# (RISE-WU, RISE-CAPTURE). De regel gaat alleen naar het log en de samenvatting, zonder ID's, alleen ASCII en ingekort. Een Run Command
+# geeft hoogstens de laatste 4 KB uitvoer terug; een waarschuwing die daarvoor stond, ontbreekt.
+function Get-VmWarningLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text,
+
+        [int] $MaxLines = 5,
+
+        [int] $MaxLineLength = 240
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return @()
+    }
+    $found = [System.Collections.Generic.List[string]]::new()
+    foreach ($raw in ($Text -split "\r?\n")) {
+        $line = [regex]::Replace($raw, '[^\x20-\x7E]', '?').Trim()
+        if ($line -cnotmatch '^WAARSCHUWING:? ?(?<rest>.*)$') {
+            continue
+        }
+        $rest = $Matches['rest'].Trim()
+        if ($rest.Length -gt $MaxLineLength) {
+            $rest = $rest.Substring(0, $MaxLineLength) + ' ...'
+        }
+        $rest = (ConvertTo-SafeText -Text $rest)
+        if ($rest -ne '' -and -not $found.Contains($rest)) {
+            $found.Add($rest)
+        }
+    }
+    return @($found | Select-Object -First $MaxLines)
 }
 
 # --- Het script van een Run Command ---
@@ -443,6 +480,13 @@ function Invoke-VmScript {
     }
     if ($Session.BootTime -eq '' -and $result.BootStart -ne '') {
         $Session.BootTime = $result.BootStart
+    }
+    # Een WAARSCHUWING van het script is geen fout (zie Get-VmWarningLine): ze komt in het log en in de samenvatting.
+    foreach ($warning in @(Get-VmWarningLine -Text $result.Output)) {
+        if ($Session.SeenVmWarnings.Add($warning)) {
+            Write-SafeLine "  vm: WAARSCHUWING: $warning"
+            $Session.Warnings.Add("Stap ${Label}: $warning")
+        }
     }
     return $result
 }
@@ -977,7 +1021,10 @@ function Assert-VmStandardSecurity {
 # mappen ervan; de laatste verwijderronde), het bouwaccount weg en Prepare-Capture.ps1 (sysprep met een tijdelijk beheerdersaccount; de VM
 # sluit zelf niet af), de extensies nog eens controleren (alleen lezen, via ARM: na sysprep schrijft de pipeline niets meer in de gast),
 # de VM vrijgeven (deallocate), wachten op deallocated en generaliseren. Het bewijs dat sysprep klaar is, is de resultaatregel
-# RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}. Dat de VM stilstaat, bewijst niets.
+# RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}. Dat de VM stilstaat, bewijst niets. Een regel WAARSCHUWING in
+# de uitvoer van Prepare-Capture.ps1 (het profiel van het tijdelijke account blijft als losse map in het image staan; de eerste start
+# van de examen-VM ruimt het op) is geen fout: het oordeel is de laatste RISE-CAPTURE-regel met de afsluitcode, en de waarschuwing komt
+# in het log en de samenvatting (zie Invoke-VmScript).
 function Invoke-VmCapture {
     [CmdletBinding()]
     param(

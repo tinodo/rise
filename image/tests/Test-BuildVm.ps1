@@ -66,11 +66,18 @@ function Get-FakeRunResult {
         return @{ State = 'Succeeded'; ExitCode = 0; Output = (New-RunText -Label $label -BootStart $start -BootEnd $now -NoExit); Error = '' }
     }
     $extra = [System.Collections.Generic.List[string]]::new()
+    if ($o.Warnings.ContainsKey($label)) {
+        foreach ($line in @($o.Warnings[$label])) { $extra.Add($line) }
+    }
     if ($label -match '^windows-update, pass (?<n>[0-9]+)$') {
         $pass = [int] $Matches['n']
         $report = @($o.WuPasses)[[math]::Min($pass - 1, @($o.WuPasses).Count - 1)]
         if ($o.WuNoSentinel) { $extra.Add('geen sentinel') }
-        else { $extra.Add(('RISE-WU {"installed":' + $report.installed + ',"failed":' + $report.failed + ',"remaining":' + $report.remaining + ',"rebootRequired":' + ([string] $report.reboot).ToLowerInvariant() + '}')) }
+        else {
+            $extra.Add(('RISE-WU {"installed":' + $report.installed + ',"failed":' + $report.failed + ',"remaining":' + $report.remaining + ',"rebootRequired":' + ([string] $report.reboot).ToLowerInvariant() + '}'))
+            # Update-Windows.ps1 schrijft zelf ook EXIT=<code> achter de resultaatregel; het omhulsel zet er zijn eigen regels achter.
+            $extra.Add('EXIT=0')
+        }
     }
     elseif ($label -eq 'prepare-capture') {
         switch ($o.Capture) {
@@ -100,6 +107,7 @@ function New-VmFake {
         ForeignExtensions = @('AzurePolicyforWindows')
         Reappear = 0
         AddExtensionAfterCapture = ''
+        Warnings = @{}
         FoldersLeft = @(0)
         Capture = 'ok'
         FailLabel = ''
@@ -394,7 +402,7 @@ function Invoke-FakeCommand {
     }
 }
 
-# --- Een kopie van de bouwstenen met de scripts voor de VM die de runtime-bijdrage nog levert (het contract is in de README beschreven) ---
+# --- Een kopie van de bouwstenen, met de echte scripts voor de VM (image/build/vm, van de runtime-bijdrage) ---
 
 $work = New-TestWorkspace
 $previousSubscription = $env:AZURE_SUBSCRIPTION_ID
@@ -410,9 +418,6 @@ function New-VmFixture {
     foreach ($folder in 'bicep', 'build', 'config', 'packs', 'payload', 'policy', 'schemas', 'tools') {
         $source = Join-Path (Get-ImageRoot) $folder
         if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $repo "image\$folder") -Recurse }
-    }
-    foreach ($name in 'Update-Windows.ps1', 'Prepare-Capture.ps1') {
-        [IO.File]::WriteAllText((Join-Path $repo "image\build\vm\$name"), "# nep van het contract met de runtime-bijdrage`n")
     }
     return $repo
 }
@@ -661,7 +666,7 @@ function Remove-Item {
             try { $out = @(& $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $file 2>&1 | ForEach-Object { $_.ToString() }) } finally { $ErrorActionPreference = $previous }
             [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out; Users = $users }
         }
-        $names = @('risebuilder', 'risebuilder.RISEBUILD', 'riseadmin', 'risebuilder2', 'Public')
+        $names = @('risebuilder', 'risebuilder.RISEBUILD', 'riseadmin', 'risebuilder2', 'rise-sysprep', 'Public')
 
         $present = & $run -Mode 'present' -Name 'present' -Folders $names
         Assert-Equal 0 $present.Code "het account is weg: $($present.Output -join ' | ')"
@@ -672,8 +677,8 @@ function Remove-Item {
         Assert-True (($removedProfiles -join ' ') -notmatch 'riseadmin|risebuilder2|systemprofile') 'niet riseadmin, niet risebuilder2 en niet dat van SYSTEM'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $present.Users 'risebuilder'))) 'de map van het account is weg'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $present.Users 'risebuilder.RISEBUILD'))) 'ook de map met een achtervoegsel'
-        foreach ($kept in 'riseadmin', 'risebuilder2', 'Public') {
-            Assert-True (Test-Path -LiteralPath (Join-Path $present.Users $kept)) "de map $kept blijft staan"
+        foreach ($kept in 'riseadmin', 'risebuilder2', 'rise-sysprep', 'Public') {
+            Assert-True (Test-Path -LiteralPath (Join-Path $present.Users $kept)) "de map $kept blijft staan (ook rise-sysprep: de stap raakt het tijdelijke account van sysprep niet en struikelt er niet over)"
         }
         Assert-True ($present.Output -contains 'RISE-ACCOUNT {"present":true,"profilesRemoved":2,"foldersRemoved":2}') 'de resultaatregel'
         Assert-Equal 'EXIT=0' $present.Output[-1] 'EXIT=0 als laatste regel'
@@ -1102,6 +1107,113 @@ function Remove-Item {
             Assert-Equal 0 $script:Vm.DeallocateCalls "capture $($case.Mode): geen deallocate zonder bewijs"
             Assert-True (-not $script:Vm.Generalized) "capture $($case.Mode): niet gegeneraliseerd"
         }
+    }
+
+    # --- Waarschuwingen van de VM-scripts en het contract met de echte scripts ---
+
+    $profileWarning = 'WAARSCHUWING: het profiel van rise-sysprep blijft als losse map in het image staan; de eerste start van de examen-VM verwijdert het en de probe controleert dat (captureLeftoverProfile)'
+
+    Invoke-ImageTest -Name 'Waarschuwing van een VM-script: een regel WAARSCHUWING gaat naar het log en de samenvatting en is geen fout; het oordeel blijft de resultaatregel en de afsluitcode' -Action {
+        $sample = @('OK: taak RISE Sysprep verwijderd', $profileWarning, $profileWarning, 'waarschuwing: kleine letters is geen regel van het script', "WAARSCHUWING: $subscription staat in de tekst", ('WAARSCHUWING: ' + ('x' * 400)),
+            'RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}') -join "`n"
+        $found = @(Get-VmWarningLine -Text $sample)
+        Assert-Equal 3 $found.Count 'een dubbele regel telt een keer en kleine letters tellen niet'
+        Assert-True ($found[0].StartsWith('het profiel van rise-sysprep blijft als losse map')) 'zonder het voorvoegsel'
+        Assert-True (($found -join ' ') -notmatch [regex]::Escape($subscription)) 'zonder ID''s'
+        Assert-True ($found[2].Length -lt 260 -and $found[2].EndsWith('...')) 'een lange regel is ingekort'
+        Assert-Equal 5 @(Get-VmWarningLine -Text ((1..20 | ForEach-Object { "WAARSCHUWING: regel $_" }) -join "`n")).Count 'hoogstens vijf per stap'
+        Assert-Equal 0 @(Get-VmWarningLine -Text $null).Count 'zonder uitvoer geen waarschuwing'
+
+        # Prepare-Capture met een waarschuwing en ok:true slaagt; de waarschuwing komt in de samenvatting.
+        New-VmFake -Options @{ ForeignExtensions = @(); Warnings = @{ 'prepare-capture' = @('OK: account rise-sysprep verwijderd', $profileWarning) } }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        Invoke-VmCapture -Session $session -CaptureStep $captureSteps
+        Assert-True $script:Vm.Generalized 'een waarschuwing is geen fout: de VM wordt vrijgegeven en gegeneraliseerd'
+        Assert-Equal 1 @($session.Warnings | Where-Object { $_ -match '^Stap prepare-capture: het profiel van rise-sysprep blijft als losse map' }).Count 'de waarschuwing staat in de samenvatting'
+        Assert-Equal 0 @($session.Warnings | Where-Object { $_ -match '^Stap prepare-capture: OK:' }).Count 'een gewone regel niet'
+
+        # Dezelfde waarschuwing bij een mislukte capture maakt die niet goed.
+        New-VmFake -Options @{ ForeignExtensions = @(); Capture = 'notok'; Warnings = @{ 'prepare-capture' = @($profileWarning) } }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        Assert-Failure -Action { Invoke-VmCapture -Session $session -CaptureStep $captureSteps } 'RISE-CAPTURE' 'ok:false blijft een mislukking, met of zonder waarschuwing'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'zonder deallocate'
+
+        # Een hele run: de waarschuwingen staan in de samenvatting en het resultaat is gelukt.
+        $run = Invoke-VmRun -Name 'w1' -Option @{ Warnings = @{ 'prepare-capture' = @($profileWarning); 'windows-update, pass 1' = @('WAARSCHUWING: dienst usosvc staat uit en is niet op Manual te zetten; de WUA werkt ook zonder') } }
+        Assert-Equal '' $run.Error "de run slaagt met waarschuwingen (fout: '$($run.Error)')"
+        Assert-True ($run.Summary -match '\| Resultaat \| gelukt \|') 'het resultaat is gelukt'
+        Assert-True ($run.Summary -match '- Waarschuwing: Stap prepare-capture: het profiel van rise-sysprep blijft als losse map in het image staan') 'de samenvatting noemt de waarschuwing van Prepare-Capture'
+        Assert-True ($run.Summary -match '- Waarschuwing: Stap windows-update, pass 1: dienst usosvc staat uit') 'en die van Windows Update'
+        Assert-True ($run.Output -match 'vm: WAARSCHUWING: het profiel van rise-sysprep') 'het log noemt haar ook'
+    }
+
+    Invoke-ImageTest -Name 'Contract met de echte VM-scripts (image/build/vm): ze parsen in Windows PowerShell 5.1, de parameters die de pipeline meegeeft bestaan, en de ImageState en de resultaatregels komen overeen' -Action {
+        $vmDirectory = Join-Path (Get-ImageRoot) 'build\vm'
+        $names = @('Update-Windows.ps1', 'Prepare-Capture.ps1')
+        $parsed = @{}
+        if (Test-Path -LiteralPath $windowsPowerShell) {
+            $helper = Join-Path $work 'parse-vm-scripts.ps1'
+            [IO.File]::WriteAllText($helper, @'
+$result = @{}
+foreach ($path in $args) {
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref] $tokens, [ref] $errors)
+    $result[[IO.Path]::GetFileName($path)] = @{ errors = @($errors).Count; parameters = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) }
+}
+Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
+'@, [Text.UTF8Encoding]::new($false))
+            $answer = @(& $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $helper @($names | ForEach-Object { Join-Path $vmDirectory $_ }) 2>&1 | ForEach-Object { $_.ToString() })
+            $json = ($answer | Select-Object -Last 1) | ConvertFrom-Json
+            foreach ($name in $names) {
+                $parsed[$name] = [pscustomobject]@{ Errors = [int] $json.$name.errors; Parameters = @($json.$name.parameters) }
+            }
+        }
+        else {
+            'SKIP: Windows PowerShell 5.1 ontbreekt op deze machine; de scripts worden met de parser van PowerShell 7 gelezen.' | Out-Host
+            foreach ($name in $names) {
+                $tokens = $null
+                $errors = $null
+                $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $vmDirectory $name), [ref] $tokens, [ref] $errors)
+                $parsed[$name] = [pscustomobject]@{ Errors = @($errors).Count; Parameters = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) }
+            }
+        }
+        foreach ($name in $names) { Assert-Equal 0 $parsed[$name].Errors "$name heeft geen parsefouten" }
+
+        # De parameters in de aanroepen die de pipeline maakt.
+        $nameOf = {
+            param([string[]] $Line)
+            $call = @($Line | Where-Object { $_ -match "^\s*& '[^']+' -Apply" })[0]
+            @([regex]::Matches($call, '(?:^|\s)-(?<name>[A-Za-z]+)(?=\s|$)') | ForEach-Object { $_.Groups['name'].Value })
+        }
+        $usedUpdate = & $nameOf @(ConvertTo-VmWindowsUpdateLine -Step $updateStep)
+        Assert-True ($usedUpdate.Count -ge 4) "de aanroep van Update-Windows.ps1 is herkend: $($usedUpdate -join ', ')"
+        foreach ($parameter in $usedUpdate) { Assert-True ($parsed['Update-Windows.ps1'].Parameters -contains $parameter) "Update-Windows.ps1 kent -$parameter" }
+        $captureCall = @($captureSteps | Where-Object { [string] $_['type'] -eq 'PowerShell' })[0]
+        $usedCapture = & $nameOf @($captureCall['inline'])
+        Assert-Equal 'Apply' ($usedCapture -join ',') 'Prepare-Capture.ps1 krijgt alleen -Apply: de standaardwaarden (taak met een wachtwoord, een waarschuwing bij een blijvend profiel) gelden'
+        foreach ($parameter in $usedCapture) { Assert-True ($parsed['Prepare-Capture.ps1'].Parameters -contains $parameter) "Prepare-Capture.ps1 kent -$parameter" }
+        Assert-True ($parsed['Prepare-Capture.ps1'].Parameters -contains 'RequireProfileRemoval') 'de schakelaar -RequireProfileRemoval bestaat, en de pipeline gebruikt die niet'
+
+        # De resultaatregels en de ImageState in de bron van de scripts.
+        $updateSource = Get-Content -LiteralPath (Join-Path $vmDirectory 'Update-Windows.ps1') -Raw
+        $captureSource = Get-Content -LiteralPath (Join-Path $vmDirectory 'Prepare-Capture.ps1') -Raw
+        Assert-True ($updateSource.Contains('RISE-WU {"installed":') -and $updateSource.Contains('"failed":') -and $updateSource.Contains('"remaining":') -and $updateSource.Contains('"rebootRequired":')) 'RISE-WU met installed, failed, remaining en rebootRequired'
+        Assert-True ($updateSource -match "'EXIT=' \+ \`$ExitCode") 'Update-Windows.ps1 schrijft zelf ook EXIT=: het omhulsel van de pipeline zet er zijn eigen regels achter'
+        Assert-True ($captureSource.Contains('RISE-CAPTURE {"ok":true,"state":"')) 'RISE-CAPTURE met ok en state'
+        $state = [regex]::Match($captureSource, "TargetImageState = '(?<state>[A-Z_]+)'").Groups['state'].Value
+        Assert-Equal $script:VmCaptureImageState $state 'de ImageState die Prepare-Capture.ps1 afwacht is die waar de pipeline op beslist'
+        Assert-True ($captureSource -match "\[string\] \`$TaskLogonType = 'Password'") 'het logontype van de taak is standaard Password'
+        Assert-True ($captureSource.Contains("'WAARSCHUWING: het profiel van '")) 'de regel over het blijvende profiel begint met WAARSCHUWING'
+        Assert-Equal 1 @(Get-VmWarningLine -Text "OK: account verwijderd`nWAARSCHUWING: het profiel van rise-sysprep blijft als losse map`nRISE-CAPTURE {""ok"":true,""state"":""$state""}").Count 'de pipeline herkent een regel van die vorm'
+
+        # De preflight vindt beide scripts in de echte repository.
+        $info = Get-VmBuildScriptInfo -RepositoryRoot (Split-Path -Parent (Get-ImageRoot)) -Repository 'tinodo/rise' -CommitSha $sha
+        Assert-True ($info.PrepareCapture.sha256Checksum -match '^[0-9a-f]{64}$' -and $info.UpdateWindows.sha256Checksum -match '^[0-9a-f]{64}$') 'de preflight rekent de controlesommen van beide scripts'
     }
 
     # --- De versies in de galleries ---

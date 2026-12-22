@@ -53,7 +53,7 @@ function New-ProbeText {
         windowsBuild = '26200.1234'
         profile = 'posttest'
         reasons = @($Reasons)
-        checks = [ordered]@{ firstBootCompleted = ($Reasons -notcontains 'first-boot-incomplete'); rebootDone = ($Reasons -notcontains 'reboot-pending') }
+        checks = [ordered]@{ firstBootCompleted = ($Reasons -notcontains 'first-boot-incomplete'); rebootDone = ($Reasons -notcontains 'reboot-pending'); captureLeftoverProfile = ($Reasons -notcontains 'capture-leftover-profile') }
         time = '2026-12-21T20:30:00Z'
     }
     return ($document | ConvertTo-Json -Depth 5 -Compress)
@@ -252,7 +252,7 @@ function Invoke-VmFakeCommand {
                 $hygiene = $options.Hygiene
                 if ($hygiene -is [string]) { return New-RunCommandAnswer -StdOut $hygiene }
                 $vmNumber = ([string] (Get-OptionValue -Arguments $Arguments -Name '--name')) -replace '\D', ''
-                $values = [ordered]@{ computerName = "RISETEST$vmNumber"; buildAdminListed = $false; users = @(); admins = @(); folders = @(); cdrom = 1 }
+                $values = [ordered]@{ computerName = "RISETEST$vmNumber"; buildAdminListed = $false; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @() }
                 if ($null -ne $hygiene) { foreach ($key in $hygiene.Keys) { $values[$key] = $hygiene[$key] } }
                 return New-RunCommandAnswer -StdOut ('RISE-HYGIENE ' + ($values | ConvertTo-Json -Compress))
             }
@@ -1251,29 +1251,49 @@ try {
     }
 
     Invoke-ImageTest -Name 'Controle van het image: elk punt is gemeten of niet gemeten, en een afwijking laat de test mislukken' -Action {
-        $good = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1}'
-        $points = @(Get-TestVmHygienePoint -Output "ruis`n$good`nmeer ruis" -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild')
-        Assert-Equal 5 $points.Count 'vijf punten'
-        Assert-Equal 5 @($points | Where-Object { $_.State -eq 'ok' }).Count 'alles in orde'
+        $good = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'
+        $probeOk = New-ProbeText -Ready $true | ConvertFrom-Json
+        $points = @(Get-TestVmHygienePoint -Output "ruis`n$good`nmeer ruis" -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)
+        Assert-Equal 6 $points.Count 'zes punten'
+        Assert-Equal 6 @($points | Where-Object { $_.State -eq 'ok' }).Count 'alles in orde'
         $cases = @(
-            @{ Json = 'RISE-HYGIENE {"computerName":"RISEBUILD","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1}'; Index = 0; State = 'afwijking' },
-            @{ Json = 'RISE-HYGIENE {"computerName":"ANDER","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1}'; Index = 0; State = 'afwijking' },
-            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":true,"users":[],"admins":[],"folders":[],"cdrom":1}'; Index = 1; State = 'afwijking' },
-            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":["risesysprep"],"admins":[],"folders":[],"cdrom":1}'; Index = 2; State = 'afwijking' },
-            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":["tijdelijk"],"folders":[],"cdrom":1}'; Index = 2; State = 'afwijking' },
-            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":["Microsoft.GuestConfiguration.ConfigurationforWindows"],"cdrom":1}'; Index = 3; State = 'afwijking' },
-            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":4}'; Index = 4; State = 'afwijking' },
-            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":null}'; Index = 4; State = 'niet gemeten' },
-            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"cdrom":1}'; Index = 3; State = 'niet gemeten' },
-            @{ Json = 'RISE-HYGIENE {"buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1}'; Index = 0; State = 'niet gemeten' })
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISEBUILD","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'; Index = 0; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"ANDER","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'; Index = 0; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":true,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'; Index = 1; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":["risesysprep"],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'; Index = 2; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":["tijdelijk"],"folders":[],"cdrom":1,"riseFolders":[]}'; Index = 2; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":["Microsoft.GuestConfiguration.ConfigurationforWindows"],"cdrom":1,"riseFolders":[]}'; Index = 3; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":4,"riseFolders":[]}'; Index = 4; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":null,"riseFolders":[]}'; Index = 4; State = 'niet gemeten' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"cdrom":1,"riseFolders":[]}'; Index = 3; State = 'niet gemeten' },
+            @{ Json = 'RISE-HYGIENE {"buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'; Index = 0; State = 'niet gemeten' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":["rise-sysprep"]}'; Index = 5; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":["RISE-SYSPREP.RISEBUILD","rise-ander"]}'; Index = 5; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":null}'; Index = 5; State = 'niet gemeten' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1}'; Index = 5; State = 'niet gemeten' })
         foreach ($case in $cases) {
-            $found = @(Get-TestVmHygienePoint -Output $case.Json -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild')
+            $found = @(Get-TestVmHygienePoint -Output $case.Json -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)
             Assert-Equal $case.State $found[$case.Index].State "punt $($case.Index + 1): $($case.Json)"
         }
         foreach ($output in '', 'geen sentinel', 'RISE-HYGIENE {kapot') {
-            $none = @(Get-TestVmHygienePoint -Output $output -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild')
-            Assert-Equal 5 @($none | Where-Object { $_.State -eq 'niet gemeten' }).Count "zonder geldige regel is alles niet gemeten: '$output'"
+            $none = @(Get-TestVmHygienePoint -Output $output -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)
+            Assert-Equal 6 @($none | Where-Object { $_.State -eq 'niet gemeten' }).Count "zonder geldige regel is alles niet gemeten: '$output'"
         }
+
+        # Het laatste punt: de lijst met mappen rise-* onder Users en de check captureLeftoverProfile van de probe, allebei nodig.
+        $folderBad = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":["rise-sysprep"]}'
+        $probeBad = New-ProbeText -Ready $false -Reasons @('capture-leftover-profile') | ConvertFrom-Json
+        $probeNoCheck = [pscustomobject]@{ checks = [pscustomobject]@{ firstBootCompleted = $true } }
+        $probeNoChecks = [pscustomobject]@{ ready = $true }
+        $bothBad = (Get-TestVmHygienePoint -Output $folderBad -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeBad)[5]
+        Assert-True ($bothBad.State -eq 'afwijking' -and $bothBad.Detail -match 'rise-sysprep' -and $bothBad.Detail -match 'capture-leftover-profile') 'map en probe wijken allebei af: beide staan in de melding'
+        $probeOnly = (Get-TestVmHygienePoint -Output $good -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeBad)[5]
+        Assert-True ($probeOnly.State -eq 'afwijking' -and $probeOnly.Detail -match 'captureLeftoverProfile') 'de probe zegt dat er een resterend profiel is, ook al is de lijst leeg'
+        Assert-Equal 'niet gemeten' (Get-TestVmHygienePoint -Output $good -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeNoCheck)[5].State 'een probe die de check niet meldt bewijst niets'
+        Assert-Equal 'niet gemeten' (Get-TestVmHygienePoint -Output $good -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeNoChecks)[5].State 'een probe zonder checks ook niet'
+        Assert-Equal 'niet gemeten' (Get-TestVmHygienePoint -Output $good -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild')[5].State 'zonder probe is het punt niet gemeten'
+        Assert-Equal 'afwijking' (Get-TestVmHygienePoint -Output '' -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeBad)[5].State 'een afwijking van de probe blijft ook zonder antwoord van het script staan'
+        Assert-Equal 'afwijking' (Get-TestVmHygienePoint -Output $folderBad -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $null)[5].State 'een map rise-* is een afwijking, ook zonder probe'
 
         Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ users = @('risesysprep'); folders = @('Microsoft.GuestConfiguration.ConfigurationforWindows') } }
         $context = New-HookContext -Name 'h1' -AppControlMode 'enforced'
@@ -1293,8 +1313,38 @@ try {
         $unknown = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True $unknown.Passed 'niet gemeten is geen afwijking: de test slaagt'
         $unknownText = $unknown.Lines -join "`n"
-        Assert-Equal 5 ([regex]::Matches($unknownText, 'NIET gemeten')).Count 'vijf punten niet gemeten'
+        Assert-Equal 6 ([regex]::Matches($unknownText, 'NIET gemeten')).Count 'zes punten niet gemeten'
         Assert-True ($unknownText -match 'Een deel van de controle van het image is niet gemeten') 'met een waarschuwing'
+
+        # Resten van het vastleggen op de test-VM: een map rise-* onder Users, of een probe die capture-leftover-profile meldt, laat de test mislukken.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ riseFolders = @('rise-sysprep') } }
+        $context = New-HookContext -Name 'h3' -AppControlMode 'enforced'
+        $leftFolder = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $leftFolder.Passed) 'een map rise-sysprep op de test-VM is een mislukte test'
+        $leftText = $leftFolder.Lines -join "`n"
+        Assert-True ($leftText -match 'map\(pen\) rise-\* onder Users: rise-sysprep') 'de naam van de map staat in de samenvatting'
+        Assert-True ($leftText -match 'Geen resten van het vastleggen[^:]*: gemeten, AFWIJKING') 'als punt van de controle van het image'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM wordt toch verwijderd'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('capture-leftover-profile') }) }
+        $context = New-HookContext -Name 'h4' -AppControlMode 'enforced'
+        $leftProbe = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $leftProbe.Passed) 'een probe met capture-leftover-profile is een mislukte test'
+        $probeText = $leftProbe.Lines -join "`n"
+        Assert-True ($probeText -match 'De probe zegt niet ready\. Redenen: capture-leftover-profile') 'de reden van de probe'
+        Assert-True ($probeText -match 'de probe meldt capture-leftover-profile') 'en het punt van de controle van het image'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('capture-leftover-profile') }); ExportFails = $true; Evidence = (New-EvidenceFixture -Xml (New-EventsXml -Count 2)) }
+        $context = New-HookContext -Name 'h5' -AppControlMode 'audit'
+        $auditLeft = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (($auditLeft.Lines -join "`n") -match 'Geen resten van het vastleggen[^:]*: gemeten, AFWIJKING') 'ook in de auditronde, waarin de probe zelf niets blokkeert, staat het punt als afwijking'
+        Assert-True (($auditLeft.Lines -join "`n") -match 'Probleem: Controle van het image, Geen resten van het vastleggen') 'en telt het als probleem van de test-VM'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 'h6' -AppControlMode 'enforced'
+        $clean = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $clean.Passed 'zonder resten slaagt de test-VM'
+        Assert-True (($clean.Lines -join "`n") -match 'Geen resten van het vastleggen[^:]*: gemeten, in orde \(geen map rise-\* onder Users en de probe-check captureLeftoverProfile is waar\)') 'en het punt staat als gemeten, in orde'
 
         $settings = Get-PostBuildSettings -Config $context.Config
         $withExtra = [pscustomobject]@{ AllowedLocalUsers = @('examenbeheer') }
@@ -1327,10 +1377,35 @@ try {
         Assert-True ($output -contains 'mode=ConstrainedLanguage') 'de sessie draait in Constrained Language Mode'
         $line = @($output | Where-Object { $_ -match '^RISE-HYGIENE \{' })
         Assert-Equal 1 $line.Count "het script geeft een regel RISE-HYGIENE: $($output -join ' | ')"
-        $found = @(Get-TestVmHygienePoint -Output $line[0] -ExpectedComputerName $env:COMPUTERNAME -BuildComputerName 'risebuild')
+        $found = @(Get-TestVmHygienePoint -Output $line[0] -ExpectedComputerName $env:COMPUTERNAME -BuildComputerName 'risebuild' -Probe (New-ProbeText -Ready $true | ConvertFrom-Json))
         Assert-Equal 'ok' $found[0].State 'de computernaam van deze machine is gelezen'
         Assert-True ($found[3].State -ne 'niet gemeten') 'de map met extensies is gelezen (ook als hij niet bestaat)'
         Assert-True ($found[1].State -ne 'niet gemeten' -and $found[2].State -ne 'niet gemeten') 'de lokale gebruikers en de groep Administrators zijn gelezen'
+        Assert-True ($found[5].State -ne 'niet gemeten') 'de mappen onder Users zijn gelezen (met een probe die de check meldt)'
+
+        # De mappen rise-* onder Users, echt gelezen in een nagemaakte systeemschijf: rise-sysprep (ook met een achtervoegsel) telt, de rest niet.
+        $probeOk = New-ProbeText -Ready $true | ConvertFrom-Json
+        $local = @(
+            @{ Name = 'met'; Folders = @('rise-sysprep', 'RISE-SYSPREP.TESTVM', 'riseadmin', 'risebuilder', 'Public'); State = 'afwijking' },
+            @{ Name = 'zonder'; Folders = @('riseadmin', 'risebuilder', 'Public', 'Default'); State = 'ok' })
+        foreach ($case in $local) {
+            $fakeDrive = Join-Path $directory $case.Name
+            foreach ($folder in $case.Folders) { New-Item -ItemType Directory -Force -Path (Join-Path (Join-Path $fakeDrive 'Users') $folder) | Out-Null }
+            $ErrorActionPreference = 'Continue'
+            try {
+                $localOutput = @(& $powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:SystemDrive = '$fakeDrive'; `$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'; & '$file'" 2>&1 | ForEach-Object { $_.ToString() })
+            }
+            finally {
+                $ErrorActionPreference = $previous
+            }
+            $localLine = @($localOutput | Where-Object { $_ -match '^RISE-HYGIENE \{' })
+            Assert-Equal 1 $localLine.Count "het script geeft een regel ($($case.Name)): $($localOutput -join ' | ')"
+            $localPoint = (Get-TestVmHygienePoint -Output $localLine[0] -ExpectedComputerName $env:COMPUTERNAME -BuildComputerName 'risebuild' -Probe $probeOk)[5]
+            Assert-Equal $case.State $localPoint.State "mappen onder Users ($($case.Name)): $($localPoint.Detail)"
+            if ($case.State -eq 'afwijking') {
+                Assert-True ($localPoint.Detail -match 'rise-sysprep' -and $localPoint.Detail -match 'RISE-SYSPREP\.TESTVM' -and $localPoint.Detail -notmatch 'riseadmin|risebuilder|Public') 'precies de twee mappen rise-*'
+            }
+        }
     }
 }
 finally {
