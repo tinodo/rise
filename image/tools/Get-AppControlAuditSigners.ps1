@@ -67,13 +67,15 @@ function Get-OptionalProperty {
 
 function Sort-ByKey {
     # Sorteert op een tekstsleutel met een vaste volgorde (ordinaal), onafhankelijk van de taalinstelling.
+    # Array.Sort(sleutels, items, vergelijker) sorteert in PowerShell de items niet mee; daarom een SortedDictionary.
     param([AllowEmptyCollection()] [object[]] $Items, [Parameter(Mandatory)] [scriptblock] $Key)
     $list = @($Items)
     if ($list.Count -le 1) { return $list }
-    $keys = [string[]] @($list | ForEach-Object { [string] (& $Key $_) })
-    $copy = [object[]] $list.Clone()
-    [System.Array]::Sort($keys, $copy, [System.StringComparer]::Ordinal)
-    return $copy
+    $sorted = [System.Collections.Generic.SortedDictionary[string, object]]::new([System.StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $sorted.Add(([string] (& $Key $list[$i])) + [char] 0 + $i.ToString('D9'), $list[$i])
+    }
+    return @($sorted.Values)
 }
 
 function Get-MostCommon {
@@ -325,6 +327,7 @@ function ConvertTo-Signature {
         Total = $total
         Publisher = Get-Field -Data $data -Names @('PublisherName')
         Issuer = Get-Field -Data $data -Names @('IssuerName')
+        PublisherTbs = (Get-Field -Data $data -Names @('PublisherTBSHash')).ToUpperInvariant()
         IssuerTbs = (Get-Field -Data $data -Names @('IssuerTBSHash')).ToUpperInvariant()
         Ekus = @(ConvertFrom-EkuBlob -Hex (Get-Field -Data $data -Names @('EKUs')))
         VerificationError = Get-Field -Data $data -Names @('VerificationError')
@@ -496,11 +499,24 @@ $signers = @{}
 $unsigned = [System.Collections.Generic.List[object]]::new()
 foreach ($record in $files.Values) {
     $summary = Get-FileSummary -Record $record
-    $usable = @($record.Signatures | Where-Object { $_.Total -gt 0 -and $_.Publisher -ne '' -and $_.IssuerTbs -ne '' })
+    # Een ondertekenaar met een CA heeft een TBS-hash van de CA (IssuerTBSHash). Een ongetekend bestand heeft in
+    # gebeurtenis 3089 een handtekening zonder certificaat (SignatureType 0, naam 'Unknown', lege TBS-hashes).
+    # Een zelf ondertekend bestand heeft wel de TBS-hash van het eigen certificaat maar geen die van een CA.
+    $usable = @($record.Signatures | Where-Object { $_.IssuerTbs -ne '' -and $_.Publisher -ne '' })
     if ($usable.Count -eq 0) {
         $reason = 'no-signature-event'
+        $signatureInfo = $null
         if ($record.SignatureEvents -gt 0) { $reason = 'unsigned' }
-        $unsigned.Add([pscustomobject]@{ Summary = $summary; Reason = $reason })
+        $selfSigned = @($record.Signatures | Where-Object { $_.PublisherTbs -ne '' })
+        if ($selfSigned.Count -gt 0) {
+            $reason = 'self-signed'
+            $signatureInfo = [ordered]@{
+                publisher = Get-MostCommon -Values @($selfSigned | ForEach-Object { [string] $_.Publisher })
+                publisherTbs = Get-MostCommon -Values @($selfSigned | ForEach-Object { [string] $_.PublisherTbs })
+                knownRoot = Get-MostCommon -Values @($selfSigned | ForEach-Object { [string] $_.KnownRoot })
+            }
+        }
+        $unsigned.Add([pscustomobject]@{ Summary = $summary; Reason = $reason; Signature = $signatureInfo })
         continue
     }
     $seenForFile = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
@@ -621,6 +637,7 @@ foreach ($signer in $signers.Values) {
                     validFrom = $(if ($notBefore.Count -gt 0) { $notBefore[0] } else { '' })
                     validTo = $(if ($notAfter.Count -gt 0) { $notAfter[$notAfter.Count - 1] } else { '' })
                     verificationErrors = @(Get-DistinctSorted -Values @($signer.Errors))
+                    signatureProblems = @(Get-DistinctSorted -Values @($signer.Errors | Where-Object { $_ -notin '0', '21', '26' }))
                     signatureTypes = @(Get-DistinctSorted -Values @($signer.Types))
                     knownRoot = @(Get-DistinctSorted -Values @($signer.Roots))
                     files = @($observedFiles)
@@ -645,6 +662,7 @@ foreach ($item in $sortedUnsigned) {
             classification = $summary.Class
             component = $summary.Component
             reason = $item.Reason
+            signature = $item.Signature
             minimumFileVersion = $summary.MinimumFileVersion
             productName = $summary.ProductName
             sha256 = @($summary.Hashes)

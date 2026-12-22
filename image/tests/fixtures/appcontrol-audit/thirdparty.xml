@@ -1,0 +1,102 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-CodeIntegrity" Guid="{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}" />
+    <EventID>3076</EventID>
+    <Version>5</Version>
+    <Level>4</Level>
+    <Task>18</Task>
+    <Opcode>118</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-01-01T00:00:05.0000000Z" />
+    <EventRecordID>1005</EventRecordID>
+    <Correlation ActivityID="{00000000-0000-0000-0000-000000000003}" />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>Microsoft-Windows-CodeIntegrity/Operational</Channel>
+    <Computer>vm-test</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="FileNameLength">144</Data>
+    <Data Name="File Name">\Device\HarddiskVolume3\Users\student\AppData\Local\Temp\rise-audit-test\rise-audit-programs\thirdparty.exe</Data>
+    <Data Name="ProcessNameLength">59</Data>
+    <Data Name="Process Name">\Device\HarddiskVolume3\Program Files\PowerShell\7\pwsh.exe</Data>
+    <Data Name="Requested Signing Level">2</Data>
+    <Data Name="Validated Signing Level">4</Data>
+    <Data Name="Status">0xc0e90002</Data>
+    <Data Name="SHA1 Hash Size">20</Data>
+    <Data Name="SHA1 Hash">19C9C10DD270A72E94CFDFCAAE52A280D9AF2B7F</Data>
+    <Data Name="SHA256 Hash Size">32</Data>
+    <Data Name="SHA256 Hash">278EE4BDAF8D5DFC40945D64686A6255BE89E1E44E61AE4ED6A686EDB38C3D31</Data>
+    <Data Name="SHA1 Flat Hash Size">20</Data>
+    <Data Name="SHA1 Flat Hash">C771AACB699237C623B542ECA552BAA734776AB6</Data>
+    <Data Name="SHA256 Flat Hash Size">32</Data>
+    <Data Name="SHA256 Flat Hash">F691BE7921D1E32D13307F3ED4EF16958D2EA36B69586C5A51043CBD220CA825</Data>
+    <Data Name="USN">0</Data>
+    <Data Name="SI Signing Scenario">1</Data>
+    <Data Name="PolicyNameLength">27</Data>
+    <Data Name="PolicyName">RISE-AppControl-Allow-Audit</Data>
+    <Data Name="PolicyIDLength">12</Data>
+    <Data Name="PolicyID">RISE-1.0.0.0</Data>
+    <Data Name="PolicyHashSize">32</Data>
+    <Data Name="PolicyHash">63BEFA0F85D4633CCF400E6791DD065020FC93144AC0F9D70257344AE5ABA26D</Data>
+    <Data Name="OriginalFileNameLength">8</Data>
+    <Data Name="OriginalFileName">node.exe</Data>
+    <Data Name="InternalNameLength">4</Data>
+    <Data Name="InternalName">node</Data>
+    <Data Name="FileDescriptionLength">26</Data>
+    <Data Name="FileDescription">Node.js JavaScript Runtime</Data>
+    <Data Name="ProductNameLength">7</Data>
+    <Data Name="ProductName">Node.js</Data>
+    <Data Name="FileVersion">22.24.0.0</Data>
+    <Data Name="PolicyGUID">{00000000-0000-0000-0000-000000000901}</Data>
+    <Data Name="UserWriteable">false</Data>
+    <Data Name="PackageFamilyNameLength">0</Data>
+    <Data Name="PackageFamilyName"></Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-CodeIntegrity" Guid="{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}" />
+    <EventID>3089</EventID>
+    <Version>3</Version>
+    <Level>4</Level>
+    <Task>1</Task>
+    <Opcode>130</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-01-01T00:00:06.0000000Z" />
+    <EventRecordID>1006</EventRecordID>
+    <Correlation ActivityID="{00000000-0000-0000-0000-000000000003}" />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>Microsoft-Windows-CodeIntegrity/Operational</Channel>
+    <Computer>vm-test</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="TotalSignatureCount">1</Data>
+    <Data Name="Signature">0</Data>
+    <Data Name="CacheState">3</Data>
+    <Data Name="Hash Size">32</Data>
+    <Data Name="Hash">278EE4BDAF8D5DFC40945D64686A6255BE89E1E44E61AE4ED6A686EDB38C3D31</Data>
+    <Data Name="PageHash">false</Data>
+    <Data Name="SignatureType">1</Data>
+    <Data Name="ValidatedSigningLevel">4</Data>
+    <Data Name="VerificationError">21</Data>
+    <Data Name="Flags">4</Data>
+    <Data Name="PolicyBits">32768</Data>
+    <Data Name="NotValidBefore">2026-12-07T21:21:27.0000000Z</Data>
+    <Data Name="NotValidAfter">2026-12-10T21:21:27.0000000Z</Data>
+    <Data Name="PublisherNameLength">17</Data>
+    <Data Name="PublisherName">OpenJS Foundation</Data>
+    <Data Name="IssuerNameLength">34</Data>
+    <Data Name="IssuerName">Microsoft ID Verified CS EOC CA 03</Data>
+    <Data Name="PublisherTBSHashSize">48</Data>
+    <Data Name="PublisherTBSHash">C600439EC03F75813ED5C037E9A20250F1CDEA6646052857E3E001AEEB0CBE345393DD0AADE593E7C7484BDF9BE72EFA</Data>
+    <Data Name="IssuerTBSHashSize">48</Data>
+    <Data Name="IssuerTBSHash">B60027D25CFB068AFB91E773816880DA214B8487F2BF9B6FBC15215EC67DDB52EE203118B07314CC7265AB42F680A1FB</Data>
+    <Data Name="OPUSInfoLength">7</Data>
+    <Data Name="OPUSInfo">Node.js</Data>
+    <Data Name="EKUsSize">49</Data>
+    <Data Name="EKUs">030A2B060104018237610100082B060105050703031B2B0601040182376181AFD0A54AE095806881CAD4C70C82E7C8F35C</Data>
+    <Data Name="KnownRoot">22</Data>
+  </EventData>
+</Event>

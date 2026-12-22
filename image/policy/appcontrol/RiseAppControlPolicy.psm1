@@ -561,7 +561,10 @@ function Get-RiseAppControlBlockList {
 function Get-RiseAppControlPlatformSigners {
     <#
     .SYNOPSIS
-    Leest platform-signers.json. Een regel telt alleen mee als status met 'bevestigd' begint en de ondertekenaar is ingevuld.
+    Leest platform-signers.json. Een regel telt alleen mee als status met 'vastgesteld' begint en de ondertekenaar is ingevuld.
+    .DESCRIPTION
+    Een mens zet de status op 'vastgesteld' nadat hij het resultaat van image\tools\Get-AppControlAuditSigners.ps1 heeft
+    gelezen. De velden issuer en ekus van een ondertekenaar zijn informatie voor de lezer en komen niet in het beleid.
     #>
     [CmdletBinding()]
     param([string] $Path)
@@ -575,19 +578,21 @@ function Get-RiseAppControlPlatformSigners {
         $signer = Get-RiseOptionalProperty $entry 'signer' $null
         $resolved = $false
         $inventorySigner = $null
-        if ($status.StartsWith('bevestigd', [StringComparison]::OrdinalIgnoreCase) -and $null -ne $signer) {
+        if ($status.StartsWith('vastgesteld', [StringComparison]::OrdinalIgnoreCase) -and $null -ne $signer) {
             $root = Get-RiseOptionalProperty $signer 'certRoot' $null
             $rootType = [string] (Get-RiseOptionalProperty $root 'type' '')
             $rootValue = [string] (Get-RiseOptionalProperty $root 'value' '')
             $publisher = [string] (Get-RiseOptionalProperty $signer 'publisher' '')
             $name = [string] (Get-RiseOptionalProperty $signer 'name' '')
             if (($rootType -ne 'TBS' -and $rootType -ne 'Wellknown') -or $rootValue -notmatch '^[0-9A-Fa-f]+$' -or [string]::IsNullOrWhiteSpace($publisher) -or [string]::IsNullOrWhiteSpace($name)) {
-                throw "platform-signers.json: $id is 'bevestigd' maar de ondertekenaar is onvolledig."
+                throw "platform-signers.json: $id is 'vastgesteld' maar de ondertekenaar is onvolledig."
             }
             $files = @()
             foreach ($file in @(Get-RiseOptionalProperty $signer 'files' @())) {
+                $fileName = [string] (Get-RiseOptionalProperty $file 'fileName' '')
+                if ([string]::IsNullOrWhiteSpace($fileName)) { throw "platform-signers.json: $id heeft een bestand zonder fileName." }
                 $files += [pscustomobject]@{
-                    FileName = [string] $file.fileName
+                    FileName = $fileName
                     MinimumFileVersion = [string] (Get-RiseOptionalProperty $file 'minimumFileVersion' '')
                     ProductName = [string] (Get-RiseOptionalProperty $file 'productName' '')
                     Source = $id

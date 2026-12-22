@@ -198,6 +198,27 @@ $cert.Thumbprint
             $ErrorActionPreference = $previous
         }
 
+        # Platformonderdelen die op de runner staan. De runner is een Azure-VM met de Windows Azure Guest Agent. Een
+        # beheerde assembly laden is genoeg voor een controle door applicatiecontrole en voert geen code uit.
+        foreach ($root in 'C:\WindowsAzure', 'C:\Packages\Plugins', 'C:\Program Files\Microsoft RDInfra') {
+            $present = Test-Path -LiteralPath $root
+            $folders = @()
+            if ($present) { $folders = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Select-Object -First 8 | ForEach-Object { $_.Name }) }
+            "Platformmap $root : aanwezig=$present; mappen: $($folders -join ', ')" | Out-Host
+        }
+        $agentDirectory = @(Get-ChildItem -Path 'C:\WindowsAzure\GuestAgent_*' -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1)
+        if ($agentDirectory.Count -eq 1) {
+            foreach ($file in @(Get-ChildItem -LiteralPath $agentDirectory[0].FullName -Filter '*.dll' -File -ErrorAction SilentlyContinue | Select-Object -First 8)) {
+                try {
+                    $null = [System.Reflection.Assembly]::LoadFrom($file.FullName)
+                    "Platformbestand geladen: $($file.Name)" | Out-Host
+                }
+                catch {
+                    "Platformbestand niet geladen: $($file.Name) ($($_.Exception.GetType().Name))" | Out-Host
+                }
+            }
+        }
+
         # De gebeurtenissen komen met enige vertraging in het logboek.
         $filter = @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3076, 3077, 3089; StartTime = $Since }
         $deadline = (Get-Date).AddSeconds(40)
@@ -208,6 +229,28 @@ $cert.Thumbprint
             $missing = @($started | Where-Object { $name = $_; -not ($texts | Where-Object { $_ -match ('rise-audit-programs\\' + [regex]::Escape($name)) }) })
         } while ($missing.Count -gt 0 -and (Get-Date) -lt $deadline)
         "Gebeurtenissen gelezen: $($events.Count); programma's zonder gebeurtenis: $($missing -join ', ')" | Out-Host
+        $logInfo = Get-WinEvent -ListLog 'Microsoft-Windows-CodeIntegrity/Operational'
+        ('Logboek CodeIntegrity/Operational: ' + (($logInfo | Select-Object LogMode, MaximumSizeInBytes, FileSize, RecordCount | Format-List | Out-String).Trim() -replace '\s*\r?\n\s*', '; ')) | Out-Host
+        $audit3076 = @($events | Where-Object { $_.Id -eq 3076 }).Count
+        $audit3089 = @($events | Where-Object { $_.Id -eq 3089 }).Count
+        $averageSize = 0
+        if ($events.Count -gt 0) { $averageSize = [int] ((($events | ForEach-Object { $_.ToXml().Length }) | Measure-Object -Average).Average) }
+        "Gemeten sinds het laden: 3076=$audit3076 3089=$audit3089; gemiddeld $averageSize tekens XML per gebeurtenis" | Out-Host
+
+        # Het logboek is klein. Meting voor de README: het groter maken met wevtutil en weer terugzetten.
+        $wevtutil = Join-Path $env:WINDIR 'System32\wevtutil.exe'
+        $originalSize = [int64] $logInfo.MaximumSizeInBytes
+        try {
+            $null = & $wevtutil sl 'Microsoft-Windows-CodeIntegrity/Operational' '/ms:67108864'
+            Assert-Equal 0 $LASTEXITCODE 'wevtutil sl /ms geeft exitcode 0'
+            $resized = [int64] (Get-WinEvent -ListLog 'Microsoft-Windows-CodeIntegrity/Operational').MaximumSizeInBytes
+            "Logboek na wevtutil sl /ms:67108864: MaximumSizeInBytes=$resized" | Out-Host
+            Assert-Equal ([int64] 67108864) $resized 'wevtutil sl /ms zet de grootte van het logboek'
+        }
+        finally {
+            $null = & $wevtutil sl 'Microsoft-Windows-CodeIntegrity/Operational' ('/ms:' + $originalSize)
+            "Logboek teruggezet: MaximumSizeInBytes=$((Get-WinEvent -ListLog 'Microsoft-Windows-CodeIntegrity/Operational').MaximumSizeInBytes)" | Out-Host
+        }
 
         # Veldnamen en versies zoals ze in de echte gebeurtenissen staan.
         foreach ($id in 3076, 3077, 3089) {
@@ -263,17 +306,59 @@ $cert.Thumbprint
             "=== FIXTURE $name END" | Out-Host
         }
 
+        # Een voorbeeld van een platformonderdeel van de runner, als het er is.
+        $platformEvent = @($events | Where-Object { $_.Id -in 3076, 3077 -and $_.ToXml() -match 'WindowsAzure\\GuestAgent_' } | Select-Object -First 1)
+        if ($platformEvent.Count -eq 1) {
+            $activity = [string] $platformEvent[0].ActivityId
+            $related = @($events | Where-Object { $_.Id -eq 3089 -and [string] $_.ActivityId -eq $activity })
+            "=== FIXTURE platform BEGIN ($($related.Count) gebeurtenissen 3089 met dezelfde ActivityID)" | Out-Host
+            foreach ($event in @($platformEvent[0]) + $related) {
+                $index++
+                (ConvertTo-FixtureEventText -EventXml $event.ToXml() -Map $map -Index $index) | Out-Host
+            }
+            '=== FIXTURE platform END' | Out-Host
+        }
+        else {
+            'FIXTURE platform: geen gebeurtenis voor een bestand van de Azure Guest Agent' | Out-Host
+        }
+
         $unsignedItem = @($result.unsigned | Where-Object { $_.path -like '*\rise-audit-programs\unsigned.exe' })
         Assert-Equal 1 $unsignedItem.Count 'de tool meldt unsigned.exe als bestand zonder handtekening'
         Assert-Equal 'unsigned' $unsignedItem[0].reason 'reden: ongetekend'
-        $selfSigned = @($result.candidates | Where-Object { $_.signer.publisher -eq 'RISE Audit Test' })
-        Assert-Equal 1 $selfSigned.Count 'de tool meldt de zelf ondertekende uitgever als kandidaat'
+        $selfSignedItem = @($result.unsigned | Where-Object { $_.path -like '*\rise-audit-programs\selfsigned.exe' })
+        Assert-Equal 1 $selfSignedItem.Count 'de tool meldt selfsigned.exe als bestand zonder bruikbare ondertekenaar'
+        Assert-Equal 'self-signed' $selfSignedItem[0].reason 'reden: zelf ondertekend'
+        Assert-Equal 'RISE Audit Test' $selfSignedItem[0].signature.publisher 'de uitgever van het eigen certificaat'
+        $thirdPartyPublisher = ''
         if ($null -ne $thirdParty) {
-            $subject = $thirdParty.Subject
-            $match = [regex]::Match($subject, '(?:^|, )CN=(?<cn>[^,]+)')
-            $publisher = $match.Groups['cn'].Value
-            $others = @($result.candidates | Where-Object { $_.signer.publisher -eq $publisher })
-            Assert-True ($others.Count -ge 1) "de tool meldt de uitgever van het programma van een derde: $publisher"
+            $match = [regex]::Match($thirdParty.Subject, '(?:^|, )CN=(?<cn>[^,]+)')
+            $thirdPartyPublisher = $match.Groups['cn'].Value
+            $others = @($result.candidates | Where-Object { $_.signer.publisher -eq $thirdPartyPublisher })
+            Assert-True ($others.Count -ge 1) "de tool meldt de uitgever van het programma van een derde: $thirdPartyPublisher"
+        }
+
+        # Meting: is de TBS-hash van de tool gelijk aan het CertRoot dat ConfigCI voor hetzelfde bestand schrijft?
+        # Alleen de uitgever en de eerste 16 tekens van de hashes gaan naar het logboek.
+        $compared = 0
+        foreach ($candidate in @($result.candidates)) {
+            if ($compared -ge 4) { break }
+            $existing = @($candidate.observed.files | Where-Object { Test-Path -LiteralPath $_.path -PathType Leaf } | Select-Object -First 1)
+            if ($existing.Count -eq 0) { continue }
+            $compared++
+            try {
+                $inventory = Get-RiseCiFileInventory -Files @($existing[0].path) -Level FilePublisher -NoProductName
+                $roots = @($inventory.Signers | ForEach-Object { [string] $_.RootValue } | Where-Object { $_ })
+                $same = $roots -contains [string] $candidate.signer.certRoot.value
+                ('ConfigCI-vergelijking: ' + $candidate.signer.publisher + ' | tool ' + ([string] $candidate.signer.certRoot.value).Substring(0, 16) + ' | ConfigCI ' +
+                    (($roots | ForEach-Object { $_.Substring(0, [Math]::Min(16, $_.Length)) }) -join ',') + ' | gelijk=' + $same) | Out-Host
+                if ($candidate.signer.publisher -eq $thirdPartyPublisher -and $thirdPartyPublisher -ne '') {
+                    Assert-True $same 'de TBS-hash van de tool is gelijk aan het CertRoot dat ConfigCI voor hetzelfde bestand maakt'
+                }
+            }
+            catch {
+                ('ConfigCI-vergelijking: ' + $candidate.signer.publisher + ' | niet gelukt: ' + $_.Exception.Message) | Out-Host
+                if ($candidate.signer.publisher -eq $thirdPartyPublisher -and $thirdPartyPublisher -ne '') { throw }
+            }
         }
     }
     finally {
