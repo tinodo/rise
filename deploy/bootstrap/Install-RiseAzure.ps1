@@ -513,9 +513,28 @@ function Resolve-RiseFederatedSubject {
             '(?<repo>[^@]+)@(?<repoId>\d+):environment:(?<environment>.+)$'
         )
         $numericOverride = $Override -cmatch $numericPattern
+        # ${...} and -f: PowerShell reads $name:text in a string as a variable
+        # in the drive "name", which is empty, not as $name followed by ":".
         $legacyOverride = $Override -ceq (
-            "repo:$GitHubRepository:environment:$script:EnvironmentName"
+            'repo:{0}:environment:{1}' -f @(
+                $GitHubRepository,
+                $script:EnvironmentName
+            )
         )
+        $immutableProperty = if ($null -ne $OidcConfiguration) {
+            $OidcConfiguration.PSObject.Properties['use_immutable_subject']
+        }
+        if ($legacyOverride -and
+            $null -ne $immutableProperty -and
+            [bool] $immutableProperty.Value) {
+            # With immutable subjects GitHub puts the numeric IDs in the token,
+            # so a subject with names alone never matches it.
+            return [pscustomobject]@{
+                Subject = $null
+                Certain = $false
+                Source = '-FederatedSubject met alleen namen past niet bij een repository die de onveranderlijke vorm met numerieke ID''s gebruikt'
+            }
+        }
         $validOverride = $legacyOverride -or (
             $numericOverride -and
             $Matches.owner -eq $parts[0] -and
