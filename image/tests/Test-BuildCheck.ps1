@@ -54,7 +54,7 @@ function New-CheckContext {
 
     $script:TestHead = $Head
     $script:TestClean = $Clean
-    return New-ImageBuildContext -Config 'image/config/rise-test.json' -Repository 'tinodo/rise' -CommitSha $sha `
+    return New-ImageBuildContext -Config 'image/config/rise-test-aib.json' -Repository 'tinodo/rise' -CommitSha $sha `
         -Ref $Ref -RunId '1234567890' -RunAttempt 1 -WorkDirectory $WorkDirectory -RepositoryRoot (Get-RepositoryRoot) `
         -Bicep { param($File, $Out) [IO.File]::WriteAllText($Out, '{}') } `
         -GitHead { param($Root) $script:TestHead } -GitClean { param($Root) $script:TestClean } `
@@ -386,12 +386,12 @@ try {
         $context = New-CheckContext -WorkDirectory (Join-Path $work 'badconfig')
         $context.Config = 'image/config/bestaat-niet.json'
         $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context -Mode check }
-        Assert-True ($captured.Error -match 'Mislukte controles \(1 van 8\)') 'een controle is mislukt'
+        Assert-True ($captured.Error -match 'Mislukte controles \(1 van 9\)') 'een controle is mislukt (zonder leesbare configuratie geldt de standaardbouwmethode vm, met zeven Azure-controles)'
         Assert-Equal 0 $script:Calls.Count 'geen az-aanroep zonder geldige configuratie'
         $summary = Get-Content -LiteralPath $summaryFile -Raw
         Assert-Equal 'gelukt' (Get-RowState -Summary $summary -NamePattern 'Run: branch, commit en schone werkmap') 'de controle van de run slaagde'
         Assert-Equal 'mislukt' (Get-RowState -Summary $summary -NamePattern 'Configuratie, pakketten, manifest en Bicep \(zonder Azure\)') 'de configuratie is mislukt'
-        Assert-Equal 6 ([regex]::Matches($summary, '(?m)^\| .* \| niet beantwoord \|')).Count 'de Azure-controles zijn niet beantwoord'
+        Assert-Equal 7 ([regex]::Matches($summary, '(?m)^\| .* \| niet beantwoord \|')).Count 'de Azure-controles zijn niet beantwoord'
         Assert-True ($summary.Contains('Zonder geldige configuratie zijn de namen van de groepen niet bekend')) 'met de reden'
     }
 

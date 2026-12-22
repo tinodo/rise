@@ -142,13 +142,15 @@ function Invoke-CheckValidation {
         [System.Collections.IDictionary] $Parameters,
 
         [Parameter(Mandatory)]
-        [string] $WorkDirectory
+        [string] $WorkDirectory,
+
+        [switch] $RemoveParameterFile
     )
 
     if ($GroupExists -ne $true) {
         return [pscustomobject]@{ State = 'niet beantwoord'; Detail = "Overgeslagen: de groep $ResourceGroup bestaat niet of is niet te controleren (zie hierboven). Deze controle maakt geen groep." }
     }
-    $outcome = Test-AzDeploymentTemplate -ResourceGroup $ResourceGroup -Name $Deployment -TemplateFile $TemplateFile -Parameters $Parameters -WorkDirectory $WorkDirectory
+    $outcome = Test-AzDeploymentTemplate -ResourceGroup $ResourceGroup -Name $Deployment -TemplateFile $TemplateFile -Parameters $Parameters -WorkDirectory $WorkDirectory -RemoveParameterFile:$RemoveParameterFile
     if ($outcome.State -eq 'geslaagd') {
         return [pscustomobject]@{ State = 'gelukt'; Detail = 'Azure valideert het sjabloon met deze parameters in de groep. Er is niets gemaakt.' }
     }
@@ -256,7 +258,11 @@ function New-CheckSummaryLine {
         [object[]] $Lock = @(),
 
         [AllowNull()]
-        [string[]] $RoleAction = @()
+        [string[]] $RoleAction = @(),
+
+        # De bouwmethode van de configuratie bepaalt wat de controle niet kan laten zien.
+        [ValidateSet('vm', 'aib')]
+        [string] $BuildMethod = 'aib'
     )
 
     $verdict = Get-CheckVerdict -Check $Check
@@ -301,7 +307,12 @@ function New-CheckSummaryLine {
     $lines.Add('')
     $lines.Add('### Wat deze controle niet laat zien')
     $lines.Add('')
-    $lines.Add('- Of de identiteit van Image Builder (`id-rise-aib`) echt werkt. Haar rechten zijn alleen in een echte build te zien.')
+    if ($BuildMethod -eq 'vm') {
+        $lines.Add('- Of de bouw-VM echt start, of Run Command werkt, of sysprep slaagt en of de capture naar de galleries lukt. Dat laat alleen een echte build zien. De bouw-VM is gevalideerd, maar niet op quotum of beschikbaarheid van de maat.')
+    }
+    else {
+        $lines.Add('- Of de identiteit van Image Builder (`id-rise-aib`) echt werkt. Haar rechten zijn alleen in een echte build te zien.')
+    }
     $lines.Add('- Of schrijven echt lukt. Validate toetst vooraf en is een poging (best effort). Of het de roltoewijzingen van de pipeline herkent, is niet vastgesteld.')
     $lines.Add('- De test-VM en de tests na de build. Het sjabloon test-vm.bicep is niet gevalideerd: het hoort in de resource group van een run, en deze controle maakt geen groep.')
     $lines.Add('- Quotum en beschikbaarheid van VM-maten in de regio.')

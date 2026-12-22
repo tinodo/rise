@@ -121,6 +121,7 @@ function Set-FakeAz {
         DeleteFails = $false
         ProbeNotJson = $false
         FirstBootText = ''
+        Hygiene = $null
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -246,6 +247,14 @@ function Invoke-VmFakeCommand {
                 if ($null -eq $acceptance) { return New-RunCommandAnswer -StdOut (New-AcceptanceText) }
                 if ($acceptance -is [string]) { return New-RunCommandAnswer -StdOut $acceptance }
                 return New-RunCommandAnswer -StdOut (New-AcceptanceText -Pass $acceptance.Pass -Unexpected @($acceptance.Unexpected))
+            }
+            if ($text -match 'RISE-HYGIENE') {
+                $hygiene = $options.Hygiene
+                if ($hygiene -is [string]) { return New-RunCommandAnswer -StdOut $hygiene }
+                $vmNumber = ([string] (Get-OptionValue -Arguments $Arguments -Name '--name')) -replace '\D', ''
+                $values = [ordered]@{ computerName = "RISETEST$vmNumber"; buildAdminListed = $false; users = @(); admins = @(); folders = @(); cdrom = 1 }
+                if ($null -ne $hygiene) { foreach ($key in $hygiene.Keys) { $values[$key] = $hygiene[$key] } }
+                return New-RunCommandAnswer -StdOut ('RISE-HYGIENE ' + ($values | ConvertTo-Json -Compress))
             }
             if ($text -match 'RISE-EVIDENCE') {
                 if ($options.ExportFails) { return New-RunCommandAnswer -StdOut '' -StdErr 'Get-WinEvent : er is geen logboek met die naam' }
@@ -785,7 +794,9 @@ try {
         Assert-Equal 'C:\RISE\bin\acceptance.ps1' $script:VmFake.ScriptTexts[$script:VmFake.ScriptTexts.Count - 1].Trim() 'de aanvalstest is de laatste Run Command-aanroep'
 
         $texts = @($script:VmFake.ScriptTexts | ForEach-Object { $_.Trim() })
-        Assert-Equal 0 @($texts | Where-Object { $_ -notin 'C:\RISE\probe.ps1', 'C:\RISE\bin\acceptance.ps1' }).Count 'in de gehandhaafde ronde draait alleen wat in het image staat'
+        Assert-Equal 0 @($texts | Where-Object { $_ -notin 'C:\RISE\probe.ps1', 'C:\RISE\bin\acceptance.ps1' -and $_ -notmatch 'RISE-HYGIENE' }).Count 'in de gehandhaafde ronde draait alleen wat in het image staat, op de controle van het image na (die is voor Constrained Language Mode geschreven)'
+        Assert-Equal 1 @($texts | Where-Object { $_ -match 'RISE-HYGIENE' }).Count 'een controle van het image per test-VM'
+        Assert-True (@($texts | Where-Object { $_ -match 'RISE-HYGIENE' })[0] -notmatch '\[[A-Za-z.]+\]::') 'de controle van het image gebruikt geen .NET-aanroepen (Constrained Language Mode)'
         Assert-Equal 4 @($texts | Where-Object { $_ -eq 'C:\RISE\probe.ps1' }).Count 'vier probes: drie voor de herstart, een erna'
 
         $parameters = @($script:VmFake.Deployments)
@@ -1184,7 +1195,7 @@ try {
         Assert-Equal 2 $script:VmFake.Deleted 'beide zijn verwijderd'
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'Test-VM 2 \(gallery rise_exam_standby, regio swedencentral\): GESLAAGD') 'de tweede VM in de samenvatting'
-        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -notin 'C:\RISE\probe.ps1', 'C:\RISE\bin\acceptance.ps1' }).Count 'alleen scripts uit het image'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -notin 'C:\RISE\probe.ps1', 'C:\RISE\bin\acceptance.ps1' -and $_ -notmatch 'RISE-HYGIENE' }).Count 'alleen scripts uit het image, op de controle van het image na'
     }
 
     Invoke-ImageTest -Name 'Meer galleries: mislukt de eerste VM, dan wordt de tweede toch getest en blijft de run rood' -Action {
@@ -1237,6 +1248,89 @@ try {
         $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True (-not $result.Passed) 'niet geslaagd'
         Assert-True (($result.Lines -join "`n") -match 'De probe meldt imageversie 2026\.11\.9, maar de build maakte 2026\.12\.2') 'de melding'
+    }
+
+    Invoke-ImageTest -Name 'Controle van het image: elk punt is gemeten of niet gemeten, en een afwijking laat de test mislukken' -Action {
+        $good = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1}'
+        $points = @(Get-TestVmHygienePoint -Output "ruis`n$good`nmeer ruis" -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild')
+        Assert-Equal 5 $points.Count 'vijf punten'
+        Assert-Equal 5 @($points | Where-Object { $_.State -eq 'ok' }).Count 'alles in orde'
+        $cases = @(
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISEBUILD","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1}'; Index = 0; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"ANDER","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1}'; Index = 0; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":true,"users":[],"admins":[],"folders":[],"cdrom":1}'; Index = 1; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":["risesysprep"],"admins":[],"folders":[],"cdrom":1}'; Index = 2; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":["tijdelijk"],"folders":[],"cdrom":1}'; Index = 2; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":["Microsoft.GuestConfiguration.ConfigurationforWindows"],"cdrom":1}'; Index = 3; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":4}'; Index = 4; State = 'afwijking' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":null}'; Index = 4; State = 'niet gemeten' },
+            @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"cdrom":1}'; Index = 3; State = 'niet gemeten' },
+            @{ Json = 'RISE-HYGIENE {"buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1}'; Index = 0; State = 'niet gemeten' })
+        foreach ($case in $cases) {
+            $found = @(Get-TestVmHygienePoint -Output $case.Json -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild')
+            Assert-Equal $case.State $found[$case.Index].State "punt $($case.Index + 1): $($case.Json)"
+        }
+        foreach ($output in '', 'geen sentinel', 'RISE-HYGIENE {kapot') {
+            $none = @(Get-TestVmHygienePoint -Output $output -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild')
+            Assert-Equal 5 @($none | Where-Object { $_.State -eq 'niet gemeten' }).Count "zonder geldige regel is alles niet gemeten: '$output'"
+        }
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ users = @('risesysprep'); folders = @('Microsoft.GuestConfiguration.ConfigurationforWindows') } }
+        $context = New-HookContext -Name 'h1' -AppControlMode 'enforced'
+        $failed = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $failed.Passed) 'een afwijking in het image is een mislukte test: de versie komt niet op de goedgekeurde lijst'
+        $text = $failed.Lines -join "`n"
+        Assert-True ($text -match 'Controle van het image op de test-VM') 'de punten staan in de samenvatting'
+        Assert-True ($text -match 'Computernaam is nieuw: gemeten, in orde' -and $text -match 'gemeten, AFWIJKING') 'per punt gemeten of afwijking'
+        Assert-True ($text -match 'onverwacht: gebruiker risesysprep' -and $text -match 'map\(pen\) uit het image: Microsoft\.GuestConfiguration\.ConfigurationforWindows') 'de namen van de afwijking'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM wordt toch verwijderd'
+        $scriptText = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'RISE-HYGIENE' })[0]
+        Assert-True ($scriptText -match "\`$buildAdmin = 'risebuilder'" -and $scriptText -match "'riseadmin'") 'het script kent het bouwaccount en het account van de test-VM'
+        Assert-True ($scriptText -match "Get-Date -Date '2026-12-2[0-9]T[0-9:]+Z'") 'een map telt alleen als hij ouder is dan de uitrol van de VM'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = 'geen regel van het script' }
+        $context = New-HookContext -Name 'h2' -AppControlMode 'enforced'
+        $unknown = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $unknown.Passed 'niet gemeten is geen afwijking: de test slaagt'
+        $unknownText = $unknown.Lines -join "`n"
+        Assert-Equal 5 ([regex]::Matches($unknownText, 'NIET gemeten')).Count 'vijf punten niet gemeten'
+        Assert-True ($unknownText -match 'Een deel van de controle van het image is niet gemeten') 'met een waarschuwing'
+
+        $settings = Get-PostBuildSettings -Config $context.Config
+        $withExtra = [pscustomobject]@{ AllowedLocalUsers = @('examenbeheer') }
+        $lines = @(New-TestVmHygieneLine -BuildAdminName 'risebuilder' -AllowedUser @('Administrator', 'riseadmin', 'examenbeheer') -DeployedUtc ([datetime]::Parse('2026-12-22T10:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)))
+        Assert-True (($lines -join "`n") -match "\`$allowed = @\('Administrator','riseadmin','examenbeheer'\)") 'wat de configuratie toestaat gaat naar het script'
+        Assert-True (@($lines | Where-Object { $_ -match '\[[A-Za-z.]+\]::|New-Object|Add-Type|\.Invoke\(' }).Count -eq 0) 'geen .NET-aanroepen: het script draait ook onder Constrained Language Mode'
+        Assert-Equal 0 @($settings.AllowedLocalUsers).Count 'standaard staat geen extra lokale gebruiker toe'
+        Assert-Equal 'examenbeheer' (Get-PostBuildSettings -Config ([pscustomobject]@{ galleries = @([pscustomobject]@{ name = 'g' }); postBuild = [pscustomobject]@{ allowedLocalUsers = @('examenbeheer') } })).AllowedLocalUsers[0] 'allowedLocalUsers komt uit de configuratie'
+    }
+
+    Invoke-ImageTest -Name 'Controle van het image: het script draait in Windows PowerShell 5.1, ook onder Constrained Language Mode, en geeft geldige JSON' -Action {
+        $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if (-not (Test-Path -LiteralPath $powershell)) {
+            'SKIP: Windows PowerShell 5.1 ontbreekt op deze machine.' | Out-Host
+            return
+        }
+        $directory = Join-Path $work 'hygiene-local'
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+        $lines = @(New-TestVmHygieneLine -BuildAdminName 'risebuilder' -AllowedUser @('Administrator', 'DefaultAccount', 'Guest', 'WDAGUtilityAccount', 'riseadmin') -DeployedUtc ([datetime]::UtcNow.AddDays(-400)))
+        $file = Join-Path $directory 'hygiene.ps1'
+        [IO.File]::WriteAllText($file, (($lines -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $output = @(& $powershell -NoProfile -ExecutionPolicy Bypass -Command "`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'; Write-Output ('mode=' + `$ExecutionContext.SessionState.LanguageMode); & '$file'" 2>&1 | ForEach-Object { $_.ToString() })
+        }
+        finally {
+            $ErrorActionPreference = $previous
+        }
+        Assert-True ($output -contains 'mode=ConstrainedLanguage') 'de sessie draait in Constrained Language Mode'
+        $line = @($output | Where-Object { $_ -match '^RISE-HYGIENE \{' })
+        Assert-Equal 1 $line.Count "het script geeft een regel RISE-HYGIENE: $($output -join ' | ')"
+        $found = @(Get-TestVmHygienePoint -Output $line[0] -ExpectedComputerName $env:COMPUTERNAME -BuildComputerName 'risebuild')
+        Assert-Equal 'ok' $found[0].State 'de computernaam van deze machine is gelezen'
+        Assert-True ($found[3].State -ne 'niet gemeten') 'de map met extensies is gelezen (ook als hij niet bestaat)'
+        Assert-True ($found[1].State -ne 'niet gemeten' -and $found[2].State -ne 'niet gemeten') 'de lokale gebruikers en de groep Administrators zijn gelezen'
     }
 }
 finally {

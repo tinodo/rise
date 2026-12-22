@@ -195,11 +195,11 @@ Invoke-ImageTest -Name 'Scripts: Invoke-ImageBuild.ps1 draait als eigen proces e
         $shims = $setup.Shims
         $script = $setup.Script
         $work = Join-Path $workspace 'work'
-        $common = @('-File', $script, '-Config', 'image/config/rise-test.json', '-Repository', 'tinodo/rise', '-RunId', '1234567890', '-WorkDirectory', $work)
+        $common = @('-File', $script, '-Config', 'image/config/rise-test-aib.json', '-Repository', 'tinodo/rise', '-RunId', '1234567890', '-WorkDirectory', $work)
 
         $run = Invoke-ChildPwsh -Arguments ($common + @('-CommitSha', $head, '-PreflightOnly')) -PathPrefix $shims
         Assert-Equal 0 $run.ExitCode "de controles zonder Azure slagen: $($run.Text)"
-        Assert-True ($run.Text -match 'Configuratie: rise-test\.json') 'de configuratie is gelezen'
+        Assert-True ($run.Text -match 'Configuratie: rise-test-aib\.json') 'de configuratie is gelezen'
         Assert-True ($run.Text -match 'Pakket rise-testapp voldoet aan de toets') 'het pakket is getoetst'
         Assert-True ($run.Text -match 'Manifest: [1-9][0-9]* bestanden') 'het manifest heeft bestanden'
         Assert-True ($run.Text -match 'Parameters gecontroleerd voor resource group rg-riseproof-image-1234567890') 'de parameters zijn gemaakt'
@@ -271,7 +271,7 @@ Invoke-ImageTest -Name 'Scripts: Invoke-ImageBuild.ps1 -Mode check draait als ei
         $summaryFile = Join-Path $workspace 'summary.md'
         $environment = @{ AZURE_SUBSCRIPTION_ID = $subscription; GITHUB_STEP_SUMMARY = $summaryFile; RISE_DISK_CONTROLLERS = $null }
         $work = Join-Path $workspace 'work'
-        $arguments = @('-File', $setup.Script, '-Config', 'image/config/rise-test.json', '-Repository', 'tinodo/rise', '-RunId', '1234567890',
+        $arguments = @('-File', $setup.Script, '-Config', 'image/config/rise-test-aib.json', '-Repository', 'tinodo/rise', '-RunId', '1234567890',
             '-WorkDirectory', $work, '-Ref', 'refs/heads/main', '-Mode', 'check')
 
         $run = Invoke-ChildPwsh -Arguments ($arguments + @('-CommitSha', $setup.Head)) -Environment $environment -PathPrefix $setup.Shims

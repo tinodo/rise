@@ -1,0 +1,962 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+$buildRoot = Join-Path (Get-ImageRoot) 'build'
+. (Join-Path $buildRoot 'Invoke-ImageBuild.ps1')
+. (Join-Path $buildRoot 'Invoke-ImageCleanup.ps1')
+
+$subscription = '00000000-0000-0000-0000-000000000101'
+$sha = ('a' * 40)
+$runGroup = 'rg-riseproof-image-1234567890'
+$windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$baseTime = [datetime]::Parse('2026-12-22T08:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+
+# --- Een nep-az met een VM die onthoudt wat er met hem gebeurt. Er gaat niets naar Azure en alle wachttijden zijn nep. ---
+
+function Get-OptionValue {
+    param([object[]] $Arguments, [string] $Name)
+    $index = [array]::IndexOf(@($Arguments), $Name)
+    if ($index -lt 0) { return $null }
+    return $Arguments[$index + 1]
+}
+
+function New-Answer {
+    param([string] $Json = '', [int] $ExitCode = 0, [string] $Error = '')
+    return [pscustomobject]@{
+        ExitCode = $ExitCode
+        StdOut = $(if ($Json) { @($Json) } else { @() })
+        StdErr = $(if ($Error) { @($Error) } else { @() })
+    }
+}
+
+function Get-BootText {
+    param([int] $Number)
+    # De boottijd in ticks, zoals het omhulsel hem schrijft: een datumtekst zou ConvertFrom-Json in een datum veranderen.
+    return [string] ([datetime]::new(2026, 12, 22, 7, 0, 0, [DateTimeKind]::Utc)).AddMinutes($Number).Ticks
+}
+
+# Het antwoord van een Run Command die klaar is: de laatste regels van het omhulsel (RISE-BOOT, RISE-STEP en EXIT=) en wat het script zelf meldde.
+function New-RunText {
+    param([string] $Label, [int] $Code = 0, [string[]] $Extra = @(), [string] $BootStart, [string] $BootEnd, [switch] $NoExit)
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in $Extra) { $lines.Add($line) }
+    $lines.Add("RISE-BOOT {""start"":""$BootStart"",""end"":""$BootEnd""}")
+    $lines.Add("RISE-STEP {""name"":""$Label"",""exit"":$Code}")
+    if (-not $NoExit) { $lines.Add("EXIT=$Code") }
+    return ($lines -join "`n")
+}
+
+function Get-FakeRunResult {
+    param([object] $Record)
+
+    $vm = $script:Vm
+    $o = $vm.Options
+    $label = $Record.Label
+    $now = Get-BootText -Number $vm.Boot
+    $start = $Record.BootAtStart
+    if ($label -eq $o.InterruptLabel) {
+        return @{ State = 'Failed'; ExitCode = $null; Output = "bezig met $label"; Error = '' }
+    }
+    if ($label -eq $o.FailLabel) {
+        return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra @('FOUT: de stap faalde') -BootStart $start -BootEnd $now); Error = '' }
+    }
+    if ($label -eq $o.MissingExit) {
+        return @{ State = 'Succeeded'; ExitCode = 0; Output = (New-RunText -Label $label -BootStart $start -BootEnd $now -NoExit); Error = '' }
+    }
+    $extra = [System.Collections.Generic.List[string]]::new()
+    if ($label -match '^windows-update, pass (?<n>[0-9]+)$') {
+        $pass = [int] $Matches['n']
+        $report = @($o.WuPasses)[[math]::Min($pass - 1, @($o.WuPasses).Count - 1)]
+        if ($o.WuNoSentinel) { $extra.Add('geen sentinel') }
+        else { $extra.Add(('RISE-WU {"installed":' + $report.installed + ',"failed":' + $report.failed + ',"remaining":' + $report.remaining + ',"rebootRequired":' + ([string] $report.reboot).ToLowerInvariant() + '}')) }
+    }
+    elseif ($label -eq 'prepare-capture') {
+        switch ($o.Capture) {
+            'ok' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}') }
+            'notok' { $extra.Add('RISE-CAPTURE {"ok":false,"state":"IMAGE_STATE_COMPLETE"}') }
+            'wrongstate' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_COMPLETE"}') }
+            default { $extra.Add('sysprep gestart') }
+        }
+        if ($o.AddExtensionAfterCapture) { $vm.Extensions.Add($o.AddExtensionAfterCapture) }
+    }
+    elseif ($label -match '^mappen van extensies') {
+        $left = @($o.FoldersLeft)[[math]::Min($vm.FolderChecks, @($o.FoldersLeft).Count - 1)]
+        $vm.FolderChecks++
+        $extra.Add("RISE-FOLDERS {""left"":$left}")
+    }
+    $vm.Executed.Add($label)
+    return @{ State = 'Succeeded'; ExitCode = 0; Output = (New-RunText -Label $label -Extra @($extra) -BootStart $start -BootEnd $now); Error = '' }
+}
+
+function New-VmFake {
+    param([hashtable] $Options = @{})
+
+    $defaults = @{
+        WuPasses = @(@{ installed = 3; failed = 0; remaining = 0; reboot = $true }, @{ installed = 0; failed = 0; remaining = 0; reboot = $false })
+        WuNoSentinel = $false
+        AgentNotReadyAfterRestart = 1
+        ForeignExtensions = @('AzurePolicyforWindows')
+        Reappear = 0
+        AddExtensionAfterCapture = ''
+        FoldersLeft = @(0)
+        Capture = 'ok'
+        FailLabel = ''
+        InterruptLabel = ''
+        MissingExit = ''
+        UnplannedRestartBefore = ''
+        RestartKeepsBoot = $false
+        NeverTerminal = ''
+        CreateFails = ''
+        SecurityType = ''
+        VersionFails = ''
+        VersionPolls = 2
+        ReplicationNotReported = $false
+        VersionCreateFails = ''
+        Generation = 'V2'
+        DeallocatePolls = 1
+        PowerStateAfterCapture = 'PowerState/running'
+        DeleteVmFails = $false
+    }
+    foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
+    $script:Vm = [pscustomobject]@{
+        Options = $defaults
+        Boot = 1
+        AgentNotReady = 0
+        PowerState = 'PowerState/running'
+        Generalized = $false
+        Exists = $false
+        Extensions = [System.Collections.Generic.List[string]]::new()
+        ListCallsSinceDelete = 0
+        PendingReappear = [System.Collections.Generic.List[string]]::new()
+        ReappearLeft = [int] $defaults.Reappear
+        RunCommands = @{}
+        Executed = [System.Collections.Generic.List[string]]::new()
+        RunCreates = 0
+        RunDeletes = 0
+        Restarts = 0
+        FolderChecks = 0
+        DeallocateCalls = 0
+        DeallocPolls = 0
+        Versions = [ordered]@{}
+        VersionArgs = [System.Collections.Generic.List[object]]::new()
+        Passwords = [System.Collections.Generic.List[string]]::new()
+        Deployments = [System.Collections.Generic.List[object]]::new()
+        Groups = @{ 'rg-rise-gallery-primary' = $true; 'rg-rise-gallery-standby' = $true; 'rg-rise-aib-we' = $true }
+        Order = [System.Collections.Generic.List[string]]::new()
+        ScriptTexts = [System.Collections.Generic.List[string]]::new()
+    }
+    foreach ($name in @($defaults.ForeignExtensions)) { $script:Vm.Extensions.Add($name) }
+}
+
+function Set-FakeAz {
+    $script:Calls = [System.Collections.Generic.List[string]]::new()
+    $script:CallArgs = [System.Collections.Generic.List[object]]::new()
+    Set-AzSafeRunner -Runner {
+        param($Arguments)
+        $words = @($Arguments | Where-Object { $_ -notlike '-*' } | Select-Object -First 3)
+        $command = if ($words.Count -ge 3 -and ($words[0] -in 'deployment', 'image', 'sig' -or ($words[0] -eq 'vm' -and $words[1] -in 'run-command', 'extension', 'image'))) { $words -join ' ' } else { ($words | Select-Object -First 2) -join ' ' }
+        $script:Calls.Add($command)
+        $script:CallArgs.Add(@($Arguments))
+        $script:Vm.Order.Add($command)
+        $answer = Invoke-FakeCommand -Command $command -Arguments @($Arguments)
+        if ($null -eq $answer) { $answer = [pscustomobject]@{ ExitCode = 0; StdOut = @(); StdErr = @() } }
+        $answer
+    }
+}
+
+function Get-ExtensionJson {
+    param([switch] $InstanceView)
+
+    $vm = $script:Vm
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($name in $vm.Extensions) {
+        if ($InstanceView) { $items.Add([ordered]@{ name = $name; type = "Microsoft.Fake.$name" }) }
+        else { $items.Add([ordered]@{ name = $name; publisher = 'Microsoft.Fake'; typePropertiesType = $name }) }
+    }
+    if ($InstanceView) { $items.Add([ordered]@{ name = 'RunCommandWindows'; type = 'Microsoft.CPlat.Core.RunCommandWindows' }) }
+    else { $items.Add([ordered]@{ name = 'RunCommandWindows'; publisher = 'Microsoft.CPlat.Core'; typePropertiesType = 'RunCommandWindows' }) }
+    return (ConvertTo-Json -InputObject @($items) -Depth 4 -Compress)
+}
+
+function Invoke-FakeCommand {
+    param([string] $Command, [object[]] $Arguments)
+
+    $vm = $script:Vm
+    $o = $vm.Options
+    switch ($Command) {
+        'provider show' { return New-Answer -Json 'Registered' }
+        'group list' { return New-Answer -Json '[]' }
+        'lock list' { return New-Answer -Json '[{"name":"slot","level":"CanNotDelete"}]' }
+        'monitor activity-log' { return New-Answer -Json '[]' }
+        'resource list' { return New-Answer -Json '[]' }
+        'image builder' { return New-Answer -Json '[]' }
+        'group exists' {
+            $name = Get-OptionValue -Arguments $Arguments -Name '--name'
+            return New-Answer -Json $(if ($vm.Groups.ContainsKey($name) -and $vm.Groups[$name]) { 'true' } else { 'false' })
+        }
+        'group create' { $vm.Groups[(Get-OptionValue -Arguments $Arguments -Name '--name')] = $true; return $null }
+        'group delete' { $vm.Groups[(Get-OptionValue -Arguments $Arguments -Name '--name')] = $false; return $null }
+        'group show' {
+            $name = Get-OptionValue -Arguments $Arguments -Name '--name'
+            if (-not ($vm.Groups.ContainsKey($name) -and $vm.Groups[$name])) { return New-Answer -ExitCode 3 -Error "ERROR: (ResourceGroupNotFound) Resource group '$name' could not be found." }
+            $tags = if ($name -eq $runGroup) { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-run' = '1234567890'; 'rise-created-utc' = '2026-12-22T08:00:00Z'; 'delete-after' = '2026-12-22T16:00:00Z' } }
+            elseif ($name -eq 'rg-rise-aib-we') { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise' } }
+            else { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-purpose' = 'gallery' } }
+            return New-Answer -Json (([ordered]@{ name = $name; managedBy = $null; tags = $tags }) | ConvertTo-Json -Depth 5 -Compress)
+        }
+        'deployment group validate' { return $null }
+        'deployment group create' {
+            $file = ([string] (Get-OptionValue -Arguments $Arguments -Name '--parameters')).TrimStart('@')
+            $parameters = (Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).parameters
+            $vm.Deployments.Add([pscustomobject]@{ Name = (Get-OptionValue -Arguments $Arguments -Name '--name'); Parameters = $parameters; Group = (Get-OptionValue -Arguments $Arguments -Name '--resource-group') })
+            if ($parameters.PSObject.Properties['adminPassword']) {
+                $vm.Passwords.Add([string] $parameters.adminPassword.value)
+                $vm.Exists = $true
+            }
+            return $null
+        }
+        'vm image show' { return New-Answer -Json (([ordered]@{ name = '26200.7462.251207'; generation = $o.Generation }) | ConvertTo-Json -Compress) }
+        'vm get-instance-view' {
+            $query = [string] (Get-OptionValue -Arguments $Arguments -Name '--query')
+            if ($query -match 'vmAgent') {
+                if ($vm.AgentNotReady -gt 0) { $vm.AgentNotReady--; return New-Answer -Json 'Not Ready' }
+                return New-Answer -Json 'Ready'
+            }
+            if ($query -match 'securityProfile') {
+                if ($o.SecurityType -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (BadRequest) niet te lezen' }
+                return New-Answer -Json $o.SecurityType
+            }
+            if ($query -match 'instanceView\.extensions') { return New-Answer -Json (Get-ExtensionJson -InstanceView) }
+            if ($query -match 'PowerState') {
+                if ($vm.PowerState -eq 'PowerState/deallocating') {
+                    $vm.DeallocPolls++
+                    if ($vm.DeallocPolls -ge [int] $o.DeallocatePolls) { $vm.PowerState = 'PowerState/deallocated' }
+                }
+                return New-Answer -Json $vm.PowerState
+            }
+            return New-Answer -Json '{}'
+        }
+        'vm extension list' {
+            if ($vm.PendingReappear.Count -gt 0) {
+                $vm.ListCallsSinceDelete++
+                if ($vm.ListCallsSinceDelete -ge 3 -and $vm.ReappearLeft -gt 0) {
+                    foreach ($name in $vm.PendingReappear) { $vm.Extensions.Add($name) }
+                    $vm.PendingReappear.Clear()
+                    $vm.ReappearLeft--
+                    $vm.ListCallsSinceDelete = 0
+                }
+            }
+            return New-Answer -Json (Get-ExtensionJson)
+        }
+        'vm extension delete' {
+            $name = Get-OptionValue -Arguments $Arguments -Name '--name'
+            [void] $vm.Extensions.Remove($name)
+            if ($vm.ReappearLeft -gt 0) { $vm.PendingReappear.Add($name); $vm.ListCallsSinceDelete = 0 }
+            return $null
+        }
+        'vm restart' {
+            $vm.Restarts++
+            if (-not $o.RestartKeepsBoot) { $vm.Boot++ }
+            $vm.AgentNotReady = [int] $o.AgentNotReadyAfterRestart
+            return $null
+        }
+        'vm run-command create' {
+            $vm.RunCreates++
+            $name = Get-OptionValue -Arguments $Arguments -Name '--name'
+            $file = ([string] (Get-OptionValue -Arguments $Arguments -Name '--script')).TrimStart('@')
+            $text = Get-Content -LiteralPath $file -Raw
+            $vm.ScriptTexts.Add($text)
+            $label = [regex]::Match($text, 'RISE-STEP \{"name":"(?<l>[^"]+)"').Groups['l'].Value
+            if ($label -eq $o.CreateFails) { return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) de VM-agent antwoordt niet' }
+            if (@($vm.RunCommands.Keys).Count -ge 25) { return New-Answer -ExitCode 1 -Error 'ERROR: (OperationNotAllowed) hoogstens 25 Run Commands per VM' }
+            if ($label -eq $o.UnplannedRestartBefore) { $vm.Boot++ }
+            $vm.RunCommands[$name] = [pscustomobject]@{ Name = $name; Label = $label; Polls = 0; BootAtStart = (Get-BootText -Number $vm.Boot); Arguments = @($Arguments); Text = $text }
+            if ($label -eq 'prepare-capture') { $vm.PowerState = $o.PowerStateAfterCapture }
+            return $null
+        }
+        'vm run-command show' {
+            $record = $vm.RunCommands[(Get-OptionValue -Arguments $Arguments -Name '--name')]
+            if ($null -eq $record) { return New-Answer -ExitCode 3 -Error 'ERROR: (ResourceNotFound) niet gevonden' }
+            $record.Polls++
+            if ($record.Label -eq $o.NeverTerminal -or $record.Polls -lt 2) {
+                return New-Answer -Json '{"provisioningState":"Succeeded","instanceView":{"executionState":"Running"}}'
+            }
+            $result = Get-FakeRunResult -Record $record
+            if ($record.Label -eq $o.InterruptLabel) { $vm.Boot++; $vm.AgentNotReady = 1 }
+            $view = [ordered]@{ executionState = $result.State; exitCode = $result.ExitCode; output = $result.Output; error = $result.Error }
+            return New-Answer -Json (([ordered]@{ provisioningState = 'Succeeded'; instanceView = $view }) | ConvertTo-Json -Depth 5 -Compress)
+        }
+        'vm run-command delete' {
+            $vm.RunDeletes++
+            [void] $vm.RunCommands.Remove((Get-OptionValue -Arguments $Arguments -Name '--name'))
+            return $null
+        }
+        'vm deallocate' {
+            $vm.DeallocateCalls++
+            $vm.PowerState = 'PowerState/deallocating'
+            return $null
+        }
+        'vm generalize' {
+            if ($vm.PowerState -ne 'PowerState/deallocated') { return New-Answer -ExitCode 1 -Error 'ERROR: (OperationNotAllowed) de VM is niet gedeallokeerd' }
+            $vm.Generalized = $true
+            return $null
+        }
+        'vm delete' {
+            if ($o.DeleteVmFails) { return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) de VM is bezig' }
+            $vm.Exists = $false
+            return $null
+        }
+        'vm list' { return New-Answer -Json $(if ($vm.Exists) { '["vm-risebuild"]' } else { '[]' }) }
+        'sig image-version list' { return New-Answer -Json '["2026.12.1","2026.11.4"]' }
+        'sig image-version create' {
+            $gallery = Get-OptionValue -Arguments $Arguments -Name '--gallery-name'
+            $vm.VersionArgs.Add(@($Arguments))
+            if ($gallery -eq $o.VersionCreateFails) { return New-Answer -ExitCode 1 -Error 'ERROR: (OperationNotAllowed) de versie kan niet worden gemaakt' }
+            $fromVm = $Arguments -contains '--virtual-machine'
+            $fromVersion = $Arguments -contains '--image-version'
+            if ($fromVm -and -not $vm.Generalized) { return New-Answer -ExitCode 1 -Error 'ERROR: (OperationNotAllowed) de VM is niet gegeneraliseerd' }
+            if ($fromVersion) {
+                $first = @($vm.Versions.Values)[0]
+                if ($null -eq $first -or $first.Polls -lt $first.Needed) { return New-Answer -ExitCode 1 -Error 'ERROR: (OperationNotAllowed) de bronversie is nog niet klaar' }
+                if ((Get-OptionValue -Arguments $Arguments -Name '--replication-mode') -ne 'Full') { return New-Answer -ExitCode 1 -Error 'ERROR: (InvalidParameter) replication mode' }
+            }
+            $regions = @()
+            $at = [array]::IndexOf($Arguments, '--target-regions')
+            for ($i = $at + 1; $i -lt $Arguments.Count -and $Arguments[$i] -notlike '--*'; $i++) { $regions += [string] $Arguments[$i] }
+            $vm.Versions[$gallery] = [pscustomobject]@{ Gallery = $gallery; Polls = 0; Needed = [int] $o.VersionPolls; Regions = @($regions); Fails = ($gallery -eq $o.VersionFails) }
+            return $null
+        }
+        'sig image-version show' {
+            $gallery = Get-OptionValue -Arguments $Arguments -Name '--gallery-name'
+            $record = $vm.Versions[$gallery]
+            if ($null -eq $record) { return New-Answer -ExitCode 3 -Error 'ERROR: (ResourceNotFound) de versie bestaat niet' }
+            $record.Polls++
+            $done = $record.Polls -ge $record.Needed
+            $state = if ($record.Fails -and $done) { 'Failed' } elseif ($done) { 'Succeeded' } else { 'Creating' }
+            $summary = @($record.Regions | ForEach-Object {
+                    $name = ([string] $_ -split '=')[0]
+                    $display = switch ($name) { 'westeurope' { 'West Europe' } 'swedencentral' { 'Sweden Central' } default { $name } }
+                    [ordered]@{ region = $display; state = $(if ($record.Fails -and $done) { 'Failed' } elseif ($done) { 'Completed' } else { 'Replicating' }); progress = 50 }
+                })
+            $document = [ordered]@{ provisioningState = $state }
+            if (-not $o.ReplicationNotReported) {
+                $document['replicationStatus'] = [ordered]@{ aggregatedState = $(if ($state -eq 'Succeeded') { 'Completed' } elseif ($state -eq 'Failed') { 'Failed' } else { 'InProgress' }); summary = $summary }
+            }
+            return New-Answer -Json ($document | ConvertTo-Json -Depth 6 -Compress)
+        }
+        'sig image-version update' { return $null }
+        default { return $null }
+    }
+}
+
+# --- Een kopie van de bouwstenen met de scripts voor de VM die de runtime-bijdrage nog levert (het contract is in de README beschreven) ---
+
+$work = New-TestWorkspace
+$previousSubscription = $env:AZURE_SUBSCRIPTION_ID
+$previousSummary = $env:GITHUB_STEP_SUMMARY
+$previousDisk = $env:RISE_DISK_CONTROLLERS
+$env:AZURE_SUBSCRIPTION_ID = $subscription
+$env:RISE_DISK_CONTROLLERS = ''
+$env:GITHUB_STEP_SUMMARY = ''
+
+function New-VmFixture {
+    $repo = Join-Path $work 'repo'
+    New-Item -ItemType Directory -Path (Join-Path $repo 'image') -Force | Out-Null
+    foreach ($folder in 'bicep', 'build', 'config', 'packs', 'payload', 'policy', 'schemas', 'tools') {
+        $source = Join-Path (Get-ImageRoot) $folder
+        if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $repo "image\$folder") -Recurse }
+    }
+    foreach ($name in 'Update-Windows.ps1', 'Prepare-Capture.ps1') {
+        [IO.File]::WriteAllText((Join-Path $repo "image\build\vm\$name"), "# nep van het contract met de runtime-bijdrage`n")
+    }
+    return $repo
+}
+
+# Een variant van rise-test.json in de kopie, met een wijziging.
+function Set-FixtureConfig {
+    param([string] $Name, [scriptblock] $Change)
+
+    $path = Join-Path $script:Repo "image\config\$Name.json"
+    $config = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'config\rise-test.json') -Raw | ConvertFrom-Json
+    & $Change $config
+    [IO.File]::WriteAllText($path, ($config | ConvertTo-Json -Depth 10))
+    return "image/config/$Name.json"
+}
+
+function New-VmContext {
+    param([string] $Config = 'image/config/rise-test.json', [string] $Directory)
+
+    $script:Now = $baseTime
+    return New-ImageBuildContext -Config $Config -Repository 'tinodo/rise' -CommitSha $sha -Ref 'refs/heads/main' -RunId '1234567890' -RunAttempt 1 `
+        -WorkDirectory (Join-Path $work $Directory) -RepositoryRoot $script:Repo `
+        -Bicep { param($File, $Out) [IO.File]::WriteAllText($Out, '{}') } -GitHead { param($Root) $sha } -GitClean { param($Root) $true } `
+        -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } -Clock { $script:Now = $script:Now.AddSeconds(1); $script:Now }
+}
+
+function New-Session {
+    param([int] $BuildMinutes = 150)
+
+    $script:Now = $baseTime
+    return New-VmBuildSession -ResourceGroup $runGroup -VmName 'vm-risebuild' -Location 'westeurope' -WorkDirectory (Join-Path $work 'session') `
+        -BuildDeadlineUtc $baseTime.AddMinutes($BuildMinutes) -BuildTimeoutMinutes $BuildMinutes `
+        -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } -Clock { $script:Now = $script:Now.AddSeconds(1); $script:Now }
+}
+
+function Invoke-Capture {
+    param([scriptblock] $Action)
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $failure = ''
+    try { & $Action *>&1 | ForEach-Object { $lines.Add($_.ToString()) } } catch { $failure = $_.Exception.Message }
+    return [pscustomobject]@{ Output = ($lines -join "`n"); Error = $failure }
+}
+
+function Assert-Failure {
+    param([scriptblock] $Action, [string] $Pattern, [string] $Message)
+
+    $captured = Invoke-Capture -Action $Action
+    Assert-True ($captured.Error -ne '') "$Message (er kwam geen fout)"
+    Assert-True ($captured.Error -match $Pattern) "$Message (fout '$($captured.Error)' past niet op '$Pattern')"
+}
+
+try {
+    $script:Repo = New-VmFixture
+
+    # --- Het omhulsel van een script op de VM ---
+
+    Invoke-ImageTest -Name 'Omhulsel: een script op de VM eindigt met RISE-BOOT, RISE-STEP en EXIT=<code>; exit, throw en gewoon einde geven de goede code (Windows PowerShell 5.1)' -Action {
+        if (-not (Test-Path -LiteralPath $windowsPowerShell)) { 'SKIP: Windows PowerShell 5.1 ontbreekt op deze machine.' | Out-Host; return }
+        $directory = Join-Path $work 'omhulsel'
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+        $run = {
+            param([string[]] $Line, [string] $Name)
+            $file = Join-Path $directory "$Name.ps1"
+            [IO.File]::WriteAllText($file, (ConvertTo-VmRunScript -Label 'proef, stap 1' -Line $Line), [Text.UTF8Encoding]::new($false))
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { $out = @(& $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $file 2>&1 | ForEach-Object { $_.ToString() }) } finally { $ErrorActionPreference = $previous }
+            [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
+        }
+        $ok = & $run @('Write-Output ''hallo''') 'ok'
+        Assert-Equal 0 $ok.Code 'een gewoon einde geeft 0'
+        Assert-Equal 'EXIT=0' $ok.Output[-1] 'de laatste regel is EXIT=0'
+        Assert-True ($ok.Output -contains 'hallo') 'de uitvoer van de stap staat erin'
+        Assert-True (@($ok.Output | Where-Object { $_ -match '^RISE-BOOT \{"start":"[^"]+","end":"[^"]+"\}$' }).Count -eq 1) 'de boottijd bij begin en einde'
+        Assert-True ($ok.Output -contains 'RISE-STEP {"name":"proef, stap 1","exit":0}') 'het resultaat van de stap'
+        $boot = @($ok.Output | Where-Object { $_ -like 'RISE-BOOT *' })[0] | ForEach-Object { ($_ -replace '^RISE-BOOT ', '') | ConvertFrom-Json }
+        Assert-Equal $boot.start $boot.end 'de boottijd is gelijk: de VM is niet herstart'
+
+        $exit = & $run @('Write-Output ''voor'' ', 'exit 7', 'Write-Output ''na''') 'exit'
+        Assert-Equal 7 $exit.Code 'exit 7 in de stap geeft 7'
+        Assert-Equal 'EXIT=7' $exit.Output[-1] 'en EXIT=7 als laatste regel'
+        Assert-True (-not ($exit.Output -contains 'na')) 'na exit gebeurt niets meer in de stap, maar het omhulsel schrijft zijn regels wel'
+
+        $thrown = & $run @('throw ''stap kapot''') 'throw'
+        Assert-Equal 1 $thrown.Code 'een fout in de stap geeft 1'
+        Assert-Equal 'EXIT=1' $thrown.Output[-1] 'en EXIT=1 als laatste regel'
+        Assert-True (@($thrown.Output | Where-Object { $_ -like 'FOUT: *stap kapot*' }).Count -eq 1) 'de melding van de fout staat in de uitvoer'
+
+        $callee = Join-Path $directory 'callee.ps1'
+        [IO.File]::WriteAllText($callee, "exit 5`r`n")
+        $nested = & $run @("& '$callee'") 'nested'
+        Assert-Equal 5 $nested.Code 'de afsluitcode van een script dat de stap aanroept, wordt de code van de stap'
+        $silent = & $run @('Write-Output ''stil''') 'silent'
+        Assert-Equal 0 $silent.Code 'een stap zonder exit geeft 0, ook als een eerdere stap 5 gaf (een eigen proces)'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path ([IO.Path]::GetTempPath()) 'rise-run.ps1'))) 'het tijdelijke script is opgeruimd'
+    }
+
+    Invoke-ImageTest -Name 'Omhulsel: een label of een regel die het omhulsel breekt wordt geweigerd; het script is ASCII' -Action {
+        Assert-Throws { ConvertTo-VmRunScript -Label 'a"b' -Line @() } 'label' 'een aanhalingsteken in het label'
+        Assert-Throws { ConvertTo-VmRunScript -Label '' -Line @() } 'label|Cannot|leeg' 'een leeg label'
+        Assert-Throws { ConvertTo-VmRunScript -Label 'x' -Line @('Write-Output 1', '''@') } 'here-string' 'een regel die de here-string sluit'
+        $text = ConvertTo-VmRunScript -Label 'install-payload' -Line @('$m = ''abc''', 'Write-Output $m')
+        Assert-True ($text -notmatch '[^\x00-\x7F]') 'alleen ASCII'
+        Assert-True ($text.EndsWith("EXIT=' + `$code)`nexit `$code`n")) 'het script eindigt met EXIT en exit'
+        Assert-True ($text -notmatch "`r") 'regeleinden zijn LF'
+        $lines = $text -split "`n"
+        Assert-Equal 1 @($lines | Where-Object { $_ -eq '$body = @''' }).Count 'een here-string voor de stap'
+        Assert-Equal 1 @($lines | Where-Object { $_ -eq '''@' }).Count 'die op een eigen regel sluit'
+        $syntax = $null
+        $tokens = $null
+        [void] [System.Management.Automation.Language.Parser]::ParseInput($text, [ref] $tokens, [ref] $syntax)
+        Assert-Equal 0 @($syntax).Count 'het omhulsel is geldige PowerShell'
+    }
+
+    Invoke-ImageTest -Name 'Download: de controlesom van een bestand voor de VM wordt gecontroleerd, een mismatch stopt de stap en een mislukte download wordt opnieuw geprobeerd (Windows PowerShell 5.1)' -Action {
+        if (-not (Test-Path -LiteralPath $windowsPowerShell)) { 'SKIP: Windows PowerShell 5.1 ontbreekt op deze machine.' | Out-Host; return }
+        $directory = Join-Path $work 'download'
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+        $content = "Write-Output 'payload'`n"
+        $good = Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($content))
+        $uri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/Install-Payload.ps1"
+        $run = {
+            param([string] $Sha, [string] $Mode, [string] $Name)
+            $destination = Join-Path $directory "$Name.ps1"
+            $shadow = @(
+                '$script:Attempts = 0',
+                'function Start-Sleep { param($Seconds) }',
+                'function Invoke-WebRequest {',
+                '    param([switch] $UseBasicParsing, $Uri, $OutFile)',
+                '    $script:Attempts++',
+                "    if ('$Mode' -eq 'fail') { throw 'netwerk weg' }",
+                "    if ('$Mode' -eq 'flaky' -and `$script:Attempts -lt 3) { throw 'netwerk weg' }",
+                "    [IO.File]::WriteAllText(`$OutFile, `"Write-Output 'payload'``n`")",
+                '}') -join "`n"
+            $script = $shadow + "`n" + (ConvertTo-VmRunScript -Label 'file-install-payload' -Line @(ConvertTo-VmDownloadLine -SourceUri $uri -Sha256 $Sha -Destination $destination)) + "`n"
+            $file = Join-Path $directory "$Name.run.ps1"
+            [IO.File]::WriteAllText($file, $script, [Text.UTF8Encoding]::new($false))
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { $out = @(& $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $file 2>&1 | ForEach-Object { $_.ToString() }) } finally { $ErrorActionPreference = $previous }
+            [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out; Destination = $destination }
+        }
+        $match = & $run $good 'ok' 'match'
+        Assert-Equal 0 $match.Code "een bestand met de goede controlesom slaagt: $($match.Output -join ' | ')"
+        Assert-True (Test-Path -LiteralPath $match.Destination) 'het bestand staat op de bestemming'
+        $mismatch = & $run ('0' * 64) 'ok' 'mismatch'
+        Assert-Equal 1 $mismatch.Code 'een andere controlesom stopt de stap'
+        Assert-True (@($mismatch.Output | Where-Object { $_ -like 'FOUT: de SHA-256*' }).Count -eq 1) 'met de melding dat de controlesom niet klopt'
+        Assert-True (-not (Test-Path -LiteralPath $mismatch.Destination)) 'en het bestand wordt weggehaald, zodat het niet wordt uitgevoerd'
+        Assert-Equal 'EXIT=1' $mismatch.Output[-1] 'de laatste regel meldt de mislukking'
+        $flaky = & $run $good 'flaky' 'flaky'
+        Assert-Equal 0 $flaky.Code 'een download die twee keer mislukt en de derde keer lukt, slaagt'
+        Assert-Equal 2 @($flaky.Output | Where-Object { $_ -like 'WAARSCHUWING: de download is mislukt*' }).Count 'met twee waarschuwingen'
+        $down = & $run $good 'fail' 'down'
+        Assert-Equal 1 $down.Code 'drie mislukte downloads stoppen de stap'
+        Assert-True (@($down.Output | Where-Object { $_ -like 'FOUT: het bestand is niet gedownload*' }).Count -eq 1) 'met de melding dat het niet is gedownload'
+        Assert-Throws { ConvertTo-VmDownloadLine -SourceUri 'https://example.com/x.ps1' -Sha256 $good -Destination 'C:\x.ps1' } 'raw\.githubusercontent' 'alleen raw.githubusercontent.com'
+        Assert-Throws { ConvertTo-VmDownloadLine -SourceUri "https://raw.githubusercontent.com/tinodo/rise/main/x.ps1" -Sha256 $good -Destination 'C:\x.ps1' } 'commit-SHA' 'alleen op een volledige commit'
+        Assert-Throws { ConvertTo-VmDownloadLine -SourceUri $uri -Sha256 'abc' -Destination 'C:\x.ps1' } 'controlesom' 'een controlesom van 64 tekens'
+    }
+
+    Invoke-ImageTest -Name 'Uitvoer: de laatste regels, de sentinelregels en de twee vormen van het antwoord van az' -Action {
+        Assert-Equal 'a' (Get-VmSentinel -Output "x`nRISE-WU {""a"":""x""}`ny`nRISE-WU {""a"":""a""}" -Name 'WU').a 'de laatste regel met het voorvoegsel telt'
+        Assert-True ($null -eq (Get-VmSentinel -Output 'RISE-WU {kapot' -Name 'WU')) 'ongeldige JSON is geen resultaat'
+        Assert-True ($null -eq (Get-VmSentinel -Output $null -Name 'WU')) 'zonder uitvoer geen resultaat'
+        $tail = @(Get-VmOutputTail -Text ((1..30 | ForEach-Object { "regel $_" }) -join "`n") -MaxLines 5)
+        Assert-Equal 5 $tail.Count 'hoogstens vijf regels'
+        Assert-Equal 'regel 30' $tail[-1] 'de laatste regel staat er altijd bij'
+        $odd = @(Get-VmOutputTail -Text "caf$([char] 0x00e9) $subscription $('x' * 400)")
+        Assert-True ($odd[0] -notmatch '[^\x20-\x7E]' -and $odd[0] -notmatch [regex]::Escape($subscription) -and $odd[0].Length -lt 260) 'ASCII, zonder ID en ingekort'
+
+        $flat = '{"provisioningState":"Succeeded","instanceView":{"executionState":"Succeeded","exitCode":0,"output":"EXIT=0","error":""}}'
+        $nested = '{"properties":{"provisioningState":"Succeeded","instanceView":{"executionState":"Failed","exitCode":3,"output":"EXIT=3","error":"x"}}}'
+        $a = ConvertFrom-VmRunCommandAnswer -Raw $flat
+        Assert-True ($a.State -eq 'Succeeded' -and $a.ExitCode -eq 0 -and $a.Output -eq 'EXIT=0') 'de platte vorm'
+        $b = ConvertFrom-VmRunCommandAnswer -Raw $nested
+        Assert-True ($b.State -eq 'Failed' -and $b.ExitCode -eq 3 -and $b.Error -eq 'x') 'de vorm met properties'
+        Assert-Equal 'Pending' (ConvertFrom-VmRunCommandAnswer -Raw '{"provisioningState":"Creating"}').State 'zonder instance view is de staat Pending'
+        Assert-Equal 'ProvisioningFailed' (ConvertFrom-VmRunCommandAnswer -Raw '{"provisioningState":"Failed"}').State 'een mislukte provisioning is een eindstaat'
+        Assert-Equal 'Pending' (ConvertFrom-VmRunCommandAnswer -Raw 'geen json').State 'onleesbaar is Pending'
+    }
+
+    # --- Run Command ---
+
+    Invoke-ImageTest -Name 'Run Command: inline via een bestand, asynchroon en met een eigen tijdslimiet; elke Run Command wordt na het lezen verwijderd; nooit een URL of een blob' -Action {
+        New-VmFake
+        Set-FakeAz
+        $session = New-Session
+        $result = Invoke-VmScript -Session $session -Label 'proef' -Line @('Write-Output 1') -MaxMinutes 10
+        Assert-True ($result.ExitLine -eq 0 -and $result.ExitCode -eq 0 -and $result.State -eq 'Succeeded') 'de stap slaagt'
+        $create = @($script:CallArgs[[array]::IndexOf(@($script:Calls), 'vm run-command create')])
+        Assert-True (@($create | Where-Object { $_ -like '@*' }).Count -eq 1) 'het script gaat via een bestand (--script @bestand)'
+        Assert-Equal 'true' (Get-OptionValue -Arguments $create -Name '--async-execution') 'asynchroon: de aanroep wacht niet op het script'
+        Assert-True ($create -contains '--no-wait') 'en wacht ook niet op de uitrol'
+        Assert-Equal '600' (Get-OptionValue -Arguments $create -Name '--timeout-in-seconds') 'een eigen tijdslimiet van tien minuten'
+        Assert-Equal 'rise-step-001' (Get-OptionValue -Arguments $create -Name '--name') 'een eigen naam per Run Command'
+        foreach ($forbidden in '--script-uri', '--output-blob-uri', '--error-blob-uri', '--command-id') {
+            Assert-True (-not ($create -contains $forbidden)) "geen $forbidden"
+        }
+        $order = @($script:Calls | Where-Object { $_ -like 'vm run-command*' })
+        Assert-Equal 'vm run-command create' $order[0] 'eerst maken'
+        Assert-Equal 'vm run-command delete' $order[-1] 'dan verwijderen'
+        Assert-True (@($order | Where-Object { $_ -eq 'vm run-command show' }).Count -ge 2) 'de staat wordt gelezen tot er een eindstaat is'
+        Assert-Equal 1 $script:Vm.RunDeletes 'de Run Command is verwijderd'
+        Assert-Equal 0 @($script:Vm.RunCommands.Keys).Count 'er staat er geen meer op de VM'
+        $delete = @($script:CallArgs[[array]::LastIndexOf(@($script:Calls), 'vm run-command delete')])
+        Assert-True ($delete -contains '--yes') 'zonder vraag'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath (Join-Path $session.WorkDirectory 'vmbuild') -File).Count 'het scriptbestand is weg'
+        Assert-True ($script:Vm.ScriptTexts[0] -match 'RISE-STEP \{"name":"proef"') 'het script bevat het omhulsel'
+
+        # Er bestaan hoogstens 25 per VM: veertig stappen na elkaar slagen, omdat elke Run Command wordt verwijderd.
+        for ($i = 0; $i -lt 40; $i++) { [void] (Invoke-VmScript -Session $session -Label "stap $i" -Line @('Write-Output 1') -MaxMinutes 5) }
+        Assert-Equal 41 $script:Vm.RunCreates 'eenenveertig Run Commands in totaal'
+        Assert-Equal 41 $script:Vm.RunDeletes 'allemaal verwijderd'
+    }
+
+    Invoke-ImageTest -Name 'Run Command: een stap slaagt alleen met staat Succeeded, afsluitcode 0 en EXIT=0; elke andere uitkomst stopt de build, met de laatste regels van de VM, en de Run Command wordt toch verwijderd' -Action {
+        $cases = @(
+            @{ Options = @{ FailLabel = 'proef' }; Pattern = 'staat Failed, afsluitcode 1, EXIT=1'; Tail = 'FOUT: de stap faalde' },
+            @{ Options = @{ MissingExit = 'proef' }; Pattern = 'onderbroken: de uitvoer eindigt niet met EXIT'; Tail = 'RISE-STEP' },
+            @{ Options = @{ InterruptLabel = 'proef' }; Pattern = 'onderbroken.*mogelijk herstart'; Tail = 'bezig met proef' },
+            @{ Options = @{ NeverTerminal = 'proef' }; Pattern = 'zonder eindstaat na 2 minuten'; Tail = $null },
+            @{ Options = @{ CreateFails = 'proef' }; Pattern = 'kon niet starten'; Tail = $null })
+        foreach ($case in $cases) {
+            New-VmFake -Options $case.Options
+            Set-FakeAz
+            $session = New-Session
+            $maximum = if ($case.Options.ContainsKey('NeverTerminal')) { 2 } else { 10 }
+            $captured = Invoke-Capture -Action { Invoke-VmScript -Session $session -Label 'proef' -Line @('Write-Output 1') -MaxMinutes $maximum }
+            Assert-True ($captured.Error -match $case.Pattern) "$($case.Pattern): $($captured.Error)"
+            if ($case.Tail) { Assert-True ($captured.Output -match [regex]::Escape($case.Tail)) "het log toont de laatste regels van de VM: $($case.Tail)" }
+            if (-not $case.Options.ContainsKey('CreateFails')) {
+                Assert-Equal 1 $script:Vm.RunDeletes "de Run Command is toch verwijderd: $($case.Pattern)"
+            }
+        }
+        New-VmFake
+        Set-FakeAz
+        $session = New-Session
+        Assert-Failure -Action { Invoke-VmRunCommand -Session $session -ScriptText "Write-Output '$([char] 0x00e9)'" -TimeoutMinutes 5 -Label 'x' } 'ASCII' 'een script met tekens buiten ASCII'
+        Assert-Failure -Action { Invoke-VmRunCommand -Session $session -ScriptText ('x' * 200001) -TimeoutMinutes 5 -Label 'x' } 'eigen grens' 'een script dat te groot is'
+        Assert-Equal 0 $script:Vm.RunCreates 'geen van beide bereikte Azure'
+    }
+
+    Invoke-ImageTest -Name 'Herstart: gepland tussen twee Run Commands (az vm restart), daarna een agent die Ready is en een veranderde boottijd; een restart die de boottijd niet verandert, is een fout' -Action {
+        New-VmFake -Options @{ AgentNotReadyAfterRestart = 2 }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        $before = $session.BootTime
+        Assert-Equal (Get-BootText -Number 1) $before 'de boottijd voor de herstart'
+        Invoke-VmRestart -Session $session
+        Assert-Equal 1 $script:Vm.Restarts 'een herstart'
+        Assert-Equal (Get-BootText -Number 2) $session.BootTime 'de nieuwe boottijd is bekend'
+        $restart = [array]::IndexOf(@($script:Calls), 'vm restart')
+        $agentAfter = @(0..($script:Calls.Count - 1) | Where-Object { $_ -gt $restart -and $script:Calls[$_] -eq 'vm get-instance-view' })
+        Assert-True ($agentAfter.Count -ge 3) 'de pipeline wacht na de herstart op een agent die Ready is'
+        $probeAfter = @(0..($script:Calls.Count - 1) | Where-Object { $_ -gt $agentAfter[-1] -and $script:Calls[$_] -eq 'vm run-command create' })
+        Assert-True ($probeAfter.Count -ge 1) 'en pas daarna volgt de boottijd-opdracht'
+        $next = Invoke-VmScript -Session $session -Label 'daarna' -Line @('Write-Output 1') -MaxMinutes 5
+        Assert-Equal (Get-BootText -Number 2) $next.BootStart 'het volgende script draait in de nieuwe boot'
+        Assert-Equal 0 @($script:Vm.Executed | Where-Object { $_ -match 'restart' }).Count 'er draait geen herstart binnen een Run Command'
+        foreach ($text in $script:Vm.ScriptTexts) { Assert-True ($text -notmatch 'Restart-Computer|shutdown|-Restart') 'geen script herstart de VM zelf' }
+
+        New-VmFake -Options @{ RestartKeepsBoot = $true }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        Assert-Failure -Action { Invoke-VmRestart -Session $session } 'na de herstart en [0-9]+ minuten niet klaar met een veranderde boottijd.*niet veranderd' 'zonder veranderde boottijd wacht de pipeline tot de tijd op is'
+
+        New-VmFake -Options @{ RestartKeepsBoot = $false }
+        Set-FakeAz
+        $session = New-Session
+        Assert-True ($session.BootTime -eq '') 'zonder bekende boottijd leest de herstart er eerst een'
+        Invoke-VmRestart -Session $session
+        Assert-Equal (Get-BootText -Number 2) $session.BootTime 'en daarna herstart hij'
+    }
+
+    Invoke-ImageTest -Name 'Onderbreking: een herstart tijdens een Run Command, of tussen twee Run Commands zonder dat de pipeline het deed, laat de stap mislukken' -Action {
+        New-VmFake -Options @{ InterruptLabel = 'stap-a' }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        Assert-Failure -Action { Invoke-VmScript -Session $session -Label 'stap-a' -Line @('Write-Output 1') -MaxMinutes 5 } 'onderbroken.*herstart' 'een herstart tijdens het script: geen EXIT-regel'
+        Assert-Equal 2 $script:Vm.Boot 'de VM is in het echt herstart'
+        Assert-Failure -Action { Invoke-VmScript -Session $session -Label 'stap-b' -Line @('Write-Output 1') -MaxMinutes 5 } 'herstart zonder dat de pipeline dat deed' 'het volgende script ziet een andere boottijd'
+
+        New-VmFake -Options @{ UnplannedRestartBefore = 'stap-c' }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        [void] (Invoke-VmScript -Session $session -Label 'stap-b' -Line @('Write-Output 1') -MaxMinutes 5)
+        Assert-Failure -Action { Invoke-VmScript -Session $session -Label 'stap-c' -Line @('Write-Output 1') -MaxMinutes 5 } 'herstart zonder dat de pipeline dat deed' 'een herstart tussen twee stappen'
+
+        # Het begin- en eindtijdstip van een script moeten gelijk zijn.
+        $session = New-Session
+        New-VmFake
+        Set-FakeAz
+        $text = 'RISE-BOOT {"start":"A","end":"B"}' + "`nEXIT=0"
+        $answer = [pscustomobject]@{ ExitLine = 0; BootStart = 'A'; BootEnd = 'B' }
+        Assert-True ($answer.BootStart -ne $answer.BootEnd) 'de fixture heeft twee verschillende tijden'
+        Assert-Equal 'A' (Get-VmSentinel -Output $text -Name 'BOOT').start 'de sentinel wordt gelezen'
+    }
+
+    # --- Windows Update ---
+
+    $updateStep = [ordered]@{
+        type = 'WindowsUpdate'; name = 'windows-update'; excludeTitles = @('*Preview*', '*Feature update*'); updateLimit = 100; maxPasses = 3
+        sourceUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/Update-Windows.ps1"; sha256Checksum = ('e' * 64); destination = 'C:\Windows\Temp\rise-step-update-windows.ps1'
+    }
+
+    Invoke-ImageTest -Name 'Windows Update: passes met een herstart ertussen tot er niets meer te doen is; het script krijgt de uitsluitingen en de limiet' -Action {
+        New-VmFake
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        $reports = @(Invoke-VmWindowsUpdate -Session $session -Step $updateStep)
+        Assert-Equal 2 $reports.Count 'twee passes'
+        Assert-Equal 3 $reports[0].Installed 'pass 1 installeerde drie updates'
+        Assert-True ($reports[0].RebootRequired -and -not $reports[1].RebootRequired) 'pass 1 vroeg een herstart, pass 2 niet'
+        Assert-Equal 1 $script:Vm.Restarts 'de pipeline herstartte een keer, tussen de passes'
+        Assert-Equal 'windows-update, pass 1,windows-update, pass 2' (@($script:Vm.Executed | Where-Object { $_ -like 'windows-update*' }) -join ',') 'de passes lopen op volgorde'
+        $script1 = @($script:Vm.ScriptTexts | Where-Object { $_ -match 'windows-update, pass 1' })[0]
+        Assert-True ($script1 -match "-Apply -ExcludeTitle '\*Preview\*','\*Feature update\*' -Limit 100") 'de uitsluitingen en de limiet van het sjabloon van Image Builder'
+        Assert-True ($script1 -match 'Get-FileHash' -and $script1 -match [regex]::Escape(('e' * 64))) 'het script wordt met een controlesom opgehaald'
+        Assert-True ($session.Notes -match 'Windows Update: 2 pass' -and $session.Warnings.Count -eq 0) 'de samenvatting krijgt een regel en er is geen waarschuwing'
+
+        New-VmFake -Options @{ WuPasses = @(@{ installed = 5; failed = 1; remaining = 2; reboot = $false }, @{ installed = 2; failed = 0; remaining = 0; reboot = $false }) }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        $reports = @(Invoke-VmWindowsUpdate -Session $session -Step $updateStep)
+        Assert-Equal 2 $reports.Count 'is er na een pass nog iets over zonder herstart, dan volgt een nieuwe pass'
+        Assert-Equal 0 $script:Vm.Restarts 'zonder herstart'
+        Assert-True (($session.Warnings -join ' ') -match 'pass 1: 1 update') 'een update die niet installeerde, is een waarschuwing'
+
+        New-VmFake -Options @{ WuPasses = @(@{ installed = 0; failed = 2; remaining = 2; reboot = $false }) }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        Assert-Failure -Action { Invoke-VmWindowsUpdate -Session $session -Step $updateStep } 'maakt geen voortgang' 'een pass die niets installeert terwijl er nog iets is'
+
+        New-VmFake -Options @{ WuPasses = @(@{ installed = 1; failed = 0; remaining = 0; reboot = $true }) }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        Assert-Failure -Action { Invoke-VmWindowsUpdate -Session $session -Step $updateStep } 'na 3 passes niet klaar' 'hoogstens maxPasses passes'
+        Assert-Equal 3 $script:Vm.Restarts 'elke pass met een herstart kreeg die'
+
+        New-VmFake -Options @{ WuNoSentinel = $true }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        Assert-Failure -Action { Invoke-VmWindowsUpdate -Session $session -Step $updateStep } 'geen regel RISE-WU' 'zonder resultaatregel van Update-Windows.ps1'
+    }
+
+    # --- Extensies van het beleid ---
+
+    Invoke-ImageTest -Name 'Extensies: alles wat niet van ons is gaat via ARM weg, de Run Command-extensie blijft, en er wordt gewacht tot de instance view ze niet meer toont en de agent Ready is' -Action {
+        New-VmFake -Options @{ ForeignExtensions = @('AzurePolicyforWindows', 'MDE.Windows') }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        $outcome = Remove-VmForeignExtension -Session $session -Stage 'voor de pakketten' -FolderCheck warn
+        Assert-Equal 2 @($outcome.Removed).Count 'twee extensies verwijderd'
+        $deletes = @(0..($script:Calls.Count - 1) | Where-Object { $script:Calls[$_] -eq 'vm extension delete' } | ForEach-Object { Get-OptionValue -Arguments $script:CallArgs[$_] -Name '--name' })
+        Assert-Equal 'AzurePolicyforWindows,MDE.Windows' ($deletes -join ',') 'elke extensie van het beleid is verwijderd'
+        Assert-True ($deletes -notcontains 'RunCommandWindows') 'de Run Command-extensie blijft staan'
+        Assert-Equal 0 @($script:Vm.Extensions).Count 'er staat niets van het beleid meer op de VM'
+        $lastDelete = [array]::LastIndexOf(@($script:Calls), 'vm extension delete')
+        $afterwards = @($script:Calls[($lastDelete + 1)..($script:Calls.Count - 1)])
+        Assert-True ($afterwards -contains 'vm get-instance-view') 'daarna leest de pipeline de instance view en de agent'
+        Assert-True (@($script:Vm.Executed | Where-Object { $_ -match 'extensie' }).Count -le 1) 'hoogstens een lezende controle op de VM, nooit een Run Command die verwijdert'
+        Assert-True (($session.Notes -join ' ') -match 'blijft staan \(Run Command\): RunCommandWindows') 'de samenvatting meldt dat onze extensie blijft'
+        foreach ($text in $script:Vm.ScriptTexts) { Assert-True ($text -notmatch 'Remove-AzVMExtension|Remove-VMExtension|Uninstall-|extension delete|Disable-|\.exe.*(uninstall|remove)') 'geen Run Command verwijdert een extensie' }
+
+        New-VmFake -Options @{ ForeignExtensions = @() }
+        Set-FakeAz
+        $session = New-Session
+        $none = Remove-VmForeignExtension -Session $session -Stage 'voor sysprep' -FolderCheck fail
+        Assert-Equal 0 @($none.Removed).Count 'zonder extensie van het beleid gebeurt er niets'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'vm extension delete' }).Count 'geen verwijderopdracht'
+        Assert-Equal 0 $script:Vm.RunCreates 'en geen Run Command'
+    }
+
+    Invoke-ImageTest -Name 'Extensies: een beleid dat de extensie terugzet wordt opnieuw opgeruimd; blijft hij terugkomen, dan stopt de build; mappen die blijven staan stoppen alleen vlak voor sysprep' -Action {
+        New-VmFake -Options @{ Reappear = 1 }
+        Set-FakeAz
+        $session = New-Session
+        $outcome = Remove-VmForeignExtension -Session $session -Stage 'na Prepare-Capture' -FolderCheck none
+        Assert-Equal 2 $outcome.Attempts 'twee keer verwijderd: het beleid zette hem een keer terug'
+        Assert-Equal 0 @($script:Vm.Extensions).Count 'daarna blijft hij weg'
+        Assert-Equal 0 $script:Vm.RunCreates 'na sysprep raakt de pipeline de VM niet aan met een Run Command'
+
+        New-VmFake -Options @{ Reappear = 9 }
+        Set-FakeAz
+        $session = New-Session
+        Assert-Failure -Action { Remove-VmForeignExtension -Session $session -Stage 'na Prepare-Capture' -FolderCheck none } 'steeds terug.*De pipeline legt de VM niet vast en publiceert niets' 'een extensie die terugblijft komen'
+        Assert-Equal 3 @($script:Calls | Where-Object { $_ -eq 'vm extension delete' }).Count 'na drie keer verwijderen geeft de pipeline het op'
+
+        New-VmFake -Options @{ FoldersLeft = @(2) }
+        Set-FakeAz
+        $session = New-Session
+        Assert-Failure -Action { Remove-VmForeignExtension -Session $session -Stage 'voor sysprep' -FolderCheck fail } 'nog 2 map\(pen\).*in het image' 'vlak voor sysprep stoppen mappen met bestanden de build'
+        New-VmFake -Options @{ FoldersLeft = @(2) }
+        Set-FakeAz
+        $session = New-Session
+        $warned = Remove-VmForeignExtension -Session $session -Stage 'voor de pakketten' -FolderCheck warn
+        Assert-Equal 2 $warned.FoldersLeft 'voor de pakketten is het alleen een waarschuwing'
+        Assert-True (($session.Warnings -join ' ') -match '2 map\(pen\)') 'met een waarschuwing'
+        New-VmFake -Options @{ FoldersLeft = @(2, 1, 0) }
+        Set-FakeAz
+        $session = New-Session
+        $late = Remove-VmForeignExtension -Session $session -Stage 'voor sysprep' -FolderCheck fail
+        Assert-Equal 0 $late.FoldersLeft 'mappen die na een poos verdwijnen, zijn geen fout'
+    }
+
+    # --- Vastleggen ---
+
+    $captureSteps = @(ConvertTo-PostPackCustomizer -Step ([pscustomobject]@{ name = 'prepare-capture'; scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/Prepare-Capture.ps1"; sha256Checksum = ('f' * 64); arguments = @() }) -Value @{ appControlMode = 'audit' })
+
+    Invoke-ImageTest -Name 'Vastleggen: Prepare-Capture is het laatste Run Command, de VM sluit niet zelf af, en daarna volgen alleen ARM-opdrachten: deallocate, wachten op deallocated en generalize' -Action {
+        New-VmFake -Options @{ ForeignExtensions = @(); AddExtensionAfterCapture = 'AzurePolicyforWindows' }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        Invoke-VmCapture -Session $session -CaptureStep $captureSteps
+        Assert-Equal 'boottijd,file-prepare-capture,prepare-capture' (@($script:Vm.Executed) -join ',') 'alleen het ophalen en het uitvoeren van Prepare-Capture draaien op de VM (zonder extensies is er geen mappencontrole)'
+        $calls = @($script:Calls)
+        $lastCreate = [array]::LastIndexOf($calls, 'vm run-command create')
+        $after = @($calls[($lastCreate + 1)..($calls.Count - 1)])
+        Assert-True (@($after | Where-Object { $_ -eq 'vm run-command create' }).Count -eq 0) 'na Prepare-Capture draait er geen Run Command meer'
+        $deleteExtension = [array]::IndexOf($calls, 'vm extension delete')
+        $deallocate = [array]::IndexOf($calls, 'vm deallocate')
+        $generalize = [array]::IndexOf($calls, 'vm generalize')
+        Assert-True ($lastCreate -lt $deleteExtension -and $deleteExtension -lt $deallocate -and $deallocate -lt $generalize) 'volgorde: Prepare-Capture, de extensie van het beleid weg, deallocate, generalize'
+        Assert-Equal 'PowerState/deallocated' $script:Vm.PowerState 'de VM staat op deallocated voordat hij wordt gegeneraliseerd'
+        Assert-True ($script:Vm.Generalized) 'gegeneraliseerd'
+        Assert-True ($script:Vm.DeallocPolls -ge 1) 'de pipeline wacht op deallocated'
+        $names = @($session.Timings | ForEach-Object { $_.Name })
+        foreach ($expected in 'extensies-voor-sysprep', 'file-prepare-capture', 'prepare-capture', 'extensies-na-prepare-capture', 'vm-deallocate', 'vm-generalize') {
+            Assert-True ($names -contains $expected) "de duur van $expected staat in de tijdenlijst"
+        }
+        Assert-True ($names -notcontains 'wachten-op-sysprep') 'er wordt niet gewacht op een uitgezette VM: de VM sluit zelf niet af'
+
+        foreach ($case in @(@{ Mode = 'notok' }, @{ Mode = 'wrongstate' }, @{ Mode = 'missing' })) {
+            New-VmFake -Options @{ ForeignExtensions = @(); Capture = $case.Mode; PowerStateAfterCapture = 'PowerState/stopped' }
+            Set-FakeAz
+            $session = New-Session
+            $session.BootTime = Get-VmBootTime -Session $session
+            Assert-Failure -Action { Invoke-VmCapture -Session $session -CaptureStep $captureSteps } 'RISE-CAPTURE.*IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE.*geen bewijs' "capture $($case.Mode): alleen de resultaatregel telt, ook als de VM stilstaat"
+            Assert-Equal 0 $script:Vm.DeallocateCalls "capture $($case.Mode): geen deallocate zonder bewijs"
+            Assert-True (-not $script:Vm.Generalized) "capture $($case.Mode): niet gegeneraliseerd"
+        }
+    }
+
+    # --- De versies in de galleries ---
+
+    $versionConfig = Read-ImageConfig -Path 'image/config/rise-test.json' -CheckPacks
+    $versionScripts = Get-VmBuildScriptInfo -RepositoryRoot $script:Repo -Repository 'tinodo/rise' -CommitSha $sha
+    $manifest = '{"schemaVersion":1,"commit":"' + $sha + '","generatedUtc":"2026-12-21T20:00:00Z","files":[]}'
+    $newParameters = {
+        New-ImageBuildParameters -Config $versionConfig -RunId '1234567890' -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest `
+            -PayloadScriptSha256 ('b' * 64) -PostPackSteps @() -VmScripts $versionScripts -Now $baseTime
+    }
+
+    Invoke-ImageTest -Name 'Versies: de eerste gallery uit de VM, de tweede pas daarna uit de eerste versie (Full), elke versie wacht op Succeeded en op elke doelregio, en excludeFromLatest staat aan' -Action {
+        New-VmFake
+        Set-FakeAz
+        $script:Vm.Generalized = $true
+        $session = New-Session
+        $parameters = & $newParameters
+        $parameters.ArtifactTags['rise-source-version'] = '26200.7462.251207'
+        $sink = [System.Collections.Generic.List[object]]::new()
+        New-VmImageVersion -Session $session -Parameters $parameters -ImageDefinition 'rise-win11-exam' -ExcludeFromLatest $true -WaitMinutes 30 -Sink $sink
+        Assert-Equal 2 $sink.Count 'twee versies'
+        Assert-True ((@($sink | Where-Object { $_.Ok -and $_.State -eq 'Succeeded' -and $_.Version -eq '2026.12.2' }).Count) -eq 2) 'beide zijn gelukt'
+        $creates = @($script:Vm.VersionArgs)
+        Assert-Equal 2 $creates.Count 'twee aanroepen om een versie te maken'
+        $first = $creates[0]
+        $second = $creates[1]
+        Assert-True ($first -contains '--virtual-machine' -and -not ($first -contains '--image-version')) 'de eerste komt uit de VM'
+        Assert-True ((Get-OptionValue -Arguments $first -Name '--virtual-machine') -match '/resourceGroups/rg-riseproof-image-1234567890/providers/Microsoft\.Compute/virtualMachines/vm-risebuild$') 'het ID van de bouw-VM'
+        Assert-Equal 'westeurope' (Get-OptionValue -Arguments $first -Name '--location') 'in de regio van de gallery'
+        $regions = @($first[([array]::IndexOf($first, '--target-regions') + 1)])
+        Assert-Equal 'westeurope=1' $regions[0] 'de bronregio staat in --target-regions, in de vorm regio=aantal'
+        Assert-Equal 'true' (Get-OptionValue -Arguments $first -Name '--exclude-from-latest') 'excludeFromLatest tot de tests slagen'
+        Assert-True ($first -contains '--no-wait') 'de aanroep wacht niet; de pipeline leest de staat zelf'
+        foreach ($tag in @('rise-owner=rise', "rise-commit=$sha", 'rise-image-version=2026.12.2', 'rise-windows=MicrosoftWindowsDesktop/windows-11/win11-25h2-ent', 'rise-source-version=26200.7462.251207')) {
+            Assert-True ($first -contains $tag) "de tag $tag staat op de versie"
+        }
+        Assert-True ($second -contains '--image-version' -and -not ($second -contains '--virtual-machine')) 'de tweede komt uit de eerste versie'
+        Assert-True ((Get-OptionValue -Arguments $second -Name '--image-version') -match '/resourceGroups/rg-rise-gallery-primary/providers/Microsoft\.Compute/galleries/rise_exam_primary/images/rise-win11-exam/versions/2026\.12\.2$') 'het ID van de eerste versie'
+        Assert-Equal 'Full' (Get-OptionValue -Arguments $second -Name '--replication-mode') 'replicatiemodus Full'
+        Assert-Equal 'swedencentral' (Get-OptionValue -Arguments $second -Name '--location') 'in de regio van de tweede gallery'
+        Assert-Equal 'swedencentral=1' @($second[([array]::IndexOf($second, '--target-regions') + 1)])[0] 'de regio van de tweede gallery'
+        Assert-Equal 'true' (Get-OptionValue -Arguments $second -Name '--exclude-from-latest') 'ook de tweede krijgt excludeFromLatest'
+        $createIndexes = @(0..($script:Calls.Count - 1) | Where-Object { $script:Calls[$_] -eq 'sig image-version create' })
+        $shows = @(($createIndexes[0] + 1)..($createIndexes[1] - 1) | Where-Object { $script:Calls[$_] -eq 'sig image-version show' })
+        Assert-True ($shows.Count -ge 2) 'de tweede wordt pas gemaakt als de eerste klaar is'
+    }
+
+    Invoke-ImageTest -Name 'Versies: een versie die Failed raakt, niet gemaakt kan worden of niet op tijd klaar is stopt de build zonder tweede capture; een ontbrekende replicatiestatus is een waarschuwing' -Action {
+        New-VmFake -Options @{ VersionFails = 'rise_exam_primary' }
+        Set-FakeAz
+        $script:Vm.Generalized = $true
+        $session = New-Session
+        $sink = [System.Collections.Generic.List[object]]::new()
+        Assert-Failure -Action { New-VmImageVersion -Session $session -Parameters (& $newParameters) -ImageDefinition 'rise-win11-exam' -ExcludeFromLatest $true -WaitMinutes 30 -Sink $sink } 'niet gelukt: staat Failed' 'een mislukte versie'
+        Assert-Equal 1 @($script:Vm.VersionArgs).Count 'er komt geen tweede versie'
+        Assert-True ($sink.Count -eq 1 -and -not $sink[0].Ok -and $sink[0].State -eq 'Failed') 'de mislukte versie staat in de lijst voor de samenvatting'
+
+        New-VmFake -Options @{ VersionCreateFails = 'rise_exam_primary' }
+        Set-FakeAz
+        $script:Vm.Generalized = $true
+        $sink = [System.Collections.Generic.List[object]]::new()
+        Assert-Failure -Action { New-VmImageVersion -Session (New-Session) -Parameters (& $newParameters) -ImageDefinition 'rise-win11-exam' -ExcludeFromLatest $true -WaitMinutes 30 -Sink $sink } 'kon niet worden gemaakt' 'de aanroep zelf mislukt'
+        Assert-Equal 'niet gestart' $sink[0].State 'de staat in de samenvatting'
+
+        New-VmFake -Options @{ VersionPolls = 100000 }
+        Set-FakeAz
+        $script:Vm.Generalized = $true
+        $session = New-Session -BuildMinutes 60
+        $sink = [System.Collections.Generic.List[object]]::new()
+        Assert-Failure -Action { New-VmImageVersion -Session $session -Parameters (& $newParameters) -ImageDefinition 'rise-win11-exam' -ExcludeFromLatest $true -WaitMinutes 30 -Sink $sink } 'niet klaar binnen de wachttijd.*niet annuleren' 'een versie die te lang duurt'
+
+        New-VmFake -Options @{ ReplicationNotReported = $true }
+        Set-FakeAz
+        $script:Vm.Generalized = $true
+        $session = New-Session
+        $sink = [System.Collections.Generic.List[object]]::new()
+        New-VmImageVersion -Session $session -Parameters (& $newParameters) -ImageDefinition 'rise-win11-exam' -ExcludeFromLatest $true -WaitMinutes 30 -Sink $sink
+        Assert-Equal 2 @($sink | Where-Object { $_.Ok }).Count 'zonder replicatiestatus telt Succeeded'
+        Assert-True (($session.Warnings -join ' ') -match 'geen replicatiestatus') 'met een waarschuwing'
+
+        New-VmFake
+        Set-FakeAz
+        $script:Vm.Generalized = $true
+        $wrong = & $newParameters
+        $wrong.TargetGalleries[0].targetRegions = @([ordered]@{ name = 'northeurope'; replicaCount = 1 })
+        Assert-Failure -Action { New-VmImageVersion -Session (New-Session) -Parameters $wrong -ImageDefinition 'rise-win11-exam' -ExcludeFromLatest $true -WaitMinutes 30 -Sink ([System.Collections.Generic.List[object]]::new()) } 'thuisregio van de bron' 'de regio van de bouw-VM moet in de doelregio''s staan'
+        Assert-Equal 0 @($script:Vm.VersionArgs).Count 'er is niets gemaakt'
+
+        $ok = [pscustomobject]@{ Provisioning = 'Succeeded'; Replication = 'Completed'; Regions = @{ westeurope = 'Completed'; swedencentral = 'Completed' } }
+        Assert-True (Get-AzImageVersionVerdict -State $ok -TargetRegion @('westeurope', 'swedencentral')).Ok 'alle regio''s Completed'
+        $half = [pscustomobject]@{ Provisioning = 'Succeeded'; Replication = 'InProgress'; Regions = @{ westeurope = 'Completed'; swedencentral = 'Replicating' } }
+        Assert-True (-not (Get-AzImageVersionVerdict -State $half -TargetRegion @('westeurope', 'swedencentral')).Done) 'een regio die nog repliceert is niet klaar'
+        $creating = [pscustomobject]@{ Provisioning = 'Creating'; Replication = ''; Regions = @{} }
+        Assert-True (-not (Get-AzImageVersionVerdict -State $creating -TargetRegion @('westeurope')).Done) 'Creating is niet klaar'
+        $regionFailed = [pscustomobject]@{ Provisioning = 'Succeeded'; Replication = 'InProgress'; Regions = @{ westeurope = 'Completed'; swedencentral = 'Failed' } }
+        $verdict = Get-AzImageVersionVerdict -State $regionFailed -TargetRegion @('westeurope', 'swedencentral')
+        Assert-True ($verdict.Done -and $verdict.Failed -and -not $verdict.Ok) 'een mislukte regio is een eindstaat en geen succes'
+    }
+
+    Invoke-ImageTest -Name 'Bouw-VM: het beveiligingstype is standaard (geen Trusted Launch) en de Marketplace-versie is exact en Gen2' -Action {
+        New-VmFake
+        Set-FakeAz
+        $session = New-Session
+        Assert-Equal 'standaard' (Assert-VmStandardSecurity -Session $session) 'zonder securityProfile'
+        New-VmFake -Options @{ SecurityType = 'Standard' }
+        Set-FakeAz
+        Assert-Equal 'standaard' (Assert-VmStandardSecurity -Session (New-Session)) 'expliciet Standard'
+        New-VmFake -Options @{ SecurityType = 'TrustedLaunch' }
+        Set-FakeAz
+        Assert-Failure -Action { Assert-VmStandardSecurity -Session (New-Session) } 'TrustedLaunch.*TrustedLaunchByDefaultPreview' 'een Trusted Launch-VM past niet bij de imagedefinitie en stopt de build'
+        New-VmFake -Options @{ SecurityType = 'ERROR' }
+        Set-FakeAz
+        $session = New-Session
+        Assert-Equal 'niet te lezen' (Assert-VmStandardSecurity -Session $session) 'een type dat niet te lezen is'
+        Assert-True (($session.Warnings -join ' ') -match 'niet te lezen') 'is een waarschuwing'
+
+        New-VmFake
+        Set-FakeAz
+        Assert-Equal '26200.7462.251207' (Get-MarketplaceImageVersion -Windows $versionConfig.windows -Location 'westeurope') 'de exacte versie voor latest'
+        $call = @($script:CallArgs[[array]::IndexOf(@($script:Calls), 'vm image show')])
+        Assert-Equal 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest' (Get-OptionValue -Arguments $call -Name '--urn') 'de urn uit de configuratie'
+        New-VmFake -Options @{ Generation = 'V1' }
+        Set-FakeAz
+        Assert-Failure -Action { Get-MarketplaceImageVersion -Windows $versionConfig.windows -Location 'westeurope' } 'geen Gen2' 'een Gen1-image'
+    }
+}
+finally {
+    Set-AzSafeRunner -Runner $null
+    Reset-AzSafeState
+    $env:AZURE_SUBSCRIPTION_ID = $previousSubscription
+    $env:GITHUB_STEP_SUMMARY = $previousSummary
+    $env:RISE_DISK_CONTROLLERS = $previousDisk
+    Remove-TestWorkspace -Path $work
+}
+
+Write-TestSummary

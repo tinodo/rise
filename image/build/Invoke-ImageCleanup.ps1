@@ -170,6 +170,10 @@ function New-CleanupSummaryLine {
     $failed = @($Outcome | ForEach-Object { @($_.Remaining) } | Where-Object { $_ })
     if ($Outcome.Count -gt 0) {
         $lines.Add("- Opruimen van sjabloon, Container Instance en IT_-groep: $(if ($failed.Count -eq 0 -and -not $blocked) { 'geslaagd' } else { 'NIET geslaagd' })")
+        $anyTemplate = @($Outcome | ForEach-Object { @($_.Templates) } | Where-Object { $_ }).Count -gt 0
+        if (-not $anyTemplate) {
+            $lines.Add('- Er stond geen Image Builder-sjabloon in de groep (zo hoort het bij de bouwmethode vm, zonder sjabloon, Container Instance en IT_-groep): opruimen betekent hier de VM''s en de resource group van de run.')
+        }
     }
     if ($blocked -or $failed.Count -gt 0) {
         $lines.Add('- Een slot op de resource group van het bouwnetwerk kan het opruimen van de Container Instance blokkeren. Dat staat niet in de documentatie. De rol van de pipeline kan geen sloten verwijderen. Zie de melding van de mislukte actie hieronder.')

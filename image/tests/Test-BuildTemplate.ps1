@@ -19,7 +19,7 @@ function New-RealParameterSet {
     param([object] $Config)
 
     if ($null -eq $Config) {
-        $Config = Read-ImageConfig -Path 'image/config/rise-test.json'
+        $Config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
     }
     $steps = @(Read-PostPackStep -RepositoryRoot $repositoryRoot -Repository 'tinodo/rise' -CommitSha $sha)
     $manifest = '{"schemaVersion":1,"commit":"' + $sha + '","generatedUtc":"2026-12-21T20:00:00Z","files":[]}'
@@ -80,8 +80,8 @@ try {
             Assert-True (@($inline | Where-Object { $_ -match '^\s*\[' }).Count -eq 0) "stap $($step.name): geen regel begint met [ (Azure Resource Manager leest dat als een expressie)"
         }
         $policy = $customizers | Where-Object { $_['name'] -eq 'policy' }
-        Assert-True (@($policy['inline'] | Where-Object { $_ -match "-Apply -AppControlMode 'audit'$" }).Count -eq 1) 'Build-Policy krijgt -AppControlMode uit de configuratie (rise-test.json: audit)'
-        $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+        Assert-True (@($policy['inline'] | Where-Object { $_ -match "-Apply -AppControlMode 'audit'$" }).Count -eq 1) 'Build-Policy krijgt -AppControlMode uit de configuratie (rise-test-aib.json: audit)'
+        $config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
         $config.appControl.mode = 'enforced'
         $enforced = (New-RealParameterSet -Config $config).Set.Template.postPackCustomizers | Where-Object { $_['name'] -eq 'policy' }
         Assert-True (@($enforced['inline'] | Where-Object { $_ -match "-Apply -AppControlMode 'enforced'$" }).Count -eq 1) 'met appControl.mode enforced krijgt het script enforced'
@@ -158,8 +158,8 @@ try {
         }
 
         $manifest = '{"schemaVersion":1,"commit":"' + $sha + '","generatedUtc":"2026-12-21T20:00:00Z","files":[]}'
-        $config = Read-ImageConfig -Path 'image/config/rise-test.json'
-        foreach ($reserved in 'install-packs', 'install-payload', 'windows-update', 'verify-windows-build', 'install-payload-final') {
+        $config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
+        foreach ($reserved in 'install-packs', 'install-payload', 'windows-update', 'verify-windows-build', 'install-payload-final', 'prepare-capture', 'file-prepare-capture') {
             $step = [pscustomobject]@{ name = $reserved; scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/a.ps1"; sha256Checksum = ('c' * 64); arguments = @() }
             Assert-Throws {
                 New-ImageBuildParameters -Config $config -RunId '1234567890' -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest `
@@ -188,10 +188,10 @@ try {
         $check = @($real.Set.Template.afterUpdateCustomizers)
         Assert-Equal 1 $check.Count 'een controle na de updates'
         Assert-Equal 'verify-windows-build' $check[0]['name'] 'de naam van de controle'
-        Assert-True (@($check[0]['inline'] | Where-Object { $_ -eq "`$expected = '26200'" }).Count -eq 1) 'rise-test.json kiest win11-25h2-ent en dus 26200'
+        Assert-True (@($check[0]['inline'] | Where-Object { $_ -eq "`$expected = '26200'" }).Count -eq 1) 'rise-test-aib.json kiest win11-25h2-ent en dus 26200'
         Assert-True ($check[0]['runElevated'] -eq $true -and $check[0]['runAsSystem'] -eq $true) 'als beheerder en als SYSTEM'
         Assert-True (@($check[0]['inline'] | Where-Object { $_ -match '^\s*\[' }).Count -eq 0) 'geen regel begint met ['
-        $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+        $config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
         $config.windows.sku = 'een-eigen-sku'
         $unknown = @((New-RealParameterSet -Config $config).Set.Template.afterUpdateCustomizers)
         Assert-True (@($unknown[0]['inline'] | Where-Object { $_ -eq "`$expected = ''" }).Count -eq 1) 'een sku die niet te herleiden is, geeft een lege verwachting'
@@ -230,7 +230,7 @@ try {
             Assert-True ($script:ReservedCustomizerNames -contains $name) "de naam $name staat op de lijst met gereserveerde namen"
         }
         foreach ($reserved in $script:ReservedCustomizerNames) {
-            Assert-True (($names -contains $reserved) -or $reserved -eq 'verify-windows-build') "de gereserveerde naam $reserved komt in het sjabloon voor"
+            Assert-True (($names -contains $reserved) -or $reserved -eq 'verify-windows-build' -or $reserved -in 'prepare-capture', 'file-prepare-capture') "de gereserveerde naam $reserved komt in het sjabloon voor (prepare-capture hoort alleen bij de bouwmethode vm)"
         }
         $final = [regex]::Match($text, "name: 'install-payload-final'[\s\S]*?\n  \}\n\]").Value
         Assert-True ($final -ne '') 'de laatste payload-stap is te vinden'

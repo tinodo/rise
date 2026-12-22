@@ -122,8 +122,6 @@ Invoke-ImageTest -Name 'Sloten: alleen lezen mag; een slot maken, wijzigen of ve
             @('group', 'lock', 'create', '--name', 'x'),
             @('vm', '--name', 'list', 'create'),
             @('vm', 'create', '--name', 'x'),
-            @('vm', 'run-command', 'create', '--name', 'x'),
-            @('vm', 'run-command', 'delete', '--name', 'x'),
             @('vm', 'extension', 'set', '--name', 'x'),
             @('vm', 'stop', '--name', 'x'),
             @('role', 'assignment', 'create'))) {
@@ -422,6 +420,55 @@ Invoke-ImageTest -Name 'Rolacties: alleen uit een weigering, zonder dubbelen' -A
     $actions = @(Get-RoleActionsFromText -Text $text)
     Assert-Equal 2 $actions.Count 'twee verschillende acties'
     Assert-True ($actions -contains 'Microsoft.Network/virtualNetworks/read') 'actie gevonden'
+}
+
+Invoke-ImageTest -Name 'Bouwmethode vm: Run Command, extensies, vastleggen en de versie in een gallery staan op de lijst; een VM maken of wijzigen blijft geweigerd' -Action {
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('{}') }
+    $allowed = @(
+        @('vm', 'run-command', 'create', '--resource-group', 'rg-x', '--vm-name', 'vm-x', '--name', 'rise-step-001', '--script', '@x.ps1', '--async-execution', 'true', '--no-wait'),
+        @('vm', 'run-command', 'show', '--resource-group', 'rg-x', '--vm-name', 'vm-x', '--name', 'rise-step-001', '--expand', 'instanceView'),
+        @('vm', 'run-command', 'delete', '--resource-group', 'rg-x', '--vm-name', 'vm-x', '--name', 'rise-step-001', '--yes', '--no-wait'),
+        @('vm', 'extension', 'list', '--resource-group', 'rg-x', '--vm-name', 'vm-x'),
+        @('vm', 'extension', 'delete', '--resource-group', 'rg-x', '--vm-name', 'vm-x', '--name', 'ext'),
+        @('vm', 'deallocate', '--resource-group', 'rg-x', '--name', 'vm-x'),
+        @('vm', 'generalize', '--resource-group', 'rg-x', '--name', 'vm-x'),
+        @('vm', 'image', 'show', '--location', 'westeurope', '--urn', 'a:b:c:latest'),
+        @('sig', 'image-version', 'create', '--resource-group', 'rg-x', '--gallery-name', 'g', '--virtual-machine', '/x'))
+    foreach ($words in $allowed) {
+        [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet)
+    }
+    Assert-Equal $allowed.Count $script:Calls.Count 'de opdrachten van de bouwmethode vm gaan door'
+    $before = $script:Calls.Count
+    foreach ($words in @(
+            @('vm', 'create', '--name', 'x'), @('vm', 'start', '--name', 'x'), @('vm', 'stop', '--name', 'x'), @('vm', 'capture', '--name', 'x'),
+            @('vm', 'update', '--name', 'x'), @('vm', 'redeploy', '--name', 'x'), @('vm', 'reapply', '--name', 'x'),
+            @('vm', 'extension', 'set', '--name', 'x'), @('vm', 'extension', 'show', '--name', 'x'), @('vm', 'extension', 'wait', '--name', 'x'),
+            @('vm', 'run-command', 'list', '--vm-name', 'x'), @('vm', 'run-command', 'update', '--name', 'x'), @('vm', 'run-command', 'wait', '--name', 'x'),
+            @('vm', 'identity', 'assign', '--name', 'x'), @('vm', 'identity', 'remove', '--name', 'x'),
+            @('vm', 'image', 'list', '--all'), @('vm', 'image', 'accept-terms', '--urn', 'x'),
+            @('vm', '--name', 'run-command', 'create'), @('vm', 'run-command', '--name', 'create'),
+            @('sig', 'image-version', 'delete', '--gallery-name', 'g'), @('sig', 'image-definition', 'create', '--gallery-name', 'g'), @('sig', 'create', '--gallery-name', 'g'),
+            @('disk', 'create', '--name', 'x'), @('snapshot', 'create', '--name', 'x'), @('storage', 'account', 'create', '--name', 'x'),
+            @('network', 'public-ip', 'create', '--name', 'x'))) {
+        $thrown = $false
+        try { [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
+        Assert-True $thrown "geweigerd: $($words -join ' ')"
+    }
+    Assert-Equal $before $script:Calls.Count 'geweigerde opdrachten bereiken az niet'
+
+    # Mode check leest en valideert alleen: van deze opdrachten mag alleen de leesopdracht voor de Marketplace-image door.
+    Enable-AzSafeCheckOnly
+    try {
+        [void] (Invoke-AzSafe -Arguments @('vm', 'image', 'show', '--location', 'westeurope', '--urn', 'a:b:c:latest') -SubscriptionId $subscription -Quiet)
+        foreach ($words in $allowed | Where-Object { $_[1] -ne 'image' }) {
+            $thrown = $false
+            try { [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
+            Assert-True $thrown "in mode check geweigerd: $($words[0..2] -join ' ')"
+        }
+    }
+    finally {
+        Disable-AzSafeCheckOnly
+    }
 }
 
 Invoke-ImageTest -Name 'Geen directe az-aanroep buiten Invoke-AzSafe.ps1 in de scripts van de keten' -Action {

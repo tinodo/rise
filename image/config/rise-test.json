@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "buildMethod": "vm",
   "imageDefinition": "rise-win11-exam",
   "windows": {
     "publisher": "MicrosoftWindowsDesktop",
@@ -7,10 +8,14 @@
     "sku": "win11-25h2-ent",
     "version": "latest"
   },
+  "windowsUpdate": {
+    "enabled": true,
+    "maxPasses": 6
+  },
   "buildVm": {
     "size": "Standard_D4ds_v5",
     "osDiskSizeGB": 128,
-    "buildTimeoutMinutes": 180
+    "buildTimeoutMinutes": 150
   },
   "galleries": [
     {
@@ -30,13 +35,6 @@
       ]
     }
   ],
-  "network": {
-    "mode": "own",
-    "resourceGroup": "rg-rise-aibnet",
-    "virtualNetwork": "vnet-rise-aib",
-    "buildSubnet": "snet-build",
-    "containerInstanceSubnet": "snet-aci"
-  },
   "packs": ["rise-testapp"],
   "edge": {
     "allowedSites": ["exam.example.nl"]

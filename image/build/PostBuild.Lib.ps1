@@ -826,6 +826,171 @@ function Invoke-SignerTool {
     return [pscustomobject]@{ Status = 'ok'; Lines = @(ConvertTo-SignerSummaryLine -Json $text) }
 }
 
+# --- Controle van het image op de test-VM (bouwaccounts, extensies en de service cdrom) ---
+
+# De regels voor een Run Command op de test-VM, in een taal die ook onder Constrained Language Mode draait (de gehandhaafde ronde): alleen
+# cmdlets, operatoren en net.exe, geen .NET-aanroepen. De test-VM krijgt van een beleid van het subscription ook extensies, maar die komen
+# pas na het maken van de VM. Een map in C:\Packages\Plugins telt daarom alleen als hij ouder is dan het moment waarop de pipeline de VM
+# uitrolde: die komt dan uit het image. De Run Command-extensie en de extensie voor de Entra-join zijn van ons.
+function New-TestVmHygieneLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $BuildAdminName,
+
+        [Parameter(Mandatory)]
+        [string[]] $AllowedUser,
+
+        [Parameter(Mandatory)]
+        [datetime] $DeployedUtc
+    )
+
+    $allowed = (@($AllowedUser | ForEach-Object { ConvertTo-PowerShellLiteral -Text $_ }) -join ',')
+    $deployed = $DeployedUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+    return @(
+        '$ErrorActionPreference = ''Continue''',
+        "`$buildAdmin = $(ConvertTo-PowerShellLiteral -Text $BuildAdminName)",
+        "`$allowed = @($allowed)",
+        "`$deployed = Get-Date -Date '$deployed'",
+        '$users = @(Get-LocalUser -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })',
+        '$members = @()',
+        '$inList = $false',
+        'foreach ($line in @(& net.exe localgroup Administrators)) {',
+        '    $text = ([string] $line).Trim()',
+        '    if ($text -match ''^-{5,}$'') { $inList = $true; continue }',
+        '    if (-not $inList) { continue }',
+        '    if ($text -eq '''') { continue }',
+        '    if ($text -match ''\.$'') { break }',
+        '    $members += $text',
+        '}',
+        '$localMembers = @($members | Where-Object { $_ -notmatch ''\\'' })',
+        '$extraUsers = @($users | Where-Object { $allowed -notcontains $_ })',
+        '$extraAdmins = @($localMembers | Where-Object { $allowed -notcontains $_ })',
+        '$folders = @(Get-ChildItem -LiteralPath ''C:\Packages\Plugins'' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -lt $deployed } | ForEach-Object { $_.Name } | Where-Object { $_ -notmatch ''RunCommand|AADLoginForWindows'' })',
+        '$cdrom = $null',
+        'try { $cdrom = (Get-ItemProperty -LiteralPath ''HKLM:\SYSTEM\CurrentControlSet\Services\cdrom'' -ErrorAction Stop).Start } catch { $cdrom = $null }',
+        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = (($users -contains $buildAdmin) -or ($localMembers -contains $buildAdmin)); users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom }',
+        'Write-Output (''RISE-HYGIENE '' + (ConvertTo-Json -InputObject $result -Compress))')
+}
+
+# Leest de regel RISE-HYGIENE {json} uit de uitvoer van het script en geeft per punt ok, afwijking of niet gemeten. Een punt dat het
+# script niet kon lezen (geen waarde in het antwoord) is niet gemeten, geen afwijking.
+function Get-TestVmHygienePoint {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output,
+
+        [Parameter(Mandatory)]
+        [string] $ExpectedComputerName,
+
+        [Parameter(Mandatory)]
+        [string] $BuildComputerName
+    )
+
+    $report = $null
+    foreach ($line in ([string] $Output -split "\r?\n")) {
+        $match = [regex]::Match($line.Trim(), '^RISE-HYGIENE (?<json>\{.*\})$')
+        if ($match.Success) {
+            try { $report = $match.Groups['json'].Value | ConvertFrom-Json -ErrorAction Stop } catch { $report = $null }
+        }
+    }
+    $names = @('Computernaam is nieuw', 'Bouwaccount staat niet in het image', 'Geen overige lokale gebruikers of beheerders (ook het tijdelijke sysprep-account)',
+        'Geen map van een beleidsextensie in C:\Packages\Plugins (ouder dan de uitrol van de VM)', 'Start van de service cdrom is 1')
+    $points = [System.Collections.Generic.List[object]]::new()
+    if ($null -eq $report) {
+        foreach ($name in $names) {
+            $points.Add([pscustomobject]@{ Name = $name; State = 'niet gemeten'; Detail = 'het script op de VM gaf geen geldige regel RISE-HYGIENE' })
+        }
+        return @($points)
+    }
+    $computer = Get-OptionalProperty -InputObject $report -Name 'computerName'
+    if ([string]::IsNullOrEmpty([string] $computer)) {
+        $points.Add([pscustomobject]@{ Name = $names[0]; State = 'niet gemeten'; Detail = 'de computernaam is niet gelezen' })
+    }
+    elseif (([string] $computer) -ieq $ExpectedComputerName -and ([string] $computer) -ine $BuildComputerName) {
+        $points.Add([pscustomobject]@{ Name = $names[0]; State = 'ok'; Detail = "de VM heet $(Get-SafeName -Value ([string] $computer)), zoals bij de uitrol gevraagd en niet als de bouw-VM" })
+    }
+    else {
+        $points.Add([pscustomobject]@{ Name = $names[0]; State = 'afwijking'; Detail = "de VM heet $(Get-SafeName -Value ([string] $computer)); verwacht $ExpectedComputerName en niet $BuildComputerName" })
+    }
+    $listed = Get-OptionalProperty -InputObject $report -Name 'buildAdminListed'
+    if ($null -eq $listed) {
+        $points.Add([pscustomobject]@{ Name = $names[1]; State = 'niet gemeten'; Detail = 'de lijst met lokale gebruikers is niet gelezen' })
+    }
+    elseif ($listed -eq $true) {
+        $points.Add([pscustomobject]@{ Name = $names[1]; State = 'afwijking'; Detail = 'het beheerdersaccount van de bouw staat in de lokale gebruikers of in de groep Administrators' })
+    }
+    else {
+        $points.Add([pscustomobject]@{ Name = $names[1]; State = 'ok'; Detail = 'het beheerdersaccount van de bouw staat er niet in' })
+    }
+    $usersValue = Get-OptionalProperty -InputObject $report -Name 'users'
+    $adminsValue = Get-OptionalProperty -InputObject $report -Name 'admins'
+    $users = @($usersValue | Where-Object { $null -ne $_ })
+    $admins = @($adminsValue | Where-Object { $null -ne $_ })
+    if (-not $report.PSObject.Properties['users'] -or -not $report.PSObject.Properties['admins']) {
+        $points.Add([pscustomobject]@{ Name = $names[2]; State = 'niet gemeten'; Detail = 'de lokale gebruikers of de groep Administrators zijn niet gelezen' })
+    }
+    elseif ($users.Count -gt 0 -or $admins.Count -gt 0) {
+        $shown = @(@($users | ForEach-Object { "gebruiker $(Get-SafeName -Value ([string] $_))" }) + @($admins | ForEach-Object { "beheerder $(Get-SafeName -Value ([string] $_))" }))
+        $points.Add([pscustomobject]@{ Name = $names[2]; State = 'afwijking'; Detail = "onverwacht: $($shown -join ', '). Staat de naam in postBuild.allowedLocalUsers, dan telt hij niet mee" })
+    }
+    else {
+        $points.Add([pscustomobject]@{ Name = $names[2]; State = 'ok'; Detail = 'alleen ingebouwde accounts, het beheerdersaccount van de test-VM en wat de configuratie toestaat' })
+    }
+    $foldersValue = Get-OptionalProperty -InputObject $report -Name 'folders'
+    $folders = @($foldersValue | Where-Object { $null -ne $_ })
+    if (-not $report.PSObject.Properties['folders']) {
+        $points.Add([pscustomobject]@{ Name = $names[3]; State = 'niet gemeten'; Detail = 'de map C:\Packages\Plugins is niet gelezen' })
+    }
+    elseif ($folders.Count -gt 0) {
+        $points.Add([pscustomobject]@{ Name = $names[3]; State = 'afwijking'; Detail = "map(pen) uit het image: $(@($folders | ForEach-Object { Get-SafeName -Value ([string] $_) }) -join ', ')" })
+    }
+    else {
+        $points.Add([pscustomobject]@{ Name = $names[3]; State = 'ok'; Detail = 'geen map van een beleidsextensie die ouder is dan de uitrol van de VM (de Run Command-extensie en de Entra-join mogen)' })
+    }
+    $cdrom = Get-OptionalProperty -InputObject $report -Name 'cdrom'
+    if ($null -eq $cdrom) {
+        $points.Add([pscustomobject]@{ Name = $names[4]; State = 'niet gemeten'; Detail = 'de waarde Start van de service cdrom is niet gelezen' })
+    }
+    elseif ("$cdrom" -eq '1') {
+        $points.Add([pscustomobject]@{ Name = $names[4]; State = 'ok'; Detail = 'Start is 1' })
+    }
+    else {
+        $points.Add([pscustomobject]@{ Name = $names[4]; State = 'afwijking'; Detail = "Start is $(Get-SafeName -Value ([string] $cdrom) -MaxLength 12), verwacht 1" })
+    }
+    return @($points)
+}
+
+# Draait de controle op de test-VM met één Run Command. Mislukt de Run Command, dan zijn alle punten niet gemeten (geen afwijking).
+function Get-TestVmHygiene {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object] $Plan,
+
+        [Parameter(Mandatory)]
+        [object] $Settings,
+
+        [Parameter(Mandatory)]
+        [datetime] $DeployedUtc
+    )
+
+    $allowed = @('Administrator', 'DefaultAccount', 'Guest', 'WDAGUtilityAccount', $script:TestVmAdminUsername) + @(Get-OptionalProperty -InputObject $Settings -Name 'AllowedLocalUsers' -Default @())
+    $lines = @(New-TestVmHygieneLine -BuildAdminName $script:BuildAdminUsername -AllowedUser @($allowed | Select-Object -Unique) -DeployedUtc $DeployedUtc)
+    $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
+        -ScriptText (($lines -join "`n") + "`n") -Description 'controle van het image op de test-VM'
+    $output = if ($run.Success) { $run.StdOut } else { '' }
+    $points = @(Get-TestVmHygienePoint -Output $output -ExpectedComputerName $Plan.ComputerName -BuildComputerName $script:BuildComputerName)
+    if (-not $run.Success) {
+        $points = @($points | ForEach-Object { [pscustomobject]@{ Name = $_.Name; State = 'niet gemeten'; Detail = "de Run Command mislukte: $($run.Detail)" } })
+    }
+    return [pscustomobject]@{ Run = [bool] $run.Success; Points = $points }
+}
+
 function Get-FirstBootStateLine {
     [CmdletBinding()]
     param(
@@ -947,6 +1112,13 @@ function Format-TestVmLine {
         $lines.Add("  - Aanvalstest: pass=$(([string] $Result.Acceptance.pass).ToLowerInvariant()); voorbereiding $($Result.Acceptance.setup); geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error); afwijkend (niet zoals verwacht): $(if ($unexpected.Count -gt 0) { $unexpected -join ', ' } else { 'geen' })")
         if ($Mode -eq 'audit' -and $unexpected.Count -gt 0) {
             $lines.Add('  - In de auditronde blokkeert niets: de afwijkende pogingen zijn hier het verwachte resultaat en geen fout.')
+        }
+    }
+    if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Hygiene')) {
+        $lines.Add("  - Controle van het image op de test-VM (gemeten of niet gemeten, per punt):")
+        foreach ($point in @($Result.Hygiene.Points)) {
+            $label = switch ($point.State) { 'ok' { 'gemeten, in orde' } 'afwijking' { 'gemeten, AFWIJKING' } default { 'NIET gemeten' } }
+            $lines.Add("    - $($point.Name): $label ($($point.Detail))")
         }
     }
     if ($null -ne $Result.Evidence) {

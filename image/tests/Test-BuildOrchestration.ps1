@@ -58,7 +58,7 @@ function New-TestContext {
     param([string] $WorkDirectory)
 
     Reset-FakeClock
-    return New-ImageBuildContext -Config 'image/config/rise-test.json' -Repository 'tinodo/rise' -CommitSha $sha `
+    return New-ImageBuildContext -Config 'image/config/rise-test-aib.json' -Repository 'tinodo/rise' -CommitSha $sha `
         -Ref 'refs/heads/main' -RunId '1234567890' -RunAttempt 1 -WorkDirectory $WorkDirectory -RepositoryRoot (Get-RepositoryRoot) `
         -Bicep { param($File, $Out) [IO.File]::WriteAllText($Out, '{}') } `
         -GitHead { param($Root) $sha } -GitClean { param($Root) $true } `
