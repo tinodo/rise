@@ -28,25 +28,30 @@ function Get-Snapshot {
     $snapshot['apps in de provisioning'] = (@(Get-AppxProvisionedPackage -Online | ForEach-Object { [string] $_.PackageName } | Sort-Object) -join ';')
     $snapshot['apps van alle gebruikers'] = (@(Get-AppxPackage -AllUsers | ForEach-Object { [string] $_.PackageFullName } | Sort-Object) -join ';')
     $serviceNames = @((Get-Names $data.services.disable) + (Get-Names $data.services.keep) | Where-Object { $_ -notmatch '\*' })
+    # Alleen het opstarttype: of een dienst op aanvraag draait, verandert vanzelf (gemeten op de runner bij WaaSMedicSvc en TrustedInstaller).
     $services = @()
     foreach ($name in $serviceNames) {
         $service = Get-Service -Name $name -ErrorAction SilentlyContinue
-        if ($null -ne $service) { $services += ($name + '=' + $service.StartType + '/' + $service.Status) }
+        if ($null -ne $service) { $services += ($name + '=' + $service.StartType) }
     }
     $snapshot['diensten'] = ($services -join ';')
     $snapshot['onderdelen'] = (@(Get-WindowsOptionalFeature -Online | ForEach-Object { $_.FeatureName + '=' + $_.State } | Sort-Object) -join ';')
-    $logs = @()
+    return $snapshot
+}
+
+# Het aantal gebeurtenissen per logboek (-1 als het logboek niet bestaat). Het loopt vanzelf op; leegmaken zou het laten dalen.
+function Get-LogCounts {
+    $counts = [ordered]@{}
     foreach ($name in (Get-Names $data.eventLogs.clear)) {
         try {
             $log = Get-WinEvent -ListLog $name -ErrorAction Stop
-            $logs += ($name + '=' + $log.RecordCount)
+            $counts[$name] = [int64] $log.RecordCount
         }
         catch {
-            $logs += ($name + '=afwezig')
+            $counts[$name] = [int64] -1
         }
     }
-    $snapshot['logboeken'] = ($logs -join ';')
-    return $snapshot
+    return $counts
 }
 
 function Get-ListedNames {
@@ -64,6 +69,7 @@ Invoke-ImageTest -Name 'Live: Lockdown.ps1 -Plan leest de runner, meldt wat van 
     "Runner: $($os.Caption), build $($os.BuildNumber), Windows PowerShell $($PSVersionTable.PSVersion)" | Out-Host
 
     $before = Get-Snapshot
+    $logsBefore = Get-LogCounts
     $workspace = New-TestWorkspace
     try {
         $emptyTemp = Join-Path $workspace 'Temp'
@@ -115,6 +121,11 @@ Invoke-ImageTest -Name 'Live: Lockdown.ps1 -Plan leest de runner, meldt wat van 
     foreach ($key in $before.Keys) {
         Assert-Equal $before[$key] $after[$key] "het plan heeft niets veranderd aan: $key"
     }
+    $logsAfter = Get-LogCounts
+    foreach ($name in $logsBefore.Keys) {
+        Assert-True ($logsAfter[$name] -ge $logsBefore[$name]) "het logboek $name is niet leeggemaakt (voor $($logsBefore[$name]), na $($logsAfter[$name]))"
+    }
+    "Runner, logboeken: voor en na het plan: $(@($logsBefore.Keys | ForEach-Object { $_ + '=' + $logsBefore[$_] + '>' + $logsAfter[$_] }) -join '; ')" | Out-Host
 }
 
 Invoke-ImageTest -Name 'Live: deze toets roept geen enkele opdracht aan die de runner verandert' -Action {
