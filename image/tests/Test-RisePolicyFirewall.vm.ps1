@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 # Het past nooit een firewall toe: alleen plannen, en de stappen via een nepbackend.
 Import-Module (Join-Path (Get-ImageRoot) 'payload\scripts\lib\RisePolicy.psm1') -Force
 $module = Get-Module -Name RisePolicy
+$firewallDirectory = Join-Path (Get-ImageRoot) 'policy\firewall'
 
 function Write-RuleFile {
     param([string] $Directory, [string] $Name, [string] $Json)
@@ -39,6 +40,19 @@ function Join-Values {
     return (@($Values) -join ',')
 }
 
+# Laadt een regel met dit adres uit een bestand in de map en geeft 'ok', of de foutmelding.
+function Get-AddressOutcome {
+    param([string] $Directory, [string] $Address, [string] $File = 'app.json')
+    Get-ChildItem -LiteralPath $Directory -Filter '*.json' | Remove-Item -Force
+    $json = '{ "name": "rise-app-1", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "remoteAddresses": ["' + $Address + '"], "remotePorts": [80], "program": "C:\\Program Files\\App\\app.exe" }'
+    Write-RuleFile $Directory $File (New-RuleDocument @($json))
+    try {
+        $null = @(Get-RiseFirewallRules -Directory $Directory)
+        return 'ok'
+    }
+    catch { return $_.Exception.Message }
+}
+
 $testRules = @(
     [pscustomobject]@{
         name = 'rise-b-hosts'; description = 'host en programma'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'
@@ -66,7 +80,7 @@ Invoke-ImageTest -Name 'Firewallregels: laden, normaliseren en sorteren op besta
                 '{ "name": "rise-b", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "hosts": ["Exam.Example.NL"], "remotePorts": [443], "program": "C:\\Program Files\\App\\app.exe" }'))
         Write-RuleFile $workspace 'a.json' (New-RuleDocument @(
                 '{ "name": "rise-a2", "description": "tweede", "action": "Allow", "direction": "Outbound", "protocol": "UDP", "remoteAddresses": ["2001:DB8:0:0::1", "10.0.0.0/8"], "remotePorts": [53, 67], "service": "Dnscache" }',
-                '{ "name": "rise-a1", "action": "Allow", "direction": "Outbound", "protocol": "Any", "service": "Dhcp" }'))
+                '{ "name": "rise-a1", "action": "Allow", "direction": "Outbound", "protocol": "Any", "remoteAddresses": ["10.0.0.9"], "service": "Dhcp" }'))
         [System.IO.File]::WriteAllText((Join-Path $workspace 'README.md'), 'geen json', (New-Object System.Text.UTF8Encoding($false)))
         $rules = @(Get-RiseFirewallRules -Directory $workspace)
         Assert-Equal 'rise-a2,rise-a1,rise-b' (($rules | ForEach-Object { $_.name }) -join ',') 'bestanden op naam, regels in bestandsvolgorde'
@@ -89,8 +103,8 @@ Invoke-ImageTest -Name 'Firewallregels: een map packs geeft de naam van het best
     try {
         $packs = Join-Path $workspace 'packs'
         New-Item -ItemType Directory -Path $packs | Out-Null
-        Write-RuleFile $packs 'word.json' (New-RuleDocument @('{ "name": "rise-word-1", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "remotePorts": [443], "program": "C:\\Program Files\\Office\\WINWORD.EXE" }'))
-        Write-RuleFile $packs 'excel.json' (New-RuleDocument @('{ "name": "rise-excel-1", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "remotePorts": [443], "program": "C:\\Program Files\\Office\\EXCEL.EXE" }'))
+        Write-RuleFile $packs 'word.json' (New-RuleDocument @('{ "name": "rise-word-1", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "hosts": ["word.example.nl"], "remotePorts": [443], "program": "C:\\Program Files\\Office\\WINWORD.EXE" }'))
+        Write-RuleFile $packs 'excel.json' (New-RuleDocument @('{ "name": "rise-excel-1", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "hosts": ["excel.example.nl"], "remotePorts": [443], "program": "C:\\Program Files\\Office\\EXCEL.EXE" }'))
         $all = @(Get-RiseFirewallRules -Directory $packs)
         Assert-Equal 'excel,word' (($all | ForEach-Object { $_.pack }) -join ',') 'pack = bestandsnaam'
         $one = @(Get-RiseFirewallRules -Directory $packs -Name 'WORD')
@@ -106,7 +120,7 @@ Invoke-ImageTest -Name 'Firewallregels: een map packs geeft de naam van het best
 Invoke-ImageTest -Name 'Firewallregels: dezelfde naam in twee bestanden is een fout met beide bestanden' -Action {
     $workspace = New-TestWorkspace
     try {
-        $rule = '{ "name": "rise-dubbel", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "service": "Dnscache" }'
+        $rule = '{ "name": "rise-dubbel", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "remoteAddresses": ["10.0.0.1"], "service": "Dnscache" }'
         Write-RuleFile $workspace 'a.json' (New-RuleDocument @($rule))
         Write-RuleFile $workspace 'b.json' (New-RuleDocument @($rule))
         Assert-Throws -Action { Get-RiseFirewallRules -Directory $workspace } -Pattern 'rise-dubbel.*a\.json.*b\.json' -Message 'dubbele naam'
@@ -251,7 +265,7 @@ Invoke-ImageTest -Name 'Plan: zonder regels blijven de profielen en de verwijder
     Assert-Throws -Action { Get-RiseFirewallPlan -Rules @($bad) } -Pattern 'rise-' -Message 'naam zonder rise-'
     $open = [pscustomobject]@{ name = 'rise-open'; action = 'Allow'; direction = 'Outbound'; protocol = 'Any' }
     Assert-Throws -Action { Get-RiseFirewallPlan -Rules @($open) } -Pattern 'service of een programma' -Message 'toestemming zonder binding'
-    $hashRule = @{ name = 'rise-hash'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remotePorts = @(443); service = 'Dnscache' }
+    $hashRule = @{ name = 'rise-hash'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remoteAddresses = @('192.0.2.5'); remotePorts = @(443); service = 'Dnscache' }
     $hashPlan = @(Get-RiseFirewallPlan -Rules @($hashRule))
     Assert-Equal 'rise-hash' (Get-StepsOf $hashPlan 'CreateRule')[0].Name 'een hashtable werkt als regel'
 }
@@ -293,9 +307,9 @@ Invoke-ImageTest -Name 'Plan: een resolver zonder resultaat of met onzin wordt n
 
 Invoke-ImageTest -Name 'Plan: -ProfileApps neemt alleen de regels van die packs mee, regels zonder pack altijd' -Action {
     $rules = @(
-        [pscustomobject]@{ name = 'rise-base'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; service = 'Dnscache' },
-        [pscustomobject]@{ name = 'rise-word'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; program = 'C:\Office\WINWORD.EXE'; pack = 'word' },
-        [pscustomobject]@{ name = 'rise-excel'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; program = 'C:\Office\EXCEL.EXE'; pack = 'excel' }
+        [pscustomobject]@{ name = 'rise-base'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remoteAddresses = @('192.0.2.1'); service = 'Dnscache' },
+        [pscustomobject]@{ name = 'rise-word'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remoteAddresses = @('192.0.2.2'); program = 'C:\Office\WINWORD.EXE'; pack = 'word' },
+        [pscustomobject]@{ name = 'rise-excel'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remoteAddresses = @('192.0.2.3'); program = 'C:\Office\EXCEL.EXE'; pack = 'excel' }
     )
     $names = { param($p) (Join-Values ((Get-StepsOf $p 'CreateRule') | ForEach-Object { $_.Name })) }
     Assert-Equal 'rise-base,rise-excel,rise-word' (& $names @(Get-RiseFirewallPlan -Rules $rules)) 'zonder -ProfileApps alles'
@@ -331,6 +345,126 @@ Invoke-ImageTest -Name 'Edge-firewallregels: exacte hosts, poort 443, het progra
     $edge = (Get-StepsOf $plan 'CreateRule' | Where-Object { $_.Name -ceq 'rise-edge-sites-1' })
     Assert-Equal 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' $edge.Program 'programma in het plan'
     Assert-Equal '443' (Join-Values $edge.RemotePort) 'poort in het plan'
+}
+
+# ---------------------------------------------------------------------------
+# Het platform: alleen base.json mag het noemen
+# ---------------------------------------------------------------------------
+
+Invoke-ImageTest -Name 'Platform: een regel buiten base.json mag het platform niet noemen, ook niet als bereik, in IPv6 of als IPv4 in IPv6' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $refused = @(
+            @('169.254.169.254', 'metadata-service'), @('169.254.169.254/32', 'metadata-service'), @('169.254.0.0/16', 'metadata-service'),
+            @('0.0.0.0/0', 'metadata-service'), @('128.0.0.0/1', 'metadata-service'),
+            @('168.63.129.16', 'WireServer'), @('168.63.129.0/24', 'WireServer'), @('168.63.0.0/16', 'WireServer'),
+            @('169.254.1.1', 'link-local'), @('169.254.0.0/17', 'link-local'),
+            @('127.0.0.1', 'loopback'), @('127.255.255.255', 'loopback'), @('127.0.0.0/8', 'loopback'), @('0.0.0.0/1', 'loopback'),
+            @('::1', 'loopback'), @('::/0', 'loopback'),
+            @('fe80::1', 'link-local'), @('febf:ffff::1', 'link-local'),
+            @('::ffff:169.254.169.254', 'IPv6-schrijfwijze'), @('::ffff:a9fe:a9fe', 'IPv6-schrijfwijze'), @('::ffff:127.0.0.1', 'IPv6-schrijfwijze')
+        )
+        foreach ($case in $refused) {
+            $outcome = Get-AddressOutcome -Directory $workspace -Address $case[0]
+            Assert-True ($outcome -match 'raakt') "$($case[0]) wordt geweigerd (kreeg: $outcome)"
+            Assert-True ($outcome -match [regex]::Escape($case[1])) "$($case[0]) noemt de reden $($case[1]) (kreeg: $outcome)"
+            Assert-True ($outcome -match 'app\.json' -and $outcome -match 'rise-app-1') "de melding bij $($case[0]) noemt het bestand en de regel"
+        }
+        # Direct naast het platform, en bereiken die er net niet in vallen, blijven mogelijk.
+        $allowed = @('168.63.129.15', '168.63.129.17', '168.63.129.0/28', '168.63.129.32/27', '169.253.255.255', '169.255.0.0',
+            '126.255.255.255', '128.0.0.1', '10.0.0.0/8', '10.0.0.0/7', '192.0.2.1', '203.0.113.0/24', '2001:db8::/32', 'fd00::1')
+        foreach ($address in $allowed) {
+            Assert-Equal 'ok' (Get-AddressOutcome -Directory $workspace -Address $address) "$address raakt het platform niet"
+        }
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
+Invoke-ImageTest -Name 'Platform: alleen base.json mag het platform noemen; een bestand met die naam in een map packs telt niet' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $packs = Join-Path $workspace 'packs'
+        New-Item -ItemType Directory -Path $packs | Out-Null
+        foreach ($address in @('169.254.169.254', '168.63.129.16', '169.254.0.0/16', '127.0.0.1')) {
+            Assert-Equal 'ok' (Get-AddressOutcome -Directory $workspace -Address $address -File 'base.json') "base.json mag $address"
+            Assert-True ((Get-AddressOutcome -Directory $workspace -Address $address -File 'pakket.json') -match 'raakt') "pakket.json mag $address niet"
+            Assert-True ((Get-AddressOutcome -Directory $packs -Address $address -File 'base.json') -match 'raakt') "base.json in een map packs mag $address niet"
+        }
+        $real = @(Get-RiseFirewallRules -Directory $firewallDirectory | Where-Object { @($_.remoteAddresses) -contains '169.254.169.254' })
+        Assert-True ($real.Count -ge 1) 'de echte base.json noemt de metadata-service'
+        foreach ($rule in $real) { Assert-Equal 'base.json' $rule.source "de regel komt uit base.json: $($rule.name)" }
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
+Invoke-ImageTest -Name 'Platform: het plan weigert letterlijke adressen in regels die niet uit base.json komen, ook als ze niet via het bestand kwamen' -Action {
+    $make = {
+        param($Address, $Source, $Pack)
+        [pscustomobject]@{ name = 'rise-x'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remoteAddresses = @($Address); remotePorts = @(80); program = 'C:\Program Files\App\app.exe'; source = $Source; pack = $Pack }
+    }
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $make '169.254.169.254' $null $null) } -Pattern 'regel 1 \(rise-x\).*169\.254\.169\.254.*metadata-service' -Message 'zonder bron'
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $make '168.63.129.16' 'word.json' 'word') } -Pattern 'rise-x.*168\.63\.129\.16.*WireServer' -Message 'een pakket'
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $make '168.63.0.0/16' 'pakket.json' $null) } -Pattern 'WireServer' -Message 'een bereik'
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $make '127.0.0.1' 'base.json' 'base') } -Pattern 'loopback' -Message 'base.json in een map packs'
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $make '168.63.129.16' $null $null) -SkipUnresolved } -Pattern 'WireServer' -Message 'ook met -SkipUnresolved'
+    $plan = @(Get-RiseFirewallPlan -Rules @(& $make '168.63.129.16' 'base.json' $null))
+    Assert-Equal '168.63.129.16' (Join-Values (Get-StepsOf $plan 'CreateRule')[0].RemoteAddress) 'een regel uit base.json mag het platform noemen'
+    $fine = @(Get-RiseFirewallPlan -Rules @(& $make '203.0.113.9' $null $null))
+    Assert-Equal 1 @(Get-StepsOf $fine 'CreateRule').Count 'een gewoon adres blijft mogelijk'
+}
+
+Invoke-ImageTest -Name 'Platform: een host die naar het platform wordt omgezet, wordt geweigerd (Edge-regel en pakketregel, ook met -SkipUnresolved)' -Action {
+    $edge = @(Get-RiseEdgeFirewallRules -Sites @('exam.example.nl'))
+    $calls = New-Object System.Collections.Generic.List[string]
+    $cases = @(
+        @('169.254.169.254', 'metadata-service'), @('168.63.129.16', 'WireServer'), @('127.0.0.1', 'loopback'),
+        @('169.254.10.10', 'link-local'), @('::1', 'loopback'), @('::ffff:127.0.0.1', 'IPv6-schrijfwijze')
+    )
+    foreach ($case in $cases) {
+        $resolver = New-Resolver -Map @{ 'exam.example.nl' = @($case[0]) } -Calls $calls
+        $pattern = 'rise-edge-sites-1.*exam\.example\.nl.*omgezet naar ' + [regex]::Escape($case[0]) + '.*' + [regex]::Escape($case[1])
+        Assert-Throws -Action { Get-RiseFirewallPlan -Rules $edge -Resolver $resolver } -Pattern $pattern -Message "Edge: $($case[0])"
+        Assert-Throws -Action { Get-RiseFirewallPlan -Rules $edge -Resolver $resolver -SkipUnresolved } -Pattern $pattern -Message "Edge met -SkipUnresolved: $($case[0])"
+    }
+    $mixed = New-Resolver -Map @{ 'exam.example.nl' = @('203.0.113.7', '169.254.169.254') } -Calls $calls
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules $edge -Resolver $mixed } -Pattern 'omgezet naar 169\.254\.169\.254' -Message 'een platformadres tussen gewone adressen'
+
+    $workspace = New-TestWorkspace
+    try {
+        $packs = Join-Path $workspace 'packs'
+        New-Item -ItemType Directory -Path $packs | Out-Null
+        Write-RuleFile $packs 'word.json' (New-RuleDocument @('{ "name": "rise-word-1", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "hosts": ["licentie.example.nl"], "remotePorts": [443], "program": "C:\\Program Files\\Office\\WINWORD.EXE" }'))
+        $packRules = @(Get-RiseFirewallRules -Directory $packs)
+        $toPlatform = New-Resolver -Map @{ 'licentie.example.nl' = @('168.63.129.16') } -Calls $calls
+        Assert-Throws -Action { Get-RiseFirewallPlan -Rules $packRules -Resolver $toPlatform } -Pattern 'rise-word-1.*licentie\.example\.nl.*omgezet naar 168\.63\.129\.16.*WireServer' -Message 'pakketregel'
+        $fine = New-Resolver -Map @{ 'licentie.example.nl' = @('203.0.113.8'); 'exam.example.nl' = @('203.0.113.9') } -Calls $calls
+        $plan = @(Get-RiseFirewallPlan -Rules (@($packRules) + @($edge)) -Resolver $fine)
+        Assert-Equal 'rise-edge-sites-1,rise-word-1' (Join-Values ((Get-StepsOf $plan 'CreateRule') | ForEach-Object { $_.Name })) 'gewone adressen blijven mogelijk'
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+
+    $baseRule = [pscustomobject]@{ name = 'rise-base-x'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; hosts = @('licentie.example.nl'); service = 'sppsvc'; source = 'base.json'; pack = $null }
+    $basePlan = @(Get-RiseFirewallPlan -Rules @($baseRule) -Resolver (New-Resolver -Map @{ 'licentie.example.nl' = @('168.63.129.16') } -Calls $calls))
+    Assert-Equal '168.63.129.16' (Join-Values (Get-StepsOf $basePlan 'CreateRule')[0].RemoteAddress) 'een regel uit base.json wordt hier niet gecontroleerd'
+}
+
+Invoke-ImageTest -Name 'Platform: een toestemming buiten base.json zonder hosts of adressen geldt voor elk adres en wordt geweigerd' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $allow = '{ "name": "rise-ruim", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "remotePorts": [443], "program": "C:\\Program Files\\App\\app.exe" }'
+        Write-RuleFile $workspace 'app.json' (New-RuleDocument @($allow))
+        Assert-Throws -Action { Get-RiseFirewallRules -Directory $workspace } -Pattern 'app\.json, regel 1 \(rise-ruim\).*hosts of adressen.*WireServer' -Message 'een pakketregel zonder hosts of adressen'
+        Get-ChildItem -LiteralPath $workspace -Filter '*.json' | Remove-Item -Force
+        Write-RuleFile $workspace 'base.json' (New-RuleDocument @('{ "name": "rise-dns", "action": "Allow", "direction": "Outbound", "protocol": "UDP", "remotePorts": [53], "service": "Dnscache" }'))
+        Assert-Equal 1 @(Get-RiseFirewallRules -Directory $workspace).Count 'base.json mag een toestemming zonder adressen hebben (DNS, DHCP)'
+        Get-ChildItem -LiteralPath $workspace -Filter '*.json' | Remove-Item -Force
+        $block = '{ "name": "rise-blok", "action": "Block", "direction": "Outbound", "protocol": "TCP", "program": "C:\\Program Files\\App\\app.exe" }'
+        Write-RuleFile $workspace 'app.json' (New-RuleDocument @($block))
+        Assert-Equal 1 @(Get-RiseFirewallRules -Directory $workspace).Count 'een blokregel zonder adressen kan geen kwaad'
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+    $wide = [pscustomobject]@{ name = 'rise-ruim'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remotePorts = @(443); program = 'C:\Program Files\App\app.exe' }
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @($wide) } -Pattern 'rise-ruim.*hosts of adressen' -Message 'ook in het plan'
 }
 
 Invoke-ImageTest -Name 'Resolve-RiseHostAddress: een letterlijk adres blijft gelijk en vraagt geen DNS' -Action {

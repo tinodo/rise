@@ -626,6 +626,44 @@
       }
     ]
   },
+  "userRights": {
+    "set": [
+      {
+        "right": "SeShutdownPrivilege",
+        "principals": ["*S-1-5-32-544"],
+        "reason": "Studenten mogen de VM niet afsluiten of herstarten (besluit 2). Op een Windows-client heeft de groep Users dit recht standaard (Administrators, Backup Operators en Users). NoClose in shell.json verbergt alleen de knop. Alleen Administrators houden het recht; afmelden heeft het niet nodig.",
+        "source": "ontwerp besluit 2; Learn: Shut down the system (standaardwaarden van een client; op een RD-sessiehost horen gebruikers zonder reden om te herstarten het recht niet te hebben); Learn: ExitWindowsEx (alleen afsluiten en herstarten vragen SE_SHUTDOWN_NAME)",
+        "evidence": "BRON"
+      },
+      {
+        "right": "SeRemoteShutdownPrivilege",
+        "principals": ["*S-1-5-32-544"],
+        "reason": "Afsluiten op afstand is alleen voor beheerders. Op een Windows-client staat dit recht standaard al op Administrators; de lockdown legt het vast, zodat een eerdere wijziging niet blijft.",
+        "source": "Learn: Force shutdown from a remote system (standaardwaarde van een client: Administrators); codereview van de eigenaar: beide rechten alleen voor Administrators",
+        "evidence": "BRON"
+      }
+    ],
+    "keep": [
+      {
+        "name": "SeNetworkLogonRight",
+        "reason": "Image Builder verbindt tot sysprep via WinRM; dat is een netwerkaanmelding. De lockdown laat dit recht ongemoeid.",
+        "source": "ontwerp par. 9 (WinRM blijft aan tot sysprep); Learn: Access this computer from the network",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "SeRemoteInteractiveLogonRight",
+        "reason": "Studenten en beheerders melden zich aan via AVD (Remote Desktop Services). Zonder dit recht opent niemand een sessie.",
+        "source": "Learn: Allow log on through Remote Desktop Services",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "SeServiceLogonRight",
+        "reason": "Diensten die onder een eigen account draaien melden zich als dienst aan. De lockdown laat dit recht ongemoeid.",
+        "source": "Learn: Log on as a service",
+        "evidence": "AFGELEID"
+      }
+    ]
+  },
   "eventLogs": {
     "clear": [
       {

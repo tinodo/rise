@@ -26,8 +26,8 @@ function Get-AllItems {
     foreach ($list in @(
             $data.appx.remove, $data.appx.keep, $data.services.disable, $data.services.keep, $data.features.disable,
             $data.features.keep, $data.capabilities.remove, $data.capabilities.keep, $data.audit.checks,
-            $data.audit.decisions, $data.eventLogs.clear, $data.eventLogs.keep, $data.cleanup.tempFilePatterns,
-            $data.cleanup.keep, $data.oneDrive.defaultUser.runValues)) {
+            $data.audit.decisions, $data.userRights.set, $data.userRights.keep, $data.eventLogs.clear, $data.eventLogs.keep,
+            $data.cleanup.tempFilePatterns, $data.cleanup.keep, $data.oneDrive.defaultUser.runValues)) {
         foreach ($item in @($list)) { $items.Add($item) }
     }
     $items.Add($data.oneDrive.uninstall)
@@ -109,6 +109,28 @@ Invoke-ImageTest -Name 'Gegevens: niets wat wordt verwijderd of uitgezet staat i
     foreach ($item in @($data.cleanup.tempFilePatterns)) {
         Assert-True ($item.name -like '*rise*') "het patroon $($item.name) voor tijdelijke bestanden bevat rise"
     }
+    $keptRights = Get-Names $data.userRights.keep
+    foreach ($item in @($data.userRights.set)) {
+        Assert-True ($keptRights -notcontains [string] $item.right) "het recht $($item.right) wordt gezet en staat niet in de lijst niet aanraken"
+    }
+}
+
+Invoke-ImageTest -Name 'Gegevens: afsluiten en afsluiten op afstand zijn alleen voor Administrators; aanmelden blijft ongemoeid' -Action {
+    $set = @{}
+    foreach ($item in @($data.userRights.set)) { $set[[string] $item.right] = (@($item.principals) -join ',') }
+    Assert-Equal 2 $set.Count 'alleen deze twee rechten staan in de lijst om te zetten'
+    Assert-Equal '*S-1-5-32-544' $set['SeShutdownPrivilege'] 'SeShutdownPrivilege: alleen Administrators (S-1-5-32-544)'
+    Assert-Equal '*S-1-5-32-544' $set['SeRemoteShutdownPrivilege'] 'SeRemoteShutdownPrivilege: alleen Administrators (S-1-5-32-544)'
+    $keep = Get-Names $data.userRights.keep
+    foreach ($name in 'SeNetworkLogonRight', 'SeRemoteInteractiveLogonRight', 'SeServiceLogonRight') {
+        Assert-True ($keep -contains $name) "$name staat in de lijst niet aanraken: zonder dit recht werkt WinRM, AVD of een dienst niet"
+    }
+    $shutdown = @($data.userRights.set | Where-Object { $_.right -ceq 'SeShutdownPrivilege' })[0]
+    Assert-True ($shutdown.source -match 'besluit 2' -and $shutdown.source -match 'Learn') 'de bron noemt het ontwerp en Learn'
+    Assert-True ($shutdown.reason -match 'NoClose') 'de reden noemt dat NoClose alleen de knop verbergt'
+    $noClose = @((Get-Content -LiteralPath (Join-Path $imageRoot 'policy\registry\shell.json') -Raw | ConvertFrom-Json).settings | Where-Object { $_.name -ceq 'NoClose' })
+    Assert-Equal 1 $noClose.Count 'NoClose staat in shell.json'
+    Assert-True ($noClose[0].note -match 'SeShutdownPrivilege' -and $noClose[0].note -match 'lockdown') 'de note van NoClose wijst naar het recht en de lockdown'
 }
 
 Invoke-ImageTest -Name 'Gegevens: de lijst niet aanraken noemt wat de opdracht noemt en alle diensten waaraan de firewall regels bindt' -Action {
@@ -247,6 +269,11 @@ Invoke-ImageTest -Name 'Script: de staat die het script in PowerShell 7 schrijft
         Set-Content -LiteralPath (Join-Path $root 'build-info.json') -Value '{}'
         Copy-Item -LiteralPath $dataPath -Destination (Join-Path $staging 'policy\lockdown.json')
         $global:LockdownDataTestRemoved = $false
+        $global:LockdownDataTestRights = @{
+            SeShutdownPrivilege = [string[]] @('*S-1-5-32-544', '*S-1-5-32-545', '*S-1-5-32-551')
+            SeRemoteShutdownPrivilege = [string[]] @('*S-1-5-32-544')
+            SeNetworkLogonRight = [string[]] @('*S-1-1-0', '*S-1-5-32-544')
+        }
         $provider = @{
             IsElevated = { $true }
             GetProvisionedApps = {
@@ -261,6 +288,15 @@ Invoke-ImageTest -Name 'Script: de staat die het script in PowerShell 7 schrijft
             RemoveDefaultUserValue = { param($Hive, $Key, $Name) }
             ProtectDirectory = { param($Path) }
             GetDirectoryAccess = { param($Path) [pscustomobject]@{ Protected = $true; Sids = @('S-1-5-18', 'S-1-5-32-544') } }
+            GetUserRights = {
+                $copy = @{}
+                foreach ($name in @($global:LockdownDataTestRights.Keys)) { $copy[$name] = [string[]] @($global:LockdownDataTestRights[$name]) }
+                return $copy
+            }
+            SetUserRights = {
+                param($Rights)
+                foreach ($name in @($Rights.Keys)) { $global:LockdownDataTestRights[$name] = [string[]] @($Rights[$name]) }
+            }
             GetService = { param($Name) $null }
             DisableService = { param($Name) $true }
             GetFeatures = { @() }
@@ -276,13 +312,15 @@ Invoke-ImageTest -Name 'Script: de staat die het script in PowerShell 7 schrijft
         $stateText = Get-Content -LiteralPath (Join-Path $root 'state\lockdown.json') -Raw
         Assert-True (Test-AgainstSchema $stateText 'lockdown-state.schema.json') 'de staat volgt het schema'
         $state = $stateText | ConvertFrom-Json
-        Assert-Equal 'appx-provisioned,appx-installed,onedrive,services,features,capabilities,audit,temp-files,logs,state-empty,event-logs,remove-staging' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de stappen'
+        Assert-Equal 'appx-provisioned,appx-installed,onedrive,services,features,capabilities,audit,user-rights,temp-files,logs,state-empty,event-logs,remove-staging' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de stappen'
+        Assert-Equal 'SeShutdownPrivilege' (@(($state.steps | Where-Object { $_.name -eq 'user-rights' })[0].changed) -join ',') 'de staat noemt het recht dat veranderde'
         Assert-True (-not (Test-Path -LiteralPath $staging)) 'de bouwmap is weg'
         Assert-True (@(($stateText | ConvertFrom-Json).steps | Where-Object { $_.name -eq 'appx-provisioned' })[0].changed -contains 'Microsoft.Copilot') 'de staat noemt wat is verwijderd'
     }
     finally {
         Remove-TestWorkspace -Path $workspace
         Remove-Variable -Name LockdownDataTestRemoved -Scope Global -ErrorAction SilentlyContinue
+        Remove-Variable -Name LockdownDataTestRights -Scope Global -ErrorAction SilentlyContinue
     }
 }
 

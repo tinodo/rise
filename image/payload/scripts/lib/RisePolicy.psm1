@@ -25,6 +25,19 @@ $script:RiseRefusedPrograms = @(
     'svchost.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'wscript.exe', 'cscript.exe',
     'mshta.exe', 'rundll32.exe', 'regsvr32.exe', 'msiexec.exe', 'certutil.exe'
 )
+# Alleen base.json mag het platform van Azure en de machine zelf noemen. Een regel van een pakket of van Edge die een
+# van deze bereiken raakt, wordt geweigerd. De IPv6-bereiken zijn afgeleid: dezelfde betekenis als in IPv4. Het
+# IPv4-in-IPv6-bereik staat er omdat die schrijfwijze hetzelfde doel kan bereiken als het IPv4-adres.
+$script:RisePlatformRanges = @(
+    @{ Cidr = '169.254.169.254/32'; Reason = 'de metadata-service van Azure' },
+    @{ Cidr = '168.63.129.16/32'; Reason = 'de WireServer van Azure' },
+    @{ Cidr = '169.254.0.0/16'; Reason = 'het link-local-bereik (169.254.0.0/16)' },
+    @{ Cidr = '127.0.0.0/8'; Reason = 'het loopback-bereik (127.0.0.0/8)' },
+    @{ Cidr = '::1/128'; Reason = 'het IPv6-loopbackadres (::1)' },
+    @{ Cidr = 'fe80::/10'; Reason = 'het IPv6-link-local-bereik (fe80::/10)' },
+    @{ Cidr = '::ffff:0:0/96'; Reason = 'een IPv4-adres in IPv6-schrijfwijze (::ffff:0:0/96)' }
+)
+$script:RisePlatformRangeCache = $null
 
 # ---------------------------------------------------------------------------
 # Hulpfuncties: eigenschappen van objecten en hashtables
@@ -1116,6 +1129,86 @@ function Get-RiseOptionalList {
     return , $value
 }
 
+# Het bereik van een adres of CIDR-blok (zoals ConvertTo-RiseAddressText het teruggeeft) als begin en eind in bytes.
+function Get-RiseAddressRange {
+    param([Parameter(Mandatory)] [string] $Text)
+
+    $parts = $Text.Split('/')
+    $bytes = [System.Net.IPAddress]::Parse($parts[0]).GetAddressBytes()
+    $prefix = $bytes.Length * 8
+    if ($parts.Length -eq 2) { $prefix = [int] $parts[1] }
+    $start = New-Object 'byte[]' $bytes.Length
+    $end = New-Object 'byte[]' $bytes.Length
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        $fixedBits = [math]::Max(0, [math]::Min(8, $prefix - (8 * $i)))
+        $mask = (0xFF -shl (8 - $fixedBits)) -band 0xFF
+        $start[$i] = [byte] ($bytes[$i] -band $mask)
+        $end[$i] = [byte] ($bytes[$i] -bor (0xFF -bxor $mask))
+    }
+    return [pscustomobject]@{ Length = $bytes.Length; Start = $start; End = $end }
+}
+
+function Compare-RiseAddressBytes {
+    param([byte[]] $Left, [byte[]] $Right)
+
+    for ($i = 0; $i -lt $Left.Length; $i++) {
+        if ($Left[$i] -lt $Right[$i]) { return -1 }
+        if ($Left[$i] -gt $Right[$i]) { return 1 }
+    }
+    return 0
+}
+
+# Geeft de reden als het adres of blok een bereik van het platform raakt (ook gedeeltelijk), anders $null.
+function Get-RisePlatformConflict {
+    param([Parameter(Mandatory)] [string] $Address)
+
+    if ($null -eq $script:RisePlatformRangeCache) {
+        $cache = New-Object System.Collections.Generic.List[object]
+        foreach ($entry in $script:RisePlatformRanges) {
+            $range = Get-RiseAddressRange -Text $entry.Cidr
+            $cache.Add([pscustomobject]@{ Length = $range.Length; Start = $range.Start; End = $range.End; Reason = $entry.Reason })
+        }
+        $script:RisePlatformRangeCache = $cache.ToArray()
+    }
+    $candidate = Get-RiseAddressRange -Text $Address
+    foreach ($platform in $script:RisePlatformRangeCache) {
+        if ($platform.Length -ne $candidate.Length) { continue }
+        if ((Compare-RiseAddressBytes -Left $candidate.Start -Right $platform.End) -le 0 -and
+            (Compare-RiseAddressBytes -Left $platform.Start -Right $candidate.End) -le 0) {
+            return $platform.Reason
+        }
+    }
+    return $null
+}
+
+# base.json is het enige bestand dat het platform mag noemen. Een bestand met die naam in een map packs telt niet mee.
+function Test-RiseBaseFirewallRule {
+    param([Parameter(Mandatory)] [object] $Rule)
+
+    return ($Rule.source -ceq 'base.json' -and [string]::IsNullOrEmpty([string] $Rule.pack))
+}
+
+# Standaard dicht beschermt niet tegen een expliciete toestemming. Daarom mag een regel buiten base.json het platform
+# nooit noemen, en ook niet zo ruim zijn dat ze het platform insluit.
+function Assert-RiseRuleAvoidsPlatform {
+    param(
+        [Parameter(Mandatory)] [object] $Rule,
+        [Parameter(Mandatory)] [string] $Context
+    )
+
+    if (Test-RiseBaseFirewallRule -Rule $Rule) { return }
+    $where = "$Context ($($Rule.name))"
+    foreach ($literal in $Rule.remoteAddresses) {
+        $reason = Get-RisePlatformConflict -Address $literal
+        if ($null -ne $reason) {
+            throw "${where}: het adres $literal raakt $reason. Alleen base.json noemt het platform; een regel van een pakket of van Edge mag dat nooit."
+        }
+    }
+    if ($Rule.action -ceq 'Allow' -and $Rule.remoteAddresses.Count -eq 0 -and $Rule.hosts.Count -eq 0) {
+        throw "${where}: een toestemming van een pakket of van Edge noemt hosts of adressen. Zonder die lijst geldt ze voor elk adres en dus ook voor de metadata-service en de WireServer."
+    }
+}
+
 function ConvertTo-RiseFirewallRule {
     [CmdletBinding()]
     param(
@@ -1285,6 +1378,7 @@ function Get-RiseFirewallRules {
             $seen.Add($rule.name, $fileName)
             $rule.pack = $packName
             $rule.source = $fileName
+            Assert-RiseRuleAvoidsPlatform -Rule $rule -Context "${fileName}, regel $index"
             $all.Add($rule)
         }
     }
@@ -1381,6 +1475,7 @@ function Get-RiseFirewallPlan {
         $index++
         $rule = ConvertTo-RiseFirewallRule -InputObject $item -Context "regel $index"
         if (-not $seen.Add($rule.name)) { throw "De regelnaam $($rule.name) komt twee keer voor." }
+        Assert-RiseRuleAvoidsPlatform -Rule $rule -Context "regel $index"
         if ($PSBoundParameters.ContainsKey('ProfileApps') -and -not [string]::IsNullOrEmpty($rule.pack)) {
             if (@($ProfileApps) -notcontains $rule.pack) { continue }
         }
@@ -1413,6 +1508,14 @@ function Get-RiseFirewallPlan {
             if ($null -eq $Resolver) { throw "Regel $($rule.name) heeft hosts, maar er is geen resolver opgegeven." }
             foreach ($hostName in $rule.hosts) {
                 $resolved = Resolve-RiseHostForPlan -HostName $hostName -Resolver $Resolver -Cache $cache
+                if (-not (Test-RiseBaseFirewallRule -Rule $rule)) {
+                    foreach ($address in $resolved.Addresses) {
+                        $reason = Get-RisePlatformConflict -Address $address
+                        if ($null -ne $reason) {
+                            throw "Regel $($rule.name): de host $hostName is omgezet naar $address en dat raakt $reason. Een regel van een pakket of van Edge mag het platform nooit noemen. Er is niets toegepast."
+                        }
+                    }
+                }
                 foreach ($address in $resolved.Addresses) { [void] $addresses.Add($address) }
                 if ($resolved.Addresses.Count -eq 0) { $problems.Add("host $hostName ($($resolved.Reason))") }
             }

@@ -154,6 +154,44 @@ Invoke-ImageTest -Name 'Edge: de vaste beleidsregels staan op machineniveau; de 
     Assert-Equal '1' ([string] (Get-RegistryValue 'machine' $edgeKey 'InPrivateModeAvailability')) 'InPrivate uit'
     Assert-Equal '[]' ([string] (Get-RegistryValue 'machine' $edgeKey 'AutoLaunchProtocolsFromOrigins')) 'lege lijst met externe protocollen'
     Assert-Equal '0' ([string] (Get-RegistryValue 'machine' $edgeKey 'CopilotPageContext')) 'Copilot-paginacontext uit'
+    Assert-Equal 'disable_non_proxied_udp' ([string] (Get-RegistryValue 'machine' $edgeKey 'WebRtcLocalhostIpHandling')) 'WebRTC: de registerwaarde, niet de naam van de keuze (DisableNonProxiedUdp)'
+}
+
+Invoke-ImageTest -Name 'Tekstwaarden: een keuzebeleid met tekst gebruikt de tekenreeks uit de ADMX en niet de naam van de keuze' -Action {
+    # Bron: Learn, de pagina van het beleid, 'Policy options mapping'. De tekenreeks tussen haakjes is de registerwaarde;
+    # de naam voor de keuze (bijvoorbeeld DisableNonProxiedUdp) is dat niet.
+    $enumerations = @{
+        'DnsOverHttpsMode' = @('off', 'automatic', 'secure')
+        'WebRtcLocalhostIpHandling' = @('default', 'default_public_and_private_interfaces', 'default_public_interface_only', 'disable_non_proxied_udp')
+    }
+    $checked = 0
+    foreach ($setting in @($script:Settings | Where-Object { @('String', 'ExpandString', 'MultiString') -ccontains $_.type })) {
+        $where = $setting.source + ': ' + $setting.key + '\' + $setting.name
+        $text = [string] $setting.value
+        if ($enumerations.ContainsKey($setting.name)) {
+            Assert-True ($enumerations[$setting.name] -ccontains $text) "$where heeft '$text', en dat is geen registerwaarde van dit beleid (toegestaan: $($enumerations[$setting.name] -join ', '))"
+        }
+        elseif ($setting.name -cmatch '^[1-9][0-9]*$') {
+            Assert-True ($text.Length -gt 0) "${where}: een lijstwaarde is niet leeg"
+        }
+        elseif ($setting.key -cmatch '\\ASR\\Rules$') {
+            Assert-True (@('0', '1', '2', '6') -ccontains $text) "${where}: een ASR-waarde is 0, 1, 2 of 6"
+        }
+        elseif ($setting.name -ceq 'AutoLaunchProtocolsFromOrigins') {
+            Assert-True ($text -cmatch '^\[.*\]$') "${where}: een JSON-lijst"
+        }
+        elseif (@('InitialProgram', 'WorkDirectory') -ccontains $setting.name) {
+            Assert-True ($text -cmatch '^[A-Za-z]:\\') "${where}: een volledig pad"
+        }
+        elseif ($setting.name -ceq 'blockedextensions') {
+            Assert-True ($text -cmatch '^[a-z0-9]+(;[a-z0-9]+)*$') "${where}: extensies gescheiden door ;"
+        }
+        else {
+            Assert-True $false "$where is een nieuwe tekstwaarde: zet de toegestane waarden uit de ADMX of van Learn, met de bron, in deze test"
+        }
+        $checked++
+    }
+    Assert-True ($checked -ge 25) 'er zijn tekstwaarden gecontroleerd'
 }
 
 Invoke-ImageTest -Name 'Office en shell: per gebruiker voor niet-beheerders; het startprogramma niet op machineniveau' -Action {
