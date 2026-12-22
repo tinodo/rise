@@ -493,7 +493,7 @@ Invoke-ImageTest -Name 'Configuratie: bouwmethode vm is de standaard en heeft ge
     Assert-ImageConfig -ConfigText ($withNetwork | ConvertTo-Json -Depth 10)
     $withNetwork.buildMethod = 'aib'
     $withNetwork.PSObject.Properties.Remove('network')
-    Assert-Throws { Assert-ImageConfig -ConfigText ($withNetwork | ConvertTo-Json -Depth 10) } 'network is verplicht bij buildMethod aib' 'aib heeft een netwerk nodig'
+    Assert-Throws { Assert-ImageConfig -ConfigText ($withNetwork | ConvertTo-Json -Depth 10) } 'schema|network' 'aib heeft een netwerk nodig (zonder weigert het schema)'
     $withNetwork.buildMethod = 'x'
     Assert-Throws { Assert-ImageConfig -ConfigText ($withNetwork | ConvertTo-Json -Depth 10) } 'schema' 'een onbekende bouwmethode volgt het schema niet'
     $noUpdate = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test-aib.json') -Raw | ConvertFrom-Json

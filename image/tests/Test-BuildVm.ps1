@@ -193,7 +193,7 @@ function Invoke-FakeCommand {
         'lock list' { return New-Answer -Json '[{"name":"slot","level":"CanNotDelete"}]' }
         'monitor activity-log' { return New-Answer -Json '[]' }
         'resource list' { return New-Answer -Json '[]' }
-        'image builder' { return New-Answer -Json '[]' }
+        'image builder list' { return New-Answer -Json '[]' }
         'group exists' {
             $name = Get-OptionValue -Arguments $Arguments -Name '--name'
             return New-Answer -Json $(if ($vm.Groups.ContainsKey($name) -and $vm.Groups[$name]) { 'true' } else { 'false' })

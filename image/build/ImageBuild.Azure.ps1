@@ -409,7 +409,7 @@ function Get-AzImageTemplateName {
         throw 'De lijst met image templates is niet te lezen.'
     }
     $names = ConvertFrom-AzJson -Raw $result.Raw
-    return @($names)
+    return @($names | Where-Object { -not [string]::IsNullOrWhiteSpace([string] $_) })
 }
 
 function Get-ResourceNameFromId {
