@@ -93,7 +93,13 @@ function New-BuildPolicyHooks {
         Scans = (New-Object System.Collections.Generic.List[string])
         PackSources = @{ 'C:\Program Files\RISE Testapp' = @('testapp.exe') }
         FailCompile = $false
+        WritableFolders = @()
+        FolderScans = 0
     }
+    $folderScanner = {
+        $state.FolderScans++
+        return $state.WritableFolders
+    }.GetNewClosure()
     $compiler = {
         param($XmlPath, $CipPath)
         if ($state.FailCompile) { throw 'compileren mislukt (nep)' }
@@ -122,7 +128,7 @@ function New-BuildPolicyHooks {
         }
         return (New-RiseCiInventory -Hashes $hashes)
     }.GetNewClosure()
-    return [pscustomobject]@{ State = $state; Compiler = $compiler; Scanner = $scanner }
+    return [pscustomobject]@{ State = $state; Compiler = $compiler; Scanner = $scanner; FolderScanner = $folderScanner }
 }
 
 # Draait Build-Policy.ps1 met de omgeving en de haken. Geeft de afsluitcode en de uitvoer terug.
@@ -145,6 +151,7 @@ function Invoke-BuildPolicyScript {
         if ($null -eq $Hooks) { $Hooks = New-BuildPolicyHooks }
         $arguments['Compiler'] = $Hooks.Compiler
         $arguments['Scanner'] = $Hooks.Scanner
+        $arguments['FolderScanner'] = $Hooks.FolderScanner
     }
     elseif ($null -ne $Hooks) {
         if ($null -ne $Hooks.Scanner) { $arguments['Scanner'] = $Hooks.Scanner }

@@ -54,8 +54,8 @@ Learn zegt: bestaat er voor een collectie geen regel, dan mag alles in die colle
 
 `evidence`:
 
-- `gemeten` (78 regels): de originele bestandsnaam is met `Get-AppLockerFileInformation` gelezen op een Windows 11-werkplek (build 26300). De uitgever is bij alle bestanden `O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US`.
-- `afgeleid` (10 regels): het bestand stond niet op die machine (ieexec, msxsl, write, wordpad, mspaint, certoc, devtoolslauncher, diskshadow, winfile) of de naam is een tweede variant (`PWSH.EXE`). De naam is die van het bestand zelf; waar Windows het bestand kent, heeft de regel ook `paths` als tweede vangnet. `msxsl.exe` is geen onderdeel van Windows en staat er alleen zodat geen applicatie zo kan heten.
+- `gemeten` (82 regels): de originele bestandsnaam is met `Get-AppLockerFileInformation` gelezen op een Windows 11-werkplek (build 26300) of op de runner van GitHub (Windows Server 2025, build 26100), 22 december 2026. De uitgever is bij alle bestanden `O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US`. De runner bevestigde de afwijkende namen hieronder (behalve die van `pwsh.exe`, dat niet in de map Windows staat) en las `ieexec`, `mspaint`, `certoc` en `diskshadow` zelf, die op de werkplek ontbraken.
+- `afgeleid` (6 regels): het bestand stond op geen van beide machines (msxsl, write, wordpad, devtoolslauncher, winfile) of de naam is een tweede variant (`PWSH.EXE`). De naam is die van het bestand zelf; waar Windows het bestand kent, heeft de regel ook `paths` als tweede vangnet. `msxsl.exe` is geen onderdeel van Windows en staat er alleen zodat geen applicatie zo kan heten. `pwsh.exe` staat niet in de map Windows, dus de zoektocht van de live toets vindt het niet.
 
 Afspraken:
 
@@ -70,19 +70,34 @@ Afspraken:
 
 De regel `%WINDIR%\*` staat ook programma's toe uit submappen waarin gewone gebruikers bestanden kunnen maken. Code die App Control al vertrouwt (een hash- of uitgeversregel, ook de aanvulling van een pakket, geldt waar het bestand ook staat) kan naar zo'n map worden gekopieerd en daar draaien, ook als het profiel die applicatie niet koos. Het oorspronkelijke pad in `Program Files` wordt wel geweigerd. Learn waarschuwt hier zelf voor: bij een padregel moet je zorgen dat er onder het pad geen submappen zijn die niet-beheerders kunnen beschrijven ([Understanding the path rule condition in AppLocker](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/applocker/understanding-the-path-rule-condition-in-applocker), gelezen 22 december 2026).
 
-Daarom heeft de regel voor de map Windows uitzonderingen op pad voor 17 mappen (`windowsFolder.pathExceptions`). Een uitzondering `%WINDIR%\X\*` dekt ook alles onder `X`. Elke map heeft `evidence` en `source`:
+Daarom heeft de regel voor de map Windows uitzonderingen op pad voor 17 mappen (`windowsFolder.pathExceptions`). Een uitzondering `%WINDIR%\X\*` dekt ook alles onder `X`. Elke map heeft `evidence` en `source`. Gemeten is op twee plaatsen: een Windows 11-werkplek (build 26300, alleen lezen, zonder verhoging) en de runner van GitHub (Windows Server 2025, build 26100, verhoogd), allebei op 22 december 2026, met `Get-RiseWritableWindowsFolders`.
 
-| `evidence` | Mappen | Bron |
-| --- | --- | --- |
-| `richtlijn` (1) | `Temp` | Learn, [Understanding AppLocker default rules](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/applocker/understanding-applocker-default-rules) (bijgewerkt 24 februari 2025): Users hebben in `Temp` Create Files/Write Data en Create Folders/Append Data. |
-| `gemeten` (10) | `Tasks`, `tracing`, `Registration\CRMLog`, `System32\Tasks`, `System32\Tasks_Migrated`, `SysWOW64\Tasks`, `System32\spool\drivers\color`, `debug\WIA`, de `MachineKeys` onder `System32` en onder `SysWOW64` | Een scan van de ACL's van alle mappen onder `C:\Windows` met `Get-RiseWritableWindowsFolders` op een Windows 11-werkplek (build 26300), 22 december 2026. De meting op de runner staat onder 'Gemeten op de runner'. |
-| `derde` (6) | `System32\spool\PRINTERS`, `System32\spool\SERVERS`, `System32\Com\dmp`, `SysWOW64\Com\dmp`, `System32\FxsTmp`, `SysWOW64\FxsTmp` | De lijst van een derde, [UltimateAppLockerByPassList](https://github.com/api0cradle/UltimateAppLockerByPassList/blob/master/Generic-AppLockerbypasses.md) ("from W10 1803", geen bron van Microsoft). Op de werkplek niet als beschrijfbaar gemeten (de map is er niet, niet beschrijfbaar of zonder verhoging niet te lezen). Een map die niet bestaat, doet geen kwaad. |
+| Map (onder `%WINDIR%`) | Gemeten op | Rechten voor gewone gebruikers | Overige bron |
+| --- | --- | --- | --- |
+| `Temp` | runner | Users: Full Control | Learn, [Understanding AppLocker default rules](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/applocker/understanding-applocker-default-rules) (bijgewerkt 24 februari 2025): Users hebben in `Temp` Create Files/Write Data en Create Folders/Append Data |
+| `Tasks` | werkplek, runner | Authenticated Users: Create Files | derde |
+| `tracing` | werkplek, runner | Users: Create Files en Append Data | derde |
+| `Registration\CRMLog` | werkplek, runner | Users: Create Files | derde |
+| `System32\Tasks` | werkplek, runner | Authenticated Users: Write | derde |
+| `System32\Tasks_Migrated` | werkplek | Authenticated Users: Write | derde |
+| `SysWOW64\Tasks` | werkplek, runner | Authenticated Users: Write | derde |
+| `System32\spool\drivers\color` | werkplek, runner | Users: Create Files | derde |
+| `debug\WIA` | werkplek | Authenticated Users: Modify | review |
+| `System32\Microsoft\Crypto\RSA\MachineKeys` | werkplek, runner | Everyone: Write | derde |
+| `SysWOW64\Microsoft\Crypto\RSA\MachineKeys` | werkplek | Everyone: Write | |
+| `System32\spool\PRINTERS` | runner | Users: Create Files en Append Data | derde, review |
+| `System32\spool\SERVERS` | runner | Users: Create Files en Append Data | derde |
+| `System32\Com\dmp` | runner | Users: Create Files en Append Data | derde, review |
+| `SysWOW64\Com\dmp` | runner | Users: Create Files en Append Data | derde |
+| `System32\FxsTmp`, `SysWOW64\FxsTmp` | niet gemeten (de map bestaat op geen van beide machines) | | derde |
+
+De derde is de lijst [UltimateAppLockerByPassList](https://github.com/api0cradle/UltimateAppLockerByPassList/blob/master/Generic-AppLockerbypasses.md) ("from W10 1803", geen bron van Microsoft). `evidence` is `gemeten` voor 15 mappen en `derde` voor de twee `FxsTmp`-mappen. Een map die niet bestaat, doet geen kwaad.
 
 - `Get-RiseWritableWindowsFolders` leest alleen ACL's. Een map telt als beschrijfbaar als Users, Authenticated Users, Everyone of INTERACTIVE het recht heeft om bestanden of mappen te maken (`CreateFiles` of `AppendData`, dus ook `Write`, `Modify` en `FullControl`) in een toegangsregel die voor de map zelf geldt, en een verbodsregel voor dezelfde groep dat recht niet weghaalt. Een regel met `InheritOnly` telt niet voor de map zelf; de mappen eronder krijgen hem wel. Een koppelpunt (junction) wordt niet gevolgd. De functie werkt ook in een 32-bits proces op 64-bits Windows: `System32` gaat dan via `SysNative`.
 - Op de werkplek is ook `%WINDIR%\CCM\Logs` beschrijfbaar (de Configuration Manager-client). Die map is niet opgenomen: ze hoort bij die machine en niet bij het image.
 - `C:\Windows\Temp` komt bij een scan zonder verhoging niet naar voren, omdat de ACL daar niet te lezen is. De scan op de runner is verhoogd.
 - De generator weigert een applicatie van het profiel in een van deze mappen of met het pad van een hulpprogramma zonder originele bestandsnaam: een toestemmingsregel voor zo'n pad zou de uitzondering omzeilen.
-- Alleen kijken naar de lijst is niet genoeg: een later geïnstalleerd onderdeel kan een nieuwe beschrijfbare map onder Windows maken. De live toets `Live-AppLocker-Windows.ps1` scant de map Windows op de runner en faalt bij een beschrijfbare map die geen uitzondering is. De scan hoort ook in de bouw van het image (open punt 7).
+- Alleen een vaste lijst is niet genoeg: software op het image kan een nieuwe beschrijfbare map onder Windows maken. Op de runner staan er bijvoorbeeld mappen van de updaters van Google en Mozilla onder `System32\Tasks`. Daarom scant `Build-Policy.ps1 -Apply` de map Windows op de build-VM en zet elke beschrijfbare map die nog geen uitzondering is in de gekopieerde `applocker.json` (`source` `meting-bouw`, zie `image\build\vm\README.md`). De live toets `Live-AppLocker-Windows.ps1` scant de map Windows op de runner en faalt bij een beschrijfbare map die geen uitzondering is. Wat daarna ontstaat (eerste start, extensies), dekt dit niet (open punt 3).
 
 ## Uitzonderingen en overlap
 
@@ -134,10 +149,25 @@ De live toets `Live-AppControl-AppLocker.vm.ps1` zet het beleid in auditmodus, l
 - `Set-AppLockerPolicy -XmlPolicy` met `<AppLockerPolicy Version="1" />` maakte het beleid weer leeg.
 - In PowerShell 7 laadt `Import-Module AppLocker` de module in een compatibiliteitssessie van Windows PowerShell. Het .NET-type van AppLocker is daar en na `Import-Module` in Windows PowerShell niet altijd geladen. De module gebruikt daarom alleen cmdlets.
 
+### De map Windows (22 december 2026)
+
+Gemeten met de live toetsen `Live-AppLocker-Windows.ps1` en `Live-AppLocker-Student.ps1`, op dezelfde runner (Windows Server 2025, build 26100, verhoogd, PowerShell 7.6).
+
+- **Scan.** `Get-RiseWritableWindowsFolders` las 41281 mappen onder `C:\Windows` in 56 seconden (6 niet te lezen) en vond er 20 waarin Users, Authenticated Users, Everyone of INTERACTIVE kunnen schrijven. Alle 20 vallen onder een uitzondering in `applocker.json`. Naast de mappen uit de tabel zijn dat submappen van `System32\Tasks` (`GoogleSystem`, `GoogleSystem\GoogleUpdater`, `Microsoft\Windows\RemoteApp and Desktop Connections Update`, `Microsoft\Windows\SyncCenter` met alleen Append Data, `Mozilla`) en van `SysWOW64\Tasks` (`Microsoft\Windows\PLA\System` met Everyone: Create Files, `RemoteApp and Desktop Connections Update` en `SyncCenter`). De submappen van Google en Mozilla komen van software op het image van de runner.
+- **Een kopie in elke beschrijfbare map.** De toets kopieerde `whoami.exe` naar elk van die 20 mappen en vroeg `Test-AppLockerPolicy` (BUILTIN\Users, offline) wat er gebeurt. Voor een student: `DeniedByDefault` in alle 20. Zonder de uitzonderingen op pad (een beleid zonder `pathExceptions`): `Allowed` in alle 20. Voor beheerders: `Allowed`. Een nieuwe map onder Windows die geen uitzondering is, en het origineel in `System32`: `Allowed`. De kopieën zijn weer verwijderd.
+- **Hulpprogramma's.** De zoektocht naar de 86 bestandsnamen onder `C:\Windows` (7 seconden) vond 381 programma's (bestanden die met `MZ` beginnen) en 116 andere bestanden met zo'n naam: verschildelta's in de submap `r` van WinSxS en de bestanden van `msra.exe` in WinSxS (Remote Assistance is op de runner niet geïnstalleerd). Alle 381 programma's zijn voor een student geweigerd, ook die in `WinSxS`. Voor elk hulpprogramma dat als programma op de runner staat, noemt minstens een kopie de originele naam uit `applocker.json`. Niet als programma aanwezig op de runner: `pwsh.exe` (staat niet in Windows), `msxsl.exe`, `write.exe`, `wordpad.exe`, `devtoolslauncher.exe`, `winfile.exe` en `msra.exe`.
+- **WinSxS.** De kopie van `pcalua.exe` in een componentmap van WinSxS (en in de submap `r`) heeft net als het origineel in `System32` geen originele bestandsnaam. De uitzondering op uitgever helpt dan niet. Daarom heeft `pcalua.exe` ook het pad `%WINDIR%\WinSxS\*\pcalua.exe`. Dat het zonder dat pad niet was geweigerd, is afgeleid (de uitzondering stond alleen op `System32`) en op de runner niet los gemeten.
+- **`ssh.exe`.** De drie kopieën (in `System32\OpenSSH` en twee in WinSxS) hebben geen originele naam maar het product `OPENSSH FOR WINDOWS`; de regel op product dekt ze.
+- **De wildcard in een pad.** `Test-AppLockerPolicy` (offline): `<map>\WinSxS\*\pcalua.exe` dekt `WinSxS\a\pcalua.exe` en `WinSxS\a\b\pcalua.exe`, niet `WinSxS\pcalua.exe` en niet `WinSxS\a\xpcalua.exe`.
+
 ## Open punten
 
 1. **Beheerders zonder verhoging.** AppLocker behandelt een beheerder die niet verhoogd draait als gewone gebruiker (UAC). Voor zo'n proces geldt dan de regel voor Everyone. Het ontwerp gaat uit van SYSTEM en verhoogde processen; dit is niet gemeten.
 2. **Packaged apps van Windows zelf.** Voor studenten staat er alleen een regel voor de apps van het profiel. Onderdelen van Windows die als packaged app draaien (bijvoorbeeld de invoerlaag) kunnen daardoor geweigerd worden. Proef 4 meet dit; de uitgevers en pakketnamen komen dan in `-Apps`.
-3. **De map Windows is breed.** `%WINDIR%\*` omvat ook mappen waar een gebruiker kan schrijven. Dat is de bekende zwakte van de standaardregel. App Control is hier de tweede laag; AppLocker doet het niet alleen.
-4. **Andere Windows-builds.** De vingerafdruk bleef gelijk na het teruglezen op de runner (Windows Server 2025, build 26100). Dat AppLocker het beleid op een andere build ook zo teruggeeft, is niet gemeten. Wijkt het af, dan faalt `Set-RiseAppLockerPolicy -Apply` met een duidelijke melding.
+3. **Beschrijfbare mappen die later ontstaan.** De uitzonderingen op pad dekken de mappen uit `applocker.json` en wat de scan van de bouw vond. Een map onder Windows die daarna ontstaat (eerste start, een extensie, een stap na de lockdown) is geen uitzondering. Dat gat is niet gedicht: er is geen controle na de eerste start. Padregels zijn bovendien een bekende zwakte; App Control (de eerste laag) weigert nog steeds wat het niet vertrouwt. Niet onderzocht: de omwegen die de lijst van de derde noemt buiten beschrijfbare mappen (alternate data streams, harde koppelingen, de beschrijfbare `AppCache.dat`-bestanden onder `System32\AppLocker`).
+4. **Andere Windows-builds.** De vingerafdruk bleef gelijk na het teruglezen op de runner (Windows Server 2025, build 26100). Dat AppLocker het beleid op een andere build ook zo teruggeeft, is niet gemeten. Wijkt het af, dan faalt `Set-RiseAppLockerPolicy -Apply` met een duidelijke melding. De originele namen en de beschrijfbare mappen zijn gemeten op build 26300 (werkplek) en 26100 (runner); de Windows 11 multi-session-image van de VM is niet gemeten.
 5. **Kindprocessen.** `-Apps` moet de kindprocessen van de pakketten noemen. De module kan ze niet raden.
+6. **Toegankelijkheid en geblokkeerde Windows-programma's.** De review noemt `osk.exe`, `narrator.exe`, `magnify.exe`, `utilman.exe` en `sethc.exe`; ze zijn geblokkeerd (`toegankelijkheid: true`). Een kandidaat die ze nodig heeft, kan ze niet starten. Hetzelfde geldt voor `dfsvc.exe` (ClickOnce), `explorer.exe` en `notepad.exe`: een examen dat die van Windows nodig heeft, kan ze niet als applicatie kiezen. Dat is een besluit voor de eigenaar van het ontwerp. Niet in de lijst, bewust: `rundll32.exe` en de programma's die een studentsessie zelf start (zie hierboven). Of de lijst een sessie van een student echt laat opstarten, is alleen op een VM met handhaving te meten.
+7. **Een applicatie met dezelfde hash als een hulpprogramma.** De generator vergelijkt alleen uitgever, productnaam, bestandsnaam en pad. Een applicatie met een `Hash` die gelijk is aan die van een hulpprogramma wordt niet herkend: die hash is offline niet te vergelijken.
+8. **Wat AppLocker offline niet zegt.** `Test-AppLockerPolicy -User` evalueert de regels voor een gebruiker zonder aanmelding: een echt lokaal account (in Users) en de groepen werken, SYSTEM krijgt `AllowedByDefault` en een onbekende gebruiker geeft een fout. Handhaving zelf, de service Application Identity en het echte token van een sessie zijn niet te meten zonder beleid te zetten.
+9. **Niet gemeten.** `FxsTmp` (twee mappen, alleen van de derde), de submappen van `System32\Tasks` die niet op de runner of werkplek bestaan, en de uitkomst van een student die een kopie echt start.

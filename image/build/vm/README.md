@@ -32,10 +32,10 @@ Dat is een wijziging van de eigenaar van `image/bicep` en `ImageBuild.Lib.ps1`. 
 ```text
 Build-Policy.ps1 [-Apply] [-Root C:\RISE] [-BuildRoot C:\RISE-build] [-AppControlMode audit|enforced]
                  [-ShellDirectory <map>] [-LibPath <map>] [-ConfigPath <bestand>] [-AllowSkeleton]
-                 [-Compiler <scriptblock>] [-Scanner <scriptblock>]
+                 [-Compiler <scriptblock>] [-Scanner <scriptblock>] [-FolderScanner <scriptblock>]
 ```
 
-`-AllowSkeleton`, `-Compiler` en `-Scanner` zijn voor tests (zie hieronder).
+`-AllowSkeleton`, `-Compiler`, `-Scanner` en `-FolderScanner` zijn voor tests (zie hieronder).
 
 ### Invoer
 
@@ -57,7 +57,7 @@ Dit is wat het script schrijft. De namen en vormen zijn die van het runtime-cont
 | `appcontrol\base-allow.cip` | de toegestane lijst: `New-RiseAppControlAllowPolicy` uit `RiseAppControlPolicy.psm1`, gecompileerd met `ConvertTo-RiseCip` |
 | `appcontrol\base-deny.cip` | de verbodslijst: `New-RiseAppControlDenyPolicy` |
 | `appcontrol\packs\<pakket>.cip` | de aanvulling van een pakket: `New-RisePackSupplemental` |
-| `applocker\applocker.json` | kopie van `image/policy/applocker/applocker.json`; de eerste start bouwt daaruit de AppLocker-regels van het profiel |
+| `applocker\applocker.json` | kopie van `image/policy/applocker/applocker.json` plus de uitzonderingen die de scan van de map Windows erbij vindt (zie hieronder); de eerste start bouwt daaruit de AppLocker-regels van het profiel |
 | `firewall\base.json` | kopie van `image/policy/firewall/base.json` |
 | `firewall\packs\<pakket>.json` | de firewallregels van een pakket met eindpunten (zie hieronder) |
 | `gpo\machine\Registry.pol`, `gpo\nonadmin\Registry.pol` | de vaste instellingen uit `image/policy/registry`: `Get-RiseRegistrySettings` en `ConvertTo-RiseRegistryPol -Scope` |
@@ -67,6 +67,19 @@ Dit is wat het script schrijft. De namen en vormen zijn die van het runtime-cont
 De tussenbestanden (de XML van de beleidsbestanden) staan in `C:\RISE-build\work\appcontrol\`. Ze blijven niet in het image: `C:\RISE-build` gaat weg bij de lockdown.
 
 De Edge-websites en de startpagina komen niet uit de build maar uit het profiel bij de eerste start. `Registry.pol` van de build heeft ze niet.
+
+### De scan van de map Windows
+
+AppLocker staat programma's in `%WINDIR%\*` toe. Een map onder Windows waarin gewone gebruikers kunnen schrijven is daarom een omweg: code die App Control vertrouwt, kan er naartoe worden gekopieerd en draait daar (zie `image/policy/applocker/README.md`). `applocker.json` heeft een vaste lijst van zulke mappen als uitzondering. Software op dit image kan er meer hebben gemaakt. Daarom roept `Build-Policy.ps1 -Apply` `Get-RiseWritableWindowsFolders` aan (uit `C:\RISE\bin\lib\RiseAppControl.psm1`; alleen ACL's lezen, volledig en verhoogd ongeveer een minuut) en voegt elke beschrijfbare map die nog geen uitzondering is toe aan de **gekopieerde** `applocker.json`:
+
+- alleen de bovenste nieuwe map (een uitzondering op `X\*` dekt ook alles onder `X`);
+- `evidence` is `gemeten`, `source` is `meting-bouw` (een sleutel in `bronnen`) en `note` noemt de rechten;
+- de nieuwe uitzonderingen staan achter de bestaande, gesorteerd op pad. De uitvoer is vast: dezelfde scan geeft dezelfde bytes;
+- is er niets nieuws, dan blijft het bestand een byte-voor-byte kopie van de bron;
+- het resultaat wordt teruggelezen met `Get-RiseAppLockerXml`, dezelfde lezer als de eerste start;
+- een map buiten `%WINDIR%` of met `..` in het pad laat de build mislukken (`writable-folder-invalid`), net als meer dan 500 nieuwe mappen (`writable-folders-many`).
+
+De bron in `image/policy/applocker/` verandert niet. De scan loopt na de pakketten (de stap `policy`), dus ook mappen die een pakket maakt worden meegenomen. Wat daarna nog bij de eerste start of door een extensie ontstaat, valt hier buiten (zie *Wat het contract niet dekt*). In plan-modus wordt er niet gescand.
 
 ### De modus
 
@@ -114,6 +127,7 @@ De vorm die `Get-RiseManifestHash` in `RiseVm.psm1` leest, en die dit script sch
 | `input-missing` | een bron, een module of een map ontbreekt |
 | `pack-missing`, `pack-invalid` | `pack.json` ontbreekt of is ongeldig (dezelfde toets als de VM: `Test-RisePack`) |
 | `pack-endpoints-no-program`, `pack-endpoint-protocol` | de firewallregels van een pakket zijn niet te maken |
+| `writable-folder-invalid`, `writable-folders-many` | de scan van de map Windows vond een map die niet als uitzondering kan, of meer dan 500 nieuwe |
 | `shell-missing` | `RiseShell.exe` ontbreekt (draai eerst `Build-Shell.ps1`) |
 | `platform-signers-unresolved` | een gehandhaafde bouw met onopgeloste platformonderdelen |
 | `mode-mismatch`, `cip-missing`, `policy-empty-<laag>`, `policy-unreadable-<laag>`, `manifest-shell` | het resultaat klopt niet na het schrijven |
@@ -122,7 +136,7 @@ Fouten van de generators (bijvoorbeeld een aanvulling die de toets weigert, of e
 
 ### Haken voor tests
 
-`-Compiler { param($XmlPath, $CipPath) }` vervangt `ConvertFrom-CIPolicy` (standaard `ConvertTo-RiseCip`). `-Scanner { param($Kind, $Files, $Directory) }` vervangt de scan van ConfigCI: `$Kind` is `rise` (`$Files` is de lijst met RISE-bestanden) of `pack` (`$Directory` is `installDir`). Beide geven een inventaris terug (`New-RiseCiInventory`). `-AllowSkeleton` laat de generators een eigen skelet gebruiken als de voorbeeldbeleiden van Windows ontbreken.
+`-Compiler { param($XmlPath, $CipPath) }` vervangt `ConvertFrom-CIPolicy` (standaard `ConvertTo-RiseCip`). `-Scanner { param($Kind, $Files, $Directory) }` vervangt de scan van ConfigCI: `$Kind` is `rise` (`$Files` is de lijst met RISE-bestanden) of `pack` (`$Directory` is `installDir`). Beide geven een inventaris terug (`New-RiseCiInventory`). `-FolderScanner { }` vervangt `Get-RiseWritableWindowsFolders` en geeft objecten terug met `Relative` (`%WINDIR%\...`) en `Rights`. `-AllowSkeleton` laat de generators een eigen skelet gebruiken als de voorbeeldbeleiden van Windows ontbreken.
 
 ## Install-FirstBoot.ps1
 
@@ -140,7 +154,7 @@ De configuratie komt niet vanzelf op de VM. `New-ImageManifest` neemt hem op als
 
 | Bestand | Wat |
 |---|---|
-| `image/tests/Test-BuildPolicy.vm.ps1` | `Build-Policy.ps1` met de echte generators en bronnen in een tijdelijke map, voor beide modi en voor de fouten; de firewallregels; het contract met `apply-profile.ps1` (plan-modus); de stappen na de pakketten (bestaan, ASCII, Windows PowerShell 5.1); `Build-Shell.ps1`, `Install-FirstBoot.ps1` en `Lockdown.ps1`. ConfigCI is niet nodig: een nep-compiler en een nep-scan vervangen hem. |
+| `image/tests/Test-BuildPolicy.vm.ps1` | `Build-Policy.ps1` met de echte generators en bronnen in een tijdelijke map, voor beide modi en voor de fouten; de firewallregels; de scan van de map Windows (met een nep-scan: een nieuwe map wordt een uitzondering, een gedekte map niet); het contract met `apply-profile.ps1` (plan-modus); de stappen na de pakketten (bestaan, ASCII, Windows PowerShell 5.1); `Build-Shell.ps1`, `Install-FirstBoot.ps1` en `Lockdown.ps1`. ConfigCI is niet nodig: een nep-compiler en een nep-scan vervangen hem. |
 | `image/tests/Test-Manifest.ps1` | onder meer de regel voor `config.json` in het manifest |
 | `image/tests/BuildPolicyHelpers.ps1` | de nagemaakte build-VM en de haken, gedeeld door de test en de live test |
 | `image/tests/live/Live-BuildPolicy.vm.ps1` | alleen op de runner: bouwt de shell en het testpakket echt (csc), draait `Build-Policy.ps1 -Apply` met ConfigCI, laadt de uitkomst in **auditmodus** met CiTool en verwijdert hem, en laat `apply-profile.ps1` de boom lezen |
@@ -185,5 +199,6 @@ Een lokale meting met ConfigCI (werkplek): `-ScriptFileNames` geeft voor een `.p
 - **COM-objecten van pakketten.** De lijst met toegestane COM-objecten voor een aanvulling is leeg; een pakket met `comObjects` faalt.
 - **Platformonderdelen.** Zolang `platform-signers.json` onopgeloste onderdelen heeft, kan alleen een auditbouw slagen. De eerste echte build is dus een auditbouw.
 - **Niet gemeten op een echte build-VM:** de duur van de scan met ConfigCI (vooral bij een pakket met veel bestanden), de aanwezigheid van ConfigCI en de voorbeeldbeleiden van Windows op de Windows 11-image, en of de hashregels van de scripts (op de bytes met LF zoals ze uit GitHub komen) kloppen met wat PowerShell bij de controle berekent. Dat meten de proeven 2 en 3.
+- **Beschrijfbare mappen onder Windows na de stap `policy`.** De scan loopt in `Build-Policy.ps1`. Een map die daarna ontstaat (bij de eerste start, door een extensie of door een stap na de lockdown) is geen uitzondering. De live toets `Live-AppLocker-Windows.ps1` meet dit op de runner; voor de VM zelf is er geen controle na de eerste start. `Get-RiseWritableWindowsFolders` kan dat doen; de runtime-eigenaar kan hem bij de eerste start aanroepen en een gevonden map melden.
 - **`image/README.md`** noemt nog `applocker\base.xml` en `applocker\apps\<pack>.xml`; het contract van `image/payload/README.md` en deze stap is `applocker\applocker.json`.
 - **De open punt 'De vorm van `policy\manifest.json`'** in `image/payload/README.md` is met dit bestand beantwoord. De eigenaar van `image/payload` kan het bijwerken.

@@ -70,6 +70,9 @@ Invoke-ImageTest -Name 'Live: Build-Shell.ps1 en Build-Policy.ps1 bouwen de boom
         $result = Invoke-BuildPolicyScript -Environment $environment -Apply -RealTools -Hooks ([pscustomobject]@{ Scanner = $scanner })
         $result.Lines | Out-Host
         Assert-Equal 0 $result.Exit ('Build-Policy.ps1 -Apply: ' + $result.Text)
+        # De bouw scant de map Windows met de echte functie (verhoogd, volledig) en voegt wat nieuw is toe aan applocker.json.
+        Assert-True ($result.Text -match 'de scan van de map Windows vond (\d+) beschrijfbare map\(pen\), (\d+) nog geen uitzondering') 'de bouw heeft de map Windows gescand'
+        ('SCAN-BOUW: ' + $matches[1] + ' beschrijfbare mappen onder Windows gevonden, ' + $matches[2] + ' daarvan nog geen uitzondering in applocker.json') | Out-Host
 
         $policy = $environment.Policy
         $expected = @('appcontrol\base-allow.cip', 'appcontrol\base-deny.cip', 'appcontrol\packs\rise-testapp.cip', 'applocker\applocker.json',

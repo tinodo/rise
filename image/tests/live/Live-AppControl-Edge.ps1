@@ -106,7 +106,8 @@ Invoke-ImageTest -Name 'Live: Edge onder de toegestane lijst in auditmodus (meti
             if ($null -ne $found) {
                 $signature = Get-AuthenticodeSignature -LiteralPath $found
                 $signer = $(if ($null -ne $signature.SignerCertificate) { 'onderwerp ' + $signature.SignerCertificate.Subject + ' | uitgever van het certificaat ' + $signature.SignerCertificate.Issuer } else { 'geen ondertekenaar' })
-                ('EDGE: handtekening van ' + $name + ': ' + $signature.Status + ' | ' + $signer) | Out-Host
+                $osBinary = $(if ($null -ne $signature.PSObject.Properties['IsOSBinary']) { [string] $signature.IsOSBinary } else { 'onbekend' })
+                ('EDGE: handtekening van ' + $name + ': ' + $signature.Status + ' | ' + $signer + ' | IsOSBinary ' + $osBinary) | Out-Host
             }
         }
 

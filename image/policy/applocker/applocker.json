@@ -37,6 +37,10 @@
     "meting-runner": {
       "naam": "Meting op de runner van GitHub (Windows Server 2025, build 26100), 22 december 2026",
       "toelichting": "De live toets Live-AppLocker-Windows.ps1: een volledige scan van de ACL's onder C:\\Windows (verhoogd, 41281 mappen), Get-AppLockerFileInformation voor de bestanden en Test-AppLockerPolicy voor een kopie in elke beschrijfbare map."
+    },
+    "meting-bouw": {
+      "naam": "Scan tijdens de bouw van het image (Build-Policy.ps1)",
+      "toelichting": "Get-RiseWritableWindowsFolders op de build-VM, na de installatie van de pakketten. Een beschrijfbare map die nog geen uitzondering is, komt als uitzondering in het applocker.json dat naar C:\\RISE\\policy gaat. Dit bronbestand verandert daardoor niet."
     }
   },
   "sids": {
