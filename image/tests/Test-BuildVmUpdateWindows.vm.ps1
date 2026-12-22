@@ -478,6 +478,21 @@ Invoke-ImageTest -Name 'Update-Windows: de diensten wuauserv, bits en cryptsvc d
     Assert-Counts $run 0 0 0 $false 'usosvc ontbreekt (Windows zonder die dienst)'
     Assert-True ($run.Text -match 'AFWEZIG: dienst usosvc') 'de uitvoer noemt het'
 
+    # usosvc is optioneel: een start die mislukt of een dienst die niet aan te zetten is, geeft een waarschuwing en geen fout.
+    $world = New-World @{ StartFails = @('usosvc') }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true }
+    Assert-Counts $run 0 0 0 $false 'usosvc start niet: een waarschuwing, geen fout'
+    Assert-True ($run.Text -match 'WAARSCHUWING: dienst usosvc is niet te starten; de WUA werkt ook zonder') 'de uitvoer noemt het'
+
+    $world = New-World
+    $world.Services.usosvc.StartType = 'Disabled'
+    $providers = New-Provider $world
+    $providers['SetStartType'] = { param($Name, $StartType) throw 'toegang geweigerd' }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true; Providers = $providers }
+    Assert-Counts $run 0 0 0 $false 'usosvc is niet aan te zetten: een waarschuwing, geen fout'
+    Assert-True ($run.Text -match 'WAARSCHUWING: dienst usosvc staat uit en is niet op Manual te zetten; de WUA werkt ook zonder') 'de uitvoer noemt het'
+    Assert-Equal 0 @(Get-Calls $world 'StartService usosvc').Count 'een dienst die uit blijft staan wordt niet gestart'
+
     $world = New-World
     $world.Services.wuauserv.StartType = 'Disabled'
     $providers = New-Provider $world

@@ -6,7 +6,8 @@
 #
 # Zonder -Apply is dit een plan: het script ZOEKT alleen (dat wijzigt niets aan de machine), toont wat het zou installeren en
 # downloadt en installeert niets. Met -Apply zorgt het eerst dat de diensten wuauserv, bits en cryptsvc draaien (een dienst die
-# uit staat gaat op Manual; usosvc idem als hij bestaat), zet het de Store-autoupdate uit (HKLM\SOFTWARE\Policies\Microsoft\
+# uit staat gaat op Manual; zonder een van deze drie is er een fout). usosvc is optioneel: ontbreekt hij, staat hij uit of is hij
+# niet te starten, dan is dat een waarschuwing, want de WUA-COM werkt zonder. Verder zet het de Store-autoupdate uit (HKLM\SOFTWARE\Policies\Microsoft\
 # WindowsStore AutoDownload = 2, zodat een bijgewerkte inbox-app op de bouw-account sysprep later niet laat mislukken met
 # 0x80073cf2) en doet het daarna de pas. Er kan geen interactieve vraag blijven hangen: een update die invoer van een gebruiker
 # kan vragen wordt overgeslagen, een EULA wordt alleen met -AcceptEula geaccepteerd, de installatie draait stil (ForceQuiet) en
@@ -170,15 +171,23 @@ function Get-RebootReason {
 function Initialize-UpdateService {
     param([hashtable] $P)
     foreach ($name in $script:ServiceNames) {
+        $optional = ($script:OptionalServices -contains $name)
         $service = & $P['GetService'] $name
         if (-not [bool] $service.Exists) {
             Add-Line ('AFWEZIG: dienst ' + $name)
-            if ($Apply -and $script:OptionalServices -notcontains $name) { throw ('service-missing-' + $name) }
+            if ($Apply -and -not $optional) { throw ('service-missing-' + $name) }
             continue
         }
         if ([string] $service.StartType -eq 'Disabled') {
             if ($Apply) {
-                try { [void] (& $P['SetStartType'] $name 'Manual') } catch { throw ('service-enable-' + $name) }
+                try {
+                    [void] (& $P['SetStartType'] $name 'Manual')
+                }
+                catch {
+                    if (-not $optional) { throw ('service-enable-' + $name) }
+                    Add-Line ('WAARSCHUWING: dienst ' + $name + ' staat uit en is niet op Manual te zetten; de WUA werkt ook zonder')
+                    continue
+                }
                 Add-Line ('OK: dienst ' + $name + ' stond uit (Disabled) en staat nu op Manual')
             }
             else {
@@ -189,7 +198,14 @@ function Initialize-UpdateService {
             Add-Line ('OK: dienst ' + $name + ' draait')
         }
         elseif ($Apply) {
-            try { [void] (& $P['StartService'] $name) } catch { throw ('service-start-' + $name) }
+            try {
+                [void] (& $P['StartService'] $name)
+            }
+            catch {
+                if (-not $optional) { throw ('service-start-' + $name) }
+                Add-Line ('WAARSCHUWING: dienst ' + $name + ' is niet te starten; de WUA werkt ook zonder')
+                continue
+            }
             Add-Line ('OK: dienst ' + $name + ' is gestart')
         }
         else {
