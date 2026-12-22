@@ -3,8 +3,9 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'PostBuild.Lib.ps1')
 
 # De bouwmethode vm (buildMethod vm): de pipeline maakt een eigen bouw-VM, voert de stappen van de build erop uit met Run Command en
-# legt de VM daarna vast in de galleries. Er is geen enkel opslagonderdeel: geen account, geen container, geen deelbare toegang en
-# geen bestandsshare, en geen Run Command met scriptUri of outputBlobUri. Het script staat inline in de aanroep; de bestanden van RISE
+# legt de VM daarna vast in de galleries. Er is geen opslagonderdeel van ons: geen account, geen container, geen deelbare toegang,
+# geen bestandsshare en geen private endpoint, en geen Run Command met scriptUri of outputBlobUri. (Beheerde boot diagnostics en de
+# gast-status van Trusted Launch beheert Azure zelf; ze vallen daar buiten.) Het script staat inline in de aanroep; de bestanden van RISE
 # haalt de VM zelf op van GitHub, op de commit van de run, met een controlesom (File-stappen, zie ImageBuild.Lib.ps1).
 # Alles in Azure loopt via Invoke-AzSafe. Er komen geen ID's in het log en het wachtwoord van de VM wordt afgeschermd.
 #
@@ -38,10 +39,18 @@ $script:VmExtensionSettleSeconds = 60
 $script:VmExtensionMaxAttempts = 3
 $script:VmExtensionFolderWaitMinutes = 5
 $script:VmDeallocateWaitMinutes = 15
+# Een beleid installeert Guest Configuration pas ongeveer 10 tot 15 minuten nadat de VM is gemaakt. De laatste ronde waarin de pipeline
+# extensies verwijdert, begint daarom pas als de bouw-VM minstens zo lang bestaat; wat daarna nog binnenkomt, valt op bij de controle
+# na Prepare-Capture (alleen lezen) en laat de build stoppen.
+$script:VmMinimumAgeMinutes = 25
 
 # De extensie van het Run Command-mechanisme blijft staan: zonder zou de pipeline de VM niet meer kunnen aansturen, en de engine van
 # RISE gebruikt dezelfde extensie op elke examen-VM.
 $script:VmOwnExtensionPattern = 'RunCommand'
+# Platformsoftware van Azure (uitgever Microsoft.CPlat.Core): de controle na Prepare-Capture laat die toe, de verwijderrondes voor sysprep
+# verwijderen alles behalve de Run Command-extensie.
+$script:VmPlatformPublisherPattern = '^Microsoft\.CPlat\.Core$'
+$script:VmPlatformTypePattern = '^Microsoft\.CPlat\.Core\.'
 $script:VmExtensionRoot = 'C:\Packages\Plugins'
 
 # De staat die Prepare-Capture.ps1 meldt als sysprep klaar is (ImageState in het register). De VM sluit dan zelf niet af.
@@ -86,6 +95,7 @@ function New-VmBuildSession {
         Clock = $Clock
         Counter = 0
         BootTime = ''
+        VmCreatedUtc = $null
         LargestScript = 0
         Timings = [System.Collections.Generic.List[object]]::new()
         Notes = [System.Collections.Generic.List[string]]::new()
@@ -551,7 +561,8 @@ function ConvertTo-VmDownloadLine {
 }
 
 # Eén pass van Windows Update: het script ophalen (met controlesom), draaien en weer verwijderen. Elke pass staat op zichzelf, zodat
-# een herstart ertussen niets kapot maakt.
+# een herstart ertussen niets kapot maakt. -AcceptEula hoort erbij: zonder slaat het script een update met een gebruiksrechtovereenkomst
+# over en telt die als nog te doen, en dan komt de lus niet tot een pass zonder werk.
 function ConvertTo-VmWindowsUpdateLine {
     [CmdletBinding()]
     param(
@@ -566,7 +577,7 @@ function ConvertTo-VmWindowsUpdateLine {
         '$global:LASTEXITCODE = 0',
         '$code = 0',
         'try {',
-        "    & $destination -Apply -ExcludeTitle $patterns -Limit $limit",
+        "    & $destination -Apply -ExcludeTitle $patterns -Limit $limit -AcceptEula",
         '    $code = $LASTEXITCODE',
         '}',
         'finally {',
@@ -577,8 +588,10 @@ function ConvertTo-VmWindowsUpdateLine {
 
 # Windows Update in passes: een pass zoekt, downloadt en installeert (Update-Windows.ps1) en meldt als laatste regel
 # RISE-WU {"installed":N,"failed":M,"remaining":R,"rebootRequired":true|false}. Na een pass die een herstart vraagt, herstart de
-# pipeline en volgt een nieuwe pass. De stap is klaar als een pass niets meer te installeren overlaat en geen herstart vraagt. Is dat na
-# maxPasses passes niet zo, of installeert een pass niets terwijl er nog iets te doen is, dan mislukt de build.
+# pipeline en volgt een nieuwe pass. De stap is pas klaar na een pass die niets installeerde, geen werk overlaat (remaining 0) en geen
+# herstart vraagt: een verse zoekactie die niets vond. remaining van een pass die wel iets installeerde is gevonden min geinstalleerd,
+# een aftrekking en geen nieuwe zoekactie, dus zo'n pass sluit de lus niet. Is dat na maxPasses passes niet zo, of installeert een pass
+# niets terwijl er nog iets te doen is, dan mislukt de build.
 function Invoke-VmWindowsUpdate {
     [CmdletBinding()]
     param(
@@ -596,7 +609,7 @@ function Invoke-VmWindowsUpdate {
         $pass++
         if ($pass -gt $maxPasses) {
             $last = $reports[$reports.Count - 1]
-            throw "Windows Update is na $maxPasses passes niet klaar (nog te installeren: $($last.Remaining), herstart nodig: $($last.RebootRequired)). Verhoog windowsUpdate.maxPasses of onderzoek de update."
+            throw "Windows Update is na $maxPasses passes niet klaar: de laatste pass installeerde nog $($last.Installed) update(s) (nog te doen: $($last.Remaining), herstart nodig: $($last.RebootRequired)) en een pass zonder werk is niet gezien. Verhoog windowsUpdate.maxPasses of onderzoek de update."
         }
         $answer = Invoke-VmScript -Session $Session -Label "windows-update, pass $pass" -Line @(ConvertTo-VmWindowsUpdateLine -Step $Step) -MaxMinutes $script:VmWindowsUpdatePassMinutes
         $report = Get-VmSentinel -Output $answer.Output -Name 'WU'
@@ -622,7 +635,7 @@ function Invoke-VmWindowsUpdate {
             Invoke-VmRestart -Session $Session
             continue
         }
-        if ($entry.Remaining -eq 0) {
+        if ($entry.Installed -eq 0 -and $entry.Remaining -eq 0) {
             break
         }
         if ($entry.Installed -eq 0) {
@@ -720,7 +733,8 @@ function Get-VmExtensionEntry {
             throw 'Een extensie op de bouw-VM heeft een naam met tekens die de pipeline niet doorgeeft.'
         }
         $own = "$($entry.Name) $($entry.Type) $($entry.Publisher)" -match $script:VmOwnExtensionPattern
-        $result.Add([pscustomobject]@{ Name = $entry.Name; Publisher = $entry.Publisher; Type = $entry.Type; Own = $own })
+        $platform = ($entry.Publisher -match $script:VmPlatformPublisherPattern) -or ($entry.Type -match $script:VmPlatformTypePattern)
+        $result.Add([pscustomobject]@{ Name = $entry.Name; Publisher = $entry.Publisher; Type = $entry.Type; Own = $own; Platform = $platform })
     }
     return @($result)
 }
@@ -767,8 +781,9 @@ function ConvertTo-VmExtensionFolderLine {
 # kan een extensie terugzetten: na het verwijderen wacht de pipeline kort en kijkt nog eens. Komt de extensie steeds terug (meer dan
 # VmExtensionMaxAttempts keer), dan stopt de build: er wordt niets vastgelegd en niets gepubliceerd.
 # FolderCheck: na het verwijderen kijkt een Run Command of hun mappen in C:\Packages\Plugins leeg zijn. fail laat de build stoppen als er na
-# de wachttijd nog bestanden staan (vlak voor sysprep: ze zouden in het image komen), warn meldt het alleen, none slaat het over (na sysprep
-# raakt de pipeline de VM niet meer aan met een Run Command).
+# de wachttijd nog bestanden staan (vlak voor sysprep: ze zouden in het image komen), warn meldt het alleen, none slaat het over.
+# Na sysprep verwijdert de pipeline niets meer: een extensie verwijderen laat de agent in de gast schrijven. Daar is
+# Assert-VmNoForeignExtension voor, dat alleen leest.
 function Remove-VmForeignExtension {
     [CmdletBinding()]
     param(
@@ -860,6 +875,62 @@ function Remove-VmForeignExtension {
     return [pscustomobject]@{ Stage = $Stage; Removed = @($removedNames); Attempts = $attempts; FoldersLeft = $foldersLeft }
 }
 
+# Alleen lezen, via ARM: staat er op de bouw-VM een extensie van een beleid, dan stopt de build. Dit draait na Prepare-Capture. Vanaf dan
+# schrijft de pipeline niets meer in de gast: een extensie verwijderen laat de VM-agent in de gast werken (de handler wordt verwijderd, er
+# komen bestanden en logs bij), en dat zou na sysprep in het image komen. Een extensie die dan nog binnenkomt (een beleid dat later zijn
+# werk doet), laat de build stoppen: er wordt niets vastgelegd en niets gepubliceerd. Van een beleid is alles behalve de Run Command-
+# extensie en wat van het platform komt (uitgever Microsoft.CPlat.Core).
+function Assert-VmNoForeignExtension {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [string] $Stage
+    )
+
+    $present = @(Get-VmExtensionEntry -Session $Session)
+    $foreign = @($present | Where-Object { -not $_.Own -and -not $_.Platform })
+    $kept = @($present | Where-Object { $_.Own -or $_.Platform } | ForEach-Object { Get-SafeName -Value $_.Name } | Select-Object -Unique)
+    if ($foreign.Count -gt 0) {
+        $names = @($foreign | ForEach-Object { Get-SafeName -Value $_.Name } | Select-Object -Unique)
+        throw "Op de bouw-VM staat $($names.Count) extensie(s) van een beleid ($($names -join ', ')) nadat sysprep klaar is ($Stage). De pipeline schrijft na sysprep niets meer in de gast, dus ze verwijdert de extensie niet. Er wordt niets vastgelegd en niets gepubliceerd; kies een subscription zonder die regel of laat de build opnieuw lopen."
+    }
+    $keptText = if ($kept.Count -gt 0) { "; blijft staan (Run Command of platform): $($kept -join ', ')" } else { '' }
+    $Session.Notes.Add("Extensies op de bouw-VM ($Stage, alleen gelezen): geen extensie van een beleid$keptText.")
+    Write-SafeLine "Extensies op de bouw-VM ($Stage, alleen gelezen): geen extensie van een beleid."
+}
+
+# Wacht tot de bouw-VM minstens VmMinimumAgeMinutes bestaat, gerekend vanaf het einde van de uitrol (VmCreatedUtc). Een beleid zet
+# Guest Configuration pas na ongeveer 10 tot 15 minuten op de VM; de laatste verwijderronde voor sysprep moet daarna komen. Is er te weinig
+# tijd over in de bouw om het restant af te wachten, dan stopt de build hier, voordat er iets is vastgelegd.
+function Wait-VmMinimumAge {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    if ($null -eq $Session.VmCreatedUtc) {
+        return
+    }
+    $age = ((& $Session.Clock) - [datetime] $Session.VmCreatedUtc).TotalMinutes
+    if ($age -ge $script:VmMinimumAgeMinutes) {
+        return
+    }
+    $rest = [int] [math]::Ceiling($script:VmMinimumAgeMinutes - $age)
+    $allowed = Get-VmStepTimeoutMinutes -Session $Session -MaxMinutes $rest -What 'wachten tot de bouw-VM oud genoeg is voor sysprep'
+    if ($allowed -lt $rest) {
+        throw "De bouw-VM bestaat $([int] [math]::Floor($age)) minuten en moet er minstens $($script:VmMinimumAgeMinutes) zijn voor de laatste ronde waarin extensies van het beleid verwijderd worden. Er is niet genoeg bouwtijd over om de resterende $rest minuten af te wachten."
+    }
+    Write-SafeLine "De bouw-VM bestaat $([int] [math]::Floor($age)) minuten; de pipeline wacht nog $rest minuten, want een beleid zet zijn extensies pas na ongeveer 10 tot 15 minuten op de VM."
+    [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'wachten-op-minimumleeftijd' -Clock $Session.Clock -Action {
+            & $Session.Sleep ($rest * 60)
+        })
+    $Session.Notes.Add("De pipeline wachtte $rest minuten voor de laatste verwijderronde: de bouw-VM moet minstens $($script:VmMinimumAgeMinutes) minuten bestaan.")
+}
+
 # --- Vastleggen ---
 
 function Get-AzVmPowerState {
@@ -891,8 +962,8 @@ function Assert-VmStandardSecurity {
     $answer = Invoke-AzSafe -Arguments @('vm', 'get-instance-view', '--resource-group', $Session.ResourceGroup, '--name', $Session.VmName,
         '--query', 'securityProfile.securityType', '--output', 'tsv') -AllowFailure -Quiet -Description 'beveiligingstype van de bouw-VM lezen'
     if (-not $answer.Success) {
-        $Session.Warnings.Add('Het beveiligingstype van de bouw-VM is niet te lezen; de pipeline kon niet controleren dat het geen Trusted Launch is.')
-        return 'niet te lezen'
+        # Fail closed: een capture van een Trusted Launch-VM past niet bij de imagedefinitie. Is het type niet te lezen, dan is het niet te weten.
+        throw "Het beveiligingstype van de bouw-VM is niet te lezen ($($answer.SafeError)). De pipeline kan dan niet controleren dat het geen Trusted Launch is, en bouwt niet verder."
     }
     $type = $answer.Raw.Trim()
     if ($type -in '', 'None', 'null', 'Standard') {
@@ -902,9 +973,10 @@ function Assert-VmStandardSecurity {
     throw "De bouw-VM heeft het beveiligingstype $(Get-SafeName -Value $type -MaxLength 40), geen standaard. Een capture van een Trusted Launch-VM bevat guest state en past niet bij een imagedefinitie met TrustedLaunchSupported. Controleer of het subscription Trusted launch als standaard instelt (TrustedLaunchByDefaultPreview)."
 }
 
-# Legt de bouw-VM vast, in deze volgorde: de extensies van het beleid weg (en de mappen ervan), Prepare-Capture.ps1 (sysprep met een
-# tijdelijk beheerdersaccount; de VM sluit zelf niet af), de extensies nog eens controleren (alleen via ARM), de VM vrijgeven
-# (deallocate), wachten op deallocated en generaliseren. Het bewijs dat sysprep klaar is, is de resultaatregel
+# Legt de bouw-VM vast, in deze volgorde: wachten tot de VM minstens VmMinimumAgeMinutes bestaat, de extensies van het beleid weg (en de
+# mappen ervan; de laatste verwijderronde), het bouwaccount weg en Prepare-Capture.ps1 (sysprep met een tijdelijk beheerdersaccount; de VM
+# sluit zelf niet af), de extensies nog eens controleren (alleen lezen, via ARM: na sysprep schrijft de pipeline niets meer in de gast),
+# de VM vrijgeven (deallocate), wachten op deallocated en generaliseren. Het bewijs dat sysprep klaar is, is de resultaatregel
 # RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}. Dat de VM stilstaat, bewijst niets.
 function Invoke-VmCapture {
     [CmdletBinding()]
@@ -916,6 +988,7 @@ function Invoke-VmCapture {
         [object[]] $CaptureStep
     )
 
+    Wait-VmMinimumAge -Session $Session
     [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-voor-sysprep' -Clock $Session.Clock -Action {
             Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
         })
@@ -932,7 +1005,7 @@ function Invoke-VmCapture {
     Write-SafeLine "Sysprep klaar: de VM meldt $($script:VmCaptureImageState)."
 
     [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-na-prepare-capture' -Clock $Session.Clock -Action {
-            Remove-VmForeignExtension -Session $Session -Stage 'na Prepare-Capture' -FolderCheck none
+            Assert-VmNoForeignExtension -Session $Session -Stage 'na Prepare-Capture'
         })
 
     [void] (Get-VmStepTimeoutMinutes -Session $Session -MaxMinutes $script:VmDeallocateWaitMinutes -What 'vm deallocate')
@@ -1040,6 +1113,8 @@ function Get-AzImageVersionState {
 
 # Is de nieuwe versie klaar? Failed in de versie of in een regio is een eindstaat. Anders moet provisioningState Succeeded zijn en moet de
 # replicatie van elke doelregio Completed zijn (of de samengevatte staat Completed, of meldt Azure helemaal geen replicatiestatus).
+# Een bronversie (RequireReport: er wordt een kopie uit gemaakt) is strenger: elke doelregio moet uitdrukkelijk Completed melden. Geen
+# replicatiestatus, of alleen een samenvatting zonder de regio's, is dan niet klaar en geen waarschuwing om mee door te gaan.
 function Get-AzImageVersionVerdict {
     [CmdletBinding()]
     param(
@@ -1047,7 +1122,9 @@ function Get-AzImageVersionVerdict {
         [object] $State,
 
         [Parameter(Mandatory)]
-        [string[]] $TargetRegion
+        [string[]] $TargetRegion,
+
+        [switch] $RequireReport
     )
 
     $regions = $State.Regions
@@ -1058,7 +1135,12 @@ function Get-AzImageVersionVerdict {
         if (-not $regions.ContainsKey($key) -or $regions[$key] -ne 'Completed') { $targetsDone = $false }
     }
     $noReport = ($regions.Count -eq 0) -and ($State.Replication -eq '')
-    $replicated = ($regions.Count -gt 0 -and $targetsDone) -or ($State.Replication -eq 'Completed') -or $noReport
+    $replicated = if ($RequireReport) {
+        $regions.Count -gt 0 -and $targetsDone
+    }
+    else {
+        ($regions.Count -gt 0 -and $targetsDone) -or ($State.Replication -eq 'Completed') -or $noReport
+    }
     return [pscustomobject]@{
         Failed = $anyFailed
         Done = $anyFailed -or ($State.Provisioning -eq 'Succeeded' -and $replicated)
@@ -1086,6 +1168,8 @@ function Wait-AzImageVersionCreated {
         [Parameter(Mandatory)]
         [int] $TimeoutMinutes,
 
+        [switch] $RequireReport,
+
         [int] $IntervalSeconds = 30,
 
         [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
@@ -1094,20 +1178,22 @@ function Wait-AzImageVersionCreated {
     )
 
     $probe = {
-        param($Where, $Definition, $Number, $Targets)
+        param($Where, $Definition, $Number, $Targets, $Strict)
         $read = Get-AzImageVersionState -ResourceGroup $Where.resourceGroup -Gallery $Where.name -ImageDefinition $Definition -Version $Number
-        $verdict = Get-AzImageVersionVerdict -State $read -TargetRegion $Targets
+        $verdict = Get-AzImageVersionVerdict -State $read -TargetRegion $Targets -RequireReport:([bool] $Strict)
         [pscustomobject]@{ Done = $verdict.Done; Value = [pscustomobject]@{ State = $read; Verdict = $verdict } }
     }
-    $wait = Invoke-WithPolling -Probe $probe -ProbeArgument @($Gallery, $ImageDefinition, $Version, $TargetRegion) `
+    $wait = Invoke-WithPolling -Probe $probe -ProbeArgument @($Gallery, $ImageDefinition, $Version, $TargetRegion, $RequireReport.IsPresent) `
         -TimeoutSeconds ($TimeoutMinutes * 60) -IntervalSeconds $IntervalSeconds -Sleep $Sleep -Clock $Clock
     $state = $wait.Value.State
     $verdict = $wait.Value.Verdict
+    $regionText = (@($state.Regions.GetEnumerator() | Sort-Object Name | ForEach-Object { "$(Get-SafeName -Value ([string] $_.Name) -MaxLength 30) $(Get-SafeName -Value ([string] $_.Value) -MaxLength 20)" }) -join ', ')
     return [pscustomobject]@{
         Ok = (-not $wait.TimedOut) -and $verdict.Ok
         TimedOut = $wait.TimedOut
         Provisioning = if ($state.Provisioning) { $state.Provisioning } else { 'onbekend' }
         Replication = $state.Replication
+        RegionText = $regionText
         NotReported = $verdict.NotReported
         WaitedSeconds = $wait.WaitedSeconds
     }
@@ -1116,8 +1202,11 @@ function Wait-AzImageVersionCreated {
 # Maakt de versie in elke gallery en wacht op elke versie. De eerste gallery komt uit de bouw-VM (--virtual-machine); de regio van die VM
 # staat in --target-regions (Learn: de thuisregio van de bron moet erin). De tweede gallery wordt pas gekopieerd als de eerste versie klaar
 # is en naar elke doelregio gerepliceerd, uit die eerste versie (--image-version, met --replication-mode Full); er lopen nooit twee captures
-# van de VM tegelijk. Elke versie krijgt excludeFromLatest tot de tests hem goedkeuren: de test-VM gebruikt de resource-ID van de versie,
-# nooit latest. Het resultaat heeft per gallery dezelfde velden als Get-ImageBuildResult van de bouwmethode aib.
+# van de VM tegelijk. Learn (Create an image definition and image version): de regio of de replica van de bronversie en de doelregio moeten
+# dezelfde zijn. Daarom krijgt de eerste versie in --target-regions ook de location en de doelregio's van elke latere gallery, elk met een
+# replica, en kopieert de pipeline pas als elke doelregio van de eerste versie uitdrukkelijk Completed meldt. Geen replicatiestatus voor die
+# bronversie is niet klaar. Elke versie krijgt excludeFromLatest tot de tests hem goedkeuren: de test-VM gebruikt de resource-ID van de
+# versie, nooit latest. Het resultaat heeft per gallery dezelfde velden als Get-ImageBuildResult van de bouwmethode aib.
 function New-VmImageVersion {
     [CmdletBinding()]
     param(
@@ -1145,14 +1234,35 @@ function New-VmImageVersion {
     $version = [string] $Parameters.ImageVersion
     $firstId = $null
     $index = 0
-    foreach ($gallery in @($Parameters.TargetGalleries)) {
+    $galleries = @($Parameters.TargetGalleries)
+    foreach ($gallery in $galleries) {
         $index++
         $galleryConfig = @($Parameters.Galleries)[$index - 1]
-        $regionNames = @($gallery.targetRegions | ForEach-Object { [string] $_.name })
-        $regions = @($gallery.targetRegions | ForEach-Object { "$($_.name)=$($_.replicaCount)" })
+        $regionNames = [System.Collections.Generic.List[string]]::new()
+        $regions = [System.Collections.Generic.List[string]]::new()
+        foreach ($target in @($gallery.targetRegions)) {
+            $regionNames.Add([string] $target.name)
+            $regions.Add("$($target.name)=$($target.replicaCount)")
+        }
         $location = [string] @($galleryConfig.Parameters.location)[0]
         if ($index -eq 1 -and $regionNames -notcontains $Session.Location) {
             throw "De doelregio's van gallery $($gallery.name) bevatten de regio van de bouw-VM ($($Session.Location)) niet. Learn: de thuisregio van de bron moet in --target-regions staan."
+        }
+        $extraRegions = [System.Collections.Generic.List[string]]::new()
+        $isSource = $index -lt $galleries.Count
+        if ($index -eq 1) {
+            for ($next = 1; $next -lt $galleries.Count; $next++) {
+                $laterLocation = [string] @(@($Parameters.Galleries)[$next].Parameters.location)[0]
+                $wanted = @($laterLocation) + @(@($galleries[$next].targetRegions) | ForEach-Object { [string] $_.name })
+                foreach ($name in $wanted) {
+                    $known = @($regionNames | Where-Object { ($_ -replace '\s', '') -ieq ($name -replace '\s', '') })
+                    if ($name -ne '' -and $known.Count -eq 0) {
+                        $regionNames.Add($name)
+                        $regions.Add("$name=1")
+                        $extraRegions.Add($name)
+                    }
+                }
+            }
         }
         $source = if ($index -eq 1) {
             @('--virtual-machine', (Get-AzVmResourceId -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName))
@@ -1163,10 +1273,11 @@ function New-VmImageVersion {
         $arguments = @(
             'sig', 'image-version', 'create', '--resource-group', [string] $gallery.resourceGroup, '--gallery-name', [string] $gallery.name,
             '--gallery-image-definition', $ImageDefinition, '--gallery-image-version', $version, '--location', $location) + $source + @(
-            '--target-regions') + $regions + @(
+            '--target-regions') + @($regions) + @(
             '--exclude-from-latest', $(if ($ExcludeFromLatest) { 'true' } else { 'false' })) + (ConvertTo-AzTagArgument -Tags $Parameters.ArtifactTags) + @(
             '--no-wait', '--output', 'none')
         $entry = [ordered]@{ Gallery = [string] $gallery.name; ResourceGroup = [string] $gallery.resourceGroup; Version = $version; State = 'niet gemaakt'; Ok = $false }
+        $targetNames = @($regionNames)
         $create = Invoke-TimedStep -Steps $Session.Timings -Name "versie-$($gallery.name)" -Clock $Session.Clock -Action {
             $started = Invoke-AzSafe -Arguments $arguments -AllowFailure -Quiet -Description "versie $version maken in gallery $($gallery.name)"
             if (-not $started.Success) {
@@ -1176,8 +1287,8 @@ function New-VmImageVersion {
             $limit = [int] [math]::Floor([math]::Max(1.0, [math]::Max([double] $WaitMinutes, $remainingBuild + $script:BuildWaitMarginMinutes)))
             $run = Get-RunRemainingMinutes -Clock $Session.Clock
             if ($null -ne $run) { $limit = [math]::Max(1, [math]::Min($limit, [int] [math]::Floor($run))) }
-            $waited = Wait-AzImageVersionCreated -Gallery $gallery -ImageDefinition $ImageDefinition -Version $version -TargetRegion $regionNames `
-                -TimeoutMinutes $limit -Sleep $Session.Sleep -Clock $Session.Clock
+            $waited = Wait-AzImageVersionCreated -Gallery $gallery -ImageDefinition $ImageDefinition -Version $version -TargetRegion $targetNames `
+                -TimeoutMinutes $limit -RequireReport:$isSource -Sleep $Session.Sleep -Clock $Session.Clock
             return [pscustomobject]@{ Started = $true; Message = ''; Wait = $waited }
         }
         if (-not $create.Started) {
@@ -1190,20 +1301,30 @@ function New-VmImageVersion {
         $entry.Ok = $create.Wait.Ok
         $Sink.Add([pscustomobject]$entry)
         if (-not $create.Wait.Ok) {
-            $why = if ($create.Wait.TimedOut) { 'niet klaar binnen de wachttijd (de pipeline kan een versie niet annuleren; kijk in de Azure-portal)' } else { "staat $($create.Wait.Provisioning), replicatie $(Get-SafeName -Value $create.Wait.Replication -MaxLength 40)" }
-            throw "De versie $version in gallery $($gallery.name) is niet gelukt: $why."
+            $why = if ($create.Wait.TimedOut) {
+                $report = if ($isSource -and $create.Wait.NotReported) { ' Azure meldde geen replicatiestatus; zonder die status kopieert de pipeline niet, want elke doelregio van de bronversie moet uitdrukkelijk Completed zijn.' } elseif ($isSource) { " Staat per regio: $($create.Wait.RegionText)." } else { '' }
+                "niet klaar binnen de wachttijd (de pipeline kan een versie niet annuleren; kijk in de Azure-portal).$report"
+            }
+            else {
+                "staat $($create.Wait.Provisioning), replicatie $(Get-SafeName -Value $create.Wait.Replication -MaxLength 40)"
+            }
+            throw "De versie $version in gallery $($gallery.name) is niet gelukt: $($why.TrimEnd('.'))."
         }
         if ($create.Wait.NotReported) {
             $Session.Warnings.Add("Azure meldde geen replicatiestatus voor versie $version in gallery $($gallery.name); de staat Succeeded is hier het enige bewijs.")
         }
-        Write-SafeLine "Versie $version in gallery $($gallery.name): $($create.Wait.Provisioning) en gerepliceerd naar $($regionNames -join ', ') (na $($create.Wait.WaitedSeconds) seconden wachten)."
+        Write-SafeLine "Versie $version in gallery $($gallery.name): $($create.Wait.Provisioning) en gerepliceerd naar $($targetNames -join ', ') (na $($create.Wait.WaitedSeconds) seconden wachten)."
+        if ($extraRegions.Count -gt 0) {
+            $Session.Notes.Add("Versie $version in gallery $($gallery.name) heeft een extra replica (1) in $($extraRegions -join ', '): de regio of replica van de bronversie moet dezelfde zijn als de doelregio van de kopie (Learn). De kopie naar de volgende gallery begon pas toen elke doelregio van deze versie Completed meldde.")
+        }
         if ($index -eq 1) {
             $firstId = Get-AzImageVersionResourceId -ResourceGroup ([string] $gallery.resourceGroup) -Gallery ([string] $gallery.name) -ImageDefinition $ImageDefinition -Version $version
         }
     }
 }
 
-# De exacte versie van de Marketplace-image, zoals de dienst die voor de gevraagde versie (latest of een vaste) geeft. De image moet Gen2 zijn.
+# De exacte versie van de Marketplace-image, zoals de dienst die voor de gevraagde versie (latest of een vaste) geeft. De image moet
+# uitdrukkelijk Gen2 zijn: een lege waarde van hyperVGeneration is een fout (fail closed), geen reden om door te gaan.
 function Get-MarketplaceImageVersion {
     [CmdletBinding()]
     param(
@@ -1226,8 +1347,9 @@ function Get-MarketplaceImageVersion {
         throw 'De Marketplace gaf geen exacte versie in de vorm 26200.1234.5678.'
     }
     $generation = [string] (Get-AzObjectValue -InputObject $document -Name 'generation')
-    if ($generation -ne '' -and $generation -cne 'V2') {
-        throw "De Marketplace-image is geen Gen2-image (hyperVGeneration $(Get-SafeName -Value $generation -MaxLength 10)). De bouw-VM en de imagedefinitie zijn Gen2."
+    if ($generation -cne 'V2') {
+        $shown = if ($generation -eq '') { 'niet gemeld' } else { Get-SafeName -Value $generation -MaxLength 10 }
+        throw "De Marketplace-image is niet uitdrukkelijk Gen2 (hyperVGeneration: $shown). De bouw-VM en de imagedefinitie zijn Gen2, en een lege waarde telt niet als Gen2."
     }
     return $version
 }
@@ -1291,6 +1413,8 @@ function Invoke-VmImageBuild {
                 Invoke-AzDeployment -ResourceGroup $group -Name $deployment -TemplateFile $Preflight.Compiled['build-vm'] `
                     -Parameters $vmParameters -WorkDirectory $Context.WorkDirectory -RemoveParameterFile
             })
+        # Vanaf hier bestaat de bouw-VM. De laatste verwijderronde voor sysprep wacht tot hij minstens VmMinimumAgeMinutes oud is.
+        $session.VmCreatedUtc = & $clock
         [void] (Assert-VmStandardSecurity -Session $session)
         $Facts.RunSubState = 'vm-agent'
         $agentMinutes = Get-VmStepTimeoutMinutes -Session $session -MaxMinutes $script:AgentTimeoutMinutes -What 'wachten op de VM-agent'

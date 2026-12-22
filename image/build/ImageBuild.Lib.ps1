@@ -759,12 +759,19 @@ $script:TestVmAdminUsername = 'riseadmin'
 # De stap die het beheerdersaccount van de bouw-VM uit het image haalt, vlak voor Prepare-Capture.ps1. Dat script verwijdert alleen zijn eigen
 # tijdelijke account; het account waarmee Azure de bouw-VM inrichtte, blijft na sysprep in het image staan en zou in elke VM
 # uit het image staan, met hetzelfde wachtwoord. De regels zijn Windows PowerShell 5.1 en gebruiken alleen cmdlets. De naam is de vaste naam
-# van de bouw, nooit een invoer, en het profiel wordt alleen verwijderd als zijn pad op deze naam eindigt.
+# van de bouw, nooit een invoer. De stap werkt op de SID, niet op de naam: ze leest de SID van het account vóór het verwijderen, weigert een
+# SID die niet van een gewoon lokaal account is (het laatste deel kleiner dan 1000; -500 is de ingebouwde beheerder), verwijdert het account
+# op die SID, de profielen via Win32_UserProfile op die SID (en op een pad dat op de naam eindigt) en elke map met de naam van het account,
+# of de naam met een punt en een achtervoegsel, in de map Users op de systeemschijf. Blijft er daarna een account, een profiel of een map
+# staan, dan MISLUKT de stap (afsluitcode 1): geen waarschuwing waarmee de build doorgaat.
 function New-BuildAccountRemovalStep {
     [CmdletBinding()]
     param()
 
-    $name = ConvertTo-PowerShellLiteral -Text $script:BuildAdminUsername
+    $name = $script:BuildAdminUsername
+    $escaped = [regex]::Escape($name)
+    $folderPattern = '^' + $escaped + '(\.[A-Za-z0-9_-]+)?$'
+    $profilePattern = '\\' + $escaped + '(\.[A-Za-z0-9_-]+)?$'
     return [ordered]@{
         type = 'PowerShell'
         name = 'remove-build-account'
@@ -772,33 +779,49 @@ function New-BuildAccountRemovalStep {
         runAsSystem = $true
         inline = @(
             '$ErrorActionPreference = ''Stop''',
-            "`$name = $name",
-            '$present = $false',
-            '$removed = $false',
-            '$profiles = 0',
+            "`$name = $(ConvertTo-PowerShellLiteral -Text $name)",
+            "`$folderPattern = $(ConvertTo-PowerShellLiteral -Text $folderPattern)",
+            "`$profilePattern = $(ConvertTo-PowerShellLiteral -Text $profilePattern)",
+            '$usersRoot = Join-Path $env:SystemDrive ''Users''',
+            '$sid = ''''',
             '$user = Get-LocalUser -Name $name -ErrorAction SilentlyContinue',
             'if ($null -ne $user) {',
-            '    $present = $true',
-            '    Remove-LocalUser -Name $name',
-            '    $removed = $true',
-            '}',
-            '$left = Get-LocalUser -Name $name -ErrorAction SilentlyContinue',
-            'if ($null -ne $left) {',
-            '    Write-Output ''FOUT: het beheerdersaccount van de bouw staat er nog.''',
-            '    exit 1',
-            '}',
-            'try {',
-            '    foreach ($item in @(Get-CimInstance -ClassName Win32_UserProfile | Where-Object { $_.LocalPath -like (''*\'' + $name) })) {',
-            '        Remove-CimInstance -InputObject $item',
-            '        $profiles++',
+            '    $sid = [string] $user.SID.Value',
+            '    $rid = -1',
+            '    if ($sid -match ''^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-([0-9]+)$'') { $rid = [int] $Matches[1] }',
+            '    if ($rid -lt 1000) {',
+            '        Write-Output ''FOUT: het account heeft niet de SID van een gewoon lokaal account (het laatste deel moet minstens 1000 zijn; -500 is de ingebouwde beheerder). De stap verwijdert niets.''',
+            '        exit 1',
             '    }',
             '}',
-            'catch {',
-            '    Write-Output ''WAARSCHUWING: het profiel van het bouwaccount is niet verwijderd.''',
+            'function Get-BuildProfile {',
+            '    @(Get-CimInstance -ClassName Win32_UserProfile | Where-Object { ($sid -ne '''' -and $_.SID -eq $sid) -or $_.LocalPath -match $profilePattern })',
             '}',
-            '$presentText = if ($present) { ''true'' } else { ''false'' }',
-            '$removedText = if ($removed) { ''true'' } else { ''false'' }',
-            'Write-Output (''RISE-ACCOUNT {"present":'' + $presentText + '',"removed":'' + $removedText + '',"profilesRemoved":'' + $profiles + ''}'')')
+            'function Get-BuildFolder {',
+            '    @(Get-ChildItem -LiteralPath $usersRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $folderPattern })',
+            '}',
+            'if ($null -ne $user) {',
+            '    Remove-LocalUser -SID $user.SID',
+            '}',
+            '$profilesRemoved = 0',
+            'foreach ($item in @(Get-BuildProfile)) {',
+            '    Remove-CimInstance -InputObject $item',
+            '    $profilesRemoved++',
+            '}',
+            '$foldersRemoved = 0',
+            'foreach ($item in @(Get-BuildFolder)) {',
+            '    Remove-Item -LiteralPath $item.FullName -Recurse -Force',
+            '    $foldersRemoved++',
+            '}',
+            '$stillUser = Get-LocalUser -Name $name -ErrorAction SilentlyContinue',
+            '$stillProfiles = @(Get-BuildProfile).Count',
+            '$stillFolders = @(Get-BuildFolder).Count',
+            'if ($null -ne $stillUser -or $stillProfiles -gt 0 -or $stillFolders -gt 0) {',
+            '    Write-Output (''FOUT: na het verwijderen staat er nog van het bouwaccount: account '' + [int] ($null -ne $stillUser) + '', profielen '' + $stillProfiles + '', mappen '' + $stillFolders + ''.'')',
+            '    exit 1',
+            '}',
+            '$presentText = if ($null -ne $user) { ''true'' } else { ''false'' }',
+            'Write-Output (''RISE-ACCOUNT {"present":'' + $presentText + '',"profilesRemoved":'' + $profilesRemoved + '',"foldersRemoved":'' + $foldersRemoved + ''}'')')
     }
 }
 
