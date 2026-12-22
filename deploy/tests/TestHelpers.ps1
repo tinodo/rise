@@ -2331,6 +2331,8 @@ function Invoke-BootstrapScript {
 
         [string] $ImageChainFile,
 
+        [switch] $ShowErrorDetails,
+
         [string[]] $AllowedLocation = $script:TestAllowedLocations,
 
         [string] $SubscriptionId =
@@ -2372,6 +2374,9 @@ function Invoke-BootstrapScript {
     }
     if ($ImageChainFile) {
         $arguments.ImageChainFile = $ImageChainFile
+    }
+    if ($ShowErrorDetails) {
+        $arguments.ShowErrorDetails = $true
     }
 
     $scriptPath = Join-Path $script:RepositoryRoot `

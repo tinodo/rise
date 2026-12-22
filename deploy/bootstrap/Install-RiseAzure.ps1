@@ -36,13 +36,18 @@ param(
     [ValidateRange(1, 240)]
     [int] $ProviderTimeoutMinutes = 30,
 
-    [string] $PlanFile
+    [string] $PlanFile,
+
+    [switch] $ShowErrorDetails
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 Import-Module (Join-Path $PSScriptRoot '..\lib\RiseCommon.psm1') -Force
+if ($ShowErrorDetails) {
+    Set-RiseErrorDetails -Enabled $true
+}
 
 $script:SubscriptionScope = "/subscriptions/$SubscriptionId"
 $script:ArmSubscriptionUri =
@@ -5005,6 +5010,12 @@ function Invoke-RiseBootstrapMain {
             Out-Host
         'De technische foutdetails zijn niet getoond, omdat ze gevoelige gegevens kunnen bevatten. Gebruik een nieuwe dry run voor de vervolgcontrole.' |
             Out-Host
+        if ($ShowErrorDetails) {
+            # Opt-in: the message passes through the same masking as the plan,
+            # so GUIDs and the subscription ID do not appear.
+            'Foutdetails (op verzoek, ID''s gemaskeerd):' | Out-Host
+            (Protect-RiseText -Text ([string] $_.Exception.Message)) | Out-Host
+        }
         return 1
     }
 
@@ -5087,6 +5098,10 @@ try {
 catch {
     'Fout: de installatie kon het plan niet veilig afronden. De foutdetails zijn niet op het scherm getoond. Controleer de genoemde onderdelen en maak een nieuwe dry run.' |
         Out-Host
+    if ($ShowErrorDetails) {
+        'Foutdetails (op verzoek, ID''s gemaskeerd):' | Out-Host
+        (Protect-RiseText -Text ([string] $_.Exception.Message)) | Out-Host
+    }
     $exitCode = 1
 }
 finally {

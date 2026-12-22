@@ -712,6 +712,44 @@ Invoke-RiseTest -Name 'Bootstrap: mislukte stap meldt wat al bestaat' -Action {
     ) 'rapport noemt al gemaakte onderdelen'
 }
 
+Invoke-RiseTest -Name 'Bootstrap: de foutmelding van een mislukte stap blijft standaard verborgen en is op verzoek gemaskeerd te zien' -Action {
+    foreach ($case in @(
+        @{ Details = $false; Name = 'hidden' },
+        @{ Details = $true; Name = 'details' }
+    )) {
+        Reset-FakeBootstrapCloud
+        $plan = Read-Plan -Run (Invoke-BootstrapScript -PlanName "$($case.Name)-plan.json")
+        $global:RISE_FAKE.FailAzPrefix = 'role definition create'
+        $global:RISE_FAKE.FailAzText =
+            'AuthorizationFailed: object 00000000-0000-0000-0000-000000000077 may not write'
+        $transcript = Get-TestRuntimePath -Name "$($case.Name)-output.txt"
+        Start-Transcript -Path $transcript -Force | Out-Null
+        try {
+            $run = Invoke-BootstrapScript `
+                -PlanName "$($case.Name)-execute.json" `
+                -Execute `
+                -ConfirmPlanHash $plan.sha256 `
+                -ShowErrorDetails:$case.Details
+        }
+        finally {
+            Stop-Transcript | Out-Null
+        }
+        $text = Get-Content -LiteralPath $transcript -Raw
+        Assert-Equal 1 $run.ExitCode "een mislukte stap stopt netjes ($($case.Name))"
+        if ($case.Details) {
+            Assert-True -Condition ($text -like '*Foutdetails*AuthorizationFailed*') `
+                -Message 'op verzoek staat de foutmelding erbij'
+            Assert-True -Condition ($text -notlike '*000000000077*') `
+                -Message 'een ID in de foutmelding is gemaskeerd'
+        }
+        else {
+            Assert-True -Condition ($text -notlike '*AuthorizationFailed*') `
+                -Message 'standaard staat er geen foutmelding'
+        }
+    }
+    Set-RiseErrorDetails -Enabled $false
+}
+
 Invoke-RiseTest -Name 'Bootstrap: allowlist en planpad beschermen' -Action {
     Reset-FakeBootstrapCloud
     $run = Invoke-BootstrapScript `

@@ -12,11 +12,23 @@ $script:RiseManagedObjectNames = [ordered]@{
     ImageBuilderNetworkRole = 'RISE Image Builder Network'
 }
 
+$script:RiseShowErrorDetails = $false
+
 function Get-RiseRepositoryRoot {
     [CmdletBinding()]
     param()
 
     return $script:RepositoryRoot
+}
+
+function Set-RiseErrorDetails {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [bool] $Enabled
+    )
+
+    $script:RiseShowErrorDetails = $Enabled
 }
 
 function Get-RiseManagedObjectNames {
@@ -1034,6 +1046,15 @@ function Invoke-RiseAz {
     }
 
     if (-not $success -and -not $AllowFailure) {
+        if ($script:RiseShowErrorDetails) {
+            # Opt-in diagnosis (Install-RiseAzure.ps1 -ShowErrorDetails): the text
+            # of the failure passes through the same masking as the plan.
+            $excerpt = Protect-RiseText -Text $text
+            if ($excerpt.Length -gt 800) {
+                $excerpt = $excerpt.Substring(0, 800) + '…'
+            }
+            throw "Een az-opdracht is mislukt (details op verzoek, ID's gemaskeerd): $excerpt"
+        }
         throw 'Een az-opdracht is mislukt. De inhoud van de fout is niet gelogd.'
     }
 
@@ -1724,6 +1745,7 @@ Export-ModuleMember -Function @(
     'Get-RisePublicPlanItems',
     'Get-RiseRepositoryRoot',
     'Get-RiseManagedObjectNames',
+    'Set-RiseErrorDetails',
     'Get-RiseSha256',
     'Get-RiseDeleteAfterUtc',
     'Get-RiseEffectivePermissions',
