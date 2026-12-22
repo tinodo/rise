@@ -1,6 +1,9 @@
 // Image Builder-sjabloon voor het examenimage (API 2025-10-01).
-// De volgorde van de stappen volgt besluit 13: herstart, Windows Update, herstart, RISE-bestanden, pakketten,
-// RISE-bestanden opnieuw (zodat een pakket ze niet kan verzwakken) en dan de stappen voor beleid en lockdown.
+// De volgorde van de stappen volgt besluit 13: herstart, Windows Update, herstart, controle van het Windows-buildnummer,
+// RISE-bestanden, pakketten, RISE-bestanden opnieuw (zodat een pakket ze niet kan verzwakken) en dan de stappen voor schil, beleid,
+// eerste start en lockdown. Elke stap na de pakketten is een File-stap en een PowerShell-stap die het script met -Apply aanroept.
+// Die stappen maakt ImageBuild.Lib.ps1 kant-en-klaar (een test voert de regels uit); dit bestand voegt ze alleen toe.
+// De bouwmap C:\RISE-build gaat pas weg in de lockdown, de laatste stap.
 // Na de laatste stap volgt geen herstart: de verborgen laatste stap van Image Builder voert sysprep uit.
 // Er is geen stagingResourceGroup: Image Builder maakt die zelf (IT_<resource group>_<sjabloon>_<guid>).
 // De resource group van dit sjabloon moet daarom met rg-rise beginnen, zodat het verwijderscript de IT_-groep herkent.
@@ -53,8 +56,10 @@ param manifestBase64 string
 param manifestSha256 string
 param packs array
 
-@description('Stappen na de pakketten, in volgorde: beleid, schil, lockdown. Elk object heeft name, scriptUri en sha256Checksum. Het laatste object is de lockdown.')
-param postPackSteps array = []
+@description('Stappen direct na Windows Update en de herstart, kant-en-klaar: de controle van het Windows-buildnummer (zie ImageBuild.Lib.ps1).')
+param afterUpdateCustomizers array = []
+@description('Stappen na de pakketten, kant-en-klaar, in volgorde: schil, beleid, eerste start en lockdown. Per stap een File-stap en een PowerShell-stap die het script met -Apply aanroept (zie ImageBuild.Lib.ps1). De laatste stap is de lockdown.')
+param postPackCustomizers array = []
 
 param restartTimeout string = '10m'
 param windowsUpdateSearchCriteria string = 'IsInstalled=0'
@@ -92,16 +97,13 @@ var writeManifestLines = concat(
 var payloadArguments = '-Apply -Repository \'${repository}\' -CommitSha \'${commitSha}\' -ManifestPath \'${manifestPath}\' -ManifestSha256 \'${manifestSha256}\' -ImageVersion \'${imageVersion}\''
 var packList = join(map(packs, pack => '\'${pack}\''), ',')
 
-var postPackCustomizers = [for step in postPackSteps: {
-  type: 'PowerShell'
-  name: step.name
-  scriptUri: step.scriptUri
-  sha256Checksum: step.sha256Checksum
-  runElevated: true
-  runAsSystem: true
-}]
+// Na de pakketten (die als beheerder draaien) haalt deze stap alles opnieuw op wat de stappen erna lezen en controleert elke SHA-256:
+// de scripts van RISE, de bron van de schil, de bronnen en de generatoren van het beleid en de configuratie. Alleen de mappen vm en
+// packs onder de bouwmap blijven buiten beeld: ze zijn na de pakketten niet meer nodig. -Clean verwijdert eerst wat er stond, zodat een
+// pakket ook geen bestand kan hebben toegevoegd. De bouwmap zelf gaat pas weg in de lockdown.
+var finalPayloadArguments = '${payloadArguments} -Class all -SkipBuildFolder \'vm\',\'packs\' -Clean'
 
-var baseCustomizers = [
+var updateCustomizers = [
   {
     type: 'WindowsRestart'
     name: 'restart-before-updates'
@@ -119,6 +121,9 @@ var baseCustomizers = [
     name: 'restart-after-updates'
     restartTimeout: restartTimeout
   }
+]
+
+var installCustomizers = [
   {
     type: 'File'
     name: 'file-install-payload'
@@ -158,7 +163,7 @@ var baseCustomizers = [
     runElevated: true
     runAsSystem: true
     inline: concat(writeManifestLines, [
-      '& \'${payloadScriptFinalPath}\' ${payloadArguments} -Class runtime -RemoveBuildScripts'
+      '& \'${payloadScriptFinalPath}\' ${finalPayloadArguments}'
       'Remove-Item -LiteralPath \'${manifestPath}\', \'${payloadScriptPath}\', \'${payloadScriptFinalPath}\' -Force -ErrorAction SilentlyContinue'
     ])
   }
@@ -192,7 +197,7 @@ resource imageTemplate 'Microsoft.VirtualMachineImages/imageTemplates@2025-10-01
         containerInstanceSubnetId: resourceId(subscription().subscriptionId, networkResourceGroup, 'Microsoft.Network/virtualNetworks/subnets', virtualNetworkName, containerInstanceSubnetName)
       } : null
     }
-    customize: concat(baseCustomizers, postPackCustomizers)
+    customize: concat(updateCustomizers, afterUpdateCustomizers, installCustomizers, postPackCustomizers)
     distribute: [for (gallery, index) in galleries: {
       type: 'SharedImage'
       runOutputName: 'gallery-${index + 1}'

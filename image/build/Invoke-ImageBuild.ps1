@@ -7,23 +7,35 @@ param(
     [string] $RunId,
     [int] $RunAttempt = 1,
     [string] $WorkDirectory,
-    [switch] $PreflightOnly,
-    [switch] $PostBuildTests
+    [ValidateSet('build', 'check')]
+    [string] $Mode = 'build',
+    [switch] $PreflightOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # De build van het image in Azure: bouwnetwerk en galleries, per-run resource group, Image Builder-sjabloon, bouwen en wachten,
-# daarna de einddatum van de versies. Het opruimen staat in Invoke-ImageCleanup.ps1 en draait altijd als aparte stap.
+# daarna de einddatum van de versies en, als postBuild.enabled in de configuratie aan staat, de tests met een test-VM.
+# Het opruimen staat in Invoke-ImageCleanup.ps1 en draait altijd als aparte stap.
+# Met -Mode check maakt het niets: het leest en valideert alleen (zie Invoke-ImageCheck), zonder kosten.
 # Alles in Azure loopt via Invoke-AzSafe. Er komen geen ID's in het log.
 
 . (Join-Path $PSScriptRoot 'ImageBuild.Azure.ps1')
+. (Join-Path $PSScriptRoot 'ImageCheck.Lib.ps1')
 . (Join-Path $PSScriptRoot 'ImageManifest.Lib.ps1')
 . (Join-Path $PSScriptRoot 'Invoke-PostBuildTests.ps1')
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\RisePack.Lib.ps1')
 
-$script:TerminalRunStates = @('Succeeded', 'PartiallySucceeded', 'Failed', 'Canceled')
+# De controles van mode check die Azure nodig hebben. Ze staan als niet beantwoord in de samenvatting als de controles ervoor mislukken.
+$script:CheckAzureNames = @(
+    'Aanmelding en leesrechten op het subscription',
+    'Resource providers staan op Registered',
+    'Resource groups van de galleries, het bouwnetwerk en de identiteit zijn van de installatie',
+    'Sloten op de groepen van de galleries en het bouwnetwerk gelezen (proef P-12)',
+    'Validatie van de uitrollen (galleries, bouwnetwerk en sjabloon)',
+    'Mag de identiteit van de workflow in de groepen schrijven? (afgeleid uit de validaties)'
+)
 
 function Get-GitHeadSha {
     param([string] $RepositoryRoot)
@@ -68,7 +80,6 @@ function New-ImageBuildContext {
         [int] $RunAttempt = 1,
         [string] $WorkDirectory,
         [string] $RepositoryRoot = (Get-ImageRepositoryRoot),
-        [bool] $PostBuildTests = $false,
         [scriptblock] $Bicep = { param($File, $Out) Invoke-BicepBuild -BicepFile $File -OutFile $Out },
         [scriptblock] $GitHead = { param($Root) Get-GitHeadSha -RepositoryRoot $Root },
         [scriptblock] $GitClean = { param($Root) Test-GitWorkingTreeClean -RepositoryRoot $Root },
@@ -76,6 +87,7 @@ function New-ImageBuildContext {
         [scriptblock] $Clock = { [DateTime]::UtcNow }
     )
 
+    $started = & $Clock
     return [pscustomobject]@{
         Config = $Config
         Repository = $Repository
@@ -85,12 +97,13 @@ function New-ImageBuildContext {
         RunAttempt = $RunAttempt
         WorkDirectory = $WorkDirectory
         RepositoryRoot = $RepositoryRoot
-        PostBuildTests = $PostBuildTests
         Bicep = $Bicep
         GitHead = $GitHead
         GitClean = $GitClean
         Sleep = $Sleep
         Clock = $Clock
+        StartedUtc = $started
+        DeadlineUtc = $started.AddMinutes($script:BuildStepTimeoutMinutes - $script:BuildStepReserveMinutes)
     }
 }
 
@@ -137,7 +150,32 @@ function Invoke-ImageBuildPreflight {
     }
 
     $steps = @(Read-PostPackStep -RepositoryRoot $Context.RepositoryRoot -Repository $Context.Repository -CommitSha $Context.CommitSha)
-    Write-SafeLine "Stappen na de pakketten (beleid en lockdown): $($steps.Count)."
+    Write-SafeLine "Stappen na de pakketten (schil, beleid, eerste start en lockdown): $($steps.Count)."
+
+    $expectedBuild = Get-ExpectedWindowsBuild -Sku $config.windows.sku
+    if ($null -eq $expectedBuild) {
+        Write-SafeLine "Waarschuwing: het Windows-buildnummer van sku $($config.windows.sku) is niet te herleiden. De build controleert na Windows Update het buildnummer niet."
+    }
+    else {
+        Write-SafeLine "Na Windows Update moet het Windows-buildnummer $expectedBuild zijn (sku $($config.windows.sku)); een andere hoofdversie laat de build mislukken."
+    }
+
+    # De tests na de build: de instellingen, de grens van 20 VM's per proef en het testprofiel. Ze gelden ook als de tests uit staan,
+    # zodat een fout in de sectie postBuild nu al opvalt en niet pas als iemand de tests aanzet.
+    $postBuild = Get-PostBuildSettings -Config $config
+    $appControl = Get-AppControlMode -Config $config
+    $plannedTestVms = if ($postBuild.Enabled) { @($postBuild.Galleries).Count } else { 0 }
+    [void] (Assert-VmBudget -TestVmCount $plannedTestVms)
+    $testProfile = New-PostBuildProfile -Config $config -RepositoryRoot $Context.RepositoryRoot
+    $testPlans = @(Get-TestVmPlan -Config $config -Settings $postBuild)
+    [void] (New-TestVmParameters -Plan $testPlans[0] -Settings $postBuild -ImageDefinitionName $config.imageDefinition -ImageVersion '2000.1.1' `
+            -Tags ([ordered]@{ 'rise-owner' = 'rise' }) -ProfileJson $testProfile.Json -AdminPassword (New-TestVmPassword) -Phase Vm)
+    if ($postBuild.Enabled) {
+        Write-SafeLine "Tests na de build: aan. $plannedTestVms test-VM('s) van maat $($postBuild.VmSize), modus van de applicatiecontrole $($appControl.Mode), eerste start binnen $($postBuild.FirstBootTimeoutMinutes) minuten. Samen met de build-VM hoogstens $($plannedTestVms + 1) van de 20 VM's per proef."
+    }
+    else {
+        Write-SafeLine 'Tests na de build: uit (postBuild.enabled staat niet op true in de configuratie).'
+    }
 
     $manifest = New-ImageManifest -RepositoryRoot $Context.RepositoryRoot -CommitSha $Context.CommitSha -Packs @($config.packs) -GeneratedUtc (& $Context.Clock) -ConfigSource $Context.Config
     $manifestCheck = Test-ImageManifest -Json $manifest.Json -RepositoryRoot $Context.RepositoryRoot
@@ -154,7 +192,7 @@ function Invoke-ImageBuildPreflight {
 
     New-Item -ItemType Directory -Force -Path $Context.WorkDirectory | Out-Null
     $compiled = @{}
-    foreach ($name in 'gallery', 'build-network', 'image-template') {
+    foreach ($name in 'gallery', 'build-network', 'image-template', 'test-vm') {
         $out = Join-Path $Context.WorkDirectory "$name.json"
         & $Context.Bicep (Join-Path $Context.RepositoryRoot "image\bicep\$name.bicep") $out
         $compiled[$name] = $out
@@ -174,44 +212,12 @@ function Invoke-ImageBuildPreflight {
     }
 }
 
-function Invoke-AzDeployment {
-    param(
-        [Parameter(Mandatory)] [string] $ResourceGroup,
-        [Parameter(Mandatory)] [string] $Name,
-        [Parameter(Mandatory)] [string] $TemplateFile,
-        [Parameter(Mandatory)] [System.Collections.IDictionary] $Parameters,
-        [Parameter(Mandatory)] [string] $WorkDirectory
-    )
-
-    $parameterFile = Join-Path $WorkDirectory "$Name.parameters.json"
-    [IO.File]::WriteAllText($parameterFile, (ConvertTo-DeploymentParameterFile -Parameters $Parameters), [Text.UTF8Encoding]::new($false))
-    [void] (Invoke-AzSafe -Arguments @(
-            'deployment', 'group', 'create', '--name', $Name, '--resource-group', $ResourceGroup,
-            '--template-file', $TemplateFile, '--parameters', "@$parameterFile", '--output', 'none') `
-            -Description "uitrol $Name")
-}
-
-function Get-RunStatus {
-    param([AllowNull()] [object] $Template)
-
-    $status = Get-AzObjectValue -InputObject $Template -Name 'lastRunStatus'
-    return [pscustomobject]@{
-        State = [string] (Get-AzObjectValue -InputObject $status -Name 'runState')
-        SubState = [string] (Get-AzObjectValue -InputObject $status -Name 'runSubState')
-        Message = [string] (Get-AzObjectValue -InputObject $status -Name 'message')
-        Start = [string] (Get-AzObjectValue -InputObject $status -Name 'startTime')
-        End = [string] (Get-AzObjectValue -InputObject $status -Name 'endTime')
+function Get-DiskControllerType {
+    $types = @('SCSI')
+    if ($env:RISE_DISK_CONTROLLERS) {
+        $types = @($env:RISE_DISK_CONTROLLERS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     }
-}
-
-function ConvertTo-UtcTime {
-    param([AllowNull()] [string] $Text)
-
-    $parsed = [DateTimeOffset]::MinValue
-    if ([DateTimeOffset]::TryParse($Text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $parsed)) {
-        return $parsed.UtcDateTime
-    }
-    return $null
+    return @($types)
 }
 
 function Wait-ImageBuildRun {
@@ -312,18 +318,19 @@ function Get-StagingFact {
 
     $template = Get-AzImageTemplate -ResourceGroup $ResourceGroup -Name $TemplateName
     $name = Get-ResourceNameFromId -ResourceId ([string] (Get-AzObjectValue -InputObject $template -Name 'exactStagingResourceGroup'))
-    $facts = [ordered]@{ Name = $name; Exists = $false; Tags = $null; ManagedBy = ''; Resources = 'niet gelezen' }
+    # De naam gaat naar Azure zoals hij is (GroupName); wat de samenvatting toont, is alleen de vorm van een naam (Name, via Get-SafeName).
+    $facts = [ordered]@{ GroupName = $name; Name = (Get-SafeName -Value $name); Exists = $false; Tags = $null; ManagedBy = ''; Resources = 'niet gelezen' }
     if ($name -and (Test-AzResourceGroup -Name $name)) {
         $facts.Exists = $true
-        $info = Invoke-AzSafe -Arguments @('group', 'show', '--name', $name, '--output', 'json') -AllowFailure -Quiet -Description 'staging-groep lezen'
-        if ($info.Success) {
-            $group = ConvertFrom-AzJson -Raw $info.Raw
-            $facts.Tags = Get-AzObjectValue -InputObject $group -Name 'tags'
-            $facts.ManagedBy = [string] (Get-AzObjectValue -InputObject $group -Name 'managedBy')
+        $info = Get-AzGroupDetail -Name $name
+        if ($info.Found) {
+            $facts.Tags = $info.Tags
+            $facts.ManagedBy = $info.ManagedBy
         }
     }
     $source = Get-AzObjectValue -InputObject $template -Name 'source'
-    $facts.SourceExactVersion = [string] (Get-AzObjectValue -InputObject $source -Name 'exactVersion')
+    $exact = [string] (Get-AzObjectValue -InputObject $source -Name 'exactVersion')
+    $facts.SourceExactVersion = $(if ($exact -match '^[0-9A-Za-z._-]{1,64}$') { $exact } else { '' })
     if ($name) {
         $facts.Resources = Format-AzResourceSummary -Summary (Get-AzResourceSummary -ResourceGroup $name)
     }
@@ -335,6 +342,7 @@ function New-BuildSummaryLine {
 
     $cost = Get-RunCostEstimate -BuildStarted ([bool] $Facts.BuildStarted) -BuildVmSize ([string] $Facts.BuildVmSize) `
         -BuildMinutes ([double] $Facts.DurationMinutes) -TestVms @($Facts.TestVms)
+    $invariant = [Globalization.CultureInfo]::InvariantCulture
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("## Image-build $($Facts.ImageVersion)")
     $lines.Add('')
@@ -353,13 +361,20 @@ function New-BuildSummaryLine {
     if ($Facts.Error) {
         $lines.Add("| Fout | $($Facts.Error) |")
     }
+    foreach ($line in @(Format-AzDeploymentValidationLine -Validation @($Facts.Validations))) { $lines.Add($line) }
+    if (@($Facts.TestLines).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Tests na de build')
+        $lines.Add('')
+        foreach ($line in @($Facts.TestLines)) { $lines.Add($line) }
+    }
     $lines.Add('')
     $lines.Add('### Telling voor het gedeelde budget')
     $lines.Add('')
     $lines.Add("- VM's aangemaakt door deze run: $($cost.VmCount) (build-VM: $(if ($Facts.BuildStarted) { 1 } else { 0 }), test-VM's: $(@($Facts.TestVms).Count))")
-    $lines.Add("- Geschatte kosten van de VM's: EUR $($cost.Eur.ToString('0.00', [Globalization.CultureInfo]::InvariantCulture)) ($($cost.Basis); prijzen van 21 december 2026 voor West Europe met de Windows-meter; NAT gateway, Container Instance en opslag niet meegerekend)")
+    $lines.Add("- Geschatte kosten: EUR $($cost.Eur.ToString('0.00', $invariant)) ($($cost.Basis); VM's EUR $($cost.VmEur.ToString('0.00', $invariant)) met de Windows-meter van 21 december 2026 voor West Europe; testnetwerk van de test-VM's (NAT gateway en openbaar IP) EUR $($cost.NetworkEur.ToString('0.00', $invariant)) volgens de Retail Prices API van 22 december 2026, voor elke regio met de prijs van West Europe, gerekend over de duur van de test-VM; niet meegerekend: de NAT gateway van het bouwnetwerk, de Container Instance, de opslag en de gegevensverwerking van de NAT gateways)")
     foreach ($note in $cost.Notes) { $lines.Add("- $note") }
-    $lines.Add("- RISE-BUDGET vms=$($cost.VmCount) eur=$($cost.Eur.ToString('0.00', [Globalization.CultureInfo]::InvariantCulture))")
+    $lines.Add("- RISE-BUDGET vms=$($cost.VmCount) eur=$($cost.Eur.ToString('0.00', $invariant))")
     $lines.Add('')
     $lines.Add('### Gemeten bij proef P-12 (Image Builder en de staging-groep)')
     $lines.Add('')
@@ -367,7 +382,7 @@ function New-BuildSummaryLine {
         $lines.Add("- Naam van de staging-resource group: $($Facts.Staging.Name)")
         $lines.Add("- Bestond tijdens de run: $($Facts.Staging.Exists)")
         $lines.Add("- Tags van de staging-groep: $(ConvertTo-TagText -Tags $Facts.Staging.Tags)")
-        $lines.Add("- managedBy van de staging-groep: $(if ($Facts.Staging.ManagedBy) { $Facts.Staging.ManagedBy } else { 'leeg' })")
+        $lines.Add("- managedBy van de staging-groep: $(Get-SafeManagedByText -Value $Facts.Staging.ManagedBy)")
         $lines.Add("- Resources in de staging-groep na de build: $($Facts.Staging.Resources)")
     }
     else {
@@ -376,8 +391,11 @@ function New-BuildSummaryLine {
     $actions = @(Get-AzSafeRoleAction)
     $lines.Add("- Rolrechten die Azure weigerde tijdens deze stap: $(if ($actions.Count -gt 0) { $actions -join ', ' } else { 'geen gemeld' })")
     $lines.Add('- Welke acties de run echt gebruikte, staat in de lijst uit het activiteitenlogboek hieronder. Of de groep verdwijnt als het sjabloon wordt verwijderd, meet de opruimstap.')
+    if (@($Facts.Locks).Count -gt 0) {
+        $lines.Add('- Sloten op de resource groups van de galleries en van het bouwnetwerk, alleen gelezen (de pipeline maakt of verwijdert nooit een slot; geen sloten is geen fout):')
+        foreach ($line in @(Format-AzLockLine -Summary @($Facts.Locks))) { $lines.Add("  $line") }
+    }
     foreach ($warning in @($Facts.Warnings)) { $lines.Add("- Waarschuwing: $warning") }
-    foreach ($line in @($Facts.TestLines)) { $lines.Add("- $line") }
     foreach ($line in @(Format-AzUsedOperationLine -Used $Facts.Activity)) { $lines.Add($line) }
     return @($lines)
 }
@@ -389,6 +407,7 @@ function Invoke-ImageBuildAzure {
     )
 
     $config = $Preflight.Config
+    $testVmSink = [System.Collections.Generic.List[object]]::new()
     $facts = [ordered]@{
         Config = Split-Path -Leaf $Context.Config
         ImageVersion = '(nog niet bepaald)'
@@ -403,43 +422,51 @@ function Invoke-ImageBuildAzure {
         Versions = @()
         Staging = $null
         Activity = $null
+        Locks = @()
+        Validations = @()
         TestVms = @()
         TestLines = @()
         Warnings = @()
         Error = ''
     }
+    Clear-AzDeploymentValidation
     $now = & $Context.Clock
     $templateName = $script:TemplateName
     $runGroup = Get-RunResourceGroupName -RunId $Context.RunId -RunAttempt $Context.RunAttempt
     $collectActivity = $false
+    Set-RunDeadline -Utc $Context.DeadlineUtc
     try {
         Assert-AzResourceProviderRegistered
+        # Er gaat pas iets naar de groepen van de galleries en het bouwnetwerk als ze zijn zoals de eenmalige installatie ze maakt:
+        # de naam begint met rg-rise en de tags rise-owner=rise en rise-purpose (gallery of image-network) staan erop.
         foreach ($gallery in $config.galleries) {
-            if (-not (Test-AzResourceGroup -Name $gallery.resourceGroup)) {
-                throw "De resource group '$($gallery.resourceGroup)' voor gallery $($gallery.name) bestaat niet. De eenmalige installatie (deploy/bootstrap) maakt die groep, met het slot ertegen. Zie image/build/README.md."
-            }
+            [void] (Assert-AzChainGroup -Name $gallery.resourceGroup -Purpose 'gallery' -What "gallery $($gallery.name)")
         }
-        if ($config.network.mode -eq 'own' -and -not (Test-AzResourceGroup -Name $config.network.resourceGroup)) {
-            throw "De resource group '$($config.network.resourceGroup)' voor het bouwnetwerk bestaat niet. De eenmalige installatie (deploy/bootstrap) maakt die groep. Zie image/build/README.md."
+        if ($config.network.mode -eq 'own') {
+            [void] (Assert-AzChainGroup -Name $config.network.resourceGroup -Purpose 'image-network' -What 'het bouwnetwerk')
         }
 
-        $disk = @('SCSI')
-        if ($env:RISE_DISK_CONTROLLERS) {
-            $disk = @($env:RISE_DISK_CONTROLLERS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-        }
+        # Meetpunt P-12: alleen lezen. De pipeline maakt of verwijdert nooit een slot, en Contributor kan het ook niet.
+        $lockGroups = [System.Collections.Generic.List[string]]::new()
+        foreach ($gallery in $config.galleries) { $lockGroups.Add($gallery.resourceGroup) }
+        if ($config.network.mode -eq 'own') { $lockGroups.Add($config.network.resourceGroup) }
+        $facts.Locks = @(@($lockGroups | Select-Object -Unique) | ForEach-Object { Get-AzLockSummary -ResourceGroup $_ })
+
+        $disk = @(Get-DiskControllerType)
         $stub = New-ImageBuildParameters -Config $config -RunId $Context.RunId -RunAttempt $Context.RunAttempt -Repository $Context.Repository `
             -CommitSha $Context.CommitSha -ImageVersion '2000.1.1' -ManifestJson $Preflight.Manifest.Json -PayloadScriptSha256 $Preflight.PayloadSha `
             -PostPackSteps $Preflight.PostPackSteps -Now $now -DiskControllerTypes $disk
 
         $collectActivity = $true
+        # Elke uitrol wordt eerst gevalideerd (deployment group validate): een sjabloonfout stopt de run voordat er iets is gemaakt.
         if ($null -ne $stub.Network) {
-            Invoke-AzDeployment -ResourceGroup $stub.Network.ResourceGroup -Name "rise-aibnet-$($Context.RunId)" `
+            Invoke-ValidatedAzDeployment -ResourceGroup $stub.Network.ResourceGroup -Name "rise-aibnet-$($Context.RunId)" `
                 -TemplateFile $Preflight.Compiled['build-network'] -Parameters $stub.Network.Parameters -WorkDirectory $Context.WorkDirectory
         }
         $index = 0
         foreach ($gallery in $stub.Galleries) {
             $index++
-            Invoke-AzDeployment -ResourceGroup $gallery.ResourceGroup -Name "rise-gallery-$index-$($Context.RunId)" `
+            Invoke-ValidatedAzDeployment -ResourceGroup $gallery.ResourceGroup -Name "rise-gallery-$index-$($Context.RunId)" `
                 -TemplateFile $Preflight.Compiled['gallery'] -Parameters $gallery.Parameters -WorkDirectory $Context.WorkDirectory
         }
 
@@ -458,21 +485,37 @@ function Invoke-ImageBuildAzure {
             -CommitSha $Context.CommitSha -ImageVersion $version -ManifestJson $Preflight.Manifest.Json -PayloadScriptSha256 $Preflight.PayloadSha `
             -PostPackSteps $Preflight.PostPackSteps -Now $now -DiskControllerTypes $disk
 
+        # De groep van de run is van deze run. Bestaat hij al, dan neemt de pipeline hem niet over: az group create zou een bestaande
+        # groep bijwerken (de tags) in plaats van te weigeren, en het opruimen verwijdert later alles in deze groep.
+        if (Test-AzResourceGroup -Name $parameters.RunResourceGroup) {
+            throw "De resource group $($parameters.RunResourceGroup) bestaat al. De pipeline maakt de groep van een run alleen als hij nog niet bestaat en neemt een bestaande groep niet over. Verwijder de groep als hij van een eerdere poging is, of start de run opnieuw."
+        }
         [void] (Invoke-AzSafe -Arguments (@('group', 'create', '--name', $parameters.RunResourceGroup, '--location', $parameters.Location) + (ConvertTo-AzTagArgument -Tags $parameters.RunResourceGroupTags) + @('--output', 'none')) `
                 -Description 'resource group van deze run maken')
-        Invoke-AzDeployment -ResourceGroup $parameters.RunResourceGroup -Name "rise-template-$($Context.RunId)" `
+        $created = Get-AzGroupDetail -Name $parameters.RunResourceGroup
+        $createdProblems = @(if ($created.Found) { Get-AzRunGroupTagProblem -Tags $created.Tags -RunId $Context.RunId } else { 'de groep is na het maken niet te lezen' })
+        if ($createdProblems.Count -gt 0) {
+            throw "De resource group $($parameters.RunResourceGroup) heeft na het maken niet de tags van deze run ($($createdProblems -join '; ')). De pipeline gebruikt hem niet."
+        }
+        Invoke-ValidatedAzDeployment -ResourceGroup $parameters.RunResourceGroup -Name "rise-template-$($Context.RunId)" `
             -TemplateFile $Preflight.Compiled['image-template'] -Parameters $parameters.Template -WorkDirectory $Context.WorkDirectory
 
         $requested = & $Context.Clock
         [void] (Invoke-AzSafe -Arguments @('image', 'builder', 'run', '--name', $templateName, '--resource-group', $parameters.RunResourceGroup, '--no-wait', '--output', 'none') `
                 -Description 'build starten')
         $facts.BuildStarted = $true
-        $timeout = [int] (Get-OptionalProperty -InputObject $config.buildVm -Name 'buildTimeoutMinutes' -Default 240) + 30
+        $timeout = [int] (Get-OptionalProperty -InputObject $config.buildVm -Name 'buildTimeoutMinutes' -Default $script:DefaultBuildTimeoutMinutes) + $script:BuildWaitMarginMinutes
+        # Wachten voorbij het einde van de bouwstap geeft een stap die GitHub afbreekt zonder samenvatting: de wachttijd is hoogstens wat er
+        # nog over is, en bij die limiet annuleert de run de build zelf.
+        $remaining = Get-RunRemainingMinutes -Clock $Context.Clock
+        if ($null -ne $remaining -and $remaining -lt $timeout) {
+            $timeout = [math]::Max(1, [int] [math]::Floor($remaining))
+        }
         $wait = Wait-ImageBuildRun -ResourceGroup $parameters.RunResourceGroup -TemplateName $templateName -RequestedUtc $requested `
             -TimeoutMinutes $timeout -Sleep $Context.Sleep -Clock $Context.Clock
         $status = $wait.Value
-        $facts.RunState = $status.State
-        $facts.RunSubState = $status.SubState
+        $facts.RunState = Get-SafeName -Value $status.State -MaxLength 40
+        $facts.RunSubState = Get-SafeName -Value $status.SubState -MaxLength 40
         $start = ConvertTo-UtcTime -Text $status.Start
         $end = ConvertTo-UtcTime -Text $status.End
         if ($null -ne $start) {
@@ -487,7 +530,10 @@ function Invoke-ImageBuildAzure {
         $facts.Staging = Get-StagingFact -ResourceGroup $parameters.RunResourceGroup -TemplateName $templateName
         $facts.SourceExactVersion = $facts.Staging.SourceExactVersion
         if ($status.State -ne 'Succeeded') {
-            throw "De build eindigde met de staat $($status.State) $($status.SubState). Melding: $(ConvertTo-SafeText -Text $status.Message)"
+            # De melding van Image Builder is vrije tekst. Het log toont alleen de foutcodes, de rolacties en de namen van onze eigen
+            # stappen die erin voorkomen; de melding zelf staat in de Azure-portal bij het sjabloon.
+            $knownSteps = @($script:ReservedCustomizerNames) + @($Preflight.PostPackSteps | ForEach-Object { [string] $_.name; "file-$($_.name)" })
+            throw "De build eindigde met de staat $($facts.RunState) $($facts.RunSubState). Melding van Image Builder, alleen de herkenbare delen: $(Get-AzSafeMessageSummary -Text $status.Message -KnownName $knownSteps)"
         }
 
         $facts.Versions = @(Get-ImageBuildResult -ResourceGroup $parameters.RunResourceGroup -TemplateName $templateName -Config $config -ImageVersion $version)
@@ -497,14 +543,21 @@ function Invoke-ImageBuildAzure {
         }
         $facts.Warnings = @(Set-ImageVersionMetadata -Config $config -Versions @($facts.Versions) -Now $now -SourceVersion $facts.SourceExactVersion)
 
-        if ($Context.PostBuildTests) {
+        if ((Get-PostBuildSettings -Config $config).Enabled) {
             $hook = Invoke-PostBuildTests -Context ([pscustomobject]@{
                     Config = $config
                     ImageVersion = $version
                     Versions = @($facts.Versions)
                     WorkDirectory = $Context.WorkDirectory
+                    RepositoryRoot = $Context.RepositoryRoot
+                    RunId = $Context.RunId
+                    RunResourceGroup = $parameters.RunResourceGroup
+                    RunTags = $parameters.RunResourceGroupTags
+                    TestVmTemplate = $Preflight.Compiled['test-vm']
+                    TestVmSink = $testVmSink
+                    Sleep = $Context.Sleep
+                    Clock = $Context.Clock
                 })
-            $facts.TestVms = @(Get-OptionalProperty -InputObject $hook -Name 'TestVms' -Default @())
             $facts.TestLines = @(Get-OptionalProperty -InputObject $hook -Name 'Lines' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
                 throw 'De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.'
@@ -516,6 +569,9 @@ function Invoke-ImageBuildAzure {
         throw
     }
     finally {
+        Set-RunDeadline -Utc $null
+        $facts.TestVms = @($testVmSink)
+        $facts.Validations = @(Get-AzDeploymentValidation)
         if ($collectActivity) {
             try {
                 $names = [System.Collections.Generic.List[string]]::new()
@@ -523,7 +579,7 @@ function Invoke-ImageBuildAzure {
                 if ($config.network.mode -eq 'own') { $names.Add($config.network.resourceGroup) }
                 $names.Add($script:AibIdentityResourceGroup)
                 $names.Add($runGroup)
-                if ($null -ne $facts.Staging -and $facts.Staging.Name) { $names.Add($facts.Staging.Name) }
+                if ($null -ne $facts.Staging -and $facts.Staging.GroupName) { $names.Add($facts.Staging.GroupName) }
                 $facts.Activity = Get-AzUsedOperation -ResourceGroup @($names) -StartUtc $now -EndUtc (& $Context.Clock)
             }
             catch {
@@ -534,9 +590,225 @@ function Invoke-ImageBuildAzure {
     }
 }
 
-function Invoke-ImageBuildMain {
-    param([Parameter(Mandatory)] [object] $Context, [switch] $PreflightOnly)
+function Invoke-ImageCheckAzure {
+    param(
+        [Parameter(Mandatory)] [System.Collections.Generic.List[object]] $Checks,
+        [Parameter(Mandatory)] [hashtable] $Run
+    )
 
+    $config = $Run.Config
+    $galleryGroups = @($config.galleries | ForEach-Object { [string] $_.resourceGroup })
+    $networkGroup = if ($config.network.mode -eq 'own') { [string] $config.network.resourceGroup } else { '' }
+    $identityGroup = $script:AibIdentityResourceGroup
+    $runId = $Run.Context.RunId
+
+    [void] (Invoke-CheckStep -Checks $Checks -Name 'Aanmelding en leesrechten op het subscription' -Argument $null -Action {
+            param($unused)
+            $answer = Invoke-AzSafe -Arguments @('group', 'list', '--query', '[].name', '--output', 'json') -AllowFailure -Quiet -Description 'resource groups lezen'
+            if (-not $answer.Success) {
+                throw "De identiteit van de workflow kan de resource groups van het subscription niet lezen: $(Get-ShortText -Text $answer.SafeError -MaxLength 400)"
+            }
+            $count = @(ConvertFrom-AzJson -Raw $answer.Raw | Where-Object { $null -ne $_ }).Count
+            [pscustomobject]@{ State = 'gelukt'; Detail = "De aanmelding met OpenID Connect werkt. De identiteit kan $count resource groups lezen." }
+        })
+
+    [void] (Invoke-CheckStep -Checks $Checks -Name 'Resource providers staan op Registered' -Argument $null -Action {
+            param($unused)
+            Assert-AzResourceProviderRegistered
+            [pscustomobject]@{ State = 'gelukt'; Detail = "Alle $(@($script:RequiredResourceProviders).Count) providers die de run nodig heeft staan op Registered." }
+        })
+
+    $targets = [System.Collections.Generic.List[object]]::new()
+    foreach ($gallery in $config.galleries) {
+        $targets.Add([pscustomobject]@{
+                Group = [string] $gallery.resourceGroup
+                Purpose = 'gallery'
+                Name = "Resource group $($gallery.resourceGroup) is van de installatie (gallery $($gallery.name))"
+                Fix = 'De eenmalige installatie (deploy/bootstrap) maakt deze groep, met de tags rise-owner=rise en rise-purpose=gallery.'
+            })
+    }
+    if ($networkGroup) {
+        $targets.Add([pscustomobject]@{
+                Group = $networkGroup
+                Purpose = 'image-network'
+                Name = "Resource group $networkGroup is van de installatie (bouwnetwerk)"
+                Fix = 'De eenmalige installatie (deploy/bootstrap) maakt deze groep, met de tags rise-owner=rise en rise-purpose=image-network.'
+            })
+    }
+    $targets.Add([pscustomobject]@{
+            Group = $identityGroup
+            Purpose = ''
+            Name = "Resource group $identityGroup is van de installatie (identiteit van Image Builder)"
+            Fix = 'De eenmalige installatie (deploy/bootstrap) maakt de groep met de identiteit id-rise-aib, met de tag rise-owner=rise.'
+        })
+    foreach ($target in $targets) {
+        [void] (Invoke-CheckStep -Checks $Checks -Name $target.Name -Argument ([pscustomobject]@{ Run = $Run; Target = $target }) -Action {
+                param($a)
+                $group = Get-CheckResourceGroupState -Name $a.Target.Group -Purpose $a.Target.Purpose
+                if (-not $group.Known) {
+                    throw "Azure geeft geen antwoord op de vraag of de groep bestaat: $($group.Error)"
+                }
+                if (-not $group.Exists) {
+                    $a.Run.Group[$a.Target.Group] = $false
+                    throw "De groep bestaat niet. $($a.Target.Fix) Deze controle maakt niets aan."
+                }
+                if (@($group.Problems).Count -gt 0) {
+                    $a.Run.Group[$a.Target.Group] = $false
+                    throw "De groep bestaat, maar is niet zoals de installatie hem maakt: $(@($group.Problems) -join '; '). $($a.Target.Fix) De pipeline schrijft er niets naartoe."
+                }
+                $a.Run.Group[$a.Target.Group] = $true
+                [pscustomobject]@{ State = 'gelukt'; Detail = 'De groep bestaat, de naam begint met rg-rise en de tags kloppen.' }
+            })
+    }
+
+    $lockGroups = @(@($galleryGroups) + @($networkGroup) | Where-Object { $_ } | Select-Object -Unique)
+    $lockArgument = [pscustomobject]@{ Run = $Run; Groups = $lockGroups; GalleryGroups = $galleryGroups; NetworkGroup = $networkGroup }
+    [void] (Invoke-CheckStep -Checks $Checks -Name 'Sloten op de groepen van de galleries en het bouwnetwerk gelezen (proef P-12)' -Argument $lockArgument -Action {
+            param($a)
+            $summaries = [System.Collections.Generic.List[object]]::new()
+            $skipped = [System.Collections.Generic.List[string]]::new()
+            foreach ($lockGroup in @($a.Groups)) {
+                if ($a.Run.Group[$lockGroup] -ne $true) {
+                    $skipped.Add($lockGroup)
+                    continue
+                }
+                $summaries.Add((Get-AzLockSummary -ResourceGroup $lockGroup))
+            }
+            $a.Run.Locks = @($summaries)
+            $text = Format-LockCheckDetail -Summary @($summaries) -GalleryGroup @($a.GalleryGroups) -NetworkGroup $a.NetworkGroup
+            $unreadable = @($summaries | Where-Object { -not $_.Readable })
+            if ($skipped.Count -gt 0 -or $unreadable.Count -gt 0) {
+                $missing = if ($skipped.Count -gt 0) { "niet gelezen, want de groep bestaat niet of is niet te controleren: $($skipped -join ', ')" } else { '' }
+                return [pscustomobject]@{ State = 'niet beantwoord'; Detail = (@($text, $missing) | Where-Object { $_ }) -join '; ' }
+            }
+            [pscustomobject]@{ State = 'gelukt'; Detail = $text }
+        })
+
+    $validations = [System.Collections.Generic.List[object]]::new()
+    $index = 0
+    foreach ($gallery in @($Run.Stub.Galleries)) {
+        $index++
+        $validations.Add([pscustomobject]@{
+                Name = "Validatie van gallery $($gallery.Name) in $($gallery.ResourceGroup)"
+                Group = $gallery.ResourceGroup
+                Template = 'gallery'
+                Parameters = $gallery.Parameters
+                Deployment = "rise-check-gallery-$index-$runId"
+            })
+    }
+    if ($null -ne $Run.Stub.Network) {
+        $validations.Add([pscustomobject]@{
+                Name = "Validatie van het bouwnetwerk in $($Run.Stub.Network.ResourceGroup)"
+                Group = $Run.Stub.Network.ResourceGroup
+                Template = 'build-network'
+                Parameters = $Run.Stub.Network.Parameters
+                Deployment = "rise-check-aibnet-$runId"
+            })
+    }
+    # Het sjabloon hoort in de resource group van een run, en die maakt deze controle niet. Daarom valideert ze het in de groep van de
+    # identiteit, die de installatie al maakte. De naam van die groep begint met rg-rise, net als de groepen van een run.
+    $validations.Add([pscustomobject]@{
+            Name = "Validatie van het Image Builder-sjabloon in $identityGroup (de groep van een run bestaat nog niet)"
+            Group = $identityGroup
+            Template = 'image-template'
+            Parameters = $Run.Stub.Template
+            Deployment = "rise-check-template-$runId"
+        })
+    foreach ($validation in $validations) {
+        [void] (Invoke-CheckStep -Checks $Checks -Name $validation.Name -Argument ([pscustomobject]@{ Run = $Run; Item = $validation }) -Action {
+                param($a)
+                Invoke-CheckValidation -ResourceGroup $a.Item.Group -GroupExists $a.Run.Group[$a.Item.Group] -Deployment $a.Item.Deployment `
+                    -TemplateFile $a.Run.Preflight.Compiled[$a.Item.Template] -Parameters $a.Item.Parameters -WorkDirectory $a.Run.Context.WorkDirectory
+            })
+    }
+
+    $writeGroups = @(@($galleryGroups) + @($networkGroup) | Where-Object { $_ })
+    [void] (Invoke-CheckStep -Checks $Checks -Name 'Mag de identiteit van de workflow in de groepen schrijven? (afgeleid uit de validaties)' `
+            -Argument ([pscustomobject]@{ Groups = $writeGroups }) -Action {
+            param($a)
+            $relevant = @(Get-AzDeploymentValidation | Where-Object { $a.Groups -contains $_.Group })
+            Get-WriteAccessAnswer -Validation $relevant -ExpectedGroup @($a.Groups) -RoleAction @(Get-AzSafeRoleAction)
+        })
+}
+
+# Mode check: alleen lezen en valideren. Er wordt niets gemaakt, er zijn geen kosten en er is niets op te ruimen. Zolang de controle
+# draait, weigert Invoke-AzSafe elke az-opdracht die iets zou kunnen maken of wijzigen. Een mislukte controle laat de run falen,
+# nadat de samenvatting is geschreven.
+function Invoke-ImageCheck {
+    param([Parameter(Mandatory)] [object] $Context)
+
+    $checks = [System.Collections.Generic.List[object]]::new()
+    $run = @{
+        Context = $Context
+        Preflight = $null
+        Config = $null
+        Stub = $null
+        Group = @{}
+        Locks = @()
+        Blocked = ''
+    }
+    Clear-AzDeploymentValidation
+    Enable-AzSafeCheckOnly
+    try {
+        $step = Invoke-CheckStep -Checks $checks -Name 'Run: branch, commit en schone werkmap' -Argument $run -Action {
+            param($r)
+            Assert-ImageBuildContext -Context $r.Context
+            [pscustomobject]@{ State = 'gelukt'; Detail = 'De run draait vanaf de hoofdbranch, de uitgecheckte commit is die van de run en de werkmap is schoon.' }
+        }
+        if ($step.State -ne 'gelukt') {
+            $run.Blocked = 'De controle van de run is mislukt, dus er is niets in Azure gelezen of gevalideerd.'
+        }
+
+        $step = Invoke-CheckStep -Checks $checks -Name 'Configuratie, pakketten, manifest en Bicep (zonder Azure)' -SkipReason $run.Blocked -Argument $run -Action {
+            param($r)
+            $r.Preflight = Invoke-ImageBuildPreflight -Context $r.Context
+            $r.Config = $r.Preflight.Config
+            $r.Stub = New-ImageBuildParameters -Config $r.Config -RunId $r.Context.RunId -RunAttempt $r.Context.RunAttempt -Repository $r.Context.Repository `
+                -CommitSha $r.Context.CommitSha -ImageVersion '2000.1.1' -ManifestJson $r.Preflight.Manifest.Json -PayloadScriptSha256 $r.Preflight.PayloadSha `
+                -PostPackSteps $r.Preflight.PostPackSteps -Now (& $r.Context.Clock) -DiskControllerTypes @(Get-DiskControllerType)
+            [pscustomobject]@{
+                State = 'gelukt'
+                Detail = "$(Split-Path -Leaf $r.Context.Config): $(@($r.Config.galleries).Count) gallery's, netwerk $($r.Config.network.mode), $(@($r.Config.packs).Count) pakket(ten), manifest met $(@($r.Preflight.Manifest.Files).Count) bestanden, $($r.Preflight.Compiled.Count) Bicep-bestanden gecompileerd."
+            }
+        }
+        if ($step.State -ne 'gelukt' -and [string]::IsNullOrEmpty($run.Blocked)) {
+            $run.Blocked = 'De controles zonder Azure zijn niet geslaagd. Zonder geldige configuratie zijn de namen van de groepen niet bekend.'
+        }
+
+        if ($run.Blocked) {
+            foreach ($skippedName in $script:CheckAzureNames) {
+                [void] (Invoke-CheckStep -Checks $checks -Name $skippedName -SkipReason $run.Blocked -Action { })
+            }
+        }
+        else {
+            Invoke-ImageCheckAzure -Checks $checks -Run $run
+        }
+    }
+    finally {
+        Disable-AzSafeCheckOnly
+        $configName = if ($Context.Config) { Split-Path -Leaf $Context.Config } else { '' }
+        Add-StepSummary -Line (New-CheckSummaryLine -Check @($checks) -Config $configName -Lock @($run.Locks) -RoleAction @(Get-AzSafeRoleAction))
+    }
+
+    $verdict = Get-CheckVerdict -Check @($checks)
+    if ($verdict.Failed -gt 0) {
+        $names = @($checks | Where-Object { $_.State -eq 'mislukt' } | ForEach-Object { $_.Name }) -join '; '
+        throw "De controle is mislukt. Mislukte controles ($($verdict.Failed) van $($verdict.Total)): $names."
+    }
+    Write-SafeLine "De controle is geslaagd. Gelukt: $($verdict.Passed), niet beantwoord: $($verdict.Open) (van $($verdict.Total) controles). Er is niets gemaakt."
+}
+
+function Invoke-ImageBuildMain {
+    param(
+        [Parameter(Mandatory)] [object] $Context,
+        [ValidateSet('build', 'check')] [string] $Mode = 'build',
+        [switch] $PreflightOnly
+    )
+
+    if ($Mode -eq 'check' -and -not $PreflightOnly) {
+        Invoke-ImageCheck -Context $Context
+        return
+    }
     Assert-ImageBuildContext -Context $Context -SkipRefCheck:$PreflightOnly
     $preflight = Invoke-ImageBuildPreflight -Context $Context
     if ($PreflightOnly) {
@@ -551,9 +823,9 @@ if ($MyInvocation.InvocationName -eq '.') {
 }
 
 $context = New-ImageBuildContext -Config $Config -Repository $Repository -CommitSha $CommitSha -Ref $Ref -RunId $RunId `
-    -RunAttempt $RunAttempt -WorkDirectory $WorkDirectory -PostBuildTests $PostBuildTests.IsPresent
+    -RunAttempt $RunAttempt -WorkDirectory $WorkDirectory
 try {
-    Invoke-ImageBuildMain -Context $context -PreflightOnly:$PreflightOnly
+    Invoke-ImageBuildMain -Context $context -Mode $Mode -PreflightOnly:$PreflightOnly
 }
 finally {
     if ($WorkDirectory -and (Test-Path -LiteralPath $WorkDirectory)) {

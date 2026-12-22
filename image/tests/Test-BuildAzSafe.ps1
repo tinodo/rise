@@ -9,6 +9,9 @@ $subscription = '00000000-0000-0000-0000-000000000101'
 $requestId = ('11111111', '2222', '3333', '4444', '555555555555') -join '-'
 $objectId = ('AAAAAAAA', 'BBBB', 'CCCC', 'DDDD', 'EEEEEEEEEEEE') -join '-'
 $bareId = '0123456789abcdef' + '0123456789ABCDEF'
+# Een e-mailadres wordt opgebouwd: de publicatiecontrole weigert elk adres dat in een bestand staat.
+$mail = 'jan.jansen' + '@' + 'example.com'
+$oddName = 'geheim' + '@' + 'example.nl'
 
 # De test gebruikt een nepuitvoerder. Geen enkele test roept az aan.
 function Set-FakeRunner {
@@ -107,6 +110,183 @@ Invoke-ImageTest -Name 'Aanroep: aanmelden, het standaard-subscription en andere
     Assert-Equal 11 $script:Calls.Count 'de toegestane opdrachten gaan door; de provider wordt alleen gelezen en nooit geregistreerd'
 }
 
+Invoke-ImageTest -Name 'Sloten: alleen lezen mag; een slot maken, wijzigen of verwijderen blijft geweigerd' -Action {
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('[]') }
+    foreach ($words in @(
+            @('lock', 'create', '--name', 'x', '--lock-type', 'CanNotDelete', '--resource-group', 'rg-x'),
+            @('lock', 'delete', '--name', 'x', '--resource-group', 'rg-x'),
+            @('lock', 'update', '--name', 'x', '--lock-type', 'ReadOnly'),
+            @('lock', 'show', '--name', 'x'),
+            @('lock', '--name', 'list', 'create'),
+            @('lock', '--resource-group', 'list', 'delete'),
+            @('group', 'lock', 'create', '--name', 'x'),
+            @('vm', '--name', 'list', 'create'),
+            @('vm', 'create', '--name', 'x'),
+            @('vm', 'run-command', 'create', '--name', 'x'),
+            @('vm', 'run-command', 'delete', '--name', 'x'),
+            @('vm', 'extension', 'set', '--name', 'x'),
+            @('vm', 'stop', '--name', 'x'),
+            @('role', 'assignment', 'create'))) {
+        $thrown = $false
+        try { [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
+        Assert-True $thrown "geweigerd: $($words -join ' ')"
+    }
+    Assert-Equal 0 $script:Calls.Count 'geweigerde opdrachten bereiken az niet'
+    foreach ($words in @(
+            @('lock', 'list', '--resource-group', 'rg-rise-gallery-primary', '--query', '[].{name:name,level:level}', '--output', 'json'),
+            @('vm', 'get-instance-view', '--resource-group', 'rg-x', '--name', 'vm-x'),
+            @('vm', 'restart', '--resource-group', 'rg-x', '--name', 'vm-x'),
+            @('vm', 'delete', '--resource-group', 'rg-x', '--name', 'vm-x', '--yes'),
+            @('vm', 'list', '--resource-group', 'rg-x'),
+            @('vm', 'run-command', 'invoke', '--resource-group', 'rg-x', '--name', 'vm-x', '--command-id', 'RunPowerShellScript', '--scripts', '@bestand.ps1'))) {
+        [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet)
+    }
+    Assert-Equal 6 $script:Calls.Count 'de leesopdracht voor sloten en de opdrachten voor de test-VM gaan door'
+}
+
+Invoke-ImageTest -Name 'Geheimen: een wachtwoord dat de pipeline zelf maakt, komt nergens in het log of in een foutmelding' -Action {
+    Reset-AzSafeState
+    $secret = 'Qx7-Voorbeeld_geheim.42Zz'
+    $special = 'ab&c"d\e f+g'
+    Assert-Throws { Register-AzSafeSecret -Value 'kort' } 'te kort' 'een kort geheim is niet veilig weg te lakken'
+    Register-AzSafeSecret -Value $secret
+    Register-AzSafeSecret -Value $special
+    Register-AzSafeSecret -Value $secret
+    $text = "wachtwoord $secret, json $(ConvertTo-Json -InputObject $special -Compress), url $([Uri]::EscapeDataString($special)) en $special, ID $requestId."
+    $safe = ConvertTo-SafeText -Text $text
+    Assert-True (-not $safe.Contains($secret)) 'het wachtwoord is weg'
+    Assert-True (-not $safe.Contains($special)) 'ook een wachtwoord met bijzondere tekens is weg'
+    Assert-True (-not $safe.Contains([Uri]::EscapeDataString($special))) 'ook de URL-vorm is weg'
+    Assert-True (-not $safe.Contains('d\\e')) 'ook de JSON-vorm is weg'
+    Assert-True ($safe.Contains('<geheim>') -and $safe.Contains('<id>')) 'geheim en ID krijgen een eigen vervanging'
+    Assert-Equal 4 ([regex]::Matches($safe, '<geheim>')).Count 'vier vervangingen (het geheim is maar een keer geregistreerd)'
+
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -ExitCode 1 -StdErr @("ERROR: (InvalidParameter) adminPassword $secret is niet toegestaan. RequestId: $requestId") }
+    $captured = Invoke-Captured -Action { Invoke-AzSafe -Arguments @('deployment', 'group', 'create', '--name', 'x') -SubscriptionId $subscription -Description 'uitrol x' }
+    Assert-True ($captured.Error -notmatch [regex]::Escape($secret)) 'de foutmelding bevat het wachtwoord niet'
+    Assert-True ($captured.Output -notmatch [regex]::Escape($secret)) 'het log bevat het wachtwoord niet'
+    Assert-True ($captured.Output.Contains('InvalidParameter')) 'het log toont de foutcode en niet de tekst van Azure'
+    Assert-True ($captured.Output -notmatch 'adminPassword') 'ook de rest van de tekst van Azure blijft uit het log'
+    $answer = Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -AllowFailure -Quiet
+    Assert-True ($answer.SafeError -notmatch [regex]::Escape($secret)) 'ook de afgeschermde tekst van het antwoord'
+
+    Clear-AzSafeSecret
+    Assert-True ((ConvertTo-SafeText -Text $secret).Contains($secret)) 'na wissen geldt de lijst niet meer'
+    Reset-AzSafeState
+}
+
+Invoke-ImageTest -Name 'Uitrollen: alleen create, show en validate in een resource group; verwijderen, annuleren en andere niveaus blijven geweigerd' -Action {
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('{}') }
+    foreach ($words in @(
+            @('deployment', 'group', 'delete', '--name', 'rise-template-1', '--resource-group', 'rg-x'),
+            @('deployment', 'group', 'cancel', '--name', 'rise-template-1', '--resource-group', 'rg-x'),
+            @('deployment', 'group', 'cancel', '--name', 'een-uitrol-van-een-ander', '--resource-group', 'rg-van-een-ander'),
+            @('deployment', 'group', 'wait', '--name', 'x', '--resource-group', 'rg-x', '--deleted'),
+            @('deployment', 'group', 'what-if', '--name', 'x', '--resource-group', 'rg-x'),
+            @('deployment', 'group', 'export', '--name', 'x', '--resource-group', 'rg-x'),
+            @('deployment', 'group', 'list', '--resource-group', 'rg-x'),
+            @('deployment', 'sub', 'create', '--name', 'x', '--location', 'westeurope'),
+            @('deployment', 'sub', 'validate', '--name', 'x', '--location', 'westeurope'),
+            @('deployment', 'sub', 'delete', '--name', 'x'),
+            @('deployment', 'mg', 'validate', '--management-group-id', 'x'),
+            @('deployment', 'tenant', 'create', '--name', 'x', '--location', 'westeurope'),
+            @('deployment', 'tenant', 'validate', '--name', 'x', '--location', 'westeurope'),
+            @('deployment', 'operation', 'group', 'list', '--name', 'x', '--resource-group', 'rg-x'),
+            @('deployment', '--name', 'validate', 'group', 'delete'),
+            @('deployment', 'group', '--name', 'validate', 'delete'),
+            @('group', 'deployment', 'delete', '--name', 'x', '--resource-group', 'rg-x'),
+            @('group', 'deployment', 'validate', '--resource-group', 'rg-x'))) {
+        $thrown = $false
+        try { [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
+        Assert-True $thrown "geweigerd: $($words -join ' ')"
+    }
+    Assert-Equal 0 $script:Calls.Count 'geweigerde opdrachten bereiken az niet'
+    foreach ($words in @(
+            @('deployment', 'group', 'create', '--name', 'x', '--resource-group', 'rg-x', '--template-file', 'x.json', '--parameters', '@x.parameters.json', '--output', 'none'),
+            @('deployment', 'group', 'show', '--name', 'x', '--resource-group', 'rg-x'),
+            @('deployment', 'group', 'validate', '--name', 'x', '--resource-group', 'rg-x', '--template-file', 'x.json', '--parameters', '@x.parameters.json', '--output', 'none'))) {
+        [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet)
+    }
+    Assert-Equal 3 $script:Calls.Count 'create, show en validate gaan door'
+    $validate = @($script:Calls[2])
+    Assert-Equal 1 @($validate | Where-Object { $_ -eq '--subscription' }).Count 'ook validate krijgt precies een --subscription'
+    Assert-Equal $subscription $validate[([array]::IndexOf($validate, '--subscription')) + 1] 'het subscription-ID van de omgeving'
+}
+
+Invoke-ImageTest -Name 'Controle: zolang de controle draait, weigert de helper elke opdracht die iets maakt, wijzigt, verwijdert of uitvoert' -Action {
+    Reset-AzSafeState
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('[]') }
+    $reading = @(
+        @('group', 'exists', '--name', 'rg-x'),
+        @('group', 'list', '--query', '[].name', '--output', 'json'),
+        @('group', 'show', '--name', 'rg-x'),
+        @('provider', 'show', '--namespace', 'Microsoft.Compute'),
+        @('lock', 'list', '--resource-group', 'rg-x'),
+        @('deployment', 'group', 'validate', '--name', 'x', '--resource-group', 'rg-x', '--template-file', 'x.json', '--parameters', '@x.parameters.json', '--output', 'none'),
+        @('deployment', 'group', 'show', '--name', 'x', '--resource-group', 'rg-x'),
+        @('image', 'builder', 'show', '--name', 'it-rise', '--resource-group', 'rg-x'),
+        @('image', 'builder', 'list', '--resource-group', 'rg-x'),
+        @('sig', 'image-version', 'list', '--resource-group', 'rg-x', '--gallery-name', 'g'),
+        @('resource', 'list', '--resource-group', 'rg-x'),
+        @('monitor', 'activity-log', 'list', '--resource-group', 'rg-x'),
+        @('vm', 'list', '--resource-group', 'rg-x'),
+        @('vm', 'get-instance-view', '--resource-group', 'rg-x', '--name', 'vm-x'))
+    $changing = @(
+        @('group', 'create', '--name', 'rg-x', '--location', 'westeurope'),
+        @('group', 'delete', '--name', 'rg-x', '--yes'),
+        @('group', 'wait', '--name', 'rg-x', '--deleted'),
+        @('deployment', 'group', 'create', '--name', 'x', '--resource-group', 'rg-x', '--template-file', 'x.json'),
+        @('image', 'builder', 'run', '--name', 'it-rise', '--resource-group', 'rg-x'),
+        @('image', 'builder', 'cancel', '--name', 'it-rise', '--resource-group', 'rg-x'),
+        @('image', 'builder', 'delete', '--name', 'it-rise', '--resource-group', 'rg-x'),
+        @('sig', 'image-version', 'update', '--resource-group', 'rg-x', '--gallery-name', 'g'),
+        @('vm', 'restart', '--resource-group', 'rg-x', '--name', 'vm-x'),
+        @('vm', 'delete', '--resource-group', 'rg-x', '--name', 'vm-x', '--yes'),
+        @('vm', 'run-command', 'invoke', '--resource-group', 'rg-x', '--name', 'vm-x', '--command-id', 'RunPowerShellScript'),
+        @('lock', 'create', '--name', 'x', '--lock-type', 'CanNotDelete'),
+        @('--name', 'group', 'exists', 'create'))
+
+    foreach ($words in $reading) {
+        [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet)
+    }
+    Assert-Equal $reading.Count $script:Calls.Count 'zonder de beperking gaat elke leesopdracht door'
+
+    Enable-AzSafeCheckOnly
+    try {
+        $before = $script:Calls.Count
+        foreach ($words in $reading) {
+            [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet)
+        }
+        Assert-Equal ($before + $reading.Count) $script:Calls.Count 'tijdens de controle gaat elke leesopdracht en elke validatie door'
+
+        $before = $script:Calls.Count
+        foreach ($words in $changing) {
+            $message = ''
+            try { [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet) } catch { $message = $_.Exception.Message }
+            Assert-True ($message -match 'leest en valideert alleen|staat niet op de lijst|begint met een opdracht') "geweigerd tijdens de controle: $($words -join ' ')"
+        }
+        Assert-Equal $before $script:Calls.Count 'geweigerde opdrachten bereiken az niet'
+        $message = ''
+        try { [void] (Invoke-AzSafe -Arguments @('group', 'create', '--name', 'rg-x', '--location', 'westeurope') -SubscriptionId $subscription -Quiet) } catch { $message = $_.Exception.Message }
+        Assert-True ($message -match 'De controle leest en valideert alleen') 'de melding legt uit waarom'
+    }
+    finally {
+        Disable-AzSafeCheckOnly
+    }
+
+    $before = $script:Calls.Count
+    foreach ($words in $changing | Where-Object { $_[0] -in 'group', 'deployment', 'image', 'sig', 'vm' }) {
+        [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet)
+    }
+    Assert-Equal ($before + 11) $script:Calls.Count 'na de controle werkt alles weer, de beperking blijft niet hangen'
+
+    Enable-AzSafeCheckOnly
+    Reset-AzSafeState
+    $message = ''
+    try { [void] (Invoke-AzSafe -Arguments $changing[0] -SubscriptionId $subscription -Quiet) } catch { $message = $_.Exception.Message }
+    Assert-Equal '' $message 'Reset-AzSafeState zet de beperking uit'
+}
+
 Invoke-ImageTest -Name 'Uitvoer: bij succes staat de ruwe uitvoer niet in het log en wel in het antwoord' -Action {
     Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @("{""id"": ""/subscriptions/$subscription/x"", ""name"": ""$requestId""}") }
     $captured = Invoke-Captured -Action { Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription }
@@ -116,12 +296,10 @@ Invoke-ImageTest -Name 'Uitvoer: bij succes staat de ruwe uitvoer niet in het lo
     Assert-True ($captured.Output -match 'az: ') 'alleen een korte regel over de aanroep'
     $answer = Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -Quiet
     Assert-True ($answer.Raw.Contains($requestId)) 'de ruwe uitvoer is wel beschikbaar voor de logica, in het geheugen'
-    $shown = Invoke-Captured -Action { Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -ShowOutput }
-    Assert-True ($shown.Output -notmatch [regex]::Escape($requestId)) 'ook met -ShowOutput gaat de uitvoer door de afscherming'
-    Assert-True ($shown.Output.Contains('<id>')) 'met <id> in de plaats'
+    Assert-Throws { Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -ShowOutput } 'ShowOutput' 'de ruwe uitvoer is op geen enkele manier naar het log te sturen'
 }
 
-Invoke-ImageTest -Name 'Fouten: de melding wordt afgeschermd gelogd en de aanroep mislukt zonder ID''s' -Action {
+Invoke-ImageTest -Name 'Fouten: het log toont de foutcode en de rolactie, niet de tekst van Azure, en de aanroep mislukt zonder ID''s' -Action {
     $message = "ERROR: (AuthorizationFailed) The client '$objectId' with object id '$objectId' does not have authorization to perform action 'Microsoft.Network/virtualNetworks/subnets/join/action' over scope '/subscriptions/$subscription/resourceGroups/rg-rise-aibnet' or the scope is invalid. RequestId: $requestId"
     Set-FakeRunner -Handler { param($a) New-FakeAnswer -ExitCode 1 -StdErr @($message) }
     Reset-AzSafeState
@@ -130,7 +308,10 @@ Invoke-ImageTest -Name 'Fouten: de melding wordt afgeschermd gelogd en de aanroe
     Assert-True ($captured.Error -notmatch [regex]::Escape($requestId)) 'de foutmelding bevat geen ID'
     Assert-True ($captured.Output -notmatch [regex]::Escape($requestId)) 'het log bevat geen request-ID'
     Assert-True ($captured.Output -notmatch [regex]::Escape($subscription)) 'het log bevat geen subscription-ID'
-    Assert-True ($captured.Output.Contains('does not have authorization')) 'de rest van de melding blijft leesbaar'
+    Assert-True ($captured.Output.Contains('AuthorizationFailed')) 'de foutcode staat in het log'
+    Assert-True ($captured.Output.Contains('Microsoft.Network/virtualNetworks/subnets/join/action')) 'de rolactie staat in het log'
+    Assert-True ($captured.Output -notmatch 'does not have authorization|the scope is invalid|rg-rise-aibnet') 'de tekst van Azure staat er niet in'
+    Assert-True ($captured.Error -notmatch 'does not have authorization|rg-rise-aibnet') 'ook de foutmelding bevat de tekst van Azure niet'
     $answer = Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -AllowFailure -Quiet
     Assert-True (-not $answer.Success) 'met -AllowFailure geeft de helper het mislukte antwoord terug'
     Assert-True $answer.AuthorizationFailure 'weigering herkend'
@@ -148,6 +329,91 @@ Invoke-ImageTest -Name 'Fouten: niet gevonden wordt herkend en een gewone fout n
     Set-FakeRunner -Handler { param($a) New-FakeAnswer -ExitCode 1 -StdErr @('ERROR: BadRequest something else') }
     $other = Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -AllowFailure -Quiet
     Assert-True (-not $other.NotFound -and -not $other.AuthorizationFailure) 'een gewone fout is geen van beide'
+}
+
+Invoke-ImageTest -Name 'Foutmelding: alleen codes van de lijst, rolacties en vaste eigenschappen; nooit de tekst van Azure' -Action {
+    $policyId = '/providers/Microsoft.Management/managementGroups/mg-interne-naam/providers/Microsoft.Authorization/policyAssignments/abc'
+    $text = @(
+        "ERROR: (RequestDisallowedByPolicy) Resource 'vm-geheim-1' was disallowed by policy 'Contoso allowed locations'. Policy identifiers: '[{""policyAssignment"":{""name"":""Beleid van het team"",""id"":""$policyId""}}]'.",
+        'Code: RequestDisallowedByPolicy',
+        "Message: Mail $mail voor hulp; tenant 'Contoso Tenant Naam'; RequestId: $requestId",
+        '{"code": "InvalidTemplateDeployment", "message": "Iets over een geheime-resource-naam", "details": [{"code": "VerzonnenCode123"}, {"code": "AnotherMadeUpCode"}]}'
+    ) -join "`n"
+    $hidden = @('vm-geheim-1', 'Contoso', 'Beleid van het team', 'mg-interne-naam', 'jan.jansen', 'example.com', 'geheime-resource-naam', 'VerzonnenCode123', 'AnotherMadeUpCode', 'Policy identifiers', $requestId)
+    $info = Get-AzSafeErrorInfo -Text $text
+    Assert-Equal 'RequestDisallowedByPolicy,InvalidTemplateDeployment' (@($info.Codes) -join ',') 'alleen de codes van de lijst, zonder dubbelen'
+    Assert-Equal 2 $info.Unlisted 'de andere codes worden geteld'
+    Assert-True ($info.Summary.Contains('foutcode(s): RequestDisallowedByPolicy, InvalidTemplateDeployment')) 'de samenvatting noemt de codes'
+    Assert-True ($info.Summary.Contains('2 andere foutcode(s) niet getoond')) 'de samenvatting telt de andere codes'
+    foreach ($word in $hidden) {
+        Assert-True (-not $info.Summary.Contains($word)) "de samenvatting bevat '$word' niet"
+    }
+
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -ExitCode 1 -StdErr @($text) }
+    $captured = Invoke-Captured -Action { Invoke-AzSafe -Arguments @('deployment', 'group', 'create', '--name', 'x') -SubscriptionId $subscription -Description 'uitrol x' }
+    $answer = Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription -AllowFailure -Quiet
+    foreach ($word in $hidden) {
+        Assert-True ($captured.Output -notmatch [regex]::Escape($word)) "het log bevat '$word' niet"
+        Assert-True ($captured.Error -notmatch [regex]::Escape($word)) "de foutmelding bevat '$word' niet"
+        Assert-True ($answer.SafeError -notmatch [regex]::Escape($word)) "SafeError bevat '$word' niet"
+    }
+    Assert-True ($captured.Output.Contains('RequestDisallowedByPolicy')) 'het log toont de code'
+    Assert-True ($captured.Error.Contains('InvalidTemplateDeployment')) 'de foutmelding toont de code'
+    Assert-Equal $answer.SafeError $answer.ErrorInfo.Summary 'SafeError is de samenvatting'
+}
+
+Invoke-ImageTest -Name 'Foutmelding: zonder code van de lijst blijft alleen een vaste zin over' -Action {
+    $info = Get-AzSafeErrorInfo -Text "ERROR: Er ging iets mis met de resource 'geheime-naam' in tenant Contoso. Mail $mail."
+    Assert-Equal 0 @($info.Codes).Count 'geen codes'
+    Assert-True (-not $info.Recognized) 'niets herkend'
+    Assert-True ($info.Summary -match '^geen foutcode uit de toegestane lijst') 'een vaste zin'
+    Assert-True ($info.Summary -notmatch 'geheime-naam|Contoso|jan@') 'niets uit de tekst'
+    Assert-Equal '' (Get-AzSafeErrorInfo -Text '').Summary 'zonder tekst geen samenvatting'
+    Assert-Equal '' (Get-AzSafeErrorInfo -Text $null).Summary 'ook niet bij null'
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('[]') -StdErr @('WARNING: iets over Contoso') }
+    Assert-Equal '' (Invoke-AzSafe -Arguments @('group', 'list') -SubscriptionId $subscription -Quiet).SafeError 'bij succes is er geen foutmelding, ook niet bij tekst op de foutuitvoer'
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -ExitCode 1 }
+    $captured = Invoke-Captured -Action { Invoke-AzSafe -Arguments @('group', 'list') -SubscriptionId $subscription -AllowFailure -Description 'groepen' }
+    Assert-True ($captured.Output -match 'exitcode 1, zonder melding') 'een mislukking zonder tekst wordt als zodanig gemeld'
+}
+
+Invoke-ImageTest -Name 'Foutmelding: Entra-foutnummers en eigenschappen van het sjabloon in een vaste vorm, de rest niet' -Action {
+    $entra = Get-AzSafeErrorInfo -Text "AADSTS700016: Application with identifier 'x' was not found in the directory 'Contoso Directory'. Trace ID: $requestId"
+    Assert-Equal 'AADSTS700016' (@($entra.Codes) -join ',') 'het nummer van Entra ID'
+    Assert-True ($entra.Summary -notmatch 'Contoso|Application with|Trace') 'de tekst van Entra ID niet'
+
+    $template = Get-AzSafeErrorInfo -Text "ERROR: (InvalidTemplate) Could not find member 'foutieveEigenschap' on object of type 'ImageTemplateProperties'. Path 'properties.customize[1].foutieveEigenschap', line 1, position 52. The template resource 'x' at line '35' and column '9' is not valid."
+    Assert-True ($template.Summary.Contains("onbekende eigenschap 'foutieveEigenschap' op type 'ImageTemplateProperties'")) 'de eigenschap en het type'
+    Assert-True ($template.Summary.Contains("pad 'properties.customize[1].foutieveEigenschap', regel 1, positie 52")) 'het pad'
+    Assert-True ($template.Summary.Contains('regel 35, kolom 9')) 'de regel en de kolom'
+
+    $hostile = Get-AzSafeErrorInfo -Text "Could not find member '$mail' on object of type 'Een type met spaties'. Path 'a b@c', line 1, position 2. language expression property 'x y' doesn't exist"
+    Assert-Equal 0 @($hostile.Facts).Count 'een naam met bijzondere tekens is geen eigenschap en wordt niet getoond'
+    Assert-True ($hostile.Summary -notmatch 'jan@|spaties|a b') 'niets uit zo''n tekst'
+
+    $http = Get-AzSafeErrorInfo -Text '403 Client Error: Forbidden for url: https://management.azure.com/subscriptions/x'
+    Assert-True ($http.Summary.Contains('HTTP-status 403')) 'de HTTP-status'
+    Assert-True ($http.Summary -notmatch 'management\.azure\.com|Forbidden for url') 'de URL niet'
+}
+
+Invoke-ImageTest -Name 'Foutmelding: soorten fouten die de pipeline zelf herkent' -Action {
+    Assert-True (@((Get-AzSafeErrorInfo -Text 'ERROR: HTTPSConnectionPool(host=x): Max retries exceeded with url').Kinds) -contains 'ConnectionError') 'verbindingsfout'
+    Assert-True (@((Get-AzSafeErrorInfo -Text 'ERROR: The read operation timed out').Kinds) -contains 'Timeout') 'tijdsoverschrijding'
+    Assert-Equal 0 @((Get-AzSafeErrorInfo -Text "Could not find member 'buildTimeoutInMinutes' on object of type 'X'").Kinds).Count 'een eigenschap met Timeout in de naam is geen tijdsoverschrijding'
+    Assert-True (@((Get-AzSafeErrorInfo -Text 'ERROR: This command does not support validation').Kinds) -contains 'ValidationNotSupported') 'validatie niet ondersteund'
+    Assert-True (@((Get-AzSafeErrorInfo -Text 'ERROR: The command failed with an unexpected error. Here is the traceback:').Kinds) -contains 'CliInternalError') 'fout in az zelf'
+}
+
+Invoke-ImageTest -Name 'Melding van een dienst: de codes en de namen van onze eigen stappen, de rest niet' -Action {
+    $message = "Failed to execute customizations: step 'install-payload' returned exit code 1. (code: ResourceDeploymentFailure) See tenant Contoso Directory, subscription Mijn Naam, mail $mail. Stap file-post-pack-policy niet verder."
+    $summary = Get-AzSafeMessageSummary -Text $message -KnownName @('install-payload', 'post-pack-policy', 'file-post-pack-policy', 'windows-update', 'x')
+    Assert-True ($summary.Contains('genoemde stap(pen): install-payload, file-post-pack-policy')) 'de stappen die in de melding voorkomen'
+    Assert-True (-not $summary.Contains('windows-update')) 'een stap die niet in de melding staat, wordt niet genoemd'
+    Assert-True ($summary -notmatch 'Contoso|Mijn Naam|jan@|Failed to execute') 'de tekst zelf niet'
+    Assert-Equal 'install-payload' ((Get-AzSafeMessageSummary -Text 'stap install-payload faalde' -KnownName @('install-payload')) -replace '^genoemde stap\(pen\): ', '') 'zonder code alleen de stap'
+    Assert-Equal '' (Get-AzSafeMessageSummary -Text '' -KnownName @('install-payload')) 'zonder melding niets'
+    Assert-True ((Get-AzSafeMessageSummary -Text 'stap pre-install-payload faalde' -KnownName @('install-payload')) -notmatch 'genoemde stap') 'een naam in een langer woord telt niet'
+    Assert-True ((Get-AzSafeMessageSummary -Text "stap $oddName faalde" -KnownName @($oddName)) -notmatch 'geheim@') 'een naam met bijzondere tekens wordt nooit getoond'
 }
 
 Invoke-ImageTest -Name 'Rolacties: alleen uit een weigering, zonder dubbelen' -Action {
@@ -182,7 +448,7 @@ Invoke-ImageTest -Name 'De keten maakt geen rollen en geen sloten en registreert
     Assert-True ($files.Count -ge 11) 'de scripts, de Bicep-bestanden en de workflow zijn gevonden'
     $patterns = @(
         "'role'\s*,\s*'(assignment|definition)'",
-        "'lock'\s*,",
+        "'lock'\s*,\s*'(?!list')",
         "'provider'\s*,\s*'(un)?register'",
         '\baz\s+(role|lock)\b',
         '\baz\s+provider\s+(un)?register\b',

@@ -29,7 +29,12 @@
       "properties": {
         "size": { "type": "string", "minLength": 1 },
         "osDiskSizeGB": { "type": "integer", "minimum": 64, "maximum": 1024 },
-        "buildTimeoutMinutes": { "type": "integer", "minimum": 30, "maximum": 960 }
+        "buildTimeoutMinutes": {
+          "description": "Hoe lang Image Builder aan de build mag werken. Het maximum van 210 past in de bouwstap van de workflow (270 minuten, zie image/build/README.md): 15 minuten voor de voorbereiding, 30 minuten voor de verdeling en de controle erna en 15 minuten voor het opruimen en de samenvatting.",
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 210
+        }
       }
     },
     "galleries": {
@@ -118,6 +123,46 @@
       "additionalProperties": false,
       "properties": {
         "endOfLifeDays": { "type": "integer", "minimum": 1, "maximum": 730 }
+      }
+    },
+    "postBuild": {
+      "description": "De teststap na de build (besluit 15): een test-VM uit de nieuwe versie, met het controlescript (de probe) en de aanvalstest. Zonder deze sectie, of met enabled false, draait de stap niet.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "Standaard false.",
+          "type": "boolean"
+        },
+        "galleries": {
+          "description": "Namen van de galleries met een test-VM. Standaard alleen de eerste gallery. De regio van de VM is de eerste regio in targetRegions van die gallery.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.]{0,78}$" }
+        },
+        "vmSize": {
+          "description": "Standaard Standard_D4s_v5.",
+          "type": "string",
+          "pattern": "^Standard_[A-Za-z0-9_]+$"
+        },
+        "firstBootTimeoutMinutes": {
+          "description": "Hoe lang de pipeline wacht op de eerste start van de VM, en na de herstart op ready. Standaard 30.",
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 120
+        },
+        "entraJoin": {
+          "description": "Zet de extensie AADLoginForWindows op de test-VM. Standaard true. De eerste start van het image wacht op de Entra-join en mislukt zonder.",
+          "type": "boolean"
+        },
+        "startPage": {
+          "description": "Optioneel. De startpagina van Edge in het testprofiel: een https-adres zonder poort, met een host uit edge.allowedSites. Zonder deze waarde heeft het testprofiel geen startPage.",
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(/[^\\s]*)?$"
+        }
       }
     }
   }

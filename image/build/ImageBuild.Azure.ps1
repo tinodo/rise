@@ -4,18 +4,107 @@ Set-StrictMode -Version Latest
 
 # Azure-stappen die de build en het opruimen delen. Elke aanroep van az loopt via Invoke-AzSafe.
 
+# De validaties van deze run, in de volgorde waarin ze draaiden. De orchestrator zet ze in de samenvatting.
+$script:DeploymentValidations = [System.Collections.Generic.List[object]]::new()
+
+# Alleen deze signalen maken van een mislukte validatie een waarschuwing: de validatie zelf kon niet draaien. De identiteit mag de actie
+# voor de validatie niet uitvoeren, de dienst is niet bereikbaar of overbelast, of de dienst meldt dat validatie niet wordt ondersteund.
+# Elke andere fout is een fout in het sjabloon of de parameters en stopt de run voordat er iets is gemaakt. De signalen zijn foutcodes,
+# rolacties en soorten fouten die Get-AzSafeErrorInfo uit de melding leest, niet de tekst van de melding. Welke melding Azure in het echt
+# geeft als validatie niet kan, is niet vastgesteld: deze lijst is een aanname.
+$script:ValidationUnavailableCodes = @('ServiceUnavailable', 'InternalServerError', 'GatewayTimeout', 'RequestTimeout', 'TooManyRequests', 'NotImplemented', 'BadGateway')
+$script:ValidationUnavailableKinds = @('ValidationNotSupported', 'Timeout', 'ConnectionError')
+$script:ValidationUnavailableActions = @('Microsoft.Resources/deployments/validate/action')
+
 function Write-SafeLine {
     param([string] $Text)
     Write-Host (ConvertTo-SafeText -Text $Text)
 }
 
+# Een tekst van een regel, zonder ID's en ingekort, voor een melding of de samenvatting.
+function Get-ShortText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text,
+
+        [int] $MaxLength = 200
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return ''
+    }
+    $flat = ([regex]::Replace((ConvertTo-SafeText -Text $Text), '\s+', ' ')).Trim()
+    if ($flat.Length -gt $MaxLength) {
+        return $flat.Substring(0, $MaxLength) + ' ...'
+    }
+    return $flat
+}
+
+# De tags die de pipeline toont, met een vaste lijst van namen: de eigen tags van het project en de tags die Image Builder op zijn
+# staging-groep zet. Een andere tag kan van beleid of van iemand anders komen en wordt alleen geteld. Een waarde die niet de vorm van
+# een korte, gewone waarde heeft, wordt niet getoond (zie Get-SafeTagValue).
+$script:ShownTagNames = @(
+    'rise-owner', 'rise-purpose', 'rise-run', 'rise-created-utc', 'rise-commit', 'rise-image-version', 'rise-windows', 'rise-source-version',
+    'workload', 'delete-after', 'createdBy', 'imageTemplateName', 'imageTemplateResourceGroupName')
+
 function ConvertTo-TagText {
     param([AllowNull()] [object] $Tags)
 
     if ($null -eq $Tags) { return 'geen' }
-    $pairs = @($Tags.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" })
-    if ($pairs.Count -eq 0) { return 'geen' }
-    return ($pairs -join ', ')
+    $properties = @($Tags.PSObject.Properties)
+    if ($properties.Count -eq 0) { return 'geen' }
+    $shown = [System.Collections.Generic.List[string]]::new()
+    $other = 0
+    foreach ($property in $properties) {
+        if ($script:ShownTagNames -contains $property.Name) {
+            $shown.Add("$($property.Name)=$(Get-SafeTagValue -Value ([string] $property.Value))")
+        }
+        else {
+            $other++
+        }
+    }
+    if ($other -gt 0) { $shown.Add("$other andere tag(s), niet getoond") }
+    return ($shown -join ', ')
+}
+
+# Een naam van een object in Azure (een slot, een staging-groep) die de pipeline toont: alleen de vorm van een naam, geen tekst met
+# spaties of bijzondere tekens. Elke andere naam is vrije tekst van iemand anders.
+function Get-SafeName {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Value,
+
+        [int] $MaxLength = 90
+    )
+
+    if ([string]::IsNullOrEmpty($Value)) {
+        return ''
+    }
+    $text = ConvertTo-SafeText -Text $Value
+    if ($text.Length -le $MaxLength -and $text -match '^[A-Za-z0-9][A-Za-z0-9._<>()-]*$') {
+        return $text
+    }
+    return '(naam niet getoond)'
+}
+
+# Het veld managedBy van een staging-groep: leeg, of van welk soort resource de groep is. De naam van die resource blijft weg.
+function Get-SafeManagedByText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Value
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return 'leeg'
+    }
+    $match = [regex]::Match($Value, '/providers/(?<type>Microsoft\.[A-Za-z0-9]+/[A-Za-z0-9]+)/[^/]+/?$')
+    if ($match.Success) {
+        return "ingevuld (resource van het type $($match.Groups['type'].Value))"
+    }
+    return 'ingevuld (soort onbekend)'
 }
 
 function Get-AzObjectValue {
@@ -108,6 +197,174 @@ function Get-TagValue {
         return $null
     }
     return [string] $property.Value
+}
+
+# Wat de pipeline van een resource group leest: de naam en de tags. Found is false als de groep niet bestaat of niet te lezen is
+# (NotFound onderscheidt die twee). Een groep bestaat alleen voor de pipeline als hij te lezen is.
+function Get-AzGroupDetail {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $answer = Invoke-AzSafe -Arguments @('group', 'show', '--name', $Name, '--query', '{name:name,tags:tags,managedBy:managedBy}', '--output', 'json') `
+        -AllowFailure -Quiet -Description 'resource group lezen'
+    if (-not $answer.Success) {
+        return [pscustomobject]@{ Name = $Name; Found = $false; NotFound = [bool] $answer.NotFound; Tags = $null; ManagedBy = ''; Error = (Get-ShortText -Text $answer.SafeError -MaxLength 400) }
+    }
+    $group = ConvertFrom-AzJson -Raw $answer.Raw
+    return [pscustomobject]@{
+        Name = $Name
+        Found = $true
+        NotFound = $false
+        Tags = (Get-AzObjectValue -InputObject $group -Name 'tags')
+        ManagedBy = [string] (Get-AzObjectValue -InputObject $group -Name 'managedBy')
+        Error = ''
+    }
+}
+
+# Een waarde van een tag die de pipeline toont: alleen korte, gewone tekens. Elke andere waarde is vrije tekst van iemand anders.
+function Get-SafeTagValue {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Value
+    )
+
+    if ($null -eq $Value) {
+        return ''
+    }
+    $text = ConvertTo-SafeText -Text $Value
+    if ($text -match '^[A-Za-z0-9._:+/ -]{0,100}$') {
+        return $text
+    }
+    return '(niet getoond)'
+}
+
+# De groepen die de eenmalige installatie maakte voor de image-keten (de galleries en het bouwnetwerk): er gaat pas iets naartoe als
+# de groep is zoals de installatie hem maakt. De naam begint met rg-rise, de tag rise-owner is rise en de tag rise-purpose noemt het
+# doel: gallery voor een gallery en image-network voor het bouwnetwerk. De groep van de identiteit heeft geen doel (Purpose leeg).
+function Get-AzGroupProvenanceProblem {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [AllowNull()]
+        [object] $Tags,
+
+        [AllowEmptyString()]
+        [string] $Purpose = ''
+    )
+
+    $problems = [System.Collections.Generic.List[string]]::new()
+    if ($Name -notmatch '^rg-rise') {
+        $problems.Add('de naam begint niet met rg-rise')
+    }
+    if ((Get-TagValue -Tags $Tags -Name 'rise-owner') -cne 'rise') {
+        $problems.Add('de tag rise-owner=rise ontbreekt')
+    }
+    if ($Purpose) {
+        $actual = Get-TagValue -Tags $Tags -Name 'rise-purpose'
+        if ([string]::IsNullOrEmpty($actual)) {
+            $problems.Add("de tag rise-purpose ontbreekt (verwacht: $Purpose)")
+        }
+        elseif ($actual -cne $Purpose) {
+            $shownPurpose = if (@('gallery', 'image-network') -ccontains $actual) { $actual } else { '(andere waarde, niet getoond)' }
+            $problems.Add("de tag rise-purpose is $shownPurpose en moet $Purpose zijn")
+        }
+    }
+    return @($problems)
+}
+
+# Controleert een groep van de image-keten voordat er iets naartoe wordt geschreven. Geeft de groep terug, of gooit een melding.
+function Assert-AzChainGroup {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $Purpose,
+
+        [Parameter(Mandatory)]
+        [string] $What
+    )
+
+    $detail = Get-AzGroupDetail -Name $Name
+    if (-not $detail.Found) {
+        if ($detail.NotFound) {
+            throw "De resource group '$Name' voor $What bestaat niet. De eenmalige installatie (deploy/bootstrap) maakt die groep, met de tags rise-owner en rise-purpose=$Purpose erop. Zie image/build/README.md."
+        }
+        throw "De resource group '$Name' voor $What is niet te lezen: $($detail.Error)"
+    }
+    $problems = @(Get-AzGroupProvenanceProblem -Name $Name -Tags $detail.Tags -Purpose $Purpose)
+    if ($problems.Count -gt 0) {
+        throw "De resource group '$Name' voor $What is niet zoals de eenmalige installatie hem maakt: $($problems -join '; '). De pipeline schrijft er niets naartoe. Zie image/build/README.md."
+    }
+    return $detail
+}
+
+# De groep van een run is van deze run als de tags rise-owner=rise en rise-run=<het run-ID> erop staan. Alleen dan verwijdert het
+# opruimen er iets uit. Een tag is te wijzigen: daarom hoort ook de naam van de groep erbij (zie Remove-AzRunResourceGroup).
+function Get-AzRunGroupTagProblem {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Tags,
+
+        [Parameter(Mandatory)]
+        [string] $RunId
+    )
+
+    $problems = [System.Collections.Generic.List[string]]::new()
+    if ((Get-TagValue -Tags $Tags -Name 'rise-owner') -cne 'rise') {
+        $problems.Add('de tag rise-owner=rise ontbreekt')
+    }
+    $run = Get-TagValue -Tags $Tags -Name 'rise-run'
+    if ([string]::IsNullOrEmpty($run)) {
+        $problems.Add('de tag rise-run ontbreekt')
+    }
+    elseif ($run -cne $RunId) {
+        $problems.Add('de tag rise-run hoort bij een andere run dan deze')
+    }
+    return @($problems)
+}
+
+# De staat van de laatste run van een Image Builder-sjabloon. De staten Succeeded, PartiallySucceeded, Failed en Canceled zijn
+# eindstaten. Een andere staat (Running, Canceling) betekent dat de build nog draait.
+$script:TerminalRunStates = @('Succeeded', 'PartiallySucceeded', 'Failed', 'Canceled')
+
+function Get-RunStatus {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Template
+    )
+
+    $status = Get-AzObjectValue -InputObject $Template -Name 'lastRunStatus'
+    return [pscustomobject]@{
+        State = [string] (Get-AzObjectValue -InputObject $status -Name 'runState')
+        SubState = [string] (Get-AzObjectValue -InputObject $status -Name 'runSubState')
+        Message = [string] (Get-AzObjectValue -InputObject $status -Name 'message')
+        Start = [string] (Get-AzObjectValue -InputObject $status -Name 'startTime')
+        End = [string] (Get-AzObjectValue -InputObject $status -Name 'endTime')
+    }
+}
+
+function ConvertTo-UtcTime {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    $parsed = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParse($Text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref] $parsed)) {
+        return $parsed.UtcDateTime
+    }
+    return $null
 }
 
 function Get-AzImageTemplate {
@@ -214,7 +471,10 @@ function Get-AzResourceSummary {
     $items = [System.Collections.Generic.List[object]]::new()
     foreach ($item in @(ConvertFrom-AzJson -Raw $result.Raw)) {
         if ($null -eq $item) { continue }
-        $items.Add([pscustomobject]@{ Type = [string] $item.type; Name = ConvertTo-SafeText -Text ([string] $item.name) })
+        # Alleen het type telt (zie Format-AzResourceSummary); een type heeft altijd de vorm Microsoft.Provider/soort.
+        $type = [string] $item.type
+        if ($type -notmatch '^[A-Za-z0-9.]+(/[A-Za-z0-9.]+)+$') { $type = '(onbekend type)' }
+        $items.Add([pscustomobject]@{ Type = $type })
     }
     return [pscustomobject]@{ Readable = $true; Items = @($items) }
 }
@@ -251,8 +511,12 @@ function Get-AzContainerInstanceCount {
 }
 
 # Welke acties zijn in deze resource groups uitgevoerd? Het activiteitenlogboek toont alleen schrijf- en uitvoeracties
-# (geen leesacties) en loopt enkele minuten achter. De uitvoer bevat de namen van de acties en een korte reden bij een mislukking,
-# zonder ID's. Dit is de meting voor proef P-12: welke rolacties bleken echt nodig.
+# (geen leesacties) en loopt enkele minuten achter. De uitvoer bevat de namen van de acties en bij een mislukking de HTTP-status en
+# de foutcodes en rolacties uit het statusbericht, nooit de tekst van het logboek zelf. Dit is de meting voor proef P-12: welke
+# rolacties bleken echt nodig.
+$script:KnownHttpStatusNames = @(
+    'OK', 'Created', 'Accepted', 'NoContent', 'BadRequest', 'Unauthorized', 'Forbidden', 'NotFound', 'MethodNotAllowed', 'RequestTimeout',
+    'Conflict', 'Gone', 'PreconditionFailed', 'Locked', 'TooManyRequests', 'InternalServerError', 'BadGateway', 'ServiceUnavailable', 'GatewayTimeout')
 function Get-AzUsedOperation {
     [CmdletBinding()]
     param(
@@ -289,9 +553,11 @@ function Get-AzUsedOperation {
             if ($null -eq $item) { continue }
             $operation = [string] (Get-AzObjectValue -InputObject $item -Name 'operation')
             if ([string]::IsNullOrWhiteSpace($operation)) { continue }
+            # Een actie heeft altijd de vorm Microsoft.Provider/soort/actie. Een andere tekst is vrije tekst en wordt niet getoond.
+            if ($operation -notmatch '^Microsoft\.[A-Za-z0-9]+(/[A-Za-z0-9._-]+)+$') { $operation = '(onbekende actie)' }
             $status = [string] (Get-AzObjectValue -InputObject $item -Name 'status')
             if (-not $found.ContainsKey($operation)) {
-                $found[$operation] = [pscustomobject]@{ Operation = (ConvertTo-SafeText -Text $operation); Succeeded = $false; Failed = $false; Note = '' }
+                $found[$operation] = [pscustomobject]@{ Operation = $operation; Succeeded = $false; Failed = $false; Note = '' }
             }
             $entry = $found[$operation]
             if ($status -eq 'Succeeded') {
@@ -300,10 +566,13 @@ function Get-AzUsedOperation {
             elseif ($status -eq 'Failed') {
                 $entry.Failed = $true
                 if (-not $entry.Note) {
-                    $parts = @([string] (Get-AzObjectValue -InputObject $item -Name 'sub'), [string] (Get-AzObjectValue -InputObject $item -Name 'message')) | Where-Object { $_ }
-                    $note = (ConvertTo-SafeText -Text ($parts -join ': ')) -replace '\s+', ' '
-                    if ($note.Length -gt 300) { $note = $note.Substring(0, 300) + ' ...' }
-                    $entry.Note = $note
+                    # De reden is de HTTP-status van de actie en de foutcodes en rolacties uit het statusbericht, nooit de tekst zelf.
+                    $parts = [System.Collections.Generic.List[string]]::new()
+                    $sub = [string] (Get-AzObjectValue -InputObject $item -Name 'sub')
+                    if ($script:KnownHttpStatusNames -contains $sub) { $parts.Add($sub) }
+                    $info = Get-AzSafeErrorInfo -Text ([string] (Get-AzObjectValue -InputObject $item -Name 'message'))
+                    if ($info.Recognized) { $parts.Add($info.Summary) }
+                    $entry.Note = $parts -join ': '
                 }
             }
         }
@@ -382,7 +651,9 @@ function Remove-AzImageTemplateWithStaging {
         [Parameter(Mandatory)]
         [string] $Name,
 
-        [int] $WaitMinutes = 45,
+        [int] $WaitMinutes = $script:CleanupTemplateWaitMinutes,
+
+        [int] $CancelWaitMinutes = $script:CleanupCancelWaitMinutes,
 
         [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
 
@@ -394,18 +665,32 @@ function Remove-AzImageTemplateWithStaging {
         return [pscustomobject]@{
             Template = $Name; Found = $false; StagingGroup = ''; StagingGone = $true; WaitedMinutes = 0; Tags = $null; ManagedBy = ''
             ResourcesBefore = 'niet gelezen'; ResourcesAfter = 'niet gelezen'; AciBefore = $null; AciAfter = $null
+            RunState = ''; Cancel = $null; StillRunning = $false
         }
     }
     $staging = Get-ResourceNameFromId -ResourceId ([string] (Get-AzObjectValue -InputObject $template -Name 'exactStagingResourceGroup'))
+    $runState = (Get-RunStatus -Template $template).State
+    # Een build die nog draait, wordt eerst geannuleerd en het opruimen wacht tot er een eindstatus is: een sjabloon dat wordt
+    # verwijderd terwijl de build draait, laat de build-VM en de staging-groep achter.
+    $cancel = $null
+    if ($runState -and ($script:TerminalRunStates -notcontains $runState)) {
+        $cancel = Stop-AzImageBuildRun -ResourceGroup $ResourceGroup -Name $Name -State $runState -WaitMinutes $CancelWaitMinutes -Sleep $Sleep -Clock $Clock
+        if (-not $cancel.Ended) {
+            return [pscustomobject]@{
+                Template = $Name; Found = $true; StagingGroup = $staging; StagingGone = $false; WaitedMinutes = 0; Tags = $null; ManagedBy = ''
+                ResourcesBefore = 'niet gelezen'; ResourcesAfter = 'niet gelezen'; AciBefore = $null; AciAfter = $null
+                RunState = $runState; Cancel = $cancel; StillRunning = $true
+            }
+        }
+    }
     $tags = $null
     $managedBy = ''
     $before = $null
     if ($staging -and (Test-AzResourceGroup -Name $staging)) {
-        $info = Invoke-AzSafe -Arguments @('group', 'show', '--name', $staging, '--output', 'json') -AllowFailure -Quiet -Description 'staging-groep lezen'
-        if ($info.Success) {
-            $group = ConvertFrom-AzJson -Raw $info.Raw
-            $tags = Get-AzObjectValue -InputObject $group -Name 'tags'
-            $managedBy = [string] (Get-AzObjectValue -InputObject $group -Name 'managedBy')
+        $info = Get-AzGroupDetail -Name $staging
+        if ($info.Found) {
+            $tags = $info.Tags
+            $managedBy = $info.ManagedBy
         }
         $before = Get-AzResourceSummary -ResourceGroup $staging
     }
@@ -441,6 +726,55 @@ function Remove-AzImageTemplateWithStaging {
         ResourcesAfter = $(if ($staging -and $gone) { 'groep verdwenen' } else { Format-AzResourceSummary -Summary $after })
         AciBefore = Get-AzContainerInstanceCount -Summary $before
         AciAfter = $aciAfter
+        RunState = $runState
+        Cancel = $cancel
+        StillRunning = $false
+    }
+}
+
+# Annuleert de lopende build van een sjabloon en wacht tot er een eindstatus is. Een build die al wordt geannuleerd (Canceling)
+# krijgt geen tweede aanvraag. Ended is false als er na de wachttijd nog geen eindstatus is; het sjabloon blijft dan staan.
+function Stop-AzImageBuildRun {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [string] $State = 'Running',
+
+        [int] $WaitMinutes = $script:CleanupCancelWaitMinutes,
+
+        [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
+
+        [scriptblock] $Clock = { [DateTime]::UtcNow }
+    )
+
+    $requested = $State -ne 'Canceling'
+    $accepted = $true
+    if ($requested) {
+        $answer = Invoke-AzSafe -Arguments @('image', 'builder', 'cancel', '--name', $Name, '--resource-group', $ResourceGroup, '--output', 'none') `
+            -AllowFailure -Description 'lopende build annuleren'
+        $accepted = $answer.Success
+    }
+    $probe = {
+        param($Group, $TemplateName)
+        $current = Get-AzImageTemplate -ResourceGroup $Group -Name $TemplateName
+        if ($null -eq $current) {
+            return [pscustomobject]@{ Done = $true; Value = 'verdwenen' }
+        }
+        $now = (Get-RunStatus -Template $current).State
+        [pscustomobject]@{ Done = ((-not $now) -or ($script:TerminalRunStates -contains $now)); Value = $now }
+    }
+    $wait = Invoke-WithPolling -Probe $probe -ProbeArgument @($ResourceGroup, $Name) -TimeoutSeconds ($WaitMinutes * 60) -IntervalSeconds 30 -Sleep $Sleep -Clock $Clock
+    return [pscustomobject]@{
+        Requested = $requested
+        Accepted = $accepted
+        Ended = (-not $wait.TimedOut)
+        FinalState = [string] $wait.Value
+        WaitedMinutes = [math]::Round($wait.WaitedSeconds / 60.0, 1)
     }
 }
 
@@ -450,7 +784,7 @@ function Remove-AzRunResourceGroup {
         [Parameter(Mandatory)]
         [string] $Name,
 
-        [int] $WaitMinutes = 30,
+        [int] $WaitMinutes = $script:CleanupGroupWaitMinutes,
 
         [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
 
@@ -466,4 +800,284 @@ function Remove-AzRunResourceGroup {
     [void] (Invoke-AzSafe -Arguments @('group', 'delete', '--name', $Name, '--yes', '--no-wait') -Description 'resource group van deze run verwijderen')
     $wait = Wait-AzResourceGroupGone -Name $Name -TimeoutMinutes $WaitMinutes -Sleep $Sleep -Clock $Clock
     return (-not $wait.TimedOut)
+}
+
+# Een uitrol in een resource group. Het parameterbestand staat in de werkmap. -RemoveParameterFile haalt het weg zodra de uitrol
+# klaar is, voor een bestand met een geheim (het wachtwoord van een test-VM).
+function Invoke-AzDeployment {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $TemplateFile,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Parameters,
+
+        [Parameter(Mandatory)]
+        [string] $WorkDirectory,
+
+        [switch] $RemoveParameterFile
+    )
+
+    $parameterFile = Join-Path $WorkDirectory "$Name.parameters.json"
+    [IO.File]::WriteAllText($parameterFile, (ConvertTo-DeploymentParameterFile -Parameters $Parameters), [Text.UTF8Encoding]::new($false))
+    try {
+        [void] (Invoke-AzSafe -Arguments @(
+                'deployment', 'group', 'create', '--name', $Name, '--resource-group', $ResourceGroup,
+                '--template-file', $TemplateFile, '--parameters', "@$parameterFile", '--output', 'none') `
+                -Description "uitrol $Name")
+    }
+    finally {
+        if ($RemoveParameterFile) {
+            Remove-Item -LiteralPath $parameterFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Clear-AzDeploymentValidation {
+    [CmdletBinding()]
+    param()
+
+    $script:DeploymentValidations.Clear()
+}
+
+function Get-AzDeploymentValidation {
+    [CmdletBinding()]
+    param()
+
+    return @($script:DeploymentValidations)
+}
+
+# Kon de dienst de validatie niet uitvoeren (zie $script:ValidationUnavailableCodes)? Dan is dat een waarschuwing en geen fout in het sjabloon.
+function Test-AzValidationUnavailable {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $ErrorInfo
+    )
+
+    if ($null -eq $ErrorInfo) {
+        return $false
+    }
+    foreach ($code in @($ErrorInfo.Codes)) {
+        if ($script:ValidationUnavailableCodes -contains $code) { return $true }
+    }
+    foreach ($kind in @($ErrorInfo.Kinds)) {
+        if ($script:ValidationUnavailableKinds -contains $kind) { return $true }
+    }
+    foreach ($action in @($ErrorInfo.Actions)) {
+        if ($script:ValidationUnavailableActions -contains $action) { return $true }
+    }
+    return $false
+}
+
+# Valideert een uitrol vooraf, voordat er iets wordt gemaakt (validate maakt niets). Een fout in het sjabloon of de parameters, zoals een
+# verkeerde eigenschapsnaam, stopt de run. Kan de dienst zelf niet valideren (zie $script:ValidationUnavailableCodes), dan is dat een
+# waarschuwing en gaat de uitrol door. De uitkomst komt in het logboek van de validaties voor de samenvatting. Authorization is true als
+# Azure de aanroep weigerde wegens ontbrekende rechten. Learn (Preflight: Server-side validation before deployment) zegt dat validate
+# ook toetst of de aanroeper de resources in het sjabloon mag maken of wijzigen; de controle is een poging (best effort), geen bewijs.
+function Test-AzDeploymentTemplate {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $TemplateFile,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Parameters,
+
+        [Parameter(Mandatory)]
+        [string] $WorkDirectory,
+
+        [switch] $RemoveParameterFile
+    )
+
+    $parameterFile = Join-Path $WorkDirectory "$Name.parameters.json"
+    [IO.File]::WriteAllText($parameterFile, (ConvertTo-DeploymentParameterFile -Parameters $Parameters), [Text.UTF8Encoding]::new($false))
+    try {
+        $answer = Invoke-AzSafe -Arguments @(
+            'deployment', 'group', 'validate', '--name', $Name, '--resource-group', $ResourceGroup,
+            '--template-file', $TemplateFile, '--parameters', "@$parameterFile", '--output', 'none') `
+            -AllowFailure -Quiet -Description "validatie van $Name"
+    }
+    finally {
+        if ($RemoveParameterFile) {
+            Remove-Item -LiteralPath $parameterFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $detail = ''
+    $state = 'geslaagd'
+    if (-not $answer.Success) {
+        $detail = Get-ShortText -Text $answer.SafeError -MaxLength 700
+        $state = if (Test-AzValidationUnavailable -ErrorInfo $answer.ErrorInfo) { 'niet uitgevoerd' } else { 'mislukt' }
+    }
+    $outcome = [pscustomobject]@{ Name = $Name; Group = $ResourceGroup; State = $state; Detail = $detail; Authorization = [bool] $answer.AuthorizationFailure }
+    $script:DeploymentValidations.Add($outcome)
+    if ($state -eq 'geslaagd') {
+        Write-SafeLine "Validatie van uitrol ${Name}: geslaagd."
+    }
+    elseif ($state -eq 'niet uitgevoerd') {
+        Write-SafeLine "Waarschuwing: de validatie van uitrol ${Name} kon niet draaien ($detail). De uitrol gaat door zonder deze controle."
+    }
+    else {
+        Write-SafeLine "Validatie van uitrol ${Name}: MISLUKT. $detail"
+        throw "De validatie van uitrol $Name is mislukt, voordat er iets is gemaakt: $detail"
+    }
+    return $outcome
+}
+
+# Eerst valideren, dan uitrollen.
+function Invoke-ValidatedAzDeployment {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $TemplateFile,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Parameters,
+
+        [Parameter(Mandatory)]
+        [string] $WorkDirectory,
+
+        [switch] $RemoveParameterFile
+    )
+
+    [void] (Test-AzDeploymentTemplate -ResourceGroup $ResourceGroup -Name $Name -TemplateFile $TemplateFile -Parameters $Parameters `
+            -WorkDirectory $WorkDirectory -RemoveParameterFile:$RemoveParameterFile)
+    Invoke-AzDeployment -ResourceGroup $ResourceGroup -Name $Name -TemplateFile $TemplateFile -Parameters $Parameters `
+        -WorkDirectory $WorkDirectory -RemoveParameterFile:$RemoveParameterFile
+}
+
+# De regels voor de samenvatting: welke validaties slaagden, en welke niet.
+function Format-AzDeploymentValidationLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object[]] $Validation
+    )
+
+    $items = @($Validation | Where-Object { $null -ne $_ })
+    if ($items.Count -eq 0) {
+        return @()
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('')
+    $lines.Add('### Validatie van de uitrollen (deployment group validate, vooraf)')
+    $lines.Add('')
+    $lines.Add("- Geslaagd: $(@($items | Where-Object { $_.State -eq 'geslaagd' }).Count) van $($items.Count)")
+    foreach ($item in $items) {
+        $lines.Add("- $($item.Name): $($item.State)$(if ($item.Detail) { ' (' + $item.Detail + ')' } else { '' })")
+    }
+    if (@($items | Where-Object { $_.State -eq 'niet uitgevoerd' }).Count -gt 0) {
+        $lines.Add('- Een validatie die de dienst niet kon uitvoeren, is een waarschuwing en geen fout: de uitrol ging door zonder die controle.')
+    }
+    return @($lines)
+}
+
+# De namen van de VM's in een resource group. Readable is false als de lijst niet te lezen is.
+function Get-AzVmName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup
+    )
+
+    $result = Invoke-AzSafe -Arguments @('vm', 'list', '--resource-group', $ResourceGroup, '--query', '[].name', '--output', 'json') `
+        -AllowFailure -Quiet -Description 'VM''s in een groep lezen'
+    if (-not $result.Success) {
+        return [pscustomobject]@{ Readable = [bool] $result.NotFound; Names = @() }
+    }
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in @(ConvertFrom-AzJson -Raw $result.Raw)) {
+        if (-not [string]::IsNullOrWhiteSpace([string] $name)) {
+            $names.Add([string] $name)
+        }
+    }
+    return [pscustomobject]@{ Readable = $true; Names = @($names) }
+}
+
+# Verwijdert een VM en wacht tot dat klaar is. Een VM die al weg is, telt als verwijderd.
+function Remove-AzVirtualMachine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $answer = Invoke-AzSafe -Arguments @('vm', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--yes', '--output', 'none') `
+        -AllowFailure -Quiet -Description "VM $Name verwijderen"
+    if ($answer.Success -or $answer.NotFound) {
+        return $true
+    }
+    Write-SafeLine "VM $(Get-SafeName -Value $Name) is niet verwijderd: $($answer.SafeError)"
+    return $false
+}
+
+# Leest alleen de sloten van een resource group. De pipeline maakt of verwijdert nooit een slot (Contributor kan dat ook niet).
+function Get-AzLockSummary {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup
+    )
+
+    $result = Invoke-AzSafe -Arguments @('lock', 'list', '--resource-group', $ResourceGroup, '--query', '[].{name:name,level:level}', '--output', 'json') `
+        -AllowFailure -Quiet -Description 'sloten van een groep lezen'
+    if (-not $result.Success) {
+        return [pscustomobject]@{ ResourceGroup = $ResourceGroup; Readable = $false; Locks = @(); Error = (Get-ShortText -Text $result.SafeError -MaxLength 400) }
+    }
+    $locks = [System.Collections.Generic.List[object]]::new()
+    foreach ($lock in @(ConvertFrom-AzJson -Raw $result.Raw)) {
+        if ($null -eq $lock) { continue }
+        $level = [string] (Get-AzObjectValue -InputObject $lock -Name 'level')
+        $locks.Add([pscustomobject]@{
+                Name = Get-SafeName -Value ([string] (Get-AzObjectValue -InputObject $lock -Name 'name'))
+                Level = $(if (@('CanNotDelete', 'ReadOnly') -ccontains $level) { $level } else { 'onbekend' })
+            })
+    }
+    return [pscustomobject]@{ ResourceGroup = $ResourceGroup; Readable = $true; Locks = @($locks); Error = '' }
+}
+
+function Format-AzLockLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object[]] $Summary
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($item in @($Summary)) {
+        if ($null -eq $item) { continue }
+        if (-not $item.Readable) {
+            $lines.Add("- Sloten op $($item.ResourceGroup): niet te lezen")
+        }
+        elseif (@($item.Locks).Count -eq 0) {
+            $lines.Add("- Sloten op $($item.ResourceGroup): geen")
+        }
+        else {
+            $lines.Add("- Sloten op $($item.ResourceGroup): $(@($item.Locks | ForEach-Object { "$($_.Name) ($($_.Level))" }) -join ', ')")
+        }
+    }
+    return @($lines)
 }

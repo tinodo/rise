@@ -31,6 +31,47 @@ $script:VmHourlyPriceEur = @{
     'Standard_D4s_v5' = 0.3774
 }
 
+# Het testnetwerk van een test-VM (NAT gateway en het openbare IP-adres van die gateway), in euro per uur. Bron: Retail Prices
+# API, geraadpleegd op 22 december 2026. NAT Gateway, meter Standard Gateway, is Global en kost 0,0410 per uur. Standard IPv4
+# Static Public IP in West Europe kost 0,0046 per uur. Dezelfde prijs geldt hier voor elke regio. De gegevensverwerking van de
+# NAT gateway (0,0410 per GB) is niet meegerekend.
+$script:NatGatewayHourlyEur = 0.0410
+$script:PublicIpHourlyEur = 0.0046
+
+# Een proef maakt hoogstens 20 VM's aan (AGENTS.md): de build-VM en de test-VM's van een run tellen mee.
+$script:MaxVmsPerRun = 20
+
+# De tijden van de Azure-job in .github/workflows/image-build.yml. Een door GitHub gehoste runner draait een job hoogstens 360 minuten,
+# dus de job krijgt er 360. De bouwstap krijgt 270 en de opruimstap 80; de rest is voor het uitchecken en aanmelden. De run eindigt zelf
+# 15 minuten voor het einde van de bouwstap (BuildStepReserveMinutes), zodat de samenvatting er is en de laatste test-VM weg kan.
+# Voor de build zelf blijven dan 255 minuten over, min 15 voor de controles en de uitrollen en min 30 marge boven de tijdslimiet van Image
+# Builder: de configuratie mag hoogstens 210 minuten voor de build vragen (het schema noemt hetzelfde maximum). Een test controleert dat
+# deze getallen, het YAML-bestand en het schema bij elkaar passen.
+$script:JobTimeoutMinutes = 360
+$script:BuildStepTimeoutMinutes = 270
+$script:CleanupStepTimeoutMinutes = 80
+$script:BuildStepReserveMinutes = 15
+$script:BuildPreparationMinutes = 15
+$script:BuildWaitMarginMinutes = 30
+$script:MaxBuildTimeoutMinutes = $script:BuildStepTimeoutMinutes - $script:BuildStepReserveMinutes - $script:BuildPreparationMinutes - $script:BuildWaitMarginMinutes
+# De tijdslimiet als de configuratie er geen noemt.
+$script:DefaultBuildTimeoutMinutes = 180
+# Een test-VM begint alleen als er nog minstens zoveel minuten over zijn in de bouwstap.
+$script:MinimumTestVmMinutes = 45
+
+# Het opruimen in de workflow (mode build, stap 'Ruim het sjabloon en de resource groups van deze run op') heeft CleanupStepTimeoutMinutes. De
+# wachttijden in het opruimen zijn samen kleiner dan dat: een lopende build annuleren en op de eindstatus wachten, wachten tot de
+# staging-groep weg is na het verwijderen van het sjabloon, de resource group van de run verwijderen en de test-VM's een voor een
+# verwijderen (de toelage), plus de pauze voor het activiteitenlogboek. De standaardwaarden van Invoke-ImageCleanup.ps1 zijn deze getallen.
+$script:CleanupCancelWaitMinutes = 15
+$script:CleanupTemplateWaitMinutes = 20
+$script:CleanupGroupWaitMinutes = 20
+$script:CleanupVmAllowanceMinutes = 15
+$script:CleanupActivityDelayMinutes = 2
+
+# Het einde van de bouwstap, voor een wachtlus. Staat het niet, dan geldt alleen de eigen tijdslimiet van de lus.
+$script:RunDeadlineUtc = $null
+
 function Get-ImageRepositoryRoot {
     [CmdletBinding()]
     param()
@@ -52,6 +93,12 @@ function Get-OptionalProperty {
     )
 
     if ($null -eq $InputObject) {
+        return $Default
+    }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        if ($InputObject.Contains($Name)) {
+            return $InputObject[$Name]
+        }
         return $Default
     }
     $property = $InputObject.PSObject.Properties[$Name]
@@ -162,6 +209,29 @@ function Assert-ImageConfig {
         if (@($regions | Select-Object -Unique).Count -ne $regions.Count) {
             $problems.Add("Gallery $($gallery.name): een regio staat dubbel in targetRegions.")
         }
+    }
+
+    $postBuild = Get-OptionalProperty -InputObject $config -Name 'postBuild'
+    if ($null -ne $postBuild) {
+        foreach ($galleryName in @(Get-OptionalProperty -InputObject $postBuild -Name 'galleries' -Default @())) {
+            if ($names -notcontains ([string] $galleryName).ToLowerInvariant()) {
+                $problems.Add("postBuild.galleries noemt gallery '$galleryName', maar die staat niet in galleries.")
+            }
+        }
+        $startPage = [string] (Get-OptionalProperty -InputObject $postBuild -Name 'startPage' -Default '')
+        if ($startPage) {
+            $startHost = ([uri] $startPage).Host
+            $sites = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $config -Name 'edge') -Name 'allowedSites' -Default @())
+            if ($sites -notcontains $startHost) {
+                $problems.Add("postBuild.startPage: de host '$startHost' staat niet in edge.allowedSites. Het profiel van de test-VM zou ongeldig zijn.")
+            }
+        }
+    }
+
+    $office = Get-OptionalProperty -InputObject $config -Name 'office'
+    $licensing = Get-OptionalProperty -InputObject $office -Name 'licensing'
+    if ($null -ne $licensing -and [string] $licensing -cne 'user') {
+        $problems.Add("office.licensing '$licensing' heeft geen effect: de beleidsbouwer leest de instelling niet. Alleen 'user' is toegestaan zolang er geen andere variant is.")
     }
 
     $network = $config.network
@@ -379,9 +449,231 @@ function Read-PostPackStep {
                 name = $name
                 scriptUri = Get-RawGitHubUrl -Repository $Repository -CommitSha $CommitSha -RelativePath $scriptPath
                 sha256Checksum = Get-FileSha256Lf -Path $full
+                arguments = @(Read-PostPackArgument -StepName $name -Argument @(Get-OptionalProperty -InputObject $step -Name 'arguments' -Default @()))
             })
     }
+    $names = @($result | ForEach-Object { $_.name })
+    if (@($names | Select-Object -Unique).Count -ne $names.Count) {
+        throw "Een stapnaam in $Path komt meer dan een keer voor."
+    }
     return @($result)
+}
+
+# Een extra argument van een stap na de pakketten. De stap geeft altijd -Apply mee; wat hier staat komt erbij. Elk argument heeft
+# een parameter en een waarde: letterlijk (value) of uit de configuratie van de build (source). De waarde is kort en bevat alleen
+# tekens die zonder bijzondere aandacht tussen enkele aanhalingstekens kunnen staan.
+$script:PostPackArgumentSources = @('appControlMode')
+
+function Read-PostPackArgument {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $StepName,
+
+        [AllowEmptyCollection()]
+        [object[]] $Argument = @()
+    )
+
+    $result = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in @($Argument | Where-Object { $null -ne $_ })) {
+        $parameter = [string] (Get-OptionalProperty -InputObject $item -Name 'parameter' -Default '')
+        $source = [string] (Get-OptionalProperty -InputObject $item -Name 'source' -Default '')
+        $value = [string] (Get-OptionalProperty -InputObject $item -Name 'value' -Default '')
+        if ($parameter -notmatch '^[A-Za-z][A-Za-z0-9]{0,40}$') {
+            throw "Stap ${StepName}: de naam van een parameter is ongeldig: $parameter"
+        }
+        if ($parameter -ieq 'Apply') {
+            throw "Stap ${StepName}: -Apply geeft de build zelf mee; zet het niet bij de argumenten."
+        }
+        if (($source -ne '') -eq ($value -ne '')) {
+            throw "Stap ${StepName}: argument $parameter heeft precies een van source en value."
+        }
+        if ($source -ne '' -and $script:PostPackArgumentSources -cnotcontains $source) {
+            throw "Stap ${StepName}: argument $parameter heeft een onbekende source: $source. Bekend: $($script:PostPackArgumentSources -join ', ')."
+        }
+        if ($value -ne '' -and $value -notmatch '^[A-Za-z0-9._-]{1,64}$') {
+            throw "Stap ${StepName}: de waarde van argument $parameter bevat tekens die niet zijn toegestaan."
+        }
+        $result.Add([pscustomobject]@{ parameter = $parameter; source = $source; value = $value })
+    }
+    return @($result)
+}
+
+# Image Builder kent voor een PowerShell-stap met scriptUri geen argumenten: zo'n stap draait zonder -Apply en doet dan niets
+# (de scripts zijn dan een plan). Daarom volgt elke stap het patroon van de payload: een File-stap zet het script, met de
+# controlesom, op een vast pad, en een PowerShell-stap met inline roept het met -Apply aan. De inline-stap geeft de afsluitcode van het
+# script door (de scripts melden een fout met afsluitcode 1 en gooien geen fout) en ruimt het tijdelijke script altijd op.
+# Een regel van een inline-stap begint nooit met een [: Azure Resource Manager leest zo'n regel als een expressie.
+$script:PostPackTempDirectory = 'C:\Windows\Temp'
+
+function ConvertTo-PowerShellLiteral {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Text
+    )
+
+    return "'" + $Text.Replace("'", "''") + "'"
+}
+
+function ConvertTo-PostPackCustomizer {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Step,
+
+        # De waarden voor argumenten met een source, bijvoorbeeld @{ appControlMode = 'audit' }.
+        [System.Collections.IDictionary] $Value = @{},
+
+        [string] $TempDirectory = $script:PostPackTempDirectory
+    )
+
+    $name = [string] $Step.name
+    $scriptPath = "$($TempDirectory.TrimEnd('\'))\rise-step-$name.ps1"
+    $arguments = [System.Collections.Generic.List[string]]::new()
+    $arguments.Add('-Apply')
+    foreach ($argument in @(Get-OptionalProperty -InputObject $Step -Name 'arguments' -Default @())) {
+        $text = [string] (Get-OptionalProperty -InputObject $argument -Name 'value' -Default '')
+        $source = [string] (Get-OptionalProperty -InputObject $argument -Name 'source' -Default '')
+        if ($source -ne '') {
+            if (-not $Value.Contains($source)) {
+                throw "Stap ${name}: de waarde voor source $source ontbreekt."
+            }
+            $text = [string] $Value[$source]
+        }
+        if ($text -notmatch '^[A-Za-z0-9._-]{1,64}$') {
+            throw "Stap ${name}: de waarde van argument $($argument.parameter) bevat tekens die niet zijn toegestaan."
+        }
+        $arguments.Add("-$($argument.parameter) $(ConvertTo-PowerShellLiteral -Text $text)")
+    }
+    $literalPath = ConvertTo-PowerShellLiteral -Text $scriptPath
+    $inline = @(
+        '$ErrorActionPreference = ''Stop''',
+        '$global:LASTEXITCODE = 0',
+        '$code = 0',
+        'try {',
+        "    & $literalPath $($arguments -join ' ')",
+        '    $code = $LASTEXITCODE',
+        '}',
+        'finally {',
+        "    Remove-Item -LiteralPath $literalPath -Force -ErrorAction SilentlyContinue",
+        '}',
+        'exit $code')
+    return @(
+        [ordered]@{
+            type = 'File'
+            name = "file-$name"
+            sourceUri = [string] $Step.scriptUri
+            sha256Checksum = [string] $Step.sha256Checksum
+            destination = $scriptPath
+        },
+        [ordered]@{
+            type = 'PowerShell'
+            name = $name
+            runElevated = $true
+            runAsSystem = $true
+            inline = $inline
+        })
+}
+
+# De hoofdversie van Windows 11 per release, zoals die in het buildnummer staat (CurrentBuildNumber). 25H2 is een
+# enablement-pakket op 24H2 en heeft het eigen nummer 26200. Een release die hier niet staat, is niet te controleren.
+$script:WindowsReleaseBuild = @{
+    '21h2' = '22000'
+    '22h2' = '22621'
+    '23h2' = '22631'
+    '24h2' = '26100'
+    '25h2' = '26200'
+}
+
+# Geeft het buildnummer dat bij de sku van de Marketplace-image hoort (win11-25h2-ent geeft 26200), of $null als dat niet te bepalen is.
+function Get-ExpectedWindowsBuild {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Sku
+    )
+
+    if ($Sku -match '^win11-(?<release>[0-9]{2}h[12])(-|$)') {
+        $release = $Matches['release'].ToLowerInvariant()
+        if ($script:WindowsReleaseBuild.ContainsKey($release)) {
+            return [string] $script:WindowsReleaseBuild[$release]
+        }
+    }
+    return $null
+}
+
+# De controle na Windows Update: het OS-buildnummer van de VM is dat van de gekozen sku. Het filter van Windows Update sluit
+# previews en feature updates uit, maar pint de release niet. Een andere hoofdversie laat de build mislukken. Is er geen verwacht
+# nummer (de sku is niet te herleiden), dan meldt de stap dat en gaat de build door. Kan de VM het nummer niet lezen, dan is dat een
+# waarschuwing. De revisie (UBR) telt niet mee: Windows Update mag het nummer na de punt laten stijgen.
+function New-WindowsBuildCheckCustomizer {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $ExpectedBuild
+    )
+
+    $expected = if ([string]::IsNullOrEmpty($ExpectedBuild)) { '' } else { $ExpectedBuild }
+    if ($expected -ne '' -and $expected -notmatch '^[0-9]{5}$') {
+        throw "Het verwachte buildnummer is vijf cijfers, niet '$expected'."
+    }
+    $inline = @(
+        '$ErrorActionPreference = ''Stop''',
+        "`$expected = $(ConvertTo-PowerShellLiteral -Text $expected)",
+        '$actual = $null',
+        'try {',
+        '    $actual = [string] (Get-ItemProperty -LiteralPath ''HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'').CurrentBuildNumber',
+        '}',
+        'catch {',
+        '    $actual = $null',
+        '}',
+        'if ($expected -eq '''') {',
+        '    Write-Output ''WAARSCHUWING: het verwachte Windows-buildnummer is niet te bepalen uit de sku; de controle is overgeslagen.''',
+        '    exit 0',
+        '}',
+        'if ([string]::IsNullOrEmpty($actual)) {',
+        '    Write-Output ''WAARSCHUWING: het Windows-buildnummer van de VM is niet te lezen; de controle is overgeslagen.''',
+        '    exit 0',
+        '}',
+        'if ($actual -ne $expected) {',
+        '    Write-Output (''FOUT: het Windows-buildnummer is '' + $actual + '' en moet '' + $expected + '' zijn. Windows Update heeft de release veranderd.'')',
+        '    exit 1',
+        '}',
+        'Write-Output (''Windows-build '' + $actual + '' komt overeen met de sku.'')',
+        'exit 0')
+    return [ordered]@{
+        type = 'PowerShell'
+        name = 'verify-windows-build'
+        runElevated = $true
+        runAsSystem = $true
+        inline = $inline
+    }
+}
+
+# Deze namen horen bij de vaste stappen in image-template.bicep en de stap hierboven. Een stap na de pakketten mag ze niet hebben.
+$script:ReservedCustomizerNames = @(
+    'restart-before-updates', 'windows-update', 'restart-after-updates', 'verify-windows-build',
+    'file-install-payload', 'install-payload', 'install-packs', 'file-install-payload-final', 'install-payload-final')
+
+function Assert-UniqueCustomizerName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Customizer
+    )
+
+    $names = @($Customizer | ForEach-Object { [string] $_['name'] })
+    foreach ($name in $names) {
+        if ($script:ReservedCustomizerNames -contains $name) {
+            throw "De naam $name is van een vaste stap van het sjabloon. Kies een andere naam voor een stap na de pakketten."
+        }
+    }
+    if (@($names | Select-Object -Unique).Count -ne $names.Count) {
+        throw 'Twee stappen in het sjabloon hebben dezelfde naam.'
+    }
 }
 
 function ConvertTo-DeploymentParameterFile {
@@ -536,6 +828,15 @@ function New-ImageBuildParameters {
     }
 
     $manifestBytes = [Text.Encoding]::UTF8.GetBytes($ManifestJson)
+    $stepValues = @{ appControlMode = (Get-AppControlMode -Config $Config).Mode }
+    $postPackCustomizers = [System.Collections.Generic.List[object]]::new()
+    foreach ($step in $PostPackSteps) {
+        foreach ($customizer in @(ConvertTo-PostPackCustomizer -Step $step -Value $stepValues)) {
+            $postPackCustomizers.Add($customizer)
+        }
+    }
+    $windowsBuildCheck = New-WindowsBuildCheckCustomizer -ExpectedBuild (Get-ExpectedWindowsBuild -Sku $Config.windows.sku)
+    Assert-UniqueCustomizerName -Customizer @($postPackCustomizers)
     $template = [ordered]@{
         location = $primary.location
         templateName = $script:TemplateName
@@ -549,7 +850,7 @@ function New-ImageBuildParameters {
         sourceVersion = $Config.windows.version
         vmSize = $Config.buildVm.size
         osDiskSizeGB = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'osDiskSizeGB' -Default 0)
-        buildTimeoutInMinutes = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'buildTimeoutMinutes' -Default 240)
+        buildTimeoutInMinutes = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'buildTimeoutMinutes' -Default $script:DefaultBuildTimeoutMinutes)
         networkMode = $Config.network.mode
         imageDefinitionName = $Config.imageDefinition
         imageVersion = $ImageVersion
@@ -563,7 +864,8 @@ function New-ImageBuildParameters {
         manifestBase64 = [Convert]::ToBase64String($manifestBytes)
         manifestSha256 = Get-BytesSha256Hex -Bytes $manifestBytes
         packs = @($Config.packs)
-        postPackSteps = @($PostPackSteps)
+        afterUpdateCustomizers = @($windowsBuildCheck)
+        postPackCustomizers = @($postPackCustomizers)
     }
     if ($Config.network.mode -eq 'own') {
         $template['networkResourceGroup'] = $Config.network.resourceGroup
@@ -584,6 +886,227 @@ function New-ImageBuildParameters {
     }
 }
 
+# --- De teststap na de build (sectie postBuild van de configuratie) ---
+
+# De sectie appControl komt van een andere bijdrage. Staat ze er niet, dan geldt audit.
+function Get-AppControlMode {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Config
+    )
+
+    $section = Get-OptionalProperty -InputObject $Config -Name 'appControl'
+    $mode = Get-OptionalProperty -InputObject $section -Name 'mode'
+    if ($null -eq $mode -or [string]::IsNullOrWhiteSpace([string] $mode)) {
+        return [pscustomobject]@{ Mode = 'audit'; FromConfig = $false }
+    }
+    if ($mode -cnotin 'audit', 'enforced') {
+        throw "appControl.mode is audit of enforced, niet '$mode'."
+    }
+    return [pscustomobject]@{ Mode = [string] $mode; FromConfig = $true }
+}
+
+function Get-PostBuildSettings {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Config
+    )
+
+    $section = Get-OptionalProperty -InputObject $Config -Name 'postBuild'
+    $galleries = @(Get-OptionalProperty -InputObject $section -Name 'galleries' -Default @())
+    if ($galleries.Count -eq 0) {
+        $galleries = @($Config.galleries[0].name)
+    }
+    return [pscustomobject]@{
+        Enabled = (Get-OptionalProperty -InputObject $section -Name 'enabled' -Default $false) -eq $true
+        Galleries = @($galleries | ForEach-Object { [string] $_ })
+        VmSize = [string] (Get-OptionalProperty -InputObject $section -Name 'vmSize' -Default 'Standard_D4s_v5')
+        FirstBootTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $section -Name 'firstBootTimeoutMinutes' -Default 30)
+        EntraJoin = (Get-OptionalProperty -InputObject $section -Name 'entraJoin' -Default $true) -ne $false
+        StartPage = [string] (Get-OptionalProperty -InputObject $section -Name 'startPage' -Default '')
+    }
+}
+
+# Een harde grens: de build-VM en de test-VM's van een run samen blijven binnen het maximum van een proef.
+function Assert-VmBudget {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int] $TestVmCount,
+
+        [int] $BuildVmCount = 1,
+
+        [int] $Limit = $script:MaxVmsPerRun
+    )
+
+    $planned = $BuildVmCount + $TestVmCount
+    if ($planned -gt $Limit) {
+        throw "Deze run zou $planned VM's aanmaken ($BuildVmCount build-VM en $TestVmCount test-VM's). Een proef maakt hoogstens $Limit VM's aan."
+    }
+    return $planned
+}
+
+# Het testprofiel komt uit de configuratie: de pakketten, de id's van hun startbestanden en de sites van Edge.
+function New-PostBuildProfile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Config,
+
+        [string] $RepositoryRoot = $script:ImageBuildRepositoryRoot
+    )
+
+    $settings = Get-PostBuildSettings -Config $Config
+    $apps = [System.Collections.Generic.List[string]]::new()
+    foreach ($pack in $Config.packs) {
+        $packFile = Join-Path $RepositoryRoot "image\packs\$pack\pack.json"
+        if (-not (Test-Path -LiteralPath $packFile -PathType Leaf)) {
+            throw "Pakket $pack heeft geen pack.json, dus er is geen testprofiel te maken."
+        }
+        $description = Get-Content -LiteralPath $packFile -Raw | ConvertFrom-Json
+        foreach ($start in @(Get-OptionalProperty -InputObject $description -Name 'startFiles' -Default @())) {
+            $id = [string] (Get-OptionalProperty -InputObject $start -Name 'id' -Default '')
+            if ($id -and -not $apps.Contains($id)) {
+                $apps.Add($id)
+            }
+        }
+    }
+    $profile = [ordered]@{
+        schemaVersion = 1
+        profileId = 'posttest'
+        packs = @($Config.packs)
+        apps = @($apps)
+        sites = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $Config -Name 'edge') -Name 'allowedSites' -Default @())
+    }
+    if ($settings.StartPage) {
+        $profile['startPage'] = $settings.StartPage
+    }
+    $json = ConvertTo-Json -InputObject $profile -Depth 5 -Compress
+    $check = Test-JsonAgainstSchema -Json $json -SchemaFile (Join-Path $script:ImageBuildImageRoot 'schemas\profile.schema.json')
+    if (-not $check.Valid) {
+        throw "Het testprofiel volgt profile.schema.json niet. $(@($check.Errors)[0])"
+    }
+    return [pscustomobject]@{ Profile = $profile; Json = $json }
+}
+
+# Een willekeurig wachtwoord met kleine letters, hoofdletters, cijfers en een van - _ . (drie van de vier soorten is de eis van Azure).
+function New-TestVmPassword {
+    [CmdletBinding()]
+    param(
+        [ValidateRange(16, 120)]
+        [int] $Length = 32
+    )
+
+    $classes = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '-_.')
+    $all = -join $classes
+    $random = [System.Security.Cryptography.RandomNumberGenerator]
+    $chars = [System.Collections.Generic.List[char]]::new()
+    foreach ($class in $classes) {
+        $chars.Add($class[$random::GetInt32($class.Length)])
+    }
+    while ($chars.Count -lt $Length) {
+        $chars.Add($all[$random::GetInt32($all.Length)])
+    }
+    for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+        $j = $random::GetInt32($i + 1)
+        $swap = $chars[$i]
+        $chars[$i] = $chars[$j]
+        $chars[$j] = $swap
+    }
+    return -join $chars
+}
+
+# Eén test-VM per gallery uit postBuild.galleries, in de eerste doelregio van die gallery.
+function Get-TestVmPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Config,
+
+        [Parameter(Mandatory)]
+        [object] $Settings
+    )
+
+    $plans = [System.Collections.Generic.List[object]]::new()
+    $index = 0
+    foreach ($name in $Settings.Galleries) {
+        $index++
+        $gallery = @($Config.galleries | Where-Object { $_.name -ieq $name }) | Select-Object -First 1
+        if ($null -eq $gallery) {
+            throw "postBuild.galleries noemt gallery '$name', maar die staat niet in galleries."
+        }
+        $plans.Add([pscustomobject]@{
+                Index = $index
+                Gallery = [string] $gallery.name
+                GalleryResourceGroup = [string] $gallery.resourceGroup
+                Region = [string] @($gallery.targetRegions)[0].name
+                VmName = "vm-risetest-$index"
+                ComputerName = "risetest$index"
+                NetworkName = "vnet-risetest-$index"
+            })
+    }
+    return @($plans)
+}
+
+# De parameters voor test-vm.bicep. Fase Vm maakt het netwerk en de VM, fase Entra zet de extensie voor de join.
+# Er staan geen ID's in: de resource-ID van de imageversie bouwt het Bicep-bestand zelf.
+function New-TestVmParameters {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Plan,
+
+        [Parameter(Mandatory)]
+        [object] $Settings,
+
+        [Parameter(Mandatory)]
+        [string] $ImageDefinitionName,
+
+        [Parameter(Mandatory)]
+        [string] $ImageVersion,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Tags,
+
+        [Parameter(Mandatory)]
+        [string] $ProfileJson,
+
+        [AllowEmptyString()]
+        [string] $AdminPassword = '',
+
+        [ValidateSet('Vm', 'Entra')]
+        [string] $Phase = 'Vm'
+    )
+
+    if ($ImageVersion -notmatch '^[0-9]{4}\.[0-9]{1,2}\.[0-9]+$') {
+        throw 'De test-VM gebruikt een exacte imageversie in de vorm jjjj.m.n, nooit latest.'
+    }
+    $parameters = [ordered]@{
+        location = $Plan.Region
+        tags = $Tags
+        vmName = $Plan.VmName
+        computerName = $Plan.ComputerName
+        vmSize = $Settings.VmSize
+        networkName = $Plan.NetworkName
+        galleryResourceGroup = $Plan.GalleryResourceGroup
+        galleryName = $Plan.Gallery
+        imageDefinitionName = $ImageDefinitionName
+        imageVersion = $ImageVersion
+        deployVm = ($Phase -eq 'Vm')
+        joinEntra = ($Phase -eq 'Entra')
+    }
+    if ($Phase -eq 'Vm') {
+        if ([string]::IsNullOrEmpty($AdminPassword)) {
+            throw 'Zonder beheerderswachtwoord maakt de pipeline geen test-VM.'
+        }
+        $parameters['adminPassword'] = $AdminPassword
+        $parameters['profileJson'] = $ProfileJson
+    }
+    return $parameters
+}
+
 function Get-RunCostEstimate {
     [CmdletBinding()]
     param(
@@ -599,15 +1122,18 @@ function Get-RunCostEstimate {
     $notes = [System.Collections.Generic.List[string]]::new()
     $vmCount = 0
     $total = [double] 0
+    $networkTotal = [double] 0
     $known = $true
     $measured = $BuildMinutes -gt 0
     $items = [System.Collections.Generic.List[object]]::new()
     if ($BuildStarted) {
         $minutes = if ($measured) { $BuildMinutes } else { [double] $script:AssumedBuildMinutes }
-        $items.Add(@{ Role = 'build-VM'; Size = $BuildVmSize; Minutes = $minutes })
+        $items.Add(@{ Role = 'build-VM'; Size = $BuildVmSize; Minutes = $minutes; NetworkMinutes = [double] 0 })
     }
     foreach ($vm in $TestVms) {
-        $items.Add(@{ Role = 'test-VM'; Size = [string] $vm.Size; Minutes = [double] $vm.Minutes })
+        $vmMinutes = [double] (Get-OptionalProperty -InputObject $vm -Name 'Minutes' -Default 0)
+        $networkMinutes = [double] (Get-OptionalProperty -InputObject $vm -Name 'NetworkMinutes' -Default $vmMinutes)
+        $items.Add(@{ Role = 'test-VM'; Size = [string] (Get-OptionalProperty -InputObject $vm -Name 'Size' -Default ''); Minutes = $vmMinutes; NetworkMinutes = $networkMinutes })
     }
     foreach ($item in $items) {
         $vmCount++
@@ -618,11 +1144,14 @@ function Get-RunCostEstimate {
             $known = $false
             $notes.Add("De prijs van $($item.Size) is niet bekend; de kosten van de $($item.Role) staan niet in het totaal.")
         }
+        $networkTotal += ($script:NatGatewayHourlyEur + $script:PublicIpHourlyEur) * ($item.NetworkMinutes / 60.0)
     }
     $basis = if ($vmCount -eq 0) { 'geen VM aangemaakt' } elseif ($BuildStarted -and -not $measured) { 'aanname: 2 uur voor de build-VM' } else { 'gemeten duur' }
     return [pscustomobject]@{
         VmCount = $vmCount
-        Eur = [math]::Round($total, 2)
+        Eur = [math]::Round($total + $networkTotal, 2)
+        VmEur = [math]::Round($total, 2)
+        NetworkEur = [math]::Round($networkTotal, 2)
         PriceComplete = $known
         Basis = $basis
         Notes = @($notes)
@@ -645,6 +1174,31 @@ function Add-StepSummary {
     }
 }
 
+function Set-RunDeadline {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Utc
+    )
+
+    $script:RunDeadlineUtc = if ($null -eq $Utc) { $null } else { [datetime] $Utc }
+}
+
+# Het aantal minuten tot het einde van de bouwstap, of $null als er geen einde is ingesteld.
+function Get-RunRemainingMinutes {
+    [CmdletBinding()]
+    param(
+        [scriptblock] $Clock = { [DateTime]::UtcNow }
+    )
+
+    if ($null -eq $script:RunDeadlineUtc) {
+        return $null
+    }
+    return ($script:RunDeadlineUtc - (& $Clock)).TotalMinutes
+}
+
+# Wacht tot de test Done zegt of de tijdslimiet bereikt is. Een einde van de bouwstap (Set-RunDeadline) telt ook: dan gooit de lus een
+# fout, want wachten voorbij het einde van de stap geeft een stap die GitHub afbreekt zonder samenvatting.
 function Invoke-WithPolling {
     [CmdletBinding()]
     param(
@@ -680,6 +1234,9 @@ function Invoke-WithPolling {
                 Value = $answer.Value
                 WaitedSeconds = [int] $elapsed
             }
+        }
+        if ($null -ne $script:RunDeadlineUtc -and (& $Clock).AddSeconds($IntervalSeconds) -gt $script:RunDeadlineUtc) {
+            throw "De tijd van de run is op: de bouwstap duurt hoogstens $($script:BuildStepTimeoutMinutes) minuten en de run eindigt $($script:BuildStepReserveMinutes) minuten eerder. Wat nog draait, ruimt de opruimstap op."
         }
         & $Sleep $IntervalSeconds
     }

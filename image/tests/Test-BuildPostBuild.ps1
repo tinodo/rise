@@ -1,0 +1,1249 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+$buildRoot = Join-Path (Get-ImageRoot) 'build'
+. (Join-Path $buildRoot 'Invoke-PostBuildTests.ps1')
+
+# Alles hieronder draait met een nep-az. Er gaat niets naar Azure en alle wachttijden zijn nep.
+$subscription = '00000000-0000-0000-0000-000000000101'
+$guidInError = '00000000-0000-0000-0000-000000000777'
+# Een e-mailadres wordt opgebouwd: de publicatiecontrole weigert elk adres dat in een bestand staat.
+$mail = 'jan' + '@' + 'example.com'
+$runGroup = 'rg-riseproof-image-1234567890'
+$baseTime = [datetime]::Parse('2026-12-21T20:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+$regionNames = @{ westeurope = 'West Europe'; swedencentral = 'Sweden Central' }
+
+function Reset-FakeClock {
+    $script:Now = $baseTime
+}
+
+function Get-OptionValue {
+    param([object[]] $Arguments, [string] $Name)
+    $index = [array]::IndexOf(@($Arguments), $Name)
+    if ($index -lt 0) { return $null }
+    return $Arguments[$index + 1]
+}
+
+function New-Answer {
+    param([string] $Json = '', [int] $ExitCode = 0, [string] $Error = '')
+    return [pscustomobject]@{
+        ExitCode = $ExitCode
+        StdOut = $(if ($Json) { @($Json) } else { @() })
+        StdErr = $(if ($Error) { @($Error) } else { @() })
+    }
+}
+
+function New-RunCommandAnswer {
+    param([string] $StdOut = '', [string] $StdErr = '')
+    $document = [ordered]@{
+        value = @(
+            [ordered]@{ code = 'ComponentStatus/StdOut/succeeded'; level = 'Info'; displayStatus = 'Provisioning succeeded'; message = $StdOut; time = $null },
+            [ordered]@{ code = 'ComponentStatus/StdErr/succeeded'; level = 'Info'; displayStatus = 'Provisioning succeeded'; message = $StdErr; time = $null })
+    }
+    return New-Answer -Json ($document | ConvertTo-Json -Depth 5 -Compress)
+}
+
+function New-ProbeText {
+    param([bool] $Ready, [string[]] $Reasons = @(), [AllowNull()] [string] $ImageVersion = '2026.12.2')
+    $document = [ordered]@{
+        schema = 1
+        ready = $Ready
+        imageVersion = $ImageVersion
+        windowsBuild = '26200.1234'
+        profile = 'posttest'
+        reasons = @($Reasons)
+        checks = [ordered]@{ firstBootCompleted = ($Reasons -notcontains 'first-boot-incomplete'); rebootDone = ($Reasons -notcontains 'reboot-pending') }
+        time = '2026-12-21T20:30:00Z'
+    }
+    return ($document | ConvertTo-Json -Depth 5 -Compress)
+}
+
+function New-AcceptanceText {
+    param([bool] $Pass = $true, [string[]] $Unexpected = @(), [string] $Setup = 'ok', [bool] $Cleanup = $true)
+    $results = [ordered]@{ 'ctl-run' = 'allowed'; 'ctl-write' = 'allowed'; cmd = 'blocked'; powershell = 'blocked'; 'exe-temp' = 'blocked'; 'net-internet' = 'blocked'; wsl = 'absent' }
+    foreach ($code in $Unexpected) { $results[$code] = 'allowed' }
+    $document = [ordered]@{ schema = 1; pass = $Pass; setup = $Setup; cleanup = $Cleanup; time = '2026-12-21T20:40:00Z'; results = $results; unexpected = @($Unexpected) }
+    return ($document | ConvertTo-Json -Depth 5 -Compress)
+}
+
+# Het bewijs zoals Export-CodeIntegrityEvents.ps1 het maakt: gzip, base64, een kopregel met lengte en controlesom.
+function New-EvidenceFixture {
+    param([Parameter(Mandatory)] [string] $Xml, [int] $Read = 3, [int] $Kept = 3, [bool] $Truncated = $false)
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Xml)
+    $stream = [IO.MemoryStream]::new()
+    $gzip = [IO.Compression.GZipStream]::new($stream, [IO.Compression.CompressionMode]::Compress)
+    $gzip.Write($bytes, 0, $bytes.Length)
+    $gzip.Dispose()
+    $encoded = [Convert]::ToBase64String($stream.ToArray())
+    $sha = Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($encoded))
+    $header = "RISE-EVIDENCE read=$Read groups=$Kept unique=$Kept kept=$Kept truncated=$([int] $Truncated) length=$($encoded.Length) sha256=$sha"
+    return [pscustomobject]@{ Xml = $Xml; Encoded = $encoded; Header = $header; Length = $encoded.Length }
+}
+
+function New-EventsXml {
+    param([int] $Count = 3)
+    $events = for ($i = 1; $i -le $Count; $i++) {
+        $id = if ($i % 2 -eq 1) { 3076 } else { 3089 }
+        $activity = '{00000000-0000-0000-0000-' + ('{0:D12}' -f [int] (200 + [math]::Ceiling($i / 2.0))) + '}'
+        # Een hash per gebeurtenis, zodat het bewijs niet te goed samendrukt en in meer dan een stuk past.
+        $hash = (Get-BytesSha256Hex -Bytes ([Text.Encoding]::UTF8.GetBytes("gebeurtenis-$i"))) + (Get-BytesSha256Hex -Bytes ([Text.Encoding]::UTF8.GetBytes("tweede-$i")))
+        $data = if ($id -eq 3076) {
+            "<Data Name=`"File Name`">\Device\HarddiskVolume3\WindowsAzure\GuestAgent_2.7.0_1\WaAppAgent$i.exe</Data><Data Name=`"SHA256 Hash`">$hash</Data><Data Name=`"PolicyName`">RISE-allow</Data>"
+        }
+        else {
+            "<Data Name=`"PublisherName`">Microsoft Corporation</Data><Data Name=`"IssuerName`">Microsoft Code Signing PCA</Data><Data Name=`"IssuerTBSHash`">$hash</Data><Data Name=`"TotalSignatureCount`">1</Data>"
+        }
+        "<Event xmlns=`"http://schemas.microsoft.com/win/2004/08/events/event`"><System><EventID>$id</EventID><EventRecordID>$i</EventRecordID><Correlation ActivityID=`"$activity`"/></System><EventData>$data</EventData></Event>"
+    }
+    return '<Events>' + ($events -join '') + '</Events>'
+}
+
+# Een stateful nep van Azure voor een test-VM. De opties staan in $script:VmFake.Options.
+function Set-FakeAz {
+    param([Parameter(Mandatory)] [hashtable] $Options)
+
+    $defaults = @{
+        Replication = @('Completed')
+        AgentReadyAfter = 1
+        AgentNeverReady = $false
+        Probes = @()
+        ProbesAfterRestart = @()
+        Acceptance = $null
+        FailRunCommands = 0
+        FailDeployment = ''
+        ValidateFails = ''
+        ValidateUnavailable = ''
+        Evidence = $null
+        ExportFails = $false
+        FlakyChunk = -1
+        RestartFails = $false
+        DeleteFails = $false
+        ProbeNotJson = $false
+        FirstBootText = ''
+    }
+    foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
+    Clear-AzDeploymentValidation
+    $script:Calls = [System.Collections.Generic.List[string]]::new()
+    $script:CallArgs = [System.Collections.Generic.List[object]]::new()
+    $script:VmFake = [pscustomobject]@{
+        Options = $defaults
+        ReplicationCalls = 0
+        AgentPolls = 0
+        ProbeIndex = 0
+        ProbeAfterIndex = 0
+        Restarts = 0
+        Restarted = $false
+        RunCommandCalls = 0
+        ChunkAttempts = @{}
+        Deployments = [System.Collections.Generic.List[object]]::new()
+        ScriptTexts = [System.Collections.Generic.List[string]]::new()
+        Passwords = [System.Collections.Generic.List[string]]::new()
+        VmExists = $false
+        Deleted = 0
+    }
+    Set-AzSafeRunner -Runner {
+        param($Arguments)
+        $words = @($Arguments | Where-Object { $_ -notlike '-*' } | Select-Object -First 3)
+        $command = if ($words.Count -ge 3 -and $words[0] -in 'deployment', 'image', 'sig') { $words -join ' ' } else { ($words | Select-Object -First 2) -join ' ' }
+        $script:Calls.Add($command)
+        $script:CallArgs.Add(@($Arguments))
+        $answer = Invoke-VmFakeCommand -Command $command -Arguments @($Arguments)
+        if ($null -eq $answer) { $answer = [pscustomobject]@{ ExitCode = 0; StdOut = @(); StdErr = @() } }
+        $answer
+    }
+}
+
+function Get-FakeSequenceItem {
+    param([object[]] $Sequence, [int] $Index)
+    if (@($Sequence).Count -eq 0) { return $null }
+    return @($Sequence)[[math]::Min($Index, @($Sequence).Count - 1)]
+}
+
+function Invoke-VmFakeCommand {
+    param([string] $Command, [object[]] $Arguments)
+
+    $fake = $script:VmFake
+    $options = $fake.Options
+    switch ($Command) {
+        'sig image-version show' {
+            $state = Get-FakeSequenceItem -Sequence $options.Replication -Index $fake.ReplicationCalls
+            $fake.ReplicationCalls++
+            if ($state -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (BadRequest) niet te lezen' }
+            if ($state -eq 'GEEN') { return New-Answer -Json 'null' }
+            $summary = foreach ($name in $regionNames.Values) { [ordered]@{ region = $name; state = $(if ($state -eq 'Completed') { 'Completed' } elseif ($state -eq 'Failed') { 'Failed' } else { 'Replicating' }); details = ''; progress = 50 } }
+            return New-Answer -Json ([ordered]@{ aggregatedState = $state; summary = @($summary) } | ConvertTo-Json -Depth 5 -Compress)
+        }
+        'deployment group validate' {
+            $file = ([string] (Get-OptionValue -Arguments $Arguments -Name '--parameters')).TrimStart('@')
+            $parameters = (Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).parameters
+            $entra = $parameters.joinEntra.value -eq $true
+            $phase = if ($entra) { 'Entra' } else { 'Vm' }
+            $vmSecret = if ($entra) { '' } else { [string] $parameters.adminPassword.value }
+            if (-not $entra -and -not $fake.Passwords.Contains($vmSecret)) { $fake.Passwords.Add($vmSecret) }
+            if ($options.ValidateFails -eq $phase) {
+                return New-Answer -ExitCode 1 -Error "ERROR: {""code"": ""InvalidTemplateDeployment"", ""message"": ""The template deployment is not valid according to the validation procedure. The tracking id is '$guidInError'."", ""details"": [{""code"": ""InvalidTemplate"", ""message"": ""Deployment template validation failed: 'Could not find member 'osDiskType' on object of type 'OSDisk'. Path 'properties.storageProfile.osDisk.osDiskType', line 1, position 87.'. adminPassword '$vmSecret'.""}]}"
+            }
+            if ($options.ValidateUnavailable -eq $phase) {
+                return New-Answer -ExitCode 1 -Error "ERROR: (AuthorizationFailed) The client does not have authorization to perform action 'Microsoft.Resources/deployments/validate/action' over scope '/subscriptions/$subscription/resourcegroups/$runGroup'."
+            }
+            return $null
+        }
+        'deployment group create' {
+            $file = ([string] (Get-OptionValue -Arguments $Arguments -Name '--parameters')).TrimStart('@')
+            $document = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+            $parameters = $document.parameters
+            $entra = $parameters.joinEntra.value -eq $true
+            $fake.Deployments.Add([pscustomobject]@{ Name = (Get-OptionValue -Arguments $Arguments -Name '--name'); Entra = $entra; Parameters = $parameters; Group = (Get-OptionValue -Arguments $Arguments -Name '--resource-group') })
+            if (-not $entra) {
+                if (-not $fake.Passwords.Contains([string] $parameters.adminPassword.value)) { $fake.Passwords.Add([string] $parameters.adminPassword.value) }
+                $fake.VmExists = $true
+            }
+            $phase = if ($entra) { 'Entra' } else { 'Vm' }
+            if ($options.FailDeployment -eq $phase) {
+                $vmSecret = [string] $fake.Passwords[$fake.Passwords.Count - 1]
+                return New-Answer -ExitCode 1 -Error "ERROR: (InvalidTemplateDeployment) De uitrol mislukte voor adminPassword '$vmSecret'. CorrelationId: $guidInError"
+            }
+            return $null
+        }
+        'vm get-instance-view' {
+            $fake.AgentPolls++
+            $ready = -not $options.AgentNeverReady -and $fake.AgentPolls -gt $options.AgentReadyAfter
+            return New-Answer -Json $(if ($ready) { 'Ready' } else { 'Not Ready' })
+        }
+        'vm restart' {
+            $fake.Restarts++
+            if ($options.RestartFails) { return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) herstart mislukt' }
+            $fake.Restarted = $true
+            $fake.AgentPolls = 0
+            return $null
+        }
+        'vm delete' {
+            if ($options.DeleteFails) { return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) de VM is bezig' }
+            $fake.VmExists = $false
+            $fake.Deleted++
+            return $null
+        }
+        'vm run-command' {
+            $fake.RunCommandCalls++
+            if ($fake.RunCommandCalls -le $options.FailRunCommands) {
+                return New-Answer -ExitCode 1 -Error "ERROR: (Conflict) Run command extension execution is in progress. Correlation $guidInError"
+            }
+            $scriptFile = ([string] (Get-OptionValue -Arguments $Arguments -Name '--scripts')).TrimStart('@')
+            $text = Get-Content -LiteralPath $scriptFile -Raw
+            $fake.ScriptTexts.Add($text)
+            $trimmed = $text.Trim()
+            if ($trimmed -eq 'C:\RISE\probe.ps1') {
+                $item = if ($fake.Restarted) { Get-FakeSequenceItem -Sequence $options.ProbesAfterRestart -Index $fake.ProbeAfterIndex } else { Get-FakeSequenceItem -Sequence $options.Probes -Index $fake.ProbeIndex }
+                if ($fake.Restarted) { $fake.ProbeAfterIndex++ } else { $fake.ProbeIndex++ }
+                if ($null -eq $item) { return New-RunCommandAnswer -StdOut (New-ProbeText -Ready $true) }
+                if ($item -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                if ($item -is [string]) { return New-RunCommandAnswer -StdOut $item }
+                return New-RunCommandAnswer -StdOut (New-ProbeText -Ready $item.Ready -Reasons @($item.Reasons) -ImageVersion $(if ($item.ContainsKey('ImageVersion')) { $item.ImageVersion } else { '2026.12.2' }))
+            }
+            if ($trimmed -eq 'C:\RISE\bin\acceptance.ps1') {
+                $acceptance = $options.Acceptance
+                if ($null -eq $acceptance) { return New-RunCommandAnswer -StdOut (New-AcceptanceText) }
+                if ($acceptance -is [string]) { return New-RunCommandAnswer -StdOut $acceptance }
+                return New-RunCommandAnswer -StdOut (New-AcceptanceText -Pass $acceptance.Pass -Unexpected @($acceptance.Unexpected))
+            }
+            if ($text -match 'RISE-EVIDENCE') {
+                if ($options.ExportFails) { return New-RunCommandAnswer -StdOut '' -StdErr 'Get-WinEvent : er is geen logboek met die naam' }
+                return New-RunCommandAnswer -StdOut $options.Evidence.Header
+            }
+            if ($text -match '\$RiseChunkIndex = (\d+)') {
+                $index = [int] $Matches[1]
+                $encoded = $options.Evidence.Encoded
+                $attempts = 1
+                if ($fake.ChunkAttempts.ContainsKey($index)) { $attempts = $fake.ChunkAttempts[$index] + 1 }
+                $fake.ChunkAttempts[$index] = $attempts
+                $length = [math]::Min(3000, $encoded.Length - ($index * 3000))
+                $chunk = $encoded.Substring($index * 3000, $length)
+                if ($index -eq $options.FlakyChunk -and $attempts -eq 1) { $chunk = $chunk.Substring(0, [math]::Min(100, $chunk.Length)) }
+                return New-RunCommandAnswer -StdOut $chunk
+            }
+            if ($text -match 'first-boot\.json') {
+                if ($options.FirstBootText) { return New-RunCommandAnswer -StdOut $options.FirstBootText }
+                return New-RunCommandAnswer -StdOut "result=running failure= attempts=2 pendingReboot=False`nstap entra-join=failed (entra-join-timeout) 2026-12-21T20:20:00Z"
+            }
+            return New-RunCommandAnswer -StdOut ''
+        }
+        default { return $null }
+    }
+}
+
+function Invoke-Capture {
+    param([scriptblock] $Action)
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $failure = ''
+    $value = $null
+    try {
+        $value = & $Action *>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.InformationRecord] -or $_ -is [string]) { $lines.Add($_.ToString()) } else { $_ }
+        }
+    }
+    catch {
+        $failure = $_.Exception.Message
+    }
+    return [pscustomobject]@{ Output = ($lines -join "`n"); Error = $failure; Value = $value }
+}
+
+function Get-VersionList {
+    return @(
+        [pscustomobject]@{ Gallery = 'rise_exam_primary'; ResourceGroup = 'rg-rise-gallery-primary'; Version = '2026.12.2'; State = 'Succeeded'; Ok = $true },
+        [pscustomobject]@{ Gallery = 'rise_exam_standby'; ResourceGroup = 'rg-rise-gallery-standby'; Version = '2026.12.2'; State = 'Succeeded'; Ok = $true })
+}
+
+function New-HookContext {
+    param([string] $Name, [hashtable] $PostBuild = @{}, [string] $AppControlMode = '', [string] $RepositoryRoot = (Get-RepositoryRoot), [switch] $NoAppControl)
+
+    $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+    $config.postBuild.enabled = $true
+    foreach ($key in $PostBuild.Keys) {
+        $config.postBuild | Add-Member -NotePropertyName $key -NotePropertyValue $PostBuild[$key] -Force
+    }
+    if ($NoAppControl) {
+        $config.PSObject.Properties.Remove('appControl')
+    }
+    if ($AppControlMode) {
+        $config | Add-Member -NotePropertyName appControl -NotePropertyValue ([pscustomobject]@{ mode = $AppControlMode }) -Force
+    }
+    $directory = Join-Path $work $Name
+    New-Item -ItemType Directory -Force -Path $directory | Out-Null
+    $template = Join-Path $directory 'test-vm.json'
+    [IO.File]::WriteAllText($template, '{}')
+    Reset-FakeClock
+    return [pscustomobject]@{
+        Config = $config
+        ImageVersion = '2026.12.2'
+        Versions = @(Get-VersionList)
+        WorkDirectory = $directory
+        RepositoryRoot = $RepositoryRoot
+        RunId = '1234567890'
+        RunResourceGroup = $runGroup
+        RunTags = [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-run' = '1234567890'; 'rise-created-utc' = '2026-12-21T20:00:00Z' }
+        TestVmTemplate = $template
+        TestVmSink = [System.Collections.Generic.List[object]]::new()
+        Sleep = { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) }
+        Clock = { $script:Now = $script:Now.AddSeconds(1); $script:Now }
+    }
+}
+
+function Get-CallIndex {
+    param([string] $Command, [int] $After = -1)
+    for ($index = $After + 1; $index -lt $script:Calls.Count; $index++) {
+        if ($script:Calls[$index] -eq $Command) { return $index }
+    }
+    return -1
+}
+
+function Assert-NoPasswordFile {
+    param([object] $Context)
+    foreach ($file in @(Get-ChildItem -LiteralPath $Context.WorkDirectory -Filter '*.parameters.json' -File)) {
+        $content = Get-Content -LiteralPath $file.FullName -Raw
+        Assert-True ($content -notmatch 'adminPassword') "het parameterbestand $($file.Name) bevat geen wachtwoord meer"
+        foreach ($vmSecret in $script:VmFake.Passwords) {
+            Assert-True (-not $content.Contains($vmSecret)) "het parameterbestand $($file.Name) bevat het wachtwoord niet"
+        }
+    }
+}
+
+function Assert-NoSecrets {
+    param([string] $Text, [string] $Where)
+    foreach ($vmSecret in $script:VmFake.Passwords) {
+        Assert-True (-not $Text.Contains($vmSecret)) "het wachtwoord van de VM staat niet in $Where"
+    }
+    Assert-True (-not (Test-TextContainsGuid -Text $Text)) "geen ID's in $Where"
+}
+
+$work = New-TestWorkspace
+$previousSubscription = $env:AZURE_SUBSCRIPTION_ID
+$env:AZURE_SUBSCRIPTION_ID = $subscription
+try {
+    # --- Eenheden ---
+
+    Invoke-ImageTest -Name 'Instellingen: postBuild heeft standaardwaarden en appControl valt terug op audit' -Action {
+        $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+        $settings = Get-PostBuildSettings -Config $config
+        Assert-True (-not $settings.Enabled) 'in rise-test.json staan de tests uit tot de koppeling is gemerged'
+        Assert-Equal 'rise_exam_primary' ($settings.Galleries -join ',') 'standaard alleen de eerste gallery'
+        Assert-Equal 'Standard_D4s_v5' $settings.VmSize 'standaard D4s_v5'
+        Assert-Equal 30 $settings.FirstBootTimeoutMinutes 'standaard 30 minuten'
+        Assert-True $settings.EntraJoin 'standaard met Entra-join'
+        $bare = [pscustomobject]@{ galleries = @([pscustomobject]@{ name = 'g1' }, [pscustomobject]@{ name = 'g2' }) }
+        $defaults = Get-PostBuildSettings -Config $bare
+        Assert-True (-not $defaults.Enabled) 'zonder sectie staan de tests uit'
+        Assert-Equal 'g1' ($defaults.Galleries -join ',') 'zonder sectie de eerste gallery'
+        Assert-Equal 30 $defaults.FirstBootTimeoutMinutes 'zonder sectie 30 minuten'
+        $mode = Get-AppControlMode -Config $config
+        Assert-Equal 'audit' $mode.Mode 'rise-test.json zet appControl op audit'
+        Assert-True $mode.FromConfig 'uit de configuratie'
+        $fallback = Get-AppControlMode -Config $bare
+        Assert-Equal 'audit' $fallback.Mode 'zonder sectie appControl geldt audit'
+        Assert-True (-not $fallback.FromConfig) 'en dat is de standaard, niet de configuratie'
+        $config | Add-Member -NotePropertyName appControl -NotePropertyValue ([pscustomobject]@{ mode = 'enforced' }) -Force
+        Assert-Equal 'enforced' (Get-AppControlMode -Config $config).Mode 'enforced uit de configuratie'
+        Assert-True (Get-AppControlMode -Config $config).FromConfig 'uit de configuratie'
+        $config.appControl.mode = 'Enforced'
+        Assert-Throws { Get-AppControlMode -Config $config } 'audit of enforced' 'een andere schrijfwijze is geen modus'
+    }
+
+    Invoke-ImageTest -Name 'Instellingen: de sectie postBuild volgt het schema en de gallery''s bestaan' -Action {
+        $path = Join-Path (Get-ImageRoot) 'config\rise-test.json'
+        $mutations = @(
+            @{ Pattern = 'schema'; Change = { param($c) $c.postBuild.firstBootTimeoutMinutes = 2 } },
+            @{ Pattern = 'schema'; Change = { param($c) $c.postBuild.vmSize = 'D4s v5' } },
+            @{ Pattern = 'schema'; Change = { param($c) $c.postBuild.galleries = @() } },
+            @{ Pattern = 'schema'; Change = { param($c) $c.postBuild | Add-Member -NotePropertyName onbekend -NotePropertyValue 1 } },
+            @{ Pattern = 'niet in galleries'; Change = { param($c) $c.postBuild.galleries = @('bestaat_niet') } },
+            @{ Pattern = 'edge\.allowedSites'; Change = { param($c) $c.postBuild | Add-Member -NotePropertyName startPage -NotePropertyValue 'https://andere.example.nl/start' } }
+        )
+        foreach ($mutation in $mutations) {
+            $copy = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+            & $mutation.Change $copy
+            Assert-Throws { Assert-ImageConfig -ConfigText ($copy | ConvertTo-Json -Depth 10) -CheckPacks } $mutation.Pattern "de configuratie weigert: $($mutation.Pattern)"
+        }
+        $good = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $good.postBuild | Add-Member -NotePropertyName startPage -NotePropertyValue 'https://exam.example.nl/start' -Force
+        Assert-ImageConfig -ConfigText ($good | ConvertTo-Json -Depth 10) -CheckPacks
+        Assert-True $true 'een startpagina op een toegestane site is geldig'
+    }
+
+    Invoke-ImageTest -Name 'Budget: een run maakt hoogstens 20 VM''s aan, de build-VM meegeteld' -Action {
+        Assert-Equal 2 (Assert-VmBudget -TestVmCount 1) 'een build-VM en een test-VM'
+        Assert-Equal 20 (Assert-VmBudget -TestVmCount 19) 'precies de grens'
+        Assert-Throws { Assert-VmBudget -TestVmCount 20 } '21 VM.*hoogstens 20' 'een VM te veel wordt geweigerd'
+        Assert-Throws { Assert-VmBudget -TestVmCount 4 -Limit 4 } 'hoogstens 4' 'de grens is instelbaar voor de test'
+    }
+
+    Invoke-ImageTest -Name 'Testprofiel: komt uit de configuratie, volgt profile.schema.json en is gelijk aan profile-test.json' -Action {
+        $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+        $generated = New-PostBuildProfile -Config $config
+        $committed = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'config\profile-test.json') -Raw
+        $check = Test-JsonAgainstSchema -Json $committed -SchemaFile (Join-Path (Get-ImageRoot) 'schemas\profile.schema.json')
+        Assert-True $check.Valid 'profile-test.json volgt profile.schema.json'
+        Assert-Equal ($committed | ConvertFrom-Json | ConvertTo-Json -Depth 5 -Compress) ($generated.Json | ConvertFrom-Json | ConvertTo-Json -Depth 5 -Compress) 'het bestand is gelijk aan wat de pipeline uit de configuratie maakt'
+        $profile = $generated.Json | ConvertFrom-Json
+        Assert-Equal 'rise-testapp' ($profile.packs -join ',') 'de pakketten uit de configuratie'
+        Assert-Equal 'rise-testapp' ($profile.apps -join ',') 'de id''s van de startbestanden uit pack.json'
+        Assert-Equal 'exam.example.nl' ($profile.sites -join ',') 'de sites uit edge.allowedSites'
+        Assert-True ($null -eq $profile.PSObject.Properties['startPage']) 'zonder startPage in de configuratie geen startPage'
+        $config.postBuild | Add-Member -NotePropertyName startPage -NotePropertyValue 'https://exam.example.nl/start' -Force
+        $withPage = (New-PostBuildProfile -Config $config).Json | ConvertFrom-Json
+        Assert-Equal 'https://exam.example.nl/start' $withPage.startPage 'de optionele startPage'
+        Assert-True (-not (Test-TextContainsGuid -Text $generated.Json)) 'geen ID''s in het profiel'
+        $config.packs = @('bestaat-niet')
+        Assert-Throws { New-PostBuildProfile -Config $config } 'geen pack\.json' 'een pakket zonder beschrijving geeft geen profiel'
+    }
+
+    Invoke-ImageTest -Name 'Wachtwoord: willekeurig, sterk genoeg en zonder tekens die een shell of JSON storen' -Action {
+        $seen = @{}
+        for ($i = 0; $i -lt 20; $i++) {
+            $vmSecret = New-TestVmPassword
+            Assert-Equal 32 $vmSecret.Length 'lengte 32'
+            Assert-True ($vmSecret -cmatch '[a-z]' -and $vmSecret -cmatch '[A-Z]' -and $vmSecret -match '[0-9]' -and $vmSecret -match '[-_.]') 'alle vier de soorten tekens'
+            Assert-True ($vmSecret -match '^[A-Za-z0-9._-]+$') 'alleen veilige tekens'
+            Assert-True (-not (Test-TextContainsGuid -Text $vmSecret)) 'geen ID-vorm'
+            $seen[$vmSecret] = $true
+        }
+        Assert-Equal 20 $seen.Count 'elk wachtwoord is anders'
+        Assert-Equal 64 (New-TestVmPassword -Length 64).Length 'een andere lengte'
+    }
+
+    Invoke-ImageTest -Name 'Parameters van de test-VM: per fase, zonder ID''s en alleen met een exacte versie' -Action {
+        $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+        $settings = Get-PostBuildSettings -Config $config
+        $settings.Galleries = @('rise_exam_primary', 'rise_exam_standby')
+        $plans = @(Get-TestVmPlan -Config $config -Settings $settings)
+        Assert-Equal 2 $plans.Count 'een plan per gallery'
+        Assert-Equal 'westeurope' $plans[0].Region 'de regio uit targetRegions van de gallery'
+        Assert-Equal 'swedencentral' $plans[1].Region 'de reservegallery heeft zijn eigen regio'
+        Assert-Equal 'vm-risetest-2' $plans[1].VmName 'eigen naam per VM'
+        Assert-Equal 'risetest2' $plans[1].ComputerName 'computernaam van hoogstens 15 tekens'
+        Assert-Equal 'rg-rise-gallery-standby' $plans[1].GalleryResourceGroup 'de resource group van de gallery'
+        $tags = [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-run' = '1234567890' }
+        $sampleSecret = 'Voorbeeld' + '-1.wachtwoord'
+        $arguments = @{ Plan = $plans[0]; Settings = $settings; ImageDefinitionName = 'rise-win11-exam'; ImageVersion = '2026.12.2'; Tags = $tags; ProfileJson = '{"schemaVersion":1}'; AdminPassword = $sampleSecret }
+        $vm = New-TestVmParameters @arguments -Phase Vm
+        Assert-True ($vm.deployVm -eq $true -and $vm.joinEntra -eq $false) 'fase Vm maakt het netwerk en de VM'
+        Assert-Equal $sampleSecret $vm.adminPassword 'het wachtwoord gaat in fase Vm mee'
+        Assert-Equal 'rise' $vm.tags['rise-owner'] 'de tags van de run'
+        Assert-Equal 'Standard_D4s_v5' $vm.vmSize 'de maat uit postBuild'
+        Assert-Equal 'westeurope' $vm.location 'in de regio van de gallery'
+        $entra = New-TestVmParameters @arguments -Phase Entra
+        Assert-True ($entra.deployVm -eq $false -and $entra.joinEntra -eq $true) 'fase Entra zet alleen de extensie'
+        Assert-True (-not $entra.Contains('adminPassword') -and -not $entra.Contains('profileJson')) 'het wachtwoord en het profiel gaan niet nogmaals mee'
+        $withoutPassword = [ordered]@{}
+        foreach ($key in $vm.Keys) { if ($key -ne 'adminPassword') { $withoutPassword[$key] = $vm[$key] } }
+        Assert-True (-not (Test-TextContainsGuid -Text (ConvertTo-DeploymentParameterFile -Parameters $withoutPassword))) 'geen ID''s in de parameters'
+        Assert-True (-not (ConvertTo-DeploymentParameterFile -Parameters $entra).Contains('subscriptions/')) 'geen resource-ID'
+        $arguments.ImageVersion = 'latest'
+        Assert-Throws { New-TestVmParameters @arguments -Phase Vm } 'exacte imageversie' 'latest wordt geweigerd'
+        $arguments.ImageVersion = '2026.12.2'
+        $arguments.AdminPassword = ''
+        Assert-Throws { New-TestVmParameters @arguments -Phase Vm } 'beheerderswachtwoord' 'zonder wachtwoord geen VM'
+        $settings.Galleries = @('bestaat-niet')
+        Assert-Throws { Get-TestVmPlan -Config $config -Settings $settings } 'niet in galleries' 'een onbekende gallery'
+    }
+
+    Invoke-ImageTest -Name 'Run Command: het antwoord wordt gelezen en de scripttekst gaat via een bestand' -Action {
+        $ok = ConvertFrom-RunCommandResult -Raw (@((New-RunCommandAnswer -StdOut "  uitvoer`r`n" -StdErr 'fout').StdOut) -join "`n")
+        Assert-True $ok.Parsed 'een antwoord met StdOut'
+        Assert-Equal 'uitvoer' $ok.StdOut 'de uitvoer, zonder lege regels aan de rand'
+        Assert-Equal 'fout' $ok.StdErr 'de foutuitvoer'
+        Assert-True (-not (ConvertFrom-RunCommandResult -Raw 'geen json').Parsed) 'geen JSON'
+        Assert-True (-not (ConvertFrom-RunCommandResult -Raw '{"value":[]}').Parsed) 'geen StdOut'
+        Assert-True (-not (ConvertFrom-RunCommandResult -Raw $null).Parsed) 'niets'
+
+        Set-FakeAz -Options @{}
+        $folder = Join-Path $work 'rc'
+        $run = Invoke-AzVmRunCommand -ResourceGroup $runGroup -VmName 'vm-risetest-1' -ScriptText 'C:\RISE\probe.ps1' -WorkDirectory $folder
+        Assert-True $run.Success 'het antwoord is gelezen'
+        $call = @($script:CallArgs[0])
+        Assert-Equal 'RunPowerShellScript' (Get-OptionValue -Arguments $call -Name '--command-id') 'het commando-ID van Run Command voor PowerShell'
+        Assert-True ((Get-OptionValue -Arguments $call -Name '--scripts').StartsWith('@')) 'de tekst gaat als @bestand mee, niet inline'
+        Assert-Equal 0 @($call | Where-Object { $_ -like '*probe.ps1*' }).Count 'de scripttekst staat niet in de argumenten'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath (Join-Path $folder 'runcommand') -File).Count 'het scriptbestand is na afloop weg'
+        Assert-Equal 'C:\RISE\probe.ps1' $script:VmFake.ScriptTexts[0].Trim() 'de tekst die de VM kreeg'
+    }
+
+    Invoke-ImageTest -Name 'Validatie: de aanroep, het oordeel per soort fout en het logboek voor de samenvatting' -Action {
+        $folder = Join-Path $work 'val'
+        New-Item -ItemType Directory -Force -Path $folder | Out-Null
+        $template = Join-Path $folder 'x.json'
+        [IO.File]::WriteAllText($template, '{}')
+        $secret = 'Geheim-Wachtwoord.12345'
+        Register-AzSafeSecret -Value $secret
+        $parameters = [ordered]@{ location = 'westeurope'; adminPassword = $secret }
+        $script:ValidateAnswer = New-Answer
+        $script:ValidateCalls = [System.Collections.Generic.List[object]]::new()
+        Set-AzSafeRunner -Runner { param($Arguments) $script:ValidateCalls.Add(@($Arguments)); $script:ValidateAnswer }
+        Clear-AzDeploymentValidation
+
+        $ok = Test-AzDeploymentTemplate -ResourceGroup $runGroup -Name 'rise-x-1' -TemplateFile $template -Parameters $parameters -WorkDirectory $folder -RemoveParameterFile
+        Assert-Equal 'geslaagd' $ok.State 'een geslaagde validatie'
+        $call = @($script:ValidateCalls[0])
+        Assert-Equal 'deployment group validate' (@($call | Select-Object -First 3) -join ' ') 'de opdracht is deployment group validate'
+        Assert-Equal 'rise-x-1' (Get-OptionValue -Arguments $call -Name '--name') 'de naam van de uitrol'
+        Assert-Equal $runGroup (Get-OptionValue -Arguments $call -Name '--resource-group') 'de resource group'
+        Assert-Equal $template (Get-OptionValue -Arguments $call -Name '--template-file') 'het gecompileerde sjabloon'
+        Assert-True ((Get-OptionValue -Arguments $call -Name '--parameters').StartsWith('@')) 'de parameters staan in een bestand'
+        Assert-Equal 'none' (Get-OptionValue -Arguments $call -Name '--output') 'de validatie schrijft niets uit'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $folder 'rise-x-1.parameters.json'))) 'het parameterbestand met het wachtwoord is na afloop weg'
+        [void] (Test-AzDeploymentTemplate -ResourceGroup $runGroup -Name 'rise-x-2' -TemplateFile $template -Parameters ([ordered]@{ location = 'westeurope' }) -WorkDirectory $folder)
+        Assert-True (Test-Path -LiteralPath (Join-Path $folder 'rise-x-2.parameters.json')) 'zonder de schakelaar blijft het bestand staan, voor de uitrol erna'
+
+        $templateErrors = @(
+            "ERROR: {""code"": ""InvalidTemplateDeployment"", ""message"": ""The template deployment 'x' is not valid according to the validation procedure. The tracking id is '$guidInError'. See inner errors for details."", ""details"": [{""code"": ""InvalidTemplate"", ""message"": ""Deployment template validation failed: The property 'osDiskSizeGb' is not valid.""}]}",
+            "ERROR: (InvalidTemplate) Deployment template validation failed: The property 'foo' is not supported on resource 'bar'.",
+            "ERROR: (InvalidRequestContent) The request content was invalid and could not be deserialized: Could not find member 'sizee' on object of type 'HardwareProfile'.",
+            "ERROR: (AuthorizationFailed) The client does not have authorization to perform action 'Microsoft.Network/virtualNetworks/subnets/join/action' over scope '/subscriptions/$subscription'.",
+            "ERROR: (ResourceNotFound) The Resource 'Microsoft.ManagedIdentity/userAssignedIdentities/id-rise-aib' under resource group 'rg-x' was not found.",
+            "ERROR: (InvalidParameter) De waarde van adminPassword $secret is niet toegestaan.",
+            'ERROR: iets wat nergens op lijkt')
+        foreach ($text in $templateErrors) {
+            $script:ValidateAnswer = New-Answer -ExitCode 1 -Error $text
+            Assert-Throws { Test-AzDeploymentTemplate -ResourceGroup $runGroup -Name 'rise-x-3' -TemplateFile $template -Parameters $parameters -WorkDirectory $folder -RemoveParameterFile } 'validatie van uitrol rise-x-3 is mislukt, voordat er iets is gemaakt' "een fout in het sjabloon of de parameters stopt de run: $($text.Substring(0, [math]::Min(40, $text.Length)))"
+        }
+        $script:ValidateAnswer = New-Answer -ExitCode 1 -Error $templateErrors[5]
+        $secretCheck = Invoke-Capture -Action { Test-AzDeploymentTemplate -ResourceGroup $runGroup -Name 'rise-x-3' -TemplateFile $template -Parameters $parameters -WorkDirectory $folder -RemoveParameterFile }
+        Assert-True (-not $secretCheck.Error.Contains($secret) -and -not $secretCheck.Output.Contains($secret)) 'het wachtwoord staat niet in de melding en niet in het log, ook al noemt Azure het'
+        Assert-True ($secretCheck.Error.Contains('InvalidParameter') -and -not $secretCheck.Error.Contains('adminPassword')) 'de melding noemt de foutcode en niet de tekst van Azure'
+
+        $unavailable = @(
+            "ERROR: (AuthorizationFailed) The client does not have authorization to perform action 'Microsoft.Resources/deployments/validate/action' over scope '/subscriptions/$subscription/resourcegroups/rg-x' or the scope is invalid.",
+            'ERROR: (ServiceUnavailable) The service is temporarily unavailable.',
+            'ERROR: (InternalServerError) Er ging iets mis bij de dienst.',
+            'ERROR: (GatewayTimeout) De dienst antwoordde niet op tijd.',
+            'ERROR: (TooManyRequests) Te veel aanvragen.',
+            'ERROR: (ValidationNotSupported) Validatie van dit type wordt niet ondersteund.',
+            "ERROR: HTTPSConnectionPool(host='management.azure.com', port=443): Max retries exceeded with url: /subscriptions",
+            'ERROR: The read operation timed out')
+        foreach ($text in $unavailable) {
+            $script:ValidateAnswer = New-Answer -ExitCode 1 -Error $text
+            $warned = Invoke-Capture -Action { Test-AzDeploymentTemplate -ResourceGroup $runGroup -Name 'rise-x-4' -TemplateFile $template -Parameters $parameters -WorkDirectory $folder -RemoveParameterFile }
+            Assert-Equal '' $warned.Error "geen fout als de dienst niet kan valideren: $($text.Substring(0, [math]::Min(40, $text.Length)))"
+            Assert-Equal 'niet uitgevoerd' $warned.Value.State 'wel gemeld als niet uitgevoerd'
+            Assert-True ($warned.Output -match 'Waarschuwing: de validatie van uitrol rise-x-4 kon niet draaien') 'met een waarschuwing in het log'
+            Assert-True (-not (Test-TextContainsGuid -Text $warned.Output)) 'zonder ID''s'
+        }
+
+        $log = @(Get-AzDeploymentValidation)
+        Assert-Equal (2 + $templateErrors.Count + 1 + $unavailable.Count) $log.Count 'elke validatie staat in het logboek, ook de herhaling met het wachtwoord'
+        Assert-Equal 'geslaagd' $log[0].State 'de eerste slaagde'
+        Assert-Equal 'mislukt' $log[2].State 'de volgende mislukte'
+        Assert-True (@($log | Where-Object { $_.State -eq 'niet uitgevoerd' }).Count -eq $unavailable.Count) 'en de waarschuwingen staan erbij'
+        $lines = @(Format-AzDeploymentValidationLine -Validation $log)
+        Assert-True (($lines -join "`n") -match '### Validatie van de uitrollen \(deployment group validate, vooraf\)') 'de kop'
+        Assert-True (($lines -join "`n") -match "- Geslaagd: 2 van $($log.Count)") 'het aantal dat slaagde'
+        Assert-True (($lines -join "`n") -match '- rise-x-1: geslaagd') 'de geslaagde validatie bij naam'
+        Assert-True (($lines -join "`n") -match '- rise-x-3: mislukt \(') 'de mislukte met de reden'
+        Assert-True (($lines -join "`n") -match 'is een waarschuwing en geen fout') 'de uitleg bij een waarschuwing'
+        Assert-True (-not (Test-TextContainsGuid -Text ($lines -join "`n"))) 'geen ID''s'
+        Assert-Equal 0 @(Format-AzDeploymentValidationLine -Validation @()).Count 'zonder validaties geen kop'
+        Clear-AzDeploymentValidation
+        Assert-Equal 0 @(Get-AzDeploymentValidation).Count 'het logboek is te wissen'
+        Reset-AzSafeState
+    }
+
+    Invoke-ImageTest -Name 'Validatie: een uitrol die wordt gevalideerd gaat door Invoke-ValidatedAzDeployment, eerst valideren en dan uitrollen' -Action {
+        $folder = Join-Path $work 'val2'
+        New-Item -ItemType Directory -Force -Path $folder | Out-Null
+        $template = Join-Path $folder 'x.json'
+        [IO.File]::WriteAllText($template, '{}')
+        Set-FakeAz -Options @{}
+        Invoke-ValidatedAzDeployment -ResourceGroup $runGroup -Name 'rise-y-1' -TemplateFile $template -Parameters ([ordered]@{ location = 'westeurope'; joinEntra = $false; adminPassword = ('Geheim' + '-Wachtwoord.67890') }) -WorkDirectory $folder
+        Assert-Equal 'deployment group validate,deployment group create' ($script:Calls -join ',') 'eerst validate, dan create'
+        Assert-Equal 'geslaagd' @(Get-AzDeploymentValidation)[0].State 'vastgelegd voor de samenvatting'
+    }
+
+    Invoke-ImageTest -Name 'Probe: een geldig resultaat, tekst eromheen en een afgekapt of ongeldig resultaat' -Action {
+        $ready = ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $true)
+        Assert-True ($ready.Valid -and $ready.Probe.ready -eq $true) 'een geldig resultaat'
+        $wrapped = ConvertFrom-ProbeOutput -Text ("ruis voor`n" + (New-ProbeText -Ready $false -Reasons @('first-boot-incomplete')) + "`nruis erna")
+        Assert-True $wrapped.Valid 'tekst om het JSON-document heen is geen probleem'
+        $text = New-ProbeText -Ready $true
+        $cut = ConvertFrom-ProbeOutput -Text $text.Substring(0, $text.Length - 20)
+        Assert-True (-not $cut.Valid) 'een afgekapt resultaat is niet geldig'
+        Assert-True ($cut.Problem -match 'JSON') 'en zegt waarom'
+        Assert-True (-not (ConvertFrom-ProbeOutput -Text '').Valid) 'leeg'
+        $wrong = ConvertFrom-ProbeOutput -Text '{"schema":1,"ready":"ja"}'
+        Assert-True (-not $wrong.Valid -and $wrong.Problem -match 'probe\.schema\.json') 'een resultaat dat het schema niet volgt'
+        $reasonCode = ConvertFrom-ProbeOutput -Text ((New-ProbeText -Ready $false -Reasons @('First Boot')) )
+        Assert-True (-not $reasonCode.Valid) 'een reden die niet de vorm van een code heeft'
+        Assert-Equal 'ready' (Get-ProbeKind -Probe $ready.Probe) 'ready'
+        Assert-Equal 'first-boot-incomplete' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('first-boot-incomplete', 'reboot-pending'))).Probe) 'de eerste start gaat voor een herstart'
+        Assert-Equal 'reboot-pending' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('reboot-pending', 'appcontrol-allow-not-enforced'))).Probe) 'reboot-pending'
+        Assert-Equal 'probe-error' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('probe-error'))).Probe) 'probe-error'
+        Assert-Equal 'not-ready' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('vbs-not-running'))).Probe) 'een eindtoestand die niet klopt'
+    }
+
+    Invoke-ImageTest -Name 'Aanvalstest: het resultaat wordt gecontroleerd op de velden en de uitkomsten' -Action {
+        $good = ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText)
+        Assert-True ($good.Valid -and $good.Result.pass -eq $true) 'een geldig resultaat'
+        Assert-True (-not (ConvertFrom-AcceptanceOutput -Text '').Valid) 'leeg'
+        $text = New-AcceptanceText
+        Assert-True (-not (ConvertFrom-AcceptanceOutput -Text $text.Substring(0, 60)).Valid) 'afgekapt'
+        Assert-True (-not (ConvertFrom-AcceptanceOutput -Text ($text -replace '"blocked"', '"geblokkeerd"')).Valid) 'een onbekende uitkomst'
+        Assert-True (-not (ConvertFrom-AcceptanceOutput -Text ($text -replace '"pass":true', '"pass":"ja"')).Valid) 'pass is geen boolean'
+        Assert-True (-not (ConvertFrom-AcceptanceOutput -Text ($text -replace ',"unexpected":\[\]', '')).Valid) 'een ontbrekend veld'
+        Assert-True (-not (ConvertFrom-AcceptanceOutput -Text ($text -replace '"schema":1', '"schema":2')).Valid) 'een andere schemaversie'
+    }
+
+    Invoke-ImageTest -Name 'Oordeel: enforced eist ready en een geslaagde aanvalstest, audit meldt alleen' -Action {
+        $ready = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $true)).Probe
+        $notReady = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-allow-not-enforced'))).Probe
+        $pass = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText)).Result
+        $fail = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Pass $false -Unexpected @('cmd', 'powershell'))).Result
+        $version = '2026.12.2'
+        Assert-True (Get-TestVmVerdict -Mode enforced -Probe $ready -Acceptance $pass -ImageVersion $version).Passed 'enforced: alles in orde'
+        $v = Get-TestVmVerdict -Mode enforced -Probe $notReady -Acceptance $pass -ImageVersion $version
+        Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'niet ready.*appcontrol-allow-not-enforced') 'enforced: niet ready is een fout met de redenen'
+        $v = Get-TestVmVerdict -Mode enforced -Probe $ready -Acceptance $fail -ImageVersion $version
+        Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'cmd, powershell') 'enforced: afwijkende aanvallen zijn een fout'
+        $v = Get-TestVmVerdict -Mode audit -Probe $notReady -Acceptance $fail -ImageVersion $version
+        Assert-True $v.Passed 'audit: niet ready en niet geblokkeerde aanvallen zijn geen fout'
+        $v = Get-TestVmVerdict -Mode audit -Probe $null -Acceptance $pass -ImageVersion $version
+        Assert-True (-not $v.Passed) 'audit: zonder geldige probe is er niets gemeld'
+        $v = Get-TestVmVerdict -Mode audit -Probe $notReady -Acceptance $null -ImageVersion $version
+        Assert-True (-not $v.Passed) 'audit: zonder geldige aanvalstest is er niets gemeld'
+        $incomplete = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('first-boot-incomplete'))).Probe
+        Assert-True (-not (Get-TestVmVerdict -Mode audit -Probe $incomplete -Acceptance $pass -ImageVersion $version).Passed) 'audit: een eerste start die niet klaar is, telt niet'
+        $setup = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Pass $false -Setup 'user-create-failed')).Result
+        $v = Get-TestVmVerdict -Mode audit -Probe $notReady -Acceptance $setup -ImageVersion $version
+        Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'user-create-failed') 'audit: een mislukte voorbereiding is geen rapportage'
+        $other = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $true -ImageVersion '2026.11.9')).Probe
+        $v = Get-TestVmVerdict -Mode enforced -Probe $other -Acceptance $pass -ImageVersion $version
+        Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match '2026\.11\.9') 'een andere imageversie dan gebouwd is een fout'
+        $empty = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $true -ImageVersion '')).Probe
+        $v = Get-TestVmVerdict -Mode enforced -Probe $empty -Acceptance $pass -ImageVersion $version
+        Assert-True ($v.Passed -and ($v.Warnings -join ' ') -match 'geen imageversie') 'een lege imageversie is een waarschuwing'
+        $dirty = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Pass $true -Cleanup $false)).Result
+        $v = Get-TestVmVerdict -Mode audit -Probe $notReady -Acceptance $dirty -ImageVersion $version
+        Assert-True ($v.Passed -and ($v.Warnings -join ' ') -match 'opruimen') 'opruimen op de VM dat niet lukte, is een waarschuwing'
+    }
+
+    Invoke-ImageTest -Name 'Bewijs: kopregel, lengte, controlesom en uitpakken zijn begrensd en gecontroleerd' -Action {
+        $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 3)
+        $header = ConvertFrom-EvidenceHeader -Text ("ruis`r`n" + $fixture.Header + "`r`n")
+        Assert-Equal $fixture.Length $header.Length 'de lengte uit de kopregel'
+        Assert-Equal 3 $header.Kept 'het aantal bewaarde gebeurtenissen'
+        Assert-True (-not $header.Truncated) 'niet ingekort'
+        Assert-True (ConvertFrom-EvidenceHeader -Text ($fixture.Header -replace 'truncated=0', 'truncated=1')).Truncated 'wel ingekort'
+        Assert-True ($null -eq (ConvertFrom-EvidenceHeader -Text 'RISE-EVIDENCE read=x')) 'een kopregel die niet klopt'
+        Assert-True ($null -eq (ConvertFrom-EvidenceHeader -Text ($fixture.Header -replace 'sha256=[0-9a-f]+', 'sha256=kort'))) 'een controlesom die geen sha-256 is'
+        Assert-True ($null -eq (ConvertFrom-EvidenceHeader -Text '')) 'niets'
+        $xml = ConvertFrom-EvidencePayload -Base64 $fixture.Encoded -ExpectedSha256 $header.Sha256 -ExpectedLength $header.Length
+        Assert-Equal $fixture.Xml $xml 'het bewijs komt ongewijzigd terug'
+        Assert-True (Test-XmlWellFormed -Xml $xml) 'het is geldige XML'
+        Assert-Throws { ConvertFrom-EvidencePayload -Base64 ($fixture.Encoded + 'AAAA') -ExpectedSha256 $header.Sha256 -ExpectedLength $header.Length } 'lengte' 'een andere lengte'
+        $flipped = $fixture.Encoded.Substring(0, 10) + $(if ($fixture.Encoded[10] -eq 'A') { 'B' } else { 'A' }) + $fixture.Encoded.Substring(11)
+        Assert-Throws { ConvertFrom-EvidencePayload -Base64 $flipped -ExpectedSha256 $header.Sha256 -ExpectedLength $header.Length } 'controlesom' 'een veranderd teken'
+        $notGzip = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('geen gzip, wel base64 van genoeg lengte'))
+        $notGzipSha = Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($notGzip))
+        Assert-Throws { ConvertFrom-EvidencePayload -Base64 $notGzip -ExpectedSha256 $notGzipSha -ExpectedLength $notGzip.Length } 'gzip' 'geen gzip'
+        Assert-True (-not (Test-XmlWellFormed -Xml '<Events><Event></Events>')) 'XML die niet klopt'
+        Assert-True (-not (Test-XmlWellFormed -Xml '<!DOCTYPE x [<!ENTITY y "z">]><x>&y;</x>')) 'een DTD wordt geweigerd'
+        $bomb = New-EvidenceFixture -Xml ('<Events>' + ('A' * 200000) + '</Events>')
+        $script:EvidenceMaxXmlChars = 1000
+        try {
+            Assert-Throws { ConvertFrom-EvidencePayload -Base64 $bomb.Encoded -ExpectedSha256 (ConvertFrom-EvidenceHeader -Text $bomb.Header).Sha256 -ExpectedLength $bomb.Length } 'groter dan de grens' 'het uitpakken is begrensd'
+        }
+        finally {
+            $script:EvidenceMaxXmlChars = 64000000
+        }
+    }
+
+    Invoke-ImageTest -Name 'Ondertekenaars: de uitvoer van de tool wordt een korte lijst zonder hashes en ID''s' -Action {
+        $json = @{
+            schemaVersion = 1
+            tool = 'Get-AppControlAuditSigners'
+            events = @{ read = 40; duplicates = 0; skipped = 0; audit3076 = 20; block3077 = 0; signature3089 = 20; unlinked3089 = 0 }
+            candidates = @(
+                @{ classification = 'platform'; component = 'azure-guest-agent'; coverage = 'none'; signer = @{ name = 'Microsoft Code Signing PCA'; publisher = 'Microsoft Corporation'; certRoot = @{ type = 'TBS'; value = ('AB' * 20) }; files = @(@{ fileName = 'WaAppAgent.exe'; minimumFileVersion = '2.7.0.0'; productName = 'Azure' }, @{ fileName = 'WindowsAzureGuestAgent.exe' }) } },
+                @{ classification = 'onbekend'; component = $null; coverage = 'partial'; signer = @{ publisher = 'Voorbeeld BV'; files = @(1..9 | ForEach-Object { @{ fileName = "tool$_.dll" } }) } })
+            unsigned = @(@{ fileName = 'testapp.exe'; path = 'C:\Program Files\RISE Testapp\testapp.exe'; sha256 = @('CD' * 32) })
+            notes = @('Een opmerking van de tool.')
+        } | ConvertTo-Json -Depth 8 -Compress
+        $lines = @(ConvertTo-SignerSummaryLine -Json $json)
+        $text = $lines -join "`n"
+        Assert-True ($text -match 'kandidaat-ondertekenaars: 2') 'het aantal kandidaten'
+        Assert-True ($text -match 'Microsoft Corporation \(platform, azure-guest-agent; dekking none\): WaAppAgent\.exe, WindowsAzureGuestAgent\.exe') 'uitgever, soort, component en bestandsnamen'
+        Assert-True ($text -match 'Voorbeeld BV.*tool1\.dll.*tool6\.dll en nog 3') 'bij veel bestanden een kort overzicht'
+        Assert-True ($text -match 'bestanden zonder handtekening: 1 \(testapp\.exe\)') 'bestanden zonder handtekening'
+        Assert-True ($text -match 'opmerking van de tool: Een opmerking') 'de opmerkingen van de tool'
+        Assert-True ($text -notmatch 'ABABAB|CDCDCD|Program Files') 'geen hashes en geen paden'
+        $hostile = @{
+            events = @{ read = 1 }
+            candidates = @(@{ classification = 'platform'; component = $mail; signer = @{ publisher = "CN=Contoso, mail $mail"; files = @(@{ fileName = 'D:\werk\jan\geheim.exe' }, @{ fileName = 'gewoon.dll' }) } })
+            notes = @('Zie https://example.com/geheim voor meer')
+        } | ConvertTo-Json -Depth 6 -Compress
+        $hostileText = (ConvertTo-SignerSummaryLine -Json $hostile) -join "`n"
+        Assert-True ($hostileText -notmatch 'jan@|contoso|D:\\werk|geheim\.exe|https://') 'tekst met een e-mailadres, een pad of een adres wordt niet getoond'
+        Assert-True ($hostileText.Contains('(niet getoond)') -and $hostileText.Contains('gewoon.dll')) 'een gewone bestandsnaam wel'
+        $many = @{ candidates = @(1..30 | ForEach-Object { @{ signer = @{ publisher = "Uitgever $_" } } }); events = @{} } | ConvertTo-Json -Depth 6 -Compress
+        $manyText = (ConvertTo-SignerSummaryLine -Json $many) -join "`n"
+        Assert-True ($manyText -match 'en nog 18 andere kandidaten') 'de lijst is begrensd'
+        Assert-True ((ConvertTo-SignerSummaryLine -Json 'geen json') -join ' ' -match 'geen lijst met kandidaten') 'tekst die geen JSON is'
+    }
+
+    Invoke-ImageTest -Name 'Ondertekenaars: een ontbrekende, onbekende of falende tool is een melding en geen fout' -Action {
+        $repo = Join-Path $work 'tool-repo'
+        New-Item -ItemType Directory -Force -Path (Join-Path $repo 'image\tools') | Out-Null
+        $events = Join-Path $work 'events.xml'
+        [IO.File]::WriteAllText($events, '<Events/>')
+        $missing = Invoke-SignerTool -RepositoryRoot $repo -EventsFile $events
+        Assert-Equal 'missing' $missing.Status 'zonder tool'
+        Assert-True (($missing.Lines -join ' ') -match 'bestaat niet in deze versie') 'de melding zegt waarom er geen lijst is'
+        $toolPath = Join-Path $repo 'image\tools\Get-AppControlAuditSigners.ps1'
+        [IO.File]::WriteAllText($toolPath, "param([Parameter(Mandatory)] [string] `$Path, [switch] `$Compress)`r`n`$received = Get-Content -LiteralPath `$Path -Raw`r`n@{ candidates = @(@{ signer = @{ publisher = 'Nep BV'; files = @(@{ fileName = 'nep.exe' }) } }); events = @{ read = 1 }; compress = [bool] `$Compress; path = (Split-Path -Leaf `$Path) } | ConvertTo-Json -Depth 6 -Compress`r`n")
+        $ok = Invoke-SignerTool -RepositoryRoot $repo -EventsFile $events
+        Assert-Equal 'ok' $ok.Status 'met een tool'
+        Assert-True (($ok.Lines -join ' ') -match 'Nep BV.*nep\.exe') 'de lijst komt uit de tool'
+        [IO.File]::WriteAllText($toolPath, "param([string] `$Naam)`r`n'x'`r`n")
+        Assert-Equal 'unsupported' (Invoke-SignerTool -RepositoryRoot $repo -EventsFile $events).Status 'een tool zonder bekende invoerparameter'
+        [IO.File]::WriteAllText($toolPath, "param([string] `$Path)`r`nthrow 'de tool is stuk'`r`n")
+        $failed = Invoke-SignerTool -RepositoryRoot $repo -EventsFile $events
+        Assert-Equal 'failed' $failed.Status 'een falende tool'
+        Assert-True (($failed.Lines -join ' ') -match 'is mislukt \(RuntimeException\)') 'de melding noemt het soort fout'
+        Assert-True (($failed.Lines -join ' ') -notmatch 'de tool is stuk') 'maar niet de tekst van de fout: de tool leest de gebeurtenissen van de test-VM'
+    }
+
+    # --- Het hele pad met een nep-az ---
+
+    Invoke-ImageTest -Name 'Enforced: herstart, daarna ready en een geslaagde aanvalstest; alleen scripts uit het image; alles wordt opgeruimd' -Action {
+        Set-FakeAz -Options @{
+            AgentReadyAfter = 2
+            Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $false; Reasons = @('reboot-pending') })
+            ProbesAfterRestart = @(@{ Ready = $true; Reasons = @() })
+        }
+        $context = New-HookContext -Name 's1' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-Equal '' $captured.Error 'geen onverwachte fout'
+        Assert-True $result.Passed ('de tests slagen: ' + ($result.Lines -join ' | '))
+        Assert-Equal 1 @($result.TestVms).Count 'een test-VM (alleen de eerste gallery)'
+        Assert-Equal 'Standard_D4s_v5' $result.TestVms[0].Size 'de maat telt mee voor de kosten'
+        Assert-True ($result.TestVms[0].Minutes -gt 0) 'de minuten tellen mee'
+        Assert-Equal 1 @($context.TestVmSink).Count 'dezelfde lijst voor de orchestrator'
+
+        $replication = Get-CallIndex 'sig image-version show'
+        $vmDeploy = Get-CallIndex 'deployment group create'
+        $agent = Get-CallIndex 'vm get-instance-view'
+        $entraDeploy = Get-CallIndex 'deployment group create' $vmDeploy
+        $firstProbe = Get-CallIndex 'vm run-command'
+        $restart = Get-CallIndex 'vm restart'
+        $acceptance = $script:Calls.Count - 1
+        $delete = Get-CallIndex 'vm delete'
+        $order = @($replication, $vmDeploy, $agent, $entraDeploy, $firstProbe, $restart, $delete)
+        Assert-True (@($order | Where-Object { $_ -lt 0 }).Count -eq 0) 'elke stap komt voor'
+        for ($i = 1; $i -lt $order.Count; $i++) { Assert-True ($order[$i] -gt $order[$i - 1]) "stap $i komt na stap $($i - 1)" }
+        Assert-Equal 1 $script:VmFake.Restarts 'precies een herstart'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
+        Assert-True (-not $script:VmFake.VmExists) 'en bestaat niet meer'
+        Assert-Equal 'C:\RISE\bin\acceptance.ps1' $script:VmFake.ScriptTexts[$script:VmFake.ScriptTexts.Count - 1].Trim() 'de aanvalstest is de laatste Run Command-aanroep'
+
+        $texts = @($script:VmFake.ScriptTexts | ForEach-Object { $_.Trim() })
+        Assert-Equal 0 @($texts | Where-Object { $_ -notin 'C:\RISE\probe.ps1', 'C:\RISE\bin\acceptance.ps1' }).Count 'in de gehandhaafde ronde draait alleen wat in het image staat'
+        Assert-Equal 4 @($texts | Where-Object { $_ -eq 'C:\RISE\probe.ps1' }).Count 'vier probes: drie voor de herstart, een erna'
+
+        $parameters = @($script:VmFake.Deployments)
+        Assert-Equal 2 $parameters.Count 'twee uitrollen: de VM en de Entra-extensie'
+        Assert-True (-not $parameters[0].Entra -and $parameters[1].Entra) 'eerst de VM, dan de extensie'
+        Assert-Equal $runGroup $parameters[0].Group 'in de resource group van de run'
+        Assert-Equal 'westeurope' $parameters[0].Parameters.location.value 'in de regio van de gallery'
+        Assert-Equal 'vm-risetest-1' $parameters[0].Parameters.vmName.value 'de naam van de VM'
+        Assert-Equal 'rise' $parameters[0].Parameters.tags.value.'rise-owner' 'de tags van de run'
+        Assert-True ($parameters[0].Parameters.profileJson.value -match '"profileId":"posttest"') 'het testprofiel gaat mee'
+        Assert-True ($parameters[0].Parameters.adminPassword.value.Length -ge 24) 'een lang wachtwoord'
+        Assert-True (-not $parameters[1].Parameters.PSObject.Properties['adminPassword']) 'het wachtwoord gaat niet nogmaals mee'
+        Assert-NoPasswordFile -Context $context
+
+        $text = ($result.Lines -join "`n")
+        Assert-True ($text -match 'Modus van de applicatiecontrole: enforced') 'de modus'
+        Assert-True ($text -match 'Test-VM 1 \(gallery rise_exam_primary, regio westeurope\): GESLAAGD') 'de uitkomst per VM'
+        Assert-True ($text -match 'Meetpunt Entra-join') 'het meetpunt voor de Entra-join'
+        Assert-True ($text -match 'Meetpunt tijd tot ready.*met een herstart') 'het meetpunt voor de tijd tot ready'
+        Assert-True ($text -match 'Duur per stap: replicatie .* vm-maken .* vm-agent .* entra-join .* eerste-start .* herstart .* na-herstart .* aanvalstest .* verwijderen') 'de duur van elke stap'
+        Assert-True ($text -match 'Probe: ready=true') 'de probe'
+        Assert-True ($text -match 'Aanvalstest: pass=true') 'de aanvalstest'
+        Assert-True ($text -match 'Test-VM verwijderd: ja') 'verwijderd'
+        Assert-True ($text -notmatch 'Bewijs voor de ondertekenaars') 'in de gehandhaafde ronde wordt geen bewijs verzameld'
+        $validations = @(Get-AzDeploymentValidation)
+        Assert-Equal 'rise-testvm-1-1234567890,rise-testvm-1-entra-1234567890' (@($validations | ForEach-Object { $_.Name }) -join ',') 'de VM en de Entra-extensie zijn gevalideerd'
+        Assert-Equal 0 @($validations | Where-Object { $_.State -ne 'geslaagd' }).Count 'beide validaties slaagden'
+        $validateVm = Get-CallIndex 'deployment group validate'
+        $validateEntra = Get-CallIndex 'deployment group validate' $validateVm
+        Assert-True ($replication -lt $validateVm -and $validateVm -lt $vmDeploy) 'de VM wordt gevalideerd nadat de replicatie klaar is en voordat hij wordt uitgerold'
+        Assert-True ($vmDeploy -lt $validateEntra -and $validateEntra -lt $entraDeploy) 'de Entra-extensie wordt gevalideerd voordat hij wordt uitgerold'
+        Assert-NoPasswordFile -Context $context
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'
+    }
+
+    Invoke-ImageTest -Name 'Validatie van de test-VM: een sjabloonfout stopt de test voordat er een VM is, en telt geen VM mee' -Action {
+        Set-FakeAz -Options @{ ValidateFails = 'Vm'; Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's1b' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-True (-not $result.Passed) 'de tests slagen niet'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match 'Fout in stap vm-maken: De validatie van uitrol rise-testvm-1-1234567890 is mislukt, voordat er iets is gemaakt') 'de melding noemt de stap en de uitrol'
+        Assert-True ($text -match "onbekende eigenschap 'osDiskType' op type 'OSDisk'") 'en de verkeerde eigenschapsnaam uit Azure, in een vaste vorm'
+        Assert-True ($text -notmatch 'tracking id|validation procedure|adminPassword') 'maar niet de tekst van Azure'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'er is niets uitgerold'
+        Assert-Equal 0 @($context.TestVmSink).Count 'er is geen VM gemaakt, dus er telt er geen mee voor het budget'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'vm delete' }).Count 'er valt niets te verwijderen'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts).Count 'en er draait niets op een VM'
+        $validations = @(Get-AzDeploymentValidation)
+        Assert-Equal 1 $validations.Count 'een validatie'
+        Assert-Equal 'mislukt' $validations[0].State 'de mislukte validatie staat voor de samenvatting in het logboek'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting, ook al noemde Azure het wachtwoord en een ID'
+        Assert-NoPasswordFile -Context $context
+    }
+
+    Invoke-ImageTest -Name 'Validatie van de test-VM: kan de dienst niet valideren, dan is het een waarschuwing en gaat de test door' -Action {
+        Set-FakeAz -Options @{ ValidateUnavailable = 'Vm'; Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's1c' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        Assert-True $captured.Value.Passed 'de test slaagt'
+        Assert-True ($captured.Output -match 'Waarschuwing: de validatie van uitrol rise-testvm-1-1234567890 kon niet draaien') 'het log noemt de waarschuwing'
+        Assert-Equal 2 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'de VM en de extensie zijn toch uitgerold'
+        Assert-Equal 'niet uitgevoerd,geslaagd' (@(Get-AzDeploymentValidation | ForEach-Object { $_.State }) -join ',') 'de VM-validatie kon niet draaien, de Entra-validatie slaagde'
+    }
+
+    Invoke-ImageTest -Name 'Validatie van de test-VM: een fout in de Entra-extensie valt op voordat de extensie wordt uitgerold, en de VM wordt opgeruimd' -Action {
+        Set-FakeAz -Options @{ ValidateFails = 'Entra'; Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's1d' -AppControlMode 'enforced'
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $result.Passed) 'niet geslaagd'
+        Assert-True (($result.Lines -join "`n") -match 'Fout in stap entra-join: De validatie van uitrol rise-testvm-1-entra-1234567890 is mislukt') 'de melding noemt de Entra-uitrol'
+        Assert-Equal 1 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'alleen de VM is uitgerold'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM die er al was, is verwijderd'
+        Assert-Equal 1 @($context.TestVmSink).Count 'en telt mee'
+    }
+
+    Invoke-ImageTest -Name 'Enforced: een eerste start die niet klaar komt, laat de run mislukken na de limiet en ruimt toch op' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }) }
+        $context = New-HookContext -Name 's2' -AppControlMode 'enforced' -PostBuild @{ firstBootTimeoutMinutes = 10 }
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-True (-not $result.Passed) 'de tests slagen niet'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match 'Fout in stap eerste-start: De eerste start was na 10 minuten niet klaar') 'de melding noemt de stap en de limiet'
+        Assert-True ($text -match 'first-boot-incomplete') 'en de laatste staat van de probe'
+        $probes = @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -eq 'C:\RISE\probe.ps1' }).Count
+        Assert-True ($probes -ge 8 -and $probes -le 25) "de lus is begrensd door de limiet ($probes metingen)"
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'acceptance' }).Count 'de aanvalstest draait niet zonder eerste start'
+        Assert-Equal 0 $script:VmFake.Restarts 'geen herstart'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
+        Assert-Equal 1 @($context.TestVmSink).Count 'de VM telt mee'
+        Assert-True ($text -match 'Staat van de eerste start op de VM:') 'de staat van de eerste start is erbij gezocht'
+        Assert-True ($text -match 'entra-join-timeout') 'en toont waarom de eerste start niet klaar kwam'
+        $diagnosis = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'first-boot\.json' })
+        Assert-Equal 1 $diagnosis.Count 'een keer gelezen'
+        Assert-True ($diagnosis[0] -notmatch 'New-Object|::|\[System|Add-Type') 'het hulpscript gebruikt alleen cmdlets, zodat het ook in Constrained Language Mode werkt'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'
+    }
+
+    Invoke-ImageTest -Name 'Enforced: een probe die niet klopt blijft staan; na een paar metingen is dat het eindoordeel, en de aanvalstest draait toch' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-deny-not-enforced', 'vbs-not-running') }) }
+        $context = New-HookContext -Name 's3' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-True (-not $result.Passed) 'niet geslaagd'
+        $probes = @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -eq 'C:\RISE\probe.ps1' }).Count
+        Assert-Equal 3 $probes 'drie metingen achter elkaar met dezelfde toestand'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match 'De probe zegt niet ready\. Redenen: appcontrol-deny-not-enforced, vbs-not-running') 'de redenen staan in de uitkomst'
+        Assert-True ($text -match 'Aanvalstest: pass=true') 'de aanvalstest is toch gedraaid voor het volledige beeld'
+        Assert-Equal 0 $script:VmFake.Restarts 'er was geen herstart gevraagd'
+        Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
+    }
+
+    Invoke-ImageTest -Name 'Enforced: een aanvalstest die faalt, of geen geldig resultaat geeft, laat de run mislukken' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Acceptance = @{ Pass = $false; Unexpected = @('cmd', 'wscript') } }
+        $context = New-HookContext -Name 's4' -AppControlMode 'enforced'
+        $failed = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $failed.Passed) 'afwijkende aanvallen laten de run mislukken'
+        $text = $failed.Lines -join "`n"
+        Assert-True ($text -match 'De aanvalstest slaagde niet\. Afwijkende pogingen: cmd, wscript') 'de afwijkende pogingen staan erin'
+        Assert-True ($text -match 'afwijkend \(niet zoals verwacht\): cmd, wscript') 'ook in de regel van de aanvalstest'
+        Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
+
+        $truncated = (New-AcceptanceText).Substring(0, 70)
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Acceptance = $truncated }
+        $context = New-HookContext -Name 's5' -AppControlMode 'enforced'
+        $invalid = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $invalid.Passed) 'een afgekapt resultaat telt als mislukt'
+        Assert-True (($invalid.Lines -join "`n") -match 'Er is geen geldig resultaat van de aanvalstest') 'de reden'
+        Assert-True (($invalid.Lines -join "`n") -match 'Detail van de aanvalstest: de uitvoer van de aanvalstest') 'met het detail'
+        Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
+    }
+
+    Invoke-ImageTest -Name 'Herstart: hoogstens een, en een tweede vraag erom is een fout' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('reboot-pending') }); ProbesAfterRestart = @(@{ Ready = $false; Reasons = @('reboot-pending') }) }
+        $context = New-HookContext -Name 's6' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        Assert-True (-not $captured.Value.Passed) 'niet geslaagd'
+        Assert-Equal 1 $script:VmFake.Restarts 'er is maar een keer herstart'
+        Assert-True (($captured.Value.Lines -join "`n") -match 'Fout in stap na-herstart: .*restart-limiet') 'de melding noemt de limiet'
+        Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('reboot-pending') }); RestartFails = $true }
+        $context = New-HookContext -Name 's6b' -AppControlMode 'enforced'
+        $failed = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $failed.Passed) 'een herstart die mislukt laat de run mislukken'
+        Assert-True (($failed.Lines -join "`n") -match 'Fout in stap herstart: De herstart van de test-VM is mislukt') 'met een duidelijke melding'
+        Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
+    }
+
+    Invoke-ImageTest -Name 'Audit: er blokkeert niets; de redenen en de niet geblokkeerde aanvallen worden gemeld en het bewijs wordt verzameld vóór de aanvalstest' -Action {
+        $xml = New-EventsXml -Count 120
+        $fixture = New-EvidenceFixture -Xml $xml -Read 120 -Kept 120
+        Assert-True ($fixture.Length -gt 3000) 'het bewijs is groter dan een stuk'
+        Set-FakeAz -Options @{
+            Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $false; Reasons = @('reboot-pending') })
+            ProbesAfterRestart = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') })
+            Acceptance = @{ Pass = $false; Unexpected = @('cmd', 'powershell', 'exe-temp') }
+            Evidence = $fixture
+        }
+        $context = New-HookContext -Name 's7' -NoAppControl
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-True $result.Passed 'in de auditronde slaagt de run als alles draaide en gerapporteerd is'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match 'Modus van de applicatiecontrole: audit \(appControl\.mode staat niet in de configuratie') 'zonder appControl geldt audit en dat staat erbij'
+        Assert-True ($text -match 'Probe: ready=false;.*redenen: appcontrol-allow-not-enforced, appcontrol-deny-not-enforced') 'de redenen van de probe'
+        Assert-True ($text -match 'afwijkend \(niet zoals verwacht\): cmd, powershell, exe-temp') 'de aanvallen die niet geblokkeerd werden'
+        Assert-True ($text -match 'blokkeert niets: de afwijkende pogingen zijn hier het verwachte resultaat') 'de uitleg dat dat in audit hoort'
+        Assert-True ($text -match 'Bewijs voor de ondertekenaars: 120 gebeurtenissen gelezen, 120 bewaard in \d+ stukken van hoogstens 3000 tekens; alleen in de werkmap van de run, nooit als artifact') 'het bewijs'
+        Assert-True ($text -match 'tool image/tools/Get-AppControlAuditSigners\.ps1 bestaat niet in deze versie|kandidaat-ondertekenaars') 'de lijst met kandidaten, of de melding dat de tool er niet is'
+
+        $chunkCalls = @($script:VmFake.ScriptTexts | Where-Object { $_ -match '\$RiseChunkIndex' })
+        $expectedChunks = [int] [math]::Ceiling($fixture.Length / 3000.0)
+        Assert-Equal $expectedChunks $chunkCalls.Count 'een Run Command-aanroep per stuk van hoogstens 3000 tekens'
+        foreach ($index in 0..($expectedChunks - 1)) { Assert-True ($script:VmFake.ChunkAttempts.ContainsKey($index)) "stuk $index is opgehaald" }
+        $export = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'RISE-EVIDENCE' })
+        Assert-Equal 1 $export.Count 'een export'
+        $acceptanceIndex = -1; $exportIndex = -1
+        for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
+            if ($script:VmFake.ScriptTexts[$i] -match 'RISE-EVIDENCE') { $exportIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i].Trim() -eq 'C:\RISE\bin\acceptance.ps1') { $acceptanceIndex = $i }
+        }
+        Assert-True ($exportIndex -gt 0 -and $acceptanceIndex -gt $exportIndex) 'het bewijs is verzameld voor de aanvalstest, zodat de aanvallen het niet vervuilen'
+        $file = Join-Path $context.WorkDirectory 'evidence\vm-risetest-1\codeintegrity-events.xml'
+        Assert-True (Test-Path -LiteralPath $file) 'het samengevoegde bewijs staat in de werkmap'
+        Assert-Equal $xml ([IO.File]::ReadAllText($file)) 'en is gelijk aan wat de VM exporteerde'
+        Assert-Equal 1 $script:VmFake.Restarts 'de herstart gebeurde ook in de auditronde, voor het bewijs'
+        Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'
+        $artifacts = @(Get-ChildItem -LiteralPath $context.WorkDirectory -Recurse -File | Where-Object { $_.FullName -match 'evidence' })
+        Assert-Equal 1 $artifacts.Count 'een bewijsbestand, in de werkmap (de workflow uploadt niets)'
+    }
+
+    Invoke-ImageTest -Name 'Audit: met de tool voor de ondertekenaars komt er een korte lijst in de samenvatting' -Action {
+        $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced') }); Evidence = $fixture; Acceptance = @{ Pass = $false; Unexpected = @('cmd') } }
+        $repo = Join-Path $work 'signer-repo'
+        New-Item -ItemType Directory -Force -Path (Join-Path $repo 'image\tools'), (Join-Path $repo 'image\packs') | Out-Null
+        Copy-Item -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\packs\rise-testapp') -Destination (Join-Path $repo 'image\packs') -Recurse
+        [IO.File]::WriteAllText((Join-Path $repo 'image\tools\Get-AppControlAuditSigners.ps1'), "param([Parameter(Mandatory)] [string] `$Path, [switch] `$Compress)`r`n`$xml = Get-Content -LiteralPath `$Path -Raw`r`n`$n = ([regex]::Matches(`$xml, '<Event ')).Count`r`n@{ events = @{ read = `$n; audit3076 = 2; block3077 = 0; signature3089 = 2 }; candidates = @(@{ classification = 'platform'; component = 'azure-guest-agent'; coverage = 'none'; signer = @{ publisher = 'Microsoft Corporation'; files = @(@{ fileName = 'WaAppAgent.exe' }) } }) } | ConvertTo-Json -Depth 8 -Compress`r`n")
+        $context = New-HookContext -Name 's7b' -AppControlMode 'audit' -RepositoryRoot $repo
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $result.Passed 'geslaagd'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match 'Modus van de applicatiecontrole: audit\s*$|Modus van de applicatiecontrole: audit\n') 'audit uit de configuratie zonder de opmerking over de standaard'
+        Assert-True ($text -match 'gebeurtenissen gelezen door de tool: 4 \(3076: 2, 3077: 0, 3089: 2\)') 'de tool las het samengevoegde bestand'
+        Assert-True ($text -match 'Microsoft Corporation \(platform, azure-guest-agent; dekking none\): WaAppAgent\.exe') 'de kandidaat-ondertekenaar met bestandsnaam'
+    }
+
+    Invoke-ImageTest -Name 'Audit: een export die mislukt of een stuk dat onderweg stukgaat' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced') }); ExportFails = $true; Evidence = (New-EvidenceFixture -Xml (New-EventsXml -Count 2)) }
+        $context = New-HookContext -Name 's8'
+        $failed = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $failed.Passed) 'zonder bewijs is de auditronde niet geslaagd'
+        $text = $failed.Lines -join "`n"
+        Assert-True ($text -match 'Het bewijs voor de ondertekenaars is niet verzameld: De VM gaf geen kopregel') 'de melding'
+        Assert-True ($text -match 'Aanvalstest: pass=true') 'de aanvalstest draait toch'
+        Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
+
+        $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 120) -Read 120 -Kept 120
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced') }); Evidence = $fixture; FlakyChunk = 1 }
+        $context = New-HookContext -Name 's8b'
+        $retried = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $retried.Passed 'een stuk dat de eerste keer te kort was, wordt opnieuw opgehaald'
+        Assert-Equal 2 $script:VmFake.ChunkAttempts[1] 'twee pogingen voor stuk 1'
+        Assert-Equal 1 $script:VmFake.ChunkAttempts[0] 'een poging voor stuk 0'
+    }
+
+    Invoke-ImageTest -Name 'Fouten voor de probe: VM-agent die niet Ready wordt, een uitrol die mislukt en een replicatie die faalt' -Action {
+        Set-FakeAz -Options @{ AgentNeverReady = $true }
+        $context = New-HookContext -Name 's9'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        Assert-True (-not $captured.Value.Passed) 'niet geslaagd'
+        Assert-True (($captured.Value.Lines -join "`n") -match 'Fout in stap vm-agent: De VM-agent van de test-VM was na 20 minuten niet Ready') 'de melding'
+        Assert-True ($script:VmFake.Passwords.Count -eq 1 -and $script:Calls.Count -lt 120) 'de lus is begrensd'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts).Count 'er draait geen script op een VM zonder agent'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
+        Assert-Equal 1 @($context.TestVmSink).Count 'de VM telt mee'
+
+        Set-FakeAz -Options @{ FailDeployment = 'Vm' }
+        $context = New-HookContext -Name 's9b'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        Assert-True (-not $captured.Value.Passed) 'een mislukte uitrol laat de run mislukken'
+        Assert-True (($captured.Value.Lines -join "`n") -match 'Fout in stap vm-maken: De az-opdracht is mislukt: uitrol rise-testvm-1-1234567890') 'de melding noemt de uitrol'
+        Assert-Equal 1 @($context.TestVmSink).Count 'de VM telt mee, ook al is de uitrol mislukt'
+        Assert-True ((Get-CallIndex 'vm delete') -gt (Get-CallIndex 'deployment group create')) 'er wordt toch een verwijdering geprobeerd'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'vm get-instance-view' }).Count 'verder niets'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + ($captured.Value.Lines -join "`n")) -Where 'het log en de samenvatting, ook al noemde Azure het wachtwoord en een ID in de foutmelding'
+        Assert-True ($captured.Output.Contains('InvalidTemplateDeployment') -and -not $captured.Output.Contains('adminPassword') -and -not $captured.Output.Contains('CorrelationId')) 'het log toont de foutcode en niet de tekst van Azure, met wachtwoord en ID'
+
+        Set-FakeAz -Options @{ FailDeployment = 'Entra' }
+        $context = New-HookContext -Name 's9c'
+        $entra = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (($entra.Lines -join "`n") -match 'Fout in stap entra-join') 'een mislukte extensie is een fout in de Entra-stap'
+        Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
+
+        Set-FakeAz -Options @{ Replication = @('Failed') }
+        $context = New-HookContext -Name 's9d'
+        $failed = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (($failed.Lines -join "`n") -match 'Fout in stap replicatie: De replicatie van versie 2026\.12\.2 naar westeurope is mislukt') 'een mislukte replicatie'
+        Assert-Equal 0 @($context.TestVmSink).Count 'er is geen VM gemaakt, dus er telt er geen mee'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'en er is niets uitgerold'
+
+        Set-FakeAz -Options @{ Replication = @('InProgress') }
+        $context = New-HookContext -Name 's9e'
+        $slow = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (($slow.Lines -join "`n") -match 'Fout in stap replicatie: .*na 30 minuten niet klaar') 'een replicatie die te lang duurt'
+        Assert-True ($script:VmFake.ReplicationCalls -le 80) 'de wachtlus is begrensd'
+    }
+
+    Invoke-ImageTest -Name 'Wachten op de replicatie: per regio, met een nette weergave van de regionaam en zonder status een waarschuwing' -Action {
+        Set-FakeAz -Options @{ Replication = @('InProgress', 'InProgress', 'Completed'); Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's10' -AppControlMode 'enforced'
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $result.Passed 'na de replicatie start de VM'
+        Assert-Equal 3 $script:VmFake.ReplicationCalls 'drie metingen'
+        Assert-True ((Get-CallIndex 'deployment group create') -gt 2) 'de VM start pas als de replicatie klaar is'
+
+        Set-FakeAz -Options @{ Replication = @('GEEN'); Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's10b' -AppControlMode 'enforced'
+        $noStatus = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $noStatus.Passed 'zonder replicatiestatus gaat de test door'
+        Assert-True (($noStatus.Lines -join "`n") -match 'Azure gaf geen replicatiestatus') 'met een waarschuwing'
+
+        Set-FakeAz -Options @{ Replication = @('ERROR', 'Completed'); Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's10c' -AppControlMode 'enforced'
+        $unreadable = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $unreadable.Passed 'een status die tijdelijk niet te lezen is, wordt opnieuw geprobeerd'
+        Assert-Equal 2 $script:VmFake.ReplicationCalls 'twee metingen'
+    }
+
+    Invoke-ImageTest -Name 'Run Command: een aanroep die tijdelijk mislukt of rommel teruggeeft, wordt opnieuw gedaan tot de limiet' -Action {
+        Set-FakeAz -Options @{
+            FailRunCommands = 2
+            Probes = @('ERROR', 'dit is geen JSON', (New-ProbeText -Ready $true).Substring(0, 40), @{ Ready = $true; Reasons = @() })
+        }
+        $context = New-HookContext -Name 's11' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        Assert-True $captured.Value.Passed 'na een paar mislukte metingen komt de probe er toch door'
+        $probeCalls = @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -eq 'C:\RISE\probe.ps1' }).Count
+        Assert-Equal 4 $probeCalls 'vier metingen die iets teruggaven (twee anderen mislukten al bij Run Command zelf)'
+        Assert-True ($captured.Output -match 'probe 1: unreachable') 'het log noemt een onbereikbare VM'
+        Assert-True ($captured.Output -match 'probe \d: invalid; de uitvoer van de probe bevat geen JSON-document') 'en een ongeldig antwoord'
+        Assert-NoSecrets -Text $captured.Output -Where 'het log'
+    }
+
+    Invoke-ImageTest -Name 'Tekst van de VM: bij een ongeldige uitvoer of een mislukte eerste start toont het log alleen de omvang en gewone regels, nooit vrije tekst' -Action {
+        Set-FakeAz -Options @{ Probes = @("Fout bij tenant Contoso, mail $mail, pad D:\werk\jan\x", @{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's11b' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        Assert-True $captured.Value.Passed 'na de ongeldige meting komt de probe er toch door'
+        Assert-True ($captured.Output -match 'probe 1: invalid; de uitvoer van de probe bevat geen JSON-document \(uitvoer: \d+ tekens in 1 regel\(s\); foutuitvoer: leeg; de tekst zelf wordt niet getoond\)') 'alleen de omvang van de uitvoer'
+        Assert-True ($captured.Output -notmatch 'Contoso|jan@|D:\\werk') 'niets uit de tekst van de VM'
+
+        $hostile = "result=running failure=$mail attempts=2 pendingReboot=False`nstap entra-join=failed (entra-join-timeout) 2026-12-21T20:20:00Z`nstap x=failed (D:\werk\jan\geheim.txt) nu"
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }); FirstBootText = $hostile }
+        $context = New-HookContext -Name 's11c' -AppControlMode 'enforced' -PostBuild @{ firstBootTimeoutMinutes = 5 }
+        $failed = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        $text = $failed.Lines -join "`n"
+        Assert-True (-not $failed.Passed) 'de eerste start komt niet klaar'
+        Assert-True ($text -notmatch 'jan@|contoso|D:\\werk|geheim\.txt') 'regels met een adres of een pad worden niet getoond'
+        Assert-True ($text.Contains('stap entra-join=failed (entra-join-timeout) 2026-12-21T20:20:00Z')) 'een gewone regel van de staat wel'
+        Assert-True ($text.Contains('(regel niet getoond)')) 'en een andere regel als zodanig'
+    }
+
+    Invoke-ImageTest -Name 'Tijd: een test-VM begint alleen als de bouwstap er nog tijd voor heeft, en wachten gaat nooit voorbij het einde' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's15' -AppControlMode 'enforced'
+        Set-RunDeadline -Utc $script:Now.AddMinutes($script:MinimumTestVmMinutes - 10)
+        try {
+            $late = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+            Assert-True (-not $late.Passed) 'zonder tijd slagen de tests niet'
+            Assert-True (($late.Lines -join "`n") -match "Er is niet genoeg tijd voor test-VM 1 \(gallery rise_exam_primary\).*minstens $($script:MinimumTestVmMinutes) nodig\. Er is voor deze gallery geen test-VM gemaakt") 'de melding noemt de tijd en dat er geen VM is gemaakt'
+            Assert-Equal 0 $script:Calls.Count 'er is niets aan Azure gevraagd'
+            Assert-Equal 0 @($context.TestVmSink).Count 'er is geen VM gemaakt, dus er telt er geen mee'
+        }
+        finally {
+            Set-RunDeadline -Utc $null
+        }
+
+        # Genoeg tijd om te beginnen, maar de eerste start duurt langer dan wat er over is: de wachtlus stopt zelf bij het einde.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }) }
+        $context = New-HookContext -Name 's15b' -AppControlMode 'enforced' -PostBuild @{ firstBootTimeoutMinutes = 120 }
+        Set-RunDeadline -Utc $script:Now.AddMinutes($script:MinimumTestVmMinutes + 2)
+        try {
+            $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+            $result = $captured.Value
+            Assert-True (-not $result.Passed) 'de test slaagt niet'
+            Assert-True (($result.Lines -join "`n") -match 'De tijd van de run is op') 'de melding zegt dat de tijd op is'
+            Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
+            Assert-Equal 1 @($context.TestVmSink).Count 'en telt mee'
+            Assert-True ($script:Now -le $script:Now.AddMinutes(1)) 'de klok liep door'
+        }
+        finally {
+            Set-RunDeadline -Utc $null
+        }
+
+        # Met twee galleries: na de eerste VM is er te weinig tijd over voor de tweede. Eerst wordt gemeten hoe lang een VM duurt.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's15c' -AppControlMode 'enforced'
+        [void] (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context })
+        $cycleMinutes = ($script:Now - $baseTime).TotalMinutes
+        Assert-True ($cycleMinutes -gt 0.1) "een VM kost tijd op de nep-klok: $cycleMinutes minuten"
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's15d' -AppControlMode 'enforced' -PostBuild @{ galleries = @('rise_exam_primary', 'rise_exam_standby') }
+        Set-RunDeadline -Utc $baseTime.AddMinutes($script:MinimumTestVmMinutes + ($cycleMinutes / 2))
+        try {
+            $two = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+            $text = $two.Lines -join "`n"
+            Assert-True ($text -match 'Test-VM 1 \(gallery rise_exam_primary, regio westeurope\): GESLAAGD') 'de eerste VM is getest'
+            Assert-True ($text -match 'Er is niet genoeg tijd voor test-VM 2 \(gallery rise_exam_standby\)') 'voor de tweede is er te weinig tijd'
+            Assert-True (-not $two.Passed) 'een gallery die niet getest is, laat de run mislukken'
+            Assert-Equal 1 @($context.TestVmSink).Count 'er is een VM gemaakt'
+        }
+        finally {
+            Set-RunDeadline -Utc $null
+        }
+    }
+
+    Invoke-ImageTest -Name 'Meer galleries: een test-VM per gallery in zijn eigen regio, een voor een, elk met eigen naam' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's12' -AppControlMode 'enforced' -PostBuild @{ galleries = @('rise_exam_primary', 'rise_exam_standby') }
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $result.Passed 'beide VM''s slagen'
+        Assert-Equal 2 @($result.TestVms).Count 'twee test-VM''s'
+        Assert-Equal 'westeurope' $result.TestVms[0].Region 'de eerste in de primaire regio'
+        Assert-Equal 'swedencentral' $result.TestVms[1].Region 'de tweede in de reserveregio'
+        $vmDeployments = @($script:VmFake.Deployments | Where-Object { -not $_.Entra })
+        Assert-Equal 'vm-risetest-1,vm-risetest-2' (@($vmDeployments | ForEach-Object { $_.Parameters.vmName.value }) -join ',') 'eigen namen'
+        Assert-Equal 'rg-rise-gallery-standby' $vmDeployments[1].Parameters.galleryResourceGroup.value 'de tweede uit de resource group van de reservegallery'
+        Assert-Equal 2 $script:VmFake.Passwords.Count 'elke VM heeft een eigen wachtwoord'
+        Assert-True ($script:VmFake.Passwords[0] -ne $script:VmFake.Passwords[1]) 'en die zijn verschillend'
+        Assert-Equal 2 $script:VmFake.Deleted 'beide zijn verwijderd'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match 'Test-VM 2 \(gallery rise_exam_standby, regio swedencentral\): GESLAAGD') 'de tweede VM in de samenvatting'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -notin 'C:\RISE\probe.ps1', 'C:\RISE\bin\acceptance.ps1' }).Count 'alleen scripts uit het image'
+    }
+
+    Invoke-ImageTest -Name 'Meer galleries: mislukt de eerste VM, dan wordt de tweede toch getest en blijft de run rood' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Replication = @('Failed') }
+        $context = New-HookContext -Name 's12b' -AppControlMode 'enforced' -PostBuild @{ galleries = @('rise_exam_primary', 'rise_exam_standby') }
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $result.Passed) 'een mislukte VM laat de run mislukken'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match 'Test-VM 1 .*: MISLUKT' -and $text -match 'Test-VM 2 .*: MISLUKT') 'beide VM''s zijn geprobeerd en gemeld'
+    }
+
+    Invoke-ImageTest -Name 'Budget en context: te veel VM''s, ontbrekende versie en een uitgezette Entra-join' -Action {
+        $names = @(1..20 | ForEach-Object { 'rise_exam_primary' })
+        Set-FakeAz -Options @{}
+        $context = New-HookContext -Name 's13' -PostBuild @{ galleries = $names }
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $result.Passed) 'twintig test-VM''s zijn te veel'
+        Assert-True (($result.Lines -join "`n") -match '21 VM.*hoogstens 20') 'de melding noemt de grens'
+        Assert-Equal 0 $script:Calls.Count 'er is niets aan Azure gevraagd'
+        Assert-Equal 0 @($context.TestVmSink).Count 'er is geen VM gemaakt'
+
+        Set-FakeAz -Options @{}
+        $context = New-HookContext -Name 's13b'
+        $context.Versions = @([pscustomobject]@{ Gallery = 'rise_exam_standby'; ResourceGroup = 'rg-rise-gallery-standby'; Version = '2026.12.2'; State = 'Succeeded'; Ok = $true })
+        $missing = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $missing.Passed -and ($missing.Lines -join "`n") -match 'geen geslaagde versie') 'zonder versie van de gallery geen test'
+        Assert-Equal 0 $script:Calls.Count 'en niets in Azure'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 's13c' -AppControlMode 'enforced' -PostBuild @{ entraJoin = $false }
+        $noJoin = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $noJoin.Passed 'ook zonder Entra-join loopt de keten'
+        Assert-Equal 1 @($script:VmFake.Deployments).Count 'alleen de uitrol van de VM'
+        Assert-True (($noJoin.Lines -join "`n") -match 'postBuild\.entraJoin staat uit') 'met een waarschuwing'
+        Assert-True (($noJoin.Lines -join "`n") -notmatch 'Meetpunt Entra-join') 'en zonder meetpunt'
+    }
+
+    Invoke-ImageTest -Name 'Verwijderen: lukt het niet, dan staat dat erbij en ruimt de run-groep op' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); DeleteFails = $true }
+        $context = New-HookContext -Name 's14' -AppControlMode 'enforced'
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $result.Passed 'de tests zelf slaagden'
+        Assert-True (($result.Lines -join "`n") -match 'Test-VM verwijderd: nee, de opruimstap van de run doet dat') 'de samenvatting zegt dat de opruimstap het overneemt'
+        Assert-Equal 1 @($context.TestVmSink).Count 'de VM telt mee'
+    }
+
+    Invoke-ImageTest -Name 'Imageversie: een andere versie in de probe dan gebouwd is een fout' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @(); ImageVersion = '2026.11.9' }) }
+        $context = New-HookContext -Name 's15' -AppControlMode 'enforced'
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $result.Passed) 'niet geslaagd'
+        Assert-True (($result.Lines -join "`n") -match 'De probe meldt imageversie 2026\.11\.9, maar de build maakte 2026\.12\.2') 'de melding'
+    }
+}
+finally {
+    Set-AzSafeRunner -Runner $null
+    Reset-AzSafeState
+    $env:AZURE_SUBSCRIPTION_ID = $previousSubscription
+    Remove-TestWorkspace -Path $work
+}
+
+Write-TestSummary

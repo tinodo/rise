@@ -1,3 +1,249 @@
+Set-StrictMode -Version Latest
+
+. (Join-Path $PSScriptRoot 'PostBuild.Lib.ps1')
+
+# De teststap na de build (besluit 15): een test-VM per gallery in postBuild.galleries, de probe en de aanvalstest met Run Command,
+# en de uitkomst in de samenvatting. De tests draaien alleen als postBuild.enabled in de configuratie aan staat. Alles in Azure loopt
+# via Invoke-AzSafe. De VM wordt altijd verwijderd, ook na een fout; de opruimstap van de run ruimt wat dan nog staat.
+
+# Eén test-VM. Geeft altijd een resultaat terug, ook als een stap mislukt: de fout staat in Failure en het verwijderen van de VM
+# gebeurt in finally. Elke test-VM staat in de lijst Sink voordat de eerste uitrol begint, dus hij telt mee voor het budget,
+# ook als de uitrol mislukt.
+function Invoke-TestVmCycle {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Context,
+
+        [Parameter(Mandatory)]
+        [object] $Settings,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('audit', 'enforced')]
+        [string] $Mode,
+
+        [Parameter(Mandatory)]
+        [object] $Plan,
+
+        [Parameter(Mandatory)]
+        [object] $PostProfile,
+
+        [Parameter(Mandatory)]
+        [string] $ImageVersion,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [System.Collections.Generic.List[object]] $Sink
+    )
+
+    $clock = $Context.Clock
+    $sleep = $Context.Sleep
+    $group = $Context.RunResourceGroup
+    $session = [pscustomobject]@{
+        ResourceGroup = $group
+        VmName = $Plan.VmName
+        WorkDirectory = $Context.WorkDirectory
+        Mode = $Mode
+        Sleep = $sleep
+        Clock = $clock
+    }
+    $steps = [System.Collections.Generic.List[object]]::new()
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $result = [ordered]@{
+        Index = $Plan.Index
+        Gallery = $Plan.Gallery
+        Region = $Plan.Region
+        VmName = $Plan.VmName
+        Passed = $false
+        Stage = 'voorbereiding'
+        Failure = ''
+        Problems = @()
+        Warnings = @()
+        Steps = @()
+        Probe = $null
+        Acceptance = $null
+        Evidence = $null
+        FirstBootState = @()
+        Restarted = $false
+        TimeToReadySeconds = $null
+        Deleted = $false
+    }
+    $entry = @{ Size = $Settings.VmSize; Minutes = [double] 0; NetworkMinutes = [double] 0; Region = $Plan.Region; Gallery = $Plan.Gallery }
+    $started = $null
+    $created = $false
+    Write-SafeLine "Test-VM $($Plan.Index): gallery $($Plan.Gallery), regio $($Plan.Region), maat $($Settings.VmSize), modus $Mode."
+    try {
+        $result.Stage = 'replicatie'
+        $replication = Invoke-TimedStep -Steps $steps -Name 'replicatie' -Clock $clock -Action {
+            Wait-AzImageVersionReplicated -ResourceGroup $Plan.GalleryResourceGroup -GalleryName $Plan.Gallery `
+                -ImageDefinition $Context.Config.imageDefinition -Version $ImageVersion -Region $Plan.Region -Sleep $sleep -Clock $clock
+        }
+        if ($replication.State -eq 'failed') {
+            throw "De replicatie van versie $ImageVersion naar $($Plan.Region) is mislukt. Zonder replicatie is er geen test-VM."
+        }
+        if ($replication.TimedOut) {
+            throw "De replicatie van versie $ImageVersion naar $($Plan.Region) was na $($script:ReplicationTimeoutMinutes) minuten niet klaar."
+        }
+        if ($replication.State -eq 'not-reported') {
+            $warnings.Add('Azure gaf geen replicatiestatus. De test-VM is gemaakt zonder te wachten; het maken uit de exacte versie is dan de controle.')
+        }
+
+        $result.Stage = 'vm-maken'
+        $vmSecret = New-TestVmPassword
+        Register-AzSafeSecret -Value $vmSecret
+        $vmDeployment = "rise-testvm-$($Plan.Index)-$($Context.RunId)"
+        $vmParameters = New-TestVmParameters -Plan $Plan -Settings $Settings -ImageDefinitionName $Context.Config.imageDefinition `
+            -ImageVersion $ImageVersion -Tags $Context.RunTags -ProfileJson $PostProfile.Json -AdminPassword $vmSecret -Phase Vm
+        # Eerst valideren: validate maakt niets, dus een sjabloonfout stopt hier en er telt nog geen VM mee.
+        [void] (Test-AzDeploymentTemplate -ResourceGroup $group -Name $vmDeployment -TemplateFile $Context.TestVmTemplate `
+                -Parameters $vmParameters -WorkDirectory $Context.WorkDirectory -RemoveParameterFile)
+        $started = & $clock
+        $Sink.Add($entry)
+        $created = $true
+        [void] (Invoke-TimedStep -Steps $steps -Name 'vm-maken' -Clock $clock -Action {
+                Invoke-AzDeployment -ResourceGroup $group -Name $vmDeployment -TemplateFile $Context.TestVmTemplate `
+                    -Parameters $vmParameters -WorkDirectory $Context.WorkDirectory -RemoveParameterFile
+            })
+
+        $result.Stage = 'vm-agent'
+        $agent = Invoke-TimedStep -Steps $steps -Name 'vm-agent' -Clock $clock -Action {
+            Wait-AzVmAgentReady -ResourceGroup $group -VmName $Plan.VmName -Sleep $sleep -Clock $clock
+        }
+        if (-not $agent.Ready) {
+            throw "De VM-agent van de test-VM was na $($script:AgentTimeoutMinutes) minuten niet Ready (laatste status: $($agent.Status))."
+        }
+
+        if ($Settings.EntraJoin) {
+            $result.Stage = 'entra-join'
+            [void] (Invoke-TimedStep -Steps $steps -Name 'entra-join' -Clock $clock -Action {
+                    $joinParameters = New-TestVmParameters -Plan $Plan -Settings $Settings -ImageDefinitionName $Context.Config.imageDefinition `
+                        -ImageVersion $ImageVersion -Tags $Context.RunTags -ProfileJson $PostProfile.Json -Phase Entra
+                    Invoke-ValidatedAzDeployment -ResourceGroup $group -Name "rise-testvm-$($Plan.Index)-entra-$($Context.RunId)" -TemplateFile $Context.TestVmTemplate `
+                        -Parameters $joinParameters -WorkDirectory $Context.WorkDirectory
+                })
+        }
+        else {
+            $warnings.Add('postBuild.entraJoin staat uit. De eerste start van het image wacht dan tevergeefs op de Entra-join.')
+        }
+
+        $result.Stage = 'eerste-start'
+        $first = Invoke-TimedStep -Steps $steps -Name 'eerste-start' -Clock $clock -Action {
+            Wait-ProbeResult -Session $session -TimeoutMinutes $Settings.FirstBootTimeoutMinutes
+        }
+        if ($first.TimedOut) {
+            throw "De eerste start was na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat van de probe: $($first.Kind) ($($first.Polls) metingen$(if ($first.Detail) { "; $($first.Detail)" } else { '' }))."
+        }
+        $final = $first
+        if ($first.Kind -eq 'reboot-pending') {
+            $result.Restarted = $true
+            $result.Stage = 'herstart'
+            [void] (Invoke-TimedStep -Steps $steps -Name 'herstart' -Clock $clock -Action {
+                    $restart = Restart-AzTestVm -ResourceGroup $group -VmName $Plan.VmName
+                    if (-not $restart.Success) {
+                        throw "De herstart van de test-VM is mislukt: $($restart.SafeError)"
+                    }
+                    $again = Wait-AzVmAgentReady -ResourceGroup $group -VmName $Plan.VmName -Sleep $sleep -Clock $clock
+                    if (-not $again.Ready) {
+                        throw "De VM-agent was na de herstart niet Ready binnen $($script:AgentTimeoutMinutes) minuten."
+                    }
+                })
+            $result.Stage = 'na-herstart'
+            $second = Invoke-TimedStep -Steps $steps -Name 'na-herstart' -Clock $clock -Action {
+                Wait-ProbeResult -Session $session -TimeoutMinutes $Settings.FirstBootTimeoutMinutes
+            }
+            if ($second.TimedOut) {
+                throw "Na de herstart was de probe na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat: $($second.Kind) ($($second.Polls) metingen$(if ($second.Detail) { "; $($second.Detail)" } else { '' }))."
+            }
+            if ($second.Kind -eq 'reboot-pending') {
+                throw 'De probe vraagt na de herstart opnieuw om een herstart. Er is één herstart toegestaan (restart-limiet).'
+            }
+            $final = $second
+        }
+        $result.Probe = $final.Probe
+        if ($final.Kind -eq 'ready') {
+            $result.TimeToReadySeconds = [int] ((& $clock) - $started).TotalSeconds
+        }
+
+        if ($Mode -eq 'audit') {
+            $result.Stage = 'bewijs'
+            try {
+                $result.Evidence = Invoke-TimedStep -Steps $steps -Name 'bewijs' -Clock $clock -Action {
+                    $evidenceFile = Join-Path $Context.WorkDirectory "evidence\$($Plan.VmName)\codeintegrity-events.xml"
+                    $received = Receive-VmEvidence -Session $session -OutputFile $evidenceFile
+                    if ($received.Events -eq 0) {
+                        [pscustomobject]@{ Summary = 'de VM heeft geen gebeurtenissen 3076, 3077 of 3089. Het beleid in auditmodus is dan niet actief of het logboek is leeg.'; Lines = @() }
+                    }
+                    else {
+                        $signers = Invoke-SignerTool -RepositoryRoot $Context.RepositoryRoot -EventsFile $received.File
+                        $cut = if ($received.Header.Truncated) { ' Het bewijs is ingekort tot wat in de grens past.' } else { '' }
+                        [pscustomobject]@{
+                            Summary = "$($received.Header.Read) gebeurtenissen gelezen, $($received.Events) bewaard in $($received.Chunks) stukken van hoogstens $($script:EvidenceChunkChars) tekens; alleen in de werkmap van de run, nooit als artifact.$cut"
+                            Lines = @($signers.Lines)
+                        }
+                    }
+                }
+            }
+            catch {
+                $problems.Add("Het bewijs voor de ondertekenaars is niet verzameld: $(Get-ShortText -Text $_.Exception.Message -MaxLength 400)")
+            }
+        }
+
+        $result.Stage = 'aanvalstest'
+        $acceptance = Invoke-TimedStep -Steps $steps -Name 'aanvalstest' -Clock $clock -Action {
+            Invoke-AcceptanceRun -Session $session
+        }
+        if ($acceptance.Valid) {
+            $result.Acceptance = $acceptance.Result
+        }
+        else {
+            $problems.Add("Detail van de aanvalstest: $($acceptance.Problem)")
+        }
+
+        $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion
+        foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
+        foreach ($warning in @($verdict.Warnings)) { $warnings.Add($warning) }
+        $result.Stage = 'klaar'
+        $result.Passed = ($problems.Count -eq 0)
+    }
+    catch {
+        $result.Passed = $false
+        $result.Failure = Get-ShortText -Text $_.Exception.Message -MaxLength 600
+        if ($created -and $result.Stage -in 'eerste-start', 'herstart', 'na-herstart') {
+            try {
+                $result.FirstBootState = @(Get-FirstBootStateLine -Session $session)
+            }
+            catch {
+                $result.FirstBootState = @('niet te lezen')
+            }
+        }
+    }
+    finally {
+        if ($created) {
+            try {
+                $removed = Invoke-TimedStep -Steps $steps -Name 'verwijderen' -Clock $clock -Action {
+                    Remove-AzVirtualMachine -ResourceGroup $group -Name $Plan.VmName
+                }
+                $result.Deleted = ($removed -eq $true)
+            }
+            catch {
+                $result.Deleted = $false
+            }
+            $minutes = [math]::Round(((& $clock) - $started).TotalMinutes, 1)
+            $entry.Minutes = $minutes
+            $entry.NetworkMinutes = $minutes
+        }
+        $result.Steps = @($steps)
+        $result.Problems = @($problems)
+        $result.Warnings = @($warnings)
+    }
+    return [pscustomobject]$result
+}
+
+# Het haakpunt dat de orchestrator aanroept nadat de imageversies bestaan. Context heeft Config, ImageVersion, Versions (gallery, versie
+# en Ok per gallery), WorkDirectory, RepositoryRoot, RunId, RunResourceGroup, RunTags (de tags van de run), TestVmTemplate (het
+# gecompileerde test-vm.bicep), TestVmSink (lijst die de orchestrator leest, ook na een onverwachte fout), Sleep en Clock.
+# Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting en Results.
 function Invoke-PostBuildTests {
     [CmdletBinding()]
     param(
@@ -5,12 +251,58 @@ function Invoke-PostBuildTests {
         [object] $Context
     )
 
-    # HAAKPUNT voor de test-VM, het controlescript, de rooktest en de aanvalstest (besluit 15).
-    # De build roept deze functie alleen aan als RISE_POSTBUILD_TESTS in de workflow op 'true' staat.
-    # Een volgende bijdrage vervangt dit lichaam. Het resultaat is een object met:
-    #   Passed   true als alle tests slaagden; anders stopt de build
-    #   TestVms  lijst met objecten Size en Minutes, zodat de samenvatting de VM's en de kosten meetelt
-    #   Lines    korte regels voor de samenvatting, zonder ID's
-    # Context heeft Config, ImageVersion, Versions (gallery en versie per gallery) en WorkDirectory.
-    throw 'De teststap na de build (test-VM, controlescript, rooktest en aanvalstest) is nog niet gebouwd. Zet RISE_POSTBUILD_TESTS op false.'
+    $settings = Get-PostBuildSettings -Config $Context.Config
+    $modeInfo = Get-AppControlMode -Config $Context.Config
+    # Direct lezen: een functie die een lege lijst teruggeeft, geeft niets terug, en dan zou de orchestrator zijn lijst nooit vullen zien.
+    $sinkProperty = $Context.PSObject.Properties['TestVmSink']
+    $sink = $null
+    if ($null -ne $sinkProperty) {
+        $sink = $sinkProperty.Value
+    }
+    if ($null -eq $sink) {
+        $sink = [System.Collections.Generic.List[object]]::new()
+    }
+    $effective = [pscustomobject]@{
+        Config = $Context.Config
+        WorkDirectory = $Context.WorkDirectory
+        RepositoryRoot = Get-OptionalProperty -InputObject $Context -Name 'RepositoryRoot' -Default (Get-ImageRepositoryRoot)
+        RunId = $Context.RunId
+        RunResourceGroup = $Context.RunResourceGroup
+        RunTags = $Context.RunTags
+        TestVmTemplate = $Context.TestVmTemplate
+        Sleep = Get-OptionalProperty -InputObject $Context -Name 'Sleep' -Default { param($Seconds) Start-Sleep -Seconds $Seconds }
+        Clock = Get-OptionalProperty -InputObject $Context -Name 'Clock' -Default { [DateTime]::UtcNow }
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $results = [System.Collections.Generic.List[object]]::new()
+    $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })")
+    $failed = $false
+    try {
+        $plans = @(Get-TestVmPlan -Config $Context.Config -Settings $settings)
+        [void] (Assert-VmBudget -TestVmCount $plans.Count)
+        $postProfile = New-PostBuildProfile -Config $Context.Config -RepositoryRoot $effective.RepositoryRoot
+        $lines.Add("- Test-VM's: $($plans.Count) van maat $($settings.VmSize), elk in de resource group van de run met een eigen tijdelijk testnetwerk; zonder AVD-registratie")
+        foreach ($plan in $plans) {
+            $remaining = Get-RunRemainingMinutes -Clock $effective.Clock
+            if ($null -ne $remaining -and $remaining -lt $script:MinimumTestVmMinutes) {
+                throw "Er is niet genoeg tijd voor test-VM $($plan.Index) (gallery $($plan.Gallery)): de bouwstap heeft nog $([int] [math]::Floor([math]::Max(0, $remaining))) minuten en een test-VM heeft er minstens $($script:MinimumTestVmMinutes) nodig. Er is voor deze gallery geen test-VM gemaakt."
+            }
+            $entry = @($Context.Versions | Where-Object { $_.Gallery -ieq $plan.Gallery -and $_.Ok }) | Select-Object -First 1
+            $version = if ($null -ne $entry) { [string] $entry.Version } else { '' }
+            if (-not $version) {
+                throw "Gallery $($plan.Gallery) heeft geen geslaagde versie om te testen."
+            }
+            $cycle = Invoke-TestVmCycle -Context $effective -Settings $settings -Mode $modeInfo.Mode -Plan $plan -PostProfile $postProfile -ImageVersion $version -Sink $sink
+            $results.Add($cycle)
+            foreach ($line in @(Format-TestVmLine -Result $cycle -Mode $modeInfo.Mode)) { $lines.Add($line) }
+        }
+    }
+    catch {
+        $failed = $true
+        $lines.Add("- Fout voordat of terwijl de test-VM's draaiden: $(Get-ShortText -Text $_.Exception.Message -MaxLength 400)")
+    }
+    $failedVms = @($results | Where-Object { -not $_.Passed })
+    $passed = (-not $failed) -and $results.Count -gt 0 -and $failedVms.Count -eq 0
+    $lines.Add("- Uitkomst van de tests na de build: $(if ($passed) { 'geslaagd' } else { 'NIET geslaagd' })")
+    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results) }
 }

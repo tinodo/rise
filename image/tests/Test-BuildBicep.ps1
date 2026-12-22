@@ -37,7 +37,7 @@ function New-TestParameterSet {
 Invoke-ImageTest -Name 'Bicep: elk bestand compileert met bicep build' -Action {
     $bicep = Get-Command bicep -ErrorAction SilentlyContinue
     $files = @(Get-ChildItem -LiteralPath $bicepDirectory -Filter '*.bicep' -File)
-    Assert-True ($files.Count -eq 3) 'drie Bicep-bestanden: gallery, build-network en image-template'
+    Assert-True ($files.Count -eq 4) 'vier Bicep-bestanden: gallery, build-network, image-template en test-vm'
     if ($null -eq $bicep) {
         'SKIP: bicep ontbreekt op deze machine. De test draait wel in CI (Bicep staat op de runner).' | Out-Host
         return
@@ -60,12 +60,23 @@ Invoke-ImageTest -Name 'Bicep: de gegenereerde parameters passen bij de paramete
     $template = Get-BicepParameter -Path (Join-Path $bicepDirectory 'image-template.bicep')
     $gallery = Get-BicepParameter -Path (Join-Path $bicepDirectory 'gallery.bicep')
     $network = Get-BicepParameter -Path (Join-Path $bicepDirectory 'build-network.bicep')
+    $testVm = Get-BicepParameter -Path (Join-Path $bicepDirectory 'test-vm.bicep')
     Assert-True ($template.Count -ge 20) 'de parameters van het sjabloon zijn gelezen'
 
+    $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+    $settings = Get-PostBuildSettings -Config $config
+    $plan = @(Get-TestVmPlan -Config $config -Settings $settings)[0]
+    $sample = 'Voorbeeld' + '-wachtwoord-1'
+    $vmArguments = @{
+        Plan = $plan; Settings = $settings; ImageDefinitionName = $config.imageDefinition; ImageVersion = '2026.12.2'
+        Tags = $set.RunResourceGroupTags; ProfileJson = '{}'; AdminPassword = $sample
+    }
     $pairs = @(
         @{ Name = 'sjabloon'; Declared = $template; Supplied = @($set.Template.Keys) },
         @{ Name = 'gallery'; Declared = $gallery; Supplied = @($set.Galleries[0].Parameters.Keys) },
-        @{ Name = 'netwerk'; Declared = $network; Supplied = @($set.Network.Parameters.Keys) }
+        @{ Name = 'netwerk'; Declared = $network; Supplied = @($set.Network.Parameters.Keys) },
+        @{ Name = 'test-VM (fase VM)'; Declared = $testVm; Supplied = @((New-TestVmParameters @vmArguments -Phase Vm).Keys) },
+        @{ Name = 'test-VM (fase Entra)'; Declared = $testVm; Supplied = @((New-TestVmParameters @vmArguments -Phase Entra).Keys) }
     )
     foreach ($pair in $pairs) {
         foreach ($key in $pair.Supplied) {
@@ -77,6 +88,28 @@ Invoke-ImageTest -Name 'Bicep: de gegenereerde parameters passen bij de paramete
             }
         }
     }
+}
+
+Invoke-ImageTest -Name 'Bicep: de test-VM volgt de eisen van paragraaf 8 en heeft geen route van buiten' -Action {
+    $text = (Get-Content -LiteralPath (Join-Path $bicepDirectory 'test-vm.bicep') | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+    Assert-True ($text -match "securityType: 'TrustedLaunch'") 'Trusted Launch'
+    Assert-True ($text -match 'secureBootEnabled: true') 'Secure Boot'
+    Assert-True ($text -match 'vTpmEnabled: true') 'vTPM'
+    Assert-True ($text -match "licenseType: 'Windows_Client'") 'licentietype Windows_Client'
+    Assert-True ($text -match "identity: \{\s*type: 'SystemAssigned'\s*\}") 'een systeemtoegewezen identiteit'
+    Assert-True ($text -notmatch 'UserAssigned') 'geen identiteit van de gebruiker'
+    Assert-True ($text -notmatch 'Microsoft\.Authorization') 'de identiteit krijgt geen enkele rol'
+    Assert-True ($text -match "publisher: 'Microsoft\.Azure\.ActiveDirectory'" -and $text -match "type: 'AADLoginForWindows'") 'de extensie AADLoginForWindows'
+    Assert-True ($text -match 'Microsoft\.Network/natGateways') 'NAT gateway voor het uitgaande verkeer'
+    Assert-True ($text -match 'defaultOutboundAccess: false') 'geen standaard uitgaande verbinding'
+    Assert-True ($text -notmatch 'networkSecurityGroups') 'geen NSG-regels'
+    $publicIpUses = @([regex]::Matches($text, 'publicIPAddress\b'))
+    Assert-Equal 0 $publicIpUses.Count 'de netwerkkaart van de VM verwijst niet naar een openbaar IP-adres'
+    Assert-True ($text -notmatch 'Microsoft\.DesktopVirtualization') 'geen AVD-registratie: er is geen host pool in deze test'
+    Assert-True ($text -match "deleteOption: 'Delete'") 'de schijf en de netwerkkaart verdwijnen met de VM'
+    Assert-True ($text -match 'galleries/images/versions') 'de VM komt uit een exacte versie in de gallery'
+    Assert-True ($text -notmatch '/latest|''latest''') 'nooit latest'
+    Assert-True ($text -match 'userData: empty\(profileJson\)') 'het profiel gaat in de userData'
 }
 
 Invoke-ImageTest -Name 'Parameters: bevatten geen ID''s en geen subscription uit de omgeving' -Action {
@@ -134,14 +167,16 @@ Invoke-ImageTest -Name 'Parameters: netwerk managed laat het netwerk weg en SCSI
     Assert-Throws { New-TestParameterSet -DiskControllerTypes @('SCSI', 'IDE') } 'Onbekende schijfcontroller' 'onbekende controller'
 }
 
-Invoke-ImageTest -Name 'Parameters: stappen na de pakketten komen ongewijzigd en in volgorde in het sjabloon' -Action {
+Invoke-ImageTest -Name 'Parameters: stappen na de pakketten komen in volgorde in het sjabloon, elk als File-stap en PowerShell-stap' -Action {
     $steps = @(
         [pscustomobject]@{ name = 'beleid'; scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/payload/steps/policy.ps1"; sha256Checksum = ('c' * 64) },
         [pscustomobject]@{ name = 'lockdown'; scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/payload/steps/lockdown.ps1"; sha256Checksum = ('d' * 64) }
     )
     $set = New-TestParameterSet -PostPackSteps $steps
-    Assert-Equal 2 @($set.Template.postPackSteps).Count 'twee stappen'
-    Assert-Equal 'lockdown' $set.Template.postPackSteps[1].name 'de lockdown is de laatste stap'
+    Assert-True (-not $set.Template.Contains('postPackSteps')) 'het sjabloon krijgt geen kale stappen meer: scriptUri kan geen argumenten krijgen'
+    Assert-Equal 4 @($set.Template.postPackCustomizers).Count 'twee stappen zijn vier stappen in het sjabloon'
+    Assert-Equal 'file-beleid,beleid,file-lockdown,lockdown' (@($set.Template.postPackCustomizers | ForEach-Object { $_['name'] }) -join ',') 'volgorde: bestand, dan aanroep'
+    Assert-Equal 'lockdown' $set.Template.postPackCustomizers[3]['name'] 'de lockdown is de laatste stap'
 }
 
 Invoke-ImageTest -Name 'Bicep: het sjabloon heeft de stappen van besluit 13 in volgorde en geen herstart na de lockdown' -Action {
@@ -154,7 +189,7 @@ Invoke-ImageTest -Name 'Bicep: het sjabloon heeft de stappen van besluit 13 in v
         Assert-True ($index -gt $last) "stap $name staat op de goede plek"
         $last = $index
     }
-    Assert-True ($text.IndexOf('concat(baseCustomizers, postPackCustomizers)') -gt $last) 'de stappen voor beleid en lockdown komen na de pakketten'
+    Assert-True ($text.IndexOf('concat(updateCustomizers, afterUpdateCustomizers, installCustomizers, postPackCustomizers)') -gt $last) 'het buildnummer wordt na Windows Update gecontroleerd en de stappen na de pakketten komen na de pakketten'
     Assert-True ($text -notmatch 'stagingResourceGroup:') 'Image Builder maakt de staging-groep zelf'
     Assert-True ($text -match "type: 'WindowsUpdate'") 'Windows Update'
     Assert-True ($text -notmatch 'userAssignedIdentities:\s*\[') 'de build-VM krijgt geen eigen identiteit'
@@ -203,7 +238,9 @@ Invoke-ImageTest -Name 'Configuratie: het voorbeeld voor het testsubscription en
         @{ Pattern = 'verplichte|network\.virtualNetwork'; Change = { param($c) $c.network.PSObject.Properties.Remove('virtualNetwork') } },
         @{ Pattern = 'verschillende subnets'; Change = { param($c) $c.network.containerInstanceSubnet = $c.network.buildSubnet } },
         @{ Pattern = 'GUID'; Change = { param($c) $c.network.resourceGroup = '00000000-0000-0000-0000-000000000001' } },
-        @{ Pattern = 'bestaat niet'; Change = { param($c) $c.packs = @('bestaat-niet') } }
+        @{ Pattern = 'bestaat niet'; Change = { param($c) $c.packs = @('bestaat-niet') } },
+        @{ Pattern = 'office\.licensing .device. heeft geen effect'; Change = { param($c) $c.office.licensing = 'device' } },
+        @{ Pattern = 'office\.licensing .volume. heeft geen effect'; Change = { param($c) $c.office.licensing = 'volume' } }
     )
     foreach ($mutation in $mutations) {
         $copy = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test.json') -Raw | ConvertFrom-Json
@@ -211,6 +248,11 @@ Invoke-ImageTest -Name 'Configuratie: het voorbeeld voor het testsubscription en
         $json = $copy | ConvertTo-Json -Depth 10
         Assert-Throws { Assert-ImageConfig -ConfigText $json -CheckPacks } $mutation.Pattern "de configuratie weigert: $($mutation.Pattern)"
     }
+    $user = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test.json') -Raw | ConvertFrom-Json
+    Assert-Equal 'user' $user.office.licensing 'rise-test.json kiest de enige variant die effect heeft'
+    $user.PSObject.Properties.Remove('office')
+    Assert-ImageConfig -ConfigText ($user | ConvertTo-Json -Depth 10) -CheckPacks
+    Assert-True $true 'zonder de sectie office is de configuratie geldig'
     Assert-Throws { Assert-ImageConfig -ConfigText '{"schemaVersion":1}' } 'schema' 'een onvolledige configuratie volgt het schema niet'
 }
 
@@ -278,10 +320,16 @@ Invoke-ImageTest -Name 'Kosten: de aanname van twee uur en de gemeten duur' -Act
     Assert-True ($measured.Basis -like 'gemeten*') 'de basis is gemeten'
     $withTest = Get-RunCostEstimate -BuildVmSize 'Standard_D4ds_v5' -BuildMinutes 120 -TestVms @(@{ Size = 'Standard_D4s_v5'; Minutes = 60 })
     Assert-Equal 2 $withTest.VmCount 'build-VM en test-VM'
-    Assert-Equal 1.21 $withTest.Eur 'build en een uur test-VM'
+    Assert-Equal 1.25 $withTest.Eur 'build, een uur test-VM en het testnetwerk van dat uur'
+    Assert-Equal 1.21 $withTest.VmEur 'alleen de VM''s'
+    Assert-Equal 0.05 $withTest.NetworkEur 'NAT gateway (0,0410 per uur) en openbaar IP (0,0046 per uur) van het testnetwerk'
+    $networkOnly = Get-RunCostEstimate -BuildStarted $false -TestVms @(@{ Size = 'Standard_D4s_v5'; Minutes = 30; NetworkMinutes = 90 })
+    Assert-Equal 0.19 $networkOnly.VmEur 'een half uur test-VM'
+    Assert-Equal 0.07 $networkOnly.NetworkEur 'het testnetwerk telt over zijn eigen duur'
     $none = Get-RunCostEstimate -BuildStarted $false -BuildVmSize 'Standard_D4ds_v5'
     Assert-Equal 0 $none.VmCount 'geen VM als de build niet startte'
     Assert-Equal 0.0 $none.Eur 'geen kosten'
+    Assert-Equal 0.0 $none.NetworkEur 'geen testnetwerk'
     $unknown = Get-RunCostEstimate -BuildVmSize 'Standard_Z99'
     Assert-True (-not $unknown.PriceComplete) 'onbekende prijs'
     Assert-True ($unknown.Notes.Count -eq 1) 'een opmerking dat de prijs niet bekend is'
@@ -302,6 +350,40 @@ Invoke-ImageTest -Name 'Wachtlus: stopt bij gereed en bij de tijdslimiet, zonder
         -TimeoutSeconds 300 -IntervalSeconds 60 -Sleep $fakeSleep -Clock $fakeClock
     Assert-True $timeout.TimedOut 'tijdslimiet bereikt'
     Assert-True ($script:ticks -le 7) 'de lus is begrensd'
+}
+
+Invoke-ImageTest -Name 'Wachtlus: het einde van de bouwstap gaat voor, en een run zonder einde wacht tot de eigen tijdslimiet' -Action {
+    $script:clock = [datetime]::Parse('2026-12-21T20:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+    $fakeSleep = { param($Seconds) $script:clock = $script:clock.AddSeconds($Seconds) }
+    $fakeClock = { $script:clock }
+    Assert-True ($null -eq (Get-RunRemainingMinutes -Clock $fakeClock)) 'zonder einde is er geen resterende tijd'
+    Set-RunDeadline -Utc $script:clock.AddMinutes(10)
+    try {
+        Assert-Equal 10 ([int] (Get-RunRemainingMinutes -Clock $fakeClock)) 'de resterende tijd tot het einde'
+        $script:ticks = 0
+        $thrown = ''
+        try {
+            [void] (Invoke-WithPolling -Probe { $script:ticks++; [pscustomobject]@{ Done = $false; Value = 'Running' } } `
+                    -TimeoutSeconds 7200 -IntervalSeconds 60 -Sleep $fakeSleep -Clock $fakeClock)
+        }
+        catch {
+            $thrown = $_.Exception.Message
+        }
+        Assert-True ($thrown -match 'De tijd van de run is op') 'de lus stopt met een fout als de volgende pauze voorbij het einde gaat'
+        Assert-True ($script:ticks -le 11) 'binnen de tien minuten'
+        $start = [datetime]::Parse('2026-12-21T20:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+        Assert-True (($script:clock - $start).TotalMinutes -le 10) 'de klok kwam niet voorbij het einde'
+        # Een lus met een eigen tijdslimiet die korter is dan wat er over is, geeft TimedOut terug en geen fout.
+        $script:clock = [datetime]::Parse('2026-12-21T20:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+        $short = Invoke-WithPolling -Probe { [pscustomobject]@{ Done = $false; Value = 'Running' } } -TimeoutSeconds 180 -IntervalSeconds 60 -Sleep $fakeSleep -Clock $fakeClock
+        Assert-True $short.TimedOut 'de eigen limiet geeft TimedOut'
+    }
+    finally {
+        Set-RunDeadline -Utc $null
+    }
+    $script:ticks = 0
+    $free = Invoke-WithPolling -Probe { $script:ticks++; [pscustomobject]@{ Done = ($script:ticks -ge 3); Value = $script:ticks } } -TimeoutSeconds 600 -IntervalSeconds 60 -Sleep $fakeSleep -Clock $fakeClock
+    Assert-True (-not $free.TimedOut) 'na het wissen van het einde geldt alleen de eigen limiet weer'
 }
 
 Write-TestSummary

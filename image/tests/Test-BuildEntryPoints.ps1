@@ -86,6 +86,43 @@ function Get-ScriptAst {
     return $ast
 }
 
+# Een kopie van de bouwstenen in een tijdelijke git-repository met een commit, en een nep-bicep op het pad.
+function New-TestRepository {
+    param([Parameter(Mandatory)] [string] $Workspace)
+
+    $repo = Join-Path $Workspace 'repo'
+    New-Item -ItemType Directory -Path (Join-Path $repo 'image') -Force | Out-Null
+    foreach ($folder in 'bicep', 'build', 'config', 'packs', 'payload', 'policy', 'schemas', 'tools') {
+        $source = Join-Path $imageRoot $folder
+        if (Test-Path -LiteralPath $source) {
+            Copy-Item -LiteralPath $source -Destination (Join-Path $repo "image\$folder") -Recurse
+        }
+    }
+
+    # Bicep zelf is getest in Test-BuildBicep.ps1. Hier staat een nep-bicep op het pad, zodat het script zonder Bicep draait.
+    $shims = Join-Path $Workspace 'shims'
+    New-Item -ItemType Directory -Path $shims | Out-Null
+    [IO.File]::WriteAllText((Join-Path $shims 'bicep.cmd'), "@echo off`r`necho {}>`"%~4`"`r`nexit /b 0`r`n")
+
+    # Een vaste, onschuldige identiteit voor de testcommit (gereserveerd domein, RFC 2606).
+    $testMail = 'test' + '@' + 'example.com'
+    $git = { param([string[]] $GitArguments) Invoke-ChildProcess -FilePath 'git' -Arguments (@('-c', 'commit.gpgsign=false', '-C', $repo) + $GitArguments) }
+    foreach ($step in @(
+            @('init', '-q'),
+            @('config', 'core.autocrlf', 'false'),
+            @('config', 'user.email', $testMail),
+            @('config', 'user.name', 'RISE test'),
+            @('add', '-A'),
+            @('commit', '-q', '-m', 'test'))) {
+        $answer = & $git $step
+        Assert-Equal 0 $answer.ExitCode "git $($step[0]) slaagt: $($answer.Text)"
+    }
+    $head = ((& $git @('rev-parse', 'HEAD')).Output -join '').Trim()
+    Assert-True ($head -match '^[0-9a-f]{40}$') 'de testrepository heeft een commit'
+
+    return [pscustomobject]@{ Repo = $repo; Head = $head; Shims = $shims; Script = (Join-Path $repo 'image\build\Invoke-ImageBuild.ps1') }
+}
+
 Invoke-ImageTest -Name 'Scripts: wat met dot-sourcing wordt geladen heeft geen param-blok en geen variabele met de naam van een parameter' -Action {
     $files = @(Get-ChildItem -LiteralPath (Join-Path $imageRoot 'build') -Filter '*.ps1' -File) +
         @(Get-ChildItem -LiteralPath (Join-Path $imageRoot 'build\vm') -Filter '*.ps1' -File) +
@@ -152,37 +189,11 @@ Invoke-ImageTest -Name 'Scripts: Invoke-ImageBuild.ps1 draait als eigen proces e
     }
     $workspace = New-TestWorkspace
     try {
-        $repo = Join-Path $workspace 'repo'
-        New-Item -ItemType Directory -Path (Join-Path $repo 'image') -Force | Out-Null
-        foreach ($folder in 'bicep', 'build', 'config', 'packs', 'payload', 'policy', 'schemas', 'tools') {
-            $source = Join-Path $imageRoot $folder
-            if (Test-Path -LiteralPath $source) {
-                Copy-Item -LiteralPath $source -Destination (Join-Path $repo "image\$folder") -Recurse
-            }
-        }
-
-        # Bicep zelf is getest in Test-BuildBicep.ps1. Hier staat een nep-bicep op het pad, zodat het script zonder Bicep draait.
-        $shims = Join-Path $workspace 'shims'
-        New-Item -ItemType Directory -Path $shims | Out-Null
-        [IO.File]::WriteAllText((Join-Path $shims 'bicep.cmd'), "@echo off`r`necho {}>`"%~4`"`r`nexit /b 0`r`n")
-
-        # Een vaste, onschuldige identiteit voor de testcommit (gereserveerd domein, RFC 2606).
-        $testMail = 'test' + '@' + 'example.com'
-        $git = { param([string[]] $GitArguments) Invoke-ChildProcess -FilePath 'git' -Arguments (@('-c', 'commit.gpgsign=false', '-C', $repo) + $GitArguments) }
-        foreach ($step in @(
-                @('init', '-q'),
-                @('config', 'core.autocrlf', 'false'),
-                @('config', 'user.email', $testMail),
-                @('config', 'user.name', 'RISE test'),
-                @('add', '-A'),
-                @('commit', '-q', '-m', 'test'))) {
-            $answer = & $git $step
-            Assert-Equal 0 $answer.ExitCode "git $($step[0]) slaagt: $($answer.Text)"
-        }
-        $head = ((& $git @('rev-parse', 'HEAD')).Output -join '').Trim()
-        Assert-True ($head -match '^[0-9a-f]{40}$') 'de testrepository heeft een commit'
-
-        $script = Join-Path $repo 'image\build\Invoke-ImageBuild.ps1'
+        $setup = New-TestRepository -Workspace $workspace
+        $repo = $setup.Repo
+        $head = $setup.Head
+        $shims = $setup.Shims
+        $script = $setup.Script
         $work = Join-Path $workspace 'work'
         $common = @('-File', $script, '-Config', 'image/config/rise-test.json', '-Repository', 'tinodo/rise', '-RunId', '1234567890', '-WorkDirectory', $work)
 
@@ -214,6 +225,131 @@ Invoke-ImageTest -Name 'Scripts: Invoke-ImageBuild.ps1 draait als eigen proces e
     }
 }
 
+Invoke-ImageTest -Name 'Scripts: Invoke-ImageBuild.ps1 -Mode check draait als eigen proces en leest en valideert alleen' -Action {
+    if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
+        'SKIP: git ontbreekt op deze machine.' | Out-Host
+        return
+    }
+    $workspace = New-TestWorkspace
+    try {
+        $setup = New-TestRepository -Workspace $workspace
+
+        # Een nep-az op het pad: elk soort opdracht van de controle krijgt een vast antwoord en elke aanroep wordt opgeschreven.
+        $lines = @(
+            '@echo off',
+            'echo %* >>"%~dp0calls.txt"',
+            'if /i "%~1"=="group" if /i "%~2"=="list" goto list',
+            'if /i "%~1"=="group" if /i "%~2"=="show" goto show',
+            'if /i "%~1"=="provider" goto provider',
+            'if /i "%~1"=="lock" goto lock',
+            'if /i "%~1"=="deployment" goto validate',
+            'exit /b 1',
+            ':list',
+            'echo ["rg-andere"]',
+            'exit /b 0',
+            ':show',
+            'if /i "%~4"=="rg-rise-aibnet" goto shownet',
+            'if /i "%~4"=="rg-rise-aib-we" goto showidentity',
+            'echo {"name":"%~4","managedBy":null,"tags":{"rise-owner":"rise","workload":"rise","rise-purpose":"gallery"}}',
+            'exit /b 0',
+            ':shownet',
+            'echo {"name":"rg-rise-aibnet","managedBy":null,"tags":{"rise-owner":"rise","workload":"rise","rise-purpose":"image-network"}}',
+            'exit /b 0',
+            ':showidentity',
+            'echo {"name":"rg-rise-aib-we","managedBy":null,"tags":{"rise-owner":"rise","workload":"rise"}}',
+            'exit /b 0',
+            ':provider',
+            'echo Registered',
+            'exit /b 0',
+            ':lock',
+            'echo []',
+            'exit /b 0',
+            ':validate',
+            'exit /b 0')
+        [IO.File]::WriteAllText((Join-Path $setup.Shims 'az.cmd'), (($lines -join "`r`n") + "`r`n"))
+        $calls = Join-Path $setup.Shims 'calls.txt'
+        $summaryFile = Join-Path $workspace 'summary.md'
+        $environment = @{ AZURE_SUBSCRIPTION_ID = $subscription; GITHUB_STEP_SUMMARY = $summaryFile; RISE_DISK_CONTROLLERS = $null }
+        $work = Join-Path $workspace 'work'
+        $arguments = @('-File', $setup.Script, '-Config', 'image/config/rise-test.json', '-Repository', 'tinodo/rise', '-RunId', '1234567890',
+            '-WorkDirectory', $work, '-Ref', 'refs/heads/main', '-Mode', 'check')
+
+        $run = Invoke-ChildPwsh -Arguments ($arguments + @('-CommitSha', $setup.Head)) -Environment $environment -PathPrefix $setup.Shims
+        Assert-Equal 0 $run.ExitCode "de controle slaagt: $($run.Text)"
+        Assert-True ($run.Text -match 'De controle is geslaagd\. Gelukt: 14, niet beantwoord: 0 \(van 14 controles\)\. Er is niets gemaakt') 'het log meldt de uitkomst'
+        Assert-True (-not (Test-Path -LiteralPath $work)) 'de werkmap is opgeruimd'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match 'Uitkomst: gelukt\.' -and $summary -match 'RISE-BUDGET vms=0 eur=0\.00') 'de samenvatting meldt dat er niets is gemaakt'
+
+        $recorded = @(Get-Content -LiteralPath $calls)
+        Assert-Equal 19 $recorded.Count 'een leescontrole, zeven providers, vier groepen, drie sloten en vier validaties'
+        foreach ($line in $recorded) {
+            Assert-True ($line -match "--subscription $subscription") "elke aanroep heeft --subscription: $line"
+            Assert-True ($line -match '--only-show-errors') "elke aanroep heeft --only-show-errors: $line"
+            Assert-True ($line -match '^\s*(group (list|show)|provider show|lock list|deployment group validate)\b') "alleen lezen en valideren: $line"
+            Assert-True ($line -notmatch '\b(create|delete|run|restart|cancel|update|invoke|login|account)\b') "niets dat iets maakt of wijzigt: $line"
+        }
+        Assert-Equal 4 @($recorded | Where-Object { $_ -match '^\s*deployment group validate\b' }).Count 'vier validaties'
+        Assert-Equal 1 @($recorded | Where-Object { $_ -match '^\s*group list\b' }).Count 'een leescontrole van het subscription'
+        Assert-True (($run.Text + $summary) -notmatch '(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') 'geen ID''s in het log en de samenvatting'
+
+        Remove-Item -LiteralPath $calls -Force
+        Remove-Item -LiteralPath $summaryFile -Force
+        $run = Invoke-ChildPwsh -Arguments ($arguments + @('-CommitSha', ('b' * 40))) -Environment $environment -PathPrefix $setup.Shims
+        Assert-Refused -Run $run -Pattern 'De controle is mislukt\. Mislukte controles \(1 van 8\)' -Message 'een andere commit dan de uitgecheckte wordt ook in de controle geweigerd'
+        Assert-True (-not (Test-Path -LiteralPath $calls)) 'bij een mislukte controle van de run gaat er geen az-aanroep uit'
+        Assert-True ((Get-Content -LiteralPath $summaryFile -Raw) -match 'niets in Azure gelezen of gevalideerd') 'de samenvatting staat er toch'
+
+        $run = Invoke-ChildPwsh -Arguments ($arguments[0..($arguments.Count - 2)] + @('verwijder', '-CommitSha', $setup.Head)) -Environment $environment -PathPrefix $setup.Shims
+        Assert-True ($run.ExitCode -ne 0) 'een onbekende modus wordt geweigerd'
+        Assert-True (-not (Test-Path -LiteralPath $calls)) 'en er gaat niets naar Azure'
+    }
+    finally {
+        Remove-TestWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'Scripts: Add-LogMask.ps1 zet maskers voor de ID''s in elke vorm en drukt verder niets af' -Action {
+    $script = Join-Path $imageRoot 'build\Add-LogMask.ps1'
+    # De ID's worden opgebouwd: zo staat er geen ID in de repository.
+    $client = ('AAAAAAAA', 'BBBB', 'CCCC', 'DDDD', 'EEEEEEEEEEEE') -join '-'
+    $tenant = ('11111111', '2222', '3333', '4444', '555555555555') -join '-'
+    $subscriptionValue = ('abcdef01', '2345', '6789', 'abcd', 'ef0123456789') -join '-'
+    $environment = @{ RISE_ID_CLIENT = $client; RISE_ID_TENANT = $tenant; RISE_ID_SUBSCRIPTION = $subscriptionValue }
+    # De runner van GitHub start een stap met -Command; zo leest PowerShell de komma's als een lijst.
+    $command = "& '$script' -EnvironmentVariable RISE_ID_CLIENT, RISE_ID_TENANT, RISE_ID_SUBSCRIPTION"
+
+    $run = Invoke-ChildPwsh -Arguments @('-Command', $command) -Environment $environment
+    Assert-Equal 0 $run.ExitCode "het script slaagt: $($run.Text)"
+    $masks = @($run.Output | Where-Object { $_ -like '::add-mask::*' } | ForEach-Object { $_.Substring('::add-mask::'.Length) })
+    $others = @($run.Output | Where-Object { $_ -notlike '::add-mask::*' })
+    foreach ($expected in @(
+            $client, $client.ToLowerInvariant(), $client.Replace('-', ''), $client.Replace('-', '').ToLowerInvariant(),
+            $tenant, $tenant.Replace('-', ''),
+            $subscriptionValue, $subscriptionValue.ToUpperInvariant(), $subscriptionValue.Replace('-', ''), $subscriptionValue.Replace('-', '').ToUpperInvariant())) {
+        Assert-True ($masks -contains $expected) 'een vorm van een ID heeft een masker'
+    }
+    Assert-Equal @($masks | Select-Object -Unique).Count $masks.Count 'elke vorm een keer'
+    Assert-Equal 1 $others.Count 'behalve de maskers is er een regel uitvoer'
+    Assert-True ($others[0] -match '^Maskers gezet voor 3 waarden \(\d+ vormen\)\.$') 'die regel noemt alleen aantallen'
+    foreach ($value in $client, $tenant, $subscriptionValue) {
+        Assert-True ($others[0] -notmatch [regex]::Escape($value)) 'geen waarde in de regel die geen masker is'
+    }
+
+    $partial = @{ RISE_ID_CLIENT = $client; RISE_ID_TENANT = ''; RISE_ID_SUBSCRIPTION = $subscriptionValue }
+    $run = Invoke-ChildPwsh -Arguments @('-Command', $command) -Environment $partial
+    Assert-Refused -Run $run -Pattern 'RISE_ID_TENANT.*AZURE_CLIENT_ID, AZURE_TENANT_ID en AZURE_SUBSCRIPTION_ID' -Message 'een leeg geheim stopt de stap en de melding noemt de variabele'
+    $errors = @($run.Output | Where-Object { $_ -notlike '::add-mask::*' })
+    foreach ($line in $errors) {
+        foreach ($value in $client, $tenant, $subscriptionValue) {
+            Assert-True ($line -notmatch [regex]::Escape($value)) 'een regel die geen masker is, bevat geen waarde'
+        }
+    }
+
+    $multi = @{ RISE_ID_CLIENT = "$client`n$tenant"; RISE_ID_TENANT = $tenant; RISE_ID_SUBSCRIPTION = $subscriptionValue }
+    Assert-Refused -Run (Invoke-ChildPwsh -Arguments @('-Command', $command) -Environment $multi) -Pattern 'RISE_ID_CLIENT' -Message 'een waarde met meer dan een regel wordt geweigerd'
+}
+
 Invoke-ImageTest -Name 'Scripts: Invoke-ImageCleanup.ps1 draait als eigen proces en geeft elke az-aanroep het abonnement mee' -Action {
     $workspace = New-TestWorkspace
     try {
@@ -223,9 +359,13 @@ Invoke-ImageTest -Name 'Scripts: Invoke-ImageCleanup.ps1 draait als eigen proces
         $lines = @(
             '@echo off',
             'echo %* >>"%~dp0calls.txt"',
+            'if /i "%~1"=="group" if /i "%~2"=="show" goto show',
             'if /i "%~1"=="group" if /i "%~2"=="exists" goto exists',
             'if /i "%~1"=="group" if /i "%~2"=="list" goto list',
             'exit /b 1',
+            ':show',
+            'echo ERROR: (ResourceGroupNotFound) Resource group could not be found. 1>&2',
+            'exit /b 3',
             ':exists',
             'echo false',
             'exit /b 0',

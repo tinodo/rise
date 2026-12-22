@@ -11,6 +11,8 @@ param(
     [string] $Class = 'all',
     [string] $Root = 'C:\RISE',
     [string] $StagingRoot = 'C:\RISE-build',
+    [string[]] $SkipBuildFolder = @(),
+    [switch] $Clean,
     [switch] $RemoveBuildScripts,
     [switch] $SkipAcl,
     [scriptblock] $Downloader
@@ -25,6 +27,12 @@ $ErrorActionPreference = 'Stop'
 #
 # De doelpaden in het manifest beginnen met C:\RISE\ of C:\RISE-build\. -Root en -StagingRoot verleggen die
 # mappen, voor de tests.
+#
+# -SkipBuildFolder slaat mappen onder de bouwmap over (de bestanden eronder komen niet in de selectie), bijvoorbeeld vm en packs.
+# -Clean verwijdert eerst, voor elk gekozen doelpad, de eerste map of het eerste bestand onder de doelmap (bin, probe.ps1, packs,
+# shell, policy, config.json) en haalt daarna alles opnieuw op. Zo blijft er niets staan wat een pakket heeft toegevoegd of
+# aangepast. -RemoveBuildScripts verwijdert de mappen vm en packs onder de bouwmap; het sjabloon gebruikt het niet meer, want de
+# bouwmap gaat pas weg in de lockdown.
 
 function Write-RiseLine {
     param([string] $Text)
@@ -167,6 +175,31 @@ function Get-RiseWindowsBuild {
     return $build + $revision
 }
 
+# Een doelpad onder C:\RISE-build in een map die -SkipBuildFolder noemt?
+function Test-RiseSkippedTarget {
+    param([string] $Target, [string[]] $Folder)
+
+    if ($Target -notmatch '^C:\\RISE-build\\') {
+        return $false
+    }
+    $first = $Target.Substring('C:\RISE-build\'.Length).Split('\')[0]
+    foreach ($name in $Folder) {
+        if ($first -ieq $name) {
+            return $true
+        }
+    }
+    return $false
+}
+
+# De eerste map of het eerste bestand onder de doelmap waarin een doelpad ligt (volledig pad).
+function Get-RiseCleanRoot {
+    param([string] $FullTarget, [string] $Base)
+
+    $baseFull = [System.IO.Path]::GetFullPath($Base).TrimEnd('\')
+    $relative = $FullTarget.Substring($baseFull.Length + 1)
+    return Join-Path $baseFull $relative.Split('\')[0]
+}
+
 if ([string]::IsNullOrWhiteSpace($CommitSha) -or $CommitSha -notmatch '^[0-9a-f]{40}$') {
     throw 'Geef -CommitSha mee: een volledige commit-SHA van 40 kleine hexadecimale tekens, geen branchnaam.'
 }
@@ -181,6 +214,11 @@ if ([string]::IsNullOrWhiteSpace($ManifestPath) -eq [string]::IsNullOrWhiteSpace
 }
 if ($ImageVersion -ne '' -and $ImageVersion -notmatch '^[0-9]{4}\.[0-9]{1,2}\.[0-9]+$') {
     throw 'De imageversie heeft de vorm jjjj.m.n.'
+}
+foreach ($folderName in $SkipBuildFolder) {
+    if ($folderName -notmatch '^[A-Za-z0-9_-]+$') {
+        throw "Ongeldige mapnaam bij -SkipBuildFolder: $folderName"
+    }
 }
 
 $download = $Downloader
@@ -225,16 +263,32 @@ finally {
 Assert-RiseManifest -Manifest $manifest -ExpectedCommit $CommitSha
 
 $selected = @($manifest.files | Where-Object { $Class -eq 'all' -or $_.class -eq $Class })
-Write-RiseLine "Manifest: $(@($manifest.files).Count) bestanden, $($selected.Count) voor class $Class."
+if ($SkipBuildFolder.Count -gt 0) {
+    $selected = @($selected | Where-Object { -not (Test-RiseSkippedTarget -Target $_.target -Folder $SkipBuildFolder) })
+}
+Write-RiseLine "Manifest: $(@($manifest.files).Count) bestanden, $($selected.Count) voor class $Class$(if ($SkipBuildFolder.Count -gt 0) { ', zonder de mappen ' + ($SkipBuildFolder -join ', ') + ' onder de bouwmap' })."
 
 $plan = @()
 foreach ($file in $selected) {
     $target = Resolve-RiseTarget -Target $file.target -RuntimeRoot $Root -BuildRoot $StagingRoot
     $url = "https://raw.githubusercontent.com/$Repository/$CommitSha/$($file.source)"
-    $plan += [pscustomobject]@{ Source = $file.source; Url = $url; Target = $target; Sha256 = $file.sha256 }
+    $isBuild = $file.target -match '^C:\\RISE-build\\'
+    $plan += [pscustomobject]@{ Source = $file.source; Url = $url; Target = $target; Sha256 = $file.sha256; IsBuild = $isBuild }
+}
+
+$cleanPaths = @()
+if ($Clean) {
+    foreach ($item in $plan) {
+        $base = if ($item.IsBuild) { $StagingRoot } else { $Root }
+        $cleanPaths += Get-RiseCleanRoot -FullTarget $item.Target -Base $base
+    }
+    $cleanPaths = @($cleanPaths | Select-Object -Unique)
 }
 
 if (-not $Apply) {
+    foreach ($path in $cleanPaths) {
+        Write-RiseLine "PLAN: $path verwijderen en opnieuw ophalen (-Clean)"
+    }
     foreach ($item in $plan) {
         Write-RiseLine "PLAN: $($item.Source) -> $($item.Target)"
     }
@@ -248,6 +302,13 @@ if (-not $Apply) {
 foreach ($directory in @($Root, $StagingRoot)) {
     if (-not (Test-Path -LiteralPath $directory)) {
         New-Item -ItemType Directory -Path $directory | Out-Null
+    }
+}
+
+foreach ($path in $cleanPaths) {
+    if (Test-Path -LiteralPath $path) {
+        Remove-Item -LiteralPath $path -Recurse -Force
+        Write-RiseLine "OK: $path verwijderd (-Clean)"
     }
 }
 

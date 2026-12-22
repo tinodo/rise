@@ -1,0 +1,962 @@
+Set-StrictMode -Version Latest
+
+. (Join-Path $PSScriptRoot 'ImageBuild.Azure.ps1')
+
+# De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
+# de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
+# Alles in Azure loopt via Invoke-AzSafe. Er komen geen ID's in het log en het wachtwoord van de VM wordt afgeschermd.
+
+$script:RunCommandFolder = Join-Path $PSScriptRoot 'runcommand'
+$script:RunCommandCounter = 0
+$script:ProbeSchemaFile = Join-Path $script:ImageBuildImageRoot 'schemas\probe.schema.json'
+$script:AcceptanceSchemaFile = Join-Path $script:ImageBuildImageRoot 'schemas\acceptance-result.schema.json'
+$script:ProbeScript = 'C:\RISE\probe.ps1'
+$script:AcceptanceScript = 'C:\RISE\bin\acceptance.ps1'
+$script:AcceptanceOutcomes = @('blocked', 'allowed', 'absent', 'error')
+
+# Run Command geeft hoogstens 4096 bytes terug. Een stuk van het bewijs is daarom hoogstens 3000 tekens.
+$script:EvidenceChunkChars = 3000
+$script:EvidenceMaxChars = 180000
+$script:EvidenceMaxXmlChars = 64000000
+$script:EvidenceRetries = 3
+
+$script:ReplicationTimeoutMinutes = 30
+$script:AgentTimeoutMinutes = 20
+$script:ProbeIntervalSeconds = 30
+$script:StablePolls = 3
+
+function Format-Minute {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [double] $Seconds
+    )
+
+    return ([math]::Round($Seconds / 60.0, 1)).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-RunCommandScriptText {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $file = Join-Path $script:RunCommandFolder $Name
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        throw "Het script $Name voor de VM ontbreekt in image/build/runcommand."
+    }
+    return (Get-Content -LiteralPath $file -Raw)
+}
+
+# Het antwoord van Run Command is JSON met een lijst value. Het item met StdOut in de code bevat de uitvoer van het script,
+# het item met StdErr de foutuitvoer.
+function ConvertFrom-RunCommandResult {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Raw
+    )
+
+    $stdout = ''
+    $stderr = ''
+    $parsed = $false
+    if (-not [string]::IsNullOrWhiteSpace($Raw)) {
+        $document = $null
+        try {
+            $document = $Raw | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            $document = $null
+        }
+        if ($null -ne $document) {
+            foreach ($item in @(Get-OptionalProperty -InputObject $document -Name 'value' -Default @())) {
+                $code = [string] (Get-OptionalProperty -InputObject $item -Name 'code' -Default '')
+                $message = [string] (Get-OptionalProperty -InputObject $item -Name 'message' -Default '')
+                if ($code -match 'StdOut') {
+                    $stdout = $message
+                    $parsed = $true
+                }
+                elseif ($code -match 'StdErr') {
+                    $stderr = $message
+                }
+            }
+        }
+    }
+    return [pscustomobject]@{ Parsed = $parsed; StdOut = $stdout.Trim(); StdErr = $stderr.Trim() }
+}
+
+# Voert een script uit op de VM met Run Command (als SYSTEM). De scripttekst gaat via een bestand in de werkmap (--scripts @bestand),
+# zodat er geen aanhalingstekens van de shell in de weg zitten. Success is alleen true als az slaagde en het antwoord een StdOut heeft.
+function Invoke-AzVmRunCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $VmName,
+
+        [Parameter(Mandatory)]
+        [string] $ScriptText,
+
+        [Parameter(Mandatory)]
+        [string] $WorkDirectory,
+
+        [string] $Description = 'script op de VM uitvoeren'
+    )
+
+    $folder = Join-Path $WorkDirectory 'runcommand'
+    New-Item -ItemType Directory -Force -Path $folder | Out-Null
+    $script:RunCommandCounter++
+    $file = Join-Path $folder ('script-{0:D4}.ps1' -f $script:RunCommandCounter)
+    [IO.File]::WriteAllText($file, $ScriptText, [Text.UTF8Encoding]::new($false))
+    try {
+        $answer = Invoke-AzSafe -Arguments @(
+            'vm', 'run-command', 'invoke', '--resource-group', $ResourceGroup, '--name', $VmName,
+            '--command-id', 'RunPowerShellScript', '--scripts', "@$file", '--output', 'json') `
+            -AllowFailure -Quiet -Description $Description
+    }
+    finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $answer.Success) {
+        return [pscustomobject]@{ Success = $false; StdOut = ''; StdErr = ''; Detail = (Get-ShortText -Text $answer.SafeError) }
+    }
+    $result = ConvertFrom-RunCommandResult -Raw $answer.Raw
+    $detail = if ($result.Parsed) { '' } else { 'het antwoord van Run Command bevat geen StdOut' }
+    return [pscustomobject]@{ Success = $result.Parsed; StdOut = $result.StdOut; StdErr = $result.StdErr; Detail = $detail }
+}
+
+function Invoke-TimedStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [System.Collections.Generic.List[object]] $Steps,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [scriptblock] $Action,
+
+        [Parameter(Mandatory)]
+        [scriptblock] $Clock
+    )
+
+    $started = & $Clock
+    try {
+        return (& $Action)
+    }
+    finally {
+        $Steps.Add([pscustomobject]@{ Name = $Name; Seconds = [int] ((& $Clock) - $started).TotalSeconds })
+    }
+}
+
+# --- De probe ---
+
+# De omvang van een tekst van de VM, voor een melding: de tekst zelf is vrije tekst en komt niet in het log.
+function Get-OutputShape {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return 'leeg'
+    }
+    $lineCount = @($Text -split "`r?`n" | Where-Object { $_.Trim() }).Count
+    return "$($Text.Length) tekens in $lineCount regel(s)"
+}
+
+# Waar in het document een fout tegen het schema zit, als pad (bij /results/naam). De rest van de melding van Test-Json kan waarden uit
+# het document bevatten en blijft weg.
+function Get-SchemaErrorLocation {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Message
+    )
+
+    $match = [regex]::Match([string] $Message, " at '(?<path>/[A-Za-z0-9_/.\[\]-]{0,100})'")
+    if ($match.Success) {
+        return " (bij $($match.Groups['path'].Value))"
+    }
+    return ''
+}
+
+function Get-JsonDocumentText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $null
+    }
+    $first = $Text.IndexOf('{')
+    $last = $Text.LastIndexOf('}')
+    if ($first -lt 0 -or $last -le $first) {
+        return $null
+    }
+    return $Text.Substring($first, $last - $first + 1)
+}
+
+# Het resultaat van de probe volgt probe.schema.json. Een afgekapt, ontbrekend of ongeldig resultaat is niet geldig.
+function ConvertFrom-ProbeOutput {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    $json = Get-JsonDocumentText -Text $Text
+    if ($null -eq $json) {
+        return [pscustomobject]@{ Valid = $false; Probe = $null; Problem = 'de uitvoer van de probe bevat geen JSON-document'; Shape = (Get-OutputShape -Text $Text) }
+    }
+    $check = Test-JsonAgainstSchema -Json $json -SchemaFile $script:ProbeSchemaFile
+    if (-not $check.Valid) {
+        $detail = if (@($check.Errors).Count -gt 0) { Get-SchemaErrorLocation -Message @($check.Errors)[0] } else { '' }
+        return [pscustomobject]@{ Valid = $false; Probe = $null; Problem = "de uitvoer van de probe volgt probe.schema.json niet$detail"; Shape = (Get-OutputShape -Text $Text) }
+    }
+    return [pscustomobject]@{ Valid = $true; Probe = ($json | ConvertFrom-Json); Problem = ''; Shape = '' }
+}
+
+# ready, daarna de toestanden waarin de pipeline nog wacht of herstart, en not-ready voor een eindtoestand die niet klopt.
+function Get-ProbeKind {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Probe
+    )
+
+    $reasons = @($Probe.reasons)
+    if ($Probe.ready -eq $true) {
+        return 'ready'
+    }
+    if ($reasons -contains 'first-boot-incomplete') {
+        return 'first-boot-incomplete'
+    }
+    if ($reasons -contains 'reboot-pending') {
+        return 'reboot-pending'
+    }
+    if ($reasons -contains 'probe-error') {
+        return 'probe-error'
+    }
+    return 'not-ready'
+}
+
+function Invoke-ProbeOnce {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -ScriptText $script:ProbeScript `
+        -WorkDirectory $Session.WorkDirectory -Description 'probe uitvoeren'
+    if (-not $run.Success) {
+        return [pscustomobject]@{ Kind = 'unreachable'; Probe = $null; Detail = $run.Detail }
+    }
+    $parsed = ConvertFrom-ProbeOutput -Text $run.StdOut
+    if (-not $parsed.Valid) {
+        # De tekst die de VM teruggaf wordt niet getoond: het is vrije tekst van een VM in het subscription. Alleen de omvang telt.
+        $detail = "$($parsed.Problem) (uitvoer: $($parsed.Shape); foutuitvoer: $(Get-OutputShape -Text $run.StdErr); de tekst zelf wordt niet getoond)"
+        return [pscustomobject]@{ Kind = 'invalid'; Probe = $null; Detail = $detail }
+    }
+    return [pscustomobject]@{ Kind = (Get-ProbeKind -Probe $parsed.Probe); Probe = $parsed.Probe; Detail = '' }
+}
+
+# Pollt de probe tot ze ready zegt, een herstart vraagt of (bij een eindtoestand die niet klopt) niet meer verandert, of tot de limiet.
+# In de modus audit is elke toestand zonder first-boot-incomplete, reboot-pending en probe-error een eindtoestand: er blokkeert dan
+# niets en de redenen worden alleen gemeld. In de modus enforced telt not-ready pas als eindtoestand na een aantal polls achter elkaar.
+function Wait-ProbeResult {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [int] $TimeoutMinutes,
+
+        [int] $IntervalSeconds = $script:ProbeIntervalSeconds,
+
+        [int] $StablePolls = $script:StablePolls
+    )
+
+    $state = [pscustomobject]@{ Polls = 0; Stable = 0; Unreachable = 0; Invalid = 0; LastProbe = $null }
+    $poll = {
+        param($Session, $State, $StablePolls)
+
+        $one = Invoke-ProbeOnce -Session $Session
+        $State.Polls++
+        if ($null -ne $one.Probe) { $State.LastProbe = $one.Probe }
+        if ($one.Kind -eq 'unreachable') { $State.Unreachable++ }
+        if ($one.Kind -eq 'invalid') { $State.Invalid++ }
+        if ($one.Kind -eq 'not-ready') { $State.Stable++ } else { $State.Stable = 0 }
+
+        $text = if ($null -ne $one.Probe) { "redenen: $(if (@($one.Probe.reasons).Count -gt 0) { @($one.Probe.reasons) -join ', ' } else { 'geen' })" } else { $one.Detail }
+        Write-SafeLine "  probe $($State.Polls): $($one.Kind); $text"
+
+        $done = $false
+        if ($one.Kind -in 'ready', 'reboot-pending') {
+            $done = $true
+        }
+        elseif ($one.Kind -eq 'not-ready') {
+            $done = ($Session.Mode -eq 'audit') -or ($State.Stable -ge $StablePolls)
+        }
+        [pscustomobject]@{ Done = $done; Value = $one }
+    }
+    $wait = Invoke-WithPolling -Probe $poll -ProbeArgument @($Session, $state, $StablePolls) -TimeoutSeconds ($TimeoutMinutes * 60) `
+        -IntervalSeconds $IntervalSeconds -Sleep $Session.Sleep -Clock $Session.Clock
+    return [pscustomobject]@{
+        TimedOut = $wait.TimedOut
+        Kind = [string] $wait.Value.Kind
+        Probe = $state.LastProbe
+        Detail = [string] $wait.Value.Detail
+        Polls = $state.Polls
+        Unreachable = $state.Unreachable
+        Invalid = $state.Invalid
+        WaitedSeconds = $wait.WaitedSeconds
+    }
+}
+
+# --- De aanvalstest ---
+
+# Het resultaat volgt acceptance-result.schema.json (dat schrijft de eigenaar van de VM-kant). Daarnaast controleert deze functie de
+# verplichte velden zelf. Een afgekapt, ontbrekend of ongeldig resultaat is niet geldig.
+function ConvertFrom-AcceptanceOutput {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    $json = Get-JsonDocumentText -Text $Text
+    if ($null -eq $json) {
+        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = 'de uitvoer van de aanvalstest bevat geen JSON-document'; Shape = (Get-OutputShape -Text $Text) }
+    }
+    $problem = ''
+    if (Test-Path -LiteralPath $script:AcceptanceSchemaFile -PathType Leaf) {
+        $check = Test-JsonAgainstSchema -Json $json -SchemaFile $script:AcceptanceSchemaFile
+        if (-not $check.Valid) {
+            $problem = 'de uitvoer van de aanvalstest volgt acceptance-result.schema.json niet'
+            if (@($check.Errors).Count -gt 0) { $problem += Get-SchemaErrorLocation -Message @($check.Errors)[0] }
+        }
+    }
+    $document = $null
+    if (-not $problem) {
+        try {
+            $document = $json | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            $problem = 'de uitvoer van de aanvalstest is geen geldige JSON'
+        }
+    }
+    if (-not $problem) {
+        $results = Get-OptionalProperty -InputObject $document -Name 'results'
+        $badOutcome = $false
+        if ($null -ne $results) {
+            foreach ($property in $results.PSObject.Properties) {
+                if ($script:AcceptanceOutcomes -cnotcontains [string] $property.Value) { $badOutcome = $true }
+            }
+        }
+        if ((Get-OptionalProperty -InputObject $document -Name 'schema') -ne 1 -or
+            (Get-OptionalProperty -InputObject $document -Name 'pass') -isnot [bool] -or
+            (Get-OptionalProperty -InputObject $document -Name 'cleanup') -isnot [bool] -or
+            (Get-OptionalProperty -InputObject $document -Name 'setup') -isnot [string] -or
+            $null -eq $results -or $badOutcome -or
+            $null -eq $document.PSObject.Properties['unexpected'] -or
+            $document.PSObject.Properties['unexpected'].Value -isnot [array]) {
+            $problem = 'de uitvoer van de aanvalstest mist een verplicht veld of heeft een onbekende uitkomst'
+        }
+    }
+    if ($problem) {
+        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = $problem; Shape = (Get-OutputShape -Text $Text) }
+    }
+    return [pscustomobject]@{ Valid = $true; Result = $document; Problem = ''; Shape = '' }
+}
+
+function Invoke-AcceptanceRun {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -ScriptText $script:AcceptanceScript `
+        -WorkDirectory $Session.WorkDirectory -Description 'aanvalstest uitvoeren'
+    if (-not $run.Success) {
+        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = "Run Command gaf geen antwoord: $($run.Detail)" }
+    }
+    $parsed = ConvertFrom-AcceptanceOutput -Text $run.StdOut
+    if (-not $parsed.Valid) {
+        $detail = "$($parsed.Problem) (uitvoer: $($parsed.Shape); foutuitvoer: $(Get-OutputShape -Text $run.StdErr); de tekst zelf wordt niet getoond)"
+        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = $detail }
+    }
+    return [pscustomobject]@{ Valid = $true; Result = $parsed.Result; Problem = '' }
+}
+
+# --- Wachten op Azure ---
+
+function Get-AzImageVersionReplication {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $GalleryName,
+
+        [Parameter(Mandatory)]
+        [string] $ImageDefinition,
+
+        [Parameter(Mandatory)]
+        [string] $Version,
+
+        [Parameter(Mandatory)]
+        [string] $Region
+    )
+
+    $answer = Invoke-AzSafe -Arguments @(
+        'sig', 'image-version', 'show', '--resource-group', $ResourceGroup, '--gallery-name', $GalleryName,
+        '--gallery-image-definition', $ImageDefinition, '--gallery-image-version', $Version,
+        '--expand', 'ReplicationStatus', '--query', 'replicationStatus', '--output', 'json') `
+        -AllowFailure -Quiet -Description 'replicatie van de imageversie lezen'
+    if (-not $answer.Success) {
+        return [pscustomobject]@{ State = 'unreadable'; Aggregated = ''; Region = '' }
+    }
+    $status = ConvertFrom-AzJson -Raw $answer.Raw
+    if ($null -eq $status) {
+        return [pscustomobject]@{ State = 'not-reported'; Aggregated = ''; Region = '' }
+    }
+    $aggregated = [string] (Get-AzObjectValue -InputObject $status -Name 'aggregatedState')
+    $regionState = ''
+    foreach ($entry in @(Get-AzObjectValue -InputObject $status -Name 'summary')) {
+        if ($null -eq $entry) { continue }
+        $name = (([string] (Get-AzObjectValue -InputObject $entry -Name 'region')) -replace '\s', '').ToLowerInvariant()
+        if ($name -eq $Region.ToLowerInvariant()) {
+            $regionState = [string] (Get-AzObjectValue -InputObject $entry -Name 'state')
+        }
+    }
+    $state = 'pending'
+    if ($regionState -eq 'Failed' -or ($regionState -eq '' -and $aggregated -eq 'Failed')) {
+        $state = 'failed'
+    }
+    elseif ($regionState -eq 'Completed' -or ($regionState -eq '' -and $aggregated -eq 'Completed')) {
+        $state = 'completed'
+    }
+    elseif ($regionState -eq '' -and $aggregated -eq '') {
+        $state = 'not-reported'
+    }
+    return [pscustomobject]@{ State = $state; Aggregated = $aggregated; Region = $regionState }
+}
+
+# Een test-VM start pas als de replicatie naar zijn regio klaar is. Staat de replicatiestatus er niet bij, dan gaat de wacht niet door:
+# het maken van de VM uit de exacte versie is dan de eigenlijke controle.
+function Wait-AzImageVersionReplicated {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $GalleryName,
+
+        [Parameter(Mandatory)]
+        [string] $ImageDefinition,
+
+        [Parameter(Mandatory)]
+        [string] $Version,
+
+        [Parameter(Mandatory)]
+        [string] $Region,
+
+        [int] $TimeoutMinutes = $script:ReplicationTimeoutMinutes,
+
+        [int] $IntervalSeconds = 30,
+
+        [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
+
+        [scriptblock] $Clock = { [DateTime]::UtcNow }
+    )
+
+    $probe = {
+        param($Group, $Gallery, $Definition, $Number, $Where)
+        $read = Get-AzImageVersionReplication -ResourceGroup $Group -GalleryName $Gallery -ImageDefinition $Definition -Version $Number -Region $Where
+        [pscustomobject]@{ Done = ($read.State -in 'completed', 'failed', 'not-reported'); Value = $read }
+    }
+    $wait = Invoke-WithPolling -Probe $probe -ProbeArgument @($ResourceGroup, $GalleryName, $ImageDefinition, $Version, $Region) `
+        -TimeoutSeconds ($TimeoutMinutes * 60) -IntervalSeconds $IntervalSeconds -Sleep $Sleep -Clock $Clock
+    return [pscustomobject]@{ State = [string] $wait.Value.State; TimedOut = $wait.TimedOut; WaitedSeconds = $wait.WaitedSeconds }
+}
+
+function Wait-AzVmAgentReady {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $VmName,
+
+        [int] $TimeoutMinutes = $script:AgentTimeoutMinutes,
+
+        [int] $IntervalSeconds = 30,
+
+        [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
+
+        [scriptblock] $Clock = { [DateTime]::UtcNow }
+    )
+
+    $probe = {
+        param($Group, $Name)
+        $answer = Invoke-AzSafe -Arguments @('vm', 'get-instance-view', '--resource-group', $Group, '--name', $Name,
+            '--query', 'instanceView.vmAgent.statuses[0].displayStatus', '--output', 'tsv') `
+            -AllowFailure -Quiet -Description 'status van de VM-agent lezen'
+        $status = if ($answer.Success) { $answer.Raw.Trim() } else { 'onbekend' }
+        [pscustomobject]@{ Done = ($status -eq 'Ready'); Value = $status }
+    }
+    $wait = Invoke-WithPolling -Probe $probe -ProbeArgument @($ResourceGroup, $VmName) -TimeoutSeconds ($TimeoutMinutes * 60) `
+        -IntervalSeconds $IntervalSeconds -Sleep $Sleep -Clock $Clock
+    return [pscustomobject]@{ Ready = (-not $wait.TimedOut); Status = [string] $wait.Value; WaitedSeconds = $wait.WaitedSeconds }
+}
+
+function Restart-AzTestVm {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $VmName
+    )
+
+    return (Invoke-AzSafe -Arguments @('vm', 'restart', '--resource-group', $ResourceGroup, '--name', $VmName, '--output', 'none') `
+            -AllowFailure -Quiet -Description 'test-VM herstarten')
+}
+
+# --- Bewijs voor de ondertekenaars (alleen in de auditronde) ---
+
+function ConvertFrom-EvidenceHeader {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $null
+    }
+    $line = @($Text -split "`r?`n" | Where-Object { $_ -match '^RISE-EVIDENCE\s' }) | Select-Object -First 1
+    if ($null -eq $line) {
+        return $null
+    }
+    $fields = @{}
+    foreach ($pair in ($line -split '\s+')) {
+        if ($pair -match '^([a-z0-9]+)=(.*)$') {
+            $fields[$Matches[1]] = $Matches[2]
+        }
+    }
+    $numbers = @{}
+    foreach ($name in 'read', 'groups', 'unique', 'kept', 'length') {
+        $value = 0
+        if (-not $fields.ContainsKey($name) -or -not [int]::TryParse($fields[$name], [ref] $value) -or $value -lt 0) {
+            return $null
+        }
+        $numbers[$name] = $value
+    }
+    if (-not $fields.ContainsKey('sha256') -or $fields['sha256'] -notmatch '^[0-9a-f]{64}$' -or $fields['truncated'] -notin '0', '1') {
+        return $null
+    }
+    return [pscustomobject]@{
+        Read = $numbers['read']
+        Groups = $numbers['groups']
+        Unique = $numbers['unique']
+        Kept = $numbers['kept']
+        Truncated = ($fields['truncated'] -eq '1')
+        Length = $numbers['length']
+        Sha256 = $fields['sha256']
+    }
+}
+
+# Controleert lengte en controlesom van de samengevoegde stukken en pakt het bewijs uit. Het uitpakken is begrensd.
+function ConvertFrom-EvidencePayload {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Base64,
+
+        [Parameter(Mandatory)]
+        [string] $ExpectedSha256,
+
+        [Parameter(Mandatory)]
+        [int] $ExpectedLength
+    )
+
+    if ($Base64.Length -ne $ExpectedLength) {
+        throw "De lengte van het bewijs ($($Base64.Length)) is niet de lengte die de VM meldde ($ExpectedLength)."
+    }
+    if ((Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($Base64))) -ne $ExpectedSha256.ToLowerInvariant()) {
+        throw 'De controlesom van het bewijs klopt niet. Een stuk is verloren gegaan of veranderd.'
+    }
+    try {
+        $compressed = [Convert]::FromBase64String($Base64)
+    }
+    catch {
+        throw 'Het bewijs is geen geldige base64.'
+    }
+    $source = [IO.MemoryStream]::new($compressed)
+    $gzip = [IO.Compression.GZipStream]::new($source, [IO.Compression.CompressionMode]::Decompress)
+    $reader = [IO.StreamReader]::new($gzip, [Text.UTF8Encoding]::new($false))
+    $builder = [Text.StringBuilder]::new()
+    $buffer = [char[]]::new(65536)
+    try {
+        while (($count = $reader.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            [void] $builder.Append($buffer, 0, $count)
+            if ($builder.Length -gt $script:EvidenceMaxXmlChars) {
+                throw 'Het uitgepakte bewijs is groter dan de grens van 64 miljoen tekens.'
+            }
+        }
+    }
+    catch [System.IO.InvalidDataException] {
+        throw 'Het bewijs is geen geldige gzip.'
+    }
+    finally {
+        $reader.Dispose()
+    }
+    return $builder.ToString()
+}
+
+function Test-XmlWellFormed {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Xml
+    )
+
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    try {
+        $reader = [Xml.XmlReader]::Create([IO.StringReader]::new($Xml), $settings)
+        try {
+            while ($reader.Read()) { }
+        }
+        finally {
+            $reader.Dispose()
+        }
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+# Exporteert de gebeurtenissen op de VM, haalt ze in stukken van hoogstens 3000 tekens op (elk stuk een eigen Run Command-aanroep)
+# en voegt ze samen in een bestand in de werkmap. Het bestand wordt nooit als artifact geüpload: de repository is publiek.
+function Receive-VmEvidence {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [string] $OutputFile
+    )
+
+    $export = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
+        -ScriptText (Get-RunCommandScriptText -Name 'Export-CodeIntegrityEvents.ps1') -Description 'gebeurtenissen van Code Integrity exporteren'
+    if (-not $export.Success) {
+        throw "Het exporteren van de gebeurtenissen op de VM is mislukt: $($export.Detail)"
+    }
+    $header = ConvertFrom-EvidenceHeader -Text $export.StdOut
+    if ($null -eq $header) {
+        throw "De VM gaf geen kopregel van het bewijs terug (uitvoer: $(Get-OutputShape -Text $export.StdOut); foutuitvoer: $(Get-OutputShape -Text $export.StdErr); de tekst zelf wordt niet getoond)."
+    }
+    if ($header.Length -gt $script:EvidenceMaxChars) {
+        throw "Het bewijs is $($header.Length) tekens lang. De grens is $($script:EvidenceMaxChars)."
+    }
+    if ($header.Length -eq 0) {
+        return [pscustomobject]@{ Header = $header; Chunks = 0; File = $null; Events = 0 }
+    }
+
+    $chunkCount = [int] [math]::Ceiling($header.Length / [double] $script:EvidenceChunkChars)
+    $parts = [System.Collections.Generic.List[string]]::new()
+    for ($index = 0; $index -lt $chunkCount; $index++) {
+        $expected = if ($index -lt $chunkCount - 1) { $script:EvidenceChunkChars } else { $header.Length - ($index * $script:EvidenceChunkChars) }
+        $chunk = $null
+        for ($attempt = 1; $attempt -le $script:EvidenceRetries -and $null -eq $chunk; $attempt++) {
+            $text = "`$RiseChunkIndex = $index`n" + (Get-RunCommandScriptText -Name 'Read-EvidenceChunk.ps1')
+            $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
+                -ScriptText $text -Description "stuk $($index + 1) van het bewijs ophalen"
+            if ($run.Success -and $run.StdOut.Length -eq $expected -and $run.StdOut -match '^[A-Za-z0-9+/=]+$') {
+                $chunk = $run.StdOut
+            }
+            elseif ($attempt -lt $script:EvidenceRetries) {
+                & $Session.Sleep 5
+            }
+        }
+        if ($null -eq $chunk) {
+            throw "Stuk $($index + 1) van $chunkCount van het bewijs is na $($script:EvidenceRetries) pogingen niet binnengekomen."
+        }
+        $parts.Add($chunk)
+    }
+    $xml = ConvertFrom-EvidencePayload -Base64 ($parts -join '') -ExpectedSha256 $header.Sha256 -ExpectedLength $header.Length
+    if (-not (Test-XmlWellFormed -Xml $xml)) {
+        throw 'Het bewijs is na het uitpakken geen geldige XML.'
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutputFile) | Out-Null
+    [IO.File]::WriteAllText($OutputFile, $xml, [Text.UTF8Encoding]::new($false))
+    return [pscustomobject]@{ Header = $header; Chunks = $chunkCount; File = $OutputFile; Events = $header.Kept }
+}
+
+# Een naam uit de gegevens van de test-VM die de samenvatting toont (uitgever, bestandsnaam): alleen letters, cijfers en gewone leestekens.
+# Een andere tekst is vrije tekst uit het logboek van een VM in het subscription en wordt niet getoond.
+function Get-SafeLabel {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Value,
+
+        [int] $MaxLength = 80
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return '(zonder naam)'
+    }
+    $text = (ConvertTo-SafeText -Text $Value).Trim()
+    if ($text.Length -le $MaxLength -and $text -match "^[A-Za-z0-9 .,&'()_+<>-]+$") {
+        return $text
+    }
+    return '(niet getoond)'
+}
+
+# Zet de uitvoer van image/tools/Get-AppControlAuditSigners.ps1 om in een korte lijst voor de samenvatting: de uitgever, de
+# bestandsnamen en de dekking, zonder ID's of hashes. Namen gaan door Get-SafeLabel.
+function ConvertTo-SignerSummaryLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Json,
+
+        [int] $MaxCandidates = 12,
+
+        [int] $MaxFiles = 6
+    )
+
+    $document = $null
+    try {
+        $document = $Json | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        $document = $null
+    }
+    if ($null -eq $document -or $null -eq (Get-OptionalProperty -InputObject $document -Name 'candidates')) {
+        return @("De tool gaf geen lijst met kandidaten terug (uitvoer: $(Get-OutputShape -Text $Json); de tekst zelf wordt niet getoond).")
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $events = Get-OptionalProperty -InputObject $document -Name 'events'
+    $lines.Add("gebeurtenissen gelezen door de tool: $(Get-OptionalProperty -InputObject $events -Name 'read' -Default '?') (3076: $(Get-OptionalProperty -InputObject $events -Name 'audit3076' -Default '?'), 3077: $(Get-OptionalProperty -InputObject $events -Name 'block3077' -Default '?'), 3089: $(Get-OptionalProperty -InputObject $events -Name 'signature3089' -Default '?'))")
+    $candidates = @(Get-OptionalProperty -InputObject $document -Name 'candidates' -Default @())
+    $lines.Add("kandidaat-ondertekenaars: $($candidates.Count)")
+    foreach ($candidate in @($candidates | Select-Object -First $MaxCandidates)) {
+        $signer = Get-OptionalProperty -InputObject $candidate -Name 'signer'
+        $publisher = Get-SafeLabel -Value ([string] (Get-OptionalProperty -InputObject $signer -Name 'publisher' -Default '')) -MaxLength 80
+        $names = @(Get-OptionalProperty -InputObject $signer -Name 'files' -Default @()) |
+            ForEach-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'fileName' -Default '') } |
+            Where-Object { $_ } | Select-Object -Unique
+        $shown = @($names | Select-Object -First $MaxFiles | ForEach-Object { Get-SafeLabel -Value $_ -MaxLength 100 })
+        $more = if (@($names).Count -gt $shown.Count) { " en nog $(@($names).Count - $shown.Count)" } else { '' }
+        $class = Get-SafeLabel -Value ([string] (Get-OptionalProperty -InputObject $candidate -Name 'classification' -Default 'onbekend')) -MaxLength 40
+        $component = [string] (Get-OptionalProperty -InputObject $candidate -Name 'component' -Default '')
+        $coverage = [string] (Get-OptionalProperty -InputObject $candidate -Name 'coverage' -Default '')
+        $detail = "$class$(if ($component) { ', ' + (Get-SafeLabel -Value $component -MaxLength 60) } else { '' })$(if ($coverage) { '; dekking ' + (Get-SafeLabel -Value $coverage -MaxLength 40) } else { '' })"
+        $lines.Add("  - $publisher ($detail): $($shown -join ', ')$more")
+    }
+    if ($candidates.Count -gt $MaxCandidates) {
+        $lines.Add("  - en nog $($candidates.Count - $MaxCandidates) andere kandidaten")
+    }
+    $unsigned = @(Get-OptionalProperty -InputObject $document -Name 'unsigned' -Default @())
+    if ($unsigned.Count -gt 0) {
+        $unsignedNames = @($unsigned | ForEach-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'fileName' -Default '') } | Where-Object { $_ } | Select-Object -Unique | Select-Object -First 8 | ForEach-Object { Get-SafeLabel -Value $_ -MaxLength 100 })
+        $lines.Add("bestanden zonder handtekening: $($unsigned.Count) ($($unsignedNames -join ', '))")
+    }
+    foreach ($note in @(Get-OptionalProperty -InputObject $document -Name 'notes' -Default @() | Select-Object -First 5)) {
+        $lines.Add("opmerking van de tool: $(Get-SafeLabel -Value ([string] $note) -MaxLength 220)")
+    }
+    return @($lines)
+}
+
+# Roept de tool van de eigenaar van applicatiecontrole aan als hij er is. Een ontbrekende of falende tool is een melding, geen fout.
+function Invoke-SignerTool {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $RepositoryRoot,
+
+        [Parameter(Mandatory)]
+        [string] $EventsFile
+    )
+
+    $tool = Join-Path $RepositoryRoot 'image\tools\Get-AppControlAuditSigners.ps1'
+    if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
+        return [pscustomobject]@{ Status = 'missing'; Lines = @('De tool image/tools/Get-AppControlAuditSigners.ps1 bestaat niet in deze versie van de repository. De lijst met kandidaat-ondertekenaars is daarom niet gemaakt; het bewijs staat wel in de werkmap van de run.') }
+    }
+    try {
+        $command = Get-Command -Name $tool -CommandType ExternalScript -ErrorAction Stop
+        $inputName = @('Path', 'XmlPath', 'EventXmlPath', 'EventsPath', 'InputPath', 'File', 'LiteralPath') |
+            Where-Object { $command.Parameters.ContainsKey($_) } | Select-Object -First 1
+        if (-not $inputName) {
+            return [pscustomobject]@{ Status = 'unsupported'; Lines = @('De tool voor de ondertekenaars heeft geen invoerparameter die deze stap kent (Path, XmlPath, EventXmlPath, EventsPath, InputPath, File of LiteralPath). De lijst is niet gemaakt.') }
+        }
+        $arguments = @{ $inputName = $EventsFile }
+        if ($command.Parameters.ContainsKey('Compress')) {
+            $arguments['Compress'] = $true
+        }
+        $output = @(& $tool @arguments)
+    }
+    catch {
+        return [pscustomobject]@{ Status = 'failed'; Lines = @("De tool voor de ondertekenaars is mislukt ($($_.Exception.GetType().Name)). De tekst van de fout wordt niet getoond: de tool leest de gebeurtenissen van de test-VM.") }
+    }
+    $text = ($output | ForEach-Object { [string] $_ }) -join "`n"
+    return [pscustomobject]@{ Status = 'ok'; Lines = @(ConvertTo-SignerSummaryLine -Json $text) }
+}
+
+function Get-FirstBootStateLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
+        -ScriptText (Get-RunCommandScriptText -Name 'Read-FirstBootState.ps1') -Description 'staat van de eerste start lezen'
+    if (-not $run.Success) {
+        return @("niet te lezen: $($run.Detail)")
+    }
+    # De regels komen uit de staat van de eerste start op de VM. Alleen een regel met gewone tekens gaat door; een andere is vrije tekst.
+    return @($run.StdOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 12 | ForEach-Object {
+            $line = (ConvertTo-SafeText -Text $_).Trim()
+            if ($line.Length -le 160 -and $line -match "^[A-Za-z0-9 =_.:()'<>/-]+$") { $line } else { '(regel niet getoond)' }
+        })
+}
+
+# --- Het oordeel ---
+
+# enforced: de probe moet ready zijn en de aanvalstest moet slagen. audit: er blokkeert niets, dus slaagt de VM als de stappen
+# draaiden en de uitkomst geldig is; de redenen van de probe en de aanvallen die niet geblokkeerd zijn, worden gemeld.
+function Get-TestVmVerdict {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('audit', 'enforced')]
+        [string] $Mode,
+
+        [AllowNull()]
+        [object] $Probe,
+
+        [AllowNull()]
+        [object] $Acceptance,
+
+        [Parameter(Mandatory)]
+        [string] $ImageVersion
+    )
+
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    if ($null -eq $Probe) {
+        $problems.Add('Er is geen geldig resultaat van de probe.')
+    }
+    else {
+        $reasons = @($Probe.reasons)
+        $reasonText = if ($reasons.Count -gt 0) { $reasons -join ', ' } else { 'geen' }
+        if ($reasons -contains 'first-boot-incomplete') {
+            $problems.Add('De eerste start is niet klaar.')
+        }
+        $reported = [string] $Probe.imageVersion
+        if ([string]::IsNullOrEmpty($reported)) {
+            $warnings.Add('De probe meldt geen imageversie (build-info.json heeft er geen). De test-VM is wel gemaakt van de exacte versie.')
+        }
+        elseif ($reported -ne $ImageVersion) {
+            $problems.Add("De probe meldt imageversie $reported, maar de build maakte $ImageVersion.")
+        }
+        if ($Mode -eq 'enforced' -and $Probe.ready -ne $true) {
+            $problems.Add("De probe zegt niet ready. Redenen: $reasonText.")
+        }
+    }
+    if ($null -eq $Acceptance) {
+        $problems.Add('Er is geen geldig resultaat van de aanvalstest.')
+    }
+    else {
+        if ($Acceptance.setup -ne 'ok') {
+            $problems.Add("De voorbereiding van de aanvalstest mislukte (code $($Acceptance.setup)).")
+        }
+        $unexpected = @($Acceptance.unexpected)
+        if ($Mode -eq 'enforced' -and $Acceptance.pass -ne $true) {
+            $problems.Add("De aanvalstest slaagde niet. Afwijkende pogingen: $(if ($unexpected.Count -gt 0) { $unexpected -join ', ' } else { 'geen gemeld' }).")
+        }
+        if ($Acceptance.cleanup -ne $true) {
+            $warnings.Add('De aanvalstest meldt dat het opruimen op de VM niet gelukt is.')
+        }
+    }
+    return [pscustomobject]@{ Passed = ($problems.Count -eq 0); Problems = @($problems); Warnings = @($warnings) }
+}
+
+# De regels voor de samenvatting van een test-VM, zonder ID's.
+function Format-TestVmLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Result,
+
+        [Parameter(Mandatory)]
+        [string] $Mode
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("- Test-VM $($Result.Index) (gallery $($Result.Gallery), regio $($Result.Region)): $(if ($Result.Passed) { 'GESLAAGD' } else { 'MISLUKT' })")
+    if ($Result.Failure) {
+        $lines.Add("  - Fout in stap $($Result.Stage): $($Result.Failure)")
+    }
+    foreach ($problem in @($Result.Problems)) { $lines.Add("  - Probleem: $problem") }
+    foreach ($warning in @($Result.Warnings)) { $lines.Add("  - Let op: $warning") }
+    if (@($Result.Steps).Count -gt 0) {
+        $lines.Add("  - Duur per stap: $(@($Result.Steps | ForEach-Object { "$($_.Name) $(Format-Minute -Seconds $_.Seconds) min" }) -join '; ')")
+    }
+    $join = @($Result.Steps | Where-Object { $_.Name -eq 'entra-join' }) | Select-Object -First 1
+    if ($null -ne $join) {
+        $lines.Add("  - Meetpunt Entra-join: de extensie AADLoginForWindows was klaar na $(Format-Minute -Seconds $join.Seconds) minuten")
+    }
+    if ($null -ne $Result.TimeToReadySeconds) {
+        $lines.Add("  - Meetpunt tijd tot ready: $(Format-Minute -Seconds $Result.TimeToReadySeconds) minuten, gerekend vanaf het begin van de uitrol van de VM$(if ($Result.Restarted) { ' en met een herstart' } else { '' })")
+    }
+    if ($null -ne $Result.Probe) {
+        $reasons = @($Result.Probe.reasons)
+        $lines.Add("  - Probe: ready=$(([string] $Result.Probe.ready).ToLowerInvariant()); imageversie $(if ($Result.Probe.imageVersion) { $Result.Probe.imageVersion } else { '(leeg)' }); Windows-build $(if ($Result.Probe.windowsBuild) { $Result.Probe.windowsBuild } else { '(leeg)' }); redenen: $(if ($reasons.Count -gt 0) { $reasons -join ', ' } else { 'geen' })")
+    }
+    if ($null -ne $Result.Acceptance) {
+        $counts = @{ blocked = 0; allowed = 0; absent = 0; error = 0 }
+        foreach ($property in $Result.Acceptance.results.PSObject.Properties) {
+            $counts[[string] $property.Value]++
+        }
+        $unexpected = @($Result.Acceptance.unexpected)
+        $lines.Add("  - Aanvalstest: pass=$(([string] $Result.Acceptance.pass).ToLowerInvariant()); voorbereiding $($Result.Acceptance.setup); geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error); afwijkend (niet zoals verwacht): $(if ($unexpected.Count -gt 0) { $unexpected -join ', ' } else { 'geen' })")
+        if ($Mode -eq 'audit' -and $unexpected.Count -gt 0) {
+            $lines.Add('  - In de auditronde blokkeert niets: de afwijkende pogingen zijn hier het verwachte resultaat en geen fout.')
+        }
+    }
+    if ($null -ne $Result.Evidence) {
+        $lines.Add("  - Bewijs voor de ondertekenaars: $($Result.Evidence.Summary)")
+        foreach ($line in @($Result.Evidence.Lines)) { $lines.Add("    - $line") }
+    }
+    if ($Result.FirstBootState) {
+        $lines.Add('  - Staat van de eerste start op de VM:')
+        foreach ($line in @($Result.FirstBootState)) { $lines.Add("    - $line") }
+    }
+    $lines.Add("  - Test-VM verwijderd: $(if ($Result.Deleted) { 'ja' } else { 'nee, de opruimstap van de run doet dat' })")
+    return @($lines)
+}

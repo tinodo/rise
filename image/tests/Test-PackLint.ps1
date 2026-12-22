@@ -150,6 +150,39 @@ Invoke-ImageTest -Name 'Pakkettoets: jokertekens, hele netwerken en poorten zond
     Assert-Refused -Pack $pack -Code 'eindpunt-poorten' -Reason 'ongeldige poort'
 }
 
+Invoke-ImageTest -Name 'Pakkettoets: een eindpunt dat het platform adresseert wordt geweigerd, ook in een verborgen vorm' -Action {
+    $platform = @(
+        'localhost', 'LOCALHOST', 'localhost.', 'api.localhost', 'intern.local', 'printer.localdomain', 'metadata.internal', 'wireserver', 'intranet',
+        '127.0.0.1', '127.1.2.3', '169.254.169.254', '169.254.0.1', '168.63.129.16', '10.0.0.4', '10.255.255.254', '172.16.0.1', '172.31.255.1',
+        '192.168.1.10', '100.64.0.1', '100.127.255.254', '0.1.2.3', '224.0.0.1', '240.0.0.1', '255.255.255.254', '198.18.0.1', '192.0.0.8')
+    foreach ($hostName in $platform) {
+        $pack = New-CleanPack
+        $pack.endpoints[0].host = $hostName
+        Assert-Refused -Pack $pack -Code 'eindpunt-platform' -MessagePattern 'platform|interne|localhost|machine' -Reason "host $hostName"
+    }
+    $pack = New-CleanPack
+    $pack.endpoints[0].host = '169.254.169.254'
+    Assert-Refused -Pack $pack -Code 'eindpunt-platform' -MessagePattern 'metadata-service' -Reason 'de metadata-service noemt de melding'
+    $pack.endpoints[0].host = '168.63.129.16'
+    Assert-Refused -Pack $pack -Code 'eindpunt-platform' -MessagePattern 'WireServer' -Reason 'de WireServer noemt de melding'
+
+    $hidden = @('2852039166', '0xA9FEA9FE', '0251.0376.0251.0376', '169.254.43518', '0x7f.1', '2130706433', '01.02.03.04', '1.2.3.4.5', '999.1.1.1', '0177.0.0.1')
+    foreach ($hostName in $hidden) {
+        $pack = New-CleanPack
+        $pack.endpoints[0].host = $hostName
+        Assert-Refused -Pack $pack -Code 'eindpunt-ip-vorm' -MessagePattern 'IPv4|hostnaam' -Reason "verborgen vorm $hostName"
+    }
+
+    $fine = @('license.example.nl', 'sub.license.example.nl', '123.example.com', '8.8.8.8', '203.0.113.7', '192.0.2.5', '198.51.100.9',
+        '172.32.0.1', '172.15.255.255', '100.63.255.255', '100.128.0.1', '11.0.0.1', '169.255.0.1', '168.63.129.15', '168.63.129.17', '192.169.0.1')
+    foreach ($hostName in $fine) {
+        $pack = New-CleanPack
+        $pack.endpoints[0].host = $hostName
+        $result = Test-RisePack -Pack $pack
+        Assert-True $result.Valid "een openbare host of een vast openbaar adres mag: $hostName ($(@($result.Violations | ForEach-Object { $_.Code }) -join ', '))"
+    }
+}
+
 Invoke-ImageTest -Name 'Pakkettoets: een bestand of download zonder controlesom, over http of met een geheim wordt geweigerd' -Action {
     $pack = New-CleanPack
     $pack.files[0].PSObject.Properties.Remove('sha256')

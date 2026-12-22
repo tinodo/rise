@@ -2,7 +2,13 @@
   "schemaVersion": 1,
   "steps": [
     { "name": "shell", "path": "image/build/vm/Build-Shell.ps1" },
-    { "name": "policy", "path": "image/build/vm/Build-Policy.ps1" },
+    {
+      "name": "policy",
+      "path": "image/build/vm/Build-Policy.ps1",
+      "arguments": [
+        { "parameter": "AppControlMode", "source": "appControlMode" }
+      ]
+    },
     { "name": "firstboot", "path": "image/build/vm/Install-FirstBoot.ps1" },
     { "name": "lockdown", "path": "image/build/vm/Lockdown.ps1" }
   ]
