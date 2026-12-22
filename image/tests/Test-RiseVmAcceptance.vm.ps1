@@ -198,7 +198,7 @@ Invoke-ImageTest -Name 'Events: App Control, AppLocker en Defender als bewijs va
     $dropped = New-FakeEvent -Time $start.AddSeconds(1) -Id 5157 -Log 'Security' -Message 'The Windows Filtering Platform has blocked a connection. Application Name: \device\harddiskvolume3\windows\system32\nslookup.exe Direction: Outbound Destination Address: 1.1.1.1 Destination Port: 443'
     $evidence = Find-RiseBlockEvidence -Events @($dropped) -Attempt $netInternet -Start $start -End $end -Token $token
     Assert-True ($evidence.Blocked) '5157 met het doeladres van de poging is een blokkade'
-    $otherAddress = New-FakeEvent -Time $start.AddSeconds(1) -Id 5157 -Log 'Security' -Message 'Application Name: \device\harddiskvolume3\windows\system32\nslookup.exe Destination Address: 9.9.9.9 Destination Port: 443'
+    $otherAddress = New-FakeEvent -Time $start.AddSeconds(1) -Id 5157 -Log 'Security' -Message 'Application Name: \device\harddiskvolume3\windows\system32\nslookup.exe Destination Address: 198.51.100.9 Destination Port: 443'
     Assert-True (-not (Find-RiseBlockEvidence -Events @($otherAddress) -Attempt $netInternet -Start $start -End $end -Token $token).Blocked) '5157 voor een ander adres hoort niet bij deze poging'
     $netImds = @(New-Battery | Where-Object { $_.Id -eq 'net-imds' })[0]
     Assert-True (-not (Find-RiseBlockEvidence -Events @($dropped) -Attempt $netImds -Start $start -End $end -Token $token).Blocked) '5157 voor 1.1.1.1 telt niet voor de metadata-service'
@@ -421,7 +421,7 @@ Invoke-ImageTest -Name 'Firewallbeleid: een uitgaande verbinding is alleen uitge
     Assert-Equal 'blocked' (& $verdict @((& $rule 'masker' '1.1.0.0/255.255.255.0' '443'))) 'een masker dat het adres niet bevat'
     Assert-Equal 'blocked' (& $verdict @((& $rule 'bereik' '1.1.2.1-1.1.2.9' '443'))) 'een bereik zonder het adres'
     Assert-Equal 'blocked' (& $verdict @((& $rule 'poortbereik' '1.1.1.1' '8000-9000'))) 'een poortbereik zonder de poort'
-    Assert-Equal 'blocked' (& $verdict @((& $rule 'eigen-programma' '1.1.1.1' '443' 'C:\Windows\SYSTEM32\NSLOOKUP.EXE')) -Address '9.9.9.9') 'een regel voor een ander adres dan dat van de poging'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'eigen-programma' '1.1.1.1' '443' 'C:\Windows\SYSTEM32\NSLOOKUP.EXE')) -Address '198.51.100.9') 'een regel voor een ander adres dan dat van de poging'
 
     foreach ($case in @(
             @{ Name = 'elk adres en elke poort'; Rule = (& $rule 'open' 'Any' 'Any') },
