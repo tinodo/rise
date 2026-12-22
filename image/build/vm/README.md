@@ -19,7 +19,7 @@ De lockdown dekt zich daarnaast in: zonder `-Apply` en zonder `-Plan` voert `Loc
 
 ## Build-Shell.ps1
 
-`Build-Shell.ps1 [-Apply] [-BuildRoot C:\RISE-build] [-OutputDirectory <map>]` roept `C:\RISE-build\shell\build-shell.ps1` aan (met `-Apply` en `-OutputDirectory` als die zijn opgegeven). Met `-Apply` geeft het een object terug met `Path` en `Sha256` van `RiseShell.exe` en controleert het dat het bestand bestaat en de hash een SHA-256 is. `Build-Policy.ps1` berekent de hash zelf opnieuw uit het bestand.
+`Build-Shell.ps1 [-Apply] [-BuildRoot C:\RISE-build] [-OutputDirectory <map>] [-PassThru]` roept `C:\RISE-build\shell\build-shell.ps1` aan (met `-Apply` en `-OutputDirectory` als die zijn opgegeven). Met `-Apply` schrijft het een regel `RiseShell.exe: <pad> sha256 <hash>` en controleert het dat het bestand bestaat en de hash een SHA-256 is. De stap schrijft alleen tekst naar de uitvoer: een object op de pijplijn kost de uitvoer van een Run Command (zie `ConvertTo-VmRunScript` in `image/build/VmBuild.Lib.ps1`). Met `-PassThru`, voor de tests, komt er ook een object met `Path` en `Sha256` terug. `Build-Policy.ps1` berekent de hash zelf opnieuw uit het bestand.
 
 ## Build-Policy.ps1
 

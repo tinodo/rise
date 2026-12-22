@@ -47,13 +47,16 @@ Invoke-ImageTest -Name 'Live: Build-Shell.ps1 en Build-Policy.ps1 bouwen de boom
         foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $imageRoot 'payload\shell') -File)) { Copy-Item -LiteralPath $file.FullName -Destination $shellSource }
         Remove-Item -LiteralPath $environment.ShellExe -Force
         $global:LASTEXITCODE = 0
+        # Zoals de pipeline de stap draait, zonder -PassThru: alleen tekst op de pijplijn, geen object.
         $shellOutput = @(& (Join-Path $imageRoot 'build\vm\Build-Shell.ps1') -Apply -BuildRoot $environment.BuildRoot -OutputDirectory $environment.Shell)
         Assert-Equal 0 ([int] $global:LASTEXITCODE) ('Build-Shell.ps1 -Apply: ' + (@($shellOutput | ForEach-Object { [string] $_ }) -join ' | '))
-        $shell = @($shellOutput | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['Sha256'] })
-        Assert-Equal 1 $shell.Count 'Build-Shell.ps1 geeft Path en Sha256 terug'
-        Assert-Equal (Get-FileHash -LiteralPath $environment.ShellExe -Algorithm SHA256).Hash.ToLowerInvariant() ([string] $shell[0].Sha256) 'de SHA-256 is die van RiseShell.exe'
+        Assert-Equal 0 @($shellOutput | Where-Object { $_ -isnot [string] }).Count 'Build-Shell.ps1 schrijft alleen tekst naar de uitvoer, geen object'
+        $shellLine = @($shellOutput | Where-Object { [string] $_ -match '^RiseShell\.exe: .+ sha256 [0-9a-f]{64}$' })
+        Assert-Equal 1 $shellLine.Count 'Build-Shell.ps1 schrijft een regel met het pad en de SHA-256'
+        $shellSha = ([string] $shellLine[0]).Substring(([string] $shellLine[0]).Length - 64)
+        Assert-Equal (Get-FileHash -LiteralPath $environment.ShellExe -Algorithm SHA256).Hash.ToLowerInvariant() $shellSha 'de SHA-256 is die van RiseShell.exe'
         Assert-True ((Get-Item -LiteralPath $environment.ShellExe).Length -gt 4096) 'RiseShell.exe is een echt programma'
-        ('RiseShell.exe gebouwd: ' + ([string] $shell[0].Sha256).Substring(0, 12)) | Out-Host
+        ('RiseShell.exe gebouwd: ' + $shellSha.Substring(0, 12)) | Out-Host
 
         # 2. Het testpakket: csc bouwt testapp.exe in een scratchmap (install.ps1 heeft daarvoor -InstallDir).
         $packDirectory = Join-Path $environment.Workspace 'RiseTestapp'

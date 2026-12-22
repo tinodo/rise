@@ -434,7 +434,8 @@ Invoke-ImageTest -Name 'Build-Shell, Install-FirstBoot en Lockdown: plan-modus, 
         Assert-True ((@($plan) -join "`n") -match 'csc\.exe') 'het plan toont de opdracht van build-shell.ps1'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Workspace 'ShellPlan'))) 'er is niets gebouwd'
 
-        # Build-Shell -Apply met een nepbouwer: Path en Sha256 komen terug.
+        # Build-Shell -Apply met een nepbouwer: zonder -PassThru komt er alleen tekst op de pijplijn (geen object: zie ConvertTo-VmRunScript),
+        # met -PassThru komen Path en Sha256 ook als object terug.
         $fake = @'
 param([string] $OutputDirectory, [switch] $Apply)
 if (-not $Apply) { 'plan van de nepbouwer'; return }
@@ -446,12 +447,19 @@ $path = Join-Path $OutputDirectory 'RiseShell.exe'
         [System.IO.File]::WriteAllText((Join-Path $shellSource 'build-shell.ps1'), $fake, [System.Text.Encoding]::ASCII)
         $out = Join-Path $environment.Workspace 'ShellApply'
         $global:LASTEXITCODE = 0
-        $result = @(& $buildShell -Apply -BuildRoot $environment.BuildRoot -OutputDirectory $out)
+        $plain = @(& $buildShell -Apply -BuildRoot $environment.BuildRoot -OutputDirectory $out)
         Assert-Equal 0 $global:LASTEXITCODE 'Build-Shell -Apply slaagt'
-        $object = @($result | Where-Object { $null -ne $_.PSObject.Properties['Sha256'] })
+        Assert-Equal 0 @($plain | Where-Object { $_ -isnot [string] }).Count 'de stap schrijft alleen tekst naar de uitvoer, geen object'
+        $expectedHash = (Get-FileHash -LiteralPath (Join-Path $out 'RiseShell.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+        Assert-Equal ('RiseShell.exe: ' + (Join-Path $out 'RiseShell.exe') + ' sha256 ' + $expectedHash) (@($plain) -join "`n") 'met een regel met het pad en de SHA-256'
+        Remove-Item -LiteralPath $out -Recurse -Force
+        $global:LASTEXITCODE = 0
+        $result = @(& $buildShell -Apply -PassThru -BuildRoot $environment.BuildRoot -OutputDirectory $out)
+        Assert-Equal 0 $global:LASTEXITCODE 'Build-Shell -Apply -PassThru slaagt'
+        $object = @($result | Where-Object { $_ -isnot [string] -and $null -ne $_.PSObject.Properties['Sha256'] })
         Assert-Equal 1 $object.Count 'een resultaat met Path en Sha256'
         Assert-Equal (Join-Path $out 'RiseShell.exe') $object[0].Path 'het pad van de shell'
-        Assert-Equal (Get-FileHash -LiteralPath (Join-Path $out 'RiseShell.exe') -Algorithm SHA256).Hash.ToLowerInvariant() $object[0].Sha256 'de SHA-256 van RiseShell.exe'
+        Assert-Equal $expectedHash $object[0].Sha256 'de SHA-256 van RiseShell.exe'
 
         # Een bouwer die niets teruggeeft, een shell zonder bestand en een ontbrekende bouwer zijn fouten.
         [System.IO.File]::WriteAllText((Join-Path $shellSource 'build-shell.ps1'), "param([string] `$OutputDirectory, [switch] `$Apply)`n'niets'`n", [System.Text.Encoding]::ASCII)

@@ -427,8 +427,11 @@ function New-BuildSummaryLine {
             $lines.Add('|---|---|---|---|')
             foreach ($result in $shown) {
                 $code = if ($result.ExitCode -ne '') { $result.ExitCode } else { '-' }
-                $remark = if ($result.AfterFailure) { 'na eerdere fout uitgevoerd (alleen diagnose)' } else { '' }
-                $lines.Add("| $($result.Name) | $($result.Outcome) | $code | $remark |")
+                $remarks = @()
+                $reason = [string] (Get-OptionalProperty -InputObject $result -Name 'Reason' -Default '')
+                if ($reason -ne '') { $remarks += $reason }
+                if ($result.AfterFailure) { $remarks += 'na eerdere fout uitgevoerd (alleen diagnose)' }
+                $lines.Add("| $($result.Name) | $($result.Outcome) | $code | $($remarks -join '; ') |")
             }
             foreach ($result in @($shown | Where-Object { $_.Outcome -eq 'mislukt' })) {
                 $lines.Add('')
