@@ -288,7 +288,8 @@ function Get-ProofFailureClass {
     )
 
     # Mirrors the order of FailureClassifier in Rise.Core: the most specific
-    # refusal wins (a zonal allocation failure before a plain one).
+    # refusal wins (a zonal allocation failure before a plain one). An unknown
+    # refusal keeps the codes that Azure names, so the log shows what to add.
     if (-not [string]::IsNullOrWhiteSpace($Text)) {
         foreach ($rule in $script:ProofFailureRules) {
             $match = [regex]::Match(
@@ -303,7 +304,7 @@ function Get-ProofFailureClass {
             }
         }
     }
-    return [pscustomobject]@{ Class = 'unknown'; Code = '' }
+    return [pscustomobject]@{ Class = 'unknown'; Code = (Get-ProofErrorCode -Text $Text) }
 }
 
 function Get-ProofExclusion {
@@ -725,21 +726,26 @@ function Get-ProofErrorCode {
         [string] $Text
     )
 
-    # Azure names a refusal by code, for example "(RequestDisallowedByPolicy)"
-    # or "Code: InvalidTemplate". Only that code is safe to put in a public
-    # log; the rest of the text can hold names and IDs.
+    # Azure names a refusal by code, for example "(RequestDisallowedByPolicy)",
+    # "Code: InvalidTemplate" or "code":"ResourceOperationFailure" in a JSON
+    # error. Only those codes are safe to put in a public log; the rest of the
+    # text can hold names and IDs. Up to four distinct codes, in order.
+    $codes = [System.Collections.Generic.List[string]]::new()
     if (-not [string]::IsNullOrWhiteSpace($Text)) {
-        $match = [regex]::Match(
-            $Text,
-            '\(([A-Z][A-Za-z0-9]{5,60})\)|Code:\s*([A-Z][A-Za-z0-9]{5,60})')
-        if ($match.Success) {
-            if ($match.Groups[1].Success) {
-                return $match.Groups[1].Value
+        foreach ($pattern in @(
+            '\(([A-Z][A-Za-z0-9]{5,60})\)',
+            'Code:\s*([A-Z][A-Za-z0-9]{5,60})',
+            '\\*"code\\*"\s*:\s*\\*"([A-Z][A-Za-z0-9]{5,60})'
+        )) {
+            foreach ($match in [regex]::Matches($Text, $pattern)) {
+                $code = $match.Groups[1].Value
+                if (-not $codes.Contains($code)) {
+                    $codes.Add($code)
+                }
             }
-            return $match.Groups[2].Value
         }
     }
-    return ''
+    return (@($codes | Select-Object -First 4) -join '>')
 }
 
 function Get-ProofFailureReason {
@@ -753,9 +759,8 @@ function Get-ProofFailureReason {
     if ($class.Class -ne 'unknown') {
         return "$($class.Class) ($($class.Code))"
     }
-    $code = Get-ProofErrorCode -Text $Text
-    if ($code) {
-        return "code $code"
+    if ($class.Code) {
+        return "code $($class.Code)"
     }
     return 'reden onbekend'
 }
@@ -955,6 +960,37 @@ function Invoke-ProofVmRound {
                         -InputObject (Get-ProofValue -InputObject $properties -Name 'error') `
                         -Depth 12 `
                         -Compress
+                    # The list of deployments holds only the top of the error
+                    # ("the resource operation failed"). The reason, for example
+                    # ZonalAllocationFailed, is in the operations of the deployment.
+                    $operations = Invoke-RiseAzJson `
+                        -Arguments @(
+                            'deployment', 'operation', 'group', 'list',
+                            '--resource-group', $group,
+                            '--name', $name,
+                            '--output', 'json'
+                        ) `
+                        -SubscriptionId $SubscriptionId `
+                        -AllowFailure
+                    if ($operations.Success) {
+                        $failedMessages = @(
+                            @($operations.Data) |
+                                Where-Object {
+                                    [string] (Get-ProofValue -InputObject (
+                                        Get-ProofValue -InputObject $_ -Name 'properties') -Name 'provisioningState' -Default '') -eq 'Failed'
+                                } |
+                                ForEach-Object {
+                                    Get-ProofValue -InputObject (
+                                        Get-ProofValue -InputObject $_ -Name 'properties') -Name 'statusMessage'
+                                }
+                        )
+                        if ($failedMessages.Count -gt 0) {
+                            $errorText = "$errorText " + (ConvertTo-Json `
+                                -InputObject $failedMessages `
+                                -Depth 12 `
+                                -Compress)
+                        }
+                    }
                     $results.Add((New-ProofResult `
                         -Vm $entry.Vm `
                         -Status 'mislukt' `
@@ -1174,8 +1210,14 @@ function Invoke-ProofPolicyTest {
         Groups = @()
         Detail = 'Er was geen regio buiten de lijst met een bruikbaar testnetwerk.'
     }
+    # `az account list-locations` takes no --subscription, which every call of
+    # this proof carries, so the list comes from the locations API.
     $locations = Invoke-RiseAzJson `
-        -Arguments @('account', 'list-locations', '--output', 'json') `
+        -Arguments @(
+            'rest', '--method', 'get',
+            '--url', "https://management.azure.com/subscriptions/$SubscriptionId/locations?api-version=2022-12-01",
+            '--output', 'json'
+        ) `
         -SubscriptionId $SubscriptionId `
         -AllowFailure
     if (-not $locations.Success) {
@@ -1184,7 +1226,7 @@ function Invoke-ProofPolicyTest {
     }
     $allowed = @($AllowedLocations | ForEach-Object { $_.ToLowerInvariant() })
     $candidates = @(
-        @($locations.Data) |
+        @(Get-ProofValue -InputObject $locations.Data -Name 'value' -Default @()) |
             Where-Object {
                 [string] (Get-ProofValue -InputObject (
                     Get-ProofValue -InputObject $_ -Name 'metadata') -Name 'regionType' -Default '') -eq 'Physical' -and

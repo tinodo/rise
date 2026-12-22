@@ -204,8 +204,25 @@ function global:az {
             } | ConvertTo-Json -Depth 6 -Compress
             return
         }
-        'account list-locations*' {
-            ConvertTo-Json -InputObject @($fake.Locations) -Depth 6 -Compress
+        'rest --method get' {
+            $url = Get-FakeOption -Words $words -Name '--url'
+            if ($url -like 'https://management.azure.com/subscriptions/*/locations?api-version=*') {
+                ConvertTo-Json -InputObject @{ value = @($fake.Locations) } -Depth 6 -Compress
+                return
+            }
+            $global:LASTEXITCODE = 1
+            "Fake az: onbekende URL."
+            return
+        }
+        'deployment operation group' {
+            $group = Get-FakeOption -Words $words -Name '--resource-group'
+            $name = Get-FakeOption -Words $words -Name '--name'
+            $operations = @()
+            if ($fake.Deployments.ContainsKey("$group|$name") -and
+                $fake.Deployments["$group|$name"].Behavior.ContainsKey('Operations')) {
+                $operations = @($fake.Deployments["$group|$name"].Behavior.Operations)
+            }
+            ConvertTo-Json -InputObject $operations -Depth 12 -Compress
             return
         }
     }
@@ -610,6 +627,55 @@ Invoke-RiseTest -Name 'Proof: een VM-ronde leest uitkomst, foutklasse en seconde
             -Message 'het wachtwoord staat niet op de opdrachtregel'
     }
     Remove-RiseJsonArgumentFiles
+}
+
+Invoke-RiseTest -Name 'Proof: de reden van een mislukte VM komt uit de operaties van de deployment' -Action {
+    $adminSecret = 'Pw-Voor-De-Test-9!aZ'
+    foreach ($case in @(
+        @{ Code = 'ZonalAllocationFailed'; Class = 'zone'; Expected = 'ZonalAllocationFailed' },
+        @{ Code = 'VeryNewFailure'; Class = 'unknown'; Expected = 'ResourceDeploymentFailure>ResourceOperationFailure>VeryNewFailure' }
+    )) {
+        Reset-ProofFake
+        $detailCode = $case.Code
+        $global:PROOF_FAKE.Behavior = {
+            param($Parameters)
+            @{
+                Outcome = 'Failed'
+                Error = @{
+                    code = 'ResourceDeploymentFailure'
+                    message = 'The resource write operation failed to complete successfully.'
+                }
+                Operations = @(
+                    @{ properties = @{ provisioningState = 'Succeeded'; statusMessage = $null } },
+                    @{
+                        properties = @{
+                            provisioningState = 'Failed'
+                            statusMessage = @{
+                                status = 'Failed'
+                                error = [ordered]@{
+                                    code = 'ResourceOperationFailure'
+                                    message = 'The resource operation completed with terminal provisioning state Failed.'
+                                    details = @([ordered]@{ code = $detailCode; message = 'Er is iets misgegaan met deze VM-maat.' })
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+        }.GetNewClosure()
+        $results = @(Invoke-ProofVmRound `
+            -Vms @((New-TestProofVm -Name 'riseproof-01' -Zone '2')) `
+            -SubscriptionId $script:TestSubscription `
+            -TemplatePath (Join-Path $PSScriptRoot '..\proofs\vm.template.json') `
+            -Tags (Get-ProofTags -RunTag 'r1a1' -DeleteAfter '2027-01-01') `
+            -Password $adminSecret `
+            -TimeoutMinutes 0.01 `
+            -PollSeconds 0)
+        Assert-Equal 'mislukt' $results[0].Status 'de VM mislukte'
+        Assert-Equal $case.Class $results[0].Class "klasse uit de operatie ($($case.Code))"
+        Assert-Equal $case.Expected $results[0].Code "foutcode uit de operatie ($($case.Code))"
+        Remove-RiseJsonArgumentFiles
+    }
 }
 
 Invoke-RiseTest -Name 'Proof: opruimen verwijdert alleen groepen met de RISE-tags van de proef' -Action {
