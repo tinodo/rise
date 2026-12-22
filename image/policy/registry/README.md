@@ -70,6 +70,8 @@ Een laag voor gebruikers staat in `System32\GroupPolicyUsers\<SID>` (`S-1-5-32-5
 - De drie ASR-regels die de cloud nodig hebben, staan expliciet uit (waarde 0). De cloud is dicht (besluit 14).
 - `RequirePlatformSecurityFeatures` is 1 (alleen Secure Boot), nooit 3. Geheugenintegriteit en Credential Guard hebben eigen waarden. Ze staan in het directe pad en in het beleidspad, zodat een ander beleid niet wint.
 - De sessielimieten en het watermerk zijn voorlopige waarden: zie de open punten.
+- `NoClose` (`shell.json`) verbergt alleen de knoppen voor afsluiten en herstarten. Het recht om af te sluiten (`SeShutdownPrivilege`) is geen registerinstelling: de lockdown van de build neemt het de studenten af met `secedit` (`image/policy/lockdown.json`, sectie `userRights`).
+- De registerwaarde van een keuzebeleid met tekst is de tekenreeks uit de ADMX. Op Learn staat die tussen haakjes bij 'Policy options mapping'. De naam van de keuze is het niet: `WebRtcLocalhostIpHandling` is `disable_non_proxied_udp`, niet `DisableNonProxiedUdp`. De test 'Tekstwaarden' bewaakt dit; een nieuwe tekstwaarde komt pas door de test als de toegestane waarden met hun bron in de test staan.
 
 ## Live gemeten
 

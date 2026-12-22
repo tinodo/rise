@@ -23,7 +23,7 @@
       "name": "1",
       "type": "String",
       "value": "*",
-      "note": "Alle extensies blokkeren; al geïnstalleerde worden uitgezet. Lijstbeleid. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+      "note": "Alle extensies blokkeren; al geïnstalleerde worden uitgezet. Lijstbeleid. Learn ExtensionInstallBlocklist: de waarde '*' blokkeert alles; notitie i4 §2.2 A. Naam, type en waarde [BRON]."
     },
     {
       "scope": "machine",
@@ -39,7 +39,7 @@
       "name": "1",
       "type": "String",
       "value": "*",
-      "note": "Geen native messaging naar andere programma's. Lijstbeleid. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+      "note": "Geen native messaging naar andere programma's. Lijstbeleid. Learn NativeMessagingBlocklist: de waarde '*' weigert alle hosts; notitie i4 §2.2 A. Naam, type en waarde [BRON]."
     },
     {
       "scope": "machine",
@@ -95,7 +95,7 @@
       "name": "AutoLaunchProtocolsFromOrigins",
       "type": "String",
       "value": "[]",
-      "note": "Lege lijst met externe protocollen die zonder vraag mogen starten (besluit 9). Een JSON-lijst als REG_SZ. Learn Edge-beleid; notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
+      "note": "Lege lijst: geen extern protocol start zonder vraag (besluit 9). Een JSON-lijst als REG_SZ (Learn AutoLaunchProtocolsFromOrigins); een lege lijst staat niet als voorbeeld op Learn. Notitie i4 §2.2 A. Naam en type [BRON], waarde [AFGELEID]."
     },
     {
       "scope": "machine",
@@ -423,7 +423,7 @@
       "name": "1",
       "type": "String",
       "value": "*",
-      "note": "Alle apps in de zijbalk blokkeren (Edge 127+). Lijstbeleid. Learn Edge-beleid; notitie i4 §2.2 D. Naam en type [BRON], waarde [AFGELEID]."
+      "note": "Alle apps in de zijbalk blokkeren (Edge 127+). Lijstbeleid. Learn EdgeSidebarAppUrlHostBlockList: de waarde '*' blokkeert alle apps; notitie i4 §2.2 D. Naam, type en waarde [BRON]."
     },
     {
       "scope": "machine",
@@ -695,7 +695,7 @@
       "name": "DnsOverHttpsMode",
       "type": "String",
       "value": "off",
-      "note": "Versleutelde DNS (DNS-over-HTTPS) uit, zodat het netwerk de naamvragen ziet (besluit 9). Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+      "note": "Versleutelde DNS (DNS-over-HTTPS) uit, zodat het netwerk de naamvragen ziet (besluit 9). Learn DnsOverHttpsMode: de registerwaarde is 'off' (de andere zijn 'automatic' en 'secure'); notitie i4 §2.2 F. Naam, type en waarde [BRON]."
     },
     {
       "scope": "machine",
@@ -718,8 +718,8 @@
       "key": "SOFTWARE\\Policies\\Microsoft\\Edge",
       "name": "WebRtcLocalhostIpHandling",
       "type": "String",
-      "value": "DisableNonProxiedUdp",
-      "note": "WebRTC: geen UDP buiten de proxy om. Learn Edge-beleid; notitie i4 §2.2 F. Naam en type [BRON], waarde [AFGELEID]."
+      "value": "disable_non_proxied_udp",
+      "note": "WebRTC: TCP gebruiken, tenzij de proxy UDP ondersteunt; het lokale IP-adres lekt niet. De registerwaarde is de tekenreeks tussen haakjes in 'Policy options mapping' op Learn (WebRtcLocalhostIpHandling), niet de naam van de keuze (DisableNonProxiedUdp). Naam, type en waarde [BRON]."
     },
     {
       "scope": "machine",

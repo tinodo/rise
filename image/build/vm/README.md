@@ -7,7 +7,7 @@ Deze map heeft de scripts die op de build-VM draaien. `Install-Payload.ps1`, `In
 | `shell` | `Build-Shell.ps1` | compileert de RISE-shell naar `C:\Program Files\RISE\Shell\RiseShell.exe` |
 | `policy` | `Build-Policy.ps1` | bouwt `C:\RISE\policy\` zoals de eerste start het verwacht |
 | `firstboot` | `Install-FirstBoot.ps1` | registreert de taak `RISE First Boot` |
-| `lockdown` | `Lockdown.ps1` | haalt apps weg, deinstalleert OneDrive, zet WebClient en enkele onderdelen uit, ruimt op, verwijdert `C:\RISE-build` en schrijft `C:\RISE\state\lockdown.json` (zie `image/policy/lockdown.md`) |
+| `lockdown` | `Lockdown.ps1` | haalt apps weg, deinstalleert OneDrive, zet WebClient en enkele onderdelen uit, neemt iedereen behalve beheerders het recht af om af te sluiten, ruimt op, verwijdert `C:\RISE-build` en schrijft `C:\RISE\state\lockdown.json` (zie `image/policy/lockdown.md`) |
 
 Alles is Windows PowerShell 5.1 en alleen ASCII. Zonder `-Apply` is elk script een plan: het leest en controleert, schrijft op wat het zou doen en wijzigt niets. Een fout geeft afsluitcode 1 en een korte regel `FOUT: <code>: <uitleg>`.
 
@@ -132,7 +132,7 @@ Fouten van de generators (bijvoorbeeld een aanvulling die de toets weigert, of e
 
 ## Lockdown.ps1
 
-De laatste stap voor sysprep: `Lockdown.ps1 [-Apply | -Plan] [-Root C:\RISE] [-StagingRoot C:\RISE-build] [-DataPath <bestand>]`. De gegevens staan in `image/policy/lockdown.json` (het manifest zet ze neer als `C:\RISE-build\policy\lockdown.json`). Het script verwijdert apps, OneDrive, WebClient en enkele onderdelen, ruimt tijdelijke bestanden en logboeken op, maakt `C:\RISE\state` en `C:\RISE\logs` leeg (`logs` krijgt rechten voor alleen SYSTEM en beheerders, zoals het runtime-contract vraagt), verwijdert als allerlaatste `C:\RISE-build` (dus ook `config.json` en `work\`) en schrijft dan `C:\RISE\state\lockdown.json`. Er komt geen herstart en WinRM blijft aan. Uitvoeren weigert zonder beheerder en zonder `C:\RISE\build-info.json`. Alles staat in `image/policy/lockdown.md`.
+De laatste stap voor sysprep: `Lockdown.ps1 [-Apply | -Plan] [-Root C:\RISE] [-StagingRoot C:\RISE-build] [-DataPath <bestand>]`. De gegevens staan in `image/policy/lockdown.json` (het manifest zet ze neer als `C:\RISE-build\policy\lockdown.json`). Het script verwijdert apps, OneDrive, WebClient en enkele onderdelen, zet met `secedit` de rechten om af te sluiten alleen voor beheerders, ruimt tijdelijke bestanden en logboeken op, maakt `C:\RISE\state` en `C:\RISE\logs` leeg (`logs` krijgt rechten voor alleen SYSTEM en beheerders, zoals het runtime-contract vraagt), verwijdert als allerlaatste `C:\RISE-build` (dus ook `config.json` en `work\`) en schrijft dan `C:\RISE\state\lockdown.json`. Er komt geen herstart en WinRM blijft aan. Uitvoeren weigert zonder beheerder en zonder `C:\RISE\build-info.json`. Alles staat in `image/policy/lockdown.md`.
 
 ## De configuratie op de VM
 

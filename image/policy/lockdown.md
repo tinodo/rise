@@ -2,7 +2,7 @@
 
 Dit is de laatste stap van de build, vlak voordat Image Builder sysprep draait. Het script is `image/build/vm/Lockdown.ps1` (Windows PowerShell 5.1, alleen ASCII). De gegevens staan in `image/policy/lockdown.json`. Het schema staat in `image/schemas/lockdown.schema.json`.
 
-De lockdown haalt ingebouwde apps weg, deinstalleert OneDrive, zet WebClient en enkele Windows-onderdelen uit, controleert het auditbeleid, ruimt op en verwijdert als allerlaatste `C:\RISE-build`. Er komt **geen herstart**. WinRM, de Azure-agent en `C:\Windows\Temp` blijven ongemoeid: Image Builder heeft ze nodig tot sysprep.
+De lockdown haalt ingebouwde apps weg, deinstalleert OneDrive, zet WebClient en enkele Windows-onderdelen uit, controleert het auditbeleid, neemt iedereen behalve beheerders het recht af om de VM af te sluiten, ruimt op en verwijdert als allerlaatste `C:\RISE-build`. Er komt **geen herstart**. WinRM, de Azure-agent en `C:\Windows\Temp` blijven ongemoeid: Image Builder heeft ze nodig tot sysprep.
 
 ## Hoe het draait
 
@@ -36,11 +36,12 @@ Elke fout laat het script falen, maar eerst draaien de andere punten door, zodat
 | 4 | `features` | optionele onderdelen uitzetten (`Disable-WindowsOptionalFeature -NoRestart`) |
 | 5 | `capabilities` | Features on Demand verwijderen (`Remove-WindowsCapability`) |
 | 6 | `audit` | alleen lezen: de opdrachtregel van procescreatie mag niet aan staan |
-| 7 | `temp-files` | alleen `rise-*` en `*.rise-tmp` in de mappen voor tijdelijke bestanden (ook `rise-step-<naam>.ps1`, als het sjabloon de stappen zo neerzet), en `*.rise-tmp` onder `C:\RISE` |
-| 8 | `logs` | `C:\RISE\logs` leegmaken, aanmaken als hij ontbreekt en de rechten zetten: alleen SYSTEM en beheerders, geen erfelijkheid. De build hoort dat te doen (`image/payload/README.md`); anders maakt de eerste start de map aan met de rechten van `C:\RISE` en kan een student de logs lezen. Het script leest de rechten terug en faalt als er iemand anders bij kan |
-| 9 | `state-empty` | controleren dat `C:\RISE\state` niets van een eerdere VM bevat |
-| 10 | `event-logs` | de logboeken van de build leegmaken |
-| 11 | `remove-staging` | `C:\RISE-build` verwijderen (drie pogingen) |
+| 7 | `user-rights` | het recht om af te sluiten (`SeShutdownPrivilege`) en af te sluiten op afstand (`SeRemoteShutdownPrivilege`) alleen voor Administrators, met `secedit` (zie *Gebruikersrechten*). Leest eerst de huidige waarden, zet alleen die twee rechten, leest daarna terug en faalt als een ander recht veranderde |
+| 8 | `temp-files` | alleen `rise-*` en `*.rise-tmp` in de mappen voor tijdelijke bestanden (ook `rise-step-<naam>.ps1`, als het sjabloon de stappen zo neerzet), en `*.rise-tmp` onder `C:\RISE` |
+| 9 | `logs` | `C:\RISE\logs` leegmaken, aanmaken als hij ontbreekt en de rechten zetten: alleen SYSTEM en beheerders, geen erfelijkheid. De build hoort dat te doen (`image/payload/README.md`); anders maakt de eerste start de map aan met de rechten van `C:\RISE` en kan een student de logs lezen. Het script leest de rechten terug en faalt als er iemand anders bij kan |
+| 10 | `state-empty` | controleren dat `C:\RISE\state` niets van een eerdere VM bevat |
+| 11 | `event-logs` | de logboeken van de build leegmaken |
+| 12 | `remove-staging` | `C:\RISE-build` verwijderen (drie pogingen) |
 | daarna | | `C:\RISE\state\lockdown.json` schrijven |
 
 Een naam die niet bestaat, is geen fout. Een naam die niet in een lijst staat, blijft. Een pakket dat Windows als `NonRemovable` of `IsFramework` markeert, blijft staan, ook als het in de lijst staat.
@@ -62,6 +63,7 @@ Elk punt in `lockdown.json` heeft een `reason`, een `source` en een `evidence`.
 | `services` | 1 dienst (`WebClient`) | 23 diensten en patronen |
 | `features` | 9 onderdelen | 5 |
 | `capabilities` | 2 | 4 |
+| `userRights` | 2 rechten (`SeShutdownPrivilege`, `SeRemoteShutdownPrivilege`), alleen voor Administrators | 3 rechten voor aanmelden en diensten |
 | `eventLogs` | 7 logboeken | `Security`, `System`, `Application` |
 | `cleanup` | 2 patronen voor tijdelijke bestanden | `C:\Windows\Temp` zelf |
 
@@ -82,6 +84,18 @@ Blijven staan, met reden: Rekenmachine, Kladblok, Paint, Windows Terminal en Med
 - **Mogelijkheden**: Quick Assist en Steps Recorder. De naam telt tot de tildes (`App.Support.QuickAssist`); de versie achter de tildes doet er niet toe.
 - Hyper-V, `VirtualMachinePlatform`, `HypervisorPlatform`, `NetFx*` en Defender blijven staan, zodat Trusted Launch, VBS en geheugenintegriteit (HVCI) niet breken. Dat is een aanname.
 - Een onderdeel dat een herstart vraagt, wordt gemeld (`restartNeeded` in de staat). De lockdown herstart niet.
+
+### Gebruikersrechten (afsluiten)
+
+Ontwerp, besluit 2: studenten mogen de VM niet afsluiten of herstarten; het recht om de computer af te sluiten is voor hen verwijderd. `NoClose` in `shell.json` verbergt alleen de knop. Het recht zelf stond nergens in de repository: de codereview wees daarop. Dit deel van de lockdown neemt het af.
+
+- **Wat.** `SeShutdownPrivilege` (*Shut down the system*) en `SeRemoteShutdownPrivilege` (*Force shutdown from a remote system*) alleen voor `*S-1-5-32-544` (Administrators). Learn: op een Windows-client heeft *Shut down the system* standaard Administrators, Backup Operators en Users; *Force shutdown from a remote system* alleen Administrators. Het tweede recht staat dus al goed en de lockdown legt het vast. Learn zegt ook dat dit recht op een RD-sessiehost hoort te ontbreken bij gebruikers die geen reden hebben om te herstarten. Afmelden heeft het recht niet nodig: Learn (`ExitWindowsEx`) vraagt `SE_SHUTDOWN_NAME` alleen voor afsluiten, herstarten en uitzetten.
+- **Hoe.** Met `secedit.exe`, geen eigen tool. Eerst `secedit /export /cfg <tijdelijke map>\export.inf /areas user_rights` en het deel `[Privilege Rights]` lezen. Klopt een recht al, dan gebeurt er niets. Anders schrijft het script een sjabloon met **alleen** de rechten die niet kloppen en draait `secedit /configure /db <nieuwe tijdelijke database> /cfg <sjabloon> /areas user_rights`. De database is nieuw en bevat verder niets, dus er is niets anders dat kan worden toegepast. `/overwrite` en de database van het systeem zijn niet gebruikt. Daarna exporteert het opnieuw en controleert het dat de twee rechten precies goed staan **en dat elk ander recht gelijk is aan de toestand van voor het schrijven**. Anders faalt de build.
+- **Het sjabloon** is UTF-16 met BOM, zoals de exports van secedit zelf. De namen en SID's zijn gecontroleerd, zodat er geen extra regel of deel in het sjabloon kan komen. Een test eist dat `secedit.exe` een keer in het script staat, alleen met `/export` en `/configure`, en altijd met `/areas user_rights`.
+- **Plan-modus** leest wel (de export gaat naar een tijdelijke map die daarna verdwijnt) en schrijft nooit. Zonder beheerdersrechten geeft het plan een waarschuwing en uitvoeren een fout.
+- **De staat** noemt de rechten die veranderden en hoeveel accounts er voor en na waren, zonder SID's van de VM.
+- In het gegevensbestand staan `SeNetworkLogonRight` (WinRM tot sysprep), `SeRemoteInteractiveLogonRight` (aanmelden via AVD) en `SeServiceLogonRight` (diensten) onder 'niet aanraken', met reden. De controle na het schrijven geldt voor alle rechten.
+- Een wijziging van een recht werkt pas bij de volgende aanmelding van het account (Learn). Studenten melden zich pas aan na de eerste start.
 
 ### Niet aanraken
 
@@ -106,15 +120,15 @@ De lockdown zet **de opdrachtregel in procescreatie (gebeurtenis 4688) niet aan*
 
 | Bestand | Host | Wat |
 |---|---|---|
-| `image/tests/Test-Lockdown.vm.ps1` | Windows PowerShell 5.1 | het script met nepproviders in een tijdelijke map: plan verandert niets (schrijffuncties geven een fout), modi en weigeringen, apps, OneDrive, diensten, onderdelen, mogelijkheden, audit, opruimen, `state`, `logs` (ook de echte functies voor de rechten, op een tijdelijke map), logboeken, volgorde en staat, ongeldige gegevens, dat de nepproviders alle providers van het script dekken, en de controle op ASCII, syntaxis en verboden opdrachten |
-| `image/tests/Test-LockdownData.ps1` | PowerShell 7 | het schema, de lijsten 'niet aanraken', de koppeling met de firewall en `windows.json`, het schema van de staat, `Read-PostPackStep` en het manifest, en het script in PowerShell 7 |
-| `image/tests/live/Live-Lockdown-Inventory.vm.ps1` | Windows PowerShell 5.1, alleen op de runner | het plan met de echte leesfuncties en schrijffuncties die een fout geven; meldt wat van de lijst bestaat; een momentopname voor en na (apps, opstarttypes van diensten, onderdelen, aantal gebeurtenissen per logboek) bewijst dat er niets veranderde. De toets verwijdert of zet niets uit |
+| `image/tests/Test-Lockdown.vm.ps1` | Windows PowerShell 5.1 | het script met nepproviders in een tijdelijke map: plan verandert niets (schrijffuncties geven een fout), modi en weigeringen, apps, OneDrive, diensten, onderdelen, mogelijkheden, audit, gebruikersrechten (ook de echte functies voor het sjabloon en de export, met een nep-secedit), opruimen, `state`, `logs` (ook de echte functies voor de rechten, op een tijdelijke map), logboeken, volgorde en staat, ongeldige gegevens, dat de nepproviders alle providers van het script dekken, en de controle op ASCII, syntaxis en verboden opdrachten (ook dat `secedit` alleen voor de gebruikersrechten is) |
+| `image/tests/Test-LockdownData.ps1` | PowerShell 7 | het schema, de lijsten 'niet aanraken', de rechten voor afsluiten, de koppeling met de firewall en `windows.json`, het schema van de staat, `Read-PostPackStep` en het manifest, en het script in PowerShell 7 |
+| `image/tests/live/Live-Lockdown-Inventory.vm.ps1` | Windows PowerShell 5.1, alleen op de runner | het plan met de echte leesfuncties (ook `secedit /export`) en schrijffuncties die een fout geven; meldt wat van de lijst bestaat en wat de twee rechten nu zijn; een momentopname voor en na (apps, opstarttypes van diensten, onderdelen, de twee rechten, aantal gebeurtenissen per logboek) bewijst dat er niets veranderde. De toets verwijdert of zet niets uit en roept `secedit` alleen aan met `/export` |
 
 Elke test van het script draait in een tijdelijke map en raakt deze machine niet aan.
 
 ## Gemeten op de runner
 
-De live toets draaide op de runner van GitHub: Windows Server 2025 Datacenter, build 26100, Windows PowerShell 5.1 (geen Windows 11). Het plan met de echte leesfuncties slaagde zonder fout en zonder 'niet gelezen': het lezen van apps, diensten, onderdelen, mogelijkheden, register en logboeken werkt.
+De live toets draaide op de runner van GitHub: Windows Server 2025 Datacenter, build 26100, Windows PowerShell 5.1 (geen Windows 11). Het plan met de echte leesfuncties slaagde zonder fout en zonder 'niet gelezen': het lezen van apps, diensten, onderdelen, mogelijkheden, register, logboeken en gebruikersrechten werkt.
 
 | Wat | Gemeten |
 |---|---|
@@ -126,13 +140,14 @@ De live toets draaide op de runner van GitHub: Windows Server 2025 Datacenter, b
 | Mogelijkheden | `App.StepsRecorder` bestaat en is geïnstalleerd; `App.Support.QuickAssist` bestaat niet |
 | Audit | `ProcessCreationIncludeCmdLine_Enabled` is niet gezet |
 | Logboeken | alle 7 logboeken uit de lijst bestaan |
+| Gebruikersrechten | `secedit /export /cfg <bestand> /areas user_rights` werkt en geeft 31 rechten. `SeShutdownPrivilege` is `*S-1-5-32-544,*S-1-5-32-551` (Administrators en Backup Operators: de standaard van een server volgens Learn; op een Windows 11-client heeft Users het recht ook) en `SeRemoteShutdownPrivilege` is `*S-1-5-32-544`. De export schrijft de ingebouwde groepen als SID met een sterretje, en het script leest dat goed. Het plan zou `SeShutdownPrivilege` op `*S-1-5-32-544` zetten. Schrijven is niet geprobeerd |
 | Wat vanzelf verandert | de status (Running of Stopped) van diensten op aanvraag, zoals `WaaSMedicSvc` en `TrustedInstaller`, veranderde tijdens de eerste run van de toets. De toets vergelijkt daarom het opstarttype. Het aantal gebeurtenissen per logboek loopt vanzelf op; de toets eist dat het niet daalt |
 
 De namen van de onderdelen bestaan dus op Windows Server 2025. Dat bevestigt de namen, niet dat ze op een Windows 11-client bestaan of aan staan.
 
 ## Open punten
 
-Wat alleen een build-VM kan bevestigen. De schrijffuncties van het script (alles wat iets verwijdert of uitzet) zijn nergens echt uitgeprobeerd: de tests gebruiken nepproviders en de live test leest alleen. Alleen de functies voor de rechten van `logs` zijn echt uitgeprobeerd, op een tijdelijke map.
+Wat alleen een build-VM kan bevestigen. De schrijffuncties van het script (alles wat iets verwijdert of uitzet) zijn nergens echt uitgeprobeerd: de tests gebruiken nepproviders en de live test leest alleen. Alleen de functies voor de rechten van `logs` zijn echt uitgeprobeerd, op een tijdelijke map, en het lezen van de gebruikersrechten (`secedit /export`) op de runner.
 
 1. **Apps verwijderen op een echte image.** Of `Remove-AppxProvisionedPackage` en `Remove-AppxPackage -AllUsers` alle 25 namen aankunnen, en of sysprep daarna slaagt. Vooral `MicrosoftWindows.CrossDevice`, `MicrosoftWindows.Client.WebExperience` en `Microsoft.YourPhone` zijn niet beschreven. Of Start en zoeken blijven werken zonder `WebExperience` ook.
 2. **OneDrive.** Geen Microsoft-procedure gevonden (notitie i3 [OPEN]). `OneDriveSetup.exe /uninstall` is een aanname, de betekenis van een exitcode is niet gemeten, en de naam van de Run-waarde `OneDriveSetup` staat niet in Learn. Of de Marketplace-image `OneDriveSetup.exe` in `SysWOW64` of `System32` heeft, is niet gemeten (op de runner ontbreekt het). De test van het ontwerp (een nieuw profiel toont geen OneDrive) beslist.
@@ -143,10 +158,16 @@ Wat alleen een build-VM kan bevestigen. De schrijffuncties van het script (alles
 7. **Trusted Launch, VBS en HVCI.** Dat de lockdown ze niet raakt, volgt uit wat de lijsten laten staan (Hyper-V en platformonderdelen). Niet gemeten.
 8. **Image Builder start het script zonder parameters.** Dat de automodus daardoor uitvoert, volgt uit `image/build/README.md` en de bicep-sjabloon. Niet in Azure gemeten.
 9. **Andere diensten.** De notities (i3 par. 3.3) noemen `RemoteRegistry`, SSDP en UPnP, `WinHttpAutoProxySvc` en de NetBT-dienst als [OPEN]. De Xbox-diensten (`XblAuthManager`, `XblGameSave`, `XboxGipSvc`, `XboxNetApiSvc`) staan niet in de notities. De lockdown raakt geen van allen aan.
-10. **Het recht om af te sluiten.** Ontwerp besluit 2 zegt dat studenten het recht om de computer af te sluiten missen. Nergens in de repository staat een instelling die dat doet (`NoClose` in `shell.json` verbergt alleen de knop). Dat valt buiten deze stap; het vraagt een besluit wie het zet en wanneer (build of eerste start).
+10. **Gebruikersrechten voor afsluiten.**
+    - *Wat `/export` leest.* Learn zegt van `secedit /export`: 'exports security settings stored in a database'. Zonder `/db` is dat de systeemdatabase. Een antwoord op Microsoft Q&A zegt dat de export de actuele toestand toont, maar dat is geen documentatie. Op de runner geeft de export de standaardwaarden van de server (zie hierboven), wat past bij beide uitleggen; zonder schrijven valt het niet te onderscheiden. De controle na het schrijven leest met dezelfde opdracht. Toont de export na `/configure` de wijziging niet, dan faalt de build met een duidelijke melding en weet je dat dit kanaal niet volstaat.
+    - *Echte werking.* `secedit /configure` met een nieuwe database en een sjabloon met twee rechten is nergens echt uitgeprobeerd: niet op de runner (alleen lezen) en niet op een build-VM. De uitkomst, dat een standaardgebruiker het recht niet meer heeft, staat nergens gemeten.
+    - *Na sysprep en de eerste start.* Niet gemeten dat de rechten blijven. Of sysprep of de eerste start de lokale beveiligingsinstellingen aanraakt, is niet vastgesteld.
+    - *Gevolgen.* Backup Operators en Users verliezen het recht. Learn noemt dat het recht ook nodig is voor slaapstand, energiebeheer en om een afsluiting te annuleren: studenten kunnen die dus niet meer instellen. Of een AVD-sessie, de Azure-agent of Windows Update iets nodig heeft van `Users` of `Backup Operators`, is niet gemeten (alleen Administrators en SYSTEM horen erbij te kunnen).
+    - *Controle achteraf.* De probe of de acceptatietest hoort met het token van een standaardgebruiker te controleren dat `SeShutdownPrivilege` ontbreekt in `whoami /priv` (verzoek hieronder).
 11. **Rechten van `logs`.** De functies zijn op een tijdelijke map geprobeerd (erfelijkheid uit, alleen SYSTEM en Administrators, volledige controle). Op de build-VM en na sysprep is niet gemeten dat de rechten blijven en dat de eerste start (SYSTEM) erin kan schrijven. Dat laatste volgt uit de rechten van SYSTEM.
 
 ## Verzoeken aan andere eigenaars
 
 - **Bouwketen** (`image/build/post-pack-steps.json`): de lockdown moet de **laatste** stap zijn (dat is hij al: `shell`, `policy`, `firstboot`, `lockdown`). De stap werkt zonder parameters, zolang `C:\RISE-build\policy\lockdown.json` er staat (dat levert het manifest) en `C:\RISE\build-info.json` bestaat. Het voorstel van `image/build/vm/README.md` (de stappen met `-Apply` aanroepen) werkt ook: het script kent beide.
 - **Runtime en probe**: een controle dat `ProcessCreationIncludeCmdLine_Enabled` niet op 1 staat, omdat een ander beleid de waarde later kan aanzetten. Optioneel: `state\lockdown.json` als bewijs dat de lockdown slaagde.
+- **Probe en acceptatietest**: een controle met het token van een standaardgebruiker (een student, bijvoorbeeld via een aangemelde sessie of een taak onder een testaccount) dat `SeShutdownPrivilege` en `SeRemoteShutdownPrivilege` niet in het token staan (`whoami /priv`), en dat `shutdown.exe /r /t 0` wordt geweigerd. Een beheerder houdt het recht. De controle van het token hoort bij de eerste aanmelding van een student, want een wijziging werkt pas bij de volgende aanmelding.

@@ -21,10 +21,27 @@ function Get-Names {
     return , @($Items | ForEach-Object { [string] $_.name })
 }
 
+# Alleen lezen: secedit /export schrijft naar een tijdelijke map die daarna weggaat. Het geeft de regels van de twee rechten
+# die de lockdown zet, zoals de export ze schrijft.
+function Get-RightsSnapshot {
+    $directory = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-live-rights-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $directory | Out-Null
+    try {
+        $inf = Join-Path $directory 'export.inf'
+        $null = & secedit.exe /export /cfg $inf /areas user_rights /quiet
+        $lines = @(([System.IO.File]::ReadAllText($inf) -split "`r?`n") | Where-Object { $_ -match '^\s*Se(Remote)?ShutdownPrivilege\s*=' } | ForEach-Object { ($_ -replace '\s+', ' ').Trim() })
+        return ($lines -join ';')
+    }
+    finally {
+        Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # Wat deze toets niet mag veranderen. Elke sleutel is een stuk van de machine dat de lockdown zou kunnen raken.
 # De mogelijkheden (Get-WindowsCapability) staan er niet in, om de looptijd te beperken; het plan leest ze zelf een keer.
 function Get-Snapshot {
     $snapshot = [ordered]@{}
+    $snapshot['gebruikersrechten (afsluiten)'] = Get-RightsSnapshot
     $snapshot['apps in de provisioning'] = (@(Get-AppxProvisionedPackage -Online | ForEach-Object { [string] $_.PackageName } | Sort-Object) -join ';')
     $snapshot['apps van alle gebruikers'] = (@(Get-AppxPackage -AllUsers | ForEach-Object { [string] $_.PackageFullName } | Sort-Object) -join ';')
     $serviceNames = @((Get-Names $data.services.disable) + (Get-Names $data.services.keep) | Where-Object { $_ -notmatch '\*' })
@@ -79,6 +96,7 @@ Invoke-ImageTest -Name 'Live: Lockdown.ps1 -Plan leest de runner, meldt wat van 
             RemoveProvisionedApp = $refuse; RemoveInstalledApp = $refuse; RunProgram = $refuse
             TestDefaultUserValue = $refuse; RemoveDefaultUserValue = $refuse; DisableService = $refuse
             DisableFeature = $refuse; RemoveCapability = $refuse; ClearEventLog = $refuse; ProtectDirectory = $refuse
+            SetUserRights = $refuse
         }
         $lines = @(
             & $lockdownScript -Plan -DataPath $dataFile -Root (Join-Path $workspace 'RISE') `
@@ -93,6 +111,10 @@ Invoke-ImageTest -Name 'Live: Lockdown.ps1 -Plan leest de runner, meldt wat van 
     foreach ($line in $lines) { "plan| $line" | Out-Host }
     Assert-True (@($lines | Where-Object { $_ -like 'FOUT:*' }).Count -eq 0) 'het plan heeft geen fouten'
     Assert-True (@($lines | Where-Object { $_ -match 'niet gelezen' }).Count -eq 0) 'de echte leesfuncties werken op de runner'
+    Assert-True (@($lines | Where-Object { $_ -match 'gebruikersrechten lezen' }).Count -eq 0) 'secedit /export werkt op de runner'
+    $rightLines = @($lines | Where-Object { $_ -match '^GELEZEN: Se(Remote)?ShutdownPrivilege = ' })
+    Assert-Equal 2 $rightLines.Count 'beide rechten van de lijst zijn gelezen met secedit /export'
+    foreach ($line in $rightLines) { Assert-True ($line -match '= \*?[A-Za-z0-9-]') "het recht heeft een waarde in de export, niet niemand: $line" }
     Assert-True ($lines[-1] -eq 'RISE lockdown (PLAN): er is niets gewijzigd.') 'de slotregel zegt dat er niets is gewijzigd'
     Assert-True (@($lines | Where-Object { $_ -match '^OK: .*(verwijderd|uitgezet|leeggemaakt|staat uit)' }).Count -eq 0) 'in plan-modus staat geen enkele regel dat iets is gedaan'
 
@@ -109,6 +131,7 @@ Invoke-ImageTest -Name 'Live: Lockdown.ps1 -Plan leest de runner, meldt wat van 
     "Runner, wat van de lijst bestaat: alle gebruikers=$(@($presentInstalled).Count): $(@($presentInstalled) -join ', ')" | Out-Host
     "Runner, apps op de machine: provisioning=$(@(Get-AppxProvisionedPackage -Online).Count), alle gebruikers=$(@(Get-AppxPackage -AllUsers).Count)" | Out-Host
     foreach ($line in @($skipped) + @($services) + @($features) + @($capabilities) + @($oneDrive) + @($audit)) { "Runner: $line" | Out-Host }
+    foreach ($line in @($lines | Where-Object { $_ -match '^(GELEZEN|PLAN: recht|AL KLAAR: Se)' })) { "Runner, gebruikersrechten: $line" | Out-Host }
 
     $existing = @()
     $missing = @()
@@ -148,6 +171,12 @@ Invoke-ImageTest -Name 'Live: deze toets roept geen enkele opdracht aan die de r
         }
     }
     Assert-True ($commands.Count -gt 20) 'de opdrachten van de toets zijn gevonden'
+
+    # secedit mag hier alleen lezen: een aanroep, met /export en nooit met /configure.
+    $secedit = @($commands | Where-Object { $_.GetCommandName() -ceq 'secedit.exe' })
+    Assert-Equal 1 $secedit.Count 'secedit.exe wordt een keer aangeroepen'
+    Assert-True ($secedit[0].Extent.Text -match '/export') 'en dan om te exporteren'
+    Assert-True ($secedit[0].Extent.Text -notmatch '/configure|/import|/overwrite|/analyze') 'de aanroep schrijft niets'
 }
 
 Write-TestSummary

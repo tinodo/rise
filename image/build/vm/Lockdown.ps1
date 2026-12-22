@@ -15,7 +15,8 @@ $ErrorActionPreference = 'Stop'
 
 # De laatste stap van de build, vlak voor sysprep. Het haalt ingebouwde apps weg (uit de provisioning en per gebruiker),
 # deinstalleert OneDrive, zet WebClient en enkele Windows-onderdelen uit, controleert dat de opdrachtregel van
-# procescreatie niet in het logboek komt, ruimt op en verwijdert als allerlaatste C:\RISE-build. Wat er gebeurt,
+# procescreatie niet in het logboek komt, neemt iedereen behalve beheerders het recht af om de VM af te sluiten
+# (secedit), ruimt op en verwijdert als allerlaatste C:\RISE-build. Wat er gebeurt,
 # staat in image\policy\lockdown.json (elk punt met reden, bron en bewijsstatus). Uitleg: image\policy\lockdown.md.
 #
 # Er komt GEEN herstart. WinRM, de Azure-agent en C:\Windows\Temp blijven ongemoeid: Image Builder heeft ze nodig
@@ -139,6 +140,119 @@ function Get-LockdownDirectoryAccess {
     return [pscustomobject]@{ Protected = [bool] $acl.AreAccessRulesProtected; Sids = $sorted }
 }
 
+# Leest het deel [Privilege Rights] van een export van secedit ('SeNaam = *S-1-5-32-544,*S-1-5-32-545'). Het geeft een
+# hashtable van recht naar een lijst met accounts, zoals ze in de export staan. Andere delen worden genegeerd.
+function ConvertFrom-LockdownRightsInf {
+    param([string] $Text)
+    $rights = @{}
+    $inSection = $false
+    foreach ($line in ($Text -split "`r?`n")) {
+        $trimmed = $line.Trim()
+        if ($trimmed.Length -eq 0 -or $trimmed.StartsWith(';')) { continue }
+        if ($trimmed.StartsWith('[')) {
+            $inSection = ($trimmed -ieq '[Privilege Rights]')
+            continue
+        }
+        if (-not $inSection) { continue }
+        $separator = $trimmed.IndexOf('=')
+        if ($separator -lt 1) {
+            throw ('een regel in [Privilege Rights] heeft niet de vorm Naam = waarde: ' + $trimmed)
+        }
+        $name = $trimmed.Substring(0, $separator).Trim()
+        if ($name -cnotmatch '^Se[A-Za-z]{3,60}$') {
+            throw ('ongeldige naam van een recht in de export van secedit: ' + $name)
+        }
+        $accounts = New-Object System.Collections.ArrayList
+        foreach ($part in $trimmed.Substring($separator + 1).Split(',')) {
+            $value = $part.Trim()
+            if ($value.Length -gt 0) { [void] $accounts.Add($value) }
+        }
+        $rights[$name] = [string[]] $accounts.ToArray()
+    }
+    return $rights
+}
+
+# Maakt het beveiligingssjabloon dat secedit /configure leest. Alleen de rechten in $Rights staan erin, dus alleen die
+# veranderen. De namen en SID's zijn gecontroleerd: er kan geen extra regel of sectie in het sjabloon komen.
+function ConvertTo-LockdownRightsInf {
+    param([hashtable] $Rights)
+    $names = [string[]] @($Rights.Keys)
+    [System.Array]::Sort($names, [System.StringComparer]::Ordinal)
+    $lines = New-Object System.Collections.ArrayList
+    foreach ($header in '[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]') {
+        [void] $lines.Add($header)
+    }
+    foreach ($name in $names) {
+        if ($name -cnotmatch '^Se[A-Za-z]{3,60}$') { throw ('ongeldige naam van een recht: ' + $name) }
+        $accounts = @($Rights[$name] | ForEach-Object { [string] $_ })
+        foreach ($account in $accounts) {
+            if ($account -cnotmatch '^\*S-1-[0-9]+(-[0-9]+)+$') { throw ('ongeldige SID voor ' + $name + ': ' + $account) }
+        }
+        [void] $lines.Add($name + ' = ' + ($accounts -join ','))
+    }
+    return (($lines.ToArray() -join "`r`n") + "`r`n")
+}
+
+# Zelfde lijst met accounts, ongeacht volgorde en hoofdletters.
+function Test-LockdownSameSet {
+    param([string[]] $Left, [string[]] $Right)
+    $a = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in $Left) { [void] $a.Add($item) }
+    $b = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in $Right) { [void] $b.Add($item) }
+    return $a.SetEquals($b)
+}
+
+$script:DefaultSecedit = {
+    param([string[]] $Arguments)
+    return (Invoke-LockdownNative -FilePath 'secedit.exe' -Arguments $Arguments)
+}
+
+# De huidige gebruikersrechten (alleen lezen): secedit /export schrijft ze naar een tijdelijke map en die gaat daarna weg.
+# $Secedit vervangt secedit.exe in de tests.
+function Get-LockdownUserRights {
+    param([scriptblock] $Secedit = $script:DefaultSecedit)
+    $directory = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-secedit-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    try {
+        $inf = Join-Path $directory 'export.inf'
+        $run = & $Secedit @('/export', '/cfg', $inf, '/areas', 'user_rights', '/log', (Join-Path $directory 'export.log'), '/quiet')
+        if ([int] $run.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $inf -PathType Leaf)) {
+            throw ('secedit /export mislukte (exitcode ' + $run.ExitCode + '): ' + ((@($run.Output) -join ' ').Trim()))
+        }
+        return (ConvertFrom-LockdownRightsInf -Text ([System.IO.File]::ReadAllText($inf)))
+    }
+    finally {
+        Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Zet de rechten in $Rights met secedit /configure en een nieuwe, tijdelijke database. Zo is de database zonder andere
+# instellingen en verandert niets anders dan wat in het sjabloon staat. De sjabloon is UTF-16 met BOM, zoals de exports
+# van secedit zelf.
+function Set-LockdownUserRights {
+    param([hashtable] $Rights, [scriptblock] $Secedit = $script:DefaultSecedit)
+    $text = ConvertTo-LockdownRightsInf -Rights $Rights
+    $directory = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-secedit-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    try {
+        $inf = Join-Path $directory 'rights.inf'
+        $log = Join-Path $directory 'rights.log'
+        [System.IO.File]::WriteAllText($inf, $text, [System.Text.Encoding]::Unicode)
+        $run = & $Secedit @('/configure', '/db', (Join-Path $directory 'rights.sdb'), '/cfg', $inf, '/areas', 'user_rights', '/log', $log, '/quiet')
+        if ([int] $run.ExitCode -ne 0) {
+            $detail = ''
+            if (Test-Path -LiteralPath $log -PathType Leaf) {
+                $detail = ' ' + ((@(Get-Content -LiteralPath $log -Tail 5 -ErrorAction SilentlyContinue) -join ' ').Trim())
+            }
+            throw ('secedit /configure mislukte (exitcode ' + $run.ExitCode + '): ' + ((@($run.Output) -join ' ').Trim()) + $detail)
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # Alles wat de machine leest of verandert zit in een provider. De tests vervangen ze allemaal.
 function New-LockdownProvider {
     $provider = @{}
@@ -197,6 +311,13 @@ function New-LockdownProvider {
     $provider.GetDirectoryAccess = {
         param([string] $Path)
         return (Get-LockdownDirectoryAccess -Path $Path)
+    }
+    $provider.GetUserRights = {
+        return (Get-LockdownUserRights)
+    }
+    $provider.SetUserRights = {
+        param([hashtable] $Rights)
+        Set-LockdownUserRights -Rights $Rights
     }
 
     $provider.GetService = {
@@ -436,6 +557,45 @@ function Assert-LockdownData {
     foreach ($decision in (Get-LockdownItems $audit 'decisions' 'audit')) {
         Assert-LockdownItem -Item $decision -Where 'audit.decisions'
         Assert-LockdownField -Item $decision -Field 'decision' -Where 'audit.decisions'
+    }
+
+    $userRights = Get-LockdownSection -Parent $Data -Name 'userRights' -Where 'het bestand'
+    $keepRights = Get-LockdownItems $userRights 'keep' 'userRights'
+    foreach ($item in $keepRights) {
+        Assert-LockdownItem -Item $item -Where 'userRights.keep'
+        if ([string] $item.name -cnotmatch '^Se[A-Za-z]{3,60}$') {
+            throw ('Het gegevensbestand is ongeldig: userRights.keep heeft een ongeldige naam: ' + $item.name + '.')
+        }
+    }
+    $setRights = Get-LockdownItems $userRights 'set' 'userRights'
+    if ($setRights.Count -lt 1) {
+        throw 'Het gegevensbestand is ongeldig: userRights.set is leeg.'
+    }
+    $seenRights = @{}
+    foreach ($item in $setRights) {
+        Assert-LockdownItem -Item $item -Where 'userRights.set' -NameField 'right'
+        $right = [string] $item.right
+        if ($right -cnotmatch '^Se[A-Za-z]{3,60}$') {
+            throw ('Het gegevensbestand is ongeldig: userRights.set heeft een ongeldig recht: ' + $right + '.')
+        }
+        if ($seenRights.ContainsKey($right.ToLowerInvariant())) {
+            throw ('Het gegevensbestand is ongeldig: ' + $right + ' staat dubbel in userRights.set.')
+        }
+        $seenRights[$right.ToLowerInvariant()] = $true
+        foreach ($kept in $keepRights) {
+            if ($right -ieq [string] $kept.name) {
+                throw ('Het gegevensbestand is ongeldig: ' + $right + ' wordt gezet in userRights.set en staat in de lijst niet aanraken.')
+            }
+        }
+        $principals = Get-LockdownItems $item 'principals' 'userRights.set'
+        if ($principals.Count -lt 1) {
+            throw ('Het gegevensbestand is ongeldig: ' + $right + ' heeft geen principals.')
+        }
+        foreach ($principal in $principals) {
+            if (([string] $principal) -cnotmatch '^\*S-1-[0-9]+(-[0-9]+)+$') {
+                throw ('Het gegevensbestand is ongeldig: ' + $right + ' heeft een principal die geen SID met voorloop-sterretje is: ' + $principal + '.')
+            }
+        }
     }
 }
 
@@ -877,9 +1037,100 @@ function Invoke-LockdownAudit {
     }
 }
 
+function Invoke-LockdownUserRights {
+    param([hashtable] $Context)
+    $p = $Context.P
+    Write-RiseLine 'Stap 7: gebruikersrechten aanpassen (alleen de rechten in de lijst, met secedit)'
+    $step = New-LockdownStep -Name 'user-rights'
+    [void] $Context.Steps.Add($step)
+    $items = @($Context.Data.userRights.set)
+    try {
+        $before = & $p.GetUserRights
+    }
+    catch {
+        $message = 'de gebruikersrechten lezen (secedit /export) mislukte: ' + (Get-LockdownErrorText $_)
+        if ($Context.Apply) {
+            Add-LockdownFailure -Context $Context -Message $message
+            return
+        }
+        Write-RiseLine ('PLAN: ' + $message)
+        foreach ($item in $items) {
+            Write-RiseLine ('PLAN: recht ' + $item.right + ' instellen op ' + (@($item.principals) -join ',') + ' (de huidige waarde is niet gelezen)')
+        }
+        return
+    }
+    Write-RiseLine ('GELEZEN: ' + @($before.Keys).Count + ' rechten in de export van secedit')
+
+    $wanted = @{}
+    $counts = @{}
+    foreach ($item in $items) {
+        $right = [string] $item.right
+        $target = @($item.principals | ForEach-Object { [string] $_ })
+        $current = @()
+        if ($before.ContainsKey($right)) { $current = @($before[$right] | ForEach-Object { [string] $_ }) }
+        $currentText = 'niemand'
+        if ($current.Count -gt 0) { $currentText = $current -join ',' }
+        Write-RiseLine ('GELEZEN: ' + $right + ' = ' + $currentText)
+        if (Test-LockdownSameSet -Left $current -Right $target) {
+            Write-RiseLine ('AL KLAAR: ' + $right + ' is ' + ($target -join ','))
+            [void] $step.unchanged.Add($right)
+            continue
+        }
+        if (-not $Context.Apply) {
+            Write-RiseLine ('PLAN: recht ' + $right + ' instellen op ' + ($target -join ',') + ' (nu: ' + $currentText + ')')
+            continue
+        }
+        $wanted[$right] = $target
+        $counts[$right] = $current.Count
+    }
+    if (-not $Context.Apply -or $wanted.Count -eq 0) { return }
+
+    try {
+        $null = & $p.SetUserRights $wanted
+        $after = & $p.GetUserRights
+        $problems = New-Object System.Collections.ArrayList
+        foreach ($right in @($wanted.Keys | Sort-Object)) {
+            $now = @()
+            if ($after.ContainsKey($right)) { $now = @($after[$right] | ForEach-Object { [string] $_ }) }
+            if (Test-LockdownSameSet -Left $now -Right $wanted[$right]) {
+                [void] $step.changed.Add($right)
+                [void] $step.notes.Add($right + ': ' + $counts[$right] + ' account(s) voor, ' + @($wanted[$right]).Count + ' erna')
+                Write-RiseLine ('OK: ' + $right + ' is nu ' + ($wanted[$right] -join ','))
+            }
+            else {
+                $nowText = 'niemand'
+                if ($now.Count -gt 0) { $nowText = $now -join ',' }
+                [void] $problems.Add($right + ' is na het schrijven ' + $nowText + ' in plaats van ' + ($wanted[$right] -join ','))
+            }
+        }
+        # Alles wat niet gezet werd, moet na het schrijven gelijk zijn aan wat het was.
+        $names = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($name in @($before.Keys)) { [void] $names.Add([string] $name) }
+        foreach ($name in @($after.Keys)) { [void] $names.Add([string] $name) }
+        $others = New-Object System.Collections.ArrayList
+        foreach ($name in $names) {
+            if ($wanted.ContainsKey($name)) { continue }
+            $was = @()
+            if ($before.ContainsKey($name)) { $was = @($before[$name] | ForEach-Object { [string] $_ }) }
+            $is = @()
+            if ($after.ContainsKey($name)) { $is = @($after[$name] | ForEach-Object { [string] $_ }) }
+            if (-not (Test-LockdownSameSet -Left $was -Right $is)) { [void] $others.Add($name) }
+        }
+        if ($others.Count -gt 0) {
+            [void] $problems.Add('andere rechten zijn veranderd: ' + ($others -join ', '))
+        }
+        if ($problems.Count -gt 0) {
+            throw ($problems -join '; ')
+        }
+    }
+    catch {
+        Add-LockdownFailure -Context $Context -Message ('de gebruikersrechten zetten mislukte: ' + (Get-LockdownErrorText $_))
+    }
+}
+
 function Invoke-LockdownTempFiles {
     param([hashtable] $Context)
-    Write-RiseLine 'Stap 7: tijdelijke bestanden van RISE opruimen'
+    Write-RiseLine 'Stap 8: tijdelijke bestanden van RISE opruimen'
     $step = New-LockdownStep -Name 'temp-files'
     [void] $Context.Steps.Add($step)
     $files = New-Object System.Collections.ArrayList
@@ -938,7 +1189,7 @@ function Invoke-LockdownTempFiles {
 function Invoke-LockdownLogs {
     param([hashtable] $Context)
     $p = $Context.P
-    Write-RiseLine 'Stap 8: C:\RISE\logs leegmaken en alleen toegankelijk maken voor SYSTEM en beheerders'
+    Write-RiseLine 'Stap 9: C:\RISE\logs leegmaken en alleen toegankelijk maken voor SYSTEM en beheerders'
     $step = New-LockdownStep -Name 'logs'
     [void] $Context.Steps.Add($step)
     $logs = Join-Path $Context.Root 'logs'
@@ -993,7 +1244,7 @@ function Invoke-LockdownLogs {
 # Het image mag geen profielgegevens van een eerdere VM meenemen. Alleen de namen staan in de melding, nooit de inhoud.
 function Invoke-LockdownStateCheck {
     param([hashtable] $Context)
-    Write-RiseLine 'Stap 9: controleren dat C:\RISE\state geen gegevens van een eerdere VM bevat'
+    Write-RiseLine 'Stap 10: controleren dat C:\RISE\state geen gegevens van een eerdere VM bevat'
     $step = New-LockdownStep -Name 'state-empty'
     [void] $Context.Steps.Add($step)
     $state = Join-Path $Context.Root 'state'
@@ -1019,7 +1270,7 @@ function Invoke-LockdownStateCheck {
 function Invoke-LockdownEventLogs {
     param([hashtable] $Context)
     $p = $Context.P
-    Write-RiseLine 'Stap 10: logboeken van de build leegmaken (niet Security, System en Application)'
+    Write-RiseLine 'Stap 11: logboeken van de build leegmaken (niet Security, System en Application)'
     $step = New-LockdownStep -Name 'event-logs'
     [void] $Context.Steps.Add($step)
     foreach ($item in @($Context.Data.eventLogs.clear)) {
@@ -1050,7 +1301,7 @@ function Invoke-LockdownEventLogs {
 function Invoke-LockdownRemoveStaging {
     param([hashtable] $Context)
     $p = $Context.P
-    Write-RiseLine ('Stap 11: ' + $Context.StagingRoot + ' verwijderen (als laatste)')
+    Write-RiseLine ('Stap 12: ' + $Context.StagingRoot + ' verwijderen (als laatste)')
     $step = New-LockdownStep -Name 'remove-staging'
     [void] $Context.Steps.Add($step)
     $path = $Context.StagingRoot
@@ -1194,6 +1445,7 @@ Invoke-LockdownServices -Context $context
 Invoke-LockdownFeatures -Context $context
 Invoke-LockdownCapabilities -Context $context
 Invoke-LockdownAudit -Context $context
+Invoke-LockdownUserRights -Context $context
 Assert-LockdownNoFailures -Context $context -After 'de stappen die iets verwijderen of uitzetten'
 
 Invoke-LockdownTempFiles -Context $context

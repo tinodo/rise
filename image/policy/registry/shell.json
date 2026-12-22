@@ -23,7 +23,7 @@
       "name": "NoClose",
       "type": "DWord",
       "value": 1,
-      "note": "Afsluiten en herstarten uit de menu's halen. Besluit 2; notitie i2 §1.4, in-box ADMX StartMenu.admx [BRON]. Stopt shutdown.exe niet: dat doen AppLocker en het afgenomen recht."
+      "note": "Afsluiten en herstarten uit de menu's halen. Besluit 2; notitie i2 §1.4, in-box ADMX StartMenu.admx [BRON]. Stopt shutdown.exe niet: dat doen AppLocker en het recht SeShutdownPrivilege, dat de lockdown van de build afneemt (image/policy/lockdown.json)."
     },
     {
       "scope": "nonadmin",

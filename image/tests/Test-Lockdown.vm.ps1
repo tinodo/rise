@@ -11,12 +11,12 @@ $dataFile = Join-Path (Get-ImageRoot) 'policy\lockdown.json'
 $realData = Get-Content -LiteralPath $dataFile -Raw | ConvertFrom-Json
 
 $expectedSteps = @(
-    'appx-provisioned', 'appx-installed', 'onedrive', 'services', 'features', 'capabilities', 'audit',
+    'appx-provisioned', 'appx-installed', 'onedrive', 'services', 'features', 'capabilities', 'audit', 'user-rights',
     'temp-files', 'logs', 'state-empty', 'event-logs', 'remove-staging'
 )
 $writeProviders = @(
     'RemoveProvisionedApp', 'RemoveInstalledApp', 'RunProgram', 'TestDefaultUserValue', 'RemoveDefaultUserValue',
-    'DisableService', 'DisableFeature', 'RemoveCapability', 'ClearEventLog', 'ProtectDirectory'
+    'DisableService', 'DisableFeature', 'RemoveCapability', 'ClearEventLog', 'ProtectDirectory', 'SetUserRights'
 )
 
 function Invoke-Script {
@@ -61,6 +61,17 @@ function New-World {
         ClearFails = @()
         AccessProtected = $true
         AccessSids = @('S-1-5-18', 'S-1-5-32-544')
+        UserRights = @{
+            SeShutdownPrivilege = @('*S-1-5-32-544', '*S-1-5-32-551', '*S-1-5-32-545')
+            SeRemoteShutdownPrivilege = @('*S-1-5-32-544')
+            SeBackupPrivilege = @('*S-1-5-32-544', '*S-1-5-32-551')
+            SeNetworkLogonRight = @('*S-1-1-0', '*S-1-5-32-544', '*S-1-5-32-545', '*S-1-5-32-551')
+            SeRemoteInteractiveLogonRight = @('*S-1-5-32-544', '*S-1-5-32-555')
+            SeTcbPrivilege = @()
+        }
+        RightsReadFails = $false
+        RightsIgnoreSet = $false
+        RightsAlsoChange = ''
     }
     if (-not $Empty) {
         foreach ($name in 'Microsoft.Copilot', 'Microsoft.Todos', 'Microsoft.WindowsStore', 'Microsoft.WindowsCalculator', 'Microsoft.XboxGamingOverlay') {
@@ -209,6 +220,22 @@ function New-FakeProvider {
         param([string] $Path)
         $w = $global:LockdownWorld
         return [pscustomobject]@{ Protected = [bool] $w.AccessProtected; Sids = [string[]] @($w.AccessSids) }
+    }
+    $p.GetUserRights = {
+        $w = $global:LockdownWorld
+        if ($w.RightsReadFails) { throw "nep: secedit /export mislukte (exitcode 1): Toegang geweigerd.`nTweede regel." }
+        $copy = @{}
+        foreach ($name in @($w.UserRights.Keys)) { $copy[$name] = [string[]] @($w.UserRights[$name]) }
+        return $copy
+    }
+    $p.SetUserRights = {
+        param([hashtable] $Rights)
+        $w = $global:LockdownWorld
+        $text = (@($Rights.Keys | Sort-Object) | ForEach-Object { $_ + '=' + (@($Rights[$_]) -join '+') }) -join ';'
+        [void] $w.Calls.Add('SetUserRights ' + $text + ' staging=' + (Test-Path -LiteralPath $w.Staging))
+        if ($w.RightsIgnoreSet) { return }
+        foreach ($name in @($Rights.Keys)) { $w.UserRights[$name] = [string[]] @($Rights[$name]) }
+        if ($w.RightsAlsoChange) { $w.UserRights[$w.RightsAlsoChange] = [string[]] @('*S-1-5-32-544') }
     }
     return $p
 }
@@ -628,6 +655,171 @@ try {
         }
     }
 
+    Invoke-ImageTest -Name 'Gebruikersrechten: alleen het recht uit de lijst dat niet klopt wordt gezet, in een keer, en alle andere rechten blijven gelijk' -Action {
+        $case = New-Case 'rights'
+        $world = New-World $case
+        $before = @{}
+        foreach ($name in @($world.UserRights.Keys)) { $before[$name] = (@($world.UserRights[$name]) -join ',') }
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-Equal '' $result.Error "uitvoeren slaagt: $($result.Output)"
+        $calls = @(Get-WorldCalls 'SetUserRights *')
+        Assert-Equal 1 $calls.Count 'een keer geschreven'
+        Assert-Equal 'SetUserRights SeShutdownPrivilege=*S-1-5-32-544 staging=True' $calls[0] 'alleen SeShutdownPrivilege, alleen Administrators, voordat C:\RISE-build weggaat'
+        Assert-Equal '*S-1-5-32-544' (@($world.UserRights['SeShutdownPrivilege']) -join ',') 'afsluiten alleen voor Administrators'
+        foreach ($name in @($before.Keys)) {
+            if ($name -eq 'SeShutdownPrivilege') { continue }
+            Assert-Equal $before[$name] (@($world.UserRights[$name]) -join ',') "$name is ongemoeid"
+        }
+        Assert-True ($result.Output -match 'GELEZEN: SeShutdownPrivilege = \*S-1-5-32-544,\*S-1-5-32-551,\*S-1-5-32-545') 'de uitvoer noemt de oude waarde'
+        Assert-True ($result.Output -match 'AL KLAAR: SeRemoteShutdownPrivilege is \*S-1-5-32-544') 'het tweede recht stond al goed'
+        Assert-True ($result.Output -match 'OK: SeShutdownPrivilege is nu \*S-1-5-32-544') 'de uitvoer noemt de nieuwe waarde'
+        $step = Get-Step (Get-State $case) 'user-rights'
+        Assert-Equal 'SeShutdownPrivilege' (@($step.changed) -join ',') 'de staat noemt wat veranderde'
+        Assert-Equal 'SeRemoteShutdownPrivilege' (@($step.unchanged) -join ',') 'en wat al goed was'
+        Assert-Equal 'SeShutdownPrivilege: 3 account(s) voor, 1 erna' (@($step.notes) -join ',') 'aantallen en geen SID''s van de VM'
+        $json = Get-Content -LiteralPath (Join-Path $case.Root 'state\lockdown.json') -Raw
+        Assert-True ($json -notmatch 'S-1-5-32-551|S-1-5-32-545') 'de staat bevat de oude accounts niet'
+    }
+
+    Invoke-ImageTest -Name 'Gebruikersrechten: wat al klopt wordt niet geschreven (ook bij een andere hoofdletter); een recht dat ontbreekt in de export wordt gezet' -Action {
+        $case = New-Case 'rights-done'
+        $world = New-World $case
+        $world.UserRights['SeShutdownPrivilege'] = @('*s-1-5-32-544')
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-Equal '' $result.Error "uitvoeren slaagt: $($result.Output)"
+        Assert-Equal 0 @(Get-WorldCalls 'SetUserRights *').Count 'niets geschreven'
+        $step = Get-Step (Get-State $case) 'user-rights'
+        Assert-Equal 'SeShutdownPrivilege,SeRemoteShutdownPrivilege' (@($step.unchanged) -join ',') 'de staat noemt beide onder unchanged'
+        Assert-Equal 0 @($step.changed).Count 'niets veranderd'
+
+        $case = New-Case 'rights-missing'
+        $world = New-World $case
+        $world.UserRights.Remove('SeRemoteShutdownPrivilege')
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-Equal '' $result.Error "uitvoeren slaagt: $($result.Output)"
+        Assert-Equal 'SetUserRights SeRemoteShutdownPrivilege=*S-1-5-32-544;SeShutdownPrivilege=*S-1-5-32-544 staging=True' @(Get-WorldCalls 'SetUserRights *')[0] 'beide in een aanroep'
+        Assert-True ($result.Output -match 'GELEZEN: SeRemoteShutdownPrivilege = niemand') 'een ontbrekend recht heeft niemand'
+    }
+
+    Invoke-ImageTest -Name 'Gebruikersrechten: het plan leest en noemt wat het zou zetten, en schrijft niets; een export die niet te lezen is, geeft een plan en in uitvoeren een fout' -Action {
+        $case = New-Case 'rights-plan'
+        $world = New-World $case
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Plan = $true } -ReadOnly)
+        Assert-Equal '' $result.Error 'plan-modus slaagt, ook als schrijven een fout geeft'
+        Assert-True ($result.Output -match 'PLAN: recht SeShutdownPrivilege instellen op \*S-1-5-32-544 \(nu: \*S-1-5-32-544,\*S-1-5-32-551,\*S-1-5-32-545\)') 'het plan noemt oud en nieuw'
+        Assert-True ($result.Output -match 'GELEZEN: \d+ rechten in de export van secedit') 'het plan leest de rechten'
+        Assert-Equal 0 $world.Calls.Count 'geen schrijfactie'
+
+        $case = New-Case 'rights-unreadable'
+        $world = New-World $case
+        $world.RightsReadFails = $true
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Plan = $true } -ReadOnly)
+        Assert-Equal '' $result.Error 'plan-modus slaagt'
+        Assert-True ($result.Output -match 'PLAN: de gebruikersrechten lezen \(secedit /export\) mislukte: nep: secedit /export mislukte \(exitcode 1\): Toegang geweigerd\. Tweede regel\.') 'de fout is een regel'
+        Assert-True ($result.Output -match 'PLAN: recht SeRemoteShutdownPrivilege instellen op \*S-1-5-32-544 \(de huidige waarde is niet gelezen\)') 'het plan noemt de rechten toch'
+
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-True ($result.Output -match 'FOUT: de gebruikersrechten lezen \(secedit /export\) mislukte') 'uitvoeren: een fout'
+        Assert-True ($result.Error -match 'De lockdown is mislukt na de stappen die iets verwijderen') 'het script faalt'
+        Assert-Equal 0 @(Get-WorldCalls 'SetUserRights *').Count 'niets geschreven'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Staging 'shell\Program.cs')) 'C:\RISE-build blijft staan'
+    }
+
+    Invoke-ImageTest -Name 'Gebruikersrechten: een schrijfactie die niet doet wat gevraagd is, of een ander recht verandert, laat het script falen' -Action {
+        $case = New-Case 'rights-ignored'
+        $world = New-World $case
+        $world.RightsIgnoreSet = $true
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-True ($result.Output -match 'FOUT: de gebruikersrechten zetten mislukte: SeShutdownPrivilege is na het schrijven \*S-1-5-32-544,\*S-1-5-32-551,\*S-1-5-32-545 in plaats van \*S-1-5-32-544') 'een recht dat niet veranderde'
+        Assert-True ($result.Error -match 'De lockdown is mislukt na de stappen die iets verwijderen') 'het script faalt'
+        Assert-Equal 0 @(Get-WorldCalls 'ClearEventLog *').Count 'geen logboeken leeggemaakt na een fout'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Staging 'shell\Program.cs')) 'C:\RISE-build blijft staan'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Root 'state\lockdown.json'))) 'er is geen staat'
+
+        $case = New-Case 'rights-others'
+        $world = New-World $case
+        $world.RightsAlsoChange = 'SeNetworkLogonRight'
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-True ($result.Output -match 'FOUT: de gebruikersrechten zetten mislukte: andere rechten zijn veranderd: SeNetworkLogonRight') 'een ander recht dat veranderde'
+        Assert-True ($result.Error -match 'De lockdown is mislukt') 'het script faalt'
+    }
+
+    Invoke-ImageTest -Name 'Gebruikersrechten: de echte functies lezen een export en schrijven een sjabloon met alleen de gevraagde rechten (met een nep-secedit)' -Action {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($lockdownScript, [ref] $tokens, [ref] $errors)
+        $names = @('ConvertFrom-LockdownRightsInf', 'ConvertTo-LockdownRightsInf', 'Test-LockdownSameSet', 'Get-LockdownUserRights', 'Set-LockdownUserRights')
+        $definitions = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $names -contains $node.Name }, $true))
+        Assert-Equal 5 $definitions.Count 'alle vijf de functies staan in het script'
+        foreach ($definition in $definitions) { . ([scriptblock]::Create($definition.Extent.Text)) }
+
+        $export = @(
+            '[Unicode]', 'Unicode=yes', '[System Access]', 'MinimumPasswordAge = 0', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]',
+            'SeNetworkLogonRight = *S-1-1-0,*S-1-5-32-544,*S-1-5-32-545', 'SeTcbPrivilege = ', 'SeShutdownPrivilege = *S-1-5-32-544,*S-1-5-32-545,*S-1-5-32-551',
+            '[Registry Values]', 'MACHINE\Software\Voorbeeld=4,1'
+        ) -join "`r`n"
+        $rights = ConvertFrom-LockdownRightsInf -Text $export
+        Assert-Equal 3 $rights.Count 'drie rechten; andere delen van de export tellen niet mee'
+        Assert-Equal '*S-1-1-0,*S-1-5-32-544,*S-1-5-32-545' (@($rights['SeNetworkLogonRight']) -join ',') 'de accounts van een recht'
+        Assert-Equal 0 @($rights['SeTcbPrivilege']).Count 'een recht zonder accounts'
+        Assert-True (-not $rights.ContainsKey('MinimumPasswordAge')) 'een instelling uit een ander deel is geen recht'
+        Assert-Throws -Action { ConvertFrom-LockdownRightsInf -Text "[Privilege Rights]`r`nSeX = a" } -Pattern 'ongeldige naam' -Message 'een ongeldige naam van een recht'
+        Assert-Throws -Action { ConvertFrom-LockdownRightsInf -Text "[Privilege Rights]`r`nzonder gelijkteken" } -Pattern 'niet de vorm' -Message 'een regel zonder ='
+
+        $one = ConvertTo-LockdownRightsInf -Rights @{ SeShutdownPrivilege = @('*S-1-5-32-544') }
+        $head = @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]')
+        Assert-Equal ((@($head) + @('SeShutdownPrivilege = *S-1-5-32-544')) -join "`r`n") ($one.TrimEnd("`r", "`n")) 'het sjabloon heeft alleen het gevraagde recht'
+        $two = ConvertTo-LockdownRightsInf -Rights @{ SeShutdownPrivilege = @('*S-1-5-32-544'); SeRemoteShutdownPrivilege = @('*S-1-5-32-544', '*S-1-5-18') }
+        Assert-Equal ((@($head) + @('SeRemoteShutdownPrivilege = *S-1-5-32-544,*S-1-5-18', 'SeShutdownPrivilege = *S-1-5-32-544')) -join "`r`n") ($two.TrimEnd("`r", "`n")) 'op naam gesorteerd'
+        Assert-Throws -Action { ConvertTo-LockdownRightsInf -Rights @{ SeShutdownPrivilege = @('Administrators') } } -Pattern 'ongeldige SID' -Message 'een naam in plaats van een SID'
+        Assert-Throws -Action { ConvertTo-LockdownRightsInf -Rights @{ "SeShutdownPrivilege`r`n[Registry Values]" = @('*S-1-5-32-544') } } -Pattern 'ongeldige naam' -Message 'geen extra regel of deel in het sjabloon'
+
+        $tempRoot = [System.IO.Path]::GetTempPath()
+        $leftBefore = @(Get-ChildItem -LiteralPath $tempRoot -Directory -Filter 'rise-secedit-*' -ErrorAction SilentlyContinue).Count
+        $calls = New-Object System.Collections.ArrayList
+        $captured = @{}
+        $fakeExport = {
+            param([string[]] $Arguments)
+            [void] $calls.Add($Arguments -join ' ')
+            $cfg = $Arguments[[System.Array]::IndexOf($Arguments, '/cfg') + 1]
+            [System.IO.File]::WriteAllText($cfg, $export, [System.Text.Encoding]::Unicode)
+            return [pscustomobject]@{ ExitCode = 0; Output = @() }
+        }.GetNewClosure()
+        $read = Get-LockdownUserRights -Secedit $fakeExport
+        Assert-Equal 3 $read.Count 'de export van een nep-secedit (UTF-16 met BOM) is gelezen'
+        Assert-Equal 1 $calls.Count 'een aanroep'
+        Assert-True ($calls[0] -match '^/export /cfg \S+export\.inf /areas user_rights /log \S+export\.log /quiet$') "de argumenten van /export: $($calls[0])"
+        Assert-Throws -Action { Get-LockdownUserRights -Secedit { param($a) return [pscustomobject]@{ ExitCode = 5; Output = @('Toegang geweigerd.') } } } -Pattern 'secedit /export mislukte \(exitcode 5\): Toegang geweigerd' -Message 'een fout van secedit'
+        Assert-Throws -Action { Get-LockdownUserRights -Secedit { param($a) return [pscustomobject]@{ ExitCode = 0; Output = @() } } } -Pattern 'secedit /export mislukte' -Message 'exitcode 0 maar geen bestand'
+
+        $calls.Clear()
+        $fakeConfigure = {
+            param([string[]] $Arguments)
+            [void] $calls.Add($Arguments -join ' ')
+            $cfg = $Arguments[[System.Array]::IndexOf($Arguments, '/cfg') + 1]
+            $bytes = [System.IO.File]::ReadAllBytes($cfg)
+            $captured['bom'] = ('{0:X2}{1:X2}' -f $bytes[0], $bytes[1])
+            $captured['text'] = [System.Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+            return [pscustomobject]@{ ExitCode = 0; Output = @() }
+        }.GetNewClosure()
+        Set-LockdownUserRights -Rights @{ SeShutdownPrivilege = @('*S-1-5-32-544') } -Secedit $fakeConfigure
+        Assert-Equal 1 $calls.Count 'een aanroep'
+        Assert-True ($calls[0] -match '^/configure /db \S+rights\.sdb /cfg \S+rights\.inf /areas user_rights /log \S+rights\.log /quiet$') "de argumenten van /configure: $($calls[0])"
+        Assert-True ($calls[0] -notmatch '/overwrite|security\\database') 'een nieuwe tijdelijke database, niet die van het systeem, en niets overschrijven'
+        Assert-Equal 'FFFE' $captured['bom'] 'het sjabloon is UTF-16 met BOM, zoals de exports van secedit'
+        Assert-Equal $one $captured['text'] 'het sjabloon dat secedit leest'
+        $failing = {
+            param([string[]] $Arguments)
+            $log = $Arguments[[System.Array]::IndexOf($Arguments, '/log') + 1]
+            [System.IO.File]::WriteAllText($log, "regel een`r`nregel twee", [System.Text.Encoding]::Unicode)
+            return [pscustomobject]@{ ExitCode = 3; Output = @('Een deel kon niet worden toegepast.') }
+        }
+        Assert-Throws -Action { Set-LockdownUserRights -Rights @{ SeShutdownPrivilege = @('*S-1-5-32-544') } -Secedit $failing } -Pattern 'secedit /configure mislukte \(exitcode 3\): Een deel kon niet worden toegepast\. regel een regel twee' -Message 'een fout van secedit, met het eind van het logboek'
+
+        $leftAfter = @(Get-ChildItem -LiteralPath $tempRoot -Directory -Filter 'rise-secedit-*' -ErrorAction SilentlyContinue).Count
+        Assert-Equal $leftBefore $leftAfter 'de tijdelijke mappen zijn opgeruimd, ook na een fout'
+    }
+
     Invoke-ImageTest -Name 'Opruimen: alleen rise-bestanden en *.rise-tmp, logs leeg, state zonder profielgegevens' -Action {
         $case = New-Case 'cleanup'
         $world = New-World $case
@@ -867,6 +1059,14 @@ try {
         & $tamper 'een onbekende schemaVersion' { param($d) $d.schemaVersion = 2 } 'onbekende schemaVersion'
         & $tamper 'een ontbrekende sectie' { param($d) $d.PSObject.Properties.Remove('audit') } 'mist audit'
         & $tamper 'een hive buiten de systeemschijf' { param($d) $d.oneDrive.defaultUser.hive = '..\Windows\config\SAM' } 'geen pad relatief aan de systeemschijf'
+        $newRight = { param([string] $Right, [string[]] $Principals) [pscustomobject]@{ right = $Right; principals = $Principals; reason = 'reden'; source = 'bron'; evidence = 'BRON' } }
+        & $tamper 'een recht dat ook in niet aanraken staat' { param($d) $d.userRights.set = @($d.userRights.set) + (& $newRight 'SeNetworkLogonRight' @('*S-1-5-32-544')) } 'SeNetworkLogonRight wordt gezet in userRights\.set en staat in de lijst niet aanraken'
+        & $tamper 'een recht dat twee keer staat' { param($d) $d.userRights.set = @($d.userRights.set) + (& $newRight 'SeShutdownPrivilege' @('*S-1-5-32-544')) } 'SeShutdownPrivilege staat dubbel in userRights\.set'
+        & $tamper 'een naam in plaats van een SID' { param($d) $d.userRights.set = @($d.userRights.set) + (& $newRight 'SeBackupPrivilege' @('Administrators')) } 'geen SID met voorloop-sterretje is: Administrators'
+        & $tamper 'een recht zonder accounts' { param($d) $d.userRights.set = @($d.userRights.set) + (& $newRight 'SeBackupPrivilege' @()) } 'SeBackupPrivilege heeft geen principals'
+        & $tamper 'een ongeldig recht' { param($d) $d.userRights.set = @($d.userRights.set) + (& $newRight 'Afsluiten' @('*S-1-5-32-544')) } 'ongeldig recht: Afsluiten'
+        & $tamper 'een lege lijst met rechten' { param($d) $d.userRights.set = @() } 'userRights\.set is leeg'
+        & $tamper 'een ontbrekende sectie userRights' { param($d) $d.PSObject.Properties.Remove('userRights') } 'mist userRights'
 
         $path = New-TamperedData $case { param($d) $d.appx.remove[0].source = ''; $d.appx.remove[0].evidence = 'AANNAME' }
         $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Plan = $true; DataPath = $path } -ReadOnly)
@@ -899,7 +1099,7 @@ try {
         $forbidden = @(
             'Restart-Computer', 'Stop-Computer', 'Disable-PSRemoting', 'Set-WSManQuickConfig', 'Disable-WSManCredSSP', 'Invoke-Expression',
             'Set-ExecutionPolicy', 'Set-ItemProperty', 'New-ItemProperty', 'Remove-ItemProperty', 'Add-Type', 'shutdown', 'shutdown.exe',
-            'auditpol', 'auditpol.exe', 'bcdedit', 'bcdedit.exe', 'sysprep', 'sysprep.exe', 'secedit', 'secedit.exe', 'netsh', 'netsh.exe',
+            'auditpol', 'auditpol.exe', 'bcdedit', 'bcdedit.exe', 'sysprep', 'sysprep.exe', 'netsh', 'netsh.exe',
             'Set-NetFirewallProfile', 'Remove-NetFirewallRule', 'Set-AppLockerPolicy', 'wevtutil', 'wevtutil.exe', 'sc.exe', 'Clear-EventLog'
         )
         $commands = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true))
@@ -916,6 +1116,13 @@ try {
         $strings = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true))
         foreach ($string in $strings) {
             Assert-True ($protected -notcontains $string.Value) "het script noemt de dienst $($string.Value) als tekst; die hoort alleen in het gegevensbestand bij 'niet aanraken'"
+        }
+
+        # secedit is er alleen voor de gebruikersrechten: een keer als programma, alleen /export en /configure, met /areas user_rights.
+        Assert-Equal 1 @($strings | Where-Object { $_.Value -ceq 'secedit.exe' }).Count 'secedit.exe staat een keer in het script'
+        Assert-Equal 2 @($strings | Where-Object { $_.Value -ceq 'user_rights' }).Count '/areas user_rights staat bij /export en bij /configure'
+        foreach ($other in '/overwrite', '/import', '/analyze', '/generaterollback', '/validate', 'securitypolicy', 'group_mgmt', 'regkeys', 'filestore') {
+            Assert-Equal 0 @($strings | Where-Object { $_.Value -ceq $other }).Count "Lockdown.ps1 noemt $other niet: secedit raakt alleen de gebruikersrechten"
         }
     }
 }

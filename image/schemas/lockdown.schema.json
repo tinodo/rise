@@ -4,7 +4,7 @@
   "description": "Image/build/vm/Lockdown.ps1 leest dit bestand van C:\\RISE-build\\policy\\lockdown.json. Elk punt heeft een reden, een bron en een bewijsstatus. De bron mag alleen leeg zijn bij de status AANNAME; dat controleren het script en de tests, niet dit schema.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "description", "appx", "oneDrive", "services", "features", "capabilities", "audit", "eventLogs", "cleanup"],
+  "required": ["schemaVersion", "description", "appx", "oneDrive", "services", "features", "capabilities", "audit", "userRights", "eventLogs", "cleanup"],
   "properties": {
     "schemaVersion": { "enum": [1] },
     "description": { "type": "string", "minLength": 1, "maxLength": 1500 },
@@ -135,6 +135,39 @@
             }
           }
         }
+      }
+    },
+    "userRights": {
+      "description": "Gebruikersrechten (User Rights Assignment) die de lockdown met secedit zet. Alleen de rechten in 'set' veranderen; alle andere rechten blijven gelijk, en dat controleert het script na het schrijven.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["set", "keep"],
+      "properties": {
+        "set": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["right", "principals", "reason", "source", "evidence"],
+            "properties": {
+              "right": { "type": "string", "pattern": "^Se[A-Za-z]{3,60}$" },
+              "principals": {
+                "description": "De enige accounts of groepen die het recht na afloop hebben, als SID met een voorloop-sterretje (zoals secedit ze schrijft).",
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "uniqueItems": true,
+                "items": { "type": "string", "pattern": "^\\*S-1-[0-9]+(-[0-9]+)+$" }
+              },
+              "reason": { "$ref": "#/definitions/reason" },
+              "source": { "$ref": "#/definitions/source" },
+              "evidence": { "$ref": "#/definitions/evidence" }
+            }
+          }
+        },
+        "keep": { "$ref": "#/definitions/itemList" }
       }
     },
     "eventLogs": {
