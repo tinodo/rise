@@ -303,7 +303,7 @@ try {
         Assert-True ($audit.PlatformSignersUnresolved.Count -ge 1) 'de onopgeloste onderdelen worden gemeld'
     }
 
-    Invoke-ImageTest -Name 'Platformonderdelen: placeholders blijven open en een bevestigd onderdeel wordt een regel' -Action {
+    Invoke-ImageTest -Name 'Platformonderdelen: placeholders blijven open en een vastgesteld onderdeel wordt een regel' -Action {
         $signers = @(Get-RiseAppControlPlatformSigners)
         Assert-True ($signers.Count -ge 4) 'het gegevensbestand noemt de platformonderdelen'
         foreach ($signer in $signers) {
@@ -314,7 +314,7 @@ try {
             schemaVersion = 1
             entries = @(
                 @{
-                    id = 'test-agent'; onderdeel = 'Testagent'; status = 'bevestigd: test'
+                    id = 'test-agent'; onderdeel = 'Testagent'; status = 'vastgesteld: test'
                     signer = @{
                         name = 'Test CA'; publisher = 'CN=Test Agent, O=Test, C=NL'
                         certRoot = @{ type = 'TBS'; value = ('78' * 32) }
@@ -322,7 +322,7 @@ try {
                     }
                 }
                 @{
-                    id = 'test-uitgever'; onderdeel = 'Testuitgever'; status = 'bevestigd: test'
+                    id = 'test-uitgever'; onderdeel = 'Testuitgever'; status = 'vastgesteld: test'
                     signer = @{ name = 'Test CA 2'; publisher = 'CN=Test Updater, O=Test, C=NL'; certRoot = @{ type = 'TBS'; value = ('9A' * 32) }; files = @() }
                 }
             )
@@ -347,7 +347,7 @@ try {
         $incomplete = Join-Path $workspace 'signers-incomplete.json'
         Set-Content -LiteralPath $incomplete -Encoding UTF8 -Value (@{
                 schemaVersion = 1
-                entries = @(@{ id = 'half'; status = 'bevestigd: test'; signer = @{ name = 'X'; publisher = ''; certRoot = @{ type = 'TBS'; value = 'AB' }; files = @() } })
+                entries = @(@{ id = 'half'; status = 'vastgesteld: test'; signer = @{ name = 'X'; publisher = ''; certRoot = @{ type = 'TBS'; value = 'AB' }; files = @() } })
             } | ConvertTo-Json -Depth 8)
         Assert-Throws -Action { Get-RiseAppControlPlatformSigners -Path $incomplete } -Pattern 'onvolledig' -Message 'een onvolledige ondertekenaar'
     }

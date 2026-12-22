@@ -1,0 +1,102 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-CodeIntegrity" Guid="{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}" />
+    <EventID>3076</EventID>
+    <Version>5</Version>
+    <Level>4</Level>
+    <Task>18</Task>
+    <Opcode>118</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-01-01T00:00:03.0000000Z" />
+    <EventRecordID>1003</EventRecordID>
+    <Correlation ActivityID="{00000000-0000-0000-0000-000000000002}" />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>Microsoft-Windows-CodeIntegrity/Operational</Channel>
+    <Computer>vm-test</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="FileNameLength">144</Data>
+    <Data Name="File Name">\Device\HarddiskVolume3\Users\student\AppData\Local\Temp\rise-audit-test\rise-audit-programs\selfsigned.exe</Data>
+    <Data Name="ProcessNameLength">59</Data>
+    <Data Name="Process Name">\Device\HarddiskVolume3\Program Files\PowerShell\7\pwsh.exe</Data>
+    <Data Name="Requested Signing Level">2</Data>
+    <Data Name="Validated Signing Level">4</Data>
+    <Data Name="Status">0xc0e90002</Data>
+    <Data Name="SHA1 Hash Size">20</Data>
+    <Data Name="SHA1 Hash">D9A4EE853224A0476CD3F56C84F55D9C8E36F13A</Data>
+    <Data Name="SHA256 Hash Size">32</Data>
+    <Data Name="SHA256 Hash">F335FC1D04D41D57298EE48D70587BD0D11BDA71940B88B20E7B5D13F3FE11F7</Data>
+    <Data Name="SHA1 Flat Hash Size">20</Data>
+    <Data Name="SHA1 Flat Hash">B5374827D4EFA6E0B5B2494CEC05C3417D0197AB</Data>
+    <Data Name="SHA256 Flat Hash Size">32</Data>
+    <Data Name="SHA256 Flat Hash">FD5E8315BF5ACCB3FE7A627DD6F1ED744F67A1C16BF79A9B949AD5FCA5242F60</Data>
+    <Data Name="USN">0</Data>
+    <Data Name="SI Signing Scenario">1</Data>
+    <Data Name="PolicyNameLength">27</Data>
+    <Data Name="PolicyName">RISE-AppControl-Allow-Audit</Data>
+    <Data Name="PolicyIDLength">12</Data>
+    <Data Name="PolicyID">RISE-1.0.0.0</Data>
+    <Data Name="PolicyHashSize">32</Data>
+    <Data Name="PolicyHash">63BEFA0F85D4633CCF400E6791DD065020FC93144AC0F9D70257344AE5ABA26D</Data>
+    <Data Name="OriginalFileNameLength">14</Data>
+    <Data Name="OriginalFileName">selfsigned.exe</Data>
+    <Data Name="InternalNameLength">14</Data>
+    <Data Name="InternalName">selfsigned.exe</Data>
+    <Data Name="FileDescriptionLength">1</Data>
+    <Data Name="FileDescription"></Data>
+    <Data Name="ProductNameLength">0</Data>
+    <Data Name="ProductName"></Data>
+    <Data Name="FileVersion">0.0.0.0</Data>
+    <Data Name="PolicyGUID">{00000000-0000-0000-0000-000000000901}</Data>
+    <Data Name="UserWriteable">false</Data>
+    <Data Name="PackageFamilyNameLength">0</Data>
+    <Data Name="PackageFamilyName"></Data>
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-CodeIntegrity" Guid="{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}" />
+    <EventID>3089</EventID>
+    <Version>3</Version>
+    <Level>4</Level>
+    <Task>1</Task>
+    <Opcode>130</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2026-01-01T00:00:04.0000000Z" />
+    <EventRecordID>1004</EventRecordID>
+    <Correlation ActivityID="{00000000-0000-0000-0000-000000000002}" />
+    <Execution ProcessID="4" ThreadID="8" />
+    <Channel>Microsoft-Windows-CodeIntegrity/Operational</Channel>
+    <Computer>vm-test</Computer>
+    <Security UserID="S-1-5-18" />
+  </System>
+  <EventData>
+    <Data Name="TotalSignatureCount">1</Data>
+    <Data Name="Signature">0</Data>
+    <Data Name="CacheState">3</Data>
+    <Data Name="Hash Size">20</Data>
+    <Data Name="Hash">D9A4EE853224A0476CD3F56C84F55D9C8E36F13A</Data>
+    <Data Name="PageHash">false</Data>
+    <Data Name="SignatureType">1</Data>
+    <Data Name="ValidatedSigningLevel">4</Data>
+    <Data Name="VerificationError">21</Data>
+    <Data Name="Flags">4</Data>
+    <Data Name="PolicyBits">1</Data>
+    <Data Name="NotValidBefore">2026-12-21T23:38:47.0000000Z</Data>
+    <Data Name="NotValidAfter">2026-12-22T23:48:47.0000000Z</Data>
+    <Data Name="PublisherNameLength">15</Data>
+    <Data Name="PublisherName">RISE Audit Test</Data>
+    <Data Name="IssuerNameLength">15</Data>
+    <Data Name="IssuerName">RISE Audit Test</Data>
+    <Data Name="PublisherTBSHashSize">32</Data>
+    <Data Name="PublisherTBSHash">AE45F8CB758D9CF95DC0D0F3B0275233ECE8EB3073D19A3DD5349D3EC87BB531</Data>
+    <Data Name="IssuerTBSHashSize">0</Data>
+    <Data Name="IssuerTBSHash"></Data>
+    <Data Name="OPUSInfoLength">4</Data>
+    <Data Name="OPUSInfo">None</Data>
+    <Data Name="EKUsSize">10</Data>
+    <Data Name="EKUs">01082B06010505070303</Data>
+    <Data Name="KnownRoot">2</Data>
+  </EventData>
+</Event>

@@ -9,6 +9,9 @@
 0d43fe01-f093-11cf-8940-00a0c9054228
 # Scripting.Dictionary
 ee09b103-97e0-11cf-978f-00a02463e06f
+# Applicatiecontrole: de ETW-provider Microsoft-Windows-CodeIntegrity. Het ID staat in elke gebeurtenis van het logboek
+# (voorbeeldgebeurtenissen in image\tests\fixtures\appcontrol-audit).
+4ee76bd8-3cf4-44a0-a0ac-3937643e37a3
 
 # Regels van Attack Surface Reduction (Microsoft Defender), uit de referentiepagina van Microsoft.
 56a863a9-875e-4185-98a7-b882c64b5ce5
