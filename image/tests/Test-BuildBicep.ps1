@@ -102,7 +102,9 @@ Invoke-ImageTest -Name 'Bicep: de test-VM volgt de eisen van paragraaf 8 en heef
     Assert-True ($text -match "publisher: 'Microsoft\.Azure\.ActiveDirectory'" -and $text -match "type: 'AADLoginForWindows'") 'de extensie AADLoginForWindows'
     Assert-True ($text -match 'Microsoft\.Network/natGateways') 'NAT gateway voor het uitgaande verkeer'
     Assert-True ($text -match 'defaultOutboundAccess: false') 'geen standaard uitgaande verbinding'
-    Assert-True ($text -notmatch 'networkSecurityGroups') 'geen NSG-regels'
+    Assert-True ($text -match 'Microsoft\.Network/networkSecurityGroups') 'het subnet krijgt een NSG'
+    Assert-True ($text -match 'securityRules: \[\]') 'de NSG heeft geen eigen regels'
+    Assert-True ($text -notmatch "access: 'Allow'") 'geen regel die verkeer van buiten toelaat'
     $publicIpUses = @([regex]::Matches($text, 'publicIPAddress\b'))
     Assert-Equal 0 $publicIpUses.Count 'de netwerkkaart van de VM verwijst niet naar een openbaar IP-adres'
     Assert-True ($text -notmatch 'Microsoft\.DesktopVirtualization') 'geen AVD-registratie: er is geen host pool in deze test'
@@ -206,7 +208,23 @@ Invoke-ImageTest -Name 'Bicep: de gallery is Gen2, gegeneraliseerd en TrustedLau
     $network = Get-Content -LiteralPath (Join-Path $bicepDirectory 'build-network.bicep') -Raw
     Assert-True ($network -match 'Microsoft.Network/natGateways') 'NAT gateway voor uitgaand verkeer'
     Assert-True ($network -match 'Microsoft.ContainerInstance/containerGroups') 'het ACI-subnet is gedelegeerd'
-    Assert-True ($network -notmatch 'networkSecurityGroups') 'geen NSG: Learn zegt dat de standaardregels volstaan'
+    Assert-True ($network -notmatch "access: 'Allow'") 'de NSG-groepen hebben geen eigen regels die iets toelaten'
+}
+
+Invoke-ImageTest -Name 'Bicep: elk subnet heeft in dezelfde aanvraag een NSG (beleid van de landing zones weigert anders het netwerk)' -Action {
+    $files = @(Get-ChildItem -LiteralPath $bicepDirectory -Filter '*.bicep' -File)
+    $withNetwork = 0
+    foreach ($file in $files) {
+        $text = (Get-Content -LiteralPath $file.FullName | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+        if ($text -notmatch 'Microsoft\.Network/virtualNetworks@') { continue }
+        $withNetwork++
+        $subnets = @([regex]::Matches($text, 'addressPrefix: ')).Count
+        $groups = @([regex]::Matches($text, 'networkSecurityGroup: \{')).Count
+        Assert-True ($subnets -ge 1) "$($file.Name): het netwerk heeft subnets"
+        Assert-Equal $subnets $groups "$($file.Name): elk subnet verwijst in dezelfde aanvraag naar een NSG"
+        Assert-True ($text -match 'Microsoft\.Network/networkSecurityGroups@') "$($file.Name): de NSG staat in dit bestand"
+    }
+    Assert-Equal 2 $withNetwork 'het bouwnetwerk en het testnetwerk zijn gecontroleerd'
 }
 
 Invoke-ImageTest -Name 'Versienummer: jjjj.m.n zonder voorloopnul, over beide galleries' -Action {
