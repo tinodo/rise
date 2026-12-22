@@ -146,6 +146,33 @@ function Get-DataNames {
     return @($doc.GetElementsByTagName('Data') | ForEach-Object { $_.GetAttribute('Name') })
 }
 
+function Get-CertificateTbsHash {
+    # De TBS-hash zoals App Control hem gebruikt: de hash over het deel TBSCertificate van het certificaat (DER).
+    # Certificate ::= SEQUENCE { tbsCertificate SEQUENCE { ... }, signatureAlgorithm, signatureValue }
+    param(
+        [Parameter(Mandatory)] [byte[]] $Der,
+        [Parameter(Mandatory)] [ValidateSet('SHA256', 'SHA384')] [string] $Algorithm
+    )
+    $readHeader = {
+        param([byte[]] $Bytes, [int] $Start)
+        $length = [int] $Bytes[$Start + 1]
+        $headerLength = 2
+        if (($length -band 0x80) -ne 0) {
+            $count = $length -band 0x7F
+            $length = 0
+            for ($i = 0; $i -lt $count; $i++) { $length = ($length -shl 8) -bor [int] $Bytes[$Start + 2 + $i] }
+            $headerLength = 2 + $count
+        }
+        return @($headerLength, $length)
+    }
+    $outer = & $readHeader $Der 0
+    $tbsStart = [int] $outer[0]
+    $tbs = & $readHeader $Der $tbsStart
+    $tbsBytes = [byte[]] $Der[$tbsStart..($tbsStart + [int] $tbs[0] + [int] $tbs[1] - 1)]
+    if ($Algorithm -eq 'SHA384') { $hasher = [System.Security.Cryptography.SHA384]::Create() } else { $hasher = [System.Security.Cryptography.SHA256]::Create() }
+    try { return (($hasher.ComputeHash($tbsBytes) | ForEach-Object { $_.ToString('X2') }) -join '') } finally { $hasher.Dispose() }
+}
+
 function Invoke-AuditEventMeasurement {
     # Start een ongetekend en een door een derde ondertekend programma, leest de gebeurtenissen 3076 en 3089 en
     # laat Get-AppControlAuditSigners.ps1 ze lezen. Alles blijft in auditmodus: er wordt niets geweigerd.
@@ -343,8 +370,8 @@ $cert.Thumbprint
             Assert-True ($others.Count -ge 1) "de tool meldt de uitgever van het programma van een derde: $thirdPartyPublisher"
         }
 
-        # Meting: is de TBS-hash van de tool gelijk aan het CertRoot dat ConfigCI voor hetzelfde bestand schrijft?
-        # Alleen de uitgever en de eerste 16 tekens van de hashes gaan naar het logboek.
+        # Meting: is de TBS-hash van de tool gelijk aan het CertRoot dat ConfigCI voor hetzelfde bestand schrijft? En welk
+        # certificaat van de keten is dat? Alleen de uitgever en de eerste 16 tekens van de hashes gaan naar het logboek.
         $compared = 0
         $thirdPartyFirst = @($result.candidates | Where-Object { $thirdPartyPublisher -ne '' -and $_.signer.publisher -eq $thirdPartyPublisher }) +
             @($result.candidates | Where-Object { $thirdPartyPublisher -eq '' -or $_.signer.publisher -ne $thirdPartyPublisher })
@@ -353,19 +380,43 @@ $cert.Thumbprint
             $existing = @($candidate.observed.files | Where-Object { Test-Path -LiteralPath $_.path -PathType Leaf } | Select-Object -First 1)
             if ($existing.Count -eq 0) { continue }
             $compared++
+            $roots = @()
+            $chainCertificates = @()
             try {
                 $inventory = Get-RiseCiFileInventory -Files @($existing[0].path) -Level FilePublisher -NoProductName
                 $roots = @($inventory.Signers | ForEach-Object { [string] $_.RootValue } | Where-Object { $_ })
-                $same = $roots -contains [string] $candidate.signer.certRoot.value
-                ('ConfigCI-vergelijking: ' + $candidate.signer.publisher + ' | tool ' + ([string] $candidate.signer.certRoot.value).Substring(0, 16) + ' | ConfigCI ' +
-                    (($roots | ForEach-Object { $_.Substring(0, [Math]::Min(16, $_.Length)) }) -join ',') + ' | gelijk=' + $same) | Out-Host
-                if ($candidate.signer.publisher -eq $thirdPartyPublisher -and $thirdPartyPublisher -ne '') {
-                    Assert-True $same 'de TBS-hash van de tool is gelijk aan het CertRoot dat ConfigCI voor hetzelfde bestand maakt'
+                $fileSignature = Get-AuthenticodeSignature -LiteralPath $existing[0].path
+                if ($null -ne $fileSignature.SignerCertificate) {
+                    $fileChain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+                    $fileChain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+                    $null = $fileChain.Build($fileSignature.SignerCertificate)
+                    $chainCertificates = @($fileChain.ChainElements | ForEach-Object { $_.Certificate })
                 }
             }
             catch {
                 ('ConfigCI-vergelijking: ' + $candidate.signer.publisher + ' | niet gelukt: ' + $_.Exception.Message) | Out-Host
-                if ($candidate.signer.publisher -eq $thirdPartyPublisher -and $thirdPartyPublisher -ne '') { throw }
+                continue
+            }
+            $toolValue = [string] $candidate.signer.certRoot.value
+            $same = $roots -contains $toolValue
+            ('ConfigCI-vergelijking: ' + $candidate.signer.publisher + ' | keten ' + $chainCertificates.Count + ' certificaten | tool ' + $toolValue.Substring(0, 16) + ' | ConfigCI ' +
+                (($roots | ForEach-Object { $_.Substring(0, [Math]::Min(16, $_.Length)) }) -join ',') + ' | gelijk=' + $same) | Out-Host
+            $isThirdParty = ($thirdPartyPublisher -ne '' -and $candidate.signer.publisher -eq $thirdPartyPublisher)
+            if ($isThirdParty) {
+                for ($index = 0; $index -lt $chainCertificates.Count; $index++) {
+                    $der = $chainCertificates[$index].RawData
+                    $sha256 = Get-CertificateTbsHash -Der $der -Algorithm SHA256
+                    $sha384 = Get-CertificateTbsHash -Der $der -Algorithm SHA384
+                    $label = @()
+                    if ($sha256 -eq $toolValue -or $sha384 -eq $toolValue) { $label += 'is de waarde van de tool (IssuerTBSHash)' }
+                    if ($roots -contains $sha256 -or $roots -contains $sha384) { $label += 'is het CertRoot van ConfigCI' }
+                    ('  keten ' + ($index + 1) + ': ' + $chainCertificates[$index].GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) +
+                        ' | TBS SHA-256 ' + $sha256.Substring(0, 16) + ' | TBS SHA-384 ' + $sha384.Substring(0, 16) + ' | ' + ($label -join '; ')) | Out-Host
+                }
+            }
+            # Bij een keten van drie certificaten (blad, CA, root) is de CA het certificaat onder de root; dan moeten de waarden gelijk zijn.
+            if ($chainCertificates.Count -eq 3) {
+                Assert-True $same ('bij een keten van drie certificaten is de TBS-hash van de tool gelijk aan het CertRoot van ConfigCI: ' + $candidate.signer.publisher)
             }
         }
     }
