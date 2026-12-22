@@ -5,6 +5,18 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "imageDefinition", "windows", "buildVm", "galleries", "packs", "edge"],
+  "anyOf": [
+    {
+      "description": "Bij buildMethod aib is de sectie network verplicht; bij vm (de standaard, ook als de sleutel ontbreekt) is ze niet nodig. Bewust geschreven met not en anyOf in plaats van if en then: de oudere Test-Json-versies negeren if.",
+      "required": ["network"]
+    },
+    {
+      "not": {
+        "required": ["buildMethod"],
+        "properties": { "buildMethod": { "enum": ["aib"] } }
+      }
+    }
+  ],
   "properties": {
     "schemaVersion": { "enum": [1] },
     "buildMethod": {
