@@ -100,10 +100,17 @@ function New-World {
         AccountRemoveIgnored = $false
         Profile = $null
         ProfileRemoveFailures = 0
-        HiveLoaded = $false
-        LeftoversFail = $false
         ProfilePath = $profileFolder
-        CreatesProfile = $true
+        CreatesProfile = $false
+        ExtraAccounts = @()
+        ExtraProfiles = @()
+        OtherAccountAfterCleanup = $false
+        ProfileFolderAfterStart = $false
+        RiseListThrows = $false
+        BreakStateOnCleanup = $false
+        RdpHash = $null
+        RdpRemoveFails = $false
+        RdpRemoveIgnored = $false
         RegisterFails = $false
         RegisterIgnored = $false
         StartFails = $false
@@ -112,10 +119,17 @@ function New-World {
         Outcome = 'ok'
         RunSeconds = 30
         RunLeft = 0
+        EndSeconds = 0
+        FinalResult = 0
+        ProcessSeconds = 0
+        ProcessLeft = 0
+        ResultUnreadable = $false
         SetupErr = @()
+        SetupAct = @()
         ThrowOnGetTask = $false
         CreatePasswords = (New-Object System.Collections.ArrayList)
         RegisterPasswords = (New-Object System.Collections.ArrayList)
+        RegisterLogonTypes = (New-Object System.Collections.ArrayList)
         Registered = @{}
         Calls = (New-Object System.Collections.ArrayList)
         Sleeps = 0
@@ -126,8 +140,9 @@ function New-World {
 }
 
 # De nepmachine. Calls bevat alleen wat de machine verandert, in de volgorde waarin het gebeurt; wat alleen leest staat er niet
-# in. Sleep zet de nepklok vooruit en laat de nepsysprep verder lopen: die slaagt (ImageState bereikt), faalt (de taak eindigt
-# zonder ImageState en schrijft setuperr.log) of hangt (blijft draaien).
+# in. Sleep zet de nepklok vooruit en laat de nepsysprep verder lopen. Outcome: ok (ImageState bereikt na RunSeconds en de taak
+# eindigt EndSeconds later met FinalResult), fail (de taak eindigt zonder ImageState en schrijft setuperr.log), hang (de taak
+# blijft draaien) of still-running (ImageState is bereikt maar de taak blijft draaien).
 function New-Provider {
     param($World, $Case)
     $w = $World
@@ -157,14 +172,16 @@ function New-Provider {
         param($Name)
         if ($w.ThrowOnGetTask -and $w.CreatePasswords.Count -gt 0) { throw ('onverwacht: ' + $w.CreatePasswords[0]) }
         if (-not $w.Tasks.ContainsKey($Name)) { return $null }
-        $result = 0
-        if ($w.TaskResults.ContainsKey($Name)) { $result = $w.TaskResults[$Name] }
-        return [pscustomobject]@{ State = $w.Tasks[$Name]; LastTaskResult = [int64] $result }
+        $result = [int64] 0
+        if ($w.TaskResults.ContainsKey($Name)) { $result = [int64] $w.TaskResults[$Name] }
+        if ($w.ResultUnreadable -and $Name -eq 'RISE Sysprep' -and $w.Tasks[$Name] -eq 'Ready' -and $w.ImageState -eq $targetImageState) { $result = $null }
+        return [pscustomobject]@{ State = $w.Tasks[$Name]; LastTaskResult = $result }
     }.GetNewClosure()
     $p['RegisterTask'] = {
-        param($Name, $Xml, $Account, $Password)
+        param($Name, $Xml, $Account, $Password, $LogonType)
         [void] $w.Calls.Add('RegisterTask ' + $Name + ' ' + $Account)
         [void] $w.RegisterPasswords.Add($Password)
+        [void] $w.RegisterLogonTypes.Add($LogonType)
         if ($w.RegisterFails) { throw 'registreren mislukt' }
         if (-not $w.RegisterIgnored) { $w.Tasks[$Name] = 'Ready'; $w.TaskResults[$Name] = 267011 }
         $w.Registered[$Name] = $Xml
@@ -176,7 +193,9 @@ function New-Provider {
         if ($w.StartIgnored) { return }
         $w.Tasks[$Name] = 'Running'
         $w.RunLeft = $w.RunSeconds
+        if ($w.ProcessSeconds -gt 0) { $w.SysprepRunning = $true; $w.ProcessLeft = $w.RunSeconds + $w.ProcessSeconds }
         if ($w.CreatesProfile) { $w.Profile = [pscustomobject]@{ LocalPath = $w.ProfilePath; Loaded = $true } }
+        if ($w.ProfileFolderAfterStart) { $w.ExtraProfiles = @($w.ExtraProfiles) + @($w.ProfilePath) }
     }.GetNewClosure()
     $p['StopTask'] = {
         param($Name)
@@ -188,6 +207,7 @@ function New-Provider {
         [void] $w.Calls.Add('UnregisterTask ' + $Name)
         if ($w.UnregisterFails) { throw 'verwijderen mislukt' }
         $w.Tasks.Remove($Name)
+        if ($w.BreakStateOnCleanup) { $w.ImageState = 'IMAGE_STATE_UNDEPLOYABLE' }
     }.GetNewClosure()
     $p['RegistryKeyExists'] = {
         param($Path)
@@ -201,6 +221,7 @@ function New-Provider {
         param($Key, $Name)
         if ($Name -eq 'AutoDownload') { return $w.StoreValue }
         if ($Name -eq 'Start') { return $w.CdromStart }
+        if ($Name -eq 'SSLCertificateSHA1Hash') { return $w.RdpHash }
         if ($Name -eq 'PendingFileRenameOperations') {
             if ($null -ne $w.Renames) { return , $w.Renames }
             return $null
@@ -212,6 +233,12 @@ function New-Provider {
         [void] $w.Calls.Add('SetRegistryValue ' + $Name + '=' + $Value)
         if ($w.StoreFails) { throw 'schrijven mislukt' }
         if (-not $w.StoreIgnored) { $w.StoreValue = $Value }
+    }.GetNewClosure()
+    $p['RemoveRegistryValue'] = {
+        param($Key, $Name)
+        [void] $w.Calls.Add('RemoveRegistryValue ' + $Name)
+        if ($w.RdpRemoveFails) { throw 'verwijderen mislukt' }
+        if (-not $w.RdpRemoveIgnored) { $w.RdpHash = $null }
     }.GetNewClosure()
     $p['GetImageState'] = { return [string] $w.ImageState }.GetNewClosure()
     $p['GetEncryptedVolumes'] = {
@@ -244,26 +271,28 @@ function New-Provider {
         [void] $w.Calls.Add('RemoveAccount ' + $Name)
         if ($w.AccountRemoveFails) { throw 'verwijderen mislukt' }
         if (-not $w.AccountRemoveIgnored) { $w.Account = $null }
+        if ($w.OtherAccountAfterCleanup) { $w.ExtraAccounts = @('rise-student') }
     }.GetNewClosure()
     $p['GetProfile'] = { param($Sid) return $w.Profile }.GetNewClosure()
     $p['RemoveProfile'] = {
         param($Sid)
         [void] $w.Calls.Add('RemoveProfile ' + $Sid)
-        if ($w.HiveLoaded) { throw 'het profiel is geladen' }
         if ($w.ProfileRemoveFailures -gt 0) { $w.ProfileRemoveFailures = $w.ProfileRemoveFailures - 1; throw 'profiel is in gebruik' }
         $w.Profile = $null
     }.GetNewClosure()
-    $p['UnloadProfileHive'] = {
-        param($Sid)
-        [void] $w.Calls.Add('UnloadProfileHive ' + $Sid)
-        $w.HiveLoaded = $false
-        return 'exitcode 0: de bewerking is voltooid'
+    $p['GetRiseAccounts'] = {
+        if ($w.RiseListThrows) { throw 'lijst kapot' }
+        $names = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $w.Account) { [void] $names.Add([string] $w.Account.Name) }
+        foreach ($name in @($w.ExtraAccounts)) { [void] $names.Add([string] $name) }
+        return , $names.ToArray()
     }.GetNewClosure()
-    $p['RemoveProfileLeftovers'] = {
-        param($Sid, $Path)
-        [void] $w.Calls.Add('RemoveProfileLeftovers ' + $Sid + ' ' + $Path)
-        if ($w.LeftoversFail) { throw '3 gewist, 2 in gebruik' }
-        $w.Profile = $null
+    $p['GetRiseProfileLeftovers'] = {
+        if ($w.RiseListThrows) { throw 'lijst kapot' }
+        $paths = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $w.Profile) { [void] $paths.Add([string] $w.Profile.LocalPath) }
+        foreach ($path in @($w.ExtraProfiles)) { [void] $paths.Add([string] $path) }
+        return , $paths.ToArray()
     }.GetNewClosure()
     $p['Sleep'] = {
         param($Seconds)
@@ -272,19 +301,27 @@ function New-Provider {
         $name = 'RISE Sysprep'
         if ($w.Outcome -ne 'hang' -and $w.Tasks.ContainsKey($name) -and $w.Tasks[$name] -eq 'Running') {
             $w.RunLeft = $w.RunLeft - $Seconds
-            if ($w.RunLeft -le 0) {
-                $w.Tasks[$name] = 'Ready'
-                if ($w.Outcome -eq 'ok') {
-                    $w.TaskResults[$name] = 0
-                    $w.ImageState = $targetImageState
-                }
-                else {
+            if ($w.Outcome -eq 'fail') {
+                if ($w.RunLeft -le 0) {
+                    $w.Tasks[$name] = 'Ready'
                     $w.TaskResults[$name] = 1
-                    $log = Join-Path $c.Windows 'System32\Sysprep\Panther\setuperr.log'
-                    [void] [System.IO.Directory]::CreateDirectory((Split-Path -Parent $log))
-                    [System.IO.File]::WriteAllText($log, (@($w.SetupErr) -join "`r`n"))
+                    $directory = Join-Path $c.Windows 'System32\Sysprep\Panther'
+                    [void] [System.IO.Directory]::CreateDirectory($directory)
+                    [System.IO.File]::WriteAllText((Join-Path $directory 'setuperr.log'), (@($w.SetupErr) -join "`r`n"))
+                    [System.IO.File]::WriteAllText((Join-Path $directory 'setupact.log'), (@($w.SetupAct) -join "`r`n"))
                 }
             }
+            else {
+                if ($w.RunLeft -le 0) { $w.ImageState = $targetImageState }
+                if ($w.Outcome -ne 'still-running' -and $w.RunLeft -le (-1 * $w.EndSeconds)) {
+                    $w.Tasks[$name] = 'Ready'
+                    $w.TaskResults[$name] = $w.FinalResult
+                }
+            }
+        }
+        if ($w.SysprepRunning) {
+            $w.ProcessLeft = $w.ProcessLeft - $Seconds
+            if ($w.ProcessLeft -le 0) { $w.SysprepRunning = $false }
         }
     }.GetNewClosure()
     $p['Now'] = { return $w.Now }.GetNewClosure()
@@ -371,7 +408,11 @@ try {
         $code = $codeLines -join "`n"
         Assert-True ($code -notmatch '(?i)\bAdd-Type\b|Reflection\.Emit|DefineDynamic|Invoke-Expression|\biex\b|\baz\s') 'geen dynamische code en geen az'
         Assert-True ($code -notmatch '(?i)Restart-Computer|Stop-Computer|shutdown\.exe|\bshutdown\s') 'geen herstart en geen afsluiten'
-        Assert-True ($code -notmatch '(?i)-ComObject|Read-Host|Get-Credential') 'geen COM en niets dat een vraag kan stellen'
+        Assert-True ($code -notmatch '(?i)Read-Host|Get-Credential') 'niets dat een vraag kan stellen'
+        $comObjects = @([regex]::Matches($code, '(?i)-ComObject\s+(\S+)') | ForEach-Object { $_.Groups[1].Value.Trim() })
+        Assert-True ($comObjects.Count -ge 1) 'de Taakplanner via COM, voor het logontype S4U'
+        foreach ($comObject in $comObjects) { Assert-Equal "'Schedule.Service'" $comObject 'COM alleen voor de Taakplanner' }
+        Assert-True ($text -match "\[string\] \`$TaskLogonType = 'S4U'") 'het standaard logontype is S4U'
         Assert-True ($text.Contains("'/oobe /generalize /quiet /quit'")) 'het sysprep-commando'
         Assert-True ($code -notmatch '/shutdown|/mode:vm|/reboot') 'geen /shutdown, /mode:vm of /reboot in de code'
         Assert-True ($code -notmatch 'S-1-5-18\b') 'de taak loopt nooit als SYSTEM'
@@ -386,8 +427,8 @@ try {
             Assert-True ($line -match 'New-RandomPassword|Secrets\.Add|\$P\[''CreateAccount''\]|\$P\[''RegisterTask''\]') ('het wachtwoord komt alleen bij de generator, de lijst met geheimen en de twee providers: ' + $line.Trim())
         }
         foreach ($provider in 'IsElevated', 'Is64BitProcess', 'GetService', 'StopService', 'ProcessRunning', 'GetTask', 'RegisterTask', 'StartTask', 'StopTask', 'UnregisterTask', 'RegistryKeyExists',
-            'GetRegistryValue', 'SetRegistryValue', 'GetImageState', 'GetEncryptedVolumes', 'GetUserRights', 'ResetWinHttpProxy', 'GetAccount', 'CreateAccount', 'RemoveAccount',
-            'GetProfile', 'RemoveProfile', 'UnloadProfileHive', 'RemoveProfileLeftovers', 'GetSysprepCommand', 'Sleep', 'Now') {
+            'GetRegistryValue', 'SetRegistryValue', 'RemoveRegistryValue', 'GetImageState', 'GetEncryptedVolumes', 'GetUserRights', 'ResetWinHttpProxy', 'GetAccount', 'CreateAccount', 'RemoveAccount',
+            'GetProfile', 'RemoveProfile', 'GetRiseAccounts', 'GetRiseProfileLeftovers', 'GetSysprepCommand', 'Sleep', 'Now') {
             Assert-True ($text -match ("\`$p\['" + $provider + "'\]")) "provider $provider bestaat"
         }
     }
@@ -408,8 +449,11 @@ try {
         Assert-True ($run.Text -match 'PLAN: Panther: 3 bestand\(en\) wissen, 0 blijven') 'het plan telt de bestanden in Panther'
         Assert-True ($run.Text -notmatch 'Run Command|VM-agent logboeken') 'het plan wist niets van de VM-agent of Run Command'
         Assert-True ($run.Text -match 'PLAN: account rise-sysprep maken \(lid van Administrators, willekeurig wachtwoord van 32 tekens, nergens getoond\)') 'het plan noemt het account'
-        Assert-True ($run.Text -match 'PLAN: taak starten en wachten tot ImageState IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE is \(hoogstens 20 minuten\)') 'het plan noemt het doel en de tijd'
+        Assert-True ($run.Text -match 'PLAN: taak starten en wachten tot ImageState IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE is en tot taak en sysprep zijn geeindigd \(hoogstens 20 minuten\)') 'het plan noemt het doel en de tijd'
+        Assert-True ($run.Text -match 'PLAN: de waarde SSLCertificateSHA1Hash onder .*RDP-Tcp verwijderen als ze bestaat \(nu ontbreekt\)') 'het plan noemt de RDP-certificaatverwijzing'
+        Assert-True ($run.Text -match 'PLAN: taak RISE Sysprep registreren als dat account met de hoogste rechten en logontype S4U: ') 'het plan noemt het logontype'
         Assert-True ($run.Text -match 'de VM wordt niet afgesloten en niet herstart') 'het plan zegt dat de VM blijft draaien'
+        Assert-True ($run.Text -match 'CONTROLE geen-rise-resten: OK') 'het plan toont de controle op resten van rise-'
         foreach ($line in $run.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line); Assert-True ($line.Length -le 200) 'hoogstens 200 tekens' }
 
         $xmlText = (($run.Lines | Where-Object { $_.StartsWith('XML: ') } | ForEach-Object { $_.Substring(5) }) -join "`r`n")
@@ -419,8 +463,9 @@ try {
         Assert-Equal (Join-Path $case.Windows 'System32\Sysprep\sysprep.exe') $xml.SelectSingleNode('//t:Exec/t:Command', $ns).InnerText 'het programma'
         Assert-Equal '/oobe /generalize /quiet /quit' $xml.SelectSingleNode('//t:Exec/t:Arguments', $ns).InnerText 'de argumenten'
         Assert-Equal $fullAccount $xml.SelectSingleNode('//t:Principal/t:UserId', $ns).InnerText 'als het tijdelijke account, niet als SYSTEM'
-        Assert-Equal 'Password' $xml.SelectSingleNode('//t:Principal/t:LogonType', $ns).InnerText 'met een opgeslagen wachtwoord'
+        Assert-Equal 'S4U' $xml.SelectSingleNode('//t:Principal/t:LogonType', $ns).InnerText 'met S4U: geen opgeslagen wachtwoord'
         Assert-Equal 'HighestAvailable' $xml.SelectSingleNode('//t:Principal/t:RunLevel', $ns).InnerText 'met de hoogste rechten'
+        Assert-Equal (Join-Path $case.Windows 'System32\Sysprep') $xml.SelectSingleNode('//t:Exec/t:WorkingDirectory', $ns).InnerText 'de werkmap is de Sysprep-map'
         Assert-True ($null -eq $xml.SelectSingleNode('//t:Triggers', $ns)) 'geen trigger: de taak wordt met de hand gestart'
         Assert-Equal 'PT30M' $xml.SelectSingleNode('//t:Settings/t:ExecutionTimeLimit', $ns).InnerText 'de taak stopt na 30 minuten'
         Assert-Equal 'false' $xml.SelectSingleNode('//t:Settings/t:StartWhenAvailable', $ns).InnerText 'een gemiste start haalt de taak nooit in'
@@ -438,18 +483,28 @@ try {
         $severalPlan = Invoke-Capture -Case $several -World $severalWorld
         Assert-Equal 0 $severalPlan.Exit 'meer fouten in een plan: afsluitcode 0'
         Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"lockdown-state-missing","plan":true}' $severalPlan.Last 'de eerste reden staat in de resultaatregel'
-        Assert-Equal 16 @($severalPlan.Lines | Where-Object { $_ -cmatch '^CONTROLE [a-z0-9-]+: (OK|FOUT )' }).Count 'een plan toont alle 16 controles, ook na de eerste die faalt (proces-64-bit heeft cijfers in de naam)'
+        Assert-Equal 17 @($severalPlan.Lines | Where-Object { $_ -cmatch '^CONTROLE [a-z0-9-]+: (OK|FOUT )' }).Count 'een plan toont alle 17 controles, ook na de eerste die faalt (proces-64-bit heeft cijfers in de naam)'
         Assert-True ($severalPlan.Text -match 'CONTROLE proces-64-bit: OK') 'de controle met cijfers in de naam staat erbij'
         Assert-True ($severalPlan.Text -match 'CONTROLE geen-herstart-nodig: FOUT reboot-pending \(CBS RebootPending\)') 'een latere fout: een herstart wacht'
         Assert-True ($severalPlan.Text -match 'CONTROLE geen-openstaande-servicing: FOUT servicing-pending \(TiWorker draait\)') 'een latere fout: servicing loopt'
         Assert-Equal 0 @($severalWorld.Calls).Count 'ook dan verandert het plan niets'
 
         $leftover = New-Case 'plan-oud'
-        $oldWorld = New-World @{ Account = @{ Name = $accountName; Sid = $accountSid }; Tasks = @{ 'RISE First Boot' = 'Ready'; 'RISE Sysprep' = 'Ready' } }
+        $oldWorld = New-World @{ Account = @{ Name = $accountName; Sid = $accountSid }; Profile = [pscustomobject]@{ LocalPath = $profileFolder; Loaded = $false }; Tasks = @{ 'RISE First Boot' = 'Ready'; 'RISE Sysprep' = 'Ready' } }
         $old = Invoke-Capture -Case $leftover -World $oldWorld
         Assert-True ($old.Text -match 'PLAN: een oude taak RISE Sysprep wordt eerst verwijderd') 'het plan meldt een oude taak'
         Assert-True ($old.Text -match 'PLAN: een oud account rise-sysprep wordt eerst verwijderd') 'het plan meldt een oud account'
         Assert-Equal 0 @($oldWorld.Calls).Count 'ook dan verandert het plan niets'
+        Assert-True ($old.Text -match 'CONTROLE geen-rise-resten: OK') 'het eigen account en profiel van een vorige run blokkeren niet'
+
+        $fallback = New-Case 'plan-terugval'
+        $fallbackWorld = New-World @{ RdpHash = 'aanwezig' }
+        $fallbackPlan = Invoke-Capture -Case $fallback -World $fallbackWorld -Extra @{ TaskLogonType = 'Password' }
+        Assert-Equal 'RISE-CAPTURE {"ok":true,"plan":true}' $fallbackPlan.Last 'een plan met het terugvalpad'
+        Assert-True ($fallbackPlan.Text -match 'registreren als dat account met de hoogste rechten en logontype Password: ') 'het plan noemt het terugvalpad'
+        Assert-True ($fallbackPlan.Text -match 'XML: +<LogonType>Password</LogonType>') 'de XML heeft het logontype Password'
+        Assert-True ($fallbackPlan.Text -match 'RDP-Tcp verwijderen als ze bestaat \(nu aanwezig\)') 'het plan ziet dat de RDP-certificaatverwijzing er is'
+        Assert-Equal 0 @($fallbackWorld.Calls).Count 'ook dan verandert het plan niets'
     }
 
     Invoke-ImageTest -Name 'Prepare-Capture: -Apply bereidt voor, draait sysprep als het tijdelijke account, ruimt alles op en laat de VM-agent en Run Command ongemoeid' -Action {
@@ -460,8 +515,9 @@ try {
         Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'de laatste regel: ImageState is bereikt'
         $expected = @(
             'StopService wuauserv', 'StopService usosvc', 'SetRegistryValue AutoDownload=2', 'ResetWinHttpProxy', 'CreateAccount rise-sysprep',
-            ('RegisterTask RISE Sysprep ' + $fullAccount), 'StartTask RISE Sysprep', 'UnregisterTask RISE Sysprep', ('RemoveProfile ' + $accountSid), 'RemoveAccount rise-sysprep')
-        Assert-Equal ($expected -join ',') ($world.Calls -join ',') 'de volgorde: diensten, Store, proxy, account, taak, start, en dan opruimen'
+            ('RegisterTask RISE Sysprep ' + $fullAccount), 'StartTask RISE Sysprep', 'UnregisterTask RISE Sysprep', 'RemoveAccount rise-sysprep')
+        Assert-Equal ($expected -join ',') ($world.Calls -join ',') 'de volgorde: diensten, Store, proxy, account, taak, start, en dan opruimen (met S4U is er geen profiel te verwijderen)'
+        Assert-Equal 'S4U' ([string] $world.RegisterLogonTypes[0]) 'de taak is met het logontype S4U geregistreerd'
         Assert-Equal 2 $world.StoreValue 'de Store-autoupdate staat uit'
         Assert-True ($null -eq $world.Account) 'het account is weg'
         Assert-True ($null -eq $world.Profile) 'het profiel is weg'
@@ -469,12 +525,15 @@ try {
         Assert-True ($world.Tasks.ContainsKey('RISE First Boot')) 'de taak RISE First Boot blijft'
         Assert-True ($world.Sleeps -gt 0 -and $world.Sleeps -lt 20) 'er is gewacht, maar niet lang (nepklok)'
         Assert-Equal 0 @(Get-Calls $world 'Restart*').Count 'geen herstart'
+        Assert-True ($run.Text -match 'OK: de waarde SSLCertificateSHA1Hash onder RDP-Tcp bestond niet') 'de RDP-certificaatverwijzing was er niet'
+        Assert-True ($run.Text -match ('OK: na het opruimen is ImageState nog ' + $targetState + ' en er staat geen rise-account of -profiel meer')) 'de eindcontrole staat in de uitvoer'
         foreach ($line in $run.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line) }
         Assert-True ((Get-OutputBytes $run) -lt 3500) 'de uitvoer is korter dan 3500 bytes'
 
         $xml = [string] $world.Registered['RISE Sysprep']
-        Assert-True ($xml.Contains('<UserId>' + $fullAccount + '</UserId>') -and $xml.Contains('<LogonType>Password</LogonType>')) 'de geregistreerde taak is van het account met een wachtwoord'
+        Assert-True ($xml.Contains('<UserId>' + $fullAccount + '</UserId>') -and $xml.Contains('<LogonType>S4U</LogonType>')) 'de geregistreerde taak is van het account met S4U'
         Assert-True ($xml.Contains('<Arguments>/oobe /generalize /quiet /quit</Arguments>')) 'met de afgesproken argumenten'
+        Assert-True ($xml.Contains('<WorkingDirectory>' + (Join-Path $case.Windows 'System32\Sysprep') + '</WorkingDirectory>')) 'met de Sysprep-map als werkmap'
 
         Assert-Equal 1 $world.CreatePasswords.Count 'een wachtwoord gemaakt'
         Assert-Equal $world.CreatePasswords[0] $world.RegisterPasswords[0] 'hetzelfde wachtwoord voor het account en de taak'
@@ -575,6 +634,9 @@ try {
             @{ Reason = 'image-state-unexpected'; Change = { param($c, $w) $w.ImageState = 'IMAGE_STATE_UNDEPLOYABLE' } },
             @{ Reason = 'image-state-unexpected'; Change = { param($c, $w) $w.ImageState = 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE' } },
             @{ Reason = 'image-state-unexpected'; Change = { param($c, $w) $w.ImageState = '' } },
+            @{ Reason = 'rise-leftovers-present'; Change = { param($c, $w) $w.ExtraAccounts = @('rise-student') } },
+            @{ Reason = 'rise-leftovers-present'; Change = { param($c, $w) $w.ExtraProfiles = @((Join-Path (Join-Path 'C:\' 'Users') 'rise-student')) } },
+            @{ Reason = 'rise-leftovers-unknown'; Change = { param($c, $w) $w.RiseListThrows = $true } },
             @{ Reason = 'batch-logon-right-missing'; Change = { param($c, $w) $w.Rights = @{ SeBatchLogonRight = @('*S-1-5-32-559', '*S-1-5-32-551') } } },
             @{ Reason = 'batch-logon-right-missing'; Change = { param($c, $w) $w.Rights = @{} } },
             @{ Reason = 'batch-logon-right-denied'; Change = { param($c, $w) $w.Rights['SeDenyBatchLogonRight'] = @('*S-1-5-32-545') } },
@@ -707,7 +769,10 @@ try {
         $failed = New-Case 'sysprep-faalt'
         $lines = @(1..40 | ForEach-Object { '2026-12-22 12:00:' + $_.ToString('00') + ', Error SYSPRP regel ' + $_ + ' ' + ('x' * 150) })
         $lines += '2026-12-22 12:01:00, Error SYSPRP Package Microsoft.Example_1.0_x64__8wekyb3d8bbwe was installed for a user, but not provisioned for all users. Failed 0x80073cf2 caf' + [char] 0x00E9
-        $world = New-World @{ Outcome = 'fail'; SetupErr = $lines }
+        $lines += '2026-12-22 12:01:01, Error SYSPRP Package Contoso.Voorbeeld_2.1.0.0_neutral_~_8wekyb3d8bbwe: 0x80073cf2'
+        $actLines = @(1..30 | ForEach-Object { '2026-12-22 12:00:' + $_.ToString('00') + ', Info SYSPRP activiteit ' + $_ + ' ' + ('y' * 120) })
+        $actLines += '2026-12-22 12:01:02, Info SYSPRP Sysprep klaar met fout'
+        $world = New-World @{ Outcome = 'fail'; SetupErr = $lines; SetupAct = $actLines }
         $run = Invoke-Capture -Case $failed -World $world -Apply
         Assert-Failure $run 'sysprep-failed' 'sysprep eindigt zonder ImageState'
         $tail = @($run.Lines | Where-Object { $_.StartsWith('SETUPERR: ') })
@@ -715,9 +780,23 @@ try {
         $tailChars = 0
         foreach ($line in $tail) { $tailChars += $line.Length }
         Assert-True ($tailChars -le 600) ('hoogstens 600 tekens: ' + $tailChars)
-        Assert-True ($tail[$tail.Count - 1] -match '0x80073cf2 caf\?$') 'de laatste regel van het logboek staat er als laatste, met ? voor een teken buiten ASCII'
+        Assert-True ($tail[$tail.Count - 1] -match '0x80073cf2$') 'de laatste regel van het logboek staat er als laatste'
+        $act = @($run.Lines | Where-Object { $_.StartsWith('SETUPACT: ') })
+        $actChars = 0
+        foreach ($line in $act) { $actChars += $line.Length }
+        Assert-True ($act.Count -ge 1 -and $actChars -le 600) ('de staart van setupact.log: hoogstens 600 tekens, nu ' + $actChars)
+        Assert-True ($act[$act.Count - 1] -match 'Sysprep klaar met fout$') 'de laatste regel van setupact.log staat er als laatste'
+        Assert-True ($run.Lines -contains 'APPX: Microsoft.Example_1.0_x64__8wekyb3d8bbwe') 'het pakket uit de regel met 0x80073cf2 staat in de uitvoer'
+        Assert-True ($run.Lines -contains 'APPX: Contoso.Voorbeeld_2.1.0.0_neutral_~_8wekyb3d8bbwe') 'ook een pakket met een resource-id met een tilde'
+        Assert-True ($run.Lines[$run.Lines.Count - 2].StartsWith('SETUPACT: ') -or $run.Lines[$run.Lines.Count - 2].StartsWith('APPX: ')) 'de logboeken staan vlak voor de resultaatregel, dus ze blijven bij een ingekorte uitvoer'
         Assert-True ($run.Text -match 'SYSPREP: de taak is geeindigd met resultaat 0x1') 'het resultaat van de taak staat erbij'
         Assert-True ($null -eq $world.Account -and $null -eq $world.Profile -and -not $world.Tasks.ContainsKey('RISE Sysprep')) 'account, profiel en taak zijn opgeruimd'
+
+        $quiet = New-Case 'sysprep-faalt-zonder-logboek'
+        $noLog = New-World @{ Outcome = 'fail' }
+        $quietRun = Invoke-Capture -Case $quiet -World $noLog -Apply
+        Assert-Failure $quietRun 'sysprep-failed' 'sysprep faalt zonder iets in de logboeken'
+        Assert-Equal 0 @($quietRun.Lines | Where-Object { $_.StartsWith('APPX: ') }).Count 'geen pakketten zonder regels met 0x80073cf2'
 
         $hang = New-Case 'sysprep-hangt'
         $world = New-World @{ Outcome = 'hang'; SetupErr = @('Error SYSPRP hangt') }
@@ -749,69 +828,165 @@ try {
         Assert-True ($null -eq $world.Account) 'het account wordt toch verwijderd'
 
         $case = New-Case 'profiel-later'
-        $world = New-World @{ ProfileRemoveFailures = 2 }
+        $world = New-World @{ CreatesProfile = $true; ProfileRemoveFailures = 2 }
         $run = Invoke-Capture -Case $case -World $world -Apply
         Assert-Equal 0 $run.Exit ('het profiel is bij de derde poging weg: ' + $run.Text)
         Assert-Equal 3 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen'
-        Assert-Equal 0 @(Get-Calls $world 'UnloadProfileHive*').Count 'de hive is niet losgemaakt: dat was niet nodig'
+        Assert-True ($run.Text -match 'OK: profiel van het tijdelijke account verwijderd \(poging 3 van 3\)') 'de uitvoer zegt hoe het ging'
         Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'profiel en account zijn weg'
 
-        # Gemeten op de runner: het profiel blijft geladen nadat de taak is afgelopen. Dan helpt de hive losmaken.
-        $case = New-Case 'profiel-hive'
-        $world = New-World @{ HiveLoaded = $true }
-        $run = Invoke-Capture -Case $case -World $world -Apply
-        Assert-Equal 0 $run.Exit ('het profiel is weg nadat de hive is losgemaakt: ' + $run.Text)
-        Assert-Equal 4 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen, de hive los, nog een poging'
-        Assert-Equal 1 @(Get-Calls $world 'UnloadProfileHive*').Count 'de hive is een keer losgemaakt'
-        Assert-Equal 0 @(Get-Calls $world 'RemoveProfileLeftovers*').Count 'de map is niet met de hand gewist'
-        Assert-True ($run.Text -match 'OK: profiel verwijderd nadat de hive is losgemaakt') 'de uitvoer zegt hoe het ging'
-        Assert-True ($run.Text -match 'reg unload: exitcode 0: de bewerking is voltooid') 'de uitvoer van reg unload staat in het logboek'
-        Assert-True ($run.Text -match 'Het profiel blijft geladen \(Delete: het profiel is geladen\)') 'de foutmelding van Delete staat in het logboek'
-        Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'profiel en account zijn weg'
-
-        # Delete blijft weigeren: dan wist het script de map van het account en de sleutel in ProfileList zelf, ook bij een map met een achtervoegsel.
-        $case = New-Case 'profiel-met-de-hand'
-        $suffixFolder = $profileFolder + '.TESTPC'
-        $world = New-World @{ ProfileRemoveFailures = 99; ProfilePath = $suffixFolder }
-        $run = Invoke-Capture -Case $case -World $world -Apply
-        Assert-Equal 0 $run.Exit ('het profiel is met de hand verwijderd: ' + $run.Text)
-        Assert-Equal ('RemoveProfileLeftovers ' + $accountSid + ' ' + $suffixFolder) @(Get-Calls $world 'RemoveProfileLeftovers*')[0] 'de map en de sleutel van dit account'
-        Assert-True ($run.Text -match 'OK: profielmap en sleutel in ProfileList met de hand verwijderd') 'de uitvoer zegt hoe het ging'
-        Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'profiel en account zijn weg'
-
-        # Een pad dat niet bij het account past, wordt nooit met de hand gewist.
-        $index = 0
-        foreach ($strange in ($profileFolder + 'x'), ($profileFolder + '\sub'), ($profileFolder + '..x'), (Join-Path (Join-Path 'C:\' 'Users') 'iemand-anders'), 'D:\Gegevens\rise-sysprep') {
-            $index++
-            $case = New-Case ('profiel-vreemd-' + $index)
-            $world = New-World @{ ProfileRemoveFailures = 99; ProfilePath = $strange }
-            $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ RequireProfileRemoval = $true }
-            Assert-Failure $run 'cleanup-profile' ('een profielmap die niet bij het account past: ' + $strange)
-            Assert-Equal 0 @(Get-Calls $world 'RemoveProfileLeftovers*').Count ('niets met de hand gewist: ' + $strange)
-            Assert-True ($run.Text -match 'FOUT: de profielmap past niet bij het account') ('de uitvoer zegt waarom: ' + $strange)
-            Assert-True ($null -eq $world.Account) 'het account wordt toch verwijderd'
-        }
-
-        # Gemeten op de runner: het profiel is niet te verwijderen zolang de aanmeldsessie van de taak bestaat. Standaard is dat een
-        # waarschuwing (sysprep zelf is gelukt en het account is weg); met -RequireProfileRemoval is het een fout.
+        # Gemeten op de runner met een opgeslagen wachtwoord: het profiel blijft geladen en is niet te verwijderen. Dat is een mislukking: een
+        # geladen profiel of een profielmap mag niet in het image terechtkomen. Het account en de taak gaan wel weg.
         $case = New-Case 'profiel-nooit'
-        $world = New-World @{ ProfileRemoveFailures = 99; LeftoversFail = $true }
+        $world = New-World @{ CreatesProfile = $true; ProfileRemoveFailures = 99 }
         $run = Invoke-Capture -Case $case -World $world -Apply
-        Assert-Equal 0 $run.Exit ('een profiel dat blijft staan is standaard geen fout: ' + $run.Text)
-        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'de laatste regel is gewoon een succes'
-        Assert-Equal 4 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen en een na het losmaken van de hive'
-        Assert-Equal 1 @(Get-Calls $world 'RemoveProfileLeftovers*').Count 'een poging met de hand'
-        Assert-True ($run.Text -match 'FOUT: de profielmap met de hand wissen mislukte: 3 gewist, 2 in gebruik') 'de uitvoer zegt wat er mislukte'
-        Assert-True ($run.Text -match ('Het profiel van het tijdelijke account staat er nog: ' + [regex]::Escape($profileFolder))) 'de uitvoer noemt de map'
-        Assert-True ($run.Text -match 'WAARSCHUWING: het profiel van rise-sysprep staat er nog') 'een waarschuwing'
-        Assert-True ($null -eq $world.Account) 'het account is toch verwijderd'
+        Assert-Failure $run 'cleanup-profile' 'een profiel dat blijft staan is een mislukking'
+        Assert-Equal $targetState $world.ImageState 'sysprep zelf was gelukt'
+        Assert-Equal 3 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen'
+        Assert-True ($run.Text -match ('FOUT: het profiel van het tijdelijke account staat er nog: ' + [regex]::Escape($profileFolder) + ' \(geladen True; Delete: profiel is in gebruik\)')) 'de uitvoer noemt de map en de foutmelding'
+        Assert-True ($null -eq $world.Account -and -not $world.Tasks.ContainsKey('RISE Sysprep')) 'account en taak zijn toch verwijderd'
+        Assert-True ($run.Text -notmatch 'WAARSCHUWING') 'geen waarschuwing: een profiel dat blijft staan is een fout'
 
-        $case = New-Case 'profiel-nooit-streng'
-        $world = New-World @{ ProfileRemoveFailures = 99; LeftoversFail = $true }
-        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ RequireProfileRemoval = $true }
-        Assert-Failure $run 'cleanup-profile' 'met -RequireProfileRemoval blijft het profiel staan als fout'
-        Assert-True ($run.Text -notmatch 'WAARSCHUWING: het profiel') 'dan geen waarschuwing maar een fout'
-        Assert-True ($null -eq $world.Account) 'het account wordt toch verwijderd'
+        # Het terugvalpad met een opgeslagen wachtwoord: de taak is met Password geregistreerd en het profiel is na afloop te verwijderen.
+        $case = New-Case 'terugval-wachtwoord'
+        $world = New-World @{ CreatesProfile = $true }
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ TaskLogonType = 'Password' }
+        Assert-Equal 0 $run.Exit ('het terugvalpad: ' + $run.Text)
+        Assert-Equal 'Password' ([string] $world.RegisterLogonTypes[0]) 'de taak is met het logontype Password geregistreerd'
+        Assert-True (([string] $world.Registered['RISE Sysprep']).Contains('<LogonType>Password</LogonType>')) 'de XML heeft het logontype Password'
+        Assert-Equal 1 @(Get-Calls $world 'RemoveProfile S-*').Count 'het profiel is verwijderd'
+        Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'profiel en account zijn weg'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: sysprep dat na ImageState nog draait, is een mislukking (sysprep-still-running); een late afloop, een resultaat dat niet 0 is of niet te lezen is, ook' -Action {
+        # ImageState is bereikt maar de taak blijft draaien: nooit een succes, en er wordt niets gestopt of verwijderd.
+        $case = New-Case 'nog-bezig'
+        $world = New-World @{ Outcome = 'still-running' }
+        $before = $world.Now
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'sysprep-still-running' 'sysprep draait nog na ImageState'
+        $waited = ($world.Now - $before).TotalSeconds
+        Assert-True ($waited -ge 140 -and $waited -le 170) ('30 seconden sysprep en 120 seconden respijt (nepklok): ' + $waited)
+        Assert-Equal 0 @(Get-Calls $world 'StopTask*').Count 'de taak is niet gestopt'
+        Assert-Equal 0 @(Get-Calls $world 'UnregisterTask*').Count 'de taak is niet verwijderd'
+        Assert-Equal 0 @(Get-Calls $world 'RemoveAccount*').Count 'het account is niet verwijderd'
+        Assert-True ($null -ne $world.Account -and $world.Tasks.ContainsKey('RISE Sysprep')) 'account en taak staan er nog'
+        Assert-True ($run.Text -match 'SYSPREP: ImageState is bereikt maar de taak of sysprep draait na 120 seconden nog; er wordt niets gestopt') 'de uitvoer zegt wat er aan de hand is'
+        Assert-True ($run.Text -match 'WAARSCHUWING: de taak RISE Sysprep en het account rise-sysprep blijven staan; leg deze VM niet vast') 'de uitvoer waarschuwt'
+
+        # Het proces sysprep draait nog nadat de taak klaar is (en ImageState bereikt is).
+        $case = New-Case 'proces-blijft'
+        $world = New-World @{ ProcessSeconds = 600 }
+        Assert-Failure (Invoke-Capture -Case $case -World $world -Apply) 'sysprep-still-running' 'het proces sysprep blijft draaien'
+        Assert-Equal 0 @(Get-Calls $world 'RemoveAccount*').Count 'ook dan niets verwijderd'
+
+        # Een late afloop binnen de respijt is gewoon een succes.
+        $case = New-Case 'late-afloop'
+        $world = New-World @{ EndSeconds = 45; ProcessSeconds = 60 }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Equal 0 $run.Exit ('de taak en het proces eindigen binnen de respijt: ' + $run.Text)
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'een succes'
+        Assert-Equal 0 @(Get-Calls $world 'StopTask*').Count 'er is niets gestopt'
+
+        # Het resultaat van de taak moet leesbaar 0 zijn.
+        $case = New-Case 'resultaat-niet-nul'
+        $world = New-World @{ FinalResult = 5 }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'sysprep-failed' 'ImageState is bereikt maar het resultaat van de taak is 5'
+        Assert-True ($run.Text -match 'SYSPREP: ImageState is bereikt maar de taak is geeindigd met resultaat 0x5') 'het resultaat staat in de uitvoer'
+        Assert-True ($null -eq $world.Account -and -not $world.Tasks.ContainsKey('RISE Sysprep')) 'account en taak zijn dan wel opgeruimd'
+
+        $case = New-Case 'resultaat-onleesbaar'
+        $world = New-World @{ ResultUnreadable = $true }
+        $before = $world.Now
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'task-result-unreadable' 'het resultaat van de taak is niet te lezen'
+        Assert-True ((($world.Now - $before).TotalSeconds) -lt 200) 'het wachten op een resultaat is begrensd'
+        Assert-True ($run.Text -match 'SYSPREP: het resultaat van de taak is niet te lezen \(onleesbaar\)') 'de uitvoer zegt het'
+        Assert-True ($null -eq $world.Account) 'het account is opgeruimd'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: de waarde SSLCertificateSHA1Hash onder RDP-Tcp gaat vlak voor sysprep weg, alleen als ze bestaat' -Action {
+        $case = New-Case 'rdp'
+        $world = New-World @{ RdpHash = 'aanwezig' }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Equal 0 $run.Exit ('de waarde is verwijderd: ' + $run.Text)
+        Assert-Equal 1 @(Get-Calls $world 'RemoveRegistryValue*').Count 'een keer verwijderd'
+        Assert-Equal 'RemoveRegistryValue SSLCertificateSHA1Hash' @(Get-Calls $world 'RemoveRegistryValue*')[0] 'de goede waarde'
+        Assert-True ($null -eq $world.RdpHash) 'de waarde is weg'
+        Assert-True ($run.Text -match 'OK: de waarde SSLCertificateSHA1Hash onder RDP-Tcp is verwijderd') 'de uitvoer meldt het'
+        $order = @($world.Calls | Where-Object { $_ -like 'RemoveRegistryValue*' -or $_ -like 'CreateAccount*' -or $_ -like 'ResetWinHttpProxy' })
+        Assert-Equal 'ResetWinHttpProxy,RemoveRegistryValue SSLCertificateSHA1Hash,CreateAccount rise-sysprep' ($order -join ',') 'na de proxy en vlak voor het account en sysprep'
+
+        $absent = New-Case 'rdp-afwezig'
+        $absentWorld = New-World
+        $absentRun = Invoke-Capture -Case $absent -World $absentWorld -Apply
+        Assert-Equal 0 $absentRun.Exit 'zonder waarde is er niets te verwijderen'
+        Assert-Equal 0 @(Get-Calls $absentWorld 'RemoveRegistryValue*').Count 'dan wordt er niets verwijderd'
+        Assert-True ($absentRun.Text -match 'OK: de waarde SSLCertificateSHA1Hash onder RDP-Tcp bestond niet') 'de uitvoer meldt dat ze er niet was'
+
+        $fails = New-Case 'rdp-fout'
+        $failsWorld = New-World @{ RdpHash = 'aanwezig'; RdpRemoveFails = $true }
+        Assert-Failure (Invoke-Capture -Case $fails -World $failsWorld -Apply) 'rdp-certificate-failed' 'het verwijderen mislukt'
+        Assert-Equal 0 @(Get-Calls $failsWorld 'CreateAccount*').Count 'dan is er geen account gemaakt'
+
+        $stays = New-Case 'rdp-blijft'
+        $staysWorld = New-World @{ RdpHash = 'aanwezig'; RdpRemoveIgnored = $true }
+        Assert-Failure (Invoke-Capture -Case $stays -World $staysWorld -Apply) 'rdp-certificate-failed' 'de waarde staat er na het verwijderen nog'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: na het opruimen moet ImageState nog kloppen en mag er geen rise-account of -profiel bestaan; resten van een eerdere run blokkeren vooraf' -Action {
+        $case = New-Case 'eind-state'
+        $world = New-World @{ BreakStateOnCleanup = $true }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'image-state-changed' 'ImageState is na het opruimen anders'
+        Assert-True ($run.Text -match 'FOUT: na het opruimen is ImageState IMAGE_STATE_UNDEPLOYABLE') 'de uitvoer noemt de staat'
+
+        $case = New-Case 'eind-account'
+        $world = New-World @{ OtherAccountAfterCleanup = $true }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'rise-account-left' 'er staat na het opruimen nog een rise-account'
+        Assert-True ($run.Text -match 'FOUT: er staat nog een account: rise-student') 'de uitvoer noemt het account'
+
+        $case = New-Case 'eind-profiel'
+        $world = New-World @{ ProfileFolderAfterStart = $true }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'rise-profile-left' 'er staat na het opruimen nog een profielmap'
+        Assert-True ($run.Text -match ('FOUT: er staat nog een profiel: ' + [regex]::Escape($profileFolder))) 'de uitvoer noemt de map'
+        Assert-True ($null -eq $world.Account) 'het account is wel verwijderd'
+
+        $case = New-Case 'eind-lijst'
+        $world = New-World @{ RiseListThrows = $true }
+        $before = Get-Tree $case.Directory
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'rise-leftovers-unknown' 'de lijst met rise-accounts is niet te lezen: dat blokkeert vooraf'
+        Assert-TreeUnchanged $before $case.Directory 'de lijst is niet te lezen'
+        Assert-Equal 0 @($world.Calls).Count 'er is niets veranderd'
+
+        # Resten van een andere run of van een student blokkeren voordat er iets verandert; het eigen account en profiel van een vorige run niet.
+        $case = New-Case 'rest-account'
+        $world = New-World @{ ExtraAccounts = @('rise-student') }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'rise-leftovers-present' 'een ander rise-account blokkeert'
+        Assert-True ($run.Text -match 'CONTROLE geen-rise-resten: FOUT rise-leftovers-present \(account rise-student\)') 'de controle noemt het account'
+        Assert-Equal 0 @($world.Calls).Count 'er is niets veranderd'
+
+        $case = New-Case 'rest-profiel'
+        $world = New-World @{ ExtraProfiles = @((Join-Path (Join-Path 'C:\' 'Users') 'rise-student.TESTPC')) }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'rise-leftovers-present' 'een profielmap van een ander rise-account blokkeert'
+        Assert-True ($run.Text -match 'profiel rise-student.TESTPC') 'de controle noemt het profiel'
+
+        $case = New-Case 'rest-eigen-profiel-zonder-account'
+        $world = New-World @{ ExtraProfiles = @($profileFolder) }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'rise-leftovers-present' 'de profielmap van het eigen account zonder dat het account bestaat, blokkeert'
+
+        $case = New-Case 'rest-eigen'
+        $world = New-World @{ Account = @{ Name = $accountName; Sid = $accountSid }; Profile = [pscustomobject]@{ LocalPath = ($profileFolder + '.TESTPC'); Loaded = $false } }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Equal 0 $run.Exit ('het eigen account en een eigen profiel met een achtervoegsel van een vorige run blokkeren niet: ' + $run.Text)
+        Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'ze worden bij het begin opgeruimd'
     }
 
     Invoke-ImageTest -Name 'Prepare-Capture: een onverwachte fout toont het wachtwoord nooit' -Action {

@@ -5,8 +5,11 @@
 # Sysprep draait hier NIET als SYSTEM en ook niet via een taak als SYSTEM: Learn (Sysprep Overview, Unsupported Scenarios) noemt
 # dat niet ondersteund. Het script maakt daarom een tijdelijk lokaal account (standaard rise-sysprep, lid van Administrators,
 # met een eigen willekeurig wachtwoord dat nergens wordt getoond, gelogd of bewaard), laat een eenmalige taak als dat account
-# sysprep draaien en ruimt taak, profiel en account daarna op, ook bij een fout. Sysprep krijgt geen /shutdown en geen /mode:vm:
-# het script sluit de VM niet af en wacht niet op afsluiten. De orchestrator doet az vm deallocate en az vm generalize.
+# sysprep draaien en ruimt taak, account en profiel daarna op, ook bij een fout. De taak heeft standaard het logontype S4U
+# (Service-for-User): Task Scheduler bewaart dan geen wachtwoord, zodat er hopelijk geen aanmeldsessie met een geladen hive
+# achterblijft (gemeten op de runner: met een opgeslagen wachtwoord blijft de hive geladen en is het profiel niet te verwijderen).
+# -TaskLogonType Password is alleen een terugvalpad. Sysprep krijgt geen /shutdown en geen /mode:vm: het script sluit de VM niet
+# af en wacht niet op afsluiten. De orchestrator doet az vm deallocate en az vm generalize.
 #
 # Eerst de controles (er verandert nog niets). Een controle die faalt, stopt het script zonder iets te wijzigen; alle controles
 # staan in de uitvoer, de eerste die faalt geeft de reden:
@@ -24,17 +27,23 @@
 #   - de dvd-driver cdrom staat aan (Start = 1; Azure koppelt bij de inrichting een ISO, zonder driver blijft de VM in OOBE);
 #   - de Azure VM-agent is aanwezig (de diensten WindowsAzureGuestAgent en RdAgent);
 #   - ImageState is IMAGE_STATE_COMPLETE (een andere staat betekent dat Setup niet klaar is of dat sysprep al liep);
+#   - er is geen lokaal account en geen profiel(map) dat met rise- begint, behalve het account van dit script zelf (dat wordt
+#     eerst opgeruimd): een rest van een eerdere uitvoering blokkeert dus vooraf en niet pas na sysprep;
 #   - Administrators hebben het recht Aanmelden als batchtaak en niemand die telt heeft het weigerrecht (de taak loopt als
 #     beheerder; zie README: de lockdown laat dat recht ongemoeid);
 #   - sysprep.exe bestaat en draait niet al.
 # Daarna (alleen met -Apply): wuauserv en usosvc stoppen, de Store-autoupdate uitzetten (HKLM\SOFTWARE\Policies\Microsoft\
 # WindowsStore AutoDownload = 2), de WinHTTP-proxy terugzetten, wissen wat sysprep niet mag zien (C:\Windows\Panther, de logs van
-# een eerdere sysprep, het cachemapje van Windows Update en de tijdelijke mappen van SYSTEM), het account en de taak maken, de
-# taak starten en wachten tot HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State ImageState gelijk is aan
-# IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE (hoogstens 20 minuten) en tot slot taak, profiel en account opruimen. Het script wist
-# niets van de VM-agent of van Run Command: geen mappen, geen logboeken, geen scripts. Gemeten op de runner: de aanmeldsessie van de
-# taak blijft na afloop bestaan, dus Windows laat het profiel geladen en het is niet te verwijderen. Dat is een waarschuwing (de
-# map blijft als losse map in het image); met -RequireProfileRemoval is het een fout (cleanup-profile).
+# een eerdere sysprep, het cachemapje van Windows Update en de tijdelijke mappen van SYSTEM), de waarde SSLCertificateSHA1Hash onder
+# HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp verwijderen als ze bestaat (Learn: Prepare a Windows
+# VHD to upload to Azure), het account en de taak maken, de taak starten en wachten tot HKLM\SOFTWARE\Microsoft\Windows\
+# CurrentVersion\Setup\State ImageState gelijk is aan IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE (hoogstens 20 minuten). Succes eist ook
+# dat de taak en het sysprep-proces zijn geeindigd en dat het resultaat van de taak leesbaar 0 is; draait sysprep nog 2 minuten
+# nadat ImageState is bereikt, dan is dat een mislukking (sysprep-still-running) en blijven taak en account staan (de taak wordt
+# niet gestopt: de VM mag dan niet worden vastgelegd). Tot slot taak, account en profiel opruimen en controleren dat ImageState
+# nog steeds het doel is en dat er geen rise-account of -profiel bestaat. Bij een mislukte sysprep staan de staarten van
+# setuperr.log en setupact.log (elk hoogstens 600 tekens) en de pakketten uit regels met 0x80073cf2 in de uitvoer. Het script wist
+# niets van de VM-agent of van Run Command: geen mappen, geen logboeken, geen scripts.
 #
 # Zonder -Apply is dit een plan: het leest, toont de controles, telt wat het zou wissen en toont de taak (als XML). De afsluitcode
 # is dan 0, ook als een controle faalt.
@@ -53,7 +62,7 @@ param(
     [string[]] $TempDirectory,
     [string] $TaskName = 'RISE Sysprep',
     [string] $AccountName = 'rise-sysprep',
-    [switch] $RequireProfileRemoval,
+    [ValidateSet('S4U', 'Password')] [string] $TaskLogonType = 'S4U',
     [hashtable] $Providers
 )
 
@@ -82,6 +91,7 @@ $script:FinishedGraceSeconds = 15
 $script:LingerSeconds = 120
 $script:ProfileTries = 3
 $script:TaskNeverRan = 267011
+$script:TaskRunning = 267009
 $script:AdministratorsSid = '*S-1-5-32-544'
 $script:DeniedBatchSids = @('*S-1-5-32-544', '*S-1-5-32-545', '*S-1-1-0', '*S-1-5-11')
 $script:CbsRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
@@ -90,6 +100,10 @@ $script:SessionManagerKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Mana
 $script:CdromKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\cdrom'
 $script:SetupStateKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State'
 $script:StoreKey = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore'
+$script:RdpTcpKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+$script:RdpCertificateValue = 'SSLCertificateSHA1Hash'
+$script:LogTailChars = 600
+$script:LogScanBytes = 262144
 
 function ConvertTo-AsciiText {
     param([AllowNull()][string] $Text, [int] $MaxLength = 200)
@@ -167,18 +181,26 @@ function New-DefaultProvider {
     }
     $p['StopService'] = { param($Name) Stop-Service -Name $Name -Force -ErrorAction Stop }
     $p['ProcessRunning'] = { param($Name) return (@(Get-Process -Name $Name -ErrorAction SilentlyContinue).Count -gt 0) }
+    # LastTaskResult is $null als het resultaat niet te lezen is: dat telt nooit als 0.
     $p['GetTask'] = {
         param($Name)
         $task = @(Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue)
         if ($task.Count -eq 0) { return $null }
-        $result = 0
+        $result = $null
         $info = Get-ScheduledTaskInfo -TaskName $Name -ErrorAction SilentlyContinue
         if ($null -ne $info) { $result = [int64] $info.LastTaskResult }
         return [pscustomobject]@{ State = [string] $task[0].State; LastTaskResult = $result }
     }
+    # Registreren met COM (Schedule.Service), want daar is het logontype te kiezen: S4U (2) of opgeslagen wachtwoord (1). Voor een taak
+    # van een ander account vraagt Task Scheduler ook bij S4U om het wachtwoord (Learn: Security Contexts for Tasks); het wordt bij S4U niet
+    # bewaard.
     $p['RegisterTask'] = {
-        param($Name, $Xml, $Account, $Password)
-        [void] (Register-ScheduledTask -TaskName $Name -Xml $Xml -User $Account -Password $Password -Force -ErrorAction Stop)
+        param($Name, $Xml, $Account, $Password, $LogonType)
+        $logon = 1
+        if ($LogonType -eq 'S4U') { $logon = 2 }
+        $service = New-Object -ComObject 'Schedule.Service'
+        $service.Connect()
+        [void] $service.GetFolder('\').RegisterTask($Name, $Xml, 6, $Account, $Password, $logon, $null)
     }
     $p['StartTask'] = { param($Name) Start-ScheduledTask -TaskName $Name -ErrorAction Stop }
     $p['StopTask'] = { param($Name) Stop-ScheduledTask -TaskName $Name -ErrorAction Stop }
@@ -194,6 +216,10 @@ function New-DefaultProvider {
         param($Key, $Name, $Value)
         if (-not (Test-Path -LiteralPath $Key)) { [void] (New-Item -Path $Key -Force) }
         [void] (New-ItemProperty -LiteralPath $Key -Name $Name -PropertyType DWord -Value ([int] $Value) -Force)
+    }
+    $p['RemoveRegistryValue'] = {
+        param($Key, $Name)
+        Remove-ItemProperty -LiteralPath $Key -Name $Name -Force -ErrorAction Stop
     }
     $p['GetImageState'] = {
         $item = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' -Name 'ImageState' -ErrorAction SilentlyContinue
@@ -276,27 +302,26 @@ function New-DefaultProvider {
             Remove-CimInstance -InputObject $item -ErrorAction Stop
         }
     }
-    # reg.exe schrijft een weigering naar stderr; met ErrorActionPreference Stop zou 2>&1 in Windows PowerShell 5.1 dan een fout geven.
-    # Geeft de uitvoer van beide aanroepen terug, voor het logboek.
-    $p['UnloadProfileHive'] = {
-        param($Sid)
-        $ErrorActionPreference = 'Continue'
-        $reg = Join-Path $env:WINDIR 'System32\reg.exe'
-        $messages = New-Object System.Collections.Generic.List[string]
-        foreach ($suffix in '_Classes', '') {
-            $text = (& $reg unload ('HKU\' + $Sid + $suffix) 2>&1 | ForEach-Object { [string] $_ }) -join ' '
-            [void] $messages.Add('exitcode ' + $LASTEXITCODE + ': ' + $text.Trim())
-        }
-        return ($messages -join ' | ')
+    # De namen van alle lokale accounts die met rise- beginnen.
+    $p['GetRiseAccounts'] = {
+        $names = @(Get-LocalUser -ErrorAction Stop | Where-Object { $_.Name -like 'rise-*' } | ForEach-Object { [string] $_.Name })
+        return , $names
     }
-    # Het laatste redmiddel: de profielmap en de sleutel in ProfileList zelf wissen. De aanroeper heeft het pad al gecontroleerd.
-    $p['RemoveProfileLeftovers'] = {
-        param($Sid, $Path)
-        $result = Clear-Directory -Path $Path -KeepFile '' -CountOnly $false
-        if ($result.Busy -gt 0) { throw ($result.Removed + ' gewist, ' + $result.Busy + ' in gebruik') }
-        if ([System.IO.Directory]::Exists($Path)) { [System.IO.Directory]::Delete($Path, $false) }
-        $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $Sid
-        if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop }
+    # De profielen en profielmappen van accounts die met rise- beginnen: de profielen volgens Windows (Win32_UserProfile) en de mappen onder
+    # <systeemschijf>\Users.
+    $p['GetRiseProfileLeftovers'] = {
+        $paths = New-Object System.Collections.Generic.List[string]
+        foreach ($item in @(Get-CimInstance -ClassName Win32_UserProfile -ErrorAction Stop)) {
+            $path = [string] $item.LocalPath
+            if ($path -and ([System.IO.Path]::GetFileName($path)) -like 'rise-*') { [void] $paths.Add($path) }
+        }
+        $users = Join-Path $env:SystemDrive 'Users'
+        if (Test-Path -LiteralPath $users -PathType Container) {
+            foreach ($directory in @(Get-ChildItem -LiteralPath $users -Directory -Force -Filter 'rise-*' -ErrorAction SilentlyContinue)) {
+                if (-not ($paths -contains $directory.FullName)) { [void] $paths.Add($directory.FullName) }
+            }
+        }
+        return , $paths.ToArray()
     }
     $p['GetSysprepCommand'] = {
         return [pscustomobject]@{ Path = (Join-Path $WindowsDirectory 'System32\Sysprep\sysprep.exe'); Arguments = $script:SysprepArguments }
@@ -538,6 +563,32 @@ function Invoke-CaptureCheck {
     if ($imageState -cne 'IMAGE_STATE_COMPLETE') { $code = 'image-state-unexpected' }
     Add-Check -Name 'image-state-klaar' -Code $code -Detail ('ImageState=' + $imageState)
 
+    # Geen account of profiel dat met rise- begint, behalve het account van dit script zelf en zijn profiel: de opruiming aan het begin
+    # pakt die mee. Een rest van een eerdere uitvoering blokkeert dus vooraf en niet pas na sysprep.
+    $code = ''
+    $detail = ''
+    try {
+        $accounts = ConvertTo-List (& $P['GetRiseAccounts'])
+        $profiles = ConvertTo-List (& $P['GetRiseProfileLeftovers'])
+        $ownExists = ($accounts -contains $AccountName)
+        $own = '^' + [regex]::Escape($AccountName) + '(\..+)?$'
+        $found = New-Object System.Collections.Generic.List[string]
+        foreach ($name in $accounts) {
+            if ([string] $name -ine $AccountName) { [void] $found.Add('account ' + [string] $name) }
+        }
+        foreach ($path in $profiles) {
+            $leaf = [System.IO.Path]::GetFileName(([string] $path).TrimEnd('\'))
+            if ($ownExists -and $leaf -match $own) { continue }
+            [void] $found.Add('profiel ' + $leaf)
+        }
+        if ($found.Count -gt 0) { $code = 'rise-leftovers-present'; $detail = Join-Names -Names $found.ToArray() }
+    }
+    catch {
+        $code = 'rise-leftovers-unknown'
+        $detail = [string] $_.Exception.Message
+    }
+    Add-Check -Name 'geen-rise-resten' -Code $code -Detail $detail
+
     $code = ''
     $detail = ''
     try {
@@ -629,28 +680,33 @@ function Get-CleanupTarget {
     return , $targets.ToArray()
 }
 
-# De laatste regels van een logbestand, ASCII, samen (met het voorvoegsel) hoogstens $MaxChars tekens.
-function Get-LogTail {
-    param([string] $Path, [int] $MaxChars, [string] $Prefix)
-    if (-not [System.IO.File]::Exists($Path)) { return , @() }
-    $text = ''
+# De laatste bytes van een logbestand als tekst (gedeeld lezen, want sysprep heeft het nog open). Leeg als het niet te lezen is.
+function Get-LogText {
+    param([string] $Path, [int] $MaxBytes)
+    if (-not [System.IO.File]::Exists($Path)) { return '' }
     try {
         $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
         $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
         try {
-            $take = [int] [Math]::Min($stream.Length, 8192)
+            $take = [int] [Math]::Min($stream.Length, $MaxBytes)
             [void] $stream.Seek(-1 * $take, [System.IO.SeekOrigin]::End)
             $buffer = New-Object byte[] $take
             $read = $stream.Read($buffer, 0, $take)
-            $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read)
+            return [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read)
         }
         finally {
             $stream.Dispose()
         }
     }
     catch {
-        return , @()
+        return ''
     }
+}
+
+# De laatste regels van een logbestand, ASCII, samen (met het voorvoegsel) hoogstens $MaxChars tekens.
+function Get-LogTail {
+    param([string] $Path, [int] $MaxChars, [string] $Prefix)
+    $text = Get-LogText -Path $Path -MaxBytes 8192
     $lines = @($text -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
     $budget = $MaxChars
     $tail = New-Object System.Collections.Generic.List[string]
@@ -663,10 +719,33 @@ function Get-LogTail {
     return , $tail.ToArray()
 }
 
-# De taak: een eenmalige taak zonder trigger (hij wordt met de hand gestart), als het tijdelijke account, met een opgeslagen
-# wachtwoord (LogonType Password) en de hoogste rechten. Geen wachtwoord in de XML: dat gaat apart naar RegisterTask.
+# Bij een mislukking: de staarten van setuperr.log en setupact.log (elk hoogstens 600 tekens) en de namen van de pakketten uit de regels
+# met 0x80073cf2 (Learn: een Store-app die voor een gebruiker is bijgewerkt maar niet voor iedereen is geprovisioned). Zo staat bij een
+# AppX-fout het pakket in de uitvoer van de run zelf.
+function Write-SysprepLog {
+    $directory = Join-Path $WindowsDirectory 'System32\Sysprep\Panther'
+    foreach ($entry in @(@('setuperr.log', 'SETUPERR: '), @('setupact.log', 'SETUPACT: '))) {
+        foreach ($line in (Get-LogTail -Path (Join-Path $directory $entry[0]) -MaxChars $script:LogTailChars -Prefix $entry[1])) { Add-Line $line }
+    }
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($file in 'setuperr.log', 'setupact.log') {
+        $text = Get-LogText -Path (Join-Path $directory $file) -MaxBytes $script:LogScanBytes
+        foreach ($line in ($text -split "`r?`n")) {
+            if ($line -notmatch '(?i)0x80073cf2|was installed for a user, but not provisioned for all users') { continue }
+            foreach ($match in [regex]::Matches($line, '[A-Za-z0-9][A-Za-z0-9.\-]*_[0-9][0-9.]*_[A-Za-z0-9]+_[A-Za-z0-9._~\-]*_[a-z0-9]{13}')) {
+                if (-not $names.Contains($match.Value)) { [void] $names.Add($match.Value) }
+            }
+        }
+    }
+    foreach ($name in @($names | Select-Object -First $script:ListLimit)) { Add-Line ('APPX: ' + $name) }
+}
+
+# De taak: een eenmalige taak zonder trigger (hij wordt met de hand gestart), als het tijdelijke account en met de hoogste rechten.
+# LogonType S4U (standaard) bewaart geen wachtwoord; Password bewaart het wachtwoord. Het wachtwoord staat nooit in de XML: het gaat apart
+# naar RegisterTask. De werkmap is de map van het programma (bij sysprep de Sysprep-map).
 function New-SysprepTaskXml {
-    param([string] $Account, [string] $SysprepPath)
+    param([string] $Account, [string] $SysprepPath, [string] $Arguments, [ValidateSet('S4U', 'Password')] [string] $LogonType = 'S4U')
+    $workingDirectory = [System.IO.Path]::GetDirectoryName($SysprepPath)
     $lines = @(
         '<?xml version="1.0" encoding="UTF-16"?>',
         '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
@@ -676,7 +755,7 @@ function New-SysprepTaskXml {
         '  <Principals>',
         '    <Principal id="Author">',
         ('      <UserId>' + [System.Security.SecurityElement]::Escape($Account) + '</UserId>'),
-        '      <LogonType>Password</LogonType>',
+        ('      <LogonType>' + $LogonType + '</LogonType>'),
         '      <RunLevel>HighestAvailable</RunLevel>',
         '    </Principal>',
         '  </Principals>',
@@ -695,7 +774,8 @@ function New-SysprepTaskXml {
         '  <Actions Context="Author">',
         '    <Exec>',
         ('      <Command>' + [System.Security.SecurityElement]::Escape($SysprepPath) + '</Command>'),
-        ('      <Arguments>' + [System.Security.SecurityElement]::Escape($script:SysprepArguments) + '</Arguments>'),
+        ('      <Arguments>' + [System.Security.SecurityElement]::Escape($Arguments) + '</Arguments>'),
+        ('      <WorkingDirectory>' + [System.Security.SecurityElement]::Escape($workingDirectory) + '</WorkingDirectory>'),
         '    </Exec>',
         '  </Actions>',
         '</Task>'
@@ -713,9 +793,20 @@ function Test-SysprepActive {
     return [bool] (& $P['ProcessRunning'] 'sysprep')
 }
 
-# Wacht tot ImageState het doel heeft bereikt. Geeft een lege tekst bij succes, anders een code: task-not-started (de taak is
-# na 90 seconden niet gestart), sysprep-failed (de taak is geeindigd en ImageState is niet bereikt, na een respijt van 15
-# seconden voor het register) of sysprep-timeout (20 minuten). Daarna wacht het hoogstens twee minuten tot sysprep zelf klaar is.
+function Get-TaskResultText {
+    param($Result)
+    if ($null -eq $Result) { return 'onleesbaar' }
+    return ('0x' + ([int64] $Result).ToString('x'))
+}
+
+# Wacht tot ImageState het doel heeft bereikt en tot taak en sysprep zelf klaar zijn. Geeft een lege tekst bij succes, anders een code:
+#   task-not-started       de taak is na 90 seconden niet gestart;
+#   sysprep-failed         de taak is geeindigd en ImageState is niet bereikt (na een respijt van 15 seconden voor het register), of
+#                          ImageState is bereikt maar het resultaat van de taak is niet 0;
+#   sysprep-timeout        ImageState is na 20 minuten niet bereikt;
+#   sysprep-still-running  ImageState is bereikt maar de taak of sysprep draait na 2 minuten nog: nooit een succes, en de taak wordt niet
+#                          gestopt;
+#   task-result-unreadable ImageState is bereikt en alles is geeindigd, maar het resultaat van de taak is niet te lezen.
 function Wait-ForSysprep {
     param([hashtable] $P)
     $start = & $P['Now']
@@ -727,18 +818,18 @@ function Wait-ForSysprep {
         $now = & $P['Now']
         if (([string] (& $P['GetImageState'])) -ceq $script:TargetImageState) { break }
         $task = & $P['GetTask'] $TaskName
+        $result = $null
+        if ($null -ne $task) { $result = $task.LastTaskResult }
         $active = Test-SysprepActive -P $P
         if ($active) { $started = $true }
-        elseif ($null -ne $task -and [int64] $task.LastTaskResult -ne $script:TaskNeverRan) { $started = $true }
+        elseif ($null -ne $result -and [int64] $result -ne $script:TaskNeverRan) { $started = $true }
         if ($active) {
             $finishedAt = $null
         }
         elseif ($started) {
             if ($null -eq $finishedAt) { $finishedAt = $now }
             elseif (($now - $finishedAt).TotalSeconds -ge $script:FinishedGraceSeconds) {
-                $result = 0
-                if ($null -ne $task) { $result = [int64] $task.LastTaskResult }
-                Add-Line ('SYSPREP: de taak is geeindigd met resultaat 0x' + $result.ToString('x') + ' zonder dat ImageState is bereikt')
+                Add-Line ('SYSPREP: de taak is geeindigd met resultaat ' + (Get-TaskResultText $result) + ' zonder dat ImageState is bereikt')
                 return 'sysprep-failed'
             }
         }
@@ -755,18 +846,43 @@ function Wait-ForSysprep {
         }
         [void] (& $P['Sleep'] $script:PollSeconds)
     }
+
+    # ImageState is bereikt: sysprep zelf (het proces en de taak) moet nu ook klaar zijn.
     $limit = (& $P['Now']).AddSeconds($script:LingerSeconds)
     while (Test-SysprepActive -P $P) {
-        if ((& $P['Now']) -ge $limit) { Add-Line 'WAARSCHUWING: sysprep draait nog; de taak wordt gestopt'; break }
+        if ((& $P['Now']) -ge $limit) {
+            Add-Line ('SYSPREP: ImageState is bereikt maar de taak of sysprep draait na ' + $script:LingerSeconds + ' seconden nog; er wordt niets gestopt')
+            return 'sysprep-still-running'
+        }
         [void] (& $P['Sleep'] $script:PollSeconds)
+    }
+
+    # Het resultaat van een taak die net is geeindigd, staat soms een moment later in het register: even wachten op een bruikbare waarde.
+    $limit = (& $P['Now']).AddSeconds($script:FinishedGraceSeconds)
+    $result = $null
+    while ($true) {
+        $task = & $P['GetTask'] $TaskName
+        $result = $null
+        if ($null -ne $task) { $result = $task.LastTaskResult }
+        if ($null -ne $result -and [int64] $result -ne $script:TaskNeverRan -and [int64] $result -ne $script:TaskRunning) { break }
+        if ((& $P['Now']) -ge $limit) { break }
+        [void] (& $P['Sleep'] $script:PollSeconds)
+    }
+    if ($null -eq $result -or [int64] $result -eq $script:TaskNeverRan -or [int64] $result -eq $script:TaskRunning) {
+        Add-Line ('SYSPREP: het resultaat van de taak is niet te lezen (' + (Get-TaskResultText $result) + ')')
+        return 'task-result-unreadable'
+    }
+    if ([int64] $result -ne 0) {
+        Add-Line ('SYSPREP: ImageState is bereikt maar de taak is geeindigd met resultaat ' + (Get-TaskResultText $result))
+        return 'sysprep-failed'
     }
     return ''
 }
 
-# Het profiel van het tijdelijke account. Gemeten op de runner: nadat de taak is afgelopen blijft het profiel geladen en
-# Win32_UserProfile.Delete weigert dan. Daarom: Delete (een paar keer), dan de hive losmaken (reg unload) en Delete opnieuw, en als
-# laatste redmiddel de profielmap en de sleutel in ProfileList zelf wissen (alleen als de map echt die van dit account is). Geeft een
-# lege tekst als het profiel weg is en anders de code cleanup-profile.
+# Het profiel van het tijdelijke account. Met S4U wordt er geen profiel geladen en is er niets te verwijderen. Is er toch een profiel
+# (bijvoorbeeld met -TaskLogonType Password), dan probeert dit Win32_UserProfile.Delete een paar keer; een geladen profiel is niet
+# te verwijderen (gemeten op de runner met een opgeslagen wachtwoord: de hive bleef minstens 270 seconden geladen, reg unload werd
+# geweigerd en de bestanden waren in gebruik) en dat is dan een mislukking (cleanup-profile). Geeft een lege tekst als het profiel weg is.
 function Remove-TempProfile {
     param([hashtable] $P, [string] $Sid)
     $found = & $P['GetProfile'] $Sid
@@ -778,21 +894,7 @@ function Remove-TempProfile {
         if ($null -eq (& $P['GetProfile'] $Sid)) { Add-Line ('OK: profiel van het tijdelijke account verwijderd (poging ' + $try + ' van ' + $script:ProfileTries + ')'); return '' }
         if ($try -lt $script:ProfileTries) { [void] (& $P['Sleep'] $script:PollSeconds) }
     }
-    Add-Line ('Het profiel blijft geladen (Delete: ' + $firstError + '): de hive wordt losgemaakt en het verwijderen opnieuw geprobeerd')
-    $unloadText = ''
-    try { $unloadText = [string] (& $P['UnloadProfileHive'] $Sid) } catch { $unloadText = 'fout: ' + [string] $_.Exception.Message }
-    Add-Line ('reg unload: ' + $unloadText)
-    try { [void] (& $P['RemoveProfile'] $Sid) } catch { $null = $_ }
-    if ($null -eq (& $P['GetProfile'] $Sid)) { Add-Line 'OK: profiel verwijderd nadat de hive is losgemaakt'; return '' }
-    $expected = '^[A-Za-z]:\\Users\\' + [regex]::Escape($AccountName) + '(\.[A-Za-z0-9_-]{1,64})?$'
-    if ($path -match $expected) {
-        try { [void] (& $P['RemoveProfileLeftovers'] $Sid $path) } catch { Add-Line ('FOUT: de profielmap met de hand wissen mislukte: ' + [string] $_.Exception.Message) }
-        if ($null -eq (& $P['GetProfile'] $Sid)) { Add-Line 'OK: profielmap en sleutel in ProfileList met de hand verwijderd'; return '' }
-    }
-    else {
-        Add-Line ('FOUT: de profielmap past niet bij het account en wordt niet met de hand gewist: ' + $path)
-    }
-    Add-Line ('Het profiel van het tijdelijke account staat er nog: ' + $path)
+    Add-Line ('FOUT: het profiel van het tijdelijke account staat er nog: ' + $path + ' (geladen ' + [string] $found.Loaded + '; Delete: ' + $firstError + ')')
     return 'cleanup-profile'
 }
 
@@ -823,10 +925,7 @@ function Remove-TempAccount {
         if ($sid -cmatch '^S-1-5-21-[0-9-]{1,100}$') {
             $profileCode = 'cleanup-profile'
             try { $profileCode = Remove-TempProfile -P $P -Sid $sid } catch { Add-Line ('FOUT: het profiel verwijderen mislukte: ' + [string] $_.Exception.Message) }
-            if ($profileCode -ne '') {
-                if ($RequireProfileRemoval) { [void] $codes.Add($profileCode) }
-                else { Add-Line ('WAARSCHUWING: het profiel van ' + $AccountName + ' staat er nog (de aanmeldsessie van de taak blijft bestaan); het blijft als losse map in het image') }
-            }
+            if ($profileCode -ne '') { [void] $codes.Add($profileCode) }
         }
         else {
             [void] $codes.Add('cleanup-profile')
@@ -842,6 +941,35 @@ function Remove-TempAccount {
         }
     }
     return , $codes.ToArray()
+}
+
+# Na het opruimen: ImageState is nog steeds het doel en er is geen account en geen profiel(map) dat met rise- begint. Geeft een lege
+# tekst als alles klopt, anders een code.
+function Test-CaptureFinalState {
+    param([hashtable] $P)
+    try {
+        $state = [string] (& $P['GetImageState'])
+        if ($state -cne $script:TargetImageState) {
+            Add-Line ('FOUT: na het opruimen is ImageState ' + $state)
+            return 'image-state-changed'
+        }
+        $accounts = ConvertTo-List (& $P['GetRiseAccounts'])
+        if ($accounts.Count -gt 0) {
+            Add-Line ('FOUT: er staat nog een account: ' + (Join-Names -Names @($accounts | ForEach-Object { [string] $_ })))
+            return 'rise-account-left'
+        }
+        $profiles = ConvertTo-List (& $P['GetRiseProfileLeftovers'])
+        if ($profiles.Count -gt 0) {
+            Add-Line ('FOUT: er staat nog een profiel: ' + (Join-Names -Names @($profiles | ForEach-Object { [string] $_ })))
+            return 'rise-profile-left'
+        }
+    }
+    catch {
+        Add-Line ('FOUT: de eindcontrole mislukte: ' + [string] $_.Exception.Message)
+        return 'final-check-failed'
+    }
+    Add-Line ('OK: na het opruimen is ImageState nog ' + $script:TargetImageState + ' en er staat geen rise-account of -profiel meer')
+    return ''
 }
 
 function Invoke-Capture {
@@ -874,13 +1002,17 @@ function Invoke-Capture {
             $count = Clear-Directory -Path $target.Path -KeepFile $script:OwnPath -CountOnly $true
             if ($count.Present) { Add-Line ('PLAN: ' + $target.Label + ': ' + $count.Removed + ' bestand(en) wissen, ' + $count.Kept + ' blijven (' + $target.Path + ')') }
         }
+        $rdpNow = & $P['GetRegistryValue'] $script:RdpTcpKey $script:RdpCertificateValue
+        $rdpText = 'ontbreekt'
+        if ($null -ne $rdpNow) { $rdpText = 'aanwezig' }
+        Add-Line ('PLAN: de waarde ' + $script:RdpCertificateValue + ' onder ' + $script:RdpTcpKey + ' verwijderen als ze bestaat (nu ' + $rdpText + ')')
         if ($null -ne (& $P['GetTask'] $TaskName)) { Add-Line ('PLAN: een oude taak ' + $TaskName + ' wordt eerst verwijderd') }
         if ($null -ne (& $P['GetAccount'] $AccountName)) { Add-Line ('PLAN: een oud account ' + $AccountName + ' wordt eerst verwijderd') }
         Add-Line ('PLAN: account ' + $AccountName + ' maken (lid van Administrators, willekeurig wachtwoord van ' + $script:PasswordLength + ' tekens, nergens getoond)')
-        Add-Line ('PLAN: taak ' + $TaskName + ' registreren als dat account met de hoogste rechten: ' + $sysprepPath + ' ' + [string] $command.Arguments)
-        foreach ($line in (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath)) { Add-Line ('XML: ' + $line) }
-        Add-Line ('PLAN: taak starten en wachten tot ImageState ' + $script:TargetImageState + ' is (hoogstens ' + ($script:TimeoutSeconds / 60) + ' minuten)')
-        Add-Line 'PLAN: taak, profiel en account opruimen; de VM wordt niet afgesloten en niet herstart'
+        Add-Line ('PLAN: taak ' + $TaskName + ' registreren als dat account met de hoogste rechten en logontype ' + $TaskLogonType + ': ' + $sysprepPath + ' ' + [string] $command.Arguments)
+        foreach ($line in (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath -Arguments ([string] $command.Arguments) -LogonType $TaskLogonType)) { Add-Line ('XML: ' + $line) }
+        Add-Line ('PLAN: taak starten en wachten tot ImageState ' + $script:TargetImageState + ' is en tot taak en sysprep zijn geeindigd (hoogstens ' + ($script:TimeoutSeconds / 60) + ' minuten)')
+        Add-Line 'PLAN: taak, account en profiel opruimen en nagaan dat ImageState nog klopt en dat er geen rise-account of -profiel bestaat; de VM wordt niet afgesloten en niet herstart'
         Add-Line 'RISE capture-voorbereiding (PLAN): er is niets gewijzigd.'
         return [pscustomobject]@{ Ok = ($reason -eq ''); Reason = $reason; State = '' }
     }
@@ -892,6 +1024,7 @@ function Invoke-Capture {
 
     $failure = ''
     $cleanup = @()
+    $showLog = $false
     try {
         $leftover = Remove-TempAccount -P $P
         if ($leftover.Count -gt 0) { throw [string] $leftover[0] }
@@ -923,26 +1056,34 @@ function Invoke-Capture {
 
         $tempSecret = New-RandomPassword
         [void] $script:Secrets.Add($tempSecret)
+
+        # Vlak voor sysprep: de zelfgetekende RDP-certificaatverwijzing weg (Learn: Prepare a Windows VHD to upload to Azure), alleen als ze bestaat.
+        if ($null -ne (& $P['GetRegistryValue'] $script:RdpTcpKey $script:RdpCertificateValue)) {
+            try { [void] (& $P['RemoveRegistryValue'] $script:RdpTcpKey $script:RdpCertificateValue) } catch { throw 'rdp-certificate-failed' }
+            if ($null -ne (& $P['GetRegistryValue'] $script:RdpTcpKey $script:RdpCertificateValue)) { throw 'rdp-certificate-failed' }
+            Add-Line ('OK: de waarde ' + $script:RdpCertificateValue + ' onder RDP-Tcp is verwijderd')
+        }
+        else {
+            Add-Line ('OK: de waarde ' + $script:RdpCertificateValue + ' onder RDP-Tcp bestond niet')
+        }
+
         try { [void] (& $P['CreateAccount'] $AccountName $tempSecret) } catch { throw 'account-create-failed' }
         Add-Line ('OK: account ' + $AccountName + ' gemaakt (Administrators); het wachtwoord wordt niet getoond')
 
-        $xml = (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath) -join "`r`n"
-        try { [void] (& $P['RegisterTask'] $TaskName $xml $account $tempSecret) } catch { throw 'task-register-failed' }
+        $xml = (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath -Arguments ([string] $command.Arguments) -LogonType $TaskLogonType) -join "`r`n"
+        try { [void] (& $P['RegisterTask'] $TaskName $xml $account $tempSecret $TaskLogonType) } catch { throw 'task-register-failed' }
         if ($null -eq (& $P['GetTask'] $TaskName)) { throw 'task-register-failed' }
-        Add-Line ('OK: taak ' + $TaskName + ' geregistreerd als ' + $account)
+        Add-Line ('OK: taak ' + $TaskName + ' geregistreerd als ' + $account + ' (logontype ' + $TaskLogonType + ')')
 
         try { [void] (& $P['StartTask'] $TaskName) } catch { throw 'task-start-failed' }
         Add-Line ('OK: taak gestart: ' + $sysprepPath + ' ' + [string] $command.Arguments)
 
         $outcome = Wait-ForSysprep -P $P
         if ($outcome -ne '') {
-            if ($outcome -eq 'sysprep-failed' -or $outcome -eq 'sysprep-timeout') {
-                $logPath = Join-Path $WindowsDirectory 'System32\Sysprep\Panther\setuperr.log'
-                foreach ($line in (Get-LogTail -Path $logPath -MaxChars 600 -Prefix 'SETUPERR: ')) { Add-Line $line }
-            }
+            if ($outcome -eq 'sysprep-failed' -or $outcome -eq 'sysprep-timeout') { $showLog = $true }
             throw $outcome
         }
-        Add-Line ('OK: ImageState is ' + $script:TargetImageState)
+        Add-Line ('OK: ImageState is ' + $script:TargetImageState + ' en de taak en sysprep zijn geeindigd met resultaat 0')
     }
     catch {
         $message = [string] $_.Exception.Message
@@ -955,9 +1096,18 @@ function Invoke-Capture {
         }
     }
     finally {
-        $cleanup = Remove-TempAccount -P $P
+        # Draait sysprep nog, dan blijft alles staan: de taak stoppen of het account verwijderen midden in sysprep kan de VM breken.
+        if ($failure -eq 'sysprep-still-running') {
+            Add-Line ('WAARSCHUWING: de taak ' + $TaskName + ' en het account ' + $AccountName + ' blijven staan; leg deze VM niet vast')
+        }
+        else {
+            $cleanup = Remove-TempAccount -P $P
+        }
     }
+    # De logboeken van sysprep als laatste, vlak voor de resultaatregel: de uitvoer wordt zo nodig vooraan ingekort.
+    if ($showLog) { Write-SysprepLog }
     if ($failure -eq '' -and $cleanup.Count -gt 0) { $failure = [string] $cleanup[0] }
+    if ($failure -eq '') { $failure = Test-CaptureFinalState -P $P }
     if ($failure -ne '') { return [pscustomobject]@{ Ok = $false; Reason = $failure; State = '' } }
     return [pscustomobject]@{ Ok = $true; Reason = ''; State = $script:TargetImageState }
 }
