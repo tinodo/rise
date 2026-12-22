@@ -1,0 +1,312 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+
+$schemaDirectory = Join-Path (Get-ImageRoot) 'schemas'
+$exampleDirectory = Join-Path (Get-ImageRoot) 'examples'
+$moduleFile = Join-Path (Get-ImageRoot) 'payload\scripts\lib\RiseVm.psm1'
+
+function Test-Doc {
+    param([Parameter(Mandatory)][string] $Json, [Parameter(Mandatory)][string] $Schema)
+    return [bool] (Test-Json -Json $Json -SchemaFile (Join-Path $schemaDirectory $Schema) -ErrorAction SilentlyContinue)
+}
+
+function Assert-Valid {
+    param([string] $Json, [string] $Schema, [string] $Message)
+    Assert-True (Test-Doc -Json $Json -Schema $Schema) "$Schema : $Message moet geldig zijn"
+}
+
+function Assert-Invalid {
+    param([string] $Json, [string] $Schema, [string] $Message)
+    Assert-True (-not (Test-Doc -Json $Json -Schema $Schema)) "$Schema : $Message moet ongeldig zijn"
+}
+
+# Wijzigt een document via een scriptblok op een kopie en geeft de JSON terug. PowerShell 7 maakt van
+# tijden DateTime-waarden; die worden tijdelijk beschermd, zodat ze als tekst terugkomen.
+function Edit-Doc {
+    param([Parameter(Mandatory)][string] $Json, [Parameter(Mandatory)][scriptblock] $Change)
+    $protected = [regex]::Replace($Json, '"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)"', '"@time:$1"')
+    $copy = $protected | ConvertFrom-Json
+    & $Change $copy
+    return (($copy | ConvertTo-Json -Depth 20 -Compress).Replace('@time:', ''))
+}
+
+$time = '2026-12-21T12:00:00Z'
+$hash = 'ab' * 32
+
+Invoke-ImageTest -Name 'Schema ceiling: geldige en ongeldige plafonds' -Action {
+    $good = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl","docs.example.nl"]}'
+    Assert-Valid $good 'ceiling.schema.json' 'het basisplafond'
+    Assert-Valid '{"schemaVersion":1,"packs":[],"sites":[]}' 'ceiling.schema.json' 'een leeg plafond'
+    Assert-Invalid '{"schemaVersion":2,"packs":[],"sites":[]}' 'ceiling.schema.json' 'schemaVersion 2'
+    Assert-Invalid '{"schemaVersion":1,"packs":[]}' 'ceiling.schema.json' 'zonder sites'
+    Assert-Invalid '{"schemaVersion":1,"sites":[]}' 'ceiling.schema.json' 'zonder packs'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'ceiling.schema.json' 'een onbekende eigenschap'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.packs[0].name = 'Rise-Testapp' }) 'ceiling.schema.json' 'een naam met hoofdletters'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.packs[0].name = 'ab' }) 'ceiling.schema.json' 'een te korte naam'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.packs[0].apps = @('rise_app') }) 'ceiling.schema.json' 'een id met een underscore'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.packs[0].apps = @('rise-testapp', 'rise-testapp') }) 'ceiling.schema.json' 'dubbele ids'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.sites = @('https://exam.example.nl') }) 'ceiling.schema.json' 'een site met schema'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.sites = @('*.example.nl') }) 'ceiling.schema.json' 'een site met jokerteken'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.sites = @('Exam.example.nl') }) 'ceiling.schema.json' 'een site met hoofdletters'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.sites = @('exam.example.nl.') }) 'ceiling.schema.json' 'een site met een punt aan het eind'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.sites = @('exam.example.nl', 'exam.example.nl') }) 'ceiling.schema.json' 'dubbele sites'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.packs[0] | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'ceiling.schema.json' 'een onbekende eigenschap in een pakket'
+}
+
+Invoke-ImageTest -Name 'Schema image-info: geldige en ongeldige imagegegevens (build-info.json van de bouwketen)' -Action {
+    $good = '{"schemaVersion":1,"imageVersion":"2026.12.1","windowsBuild":"26200.1000","commit":"' + ('0' * 40) + '","builtUtc":"' + $time + '"}'
+    Assert-Valid $good 'image-info.schema.json' 'de imagegegevens'
+    Assert-Valid (Edit-Doc $good { param($d) $d.imageVersion = '' }) 'image-info.schema.json' 'een lege imageversie (de build kreeg er geen)'
+    foreach ($name in 'imageVersion', 'windowsBuild', 'commit', 'builtUtc') {
+        Assert-Invalid (Edit-Doc $good { param($d) $d.PSObject.Properties.Remove($name) }.GetNewClosure()) 'image-info.schema.json' "zonder $name"
+    }
+    Assert-Invalid (Edit-Doc $good { param($d) $d.builtUtc = '2026-12-21 12:00' }) 'image-info.schema.json' 'een tijd zonder T en Z'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.imageVersion = 'versie met spatie' }) 'image-info.schema.json' 'een versie met spaties'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.commit = 'main' }) 'image-info.schema.json' 'een commit die geen SHA is'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'image-info.schema.json' 'een onbekende eigenschap'
+}
+
+Invoke-ImageTest -Name 'Schema first-boot-state: stappen, uitkomst, controles en pendingReboot' -Action {
+    $good = '{"schemaVersion":1,"result":"success","attempts":2,"startedTime":"' + $time + '","finishedTime":"' + $time + '","profileId":"exam-sample","profileSha256":"' + $hash + '","failure":null,"pendingReboot":true,"pending":["appcontrol-deny","applocker-service"],"bootTime":"' + $time + '","steps":[{"name":"entra-join","status":"success","time":"' + $time + '","code":"joined"}],"checks":{"cipStaged":true}}'
+    Assert-Valid $good 'first-boot-state.schema.json' 'een geslaagde staat'
+    $running = '{"schemaVersion":1,"result":"running","attempts":1,"startedTime":"' + $time + '","finishedTime":null,"profileId":null,"profileSha256":null,"failure":null,"pendingReboot":false,"pending":[],"bootTime":null,"steps":[],"checks":{}}'
+    Assert-Valid $running 'first-boot-state.schema.json' 'een staat tijdens de eerste start'
+    Assert-Valid (Edit-Doc $good { param($d) $d.result = 'failed'; $d.failure = 'profile-missing' }) 'first-boot-state.schema.json' 'een mislukte staat'
+    Assert-Valid (Edit-Doc $good { param($d) $d.pendingReboot = $false; $d.pending = @() }) 'first-boot-state.schema.json' 'een staat zonder herstart'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.result = 'klaar' }) 'first-boot-state.schema.json' 'een onbekende uitkomst'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.attempts = 0 }) 'first-boot-state.schema.json' 'nul pogingen'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.steps[0].name = 'reboot' }) 'first-boot-state.schema.json' 'een onbekende stap'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.steps[0].status = 'misschien' }) 'first-boot-state.schema.json' 'een onbekende status'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.failure = 'Profile Missing' }) 'first-boot-state.schema.json' 'een fout met hoofdletters en spatie'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.profileSha256 = 'abc' }) 'first-boot-state.schema.json' 'een korte hash'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.checks.cipStaged = 'ja' }) 'first-boot-state.schema.json' 'een controle die geen boolean is'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName registrationToken -NotePropertyValue 'x' }) 'first-boot-state.schema.json' 'een onbekende eigenschap (er hoort nooit een token in)'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.PSObject.Properties.Remove('steps') }) 'first-boot-state.schema.json' 'zonder steps'
+    foreach ($name in 'pendingReboot', 'pending', 'bootTime') {
+        Assert-Invalid (Edit-Doc $good { param($d) $d.PSObject.Properties.Remove($name) }.GetNewClosure()) 'first-boot-state.schema.json' "zonder $name"
+    }
+    Assert-Invalid (Edit-Doc $good { param($d) $d.pendingReboot = 'ja' }) 'first-boot-state.schema.json' 'pendingReboot is een boolean'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.pending = @('Geen Code') }) 'first-boot-state.schema.json' 'een code met hoofdletters en spatie in pending'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.pending = @(1..11 | ForEach-Object { 'code-' + $_ }) }) 'first-boot-state.schema.json' 'meer dan tien codes in pending'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.bootTime = '2026-12-21 12:00' }) 'first-boot-state.schema.json' 'een opstarttijd zonder T en Z'
+}
+
+Invoke-ImageTest -Name 'Schema applied-profile en firewall-expected' -Action {
+    $applied = '{"schemaVersion":1,"profileId":"exam-sample","profileSha256":"' + $hash + '","appliedTime":"' + $time + '","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"]}'
+    Assert-Valid $applied 'applied-profile.schema.json' 'een toegepast profiel'
+    Assert-Invalid (Edit-Doc $applied { param($d) $d.profileSha256 = 'XYZ' }) 'applied-profile.schema.json' 'een foute hash'
+    Assert-Invalid (Edit-Doc $applied { param($d) $d.packs = @('Pakket') }) 'applied-profile.schema.json' 'een foute pakketnaam'
+    Assert-Invalid (Edit-Doc $applied { param($d) $d.PSObject.Properties.Remove('appliedTime') }) 'applied-profile.schema.json' 'zonder tijd'
+    Assert-Invalid (Edit-Doc $applied { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'applied-profile.schema.json' 'een onbekende eigenschap'
+
+    $expected = '{"schemaVersion":1,"time":"' + $time + '","rules":["rise-azure-wireserver","rise-testapp-license"]}'
+    Assert-Valid $expected 'firewall-expected.schema.json' 'verwachte regels'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.rules = @() }) 'firewall-expected.schema.json' 'zonder regels'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.rules = @('rise-a', 'rise-a') }) 'firewall-expected.schema.json' 'dubbele regels'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.rules = @('azure-wireserver') }) 'firewall-expected.schema.json' 'een regel zonder voorvoegsel rise-'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'firewall-expected.schema.json' 'een onbekende eigenschap'
+}
+
+Invoke-ImageTest -Name 'Schema acceptance-result: uitkomsten en grenzen' -Action {
+    $good = '{"schema":1,"pass":true,"setup":"ok","cleanup":true,"time":"' + $time + '","results":{"cmd":"blocked","ctl-run":"allowed","pwsh":"absent","wsl":"error"},"unexpected":[]}'
+    Assert-Valid $good 'acceptance-result.schema.json' 'een geslaagd resultaat'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.results.cmd = 'maybe' }) 'acceptance-result.schema.json' 'een onbekende uitkomst'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.PSObject.Properties.Remove('cleanup') }) 'acceptance-result.schema.json' 'zonder cleanup'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.setup = 'Mislukt!' }) 'acceptance-result.schema.json' 'een voorbereidingscode met hoofdletters'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.unexpected = @('een-veel-te-lange-code-voor-een-poging') }) 'acceptance-result.schema.json' 'een te lange code bij unexpected'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'acceptance-result.schema.json' 'een onbekende eigenschap'
+}
+
+Invoke-ImageTest -Name 'RiseVm in PowerShell 7: wat de VM-code oplevert, volgt de schema''s' -Action {
+    Import-Module -Name $moduleFile -Force -DisableNameChecking
+    try {
+        $stamp = [datetime]::SpecifyKind([datetime] '2026-12-21T12:00:00', 'Utc')
+        $info = [pscustomobject]@{ ImageVersion = '2026.12.1'; WindowsBuild = '26200.1000' }
+
+        $ready = [pscustomobject]@{ Ready = $true; Checks = ([ordered]@{ firstBootCompleted = $true; winrmClosed = $true }); Reasons = [string[]] @(); Errors = @{}; ProfileId = 'exam-sample' }
+        $json = New-RiseProbeResult -Readiness $ready -ImageInfo $info -ProfileId 'exam-sample' -Time $stamp
+        Assert-Valid $json 'probe.schema.json' 'de probe als alles klopt'
+        Assert-True (($json | ConvertFrom-Json).ready -eq $true) 'ready true'
+
+        $reasons = New-Object System.Collections.Generic.List[string]
+        foreach ($index in 1..200) { [void] $reasons.Add('reden-' + $index + '-' + ('x' * 30)) }
+        $checks = [ordered]@{}
+        foreach ($index in 1..40) { $checks['check' + $index] = ($index % 2 -eq 0) }
+        $bad = [pscustomobject]@{ Ready = $false; Checks = $checks; Reasons = [string[]] $reasons.ToArray(); Errors = @{}; ProfileId = 'x' }
+        $json = New-RiseProbeResult -Readiness $bad -ImageInfo $info -ProfileId 'x' -Time $stamp
+        Assert-Valid $json 'probe.schema.json' 'de probe met heel veel redenen'
+        Assert-True ([Text.Encoding]::UTF8.GetByteCount($json) -lt 3500) 'kleiner dan 3500 bytes'
+
+        Assert-Valid (New-RiseProbeFallbackJson -Time $stamp) 'probe.schema.json' 'het noodresultaat'
+
+        $battery = New-RiseAttackBattery -Token 'abcdef01' -Work 'C:\Werk' -StudentTemp 'C:\Leerling\Temp' -StudentDownloads 'C:\Leerling\Downloads' `
+            -SystemRoot 'C:\Windows' -ProgramFiles 'C:\Program Files' -RiseRoot 'C:\RISE' -Exists { param($Path) $true }
+        $outcomes = @{}
+        foreach ($attempt in $battery) { $outcomes[$attempt.Id] = $attempt.Expect }
+        $result = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $stamp
+        Assert-Valid $result 'acceptance-result.schema.json' 'het resultaat van de aanvalstest'
+        Assert-True (Test-RiseAcceptanceResult -Json $result) 'de lezer accepteert het resultaat'
+        $outcomes['cmd'] = 'allowed'
+        Assert-Valid (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $stamp) 'acceptance-result.schema.json' 'een resultaat met een afwijking'
+        Assert-Valid (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes @{} -Setup 'not-elevated' -Cleanup $true -Time $stamp) 'acceptance-result.schema.json' 'een mislukte voorbereiding'
+
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('rise-image-test-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path (Join-Path $root 'state') -Force | Out-Null
+        try {
+            Set-RiseRoot -Path $root
+            $state = New-RiseFirstBootState -Attempts 1 -StartedTime $time -Time $stamp
+            Save-RiseFirstBootState -State $state
+            Assert-Valid ([IO.File]::ReadAllText((Get-RisePath -Name FirstBootFile))) 'first-boot-state.schema.json' 'de staat tijdens de eerste start'
+            Set-RiseFirstBootStep -State $state -Name 'entra-join' -Status success -Code 'joined' -Time $stamp
+            Set-RiseFirstBootStep -State $state -Name 'profile' -Status failed -Code 'profile-missing' -Time $stamp
+            Complete-RiseFirstBootState -State $state -Result failed -Failure 'profile-missing' -Time $stamp
+            Save-RiseFirstBootState -State $state
+            Assert-Valid ([IO.File]::ReadAllText((Get-RisePath -Name FirstBootFile))) 'first-boot-state.schema.json' 'de mislukte staat'
+            $state['profileId'] = 'exam-sample'
+            $state['profileSha256'] = $hash
+            $state['checks'] = [ordered]@{ cipStaged = $true; firewallDefaultBlock = $false }
+            Complete-RiseFirstBootState -State $state -Result success -Time $stamp
+            Save-RiseFirstBootState -State $state
+            Assert-Valid ([IO.File]::ReadAllText((Get-RisePath -Name FirstBootFile))) 'first-boot-state.schema.json' 'de geslaagde staat'
+            Set-RiseFirstBootPending -State $state -Pending @('appcontrol-allow', 'applocker-service') -BootTime $stamp
+            Save-RiseFirstBootState -State $state
+            Assert-Valid ([IO.File]::ReadAllText((Get-RisePath -Name FirstBootFile))) 'first-boot-state.schema.json' 'de geslaagde staat met pendingReboot'
+
+            [IO.File]::WriteAllText((Get-RisePath -Name ImageFile), ('{"schemaVersion":1,"imageVersion":"2026.12.1","windowsBuild":"26200.1000","commit":"' + ('0' * 40) + '","builtUtc":"' + $time + '"}'))
+            $read = Get-RiseImageInfo
+            Assert-Equal '2026.12.1' $read.ImageVersion 'imageVersion uit build-info.json'
+            Assert-Equal '26200.1000' $read.WindowsBuild 'windowsBuild uit build-info.json'
+        }
+        finally {
+            Set-RiseRoot -Path 'C:\RISE'
+            Remove-TestWorkspace -Path $root
+        }
+    }
+    finally {
+        Remove-Module -Name RiseVm -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-ImageTest -Name 'Profiel: Test-RiseProfile en profile.schema.json zijn het eens' -Action {
+    Import-Module -Name $moduleFile -Force -DisableNameChecking
+    try {
+        $ceiling = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]},{"name":"rise-matlab","apps":["matlab","matlab-doc"]}],"sites":["exam.example.nl","docs.example.nl"]}' | ConvertFrom-Json
+        $base = '{"schemaVersion":1,"profileId":"exam-sample","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"]}'
+        $cases = New-Object System.Collections.Generic.List[object]
+        # Test-Json van PowerShell 7.1 vergelijkt een enum los: "1" is gelijk aan 1. De code hoort dat strenger te doen.
+        function Add-Case { param([string] $Name, [string] $Json, [bool] $Valid, [switch] $CodeOnly) [void] $cases.Add(@{ Name = $Name; Json = $Json; Valid = $Valid; CodeOnly = [bool] $CodeOnly }) }
+
+        Add-Case 'basis' $base $true
+        Add-Case 'lege lijsten' '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[]}' $true
+        Add-Case 'meer pakketten en websites' '{"schemaVersion":1,"profileId":"exam.2026-12_a","packs":["rise-testapp","rise-matlab"],"apps":["rise-testapp","matlab"],"sites":["exam.example.nl","docs.example.nl"]}' $true
+        Add-Case 'profileId van 63 tekens' ((Edit-Doc $base { param($d) $d.profileId = 'a' * 63 })) $true
+        Add-Case 'profileId van 64 tekens' ((Edit-Doc $base { param($d) $d.profileId = 'a' * 64 })) $false
+        Add-Case 'profileId met spatie' ((Edit-Doc $base { param($d) $d.profileId = 'exam sample' })) $false
+        Add-Case 'profileId begint met een streepje' ((Edit-Doc $base { param($d) $d.profileId = '-exam' })) $false
+        Add-Case 'lege profileId' ((Edit-Doc $base { param($d) $d.profileId = '' })) $false
+        Add-Case 'schemaVersion 2' ((Edit-Doc $base { param($d) $d.schemaVersion = 2 })) $false
+        Add-Case 'schemaVersion als tekst' ((Edit-Doc $base { param($d) $d.schemaVersion = '1' })) $false -CodeOnly
+        Add-Case 'dubbel pakket' ((Edit-Doc $base { param($d) $d.packs = @('rise-testapp', 'rise-testapp') })) $false
+        Add-Case 'pakket met hoofdletters' ((Edit-Doc $base { param($d) $d.packs = @('Rise-Testapp') })) $false
+        Add-Case 'pakket van twee tekens' ((Edit-Doc $base { param($d) $d.packs = @('ab') })) $false
+        Add-Case 'app met underscore' ((Edit-Doc $base { param($d) $d.apps = @('rise_testapp') })) $false
+        Add-Case 'dubbele app' ((Edit-Doc $base { param($d) $d.apps = @('rise-testapp', 'rise-testapp') })) $false
+        Add-Case 'site met schema' ((Edit-Doc $base { param($d) $d.sites = @('https://exam.example.nl') })) $false
+        Add-Case 'site met jokerteken' ((Edit-Doc $base { param($d) $d.sites = @('*.example.nl') })) $false
+        Add-Case 'site met hoofdletters' ((Edit-Doc $base { param($d) $d.sites = @('Exam.example.nl') })) $false
+        Add-Case 'site met punt aan het eind' ((Edit-Doc $base { param($d) $d.sites = @('exam.example.nl.') })) $false
+        Add-Case 'site met pad' ((Edit-Doc $base { param($d) $d.sites = @('exam.example.nl/pad') })) $false
+        Add-Case 'dubbele site' ((Edit-Doc $base { param($d) $d.sites = @('exam.example.nl', 'exam.example.nl') })) $false
+        Add-Case 'argumenten' ((Edit-Doc $base { param($d) $d | Add-Member -NotePropertyName arguments -NotePropertyValue @('-x') })) $false
+        Add-Case 'onbekende eigenschap' ((Edit-Doc $base { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 })) $false
+        Add-Case 'zonder apps' ((Edit-Doc $base { param($d) $d.PSObject.Properties.Remove('apps') })) $false
+        Add-Case 'zonder sites' ((Edit-Doc $base { param($d) $d.PSObject.Properties.Remove('sites') })) $false
+        Add-Case 'zonder profileId' ((Edit-Doc $base { param($d) $d.PSObject.Properties.Remove('profileId') })) $false
+        Add-Case 'pakketten als tekst' ((Edit-Doc $base { param($d) $d.packs = 'rise-testapp' })) $false
+        Add-Case '21 websites' ((Edit-Doc $base { param($d) $d.sites = @(1..21 | ForEach-Object { 'site' + $_ + '.example.nl' }) })) $false
+        Add-Case '21 pakketten' ((Edit-Doc $base { param($d) $d.packs = @(1..21 | ForEach-Object { 'pakket-' + $_ + 'x' }) })) $false
+        Add-Case '41 applicaties' ((Edit-Doc $base { param($d) $d.apps = @(1..41 | ForEach-Object { 'app-' + $_ + 'x' }) })) $false
+
+        # startPage: https, host uit sites. Het schema kent geen verband tussen startPage en sites en geen poortbeperking; de code is daar strenger.
+        $startPage = { param($Value) (Edit-Doc $base { param($d) $d | Add-Member -NotePropertyName startPage -NotePropertyValue $Value }.GetNewClosure()) }
+        Add-Case 'startPage' (& $startPage 'https://exam.example.nl/start') $true
+        Add-Case 'startPage zonder pad' (& $startPage 'https://exam.example.nl') $true
+        Add-Case 'startPage met de standaardpoort' (& $startPage 'https://exam.example.nl:443/start') $true
+        Add-Case 'startPage met query en fragment' (& $startPage 'https://exam.example.nl/start?a=1&b=2#top') $true
+        Add-Case 'startPage van 2048 tekens' (& $startPage ('https://exam.example.nl/' + ('a' * 2024))) $true
+        Add-Case 'startPage van 2049 tekens' (& $startPage ('https://exam.example.nl/' + ('a' * 2025))) $false
+        Add-Case 'startPage met http' (& $startPage 'http://exam.example.nl/') $false
+        Add-Case 'startPage met hoofdletters in de host' (& $startPage 'https://Exam.example.nl/') $false
+        Add-Case 'startPage met een spatie in het pad' (& $startPage 'https://exam.example.nl/een pad') $false
+        Add-Case 'startPage met een gebruikersnaam' (& $startPage ('https://exam.example.nl' + [char] 64 + 'example.nl/')) $false
+        Add-Case 'startPage met een jokerteken' (& $startPage 'https://*.example.nl/') $false
+        Add-Case 'startPage met een vraagteken direct na de host' (& $startPage 'https://exam.example.nl?a=1') $false
+        Add-Case 'lege startPage' (& $startPage '') $false
+        Add-Case 'startPage null' (& $startPage $null) $false
+        Add-Case 'startPage als getal' (& $startPage 5) $false
+        Add-Case 'startPage buiten de websites van het profiel' (& $startPage 'https://docs.example.nl/') $false -CodeOnly
+        Add-Case 'startPage met een andere poort' (& $startPage 'https://exam.example.nl:8443/') $false -CodeOnly
+
+        foreach ($case in $cases) {
+            $profileObject = $case.Json | ConvertFrom-Json
+            $byCode = [bool] (Test-RiseProfile -Profile $profileObject -Ceiling $ceiling).Valid
+            Assert-Equal $case.Valid $byCode ("code (Test-RiseProfile): " + $case.Name)
+            if (-not $case.CodeOnly) {
+                $bySchema = Test-Doc -Json $case.Json -Schema 'profile.schema.json'
+                Assert-Equal $case.Valid $bySchema ("schema: " + $case.Name)
+            }
+        }
+    }
+    finally {
+        Remove-Module -Name RiseVm -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-ImageTest -Name 'Plafond en pakket: de code wijst niet af wat het schema toestaat' -Action {
+    Import-Module -Name $moduleFile -Force -DisableNameChecking
+    try {
+        $ceilings = @(
+            '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}',
+            '{"schemaVersion":1,"packs":[],"sites":[]}'
+        )
+        foreach ($json in $ceilings) {
+            Assert-True (Test-Doc -Json $json -Schema 'ceiling.schema.json') 'plafond volgens het schema'
+            Assert-True ([bool] (Test-RiseCeiling -Ceiling ($json | ConvertFrom-Json)).Valid) 'plafond volgens de code'
+        }
+        foreach ($json in '{"schemaVersion":1,"packs":[],"sites":["*.example.nl"]}', '{"schemaVersion":1,"packs":[{"name":"Hoofdletters","apps":[]}],"sites":[]}',
+            '{"schemaVersion":1,"packs":[],"sites":[],"extra":1}', '{"schemaVersion":1,"packs":[]}') {
+            Assert-True (-not (Test-Doc -Json $json -Schema 'ceiling.schema.json')) 'ongeldig plafond volgens het schema'
+            Assert-True (-not [bool] (Test-RiseCeiling -Ceiling ($json | ConvertFrom-Json)).Valid) 'ongeldig plafond volgens de code'
+        }
+
+        $pack = '{"schemaVersion":1,"name":"rise-testapp","displayName":"RISE testapplicatie","publisher":"RISE","version":"1.0.0","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"rise-testapp","path":"testapp.exe","displayName":"Testapplicatie","arguments":["--vast"]}],"canExecuteCode":false,"updatesDisabled":true}'
+        Assert-True (Test-Doc -Json $pack -Schema 'pack.schema.json') 'pakket volgens het schema'
+        Assert-True ([bool] (Test-RisePack -Pack ($pack | ConvertFrom-Json)).Valid) 'pakket volgens de code'
+        $variants = @(
+            @{ Name = 'andere installDir'; Json = (Edit-Doc $pack { param($d) $d.installDir = 'C:\Program Files (x86)\Anders\Map' }); Valid = $true },
+            @{ Name = 'installDir buiten Program Files'; Json = (Edit-Doc $pack { param($d) $d.installDir = 'C:\Temp\app' }); Valid = $false },
+            @{ Name = 'installDir met een jokerteken'; Json = (Edit-Doc $pack { param($d) $d.installDir = 'C:\Program Files\App*' }); Valid = $false },
+            @{ Name = 'pad van het startbestand is absoluut'; Json = (Edit-Doc $pack { param($d) $d.startFiles[0].path = 'C:\Windows\System32\cmd.exe' }); Valid = $false },
+            @{ Name = 'pad met een submap'; Json = (Edit-Doc $pack { param($d) $d.startFiles[0].path = 'bin\testapp.exe' }); Valid = $true },
+            @{ Name = 'geen startbestanden'; Json = (Edit-Doc $pack { param($d) $d.startFiles = @() }); Valid = $false },
+            @{ Name = 'id met hoofdletters'; Json = (Edit-Doc $pack { param($d) $d.startFiles[0].id = 'RiseApp' }); Valid = $false },
+            @{ Name = 'lege weergavenaam'; Json = (Edit-Doc $pack { param($d) $d.startFiles[0].displayName = '' }); Valid = $false },
+            @{ Name = 'argument dat geen tekst is'; Json = (Edit-Doc $pack { param($d) $d.startFiles[0].arguments = @(1) }); Valid = $false },
+            @{ Name = 'naam met hoofdletters'; Json = (Edit-Doc $pack { param($d) $d.name = 'RiseTestapp' }); Valid = $false },
+            @{ Name = 'schemaVersion 2'; Json = (Edit-Doc $pack { param($d) $d.schemaVersion = 2 }); Valid = $false }
+        )
+        foreach ($variant in $variants) {
+            $bySchema = Test-Doc -Json $variant.Json -Schema 'pack.schema.json'
+            $byCode = [bool] (Test-RisePack -Pack ($variant.Json | ConvertFrom-Json)).Valid
+            Assert-Equal $variant.Valid $bySchema ('schema: ' + $variant.Name)
+            Assert-Equal $variant.Valid $byCode ('code (Test-RisePack): ' + $variant.Name)
+        }
+    }
+    finally {
+        Remove-Module -Name RiseVm -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-TestSummary

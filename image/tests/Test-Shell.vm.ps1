@@ -1,0 +1,250 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+. (Join-Path $PSScriptRoot 'Test-RuntimeContract.vm.ps1')
+Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
+
+$shellDirectory = Join-Path $script:RuntimePayload 'shell'
+$buildScript = Join-Path $shellDirectory 'build-shell.ps1'
+$sourceFile = Join-Path $shellDirectory 'RiseShell.cs'
+$workspace = New-RuntimeWorkspace
+$buildResult = $null
+
+# Start RiseShell.exe met argumenten, nooit zonder argumenten: dan opent de balk. Geeft afsluitcode en uitvoer.
+function Invoke-Shell {
+    param([Parameter(Mandatory)][string] $Exe, [Parameter(Mandatory)][string[]] $Arguments)
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Exe
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($argument in $Arguments) {
+        if ($argument -match '[\s"]' -or $argument -eq '') { [void] $parts.Add('"' + $argument.Replace('"', '\"') + '"') } else { [void] $parts.Add($argument) }
+    }
+    $info.Arguments = ($parts.ToArray() -join ' ')
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.CreateNoWindow = $true
+    $process = [System.Diagnostics.Process]::Start($info)
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit(60000)) {
+        try { $process.Kill() } catch { Write-Verbose 'proces niet te stoppen' }
+        throw 'shell-timeout'
+    }
+    $process.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = ($stdout.Result).Trim(); Error = ($stderr.Result).Trim() }
+}
+
+function New-ShellRoot {
+    $root = Join-Path $workspace ('root-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    foreach ($directory in 'state', 'policy', 'packs\rise-testapp', 'packs\rise-matlab') { New-Item -ItemType Directory -Path (Join-Path $root $directory) -Force | Out-Null }
+    [IO.File]::WriteAllText((Join-Path $root 'state\profile.json'), [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples 'profile.sample.json')))
+    [IO.File]::WriteAllText((Join-Path $root 'policy\ceiling.json'), '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]},{"name":"rise-matlab","apps":["matlab","matlab-doc"]}],"sites":["exam.example.nl","docs.example.nl"]}')
+    [IO.File]::WriteAllText((Join-Path $root 'packs\rise-testapp\pack.json'), '{"schemaVersion":1,"name":"rise-testapp","displayName":"RISE testapplicatie","publisher":"RISE","version":"1.0.0","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"rise-testapp","path":"testapp.exe","displayName":"Testapplicatie","arguments":["--vast","met spatie"]}],"canExecuteCode":false,"updatesDisabled":true}')
+    [IO.File]::WriteAllText((Join-Path $root 'packs\rise-matlab\pack.json'), '{"schemaVersion":1,"name":"rise-matlab","displayName":"MATLAB","publisher":"RISE","version":"1.0.0","installDir":"C:\\Program Files\\MATLAB","startFiles":[{"id":"matlab","path":"bin\\matlab.exe","displayName":"MATLAB"},{"id":"matlab-doc","path":"help\\doc.exe","displayName":"Documentatie"}],"canExecuteCode":true,"updatesDisabled":true}')
+    return $root
+}
+
+function Set-RootFile {
+    param([string] $Root, [string] $Relative, [string] $Text)
+    [IO.File]::WriteAllText((Join-Path $Root $Relative), $Text)
+}
+
+try {
+    $outputDirectory = Join-Path $workspace 'uitvoer'
+
+    Invoke-ImageTest -Name 'Bron: ASCII, geen WebView, geen extra assemblies en alleen vaste startbestanden' -Action {
+        $bytes = [IO.File]::ReadAllBytes($sourceFile)
+        foreach ($byte in $bytes) { Assert-True ($byte -le 127) 'RiseShell.cs bevat alleen ASCII' }
+        $text = [IO.File]::ReadAllText($sourceFile)
+        $code = (($text -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '//*' }) -join "`n"
+        Assert-True ($code -notmatch '(?i)WebBrowser|WebView|WebClient|HttpClient|HttpWebRequest|Assembly\.(Load|LoadFrom|LoadFile)|LoadLibrary|cmd\.exe|powershell') 'geen browser, geen netwerk, geen assembly laden, geen scripthost'
+        Assert-True ($text -notmatch '(?i)UseShellExecute\s*=\s*true') 'UseShellExecute is nooit true'
+        Assert-Equal 1 ([regex]::Matches($text, 'Process\.Start\(').Count) 'een plek waar een programma start'
+        Assert-True ($text -match 'new ProcessStartInfo\(app\.FullPath\)') 'het pad komt uit het pakket'
+        Assert-True ($text -match 'info\.Arguments = JoinArguments\(app\.Arguments\)') 'de argumenten komen uit het pakket'
+        $usings = @([regex]::Matches($text, '(?m)^using (System[A-Za-z.]*);') | ForEach-Object { $_.Groups[1].Value })
+        Assert-True ($usings.Count -ge 5) 'using-regels gevonden'
+        foreach ($using in $usings) { Assert-True ($using -like 'System*') "alleen System-namespaces: $using" }
+        Assert-True ($text -match '(?m)^namespace Rise\.Shell') 'eigen namespace'
+        Assert-True ($text -notmatch 'GetCommandLineArgs|Environment\.CommandLine') 'argumenten van de opdrachtregel komen niet bij de applicaties'
+    }
+
+    Invoke-ImageTest -Name 'build-shell: het plan bouwt niets' -Action {
+        $plan = @(& $buildScript -OutputDirectory $outputDirectory)
+        $planText = $plan -join "`n"
+        Assert-True ($planText -match 'Plan \(er wordt niets gebouwd\)') 'het is een plan'
+        Assert-True ($planText -match 'csc\.exe') 'noemt de compiler'
+        Assert-True ($planText -match '/target:winexe') 'WinForms zonder console'
+        Assert-True ($planText -match '/warnaserror\+') 'waarschuwingen zijn fouten'
+        Assert-True ($planText -match 'Framework64\\v4\.0\.30319') 'de compiler uit Windows zelf'
+        Assert-True ($planText -match [regex]::Escape((Join-Path $outputDirectory 'RiseShell.exe'))) 'noemt de uitvoer'
+        Assert-True (-not (Test-Path -LiteralPath $outputDirectory)) 'er is niets aangemaakt'
+        $default = @(& $buildScript) -join "`n"
+        Assert-True ($default -match 'Program Files\\RISE\\Shell\\RiseShell\.exe') 'de standaarduitvoer op de VM'
+    }
+
+    Invoke-ImageTest -Name 'build-shell: -Apply compileert de shell echt en geeft pad en sha256' -Action {
+        $result = & $buildScript -OutputDirectory $outputDirectory -Apply
+        $script:buildResult = $result
+        Assert-Equal (Join-Path $outputDirectory 'RiseShell.exe') $result.Path 'pad'
+        Assert-True (Test-Path -LiteralPath $result.Path -PathType Leaf) 'RiseShell.exe bestaat'
+        Assert-Equal (Get-FileHash -LiteralPath $result.Path -Algorithm SHA256).Hash.ToLowerInvariant() $result.Sha256 'sha256 klopt met het bestand'
+        $header = [IO.File]::ReadAllBytes($result.Path)[0..1]
+        Assert-True ($header[0] -eq 0x4D -and $header[1] -eq 0x5A) 'een programma (MZ)'
+        Assert-Equal 1 @(Get-ChildItem -LiteralPath $outputDirectory).Count 'alleen RiseShell.exe in de uitvoermap'
+        $broken = Join-Path $workspace 'kapot.cs'
+        [IO.File]::WriteAllText($broken, 'class Kapot {')
+        Assert-Throws { & $buildScript -OutputDirectory (Join-Path $workspace 'kapot') -SourcePath $broken -Apply } 'csc\.exe is mislukt|afsluitcode' 'een bronfout stopt de build'
+    }
+
+    $exe = (Join-Path $outputDirectory 'RiseShell.exe')
+
+    Invoke-ImageTest -Name 'Shell --validate: het voorbeeldprofiel met een testpakket is geldig' -Action {
+        $root = New-ShellRoot
+        $result = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)
+        Assert-Equal 0 $result.ExitCode ('afsluitcode: ' + $result.Output + $result.Error)
+        Assert-Equal 'OK profile=exam-sample apps=1' $result.Output 'uitvoer'
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"twee","packs":["rise-testapp","rise-matlab"],"apps":["rise-testapp","matlab","matlab-doc"],"sites":[]}'
+        $two = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)
+        Assert-Equal 'OK profile=twee apps=3' $two.Output 'drie applicaties uit twee pakketten'
+        $bom = New-Object System.Text.UTF8Encoding($true)
+        [IO.File]::WriteAllText((Join-Path $root 'state\profile.json'), '{"schemaVersion":1,"profileId":"bom","packs":[],"apps":[],"sites":[]}', $bom)
+        Assert-Equal 'OK profile=bom apps=0' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'een BOM is geen probleem'
+    }
+
+    Invoke-ImageTest -Name 'Shell --validate: elk ongeldig bestand geeft FAIL met een korte code en afsluitcode 1' -Action {
+        $cases = @(
+            @{ Name = 'profiel ontbreekt'; File = 'state\profile.json'; Text = $null; Expect = 'FAIL profile-missing' },
+            @{ Name = 'profiel is geen JSON'; File = 'state\profile.json'; Text = '{ kapot'; Expect = 'FAIL profile-json' },
+            @{ Name = 'profiel met dubbele sleutel'; File = 'state\profile.json'; Text = '{"schemaVersion":1,"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[]}'; Expect = 'FAIL profile-json' },
+            @{ Name = 'profiel met komma aan het eind'; File = 'state\profile.json'; Text = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],}'; Expect = 'FAIL profile-json' },
+            @{ Name = 'profiel met opmerking'; File = 'state\profile.json'; Text = '{"schemaVersion":1,/* x */"profileId":"x","packs":[],"apps":[],"sites":[]}'; Expect = 'FAIL profile-json' },
+            @{ Name = 'profiel is een lijst'; File = 'state\profile.json'; Text = '[1,2]'; Expect = 'FAIL profile-json' },
+            @{ Name = 'website buiten het plafond'; File = 'state\profile.json'; Text = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["evil.example.org"]}'; Expect = 'FAIL site-outside-ceiling' },
+            @{ Name = 'startpagina buiten de websites van het profiel'; File = 'state\profile.json'; Text = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"],"startPage":"https://docs.example.nl/"}'; Expect = 'FAIL start-page-outside-sites' },
+            @{ Name = 'startpagina zonder https'; File = 'state\profile.json'; Text = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"],"startPage":"http://exam.example.nl/"}'; Expect = 'FAIL start-page' },
+            @{ Name = 'pakket buiten het plafond'; File = 'state\profile.json'; Text = '{"schemaVersion":1,"profileId":"x","packs":["rise-ander"],"apps":[],"sites":[]}'; Expect = 'FAIL pack-outside-ceiling' },
+            @{ Name = 'applicatie buiten het plafond'; File = 'state\profile.json'; Text = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["calc"],"sites":[]}'; Expect = 'FAIL app-outside-ceiling' },
+            @{ Name = 'applicatie zonder haar pakket in het profiel'; File = 'state\profile.json'; Text = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["matlab"],"sites":[]}'; Expect = 'FAIL app-pack-missing' },
+            @{ Name = 'argumenten in het profiel'; File = 'state\profile.json'; Text = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[],"arguments":["/c","calc"]}'; Expect = 'FAIL argument-property' },
+            @{ Name = 'pad in het profiel'; File = 'state\profile.json'; Text = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[],"path":"C:\\Windows\\System32\\cmd.exe"}'; Expect = 'FAIL unknown-property' },
+            @{ Name = 'schemaversie 2'; File = 'state\profile.json'; Text = '{"schemaVersion":2,"profileId":"x","packs":[],"apps":[],"sites":[]}'; Expect = 'FAIL schema-version' },
+            @{ Name = 'schemaversie als tekst'; File = 'state\profile.json'; Text = '{"schemaVersion":"1","profileId":"x","packs":[],"apps":[],"sites":[]}'; Expect = 'FAIL schema-version' },
+            @{ Name = 'plafond ontbreekt'; File = 'policy\ceiling.json'; Text = $null; Expect = 'FAIL ceiling-missing' },
+            @{ Name = 'plafond is geen JSON'; File = 'policy\ceiling.json'; Text = 'nee'; Expect = 'FAIL ceiling-json' },
+            @{ Name = 'plafond met een onbekende eigenschap'; File = 'policy\ceiling.json'; Text = '{"schemaVersion":1,"packs":[],"sites":[],"extra":1}'; Expect = 'FAIL ceiling-invalid' },
+            @{ Name = 'pakketbeschrijving ontbreekt'; File = 'packs\rise-testapp\pack.json'; Text = $null; Expect = 'FAIL pack-missing' },
+            @{ Name = 'pakketbeschrijving is geen JSON'; File = 'packs\rise-testapp\pack.json'; Text = '{'; Expect = 'FAIL pack-json' },
+            @{ Name = 'installatie buiten Program Files'; File = 'packs\rise-testapp\pack.json'; Text = '{"schemaVersion":1,"name":"rise-testapp","displayName":"x","publisher":"x","version":"1","installDir":"C:\\Temp\\app","startFiles":[{"id":"rise-testapp","path":"testapp.exe","displayName":"x"}],"canExecuteCode":false,"updatesDisabled":true}'; Expect = 'FAIL pack-invalid-install-dir' },
+            @{ Name = 'startbestand wijst naar buiten de installatiemap'; File = 'packs\rise-testapp\pack.json'; Text = '{"schemaVersion":1,"name":"rise-testapp","displayName":"x","publisher":"x","version":"1","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"rise-testapp","path":"..\\..\\Windows\\System32\\cmd.exe","displayName":"x"}],"canExecuteCode":false,"updatesDisabled":true}'; Expect = 'FAIL pack-invalid-start-path' },
+            @{ Name = 'startbestand met een absoluut pad'; File = 'packs\rise-testapp\pack.json'; Text = '{"schemaVersion":1,"name":"rise-testapp","displayName":"x","publisher":"x","version":"1","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"rise-testapp","path":"C:\\Windows\\System32\\cmd.exe","displayName":"x"}],"canExecuteCode":false,"updatesDisabled":true}'; Expect = 'FAIL pack-invalid-start-path' },
+            @{ Name = 'pakketnaam wijkt af'; File = 'packs\rise-testapp\pack.json'; Text = '{"schemaVersion":1,"name":"rise-ander","displayName":"x","publisher":"x","version":"1","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"rise-testapp","path":"testapp.exe","displayName":"x"}],"canExecuteCode":false,"updatesDisabled":true}'; Expect = 'FAIL pack-invalid-name' },
+            @{ Name = 'dubbel id in het pakket'; File = 'packs\rise-testapp\pack.json'; Text = '{"schemaVersion":1,"name":"rise-testapp","displayName":"x","publisher":"x","version":"1","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"rise-testapp","path":"a.exe","displayName":"x"},{"id":"rise-testapp","path":"b.exe","displayName":"x"}],"canExecuteCode":false,"updatesDisabled":true}'; Expect = 'FAIL pack-invalid-start-id' },
+            @{ Name = 'argument dat geen tekst is'; File = 'packs\rise-testapp\pack.json'; Text = '{"schemaVersion":1,"name":"rise-testapp","displayName":"x","publisher":"x","version":"1","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"rise-testapp","path":"a.exe","displayName":"x","arguments":[1]}],"canExecuteCode":false,"updatesDisabled":true}'; Expect = 'FAIL pack-invalid-start-args' },
+            @{ Name = 'applicatie staat niet in het pakket'; File = 'packs\rise-testapp\pack.json'; Text = '{"schemaVersion":1,"name":"rise-testapp","displayName":"x","publisher":"x","version":"1","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"andere-app","path":"a.exe","displayName":"x"}],"canExecuteCode":false,"updatesDisabled":true}'; Expect = 'FAIL app-not-in-pack' }
+        )
+        foreach ($case in $cases) {
+            $root = New-ShellRoot
+            if ($null -eq $case.Text) { Remove-Item -LiteralPath (Join-Path $root $case.File) } else { Set-RootFile $root $case.File $case.Text }
+            $result = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)
+            Assert-Equal 1 $result.ExitCode ($case.Name + ': afsluitcode 1 (' + $result.Output + ')')
+            Assert-Equal $case.Expect $result.Output ($case.Name + ': uitvoer')
+        }
+        $missing = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', (Join-Path $workspace 'bestaat-niet'))
+        Assert-Equal 1 $missing.ExitCode 'een lege map'
+        Assert-Equal 'FAIL profile-missing,ceiling-missing' $missing.Output 'beide bestanden ontbreken'
+    }
+
+    Invoke-ImageTest -Name 'Shell --validate --check-files: het startbestand moet bestaan' -Action {
+        $root = New-ShellRoot
+        $without = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)
+        Assert-Equal 0 $without.ExitCode 'zonder --check-files telt het bestand niet mee'
+        $with = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root, '--check-files')
+        Assert-Equal 1 $with.ExitCode 'het testprogramma bestaat niet op deze machine'
+        Assert-Equal 'FAIL start-file-missing' $with.Output 'code'
+        $defender = Join-Path $env:ProgramW6432 'Windows Defender\MpCmdRun.exe'
+        if (Test-Path -LiteralPath $defender -PathType Leaf) {
+            Set-RootFile $root 'packs\rise-testapp\pack.json' '{"schemaVersion":1,"name":"rise-testapp","displayName":"Defender","publisher":"x","version":"1","installDir":"C:\\Program Files\\Windows Defender","startFiles":[{"id":"rise-testapp","path":"MpCmdRun.exe","displayName":"Defender"}],"canExecuteCode":false,"updatesDisabled":true}'
+            $real = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root, '--check-files')
+            Assert-Equal 0 $real.ExitCode ('een bestaand startbestand: ' + $real.Output)
+        }
+        else {
+            'overgeslagen: Windows Defender staat niet op deze machine' | Out-Host
+        }
+    }
+
+    Invoke-ImageTest -Name 'Shell: verkeerd gebruik geeft afsluitcode 2 (zonder de balk te openen)' -Action {
+        foreach ($arguments in @(@('extra'), @('--validate', 'extra'), @('--validate', '--root'), @('--root', 'C:\x'), @('--validate', '--bogus'),
+                @('/validate'), @('--VALIDATE'), @('--validate', '--check-files', 'x'), @('-validate'), @('--validate', '--root', 'a', 'b'))) {
+            $result = Invoke-Shell -Exe $exe -Arguments $arguments
+            Assert-Equal 2 $result.ExitCode ('afsluitcode 2 voor: ' + ($arguments -join ' '))
+            Assert-Equal '' $result.Output ('geen uitvoer voor: ' + ($arguments -join ' '))
+        }
+    }
+
+    Invoke-ImageTest -Name 'Shell en Test-RiseProfile geven hetzelfde oordeel over profielen' -Action {
+        $ceiling = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]},{"name":"rise-matlab","apps":["matlab","matlab-doc"]}],"sites":["exam.example.nl","docs.example.nl"]}' | ConvertFrom-Json
+        $long = 'a' * 63
+        $tooLong = 'a' * 64
+        $sites21 = (@(1..21 | ForEach-Object { '"site' + $_ + '.example.nl"' }) -join ',')
+        $cases = @(
+            @{ Json = '{"schemaVersion":1,"profileId":"exam-sample","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"]}'; Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[]}'; Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"exam.2026-12_a","packs":["rise-testapp","rise-matlab"],"apps":["rise-testapp","matlab"],"sites":["exam.example.nl","docs.example.nl"]}'; Valid = $true },
+            @{ Json = ('{"schemaVersion":1,"profileId":"' + $long + '","packs":[],"apps":[],"sites":[]}'); Valid = $true },
+            @{ Json = ('{"schemaVersion":1,"profileId":"' + $tooLong + '","packs":[],"apps":[],"sites":[]}'); Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"exam sample","packs":[],"apps":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"-exam","packs":[],"apps":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"","packs":[],"apps":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp","rise-testapp"],"apps":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":["Rise-Testapp"],"apps":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":["ab"],"apps":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise_testapp"],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp","rise-testapp"],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["https://exam.example.nl"]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["*.example.nl"]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["Exam.example.nl"]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl."]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl/pad"]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl","exam.example.nl"]}'; Valid = $false },
+            @{ Json = ('{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[' + $sites21 + ']}'); Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"arguments":["-x"]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"extra":1}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":"rise-testapp","apps":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"profileId":"x","packs":[],"apps":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"Profileid":"x","packs":[],"apps":[],"sites":[]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/start"}'; Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl"}'; Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl:443/start?a=1#top"}'; Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl","docs.example.nl"],"startPage":"https://docs.example.nl/"}'; Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"http://exam.example.nl/"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://docs.example.nl/"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl:8443/"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://Exam.example.nl/"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/een pad"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl?a=1"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":null}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":""}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":5}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":["https://exam.example.nl/"]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startpage":"https://exam.example.nl/"}'; Valid = $false },
+            @{ Json = ('{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/' + ('a' * 2030) + '"}'); Valid = $false }
+        )
+        $root = New-ShellRoot
+        foreach ($case in $cases) {
+            Set-RootFile $root 'state\profile.json' $case.Json
+            $shellVerdict = (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).ExitCode -eq 0
+            $moduleVerdict = [bool] (Test-RiseProfile -Profile ($case.Json | ConvertFrom-Json) -Ceiling $ceiling).Valid
+            Assert-Equal $case.Valid $moduleVerdict ('Test-RiseProfile: ' + $case.Json)
+            Assert-Equal $case.Valid $shellVerdict ('RiseShell.exe --validate: ' + $case.Json)
+        }
+    }
+}
+finally {
+    Remove-RuntimeWorkspace -Path $workspace
+}
+
+Write-TestSummary

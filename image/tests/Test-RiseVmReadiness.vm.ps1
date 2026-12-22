@@ -1,0 +1,474 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+. (Join-Path $PSScriptRoot 'Test-RuntimeContract.vm.ps1')
+Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
+
+$sampleProfileJson = [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples 'profile.sample.json'))
+$ceilingJson = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
+$fixedCheckNames = @('firstBootCompleted', 'rebootDone', 'profileValid', 'profileApplied', 'appControlAllowEnforced', 'appControlDenyEnforced',
+    'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
+    'appLockerRulesMatch', 'packsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'shellPresent')
+
+# Providers waarbij alles klopt. Een test verandert een provider om een fout na te bootsen.
+function New-GoodProviders {
+    return (New-RuntimeGoodProviders -ProfileJson $sampleProfileJson -CeilingJson $ceilingJson)
+}
+
+function Assert-OnlyFails {
+    param([hashtable] $Providers, [string] $Check, [string] $Code, [string] $Message)
+    $readiness = Get-RiseReadiness -Providers $Providers
+    Assert-True (-not $readiness.Ready) "$Message : niet gereed"
+    Assert-True ($readiness.Checks[$Check] -eq $false) "$Message : check $Check is onwaar"
+    Assert-Equal $Code ($readiness.Reasons -join ',') "$Message : alleen de reden $Code"
+}
+
+Invoke-ImageTest -Name 'Gereed: alle checks waar, in de vaste volgorde en met de vaste namen' -Action {
+    $readiness = Get-RiseReadiness -Providers (New-GoodProviders)
+    Assert-True $readiness.Ready ('gereed: ' + ($readiness.Reasons -join ','))
+    Assert-Equal 0 $readiness.Reasons.Count 'geen redenen'
+    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 17 checks'
+    foreach ($name in $fixedCheckNames) { Assert-True ($readiness.Checks[$name] -eq $true) "$name is waar" }
+    Assert-Equal 'exam-sample' $readiness.ProfileId 'profiel-id'
+    Assert-Equal 0 $readiness.Errors.Count 'geen providerfouten'
+}
+
+Invoke-ImageTest -Name 'Gereed: elke check wordt onwaar als de stand niet klopt (een fout per keer)' -Action {
+    $p = New-GoodProviders; $p.FirstBoot = { [pscustomobject]@{ schemaVersion = 1; result = 'failed' } }
+    Assert-OnlyFails $p 'firstBootCompleted' 'first-boot-incomplete' 'eerste start mislukt'
+    $p = New-GoodProviders; $p.FirstBoot = { $null }
+    Assert-OnlyFails $p 'firstBootCompleted' 'first-boot-incomplete' 'geen first-boot.json'
+    $p = New-GoodProviders; $p.FirstBoot = { [pscustomobject]@{ schemaVersion = 1; result = 'success'; pendingReboot = $true; pending = @('appcontrol-deny'); bootTime = '2026-12-21T12:30:00Z' } }
+    Assert-OnlyFails $p 'rebootDone' 'reboot-pending' 'de machine is na de eerste start niet herstart'
+
+    $p = New-GoodProviders; $p.Profile = { '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["nep"],"sites":[]}' | ConvertFrom-Json }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-True ($readiness.Checks['profileValid'] -eq $false -and $readiness.Reasons -contains 'profile-invalid') 'profiel buiten het plafond is ongeldig'
+    $p = New-GoodProviders; $p.Profile = { '{"schemaVersion":1,"profileId":"exam-sample","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"],"startPage":"https://docs.example.nl/"}' | ConvertFrom-Json }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-True ($readiness.Checks['profileValid'] -eq $false) 'een startpagina buiten de websites van het profiel is ongeldig'
+
+    $p = New-GoodProviders; $p.ProfileHash = { 'c' * 64 }
+    Assert-OnlyFails $p 'profileApplied' 'profile-not-applied' 'profiel gewijzigd na het toepassen'
+    $p = New-GoodProviders; $p.Applied = { $null }
+    Assert-OnlyFails $p 'profileApplied' 'profile-not-applied' 'niet toegepast'
+    $p = New-GoodProviders; $p.Applied = { [pscustomobject]@{ schemaVersion = 1; profileId = 'ander'; profileSha256 = ('a' * 64) } }
+    Assert-OnlyFails $p 'profileApplied' 'profile-not-applied' 'ander profiel toegepast'
+
+    $audit = New-RuntimeAppControlState -AllowMode 'audit'
+    $p = New-GoodProviders; $p.AppControl = { param($Profile) , $audit }.GetNewClosure()
+    Assert-OnlyFails $p 'appControlAllowEnforced' 'appcontrol-allow-not-enforced' 'toegestane lijst in auditmodus'
+    $auditDeny = New-RuntimeAppControlState -DenyMode 'audit'
+    $p = New-GoodProviders; $p.AppControl = { param($Profile) , $auditDeny }.GetNewClosure()
+    Assert-OnlyFails $p 'appControlDenyEnforced' 'appcontrol-deny-not-enforced' 'verbodslijst in auditmodus'
+    $noDeny = New-RuntimeAppControlState -WithDeny $false
+    $p = New-GoodProviders; $p.AppControl = { param($Profile) , $noDeny }.GetNewClosure()
+    Assert-OnlyFails $p 'appControlDenyEnforced' 'appcontrol-deny-not-enforced' 'verbodslijst ontbreekt'
+    $notLoaded = New-RuntimeAppControlState -DenyActive $false
+    $p = New-GoodProviders; $p.AppControl = { param($Profile) , $notLoaded }.GetNewClosure()
+    Assert-OnlyFails $p 'appControlDenyEnforced' 'appcontrol-deny-not-enforced' 'verbodslijst nog niet geladen (komt pas na de herstart)'
+    $noPack = New-RuntimeAppControlState -Packs @()
+    $p = New-GoodProviders; $p.AppControl = { param($Profile) , $noPack }.GetNewClosure()
+    Assert-OnlyFails $p 'appControlAllowEnforced' 'appcontrol-allow-not-enforced' 'de aanvulling van het pakket ontbreekt'
+    $inactivePack = New-RuntimeAppControlState -PacksActive $false
+    $p = New-GoodProviders; $p.AppControl = { param($Profile) , $inactivePack }.GetNewClosure()
+    Assert-OnlyFails $p 'appControlAllowEnforced' 'appcontrol-allow-not-enforced' 'de aanvulling van het pakket is nog niet actief'
+    $p = New-GoodProviders; $p.AppControl = { param($Profile) , @() }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'appcontrol-allow-not-enforced,appcontrol-deny-not-enforced' ($readiness.Reasons -join ',') 'geen beleid'
+    $p = New-GoodProviders; $p.AppControl = { param($Profile) , @([pscustomobject]@{ Role = 'System'; IsActive = $true; IsAuthorized = $true; Mode = 'enforced' }) }
+    Assert-Equal 'appcontrol-allow-not-enforced,appcontrol-deny-not-enforced' ((Get-RiseReadiness -Providers $p).Reasons -join ',') 'een systeembeleid telt niet mee'
+
+    $p = New-GoodProviders; $p.DeviceGuard = { [pscustomobject]@{ VirtualizationBasedSecurityStatus = 1; SecurityServicesRunning = @(1, 2) } }
+    Assert-OnlyFails $p 'vbsRunning' 'vbs-not-running' 'VBS aan maar niet actief'
+    $p = New-GoodProviders; $p.DeviceGuard = { [pscustomobject]@{ VirtualizationBasedSecurityStatus = 2; SecurityServicesRunning = @(1) } }
+    Assert-OnlyFails $p 'hvciRunning' 'hvci-not-running' 'HVCI niet actief'
+    $p = New-GoodProviders; $p.DeviceGuard = { [pscustomobject]@{ VirtualizationBasedSecurityStatus = 2; SecurityServicesRunning = @() } }
+    Assert-OnlyFails $p 'hvciRunning' 'hvci-not-running' 'geen enkele beveiligingsdienst'
+
+    $p = New-GoodProviders; $p.Listeners = { , @(135, 5985) }
+    Assert-OnlyFails $p 'winrmClosed' 'winrm-listening' 'poort 5985'
+    $p = New-GoodProviders; $p.Listeners = { , @(5986) }
+    Assert-OnlyFails $p 'winrmClosed' 'winrm-listening' 'poort 5986'
+    $p = New-GoodProviders; $p.Listeners = { $null }
+    Assert-OnlyFails $p 'winrmClosed' 'winrm-listening' 'onbekend telt als niet gesloten'
+
+    $p = New-GoodProviders; $p.FirewallProfiles = {
+        , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'Block' }, [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultOutboundAction = 'Allow' }, [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultOutboundAction = 'Block' })
+    }
+    Assert-OnlyFails $p 'firewallDefaultBlock' 'firewall-not-default-block' 'een profiel laat uitgaand toe'
+    $p = New-GoodProviders; $p.FirewallProfiles = {
+        , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'Block' }, [pscustomobject]@{ Name = 'Private'; Enabled = 'False'; DefaultOutboundAction = 'Block' }, [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultOutboundAction = 'Block' })
+    }
+    Assert-OnlyFails $p 'firewallDefaultBlock' 'firewall-not-default-block' 'firewall uit voor een profiel'
+    $p = New-GoodProviders; $p.FirewallProfiles = {
+        , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'Block' }, [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultOutboundAction = 'Block' })
+    }
+    Assert-OnlyFails $p 'firewallDefaultBlock' 'firewall-not-default-block' 'een profiel ontbreekt'
+    $p = New-GoodProviders; $p.FirewallProfiles = {
+        , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultOutboundAction = 'NotConfigured' }, [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultOutboundAction = 'Block' }, [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultOutboundAction = 'Block' })
+    }
+    Assert-OnlyFails $p 'firewallDefaultBlock' 'firewall-not-default-block' 'NotConfigured is niet Block'
+
+    $p = New-GoodProviders; $p.FirewallRules = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1', 'Core Networking - DNS') }
+    Assert-OnlyFails $p 'firewallRulesMatch' 'firewall-rules-differ' 'een extra regel'
+    $p = New-GoodProviders; $p.FirewallRules = { , @('rise-azure-wireserver', 'rise-edge-sites-1') }
+    Assert-OnlyFails $p 'firewallRulesMatch' 'firewall-rules-differ' 'een regel ontbreekt'
+    $p = New-GoodProviders; $p.FirewallRules = { , @('RISE-Testapp-License', 'rise-azure-wireserver', 'Rise-Edge-Sites-1') }
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'hoofdletters in regelnamen maken niets uit'
+    $p = New-GoodProviders; $p.FirewallExpected = { $null }
+    Assert-OnlyFails $p 'firewallRulesMatch' 'firewall-rules-differ' 'geen verwachte lijst'
+    $p = New-GoodProviders; $p.FirewallExpected = { [pscustomobject]@{ schemaVersion = 1; time = 'x'; rules = @() } }
+    Assert-OnlyFails $p 'firewallRulesMatch' 'firewall-rules-differ' 'een lege verwachte lijst is verdacht'
+
+    $p = New-GoodProviders; $p.AppLockerService = { 'Stopped' }
+    Assert-OnlyFails $p 'appLockerRunning' 'applocker-not-running' 'Application Identity gestopt'
+    $p = New-GoodProviders; $p.AppLockerHash = { 'd' * 64 }
+    Assert-OnlyFails $p 'appLockerRulesMatch' 'applocker-rules-differ' 'andere AppLocker-regels'
+    $p = New-GoodProviders; $p.AppLockerExpected = { $null }
+    Assert-OnlyFails $p 'appLockerRulesMatch' 'applocker-rules-differ' 'geen vastgelegde hash'
+    $p = New-GoodProviders; $p.AppLockerHash = { $null }
+    Assert-OnlyFails $p 'appLockerRulesMatch' 'applocker-rules-differ' 'geen effectieve regels'
+
+    $p = New-GoodProviders; $p.Packs = { param($Profile, $Ceiling) , @([pscustomobject]@{ Name = 'rise-testapp'; Ok = $false }) }
+    Assert-OnlyFails $p 'packsPresent' 'packs-missing' 'pakket niet aanwezig'
+    $p = New-GoodProviders; $p.Packs = { param($Profile, $Ceiling) , @() }
+    Assert-OnlyFails $p 'packsPresent' 'packs-missing' 'geen enkel pakket gevonden'
+
+    $p = New-GoodProviders; $p.Shell = { [pscustomobject]@{ Expected = ('b' * 64); Actual = ('e' * 64) } }
+    Assert-OnlyFails $p 'shellPresent' 'shell-mismatch' 'andere shell'
+    $p = New-GoodProviders; $p.Shell = { [pscustomobject]@{ Expected = $null; Actual = ('e' * 64) } }
+    Assert-OnlyFails $p 'shellPresent' 'shell-mismatch' 'geen hash in het manifest'
+
+    $machineExpected = @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'N'; type = 'DWord'; value = 1 })
+    $nonAdminExpected = @([pscustomobject]@{ scope = 'nonadmin'; key = 'K'; name = 'N'; type = 'String'; value = 'x' })
+    $files = {
+        param($MachineActual, $NonAdminActual, $MachineGpt = $true, $NonAdminGpt = $true)
+        return [pscustomobject]@{ MachineExpected = $machineExpected; MachineActual = $MachineActual; MachineGpt = $MachineGpt; NonAdminExpected = $nonAdminExpected; NonAdminActual = $NonAdminActual; NonAdminGpt = $NonAdminGpt }
+    }
+    $p = New-GoodProviders
+    $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{ 'k' = @{ 'n' = 'x' } } }.GetNewClosure()
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'beide lagen komen overeen'
+    $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{ 'k' = @{ 'n' = 'x' } } $false $true }.GetNewClosure()
+    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'de gpt.ini van de computer klopt niet (zonder die lijst past de engine het beleid niet toe)'
+    $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{ 'k' = @{ 'n' = 'x' } } $true $false }.GetNewClosure()
+    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'de gpt.ini van de laag voor niet-beheerders klopt niet'
+    $p.PolicyFiles = { param($Profile) [pscustomobject]@{ MachineExpected = $machineExpected; MachineActual = @{ 'k' = @{ 'n' = 1 } }; NonAdminExpected = $nonAdminExpected; NonAdminActual = @{ 'k' = @{ 'n' = 'x' } } } }.GetNewClosure()
+    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'zonder gegevens over de gpt.ini is het niet gelukt'
+    $p.PolicyFiles = { param($Profile) & $files $null @{ 'k' = @{ 'n' = 'x' } } }.GetNewClosure()
+    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'het bestand van de computer ontbreekt'
+    $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{ 'k' = @{ 'n' = 'y' } } }.GetNewClosure()
+    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'een andere waarde in de laag voor niet-beheerders'
+    $p.PolicyFiles = { param($Profile) & $files @{ 'k' = @{ 'n' = 1 } } @{} }.GetNewClosure()
+    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'de laag voor niet-beheerders mist de sleutel'
+    $p.PolicyFiles = { param($Profile) $null }
+    Assert-OnlyFails $p 'policyFilesMatch' 'policy-files-differ' 'geen gegevens'
+}
+
+Invoke-ImageTest -Name 'Gereed: de Edge-controle vergelijkt het register met wat het profiel vraagt' -Action {
+    $p = New-GoodProviders; $p.EdgeActual = { param($Keys) @{ 'software\policies\microsoft\edge\urlblocklist' = @{ '1' = '*' } } }
+    Assert-OnlyFails $p 'edgePolicyPresent' 'edge-policy-missing' 'toegestane lijst ontbreekt in het register'
+    $p = New-GoodProviders; $p.EdgeActual = { param($Keys)
+        @{ 'software\policies\microsoft\edge\urlblocklist' = @{ '1' = '*' }
+            'software\policies\microsoft\edge\urlallowlist' = @{ '1' = 'https://.exam.example.nl'; '2' = 'https://.elders.example.nl' }
+            'software\policies\microsoft\edge'              = @{ 'homepagelocation' = 'https://exam.example.nl/start' } }
+    }
+    Assert-OnlyFails $p 'edgePolicyPresent' 'edge-policy-missing' 'een bredere lijst dan het profiel'
+    $p = New-GoodProviders; $p.EdgeActual = { param($Keys)
+        @{ 'software\policies\microsoft\edge\urlblocklist' = @{ '1' = '*' }
+            'software\policies\microsoft\edge\urlallowlist' = @{ '1' = 'https://.exam.example.nl' }
+            'software\policies\microsoft\edge'              = @{ 'homepagelocation' = 'https://elders.example.nl/' } }
+    }
+    Assert-OnlyFails $p 'edgePolicyPresent' 'edge-policy-missing' 'een andere startpagina'
+    $p = New-GoodProviders; $p.EdgeActual = { param($Keys)
+        @{ 'software\policies\microsoft\edge\urlblocklist' = @{ '1' = '*' }
+            'software\policies\microsoft\edge\urlallowlist' = @{ '1' = 'https://.EXAM.example.nl' }
+            'software\policies\microsoft\edge'              = @{ 'homepagelocation' = 'https://exam.example.nl/start' } }
+    }
+    Assert-OnlyFails $p 'edgePolicyPresent' 'edge-policy-missing' 'waarden zijn hoofdlettergevoelig'
+    $p = New-GoodProviders; $p.EdgeExpected = { param($Profile) , @() }
+    Assert-OnlyFails $p 'edgePolicyPresent' 'edge-policy-missing' 'zonder verwachte instellingen is het niet gelukt'
+    $p = New-GoodProviders; $p.EdgeExpected = { param($Profile)
+        , @([pscustomobject]@{ Scope = 'machine'; Key = 'SOFTWARE\Policies\Microsoft\Edge'; Name = 'Lijst'; Type = 'MultiString'; Value = @('a', 'b') }) }
+    $p.EdgeActual = { param($Keys) @{ 'software\policies\microsoft\edge' = @{ 'lijst' = [string[]] @('a', 'b') } } }
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'hoofdletters in de eigenschappen van de andere module (Key, Name, Value) en MultiString'
+    $p.EdgeActual = { param($Keys) @{ 'software\policies\microsoft\edge' = @{ 'lijst' = [string[]] @('b', 'a') } } }
+    Assert-OnlyFails $p 'edgePolicyPresent' 'edge-policy-missing' 'MultiString in een andere volgorde'
+}
+
+Invoke-ImageTest -Name 'Gereed: een providerfout maakt de check onwaar en voegt probe-error toe' -Action {
+    $p = New-GoodProviders; $p.Listeners = { throw 'boem' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-True (-not $readiness.Ready) 'niet gereed'
+    Assert-Equal 'winrm-listening,probe-error' ($readiness.Reasons -join ',') 'de check en probe-error'
+    Assert-True ($readiness.Errors.ContainsKey('Listeners')) 'de fout is genoteerd'
+    foreach ($name in $fixedCheckNames) {
+        if ($name -ne 'winrmClosed') { Assert-True ($readiness.Checks[$name] -eq $true) "$name blijft waar" }
+    }
+    $p = New-GoodProviders; $p.Remove('Shell')
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'shell-mismatch,probe-error' ($readiness.Reasons -join ',') 'een ontbrekende provider'
+    $p = New-GoodProviders; $p.Profile = { throw 'kapot' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-True ($readiness.Reasons -contains 'probe-error' -and -not $readiness.Ready) 'profiel niet te lezen'
+}
+
+Invoke-ImageTest -Name 'Gereed: als alles onwaar is, zijn alle redenen unieke korte codes' -Action {
+    $p = @{}
+    foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'AppControl', 'DeviceGuard', 'Listeners', 'FirewallProfiles',
+        'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'Shell', 'BootTime') { $p[$name] = { $null } }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-True (-not $readiness.Ready) 'niet gereed'
+    Assert-Equal ($fixedCheckNames.Count - 1) @($readiness.Reasons | Where-Object { $_ -ne 'probe-error' }).Count 'een reden per check; rebootDone hoort er niet bij zolang de eerste start niet is geslaagd'
+    Assert-True (-not ($readiness.Reasons -contains 'reboot-pending')) 'zonder geslaagde eerste start is een herstart niet aan de orde'
+    Assert-Equal $readiness.Reasons.Count @($readiness.Reasons | Select-Object -Unique).Count 'unieke redenen'
+    foreach ($code in $readiness.Reasons) { Assert-True ($code -cmatch '^[a-z0-9-]{1,48}$') "geldige code: $code" }
+}
+
+Invoke-ImageTest -Name 'Probe-resultaat: geldig volgens het schema, compact, ASCII en kleiner dan 3500 bytes' -Action {
+    $info = [pscustomobject]@{ ImageVersion = '2026.12.1'; WindowsBuild = '26200.1000' }
+    $time = [datetime]::new(2026, 12, 21, 12, 0, 0, [DateTimeKind]::Utc)
+    $json = New-RiseProbeResult -Readiness (Get-RiseReadiness -Providers (New-GoodProviders)) -ImageInfo $info -ProfileId 'exam-sample' -Time $time
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'probe.schema.json').Count 'geldig volgens probe.schema.json'
+    Assert-True ([Text.Encoding]::UTF8.GetByteCount($json) -lt 3500) 'kleiner dan 3500 bytes'
+    Assert-True ($json -notmatch '[\r\n]') 'een regel'
+    Assert-True ($json -notmatch '":\s|,\s"') 'compact'
+    $parsed = $json | ConvertFrom-Json
+    Assert-True ($parsed.ready -eq $true) 'ready'
+    Assert-Equal '2026-12-21T12:00:00Z' $parsed.time 'tijd'
+    Assert-Equal '2026.12.1' $parsed.imageVersion 'imageVersion'
+    Assert-Equal '26200.1000' $parsed.windowsBuild 'windowsBuild'
+    Assert-Equal 'exam-sample' $parsed.profile 'profiel'
+    Assert-Equal 17 @($parsed.checks.PSObject.Properties).Count 'zeventien checks'
+
+    $p = New-GoodProviders; $p.Listeners = { , @(5986) }
+    $json = New-RiseProbeResult -Readiness (Get-RiseReadiness -Providers $p) -ImageInfo $info -ProfileId 'exam-sample'
+    $parsed = $json | ConvertFrom-Json
+    Assert-True ($parsed.ready -eq $false) 'ready is onwaar bij een mislukte check'
+    Assert-Equal 'winrm-listening' (@($parsed.reasons) -join ',') 'reden'
+    Assert-True ($parsed.checks.winrmClosed -eq $false) 'check onwaar'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'probe.schema.json').Count 'ook dit resultaat is geldig'
+}
+
+Invoke-ImageTest -Name 'Probe-resultaat: absurde invoer blijft geldig en onder de grens' -Action {
+    $reasons = New-Object System.Collections.Generic.List[string]
+    foreach ($index in 1..200) { [void] $reasons.Add('reden-' + $index + '-' + ('x' * 30)) }
+    [void] $reasons.Add('Ongeldig Met Spaties')
+    $checks = [ordered]@{}
+    foreach ($index in 1..40) { $checks['check' + $index] = ($index % 2 -eq 0) }
+    $readiness = [pscustomobject]@{ Ready = $true; Checks = $checks; Reasons = [string[]] $reasons.ToArray(); Errors = @{}; ProfileId = 'x' }
+    $info = [pscustomobject]@{ ImageVersion = ('1' * 500); WindowsBuild = "kwaad`"; drop" }
+    $json = New-RiseProbeResult -Readiness $readiness -ImageInfo $info -ProfileId ('p' * 200)
+    Assert-True ([Text.Encoding]::UTF8.GetByteCount($json) -lt 3500) 'kleiner dan 3500 bytes'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'probe.schema.json').Count ('geldig volgens het schema: ' + (@(Test-JsonAgainstSchema -Json $json -SchemaFile 'probe.schema.json') -join '; '))
+    $parsed = $json | ConvertFrom-Json
+    Assert-True ($parsed.ready -eq $false) 'met redenen kan ready niet waar zijn'
+    Assert-True (@($parsed.reasons).Count -le 30) 'redenen zijn begrensd'
+    Assert-True ($null -eq $parsed.imageVersion -and $null -eq $parsed.windowsBuild -and $null -eq $parsed.profile) 'ongeldige teksten worden null'
+    foreach ($byte in [Text.Encoding]::UTF8.GetBytes($json)) { Assert-True ($byte -le 127) 'ASCII' }
+
+    $fallback = New-RiseProbeFallbackJson -Reason 'probe-error' -Time ([datetime]::new(2026, 12, 21, 12, 0, 0, [DateTimeKind]::Utc))
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $fallback -SchemaFile 'probe.schema.json').Count 'het minimale document is geldig'
+    Assert-True (($fallback | ConvertFrom-Json).ready -eq $false) 'het minimale document is niet gereed'
+    $bad = New-RiseProbeFallbackJson -Reason 'Dit Is Slecht'
+    Assert-True ((($bad | ConvertFrom-Json).reasons -join ',') -eq 'probe-error') 'een ongeldige reden wordt probe-error'
+}
+
+Invoke-ImageTest -Name 'Edge: Test-RiseEdgePolicy en Test-RisePolicyValues (lijsten, types, hoofdletters en lagen)' -Action {
+    $expected = @(
+        [pscustomobject]@{ scope = 'machine'; key = 'K\Lijst'; name = '1'; type = 'String'; value = 'a' },
+        [pscustomobject]@{ scope = 'machine'; key = 'K\Lijst'; name = '2'; type = 'String'; value = 'b' },
+        [pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'Aantal'; type = 'DWord'; value = 3 },
+        [pscustomobject]@{ scope = 'nonadmin'; key = 'Anders'; name = 'x'; type = 'String'; value = 'y' }
+    )
+    $actual = @{ 'k\lijst' = @{ '1' = 'a'; '2' = 'b' }; 'k' = @{ 'aantal' = [int64] 3; 'rest' = 'z' } }
+    Assert-True (Test-RiseEdgePolicy -Expected $expected -Actual $actual) 'gelijk (scope nonadmin telt niet mee, QWord en DWord zijn getallen)'
+    $actual['k\lijst']['3'] = 'c'
+    Assert-True (-not (Test-RiseEdgePolicy -Expected $expected -Actual $actual)) 'een extra regel in een lijst'
+    Assert-True (-not (Test-RiseEdgePolicy -Expected $null -Actual $actual)) 'zonder verwachting'
+    Assert-True (-not (Test-RiseEdgePolicy -Expected $expected -Actual $null)) 'zonder register'
+    Assert-True (-not (Test-RiseEdgePolicy -Expected @() -Actual $actual)) 'lege verwachting'
+
+    $nonAdmin = @{ 'anders' = @{ 'x' = 'y' } }
+    Assert-True (Test-RisePolicyValues -Expected $expected -Actual $nonAdmin -Scope 'nonadmin') 'de laag voor niet-beheerders kijkt alleen naar haar eigen instellingen'
+    Assert-True (-not (Test-RisePolicyValues -Expected $expected -Actual @{ 'anders' = @{ 'x' = 'z' } } -Scope 'nonadmin')) 'een andere waarde'
+    Assert-True (-not (Test-RisePolicyValues -Expected @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'N'; type = 'DWord'; value = 1 }) -Actual $nonAdmin -Scope 'nonadmin')) 'zonder instellingen voor deze laag is de verwachting leeg'
+
+    # Het register geeft een DWORD met het hoogste bit gezet als negatief getal; Registry.pol geeft hem positief.
+    $high = @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'Hoog'; type = 'DWord'; value = [int64] 4294967295 })
+    Assert-True (Test-RisePolicyValues -Expected $high -Actual @{ 'k' = @{ 'hoog' = [int] -1 } }) 'DWORD 0xFFFFFFFF uit het register is -1'
+    Assert-True (-not (Test-RisePolicyValues -Expected $high -Actual @{ 'k' = @{ 'hoog' = [int] 1 } })) 'en 1 is iets anders'
+    $big = @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'Groot'; type = 'QWord'; value = [uint64] 18446744073709551615 })
+    Assert-True (Test-RisePolicyValues -Expected $big -Actual @{ 'k' = @{ 'groot' = [int64] -1 } }) 'QWORD met alle bits gezet'
+    Assert-True (-not (Test-RisePolicyValues -Expected $high -Actual @{ 'k' = @{ 'hoog' = 'geen getal' } })) 'een tekst is geen getal'
+}
+
+Invoke-ImageTest -Name 'Providers: staat, profiel en hashes uit een voorbeeldmap' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        $shellHash = New-RuntimeRoot -Path $workspace -WithProfile
+        Set-RiseRoot -Path $workspace
+        $p = New-RiseDefaultProviders -ShellPath (Join-Path $workspace 'shell\RiseShell.exe')
+        Assert-True ($null -eq (& $p.FirstBoot)) 'geen first-boot.json'
+        Assert-Equal 'exam-sample' (& $p.Profile).profileId 'profiel'
+        Assert-Equal 2 @((& $p.Ceiling).sites).Count 'plafond'
+        Assert-Equal (Get-RiseFileSha256 -Path (Join-Path $workspace 'state\profile.json')) (& $p.ProfileHash) 'hash van het profielbestand'
+        Assert-True ($null -eq (& $p.Applied)) 'nog niet toegepast'
+        Assert-True ($null -eq (& $p.FirewallExpected)) 'nog geen verwachte regels'
+        Assert-True ($null -eq (& $p.AppLockerExpected)) 'nog geen AppLocker-hash'
+        [IO.File]::WriteAllText((Join-Path $workspace 'state\applocker.sha256'), (('AB' * 32) + "`r`n"))
+        Assert-Equal ('ab' * 32) (& $p.AppLockerExpected) 'AppLocker-hash: opgeschoond en kleine letters'
+        [IO.File]::WriteAllText((Join-Path $workspace 'state\first-boot.json'), '{ kapot')
+        Assert-True ($null -eq (& $p.FirstBoot)) 'een kapot bestand geeft $null'
+        $shell = & $p.Shell
+        Assert-Equal $shellHash $shell.Expected 'verwachte hash uit het manifest'
+        Assert-Equal $shellHash $shell.Actual 'hash van de shell'
+        [IO.File]::WriteAllText((Join-Path $workspace 'shell\RiseShell.exe'), 'andere shell')
+        $shell = & $p.Shell
+        Assert-True ($shell.Expected -cne $shell.Actual) 'gewijzigde shell wordt zichtbaar'
+        $packs = & $p.Packs (& $p.Profile) (& $p.Ceiling)
+        Assert-Equal 1 @($packs).Count 'een pakket'
+        Assert-True (-not @($packs)[0].Ok) 'het pakket staat niet in Program Files op deze machine'
+        foreach ($moduleName in 'RisePolicy', 'RiseAppControl') { if (Get-Module -Name $moduleName) { Remove-Module -Name $moduleName -Force } }
+        Assert-Throws { & $p.AppControl } 'appcontrol-module-missing' 'zonder module van de applicatiecontrole'
+        Assert-Throws { & $p.AppLockerHash } 'applocker-module-missing' 'zonder module van AppLocker'
+        Assert-Throws { & $p.EdgeExpected (& $p.Profile) } 'policy-module-missing' 'zonder beleidsmodule'
+    }
+    finally {
+        Set-RiseRoot -Path 'C:\RISE'
+        Set-RiseShellPath -Path $null
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'Providers: de machinegegevens zijn lezers zonder neveneffecten' -Action {
+    $p = New-RiseDefaultProviders
+    $ports = & $p.Listeners
+    Assert-True ($ports -is [array]) 'luisterende poorten zijn een lijst'
+    foreach ($port in $ports) { Assert-True ($port -is [int] -and $port -ge 1 -and $port -le 65535) 'poortnummers' }
+    $profiles = & $p.FirewallProfiles
+    Assert-Equal 'Domain,Private,Public' ((@($profiles | ForEach-Object { $_.Name }) | Sort-Object) -join ',') 'drie firewallprofielen'
+    foreach ($profile in $profiles) { Assert-True ($profile.DefaultOutboundAction -is [string] -and $profile.DefaultOutboundAction.Length -gt 0) 'standaardactie uitgaand' }
+    $rules = & $p.FirewallRules
+    Assert-True ($rules -is [array]) 'firewallregels zijn een lijst'
+    $service = & $p.AppLockerService
+    Assert-True ($service -is [string] -and $service.Length -gt 0) 'status van Application Identity'
+    $guard = & $p.DeviceGuard
+    Assert-True ($null -eq $guard -or $guard.VirtualizationBasedSecurityStatus -is [int]) 'Win32_DeviceGuard'
+    Assert-True ((& $p.BootTime) -is [datetime]) 'opstarttijd van de machine'
+    foreach ($name in 'AppLockerStartType', 'PolicyFiles', 'BootTime', 'AppControl') { Assert-True $p.ContainsKey($name) "de provider $name bestaat" }
+}
+
+Invoke-ImageTest -Name 'Providers: AppLocker-hash uit de vingerafdruk, tekst, hash of object, en het register' -Action {
+    $xml = '<AppLockerPolicy Version="1"></AppLockerPolicy>'
+    $expected = Get-RiseStringSha256 -Text $xml
+    Assert-Equal $expected (ConvertTo-RiseAppLockerHash -State $xml) 'xml als tekst'
+    Assert-Equal $expected (ConvertTo-RiseAppLockerHash -State ([pscustomobject]@{ Xml = $xml })) 'object met Xml'
+    Assert-Equal ('f' * 64) (ConvertTo-RiseAppLockerHash -State ([pscustomobject]@{ Sha256 = ('F' * 64) })) 'object met Sha256'
+    Assert-Equal ('e' * 64) (ConvertTo-RiseAppLockerHash -State ([pscustomobject]@{ Fingerprint = ('E' * 64); ServiceRunning = $true })) 'de staat van RiseAppControl: Fingerprint (in kleine letters)'
+    Assert-Equal ('f' * 64) (ConvertTo-RiseAppLockerHash -State ('F' * 64)) 'hash als tekst'
+    Assert-True ($null -eq (ConvertTo-RiseAppLockerHash -State $null)) 'null'
+    Assert-True ($null -eq (ConvertTo-RiseAppLockerHash -State 'geen xml')) 'onbekende tekst'
+    Assert-True ($null -eq (ConvertTo-RiseAppLockerHash -State ([pscustomobject]@{ Fingerprint = ''; ServiceRunning = $false }))) 'een lege vingerafdruk (geen beleid) is geen hash'
+
+    $values = Get-RiseRegistryValues -Keys @('SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'SOFTWARE\BestaatNiet\Echt')
+    Assert-True ($values.ContainsKey('software\microsoft\windows nt\currentversion')) 'sleutel in kleine letters'
+    Assert-True ($values['software\microsoft\windows nt\currentversion'].ContainsKey('productname')) 'naam in kleine letters'
+    Assert-True (-not $values.ContainsKey('software\bestaatniet\echt')) 'een sleutel die er niet is, ontbreekt'
+}
+
+Invoke-ImageTest -Name 'Herstart: Test-RiseRebootDone, ConvertTo-RiseUtcTime en de opstarttijd van de machine' -Action {
+    $before = [datetime]::SpecifyKind([datetime]::new(2026, 12, 21, 12, 0, 0), [System.DateTimeKind]::Utc)
+    $pending = [pscustomobject]@{ result = 'success'; pendingReboot = $true; bootTime = '2026-12-21T12:00:00Z' }
+    Assert-True (-not (Test-RiseRebootDone -FirstBoot $pending -BootTime $before)) 'dezelfde opstart: nog niet herstart'
+    Assert-True (-not (Test-RiseRebootDone -FirstBoot $pending -BootTime $before.AddSeconds(5))) 'vijf seconden later is dezelfde opstart'
+    Assert-True (Test-RiseRebootDone -FirstBoot $pending -BootTime $before.AddSeconds(6)) 'zes seconden later is een nieuwe opstart'
+    Assert-True (Test-RiseRebootDone -FirstBoot $pending -BootTime $before.AddMinutes(10)) 'een latere opstart: herstart gedaan'
+    Assert-True (-not (Test-RiseRebootDone -FirstBoot $pending -BootTime $before.AddMinutes(-10))) 'een vroegere opstart telt niet'
+    Assert-True (Test-RiseRebootDone -FirstBoot $pending -BootTime ([datetime]::SpecifyKind($before.AddHours(1), [System.DateTimeKind]::Utc).ToLocalTime())) 'een lokale tijd wordt naar UTC omgezet'
+    Assert-True (-not (Test-RiseRebootDone -FirstBoot $pending -BootTime $null)) 'onbekende opstarttijd'
+    Assert-True (-not (Test-RiseRebootDone -FirstBoot ([pscustomobject]@{ result = 'success'; pendingReboot = $true; bootTime = $null }) -BootTime $before.AddHours(1))) 'geen opgeslagen opstarttijd'
+    Assert-True (-not (Test-RiseRebootDone -FirstBoot ([pscustomobject]@{ result = 'success'; pendingReboot = $true; bootTime = 'gisteren' }) -BootTime $before.AddHours(1))) 'een onleesbare opgeslagen opstarttijd'
+    Assert-True (Test-RiseRebootDone -FirstBoot ([pscustomobject]@{ result = 'success'; pendingReboot = $false; bootTime = $null }) -BootTime $null) 'zonder pendingReboot is er geen herstart nodig'
+    Assert-True (-not (Test-RiseRebootDone -FirstBoot ([pscustomobject]@{ result = 'success' }) -BootTime $before.AddHours(1))) 'een geslaagde staat zonder pendingReboot telt niet'
+    Assert-True (-not (Test-RiseRebootDone -FirstBoot ([pscustomobject]@{ result = 'success'; pendingReboot = 'ja' }) -BootTime $before.AddHours(1))) 'pendingReboot is een boolean'
+    Assert-True (Test-RiseRebootDone -FirstBoot ([pscustomobject]@{ result = 'failed'; pendingReboot = $true }) -BootTime $null) 'na een mislukte eerste start meldt firstBootCompleted de reden'
+    Assert-True (Test-RiseRebootDone -FirstBoot $null -BootTime $null) 'zonder eerste start ook'
+    Assert-Equal '2026-12-21T12:00:00Z' (Format-RiseTime -Time (ConvertTo-RiseUtcTime '2026-12-21T12:00:00Z')) 'de tekst van de staat'
+    Assert-True ($null -eq (ConvertTo-RiseUtcTime '2026-12-21 12:00')) 'een andere notatie wordt geweigerd'
+    Assert-True ($null -eq (ConvertTo-RiseUtcTime 12)) 'een getal is geen tijd'
+    Assert-Equal 'Utc' (ConvertTo-RiseUtcTime ([datetime]::new(2026, 12, 21, 12, 0, 0)) ).Kind.ToString() 'een datum zonder soort geldt als UTC'
+
+    $boot = Get-RiseBootTime
+    Assert-Equal 'Utc' $boot.Kind.ToString() 'de opstarttijd van de machine is UTC'
+    Assert-True ($boot -lt [datetime]::UtcNow -and $boot -gt [datetime]::UtcNow.AddYears(-5)) 'en ligt in het verleden'
+
+    $state = New-RiseFirstBootState
+    Assert-True ($state['pendingReboot'] -eq $false -and @($state['pending']).Count -eq 0 -and $null -eq $state['bootTime']) 'een nieuwe staat heeft geen pendingReboot'
+    Set-RiseFirstBootPending -State $state -Pending @('applocker-service', 'applocker-service', 'Geen Code', 'appcontrol-deny') -BootTime $before.ToLocalTime()
+    Assert-Equal 'applocker-service,appcontrol-deny' (@($state['pending']) -join ',') 'unieke geldige codes'
+    Assert-True ($state['pendingReboot'] -eq $true) 'pendingReboot'
+    Assert-Equal '2026-12-21T12:00:00Z' $state['bootTime'] 'de opstarttijd in UTC'
+    Set-RiseFirstBootPending -State $state -Pending @() -BootTime $null
+    Assert-True ($state['pendingReboot'] -eq $false -and @($state['pending']).Count -eq 0 -and $null -eq $state['bootTime']) 'leeg geeft geen pendingReboot'
+    Set-RiseFirstBootPending -State $state -Pending @(1..20 | ForEach-Object { 'code-' + $_ }) -BootTime $before
+    Assert-Equal 10 @($state['pending']).Count 'hoogstens tien codes'
+}
+
+Invoke-ImageTest -Name 'Applicatiecontrole: Get-RiseAppControlStatus leest de rollen van Get-RiseAppControlState' -Action {
+    $good = New-RuntimeAppControlState
+    $status = Get-RiseAppControlStatus -Policies $good -Packs @('rise-testapp')
+    Assert-True ($status.Allow.Present -and $status.Allow.Active -and $status.Allow.Enforced -and $status.Allow.Mode -eq 'enforced') 'toegestane lijst'
+    Assert-True ($status.Deny.Present -and $status.Deny.Enforced) 'verbodslijst'
+    Assert-True ($status.PacksEnforced -and $status.Packs.Count -eq 1 -and $status.Packs[0].Name -eq 'rise-testapp' -and $status.AllEnforced) 'aanvulling van het pakket'
+    $withoutPacks = Get-RiseAppControlStatus -Policies $good
+    Assert-True ($withoutPacks.PacksEnforced -and $withoutPacks.Packs.Count -eq 0) 'zonder pakketten is er niets te controleren'
+    Assert-True (-not (Get-RiseAppControlStatus -Policies $good -Packs @('rise-testapp', 'ander-pakket')).PacksEnforced) 'een pakket zonder aanvulling'
+
+    $none = Get-RiseAppControlStatus -Policies $null
+    Assert-True (-not $none.Allow.Present -and $none.Allow.Mode -eq 'missing' -and -not $none.AllEnforced) 'zonder staat'
+    $unknown = New-RuntimeAppControlState -AllowMode 'unknown'
+    Assert-True (-not (Get-RiseAppControlStatus -Policies $unknown).Allow.Enforced) 'een onbekende modus telt niet als afgedwongen'
+    $notAuthorized = New-RuntimeAppControlState
+    $notAuthorized[1].IsAuthorized = $false
+    Assert-True ((Get-RiseAppControlStatus -Policies $notAuthorized).Allow.Active -and -not (Get-RiseAppControlStatus -Policies $notAuthorized).Allow.Enforced) 'geladen maar niet toegestaan telt niet'
+    $twice = New-RuntimeAppControlState
+    $twice += $twice[1].PSObject.Copy()
+    $twice[$twice.Count - 1].Mode = 'audit'
+    Assert-True (-not (Get-RiseAppControlStatus -Policies $twice).Allow.Enforced) 'elk beleid met de rol moet afdwingen'
+    $nested = @(, (New-RuntimeAppControlState))
+    Assert-True ((Get-RiseAppControlStatus -Policies $nested -Packs @('rise-testapp')).AllEnforced) 'ook een lijst in een lijst'
+    $names = Get-RiseProfilePackNames -Profile ([pscustomobject]@{ packs = @('rise-testapp', 'ander') })
+    Assert-Equal 'rise-testapp,ander' ($names -join ',') 'pakketnamen van een profiel'
+    Assert-Equal 0 (Get-RiseProfilePackNames -Profile $null).Count 'geen profiel, geen pakketten'
+    Assert-Equal 0 (Get-RiseProfilePackNames -Profile ([pscustomobject]@{ packs = 'tekst' })).Count 'packs is geen lijst'
+}
+
+Invoke-ImageTest -Name 'Manifest: de hash van de shell uit verschillende vormen van manifest.json' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        $path = Join-Path $workspace 'manifest.json'
+        $hash = 'a1' * 32
+        [IO.File]::WriteAllText($path, ('{"files":[{"path":"shell/RiseShell.exe","sha256":"' + $hash.ToUpperInvariant() + '"},{"path":"x.json","sha256":"' + ('0' * 64) + '"}]}'))
+        Assert-Equal $hash (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path) 'lijst met path en sha256'
+        [IO.File]::WriteAllText($path, ('{"files":{"C:\\Program Files\\RISE\\Shell\\RiseShell.exe":"' + $hash + '"}}'))
+        Assert-Equal $hash (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path) 'object met pad en hash'
+        [IO.File]::WriteAllText($path, ('{"files":[{"name":"RiseShell.exe","hash":"' + $hash + '"}]}'))
+        Assert-Equal $hash (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path) 'name en hash'
+        [IO.File]::WriteAllText($path, ('{"schemaVersion":1,"commit":"x","files":[{"source":"a/b.ps1","target":"C:\\RISE\\bin\\b.ps1","sha256":"' + ('0' * 64) + '","class":"runtime"},{"source":"c","target":"C:\\Program Files\\RISE\\Shell\\RiseShell.exe","sha256":"' + $hash + '","class":"runtime"}]}'))
+        Assert-Equal $hash (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path) 'target en sha256, zoals het manifest van de bouwketen'
+        [IO.File]::WriteAllText($path, ('{"files":[{"path":"a\\RiseShell.exe","sha256":"' + $hash + '"},{"path":"b\\RiseShell.exe","sha256":"' + ('c' * 64) + '"}]}'))
+        Assert-True ($null -eq (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path)) 'tegenstrijdige hashes geven $null'
+        [IO.File]::WriteAllText($path, '{"files":[{"path":"RiseShell.exe","sha256":"geen-hash"}]}')
+        Assert-True ($null -eq (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path)) 'een ongeldige hash geeft $null'
+        [IO.File]::WriteAllText($path, '{"files":[]}')
+        Assert-True ($null -eq (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $path)) 'niet in het manifest'
+        Assert-True ($null -eq (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path (Join-Path $workspace 'weg.json'))) 'geen manifest'
+    }
+    finally {
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Write-TestSummary

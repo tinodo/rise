@@ -1,0 +1,842 @@
+// RiseShell.cs - de RISE-shell: een balk met de applicaties van het examen.
+// Een klein .NET Framework 4-programma voor de in-box compiler (csc.exe van .NET Framework 4, taal C# 5).
+// Geen WebView, geen externe assemblies, geen laden uit mappen waar een student kan schrijven.
+//
+// De shell leest C:\RISE\state\profile.json (alleen lezen), policy\ceiling.json en per pakket
+// packs\<naam>\pack.json. Het profiel levert alleen id's van applicaties. Het pad en de argumenten van elke
+// applicatie komen uit pack.json en zijn vast. De shell start alleen die vaste paden met die vaste argumenten.
+//
+// Gebruik:
+//   RiseShell.exe                          toont de balk; een extra argument geeft afsluitcode 2
+//   RiseShell.exe --validate [--root <map>] [--check-files]
+//                                          controleert profiel, pakketten en plafond zonder scherm;
+//                                          schrijft OK of FAIL met korte codes; afsluitcode 0 of 1
+// Afsluitcodes: 0 klaar, 1 ongeldige invoer, 2 verkeerd gebruik.
+// Sluit de shell af, dan eindigt de sessie (het beleid 'Start a program on connection' meldt af).
+
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+
+namespace Rise.Shell
+{
+    internal static class Program
+    {
+        private const string DefaultRoot = @"C:\RISE";
+
+        [DllImport("kernel32.dll")]
+        private static extern bool AttachConsole(int processId);
+
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            if (args.Length == 0)
+            {
+                return RunShell();
+            }
+            if (args[0] != "--validate")
+            {
+                return 2;
+            }
+
+            string root = DefaultRoot;
+            bool checkFiles = false;
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (args[i] == "--check-files")
+                {
+                    checkFiles = true;
+                }
+                else if (args[i] == "--root" && i + 1 < args.Length)
+                {
+                    root = args[i + 1];
+                    i++;
+                }
+                else
+                {
+                    return 2;
+                }
+            }
+            try { AttachConsole(-1); } catch (EntryPointNotFoundException) { }
+            LoadResult result = Loader.Load(root, checkFiles);
+            if (result.Ok)
+            {
+                Console.Out.WriteLine("OK profile=" + result.ProfileId + " apps=" + result.Apps.Count);
+                Console.Out.Flush();
+                return 0;
+            }
+            Console.Out.WriteLine("FAIL " + string.Join(",", result.Reasons.ToArray()));
+            Console.Out.Flush();
+            return 1;
+        }
+
+        private static int RunShell()
+        {
+            LoadResult result = Loader.Load(DefaultRoot, true);
+            Application.EnableVisualStyles();
+            if (!result.Ok)
+            {
+                MessageBox.Show(
+                    "Het profiel van dit examen klopt niet. Meld dit aan de surveillant.\r\nCode: " + string.Join(",", result.Reasons.ToArray()),
+                    "RISE", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+            Application.Run(new ShellForm(result.Apps));
+            return 0;
+        }
+    }
+
+    internal sealed class AppEntry
+    {
+        public string Id;
+        public string DisplayName;
+        public string FullPath;
+        public string WorkingDirectory;
+        public string[] Arguments;
+    }
+
+    internal sealed class LoadResult
+    {
+        public readonly List<string> Reasons = new List<string>();
+        public readonly List<AppEntry> Apps = new List<AppEntry>();
+        public string ProfileId = "";
+
+        public bool Ok
+        {
+            get { return Reasons.Count == 0; }
+        }
+
+        public void Fail(string code)
+        {
+            if (!Reasons.Contains(code))
+            {
+                Reasons.Add(code);
+            }
+        }
+    }
+
+    // Leest en controleert profiel, plafond en pakketten. De regels zijn dezelfde als die van
+    // Test-RiseProfile en Test-RisePack in RiseVm.psm1.
+    internal static class Loader
+    {
+        private static readonly Regex ProfileIdPattern = new Regex(@"\A[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z", RegexOptions.CultureInvariant);
+        private static readonly Regex PackNamePattern = new Regex(@"\A[a-z][a-z0-9-]{1,38}[a-z0-9]\z", RegexOptions.CultureInvariant);
+        private static readonly Regex AppIdPattern = new Regex(@"\A[a-z][a-z0-9-]{0,38}[a-z0-9]\z", RegexOptions.CultureInvariant);
+        private static readonly Regex SitePattern = new Regex(@"\A[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\z", RegexOptions.CultureInvariant);
+        private static readonly Regex StartPagePattern = new Regex(@"\Ahttps://([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)(:[0-9]{1,5})?(/[^\s]*)?\z", RegexOptions.CultureInvariant);
+        private static readonly Regex InstallDirPattern = new Regex(@"\AC:\\Program Files( \(x86\))?\\[^\\*?<>|""]+(\\[^\\*?<>|""]+)*\z", RegexOptions.CultureInvariant);
+        private static readonly Regex StartPathPattern = new Regex(@"\A[^\\/:*?<>|""][^:*?<>|""]*\z", RegexOptions.CultureInvariant);
+        private static readonly Regex ArgumentLikeName = new Regex("arg|command|cmdline|param|option|env|script", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        public static LoadResult Load(string root, bool checkFiles)
+        {
+            LoadResult result = new LoadResult();
+            Dictionary<string, object> profile = ReadObject(Path.Combine(root, @"state\profile.json"), "profile", result);
+            Dictionary<string, object> ceiling = ReadObject(Path.Combine(root, @"policy\ceiling.json"), "ceiling", result);
+            if (profile == null || ceiling == null)
+            {
+                return result;
+            }
+
+            List<string> packs = new List<string>();
+            List<string> apps = new List<string>();
+            List<string> sites = new List<string>();
+            ValidateProfile(profile, result, packs, apps, sites);
+
+            Dictionary<string, List<string>> ceilingPacks = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            List<string> ceilingSites = new List<string>();
+            if (!ValidateCeiling(ceiling, ceilingPacks, ceilingSites))
+            {
+                result.Fail("ceiling-invalid");
+            }
+            if (!result.Ok)
+            {
+                return result;
+            }
+
+            foreach (string pack in packs)
+            {
+                if (!ceilingPacks.ContainsKey(pack)) { result.Fail("pack-outside-ceiling"); }
+            }
+            foreach (string app in apps)
+            {
+                bool inCeiling = false;
+                bool inProfilePack = false;
+                foreach (KeyValuePair<string, List<string>> entry in ceilingPacks)
+                {
+                    if (entry.Value.Contains(app))
+                    {
+                        inCeiling = true;
+                        if (packs.Contains(entry.Key)) { inProfilePack = true; }
+                    }
+                }
+                if (!inCeiling) { result.Fail("app-outside-ceiling"); }
+                else if (!inProfilePack) { result.Fail("app-pack-missing"); }
+            }
+            foreach (string site in sites)
+            {
+                if (!ceilingSites.Contains(site)) { result.Fail("site-outside-ceiling"); }
+            }
+            if (!result.Ok)
+            {
+                return result;
+            }
+            result.ProfileId = (string)profile["profileId"];
+
+            Dictionary<string, Dictionary<string, object>> packFiles = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+            foreach (string pack in packs)
+            {
+                Dictionary<string, object> packFile = ReadObject(Path.Combine(root, @"packs\" + pack + @"\pack.json"), "pack", result);
+                if (packFile == null) { continue; }
+                string reason = ValidatePack(packFile, pack);
+                if (reason != null) { result.Fail("pack-invalid-" + reason); continue; }
+                packFiles[pack] = packFile;
+            }
+            if (!result.Ok)
+            {
+                return result;
+            }
+
+            foreach (string app in apps)
+            {
+                string owner = null;
+                foreach (KeyValuePair<string, List<string>> entry in ceilingPacks)
+                {
+                    if (owner == null && entry.Value.Contains(app) && packs.Contains(entry.Key)) { owner = entry.Key; }
+                }
+                AppEntry entryForApp = FindApp(packFiles[owner], app, result);
+                if (entryForApp == null) { continue; }
+                if (checkFiles && !File.Exists(entryForApp.FullPath)) { result.Fail("start-file-missing"); continue; }
+                result.Apps.Add(entryForApp);
+            }
+            return result;
+        }
+
+        private static Dictionary<string, object> ReadObject(string path, string kind, LoadResult result)
+        {
+            string text;
+            try
+            {
+                if (!File.Exists(path)) { result.Fail(kind + "-missing"); return null; }
+                FileInfo info = new FileInfo(path);
+                if (info.Length > 1048576) { result.Fail(kind + "-json"); return null; }
+                using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false, true), true))
+                {
+                    text = reader.ReadToEnd();
+                }
+            }
+            catch (IOException) { result.Fail(kind + "-missing"); return null; }
+            catch (UnauthorizedAccessException) { result.Fail(kind + "-missing"); return null; }
+            catch (DecoderFallbackException) { result.Fail(kind + "-json"); return null; }
+
+            try
+            {
+                Dictionary<string, object> parsed = JsonParser.Parse(text) as Dictionary<string, object>;
+                if (parsed == null) { result.Fail(kind + "-json"); }
+                return parsed;
+            }
+            catch (FormatException)
+            {
+                result.Fail(kind + "-json");
+                return null;
+            }
+        }
+
+        private static bool IsOne(object value)
+        {
+            return value is long && (long)value == 1;
+        }
+
+        private static bool StringList(Dictionary<string, object> source, string key, Regex pattern, int max, List<string> output, LoadResult result, string typeCode, string countCode, string itemCode, string duplicateCode)
+        {
+            object raw;
+            List<object> list = source.TryGetValue(key, out raw) ? raw as List<object> : null;
+            if (list == null)
+            {
+                if (result != null) { result.Fail(typeCode); }
+                return false;
+            }
+            bool ok = true;
+            if (list.Count > max)
+            {
+                if (result != null) { result.Fail(countCode); }
+                ok = false;
+            }
+            foreach (object item in list)
+            {
+                string text = item as string;
+                if (text == null || !pattern.IsMatch(text))
+                {
+                    if (result != null) { result.Fail(itemCode); }
+                    ok = false;
+                }
+                else if (output.Contains(text))
+                {
+                    if (result != null) { result.Fail(duplicateCode); }
+                    ok = false;
+                }
+                else
+                {
+                    output.Add(text);
+                }
+            }
+            return ok;
+        }
+
+        private static void ValidateProfile(Dictionary<string, object> profile, LoadResult result, List<string> packs, List<string> apps, List<string> sites)
+        {
+            List<string> known = new List<string>(new string[] { "schemaVersion", "profileId", "packs", "apps", "sites", "startPage" });
+            foreach (string name in profile.Keys)
+            {
+                if (!known.Contains(name))
+                {
+                    result.Fail(ArgumentLikeName.IsMatch(name) ? "argument-property" : "unknown-property");
+                }
+            }
+            object value;
+            if (!profile.TryGetValue("schemaVersion", out value) || !IsOne(value)) { result.Fail("schema-version"); }
+            string profileId = profile.TryGetValue("profileId", out value) ? value as string : null;
+            if (profileId == null || !ProfileIdPattern.IsMatch(profileId)) { result.Fail("profile-id"); }
+            StringList(profile, "packs", PackNamePattern, 20, packs, result, "packs-type", "pack-count", "pack-name", "pack-duplicate");
+            StringList(profile, "apps", AppIdPattern, 40, apps, result, "apps-type", "app-count", "app-id", "app-duplicate");
+            StringList(profile, "sites", SitePattern, 20, sites, result, "sites-type", "site-count", "site-name", "site-duplicate");
+            if (profile.TryGetValue("startPage", out value))
+            {
+                string startPage = value as string;
+                Match match = (startPage != null && startPage.Length <= 2048) ? StartPagePattern.Match(startPage) : null;
+                if (match == null || !match.Success || (match.Groups[3].Value.Length > 0 && match.Groups[3].Value != ":443"))
+                {
+                    result.Fail("start-page");
+                }
+                else if (!sites.Contains(match.Groups[1].Value))
+                {
+                    result.Fail("start-page-outside-sites");
+                }
+            }
+        }
+
+        private static bool ValidateCeiling(Dictionary<string, object> ceiling, Dictionary<string, List<string>> packs, List<string> sites)
+        {
+            bool ok = true;
+            List<string> known = new List<string>(new string[] { "schemaVersion", "packs", "sites" });
+            foreach (string name in ceiling.Keys)
+            {
+                if (!known.Contains(name)) { ok = false; }
+            }
+            object value;
+            if (!ceiling.TryGetValue("schemaVersion", out value) || !IsOne(value)) { ok = false; }
+            List<object> packList = ceiling.TryGetValue("packs", out value) ? value as List<object> : null;
+            if (packList == null || packList.Count > 40)
+            {
+                ok = false;
+            }
+            else
+            {
+                foreach (object item in packList)
+                {
+                    Dictionary<string, object> pack = item as Dictionary<string, object>;
+                    string name = null;
+                    if (pack != null) { name = pack.TryGetValue("name", out value) ? value as string : null; }
+                    if (pack == null || pack.Count != 2 || name == null || !PackNamePattern.IsMatch(name) || packs.ContainsKey(name))
+                    {
+                        ok = false;
+                        continue;
+                    }
+                    List<string> apps = new List<string>();
+                    if (!StringList(pack, "apps", AppIdPattern, 20, apps, null, null, null, null, null)) { ok = false; }
+                    packs[name] = apps;
+                }
+            }
+            if (!StringList(ceiling, "sites", SitePattern, 50, sites, null, null, null, null, null)) { ok = false; }
+            return ok;
+        }
+
+        private static bool SafeSegments(string path)
+        {
+            foreach (string segment in path.Split(new char[] { '\\', '/' }))
+            {
+                if (segment.Length == 0 || segment == "." || segment == "..") { return false; }
+            }
+            return true;
+        }
+
+        // Geeft een korte code als het pakket niet klopt, anders null.
+        private static string ValidatePack(Dictionary<string, object> pack, string expectedName)
+        {
+            object value;
+            if (!pack.TryGetValue("schemaVersion", out value) || !IsOne(value)) { return "schema-version"; }
+            string name = pack.TryGetValue("name", out value) ? value as string : null;
+            if (name == null || !PackNamePattern.IsMatch(name) || name != expectedName) { return "name"; }
+            string installDir = pack.TryGetValue("installDir", out value) ? value as string : null;
+            if (installDir == null || !InstallDirPattern.IsMatch(installDir) || !SafeSegments(installDir.Substring(3))) { return "install-dir"; }
+            List<object> startFiles = pack.TryGetValue("startFiles", out value) ? value as List<object> : null;
+            if (startFiles == null || startFiles.Count < 1 || startFiles.Count > 20) { return "start-files"; }
+            List<string> ids = new List<string>();
+            foreach (object item in startFiles)
+            {
+                Dictionary<string, object> start = item as Dictionary<string, object>;
+                if (start == null) { return "start-files"; }
+                string id = start.TryGetValue("id", out value) ? value as string : null;
+                if (id == null || !AppIdPattern.IsMatch(id) || ids.Contains(id)) { return "start-id"; }
+                ids.Add(id);
+                string path = start.TryGetValue("path", out value) ? value as string : null;
+                if (path == null || !StartPathPattern.IsMatch(path) || !SafeSegments(path)) { return "start-path"; }
+                string display = start.TryGetValue("displayName", out value) ? value as string : null;
+                if (display == null || display.Length < 1 || display.Length > 60) { return "start-name"; }
+                if (start.TryGetValue("arguments", out value))
+                {
+                    List<object> arguments = value as List<object>;
+                    if (arguments == null || arguments.Count > 20) { return "start-args"; }
+                    foreach (object argument in arguments)
+                    {
+                        string text = argument as string;
+                        if (text == null || text.Length > 200) { return "start-args"; }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static AppEntry FindApp(Dictionary<string, object> pack, string appId, LoadResult result)
+        {
+            string installDir = (string)pack["installDir"];
+            foreach (object item in (List<object>)pack["startFiles"])
+            {
+                Dictionary<string, object> start = (Dictionary<string, object>)item;
+                if ((string)start["id"] != appId) { continue; }
+                string relative = ((string)start["path"]).Replace('/', '\\');
+                string full;
+                try
+                {
+                    full = Path.GetFullPath(Path.Combine(installDir, relative));
+                }
+                catch (ArgumentException) { result.Fail("start-path-escape"); return null; }
+                catch (NotSupportedException) { result.Fail("start-path-escape"); return null; }
+                if (!full.StartsWith(installDir.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Fail("start-path-escape");
+                    return null;
+                }
+                List<string> arguments = new List<string>();
+                object raw;
+                if (start.TryGetValue("arguments", out raw))
+                {
+                    foreach (object argument in (List<object>)raw) { arguments.Add((string)argument); }
+                }
+                AppEntry entry = new AppEntry();
+                entry.Id = appId;
+                entry.DisplayName = (string)start["displayName"];
+                entry.FullPath = full;
+                entry.WorkingDirectory = installDir;
+                entry.Arguments = arguments.ToArray();
+                return entry;
+            }
+            result.Fail("app-not-in-pack");
+            return null;
+        }
+    }
+
+    // Een strikte JSON-lezer: geen opmerkingen, geen komma aan het eind, geen dubbele sleutels, hoogstens
+    // 8 niveaus diep. Objecten worden Dictionary<string, object> (hoofdlettergevoelig), lijsten List<object>,
+    // gehele getallen long en andere getallen double.
+    internal sealed class JsonParser
+    {
+        private readonly string text;
+        private int position;
+        private int depth;
+
+        private JsonParser(string text)
+        {
+            this.text = text;
+        }
+
+        public static object Parse(string text)
+        {
+            JsonParser parser = new JsonParser(text);
+            parser.SkipWhitespace();
+            object value = parser.ParseValue();
+            parser.SkipWhitespace();
+            if (parser.position != parser.text.Length) { throw new FormatException(); }
+            return value;
+        }
+
+        private void SkipWhitespace()
+        {
+            while (position < text.Length && (text[position] == ' ' || text[position] == '\t' || text[position] == '\r' || text[position] == '\n'))
+            {
+                position++;
+            }
+        }
+
+        private char Peek()
+        {
+            if (position >= text.Length) { throw new FormatException(); }
+            return text[position];
+        }
+
+        private void Expect(char expected)
+        {
+            if (Peek() != expected) { throw new FormatException(); }
+            position++;
+        }
+
+        private object ParseValue()
+        {
+            char c = Peek();
+            if (c == '{') { return ParseObject(); }
+            if (c == '[') { return ParseArray(); }
+            if (c == '"') { return ParseString(); }
+            if (Literal("true")) { return true; }
+            if (Literal("false")) { return false; }
+            if (Literal("null")) { return null; }
+            return ParseNumber();
+        }
+
+        private bool Literal(string word)
+        {
+            if (string.CompareOrdinal(text, position, word, 0, word.Length) == 0)
+            {
+                position += word.Length;
+                return true;
+            }
+            return false;
+        }
+
+        private Dictionary<string, object> ParseObject()
+        {
+            if (++depth > 8) { throw new FormatException(); }
+            Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
+            Expect('{');
+            SkipWhitespace();
+            if (Peek() == '}')
+            {
+                position++;
+                depth--;
+                return result;
+            }
+            while (true)
+            {
+                SkipWhitespace();
+                string key = ParseString();
+                SkipWhitespace();
+                Expect(':');
+                SkipWhitespace();
+                if (result.ContainsKey(key)) { throw new FormatException(); }
+                result[key] = ParseValue();
+                SkipWhitespace();
+                char next = Peek();
+                position++;
+                if (next == '}') { break; }
+                if (next != ',') { throw new FormatException(); }
+            }
+            depth--;
+            return result;
+        }
+
+        private List<object> ParseArray()
+        {
+            if (++depth > 8) { throw new FormatException(); }
+            List<object> result = new List<object>();
+            Expect('[');
+            SkipWhitespace();
+            if (Peek() == ']')
+            {
+                position++;
+                depth--;
+                return result;
+            }
+            while (true)
+            {
+                SkipWhitespace();
+                result.Add(ParseValue());
+                SkipWhitespace();
+                char next = Peek();
+                position++;
+                if (next == ']') { break; }
+                if (next != ',') { throw new FormatException(); }
+            }
+            depth--;
+            return result;
+        }
+
+        private string ParseString()
+        {
+            Expect('"');
+            StringBuilder builder = new StringBuilder();
+            while (true)
+            {
+                char c = Peek();
+                position++;
+                if (c == '"') { break; }
+                if (c < ' ') { throw new FormatException(); }
+                if (c != '\\')
+                {
+                    builder.Append(c);
+                    continue;
+                }
+                char escape = Peek();
+                position++;
+                switch (escape)
+                {
+                    case '"': builder.Append('"'); break;
+                    case '\\': builder.Append('\\'); break;
+                    case '/': builder.Append('/'); break;
+                    case 'b': builder.Append('\b'); break;
+                    case 'f': builder.Append('\f'); break;
+                    case 'n': builder.Append('\n'); break;
+                    case 'r': builder.Append('\r'); break;
+                    case 't': builder.Append('\t'); break;
+                    case 'u':
+                        if (position + 4 > text.Length) { throw new FormatException(); }
+                        int code;
+                        if (!int.TryParse(text.Substring(position, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out code)) { throw new FormatException(); }
+                        builder.Append((char)code);
+                        position += 4;
+                        break;
+                    default:
+                        throw new FormatException();
+                }
+            }
+            return builder.ToString();
+        }
+
+        private object ParseNumber()
+        {
+            int start = position;
+            if (Peek() == '-') { position++; }
+            if (position >= text.Length || text[position] < '0' || text[position] > '9') { throw new FormatException(); }
+            while (position < text.Length && text[position] >= '0' && text[position] <= '9') { position++; }
+            bool integer = true;
+            if (position < text.Length && (text[position] == '.' || text[position] == 'e' || text[position] == 'E'))
+            {
+                integer = false;
+                while (position < text.Length && "0123456789.eE+-".IndexOf(text[position]) >= 0) { position++; }
+            }
+            string number = text.Substring(start, position - start);
+            if (integer)
+            {
+                long whole;
+                if (!long.TryParse(number, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out whole)) { throw new FormatException(); }
+                return whole;
+            }
+            double real;
+            if (!double.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out real)) { throw new FormatException(); }
+            return real;
+        }
+    }
+
+    internal sealed class ShellForm : Form
+    {
+        private const int BarHeight = 44;
+        private const uint SpiGetWorkArea = 0x0030;
+        private const uint SpiSetWorkArea = 0x002F;
+        private const uint SpifSendChange = 0x0002;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Rect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SystemParametersInfo(uint action, uint param, ref Rect rect, uint flags);
+
+        private readonly List<AppEntry> apps;
+        private readonly Label status = new Label();
+        private Rect originalWorkArea;
+        private bool workAreaChanged;
+        private bool allowClose;
+
+        public ShellForm(List<AppEntry> apps)
+        {
+            this.apps = apps;
+            Text = "RISE";
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.FromArgb(32, 32, 32);
+
+            FlowLayoutPanel panel = new FlowLayoutPanel();
+            panel.Dock = DockStyle.Fill;
+            panel.WrapContents = false;
+            panel.Padding = new Padding(6, 6, 6, 6);
+            foreach (AppEntry app in apps)
+            {
+                Button button = NewButton(app.DisplayName);
+                AppEntry captured = app;
+                button.Click += delegate { Launch(captured); };
+                panel.Controls.Add(button);
+            }
+            status.ForeColor = Color.White;
+            status.AutoSize = true;
+            status.Margin = new Padding(12, 10, 0, 0);
+            panel.Controls.Add(status);
+
+            Button exit = NewButton("Afmelden");
+            exit.Dock = DockStyle.Right;
+            exit.Click += delegate { ConfirmExit(); };
+
+            Controls.Add(panel);
+            Controls.Add(exit);
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            Shown += delegate { PlaceBar(); };
+            FormClosing += OnFormClosing;
+            FormClosed += delegate { RestoreWorkArea(); };
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams parameters = base.CreateParams;
+                parameters.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW: niet in Alt+Tab
+                return parameters;
+            }
+        }
+
+        private static Button NewButton(string text)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.AutoSize = true;
+            button.Height = BarHeight - 12;
+            button.MinimumSize = new Size(110, BarHeight - 12);
+            button.FlatStyle = FlatStyle.Flat;
+            button.ForeColor = Color.White;
+            button.BackColor = Color.FromArgb(64, 64, 64);
+            button.FlatAppearance.BorderColor = Color.FromArgb(120, 120, 120);
+            button.Margin = new Padding(0, 0, 6, 0);
+            return button;
+        }
+
+        private void PlaceBar()
+        {
+            Rectangle screen = Screen.PrimaryScreen.Bounds;
+            SetBounds(screen.Left, screen.Top, screen.Width, BarHeight);
+            if (!workAreaChanged)
+            {
+                originalWorkArea = new Rect();
+                workAreaChanged = SystemParametersInfo(SpiGetWorkArea, 0, ref originalWorkArea, 0);
+            }
+            Rect area = new Rect();
+            area.Left = screen.Left;
+            area.Top = screen.Top + BarHeight;
+            area.Right = screen.Right;
+            area.Bottom = screen.Bottom;
+            SystemParametersInfo(SpiSetWorkArea, 0, ref area, SpifSendChange);
+        }
+
+        private void RestoreWorkArea()
+        {
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            if (workAreaChanged)
+            {
+                Rect area = originalWorkArea;
+                SystemParametersInfo(SpiSetWorkArea, 0, ref area, SpifSendChange);
+                workAreaChanged = false;
+            }
+        }
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            PlaceBar();
+        }
+
+        private void OnFormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (e.CloseReason == CloseReason.UserClosing && !allowClose)
+            {
+                e.Cancel = !Confirm();
+            }
+        }
+
+        private static bool Confirm()
+        {
+            return MessageBox.Show("Wilt u zich afmelden?", "RISE", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+        }
+
+        private void ConfirmExit()
+        {
+            if (Confirm())
+            {
+                allowClose = true;
+                Close();
+            }
+        }
+
+        // Alleen het vaste pad en de vaste argumenten uit pack.json. Een programma dat geblokkeerd wordt,
+        // geeft een fout die hier als korte melding verschijnt.
+        private void Launch(AppEntry app)
+        {
+            status.Text = "";
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo(app.FullPath);
+                info.Arguments = JoinArguments(app.Arguments);
+                info.WorkingDirectory = app.WorkingDirectory;
+                info.UseShellExecute = false;
+                Process.Start(info);
+            }
+            catch (Win32Exception ex)
+            {
+                status.Text = app.DisplayName + " kan niet starten: " + ex.Message;
+            }
+            catch (InvalidOperationException ex)
+            {
+                status.Text = app.DisplayName + " kan niet starten: " + ex.Message;
+            }
+        }
+
+        // Zet argumenten in een command line volgens de regels van CommandLineToArgvW.
+        private static string JoinArguments(string[] arguments)
+        {
+            StringBuilder builder = new StringBuilder();
+            foreach (string argument in arguments)
+            {
+                if (builder.Length > 0) { builder.Append(' '); }
+                if (argument.Length > 0 && argument.IndexOfAny(new char[] { ' ', '\t', '\n', '\v', '"' }) < 0)
+                {
+                    builder.Append(argument);
+                    continue;
+                }
+                builder.Append('"');
+                int backslashes = 0;
+                foreach (char c in argument)
+                {
+                    if (c == '\\')
+                    {
+                        backslashes++;
+                    }
+                    else if (c == '"')
+                    {
+                        builder.Append('\\', backslashes * 2 + 1);
+                        builder.Append('"');
+                        backslashes = 0;
+                    }
+                    else
+                    {
+                        builder.Append('\\', backslashes);
+                        builder.Append(c);
+                        backslashes = 0;
+                    }
+                }
+                builder.Append('\\', backslashes * 2);
+                builder.Append('"');
+            }
+            return builder.ToString();
+        }
+    }
+}
