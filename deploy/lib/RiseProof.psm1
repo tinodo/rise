@@ -198,10 +198,11 @@ function New-ProofRequirementsJson {
         [double] $MaxRegionShare = 0.6
     )
 
-    # Requirements only: cores, memory, no GPU. No size, region or zone.
+    # Requirements only: cores, memory, no GPU. No size, region or zone, and no
+    # word about disk controllers: the image decides whether NVMe sizes fit.
     $document = [ordered]@{
         requiredVms = $RequiredVms
-        billableHours = 1
+        billableHours = 0.5
         vCpus = [ordered]@{ min = 4; max = 4 }
         memoryGiB = [ordered]@{ min = 16; max = 20 }
         gpu = [ordered]@{ required = $false }
@@ -209,7 +210,6 @@ function New-ProofRequirementsJson {
         requireGeneration2 = $true
         requireTrustedLaunch = $true
         requireX64 = $true
-        imageSupportsNvme = $false
         fairness = [ordered]@{
             excludeBurstable = $true
             minimumSeriesVersion = 4
@@ -250,6 +250,16 @@ function ConvertFrom-ProofPlan {
             throw 'Een toewijzing in het plan heeft geen geldig subnet.'
         }
         $group = $Matches['group']
+        $image = [string] (Get-ProofValue -InputObject $allocation -Name 'image' -Default '')
+        if ([string]::IsNullOrWhiteSpace($image)) {
+            throw 'Een toewijzing in het plan noemt geen image. De proef wijst altijd een image aan.'
+        }
+        $controller = [string] (Get-ProofValue -InputObject $allocation -Name 'diskControllerType' -Default '')
+        if ($controller -inotin @('SCSI', 'NVMe')) {
+            throw 'Een toewijzing in het plan noemt geen schijfcontroller (SCSI of NVMe).'
+        }
+        $controller = if ($controller -ieq 'NVMe') { 'NVMe' } else { 'SCSI' }
+        $conservativePrice = Get-ProofValue -InputObject $allocation -Name 'conservativePricePerHour'
         $count = [int] (Get-ProofValue -InputObject $allocation -Name 'vms' -Default 0)
         for ($copy = 0; $copy -lt $count; $copy++) {
             $index++
@@ -263,18 +273,23 @@ function ConvertFrom-ProofPlan {
                 VCpus = [int] (Get-ProofValue -InputObject $allocation -Name 'vCpus' -Default 0)
                 SubnetId = $subnet
                 ResourceGroup = $group
+                Image = $image
+                DiskController = $controller
                 PricePerHour = [decimal] (
                     Get-ProofValue -InputObject $allocation -Name 'expectedPricePerHour' -Default 0)
+                ConservativePricePerHour = $(if ($null -ne $conservativePrice) { [decimal] $conservativePrice } else { $null })
             })
         }
     }
 
+    $conservativeCost = Get-ProofValue -InputObject $plan -Name 'conservativeCost'
     return [pscustomobject]@{
         Outcome = $outcome
         RequiredVms = [int] (Get-ProofValue -InputObject $plan -Name 'requiredVms' -Default 0)
         TotalVms = [int] (Get-ProofValue -InputObject $plan -Name 'totalVms' -Default 0)
         ShortfallVms = [int] (Get-ProofValue -InputObject $plan -Name 'shortfallVms' -Default 0)
         ExpectedCost = [decimal] (Get-ProofValue -InputObject $plan -Name 'expectedCost' -Default 0)
+        ConservativeCost = $(if ($null -ne $conservativeCost) { [decimal] $conservativeCost } else { $null })
         Currency = [string] (Get-ProofValue -InputObject $plan -Name 'currency' -Default '')
         Vms = @($vms)
     }
@@ -451,6 +466,29 @@ function New-ProofPassword {
     return -join $characters
 }
 
+function ConvertTo-ProofImageReference {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Image
+    )
+
+    # The proof creates its VMs from a Marketplace image: publisher:offer:sku:version.
+    # The text of a wrong value is not repeated, because the message can reach the
+    # public log.
+    $pattern = '^(?<publisher>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<offer>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<sku>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<version>[A-Za-z0-9][A-Za-z0-9._-]{0,31})$'
+    if ($Image -notmatch $pattern) {
+        throw 'Een image heeft de vorm uitgever:aanbod:sku:versie (een Marketplace-URN).'
+    }
+    return [ordered]@{
+        publisher = $Matches['publisher']
+        offer = $Matches['offer']
+        sku = $Matches['sku']
+        version = $Matches['version']
+    }
+}
+
 function New-ProofVmParametersJson {
     [CmdletBinding()]
     param(
@@ -464,6 +502,16 @@ function New-ProofVmParametersJson {
         [System.Collections.IDictionary] $Tags
     )
 
+    # The image and the disk controller come from the plan, never from a default:
+    # a VM that silently ran another image than the plan chose would hide exactly
+    # the mismatch that this proof looks for.
+    $controller = [string] (Get-ProofValue -InputObject $Vm -Name 'DiskController' -Default '')
+    if ($controller -cnotin @('SCSI', 'NVMe')) {
+        throw 'Een VM heeft geen schijfcontroller (SCSI of NVMe).'
+    }
+    $image = ConvertTo-ProofImageReference -Image (
+        [string] (Get-ProofValue -InputObject $Vm -Name 'Image' -Default ''))
+
     $document = [ordered]@{
         '$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
         contentVersion = '1.0.0.0'
@@ -473,6 +521,8 @@ function New-ProofVmParametersJson {
             zone = @{ value = $Vm.Zone }
             vmSize = @{ value = $Vm.VmSize }
             subnetId = @{ value = $Vm.SubnetId }
+            imageReference = @{ value = $image }
+            diskControllerType = @{ value = $controller }
             adminPassword = @{ value = $Password }
             tags = @{ value = $Tags }
         }
@@ -530,11 +580,17 @@ function Format-ProofSummary {
         "**Uitkomst: $verdict.** $ready van de $required gevraagde VM's stonden klaar " +
         "na $(@($State.Rounds).Count) ronde(n). Geraamde kosten: hoogstens " +
         "$($State.EstimatedCost.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)) USD " +
-        "(de VM's tellen tot het opruimen klaar was).")
+        "(voorzichtig geraamd tegen het tarief van Windows-compute; de VM's tellen tot het opruimen klaar was).")
     $lines.Add('')
     $lines.Add('## Eisen en netwerken')
     $lines.Add('')
     $lines.Add('- Per VM: 4 vCPU en 16 GiB geheugen, geen GPU. Geen maat, regio of zone is opgegeven.')
+    $stateImage = [string] (Get-ProofValue -InputObject $State -Name 'Image' -Default '')
+    if ($stateImage) {
+        $lines.Add(
+            "- Image: $stateImage. Of een VM SCSI of NVMe krijgt, volgt uit de image en de maat; " +
+            'niemand kiest dat.')
+    }
     $lines.Add(
         "- Aangewezen testnetwerken (een subnet per regio): $(@($State.RegionsUsed).Count) regio's: " +
         ($State.RegionsUsed -join ', ') + '.')
@@ -568,13 +624,30 @@ function Format-ProofSummary {
                 "Let op: de VM's zijn niet aangevraagd van goedkoop naar duur. De uurprijs staat in $($round.Currency)."
             }))
         $lines.Add('')
-        $lines.Add('| VM | Regio | Zone | Maat | Uurprijs | Uitkomst | Seconden | Foutklasse | Foutcode |')
-        $lines.Add('|---|---|---|---|---|---|---|---|---|')
+        $withController = @($round.Results | Where-Object {
+            [string] (Get-ProofValue -InputObject $_ -Name 'DiskController' -Default '')
+        })
+        if ($withController.Count -gt 0) {
+            $scsi = @($withController | Where-Object { $_.DiskController -eq 'SCSI' })
+            $nvme = @($withController | Where-Object { $_.DiskController -eq 'NVMe' })
+            $scsiReady = @($scsi | Where-Object { $_.Status -eq 'geslaagd' }).Count
+            $nvmeReady = @($nvme | Where-Object { $_.Status -eq 'geslaagd' }).Count
+            $lines.Add(
+                "Schijfcontrollers, bepaald door de image en de maat: SCSI $($scsi.Count) VM's " +
+                "($scsiReady geslaagd), NVMe $($nvme.Count) VM's ($nvmeReady geslaagd).")
+            $lines.Add('')
+        }
+        $lines.Add('| VM | Regio | Zone | Maat | Schijfcontroller | Uurprijs | Uitkomst | Seconden | Foutklasse | Foutcode |')
+        $lines.Add('|---|---|---|---|---|---|---|---|---|---|')
         foreach ($result in @($round.Results)) {
             $zone = if ($result.Zone -eq 'none') { 'geen' } else { $result.Zone }
             $price = ([decimal] $result.PricePerHour).ToString('0.0000', [System.Globalization.CultureInfo]::InvariantCulture)
+            $controller = [string] (Get-ProofValue -InputObject $result -Name 'DiskController' -Default '')
+            if (-not $controller) {
+                $controller = '-'
+            }
             $lines.Add(
-                "| $($result.Name) | $($result.Region) | $zone | $($result.VmSize) | $price | " +
+                "| $($result.Name) | $($result.Region) | $zone | $($result.VmSize) | $controller | $price | " +
                 "$($result.Status) | $(Format-ProofSeconds -Seconds $result.Seconds) | " +
                 "$($result.Class) | $($result.Code) |")
         }
@@ -663,7 +736,9 @@ function New-ProofResult {
         Zone = $Vm.Zone
         VmSize = $Vm.VmSize
         ResourceGroup = $Vm.ResourceGroup
+        DiskController = [string] (Get-ProofValue -InputObject $Vm -Name 'DiskController' -Default '')
         PricePerHour = [decimal] $Vm.PricePerHour
+        ConservativePricePerHour = (Get-ProofValue -InputObject $Vm -Name 'ConservativePricePerHour')
         Status = $Status
         Seconds = $Seconds
         Class = $(if ($null -ne $Failure) { $Failure.Class } else { '' })
@@ -1147,13 +1222,19 @@ function Invoke-ProofRounds {
             $notes.Add("Ronde ${number}: het plan zou boven de grens van $MaxTotalVms VM's uitkomen (geslaagde en onbekende VM's en de ruimte voor de beleidstest meegeteld); de proef stopt.")
             break
         }
-        if ($costSoFar + $proofPlan.ExpectedCost -gt $MaxPlanCost) {
+        # The guard counts the conservative cost (the rate of Windows compute) when
+        # the plan has one that is higher than the expected cost.
+        $planCost = $proofPlan.ExpectedCost
+        if ($null -ne $proofPlan.ConservativeCost -and $proofPlan.ConservativeCost -gt $planCost) {
+            $planCost = $proofPlan.ConservativeCost
+        }
+        if ($costSoFar + $planCost -gt $MaxPlanCost) {
             $notes.Add("Ronde ${number}: de geraamde prijs van alle plannen samen ligt boven de grens van de proef; de proef stopt.")
             break
         }
 
         $planned += $proofPlan.Vms.Count
-        $costSoFar += $proofPlan.ExpectedCost
+        $costSoFar += $planCost
         $results = @(& $RunVms $proofPlan.Vms)
         $round.Results = $results
         $ready += @($results | Where-Object { $_.Status -eq 'geslaagd' }).Count
@@ -1224,6 +1305,9 @@ function Invoke-ProofPolicyTest {
 
         [Parameter(Mandatory)]
         [string] $Password,
+
+        [Parameter(Mandatory)]
+        [string] $Image,
 
         [ValidateRange(0, 300)]
         [int] $PollSeconds = 15
@@ -1297,6 +1381,8 @@ function Invoke-ProofPolicyTest {
             VCpus = 2
             SubnetId = $item.SubnetId
             ResourceGroup = $item.ResourceGroup
+            Image = $Image
+            DiskController = 'SCSI'
             PricePerHour = [decimal] 0
         }
         $result = @(Invoke-ProofVmRound `
@@ -1507,6 +1593,9 @@ function Get-ProofCostEstimate {
     # A VM that was created costs its hourly price from the start of its round
     # until the end given by the caller (the proof gives the end of the
     # cleanup, so the estimate is an upper bound). A refused VM costs nothing.
+    # The price is the conservative one (the rate of Windows compute) when the plan
+    # has it and it is higher: whether a Windows 11 VM with the licence type
+    # Windows_Client pays the Windows meter is not settled in the documentation.
     # [math]::Max(0, 0.08) picks the integer overload and returns 0, so the
     # hours are clamped with a comparison.
     $total = [decimal] 0
@@ -1517,7 +1606,12 @@ function Get-ProofCostEstimate {
         }
         foreach ($result in @($round.Results)) {
             if ($result.Status -eq 'geslaagd') {
-                $total += [decimal] $result.PricePerHour * [decimal] $hours
+                $price = [decimal] $result.PricePerHour
+                $conservative = Get-ProofValue -InputObject $result -Name 'ConservativePricePerHour'
+                if ($null -ne $conservative -and [decimal] $conservative -gt $price) {
+                    $price = [decimal] $conservative
+                }
+                $total += $price * [decimal] $hours
             }
         }
     }
@@ -1528,6 +1622,7 @@ Export-ModuleMember -Function @(
     'Add-ProofCatalogExclusion',
     'Assert-ProofAccess',
     'ConvertFrom-ProofPlan',
+    'ConvertTo-ProofImageReference',
     'Format-ProofSummary',
     'Get-ProofAllowedLocations',
     'Get-ProofCostEstimate',

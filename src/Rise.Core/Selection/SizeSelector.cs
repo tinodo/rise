@@ -12,6 +12,7 @@ public enum SizeRejectionReason
     GpuMissing,
     GpuFamilyNotSupported,
     NvmeOnly,
+    ScsiOnly,
     NoPremiumDisk,
     Retired,
     Burstable,
@@ -160,6 +161,13 @@ public static class SizeSelector
             && !size.SupportsScsi)
         {
             return SizeRejectionReason.NvmeOnly;
+        }
+
+        if (!requirements.ImageSupportsScsi
+            && size.SupportsScsi
+            && !size.SupportsNvme)
+        {
+            return SizeRejectionReason.ScsiOnly;
         }
 
         if (requirements.RequirePremiumDisk && !size.PremiumIo)

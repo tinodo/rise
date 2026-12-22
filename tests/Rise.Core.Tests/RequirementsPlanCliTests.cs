@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Rise.Plan;
 
@@ -13,6 +14,8 @@ public sealed class RequirementsPlanCliTests
         "requirements-demo");
 
     private const string SampleSubscription = "00000000-0000-0000-0000-000000000101";
+
+    private const string SampleImage = "MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest";
 
     [TestMethod]
     public void RisePlan_Requirements_ChoosesSizesZonesAndRegionsItself()
@@ -64,6 +67,118 @@ public sealed class RequirementsPlanCliTests
         StringAssert.Contains(output, "in de volgorde waarin RISE de VM's aanvraagt: de goedkoopste eerst");
         StringAssert.Contains(output, "northeurope");
         StringAssert.Contains(output, "Wat blijft er over als een domein helemaal uitvalt");
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_NamesTheImageAndTheDiskControllerOfEveryAllocation()
+    {
+        var json = Run("--format", "json");
+        Assert.AreEqual(0, json.ExitCode, json.Error);
+        using var document = JsonDocument.Parse(json.Output);
+        var allocations = document.RootElement.GetProperty("allocations").EnumerateArray().ToArray();
+        Assert.IsTrue(allocations.Length > 0);
+        Assert.IsTrue(allocations.All(item =>
+            item.GetProperty("image").GetString() == SampleImage));
+        Assert.IsTrue(allocations.All(item =>
+            item.GetProperty("diskControllerType").GetString() == "SCSI"));
+
+        var text = Run();
+        Assert.AreEqual(0, text.ExitCode, text.Error);
+        StringAssert.Contains(text.Output, "Aangewezen images");
+        StringAssert.Contains(text.Output, SampleImage + ": schijfcontrollers SCSI en NVMe.");
+        StringAssert.Contains(text.Output, "Regio | Maat | Zone | VM's | Uurprijs | Schijfcontroller");
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_TheImageAloneDecidesWhetherNvmeOnlySizesFit()
+    {
+        var folder = CopySampleCatalog();
+        try
+        {
+            MakeEverySizeNvmeOnly(folder);
+            var images = Path.Combine(folder, "images.json");
+
+            File.WriteAllText(images, ImageFacts("SCSI"));
+            var scsiOnly = Run(["--catalog-dir", folder, "--format", "json"], replaceCatalog: true);
+            Assert.AreEqual(0, scsiOnly.ExitCode, scsiOnly.Error);
+            using (var document = JsonDocument.Parse(scsiOnly.Output))
+            {
+                Assert.AreEqual("infeasible", document.RootElement.GetProperty("outcome").GetString());
+                Assert.AreEqual(0, document.RootElement.GetProperty("allocations").GetArrayLength());
+            }
+
+            File.Delete(images);
+            var noImage = Run(["--catalog-dir", folder, "--format", "json"], replaceCatalog: true);
+            Assert.AreEqual(0, noImage.ExitCode, noImage.Error);
+            using (var document = JsonDocument.Parse(noImage.Output))
+            {
+                Assert.AreEqual("infeasible", document.RootElement.GetProperty("outcome").GetString());
+            }
+
+            foreach (var controllers in new[] { "NVMe", "SCSI, NVMe" })
+            {
+                File.WriteAllText(images, ImageFacts(controllers));
+                var nvme = Run(["--catalog-dir", folder, "--format", "json"], replaceCatalog: true);
+                Assert.AreEqual(0, nvme.ExitCode, nvme.Error);
+                using var document = JsonDocument.Parse(nvme.Output);
+                Assert.AreEqual("feasibleWithTarget", document.RootElement.GetProperty("outcome").GetString(), controllers);
+                var allocations = document.RootElement.GetProperty("allocations").EnumerateArray().ToArray();
+                Assert.IsTrue(allocations.Length > 0, controllers);
+                Assert.IsTrue(
+                    allocations.All(item => item.GetProperty("diskControllerType").GetString() == "NVMe"),
+                    controllers);
+            }
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [DataRow("imageSupportsNvme", "true")]
+    [DataRow("imageSupportsScsi", "false")]
+    public void RisePlan_Requirements_RefusesAHumanChoiceOfDiskController(
+        string field,
+        string value)
+    {
+        var text = File.ReadAllText(Path.Combine(Sample, "requirements.json"));
+        var changed = text.Replace(
+            "\"requiredVms\": 60,",
+            $"\"requiredVms\": 60, \"{field}\": {value},",
+            StringComparison.Ordinal);
+
+        var (exitCode, output, error) = RunWithChangedFile(
+            "requirements.json",
+            changed);
+
+        Assert.AreEqual(2, exitCode);
+        Assert.AreEqual(string.Empty, output);
+        StringAssert.Contains(error, field);
+        StringAssert.Contains(error, "blijkt uit het image zelf");
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_UnknownDiskControllerInTheImageFacts_IsRefused()
+    {
+        var folder = CopySampleCatalog();
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, "images.json"), ImageFacts("IDE"));
+
+            var (exitCode, output, error) = Run(
+                ["--catalog-dir", folder],
+                replaceCatalog: true);
+
+            Assert.AreEqual(2, exitCode);
+            Assert.AreEqual(string.Empty, output);
+            StringAssert.Contains(error, "images.json");
+            StringAssert.Contains(error, "IDE");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
     }
 
     [TestMethod]
@@ -340,6 +455,34 @@ public sealed class RequirementsPlanCliTests
         }
 
         return folder;
+    }
+
+    private static string ImageFacts(string controllers)
+    {
+        return JsonSerializer.Serialize(new[]
+        {
+            new
+            {
+                reference = SampleImage,
+                features = new[] { new { name = "DiskControllerTypes", value = controllers } },
+            },
+        });
+    }
+
+    private static void MakeEverySizeNvmeOnly(string catalog)
+    {
+        var files = Directory.EnumerateFiles(catalog, "skus.json", SearchOption.AllDirectories).ToArray();
+        Assert.IsTrue(files.Length > 0);
+        foreach (var file in files)
+        {
+            var text = File.ReadAllText(file);
+            var changed = Regex.Replace(
+                text,
+                "(\"name\": \"DiskControllerTypes\",\\s*\"value\": )\"SCSI\"",
+                "$1\"NVMe\"");
+            Assert.AreNotEqual(text, changed, file);
+            File.WriteAllText(file, changed);
+        }
     }
 
     private static string Manifest(

@@ -8,7 +8,6 @@
   "requireGeneration2": true,
   "requireTrustedLaunch": true,
   "requireX64": true,
-  "imageSupportsNvme": false,
   "fairness": {
     "excludeBurstable": true,
     "minimumSeriesVersion": 4,

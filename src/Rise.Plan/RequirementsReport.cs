@@ -23,7 +23,8 @@ public sealed record RequirementsReport(
             input.Quotas,
             input.Prices,
             subnetReserveMinimumIps: input.BudgetSettings.SubnetReserveMinimumIps,
-            subnetReservePercent: input.BudgetSettings.SubnetReservePercent);
+            subnetReservePercent: input.BudgetSettings.SubnetReservePercent,
+            images: input.Images);
         var (candidates, budgets) = PlanInputBuilder.Build(
             set,
             input.Quotas,
@@ -89,6 +90,27 @@ public static class RequirementsReportFormatter
                 + $"{subnet.EgressPath}; {DutchProof(subnet.Proof)}; "
                 + $"{Integer(subnet.UsableIpAddresses(input.BudgetSettings.SubnetReserveMinimumIps, input.BudgetSettings.SubnetReservePercent))} "
                 + "adressen bruikbaar.");
+        }
+
+        writer.WriteLine();
+        writer.WriteLine("Aangewezen images");
+        if (input.Images is not { Count: > 0 })
+        {
+            writer.WriteLine(
+                "- Geen image aangewezen: RISE neemt alleen SCSI aan, zoals Azure doet bij een image "
+                + "zonder NVMe-label. Wijs een image aan met tools\\Collect-AzureCatalog.ps1 -ImageReference.");
+        }
+        else
+        {
+            foreach (var image in input.Images)
+            {
+                writer.WriteLine(
+                    $"- {ShortImage(image.Reference)}: schijfcontrollers "
+                    + (image.SupportsScsi && image.SupportsNvme
+                        ? "SCSI en NVMe"
+                        : image.SupportsNvme ? "alleen NVMe" : "alleen SCSI")
+                    + ".");
+            }
         }
 
         writer.WriteLine();
@@ -172,13 +194,14 @@ public static class RequirementsReportFormatter
 
             writer.WriteLine();
             writer.WriteLine("Verdeling, in de volgorde waarin RISE de VM's aanvraagt: de goedkoopste eerst");
-            writer.WriteLine("Regio | Maat | Zone | VM's | Uurprijs");
+            writer.WriteLine("Regio | Maat | Zone | VM's | Uurprijs | Schijfcontroller");
             foreach (var item in plan.Allocations)
             {
                 writer.WriteLine(
                     $"{item.Candidate.Region} | {item.Candidate.VmSizeName} | "
                     + $"{DutchZone(item.Candidate.Zone)} | {Integer(item.Vms)} | "
-                    + $"{Decimal(item.Candidate.ExpectedPricePerHour, 4)}");
+                    + $"{Decimal(item.Candidate.ExpectedPricePerHour, 4)} | "
+                    + item.Candidate.DiskController);
             }
         }
 
@@ -253,6 +276,10 @@ public static class RequirementsReportFormatter
                 vms = item.Vms,
                 expectedPricePerHour = item.Candidate.ExpectedPricePerHour,
                 conservativePricePerHour = item.Candidate.ConservativePricePerHour,
+                image = item.Candidate.ImageReference.Length == 0
+                    ? null
+                    : item.Candidate.ImageReference,
+                diskControllerType = item.Candidate.DiskController,
             }),
             summaries = report.Candidates.Summaries,
             excluded = report.Candidates.Exclusions
@@ -276,6 +303,18 @@ public static class RequirementsReportFormatter
         {
             writer.WriteLine($"- {group.Key}: {Integer(group.Sum(item => item.Vms))} VM's");
         }
+    }
+
+    private static string ShortImage(string reference)
+    {
+        // A gallery image is a resource ID with the subscription in it: the
+        // report shows the gallery, the definition and the version only.
+        const string galleries = "/galleries/";
+        var index = reference.IndexOf(galleries, StringComparison.OrdinalIgnoreCase);
+        return reference.StartsWith("/subscriptions/", StringComparison.OrdinalIgnoreCase)
+            && index >= 0
+            ? "..." + reference[index..]
+            : reference;
     }
 
     private static string DutchOutcome(CandidatePlan plan)
@@ -368,6 +407,7 @@ public static class RequirementsReportFormatter
             CandidateExclusionReason.NoRegionalQuota => "geen regionale vCPU-quota",
             CandidateExclusionReason.NoFamilyQuota => "geen quota voor de maatfamilie",
             CandidateExclusionReason.NoPrice => "geen uurprijs bekend",
+            CandidateExclusionReason.NoCompatibleImage => "geen van de aangewezen images past bij de schijfcontroller van deze maat",
             _ => reason.ToString(),
         };
     }

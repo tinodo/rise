@@ -92,7 +92,9 @@ public sealed record PlanCandidate
         string egressPath,
         bool egressEnvelopeKnown,
         IEnumerable<BudgetUse> uses,
-        string? vmSizeName = null)
+        string? vmSizeName = null,
+        string? imageReference = null,
+        string diskController = "SCSI")
     {
         ArgumentNullException.ThrowIfNull(evidence);
         ArgumentNullException.ThrowIfNull(uses);
@@ -110,6 +112,11 @@ public sealed record PlanCandidate
         {
             throw new ArgumentOutOfRangeException(
                 nameof(conservativePricePerHour));
+        }
+
+        if (diskController is not ("SCSI" or "NVMe"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(diskController));
         }
 
         Id = Normalization.RequiredText(id, nameof(id));
@@ -133,6 +140,8 @@ public sealed record PlanCandidate
         VmSizeName = string.IsNullOrWhiteSpace(vmSizeName)
             ? VmSize
             : vmSizeName.Trim();
+        ImageReference = imageReference?.Trim() ?? string.Empty;
+        DiskController = diskController;
     }
 
     public string Id { get; }
@@ -177,6 +186,16 @@ public sealed record PlanCandidate
 
     public IReadOnlyList<BudgetUse> Uses { get; }
 
+    /// <summary>
+    /// The image that the VM runs, as the plan names it: a marketplace URN
+    /// or the resource ID of a gallery image. Empty when no image is
+    /// designated.
+    /// </summary>
+    public string ImageReference { get; }
+
+    /// <summary>The disk controller that the VM asks for: SCSI or NVMe.</summary>
+    public string DiskController { get; }
+
     internal string CohortKey => FormattableString.Invariant(
         $"{Region}|{VmSize}");
 
@@ -199,6 +218,8 @@ public sealed record PlanCandidate
             && NeedsCanary == other.NeedsCanary
             && EgressPath == other.EgressPath
             && EgressEnvelopeKnown == other.EgressEnvelopeKnown
+            && ImageReference == other.ImageReference
+            && DiskController == other.DiskController
             && Uses.OrderBy(use => use.BudgetId, StringComparer.Ordinal)
                 .SequenceEqual(
                     other.Uses.OrderBy(

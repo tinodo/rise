@@ -100,6 +100,45 @@ public sealed class SizeSelectorTests
     }
 
     [TestMethod]
+    public void Evaluate_ImageThatSupportsOnlyNvme_RejectsScsiOnlySizesAndKeepsTheOthers()
+    {
+        var requirements = new WorkloadRequirements(
+            4,
+            8,
+            16,
+            32,
+            imageSupportsNvme: true,
+            imageSupportsScsi: false);
+
+        Assert.AreEqual(
+            SizeRejectionReason.ScsiOnly,
+            SizeSelector.Evaluate(
+                requirements,
+                SelectionTestData.Size(),
+                SizeClassification.Default));
+        Assert.IsNull(SizeSelector.Evaluate(
+            requirements,
+            SelectionTestData.Size(scsi: false, nvme: true),
+            SizeClassification.Default));
+        Assert.IsNull(SizeSelector.Evaluate(
+            requirements,
+            SelectionTestData.Size(scsi: true, nvme: true),
+            SizeClassification.Default));
+    }
+
+    [TestMethod]
+    public void Requirements_ImageWithoutAnyDiskController_IsRefused()
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => new WorkloadRequirements(
+            4,
+            8,
+            16,
+            32,
+            imageSupportsNvme: false,
+            imageSupportsScsi: false));
+    }
+
+    [TestMethod]
     public void Evaluate_RelaxedPlatformRequirements_AcceptsOlderSizes()
     {
         var requirements = new WorkloadRequirements(

@@ -17,6 +17,7 @@ Two ways to start it:
 It saves, in the layout that `rise-plan --catalog-dir` reads:
 
   <OutputDirectory>\subnets.json                           region and addresses of the designated subnets (mode 1)
+  <OutputDirectory>\images.json                            the disk controllers of the designated images (-ImageReference); absent without it
   <OutputDirectory>\<subscriptionId>\<region>\skus.json    VM sizes, zones and the restrictions of the subscription
   <OutputDirectory>\<subscriptionId>\<region>\usages.json  vCPU quota: the regional total and one row per VM family
   <OutputDirectory>\prices\<region>.json                   hourly retail prices of VM sizes (public API, no sign-in)
@@ -24,7 +25,7 @@ It saves, in the layout that `rise-plan --catalog-dir` reads:
 
 The script writes only into a folder that is new, empty, or holds the output of an
 earlier run (its incomplete.txt or collected.json). It first removes what that earlier
-run left (subnets.json, collected.json, prices\ and the subscription folders), so that
+run left (subnets.json, images.json, collected.json, prices\ and the subscription folders), so that
 nothing of an older run can mix with this one. Use one output folder per run; two runs
 at the same time in one folder are not supported. While it runs,
 <OutputDirectory>\incomplete.txt exists. rise-plan refuses a folder with that file.
@@ -46,11 +47,26 @@ Mode 2: one or more regions, for example swedencentral or "Sweden Central".
 .PARAMETER OutputDirectory
 A folder outside the repository.
 
+.PARAMETER ImageReference
+The images that the VMs will run, as a marketplace URN (publisher:offer:sku:version,
+for example MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest) or as the
+resource ID of a gallery image definition or image version. The script reads the
+features of every image from Azure and saves the disk controllers (SCSI, NVMe) that
+the image supports. A person never says whether an image supports NVMe: the image
+decides which VM sizes it can run (rise-plan refuses that field in the requirements).
+The order is kept and is the order of preference: when more than one image fits a
+size, the first one is used. Without -ImageReference rise-plan assumes SCSI only.
+The log shows a marketplace URN and never the ID of a gallery image.
+
 .PARAMETER SkipPrices
 Leaves out the retail prices (rise-plan cannot select without prices).
 
 .EXAMPLE
 pwsh -File tools\Collect-AzureCatalog.ps1 -SubnetFile C:\work\subnets.json -OutputDirectory C:\work\catalog
+
+.EXAMPLE
+pwsh -File tools\Collect-AzureCatalog.ps1 -SubnetFile C:\work\subnets.json -OutputDirectory C:\work\catalog `
+    -ImageReference MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest
 
 .EXAMPLE
 pwsh -File tools\Collect-AzureCatalog.ps1 -SubscriptionId 00000000-0000-0000-0000-000000000000 `
@@ -71,6 +87,8 @@ param(
     [Parameter(Mandatory)]
     [string]$OutputDirectory,
 
+    [string[]]$ImageReference = @(),
+
     [switch]$SkipPrices
 )
 
@@ -81,6 +99,21 @@ $SkuApiVersion = '2021-07-01'
 $UsageApiVersion = '2025-04-01'
 $NetworkApiVersion = '2024-05-01'
 $PriceApiVersion = '2023-01-01-preview'
+
+# A marketplace URN, or the resource ID of a gallery image definition or image version.
+$MarketplaceUrnPattern = '^(?<publisher>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<offer>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<sku>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<version>[A-Za-z0-9][A-Za-z0-9._-]{0,31})$'
+$GalleryImagePattern = '(?i)^/subscriptions/(?<sub>[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/resourceGroups/(?<rg>[^/]+)/providers/Microsoft\.Compute/galleries/(?<gallery>[^/]+)/images/(?<definition>[^/]+)(?:/versions/(?<version>[^/]+))?$'
+
+# The order is kept: when more than one image fits a size, the first one wins.
+$seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$references = @($ImageReference | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } |
+    Where-Object { $_ -and $seen.Add($_) })
+foreach ($reference in $references) {
+    if ($reference -notmatch $MarketplaceUrnPattern -and $reference -notmatch $GalleryImagePattern) {
+        # The value is not repeated: it may hold a subscription ID, and the log can be public.
+        throw 'An -ImageReference is neither a marketplace URN (publisher:offer:sku:version) nor the resource ID of a gallery image definition or image version.'
+    }
+}
 
 $repositoryRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $output = [System.IO.Path]::GetFullPath($OutputDirectory)
@@ -141,6 +174,58 @@ function Invoke-AzGet([string]$Url, [string]$Subscription, [string]$What) {
     }
 
     throw "az rest failed for the $What request after $attempts attempts (exit code $LASTEXITCODE)."
+}
+
+function Invoke-AzShow([string[]]$Arguments, [string]$Subscription, [string]$What) {
+    # For the images. The error text of az is not shown: it can hold the ID of a
+    # gallery image, and the log can be public.
+    $attempts = 3
+    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+        $lines = & az @Arguments --subscription $Subscription --only-show-errors --output json 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            return ((@($lines | ForEach-Object { [string]$_ }) -join "`n") | ConvertFrom-Json -Depth 100)
+        }
+
+        if ($attempt -lt $attempts) {
+            Write-Host "az failed for the $What request (exit code $LASTEXITCODE); trying again in $(10 * $attempt) s."
+            Start-Sleep -Seconds (10 * $attempt)
+        }
+    }
+
+    throw "az failed for the $What request after $attempts attempts (exit code $LASTEXITCODE)."
+}
+
+function Get-ImageFacts([string]$Reference, [string]$Region, [string]$Subscription) {
+    # The features of an image say which disk controllers (SCSI, NVMe) it supports.
+    # They are saved as Azure gives them; rise-plan reads DiskControllerType and
+    # DiskControllerTypes (the documentation of a compute gallery and the metadata
+    # of a marketplace image use different names).
+    if ($Reference -match $MarketplaceUrnPattern) {
+        Write-Host "[image] $Reference"
+        $image = Invoke-AzShow @('vm', 'image', 'show', '--urn', $Reference, '--location', $Region) $Subscription 'marketplace image'
+    }
+    elseif ($Reference -match $GalleryImagePattern) {
+        # The ID holds a subscription: it is never printed.
+        $found = $Matches
+        Write-Host '[image] gallery image'
+        $image = Invoke-AzShow @(
+            'sig', 'image-definition', 'show',
+            '--resource-group', $found['rg'],
+            '--gallery-name', $found['gallery'],
+            '--gallery-image-definition', $found['definition']) $found['sub'] 'gallery image definition'
+    }
+    else {
+        throw 'An image reference is neither a marketplace URN nor the resource ID of a gallery image.'
+    }
+
+    $features = @()
+    if ($image.PSObject.Properties.Name -contains 'features' -and $null -ne $image.features) {
+        $features = @($image.features | ForEach-Object {
+            [ordered]@{ name = [string]$_.name; value = [string]$_.value }
+        })
+    }
+
+    return [ordered]@{ reference = $Reference; features = $features }
 }
 
 function Invoke-PriceGet([string]$Url) {
@@ -267,7 +352,7 @@ $marker = Join-Path $output 'incomplete.txt'
 Save-Text $marker 'A run of Collect-AzureCatalog.ps1 is in progress or was interrupted.'
 
 # Remove what an earlier run left, so that nothing of an older run can mix with this one.
-foreach ($name in 'subnets.json', 'collected.json') {
+foreach ($name in 'subnets.json', 'images.json', 'collected.json') {
     Remove-Item -LiteralPath (Join-Path $output $name) -Force -ErrorAction SilentlyContinue
 }
 
@@ -283,6 +368,16 @@ Get-ChildItem -LiteralPath $output -Directory |
 $manifestPath = Join-Path $output 'collected.json'
 if ($facts.Count -gt 0) {
     Save-Text (Join-Path $output 'subnets.json') (ConvertTo-Json -InputObject $facts.ToArray() -Depth 10)
+}
+
+# The images are read first: a wrong or unreadable image stops the run before the slow part.
+$images = New-Object System.Collections.Generic.List[object]
+foreach ($reference in $references) {
+    $images.Add((Get-ImageFacts $reference $targets[0].Region $targets[0].Subscription))
+}
+
+if ($images.Count -gt 0) {
+    Save-Text (Join-Path $output 'images.json') (ConvertTo-Json -InputObject $images.ToArray() -Depth 10)
 }
 
 $collected = New-Object System.Collections.Generic.List[object]

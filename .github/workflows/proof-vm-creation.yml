@@ -19,6 +19,11 @@ on:
         required: true
         default: northeurope,westeurope,swedencentral,germanywestcentral,francecentral,uksouth,switzerlandnorth,norwayeast
         type: string
+      image:
+        description: Het Windows 11-image van de VM's, als Marketplace-URN (uitgever:aanbod:sku:versie). Of een VM SCSI of NVMe krijgt, volgt uit dit image en de maat; niemand kiest dat.
+        required: true
+        default: MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest
+        type: string
       inject_quota_failure:
         description: Laat de catalogus meer quota claimen dan er is, om te zien hoe RISE een weigering opvangt.
         required: true
@@ -57,6 +62,7 @@ jobs:
         env:
           RISE_PROOF_REQUIRED_VMS: ${{ inputs.required_vms }}
           RISE_PROOF_REGIONS: ${{ inputs.regions }}
+          RISE_PROOF_IMAGE: ${{ inputs.image }}
         run: |
           $vms = 0
           if (-not [int]::TryParse($env:RISE_PROOF_REQUIRED_VMS, [ref] $vms) -or $vms -lt 1 -or $vms -gt 14) {
@@ -64,6 +70,7 @@ jobs:
           }
           Import-Module ./deploy/lib/RiseProof.psm1 -Force
           [void] (Get-ProofRegionList -Regions $env:RISE_PROOF_REGIONS)
+          [void] (ConvertTo-ProofImageReference -Image $env:RISE_PROOF_IMAGE)
 
       - name: Set up .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -116,12 +123,14 @@ jobs:
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           RISE_PROOF_REQUIRED_VMS: ${{ inputs.required_vms }}
           RISE_PROOF_REGIONS: ${{ inputs.regions }}
+          RISE_PROOF_IMAGE: ${{ inputs.image }}
           RISE_PROOF_INJECT: ${{ inputs.inject_quota_failure }}
           RISE_PROOF_SKIP_POLICY: ${{ inputs.skip_policy_test }}
         run: |
           ./deploy/proofs/Invoke-VmCreationProof.ps1 `
             -RequiredVms ([int] $env:RISE_PROOF_REQUIRED_VMS) `
             -Regions $env:RISE_PROOF_REGIONS `
+            -Image $env:RISE_PROOF_IMAGE `
             -InjectQuotaFailure:([bool]::Parse($env:RISE_PROOF_INJECT)) `
             -SkipPolicyTest:([bool]::Parse($env:RISE_PROOF_SKIP_POLICY))
 

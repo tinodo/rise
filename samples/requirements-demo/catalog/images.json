@@ -1,0 +1,8 @@
+[
+  {
+    "reference": "MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest",
+    "features": [
+      { "name": "DiskControllerTypes", "value": "SCSI, NVMe" }
+    ]
+  }
+]

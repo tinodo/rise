@@ -10,11 +10,13 @@ Initialize-TestRuntime
 
 $script:Repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $script:TestSubscription = '00000000-0000-0000-0000-000000000123'
+$script:TestImage = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'
 $script:Utf8 = [System.Text.UTF8Encoding]::new($false)
 
 function Reset-ProofFake {
     $global:PROOF_FAKE = @{
         Calls = [System.Collections.Generic.List[object]]::new()
+        Documents = [System.Collections.Generic.List[object]]::new()
         Groups = @{}
         Deployments = @{}
         Behavior = { param($Parameters) @{ Outcome = 'Succeeded' } }
@@ -95,12 +97,15 @@ function global:az {
             $group = Get-FakeOption -Words $words -Name '--resource-group'
             $name = Get-FakeOption -Words $words -Name '--name'
             $document = (Get-FakeOption -Words $words -Name '--parameters') | ConvertFrom-Json
+            $fake.Documents.Add($document)
             $parameters = @{
                 Name = $document.parameters.vmName.value
                 Region = $document.parameters.location.value
                 Zone = $document.parameters.zone.value
                 Size = $document.parameters.vmSize.value
                 Tags = $document.parameters.tags.value
+                DiskController = $document.parameters.diskControllerType.value
+                ImageSku = $document.parameters.imageReference.value.sku
             }
             $behavior = & $fake.Behavior $parameters
             if ($behavior.Outcome -eq 'SubmitFailure') {
@@ -237,7 +242,8 @@ function New-TestProofVm {
 
         [string] $Region = 'swedencentral',
         [string] $Zone = '1',
-        [string] $Size = 'Standard_D4s_v5'
+        [string] $Size = 'Standard_D4s_v5',
+        [string] $DiskController = 'SCSI'
     )
 
     return [pscustomobject]@{
@@ -250,7 +256,10 @@ function New-TestProofVm {
         VCpus = 4
         SubnetId = "/subscriptions/$script:TestSubscription/resourceGroups/rg-riseproof-r1a1-$Region/providers/Microsoft.Network/virtualNetworks/vnet-riseproof-$Region/subnets/snet-vms"
         ResourceGroup = "rg-riseproof-r1a1-$Region"
+        Image = $script:TestImage
+        DiskController = $DiskController
         PricePerHour = [decimal] 0.2
+        ConservativePricePerHour = [decimal] 0.4
     }
 }
 
@@ -261,22 +270,27 @@ function New-TestPlanJson {
         [object[]] $Allocations,
 
         [string] $Outcome = 'feasibleWithTarget',
-        [int] $Required = 4
+        [int] $Required = 4,
+        [object] $ConservativeCost = $null
     )
 
     $total = 0
     foreach ($allocation in $Allocations) {
         $total += [int] $allocation['vms']
     }
-    return ConvertTo-Json -Depth 8 -Compress -InputObject ([ordered]@{
+    $plan = [ordered]@{
         outcome = $Outcome
         requiredVms = $Required
         totalVms = [int] $total
         shortfallVms = 0
         currency = 'USD'
         expectedCost = 1.25
-        allocations = @($Allocations)
-    })
+    }
+    if ($null -ne $ConservativeCost) {
+        $plan['conservativeCost'] = $ConservativeCost
+    }
+    $plan['allocations'] = @($Allocations)
+    return ConvertTo-Json -Depth 8 -Compress -InputObject $plan
 }
 
 function New-TestAllocation {
@@ -289,7 +303,8 @@ function New-TestAllocation {
 
         [string] $Zone = '1',
         [int] $Vms = 2,
-        [decimal] $Price = 0.2
+        [decimal] $Price = 0.2,
+        [string] $DiskController = 'SCSI'
     )
 
     return [ordered]@{
@@ -302,6 +317,9 @@ function New-TestAllocation {
         vCpus = 4
         vms = $Vms
         expectedPricePerHour = $Price
+        conservativePricePerHour = $Price * 2
+        image = $script:TestImage
+        diskControllerType = $DiskController
     }
 }
 
@@ -388,24 +406,35 @@ Invoke-RiseTest -Name 'Proof: de aanwijzing is een bestand voor rise-plan en de 
     Assert-Equal 4 ([int] $parsed.vCpus.min) 'vier vCPU'
     Assert-Equal $false $parsed.gpu.required 'geen GPU'
     Assert-Equal '2027-01-31' $parsed.planningEnd 'de planningsdatum'
+    Assert-Equal 0.5 ([double] $parsed.billableHours) 'een halfuur facturering'
     Assert-True -Condition ($requirements -notmatch '(?i)Standard_|zone"|region"|location|westeurope|swedencentral') `
         -Message 'de eisen noemen geen maat, regio of zone'
+    Assert-True -Condition ($requirements -notmatch '(?i)nvme|scsi|imageSupports') `
+        -Message 'de eisen zeggen niets over schijfcontrollers: dat volgt uit de image'
 }
 
 Invoke-RiseTest -Name 'Proof: een plan wordt een lijst VM''s met doorlopende namen' -Action {
     $json = New-TestPlanJson -Allocations @(
         (New-TestAllocation -Region 'swedencentral' -Size 'Standard_D4s_v5' -Vms 2),
-        (New-TestAllocation -Region 'westeurope' -Size 'Standard_D4as_v5' -Zone 'none' -Vms 1)
-    ) -Required 3
+        (New-TestAllocation -Region 'westeurope' -Size 'Standard_D4as_v5' -Zone 'none' -Vms 1),
+        (New-TestAllocation -Region 'germanywestcentral' -Size 'Standard_D4as_v6' -Vms 1 -DiskController 'NVMe')
+    ) -Required 4
     $plan = ConvertFrom-ProofPlan -PlanJson $json -StartIndex 9
-    Assert-Equal 3 $plan.Vms.Count 'drie VM''s'
-    Assert-Equal 'riseproof-10,riseproof-11,riseproof-12' (
+    Assert-Equal 4 $plan.Vms.Count 'vier VM''s'
+    Assert-Equal 'riseproof-10,riseproof-11,riseproof-12,riseproof-13' (
         ($plan.Vms | ForEach-Object { $_.Name }) -join ','
     ) 'de namen gaan door vanaf de vorige ronde'
     Assert-Equal 'rg-riseproof-r1a1-swedencentral' $plan.Vms[0].ResourceGroup `
         'de groep volgt uit het subnet'
     Assert-Equal 'none' $plan.Vms[2].Zone 'een regionale VM heeft zone none'
     Assert-Equal 'feasibleWithTarget' $plan.Outcome 'de uitkomst van het plan'
+    Assert-Equal $script:TestImage $plan.Vms[0].Image 'de image komt uit het plan'
+    Assert-Equal 'SCSI,SCSI,NVMe' (($plan.Vms[1..3] | ForEach-Object { $_.DiskController }) -join ',') `
+        'de schijfcontroller komt uit het plan'
+    Assert-Equal 0.4 ([double] $plan.Vms[0].ConservativePricePerHour) 'de voorzichtige prijs komt uit het plan'
+    Assert-True -Condition ($null -eq $plan.ConservativeCost) -Message 'een plan zonder voorzichtige kosten blijft leeg'
+    $withCost = ConvertFrom-ProofPlan -StartIndex 0 -PlanJson (New-TestPlanJson -ConservativeCost 2.5 -Allocations @())
+    Assert-Equal 2.5 ([double] $withCost.ConservativeCost) 'de voorzichtige kosten van het plan'
     $refused = $false
     try {
         [void] (ConvertFrom-ProofPlan -StartIndex 0 -PlanJson (
@@ -418,15 +447,38 @@ Invoke-RiseTest -Name 'Proof: een plan wordt een lijst VM''s met doorlopende nam
         $refused = $true
     }
     Assert-True -Condition $refused -Message 'een toewijzing zonder subnet wordt geweigerd'
+
+    $valid = New-TestAllocation -Region 'swedencentral' -Size 'Standard_D4s_v5' -Vms 1
+    foreach ($case in @(
+        @{ Name = 'image'; Change = { param($a) $a.Remove('image') } },
+        @{ Name = 'image'; Change = { param($a) $a['image'] = '' } },
+        @{ Name = 'schijfcontroller'; Change = { param($a) $a.Remove('diskControllerType') } },
+        @{ Name = 'schijfcontroller'; Change = { param($a) $a['diskControllerType'] = 'IDE' } }
+    )) {
+        $broken = New-TestAllocation -Region 'swedencentral' -Size 'Standard_D4s_v5' -Vms 1
+        & $case.Change $broken
+        $message = ''
+        try {
+            [void] (ConvertFrom-ProofPlan -StartIndex 0 -PlanJson (New-TestPlanJson -Allocations @($broken) -Required 1))
+        }
+        catch {
+            $message = $_.Exception.Message
+        }
+        Assert-True -Condition ($message -like "*noemt geen $($case.Name)*") `
+            -Message "een toewijzing zonder $($case.Name) wordt geweigerd"
+    }
+    Assert-Equal 'SCSI' (@((ConvertFrom-ProofPlan -StartIndex 0 -PlanJson (New-TestPlanJson -Required 1 -Allocations @($valid))).Vms)[0].DiskController) `
+        'de geldige toewijzing blijft werken'
 }
 
-Invoke-RiseTest -Name 'Proof: de VM''s worden in de volgorde van het plan aangevraagd en de samenvatting toont de prijs' -Action {
+Invoke-RiseTest -Name 'Proof: de VM''s worden in de volgorde van het plan aangevraagd en de samenvatting toont de prijs en de schijfcontroller' -Action {
     $json = New-TestPlanJson -Allocations @(
         (New-TestAllocation -Region 'swedencentral' -Size 'Standard_D4as_v5' -Vms 2 -Price 0.184),
+        (New-TestAllocation -Region 'germanywestcentral' -Size 'Standard_D4as_v6' -Vms 1 -Price 0.196 -DiskController 'NVMe'),
         (New-TestAllocation -Region 'northeurope' -Size 'Standard_D4s_v4' -Vms 1 -Price 0.214)
-    ) -Required 3
+    ) -Required 4
     $plan = ConvertFrom-ProofPlan -PlanJson $json -StartIndex 0
-    Assert-Equal 'swedencentral,swedencentral,northeurope' (
+    Assert-Equal 'swedencentral,swedencentral,germanywestcentral,northeurope' (
         ($plan.Vms | ForEach-Object { $_.Region }) -join ','
     ) 'de volgorde van het plan is de volgorde van de aanvragen'
 
@@ -434,25 +486,27 @@ Invoke-RiseTest -Name 'Proof: de VM''s worden in de volgorde van het plan aangev
         param($Vms)
         [pscustomobject]@{
             Passed = $true
-            RequiredVms = 3
-            ReadyVms = 3
+            RequiredVms = 4
+            ReadyVms = 4
+            Image = $script:TestImage
             Rounds = @([pscustomobject]@{
                 Number = 1
-                RequiredVms = 3
+                RequiredVms = 4
                 PlanOutcome = 'feasibleWithTarget'
-                PlanTotalVms = 3
+                PlanTotalVms = 4
                 PlanCost = [decimal] 0.58
                 Currency = 'USD'
                 Exclusions = @()
                 Results = @($Vms | ForEach-Object {
                     [pscustomobject]@{
                         Name = $_.Name; Region = $_.Region; Zone = $_.Zone; VmSize = $_.VmSize
+                        DiskController = $_.DiskController
                         PricePerHour = $_.PricePerHour; Status = 'geslaagd'; Seconds = 10
                         Class = ''; Code = ''
                     }
                 })
             })
-            RegionsUsed = @('northeurope', 'swedencentral')
+            RegionsUsed = @('germanywestcentral', 'northeurope', 'swedencentral')
             RegionsDropped = @()
             InjectQuota = $false
             InjectedVCpus = 0
@@ -465,14 +519,33 @@ Invoke-RiseTest -Name 'Proof: de VM''s worden in de volgorde van het plan aangev
     $ordered = Format-ProofSummary -State (& $newState $plan.Vms)
     Assert-True -Condition ($ordered -like '*de goedkoopste eerst. De uurprijs staat in USD.*') `
         -Message 'de samenvatting zegt dat de goedkoopste eerst kwam'
-    Assert-True -Condition ($ordered -like '*| riseproof-01 | swedencentral | 1 | Standard_D4as_v5 | 0.1840 | geslaagd |*') `
-        -Message 'de eerste aanvraag is de goedkoopste, met de prijs erbij'
-    Assert-True -Condition ($ordered -like '*| riseproof-03 | northeurope | 1 | Standard_D4s_v4 | 0.2140 | geslaagd |*') `
+    Assert-True -Condition ($ordered -like '*| riseproof-01 | swedencentral | 1 | Standard_D4as_v5 | SCSI | 0.1840 | geslaagd |*') `
+        -Message 'de eerste aanvraag is de goedkoopste, met de schijfcontroller en de prijs erbij'
+    Assert-True -Condition ($ordered -like '*| riseproof-03 | germanywestcentral | 1 | Standard_D4as_v6 | NVMe | 0.1960 | geslaagd |*') `
+        -Message 'een NVMe-maat staat met zijn controller in de tabel'
+    Assert-True -Condition ($ordered -like '*| riseproof-04 | northeurope | 1 | Standard_D4s_v4 | SCSI | 0.2140 | geslaagd |*') `
         -Message 'de duurste aanvraag staat achteraan'
+    Assert-True -Condition ($ordered -like "*- Image: $script:TestImage. Of een VM SCSI of NVMe krijgt, volgt uit de image en de maat; niemand kiest dat.*") `
+        -Message 'de samenvatting noemt de image en zegt dat niemand de controller kiest'
+    Assert-True -Condition ($ordered -like '*bepaald door de image en de maat: SCSI 3 VM''s (3 geslaagd), NVMe 1 VM''s (1 geslaagd).*') `
+        -Message 'de samenvatting telt de VM''s per schijfcontroller'
 
-    $reversed = Format-ProofSummary -State (& $newState @($plan.Vms[2], $plan.Vms[0], $plan.Vms[1]))
+    $reversed = Format-ProofSummary -State (& $newState @($plan.Vms[3], $plan.Vms[0], $plan.Vms[1], $plan.Vms[2]))
     Assert-True -Condition ($reversed -like '*Let op: de VM''s zijn niet aangevraagd van goedkoop naar duur.*') `
         -Message 'een andere volgorde valt op in de samenvatting'
+
+    $old = & $newState $plan.Vms
+    $old.PSObject.Properties.Remove('Image')
+    foreach ($round in @($old.Rounds)) {
+        foreach ($result in @($round.Results)) {
+            $result.PSObject.Properties.Remove('DiskController')
+        }
+    }
+    $plain = Format-ProofSummary -State $old
+    Assert-True -Condition ($plain -notlike '*- Image:*' -and $plain -notlike '*Schijfcontrollers, bepaald*') `
+        -Message 'zonder image of controller blijven die regels weg'
+    Assert-True -Condition ($plain -like '*| Standard_D4as_v5 | - | 0.1840 | geslaagd |*') `
+        -Message 'een resultaat zonder controller toont een streepje'
 }
 
 Invoke-RiseTest -Name 'Proof: foutklassen volgen de volgorde van FailureClassifier' -Action {
@@ -555,7 +628,52 @@ Invoke-RiseTest -Name 'Proof: het wachtwoord is sterk en komt nergens in de tags
         'het wachtwoord staat precies een keer in het parameterbestand'
 }
 
-Invoke-RiseTest -Name 'Proof: het VM-sjabloon maakt geen openbaar adres en verwijdert NIC en schijf mee' -Action {
+Invoke-RiseTest -Name 'Proof: de image en de schijfcontroller van een VM komen uit het plan en nooit uit een standaardwaarde' -Action {
+    $tags = Get-ProofTags -RunTag 'r1a1' -DeleteAfter '2027-01-01'
+    $parsed = New-ProofVmParametersJson `
+        -Vm (New-TestProofVm -Name 'riseproof-01' -DiskController 'NVMe') `
+        -Password 'Pw-Voor-De-Test-9!aZ' `
+        -Tags $tags | ConvertFrom-Json
+    Assert-Equal 'MicrosoftWindowsDesktop' $parsed.parameters.imageReference.value.publisher 'de uitgever'
+    Assert-Equal 'windows-11' $parsed.parameters.imageReference.value.offer 'het aanbod'
+    Assert-Equal 'win11-25h2-ent' $parsed.parameters.imageReference.value.sku 'de sku'
+    Assert-Equal 'latest' $parsed.parameters.imageReference.value.version 'de versie'
+    Assert-Equal 'NVMe' $parsed.parameters.diskControllerType.value 'de schijfcontroller van het plan'
+
+    foreach ($change in @(
+        @{ Name = 'Image'; Value = '' },
+        @{ Name = 'Image'; Value = 'ubuntu' },
+        @{ Name = 'DiskController'; Value = '' },
+        @{ Name = 'DiskController'; Value = 'nvme' },
+        @{ Name = 'DiskController'; Value = 'IDE' }
+    )) {
+        $vm = New-TestProofVm -Name 'riseproof-01'
+        $vm.($change.Name) = $change.Value
+        $thrown = $null
+        try { [void] (New-ProofVmParametersJson -Vm $vm -Password 'Pw-Voor-De-Test-9!aZ' -Tags $tags) }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown) `
+            -Message "een VM met $($change.Name) '$($change.Value)' krijgt geen parameterbestand"
+    }
+
+    $secret = '0123456789abcdef0123456789abcdef'
+    foreach ($bad in @(
+        '',
+        'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent',
+        "a:b:c:$secret!",
+        "/subscriptions/$script:TestSubscription/resourceGroups/rg/providers/Microsoft.Compute/galleries/g/images/i/versions/1.0.0",
+        'a:b:c:latest:extra'
+    )) {
+        $thrown = $null
+        try { [void] (ConvertTo-ProofImageReference -Image $bad) }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown) -Message 'een ongeldige image wordt geweigerd'
+        Assert-True -Condition ($thrown -notlike "*$secret*" -and $thrown -notlike "*$script:TestSubscription*") `
+            -Message 'de melding herhaalt de invoer niet'
+    }
+}
+
+Invoke-RiseTest -Name 'Proof: het VM-sjabloon maakt een Windows 11-VM zonder openbaar adres en verwijdert NIC en schijf mee' -Action {
     $text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\proofs\vm.template.json'))
     $template = $text | ConvertFrom-Json
     $types = @($template.resources | ForEach-Object { $_.type })
@@ -569,6 +687,21 @@ Invoke-RiseTest -Name 'Proof: het VM-sjabloon maakt geen openbaar adres en verwi
         -Message 'het sjabloon bevat geen vaste regio'
     $vm = @($template.resources | Where-Object { $_.type -eq 'Microsoft.Compute/virtualMachines' })[0]
     Assert-Equal "[parameters('tags')]" $vm.tags 'de tags komen uit de parameter'
+    Assert-True -Condition ($text -match '"windowsConfiguration"' -and $text -notmatch '(?i)linuxConfiguration|ubuntu|canonical') `
+        -Message 'een Windows-VM, geen Linux'
+    Assert-Equal 'Windows_Client' $vm.properties.licenseType 'de licentie van Windows 11 als client'
+    Assert-Equal "[take(parameters('vmName'), 15)]" $vm.properties.osProfile.computerName `
+        'een Windows-computernaam is hoogstens 15 tekens'
+    Assert-Equal "[parameters('imageReference')]" $vm.properties.storageProfile.imageReference `
+        'de image komt uit de parameter'
+    Assert-Equal "[parameters('diskControllerType')]" $vm.properties.storageProfile.diskControllerType `
+        'de schijfcontroller komt uit de parameter'
+    foreach ($name in @('imageReference', 'diskControllerType')) {
+        Assert-True -Condition ($null -eq $template.parameters.$name.PSObject.Properties['defaultValue']) `
+            -Message "de parameter $name heeft geen standaardwaarde"
+    }
+    Assert-Equal 'SCSI,NVMe' (@($template.parameters.diskControllerType.allowedValues) -join ',') `
+        'alleen SCSI en NVMe zijn toegestaan'
 }
 
 Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goedkeuring en met vastgezette acties' -Action {
@@ -611,6 +744,11 @@ Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goe
         -Message 'het opruimen draait altijd'
     Assert-True -Condition ($text -match '(?s)\n  check:.*Get-ProofRegionList.*\n  vm-creation:') `
         -Message 'de invoer wordt gecontroleerd in de job vóór de goedkeuring'
+    Assert-True -Condition ($text -match '(?m)^      image:\s*$' -and $text -match '(?m)^        default: MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest\s*$') `
+        -Message 'het image is een invoer, met een Marketplace-URN als standaard'
+    Assert-True -Condition ($text -match '(?s)\n  check:.*ConvertTo-ProofImageReference.*\n  vm-creation:') `
+        -Message 'het image wordt gecontroleerd in de job vóór de goedkeuring'
+    Assert-True -Condition ($text -match '-Image \$env:RISE_PROOF_IMAGE') -Message 'het image gaat via een omgevingsvariabele naar de proef'
 }
 
 Invoke-RiseTest -Name 'Proof: Nederlandse tekst bevat de verboden woorden niet' -Action {
@@ -944,6 +1082,168 @@ Invoke-RiseTest -Name 'Collector: de prijs-API wordt na een 429 opnieuw geprobee
     Remove-Variable -Name PRICE_FAKE -Scope Global
 }
 
+Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een gallery-ID komt niet in het log of de melding' -Action {
+    $collector = Join-Path $script:Repository 'tools\Collect-AzureCatalog.ps1'
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($collector, [ref] $tokens, [ref] $parseErrors)
+    foreach ($name in 'Invoke-AzShow', 'Get-ImageFacts') {
+        $definition = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq $name
+        }, $true)
+        Assert-True -Condition ($null -ne $definition) -Message "$name staat in het script"
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    foreach ($name in 'MarketplaceUrnPattern', 'GalleryImagePattern') {
+        $assignment = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -eq "`$$name"
+        }, $true)
+        Assert-True -Condition ($null -ne $assignment) -Message "$name staat in het script"
+        . ([scriptblock]::Create($assignment.Extent.Text))
+    }
+
+    $originalAz = (Get-Command -Name az -CommandType Function).ScriptBlock
+    $global:IMAGE_FAKE = @{
+        Calls = [System.Collections.Generic.List[object]]::new()
+        Hosts = [System.Collections.Generic.List[string]]::new()
+        Sleeps = [System.Collections.Generic.List[int]]::new()
+        FailTimes = 0
+        Definition = @{
+            name = 'definitie'
+            features = @(
+                @{ name = 'SecurityType'; value = 'TrustedLaunchSupported' },
+                @{ name = 'DiskControllerType'; value = 'SCSI, NVMe' }
+            )
+        }
+    }
+    function global:az {
+        $fake = $global:IMAGE_FAKE
+        $words = @($args | ForEach-Object { [string] $_ })
+        $fake.Calls.Add($words)
+        $global:LASTEXITCODE = 0
+        if ($fake.FailTimes -gt 0) {
+            $fake.FailTimes--
+            $global:LASTEXITCODE = 1
+            return
+        }
+        switch (($words | Select-Object -First 3) -join ' ') {
+            'vm image show' {
+                @{
+                    name = '26100.1.1'
+                    features = @(
+                        @{ name = 'IsAcceleratedNetworkSupported'; value = 'True' },
+                        @{ name = 'DiskControllerTypes'; value = 'SCSI, NVMe' }
+                    )
+                } | ConvertTo-Json -Depth 6
+                return
+            }
+            'sig image-definition show' {
+                $fake.Definition | ConvertTo-Json -Depth 6
+                return
+            }
+        }
+        $global:LASTEXITCODE = 1
+    }
+    function Write-Host {
+        param([Parameter(ValueFromRemainingArguments)] $Object)
+        $global:IMAGE_FAKE.Hosts.Add(($Object -join ' '))
+    }
+    function Start-Sleep {
+        param($Seconds)
+        $global:IMAGE_FAKE.Sleeps.Add([int] $Seconds)
+    }
+
+    try {
+        $subscription = '00000000-0000-0000-0000-000000000124'
+        $urn = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'
+        $marketplace = Get-ImageFacts $urn 'swedencentral' $subscription
+        Assert-Equal $urn $marketplace.reference 'de verwijzing blijft zoals ze is'
+        Assert-Equal 'IsAcceleratedNetworkSupported,DiskControllerTypes' (
+            ($marketplace.features | ForEach-Object { $_.name }) -join ','
+        ) 'de eigenschappen staan erin zoals Azure ze geeft'
+        Assert-Equal 'SCSI, NVMe' $marketplace.features[1].value 'de waarde van de schijfcontrollers'
+        $call = $global:IMAGE_FAKE.Calls[0]
+        Assert-Equal 'vm image show --urn' ($call[0..3] -join ' ') 'een Marketplace-image wordt met vm image show gelezen'
+        Assert-Equal 'swedencentral' (Get-FakeOption -Words $call -Name '--location') 'de regio van de aanvraag'
+        Assert-Equal $subscription (Get-FakeOption -Words $call -Name '--subscription') 'altijd met --subscription'
+        Assert-True -Condition (@($global:IMAGE_FAKE.Hosts | Where-Object { $_ -like "*$urn*" }).Count -eq 1) `
+            -Message 'een Marketplace-URN mag in het log'
+
+        $galleryId = "/subscriptions/$subscription/resourceGroups/rg-galerie/providers/Microsoft.Compute/galleries/gal_x/images/def-x/versions/2026.12.1"
+        $global:IMAGE_FAKE.Hosts.Clear()
+        $gallery = Get-ImageFacts $galleryId 'swedencentral' '00000000-0000-0000-0000-000000000125'
+        Assert-Equal $galleryId $gallery.reference 'de verwijzing van een gallery-versie blijft zoals ze is'
+        Assert-Equal 'DiskControllerType' $gallery.features[1].name 'de eigenschap van de gallery-definitie'
+        $call = $global:IMAGE_FAKE.Calls[1]
+        Assert-Equal 'sig image-definition show' ($call[0..2] -join ' ') 'een gallery-image wordt via zijn definitie gelezen'
+        Assert-Equal 'rg-galerie' (Get-FakeOption -Words $call -Name '--resource-group') 'de resource group uit de ID'
+        Assert-Equal 'gal_x' (Get-FakeOption -Words $call -Name '--gallery-name') 'de gallery uit de ID'
+        Assert-Equal 'def-x' (Get-FakeOption -Words $call -Name '--gallery-image-definition') 'de definitie uit de ID'
+        Assert-Equal $subscription (Get-FakeOption -Words $call -Name '--subscription') `
+            'het abonnement van de gallery komt uit de ID, niet uit de regio-aanvraag'
+        Assert-True -Condition (@($call | Where-Object { $_ -like '*versions*' }).Count -eq 0) `
+            -Message 'de versie hoort niet bij de definitie'
+        $logged = $global:IMAGE_FAKE.Hosts -join ' '
+        Assert-True -Condition ($logged -notmatch [regex]::Escape($subscription) -and $logged -notmatch 'galerie|gal_x|def-x') `
+            -Message 'het log noemt het abonnement, de groep en de gallery niet'
+
+        $global:IMAGE_FAKE.Definition = @{ name = 'zonder-eigenschappen' }
+        $plain = Get-ImageFacts $galleryId 'swedencentral' $subscription
+        Assert-Equal 0 @($plain.features).Count 'een definitie zonder eigenschappen geeft een lege lijst'
+        Assert-True -Condition ($plain.features -is [System.Array]) -Message 'de lijst blijft een lijst'
+
+        $global:IMAGE_FAKE.Calls.Clear()
+        $global:IMAGE_FAKE.Sleeps.Clear()
+        $global:IMAGE_FAKE.FailTimes = 2
+        $retried = Get-ImageFacts $urn 'swedencentral' $subscription
+        Assert-Equal $urn $retried.reference 'na twee mislukte pogingen lukt de derde'
+        Assert-Equal '10,20' ($global:IMAGE_FAKE.Sleeps -join ',') 'de wachttijden lopen op'
+        Assert-Equal 3 $global:IMAGE_FAKE.Calls.Count 'drie pogingen'
+
+        $global:IMAGE_FAKE.Calls.Clear()
+        $global:IMAGE_FAKE.FailTimes = 3
+        $message = ''
+        try { [void] (Get-ImageFacts $galleryId 'swedencentral' $subscription) }
+        catch { $message = $_.Exception.Message }
+        Assert-True -Condition ($message -like '*after 3 attempts*') -Message 'na drie pogingen stopt het'
+        Assert-True -Condition ($message -notmatch [regex]::Escape($subscription) -and $message -notmatch 'galerie|gal_x|def-x') `
+            -Message 'de melding noemt het abonnement, de groep en de gallery niet'
+    }
+    finally {
+        Set-Item -Path Function:\global:az -Value $originalAz
+        Remove-Variable -Name IMAGE_FAKE -Scope Global
+    }
+
+    # A wrong -ImageReference stops the whole script before it touches Azure, and the
+    # message does not repeat the value (it can hold a subscription).
+    $powerShell = (Get-Process -Id $PID).Path
+    $outputDirectory = Get-TestRuntimePath -Name 'collector-refused'
+    $secretId = "/subscriptions/$subscription/resourceGroups/rg-galerie/providers/Microsoft.Compute/disks/disk-x"
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $lines = @(& $powerShell -NoProfile -File $collector `
+            -SubscriptionId $subscription `
+            -Regions swedencentral `
+            -OutputDirectory $outputDirectory `
+            -ImageReference $secretId 2>&1)
+        $exit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    $text = ($lines | ForEach-Object { $_.ToString() }) -join ' '
+    Assert-True -Condition ($exit -ne 0) -Message 'een onbekende verwijzing stopt het script'
+    Assert-True -Condition ($text -like '*neither a marketplace URN*') -Message 'de melding legt uit wat mag'
+    Assert-True -Condition ($text -notmatch [regex]::Escape($subscription) -and $text -notmatch 'galerie|disk-x') `
+        -Message 'de melding herhaalt de verwijzing niet'
+    Assert-True -Condition (-not (Test-Path -LiteralPath $outputDirectory)) -Message 'er is niets geschreven'
+}
+
 Invoke-RiseTest -Name 'Proof: P-13 kiest een regio buiten de lijst en toetst of het beleid weigert' -Action {
     foreach ($case in @(
         @{ Behavior = { param($P) @{ Outcome = 'SubmitFailure'; Text = '(RequestDisallowedByPolicy) disallowed by policy. Policy identifiers: policyAssignments/rise-allowed-locations' } }; Verdict = 'geweigerd' },
@@ -960,12 +1260,17 @@ Invoke-RiseTest -Name 'Proof: P-13 kiest een regio buiten de lijst en toetst of 
             -TemplatePath (Join-Path $PSScriptRoot '..\proofs\vm.template.json') `
             -Tags (Get-ProofTags -RunTag 'r1a1' -DeleteAfter '2027-01-01') `
             -Password 'Pw-Voor-De-Test-9!aZ' `
+            -Image $script:TestImage `
             -PollSeconds 0
         Assert-Equal $case.Verdict $outcome.Verdict "uitkomst $($case.Verdict)"
         Assert-Equal 'centralus' $outcome.Region 'een Amerikaanse regio buiten de lijst, op naam'
         Assert-Equal 'rg-riseproof-r1a1-centralus' ($outcome.Groups -join ',') 'de groep wordt gemeld voor het opruimen'
         Remove-RiseJsonArgumentFiles
     }
+    Assert-True -Condition ($global:PROOF_FAKE.Documents.Count -gt 0) -Message 'de beleidstest vroeg een VM aan'
+    $policyDocument = $global:PROOF_FAKE.Documents[0]
+    Assert-Equal 'win11-25h2-ent' $policyDocument.parameters.imageReference.value.sku 'de beleids-VM draait het image van de proef'
+    Assert-Equal 'SCSI' $policyDocument.parameters.diskControllerType.value 'de beleids-VM is een SCSI-maat'
 }
 
 Invoke-RiseTest -Name 'Proof: de rondes leggen een weigering vast, plannen opnieuw en tellen de VM''s' -Action {
@@ -1006,6 +1311,7 @@ Invoke-RiseTest -Name 'Proof: de rondes leggen een weigering vast, plannen opnie
             [pscustomobject]@{
                 Name = $vm.Name; Region = $vm.Region; Zone = $vm.Zone; VmSize = $vm.VmSize
                 ResourceGroup = $vm.ResourceGroup; PricePerHour = [decimal] $vm.PricePerHour
+                DiskController = $vm.DiskController
                 Status = $status; Seconds = 60; Class = $class; Code = $code
             }
         }
@@ -1062,8 +1368,8 @@ Invoke-RiseTest -Name 'Proof: de rondes leggen een weigering vast, plannen opnie
     Assert-True -Condition ($summaryState.EstimatedCost -gt 0) -Message 'geslaagde VM''s kosten geld'
     $markdown = Format-ProofSummary -State $summaryState
     Assert-True -Condition ($markdown -like '*GESLAAGD*4 van de 4*') -Message 'de uitkomst staat bovenaan'
-    Assert-True -Condition ($markdown -like '*| riseproof-04 | westeurope | geen | Standard_D4as_v5 | 0.2000 | mislukt |*capacity | AllocationFailed |*') `
-        -Message 'een mislukte VM staat in de tabel met prijs, klasse en code'
+    Assert-True -Condition ($markdown -like '*| riseproof-04 | westeurope | geen | Standard_D4as_v5 | SCSI | 0.2000 | mislukt |*capacity | AllocationFailed |*') `
+        -Message 'een mislukte VM staat in de tabel met controller, prijs, klasse en code'
     Assert-True -Condition ($markdown -like '*Standard_D4as_v5 in westeurope (alle zones)*') `
         -Message 'de beperking staat in de samenvatting'
     Assert-True -Condition ($markdown -notmatch '(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') `
@@ -1093,6 +1399,17 @@ Invoke-RiseTest -Name 'Proof: de kostenraming telt ook VM''s die korter dan een 
     }
     Assert-True -Condition ((Get-ProofCostEstimate -Rounds @($notStarted) -EndUtc ([datetime]::UtcNow)) -eq 0) `
         -Message 'een ronde die nog niet begon kost niets'
+
+    $windows = [pscustomobject]@{ Status = 'geslaagd'; PricePerHour = [decimal] 0.24; ConservativePricePerHour = [decimal] 0.48 }
+    $cheaper = [pscustomobject]@{ Status = 'geslaagd'; PricePerHour = [decimal] 0.24; ConservativePricePerHour = [decimal] 0.1 }
+    $missing = [pscustomobject]@{ Status = 'geslaagd'; PricePerHour = [decimal] 0.24; ConservativePricePerHour = $null }
+    $half = [pscustomobject]@{
+        StartedUtc = [datetime]::UtcNow.AddMinutes(-30)
+        Results = @($windows, $cheaper, $missing)
+    }
+    $conservativeEstimate = Get-ProofCostEstimate -Rounds @($half) -EndUtc ([datetime]::UtcNow)
+    Assert-True -Condition ($conservativeEstimate -ge 0.47 -and $conservativeEstimate -le 0.49) `
+        -Message "de raming rekent met de voorzichtige prijs als die hoger is: 0,48 + 0,24 + 0,24 USD per uur, een half uur (kreeg $conservativeEstimate)"
 }
 
 Invoke-RiseTest -Name 'Proof: de rondes stoppen bij een plan dat niet past, bij beleid en boven de grens' -Action {
@@ -1211,6 +1528,20 @@ Invoke-RiseTest -Name 'Proof: onbekende VM''s en kosten tellen cumulatief mee en
     Assert-True -Condition (@($cost.Notes | Where-Object { $_ -like '*alle plannen samen*' }).Count -eq 1) `
         -Message 'de reden noemt de gezamenlijke prijs'
 
+    $conservativePlan = {
+        param($R, $N, $C, $S)
+        New-TestPlanJson -Required $N -ConservativeCost 3 -Allocations @((New-TestAllocation -Region 'swedencentral' -Size 'Standard_D4s_v5' -Vms $N))
+    }
+    $conservative = Invoke-ProofRounds `
+        -RequiredVms 4 `
+        -SubscriptionId $script:TestSubscription `
+        -Collect $collect `
+        -Plan $conservativePlan `
+        -RunVms $okVms `
+        -MaxPlanCost 2
+    Assert-Equal 0 $conservative.PlannedVms `
+        'de voorzichtige kosten (3 USD) tellen mee, ook al zijn de verwachte kosten (1,25 USD) lager dan de grens'
+
     $marketplaceVms = {
         param($Vms)
         foreach ($vm in $Vms) {
@@ -1241,7 +1572,7 @@ Invoke-RiseTest -Name 'Proof: de proef weigert te draaien buiten de pipeline' -A
     try {
         $ErrorActionPreference = 'Continue'
         $powerShell = (Get-Process -Id $PID).Path
-        $output = @(& $powerShell -NoProfile -File (Join-Path $PSScriptRoot '..\proofs\Invoke-VmCreationProof.ps1') -RequiredVms 4 -Regions 'swedencentral,westeurope' 2>&1)
+        $output = @(& $powerShell -NoProfile -File (Join-Path $PSScriptRoot '..\proofs\Invoke-VmCreationProof.ps1') -RequiredVms 4 -Regions 'swedencentral,westeurope' -Image 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest' 2>&1)
         $manualExit = $LASTEXITCODE
         $cleanup = @(& $powerShell -NoProfile -File (Join-Path $PSScriptRoot '..\proofs\Invoke-VmCreationProof.ps1') -CleanupOnly 2>&1)
         $cleanupExit = $LASTEXITCODE

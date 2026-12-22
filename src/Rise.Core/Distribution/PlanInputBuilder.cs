@@ -199,7 +199,9 @@ public static class PlanInputBuilder
                 subnet.EgressPath,
                 envelopeKnown,
                 uses,
-                size.Name));
+                size.Name,
+                candidate.Image.Reference,
+                candidate.Controller == DiskController.Nvme ? "NVMe" : "SCSI"));
         }
 
         return (candidates, budgets.Values.ToArray());

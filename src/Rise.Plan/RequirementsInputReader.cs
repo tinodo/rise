@@ -17,7 +17,8 @@ public sealed record RequirementsPlanInput(
     IReadOnlyList<RegionSkuCatalog> Catalogs,
     IReadOnlyList<QuotaSnapshot> Quotas,
     IReadOnlyList<PriceBook> Prices,
-    EvidenceBook Evidence);
+    EvidenceBook Evidence,
+    IReadOnlyList<ImageInfo>? Images = null);
 
 /// <summary>
 /// Reads the requirements, the designated subnets and the Azure data
@@ -37,6 +38,13 @@ public static class RequirementsInputReader
     /// the designated subnets, as Azure gives them.
     /// </summary>
     public const string SubnetFactsFile = "subnets.json";
+
+    /// <summary>
+    /// The file in the catalog folder with the features of the designated
+    /// images, as Azure gives them. Without it no image is designated and
+    /// SCSI is all that a VM can use.
+    /// </summary>
+    public const string ImageFactsFile = "images.json";
 
     private static readonly string[] ForbiddenRequirementFields =
     [
@@ -63,7 +71,8 @@ public static class RequirementsInputReader
         bool sensitivityMode = false)
     {
         var file = ReadRequirementsFile(requirementsPath);
-        var requirements = BuildRequirements(file, requirementsPath);
+        var images = ReadImages(catalogDirectory);
+        var requirements = BuildRequirements(file, requirementsPath, images);
         var settings = file.Settings;
         var buffer = PlanInputReader.ReadBuffer(
             settings?.Buffer,
@@ -101,7 +110,59 @@ public static class RequirementsInputReader
             data.Catalogs,
             data.Quotas,
             data.Prices,
-            evidence);
+            evidence,
+            images);
+    }
+
+    /// <summary>
+    /// Reads the features of the designated images from
+    /// <c>images.json</c> in the catalog folder, which the collector writes
+    /// (<c>tools\Collect-AzureCatalog.ps1 -ImageReference</c>). A person
+    /// does not say whether an image supports NVMe: the image does. The
+    /// order of the file is the order of preference: when more than one
+    /// image fits a size, the first one is used. The list is empty when the
+    /// file is absent.
+    /// </summary>
+    public static IReadOnlyList<ImageInfo> ReadImages(string catalogDirectory)
+    {
+        RequireCatalogDirectory(catalogDirectory);
+        var path = Path.Combine(catalogDirectory, ImageFactsFile);
+        if (!File.Exists(path))
+        {
+            return [];
+        }
+
+        var options = PlanJson.CreateInputOptions();
+        var elements = PlanInputReader.ReadDocumentArray(path, "images");
+        var result = new List<ImageInfo>();
+        for (var index = 0; index < elements.Count; index++)
+        {
+            var prefix = $"images[{index}]";
+            var input = elements[index].Deserialize<ImageFactInput>(options)
+                ?? throw PlanInputReader.InputError(
+                    path,
+                    $"'{prefix}' mag niet null zijn");
+            var reference = PlanInputReader.Required(
+                input.Reference,
+                $"{prefix}.reference",
+                path);
+            var features = (input.Features ?? [])
+                .Select(feature => (feature.Name ?? string.Empty, feature.Value ?? string.Empty))
+                .ToArray();
+            try
+            {
+                var (scsi, nvme) = ImageFeatureParser.DiskControllers(features);
+                result.Add(new ImageInfo(reference, scsi, nvme));
+            }
+            catch (ArgumentException exception)
+            {
+                throw PlanInputReader.InputError(
+                    path,
+                    $"{prefix}: {exception.Message}");
+            }
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -472,6 +533,18 @@ public static class RequirementsInputReader
             case JsonValueKind.Object:
                 foreach (var property in element.EnumerateObject())
                 {
+                    if (property.Name.Equals("imageSupportsNvme", StringComparison.OrdinalIgnoreCase)
+                        || property.Name.Equals("imageSupportsScsi", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw PlanInputReader.InputError(
+                            path,
+                            $"het veld '{jsonPath}.{property.Name}' hoort hier niet: welke "
+                            + "schijfcontrollers (SCSI, NVMe) een image aankan, blijkt uit het "
+                            + "image zelf en niet uit de keuze van een mens. Het verzamelscript "
+                            + "leest het uit Azure (tools\\Collect-AzureCatalog.ps1 -ImageReference) "
+                            + "en bewaart het in images.json.");
+                    }
+
                     if (ForbiddenRequirementFields.Contains(
                         property.Name,
                         StringComparer.OrdinalIgnoreCase))
@@ -504,7 +577,8 @@ public static class RequirementsInputReader
 
     private static WorkloadRequirements BuildRequirements(
         RequirementsFile file,
-        string path)
+        string path,
+        IReadOnlyList<ImageInfo> images)
     {
         var gpu = file.Gpu is { Required: true }
             ? GpuRequirement.AtLeast(file.Gpu.MinimumCount ?? 1)
@@ -525,10 +599,11 @@ public static class RequirementsInputReader
             file.RequireGeneration2 ?? true,
             file.RequireTrustedLaunch ?? true,
             file.RequireX64 ?? true,
-            file.ImageSupportsNvme ?? false,
+            images.Any(image => image.SupportsNvme),
             fairness,
             ParseZonePolicy(file.ZonePolicy, path),
-            file.PlanningEnd);
+            file.PlanningEnd,
+            images.Count == 0 || images.Any(image => image.SupportsScsi));
     }
 
     private static int RequiredCount(long? value, string field, string path)
@@ -627,8 +702,6 @@ public static class RequirementsInputReader
 
         public bool? RequireX64 { get; init; }
 
-        public bool? ImageSupportsNvme { get; init; }
-
         public FairnessInput? Fairness { get; init; }
 
         public string? ZonePolicy { get; init; }
@@ -709,6 +782,20 @@ public static class RequirementsInputReader
         public string? Region { get; init; }
 
         public AddressInput? Addresses { get; init; }
+    }
+
+    private sealed class ImageFactInput
+    {
+        public string? Reference { get; init; }
+
+        public List<ImageFeatureInput>? Features { get; init; }
+    }
+
+    private sealed class ImageFeatureInput
+    {
+        public string? Name { get; init; }
+
+        public string? Value { get; init; }
     }
 
     private sealed class EnvelopeInput

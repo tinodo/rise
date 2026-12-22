@@ -10,11 +10,14 @@ It never runs from a workstation.
 1. Reads the regions that the installed policy allows and keeps the requested ones.
 2. Makes one test network per region: a resource group, a virtual network with one
    subnet and an NSG. The subnets stand for what a person would designate.
-3. Collects the Azure data (SKUs, restrictions, quota, prices) with the read-only
-   collector and plans with rise-plan from requirements only: vCPU, memory, no GPU.
-   No size, no region and no zone is given.
-4. Creates the planned VMs with one ARM deployment per VM. A refusal is classified,
-   recorded as a restriction in the catalog, and the missing VMs are planned again.
+3. Collects the Azure data (SKUs, restrictions, quota, prices, and the disk controllers
+   of the image) with the read-only collector and plans with rise-plan from requirements
+   only: vCPU, memory, no GPU. No size, no region, no zone and no disk controller is given:
+   the image decides whether NVMe-only sizes (v6 and newer) fit, and the planner then
+   takes the cheapest that fits.
+4. Creates the planned VMs (Windows 11, from the planned image and with the planned disk
+   controller) with one ARM deployment per VM. A refusal is classified, recorded as a
+   restriction in the catalog, and the missing VMs are planned again.
 5. P-13: asks for a tagged VM in a region outside the policy list. Azure must refuse.
 6. Always deletes its resource groups again and checks that they are gone.
 
@@ -25,6 +28,11 @@ How many VMs must be ready (1 to 14). The proof never creates more than 20.
 
 .PARAMETER Regions
 Comma-separated regions that get a test network. Only regions that the policy allows are used.
+
+.PARAMETER Image
+The Marketplace image of the VMs as a URN (publisher:offer:sku:version), for example
+MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest. Azure says which disk controllers
+(SCSI, NVMe) the image supports; nobody chooses that.
 
 .PARAMETER InjectQuotaFailure
 Makes the catalog claim more vCPU quota than the subscription has, so that the plan
@@ -44,6 +52,9 @@ param(
 
     [Parameter(Mandatory, ParameterSetName = 'Run')]
     [string] $Regions,
+
+    [Parameter(Mandatory, ParameterSetName = 'Run')]
+    [string] $Image,
 
     [Parameter(ParameterSetName = 'Run')]
     [switch] $InjectQuotaFailure,
@@ -134,6 +145,7 @@ if ($CleanupOnly) {
 
 # Before anything is made or read in Azure: the names reach the public log.
 $requested = @(Get-ProofRegionList -Regions $Regions)
+[void] (ConvertTo-ProofImageReference -Image $Image)
 
 $workRoot = Join-Path $env:RUNNER_TEMP "rise-proof-$runTag"
 [void] [System.IO.Directory]::CreateDirectory($workRoot)
@@ -150,6 +162,7 @@ $state = [pscustomobject]@{
     Passed = $false
     RequiredVms = $RequiredVms
     ReadyVms = 0
+    Image = $Image
     Rounds = @()
     RegionsUsed = @()
     RegionsDropped = @()
@@ -245,6 +258,7 @@ try {
             $ErrorActionPreference = 'Continue'
             $lines = @(& $powerShell -NoProfile -File (Join-Path $script:RepositoryRoot 'tools\Collect-AzureCatalog.ps1') `
                 -SubnetFile $subnetsPath `
+                -ImageReference $Image `
                 -OutputDirectory $directory 2>&1)
             $collectorExit = $LASTEXITCODE
         }
@@ -325,7 +339,8 @@ try {
             -RunTag $runTag `
             -TemplatePath $templatePath `
             -Tags $tags `
-            -Password $adminSecret
+            -Password $adminSecret `
+            -Image $Image
         foreach ($group in $policy.Groups) {
             $groupsToDelete.Add($group)
         }

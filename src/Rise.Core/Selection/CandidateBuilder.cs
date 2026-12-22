@@ -37,11 +37,18 @@ public enum CandidateExclusionReason
 
     /// <summary>No hourly price for the size in the region.</summary>
     NoPrice,
+
+    /// <summary>
+    /// None of the designated images supports a disk controller that the
+    /// size supports.
+    /// </summary>
+    NoCompatibleImage,
 }
 
 /// <summary>
 /// One way to place a VM: a subnet, a zone and a size. The subscription
-/// and the region follow from the subnet.
+/// and the region follow from the subnet. The image and the disk
+/// controller follow from the size and the designated images.
 /// </summary>
 public sealed record Candidate
 {
@@ -51,12 +58,16 @@ public sealed record Candidate
         DesignatedSubnet subnet,
         string zone,
         VmSizeInfo size,
-        VmPrice price)
+        VmPrice price,
+        ImageInfo? image = null,
+        DiskController controller = DiskController.Scsi)
     {
         Subnet = subnet ?? throw new ArgumentNullException(nameof(subnet));
         Zone = Normalization.RequiredText(zone, nameof(zone));
         Size = size ?? throw new ArgumentNullException(nameof(size));
         Price = price ?? throw new ArgumentNullException(nameof(price));
+        Image = image ?? ImageInfo.ScsiOnly;
+        Controller = controller;
     }
 
     public DesignatedSubnet Subnet { get; }
@@ -67,6 +78,15 @@ public sealed record Candidate
     public VmSizeInfo Size { get; }
 
     public VmPrice Price { get; }
+
+    /// <summary>
+    /// The image that the VM runs: the first designated image that has a
+    /// disk controller in common with the size.
+    /// </summary>
+    public ImageInfo Image { get; }
+
+    /// <summary>The disk controller that the VM asks for.</summary>
+    public DiskController Controller { get; }
 
     public string SubscriptionId => Subnet.SubscriptionId;
 
@@ -141,7 +161,8 @@ public static class CandidateBuilder
         IEnumerable<PriceBook> prices,
         SizeClassification? classification = null,
         long subnetReserveMinimumIps = 0,
-        double subnetReservePercent = 0)
+        double subnetReservePercent = 0,
+        IEnumerable<ImageInfo>? images = null)
     {
         ArgumentNullException.ThrowIfNull(requirements);
         ArgumentNullException.ThrowIfNull(subnets);
@@ -149,6 +170,21 @@ public static class CandidateBuilder
         ArgumentNullException.ThrowIfNull(quotas);
         ArgumentNullException.ThrowIfNull(prices);
         var data = classification ?? SizeClassification.Default;
+
+        // Without a designated image the requirements decide: SCSI unless
+        // they say that an image supports NVMe.
+        var imageList = (images ?? []).ToArray();
+        if (imageList.Length == 0)
+        {
+            imageList =
+            [
+                new ImageInfo(
+                    string.Empty,
+                    requirements.ImageSupportsScsi,
+                    requirements.ImageSupportsNvme),
+            ];
+        }
+
         var subnetList = subnets
             .OrderBy(subnet => subnet.StableId, StringComparer.Ordinal)
             .ToArray();
@@ -245,6 +281,7 @@ public static class CandidateBuilder
                     size,
                     quota,
                     priceBook,
+                    imageList,
                     candidates,
                     exclusions,
                     counts);
@@ -275,10 +312,33 @@ public static class CandidateBuilder
         VmSizeInfo size,
         QuotaSnapshot quota,
         PriceBook? priceBook,
+        IReadOnlyList<ImageInfo> images,
         List<Candidate> candidates,
         List<CandidateExclusion> exclusions,
         SummaryCounts counts)
     {
+        ImageInfo? image = null;
+        var controller = DiskController.Scsi;
+        foreach (var option in images)
+        {
+            if (option.ControllerFor(size) is { } found)
+            {
+                image = option;
+                controller = found;
+                break;
+            }
+        }
+
+        if (image is null)
+        {
+            Exclude(
+                exclusions,
+                subnet,
+                size,
+                CandidateExclusionReason.NoCompatibleImage);
+            return;
+        }
+
         if (size.IsLocationRestricted)
         {
             Exclude(
@@ -365,7 +425,7 @@ public static class CandidateBuilder
 
         foreach (var zone in placements)
         {
-            candidates.Add(new Candidate(subnet, zone, size, price));
+            candidates.Add(new Candidate(subnet, zone, size, price, image, controller));
         }
     }
 

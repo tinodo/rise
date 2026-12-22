@@ -133,12 +133,13 @@ All IDs are zero GUIDs and all prices are made up.
 
 | File | Meaning |
 |---|---|
-| `requirements.json` | what a person states: `requiredVms`, `billableHours`, the range of `vCpus` and `memoryGiB`, GPU, platform requirements, `fairness` (burstable, lowest series version, processor vendor) and optional `settings`. It never names a VM size, a region or a zone; `rise-plan` refuses those fields |
+| `requirements.json` | what a person states: `requiredVms`, `billableHours`, the range of `vCpus` and `memoryGiB`, GPU, platform requirements, `fairness` (burstable, lowest series version, processor vendor) and optional `settings`. It never names a VM size, a region, a zone or a disk controller; `rise-plan` refuses those fields (`imageSupportsNvme` too: the image says that) |
 | `subnets.json` | the existing subnets that a person designates, by `resourceId`, with what only a person knows: the egress path, its `envelope` from the network team (all three limits), the `proof` state and, optionally, `reservedAddresses` (addresses that other work will use soon and that the usages do not show yet). It has no `region` and no `addresses` field: `rise-plan` refuses them |
 | `catalog\subnets.json` | the region and the addresses of those subnets as Azure gives them (the location of the virtual network and its usages) |
 | `catalog\<subscriptionId>\<region>\skus.json` | the Resource SKUs API (`Microsoft.Compute/skus`): sizes, zones and the restrictions of the subscription |
 | `catalog\<subscriptionId>\<region>\usages.json` | the Compute usages API: the regional vCPU total and one row per VM family |
 | `catalog\prices\<region>.json` | the Azure Retail Prices API: hourly prices per size |
+| `catalog\images.json` (optional) | the designated images and their features as Azure gives them: `[ { "reference": ..., "features": [ { "name": "DiskControllerTypes", "value": "SCSI, NVMe" } ] } ]`. `DiskControllerType` counts too. The image decides which disk controllers a VM can use; an image without the feature supports SCSI only, and without the file SCSI is assumed. The order is the order of preference |
 | `catalog\collected.json` (written by the collector, absent in this sample) | the pairs of subscription and region, and the regions with prices, that the collector finished; `rise-plan` refuses what is not listed |
 | `evidence.json` (optional) | first attempts and failures per region and size, which move the buffer calculation |
 

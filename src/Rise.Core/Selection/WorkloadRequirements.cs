@@ -120,7 +120,8 @@ public sealed record WorkloadRequirements
         bool imageSupportsNvme = false,
         FairnessRequirements? fairness = null,
         ZonePolicy zonePolicy = ZonePolicy.ZonalOrRegional,
-        DateOnly? planningEnd = null)
+        DateOnly? planningEnd = null,
+        bool imageSupportsScsi = true)
     {
         if (minVCpus < 1 || minVCpus > MaximumVCpus)
         {
@@ -147,6 +148,13 @@ public sealed record WorkloadRequirements
             throw new ArgumentOutOfRangeException(nameof(zonePolicy));
         }
 
+        if (!imageSupportsScsi && !imageSupportsNvme)
+        {
+            throw new ArgumentException(
+                "An image supports at least one disk controller.",
+                nameof(imageSupportsScsi));
+        }
+
         MinVCpus = minVCpus;
         MaxVCpus = maxVCpus;
         MinMemoryGiB = minMemoryGiB;
@@ -157,6 +165,7 @@ public sealed record WorkloadRequirements
         RequireTrustedLaunch = requireTrustedLaunch;
         RequireX64 = requireX64;
         ImageSupportsNvme = imageSupportsNvme;
+        ImageSupportsScsi = imageSupportsScsi;
         Fairness = fairness ?? FairnessRequirements.None;
         ZonePolicy = zonePolicy;
         PlanningEnd = planningEnd;
@@ -185,10 +194,18 @@ public sealed record WorkloadRequirements
     public bool RequireX64 { get; }
 
     /// <summary>
-    /// True when the image supports NVMe disk controllers, so that
-    /// NVMe-only sizes fit.
+    /// True when an image supports NVMe disk controllers, so that
+    /// NVMe-only sizes fit. It follows from the images that Azure describes
+    /// (<see cref="ImageInfo"/>); a person does not choose it.
     /// </summary>
     public bool ImageSupportsNvme { get; }
+
+    /// <summary>
+    /// True when an image supports SCSI disk controllers, so that
+    /// SCSI-only sizes fit (the older series). It follows from the images,
+    /// like <see cref="ImageSupportsNvme"/>.
+    /// </summary>
+    public bool ImageSupportsScsi { get; }
 
     public FairnessRequirements Fairness { get; }
 

@@ -216,4 +216,83 @@ public sealed class CandidateBuilderTests
         Assert.AreEqual(SubscriptionA, set.Candidates[0].SubscriptionId);
         Assert.AreEqual(2, set.Summaries.Count);
     }
+
+    [TestMethod]
+    public void Build_TheImageDecidesTheDiskControllerOfEachSize()
+    {
+        var older = Size("Standard_D4s_v5", zones: ["1"]);
+        var newer = Size(
+            "Standard_D4as_v6",
+            DasFamily,
+            scsi: false,
+            nvme: true,
+            zones: ["1"]);
+        var scsiImage = new ImageInfo("image-scsi", true, false);
+        var nvmeImage = new ImageInfo("image-nvme", false, true);
+        var requirements = new WorkloadRequirements(
+            4,
+            8,
+            16,
+            32,
+            imageSupportsNvme: true,
+            imageSupportsScsi: true);
+
+        var set = CandidateBuilder.Build(
+            requirements,
+            [Subnet("sweden", "swedencentral")],
+            [Catalog("swedencentral", SubscriptionA, older, newer)],
+            [Quota("swedencentral", families: [(DsFamily, 100, 0), (DasFamily, 100, 0)])],
+            [Prices("swedencentral", ("Standard_D4s_v5", 0.2m), ("Standard_D4as_v6", 0.19m))],
+            images: [scsiImage, nvmeImage]);
+
+        var bySize = set.Candidates.ToDictionary(candidate => candidate.Size.Name);
+        Assert.AreEqual(2, bySize.Count);
+        Assert.AreEqual(DiskController.Scsi, bySize["Standard_D4s_v5"].Controller);
+        Assert.AreEqual("image-scsi", bySize["Standard_D4s_v5"].Image.Reference);
+        Assert.AreEqual(DiskController.Nvme, bySize["Standard_D4as_v6"].Controller);
+        Assert.AreEqual("image-nvme", bySize["Standard_D4as_v6"].Image.Reference);
+    }
+
+    [TestMethod]
+    public void Build_RequirementsAndImagesDisagree_ExcludesTheSizeWithAReason()
+    {
+        var requirements = new WorkloadRequirements(
+            4,
+            8,
+            16,
+            32,
+            imageSupportsNvme: true,
+            imageSupportsScsi: true);
+        var set = CandidateBuilder.Build(
+            requirements,
+            [Subnet("sweden", "swedencentral")],
+            [Catalog(
+                "swedencentral",
+                SubscriptionA,
+                Size("Standard_D4s_v5", zones: ["1"]),
+                Size("Standard_D4as_v6", DasFamily, scsi: false, nvme: true, zones: ["1"]))],
+            [Quota("swedencentral", families: [(DsFamily, 100, 0), (DasFamily, 100, 0)])],
+            [Prices("swedencentral", ("Standard_D4s_v5", 0.2m), ("Standard_D4as_v6", 0.19m))],
+            images: [new ImageInfo("image-scsi", true, false)]);
+
+        Assert.AreEqual("Standard_D4s_v5", set.Candidates.Single().Size.Name);
+        var exclusion = set.Exclusions.Single();
+        Assert.AreEqual("Standard_D4as_v6", exclusion.SizeName);
+        Assert.AreEqual(CandidateExclusionReason.NoCompatibleImage, exclusion.Reason);
+    }
+
+    [TestMethod]
+    public void Build_WithoutADesignatedImage_UsesTheRequirementFlags()
+    {
+        var set = CandidateBuilder.Build(
+            FourCores,
+            [Subnet("sweden", "swedencentral")],
+            [Catalog("swedencentral", SubscriptionA, Size(zones: ["1"]))],
+            [Quota("swedencentral", families: [(DsFamily, 100, 0)])],
+            [Prices("swedencentral", ("Standard_D4s_v5", 0.2m))]);
+
+        var candidate = set.Candidates.Single();
+        Assert.AreEqual(DiskController.Scsi, candidate.Controller);
+        Assert.AreEqual(string.Empty, candidate.Image.Reference);
+    }
 }
