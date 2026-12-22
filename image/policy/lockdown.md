@@ -128,7 +128,7 @@ Elke test van het script draait in een tijdelijke map en raakt deze machine niet
 
 ## Gemeten op de runner
 
-De live toets draaide op de runner van GitHub: Windows Server 2025 Datacenter, build 26100, Windows PowerShell 5.1 (geen Windows 11). Het plan met de echte leesfuncties slaagde zonder fout en zonder 'niet gelezen': het lezen van apps, diensten, onderdelen, mogelijkheden, register en logboeken werkt.
+De live toets draaide op de runner van GitHub: Windows Server 2025 Datacenter, build 26100, Windows PowerShell 5.1 (geen Windows 11). Het plan met de echte leesfuncties slaagde zonder fout en zonder 'niet gelezen': het lezen van apps, diensten, onderdelen, mogelijkheden, register, logboeken en gebruikersrechten werkt.
 
 | Wat | Gemeten |
 |---|---|
@@ -140,13 +140,14 @@ De live toets draaide op de runner van GitHub: Windows Server 2025 Datacenter, b
 | Mogelijkheden | `App.StepsRecorder` bestaat en is geïnstalleerd; `App.Support.QuickAssist` bestaat niet |
 | Audit | `ProcessCreationIncludeCmdLine_Enabled` is niet gezet |
 | Logboeken | alle 7 logboeken uit de lijst bestaan |
+| Gebruikersrechten | `secedit /export /cfg <bestand> /areas user_rights` werkt en geeft 31 rechten. `SeShutdownPrivilege` is `*S-1-5-32-544,*S-1-5-32-551` (Administrators en Backup Operators: de standaard van een server volgens Learn; op een Windows 11-client heeft Users het recht ook) en `SeRemoteShutdownPrivilege` is `*S-1-5-32-544`. De export schrijft de ingebouwde groepen als SID met een sterretje, en het script leest dat goed. Het plan zou `SeShutdownPrivilege` op `*S-1-5-32-544` zetten. Schrijven is niet geprobeerd |
 | Wat vanzelf verandert | de status (Running of Stopped) van diensten op aanvraag, zoals `WaaSMedicSvc` en `TrustedInstaller`, veranderde tijdens de eerste run van de toets. De toets vergelijkt daarom het opstarttype. Het aantal gebeurtenissen per logboek loopt vanzelf op; de toets eist dat het niet daalt |
 
 De namen van de onderdelen bestaan dus op Windows Server 2025. Dat bevestigt de namen, niet dat ze op een Windows 11-client bestaan of aan staan.
 
 ## Open punten
 
-Wat alleen een build-VM kan bevestigen. De schrijffuncties van het script (alles wat iets verwijdert of uitzet) zijn nergens echt uitgeprobeerd: de tests gebruiken nepproviders en de live test leest alleen. Alleen de functies voor de rechten van `logs` zijn echt uitgeprobeerd, op een tijdelijke map.
+Wat alleen een build-VM kan bevestigen. De schrijffuncties van het script (alles wat iets verwijdert of uitzet) zijn nergens echt uitgeprobeerd: de tests gebruiken nepproviders en de live test leest alleen. Alleen de functies voor de rechten van `logs` zijn echt uitgeprobeerd, op een tijdelijke map, en het lezen van de gebruikersrechten (`secedit /export`) op de runner.
 
 1. **Apps verwijderen op een echte image.** Of `Remove-AppxProvisionedPackage` en `Remove-AppxPackage -AllUsers` alle 25 namen aankunnen, en of sysprep daarna slaagt. Vooral `MicrosoftWindows.CrossDevice`, `MicrosoftWindows.Client.WebExperience` en `Microsoft.YourPhone` zijn niet beschreven. Of Start en zoeken blijven werken zonder `WebExperience` ook.
 2. **OneDrive.** Geen Microsoft-procedure gevonden (notitie i3 [OPEN]). `OneDriveSetup.exe /uninstall` is een aanname, de betekenis van een exitcode is niet gemeten, en de naam van de Run-waarde `OneDriveSetup` staat niet in Learn. Of de Marketplace-image `OneDriveSetup.exe` in `SysWOW64` of `System32` heeft, is niet gemeten (op de runner ontbreekt het). De test van het ontwerp (een nieuw profiel toont geen OneDrive) beslist.
@@ -157,8 +158,8 @@ Wat alleen een build-VM kan bevestigen. De schrijffuncties van het script (alles
 7. **Trusted Launch, VBS en HVCI.** Dat de lockdown ze niet raakt, volgt uit wat de lijsten laten staan (Hyper-V en platformonderdelen). Niet gemeten.
 8. **Image Builder start het script zonder parameters.** Dat de automodus daardoor uitvoert, volgt uit `image/build/README.md` en de bicep-sjabloon. Niet in Azure gemeten.
 9. **Andere diensten.** De notities (i3 par. 3.3) noemen `RemoteRegistry`, SSDP en UPnP, `WinHttpAutoProxySvc` en de NetBT-dienst als [OPEN]. De Xbox-diensten (`XblAuthManager`, `XblGameSave`, `XboxGipSvc`, `XboxNetApiSvc`) staan niet in de notities. De lockdown raakt geen van allen aan.
-10. **Gebruikersrechten voor afsluiten (nieuw).**
-    - *Wat `/export` leest.* Learn zegt van `secedit /export`: 'exports security settings stored in a database'. Zonder `/db` is dat de systeemdatabase. Een antwoord op Microsoft Q&A zegt dat de export de actuele toestand toont, maar dat is geen documentatie. De controle na het schrijven leest met dezelfde opdracht. Toont de export na `/configure` de wijziging niet, dan faalt de build met een duidelijke melding en weet je dat dit kanaal niet volstaat.
+10. **Gebruikersrechten voor afsluiten.**
+    - *Wat `/export` leest.* Learn zegt van `secedit /export`: 'exports security settings stored in a database'. Zonder `/db` is dat de systeemdatabase. Een antwoord op Microsoft Q&A zegt dat de export de actuele toestand toont, maar dat is geen documentatie. Op de runner geeft de export de standaardwaarden van de server (zie hierboven), wat past bij beide uitleggen; zonder schrijven valt het niet te onderscheiden. De controle na het schrijven leest met dezelfde opdracht. Toont de export na `/configure` de wijziging niet, dan faalt de build met een duidelijke melding en weet je dat dit kanaal niet volstaat.
     - *Echte werking.* `secedit /configure` met een nieuwe database en een sjabloon met twee rechten is nergens echt uitgeprobeerd: niet op de runner (alleen lezen) en niet op een build-VM. De uitkomst, dat een standaardgebruiker het recht niet meer heeft, staat nergens gemeten.
     - *Na sysprep en de eerste start.* Niet gemeten dat de rechten blijven. Of sysprep of de eerste start de lokale beveiligingsinstellingen aanraakt, is niet vastgesteld.
     - *Gevolgen.* Backup Operators en Users verliezen het recht. Learn noemt dat het recht ook nodig is voor slaapstand, energiebeheer en om een afsluiting te annuleren: studenten kunnen die dus niet meer instellen. Of een AVD-sessie, de Azure-agent of Windows Update iets nodig heeft van `Users` of `Backup Operators`, is niet gemeten (alleen Administrators en SYSTEM horen erbij te kunnen).
