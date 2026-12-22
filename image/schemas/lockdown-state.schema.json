@@ -1,0 +1,67 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Uitvoer van de lockdown (C:\\RISE\\state\\lockdown.json)",
+  "description": "Image/build/vm/Lockdown.ps1 schrijft dit bestand als laatste, na het verwijderen van C:\\RISE-build. Het bestaat dus alleen na een lockdown die volledig slaagde. Het noemt namen van apps, diensten, onderdelen en logboeken in de volgorde van uitvoering, en nooit ID's of profielgegevens.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "mode", "dataSha256", "steps"],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "mode": { "enum": ["apply"] },
+    "dataSha256": {
+      "description": "SHA-256 van het gegevensbestand lockdown.json waarmee de lockdown draaide.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "steps": {
+      "description": "De stappen in de volgorde waarin ze draaiden. De laatste stap is remove-staging.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 40,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "changed", "unchanged", "absent", "skipped", "notes"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9-]{1,40}$" },
+          "changed": {
+            "description": "Wat deze stap heeft verwijderd, uitgezet of leeggemaakt.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          },
+          "unchanged": {
+            "description": "Wat al in de gewenste toestand was.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          },
+          "absent": {
+            "description": "Wat in de lijst staat maar niet bestaat op deze image.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          },
+          "skipped": {
+            "description": "Wat bewust is overgeslagen, met de reden.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "reason"],
+              "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+                "reason": { "type": "string", "minLength": 1, "maxLength": 200 }
+              }
+            }
+          },
+          "restartNeeded": {
+            "description": "Alleen bij onderdelen en mogelijkheden: vraagt een wijziging een herstart? De lockdown herstart nooit.",
+            "type": "boolean"
+          },
+          "notes": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 300 }
+          }
+        }
+      }
+    }
+  }
+}

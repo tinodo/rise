@@ -1,0 +1,719 @@
+{
+  "schemaVersion": 1,
+  "description": "Gegevens voor image/build/vm/Lockdown.ps1, de laatste stap van de build voordat Image Builder sysprep draait. Een naam in een lijst 'remove' of 'disable' wordt aangepakt als hij bestaat; een naam die niet bestaat is geen fout. Wat in geen enkele lijst staat, blijft ongemoeid. De lijsten 'keep' vormen de lijst 'niet aanraken': geen punt van een andere lijst mag erin vallen. Elk punt heeft een reden, een bron en een bewijsstatus: BRON (Microsoft-documentatie of in-box ADMX), AFGELEID (volgt uit een bron en het ontwerp), ANECDOTE (alleen een bron van een derde) of AANNAME (geen bron; een VM moet het bevestigen). Toelichting: image/policy/lockdown.md.",
+  "appx": {
+    "remove": [
+      {
+        "name": "Microsoft.Copilot",
+        "reason": "Copilot-app (consumentenversie). Besluit 10: de AI-functies staan uit. Het beleid in windows.json houdt de app daarna weg.",
+        "source": "ontwerp besluit 10; AppxPackageManager.admx (Microsoft.Copilot_8wekyb3d8bbwe)",
+        "evidence": "BRON"
+      },
+      {
+        "name": "Microsoft.MicrosoftOfficeHub",
+        "reason": "Microsoft 365 Copilot-app. Besluit 10: de AI-functies staan uit.",
+        "source": "ontwerp besluit 10; AppxPackageManager.admx (Microsoft.MicrosoftOfficeHub_8wekyb3d8bbwe)",
+        "evidence": "BRON"
+      },
+      {
+        "name": "MSTeams",
+        "reason": "Nieuwe Teams. Besluit 8: geen Teams in het image.",
+        "source": "ontwerp besluit 8; AppxPackageManager.admx (MSTeams_8wekyb3d8bbwe)",
+        "evidence": "BRON"
+      },
+      {
+        "name": "Microsoft.OutlookForWindows",
+        "reason": "Nieuwe Outlook. Besluit 8: geen Outlook in het image.",
+        "source": "ontwerp besluit 8; AppxPackageManager.admx (Microsoft.OutlookForWindows_8wekyb3d8bbwe)",
+        "evidence": "BRON"
+      },
+      {
+        "name": "MicrosoftCorporationII.QuickAssist",
+        "reason": "Quick Assist is uit het image (besluit 2).",
+        "source": "ontwerp besluit 2; AppxPackageManager.admx (MicrosoftCorporationII.QuickAssist_8wekyb3d8bbwe); notitie i3 par. 1.4",
+        "evidence": "BRON"
+      },
+      {
+        "name": "Microsoft.YourPhone",
+        "reason": "Phone Link is uit het image (besluit 2).",
+        "source": "ontwerp besluit 2. De naam staat niet in Learn of de ADMX; alleen waargenomen op een Windows 11-werkplek.",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "MicrosoftWindows.CrossDevice",
+        "reason": "Hoort bij Phone Link, dat uit het image is (besluit 2).",
+        "source": "ontwerp besluit 2; notitie i3 par. 1.4 (Cross Device [OPEN]). De naam is alleen waargenomen op een Windows 11-werkplek.",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "MicrosoftWindows.Client.WebExperience",
+        "reason": "Windows Web Experience Pack (widgets). Besluit 10: widgets staan uit. Het beleid AllowNewsAndInterests in windows.json blokkeert alleen het gebruik.",
+        "source": "ontwerp besluit 10; notitie i3 par. 1.3 (verwijderen van het pakket [OPEN]). De naam is alleen waargenomen op een Windows 11-werkplek.",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.BingSearch",
+        "reason": "Bing-zoekapp. Besluit 10: zoeken zonder internet.",
+        "source": "ontwerp besluit 10. De naam staat niet in Learn of de ADMX; alleen waargenomen op een Windows 11-werkplek.",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.BingNews",
+        "reason": "Consumentenapp (nieuws). Besluit 10: geen consumentenfuncties.",
+        "source": "ontwerp besluit 10; AppxPackageManager.admx (Microsoft.BingNews_8wekyb3d8bbwe); opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.BingWeather",
+        "reason": "Consumentenapp (weer). Besluit 10: geen consumentenfuncties.",
+        "source": "ontwerp besluit 10; AppxPackageManager.admx (Microsoft.BingWeather_8wekyb3d8bbwe); opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.MicrosoftSolitaireCollection",
+        "reason": "Spel. Besluit 10: geen consumentenfuncties.",
+        "source": "ontwerp besluit 10; AppxPackageManager.admx (Microsoft.MicrosoftSolitaireCollection_8wekyb3d8bbwe); opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Clipchamp.Clipchamp",
+        "reason": "Videobewerker met een cloudaccount; geen examenonderdeel.",
+        "source": "AppxPackageManager.admx (Clipchamp.Clipchamp_yxz26nhyzhsrt); opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.WindowsFeedbackHub",
+        "reason": "Feedback Hub stuurt feedback en diagnostische gegevens naar Microsoft; geen examenonderdeel.",
+        "source": "AppxPackageManager.admx (Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe); opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.GamingApp",
+        "reason": "Xbox-app; geen examenonderdeel.",
+        "source": "AppxPackageManager.admx (Microsoft.GamingApp_8wekyb3d8bbwe); opdracht A2 (Xbox-onderdelen)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.XboxIdentityProvider",
+        "reason": "Xbox-aanmelding; geen examenonderdeel.",
+        "source": "AppxPackageManager.admx (Microsoft.XboxIdentityProvider_8wekyb3d8bbwe); opdracht A2 (Xbox-onderdelen)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.XboxSpeechToTextOverlay",
+        "reason": "Xbox-onderdeel; geen examenonderdeel.",
+        "source": "AppxPackageManager.admx (Microsoft.XboxSpeechToTextOverlay_8wekyb3d8bbwe); opdracht A2 (Xbox-onderdelen)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.Xbox.TCUI",
+        "reason": "Xbox-onderdeel; geen examenonderdeel.",
+        "source": "AppxPackageManager.admx (Microsoft.Xbox.TCUI_8wekyb3d8bbwe); opdracht A2 (Xbox-onderdelen)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.XboxGamingOverlay",
+        "reason": "Game Bar kan het scherm opnemen; Xbox-onderdeel zonder examenfunctie.",
+        "source": "opdracht A2 (Xbox-onderdelen); notitie i3 par. 1.4 (Game Bar). De naam staat niet in de ADMX; alleen waargenomen op een Windows 11-werkplek.",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.OneDriveSync",
+        "reason": "OneDrive is uit het image (besluit 8). Op nieuwere Windows 11-builds is OneDrive ook als app aanwezig.",
+        "source": "ontwerp besluit 8. De naam is alleen waargenomen op een Windows 11-werkplek; of de Marketplace-image hem heeft, is niet gemeten.",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.OneDrive.Photos",
+        "reason": "Onderdeel van OneDrive; OneDrive is uit het image (besluit 8).",
+        "source": "ontwerp besluit 8. De naam is alleen waargenomen op een Windows 11-werkplek; of de Marketplace-image hem heeft, is niet gemeten.",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.Windows.Photos",
+        "reason": "Foto's heeft AI-functies waarvoor geen beleid bestaat; de notitie adviseert de app te verwijderen of te blokkeren.",
+        "source": "notitie i3 par. 1.2 rij 14; AppxPackageManager.admx (Microsoft.Windows.Photos_8wekyb3d8bbwe)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.ScreenSketch",
+        "reason": "Knipprogramma maakt schermafbeeldingen en heeft AI-acties waarvoor geen beleid bestaat; de notitie adviseert de app te verwijderen of te blokkeren.",
+        "source": "notitie i3 par. 1.2 rij 14 en par. 1.4; AppxPackageManager.admx (Microsoft.ScreenSketch_8wekyb3d8bbwe)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.MicrosoftStickyNotes",
+        "reason": "Sticky Notes kan notities met een account synchroniseren; besluit 8: geen cloudlocaties.",
+        "source": "ontwerp besluit 8; AppxPackageManager.admx (Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.Todos",
+        "reason": "To Do bewaart taken in een cloudaccount; besluit 8: geen cloudlocaties.",
+        "source": "ontwerp besluit 8; AppxPackageManager.admx (Microsoft.Todos_8wekyb3d8bbwe)",
+        "evidence": "AFGELEID"
+      }
+    ],
+    "keep": [
+      {
+        "name": "Microsoft.WindowsCalculator",
+        "reason": "Rekenmachine: een profiel kan hem als applicatie kiezen. AppLocker laat een student alleen starten wat het profiel noemt.",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.WindowsNotepad",
+        "reason": "Kladblok blijft. De AI-functies staan uit door het beleid in windows.json (besluit 10).",
+        "source": "ontwerp besluit 10; notitie i3 par. 1.2 rij 12",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.Paint",
+        "reason": "Paint blijft. Cocreator, generatieve vulling en Image Creator staan uit door het beleid in windows.json (besluit 10).",
+        "source": "ontwerp besluit 10; notitie i3 par. 1.2 rij 13",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.WindowsTerminal",
+        "reason": "Windows Terminal blijft voor de beheerder. AppLocker en de eigen shell houden de student ervan af.",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.ZuneMusic",
+        "reason": "Media Player blijft: geluid afspelen blijft op de VM toegestaan (besluit 11) en een examen kan het nodig hebben.",
+        "source": "ontwerp besluit 11",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.VCLibs*",
+        "reason": "Raamwerk voor apps uit de Store. Apps die blijven, hebben het nodig.",
+        "source": "notitie i3 par. 1.5 (niet verwijderen zonder test); opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.UI.Xaml*",
+        "reason": "Raamwerk voor apps uit de Store. Apps die blijven, hebben het nodig.",
+        "source": "notitie i3 par. 1.5 (niet verwijderen zonder test); opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.NET.Native*",
+        "reason": "Runtime voor apps uit de Store. Apps die blijven, hebben het nodig.",
+        "source": "opdracht A2 (.NET-runtime van Store-afhankelijkheden)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.WindowsAppRuntime*",
+        "reason": "Runtime van de Windows App SDK. Apps die blijven, hebben hem nodig.",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "MicrosoftCorporationII.WinAppRuntime*",
+        "reason": "Runtime van de Windows App SDK. Apps die blijven, hebben hem nodig.",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.WindowsStore",
+        "reason": "De Store blijft: Microsoft beschrijft niet wat breekt zonder Store.",
+        "source": "notitie i3 par. 1.5",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.StorePurchaseApp",
+        "reason": "Hoort bij de Store; Microsoft beschrijft niet wat breekt zonder Store.",
+        "source": "notitie i3 par. 1.5",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.DesktopAppInstaller",
+        "reason": "App Installer blijft: Microsoft beschrijft niet wat breekt zonder dit pakket.",
+        "source": "notitie i3 par. 1.5",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.SecHealthUI",
+        "reason": "Windows Security blijft: Defender en de ASR-regels hebben het nodig.",
+        "source": "opdracht A2 (Windows Security)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.AAD.BrokerPlugin",
+        "reason": "Aanmelden met Entra gaat hierlangs.",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.Windows.ShellExperienceHost",
+        "reason": "Onderdeel van de shell van Windows.",
+        "source": "notitie i3 par. 1.5 (niet verwijderen zonder test)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.Windows.StartMenuExperienceHost",
+        "reason": "Onderdeel van de shell van Windows.",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.Windows.CloudExperienceHost",
+        "reason": "Nodig voor de eerste start en het aanmelden (OOBE).",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "MicrosoftWindows.Client.CBS",
+        "reason": "Onderdeel van Windows zelf.",
+        "source": "notitie i3 par. 1.5 (niet verwijderen zonder test)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "MicrosoftWindows.Client.Core",
+        "reason": "Onderdeel van Windows zelf; waargenomen als niet te verwijderen.",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.Win32WebViewHost",
+        "reason": "Waargenomen als niet te verwijderen; webonderdelen hebben het nodig.",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.Windows.SecureAssessmentBrowser",
+        "reason": "Waargenomen als niet te verwijderen onderdeel van Windows.",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft.MicrosoftEdge*",
+        "reason": "Edge en zijn onderdelen blijven: de examens draaien in Edge.",
+        "source": "opdracht A2 (Edge)",
+        "evidence": "AFGELEID"
+      }
+    ]
+  },
+  "oneDrive": {
+    "uninstall": {
+      "setupPaths": ["SysWOW64\\OneDriveSetup.exe", "System32\\OneDriveSetup.exe"],
+      "arguments": "/uninstall",
+      "reason": "OneDrive is uit het image (besluit 8). De deinstallatie haalt een bestaande installatie weg. Het beleid DisableFileSyncNGSC in windows.json staat daar los van en wordt hier niet herhaald.",
+      "source": "ontwerp besluit 8; notitie i3 par. 6 (verwijderen van OneDrive [OPEN]); Learn sharepoint/per-machine-installation beschrijft alleen het installeren met /allusers",
+      "evidence": "AANNAME"
+    },
+    "defaultUser": {
+      "hive": "Users\\Default\\NTUSER.DAT",
+      "runValues": [
+        {
+          "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "name": "OneDriveSetup",
+          "reason": "Zonder deze waarde installeert Windows OneDrive niet bij de eerste aanmelding van een nieuw profiel.",
+          "source": "notitie i3 par. 8 stap 10 (geen herinstallatie via de Run-sleutel). De naam van de waarde staat niet in Learn.",
+          "evidence": "AANNAME"
+        }
+      ]
+    }
+  },
+  "services": {
+    "disable": [
+      {
+        "name": "WebClient",
+        "reason": "WebDAV-dienst. De verbodslijst van applicatiecontrole weigert davsvc.dll en webclnt.dll; Microsoft raadt dan aan de dienst ook uit te zetten.",
+        "source": "Learn windows/security/application-security/application-control/app-control-for-business/design/applications-that-can-bypass-appcontrol (voetnoot 3); image/policy/appcontrol/README.md",
+        "evidence": "BRON"
+      }
+    ],
+    "keep": [
+      {
+        "name": "RdAgent",
+        "reason": "Azure-agent. De verborgen laatste stap van Image Builder wacht tot deze dienst draait.",
+        "source": "notitie i5 par. 3 (S4, S9)",
+        "evidence": "BRON"
+      },
+      {
+        "name": "WindowsAzureGuestAgent",
+        "reason": "Azure-agent. De verborgen laatste stap van Image Builder wacht tot deze dienst draait.",
+        "source": "notitie i5 par. 3 (S4, S9)",
+        "evidence": "BRON"
+      },
+      {
+        "name": "WindowsAzureTelemetryService",
+        "reason": "Azure-agent, als de dienst bestaat. De verborgen laatste stap van Image Builder wacht erop.",
+        "source": "notitie i5 par. 3 (S4, S9)",
+        "evidence": "BRON"
+      },
+      {
+        "name": "WinRM",
+        "reason": "Image Builder heeft WinRM nodig tot sysprep. De eerste start van de VM zet het uit.",
+        "source": "ontwerp besluit 13; notitie i5 par. 3 (S9, S10)",
+        "evidence": "BRON"
+      },
+      {
+        "name": "seclogon",
+        "reason": "Zonder Secundair aanmelden werkt Run Command met runAsUser niet. De eerste start beslist erover, niet de lockdown.",
+        "source": "notitie i5 par. 3 (S34); image/payload/README.md",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "RDAgentBootLoader",
+        "reason": "Boot loader van de AVD-agent. De firewallregels voor de AVD-hosts zijn aan deze dienst gebonden.",
+        "source": "image/policy/firewall/base.json",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "TermService",
+        "reason": "Extern bureaublad: de AVD-sessie loopt erover. De firewallregels voor de sessie zijn aan deze dienst gebonden.",
+        "source": "image/policy/firewall/base.json; opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Dnscache",
+        "reason": "Naamresolutie. De firewallregels voor DNS zijn aan deze dienst gebonden.",
+        "source": "image/policy/firewall/base.json; ontwerp par. 8",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Dhcp",
+        "reason": "Netwerkadres van de VM in Azure. De firewallregel voor DHCP is aan deze dienst gebonden.",
+        "source": "image/policy/firewall/base.json; ontwerp par. 8",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "sppsvc",
+        "reason": "Windows-activering (azkms). De firewallregel voor de activering is aan deze dienst gebonden.",
+        "source": "image/policy/firewall/base.json; ontwerp par. 8; opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "CryptSvc",
+        "reason": "Certificaten en catalogi: ondertekening, App Control en Windows Update hebben het nodig. De firewallregel voor de certificaathosts is aan deze dienst gebonden.",
+        "source": "image/policy/firewall/base.json; opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "AppIDSvc",
+        "reason": "Application Identity: AppLocker werkt er niet zonder. Set-RiseAppLockerPolicy zet hem op automatisch en de probe controleert dat hij draait.",
+        "source": "image/payload/README.md (probe: appLockerRunning); opdracht A2",
+        "evidence": "BRON"
+      },
+      {
+        "name": "gpsvc",
+        "reason": "Group Policy Client: het lokale beleid (Registry.pol) wordt erdoor toegepast.",
+        "source": "image/policy/registry/README.md; opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "EventLog",
+        "reason": "Logboeken: het bewijs van de aanvalstest komt hieruit.",
+        "source": "ontwerp laag 7; opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Winmgmt",
+        "reason": "WMI: de probe en de eerste start lezen er gegevens uit.",
+        "source": "opdracht A2",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "BITS",
+        "reason": "Windows Update gebruikt hem tijdens de build. Updates tijdens het examen staan al uit via beleid.",
+        "source": "opdracht A2; windows.json (NoAutoUpdate)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "wuauserv",
+        "reason": "Windows Update tijdens de build. Updates tijdens het examen staan al uit via beleid.",
+        "source": "opdracht A2; windows.json (NoAutoUpdate)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "UsoSvc",
+        "reason": "Windows Update tijdens de build; Microsoft beschrijft deze dienst niet voor dit gebruik.",
+        "source": "notitie i3 par. 1.6 [OPEN]",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "WaaSMedicSvc",
+        "reason": "Windows Update tijdens de build; Microsoft beschrijft deze dienst niet voor dit gebruik.",
+        "source": "notitie i3 par. 1.6 [OPEN]",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Schedule",
+        "reason": "Taakplanner: de taak RISE First Boot draait erdoor.",
+        "source": "image/payload/README.md (Install-FirstBootTask)",
+        "evidence": "BRON"
+      },
+      {
+        "name": "msiserver",
+        "reason": "Windows Installer: de registratie van de host installeert de AVD-agent met msiexec.",
+        "source": "image/payload/README.md (register-host.ps1)",
+        "evidence": "BRON"
+      },
+      {
+        "name": "TrustedInstaller",
+        "reason": "Onderhoud van Windows: features en updates hebben het nodig.",
+        "source": "",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "vmic*",
+        "reason": "Integratiediensten van Hyper-V (heartbeat, afsluiten, tijd). Een VM in Azure gebruikt ze.",
+        "source": "",
+        "evidence": "AANNAME"
+      }
+    ]
+  },
+  "features": {
+    "disable": [
+      {
+        "name": "SMB1Protocol",
+        "reason": "SMBv1 is verouderd. Windows 11 installeert het niet; dit vangt een image waar het wel aan staat.",
+        "source": "notitie i3 par. 3.3 (S47); Learn windows-server/storage/file-server/troubleshoot/detect-enable-and-disable-smbv1-v2-v3. Gemeten op de runner (Windows Server 2025, build 26100): het onderdeel bestaat, DisabledWithPayloadRemoved.",
+        "evidence": "BRON"
+      },
+      {
+        "name": "MicrosoftWindowsPowerShellV2",
+        "reason": "Windows PowerShell 2.0 is verouderd. Microsoft haalt het uit Windows 11 vanaf 24H2 (augustus 2025). Dit vangt een build waar het nog aan staat.",
+        "source": "Microsoft Support KB5065506 (PowerShell 2.0 removal from Windows). De naam komt uit een discussie op GitHub (PowerShell/PowerShell #25413). Gemeten op de runner (Windows Server 2025, build 26100): het onderdeel bestaat niet.",
+        "evidence": "ANECDOTE"
+      },
+      {
+        "name": "MicrosoftWindowsPowerShellV2Root",
+        "reason": "Hoofdonderdeel van Windows PowerShell 2.0; zie MicrosoftWindowsPowerShellV2.",
+        "source": "Microsoft Support KB5065506. De naam komt uit een discussie op GitHub (PowerShell/PowerShell #25413); notitie i3 par. 1.5 noemt hem [OPEN]. Gemeten op de runner (Windows Server 2025, build 26100): het onderdeel bestaat niet.",
+        "evidence": "ANECDOTE"
+      },
+      {
+        "name": "TelnetClient",
+        "reason": "Telnet-client: onversleuteld protocol dat in een examen-image niets te zoeken heeft.",
+        "source": "Learn powershell/dsc/reference/resources/microsoft/windows/optionalfeaturelist/examples/get-optional-feature (naam); opdracht A2. Gemeten op de runner (Windows Server 2025, build 26100): de naam bestaat, Disabled.",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "TFTP",
+        "reason": "TFTP-client: onversleuteld protocol dat in een examen-image niets te zoeken heeft.",
+        "source": "Learn windows-hardware/manufacture/desktop/enable-or-disable-windows-features-using-dism (naam); opdracht A2. Gemeten op de runner (Windows Server 2025, build 26100): de naam bestaat, Disabled.",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Containers-DisposableClientVM",
+        "reason": "Windows Sandbox start een tweede, niet gecontroleerde omgeving.",
+        "source": "Learn windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-install (naam); opdracht A2. Gemeten op de runner (Windows Server 2025, build 26100): het onderdeel bestaat niet; op Windows 11 niet gemeten.",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft-Windows-Subsystem-Linux",
+        "reason": "WSL start Linux-programma's buiten de applicatiecontrole om; de aanvalstest probeert bash en wsl.",
+        "source": "Learn windows/wsl/install-manual (naam); ontwerp bijlage (aanvallen als student); opdracht A2. Gemeten op de runner (Windows Server 2025, build 26100): de naam bestaat, Enabled.",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Printing-PrintToPDFServices-Features",
+        "reason": "Microsoft Print to PDF. Besluit 11: het Windows-onderdeel is verwijderd.",
+        "source": "ontwerp besluit 11. De naam komt uit een antwoord op Microsoft Q&A; notitie i3 par. 1.5 noemt hem [OPEN]. Gemeten op de runner (Windows Server 2025, build 26100): de naam bestaat, Enabled.",
+        "evidence": "ANECDOTE"
+      },
+      {
+        "name": "Printing-XPSServices-Features",
+        "reason": "Microsoft XPS Document Writer. Besluit 11: het Windows-onderdeel is verwijderd.",
+        "source": "ontwerp besluit 11. De naam komt uit een lijst van Get-WindowsOptionalFeature van een derde; notitie i3 par. 1.5 noemt hem [OPEN]. Gemeten op de runner (Windows Server 2025, build 26100): de naam bestaat, Disabled.",
+        "evidence": "ANECDOTE"
+      }
+    ],
+    "keep": [
+      {
+        "name": "Microsoft-Hyper-V*",
+        "reason": "Trusted Launch, VBS en geheugenintegriteit (HVCI) mogen niet breken.",
+        "source": "opdracht A2",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "VirtualMachinePlatform",
+        "reason": "Trusted Launch, VBS en geheugenintegriteit (HVCI) mogen niet breken.",
+        "source": "opdracht A2",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "HypervisorPlatform",
+        "reason": "Trusted Launch, VBS en geheugenintegriteit (HVCI) mogen niet breken.",
+        "source": "opdracht A2",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "NetFx*",
+        "reason": ".NET Framework blijft; de notitie raadt af NetFX3 te verwijderen zonder bewijs dat het ongebruikt is.",
+        "source": "notitie i3 par. 1.5",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Windows-Defender*",
+        "reason": "Defender en de ASR-regels blijven.",
+        "source": "ontwerp besluit 14",
+        "evidence": "AFGELEID"
+      }
+    ]
+  },
+  "capabilities": {
+    "remove": [
+      {
+        "name": "App.Support.QuickAssist",
+        "reason": "Quick Assist als Feature on Demand. Besluit 2: Quick Assist is uit het image. Op nieuwere builds is het een app (zie appx).",
+        "source": "ontwerp besluit 2; notitie i3 par. 1.4 en 1.5 (S23: App.Support.QuickAssist~~~~0.0.1.0). Gemeten op de runner (Windows Server 2025, build 26100): de mogelijkheid bestaat niet.",
+        "evidence": "BRON"
+      },
+      {
+        "name": "App.StepsRecorder",
+        "reason": "Steps Recorder legt schermafbeeldingen van een sessie vast. Op de runner (Windows Server 2025, build 26100) bestaat het onderdeel en is het geinstalleerd; op Windows 11 25H2 is het niet gemeten.",
+        "source": "notitie i3 par. 1.4 en 1.5 (S23: App.StepsRecorder~~~~0.0.1.0; verwijderstatus [OPEN]); gemeten op de runner.",
+        "evidence": "AFGELEID"
+      }
+    ],
+    "keep": [
+      {
+        "name": "Microsoft.Windows.Sense.Client",
+        "reason": "Sensor van Defender voor Eindpunten.",
+        "source": "notitie i3 par. 1.5",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Windows.Client.ShellComponents",
+        "reason": "Onderdeel van de shell.",
+        "source": "notitie i3 par. 1.5",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "NetFX3",
+        "reason": ".NET Framework 3.5 blijft zolang niet bewezen is dat niets het gebruikt.",
+        "source": "notitie i3 par. 1.5",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Microsoft.Windows.Notepad*",
+        "reason": "Kladblok blijft (zie appx).",
+        "source": "ontwerp besluit 10",
+        "evidence": "AFGELEID"
+      }
+    ]
+  },
+  "audit": {
+    "checks": [
+      {
+        "key": "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\\Audit",
+        "name": "ProcessCreationIncludeCmdLine_Enabled",
+        "forbiddenValue": 1,
+        "reason": "Met waarde 1 zet Windows de opdrachtregel van elk proces in gebeurtenis 4688. Het registratietoken van de host staat op de opdrachtregel van msiexec. De lockdown zet de waarde niet aan en weigert een image waar hij aan staat.",
+        "source": "ontwerp besluit 6; image/payload/README.md (MsiHiddenProperties); Learn windows-server/identity/ad-ds/manage/component-updates/command-line-process-auditing; in-box AuditSettings.admx (IncludeCmdLine: aan is 1, uit is 0)",
+        "evidence": "BRON"
+      }
+    ],
+    "decisions": [
+      {
+        "name": "Opdrachtregel in gebeurtenis 4688",
+        "decision": "niet aanzetten",
+        "reason": "De opdrachtregel van msiexec bevat het registratietoken. Notitie i3 par. 5 stelde het aanzetten voor; de eigenaar heeft dat afgewezen.",
+        "source": "ontwerp besluit 6; opdracht A2; notitie i3 par. 5",
+        "evidence": "BRON"
+      },
+      {
+        "name": "Audit Process Creation zonder opdrachtregel",
+        "decision": "niet gewijzigd",
+        "reason": "De opdracht staat het toe, maar het ontwerp vraagt er geen besluit om en de aanvalstest leest AppLocker en CodeIntegrity. Aanzetten vraagt eerst een meting van de grootte van het beveiligingslogboek en van het effect op sysprep.",
+        "source": "opdracht A2; ontwerp par. 9",
+        "evidence": "AANNAME"
+      }
+    ]
+  },
+  "eventLogs": {
+    "clear": [
+      {
+        "name": "Microsoft-Windows-CodeIntegrity/Operational",
+        "reason": "De eerste start begint met een schoon logboek van App Control.",
+        "source": "notitie i3 par. 5 (S55); Learn windows-hardware/manufacture/desktop/sysprep-command-line-options (sysprep /generalize wist de logboeken ook); opdracht A2",
+        "evidence": "BRON"
+      },
+      {
+        "name": "Microsoft-Windows-AppLocker/EXE and DLL",
+        "reason": "De eerste start begint met schone logboeken van AppLocker.",
+        "source": "Learn windows/security/application-security/application-control/app-control-for-business/applocker/plan-for-applocker-policy-management (de vier logboeken); opdracht A2",
+        "evidence": "BRON"
+      },
+      {
+        "name": "Microsoft-Windows-AppLocker/MSI and Script",
+        "reason": "De eerste start begint met schone logboeken van AppLocker.",
+        "source": "Learn windows/security/application-security/application-control/app-control-for-business/applocker/plan-for-applocker-policy-management (de vier logboeken); opdracht A2",
+        "evidence": "BRON"
+      },
+      {
+        "name": "Microsoft-Windows-AppLocker/Packaged app-Deployment",
+        "reason": "De eerste start begint met schone logboeken van AppLocker.",
+        "source": "Learn windows/security/application-security/application-control/app-control-for-business/applocker/plan-for-applocker-policy-management (de vier logboeken); opdracht A2",
+        "evidence": "BRON"
+      },
+      {
+        "name": "Microsoft-Windows-AppLocker/Packaged app-Execution",
+        "reason": "De eerste start begint met schone logboeken van AppLocker.",
+        "source": "Learn windows/security/application-security/application-control/app-control-for-business/applocker/plan-for-applocker-policy-management (de vier logboeken); opdracht A2",
+        "evidence": "BRON"
+      },
+      {
+        "name": "Windows PowerShell",
+        "reason": "De scripts van de build staan in dit logboek; de eerste start begint schoon.",
+        "source": "opdracht A2",
+        "evidence": "AANNAME"
+      },
+      {
+        "name": "Microsoft-Windows-PowerShell/Operational",
+        "reason": "Hoort bij de scripts van de build; de eerste start begint schoon.",
+        "source": "notitie i3 par. 5 (S58)",
+        "evidence": "AFGELEID"
+      }
+    ],
+    "keep": [
+      {
+        "name": "Security",
+        "reason": "Bewijs en diagnose van de build; sysprep wist de logboeken zelf.",
+        "source": "opdracht A2 (alleen CodeIntegrity, AppLocker en Windows PowerShell)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "System",
+        "reason": "Diagnose als sysprep of de eerste start misgaat.",
+        "source": "opdracht A2 (alleen CodeIntegrity, AppLocker en Windows PowerShell)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "Application",
+        "reason": "Diagnose als sysprep of de eerste start misgaat.",
+        "source": "opdracht A2 (alleen CodeIntegrity, AppLocker en Windows PowerShell)",
+        "evidence": "AFGELEID"
+      }
+    ]
+  },
+  "cleanup": {
+    "tempFilePatterns": [
+      {
+        "name": "rise-*",
+        "reason": "Tijdelijke bestanden van de RISE-scripts in de map voor tijdelijke bestanden (rise-pack-*.out, rise-manifest-*.json).",
+        "source": "image/build/vm/Install-Packs.ps1 en Install-Payload.ps1 (namen van de tijdelijke bestanden)",
+        "evidence": "AFGELEID"
+      },
+      {
+        "name": "*.rise-tmp",
+        "reason": "Onvoltooide downloads van Install-Payload.ps1.",
+        "source": "image/build/vm/Install-Payload.ps1",
+        "evidence": "AFGELEID"
+      }
+    ],
+    "keep": [
+      {
+        "name": "C:\\Windows\\Temp",
+        "reason": "Image Builder draait zijn scripts vanuit deze map. De lockdown wist hem niet, alleen de eigen tijdelijke bestanden van RISE.",
+        "source": "notitie i5 par. 3",
+        "evidence": "AFGELEID"
+      }
+    ]
+  }
+}
