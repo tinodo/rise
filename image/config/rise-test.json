@@ -41,6 +41,9 @@
   "edge": {
     "allowedSites": ["exam.example.nl"]
   },
+  "appControl": {
+    "mode": "audit"
+  },
   "office": {
     "licensing": "user"
   },

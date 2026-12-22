@@ -139,7 +139,7 @@ function Invoke-ImageBuildPreflight {
     $steps = @(Read-PostPackStep -RepositoryRoot $Context.RepositoryRoot -Repository $Context.Repository -CommitSha $Context.CommitSha)
     Write-SafeLine "Stappen na de pakketten (beleid en lockdown): $($steps.Count)."
 
-    $manifest = New-ImageManifest -RepositoryRoot $Context.RepositoryRoot -CommitSha $Context.CommitSha -Packs @($config.packs) -GeneratedUtc (& $Context.Clock)
+    $manifest = New-ImageManifest -RepositoryRoot $Context.RepositoryRoot -CommitSha $Context.CommitSha -Packs @($config.packs) -GeneratedUtc (& $Context.Clock) -ConfigSource $Context.Config
     $manifestCheck = Test-ImageManifest -Json $manifest.Json -RepositoryRoot $Context.RepositoryRoot
     if (-not $manifestCheck.Valid) {
         throw ("Het manifest is niet geldig:`n" + ($manifestCheck.Problems -join "`n"))

@@ -97,6 +97,15 @@
         }
       }
     },
+    "appControl": {
+      "description": "De modus van applicatiecontrole in deze build. audit bouwt beide basisbeleiden met optie 3 (Enabled:Audit Mode): de test-VM schrijft op wat het beleid zou blokkeren. Een auditversie is nooit bruikbaar voor een examen. Zonder deze sectie bouwt de build in auditmodus.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": { "enum": ["audit", "enforced"] }
+      }
+    },
     "office": {
       "type": "object",
       "additionalProperties": false,

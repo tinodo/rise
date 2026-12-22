@@ -1,0 +1,204 @@
+Set-StrictMode -Version Latest
+
+# Gedeeld door Test-BuildPolicy.vm.ps1 en Live-BuildPolicy.vm.ps1: een nagemaakte build-VM in een tijdelijke map
+# (C:\RISE, C:\RISE-build en de map van de shell), de haken voor Build-Policy.ps1 en de controle van het contract met
+# apply-profile.ps1. Alleen functies; dit bestand voert niets uit. Windows PowerShell 5.1.
+. (Join-Path $PSScriptRoot 'Test-RuntimeContract.vm.ps1')
+
+$script:BuildPolicyImageRoot = Get-ImageRoot
+$script:BuildPolicyScript = Join-Path $script:BuildPolicyImageRoot 'build\vm\Build-Policy.ps1'
+$script:ApplyProfileScript = Join-Path $script:BuildPolicyImageRoot 'payload\scripts\apply-profile.ps1'
+
+# Het woord waarmee platform-signers.json een ondertekenaar als vastgesteld telt. De generator op deze branch kent het
+# woord dat in de module staat; de tests lezen het daar, zodat ze de volgorde van het samenvoegen niet hoeven te kennen.
+function Get-PlatformStatusWord {
+    $module = [System.IO.File]::ReadAllText((Join-Path $script:BuildPolicyImageRoot 'policy\appcontrol\RiseAppControlPolicy.psm1'))
+    if ($module -match "StartsWith\('vastgesteld'") { return 'vastgesteld' }
+    return 'bevestigd'
+}
+
+function Write-ResolvedPlatformSigners {
+    param([Parameter(Mandatory)] [string] $Path)
+    $word = Get-PlatformStatusWord
+    $ids = 'azure-guest-agent', 'azure-extension-handlers', 'avd-agent', 'avd-boot-loader', 'avd-sxs-network-stack', 'avd-geneva-agent'
+    $entries = @()
+    $index = 0
+    foreach ($id in $ids) {
+        $index++
+        $entries += [ordered]@{
+            id = $id
+            onderdeel = $id
+            status = ($word + ': test')
+            signer = [ordered]@{
+                name = ('Test CA ' + $index)
+                publisher = ('Test Uitgever ' + $index)
+                certRoot = [ordered]@{ type = 'TBS'; value = ([string] $index * 64) }
+                files = @([ordered]@{ fileName = ('test' + $index + '.exe'); minimumFileVersion = '1.0.0.0' })
+            }
+        }
+    }
+    $json = [ordered]@{ schemaVersion = 1; entries = $entries } | ConvertTo-Json -Depth 8
+    [System.IO.File]::WriteAllText($Path, $json, [System.Text.Encoding]::ASCII)
+}
+
+# Een build-VM in een tijdelijke map: de RISE-scripts en -modules (de echte, met de testbewaking van New-RuntimeLib),
+# de echte bronnen van image/policy, de beschrijving van rise-testapp, een nepshell en de configuratie.
+# -ConfigMode: audit of enforced; leeg laat de sectie appControl weg. -ResolveSigners vult platform-signers.json.
+function New-BuildPolicyEnvironment {
+    param(
+        [string] $ConfigMode = 'audit',
+        [switch] $ResolveSigners,
+        [string] $Workspace
+    )
+    if (-not $Workspace) { $Workspace = New-RuntimeWorkspace }
+    $imageRoot = $script:BuildPolicyImageRoot
+    $root = Join-Path $Workspace 'RISE'
+    $build = Join-Path $Workspace 'RISE-build'
+    $shell = Join-Path $Workspace 'Shell'
+    $lib = Join-Path $root 'bin\lib'
+    foreach ($directory in $lib, $shell, $build, (Join-Path $root 'packs\rise-testapp'), (Join-Path $root 'state')) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $imageRoot 'payload\scripts') -Filter '*.ps1' -File)) {
+        Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $root 'bin')
+    }
+    Copy-Item -LiteralPath (Join-Path $imageRoot 'payload\probe.ps1') -Destination (Join-Path $root 'probe.ps1')
+    New-RuntimeLib -Path $lib
+    Copy-Item -LiteralPath (Join-Path $imageRoot 'policy') -Destination (Join-Path $build 'policy') -Recurse
+    Copy-Item -LiteralPath (Join-Path $imageRoot 'packs\rise-testapp\pack.json') -Destination (Join-Path $root 'packs\rise-testapp\pack.json')
+    [System.IO.File]::WriteAllText((Join-Path $shell 'RiseShell.exe'), 'nep-shell', [System.Text.Encoding]::ASCII)
+
+    $config = [System.IO.File]::ReadAllText((Join-Path $imageRoot 'config\rise-test.json'))
+    if ($ConfigMode -eq '') { $config = [regex]::Replace($config, '"appControl"\s*:\s*\{[^}]*\}\s*,', '') }
+    else { $config = $config.Replace('"mode": "audit"', ('"mode": "' + $ConfigMode + '"')) }
+    [System.IO.File]::WriteAllText((Join-Path $build 'config.json'), $config, [System.Text.Encoding]::ASCII)
+    if ($ResolveSigners) { Write-ResolvedPlatformSigners -Path (Join-Path $build 'policy\appcontrol\platform-signers.json') }
+
+    return [pscustomobject]@{
+        Workspace = $Workspace
+        Root = $root
+        BuildRoot = $build
+        Shell = $shell
+        Lib = $lib
+        Policy = (Join-Path $root 'policy')
+        ShellExe = (Join-Path $shell 'RiseShell.exe')
+    }
+}
+
+# Haken voor Build-Policy.ps1 zonder ConfigCI: een compiler die een kort nepbestand schrijft en een scan die hashregels
+# maakt. PackSources zegt per installatiemap welke bestanden een regel krijgen (standaard testapp.exe).
+function New-BuildPolicyHooks {
+    $state = @{
+        Compiled = (New-Object System.Collections.Generic.List[string])
+        Scans = (New-Object System.Collections.Generic.List[string])
+        PackSources = @{ 'C:\Program Files\RISE Testapp' = @('testapp.exe') }
+        FailCompile = $false
+    }
+    $compiler = {
+        param($XmlPath, $CipPath)
+        if ($state.FailCompile) { throw 'compileren mislukt (nep)' }
+        [void] $state.Compiled.Add([System.IO.Path]::GetFileName($XmlPath))
+        [System.IO.File]::WriteAllText($CipPath, ('nep-cip ' + [System.IO.Path]::GetFileName($XmlPath)), [System.Text.Encoding]::ASCII)
+    }.GetNewClosure()
+    $scanner = {
+        param($Kind, $Files, $Directory)
+        [void] $state.Scans.Add($Kind)
+        $hashes = @()
+        if ($Kind -eq 'rise') {
+            foreach ($file in $Files) {
+                $hashes += [pscustomobject]@{
+                    Name = ([System.IO.Path]::GetFileName($file) + ' Hash Sha256')
+                    Hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+                    Source = [System.IO.Path]::GetFileName($file)
+                }
+            }
+        }
+        else {
+            $index = 0
+            foreach ($source in @($state.PackSources[$Directory])) {
+                $index++
+                $hashes += [pscustomobject]@{ Name = ($source + ' Hash Sha256'); Hash = ([string] $index * 64); Source = $source }
+            }
+        }
+        return (New-RiseCiInventory -Hashes $hashes)
+    }.GetNewClosure()
+    return [pscustomobject]@{ State = $state; Compiler = $compiler; Scanner = $scanner }
+}
+
+# Draait Build-Policy.ps1 met de omgeving en de haken. Geeft de afsluitcode en de uitvoer terug.
+function Invoke-BuildPolicyScript {
+    param(
+        [Parameter(Mandatory)] $Environment,
+        $Hooks,
+        [switch] $Apply,
+        [string] $Mode,
+        [switch] $RealTools
+    )
+    $arguments = @{
+        Root = $Environment.Root
+        BuildRoot = $Environment.BuildRoot
+        ShellDirectory = $Environment.Shell
+        LibPath = $Environment.Lib
+        AllowSkeleton = $true
+    }
+    if (-not $RealTools) {
+        if ($null -eq $Hooks) { $Hooks = New-BuildPolicyHooks }
+        $arguments['Compiler'] = $Hooks.Compiler
+        $arguments['Scanner'] = $Hooks.Scanner
+    }
+    elseif ($null -ne $Hooks) {
+        if ($null -ne $Hooks.Scanner) { $arguments['Scanner'] = $Hooks.Scanner }
+    }
+    if ($Apply) { $arguments['Apply'] = $true }
+    if ($Mode) { $arguments['AppControlMode'] = $Mode }
+    $global:LASTEXITCODE = 0
+    $output = & $script:BuildPolicyScript @arguments
+    $code = [int] $global:LASTEXITCODE
+    $lines = @($output | ForEach-Object { [string] $_ })
+    return [pscustomobject]@{ Exit = $code; Lines = $lines; Text = ($lines -join "`n") }
+}
+
+# Het contract met de eerste start: apply-profile.ps1 in plan-modus leest de boom van Build-Policy.ps1 met de echte
+# modules en een profiel dat het plafond kiest. Alle haken van de machine zijn vervangen; er verandert niets.
+function Invoke-ApplyProfilePlan {
+    param([Parameter(Mandatory)] $Environment)
+    $profile = Join-Path $Environment.Root 'state\profile.json'
+    Copy-Item -LiteralPath (Join-Path $script:BuildPolicyImageRoot 'examples\profile.sample.json') -Destination $profile -Force
+    $arguments = @{
+        Root = $Environment.Root
+        LibPath = $Environment.Lib
+        GroupPolicyRoot = (Join-Path $Environment.Workspace 'GroupPolicy')
+        GroupPolicyUsersRoot = (Join-Path $Environment.Workspace 'GroupPolicyUsers')
+        ActivePolicyDirectory = (Join-Path $Environment.Workspace 'CiActive')
+        ShellPath = $Environment.ShellExe
+        ShellHash = ('c' * 64)
+        Resolver = { param($HostName) return '192.0.2.10' }
+        PathTester = { param($Path, $Type) return $true }
+        PolicyRefresh = { return 0 }
+        AppLockerRunner = { param($Action, $Arguments) return 'ok' }
+        FirewallApplier = { param($Plan) }
+    }
+    $global:LASTEXITCODE = 0
+    $output = & $script:ApplyProfileScript @arguments
+    $code = [int] $global:LASTEXITCODE
+    $lines = @($output | ForEach-Object { [string] $_ })
+    return [pscustomobject]@{ Exit = $code; Lines = $lines; Text = ($lines -join "`n") }
+}
+
+function Remove-Environment {
+    param($Environment)
+    if (Get-Command Set-RiseRoot -ErrorAction SilentlyContinue) { Set-RiseRoot -Path 'C:\RISE' }
+    Remove-RuntimeWorkspace -Path $Environment.Workspace
+}
+
+function Get-FileSnapshot {
+    # Naam, grootte en tijd van elk bestand en de namen van de mappen. De tijd van een map telt niet mee: NTFS werkt hem
+    # met vertraging bij.
+    param([Parameter(Mandatory)] [string] $Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    $items = @(Get-ChildItem -LiteralPath $Path -Recurse -Force)
+    return @($items | ForEach-Object {
+            if ($_.PSIsContainer) { $_.FullName.Substring($Path.Length) + '|dir' }
+            else { $_.FullName.Substring($Path.Length) + '|' + [string] $_.Length + '|' + [string] $_.LastWriteTimeUtc.Ticks }
+        })
+}

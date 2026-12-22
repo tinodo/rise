@@ -105,6 +105,7 @@ Het manifest (`manifest.json`) hoort bij één commit. Het noemt per bestand de 
 | `image/build/vm/*.ps1`, behalve `Install-Payload.ps1` | `C:\RISE-build\vm\` | build |
 | `image/packs/<pack>/**` | `C:\RISE-build\packs\<pack>\` | build |
 | `image/packs/<pack>/pack.json` | `C:\RISE\packs\<pack>\pack.json` | runtime |
+| de gekozen configuratie (`image/config/<naam>.json`) | `C:\RISE-build\config.json` | build |
 
 Het manifest staat niet in git, want elke run maakt het opnieuw. Het sjabloon bevat het manifest daarom als base64, in stukken van 1000 tekens. De VM schrijft het bestand en controleert de SHA-256 (`-ManifestSha256`). Alle andere bestanden haalt `Install-Payload.ps1` op uit `raw.githubusercontent.com` bij de vaste commit. Een bestand met een andere SHA-256 stopt het script.
 
@@ -147,13 +148,16 @@ Zonder `-Apply` toont `Install-Packs.ps1` het plan. `Get-RiseInventory` en `Comp
 
 ## Stappen na de pakketten
 
-`post-pack-steps.json` is gegevens, geen code. De build maakt er per stap een PowerShell-stap van met `runElevated` en `runAsSystem`. De URL en de SHA-256 berekent de build zelf.
+`post-pack-steps.json` is gegevens, geen code. De build maakt er per stap een PowerShell-stap van met `runElevated` en `runAsSystem`. De URL en de SHA-256 berekent de build zelf. De vier stappen zijn `shell`, `policy`, `firstboot` en `lockdown` (zie `image/build/vm/README.md`). Image Builder roept een stap met `scriptUri` zonder argumenten aan; de stappen draaien dan als plan. Zie *Let op: Image Builder roept de stappen zonder -Apply aan* in dat bestand.
 
 ```json
 {
   "schemaVersion": 1,
   "steps": [
-    { "name": "policy", "path": "image/policy/Apply-Policy.ps1" }
+    { "name": "shell", "path": "image/build/vm/Build-Shell.ps1" },
+    { "name": "policy", "path": "image/build/vm/Build-Policy.ps1" },
+    { "name": "firstboot", "path": "image/build/vm/Install-FirstBoot.ps1" },
+    { "name": "lockdown", "path": "image/build/vm/Lockdown.ps1" }
   ]
 }
 ```
@@ -280,7 +284,7 @@ Niets hiervan is in Azure gemeten.
 12. **Inventaris.** De lijst met werk van Windows zelf dat de inventaris negeert (Windows Update-taken, Defender), is een eerste inschatting. Er is geen echte build-VM gemeten. Valse meldingen zijn mogelijk. Ook is niet gemeten of `sfc /verifyonly` op een vers gebouwde VM met 0 eindigt.
 13. **Grootte van het manifest in het sjabloon.** Learn noemt geen grens voor een PowerShell-stap in het sjabloon. Het manifest is nu klein (7 bestanden, ongeveer 2 kB als base64) en groeit met de payload en het beleid. Een grens is niet gemeten.
 14. **Defender tijdens de build.** Niet gedocumenteerd of Defender de build verstoort.
-15. **Beleid en lockdown.** De uitvoer van de generatoren in `image/policy` (zoals `.cip` en `Registry.pol`) kan niet in git staan. Het manifest bevat daarom de bronnen (`*.json`, `*.xml`) en de modules (`*.psm1`) onder `C:\RISE-build\policy\`, en de stappen na de pakketten moeten de uitvoer op de VM maken. Wie dat doet en waar het komt (`C:\RISE\policy\`), is open.
+15. **Beleid en lockdown.** De uitvoer van de generatoren in `image/policy` (zoals `.cip` en `Registry.pol`) kan niet in git staan. Het manifest bevat daarom de bronnen (`*.json`, `*.xml`) en de modules (`*.psm1`) onder `C:\RISE-build\policy\`. De stap `policy` (`image/build/vm/Build-Policy.ps1`) maakt de uitvoer op de VM en schrijft hem naar `C:\RISE\policy\`. Dat de stappen met `-Apply` moeten draaien en wat het contract verder niet dekt, staat in `image/build/vm/README.md`.
 16. **`smoketest.ps1`.** Het manifest zet `smoketest.ps1` van een pakket niet in het image: `image/README.md` noemt onder `C:\RISE\packs\<pack>\` alleen `pack.json`. De teststap na de build moet de rooktest zelf leveren.
 17. **Replica's en ZRS.** De testconfiguratie gebruikt 1 replica per gallery en geen ZRS. Voor een productieconfiguratie is dat niet besloten.
 18. **Opdrachten van `az`.** De opdrachten en opties zijn gelezen in de referentie van Azure CLI en niet uitgevoerd, ook niet met `--help`. Dat geldt ook voor `az provider show`, `az resource list` en `az monitor activity-log list` (het tijdformaat van `--start-time`, `--select` en `--query` samen). Het activiteitenlogboek kan sneller of trager zijn dan de wachttijd van 90 seconden.

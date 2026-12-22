@@ -252,4 +252,39 @@ Invoke-ImageTest -Name 'Manifest: de repository zelf geeft een geldig manifest m
     Assert-True ($targets -notcontains 'C:\RISE-build\vm\Install-Payload.ps1') 'Install-Payload.ps1 niet'
 }
 
+Invoke-ImageTest -Name 'Manifest: de gekozen configuratie komt als C:\RISE-build\config.json (klasse build) in het manifest; slechte paden worden geweigerd' -Action {
+    $root = New-TestWorkspace
+    try {
+        New-FakeRepository -Root $root
+        Write-RepoFile $root 'image/config/rise-test.json' "{ `"schemaVersion`": 1 }`n"
+        $without = New-ImageManifest -RepositoryRoot $root -CommitSha $sha -Packs @('rise-one') -GeneratedUtc $time
+        Assert-Equal 0 @($without.Files | Where-Object { $_.target -eq 'C:\RISE-build\config.json' }).Count 'zonder -ConfigSource geen configuratie in het manifest'
+        $with = New-ImageManifest -RepositoryRoot $root -CommitSha $sha -Packs @('rise-one') -GeneratedUtc $time -ConfigSource 'image/config/rise-test.json'
+        $entry = @($with.Files | Where-Object { $_.target -eq 'C:\RISE-build\config.json' })
+        Assert-Equal 1 $entry.Count 'een regel voor de configuratie'
+        Assert-Equal 'image/config/rise-test.json' $entry[0].source 'de bron is het pad in de repository'
+        Assert-Equal 'build' $entry[0].class 'klasse build: de configuratie blijft niet in het image'
+        Assert-Equal (@($without.Files).Count + 1) @($with.Files).Count 'precies een bestand erbij'
+        Assert-True (Test-ImageManifest -Json $with.Json -RepositoryRoot $root).Valid 'het manifest is geldig'
+        $backslashes = New-ImageManifest -RepositoryRoot $root -CommitSha $sha -Packs @('rise-one') -GeneratedUtc $time -ConfigSource 'image\config\rise-test.json'
+        Assert-Equal $with.Json $backslashes.Json 'een pad met backslashes geeft hetzelfde manifest'
+
+        Assert-Throws { New-ImageManifest -RepositoryRoot $root -CommitSha $sha -GeneratedUtc $time -ConfigSource 'image/config/bestaat-niet.json' } 'bestaat niet' 'een configuratie die ontbreekt'
+        Assert-Throws { New-ImageManifest -RepositoryRoot $root -CommitSha $sha -GeneratedUtc $time -ConfigSource 'image/payload/probe.ps1' } 'image/config' 'een bestand buiten image/config'
+        Assert-Throws { New-ImageManifest -RepositoryRoot $root -CommitSha $sha -GeneratedUtc $time -ConfigSource 'C:\config.json' } 'relatief' 'een absoluut pad'
+
+        $output = Join-Path $root 'manifest.json'
+        $run = Invoke-ChildPwsh -Arguments @('-File', $scriptPath, '-RepositoryRoot', $root, '-CommitSha', $sha, '-OutputPath', $output, '-Packs', 'rise-one', '-GeneratedUtc', '2026-12-21T20:00:00Z', '-ConfigSource', 'image/config/rise-test.json')
+        Assert-Equal 0 $run.ExitCode ('het script slaagt: ' + (@($run.Output) -join ' '))
+        Assert-True ([IO.File]::ReadAllText($output) -ceq $with.Json) 'het script geeft dezelfde inhoud als de functie'
+
+        $real = New-ImageManifest -RepositoryRoot (Get-RepositoryRoot) -CommitSha $sha -Packs @('rise-testapp') -GeneratedUtc $time -ConfigSource 'image/config/rise-test.json'
+        $check = Test-ImageManifest -Json $real.Json -RepositoryRoot (Get-RepositoryRoot)
+        Assert-True $check.Valid "de repository zelf met de configuratie: $($check.Problems -join '; ')"
+    }
+    finally {
+        Remove-TestWorkspace -Path $root
+    }
+}
+
 Write-TestSummary

@@ -1,0 +1,441 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# Deze test draait in Windows PowerShell 5.1, zoals op de build-VM. Build-Policy.ps1 draait met de echte generators
+# en de echte bronnen van image/policy in een tijdelijke map (-Root, -BuildRoot en -ShellDirectory zijn verlegd).
+# ConfigCI is niet nodig: een nep-compiler en een nep-scan vervangen ConvertFrom-CIPolicy en New-CIPolicy (de haken
+# -Compiler en -Scanner). De live test Live-BuildPolicy.vm.ps1 doet het met de echte compiler. Er verandert niets aan
+# deze machine: geen CiPolicies, AppLocker, firewall, register of geplande taken.
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+. (Join-Path $PSScriptRoot 'BuildPolicyHelpers.ps1')
+Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
+Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RisePolicy.psm1')
+Import-RuntimeModule -Path (Join-Path (Get-ImageRoot) 'policy\appcontrol\RiseAppControlPolicy.psm1')
+
+$imageRoot = Get-ImageRoot
+$vmDirectory = Join-Path $imageRoot 'build\vm'
+$expectedFiles = @(
+    'appcontrol\base-allow.cip', 'appcontrol\base-deny.cip', 'appcontrol\packs\rise-testapp.cip', 'applocker\applocker.json',
+    'firewall\base.json', 'gpo\machine\Registry.pol', 'gpo\nonadmin\Registry.pol', 'ceiling.json', 'manifest.json'
+)
+$packWithEndpoints = '{"schemaVersion":1,"name":"rise-testapp","displayName":"RISE testapplicatie","publisher":"RISE","version":"1.0.0","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"rise-testapp","path":"testapp.exe","displayName":"Testapplicatie","arguments":[]}],"children":[{"path":"helper\\testhelper.exe","reason":"De testapplicatie start dit hulpprogramma zelf."}],"endpoints":[{"host":"license.example.nl","ports":[27000],"protocol":"tcp","purpose":"Licentieserver van de test"},{"host":"192.0.2.5","ports":[443,8443],"protocol":"udp","purpose":"Een vast adres"}],"canExecuteCode":false,"updatesDisabled":true}'
+
+function Read-Json {
+    param([string] $Path)
+    return ([System.IO.File]::ReadAllText($Path) | ConvertFrom-Json)
+}
+
+function Get-TreeHashes {
+    param([string] $Path)
+    $map = @{}
+    foreach ($file in @(Get-ChildItem -LiteralPath $Path -Recurse -File)) {
+        $map[$file.FullName.Substring($Path.Length)] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+    }
+    return $map
+}
+
+function Assert-Ascii {
+    param([string] $Path, [string] $Name)
+    foreach ($byte in [System.IO.File]::ReadAllBytes($Path)) {
+        if ($byte -gt 127) { throw "$Name bevat een teken buiten ASCII." }
+    }
+}
+
+Invoke-ImageTest -Name 'Build-Policy: het plan schrijft niets en noemt elk bestand van de boom' -Action {
+    $environment = New-BuildPolicyEnvironment
+    try {
+        $hooks = New-BuildPolicyHooks
+        $before = (Get-FileSnapshot -Path $environment.Workspace) -join "`n"
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        Assert-True ($result.Text -match 'Build-Policy\.ps1 \(plan\)') 'het is een plan'
+        foreach ($relative in $expectedFiles) {
+            Assert-True ($result.Text.Contains('PLAN: ' + (Join-Path $environment.Policy $relative))) "het plan noemt $relative"
+        }
+        Assert-True ($result.Text -match 'modus van applicatiecontrole: audit \(configuratie\)') 'het plan noemt de modus en de bron'
+        Assert-True ($result.Text -match 'pakket rise-testapp: 1 applicatie\(s\), 1 programma\(s\), 0 eindpunt\(en\), 0 firewallregel\(s\)') 'het plan noemt het pakket'
+        Assert-True ($result.Text -match 'WAARSCHUWING: platformonderdelen zonder vastgestelde ondertekenaar') 'een auditbouw mag onopgeloste ondertekenaars hebben, met een waarschuwing'
+        Assert-Equal 0 $hooks.State.Compiled.Count 'niets gecompileerd'
+        Assert-Equal 0 $hooks.State.Scans.Count 'niets gescand'
+        Assert-Equal $before ((Get-FileSnapshot -Path $environment.Workspace) -join "`n") 'er is niets veranderd in de omgeving'
+        Assert-True (-not (Test-Path -LiteralPath $environment.Policy)) 'policy\ bestaat niet na een plan'
+        foreach ($line in $result.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7e]{0,700}\z') 'ASCII en niet te lang' }
+    }
+    finally { Remove-Environment $environment }
+}
+
+Invoke-ImageTest -Name 'Build-Policy -Apply (audit): de boom van het runtime-contract, met auditversies van beide basisbeleiden' -Action {
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit'
+    try {
+        $hooks = New-BuildPolicyHooks
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        $policy = $environment.Policy
+        foreach ($relative in $expectedFiles) {
+            Assert-True (Test-Path -LiteralPath (Join-Path $policy $relative) -PathType Leaf) "bestaat: $relative"
+        }
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $policy 'firewall\packs\rise-testapp.json'))) 'rise-testapp heeft geen eindpunten, dus geen firewallbestand'
+        Assert-Equal 'base-allow.xml,base-deny.xml,rise-testapp.xml' ($hooks.State.Compiled -join ',') 'drie beleidsbestanden gecompileerd'
+        Assert-Equal 'rise,pack' ($hooks.State.Scans -join ',') 'de RISE-bestanden en de map van het pakket zijn gescand'
+
+        $work = Join-Path $environment.BuildRoot 'work\appcontrol'
+        $modes = @(Test-RiseAppControlPolicyMode -Path @((Join-Path $work 'base-allow.xml'), (Join-Path $work 'base-deny.xml')))
+        Assert-Equal 'audit,audit' (($modes | ForEach-Object { $_.Mode }) -join ',') 'beide basisbeleiden in auditmodus'
+        foreach ($mode in $modes) { Assert-True ($mode.Options -contains 3) ('optie 3 in ' + $mode.Name) }
+        Assert-True ($modes[0].Options -contains 17) 'optie 17 in de toegestane lijst'
+        Assert-True (-not ($modes[1].Options -contains 17)) 'optie 17 niet in de verbodslijst'
+        foreach ($mode in $modes) { Assert-True (-not ($mode.Options -contains 11)) ('optie 11 niet in ' + $mode.Name) }
+        $supplementalPath = Join-Path $work 'packs\rise-testapp.xml'
+        $lint = Test-RiseAppControlSupplemental -Path $supplementalPath
+        Assert-True $lint.IsValid ('de aanvulling voldoet aan de toets: ' + ($lint.Errors -join '; '))
+        $supplemental = [xml] [System.IO.File]::ReadAllText($supplementalPath)
+        Assert-Equal $modes[0].PolicyId ([string] $supplemental.SiPolicy.BasePolicyID).ToUpperInvariant() 'de aanvulling hoort bij de toegestane lijst'
+
+        $ceiling = Read-Json (Join-Path $policy 'ceiling.json')
+        Assert-Equal 1 @($ceiling.packs).Count 'een pakket in het plafond'
+        Assert-Equal 'rise-testapp' $ceiling.packs[0].name 'naam van het pakket'
+        Assert-Equal 'rise-testapp' (@($ceiling.packs[0].apps) -join ',') 'het id van het startbestand'
+        Assert-Equal 'exam.example.nl' (@($ceiling.sites) -join ',') 'de websites uit de configuratie'
+        $violations = @(Test-JsonAgainstSchema -Json ([System.IO.File]::ReadAllText((Join-Path $policy 'ceiling.json'))) -SchemaFile 'ceiling.schema.json')
+        Assert-Equal 0 $violations.Count ('ceiling.json volgt het schema: ' + ($violations -join '; '))
+
+        Assert-Equal ([System.IO.File]::ReadAllText((Join-Path $imageRoot 'policy\applocker\applocker.json'))) ([System.IO.File]::ReadAllText((Join-Path $policy 'applocker\applocker.json'))) 'applocker.json is de bron'
+        Assert-Equal ([System.IO.File]::ReadAllText((Join-Path $imageRoot 'policy\firewall\base.json'))) ([System.IO.File]::ReadAllText((Join-Path $policy 'firewall\base.json'))) 'firewall\base.json is de bron'
+        foreach ($scope in 'machine', 'nonadmin') {
+            $settings = @(Read-RiseRegistryPol -Path (Join-Path $policy ('gpo\' + $scope + '\Registry.pol')) -Scope $scope)
+            Assert-True ($settings.Count -gt 0) "Registry.pol van de laag $scope bevat instellingen"
+            Assert-True (@($settings | Where-Object { $_.key -like '*\Microsoft\Edge' -and $_.name -eq 'URLAllowlist' }).Count -eq 0) 'de websites van Edge komen niet uit de build'
+        }
+        $edge = @(Read-RiseRegistryPol -Path (Join-Path $policy 'gpo\machine\Registry.pol') -Scope machine | Where-Object { $_.key -like '*\Edge\URLAllowlist' -or $_.key -like '*\Edge\URLBlocklist' -or $_.name -eq 'HomepageLocation' })
+        Assert-Equal 0 $edge.Count 'geen websitelijst en geen startpagina in Registry.pol van de build'
+
+        $manifestPath = Join-Path $policy 'manifest.json'
+        $shellSha = (Get-FileHash -LiteralPath $environment.ShellExe -Algorithm SHA256).Hash.ToLowerInvariant()
+        Assert-Equal $shellSha (Get-RiseManifestHash -FileName 'RiseShell.exe' -Path $manifestPath) 'de runtime leest de hash van RiseShell.exe uit manifest.json'
+        $manifest = Read-Json $manifestPath
+        Assert-Equal 1 $manifest.schemaVersion 'schemaVersion 1'
+        $byPath = @{}
+        foreach ($entry in $manifest.files) {
+            Assert-True ([string] $entry.sha256 -cmatch '\A[0-9a-f]{64}\z') "sha256 van $($entry.path) is 64 kleine hexadecimale tekens"
+            $byPath[[string] $entry.path] = [string] $entry.sha256
+        }
+        Assert-Equal $shellSha $byPath['C:\Program Files\RISE\Shell\RiseShell.exe'] 'het pad van de shell is het pad op de VM'
+        foreach ($file in @(Get-ChildItem -LiteralPath $policy -Recurse -File)) {
+            if ($file.Name -eq 'manifest.json') { continue }
+            $logical = 'C:\RISE' + $file.FullName.Substring($environment.Root.Length)
+            Assert-True ($byPath.ContainsKey($logical)) "het manifest noemt $logical"
+            Assert-Equal (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() $byPath[$logical] "sha256 van $logical"
+        }
+        Assert-Equal ($expectedFiles.Count) $manifest.files.Count 'het manifest noemt de acht bestanden en de shell (zonder zichzelf)'
+        $paths = @($manifest.files | ForEach-Object { ([string] $_.path).ToLowerInvariant() })
+        $sorted = @($paths | Sort-Object)
+        Assert-Equal ($sorted -join '|') ($paths -join '|') 'het manifest is gesorteerd'
+
+        foreach ($relative in 'ceiling.json', 'manifest.json') {
+            $path = Join-Path $policy $relative
+            Assert-Ascii -Path $path -Name $relative
+            Assert-True (-not ([System.IO.File]::ReadAllText($path).Contains("`r"))) "$relative heeft LF als regeleinde"
+        }
+    }
+    finally { Remove-Environment $environment }
+}
+
+Invoke-ImageTest -Name 'Build-Policy -Apply: een tweede keer geeft precies dezelfde bestanden' -Action {
+    $environment = New-BuildPolicyEnvironment
+    try {
+        $first = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 0 $first.Exit ('eerste keer: ' + $first.Text)
+        $one = Get-TreeHashes -Path $environment.Policy
+        $second = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 0 $second.Exit ('tweede keer: ' + $second.Text)
+        $two = Get-TreeHashes -Path $environment.Policy
+        Assert-Equal ($one.Count) ($two.Count) 'hetzelfde aantal bestanden'
+        foreach ($key in $one.Keys) { Assert-Equal $one[$key] $two[$key] "ongewijzigd: $key" }
+    }
+    finally { Remove-Environment $environment }
+}
+
+Invoke-ImageTest -Name 'Build-Policy: een gehandhaafde bouw heeft optie 3 nergens en weigert onopgeloste ondertekenaars' -Action {
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'enforced'
+    try {
+        $refused = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 1 $refused.Exit 'enforced met onopgeloste ondertekenaars is een fout'
+        Assert-True ($refused.Text -match 'FOUT: platform-signers-unresolved') ('de reden: ' + $refused.Text)
+        Assert-True ($refused.Text -match 'azure-guest-agent') 'de fout noemt de onderdelen'
+        Assert-True (-not (Test-Path -LiteralPath $environment.Policy)) 'er is niets geschreven'
+        $plan = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks)
+        Assert-Equal 1 $plan.Exit 'ook het plan weigert al'
+    }
+    finally { Remove-Environment $environment }
+
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'enforced' -ResolveSigners
+    try {
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 0 $result.Exit ('met vastgestelde ondertekenaars slaagt het: ' + $result.Text)
+        Assert-True ($result.Text -match 'modus van applicatiecontrole: enforced \(configuratie\)') 'de modus komt uit de configuratie'
+        $work = Join-Path $environment.BuildRoot 'work\appcontrol'
+        $modes = @(Test-RiseAppControlPolicyMode -Path @((Join-Path $work 'base-allow.xml'), (Join-Path $work 'base-deny.xml')) -RequireEnforced)
+        Assert-Equal 'enforced,enforced' (($modes | ForEach-Object { $_.Mode }) -join ',') 'beide basisbeleiden gehandhaafd'
+        foreach ($mode in $modes) { Assert-True (-not ($mode.Options -contains 3)) ('optie 3 niet in ' + $mode.Name) }
+        $supplemental = Test-RiseAppControlPolicyMode -Path (Join-Path $work 'packs\rise-testapp.xml') -RequireEnforced
+        Assert-True (-not ($supplemental.Options -contains 3)) 'optie 3 niet in de aanvulling'
+        foreach ($name in 'base-allow.xml', 'base-deny.xml') {
+            Assert-True (-not ([System.IO.File]::ReadAllText((Join-Path $work $name)) -match '(?i)Enabled:Audit Mode')) "$name noemt auditmodus nergens"
+        }
+    }
+    finally { Remove-Environment $environment }
+}
+
+Invoke-ImageTest -Name 'Build-Policy: de modus komt uit de parameter, anders uit de configuratie, anders is hij audit' -Action {
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'enforced'
+    try {
+        $override = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Mode audit
+        Assert-Equal 0 $override.Exit ('de parameter wint: ' + $override.Text)
+        Assert-True ($override.Text -match 'modus van applicatiecontrole: audit \(parameter\)') 'audit uit de parameter'
+    }
+    finally { Remove-Environment $environment }
+    $environment = New-BuildPolicyEnvironment -ConfigMode ''
+    try {
+        $default = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks)
+        Assert-Equal 0 $default.Exit ('zonder sectie: ' + $default.Text)
+        Assert-True ($default.Text -match 'modus van applicatiecontrole: audit \(standaard\)') 'zonder sectie is de modus audit'
+    }
+    finally { Remove-Environment $environment }
+}
+
+Invoke-ImageTest -Name 'Build-Policy: firewallregels per eindpunt en per programma van het pakket, gebonden aan het programma' -Action {
+    $environment = New-BuildPolicyEnvironment
+    try {
+        [System.IO.File]::WriteAllText((Join-Path $environment.Root 'packs\rise-testapp\pack.json'), $packWithEndpoints, [System.Text.Encoding]::ASCII)
+        $hooks = New-BuildPolicyHooks
+        $hooks.State.PackSources['C:\Program Files\RISE Testapp'] = @('testapp.exe', 'helper\testhelper.exe')
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        Assert-True ($result.Text -match '2 programma\(s\), 2 eindpunt\(en\), 4 firewallregel\(s\)') 'twee programma''s keer twee eindpunten'
+        $path = Join-Path $environment.Policy 'firewall\packs\rise-testapp.json'
+        Assert-True (Test-Path -LiteralPath $path -PathType Leaf) 'firewall\packs\rise-testapp.json bestaat'
+        $violations = @(Test-JsonAgainstSchema -Json ([System.IO.File]::ReadAllText($path)) -SchemaFile 'firewall.schema.json')
+        Assert-Equal 0 $violations.Count ('het volgt firewall.schema.json: ' + ($violations -join '; '))
+        $document = Read-Json $path
+        $rules = @($document.rules)
+        Assert-Equal 4 $rules.Count 'vier regels'
+        Assert-Equal 'rise-pack-rise-testapp-1-1,rise-pack-rise-testapp-1-2,rise-pack-rise-testapp-2-1,rise-pack-rise-testapp-2-2' (($rules | ForEach-Object { $_.name }) -join ',') 'vaste namen: eindpunt en programma'
+        $programs = @($rules | ForEach-Object { $_.program } | Sort-Object -Unique)
+        Assert-Equal 'C:\Program Files\RISE Testapp\helper\testhelper.exe,C:\Program Files\RISE Testapp\testapp.exe' ($programs -join ',') 'de regels zijn aan de startbestanden en de kindprocessen gebonden'
+        foreach ($rule in $rules) {
+            Assert-Equal 'Allow' $rule.action 'toestemming'
+            Assert-Equal 'Outbound' $rule.direction 'uitgaand'
+            Assert-True ([string] $rule.program -ne '') 'elke regel heeft een programma'
+        }
+        $first = @($rules | Where-Object { $_.name -like '*-1-*' })
+        Assert-Equal 'license.example.nl' (@($first[0].hosts) -join ',') 'een hostnaam staat in hosts'
+        Assert-Equal 'TCP' $first[0].protocol 'tcp wordt TCP'
+        Assert-Equal '27000' (@($first[0].remotePorts) -join ',') 'poort'
+        $second = @($rules | Where-Object { $_.name -like '*-2-*' })
+        Assert-Equal '192.0.2.5' (@($second[0].remoteAddresses) -join ',') 'een IPv4-adres staat in remoteAddresses'
+        Assert-True ($null -eq $second[0].PSObject.Properties['hosts']) 'en niet in hosts'
+        Assert-Equal 'UDP' $second[0].protocol 'udp wordt UDP'
+        Assert-Equal '443,8443' (@($second[0].remotePorts) -join ',') 'poorten'
+        $real = @(Get-RiseFirewallRules -Directory (Join-Path $environment.Policy 'firewall\packs') -Name @('rise-testapp'))
+        Assert-Equal 4 $real.Count 'de echte lezer van de eerste start accepteert de regels'
+        $baseNames = @(Get-RiseFirewallRules -Directory (Join-Path $environment.Policy 'firewall') | ForEach-Object { $_.name })
+        foreach ($rule in $rules) { Assert-True ($baseNames -notcontains $rule.name) "de naam $($rule.name) botst niet met base.json" }
+    }
+    finally { Remove-Environment $environment }
+}
+
+Invoke-ImageTest -Name 'Build-Policy: elke fout stopt met afsluitcode 1 en een korte ASCII-melding' -Action {
+    $cases = @(
+        @{ Name = 'de configuratie ontbreekt'; Pattern = 'config-missing'; Prepare = { param($e) Remove-Item -LiteralPath (Join-Path $e.BuildRoot 'config.json') } }
+        @{ Name = 'een onbekende modus in de configuratie'; Pattern = 'config-mode'; Prepare = { param($e) $p = Join-Path $e.BuildRoot 'config.json'; [System.IO.File]::WriteAllText($p, ([System.IO.File]::ReadAllText($p).Replace('"mode": "audit"', '"mode": "bijna"'))) } }
+        @{ Name = 'pack.json ontbreekt'; Pattern = 'pack-missing'; Prepare = { param($e) Remove-Item -LiteralPath (Join-Path $e.Root 'packs\rise-testapp\pack.json') } }
+        @{ Name = 'pack.json is ongeldig (installDir buiten Program Files)'; Pattern = 'pack-invalid'; Prepare = { param($e) $p = Join-Path $e.Root 'packs\rise-testapp\pack.json'; [System.IO.File]::WriteAllText($p, ([System.IO.File]::ReadAllText($p).Replace('C:\\Program Files\\RISE Testapp', 'C:\\Temp\\Testapp'))) } }
+        @{ Name = 'de shell ontbreekt'; Pattern = 'shell-missing'; Prepare = { param($e) Remove-Item -LiteralPath $e.ShellExe } }
+        @{ Name = 'een bron ontbreekt'; Pattern = 'input-missing'; Prepare = { param($e) Remove-Item -LiteralPath (Join-Path $e.BuildRoot 'policy\appcontrol\block-list.json') } }
+        @{ Name = 'een module van de runtime ontbreekt'; Pattern = 'input-missing'; Prepare = { param($e) Remove-Item -LiteralPath (Join-Path $e.Lib 'RisePolicy.psm1') } }
+        @{ Name = 'eindpunten zonder programma om aan te binden'; Pattern = 'pack-endpoints-no-program'; Prepare = { param($e) [System.IO.File]::WriteAllText((Join-Path $e.Root 'packs\rise-testapp\pack.json'), $packWithEndpoints.Replace('"path":"testapp.exe"', '"path":"start.bat"').Replace('"children":[{"path":"helper\\testhelper.exe","reason":"De testapplicatie start dit hulpprogramma zelf."}]', '"children":[]')) } }
+    )
+    foreach ($case in $cases) {
+        foreach ($apply in $false, $true) {
+            $environment = New-BuildPolicyEnvironment
+            try {
+                & $case.Prepare $environment
+                $result = if ($apply) { Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply } else { Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) }
+                $label = $case.Name + $(if ($apply) { ' (apply)' } else { ' (plan)' })
+                Assert-Equal 1 $result.Exit "$label geeft afsluitcode 1"
+                Assert-True ($result.Text -match ('FOUT: ' + $case.Pattern)) "$label noemt $($case.Pattern): $($result.Text)"
+                foreach ($line in $result.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7e]{0,700}\z') "$label geeft ASCII" }
+                Assert-True (-not (Test-Path -LiteralPath $environment.Policy)) "$label schrijft niets in policy\"
+            }
+            finally { Remove-Environment $environment }
+        }
+    }
+
+    $environment = New-BuildPolicyEnvironment
+    try {
+        $hooks = New-BuildPolicyHooks
+        $hooks.State.FailCompile = $true
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
+        Assert-Equal 1 $result.Exit 'een compiler die mislukt, laat de stap mislukken'
+        Assert-True ($result.Text -match 'FOUT: compileren mislukt') 'met de melding van de compiler'
+    }
+    finally { Remove-Environment $environment }
+
+    $environment = New-BuildPolicyEnvironment
+    try {
+        $path = Join-Path $environment.Root 'packs\rise-testapp\pack.json'
+        [System.IO.File]::WriteAllText($path, ([System.IO.File]::ReadAllText($path).Replace('"updatesDisabled": true', '"updatesDisabled": true, "comObjects": ["{00000000-0000-0000-0000-000000000001}"]')), [System.Text.Encoding]::ASCII)
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 1 $result.Exit 'een pakket met COM-objecten, terwijl de lijst leeg is, wordt geweigerd'
+        Assert-True ($result.Text -match 'COM-object') ('de generator zegt waarom: ' + $result.Text)
+    }
+    finally { Remove-Environment $environment }
+}
+
+Invoke-ImageTest -Name 'Contract: apply-profile.ps1 in plan-modus leest de boom van Build-Policy.ps1, ook met eindpunten' -Action {
+    foreach ($withEndpoints in $false, $true) {
+        $environment = New-BuildPolicyEnvironment
+        try {
+            $hooks = New-BuildPolicyHooks
+            if ($withEndpoints) {
+                [System.IO.File]::WriteAllText((Join-Path $environment.Root 'packs\rise-testapp\pack.json'), $packWithEndpoints, [System.Text.Encoding]::ASCII)
+                $hooks.State.PackSources['C:\Program Files\RISE Testapp'] = @('testapp.exe', 'helper\testhelper.exe')
+            }
+            $built = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
+            Assert-Equal 0 $built.Exit ('Build-Policy: ' + $built.Text)
+            $plan = Invoke-ApplyProfilePlan -Environment $environment
+            Assert-Equal 0 $plan.Exit ('apply-profile.ps1: ' + $plan.Text)
+            Assert-True ($plan.Text -match 'apply-profile\.ps1 \(plan\)') 'het is een plan'
+            Assert-True (-not ($plan.Text -match 'FOUT')) ('zonder fout: ' + $plan.Text)
+            Assert-True (-not ($plan.Text -match 'WAARSCHUWING')) ('zonder waarschuwing: ' + $plan.Text)
+            foreach ($name in 'base-allow', 'base-deny', 'rise-testapp') {
+                Assert-True ($plan.Text -match ('applicatiecontrole: \w+ ' + $name + ': copy \(plan\)')) "het plan noemt het beleidsbestand $name"
+            }
+            $programCount = 1
+            if ($withEndpoints) { $programCount = 2 }
+            Assert-True ($plan.Text -match ('AppLocker: ' + $programCount + ' programma')) "AppLocker krijgt $programCount programma(s): het startbestand en het kindproces"
+            Assert-True ($plan.Text -match 'beleid machine: \d+ instellingen') 'het plan leest de laag machine uit de boom'
+            Assert-True ($plan.Text -match 'beleid nonadmin: \d+ instellingen') 'het plan leest de laag nonadmin uit de boom'
+            Assert-True ($plan.Text -match 'firewall: plan met \d+ stappen') 'het firewallplan is gemaakt'
+            if ($withEndpoints) {
+                Assert-True ($plan.Text -match 'rise-pack-rise-testapp-1-1') 'het plan noemt de firewallregels van het pakket'
+                Remove-Item -LiteralPath (Join-Path $environment.Policy 'firewall\packs\rise-testapp.json')
+                $broken = Invoke-ApplyProfilePlan -Environment $environment
+                Assert-True ($broken.Text -match 'pack-firewall-missing') 'zonder het firewallbestand van het pakket meldt de eerste start dat het ontbreekt'
+            }
+            Remove-Item -LiteralPath (Join-Path $environment.Policy 'manifest.json')
+            $noManifest = Invoke-ApplyProfilePlan -Environment $environment
+            Assert-Equal 1 $noManifest.Exit 'zonder manifest.json weigert apply-profile.ps1'
+            Assert-True ($noManifest.Text -match 'manifest\.json') 'en noemt manifest.json'
+        }
+        finally { Remove-Environment $environment }
+    }
+}
+
+Invoke-ImageTest -Name 'Stappen na de pakketten: shell, policy, firstboot, lockdown; elk bestand bestaat, is ASCII en Windows PowerShell 5.1' -Action {
+    $document = Read-Json (Join-Path $imageRoot 'build\post-pack-steps.json')
+    Assert-Equal 1 $document.schemaVersion 'schemaVersion 1'
+    Assert-Equal 'shell,policy,firstboot,lockdown' (@($document.steps | ForEach-Object { $_.name }) -join ',') 'de volgorde'
+    foreach ($step in $document.steps) {
+        Assert-True ([string] $step.name -cmatch '\A[a-z0-9][a-z0-9-]{0,62}\z') "naam van stap $($step.name)"
+        Assert-True ([string] $step.path -cmatch '\Aimage/[A-Za-z0-9._/-]+\.ps1\z') "pad van stap $($step.name)"
+        $full = Join-Path (Get-RepositoryRoot) (([string] $step.path) -replace '/', '\')
+        Assert-True (Test-Path -LiteralPath $full -PathType Leaf) "het bestand bestaat: $($step.path)"
+        Assert-Ascii -Path $full -Name $step.path
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($full, [ref] $tokens, [ref] $errors)
+        Assert-Equal 0 @($errors).Count "$($step.path) is geldige syntaxis voor Windows PowerShell 5.1: $(@($errors) | Select-Object -First 1)"
+        Assert-True ($null -ne $ast.ParamBlock) "$($step.path) heeft een param-blok"
+        $names = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+        Assert-True ($names -contains 'Apply') "$($step.path) heeft -Apply (zonder -Apply is het een plan)"
+        $text = [System.IO.File]::ReadAllText($full)
+        Assert-True ($text -notmatch '(?i)-ComObject\b|Scripting\.FileSystemObject|Scripting\.Dictionary') "$($step.path) gebruikt geen COM-objecten"
+        Assert-True ($text -notmatch '(?m)^\s*Set-AppLockerPolicy|CiTool|Register-ScheduledTask\s+-TaskName') "$($step.path) raakt de machine niet buiten zijn eigen stap aan"
+    }
+}
+
+Invoke-ImageTest -Name 'Build-Shell, Install-FirstBoot en Lockdown: plan-modus, -Apply en fouten' -Action {
+    $environment = New-BuildPolicyEnvironment
+    try {
+        $buildShell = Join-Path $vmDirectory 'Build-Shell.ps1'
+        $installFirstBoot = Join-Path $vmDirectory 'Install-FirstBoot.ps1'
+        $lockdown = Join-Path $vmDirectory 'Lockdown.ps1'
+
+        # Build-Shell met de echte build-shell.ps1 in plan-modus: er wordt niets gebouwd.
+        $shellSource = Join-Path $environment.BuildRoot 'shell'
+        New-Item -ItemType Directory -Path $shellSource -Force | Out-Null
+        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $imageRoot 'payload\shell') -File)) { Copy-Item -LiteralPath $file.FullName -Destination $shellSource }
+        $global:LASTEXITCODE = 0
+        $plan = @(& $buildShell -BuildRoot $environment.BuildRoot -OutputDirectory (Join-Path $environment.Workspace 'ShellPlan'))
+        Assert-Equal 0 $global:LASTEXITCODE 'Build-Shell in plan-modus slaagt'
+        Assert-True ((@($plan) -join "`n") -match 'Build-Shell\.ps1 \(plan\)') 'het is een plan'
+        Assert-True ((@($plan) -join "`n") -match 'csc\.exe') 'het plan toont de opdracht van build-shell.ps1'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Workspace 'ShellPlan'))) 'er is niets gebouwd'
+
+        # Build-Shell -Apply met een nepbouwer: Path en Sha256 komen terug.
+        $fake = @'
+param([string] $OutputDirectory, [switch] $Apply)
+if (-not $Apply) { 'plan van de nepbouwer'; return }
+New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+$path = Join-Path $OutputDirectory 'RiseShell.exe'
+[IO.File]::WriteAllText($path, 'nep', [Text.Encoding]::ASCII)
+[pscustomobject]@{ Path = $path; Sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+'@
+        [System.IO.File]::WriteAllText((Join-Path $shellSource 'build-shell.ps1'), $fake, [System.Text.Encoding]::ASCII)
+        $out = Join-Path $environment.Workspace 'ShellApply'
+        $global:LASTEXITCODE = 0
+        $result = @(& $buildShell -Apply -BuildRoot $environment.BuildRoot -OutputDirectory $out)
+        Assert-Equal 0 $global:LASTEXITCODE 'Build-Shell -Apply slaagt'
+        $object = @($result | Where-Object { $null -ne $_.PSObject.Properties['Sha256'] })
+        Assert-Equal 1 $object.Count 'een resultaat met Path en Sha256'
+        Assert-Equal (Join-Path $out 'RiseShell.exe') $object[0].Path 'het pad van de shell'
+        Assert-Equal (Get-FileHash -LiteralPath (Join-Path $out 'RiseShell.exe') -Algorithm SHA256).Hash.ToLowerInvariant() $object[0].Sha256 'de SHA-256 van RiseShell.exe'
+
+        # Een bouwer die niets teruggeeft, een shell zonder bestand en een ontbrekende bouwer zijn fouten.
+        [System.IO.File]::WriteAllText((Join-Path $shellSource 'build-shell.ps1'), "param([string] `$OutputDirectory, [switch] `$Apply)`n'niets'`n", [System.Text.Encoding]::ASCII)
+        $global:LASTEXITCODE = 0
+        $bad = @(& $buildShell -Apply -BuildRoot $environment.BuildRoot -OutputDirectory $out)
+        Assert-Equal 1 $global:LASTEXITCODE 'een bouwer zonder resultaat is een fout'
+        Assert-True ((@($bad) -join ' ') -match 'FOUT: shell-result') 'met de reden'
+        Remove-Item -LiteralPath (Join-Path $shellSource 'build-shell.ps1')
+        $global:LASTEXITCODE = 0
+        $missing = @(& $buildShell -BuildRoot $environment.BuildRoot)
+        Assert-Equal 1 $global:LASTEXITCODE 'zonder build-shell.ps1 een fout'
+        Assert-True ((@($missing) -join ' ') -match 'FOUT: input-missing') 'met de reden'
+
+        # Install-FirstBoot: plan toont de taak, -Apply registreert hem alleen via de haak van de test.
+        $global:LASTEXITCODE = 0
+        $taskPlan = @(& $installFirstBoot -Root $environment.Root)
+        Assert-Equal 0 $global:LASTEXITCODE ('Install-FirstBoot in plan-modus: ' + (@($taskPlan) -join ' '))
+        Assert-True ((@($taskPlan) -join "`n") -match 'Install-FirstBoot\.ps1 \(plan\)') 'het is een plan'
+        Assert-True ((@($taskPlan) -join "`n") -match '<Task') 'het plan toont de taak als XML'
+        $registered = New-Object System.Collections.Generic.List[string]
+        $providers = @{ Register = { param($Name, $Xml) [void] $registered.Add($Name) }.GetNewClosure() }
+        $global:LASTEXITCODE = 0
+        $taskApply = @(& $installFirstBoot -Apply -Root $environment.Root -Providers $providers)
+        Assert-Equal 0 $global:LASTEXITCODE ('Install-FirstBoot -Apply: ' + (@($taskApply) -join ' '))
+        Assert-Equal 'RISE First Boot' ($registered -join ',') 'de taak RISE First Boot is een keer geregistreerd'
+        $failing = @{ Register = { param($Name, $Xml) throw 'registratie mislukt (nep)' } }
+        $global:LASTEXITCODE = 0
+        $taskFail = @(& $installFirstBoot -Apply -Root $environment.Root -Providers $failing)
+        Assert-Equal 1 $global:LASTEXITCODE 'een mislukte registratie geeft afsluitcode 1'
+        Assert-True ((@($taskFail) -join ' ') -match 'FOUT: firstboot-task') 'met de reden'
+        Remove-Item -LiteralPath (Join-Path $environment.Root 'bin\Install-FirstBootTask.ps1')
+        $global:LASTEXITCODE = 0
+        $none = @(& $installFirstBoot -Root $environment.Root)
+        Assert-Equal 1 $global:LASTEXITCODE 'zonder Install-FirstBootTask.ps1 een fout'
+
+        # Lockdown: een stub die alleen een regel schrijft.
+        foreach ($apply in $false, $true) {
+            $global:LASTEXITCODE = 1
+            $line = if ($apply) { @(& $lockdown -Apply) } else { @(& $lockdown) }
+            Assert-Equal 0 $global:LASTEXITCODE 'Lockdown geeft afsluitcode 0'
+            Assert-Equal 'lockdown: nog niet gebouwd' (@($line) -join '') 'en schrijft deze regel'
+        }
+    }
+    finally { Remove-Environment $environment }
+}
+
+Write-TestSummary
