@@ -93,10 +93,28 @@ function Show-ProfileDiagnostics {
             if ($null -ne $owner -and [string] $owner.Sid -eq $Sid) { [void] $owned.Add($process.Name + '(' + $process.ProcessId + ')') }
         }
         ('METING: processen van het account: ' + $owned.Count + ' ' + ($owned -join ', ')) | Out-Host
+        return [string] ($sessions | Select-Object -First 1)
     }
     catch {
         ('METING: de diagnose van het profiel mislukte: ' + $_.Exception.Message) | Out-Host
+        return ''
     }
+}
+
+# Een korte regel met de staat van de aanmeldsessie, de hive en het profiel, voor het wachten tot het profiel loskomt.
+function Get-ProfileStateText {
+    param([string] $Sid, [string] $SessionId)
+    $parts = New-Object System.Collections.Generic.List[string]
+    try {
+        if ($SessionId) { [void] $parts.Add('sessie bestaat ' + [bool] (Get-CimInstance -ClassName Win32_LogonSession -Filter ("LogonId='" + $SessionId + "'"))) }
+        [void] $parts.Add('hive geladen ' + (Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $Sid)))
+        $cim = Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'")
+        if ($null -eq $cim) { [void] $parts.Add('profiel weg') } else { [void] $parts.Add('Loaded ' + $cim.Loaded) }
+    }
+    catch {
+        [void] $parts.Add('fout: ' + $_.Exception.Message)
+    }
+    return ($parts -join ', ')
 }
 
 try {
@@ -175,10 +193,13 @@ try {
         $codes = Remove-TempAccount -P $p
         Assert-Equal 0 $codes.Count 'er stond nog niets van een eerdere run'
         $cleanup = @()
+        $sessionId = ''
+        $accountSid = ''
         $watch = [Diagnostics.Stopwatch]::StartNew()
         try {
             & $p['CreateAccount'] $AccountName $tempSecret
             $account = & $p['GetAccount'] $AccountName
+            $accountSid = $account.Sid
             Assert-True ($null -ne $account) 'het account bestaat'
             Assert-True ($account.Sid -cmatch '\AS-1-5-21-[0-9-]+\z') ('de SID van het account: ' + $account.Sid)
             $members = @()
@@ -221,10 +242,26 @@ try {
             Assert-Equal 0L $final.LastTaskResult 'cmd /c exit 0 als het tijdelijke account eindigt met 0'
             $userProfile = & $p['GetProfile'] $account.Sid
             if ($null -eq $userProfile) { 'METING: het profiel van het account is niet gemaakt door de taak' | Out-Host } else { ('METING: profiel gemaakt: ' + $userProfile.LocalPath + ' (geladen ' + $userProfile.Loaded + ')') | Out-Host }
-            Show-ProfileDiagnostics -Sid $account.Sid -Name $AccountName
+            $sessionId = Show-ProfileDiagnostics -Sid $account.Sid -Name $AccountName
         }
         finally {
-            $cleanup = Remove-TempAccount -P $p
+            # Gemeten op de runner: het profiel blijft geladen nadat de taak is afgelopen. De opruiming wacht hier vijf minuten en toont om de
+            # dertig seconden of de aanmeldsessie, de hive en het profiel nog bestaan: zo is te zien hoe lang het duurt.
+            $script:PollSeconds = 5
+            $script:ProfileTries = 60
+            $cleanupProvider = @{}
+            foreach ($key in $p.Keys) { $cleanupProvider[$key] = $p[$key] }
+            $realSleep = $p['Sleep']
+            $stateText = ${function:Get-ProfileStateText}
+            $meter = @{ Seconds = 0 }
+            $cleanupProvider['Sleep'] = {
+                param($Seconds)
+                & $realSleep $Seconds
+                $meter.Seconds = $meter.Seconds + $Seconds
+                if (($meter.Seconds % 30) -lt $Seconds) { ('METING: na ' + $meter.Seconds + ' seconden wachten: ' + (& $stateText -Sid $accountSid -SessionId $sessionId)) | Out-Host }
+            }.GetNewClosure()
+            $cleanup = Remove-TempAccount -P $cleanupProvider
+            ('METING: na het opruimen: ' + $(if ($accountSid) { Get-ProfileStateText -Sid $accountSid -SessionId $sessionId } else { 'geen account' })) | Out-Host
         }
         foreach ($line in $script:Lines) { ('METING: ' + $line) | Out-Host }
         Assert-Equal 0 $cleanup.Count ('het opruimen geeft geen fout: ' + ($cleanup -join ','))

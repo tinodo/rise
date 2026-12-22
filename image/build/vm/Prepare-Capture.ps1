@@ -274,12 +274,17 @@ function New-DefaultProvider {
         }
     }
     # reg.exe schrijft een weigering naar stderr; met ErrorActionPreference Stop zou 2>&1 in Windows PowerShell 5.1 dan een fout geven.
+    # Geeft de uitvoer van beide aanroepen terug, voor het logboek.
     $p['UnloadProfileHive'] = {
         param($Sid)
         $ErrorActionPreference = 'Continue'
         $reg = Join-Path $env:WINDIR 'System32\reg.exe'
-        foreach ($suffix in '_Classes', '') { $null = & $reg unload ('HKU\' + $Sid + $suffix) 2>&1 }
-        return (-not (Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $Sid)))
+        $messages = New-Object System.Collections.Generic.List[string]
+        foreach ($suffix in '_Classes', '') {
+            $text = (& $reg unload ('HKU\' + $Sid + $suffix) 2>&1 | Out-String).Trim()
+            [void] $messages.Add('exitcode ' + $LASTEXITCODE + ': ' + $text)
+        }
+        return ($messages -join ' | ')
     }
     # Het laatste redmiddel: de profielmap en de sleutel in ProfileList zelf wissen. De aanroeper heeft het pad al gecontroleerd.
     $p['RemoveProfileLeftovers'] = {
@@ -764,13 +769,16 @@ function Remove-TempProfile {
     $found = & $P['GetProfile'] $Sid
     if ($null -eq $found) { return '' }
     $path = [string] $found.LocalPath
+    $firstError = ''
     for ($try = 1; $try -le $script:ProfileTries; $try++) {
-        try { [void] (& $P['RemoveProfile'] $Sid) } catch { $null = $_ }
-        if ($null -eq (& $P['GetProfile'] $Sid)) { Add-Line 'OK: profiel van het tijdelijke account verwijderd'; return '' }
+        try { [void] (& $P['RemoveProfile'] $Sid) } catch { if ($firstError -eq '') { $firstError = [string] $_.Exception.Message } }
+        if ($null -eq (& $P['GetProfile'] $Sid)) { Add-Line ('OK: profiel van het tijdelijke account verwijderd (poging ' + $try + ' van ' + $script:ProfileTries + ')'); return '' }
         if ($try -lt $script:ProfileTries) { [void] (& $P['Sleep'] $script:PollSeconds) }
     }
-    Add-Line 'Het profiel blijft geladen: de hive wordt losgemaakt (reg unload) en het verwijderen opnieuw geprobeerd'
-    try { [void] (& $P['UnloadProfileHive'] $Sid) } catch { $null = $_ }
+    Add-Line ('Het profiel blijft geladen (Delete: ' + $firstError + '): de hive wordt losgemaakt en het verwijderen opnieuw geprobeerd')
+    $unloadText = ''
+    try { $unloadText = [string] (& $P['UnloadProfileHive'] $Sid) } catch { $unloadText = 'fout: ' + [string] $_.Exception.Message }
+    Add-Line ('reg unload: ' + $unloadText)
     try { [void] (& $P['RemoveProfile'] $Sid) } catch { $null = $_ }
     if ($null -eq (& $P['GetProfile'] $Sid)) { Add-Line 'OK: profiel verwijderd nadat de hive is losgemaakt'; return '' }
     $expected = '^[A-Za-z]:\\Users\\' + [regex]::Escape($AccountName) + '(\.[A-Za-z0-9_-]{1,64})?$'

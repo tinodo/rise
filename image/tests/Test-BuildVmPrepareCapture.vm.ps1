@@ -257,7 +257,7 @@ function New-Provider {
         param($Sid)
         [void] $w.Calls.Add('UnloadProfileHive ' + $Sid)
         $w.HiveLoaded = $false
-        return $true
+        return 'exitcode 0: de bewerking is voltooid'
     }.GetNewClosure()
     $p['RemoveProfileLeftovers'] = {
         param($Sid, $Path)
@@ -765,6 +765,8 @@ try {
         Assert-Equal 1 @(Get-Calls $world 'UnloadProfileHive*').Count 'de hive is een keer losgemaakt'
         Assert-Equal 0 @(Get-Calls $world 'RemoveProfileLeftovers*').Count 'de map is niet met de hand gewist'
         Assert-True ($run.Text -match 'OK: profiel verwijderd nadat de hive is losgemaakt') 'de uitvoer zegt hoe het ging'
+        Assert-True ($run.Text -match 'reg unload: exitcode 0: de bewerking is voltooid') 'de uitvoer van reg unload staat in het logboek'
+        Assert-True ($run.Text -match 'Het profiel blijft geladen \(Delete: het profiel is geladen\)') 'de foutmelding van Delete staat in het logboek'
         Assert-True ($null -eq $world.Profile -and $null -eq $world.Account) 'profiel en account zijn weg'
 
         # Delete blijft weigeren: dan wist het script de map van het account en de sleutel in ProfileList zelf, ook bij een map met een achtervoegsel.
