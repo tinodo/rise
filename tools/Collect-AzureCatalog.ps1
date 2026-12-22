@@ -50,13 +50,16 @@ A folder outside the repository.
 .PARAMETER ImageReference
 The images that the VMs will run, as a marketplace URN (publisher:offer:sku:version,
 for example MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest) or as the
-resource ID of a gallery image definition or image version. The script reads the
-features of every image from Azure and saves the disk controllers (SCSI, NVMe) that
-the image supports. A person never says whether an image supports NVMe: the image
-decides which VM sizes it can run (rise-plan refuses that field in the requirements).
-The order is kept and is the order of preference: when more than one image fits a
-size, the first one is used. Without -ImageReference rise-plan assumes SCSI only.
-The log shows a marketplace URN and never the ID of a gallery image.
+resource ID of a gallery image VERSION (.../images/<definition>/versions/<version>).
+The script reads the features of every image from Azure and saves the disk controllers
+(SCSI, NVMe) that the image supports. For a gallery image it also saves the regions
+where the version has a finished replica: a VM can only start there. A person never
+says whether an image supports NVMe: the image decides which VM sizes it can run
+(rise-plan refuses that field in the requirements). The order is kept and is the order
+of preference: when more than one image fits a size, the first one is used. Without
+-ImageReference rise-plan assumes SCSI only. The log shows a marketplace URN and never
+the ID of a gallery image. A gallery image needs a version: the replicas belong to a
+version, and `latest` could change between the plan and the VM.
 
 .PARAMETER SkipPrices
 Leaves out the retail prices (rise-plan cannot select without prices).
@@ -100,9 +103,9 @@ $UsageApiVersion = '2025-04-01'
 $NetworkApiVersion = '2024-05-01'
 $PriceApiVersion = '2023-01-01-preview'
 
-# A marketplace URN, or the resource ID of a gallery image definition or image version.
+# A marketplace URN, or the resource ID of a gallery image version.
 $MarketplaceUrnPattern = '^(?<publisher>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<offer>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<sku>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<version>[A-Za-z0-9][A-Za-z0-9._-]{0,31})$'
-$GalleryImagePattern = '(?i)^/subscriptions/(?<sub>[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/resourceGroups/(?<rg>[^/]+)/providers/Microsoft\.Compute/galleries/(?<gallery>[^/]+)/images/(?<definition>[^/]+)(?:/versions/(?<version>[^/]+))?$'
+$GalleryImagePattern = '(?i)^/subscriptions/(?<sub>[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/resourceGroups/(?<rg>[^/]+)/providers/Microsoft\.Compute/galleries/(?<gallery>[^/]+)/images/(?<definition>[^/]+)/versions/(?<version>[0-9]+\.[0-9]+\.[0-9]+)$'
 
 # The order is kept: when more than one image fits a size, the first one wins.
 $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -111,7 +114,7 @@ $references = @($ImageReference | ForEach-Object { $_ -split ',' } | ForEach-Obj
 foreach ($reference in $references) {
     if ($reference -notmatch $MarketplaceUrnPattern -and $reference -notmatch $GalleryImagePattern) {
         # The value is not repeated: it may hold a subscription ID, and the log can be public.
-        throw 'An -ImageReference is neither a marketplace URN (publisher:offer:sku:version) nor the resource ID of a gallery image definition or image version.'
+        throw 'An -ImageReference is neither a marketplace URN (publisher:offer:sku:version) nor the resource ID of a gallery image version (.../images/<definition>/versions/<major.minor.patch>).'
     }
 }
 
@@ -195,11 +198,26 @@ function Invoke-AzShow([string[]]$Arguments, [string]$Subscription, [string]$Wha
     throw "az failed for the $What request after $attempts attempts (exit code $LASTEXITCODE)."
 }
 
+function Get-JsonValue([object]$Object, [string]$Name) {
+    # A property of parsed JSON, or $null when it is absent (strict mode throws on a missing one).
+    if ($null -eq $Object) { return $null }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function ConvertTo-RegionName([string]$Name) {
+    # "West Europe" and "westeurope" are the same region.
+    return (($Name -replace '\s', '').ToLowerInvariant())
+}
+
 function Get-ImageFacts([string]$Reference, [string]$Region, [string]$Subscription) {
     # The features of an image say which disk controllers (SCSI, NVMe) it supports.
     # They are saved as Azure gives them; rise-plan reads DiskControllerType and
     # DiskControllerTypes (the documentation of a compute gallery and the metadata
-    # of a marketplace image use different names).
+    # of a marketplace image use different names). A gallery image also has
+    # regions: a VM can only start where its version has a finished replica.
+    $regions = $null
     if ($Reference -match $MarketplaceUrnPattern) {
         Write-Host "[image] $Reference"
         $image = Invoke-AzShow @('vm', 'image', 'show', '--urn', $Reference, '--location', $Region) $Subscription 'marketplace image'
@@ -208,14 +226,39 @@ function Get-ImageFacts([string]$Reference, [string]$Region, [string]$Subscripti
         # The ID holds a subscription: it is never printed.
         $found = $Matches
         Write-Host '[image] gallery image'
-        $image = Invoke-AzShow @(
-            'sig', 'image-definition', 'show',
-            '--resource-group', $found['rg'],
-            '--gallery-name', $found['gallery'],
-            '--gallery-image-definition', $found['definition']) $found['sub'] 'gallery image definition'
+        $group = @('--resource-group', $found['rg'], '--gallery-name', $found['gallery'], '--gallery-image-definition', $found['definition'])
+        $image = Invoke-AzShow (@('sig', 'image-definition', 'show') + $group) $found['sub'] 'gallery image definition'
+        $version = Invoke-AzShow (@('sig', 'image-version', 'show') + $group +
+            @('--gallery-image-version', $found['version'], '--expand', 'ReplicationStatus')) $found['sub'] 'gallery image version'
+
+        $state = [string](Get-JsonValue $version 'provisioningState')
+        if ($state -ne 'Succeeded') {
+            throw "The gallery image version is not ready: its provisioning state is '$state'."
+        }
+
+        $targets = Get-JsonValue (Get-JsonValue $version 'publishingProfile') 'targetRegions'
+        $names = @()
+        if ($null -ne $targets) {
+            $names = @(@($targets) | ForEach-Object { ConvertTo-RegionName ([string](Get-JsonValue $_ 'name')) } |
+                Where-Object { $_ })
+        }
+        $summary = Get-JsonValue (Get-JsonValue $version 'replicationStatus') 'summary'
+        if ($null -ne $summary) {
+            # Azure says per region how far the replication is; only a finished one counts.
+            $done = @(@($summary) | Where-Object { [string](Get-JsonValue $_ 'state') -ieq 'Completed' } |
+                ForEach-Object { ConvertTo-RegionName ([string](Get-JsonValue $_ 'region')) })
+            $names = @($names | Where-Object { $done -contains $_ })
+        }
+
+        $regions = @($names | Sort-Object -Unique)
+        if ($regions.Count -eq 0) {
+            throw 'The gallery image version has no region with a finished replica.'
+        }
+
+        Write-Host "[image] replicas in: $($regions -join ', ')"
     }
     else {
-        throw 'An image reference is neither a marketplace URN nor the resource ID of a gallery image.'
+        throw 'An image reference is neither a marketplace URN nor the resource ID of a gallery image version.'
     }
 
     $features = @()
@@ -225,7 +268,12 @@ function Get-ImageFacts([string]$Reference, [string]$Region, [string]$Subscripti
         })
     }
 
-    return [ordered]@{ reference = $Reference; features = $features }
+    $facts = [ordered]@{ reference = $Reference; features = $features }
+    if ($null -ne $regions) {
+        $facts['regions'] = $regions
+    }
+
+    return $facts
 }
 
 function Invoke-PriceGet([string]$Url) {

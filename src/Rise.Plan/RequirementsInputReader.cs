@@ -152,7 +152,7 @@ public static class RequirementsInputReader
             try
             {
                 var (scsi, nvme) = ImageFeatureParser.DiskControllers(features);
-                result.Add(new ImageInfo(reference, scsi, nvme));
+                result.Add(new ImageInfo(reference, scsi, nvme, input.Regions));
             }
             catch (ArgumentException exception)
             {
@@ -789,6 +789,8 @@ public static class RequirementsInputReader
         public string? Reference { get; init; }
 
         public List<ImageFeatureInput>? Features { get; init; }
+
+        public List<string>? Regions { get; init; }
     }
 
     private sealed class ImageFeatureInput

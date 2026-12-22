@@ -109,6 +109,9 @@ public static class RequirementsReportFormatter
                     + (image.SupportsScsi && image.SupportsNvme
                         ? "SCSI en NVMe"
                         : image.SupportsNvme ? "alleen NVMe" : "alleen SCSI")
+                    + (image.Regions is { } regions
+                        ? "; gerepliceerd naar " + string.Join(", ", regions)
+                        : string.Empty)
                     + ".");
             }
         }
@@ -408,6 +411,7 @@ public static class RequirementsReportFormatter
             CandidateExclusionReason.NoFamilyQuota => "geen quota voor de maatfamilie",
             CandidateExclusionReason.NoPrice => "geen uurprijs bekend",
             CandidateExclusionReason.NoCompatibleImage => "geen van de aangewezen images past bij de schijfcontroller van deze maat",
+            CandidateExclusionReason.NoImageInRegion => "geen aangewezen image is naar deze regio gerepliceerd",
             _ => reason.ToString(),
         };
     }
@@ -425,6 +429,8 @@ public static class RequirementsReportFormatter
         var noData = report.Candidates.Exclusions.Count(item =>
             item.Reason is CandidateExclusionReason.NoCatalog
                 or CandidateExclusionReason.NoQuotaSnapshot);
+        var noImage = report.Candidates.Exclusions.Count(item =>
+            item.Reason == CandidateExclusionReason.NoImageInRegion);
         if (noPrice > 0)
         {
             yield return $"Let op: {Integer(noPrice)} maten deden niet mee, omdat er geen uurprijs van bekend is. Haal de prijzen opnieuw op.";
@@ -433,6 +439,11 @@ public static class RequirementsReportFormatter
         if (noData > 0)
         {
             yield return $"Let op: {Integer(noData)} subnetten deden niet mee, omdat er geen SKU-lijst of quotagegevens van zijn.";
+        }
+
+        if (noImage > 0)
+        {
+            yield return $"Let op: {Integer(noImage)} subnetten deden niet mee, omdat geen aangewezen image naar hun regio is gerepliceerd.";
         }
     }
 

@@ -216,4 +216,28 @@ public sealed record WorkloadRequirements
     /// before this day does not fit. Null skips the check.
     /// </summary>
     public DateOnly? PlanningEnd { get; }
+
+    /// <summary>
+    /// The same requirements for other disk controllers of the images. The
+    /// planner uses it per region: an image that has a replica in one region
+    /// only decides which sizes fit there.
+    /// </summary>
+    public WorkloadRequirements WithImageSupport(bool supportsScsi, bool supportsNvme)
+    {
+        return new WorkloadRequirements(
+            MinVCpus,
+            MaxVCpus,
+            MinMemoryGiB,
+            MaxMemoryGiB,
+            Gpu,
+            RequirePremiumDisk,
+            RequireGeneration2,
+            RequireTrustedLaunch,
+            RequireX64,
+            supportsNvme,
+            Fairness,
+            ZonePolicy,
+            PlanningEnd,
+            supportsScsi);
+    }
 }

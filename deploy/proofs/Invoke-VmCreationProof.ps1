@@ -11,14 +11,18 @@ It never runs from a workstation.
 2. Makes one test network per region: a resource group, a virtual network with one
    subnet and an NSG. The subnets stand for what a person would designate.
 3. Collects the Azure data (SKUs, restrictions, quota, prices, and the disk controllers
-   of the image) with the read-only collector and plans with rise-plan from requirements
-   only: vCPU, memory, no GPU. No size, no region, no zone and no disk controller is given:
-   the image decides whether NVMe-only sizes (v6 and newer) fit, and the planner then
-   takes the cheapest that fits.
+   and regions of the image) with the read-only collector and plans with rise-plan from
+   requirements only: vCPU, memory, no GPU. No size, no region, no zone and no disk
+   controller is given: the image decides whether NVMe-only sizes (v6 and newer) fit and,
+   for a gallery image, in which regions it has a replica. The planner then takes the
+   cheapest that fits. The proof stops before it makes a VM when the image does not say
+   that it supports Trusted Launch.
 4. Creates the planned VMs (Windows 11, from the planned image and with the planned disk
    controller) with one ARM deployment per VM. A refusal is classified, recorded as a
    restriction in the catalog, and the missing VMs are planned again.
 5. P-13: asks for a tagged VM in a region outside the policy list. Azure must refuse.
+   It always uses a Marketplace image, so that a gallery image that is not replicated
+   to that region cannot hide the policy.
 6. Always deletes its resource groups again and checks that they are gone.
 
 All output is public: no IDs, no secrets. The summary goes to the job summary.
@@ -30,9 +34,13 @@ How many VMs must be ready (1 to 14). The proof never creates more than 20.
 Comma-separated regions that get a test network. Only regions that the policy allows are used.
 
 .PARAMETER Image
-The Marketplace image of the VMs as a URN (publisher:offer:sku:version), for example
-MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest. Azure says which disk controllers
-(SCSI, NVMe) the image supports; nobody chooses that.
+The image of the VMs: a Marketplace URN (publisher:offer:sku:version), for example
+MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest, or the names of a gallery image
+version, gallery:<resource group>/<gallery>/<definition>/<version>, for example
+gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/2026.12.1. The group must
+begin with rg-rise-gallery-. The proof builds the resource ID itself, with the subscription
+of the pipeline, and only reads the gallery. Azure says which disk controllers (SCSI, NVMe)
+the image supports and where a gallery version has a replica; nobody chooses that.
 
 .PARAMETER InjectQuotaFailure
 Makes the catalog claim more vCPU quota than the subscription has, so that the plan
@@ -145,7 +153,10 @@ if ($CleanupOnly) {
 
 # Before anything is made or read in Azure: the names reach the public log.
 $requested = @(Get-ProofRegionList -Regions $Regions)
-[void] (ConvertTo-ProofImageReference -Image $Image)
+$imageReference = Resolve-ProofImage -Image $Image -SubscriptionId $subscriptionId
+# P-13 tests the policy on locations, not the image: it always uses a Marketplace image,
+# so that a gallery image that is not replicated to the region cannot hide the policy.
+$policyImage = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'
 
 $workRoot = Join-Path $env:RUNNER_TEMP "rise-proof-$runTag"
 [void] [System.IO.Directory]::CreateDirectory($workRoot)
@@ -258,7 +269,7 @@ try {
             $ErrorActionPreference = 'Continue'
             $lines = @(& $powerShell -NoProfile -File (Join-Path $script:RepositoryRoot 'tools\Collect-AzureCatalog.ps1') `
                 -SubnetFile $subnetsPath `
-                -ImageReference $Image `
+                -ImageReference $imageReference `
                 -OutputDirectory $directory 2>&1)
             $collectorExit = $LASTEXITCODE
         }
@@ -271,6 +282,7 @@ try {
         if ($collectorExit -ne 0) {
             throw "De verzamelaar stopte met exitcode $collectorExit."
         }
+        Assert-ProofImageTrustedLaunch -ImagesPath (Join-Path $directory 'images.json')
         return $directory
     }
     $plan = {
@@ -340,7 +352,7 @@ try {
             -TemplatePath $templatePath `
             -Tags $tags `
             -Password $adminSecret `
-            -Image $Image
+            -Image $policyImage
         foreach ($group in $policy.Groups) {
             $groupsToDelete.Add($group)
         }

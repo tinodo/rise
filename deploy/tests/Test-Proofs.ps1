@@ -673,6 +673,101 @@ Invoke-RiseTest -Name 'Proof: de image en de schijfcontroller van een VM komen u
     }
 }
 
+Invoke-RiseTest -Name 'Proof: een gallery-image gaat met namen de workflow in, krijgt zijn ID in de pipeline en blijft uit het log' -Action {
+    $subscription = $script:TestSubscription.ToUpperInvariant()
+    $names = 'gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/2026.12.1'
+    Assert-Equal 'gallery' (Test-ProofImageInput -Image $names) 'de namen van een gallery-versie zijn een geldige invoer'
+    Assert-Equal 'marketplace' (Test-ProofImageInput -Image $script:TestImage) 'een Marketplace-URN ook'
+
+    $id = Resolve-ProofImage -Image $names -SubscriptionId $subscription
+    Assert-Equal (
+        "/subscriptions/$($script:TestSubscription)/resourceGroups/rg-rise-gallery-primary" +
+        '/providers/Microsoft.Compute/galleries/rise_exam_primary/images/rise-win11-exam/versions/2026.12.1'
+    ) $id 'het ID komt uit de namen en het abonnement van de pipeline'
+    Assert-Equal $script:TestImage (Resolve-ProofImage -Image $script:TestImage -SubscriptionId $subscription) `
+        'een Marketplace-URN blijft zoals hij is'
+
+    $secret = '0123456789abcdef0123456789abcdef'
+    foreach ($bad in @(
+        '',
+        'ubuntu',
+        'gallery:rg-other/rise_exam_primary/rise-win11-exam/2026.12.1',
+        'gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/latest',
+        'gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam',
+        'gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/2026.12.1/extra',
+        'gallery:rg-rise-gallery-primary/../rise-win11-exam/2026.12.1',
+        "gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/$secret",
+        "/subscriptions/$script:TestSubscription/resourceGroups/rg-rise-gallery-primary/providers/Microsoft.Compute/galleries/g/images/d/versions/1.0.0"
+    )) {
+        $thrown = $null
+        try { [void] (Test-ProofImageInput -Image $bad) }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown) -Message 'een ongeldige invoer wordt geweigerd'
+        Assert-True -Condition ($thrown -notlike "*$secret*" -and $thrown -notlike "*$script:TestSubscription*") `
+            -Message 'de melding herhaalt de invoer niet'
+    }
+
+    $reference = ConvertTo-ProofImageReference -Image $id
+    Assert-Equal $id $reference.id 'een gallery-versie wordt een imageReference met een ID'
+    Assert-Equal 1 @($reference.Keys).Count 'en niets anders'
+    $vm = New-TestProofVm -Name 'riseproof-01'
+    $vm.Image = $id
+    $parsed = New-ProofVmParametersJson -Vm $vm -Password 'Pw-Voor-De-Test-9!aZ' `
+        -Tags (Get-ProofTags -RunTag 'r1a1' -DeleteAfter '2027-01-01') | ConvertFrom-Json
+    Assert-Equal $id $parsed.parameters.imageReference.value.id 'het parameterbestand van de VM noemt het ID'
+    foreach ($bad in @(
+        $id.Replace('rg-rise-gallery-primary', 'rg-andere-groep'),
+        ($id -replace '/versions/.*$', ''),
+        ($id -replace '2026\.12\.1$', 'latest')
+    )) {
+        $thrown = $null
+        try { [void] (ConvertTo-ProofImageReference -Image $bad) }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown) -Message 'een ID buiten de gallery-groepen of zonder exacte versie wordt geweigerd'
+        Assert-True -Condition ($thrown -notlike "*$script:TestSubscription*") -Message 'de melding noemt het abonnement niet'
+    }
+}
+
+Invoke-RiseTest -Name 'Proof: een image dat Trusted Launch niet meldt, stopt de proef voordat er een VM wordt gevraagd' -Action {
+    $directory = Get-TestRuntimePath -Name 'images-trusted-launch'
+    [void] [System.IO.Directory]::CreateDirectory($directory)
+    $write = {
+        param($Content)
+        $path = Join-Path $directory 'images.json'
+        [System.IO.File]::WriteAllText($path, $Content, $script:Utf8)
+        return $path
+    }
+    $image = {
+        param($Security)
+        $features = @()
+        if ($Security) { $features = @(@{ name = 'SecurityType'; value = $Security }) }
+        return @{ reference = 'a:b:c:d'; features = $features }
+    }
+    foreach ($security in @('TrustedLaunchSupported', 'TrustedLaunchAndConfidentialVmSupported', 'TrustedLaunch', 'trustedlaunchsupported')) {
+        $path = & $write (ConvertTo-Json -InputObject @(& $image $security) -Depth 6)
+        Assert-Equal 'ok' (& { Assert-ProofImageTrustedLaunch -ImagesPath $path; 'ok' }) "$security is goed"
+    }
+    $secretGallery = "/subscriptions/$script:TestSubscription/resourceGroups/rg-galerie/providers/Microsoft.Compute/galleries/gal_x/images/def-x/versions/1.0.0"
+    foreach ($case in @(
+        @{ Name = 'zonder SecurityType'; Content = (ConvertTo-Json -InputObject @(@{ reference = $secretGallery; features = @() }) -Depth 6) },
+        @{ Name = 'alleen vertrouwelijke VM''s'; Content = (ConvertTo-Json -InputObject @(@{ reference = $secretGallery; features = @(@{ name = 'SecurityType'; value = 'ConfidentialVmSupported' }) }) -Depth 6) },
+        @{ Name = 'een van twee images'; Content = (ConvertTo-Json -InputObject @((& $image 'TrustedLaunchSupported'), (& $image $null)) -Depth 6) },
+        @{ Name = 'een lege lijst'; Content = '[]' }
+    )) {
+        $path = & $write $case.Content
+        $thrown = $null
+        try { Assert-ProofImageTrustedLaunch -ImagesPath $path }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown) -Message "$($case.Name): de proef stopt"
+        Assert-True -Condition ($thrown -notlike "*$script:TestSubscription*" -and $thrown -notlike '*galerie*') `
+            -Message "$($case.Name): de melding noemt het image niet"
+    }
+    $missing = $null
+    try { Assert-ProofImageTrustedLaunch -ImagesPath (Join-Path $directory 'bestaat-niet.json') }
+    catch { $missing = $_.Exception.Message }
+    Assert-True -Condition ($null -ne $missing) -Message 'zonder images.json stopt de proef ook'
+}
+
 Invoke-RiseTest -Name 'Proof: het VM-sjabloon maakt een Windows 11-VM zonder openbaar adres en verwijdert NIC en schijf mee' -Action {
     $text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\proofs\vm.template.json'))
     $template = $text | ConvertFrom-Json
@@ -746,7 +841,7 @@ Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goe
         -Message 'de invoer wordt gecontroleerd in de job vóór de goedkeuring'
     Assert-True -Condition ($text -match '(?m)^      image:\s*$' -and $text -match '(?m)^        default: MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest\s*$') `
         -Message 'het image is een invoer, met een Marketplace-URN als standaard'
-    Assert-True -Condition ($text -match '(?s)\n  check:.*ConvertTo-ProofImageReference.*\n  vm-creation:') `
+    Assert-True -Condition ($text -match '(?s)\n  check:.*Test-ProofImageInput.*\n  vm-creation:') `
         -Message 'het image wordt gecontroleerd in de job vóór de goedkeuring'
     Assert-True -Condition ($text -match '-Image \$env:RISE_PROOF_IMAGE') -Message 'het image gaat via een omgevingsvariabele naar de proef'
 }
@@ -1087,7 +1182,7 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
     $tokens = $null
     $parseErrors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($collector, [ref] $tokens, [ref] $parseErrors)
-    foreach ($name in 'Invoke-AzShow', 'Get-ImageFacts') {
+    foreach ($name in 'Invoke-AzShow', 'Get-JsonValue', 'ConvertTo-RegionName', 'Get-ImageFacts') {
         $definition = $ast.Find({
             param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -1119,6 +1214,23 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
                 @{ name = 'DiskControllerType'; value = 'SCSI, NVMe' }
             )
         }
+        Version = @{
+            name = '2026.12.1'
+            provisioningState = 'Succeeded'
+            publishingProfile = @{
+                targetRegions = @(
+                    @{ name = 'West Europe'; regionalReplicaCount = 1 },
+                    @{ name = 'Sweden Central'; regionalReplicaCount = 1 }
+                )
+            }
+            replicationStatus = @{
+                aggregatedState = 'Completed'
+                summary = @(
+                    @{ region = 'West Europe'; state = 'Completed'; progress = 100 },
+                    @{ region = 'Sweden Central'; state = 'Completed'; progress = 100 }
+                )
+            }
+        }
     }
     function global:az {
         $fake = $global:IMAGE_FAKE
@@ -1143,6 +1255,10 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
             }
             'sig image-definition show' {
                 $fake.Definition | ConvertTo-Json -Depth 6
+                return
+            }
+            'sig image-version show' {
+                $fake.Version | ConvertTo-Json -Depth 8
                 return
             }
         }
@@ -1178,8 +1294,10 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
         $gallery = Get-ImageFacts $galleryId 'swedencentral' '00000000-0000-0000-0000-000000000125'
         Assert-Equal $galleryId $gallery.reference 'de verwijzing van een gallery-versie blijft zoals ze is'
         Assert-Equal 'DiskControllerType' $gallery.features[1].name 'de eigenschap van de gallery-definitie'
+        Assert-Equal 'swedencentral,westeurope' ($gallery.regions -join ',') `
+            'de regio''s met een afgeronde replica, als namen zonder spaties en gesorteerd'
         $call = $global:IMAGE_FAKE.Calls[1]
-        Assert-Equal 'sig image-definition show' ($call[0..2] -join ' ') 'een gallery-image wordt via zijn definitie gelezen'
+        Assert-Equal 'sig image-definition show' ($call[0..2] -join ' ') 'de eigenschappen komen uit de gallery-definitie'
         Assert-Equal 'rg-galerie' (Get-FakeOption -Words $call -Name '--resource-group') 'de resource group uit de ID'
         Assert-Equal 'gal_x' (Get-FakeOption -Words $call -Name '--gallery-name') 'de gallery uit de ID'
         Assert-Equal 'def-x' (Get-FakeOption -Words $call -Name '--gallery-image-definition') 'de definitie uit de ID'
@@ -1187,9 +1305,50 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
             'het abonnement van de gallery komt uit de ID, niet uit de regio-aanvraag'
         Assert-True -Condition (@($call | Where-Object { $_ -like '*versions*' }).Count -eq 0) `
             -Message 'de versie hoort niet bij de definitie'
+        $versionCall = $global:IMAGE_FAKE.Calls[2]
+        Assert-Equal 'sig image-version show' ($versionCall[0..2] -join ' ') 'de replica''s komen uit de versie'
+        Assert-Equal '2026.12.1' (Get-FakeOption -Words $versionCall -Name '--gallery-image-version') 'de versie uit de ID'
+        Assert-Equal 'ReplicationStatus' (Get-FakeOption -Words $versionCall -Name '--expand') 'met de stand van de replicatie'
+        Assert-Equal $subscription (Get-FakeOption -Words $versionCall -Name '--subscription') 'ook de versie met --subscription'
         $logged = $global:IMAGE_FAKE.Hosts -join ' '
         Assert-True -Condition ($logged -notmatch [regex]::Escape($subscription) -and $logged -notmatch 'galerie|gal_x|def-x') `
             -Message 'het log noemt het abonnement, de groep en de gallery niet'
+        Assert-True -Condition ($logged -like '*replicas in: swedencentral, westeurope*') `
+            -Message 'het log noemt de regio''s van de replica''s'
+        Assert-True -Condition (-not $marketplace.Contains('regions')) `
+            -Message 'een Marketplace-image heeft geen regio''s: hij staat overal'
+
+        $global:IMAGE_FAKE.Version.replicationStatus.summary[1].state = 'Running'
+        $partial = Get-ImageFacts $galleryId 'swedencentral' $subscription
+        Assert-Equal 'westeurope' ($partial.regions -join ',') 'een replica die nog bezig is, telt niet mee'
+        Assert-True -Condition ($partial.regions -is [System.Array]) -Message 'een enkele regio blijft een lijst'
+        $global:IMAGE_FAKE.Version.replicationStatus.summary[0].state = 'Failed'
+        $message = ''
+        try { [void] (Get-ImageFacts $galleryId 'swedencentral' $subscription) }
+        catch { $message = $_.Exception.Message }
+        Assert-True -Condition ($message -like '*no region with a finished replica*') `
+            -Message 'zonder afgeronde replica is het image niet bruikbaar'
+
+        $global:IMAGE_FAKE.Version.Remove('replicationStatus')
+        $unknown = Get-ImageFacts $galleryId 'swedencentral' $subscription
+        Assert-Equal 'swedencentral,westeurope' ($unknown.regions -join ',') `
+            'zonder stand van de replicatie gelden de doelregio''s'
+
+        $global:IMAGE_FAKE.Version.provisioningState = 'Creating'
+        $message = ''
+        try { [void] (Get-ImageFacts $galleryId 'swedencentral' $subscription) }
+        catch { $message = $_.Exception.Message }
+        Assert-True -Condition ($message -like "*not ready*'Creating'*") -Message 'een versie die nog wordt gemaakt, is niet bruikbaar'
+        Assert-True -Condition ($message -notmatch [regex]::Escape($subscription) -and $message -notmatch 'galerie|gal_x|def-x') `
+            -Message 'ook die melding noemt het abonnement, de groep en de gallery niet'
+        $global:IMAGE_FAKE.Version.provisioningState = 'Succeeded'
+        $global:IMAGE_FAKE.Version.publishingProfile = @{ targetRegions = @() }
+        $message = ''
+        try { [void] (Get-ImageFacts $galleryId 'swedencentral' $subscription) }
+        catch { $message = $_.Exception.Message }
+        Assert-True -Condition ($message -like '*no region with a finished replica*') `
+            -Message 'een versie zonder doelregio''s is niet bruikbaar'
+        $global:IMAGE_FAKE.Version.publishingProfile = @{ targetRegions = @(@{ name = 'West Europe' }) }
 
         $global:IMAGE_FAKE.Definition = @{ name = 'zonder-eigenschappen' }
         $plain = Get-ImageFacts $galleryId 'swedencentral' $subscription
@@ -1219,29 +1378,35 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
     }
 
     # A wrong -ImageReference stops the whole script before it touches Azure, and the
-    # message does not repeat the value (it can hold a subscription).
+    # message does not repeat the value (it can hold a subscription). A gallery image
+    # without a version is wrong too: the replicas belong to a version.
     $powerShell = (Get-Process -Id $PID).Path
     $outputDirectory = Get-TestRuntimePath -Name 'collector-refused'
-    $secretId = "/subscriptions/$subscription/resourceGroups/rg-galerie/providers/Microsoft.Compute/disks/disk-x"
-    $previousPreference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $lines = @(& $powerShell -NoProfile -File $collector `
-            -SubscriptionId $subscription `
-            -Regions swedencentral `
-            -OutputDirectory $outputDirectory `
-            -ImageReference $secretId 2>&1)
-        $exit = $LASTEXITCODE
+    foreach ($wrong in @(
+        "/subscriptions/$subscription/resourceGroups/rg-galerie/providers/Microsoft.Compute/disks/disk-x",
+        "/subscriptions/$subscription/resourceGroups/rg-galerie/providers/Microsoft.Compute/galleries/gal_x/images/def-x",
+        "/subscriptions/$subscription/resourceGroups/rg-galerie/providers/Microsoft.Compute/galleries/gal_x/images/def-x/versions/latest"
+    )) {
+        $previousPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $lines = @(& $powerShell -NoProfile -File $collector `
+                -SubscriptionId $subscription `
+                -Regions swedencentral `
+                -OutputDirectory $outputDirectory `
+                -ImageReference $wrong 2>&1)
+            $exit = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previousPreference
+        }
+        $text = ($lines | ForEach-Object { $_.ToString() }) -join ' '
+        Assert-True -Condition ($exit -ne 0) -Message 'een onbekende verwijzing stopt het script'
+        Assert-True -Condition ($text -like '*neither a marketplace URN*') -Message 'de melding legt uit wat mag'
+        Assert-True -Condition ($text -notmatch [regex]::Escape($subscription) -and $text -notmatch 'galerie|disk-x|def-x') `
+            -Message 'de melding herhaalt de verwijzing niet'
+        Assert-True -Condition (-not (Test-Path -LiteralPath $outputDirectory)) -Message 'er is niets geschreven'
     }
-    finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    $text = ($lines | ForEach-Object { $_.ToString() }) -join ' '
-    Assert-True -Condition ($exit -ne 0) -Message 'een onbekende verwijzing stopt het script'
-    Assert-True -Condition ($text -like '*neither a marketplace URN*') -Message 'de melding legt uit wat mag'
-    Assert-True -Condition ($text -notmatch [regex]::Escape($subscription) -and $text -notmatch 'galerie|disk-x') `
-        -Message 'de melding herhaalt de verwijzing niet'
-    Assert-True -Condition (-not (Test-Path -LiteralPath $outputDirectory)) -Message 'er is niets geschreven'
 }
 
 Invoke-RiseTest -Name 'Proof: P-13 kiest een regio buiten de lijst en toetst of het beleid weigert' -Action {

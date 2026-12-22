@@ -466,6 +466,59 @@ function New-ProofPassword {
     return -join $characters
 }
 
+$script:ProofMarketplaceImagePattern = '^(?<publisher>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<offer>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<sku>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<version>[A-Za-z0-9][A-Za-z0-9._-]{0,31})$'
+# The input form of a gallery image: names only, no subscription (the proof adds it).
+# The group must be one of the image gallery groups of RISE, and the version is exact.
+$script:ProofGalleryInputPattern = '(?i)^gallery:(?<group>rg-rise-gallery-[a-z0-9-]{1,60})/(?<gallery>[A-Za-z0-9][A-Za-z0-9._]{0,79})/(?<definition>[A-Za-z0-9][A-Za-z0-9._-]{0,79})/(?<version>[0-9]+\.[0-9]+\.[0-9]+)$'
+# The resource ID of that gallery image version, as the plan names it.
+$script:ProofGalleryIdPattern = '(?i)^/subscriptions/(?<sub>[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/resourceGroups/rg-rise-gallery-[a-z0-9-]{1,60}/providers/Microsoft\.Compute/galleries/[A-Za-z0-9][A-Za-z0-9._]{0,79}/images/[A-Za-z0-9][A-Za-z0-9._-]{0,79}/versions/[0-9]+\.[0-9]+\.[0-9]+$'
+
+function Test-ProofImageInput {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Image
+    )
+
+    # What a person types: a Marketplace URN (publisher:offer:sku:version) or the names
+    # of a gallery image version (gallery:<group>/<gallery>/<definition>/<version>). The
+    # text of a wrong value is not repeated, because the message can reach the public log.
+    if ($Image -match $script:ProofMarketplaceImagePattern) {
+        return 'marketplace'
+    }
+    if ($Image -match $script:ProofGalleryInputPattern) {
+        return 'gallery'
+    }
+    throw 'Een image is een Marketplace-URN (uitgever:aanbod:sku:versie) of de namen van een gallery-versie (gallery:<groep>/<gallery>/<definitie>/<versie>, met een groep die met rg-rise-gallery- begint en een exacte versie).'
+}
+
+function Resolve-ProofImage {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Image,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId
+    )
+
+    # A Marketplace URN stays as it is. The names of a gallery image become its
+    # resource ID, with the subscription of the pipeline: the ID never appears in the
+    # input, and so never in the public log.
+    if ((Test-ProofImageInput -Image $Image) -eq 'marketplace') {
+        return $Image
+    }
+    [void] ($Image -match $script:ProofGalleryInputPattern)
+    return (
+        "/subscriptions/$($SubscriptionId.Trim().ToLowerInvariant())" +
+        "/resourceGroups/$($Matches['group'])" +
+        "/providers/Microsoft.Compute/galleries/$($Matches['gallery'])" +
+        "/images/$($Matches['definition'])" +
+        "/versions/$($Matches['version'])")
+}
+
 function ConvertTo-ProofImageReference {
     [CmdletBinding()]
     param(
@@ -474,18 +527,53 @@ function ConvertTo-ProofImageReference {
         [string] $Image
     )
 
-    # The proof creates its VMs from a Marketplace image: publisher:offer:sku:version.
-    # The text of a wrong value is not repeated, because the message can reach the
-    # public log.
-    $pattern = '^(?<publisher>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<offer>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<sku>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<version>[A-Za-z0-9][A-Za-z0-9._-]{0,31})$'
-    if ($Image -notmatch $pattern) {
-        throw 'Een image heeft de vorm uitgever:aanbod:sku:versie (een Marketplace-URN).'
+    # The image as the plan names it becomes the imageReference of the VM: a
+    # Marketplace URN gives publisher, offer, sku and version; the resource ID of a
+    # gallery image version gives an id. The text of a wrong value is not repeated.
+    if ($Image -match $script:ProofMarketplaceImagePattern) {
+        return [ordered]@{
+            publisher = $Matches['publisher']
+            offer = $Matches['offer']
+            sku = $Matches['sku']
+            version = $Matches['version']
+        }
     }
-    return [ordered]@{
-        publisher = $Matches['publisher']
-        offer = $Matches['offer']
-        sku = $Matches['sku']
-        version = $Matches['version']
+    if ($Image -match $script:ProofGalleryIdPattern) {
+        return [ordered]@{ id = $Image }
+    }
+    throw 'Een image heeft de vorm uitgever:aanbod:sku:versie (een Marketplace-URN) of is het ID van een gallery-versie in een groep die met rg-rise-gallery- begint.'
+}
+
+function Assert-ProofImageTrustedLaunch {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ImagesPath
+    )
+
+    # The proof makes Trusted Launch VMs. An image whose definition does not say that it
+    # supports Trusted Launch (the feature SecurityType) would be refused by Azure for
+    # every VM, so the proof stops before it asks for any. The message does not name the
+    # image: it can be a gallery image.
+    if (-not (Test-Path -LiteralPath $ImagesPath -PathType Leaf)) {
+        throw 'De verzamelaar heeft geen images.json gemaakt.'
+    }
+    $images = @([System.IO.File]::ReadAllText($ImagesPath) | ConvertFrom-Json -NoEnumerate)
+    if ($images.Count -eq 1 -and $images[0] -is [System.Array]) {
+        $images = @($images[0])
+    }
+    if ($images.Count -eq 0) {
+        throw 'De verzamelaar heeft geen image vastgelegd.'
+    }
+    foreach ($image in $images) {
+        $security = @(
+            @(Get-ProofValue -InputObject $image -Name 'features' -Default @()) |
+                Where-Object { [string] (Get-ProofValue -InputObject $_ -Name 'name' -Default '') -ieq 'SecurityType' } |
+                ForEach-Object { [string] (Get-ProofValue -InputObject $_ -Name 'value' -Default '') }
+        )
+        if (@($security | Where-Object { $_ -match '^(?i)TrustedLaunch(Supported|AndConfidentialVmSupported)?$' }).Count -eq 0) {
+            throw 'Een aangewezen image meldt geen ondersteuning voor Trusted Launch (de eigenschap SecurityType). De proef maakt Trusted Launch-VM''s.'
+        }
     }
 }
 
@@ -1621,6 +1709,7 @@ function Get-ProofCostEstimate {
 Export-ModuleMember -Function @(
     'Add-ProofCatalogExclusion',
     'Assert-ProofAccess',
+    'Assert-ProofImageTrustedLaunch',
     'ConvertFrom-ProofPlan',
     'ConvertTo-ProofImageReference',
     'Format-ProofSummary',
@@ -1643,5 +1732,7 @@ Export-ModuleMember -Function @(
     'New-ProofSubnetsJson',
     'New-ProofVmParametersJson',
     'Remove-ProofGroups',
-    'Set-ProofQuotaOverstatement'
+    'Resolve-ProofImage',
+    'Set-ProofQuotaOverstatement',
+    'Test-ProofImageInput'
 )

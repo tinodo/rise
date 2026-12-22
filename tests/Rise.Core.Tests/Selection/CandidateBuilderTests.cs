@@ -254,7 +254,7 @@ public sealed class CandidateBuilderTests
     }
 
     [TestMethod]
-    public void Build_RequirementsAndImagesDisagree_ExcludesTheSizeWithAReason()
+    public void Build_DesignatedImages_DecideInsteadOfTheRequirementFlags()
     {
         var requirements = new WorkloadRequirements(
             4,
@@ -276,9 +276,8 @@ public sealed class CandidateBuilderTests
             images: [new ImageInfo("image-scsi", true, false)]);
 
         Assert.AreEqual("Standard_D4s_v5", set.Candidates.Single().Size.Name);
-        var exclusion = set.Exclusions.Single();
-        Assert.AreEqual("Standard_D4as_v6", exclusion.SizeName);
-        Assert.AreEqual(CandidateExclusionReason.NoCompatibleImage, exclusion.Reason);
+        Assert.AreEqual(1, set.Summaries.Single().FitSizes);
+        Assert.AreEqual(0, set.Exclusions.Count);
     }
 
     [TestMethod]
@@ -294,5 +293,62 @@ public sealed class CandidateBuilderTests
         var candidate = set.Candidates.Single();
         Assert.AreEqual(DiskController.Scsi, candidate.Controller);
         Assert.AreEqual(string.Empty, candidate.Image.Reference);
+    }
+
+    [TestMethod]
+    public void Build_SubnetInARegionWithoutAReplica_IsLeftOutWithAReason()
+    {
+        var regions = new[] { "swedencentral", "westeurope" };
+        var set = CandidateBuilder.Build(
+            FourCores,
+            regions.Select(region => Subnet(region, region)).ToArray(),
+            regions.Select(region => Catalog(region, SubscriptionA, Size(zones: ["1"]))).ToArray(),
+            regions.Select(region => Quota(region, families: [(DsFamily, 100, 0)])).ToArray(),
+            regions.Select(region => Prices(region, ("Standard_D4s_v5", 0.2m))).ToArray(),
+            images: [new ImageInfo("gallery-image", true, false, ["westeurope"])]);
+
+        Assert.AreEqual("westeurope", set.Candidates.Single().Region);
+        var exclusion = set.Exclusions.Single();
+        Assert.AreEqual("*", exclusion.SizeName);
+        Assert.AreEqual(CandidateExclusionReason.NoImageInRegion, exclusion.Reason);
+        Assert.IsTrue(exclusion.SubnetId.Contains("vnet-swedencentral", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void Build_EachRegionTakesTheSizesOfItsOwnImages()
+    {
+        var older = Size("Standard_D4s_v5", zones: ["1"]);
+        var newer = Size(
+            "Standard_D4as_v6",
+            DasFamily,
+            scsi: false,
+            nvme: true,
+            zones: ["1"]);
+        var regions = new[] { "swedencentral", "westeurope" };
+        var scsiInSweden = new ImageInfo("image-scsi", true, false, ["swedencentral"]);
+        var nvmeInWestEurope = new ImageInfo("image-nvme", false, true, ["westeurope"]);
+
+        var set = CandidateBuilder.Build(
+            new WorkloadRequirements(4, 8, 16, 32, imageSupportsNvme: true, imageSupportsScsi: true),
+            regions.Select(region => Subnet(region, region)).ToArray(),
+            regions.Select(region => Catalog(region, SubscriptionA, older, newer)).ToArray(),
+            regions.Select(region => Quota(
+                region,
+                families: [(DsFamily, 100, 0), (DasFamily, 100, 0)])).ToArray(),
+            regions.Select(region => Prices(
+                region,
+                ("Standard_D4s_v5", 0.2m),
+                ("Standard_D4as_v6", 0.19m))).ToArray(),
+            images: [scsiInSweden, nvmeInWestEurope]);
+
+        var byRegion = set.Candidates.ToDictionary(candidate => candidate.Region);
+        Assert.AreEqual(2, byRegion.Count);
+        Assert.AreEqual("Standard_D4s_v5", byRegion["swedencentral"].Size.Name);
+        Assert.AreEqual("image-scsi", byRegion["swedencentral"].Image.Reference);
+        Assert.AreEqual(DiskController.Scsi, byRegion["swedencentral"].Controller);
+        Assert.AreEqual("Standard_D4as_v6", byRegion["westeurope"].Size.Name);
+        Assert.AreEqual("image-nvme", byRegion["westeurope"].Image.Reference);
+        Assert.AreEqual(DiskController.Nvme, byRegion["westeurope"].Controller);
+        Assert.IsTrue(set.Summaries.All(summary => summary.FitSizes == 1));
     }
 }

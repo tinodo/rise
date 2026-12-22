@@ -182,6 +182,74 @@ public sealed class RequirementsPlanCliTests
     }
 
     [TestMethod]
+    public void RisePlan_Requirements_ImageReplicas_LimitTheRegions()
+    {
+        var folder = CopySampleCatalog();
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(folder, "images.json"),
+                ImageFacts("SCSI, NVMe", ["Sweden Central", "Germany West Central"]));
+
+            var json = Run(["--catalog-dir", folder, "--format", "json"], replaceCatalog: true);
+            Assert.AreEqual(0, json.ExitCode, json.Error);
+            using var document = JsonDocument.Parse(json.Output);
+            var regions = document.RootElement.GetProperty("allocations")
+                .EnumerateArray()
+                .Select(item => item.GetProperty("region").GetString()!)
+                .Distinct()
+                .Order()
+                .ToArray();
+            Assert.IsTrue(regions.Length > 0);
+            CollectionAssert.IsSubsetOf(regions, new[] { "germanywestcentral", "swedencentral" });
+            Assert.IsTrue(document.RootElement.GetProperty("excluded").EnumerateArray().Any(item =>
+                item.GetProperty("reason").GetString() == "noImageInRegion"));
+
+            var text = Run(["--catalog-dir", folder], replaceCatalog: true);
+            Assert.AreEqual(0, text.ExitCode, text.Error);
+            StringAssert.Contains(
+                text.Output,
+                SampleImage + ": schijfcontrollers SCSI en NVMe; gerepliceerd naar germanywestcentral, swedencentral.");
+            StringAssert.Contains(
+                text.Output,
+                "doet niet mee: geen aangewezen image is naar deze regio gerepliceerd.");
+
+            File.WriteAllText(
+                Path.Combine(folder, "images.json"),
+                ImageFacts("SCSI", ["West-Europe"]));
+            var invalid = Run(["--catalog-dir", folder], replaceCatalog: true);
+            Assert.AreEqual(2, invalid.ExitCode);
+            StringAssert.Contains(invalid.Error, "images.json");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_NoImageInAnyRegion_SaysWhy()
+    {
+        var folder = CopySampleCatalog();
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(folder, "images.json"),
+                ImageFacts("SCSI", ["francecentral"]));
+
+            var (exitCode, output, error) = Run(["--catalog-dir", folder], replaceCatalog: true);
+
+            Assert.AreEqual(0, exitCode, error);
+            StringAssert.Contains(output, "omdat geen aangewezen image naar hun regio is gerepliceerd");
+            StringAssert.Contains(output, "Uitkomst: ");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
     [DataRow("vmSize", "\"Standard_D4s_v5\"")]
     [DataRow("region", "\"swedencentral\"")]
     [DataRow("zones", "[\"1\"]")]
@@ -457,16 +525,19 @@ public sealed class RequirementsPlanCliTests
         return folder;
     }
 
-    private static string ImageFacts(string controllers)
+    private static string ImageFacts(string controllers, string[]? regions = null)
     {
-        return JsonSerializer.Serialize(new[]
+        var image = new Dictionary<string, object>
         {
-            new
-            {
-                reference = SampleImage,
-                features = new[] { new { name = "DiskControllerTypes", value = controllers } },
-            },
-        });
+            ["reference"] = SampleImage,
+            ["features"] = new[] { new { name = "DiskControllerTypes", value = controllers } },
+        };
+        if (regions is not null)
+        {
+            image["regions"] = regions;
+        }
+
+        return JsonSerializer.Serialize(new[] { image });
     }
 
     private static void MakeEverySizeNvmeOnly(string catalog)

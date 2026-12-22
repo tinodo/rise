@@ -20,7 +20,7 @@ on:
         default: northeurope,westeurope,swedencentral,germanywestcentral,francecentral,uksouth,switzerlandnorth,norwayeast
         type: string
       image:
-        description: Het Windows 11-image van de VM's, als Marketplace-URN (uitgever:aanbod:sku:versie). Of een VM SCSI of NVMe krijgt, volgt uit dit image en de maat; niemand kiest dat.
+        description: "Het Windows 11-image van de VM's: een Marketplace-URN (uitgever:aanbod:sku:versie) of de namen van een gallery-versie (gallery:<groep>/<gallery>/<definitie>/<versie>, een groep die met rg-rise-gallery- begint). Of een VM SCSI of NVMe krijgt, volgt uit het image en de maat; niemand kiest dat."
         required: true
         default: MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest
         type: string
@@ -70,7 +70,7 @@ jobs:
           }
           Import-Module ./deploy/lib/RiseProof.psm1 -Force
           [void] (Get-ProofRegionList -Regions $env:RISE_PROOF_REGIONS)
-          [void] (ConvertTo-ProofImageReference -Image $env:RISE_PROOF_IMAGE)
+          [void] (Test-ProofImageInput -Image $env:RISE_PROOF_IMAGE)
 
       - name: Set up .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0

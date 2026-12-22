@@ -43,6 +43,12 @@ public enum CandidateExclusionReason
     /// size supports.
     /// </summary>
     NoCompatibleImage,
+
+    /// <summary>
+    /// None of the designated images has a replica in the region of the
+    /// subnet, so no VM can start there.
+    /// </summary>
+    NoImageInRegion,
 }
 
 /// <summary>
@@ -262,10 +268,27 @@ public static class CandidateBuilder
                 continue;
             }
 
+            var regionImages = imageList
+                .Where(image => image.IsAvailableIn(subnet.Region))
+                .ToArray();
+            if (regionImages.Length == 0)
+            {
+                exclusions.Add(new CandidateExclusion(
+                    subnet.StableId,
+                    "*",
+                    "*",
+                    CandidateExclusionReason.NoImageInRegion));
+                continue;
+            }
+
             if (!selections.TryGetValue(key, out var selection))
             {
+                // The images that have a replica here decide which sizes fit
+                // here: another region can hold another image.
                 selection = SizeSelector.Select(
-                    requirements,
+                    requirements.WithImageSupport(
+                        regionImages.Any(image => image.SupportsScsi),
+                        regionImages.Any(image => image.SupportsNvme)),
                     catalog.Sizes,
                     data);
                 selections[key] = selection;
@@ -281,7 +304,7 @@ public static class CandidateBuilder
                     size,
                     quota,
                     priceBook,
-                    imageList,
+                    regionImages,
                     candidates,
                     exclusions,
                     counts);

@@ -71,4 +71,42 @@ public sealed class ImageInfoTests
     {
         Assert.ThrowsExactly<ArgumentException>(() => new ImageInfo("image", false, false));
     }
+
+    [TestMethod]
+    public void Regions_AreNormalizedAndDecideWhereTheImageIsAvailable()
+    {
+        var gallery = new ImageInfo(
+            "gallery-image",
+            true,
+            false,
+            ["West Europe", "swedencentral", "westeurope"]);
+
+        CollectionAssert.AreEqual(
+            new[] { "swedencentral", "westeurope" },
+            gallery.Regions!.ToArray());
+        Assert.IsTrue(gallery.IsAvailableIn("westeurope"));
+        Assert.IsTrue(gallery.IsAvailableIn("West Europe"));
+        Assert.IsFalse(gallery.IsAvailableIn("northeurope"));
+
+        var marketplace = new ImageInfo("marketplace-image", true, true);
+        Assert.IsNull(marketplace.Regions);
+        Assert.IsTrue(marketplace.IsAvailableIn("northeurope"));
+    }
+
+    [TestMethod]
+    [DataRow("")]
+    [DataRow("west-europe")]
+    [DataRow("a")]
+    public void Regions_InvalidName_IsRefused(string region)
+    {
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            new ImageInfo("image", true, false, [region]));
+    }
+
+    [TestMethod]
+    public void Regions_EmptyList_IsRefused()
+    {
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            new ImageInfo("image", true, false, []));
+    }
 }
