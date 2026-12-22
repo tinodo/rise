@@ -262,7 +262,7 @@ function New-Provider {
     $p['RemoveProfileLeftovers'] = {
         param($Sid, $Path)
         [void] $w.Calls.Add('RemoveProfileLeftovers ' + $Sid + ' ' + $Path)
-        if ($w.LeftoversFail) { throw 'bestanden in gebruik' }
+        if ($w.LeftoversFail) { throw '3 gewist, 2 in gebruik' }
         $w.Profile = $null
     }.GetNewClosure()
     $p['Sleep'] = {
@@ -785,20 +785,32 @@ try {
             $index++
             $case = New-Case ('profiel-vreemd-' + $index)
             $world = New-World @{ ProfileRemoveFailures = 99; ProfilePath = $strange }
-            $run = Invoke-Capture -Case $case -World $world -Apply
+            $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ RequireProfileRemoval = $true }
             Assert-Failure $run 'cleanup-profile' ('een profielmap die niet bij het account past: ' + $strange)
             Assert-Equal 0 @(Get-Calls $world 'RemoveProfileLeftovers*').Count ('niets met de hand gewist: ' + $strange)
             Assert-True ($run.Text -match 'FOUT: de profielmap past niet bij het account') ('de uitvoer zegt waarom: ' + $strange)
             Assert-True ($null -eq $world.Account) 'het account wordt toch verwijderd'
         }
 
+        # Gemeten op de runner: het profiel is niet te verwijderen zolang de aanmeldsessie van de taak bestaat. Standaard is dat een
+        # waarschuwing (sysprep zelf is gelukt en het account is weg); met -RequireProfileRemoval is het een fout.
         $case = New-Case 'profiel-nooit'
         $world = New-World @{ ProfileRemoveFailures = 99; LeftoversFail = $true }
         $run = Invoke-Capture -Case $case -World $world -Apply
-        Assert-Failure $run 'cleanup-profile' 'het profiel blijft staan'
+        Assert-Equal 0 $run.Exit ('een profiel dat blijft staan is standaard geen fout: ' + $run.Text)
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'de laatste regel is gewoon een succes'
         Assert-Equal 4 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen en een na het losmaken van de hive'
         Assert-Equal 1 @(Get-Calls $world 'RemoveProfileLeftovers*').Count 'een poging met de hand'
-        Assert-True ($run.Text -match 'FOUT: de profielmap met de hand wissen mislukte: bestanden in gebruik') 'de uitvoer zegt wat er mislukte'
+        Assert-True ($run.Text -match 'FOUT: de profielmap met de hand wissen mislukte: 3 gewist, 2 in gebruik') 'de uitvoer zegt wat er mislukte'
+        Assert-True ($run.Text -match ('Het profiel van het tijdelijke account staat er nog: ' + [regex]::Escape($profileFolder))) 'de uitvoer noemt de map'
+        Assert-True ($run.Text -match 'WAARSCHUWING: het profiel van rise-sysprep staat er nog') 'een waarschuwing'
+        Assert-True ($null -eq $world.Account) 'het account is toch verwijderd'
+
+        $case = New-Case 'profiel-nooit-streng'
+        $world = New-World @{ ProfileRemoveFailures = 99; LeftoversFail = $true }
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ RequireProfileRemoval = $true }
+        Assert-Failure $run 'cleanup-profile' 'met -RequireProfileRemoval blijft het profiel staan als fout'
+        Assert-True ($run.Text -notmatch 'WAARSCHUWING: het profiel') 'dan geen waarschuwing maar een fout'
         Assert-True ($null -eq $world.Account) 'het account wordt toch verwijderd'
     }
 

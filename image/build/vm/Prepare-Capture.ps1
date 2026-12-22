@@ -32,7 +32,9 @@
 # een eerdere sysprep, het cachemapje van Windows Update en de tijdelijke mappen van SYSTEM), het account en de taak maken, de
 # taak starten en wachten tot HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State ImageState gelijk is aan
 # IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE (hoogstens 20 minuten) en tot slot taak, profiel en account opruimen. Het script wist
-# niets van de VM-agent of van Run Command: geen mappen, geen logboeken, geen scripts.
+# niets van de VM-agent of van Run Command: geen mappen, geen logboeken, geen scripts. Gemeten op de runner: de aanmeldsessie van de
+# taak blijft na afloop bestaan, dus Windows laat het profiel geladen en het is niet te verwijderen. Dat is een waarschuwing (de
+# map blijft als losse map in het image); met -RequireProfileRemoval is het een fout (cleanup-profile).
 #
 # Zonder -Apply is dit een plan: het leest, toont de controles, telt wat het zou wissen en toont de taak (als XML). De afsluitcode
 # is dan 0, ook als een controle faalt.
@@ -51,6 +53,7 @@ param(
     [string[]] $TempDirectory,
     [string] $TaskName = 'RISE Sysprep',
     [string] $AccountName = 'rise-sysprep',
+    [switch] $RequireProfileRemoval,
     [hashtable] $Providers
 )
 
@@ -281,16 +284,16 @@ function New-DefaultProvider {
         $reg = Join-Path $env:WINDIR 'System32\reg.exe'
         $messages = New-Object System.Collections.Generic.List[string]
         foreach ($suffix in '_Classes', '') {
-            $text = (& $reg unload ('HKU\' + $Sid + $suffix) 2>&1 | Out-String).Trim()
-            [void] $messages.Add('exitcode ' + $LASTEXITCODE + ': ' + $text)
+            $text = (& $reg unload ('HKU\' + $Sid + $suffix) 2>&1 | ForEach-Object { [string] $_ }) -join ' '
+            [void] $messages.Add('exitcode ' + $LASTEXITCODE + ': ' + $text.Trim())
         }
         return ($messages -join ' | ')
     }
     # Het laatste redmiddel: de profielmap en de sleutel in ProfileList zelf wissen. De aanroeper heeft het pad al gecontroleerd.
     $p['RemoveProfileLeftovers'] = {
         param($Sid, $Path)
-        $busy = (Clear-Directory -Path $Path -KeepFile '' -CountOnly $false).Busy
-        if ($busy -gt 0) { throw ('in de profielmap staan ' + $busy + ' bestanden in gebruik') }
+        $result = Clear-Directory -Path $Path -KeepFile '' -CountOnly $false
+        if ($result.Busy -gt 0) { throw ($result.Removed + ' gewist, ' + $result.Busy + ' in gebruik') }
         if ([System.IO.Directory]::Exists($Path)) { [System.IO.Directory]::Delete($Path, $false) }
         $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $Sid
         if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop }
@@ -789,7 +792,7 @@ function Remove-TempProfile {
     else {
         Add-Line ('FOUT: de profielmap past niet bij het account en wordt niet met de hand gewist: ' + $path)
     }
-    Add-Line 'FOUT: het profiel van het tijdelijke account staat er nog'
+    Add-Line ('Het profiel van het tijdelijke account staat er nog: ' + $path)
     return 'cleanup-profile'
 }
 
@@ -820,7 +823,10 @@ function Remove-TempAccount {
         if ($sid -cmatch '^S-1-5-21-[0-9-]{1,100}$') {
             $profileCode = 'cleanup-profile'
             try { $profileCode = Remove-TempProfile -P $P -Sid $sid } catch { Add-Line ('FOUT: het profiel verwijderen mislukte: ' + [string] $_.Exception.Message) }
-            if ($profileCode -ne '') { [void] $codes.Add($profileCode) }
+            if ($profileCode -ne '') {
+                if ($RequireProfileRemoval) { [void] $codes.Add($profileCode) }
+                else { Add-Line ('WAARSCHUWING: het profiel van ' + $AccountName + ' staat er nog (de aanmeldsessie van de taak blijft bestaan); het blijft als losse map in het image') }
+            }
         }
         else {
             [void] $codes.Add('cleanup-profile')

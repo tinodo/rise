@@ -117,6 +117,37 @@ function Get-ProfileStateText {
     return ($parts -join ', ')
 }
 
+# De aanmeldsessies van een account (Win32_LoggedOnUser en Win32_LogonSession) met het type en het pakket, plus de staat van hive en profiel.
+function Get-SessionText {
+    param([string] $Name, [string] $Sid)
+    $sessions = New-Object System.Collections.Generic.List[string]
+    try {
+        foreach ($link in @(Get-CimInstance -ClassName Win32_LoggedOnUser | Where-Object { $_.Antecedent.Name -eq $Name })) {
+            $logonId = [string] $link.Dependent.LogonId
+            $session = Get-CimInstance -ClassName Win32_LogonSession -Filter ("LogonId='" + $logonId + "'")
+            if ($null -ne $session) { [void] $sessions.Add($logonId + ' type ' + $session.LogonType + ' ' + $session.AuthenticationPackage) }
+        }
+    }
+    catch {
+        [void] $sessions.Add('fout: ' + $_.Exception.Message)
+    }
+    return ('sessies ' + $sessions.Count + ' [' + ($sessions -join '; ') + '], ' + (Get-ProfileStateText -Sid $Sid -SessionId ''))
+}
+
+# Een poging het profiel te verwijderen zoals de documentatie het doet: Win32_UserProfile.Delete. Geeft een korte tekst.
+function Test-ProfileDelete {
+    param([string] $Sid)
+    try {
+        $found = @(Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction Stop)
+        if ($found.Count -eq 0) { return 'er is geen profiel' }
+        $found | Remove-CimInstance -ErrorAction Stop
+        return 'verwijderd'
+    }
+    catch {
+        return ('geweigerd: ' + ([string] $_.Exception.Message).Trim())
+    }
+}
+
 try {
     Invoke-ImageTest -Name 'Live: Prepare-Capture zonder -Apply leest de echte machine, geeft alle controles en een geldige planregel en wijzigt niets' -Action {
         $directory = Join-Path $workspace 'plan'
@@ -181,6 +212,7 @@ try {
         foreach ($definition in (Get-ScriptDefinition $captureScript)) { . ([scriptblock]::Create($definition)) }
         $TaskName = $liveTask
         $AccountName = $liveAccount
+        $RequireProfileRemoval = $false
         $script:SysprepArguments = '/c exit 0'
         $script:PollSeconds = 3
         $script:TimeoutSeconds = 180
@@ -245,30 +277,102 @@ try {
             $sessionId = Show-ProfileDiagnostics -Sid $account.Sid -Name $AccountName
         }
         finally {
-            # Gemeten op de runner: het profiel blijft geladen nadat de taak is afgelopen. De opruiming wacht hier vijf minuten en toont om de
-            # dertig seconden of de aanmeldsessie, de hive en het profiel nog bestaan: zo is te zien hoe lang het duurt.
-            $script:PollSeconds = 5
-            $script:ProfileTries = 60
-            $cleanupProvider = @{}
-            foreach ($key in $p.Keys) { $cleanupProvider[$key] = $p[$key] }
-            $realSleep = $p['Sleep']
-            $stateText = ${function:Get-ProfileStateText}
-            $meter = @{ Seconds = 0 }
-            $cleanupProvider['Sleep'] = {
-                param($Seconds)
-                & $realSleep $Seconds
-                $meter.Seconds = $meter.Seconds + $Seconds
-                if (($meter.Seconds % 30) -lt $Seconds) { ('METING: na ' + $meter.Seconds + ' seconden wachten: ' + (& $stateText -Sid $accountSid -SessionId $sessionId)) | Out-Host }
-            }.GetNewClosure()
-            $cleanup = Remove-TempAccount -P $cleanupProvider
-            ('METING: na het opruimen: ' + $(if ($accountSid) { Get-ProfileStateText -Sid $accountSid -SessionId $sessionId } else { 'geen account' })) | Out-Host
+            $cleanup = Remove-TempAccount -P $p
         }
         foreach ($line in $script:Lines) { ('METING: ' + $line) | Out-Host }
         Assert-Equal 0 $cleanup.Count ('het opruimen geeft geen fout: ' + ($cleanup -join ','))
         Assert-True ($null -eq (Get-LocalUser -Name $AccountName -ErrorAction SilentlyContinue)) 'het account is weg'
         Assert-True ($null -eq (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) 'de taak is weg'
-        Assert-True (-not (Test-Path -LiteralPath (Join-Path (Join-Path $env:SystemDrive 'Users') $AccountName))) 'de profielmap is weg'
+        # Gemeten op de runner: de aanmeldsessie van de taak blijft bestaan en dan is het profiel niet te verwijderen. Dat is een waarschuwing.
+        $left = Test-Path -LiteralPath (Join-Path (Join-Path $env:SystemDrive 'Users') $AccountName)
+        $staat = 'is weg'
+        if ($left) { $staat = 'staat er nog' }
+        ('METING: de profielmap ' + $staat) | Out-Host
+        Assert-True ((-not $left) -or (($script:Lines -join "`n") -match 'WAARSCHUWING: het profiel van rise-livetest staat er nog')) 'een profielmap die blijft staan, staat als waarschuwing in de uitvoer'
         Assert-True (-not (($script:Lines -join "`n").Contains($tempSecret))) 'het wachtwoord staat nergens in de uitvoer'
+    }
+
+    # Geen toets maar een meting: welke manier om de taak te registreren en te starten laat de aanmeldsessie en het profiel van het account
+    # achter. A is de manier van het script (de cmdlets, via CIM). B en D gebruiken COM (Schedule.Service) en raadplegen WMI pas na het
+    # verwijderen van het profiel; D gebruikt S4U zonder opgeslagen wachtwoord. C draait zonder verhoogde rechten. De toets slaagt altijd,
+    # behalve als hij zelf iets laat liggen.
+    Invoke-ImageTest -Name 'Live: meting van de aanmeldsessie en het profiel na een taak, per manier van registreren en starten' -Action {
+        foreach ($definition in (Get-ScriptDefinition $captureScript)) { . ([scriptblock]::Create($definition)) }
+        $script:SysprepArguments = '/c exit 0'
+        $p = New-DefaultProvider
+        $cmd = Join-Path $env:WINDIR 'System32\cmd.exe'
+        $variants = @(
+            @{ Id = 'A'; Text = 'cmdlets (CIM), hoogste rechten, opgeslagen wachtwoord'; Mode = 'cim'; Level = 'HighestAvailable'; Logon = 'Password'; Quiet = $false },
+            @{ Id = 'B'; Text = 'COM Schedule.Service, hoogste rechten, opgeslagen wachtwoord, geen WMI voor Delete'; Mode = 'com'; Level = 'HighestAvailable'; Logon = 'Password'; Quiet = $true },
+            @{ Id = 'C'; Text = 'cmdlets (CIM), gewone rechten, opgeslagen wachtwoord'; Mode = 'cim'; Level = 'LeastPrivilege'; Logon = 'Password'; Quiet = $false },
+            @{ Id = 'D'; Text = 'COM Schedule.Service, hoogste rechten, S4U zonder wachtwoord, geen WMI voor Delete'; Mode = 'com'; Level = 'HighestAvailable'; Logon = 'S4U'; Quiet = $true }
+        )
+        foreach ($variant in $variants) {
+            $id = [string] $variant.Id
+            $variantAccount = 'rise-lt-' + $id.ToLowerInvariant()
+            $variantTask = 'RISE LiveTest ' + $id
+            $secret = New-RandomPassword
+            [void] $script:Secrets.Add($secret)
+            $sid = ''
+            ('METING: [' + $id + '] ' + $variant.Text) | Out-Host
+            try {
+                & $p['CreateAccount'] $variantAccount $secret
+                $sid = [string] (& $p['GetAccount'] $variantAccount).Sid
+                $full = $env:COMPUTERNAME + '\' + $variantAccount
+                $xml = ((New-SysprepTaskXml -Account $full -SysprepPath $cmd) -join "`r`n").Replace('HighestAvailable', [string] $variant.Level).Replace('<LogonType>Password</LogonType>', '<LogonType>' + $variant.Logon + '</LogonType>')
+                $folder = $null
+                if ($variant.Mode -eq 'com') {
+                    $service = New-Object -ComObject 'Schedule.Service'
+                    $service.Connect()
+                    $folder = $service.GetFolder('\')
+                    $logonType = 1
+                    $storedSecret = $secret
+                    if ($variant.Logon -eq 'S4U') { $logonType = 2; $storedSecret = $null }
+                    [void] $folder.RegisterTask($variantTask, $xml, 6, $full, $storedSecret, $logonType, $null)
+                }
+                else {
+                    & $p['RegisterTask'] $variantTask $xml $full $secret
+                }
+                if (-not $variant.Quiet) { ('METING: [' + $id + '] na het registreren: ' + (Get-SessionText -Name $variantAccount -Sid $sid)) | Out-Host }
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                if ($variant.Mode -eq 'com') { [void] $folder.GetTask($variantTask).Run($null) } else { & $p['StartTask'] $variantTask }
+                $ended = $false
+                $taskResult = -1L
+                for ($i = 0; $i -lt 45 -and -not $ended; $i++) {
+                    Start-Sleep -Seconds 2
+                    if ($variant.Mode -eq 'com') {
+                        $comTask = $folder.GetTask($variantTask)
+                        if ([int] $comTask.State -eq 3 -and [int64] $comTask.LastTaskResult -ne 267011L) { $ended = $true; $taskResult = [int64] $comTask.LastTaskResult }
+                    }
+                    else {
+                        $info = & $p['GetTask'] $variantTask
+                        if ($null -ne $info -and [string] $info.State -eq 'Ready' -and [int64] $info.LastTaskResult -ne 267011L) { $ended = $true; $taskResult = [int64] $info.LastTaskResult }
+                    }
+                }
+                ('METING: [' + $id + '] taak klaar: ' + $ended + ' na ' + [int] $clock.Elapsed.TotalSeconds + ' s, resultaat 0x' + $taskResult.ToString('x')) | Out-Host
+                if ($variant.Quiet) {
+                    ('METING: [' + $id + '] Delete direct na het einde: ' + (Test-ProfileDelete -Sid $sid)) | Out-Host
+                    ('METING: [' + $id + '] daarna: ' + (Get-SessionText -Name $variantAccount -Sid $sid)) | Out-Host
+                }
+                else {
+                    ('METING: [' + $id + '] direct na het einde: ' + (Get-SessionText -Name $variantAccount -Sid $sid)) | Out-Host
+                    Start-Sleep -Seconds 20
+                    ('METING: [' + $id + '] twintig seconden later: ' + (Get-SessionText -Name $variantAccount -Sid $sid)) | Out-Host
+                    ('METING: [' + $id + '] Delete: ' + (Test-ProfileDelete -Sid $sid)) | Out-Host
+                }
+            }
+            catch {
+                ('METING: [' + $id + '] fout: ' + $_.Exception.Message) | Out-Host
+            }
+            finally {
+                try { & $p['UnregisterTask'] $variantTask } catch { $null = $_ }
+                try { if ($sid) { & $p['RemoveAccount'] $variantAccount } } catch { ('METING: [' + $id + '] het account verwijderen mislukte: ' + $_.Exception.Message) | Out-Host }
+            }
+        }
+        foreach ($leftover in 'a', 'b', 'c', 'd') {
+            Assert-True ($null -eq (Get-LocalUser -Name ('rise-lt-' + $leftover) -ErrorAction SilentlyContinue)) ('het account rise-lt-' + $leftover + ' is weg')
+        }
+        Assert-Equal 0 @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'RISE LiveTest *' }).Count 'er blijft geen taak van de meting staan'
     }
 
     Invoke-ImageTest -Name 'Live: de echte providers voor de Store-autoupdate, de WinHTTP-proxy en de leesopdrachten' -Action {
