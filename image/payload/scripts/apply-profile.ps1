@@ -1,5 +1,8 @@
 # apply-profile.ps1 - past het profiel van de VM toe (op de VM: C:\RISE\bin\apply-profile.ps1).
 # first-boot.ps1 roept dit script aan. Het leest state\profile.json en policy\ceiling.json en doet dan:
+#   0. controleren dat het profiel niet verschilt van een eerder toegepast profiel (state\applied-profile.json:
+#      profile-change-refused), en dat de startbestanden en kindprocessen van de applicaties bestaan en dat een
+#      student ze en hun mappen tot Program Files niet kan wijzigen of omleiden (profile-path-writable)
 #   1. het firewallplan maken (de namen worden nu omgezet, voordat het verkeer wordt beperkt)
 #   2. applicatiecontrole: de twee basisbeleiden en de aanvulling van elk pakket in het profiel naar
 #      CiPolicies\Active kopieren (Enable-RiseAppControlBase en Enable-RiseAppControlPack); ze worden actief

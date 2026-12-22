@@ -27,7 +27,8 @@ function New-RegisterEnvironment {
     if ($FirstBootResult) {
         [IO.File]::WriteAllText((Join-Path $root 'state\first-boot.json'), ('{"schemaVersion":1,"result":"' + $FirstBootResult + '"}'))
     }
-    return @{ Workspace = $workspace; Root = $root; Lib = $lib; Runs = (New-Object System.Collections.Generic.List[string]) }
+    $clock = @{ Now = [datetime]::SpecifyKind([datetime] '2026-12-21T12:00:00', 'Utc'); Sleeps = 0; Reads = 0 }
+    return @{ Workspace = $workspace; Root = $root; Lib = $lib; Runs = (New-Object System.Collections.Generic.List[string]); Clock = $clock }
 }
 
 function Remove-RegisterEnvironment {
@@ -37,27 +38,44 @@ function Remove-RegisterEnvironment {
     Remove-RuntimeWorkspace -Path $Environment.Workspace
 }
 
+# RegisteredAfter: bij de hoeveelste keer lezen de agent geregistreerd is (1 = meteen, 0 = nooit).
+# TokenLeft: het token staat nog in het register (IsRegistered is dan 1, maar de registratie is niet af).
 function New-RegisterProviders {
-    param($Environment, [int[]] $ExitCodes = @(0, 0), [string[]] $Installed = @(), $PolicyValues = @{})
+    param($Environment, [int[]] $ExitCodes = @(0, 0), [string[]] $Installed = @(), $PolicyValues = @{}, [int] $RegisteredAfter = 1, $AuditValue = $null, [bool] $TokenLeft = $false)
     $runs = $Environment.Runs
+    $clock = $Environment.Clock
     $queue = New-Object System.Collections.Generic.Queue[int]
     foreach ($code in $ExitCodes) { $queue.Enqueue($code) }
+    $audit = $AuditValue
+    if ($null -eq $audit) { $audit = [pscustomobject]@{ Exists = $false; Kind = $null; Value = $null } }
     return @{
-        Runner            = { param($File, $Arguments, $Seconds)
+        Runner             = { param($File, $Arguments, $Seconds)
             [void] $runs.Add($File + '|' + $Arguments)
             return $queue.Dequeue()
         }.GetNewClosure()
-        InstalledProducts = { , $Installed }.GetNewClosure()
-        PolicyReader      = { param($Name) if ($PolicyValues.ContainsKey($Name)) { $PolicyValues[$Name] } else { $null } }.GetNewClosure()
+        InstalledProducts  = { , $Installed }.GetNewClosure()
+        PolicyReader       = { param($Name) if ($PolicyValues.ContainsKey($Name)) { $PolicyValues[$Name] } else { $null } }.GetNewClosure()
+        AuditReader        = { $audit }.GetNewClosure()
+        RegistrationReader = {
+            $clock.Reads++
+            $registered = ($RegisteredAfter -gt 0) -and ($clock.Reads -ge $RegisteredAfter)
+            $value = 0
+            if ($registered -or $TokenLeft) { $value = 1 }
+            return [pscustomobject]@{ KeyExists = $true; IsRegisteredKind = 'DWord'; IsRegistered = $value; TokenBlank = ($registered -and -not $TokenLeft) }
+        }.GetNewClosure()
+        Sleep              = { param($Seconds) $clock.Sleeps++; $clock.Now = $clock.Now.AddSeconds($Seconds) }.GetNewClosure()
+        Now                = { $clock.Now }.GetNewClosure()
     }
 }
 
 function Invoke-Register {
-    param($Environment, [hashtable] $Providers, [string] $Token, [switch] $Apply, [string] $AgentMsi, [string] $BootLoaderMsi)
+    param($Environment, [hashtable] $Providers, [string] $Token, [switch] $Apply, [string] $AgentMsi, [string] $BootLoaderMsi, [int] $TimeoutSeconds = 0, [int] $PollSeconds = 0)
     $arguments = @{ RegistrationToken = $Token; Root = $Environment.Root; LibPath = $Environment.Lib; Providers = $Providers }
     if ($Apply) { $arguments['Apply'] = $true }
     if ($AgentMsi) { $arguments['AgentMsi'] = $AgentMsi }
     if ($BootLoaderMsi) { $arguments['BootLoaderMsi'] = $BootLoaderMsi }
+    if ($TimeoutSeconds -gt 0) { $arguments['RegistrationTimeoutSeconds'] = $TimeoutSeconds }
+    if ($PollSeconds -gt 0) { $arguments['RegistrationPollSeconds'] = $PollSeconds }
     $global:Error.Clear()
     $output = & $registerScript @arguments
     return [pscustomobject]@{ Exit = $LASTEXITCODE; Lines = @($output); Text = (@($output) -join "`n") }
@@ -90,6 +108,9 @@ Invoke-ImageTest -Name 'register-host: het plan toont de opdrachten met <token> 
         Assert-True ($result.Text -match ('msiexec\.exe /i ".*' + [regex]::Escape($agentName) + '" /quiet /norestart REGISTRATIONTOKEN=<token>')) 'opdracht voor de agent'
         Assert-True ($result.Text -match ('msiexec\.exe /i ".*' + [regex]::Escape($bootLoaderName) + '" /quiet /norestart')) 'opdracht voor de boot loader'
         Assert-True ($result.Text -match 'Geen herstart') 'het plan zegt dat er niet wordt herstart'
+        Assert-True ($result.Text -match 'Registratiestatus nu: registered\.') 'het plan meldt de huidige registratiestatus'
+        Assert-Equal 0 $environment.Clock.Sleeps 'het plan wacht niet op de registratie'
+        Assert-Equal 1 $environment.Clock.Reads 'het plan leest de registratiestatus een keer'
         Assert-Equal 0 $environment.Runs.Count 'msiexec is niet gestart'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'logs'))) 'geen logboek in een plan'
         Assert-NoToken -Text (Get-EverythingWritten -Environment $environment) 'bestanden onder de root'
@@ -177,9 +198,11 @@ Invoke-ImageTest -Name 'register-host: -Apply installeert eerst de agent met het
         $both = @('Remote Desktop Services Infrastructure Agent', 'Remote Desktop Agent Boot Loader')
         $providers = New-RegisterProviders -Environment $environment -Installed $both
         $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply
-        Assert-Equal 0 $result.Exit 'al geinstalleerd: afsluitcode 0'
+        Assert-Equal 0 $result.Exit 'al geinstalleerd en geregistreerd: afsluitcode 0'
         Assert-Equal 0 $environment.Runs.Count 'niets opnieuw geinstalleerd'
-        Assert-True ($result.Text -match 'overgeslagen') 'melding'
+        Assert-True ($result.Text -match 'overgeslagen') 'melding in het plan'
+        Assert-True ($result.Text -match 'Niets te doen') 'melding dat er niets te doen was'
+        Assert-Equal 1 $environment.Clock.Reads 'de registratiestatus is wel gecontroleerd'
     }
     finally {
         Remove-RegisterEnvironment -Environment $environment
@@ -199,6 +222,206 @@ Invoke-ImageTest -Name 'register-host: -Apply installeert eerst de agent met het
     finally {
         Remove-RegisterEnvironment -Environment $environment
     }
+}
+
+Invoke-ImageTest -Name 'register-host: geinstalleerd is niet geregistreerd: na de installatie wordt de echte registratiestatus gecontroleerd' -Action {
+    # Registreert na de derde controle: het script wacht begrensd en slaagt.
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment -RegisteredAfter 3
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply -TimeoutSeconds 60 -PollSeconds 5
+        Assert-Equal 0 $result.Exit ('registratie na drie controles: ' + $result.Text)
+        Assert-Equal 3 $environment.Clock.Reads 'drie keer gelezen'
+        Assert-Equal 2 $environment.Clock.Sleeps 'twee keer gewacht'
+        Assert-True ($result.Text -match 'de host is geregistreerd') 'melding'
+        Assert-NoToken -Text $result.Text -Where 'de uitvoer'
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\register-host.log'))
+        Assert-True ($log -match 'registratiestatus: registered na 3 controle') 'het logboek noemt de uitkomst'
+        Assert-NoToken -Text $log -Where 'het logboek'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Nooit geregistreerd: mislukt na de wachttijd, met afsluitcode 1 en een duidelijke code. Het aantal controles is begrensd.
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment -RegisteredAfter 0
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply -TimeoutSeconds 60 -PollSeconds 5
+        Assert-Equal 1 $result.Exit 'nooit geregistreerd: afsluitcode 1'
+        Assert-Equal 2 $environment.Runs.Count 'beide MSI''s zijn wel geinstalleerd'
+        Assert-True ($result.Text -match 'FOUT: registration-not-confirmed') 'de foutcode'
+        Assert-True ($result.Text -match 'not-registered') 'de reden'
+        Assert-True ($environment.Clock.Reads -le 13) 'hoogstens 13 controles in 60 seconden met een interval van 5'
+        Assert-True ($environment.Clock.Reads -ge 2) 'meer dan een keer gelezen'
+        Assert-NoToken -Text $result.Text -Where 'de uitvoer van een mislukte registratie'
+        Assert-NoToken -Text (Get-EverythingWritten -Environment $environment) 'bestanden na een mislukte registratie'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Het token staat nog in het register: dat is niet geregistreerd, ook niet met IsRegistered 1.
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment -TokenLeft $true
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply -TimeoutSeconds 10 -PollSeconds 5
+        Assert-Equal 1 $result.Exit 'een token dat nog in het register staat'
+        Assert-True ($result.Text -match 'token-present') 'de reden'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Een tweede poging waarin beide MSI's er al staan, mag niet slagen zonder dat de host geregistreerd is.
+    $both = @('Remote Desktop Services Infrastructure Agent', 'Remote Desktop Agent Boot Loader')
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment -Installed $both -RegisteredAfter 0
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply -TimeoutSeconds 10 -PollSeconds 5
+        Assert-Equal 1 $result.Exit 'beide MSI''s staan er, maar niet geregistreerd: afsluitcode 1'
+        Assert-Equal 0 $environment.Runs.Count 'er wordt niets opnieuw geinstalleerd'
+        Assert-True ($result.Text -match 'registration-not-confirmed') 'de foutcode'
+        Assert-True ($result.Text -match 'herregistreert niet') 'de melding legt uit dat het script niet opnieuw registreert'
+        Assert-True ($environment.Clock.Reads -ge 1) 'de status is wel gecontroleerd'
+        Assert-NoToken -Text $result.Text -Where 'de uitvoer van een tweede poging'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Alleen de agent staat er: de boot loader wordt geinstalleerd (zonder token) en dan telt de status.
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment -Installed @('Remote Desktop Services Infrastructure Agent') -ExitCodes @(0)
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply
+        Assert-Equal 0 $result.Exit ('alleen de boot loader ontbreekt: ' + $result.Text)
+        Assert-Equal 1 $environment.Runs.Count 'een installatie'
+        Assert-True ($environment.Runs[0] -like ('*' + $bootLoaderName + '" /quiet /norestart')) 'de boot loader, zonder token'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Een lezer die faalt is geen registratie; de fouttekst komt niet in de uitvoer.
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment
+        $leak = $fakeToken
+        $providers['RegistrationReader'] = { throw ('register onleesbaar: ' + $leak) }.GetNewClosure()
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply -TimeoutSeconds 10 -PollSeconds 5
+        Assert-Equal 1 $result.Exit 'een lezer die faalt'
+        Assert-True ($result.Text -match 'unreadable') 'de reden'
+        Assert-NoToken -Text $result.Text -Where 'de uitvoer als de lezer faalt'
+        Assert-NoToken -Text (Get-EverythingWritten -Environment $environment) 'bestanden als de lezer faalt'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'register-host: de registratiestatus volgt Learn (IsRegistered als DWORD 1 en een leeg token) en bevat het token nooit' -Action {
+    $good = [pscustomobject]@{ KeyExists = $true; IsRegisteredKind = 'DWord'; IsRegistered = 1; TokenBlank = $true }
+    Assert-True (Test-RiseHostRegistered -State $good).Registered 'geregistreerd'
+    $cases = @(
+        @{ Name = 'geen sleutel'; State = [pscustomobject]@{ KeyExists = $false; IsRegisteredKind = $null; IsRegistered = $null; TokenBlank = $true }; Reason = 'key-missing' },
+        @{ Name = 'IsRegistered ontbreekt'; State = [pscustomobject]@{ KeyExists = $true; IsRegisteredKind = $null; IsRegistered = $null; TokenBlank = $true }; Reason = 'is-registered-missing' },
+        @{ Name = 'IsRegistered als tekst'; State = [pscustomobject]@{ KeyExists = $true; IsRegisteredKind = 'String'; IsRegistered = '1'; TokenBlank = $true }; Reason = 'is-registered-missing' },
+        @{ Name = 'IsRegistered 0'; State = [pscustomobject]@{ KeyExists = $true; IsRegisteredKind = 'DWord'; IsRegistered = 0; TokenBlank = $false }; Reason = 'not-registered' },
+        @{ Name = 'IsRegistered 2'; State = [pscustomobject]@{ KeyExists = $true; IsRegisteredKind = 'DWord'; IsRegistered = 2; TokenBlank = $true }; Reason = 'not-registered' },
+        @{ Name = 'token niet leeg'; State = [pscustomobject]@{ KeyExists = $true; IsRegisteredKind = 'DWord'; IsRegistered = 1; TokenBlank = $false }; Reason = 'token-present' },
+        @{ Name = 'geen object'; State = $null; Reason = 'unreadable' },
+        @{ Name = 'een tekst'; State = 'geregistreerd'; Reason = 'unreadable' }
+    )
+    foreach ($case in $cases) {
+        $verdict = Test-RiseHostRegistered -State $case.State
+        Assert-True (-not $verdict.Registered) ($case.Name + ': niet geregistreerd')
+        Assert-Equal $case.Reason $verdict.Reason ($case.Name + ': reden')
+    }
+
+    # De echte lezer (alleen lezen): de vorm van het resultaat, en geen enkele eigenschap met een tekst van het token.
+    $real = Get-RiseHostRegistrationState
+    $names = @($real.PSObject.Properties | ForEach-Object { $_.Name }) -join ','
+    Assert-Equal 'KeyExists,IsRegisteredKind,IsRegistered,TokenBlank' $names 'de eigenschappen van de status: geen waarde van het token'
+    Assert-True ($real.TokenBlank -is [bool]) 'TokenBlank is een boolean'
+
+    # De wachtlus: begrensd, ook als de lezer nooit slaagt.
+    $clock = @{ Now = [datetime]::SpecifyKind([datetime] '2026-12-21T12:00:00', 'Utc'); Sleeps = 0 }
+    $reader = { [pscustomobject]@{ KeyExists = $true; IsRegisteredKind = 'DWord'; IsRegistered = 0; TokenBlank = $false } }
+    $sleep = { param($Seconds) $clock.Sleeps++; $clock.Now = $clock.Now.AddSeconds($Seconds) }.GetNewClosure()
+    $now = { $clock.Now }.GetNewClosure()
+    $wait = Wait-RiseHostRegistration -TimeoutSeconds 30 -PollSeconds 10 -Reader $reader -Sleep $sleep -Now $now
+    Assert-True (-not $wait.Registered) 'nooit geregistreerd'
+    Assert-Equal 4 $wait.Polls 'vier controles in 30 seconden met een interval van 10'
+    Assert-Equal 3 $clock.Sleeps 'drie keer gewacht'
+    $zero = Wait-RiseHostRegistration -TimeoutSeconds 0 -PollSeconds 10 -Reader $reader -Sleep $sleep -Now $now
+    Assert-Equal 1 $zero.Polls 'zonder wachttijd een keer gecontroleerd'
+}
+
+Invoke-ImageTest -Name 'register-host: weigert als de opdrachtregel van nieuwe processen in het beveiligingslogboek komt (token op de opdrachtregel van msiexec)' -Action {
+    $enabled = [pscustomobject]@{ Exists = $true; Kind = 'DWord'; Value = 1 }
+    $disabled = [pscustomobject]@{ Exists = $true; Kind = 'DWord'; Value = 0 }
+    $absent = [pscustomobject]@{ Exists = $false; Kind = $null; Value = $null }
+    $cases = @(
+        @{ Name = 'aan (1)'; Value = $enabled; Code = 'cmdline-auditing-enabled' },
+        @{ Name = 'aan (waarde 5)'; Value = [pscustomobject]@{ Exists = $true; Kind = 'DWord'; Value = 5 }; Code = 'cmdline-auditing-enabled' },
+        @{ Name = 'aan (alle bits)'; Value = [pscustomobject]@{ Exists = $true; Kind = 'DWord'; Value = -1 }; Code = 'cmdline-auditing-enabled' },
+        @{ Name = 'als tekst'; Value = [pscustomobject]@{ Exists = $true; Kind = 'String'; Value = '1' }; Code = 'cmdline-auditing-unknown' },
+        @{ Name = 'als QWORD'; Value = [pscustomobject]@{ Exists = $true; Kind = 'QWord'; Value = [long] 1 }; Code = 'cmdline-auditing-unknown' },
+        @{ Name = 'als binair'; Value = [pscustomobject]@{ Exists = $true; Kind = 'Binary'; Value = [byte[]] @(1) }; Code = 'cmdline-auditing-unknown' },
+        @{ Name = 'geen antwoord van de lezer'; Value = $null; Code = 'cmdline-auditing-unreadable' }
+    )
+    foreach ($case in $cases) {
+        foreach ($apply in $false, $true) {
+            $environment = New-RegisterEnvironment
+            try {
+                $providers = New-RegisterProviders -Environment $environment -AuditValue $case.Value
+                if ($null -eq $case.Value) { $providers['AuditReader'] = { $null } }
+                $result = if ($apply) { Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply } else { Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken }
+                Assert-Equal 1 $result.Exit ($case.Name + ' (apply=' + $apply + '): afsluitcode 1')
+                Assert-True ($result.Text -match ('FOUT: ' + $case.Code)) ($case.Name + ': de reden')
+                Assert-True ($result.Text -match 'De host wordt niet geregistreerd') ($case.Name + ': de melding')
+                Assert-Equal 0 $environment.Runs.Count ($case.Name + ': msiexec niet gestart')
+                Assert-NoToken -Text $result.Text -Where ($case.Name + ': de uitvoer')
+                Assert-NoToken -Text (Get-EverythingWritten -Environment $environment) ($case.Name + ': bestanden')
+            }
+            finally {
+                Remove-RegisterEnvironment -Environment $environment
+            }
+        }
+    }
+
+    # Uit of niet geconfigureerd: de installatie gaat door.
+    foreach ($value in $disabled, $absent) {
+        $environment = New-RegisterEnvironment
+        try {
+            $providers = New-RegisterProviders -Environment $environment -AuditValue $value
+            $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply
+            Assert-Equal 0 $result.Exit ('uit of niet geconfigureerd: ' + $result.Text)
+            Assert-Equal 2 $environment.Runs.Count 'beide MSI''s zijn geinstalleerd'
+        }
+        finally {
+            Remove-RegisterEnvironment -Environment $environment
+        }
+    }
+
+    # Een lezer die een fout geeft, telt als niet te lezen (de veilige kant).
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment
+        $providers['AuditReader'] = { throw 'register geweigerd' }
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply
+        Assert-Equal 1 $result.Exit 'een lezer die faalt'
+        Assert-True ($result.Text -match 'cmdline-auditing-unreadable') 'de reden'
+        Assert-Equal 0 $environment.Runs.Count 'msiexec niet gestart'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # De echte lezer (alleen lezen) geeft de vorm die de functie verwacht.
+    $real = Get-RiseCommandLineAuditValue
+    Assert-Equal 'Exists,Kind,Value' (@($real.PSObject.Properties | ForEach-Object { $_.Name }) -join ',') 'de eigenschappen van de echte lezer'
 }
 
 Invoke-ImageTest -Name 'register-host: een fout van msiexec of een provider lekt het token niet naar uitvoer, logboek of $Error' -Action {
@@ -290,9 +513,10 @@ Invoke-ImageTest -Name 'register-host: weigert te installeren als Windows Instal
 Invoke-ImageTest -Name 'register-host: in een eigen proces komt het token niet op de uitvoer of foutuitvoer' -Action {
     $environment = New-RegisterEnvironment
     try {
-        $realProblems = Get-RiseMsiLoggingProblems
+        $loggingProblems = Get-RiseMsiLoggingProblems
+        $auditProblems = Get-RiseCommandLineAuditingProblems
         $expectedExit = 0
-        if (@($realProblems).Count -gt 0) { $expectedExit = 1 }
+        if (($loggingProblems.Count + $auditProblems.Count) -gt 0) { $expectedExit = 1 }
         $result = Invoke-RuntimeChildScript -Script $registerScript -Arguments @('-RegistrationToken', $fakeToken, '-Root', $environment.Root, '-LibPath', $environment.Lib)
         Assert-Equal $expectedExit $result.ExitCode ('plan in een eigen proces: ' + $result.Stdout + $result.Stderr)
         Assert-NoToken -Text $result.Stdout -Where 'stdout'

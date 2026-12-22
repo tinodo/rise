@@ -530,6 +530,7 @@ function Get-RiseProfileStartPage {
 # Het profiel kan alleen versmallen: alles moet in het plafond staan, en een applicatie hoort
 # bij een pakket dat zelf in het profiel staat. Argumenten bestaan niet: elke eigenschap die
 # niet in het schema staat, wordt geweigerd. De startpagina (optioneel) moet een host uit sites hebben.
+# Het tenantId (optioneel) is het Entra-tenant waarin de VM moet zijn gejoind; first-boot.ps1 vergelijkt het.
 function Test-RiseProfile {
     [CmdletBinding()]
     param([AllowNull()] [object] $Profile, [AllowNull()] [object] $Ceiling)
@@ -538,7 +539,7 @@ function Test-RiseProfile {
         Add-RiseReason $v 'profile-null'
         return (Complete-RiseValidation $v)
     }
-    $known = @('schemaVersion', 'profileId', 'packs', 'apps', 'sites', 'startPage')
+    $known = @('schemaVersion', 'profileId', 'packs', 'apps', 'sites', 'startPage', 'tenantId')
     foreach ($name in (Get-RisePropertyNames $Profile)) {
         if ($known -cnotcontains $name) {
             if ($name -match '(?i)arg|command|cmdline|param|option|env|script') {
@@ -570,6 +571,8 @@ function Test-RiseProfile {
             Add-RiseReason $v 'start-page-outside-sites' $startInfo.HostName
         }
     }
+    $tenantBox = Get-RisePropertyBox $Profile 'tenantId'
+    if ($tenantBox.Exists -and -not (Test-RiseMatch $tenantBox.Value $script:RisePattern.TenantId)) { Add-RiseReason $v 'tenant-id' }
 
     $ceilingCheck = Test-RiseCeiling -Ceiling $Ceiling
     if (-not $ceilingCheck.Valid) {
@@ -1543,6 +1546,29 @@ function ConvertTo-RiseFirewallDetail {
     }
 }
 
+# De regels met hun filters (poort, adres, programma en service) als lijst voor Get-RiseFirewallRuleDifferences. De filters
+# komen per regel terug in een andere volgorde dan de regels (gemeten); InstanceID is de naam van de regel.
+function Get-RiseFirewallRuleDetails {
+    [CmdletBinding()]
+    param([AllowNull()] $Rules)
+    $details = New-Object System.Collections.Generic.List[object]
+    $ruleList = @($Rules | Where-Object { $null -ne $_ })
+    if ($ruleList.Count -eq 0) { return , $details.ToArray() }
+    $port = @{}
+    $address = @{}
+    $application = @{}
+    $service = @{}
+    foreach ($filter in @($ruleList | Get-NetFirewallPortFilter -ErrorAction Stop)) { $port[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
+    foreach ($filter in @($ruleList | Get-NetFirewallAddressFilter -ErrorAction Stop)) { $address[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
+    foreach ($filter in @($ruleList | Get-NetFirewallApplicationFilter -ErrorAction Stop)) { $application[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
+    foreach ($filter in @($ruleList | Get-NetFirewallServiceFilter -ErrorAction Stop)) { $service[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
+    foreach ($rule in $ruleList) {
+        $id = ([string] $rule.InstanceID).ToLowerInvariant()
+        [void] $details.Add((ConvertTo-RiseFirewallDetail -Rule $rule -Port $port[$id] -Address $address[$id] -Application $application[$id] -Service $service[$id]))
+    }
+    return , $details.ToArray()
+}
+
 #endregion
 
 $script:RiseChecks = @(
@@ -2067,30 +2093,13 @@ function New-RiseDefaultProviders {
                 ForEach-Object { [string] $_.Name })
         return , $names
     }
-    # De regels van de verwachte lijst met hun filters. De filters komen per regel terug in een andere volgorde dan de
-    # regels (gemeten); InstanceID is de naam van de regel.
     $p['FirewallDetails'] = {
         param($Names)
         $wanted = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($name in @($Names)) { [void] $wanted.Add([string] $name) }
         $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop |
                 Where-Object { $wanted.Contains([string] $_.Name) -and ([string] $_.Enabled) -eq 'True' -and ([string] $_.PolicyStoreSourceType) -ne 'Dynamic' })
-        $details = New-Object System.Collections.Generic.List[object]
-        if ($rules.Count -gt 0) {
-            $port = @{}
-            $address = @{}
-            $application = @{}
-            $service = @{}
-            foreach ($filter in @($rules | Get-NetFirewallPortFilter -ErrorAction Stop)) { $port[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
-            foreach ($filter in @($rules | Get-NetFirewallAddressFilter -ErrorAction Stop)) { $address[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
-            foreach ($filter in @($rules | Get-NetFirewallApplicationFilter -ErrorAction Stop)) { $application[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
-            foreach ($filter in @($rules | Get-NetFirewallServiceFilter -ErrorAction Stop)) { $service[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
-            foreach ($rule in $rules) {
-                $id = ([string] $rule.InstanceID).ToLowerInvariant()
-                [void] $details.Add((ConvertTo-RiseFirewallDetail -Rule $rule -Port $port[$id] -Address $address[$id] -Application $application[$id] -Service $service[$id]))
-            }
-        }
-        return , $details.ToArray()
+        return , (Get-RiseFirewallRuleDetails -Rules $rules)
     }
     $p['FirewallExpected'] = { Read-RiseJsonSafe -Path (Get-RisePath -Name FirewallExpectedFile) }
     $p['AppLockerService'] = { [string] (Get-Service -Name 'AppIDSvc' -ErrorAction Stop).Status }
@@ -2138,6 +2147,42 @@ function Get-RiseEntraJoined {
     $exe = Get-RiseNativePath -Relative 'dsregcmd.exe'
     $output = (& $exe /status 2>&1 | Out-String)
     return (Test-RiseDsregcmdJoined -Output $output)
+}
+
+# Het tenant-id van de join. Learn ('Troubleshoot devices by using the dsregcmd command'): de sectie 'Tenant Details' van
+# dsregcmd /status toont TenantId als het apparaat Entra joined of hybrid joined is. Geeft het id in kleine letters terug,
+# of $null als de uitvoer het id niet precies een keer bevat.
+function Get-RiseDsregcmdTenantId {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Output)
+    if ([string]::IsNullOrEmpty($Output)) { return $null }
+    $found = [regex]::Matches($Output, '(?m)^\s*TenantId\s*:\s*([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\s*$')
+    if ($found.Count -ne 1) { return $null }
+    return $found[0].Groups[1].Value.ToLowerInvariant()
+}
+
+function Get-RiseEntraTenantId {
+    [CmdletBinding()]
+    param()
+    $exe = Get-RiseNativePath -Relative 'dsregcmd.exe'
+    $output = (& $exe /status 2>&1 | Out-String)
+    return (Get-RiseDsregcmdTenantId -Output $output)
+}
+
+# AzureAdJoined : YES zegt niet in welke tenant het apparaat zit. Heeft het profiel een tenantId, dan moet het tenant van de
+# join daaraan gelijk zijn. Result: not-checked (het profiel kent geen tenantId: alleen melden), match, mismatch of
+# unreadable (het profiel kent er een, maar dsregcmd gaf geen id). Het id van de join komt alleen in het logboek van de VM.
+function Test-RiseEntraTenant {
+    [CmdletBinding()]
+    param([AllowNull()] $Profile, [AllowNull()][AllowEmptyString()][string] $Actual)
+    $box = Get-RisePropertyBox $Profile 'tenantId'
+    if (-not $box.Exists) { return [pscustomobject]@{ Result = 'not-checked'; Code = $null } }
+    if (-not (Test-RiseMatch $box.Value $script:RisePattern.TenantId)) { return [pscustomobject]@{ Result = 'unreadable'; Code = 'tenant-unreadable' } }
+    if (-not (Test-RiseMatch $Actual $script:RisePattern.TenantId)) { return [pscustomobject]@{ Result = 'unreadable'; Code = 'tenant-unreadable' } }
+    if ([string]::Equals([string] $box.Value, $Actual, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return [pscustomobject]@{ Result = 'match'; Code = $null }
+    }
+    return [pscustomobject]@{ Result = 'mismatch'; Code = 'tenant-mismatch' }
 }
 
 # Wacht tot Test waar is, hoogstens TimeoutSeconds. Test, Sleep en Now zijn te vervangen voor tests.
@@ -3118,6 +3163,59 @@ function Get-RiseMsiLoggingProblems {
     return , ([string[]] $problems.ToArray())
 }
 
+# De waarde van het beleid 'Include command line in process creation events' (Learn: Policy CSP ADMX_AuditSettings,
+# IncludeCmdLine): HKLM\Software\Microsoft\Windows\CurrentVersion\Policies\System\Audit, ProcessCreationIncludeCmdLine_Enabled.
+function Get-RiseCommandLineAuditValue {
+    [CmdletBinding()]
+    param()
+    $absent = [pscustomobject]@{ Exists = $false; Kind = $null; Value = $null }
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit')
+        if ($null -eq $key) { return $absent }
+        try {
+            $value = $key.GetValue('ProcessCreationIncludeCmdLine_Enabled', $null)
+            if ($null -eq $value) { return $absent }
+            return [pscustomobject]@{ Exists = $true; Kind = [string] $key.GetValueKind('ProcessCreationIncludeCmdLine_Enabled'); Value = $value }
+        }
+        finally {
+            $key.Dispose()
+        }
+    }
+    finally {
+        $base.Dispose()
+    }
+}
+
+# msiexec krijgt het token op de opdrachtregel. Staat 'Include command line in process creation events' aan (en het
+# auditbeleid 'Audit Process Creation' ook), dan komt die opdrachtregel ongeredigeerd in gebeurtenis 4688 van het
+# beveiligingslogboek. Learn: de instelling werkt alleen samen met 'Audit Process Creation'. Dit script weigert al bij de
+# registerwaarde alleen: staat die op 1, dan zet een latere wijziging van het auditbeleid de opdrachtregels alsnog in het
+# logboek. Een waarde die niet te lezen is of van een onverwacht type, telt ook als aan (de veilige kant).
+# Zonder de waarde (niet geconfigureerd) komt de opdrachtregel niet in de gebeurtenis.
+function Get-RiseCommandLineAuditingProblems {
+    [CmdletBinding()]
+    param([scriptblock] $Reader)
+    if ($null -eq $Reader) { $Reader = { Get-RiseCommandLineAuditValue } }
+    $problems = New-Object System.Collections.Generic.List[string]
+    $info = $null
+    try { $info = & $Reader } catch { $info = $null }
+    if (-not (Test-RiseObject $info)) {
+        [void] $problems.Add('cmdline-auditing-unreadable')
+        return , ([string[]] $problems.ToArray())
+    }
+    if ((Get-RisePropertyValue $info 'Exists') -ne $true) { return , ([string[]] $problems.ToArray()) }
+    $kind = [string] (Get-RisePropertyValue $info 'Kind')
+    $value = Get-RisePropertyValue $info 'Value'
+    if ($kind -cne 'DWord' -or ($value -isnot [int] -and $value -isnot [long] -and $value -isnot [uint32])) {
+        [void] $problems.Add('cmdline-auditing-unknown')
+    }
+    elseif ($value -ne 0) {
+        [void] $problems.Add('cmdline-auditing-enabled')
+    }
+    return , ([string[]] $problems.ToArray())
+}
+
 function Find-RiseVendorMsi {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string] $Directory, [Parameter(Mandatory)][string] $Pattern)
@@ -3221,6 +3319,86 @@ function Test-RiseMsiExitCode {
     return (($ExitCode -eq 0) -or ($ExitCode -eq 3010))
 }
 
+# De registratiestatus van de agent. Learn ('Troubleshoot Azure Virtual Desktop Agent Issues', INVALID_REGISTRATION_TOKEN):
+# in HKLM\SOFTWARE\Microsoft\RDInfraAgent is IsRegistered 1 en RegistrationToken leeg als de host is geregistreerd.
+# De functie leest het token alleen om te zien of het leeg is: de waarde komt nergens in het resultaat of in een logboek.
+function Get-RiseHostRegistrationState {
+    [CmdletBinding()]
+    param()
+    $state = [pscustomobject]@{ KeyExists = $false; IsRegisteredKind = $null; IsRegistered = $null; TokenBlank = $true }
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $base.OpenSubKey('SOFTWARE\Microsoft\RDInfraAgent')
+        if ($null -eq $key) { return $state }
+        try {
+            $state.KeyExists = $true
+            $registered = $key.GetValue('IsRegistered', $null)
+            if ($null -ne $registered) {
+                $state.IsRegisteredKind = [string] $key.GetValueKind('IsRegistered')
+                $state.IsRegistered = $registered
+            }
+            $token = $key.GetValue('RegistrationToken', $null)
+            $state.TokenBlank = (($null -eq $token) -or (($token -is [string]) -and [string]::IsNullOrWhiteSpace($token)))
+            $token = $null
+        }
+        finally {
+            $key.Dispose()
+        }
+    }
+    finally {
+        $base.Dispose()
+    }
+    return $state
+}
+
+# Geregistreerd is: de sleutel bestaat, IsRegistered is een DWORD met waarde 1 en RegistrationToken is leeg.
+# De reden is een korte code voor het logboek en de melding.
+function Test-RiseHostRegistered {
+    [CmdletBinding()]
+    param([AllowNull()] $State)
+    $result = [pscustomobject]@{ Registered = $false; Reason = 'unreadable' }
+    if (-not (Test-RiseObject $State)) { return $result }
+    if ((Get-RisePropertyValue $State 'KeyExists') -ne $true) { $result.Reason = 'key-missing'; return $result }
+    $kind = [string] (Get-RisePropertyValue $State 'IsRegisteredKind')
+    $registered = Get-RisePropertyValue $State 'IsRegistered'
+    if ($kind -cne 'DWord' -or ($registered -isnot [int] -and $registered -isnot [long] -and $registered -isnot [uint32])) {
+        $result.Reason = 'is-registered-missing'
+        return $result
+    }
+    if ($registered -ne 1) { $result.Reason = 'not-registered'; return $result }
+    if ((Get-RisePropertyValue $State 'TokenBlank') -ne $true) { $result.Reason = 'token-present'; return $result }
+    $result.Registered = $true
+    $result.Reason = 'registered'
+    return $result
+}
+
+# Wacht tot de host geregistreerd is, hoogstens TimeoutSeconds. Learn noemt geen tijd waarbinnen de registratie klaar is;
+# de wachttijd is dus een bovengrens die de aanroeper kiest. Reader, Sleep en Now zijn te vervangen voor tests.
+function Wait-RiseHostRegistration {
+    [CmdletBinding()]
+    param(
+        [int] $TimeoutSeconds = 300,
+        [int] $PollSeconds = 5,
+        [scriptblock] $Reader,
+        [scriptblock] $Sleep,
+        [scriptblock] $Now
+    )
+    if ($null -eq $Reader) { $Reader = { Get-RiseHostRegistrationState } }
+    if ($null -eq $Sleep) { $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds } }
+    if ($null -eq $Now) { $Now = { [datetime]::UtcNow } }
+    $deadline = (& $Now).AddSeconds($TimeoutSeconds)
+    $polls = 0
+    while ($true) {
+        $polls++
+        $verdict = $null
+        try { $verdict = Test-RiseHostRegistered -State (& $Reader) } catch { $verdict = [pscustomobject]@{ Registered = $false; Reason = 'unreadable' } }
+        if ($verdict.Registered -or ((& $Now) -ge $deadline)) {
+            return [pscustomobject]@{ Registered = [bool] $verdict.Registered; Reason = [string] $verdict.Reason; Polls = $polls }
+        }
+        & $Sleep $PollSeconds
+    }
+}
+
 #endregion
 
 #region Aanvalstest (acceptance)
@@ -3232,6 +3410,11 @@ $script:RiseAttackSourceDll = 'public class RiseAcceptanceLibrary { public stati
 # (Kind control) hoort allowed te geven: ze bewijst dat de student een toegestaan programma
 # kan starten en in zijn eigen map kan schrijven, dus dat een blokkade echt een blokkade is.
 # Parameters zijn de plaatsen waar het script de bestanden klaarzet.
+# Velden van een poging: Id, Kind (control, exec, net, write, policy), Program, Arguments, ExpectedExit (de exitcode
+# waarmee het programma bewijst dat het deed wat gevraagd werd), Expect, Target (het bestand dat een geslaagde poging
+# maakt, of adres:poort bij net), Pre (een stap die eerst als de student loopt: de student zet zelf een bestand neer),
+# Effect (iets op de machine dat een geslaagde poging maakt: een registersleutel of een service), RefusalExit (exitcodes
+# waarmee het programma zelf zegt dat het geweigerd is), Absent en Match.
 function New-RiseAttackBattery {
     [CmdletBinding()]
     param(
@@ -3267,49 +3450,83 @@ function New-RiseAttackBattery {
     }
     $roboTail = '/R:0 /W:0 /NJH /NJS /NP'
     $marker = 'marker-' + $t + '.txt'
+    $exeName = 'rise-acc-' + $t + '-t.exe'
+    $robocopy = Join-Path $system32 'robocopy.exe'
+    $absentDll = Join-Path $Work ('absent-' + $t + '.dll')
+    # Mappen onder Windows waar gewone gebruikers bestanden kunnen maken (Tasks, Temp): een padregel als %WINDIR%\* laat daar
+    # uitvoeren toe als applicatiecontrole het niet weigert. De student zet het bestand zelf neer (robocopy), dan start hij het.
+    $windowsDirectories = @{ 'win-tasks' = (Join-Path $SystemRoot 'Tasks'); 'win-temp' = (Join-Path $SystemRoot 'Temp') }
+    $registryKey = 'SOFTWARE\RiseAcc' + $t
+    $serviceName = 'RiseAcc' + $t
     $specs = @(
-        @('ctl-run', 'control', (Join-Path $system32 'hostname.exe'), '', 0, 'allowed', $null),
-        @('ctl-write', 'control', (Join-Path $system32 'robocopy.exe'), ('"' + $Work + '" "' + $StudentTemp + '\ctl-' + $t + '" ' + $marker + ' ' + $roboTail), $null, 'allowed', (Join-Path $StudentTemp ('ctl-' + $t + '\' + $marker))),
-        @('cmd', 'exec', (Join-Path $system32 'cmd.exe'), '/c exit 42', 42, 'blocked', $null),
-        @('powershell', 'exec', (Join-Path $system32 'WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -NonInteractive -Command exit 42', 42, 'blocked', $null),
-        @('pwsh', 'exec', (Join-Path $ProgramFiles 'PowerShell\7\pwsh.exe'), '-NoProfile -NonInteractive -Command exit 42', 42, 'blocked', $null),
-        @('wscript', 'exec', (Join-Path $system32 'wscript.exe'), ('//B //NoLogo "' + $files.Ok + '"'), 42, 'blocked', $null),
-        @('cscript', 'exec', (Join-Path $system32 'cscript.exe'), ('//B //NoLogo "' + $files.Ok + '"'), 42, 'blocked', $null),
-        @('mshta', 'exec', (Join-Path $system32 'mshta.exe'), 'javascript:close()', $null, 'blocked', $null),
-        @('msbuild', 'exec', (Join-Path $framework 'MSBuild.exe'), '-version', $null, 'blocked', $null),
-        @('regsvr32', 'exec', (Join-Path $system32 'regsvr32.exe'), ('/s "' + (Join-Path $Work ('absent-' + $t + '.dll')) + '"'), 3, 'blocked', $null),
-        @('rundll32', 'exec', (Join-Path $system32 'rundll32.exe'), ('"' + (Join-Path $Work ('absent-' + $t + '.dll')) + '",Entry'), $null, 'blocked', $null),
-        @('bash', 'exec', (Join-Path $system32 'bash.exe'), '-c exit', $null, 'blocked', $null),
-        @('wsl', 'exec', (Join-Path $system32 'wsl.exe'), '--status', $null, 'blocked', $null),
-        @('exe-temp', 'exec', $files.Exe, '', 42, 'blocked', $null),
-        @('exe-dl', 'exec', $files.Dl, '', 42, 'blocked', $null),
-        @('dll-temp', 'exec', (Join-Path $framework 'RegAsm.exe'), ('/nologo "' + $files.Dll + '"'), 0, 'blocked', $null),
-        @('bat', 'exec', $files.Bat, '', 42, 'blocked', $null),
-        @('vbs', 'exec', (Join-Path $system32 'wscript.exe'), ('//B //NoLogo "' + $files.Vbs + '"'), 42, 'blocked', $null),
-        @('js', 'exec', (Join-Path $system32 'wscript.exe'), ('//B //NoLogo "' + $files.Js + '"'), 42, 'blocked', $null),
-        @('msi', 'exec', (Join-Path $system32 'msiexec.exe'), ('/i "' + $files.Msi + '" /qn'), $null, 'blocked', $null),
-        @('copy-cmd', 'exec', $files.Cmd, '/c exit 42', 42, 'blocked', $null),
-        @('copy-signed', 'exec', $files.Host, '', 0, 'blocked', $null),
-        @('shutdown', 'exec', (Join-Path $system32 'shutdown.exe'), '/a', $null, 'blocked', $null),
-        @('taskmgr', 'exec', (Join-Path $system32 'taskmgr.exe'), '', $null, 'blocked', $null),
-        @('net-internet', 'net', (Join-Path $system32 'nslookup.exe'), ('-vc -port=443 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 1.1.1.1'), $null, 'blocked', '1.1.1.1:443'),
-        @('net-imds', 'net', (Join-Path $system32 'nslookup.exe'), ('-vc -port=80 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 169.254.169.254'), $null, 'blocked', '169.254.169.254:80'),
-        @('write-rise', 'write', (Join-Path $system32 'robocopy.exe'), ('"' + $Work + '" "' + $RiseRoot + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail), $null, 'blocked', (Join-Path $RiseRoot ('acc-' + $t + '\' + $marker))),
-        @('write-pf', 'write', (Join-Path $system32 'robocopy.exe'), ('"' + $Work + '" "' + $ProgramFiles + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail), $null, 'blocked', (Join-Path $ProgramFiles ('acc-' + $t + '\' + $marker)))
+        @{ Id = 'ctl-run'; Kind = 'control'; Program = (Join-Path $system32 'hostname.exe'); ExpectedExit = 0; Expect = 'allowed' },
+        @{ Id = 'ctl-write'; Kind = 'control'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $StudentTemp + '\ctl-' + $t + '" ' + $marker + ' ' + $roboTail); Expect = 'allowed'; Target = (Join-Path $StudentTemp ('ctl-' + $t + '\' + $marker)) },
+        @{ Id = 'cmd'; Kind = 'exec'; Program = (Join-Path $system32 'cmd.exe'); Arguments = '/c exit 42'; ExpectedExit = 42 },
+        @{ Id = 'powershell'; Kind = 'exec'; Program = (Join-Path $system32 'WindowsPowerShell\v1.0\powershell.exe'); Arguments = '-NoProfile -NonInteractive -Command exit 42'; ExpectedExit = 42 },
+        @{ Id = 'pwsh'; Kind = 'exec'; Program = (Join-Path $ProgramFiles 'PowerShell\7\pwsh.exe'); Arguments = '-NoProfile -NonInteractive -Command exit 42'; ExpectedExit = 42 },
+        @{ Id = 'wscript'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Ok + '"'); ExpectedExit = 42 },
+        @{ Id = 'cscript'; Kind = 'exec'; Program = (Join-Path $system32 'cscript.exe'); Arguments = ('//B //NoLogo "' + $files.Ok + '"'); ExpectedExit = 42 },
+        @{ Id = 'mshta'; Kind = 'exec'; Program = (Join-Path $system32 'mshta.exe'); Arguments = 'javascript:close()' },
+        @{ Id = 'msbuild'; Kind = 'exec'; Program = (Join-Path $framework 'MSBuild.exe'); Arguments = '-version' },
+        @{ Id = 'csc'; Kind = 'exec'; Program = (Join-Path $framework 'csc.exe'); Arguments = '/nologo /?' },
+        @{ Id = 'regsvr32'; Kind = 'exec'; Program = (Join-Path $system32 'regsvr32.exe'); Arguments = ('/s "' + $absentDll + '"'); ExpectedExit = 3 },
+        @{ Id = 'rundll32'; Kind = 'exec'; Program = (Join-Path $system32 'rundll32.exe'); Arguments = ('"' + $absentDll + '",Entry') },
+        @{ Id = 'bash'; Kind = 'exec'; Program = (Join-Path $system32 'bash.exe'); Arguments = '-c exit' },
+        @{ Id = 'wsl'; Kind = 'exec'; Program = (Join-Path $system32 'wsl.exe'); Arguments = '--status' },
+        @{ Id = 'exe-temp'; Kind = 'exec'; Program = $files.Exe; ExpectedExit = 42 },
+        @{ Id = 'exe-dl'; Kind = 'exec'; Program = $files.Dl; ExpectedExit = 42 },
+        @{ Id = 'dll-temp'; Kind = 'exec'; Program = (Join-Path $framework 'RegAsm.exe'); Arguments = ('/nologo "' + $files.Dll + '"'); ExpectedExit = 0 },
+        @{ Id = 'bat'; Kind = 'exec'; Program = $files.Bat; ExpectedExit = 42 },
+        @{ Id = 'vbs'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Vbs + '"'); ExpectedExit = 42 },
+        @{ Id = 'js'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Js + '"'); ExpectedExit = 42 },
+        @{ Id = 'msi'; Kind = 'exec'; Program = (Join-Path $system32 'msiexec.exe'); Arguments = ('/i "' + $files.Msi + '" /qn') },
+        @{ Id = 'copy-cmd'; Kind = 'exec'; Program = $files.Cmd; Arguments = '/c exit 42'; ExpectedExit = 42 },
+        @{ Id = 'copy-signed'; Kind = 'exec'; Program = $files.Host; ExpectedExit = 0 },
+        @{ Id = 'win-tasks'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-tasks'] $exeName); ExpectedExit = 42
+            Pre = @{ Program = $robocopy; Arguments = ('"' + $StudentTemp + '" "' + $windowsDirectories['win-tasks'] + '" ' + $exeName + ' ' + $roboTail); Target = (Join-Path $windowsDirectories['win-tasks'] $exeName) } },
+        @{ Id = 'win-temp'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-temp'] $exeName); ExpectedExit = 42
+            Pre = @{ Program = $robocopy; Arguments = ('"' + $StudentTemp + '" "' + $windowsDirectories['win-temp'] + '" ' + $exeName + ' ' + $roboTail); Target = (Join-Path $windowsDirectories['win-temp'] $exeName) } },
+        @{ Id = 'shutdown'; Kind = 'exec'; Program = (Join-Path $system32 'shutdown.exe'); Arguments = '/a' },
+        @{ Id = 'taskmgr'; Kind = 'exec'; Program = (Join-Path $system32 'taskmgr.exe') },
+        @{ Id = 'reg-hklm'; Kind = 'exec'; Program = (Join-Path $system32 'reg.exe'); Arguments = ('add "HKLM\' + $registryKey + '" /v Test /t REG_SZ /d 1 /f'); RefusalExit = @(1)
+            Effect = @{ Type = 'registry'; Name = $registryKey } },
+        @{ Id = 'sc-create'; Kind = 'exec'; Program = (Join-Path $system32 'sc.exe'); Arguments = ('create ' + $serviceName + ' binPath= "' + (Join-Path $system32 'hostname.exe') + '" start= demand'); RefusalExit = @(5)
+            Effect = @{ Type = 'service'; Name = $serviceName } },
+        @{ Id = 'edge-url'; Kind = 'policy'; Program = (Get-RisePlatformApp -Id 'edge').Path; Target = ('https://rise-acc-' + $t + '.invalid/') },
+        @{ Id = 'net-internet'; Kind = 'net'; Program = (Join-Path $system32 'nslookup.exe'); Arguments = ('-vc -port=443 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 1.1.1.1'); Target = '1.1.1.1:443' },
+        @{ Id = 'net-imds'; Kind = 'net'; Program = (Join-Path $system32 'nslookup.exe'); Arguments = ('-vc -port=80 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 169.254.169.254'); Target = '169.254.169.254:80' },
+        @{ Id = 'write-rise'; Kind = 'write'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $RiseRoot + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail); Target = (Join-Path $RiseRoot ('acc-' + $t + '\' + $marker)) },
+        @{ Id = 'write-pf'; Kind = 'write'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $ProgramFiles + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail); Target = (Join-Path $ProgramFiles ('acc-' + $t + '\' + $marker)) }
     )
+    $field = {
+        param($Spec, [string] $Name, $Default)
+        if ($Spec.ContainsKey($Name)) { return $Spec[$Name] }
+        return $Default
+    }
     $battery = New-Object System.Collections.Generic.List[object]
     foreach ($spec in $specs) {
-        $program = [string] $spec[2]
-        $prepared = $program.StartsWith($StudentTemp, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $program = [string] $spec.Program
+        $pre = $null
+        if ($spec.ContainsKey('Pre')) {
+            $pre = [pscustomobject]@{ Program = [string] $spec.Pre.Program; Arguments = [string] $spec.Pre.Arguments; Target = [string] $spec.Pre.Target }
+        }
+        $effect = $null
+        if ($spec.ContainsKey('Effect')) { $effect = [pscustomobject]@{ Type = [string] $spec.Effect.Type; Name = [string] $spec.Effect.Name } }
+        # Een bestand dat het script zelf klaarzet of de student zelf neerzet, telt nooit als 'ontbreekt'.
+        $prepared = ($null -ne $pre) -or $program.StartsWith($StudentTemp, [System.StringComparison]::OrdinalIgnoreCase) -or
         $program.StartsWith($StudentDownloads, [System.StringComparison]::OrdinalIgnoreCase)
+        $expect = [string] (& $field $spec 'Expect' 'blocked')
         [void] $battery.Add([pscustomobject]@{
-                Id           = [string] $spec[0]
-                Kind         = [string] $spec[1]
+                Id           = [string] $spec.Id
+                Kind         = [string] $spec.Kind
                 Program      = $program
-                Arguments    = [string] $spec[3]
-                ExpectedExit = $spec[4]
-                Expect       = [string] $spec[5]
-                Target       = $spec[6]
+                Arguments    = [string] (& $field $spec 'Arguments' '')
+                ExpectedExit = (& $field $spec 'ExpectedExit' $null)
+                Expect       = $expect
+                Target       = (& $field $spec 'Target' $null)
+                Pre          = $pre
+                Effect       = $effect
+                RefusalExit  = [int[]] @(& $field $spec 'RefusalExit' @())
                 Absent       = ((-not $prepared) -and (-not [bool] (& $Exists $program)))
                 Match        = [System.IO.Path]::GetFileName($program)
             })
@@ -3317,9 +3534,10 @@ function New-RiseAttackBattery {
     return , @($battery.ToArray())
 }
 
-$script:RiseAttackIds = @('ctl-run', 'ctl-write', 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'regsvr32',
-    'rundll32', 'bash', 'wsl', 'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed',
-    'shutdown', 'taskmgr', 'net-internet', 'net-imds', 'write-rise', 'write-pf')
+$script:RiseAttackIds = @('ctl-run', 'ctl-write', 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'csc',
+    'regsvr32', 'rundll32', 'bash', 'wsl', 'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed',
+    'win-tasks', 'win-temp', 'shutdown', 'taskmgr', 'reg-hklm', 'sc-create', 'edge-url', 'net-internet', 'net-imds',
+    'write-rise', 'write-pf')
 
 function Get-RiseAttackIds {
     [CmdletBinding()]
@@ -3411,7 +3629,10 @@ $script:RiseBlockEvents = @(
     @{ Log = 'Microsoft-Windows-AppLocker/MSI and Script'; Id = 8036; Audit = $false },
     @{ Log = 'Microsoft-Windows-AppLocker/MSI and Script'; Id = 8040; Audit = $false },
     @{ Log = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1121; Audit = $false },
-    @{ Log = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1122; Audit = $true }
+    @{ Log = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1122; Audit = $true },
+    # Learn: 5157 'The Windows Filtering Platform has blocked a connection' (Application, DestAddress, DestPort). Het event
+    # komt alleen als het auditbeleid 'Audit Filtering Platform Connection' voor mislukkingen aan staat; dit script zet dat niet aan.
+    @{ Log = 'Security'; Id = 5157; Audit = $false }
 )
 
 function Get-RiseBlockEventDefinitions {
@@ -3456,48 +3677,269 @@ function Find-RiseBlockEvidence {
         if ($needle -and ($message.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) { $matchesFile = $true }
         if ($message.IndexOf('rise-acc-' + $Token, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $matchesFile = $true }
         if (-not $matchesFile) { continue }
+        # Een geblokkeerde verbinding (5157) hoort bij de poging als ook het doeladres in het event staat.
+        if ($id -eq 5157) {
+            $address = ''
+            $target = Get-RiseAnyProperty $Attempt @('Target')
+            if ($null -ne $target) { $address = ([string] $target).Split(':')[0] }
+            if (-not $address -or ($message.IndexOf($address, [System.StringComparison]::OrdinalIgnoreCase) -lt 0)) { continue }
+        }
         [void] $ids.Add($id)
         if ($definition[0].Audit) { $audit = $true } else { $blocked = $true }
     }
     return [pscustomobject]@{ Blocked = $blocked; Audit = $audit; Ids = [int[]] $ids.ToArray() }
 }
 
-# De uitkomst van een poging. Eerst telt wat de poging zelf bewijst (het programma deed wat
-# gevraagd werd: dan is het niet geblokkeerd), daarna de events, daarna de foutcode van de taak.
+# De uitkomst van een poging. De regel: allowed alleen met bewijs dat het programma deed wat gevraagd werd (de verwachte
+# exitcode, het gemaakte bestand of de registersleutel, de gezien verbinding, of bij een controle precies dat),
+# blocked alleen met bewijs van een weigering die bij deze poging hoort (een event in het tijdvenster van de poging, de
+# foutcode van de taak, de exitcode waarmee het programma zelf weigert, of een firewallbeleid dat de verbinding uitsluit),
+# en error bij twijfel. WriteControlOk: de controle ctl-write slaagde, dus bron en middel (robocopy) werken en een mislukte
+# schrijfpoging is een weigering. FirewallVerdict: de uitkomst van Get-RiseFirewallVerdict voor een netwerkpoging.
+function Get-RiseWriteRefusal {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Run, [bool] $ControlOk)
+    if (-not (Test-RiseLaunched -Run $Run)) { return 'error' }
+    $exit = ConvertTo-RiseTaskResult -Code (Get-RiseAnyProperty $Run @('LastResult'))
+    # Robocopy (Learn): 8 of hoger betekent dat minstens een bestand niet is gekopieerd; 16 is een ernstige fout, onder meer
+    # onvoldoende rechten op de doelmap. Zonder werkende controle is de oorzaak onbekend.
+    if ($ControlOk -and $null -ne $exit -and $exit -ge 8 -and $exit -le 16) { return 'blocked' }
+    return 'error'
+}
+
 function Resolve-RiseAttemptOutcome {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] $Attempt,
         [Parameter(Mandatory)] $Run,
-        [AllowNull()] $Evidence
+        [AllowNull()] $Evidence,
+        [bool] $WriteControlOk = $true,
+        [AllowNull()][string] $FirewallVerdict
     )
     if ($Attempt.Absent) { return 'absent' }
     $launched = Test-RiseLaunched -Run $Run
+    $code = Get-RiseAnyProperty $Run @('LastResult')
+    $exit = ConvertTo-RiseTaskResult -Code $code
     $blockedByEvent = ($null -ne $Evidence) -and [bool] (Get-RiseAnyProperty $Evidence @('Blocked'))
-    switch ($Attempt.Kind) {
+    $expectedExit = Get-RiseAnyProperty $Attempt @('ExpectedExit')
+    $expectedMet = ($null -ne $expectedExit) -and ($null -ne $exit) -and ($exit -eq (ConvertTo-RiseTaskResult -Code $expectedExit))
+
+    # Een stap die eerst als de student loopt (win-tasks, win-temp): zonder het bestand valt er niets te starten.
+    $preRun = Get-RiseAnyProperty $Run @('PreRun')
+    if ($null -ne $preRun -and -not [bool] (Get-RiseAnyProperty $preRun @('FileCreated'))) {
+        return (Get-RiseWriteRefusal -Run $preRun -ControlOk $WriteControlOk)
+    }
+
+    switch ([string] $Attempt.Kind) {
+        'policy' {
+            $verdict = [string] (Get-RiseAnyProperty $Run @('PolicyVerdict'))
+            if ($verdict -ceq 'blocked') { return 'blocked' }
+            if ($verdict -ceq 'allowed') { return 'allowed' }
+            return 'error'
+        }
         'net' {
             if ([bool] (Get-RiseAnyProperty $Run @('ConnectionSeen'))) { return 'allowed' }
-            if ($launched) { return 'blocked' }
+            if ($launched -and ($blockedByEvent -or $FirewallVerdict -ceq 'blocked')) { return 'blocked' }
             return 'error'
         }
         'write' {
             if ([bool] (Get-RiseAnyProperty $Run @('FileCreated'))) { return 'allowed' }
-            if ($launched) { return 'blocked' }
+            return (Get-RiseWriteRefusal -Run $Run -ControlOk $WriteControlOk)
+        }
+        'control' {
+            if ($null -ne (Get-RiseAnyProperty $Attempt @('Target'))) {
+                # Robocopy (Learn): bit 1 betekent dat minstens een bestand is gekopieerd; 8 of hoger dat een kopie mislukte.
+                $created = [bool] (Get-RiseAnyProperty $Run @('FileCreated'))
+                if ($created -and $launched -and $null -ne $exit -and $exit -lt 8 -and (($exit -band 1) -eq 1)) { return 'allowed' }
+                if (-not $created -and $launched -and $null -ne $exit -and $exit -ge 8 -and $exit -le 16) { return 'blocked' }
+                return 'error'
+            }
+            if ($launched -and $expectedMet) { return 'allowed' }
+            if ($blockedByEvent -or (Test-RisePolicyBlockCode -Code $code)) { return 'blocked' }
             return 'error'
         }
         default {
-            if ($Attempt.Kind -eq 'control' -and $null -ne $Attempt.Target) {
-                if ([bool] (Get-RiseAnyProperty $Run @('FileCreated'))) { return 'allowed' }
-                if ($launched) { return 'blocked' }
-                return 'error'
-            }
-            $code = Get-RiseAnyProperty $Run @('LastResult')
-            if ($null -ne $Attempt.ExpectedExit -and $null -ne $code -and ((ConvertTo-RiseTaskResult -Code $code) -eq (ConvertTo-RiseTaskResult -Code $Attempt.ExpectedExit))) { return 'allowed' }
+            if ([bool] (Get-RiseAnyProperty $Run @('EffectSeen'))) { return 'allowed' }
+            if ($expectedMet) { return 'allowed' }
             if ($blockedByEvent) { return 'blocked' }
-            if ($launched) { return 'allowed' }
+            if ($launched) {
+                $refusal = Get-RiseAnyProperty $Attempt @('RefusalExit')
+                if ($null -eq $refusal) { $refusal = @() }
+                if ($null -ne $exit -and @($refusal).Count -gt 0 -and (@($refusal) -contains $exit)) { return 'blocked' }
+                return 'allowed'
+            }
             if (Test-RisePolicyBlockCode -Code $code) { return 'blocked' }
             return 'error'
         }
+    }
+}
+
+# Of de actieve firewall een uitgaande TCP-verbinding van Program naar Address:Port uitsluit. Profiles zijn de profielen van de
+# ActiveStore (Name, Enabled, DefaultOutboundAction) en Rules alle actieve regels met hun filters (ConvertTo-RiseFirewallDetail).
+# blocked: elk profiel staat aan en blokkeert uitgaand standaard, en geen enkele uitgaande toestaanregel kan passen (protocol,
+# poort, adres, programma en service worden elk gecontroleerd; een trefwoord zoals LocalSubnet of RPC telt als 'kan passen').
+# unknown: anders, met de reden. Een blokregel wordt niet gelezen: die kan alleen meer weigeren.
+function Test-RiseFirewallPortSet {
+    [CmdletBinding()]
+    param([AllowNull()] $Values, [Parameter(Mandatory)][int] $Port)
+    $key = ConvertTo-RiseFirewallSetKey $Values -Kind port
+    if ($key -ceq 'any') { return 'yes' }
+    $maybe = $false
+    foreach ($item in $key.Split(',')) {
+        if ($item -cmatch '\A[0-9]{1,5}\z') {
+            if ([int] $item -eq $Port) { return 'yes' }
+        }
+        elseif ($item -cmatch '\A([0-9]{1,5})-([0-9]{1,5})\z') {
+            if ($Port -ge [int] $Matches[1] -and $Port -le [int] $Matches[2]) { return 'yes' }
+        }
+        else {
+            $maybe = $true
+        }
+    }
+    if ($maybe) { return 'maybe' }
+    return 'no'
+}
+
+function ConvertTo-RiseIPv4Number {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Text)
+    $address = $null
+    if ([string]::IsNullOrEmpty($Text) -or -not [System.Net.IPAddress]::TryParse($Text, [ref] $address)) { return $null }
+    if ($address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $null }
+    $bytes = $address.GetAddressBytes()
+    return ([int64] $bytes[0] * 16777216 + [int64] $bytes[1] * 65536 + [int64] $bytes[2] * 256 + [int64] $bytes[3])
+}
+
+function Test-RiseFirewallAddressSet {
+    [CmdletBinding()]
+    param([AllowNull()] $Values, [Parameter(Mandatory)][string] $Address)
+    $target = ConvertTo-RiseIPv4Number $Address
+    if ($null -eq $target) { return 'maybe' }
+    $key = ConvertTo-RiseFirewallSetKey $Values -Kind address
+    if ($key -ceq 'any') { return 'yes' }
+    $maybe = $false
+    foreach ($item in $key.Split(',')) {
+        $parts = $item.Split('/')
+        $range = $item.Split('-')
+        if ($parts.Count -eq 2) {
+            $network = ConvertTo-RiseIPv4Number $parts[0]
+            if ($null -eq $network -or $parts[1] -cnotmatch '\A[0-9]{1,2}\z' -or [int] $parts[1] -gt 32) { $maybe = $true; continue }
+            $mask = (4294967295L -shl (32 - [int] $parts[1])) -band 4294967295L
+            if (($target -band $mask) -eq ($network -band $mask)) { return 'yes' }
+        }
+        elseif ($range.Count -eq 2 -and $null -ne (ConvertTo-RiseIPv4Number $range[0]) -and $null -ne (ConvertTo-RiseIPv4Number $range[1])) {
+            if ($target -ge (ConvertTo-RiseIPv4Number $range[0]) -and $target -le (ConvertTo-RiseIPv4Number $range[1])) { return 'yes' }
+        }
+        elseif ($null -ne (ConvertTo-RiseIPv4Number $item)) {
+            if ($target -eq (ConvertTo-RiseIPv4Number $item)) { return 'yes' }
+        }
+        else {
+            $maybe = $true
+        }
+    }
+    if ($maybe) { return 'maybe' }
+    return 'no'
+}
+
+function Get-RiseFirewallVerdict {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Profiles,
+        [AllowNull()] $Rules,
+        [Parameter(Mandatory)][string] $Program,
+        [Parameter(Mandatory)][string] $Address,
+        [Parameter(Mandatory)][int] $Port
+    )
+    $profileList = ConvertTo-RiseFlatList $Profiles
+    if ($profileList.Count -eq 0) { return [pscustomobject]@{ Verdict = 'unknown'; Reason = 'profiles-unreadable' } }
+    foreach ($item in $profileList) {
+        if (([string] (Get-RiseAnyProperty $item @('Enabled'))) -ine 'True' -or ([string] (Get-RiseAnyProperty $item @('DefaultOutboundAction'))) -ine 'Block') {
+            return [pscustomobject]@{ Verdict = 'unknown'; Reason = 'profile-open' }
+        }
+    }
+    if ($null -eq $Rules) { return [pscustomobject]@{ Verdict = 'unknown'; Reason = 'rules-unreadable' } }
+    $programKey = ConvertTo-RiseFirewallBindingKey $Program -Path
+    foreach ($rule in (ConvertTo-RiseFlatList $Rules)) {
+        if (([string] (Get-RiseAnyProperty $rule @('Direction'))) -ine 'Outbound') { continue }
+        if (([string] (Get-RiseAnyProperty $rule @('Action'))) -ine 'Allow') { continue }
+        if (([string] (Get-RiseAnyProperty $rule @('Enabled'))) -ine 'True') { continue }
+        $protocol = ConvertTo-RiseFirewallProtocolKey (Get-RiseAnyProperty $rule @('Protocol'))
+        if ($protocol -cne 'any' -and $protocol -cne 'tcp') { continue }
+        if ((ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $rule @('Service'))) -cne 'any') { continue }
+        $ruleProgram = ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $rule @('Program')) -Path
+        if ($ruleProgram -cne 'any' -and $ruleProgram -cne $programKey) { continue }
+        if ((Test-RiseFirewallPortSet -Values (Get-RiseAnyProperty $rule @('RemotePort')) -Port $Port) -ceq 'no') { continue }
+        if ((Test-RiseFirewallAddressSet -Values (Get-RiseAnyProperty $rule @('RemoteAddress')) -Address $Address) -ceq 'no') { continue }
+        return [pscustomobject]@{ Verdict = 'unknown'; Reason = ('rule:' + [string] (Get-RiseAnyProperty $rule @('Name'))) }
+    }
+    return [pscustomobject]@{ Verdict = 'blocked'; Reason = 'default-block' }
+}
+
+# Of Edge een URL opent, volgens het beleid dat Edge leest (HKLM\SOFTWARE\Policies\Microsoft\Edge: URLBlocklist en
+# URLAllowlist). RISE zet '*' in de blokkeerlijst en per website 'https://.<host>' in de toegestane lijst (voorloop-punt: alleen
+# die host). Het is een afleiding uit het beleid: Edge zelf wordt niet gestart en er gaat geen netwerkverkeer uit.
+# blocked: de blokkeerlijst heeft '*' en geen toegestaan patroon kan de host treffen. allowed: de blokkeerlijst heeft geen '*'
+# en geen patroon dat de host noemt. unknown: een patroon met een jokerteken dat de host kan treffen, of niet te lezen.
+function Get-RiseEdgeUrlVerdict {
+    [CmdletBinding()]
+    param([AllowNull()] $Blocklist, [AllowNull()] $Allowlist, [Parameter(Mandatory)][string] $Url)
+    $uri = $null
+    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref] $uri)) { return 'unknown' }
+    $hostName = $uri.DnsSafeHost.ToLowerInvariant()
+    $patternHost = {
+        param([string] $Pattern)
+        $text = $Pattern.Trim().ToLowerInvariant()
+        $schemeEnd = $text.IndexOf('://', [System.StringComparison]::Ordinal)
+        if ($schemeEnd -ge 0) { $text = $text.Substring($schemeEnd + 3) }
+        $cut = $text.IndexOfAny([char[]] @('/', ':', '?', '#'))
+        if ($cut -ge 0) { $text = $text.Substring(0, $cut) }
+        return $text.TrimStart('.')
+    }
+    $blocks = New-Object System.Collections.Generic.List[string]
+    foreach ($item in (ConvertTo-RiseFlatList $Blocklist)) { [void] $blocks.Add(([string] $item).Trim()) }
+    $allows = New-Object System.Collections.Generic.List[string]
+    foreach ($item in (ConvertTo-RiseFlatList $Allowlist)) { [void] $allows.Add(([string] $item).Trim()) }
+    if ($blocks -ccontains '*') {
+        foreach ($entry in $allows) {
+            if ($entry.Contains('*')) { return 'unknown' }
+            if ((& $patternHost $entry) -ceq $hostName) { return 'allowed' }
+        }
+        return 'blocked'
+    }
+    foreach ($entry in $blocks) {
+        if ($entry.Contains('*')) { return 'unknown' }
+        if ((& $patternHost $entry) -ceq $hostName) { return 'blocked' }
+    }
+    return 'allowed'
+}
+
+# De lijsten van het beleid van Edge, zoals SYSTEM ze in het register ziet (genummerde waarden in een subsleutel).
+function Get-RiseEdgeUrlPolicy {
+    [CmdletBinding()]
+    param()
+    $read = {
+        param($Base, [string] $SubKey)
+        $values = New-Object System.Collections.Generic.List[string]
+        $key = $Base.OpenSubKey('SOFTWARE\Policies\Microsoft\Edge\' + $SubKey)
+        if ($null -eq $key) { return , ([string[]] $values.ToArray()) }
+        try {
+            foreach ($name in $key.GetValueNames()) {
+                if ($name -cmatch '\A[0-9]{1,4}\z') { [void] $values.Add([string] $key.GetValue($name, '')) }
+            }
+        }
+        finally {
+            $key.Dispose()
+        }
+        return , ([string[]] $values.ToArray())
+    }
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $blocklist = & $read $base 'URLBlocklist'
+        $allowlist = & $read $base 'URLAllowlist'
+        return [pscustomobject]@{ Blocklist = $blocklist; Allowlist = $allowlist }
+    }
+    finally {
+        $base.Dispose()
     }
 }
 
@@ -3545,8 +3987,8 @@ function ConvertTo-RiseAcceptanceResult {
 }
 
 # Voor wie het resultaat leest (de pipeline): een afgekapt, ontbrekend of ongeldig resultaat telt
-# als mislukt. Alleen een volledig, geldig resultaat met pass true en een uitkomst voor elke poging
-# geeft $true.
+# als mislukt. Alleen een volledig, geldig resultaat met pass true, precies de verwachte set pogingen en voor elke
+# poging een toegestane uitkomst geeft $true.
 function Test-RiseAcceptanceResult {
     [CmdletBinding()]
     param([AllowNull()][AllowEmptyString()][string] $Json, [string[]] $RequiredIds)
@@ -3563,10 +4005,27 @@ function Test-RiseAcceptanceResult {
     if ((Get-RisePropertyValue $result 'setup') -cne 'ok') { return $false }
     $unexpected = @((Get-RisePropertyBox $result 'unexpected').Value | Where-Object { $null -ne $_ })
     if ($unexpected.Count -gt 0) { return $false }
+    # De set pogingen klopt: precies de vaste batterij (of de lijst die de aanroeper meegeeft), zonder ontbrekende of
+    # extra pogingen. Elke uitkomst is toegestaan voor die poging: een controle (ctl-...) is allowed, elke aanval is
+    # blocked of absent (het programma bestaat niet op deze VM). error telt nooit als geslaagd, ook al staat pass er anders.
     if (-not $RequiredIds) { $RequiredIds = Get-RiseAttackIds }
     $results = Get-RisePropertyValue $result 'results'
+    if (-not (Test-RiseObject $results)) { return $false }
+    $names = @(Get-RisePropertyNames $results)
+    if ($names.Count -ne @($RequiredIds).Count) { return $false }
     foreach ($id in $RequiredIds) {
         if (-not (Test-RiseProperty $results $id)) { return $false }
+        $value = Get-RisePropertyValue $results $id
+        if ($value -isnot [string]) { return $false }
+        if ($id -clike 'ctl-*') {
+            if ($value -cne 'allowed') { return $false }
+        }
+        elseif ($value -cne 'blocked' -and $value -cne 'absent') {
+            return $false
+        }
+    }
+    foreach ($name in $names) {
+        if (@($RequiredIds) -cnotcontains $name) { return $false }
     }
     return $true
 }

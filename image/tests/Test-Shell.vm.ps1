@@ -272,6 +272,15 @@ try {
             @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":5}'; Valid = $false },
             @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":["https://exam.example.nl/"]}'; Valid = $false },
             @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startpage":"https://exam.example.nl/"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantId":"00000000-0000-0000-0000-000000000001"}'; Valid = $true },
+            @{ Json = ('{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantId":"00000000-0000-0000-0000-0000000000' + 'AB"}'); Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantId":"contoso.onmicrosoft.com"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantId":"00000000-0000-0000-0000-00000000000g"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantId":"{00000000-0000-0000-0000-000000000001}"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantId":""}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantId":null}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantId":5}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantid":"00000000-0000-0000-0000-000000000001"}'; Valid = $false },
             @{ Json = ('{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/' + ('a' * 2030) + '"}'); Valid = $false }
         )
         $root = New-ShellRoot

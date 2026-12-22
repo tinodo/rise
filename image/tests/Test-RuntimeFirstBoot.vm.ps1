@@ -62,7 +62,7 @@ function New-FakeServices {
 # dsregcmd, diensten, de firewall, AppLocker, CiTool, het register): daarom staat hier alles in, en vervangt een test
 # er hooguit een. De echte modules draaien wel; apply-profile.ps1 draait echt met zijn eigen haken.
 function New-FirstBootProviders {
-    param($Environment, [string] $UserData = $null, [bool] $Joined = $true)
+    param($Environment, [string] $UserData = $null, [bool] $Joined = $true, [string] $Tenant = '00000000-0000-0000-0000-000000000007')
     $events = $Environment.Events
     $clock = $Environment.Clock
     $seen = $Environment.Seen
@@ -82,6 +82,7 @@ function New-FirstBootProviders {
     $firewallApplier = { param($Plan) $seen.Plans.Add($Plan) }.GetNewClosure()
     $providers = @{
         JoinTest           = { $clock.JoinCalls++; [void] $events.Add('join'); $Joined }.GetNewClosure()
+        TenantReader       = { $Tenant }.GetNewClosure()
         Sleep              = { param($Seconds) $clock.Sleeps++; $clock.Now = $clock.Now.AddSeconds($Seconds) }.GetNewClosure()
         Now                = { $clock.Now }.GetNewClosure()
         Fetcher            = { param($Uri, $Seconds)
@@ -385,6 +386,78 @@ Invoke-ImageTest -Name 'first-boot: wacht begrensd op de Entra-join en leest het
         Assert-Equal 'success' $state.result 'daarna geslaagd'
         Assert-Equal 2 $state.attempts 'tweede poging'
         Assert-Equal '2026-12-21T12:00:00Z' $state.startedTime 'de starttijd van de eerste poging blijft'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: heeft het profiel een tenantId, dan moet de tenant van de join gelijk zijn; anders wordt hij alleen gelogd' -Action {
+    $tenantA = '00000000-0000-0000-0000-0000000000' + 'aa'
+    $tenantB = '00000000-0000-0000-0000-0000000000' + 'bb'
+    $withTenant = $sampleProfileJson | ConvertFrom-Json
+    $withTenant | Add-Member -NotePropertyName 'tenantId' -NotePropertyValue $tenantA.ToUpperInvariant()
+    $withTenantJson = $withTenant | ConvertTo-Json -Compress
+    $withTenantData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($withTenantJson))
+
+    # Zonder tenantId in het profiel: alleen melden.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment -Tenant $tenantB
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('zonder tenantId slaagt de eerste start: ' + $result.Text)
+        $step = @((Read-FirstBootState -Environment $environment).steps | Where-Object { $_.name -eq 'entra-join' })[0]
+        Assert-Equal 'joined' $step.code 'de join-stap blijft joined: de tenant is niet vergeleken'
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))
+        Assert-True ($log.Contains('geen tenantId') -and $log.Contains($tenantB)) 'het logboek meldt de gevonden tenant'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Gelijk (hoofdletterongevoelig): ok.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment -UserData $withTenantData -Tenant $tenantA
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('dezelfde tenant: ' + $result.Text)
+        $step = @((Read-FirstBootState -Environment $environment).steps | Where-Object { $_.name -eq 'entra-join' })[0]
+        Assert-Equal 'tenant-ok' $step.code 'de join-stap meldt dat de tenant klopt'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Een andere tenant of een tenant die niet te lezen is: de eerste start mislukt, voordat er iets verandert.
+    foreach ($case in @(@{ Name = 'andere tenant'; Tenant = $tenantB; Code = 'tenant-mismatch' }, @{ Name = 'tenant onleesbaar'; Tenant = ''; Code = 'tenant-unreadable' })) {
+        $environment = New-FirstBootEnvironment
+        try {
+            $setup = New-FirstBootProviders -Environment $environment -UserData $withTenantData -Tenant $case.Tenant
+            $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+            Assert-Equal 1 $result.Exit ($case.Name + ': afsluitcode 1')
+            $state = Read-FirstBootState -Environment $environment
+            Assert-Equal $case.Code $state.failure ($case.Name + ': code')
+            $step = @($state.steps | Where-Object { $_.name -eq 'entra-join' })[0]
+            Assert-Equal 'failed' $step.status ($case.Name + ': de join-stap is mislukt')
+            Assert-Equal 0 $environment.Clock.Applies ($case.Name + ': niets toegepast')
+            Assert-Equal 0 @($environment.Events | Where-Object { $_ -like 'stop *' -or $_ -like 'disable *' }).Count ($case.Name + ': geen dienst aangeraakt')
+            Assert-Equal 0 $environment.Clock.Disables ($case.Name + ': de taak blijft aan')
+        }
+        finally {
+            Remove-FirstBootEnvironment -Environment $environment
+        }
+    }
+
+    # Een tenantId dat geen GUID is, maakt het profiel ongeldig.
+    $environment = New-FirstBootEnvironment
+    try {
+        $bad = $sampleProfileJson | ConvertFrom-Json
+        $bad | Add-Member -NotePropertyName 'tenantId' -NotePropertyValue 'contoso.onmicrosoft.com'
+        $badData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($bad | ConvertTo-Json -Compress)))
+        $setup = New-FirstBootProviders -Environment $environment -UserData $badData
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'een tenantId zonder GUID'
+        Assert-Equal 'profile-invalid' (Read-FirstBootState -Environment $environment).failure 'code'
     }
     finally {
         Remove-FirstBootEnvironment -Environment $environment

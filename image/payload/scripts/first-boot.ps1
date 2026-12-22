@@ -1,7 +1,8 @@
 # first-boot.ps1 - de eerste start van een VM uit het examenimage (op de VM: C:\RISE\bin\first-boot.ps1).
 # Volgorde (zie image/README.md):
 #   1. wachten op de Entra-join
-#   2. het profiel uit de userData lezen, tegen het plafond controleren en wegschrijven (state\profile.json)
+#   2. het profiel uit de userData lezen, tegen het plafond controleren en wegschrijven (state\profile.json);
+#      heeft het profiel een tenantId, dan moet de tenant van de join daaraan gelijk zijn
 #   3. WinRM en Secondary Logon uitzetten
 #   4. apply-profile.ps1 aanroepen
 #   5. controleren wat meteen actief is en of de rest klaarstaat voor de herstart
@@ -189,7 +190,7 @@ function Invoke-FirstBoot {
         try { $joined = [bool] (& $joinTest) } catch { $joined = $false }
         Add-Line 'Plan voor first-boot.ps1 (er wordt niets gewijzigd; met -Apply voert het script dit uit):'
         Add-Line ('1. Entra-join: wacht tot dsregcmd /status AzureAdJoined : YES meldt, hoogstens ' + $JoinTimeoutSeconds + ' seconden, elke ' + $JoinPollSeconds + ' seconden. Nu: ' + $(if ($joined) { 'gejoind' } else { 'nog niet gejoind' }) + '.')
-        Add-Line ('2. Profiel: leest de userData uit de metadata-service (169.254.169.254), controleert het tegen ' + $ceilingFile + ' en schrijft ' + $profileFile + ' (alleen SYSTEM en beheerders schrijven). Is het profiel al vastgelegd, dan wordt het niet opnieuw gelezen.')
+        Add-Line ('2. Profiel: leest de userData uit de metadata-service (169.254.169.254), controleert het tegen ' + $ceilingFile + ' en schrijft ' + $profileFile + ' (alleen SYSTEM en beheerders schrijven). Is het profiel al vastgelegd, dan wordt het niet opnieuw gelezen. Heeft het profiel een tenantId, dan moet TenantId van dsregcmd /status daaraan gelijk zijn; anders wordt de tenant alleen gelogd.')
         foreach ($name in 'WinRM', 'seclogon') {
             $info = Get-RiseServiceInfo -Name $name
             Add-Line ('3. Dienst ' + $name + ': stoppen en op Disabled zetten (nu: ' + $info.Status + '/' + $info.StartType + ').')
@@ -275,6 +276,25 @@ function Invoke-FirstBoot {
         Set-RiseFirstBootStep -State $state -Name 'profile' -Status success -Code $profileStepCode -Time (& $now)
         Save-RiseFirstBootState -State $state
         Write-RiseLog -Message ('profiel ' + $state['profileId'] + ' vastgelegd')
+
+        # Tenant van de join. AzureAdJoined : YES zegt niet in welke tenant het apparaat zit. Alleen als het profiel een
+        # tenantId heeft, is een afwijking een fout; anders wordt de tenant alleen gemeld.
+        $tenantReader = Get-Provider 'TenantReader' { Get-RiseEntraTenantId }
+        $actualTenant = $null
+        try { $actualTenant = [string] (& $tenantReader) } catch { $actualTenant = $null }
+        $tenant = Test-RiseEntraTenant -Profile $profile -Actual $actualTenant
+        if ($tenant.Result -ceq 'not-checked') {
+            Write-RiseLog -Message ('het profiel heeft geen tenantId; de tenant van de join is niet vergeleken (gevonden: ' + $(if ($actualTenant) { $actualTenant } else { 'onbekend' }) + ')') -Level WARN
+        }
+        elseif ($tenant.Result -ceq 'match') {
+            Write-RiseLog -Message 'de tenant van de join is gelijk aan het tenantId van het profiel'
+            Set-RiseFirstBootStep -State $state -Name 'entra-join' -Status success -Code 'tenant-ok' -Time (& $now)
+            Save-RiseFirstBootState -State $state
+        }
+        else {
+            Write-RiseLog -Message ('tenant van de join: ' + $tenant.Result + ' (profiel: ' + [string] (Get-RisePropertyValue $profile 'tenantId') + ', join: ' + $(if ($actualTenant) { $actualTenant } else { 'onbekend' }) + ')') -Level ERROR
+            return (Stop-WithFailure -State $state -Step 'entra-join' -Code $tenant.Code)
+        }
 
         # 3. Diensten
         $serviceResults = @()

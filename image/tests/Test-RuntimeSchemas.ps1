@@ -262,6 +262,18 @@ Invoke-ImageTest -Name 'Profiel: Test-RiseProfile en profile.schema.json zijn he
         Add-Case 'startPage buiten de websites van het profiel' (& $startPage 'https://docs.example.nl/') $false -CodeOnly
         Add-Case 'startPage met een andere poort' (& $startPage 'https://exam.example.nl:8443/') $false -CodeOnly
 
+        # tenantId: een GUID zoals dsregcmd hem toont (hoofdletters en kleine letters).
+        $tenantId = { param($Value) (Edit-Doc $base { param($d) $d | Add-Member -NotePropertyName tenantId -NotePropertyValue $Value }.GetNewClosure()) }
+        Add-Case 'tenantId' (& $tenantId '00000000-0000-0000-0000-000000000001') $true
+        Add-Case 'tenantId met hoofdletters' (& $tenantId ('00000000-0000-0000-0000-0000000000' + 'AB')) $true
+        Add-Case 'tenantId met accolades' (& $tenantId '{00000000-0000-0000-0000-000000000001}') $false
+        Add-Case 'tenantId zonder streepjes' (& $tenantId (('0' * 31) + '1')) $false
+        Add-Case 'tenantId met een letter buiten hex' (& $tenantId '00000000-0000-0000-0000-00000000000g') $false
+        Add-Case 'tenantId als domeinnaam' (& $tenantId 'contoso.onmicrosoft.com') $false
+        Add-Case 'lege tenantId' (& $tenantId '') $false
+        Add-Case 'tenantId null' (& $tenantId $null) $false
+        Add-Case 'tenantId als getal' (& $tenantId 5)  $false
+
         foreach ($case in $cases) {
             $profileObject = $case.Json | ConvertFrom-Json
             $byCode = [bool] (Test-RiseProfile -Profile $profileObject -Ceiling $ceiling).Valid

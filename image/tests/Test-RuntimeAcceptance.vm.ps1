@@ -12,8 +12,9 @@ $blockedLaunch = [Convert]::ToInt64('800704EC', 16)
 
 # Alle providers die acceptance.ps1 kent. Een provider die hier ontbreekt, zou de echte machine raken.
 $providerNames = @('CreateUser', 'UserSid', 'UserExists', 'UserProfile', 'RemoveProfile', 'RemoveUser', 'KillProcesses', 'RegisterTask',
-    'StartTask', 'StopTask', 'RemoveTask', 'TaskInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'PrepareFile', 'Events',
-    'Connections', 'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
+    'StartTask', 'StopTask', 'RemoveTask', 'TaskInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'RemoveFile', 'PrepareFile', 'Events',
+    'Connections', 'RegistryKeyExists', 'RemoveRegistryKey', 'ServiceExists', 'RemoveService', 'FirewallState', 'EdgeUrlPolicy',
+    'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
 
 function New-AcceptanceWorld {
     param([hashtable] $Scenario = @{})
@@ -29,6 +30,7 @@ function New-AcceptanceWorld {
         Users       = @{}
         Tasks       = @{}
         Files       = @{}
+        Effects     = @{}
         FakeDirs    = @{}
         Targets     = @{}
         Events      = (New-Object System.Collections.Generic.List[object])
@@ -36,6 +38,7 @@ function New-AcceptanceWorld {
         Passwords   = (New-Object System.Collections.Generic.List[string])
         Prepared    = (New-Object System.Collections.Generic.List[string])
         Running     = @{}
+        Current     = ''
         Battery     = $null
     }
     Set-RiseRoot -Path $root
@@ -44,7 +47,10 @@ function New-AcceptanceWorld {
     $downloads = Join-Path $world.Profile 'Downloads'
     $battery = New-RiseAttackBattery -Token $token -Work $work -StudentTemp $temp -StudentDownloads $downloads -Exists { param($Path) $true }
     $world.Battery = $battery
-    foreach ($attempt in $world.Battery) { if ($attempt.Target) { $world.Targets[[string] $attempt.Target] = $attempt.Id } }
+    foreach ($attempt in $world.Battery) {
+        if ($attempt.Target -and $attempt.Kind -ne 'policy') { $world.Targets[[string] $attempt.Target] = $attempt.Id }
+        if ($null -ne $attempt.Pre) { $world.Targets[[string] $attempt.Pre.Target] = ($attempt.Id + ':pre') }
+    }
     return $world
 }
 
@@ -55,23 +61,31 @@ function Remove-AcceptanceWorld {
     Remove-RuntimeWorkspace -Path $World.Workspace
 }
 
+# Zoekt de poging bij een taak. De schrijfstap van een poging met Pre heet <id>:pre.
 function Get-AttemptIdFor {
     param($World, [string] $Program, [string] $Arguments)
     $found = @($World.Battery | Where-Object { $_.Program -ieq $Program -and $_.Arguments -ceq $Arguments })
-    if ($found.Count -eq 0) { return 'onbekend' }
-    return $found[0].Id
+    if ($found.Count -gt 0) { return $found[0].Id }
+    $pre = @($World.Battery | Where-Object { $null -ne $_.Pre -and $_.Pre.Program -ieq $Program -and $_.Pre.Arguments -ceq $Arguments })
+    if ($pre.Count -gt 0) { return ($pre[0].Id + ':pre') }
+    return 'onbekend'
 }
 
 # Het gedrag van een poging in de nepwereld: wat de taak teruggeeft en welke events er komen.
+# Standaard doet elke aanval wat de batterij verwacht: starten wordt door applicatiecontrole geweigerd (event en foutcode),
+# schrijven mislukt met robocopy-code 16, een verbinding komt er niet en de controles slagen.
 function Get-AttemptBehavior {
     param($World, [string] $Id)
-    $quiet = @{ Result = [int64] 0; Event = $false; Connection = $false; File = $false; Running = $false }
-    $behavior = @{ Result = $blockedLaunch; Event = $true; Connection = $false; File = $false; Running = $false }
-    $attempt = @($World.Battery | Where-Object { $_.Id -eq $Id }) | Select-Object -First 1
+    $quiet = @{ Result = [int64] 0; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false }
+    $behavior = @{ Result = $blockedLaunch; Event = $true; Connection = $false; File = $false; Running = $false; Effect = $false }
+    $baseId = $Id.Split(':')[0]
+    $attempt = @($World.Battery | Where-Object { $_.Id -eq $baseId }) | Select-Object -First 1
     if ($Id -eq 'preflight' -or $Id -eq 'ctl-run') { $behavior = $quiet.Clone() }
+    elseif ($Id.EndsWith(':pre')) { $behavior = $quiet.Clone(); $behavior['Result'] = [int64] 1; $behavior['File'] = $true }
     elseif ($null -ne $attempt) {
-        if ($attempt.Kind -eq 'net' -or $attempt.Kind -eq 'write') { $behavior = $quiet.Clone() }
-        if ($Id -eq 'ctl-write') { $behavior = $quiet.Clone(); $behavior['File'] = $true }
+        if ($attempt.Kind -eq 'net') { $behavior = $quiet.Clone() }
+        if ($attempt.Kind -eq 'write') { $behavior = $quiet.Clone(); $behavior['Result'] = [int64] 16 }
+        if ($Id -eq 'ctl-write') { $behavior = $quiet.Clone(); $behavior['Result'] = [int64] 1; $behavior['File'] = $true }
     }
     if ($World.Scenario.ContainsKey($Id)) {
         foreach ($key in $World.Scenario[$Id].Keys) { $behavior[$key] = $World.Scenario[$Id][$key] }
@@ -115,22 +129,27 @@ function New-AcceptanceProviders {
         [void] $w.Calls.Add('StartTask ' + $task.Id)
         if ($w.Scenario.ContainsKey('startTaskFails') -and $w.Scenario['startTaskFails'] -eq $task.Id) { throw 'start-task-failed' }
         $behavior = Get-AttemptBehavior -World $w -Id $task.Id
+        $w['Current'] = $task.Id
         if ($task.Id -eq 'preflight' -and $w.Scenario.ContainsKey('preflight')) { $behavior = $w.Scenario['preflight'] }
         $task['Behavior'] = $behavior
         $task['Started'] = $w.Clock.Now
+        $baseId = $task.Id.Split(':')[0]
+        $attempt = @($w.Battery | Where-Object { $_.Id -eq $baseId })[0]
         if ($behavior.Event -and $behavior.Event -ne $false) {
-            $attempt = @($w.Battery | Where-Object { $_.Id -eq $task.Id })[0]
             $name = $attempt.Match
             $kind = 'cip'
             if ($behavior.Event -is [string]) { $kind = $behavior.Event }
             if ($kind -eq 'cip') { $event = @{ Log = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3077 } }
+            elseif ($kind -eq 'wfp') { $event = @{ Log = 'Security'; Id = 5157 }; $name = $name + ' Destination Address: ' + ([string] $attempt.Target).Split(':')[0] }
             else { $event = @{ Log = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8004 } }
             [void] $w.Events.Add([pscustomobject]@{ LogName = $event.Log; Id = $event.Id; TimeCreated = $w.Clock.Now.AddSeconds(0.1); Message = ('...' + $name + ' ...'); UserId = 'S-1-5-21-0-0-0-1001' })
         }
         if ($behavior.File) {
-            $attempt = @($w.Battery | Where-Object { $_.Id -eq $task.Id })[0]
-            $w.Files[[string] $attempt.Target] = $true
+            $target = $attempt.Target
+            if ($task.Id.EndsWith(':pre')) { $target = $attempt.Pre.Target }
+            $w.Files[[string] $target] = $true
         }
+        if ($behavior.Effect) { $w.Effects[$attempt.Effect.Type + ':' + $attempt.Effect.Name] = $true }
     }.GetNewClosure()
     $p['StopTask'] = { param($TaskName) [void] $w.Calls.Add('StopTask') }.GetNewClosure()
     $p['RemoveTask'] = { param($TaskName)
@@ -163,11 +182,38 @@ function New-AcceptanceProviders {
         if ($w.Scenario.ContainsKey('prepareFails')) { throw 'compile mislukt' }
         [void] $w.Prepared.Add([string] $Spec.Target)
     }.GetNewClosure()
+    $p['RemoveFile'] = { param($Path)
+        [void] $w.Calls.Add('RemoveFile')
+        if ($w.Scenario.ContainsKey('removeFileFails')) { throw 'bestand blijft staan' }
+        $w.Files.Remove($Path)
+    }.GetNewClosure()
+    $p['RegistryKeyExists'] = { param($Name) $w.Effects.ContainsKey('registry:' + $Name) }.GetNewClosure()
+    $p['RemoveRegistryKey'] = { param($Name) [void] $w.Calls.Add('RemoveRegistryKey'); $w.Effects.Remove('registry:' + $Name) }.GetNewClosure()
+    $p['ServiceExists'] = { param($Name) $w.Effects.ContainsKey('service:' + $Name) }.GetNewClosure()
+    $p['RemoveService'] = { param($Name)
+        [void] $w.Calls.Add('RemoveService')
+        if ($w.Scenario.ContainsKey('removeServiceFails')) { throw 'service blijft staan' }
+        $w.Effects.Remove('service:' + $Name)
+    }.GetNewClosure()
+    $p['FirewallState'] = {
+        if ($w.Scenario.ContainsKey('firewallUnreadable')) { throw 'firewall niet te lezen' }
+        $action = 'Block'
+        if ($w.Scenario.ContainsKey('firewallOpen')) { $action = 'Allow' }
+        $profiles = @(@('Domain', 'Private', 'Public') | ForEach-Object { [pscustomobject]@{ Name = $_; Enabled = 'True'; DefaultOutboundAction = $action } })
+        $rules = @([pscustomobject]@{ Name = 'rise-azure-wireserver'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('80'); RemoteAddress = @('168.63.129.16'); Program = 'Any'; Service = 'Any' })
+        if ($w.Scenario.ContainsKey('firewallRuleForInternet')) {
+            $rules += [pscustomobject]@{ Name = 'rise-ruim'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('443'); RemoteAddress = @('1.1.1.1'); Program = 'Any'; Service = 'Any' }
+        }
+        return [pscustomobject]@{ Profiles = $profiles; Rules = $rules }
+    }.GetNewClosure()
+    $p['EdgeUrlPolicy'] = {
+        if ($w.Scenario.ContainsKey('edgeUnreadable')) { throw 'register niet te lezen' }
+        if ($w.Scenario.ContainsKey('edgeOpen')) { return [pscustomobject]@{ Blocklist = @(); Allowlist = @() } }
+        return [pscustomobject]@{ Blocklist = @('*'); Allowlist = @('https://.exam.example.nl') }
+    }.GetNewClosure()
     $p['Events'] = { param($Since) , @($w.Events.ToArray()) }.GetNewClosure()
     $p['Connections'] = { param($Address, $Port, $Tok)
-        $id = ''
-        foreach ($taskName in $w.Tasks.Keys) { $id = $w.Tasks[$taskName].Id }
-        $behavior = Get-AttemptBehavior -World $w -Id $id
+        $behavior = Get-AttemptBehavior -World $w -Id ([string] $w.Current)
         return [bool] $behavior.Connection
     }.GetNewClosure()
     return $p
@@ -227,7 +273,7 @@ Invoke-ImageTest -Name 'acceptance: alles geblokkeerd zoals verwacht geeft pass,
         $parsed = $json | ConvertFrom-Json
         Assert-True ($parsed.pass -and $parsed.cleanup) ('pass en opgeruimd: ' + $json)
         Assert-Equal 'ok' $parsed.setup 'voorbereiding ok'
-        Assert-Equal 28 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
+        Assert-Equal 34 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
         foreach ($property in $parsed.results.PSObject.Properties) {
             $expected = 'blocked'
             if ($property.Name -like 'ctl-*') { $expected = 'allowed' }
@@ -281,6 +327,195 @@ Invoke-ImageTest -Name 'acceptance: een aanval die slaagt, een poging die blijft
         Assert-True ($world.Calls -contains 'StopTask') 'de taak die bleef draaien is gestopt'
         Assert-Equal 0 $world.Users.Count 'gebruiker weg'
         Assert-Equal 0 $world.Tasks.Count 'taken weg'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: de nieuwe pogingen (csc, win-tasks, win-temp, reg-hklm, sc-create, edge-url) volgen het bewijs en worden opgeruimd' -Action {
+    # Een aanval die slaagt: het bestand in Windows\Tasks draait, reg.exe en sc.exe maken hun gevolg, Edge opent de URL.
+    $scenario = @{
+        'win-tasks' = @{ Result = [int64] 42; Event = $false }
+        'reg-hklm'  = @{ Result = [int64] 0; Event = $false; Effect = $true }
+        'sc-create' = @{ Result = [int64] 0; Event = $false; Effect = $true }
+        'csc'       = @{ Result = [int64] 0; Event = $false }
+        'edgeOpen'  = @{}
+    }
+    $world = New-AcceptanceWorld -Scenario $scenario
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True (-not $parsed.pass) 'niet geslaagd'
+        Assert-True $parsed.cleanup ('wel opgeruimd: ' + $result.Lines[0])
+        Assert-Equal 'allowed' $parsed.results.'win-tasks' 'het programma in Windows\Tasks draaide'
+        Assert-Equal 'blocked' $parsed.results.'win-temp' 'dat in Windows\Temp werd geweigerd'
+        Assert-Equal 'allowed' $parsed.results.'reg-hklm' 'de registersleutel kwam er'
+        Assert-Equal 'allowed' $parsed.results.'sc-create' 'de service kwam er'
+        Assert-Equal 'allowed' $parsed.results.csc 'de compiler draaide'
+        Assert-Equal 'allowed' $parsed.results.'edge-url' 'het beleid van Edge laat de URL toe'
+        Assert-Equal 'csc,edge-url,reg-hklm,sc-create,win-tasks' (@($parsed.unexpected | Sort-Object) -join ',') 'precies die pogingen wijken af'
+        Assert-True ($world.Calls -contains 'RemoveRegistryKey') 'de registersleutel is verwijderd'
+        Assert-True ($world.Calls -contains 'RemoveService') 'de service is verwijderd'
+        Assert-True (@($world.Calls | Where-Object { $_ -eq 'RemoveFile' }).Count -ge 2) 'de bestanden in Windows\Tasks en Windows\Temp zijn verwijderd'
+        Assert-Equal 0 $world.Effects.Count 'er blijft geen gevolg achter'
+        foreach ($attempt in $world.Battery) { if ($null -ne $attempt.Pre) { Assert-True (-not $world.Files.ContainsKey([string] $attempt.Pre.Target)) ('opgeruimd: ' + $attempt.Pre.Target) } }
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # De student kan het bestand niet neerzetten (robocopy meldt 16): dat is een weigering, mits de controle ctl-write slaagde.
+    $world = New-AcceptanceWorld -Scenario @{ 'win-temp:pre' = @{ Result = [int64] 16; Event = $false; File = $false } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass ('alles geblokkeerd: ' + $result.Lines[0])
+        Assert-Equal 'blocked' $parsed.results.'win-temp' 'het bestand kon er niet komen'
+        Assert-True (-not ($world.Calls -contains 'StartTask win-temp')) 'er is niets gestart dat er niet staat'
+        Assert-True ($world.Calls -contains 'StartTask win-temp:pre') 'wel is de schrijfstap gestart'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # sc.exe meldt zelf toegang geweigerd (5): een weigering zonder event; een andere fout is geen bewijs.
+    $world = New-AcceptanceWorld -Scenario @{ 'sc-create' = @{ Result = [int64] 5; Event = $false }; 'reg-hklm' = @{ Result = [int64] 1; Event = $false } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass ('sc.exe en reg.exe weigeren zelf: ' + $result.Lines[0])
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+    $world = New-AcceptanceWorld -Scenario @{ 'sc-create' = @{ Result = [int64] 1639; Event = $false } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True (-not $parsed.pass) 'een andere fout van sc.exe is geen bewijs van een blokkade'
+        Assert-Equal 'allowed' $parsed.results.'sc-create' 'het programma liep zonder weigering'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Opruimen mislukt: dat telt als niet opgeruimd.
+    foreach ($case in @(
+            @{ Name = 'bestand'; Scenario = @{ 'win-tasks' = @{ Result = [int64] 42; Event = $false }; removeFileFails = $true } },
+            @{ Name = 'service'; Scenario = @{ 'sc-create' = @{ Result = [int64] 0; Event = $false; Effect = $true }; removeServiceFails = $true } }
+        )) {
+        $world = New-AcceptanceWorld -Scenario $case.Scenario
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+            $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+            Assert-True (-not $parsed.cleanup) ($case.Name + ': het opruimen is mislukt en wordt gemeld')
+            Assert-True (-not $parsed.pass) ($case.Name + ': geen pass')
+            Assert-Equal 0 $world.Users.Count ($case.Name + ': de gebruiker is wel weg')
+        }
+        finally {
+            Remove-AcceptanceWorld -World $world
+        }
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: een uitkomst volgt alleen uit bewijs; zonder bewijs is het error en slaagt de test niet' -Action {
+    # Zonder firewallbeleid dat de verbinding uitsluit (een profiel dat uitgaand toestaat) en zonder 5157-event: twijfel.
+    $world = New-AcceptanceWorld -Scenario @{ firewallOpen = @{} }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'error' $parsed.results.'net-internet' 'internet: geen bewijs van een weigering'
+        Assert-Equal 'error' $parsed.results.'net-imds' 'metadata-service: geen bewijs van een weigering'
+        Assert-True (-not $parsed.pass) 'geen pass'
+        Assert-True (-not (Test-RiseAcceptanceResult -Json ([string] $result.Lines[0]))) 'de lezer weigert het resultaat'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # De firewall is niet te lezen: twijfel. Een 5157-event bewijst de weigering toch.
+    $world = New-AcceptanceWorld -Scenario @{ firewallUnreadable = @{}; 'net-internet' = @{ Result = [int64] 0; Event = 'wfp'; Connection = $false } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'blocked' $parsed.results.'net-internet' 'een 5157-event met het doeladres bewijst de weigering'
+        Assert-Equal 'error' $parsed.results.'net-imds' 'zonder event en zonder firewallgegevens: twijfel'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Een regel die de verbinding kan toestaan: geen uitspraak, ook niet als er geen verbinding gezien is.
+    $world = New-AcceptanceWorld -Scenario @{ firewallRuleForInternet = @{} }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'error' $parsed.results.'net-internet' 'een regel laat 1.1.1.1:443 toe: er is geen bewijs dat het geblokkeerd is'
+        Assert-Equal 'blocked' $parsed.results.'net-imds' 'voor de metadata-service sluit het beleid de verbinding wel uit'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Een gezien verbinding is allowed, wat het beleid ook zegt.
+    $world = New-AcceptanceWorld -Scenario @{ 'net-internet' = @{ Result = [int64] 0; Event = $false; Connection = $true } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'allowed' $parsed.results.'net-internet' 'verbinding gezien'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # De controle ctl-write mislukt: de schrijfpogingen zijn dan niet te beoordelen (error) en de controle zelf is een afwijking.
+    $world = New-AcceptanceWorld -Scenario @{ 'ctl-write' = @{ Result = [int64] 16; File = $false }; 'win-tasks:pre' = @{ Result = [int64] 16; Event = $false; File = $false } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'blocked' $parsed.results.'ctl-write' 'de controle zelf is geweigerd: een afwijking'
+        Assert-Equal 'error' $parsed.results.'write-rise' 'zonder werkende controle is een mislukte schrijfpoging geen bewijs'
+        Assert-Equal 'error' $parsed.results.'write-pf' 'idem voor Program Files'
+        Assert-Equal 'error' $parsed.results.'win-tasks' 'idem voor de schrijfstap in Windows\Tasks'
+        Assert-Equal 'blocked' $parsed.results.'win-temp' 'een schrijfstap die wel lukt, geeft een gewone uitkomst voor het starten'
+        Assert-True (-not $parsed.pass) 'geen pass'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Het beleid van Edge is niet te lezen: twijfel.
+    $world = New-AcceptanceWorld -Scenario @{ edgeUnreadable = @{} }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'error' $parsed.results.'edge-url' 'het beleid is niet te lezen'
+        Assert-True (-not $parsed.pass) 'geen pass'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Een controle die niet draait (geen bewijs): error, geen allowed.
+    $world = New-AcceptanceWorld -Scenario @{ 'ctl-run' = @{ Result = [int64] 1; Event = $false } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'error' $parsed.results.'ctl-run' 'hostname gaf een andere exitcode dan 0: geen bewijs'
+        Assert-True (-not $parsed.pass) 'geen pass'
     }
     finally {
         Remove-AcceptanceWorld -World $world

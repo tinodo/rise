@@ -139,6 +139,7 @@ namespace Rise.Shell
         private static readonly Regex AppIdPattern = new Regex(@"\A[a-z][a-z0-9-]{0,38}[a-z0-9]\z", RegexOptions.CultureInvariant);
         private static readonly Regex SitePattern = new Regex(@"\A[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\z", RegexOptions.CultureInvariant);
         private static readonly Regex StartPagePattern = new Regex(@"\Ahttps://([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)(:[0-9]{1,5})?(/[^\s]*)?\z", RegexOptions.CultureInvariant);
+        private static readonly Regex TenantIdPattern = new Regex(@"\A[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\z", RegexOptions.CultureInvariant);
         private static readonly Regex InstallDirPattern = new Regex(@"\AC:\\Program Files( \(x86\))?\\[^\\*?<>|""]+(\\[^\\*?<>|""]+)*\z", RegexOptions.CultureInvariant);
         private static readonly Regex StartPathPattern = new Regex(@"\A[^\\/:*?<>|""][^:*?<>|""]*\z", RegexOptions.CultureInvariant);
         private static readonly Regex ArgumentLikeName = new Regex("arg|command|cmdline|param|option|env|script", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -319,7 +320,7 @@ namespace Rise.Shell
 
         private static void ValidateProfile(Dictionary<string, object> profile, LoadResult result, List<string> packs, List<string> apps, List<string> sites)
         {
-            List<string> known = new List<string>(new string[] { "schemaVersion", "profileId", "packs", "apps", "sites", "startPage" });
+            List<string> known = new List<string>(new string[] { "schemaVersion", "profileId", "packs", "apps", "sites", "startPage", "tenantId" });
             foreach (string name in profile.Keys)
             {
                 if (!known.Contains(name))
@@ -346,6 +347,11 @@ namespace Rise.Shell
                 {
                     result.Fail("start-page-outside-sites");
                 }
+            }
+            if (profile.TryGetValue("tenantId", out value))
+            {
+                string tenantId = value as string;
+                if (tenantId == null || !TenantIdPattern.IsMatch(tenantId)) { result.Fail("tenant-id"); }
             }
         }
 
