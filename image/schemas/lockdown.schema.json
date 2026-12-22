@@ -1,0 +1,179 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Gegevens van de lockdown (image/policy/lockdown.json)",
+  "description": "Image/build/vm/Lockdown.ps1 leest dit bestand van C:\\RISE-build\\policy\\lockdown.json. Elk punt heeft een reden, een bron en een bewijsstatus. De bron mag alleen leeg zijn bij de status AANNAME; dat controleren het script en de tests, niet dit schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "description", "appx", "oneDrive", "services", "features", "capabilities", "audit", "eventLogs", "cleanup"],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "description": { "type": "string", "minLength": 1, "maxLength": 1500 },
+    "appx": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["remove", "keep"],
+      "properties": {
+        "remove": { "$ref": "#/definitions/itemList" },
+        "keep": { "$ref": "#/definitions/itemList" }
+      }
+    },
+    "oneDrive": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uninstall", "defaultUser"],
+      "properties": {
+        "uninstall": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["setupPaths", "arguments", "reason", "source", "evidence"],
+          "properties": {
+            "setupPaths": {
+              "description": "Paden onder de Windows-map; het eerste bestaande bestand wordt gebruikt.",
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]+(\\\\[A-Za-z0-9._-]+)*$" }
+            },
+            "arguments": { "type": "string", "pattern": "^(/[A-Za-z]+)( /[A-Za-z]+)*$" },
+            "reason": { "$ref": "#/definitions/reason" },
+            "source": { "$ref": "#/definitions/source" },
+            "evidence": { "$ref": "#/definitions/evidence" }
+          }
+        },
+        "defaultUser": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hive", "runValues"],
+          "properties": {
+            "hive": {
+              "description": "Pad van het gebruikersbestand van het standaardprofiel, relatief aan de systeemschijf.",
+              "type": "string",
+              "pattern": "^Users\\\\Default\\\\NTUSER\\.DAT$"
+            },
+            "runValues": {
+              "type": "array",
+              "maxItems": 20,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["key", "name", "reason", "source", "evidence"],
+                "properties": {
+                  "key": { "type": "string", "pattern": "^Software\\\\[A-Za-z0-9._\\\\-]+$" },
+                  "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" },
+                  "reason": { "$ref": "#/definitions/reason" },
+                  "source": { "$ref": "#/definitions/source" },
+                  "evidence": { "$ref": "#/definitions/evidence" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "services": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["disable", "keep"],
+      "properties": {
+        "disable": { "$ref": "#/definitions/itemList" },
+        "keep": { "$ref": "#/definitions/itemList" }
+      }
+    },
+    "features": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["disable", "keep"],
+      "properties": {
+        "disable": { "$ref": "#/definitions/itemList" },
+        "keep": { "$ref": "#/definitions/itemList" }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["remove", "keep"],
+      "properties": {
+        "remove": { "$ref": "#/definitions/itemList" },
+        "keep": { "$ref": "#/definitions/itemList" }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checks", "decisions"],
+      "properties": {
+        "checks": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "name", "forbiddenValue", "reason", "source", "evidence"],
+            "properties": {
+              "key": { "type": "string", "pattern": "^SOFTWARE\\\\[A-Za-z0-9._\\\\-]+$" },
+              "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" },
+              "forbiddenValue": { "type": "integer" },
+              "reason": { "$ref": "#/definitions/reason" },
+              "source": { "$ref": "#/definitions/source" },
+              "evidence": { "$ref": "#/definitions/evidence" }
+            }
+          }
+        },
+        "decisions": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "decision", "reason", "source", "evidence"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+              "decision": { "type": "string", "minLength": 1, "maxLength": 100 },
+              "reason": { "$ref": "#/definitions/reason" },
+              "source": { "$ref": "#/definitions/source" },
+              "evidence": { "$ref": "#/definitions/evidence" }
+            }
+          }
+        }
+      }
+    },
+    "eventLogs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clear", "keep"],
+      "properties": {
+        "clear": { "$ref": "#/definitions/itemList" },
+        "keep": { "$ref": "#/definitions/itemList" }
+      }
+    },
+    "cleanup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tempFilePatterns", "keep"],
+      "properties": {
+        "tempFilePatterns": { "$ref": "#/definitions/itemList" },
+        "keep": { "$ref": "#/definitions/itemList" }
+      }
+    }
+  },
+  "definitions": {
+    "evidence": { "enum": ["BRON", "AFGELEID", "ANECDOTE", "AANNAME"] },
+    "reason": { "type": "string", "minLength": 1, "maxLength": 400 },
+    "source": { "type": "string", "maxLength": 400 },
+    "itemList": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "reason", "source", "evidence"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "reason": { "$ref": "#/definitions/reason" },
+          "source": { "$ref": "#/definitions/source" },
+          "evidence": { "$ref": "#/definitions/evidence" }
+        }
+      }
+    }
+  }
+}

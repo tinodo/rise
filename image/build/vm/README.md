@@ -7,7 +7,7 @@ Deze map heeft de scripts die op de build-VM draaien. `Install-Payload.ps1`, `In
 | `shell` | `Build-Shell.ps1` | compileert de RISE-shell naar `C:\Program Files\RISE\Shell\RiseShell.exe` |
 | `policy` | `Build-Policy.ps1` | bouwt `C:\RISE\policy\` zoals de eerste start het verwacht |
 | `firstboot` | `Install-FirstBoot.ps1` | registreert de taak `RISE First Boot` |
-| `lockdown` | `Lockdown.ps1` | stub; de eigenaar van de instellingen vervangt hem |
+| `lockdown` | `Lockdown.ps1` | haalt apps weg, deinstalleert OneDrive, zet WebClient en enkele onderdelen uit, ruimt op, verwijdert `C:\RISE-build` en schrijft `C:\RISE\state\lockdown.json` (zie `image/policy/lockdown.md`) |
 
 Alles is Windows PowerShell 5.1 en alleen ASCII. Zonder `-Apply` is elk script een plan: het leest en controleert, schrijft op wat het zou doen en wijzigt niets. Een fout geeft afsluitcode 1 en een korte regel `FOUT: <code>: <uitleg>`.
 
@@ -22,6 +22,8 @@ Het sjabloon (`image/bicep/image-template.bicep`) maakt van elke stap een PowerS
 ```
 
 Dat is een wijziging van de eigenaar van `image/bicep` en `ImageBuild.Lib.ps1`. Tot dan bouwt een echte build geen beleid; de eerste start faalt dan met `appcontrol` (zie `image/payload/README.md`).
+
+De lockdown dekt zich daartegen in: zonder `-Apply` en zonder `-Plan` voert `Lockdown.ps1` uit zodra `C:\RISE-build\policy\lockdown.json` bestaat en er geen `-DataPath` is. Het voorstel hierboven werkt dus ook: de lockdown kent `-Apply` en de automodus. Voor `shell`, `policy` en `firstboot` geldt dat niet.
 
 ## Build-Shell.ps1
 
@@ -144,7 +146,7 @@ Fouten van de generators (bijvoorbeeld een aanvulling die de toets weigert, of e
 
 ## Lockdown.ps1
 
-Een stub: schrijft `lockdown: nog niet gebouwd` en geeft afsluitcode 0, ook met `-Apply`. De eigenaar van de instellingen vervangt hem. De echte lockdown is de laatste stap voor sysprep; `image/build/README.md` vraagt hem `C:\RISE-build` te verwijderen (ook `config.json` en `work\`).
+De laatste stap voor sysprep: `Lockdown.ps1 [-Apply | -Plan] [-Root C:\RISE] [-StagingRoot C:\RISE-build] [-DataPath <bestand>]`. De gegevens staan in `image/policy/lockdown.json` (het manifest zet ze neer als `C:\RISE-build\policy\lockdown.json`). Het script verwijdert apps, OneDrive, WebClient en enkele onderdelen, ruimt tijdelijke bestanden en logboeken op, maakt `C:\RISE\state` en `C:\RISE\logs` leeg (`logs` krijgt rechten voor alleen SYSTEM en beheerders, zoals het runtime-contract vraagt), verwijdert als allerlaatste `C:\RISE-build` (dus ook `config.json` en `work\`) en schrijft dan `C:\RISE\state\lockdown.json`. Er komt geen herstart en WinRM blijft aan. Uitvoeren weigert zonder beheerder en zonder `C:\RISE\build-info.json`. Alles staat in `image/policy/lockdown.md`.
 
 ## De configuratie op de VM
 
@@ -154,7 +156,7 @@ De configuratie komt niet vanzelf op de VM. `New-ImageManifest` neemt hem op als
 
 | Bestand | Wat |
 |---|---|
-| `image/tests/Test-BuildPolicy.vm.ps1` | `Build-Policy.ps1` met de echte generators en bronnen in een tijdelijke map, voor beide modi en voor de fouten; de firewallregels; de scan van de map Windows (met een nep-scan: een nieuwe map wordt een uitzondering, een gedekte map niet); het contract met `apply-profile.ps1` (plan-modus); de stappen na de pakketten (bestaan, ASCII, Windows PowerShell 5.1); `Build-Shell.ps1`, `Install-FirstBoot.ps1` en `Lockdown.ps1`. ConfigCI is niet nodig: een nep-compiler en een nep-scan vervangen hem. |
+| `image/tests/Test-BuildPolicy.vm.ps1` | `Build-Policy.ps1` met de echte generators en bronnen in een tijdelijke map, voor beide modi en voor de fouten; de firewallregels; de scan van de map Windows (met een nep-scan: een nieuwe map wordt een uitzondering, een gedekte map niet); het contract met `apply-profile.ps1` (plan-modus); de stappen na de pakketten (bestaan, ASCII, Windows PowerShell 5.1); `Build-Shell.ps1`, `Install-FirstBoot.ps1` en de weigering van `Lockdown.ps1` buiten een build-VM. ConfigCI is niet nodig: een nep-compiler en een nep-scan vervangen hem. De lockdown heeft eigen tests (`Test-Lockdown.vm.ps1`, `Test-LockdownData.ps1`, `live/Live-Lockdown-Inventory.vm.ps1`). |
 | `image/tests/Test-Manifest.ps1` | onder meer de regel voor `config.json` in het manifest |
 | `image/tests/BuildPolicyHelpers.ps1` | de nagemaakte build-VM en de haken, gedeeld door de test en de live test |
 | `image/tests/live/Live-BuildPolicy.vm.ps1` | alleen op de runner: bouwt de shell en het testpakket echt (csc), draait `Build-Policy.ps1 -Apply` met ConfigCI, laadt de uitkomst in **auditmodus** met CiTool en verwijdert hem, en laat `apply-profile.ps1` de boom lezen |
@@ -193,9 +195,9 @@ Een lokale meting met ConfigCI (werkplek): `-ScriptFileNames` geeft voor een `.p
 ## Wat het contract niet dekt
 
 - **De aanroep met `-Apply`.** Zie hierboven: het sjabloon roept de stappen nu zonder `-Apply` aan.
-- **`state\` en `logs\`.** `image/payload/README.md` zegt dat de build lege mappen `state\` en `logs\` klaarzet, met `logs\` alleen voor beheerders. Geen van de stappen doet dat. Het hoort bij de lockdown of bij een eigen stap.
+- **`state\` en `logs\`.** `image/payload/README.md` zegt dat de build lege mappen `state\` en `logs\` klaarzet, met `logs\` alleen voor beheerders. `Lockdown.ps1` doet dat: het controleert dat `state\` leeg is, maakt `logs\` leeg of aan en zet er rechten op voor alleen SYSTEM en beheerders. Geen van de andere stappen doet het.
 - **`C:\RISE\vendor\`.** De agent-MSI en de boot loader-MSI komen niet in deze ronde in het image: de test-VM wordt niet geregistreerd. Open punt voor de ronde waarin de registratie getest wordt.
-- **Verwijderen van `C:\RISE-build`.** `config.json`, de scripts en de tussenbestanden staan daar tot de lockdown ze verwijdert.
+- **Verwijderen van `C:\RISE-build`.** `config.json`, de scripts en de tussenbestanden staan daar tot de lockdown ze verwijdert. `Lockdown.ps1` doet dat als laatste actie (drie pogingen; een mislukking laat de build falen).
 - **COM-objecten van pakketten.** De lijst met toegestane COM-objecten voor een aanvulling is leeg; een pakket met `comObjects` faalt.
 - **Platformonderdelen.** Zolang `platform-signers.json` onopgeloste onderdelen heeft, kan alleen een auditbouw slagen. De eerste echte build is dus een auditbouw.
 - **Niet gemeten op een echte build-VM:** de duur van de scan met ConfigCI (vooral bij een pakket met veel bestanden), de aanwezigheid van ConfigCI en de voorbeeldbeleiden van Windows op de Windows 11-image, en of de hashregels van de scripts (op de bytes met LF zoals ze uit GitHub komen) kloppen met wat PowerShell bij de controle berekent. Dat meten de proeven 2 en 3.

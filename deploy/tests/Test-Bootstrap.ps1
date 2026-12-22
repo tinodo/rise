@@ -1691,6 +1691,46 @@ Invoke-RiseTest -Name 'B21: OIDC subject requires complete immutable configurati
             -Type 'FederatedSubject' `
             -Identifier 'fic-rise-azure-proof'
     ).action 'numeric override must match the read repository IDs'
+
+    $acceptedOverrides = @(
+        @{
+            Name = 'numeric'
+            Immutable = $true
+            Subject = 'repo:owner@271/repository@314:environment:azure-proof'
+        },
+        @{
+            Name = 'names'
+            Immutable = $false
+            Subject = 'repo:owner/repository:environment:azure-proof'
+        }
+    )
+    foreach ($case in $acceptedOverrides) {
+        Reset-FakeBootstrapCloud
+        $global:RISE_FAKE.GitHubOidc['use_immutable_subject'] = $case.Immutable
+        $plan = Read-Plan -Run (Invoke-BootstrapScript `
+            -PlanName "oidc-override-$($case.Name)-ok.json" `
+            -FederatedSubject $case.Subject)
+        Assert-Equal 0 @(
+            $plan.items | Where-Object { $_.type -eq 'FederatedSubject' }
+        ).Count "a correct $($case.Name) override is accepted"
+        Assert-Equal 1 @(
+            $plan.items | Where-Object {
+                $_.type -eq 'FederatedCredential' -and
+                $_.action -eq 'create'
+            }
+        ).Count "the credential is planned with the $($case.Name) override"
+    }
+
+    Reset-FakeBootstrapCloud
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'oidc-override-names-immutable.json' `
+        -FederatedSubject 'repo:owner/repository:environment:azure-proof')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'FederatedSubject' `
+            -Identifier 'fic-rise-azure-proof'
+    ).action 'a subject with names alone never matches an immutable repository'
 }
 
 Invoke-RiseTest -Name 'B22: identity observations are keyed by resource ID and assignment scope' -Action {

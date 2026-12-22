@@ -487,13 +487,18 @@ $path = Join-Path $OutputDirectory 'RiseShell.exe'
         $none = @(& $installFirstBoot -Root $environment.Root)
         Assert-Equal 1 $global:LASTEXITCODE 'zonder Install-FirstBootTask.ps1 een fout'
 
-        # Lockdown: een stub die alleen een regel schrijft.
-        foreach ($apply in $false, $true) {
-            $global:LASTEXITCODE = 1
-            $line = if ($apply) { @(& $lockdown -Apply) } else { @(& $lockdown) }
-            Assert-Equal 0 $global:LASTEXITCODE 'Lockdown geeft afsluitcode 0'
-            Assert-Equal 'lockdown: nog niet gebouwd' (@($line) -join '') 'en schrijft deze regel'
+        # Lockdown is het echte script (Test-Lockdown.vm.ps1 toetst het uitgebreid). Hier alleen het contract met de stappen:
+        # -Apply weigert zonder beheerder en buiten een build-VM, en raakt dan niets aan.
+        $lockdownData = Join-Path $imageRoot 'policy\lockdown.json'
+        $refusal = ''
+        try {
+            $null = @(& $lockdown -Apply -Root $environment.Root -StagingRoot $environment.BuildRoot -DataPath $lockdownData -Provider @{ IsElevated = { $false } })
         }
+        catch {
+            $refusal = $_.Exception.Message
+        }
+        Assert-True ($refusal -match 'Uitvoeren geweigerd') 'Lockdown -Apply weigert zonder beheerder en buiten een build-VM'
+        Assert-True ((Get-Content -LiteralPath $lockdown -Raw) -notmatch 'nog niet gebouwd') 'Lockdown is geen stub meer'
     }
     finally { Remove-Environment $environment }
 }

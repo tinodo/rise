@@ -688,6 +688,61 @@ switch ($mode) {
     }
 }
 
+Invoke-RiseTest -Name 'Common: geen PowerShell-bestand leest een variabele met een onbekend drive-voorvoegsel' -Action {
+    # PowerShell reads "repo:$name:environment" as the variable $name:environment
+    # in the drive "name". That drive does not exist, so the text silently loses
+    # the value. Write ${name} or use -f. The drives and scopes that exist pass.
+    $knownDrives = @(
+        'env', 'global', 'script', 'local', 'private', 'using',
+        'variable', 'function', 'alias'
+    )
+    $files = @(
+        Get-ChildItem `
+            -LiteralPath $script:RepositoryRoot `
+            -Recurse -File -Include '*.ps1', '*.psm1' |
+            Where-Object { $_.FullName -notmatch '[\\/](\.git|bin|obj)[\\/]' }
+    )
+    Assert-True -Condition ($files.Count -gt 20) `
+        -Message 'de scan vindt de PowerShell-bestanden'
+    $problems = [System.Collections.Generic.List[string]]::new()
+    foreach ($file in $files) {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+            $file.FullName, [ref] $tokens, [ref] $errors)
+        if ($errors.Count -gt 0) {
+            continue
+        }
+        $qualified = $ast.FindAll({
+            param($item)
+            $item -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                $item.VariablePath.IsDriveQualified
+        }, $true)
+        foreach ($node in $qualified) {
+            $drive = $node.VariablePath.DriveName.ToLowerInvariant()
+            if ($knownDrives -notcontains $drive) {
+                $problems.Add((
+                    '{0}:{1}' -f @(
+                        $file.FullName.Substring($script:RepositoryRoot.Length),
+                        $node.Extent.StartLineNumber
+                    )))
+            }
+        }
+    }
+    Assert-True -Condition ($problems.Count -eq 0) `
+        -Message ('variabele met onbekend drive-voorvoegsel in: ' + ($problems -join ', '))
+
+    $sample = [System.Management.Automation.Language.Parser]::ParseInput(
+        '"repo:$GitHubRepository:environment:$script:Name"', [ref] $null, [ref] $null)
+    $sampleNodes = @($sample.FindAll({
+        param($item)
+        $item -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            $item.VariablePath.IsDriveQualified -and
+            $knownDrives -notcontains $item.VariablePath.DriveName.ToLowerInvariant()
+    }, $true))
+    Assert-Equal 1 $sampleNodes.Count 'de scan herkent de bedoelde fout in een voorbeeldtekst'
+}
+
 Get-TestCounts | ConvertTo-Json -Compress
 }
 finally {
