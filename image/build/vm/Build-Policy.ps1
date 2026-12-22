@@ -10,7 +10,8 @@
 #   C:\Program Files\RISE\Shell\RiseShell.exe   de gecompileerde shell (stap 'shell')
 # Uitvoer: C:\RISE\policy\ (zie image/build/vm/README.md voor de boom en de vorm van manifest.json).
 # -Root en -BuildRoot verleggen de twee mappen, -ShellDirectory de map van de shell, -LibPath de modules van de
-# runtime. -Compiler en -Scanner zijn haken voor tests: ze vervangen ConvertFrom-CIPolicy en de scan van ConfigCI.
+# runtime. -Compiler, -Scanner en -FolderScanner zijn haken voor tests: ze vervangen ConvertFrom-CIPolicy, de scan van
+# ConfigCI en de scan van de map Windows (Get-RiseWritableWindowsFolders).
 [CmdletBinding()]
 param(
     [switch] $Apply,
@@ -23,7 +24,8 @@ param(
     [string] $ConfigPath = (Join-Path $BuildRoot 'config.json'),
     [switch] $AllowSkeleton,
     [scriptblock] $Compiler,
-    [scriptblock] $Scanner
+    [scriptblock] $Scanner,
+    [scriptblock] $FolderScanner
 )
 
 $ErrorActionPreference = 'Stop'
@@ -203,6 +205,76 @@ function New-PackFirewallRules {
 
 # --- Stappen ------------------------------------------------------------------------------------------------------------
 
+function ConvertTo-PlainObject {
+    # Maakt van de uitkomst van ConvertFrom-Json (PSCustomObject en arrays) geordende woordenboeken en arrays, zodat
+    # ConvertTo-JsonText ze in dezelfde volgorde kan schrijven.
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $map = [ordered]@{}
+        foreach ($property in $Value.PSObject.Properties) { $map[[string] $property.Name] = ConvertTo-PlainObject -Value $property.Value }
+        return $map
+    }
+    if ($Value -is [System.Array]) {
+        $list = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $Value) { [void] $list.Add((ConvertTo-PlainObject -Value $item)) }
+        return , $list.ToArray()
+    }
+    return $Value
+}
+
+function Add-WritableFolders {
+    # De scan van de map Windows op deze build-VM (na de installatie van de pakketten): een map waarin gebruikers kunnen
+    # schrijven en die nog geen uitzondering op de regel voor Windows is, komt als uitzondering op pad in het gekopieerde
+    # applocker.json. Zo dekt het beleid ook mappen die software op dit image heeft gemaakt. Is er niets nieuws, dan blijft
+    # het bestand een kopie van de bron. Geeft het aantal gevonden en toegevoegde mappen terug.
+    param([string] $PolicyRoot, [scriptblock] $Scanner, [string] $LibPath)
+    $targetPath = Join-Path $PolicyRoot 'applocker\applocker.json'
+    if ($null -ne $Scanner) { $found = @(& $Scanner) }
+    else {
+        Import-Module -Name (Join-Path $LibPath 'RiseAppControl.psm1') -Force -Global -DisableNameChecking -ErrorAction Stop
+        $found = @((Get-RiseWritableWindowsFolders).Folders)
+    }
+    $document = [System.IO.File]::ReadAllText($targetPath) | ConvertFrom-Json
+    $windowsFolder = Get-Member2 $document 'windowsFolder' $null
+    $covered = @(@(Get-Member2 $windowsFolder 'pathExceptions' @()) | ForEach-Object { ([string] $_.path).TrimEnd('*') })
+    $candidates = New-Object System.Collections.Generic.List[object]
+    foreach ($folder in $found) {
+        $relative = ([string] $folder.Relative).TrimEnd('\')
+        if ($relative -cnotmatch '\A%WINDIR%\\[^*?<>|"]+\z' -or $relative.Contains('..')) { throw ('writable-folder-invalid: ' + $relative + ' is geen map onder %WINDIR% die als pad-uitzondering kan.') }
+        $isCovered = $false
+        foreach ($cover in $covered) {
+            if (($relative + '\').StartsWith($cover, [System.StringComparison]::OrdinalIgnoreCase)) { $isCovered = $true; break }
+        }
+        if (-not $isCovered) { [void] $candidates.Add([pscustomobject]@{ Relative = $relative; Rights = [string] (Get-Member2 $folder 'Rights' '') }) }
+    }
+    # Alleen de bovenste nieuwe mappen: een uitzondering op X\* dekt ook alles onder X.
+    $kept = New-Object System.Collections.Generic.List[object]
+    foreach ($item in @($candidates | Sort-Object -Property @{ Expression = { $_.Relative.ToLowerInvariant() } })) {
+        $isBelow = $false
+        foreach ($other in $kept) {
+            if (($item.Relative + '\').StartsWith(($other.Relative + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { $isBelow = $true; break }
+        }
+        if (-not $isBelow) { [void] $kept.Add($item) }
+    }
+    if ($kept.Count -gt 500) { throw ('writable-folders-many: de scan vond ' + $kept.Count + ' nieuwe beschrijfbare mappen onder Windows; dat is geen normaal image.') }
+    if ($kept.Count -gt 0) {
+        $plain = ConvertTo-PlainObject -Value $document
+        foreach ($item in $kept) {
+            $rights = $item.Rights
+            if ($rights.Length -gt 120) { $rights = $rights.Substring(0, 120) }
+            $note = 'Gevonden door de scan tijdens de bouw'
+            if ($rights -ne '') { $note = $note + ': ' + $rights }
+            $plain['windowsFolder']['pathExceptions'] = @($plain['windowsFolder']['pathExceptions']) + , ([ordered]@{ path = ($item.Relative + '\*'); evidence = 'gemeten'; source = @('meting-bouw'); note = ($note + '.') })
+        }
+        Write-TextFile -Path $targetPath -Text ((ConvertTo-JsonText -Value $plain) + "`n")
+        # Dezelfde lezer als de eerste start: wat die niet kan lezen, laat de build mislukken.
+        Import-Module -Name (Join-Path $LibPath 'RiseAppControl.psm1') -Force -Global -DisableNameChecking -ErrorAction Stop
+        $null = Get-RiseAppLockerXml -PolicyRoot $PolicyRoot -Apps @()
+    }
+    return [pscustomobject]@{ Found = $found.Count; Added = $kept.Count; Folders = @($kept | ForEach-Object { $_.Relative }) }
+}
+
 function Invoke-BuildPolicy {
     $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
     $buildFull = [System.IO.Path]::GetFullPath($BuildRoot).TrimEnd('\')
@@ -294,6 +366,7 @@ function Invoke-BuildPolicy {
 
     if (-not $Apply) {
         foreach ($relative in $outputs) { Write-Line ('PLAN: ' + (Join-Path $policyRoot $relative)) }
+        Write-Line 'PLAN: de map Windows wordt gescand op mappen waarin gebruikers kunnen schrijven; wat nog geen uitzondering is, komt in applocker\applocker.json.'
         Write-Line 'PLAN: de modules en bronnen zijn gelezen en de pakketten gecontroleerd; er is niets geschreven.'
         return
     }
@@ -346,6 +419,8 @@ function Invoke-BuildPolicy {
     # 6. AppLocker en firewall: de vaste gegevens kopieren, de regels van de pakketten maken
     New-Item -ItemType Directory -Path (Join-Path $policyRoot 'applocker') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $sourceRoot 'applocker\applocker.json') -Destination (Join-Path $policyRoot 'applocker\applocker.json') -Force
+    $folderScan = Add-WritableFolders -PolicyRoot $policyRoot -Scanner $FolderScanner -LibPath $LibPath
+    Write-Line ('- AppLocker: de scan van de map Windows vond ' + $folderScan.Found + ' beschrijfbare map(pen), ' + $folderScan.Added + ' nog geen uitzondering in applocker.json' + $(if ($folderScan.Added -gt 0) { ' (nu toegevoegd: ' + (($folderScan.Folders | Select-Object -First 10) -join ', ') + ')' } else { '' }))
     New-Item -ItemType Directory -Path (Join-Path $policyRoot 'firewall\packs') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $sourceRoot 'firewall\base.json') -Destination (Join-Path $policyRoot 'firewall\base.json') -Force
     foreach ($item in $packs) {

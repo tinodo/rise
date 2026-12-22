@@ -352,12 +352,13 @@ try {
         Assert-Throws -Action { Get-RiseAppControlPlatformSigners -Path $incomplete } -Pattern 'onvolledig' -Message 'een onvolledige ondertekenaar'
     }
 
-    Invoke-ImageTest -Name 'Verbodslijst: bron, geen versiegrens, niet cmd, powershell of pwsh, en de bekende omzeilprogramma''s' -Action {
+    Invoke-ImageTest -Name 'Verbodslijst: bron, geen versiegrens, niet cmd, powershell, pwsh of de compilers csc, vbc en jsc, en de bekende omzeilprogramma''s' -Action {
         $list = Get-RiseAppControlBlockList
         Assert-True ($list.SourceUrl -like 'https://learn.microsoft.com/*applications-that-can-bypass-appcontrol') 'de bron is de pagina van Learn'
         Assert-True ($list.SourceDate -match '^\d{4}-\d{2}-\d{2}$') 'de leesdatum staat erbij'
         $names = @($list.FileNames | ForEach-Object { $_.ToLowerInvariant() })
-        foreach ($forbidden in 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll') {
+        # De bouw en de aanvalstest gebruiken csc, vbc en jsc als SYSTEM; voor studenten staan ze in applocker.json.
+        foreach ($forbidden in 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll', 'csc.exe', 'vbc.exe', 'jsc.exe') {
             Assert-True ($names -notcontains $forbidden) "$forbidden hoort niet in de verbodslijst van het apparaat"
         }
         foreach ($expected in 'msbuild.exe', 'mshta.exe', 'wscript.exe', 'cscript.exe', 'bash.exe', 'wsl.exe', 'installutil.exe', '.net host', 'wmic.exe') {
@@ -376,6 +377,11 @@ try {
         $shell = Join-Path $workspace 'block-shell.json'
         Set-Content -LiteralPath $shell -Encoding UTF8 -Value '{ "schemaVersion": 1, "entries": [ { "fileName": "PowerShell.exe" } ] }'
         Assert-Throws -Action { Get-RiseAppControlBlockList -Path $shell } -Pattern 'hoort niet in de verbodslijst' -Message 'powershell in de lijst'
+        foreach ($compiler in 'csc.exe', 'VBC.EXE', 'jsc.exe') {
+            $compilerList = Join-Path $workspace ('block-' + $compiler + '.json')
+            Set-Content -LiteralPath $compilerList -Encoding UTF8 -Value ('{ "schemaVersion": 1, "entries": [ { "fileName": "' + $compiler + '" } ] }')
+            Assert-Throws -Action { Get-RiseAppControlBlockList -Path $compilerList } -Pattern 'hoort niet in de verbodslijst' -Message "$compiler in de lijst"
+        }
     }
 
     Invoke-ImageTest -Name 'Verbodsbasis: een Deny-regel per programma, voor alle versies en alleen voor gebruikersmodus' -Action {
@@ -502,6 +508,9 @@ try {
             @{ Code = 'com-alles'; Edit = { param($d) Add-PolicyComSetting $d 'AllHostIds' 'AllKeys' 'true' } }
             @{ Code = 'com-niet-in-lijst'; Edit = { param($d) Add-PolicyComSetting $d 'WSH' '{00000000-0000-0000-0000-000000000202}' 'true' } }
             @{ Code = 'com-onbekende-sleutel'; Edit = { param($d) Add-PolicyComSetting $d 'WSH' 'Scripting.FileSystemObject' 'true' } }
+            @{ Code = 'com-onbekende-provider'; Edit = { param($d) Add-PolicyComSetting $d 'Onbekend' '{00000000-0000-0000-0000-000000000201}' 'true' } }
+            @{ Code = 'com-onbekende-provider'; Edit = { param($d) Add-PolicyComSetting $d 'powershell' '{00000000-0000-0000-0000-000000000201}' 'true' } }
+            @{ Code = 'com-onbekende-provider'; Edit = { param($d) Add-PolicyComSetting $d 'PolicyInfoX' 'AllKeys' 'true' } }
             @{ Code = 'pad-schrijfbaar'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FilePath = ($userFolder + '\tool.exe') } } }
             @{ Code = 'pad-schrijfbaar'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FilePath = 'C:\Temp\tool.exe' } } }
             @{ Code = 'pad-schrijfbaar'; Edit = { param($d) Add-PolicyFileRule $d 'Allow' @{ ID = 'ID_ALLOW_T1'; FilePath = 'C:\ProgramData\Demo\*' } } }
@@ -535,6 +544,52 @@ try {
         Assert-Throws -Action { Test-RiseAppControlSupplemental -Xml '<nietxml' -ThrowOnError } -Pattern 'geweigerd' -Message 'ongeldige XML met -ThrowOnError'
         $broken = Test-RiseAppControlSupplemental -Xml '<nietxml'
         Assert-True (-not $broken.IsValid) 'ongeldige XML wordt geweigerd'
+    }
+
+    Invoke-ImageTest -Name 'COM in een aanvulling: zonder lijst geldt "geen COM-object" en alleen de providers van Learn zijn toegestaan' -Action {
+        # De vaste lijst van de module is leeg; een aanroeper die geen lijst meegeeft, krijgt dus geen COM.
+        $comPack = @{} + $demoPack
+        $comPack['comObjects'] = @($comObject)
+        $output = Join-Path $workspace 'pack-com-default.xml'
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $comPack -BasePolicyId $baseGuid -OutputPath $output -Inventory $packInventory } `
+            -Pattern 'niet in de vaste lijst' -Message 'een pakket met comObjects en zonder lijst wordt geweigerd'
+        Assert-True (-not (Test-Path -LiteralPath $output)) 'er blijft geen bestand achter'
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $comPack -BasePolicyId $baseGuid -OutputPath $output -Inventory $packInventory -AllowedComObjects @() } `
+            -Pattern 'niet in de vaste lijst' -Message 'ook met een lege lijst'
+        $emptyList = & (Get-Module RiseAppControlPolicy) { $script:AllowedComObjects }
+        Assert-Equal 0 @($emptyList).Count 'de vaste lijst van de module is leeg'
+
+        # De toets op een aanvulling die COM toestaat, zonder lijst en met een lege lijst.
+        $withCom = Test-RiseAppControlSupplemental -Path $supplementalPath -ExpectedBasePolicyId $baseGuid
+        Assert-True (-not $withCom.IsValid) 'zonder lijst geweigerd'
+        Assert-True (@($withCom.Errors | Where-Object { $_ -like 'com-niet-in-lijst:*' }).Count -ge 1) 'met de code com-niet-in-lijst'
+        $emptyListLint = Test-RiseAppControlSupplemental -Path $supplementalPath -AllowedComObjects @() -ExpectedBasePolicyId $baseGuid
+        Assert-True (-not $emptyListLint.IsValid) 'met een lege lijst geweigerd'
+        $listed = Test-RiseAppControlSupplemental -Path $supplementalPath -AllowedComObjects @($comObject) -ExpectedBasePolicyId $baseGuid
+        Assert-True $listed.IsValid ('met het object in de lijst geaccepteerd: ' + ($listed.Errors -join '; '))
+
+        # Een aanvulling zonder COM is zonder lijst geldig.
+        $plain = New-RisePackSupplemental -Pack $demoPack -BasePolicyId $baseGuid -OutputPath (Join-Path $workspace 'pack-plain.xml') -Inventory $packInventory
+        Assert-True (Test-RiseAppControlSupplemental -Path $plain.Path -ExpectedBasePolicyId $baseGuid).IsValid 'een aanvulling zonder COM is geldig, zonder lijst'
+
+        # Providers: elke provider van Learn mag, een andere schrijfwijze of een andere naam niet.
+        $providers = & (Get-Module RiseAppControlPolicy) { $script:ComProviders }
+        Assert-Equal 'AllHostIds,IE,MSI,PowerShell,VBA,WSH' ($providers -join ',') 'de providers van Learn, op ASCII-volgorde'
+        foreach ($provider in $providers) {
+            $doc = New-Object System.Xml.XmlDocument
+            $doc.LoadXml((Get-Content -LiteralPath $plain.Path -Raw))
+            Add-PolicyComSetting $doc $provider $comObject 'true'
+            $result = Test-RiseAppControlSupplemental -Xml $doc.OuterXml -AllowedComObjects @($comObject)
+            Assert-True $result.IsValid ("provider $provider met een object uit de lijst: " + ($result.Errors -join '; '))
+        }
+        foreach ($provider in 'allhostids', 'Powershell', 'WScript', 'Registry', '') {
+            $doc = New-Object System.Xml.XmlDocument
+            $doc.LoadXml((Get-Content -LiteralPath $plain.Path -Raw))
+            Add-PolicyComSetting $doc $provider $comObject 'true'
+            $result = Test-RiseAppControlSupplemental -Xml $doc.OuterXml -AllowedComObjects @($comObject)
+            Assert-True (-not $result.IsValid) "provider '$provider' wordt geweigerd"
+            Assert-True (@($result.Errors | Where-Object { $_ -like 'com-onbekende-provider:*' }).Count -ge 1) "provider '$provider' geeft com-onbekende-provider"
+        }
     }
 
     Invoke-ImageTest -Name 'Aanvulling: de toets staat een pad onder Program Files toe en een COM-verbod is alleen een waarschuwing' -Action {

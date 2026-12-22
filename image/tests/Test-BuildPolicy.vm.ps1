@@ -141,6 +141,66 @@ Invoke-ImageTest -Name 'Build-Policy -Apply (audit): de boom van het runtime-con
     finally { Remove-Environment $environment }
 }
 
+Invoke-ImageTest -Name 'Build-Policy -Apply: de scan van de map Windows voegt een nieuwe beschrijfbare map toe aan applocker.json en laat mappen met een uitzondering met rust' -Action {
+    $environment = New-BuildPolicyEnvironment
+    try {
+        Import-Module -Name (Join-Path $environment.Lib 'RiseAppControl.psm1') -Force -Global -DisableNameChecking
+        $source = [System.IO.File]::ReadAllText((Join-Path $imageRoot 'policy\applocker\applocker.json'))
+        $sourceData = $source | ConvertFrom-Json
+        $hooks = New-BuildPolicyHooks
+        $hooks.State.WritableFolders = @(
+            [pscustomobject]@{ Relative = '%WINDIR%\Temp\sub'; Rights = 'Users: FullControl' }
+            [pscustomobject]@{ Relative = '%WINDIR%\Vendor\Cache\Deep'; Rights = 'Users: CreateFiles' }
+            [pscustomobject]@{ Relative = '%WINDIR%\Vendor\Cache'; Rights = 'Users: Modify' }
+            [pscustomobject]@{ Relative = '%WINDIR%\Andere'; Rights = '' }
+        )
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        Assert-True ($result.Text -match 'de scan van de map Windows vond 4 beschrijfbare map\(pen\), 2 nog geen uitzondering') 'de uitvoer noemt wat gevonden en wat nieuw is'
+        Assert-Equal 1 $hooks.State.FolderScans 'een scan'
+        $stagedPath = Join-Path $environment.Policy 'applocker\applocker.json'
+        Assert-Ascii -Path $stagedPath -Name 'applocker.json'
+        Assert-True (-not ([System.IO.File]::ReadAllText($stagedPath).Contains("`r"))) 'applocker.json heeft LF als regeleinde'
+        $staged = Read-Json $stagedPath
+        $paths = @($staged.windowsFolder.pathExceptions | ForEach-Object { [string] $_.path })
+        $sourcePaths = @($sourceData.windowsFolder.pathExceptions | ForEach-Object { [string] $_.path })
+        Assert-Equal ($sourcePaths.Count + 2) $paths.Count 'twee uitzonderingen erbij: de bovenste nieuwe mappen'
+        Assert-Equal ($sourcePaths -join '|') ((@($paths | Select-Object -First $sourcePaths.Count)) -join '|') 'de bestaande uitzonderingen staan er nog in dezelfde volgorde'
+        Assert-Equal '%WINDIR%\Andere\*|%WINDIR%\Vendor\Cache\*' ((@($paths | Select-Object -Last 2)) -join '|') 'de nieuwe uitzonderingen op pad, gesorteerd en zonder de submap'
+        $added = @($staged.windowsFolder.pathExceptions | Select-Object -Last 2)
+        foreach ($entry in $added) {
+            Assert-Equal 'gemeten' ([string] $entry.evidence) 'evidence'
+            Assert-Equal 'meting-bouw' (@($entry.source) -join ',') 'bron'
+        }
+        Assert-True (([string] $added[1].note).Contains('Users: Modify')) 'de rechten staan in de toelichting'
+        Assert-Equal ($sourceData.toolRules.tools.Count) $staged.toolRules.tools.Count 'de hulpprogramma''s zijn niet veranderd'
+        Assert-Equal (($sourceData.bronnen.PSObject.Properties.Name) -join ',') (($staged.bronnen.PSObject.Properties.Name) -join ',') 'de bronnen zijn niet veranderd'
+        $xml = Get-RiseAppLockerXml -PolicyRoot $environment.Policy -Apps @()
+        Assert-True ($xml.Contains('Path="%WINDIR%\Vendor\Cache\*"')) 'de generator maakt er een uitzondering op de regel voor Windows van'
+
+        $one = Get-TreeHashes -Path $environment.Policy
+        $again = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
+        Assert-Equal 0 $again.Exit ('tweede keer: ' + $again.Text)
+        $two = Get-TreeHashes -Path $environment.Policy
+        foreach ($key in $one.Keys) { Assert-Equal $one[$key] $two[$key] "ongewijzigd: $key" }
+
+        # Een map buiten Windows of met .. in de naam laat de build mislukken, en een gedekte map doet niets.
+        foreach ($case in @(@{ Relative = 'C:\Elders\Map'; Pattern = 'writable-folder-invalid' }, @{ Relative = '%WINDIR%\a..b'; Pattern = 'writable-folder-invalid' })) {
+            $badHooks = New-BuildPolicyHooks
+            $badHooks.State.WritableFolders = @([pscustomobject]@{ Relative = $case.Relative; Rights = '' })
+            $bad = Invoke-BuildPolicyScript -Environment $environment -Hooks $badHooks -Apply
+            Assert-Equal 1 $bad.Exit ('een ongeldige map stopt de build: ' + $case.Relative)
+            Assert-True ($bad.Text -match $case.Pattern) ('de melding noemt de reden: ' + $bad.Text)
+        }
+        $quietHooks = New-BuildPolicyHooks
+        $quietHooks.State.WritableFolders = @([pscustomobject]@{ Relative = '%WINDIR%\Temp'; Rights = 'Users: FullControl' }, [pscustomobject]@{ Relative = '%WINDIR%\System32\Tasks\Mozilla'; Rights = '' })
+        $quiet = Invoke-BuildPolicyScript -Environment $environment -Hooks $quietHooks -Apply
+        Assert-Equal 0 $quiet.Exit ('gedekte mappen: ' + $quiet.Text)
+        Assert-Equal $source ([System.IO.File]::ReadAllText($stagedPath)) 'zonder nieuwe mappen is applocker.json een kopie van de bron'
+    }
+    finally { Remove-Environment $environment }
+}
+
 Invoke-ImageTest -Name 'Build-Policy -Apply: een tweede keer geeft precies dezelfde bestanden' -Action {
     $environment = New-BuildPolicyEnvironment
     try {

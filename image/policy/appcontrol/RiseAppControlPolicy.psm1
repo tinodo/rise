@@ -51,6 +51,11 @@ $script:ScrrunObjects = @(
 # Providers zoals Learn ze noemt, in de volgorde van de ASCII-waarden.
 $script:ComProviders = @('AllHostIds', 'IE', 'MSI', 'PowerShell', 'VBA', 'WSH')
 
+# De vaste lijst met COM-objecten die een pakket mag vragen (pack.comObjects). De lijst is leeg: een pakket mag geen
+# COM-object toestaan. Een object komt hier pas na een besluit en met een bron. Een aanroeper kan een andere lijst
+# meegeven met -AllowedComObjects (de tests doen dat); zonder die parameter geldt deze lijst.
+$script:AllowedComObjects = @()
+
 # Programma's die een pakket nooit mag toestaan (ontwerp, par. 6), naast de verbodslijst.
 $script:ShellAndScriptHostNames = @(
     'cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll', 'powershell_ise.exe', 'wscript.exe', 'cscript.exe',
@@ -527,7 +532,11 @@ function Add-RiseCiComSetting {
 function Get-RiseAppControlBlockList {
     <#
     .SYNOPSIS
-    Leest block-list.json en controleert de afspraken: geen versiegrens, geen jokertekens en niet cmd, powershell of pwsh.
+    Leest block-list.json en controleert de afspraken: geen versiegrens, geen jokertekens en niet cmd, powershell, pwsh, csc, vbc of jsc.
+    .DESCRIPTION
+    cmd.exe, powershell.exe en pwsh.exe zijn nodig voor SYSTEM, Run Command en de extensies. csc.exe, vbc.exe en jsc.exe (de
+    compilers van .NET Framework) zijn nodig voor de bouw en voor de aanvalstest, die ze als SYSTEM gebruiken. Studenten worden
+    voor al deze programma's door AppLocker geweigerd (applocker.json).
     #>
     [CmdletBinding()]
     param([string] $Path)
@@ -536,13 +545,13 @@ function Get-RiseAppControlBlockList {
     if ([int] (Get-RiseOptionalProperty $data 'schemaVersion' 0) -ne 1) { throw 'block-list.json: onbekende schemaVersion.' }
     $entries = @(Get-RiseOptionalProperty $data 'entries' @())
     if ($entries.Count -eq 0) { throw 'block-list.json: de lijst is leeg.' }
-    $keepOut = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll')
+    $keepOut = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll', 'csc.exe', 'vbc.exe', 'jsc.exe')
     $seen = @{}
     foreach ($entry in $entries) {
         $name = [string] (Get-RiseOptionalProperty $entry 'fileName' '')
         if ([string]::IsNullOrWhiteSpace($name)) { throw 'block-list.json: een regel zonder fileName.' }
         if ($name -match '[\*\?]') { throw "block-list.json: jokerteken in $name" }
-        if ($keepOut -contains $name.ToLowerInvariant()) { throw "block-list.json: $name hoort niet in de verbodslijst van het apparaat (het systeem heeft het nodig; studenten worden door AppLocker geweigerd)." }
+        if ($keepOut -contains $name.ToLowerInvariant()) { throw "block-list.json: $name hoort niet in de verbodslijst van het apparaat (het systeem, de bouw of de aanvalstest heeft het nodig; studenten worden door AppLocker geweigerd)." }
         foreach ($property in $entry.PSObject.Properties) {
             if ($property.Name -match '(?i)version|versie|max|min') { throw "block-list.json: $name heeft een versiegrens ($($property.Name))." }
         }
@@ -1073,7 +1082,9 @@ function New-RisePackSupplemental {
     Een aanvulling kan alleen toestaan. De regels volgen de bestanden van het pakket: FilePublisher (uitgever en
     bestandsnaam) waar het bestand is ondertekend, anders Hash. Nooit een regel op de hele uitgever. Elke DLL
     van een applicatie krijgt een regel, want applicatiecontrole beoordeelt elke geladen DLL. De startbestanden
-    en kindprocessen van het pakket moeten een regel hebben. COM alleen voor de objecten in pack.comObjects.
+    en kindprocessen van het pakket moeten een regel hebben. COM alleen voor de objecten in pack.comObjects, en
+    alleen als ze in de vaste lijst staan (-AllowedComObjects; zonder die parameter de lijst van de module, en die is
+    leeg: een pakket met comObjects wordt dan geweigerd).
     Het resultaat gaat door Test-RiseAppControlSupplemental; een weigering is een fout.
     #>
     [CmdletBinding(DefaultParameterSetName = 'InstallDir')]
@@ -1104,12 +1115,12 @@ function New-RisePackSupplemental {
     if ($missing.Count -gt 0) { throw "Pakket ${packName}: geen regel voor het startbestand of kindproces: $($missing -join ', ')" }
 
     $comObjects = @(Get-RiseOptionalProperty $Pack 'comObjects' @())
+    # Zonder -AllowedComObjects geldt de vaste lijst van de module; die is leeg.
+    if ($null -eq $AllowedComObjects) { $AllowedComObjects = @($script:AllowedComObjects) }
+    $allowedList = @($AllowedComObjects | ForEach-Object { ConvertTo-RiseGuidText -Value $_ })
     foreach ($com in $comObjects) {
         $normalized = ConvertTo-RiseGuidText -Value ([string] $com)
-        if ($null -ne $AllowedComObjects) {
-            $allowedList = @($AllowedComObjects | ForEach-Object { ConvertTo-RiseGuidText -Value $_ })
-            if ($allowedList -notcontains $normalized) { throw "Pakket ${packName}: COM-object $normalized staat niet in de vaste lijst." }
-        }
+        if ($allowedList -notcontains $normalized) { throw "Pakket ${packName}: COM-object $normalized staat niet in de vaste lijst." }
     }
 
     $doc = New-RiseCiSkeletonDocument -Kind Supplemental
@@ -1161,9 +1172,11 @@ function Test-RiseAppControlSupplemental {
     .DESCRIPTION
     Geeft een object met IsValid, Errors en Warnings terug (elke regel begint met een code). Geweigerd worden: de
     opties 13, 14 en 18 en elke andere optie die een aanvulling niet kent, COM voor alle objecten (AllKeys),
-    een pad buiten Program Files, een regel op de hele uitgever, een regel op alleen een bestandsnaam of met een
-    jokerteken, een verboden programma (shell, scripthost, verbodslijst), regels voor kernelmodus, een Deny-regel
-    (een aanvulling kan alleen toestaan), AppSettings en ondertekenaars van beleid.
+    een COM-object dat niet in de vaste lijst staat (-AllowedComObjects; zonder die parameter de lijst van de module,
+    en die is leeg), een COM-instelling met een provider die Learn niet noemt, een pad buiten Program Files, een regel
+    op de hele uitgever, een regel op alleen een bestandsnaam of met een jokerteken, een verboden programma (shell,
+    scripthost, verbodslijst), regels voor kernelmodus, een Deny-regel (een aanvulling kan alleen toestaan),
+    AppSettings en ondertekenaars van beleid.
     Met -ExpectedBasePolicyId moet de aanvulling bij dat basisbeleid horen.
     #>
     [CmdletBinding(DefaultParameterSetName = 'Path')]
@@ -1224,14 +1237,18 @@ function Test-RiseAppControlSupplemental {
                 }
             }
 
-            $allowedCom = $null
-            if ($null -ne $AllowedComObjects) { $allowedCom = @($AllowedComObjects | ForEach-Object { ConvertTo-RiseGuidText -Value $_ }) }
+            # Zonder -AllowedComObjects geldt de vaste lijst van de module; die is leeg, dus geen enkel COM-object.
+            if ($null -eq $AllowedComObjects) { $AllowedComObjects = @($script:AllowedComObjects) }
+            $allowedCom = @($AllowedComObjects | ForEach-Object { ConvertTo-RiseGuidText -Value $_ })
             foreach ($setting in (Get-RiseCiNodes -Context $root -XPath 'ci:Settings/ci:Setting')) {
                 $provider = $setting.GetAttribute('Provider')
                 $key = $setting.GetAttribute('Key')
                 $valueName = $setting.GetAttribute('ValueName')
                 if ($provider -eq 'PolicyInfo') { continue }
                 if ($valueName -ne 'EnterpriseDefinedClsId') { $errors.Add("instelling-onbekend: onbekende instelling $provider/$key/$valueName."); continue }
+                if ($script:ComProviders -cnotcontains $provider) {
+                    $errors.Add("com-onbekende-provider: de COM-instelling $key heeft de provider '$provider'; Learn kent alleen " + ($script:ComProviders -join ', ') + '.')
+                }
                 $valueNode = Get-RiseCiNode -Context $setting -XPath 'ci:Value/ci:Boolean'
                 $valueText = if ($null -ne $valueNode) { $valueNode.InnerText.Trim().ToLowerInvariant() } else { '' }
                 if ($key -eq 'AllKeys') {
@@ -1246,7 +1263,7 @@ function Test-RiseAppControlSupplemental {
                 elseif ($valueText -ne 'true') {
                     $errors.Add("com-waarde: de waarde van $key is niet true of false.")
                 }
-                elseif ($null -ne $allowedCom -and $allowedCom -notcontains (ConvertTo-RiseGuidText -Value $key)) {
+                elseif ($allowedCom -notcontains (ConvertTo-RiseGuidText -Value $key)) {
                     $errors.Add("com-niet-in-lijst: COM-object $key staat niet in de vaste lijst.")
                 }
             }
