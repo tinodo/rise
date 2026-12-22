@@ -624,11 +624,45 @@ function Read-RiseAppLockerData {
     if ($mode -ne 'exceptions' -and $mode -ne 'deny') { throw "applocker.json: toolRules.mode is '$mode'; verwacht exceptions of deny." }
     $list = @(Get-RiseValue $tools 'tools' @())
     if ($list.Count -eq 0) { throw 'applocker.json: de lijst met hulpprogramma''s is leeg.' }
+
+    # Waar een gegeven vandaan komt: de sleutels in bronnen, en hoe het is vastgesteld.
+    $sourceKeys = @()
+    $sources = Get-RiseValue $data 'bronnen' $null
+    if ($null -ne $sources) { $sourceKeys = @($sources.PSObject.Properties | ForEach-Object { [string] $_.Name }) }
+    $evidenceKinds = @('gemeten', 'afgeleid', 'richtlijn', 'derde')
+    $macroPattern = '^(%WINDIR%|%SYSTEM32%)\\'
+
     foreach ($tool in $list) {
-        foreach ($property in @('file', 'binaryName', 'productName')) {
-            if ([string]::IsNullOrWhiteSpace([string] (Get-RiseValue $tool $property ''))) { throw "applocker.json: een hulpprogramma mist $property." }
+        $file = [string] (Get-RiseValue $tool 'file' '')
+        if ([string]::IsNullOrWhiteSpace($file)) { throw 'applocker.json: een hulpprogramma mist file.' }
+        $toolPaths = @(Get-RiseValue $tool 'paths' @())
+        $binaryName = [string] (Get-RiseValue $tool 'binaryName' '')
+        if ($binaryName -eq '' -and $toolPaths.Count -eq 0) { throw "applocker.json: $file heeft geen binaryName en geen paths." }
+        if ($binaryName -ne '' -and [string]::IsNullOrWhiteSpace([string] (Get-RiseValue $tool 'productName' ''))) { throw "applocker.json: $file mist productName." }
+        if ($binaryName -match '\\|/') { throw "applocker.json: $file heeft een pad als binaryName; gebruik de originele bestandsnaam." }
+        foreach ($toolPath in $toolPaths) {
+            $text = [string] $toolPath
+            if ($text -notmatch $macroPattern -or $text -match '[\*\?]|\.\.') { throw "applocker.json: $file heeft het pad '$text'; verwacht een volledig pad onder %WINDIR% of %SYSTEM32%, zonder jokerteken." }
         }
-        if ([string] $tool.binaryName -match '\\|/' ) { throw "applocker.json: $($tool.file) heeft een pad als binaryName; gebruik de originele bestandsnaam." }
+        $origin = [string] (Get-RiseValue $tool 'origin' '')
+        if ($sourceKeys.Count -gt 0 -and ($origin -eq '' -or $sourceKeys -notcontains $origin)) { throw "applocker.json: $file heeft origin '$origin', dat niet in bronnen staat." }
+        $evidence = [string] (Get-RiseValue $tool 'evidence' '')
+        if ($sourceKeys.Count -gt 0 -and $evidenceKinds -cnotcontains $evidence) { throw "applocker.json: $file heeft evidence '$evidence'; verwacht gemeten, afgeleid, richtlijn of derde." }
+    }
+
+    # Mappen onder de map Windows waarin gebruikers kunnen schrijven: uitzonderingen op de toestemmingsregel voor Windows.
+    foreach ($folder in @(Get-RiseValue $windows 'pathExceptions' @())) {
+        $folderPath = [string] (Get-RiseValue $folder 'path' '')
+        if ($folderPath -notmatch $macroPattern -or $folderPath -match '\.\.' -or $folderPath -notmatch '\\\*$' -or $folderPath.TrimEnd('*') -match '[\*\?]') {
+            throw "applocker.json: windowsFolder.pathExceptions heeft het pad '$folderPath'; verwacht een map onder %WINDIR% of %SYSTEM32% die op \* eindigt, zonder ander jokerteken."
+        }
+        $evidence = [string] (Get-RiseValue $folder 'evidence' '')
+        if ($evidenceKinds -cnotcontains $evidence) { throw "applocker.json: de map $folderPath heeft evidence '$evidence'; verwacht gemeten, afgeleid, richtlijn of derde." }
+        $folderSources = @(Get-RiseValue $folder 'source' @())
+        if ($folderSources.Count -eq 0) { throw "applocker.json: de map $folderPath heeft geen source." }
+        foreach ($source in $folderSources) {
+            if ($sourceKeys -notcontains [string] $source) { throw "applocker.json: de map $folderPath noemt de bron '$source', die niet in bronnen staat." }
+        }
     }
     return $data
 }
@@ -667,7 +701,8 @@ function Add-RiseAlPublisherCondition {
 }
 
 function Add-RiseAlRule {
-    # Een regel: Kind is Path, Publisher of Hash. $Exceptions is een lijst met objecten { Publisher; Product; Binary }.
+    # Een regel: Kind is Path, Publisher of Hash. $Exceptions is een lijst met objecten { Publisher; Product; Binary }
+    # (een uitzondering op uitgever en originele bestandsnaam) of { Path } (een uitzondering op een pad of een map).
     param(
         [Parameter(Mandatory)] [System.Xml.XmlNode] $Collection,
         [Parameter(Mandatory)] [ValidateSet('Path', 'Publisher', 'Hash')] [string] $Kind,
@@ -709,7 +744,12 @@ function Add-RiseAlRule {
     if (@($Exceptions).Count -gt 0) {
         $exceptionsElement = Add-RiseAlElement -Parent $rule -Name 'Exceptions'
         foreach ($exception in $Exceptions) {
-            Add-RiseAlPublisherCondition -Parent $exceptionsElement -Publisher $exception.Publisher -Product $exception.Product -Binary $exception.Binary
+            if ($null -ne $exception.PSObject.Properties['Path']) {
+                [void] (Add-RiseAlElement -Parent $exceptionsElement -Name 'FilePathCondition' -Attributes ([ordered]@{ Path = [string] $exception.Path }))
+            }
+            else {
+                Add-RiseAlPublisherCondition -Parent $exceptionsElement -Publisher $exception.Publisher -Product $exception.Product -Binary $exception.Binary
+            }
         }
     }
 }
@@ -720,6 +760,135 @@ function ConvertTo-RiseAlHashData {
     if ($text -match '^0[xX]') { $text = $text.Substring(2) }
     if ($text -notmatch '^[0-9A-Fa-f]{64}$') { throw "Een AppLocker-bestandshash is een SHA-256 van 64 hex-tekens: $Hash" }
     return ('0x' + $text.ToUpperInvariant())
+}
+
+function Expand-RiseAlMacro {
+    # Vervangt de macro's %WINDIR% en %SYSTEM32% van AppLocker door het pad op deze machine. Een ander pad blijft staan.
+    param([Parameter(Mandatory)] [string] $Path)
+    $windows = $env:SystemRoot
+    if ([string]::IsNullOrEmpty($windows)) { $windows = $env:WINDIR }
+    if ([string]::IsNullOrEmpty($windows)) { $windows = 'C:\Windows' }
+    $windows = $windows.TrimEnd('\')
+    if ($Path.StartsWith('%WINDIR%', [System.StringComparison]::OrdinalIgnoreCase)) { return ($windows + $Path.Substring(8)) }
+    if ($Path.StartsWith('%SYSTEM32%', [System.StringComparison]::OrdinalIgnoreCase)) { return ($windows + '\System32' + $Path.Substring(10)) }
+    return $Path
+}
+
+function Get-RiseWritableWindowsFolders {
+    <#
+    .SYNOPSIS
+    Zoekt de mappen onder de map Windows waarin gewone gebruikers bestanden of mappen kunnen maken. Alleen lezen.
+    .DESCRIPTION
+    Leest de ACL van elke map onder -Root (standaard de map Windows). Een map telt als beschrijfbaar als Users, Authenticated
+    Users, Everyone of INTERACTIVE het recht heeft om bestanden te maken of gegevens toe te voegen (CreateFiles of
+    AppendData, dus ook Write, Modify en FullControl) in een toegangsregel die voor de map zelf geldt, en geen verbodsregel voor
+    dezelfde groep dat recht weghaalt. Een regel die alleen voor wat eronder staat geldt (InheritOnly) telt niet voor de map zelf;
+    de mappen eronder krijgen hem wel en worden zelf getoetst. Een koppelpunt wordt niet gevolgd. -Skip noemt mappen direct
+    onder -Root die worden overgeslagen. Het resultaat heeft Root, Scanned, Unreadable (mappen waarvan de ACL of de inhoud niet
+    te lezen was) en Folders (Path, Relative met %WINDIR%, Principals en Rights). Er wordt niets gewijzigd.
+    #>
+    [CmdletBinding()]
+    param(
+        [string] $Root,
+        [string[]] $Skip = @()
+    )
+    if ([string]::IsNullOrEmpty($Root)) { $Root = $env:SystemRoot }
+    if ([string]::IsNullOrEmpty($Root)) { $Root = $env:WINDIR }
+    $Root = $Root.TrimEnd('\')
+    $windows = $env:SystemRoot
+    if ([string]::IsNullOrEmpty($windows)) { $windows = $env:WINDIR }
+
+    $names = @{ 'S-1-5-32-545' = 'Users'; 'S-1-5-11' = 'Authenticated Users'; 'S-1-1-0' = 'Everyone'; 'S-1-5-4' = 'INTERACTIVE' }
+    $writeBits = [int] ([System.Security.AccessControl.FileSystemRights]::CreateFiles -bor [System.Security.AccessControl.FileSystemRights]::AppendData)
+    $inheritOnly = [System.Security.AccessControl.PropagationFlags]::InheritOnly
+    $skipNames = @{}
+    foreach ($name in $Skip) { $skipNames[([string] $name).ToLowerInvariant()] = $true }
+    $accessSections = [System.Security.AccessControl.AccessControlSections]::Access
+    $aclExtensions = 'System.IO.FileSystemAclExtensions' -as [type]
+
+    # Een 32-bits proces op 64-bits Windows ziet SysWOW64 als System32. Voor de toegang tot schijf gaat System32 dan via SysNative;
+    # in het resultaat blijft het pad System32.
+    $nativePrefix = ''
+    $displayPrefix = ''
+    if ((-not [Environment]::Is64BitProcess) -and [Environment]::Is64BitOperatingSystem -and -not [string]::IsNullOrEmpty($windows)) {
+        $displayPrefix = $windows.TrimEnd('\') + '\System32'
+        $nativePrefix = $windows.TrimEnd('\') + '\SysNative'
+    }
+
+    $folders = New-Object System.Collections.Generic.List[object]
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($Root)
+    $scanned = 0
+    $unreadable = 0
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+        $scanned++
+        $disk = $current
+        if ($displayPrefix -ne '' -and $current.StartsWith($displayPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and ($current.Length -eq $displayPrefix.Length -or $current[$displayPrefix.Length] -eq '\')) {
+            $disk = $nativePrefix + $current.Substring($displayPrefix.Length)
+        }
+        try {
+            if ($PSVersionTable.PSEdition -eq 'Core') {
+                if ($null -ne $aclExtensions) { $acl = $aclExtensions::GetAccessControl((New-Object System.IO.DirectoryInfo($disk)), $accessSections) }
+                else { $acl = Get-Acl -LiteralPath $disk -ErrorAction Stop }
+            }
+            else {
+                $acl = (New-Object System.IO.DirectoryInfo($disk)).GetAccessControl($accessSections)
+            }
+            $allowed = @{}
+            $denied = @{}
+            foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+                $sid = $rule.IdentityReference.Value
+                if (-not $names.ContainsKey($sid)) { continue }
+                if (($rule.PropagationFlags -band $inheritOnly) -ne 0) { continue }
+                $bits = [int] $rule.FileSystemRights
+                if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny) {
+                    $denied[$sid] = [int] $(if ($denied.ContainsKey($sid)) { $denied[$sid] } else { 0 }) -bor $bits
+                }
+                else {
+                    $allowed[$sid] = [int] $(if ($allowed.ContainsKey($sid)) { $allowed[$sid] } else { 0 }) -bor $bits
+                }
+            }
+            $hits = New-Object System.Collections.Generic.List[string]
+            foreach ($sid in @($allowed.Keys | Sort-Object)) {
+                $effective = $allowed[$sid]
+                if ($denied.ContainsKey($sid)) { $effective = $effective -band (-bnot $denied[$sid]) }
+                if (($effective -band $writeBits) -ne 0) {
+                    $parts = New-Object System.Collections.Generic.List[string]
+                    $full = [int] [System.Security.AccessControl.FileSystemRights]::FullControl
+                    $modify = [int] [System.Security.AccessControl.FileSystemRights]::Modify
+                    if (($effective -band $full) -eq $full) { $parts.Add('FullControl') }
+                    elseif (($effective -band $modify) -eq $modify) { $parts.Add('Modify') }
+                    else {
+                        if (($effective -band [int] [System.Security.AccessControl.FileSystemRights]::CreateFiles) -ne 0) { $parts.Add('CreateFiles') }
+                        if (($effective -band [int] [System.Security.AccessControl.FileSystemRights]::AppendData) -ne 0) { $parts.Add('AppendData') }
+                    }
+                    $hits.Add($names[$sid] + ': ' + ($parts -join '+'))
+                }
+            }
+            if ($hits.Count -gt 0) {
+                $relative = $current
+                if (-not [string]::IsNullOrEmpty($windows) -and $current.StartsWith($windows, [System.StringComparison]::OrdinalIgnoreCase)) { $relative = '%WINDIR%' + $current.Substring($windows.Length) }
+                $folders.Add([pscustomobject]@{ Path = $current; Relative = $relative; Principals = @($hits | ForEach-Object { ($_ -split ':')[0] }); Rights = ($hits -join ' ; ') })
+            }
+        }
+        catch {
+            $unreadable++
+        }
+        try {
+            foreach ($child in [System.IO.Directory]::GetDirectories($disk)) {
+                $attributes = [System.IO.File]::GetAttributes($child)
+                if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $name = [System.IO.Path]::GetFileName($child)
+                if ($current -eq $Root -and $skipNames.ContainsKey($name.ToLowerInvariant())) { continue }
+                $stack.Push($current.TrimEnd('\') + '\' + $name)
+            }
+        }
+        catch {
+            $unreadable++
+        }
+    }
+    return [pscustomobject]@{ Root = $Root; Scanned = $scanned; Unreadable = $unreadable; Folders = @($folders.ToArray() | Sort-Object Path) }
 }
 
 function Test-RiseAlNameMatch {
@@ -750,9 +919,10 @@ function Find-RiseAlToolOverlap {
         [Parameter(Mandatory)] [object[]] $Tools
     )
     foreach ($tool in $Tools) {
+        $toolBinary = [string] (Get-RiseValue $tool 'binaryName' '')
+        if ($toolBinary -eq '') { continue }
         if (-not (Test-RiseAlNameMatch -A $Publisher -B $ToolPublisher)) { continue }
-        $toolProduct = [string] $tool.productName
-        $toolBinary = [string] $tool.binaryName
+        $toolProduct = [string] (Get-RiseValue $tool 'productName' '*')
         $productMatches = ($toolProduct -eq '*') -or (Test-RiseAlNameMatch -A $Product -B $toolProduct)
         if ($toolBinary -eq '*') {
             $representative = ([string] $tool.file).ToUpperInvariant()
@@ -790,7 +960,8 @@ function Get-RiseAppLockerXml {
     Bouwt het AppLocker-beleid voor de studenten (bijlage C van het ontwerp), met alleen de applicaties van het profiel.
     .DESCRIPTION
     Exe: de map Windows voor Everyone (met als uitzondering de hulpprogramma's uit applocker.json, op uitgever en
-    originele bestandsnaam), alles voor beheerders, en een toestemmingsregel per applicatie in -Apps (hash, anders
+    originele bestandsnaam, en de mappen onder Windows waarin gebruikers kunnen schrijven, op pad), alles voor beheerders,
+    en een toestemmingsregel per applicatie in -Apps (hash, anders
     uitgever, anders het volledige pad) en voor de RISE-shell op hash. De standaardregel voor Program Files ontbreekt.
     Script en Windows Installer: alleen beheerders. Packaged apps: beheerders en de apps van het profiel; omdat de
     beheerdersregel er altijd staat is de collectie nooit leeg en geldt voor studenten: alleen wat een regel noemt.
@@ -828,7 +999,15 @@ function Get-RiseAppLockerXml {
     }
 
     $toolFiles = @{}
-    foreach ($tool in $tools) { $toolFiles[([string] $tool.file).ToLowerInvariant()] = $true }
+    $toolExactPaths = New-Object System.Collections.Generic.List[string]
+    foreach ($tool in $tools) {
+        $toolFiles[([string] $tool.file).ToLowerInvariant()] = $true
+        foreach ($toolPath in @(Get-RiseValue $tool 'paths' @())) { $toolExactPaths.Add((Expand-RiseAlMacro -Path ([string] $toolPath))) }
+    }
+    # De mappen onder Windows waarin gebruikers kunnen schrijven (uitzonderingen op de regel voor de map Windows), met een
+    # backslash achteraan, zodat een pad ervan met een voorvoegsel te vergelijken is.
+    $folderExceptionList = @(Get-RiseValue $data.windowsFolder 'pathExceptions' @())
+    $folderPrefixes = @($folderExceptionList | ForEach-Object { (Expand-RiseAlMacro -Path ([string] $_.path)).TrimEnd('*') })
 
     $exeApps = New-Object System.Collections.Generic.List[object]
     $packagedApps = New-Object System.Collections.Generic.List[object]
@@ -850,6 +1029,16 @@ function Get-RiseAppLockerXml {
         if ($path -notmatch '(?i)\.(exe|com)$') { throw "Een toestemmingsregel voor programma's heeft een .exe of .com als doel: $path" }
         $leaf = [System.IO.Path]::GetFileName($path)
         if ($toolFiles.ContainsKey($leaf.ToLowerInvariant())) { throw "$leaf is een hulpprogramma dat studenten niet mogen starten; het kan geen applicatie van het profiel zijn." }
+        # Een toestemmingsregel voor een pad in een uitgesloten map, of voor het pad van een hulpprogramma, omzeilt de uitzondering.
+        $expandedPath = Expand-RiseAlMacro -Path $path
+        foreach ($prefix in $folderPrefixes) {
+            if ($prefix -ne '' -and $expandedPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Applicatie ${path}: staat in $prefix, een map onder Windows waarin gebruikers kunnen schrijven. AppLocker sluit die map uit voor studenten; een regel voor dit pad zou dat omzeilen."
+            }
+        }
+        if (@($toolExactPaths | Where-Object { $_ -ieq $expandedPath }).Count -gt 0) {
+            throw "Applicatie ${path}: dit pad is een hulpprogramma dat studenten niet mogen starten."
+        }
         $appHash = [string] (Get-RiseValue $app 'Hash' '')
         $appPublisherName = [string] (Get-RiseValue $app 'Publisher' '')
         if ($appHash -eq '' -and $appPublisherName -ne '') {
@@ -895,11 +1084,20 @@ function Get-RiseAppLockerXml {
 
     # Programma's
     $exe = Add-RiseAlElement -Parent $root -Name 'RuleCollection' -Attributes ([ordered]@{ Type = 'Exe'; EnforcementMode = $enforcement })
+    # Uitzonderingen op de regel voor de map Windows: de mappen waarin gebruikers kunnen schrijven (altijd) en de
+    # hulpprogramma's (in de vorm exceptions), op uitgever en originele bestandsnaam of, zonder naam, op pad.
     $exceptions = @()
     if ($mode -eq 'exceptions') {
-        $exceptions = @($tools | ForEach-Object { [pscustomobject]@{ Publisher = $publisher; Product = [string] $_.productName; Binary = [string] $_.binaryName } })
+        foreach ($tool in $tools) {
+            $toolBinary = [string] (Get-RiseValue $tool 'binaryName' '')
+            if ($toolBinary -ne '') {
+                $exceptions += [pscustomobject]@{ Publisher = $publisher; Product = [string] (Get-RiseValue $tool 'productName' '*'); Binary = $toolBinary }
+            }
+            foreach ($toolPath in @(Get-RiseValue $tool 'paths' @())) { $exceptions += [pscustomobject]@{ Path = [string] $toolPath } }
+        }
     }
-    Add-RiseAlRule -Collection $exe -Kind Path -Key 'exe/windows' -Name ([string] (Get-RiseValue $data.windowsFolder 'naam' 'Standaardregel: alle bestanden in de map Windows')) -Description 'Everyone mag programma''s in de map Windows starten, behalve de hulpprogramma''s die studenten niet mogen gebruiken.' -Sid $everyone -Action Allow -Path ([string] $data.windowsFolder.path) -Exceptions $exceptions
+    foreach ($folder in $folderExceptionList) { $exceptions += [pscustomobject]@{ Path = [string] $folder.path } }
+    Add-RiseAlRule -Collection $exe -Kind Path -Key 'exe/windows' -Name ([string] (Get-RiseValue $data.windowsFolder 'naam' 'Standaardregel: alle bestanden in de map Windows')) -Description 'Everyone mag programma''s in de map Windows starten, behalve de hulpprogramma''s die studenten niet mogen gebruiken en de mappen onder Windows waarin gebruikers kunnen schrijven.' -Sid $everyone -Action Allow -Path ([string] $data.windowsFolder.path) -Exceptions $exceptions
     Add-RiseAlRule -Collection $exe -Kind Path -Key 'exe/administrators' -Name 'Standaardregel: alle bestanden voor beheerders' -Description 'Beheerders mogen alles starten.' -Sid $administrators -Action Allow -Path '*'
 
     foreach ($app in @($exeApps | Sort-Object Path)) {
@@ -930,7 +1128,13 @@ function Get-RiseAppLockerXml {
 
     if ($mode -eq 'deny') {
         foreach ($tool in $tools) {
-            Add-RiseAlRule -Collection $exe -Kind Publisher -Key ('exe/deny/' + ([string] $tool.file).ToLowerInvariant() + '/' + ([string] $tool.binaryName).ToLowerInvariant()) -Name ('Studenten: ' + $tool.file + ' niet toegestaan') -Description 'Verbod op uitgever en originele bestandsnaam.' -Sid $denySid -Action Deny -Publisher $publisher -Product ([string] $tool.productName) -Binary ([string] $tool.binaryName)
+            $toolBinary = [string] (Get-RiseValue $tool 'binaryName' '')
+            if ($toolBinary -ne '') {
+                Add-RiseAlRule -Collection $exe -Kind Publisher -Key ('exe/deny/' + ([string] $tool.file).ToLowerInvariant() + '/' + $toolBinary.ToLowerInvariant()) -Name ('Studenten: ' + $tool.file + ' niet toegestaan') -Description 'Verbod op uitgever en originele bestandsnaam.' -Sid $denySid -Action Deny -Publisher $publisher -Product ([string] (Get-RiseValue $tool 'productName' '*')) -Binary $toolBinary
+            }
+            foreach ($toolPath in @(Get-RiseValue $tool 'paths' @())) {
+                Add-RiseAlRule -Collection $exe -Kind Path -Key ('exe/deny-path/' + ([string] $toolPath).ToLowerInvariant()) -Name ('Studenten: ' + $tool.file + ' niet toegestaan (pad)') -Description 'Verbod op het pad van een hulpprogramma zonder originele bestandsnaam.' -Sid $denySid -Action Deny -Path ([string] $toolPath)
+            }
         }
     }
 
@@ -1209,6 +1413,7 @@ Export-ModuleMember -Function @(
     'Get-RiseAppControlBaseStatus',
     'ConvertFrom-RiseCiOptionsHex',
     'Get-RiseAppLockerXml',
+    'Get-RiseWritableWindowsFolders',
     'Get-RiseAppLockerFileHash',
     'Get-RiseAppLockerSummary',
     'Get-RiseAppLockerFingerprint',

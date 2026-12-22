@@ -478,6 +478,40 @@ try {
         Assert-Equal '' $empty.Fingerprint 'geen vingerafdruk'
         Assert-Equal 0 @($empty.EnforcedCollections).Count 'geen collecties'
     }
+
+    Invoke-ImageTest -Name 'Windows PowerShell 5.1: de uitzonderingen op pad staan in de XML en Get-RiseWritableWindowsFolders vindt een beschrijfbare map' -Action {
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.LoadXml($applockerXml)
+        $windowsRule = @($doc.SelectNodes("/AppLockerPolicy/RuleCollection[@Type='Exe']/FilePathRule[@UserOrGroupSid='S-1-1-0']") | Where-Object { $_.SelectSingleNode('Conditions/FilePathCondition').GetAttribute('Path') -eq '%WINDIR%\*' })[0]
+        $paths = @($windowsRule.SelectNodes('Exceptions/FilePathCondition') | ForEach-Object { $_.GetAttribute('Path') })
+        foreach ($expected in '%WINDIR%\Temp\*', '%WINDIR%\Tasks\*', '%WINDIR%\tracing\*', '%WINDIR%\System32\spool\drivers\color\*') {
+            Assert-True ($paths -contains $expected) "$expected is een uitzondering op de regel voor Windows"
+        }
+        Assert-True (@($windowsRule.SelectNodes('Exceptions/FilePublisherCondition')).Count -ge 30) 'en de hulpprogramma''s blijven uitzonderingen op uitgever en originele bestandsnaam'
+
+        $tree = Join-Path $workspace 'acl-scan'
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        foreach ($name in 'open', 'closed') {
+            $path = Join-Path $tree $name
+            New-Item -ItemType Directory -Path $path -Force | Out-Null
+            $acl = Get-Acl -LiteralPath $path
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($explicit in @($acl.Access | Where-Object { -not $_.IsInherited })) { [void] $acl.RemoveAccessRule($explicit) }
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+            if ($name -eq 'open') {
+                $users = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($users, 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+            }
+            Set-Acl -LiteralPath $path -AclObject $acl
+        }
+        $result = Get-RiseWritableWindowsFolders -Root $tree
+        Assert-Equal 1 @($result.Folders).Count 'een beschrijfbare map'
+        Assert-Equal (Join-Path $tree 'open') $result.Folders[0].Path 'de map met Modify voor Users'
+        Assert-Equal 'Users: Modify' $result.Folders[0].Rights 'de rechten'
+        Assert-Equal 3 $result.Scanned 'de werkmap en twee mappen zijn gelezen'
+        $skipped = Get-RiseWritableWindowsFolders -Root $tree -Skip 'open'
+        Assert-Equal 0 @($skipped.Folders).Count 'een overgeslagen map wordt niet gelezen'
+    }
 }
 finally {
     Remove-TestWorkspace -Path $workspace

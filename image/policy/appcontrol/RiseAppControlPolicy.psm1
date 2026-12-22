@@ -532,7 +532,11 @@ function Add-RiseCiComSetting {
 function Get-RiseAppControlBlockList {
     <#
     .SYNOPSIS
-    Leest block-list.json en controleert de afspraken: geen versiegrens, geen jokertekens en niet cmd, powershell of pwsh.
+    Leest block-list.json en controleert de afspraken: geen versiegrens, geen jokertekens en niet cmd, powershell, pwsh, csc, vbc of jsc.
+    .DESCRIPTION
+    cmd.exe, powershell.exe en pwsh.exe zijn nodig voor SYSTEM, Run Command en de extensies. csc.exe, vbc.exe en jsc.exe (de
+    compilers van .NET Framework) zijn nodig voor de bouw en voor de aanvalstest, die ze als SYSTEM gebruiken. Studenten worden
+    voor al deze programma's door AppLocker geweigerd (applocker.json).
     #>
     [CmdletBinding()]
     param([string] $Path)
@@ -541,13 +545,13 @@ function Get-RiseAppControlBlockList {
     if ([int] (Get-RiseOptionalProperty $data 'schemaVersion' 0) -ne 1) { throw 'block-list.json: onbekende schemaVersion.' }
     $entries = @(Get-RiseOptionalProperty $data 'entries' @())
     if ($entries.Count -eq 0) { throw 'block-list.json: de lijst is leeg.' }
-    $keepOut = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll')
+    $keepOut = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll', 'csc.exe', 'vbc.exe', 'jsc.exe')
     $seen = @{}
     foreach ($entry in $entries) {
         $name = [string] (Get-RiseOptionalProperty $entry 'fileName' '')
         if ([string]::IsNullOrWhiteSpace($name)) { throw 'block-list.json: een regel zonder fileName.' }
         if ($name -match '[\*\?]') { throw "block-list.json: jokerteken in $name" }
-        if ($keepOut -contains $name.ToLowerInvariant()) { throw "block-list.json: $name hoort niet in de verbodslijst van het apparaat (het systeem heeft het nodig; studenten worden door AppLocker geweigerd)." }
+        if ($keepOut -contains $name.ToLowerInvariant()) { throw "block-list.json: $name hoort niet in de verbodslijst van het apparaat (het systeem, de bouw of de aanvalstest heeft het nodig; studenten worden door AppLocker geweigerd)." }
         foreach ($property in $entry.PSObject.Properties) {
             if ($property.Name -match '(?i)version|versie|max|min') { throw "block-list.json: $name heeft een versiegrens ($($property.Name))." }
         }

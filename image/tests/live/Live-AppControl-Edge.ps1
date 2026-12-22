@@ -206,6 +206,19 @@ Invoke-ImageTest -Name 'Live: Edge onder de toegestane lijst in auditmodus (meti
         $names = @($flagged.Keys | Sort-Object | Select-Object -First 40)
         if ($names.Count -gt 0) { ('EDGE: bestanden (eerste ' + $names.Count + '): ' + ($names -join ', ')) | Out-Host }
 
+        # Alles wat verder is gemeld: bestanden buiten de mappen van Edge. Zo is te zien wat de lijst nog meer zou weigeren
+        # (de controle, de compiler van de controle en wat de runner zelf laadt).
+        $others = New-Object System.Collections.Generic.List[string]
+        foreach ($event in $audit) {
+            $fields = Get-EventFields -EventXml $event.ToXml()
+            $path = [string] $fields['File Name']
+            if ($path -match '(?i)\\Microsoft\\Edge(WebView)?\\Application\\') { continue }
+            $others.Add(('EDGE: ander bestand gemeld | ' + ($path -replace '^.*\\', '') + ' | in ' + (Split-Path -Parent $path).Replace($env:USERPROFILE, '%USERPROFILE%') + ' | geladen door ' + (([string] $fields['Process Name']) -replace '^.*\\', '') +
+                    ' | origineel ' + $fields['OriginalFileName'] + ' | product ' + ([string] $fields['ProductName'] -replace '[^\x20-\x7E]', '?') + ' | niveau gevraagd ' + $fields['Requested Signing Level'] + ' / gevalideerd ' + $fields['Validated Signing Level']))
+        }
+        ('EDGE: andere gemelde bestanden (geen Edge): ' + $others.Count) | Out-Host
+        foreach ($line in @($others | Select-Object -First 30)) { $line | Out-Host }
+
         # De ondertekenaar van wat gemeld is, zoals de tool voor platform-signers.json hem geeft. De ruwe gebeurtenissen blijven in de
         # tijdelijke map en worden niet afgedrukt.
         if ($flagged.Count -gt 0) {

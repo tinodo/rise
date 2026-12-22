@@ -97,7 +97,7 @@ try {
         Assert-Equal 0 @(Select-AppLockerNodes -Doc $doc -XPath "/AppLockerPolicy/RuleCollection[@Type='Dll']/*").Count 'de collectie DLL is leeg'
     }
 
-    Invoke-ImageTest -Name 'Exe: de map Windows voor Everyone met de verboden hulpprogramma''s als uitzondering op uitgever en originele bestandsnaam' -Action {
+    Invoke-ImageTest -Name 'Exe: de map Windows voor Everyone met de verboden hulpprogramma''s als uitzondering op uitgever en originele bestandsnaam, en de beschrijfbare mappen als uitzondering op pad' -Action {
         $rules = @(Get-Rules -Doc $doc -Collection 'Exe')
         $windows = @($rules | Where-Object { $_.LocalName -eq 'FilePathRule' -and $_.GetAttribute('UserOrGroupSid') -eq $everyone -and $_.SelectSingleNode('Conditions/FilePathCondition').GetAttribute('Path') -eq '%WINDIR%\*' })
         Assert-Equal 1 $windows.Count 'een standaardregel voor de map Windows'
@@ -105,14 +105,22 @@ try {
         $actual = @($windows[0].SelectNodes('Exceptions/FilePublisherCondition') | ForEach-Object {
                 $_.GetAttribute('BinaryName') + '|' + $_.GetAttribute('ProductName') + '|' + $_.GetAttribute('PublisherName')
             } | Sort-Object)
-        $expected = @()
+        $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
+        $expected = @($data.toolRules.tools | Where-Object { $null -ne $_.PSObject.Properties['binaryName'] } | ForEach-Object { $_.binaryName + '|' + $_.productName + '|' + $microsoft })
+        Assert-Equal (($expected | Sort-Object) -join "`n") ($actual -join "`n") 'de uitzonderingen op uitgever zijn precies de hulpprogramma''s uit applocker.json'
+        # De hulpprogramma's uit het ontwerp staan er nog, met dezelfde namen.
+        $design = @()
         foreach ($tool in $expectedTools.Keys) {
             foreach ($binary in $expectedTools[$tool]) {
                 $product = if ($tool -eq 'ssh.exe') { 'OPENSSH FOR WINDOWS' } else { '*' }
-                $expected += ($binary + '|' + $product + '|' + $microsoft)
+                $design += ($binary + '|' + $product + '|' + $microsoft)
             }
         }
-        Assert-Equal (($expected | Sort-Object) -join "`n") ($actual -join "`n") 'de uitzonderingen zijn precies de hulpprogramma''s uit het ontwerp'
+        foreach ($item in $design) { Assert-True ($actual -contains $item) "het hulpprogramma uit het ontwerp staat er nog: $item" }
+        # De uitzonderingen op pad: de beschrijfbare mappen en de paden van hulpprogramma's zonder originele bestandsnaam.
+        $actualPaths = @($windows[0].SelectNodes('Exceptions/FilePathCondition') | ForEach-Object { $_.GetAttribute('Path') } | Sort-Object)
+        $expectedPaths = @(@($data.windowsFolder.pathExceptions | ForEach-Object { $_.path }) + @($data.toolRules.tools | Where-Object { $null -ne $_.PSObject.Properties['paths'] } | ForEach-Object { $_.paths })) | Sort-Object
+        Assert-Equal ($expectedPaths -join "`n") ($actualPaths -join "`n") 'de uitzonderingen op pad zijn de mappen en de paden uit applocker.json'
         foreach ($exception in $windows[0].SelectNodes('Exceptions/FilePublisherCondition')) {
             $range = $exception.SelectSingleNode('BinaryVersionRange')
             Assert-Equal '*' $range.GetAttribute('LowSection') 'geen ondergrens voor de versie'
@@ -127,19 +135,75 @@ try {
     }
 
     Invoke-ImageTest -Name 'Geen regel op pad voor de verboden hulpprogramma''s' -Action {
-        $names = @($expectedTools.Keys)
+        $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
+        $names = @($data.toolRules.tools | ForEach-Object { ([string] $_.file).ToLowerInvariant() } | Select-Object -Unique)
         foreach ($rule in (Get-Rules -Doc $doc -Collection 'Exe')) {
             foreach ($condition in @($rule.SelectNodes('Conditions/FilePathCondition'))) {
                 $path = $condition.GetAttribute('Path').ToLowerInvariant()
                 foreach ($name in $names) { Assert-True ($path -notlike ('*' + $name)) "pad-regel voor $name" }
             }
         }
-        $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
         foreach ($tool in $data.toolRules.tools) {
-            Assert-True ($tool.binaryName -notmatch '\\|/') "$($tool.file) heeft een pad als binaryName"
-            Assert-True ($names -contains $tool.file) "$($tool.file) staat niet in de lijst uit het ontwerp"
+            if ($null -ne $tool.PSObject.Properties['binaryName']) { Assert-True ($tool.binaryName -notmatch '\\|/') "$($tool.file) heeft een pad als binaryName" }
         }
-        Assert-Equal @($data.toolRules.tools).Count (@($expectedTools.Values | ForEach-Object { $_ }).Count) 'alle hulpprogramma''s zijn gedekt'
+        # De hulpprogramma's uit het ontwerp zijn ongewijzigd: dezelfde bestanden en dezelfde namen.
+        $fromDesign = @($data.toolRules.tools | Where-Object { $_.origin -eq 'ontwerp' })
+        Assert-Equal ((@($expectedTools.Keys) | Sort-Object) -join ',') ((@($fromDesign | ForEach-Object { $_.file } | Select-Object -Unique) | Sort-Object) -join ',') 'de hulpprogramma''s uit het ontwerp'
+        Assert-Equal @($expectedTools.Values | ForEach-Object { $_ }).Count $fromDesign.Count 'en hun originele bestandsnamen'
+        foreach ($tool in $fromDesign) { Assert-True ($expectedTools[$tool.file] -contains $tool.binaryName) "$($tool.file) heeft de originele naam uit het ontwerp" }
+    }
+
+    Invoke-ImageTest -Name 'applocker.json: elke map en elk hulpprogramma heeft een bron en een bewijsstatus, de lijsten van de reviews staan erin en wat het systeem nodig heeft niet' -Action {
+        $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
+        $sourceKeys = @($data.bronnen.PSObject.Properties.Name)
+        $kinds = @('gemeten', 'afgeleid', 'richtlijn', 'derde')
+        foreach ($tool in $data.toolRules.tools) {
+            Assert-True ($sourceKeys -contains $tool.origin) "$($tool.file) heeft een bekende origin"
+            Assert-True ($kinds -ccontains $tool.evidence) "$($tool.file) heeft een bewijsstatus"
+        }
+        foreach ($folder in $data.windowsFolder.pathExceptions) {
+            Assert-True ($kinds -ccontains $folder.evidence) "$($folder.path) heeft een bewijsstatus"
+            Assert-True (@($folder.source).Count -gt 0) "$($folder.path) noemt een bron"
+            foreach ($source in @($folder.source)) { Assert-True ($sourceKeys -contains $source) "$($folder.path): onbekende bron $source" }
+            Assert-True ($folder.path -like '%WINDIR%\*\*') "$($folder.path) is een map onder %WINDIR% die op \* eindigt"
+        }
+        # De hulpprogramma's die de review noemt (22 december 2026).
+        $toolFiles = @($data.toolRules.tools | ForEach-Object { ([string] $_.file).ToLowerInvariant() })
+        $reviewTools = @(
+            'csc.exe', 'vbc.exe', 'jsc.exe', 'ilasm.exe', 'regasm.exe', 'regsvcs.exe', 'ieexec.exe', 'msxsl.exe', 'forfiles.exe', 'pcalua.exe',
+            'SyncAppvPublishingServer.exe', 'bitsadmin.exe', 'sc.exe', 'explorer.exe', 'regedit.exe', 'mmc.exe', 'notepad.exe', 'wordpad.exe', 'write.exe',
+            'mspaint.exe', 'msra.exe', 'psr.exe', 'osk.exe', 'narrator.exe', 'magnify.exe', 'utilman.exe', 'sethc.exe', 'dxdiag.exe', 'msinfo32.exe',
+            'perfmon.exe', 'resmon.exe', 'runas.exe', 'net.exe', 'net1.exe', 'netsh.exe'
+        )
+        foreach ($file in $reviewTools) { Assert-True ($toolFiles -contains $file.ToLowerInvariant()) "$file staat in de lijst met hulpprogramma's" }
+        # De mappen die de review noemt.
+        $folderPaths = @($data.windowsFolder.pathExceptions | ForEach-Object { ([string] $_.path).ToLowerInvariant() })
+        $reviewFolders = @(
+            'Temp', 'Tasks', 'tracing', 'Registration\CRMLog', 'System32\Tasks', 'SysWOW64\Tasks', 'System32\spool\drivers\color',
+            'System32\spool\PRINTERS', 'System32\Com\dmp', 'debug\WIA'
+        )
+        foreach ($folder in $reviewFolders) { Assert-True ($folderPaths -contains ('%WINDIR%\' + $folder + '\*').ToLowerInvariant()) "$folder is een uitzondering op de regel voor Windows" }
+        # Wat voor de sessie van een student nodig is, hoort er niet in: de uitzonderingen gelden ook voor programma's die Windows zelf start.
+        $needed = @(
+            'conhost.exe', 'dllhost.exe', 'taskhostw.exe', 'RuntimeBroker.exe', 'ctfmon.exe', 'sihost.exe', 'userinit.exe', 'rdpclip.exe',
+            'fontdrvhost.exe', 'WerFault.exe', 'rundll32.exe', 'svchost.exe', 'dwm.exe', 'winlogon.exe', 'LogonUI.exe', 'ApplicationFrameHost.exe',
+            'backgroundTaskHost.exe', 'smartscreen.exe', 'whoami.exe'
+        )
+        foreach ($file in $needed) { Assert-True ($toolFiles -notcontains $file.ToLowerInvariant()) "$file is nodig voor de sessie en staat niet in de lijst" }
+        $binaryNames = @($data.toolRules.tools | Where-Object { $null -ne $_.PSObject.Properties['binaryName'] } | ForEach-Object { ([string] $_.binaryName).ToUpperInvariant() })
+        foreach ($file in $needed) { Assert-True ($binaryNames -notcontains $file.ToUpperInvariant()) "$file staat niet als originele bestandsnaam in de lijst" }
+        # De toegankelijkheidsprogramma's zijn gemarkeerd, zodat de eigenaar kan beslissen.
+        foreach ($file in 'osk.exe', 'narrator.exe', 'magnify.exe', 'utilman.exe', 'sethc.exe') {
+            $entry = @($data.toolRules.tools | Where-Object { ([string] $_.file) -eq $file })[0]
+            Assert-True ($null -ne $entry -and $null -ne $entry.PSObject.Properties['toegankelijkheid'] -and $entry.toegankelijkheid -eq $true) "$file is gemarkeerd als toegankelijkheidsprogramma"
+        }
+        # Een hulpprogramma zonder originele bestandsnaam heeft een vast pad onder Windows, zonder jokerteken.
+        foreach ($tool in $data.toolRules.tools) {
+            if ($null -eq $tool.PSObject.Properties['binaryName']) {
+                Assert-True (@($tool.paths).Count -gt 0) "$($tool.file) heeft geen binaryName en dus een pad"
+                foreach ($path in @($tool.paths)) { Assert-True ($path -match '^%WINDIR%\\[^\*\?]+$') "$($tool.file): $path is een vast pad" }
+            }
+        }
     }
 
     Invoke-ImageTest -Name 'Applicaties van het profiel: hash, uitgever of volledig pad, en de RISE-shell op hash' -Action {
@@ -225,13 +289,18 @@ try {
         $denyDoc = Get-AppLockerDocument -Xml (Get-RiseAppLockerXml -PolicyRoot $denyRoot -Apps @())
         $rules = @(Get-Rules -Doc $denyDoc -Collection 'Exe')
         $denies = @($rules | Where-Object { $_.GetAttribute('Action') -eq 'Deny' })
-        Assert-Equal @($expectedTools.Values | ForEach-Object { $_ }).Count $denies.Count 'een verbod per hulpprogramma'
+        $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
+        $expectedBinaryDenies = @($data.toolRules.tools | Where-Object { $null -ne $_.PSObject.Properties['binaryName'] }).Count
+        $expectedPathDenies = @($data.toolRules.tools | Where-Object { $null -ne $_.PSObject.Properties['paths'] } | ForEach-Object { $_.paths }).Count
+        Assert-Equal ($expectedBinaryDenies + $expectedPathDenies) $denies.Count 'een verbod per hulpprogramma en per pad'
         foreach ($deny in $denies) {
             Assert-Equal $studentSid $deny.GetAttribute('UserOrGroupSid') 'het verbod is voor de studentengroep'
-            Assert-Equal 'FilePublisherRule' $deny.LocalName 'het verbod staat op uitgever en originele bestandsnaam'
         }
+        Assert-Equal $expectedBinaryDenies @($denies | Where-Object { $_.LocalName -eq 'FilePublisherRule' }).Count 'het verbod staat op uitgever en originele bestandsnaam'
+        Assert-Equal $expectedPathDenies @($denies | Where-Object { $_.LocalName -eq 'FilePathRule' }).Count 'en voor een bestand zonder originele bestandsnaam op pad'
         $windows = @($rules | Where-Object { $_.LocalName -eq 'FilePathRule' -and $_.GetAttribute('UserOrGroupSid') -eq $everyone })
-        Assert-Equal 0 @($windows[0].SelectNodes('Exceptions/*')).Count 'in de vorm deny zijn er geen uitzonderingen'
+        Assert-Equal 0 @($windows[0].SelectNodes('Exceptions/FilePublisherCondition')).Count 'in de vorm deny zijn er geen uitzonderingen op uitgever'
+        Assert-Equal @($data.windowsFolder.pathExceptions).Count @($windows[0].SelectNodes('Exceptions/FilePathCondition')).Count 'maar de beschrijfbare mappen blijven uitzonderingen op de regel voor Windows'
         $override = Get-AppLockerDocument -Xml (Get-RiseAppLockerXml -PolicyRoot $denyRoot -Apps @() -StudentGroupSid 'S-1-5-21-1000000000-2000000000-3000000000-1002')
         Assert-Equal 'S-1-5-21-1000000000-2000000000-3000000000-1002' (@(Get-Rules -Doc $override -Collection 'Exe' | Where-Object { $_.GetAttribute('Action') -eq 'Deny' })[0]).GetAttribute('UserOrGroupSid') 'de parameter gaat voor'
         foreach ($sid in $everyone, 'S-1-5-32-545', 'S-1-5-11', $administrators) {
@@ -248,6 +317,18 @@ try {
             @{ Name = 'bad-mode'; Pattern = 'verwacht exceptions of deny'; Edit = { param($data) $data.toolRules.mode = 'allow' } }
             @{ Name = 'bad-binary'; Pattern = 'pad als binaryName'; Edit = { param($data) $data.toolRules.tools[0].binaryName = 'C:\Windows\System32\cmd.exe' } }
             @{ Name = 'no-tools'; Pattern = 'lijst met hulpprogramma'; Edit = { param($data) $data.toolRules.tools = @() } }
+            @{ Name = 'folder-no-wildcard'; Pattern = 'verwacht een map onder'; Edit = { param($data) $data.windowsFolder.pathExceptions[0].path = '%WINDIR%\Temp' } }
+            @{ Name = 'folder-outside-windows'; Pattern = 'verwacht een map onder'; Edit = { param($data) $data.windowsFolder.pathExceptions[0].path = 'C:\Temp\*' } }
+            @{ Name = 'folder-parent-segment'; Pattern = 'verwacht een map onder'; Edit = { param($data) $data.windowsFolder.pathExceptions[0].path = '%WINDIR%\..\Users\*' } }
+            @{ Name = 'folder-inner-wildcard'; Pattern = 'verwacht een map onder'; Edit = { param($data) $data.windowsFolder.pathExceptions[0].path = '%WINDIR%\*\Temp\*' } }
+            @{ Name = 'folder-bad-evidence'; Pattern = 'evidence'; Edit = { param($data) $data.windowsFolder.pathExceptions[0].evidence = 'gokje' } }
+            @{ Name = 'folder-unknown-source'; Pattern = 'bronnen'; Edit = { param($data) $data.windowsFolder.pathExceptions[0].source = @('bestaat-niet') } }
+            @{ Name = 'folder-no-source'; Pattern = 'geen source'; Edit = { param($data) $data.windowsFolder.pathExceptions[0].source = @() } }
+            @{ Name = 'tool-unknown-origin'; Pattern = 'origin'; Edit = { param($data) $data.toolRules.tools[0].origin = 'bestaat-niet' } }
+            @{ Name = 'tool-bad-evidence'; Pattern = 'evidence'; Edit = { param($data) $data.toolRules.tools[0].evidence = 'gokje' } }
+            @{ Name = 'tool-no-name-no-path'; Pattern = 'geen binaryName en geen paths'; Edit = { param($data) $data.toolRules.tools[0].PSObject.Properties.Remove('binaryName') } }
+            @{ Name = 'tool-bad-path'; Pattern = 'verwacht een volledig pad'; Edit = { param($data) $data.toolRules.tools[0] | Add-Member -NotePropertyName paths -NotePropertyValue @('C:\Windows\System32\x.exe') -Force } }
+            @{ Name = 'tool-wildcard-path'; Pattern = 'verwacht een volledig pad'; Edit = { param($data) $data.toolRules.tools[0] | Add-Member -NotePropertyName paths -NotePropertyValue @('%WINDIR%\System32\*.exe') -Force } }
         )
         foreach ($case in $cases) {
             $root = New-PolicyRootCopy -Name $case.Name -Edit $case.Edit
@@ -379,6 +460,10 @@ catch {
             @{ Name = 'een pad met de naam van cmd.exe in Program Files'; App = @{ Path = 'C:\Program Files\Demo\cmd.exe' }; Pattern = 'hulpprogramma' }
             @{ Name = 'een pad met een macro naar cmd.exe'; App = @{ Path = '%WINDIR%\System32\cmd.exe' }; Pattern = 'hulpprogramma' }
             @{ Name = 'een pad met een jokerteken'; App = @{ Path = 'C:\Program Files\Demo\*' }; Pattern = 'jokerteken' }
+            @{ Name = 'een pad in de map Temp van Windows'; App = @{ Path = (Join-Path $env:WINDIR 'Temp\demo.exe') }; Pattern = 'waarin gebruikers kunnen schrijven' }
+            @{ Name = 'een pad in Tasks, met de macro %WINDIR%'; App = @{ Path = '%WINDIR%\Tasks\demo.exe' }; Pattern = 'waarin gebruikers kunnen schrijven' }
+            @{ Name = 'een pad onder een submap van spool\drivers\color'; App = @{ Path = (Join-Path $env:WINDIR 'System32\spool\drivers\color\sub\demo.exe') }; Pattern = 'waarin gebruikers kunnen schrijven' }
+            @{ Name = 'het pad van pcalua.exe (zonder originele bestandsnaam)'; App = @{ Path = (Join-Path $env:WINDIR 'System32\pcalua.exe') }; Pattern = 'hulpprogramma' }
         )
         foreach ($case in $refused) {
             $apps = @([pscustomobject] $case.App)
@@ -405,7 +490,7 @@ catch {
         $scanDoc = Get-AppLockerDocument -Xml (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps $apps -ShellPath 'C:\Program Files\RISE\RiseShell.exe' -ShellHash ('CD' * 32))
         $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
         $toolFiles = @($data.toolRules.tools | ForEach-Object { ([string] $_.file).ToLowerInvariant() })
-        $toolBinaries = @($data.toolRules.tools | ForEach-Object { if ($_.binaryName -eq '*') { ([string] $_.file).ToUpperInvariant() } else { ([string] $_.binaryName).ToUpperInvariant() } })
+        $toolBinaries = @($data.toolRules.tools | Where-Object { $null -ne $_.PSObject.Properties['binaryName'] } | ForEach-Object { if ($_.binaryName -eq '*') { ([string] $_.file).ToUpperInvariant() } else { ([string] $_.binaryName).ToUpperInvariant() } })
         $checked = 0
         foreach ($type in 'Exe', 'Msi', 'Script', 'Appx') {
             foreach ($rule in (Get-Rules -Doc $scanDoc -Collection $type)) {
@@ -473,6 +558,18 @@ catch {
         }
         foreach ($label in 'app', 'app-sibling-cmd', 'student-cmd') { if ($sandbox.ContainsKey($label)) { & $add $label $sandbox[$label] $administrators 'Allowed' } }
         foreach ($file in $toolPaths.Keys) { & $add ('tool ' + $file) $toolPaths[$file] $administrators 'Allowed' }
+        # Scripts en installatiepakketten: voor studenten staat er geen toestemmingsregel, voor beheerders wel.
+        $scriptRoot = Join-Path $sandboxRoot 'scripts'
+        New-Item -ItemType Directory -Path $scriptRoot -Force | Out-Null
+        foreach ($extension in 'ps1', 'vbs', 'js', 'cmd', 'bat', 'msi') {
+            $scriptFile = Join-Path $scriptRoot ('hello.' + $extension)
+            Set-Content -LiteralPath $scriptFile -Value 'rem leeg' -Encoding ASCII
+            & $add ('script ' + $extension) $scriptFile $studentsSid 'Denied'
+            & $add ('script ' + $extension) $scriptFile $administrators 'Allowed'
+        }
+        $appvScript = Join-Path $system32 'SyncAppvPublishingServer.vbs'
+        & $add 'script SyncAppvPublishingServer.vbs' $appvScript $studentsSid 'Denied'
+        & $add 'script SyncAppvPublishingServer.vbs' $appvScript $administrators 'Allowed'
         Assert-True ($queries.Count -ge 10) 'er zijn genoeg vragen'
 
         $answers = Invoke-AppLockerQueries -Queries $queries.ToArray() -Workspace $workspace
@@ -480,15 +577,18 @@ catch {
             'SKIP: AppLocker ontbreekt' | Out-Host
             return
         }
+        $toolsChecked = 0
         foreach ($item in $expectations) {
             $answer = $answers[$item.Id]
             Assert-True ($null -ne $answer) ('geen antwoord voor ' + $item.Id)
             Assert-True ($answer.Decision -ne 'FOUT') ('Test-AppLockerPolicy gaf een fout voor ' + $item.Id + ': ' + $answer.Rule)
             if ($answer.Decision -eq 'BESTAAT-NIET') { continue }
-            ('METING: ' + $item.Id + ' | ' + $answer.Decision + $(if ($answer.Rule) { ' | ' + $answer.Rule } else { '' })) | Out-Host
+            if ($item.Label -like 'tool *') { $toolsChecked++ }
+            else { ('METING: ' + $item.Id + ' | ' + $answer.Decision + $(if ($answer.Rule) { ' | ' + $answer.Rule } else { '' })) | Out-Host }
             if ($item.Expected -eq 'Allowed') { Assert-Equal 'Allowed' $answer.Decision ($item.Id + ' mag starten') }
             else { Assert-True ($answer.Decision -in 'Denied', 'DeniedByDefault') ($item.Id + ' mag niet starten, kreeg ' + $answer.Decision) }
         }
+        ('METING: ' + $toolsChecked + ' keer een hulpprogramma getoetst (' + $toolPaths.Count + ' van ' + @((Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json).toolRules.tools | ForEach-Object { $_.file } | Select-Object -Unique).Count + ' bestanden uit applocker.json staan op deze machine): voor studenten geweigerd, voor beheerders toegestaan') | Out-Host
     }
 
     Invoke-ImageTest -Name 'AppLocker van Windows (als aanwezig): een overlappende toestemmingsregel omzeilt de uitzondering voor een kopie, niet voor het origineel' -Action {
@@ -524,11 +624,13 @@ catch {
             'SKIP: AppLocker ontbreekt' | Out-Host
             return
         }
+        $toolDecisions = 0
         foreach ($query in $queries) {
             $answer = $answers[$query.Id]
             Assert-True ($null -ne $answer -and $answer.Decision -ne 'FOUT') ('antwoord voor ' + $query.Id)
             if ($answer.Decision -eq 'BESTAAT-NIET') { continue }
-            ('METING: ' + $query.Id + ' | ' + $answer.Decision + $(if ($answer.Rule) { ' | ' + $answer.Rule } else { '' })) | Out-Host
+            if ($query.Id -like '*|tool *') { $toolDecisions++ }
+            else { ('METING: ' + $query.Id + ' | ' + $answer.Decision + $(if ($answer.Rule) { ' | ' + $answer.Rule } else { '' })) | Out-Host }
             $inStudentFolder = $query.Id -like '*|student-*'
             if ($query.Id -like 'overlap|*' -and $inStudentFolder) {
                 Assert-Equal 'Allowed' $answer.Decision ($query.Id + ': de overlappende regel laat de kopie starten')
@@ -537,6 +639,7 @@ catch {
                 Assert-True ($answer.Decision -in 'Denied', 'DeniedByDefault') ($query.Id + ' blijft geweigerd, kreeg ' + $answer.Decision)
             }
         }
+        ('METING: ' + $toolDecisions + ' keer een origineel hulpprogramma getoetst in de twee beleidsvarianten: steeds geweigerd') | Out-Host
     }
 
     Invoke-ImageTest -Name 'AppLocker van Windows (als aanwezig): %PROGRAMFILES%\* dekt C:\Program Files en C:\Program Files (x86), en niets in Windows (meting)' -Action {
@@ -574,6 +677,162 @@ catch {
             Assert-True ($null -ne $answer -and $answer.Decision -ne 'FOUT') ('antwoord voor ' + $file.Label)
             ('METING: %PROGRAMFILES%\* en een programma in ' + $file.Label + ': ' + $answer.Decision) | Out-Host
             Assert-Equal $file.Expected $answer.Decision ('%PROGRAMFILES%\* en ' + $file.Label)
+        }
+    }
+
+    Invoke-ImageTest -Name 'AppLocker van Windows (als aanwezig): de programma''s die de sessie van een student nodig heeft blijven toegestaan' -Action {
+        $policyPath = Join-Path $workspace 'session-policy.xml'
+        Set-Content -LiteralPath $policyPath -Value (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @()) -Encoding UTF8
+        $needed = @(
+            'conhost.exe', 'dllhost.exe', 'taskhostw.exe', 'RuntimeBroker.exe', 'ctfmon.exe', 'sihost.exe', 'userinit.exe', 'rdpclip.exe',
+            'fontdrvhost.exe', 'WerFault.exe', 'rundll32.exe', 'svchost.exe', 'dwm.exe', 'ApplicationFrameHost.exe', 'backgroundTaskHost.exe',
+            'smartscreen.exe', 'whoami.exe', 'hostname.exe'
+        )
+        $queries = @($needed | ForEach-Object { [pscustomobject]@{ Id = $_; Xml = $policyPath; User = $studentsSid; Path = (Join-Path (Join-Path $env:WINDIR 'System32') $_) } })
+        $answers = Invoke-AppLockerQueries -Queries $queries -Workspace $workspace
+        if ($null -eq $answers) {
+            'SKIP: AppLocker ontbreekt' | Out-Host
+            return
+        }
+        $found = 0
+        foreach ($file in $needed) {
+            $answer = $answers[$file]
+            Assert-True ($null -ne $answer -and $answer.Decision -ne 'FOUT') ('antwoord voor ' + $file)
+            if ($answer.Decision -eq 'BESTAAT-NIET') { continue }
+            $found++
+            Assert-Equal 'Allowed' $answer.Decision ($file + ' mag voor een student starten')
+        }
+        ('METING: ' + $found + ' van ' + $needed.Count + ' programma''s voor de sessie staan op deze machine en zijn toegestaan') | Out-Host
+        Assert-True ($found -ge 5) 'er zijn programma''s getoetst'
+    }
+
+    # Een proefmap die Windows nabootst: de macro's %WINDIR% en %SYSTEM32% in het beleid wijzen naar de proefmap. Zo laat de toets zien
+    # dat een kopie van een programma dat Windows toestaat in een beschrijfbare map niet start, en in de mappen eromheen wel.
+    Invoke-ImageTest -Name 'AppLocker van Windows (als aanwezig): in een proefmap die Windows nabootst start een student niets uit de beschrijfbare mappen, en wel uit de rest' -Action {
+        $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
+        $source = Join-Path (Join-Path $env:WINDIR 'System32') 'whoami.exe'
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            'SKIP: whoami.exe ontbreekt' | Out-Host
+            return
+        }
+        $winRoot = Join-Path $workspace 'win-sim'
+        $items = New-Object System.Collections.Generic.List[object]
+        $addCopy = {
+            param($Relative, $Expected)
+            $target = Join-Path $winRoot $Relative
+            New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+            Copy-Item -LiteralPath $source -Destination $target
+            $items.Add([pscustomobject]@{ Label = $Relative; Path = $target; Expected = $Expected })
+        }
+        foreach ($folder in $data.windowsFolder.pathExceptions) {
+            $relative = ([string] $folder.path).Substring('%WINDIR%\'.Length).TrimEnd('*').TrimEnd('\')
+            & $addCopy ($relative + '\w1.exe') 'Denied'
+            & $addCopy ($relative + '\diep\w2.exe') 'Denied'
+        }
+        # Wat ernaast staat, mag wel: ook een map waarvan de naam met een uitgesloten map begint.
+        foreach ($relative in 'w3.exe', 'System32\w4.exe', 'System32\spool\w5.exe', 'System32\spool\drivers\x64\w6.exe', 'SysWOW64\w7.exe', 'Microsoft.NET\Framework64\v4.0.30319\w8.exe', 'TempX\w9.exe', 'Tasks2\w10.exe') {
+            & $addCopy $relative 'Allowed'
+        }
+        $realXml = Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @()
+        $realSim = ConvertTo-AppLockerSimulatedXml -Xml $realXml -WindowsRoot $winRoot
+        Assert-True ($realSim -notmatch '%WINDIR%|%SYSTEM32%') 'alle macro''s zijn vervangen'
+        $realPath = Join-Path $workspace 'win-sim-policy.xml'
+        Set-Content -LiteralPath $realPath -Value $realSim -Encoding UTF8
+        # Tegenproef: hetzelfde beleid zonder de uitzonderingen op pad laat de kopieen in de beschrijfbare mappen wel starten.
+        $controlRoot = New-PolicyRootCopy -Name 'sim-no-folder-exceptions' -Edit { param($copy) $copy.windowsFolder.pathExceptions = @() }
+        $controlXml = ConvertTo-AppLockerSimulatedXml -Xml (Get-RiseAppLockerXml -PolicyRoot $controlRoot -Apps @()) -WindowsRoot $winRoot
+        $controlPath = Join-Path $workspace 'win-sim-control.xml'
+        Set-Content -LiteralPath $controlPath -Value $controlXml -Encoding UTF8
+
+        $queries = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $items) {
+            $queries.Add([pscustomobject]@{ Id = 'echt|student|' + $item.Label; Xml = $realPath; User = $studentsSid; Path = $item.Path })
+            $queries.Add([pscustomobject]@{ Id = 'zonder|student|' + $item.Label; Xml = $controlPath; User = $studentsSid; Path = $item.Path })
+            $queries.Add([pscustomobject]@{ Id = 'echt|beheerder|' + $item.Label; Xml = $realPath; User = $administrators; Path = $item.Path })
+        }
+        $answers = Invoke-AppLockerQueries -Queries $queries.ToArray() -Workspace $workspace
+        if ($null -eq $answers) {
+            'SKIP: AppLocker ontbreekt' | Out-Host
+            return
+        }
+        $denied = 0
+        foreach ($item in $items) {
+            $real = $answers['echt|student|' + $item.Label]
+            $control = $answers['zonder|student|' + $item.Label]
+            $admin = $answers['echt|beheerder|' + $item.Label]
+            foreach ($answer in $real, $control, $admin) { Assert-True ($null -ne $answer -and $answer.Decision -ne 'FOUT') ('antwoord voor ' + $item.Label + ': ' + $(if ($null -ne $answer) { $answer.Rule } else { 'geen' })) }
+            if ($item.Expected -eq 'Denied') {
+                Assert-True ($real.Decision -in 'Denied', 'DeniedByDefault') ($item.Label + ' mag niet starten voor een student, kreeg ' + $real.Decision)
+                Assert-Equal 'Allowed' $control.Decision ($item.Label + ' start wel zonder de uitzonderingen op pad (tegenproef)')
+                $denied++
+            }
+            else {
+                Assert-Equal 'Allowed' $real.Decision ($item.Label + ' mag wel starten voor een student')
+            }
+            Assert-Equal 'Allowed' $admin.Decision ($item.Label + ' mag voor beheerders')
+        }
+        ('METING: ' + $denied + ' kopieen in beschrijfbare mappen geweigerd, ' + ($items.Count - $denied) + ' ernaast toegestaan') | Out-Host
+        Assert-Equal (2 * @($data.windowsFolder.pathExceptions).Count) $denied 'twee kopieen per map zijn getoetst'
+    }
+
+    # Get-RiseWritableWindowsFolders leest alleen ACL's. De toets maakt mappen met een eigen ACL in de werkmap; de huidige gebruiker houdt
+    # volledige toegang, zodat de werkmap weer op te ruimen is.
+    Invoke-ImageTest -Name 'Get-RiseWritableWindowsFolders: vindt mappen waarin Users, Authenticated Users, Everyone of INTERACTIVE kunnen schrijven, en slaat gesloten mappen, regels met InheritOnly, verbodsregels en koppelpunten over' -Action {
+        $tree = Join-Path $workspace 'acl-tree'
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $newFolder = {
+            param([string] $Relative, [object[]] $Rules)
+            $path = Join-Path $tree $Relative
+            New-Item -ItemType Directory -Path $path -Force | Out-Null
+            $acl = Get-Acl -LiteralPath $path
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($explicit in @($acl.Access | Where-Object { -not $_.IsInherited })) { [void] $acl.RemoveAccessRule($explicit) }
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+            foreach ($rule in $Rules) {
+                $inherit = $(if ($rule.ContainsKey('Inherit')) { $rule.Inherit } else { 'ContainerInherit, ObjectInherit' })
+                $propagation = $(if ($rule.ContainsKey('Propagation')) { $rule.Propagation } else { 'None' })
+                $type = $(if ($rule.ContainsKey('Type')) { $rule.Type } else { 'Allow' })
+                $sid = New-Object System.Security.Principal.SecurityIdentifier($rule.Sid)
+                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rule.Rights, $inherit, $propagation, $type)))
+            }
+            Set-Acl -LiteralPath $path -AclObject $acl
+            return $path
+        }
+        $users = 'S-1-5-32-545'
+        $authenticated = 'S-1-5-11'
+        $everyoneSid = 'S-1-1-0'
+        $interactive = 'S-1-5-4'
+        [void] (& $newFolder '' @())
+        [void] (& $newFolder 'users-modify' @(@{ Sid = $users; Rights = 'Modify' }))
+        [void] (& $newFolder 'everyone-write' @(@{ Sid = $everyoneSid; Rights = 'Write' }))
+        [void] (& $newFolder 'authenticated-createfiles' @(@{ Sid = $authenticated; Rights = 'CreateFiles' }))
+        [void] (& $newFolder 'interactive-createfiles' @(@{ Sid = $interactive; Rights = 'CreateFiles' }))
+        [void] (& $newFolder 'append-only' @(@{ Sid = $users; Rights = 'AppendData' }))
+        [void] (& $newFolder 'read-only' @(@{ Sid = $users; Rights = 'ReadAndExecute' }))
+        [void] (& $newFolder 'closed' @())
+        [void] (& $newFolder 'deny-wins' @(@{ Sid = $users; Rights = 'Modify' }, @{ Sid = $users; Rights = 'CreateFiles, AppendData'; Type = 'Deny' }))
+        [void] (& $newFolder 'inherit-only' @(@{ Sid = $users; Rights = 'Modify'; Inherit = 'ContainerInherit'; Propagation = 'InheritOnly' }))
+        [void] (New-Item -ItemType Directory -Path (Join-Path $tree 'inherit-only\kind') -Force)
+        [void] (& $newFolder 'closed-parent' @())
+        [void] (& $newFolder 'closed-parent\open-child' @(@{ Sid = $users; Rights = 'Modify' }))
+        $junction = Join-Path $tree 'koppelpunt'
+        try {
+            $null = & cmd.exe /c mklink /J "$junction" (Join-Path $tree 'users-modify') 2>&1
+            $result = Get-RiseWritableWindowsFolders -Root $tree
+            $found = @{}
+            foreach ($folder in $result.Folders) { $found[$folder.Path.Substring($tree.Length).TrimStart('\')] = $folder }
+            $expected = @('users-modify', 'everyone-write', 'authenticated-createfiles', 'interactive-createfiles', 'append-only', 'inherit-only\kind', 'closed-parent\open-child')
+            Assert-Equal (($expected | Sort-Object) -join ';') (($found.Keys | Sort-Object) -join ';') 'precies de beschrijfbare mappen'
+            foreach ($closed in 'read-only', 'closed', 'deny-wins', 'inherit-only', 'closed-parent', 'koppelpunt') { Assert-True (-not $found.ContainsKey($closed)) "$closed is niet beschrijfbaar" }
+            Assert-Equal 'Users: Modify' $found['users-modify'].Rights 'rechten van users-modify'
+            Assert-Equal 'Everyone: CreateFiles+AppendData' $found['everyone-write'].Rights 'rechten van Write'
+            Assert-Equal 'Authenticated Users: CreateFiles' $found['authenticated-createfiles'].Rights 'rechten van CreateFiles'
+            Assert-Equal 'INTERACTIVE: CreateFiles' $found['interactive-createfiles'].Rights 'INTERACTIVE'
+            Assert-Equal 'Users: AppendData' $found['append-only'].Rights 'rechten van AppendData'
+            Assert-Equal $found['users-modify'].Path $found['users-modify'].Relative 'buiten Windows blijft het pad staan en krijgt geen macro'
+        }
+        finally {
+            if (Test-Path -LiteralPath $junction) { $null = & cmd.exe /c rmdir "$junction" 2>&1 }
         }
     }
 }

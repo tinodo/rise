@@ -352,12 +352,13 @@ try {
         Assert-Throws -Action { Get-RiseAppControlPlatformSigners -Path $incomplete } -Pattern 'onvolledig' -Message 'een onvolledige ondertekenaar'
     }
 
-    Invoke-ImageTest -Name 'Verbodslijst: bron, geen versiegrens, niet cmd, powershell of pwsh, en de bekende omzeilprogramma''s' -Action {
+    Invoke-ImageTest -Name 'Verbodslijst: bron, geen versiegrens, niet cmd, powershell, pwsh of de compilers csc, vbc en jsc, en de bekende omzeilprogramma''s' -Action {
         $list = Get-RiseAppControlBlockList
         Assert-True ($list.SourceUrl -like 'https://learn.microsoft.com/*applications-that-can-bypass-appcontrol') 'de bron is de pagina van Learn'
         Assert-True ($list.SourceDate -match '^\d{4}-\d{2}-\d{2}$') 'de leesdatum staat erbij'
         $names = @($list.FileNames | ForEach-Object { $_.ToLowerInvariant() })
-        foreach ($forbidden in 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll') {
+        # De bouw en de aanvalstest gebruiken csc, vbc en jsc als SYSTEM; voor studenten staan ze in applocker.json.
+        foreach ($forbidden in 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll', 'csc.exe', 'vbc.exe', 'jsc.exe') {
             Assert-True ($names -notcontains $forbidden) "$forbidden hoort niet in de verbodslijst van het apparaat"
         }
         foreach ($expected in 'msbuild.exe', 'mshta.exe', 'wscript.exe', 'cscript.exe', 'bash.exe', 'wsl.exe', 'installutil.exe', '.net host', 'wmic.exe') {
@@ -376,6 +377,11 @@ try {
         $shell = Join-Path $workspace 'block-shell.json'
         Set-Content -LiteralPath $shell -Encoding UTF8 -Value '{ "schemaVersion": 1, "entries": [ { "fileName": "PowerShell.exe" } ] }'
         Assert-Throws -Action { Get-RiseAppControlBlockList -Path $shell } -Pattern 'hoort niet in de verbodslijst' -Message 'powershell in de lijst'
+        foreach ($compiler in 'csc.exe', 'VBC.EXE', 'jsc.exe') {
+            $compilerList = Join-Path $workspace ('block-' + $compiler + '.json')
+            Set-Content -LiteralPath $compilerList -Encoding UTF8 -Value ('{ "schemaVersion": 1, "entries": [ { "fileName": "' + $compiler + '" } ] }')
+            Assert-Throws -Action { Get-RiseAppControlBlockList -Path $compilerList } -Pattern 'hoort niet in de verbodslijst' -Message "$compiler in de lijst"
+        }
     }
 
     Invoke-ImageTest -Name 'Verbodsbasis: een Deny-regel per programma, voor alle versies en alleen voor gebruikersmodus' -Action {
