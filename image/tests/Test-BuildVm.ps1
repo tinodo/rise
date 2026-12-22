@@ -288,8 +288,11 @@ function Invoke-FakeCommand {
             return $null
         }
         'vm run-command show' {
+            # Zoals de echte opdracht: --expand bestaat niet, en zonder --instance-view geeft az geen instance view terug.
+            if ($Arguments -contains '--expand') { return New-Answer -ExitCode 2 -Error 'az: error: unrecognized arguments: --expand instanceView' }
             $record = $vm.RunCommands[(Get-OptionValue -Arguments $Arguments -Name '--name')]
             if ($null -eq $record) { return New-Answer -ExitCode 3 -Error 'ERROR: (ResourceNotFound) niet gevonden' }
+            if (-not ($Arguments -contains '--instance-view')) { return New-Answer -Json '{"provisioningState":"Succeeded"}' }
             $record.Polls++
             if ($record.Label -eq $o.NeverTerminal -or $record.Polls -lt 2) {
                 return New-Answer -Json '{"provisioningState":"Succeeded","instanceView":{"executionState":"Running"}}'
@@ -669,6 +672,9 @@ try {
         Assert-Equal 'vm run-command create' $order[0] 'eerst maken'
         Assert-Equal 'vm run-command delete' $order[-1] 'dan verwijderen'
         Assert-True (@($order | Where-Object { $_ -eq 'vm run-command show' }).Count -ge 2) 'de staat wordt gelezen tot er een eindstaat is'
+        $show = @($script:CallArgs[[array]::IndexOf(@($script:Calls), 'vm run-command show')])
+        Assert-True ($show -contains '--instance-view') 'de staat wordt gelezen met --instance-view (de vlag van az vm run-command show)'
+        Assert-True (-not ($show -contains '--expand')) 'az vm run-command show kent geen --expand'
         Assert-Equal 1 $script:Vm.RunDeletes 'de Run Command is verwijderd'
         Assert-Equal 0 @($script:Vm.RunCommands.Keys).Count 'er staat er geen meer op de VM'
         $delete = @($script:CallArgs[[array]::LastIndexOf(@($script:Calls), 'vm run-command delete')])

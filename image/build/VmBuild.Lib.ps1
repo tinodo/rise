@@ -331,7 +331,7 @@ function Invoke-VmRunCommand {
             param($Where, $CommandName, $Failures)
             $answer = Invoke-AzSafe -Arguments @(
                 'vm', 'run-command', 'show', '--resource-group', $Where.ResourceGroup, '--vm-name', $Where.VmName,
-                '--name', $CommandName, '--expand', 'instanceView', '--output', 'json') `
+                '--name', $CommandName, '--instance-view', '--output', 'json') `
                 -AllowFailure -Quiet -Description 'Run Command lezen'
             if (-not $answer.Success) {
                 $Failures.Misses++

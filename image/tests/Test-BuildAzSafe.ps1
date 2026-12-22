@@ -426,7 +426,7 @@ Invoke-ImageTest -Name 'Bouwmethode vm: Run Command, extensies, vastleggen en de
     Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('{}') }
     $allowed = @(
         @('vm', 'run-command', 'create', '--resource-group', 'rg-x', '--vm-name', 'vm-x', '--name', 'rise-step-001', '--script', '@x.ps1', '--async-execution', 'true', '--no-wait'),
-        @('vm', 'run-command', 'show', '--resource-group', 'rg-x', '--vm-name', 'vm-x', '--name', 'rise-step-001', '--expand', 'instanceView'),
+        @('vm', 'run-command', 'show', '--resource-group', 'rg-x', '--vm-name', 'vm-x', '--name', 'rise-step-001', '--instance-view'),
         @('vm', 'run-command', 'delete', '--resource-group', 'rg-x', '--vm-name', 'vm-x', '--name', 'rise-step-001', '--yes', '--no-wait'),
         @('vm', 'extension', 'list', '--resource-group', 'rg-x', '--vm-name', 'vm-x'),
         @('vm', 'extension', 'delete', '--resource-group', 'rg-x', '--vm-name', 'vm-x', '--name', 'ext'),
