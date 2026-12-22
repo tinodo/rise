@@ -520,6 +520,25 @@ try {
         Assert-Equal 1 $thrown.Code 'een fout in de stap geeft 1'
         Assert-Equal 'EXIT=1' $thrown.Output[-1] 'en EXIT=1 als laatste regel'
         Assert-True (@($thrown.Output | Where-Object { $_ -like 'FOUT: *stap kapot*' }).Count -eq 1) 'de melding van de fout staat in de uitvoer'
+        Assert-True (@($thrown.Output | Where-Object { $_ -match '^PLEK: rise-run\.ps1:1 throw ' }).Count -eq 1) 'de plek van de fout: bestand zonder map, regelnummer en de regel zelf'
+
+        # Een fout diep in een aangeroepen script: de plek wijst naar de regel in dat script en de stapel noemt de functie, zonder mappen.
+        $deepFile = Join-Path $directory 'callee-throw.ps1'
+        $deepText = "function Fail-Here {`n    param(`$x)`n    throw ('kapot ' + `$x + ' " + [char] 233 + "')`n}`nFail-Here 1`n"
+        [IO.File]::WriteAllText($deepFile, $deepText, [Text.UTF8Encoding]::new($true))
+        $deep = & $run @("& '$deepFile'") 'deep'
+        Assert-Equal 1 $deep.Code 'ook een fout in een aangeroepen script geeft 1'
+        $place = @($deep.Output | Where-Object { $_ -like 'PLEK: *' })
+        Assert-Equal 1 $place.Count 'precies een regel PLEK'
+        Assert-True ($place[0] -match '^PLEK: callee-throw\.ps1:3 throw \(''kapot '' \+ \$x \+ '' \?''\)$') "de regel en het bestand van de fout, ASCII ('$($place[0])')"
+        $stack = @($deep.Output | Where-Object { $_ -like 'STAPEL: *' })
+        Assert-Equal 1 $stack.Count 'precies een regel STAPEL'
+        Assert-True ($stack[0] -match 'at Fail-Here, callee-throw\.ps1: line 3 < at <ScriptBlock>, callee-throw\.ps1: line 5 < at <ScriptBlock>, rise-run\.ps1: line 1$') "de aanroepstapel, zonder mappen ('$($stack[0])')"
+        foreach ($line in $place + $stack) {
+            Assert-True ($line.Length -le 200 -and $line -cmatch '\A[\x20-\x7E]+\z' -and $line -notmatch '[A-Za-z]:\\') "de regel is ASCII, hoogstens 200 tekens en zonder pad: $line"
+        }
+        $long = & $run @("throw ('x' * 600)") 'long'
+        Assert-True (@($long.Output | Where-Object { $_ -like 'PLEK: *' }).Count -eq 1 -and @($long.Output | Where-Object { $_.Length -gt 400 }).Count -eq 0) 'een lange fout geeft regels van hoogstens 400 tekens'
 
         $callee = Join-Path $directory 'callee.ps1'
         [IO.File]::WriteAllText($callee, "exit 5`r`n")
