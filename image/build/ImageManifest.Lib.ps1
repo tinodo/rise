@@ -64,13 +64,22 @@ function Get-ImageManifestEntry {
         [Parameter(Mandatory)]
         [string] $RepositoryRoot,
 
-        [string[]] $Packs = @()
+        [string[]] $Packs = @(),
+
+        # Het pad (in de repository, onder image/config) van de gekozen configuratie. Hij komt als
+        # C:\RISE-build\config.json op de VM; de stap policy leest daaruit de pakketten, de websites en de modus.
+        [string] $ConfigSource = ''
     )
 
     $entries = [System.Collections.Generic.List[object]]::new()
     $add = {
         param($File, $Target, $Class)
         $entries.Add([pscustomobject]@{ File = $File; Target = $Target; Class = $Class })
+    }
+
+    if ($ConfigSource -ne '') {
+        $configFull = Resolve-ImageConfigPath -Path $ConfigSource -RepositoryRoot $RepositoryRoot
+        & $add ([pscustomobject]@{ Path = $configFull; Source = ($ConfigSource -replace '\\', '/') }) 'C:\RISE-build\config.json' 'build'
     }
 
     $probe = Join-Path $RepositoryRoot 'image\payload\probe.ps1'
@@ -134,14 +143,16 @@ function New-ImageManifest {
         [string[]] $Packs = @(),
 
         [Parameter(Mandatory)]
-        [datetime] $GeneratedUtc
+        [datetime] $GeneratedUtc,
+
+        [string] $ConfigSource = ''
     )
 
     if ($CommitSha -notmatch '^[0-9a-f]{40}$') {
         throw 'Het manifest hoort bij een volledige commit-SHA van 40 tekens.'
     }
     $records = [System.Collections.Generic.List[object]]::new()
-    foreach ($entry in Get-ImageManifestEntry -RepositoryRoot $RepositoryRoot -Packs $Packs) {
+    foreach ($entry in Get-ImageManifestEntry -RepositoryRoot $RepositoryRoot -Packs $Packs -ConfigSource $ConfigSource) {
         $source = $entry.File.Source
         if ($source -notmatch '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' -or $source -match '(^|/)\.\.?(/|$)') {
             throw "Het pad past niet in een URL of in het manifest: $source. Gebruik alleen letters, cijfers, punt, streepje en underscore."

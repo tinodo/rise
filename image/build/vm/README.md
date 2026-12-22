@@ -1,0 +1,163 @@
+# De stappen na de pakketten: shell, policy, firstboot, lockdown
+
+Deze map heeft de scripts die op de build-VM draaien. `Install-Payload.ps1`, `Install-Packs.ps1` en `Inventory.ps1` horen bij de bouwketen (zie `image/build/README.md`). De vier scripts hieronder zijn de stappen die volgen op de pakketten, in deze volgorde (`image/build/post-pack-steps.json`):
+
+| Stap | Script | Wat |
+|---|---|---|
+| `shell` | `Build-Shell.ps1` | compileert de RISE-shell naar `C:\Program Files\RISE\Shell\RiseShell.exe` |
+| `policy` | `Build-Policy.ps1` | bouwt `C:\RISE\policy\` zoals de eerste start het verwacht |
+| `firstboot` | `Install-FirstBoot.ps1` | registreert de taak `RISE First Boot` |
+| `lockdown` | `Lockdown.ps1` | stub; de eigenaar van de instellingen vervangt hem |
+
+Alles is Windows PowerShell 5.1 en alleen ASCII. Zonder `-Apply` is elk script een plan: het leest en controleert, schrijft op wat het zou doen en wijzigt niets. Een fout geeft afsluitcode 1 en een korte regel `FOUT: <code>: <uitleg>`.
+
+## Let op: Image Builder roept de stappen zonder -Apply aan
+
+Het sjabloon (`image/bicep/image-template.bicep`) maakt van elke stap een PowerShell-stap met `scriptUri`. Image Builder kent voor zo'n stap geen argumenten, dus de stappen draaien nu als plan en doen niets. Dat is een gat in het contract. Het sjabloon hoort de stappen op dezelfde manier aan te roepen als `install-payload`: een stap `File` die het script op een vast pad zet, en een stap `PowerShell` met `inline` die het met `-Apply` aanroept. Voorstel voor `postPackCustomizers` (de naam van een stap is `step.name`):
+
+```text
+{ type: 'File', name: 'file-<naam>', sourceUri: step.scriptUri, sha256Checksum: step.sha256Checksum, destination: 'C:\\Windows\\Temp\\rise-step-<naam>.ps1' }
+{ type: 'PowerShell', name: '<naam>', runElevated: true, runAsSystem: true,
+  inline: [ '$ErrorActionPreference = ''Stop''', '& ''C:\\Windows\\Temp\\rise-step-<naam>.ps1'' -Apply' ] }
+```
+
+Dat is een wijziging van de eigenaar van `image/bicep` en `ImageBuild.Lib.ps1`. Tot dan bouwt een echte build geen beleid; de eerste start faalt dan met `appcontrol` (zie `image/payload/README.md`).
+
+## Build-Shell.ps1
+
+`Build-Shell.ps1 [-Apply] [-BuildRoot C:\RISE-build] [-OutputDirectory <map>]` roept `C:\RISE-build\shell\build-shell.ps1` aan (met `-Apply` en `-OutputDirectory` als die zijn opgegeven). Met `-Apply` geeft het een object terug met `Path` en `Sha256` van `RiseShell.exe` en controleert het dat het bestand bestaat en de hash een SHA-256 is. `Build-Policy.ps1` berekent de hash zelf opnieuw uit het bestand.
+
+## Build-Policy.ps1
+
+```text
+Build-Policy.ps1 [-Apply] [-Root C:\RISE] [-BuildRoot C:\RISE-build] [-AppControlMode audit|enforced]
+                 [-ShellDirectory <map>] [-LibPath <map>] [-ConfigPath <bestand>] [-AllowSkeleton]
+                 [-Compiler <scriptblock>] [-Scanner <scriptblock>]
+```
+
+`-AllowSkeleton`, `-Compiler` en `-Scanner` zijn voor tests (zie hieronder).
+
+### Invoer
+
+| Bron | Waarvoor |
+|---|---|
+| `C:\RISE-build\config.json` | de gekozen configuratie: pakketten, websites (`edge.allowedSites`) en de modus (`appControl.mode`). Het manifest zet hem neer (klasse `build`). |
+| `C:\RISE-build\policy\**` | de bronnen en generatoren van `image/policy` (class `build`) |
+| `C:\RISE\bin\**`, `C:\RISE\probe.ps1`, `C:\RISE\bin\lib\*.psm1` | de RISE-scripts en -modules (class `runtime`, al neergezet). De modules `RiseVm.psm1` en `RisePolicy.psm1` komen uit `-LibPath` (standaard `C:\RISE\bin\lib`). |
+| `C:\RISE\packs\<pakket>\pack.json` | de beschrijving van elk pakket van de configuratie |
+| `C:\Program Files\RISE\Shell\RiseShell.exe` | de gecompileerde shell (stap `shell`) |
+| `C:\Program Files\<pakketmap>` | de geïnstalleerde bestanden van elk pakket (`installDir` uit `pack.json`), voor de scan |
+
+### De boom
+
+Dit is wat het script schrijft. De namen en vormen zijn die van het runtime-contract (`image/payload/README.md`, *Wat de build klaarzet*). Aan het eind leest het script de firewallregels, beide `Registry.pol`-bestanden en `manifest.json` terug met dezelfde functies als de eerste start (`Get-RiseFirewallRules`, `Read-RiseRegistryPol`, `Get-RiseManifestHash`).
+
+| Bestand onder `C:\RISE\policy\` | Wat |
+|---|---|
+| `appcontrol\base-allow.cip` | de toegestane lijst: `New-RiseAppControlAllowPolicy` uit `RiseAppControlPolicy.psm1`, gecompileerd met `ConvertTo-RiseCip` |
+| `appcontrol\base-deny.cip` | de verbodslijst: `New-RiseAppControlDenyPolicy` |
+| `appcontrol\packs\<pakket>.cip` | de aanvulling van een pakket: `New-RisePackSupplemental` |
+| `applocker\applocker.json` | kopie van `image/policy/applocker/applocker.json`; de eerste start bouwt daaruit de AppLocker-regels van het profiel |
+| `firewall\base.json` | kopie van `image/policy/firewall/base.json` |
+| `firewall\packs\<pakket>.json` | de firewallregels van een pakket met eindpunten (zie hieronder) |
+| `gpo\machine\Registry.pol`, `gpo\nonadmin\Registry.pol` | de vaste instellingen uit `image/policy/registry`: `Get-RiseRegistrySettings` en `ConvertTo-RiseRegistryPol -Scope` |
+| `ceiling.json` | het plafond (`ceiling.schema.json`): per pakket de `id`'s van de startbestanden, en de websites uit de configuratie |
+| `manifest.json` | de SHA-256 van elk bestand hierboven en van `RiseShell.exe` (zie hieronder) |
+
+De tussenbestanden (de XML van de beleidsbestanden) staan in `C:\RISE-build\work\appcontrol\`. Ze blijven niet in het image: `C:\RISE-build` gaat weg bij de lockdown.
+
+De Edge-websites en de startpagina komen niet uit de build maar uit het profiel bij de eerste start. `Registry.pol` van de build heeft ze niet.
+
+### De modus
+
+`appControl.mode` in de configuratie is `audit` of `enforced`. `-AppControlMode` wint van de configuratie. Zonder beide is de modus `audit`: dat is de veilige kant, want een auditversie is nooit bruikbaar voor een examen. De bron van de keuze staat in de uitvoer.
+
+- `audit`: optie 3 (`Enabled:Audit Mode`) staat in beide basisbeleiden. Onopgeloste platformonderdelen in `platform-signers.json` geven een waarschuwing.
+- `enforced`: optie 3 staat nergens. Het script weigert zolang `platform-signers.json` onopgeloste onderdelen heeft (`platform-signers-unresolved`) en laat `Test-RiseAppControlPolicyMode -RequireEnforced` over de XML lopen. Dat is dezelfde weigering als die van de generator.
+
+De RISE-bestanden die de toegestane lijst op hash toestaat, zijn alle `.ps1`, `.psm1` en `.psd1` onder `C:\RISE\bin`, `C:\RISE\probe.ps1` en `RiseShell.exe`. ConfigCI maakt met `-ScriptFileNames` voor een `.ps1` en een `.psm1` elk drie hashregels: `Authenticode SIP Sha256`, `Sha1` en `Sha256` van het bestand (gemeten op een werkplek met ConfigCI; de live toets telt de regels op de runner). Een module die niet op hash is toegestaan, draait onder een gehandhaafd beleid in Constrained Language Mode; dat het zo gaat bij een echt gehandhaafd beleid is niet gemeten (proef 3).
+
+### De firewallregels van een pakket
+
+`pack.json` koppelt een eindpunt niet aan een programma. De keuze: **elk programma van het pakket mag elk eindpunt van het pakket bereiken.** De programma's zijn de startbestanden en de kindprocessen die op `.exe` of `.com` eindigen, als volledige paden (`installDir` plus het relatieve pad; dezelfde paden als de AppLocker-regels van `apply-profile.ps1`). Per eindpunt en per programma komt een regel:
+
+- naam `rise-pack-<pakket>-<n>-<m>` (eindpunt `n`, programma `m`, vanaf 1); `Allow`, `Outbound`, `TCP` of `UDP`, de poorten van het eindpunt en `program` met het volledige pad;
+- een hostnaam staat in `hosts` (de eerste start zet hem om in adressen); een IPv4-adres staat in `remoteAddresses`;
+- een regel heeft altijd een programma: het schema staat een toestemming zonder binding niet toe. Heeft een pakket eindpunten maar geen programma om aan te binden, dan faalt de build (`pack-endpoints-no-program`).
+
+Dat is breder dan 'per programma' in het ontwerp: een startbestand dat een licentieserver niet nodig heeft, mag hem toch bereiken. Een veld `program` per eindpunt in `pack.json` zou dat versmallen. Dat is een voorstel aan de eigenaar van `pack.schema.json`; zonder dat veld kan de build het onderscheid niet maken.
+
+### manifest.json
+
+De vorm die `Get-RiseManifestHash` in `RiseVm.psm1` leest, en die dit script schrijft:
+
+```json
+{
+  "schemaVersion": 1,
+  "files": [
+    { "path": "C:\\Program Files\\RISE\\Shell\\RiseShell.exe", "sha256": "<64 kleine hexadecimale tekens>" },
+    { "path": "C:\\RISE\\policy\\appcontrol\\base-allow.cip", "sha256": "..." }
+  ]
+}
+```
+
+- `path` is het pad op de VM, ook als de test `-Root` of `-ShellDirectory` heeft verlegd. De runtime herkent `RiseShell.exe` op de bestandsnaam; er staat precies een bestand met die naam in.
+- `sha256` is de SHA-256 van de bytes van het bestand (kleine letters).
+- De lijst heeft alles onder `C:\RISE\policy\` behalve `manifest.json` zelf, en de shell. Hij is gesorteerd op pad (zonder hoofdletters) en bevat geen tijd, zodat dezelfde invoer dezelfde bytes geeft.
+- Dit is niet het manifest van de bouwketen (`image/schemas/manifest.schema.json`). Dat noemt bestanden onder `C:\RISE` en `C:\RISE-build` en wordt aan het eind verwijderd.
+
+### Foutcodes
+
+| Code | Betekenis |
+|---|---|
+| `config-missing`, `config-packs`, `config-pack-name`, `config-pack-duplicate`, `config-site`, `config-mode` | de configuratie ontbreekt of klopt niet |
+| `input-missing` | een bron, een module of een map ontbreekt |
+| `pack-missing`, `pack-invalid` | `pack.json` ontbreekt of is ongeldig (dezelfde toets als de VM: `Test-RisePack`) |
+| `pack-endpoints-no-program`, `pack-endpoint-protocol` | de firewallregels van een pakket zijn niet te maken |
+| `shell-missing` | `RiseShell.exe` ontbreekt (draai eerst `Build-Shell.ps1`) |
+| `platform-signers-unresolved` | een gehandhaafde bouw met onopgeloste platformonderdelen |
+| `mode-mismatch`, `cip-missing`, `policy-empty-<laag>`, `policy-unreadable-<laag>`, `manifest-shell` | het resultaat klopt niet na het schrijven |
+
+Fouten van de generators (bijvoorbeeld een aanvulling die de toets weigert, of een pakket met `comObjects`: de lijst met toegestane COM-objecten is leeg) komen als `FOUT: <tekst van de generator>`.
+
+### Haken voor tests
+
+`-Compiler { param($XmlPath, $CipPath) }` vervangt `ConvertFrom-CIPolicy` (standaard `ConvertTo-RiseCip`). `-Scanner { param($Kind, $Files, $Directory) }` vervangt de scan van ConfigCI: `$Kind` is `rise` (`$Files` is de lijst met RISE-bestanden) of `pack` (`$Directory` is `installDir`). Beide geven een inventaris terug (`New-RiseCiInventory`). `-AllowSkeleton` laat de generators een eigen skelet gebruiken als de voorbeeldbeleiden van Windows ontbreken.
+
+## Install-FirstBoot.ps1
+
+`Install-FirstBoot.ps1 [-Apply] [-Root C:\RISE] [-LibPath <map>]` roept `C:\RISE\bin\Install-FirstBootTask.ps1` aan (met `-Apply` als dat is opgegeven) en geeft de afsluitcode door. Zonder `-Apply` toont het de taak als XML. De build schrijft alleen bestanden en deze taak: de rest van de eerste start gebeurt in `first-boot.ps1`.
+
+## Lockdown.ps1
+
+Een stub: schrijft `lockdown: nog niet gebouwd` en geeft afsluitcode 0, ook met `-Apply`. De eigenaar van de instellingen vervangt hem. De echte lockdown is de laatste stap voor sysprep; `image/build/README.md` vraagt hem `C:\RISE-build` te verwijderen (ook `config.json` en `work\`).
+
+## De configuratie op de VM
+
+De configuratie komt niet vanzelf op de VM. `New-ImageManifest` neemt hem op als `C:\RISE-build\config.json` (klasse `build`) als de aanroeper `-ConfigSource` meegeeft; `Invoke-ImageBuild.ps1` geeft de gekozen configuratie mee. `image-config.schema.json` heeft een sectie `appControl` met `mode` (`audit` of `enforced`). Zonder die sectie is de modus `audit`. In `rise-test.json` staat `audit`.
+
+## Tests
+
+| Bestand | Wat |
+|---|---|
+| `image/tests/Test-BuildPolicy.vm.ps1` | `Build-Policy.ps1` met de echte generators en bronnen in een tijdelijke map, voor beide modi en voor de fouten; de firewallregels; het contract met `apply-profile.ps1` (plan-modus); de stappen na de pakketten (bestaan, ASCII, Windows PowerShell 5.1); `Build-Shell.ps1`, `Install-FirstBoot.ps1` en `Lockdown.ps1`. ConfigCI is niet nodig: een nep-compiler en een nep-scan vervangen hem. |
+| `image/tests/Test-Manifest.ps1` | onder meer de regel voor `config.json` in het manifest |
+| `image/tests/BuildPolicyHelpers.ps1` | de nagemaakte build-VM en de haken, gedeeld door de test en de live test |
+| `image/tests/live/Live-BuildPolicy.vm.ps1` | alleen op de runner: bouwt de shell en het testpakket echt (csc), draait `Build-Policy.ps1 -Apply` met ConfigCI, laadt de uitkomst in **auditmodus** met CiTool en verwijdert hem, en laat `apply-profile.ps1` de boom lezen |
+| `image/tests/live/Live-AvdAgentSigners.ps1` | alleen op de runner: de ondertekenaars van de AVD-agent en de boot loader uit hun MSI (zie hieronder) |
+
+## De ondertekenaars van de AVD-agent en de boot loader
+
+`Live-AvdAgentSigners.ps1` downloadt de twee MSI's van de links op Learn (*Add session hosts to a host pool*, gelezen op 22 december 2026: `https://go.microsoft.com/fwlink/?linkid=2310011` voor de agent en `https://go.microsoft.com/fwlink/?linkid=2311028` voor de boot loader), controleert de Authenticode-handtekening van elk MSI, pakt het uit met `msiexec /a` en laat ConfigCI de ondertekenaars van de bestanden lezen. Het logboek van de run toont per ondertekenaar de uitgever, de CA, het `CertRoot` van ConfigCI en de bestanden met hun originele naam en versie. Alles staat in een tijdelijke map die de toets verwijdert; er wordt niets in de repository opgeslagen. De waarden zijn de invoer voor `platform-signers.json`; een mens zet de status (zie `image/policy/appcontrol/README.md`).
+
+## Wat het contract niet dekt
+
+- **De aanroep met `-Apply`.** Zie hierboven: het sjabloon roept de stappen nu zonder `-Apply` aan.
+- **`state\` en `logs\`.** `image/payload/README.md` zegt dat de build lege mappen `state\` en `logs\` klaarzet, met `logs\` alleen voor beheerders. Geen van de stappen doet dat. Het hoort bij de lockdown of bij een eigen stap.
+- **`C:\RISE\vendor\`.** De agent-MSI en de boot loader-MSI komen niet in deze ronde in het image: de test-VM wordt niet geregistreerd. Open punt voor de ronde waarin de registratie getest wordt.
+- **Verwijderen van `C:\RISE-build`.** `config.json`, de scripts en de tussenbestanden staan daar tot de lockdown ze verwijdert.
+- **COM-objecten van pakketten.** De lijst met toegestane COM-objecten voor een aanvulling is leeg; een pakket met `comObjects` faalt.
+- **Platformonderdelen.** Zolang `platform-signers.json` onopgeloste onderdelen heeft, kan alleen een auditbouw slagen. De eerste echte build is dus een auditbouw.
+- **Niet gemeten op een echte build-VM:** de duur van de scan met ConfigCI (vooral bij een pakket met veel bestanden), de aanwezigheid van ConfigCI en de voorbeeldbeleiden van Windows op de Windows 11-image, en of de hashregels van de scripts (op de bytes met LF zoals ze uit GitHub komen) kloppen met wat PowerShell bij de controle berekent. Dat meten de proeven 2 en 3.
+- **`image/README.md`** noemt nog `applocker\base.xml` en `applocker\apps\<pack>.xml`; het contract van `image/payload/README.md` en deze stap is `applocker\applocker.json`.
+- **De open punt 'De vorm van `policy\manifest.json`'** in `image/payload/README.md` is met dit bestand beantwoord. De eigenaar van `image/payload` kan het bijwerken.

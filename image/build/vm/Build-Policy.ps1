@@ -1,0 +1,411 @@
+# Build-Policy.ps1 - bouwt C:\RISE\policy\ op de build-VM, precies zoals de eerste start het verwacht.
+# Windows PowerShell 5.1, alleen ASCII. Dit is de stap 'policy' na de pakketten (image/build/post-pack-steps.json).
+# Zonder -Apply is dit een plan: het script leest alleen, controleert de invoer en schrijft op wat het zou doen.
+#
+# Invoer (op de VM):
+#   C:\RISE-build\config.json            de gekozen configuratie van de build (klasse build in het manifest)
+#   C:\RISE-build\policy\**               de bronnen en de generatoren van image/policy
+#   C:\RISE\bin\** en C:\RISE\probe.ps1   de RISE-scripts en -modules (runtime, al neergezet)
+#   C:\RISE\packs\<pakket>\pack.json      de beschrijving van elk pakket van de configuratie
+#   C:\Program Files\RISE\Shell\RiseShell.exe   de gecompileerde shell (stap 'shell')
+# Uitvoer: C:\RISE\policy\ (zie image/build/vm/README.md voor de boom en de vorm van manifest.json).
+# -Root en -BuildRoot verleggen de twee mappen, -ShellDirectory de map van de shell, -LibPath de modules van de
+# runtime. -Compiler en -Scanner zijn haken voor tests: ze vervangen ConvertFrom-CIPolicy en de scan van ConfigCI.
+[CmdletBinding()]
+param(
+    [switch] $Apply,
+    [string] $Root = 'C:\RISE',
+    [string] $BuildRoot = 'C:\RISE-build',
+    [ValidateSet('audit', 'enforced')]
+    [string] $AppControlMode,
+    [string] $ShellDirectory = (Join-Path $(if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }) 'RISE\Shell'),
+    [string] $LibPath = (Join-Path $Root 'bin\lib'),
+    [string] $ConfigPath = (Join-Path $BuildRoot 'config.json'),
+    [switch] $AllowSkeleton,
+    [scriptblock] $Compiler,
+    [scriptblock] $Scanner
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$script:ExitCode = 0
+
+function Write-Line {
+    param([string] $Text)
+    Write-Output $Text
+}
+
+# --- JSON schrijven: vaste volgorde, vaste inspringing, LF, alleen ASCII ----------------------------------------------
+
+function ConvertTo-JsonString {
+    param([string] $Text)
+    $builder = New-Object System.Text.StringBuilder
+    [void] $builder.Append('"')
+    foreach ($character in $Text.ToCharArray()) {
+        $code = [int] $character
+        if ($code -eq 34) { [void] $builder.Append('\"') }
+        elseif ($code -eq 92) { [void] $builder.Append('\\') }
+        elseif ($code -eq 10) { [void] $builder.Append('\n') }
+        elseif ($code -eq 13) { [void] $builder.Append('\r') }
+        elseif ($code -eq 9) { [void] $builder.Append('\t') }
+        elseif ($code -lt 32 -or $code -gt 126) { [void] $builder.Append('\u' + $code.ToString('x4')) }
+        else { [void] $builder.Append($character) }
+    }
+    [void] $builder.Append('"')
+    return $builder.ToString()
+}
+
+function ConvertTo-JsonText {
+    param($Value, [int] $Level = 0)
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
+    if ($Value -is [int] -or $Value -is [long]) { return ([string] $Value) }
+    if ($Value -is [string]) { return (ConvertTo-JsonString -Text $Value) }
+    $inner = '  ' * ($Level + 1)
+    $outer = '  ' * $Level
+    if ($Value -is [System.Collections.IDictionary]) {
+        if ($Value.Count -eq 0) { return '{}' }
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($key in $Value.Keys) {
+            [void] $parts.Add($inner + (ConvertTo-JsonString -Text ([string] $key)) + ': ' + (ConvertTo-JsonText -Value $Value[$key] -Level ($Level + 1)))
+        }
+        return ('{' + "`n" + ($parts -join (',' + "`n")) + "`n" + $outer + '}')
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $items = @($Value)
+        if ($items.Count -eq 0) { return '[]' }
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($item in $items) { [void] $parts.Add($inner + (ConvertTo-JsonText -Value $item -Level ($Level + 1))) }
+        return ('[' + "`n" + ($parts -join (',' + "`n")) + "`n" + $outer + ']')
+    }
+    throw ('json-type: ' + $Value.GetType().FullName)
+}
+
+function Write-TextFile {
+    param([string] $Path, [string] $Text)
+    $directory = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
+    [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.ASCIIEncoding))
+}
+
+function Get-Sha256 {
+    param([string] $Path)
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $algorithm = [System.Security.Cryptography.SHA256]::Create()
+        try { return (($algorithm.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) -join '') }
+        finally { $algorithm.Dispose() }
+    }
+    finally { $stream.Dispose() }
+}
+
+function Get-Member2 {
+    # Een eigenschap van een JSON-object, of de standaardwaarde als ze ontbreekt (werkt onder StrictMode).
+    param($Object, [string] $Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $Default }
+    return $property.Value
+}
+
+# --- Invoer lezen -------------------------------------------------------------------------------------------------------
+
+function Read-BuildConfig {
+    param([string] $Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw ('config-missing: ' + $Path + ' ontbreekt. De manifestregel voor de configuratie (klasse build, C:\RISE-build\config.json) zet hem neer.')
+    }
+    $config = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    $packs = @(Get-Member2 $config 'packs' @() | ForEach-Object { [string] $_ })
+    if ($packs.Count -lt 1) { throw 'config-packs: de configuratie noemt geen pakketten.' }
+    $seen = @{}
+    foreach ($name in $packs) {
+        if ($name -cnotmatch '\A[a-z][a-z0-9-]{1,38}[a-z0-9]\z') { throw ('config-pack-name: ongeldige pakketnaam ' + $name) }
+        if ($seen.ContainsKey($name)) { throw ('config-pack-duplicate: ' + $name) }
+        $seen[$name] = $true
+    }
+    $edge = Get-Member2 $config 'edge' $null
+    $sites = @(Get-Member2 $edge 'allowedSites' @() | ForEach-Object { ([string] $_).ToLowerInvariant() })
+    $siteSeen = @{}
+    $uniqueSites = New-Object System.Collections.Generic.List[string]
+    foreach ($site in $sites) {
+        if ($site -cnotmatch '\A[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\z') { throw ('config-site: ongeldige hostnaam ' + $site) }
+        if (-not $siteSeen.ContainsKey($site)) { $siteSeen[$site] = $true; [void] $uniqueSites.Add($site) }
+    }
+    $appControl = Get-Member2 $config 'appControl' $null
+    $mode = [string] (Get-Member2 $appControl 'mode' '')
+    if ($mode -ne '' -and $mode -cne 'audit' -and $mode -cne 'enforced') { throw ('config-mode: appControl.mode is audit of enforced, niet ' + $mode) }
+    return [pscustomobject]@{ Packs = $packs; Sites = $uniqueSites.ToArray(); Mode = $mode }
+}
+
+function Get-PackProgram {
+    # De programma's van een pakket waaraan een firewallregel kan worden gebonden: de startbestanden en de
+    # kindprocessen (.exe en .com), als volledige paden. De paden volgen dezelfde regels als de AppLocker-regels van
+    # apply-profile.ps1 (Get-RisePackChildren en het pad van een startbestand).
+    param($Pack)
+    $installDir = ([string] $Pack.installDir).TrimEnd('\')
+    $paths = New-Object System.Collections.Generic.List[string]
+    foreach ($start in @($Pack.startFiles)) {
+        $relative = ([string] $start.path).Replace('/', '\')
+        $full = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($installDir, $relative))
+        if ($full -match '(?i)\.(exe|com)\z') { [void] $paths.Add($full) }
+    }
+    foreach ($child in (Get-RisePackChildren -Pack $Pack)) { [void] $paths.Add([string] $child) }
+    $unique = @{}
+    $result = New-Object System.Collections.Generic.List[string]
+    foreach ($path in $paths) {
+        $key = $path.ToLowerInvariant()
+        if (-not $unique.ContainsKey($key)) { $unique[$key] = $true; [void] $result.Add($path) }
+    }
+    $sorted = $result.ToArray()
+    [System.Array]::Sort($sorted, [System.StringComparer]::OrdinalIgnoreCase)
+    return , $sorted
+}
+
+function New-PackFirewallRules {
+    # Een regel per eindpunt en per programma: pack.json koppelt een eindpunt niet aan een programma, dus elk programma van
+    # het pakket mag elk eindpunt van het pakket bereiken. De regel is altijd aan een programma gebonden.
+    param([string] $PackName, $Pack, [string[]] $Programs)
+    $endpoints = @(Get-Member2 $Pack 'endpoints' @())
+    $rules = New-Object System.Collections.Generic.List[object]
+    if ($endpoints.Count -eq 0) { return , @() }
+    if ($Programs.Count -eq 0) { throw ('pack-endpoints-no-program: ' + $PackName + ' heeft eindpunten maar geen programma (.exe of .com) om de regels aan te binden.') }
+    $endpointIndex = 0
+    foreach ($endpoint in $endpoints) {
+        $endpointIndex++
+        $hostName = ([string] $endpoint.host).ToLowerInvariant()
+        $protocol = ([string] $endpoint.protocol).ToUpperInvariant()
+        if ($protocol -cne 'TCP' -and $protocol -cne 'UDP') { throw ('pack-endpoint-protocol: ' + $PackName + ' eindpunt ' + $endpointIndex) }
+        $purpose = [string] (Get-Member2 $endpoint 'purpose' '')
+        $description = ('Eindpunt van ' + $PackName + ': ' + $purpose)
+        if ($description.Length -gt 200) { $description = $description.Substring(0, 200) }
+        $programIndex = 0
+        foreach ($program in $Programs) {
+            $programIndex++
+            $rule = [ordered]@{
+                name = ('rise-pack-' + $PackName + '-' + $endpointIndex + '-' + $programIndex)
+                description = $description
+                action = 'Allow'
+                direction = 'Outbound'
+                protocol = $protocol
+            }
+            # Een IPv4-adres als eindpunt is een remoteAddress; hosts in een regel zijn hostnamen.
+            if ($hostName -match '\A[0-9]{1,3}(\.[0-9]{1,3}){3}\z') { $rule['remoteAddresses'] = @($hostName) }
+            else { $rule['hosts'] = @($hostName) }
+            $rule['remotePorts'] = @($endpoint.ports | ForEach-Object { [int] $_ })
+            $rule['program'] = $program
+            [void] $rules.Add($rule)
+        }
+    }
+    return , $rules.ToArray()
+}
+
+# --- Stappen ------------------------------------------------------------------------------------------------------------
+
+function Invoke-BuildPolicy {
+    $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $buildFull = [System.IO.Path]::GetFullPath($BuildRoot).TrimEnd('\')
+    $shellFull = [System.IO.Path]::GetFullPath($ShellDirectory).TrimEnd('\')
+    $policyRoot = Join-Path $rootFull 'policy'
+    $sourceRoot = Join-Path $buildFull 'policy'
+    $mode = 'plan'
+    if ($Apply) { $mode = 'apply' }
+    Write-Line ('Build-Policy.ps1 (' + $mode + ')' + $(if (-not $Apply) { ': er wordt niets geschreven; met -Apply bouwt dit script C:\RISE\policy.' } else { '' }))
+
+    # 1. De invoer
+    $config = Read-BuildConfig -Path $ConfigPath
+    $selected = $AppControlMode
+    $modeSource = 'parameter'
+    if (-not $selected) { $selected = $config.Mode; $modeSource = 'configuratie' }
+    if (-not $selected) { $selected = 'audit'; $modeSource = 'standaard' }
+    $audit = ($selected -ceq 'audit')
+    Write-Line ('- modus van applicatiecontrole: ' + $selected + ' (' + $modeSource + ')')
+    Write-Line ('- pakketten: ' + ($config.Packs -join ', ') + '; websites in het plafond: ' + $config.Sites.Count)
+
+    $required = @(
+        (Join-Path $sourceRoot 'appcontrol\RiseAppControlPolicy.psm1'),
+        (Join-Path $sourceRoot 'appcontrol\block-list.json'),
+        (Join-Path $sourceRoot 'appcontrol\platform-signers.json'),
+        (Join-Path $sourceRoot 'applocker\applocker.json'),
+        (Join-Path $sourceRoot 'firewall\base.json'),
+        (Join-Path $LibPath 'RiseVm.psm1'),
+        (Join-Path $LibPath 'RisePolicy.psm1'),
+        (Join-Path $rootFull 'probe.ps1')
+    )
+    foreach ($path in $required) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw ('input-missing: ' + $path) }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot 'registry') -PathType Container)) { throw ('input-missing: ' + (Join-Path $sourceRoot 'registry')) }
+    if (-not (Test-Path -LiteralPath (Join-Path $rootFull 'bin') -PathType Container)) { throw ('input-missing: ' + (Join-Path $rootFull 'bin')) }
+    $shellExe = Join-Path $shellFull 'RiseShell.exe'
+    if (-not (Test-Path -LiteralPath $shellExe -PathType Leaf)) { throw ('shell-missing: ' + $shellExe + ' ontbreekt. Draai eerst de stap shell (Build-Shell.ps1).') }
+
+    foreach ($moduleFile in @((Join-Path $LibPath 'RiseVm.psm1'), (Join-Path $LibPath 'RisePolicy.psm1'), (Join-Path $sourceRoot 'appcontrol\RiseAppControlPolicy.psm1'))) {
+        Import-Module -Name $moduleFile -Force -Global -DisableNameChecking -ErrorAction Stop
+    }
+
+    # 2. De pakketten
+    $packs = New-Object System.Collections.Generic.List[object]
+    foreach ($name in $config.Packs) {
+        $packFile = Join-Path $rootFull ('packs\' + $name + '\pack.json')
+        if (-not (Test-Path -LiteralPath $packFile -PathType Leaf)) { throw ('pack-missing: ' + $packFile + ' ontbreekt.') }
+        $pack = [System.IO.File]::ReadAllText($packFile) | ConvertFrom-Json
+        $check = Test-RisePack -Pack $pack -ExpectedName $name
+        if (-not $check.Valid) { throw ('pack-invalid: ' + $name + ' (' + ($check.Reasons -join ',') + ')') }
+        # Get-PackProgram en New-PackFirewallRules geven een array met een komma terug; zet er daarom geen @() omheen.
+        $programs = Get-PackProgram -Pack $pack
+        $rules = New-PackFirewallRules -PackName $name -Pack $pack -Programs $programs
+        $apps = @($pack.startFiles | ForEach-Object { [string] $_.id })
+        [void] $packs.Add([pscustomobject]@{ Name = $name; Pack = $pack; InstallDir = [string] $pack.installDir; Programs = $programs; Rules = $rules; Apps = $apps })
+        Write-Line ('- pakket ' + $name + ': ' + $apps.Count + ' applicatie(s), ' + $programs.Count + ' programma(s), ' + @($pack.endpoints).Count + ' eindpunt(en), ' + $rules.Count + ' firewallregel(s)')
+    }
+
+    # 3. De RISE-bestanden die het basisbeleid op hash toestaat
+    $riseFiles = New-Object System.Collections.Generic.List[string]
+    foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $rootFull 'bin') -Recurse -File)) {
+        if ($file.Extension -in '.ps1', '.psm1', '.psd1') { [void] $riseFiles.Add($file.FullName) }
+    }
+    [void] $riseFiles.Add((Join-Path $rootFull 'probe.ps1'))
+    [void] $riseFiles.Add($shellExe)
+    $sortedRise = $riseFiles.ToArray()
+    [System.Array]::Sort($sortedRise, [System.StringComparer]::OrdinalIgnoreCase)
+    Write-Line ('- RISE-bestanden op hash: ' + $sortedRise.Count + ' (scripts, modules, probe.ps1 en RiseShell.exe)')
+
+    # 4. De ondertekenaars van de platformonderdelen: een gehandhaafd beleid weigert ze onopgelost
+    $signers = @(Get-RiseAppControlPlatformSigners -Path (Join-Path $sourceRoot 'appcontrol\platform-signers.json'))
+    $unresolved = @($signers | Where-Object { -not $_.IsResolved } | ForEach-Object { $_.Id })
+    if ($unresolved.Count -gt 0) {
+        if (-not $audit) { throw ('platform-signers-unresolved: een gehandhaafd beleid weigert zolang platform-signers.json onopgeloste onderdelen heeft: ' + ($unresolved -join ', ') + '. Bouw eerst een auditversie (appControl.mode audit) en vul het bestand (proef 2).') }
+        Write-Line ('- WAARSCHUWING: platformonderdelen zonder vastgestelde ondertekenaar (alleen in een auditbouw toegestaan): ' + ($unresolved -join ', '))
+    }
+
+    $outputs = New-Object System.Collections.Generic.List[string]
+    [void] $outputs.Add('appcontrol\base-allow.cip')
+    [void] $outputs.Add('appcontrol\base-deny.cip')
+    foreach ($item in $packs) { [void] $outputs.Add('appcontrol\packs\' + $item.Name + '.cip') }
+    [void] $outputs.Add('applocker\applocker.json')
+    [void] $outputs.Add('firewall\base.json')
+    foreach ($item in $packs) { if ($item.Rules.Count -gt 0) { [void] $outputs.Add('firewall\packs\' + $item.Name + '.json') } }
+    [void] $outputs.Add('gpo\machine\Registry.pol')
+    [void] $outputs.Add('gpo\nonadmin\Registry.pol')
+    [void] $outputs.Add('ceiling.json')
+    [void] $outputs.Add('manifest.json')
+
+    if (-not $Apply) {
+        foreach ($relative in $outputs) { Write-Line ('PLAN: ' + (Join-Path $policyRoot $relative)) }
+        Write-Line 'PLAN: de modules en bronnen zijn gelezen en de pakketten gecontroleerd; er is niets geschreven.'
+        return
+    }
+
+    # 5. Applicatiecontrole: XML maken, controleren en compileren
+    $work = Join-Path $buildFull 'work\appcontrol'
+    New-Item -ItemType Directory -Path (Join-Path $work 'packs') -Force | Out-Null
+    $compile = $Compiler
+    if ($null -eq $compile) { $compile = { param($XmlPath, $CipPath) ConvertTo-RiseCip -XmlPath $XmlPath -CipPath $CipPath } }
+    $scan = $Scanner
+    $skeleton = @{}
+    if ($AllowSkeleton) { $skeleton['AllowSkeleton'] = $true }
+
+    if ($null -ne $scan) { $riseInventory = & $scan 'rise' $sortedRise $null }
+    else { $riseInventory = Get-RiseCiFileInventory -Files $sortedRise -Level Hash -IncludeScripts }
+    $allowXml = Join-Path $work 'base-allow.xml'
+    $denyXml = Join-Path $work 'base-deny.xml'
+    $allow = New-RiseAppControlAllowPolicy -OutputPath $allowXml -Audit:$audit -RiseFileInventory $riseInventory -PlatformSignersPath (Join-Path $sourceRoot 'appcontrol\platform-signers.json') @skeleton
+    $deny = New-RiseAppControlDenyPolicy -OutputPath $denyXml -Audit:$audit -BlockListPath (Join-Path $sourceRoot 'appcontrol\block-list.json') @skeleton
+    $xmlFiles = New-Object System.Collections.Generic.List[string]
+    [void] $xmlFiles.Add($allowXml)
+    [void] $xmlFiles.Add($denyXml)
+    $packXml = @{}
+    foreach ($item in $packs) {
+        if ($null -ne $scan) { $inventory = & $scan 'pack' @() $item.InstallDir }
+        else { $inventory = Get-RiseCiFileInventory -Directory $item.InstallDir -Level FilePublisher }
+        $xml = Join-Path $work ('packs\' + $item.Name + '.xml')
+        $null = New-RisePackSupplemental -Pack $item.Pack -BasePolicyId $allow.PolicyId -OutputPath $xml -Inventory $inventory -AllowedComObjects @()
+        $packXml[$item.Name] = $xml
+        [void] $xmlFiles.Add($xml)
+    }
+    # Een productiebouw heeft optie 3 (auditmodus) in geen van beide basisbeleiden; een auditbouw in allebei.
+    $modes = @(Test-RiseAppControlPolicyMode -Path @($allowXml, $denyXml) -RequireEnforced:(-not $audit))
+    foreach ($entry in $modes) {
+        if ($entry.Mode -cne $selected) { throw ('mode-mismatch: ' + $entry.Name + ' heeft modus ' + $entry.Mode + ', gevraagd was ' + $selected) }
+    }
+    Write-Line ('- beleid gemaakt: ' + $allow.Name + ' (' + $allow.HashRules + ' hashregels, ' + $allow.SignerRules + ' ondertekenaarsregels), ' + $deny.Name + ' (' + $deny.DenyRules + ' verbodsregels)')
+
+    $cipDirectory = Join-Path $policyRoot 'appcontrol'
+    New-Item -ItemType Directory -Path (Join-Path $cipDirectory 'packs') -Force | Out-Null
+    $null = & $compile $allowXml (Join-Path $cipDirectory 'base-allow.cip')
+    $null = & $compile $denyXml (Join-Path $cipDirectory 'base-deny.cip')
+    foreach ($item in $packs) { $null = & $compile $packXml[$item.Name] (Join-Path $cipDirectory ('packs\' + $item.Name + '.cip')) }
+    foreach ($relative in @($outputs | Where-Object { $_ -like '*.cip' })) {
+        $cip = Join-Path $policyRoot $relative
+        if (-not (Test-Path -LiteralPath $cip -PathType Leaf) -or (Get-Item -LiteralPath $cip).Length -eq 0) { throw ('cip-missing: ' + $cip + ' is niet gemaakt of leeg.') }
+    }
+    Write-Line ('- gecompileerd: ' + (@($outputs | Where-Object { $_ -like '*.cip' }).Count) + ' .cip-bestand(en)')
+
+    # 6. AppLocker en firewall: de vaste gegevens kopieren, de regels van de pakketten maken
+    New-Item -ItemType Directory -Path (Join-Path $policyRoot 'applocker') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $sourceRoot 'applocker\applocker.json') -Destination (Join-Path $policyRoot 'applocker\applocker.json') -Force
+    New-Item -ItemType Directory -Path (Join-Path $policyRoot 'firewall\packs') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $sourceRoot 'firewall\base.json') -Destination (Join-Path $policyRoot 'firewall\base.json') -Force
+    foreach ($item in $packs) {
+        if ($item.Rules.Count -eq 0) { continue }
+        $document = [ordered]@{ schemaVersion = 1; rules = @($item.Rules) }
+        Write-TextFile -Path (Join-Path $policyRoot ('firewall\packs\' + $item.Name + '.json')) -Text ((ConvertTo-JsonText -Value $document) + "`n")
+    }
+
+    # 7. Het lokale groepsbeleid: de vaste instellingen van de build, per laag. De Edge-sites en de startpagina komen
+    # niet uit de build maar uit het profiel bij de eerste start.
+    $settings = @(Get-RiseRegistrySettings -Directory (Join-Path $sourceRoot 'registry'))
+    foreach ($scope in 'machine', 'nonadmin') {
+        $written = ConvertTo-RiseRegistryPol -Settings $settings -Scope $scope -Path (Join-Path $policyRoot ('gpo\' + $scope + '\Registry.pol'))
+        if ($written.Entries -lt 1) { throw ('policy-empty-' + $scope + ': de laag ' + $scope + ' heeft geen instellingen.') }
+        Write-Line ('- Registry.pol ' + $scope + ': ' + $written.Entries + ' instellingen')
+    }
+
+    # 8. Het plafond
+    $ceilingPacks = @()
+    foreach ($item in $packs) { $ceilingPacks += , ([ordered]@{ name = $item.Name; apps = @($item.Apps) }) }
+    $ceiling = [ordered]@{ schemaVersion = 1; packs = @($ceilingPacks); sites = @($config.Sites) }
+    Write-TextFile -Path (Join-Path $policyRoot 'ceiling.json') -Text ((ConvertTo-JsonText -Value $ceiling) + "`n")
+
+    # 9. Het manifest: alles onder policy\ en de shell, met de SHA-256 van elk bestand
+    $entries = New-Object System.Collections.Generic.List[object]
+    foreach ($file in @(Get-ChildItem -LiteralPath $policyRoot -Recurse -File)) {
+        if ($file.FullName -ieq (Join-Path $policyRoot 'manifest.json')) { continue }
+        [void] $entries.Add([pscustomobject]@{ Path = ('C:\RISE' + $file.FullName.Substring($rootFull.Length)); Sha256 = (Get-Sha256 -Path $file.FullName) })
+    }
+    $shellSha = Get-Sha256 -Path $shellExe
+    [void] $entries.Add([pscustomobject]@{ Path = 'C:\Program Files\RISE\Shell\RiseShell.exe'; Sha256 = $shellSha })
+    $sortedEntries = @($entries | Sort-Object -Property @{ Expression = { $_.Path.ToLowerInvariant() } })
+    $manifestFiles = @()
+    foreach ($entry in $sortedEntries) { $manifestFiles += , ([ordered]@{ path = $entry.Path; sha256 = $entry.Sha256 }) }
+    $manifest = [ordered]@{ schemaVersion = 1; files = @($manifestFiles) }
+    Write-TextFile -Path (Join-Path $policyRoot 'manifest.json') -Text ((ConvertTo-JsonText -Value $manifest) + "`n")
+
+    # 10. Terugleggen met dezelfde functies als de eerste start: wat de VM niet kan lezen, laat de build mislukken
+    $null = @(Get-RiseFirewallRules -Directory (Join-Path $policyRoot 'firewall'))
+    foreach ($item in $packs) {
+        if ($item.Rules.Count -gt 0) { $null = @(Get-RiseFirewallRules -Directory (Join-Path $policyRoot 'firewall\packs') -Name @($item.Name)) }
+    }
+    foreach ($scope in 'machine', 'nonadmin') {
+        $read = @(Read-RiseRegistryPol -Path (Join-Path $policyRoot ('gpo\' + $scope + '\Registry.pol')) -Scope $scope)
+        if ($read.Count -lt 1) { throw ('policy-unreadable-' + $scope) }
+    }
+    $recorded = Get-RiseManifestHash -FileName 'RiseShell.exe' -Path (Join-Path $policyRoot 'manifest.json')
+    if ($recorded -cne $shellSha) { throw 'manifest-shell: de hash van RiseShell.exe in manifest.json is niet te lezen.' }
+    Write-Line ('- manifest.json: ' + $manifestFiles.Count + ' bestanden; RiseShell.exe ' + $shellSha.Substring(0, 12))
+    Write-Line 'Build-Policy.ps1 klaar.'
+}
+
+try {
+    Invoke-BuildPolicy
+}
+catch {
+    $script:ExitCode = 1
+    $text = [string] $_.Exception.Message
+    $text = [regex]::Replace($text, '[^\x20-\x7e]', '?')
+    if ($text.Length -gt 600) { $text = $text.Substring(0, 600) }
+    Write-Line ('FOUT: ' + $text)
+}
+exit $script:ExitCode
