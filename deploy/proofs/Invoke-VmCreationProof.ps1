@@ -212,8 +212,16 @@ try {
             Write-ProofLog "Netwerk in $($item.Region) is klaar."
         }
         catch {
-            $state.Notes.Add("In $($item.Region) kon geen testnetwerk worden gemaakt; die regio doet niet mee.")
-            Write-ProofLog "Netwerk in $($item.Region) mislukt."
+            # The message of New-ProofNetwork names the failing step and the
+            # class or code of the refusal, never the text of Azure.
+            $reason = if ($_.Exception.Message -like 'Netwerkstap *') {
+                $_.Exception.Message
+            }
+            else {
+                'reden onbekend'
+            }
+            $state.Notes.Add("In $($item.Region) kon geen testnetwerk worden gemaakt; die regio doet niet mee. $reason")
+            Write-ProofLog "Netwerk in $($item.Region) mislukt. $reason"
         }
     }
     if ($networks.Count -lt 2) {

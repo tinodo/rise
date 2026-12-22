@@ -718,6 +718,71 @@ function Get-ProofAllowedLocations {
     return $names
 }
 
+function Get-ProofErrorCode {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    # Azure names a refusal by code, for example "(RequestDisallowedByPolicy)"
+    # or "Code: InvalidTemplate". Only that code is safe to put in a public
+    # log; the rest of the text can hold names and IDs.
+    if (-not [string]::IsNullOrWhiteSpace($Text)) {
+        $match = [regex]::Match(
+            $Text,
+            '\(([A-Z][A-Za-z0-9]{5,60})\)|Code:\s*([A-Z][A-Za-z0-9]{5,60})')
+        if ($match.Success) {
+            if ($match.Groups[1].Success) {
+                return $match.Groups[1].Value
+            }
+            return $match.Groups[2].Value
+        }
+    }
+    return ''
+}
+
+function Get-ProofFailureReason {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    $class = Get-ProofFailureClass -Text $Text
+    if ($class.Class -ne 'unknown') {
+        return "$($class.Class) ($($class.Code))"
+    }
+    $code = Get-ProofErrorCode -Text $Text
+    if ($code) {
+        return "code $code"
+    }
+    return 'reden onbekend'
+}
+
+function Invoke-ProofNetworkStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Step,
+
+        [Parameter(Mandatory)]
+        [string[]] $Arguments,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId
+    )
+
+    $result = Invoke-RiseAz `
+        -Arguments $Arguments `
+        -SubscriptionId $SubscriptionId `
+        -TimeoutSeconds 300 `
+        -AllowFailure
+    if (-not $result.Success) {
+        throw "Netwerkstap '$Step' mislukte: $(Get-ProofFailureReason -Text $result.FailureText)."
+    }
+}
+
 function New-ProofNetwork {
     [CmdletBinding()]
     param(
@@ -728,9 +793,7 @@ function New-ProofNetwork {
         [string] $SubscriptionId,
 
         [Parameter(Mandatory)]
-        [System.Collections.IDictionary] $Tags,
-
-        [switch] $WithoutNsg
+        [System.Collections.IDictionary] $Tags
     )
 
     # Test network of the proof: a resource group, a virtual network with one
@@ -745,28 +808,30 @@ function New-ProofNetwork {
         throw 'De resource group bestaat al of de controle erop mislukte; de proef maakt hem niet aan.'
     }
     $tagArguments = ConvertTo-ProofTagArguments -Tags $Tags
-    [void] (Invoke-RiseAz `
+    Invoke-ProofNetworkStep `
+        -Step 'group create' `
         -Arguments (@(
             'group', 'create',
             '--name', $Item.ResourceGroup,
             '--location', $Item.Region,
             '--tags'
         ) + $tagArguments + @('--output', 'none')) `
-        -SubscriptionId $SubscriptionId `
-        -TimeoutSeconds 300)
-    if (-not $WithoutNsg) {
-        [void] (Invoke-RiseAz `
-            -Arguments (@(
-                'network', 'nsg', 'create',
-                '--resource-group', $Item.ResourceGroup,
-                '--name', $Item.Nsg,
-                '--location', $Item.Region,
-                '--tags'
-            ) + $tagArguments + @('--output', 'none')) `
-            -SubscriptionId $SubscriptionId `
-            -TimeoutSeconds 300)
-    }
-    [void] (Invoke-RiseAz `
+        -SubscriptionId $SubscriptionId
+    Invoke-ProofNetworkStep `
+        -Step 'nsg create' `
+        -Arguments (@(
+            'network', 'nsg', 'create',
+            '--resource-group', $Item.ResourceGroup,
+            '--name', $Item.Nsg,
+            '--location', $Item.Region,
+            '--tags'
+        ) + $tagArguments + @('--output', 'none')) `
+        -SubscriptionId $SubscriptionId
+    # The NSG goes on the subnet in the same request: a landing zone refuses a
+    # subnet without an NSG (policy Deny-Subnet-Without-Nsg), so a later
+    # update would never be reached.
+    Invoke-ProofNetworkStep `
+        -Step 'vnet create' `
         -Arguments (@(
             'network', 'vnet', 'create',
             '--resource-group', $Item.ResourceGroup,
@@ -775,23 +840,10 @@ function New-ProofNetwork {
             '--address-prefixes', $Item.AddressSpace,
             '--subnet-name', $Item.Subnet,
             '--subnet-prefixes', $Item.SubnetPrefix,
+            '--network-security-group', $Item.Nsg,
             '--tags'
         ) + $tagArguments + @('--output', 'none')) `
-        -SubscriptionId $SubscriptionId `
-        -TimeoutSeconds 300)
-    if (-not $WithoutNsg) {
-        [void] (Invoke-RiseAz `
-            -Arguments @(
-                'network', 'vnet', 'subnet', 'update',
-                '--resource-group', $Item.ResourceGroup,
-                '--vnet-name', $Item.VirtualNetwork,
-                '--name', $Item.Subnet,
-                '--network-security-group', $Item.Nsg,
-                '--output', 'none'
-            ) `
-            -SubscriptionId $SubscriptionId `
-            -TimeoutSeconds 300)
-    }
+        -SubscriptionId $SubscriptionId
 }
 
 function Invoke-ProofVmRound {
@@ -1158,8 +1210,7 @@ function Invoke-ProofPolicyTest {
             New-ProofNetwork `
                 -Item $item `
                 -SubscriptionId $SubscriptionId `
-                -Tags $Tags `
-                -WithoutNsg
+                -Tags $Tags
         }
         catch {
             continue
@@ -1405,6 +1456,7 @@ Export-ModuleMember -Function @(
     'Get-ProofExclusion',
     'Get-ProofExpiredGroups',
     'Get-ProofFailureClass',
+    'Get-ProofFailureReason',
     'Get-ProofLayout',
     'Get-ProofRegionList',
     'Get-ProofRunGroups',

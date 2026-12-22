@@ -74,6 +74,12 @@ function global:az {
     }
     $fake = $global:PROOF_FAKE
     $prefix = ($words | Select-Object -First 3) -join ' '
+    if ($fake.ContainsKey('FailPrefix') -and
+        (($words -join ' ') -like "$($fake.FailPrefix)*")) {
+        $global:LASTEXITCODE = 1
+        $fake.FailText
+        return
+    }
     switch -Wildcard ($prefix) {
         'group create*' {
             $name = Get-FakeOption -Words $words -Name '--name'
@@ -671,6 +677,72 @@ Invoke-RiseTest -Name 'Proof: opruimen verwijdert alleen groepen met de RISE-tag
     Assert-True -Condition $refused -Message 'een bestaande groep wordt niet hergetagd'
     Assert-Equal 0 @($global:PROOF_FAKE.Calls | Where-Object { ($_ -join ' ') -like 'group create*' }).Count `
         'er is geen groep aangemaakt'
+}
+
+Invoke-RiseTest -Name 'Proof: het testnetwerk krijgt zijn NSG bij het maken van het subnet' -Action {
+    Reset-ProofFake
+    $item = [pscustomobject]@{
+        ResourceGroup = 'rg-riseproof-r1a1-westeurope'
+        Region = 'westeurope'
+        Nsg = 'nsg-riseproof-westeurope'
+        VirtualNetwork = 'vnet-riseproof-westeurope'
+        Subnet = 'snet-vms'
+        AddressSpace = '10.0.0.0/24'
+        SubnetPrefix = '10.0.0.0/27'
+    }
+    New-ProofNetwork `
+        -Item $item `
+        -SubscriptionId $script:TestSubscription `
+        -Tags (Get-ProofTags -RunTag 'r1a1' -DeleteAfter '2027-01-01')
+    $commands = @($global:PROOF_FAKE.Calls | ForEach-Object { $_ -join ' ' })
+    $nsgIndex = -1
+    $vnetIndex = -1
+    for ($index = 0; $index -lt $commands.Count; $index++) {
+        if ($nsgIndex -lt 0 -and $commands[$index] -like 'network nsg create*') { $nsgIndex = $index }
+        if ($vnetIndex -lt 0 -and $commands[$index] -like 'network vnet create*') { $vnetIndex = $index }
+    }
+    Assert-True -Condition ($nsgIndex -ge 0 -and $vnetIndex -gt $nsgIndex) `
+        -Message 'de NSG bestaat vóór het virtuele netwerk'
+    Assert-True -Condition ($commands[$vnetIndex] -like '*--subnet-name snet-vms*--network-security-group nsg-riseproof-westeurope*') `
+        -Message 'het subnet krijgt de NSG in dezelfde aanvraag'
+    Assert-Equal 0 @($commands | Where-Object { $_ -like 'network vnet subnet*' }).Count `
+        'er is geen aparte koppeling achteraf'
+}
+
+Invoke-RiseTest -Name 'Proof: een mislukte netwerkstap noemt de stap en de klasse of code, niet de tekst van Azure' -Action {
+    $item = [pscustomobject]@{
+        ResourceGroup = 'rg-riseproof-r1a1-westeurope'
+        Region = 'westeurope'
+        Nsg = 'nsg-riseproof-westeurope'
+        VirtualNetwork = 'vnet-riseproof-westeurope'
+        Subnet = 'snet-vms'
+        AddressSpace = '10.0.0.0/24'
+        SubnetPrefix = '10.0.0.0/27'
+    }
+    foreach ($case in @(
+        @{ Text = "(RequestDisallowedByPolicy) Resource /subscriptions/$script:TestSubscription/resourceGroups/x was disallowed by policy."; Expect = 'policy (RequestDisallowedByPolicy)' },
+        @{ Text = "(InvalidTemplateDeployment) iets met /subscriptions/$script:TestSubscription"; Expect = 'code InvalidTemplateDeployment' },
+        @{ Text = "Code: AddressSpaceOverlap op /subscriptions/$script:TestSubscription"; Expect = 'code AddressSpaceOverlap' },
+        @{ Text = "een tekst zonder code, met /subscriptions/$script:TestSubscription"; Expect = 'reden onbekend' }
+    )) {
+        Reset-ProofFake
+        $global:PROOF_FAKE.FailPrefix = 'network vnet create'
+        $global:PROOF_FAKE.FailText = $case.Text
+        $message = ''
+        try {
+            New-ProofNetwork `
+                -Item $item `
+                -SubscriptionId $script:TestSubscription `
+                -Tags (Get-ProofTags -RunTag 'r1a1' -DeleteAfter '2027-01-01')
+        }
+        catch {
+            $message = $_.Exception.Message
+        }
+        Assert-True -Condition ($message -like "Netwerkstap 'vnet create' mislukte: $($case.Expect).") `
+            -Message "de melding noemt stap en reden ($($case.Expect)): $message"
+        Assert-True -Condition ($message -notlike "*$script:TestSubscription*") `
+            -Message 'de tekst van Azure staat niet in de melding'
+    }
 }
 
 Invoke-RiseTest -Name 'Proof: P-13 kiest een regio buiten de lijst en toetst of het beleid weigert' -Action {
