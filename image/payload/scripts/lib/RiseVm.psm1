@@ -1613,6 +1613,12 @@ $script:RiseChecks = @(
             return (@($d.ForeignPacks).Count -eq 0)
         }
     },
+    @{ Name = 'commandLineAuditingOff'; Code = 'cmdline-auditing-on'; Test = {
+            param($d)
+            if ($null -eq $d.CommandLineAudit) { return $false }
+            return (@($d.CommandLineAudit).Count -eq 0)
+        }
+    },
     @{ Name = 'vbsRunning'; Code = 'vbs-not-running'; Test = {
             param($d)
             if (-not (Test-RiseObject $d.DeviceGuard)) { return $false }
@@ -1763,7 +1769,8 @@ function Get-RiseReadiness {
     $errors = @{}
     $d = @{}
     foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'DeviceGuard', 'Listeners',
-        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'Shell', 'BootTime') {
+        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'Shell', 'BootTime',
+        'CommandLineAudit') {
         $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
     }
     $d['AppControl'] = Invoke-RiseProvider -Providers $Providers -Name 'AppControl' -Errors $errors -Arguments @(, $d['Profile'])
@@ -2114,6 +2121,9 @@ function New-RiseDefaultProviders {
         return ([System.IO.File]::ReadAllText($path).Trim().ToLowerInvariant())
     }
     $p['Packs'] = { param($Profile, $Ceiling) Get-RisePackStatus -Profile $Profile -Ceiling $Ceiling }
+    # De opdrachtregel van procescreatie (gebeurtenis 4688) mag niet aan staan: het registratietoken staat tijdens de
+    # installatie op de opdrachtregel van msiexec, en een ander beleid kan de waarde na de lockdown aanzetten.
+    $p['CommandLineAudit'] = { Get-RiseCommandLineAuditingProblems }
     $p['PlatformApps'] = { param($Profile) Get-RisePlatformAppStatus -Profile $Profile }
     $p['ForeignPacks'] = { param($Profile, $Ceiling) Get-RiseForeignPackPolicies -Profile $Profile -Ceiling $Ceiling }
     $p['EdgeExpected'] = { param($Profile) Get-RiseEdgeSettingsForProfile -Profile $Profile }

@@ -8,7 +8,7 @@ Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
 $sampleProfileJson = [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples 'profile.sample.json'))
 $ceilingJson = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
 $fixedCheckNames = @('firstBootCompleted', 'rebootDone', 'profileValid', 'profileApplied', 'appControlAllowEnforced', 'appControlDenyEnforced',
-    'appControlNoForeignPacks', 'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
+    'appControlNoForeignPacks', 'commandLineAuditingOff', 'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
     'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent')
 
 # Providers waarbij alles klopt. Een test verandert een provider om een fout na te bootsen.
@@ -28,7 +28,7 @@ Invoke-ImageTest -Name 'Gereed: alle checks waar, in de vaste volgorde en met de
     $readiness = Get-RiseReadiness -Providers (New-GoodProviders)
     Assert-True $readiness.Ready ('gereed: ' + ($readiness.Reasons -join ','))
     Assert-Equal 0 $readiness.Reasons.Count 'geen redenen'
-    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 20 checks'
+    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 21 checks'
     foreach ($name in $fixedCheckNames) { Assert-True ($readiness.Checks[$name] -eq $true) "$name is waar" }
     Assert-Equal 'exam-sample' $readiness.ProfileId 'profiel-id'
     Assert-Equal 0 $readiness.Errors.Count 'geen providerfouten'
@@ -431,6 +431,18 @@ Invoke-ImageTest -Name 'Gereed: Edge als platformapplicatie moet op zijn pad sta
     Assert-True (Get-RiseReadiness -Providers $p).Ready 'gereed'
     Assert-Equal 'exam-sample' $captured.Profile.profileId 'de provider krijgt het profiel'
     Assert-Equal 'rise-testapp' $captured.Ceiling.packs[0].name 'en het plafond'
+
+    # De opdrachtregel van procescreatie mag niet aan staan (het token staat op de opdrachtregel van msiexec).
+    $p = New-GoodProviders; $p.CommandLineAudit = { , [string[]] @('cmdline-auditing-enabled') }
+    Assert-OnlyFails $p 'commandLineAuditingOff' 'cmdline-auditing-on' 'ProcessCreationIncludeCmdLine_Enabled staat op 1'
+    $p = New-GoodProviders; $p.CommandLineAudit = { , [string[]] @('cmdline-auditing-unreadable') }
+    Assert-OnlyFails $p 'commandLineAuditingOff' 'cmdline-auditing-on' 'de waarde is niet te lezen'
+    $p = New-GoodProviders; $p.CommandLineAudit = { $null }
+    Assert-OnlyFails $p 'commandLineAuditingOff' 'cmdline-auditing-on' 'geen gegevens'
+    $p = New-GoodProviders; $p.CommandLineAudit = { throw 'register geweigerd' }
+    Assert-Equal 'cmdline-auditing-on,probe-error' ((Get-RiseReadiness -Providers $p).Reasons -join ',') 'een fout bij het lezen geeft ook probe-error'
+    $p = New-GoodProviders; $p.CommandLineAudit = { , [string[]] @() }
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'uit of niet geconfigureerd: gereed'
 }
 
 Invoke-ImageTest -Name 'Gereed: een providerfout maakt de check onwaar en voegt probe-error toe' -Action {
@@ -476,7 +488,7 @@ Invoke-ImageTest -Name 'Probe-resultaat: geldig volgens het schema, compact, ASC
     Assert-Equal '2026.12.1' $parsed.imageVersion 'imageVersion'
     Assert-Equal '26200.1000' $parsed.windowsBuild 'windowsBuild'
     Assert-Equal 'exam-sample' $parsed.profile 'profiel'
-    Assert-Equal 20 @($parsed.checks.PSObject.Properties).Count 'twintig checks'
+    Assert-Equal 21 @($parsed.checks.PSObject.Properties).Count 'eenentwintig checks'
 
     $p = New-GoodProviders; $p.Listeners = { , @(5986) }
     $json = New-RiseProbeResult -Readiness (Get-RiseReadiness -Providers $p) -ImageInfo $info -ProfileId 'exam-sample'
