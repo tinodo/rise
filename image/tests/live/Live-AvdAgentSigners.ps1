@@ -25,6 +25,17 @@ function Get-SimpleName {
     return $Certificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $Issuer)
 }
 
+function Get-CertificateEkus {
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2] $Certificate)
+    $ekus = @()
+    foreach ($extension in $Certificate.Extensions) {
+        if ($extension -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
+            foreach ($oid in $extension.EnhancedKeyUsages) { $ekus += ($oid.Value + ' ' + $oid.FriendlyName) }
+        }
+    }
+    return @($ekus)
+}
+
 function Measure-Msi {
     param([Parameter(Mandatory)] [hashtable] $Source, [Parameter(Mandatory)] [string] $Work)
 
@@ -63,20 +74,21 @@ function Measure-Msi {
     $signers = @($inventory.Signers)
     ($prefix + 'ConfigCI: ' + $signers.Count + ' ondertekenaar(s), ' + @($inventory.Hashes).Count + ' hashregel(s) voor bestanden zonder bruikbare handtekening') | Out-Host
     foreach ($signer in ($signers | Sort-Object Publisher, RootValue)) {
-        $fileNames = @($signer.Files | Sort-Object FileName | ForEach-Object { $_.FileName + ' ' + $_.MinimumFileVersion })
-        ($prefix + 'ondertekenaar | uitgever ' + $signer.Publisher + ' | CA ' + $signer.Name + ' | CertRoot ' + $signer.RootType + ' ' + $signer.RootValue + ' | ' + $fileNames.Count + ' bestand(en): ' + ($fileNames -join '; ')) | Out-Host
-        $products = @($signer.Files | ForEach-Object { $_.ProductName } | Where-Object { $_ } | Sort-Object -Unique)
+        $signerFiles = @($signer.Files | Sort-Object FileName)
+        $programs = @($signerFiles | Where-Object { $_.FileName -like '*.exe' } | ForEach-Object { $_.FileName + ' ' + $_.MinimumFileVersion })
+        ($prefix + 'ondertekenaar | uitgever ' + $signer.Publisher + ' | CA ' + $signer.Name + ' | CertRoot ' + $signer.RootType + ' ' + $signer.RootValue + ' | ' + $signerFiles.Count + ' bestand(en), waarvan ' + $programs.Count + ' programma''s: ' + ($programs -join '; ')) | Out-Host
+        $products = @($signerFiles | ForEach-Object { $_.ProductName } | Where-Object { $_ } | Sort-Object -Unique)
         if ($products.Count -gt 0) { ($prefix + '  producten: ' + ($products -join '; ')) | Out-Host }
         $ruleEkus = @($signer.Ekus | ForEach-Object { $_.Value + ' ' + $_.FriendlyName })
         ($prefix + '  EKU''s in de regel van ConfigCI: ' + $(if ($ruleEkus.Count -gt 0) { $ruleEkus -join '; ' } else { 'geen' })) | Out-Host
-        $example = @($signer.Files | Select-Object -First 1)
-        if ($example.Count -eq 1 -and $example[0].Source) {
+        $example = @($signerFiles | Where-Object { $_.FileName -like '*.exe' -and $_.Source } | Select-Object -First 1)
+        if ($example.Count -eq 0) { $example = @($signerFiles | Where-Object { $_.Source } | Select-Object -First 1) }
+        if ($example.Count -eq 1) {
             $examplePath = Join-Path $target $example[0].Source
             if (Test-Path -LiteralPath $examplePath -PathType Leaf) {
                 $exampleSignature = Get-AuthenticodeSignature -LiteralPath $examplePath
                 if ($null -ne $exampleSignature.SignerCertificate) {
-                    $leafEkus = @($exampleSignature.SignerCertificate.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId.Value + ' ' + $_.FriendlyName })
-                    ($prefix + '  EKU''s van het bladcertificaat van ' + $example[0].Source + ': ' + ($leafEkus -join '; ')) | Out-Host
+                    ($prefix + '  EKU''s van het bladcertificaat van ' + $example[0].FileName + ': ' + ((Get-CertificateEkus -Certificate $exampleSignature.SignerCertificate) -join '; ')) | Out-Host
                 }
             }
         }

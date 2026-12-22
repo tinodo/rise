@@ -148,7 +148,33 @@ De configuratie komt niet vanzelf op de VM. `New-ImageManifest` neemt hem op als
 
 ## De ondertekenaars van de AVD-agent en de boot loader
 
-`Live-AvdAgentSigners.ps1` downloadt de twee MSI's van de links op Learn (*Add session hosts to a host pool*, gelezen op 22 december 2026: `https://go.microsoft.com/fwlink/?linkid=2310011` voor de agent en `https://go.microsoft.com/fwlink/?linkid=2311028` voor de boot loader), controleert de Authenticode-handtekening van elk MSI, pakt het uit met `msiexec /a` en laat ConfigCI de ondertekenaars van de bestanden lezen. Het logboek van de run toont per ondertekenaar de uitgever, de CA, het `CertRoot` van ConfigCI en de bestanden met hun originele naam en versie. Alles staat in een tijdelijke map die de toets verwijdert; er wordt niets in de repository opgeslagen. De waarden zijn de invoer voor `platform-signers.json`; een mens zet de status (zie `image/policy/appcontrol/README.md`).
+`Live-AvdAgentSigners.ps1` downloadt de twee MSI's van de links op Learn (*Add session hosts to a host pool*, gelezen op 22 december 2026: `https://go.microsoft.com/fwlink/?linkid=2310011` voor de agent en `https://go.microsoft.com/fwlink/?linkid=2311028` voor de boot loader), controleert de Authenticode-handtekening van elk MSI, pakt het uit met `msiexec /a` en laat ConfigCI de ondertekenaars van de bestanden lezen. Het logboek van de run toont per ondertekenaar de uitgever, de CA, het `CertRoot` van ConfigCI, de EKU's en de bestanden met hun originele naam en versie. Alles staat in een tijdelijke map die de toets verwijdert; er wordt niets in de repository opgeslagen. De waarden zijn de invoer voor `platform-signers.json`; een mens zet de status (zie `image/policy/appcontrol/README.md`).
+
+Gemeten op de runner van GitHub (Windows Server 2025, build 26100, 22 december 2026):
+
+| | Agent | Boot loader |
+|---|---|---|
+| Download | `res.cdn.office.net`, 22.806.528 bytes, SHA-256 `19AD51B5A13CE5BC62CBD0A1612C7E44244B20E4FC75634EF78B4457C02874A6` | `res.cdn.office.net`, 17.960.960 bytes, SHA-256 `2A29A36016553AA9F4C46A29014AACED76C57AA5055964C3D877BA01A88B30AA` |
+| Handtekening van het MSI | geldig; *Microsoft Corporation*; CA *Microsoft Code Signing PCA 2024*; wortel *Microsoft Root Certificate Authority 2011* | geldig; *Microsoft Corporation*; CA *Microsoft Code Signing PCA 2011*; dezelfde wortel |
+| Bestanden in het MSI | 714, waarvan 528 programma's, bibliotheken en scripts, onder `Microsoft RDInfra\RDAgent_1.0.16170.300\` | 375, waarvan 323 |
+| Ondertekenaar van de bestanden (ConfigCI) | één: uitgever *Microsoft Windows*, CA *Windows Production PCA 2023*, `CertRoot` TBS `34EEC0CD7321C9C20309BEF31164D92B88E892341DE67FE2684D9E7FDA09C9E46B05498FB38E29B421E845FEB8C7A4CD`, 347 bestanden | één: uitgever *Microsoft Windows*, CA *Microsoft Windows Production PCA 2011*, `CertRoot` TBS `4E80BE107C860DE896384B3EFF50504DC2D76AC7151DF3102A4450637A032146`, 269 bestanden |
+| Zonder bruikbare handtekening (hash) | 420 regels, onder meer `*.winmd`, `arm64\*.dll` en `aadrt.dll` | 0 |
+
+- Het MSI zelf is door *Microsoft Corporation* ondertekend, maar de bestanden erin door *Microsoft Windows*. Dat is een andere ondertekenaar dan die van de bestanden van de Azure Guest Agent (*Microsoft Corporation*, CA *Microsoft Code Signing PCA 2024*).
+- De uitgever *Microsoft Windows* is het certificaat dat Windows zelf gebruikt. Of `DefaultWindows_Enforced` deze bestanden al toestaat, is niet gemeten. Een auditbouw (proef 2) laat zien welke bestanden echt worden gemeld; staan deze bestanden er niet bij, dan heeft de agent geen regel nodig. De bestanden zonder handtekening zijn voor een deel bestanden die niet worden geladen (`*.winmd` zijn alleen verwijzingen, `arm64` is voor een andere processor); ook dat moet de auditbouw laten zien.
+- De paden in het MSI beginnen met `Microsoft RDInfra\RDAgent_<versie>\`. Op een VM staat de agent dan onder `C:\Program Files\Microsoft RDInfra\` (afgeleid van de indeling van het MSI, niet op een VM gezien).
+
+## Gemeten op de runner
+
+De live toets `Live-BuildPolicy.vm.ps1` draaide op de runner van GitHub (Windows Server 2025, build 26100, 22 december 2026) met scratchmappen voor `C:\RISE`, `C:\RISE-build`, de shell en het testpakket:
+
+- `Build-Shell.ps1 -Apply` bouwde `RiseShell.exe` met csc.
+- `Build-Policy.ps1 -Apply` (modus `audit`) gaf: 10 RISE-bestanden op hash (scripts, modules, `probe.ps1` en `RiseShell.exe`), een toegestane lijst met 31 hashregels en 0 ondertekenaarsregels, een verbodslijst met 46 regels, drie `.cip`-bestanden (6304, 8072 en 964 bytes), 183 instellingen in `Registry.pol` van de computer en 61 in dat van de niet-beheerders, en een manifest met 9 bestanden.
+- `CiTool --update-policy` accepteerde alle drie de `.cip`-bestanden in auditmodus. De toets verwijderde ze weer.
+- `apply-profile.ps1` in plan-modus las dezelfde boom zonder fout of waarschuwing: de drie beleidsbestanden, de AppLocker-regels voor het startbestand, beide lagen van het lokale beleid (190 en 61 instellingen) en een firewallplan met 19 stappen.
+- Het testpakket `rise-testapp` heeft geen eindpunten (0 firewallregels uit het pakket). De regels per eindpunt en programma zijn alleen in de gewone test gecontroleerd, niet op de runner.
+
+Een lokale meting met ConfigCI (werkplek): `-ScriptFileNames` geeft voor een `.ps1` en een `.psm1` elk drie hashregels (`Authenticode SIP Sha256`, `Sha1`, `Sha256`).
 
 ## Wat het contract niet dekt
 
