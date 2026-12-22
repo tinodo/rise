@@ -9,17 +9,10 @@ $script:BuildPolicyImageRoot = Get-ImageRoot
 $script:BuildPolicyScript = Join-Path $script:BuildPolicyImageRoot 'build\vm\Build-Policy.ps1'
 $script:ApplyProfileScript = Join-Path $script:BuildPolicyImageRoot 'payload\scripts\apply-profile.ps1'
 
-# Het woord waarmee platform-signers.json een ondertekenaar als vastgesteld telt. De generator op deze branch kent het
-# woord dat in de module staat; de tests lezen het daar, zodat ze de volgorde van het samenvoegen niet hoeven te kennen.
-function Get-PlatformStatusWord {
-    $module = [System.IO.File]::ReadAllText((Join-Path $script:BuildPolicyImageRoot 'policy\appcontrol\RiseAppControlPolicy.psm1'))
-    if ($module -match "StartsWith\('vastgesteld'") { return 'vastgesteld' }
-    return 'bevestigd'
-}
-
+# Het woord waarmee platform-signers.json een ondertekenaar als vastgesteld telt (zie RiseAppControlPolicy.psm1).
 function Write-ResolvedPlatformSigners {
     param([Parameter(Mandatory)] [string] $Path)
-    $word = Get-PlatformStatusWord
+    $word = 'vastgesteld'
     $ids = 'azure-guest-agent', 'azure-extension-handlers', 'avd-agent', 'avd-boot-loader', 'avd-sxs-network-stack', 'avd-geneva-agent'
     $entries = @()
     $index = 0
