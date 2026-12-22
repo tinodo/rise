@@ -22,8 +22,7 @@ $legacyKey = 'Software\Microsoft\Windows\CurrentVersion\Policies\RiseLiveTest'
 $layerRoot = Join-Path $env:SystemRoot 'System32\GroupPolicyUsers'
 $adminSid = 'S-1-5-32-544'
 $usersSid = 'S-1-5-32-545'
-# De Registry-extensie en de beheerextensie voor de gebruiker (MS-GPREG, Standards Assignments).
-$gptText = "[General]`r`ngPCUserExtensionNames=[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F73-3407-48AE-BA88-E8213C6761F1}]`r`nVersion=65536`r`n"
+# De Registry-extensie en de beheerextensie voor de gebruiker staan in Update-RiseGptIni.
 $studentName = 'risestudent'
 $terminalPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
 $clientPath = 'HKCU:\Software\Microsoft\Terminal Server Client'
@@ -387,7 +386,7 @@ try {
         Write-Measurement ("laag Beheerders zonder gpt.ini: {0} van {1} waarden kloppen" -f ($settings.Count - $problems.Count), $settings.Count)
         if ($problems.Count -gt 0) {
             $script:GptNeeded = $true
-            [System.IO.File]::WriteAllText($adminLayer.Gpt, $gptText, [System.Text.Encoding]::ASCII)
+            $null = Update-RiseGptIni -Path $adminLayer.Gpt -Scope nonadmin
             $second = Invoke-UserGpUpdate
             Assert-Equal 0 $second.ExitCode 'gpupdate met gpt.ini'
             $problems = @(Get-LayerProblem -Settings $settings)
@@ -426,7 +425,7 @@ try {
         if (-not $script:UserPolicyWorks) { Write-Measurement 'overgeslagen: gpupdate voor de gebruiker werkt niet op de runner'; return }
         $settings = @(Get-LayerSettings)
         $null = Write-LayerPolicy -Path $usersLayer -Settings $settings -State $usersState
-        if ($script:GptNeeded) { [System.IO.File]::WriteAllText($usersLayer.Gpt, $gptText, [System.Text.Encoding]::ASCII) }
+        if ($script:GptNeeded) { $null = Update-RiseGptIni -Path $usersLayer.Gpt -Scope nonadmin }
         $result = Invoke-UserGpUpdate
         Assert-Equal 0 $result.ExitCode 'gpupdate met de laag Niet-beheerders'
         $problems = @(Get-LayerProblem -Settings $settings)
@@ -439,7 +438,7 @@ try {
         if (-not $script:UserPolicyWorks) { Write-Measurement 'overgeslagen: gpupdate voor de gebruiker werkt niet op de runner'; return }
         $settings = @(Get-LayerSettings)
         $null = Write-LayerPolicy -Path $usersLayer -Settings $settings -State $usersState
-        [System.IO.File]::WriteAllText($usersLayer.Gpt, $gptText, [System.Text.Encoding]::ASCII)
+        $null = Update-RiseGptIni -Path $usersLayer.Gpt -Scope nonadmin
         $logon = Start-StudentLogon
         try {
             if ($null -eq $logon.SessionId) {

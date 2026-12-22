@@ -8,7 +8,9 @@
 #
 # Windows PowerShell 5.1, alleen ASCII, geen extra modules.
 # Alles wat de machine kan veranderen is standaard een plan. Alleen
-# Invoke-RiseFirewallPlan met -Apply verandert iets aan de machine.
+# Invoke-RiseFirewallPlan met -Apply verandert iets aan de machine. De functies die een bestand
+# schrijven (ConvertTo-RiseRegistryPol, Merge-RiseRegistryPol, Update-RiseGptIni) schrijven
+# alleen waar de aanroeper naartoe wijst en kennen -WhatIf.
 
 Set-StrictMode -Version Latest
 
@@ -741,6 +743,142 @@ function Merge-RiseRegistryPol {
         Added = $added.Count
         Bytes = $bytes.Length
         Sha256 = ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+    }
+}
+
+# ---------------------------------------------------------------------------
+# gpt.ini van het lokale beleid
+# ---------------------------------------------------------------------------
+
+# Zonder de Registry-extensie in de lijst van gpt.ini past de Group Policy-engine een Registry.pol
+# niet toe (gemeten op de runner van GitHub, zowel voor de computer als voor een laag voor
+# gebruikers). De beheerextensie staat in de lijst zoals Windows hem zelf schrijft (MS-GPREG,
+# Standards Assignments).
+$script:RiseRegistryExtensionGuid = '{35378EAC-683F-11D2-A89A-00C04FBBCFA2}'
+$script:RiseRegistryToolGuid = @{
+    machine = '{D02B1F72-3407-48AE-BA88-E8213C6761F1}'
+    nonadmin = '{D02B1F73-3407-48AE-BA88-E8213C6761F1}'
+}
+
+# Zorgt dat gpt.ini de Registry-extensie noemt en verhoogt het versienummer van de scope. De scope
+# machine gebruikt gPCMachineExtensionNames en de lage helft van Version. De scope nonadmin is de
+# lijst voor een laag voor gebruikers: gPCUserExtensionNames en de hoge helft van Version. Een
+# bestaande lijst blijft zoals ze is: AppLocker (Set-AppLockerPolicy) schrijft er ook in. Alleen als
+# de Registry-extensie ontbreekt, komt er een groep bij, op volgorde van GUID.
+function Update-RiseGptIni {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [ValidateSet('machine', 'nonadmin')] [string] $Scope
+    )
+
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $encoding = [System.Text.Encoding]::GetEncoding('iso-8859-1')
+    $listKey = 'gPCMachineExtensionNames'
+    $step = [uint64] 1
+    if ($Scope -eq 'nonadmin') {
+        $listKey = 'gPCUserExtensionNames'
+        $step = [uint64] 65536
+    }
+    $registryGuid = $script:RiseRegistryExtensionGuid
+    $toolGuid = [string] $script:RiseRegistryToolGuid[$Scope]
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $existed = [System.IO.File]::Exists($full)
+    if ($existed) {
+        $original = $encoding.GetString([System.IO.File]::ReadAllBytes($full))
+        foreach ($line in ($original -split "\r?\n")) { $lines.Add($line) }
+        while ($lines.Count -gt 0 -and $lines[$lines.Count - 1].Trim().Length -eq 0) { $lines.RemoveAt($lines.Count - 1) }
+    }
+
+    $general = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i].Trim() -ieq '[General]') { $general = $i; break }
+    }
+    if ($general -lt 0) {
+        $lines.Insert(0, '[General]')
+        $general = 0
+    }
+    $sectionEnd = $lines.Count
+    for ($i = $general + 1; $i -lt $lines.Count; $i++) {
+        if ($lines[$i].TrimStart().StartsWith('[')) { $sectionEnd = $i; break }
+    }
+    $listIndex = -1
+    $versionIndex = -1
+    for ($i = $general + 1; $i -lt $sectionEnd; $i++) {
+        $separator = $lines[$i].IndexOf('=')
+        if ($separator -lt 0) { continue }
+        $keyName = $lines[$i].Substring(0, $separator).Trim()
+        if ($keyName -ieq $listKey) { $listIndex = $i }
+        elseif ($keyName -ieq 'Version') { $versionIndex = $i }
+    }
+
+    $guidPattern = '\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}'
+    $groupPattern = '\[(?:' + $guidPattern + ')+\]'
+    $listText = ''
+    if ($listIndex -ge 0) { $listText = $lines[$listIndex].Substring($lines[$listIndex].IndexOf('=') + 1).Trim() }
+    if ($listText.Length -gt 0 -and $listText -notmatch ('^(?:' + $groupPattern + ')+$')) {
+        throw "gpt.ini: de waarde van $listKey heeft niet de vorm [{GUID}{GUID}][{GUID}]: $listText"
+    }
+    $groups = New-Object System.Collections.Generic.List[string]
+    foreach ($match in [regex]::Matches($listText, $groupPattern)) { $groups.Add($match.Value) }
+    $listChanged = $true
+    foreach ($group in $groups) {
+        if ($group.Substring(1, 38) -ieq $registryGuid) { $listChanged = $false }
+    }
+    if ($listChanged) {
+        $position = $groups.Count
+        for ($i = 0; $i -lt $groups.Count; $i++) {
+            if ([string]::CompareOrdinal($groups[$i].Substring(1, 38).ToUpperInvariant(), $registryGuid) -gt 0) { $position = $i; break }
+        }
+        $groups.Insert($position, '[' + $registryGuid + $toolGuid + ']')
+    }
+
+    $oldVersion = [uint64] 0
+    if ($versionIndex -ge 0) {
+        $versionText = $lines[$versionIndex].Substring($lines[$versionIndex].IndexOf('=') + 1).Trim()
+        if ($versionText -notmatch '^[0-9]{1,10}$') { throw "gpt.ini: de versie '$versionText' is geen getal." }
+        $oldVersion = [uint64] $versionText
+    }
+    $newVersion = $oldVersion + $step
+    if ($newVersion -gt [uint64] [uint32]::MaxValue) { throw 'gpt.ini: het versienummer is vol.' }
+
+    # Een bestaande regel houdt zijn eigen naam en notatie: alleen de waarde verandert.
+    if ($versionIndex -ge 0) {
+        $prefix = $lines[$versionIndex].Substring(0, $lines[$versionIndex].IndexOf('=') + 1)
+        $lines[$versionIndex] = $prefix + $newVersion
+    }
+    else { $lines.Insert($sectionEnd, 'Version=' + $newVersion) }
+    $joined = $groups.ToArray() -join ''
+    if ($listIndex -ge 0) {
+        if ($listChanged) {
+            $prefix = $lines[$listIndex].Substring(0, $lines[$listIndex].IndexOf('=') + 1)
+            $lines[$listIndex] = $prefix + $joined
+        }
+    }
+    else { $lines.Insert($general + 1, $listKey + '=' + $joined) }
+    $text = ($lines.ToArray() -join "`r`n") + "`r`n"
+
+    if ($PSCmdlet.ShouldProcess($full, 'gpt.ini bijwerken')) {
+        $directory = [System.IO.Path]::GetDirectoryName($full)
+        if (-not [System.IO.Directory]::Exists($directory)) { [void] [System.IO.Directory]::CreateDirectory($directory) }
+        $attributes = $null
+        if ($existed) {
+            $attributes = [System.IO.File]::GetAttributes($full)
+            [System.IO.File]::SetAttributes($full, [System.IO.FileAttributes]::Normal)
+        }
+        try { [System.IO.File]::WriteAllBytes($full, $encoding.GetBytes($text)) }
+        finally {
+            if ($null -ne $attributes) { [System.IO.File]::SetAttributes($full, $attributes) }
+        }
+    }
+    return [pscustomobject]@{
+        Path = $full
+        Scope = $Scope
+        ListChanged = $listChanged
+        OldVersion = [uint32] $oldVersion
+        NewVersion = [uint32] $newVersion
+        Text = $text
     }
 }
 
@@ -1519,6 +1657,7 @@ Export-ModuleMember -Function @(
     'ConvertFrom-RiseRegistryPolBytes',
     'Read-RiseRegistryPol',
     'Merge-RiseRegistryPol',
+    'Update-RiseGptIni',
     'Get-RiseRegistrySettings',
     'Get-RiseEdgeRegistrySettings',
     'Get-RiseFirewallRules',
