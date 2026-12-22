@@ -499,6 +499,14 @@ Invoke-ImageTest -Name 'Configuratie: bouwmethode vm is de standaard en heeft ge
     $noUpdate = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test-aib.json') -Raw | ConvertFrom-Json
     $noUpdate | Add-Member -NotePropertyName windowsUpdate -NotePropertyValue ([pscustomobject]@{ enabled = $false })
     Assert-Throws { Assert-ImageConfig -ConfigText ($noUpdate | ConvertTo-Json -Depth 10) } 'alleen bij buildMethod vm' 'het sjabloon van Image Builder voert Windows Update altijd uit'
+    $diagnoseAib = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test-aib.json') -Raw | ConvertFrom-Json
+    $diagnoseAib.buildVm | Add-Member -NotePropertyName continueAfterStepFailure -NotePropertyValue $true
+    Assert-Throws { Assert-ImageConfig -ConfigText ($diagnoseAib | ConvertTo-Json -Depth 10) } 'continueAfterStepFailure werkt alleen bij buildMethod vm' 'Image Builder stopt bij de eerste mislukte stap: de diagnosemodus is er niet'
+    $diagnoseVm = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test.json') -Raw | ConvertFrom-Json
+    $diagnoseVm.buildVm | Add-Member -NotePropertyName continueAfterStepFailure -NotePropertyValue $true
+    Assert-ImageConfig -ConfigText ($diagnoseVm | ConvertTo-Json -Depth 10)
+    Assert-True ((Get-OptionalProperty -InputObject $smoke.buildVm -Name 'continueAfterStepFailure' -Default $false) -eq $true) 'de rooktest staat in de diagnosemodus'
+    Assert-True ((Get-OptionalProperty -InputObject (Read-ImageConfig -Path 'image/config/rise-test.json' -CheckPacks).buildVm -Name 'continueAfterStepFailure' -Default $false) -ne $true) 'de gewone configuratie niet'
     $passes = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test.json') -Raw | ConvertFrom-Json
     $passes.windowsUpdate.maxPasses = 13
     Assert-Throws { Assert-ImageConfig -ConfigText ($passes | ConvertTo-Json -Depth 10) } 'schema' 'hoogstens 12 passes'

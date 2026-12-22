@@ -136,6 +136,24 @@ Invoke-ImageTest -Name 'Configuratie: bij buildMethod vm is network niet nodig, 
     }
 }
 
+Invoke-ImageTest -Name 'Configuratie: buildVm.continueAfterStepFailure is een boolean en alleen de rooktest zet hem aan' -Action {
+    $config = Copy-Deep (Get-Content -LiteralPath (Join-Path $exampleDirectory 'image.sample.json') -Raw | ConvertFrom-Json)
+    $config.buildVm | Add-Member -NotePropertyName continueAfterStepFailure -NotePropertyValue $true
+    Assert-True (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json') 'true is geldig'
+    $config.buildVm.continueAfterStepFailure = $false
+    Assert-True (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json') 'false is geldig'
+    $config.buildVm.continueAfterStepFailure = 'ja'
+    Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een tekst is geen boolean'
+    $config.buildVm.continueAfterStepFailure = 1
+    Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een getal ook niet'
+    foreach ($name in 'rise-smoke.json', 'rise-test.json', 'rise-test-aib.json') {
+        $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
+        $value = $null
+        if ($null -ne $json.buildVm.PSObject.Properties['continueAfterStepFailure']) { $value = $json.buildVm.continueAfterStepFailure }
+        Assert-Equal ($name -eq 'rise-smoke.json') ($value -eq $true) "continueAfterStepFailure in $name"
+    }
+}
+
 Invoke-ImageTest -Name 'Profiel: jokertekens, schema en onbekende sleutels worden geweigerd' -Action {
     $base = Get-Content -LiteralPath (Join-Path $exampleDirectory 'profile.sample.json') -Raw | ConvertFrom-Json
 

@@ -415,6 +415,29 @@ function New-BuildSummaryLine {
             $lines.Add('- Er is geen stap op de bouw-VM uitgevoerd.')
         }
         foreach ($note in @(Get-OptionalProperty -InputObject $Facts -Name 'BuildNotes' -Default @())) { $lines.Add("- $note") }
+        # Mislukte stappen met hun laatste regels, en de stappen die na een fout nog draaiden (diagnosemodus). De regels komen van
+        # Get-VmOutputTail: alleen ASCII, ingekort en zonder ID's.
+        $results = @(Get-OptionalProperty -InputObject $Facts -Name 'StepResults' -Default @())
+        $shown = @($results | Where-Object { $_.Outcome -eq 'mislukt' -or $_.AfterFailure })
+        if (@($shown | Where-Object { $_.Outcome -eq 'mislukt' }).Count -gt 0) {
+            $lines.Add('')
+            $lines.Add('### Mislukte stappen')
+            $lines.Add('')
+            $lines.Add('| Stap | Uitkomst | Afsluitcode | Opmerking |')
+            $lines.Add('|---|---|---|---|')
+            foreach ($result in $shown) {
+                $code = if ($result.ExitCode -ne '') { $result.ExitCode } else { '-' }
+                $remark = if ($result.AfterFailure) { 'na eerdere fout uitgevoerd (alleen diagnose)' } else { '' }
+                $lines.Add("| $($result.Name) | $($result.Outcome) | $code | $remark |")
+            }
+            foreach ($result in @($shown | Where-Object { $_.Outcome -eq 'mislukt' })) {
+                $lines.Add('')
+                $lines.Add("Laatste regels van de VM bij stap $($result.Name):")
+                $lines.Add('')
+                if (@($result.Tail).Count -eq 0) { $lines.Add('    (geen uitvoer)') }
+                foreach ($tailLine in @($result.Tail)) { $lines.Add("    $tailLine") }
+            }
+        }
     }
     if (@($Facts.TestLines).Count -gt 0) {
         $lines.Add('')
@@ -498,6 +521,7 @@ function Invoke-ImageBuildAzure {
         BuildNetworkMinutes = 0.0
         BuildSteps = @()
         BuildNotes = @()
+        StepResults = @()
         SourceExactVersion = ''
         Versions = @()
         Staging = $null

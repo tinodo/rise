@@ -59,7 +59,7 @@ function Get-FakeRunResult {
     if ($label -eq $o.InterruptLabel) {
         return @{ State = 'Failed'; ExitCode = $null; Output = "bezig met $label"; Error = '' }
     }
-    if ($label -eq $o.FailLabel) {
+    if (@($o.FailLabel) -contains $label) {
         return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra @('FOUT: de stap faalde') -BootStart $start -BootEnd $now); Error = '' }
     }
     if ($label -eq $o.MissingExit) {
@@ -79,7 +79,7 @@ function Get-FakeRunResult {
             $extra.Add('EXIT=0')
         }
     }
-    elseif ($label -eq 'prepare-capture') {
+    elseif ($label -in 'prepare-capture', 'diagnose-prepare-capture') {
         switch ($o.Capture) {
             'ok' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}') }
             'notok' { $extra.Add('RISE-CAPTURE {"ok":false,"state":"IMAGE_STATE_COMPLETE"}') }
@@ -311,7 +311,7 @@ function Invoke-FakeCommand {
             if (@($vm.RunCommands.Keys).Count -ge 25) { return New-Answer -ExitCode 1 -Error 'ERROR: (OperationNotAllowed) hoogstens 25 Run Commands per VM' }
             if ($label -eq $o.UnplannedRestartBefore) { $vm.Boot++ }
             $vm.RunCommands[$name] = [pscustomobject]@{ Name = $name; Label = $label; Polls = 0; BootAtStart = (Get-BootText -Number $vm.Boot); Arguments = @($Arguments); Text = $text }
-            if ($label -eq 'prepare-capture') { $vm.PowerState = $o.PowerStateAfterCapture }
+            if ($label -in 'prepare-capture', 'diagnose-prepare-capture') { $vm.PowerState = $o.PowerStateAfterCapture }
             return $null
         }
         'vm run-command show' {
@@ -1540,6 +1540,122 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
         $run = Invoke-VmRun -Name 'f6b' -Option @{ VersionCreateFails = 'rise_exam_standby' }
         Assert-True ($run.Summary -match 'Versie in rise_exam_primary \| 2026\.12\.2 \(Succeeded\)') 'de eerste versie staat in de samenvatting, ook als de tweede mislukt'
         Assert-True ($run.Summary -match 'Versie in rise_exam_standby \| 2026\.12\.2 \(niet gestart\)') 'de tweede staat als niet gestart'
+    }
+
+    Invoke-ImageTest -Name 'Stapfout: alleen een stap die klaar is en een afsluitcode gaf, is een stapfout; een onderbreking, een tijdslimiet, een Run Command die niet start en het lezen van de boottijd zijn fouten van de omgeving' -Action {
+        $cases = @(
+            @{ Options = @{ FailLabel = 'proef' }; Typed = $true },
+            @{ Options = @{ MissingExit = 'proef' }; Typed = $false },
+            @{ Options = @{ InterruptLabel = 'proef' }; Typed = $false },
+            @{ Options = @{ NeverTerminal = 'proef' }; Typed = $false },
+            @{ Options = @{ CreateFails = 'proef' }; Typed = $false })
+        foreach ($case in $cases) {
+            New-VmFake -Options $case.Options
+            Set-FakeAz
+            $session = New-Session
+            $record = $null
+            try { [void] (Invoke-VmScript -Session $session -Label 'proef' -Line @('Write-Output 1') -MaxMinutes 2) } catch { $record = $_ }
+            Assert-True ($null -ne $record) "er is een fout bij $(($case.Options.Keys) -join ',')"
+            $failure = Get-VmStepFailure -ErrorRecord $record
+            Assert-Equal $case.Typed ($null -ne $failure) "een stapfout of een fout van de omgeving bij $(($case.Options.Keys) -join ',')"
+            if ($case.Typed) {
+                Assert-Equal 'proef' $failure.Label 'de stapfout draagt het label'
+                Assert-Equal '1' $failure.ExitCode 'en de afsluitcode'
+                Assert-True ($failure.Tail -contains 'FOUT: de stap faalde') 'en de laatste regels van de VM'
+                Assert-True ($record.Exception.Message -match 'Stap proef is mislukt: staat Failed, afsluitcode 1, EXIT=1') 'de melding is dezelfde als voorheen'
+            }
+        }
+        New-VmFake -Options @{ FailLabel = 'boottijd' }
+        Set-FakeAz
+        $session = New-Session
+        $record = $null
+        try { [void] (Get-VmBootTime -Session $session) } catch { $record = $_ }
+        Assert-True ($null -ne $record -and $null -eq (Get-VmStepFailure -ErrorRecord $record)) 'het lezen van de boottijd mislukt als fout van de omgeving'
+        $plain = $null
+        try { throw 'gewoon' } catch { $plain = $_ }
+        Assert-True ($null -eq (Get-VmStepFailure -ErrorRecord $plain)) 'een gewone fout is geen stapfout'
+    }
+
+    $diagnoseConfig = Set-FixtureConfig -Name 'rise-diagnose' -Change { param($c) $c.buildVm | Add-Member -NotePropertyName 'continueAfterStepFailure' -NotePropertyValue $true }
+
+    Invoke-ImageTest -Name 'Diagnose: een mislukte stap laat de volgende stappen, het opruimen van het bouwaccount en Prepare-Capture draaien, maar legt niets vast en maakt geen test-VM; de samenvatting noemt alle mislukte stappen' -Action {
+        $run = Invoke-VmRun -Name 'dg1' -Config $diagnoseConfig -Option @{ FailLabel = @('install-packs', 'lockdown') }
+        Assert-True ($run.Error -match 'De build mislukte in 2 stap\(pen\): install-packs, lockdown\. Er is geen imageversie gemaakt en er komt geen test-VM') "de run eindigt als mislukt en noemt alle mislukte stappen (fout: '$($run.Error)')"
+        $expected = [System.Collections.Generic.List[string]]::new()
+        foreach ($step in @($expectedSteps.Steps)) {
+            switch ([string] $step['type']) {
+                'WindowsUpdate' { $expected.Add('windows-update, pass 1'); $expected.Add('windows-update, pass 2') }
+                'WindowsRestart' { }
+                default { if ([string] $step['name'] -notin 'install-packs', 'lockdown') { $expected.Add([string] $step['name']) } }
+            }
+        }
+        foreach ($step in @($expectedSteps.CaptureSteps)) { $expected.Add('diagnose-' + [string] $step['name']) }
+        $executed = @($script:Vm.Executed | Where-Object { $_ -ne 'boottijd' -and $_ -notlike 'mappen van extensies*' })
+        Assert-Equal ($expected -join ' > ') ($executed -join ' > ') 'de stappen na de fout draaien toch, daarna het opruimen van het bouwaccount en Prepare-Capture met het label diagnose'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create', 'sig image-version update' }).Count 'geen generalize en geen imageversie'
+        Assert-Equal 0 @($script:Vm.Versions.Keys).Count 'er bestaat geen versie'
+        Assert-Equal 3 @($script:Vm.Deployments).Count 'alleen de twee galleries en de bouw-VM: er is geen test-VM'
+        Assert-True (-not $script:Vm.Exists) 'de bouw-VM is verwijderd'
+        Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes 'elke Run Command is verwijderd'
+
+        $summary = $run.Summary
+        Assert-True ($summary -match '\| Resultaat \| mislukt \|') 'de samenvatting zegt mislukt'
+        Assert-True ($summary -match '### Mislukte stappen') 'met een blok over de mislukte stappen'
+        Assert-True ($summary -match '\| install-packs \| mislukt \| 1 \| +\|') 'de eerste fout, met afsluitcode en zonder opmerking'
+        Assert-True ($summary -match '\| lockdown \| mislukt \| 1 \| na eerdere fout uitgevoerd \(alleen diagnose\) \|') 'de tweede fout draaide na een eerdere fout'
+        Assert-True ($summary -match '\| file-install-payload-final \| gelukt \| 0 \| na eerdere fout uitgevoerd \(alleen diagnose\) \|') 'een stap die na de fout draaide, staat erbij'
+        Assert-True ($summary -match '\| diagnose-prepare-capture \| gelukt \| 0 \| na eerdere fout uitgevoerd \(alleen diagnose\) \|') 'ook Prepare-Capture in de diagnose'
+        Assert-True ($summary -notmatch '\| install-payload \| (gelukt|mislukt)') 'een stap voor de eerste fout staat niet in de tabel van de mislukte stappen'
+        Assert-True ($summary -match 'Laatste regels van de VM bij stap install-packs:' -and $summary -match '(?m)^    FOUT: de stap faalde$') 'de laatste regels van de VM bij de mislukte stap'
+        Assert-True ($summary -match 'Diagnosemodus \(buildVm\.continueAfterStepFailure\)') 'de samenvatting noemt de diagnosemodus'
+        Assert-True ($run.Output -match 'Stap install-packs is mislukt \(afsluitcode 1\)\. Diagnosemodus') 'het log noemt de fout en dat de build doorgaat'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) 'geen ID''s'
+        Assert-True (-not ($summary + $run.Output).Contains($script:Vm.Passwords[0])) 'geen wachtwoord'
+
+        # Prepare-Capture zelf mislukt of meldt niet ok: ook dat wordt vastgelegd, zonder iets te publiceren.
+        $run = Invoke-VmRun -Name 'dg1b' -Config $diagnoseConfig -Option @{ FailLabel = @('install-packs', 'diagnose-prepare-capture') }
+        Assert-True ($run.Error -match 'De build mislukte in 2 stap\(pen\): install-packs, diagnose-prepare-capture\.') "ook een mislukte Prepare-Capture wordt genoemd (fout: '$($run.Error)')"
+        $run = Invoke-VmRun -Name 'dg1c' -Config $diagnoseConfig -Option @{ FailLabel = @('install-packs'); Capture = 'notok' }
+        Assert-True ($run.Error -match 'De build mislukte in 2 stap\(pen\): install-packs, diagnose-prepare-capture-resultaat\.') "en een Prepare-Capture die geen ok meldt (fout: '$($run.Error)')"
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'ook dan geen deallocate'
+
+        # Een fout in de logica van Windows Update (geen resultaatregel) is ook een stapfout.
+        $run = Invoke-VmRun -Name 'dg1d' -Config $diagnoseConfig -Option @{ WuNoSentinel = $true }
+        Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): windows-update\.') "Windows Update zonder resultaatregel is een stapfout (fout: '$($run.Error)')"
+        Assert-True ($script:Vm.Executed -contains 'install-packs' -and $script:Vm.Executed -contains 'diagnose-prepare-capture') 'de stappen na Windows Update draaien toch'
+        Assert-True ($run.Summary -match '\| windows-update \| mislukt \| - \| +\|') 'zonder afsluitcode in de tabel'
+    }
+
+    Invoke-ImageTest -Name 'Diagnose: een fout van de omgeving (onderbroken stap, hangende Run Command, Trusted Launch) breekt nog steeds af, ook na een eerdere stapfout, zonder de volgende stappen en zonder Prepare-Capture' -Action {
+        $cases = @(
+            @{ Name = 'dg2'; Why = 'een onderbroken stap'; Option = @{ InterruptLabel = 'install-packs' }; Pattern = 'onderbroken'; Later = 'install-payload-final' },
+            @{ Name = 'dg3'; Why = 'een hangende Run Command'; Option = @{ NeverTerminal = 'install-packs' }; Pattern = 'zonder eindstaat'; Later = 'install-payload-final' },
+            @{ Name = 'dg4'; Why = 'Trusted Launch'; Option = @{ SecurityType = 'TrustedLaunch' }; Pattern = 'beveiligingstype TrustedLaunch'; Later = 'file-install-payload' },
+            @{ Name = 'dg5'; Why = 'een stapfout gevolgd door een onderbroken stap'; Option = @{ FailLabel = @('install-packs'); InterruptLabel = 'lockdown' }; Pattern = 'onderbroken'; Later = 'diagnose-prepare-capture' })
+        foreach ($case in $cases) {
+            $run = Invoke-VmRun -Name $case.Name -Config $diagnoseConfig -Option $case.Option
+            Assert-True ($run.Error -match $case.Pattern) "$($case.Why): de run faalt met de reden (fout: '$($run.Error)')"
+            Assert-True ($run.Error -notmatch 'De build mislukte in') "$($case.Why): de diagnose breekt niet af met een samenvatting van stapfouten"
+            Assert-True ($script:Vm.Executed -notcontains $case.Later) "$($case.Why): $($case.Later) draait niet meer"
+            Assert-Equal 0 $script:Vm.DeallocateCalls "$($case.Why): geen deallocate"
+            Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create' }).Count "$($case.Why): geen versie"
+            Assert-True (-not $script:Vm.Exists) "$($case.Why): de bouw-VM is weg"
+            Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes "$($case.Why): elke Run Command is verwijderd"
+        }
+        Assert-True ($run.Summary -match '\| install-packs \| mislukt \| 1 \| +\|') 'de samenvatting noemt de stapfout van voor de onderbreking nog'
+    }
+
+    Invoke-ImageTest -Name 'Mislukte stap zonder diagnosemodus: de build stopt bij de eerste fout; de samenvatting noemt de stap met zijn laatste regels en geen stap draait daarna nog' -Action {
+        $run = Invoke-VmRun -Name 'dg6' -Option @{ FailLabel = @('install-packs') }
+        Assert-True ($run.Error -match 'Stap install-packs is mislukt: staat Failed, afsluitcode 1') "de fout is die van de stap (fout: '$($run.Error)')"
+        Assert-True ($script:Vm.Executed -notcontains 'file-install-payload-final') 'er draait geen stap meer na de fout'
+        Assert-True (@($script:Vm.Executed | Where-Object { $_ -like 'diagnose-*' -or $_ -like '*prepare-capture' }).Count -eq 0) 'ook Prepare-Capture draait niet'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+        Assert-True ($run.Summary -match '### Mislukte stappen' -and $run.Summary -match '\| install-packs \| mislukt \| 1 \| +\|') 'de samenvatting noemt de stap'
+        Assert-True ($run.Summary -notmatch 'na eerdere fout uitgevoerd') 'zonder diagnosemodus draait er niets na een fout'
+        Assert-True ($run.Summary -match '(?m)^    FOUT: de stap faalde$') 'met de laatste regels van de VM'
+        Assert-True ($run.Summary -notmatch 'Diagnosemodus \(buildVm') 'en zonder de notitie over de diagnosemodus'
     }
 
     Invoke-ImageTest -Name 'Run (vm): de preflight weigert een build zonder de VM-scripts van het contract, en Update-Windows.ps1 is alleen nodig als Windows Update aan staat' -Action {
