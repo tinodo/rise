@@ -570,6 +570,7 @@ function Reset-FakeCloud {
         LighthouseResponseMode = 'Normal'
         DelegatedAssignments = [System.Collections.Generic.List[object]]::new()
         DelegatedPutNotStored = $false
+        InheritedPolicyDefinitions = ''
         DelegatedSkipStores = 0
         DelegatedForeignConflict = ''
         DelegatedProbeFailure = $false
@@ -1675,8 +1676,33 @@ function global:az {
         return
     }
     if ($subCommand.StartsWith('policy definition list')) {
+        # A landing zone lists the custom definitions of management groups too.
+        $listed = @($global:RISE_FAKE.PolicyDefinitions.ToArray())
+        if ($global:RISE_FAKE.InheritedPolicyDefinitions -eq 'foreign') {
+            $listed += @(
+                [pscustomobject]@{
+                    id = '/subscriptions/00000000-0000-0000-0000-000000000999/providers/Microsoft.Authorization/policyDefinitions/foreign-one'
+                    name = 'foreign-one'
+                    policyType = 'Custom'
+                }
+            )
+        }
+        elseif ($global:RISE_FAKE.InheritedPolicyDefinitions -eq 'mg') {
+            $listed += @(
+                [pscustomobject]@{
+                    id = '/providers/Microsoft.Management/managementGroups/gbslab/providers/Microsoft.Authorization/policyDefinitions/alz-inherited-one'
+                    name = 'alz-inherited-one'
+                    policyType = 'Custom'
+                },
+                [pscustomobject]@{
+                    id = '/providers/Microsoft.Management/managementGroups/corp/providers/Microsoft.Authorization/policyDefinitions/alz-inherited-two'
+                    name = 'alz-inherited-two'
+                    policyType = 'Custom'
+                }
+            )
+        }
         ConvertTo-Json `
-            -InputObject @($global:RISE_FAKE.PolicyDefinitions.ToArray()) `
+            -InputObject $listed `
             -Depth 10 `
             -Compress
         return

@@ -1874,6 +1874,41 @@ Invoke-RiseTest -Name 'B24b: Microsoft.ManagedIdentity wordt vóór de eerste id
     ).Count 'het script registreert haar niet nog eens'
 }
 
+Invoke-RiseTest -Name 'B26: beleidsdefinities van beheergroepen blokkeren het plan niet, een definitie van een ander subscription wel' -Action {
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.InheritedPolicyDefinitions = 'mg'
+    $dry = Invoke-BootstrapScript -PlanName 'inherited-policy-plan.json'
+    $plan = Read-Plan -Run $dry
+    Assert-Equal 'create' (
+        Get-PlanItem `
+            -Plan $plan `
+            -Type 'PolicyDefinition' `
+            -Identifier 'rise-deny-vm-outside-allowed-regions'
+    ).action 'de definitie wordt gewoon gepland naast die van de beheergroepen'
+    Assert-Equal 0 $dry.ExitCode 'het plan met overgeërfde definities is uitvoerbaar'
+    $run = Invoke-BootstrapScript `
+        -PlanName 'inherited-policy-execute.json' `
+        -Execute `
+        -ConfirmPlanHash $plan.sha256
+    Assert-Equal 0 $run.ExitCode 'de uitvoering slaagt met overgeërfde definities'
+    Assert-Equal 1 @(
+        $global:RISE_FAKE.PolicyDefinitions | Where-Object {
+            $_.name -eq 'rise-deny-vm-outside-allowed-regions'
+        }
+    ).Count 'de eigen definitie is gemaakt en die van de beheergroepen zijn niet aangeraakt'
+
+    Reset-FakeBootstrapCloud
+    $global:RISE_FAKE.InheritedPolicyDefinitions = 'foreign'
+    $foreign = Read-Plan -Run (
+        Invoke-BootstrapScript -PlanName 'foreign-policy-plan.json')
+    Assert-Equal 'block' (
+        Get-PlanItem `
+            -Plan $foreign `
+            -Type 'PolicyDefinition' `
+            -Identifier 'rise-deny-vm-outside-allowed-regions'
+    ).action 'een definitie buiten het subscription die geen beheergroep is, blokkeert nog steeds'
+}
+
 Invoke-RiseTest -Name 'B25: bootstrap plan file is optional and CreateNew' -Action {
     Reset-FakeBootstrapCloud
     $arguments = @{

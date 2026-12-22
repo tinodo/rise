@@ -1408,6 +1408,53 @@ function Get-RiseLighthouseState {
         }
 }
 
+function Remove-RiseInheritedScopeItems {
+    param(
+        [AllowNull()]
+        [object] $Data,
+
+        [Parameter(Mandatory)]
+        [string] $KeepName
+    )
+
+    # In a landing zone the list of custom policy definitions also holds the
+    # definitions of management groups. They are no objects of this
+    # installation and never lie in the scope of the subscription, so they are
+    # left out before the strict scope check. A definition of a management
+    # group with the name of the RISE definition stays in the list: it still
+    # fails the scope check and blocks. Anything else outside the scope fails
+    # that check too.
+    if ($null -eq $Data -or $Data -isnot [System.Array]) {
+        return $Data
+    }
+    # A leading comma keeps an empty result an empty array: without it the
+    # pipeline turns it into $null and the scope check refuses the list.
+    return , @(
+        $Data | Where-Object {
+            $itemId = ''
+            $itemName = ''
+            if ($null -ne $_) {
+                $itemId = [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'id' `
+                        -Default ''
+                )
+                $itemName = [string] (
+                    Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'name' `
+                        -Default ''
+                )
+            }
+            $inherited = $itemId.StartsWith(
+                '/providers/Microsoft.Management/managementGroups/',
+                [StringComparison]::OrdinalIgnoreCase)
+            -not $inherited -or $itemName -ieq $KeepName
+        }
+    )
+}
+
 function Get-RiseBootstrapPlan {
     $planItems = [System.Collections.Generic.List[object]]::new()
     $permissionResult = Get-RiseEffectivePermissions `
@@ -2508,7 +2555,9 @@ function Get-RiseBootstrapPlan {
     ) -AllowFailure
     $policyDefinitionList = Test-RiseJsonList `
         -JsonKind $policyDefinitionResult.JsonKind `
-        -Data $policyDefinitionResult.Data `
+        -Data (Remove-RiseInheritedScopeItems `
+            -Data $policyDefinitionResult.Data `
+            -KeepName $script:PolicyDefinitionName) `
         -ScopePrefix $script:SubscriptionScope
     $policyDefinitions = @(
         $policyDefinitionList.Items |
@@ -4095,7 +4144,9 @@ function Assert-RisePlannedTargetAbsent {
             ) -AllowFailure
             $list = Test-RiseJsonList `
                 -JsonKind $state.JsonKind `
-                -Data $state.Data `
+                -Data (Remove-RiseInheritedScopeItems `
+                    -Data $state.Data `
+                    -KeepName $Item.Identifier) `
                 -ScopePrefix $script:SubscriptionScope
             $matches = @($list.Items | Where-Object {
                 [string] (
