@@ -126,6 +126,9 @@ Invoke-ImageTest -Name 'Schema acceptance-result: uitkomsten en grenzen' -Action
     Assert-Invalid (Edit-Doc $good { param($d) $d.PSObject.Properties.Remove('cleanup') }) 'acceptance-result.schema.json' 'zonder cleanup'
     Assert-Invalid (Edit-Doc $good { param($d) $d.setup = 'Mislukt!' }) 'acceptance-result.schema.json' 'een voorbereidingscode met hoofdletters'
     Assert-Invalid (Edit-Doc $good { param($d) $d.unexpected = @('een-veel-te-lange-code-voor-een-poging') }) 'acceptance-result.schema.json' 'een te lange code bij unexpected'
+    Assert-Valid (Edit-Doc $good { param($d) $d.results | Add-Member -NotePropertyName 'no-shutdown-right' -NotePropertyValue 'blocked' }) 'acceptance-result.schema.json' 'de rechtenpoging in results'
+    Assert-Valid (Edit-Doc $good { param($d) $d.pass = $false; $d.unexpected = @('no-shutdown-right') }) 'acceptance-result.schema.json' 'de lange code van de rechtenpoging (17 tekens) bij unexpected'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.unexpected = @('abcdefghijklmnopqrstuvwxy') }) 'acceptance-result.schema.json' 'een code van 25 tekens is te lang'
     Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'acceptance-result.schema.json' 'een onbekende eigenschap'
 }
 
@@ -159,7 +162,10 @@ Invoke-ImageTest -Name 'RiseVm in PowerShell 7: wat de VM-code oplevert, volgt d
         Assert-Valid $result 'acceptance-result.schema.json' 'het resultaat van de aanvalstest'
         Assert-True (Test-RiseAcceptanceResult -Json $result) 'de lezer accepteert het resultaat'
         $outcomes['cmd'] = 'allowed'
-        Assert-Valid (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $stamp) 'acceptance-result.schema.json' 'een resultaat met een afwijking'
+        $outcomes['no-shutdown-right'] = 'allowed'
+        $deviation = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $stamp
+        Assert-Valid $deviation 'acceptance-result.schema.json' 'een resultaat met afwijkingen, ook van de rechtenpoging'
+        Assert-Equal 'cmd,no-shutdown-right' (@(($deviation | ConvertFrom-Json).unexpected) -join ',') 'beide afwijkingen staan in unexpected'
         Assert-Valid (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes @{} -Setup 'not-elevated' -Cleanup $true -Time $stamp) 'acceptance-result.schema.json' 'een mislukte voorbereiding'
 
         $root = Join-Path ([IO.Path]::GetTempPath()) ('rise-image-test-' + [guid]::NewGuid().ToString('N'))

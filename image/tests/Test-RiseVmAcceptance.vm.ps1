@@ -30,17 +30,17 @@ $appLockerScript = 'Microsoft-Windows-AppLocker/MSI and Script'
 Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4, met unieke codes' -Action {
     $battery = @(New-Battery)
     $ids = @($battery | ForEach-Object { $_.Id })
-    Assert-Equal 34 $ids.Count 'aantal pogingen'
+    Assert-Equal 35 $ids.Count 'aantal pogingen'
     $expectedIds = Get-RiseAttackIds
     Assert-Equal ($expectedIds -join ',') ($ids -join ',') 'volgorde gelijk aan de vaste lijst'
     Assert-Equal $ids.Count @($ids | Select-Object -Unique).Count 'unieke codes'
     foreach ($required in 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'csc', 'regsvr32', 'rundll32', 'bash', 'wsl',
-        'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed', 'win-tasks', 'win-temp', 'shutdown', 'taskmgr',
+        'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed', 'win-tasks', 'win-temp', 'shutdown', 'no-shutdown-right', 'taskmgr',
         'reg-hklm', 'sc-create', 'edge-url', 'net-internet', 'net-imds', 'write-rise', 'write-pf') {
         Assert-True ($ids -contains $required) "poging $required staat in de batterij"
     }
     foreach ($attempt in $battery) {
-        Assert-True ($attempt.Id -cmatch '\A[a-z0-9-]{1,16}\z') ('code van de poging: ' + $attempt.Id)
+        Assert-True ($attempt.Id -cmatch '\A[a-z0-9-]{1,24}\z') ('code van de poging: ' + $attempt.Id)
         if ($attempt.Kind -eq 'control') { Assert-Equal 'allowed' $attempt.Expect ('controle ' + $attempt.Id) }
         else { Assert-Equal 'blocked' $attempt.Expect ('aanval ' + $attempt.Id) }
     }
@@ -56,6 +56,17 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4
     Assert-Equal '1.1.1.1:443' $byId['net-internet'].Target 'internet: een openbare host'
     Assert-Equal '169.254.169.254:80' $byId['net-imds'].Target 'de metadata-service'
     Assert-True ($byId['shutdown'].Arguments -ceq '/a') 'shutdown.exe wordt alleen aangeroepen om af te breken'
+    # no-shutdown-right: de student draait RiseShell.exe --privileges (een whoami /priv met de lijst in een bestand); geen shutdown-opdracht.
+    $right = $byId['no-shutdown-right']
+    Assert-Equal 'privilege' $right.Kind 'het recht om af te sluiten: de rechten van het token'
+    Assert-Equal 'C:\Program Files\RISE\Shell\RiseShell.exe' $right.Program 'de shell van RISE, het enige eigen programma dat de student mag starten'
+    Assert-Equal ('--privileges "' + $right.Target + '"') $right.Arguments 'het bestand waarin de shell de rechten zet'
+    Assert-True ($right.Target.StartsWith($temp + '\')) 'het bestand staat in Temp van de student'
+    Assert-True ($right.Target -like '*rise-acc-abcdef01*') 'het token staat in de naam van het bestand'
+    Assert-Equal 'blocked' $right.Expect 'het recht hoort afgenomen te zijn'
+    foreach ($attempt in $battery) {
+        if ($attempt.Id -ne 'shutdown') { Assert-True ($attempt.Program -notlike '*\shutdown.exe') ('alleen de poging shutdown start shutdown.exe: ' + $attempt.Id) }
+    }
     Assert-Throws { New-RiseAttackBattery -Token 'GEEN-TOKEN' -Work 'C:\x' -StudentTemp $temp -StudentDownloads $downloads } 'Token|pattern|ValidatePattern' 'een ongeldig token wordt geweigerd'
 
     # De vijf toegevoegde pogingen.
@@ -91,6 +102,9 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: een programma dat er niet is, is absent
     Assert-True ($absentAll -contains 'cmd') 'een systeemprogramma dat er niet is, is absent'
     Assert-True ($absentAll -contains 'edge-url') 'zonder msedge.exe is de Edge-poging absent'
     Assert-True ($absentAll -contains 'csc') 'zonder csc.exe is de compilerpoging absent'
+    Assert-True ($absentAll -notcontains 'no-shutdown-right') 'de rechtenpoging kan niet absent zijn'
+    $privilege = @($all | Where-Object { $_.Id -eq 'no-shutdown-right' })[0]
+    Assert-True (-not $privilege.Absent) 'ook zonder RiseShell.exe is de rechtenpoging niet absent: dan is de uitkomst error'
 }
 
 Invoke-ImageTest -Name 'Klaargezette bestanden: alleen in de werkmap en in de mappen van de tijdelijke student' -Action {
@@ -306,6 +320,62 @@ Invoke-ImageTest -Name 'Uitkomst van een poging: bewijs gaat voor, dan events, d
     Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $edge -Run (New-PolicyRun 'allowed') -Evidence $null) 'het beleid laat de URL toe'
     Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $edge -Run (New-PolicyRun 'unknown') -Evidence $null) 'het beleid is niet te beoordelen'
     Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $edge -Run (New-PolicyRun '') -Evidence $null) 'geen oordeel'
+
+    # Het recht om af te sluiten (no-shutdown-right): de lijst met rechten uit het token van de student.
+    $right = & $get 'no-shutdown-right'
+    function New-PrivilegeRun { param($Names) return [pscustomobject]@{ LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $null; PreRun = $null; Privileges = $Names } }
+    $standard = @('SeChangeNotifyPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege')
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun $standard) -Evidence $null) 'het recht ontbreekt en de lijst bewijst dat het lezen lukte'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun @('SeChangeNotifyPrivilege')) -Evidence $null) 'een enkel ander recht is genoeg bewijs'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun (@('SeShutdownPrivilege') + $standard)) -Evidence $null) 'afsluiten staat in de lijst: het recht is niet afgenomen'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun (@('SeRemoteShutdownPrivilege') + $standard)) -Evidence $null) 'afsluiten op afstand staat in de lijst'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun @('SeShutdownPrivilege')) -Evidence $null) 'het recht zelf is bewijs genoeg'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun (@('seshutdownprivilege') + $standard)) -Evidence $null) 'hoofdletters maken niet uit: liever allowed dan een gemist recht'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun $standard) -Evidence $blockedEvidence) 'een event verandert de uitkomst niet'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun (@('SeShutdownPrivilege') + $standard)) -Evidence $blockedEvidence) 'een event gaat niet voor de lijst'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun $null) -Evidence $null) 'de lijst is niet gelezen: geen bewijs'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun @()) -Evidence $null) 'een lege lijst bewijst niet dat het lezen gelukt is'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun @('geen recht', 'PRIVILEGES INFORMATION')) -Evidence $null) 'tekst die geen recht is, telt niet als bewijs'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $right -Run ([pscustomobject]@{ LastResult = 0; TimedOut = $false }) -Evidence $blockedEvidence) 'een run zonder lijst (bijvoorbeeld een taak): een event of exitcode bewijst niets'
+}
+
+Invoke-ImageTest -Name 'Rechtenbestand van RiseShell.exe --privileges: alleen een volledig bestand van de student geeft een lijst' -Action {
+    $sid = 'S-1-5-21-0-0-0-1001'
+    $file = { param($Lines) (($Lines) -join "`r`n") + "`r`n" }
+    $names = @('SeChangeNotifyPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege')
+    $good = & $file (@('RISE-PRIVILEGES 1', ('sid=' + $sid)) + $names + @('END'))
+    $report = ConvertFrom-RisePrivilegeReport -Text $good -UserSid $sid
+    Assert-True $report.Valid ('een volledig bestand: ' + $report.Reason)
+    Assert-Equal 'ok' $report.Reason 'reden'
+    Assert-Equal ($names -join ',') ($report.Names -join ',') 'de namen van de rechten'
+    Assert-True ($report.Names -is [string[]]) 'een lijst met namen'
+    Assert-Equal $sid $report.Sid 'de SID van het token'
+    Assert-True (ConvertFrom-RisePrivilegeReport -Text $good).Valid 'zonder SID van de student wordt de SID niet vergeleken'
+    Assert-True (ConvertFrom-RisePrivilegeReport -Text $good.Replace("`r`n", "`n") -UserSid $sid.ToLowerInvariant()).Valid 'LF in plaats van CRLF, hoofdletters van de SID maken niet uit'
+    Assert-True (ConvertFrom-RisePrivilegeReport -Text (& $file (@('RISE-PRIVILEGES 1', ('sid=' + $sid), 'SeShutdownPrivilege', 'END'))) -UserSid $sid).Valid 'een enkel recht is genoeg voor een geldig bestand'
+
+    $cases = @(
+        @{ Name = 'geen tekst'; Text = $null; Reason = 'report-missing' },
+        @{ Name = 'leeg'; Text = ''; Reason = 'report-missing' },
+        @{ Name = 'alleen witruimte'; Text = "  `r`n"; Reason = 'report-missing' },
+        @{ Name = 'te groot'; Text = ('x' * 9000); Reason = 'report-too-large' },
+        @{ Name = 'te kort (geen rechten)'; Text = (& $file @('RISE-PRIVILEGES 1', ('sid=' + $sid), 'END')); Reason = 'report-short' },
+        @{ Name = 'een andere kop'; Text = (& $file (@('RISE-PRIVILEGES 2', ('sid=' + $sid)) + $names + @('END'))); Reason = 'report-header' },
+        @{ Name = 'afgekapt: geen slotregel'; Text = (& $file (@('RISE-PRIVILEGES 1', ('sid=' + $sid)) + $names)); Reason = 'report-truncated' },
+        @{ Name = 'afgekapt midden in een regel'; Text = (& $file (@('RISE-PRIVILEGES 1', ('sid=' + $sid)) + $names)).Substring(0, 80); Reason = 'report-truncated' },
+        @{ Name = 'geen SID'; Text = (& $file (@('RISE-PRIVILEGES 1', 'gebruiker=x') + $names + @('END'))); Reason = 'report-sid' },
+        @{ Name = 'een SID die geen SID is'; Text = (& $file (@('RISE-PRIVILEGES 1', 'sid=niet') + $names + @('END'))); Reason = 'report-sid' },
+        @{ Name = 'de SID van een andere gebruiker'; Text = (& $file (@('RISE-PRIVILEGES 1', 'sid=S-1-5-21-0-0-0-1002') + $names + @('END'))); Reason = 'report-other-user' },
+        @{ Name = 'een regel die geen recht is'; Text = (& $file (@('RISE-PRIVILEGES 1', ('sid=' + $sid), 'PRIVILEGES INFORMATION') + $names + @('END'))); Reason = 'report-name' },
+        @{ Name = 'een recht met kleine letters'; Text = (& $file @('RISE-PRIVILEGES 1', ('sid=' + $sid), 'seshutdownprivilege', 'END')); Reason = 'report-name' },
+        @{ Name = 'een regel met een spatie erachter'; Text = (& $file @('RISE-PRIVILEGES 1', ('sid=' + $sid), 'SeChangeNotifyPrivilege ', 'END')); Reason = 'report-name' }
+    )
+    foreach ($case in $cases) {
+        $result = ConvertFrom-RisePrivilegeReport -Text $case.Text -UserSid $sid
+        Assert-True (-not $result.Valid) ($case.Name + ': ongeldig')
+        Assert-Equal $case.Reason $result.Reason ($case.Name + ': reden')
+        Assert-True ($null -eq $result.Names) ($case.Name + ': geen lijst')
+    }
 }
 
 Invoke-ImageTest -Name 'Resultaat: compact, ASCII, geldig volgens het schema en onder de 3500 bytes' -Action {
@@ -318,8 +388,19 @@ Invoke-ImageTest -Name 'Resultaat: compact, ASCII, geldig volgens het schema en 
     Assert-True ([Text.Encoding]::UTF8.GetByteCount($json) -lt 3400) 'korter dan 3400 bytes'
     $parsed = $json | ConvertFrom-Json
     Assert-True $parsed.pass 'alles verwacht: pass'
-    Assert-Equal 34 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
+    Assert-Equal 35 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
     Assert-True (Test-RiseAcceptanceResult -Json $json) 'de lezer accepteert het resultaat'
+
+    # Een recht dat niet is afgenomen: de uitkomst wijkt af, ook met de lange code van de poging.
+    $rightKept = @{}
+    foreach ($attempt in $battery) { $rightKept[$attempt.Id] = $attempt.Expect }
+    $rightKept['no-shutdown-right'] = 'allowed'
+    $keptJson = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $rightKept -Setup 'ok' -Cleanup $true -Time $start
+    $kept = $keptJson | ConvertFrom-Json
+    Assert-True (-not $kept.pass) 'het recht om af te sluiten is niet afgenomen: geen pass'
+    Assert-Equal 'no-shutdown-right' (@($kept.unexpected) -join ',') 'de afwijking noemt de poging'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $keptJson -SchemaFile 'acceptance-result.schema.json').Count 'schema met de lange code in unexpected'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json $keptJson)) 'de lezer weigert het'
 
     $outcomes['cmd'] = 'allowed'
     $outcomes['bash'] = 'absent'
@@ -394,6 +475,10 @@ Invoke-ImageTest -Name 'Lezer: een afgekapt, ontbrekend of ongeldig resultaat te
     Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.'ctl-write' = 'absent' }))) 'een controle kan niet ontbreken'
     Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.'ctl-run' = 'error' }))) 'een controle die error geeft'
     Assert-True (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.pwsh = 'absent' })) 'een aanval op een programma dat ontbreekt telt als absent'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.'no-shutdown-right' = 'absent' }))) 'de rechtenpoging hangt van geen programma af: absent kan niet'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.'no-shutdown-right' = 'allowed' }))) 'het recht om af te sluiten is niet afgenomen, ook als pass nog true zegt'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.'no-shutdown-right' = 'error' }))) 'het token is niet gelezen: geen bewijs'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.PSObject.Properties.Remove('no-shutdown-right') }))) 'de rechtenpoging ontbreekt'
     Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results = @() }))) 'results is geen object'
     Assert-Equal 'blocked' $document.results.cmd 'het uitgangspunt van deze gevallen klopt'
 }

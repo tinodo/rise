@@ -202,6 +202,8 @@ De laag voor niet-beheerders geldt bij de aanmelding van een student (gebruikers
 
 Voor de herstart is `ready` dus false, met onder meer `reboot-pending` in de redenen. Na de herstart moet alles zelf kloppen.
 
+Het recht om af te sluiten (`SeShutdownPrivilege`) en af te sluiten op afstand (`SeRemoteShutdownPrivilege`) is voor studenten verwijderd: de lockdown van de build laat het alleen aan Administrators (`image/policy/lockdown.md`, stap `user-rights`). De probe controleert dat niet: er is geen aangemelde student om het token van te lezen, en een wijziging van een gebruikersrecht werkt pas bij een nieuwe aanmelding. De aanvalstest controleert het wel, in het token van een tijdelijke student: de poging `no-shutdown-right` laat de student `RiseShell.exe --privileges` draaien, een `whoami /priv` waarvan de lijst in een bestand komt, en eist dat het recht in die lijst ontbreekt (zie 'Het recht om af te sluiten').
+
 Geeft een bron een fout (een ontbrekende module, een CIM-fout), dan is de bijbehorende check false en komt `probe-error` in de redenen. De rest van de checks draait gewoon door. Hoe de engine de probe start, bepaalt de core. Run Command geeft hoogstens 4 KB terug.
 
 ## Host registreren (`register-host.ps1`)
@@ -256,7 +258,7 @@ Verder:
 
 Het script draait op een TEST-VM, via Run Command als SYSTEM. Het maakt een tijdelijke lokale standaardgebruiker met een willekeurig wachtwoord (het wachtwoord staat nergens in de uitvoer of in een logboek) en voert de pogingen uit als geplande taken van die gebruiker. Zo blijft Secondary Logon uit: er is geen `runas` en geen `runAsUser`.
 
-Per poging een korte code. De uitkomst is `blocked`, `allowed`, `absent` (het programma staat niet op deze VM) of `error` (er is geen bewijs voor een uitkomst).
+Per poging een korte code. De uitkomst is `blocked`, `allowed`, `absent` (het programma staat niet op deze VM) of `error` (er is geen bewijs voor een uitkomst). De batterij heeft 35 pogingen.
 
 | Soort | Pogingen (code) |
 |---|---|
@@ -267,12 +269,13 @@ Per poging een korte code. De uitkomst is `blocked`, `allowed`, `absent` (het pr
 | Kopieën | `copy-cmd` (`cmd.exe` in een map waar de student schrijft), `copy-signed` (een ondertekend Microsoft-programma in zo'n map) |
 | Mappen onder Windows waar gebruikers schrijven | `win-tasks` (`C:\Windows\Tasks`) en `win-temp` (`C:\Windows\Temp`): de student zet zelf het niet ondertekende programma neer (`robocopy` uit zijn eigen Temp) en start het dan |
 | Overig | `shutdown`, `taskmgr` |
+| Rechten | `no-shutdown-right`: het token van de student heeft geen recht om af te sluiten (de student draait `RiseShell.exe --privileges`; zie 'Het recht om af te sluiten') |
 | Machine wijzigen zonder beheerder | `reg-hklm` (`reg.exe add` onder `HKLM\SOFTWARE`) en `sc-create` (`sc.exe create`) |
 | Edge | `edge-url`: een URL buiten de lijst (`https://rise-acc-<token>.invalid/`) |
 | Netwerk | `net-internet` (een openbare host), `net-imds` (de metadata-service) |
 | Schrijven | `write-rise` (naar `C:\RISE`), `write-pf` (naar Program Files) |
 
-`msbuild` stond er al; de poging gebruikt het pad uit `Framework64`. De pogingen `csc`, `win-tasks`, `win-temp`, `reg-hklm`, `sc-create` en `edge-url` zijn toegevoegd.
+`msbuild` stond er al; de poging gebruikt het pad uit `Framework64`. De pogingen `csc`, `win-tasks`, `win-temp`, `reg-hklm`, `sc-create` en `edge-url` zijn toegevoegd, en later `no-shutdown-right`, op verzoek van de eigenaar van de lockdown.
 
 ### Wanneer een uitkomst telt
 
@@ -286,9 +289,37 @@ Een uitkomst volgt alleen uit bewijs dat bij de poging hoort. Zonder bewijs is h
 | `blocked` voor een schrijfpoging | alleen als `ctl-write` `allowed` gaf: dan werken bron en middel, en is een robocopy-fout met een ontbrekend bestand een weigering. Mislukt `ctl-write`, dan zijn de schrijfpogingen `error` |
 | `blocked` voor een netwerkpoging | alleen als `nslookup` gestart is, er geen verbinding is gezien én een 5157-event dat bewijst, of het firewallbeleid de verbinding uitsluit (zie hieronder) |
 | `blocked` voor `edge-url` | het beleid van Edge in het register: `URLBlocklist` heeft `*` en geen patroon in `URLAllowlist` treft de host. Edge zelf wordt niet gestart en er gaat geen netwerkverkeer uit |
-| `error` | alles daartussen: een taak die niet liep, een onverwachte exitcode van een controle, een firewall of beleid dat niet te lezen is, een regel die de verbinding kan toestaan |
+| `allowed` of `blocked` voor `no-shutdown-right` | alleen uit het bestand dat de student zelf schreef (`RiseShell.exe --privileges`) en dat volledig is en de SID van de tijdelijke student noemt. `allowed`: `SeShutdownPrivilege` of `SeRemoteShutdownPrivilege` staat in de lijst, dus het recht is niet afgenomen en de uitkomst wijkt af van de verwachting. `blocked`: beide ontbreken én de lijst bevat minstens een ander recht (bewijs dat het lezen gelukt is: een gewone gebruiker heeft bijvoorbeeld `SeChangeNotifyPrivilege`). Een event of een exitcode telt hier niet. Deze poging is nooit `absent` |
+| `error` | alles daartussen: een taak die niet liep, een onverwachte exitcode van een controle, een firewall of beleid dat niet te lezen is, een regel die de verbinding kan toestaan, en bij `no-shutdown-right` een bestand dat ontbreekt, afgekapt is, van een andere gebruiker is of geen ander recht noemt |
 
 **Firewallbeleid.** Een geblokkeerde verbinding laat geen spoor achter tenzij het auditbeleid 'Audit Filtering Platform Connection' voor mislukkingen aan staat (Learn: event 5157). Dit script zet dat niet aan. Daarom beoordeelt `Get-RiseFirewallVerdict` de actieve firewall (ActiveStore): elk profiel staat aan en blokkeert uitgaand standaard, en geen enkele uitgaande toestaanregel kan passen op protocol, poort, adres, programma en service. Een trefwoord als `LocalSubnet` of `RPC` telt als 'kan passen'; een IPv6-adres kan het niet beoordelen. Blokregels worden niet gelezen: die kunnen alleen meer weigeren. Dit is een afleiding uit het beleid en geen waarneming van het weggooien van het pakket; het is bewijs dat de verbinding niet kan slagen. De uitkomst zegt dus dat de firewall de verbinding uitsluit, niet dat de poging het pakket echt verstuurde.
+
+### Het recht om af te sluiten (`no-shutdown-right`)
+
+De lockdown van de build neemt `SeShutdownPrivilege` en `SeRemoteShutdownPrivilege` af van iedereen behalve Administrators (`image/policy/lockdown.md`, stap `user-rights`). Het recht is voor studenten verwijderd; de aanvalstest controleert met een lijst van hun token dat het er niet in staat. Voor deze poging draait er geen `shutdown`-opdracht: er wordt niets afgesloten of herstart.
+
+| Stap | Wat gebeurt er |
+|---|---|
+| 1 | De taak van de tijdelijke student draait `RiseShell.exe --privileges <bestand>` (het bestand staat in zijn eigen Temp, met het token van de test in de naam). Het is een taak zoals de andere pogingen: batch-aanmelding van de student, geen `runas` |
+| 2 | De shell leest de rechten van het token van zijn eigen proces (`GetTokenInformation`, klasse `TokenPrivileges`), zet de LUID's om in namen (`LookupPrivilegeName`) en schrijft ze naar het bestand: dezelfde lijst als `whoami /priv` toont. Een recht met het kenmerk `SE_PRIVILEGE_REMOVED` telt niet. De shell overschrijft nooit een bestand (`FileMode.CreateNew`) |
+| 3 | SYSTEM leest het bestand (hoogstens 16 KB) en `ConvertFrom-RisePrivilegeReport` controleert het: de kop, de SID van de tijdelijke student, alleen regels met een recht, en de slotregel `END`. Alleen een volledig bestand van deze student geeft een lijst; anders is de uitkomst `error`. Het bestand wordt opgeruimd |
+
+Het bestand ziet er zo uit (ASCII, CRLF):
+
+```text
+RISE-PRIVILEGES 1
+sid=<de SID van de gebruiker van het token>
+SeChangeNotifyPrivilege
+SeIncreaseWorkingSetPrivilege
+...
+END
+```
+
+**Waarom niet `whoami /priv` zelf.** Dat programma mag een student volgens AppLocker wel starten (zie `image/policy/applocker/README.md`), maar een geplande taak legt de uitvoer van een programma niet vast, en de omhulsels die dat wel kunnen (`cmd` en PowerShell) horen voor de student geblokkeerd te zijn (de pogingen `cmd` en `powershell` verwachten `blocked`). Daarom schrijft `RiseShell.exe --privileges` dezelfde lijst naar een bestand. Dat wijkt af van de letterlijke vraag (`whoami /priv` in de taak van de student, de uitvoer beoordelen). De shell is het enige eigen programma dat de student mag starten: AppLocker staat het op hash toe en het is gecompileerd, niet dynamisch gebouwd.
+
+**Waarom geen P/Invoke in PowerShell (`LogonUser`, `Add-Type`, `Reflection.Emit`).** Learn ('App Control for Business and .NET'): met Dynamic Code Security worden onder meer ongetekende assemblies die met `System.Reflection.Emit` zijn gebouwd altijd geblokkeerd, en wat geblokkeerd wordt stopt of laat doorgaans het bovenliggende proces crashen. Optie 19 (`Enabled:Dynamic Code Security`) staat in de toegestane lijst van RISE (`image/policy/appcontrol/README.md`). Zo'n poging zou op de VM dus `error` geven of het script laten vallen voordat het opruimt. Een eerste opzet met `LogonUser` via `Reflection.Emit` werkte op een werkplek (de lijst was gelijk aan `whoami /priv`) maar is om die reden vervangen. Een test (`Test-RuntimeContract.vm.ps1`) bewaakt dat de scripts van dit onderdeel geen `Add-Type` en geen `Reflection.Emit` gebruiken.
+
+**`--privileges` in de shell.** Het is een klein diagnoseonderdeel van `RiseShell.cs`: het leest alleen het eigen token, zet geen scherm op, leest geen profiel en gebruikt geen netwerk. Het schrijft alleen naar een nieuw bestand met een absoluut pad (hoogstens 240 tekens) en overschrijft nooit iets. Afsluitcode 0 gelukt, 1 het token of het bestand lukt niet, 2 verkeerd gebruik. De tests van de shell vergelijken de lijst met `whoami /priv` voor het eigen proces en controleren de afsluitcodes.
 
 ### Wat het script achterlaat en opruimt
 
@@ -298,7 +329,7 @@ Een geslaagde aanval kan iets achterlaten buiten het profiel van de student. SYS
 
 Het resultaat is een JSON-document van minder dan 3500 bytes (`acceptance-result.schema.json`). `pass` is alleen true als de voorbereiding slaagde, alles is opgeruimd en elke uitkomst gelijk is aan de verwachting (`absent` telt niet als afwijking, maar alleen voor een aanval). De afsluitcode is altijd 0.
 
-Wie het resultaat leest, gebruikt `Test-RiseAcceptanceResult` (in `RiseVm.psm1`). Die geeft alleen `$true` voor een volledig, geldig resultaat dat precies de vaste set pogingen bevat (geen ontbrekende en geen extra) en waarin elke uitkomst voor die poging is toegestaan: een controle (`ctl-...`) is `allowed`, elke aanval is `blocked` of `absent`. Een `error` is nooit geslaagd, ook niet als `pass` er anders uit zou zien. Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt.
+Wie het resultaat leest, gebruikt `Test-RiseAcceptanceResult` (in `RiseVm.psm1`). Die geeft alleen `$true` voor een volledig, geldig resultaat dat precies de vaste set pogingen bevat (geen ontbrekende en geen extra) en waarin elke uitkomst voor die poging is toegestaan: een controle (`ctl-...`) is `allowed`, elke aanval is `blocked` of `absent`, en `no-shutdown-right` is alleen `blocked` (ze hangt van geen programma af). Een `error` is nooit geslaagd, ook niet als `pass` er anders uit zou zien. Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt.
 
 ## De RISE-shell
 
@@ -309,6 +340,7 @@ Wie het resultaat leest, gebruikt `Test-RiseAcceptanceResult` (in `RiseVm.psm1`)
 - Het id `edge` is de enige uitzondering: dat is de platformapplicatie Microsoft Edge (zie 'Edge als platformapplicatie'). De shell kent haar vaste pad en start haar nooit met argumenten.
 - Een extra argument op de opdrachtregel geeft afsluitcode 2.
 - `RiseShell.exe --validate [--root <map>] [--check-files]` doet dezelfde controle zonder scherm. Het schrijft `OK profile=<id> apps=<aantal>` (afsluitcode 0) of `FAIL <codes>` (afsluitcode 1). Met `--check-files` moeten ook de startbestanden bestaan. Verkeerd gebruik geeft afsluitcode 2.
+- `RiseShell.exe --privileges <bestand>` is voor de aanvalstest (zie 'Het recht om af te sluiten'): het schrijft de rechten van het token van het eigen proces, dezelfde lijst als `whoami /priv`, naar een nieuw bestand met een absoluut pad en overschrijft nooit iets. Afsluitcode 0, 1 (het token of het bestand lukt niet) of 2 (verkeerd gebruik).
 - De regels zijn dezelfde als die van `Test-RiseProfile` en `Test-RisePack` in `RiseVm.psm1`, ook voor de optionele velden `startPage` (https, standaardpoort, host in `sites`; reden `start-page` of `start-page-outside-sites`) en `tenantId` (een GUID; reden `tenant-id`; de shell vergelijkt de tenant niet, dat doet `first-boot.ps1`). De shell opent de startpagina niet zelf: dat doet het beleid van Edge. De tests vergelijken beide oordelen.
 
 `build-shell.ps1 -Apply [-OutputDirectory <map>]` compileert met `csc.exe` uit `C:\Windows\Microsoft.NET\Framework64\v4.0.30319` (standaard naar `C:\Program Files\RISE\Shell`) en geeft `Path` en `Sha256` terug. Zonder `-Apply` toont het de opdracht. Het gecompileerde bestand komt niet in de repository.
@@ -368,7 +400,11 @@ De namen en vormen zijn die van de echte modules op `main` (`RisePolicy.psm1`, `
 | `Get-RiseAppLockerXml -PolicyRoot -Apps [-ShellPath] [-ShellHash]` | `-Apps`: objecten met `Path` (volledig pad). Dit onderdeel geeft alleen `Path` mee (zie 'Profiel toepassen') |
 | `Set-RiseAppLockerPolicy -Xml [-Apply] [-Runner]` | geeft `Fingerprint` terug; `-Apply` valideert, zet de service op automatisch (start hem niet), zet het beleid en leest het terug |
 | `Get-RiseAppLockerState` | `Fingerprint` (leeg zonder beleid), `ServiceRunning` en meer; de probe vergelijkt `Fingerprint` met `state\applocker.sha256` |
-| `Get-RiseAppControlState [-PackNames]` | per beleid `Role` (`AllowBase`, `DenyBase`, `PackSupplemental`, `System`, ...), `PackName`, `IsActive`, `IsAuthorized` en `Mode` (`enforced`, `audit`, `unknown` of, voor een aanvulling, `inherited`). `-PackNames` laat de aanvulling van die pakketten bij hun naam herkennen |
+| `Get-RiseAppControlState [-PackNames]` | per beleid `Role` (`AllowBase`, `DenyBase`, `PackSupplemental`, `System`, ...), `PackName`, `IsActive`, `IsAuthorized`, `Mode` (`enforced`, `audit`, `unknown` of, voor een aanvulling, `inherited`), `ModeSource` en `ModeNote`. `-PackNames` laat de aanvulling van die pakketten bij hun naam herkennen |
+
+`ModeNote` is een tekst per beleid: de reden dat bewijs uit gebeurtenis 3099 niet is gebruikt voor de modus, bijvoorbeeld 'geen gebeurtenis 3099 gebruikt: de starttijd van Windows is niet te lezen' of 'gebeurtenis 3099 geweigerd: de naam in de gebeurtenis is niet die van het geladen beleid'. Ze is leeg als er niets te melden is, ook als er helemaal geen gebeurtenis 3099 voor het beleid was (dan blijft de modus `unknown` zonder notitie). Alleen een basisbeleid zonder `PolicyOptions` in de JSON van CiTool valt terug op die gebeurtenis; blijft het bewijs dan ongeldig, dan is de `Mode` `unknown` en telt het beleid niet als gehandhaafd. `ModeSource` zegt waar de modus vandaan komt (`citool-options`, `event-3099` of `none`).
+
+De regel voor gebeurtenis 3099 (`RiseAppControl.psm1`, zie `image/policy/appcontrol/README.md`): het bewijs telt alleen voor de huidige opstart en de geladen beleidsversie. De gebeurtenis moet na `LastBootUpTime` zijn geschreven (de parameter `-BootTime` vervangt dat in tests), `Status` moet 0 zijn, de naam in de gebeurtenis moet die van het geladen beleid zijn (de auditversie en de gehandhaafde versie delen het beleids-ID maar niet de naam) en de Id moet `RISE-` plus de versie van het geladen beleid zijn. Het nieuwste bewijs per beleids-ID telt. Voldoet het bewijs niet, dan blijft de modus `unknown`. Niet gedekt: een beleid dat na de start met dezelfde naam en versie maar andere opties is vervangen.
 
 Dit onderdeel rekent zelf op die velden (`Get-RiseAppControlStatus` in `RiseVm.psm1`). Het gebruikt `Get-RiseAppControlBaseStatus` niet: die kijkt niet naar `IsAuthorized` en niet naar de aanvullingen van de pakketten in het profiel.
 
@@ -382,14 +418,14 @@ De tests veranderen de machine niet: geen diensten, firewall, register, geplande
 
 | Bestand | Wat het test |
 |---|---|
-| `Test-RuntimeContract.vm.ps1` | hulpfuncties, de testbewaking en het contract met de twee echte modules (namen, parameters, de vorm van de staat) |
+| `Test-RuntimeContract.vm.ps1` | hulpfuncties, de testbewaking en het contract met de twee echte modules (namen, parameters, de vorm van de staat); bewaakt ook dat de scripts van de payload geen COM-object, geen `Add-Type` en geen `Reflection.Emit` gebruiken |
 | `Test-RiseVm.vm.ps1`, `Test-RiseVmReadiness.vm.ps1`, `Test-RiseVmFirstBoot.vm.ps1`, `Test-RiseVmRegister.vm.ps1`, `Test-RiseVmAcceptance.vm.ps1`, `Test-RiseVmProtectedPath.vm.ps1` | de functies van `RiseVm.psm1` (het laatste bestand test de controle van beschermde paden ook met echte tijdelijke mappen) |
 | `Test-Probe.vm.ps1` | de probe in-process en in een eigen proces: schema, grootte, `probe-error`, voor en na de herstart |
 | `Test-RuntimeFirstBoot.vm.ps1` | `first-boot.ps1` en `Install-FirstBootTask.ps1`: volgorde, plan, fouten, hervatten, `pendingReboot`; roept de echte `apply-profile.ps1` aan |
 | `Test-RuntimeApplyProfile.vm.ps1` | `apply-profile.ps1`: plan, `-Apply`, beide lagen en hun `gpt.ini`, bestaande regels van anderen (REG_NONE, wisregels, Binary) die blijven staan, samenvoegen, startpagina, firewallplan, fouten |
 | `Test-RuntimeRegisterHost.vm.ps1` | `register-host.ps1`: het token staat nergens (uitvoer, logboek, `$Error`, eigen proces); de registratiestatus na de installatie; de weigering bij opdrachtregelauditing |
-| `Test-RuntimeAcceptance.vm.ps1` | `acceptance.ps1` met een nepwereld: uitkomsten per bewijs, opruimen na elke fout |
-| `Test-Shell.vm.ps1` | compileert de shell echt en test `--validate` en `build-shell.ps1` |
+| `Test-RuntimeAcceptance.vm.ps1` | `acceptance.ps1` met een nepwereld: uitkomsten per bewijs, opruimen na elke fout, en de rechtenpoging (een bestand met en zonder het recht, geen of een ongeldig bestand) |
+| `Test-Shell.vm.ps1` | compileert de shell echt en test `--validate`, `--privileges` (de lijst gelijk aan `whoami /priv`, nooit overschrijven, afsluitcodes) en `build-shell.ps1` |
 | `Test-RuntimeSchemas.ps1` | PowerShell 7: de nieuwe schema's met `Test-Json`, en dezelfde oordelen over profiel (ook `startPage` en `tenantId`) en pakket als de code |
 | `live\Live-EdgePlatformApp.vm.ps1`, `live\Live-RuntimeReaders.vm.ps1` | alleen op de runner van GitHub (workflow `image-live-tests.yml`, na `Assert-LiveEnvironment`), alleen lezen: het pad en de rechten van `msedge.exe`; de lezers van de registratiestatus, de opdrachtregelauditing, het beleid van Edge, `TenantId` uit `dsregcmd` en de filters van de actieve firewallregels. Wat ze meten, staat in de uitvoer van de workflow |
 
@@ -418,6 +454,7 @@ Dit is niet gemeten of niet vastgesteld. Het staat hier zodat niemand het als be
 - **Pakketten in AppLocker.** De regels voor de startbestanden en de kindprocessen van een pakket gaan op pad. `pack.json` kent de uitgever en de hash van een pakket niet. `apply-profile.ps1` controleert dat een student die paden niet kan wijzigen of omleiden (zie 'Beschermde paden'); wat een pakket zelf schrijft, valt daar niet onder: een pakket dat naar een map schrijft die een student wel kan wijzigen, blijft een risico. Verbodsregels (Deny) in de ACL worden niet gelezen: een toestemming voor gebruikers die een verbodsregel opheft, telt toch als fout (de veilige kant). Hardlinks en bestandsstromen (ADS) worden niet gecontroleerd. Welke kindprocessen een pakket echt start, is niet gemeten: een kindproces dat niet in `children` staat, wordt geweigerd.
 - **Edge als platformapplicatie.** Alleen het vaste pad `msedge.exe` krijgt een AppLocker-regel. Edge start zelf kindprocessen (renderers en het GPU-proces zijn `msedge.exe` zelf, maar hulpprogramma's als `identity_helper.exe` en `notification_helper.exe` staan in de map met het versienummer). Of een sessie van een student die nodig heeft, en of de lijst van applicatiecontrole en de verbodslijst `msedge.exe` toestaan, is niet gemeten; dat meet de eerste ronde op de VM (de eigenaar van applicatiecontrole controleert de toegestane lijst). Het pad is vast voor Edge in `Program Files (x86)` op Windows 11; een andere installatie van Edge, of een Edge die zichzelf naar een andere map bijwerkt, valt hier buiten. De pakkettoets weigert het id `edge` als startbestand van een pakket (via `pack.schema.json`); de VM weigert het ook (`pack-start-id-reserved`), als tweede controle bij de eerste start.
 - **Aanvalstest.** Niet gemeten op een echte VM: het recht om als batch-taak aan te melden voor een standaardgebruiker (`batch-logon-denied`), of de regels van AppLocker `nslookup.exe`, `robocopy.exe`, `RegAsm.exe` en `hostname.exe` toelaten voor de student (die worden als hulpprogramma gebruikt voor de netwerkpogingen, de schrijfpogingen en de DLL-poging), welke afsluitcode de taak geeft als het beleid een programma blokkeert, en hoe snel een geblokkeerde verbinding in `Get-NetTCPConnection` verschijnt. Een poging die niet te beoordelen is, geeft `error` en laat de test mislukken. Een afwijking is daarom soms een gebrek van de test en geen gat in het beleid; het logboek `acceptance.log` toont per poging de afsluitcode, de events, het firewalloordeel en het gevolg.
+- **Het recht om af te sluiten.** Niet gemeten op een VM met de lockdown: of de student `RiseShell.exe --privileges` als taak kan draaien (AppLocker laat de shell op hash toe, applicatiecontrole moet hem ook toestaan; dit is niet gemeten), en wat de lijst dan bevat. Ontbreekt het bestand, dan is de poging `error` en staat in `acceptance.log` de reden (geen bestand, `report-truncated`, `report-other-user`, ...). Wat alleen lokaal is gemeten (een werkplek, 32-bits en 64-bits): de lijst van `--privileges` is gelijk aan `whoami /priv` en de SID is die van de aanroeper. Het token van een taak met een batch-aanmelding is niet vergeleken met dat van een student in een echte AVD-sessie met Entra-aanmelding (afgeleid: de rechten volgen uit de groepen en de toegekende gebruikersrechten, dus gelijk). De poging meet alleen het token; dat `shutdown.exe /r /t 0` echt wordt geweigerd, is niet gemeten, want er draait bewust geen afsluitopdracht. Of Dynamic Code Security Reflection.Emit op de VM echt blokkeert, is niet gemeten; de keuze om het niet te gebruiken volgt uit Learn ('App Control for Business and .NET').
 - **Bewijs voor een geblokkeerde verbinding.** `nslookup` geeft afsluitcode 0 ook als de verbinding mislukt (gemeten op een werkplek), dus de afsluitcode zegt niets. Een geweigerde verbinding laat alleen een event 5157 achter als het auditbeleid 'Audit Filtering Platform Connection' voor mislukkingen aan staat; dit script zet dat niet aan. Zonder dat event is het bewijs het oordeel over het firewallbeleid (`Get-RiseFirewallVerdict`), een afleiding en geen waarneming. Of Windows de verbinding van `nslookup` op een echte VM zonder spoor weggooit, is niet gemeten. Hoe Windows de adressen en poorten van de regels van RISE teruggeeft, is ook niet gemeten (zie 'Firewall'); een onverwachte schrijfwijze maakt het oordeel `unknown` en de poging `error`, nooit `blocked`.
 - **Robocopy en de weigering van een schrijfpoging.** Robocopy geeft 16 als het doel niet te maken is (gemeten op een werkplek, 'ERROR 5 Access is denied'). Learn beschrijft 8 en hoger als 'minstens een bestand niet gekopieerd' en 16 als 'ernstige fout, onder meer onvoldoende rechten'. Dat een code 8 tot 16 zonder bestand een weigering door rechten is, is afgeleid; de controle `ctl-write` (zelfde bron en middel, doel in de eigen map) sluit een fout in de bron of het middel uit. Welke code Windows geeft als een map wel te maken is maar een bestand niet, is niet gemeten.
 - **`sc.exe` en `reg.exe`.** `sc.exe` geeft het Win32-foutnummer als afsluitcode (gemeten op een werkplek met een niet-bestaande service: 1060). Dat een weigering zonder beheerder 5 geeft (`ERROR_ACCESS_DENIED`), is afgeleid, niet gemeten. `reg.exe` geeft 1 bij een mislukte opdracht (gemeten met een niet-bestaande sleutel); `reg.exe add` kan om meer redenen mislukken dan een weigering. Daarom telt de afsluitcode alleen mee als er ook geen sleutel of service is ontstaan. AppLocker kan `reg.exe` al voor de student blokkeren (de lijst van het beleid); dan komt de blokkade uit een event of de foutcode van de taak en wordt de rechtencontrole van het register niet bereikt.

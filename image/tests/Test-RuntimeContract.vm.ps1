@@ -537,6 +537,22 @@ Invoke-ImageTest -Name 'Contract: de scripts van de VM gebruiken geen COM-object
     }
 }
 
+Invoke-ImageTest -Name 'Contract: de scripts van de VM bouwen geen dynamische code (Dynamic Code Security blokkeert Reflection.Emit)' -Action {
+    # Optie 19 (Enabled:Dynamic Code Security) staat in de toegestane lijst: ongetekende assemblies die met Reflection.Emit zijn
+    # gebouwd, worden dan altijd geblokkeerd en kunnen het bovenliggende proces laten vallen (Learn: App Control for Business and .NET).
+    $pattern = '(?i)\bAdd-Type\b|Reflection\.Emit|DefineDynamicAssembly|DefineDynamicModule|DefinePInvokeMethod|Assembly\]::Load'
+    foreach ($sample in 'Add-Type -TypeDefinition $source', '[System.Reflection.Emit.AssemblyBuilder]::Foo()', '$domain.DefineDynamicAssembly($name, $access)', '[System.Reflection.Assembly]::Load($bytes)') {
+        Assert-True ($sample -match $pattern) "het patroon herkent: $sample"
+    }
+    $payload = Join-Path $script:RuntimeRepositoryRoot 'image\payload'
+    $files = @(Get-ChildItem -LiteralPath $payload -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' })
+    Assert-True ($files.Count -ge 8) 'de scripts en modules van de payload'
+    foreach ($file in $files) {
+        $hits = @([IO.File]::ReadAllLines($file.FullName) | Where-Object { $_.TrimStart() -notlike '#*' -and $_ -match $pattern })
+        Assert-Equal 0 $hits.Count "$($file.Name) bouwt geen dynamische code: $($hits -join ' | ')"
+    }
+}
+
 Invoke-ImageTest -Name 'Hulp: de kleine schemacontrole herkent geldige en ongeldige probe-uitvoer' -Action {
     $good = '{"schema":1,"ready":false,"imageVersion":"2026.12.1","windowsBuild":null,"profile":"exam-sample","reasons":["winrm-listening"],"checks":{"winrmClosed":false},"time":"2026-12-21T12:00:00Z"}'
     Assert-Equal 0 @(Test-JsonAgainstSchema -Json $good -SchemaFile 'probe.schema.json').Count 'geldige probe'
