@@ -72,10 +72,10 @@
 <li><strong>Toets.</strong> Voor de build controleert de toets <code>image/tools/Test-Pack.ps1</code> het pakket tegen het schema en tegen de regels hieronder. Elke overtreding heeft een code en een melding in het Nederlands. Een geweigerd pakket stopt de build.</li>
 <li><strong>Installeren.</strong> De build draait <code>install.ps1</code> als beheerder, hoogstens 90 minuten, met een lijst van wat het systeem voor en na de installatie bevat.</li>
 <li><strong>Vergelijken.</strong> Alles wat nieuw is en niet in <code>declares</code> staat, laat de build mislukken. Dat geldt voor services, geplande taken, opstartsleutels, lokale gebruikers, firewallregels en drivers. Beleidsbestanden, WMI-abonnementen, programma's buiten <code>Program Files</code> en wijzigingen in de RISE-mappen zijn altijd een fout. Na alle pakketten controleert <code>sfc /verifyonly</code> de systeembestanden.</li>
-<li><strong>Regels voor applicatiecontrole.</strong> Elk pakket krijgt een eigen aanvulling op de toegestane lijst. De regels volgen de bestanden van het pakket: uitgever, productnaam en bestandsnaam waar het bestand is ondertekend, anders de hash. Elke DLL van de applicatie krijgt een regel. Er is nooit een regel op een hele uitgever. De startbestanden en kindprocessen uit <code>pack.json</code> moeten een regel hebben. Een aanvulling kan alleen toestaan. De verbodslijst is een tweede basisbeleid en een programma moet door beide basisbeleiden worden toegestaan.<sup class="ref"><a href="#b2">[2]</a></sup> Wat er gebeurt met een programma dat een aanvulling toestaat en de verbodslijst weigert, beschrijft Microsoft niet uitdrukkelijk. Dat is nog niet gemeten.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+<li><strong>Regels voor applicatiecontrole.</strong> Elk pakket krijgt een eigen aanvulling op de toegestane lijst. De regels volgen de bestanden van het pakket: uitgever, productnaam en bestandsnaam waar het bestand is ondertekend, anders de hash. Elke DLL van de applicatie krijgt een regel. Er is nooit een regel op een hele uitgever. De startbestanden en kindprocessen uit <code>pack.json</code> moeten een regel hebben. Een aanvulling kan alleen toestaan. De verbodslijst is een tweede basisbeleid en een programma moet door beide basisbeleiden worden toegestaan.<sup class="ref"><a href="#b2">[2]</a></sup> Wat er gebeurt met een programma dat een aanvulling toestaat en de verbodslijst weigert, beschrijft Microsoft niet uitdrukkelijk. Dat is nog niet gemeten.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup> Een pakket is daarmee de grens van de toestemming: staat een pakket in het profiel, dan vertrouwt de applicatiecontrole alle bestanden van dat pakket, ook de applicaties die het profiel niet kiest. AppLocker en de RISE-shell beperken wat een student start tot de gekozen applicaties, maar dat is een extra laag. Wie twee applicaties echt van elkaar wil scheiden, maakt twee pakketten.</li>
 <li><strong>Regels voor de firewall.</strong> De eindpunten uit <code>pack.json</code> worden toestemmingen voor het programma van het pakket. Verder blijft uitgaand verkeer dicht.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
 <li><strong>Profiel.</strong> Een examen kiest uit de pakketten die in het image zitten. Het profiel bepaalt welke aanvullingen en welke applicaties actief zijn. Het kan alleen verkleinen: een applicatie of website die niet in het image staat, kan een profiel niet toevoegen.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
-<li><strong>Rooktest.</strong> De rooktest van het pakket draait op de test-VM. Die stap is nog niet gebouwd.</li>
+<li><strong>Rooktest.</strong> De rooktest van het pakket draait op de test-VM, als onderdeel van de teststap na de build. Die stap staat in de pipeline, maar is nog niet gedraaid.</li>
 </ol>
 
 <h2 id="geweigerd">Wat de pipeline weigert</h2>
@@ -87,6 +87,7 @@
 <li>Een applicatie die code kan uitvoeren en meer vraagt dan de licentieserver, die kindprocessen heeft die het pakket niet noemt of die zelf een shell, scripthost of compiler zijn, of die bestanden laadt uit mappen waar een student kan schrijven.</li>
 <li>Een aanvulling voor applicatiecontrole met een optie die de grens verzwakt (een managed installer, cloudreputatie of het uitzetten van de bescherming van padregels), met COM voor alle objecten, met een pad waar een student kan schrijven, met een regel op een hele uitgever of met een verbodsregel. De toets <code>Test-RiseAppControlSupplemental</code> doet dat.</li>
 <li>Elke eigenschap die op een uitzondering lijkt, zoals <code>exception</code>, <code>waiver</code>, <code>override</code> en <code>approvedBy</code>. Er is geen uitzondering met een tweede goedkeurder.</li>
+<li>Een startbestand met het id <code>edge</code>. Dat id is gereserveerd voor Microsoft Edge, dat het image zelf meebrengt.</li>
 </ul>
 
 <h2 id="matlab">Voorbeeld: MATLAB</h2>
@@ -119,7 +120,7 @@
 </main>
 
 <footer>
-<p>Laatst bijgewerkt op 21 december 2026.</p>
+<p>Laatst bijgewerkt op 22 december 2026.</p>
 </footer>
 </body>
 </html>
