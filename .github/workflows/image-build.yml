@@ -1,9 +1,12 @@
 name: Image build (Azure)
 
-# Bouwt een nieuwe imageversie met Image Builder, of ruimt achtergebleven objecten op (mode cleanup).
+# Bouwt een nieuwe imageversie met Image Builder (mode build), ruimt achtergebleven objecten op (mode cleanup) of controleert alleen de
+# installatie en de sjablonen (mode check).
+# Mode check leest en valideert alleen: er wordt niets gemaakt en er zijn geen kosten. Draai die eerst, voordat een build draait.
 # De Azure-job start pas na goedkeuring van de eigenaar in de environment azure-proof. Die environment laat alleen
 # de branch main toe, dus deze workflow draait alleen na een merge. Er is geen opgeslagen wachtwoord: de aanmelding
 # gebruikt OpenID Connect. Alle uitvoer van az gaat door image/build/Invoke-AzSafe.ps1, dat ID's uit het log houdt.
+# De tests na de build (test-VM, probe en aanvalstest) draaien alleen als postBuild.enabled in de configuratie op true staat.
 # Deze workflow uploadt geen artifacts: de repository is publiek en iedereen kan ze lezen.
 
 on:
@@ -15,12 +18,13 @@ on:
         required: false
         default: image/config/rise-test.json
       mode:
-        description: build bouwt een nieuwe imageversie, cleanup ruimt achtergebleven objecten van het project op
+        description: build bouwt een nieuwe imageversie, check leest en valideert alleen (niets gemaakt, geen kosten), cleanup ruimt achtergebleven objecten van het project op
         type: choice
         required: false
         default: build
         options:
           - build
+          - check
           - cleanup
       cleanup_older_than_hours:
         description: Alleen bij cleanup. Ruim alleen objecten op die ouder zijn dan dit aantal uren. 0 betekent alles van het project.
@@ -78,7 +82,6 @@ jobs:
       INPUT_CONFIG: ${{ inputs.config }}
       INPUT_MODE: ${{ inputs.mode }}
       INPUT_OLDER_THAN_HOURS: ${{ inputs.cleanup_older_than_hours }}
-      RISE_POSTBUILD_TESTS: 'false'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,7 +109,23 @@ jobs:
             RunId = $env:GITHUB_RUN_ID
             RunAttempt = [int] $env:GITHUB_RUN_ATTEMPT
             WorkDirectory = (Join-Path $env:RUNNER_TEMP 'rise-build')
-            PostBuildTests = ($env:RISE_POSTBUILD_TESTS -eq 'true')
+          }
+          ./image/build/Invoke-ImageBuild.ps1 @arguments
+
+      - name: Controleer de installatie en de sjablonen (alleen lezen en valideren)
+        if: ${{ inputs.mode == 'check' }}
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $arguments = @{
+            Config = $env:INPUT_CONFIG
+            Repository = $env:GITHUB_REPOSITORY
+            CommitSha = $env:GITHUB_SHA
+            Ref = $env:GITHUB_REF
+            RunId = $env:GITHUB_RUN_ID
+            RunAttempt = [int] $env:GITHUB_RUN_ATTEMPT
+            WorkDirectory = (Join-Path $env:RUNNER_TEMP 'rise-check')
+            Mode = 'check'
           }
           ./image/build/Invoke-ImageBuild.ps1 @arguments
 

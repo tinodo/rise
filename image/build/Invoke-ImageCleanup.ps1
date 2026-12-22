@@ -54,6 +54,18 @@ function Remove-AzOrphanStagingGroup {
     return (-not $wait.TimedOut)
 }
 
+function Remove-RunVirtualMachine {
+    param([Parameter(Mandatory)] [string] $Group)
+
+    $list = Get-AzVmName -ResourceGroup $Group
+    $removed = [System.Collections.Generic.List[string]]::new()
+    $failed = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in @($list.Names)) {
+        if (Remove-AzVirtualMachine -ResourceGroup $Group -Name $name) { $removed.Add($name) } else { $failed.Add($name) }
+    }
+    return [pscustomobject]@{ Readable = $list.Readable; Removed = @($removed); Failed = @($failed) }
+}
+
 function Remove-RunLeftover {
     param(
         [Parameter(Mandatory)] [string] $Group,
@@ -62,7 +74,9 @@ function Remove-RunLeftover {
         [scriptblock] $Clock = { [DateTime]::UtcNow }
     )
 
-    $outcome = [ordered]@{ Group = $Group; Templates = @(); Remaining = @(); GroupRemoved = $false }
+    $outcome = [ordered]@{ Group = $Group; Templates = @(); Remaining = @(); GroupRemoved = $false; VirtualMachines = $null }
+    # De test-VM's van een run gaan expliciet weg, ook als de run mislukte of werd afgebroken. De groep gaat er daarna mee weg.
+    $outcome.VirtualMachines = Remove-RunVirtualMachine -Group $Group
     $templates = [System.Collections.Generic.List[object]]::new()
     foreach ($name in @(Get-AzImageTemplateName -ResourceGroup $Group)) {
         $templates.Add((Remove-AzImageTemplateWithStaging -ResourceGroup $Group -Name $name -WaitMinutes $WaitMinutes -Sleep $Sleep -Clock $Clock))
@@ -96,6 +110,16 @@ function New-CleanupSummaryLine {
     $blocked = $false
     foreach ($item in $Outcome) {
         $lines.Add("- Resource group van de run: $($item.Group); verwijderd: $(if ($item.GroupRemoved) { 'ja' } else { 'nee' })")
+        $vmOutcome = Get-OptionalProperty -InputObject $item -Name 'VirtualMachines'
+        if ($null -ne $vmOutcome) {
+            if (-not $vmOutcome.Readable) {
+                $lines.Add("- Test-VM's in de groep: de lijst is niet te lezen; de groep wordt toch verwijderd, dus de VM's gaan er mee weg")
+            }
+            else {
+                $lines.Add("- Test-VM's in de groep voor het opruimen: $(@($vmOutcome.Removed).Count + @($vmOutcome.Failed).Count); expliciet verwijderd: $(@($vmOutcome.Removed).Count)$(if (@($vmOutcome.Removed).Count -gt 0) { ' (' + (@($vmOutcome.Removed) -join ', ') + ')' } else { '' })")
+            }
+            foreach ($failedVm in @($vmOutcome.Failed)) { $lines.Add("- NIET expliciet verwijderd: VM $failedVm (de verwijdering van de groep volgt)") }
+        }
         foreach ($template in @($item.Templates)) {
             $lines.Add("- Sjabloon $($template.Template) verwijderd: ja; staging-groep $($template.StagingGroup)")
             $lines.Add("  - verdwenen na het verwijderen van het sjabloon: $(if ($template.StagingGone) { 'ja, na ' + $template.WaitedMinutes + ' minuten' } else { 'nee, nog aanwezig na ' + $template.WaitedMinutes + ' minuten' })")

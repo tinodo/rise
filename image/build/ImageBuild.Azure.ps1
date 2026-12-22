@@ -4,9 +4,38 @@ Set-StrictMode -Version Latest
 
 # Azure-stappen die de build en het opruimen delen. Elke aanroep van az loopt via Invoke-AzSafe.
 
+# De validaties van deze run, in de volgorde waarin ze draaiden. De orchestrator zet ze in de samenvatting.
+$script:DeploymentValidations = [System.Collections.Generic.List[object]]::new()
+
+# Alleen deze signalen maken van een mislukte validatie een waarschuwing: de validatie zelf kon niet draaien. De identiteit mag de actie
+# voor de validatie niet uitvoeren, de dienst is niet bereikbaar of overbelast, of de dienst meldt dat validatie niet wordt ondersteund.
+# Elke andere fout is een fout in het sjabloon of de parameters en stopt de run voordat er iets is gemaakt. Welke melding Azure in
+# het echt geeft als validatie niet kan, is niet vastgesteld: deze lijst is een aanname.
+$script:ValidationUnavailablePattern = '(?i)Microsoft\.Resources/deployments/validate/action|ValidationNotSupported|does not support validation|validation is not supported|NotImplemented|ServiceUnavailable|InternalServerError|GatewayTimeout|RequestTimeout|TooManyRequests|timed out|Connection aborted|Max retries exceeded'
+
 function Write-SafeLine {
     param([string] $Text)
     Write-Host (ConvertTo-SafeText -Text $Text)
+}
+
+# Een tekst van een regel, zonder ID's en ingekort, voor een melding of de samenvatting.
+function Get-ShortText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text,
+
+        [int] $MaxLength = 200
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return ''
+    }
+    $flat = ([regex]::Replace((ConvertTo-SafeText -Text $Text), '\s+', ' ')).Trim()
+    if ($flat.Length -gt $MaxLength) {
+        return $flat.Substring(0, $MaxLength) + ' ...'
+    }
+    return $flat
 }
 
 function ConvertTo-TagText {
@@ -466,4 +495,260 @@ function Remove-AzRunResourceGroup {
     [void] (Invoke-AzSafe -Arguments @('group', 'delete', '--name', $Name, '--yes', '--no-wait') -Description 'resource group van deze run verwijderen')
     $wait = Wait-AzResourceGroupGone -Name $Name -TimeoutMinutes $WaitMinutes -Sleep $Sleep -Clock $Clock
     return (-not $wait.TimedOut)
+}
+
+# Een uitrol in een resource group. Het parameterbestand staat in de werkmap. -RemoveParameterFile haalt het weg zodra de uitrol
+# klaar is, voor een bestand met een geheim (het wachtwoord van een test-VM).
+function Invoke-AzDeployment {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $TemplateFile,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Parameters,
+
+        [Parameter(Mandatory)]
+        [string] $WorkDirectory,
+
+        [switch] $RemoveParameterFile
+    )
+
+    $parameterFile = Join-Path $WorkDirectory "$Name.parameters.json"
+    [IO.File]::WriteAllText($parameterFile, (ConvertTo-DeploymentParameterFile -Parameters $Parameters), [Text.UTF8Encoding]::new($false))
+    try {
+        [void] (Invoke-AzSafe -Arguments @(
+                'deployment', 'group', 'create', '--name', $Name, '--resource-group', $ResourceGroup,
+                '--template-file', $TemplateFile, '--parameters', "@$parameterFile", '--output', 'none') `
+                -Description "uitrol $Name")
+    }
+    finally {
+        if ($RemoveParameterFile) {
+            Remove-Item -LiteralPath $parameterFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Clear-AzDeploymentValidation {
+    [CmdletBinding()]
+    param()
+
+    $script:DeploymentValidations.Clear()
+}
+
+function Get-AzDeploymentValidation {
+    [CmdletBinding()]
+    param()
+
+    return @($script:DeploymentValidations)
+}
+
+# Valideert een uitrol vooraf, voordat er iets wordt gemaakt (validate maakt niets). Een fout in het sjabloon of de parameters, zoals een
+# verkeerde eigenschapsnaam, stopt de run. Kan de dienst zelf niet valideren (zie $script:ValidationUnavailablePattern), dan is dat een
+# waarschuwing en gaat de uitrol door. De uitkomst komt in het logboek van de validaties voor de samenvatting. Authorization is true als
+# Azure de aanroep weigerde wegens ontbrekende rechten. Learn (Preflight: Server-side validation before deployment) zegt dat validate
+# ook toetst of de aanroeper de resources in het sjabloon mag maken of wijzigen; de controle is een poging (best effort), geen bewijs.
+function Test-AzDeploymentTemplate {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $TemplateFile,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Parameters,
+
+        [Parameter(Mandatory)]
+        [string] $WorkDirectory,
+
+        [switch] $RemoveParameterFile
+    )
+
+    $parameterFile = Join-Path $WorkDirectory "$Name.parameters.json"
+    [IO.File]::WriteAllText($parameterFile, (ConvertTo-DeploymentParameterFile -Parameters $Parameters), [Text.UTF8Encoding]::new($false))
+    try {
+        $answer = Invoke-AzSafe -Arguments @(
+            'deployment', 'group', 'validate', '--name', $Name, '--resource-group', $ResourceGroup,
+            '--template-file', $TemplateFile, '--parameters', "@$parameterFile", '--output', 'none') `
+            -AllowFailure -Quiet -Description "validatie van $Name"
+    }
+    finally {
+        if ($RemoveParameterFile) {
+            Remove-Item -LiteralPath $parameterFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $detail = ''
+    $state = 'geslaagd'
+    if (-not $answer.Success) {
+        $detail = Get-ShortText -Text $answer.SafeError -MaxLength 700
+        $state = if ($answer.SafeError -match $script:ValidationUnavailablePattern) { 'niet uitgevoerd' } else { 'mislukt' }
+    }
+    $outcome = [pscustomobject]@{ Name = $Name; Group = $ResourceGroup; State = $state; Detail = $detail; Authorization = [bool] $answer.AuthorizationFailure }
+    $script:DeploymentValidations.Add($outcome)
+    if ($state -eq 'geslaagd') {
+        Write-SafeLine "Validatie van uitrol ${Name}: geslaagd."
+    }
+    elseif ($state -eq 'niet uitgevoerd') {
+        Write-SafeLine "Waarschuwing: de validatie van uitrol ${Name} kon niet draaien ($detail). De uitrol gaat door zonder deze controle."
+    }
+    else {
+        Write-SafeLine "Validatie van uitrol ${Name}: MISLUKT. $detail"
+        throw "De validatie van uitrol $Name is mislukt, voordat er iets is gemaakt: $detail"
+    }
+    return $outcome
+}
+
+# Eerst valideren, dan uitrollen.
+function Invoke-ValidatedAzDeployment {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $TemplateFile,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Parameters,
+
+        [Parameter(Mandatory)]
+        [string] $WorkDirectory,
+
+        [switch] $RemoveParameterFile
+    )
+
+    [void] (Test-AzDeploymentTemplate -ResourceGroup $ResourceGroup -Name $Name -TemplateFile $TemplateFile -Parameters $Parameters `
+            -WorkDirectory $WorkDirectory -RemoveParameterFile:$RemoveParameterFile)
+    Invoke-AzDeployment -ResourceGroup $ResourceGroup -Name $Name -TemplateFile $TemplateFile -Parameters $Parameters `
+        -WorkDirectory $WorkDirectory -RemoveParameterFile:$RemoveParameterFile
+}
+
+# De regels voor de samenvatting: welke validaties slaagden, en welke niet.
+function Format-AzDeploymentValidationLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object[]] $Validation
+    )
+
+    $items = @($Validation | Where-Object { $null -ne $_ })
+    if ($items.Count -eq 0) {
+        return @()
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('')
+    $lines.Add('### Validatie van de uitrollen (deployment group validate, vooraf)')
+    $lines.Add('')
+    $lines.Add("- Geslaagd: $(@($items | Where-Object { $_.State -eq 'geslaagd' }).Count) van $($items.Count)")
+    foreach ($item in $items) {
+        $lines.Add("- $($item.Name): $($item.State)$(if ($item.Detail) { ' (' + $item.Detail + ')' } else { '' })")
+    }
+    if (@($items | Where-Object { $_.State -eq 'niet uitgevoerd' }).Count -gt 0) {
+        $lines.Add('- Een validatie die de dienst niet kon uitvoeren, is een waarschuwing en geen fout: de uitrol ging door zonder die controle.')
+    }
+    return @($lines)
+}
+
+# De namen van de VM's in een resource group. Readable is false als de lijst niet te lezen is.
+function Get-AzVmName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup
+    )
+
+    $result = Invoke-AzSafe -Arguments @('vm', 'list', '--resource-group', $ResourceGroup, '--query', '[].name', '--output', 'json') `
+        -AllowFailure -Quiet -Description 'VM''s in een groep lezen'
+    if (-not $result.Success) {
+        return [pscustomobject]@{ Readable = [bool] $result.NotFound; Names = @() }
+    }
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in @(ConvertFrom-AzJson -Raw $result.Raw)) {
+        if (-not [string]::IsNullOrWhiteSpace([string] $name)) {
+            $names.Add([string] $name)
+        }
+    }
+    return [pscustomobject]@{ Readable = $true; Names = @($names) }
+}
+
+# Verwijdert een VM en wacht tot dat klaar is. Een VM die al weg is, telt als verwijderd.
+function Remove-AzVirtualMachine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $answer = Invoke-AzSafe -Arguments @('vm', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--yes', '--output', 'none') `
+        -AllowFailure -Quiet -Description "VM $Name verwijderen"
+    if ($answer.Success -or $answer.NotFound) {
+        return $true
+    }
+    Write-SafeLine "VM $Name is niet verwijderd: $($answer.SafeError)"
+    return $false
+}
+
+# Leest alleen de sloten van een resource group. De pipeline maakt of verwijdert nooit een slot (Contributor kan dat ook niet).
+function Get-AzLockSummary {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup
+    )
+
+    $result = Invoke-AzSafe -Arguments @('lock', 'list', '--resource-group', $ResourceGroup, '--query', '[].{name:name,level:level}', '--output', 'json') `
+        -AllowFailure -Quiet -Description 'sloten van een groep lezen'
+    if (-not $result.Success) {
+        return [pscustomobject]@{ ResourceGroup = $ResourceGroup; Readable = $false; Locks = @(); Error = (Get-ShortText -Text $result.SafeError -MaxLength 400) }
+    }
+    $locks = [System.Collections.Generic.List[object]]::new()
+    foreach ($lock in @(ConvertFrom-AzJson -Raw $result.Raw)) {
+        if ($null -eq $lock) { continue }
+        $locks.Add([pscustomobject]@{
+                Name = ConvertTo-SafeText -Text ([string] (Get-AzObjectValue -InputObject $lock -Name 'name'))
+                Level = [string] (Get-AzObjectValue -InputObject $lock -Name 'level')
+            })
+    }
+    return [pscustomobject]@{ ResourceGroup = $ResourceGroup; Readable = $true; Locks = @($locks); Error = '' }
+}
+
+function Format-AzLockLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object[]] $Summary
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($item in @($Summary)) {
+        if ($null -eq $item) { continue }
+        if (-not $item.Readable) {
+            $lines.Add("- Sloten op $($item.ResourceGroup): niet te lezen")
+        }
+        elseif (@($item.Locks).Count -eq 0) {
+            $lines.Add("- Sloten op $($item.ResourceGroup): geen")
+        }
+        else {
+            $lines.Add("- Sloten op $($item.ResourceGroup): $(@($item.Locks | ForEach-Object { "$($_.Name) ($($_.Level))" }) -join ', ')")
+        }
+    }
+    return @($lines)
 }

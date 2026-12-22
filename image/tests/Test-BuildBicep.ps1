@@ -37,7 +37,7 @@ function New-TestParameterSet {
 Invoke-ImageTest -Name 'Bicep: elk bestand compileert met bicep build' -Action {
     $bicep = Get-Command bicep -ErrorAction SilentlyContinue
     $files = @(Get-ChildItem -LiteralPath $bicepDirectory -Filter '*.bicep' -File)
-    Assert-True ($files.Count -eq 3) 'drie Bicep-bestanden: gallery, build-network en image-template'
+    Assert-True ($files.Count -eq 4) 'vier Bicep-bestanden: gallery, build-network, image-template en test-vm'
     if ($null -eq $bicep) {
         'SKIP: bicep ontbreekt op deze machine. De test draait wel in CI (Bicep staat op de runner).' | Out-Host
         return
@@ -60,12 +60,23 @@ Invoke-ImageTest -Name 'Bicep: de gegenereerde parameters passen bij de paramete
     $template = Get-BicepParameter -Path (Join-Path $bicepDirectory 'image-template.bicep')
     $gallery = Get-BicepParameter -Path (Join-Path $bicepDirectory 'gallery.bicep')
     $network = Get-BicepParameter -Path (Join-Path $bicepDirectory 'build-network.bicep')
+    $testVm = Get-BicepParameter -Path (Join-Path $bicepDirectory 'test-vm.bicep')
     Assert-True ($template.Count -ge 20) 'de parameters van het sjabloon zijn gelezen'
 
+    $config = Read-ImageConfig -Path 'image/config/rise-test.json'
+    $settings = Get-PostBuildSettings -Config $config
+    $plan = @(Get-TestVmPlan -Config $config -Settings $settings)[0]
+    $sample = 'Voorbeeld' + '-wachtwoord-1'
+    $vmArguments = @{
+        Plan = $plan; Settings = $settings; ImageDefinitionName = $config.imageDefinition; ImageVersion = '2026.12.2'
+        Tags = $set.RunResourceGroupTags; ProfileJson = '{}'; AdminPassword = $sample
+    }
     $pairs = @(
         @{ Name = 'sjabloon'; Declared = $template; Supplied = @($set.Template.Keys) },
         @{ Name = 'gallery'; Declared = $gallery; Supplied = @($set.Galleries[0].Parameters.Keys) },
-        @{ Name = 'netwerk'; Declared = $network; Supplied = @($set.Network.Parameters.Keys) }
+        @{ Name = 'netwerk'; Declared = $network; Supplied = @($set.Network.Parameters.Keys) },
+        @{ Name = 'test-VM (fase VM)'; Declared = $testVm; Supplied = @((New-TestVmParameters @vmArguments -Phase Vm).Keys) },
+        @{ Name = 'test-VM (fase Entra)'; Declared = $testVm; Supplied = @((New-TestVmParameters @vmArguments -Phase Entra).Keys) }
     )
     foreach ($pair in $pairs) {
         foreach ($key in $pair.Supplied) {
@@ -77,6 +88,28 @@ Invoke-ImageTest -Name 'Bicep: de gegenereerde parameters passen bij de paramete
             }
         }
     }
+}
+
+Invoke-ImageTest -Name 'Bicep: de test-VM volgt de eisen van paragraaf 8 en heeft geen route van buiten' -Action {
+    $text = (Get-Content -LiteralPath (Join-Path $bicepDirectory 'test-vm.bicep') | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+    Assert-True ($text -match "securityType: 'TrustedLaunch'") 'Trusted Launch'
+    Assert-True ($text -match 'secureBootEnabled: true') 'Secure Boot'
+    Assert-True ($text -match 'vTpmEnabled: true') 'vTPM'
+    Assert-True ($text -match "licenseType: 'Windows_Client'") 'licentietype Windows_Client'
+    Assert-True ($text -match "identity: \{\s*type: 'SystemAssigned'\s*\}") 'een systeemtoegewezen identiteit'
+    Assert-True ($text -notmatch 'UserAssigned') 'geen identiteit van de gebruiker'
+    Assert-True ($text -notmatch 'Microsoft\.Authorization') 'de identiteit krijgt geen enkele rol'
+    Assert-True ($text -match "publisher: 'Microsoft\.Azure\.ActiveDirectory'" -and $text -match "type: 'AADLoginForWindows'") 'de extensie AADLoginForWindows'
+    Assert-True ($text -match 'Microsoft\.Network/natGateways') 'NAT gateway voor het uitgaande verkeer'
+    Assert-True ($text -match 'defaultOutboundAccess: false') 'geen standaard uitgaande verbinding'
+    Assert-True ($text -notmatch 'networkSecurityGroups') 'geen NSG-regels'
+    $publicIpUses = @([regex]::Matches($text, 'publicIPAddress\b'))
+    Assert-Equal 0 $publicIpUses.Count 'de netwerkkaart van de VM verwijst niet naar een openbaar IP-adres'
+    Assert-True ($text -notmatch 'Microsoft\.DesktopVirtualization') 'geen AVD-registratie: er is geen host pool in deze test'
+    Assert-True ($text -match "deleteOption: 'Delete'") 'de schijf en de netwerkkaart verdwijnen met de VM'
+    Assert-True ($text -match 'galleries/images/versions') 'de VM komt uit een exacte versie in de gallery'
+    Assert-True ($text -notmatch '/latest|''latest''') 'nooit latest'
+    Assert-True ($text -match 'userData: empty\(profileJson\)') 'het profiel gaat in de userData'
 }
 
 Invoke-ImageTest -Name 'Parameters: bevatten geen ID''s en geen subscription uit de omgeving' -Action {
@@ -278,10 +311,16 @@ Invoke-ImageTest -Name 'Kosten: de aanname van twee uur en de gemeten duur' -Act
     Assert-True ($measured.Basis -like 'gemeten*') 'de basis is gemeten'
     $withTest = Get-RunCostEstimate -BuildVmSize 'Standard_D4ds_v5' -BuildMinutes 120 -TestVms @(@{ Size = 'Standard_D4s_v5'; Minutes = 60 })
     Assert-Equal 2 $withTest.VmCount 'build-VM en test-VM'
-    Assert-Equal 1.21 $withTest.Eur 'build en een uur test-VM'
+    Assert-Equal 1.25 $withTest.Eur 'build, een uur test-VM en het testnetwerk van dat uur'
+    Assert-Equal 1.21 $withTest.VmEur 'alleen de VM''s'
+    Assert-Equal 0.05 $withTest.NetworkEur 'NAT gateway (0,0410 per uur) en openbaar IP (0,0046 per uur) van het testnetwerk'
+    $networkOnly = Get-RunCostEstimate -BuildStarted $false -TestVms @(@{ Size = 'Standard_D4s_v5'; Minutes = 30; NetworkMinutes = 90 })
+    Assert-Equal 0.19 $networkOnly.VmEur 'een half uur test-VM'
+    Assert-Equal 0.07 $networkOnly.NetworkEur 'het testnetwerk telt over zijn eigen duur'
     $none = Get-RunCostEstimate -BuildStarted $false -BuildVmSize 'Standard_D4ds_v5'
     Assert-Equal 0 $none.VmCount 'geen VM als de build niet startte'
     Assert-Equal 0.0 $none.Eur 'geen kosten'
+    Assert-Equal 0.0 $none.NetworkEur 'geen testnetwerk'
     $unknown = Get-RunCostEstimate -BuildVmSize 'Standard_Z99'
     Assert-True (-not $unknown.PriceComplete) 'onbekende prijs'
     Assert-True ($unknown.Notes.Count -eq 1) 'een opmerking dat de prijs niet bekend is'

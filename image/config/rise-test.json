@@ -49,5 +49,12 @@
   },
   "versioning": {
     "endOfLifeDays": 30
+  },
+  "postBuild": {
+    "enabled": false,
+    "galleries": ["rise_exam_primary"],
+    "vmSize": "Standard_D4s_v5",
+    "firstBootTimeoutMinutes": 30,
+    "entraJoin": true
   }
 }

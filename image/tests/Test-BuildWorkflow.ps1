@@ -89,7 +89,8 @@ Invoke-ImageTest -Name 'Workflow: alleen workflow_dispatch met de invoer config 
     Assert-True ($block -match '(?m)^        default: image/config/rise-test\.json\s*$') 'de standaardconfiguratie'
     Assert-True ($block -match '(?m)^      mode:\s*$') 'invoer mode'
     Assert-True ($block -match '(?m)^        type: choice\s*$') 'mode is een keuze'
-    Assert-True ($block -match '(?m)^          - build\s*$' -and $block -match '(?m)^          - cleanup\s*$') 'build en cleanup'
+    Assert-True ($block -match '(?m)^          - build\s*$' -and $block -match '(?m)^          - check\s*$' -and $block -match '(?m)^          - cleanup\s*$') 'build, check en cleanup'
+    Assert-True ($block -match '(?ms)^        default: build\s*\n        options:') 'de standaard blijft build'
     Assert-True ($block -match '(?m)^      cleanup_older_than_hours:\s*$') 'het aantal uren voor de herstelrun is instelbaar'
 }
 
@@ -148,16 +149,27 @@ Invoke-ImageTest -Name 'Workflow: geheimen staan niet in scripts, er worden geen
     Assert-True ($text -notmatch '(?i)ACTIONS_STEP_DEBUG|ACTIONS_RUNNER_DEBUG|--debug|-Verbose') 'geen debuguitvoer'
 }
 
-Invoke-ImageTest -Name 'Workflow: opruimen is de laatste stap en draait altijd' -Action {
+Invoke-ImageTest -Name 'Workflow: opruimen is de laatste stap en draait altijd, alleen bij build' -Action {
     $last = $azureSteps[$azureSteps.Count - 1] -join "`n"
-    Assert-True ($last -match "if: \$\{\{ always\(\) && steps\.login\.outcome == 'success' && inputs\.mode == 'build' \}\}") 'de laatste stap draait altijd na een geslaagde aanmelding'
+    Assert-True ($last -match "if: \$\{\{ always\(\) && steps\.login\.outcome == 'success' && inputs\.mode == 'build' \}\}") 'de laatste stap draait altijd na een geslaagde aanmelding, maar alleen bij build'
     Assert-True ($last -match 'Invoke-ImageCleanup\.ps1 -Mode Run') 'de laatste stap ruimt de run op'
-    $build = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' })
+    $build = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' -and ($_ -join "`n") -match "if: \$\{\{ inputs\.mode == 'build' \}\}" })
     Assert-Equal 1 $build.Count 'een buildstap'
-    Assert-True (($build[0] -join "`n") -match "if: \$\{\{ inputs\.mode == 'build' \}\}") 'de buildstap alleen bij mode build'
+    Assert-True (($build[0] -join "`n") -notmatch "Mode = 'check'") 'de buildstap draait niet in de modus check'
+    $check = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' -and ($_ -join "`n") -match "if: \$\{\{ inputs\.mode == 'check' \}\}" })
+    Assert-Equal 1 $check.Count 'een controlestap'
+    $checkText = $check[0] -join "`n"
+    Assert-True ($checkText -match "(?m)^\s+Mode = 'check'\s*$") 'de controlestap draait in de modus check'
+    Assert-True ($checkText -match "rise-check") 'de controlestap heeft een eigen werkmap'
+    Assert-True ($checkText -notmatch 'Invoke-ImageCleanup') 'de controlestap ruimt niets op: er is niets gemaakt'
+    Assert-Equal 2 @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' }).Count 'alleen de build en de controle roepen Invoke-ImageBuild.ps1 aan'
     $leftover = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageCleanup\.ps1 -Mode Leftovers' })
     Assert-Equal 1 $leftover.Count 'een herstelstap'
     Assert-True (($leftover[0] -join "`n") -match "if: \$\{\{ inputs\.mode == 'cleanup' \}\}") 'de herstelstap alleen bij mode cleanup'
+    $cleanupSteps = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageCleanup\.ps1' })
+    foreach ($step in $cleanupSteps) {
+        Assert-True (($step -join "`n") -notmatch "inputs\.mode == 'check'") 'geen opruimstap bij mode check'
+    }
 }
 
 Invoke-ImageTest -Name 'Workflow: de scripts die de stappen noemen bestaan en de controles lopen vooraf' -Action {
@@ -169,8 +181,9 @@ Invoke-ImageTest -Name 'Workflow: de scripts die de stappen noemen bestaan en de
     $offlineText = $offline -join "`n"
     Assert-True ($offlineText -match 'Run-AllTests\.ps1') 'de tests draaien vóór de goedkeuring'
     Assert-True ($offlineText -match '-PreflightOnly') 'configuratie, pakketten, manifest en Bicep worden vooraf gecontroleerd'
-    Assert-True ((($azure -join "`n")) -match "(?m)^      RISE_POSTBUILD_TESTS: 'false'\s*$") 'de teststap na de build staat uit tot ze bestaat'
-    Assert-True ($text -match "PostBuildTests = \(\`$env:RISE_POSTBUILD_TESTS -eq 'true'\)") 'de vlag gaat naar het haakpunt'
+    Assert-True ($text -notmatch 'RISE_POSTBUILD_TESTS') 'geen omgevingsvariabele voor de tests na de build: postBuild.enabled in de configuratie beslist'
+    Assert-True ($text -notmatch 'PostBuildTests') 'de workflow geeft geen vlag voor de tests na de build door'
+    Assert-True ($text -match 'postBuild\.enabled') 'de workflow noemt waar de tests na de build aan staan'
 }
 
 Write-TestSummary

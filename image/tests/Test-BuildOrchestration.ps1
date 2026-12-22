@@ -53,16 +53,31 @@ function Reset-FakeClock {
 }
 
 function New-TestContext {
-    param([bool] $PostBuildTests = $false, [string] $WorkDirectory)
+    param([string] $WorkDirectory)
 
     Reset-FakeClock
     return New-ImageBuildContext -Config 'image/config/rise-test.json' -Repository 'tinodo/rise' -CommitSha $sha `
         -Ref 'refs/heads/main' -RunId '1234567890' -RunAttempt 1 -WorkDirectory $WorkDirectory -RepositoryRoot (Get-RepositoryRoot) `
-        -PostBuildTests $PostBuildTests `
         -Bicep { param($File, $Out) [IO.File]::WriteAllText($Out, '{}') } `
         -GitHead { param($Root) $sha } -GitClean { param($Root) $true } `
         -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } `
         -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now }
+}
+
+# De tests na de build staan in rise-test.json uit. Deze hulp zet ze voor een run aan, zoals een eigenaar dat in de configuratie doet.
+function Invoke-BuildWithPostBuild {
+    param([Parameter(Mandatory)] [object] $Context, [hashtable] $PostBuild = @{}, [hashtable] $AppControl = $null)
+
+    Assert-ImageBuildContext -Context $Context
+    $preflight = Invoke-ImageBuildPreflight -Context $Context
+    $preflight.Config.postBuild.enabled = $true
+    foreach ($key in $PostBuild.Keys) {
+        $preflight.Config.postBuild | Add-Member -NotePropertyName $key -NotePropertyValue $PostBuild[$key] -Force
+    }
+    if ($null -ne $AppControl) {
+        $preflight.Config | Add-Member -NotePropertyName appControl -NotePropertyValue ([pscustomobject] $AppControl) -Force
+    }
+    Invoke-ImageBuildAzure -Context $Context -Preflight $preflight
 }
 
 function New-BuildHandler {
@@ -72,9 +87,11 @@ function New-BuildHandler {
         [int] $RunningPolls = 2,
         [string] $Message = '',
         [hashtable] $ProviderState = @{},
+        [hashtable] $ValidateOutcome = @{},
         [switch] $UnreadableActivityLog
     )
 
+    $script:ValidateOutcome = $ValidateOutcome
     $script:Existing = @{
         'rg-rise-gallery-primary' = (-not $Missing.ContainsKey('rg-rise-gallery-primary'))
         'rg-rise-gallery-standby' = $true
@@ -147,6 +164,17 @@ function New-BuildHandler {
                 return New-Answer -Json $(if ($exists) { 'true' } else { 'false' })
             }
             'group create' { $script:Existing[(Get-OptionValue -Arguments $Arguments -Name '--name')] = $true; return $null }
+            'deployment group validate' {
+                $deployment = Get-OptionValue -Arguments $Arguments -Name '--name'
+                $outcome = if ($script:ValidateOutcome.ContainsKey($deployment)) { $script:ValidateOutcome[$deployment] } else { '' }
+                if ($outcome -eq 'template') {
+                    return New-Answer -ExitCode 1 -Error "ERROR: {""code"": ""InvalidTemplateDeployment"", ""message"": ""The template deployment '$deployment' is not valid according to the validation procedure. The tracking id is '$stagingId'. See inner errors for details."", ""details"": [{""code"": ""InvalidTemplate"", ""message"": ""Deployment template validation failed: The property 'osDiskSizeGb' is not valid on resource 'imageTemplates'.""}]}"
+                }
+                if ($outcome -eq 'unavailable') {
+                    return New-Answer -ExitCode 1 -Error "ERROR: (ServiceUnavailable) De dienst is tijdelijk niet bereikbaar voor de validatie. RequestId: $stagingId"
+                }
+                return $null
+            }
             'sig image-version list' {
                 if ((Get-OptionValue -Arguments $Arguments -Name '--gallery-name') -eq 'rise_exam_primary') { return New-Answer -Json '["2026.12.1","2026.11.4"]' }
                 return New-Answer -Json '[]'
@@ -276,6 +304,28 @@ try {
         Assert-True (($metadata[0] -join ' ') -match 'endOfLifeDate=2027-01-20T00:00:00\+00:00') 'einddatum 30 dagen na vandaag'
         Assert-True ($summary -notmatch 'Waarschuwing') 'geen waarschuwingen'
 
+        $validateCalls = @(for ($i = 0; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'deployment group validate') { $i } })
+        $createCalls = @(for ($i = 0; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'deployment group create') { $i } })
+        Assert-Equal 4 $validateCalls.Count 'vier validaties: het netwerk, twee galleries en het sjabloon'
+        Assert-Equal 4 $createCalls.Count 'vier uitrollen'
+        for ($i = 0; $i -lt 4; $i++) {
+            Assert-True ($validateCalls[$i] -lt $createCalls[$i]) "validatie $i komt vlak voor uitrol $i"
+            if ($i -gt 0) { Assert-True ($createCalls[$i - 1] -lt $validateCalls[$i]) "elke uitrol heeft een eigen validatie: uitrol $($i - 1) komt voor validatie $i" }
+            $validateArgs = @($script:CallArgs[$validateCalls[$i]])
+            $createArgs = @($script:CallArgs[$createCalls[$i]])
+            foreach ($option in '--name', '--resource-group', '--template-file', '--parameters') {
+                Assert-Equal (Get-OptionValue -Arguments $createArgs -Name $option) (Get-OptionValue -Arguments $validateArgs -Name $option) "validatie en uitrol $i delen $option"
+            }
+            Assert-Equal 'none' (Get-OptionValue -Arguments $validateArgs -Name '--output') 'de validatie schrijft niets uit'
+        }
+        Assert-True ($validateCalls[3] -gt $groupCreate) 'het sjabloon wordt gevalideerd nadat de groep van de run bestaat'
+        Assert-True ($validateCalls[3] -lt $run) 'en voordat de build start'
+        Assert-True ($summary -match '### Validatie van de uitrollen \(deployment group validate, vooraf\)') 'de samenvatting heeft een eigen kop voor de validaties'
+        Assert-True ($summary -match '- Geslaagd: 4 van 4') 'alle vier de validaties slaagden'
+        foreach ($name in 'rise-aibnet-1234567890', 'rise-gallery-1-1234567890', 'rise-gallery-2-1234567890', 'rise-template-1234567890') {
+            Assert-True ($summary -match "- ${name}: geslaagd") "de samenvatting noemt de validatie van $name"
+        }
+        Assert-True ($summary -notmatch 'niet uitgevoerd') 'geen validatie die niet kon draaien'
         $providerCalls = @(for ($i = 0; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'provider show') { $i } })
         Assert-Equal 7 $providerCalls.Count 'alle zeven resource providers zijn gelezen'
         Assert-True ($providerCalls[-1] -lt $groupExists) 'de providers zijn gelezen voordat de groepen zijn gecontroleerd'
@@ -313,6 +363,50 @@ try {
             Assert-Equal (-1) (Get-FirstCallIndex $forbidden) "geen aanroep van $forbidden"
         }
         Assert-True ((Get-Content -LiteralPath $summaryFile -Raw) -match 'mislukt') 'de samenvatting meldt de mislukking'
+    }
+
+    Invoke-ImageTest -Name 'Validatie: een sjabloonfout stopt de run voordat er iets is gemaakt en staat in de samenvatting' -Action {
+        $summaryFile = Join-Path $work 'summary-validate-template.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        Set-FakeAz -Handler (New-BuildHandler -ValidateOutcome @{ 'rise-template-1234567890' = 'template' })
+        $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'v1')) }
+        Assert-True ($captured.Error -match 'De validatie van uitrol rise-template-1234567890 is mislukt, voordat er iets is gemaakt') 'de melding noemt de uitrol'
+        Assert-True ($captured.Error -match "osDiskSizeGb' is not valid") 'en de reden uit Azure, zoals een verkeerde eigenschapsnaam'
+        Assert-True (-not (Test-TextContainsGuid -Text $captured.Error)) 'zonder ID''s in de melding'
+        Assert-Equal 3 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'het sjabloon is niet uitgerold; alleen het netwerk en de galleries'
+        Assert-Equal (-1) (Get-FirstCallIndex 'image builder run') 'de build is niet gestart'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match '- Geslaagd: 3 van 4') 'drie validaties slaagden'
+        Assert-True ($summary -match '- rise-aibnet-1234567890: geslaagd') 'het netwerk slaagde'
+        Assert-True ($summary -match "- rise-template-1234567890: mislukt \(.*InvalidTemplate.*osDiskSizeGb' is not valid") 'het sjabloon mislukte, met de reden'
+        Assert-True ($summary -match '\| Resultaat \| mislukt \|') 'de samenvatting meldt de mislukking'
+        Assert-True ($summary -match 'RISE-BUDGET vms=0 ') 'er is geen VM gemaakt'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $captured.Output))) 'geen ID''s in de samenvatting en het log'
+        Assert-True ($captured.Output -match 'Validatie van uitrol rise-template-1234567890: MISLUKT') 'het log noemt de mislukte validatie'
+
+        Set-FakeAz -Handler (New-BuildHandler -ValidateOutcome @{ 'rise-aibnet-1234567890' = 'template' })
+        $network = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'v2')) }
+        Assert-True ($network.Error -match 'rise-aibnet-1234567890 is mislukt') 'een fout in het bouwnetwerk valt ook op'
+        Assert-Equal (-1) (Get-FirstCallIndex 'deployment group create') 'er is niets uitgerold'
+        Assert-Equal (-1) (Get-FirstCallIndex 'group create') 'er is geen groep van de run gemaakt'
+    }
+
+    Invoke-ImageTest -Name 'Validatie: kan de dienst zelf niet valideren, dan is het een waarschuwing en geen fout' -Action {
+        $summaryFile = Join-Path $work 'summary-validate-unavailable.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        Set-FakeAz -Handler (New-BuildHandler -ValidateOutcome @{ 'rise-template-1234567890' = 'unavailable'; 'rise-gallery-2-1234567890' = 'unavailable' })
+        $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'v3')) }
+        Assert-Equal '' $captured.Error 'de build slaagt'
+        Assert-Equal 4 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'alle vier de uitrollen zijn gedaan'
+        Assert-True ((Get-FirstCallIndex 'image builder run') -gt 0) 'de build is gestart'
+        Assert-True ($captured.Output -match 'Waarschuwing: de validatie van uitrol rise-template-1234567890 kon niet draaien') 'het log noemt de waarschuwing'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match '- Geslaagd: 2 van 4') 'twee validaties slaagden'
+        Assert-True ($summary -match '- rise-template-1234567890: niet uitgevoerd \(.*ServiceUnavailable') 'de samenvatting noemt welke validatie niet draaide en waarom'
+        Assert-True ($summary -match '- rise-gallery-1-1234567890: geslaagd') 'en welke wel slaagden'
+        Assert-True ($summary -match 'is een waarschuwing en geen fout') 'met de uitleg'
+        Assert-True ($summary -match '\| Resultaat \| gelukt \|') 'het resultaat is gelukt'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $captured.Output))) 'geen ID''s'
     }
 
     Invoke-ImageTest -Name 'Build: een logboek dat niet te lezen is, laat de build niet mislukken' -Action {
@@ -364,40 +458,131 @@ try {
         Assert-True ($script:ShowCount -le 400) 'het aantal metingen is begrensd'
     }
 
-    Invoke-ImageTest -Name 'Build: het haakpunt voor de tests na de build is uit, en bij aanzetten zonder inhoud een duidelijke fout' -Action {
-        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-hook.md'
+    Invoke-ImageTest -Name 'Build: de tests na de build staan uit zolang postBuild.enabled niet true is' -Action {
+        $summaryFile = Join-Path $work 'summary-hook.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
         $script:HookCalls = 0
+        function Invoke-PostBuildTests {
+            param([object] $Context)
+            $script:HookCalls++
+            return [pscustomobject]@{ Passed = $true; TestVms = @(); Lines = @('- mag niet gebeuren') }
+        }
         Set-FakeAz -Handler (New-BuildHandler)
-        $off = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -PostBuildTests $false -WorkDirectory (Join-Path $work 'e1')) }
-        Assert-Equal '' $off.Error 'zonder de vlag slaagt de build'
-        Set-FakeAz -Handler (New-BuildHandler)
-        $on = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -PostBuildTests $true -WorkDirectory (Join-Path $work 'e2')) }
-        Assert-True ($on.Error -match 'nog niet gebouwd') 'met de vlag en zonder inhoud stopt de build met een duidelijke melding'
+        $off = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'e1')) }
+        Assert-Equal '' $off.Error 'zonder de instelling slaagt de build'
+        Assert-Equal 0 $script:HookCalls 'het haakpunt wordt niet aangeroepen'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -notmatch 'Tests na de build') 'geen kop voor tests die niet draaiden'
+        Assert-True ($summary -match 'RISE-BUDGET vms=1 ') 'alleen de build-VM'
+        Assert-True ($off.Output -match 'Tests na de build: uit') 'het log zegt dat de tests uit staan'
+        Assert-Equal (-1) (Get-FirstCallIndex 'vm run-command') 'geen Run Command'
     }
 
-    Invoke-ImageTest -Name 'Build: een ingevuld haakpunt telt de test-VM''s en de kosten mee' -Action {
+    Invoke-ImageTest -Name 'Build: de tests na de build staan in de configuratie, niet in een omgevingsvariabele' -Action {
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-hook-env.md'
+        $script:HookCalls = 0
+        function Invoke-PostBuildTests {
+            param([object] $Context)
+            $script:HookCalls++
+            return [pscustomobject]@{ Passed = $true; TestVms = @(); Lines = @() }
+        }
+        $previous = $env:RISE_POSTBUILD_TESTS
+        try {
+            $env:RISE_POSTBUILD_TESTS = 'true'
+            Set-FakeAz -Handler (New-BuildHandler)
+            $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'e3')) }
+            Assert-Equal '' $captured.Error 'de build slaagt'
+            Assert-Equal 0 $script:HookCalls 'de omgevingsvariabele telt niet meer'
+        }
+        finally {
+            $env:RISE_POSTBUILD_TESTS = $previous
+        }
+    }
+
+    Invoke-ImageTest -Name 'Build: een ingevuld haakpunt krijgt de context en telt de test-VM''s, het testnetwerk en de kosten mee' -Action {
         $summaryFile = Join-Path $work 'summary-hook2.md'
         $env:GITHUB_STEP_SUMMARY = $summaryFile
         function Invoke-PostBuildTests {
             param([object] $Context)
             $script:HookContext = $Context
-            return [pscustomobject]@{ Passed = $true; TestVms = @(@{ Size = 'Standard_D4s_v5'; Minutes = 60 }); Lines = @('Rooktest geslaagd') }
+            $Context.TestVmSink.Add(@{ Size = 'Standard_D4s_v5'; Minutes = 60; Region = 'westeurope'; Gallery = 'rise_exam_primary' })
+            return [pscustomobject]@{ Passed = $true; TestVms = @($Context.TestVmSink); Lines = @('- Rooktest geslaagd', '  - een regel van de test-VM') }
         }
         Set-FakeAz -Handler (New-BuildHandler)
-        $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -PostBuildTests $true -WorkDirectory (Join-Path $work 'f')) }
+        $captured = Invoke-Capture -Action { Invoke-BuildWithPostBuild -Context (New-TestContext -WorkDirectory (Join-Path $work 'f')) }
         Assert-Equal '' $captured.Error 'de build slaagt met een werkend haakpunt'
         Assert-Equal '2026.12.2' $script:HookContext.ImageVersion 'het haakpunt krijgt de versie'
         Assert-Equal 2 @($script:HookContext.Versions).Count 'en de versies per gallery'
+        Assert-Equal $runGroup $script:HookContext.RunResourceGroup 'en de resource group van de run'
+        Assert-Equal 'rise' $script:HookContext.RunTags['rise-owner'] 'en de tags van de run'
+        Assert-True ($script:HookContext.RunTags.Contains('rise-run')) 'ook het run-nummer'
+        Assert-True ($script:HookContext.TestVmTemplate.EndsWith('test-vm.json')) 'en het gecompileerde sjabloon van de test-VM'
+        Assert-True ($null -ne $script:HookContext.Sleep -and $null -ne $script:HookContext.Clock) 'en de klok en het wachten van de run'
         $summary = Get-Content -LiteralPath $summaryFile -Raw
         Assert-True ($summary -match 'RISE-BUDGET vms=2 ') 'build-VM en test-VM'
-        Assert-True ($summary.Contains('Rooktest geslaagd')) 'de regels van de test staan in de samenvatting'
+        Assert-True ($summary -match '### Tests na de build\s+- Rooktest geslaagd\s+  - een regel van de test-VM') 'de regels van de test staan onder een eigen kop'
+        Assert-True ($summary -match 'test-VM''s: 1\)') 'de telling noemt een test-VM'
+        Assert-True ($summary -match 'testnetwerk van de test-VM''s \(NAT gateway en openbaar IP\) EUR 0\.05') 'de kosten van het testnetwerk staan erin'
+        Assert-True ($summary -match 'RISE-BUDGET vms=2 eur=0\.6\d') 'de kosten tellen de build-VM van 30 minuten, de test-VM van een uur en het testnetwerk'
+        Assert-True ($summary -match "VM's EUR 0\.5\d met de Windows-meter") 'de VM''s apart'
+        Assert-True (-not (Test-TextContainsGuid -Text $summary)) 'geen ID''s in de samenvatting'
+    }
+
+    Invoke-ImageTest -Name 'Build: mislukte tests, of een haakpunt dat stukgaat, laten de build mislukken en tellen de VM''s toch mee' -Action {
+        $summaryFile = Join-Path $work 'summary-hook3.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
         function Invoke-PostBuildTests {
             param([object] $Context)
-            return [pscustomobject]@{ Passed = $false; TestVms = @(); Lines = @() }
+            return [pscustomobject]@{ Passed = $false; TestVms = @(); Lines = @('- Test-VM 1: MISLUKT') }
         }
         Set-FakeAz -Handler (New-BuildHandler)
-        $failed = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -PostBuildTests $true -WorkDirectory (Join-Path $work 'g')) }
+        $failed = Invoke-Capture -Action { Invoke-BuildWithPostBuild -Context (New-TestContext -WorkDirectory (Join-Path $work 'g')) }
         Assert-True ($failed.Error -match 'niet geslaagd') 'mislukte tests laten de build mislukken'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match 'Test-VM 1: MISLUKT') 'de regels van de mislukte test staan in de samenvatting'
+        Assert-True ($summary -match '\| Resultaat \| mislukt \|') 'de samenvatting meldt de mislukking'
+
+        function Invoke-PostBuildTests {
+            param([object] $Context)
+            $Context.TestVmSink.Add(@{ Size = 'Standard_D4s_v5'; Minutes = 30 })
+            throw 'onverwachte fout in het haakpunt'
+        }
+        Set-FakeAz -Handler (New-BuildHandler)
+        $crashed = Invoke-Capture -Action { Invoke-BuildWithPostBuild -Context (New-TestContext -WorkDirectory (Join-Path $work 'g2')) }
+        Assert-True ($crashed.Error -match 'onverwachte fout') 'de fout komt door'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match 'RISE-BUDGET vms=2 ') 'de test-VM telt mee, ook na een onverwachte fout'
+        Assert-True ($summary -match 'onverwachte fout in het haakpunt') 'de samenvatting noemt de fout'
+    }
+
+    Invoke-ImageTest -Name 'Build: de sloten van de galleries en het bouwnetwerk worden alleen gelezen en gemeld' -Action {
+        $summaryFile = Join-Path $work 'summary-locks.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        $base = New-BuildHandler
+        $script:LockCalls = [System.Collections.Generic.List[string]]::new()
+        Set-FakeAz -Handler {
+            param($Command, $Arguments)
+            if ($Command -eq 'lock list') {
+                $name = Get-OptionValue -Arguments $Arguments -Name '--resource-group'
+                $script:LockCalls.Add($name)
+                if ($name -eq 'rg-rise-gallery-primary') { return New-Answer -Json '[{"name":"lock-gallery","level":"CanNotDelete"}]' }
+                if ($name -eq 'rg-rise-aibnet') { return New-Answer -ExitCode 1 -Error 'ERROR: (AuthorizationFailed) niet te lezen' }
+                return New-Answer -Json '[]'
+            }
+            & $base $Command $Arguments
+        }
+        $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'lk')) }
+        Assert-Equal '' $captured.Error 'een slot, of geen, of een lijst die niet te lezen is, laat de build niet mislukken'
+        Assert-Equal 3 $script:LockCalls.Count 'twee galleries en het bouwnetwerk'
+        Assert-True ($script:LockCalls -contains 'rg-rise-gallery-standby') 'ook de reservegallery'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match 'Sloten op rg-rise-gallery-primary: lock-gallery \(CanNotDelete\)') 'naam en niveau van het slot'
+        Assert-True ($summary -match 'Sloten op rg-rise-gallery-standby: geen') 'geen sloten is geen fout'
+        Assert-True ($summary -match 'Sloten op rg-rise-aibnet: niet te lezen') 'een lijst die niet te lezen is, wordt gemeld'
+        Assert-True ($summary -match 'maakt of verwijdert nooit een slot') 'de samenvatting zegt dat de pipeline sloten nooit wijzigt'
+        foreach ($call in $script:CallArgs) {
+            Assert-True (-not (($call -contains 'lock') -and ($call -contains 'create' -or $call -contains 'delete' -or $call -contains 'update'))) 'er is nooit een slot gemaakt, gewijzigd of verwijderd'
+        }
     }
 
     Invoke-ImageTest -Name 'Build: de context weigert een andere branch, een onbekende commit en een vuile werkmap' -Action {
@@ -452,6 +637,54 @@ try {
         $activityCalls = @(for ($i = 0; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'monitor activity-log') { $i } })
         Assert-Equal 2 $activityCalls.Count 'het logboek van de groep van de run en van de staging-groep'
         Assert-True ($activityCalls[0] -gt $groupDelete) 'het logboek is gelezen na het verwijderen'
+    }
+
+    Invoke-ImageTest -Name 'Opruimen van de run: de test-VM''s gaan expliciet weg, voor het sjabloon en de groep' -Action {
+        $summaryFile = Join-Path $work 'summary-clean-vm.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        Reset-FakeClock
+        Set-FakeAz -Handler (New-BuildHandler)
+        $script:Existing[$runGroup] = $true
+        $script:RunStarted = $true
+        $baseHandler = $script:FakeHandler
+        $script:VmsLeft = @('vm-risetest-1', 'vm-risetest-2')
+        $script:GoneChecks = 0
+        Set-FakeAz -Handler {
+            param($Command, $Arguments)
+            switch ($Command) {
+                'vm list' { return New-Answer -Json (ConvertTo-Json -InputObject @($script:VmsLeft) -Compress) }
+                'vm delete' {
+                    $vmName = Get-OptionValue -Arguments $Arguments -Name '--name'
+                    if ($vmName -eq 'vm-risetest-2') { return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) de VM is bezig' }
+                    $script:VmsLeft = @($script:VmsLeft | Where-Object { $_ -ne $vmName })
+                    return $null
+                }
+                'group exists' {
+                    if ((Get-OptionValue -Arguments $Arguments -Name '--name') -eq $stagingName -and $script:TemplateDeleted) {
+                        $script:GoneChecks++
+                        return New-Answer -Json $(if ($script:GoneChecks -ge 2) { 'false' } else { 'true' })
+                    }
+                    & $baseHandler $Command $Arguments
+                }
+                default { & $baseHandler $Command $Arguments }
+            }
+        }
+        Invoke-RunCleanup -RunId '1234567890' -WaitMinutes 45 -Sleep { param($s) $script:Now = $script:Now.AddSeconds($s) } -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now } *>&1 | Out-Null
+        $vmDelete = Get-FirstCallIndex 'vm delete'
+        $templateDelete = Get-FirstCallIndex 'image builder delete'
+        $groupDelete = Get-FirstCallIndex 'group delete'
+        Assert-True ($vmDelete -gt 0 -and $vmDelete -lt $templateDelete -and $templateDelete -lt $groupDelete) 'eerst de VM''s, dan het sjabloon, dan de groep'
+        $deletedVms = @($script:CallArgs | Where-Object { $_[0] -eq 'vm' -and $_[1] -eq 'delete' } | ForEach-Object { Get-OptionValue -Arguments $_ -Name '--name' })
+        Assert-Equal 2 $deletedVms.Count 'elke VM in de groep van de run'
+        foreach ($call in @($script:CallArgs | Where-Object { $_[0] -eq 'vm' -and $_[1] -eq 'delete' })) {
+            Assert-Equal $runGroup (Get-OptionValue -Arguments $call -Name '--resource-group') 'alleen in de groep van deze run'
+            Assert-True ($call -contains '--yes') 'zonder vraag'
+        }
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match "Test-VM's in de groep voor het opruimen: 2; expliciet verwijderd: 1 \(vm-risetest-1\)") 'de samenvatting telt de VM''s'
+        Assert-True ($summary -match 'NIET expliciet verwijderd: VM vm-risetest-2') 'een VM die niet weggaat, wordt genoemd'
+        Assert-True ($summary -match 'Opruimen van sjabloon, Container Instance en IT_-groep: geslaagd') 'de groep verdwijnt toch met alles erin'
+        Assert-True (-not (Test-TextContainsGuid -Text $summary)) 'geen ID''s in de samenvatting'
     }
 
     Invoke-ImageTest -Name 'Opruimen van de run: blijft de IT_-groep staan, dan mislukt de stap en blijft de groep van de run' -Action {

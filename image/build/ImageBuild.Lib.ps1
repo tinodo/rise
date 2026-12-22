@@ -31,6 +31,16 @@ $script:VmHourlyPriceEur = @{
     'Standard_D4s_v5' = 0.3774
 }
 
+# Het testnetwerk van een test-VM (NAT gateway en het openbare IP-adres van die gateway), in euro per uur. Bron: Retail Prices
+# API, geraadpleegd op 22 december 2026. NAT Gateway, meter Standard Gateway, is Global en kost 0,0410 per uur. Standard IPv4
+# Static Public IP in West Europe kost 0,0046 per uur. Dezelfde prijs geldt hier voor elke regio. De gegevensverwerking van de
+# NAT gateway (0,0410 per GB) is niet meegerekend.
+$script:NatGatewayHourlyEur = 0.0410
+$script:PublicIpHourlyEur = 0.0046
+
+# Een proef maakt hoogstens 20 VM's aan (AGENTS.md): de build-VM en de test-VM's van een run tellen mee.
+$script:MaxVmsPerRun = 20
+
 function Get-ImageRepositoryRoot {
     [CmdletBinding()]
     param()
@@ -52,6 +62,12 @@ function Get-OptionalProperty {
     )
 
     if ($null -eq $InputObject) {
+        return $Default
+    }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        if ($InputObject.Contains($Name)) {
+            return $InputObject[$Name]
+        }
         return $Default
     }
     $property = $InputObject.PSObject.Properties[$Name]
@@ -161,6 +177,23 @@ function Assert-ImageConfig {
         }
         if (@($regions | Select-Object -Unique).Count -ne $regions.Count) {
             $problems.Add("Gallery $($gallery.name): een regio staat dubbel in targetRegions.")
+        }
+    }
+
+    $postBuild = Get-OptionalProperty -InputObject $config -Name 'postBuild'
+    if ($null -ne $postBuild) {
+        foreach ($galleryName in @(Get-OptionalProperty -InputObject $postBuild -Name 'galleries' -Default @())) {
+            if ($names -notcontains ([string] $galleryName).ToLowerInvariant()) {
+                $problems.Add("postBuild.galleries noemt gallery '$galleryName', maar die staat niet in galleries.")
+            }
+        }
+        $startPage = [string] (Get-OptionalProperty -InputObject $postBuild -Name 'startPage' -Default '')
+        if ($startPage) {
+            $startHost = ([uri] $startPage).Host
+            $sites = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $config -Name 'edge') -Name 'allowedSites' -Default @())
+            if ($sites -notcontains $startHost) {
+                $problems.Add("postBuild.startPage: de host '$startHost' staat niet in edge.allowedSites. Het profiel van de test-VM zou ongeldig zijn.")
+            }
         }
     }
 
@@ -584,6 +617,227 @@ function New-ImageBuildParameters {
     }
 }
 
+# --- De teststap na de build (sectie postBuild van de configuratie) ---
+
+# De sectie appControl komt van een andere bijdrage. Staat ze er niet, dan geldt audit.
+function Get-AppControlMode {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Config
+    )
+
+    $section = Get-OptionalProperty -InputObject $Config -Name 'appControl'
+    $mode = Get-OptionalProperty -InputObject $section -Name 'mode'
+    if ($null -eq $mode -or [string]::IsNullOrWhiteSpace([string] $mode)) {
+        return [pscustomobject]@{ Mode = 'audit'; FromConfig = $false }
+    }
+    if ($mode -cnotin 'audit', 'enforced') {
+        throw "appControl.mode is audit of enforced, niet '$mode'."
+    }
+    return [pscustomobject]@{ Mode = [string] $mode; FromConfig = $true }
+}
+
+function Get-PostBuildSettings {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Config
+    )
+
+    $section = Get-OptionalProperty -InputObject $Config -Name 'postBuild'
+    $galleries = @(Get-OptionalProperty -InputObject $section -Name 'galleries' -Default @())
+    if ($galleries.Count -eq 0) {
+        $galleries = @($Config.galleries[0].name)
+    }
+    return [pscustomobject]@{
+        Enabled = (Get-OptionalProperty -InputObject $section -Name 'enabled' -Default $false) -eq $true
+        Galleries = @($galleries | ForEach-Object { [string] $_ })
+        VmSize = [string] (Get-OptionalProperty -InputObject $section -Name 'vmSize' -Default 'Standard_D4s_v5')
+        FirstBootTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $section -Name 'firstBootTimeoutMinutes' -Default 30)
+        EntraJoin = (Get-OptionalProperty -InputObject $section -Name 'entraJoin' -Default $true) -ne $false
+        StartPage = [string] (Get-OptionalProperty -InputObject $section -Name 'startPage' -Default '')
+    }
+}
+
+# Een harde grens: de build-VM en de test-VM's van een run samen blijven binnen het maximum van een proef.
+function Assert-VmBudget {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int] $TestVmCount,
+
+        [int] $BuildVmCount = 1,
+
+        [int] $Limit = $script:MaxVmsPerRun
+    )
+
+    $planned = $BuildVmCount + $TestVmCount
+    if ($planned -gt $Limit) {
+        throw "Deze run zou $planned VM's aanmaken ($BuildVmCount build-VM en $TestVmCount test-VM's). Een proef maakt hoogstens $Limit VM's aan."
+    }
+    return $planned
+}
+
+# Het testprofiel komt uit de configuratie: de pakketten, de id's van hun startbestanden en de sites van Edge.
+function New-PostBuildProfile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Config,
+
+        [string] $RepositoryRoot = $script:ImageBuildRepositoryRoot
+    )
+
+    $settings = Get-PostBuildSettings -Config $Config
+    $apps = [System.Collections.Generic.List[string]]::new()
+    foreach ($pack in $Config.packs) {
+        $packFile = Join-Path $RepositoryRoot "image\packs\$pack\pack.json"
+        if (-not (Test-Path -LiteralPath $packFile -PathType Leaf)) {
+            throw "Pakket $pack heeft geen pack.json, dus er is geen testprofiel te maken."
+        }
+        $description = Get-Content -LiteralPath $packFile -Raw | ConvertFrom-Json
+        foreach ($start in @(Get-OptionalProperty -InputObject $description -Name 'startFiles' -Default @())) {
+            $id = [string] (Get-OptionalProperty -InputObject $start -Name 'id' -Default '')
+            if ($id -and -not $apps.Contains($id)) {
+                $apps.Add($id)
+            }
+        }
+    }
+    $profile = [ordered]@{
+        schemaVersion = 1
+        profileId = 'posttest'
+        packs = @($Config.packs)
+        apps = @($apps)
+        sites = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $Config -Name 'edge') -Name 'allowedSites' -Default @())
+    }
+    if ($settings.StartPage) {
+        $profile['startPage'] = $settings.StartPage
+    }
+    $json = ConvertTo-Json -InputObject $profile -Depth 5 -Compress
+    $check = Test-JsonAgainstSchema -Json $json -SchemaFile (Join-Path $script:ImageBuildImageRoot 'schemas\profile.schema.json')
+    if (-not $check.Valid) {
+        throw "Het testprofiel volgt profile.schema.json niet. $(@($check.Errors)[0])"
+    }
+    return [pscustomobject]@{ Profile = $profile; Json = $json }
+}
+
+# Een willekeurig wachtwoord met kleine letters, hoofdletters, cijfers en een van - _ . (drie van de vier soorten is de eis van Azure).
+function New-TestVmPassword {
+    [CmdletBinding()]
+    param(
+        [ValidateRange(16, 120)]
+        [int] $Length = 32
+    )
+
+    $classes = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '-_.')
+    $all = -join $classes
+    $random = [System.Security.Cryptography.RandomNumberGenerator]
+    $chars = [System.Collections.Generic.List[char]]::new()
+    foreach ($class in $classes) {
+        $chars.Add($class[$random::GetInt32($class.Length)])
+    }
+    while ($chars.Count -lt $Length) {
+        $chars.Add($all[$random::GetInt32($all.Length)])
+    }
+    for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+        $j = $random::GetInt32($i + 1)
+        $swap = $chars[$i]
+        $chars[$i] = $chars[$j]
+        $chars[$j] = $swap
+    }
+    return -join $chars
+}
+
+# Eén test-VM per gallery uit postBuild.galleries, in de eerste doelregio van die gallery.
+function Get-TestVmPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Config,
+
+        [Parameter(Mandatory)]
+        [object] $Settings
+    )
+
+    $plans = [System.Collections.Generic.List[object]]::new()
+    $index = 0
+    foreach ($name in $Settings.Galleries) {
+        $index++
+        $gallery = @($Config.galleries | Where-Object { $_.name -ieq $name }) | Select-Object -First 1
+        if ($null -eq $gallery) {
+            throw "postBuild.galleries noemt gallery '$name', maar die staat niet in galleries."
+        }
+        $plans.Add([pscustomobject]@{
+                Index = $index
+                Gallery = [string] $gallery.name
+                GalleryResourceGroup = [string] $gallery.resourceGroup
+                Region = [string] @($gallery.targetRegions)[0].name
+                VmName = "vm-risetest-$index"
+                ComputerName = "risetest$index"
+                NetworkName = "vnet-risetest-$index"
+            })
+    }
+    return @($plans)
+}
+
+# De parameters voor test-vm.bicep. Fase Vm maakt het netwerk en de VM, fase Entra zet de extensie voor de join.
+# Er staan geen ID's in: de resource-ID van de imageversie bouwt het Bicep-bestand zelf.
+function New-TestVmParameters {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Plan,
+
+        [Parameter(Mandatory)]
+        [object] $Settings,
+
+        [Parameter(Mandatory)]
+        [string] $ImageDefinitionName,
+
+        [Parameter(Mandatory)]
+        [string] $ImageVersion,
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary] $Tags,
+
+        [Parameter(Mandatory)]
+        [string] $ProfileJson,
+
+        [AllowEmptyString()]
+        [string] $AdminPassword = '',
+
+        [ValidateSet('Vm', 'Entra')]
+        [string] $Phase = 'Vm'
+    )
+
+    if ($ImageVersion -notmatch '^[0-9]{4}\.[0-9]{1,2}\.[0-9]+$') {
+        throw 'De test-VM gebruikt een exacte imageversie in de vorm jjjj.m.n, nooit latest.'
+    }
+    $parameters = [ordered]@{
+        location = $Plan.Region
+        tags = $Tags
+        vmName = $Plan.VmName
+        computerName = $Plan.ComputerName
+        vmSize = $Settings.VmSize
+        networkName = $Plan.NetworkName
+        galleryResourceGroup = $Plan.GalleryResourceGroup
+        galleryName = $Plan.Gallery
+        imageDefinitionName = $ImageDefinitionName
+        imageVersion = $ImageVersion
+        deployVm = ($Phase -eq 'Vm')
+        joinEntra = ($Phase -eq 'Entra')
+    }
+    if ($Phase -eq 'Vm') {
+        if ([string]::IsNullOrEmpty($AdminPassword)) {
+            throw 'Zonder beheerderswachtwoord maakt de pipeline geen test-VM.'
+        }
+        $parameters['adminPassword'] = $AdminPassword
+        $parameters['profileJson'] = $ProfileJson
+    }
+    return $parameters
+}
+
 function Get-RunCostEstimate {
     [CmdletBinding()]
     param(
@@ -599,15 +853,18 @@ function Get-RunCostEstimate {
     $notes = [System.Collections.Generic.List[string]]::new()
     $vmCount = 0
     $total = [double] 0
+    $networkTotal = [double] 0
     $known = $true
     $measured = $BuildMinutes -gt 0
     $items = [System.Collections.Generic.List[object]]::new()
     if ($BuildStarted) {
         $minutes = if ($measured) { $BuildMinutes } else { [double] $script:AssumedBuildMinutes }
-        $items.Add(@{ Role = 'build-VM'; Size = $BuildVmSize; Minutes = $minutes })
+        $items.Add(@{ Role = 'build-VM'; Size = $BuildVmSize; Minutes = $minutes; NetworkMinutes = [double] 0 })
     }
     foreach ($vm in $TestVms) {
-        $items.Add(@{ Role = 'test-VM'; Size = [string] $vm.Size; Minutes = [double] $vm.Minutes })
+        $vmMinutes = [double] (Get-OptionalProperty -InputObject $vm -Name 'Minutes' -Default 0)
+        $networkMinutes = [double] (Get-OptionalProperty -InputObject $vm -Name 'NetworkMinutes' -Default $vmMinutes)
+        $items.Add(@{ Role = 'test-VM'; Size = [string] (Get-OptionalProperty -InputObject $vm -Name 'Size' -Default ''); Minutes = $vmMinutes; NetworkMinutes = $networkMinutes })
     }
     foreach ($item in $items) {
         $vmCount++
@@ -618,11 +875,14 @@ function Get-RunCostEstimate {
             $known = $false
             $notes.Add("De prijs van $($item.Size) is niet bekend; de kosten van de $($item.Role) staan niet in het totaal.")
         }
+        $networkTotal += ($script:NatGatewayHourlyEur + $script:PublicIpHourlyEur) * ($item.NetworkMinutes / 60.0)
     }
     $basis = if ($vmCount -eq 0) { 'geen VM aangemaakt' } elseif ($BuildStarted -and -not $measured) { 'aanname: 2 uur voor de build-VM' } else { 'gemeten duur' }
     return [pscustomobject]@{
         VmCount = $vmCount
-        Eur = [math]::Round($total, 2)
+        Eur = [math]::Round($total + $networkTotal, 2)
+        VmEur = [math]::Round($total, 2)
+        NetworkEur = [math]::Round($networkTotal, 2)
         PriceComplete = $known
         Basis = $basis
         Notes = @($notes)
