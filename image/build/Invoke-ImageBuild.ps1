@@ -464,7 +464,8 @@ function New-BuildSummaryLine {
         $lines.Add('- Welke acties de run echt gebruikte, staat in de lijst uit het activiteitenlogboek hieronder. Of de groep verdwijnt als het sjabloon wordt verwijderd, meet de opruimstap.')
     }
     if (@($Facts.Locks).Count -gt 0) {
-        $lines.Add('- Sloten op de resource groups van de galleries en van het bouwnetwerk, alleen gelezen (de pipeline maakt of verwijdert nooit een slot; geen sloten is geen fout):')
+        $lockScope = if ($method -eq 'vm') { 'van de galleries' } else { 'van de galleries en van het bouwnetwerk' }
+        $lines.Add("- Sloten op de resource groups $lockScope, alleen gelezen (de pipeline maakt of verwijdert nooit een slot; geen sloten is geen fout):")
         foreach ($line in @(Format-AzLockLine -Summary @($Facts.Locks))) { $lines.Add("  $line") }
     }
     foreach ($warning in @($Facts.Warnings)) { $lines.Add("- Waarschuwing: $warning") }

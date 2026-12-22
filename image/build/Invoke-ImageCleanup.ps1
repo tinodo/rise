@@ -168,15 +168,19 @@ function New-CleanupSummaryLine {
         foreach ($left in @($item.Remaining)) { $lines.Add("- NIET opgeruimd: $left") }
     }
     $failed = @($Outcome | ForEach-Object { @($_.Remaining) } | Where-Object { $_ })
+    $anyTemplate = @($Outcome | ForEach-Object { @($_.Templates) } | Where-Object { $_ }).Count -gt 0
     if ($Outcome.Count -gt 0) {
-        $lines.Add("- Opruimen van sjabloon, Container Instance en IT_-groep: $(if ($failed.Count -eq 0 -and -not $blocked) { 'geslaagd' } else { 'NIET geslaagd' })")
-        $anyTemplate = @($Outcome | ForEach-Object { @($_.Templates) } | Where-Object { $_ }).Count -gt 0
+        $what = if ($anyTemplate) { 'sjabloon, Container Instance en IT_-groep' } else { 'de VM''s en de resource group van de run' }
+        $lines.Add("- Opruimen van ${what}: $(if ($failed.Count -eq 0 -and -not $blocked) { 'geslaagd' } else { 'NIET geslaagd' })")
         if (-not $anyTemplate) {
             $lines.Add('- Er stond geen Image Builder-sjabloon in de groep (zo hoort het bij de bouwmethode vm, zonder sjabloon, Container Instance en IT_-groep): opruimen betekent hier de VM''s en de resource group van de run.')
         }
     }
-    if ($blocked -or $failed.Count -gt 0) {
+    if (($blocked -or $failed.Count -gt 0) -and $anyTemplate) {
         $lines.Add('- Een slot op de resource group van het bouwnetwerk kan het opruimen van de Container Instance blokkeren. Dat staat niet in de documentatie. De rol van de pipeline kan geen sloten verwijderen. Zie de melding van de mislukte actie hieronder.')
+    }
+    elseif ($failed.Count -gt 0) {
+        $lines.Add('- De groep van de run, met de bouw-VM en zijn schijf, staat nog. Dat kost geld. De workflow heeft een mode cleanup die groepen met de tags van dit project verwijdert zodra ze ouder zijn dan het ingestelde aantal uren; verwijder de groep anders in de Azure-portal. Zie de melding van de mislukte actie hieronder.')
     }
     foreach ($text in $Note) { $lines.Add("- $text") }
     $actions = @(Get-AzSafeRoleAction)

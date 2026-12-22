@@ -421,6 +421,21 @@ function Assert-Failure {
     Assert-True ($captured.Error -match $Pattern) "$Message (fout '$($captured.Error)' past niet op '$Pattern')"
 }
 
+# Een hele run via Invoke-ImageBuildMain met de nep-az en de VM-simulator. Geeft de samenvatting, het log en de fout.
+function Invoke-VmRun {
+    param([Parameter(Mandatory)] [string] $Name, [hashtable] $Option = @{}, [string] $Config = 'image/config/rise-test.json', [ValidateSet('build', 'check')] [string] $Mode = 'build')
+
+    $summaryFile = Join-Path $work "summary-$Name.md"
+    $env:GITHUB_STEP_SUMMARY = $summaryFile
+    Reset-AzSafeState
+    New-VmFake -Options $Option
+    Set-FakeAz
+    $context = New-VmContext -Config $Config -Directory $Name
+    $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context -Mode $Mode }
+    $summary = if (Test-Path -LiteralPath $summaryFile) { Get-Content -LiteralPath $summaryFile -Raw } else { '' }
+    return [pscustomobject]@{ Summary = $summary; Output = $captured.Output; Error = $captured.Error; Directory = (Join-Path $work $Name) }
+}
+
 try {
     $script:Repo = New-VmFixture
 
@@ -948,6 +963,79 @@ try {
         New-VmFake -Options @{ Generation = 'V1' }
         Set-FakeAz
         Assert-Failure -Action { Get-MarketplaceImageVersion -Windows $versionConfig.windows -Location 'westeurope' } 'geen Gen2' 'een Gen1-image'
+    }
+
+    # --- De hele run via de orchestrator ---
+
+    $postPack = @(Read-PostPackStep -RepositoryRoot $script:Repo -Repository 'tinodo/rise' -CommitSha $sha)
+    $expectedSteps = New-ImageBuildParameters -Config $versionConfig -RunId '1234567890' -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest `
+        -PayloadScriptSha256 ('b' * 64) -PostPackSteps $postPack -VmScripts $versionScripts -Now $baseTime
+
+    Invoke-ImageTest -Name 'Run (vm): de hele build zonder Image Builder en zonder opslag, stappen in de volgorde van besluit 13, de VM weg voor de metadata, geen ID''s of wachtwoord' -Action {
+        $run = Invoke-VmRun -Name 'ok'
+        Assert-Equal '' $run.Error 'de build slaagt'
+        $calls = @($script:Calls)
+        Assert-Equal 0 @($calls | Where-Object { $_ -like 'image builder*' }).Count 'geen opdracht voor Image Builder'
+        Assert-Equal 0 @($script:CallArgs | Where-Object { (@($_) -join ' ') -match '(?i)storage|blob|--script-uri|--output-blob-uri|--error-blob-uri|file share' }).Count 'geen opdracht met een opslagonderdeel of een URL voor een Run Command'
+
+        $names = @($script:Vm.Deployments | ForEach-Object { $_.Name })
+        Assert-Equal 3 $names.Count 'drie uitrollen: twee galleries en de bouw-VM'
+        Assert-True ($names -contains 'rise-buildvm-1234567890') 'de bouw-VM'
+        Assert-True (@($names | Where-Object { $_ -match 'aibnet|template' }).Count -eq 0) 'geen bouwnetwerk en geen sjabloon'
+        $buildDeployment = @($script:Vm.Deployments | Where-Object { $_.Name -eq 'rise-buildvm-1234567890' })[0]
+        Assert-Equal $runGroup $buildDeployment.Group 'de bouw-VM staat in de groep van de run'
+        Assert-Equal '26200.7462.251207' $buildDeployment.Parameters.imageVersion.value 'met de exacte versie van de Marketplace'
+        Assert-Equal 3 @($calls | Where-Object { $_ -eq 'deployment group validate' }).Count 'elke uitrol is eerst gevalideerd'
+
+        $firstGroupCreate = [array]::IndexOf($calls, 'group create')
+        $shown = @(for ($i = 0; $i -lt $firstGroupCreate; $i++) { if ($calls[$i] -eq 'group show') { Get-OptionValue -Arguments $script:CallArgs[$i] -Name '--name' } })
+        Assert-True (($shown | Sort-Object) -join ',' -eq 'rg-rise-gallery-primary,rg-rise-gallery-standby') 'alleen de groepen van de galleries worden gecontroleerd; er is geen bouwnetwerk'
+        Assert-Equal 2 @($calls | Where-Object { $_ -eq 'provider show' }).Count 'twee providers: Compute en Network'
+        $order = @('group create', 'vm image show', 'deployment group create', 'vm get-instance-view', 'vm run-command create', 'vm deallocate', 'vm generalize', 'sig image-version create', 'vm delete', 'sig image-version update')
+        $at = -1
+        foreach ($command in $order) {
+            $next = [array]::IndexOf($calls, $command, $at + 1)
+            Assert-True ($next -gt $at) "$command komt na de vorige stap van de volgorde"
+            $at = $next
+        }
+        $lastCreate = [array]::LastIndexOf($calls, 'sig image-version create')
+        Assert-True ([array]::IndexOf($calls, 'vm delete', $lastCreate) -gt $lastCreate) 'de bouw-VM gaat weg nadat de laatste versie is gemaakt en voor de metadata'
+
+        $expectedLabels = [System.Collections.Generic.List[string]]::new()
+        foreach ($step in @($expectedSteps.Steps) + @($expectedSteps.CaptureSteps)) {
+            switch ([string] $step['type']) {
+                'WindowsUpdate' { $expectedLabels.Add('windows-update, pass 1'); $expectedLabels.Add('windows-update, pass 2') }
+                'WindowsRestart' { }
+                default { $expectedLabels.Add([string] $step['name']) }
+            }
+        }
+        $executed = @($script:Vm.Executed | Where-Object { $_ -ne 'boottijd' -and $_ -notlike 'mappen van extensies*' })
+        Assert-Equal ($expectedLabels -join ' > ') ($executed -join ' > ') 'de Run Commands volgen de stappen van het Bicep-sjabloon, daarna Prepare-Capture'
+        foreach ($tail in 'install-shell', 'build-policy', 'install-first-boot', 'lockdown') {
+            Assert-True (($executed -join ' ') -match $tail.Substring(0, 5)) "de stap na de pakketten $tail draait"
+        }
+        $restartSteps = @(@($expectedSteps.Steps) | Where-Object { [string] $_['type'] -eq 'WindowsRestart' }).Count
+        Assert-Equal ($restartSteps + 1) $script:Vm.Restarts 'de herstarten van de stappen en een herstart na de eerste Windows Update-pas'
+        Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes 'elke Run Command is na het lezen verwijderd'
+        Assert-Equal 0 @($script:Vm.RunCommands.Keys).Count 'er staat er geen meer op de VM'
+        Assert-True ($script:Vm.ScriptTexts.Count -eq $script:Vm.RunCreates -and (@($script:Vm.ScriptTexts | Where-Object { $_ -match '(?i)core\.windows\.net|sig=|blob' }).Count -eq 0)) 'geen script wijst naar opslag'
+        Assert-True (-not $script:Vm.Exists) 'de bouw-VM is verwijderd'
+
+        $summary = $run.Summary
+        Assert-True ($summary -match 'RISE-BUDGET vms=1 eur=\d+\.\d\d') 'de telling voor het gedeelde budget'
+        Assert-True ($summary.Contains('2026.12.2') -and $summary.Contains('26200.7462.251207')) 'de versie en de exacte versie van de bron'
+        Assert-True ($summary -match 'Bouwmethode \| vm') 'de bouwmethode'
+        Assert-True ($summary -notmatch 'Naam van de staging|IT_rg|Resources in de staging') 'geen gegevens van een staging-groep'
+        Assert-True ($summary -match 'Run Commands: \d+, elk na het lezen verwijderd') 'de notitie over de Run Commands'
+        Assert-True ($summary -match 'Versie in rise_exam_primary \| 2026\.12\.2 \(Succeeded\)' -and $summary -match 'Versie in rise_exam_standby \| 2026\.12\.2 \(Succeeded\)') 'beide versies'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) 'geen ID''s in de samenvatting en het log'
+        $password = $script:Vm.Passwords[0]
+        Assert-True ($password.Length -ge 24) 'er was een willekeurig wachtwoord'
+        Assert-True (-not ($summary + $run.Output).Contains($password)) 'het wachtwoord staat niet in de samenvatting en het log'
+        $leftover = @(Get-ChildItem -LiteralPath $run.Directory -Recurse -File -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw).Contains($password) })
+        Assert-Equal 0 $leftover.Count 'het wachtwoord staat in geen bestand in de werkmap'
+        $metadata = @($script:CallArgs | Where-Object { $_ -contains 'update' -and ($_ -join ' ') -match 'endOfLifeDate' })
+        Assert-Equal 2 $metadata.Count 'een einddatum per gallery'
     }
 }
 finally {
