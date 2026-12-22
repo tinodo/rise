@@ -113,7 +113,8 @@ Invoke-ImageTest -Name 'Live: verweesde profielen van het vastleggen: de echte l
             'SKIP: Windows telt een nagemaakte invoer in ProfileList niet als profiel; het echte verwijderen is hier niet te toetsen' | Out-Host
         }
         else {
-            $mine = @(Get-RiseCaptureLeftoverProfile | Where-Object { $_.Sid -eq $sid })
+            $all = Get-RiseCaptureLeftoverProfile
+            $mine = @($all | Where-Object { $_.Sid -eq $sid })
             Assert-Equal 1 $mine.Count 'het nagemaakte profiel wordt gevonden'
             Assert-Equal 'profile' $mine[0].Source 'als profiel'
             Assert-True (-not $mine[0].Loaded) 'niet geladen'
