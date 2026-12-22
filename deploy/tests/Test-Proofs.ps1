@@ -1014,6 +1014,31 @@ Invoke-RiseTest -Name 'Proof: de rondes leggen een weigering vast, plannen opnie
         -Message 'de samenvatting bevat geen ID'
 }
 
+Invoke-RiseTest -Name 'Proof: de kostenraming telt ook VM''s die korter dan een uur bestaan' -Action {
+    $created = [pscustomobject]@{ Status = 'geslaagd'; PricePerHour = [decimal] 0.24 }
+    $refused = [pscustomobject]@{ Status = 'mislukt'; PricePerHour = [decimal] 5 }
+    $round = [pscustomobject]@{
+        StartedUtc = [datetime]::UtcNow.AddMinutes(-30)
+        Results = @($created, $created, $refused)
+    }
+    $estimate = Get-ProofCostEstimate -Rounds @($round) -EndUtc ([datetime]::UtcNow)
+    Assert-True -Condition ($estimate -ge 0.23 -and $estimate -le 0.25) `
+        -Message "twee VM's van 0,24 USD per uur, een half uur, kosten ongeveer 0,24 USD (kreeg $estimate)"
+    $short = [pscustomobject]@{
+        StartedUtc = [datetime]::UtcNow.AddMinutes(-5)
+        Results = @($created, $created)
+    }
+    $shortEstimate = Get-ProofCostEstimate -Rounds @($short) -EndUtc ([datetime]::UtcNow)
+    Assert-True -Condition ($shortEstimate -ge 0.03 -and $shortEstimate -le 0.05) `
+        -Message "twee VM's, vijf minuten, kosten ongeveer 0,04 USD, niet 0 (kreeg $shortEstimate)"
+    $notStarted = [pscustomobject]@{
+        StartedUtc = [datetime]::UtcNow.AddMinutes(5)
+        Results = @($created)
+    }
+    Assert-True -Condition ((Get-ProofCostEstimate -Rounds @($notStarted) -EndUtc ([datetime]::UtcNow)) -eq 0) `
+        -Message 'een ronde die nog niet begon kost niets'
+}
+
 Invoke-RiseTest -Name 'Proof: de rondes stoppen bij een plan dat niet past, bij beleid en boven de grens' -Action {
     Reset-ProofFake
     $root = Get-TestRuntimePath -Name 'rounds-stop'

@@ -508,8 +508,9 @@ function Format-ProofSummary {
     $verdict = if ($State.Passed) { 'GESLAAGD' } else { 'NIET GESLAAGD' }
     $lines.Add(
         "**Uitkomst: $verdict.** $ready van de $required gevraagde VM's stonden klaar " +
-        "na $(@($State.Rounds).Count) ronde(n). Geraamde kosten: " +
-        "$($State.EstimatedCost.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)) USD.")
+        "na $(@($State.Rounds).Count) ronde(n). Geraamde kosten: hoogstens " +
+        "$($State.EstimatedCost.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)) USD " +
+        "(de VM's tellen tot het opruimen klaar was).")
     $lines.Add('')
     $lines.Add('## Eisen en netwerken')
     $lines.Add('')
@@ -1475,10 +1476,16 @@ function Get-ProofCostEstimate {
     )
 
     # A VM that was created costs its hourly price from the start of its round
-    # until the cleanup begins. A refused VM costs nothing.
+    # until the end given by the caller (the proof gives the end of the
+    # cleanup, so the estimate is an upper bound). A refused VM costs nothing.
+    # [math]::Max(0, 0.08) picks the integer overload and returns 0, so the
+    # hours are clamped with a comparison.
     $total = [decimal] 0
     foreach ($round in $Rounds) {
-        $hours = [math]::Max(0, ($EndUtc - $round.StartedUtc).TotalHours)
+        $hours = ($EndUtc - $round.StartedUtc).TotalHours
+        if ($hours -lt 0) {
+            $hours = 0
+        }
         foreach ($result in @($round.Results)) {
             if ($result.Status -eq 'geslaagd') {
                 $total += [decimal] $result.PricePerHour * [decimal] $hours

@@ -342,9 +342,7 @@ catch {
     Write-ProofLog ('Fout: ' + $_.Exception.Message)
 }
 finally {
-    $endUtc = [datetime]::UtcNow
     try {
-        $state.EstimatedCost = Get-ProofCostEstimate -Rounds @($state.Rounds) -EndUtc $endUtc
         Write-ProofLog '== Opruimen'
         $everything = @(
             @(
@@ -366,6 +364,13 @@ finally {
     catch {
         $failed = $true
         $state.Cleanup = 'Het opruimen is mislukt: ' + (Protect-RiseText -Text $_.Exception.Message)
+    }
+    try {
+        # An upper bound: the VMs count until the cleanup was finished.
+        $state.EstimatedCost = Get-ProofCostEstimate -Rounds @($state.Rounds) -EndUtc ([datetime]::UtcNow)
+    }
+    catch {
+        $state.Notes.Add('De kostenraming kon niet worden gemaakt.')
     }
     $state.Passed = (-not $failed) -and
         $state.ReadyVms -ge $RequiredVms -and
