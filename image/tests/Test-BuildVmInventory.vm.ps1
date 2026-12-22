@@ -141,6 +141,39 @@ Invoke-ImageTest -Name 'Vergelijking: werk van Windows zelf en opgegeven paden w
     Assert-True $ignored.Ok 'een opgegeven pad telt niet mee'
 }
 
+Invoke-ImageTest -Name 'Vergelijking: de VM-agent en de extensies van Azure worden genegeerd, wat er net naast zit en het tijdelijke account van sysprep niet' -Action {
+    $before = New-Snapshot
+    $agent = New-Snapshot -Items @{
+        Services = @(
+            'WindowsAzureGuestAgent|Auto|"C:\WindowsAzure\GuestAgent_2.7.1\WindowsAzureGuestAgent.exe"',
+            'WindowsAzureTelemetryService|Auto|"C:\WindowsAzure\GuestAgent_2.7.1\WindowsAzureTelemetryService.exe"',
+            'RdAgent|Auto|"C:\WindowsAzure\GuestAgent_2.7.1\RdAgent.exe"'
+        )
+        Executables = @(
+            'dir:C:\Packages', 'dir:C:\Packages\Plugins\Vendor.Ext', 'exe:C:\Packages\Plugins\Vendor.Ext\1.0\run.exe|9',
+            'dir:C:\WindowsAzure', 'exe:C:\WindowsAzure\GuestAgent_2.7.1\agent.exe|9',
+            'dir:C:\ProgramData\GuestConfig', 'exe:C:\ProgramData\GuestConfig\bin\gc.exe|9'
+        )
+    }
+    $ok = Compare-RiseInventory -Before $before -After $agent -Declares (New-Declares)
+    Assert-True $ok.Ok 'de VM-agent en wat de extensies in hun mappen zetten, telt niet mee'
+    Assert-Equal 0 @($ok.Changes).Count 'ook niet als genoemde wijziging'
+
+    $other = New-Snapshot -Items @{
+        Services = @(
+            'AzureMonitorAgent|Auto|"C:\Packages\Plugins\Microsoft.Azure.Monitor.AzureMonitorWindowsAgent\1.0\agent.exe"',
+            'EvilSvc|Auto|C:\Program Files\Evil\evil.exe', 'Tools|Auto|C:\Tools\Packages\x.exe',
+            'RdAgentEvil|Auto|C:\x.exe', 'WindowsAzureGuestAgentX|Auto|C:\x.exe'
+        )
+        Executables = @('dir:C:\PackagesExtra', 'exe:C:\Packages.exe|3', 'exe:C:\WindowsAzureX\a.exe|1', 'exe:C:\ProgramData\GuestConfigX\a.exe|1', 'exe:D:\Tools\Packages\a.exe|1')
+        LocalUsers = @('user:rise-sysprep|True', 'admin:rise-sysprep')
+    }
+    $result = Compare-RiseInventory -Before $before -After $other -Declares (New-Declares)
+    Assert-True (-not $result.Ok) 'wat er net naast zit, blijft zichtbaar'
+    Assert-Equal 12 @($result.Undeclared).Count 'vijf diensten, vijf programmamappen en het tijdelijke account (gebruiker en beheerder)'
+    Assert-Equal 2 @($result.Undeclared | Where-Object { $_.Category -eq 'LocalUsers' }).Count 'het account rise-sysprep wordt niet genegeerd'
+}
+
 Invoke-ImageTest -Name 'Echte providers: lezen de machine zonder iets te veranderen en geven tekst terug' -Action {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $snapshot = Get-RiseInventory

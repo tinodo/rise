@@ -34,12 +34,23 @@ $script:RiseCategoryLabel = @{
 
 # Werk van Windows zelf dat tijdens een build verschijnt en geen pakket is. Dit is een eerste inschatting,
 # niet gemeten op een echte build-VM.
+# Ook de VM-agent van Azure en de extensies die Azure op de build-VM zet (bijvoorbeeld door een beleid van de tenant) zijn
+# geen pakket: de mappen C:\Packages, C:\WindowsAzure en C:\ProgramData\GuestConfig en de diensten van de VM-agent
+# WindowsAzureGuestAgent, WindowsAzureTelemetryService en RdAgent. Een extensie die beleid zet laat de build zo niet mislukken.
+# De orchestrator verwijdert de extensies voor sysprep (Prepare-Capture.ps1 controleert dat). Een dienst met een andere naam
+# (van een extensie) en het tijdelijke account van Prepare-Capture.ps1 horen hier niet: ze blijven zichtbaar.
+# Alleen de mappen zelf en wat eronder staat tellen: C:\Packages.exe of C:\PackagesX valt er niet onder.
 $script:RiseInventoryIgnore = @{
     ScheduledTasks = @(
         '^\\Microsoft\\Windows\\(WindowsUpdate|UpdateOrchestrator|WaaSMedic|Servicing|Windows Defender|Application Experience|SoftwareProtectionPlatform)\\'
     )
     Executables = @(
-        '^exe:[A-Za-z]:\\ProgramData\\Microsoft\\Windows Defender\\'
+        '^exe:[A-Za-z]:\\ProgramData\\Microsoft\\Windows Defender\\',
+        '^(dir|exe):[A-Za-z]:\\(Packages|WindowsAzure)(\\|$|\|)',
+        '^(dir|exe):[A-Za-z]:\\ProgramData\\GuestConfig(\\|$|\|)'
+    )
+    Services = @(
+        '^(WindowsAzureGuestAgent|WindowsAzureTelemetryService|RdAgent)\|'
     )
 }
 
