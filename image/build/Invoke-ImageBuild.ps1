@@ -388,7 +388,7 @@ function New-BuildSummaryLine {
     $lines.Add('|---|---|')
     $lines.Add("| Resultaat | $(if ($Facts.Error) { 'mislukt' } else { 'gelukt' }) |")
     $lines.Add("| Configuratie | $($Facts.Config) |")
-    $lines.Add("| Bouwmethode | $(if ($method -eq 'vm') { 'vm: eigen bouw-VM met Run Command, zonder Image Builder en zonder enig opslagonderdeel' } else { 'aib: Azure VM Image Builder' }) |")
+    $lines.Add("| Bouwmethode | $(if ($method -eq 'vm') { 'vm: eigen bouw-VM met Run Command, zonder Image Builder en zonder opslagonderdeel van ons' } else { 'aib: Azure VM Image Builder' }) |")
     $lines.Add("| $(if ($method -eq 'vm') { 'Regio van de bouw-VM' } else { 'Regio van het sjabloon' }) | $($Facts.Location) |")
     $lines.Add("| Netwerk | $($Facts.NetworkMode) |")
     $lines.Add("| Staat van de run | $($Facts.RunState) $($Facts.RunSubState) |")

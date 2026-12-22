@@ -430,7 +430,7 @@ Invoke-ImageTest -Name 'Bicep: de bouw-VM is Gen2 zonder Trusted Launch, zonder 
     Assert-True ($testVm -match "securityType: 'TrustedLaunch'" -and $testVm -match 'secureBootEnabled: true' -and $testVm -match 'vTpmEnabled: true') 'de test-VM blijft een Trusted Launch-VM met Secure Boot en vTPM'
 }
 
-Invoke-ImageTest -Name 'Bicep: de bouwmethode vm heeft geen enkel opslagonderdeel (account, blob, SAS, bestandsshare, private endpoint)' -Action {
+Invoke-ImageTest -Name 'Bicep: de bouwmethode vm heeft geen opslagonderdeel van ons (account, blob, SAS, bestandsshare, private endpoint)' -Action {
     $forbidden = '(?i)Microsoft\.Storage|storageAccounts|\bblob|\bsas\b|fileshare|privateEndpoint|storageUri|scriptUri|outputBlobUri|errorBlobUri|stagingResourceGroup'
     foreach ($name in 'build-vm', 'gallery', 'test-vm') {
         $text = (Get-Content -LiteralPath (Join-Path $bicepDirectory "$name.bicep") | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"

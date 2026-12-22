@@ -125,7 +125,7 @@ function Get-OptionalProperty {
 }
 
 # De bouwmethode van een build. vm (standaard) bouwt op een eigen bouw-VM die de pipeline met Run Command aanstuurt, zonder
-# enig opslagonderdeel. aib gebruikt Azure VM Image Builder (sjabloon, Container Instance, staging-groep en opslagaccount).
+# opslagonderdeel van ons. aib gebruikt Azure VM Image Builder (sjabloon, Container Instance, staging-groep en opslagaccount).
 function Get-BuildMethod {
     [CmdletBinding()]
     param(

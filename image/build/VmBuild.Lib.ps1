@@ -1249,7 +1249,7 @@ function New-VmImageVersion {
             throw "De doelregio's van gallery $($gallery.name) bevatten de regio van de bouw-VM ($($Session.Location)) niet. Learn: de thuisregio van de bron moet in --target-regions staan."
         }
         $extraRegions = [System.Collections.Generic.List[string]]::new()
-        $isSource = $index -lt $galleries.Count
+        $isSource = ($index -eq 1) -and ($galleries.Count -gt 1)
         if ($index -eq 1) {
             for ($next = 1; $next -lt $galleries.Count; $next++) {
                 $laterLocation = [string] @(@($Parameters.Galleries)[$next].Parameters.location)[0]

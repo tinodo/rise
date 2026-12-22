@@ -1237,6 +1237,25 @@ function Remove-Item {
         for ($i = $wideAt + 1; $i -lt $script:Vm.VersionArgs[0].Count -and $script:Vm.VersionArgs[0][$i] -notlike '--*'; $i++) { $wideRegions += [string] $script:Vm.VersionArgs[0][$i] }
         Assert-Equal 'westeurope=1,swedencentral=1,northeurope=1' ($wideRegions -join ',') 'de eerste versie heeft een replica in elke doelregio van de tweede gallery, zonder dubbelen en met de eigen aantallen van de eerste gallery'
 
+        # Drie galleries: alleen de eerste versie is een bron, de tweede en de derde komen allebei uit die eerste versie.
+        New-VmFake
+        Set-FakeAz
+        $script:Vm.Generalized = $true
+        $three = & $newParameters
+        $three.Galleries = @($three.Galleries) + @([pscustomobject]@{ Name = 'rise_exam_third'; ResourceGroup = 'rg-rise-gallery-third'; Parameters = [ordered]@{ location = 'northeurope' } })
+        $three.TargetGalleries = @($three.TargetGalleries) + @([ordered]@{ name = 'rise_exam_third'; resourceGroup = 'rg-rise-gallery-third'; targetRegions = @([ordered]@{ name = 'northeurope'; replicaCount = 1 }) })
+        $threeSink = [System.Collections.Generic.List[object]]::new()
+        New-VmImageVersion -Session (New-Session) -Parameters $three -ImageDefinition 'rise-win11-exam' -ExcludeFromLatest $true -WaitMinutes 30 -Sink $threeSink
+        Assert-Equal 3 $threeSink.Count 'drie versies'
+        $threeCreates = @($script:Vm.VersionArgs)
+        Assert-True ($threeCreates[0] -contains '--virtual-machine') 'de eerste komt uit de VM'
+        foreach ($copy in @($threeCreates[1], $threeCreates[2])) {
+            Assert-True (($copy -contains '--image-version') -and ((Get-OptionValue -Arguments $copy -Name '--image-version') -match 'rise_exam_primary')) 'de tweede en de derde komen uit de eerste versie'
+        }
+        $threeRegions = @(); $threeAt = [array]::IndexOf($threeCreates[0], '--target-regions')
+        for ($i = $threeAt + 1; $i -lt $threeCreates[0].Count -and $threeCreates[0][$i] -notlike '--*'; $i++) { $threeRegions += [string] $threeCreates[0][$i] }
+        Assert-Equal 'westeurope=1,swedencentral=1,northeurope=1' ($threeRegions -join ',') 'de eerste versie heeft een replica in de regio van elke latere gallery'
+
         $ok = [pscustomobject]@{ Provisioning = 'Succeeded'; Replication = 'Completed'; Regions = @{ westeurope = 'Completed'; swedencentral = 'Completed' } }
         Assert-True (Get-AzImageVersionVerdict -State $ok -TargetRegion @('westeurope', 'swedencentral')).Ok 'alle regio''s Completed'
         $half = [pscustomobject]@{ Provisioning = 'Succeeded'; Replication = 'InProgress'; Regions = @{ westeurope = 'Completed'; swedencentral = 'Replicating' } }

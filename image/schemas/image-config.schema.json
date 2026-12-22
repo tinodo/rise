@@ -20,7 +20,7 @@
   "properties": {
     "schemaVersion": { "enum": [1] },
     "buildMethod": {
-      "description": "vm (standaard): de pipeline bouwt op een eigen bouw-VM en stuurt die aan met Run Command, zonder Image Builder en zonder enig opslagonderdeel; de sectie network is dan niet nodig. aib: Azure VM Image Builder (sjabloon, Container Instance, staging-groep en een opslagaccount van de dienst); de sectie network is dan verplicht.",
+      "description": "vm (standaard): de pipeline bouwt op een eigen bouw-VM en stuurt die aan met Run Command, zonder Image Builder en zonder opslagonderdeel van ons (geen opslagaccount, blob, SAS, bestandsshare of private endpoint); de sectie network is dan niet nodig. aib: Azure VM Image Builder (sjabloon, Container Instance, staging-groep en een opslagaccount van de dienst); de sectie network is dan verplicht.",
       "enum": ["vm", "aib"]
     },
     "imageDefinition": {

@@ -1,7 +1,7 @@
 // Bouw-VM voor de bouwmethode zonder Image Builder (buildMethod vm). De pipeline bouwt het image op deze VM met Run Command en
-// legt de VM daarna vast in de galleries. Er is bewust geen enkel opslagonderdeel: geen account, geen container, geen deelbare
-// toegang en geen bestandsshare. De scripts staan in de aanroep van Run Command zelf en de bestanden van RISE haalt de VM op
-// van GitHub, op een vaste commit, met een controlesom.
+// legt de VM daarna vast in de galleries. Er is bewust geen opslagonderdeel van ons: geen account, geen container, geen deelbare
+// toegang en geen bestandsshare. De boot diagnostics zijn de beheerde variant, die Azure zelf beheert. De scripts staan in de
+// aanroep van Run Command zelf en de bestanden van RISE haalt de VM op van GitHub, op een vaste commit, met een controlesom.
 // De VM is een Gen2-VM met het standaard beveiligingstype en bewust GEEN Trusted Launch: er staat geen securityProfile in. Een
 // capture van een Trusted Launch-VM bevat de guest state van de VM, vraagt een imagedefinitie met SecurityType TrustedLaunch en geeft
 // alleen Trusted Launch-VM's (Learn, Trusted launch, "Trusted launch VM images"). Een Gen2-bron zonder Trusted Launch in een
