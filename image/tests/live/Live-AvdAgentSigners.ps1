@@ -36,6 +36,27 @@ function Get-CertificateEkus {
     return @($ekus)
 }
 
+function ConvertFrom-PolicyEkuValue {
+    # In een beleid is een EKU een hexwaarde: type (01), lengte en de DER-bytes van de OID, zoals 010A2B0601040182370A0306.
+    param([Parameter(Mandatory)] [string] $Hex)
+    $bytes = New-Object byte[] ($Hex.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($Hex.Substring(2 * $i, 2), 16) }
+    if ($bytes.Length -lt 3) { return $Hex }
+    $first = [int] $bytes[2]
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add([string] [int] [Math]::Floor($first / 40))
+    $parts.Add([string] ($first % 40))
+    $value = 0
+    for ($i = 3; $i -lt $bytes.Length; $i++) {
+        $value = ($value -shl 7) -bor ([int] $bytes[$i] -band 0x7F)
+        if (([int] $bytes[$i] -band 0x80) -eq 0) {
+            $parts.Add([string] $value)
+            $value = 0
+        }
+    }
+    return ($parts -join '.')
+}
+
 function Measure-Msi {
     param([Parameter(Mandatory)] [hashtable] $Source, [Parameter(Mandatory)] [string] $Work)
 
@@ -106,6 +127,35 @@ function Measure-Msi {
         if ($libraries.Count -gt 0) { ($prefix + '  programma''s en bibliotheken zonder handtekening: ' + ($libraries -join '; ')) | Out-Host }
     }
     return [pscustomobject]@{ Signers = $signers.Count; Unsigned = $unsigned.Count; Files = $files.Count }
+}
+
+Invoke-ImageTest -Name 'Live: de ondertekenaars die DefaultWindows_Enforced in gebruikersmodus toestaat (statisch, er wordt geen beleid geladen)' -Action {
+    $path = Get-RiseCiTemplatePath -Name DefaultWindows_Enforced
+    Assert-True ($null -ne $path) 'DefaultWindows_Enforced.xml staat op de runner'
+    ('Windows op de runner: ' + [Environment]::OSVersion.Version.ToString() + '; sjabloon ' + (Split-Path -Leaf $path)) | Out-Host
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.Load($path)
+    $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+    $ns.AddNamespace('si', 'urn:schemas-microsoft-com:sipolicy')
+    $ekuValues = @{}
+    foreach ($eku in @($xml.SelectNodes('//si:EKUs/si:EKU', $ns))) { $ekuValues[$eku.GetAttribute('ID')] = $eku.GetAttribute('Value') }
+    $scenario = $xml.SelectSingleNode('//si:SigningScenario[@Value="12"]', $ns)
+    Assert-True ($null -ne $scenario) 'het sjabloon heeft een gebruikersmodus (signing scenario 12)'
+    $allowed = @($scenario.SelectNodes('.//si:AllowedSigner', $ns) | ForEach-Object { $_.GetAttribute('SignerId') })
+    ('Sjabloon: ' + $allowed.Count + ' toegestane ondertekenaars in gebruikersmodus') | Out-Host
+    foreach ($id in $allowed) {
+        $signer = $xml.SelectSingleNode('//si:Signer[@ID="' + $id + '"]', $ns)
+        if ($null -eq $signer) { "Sjabloon: $id | ondertekenaar niet gevonden" | Out-Host; continue }
+        $root = $signer.SelectSingleNode('si:CertRoot', $ns)
+        $publisher = $signer.SelectSingleNode('si:CertPublisher', $ns)
+        $ekus = @($signer.SelectNodes('si:CertEKU', $ns) | ForEach-Object { $ekuId = $_.GetAttribute('ID'); if ($ekuValues.ContainsKey($ekuId)) { ConvertFrom-PolicyEkuValue -Hex $ekuValues[$ekuId] } else { $ekuId } })
+        $limits = @($signer.SelectNodes('si:FileAttribRef', $ns) | ForEach-Object { $_.GetAttribute('RuleID') })
+        ('Sjabloon: ' + $id + ' | ' + $signer.GetAttribute('Name') + ' | CertRoot ' + $root.GetAttribute('Type') + ' ' + $root.GetAttribute('Value') +
+            $(if ($null -ne $publisher) { ' | uitgever ' + $publisher.GetAttribute('Value') } else { '' }) +
+            $(if ($ekus.Count -gt 0) { ' | EKU ' + ($ekus -join ', ') } else { '' }) +
+            $(if ($limits.Count -gt 0) { ' | beperkt tot ' + ($limits -join ', ') } else { '' })) | Out-Host
+    }
+    Assert-Equal '1.3.6.1.4.1.311.10.3.6' (ConvertFrom-PolicyEkuValue -Hex '010A2B0601040182370A0306') 'de decoder geeft de OID van Windows System Component Verification'
 }
 
 Invoke-ImageTest -Name 'Live: de ondertekenaars van de AVD-agent en de boot loader uit hun MSI (download, handtekening, uitpakken, ConfigCI)' -Action {
