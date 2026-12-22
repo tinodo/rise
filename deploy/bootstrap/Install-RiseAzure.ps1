@@ -94,6 +94,8 @@ $script:DeferredSteps = [System.Collections.Generic.List[string]]::new()
 $script:ConfirmedDelegated = [System.Collections.Generic.List[string]]::new()
 $script:UnconfirmedDelegated = @{}
 $script:ProviderDeadline = $null
+$script:HandledProviders = [System.Collections.Generic.HashSet[string]]::new(
+    [StringComparer]::OrdinalIgnoreCase)
 $script:RequiredSecrets = @(
     'AZURE_CLIENT_ID',
     'AZURE_TENANT_ID',
@@ -2799,6 +2801,28 @@ function Get-RiseBootstrapPlan {
             -Reason 'niet te controleren: de resource-inventaris voor system-assigned identities is niet beschikbaar.' `
             -Permissions $permissions
     }
+    if ($resourceListResult.Success -and $resourceListCheck.Success) {
+        # The plan shows what an existing group of the image chain contains, so
+        # that the approval of the plan covers what id-rise-aib may change there.
+        foreach ($chainItem in @(
+            $planItems | Where-Object {
+                $_.Type -eq 'ResourceGroup' -and
+                $_.Action -eq 'existing' -and
+                -not [string]::IsNullOrEmpty([string] $_.Payload.Purpose)
+            }
+        )) {
+            $groupPrefix =
+                "$script:SubscriptionScope/resourceGroups/$($chainItem.Identifier)/"
+            $inGroup = @($resources | Where-Object {
+                ([string] (
+                    Get-RiseObjectValue -InputObject $_ -Name 'id' -Default ''
+                )).StartsWith(
+                    $groupPrefix,
+                    [StringComparison]::OrdinalIgnoreCase)
+            }).Count
+            $chainItem.Reason = "$($chainItem.Reason); bevat nu $inGroup resources"
+        }
+    }
     $observedIdentities = @{}
     foreach ($identity in $identityList) {
         $name = [string] (
@@ -3252,18 +3276,48 @@ function Get-RiseExistingAssignmentName {
         [string] $Text
     )
 
-    # Azure answers RoleAssignmentExists with the name (without dashes) of the
-    # assignment that already has the same role, principal and scope. An
-    # answer without that name proves nothing and counts as no answer.
-    if ([string]::IsNullOrWhiteSpace($Text) -or
-        $Text -notmatch 'RoleAssignmentExists') {
+    # Measured: az rest answers an assignment that already exists with
+    #   ERROR: Conflict({"error":{"code":"RoleAssignmentExists","message":
+    #   "The role assignment already exists. The ID of the existing role
+    #   assignment is <32 hex digits>."}})
+    # The status (Conflict), the code and the complete ID must all be there.
+    # Anything else proves nothing and counts as no answer. The ID is returned
+    # without dashes and in lower case.
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $null
+    }
+    $body = [regex]::Match($Text, 'Conflict\((\{.*\})\)')
+    if (-not $body.Success) {
+        return $null
+    }
+    $errorObject = $null
+    try {
+        $errorObject = Get-RiseObjectValue `
+            -InputObject ($body.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop) `
+            -Name 'error' `
+            -Default $null
+    }
+    catch {
+        return $null
+    }
+    if ([string] (
+            Get-RiseObjectValue `
+                -InputObject $errorObject `
+                -Name 'code' `
+                -Default ''
+        ) -cne 'RoleAssignmentExists') {
         return $null
     }
     $match = [regex]::Match(
-        $Text,
-        'existing role assignment is ([0-9a-fA-F]{32})')
+        [string] (
+            Get-RiseObjectValue `
+                -InputObject $errorObject `
+                -Name 'message' `
+                -Default ''
+        ),
+        '(?i)^The role assignment already exists\. The ID of the existing role assignment is ([0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.?\s*$')
     if ($match.Success) {
-        return $match.Groups[1].Value.ToLowerInvariant()
+        return $match.Groups[1].Value.Replace('-', '').ToLowerInvariant()
     }
     return $null
 }
@@ -3857,8 +3911,12 @@ function Invoke-RiseProviderRegistration {
         [System.Collections.Generic.List[string]] $Created
     )
 
-    # The deadline is shared by every registration of this run and starts at
-    # the first one.
+    # The deadline is shared by the registrations of one phase and starts at
+    # the first one. A provider that an earlier phase handled is not visited
+    # again.
+    if ($script:HandledProviders.Contains([string] $Item.Payload.Namespace)) {
+        return
+    }
     if ($null -eq $script:ProviderDeadline) {
         $script:ProviderDeadline =
             [DateTimeOffset]::UtcNow.AddMinutes($ProviderTimeoutMinutes)
@@ -3885,6 +3943,7 @@ function Invoke-RiseProviderRegistration {
     }
     if ($stateBefore -ieq 'Registered') {
         # Registered since the plan was made, for instance by the CLI itself.
+        [void] $script:HandledProviders.Add([string] $Item.Payload.Namespace)
         return
     }
     if ($stateBefore -ieq 'NotRegistered') {
@@ -3911,6 +3970,7 @@ function Invoke-RiseProviderRegistration {
         throw "Providerregistratie duurde te lang."
     }
     $Created.Add("provider $($Item.Payload.Namespace)")
+    [void] $script:HandledProviders.Add([string] $Item.Payload.Namespace)
 }
 
 function New-RiseBudgetBody {
@@ -4217,6 +4277,9 @@ function Invoke-RiseBootstrapPlan {
             -Item $identityProvider `
             -Created $Created
     }
+    # The deadline of the later registrations starts when they start, not when
+    # the work in between starts.
+    $script:ProviderDeadline = $null
 
     $proofIdentityItem = @(
         $Plan.PlanItems |
@@ -4658,12 +4721,20 @@ function Invoke-RiseBootstrapPlan {
                 -Default '')
         AZURE_SUBSCRIPTION_ID = $SubscriptionId
     }
-    foreach ($secret in @(
+    $secretItems = @(
         $Plan.PlanItems |
             Where-Object {
                 $_.Type -eq 'GitHubSecret' -and $_.Action -eq 'set'
             }
-    )) {
+    )
+    if ($script:DeferredSteps.Contains('lock lock-rise-identity')) {
+        # The lock protects the identity and its federated credential. Without
+        # it the pipeline gets no secrets from this run.
+        'De GitHub-secrets zijn niet gezet: de lock lock-rise-identity ontbreekt nog en beschermt de pipeline-identiteit. Maak de lock met de hand en voer het script daarna opnieuw uit.' |
+            Out-Host
+        $secretItems = @()
+    }
+    foreach ($secret in $secretItems) {
         Invoke-RiseGh `
             -Arguments @(
                 'secret', 'set', $secret.Identifier,

@@ -664,6 +664,8 @@ function Assert-ProofAccess {
         'Microsoft.Resources/deployments/write',
         'Microsoft.Compute/virtualMachines/write',
         'Microsoft.Network/virtualNetworks/write',
+        'Microsoft.Network/virtualNetworks/subnets/write',
+        'Microsoft.Network/virtualNetworks/subnets/join/action',
         'Microsoft.Network/networkSecurityGroups/write',
         'Microsoft.Network/networkInterfaces/write'
     )

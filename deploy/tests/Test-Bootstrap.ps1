@@ -1183,6 +1183,11 @@ Invoke-RiseTest -Name 'B19b: een geweigerde lock stopt de installatie in Lightho
             ($_ -join ' ') -like 'policy assignment create*'
         }).Count -eq 1
     ) 'de stappen na de lock lopen door'
+        Assert-Equal 0 @(
+            $global:RISE_FAKE.GhCalls | Where-Object {
+                $_.Count -gt 1 -and $_[0] -eq 'secret' -and $_[1] -eq 'set'
+            }
+        ).Count 'zonder de lock van de identiteit krijgt de pipeline geen secrets'
 
     Reset-FakeBootstrapCloud
     $ordinary = Read-Plan -Run (
@@ -1335,6 +1340,44 @@ Invoke-RiseTest -Name 'B19e: ontbrekende lock-rechten stellen de lock in Lightho
     ).Count 'de stappen na de lock lopen door'
 }
 
+Invoke-RiseTest -Name 'B19f: alleen een volledig 409-antwoord RoleAssignmentExists met een volledig ID telt als naam van de bestaande toewijzing' -Action {
+    Reset-FakeBootstrapCloud
+    $bootstrapArguments = @{
+        SubscriptionId =
+            '00000000-0000-0000-0000-000000000000'
+        AllowedSubscriptionsFile = New-TestAllowedSubscriptions
+        GitHubRepository = 'owner/repository'
+        OwnerGitHubLogin = 'owner'
+        AllowedLocation = $script:TestAllowedLocations
+        ProviderTimeoutMinutes = 1
+    }
+    [void] (. (Join-Path $script:RepositoryRoot `
+        'deploy\bootstrap\Install-RiseAzure.ps1') `
+        @bootstrapArguments *>&1)
+    $id = [guid]::NewGuid().ToString('N')
+    $measured = 'ERROR: Conflict({"error":{"code":"RoleAssignmentExists","message":"The role assignment already exists. The ID of the existing role assignment is ' +
+        $id + '."}})'
+    Assert-Equal $id (Get-RiseExistingAssignmentName -Text $measured) `
+        'de gemeten tekst geeft het ID zonder streepjes'
+    $dashed = [guid]::Parse($id).ToString('D').ToUpperInvariant()
+    Assert-Equal $id (
+        Get-RiseExistingAssignmentName -Text $measured.Replace($id, $dashed)
+    ) 'een ID met streepjes en hoofdletters wordt genormaliseerd'
+    foreach ($case in @(
+        @{ Name = 'een 500 met dezelfde tekst'; Text = $measured.Replace('Conflict(', 'Internal Server Error(') },
+        @{ Name = 'een langer hex-getal'; Text = $measured.Replace($id, $id + 'abcdef01') },
+        @{ Name = 'een andere foutcode'; Text = $measured.Replace('RoleAssignmentExists', 'RoleAssignmentNotFound') },
+        @{ Name = 'geen ID'; Text = 'ERROR: Conflict({"error":{"code":"RoleAssignmentExists","message":"The role assignment already exists."}})' },
+        @{ Name = 'tekst zonder JSON'; Text = "RoleAssignmentExists The ID of the existing role assignment is $id." },
+        @{ Name = 'ongeldige JSON'; Text = 'ERROR: Conflict({"error":{"code":"RoleAssignmentExists"})' },
+        @{ Name = 'lege tekst'; Text = '' }
+    )) {
+        Assert-True -Condition (
+            $null -eq (Get-RiseExistingAssignmentName -Text $case.Text)
+        ) "$($case.Name) is geen antwoord met een bestaande toewijzing"
+    }
+}
+
 function New-TestImageChainFile {
     param(
         [Parameter(Mandatory)]
@@ -1470,6 +1513,32 @@ Invoke-RiseTest -Name 'Image-keten: groepen, sloten en rollen voor id-rise-aib' 
             )
         }
     ).Count 'een tweede dry run vindt de keten compleet'
+    Assert-True -Condition (
+        (Get-PlanItem `
+            -Plan $again `
+            -Type 'ResourceGroup' `
+            -Identifier 'rg-rise-gallery-primary').reason -like '*bevat nu 0 resources*'
+    ) 'een bestaande groep van de keten toont dat ze leeg is'
+    $global:RISE_FAKE.Resources['rg-rise-gallery-primary'].Add(
+        [pscustomobject]@{
+            id = '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-rise-gallery-primary/providers/Microsoft.Compute/galleries/gal1'
+            name = 'gal1'
+            type = 'Microsoft.Compute/galleries'
+        })
+    $filled = Read-Plan -Run (
+        Invoke-BootstrapScript `
+            -PlanName 'chain-plan-filled.json' `
+            -UseBuiltInRoles `
+            -ImageChainFile $path
+    )
+    Assert-True -Condition (
+        (Get-PlanItem `
+            -Plan $filled `
+            -Type 'ResourceGroup' `
+            -Identifier 'rg-rise-gallery-primary').reason -like '*bevat nu 1 resources*'
+    ) 'een bestaande groep van de keten toont hoeveel resources erin staan'
+    Assert-True -Condition ($filled.sha256 -ne $again.sha256) `
+        'de inhoud van de groep telt mee in de hash van het plan'
 }
 
 Invoke-RiseTest -Name 'Image-keten: een slot op het bouwnetwerk alleen op verzoek, en afwijkende groepen blokkeren' -Action {
