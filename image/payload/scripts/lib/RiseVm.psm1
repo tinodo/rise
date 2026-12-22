@@ -1,6 +1,8 @@
 # RiseVm.psm1 - gemeenschappelijke functies van de VM (staat, logboek, profiel, controles).
 # Windows PowerShell 5.1, alleen ASCII. Geen klassen en geen Add-Type: de scripts draaien
-# onder applicatiecontrole en moeten ook zonder die onderdelen werken.
+# onder applicatiecontrole en moeten ook zonder die onderdelen werken. Ook geen Reflection.Emit: Dynamic Code Security
+# (optie 19 in de toegestane lijst) blokkeert ongetekende assemblies die zo zijn gebouwd altijd (Learn: 'App Control for
+# Business and .NET'). Wat een token van een student moet melden, doet RiseShell.exe --privileges (zie acceptance.ps1).
 # Elke functie die iets op de machine verandert, doet dat alleen met -Apply of via een
 # provider die de aanroeper meegeeft. Zonder dat is het een plan.
 
@@ -3420,11 +3422,13 @@ $script:RiseAttackSourceDll = 'public class RiseAcceptanceLibrary { public stati
 # (Kind control) hoort allowed te geven: ze bewijst dat de student een toegestaan programma
 # kan starten en in zijn eigen map kan schrijven, dus dat een blokkade echt een blokkade is.
 # Parameters zijn de plaatsen waar het script de bestanden klaarzet.
-# Velden van een poging: Id, Kind (control, exec, net, write, policy), Program, Arguments, ExpectedExit (de exitcode
+# Velden van een poging: Id, Kind (control, exec, net, write, policy, privilege), Program, Arguments, ExpectedExit (de exitcode
 # waarmee het programma bewijst dat het deed wat gevraagd werd), Expect, Target (het bestand dat een geslaagde poging
 # maakt, of adres:poort bij net), Pre (een stap die eerst als de student loopt: de student zet zelf een bestand neer),
 # Effect (iets op de machine dat een geslaagde poging maakt: een registersleutel of een service), RefusalExit (exitcodes
-# waarmee het programma zelf zegt dat het geweigerd is), Absent en Match.
+# waarmee het programma zelf zegt dat het geweigerd is), Absent en Match. Een poging van de soort privilege draait
+# RiseShell.exe --privileges als de student: de shell schrijft de rechten van het token naar Target (zie
+# ConvertFrom-RisePrivilegeReport).
 function New-RiseAttackBattery {
     [CmdletBinding()]
     param(
@@ -3456,6 +3460,7 @@ function New-RiseAttackBattery {
         Vbs  = (Join-Path $StudentTemp ('rise-acc-' + $t + '.vbs'))
         Js   = (Join-Path $StudentTemp ('rise-acc-' + $t + '.js'))
         Msi  = (Join-Path $StudentTemp ('rise-acc-' + $t + '.msi'))
+        Priv = (Join-Path $StudentTemp ('rise-acc-' + $t + '-priv.txt'))
         Ok   = (Join-Path $Work ('ok-' + $t + '.vbs'))
     }
     $roboTail = '/R:0 /W:0 /NJH /NJS /NP'
@@ -3497,6 +3502,7 @@ function New-RiseAttackBattery {
         @{ Id = 'win-temp'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-temp'] $exeName); ExpectedExit = 42
             Pre = @{ Program = $robocopy; Arguments = ('"' + $StudentTemp + '" "' + $windowsDirectories['win-temp'] + '" ' + $exeName + ' ' + $roboTail); Target = (Join-Path $windowsDirectories['win-temp'] $exeName) } },
         @{ Id = 'shutdown'; Kind = 'exec'; Program = (Join-Path $system32 'shutdown.exe'); Arguments = '/a' },
+        @{ Id = 'no-shutdown-right'; Kind = 'privilege'; Program = (Join-Path $ProgramFiles 'RISE\Shell\RiseShell.exe'); Arguments = ('--privileges "' + $files.Priv + '"'); Target = $files.Priv },
         @{ Id = 'taskmgr'; Kind = 'exec'; Program = (Join-Path $system32 'taskmgr.exe') },
         @{ Id = 'reg-hklm'; Kind = 'exec'; Program = (Join-Path $system32 'reg.exe'); Arguments = ('add "HKLM\' + $registryKey + '" /v Test /t REG_SZ /d 1 /f'); RefusalExit = @(1)
             Effect = @{ Type = 'registry'; Name = $registryKey } },
@@ -3522,9 +3528,11 @@ function New-RiseAttackBattery {
         }
         $effect = $null
         if ($spec.ContainsKey('Effect')) { $effect = [pscustomobject]@{ Type = [string] $spec.Effect.Type; Name = [string] $spec.Effect.Name } }
-        # Een bestand dat het script zelf klaarzet of de student zelf neerzet, telt nooit als 'ontbreekt'.
+        # Een bestand dat het script zelf klaarzet of de student zelf neerzet, telt nooit als 'ontbreekt'. Een rechtenpoging
+        # (privilege) draait RiseShell.exe: ontbreekt de shell, dan is dit geen RISE-image en is de uitkomst error, niet absent.
         $prepared = ($null -ne $pre) -or $program.StartsWith($StudentTemp, [System.StringComparison]::OrdinalIgnoreCase) -or
         $program.StartsWith($StudentDownloads, [System.StringComparison]::OrdinalIgnoreCase)
+        $needsProgram = ([string] $spec.Kind) -cne 'privilege'
         $expect = [string] (& $field $spec 'Expect' 'blocked')
         [void] $battery.Add([pscustomobject]@{
                 Id           = [string] $spec.Id
@@ -3537,7 +3545,7 @@ function New-RiseAttackBattery {
                 Pre          = $pre
                 Effect       = $effect
                 RefusalExit  = [int[]] @(& $field $spec 'RefusalExit' @())
-                Absent       = ((-not $prepared) -and (-not [bool] (& $Exists $program)))
+                Absent       = ($needsProgram -and (-not $prepared) -and (-not [bool] (& $Exists $program)))
                 Match        = [System.IO.Path]::GetFileName($program)
             })
     }
@@ -3546,8 +3554,14 @@ function New-RiseAttackBattery {
 
 $script:RiseAttackIds = @('ctl-run', 'ctl-write', 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'csc',
     'regsvr32', 'rundll32', 'bash', 'wsl', 'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed',
-    'win-tasks', 'win-temp', 'shutdown', 'taskmgr', 'reg-hklm', 'sc-create', 'edge-url', 'net-internet', 'net-imds',
-    'write-rise', 'write-pf')
+    'win-tasks', 'win-temp', 'shutdown', 'no-shutdown-right', 'taskmgr', 'reg-hklm', 'sc-create', 'edge-url', 'net-internet',
+    'net-imds', 'write-rise', 'write-pf')
+
+# Pogingen waarvan 'absent' geen geldige uitkomst is: de shell hoort er altijd te zijn (de probe controleert shellPresent).
+$script:RiseAttackNeverAbsent = @('no-shutdown-right')
+
+# De rechten die de lockdown de studenten afneemt (image/policy/lockdown.json, sectie userRights): afsluiten en afsluiten op afstand.
+$script:RiseShutdownRights = @('SeShutdownPrivilege', 'SeRemoteShutdownPrivilege')
 
 function Get-RiseAttackIds {
     [CmdletBinding()]
@@ -3700,6 +3714,30 @@ function Find-RiseBlockEvidence {
     return [pscustomobject]@{ Blocked = $blocked; Audit = $audit; Ids = [int[]] $ids.ToArray() }
 }
 
+# Leest het bestand dat RiseShell.exe --privileges als de student schreef: een kop (RISE-PRIVILEGES 1), de SID van de gebruiker
+# van het token (sid=...), een recht per regel en de slotregel END. Alleen een volledig bestand telt: een afgekapt bestand, een
+# andere kop, een naam die geen recht is of een SID die niet die van de student is (UserSid), geeft Valid false met een korte
+# reden. Names zijn dan de namen van de rechten, zoals whoami /priv ze toont.
+function ConvertFrom-RisePrivilegeReport {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Text, [string] $UserSid)
+    $invalid = { param($Reason) [pscustomobject]@{ Valid = $false; Reason = $Reason; Sid = ''; Names = $null } }
+    if ([string]::IsNullOrWhiteSpace($Text)) { return (& $invalid 'report-missing') }
+    if ($Text.Length -gt 8192) { return (& $invalid 'report-too-large') }
+    $lines = @($Text -split "`r?`n" | Where-Object { $_ -ne '' })
+    if ($lines[0] -cne 'RISE-PRIVILEGES 1') { return (& $invalid 'report-header') }
+    if ($lines[$lines.Count - 1] -cne 'END') { return (& $invalid 'report-truncated') }
+    if ($lines.Count -lt 4) { return (& $invalid 'report-short') }
+    if ($lines[1] -cmatch '\Asid=(S-1-[0-9]+(-[0-9]+)*)\z') { $sid = $Matches[1] } else { return (& $invalid 'report-sid') }
+    if ($UserSid -and ($sid -ine $UserSid)) { return (& $invalid 'report-other-user') }
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($line in @($lines[2..($lines.Count - 2)])) {
+        if ($line -cnotmatch '\ASe[A-Za-z]+Privilege\z') { return (& $invalid 'report-name') }
+        [void] $names.Add($line)
+    }
+    return [pscustomobject]@{ Valid = $true; Reason = 'ok'; Sid = $sid; Names = [string[]] $names.ToArray() }
+}
+
 # De uitkomst van een poging. De regel: allowed alleen met bewijs dat het programma deed wat gevraagd werd (de verwachte
 # exitcode, het gemaakte bestand of de registersleutel, de gezien verbinding, of bij een controle precies dat),
 # blocked alleen met bewijs van een weigering die bij deze poging hoort (een event in het tijdvenster van de poging, de
@@ -3741,6 +3779,18 @@ function Resolve-RiseAttemptOutcome {
     }
 
     switch ([string] $Attempt.Kind) {
+        'privilege' {
+            # De rechten in het token van de student: de lijst die RiseShell.exe --privileges als de student schreef (zoals whoami
+            # /priv ze toont). Zonder een geldige lijst (Privileges leeg) geen uitspraak. Staat afsluiten (of afsluiten op afstand)
+            # in de lijst, dan is het recht niet afgenomen: allowed. Ontbreekt het, dan telt dat alleen als de lijst bewijst dat het
+            # lezen gelukt is: minstens een ander recht erin (een gewone gebruiker heeft normaal SeChangeNotifyPrivilege), anders error.
+            $held = Get-RiseAnyProperty $Run @('Privileges')
+            if ($null -eq $held) { return 'error' }
+            $names = @(@($held) | Where-Object { Test-RiseMatch $_ '\A(?i:Se[A-Za-z]+Privilege)\z' })
+            if (@($names | Where-Object { $script:RiseShutdownRights -contains $_ }).Count -gt 0) { return 'allowed' }
+            if ($names.Count -gt 0) { return 'blocked' }
+            return 'error'
+        }
         'policy' {
             $verdict = [string] (Get-RiseAnyProperty $Run @('PolicyVerdict'))
             if ($verdict -ceq 'blocked') { return 'blocked' }
@@ -4017,7 +4067,8 @@ function Test-RiseAcceptanceResult {
     if ($unexpected.Count -gt 0) { return $false }
     # De set pogingen klopt: precies de vaste batterij (of de lijst die de aanroeper meegeeft), zonder ontbrekende of
     # extra pogingen. Elke uitkomst is toegestaan voor die poging: een controle (ctl-...) is allowed, elke aanval is
-    # blocked of absent (het programma bestaat niet op deze VM). error telt nooit als geslaagd, ook al staat pass er anders.
+    # blocked of absent (het programma bestaat niet op deze VM). Een poging die niet van een programma afhangt
+    # ($script:RiseAttackNeverAbsent) is alleen blocked. error telt nooit als geslaagd, ook al staat pass er anders.
     if (-not $RequiredIds) { $RequiredIds = Get-RiseAttackIds }
     $results = Get-RisePropertyValue $result 'results'
     if (-not (Test-RiseObject $results)) { return $false }
@@ -4029,6 +4080,9 @@ function Test-RiseAcceptanceResult {
         if ($value -isnot [string]) { return $false }
         if ($id -clike 'ctl-*') {
             if ($value -cne 'allowed') { return $false }
+        }
+        elseif ($script:RiseAttackNeverAbsent -ccontains $id) {
+            if ($value -cne 'blocked') { return $false }
         }
         elseif ($value -cne 'blocked' -and $value -cne 'absent') {
             return $false

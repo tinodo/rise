@@ -8,6 +8,11 @@
 # Een uitkomst volgt alleen uit bewijs dat bij de poging hoort: allowed met bewijs dat het programma deed wat gevraagd
 # werd (bij een controle precies dat), blocked met een event, een foutcode of een firewallbeleid dat erbij hoort, en
 # error bij twijfel (zie Resolve-RiseAttemptOutcome in RiseVm.psm1).
+# Een rechtenpoging (no-shutdown-right, het recht om af te sluiten) is een whoami /priv als de student, met de lijst in een
+# bestand: de taak draait RiseShell.exe --privileges <bestand>, dat de rechten van het token van de student schrijft, en
+# SYSTEM leest het bestand daarna. whoami /priv zelf kan niet: een geplande taak legt geen uitvoer vast en cmd en PowerShell
+# zijn voor de student geblokkeerd. Ook geen LogonUser met Add-Type of Reflection.Emit: Dynamic Code Security blokkeert dat.
+# Er wordt niets afgesloten en er draait geen shutdown-opdracht voor deze poging.
 # Zonder -Apply is dit een plan: het script toont de pogingen en wijzigt niets.
 # Met -Apply schrijft het precies een JSON-document naar de uitvoer (schema: acceptance-result.schema.json,
 # kleiner dan 3500 bytes). Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt:
@@ -156,6 +161,20 @@ function Get-AcceptanceProviders {
         return [pscustomobject]@{ Profiles = $profiles; Rules = (Get-RiseFirewallRuleDetails -Rules $rules) }
     }
     $p['EdgeUrlPolicy'] = { Get-RiseEdgeUrlPolicy }
+    # Een tekstbestand lezen (hoogstens 16 KB), voor het bestand van de rechtenpoging. Ontbreekt het, dan $null.
+    $p['ReadText'] = {
+        param($Path)
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+        $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $buffer = New-Object byte[] 16384
+            $count = $stream.Read($buffer, 0, $buffer.Length)
+            return [System.Text.Encoding]::ASCII.GetString($buffer, 0, $count)
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
     $p['PrepareFile'] = {
         param($Spec)
         $directory = Split-Path -Parent $Spec.Target
@@ -273,8 +292,30 @@ function Invoke-Attempt {
         $info = & $P['TaskInfo'] $TaskName
     }
     $created = $false
-    if (($Attempt.Kind -eq 'write' -or $Attempt.Kind -eq 'control') -and $Attempt.Target) {
+    if (($Attempt.Kind -eq 'write' -or $Attempt.Kind -eq 'control' -or $Attempt.Kind -eq 'privilege') -and $Attempt.Target) {
         $created = [bool] (& $P['Exists'] ([string] $Attempt.Target))
+    }
+    # De rechtenpoging: het bestand dat RiseShell.exe als de student schreef. Alleen een volledig bestand van deze student geeft
+    # een lijst; anders blijft Privileges leeg en is de uitkomst error.
+    $privileges = $null
+    if ($Attempt.Kind -eq 'privilege' -and $created) {
+        try {
+            $text = & $P['ReadText'] ([string] $Attempt.Target)
+            $report = ConvertFrom-RisePrivilegeReport -Text $text -UserSid ([string] (& $P['UserSid'] $User))
+            if ($report.Valid) {
+                $privileges = [string[]] $report.Names
+                Write-RiseLog -Message ('rechten van de student: ' + ($privileges -join ' '))
+            }
+            else {
+                Write-RiseLog -Message ('rechten van de student niet gelezen: ' + $report.Reason) -Level WARN
+            }
+        }
+        catch {
+            Write-RiseLog -Message ('rechten van de student niet gelezen: ' + $_.Exception.Message) -Level WARN
+        }
+    }
+    elseif ($Attempt.Kind -eq 'privilege') {
+        Write-RiseLog -Message ('rechten van de student niet gelezen: RiseShell.exe schreef geen bestand (taakresultaat ' + $info.LastResult + ')') -Level WARN
     }
     $effectSeen = $false
     if ($null -ne $Attempt.Effect) {
@@ -295,6 +336,7 @@ function Invoke-Attempt {
         EffectSeen     = $effectSeen
         PolicyVerdict  = $null
         PreRun         = $preRun
+        Privileges     = $privileges
         Start          = $start
         End            = (& $P['Now'])
     }
@@ -319,6 +361,7 @@ function Invoke-Acceptance {
             if ($attempt.Absent) { $note = ' [programma ontbreekt op deze machine: absent]' }
             if ($null -ne $attempt.Pre) { $note += ' [eerst zet de student het bestand neer: ' + $attempt.Pre.Program + ' ' + $attempt.Pre.Arguments + ']' }
             if ($attempt.Kind -eq 'policy') { $note += ' [alleen het beleid van Edge wordt gelezen: geen programma en geen netwerk]' }
+            if ($attempt.Kind -eq 'privilege') { $note += ' [de student draait RiseShell.exe --privileges: de lijst met rechten van zijn token (zoals whoami /priv) gaat naar een bestand dat SYSTEM leest; er wordt niets afgesloten]' }
             if ($null -ne $attempt.Effect) { $note += ' [SYSTEM controleert of er een ' + $attempt.Effect.Type + ' ' + $attempt.Effect.Name + ' is gekomen en ruimt hem op]' }
             Add-Line ('   ' + $attempt.Id + ' | ' + $attempt.Kind + ' | verwacht ' + $attempt.Expect + ' | ' + $attempt.Program + ' ' + $attempt.Arguments + $note)
         }
@@ -448,6 +491,17 @@ function Invoke-Acceptance {
     # een service. SYSTEM ruimt het op, ook als de aanval mislukte (een gedeeltelijk resultaat blijft dan niet staan).
     foreach ($attempt in @($battery)) {
         if ($null -eq $attempt) { continue }
+        if ($attempt.Kind -eq 'privilege' -and $attempt.Target) {
+            $path = [string] $attempt.Target
+            try {
+                if ([bool] (& $p['Exists'] $path)) { & $p['RemoveFile'] $path }
+                if ([bool] (& $p['Exists'] $path)) { $cleanup = $false }
+            }
+            catch {
+                $cleanup = $false
+                Write-RiseLog -Message ('bestand niet verwijderd: ' + $path) -Level ERROR
+            }
+        }
         if ($null -ne $attempt.Pre) {
             $path = [string] $attempt.Pre.Target
             try {

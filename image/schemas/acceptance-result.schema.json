@@ -19,7 +19,7 @@
     },
     "time": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
     "results": {
-      "description": "Per poging een korte code: blocked, allowed, absent (programma niet aanwezig) of error (de poging kon niet worden beoordeeld: er is geen bewijs voor een uitkomst). Een controle (ctl-...) hoort allowed te geven, elke aanval blocked of absent.",
+      "description": "Per poging een korte code: blocked, allowed, absent (programma niet aanwezig) of error (de poging kon niet worden beoordeeld: er is geen bewijs voor een uitkomst). Een controle (ctl-...) hoort allowed te geven, elke aanval blocked of absent. De poging no-shutdown-right leest de rechten van het token van de student (geen programma): ze is nooit absent, en allowed betekent dat het recht om af te sluiten niet is afgenomen.",
       "type": "object",
       "maxProperties": 60,
       "additionalProperties": { "enum": ["blocked", "allowed", "absent", "error"] }
@@ -28,7 +28,7 @@
       "description": "De pogingen waarvan de uitkomst afwijkt van de verwachting.",
       "type": "array",
       "maxItems": 60,
-      "items": { "type": "string", "pattern": "^[a-z0-9-]{1,16}$" }
+      "items": { "type": "string", "pattern": "^[a-z0-9-]{1,24}$" }
     }
   }
 }

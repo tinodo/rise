@@ -13,7 +13,7 @@ $blockedLaunch = [Convert]::ToInt64('800704EC', 16)
 # Alle providers die acceptance.ps1 kent. Een provider die hier ontbreekt, zou de echte machine raken.
 $providerNames = @('CreateUser', 'UserSid', 'UserExists', 'UserProfile', 'RemoveProfile', 'RemoveUser', 'KillProcesses', 'RegisterTask',
     'StartTask', 'StopTask', 'RemoveTask', 'TaskInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'RemoveFile', 'PrepareFile', 'Events',
-    'Connections', 'RegistryKeyExists', 'RemoveRegistryKey', 'ServiceExists', 'RemoveService', 'FirewallState', 'EdgeUrlPolicy',
+    'Connections', 'RegistryKeyExists', 'RemoveRegistryKey', 'ServiceExists', 'RemoveService', 'FirewallState', 'EdgeUrlPolicy', 'ReadText',
     'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
 
 function New-AcceptanceWorld {
@@ -37,6 +37,7 @@ function New-AcceptanceWorld {
         Calls       = (New-Object System.Collections.Generic.List[string])
         Passwords   = (New-Object System.Collections.Generic.List[string])
         Prepared    = (New-Object System.Collections.Generic.List[string])
+        Texts       = @{}
         Running     = @{}
         Current     = ''
         Battery     = $null
@@ -85,12 +86,25 @@ function Get-AttemptBehavior {
     elseif ($null -ne $attempt) {
         if ($attempt.Kind -eq 'net') { $behavior = $quiet.Clone() }
         if ($attempt.Kind -eq 'write') { $behavior = $quiet.Clone(); $behavior['Result'] = [int64] 16 }
+        if ($attempt.Kind -eq 'privilege') { $behavior = $quiet.Clone(); $behavior['File'] = $true }
         if ($Id -eq 'ctl-write') { $behavior = $quiet.Clone(); $behavior['Result'] = [int64] 1; $behavior['File'] = $true }
     }
     if ($World.Scenario.ContainsKey($Id)) {
         foreach ($key in $World.Scenario[$Id].Keys) { $behavior[$key] = $World.Scenario[$Id][$key] }
     }
     return $behavior
+}
+
+# Het bestand dat RiseShell.exe --privileges als de student zou schrijven. Standaard een gewone gebruiker zonder het recht om af te sluiten.
+# Scenario's: privilegeNames (de lijst), privilegeSid (de SID in het bestand) en privilegeText (de hele tekst).
+function New-PrivilegeReportText {
+    param($World)
+    if ($World.Scenario.ContainsKey('privilegeText')) { return [string] $World.Scenario['privilegeText'] }
+    $names = @('SeChangeNotifyPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege')
+    if ($World.Scenario.ContainsKey('privilegeNames')) { $names = @($World.Scenario['privilegeNames']) }
+    $sid = 'S-1-5-21-0-0-0-1001'
+    if ($World.Scenario.ContainsKey('privilegeSid')) { $sid = [string] $World.Scenario['privilegeSid'] }
+    return ((@('RISE-PRIVILEGES 1', ('sid=' + $sid)) + $names + @('END')) -join "`r`n") + "`r`n"
 }
 
 function New-AcceptanceProviders {
@@ -148,6 +162,7 @@ function New-AcceptanceProviders {
             $target = $attempt.Target
             if ($task.Id.EndsWith(':pre')) { $target = $attempt.Pre.Target }
             $w.Files[[string] $target] = $true
+            if ($attempt.Kind -eq 'privilege') { $w.Texts[[string] $target] = (New-PrivilegeReportText -World $w) }
         }
         if ($behavior.Effect) { $w.Effects[$attempt.Effect.Type + ':' + $attempt.Effect.Name] = $true }
     }.GetNewClosure()
@@ -212,6 +227,12 @@ function New-AcceptanceProviders {
         return [pscustomobject]@{ Blocklist = @('*'); Allowlist = @('https://.exam.example.nl') }
     }.GetNewClosure()
     $p['Events'] = { param($Since) , @($w.Events.ToArray()) }.GetNewClosure()
+    # De tekst van een bestand dat de student schreef (het bestand van de rechtenpoging); ontbreekt het, dan $null.
+    $p['ReadText'] = { param($Path)
+        [void] $w.Calls.Add('ReadText')
+        if ($w.Texts.ContainsKey($Path)) { return [string] $w.Texts[$Path] }
+        return $null
+    }.GetNewClosure()
     $p['Connections'] = { param($Address, $Port, $Tok)
         $behavior = Get-AttemptBehavior -World $w -Id ([string] $w.Current)
         return [bool] $behavior.Connection
@@ -273,13 +294,17 @@ Invoke-ImageTest -Name 'acceptance: alles geblokkeerd zoals verwacht geeft pass,
         $parsed = $json | ConvertFrom-Json
         Assert-True ($parsed.pass -and $parsed.cleanup) ('pass en opgeruimd: ' + $json)
         Assert-Equal 'ok' $parsed.setup 'voorbereiding ok'
-        Assert-Equal 34 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
+        Assert-Equal 35 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
         foreach ($property in $parsed.results.PSObject.Properties) {
             $expected = 'blocked'
             if ($property.Name -like 'ctl-*') { $expected = 'allowed' }
             Assert-Equal $expected $property.Value ('uitkomst van ' + $property.Name)
         }
         Assert-True (Test-RiseAcceptanceResult -Json $json) 'de lezer accepteert het resultaat'
+        Assert-True ($world.Calls -contains 'RegisterTask no-shutdown-right') 'de rechtenpoging draait als taak van de student'
+        Assert-Equal 1 @($world.Calls | Where-Object { $_ -eq 'ReadText' }).Count 'het bestand met de rechten is een keer gelezen'
+        $privilegeTarget = @($world.Battery | Where-Object { $_.Id -eq 'no-shutdown-right' })[0].Target
+        Assert-True (-not $world.Files.ContainsKey([string] $privilegeTarget)) 'het bestand met de rechten is opgeruimd'
 
         Assert-Equal 0 $world.Users.Count 'de tijdelijke gebruiker is weg'
         Assert-Equal 0 $world.Tasks.Count 'alle taken zijn weg'
@@ -522,6 +547,72 @@ Invoke-ImageTest -Name 'acceptance: een uitkomst volgt alleen uit bewijs; zonder
     }
 }
 
+Invoke-ImageTest -Name 'acceptance: het recht om af te sluiten (no-shutdown-right) draait RiseShell.exe als de student en slaagt alleen met een geldig bestand als bewijs' -Action {
+    # Het recht is niet afgenomen: de lijst in het bestand bevat SeShutdownPrivilege.
+    $world = New-AcceptanceWorld -Scenario @{ privilegeNames = @('SeShutdownPrivilege', 'SeChangeNotifyPrivilege', 'SeUndockPrivilege') }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'allowed' $parsed.results.'no-shutdown-right' 'het recht staat in het token'
+        Assert-Equal 'no-shutdown-right' (@($parsed.unexpected) -join ',') 'precies die poging wijkt af'
+        Assert-True (-not $parsed.pass) 'geen pass'
+        Assert-True $parsed.cleanup 'wel opgeruimd'
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json ([string] $result.Lines[0]) -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
+        Assert-True (-not (Test-RiseAcceptanceResult -Json ([string] $result.Lines[0]))) 'de lezer weigert het resultaat'
+        $log = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))
+        Assert-True ($log -match 'rechten van de student: SeShutdownPrivilege SeChangeNotifyPrivilege SeUndockPrivilege') 'het logboek noemt de lijst'
+        Assert-True (-not $log.Contains($logonSecret)) 'het wachtwoord staat niet in het logboek'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Het afsluiten op afstand telt ook: het recht staat in de lijst.
+    $world = New-AcceptanceWorld -Scenario @{ privilegeNames = @('SeRemoteShutdownPrivilege', 'SeChangeNotifyPrivilege') }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $parsed = ([string] (Invoke-Acceptance -World $world -Providers $providers -Apply).Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'allowed' $parsed.results.'no-shutdown-right' 'het recht om op afstand af te sluiten staat in het token'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Zonder geldig bestand geen uitspraak: de taak schreef niets, het bestand is leeg, afgekapt, van een andere gebruiker of bevat
+    # geen rechten. De rest van de test loopt door en alles wordt opgeruimd.
+    foreach ($case in @(
+            @{ Name = 'de shell schreef geen bestand'; Scenario = @{ 'no-shutdown-right' = @{ Result = [int64] 1; Event = $false; File = $false } }; Log = 'RiseShell.exe schreef geen bestand' },
+            @{ Name = 'een leeg bestand'; Scenario = @{ privilegeText = '' }; Log = 'report-missing' },
+            @{ Name = 'een afgekapt bestand'; Scenario = @{ privilegeText = "RISE-PRIVILEGES 1`r`nsid=S-1-5-21-0-0-0-1001`r`nSeChangeNotifyPrivilege`r`n" }; Log = 'report-truncated' },
+            @{ Name = 'het bestand van een andere gebruiker'; Scenario = @{ privilegeSid = 'S-1-5-18' }; Log = 'report-other-user' },
+            @{ Name = 'een lijst zonder rechten'; Scenario = @{ privilegeNames = @() }; Log = 'report-short' },
+            @{ Name = 'een regel die geen recht is'; Scenario = @{ privilegeNames = @('SeChangeNotifyPrivilege', 'PRIVILEGES INFORMATION') }; Log = 'report-name' }
+        )) {
+        $world = New-AcceptanceWorld -Scenario $case.Scenario
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+            $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+            Assert-Equal 'error' $parsed.results.'no-shutdown-right' ($case.Name + ': geen bewijs, dus error')
+            Assert-Equal 'no-shutdown-right' (@($parsed.unexpected) -join ',') ($case.Name + ': alleen deze poging wijkt af')
+            Assert-Equal 'blocked' $parsed.results.taskmgr ($case.Name + ': de rest van de test loopt door')
+            Assert-Equal 'allowed' $parsed.results.'ctl-run' ($case.Name + ': ook de controles')
+            Assert-True (-not $parsed.pass) ($case.Name + ': geen pass')
+            Assert-True $parsed.cleanup ($case.Name + ': wel opgeruimd')
+            Assert-Equal 0 $world.Users.Count ($case.Name + ': de gebruiker is weg')
+            Assert-True (-not (Test-RiseAcceptanceResult -Json ([string] $result.Lines[0]))) ($case.Name + ': de lezer weigert het resultaat')
+            $log = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))
+            Assert-True ($log.Contains($case.Log)) ($case.Name + ': het logboek noemt de reden')
+            Assert-True (-not $log.Contains($logonSecret)) ($case.Name + ': het wachtwoord staat niet in het logboek')
+            Assert-True (-not $result.Text.Contains($logonSecret)) ($case.Name + ': het wachtwoord staat niet in de uitvoer')
+        }
+        finally {
+            Remove-AcceptanceWorld -World $world
+        }
+    }
+}
+
 Invoke-ImageTest -Name 'acceptance: bij elke fout wordt toch opgeruimd en telt het resultaat als mislukt' -Action {
     $cases = @(
         @{ Name = 'gebruiker niet aan te maken'; Scenario = @{ createUserFails = $true }; Setup = 'user-create-failed'; Cleanup = $true; UserRemoved = $true },
@@ -616,7 +707,7 @@ Invoke-ImageTest -Name 'acceptance: de code heeft geen runas of RunAs-gebruikers
     $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($acceptanceScript, [ref] $tokens, [ref] $errors)
     Assert-Equal 0 $errors.Count 'syntaxis'
-    $forbidden = '(?i)\Arunas(\.exe)?\z|start-process|invoke-command|enter-pssession|psexec|restart-computer|stop-computer'
+    $forbidden = '(?i)\Arunas(\.exe)?\z|start-process|invoke-command|enter-pssession|psexec|restart-computer|stop-computer|\Ashutdown(\.exe)?\z|\Awhoami(\.exe)?\z'
     foreach ($command in @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true))) {
         $name = $command.GetCommandName()
         if ($name) { Assert-True ($name -notmatch $forbidden) "acceptance.ps1 roept $name niet aan" }
