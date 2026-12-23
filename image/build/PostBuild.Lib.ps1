@@ -826,7 +826,7 @@ function Invoke-SignerTool {
     return [pscustomobject]@{ Status = 'ok'; Lines = @(ConvertTo-SignerSummaryLine -Json $text) }
 }
 
-# --- Controle van het image op de test-VM (bouwaccounts, extensies, resten van het vastleggen en de service cdrom) ---
+# --- Controle van het image op de test-VM (bouwaccounts, extensies, resten van het vastleggen, de service cdrom en de XAML-pakketten van Windows) ---
 
 # De regels voor een Run Command op de test-VM, in een taal die ook onder Constrained Language Mode draait (de gehandhaafde ronde): alleen
 # cmdlets, operatoren en net.exe, geen .NET-aanroepen. De test-VM krijgt van een beleid van het subscription ook extensies, maar die komen
@@ -841,6 +841,10 @@ function Invoke-SignerTool {
 # groep Administrators en elke map onder Users waarvan de naam met de naam van het bouwaccount begint (risebuilder*), met per account of
 # het is ingeschakeld, en het RID van het account van de test-VM (500 is het ingebouwde account, door Azure hernoemd). Zijn beide namen
 # gelijk, dan bewijst de controle niets en weigert deze functie.
+# De XAML-pakketten van Windows (MicrosoftWindows.Client.CBS, Microsoft.UI.Xaml.CBS en MicrosoftWindows.Client.Core; zie image/build/README.md, 'De XAML-pakketten
+# na sysprep'): het script meldt de build en de revisie van Windows (xaml.build en xaml.revision) en per pakket wat Get-AppxPackage -AllUsers geeft: het aantal gevonden
+# versies, de Status, of het pakket gedeeltelijk is gestaged en hoeveel gebruikers het hebben geinstalleerd of gestaged (alleen tellingen, geen SID's). Een pakket
+# waarvoor de opdracht faalt, staat als null. Dit zijn gegevens van een VM zonder aanmelding: wat een gezond image dan toont, is niet vastgesteld.
 function New-TestVmHygieneLine {
     [CmdletBinding()]
     param(
@@ -893,7 +897,27 @@ function New-TestVmHygieneLine {
         '$buildMarker = $null',
         'try { $buildMarker = Test-Path -LiteralPath ($env:SystemDrive + ''\RISE\state\build-vm.marker'') -ErrorAction Stop } catch { $buildMarker = $null }',
         '$buildListed = (($buildAccounts.Count -gt 0) -or ($buildMembers.Count -gt 0) -or (($null -ne $buildFolders) -and ($buildFolders.Count -gt 0)))',
-        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = $buildListed; buildAccounts = $buildAccounts; buildMembers = $buildMembers; buildFolders = $buildFolders; adminRid = $adminRid; users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom; riseFolders = $riseFolders; buildMarker = $buildMarker }',
+        '$xamlBuild = $null',
+        '$xamlRevision = $null',
+        'try { $nt = Get-ItemProperty -LiteralPath ''HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'' -ErrorAction Stop; $xamlBuild = [string] $nt.CurrentBuildNumber; $xamlRevision = [int] $nt.UBR } catch { $xamlBuild = $null; $xamlRevision = $null }',
+        '$xamlNames = @(''MicrosoftWindows.Client.CBS'', ''Microsoft.UI.Xaml.CBS'', ''MicrosoftWindows.Client.Core'')',
+        '$xamlAll = $null',
+        'try { $xamlAll = @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $xamlNames -contains $_.Name }) } catch { $xamlAll = $null }',
+        '$xamlPackages = @{}',
+        'foreach ($xamlName in $xamlNames) {',
+        '    $xamlEntry = $null',
+        '    if ($null -ne $xamlAll) {',
+        '        $xamlFound = @($xamlAll | Where-Object { $_.Name -eq $xamlName })',
+        '        $xamlInstalled = 0; $xamlStaged = 0; $xamlOther = 0',
+        '        foreach ($xamlItem in $xamlFound) { foreach ($xamlUser in @($xamlItem.PackageUserInformation)) { $xamlState = [string] $xamlUser.InstallState; if ($xamlState -eq ''Installed'') { $xamlInstalled++ } elseif ($xamlState -eq ''Staged'') { $xamlStaged++ } else { $xamlOther++ } } }',
+        '        $xamlStatus = $null; $xamlPartial = $null',
+        '        if ($xamlFound.Count -gt 0) { $xamlStatus = [string] $xamlFound[0].Status; $xamlPartial = ($xamlFound[0].IsPartiallyStaged -eq $true) }',
+        '        $xamlEntry = @{ found = $xamlFound.Count; status = $xamlStatus; partial = $xamlPartial; installed = $xamlInstalled; staged = $xamlStaged; other = $xamlOther }',
+        '    }',
+        '    $xamlPackages[$xamlName] = $xamlEntry',
+        '}',
+        '$xaml = @{ build = $xamlBuild; revision = $xamlRevision; packages = $xamlPackages }',
+        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = $buildListed; buildAccounts = $buildAccounts; buildMembers = $buildMembers; buildFolders = $buildFolders; adminRid = $adminRid; users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom; riseFolders = $riseFolders; buildMarker = $buildMarker; xaml = $xaml }',
         'Write-Output (''RISE-HYGIENE '' + (ConvertTo-Json -InputObject $result -Compress))')
 }
 
@@ -970,6 +994,104 @@ function Get-CaptureLeftoverPoint {
     return [pscustomobject]@{ Name = $Name; State = 'ok'; Detail = 'geen map rise-* onder Users, geen bestand build-vm.marker en de probe-checks captureLeftoverProfile en buildMarkerAbsent zijn waar' }
 }
 
+# Het zevende punt van de controle van het image: de XAML-pakketten van Windows 11 (MicrosoftWindows.Client.CBS, Microsoft.UI.Xaml.CBS en MicrosoftWindows.Client.Core; zie
+# image/build/README.md, 'De XAML-pakketten na sysprep'). Wat dit punt WEL bewijst: dat de Windows-update die de vertraagde registratie van die pakketten herstelt (KB5072911;
+# de probe-check xamlFixPresent, vanaf revisie 8973 voor build 26100 en 26200) in het image zit, en wat Get-AppxPackage -AllUsers van de drie pakketten zegt (de Status, of ze
+# gedeeltelijk zijn gestaged en voor hoeveel gebruikers ze zijn geinstalleerd of gestaged), zodat de eerste test-VM laat zien hoe een gezond image eruitziet. Wat het NIET bewijst:
+# dat de pakketten voor een nieuwe gebruiker worden geregistreerd, dat sysprep ze goed heeft achtergelaten en dat een aanmelding werkt (explorer, het Startmenu, Instellingen):
+# dat toont alleen een echte aanmelding, en die is niet geautomatiseerd. Een afwijking is alleen de update die ontbreekt (de probe): dat is de enige regel met een gedocumenteerde
+# grens. Niet gemeten (een waarschuwing, geen mislukte test): een lezing die faalt, een pakket dat Get-AppxPackage -AllUsers niet vindt, een pakket met een Status anders dan Ok en
+# een pakket dat gedeeltelijk is gestaged. Wat een gezond image voor een VM zonder aanmelding van deze pakketten toont, is niet vastgesteld, en een weigering op een aanname zou
+# elk image kunnen blokkeren. Is de gezonde stand bekend, dan kan een Status anders dan Ok een afwijking worden. Voor 'in orde' zijn beide metingen nodig (de probe en het script op de VM).
+function Get-XamlPackagesPoint {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        # Het veld xaml uit het antwoord van het script op de VM, of $null als het er niet is.
+        [AllowNull()]
+        [object] $Xaml = $null,
+
+        # De laatste meting van de probe, voor de check xamlFixPresent.
+        [AllowNull()]
+        [object] $Probe = $null
+    )
+
+    $probeValue = $null
+    if ($null -ne $Probe) {
+        $checks = Get-OptionalProperty -InputObject $Probe -Name 'checks'
+        if ($null -ne $checks) {
+            $probeValue = Get-OptionalProperty -InputObject $checks -Name 'xamlFixPresent'
+        }
+    }
+    $windowsText = ''
+    $packages = $null
+    if ($null -ne $Xaml) {
+        $build = [string] (Get-OptionalProperty -InputObject $Xaml -Name 'build' -Default '')
+        $revision = [string] (Get-OptionalProperty -InputObject $Xaml -Name 'revision' -Default '')
+        if ($build -match '^[0-9]{4,6}$' -and $revision -match '^[0-9]{1,8}$') {
+            $windowsText = "Windows $build.$revision"
+        }
+        $packages = Get-OptionalProperty -InputObject $Xaml -Name 'packages'
+    }
+    $bad = [System.Collections.Generic.List[string]]::new()
+    $unknown = [System.Collections.Generic.List[string]]::new()
+    $facts = [System.Collections.Generic.List[string]]::new()
+    if ($probeValue -isnot [bool]) {
+        $unknown.Add('de probe meldt de check xamlFixPresent niet')
+    }
+    elseif (-not $probeValue) {
+        $of = if ($windowsText) { "; $windowsText" } else { '' }
+        $bad.Add("de probe meldt xaml-fix-missing (de check xamlFixPresent is onwaar$of): de update van eind juli 2026 die de vertraagde registratie van de XAML-pakketten herstelt (KB5072911) zit niet in dit image")
+    }
+    elseif ($windowsText) {
+        $facts.Add("$windowsText bevat die update")
+    }
+    $short = @{ 'MicrosoftWindows.Client.CBS' = 'Client.CBS'; 'Microsoft.UI.Xaml.CBS' = 'UI.Xaml.CBS'; 'MicrosoftWindows.Client.Core' = 'Client.Core' }
+    if ($null -eq $packages) {
+        $unknown.Add('de XAML-pakketten zijn niet gelezen (het script op de VM gaf geen gegevens)')
+    }
+    else {
+        foreach ($package in 'MicrosoftWindows.Client.CBS', 'Microsoft.UI.Xaml.CBS', 'MicrosoftWindows.Client.Core') {
+            $entry = Get-OptionalProperty -InputObject $packages -Name $package
+            if ($null -eq $entry) {
+                $unknown.Add("Get-AppxPackage -AllUsers gaf geen antwoord voor $package")
+                continue
+            }
+            $found = 0
+            if (-not [int]::TryParse([string] (Get-OptionalProperty -InputObject $entry -Name 'found' -Default ''), [ref] $found) -or $found -lt 0) {
+                $unknown.Add("Get-AppxPackage -AllUsers gaf een onbruikbaar antwoord voor $package")
+                continue
+            }
+            if ($found -eq 0) {
+                $unknown.Add("$package is niet gevonden door Get-AppxPackage -AllUsers (wat een gezond image voor een VM zonder aanmelding toont, is niet vastgesteld)")
+                continue
+            }
+            $installed = 0
+            $staged = 0
+            [void] [int]::TryParse([string] (Get-OptionalProperty -InputObject $entry -Name 'installed' -Default ''), [ref] $installed)
+            [void] [int]::TryParse([string] (Get-OptionalProperty -InputObject $entry -Name 'staged' -Default ''), [ref] $staged)
+            $status = Get-SafeName -Value ([string] (Get-OptionalProperty -InputObject $entry -Name 'status' -Default '')) -MaxLength 24
+            if ($status -cne 'Ok') {
+                $unknown.Add("$package heeft de Status $(if ($status) { $status } else { '(leeg)' }) en niet Ok (de gezonde stand van een VM zonder aanmelding is niet vastgesteld)")
+            }
+            elseif ((Get-OptionalProperty -InputObject $entry -Name 'partial') -eq $true) {
+                $unknown.Add("$package is gedeeltelijk gestaged")
+            }
+            $facts.Add("$($short[$package]): $found versie(s), Status $(if ($status) { $status } else { '(leeg)' }), $installed gebruiker(s) geinstalleerd en $staged gestaged")
+        }
+    }
+    if ($bad.Count -gt 0) {
+        return [pscustomobject]@{ Name = $Name; State = 'afwijking'; Detail = ($bad -join '; ') }
+    }
+    if ($unknown.Count -gt 0) {
+        $known = if ($facts.Count -gt 0) { " (wel gemeten: $($facts -join '; '))" } else { '' }
+        return [pscustomobject]@{ Name = $Name; State = 'niet gemeten'; Detail = "$($unknown -join '; ')$known" }
+    }
+    return [pscustomobject]@{ Name = $Name; State = 'ok'; Detail = "$($facts -join '; '); dit bewijst niet dat de pakketten voor een nieuwe gebruiker worden geregistreerd en niet dat een aanmelding werkt" }
+}
+
 # Leest de regel RISE-HYGIENE {json} uit de uitvoer van het script en geeft per punt ok, afwijking of niet gemeten. Een punt dat het
 # script niet kon lezen (geen waarde in het antwoord) is niet gemeten, geen afwijking. Het laatste punt gebruikt ook de laatste meting van
 # de probe (Probe), zie Get-CaptureLeftoverPoint.
@@ -998,13 +1120,15 @@ function Get-TestVmHygienePoint {
     }
     $names = @('Computernaam is nieuw', 'Bouwaccount staat niet in het image', 'Geen overige lokale gebruikers of beheerders (ook het tijdelijke sysprep-account)',
         'Geen map van een beleidsextensie in C:\Packages\Plugins (ouder dan de uitrol van de VM)', 'Start van de service cdrom is 1',
-        'Geen resten van het vastleggen (geen map rise-* onder Users, geen markering build-vm.marker, probe-checks captureLeftoverProfile en buildMarkerAbsent waar)')
+        'Geen resten van het vastleggen (geen map rise-* onder Users, geen markering build-vm.marker, probe-checks captureLeftoverProfile en buildMarkerAbsent waar)',
+        'XAML-pakketten van Windows (de update voor de late registratie zit erin; de drie pakketten zijn gemeld; geen bewijs voor een aanmelding)')
     $points = [System.Collections.Generic.List[object]]::new()
     if ($null -eq $report) {
         foreach ($name in $names[0..4]) {
             $points.Add([pscustomobject]@{ Name = $name; State = 'niet gemeten'; Detail = 'het script op de VM gaf geen geldige regel RISE-HYGIENE' })
         }
         $points.Add((Get-CaptureLeftoverPoint -Name $names[5] -RiseFolders $null -FoldersRead $false -Probe $Probe))
+        $points.Add((Get-XamlPackagesPoint -Name $names[6] -Xaml $null -Probe $Probe))
         return @($points)
     }
     $computer = Get-OptionalProperty -InputObject $report -Name 'computerName'
@@ -1100,6 +1224,8 @@ function Get-TestVmHygienePoint {
     $markerProperty = $report.PSObject.Properties['buildMarker']
     $markerPresent = if (($null -ne $markerProperty) -and ($markerProperty.Value -is [bool])) { [bool] $markerProperty.Value } else { $null }
     $points.Add((Get-CaptureLeftoverPoint -Name $names[5] -RiseFolders $(if ($foldersRead) { $riseProperty.Value } else { $null }) -FoldersRead $foldersRead -Probe $Probe -MarkerPresent $markerPresent))
+    $xamlProperty = $report.PSObject.Properties['xaml']
+    $points.Add((Get-XamlPackagesPoint -Name $names[6] -Xaml $(if ($null -ne $xamlProperty) { $xamlProperty.Value } else { $null }) -Probe $Probe))
     return @($points)
 }
 
@@ -1120,7 +1246,7 @@ function Get-TestVmHygiene {
         [Parameter(Mandatory)]
         [datetime] $DeployedUtc,
 
-        # De laatste meting van de probe, voor de checks captureLeftoverProfile en buildMarkerAbsent.
+        # De laatste meting van de probe, voor de checks captureLeftoverProfile, buildMarkerAbsent en xamlFixPresent.
         [AllowNull()]
         [object] $Probe = $null
     )

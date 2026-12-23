@@ -1754,6 +1754,13 @@ $script:RiseChecks = @(
             if ($null -eq $d.BuildMarker) { return $false }
             return (-not [bool] $d.BuildMarker)
         }
+    },
+    # De Windows-update die de vertraagde registratie van de XAML-pakketten herstelt (KB5072911) zit in het image. Dit bewijst NIET dat de pakketten zijn
+    # geregistreerd en niet dat een aanmelding werkt: zie de regio 'De XAML-pakketten van Windows 11'. Een provider die niet antwoordt, telt als niet in orde.
+    @{ Name = 'xamlFixPresent'; Code = 'xaml-fix-missing'; Test = {
+            param($d)
+            return (Test-RiseXamlFix -Windows $d.WindowsRevision)
+        }
     }
 )
 
@@ -1790,7 +1797,7 @@ function Get-RiseReadiness {
     $d = @{}
     foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'DeviceGuard', 'Listeners',
         'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'Shell', 'BootTime',
-        'CommandLineAudit', 'CaptureLeftovers', 'BuildMarker') {
+        'CommandLineAudit', 'CaptureLeftovers', 'BuildMarker', 'WindowsRevision') {
         $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
     }
     $d['AppControl'] = Invoke-RiseProvider -Providers $Providers -Name 'AppControl' -Errors $errors -Arguments @(, $d['Profile'])
@@ -2148,6 +2155,8 @@ function New-RiseDefaultProviders {
     $p['CaptureLeftovers'] = { Get-RiseCaptureLeftoverProfile }
     # De markering van de bouw-VM (state\build-vm.marker): op een examen-VM bestaat ze niet.
     $p['BuildMarker'] = { Test-RiseBuildMarker }
+    # De Windows-versie (build en revisie) voor xamlFixPresent.
+    $p['WindowsRevision'] = { Get-RiseWindowsRevision }
     $p['PlatformApps'] = { param($Profile) Get-RisePlatformAppStatus -Profile $Profile }
     $p['ForeignPacks'] = { param($Profile, $Ceiling) Get-RiseForeignPackPolicies -Profile $Profile -Ceiling $Ceiling }
     $p['EdgeExpected'] = { param($Profile) Get-RiseEdgeSettingsForProfile -Profile $Profile }
@@ -2597,6 +2606,78 @@ function Test-RiseBuildMarker {
     [CmdletBinding()]
     param()
     return [bool] (Test-Path -LiteralPath (Get-RisePath -Name BuildMarkerFile))
+}
+
+#endregion
+
+#region De XAML-pakketten van Windows 11
+
+# Windows 11 24H2 en 25H2 (build 26100 en 26200) en Windows Server 2025 hangen voor explorer.exe, het Startmenu, Instellingen en de taakbalk af van drie
+# XAML-pakketten: MicrosoftWindows.Client.CBS, Microsoft.UI.Xaml.CBS en MicrosoftWindows.Client.Core. Zijn ze niet (op tijd) geregistreerd, dan volgen een zwart
+# scherm bij de aanmelding en apps die niet starten. Twee oorzaken zijn gedocumenteerd:
+#   1. sysprep als SYSTEM (Learn, 'Fix Black Screen After Running Sysprep as System on Windows 11 or Windows Server 2025'). RISE draait sysprep als een tijdelijk
+#      lokaal account (image/build/vm/README.md, 'De strategie'); of dat genoeg is, is NIET GEMETEN;
+#   2. Windows-updates die zijn geinstalleerd voor de eerste aanmelding (KB5072911). Daar valt een image met updates onder, ook voor een examen-VM. Microsoft herstelt
+#      het met de updates vanaf 23 juni 2026 (KB5095093, build 26100.8737 en 26200.8737), geleidelijk uitgerold en 'volledig beschikbaar in de maand erna'; wie een
+#      update van voor eind juli 2026 gebruikt, kan het probleem nog hebben.
+# De drempel hieronder is de eerste update van eind juli 2026 (2026-07 D, 28 juli 2026, revisie 8973 voor zowel 26100 als 26200): een voorzichtige lezing van die tekst,
+# niet het getal van Microsoft zelf. xamlFixPresent bewijst alleen dat die update in het image zit. Het bewijst NIET dat de pakketten zijn geregistreerd en niet dat een
+# aanmelding werkt: dat toont alleen een echte aanmelding (zie image/build/README.md, 'De XAML-pakketten na sysprep'). Een andere build (ouder dan 26100 of een nieuwere
+# versie) is niet gedocumenteerd: daar is de check waar, zolang de build en de revisie te lezen zijn.
+$script:RiseXamlFixRevision = @{ 26100 = 8973; 26200 = 8973 }
+
+# De Windows-versie zoals de registersleutel CurrentVersion die geeft: CurrentBuildNumber (bijvoorbeeld 26200) en UBR (de revisie). Het register wordt 64-bit
+# gelezen, zoals de andere lezers van deze module. Geeft $null als een van de twee ontbreekt.
+function Get-RiseWindowsVersionValue {
+    [CmdletBinding()]
+    param()
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $base.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion')
+        if ($null -eq $key) { return $null }
+        try {
+            $build = $key.GetValue('CurrentBuildNumber', $null)
+            $revision = $key.GetValue('UBR', $null)
+            if ($null -eq $build -or $null -eq $revision) { return $null }
+            return [pscustomobject]@{ Build = [string] $build; Revision = $revision }
+        }
+        finally {
+            $key.Dispose()
+        }
+    }
+    finally {
+        $base.Dispose()
+    }
+}
+
+# De provider WindowsRevision: Build (tekst met cijfers) en Revision (geheel getal). Een waarde die ontbreekt of niet te lezen is, geeft een fout: de check is dan
+# onwaar (niet vast te stellen) en probe-error komt in de redenen.
+function Get-RiseWindowsRevision {
+    [CmdletBinding()]
+    param([scriptblock] $Reader)
+    if ($null -eq $Reader) { $Reader = { Get-RiseWindowsVersionValue } }
+    $info = & $Reader
+    if (-not (Test-RiseObject $info)) { throw 'windows-revision-unreadable' }
+    $build = [string] (Get-RisePropertyValue $info 'Build')
+    $revision = Get-RisePropertyValue $info 'Revision'
+    if ($build -notmatch '\A[0-9]{4,6}\z' -or ($revision -isnot [int] -and $revision -isnot [long] -and $revision -isnot [uint32])) { throw 'windows-revision-unreadable' }
+    return [pscustomobject]@{ Build = $build; Revision = [int] $revision }
+}
+
+# Zit de update die de vertraagde registratie van de XAML-pakketten herstelt in deze Windows-versie? Geeft onwaar als de versie niet te lezen is. Voor build 26100 en
+# 26200 moet de revisie minstens $script:RiseXamlFixRevision zijn; elke andere build is niet gedocumenteerd en geeft waar.
+function Test-RiseXamlFix {
+    [CmdletBinding()]
+    param([AllowNull()] $Windows)
+    if (-not (Test-RiseObject $Windows)) { return $false }
+    $build = 0
+    if (-not [int]::TryParse([string] (Get-RisePropertyValue $Windows 'Build'), [ref] $build)) { return $false }
+    $revisionValue = Get-RisePropertyValue $Windows 'Revision'
+    if ($revisionValue -isnot [int] -and $revisionValue -isnot [long]) { return $false }
+    $revision = [int64] $revisionValue
+    if ($revision -lt 0) { return $false }
+    if (-not $script:RiseXamlFixRevision.ContainsKey($build)) { return $true }
+    return ($revision -ge [int64] $script:RiseXamlFixRevision[$build])
 }
 
 #endregion
