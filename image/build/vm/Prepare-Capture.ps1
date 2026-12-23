@@ -204,7 +204,7 @@ $script:XamlPackages = @(
     @('MicrosoftWindows.Client.CBS', 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'),
     @('Microsoft.UI.Xaml.CBS', 'Microsoft.UI.Xaml.CBS_8wekyb3d8bbwe'),
     @('MicrosoftWindows.Client.Core', 'MicrosoftWindows.Client.Core_cw5n1h2txyewy'))
-$script:StartGraceSeconds = 60
+$script:StartGraceLimit = 60
 $script:LaunchKind = 'task'
 $script:StartedProcess = $null
 $script:LogonUsers = $null
@@ -2062,24 +2062,26 @@ function Get-AuditItem {
 # in het laboratorium en met -TaskEventLog staat het tijdens de run aan. Let vooral op 100, 101, 103, 107, 110, 111, 118, 119, 129, 200, 201, 202, 203, 311,
 # 322, 324 en 332.
 function Get-TaskEventItem {
-    param([hashtable] $P, [int] $Max)
+    param([hashtable] $P, [int] $Max, [switch] $Compact)
     $items = New-Object System.Collections.Generic.List[object]
     try {
         $since = ((& $P['Now']).UtcDateTime).AddMinutes(-60)
         $logs = ConvertTo-List (& $P['FindEventLog'] $script:TaskEventLogName)
         if ($logs.Count -eq 0) {
-            [void] $items.Add((New-FixedItem ('LOGBOEK Taken: ' + $script:TaskEventLogName + ' bestaat niet')))
+            if (-not $Compact) { [void] $items.Add((New-FixedItem ('LOGBOEK Taken: ' + $script:TaskEventLogName + ' bestaat niet'))) }
             return , $items.ToArray()
         }
         $name = [string] $logs[0].Name
         $state = 'uit'
         if ([bool] $logs[0].Enabled) { $state = 'aan' }
-        [void] $items.Add((New-FixedItem ('LOGBOEK Taken: ' + (ConvertTo-DiagText -Text $name -MaxLength 70) + ' staat ' + $state + '; de laatste ' + [string] $Max + ' gebeurtenissen van de taak ' + $TaskName + ' (laatste 60 minuten)')))
+        if (-not $Compact) {
+            [void] $items.Add((New-FixedItem ('LOGBOEK Taken: ' + (ConvertTo-DiagText -Text $name -MaxLength 70) + ' staat ' + $state + '; de laatste ' + [string] $Max + ' gebeurtenissen van de taak ' + $TaskName + ' (laatste 60 minuten)')))
+        }
         $events = ConvertTo-List (& $P['GetEvents'] @($name) 100 $null $since)
         $pattern = [regex]::Escape($TaskName)
         $mine = @($events | Where-Object { ([string] $_.Text) -match $pattern } | Sort-Object -Property @{ Expression = { [DateTime] $_.Time }; Descending = $true })
         if ($mine.Count -gt $Max) { $mine = @($mine[0..($Max - 1)]) }
-        if ($mine.Count -eq 0) { [void] $items.Add((New-FixedItem 'TAAKEV: geen gebeurtenissen van de taak')) }
+        if ($mine.Count -eq 0 -and -not $Compact) { [void] $items.Add((New-FixedItem 'TAAKEV: geen gebeurtenissen van de taak')) }
         foreach ($event in $mine) {
             $level = Get-JsonProperty $event 'Level'
             $levelText = 'n?'
@@ -2133,7 +2135,7 @@ function Get-LogonDiagItem {
     }
     $eventMax = 4
     if ($Full) { $eventMax = 10 }
-    foreach ($item in (Get-TaskEventItem -P $P -Max $eventMax)) { [void] $items.Add($item) }
+    foreach ($item in (Get-TaskEventItem -P $P -Max $eventMax -Compact:(-not $Full))) { [void] $items.Add($item) }
     if ($Full) {
         foreach ($item in (Get-SecurityEventItem -P $P -Max 6)) { [void] $items.Add($item) }
     }
@@ -2793,7 +2795,7 @@ function Wait-ForSysprep {
         }
         if ($active -or $queued) {
             # Er loopt iets (of de Taakplanner houdt de taak vast), maar sysprep zelf is er niet: Queued telt niet als gestart.
-            if (-not $seen -and $elapsed -ge $script:StartGraceSeconds) {
+            if (-not $seen -and $elapsed -ge $script:StartGraceLimit) {
                 Add-Line ('SYSPREP: sysprep is niet gestart: na ' + [string] [int] $elapsed + ' seconden staat ' + $what + ' op ' + [string] $launch.State + ' (resultaat ' + (Get-TaskResultText $result) + ') zonder sysprep-proces en zonder setupact.log of setuperr.log')
                 return 'sysprep-not-started'
             }
@@ -3173,7 +3175,7 @@ function Invoke-Capture {
         if ([bool] (& $P['MarkerExists'] $markerPath)) { $markerNow = 'aanwezig' }
         Add-Line ('PLAN: als laatste actie voor de taak start de markering verwijderen (nu ' + $markerNow + '): ' + $markerPath)
         Add-Line ('PLAN: taak starten en wachten tot ImageState ' + $script:TargetImageState + ' is en tot taak en sysprep zijn geeindigd (hoogstens ' + $limitText + ')')
-        Add-Line ('PLAN: staat de taak na ' + $script:StartGraceSeconds + ' seconden nog op Queued, of draait er dan geen sysprep en is er geen setupact.log of setuperr.log: sysprep-not-started')
+        Add-Line ('PLAN: staat de taak na ' + $script:StartGraceLimit + ' seconden nog op Queued, of draait er dan geen sysprep en is er geen setupact.log of setuperr.log: sysprep-not-started')
         if ($TaskEventLog) { Add-Line ('PLAN: voor de taak wordt geregistreerd staan ' + $script:TaskEventLogName + ' en de controle op aanmelden (auditpol, Logon) tijdelijk aan; ze gaan in een finally terug') }
         Add-Line ('PLAN: tijdens het wachten elke ' + $script:StatusSeconds + ' seconden een statusregel WACHT, ook in het statusbestand (alleen SYSTEM en Administrators; weg bij een geslaagde capture): ' + (Get-StatusPath))
         Add-Line 'PLAN: taak, account en profiel opruimen (een profiel dat blijft staan is een waarschuwing) en ImageState nalezen; de VM wordt niet afgesloten en niet herstart'
@@ -3411,7 +3413,7 @@ try {
     if ($Phase -eq 'Diagnose' -and -not $PSBoundParameters.ContainsKey('Part')) { throw 'part-required' }
     if ($TaskEventLog -and $Phase -ne 'Capture') { throw 'task-event-log-needs-capture' }
     $script:TimeoutSeconds = $SysprepTimeoutSeconds
-    $script:StartGraceSeconds = $StartGraceSeconds
+    $script:StartGraceLimit = $StartGraceSeconds
     if ($TaskName -cnotmatch '^RISE [A-Za-z0-9 ._-]{1,59}$' -or $TaskName -eq $script:FirstBootTaskName) { throw 'invalid-task-name' }
     if ($AccountName -cnotmatch '^rise-[a-z0-9-]{1,14}$') { throw 'invalid-account-name' }
     if (-not $WindowsDirectory) { $WindowsDirectory = $env:WINDIR }
