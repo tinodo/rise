@@ -150,6 +150,8 @@ $script:StatusSeconds = 30
 $script:StatusLineChars = 230
 $script:StatusLeaf = 'rise-capture-status.log'
 $script:StatusWarned = $false
+$script:ProcessInstances = $null
+$script:OwnerSeconds = 30
 $script:LabLogLeaf = 'rise-sysprep-lab.log'
 $script:LabScriptLeaf = 'rise-sysprep-lab.ps1'
 $script:SystemSid = 'S-1-5-18'
@@ -447,14 +449,16 @@ function New-DefaultProvider {
         [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.ASCIIEncoding))
     }
     # Alle processen (Win32_Process) in een vaste vorm: naam zonder .exe, ouder, sessie, aantal threads, starttijd, CPU-tijd in seconden (kernel
-    # plus gebruiker) en werkset in MB.
+    # plus gebruiker) en werkset in MB. De CIM-objecten blijven bewaard voor GetProcessOwner: GetOwner op een bestaand object is sneller dan opnieuw zoeken.
     $p['GetProcesses'] = {
         $list = New-Object System.Collections.Generic.List[object]
+        $instances = @{}
         foreach ($item in @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)) {
             $name = [string] $item.Name
             if ($name.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $name = $name.Substring(0, $name.Length - 4) }
             $start = $null
             if ($null -ne $item.CreationDate) { $start = [DateTime] $item.CreationDate }
+            $instances[[int] $item.ProcessId] = $item
             [void] $list.Add([pscustomobject]@{
                     Name = $name
                     ProcessId = [int] $item.ProcessId
@@ -466,12 +470,15 @@ function New-DefaultProvider {
                     WorkingSetMB = [int] (([double] $item.WorkingSetSize) / 1MB)
                 })
         }
+        $script:ProcessInstances = $instances
         return , $list.ToArray()
     }
     # De eigenaar van een proces (CIM GetOwner) als DOMEIN\gebruiker, of een lege tekst als Windows het niet geeft.
     $p['GetProcessOwner'] = {
         param($ProcessId)
-        $item = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId=' + [int] $ProcessId) -ErrorAction Stop
+        $item = $null
+        if ($null -ne $script:ProcessInstances -and $script:ProcessInstances.ContainsKey([int] $ProcessId)) { $item = $script:ProcessInstances[[int] $ProcessId] }
+        if ($null -eq $item) { $item = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId=' + [int] $ProcessId) -ErrorAction Stop }
         if ($null -eq $item) { return '' }
         $answer = Invoke-CimMethod -InputObject $item -MethodName GetOwner -ErrorAction Stop
         if ([int] $answer.ReturnValue -ne 0) { return '' }
@@ -520,14 +527,17 @@ function New-DefaultProvider {
             if (-not $text) { try { $text = (@($item.Properties | Select-Object -First 3 | ForEach-Object { [string] $_.Value }) -join ' ') } catch { $text = '' } }
             [void] $list.Add([pscustomobject]@{ Time = [DateTime] $item.TimeCreated; Id = [int] $item.Id; Source = [string] $item.ProviderName; Log = [string] $item.LogName; Text = $text })
         }
-        return , $list.ToArray()
+        return , @($list.ToArray() | Sort-Object -Property Time -Descending)
     }
-    # Zoekt een logboek op naam (jokertekens mogen): de naam en of het aan staat, of $null als het er niet is.
+    # Zoekt logboeken op naam (jokertekens mogen): per gevonden logboek de naam en of het aan staat; geen enkel logboek geeft een lege lijst. Geen
+    # Select-Object -First: dat stopt de pijplijn van Get-WinEvent en laat het hele script stilzwijgend eindigen.
     $p['FindEventLog'] = {
         param($Pattern)
-        $found = @(Get-WinEvent -ListLog $Pattern -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($found.Count -eq 0) { return $null }
-        return [pscustomobject]@{ Name = [string] $found[0].LogName; Enabled = [bool] $found[0].IsEnabled }
+        $list = New-Object System.Collections.Generic.List[object]
+        foreach ($found in @(Get-WinEvent -ListLog $Pattern -ErrorAction SilentlyContinue)) {
+            [void] $list.Add([pscustomobject]@{ Name = [string] $found.LogName; Enabled = [bool] $found.IsEnabled })
+        }
+        return , $list.ToArray()
     }
     # De taken met een naam die bij het patroon past: staat, laatste resultaat en laatste starttijd.
     $p['GetTaskInfos'] = {
@@ -1364,13 +1374,15 @@ function Write-SysprepStatus {
 
 # De regel voor een proces in de diagnose: naam#id, ouder, sessie, eigenaar (CIM GetOwner), CPU in seconden, threads, starttijd, werkset in MB.
 function Get-ProcessDiagText {
-    param([hashtable] $P, $Process)
+    param([hashtable] $P, $Process, [switch] $SkipOwner)
     $owner = '?'
-    try {
-        $answer = [string] (& $P['GetProcessOwner'] ([int] $Process.ProcessId))
-        if ($answer -ne '') { $owner = $answer }
+    if (-not $SkipOwner) {
+        try {
+            $answer = [string] (& $P['GetProcessOwner'] ([int] $Process.ProcessId))
+            if ($answer -ne '') { $owner = $answer }
+        }
+        catch { $owner = '?' }
     }
-    catch { $owner = '?' }
     $cpu = ([Math]::Round([double] $Process.CpuSeconds, 1)).ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
     $text = 'PROC ' + [string] $Process.Name + '#' + [string] $Process.ProcessId + ' p' + [string] $Process.ParentProcessId + ' s' + [string] $Process.SessionId + ' ' + $owner + ' cpu' + $cpu + ' t' + [string] $Process.ThreadCount + ' ' + (Format-Clock $Process.StartTime) + ' ' + [string] $Process.WorkingSetMB + 'M'
     return (ConvertTo-DiagText -Text $text -MaxLength 120)
@@ -1393,8 +1405,10 @@ function Get-ProcessDiagLine {
     }
     $used = 0
     $shown = 0
+    # CIM GetOwner kan op een drukke machine een halve seconde of meer duren per proces: na $script:OwnerSeconds seconden vragen we de eigenaar niet meer.
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
     foreach ($process in $ordered) {
-        $text = Get-ProcessDiagText -P $P -Process $process
+        $text = Get-ProcessDiagText -P $P -Process $process -SkipOwner:($watch.Elapsed.TotalSeconds -gt $script:OwnerSeconds)
         if ($used + $text.Length + 2 -gt $Budget - 32) { break }
         $used += $text.Length + 2
         [void] $lines.Add($text)
@@ -1804,7 +1818,7 @@ function Get-LogSectionItem {
     }
     if ($read.Head.Count -eq 0 -and $read.Tail.Count -eq 0) { [void] $items.Add((New-DiagItem '  (het bestand is leeg)' $true)) }
     foreach ($line in $read.Head) { [void] $items.Add((New-DiagItem $line $false)) }
-    if ($read.Skipped -ne 0) {
+    if ($read.Skipped -ne 0 -and $read.Head.Count -gt 0) {
         $skipped = 'meer dan 128 KB: de regels tussen de eerste en de laatste zijn niet gelezen'
         if ($read.Skipped -gt 0) { $skipped = [string] $read.Skipped + ' regel(s) overgeslagen' }
         [void] $items.Add((New-DiagItem ('  ... (' + $skipped + ')') $true))
@@ -1923,9 +1937,9 @@ function Get-DiagnoseItemFour {
 }
 
 # De regels van een groep gebeurtenissen voor deel 5: Label hh:mm:ss id bron: tekst (de tekst hoogstens 110 tekens, zonder ID's; van de bron is het
-# voorvoegsel Microsoft-Windows- weggelaten).
+# voorvoegsel Microsoft-Windows- weggelaten). Met -LogLabel staat de naam van het logboek (Application of System) op de plek van het label.
 function Get-EventItem {
-    param([hashtable] $P, [string] $Label, [string[]] $LogNames, [int] $Max, $Levels, [DateTime] $SinceUtc)
+    param([hashtable] $P, [string] $Label, [string[]] $LogNames, [int] $Max, $Levels, [DateTime] $SinceUtc, [switch] $LogLabel)
     $items = New-Object System.Collections.Generic.List[object]
     try {
         $events = ConvertTo-List (& $P['GetEvents'] $LogNames $Max $Levels $SinceUtc)
@@ -1933,7 +1947,7 @@ function Get-EventItem {
         if ($sorted.Count -eq 0) { [void] $items.Add((New-DiagItem ('EV ' + $Label + ': geen gebeurtenissen') $true)) }
         foreach ($event in $sorted) {
             $name = $Label
-            if ($LogNames.Count -gt 1) { $name = [string] $event.Log }
+            if ($LogLabel) { $name = [string] $event.Log }
             $source = ConvertTo-DiagText -Text ([regex]::Replace([string] $event.Source, '^Microsoft-Windows-', '')) -MaxLength 40
             $text = ConvertTo-DiagText -Text ([string] $event.Text) -MaxLength 110 -Collapse
             [void] $items.Add((New-DiagItem ('EV ' + $name + ' ' + (Format-Clock $event.Time) + ' ' + [string] $event.Id + ' ' + $source + ': ' + $text) $false))
@@ -1945,14 +1959,15 @@ function Get-EventItem {
 
 # Deel 5: de gebeurtenissen van de laatste 30 minuten: Application en System (niveau 3 of lager, hoogstens 8), Setup (hoogstens 5), AppX-deployment
 # (niveau 3 of lager, hoogstens 6), User Profile Service (hoogstens 6) en TaskScheduler (hoogstens 6, alleen als dat logboek aan staat). De logboeken
-# van AppX en TaskScheduler worden op naam gezocht, want niet elke Windows-versie schrijft ze op dezelfde manier.
+# van AppX, User Profile Service en TaskScheduler worden op naam gezocht (de deployment-server heeft meer dan een logboek, en de naam verschilt per
+# Windows-versie): alle gevonden logboeken worden gelezen.
 function Get-DiagnoseItemFive {
     param([hashtable] $P)
     $items = New-Object System.Collections.Generic.List[object]
     $now = & $P['Now']
     $since = $now.UtcDateTime.AddMinutes(-30)
     [void] $items.Add((New-DiagItem ('DEEL 5/5: gebeurtenissen van de laatste 30 minuten (vanaf ' + (Format-Clock $now.AddMinutes(-30)) + ')') $true))
-    foreach ($item in (Get-EventItem -P $P -Label 'App/Sys' -LogNames @('Application', 'System') -Max 8 -Levels @(1, 2, 3) -SinceUtc $since)) { [void] $items.Add($item) }
+    foreach ($item in (Get-EventItem -P $P -Label 'App/Sys' -LogNames @('Application', 'System') -Max 8 -Levels @(1, 2, 3) -SinceUtc $since -LogLabel)) { [void] $items.Add($item) }
     foreach ($item in (Get-EventItem -P $P -Label 'Setup' -LogNames @('Setup') -Max 5 -Levels $null -SinceUtc $since)) { [void] $items.Add($item) }
     $searches = @(
         @('AppX', '*AppXDeployment*Server*Operational', 6, @(1, 2, 3), $false),
@@ -1961,10 +1976,11 @@ function Get-DiagnoseItemFive {
     foreach ($search in $searches) {
         $label = [string] $search[0]
         try {
-            $log = & $P['FindEventLog'] ([string] $search[1])
-            if ($null -eq $log) { [void] $items.Add((New-DiagItem ('EV ' + $label + ': het logboek ' + [string] $search[1] + ' bestaat niet') $true)); continue }
-            if ($search[4] -and -not [bool] $log.Enabled) { [void] $items.Add((New-DiagItem ('EV ' + $label + ': het logboek staat uit (' + (ConvertTo-DiagText -Text ([string] $log.Name) -MaxLength 70) + ')') $true)); continue }
-            foreach ($item in (Get-EventItem -P $P -Label $label -LogNames @([string] $log.Name) -Max ([int] $search[2]) -Levels $search[3] -SinceUtc $since)) { [void] $items.Add($item) }
+            $logs = ConvertTo-List (& $P['FindEventLog'] ([string] $search[1]))
+            if ($logs.Count -eq 0) { [void] $items.Add((New-DiagItem ('EV ' + $label + ': het logboek ' + [string] $search[1] + ' bestaat niet') $true)); continue }
+            $names = @($logs | Where-Object { -not $search[4] -or [bool] $_.Enabled } | ForEach-Object { [string] $_.Name })
+            if ($names.Count -eq 0) { [void] $items.Add((New-DiagItem ('EV ' + $label + ': het logboek staat uit (' + (ConvertTo-DiagText -Text ([string] $logs[0].Name) -MaxLength 70) + ')') $true)); continue }
+            foreach ($item in (Get-EventItem -P $P -Label $label -LogNames $names -Max ([int] $search[2]) -Levels $search[3] -SinceUtc $since)) { [void] $items.Add($item) }
         }
         catch { [void] $items.Add((New-DiagItem ('EV ' + $label + ': niet te lezen (' + (Get-ExceptionText $_) + ')') $true)) }
     }

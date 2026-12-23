@@ -2002,12 +2002,15 @@ try {
         Assert-TreeUnchanged $eventBefore $eventCase.Directory 'deel 5'
         Assert-Equal 0 @($eventWorld.Calls).Count 'alleen lezen'
 
-        # TaskScheduler aan: dan wordt het gelezen (hoogstens 6). Een logboek dat ontbreekt of niet te lezen is, geeft een regel en breekt niets af.
+        # TaskScheduler aan: dan wordt het gelezen (hoogstens 6). Heeft de deployment-server meer dan een logboek, dan worden ze samen gelezen. Een logboek dat
+        # ontbreekt of niet te lezen is, geeft een regel en breekt niets af.
         $logs['Microsoft-Windows-TaskScheduler/Operational'] = [pscustomobject]@{ Name = 'Microsoft-Windows-TaskScheduler/Operational'; Enabled = $true }
+        $logs['*AppXDeployment*Server*Operational'] = @([pscustomobject]@{ Name = 'Microsoft-Windows-AppXDeployment-Server/Operational'; Enabled = $true }, [pscustomobject]@{ Name = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Enabled = $false })
         $on = New-World @{ Events = $events; EventLogs = $logs; EventsThrow = @('Setup') }
         $onRun = Invoke-DiagnoseRun (New-Case 'diagnose-5-aan') $on 5
         Assert-Equal 0 $onRun.Exit 'met TaskScheduler aan'
         Assert-Equal 5 @($on.EventCalls).Count 'nu vijf logboeken gelezen'
+        Assert-Equal 'Microsoft-Windows-AppXDeployment-Server/Operational+Microsoft-Windows-AppXDeploymentServer/Operational' @($on.EventCalls)[2].Key 'alle gevonden logboeken van de deployment-server, ook een dat uit staat, samen'
         Assert-Equal 6 @($on.EventCalls)[4].Max 'TaskScheduler: hoogstens 6'
         Assert-True ($onRun.Text -match 'EV Setup: niet te lezen \(RuntimeException\)') 'een logboek dat niet te lezen is'
         Assert-True ($onRun.Text -match 'EV Taken: geen gebeurtenissen') 'een logboek zonder gebeurtenissen'
