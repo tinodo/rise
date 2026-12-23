@@ -19,8 +19,8 @@
     "sysprepTimeoutMinutes": 8,
     "sysprepLab": {
       "control": false,
-      "strategies": ["AccountXaml", "System"],
-      "timeoutMinutes": 8
+      "strategies": ["TaskS4U", "StartProcess", "TaskBuiltinAdmin", "StartProcessBuiltinAdmin"],
+      "timeoutMinutes": 5
     }
   },
   "galleries": [

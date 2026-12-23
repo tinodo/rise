@@ -563,21 +563,39 @@ Invoke-ImageTest -Name 'Configuratie: het sysprep-lab hoort bij de bouwmethode v
     $smokeSettings = Get-SysprepSettings -Config $smoke
     Assert-Equal 8 $smokeSettings.TimeoutMinutes 'de rooktest wacht hoogstens 8 minuten op sysprep'
     Assert-True ($null -ne $smokeSettings.Lab -and -not $smokeSettings.Lab.Control) 'de rooktest heeft het lab, zonder control'
-    Assert-Equal 'AccountXaml,System' ($smokeSettings.Lab.Strategies -join ',') 'met de strategieen AccountXaml en System'
-    Assert-Equal 8 $smokeSettings.Lab.TimeoutMinutes 'van 8 minuten'
+    Assert-Equal 'TaskS4U,StartProcess,TaskBuiltinAdmin,StartProcessBuiltinAdmin' ($smokeSettings.Lab.Strategies -join ',') 'met de strategieen TaskS4U, StartProcess, TaskBuiltinAdmin en StartProcessBuiltinAdmin, in die volgorde'
+    Assert-Equal 5 $smokeSettings.Lab.TimeoutMinutes 'van 5 minuten'
     Assert-Equal 120 ([int] $smoke.buildVm.buildTimeoutMinutes) 'en 120 minuten bouwtijd'
     $controlConfig = Read-ImageConfig -Path 'image/config/rise-smoke-control.json' -CheckPacks
     $controlSettings = Get-SysprepSettings -Config $controlConfig
     Assert-True ($controlSettings.Lab.Control) 'rise-smoke-control.json is de controlerun'
-    Assert-Equal 'Account,AccountXaml,System' ($controlSettings.Lab.Strategies -join ',') 'met Account eerst'
+    Assert-Equal 'Account,TaskS4U,StartProcess,TaskBuiltinAdmin,StartProcessBuiltinAdmin,System' ($controlSettings.Lab.Strategies -join ',') 'met Account eerst en System als laatste'
+    Assert-Equal 5 $controlSettings.Lab.TimeoutMinutes 'van 5 minuten'
     Assert-True (-not (Get-PostBuildSettings -Config $controlConfig).Enabled) 'zonder de tests na de build'
     Assert-Equal 'rise-testapp' ($controlConfig.packs -join ',') 'met het pakket dat het schema eist'
     Assert-True ((Get-OptionalProperty -InputObject $controlConfig.buildVm -Name 'continueAfterStepFailure' -Default $false) -eq $true) 'in de diagnosemodus'
     $expected = & $load 'rise-smoke.json'
     $expected.buildVm.sysprepLab.control = $true
-    $expected.buildVm.sysprepLab.strategies = @('Account', 'AccountXaml', 'System')
+    $expected.buildVm.sysprepLab.strategies = @('Account', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin', 'System')
     $expected.postBuild.enabled = $false
-    Assert-Equal ($expected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-control.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-control.json is rise-smoke.json met control, alle drie de strategieen en postBuild uit, en verder niets'
+    Assert-Equal ($expected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-control.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-control.json is rise-smoke.json met control, de zes strategieen en postBuild uit, en verder niets'
+
+    # Alle zeven strategieen zijn toegestaan (schema en Get-SysprepSettings); een achtste of een dubbele niet.
+    $all = & $load 'rise-test.json'
+    $all.buildVm | Add-Member -NotePropertyName continueAfterStepFailure -NotePropertyValue $true
+    $all.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue ([pscustomobject]@{ strategies = @('Account', 'AccountXaml', 'System', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin') })
+    Assert-ImageConfig -ConfigText ($all | ConvertTo-Json -Depth 10)
+    Assert-Equal 'Account,AccountXaml,System,TaskS4U,StartProcess,TaskBuiltinAdmin,StartProcessBuiltinAdmin' ((Get-SysprepSettings -Config $all).Lab.Strategies -join ',') 'alle zeven in de volgorde van de configuratie'
+    $unknown = & $load 'rise-test.json'
+    $unknown.buildVm | Add-Member -NotePropertyName continueAfterStepFailure -NotePropertyValue $true
+    $unknown.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue ([pscustomobject]@{ strategies = @('TaskS4U', 'StartProcesss') })
+    Assert-Throws { Assert-ImageConfig -ConfigText ($unknown | ConvertTo-Json -Depth 10) } 'schema' 'een onbekende strategie wordt door het schema geweigerd'
+    $double = & $load 'rise-test.json'
+    $double.buildVm | Add-Member -NotePropertyName continueAfterStepFailure -NotePropertyValue $true
+    $double.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue ([pscustomobject]@{ strategies = @('TaskS4U', 'TaskS4U') })
+    Assert-Throws { Assert-ImageConfig -ConfigText ($double | ConvertTo-Json -Depth 10) } 'schema' 'een strategie twee keer wordt geweigerd'
+    $slugs = @('Account', 'AccountXaml', 'System', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin') | ForEach-Object { Get-SysprepLabSlug -Strategy $_ }
+    Assert-Equal 'account,account-xaml,system,task-s4u,start-process,task-builtin-admin,start-process-builtin-admin' ($slugs -join ',') 'de namen van de stappen per strategie'
 }
 
 Invoke-ImageTest -Name 'Stappen: de lijst van de bouw-VM heeft dezelfde namen, soorten en volgorde als de customizers van image-template.bicep' -Action {

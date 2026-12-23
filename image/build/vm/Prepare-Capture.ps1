@@ -1,6 +1,7 @@
 # Prepare-Capture.ps1 - het laatste script voor het vastleggen van het image, voor de bouwmethode zonder Image Builder. De
 # orchestrator roept het aan met Run Command (als SYSTEM), nadat de lockdown klaar is en nadat hij de Azure-extensies heeft
-# verwijderd. Windows PowerShell 5.1, alleen ASCII, geen modules, geen Add-Type en geen Reflection.Emit.
+# verwijderd. Windows PowerShell 5.1, alleen ASCII, geen modules en geen Reflection.Emit. Add-Type alleen voor de native hulpklasse van het laboratorium en van de LOGONPROBE
+# (zie hieronder); de standaardloop van een geslaagde Capture gebruikt het niet.
 #
 # TWEE FASEN, omdat de build na de lockdown de VM herstart (de pakketten en de lockdown laten een herstart achter; zonder herstart
 # weigert de fase Capture met reboot-pending):
@@ -15,9 +16,11 @@
 #     markering als laatste weg voor de taak met sysprep start. De markering is geen onderdeel van het image: een markering die in
 #     het image blijft, laat de examen-VM nooit een eerste start doen. Daarom is er een eindcontrole (build-marker-left) en meldt de
 #     probe op de test-VM een markering met de check buildMarkerAbsent.
-#   -Phase Diagnose -Part 1..5: alleen lezen (geen enkele wijziging op de VM, ook niet met -Apply). Elk deel is hoogstens 3300 bytes ASCII met de
+#   -Phase Diagnose -Part 1..6: alleen lezen (geen enkele wijziging op de VM, ook niet met -Apply). Elk deel is hoogstens 3300 bytes ASCII met de
 #     resultaatregel RISE-DIAGNOSE {"ok":true,"part":<n>}: 1 het statusbestand, 2 setupact.log, 3 setuperr.log en CBS.log, 4 processen, taken en
-#     diensten, 5 gebeurtenissen van de laatste 30 minuten. Zie hieronder en README 'Diagnose en laboratorium'.
+#     diensten, 5 gebeurtenissen van de laatste 30 minuten, 6 aanmelding en taak (de gebeurtenissen van de taak, Security 4624/4625/4648, de controle
+#     op aanmelden, de gegevens van de taak, de aanmeldrechten, de vlaggen van de accounts en de leden van Administrators). Zie hieronder en README
+#     'Diagnose en laboratorium'.
 #
 # WAARNEMING (run 5: sysprep bleef 1200 seconden op IMAGE_STATE_COMPLETE zonder iets in de logboeken): tijdens het wachten schrijft het script elke 30
 # seconden een statusregel WACHT (ImageState, taak, het proces sysprep met CPU, threads en kinderen, de grootte en leeftijd van setupact.log en
@@ -26,10 +29,38 @@
 # account en waarom de logboeken ontbreken; hoogstens 1800 tekens) en schrijft ze na de opruiming. -SysprepTimeoutSeconds is de wachttijd (standaard
 # 1200, 120 tot 3000).
 #
-# LABORATORIUM, alleen voor een weggegooide VM: -Phase Capture -Lab -Strategy Account|AccountXaml|System -Apply -WeggegooideVm. Het slaat de RISE-controles
-# over, tolereert resten van een eerdere poging (en stopt een draaiende sysprep.exe) en meet wat de strategie doet: Account is de standaardloop,
-# AccountXaml laat het tijdelijke account eerst een meetscript draaien (de XAML-pakketten van Windows 11 registreren, met limiet per stap) en dan sysprep, en
-# System draait de taak als SYSTEM (niet ondersteund door Microsoft; alleen om te meten). Zonder -Apply of zonder -WeggegooideVm weigert het.
+# SYSPREP START NIET (control-run op een kale VM: de taak als het tijdelijke account bleef de hele tijd op Queued, zonder proces, zonder aanmeldsessie en
+# zonder profiel): Queued telt niet als actief. Staat de taak na -StartGraceSeconds (standaard 60, 30 tot 300) nog op Queued, of draait er dan nog geen
+# sysprep.exe en bestaat er geen setupact.log of setuperr.log (bij AccountXaml ook geen logboek van het meetscript), dan stopt het wachten met de
+# code sysprep-not-started, met de diagnose en de opruiming. Een taak die intussen is geeindigd met een resultaat anders dan 0, 0x41301 en 0x41303
+# is direct sysprep-failed, met het resultaat in hex. Is er eenmaal een sysprep-proces gezien, dan geldt weer de gewone wachttijd. Daarbij staat in de
+# diagnose waarom een aanmelding kan mislukken: de gegevens van de taak (Get-ScheduledTask en schtasks), de vlaggen van het account, de aanmeldrechten
+# (secedit), de leden van Administrators, de controle op aanmelden (auditpol), de gebeurtenissen van de taak (Microsoft-Windows-TaskScheduler/
+# Operational) en Security 4624, 4625 en 4648 van de laatste 10 minuten voor het account. In het laboratorium altijd, anders alleen bij een mislukking.
+# Dat logboek van de Taakplanner staat standaard uit en de controle op aanmelden is meestal alleen voor succes aan: in het laboratorium of met -TaskEventLog
+# zet het script ze VOOR het registreren van de taak tijdelijk aan en in een finally terug naar de oorspronkelijke stand.
+#
+# LABORATORIUM, alleen voor een weggegooide VM: -Phase Capture -Lab -Strategy <naam> -Apply -WeggegooideVm. Het slaat de RISE-controles
+# over, tolereert resten van een eerdere poging (en stopt een draaiende sysprep.exe) en meet wat de strategie doet; alle strategieen gebruiken dezelfde
+# wachtlus en dezelfde sysprep-argumenten:
+#   Account                   de standaardloop: een taak als het tijdelijke account rise-sysprep, logontype Password;
+#   AccountXaml               het tijdelijke account draait eerst een meetscript (de XAML-pakketten van Windows 11 registreren, met limiet per stap) en dan sysprep;
+#   TaskS4U                   zoals Account, maar met logontype S4U (het wachtwoord gaat bij het registreren mee en wordt niet bewaard);
+#   StartProcess              zonder taak: een proces als het tijdelijke account (rise-sysprep) vanuit deze SYSTEM-sessie, met LogonUser (eerst BATCH, anders INTERACTIVE),
+#                             LoadUserProfile, CreateEnvironmentBlock en CreateProcessAsUser met een lege lpDesktop (poging 2 bij 0xC0000142: ACE's voor de logon-SID op het window
+#                             station en desktop van de ouder). Niet Start-Process -Credential: Learn (CreateProcessWithLogonW) zegt dat een proces dat als LocalSystem draait, die
+#                             API niet kan gebruiken. Een fout (met de Win32-foutcode) staat volledig in de uitvoer (reden process-start-failed);
+#   TaskBuiltinAdmin          een taak als het ingebouwde beheerdersaccount (RID 500, gevonden op de SID, nooit op naam), logontype Password, na een nieuw willekeurig
+#                             wachtwoord (Set-LocalUser) en zo nodig Enable-LocalUser; het account blijft staan en het profiel dat ontstaat, staat in de uitvoer;
+#   StartProcessBuiltinAdmin  zoals StartProcess, maar als het ingebouwde beheerdersaccount;
+#   System                    de taak draait als SYSTEM (niet ondersteund door Microsoft; alleen om te meten).
+# Zonder -Apply of zonder -WeggegooideVm weigert het.
+#
+# LOGONPROBE (lab: bij het begin van elke strategie, voor de taak of het proces; Capture: alleen bij een mislukking, voor de opruiming): LogonUser voor het account van de run met
+# BATCH, INTERACTIVE en NETWORK, per type gelukt ja of nee, de Win32-foutcode (decimaal en hex) en de duur in ms, en de rechten SeBatchLogonRight, SeInteractiveLogonRight en de
+# SeDeny*-rechten (secedit) in dezelfde melding. Het scheidt 'Windows weigert de aanmelding' van 'de Taakplanner start niets'. De fase Diagnose kan het niet (alleen lezen, geen
+# wachtwoord). LogonUser en CreateProcessAsUser zijn P/Invoke met Add-Type (Initialize-RiseNative): alleen hier, nooit in de standaardloop van een geslaagde Capture, en op een build-VM
+# waar nog geen applicatiecontrole actief is; faalt Add-Type, dan is dat een regel in de uitvoer.
 #
 # Sysprep draait hier NIET als SYSTEM en ook niet via een taak als SYSTEM: Learn (Sysprep Overview, Unsupported Scenarios) noemt
 # dat niet ondersteund. Het script maakt daarom een tijdelijk lokaal account (standaard rise-sysprep, lid van Administrators,
@@ -98,10 +129,12 @@
 param(
     [switch] $Apply,
     [ValidateSet('Capture', 'Mark', 'Diagnose')] [string] $Phase = 'Capture',
-    [ValidateRange(1, 5)] [int] $Part,
+    [ValidateRange(1, 6)] [int] $Part,
     [ValidateRange(120, 3000)] [int] $SysprepTimeoutSeconds = 1200,
+    [ValidateRange(30, 300)] [int] $StartGraceSeconds = 60,
+    [switch] $TaskEventLog,
     [switch] $Lab,
-    [ValidateSet('Account', 'AccountXaml', 'System')] [string] $Strategy = 'Account',
+    [ValidateSet('Account', 'AccountXaml', 'System', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin')] [string] $Strategy = 'Account',
     [switch] $WeggegooideVm,
     [string] $Root = 'C:\RISE',
     [string] $StagingRoot = 'C:\RISE-build',
@@ -180,6 +213,604 @@ $script:XamlPackages = @(
     @('MicrosoftWindows.Client.CBS', 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'),
     @('Microsoft.UI.Xaml.CBS', 'Microsoft.UI.Xaml.CBS_8wekyb3d8bbwe'),
     @('MicrosoftWindows.Client.Core', 'MicrosoftWindows.Client.Core_cw5n1h2txyewy'))
+$script:StartGraceLimit = 60
+$script:LaunchKind = 'task'
+$script:StartedProcess = $null
+$script:LogonUsers = $null
+$script:ProcessStrategies = @('StartProcess', 'StartProcessBuiltinAdmin')
+$script:BuiltinStrategies = @('TaskBuiltinAdmin', 'StartProcessBuiltinAdmin')
+$script:TaskEventLogName = 'Microsoft-Windows-TaskScheduler/Operational'
+$script:AuditLogonSubcategory = 'Logon'
+$script:LogonDiagBudget = 1600
+$script:LogonRights = @('SeBatchLogonRight', 'SeDenyBatchLogonRight', 'SeInteractiveLogonRight', 'SeDenyInteractiveLogonRight', 'SeNetworkLogonRight', 'SeDenyNetworkLogonRight')
+$script:SchtasksFields = @('Status', 'Last Run Time', 'Last Result', 'Logon Mode', 'Run As User', 'Schedule Type', 'Scheduled Task State')
+$script:LsaKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+$script:LsaValues = @('DisableDomainCreds', 'LsaCfgFlags', 'RunAsPPL', 'RunAsPPLBoot', 'LimitBlankPasswordUse', 'NoLMHash', 'ForceGuest')
+$script:DeviceGuardKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
+$script:DeviceGuardValues = @('EnableVirtualizationBasedSecurity', 'RequirePlatformSecurityFeatures')
+$script:CredentialGuardKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\CredentialGuard'
+$script:LogonProbeSeconds = 15
+$script:LaunchSeconds = 20
+
+# De native hulpklasse van het laboratorium (en van de LOGONPROBE bij een mislukking): LogonUser, LoadUserProfile, CreateEnvironmentBlock en CreateProcessAsUser, voor
+# de strategieen StartProcess en StartProcessBuiltinAdmin. Learn (CreateProcessWithLogonW, Remarks): een proces dat als LocalSystem draait, kan CreateProcessWithLogonW
+# (en dus Start-Process -Credential) niet gebruiken; het alternatief is CreateProcessAsUser met LogonUser. Add-Type compileert dit pas als een strategie of de probe het
+# nodig heeft (Initialize-RiseNative); de standaardloop van Capture raakt het niet. Alleen ASCII en C# 5 (de compiler van Windows PowerShell 5.1).
+$script:RiseNativeSource = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+
+// Het resultaat van een LogonUser-proef voor een logontype.
+public sealed class RiseLogonResult
+{
+    public string Type;
+    public bool Ok;
+    public int Error;
+    public long Milliseconds;
+    public string Message;
+}
+
+// Een gestart proces met alles wat eraan hangt: het proceshandvat, het token van de aanmelding, het geladen profiel en de ACE's die zijn toegevoegd. Dispose sluit alles.
+public sealed class RiseProcess : IDisposable
+{
+    internal IntPtr process;
+    internal IntPtr token;
+    internal IntPtr profile;
+    internal bool profileLoaded;
+    internal List<KeyValuePair<IntPtr, byte[]>> restore = new List<KeyValuePair<IntPtr, byte[]>>();
+    bool exited;
+    bool known;
+    uint code;
+    bool disposed;
+    public int ProcessId;
+    public string LogonType = "";
+
+    public bool HasExited()
+    {
+        if (exited) { return true; }
+        if (process == IntPtr.Zero) { return false; }
+        if (RiseNative.WaitForSingleObject(process, 0) != 0) { return false; }
+        uint value;
+        if (RiseNative.GetExitCodeProcess(process, out value)) { code = value; known = true; }
+        exited = true;
+        return true;
+    }
+
+    public bool ExitCodeKnown { get { return known; } }
+    public uint ExitCode { get { return code; } }
+
+    public void Dispose()
+    {
+        if (disposed) { return; }
+        disposed = true;
+        HasExited();
+        RiseNative.Release(ref process);
+        RiseNative.Unload(this);
+        RiseNative.Release(ref token);
+    }
+}
+
+public static class RiseNative
+{
+    const int LogonInteractive = 2;
+    const int LogonNetwork = 3;
+    const int LogonBatch = 4;
+    const uint CreateUnicodeEnvironment = 0x00000400;
+    const uint CreateNoWindow = 0x08000000;
+    const uint DllInitFailed = 0xC0000142;
+    const int AccessWindowStation = 0x000F037F;
+    const int AccessDesktop = 0x000F01FF;
+    const int DaclInformation = 4;
+    const uint GroupLogonId = 0xC0000000;
+
+    static int open;
+    static List<string> notes = new List<string>();
+
+    // Het aantal handvatten en omgevingsblokken dat deze klasse nog open heeft (na Dispose 0).
+    public static int OpenHandles { get { return Thread.VolatileRead(ref open); } }
+    public static string[] LastNotes { get { return notes.ToArray(); } }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO
+    {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PROFILEINFO
+    {
+        public int dwSize;
+        public int dwFlags;
+        public string lpUserName;
+        public string lpProfilePath;
+        public string lpDefaultPath;
+        public string lpServerName;
+        public string lpPolicyPath;
+        public IntPtr hProfile;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool LogonUser(string user, string domain, string secret, int type, int provider, out IntPtr token);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("userenv.dll", SetLastError = true)]
+    static extern bool CreateEnvironmentBlock(out IntPtr environment, IntPtr token, bool inherit);
+
+    [DllImport("userenv.dll", SetLastError = true)]
+    static extern bool DestroyEnvironmentBlock(IntPtr environment);
+
+    [DllImport("userenv.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool LoadUserProfile(IntPtr token, ref PROFILEINFO info);
+
+    [DllImport("userenv.dll", SetLastError = true)]
+    static extern bool UnloadUserProfile(IntPtr token, IntPtr profile);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessAsUser(IntPtr token, string application, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string directory, ref STARTUPINFO startup, out PROCESS_INFORMATION information);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CreateProcessW")]
+    static extern bool CreateProcess(string application, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string directory, ref STARTUPINFO startup, out PROCESS_INFORMATION information);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+
+    [DllImport("kernel32.dll")]
+    static extern int GetCurrentThreadId();
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr buffer, int length, out int needed);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr GetProcessWindowStation();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr GetThreadDesktop(int threadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool GetUserObjectSecurity(IntPtr handle, ref int information, byte[] descriptor, int length, out int needed);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool SetUserObjectSecurity(IntPtr handle, ref int information, byte[] descriptor);
+
+    static string TypeName(int type)
+    {
+        if (type == LogonBatch) { return "BATCH"; }
+        if (type == LogonInteractive) { return "INTERACTIVE"; }
+        if (type == LogonNetwork) { return "NETWORK"; }
+        return "TYPE" + type;
+    }
+
+    static string Hex(int value)
+    {
+        return "0x" + value.ToString("x");
+    }
+
+    static string Describe(int error)
+    {
+        try { return new Win32Exception(error).Message; }
+        catch (Exception) { return ""; }
+    }
+
+    internal static void Release(ref IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) { return; }
+        CloseHandle(handle);
+        Interlocked.Decrement(ref open);
+        handle = IntPtr.Zero;
+    }
+
+    // Een LogonUser in een eigen thread met een tijdlimiet: een aanmelding die hangt, mag het script niet laten hangen. Na een time-out blijft de thread achter en
+    // sluit hij zijn token zelf als de aanmelding later toch slaagt.
+    sealed class LogonJob
+    {
+        public string User;
+        public string Domain;
+        public string Secret;
+        public int Type;
+        public IntPtr Token;
+        public int Error;
+        public long Ms;
+        public bool Done;
+        public bool Abandoned;
+
+        public void Run()
+        {
+            Stopwatch watch = Stopwatch.StartNew();
+            IntPtr handle;
+            bool ok = LogonUser(User, Domain, Secret, Type, 0, out handle);
+            int error = ok ? 0 : Marshal.GetLastWin32Error();
+            watch.Stop();
+            lock (this)
+            {
+                Ms = watch.ElapsedMilliseconds;
+                Error = error;
+                Done = true;
+                if (ok && Abandoned) { CloseHandle(handle); }
+                else if (ok) { Token = handle; }
+            }
+        }
+    }
+
+    static IntPtr Logon(string user, string domain, string secret, int type, int timeoutMs, out int error, out long ms)
+    {
+        LogonJob job = new LogonJob();
+        job.User = user;
+        job.Domain = domain;
+        job.Secret = secret;
+        job.Type = type;
+        Thread thread = new Thread(job.Run);
+        thread.IsBackground = true;
+        Stopwatch watch = Stopwatch.StartNew();
+        thread.Start();
+        thread.Join(timeoutMs);
+        lock (job)
+        {
+            if (!job.Done)
+            {
+                job.Abandoned = true;
+                error = 1460;
+                ms = watch.ElapsedMilliseconds;
+                return IntPtr.Zero;
+            }
+            error = job.Error;
+            ms = job.Ms;
+            if (job.Token != IntPtr.Zero) { Interlocked.Increment(ref open); }
+            return job.Token;
+        }
+    }
+
+    // LogonUser met BATCH, INTERACTIVE en NETWORK voor een account: gelukt, de Win32-foutcode en de duur per type. Elk token gaat meteen weer dicht.
+    public static RiseLogonResult[] Probe(string user, string domain, string secret, int timeoutMs)
+    {
+        int[] types = new int[] { LogonBatch, LogonInteractive, LogonNetwork };
+        List<RiseLogonResult> results = new List<RiseLogonResult>();
+        for (int i = 0; i < types.Length; i++)
+        {
+            int error;
+            long ms;
+            IntPtr token = Logon(user, domain, secret, types[i], timeoutMs, out error, out ms);
+            RiseLogonResult item = new RiseLogonResult();
+            item.Type = TypeName(types[i]);
+            item.Ok = (token != IntPtr.Zero);
+            item.Error = item.Ok ? 0 : error;
+            item.Milliseconds = ms;
+            item.Message = item.Ok ? "" : (error == 1460 ? "time-out: LogonUser hangt" : Describe(error));
+            Release(ref token);
+            results.Add(item);
+        }
+        return results.ToArray();
+    }
+
+    static int ReadInt(IntPtr token, int infoClass)
+    {
+        IntPtr buffer = Marshal.AllocHGlobal(4);
+        try
+        {
+            int needed;
+            if (!GetTokenInformation(token, infoClass, buffer, 4, out needed)) { return -1; }
+            return Marshal.ReadInt32(buffer);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    // Verhoogd of niet (TokenElevation en TokenElevationType) en het integriteitsniveau van een token.
+    static string DescribeToken(IntPtr token)
+    {
+        string kind = "onbekend";
+        int type = ReadInt(token, 18);
+        if (type == 1) { kind = "Default"; }
+        else if (type == 2) { kind = "Full"; }
+        else if (type == 3) { kind = "Limited"; }
+        int elevated = ReadInt(token, 20);
+        string level = "onbekend";
+        int needed;
+        GetTokenInformation(token, 25, IntPtr.Zero, 0, out needed);
+        if (needed > 0)
+        {
+            IntPtr buffer = Marshal.AllocHGlobal(needed);
+            try
+            {
+                if (GetTokenInformation(token, 25, buffer, needed, out needed))
+                {
+                    string sid = new SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value;
+                    int dash = sid.LastIndexOf('-');
+                    int rid = 0;
+                    if (dash >= 0 && int.TryParse(sid.Substring(dash + 1), out rid))
+                    {
+                        if (rid >= 16384) { level = "System"; }
+                        else if (rid >= 12288) { level = "High"; }
+                        else if (rid >= 8192) { level = "Medium"; }
+                        else { level = "Low"; }
+                        level = level + " (" + rid + ")";
+                    }
+                }
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        return "verhoogd " + (elevated == 1 ? "ja" : (elevated == 0 ? "nee" : "onbekend")) + " (type " + kind + "), integriteit " + level;
+    }
+
+    static SecurityIdentifier GetLogonSid(IntPtr token)
+    {
+        int needed;
+        GetTokenInformation(token, 2, IntPtr.Zero, 0, out needed);
+        if (needed <= 0) { return null; }
+        IntPtr buffer = Marshal.AllocHGlobal(needed);
+        try
+        {
+            if (!GetTokenInformation(token, 2, buffer, needed, out needed)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            int count = Marshal.ReadInt32(buffer);
+            int stride = IntPtr.Size * 2;
+            for (int i = 0; i < count; i++)
+            {
+                IntPtr sid = Marshal.ReadIntPtr(buffer, IntPtr.Size + i * stride);
+                uint attributes = (uint)Marshal.ReadInt32(buffer, IntPtr.Size + i * stride + IntPtr.Size);
+                if ((attributes & GroupLogonId) == GroupLogonId) { return new SecurityIdentifier(sid); }
+            }
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+        return null;
+    }
+
+    static void LoadProfile(RiseProcess result, string user, List<string> log)
+    {
+        PROFILEINFO info = new PROFILEINFO();
+        info.dwSize = Marshal.SizeOf(typeof(PROFILEINFO));
+        info.dwFlags = 1;
+        info.lpUserName = user;
+        if (LoadUserProfile(result.token, ref info))
+        {
+            result.profile = info.hProfile;
+            result.profileLoaded = true;
+            log.Add("profiel geladen (LoadUserProfile)");
+        }
+        else
+        {
+            int e = Marshal.GetLastWin32Error();
+            log.Add("LoadUserProfile mislukte: " + e + " (" + Hex(e) + "): " + Describe(e));
+        }
+    }
+
+    // Poging 2: het kind start op het window station en desktop van de ouder (SYSTEM) en de logon-SID van het token krijgt daar toegang. De oorspronkelijke
+    // beveiliging van beide objecten wordt bewaard en bij Dispose teruggezet.
+    static void AddAce(RiseProcess result, IntPtr handle, SecurityIdentifier sid, int mask, string label, List<string> log)
+    {
+        try
+        {
+            int information = DaclInformation;
+            int needed;
+            GetUserObjectSecurity(handle, ref information, null, 0, out needed);
+            byte[] original = new byte[needed];
+            if (!GetUserObjectSecurity(handle, ref information, original, original.Length, out needed)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            RawSecurityDescriptor raw = new RawSecurityDescriptor(original, 0);
+            if (raw.DiscretionaryAcl == null) { log.Add("ACE " + label + ": het object heeft geen DACL (iedereen heeft toegang)"); return; }
+            raw.DiscretionaryAcl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, mask, sid, false, null));
+            byte[] changed = new byte[raw.BinaryLength];
+            raw.GetBinaryForm(changed, 0);
+            if (!SetUserObjectSecurity(handle, ref information, changed)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            result.restore.Add(new KeyValuePair<IntPtr, byte[]>(handle, original));
+            log.Add("ACE " + label + ": toegevoegd voor de logon-SID van het token");
+        }
+        catch (Exception e)
+        {
+            log.Add("ACE " + label + " mislukte: " + e.Message);
+        }
+    }
+
+    static void AddWindowObjectAces(RiseProcess result, IntPtr token, List<string> log)
+    {
+        SecurityIdentifier sid = null;
+        try { sid = GetLogonSid(token); }
+        catch (Exception e) { log.Add("ACE: de logon-SID is niet te lezen: " + e.Message); }
+        if (sid == null) { log.Add("ACE: het token heeft geen logon-SID"); return; }
+        AddAce(result, GetProcessWindowStation(), sid, AccessWindowStation, "window station", log);
+        AddAce(result, GetThreadDesktop(GetCurrentThreadId()), sid, AccessDesktop, "desktop", log);
+    }
+
+    internal static void Unload(RiseProcess item)
+    {
+        if (item.profileLoaded)
+        {
+            item.profileLoaded = false;
+            if (UnloadUserProfile(item.token, item.profile)) { notes.Add("profiel ontladen (UnloadUserProfile)"); }
+            else
+            {
+                int e = Marshal.GetLastWin32Error();
+                notes.Add("UnloadUserProfile mislukte: " + e + " (" + Hex(e) + "): " + Describe(e));
+            }
+        }
+        for (int i = 0; i < item.restore.Count; i++)
+        {
+            int information = DaclInformation;
+            if (!SetUserObjectSecurity(item.restore[i].Key, ref information, item.restore[i].Value))
+            {
+                int e = Marshal.GetLastWin32Error();
+                notes.Add("het window station of desktop terugzetten mislukte: " + e + " (" + Hex(e) + ")");
+            }
+        }
+        item.restore.Clear();
+    }
+
+    // Een proces maken met CreateProcessAsUser (token gegeven) of CreateProcess (token nul). desktop "" laat Windows een window station voor de aanmeldsessie maken,
+    // null laat het kind dat van de ouder erven. Het handvat van de thread gaat meteen dicht; dat van het proces geeft de aanroeper terug.
+    static IntPtr Create(IntPtr token, IntPtr environment, string file, string arguments, string directory, string desktop, out int processId)
+    {
+        STARTUPINFO startup = new STARTUPINFO();
+        startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        startup.lpDesktop = desktop;
+        startup.dwFlags = 1;
+        startup.wShowWindow = 0;
+        string line = "\"" + file + "\"";
+        if (!string.IsNullOrEmpty(arguments)) { line = line + " " + arguments; }
+        uint flags = CreateNoWindow;
+        if (environment != IntPtr.Zero) { flags = flags | CreateUnicodeEnvironment; }
+        string folder = string.IsNullOrEmpty(directory) ? null : directory;
+        PROCESS_INFORMATION information;
+        bool ok;
+        if (token == IntPtr.Zero)
+        {
+            ok = CreateProcess(file, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, false, flags, environment, folder, ref startup, out information);
+        }
+        else
+        {
+            ok = CreateProcessAsUser(token, file, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, false, flags, environment, folder, ref startup, out information);
+        }
+        if (!ok)
+        {
+            int error = Marshal.GetLastWin32Error();
+            throw new Win32Exception(error, (token == IntPtr.Zero ? "CreateProcess" : "CreateProcessAsUser") + " mislukte: " + Describe(error));
+        }
+        Interlocked.Increment(ref open);
+        IntPtr thread = information.hThread;
+        if (thread != IntPtr.Zero) { Interlocked.Increment(ref open); Release(ref thread); }
+        processId = information.dwProcessId;
+        return information.hProcess;
+    }
+
+    static bool WaitExit(IntPtr process, int milliseconds, out uint code)
+    {
+        code = 0;
+        if (WaitForSingleObject(process, (uint)milliseconds) != 0) { return false; }
+        return GetExitCodeProcess(process, out code);
+    }
+
+    // Een proces starten als een ander lokaal account, op de gedocumenteerde manier voor een proces dat als LocalSystem draait (CreateProcessWithLogonW kan dat niet):
+    // LogonUser (eerst BATCH, anders INTERACTIVE), LoadUserProfile, CreateEnvironmentBlock en CreateProcessAsUser met een lege lpDesktop. Eindigt het kind direct
+    // met 0xC0000142 (STATUS_DLL_INIT_FAILED), dan poging 2: lpDesktop niet gezet (het window station en desktop van de ouder) met ACE's voor de logon-SID.
+    // De aantekeningen staan in LastNotes. Een fout wordt een Win32Exception met de foutcode in NativeErrorCode; alles wat al open was, is dan gesloten.
+    public static RiseProcess Launch(string user, string domain, string secret, string file, string arguments, string directory, bool loadProfile, int timeoutMs)
+    {
+        List<string> log = new List<string>();
+        notes = log;
+        IntPtr token = IntPtr.Zero;
+        int type = 0;
+        int lastError = 0;
+        int[] types = new int[] { LogonBatch, LogonInteractive };
+        for (int i = 0; i < types.Length && token == IntPtr.Zero; i++)
+        {
+            int error;
+            long ms;
+            IntPtr handle = Logon(user, domain, secret, types[i], timeoutMs, out error, out ms);
+            if (handle != IntPtr.Zero)
+            {
+                token = handle;
+                type = types[i];
+                log.Add("LogonUser " + TypeName(type) + " gelukt in " + ms + " ms");
+            }
+            else
+            {
+                lastError = error;
+                log.Add("LogonUser " + TypeName(types[i]) + " mislukte: " + error + " (" + Hex(error) + ") na " + ms + " ms: " + Describe(error));
+            }
+        }
+        if (token == IntPtr.Zero) { throw new Win32Exception(lastError, "LogonUser mislukte voor BATCH en INTERACTIVE: " + Describe(lastError)); }
+
+        RiseProcess result = new RiseProcess();
+        result.token = token;
+        result.LogonType = TypeName(type);
+        IntPtr environment = IntPtr.Zero;
+        try
+        {
+            log.Add("token: " + DescribeToken(token));
+            if (loadProfile) { LoadProfile(result, user, log); }
+            if (CreateEnvironmentBlock(out environment, token, false)) { Interlocked.Increment(ref open); }
+            else
+            {
+                int e = Marshal.GetLastWin32Error();
+                environment = IntPtr.Zero;
+                log.Add("CreateEnvironmentBlock mislukte: " + e + " (" + Hex(e) + "): " + Describe(e) + "; het kind krijgt de omgeving van deze sessie");
+            }
+
+            int processId;
+            uint code;
+            result.process = Create(token, environment, file, arguments, directory, "", out processId);
+            result.ProcessId = processId;
+            log.Add("poging 1 (CreateProcessAsUser met lpDesktop leeg): proces " + processId + " gestart");
+            bool quick = WaitExit(result.process, 3000, out code);
+            if (quick) { log.Add("poging 1: het proces eindigde binnen 3 s met 0x" + code.ToString("x")); }
+            else { log.Add("poging 1: het proces draait na 3 s nog"); }
+            if (quick && code == DllInitFailed)
+            {
+                log.Add("poging 1: 0xc0000142 is STATUS_DLL_INIT_FAILED: het kind kon zijn window station of desktop niet gebruiken");
+                Release(ref result.process);
+                AddWindowObjectAces(result, token, log);
+                result.process = Create(token, environment, file, arguments, directory, null, out processId);
+                result.ProcessId = processId;
+                log.Add("poging 2 (lpDesktop niet gezet: het window station en desktop van de ouder, met ACE's voor de logon-SID): proces " + processId + " gestart");
+                if (WaitExit(result.process, 3000, out code)) { log.Add("poging 2: het proces eindigde binnen 3 s met 0x" + code.ToString("x")); }
+                else { log.Add("poging 2: het proces draait na 3 s nog"); }
+            }
+            return result;
+        }
+        catch (Exception)
+        {
+            result.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (environment != IntPtr.Zero)
+            {
+                DestroyEnvironmentBlock(environment);
+                Interlocked.Decrement(ref open);
+            }
+        }
+    }
+
+    // Een proces starten als de huidige gebruiker (zonder LogonUser), met dezelfde bewaking van handvatten en afsluitcode. Voor de toetsen: een launcher met een
+    // bekende afsluitcode.
+    public static RiseProcess StartCurrent(string file, string arguments, string directory)
+    {
+        List<string> log = new List<string>();
+        notes = log;
+        RiseProcess result = new RiseProcess();
+        result.LogonType = "huidige gebruiker";
+        int processId;
+        result.process = Create(IntPtr.Zero, IntPtr.Zero, file, arguments, directory, null, out processId);
+        result.ProcessId = processId;
+        log.Add("proces " + processId + " gestart als de huidige gebruiker (zonder LogonUser)");
+        return result;
+    }
+}
+'@
 
 function ConvertTo-AsciiText {
     param([AllowNull()][string] $Text, [int] $MaxLength = 200)
@@ -212,6 +843,22 @@ function ConvertTo-List {
     return , $items.ToArray()
 }
 
+# Compileert de native hulpklasse (RiseNative) een keer per proces. Alleen het laboratorium (StartProcess en StartProcessBuiltinAdmin) en de LOGONPROBE roepen dit aan;
+# de standaardloop van Capture raakt het niet. Een fout (Add-Type geblokkeerd of een compilatiefout) komt als uitzondering terug en staat dan in de uitvoer.
+function Initialize-RiseNative {
+    if ('RiseNative' -as [type]) { return }
+    try { Add-Type -TypeDefinition $script:RiseNativeSource -Language CSharp -ErrorAction Stop }
+    catch { throw ('de native hulpklasse is niet te compileren met Add-Type: ' + (ConvertTo-AsciiText -Text ([string] $_.Exception.Message) -MaxLength 600)) }
+}
+
+# 'COMPUTER\naam' wordt de naam en het domein voor LogonUser; zonder backslash is het domein '.' (de lokale computer).
+function Split-AccountName {
+    param([string] $Name)
+    $index = $Name.IndexOf('\')
+    if ($index -lt 0) { return [pscustomobject]@{ User = $Name; Domain = '.' } }
+    return [pscustomobject]@{ User = $Name.Substring($index + 1); Domain = $Name.Substring(0, $index) }
+}
+
 # Met -Apply blijft de uitvoer onder de 3500 bytes van Run Command: de eerste vier regels en zoveel van het eind als past (3300 bytes
 # met de regeleinden; de resultaatregel komt er altijd achter). Wat het eind haalt, is dus wat het laatst gebeurde: de diagnose van een
 # mislukking, de logboeken van sysprep en de opruiming. De regels WACHT van het wachten staan in het midden en vallen het eerst weg; ze
@@ -241,6 +888,24 @@ function Write-Report {
     }
     foreach ($line in $lines) { Write-Output $line }
     Write-Output $Final
+}
+
+# Een opdracht van Windows (schtasks, net, auditpol, wevtutil) met zijn uitvoer: de afsluitcode en de tekst van stdout en stderr samen. Geen
+# omleiding met 2>&1 in de pijplijn: onder $ErrorActionPreference = 'Stop' maakt Windows PowerShell 5.1 van elke regel op stderr een fout.
+function Invoke-NativeText {
+    param([string] $FilePath, [string] $Arguments)
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = $FilePath
+    $start.Arguments = $Arguments
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($start)
+    $out = $process.StandardOutput.ReadToEndAsync()
+    $err = $process.StandardError.ReadToEndAsync()
+    $process.WaitForExit()
+    return [pscustomobject]@{ ExitCode = [int] $process.ExitCode; Text = ([string] $out.Result + [string] $err.Result) }
 }
 
 # De machine. De tests vervangen elk onderdeel: een provider is een scriptblock; een onbekende naam is een fout.
@@ -541,7 +1206,7 @@ function New-DefaultProvider {
             $text = ''
             try { $text = [string] $item.Message } catch { $text = '' }
             if (-not $text) { try { $text = (@($item.Properties | Select-Object -First 3 | ForEach-Object { [string] $_.Value }) -join ' ') } catch { $text = '' } }
-            [void] $list.Add([pscustomobject]@{ Time = [DateTime] $item.TimeCreated; Id = [int] $item.Id; Source = [string] $item.ProviderName; Log = [string] $item.LogName; Text = $text })
+            [void] $list.Add([pscustomobject]@{ Time = [DateTime] $item.TimeCreated; Id = [int] $item.Id; Source = [string] $item.ProviderName; Log = [string] $item.LogName; Level = [int] $item.Level; Text = $text })
         }
         return , @($list.ToArray() | Sort-Object -Property Time -Descending)
     }
@@ -570,6 +1235,217 @@ function New-DefaultProvider {
             [void] $list.Add([pscustomobject]@{ Name = [string] $task.TaskName; State = [string] $task.State; LastResult = $result; LastRun = $last })
         }
         return , $list.ToArray()
+    }
+    # De aanmelding: waarom een taak of een proces als een ander account niet start. Alles hieronder leest alleen, op SetEventLogEnabled en SetAuditLogon na (het
+    # laboratorium en -TaskEventLog zetten het logboek van de Taakplanner en de controle op aanmelden tijdelijk aan en daarna terug), op de providers van het
+    # ingebouwde beheerdersaccount na (SetAccountPassword en EnableAccount) en op StartProcessAs na (alleen het laboratorium).
+    # De gegevens van de taak volgens de Taakplanner. Een taak die er niet is, geeft $null.
+    $p['GetTaskDetail'] = {
+        param($Name)
+        $task = @(Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue)
+        if ($task.Count -eq 0) { return $null }
+        $idle = $task[0].Settings.IdleSettings
+        $idleText = '-'
+        if ($null -ne $idle) { $idleText = [string] $idle.IdleDuration + '/' + [string] $idle.WaitTimeout + '/stop ' + [string] $idle.StopOnIdleEnd + '/restart ' + [string] $idle.RestartOnIdle }
+        return [pscustomobject]@{
+            LogonType = [string] $task[0].Principal.LogonType
+            RunLevel = [string] $task[0].Principal.RunLevel
+            UserId = [string] $task[0].Principal.UserId
+            IdleSettings = $idleText
+            Priority = [string] $task[0].Settings.Priority
+            MultipleInstances = [string] $task[0].Settings.MultipleInstances
+        }
+    }
+    # De regels van schtasks /query /tn <naam> /v /fo list (alle regels; het script kiest de velden die het nodig heeft).
+    $p['GetSchtasksLines'] = {
+        param($Name)
+        $run = Invoke-NativeText (Join-Path $env:WINDIR 'System32\schtasks.exe') ('/query /tn "' + $Name + '" /v /fo list')
+        return , @($run.Text -split "`r?`n")
+    }
+    # De vlaggen van een lokaal account, of $null als het account er niet is.
+    $p['GetAccountFlags'] = {
+        param($Name)
+        $user = Get-LocalUser -Name $Name -ErrorAction SilentlyContinue
+        if ($null -eq $user) { return $null }
+        return [pscustomobject]@{
+            Name = [string] $user.Name
+            Enabled = [bool] $user.Enabled
+            PasswordExpires = $user.PasswordExpires
+            PasswordRequired = [bool] $user.PasswordRequired
+            UserMayChangePassword = [bool] $user.UserMayChangePassword
+            AccountExpires = $user.AccountExpires
+            PasswordLastSet = $user.PasswordLastSet
+        }
+    }
+    # Het ingebouwde beheerdersaccount (RID 500) wordt op de SID gevonden, nooit op de naam (die kan per VM anders zijn). Geen account geeft $null.
+    $p['GetBuiltinAdmin'] = {
+        foreach ($user in @(Get-LocalUser -ErrorAction Stop)) {
+            if ([string] $user.SID.Value -cmatch '^S-1-5-21-[0-9-]+-500$') {
+                return [pscustomobject]@{ Name = [string] $user.Name; Sid = [string] $user.SID.Value; Enabled = [bool] $user.Enabled }
+            }
+        }
+        return $null
+    }
+    $p['SetAccountPassword'] = {
+        param($Name, $Password)
+        $secure = ConvertTo-SecureString -String $Password -AsPlainText -Force
+        Set-LocalUser -Name $Name -Password $secure -ErrorAction Stop
+    }
+    $p['EnableAccount'] = { param($Name) Enable-LocalUser -Name $Name -ErrorAction Stop }
+    # De namen van de leden van een lokale groep (net localgroup; de groepsnaam komt uit de SID, want die is per taal anders).
+    $p['GetGroupMembers'] = {
+        param($GroupSid)
+        $group = (New-Object System.Security.Principal.SecurityIdentifier($GroupSid)).Translate([System.Security.Principal.NTAccount])
+        $name = ([string] $group.Value).Split('\')[-1]
+        $run = Invoke-NativeText (Join-Path $env:WINDIR 'System32\net.exe') ('localgroup "' + $name + '"')
+        if ($run.ExitCode -ne 0) { throw ('net localgroup mislukte (afsluitcode ' + $run.ExitCode + ')') }
+        $members = New-Object System.Collections.Generic.List[string]
+        $inList = $false
+        foreach ($line in ($run.Text -split "`r?`n")) {
+            $text = $line.Trim()
+            if ($text.StartsWith('----')) { $inList = $true; continue }
+            if ($inList -and $text -ne '') { [void] $members.Add($text) }
+        }
+        # De laatste regel is de melding dat de opdracht is voltooid.
+        if ($members.Count -gt 0) { $members.RemoveAt($members.Count - 1) }
+        return , $members.ToArray()
+    }
+    # De naam bij een SID, of $null als Windows hem niet kent.
+    $p['ConvertSidToName'] = {
+        param($Sid)
+        try {
+            $account = (New-Object System.Security.Principal.SecurityIdentifier($Sid)).Translate([System.Security.Principal.NTAccount])
+            return [string] $account.Value
+        }
+        catch { return $null }
+    }
+    # De gebeurtenissen 4624, 4625 en 4648 uit Security sinds een tijdstip (UTC) waarin TargetUserName een van de gebruikers is, nieuwste eerst, hoogstens $Max. De
+    # velden komen uit de XML van de gebeurtenis. Geen Select-Object -First op Get-WinEvent: dat stopt de pijplijn en laat het hele script stilzwijgend eindigen.
+    $p['GetSecurityLogons'] = {
+        param($Users, $SinceUtc, $Max)
+        $filter = @{ LogName = 'Security'; Id = [int[]] @(4624, 4625, 4648); StartTime = ([DateTime] $SinceUtc).ToLocalTime() }
+        $list = New-Object System.Collections.Generic.List[object]
+        foreach ($item in @(Get-WinEvent -FilterHashtable $filter -MaxEvents 400 -ErrorAction SilentlyContinue)) {
+            $data = @{}
+            try {
+                $xml = [xml] $item.ToXml()
+                foreach ($node in @($xml.Event.EventData.Data)) {
+                    if ($null -ne $node -and $null -ne $node.Name) { $data[[string] $node.Name] = [string] $node.'#text' }
+                }
+            }
+            catch { continue }
+            $user = ''
+            if ($data.ContainsKey('TargetUserName')) { $user = [string] $data['TargetUserName'] }
+            $wanted = $false
+            foreach ($name in @($Users)) { if ($user -ieq [string] $name) { $wanted = $true } }
+            if (-not $wanted) { continue }
+            $field = { param($Key); if ($data.ContainsKey($Key)) { return [string] $data[$Key] }; return '' }
+            [void] $list.Add([pscustomobject]@{
+                    Time = [DateTime] $item.TimeCreated
+                    Id = [int] $item.Id
+                    User = $user
+                    LogonType = (& $field 'LogonType')
+                    Status = (& $field 'Status')
+                    SubStatus = (& $field 'SubStatus')
+                    FailureReason = (& $field 'FailureReason')
+                })
+        }
+        $sorted = @($list.ToArray() | Sort-Object -Property Time -Descending)
+        if ($sorted.Count -gt [int] $Max) { $sorted = @($sorted[0..([int] $Max - 1)]) }
+        return , $sorted
+    }
+    # De controle op aanmeldingen (auditpol, subcategorie Logon, op naam: die is per taal anders, dus op een VM die niet Engels is geeft auditpol een fout en staat er
+    # dat het niet te lezen is). Success en Failure zijn $null als de tekst niet te lezen is (alleen Engelse tekst wordt herkend); Text is de tekst van Windows.
+    $p['GetAuditLogon'] = {
+        $run = Invoke-NativeText (Join-Path $env:WINDIR 'System32\auditpol.exe') ('/get /subcategory:"' + $script:AuditLogonSubcategory + '" /r')
+        if ($run.ExitCode -ne 0) { throw ('auditpol /get mislukte (afsluitcode ' + $run.ExitCode + ')') }
+        $text = ''
+        foreach ($line in ($run.Text -split "`r?`n")) {
+            $fields = @($line.Split(','))
+            # De gegevensregel van /r heeft de naam van de subcategorie als derde veld en de instelling als vijfde; de kopregel heeft Subcategory als derde veld.
+            if ($fields.Count -ge 5 -and ([string] $fields[2]).Trim() -ieq $script:AuditLogonSubcategory) { $text = ([string] $fields[4]).Trim() }
+        }
+        $success = $null
+        $failure = $null
+        if ($text -ieq 'Success and Failure') { $success = $true; $failure = $true }
+        elseif ($text -ieq 'Success') { $success = $true; $failure = $false }
+        elseif ($text -ieq 'Failure') { $success = $false; $failure = $true }
+        elseif ($text -ieq 'No Auditing') { $success = $false; $failure = $false }
+        return [pscustomobject]@{ Success = $success; Failure = $failure; Text = $text }
+    }
+    $p['SetAuditLogon'] = {
+        param($Success, $Failure)
+        $successText = 'disable'
+        if ($Success) { $successText = 'enable' }
+        $failureText = 'disable'
+        if ($Failure) { $failureText = 'enable' }
+        $run = Invoke-NativeText (Join-Path $env:WINDIR 'System32\auditpol.exe') ('/set /subcategory:"' + $script:AuditLogonSubcategory + '" /success:' + $successText + ' /failure:' + $failureText)
+        if ($run.ExitCode -ne 0) { throw ('auditpol /set mislukte (afsluitcode ' + $run.ExitCode + ')') }
+    }
+    # Een logboek aan of uit zetten (wevtutil.exe sl <naam> /e:true|false).
+    $p['SetEventLogEnabled'] = {
+        param($Name, $Enabled)
+        $flag = 'false'
+        if ($Enabled) { $flag = 'true' }
+        $run = Invoke-NativeText (Join-Path $env:WINDIR 'System32\wevtutil.exe') ('sl "' + $Name + '" /e:' + $flag)
+        if ($run.ExitCode -ne 0) { throw ('wevtutil sl mislukte (afsluitcode ' + $run.ExitCode + ')') }
+    }
+    # De beveiligingsfuncties van Windows volgens WMI (Win32_DeviceGuard): wat is ingesteld en wat draait. Geen klasse of geen naamruimte is een fout.
+    $p['GetDeviceGuard'] = {
+        $found = @(Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop)
+        if ($found.Count -eq 0) { return $null }
+        $configured = New-Object System.Collections.Generic.List[int]
+        foreach ($value in @($found[0].SecurityServicesConfigured)) { if ($null -ne $value) { [void] $configured.Add([int] $value) } }
+        $running = New-Object System.Collections.Generic.List[int]
+        foreach ($value in @($found[0].SecurityServicesRunning)) { if ($null -ne $value) { [void] $running.Add([int] $value) } }
+        return [pscustomobject]@{ Configured = $configured.ToArray(); Running = $running.ToArray(); Status = [int] $found[0].VirtualizationBasedSecurityStatus }
+    }
+    # Een proces starten als een ander account, alleen voor de strategieen StartProcess en StartProcessBuiltinAdmin van het laboratorium. Niet met Start-Process -Credential of
+    # een andere CreateProcessWithLogonW-route: Learn (CreateProcessWithLogonW, Remarks) zegt dat die niet werkt vanuit een proces dat als LocalSystem draait. In plaats daarvan
+    # LogonUser, LoadUserProfile, CreateEnvironmentBlock en CreateProcessAsUser met een lege lpDesktop (zie RiseNative.Launch). Geeft het proces-ID; de aantekeningen staan in
+    # GetStartNotes. Een fout (LogonUser, CreateProcessAsUser, Add-Type) gaat ongewijzigd naar de aanroeper, met de Win32-foutcode in NativeErrorCode.
+    $p['StartProcessAs'] = {
+        param($FilePath, $Arguments, $UserName, $Secret, $WorkingDirectory)
+        Initialize-RiseNative
+        $account = Split-AccountName $UserName
+        $script:StartedProcess = [RiseNative]::Launch($account.User, $account.Domain, $Secret, $FilePath, $Arguments, $WorkingDirectory, $true, ([int] $script:LaunchSeconds * 1000))
+        return [int] $script:StartedProcess.ProcessId
+    }
+    # De aantekeningen van de laatste start (welk logontype, het token, het profiel, poging 1 en 2), ook als de start mislukte.
+    $p['GetStartNotes'] = {
+        if (-not ('RiseNative' -as [type])) { return , @() }
+        return , @([RiseNative]::LastNotes)
+    }
+    # Het proces dat StartProcessAs startte: $null als er geen is, anders HasExited en ExitCode (de code als niet-negatief getal, UInt32 uit GetExitCodeProcess, zoals een
+    # taakresultaat; $null als Windows hem niet geeft).
+    $p['GetStartedProcess'] = {
+        if ($null -eq $script:StartedProcess) { return $null }
+        $exited = $false
+        $code = $null
+        try {
+            $exited = [bool] $script:StartedProcess.HasExited()
+            if ($exited -and [bool] $script:StartedProcess.ExitCodeKnown) { $code = [int64] $script:StartedProcess.ExitCode }
+        }
+        catch { $exited = $false }
+        return [pscustomobject]@{ ProcessId = [int] $script:StartedProcess.ProcessId; HasExited = $exited; ExitCode = $code }
+    }
+    # Sluit alles van het gestarte proces (het proceshandvat, het profiel, de ACE's en het token) en geeft de aantekeningen die dat opleverde.
+    $p['CloseStartedProcess'] = {
+        if ($null -eq $script:StartedProcess) { return , @() }
+        $before = @([RiseNative]::LastNotes).Count
+        try { $script:StartedProcess.Dispose() } finally { $script:StartedProcess = $null }
+        return , @(@([RiseNative]::LastNotes) | Select-Object -Skip $before)
+    }
+    # LogonUser voor een account met BATCH, INTERACTIVE en NETWORK: Type, Ok, Error (Win32), Ms en Text van Windows per type. Elk token gaat meteen dicht.
+    $p['LogonProbe'] = {
+        param($UserName, $Secret)
+        Initialize-RiseNative
+        $account = Split-AccountName $UserName
+        $found = New-Object System.Collections.Generic.List[object]
+        foreach ($result in [RiseNative]::Probe($account.User, $account.Domain, $Secret, ([int] $script:LogonProbeSeconds * 1000))) {
+            [void] $found.Add([pscustomobject]@{ Type = [string] $result.Type; Ok = [bool] $result.Ok; Error = [int] $result.Error; Ms = [int64] $result.Milliseconds; Text = [string] $result.Message })
+        }
+        return , $found.ToArray()
     }
     # Stopt elke sysprep.exe met zijn kindprocessen (taskkill /F /T /IM). Alleen het laboratorium gebruikt dit. Geeft de afsluitcode van taskkill
     # (0, of 128 als er geen proces was).
@@ -712,7 +1588,15 @@ function ConvertTo-DiagText {
     if ($null -eq $Text) { return '' }
     $clean = [regex]::Replace($Text, '\A!?\\[?]{2}\\', '')
     if ($StripDate) { $clean = [regex]::Replace($clean, '\A\s*[0-9]{4}-[0-9]{2}-[0-9]{2}[ T]', '') }
-    $clean = [regex]::Replace($clean, '(?i)(\\Users\\)(?!(Public|Default|All Users|rise-[^\\]*)(\\|\z))[^\\]+', '${1}<naam>')
+    # De profielmappen van de accounts van deze run (het tijdelijke account en het ingebouwde beheerdersaccount, ook met een achtervoegsel als .COMPUTER) blijven
+    # leesbaar; de mappen van andere gebruikers niet.
+    $keep = 'Public|Default|All Users|rise-[^\\]*'
+    if ($null -ne $script:LogonUsers) {
+        foreach ($name in @($script:LogonUsers)) {
+            if ($name) { $keep += '|' + [regex]::Escape([string] $name) + '(\.[^\\]*)?' }
+        }
+    }
+    $clean = [regex]::Replace($clean, '(?i)(\\Users\\)(?!(' + $keep + ')(\\|\z))[^\\]+', '${1}<naam>')
     $clean = [regex]::Replace($clean, '(?i)[{(]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[})]?', '<guid>')
     $clean = [regex]::Replace($clean, '(?i)\bS-1-[0-9]+(-[0-9]+){2,}', '<sid>')
     if ($Collapse) { $clean = [regex]::Replace($clean.Trim(), '[ \t]{2,}', ' ') }
@@ -990,8 +1874,9 @@ function Invoke-CaptureCheck {
     }
     Add-Check -Name 'geen-rise-resten' -Code $code -Detail $detail
 
-    # De strategie System meldt SYSTEM aan zonder wachtwoord en heeft het recht Aanmelden als batchtaak niet nodig.
-    if (-not ($Lab -and $Strategy -eq 'System')) {
+    # De strategie System meldt SYSTEM aan zonder wachtwoord en heeft het recht Aanmelden als batchtaak niet nodig; de strategieen met een gestart proces (geen
+    # taak) ook niet: het laboratorium wil juist meten wat er dan gebeurt.
+    if (-not ($Lab -and ($Strategy -eq 'System' -or ($script:ProcessStrategies -contains $Strategy)))) {
         $code = ''
         $detail = ''
         try {
@@ -1194,13 +2079,38 @@ function New-SysprepTaskXml {
     return , $lines
 }
 
-function Test-SysprepActive {
+# Wat er van de start te zien is: de staat en het resultaat van de taak, of (strategieen StartProcess en StartProcessBuiltinAdmin) van het gestarte proces
+# (Running of Exited met de afsluitcode als niet-negatief getal). State is weg of geen als er niets is. Het resultaat is $null als het niet te lezen is.
+function Get-LaunchInfo {
     param([hashtable] $P)
+    $info = [pscustomobject]@{ State = 'weg'; Result = $null }
+    if ($script:LaunchKind -eq 'process') {
+        $info.State = 'geen'
+        $started = & $P['GetStartedProcess']
+        if ($null -eq $started) { return $info }
+        if ([bool] $started.HasExited) {
+            $info.State = 'Exited'
+            if ($null -ne $started.ExitCode) { $info.Result = [int64] $started.ExitCode }
+        }
+        else {
+            $info.State = 'Running'
+        }
+        return $info
+    }
     $task = & $P['GetTask'] $TaskName
     if ($null -ne $task) {
-        $state = [string] $task.State
-        if ($state -eq 'Running' -or $state -eq 'Queued') { return $true }
+        $info.State = [string] $task.State
+        $info.Result = $task.LastTaskResult
     }
+    return $info
+}
+
+# Actief is wat draait: de taak (of het gestarte proces) staat op Running, of er draait een sysprep-proces. Queued telt NIET: de Taakplanner heeft de taak dan
+# in de wachtrij gezet en er is niets gestart (control-run op een kale VM: de taak bleef de hele tijd Queued).
+function Test-SysprepActive {
+    param([hashtable] $P, $Launch)
+    if ($null -eq $Launch) { $Launch = Get-LaunchInfo -P $P }
+    if ([string] $Launch.State -eq 'Running') { return $true }
     return [bool] (& $P['ProcessRunning'] 'sysprep')
 }
 
@@ -1224,6 +2134,47 @@ function Get-ExceptionText {
         $text += ' 0x' + $code.ToString('x8')
     }
     return $text
+}
+
+# De reden van een fout bij de aanmelding en de logboeken in de uitvoer: het type en de melding (ASCII, hoogstens 80 tekens), zodat er bijvoorbeeld staat dat
+# secedit /export mislukte en met welke afsluitcode, en niet alleen RuntimeException.
+function Get-ReasonText {
+    param($ErrorRecord)
+    $type = Get-ExceptionText $ErrorRecord
+    $message = ConvertTo-DiagText -Text ([string] $ErrorRecord.Exception.Message) -MaxLength 80 -Collapse
+    if ($message -eq '') { return $type }
+    return ($type + ': ' + $message)
+}
+
+# De volledige tekst van een fout voor de uitvoer: van elke uitzondering in de keten (hoogstens vier) het type en de melding, en bij een Win32Exception de
+# NativeErrorCode (740 is een elevatiefout). Dit is voor de fout van LogonUser of CreateProcessAsUser in de strategieen StartProcess en StartProcessBuiltinAdmin.
+function Get-FullExceptionText {
+    param($ErrorRecord)
+    $parts = New-Object System.Collections.Generic.List[string]
+    $exception = $ErrorRecord.Exception
+    for ($depth = 0; $null -ne $exception -and $depth -lt 4; $depth++) {
+        $text = $exception.GetType().Name + ': ' + [string] $exception.Message
+        if ($exception -is [System.ComponentModel.Win32Exception]) { $text += ' (NativeErrorCode ' + [string] $exception.NativeErrorCode + ')' }
+        [void] $parts.Add($text)
+        $exception = $exception.InnerException
+    }
+    return ($parts -join ' | ')
+}
+
+# Een lange tekst over meer regels met een voorvoegsel (elke regel hoogstens $Width tekens van de tekst, hoogstens $MaxLines regels). Wat in
+# $script:Secrets staat, wordt vooraf uit de hele tekst gehaald: een geheim dat over twee regels valt, zou Add-Line niet meer vinden.
+function Add-LongText {
+    param([string] $Prefix, [string] $Text, [int] $Width = 150, [int] $MaxLines = 8)
+    $clean = $Text
+    foreach ($secret in $script:Secrets) {
+        if ($secret) { $clean = $clean.Replace($secret, '***') }
+    }
+    $clean = ConvertTo-AsciiText -Text $clean -MaxLength 4000
+    $count = 0
+    for ($offset = 0; $offset -lt $clean.Length -and $count -lt $MaxLines; $offset += $Width) {
+        Add-Line ($Prefix + $clean.Substring($offset, [Math]::Min($Width, $clean.Length - $offset)))
+        $count++
+    }
 }
 
 function Get-StatusPath { return (Join-Path (Join-Path $WindowsDirectory 'Temp') $script:StatusLeaf) }
@@ -1282,6 +2233,22 @@ function Get-LogInfoText {
     return ('ontbreekt (' + $why + ')')
 }
 
+# Is er bewijs dat sysprep is gestart (of, bij AccountXaml, het meetscript): er draait een sysprep-proces, of er is een logboek van sysprep (setupact.log of
+# setuperr.log; het script wist die map vooraf) of van het meetscript. Geeft de naam van het bewijs of een lege tekst. Elke bron apart: wat niet te lezen is,
+# telt niet mee en geeft nooit een fout.
+function Get-StartEvidence {
+    param([hashtable] $P)
+    try { if ([bool] (& $P['ProcessRunning'] 'sysprep')) { return 'sysprep-proces' } } catch { $null = $_ }
+    $now = & $P['Now']
+    foreach ($leaf in 'setupact.log', 'setuperr.log') {
+        try { if ((Get-LogInfo -Path (Get-SetupLogPath $leaf) -Now $now).Exists) { return $leaf } } catch { $null = $_ }
+    }
+    if ($Lab -and $Strategy -eq 'AccountXaml') {
+        try { if ((Get-LogInfo -Path (Get-LabLogPath) -Now $now).Exists) { return 'meetscript' } } catch { $null = $_ }
+    }
+    return ''
+}
+
 # De kindprocessen (en hun kinderen) van de opgegeven processen, uit de lijst van GetProcesses.
 function Get-DescendantProcess {
     param($All, [int[]] $RootIds)
@@ -1338,12 +2305,10 @@ function Get-SysprepStatusText {
     if ($state -eq '') { $state = '-' }
     $taskText = 'weg/-'
     try {
-        $task = & $P['GetTask'] $TaskName
-        if ($null -ne $task) {
-            $resultText = '-'
-            if ($null -ne $task.LastTaskResult) { $resultText = '0x' + ([int64] $task.LastTaskResult).ToString('x') }
-            $taskText = [string] $task.State + '/' + $resultText
-        }
+        $launch = Get-LaunchInfo -P $P
+        $resultText = '-'
+        if ($null -ne $launch.Result) { $resultText = '0x' + ([int64] $launch.Result).ToString('x') }
+        $taskText = [string] $launch.State + '/' + $resultText
     }
     catch { $taskText = 'onleesbaar/-' }
     $processText = 'onleesbaar'
@@ -1458,30 +2423,38 @@ function Get-ThreadDiagLine {
     return , $lines.ToArray()
 }
 
-# Het aantal aanmeldsessies (Win32_LogonSession, waarvan batch en die van het tijdelijke account) en het profiel van het tijdelijke account
-# (Win32_UserProfile: geladen en pad).
+# De naam van het account waarvan het profiel en de sessies in de diagnose staan: dat van de strategie (het tijdelijke account of het ingebouwde
+# beheerdersaccount), anders het tijdelijke account.
+function Get-ProfileAccountName {
+    if ($null -ne $script:LogonUsers -and @($script:LogonUsers).Count -gt 0) { return [string] @($script:LogonUsers)[0] }
+    return $AccountName
+}
+
+# Het aantal aanmeldsessies (Win32_LogonSession, waarvan batch en die van het account van de strategie) en het profiel van dat account (Win32_UserProfile:
+# geladen en pad).
 function Get-SessionDiagLine {
     param([hashtable] $P)
     $lines = New-Object System.Collections.Generic.List[string]
+    $name = Get-ProfileAccountName
     try {
         $sessions = ConvertTo-List (& $P['GetLogonSessions'])
         $batch = @($sessions | Where-Object { [int] $_.LogonType -eq 4 }).Count
-        $mine = @($sessions | Where-Object { ([string] $_.Account) -like ('*\' + $AccountName) }).Count
-        [void] $lines.Add('SESSIES: ' + [string] $sessions.Count + ' logonsessie(s), batch ' + [string] $batch + ', van ' + $AccountName + ' ' + [string] $mine)
+        $mine = @($sessions | Where-Object { ([string] $_.Account) -like ('*\' + $name) }).Count
+        [void] $lines.Add('SESSIES: ' + [string] $sessions.Count + ' logonsessie(s), batch ' + [string] $batch + ', van ' + $name + ' ' + [string] $mine)
     }
     catch { [void] $lines.Add('SESSIES: niet te lezen (' + (Get-ExceptionText $_) + ')') }
     try {
-        $account = & $P['GetAccount'] $AccountName
+        $account = & $P['GetAccount'] $name
         if ($null -eq $account) {
-            [void] $lines.Add('PROFIEL ' + $AccountName + ': het account bestaat niet')
+            [void] $lines.Add('PROFIEL ' + $name + ': het account bestaat niet')
         }
         else {
             $found = & $P['GetProfile'] ([string] $account.Sid)
-            if ($null -eq $found) { [void] $lines.Add('PROFIEL ' + $AccountName + ': geen profiel (Win32_UserProfile)') }
-            else { [void] $lines.Add('PROFIEL ' + $AccountName + ': geladen ' + (Get-YesNo ([bool] $found.Loaded)) + ', pad ' + [string] $found.LocalPath) }
+            if ($null -eq $found) { [void] $lines.Add('PROFIEL ' + $name + ': geen profiel (Win32_UserProfile)') }
+            else { [void] $lines.Add('PROFIEL ' + $name + ': geladen ' + (Get-YesNo ([bool] $found.Loaded)) + ', pad ' + [string] $found.LocalPath) }
         }
     }
-    catch { [void] $lines.Add('PROFIEL ' + $AccountName + ': niet te lezen (' + (Get-ExceptionText $_) + ')') }
+    catch { [void] $lines.Add('PROFIEL ' + $name + ': niet te lezen (' + (Get-ExceptionText $_) + ')') }
     return , $lines.ToArray()
 }
 
@@ -1544,6 +2517,476 @@ function Write-SysprepDiag {
     foreach ($line in $Lines) { Add-Line $line }
 }
 
+# --- De aanmelding: waarom een taak (of een proces) als een ander account niet start ---
+
+# De gebruikers waar de aanmelding om gaat: in een run van Capture of het laboratorium die van de strategie (het tijdelijke account, het ingebouwde
+# beheerdersaccount of niemand bij System); in de fase Diagnose het tijdelijke account en het ingebouwde beheerdersaccount (op de SID gevonden).
+function Get-LogonUser {
+    param([hashtable] $P)
+    $names = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $script:LogonUsers) {
+        foreach ($name in @($script:LogonUsers)) { [void] $names.Add([string] $name) }
+        return , $names.ToArray()
+    }
+    [void] $names.Add($AccountName)
+    try {
+        $builtin = & $P['GetBuiltinAdmin']
+        if ($null -ne $builtin -and -not ($names -contains [string] $builtin.Name)) { [void] $names.Add([string] $builtin.Name) }
+    }
+    catch { $null = $_ }
+    return , $names.ToArray()
+}
+
+# Een datum en tijd (lokale tijd van de VM) voor een vlag van een account, of nooit als er geen is.
+function Format-DiagDate {
+    param($Value)
+    if ($null -eq $Value) { return 'nooit' }
+    return ([DateTime] $Value).ToString('yyyy-MM-dd HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# Een vaste regel (nooit ingekort door Resize-DiagItem) van hoogstens $MaxLength tekens, ASCII, zonder ID's.
+function New-FixedItem {
+    param([string] $Text, [int] $MaxLength = 230)
+    return (New-DiagItem (ConvertTo-DiagText -Text $Text -MaxLength $MaxLength) $true)
+}
+
+# De velden van schtasks /query /v /fo list die ertoe doen, in twee regels. De labels zijn Engels: bij een andere taal staat er dat er geen velden zijn.
+function Get-SchtasksItem {
+    param([hashtable] $P)
+    $items = New-Object System.Collections.Generic.List[object]
+    try {
+        $found = @{}
+        foreach ($line in (ConvertTo-List (& $P['GetSchtasksLines'] $TaskName))) {
+            $match = [regex]::Match([string] $line, '^\s*([A-Za-z ]+?)\s*:\s*(.*?)\s*$')
+            if (-not $match.Success) { continue }
+            $label = $match.Groups[1].Value
+            if (($script:SchtasksFields -contains $label) -and -not $found.ContainsKey($label)) { $found[$label] = ConvertTo-DiagText -Text $match.Groups[2].Value -MaxLength 40 }
+        }
+        if ($found.Count -eq 0) {
+            [void] $items.Add((New-FixedItem 'SCHTASKS: geen herkenbare velden (de uitvoer van schtasks is per taal anders)'))
+            return , $items.ToArray()
+        }
+        foreach ($row in @(@('Status', 'Last Run Time', 'Last Result', 'Scheduled Task State'), @('Logon Mode', 'Run As User', 'Schedule Type'))) {
+            $parts = New-Object System.Collections.Generic.List[string]
+            foreach ($label in $row) {
+                $value = '-'
+                if ($found.ContainsKey($label)) { $value = [string] $found[$label] }
+                [void] $parts.Add($label + '=' + $value)
+            }
+            [void] $items.Add((New-FixedItem ('SCHTASKS ' + ($parts -join '; '))))
+        }
+    }
+    catch { [void] $items.Add((New-FixedItem ('SCHTASKS: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
+    return , $items.ToArray()
+}
+
+# De taak volgens de Taakplanner (logontype, uitvoeringsniveau, account, instellingen voor stilstand, prioriteit, wat er bij een tweede start gebeurt) en
+# volgens schtasks. De taak is na de opruiming weg: daarom staat dit ook in de uitvoer van de run zelf, voor de opruiming.
+function Get-TaskDetailItem {
+    param([hashtable] $P)
+    $items = New-Object System.Collections.Generic.List[object]
+    try {
+        $detail = & $P['GetTaskDetail'] $TaskName
+        if ($null -eq $detail) {
+            [void] $items.Add((New-FixedItem ('TAAKINFO: de taak ' + $TaskName + ' bestaat niet (meer)')))
+        }
+        else {
+            $text = 'TAAKINFO ' + $TaskName + ': LogonType=' + [string] $detail.LogonType + ' RunLevel=' + [string] $detail.RunLevel + ' UserId=' + [string] $detail.UserId + ' Priority=' + [string] $detail.Priority + ' MultipleInstances=' + [string] $detail.MultipleInstances + ' IdleSettings=' + [string] $detail.IdleSettings
+            [void] $items.Add((New-FixedItem $text))
+            foreach ($item in (Get-SchtasksItem -P $P)) { [void] $items.Add($item) }
+        }
+    }
+    catch { [void] $items.Add((New-FixedItem ('TAAKINFO: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
+    return , $items.ToArray()
+}
+
+# De vlaggen van de accounts waar het om gaat (Get-LocalUser): Enabled, PasswordExpires, PasswordRequired, UserMayChangePassword, AccountExpires en
+# PasswordLastSet. Een account dat er niet is, krijgt een regel met dat feit.
+function Get-AccountFlagItem {
+    param([hashtable] $P)
+    $items = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($name in (Get-LogonUser -P $P)) {
+            $flags = & $P['GetAccountFlags'] $name
+            if ($null -eq $flags) {
+                [void] $items.Add((New-FixedItem ('ACCOUNT ' + $name + ': bestaat niet')))
+                continue
+            }
+            $text = 'ACCOUNT ' + $name + ': Enabled ' + (Get-YesNo $flags.Enabled) + ', PasswordExpires ' + (Format-DiagDate $flags.PasswordExpires) + ', PasswordRequired ' + (Get-YesNo $flags.PasswordRequired) + ', UserMayChangePassword ' + (Get-YesNo $flags.UserMayChangePassword) + ', AccountExpires ' + (Format-DiagDate $flags.AccountExpires) + ', PasswordLastSet ' + (Format-DiagDate $flags.PasswordLastSet)
+            [void] $items.Add((New-FixedItem $text))
+        }
+    }
+    catch { [void] $items.Add((New-FixedItem ('ACCOUNT: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
+    return , $items.ToArray()
+}
+
+# De beveiligingsinstellingen die een taak met een opgeslagen wachtwoord kunnen blokkeren (Network access: Do not allow storage of passwords and credentials
+# for network authentication, Credential Guard, LSA-bescherming): de waarden onder Control\Lsa en Control\DeviceGuard (en Scenarios\CredentialGuard) en
+# Win32_DeviceGuard. Elke waarde als naam=waarde of naam=afwezig.
+function Get-SecuritySettingItem {
+    param([hashtable] $P)
+    $items = New-Object System.Collections.Generic.List[object]
+    $read = {
+        param([string] $Key, [string] $Name)
+        try {
+            $value = & $P['GetRegistryValue'] $Key $Name
+            if ($null -eq $value) { return ($Name + '=afwezig') }
+            return ($Name + '=' + (@($value) -join ','))
+        }
+        catch { return ($Name + '=onleesbaar') }
+    }
+    $lsa = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $script:LsaValues) { [void] $lsa.Add((& $read $script:LsaKey $name)) }
+    [void] $items.Add((New-FixedItem ('LSA: ' + ($lsa -join ' '))))
+    $guard = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $script:DeviceGuardValues) { [void] $guard.Add((& $read $script:DeviceGuardKey $name)) }
+    [void] $guard.Add('CredentialGuard.' + (& $read $script:CredentialGuardKey 'Enabled'))
+    [void] $items.Add((New-FixedItem ('DEVICEGUARD: ' + ($guard -join ' '))))
+    try {
+        $cim = & $P['GetDeviceGuard']
+        if ($null -eq $cim) {
+            [void] $items.Add((New-FixedItem 'Win32_DeviceGuard: afwezig'))
+        }
+        else {
+            $configured = 'leeg'
+            if (@($cim.Configured).Count -gt 0) { $configured = (@($cim.Configured) -join ',') }
+            $running = 'leeg'
+            if (@($cim.Running).Count -gt 0) { $running = (@($cim.Running) -join ',') }
+            [void] $items.Add((New-FixedItem ('Win32_DeviceGuard: SecurityServicesConfigured=' + $configured + ' SecurityServicesRunning=' + $running + ' VirtualizationBasedSecurityStatus=' + [string] $cim.Status)))
+        }
+    }
+    catch { [void] $items.Add((New-FixedItem ('Win32_DeviceGuard: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
+    return , $items.ToArray()
+}
+
+# De aanmeldrechten waar een taak of proces als een ander account van afhangt (secedit /export) met de SID's omgezet naar namen (BUILTIN\ en NT AUTHORITY\ vallen weg): per
+# recht van $script:LogonRights het Label (Batch, DenyBatch, Interactive, DenyInteractive, Network, DenyNetwork) en de Names. Een fout van de provider gaat naar de aanroeper.
+function Get-RightEntry {
+    param([hashtable] $P)
+    $entries = New-Object System.Collections.Generic.List[object]
+    $rights = & $P['GetUserRights']
+    foreach ($right in $script:LogonRights) {
+        $names = New-Object System.Collections.Generic.List[string]
+        foreach ($entry in (Get-RightPrincipal -Rights $rights -Name $right)) {
+            $text = ([string] $entry).TrimStart('*')
+            if ($text -cmatch '^S-1-[0-9-]+$') {
+                $resolved = $null
+                try { $resolved = & $P['ConvertSidToName'] $text } catch { $resolved = $null }
+                if ($null -ne $resolved -and [string] $resolved -ne '') { $text = [string] $resolved }
+            }
+            [void] $names.Add(([regex]::Replace($text, '^(BUILTIN|NT AUTHORITY)\\', '')))
+        }
+        $label = ([regex]::Replace($right, '^Se', '')) -replace 'LogonRight$', ''
+        [void] $entries.Add([pscustomobject]@{ Label = $label; Names = $names.ToArray() })
+    }
+    return , $entries.ToArray()
+}
+
+# De aanmeldrechten (zie Get-RightEntry) en de leden van Administrators (net localgroup), als regels van deel 6.
+function Get-RightItem {
+    param([hashtable] $P)
+    $items = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($entry in (ConvertTo-List (Get-RightEntry -P $P))) {
+            $list = '-'
+            if (@($entry.Names).Count -gt 0) { $list = @($entry.Names) -join ', ' }
+            [void] $items.Add((New-FixedItem ('RECHT ' + [string] $entry.Label + ': ' + $list)))
+        }
+    }
+    catch { [void] $items.Add((New-FixedItem ('RECHTEN: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
+    try {
+        $members = ConvertTo-List (& $P['GetGroupMembers'] 'S-1-5-32-544')
+        $list = '-'
+        if ($members.Count -gt 0) { $list = (@($members | ForEach-Object { [string] $_ }) -join ', ') }
+        [void] $items.Add((New-FixedItem ('ADMINS: ' + $list)))
+    }
+    catch { [void] $items.Add((New-FixedItem ('ADMINS: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
+    return , $items.ToArray()
+}
+
+# De rechten bij de LOGONPROBE, in twee regels: Batch en Interactive, dan de weigerrechten (DenyBatch, DenyInteractive, DenyNetwork) en of het account lid is van Administrators.
+# De rest van de rechten staat in deel 6. Een lijst met namen is geen bewijs dat het account het recht heeft (nesting en de groepen van het token tellen niet mee).
+function Get-RightSummaryLine {
+    param([hashtable] $P, [string] $Account)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $known = @{}
+    try {
+        foreach ($entry in (ConvertTo-List (Get-RightEntry -P $P))) { $known[[string] $entry.Label] = @($entry.Names) }
+    }
+    catch { return , @('LOGONPROBE rechten: niet te lezen (' + (Get-ReasonText $_) + ')') }
+    $show = {
+        param([string] $Label)
+        $list = '-'
+        if ($known.ContainsKey($Label) -and @($known[$Label]).Count -gt 0) { $list = @($known[$Label]) -join ',' }
+        return ($Label + '=' + $list)
+    }
+    [void] $lines.Add('LOGONPROBE rechten (secedit): ' + (& $show 'Batch') + '; ' + (& $show 'Interactive'))
+    $member = 'onbekend'
+    try {
+        $member = 'nee'
+        foreach ($name in (ConvertTo-List (& $P['GetGroupMembers'] 'S-1-5-32-544'))) {
+            $text = [string] $name
+            if ($text -ieq $Account -or $text.EndsWith('\' + $Account, [StringComparison]::OrdinalIgnoreCase)) { $member = 'ja' }
+        }
+    }
+    catch { $member = 'onbekend' }
+    [void] $lines.Add('LOGONPROBE rechten (secedit): ' + (& $show 'DenyBatch') + '; ' + (& $show 'DenyInteractive') + '; ' + (& $show 'DenyNetwork') + '; ' + $Account + ' lid van Administrators: ' + $member)
+    return , $lines.ToArray()
+}
+
+# De proef met LogonUser voor het account van de run (BATCH, INTERACTIVE en NETWORK) en de rechten, als regels voor de uitvoer. Het scheidt 'Windows weigert de aanmelding'
+# van 'de Taakplanner start niets': is LogonUser gelukt (of faalt het met een foutcode), dan ligt het niet aan de Taakplanner. Per type: gelukt ja of nee, de Win32-foutcode
+# (decimaal en hex) en de duur in ms; het token gaat meteen dicht. Het wachtwoord staat nergens in de regels. Gooit nooit: een fout (Add-Type geblokkeerd) is een regel.
+function Get-LogonProbeLine {
+    param([hashtable] $P, [string] $Account, [string] $Secret)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $short = $Account
+    if ($short.Contains('\')) { $short = $short.Substring($short.LastIndexOf('\') + 1) }
+    try {
+        $results = ConvertTo-List (& $P['LogonProbe'] $Account $Secret)
+        if ($results.Count -eq 0) {
+            [void] $lines.Add('LOGONPROBE ' + $short + ': geen resultaat')
+        }
+        else {
+            $parts = New-Object System.Collections.Generic.List[string]
+            foreach ($result in $results) {
+                $yes = 'nee'
+                if ([bool] $result.Ok) { $yes = 'ja' }
+                [void] $parts.Add([string] $result.Type + ' ' + $yes + ' ' + [string] [int] $result.Error + '/0x' + ([int] $result.Error).ToString('x') + ' ' + [string] [int64] $result.Ms + ' ms')
+            }
+            [void] $lines.Add('LOGONPROBE ' + $short + ': ' + ($parts -join ', '))
+            foreach ($result in $results) {
+                if (-not [bool] $result.Ok) { [void] $lines.Add('LOGONPROBE ' + [string] $result.Type + ' ' + [string] [int] $result.Error + ': ' + (ConvertTo-AsciiText -Text ([string] $result.Text) -MaxLength 110)) }
+            }
+        }
+    }
+    catch { [void] $lines.Add('LOGONPROBE ' + $short + ': niet uitgevoerd (' + (Get-ReasonText $_) + ')') }
+    foreach ($line in (Get-RightSummaryLine -P $P -Account $short)) { [void] $lines.Add($line) }
+    return , $lines.ToArray()
+}
+
+# De aantekeningen van het starten van een proces als een ander account (welk logontype LogonUser gaf, het token, het profiel, poging 1 en 2), ook na een mislukking.
+function Write-StartNote {
+    param([hashtable] $P)
+    try {
+        foreach ($note in (ConvertTo-List (& $P['GetStartNotes']))) { Add-Line ('STARTPROC: ' + [string] $note) -MaxLength 230 }
+    }
+    catch { Add-Line ('STARTPROC: de aantekeningen zijn niet te lezen (' + (Get-ReasonText $_) + ')') }
+}
+
+# Sluit het gestarte proces met alles wat eraan hangt (handvatten, het geladen profiel, ACE's, token) voor het account wordt opgeruimd: een geladen profiel is anders niet te
+# verwijderen. Een fout is een waarschuwing.
+function Close-StartedProcess {
+    param([hashtable] $P)
+    try {
+        foreach ($note in (ConvertTo-List (& $P['CloseStartedProcess']))) { Add-Line ('STARTPROC: ' + [string] $note) -MaxLength 230 }
+    }
+    catch { Add-Line ('WAARSCHUWING: het gestarte proces sluiten mislukte: ' + (Get-ReasonText $_)) }
+}
+
+# Haalt de regels vanaf een plek uit de uitvoer (alleen die met het voorvoegsel als dat is gegeven) en geeft ze terug (ze zijn al gemaskeerd). Voor regels die bij de resultaatregel
+# moeten staan: de uitvoer wordt bij de grens van Run Command vooraan ingekort en wat het eerst gebeurde, valt dan weg.
+function Remove-LinesFrom {
+    param([int] $From, [string] $Prefix = '')
+    $moved = New-Object System.Collections.Generic.List[string]
+    $kept = New-Object System.Collections.Generic.List[string]
+    for ($i = $From; $i -lt $script:Lines.Count; $i++) {
+        $line = [string] $script:Lines[$i]
+        if ($Prefix -eq '' -or $line.StartsWith($Prefix)) { [void] $moved.Add($line) } else { [void] $kept.Add($line) }
+    }
+    if ($script:Lines.Count -gt $From) { $script:Lines.RemoveRange($From, $script:Lines.Count - $From) }
+    foreach ($line in $kept) { [void] $script:Lines.Add($line) }
+    return , $moved.ToArray()
+}
+
+# Staat de controle op aanmelden (auditpol, subcategorie Logon) aan? Zonder die controle schrijft Windows geen 4624 of 4625 in Security.
+function Get-AuditItem {
+    param([hashtable] $P)
+    try {
+        $audit = & $P['GetAuditLogon']
+        $text = [string] $audit.Text
+        if ($text -eq '') { $text = 'onbekend' }
+        return , @((New-FixedItem ('AUDIT Logon: ' + $text) 120))
+    }
+    catch { return , @((New-FixedItem ('AUDIT Logon: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
+}
+
+# De laatste gebeurtenissen van de taak uit Microsoft-Windows-TaskScheduler/Operational (laatste 60 minuten, de gebeurtenissen waarvan de tekst de taaknaam
+# noemt, nieuwste eerst): hh:mm:ss, ID, niveau (n2 fout, n3 waarschuwing, n4 informatie) en de tekst (hoogstens 140 tekens). Dat logboek staat standaard uit;
+# in het laboratorium en met -TaskEventLog staat het tijdens de run aan. Let vooral op 100, 101, 103, 107, 110, 111, 118, 119, 129, 200, 201, 202, 203, 311,
+# 322, 324 en 332.
+function Get-TaskEventItem {
+    param([hashtable] $P, [int] $Max, [switch] $Compact)
+    $items = New-Object System.Collections.Generic.List[object]
+    try {
+        $since = ((& $P['Now']).UtcDateTime).AddMinutes(-60)
+        $logs = ConvertTo-List (& $P['FindEventLog'] $script:TaskEventLogName)
+        if ($logs.Count -eq 0) {
+            if (-not $Compact) { [void] $items.Add((New-FixedItem ('LOGBOEK Taken: ' + $script:TaskEventLogName + ' bestaat niet'))) }
+            return , $items.ToArray()
+        }
+        $name = [string] $logs[0].Name
+        $state = 'uit'
+        if ([bool] $logs[0].Enabled) { $state = 'aan' }
+        if (-not $Compact) {
+            [void] $items.Add((New-FixedItem ('LOGBOEK Taken: ' + (ConvertTo-DiagText -Text $name -MaxLength 70) + ' staat ' + $state + '; de laatste ' + [string] $Max + ' gebeurtenissen van de taak ' + $TaskName + ' (laatste 60 minuten)')))
+        }
+        $events = ConvertTo-List (& $P['GetEvents'] @($name) 100 $null $since)
+        $pattern = [regex]::Escape($TaskName)
+        $mine = @($events | Where-Object { ([string] $_.Text) -match $pattern } | Sort-Object -Property @{ Expression = { [DateTime] $_.Time }; Descending = $true })
+        if ($mine.Count -gt $Max) { $mine = @($mine[0..($Max - 1)]) }
+        if ($mine.Count -eq 0 -and -not $Compact) { [void] $items.Add((New-FixedItem 'TAAKEV: geen gebeurtenissen van de taak')) }
+        foreach ($event in $mine) {
+            $level = Get-JsonProperty $event 'Level'
+            $levelText = 'n?'
+            if ($null -ne $level) { $levelText = 'n' + [string] [int] $level }
+            $text = ConvertTo-DiagText -Text ([string] $event.Text) -MaxLength 140 -Collapse
+            [void] $items.Add((New-DiagItem ('TAAKEV ' + (Format-Clock $event.Time) + ' ' + [string] $event.Id + ' ' + $levelText + ': ' + $text) $false))
+        }
+    }
+    catch { [void] $items.Add((New-FixedItem ('TAAKEV: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
+    return , $items.ToArray()
+}
+
+# Security 4624, 4625 en 4648 van de laatste 10 minuten waarin TargetUserName een van de gebruikers is, met LogonType, Status, SubStatus en FailureReason
+# (de velden die er zijn; GUID's en SID's gemaskeerd).
+function Get-SecurityEventItem {
+    param([hashtable] $P, [int] $Max)
+    $items = New-Object System.Collections.Generic.List[object]
+    try {
+        $users = ConvertTo-List (Get-LogonUser -P $P)
+        if ($users.Count -eq 0) {
+            [void] $items.Add((New-FixedItem 'SEC: geen account om naar aanmeldingen te zoeken (de taak draait als SYSTEM)'))
+            return , $items.ToArray()
+        }
+        $since = ((& $P['Now']).UtcDateTime).AddMinutes(-10)
+        $events = ConvertTo-List (& $P['GetSecurityLogons'] $users $since $Max)
+        [void] $items.Add((New-FixedItem ('SEC: Security 4624, 4625 en 4648 van de laatste 10 minuten voor ' + ($users -join ', ') + ': ' + [string] $events.Count + ' gebeurtenis(sen)')))
+        foreach ($event in $events) {
+            $text = 'SEC ' + (Format-Clock $event.Time) + ' ' + [string] $event.Id + ' ' + [string] $event.User
+            foreach ($field in 'LogonType', 'Status', 'SubStatus', 'FailureReason') {
+                $value = [string] (Get-JsonProperty $event $field)
+                if ($value -ne '') { $text += ' ' + $field + '=' + $value }
+            }
+            [void] $items.Add((New-DiagItem (ConvertTo-DiagText -Text $text -MaxLength 160) $false))
+        }
+    }
+    catch { [void] $items.Add((New-FixedItem ('SEC: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
+    return , $items.ToArray()
+}
+
+# De regels van de aanmelding in volgorde van belang (wat het eerst wegvalt, staat achteraan): de taak, de accounts, de beveiligingsinstellingen, en met -Full de
+# rechten, de leden van Administrators en de controle op aanmelden; dan de gebeurtenissen van de taak (hoogstens 10, anders 4) en met -Full Security.
+function Get-LogonDiagItem {
+    param([hashtable] $P, [switch] $Full)
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($item in (Get-TaskDetailItem -P $P)) { [void] $items.Add($item) }
+    foreach ($item in (Get-AccountFlagItem -P $P)) { [void] $items.Add($item) }
+    foreach ($item in (Get-SecuritySettingItem -P $P)) { [void] $items.Add($item) }
+    if ($Full) {
+        foreach ($item in (Get-RightItem -P $P)) { [void] $items.Add($item) }
+        foreach ($item in (Get-AuditItem -P $P)) { [void] $items.Add($item) }
+    }
+    $eventMax = 4
+    if ($Full) { $eventMax = 10 }
+    foreach ($item in (Get-TaskEventItem -P $P -Max $eventMax -Compact:(-not $Full))) { [void] $items.Add($item) }
+    if ($Full) {
+        foreach ($item in (Get-SecurityEventItem -P $P -Max 6)) { [void] $items.Add($item) }
+    }
+    return , $items.ToArray()
+}
+
+# De aanmelding in het kort voor de uitvoer van de run zelf (hoogstens $script:LogonDiagBudget tekens), verzameld VOOR de opruiming: daarna zijn de taak en het
+# account weg. Het laboratorium doet dit altijd, Capture alleen bij een mislukking. Met -WithSessions ook de sessies en het profiel van het account (de strategieen
+# met het ingebouwde beheerdersaccount laten dat profiel staan). De rest staat in de fase Diagnose, deel 6. De regels van de LOGONPROBE staan er los achter (bij de
+# resultaatregel), niet in dit blok.
+function Get-LogonDiagLine {
+    param([hashtable] $P, [switch] $WithSessions)
+    $items = New-Object System.Collections.Generic.List[object]
+    [void] $items.Add((New-FixedItem 'AANMELDING (in het kort; de rest staat in de diagnose, deel 6):'))
+    if ($WithSessions) {
+        foreach ($line in (Get-SessionDiagLine -P $P)) { [void] $items.Add((New-FixedItem $line 190)) }
+    }
+    foreach ($item in (Get-LogonDiagItem -P $P)) { [void] $items.Add($item) }
+    return , (Resize-DiagItem -Items $items.ToArray() -Budget $script:LogonDiagBudget -MinLimit 80)
+}
+
+# Dezelfde regels, maar nooit een fout: de wachtlus en de opruiming gaan er niet door verloren.
+function Get-LogonDiagSafe {
+    param([hashtable] $P, [switch] $WithSessions)
+    try {
+        $lines = Get-LogonDiagLine -P $P -WithSessions:$WithSessions
+        return , $lines
+    }
+    catch {
+        return , @('AANMELDING: de diagnose mislukte (' + (Get-ExceptionText $_) + ')')
+    }
+}
+
+# Het logboek van de Taakplanner en de controle op aanmelden aanzetten, VOOR de taak wordt geregistreerd: het eerste staat standaard uit en bij de tweede is
+# meestal alleen Success aan, dus zonder dit staat er niets in de logboeken over een aanmelding die mislukt. Alleen in het laboratorium of met -TaskEventLog.
+# Het geeft de oorspronkelijke stand terug voor Restore-DiagLogging (in een finally). Faalt iets, dan is dat een waarschuwing: de run gaat door.
+function Enable-DiagLogging {
+    param([hashtable] $P)
+    $state = [pscustomobject]@{ LogName = ''; LogChanged = $false; AuditSuccess = $false; AuditFailure = $false; AuditChanged = $false }
+    try {
+        $logs = ConvertTo-List (& $P['FindEventLog'] $script:TaskEventLogName)
+        if ($logs.Count -eq 0) {
+            Add-Line ('LOGBOEK: ' + $script:TaskEventLogName + ' bestaat niet; er komen geen gebeurtenissen van de taak')
+        }
+        elseif ([bool] $logs[0].Enabled) {
+            Add-Line ('LOGBOEK: ' + [string] $logs[0].Name + ' stond al aan')
+        }
+        else {
+            $name = [string] $logs[0].Name
+            [void] (& $P['SetEventLogEnabled'] $name $true)
+            $state.LogName = $name
+            $state.LogChanged = $true
+            Add-Line ('LOGBOEK: ' + $name + ' staat tijdelijk aan (wevtutil.exe sl ' + $name + ' /e:true); het wordt na afloop teruggezet')
+        }
+    }
+    catch { Add-Line ('WAARSCHUWING: het logboek van de Taakplanner aanzetten mislukte: ' + (Get-ReasonText $_)) }
+    try {
+        $audit = & $P['GetAuditLogon']
+        $text = ConvertTo-DiagText -Text ([string] $audit.Text) -MaxLength 40
+        if ($null -eq $audit.Success -or $null -eq $audit.Failure) {
+            Add-Line ('AUDIT: de controle op aanmelden (Logon) is niet te lezen (' + $text + '); er is niets gewijzigd')
+        }
+        elseif ([bool] $audit.Success -and [bool] $audit.Failure) {
+            Add-Line 'AUDIT: de controle op aanmelden (Logon) staat al op Success en Failure'
+        }
+        else {
+            [void] (& $P['SetAuditLogon'] $true $true)
+            $state.AuditSuccess = [bool] $audit.Success
+            $state.AuditFailure = [bool] $audit.Failure
+            $state.AuditChanged = $true
+            Add-Line ('AUDIT: de controle op aanmelden (Logon) staat tijdelijk op Success en Failure (was ' + $text + '); ze wordt na afloop teruggezet')
+        }
+    }
+    catch { Add-Line ('WAARSCHUWING: de controle op aanmelden aanzetten mislukte: ' + (Get-ReasonText $_)) }
+    return $state
+}
+
+# Zet terug wat Enable-DiagLogging aanzette. Elk onderdeel apart; een fout is een waarschuwing.
+function Restore-DiagLogging {
+    param([hashtable] $P, $State)
+    if ($null -eq $State) { return }
+    if ($State.LogChanged) {
+        try {
+            [void] (& $P['SetEventLogEnabled'] ([string] $State.LogName) $false)
+            Add-Line ('LOGBOEK: ' + [string] $State.LogName + ' is teruggezet op uit')
+        }
+        catch { Add-Line ('WAARSCHUWING: het logboek ' + [string] $State.LogName + ' terugzetten op uit mislukte: ' + (Get-ReasonText $_)) }
+    }
+    if ($State.AuditChanged) {
+        try {
+            [void] (& $P['SetAuditLogon'] ([bool] $State.AuditSuccess) ([bool] $State.AuditFailure))
+            Add-Line 'AUDIT: de controle op aanmelden (Logon) is teruggezet op de oorspronkelijke stand'
+        }
+        catch { Add-Line ('WAARSCHUWING: de controle op aanmelden terugzetten mislukte: ' + (Get-ReasonText $_)) }
+    }
+}
+
 # --- Het laboratorium (alleen voor een weggegooide VM) ---
 
 # Een eerdere poging kan sysprep.exe nog laten draaien (de taak of het proces hangt). Dit stopt de taak en het proces met zijn kinderen
@@ -1564,6 +3007,19 @@ function Stop-LabSysprep {
         throw 'lab-sysprep-not-stopped'
     }
     Add-Line ('LAB: sysprep.exe van een eerdere poging draaide nog en is gestopt met taskkill /F /T (afsluitcode ' + $code + ')')
+}
+
+# Bij de strategieen met een gestart proces (StartProcess en StartProcessBuiltinAdmin) is er geen taak die Remove-TempAccount stopt. Een sysprep die na een
+# mislukte wachttijd nog draait, gaat eerst weg (taskkill /F /T /IM sysprep.exe): anders blijft het proces onder een account dat verdwijnt en blijft zijn profiel
+# geladen. Alleen het laboratorium (een weggegooide VM) doet dit; een fout is een waarschuwing. Close-StartedProcess sluit daarna alles van het proces.
+function Stop-StartedProcess {
+    param([hashtable] $P)
+    try {
+        if (-not [bool] (& $P['ProcessRunning'] 'sysprep')) { return }
+        $code = [int] (& $P['StopSysprepProcesses'])
+        Add-Line ('LAB: het gestarte sysprep-proces draaide nog en is gestopt met taskkill /F /T (afsluitcode ' + $code + ')')
+    }
+    catch { Add-Line ('WAARSCHUWING: het gestarte sysprep-proces stoppen mislukte: ' + (Get-ReasonText $_)) }
 }
 
 # Het meetscript van de strategie AccountXaml: de taak start dit script als het tijdelijke account (verhoogd) in plaats van sysprep zelf. Het script
@@ -1699,7 +3155,7 @@ function Write-LabLogTail {
     foreach ($line in $lines) { Add-Line ('LABLOG: ' + $line) }
 }
 
-# --- De fase Diagnose: alleen lezen, in vijf delen ---
+# --- De fase Diagnose: alleen lezen, in zes delen ---
 
 function New-DiagItem {
     param([string] $Text, [bool] $Fixed)
@@ -1707,10 +3163,10 @@ function New-DiagItem {
 }
 
 # Brengt de regels van een deel onder het budget (de som van regellengte plus 2 voor het regeleinde). De vaste regels (koppen) blijven staan en de
-# andere worden even ver ingekort, de langste het eerst (hoogstens 230 tekens, zo nodig tot 24). Past het dan nog niet, dan vervallen de laatste
-# regels.
+# andere worden even ver ingekort, de langste het eerst (hoogstens 230 tekens, zo nodig tot $MinLimit, standaard 24). Past het dan nog niet, dan vervallen de
+# laatste regels die niet vast zijn, en daarna de laatste vaste regels (de eerste regel blijft altijd staan).
 function Resize-DiagItem {
-    param($Items, [int] $Budget)
+    param($Items, [int] $Budget, [int] $MinLimit = 24)
     $keep = New-Object System.Collections.Generic.List[object]
     foreach ($item in @($Items)) { [void] $keep.Add($item) }
     $limit = 230
@@ -1721,7 +3177,7 @@ function Resize-DiagItem {
             if ($item.Fixed) { $fixedTotal += ([string] $item.Text).Length + 2 } else { [void] $lengths.Add(([string] $item.Text).Length) }
         }
         $found = $false
-        for ($limit = 230; $limit -ge 24; $limit--) {
+        for ($limit = 230; $limit -ge $MinLimit; $limit--) {
             $total = $fixedTotal
             foreach ($length in $lengths) { $total += [Math]::Min($length, $limit) + 2 }
             if ($total -le $Budget) { $found = $true; break }
@@ -1729,8 +3185,10 @@ function Resize-DiagItem {
         if ($found) { break }
         $drop = -1
         for ($i = $keep.Count - 1; $i -ge 0; $i--) { if (-not $keep[$i].Fixed) { $drop = $i; break } }
-        if ($drop -lt 0) { $limit = 24; break }
-        $keep.RemoveAt($drop)
+        if ($drop -ge 0) { $keep.RemoveAt($drop); continue }
+        if ($keep.Count -gt 1) { $keep.RemoveAt($keep.Count - 1); continue }
+        $limit = $MinLimit
+        break
     }
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($item in $keep) {
@@ -1870,7 +3328,7 @@ function Get-DiagnoseItemOne {
     $now = & $P['Now']
     $items = New-Object System.Collections.Generic.List[object]
     $info = Get-LogInfo -Path (Get-StatusPath) -Now $now
-    [void] $items.Add((New-DiagItem ('DEEL 1/5: ' + $script:StatusLeaf + ': ' + (Get-LogInfoText $info)) $true))
+    [void] $items.Add((New-DiagItem ('DEEL 1/6: ' + $script:StatusLeaf + ': ' + (Get-LogInfoText $info)) $true))
     $statusLines = New-Object System.Collections.Generic.List[string]
     $gap = ''
     if ($info.Exists) {
@@ -1914,7 +3372,7 @@ function Get-DiagnoseItemOne {
 function Get-DiagnoseItemTwo {
     param([hashtable] $P)
     $items = New-Object System.Collections.Generic.List[object]
-    foreach ($item in (Get-LogSectionItem -P $P -Title 'DEEL 2/5: setupact.log' -Path (Get-SetupLogPath 'setupact.log') -Head 15 -Tail 25 -MaxLength 200)) { [void] $items.Add($item) }
+    foreach ($item in (Get-LogSectionItem -P $P -Title 'DEEL 2/6: setupact.log' -Path (Get-SetupLogPath 'setupact.log') -Head 15 -Tail 25 -MaxLength 200)) { [void] $items.Add($item) }
     return , $items.ToArray()
 }
 
@@ -1922,7 +3380,7 @@ function Get-DiagnoseItemTwo {
 function Get-DiagnoseItemThree {
     param([hashtable] $P)
     $items = New-Object System.Collections.Generic.List[object]
-    foreach ($item in (Get-LogSectionItem -P $P -Title 'DEEL 3/5: setuperr.log' -Path (Get-SetupLogPath 'setuperr.log') -Head 0 -Tail 20 -MaxLength 200)) { [void] $items.Add($item) }
+    foreach ($item in (Get-LogSectionItem -P $P -Title 'DEEL 3/6: setuperr.log' -Path (Get-SetupLogPath 'setuperr.log') -Head 0 -Tail 20 -MaxLength 200)) { [void] $items.Add($item) }
     foreach ($item in (Get-LogSectionItem -P $P -Title 'CBS.log' -Path (Join-Path $WindowsDirectory 'Logs\CBS\CBS.log') -Head 0 -Tail 10 -MaxLength 200)) { [void] $items.Add($item) }
     return , $items.ToArray()
 }
@@ -1932,7 +3390,7 @@ function Get-DiagnoseItemThree {
 function Get-DiagnoseItemFour {
     param([hashtable] $P)
     $items = New-Object System.Collections.Generic.List[object]
-    [void] $items.Add((New-DiagItem ('DEEL 4/5: processen, taken en diensten (' + (Format-Clock (& $P['Now'])) + ')') $true))
+    [void] $items.Add((New-DiagItem ('DEEL 4/6: processen, taken en diensten (' + (Format-Clock (& $P['Now'])) + ')') $true))
     foreach ($line in (Get-SysprepDiagSafe -P $P)) { [void] $items.Add((New-DiagItem $line $false)) }
     try {
         $tasks = ConvertTo-List (& $P['GetTaskInfos'] '*RISE*')
@@ -1984,32 +3442,45 @@ function Get-EventItem {
 }
 
 # Deel 5: de gebeurtenissen van de laatste 30 minuten: Application en System (niveau 3 of lager, hoogstens 8), Setup (hoogstens 5), AppX-deployment
-# (niveau 3 of lager, hoogstens 6), User Profile Service (hoogstens 6) en TaskScheduler (hoogstens 6, alleen als dat logboek aan staat). De logboeken
-# van AppX, User Profile Service en TaskScheduler worden op naam gezocht (de deployment-server heeft meer dan een logboek, en de naam verschilt per
-# Windows-versie): alle gevonden logboeken worden gelezen.
+# (niveau 3 of lager, hoogstens 6) en User Profile Service (hoogstens 6). De logboeken van AppX en User Profile Service worden op naam gezocht (de
+# deployment-server heeft meer dan een logboek, en de naam verschilt per Windows-versie): alle gevonden logboeken worden gelezen. De gebeurtenissen van de
+# Taakplanner (alleen die van de taak) en van Security staan in deel 6.
 function Get-DiagnoseItemFive {
     param([hashtable] $P)
     $items = New-Object System.Collections.Generic.List[object]
     $now = & $P['Now']
     $since = $now.UtcDateTime.AddMinutes(-30)
-    [void] $items.Add((New-DiagItem ('DEEL 5/5: gebeurtenissen van de laatste 30 minuten (vanaf ' + (Format-Clock $now.AddMinutes(-30)) + ')') $true))
+    [void] $items.Add((New-DiagItem ('DEEL 5/6: gebeurtenissen van de laatste 30 minuten (vanaf ' + (Format-Clock $now.AddMinutes(-30)) + ')') $true))
     foreach ($item in (Get-EventItem -P $P -Label 'App/Sys' -LogNames @('Application', 'System') -Max 8 -Levels @(1, 2, 3) -SinceUtc $since -LogLabel)) { [void] $items.Add($item) }
     foreach ($item in (Get-EventItem -P $P -Label 'Setup' -LogNames @('Setup') -Max 5 -Levels $null -SinceUtc $since)) { [void] $items.Add($item) }
     $searches = @(
-        @('AppX', '*AppXDeployment*Server*Operational', 6, @(1, 2, 3), $false),
-        @('Profiel', 'Microsoft-Windows-User Profile Service/Operational', 6, $null, $false),
-        @('Taken', 'Microsoft-Windows-TaskScheduler/Operational', 6, $null, $true))
+        @('AppX', '*AppXDeployment*Server*Operational', 6, @(1, 2, 3)),
+        @('Profiel', 'Microsoft-Windows-User Profile Service/Operational', 6, $null))
     foreach ($search in $searches) {
         $label = [string] $search[0]
         try {
             $logs = ConvertTo-List (& $P['FindEventLog'] ([string] $search[1]))
             if ($logs.Count -eq 0) { [void] $items.Add((New-DiagItem ('EV ' + $label + ': het logboek ' + [string] $search[1] + ' bestaat niet') $true)); continue }
-            $names = @($logs | Where-Object { -not $search[4] -or [bool] $_.Enabled } | ForEach-Object { [string] $_.Name })
-            if ($names.Count -eq 0) { [void] $items.Add((New-DiagItem ('EV ' + $label + ': het logboek staat uit (' + (ConvertTo-DiagText -Text ([string] $logs[0].Name) -MaxLength 70) + ')') $true)); continue }
+            $names = @($logs | ForEach-Object { [string] $_.Name })
             foreach ($item in (Get-EventItem -P $P -Label $label -LogNames $names -Max ([int] $search[2]) -Levels $search[3] -SinceUtc $since)) { [void] $items.Add($item) }
         }
         catch { [void] $items.Add((New-DiagItem ('EV ' + $label + ': niet te lezen (' + (Get-ExceptionText $_) + ')') $true)) }
     }
+    return , $items.ToArray()
+}
+
+# Deel 6: de aanmelding en de taak. Waarom start een taak (of proces) als een ander account niet? Eerst de vaste regels (de taak volgens de Taakplanner en
+# schtasks, de vlaggen van de accounts, de beveiligingsinstellingen van LSA en Device Guard, de aanmeldrechten met namen, de leden van Administrators, de controle
+# op aanmelden), dan de gebeurtenissen van de taak (hoogstens 10) en van Security (4624, 4625 en 4648 van de laatste 10 minuten, hoogstens 6). De gebeurtenissen
+# worden even ver ingekort tot ze passen (niet korter dan 80 tekens), anders vervallen de oudste. De taak en het tijdelijke account bestaan na de opruiming niet
+# meer: wat daarvan in een run zelf te zien was, staat in de uitvoer van die run (AANMELDING). De LOGONPROBE (LogonUser) kan hier niet: deze fase wijzigt niets, maakt
+# geen account en heeft geen wachtwoord. De proef staat in de uitvoer van het laboratorium (bij het begin van elke strategie) en van een mislukte Capture.
+function Get-DiagnoseItemSix {
+    param([hashtable] $P)
+    $items = New-Object System.Collections.Generic.List[object]
+    [void] $items.Add((New-DiagItem ('DEEL 6/6: aanmelding en taak (' + (Format-Clock (& $P['Now'])) + ')') $true))
+    [void] $items.Add((New-FixedItem 'LOGONPROBE: niet uitgevoerd in de fase Diagnose (alleen lezen: geen wachtwoord, geen account); de proef staat in de uitvoer van het laboratorium en van een mislukte Capture'))
+    foreach ($item in (Get-LogonDiagItem -P $P -Full)) { [void] $items.Add($item) }
     return , $items.ToArray()
 }
 
@@ -2018,63 +3489,94 @@ function Get-DiagnoseItemFive {
 function Invoke-Diagnose {
     param([hashtable] $P)
     $items = @()
+    $minLimit = 24
     try {
         switch ($Part) {
             1 { $items = Get-DiagnoseItemOne -P $P }
             2 { $items = Get-DiagnoseItemTwo -P $P }
             3 { $items = Get-DiagnoseItemThree -P $P }
             4 { $items = Get-DiagnoseItemFour -P $P }
-            default { $items = Get-DiagnoseItemFive -P $P }
+            5 { $items = Get-DiagnoseItemFive -P $P }
+            default { $items = Get-DiagnoseItemSix -P $P; $minLimit = 80 }
         }
     }
     catch {
         $items = @((New-DiagItem ('DIAGNOSE deel ' + [string] $Part + ': mislukt (' + (Get-ExceptionText $_) + ')') $true))
     }
-    foreach ($line in (Resize-DiagItem -Items $items -Budget $script:DiagnoseBudget)) { Add-Line $line -MaxLength 240 }
+    foreach ($line in (Resize-DiagItem -Items $items -Budget $script:DiagnoseBudget -MinLimit $minLimit)) { Add-Line $line -MaxLength 240 }
     return [pscustomobject]@{ Ok = $true; Reason = ''; State = '' }
 }
 
 # Wacht tot ImageState het doel heeft bereikt en tot taak en sysprep zelf klaar zijn. Geeft een lege tekst bij succes, anders een code:
-#   task-not-started       de taak is na 90 seconden niet gestart;
-#   sysprep-failed         de taak is geeindigd en ImageState is niet bereikt (na een respijt van 15 seconden voor het register), of
-#                          ImageState is bereikt maar het resultaat van de taak is niet 0;
+#   sysprep-not-started    na -StartGraceSeconds (standaard 60) staat de taak nog op Queued, of er is nog geen sysprep-proces en geen setupact.log of
+#                          setuperr.log (bij AccountXaml ook geen logboek van het meetscript; bij StartProcess geen proces): Queued telt niet als actief;
+#   task-not-started       de taak is na 90 seconden niet gestart (de staat blijft Ready zonder dat hij ooit liep);
+#   sysprep-failed         de taak (of het gestarte proces) is geeindigd met een resultaat anders dan 0, 0x41301 en 0x41303 (direct, met het resultaat in hex),
+#                          of met resultaat 0 zonder ImageState (na een respijt van 15 seconden voor het register), of ImageState is bereikt maar het resultaat
+#                          van de taak is niet 0;
 #   sysprep-timeout        ImageState is na 20 minuten niet bereikt;
 #   sysprep-still-running  ImageState is bereikt maar de taak of sysprep draait na 2 minuten nog: nooit een succes, en de taak wordt niet
 #                          gestopt;
 #   task-result-unreadable ImageState is bereikt en alles is geeindigd, maar het resultaat van de taak is niet te lezen.
+# Is er eenmaal een sysprep-proces (of logboek) gezien, dan geldt voor de rest alleen de gewone wachttijd.
 function Wait-ForSysprep {
     param([hashtable] $P)
     $start = & $P['Now']
     $deadline = $start.AddSeconds($script:TimeoutSeconds)
     $started = $false
+    $seen = $false
     $finishedAt = $null
     $nextStatus = $start
+    $what = 'de taak'
+    if ($script:LaunchKind -eq 'process') { $what = 'het gestarte proces' }
     while ($true) {
         $now = & $P['Now']
+        $elapsed = ($now - $start).TotalSeconds
         # Elke 30 seconden een statusregel (ook in het statusbestand), de eerste meteen na het starten van de taak.
         if ($now -ge $nextStatus) {
-            Write-SysprepStatus -P $P -Elapsed ($now - $start).TotalSeconds
+            Write-SysprepStatus -P $P -Elapsed $elapsed
             $nextStatus = $now.AddSeconds($script:StatusSeconds)
         }
         if (([string] (& $P['GetImageState'])) -ceq $script:TargetImageState) { break }
-        $task = & $P['GetTask'] $TaskName
-        $result = $null
-        if ($null -ne $task) { $result = $task.LastTaskResult }
-        $active = Test-SysprepActive -P $P
-        if ($active) { $started = $true }
-        elseif ($null -ne $result -and [int64] $result -ne $script:TaskNeverRan) { $started = $true }
+        $launch = Get-LaunchInfo -P $P
+        $result = $launch.Result
+        $queued = ([string] $launch.State -eq 'Queued')
+        $active = Test-SysprepActive -P $P -Launch $launch
+        if (-not $seen) { $seen = ((Get-StartEvidence -P $P) -ne '') }
         if ($active) {
+            $started = $true
             $finishedAt = $null
         }
-        elseif ($started) {
-            if ($null -eq $finishedAt) { $finishedAt = $now }
-            elseif (($now - $finishedAt).TotalSeconds -ge $script:FinishedGraceSeconds) {
-                Add-Line ('SYSPREP: de taak is geeindigd met resultaat ' + (Get-TaskResultText $result) + ' zonder dat ImageState is bereikt')
-                return 'sysprep-failed'
+        elseif (-not $queued -and (($null -ne $result -and [int64] $result -ne $script:TaskNeverRan) -or [string] $launch.State -eq 'Exited')) {
+            $started = $true
+        }
+        if ($active -or $queued) {
+            # Er loopt iets (of de Taakplanner houdt de taak vast), maar sysprep zelf is er niet: Queued telt niet als gestart.
+            if (-not $seen -and $elapsed -ge $script:StartGraceLimit) {
+                Add-Line ('SYSPREP: sysprep is niet gestart: na ' + [string] [int] $elapsed + ' seconden staat ' + $what + ' op ' + [string] $launch.State + ' (resultaat ' + (Get-TaskResultText $result) + ') zonder sysprep-proces en zonder setupact.log of setuperr.log')
+                return 'sysprep-not-started'
             }
         }
-        elseif (($now - $start).TotalSeconds -ge $script:NotStartedSeconds) {
-            return 'task-not-started'
+        else {
+            # De taak (of het proces) loopt niet meer, of is nooit gestart.
+            if ($null -ne $result -and [int64] $result -ne 0 -and [int64] $result -ne $script:TaskRunning -and [int64] $result -ne $script:TaskNeverRan) {
+                Add-Line ('SYSPREP: ' + $what + ' is geeindigd met resultaat ' + (Get-TaskResultText $result) + ' zonder dat ImageState is bereikt')
+                return 'sysprep-failed'
+            }
+            if ($started) {
+                if ($null -eq $finishedAt) { $finishedAt = $now }
+                elseif (($now - $finishedAt).TotalSeconds -ge $script:FinishedGraceSeconds) {
+                    Add-Line ('SYSPREP: ' + $what + ' is geeindigd met resultaat ' + (Get-TaskResultText $result) + ' zonder dat ImageState is bereikt')
+                    return 'sysprep-failed'
+                }
+            }
+            elseif ($elapsed -ge $script:NotStartedSeconds) {
+                if ($script:LaunchKind -eq 'process') {
+                    Add-Line ('SYSPREP: het proces is na ' + [string] [int] $elapsed + ' seconden niet te vinden')
+                    return 'sysprep-not-started'
+                }
+                return 'task-not-started'
+            }
         }
         if ($now -ge $deadline) {
             Add-Line ('SYSPREP: na ' + $script:TimeoutSeconds + ' seconden is ImageState niet bereikt')
@@ -2102,19 +3604,17 @@ function Wait-ForSysprep {
     $limit = (& $P['Now']).AddSeconds($script:FinishedGraceSeconds)
     $result = $null
     while ($true) {
-        $task = & $P['GetTask'] $TaskName
-        $result = $null
-        if ($null -ne $task) { $result = $task.LastTaskResult }
+        $result = (Get-LaunchInfo -P $P).Result
         if ($null -ne $result -and [int64] $result -ne $script:TaskNeverRan -and [int64] $result -ne $script:TaskRunning) { break }
         if ((& $P['Now']) -ge $limit) { break }
         [void] (& $P['Sleep'] $script:PollSeconds)
     }
     if ($null -eq $result -or [int64] $result -eq $script:TaskNeverRan -or [int64] $result -eq $script:TaskRunning) {
-        Add-Line ('SYSPREP: het resultaat van de taak is niet te lezen (' + (Get-TaskResultText $result) + ')')
+        Add-Line ('SYSPREP: het resultaat van ' + $what + ' is niet te lezen (' + (Get-TaskResultText $result) + ')')
         return 'task-result-unreadable'
     }
     if ([int64] $result -ne 0) {
-        Add-Line ('SYSPREP: ImageState is bereikt maar de taak is geeindigd met resultaat ' + (Get-TaskResultText $result))
+        Add-Line ('SYSPREP: ImageState is bereikt maar ' + $what + ' is geeindigd met resultaat ' + (Get-TaskResultText $result))
         return 'sysprep-failed'
     }
     return ''
@@ -2360,6 +3860,10 @@ function Invoke-Capture {
         Add-Line ('RISE capture-laboratorium (' + $mode + ', strategie ' + $Strategy + ')')
         Add-Line 'LAB: alleen voor een weggegooide VM; de RISE-controles zijn overgeslagen en resten van een eerdere poging worden getolereerd'
         if ($Strategy -eq 'System') { Add-Line 'ONDERSTEUND: nee (Learn: Sysprep onder SYSTEM niet ondersteund; alleen om te meten)' }
+        if ($Strategy -eq 'TaskS4U') { Add-Line 'STRATEGIE TaskS4U: een taak als het tijdelijke account met logontype S4U; het wachtwoord gaat bij het registreren mee en wordt niet bewaard' }
+        if ($Strategy -eq 'StartProcess') { Add-Line 'STRATEGIE StartProcess: zonder taak; LogonUser (BATCH), LoadUserProfile en CreateProcessAsUser als het tijdelijke account, vanuit deze sessie (geen Start-Process -Credential: dat kan niet als SYSTEM)' }
+        if ($Strategy -eq 'TaskBuiltinAdmin') { Add-Line 'STRATEGIE TaskBuiltinAdmin: een taak als het ingebouwde beheerdersaccount (RID 500, gevonden op de SID), logontype Password; het account blijft staan' }
+        if ($Strategy -eq 'StartProcessBuiltinAdmin') { Add-Line 'STRATEGIE StartProcessBuiltinAdmin: zonder taak; LogonUser (BATCH), LoadUserProfile en CreateProcessAsUser als het ingebouwde beheerdersaccount (RID 500); het account blijft staan' }
     }
     else {
         Add-Line ('RISE capture-voorbereiding (' + $mode + ')')
@@ -2368,6 +3872,13 @@ function Invoke-Capture {
     $sysprepPath = [string] $command.Path
     $markerPath = Get-MarkerPath
     $systemTask = ($Lab -and $Strategy -eq 'System')
+    $processKind = ($Lab -and ($script:ProcessStrategies -contains $Strategy))
+    $builtinKind = ($Lab -and ($script:BuiltinStrategies -contains $Strategy))
+    $traceLogs = ($Lab -or $TaskEventLog)
+    $script:LaunchKind = 'task'
+    if ($processKind) { $script:LaunchKind = 'process' }
+    $script:LogonUsers = @($AccountName)
+    if ($systemTask) { $script:LogonUsers = @() }
     # Na een herstart: eerst afwachten tot de taak RISE First Boot (die bij het opstarten start) voorbij is, voor de controles ernaar kijken.
     if ($Apply) { Wait-ForBootSettled -P $P -SkipUptime:$Lab }
     # Het laboratorium: een sysprep van een eerdere poging stoppen, anders weigert de controle sysprep.
@@ -2421,6 +3932,8 @@ function Invoke-Capture {
         if ([bool] (& $P['MarkerExists'] $markerPath)) { $markerNow = 'aanwezig' }
         Add-Line ('PLAN: als laatste actie voor de taak start de markering verwijderen (nu ' + $markerNow + '): ' + $markerPath)
         Add-Line ('PLAN: taak starten en wachten tot ImageState ' + $script:TargetImageState + ' is en tot taak en sysprep zijn geeindigd (hoogstens ' + $limitText + ')')
+        Add-Line ('PLAN: staat de taak na ' + $script:StartGraceLimit + ' seconden nog op Queued, of draait er dan geen sysprep en is er geen setupact.log of setuperr.log: sysprep-not-started')
+        if ($TaskEventLog) { Add-Line ('PLAN: voor de taak wordt geregistreerd staan ' + $script:TaskEventLogName + ' en de controle op aanmelden (auditpol, Logon) tijdelijk aan; ze gaan in een finally terug') }
         Add-Line ('PLAN: tijdens het wachten elke ' + $script:StatusSeconds + ' seconden een statusregel WACHT, ook in het statusbestand (alleen SYSTEM en Administrators; weg bij een geslaagde capture): ' + (Get-StatusPath))
         Add-Line 'PLAN: taak, account en profiel opruimen (een profiel dat blijft staan is een waarschuwing) en ImageState nalezen; de VM wordt niet afgesloten en niet herstart'
         Add-Line 'RISE capture-voorbereiding (PLAN): er is niets gewijzigd.'
@@ -2436,8 +3949,16 @@ function Invoke-Capture {
     $cleanup = @()
     $showLog = $false
     $diag = @()
+    $logonDiag = @()
     $labScriptWritten = $false
     $waited = $false
+    $launched = $false
+    $logState = $null
+    $tempSecret = $null
+    $launchAccount = ''
+    $probeLines = @()
+    $startReport = @()
+    $waitReport = @()
     try {
         $leftover = Remove-TempAccount -P $P
         if ($leftover.Count -gt 0) { throw [string] $leftover[0] }
@@ -2467,6 +3988,10 @@ function Invoke-Capture {
             if ($target.Fatal -and $done.Busy -gt 0) { throw 'cleanup-panther' }
         }
 
+        # Het logboek van de Taakplanner en de controle op aanmelden aan (alleen het laboratorium en -TaskEventLog), VOOR er een account en een taak zijn: dan staat
+        # er ook iets in de logboeken over het registreren en de eerste aanmelding. Het gaat in de finally terug naar de oorspronkelijke stand.
+        if ($traceLogs) { $logState = Enable-DiagLogging -P $P }
+
         # De strategie System heeft geen account en dus geen wachtwoord.
         $tempSecret = $null
         if (-not $systemTask) {
@@ -2484,21 +4009,49 @@ function Invoke-Capture {
             Add-Line ('OK: de waarde ' + $script:RdpCertificateValue + ' onder RDP-Tcp bestond niet')
         }
 
+        # Het account waarvan de taak of het proces draait: het tijdelijke account (nieuw), het ingebouwde beheerdersaccount (RID 500, op de SID gevonden, met een nieuw
+        # wachtwoord en zo nodig ingeschakeld; het blijft staan) of niemand (System).
+        $launchName = $AccountName
         if ($systemTask) {
             Add-Line 'OK: er is geen account nodig: de taak draait als SYSTEM'
+        }
+        elseif ($builtinKind) {
+            $builtin = $null
+            try { $builtin = & $P['GetBuiltinAdmin'] } catch { throw 'builtin-admin-failed' }
+            if ($null -eq $builtin) { throw 'builtin-admin-missing' }
+            $launchName = [string] $builtin.Name
+            $script:LogonUsers = @($launchName)
+            $builtinWasEnabled = [bool] $builtin.Enabled
+            try {
+                [void] (& $P['SetAccountPassword'] $launchName $tempSecret)
+                if (-not $builtinWasEnabled) { [void] (& $P['EnableAccount'] $launchName) }
+            }
+            catch { throw 'builtin-admin-failed' }
+            Add-Line ('OK: het ingebouwde beheerdersaccount (RID 500) is ' + $launchName + ' (was ingeschakeld: ' + (Get-YesNo $builtinWasEnabled) + '); nieuw willekeurig wachtwoord gezet, niet getoond; het account blijft staan')
         }
         else {
             try { [void] (& $P['CreateAccount'] $AccountName $tempSecret) } catch { throw 'account-create-failed' }
             Add-Line ('OK: account ' + $AccountName + ' gemaakt (Administrators); het wachtwoord wordt niet getoond')
+        }
+        $launchAccount = $env:COMPUTERNAME + '\' + $launchName
+
+        # De LOGONPROBE (alleen het laboratorium): LogonUser voor het account van de run met BATCH, INTERACTIVE en NETWORK, voor er een taak of een proces is. Zo is te zien
+        # of Windows de aanmelding weigert (met welke foutcode) of dat de Taakplanner niets start terwijl LogonUser wel slaagt. De regels komen bij de resultaatregel te staan
+        # (zie onder): de uitvoer wordt bij de grens van Run Command vooraan ingekort. Capture doet de proef alleen bij een mislukking.
+        if ($Lab) {
+            if ($systemTask) { $probeLines = @('LOGONPROBE: geen account (de taak draait als SYSTEM)') }
+            else { $probeLines = Get-LogonProbeLine -P $P -Account $launchAccount -Secret $tempSecret }
         }
 
         # Wat de taak start: sysprep zelf (Account en System) of, bij AccountXaml van het laboratorium, het meetscript dat daarna sysprep start.
         $taskCommand = $sysprepPath
         $taskArguments = [string] $command.Arguments
         $taskDirectory = ''
-        $taskUser = $account
-        $registerAccount = $account
+        $taskUser = $launchAccount
+        $registerAccount = $launchAccount
         $registerLogon = $TaskLogonType
+        if ($Lab -and $Strategy -eq 'TaskS4U') { $registerLogon = 'S4U' }
+        if ($Lab -and $Strategy -eq 'TaskBuiltinAdmin') { $registerLogon = 'Password' }
         if ($Lab -and $Strategy -eq 'AccountXaml') {
             $labScriptText = New-LabScript -SysprepPath $sysprepPath -SysprepArguments $taskArguments -LogPath (Get-LabLogPath) -SystemAppsRoot (Join-Path $WindowsDirectory 'SystemApps')
             try { [void] (& $P['WriteTextFile'] (Get-LabScriptPath) $labScriptText) } catch { throw 'lab-script-failed' }
@@ -2516,32 +4069,65 @@ function Invoke-Capture {
             $registerLogon = 'ServiceAccount'
         }
 
-        $xml = (New-SysprepTaskXml -Account $taskUser -SysprepPath $taskCommand -Arguments $taskArguments -LogonType $registerLogon -WorkingDirectory $taskDirectory -TimeLimitMinutes $limitMinutes) -join "`r`n"
-        try { [void] (& $P['RegisterTask'] $TaskName $xml $registerAccount $tempSecret $registerLogon) } catch { throw 'task-register-failed' }
-        if ($null -eq (& $P['GetTask'] $TaskName)) { throw 'task-register-failed' }
-        Add-Line ('OK: taak ' + $TaskName + ' geregistreerd als ' + $registerAccount + ' (logontype ' + $registerLogon + ')')
+        # Vanaf hier is er iets om te verklaren als het misgaat: de aanmeldingsdiagnose (de taak, het account) wordt dan verzameld voor de opruiming.
+        $launched = $true
+        if ($processKind) {
+            # Zonder taak: het proces als het andere account, met LogonUser, LoadUserProfile en CreateProcessAsUser (zie RiseNative.Launch; geen Start-Process -Credential, dat kan niet als
+            # SYSTEM). De fout van Windows staat volledig in de uitvoer, met de Win32-foutcode. De foutmelding en de aantekeningen (welk logontype, het token, het profiel, poging 1 en 2)
+            # komen bij de resultaatregel te staan ($startReport): daar blijven ze staan als de uitvoer vooraan wordt ingekort.
+            $workingDirectory = [System.IO.Path]::GetDirectoryName($sysprepPath)
+            $startMark = $script:Lines.Count
+            try { [void] (& $P['StartProcessAs'] $sysprepPath $taskArguments $launchAccount $tempSecret $workingDirectory) }
+            catch {
+                Add-Line ('FOUT: het proces als ' + $launchAccount + ' starten (LogonUser en CreateProcessAsUser) mislukte, de volledige tekst:')
+                Add-LongText -Prefix 'STARTFOUT: ' -Text (Get-FullExceptionText $_)
+                Write-StartNote -P $P
+                $startReport = Remove-LinesFrom -From $startMark
+                throw 'process-start-failed'
+            }
+            Add-Line ('OK: sysprep gestart met LogonUser en CreateProcessAsUser als ' + $launchAccount + ' (werkmap ' + $workingDirectory + '): ' + $sysprepPath + ' ' + $taskArguments)
+            $noteMark = $script:Lines.Count
+            Write-StartNote -P $P
+            $startReport = Remove-LinesFrom -From $noteMark
+        }
+        else {
+            $xml = (New-SysprepTaskXml -Account $taskUser -SysprepPath $taskCommand -Arguments $taskArguments -LogonType $registerLogon -WorkingDirectory $taskDirectory -TimeLimitMinutes $limitMinutes) -join "`r`n"
+            try { [void] (& $P['RegisterTask'] $TaskName $xml $registerAccount $tempSecret $registerLogon) } catch { throw 'task-register-failed' }
+            if ($null -eq (& $P['GetTask'] $TaskName)) { throw 'task-register-failed' }
+            Add-Line ('OK: taak ' + $TaskName + ' geregistreerd als ' + $registerAccount + ' (logontype ' + $registerLogon + ')')
 
-        # Als laatste voor de start van sysprep: de markering van de bouw-VM weg. De VM draait dan minstens 120 seconden, dus de taak RISE First
-        # Boot is al gestart en weer gestopt en kan niet meer beginnen nadat de markering weg is. Faalt dit, dan start sysprep niet en blijft
-        # de markering staan. Het laboratorium heeft geen markering.
-        if (-not $Lab) {
-            try { [void] (& $P['RemoveMarker'] $markerPath) } catch { throw 'marker-remove-failed' }
-            if ([bool] (& $P['MarkerExists'] $markerPath)) { throw 'marker-remove-failed' }
-            Add-Line ('OK: de markering is verwijderd, als laatste voor de start van sysprep: ' + $markerPath)
+            # Als laatste voor de start van sysprep: de markering van de bouw-VM weg. De VM draait dan minstens 120 seconden, dus de taak RISE First
+            # Boot is al gestart en weer gestopt en kan niet meer beginnen nadat de markering weg is. Faalt dit, dan start sysprep niet en blijft
+            # de markering staan. Het laboratorium heeft geen markering.
+            if (-not $Lab) {
+                try { [void] (& $P['RemoveMarker'] $markerPath) } catch { throw 'marker-remove-failed' }
+                if ([bool] (& $P['MarkerExists'] $markerPath)) { throw 'marker-remove-failed' }
+                Add-Line ('OK: de markering is verwijderd, als laatste voor de start van sysprep: ' + $markerPath)
+            }
+
+            try { [void] (& $P['StartTask'] $TaskName) } catch { throw 'task-start-failed' }
+            Add-Line ('OK: taak gestart: ' + $taskCommand + ' ' + $taskArguments)
         }
 
-        try { [void] (& $P['StartTask'] $TaskName) } catch { throw 'task-start-failed' }
-        Add-Line ('OK: taak gestart: ' + $taskCommand + ' ' + $taskArguments)
-
         $waited = $true
+        $waitMark = $script:Lines.Count
         $outcome = Wait-ForSysprep -P $P
+        # De reden waarom het wachten stopte (de regels SYSPREP:) komt bij de resultaatregel te staan: de uitvoer wordt bij de grens van Run Command vooraan ingekort.
+        if ($outcome -ne '') { $waitReport = Remove-LinesFrom -From $waitMark -Prefix 'SYSPREP:' }
+        # De aanmelding wordt nu verzameld, VOOR de opruiming (daarna zijn de taak en het tijdelijke account weg): het laboratorium altijd, Capture bij een mislukking. In Capture
+        # draait de LOGONPROBE dan ook nu (het account en het wachtwoord bestaan nog); in het laboratorium is ze bij het begin al gedaan.
+        if ($outcome -ne '' -or $Lab) {
+            if (-not $Lab -and $probeLines.Count -eq 0 -and -not $systemTask -and $outcome -ne 'sysprep-still-running') { $probeLines = Get-LogonProbeLine -P $P -Account $launchAccount -Secret $tempSecret }
+            $logonDiag = Get-LogonDiagSafe -P $P -WithSessions:($Lab -and $outcome -eq '')
+        }
         if ($outcome -ne '') {
             if ($outcome -eq 'sysprep-failed' -or $outcome -eq 'sysprep-timeout') { $showLog = $true }
             # De diagnose wordt nu verzameld, VOOR de opruiming: daarna zijn het proces, de sessies en het profiel van het tijdelijke account weg.
             $diag = Get-SysprepDiagSafe -P $P
             throw $outcome
         }
-        Add-Line ('OK: ImageState is ' + $script:TargetImageState + ' en de taak en sysprep zijn geeindigd met resultaat 0')
+        if ($processKind) { Add-Line ('OK: ImageState is ' + $script:TargetImageState + ' en het proces en sysprep zijn geeindigd met resultaat 0') }
+        else { Add-Line ('OK: ImageState is ' + $script:TargetImageState + ' en de taak en sysprep zijn geeindigd met resultaat 0') }
     }
     catch {
         $message = [string] $_.Exception.Message
@@ -2552,6 +4138,11 @@ function Invoke-Capture {
             $failure = 'unexpected-error'
             Add-Line ('FOUT: ' + $message)
         }
+        # Een mislukking na het begin van het registreren of starten, buiten de wachtlus (registreren, starten, het proces starten): ook daarvan de aanmelding.
+        if ($launched -and $logonDiag.Count -eq 0) {
+            if (-not $Lab -and $probeLines.Count -eq 0 -and -not $systemTask) { $probeLines = Get-LogonProbeLine -P $P -Account $launchAccount -Secret $tempSecret }
+            $logonDiag = Get-LogonDiagSafe -P $P
+        }
     }
     finally {
         # Draait sysprep nog, dan blijft alles staan: de taak stoppen of het account verwijderen midden in sysprep kan de VM breken.
@@ -2559,6 +4150,12 @@ function Invoke-Capture {
             Add-Line ('WAARSCHUWING: de taak ' + $TaskName + ' en het account ' + $AccountName + ' blijven staan; leg deze VM niet vast')
         }
         else {
+            if ($processKind) {
+                Stop-StartedProcess -P $P
+                $closeMark = $script:Lines.Count
+                Close-StartedProcess -P $P
+                $startReport = @($startReport) + @(Remove-LinesFrom -From $closeMark)
+            }
             $cleanup = Remove-TempAccount -P $P
             if ($labScriptWritten) {
                 try {
@@ -2568,13 +4165,27 @@ function Invoke-Capture {
                 catch { Add-Line ('WAARSCHUWING: het meetscript verwijderen mislukte: ' + (Get-LabScriptPath)) }
             }
         }
+        Restore-DiagLogging -P $P -State $logState
     }
     # Bij een mislukking na het starten van de taak staat het statusbestand er nog: de fase Diagnose (deel 1) toont het.
     if ($failure -ne '' -and $waited) { Add-Line ('STATUSBESTAND: ' + (Get-StatusPath) + ' (blijft staan; de fase Diagnose deel 1 toont het)') }
     # De uitvoer wordt zo nodig vooraan ingekort: wat het belangrijkst is, staat achteraan. Eerst het logboek van het meetscript (laboratorium), dan de diagnose
-    # van de wachttijd (verzameld voor de opruiming) en als laatste de logboeken van sysprep, vlak voor de resultaatregel.
+    # van de wachttijd en van de aanmelding (verzameld voor de opruiming) en als laatste de logboeken van sysprep, vlak voor de resultaatregel. Bij een timeout
+    # liep sysprep, dus werkte de aanmelding: dan staan de processen achteraan en de aanmelding ervoor; anders staat de aanmelding achteraan.
     if ($failure -ne '' -and $Lab -and $Strategy -eq 'AccountXaml') { Write-LabLogTail }
-    Write-SysprepDiag -Lines $diag
+    if ($failure -eq 'sysprep-timeout') {
+        Write-SysprepDiag -Lines $logonDiag
+        Write-SysprepDiag -Lines $diag
+    }
+    else {
+        Write-SysprepDiag -Lines $diag
+        Write-SysprepDiag -Lines $logonDiag
+    }
+    # De reden van het stoppen van de wachtlus, de LOGONPROBE en het starten van het proces (strategieen StartProcess en StartProcessBuiltinAdmin): de regels staan bij de resultaatregel,
+    # het laatste van wat de run te melden heeft; de proef (waar aanmelden mislukt) eerst en dan de aantekeningen van het starten.
+    foreach ($waitLine in @($waitReport)) { [void] $script:Lines.Add([string] $waitLine) }
+    foreach ($probeLine in @($probeLines)) { Add-Line ([string] $probeLine) -MaxLength 230 }
+    foreach ($startLine in @($startReport)) { [void] $script:Lines.Add([string] $startLine) }
     if ($showLog) { Write-SysprepLog }
     if ($failure -eq '' -and $cleanup.Count -gt 0) { $failure = [string] $cleanup[0] }
     if ($failure -eq '') { $failure = Test-CaptureFinalState -P $P }
@@ -2598,7 +4209,9 @@ try {
     if ($Lab -and -not $WeggegooideVm) { throw 'lab-needs-disposable-vm' }
     if (-not $Lab -and $PSBoundParameters.ContainsKey('Strategy')) { throw 'strategy-needs-lab' }
     if ($Phase -eq 'Diagnose' -and -not $PSBoundParameters.ContainsKey('Part')) { throw 'part-required' }
+    if ($TaskEventLog -and $Phase -ne 'Capture') { throw 'task-event-log-needs-capture' }
     $script:TimeoutSeconds = $SysprepTimeoutSeconds
+    $script:StartGraceLimit = $StartGraceSeconds
     if ($TaskName -cnotmatch '^RISE [A-Za-z0-9 ._-]{1,59}$' -or $TaskName -eq $script:FirstBootTaskName) { throw 'invalid-task-name' }
     if ($AccountName -cnotmatch '^rise-[a-z0-9-]{1,14}$') { throw 'invalid-account-name' }
     if (-not $WindowsDirectory) { $WindowsDirectory = $env:WINDIR }

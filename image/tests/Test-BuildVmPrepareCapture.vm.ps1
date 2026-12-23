@@ -94,6 +94,8 @@ function New-World {
         ImageState = 'IMAGE_STATE_COMPLETE'
         Rights = @{ SeBatchLogonRight = @('*S-1-5-32-559', '*S-1-5-32-551', '*S-1-5-32-544') }
         RightsThrow = $false
+        RightsThrowAfter = -1
+        RightsCalls = 0
         StoreValue = $null
         StoreFails = $false
         StoreIgnored = $false
@@ -161,6 +163,41 @@ function New-World {
         EventsThrow = @()
         TaskInfos = @()
         TaskInfosThrow = $false
+        QueuedForever = $false
+        FailResult = 1
+        LastLogonType = ''
+        LastRegisterAccount = ''
+        TaskDetailThrows = $false
+        SchtasksLines = $null
+        AccountFlags = @{}
+        BuiltinAdmin = $null
+        BuiltinPasswords = (New-Object System.Collections.ArrayList)
+        BuiltinSetFails = $false
+        GroupMembers = @('TESTPC\Administrator')
+        GroupMembersThrow = $false
+        SidNames = @{ 'S-1-5-32-544' = 'BUILTIN\Administrators'; 'S-1-5-32-551' = 'BUILTIN\Backup Operators'; 'S-1-5-32-559' = 'BUILTIN\Performance Log Users'; 'S-1-1-0' = 'Everyone'; 'S-1-5-11' = 'NT AUTHORITY\Authenticated Users' }
+        SecurityLogons = @()
+        SecurityThrows = $false
+        SecurityCalls = (New-Object System.Collections.ArrayList)
+        Audit = @{ Success = $true; Failure = $true; Text = 'Success and Failure' }
+        AuditThrows = $false
+        AuditSetFails = $false
+        EventLogSetFails = $false
+        DeviceGuard = $null
+        DeviceGuardThrows = $false
+        RegistryValues = @{}
+        Started = $null
+        StartedClosed = $false
+        StartProcessFails = $false
+        StartProcessInvisible = $false
+        StartPasswords = (New-Object System.Collections.ArrayList)
+        StartNotes = @('LogonUser BATCH gelukt in 5 ms', 'token: verhoogd ja (type Full), integriteit High (12288)', 'profiel geladen (LoadUserProfile)', 'poging 1 (CreateProcessAsUser met lpDesktop leeg): proces 4242 gestart', 'poging 1: het proces draait na 3 s nog')
+        CloseNotes = @('profiel ontladen (UnloadUserProfile)')
+        ProbeResults = $null
+        ProbeThrows = $false
+        ProbeCalls = (New-Object System.Collections.ArrayList)
+        ProbeCountAtRegister = -1
+        ProbeCountAtStart = -1
         StopSysprepStops = $true
         StopSysprepCode = 0
         StatusLines = (New-Object System.Collections.ArrayList)
@@ -221,9 +258,12 @@ function New-Provider {
     $p['RegisterTask'] = {
         param($Name, $Xml, $Account, $Password, $LogonType)
         [void] $w.Calls.Add('RegisterTask ' + $Name + ' ' + $Account)
+        $w.ProbeCountAtRegister = $w.ProbeCalls.Count
         [void] $w.RegisterPasswords.Add($Password)
         [void] $w.RegisterLogonTypes.Add($LogonType)
         if ($w.RegisterFails) { throw 'registreren mislukt' }
+        $w.LastLogonType = $LogonType
+        $w.LastRegisterAccount = $Account
         if (-not $w.RegisterIgnored) { $w.Tasks[$Name] = 'Ready'; $w.TaskResults[$Name] = 267011 }
         $w.Registered[$Name] = $Xml
     }.GetNewClosure()
@@ -233,6 +273,8 @@ function New-Provider {
         if ($w.StartFails) { throw 'starten mislukt' }
         if ($w.StartIgnored) { return }
         $w.Tasks[$Name] = 'Running'
+        # De Taakplanner houdt de taak vast zonder iets te starten (de control-run op een kale VM): Queued met resultaat 0, nooit een proces.
+        if ($w.QueuedForever) { $w.Tasks[$Name] = 'Queued'; $w.TaskResults[$Name] = 0 }
         $w.RunLeft = $w.RunSeconds
         if ($w.ProcessSeconds -gt 0) { $w.SysprepRunning = $true; $w.ProcessLeft = $w.RunSeconds + $w.ProcessSeconds }
         if ($w.CreatesProfile) { $w.Profile = [pscustomobject]@{ LocalPath = $w.ProfilePath; Loaded = $true } }
@@ -273,6 +315,7 @@ function New-Provider {
     }.GetNewClosure()
     $p['GetRegistryValue'] = {
         param($Key, $Name)
+        if ($w.RegistryValues.ContainsKey($Key + '|' + $Name)) { return $w.RegistryValues[$Key + '|' + $Name] }
         if ($Key -like '*Auto Update\RebootRequired') {
             if ($w.WuValues.ContainsKey($Name)) { return $w.WuValues[$Name] }
             return $null
@@ -334,7 +377,8 @@ function New-Provider {
         return , @($w.Volumes)
     }.GetNewClosure()
     $p['GetUserRights'] = {
-        if ($w.RightsThrow) { throw 'secedit kapot' }
+        $w.RightsCalls = $w.RightsCalls + 1
+        if ($w.RightsThrow -or ($w.RightsThrowAfter -ge 0 -and $w.RightsCalls -gt $w.RightsThrowAfter)) { throw 'secedit kapot' }
         return $w.Rights
     }.GetNewClosure()
     $p['ResetWinHttpProxy'] = {
@@ -343,6 +387,7 @@ function New-Provider {
     }.GetNewClosure()
     $p['GetAccount'] = {
         param($Name)
+        if ($null -ne $w.BuiltinAdmin -and $Name -eq $w.BuiltinAdmin.Name) { return [pscustomobject]@{ Name = [string] $w.BuiltinAdmin.Name; Sid = [string] $w.BuiltinAdmin.Sid } }
         if ($null -eq $w.Account) { return $null }
         return [pscustomobject]@{ Name = $w.Account.Name; Sid = $w.Account.Sid }
     }.GetNewClosure()
@@ -380,7 +425,8 @@ function New-Provider {
         $paths = New-Object System.Collections.Generic.List[string]
         if ($null -ne $w.Profile) { [void] $paths.Add([string] $w.Profile.LocalPath) }
         foreach ($path in @($w.ExtraProfiles)) { [void] $paths.Add([string] $path) }
-        return , $paths.ToArray()
+        # Zoals de echte provider: alleen profielen en mappen die met rise- beginnen (het profiel van het ingebouwde beheerdersaccount telt niet).
+        return , @($paths.ToArray() | Where-Object { ([System.IO.Path]::GetFileName(([string] $_).TrimEnd('\'))) -like 'rise-*' })
     }.GetNewClosure()
     $p['Sleep'] = {
         param($Seconds)
@@ -391,12 +437,14 @@ function New-Provider {
             $w.Lock = New-Object System.IO.FileStream($w.LockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
         }
         $name = 'RISE Sysprep'
-        if ($w.Outcome -ne 'hang' -and $w.Tasks.ContainsKey($name) -and $w.Tasks[$name] -eq 'Running') {
+        $taskRunning = ($w.Tasks.ContainsKey($name) -and $w.Tasks[$name] -eq 'Running')
+        $procRunning = ($null -ne $w.Started -and -not $w.Started.Exited)
+        if ($w.Outcome -ne 'hang' -and ($taskRunning -or $procRunning)) {
             $w.RunLeft = $w.RunLeft - $Seconds
             if ($w.Outcome -eq 'fail') {
                 if ($w.RunLeft -le 0) {
-                    $w.Tasks[$name] = 'Ready'
-                    $w.TaskResults[$name] = 1
+                    if ($taskRunning) { $w.Tasks[$name] = 'Ready'; $w.TaskResults[$name] = $w.FailResult }
+                    if ($procRunning) { $w.Started.Exited = $true; $w.Started.Code = $w.FailResult; $w.SysprepRunning = $false }
                     $directory = Join-Path $c.Windows 'System32\Sysprep\Panther'
                     [void] [System.IO.Directory]::CreateDirectory($directory)
                     [System.IO.File]::WriteAllText((Join-Path $directory 'setuperr.log'), (@($w.SetupErr) -join "`r`n"))
@@ -406,8 +454,8 @@ function New-Provider {
             else {
                 if ($w.RunLeft -le 0) { $w.ImageState = $targetImageState }
                 if ($w.Outcome -ne 'still-running' -and $w.RunLeft -le (-1 * $w.EndSeconds)) {
-                    $w.Tasks[$name] = 'Ready'
-                    $w.TaskResults[$name] = $w.FinalResult
+                    if ($taskRunning) { $w.Tasks[$name] = 'Ready'; $w.TaskResults[$name] = $w.FinalResult }
+                    if ($procRunning) { $w.Started.Exited = $true; $w.Started.Code = $w.FinalResult; $w.SysprepRunning = $false }
                 }
             }
         }
@@ -482,6 +530,144 @@ function New-Provider {
         [void] $w.Calls.Add('StopSysprepProcesses')
         if ($w.StopSysprepStops) { $w.SysprepRunning = $false; $w.ProcessLeft = 0 }
         return [int] $w.StopSysprepCode
+    }.GetNewClosure()
+
+    # De aanmelding: de taak, de accounts, de rechten, de controle op aanmelden, Security, Device Guard, en de providers van de nieuwe strategieen.
+    $p['GetTaskDetail'] = {
+        param($Name)
+        if ($w.TaskDetailThrows) { throw 'Taakplanner kapot' }
+        if (-not $w.Tasks.ContainsKey($Name)) { return $null }
+        return [pscustomobject]@{ LogonType = [string] $w.LastLogonType; RunLevel = 'Highest'; UserId = [string] $w.LastRegisterAccount; IdleSettings = 'PT10M/PT1H/stop True/restart False'; Priority = '5'; MultipleInstances = 'IgnoreNew' }
+    }.GetNewClosure()
+    $p['GetSchtasksLines'] = {
+        param($Name)
+        if ($null -ne $w.SchtasksLines) { return , @($w.SchtasksLines) }
+        $state = 'Ready'
+        if ($w.Tasks.ContainsKey($Name)) { $state = [string] $w.Tasks[$Name] }
+        $result = 267011
+        if ($w.TaskResults.ContainsKey($Name)) { $result = [int64] $w.TaskResults[$Name] }
+        return , @(
+            'HostName:                             TESTPC',
+            ('TaskName:                             \' + $Name),
+            'Next Run Time:                        N/A',
+            ('Status:                               ' + $state),
+            'Logon Mode:                           Interactive/Background',
+            'Last Run Time:                        11/30/1999 12:00:00 AM',
+            ('Last Result:                          ' + $result),
+            'Author:                               TESTPC\beheerder',
+            'Task To Run:                          C:\Windows\System32\Sysprep\sysprep.exe /oobe /generalize /quiet /quit',
+            'Scheduled Task State:                 Enabled',
+            ('Run As User:                          ' + $w.LastRegisterAccount),
+            'Schedule:                             Scheduling data is not available in this format.',
+            'Schedule Type:                        On demand only')
+    }.GetNewClosure()
+    $p['GetAccountFlags'] = {
+        param($Name)
+        if ($w.AccountFlags.ContainsKey($Name)) { return $w.AccountFlags[$Name] }
+        if ($null -ne $w.Account -and $Name -eq $w.Account.Name) {
+            return [pscustomobject]@{ Name = $Name; Enabled = $true; PasswordExpires = $null; PasswordRequired = $true; UserMayChangePassword = $false; AccountExpires = $null; PasswordLastSet = [DateTime]::Parse('2026-12-22T11:59:00') }
+        }
+        if ($null -ne $w.BuiltinAdmin -and $Name -eq $w.BuiltinAdmin.Name) {
+            return [pscustomobject]@{ Name = $Name; Enabled = [bool] $w.BuiltinAdmin.Enabled; PasswordExpires = [DateTime]::Parse('2027-02-01T10:00:00'); PasswordRequired = $true; UserMayChangePassword = $true; AccountExpires = $null; PasswordLastSet = [DateTime]::Parse('2026-12-01T09:30:00') }
+        }
+        return $null
+    }.GetNewClosure()
+    $p['GetBuiltinAdmin'] = {
+        if ($null -eq $w.BuiltinAdmin) { return $null }
+        return [pscustomobject]@{ Name = [string] $w.BuiltinAdmin.Name; Sid = [string] $w.BuiltinAdmin.Sid; Enabled = [bool] $w.BuiltinAdmin.Enabled }
+    }.GetNewClosure()
+    $p['SetAccountPassword'] = {
+        param($Name, $Password)
+        [void] $w.Calls.Add('SetAccountPassword ' + $Name)
+        [void] $w.BuiltinPasswords.Add($Password)
+        if ($w.BuiltinSetFails) { throw 'wachtwoord zetten mislukt' }
+    }.GetNewClosure()
+    $p['EnableAccount'] = {
+        param($Name)
+        [void] $w.Calls.Add('EnableAccount ' + $Name)
+        $w.BuiltinAdmin.Enabled = $true
+    }.GetNewClosure()
+    $p['GetGroupMembers'] = {
+        param($GroupSid)
+        if ($w.GroupMembersThrow) { throw 'net kapot' }
+        return , @($w.GroupMembers)
+    }.GetNewClosure()
+    $p['ConvertSidToName'] = {
+        param($Sid)
+        if ($w.SidNames.ContainsKey($Sid)) { return $w.SidNames[$Sid] }
+        return $null
+    }.GetNewClosure()
+    $p['GetSecurityLogons'] = {
+        param($Users, $SinceUtc, $Max)
+        [void] $w.SecurityCalls.Add([pscustomobject]@{ Users = @($Users); SinceUtc = $SinceUtc; Max = $Max })
+        if ($w.SecurityThrows) { throw 'Security-logboek kapot' }
+        $found = @($w.SecurityLogons | Where-Object { @($Users) -contains $_.User })
+        return , @($found | Select-Object -First $Max)
+    }.GetNewClosure()
+    $p['GetAuditLogon'] = {
+        if ($w.AuditThrows) { throw 'auditpol kapot' }
+        if ($null -eq $w.Audit) { return $null }
+        return [pscustomobject]@{ Success = $w.Audit.Success; Failure = $w.Audit.Failure; Text = [string] $w.Audit.Text }
+    }.GetNewClosure()
+    $p['SetAuditLogon'] = {
+        param($Success, $Failure)
+        [void] $w.Calls.Add('SetAuditLogon ' + $Success + ' ' + $Failure)
+        if ($w.AuditSetFails) { throw 'auditpol /set mislukt' }
+        $text = 'No Auditing'
+        if ($Success -and $Failure) { $text = 'Success and Failure' } elseif ($Success) { $text = 'Success' } elseif ($Failure) { $text = 'Failure' }
+        $w.Audit = @{ Success = [bool] $Success; Failure = [bool] $Failure; Text = $text }
+    }.GetNewClosure()
+    $p['SetEventLogEnabled'] = {
+        param($Name, $Enabled)
+        [void] $w.Calls.Add('SetEventLogEnabled ' + $Name + ' ' + $Enabled)
+        if ($w.EventLogSetFails) { throw 'wevtutil mislukt' }
+        foreach ($entry in @($w.EventLogs.Values)) { foreach ($log in @($entry)) { if ($log.Name -eq $Name) { $log.Enabled = [bool] $Enabled } } }
+    }.GetNewClosure()
+    $p['GetDeviceGuard'] = {
+        if ($w.DeviceGuardThrows) { throw 'WMI kapot' }
+        return $w.DeviceGuard
+    }.GetNewClosure()
+    $p['StartProcessAs'] = {
+        param($FilePath, $Arguments, $UserName, $Secret, $WorkingDirectory)
+        [void] $w.Calls.Add('StartProcessAs ' + $UserName)
+        $w.ProbeCountAtStart = $w.ProbeCalls.Count
+        [void] $w.StartPasswords.Add($Secret)
+        if ($w.StartProcessFails) {
+            # Een fout zoals LogonUser of CreateProcessAsUser die geeft: een Win32Exception met de foutcode (1385: het gevraagde aanmeldtype is niet toegekend), ook met het geheim erin.
+            $w.StartNotes = @('LogonUser BATCH mislukte: 1385 (0x569) na 8 ms: Logon failure: the user has not been granted the requested logon type at this machine', 'LogonUser INTERACTIVE mislukte: 1385 (0x569) na 7 ms: Logon failure: the user has not been granted the requested logon type at this machine')
+            $inner = New-Object System.ComponentModel.Win32Exception(1385, ('LogonUser mislukte voor BATCH en INTERACTIVE: Logon failure: the user has not been granted the requested logon type at this machine ' + $Secret))
+            throw (New-Object System.InvalidOperationException('de aanmelding mislukte', $inner))
+        }
+        $w.Started = @{ Id = 4242; Exited = $false; Code = 0; FilePath = $FilePath; Arguments = $Arguments; UserName = $UserName; WorkingDirectory = $WorkingDirectory }
+        $w.RunLeft = $w.RunSeconds
+        if ($w.CreatesProfile) { $w.Profile = [pscustomobject]@{ LocalPath = $w.ProfilePath; Loaded = $true } }
+        if (-not $w.StartProcessInvisible) { $w.SysprepRunning = $true; $w.ProcessLeft = 999999 }
+        return 4242
+    }.GetNewClosure()
+    $p['GetStartNotes'] = { return , @($w.StartNotes) }.GetNewClosure()
+    $p['CloseStartedProcess'] = {
+        [void] $w.Calls.Add('CloseStartedProcess')
+        $w.StartedClosed = $true
+        # Het profiel dat het proces laadde, wordt bij het sluiten ontladen: daarna is het te verwijderen.
+        if ($null -ne $w.Profile) { $w.Profile.Loaded = $false }
+        return , @($w.CloseNotes)
+    }.GetNewClosure()
+    $p['LogonProbe'] = {
+        param($UserName, $Secret)
+        [void] $w.ProbeCalls.Add([pscustomobject]@{ UserName = $UserName; Secret = $Secret })
+        if ($w.ProbeThrows) { throw 'Add-Type is geblokkeerd (nep)' }
+        if ($null -ne $w.ProbeResults) { return , @($w.ProbeResults) }
+        return , @(
+            [pscustomobject]@{ Type = 'BATCH'; Ok = $true; Error = 0; Ms = 12; Text = '' },
+            [pscustomobject]@{ Type = 'INTERACTIVE'; Ok = $true; Error = 0; Ms = 9; Text = '' },
+            [pscustomobject]@{ Type = 'NETWORK'; Ok = $true; Error = 0; Ms = 8; Text = '' })
+    }.GetNewClosure()
+    $p['GetStartedProcess'] = {
+        if ($null -eq $w.Started) { return $null }
+        # Een code die $null is, is een afsluitcode die Windows niet geeft.
+        $code = $null
+        if ($null -ne $w.Started.Code) { $code = [int64] $w.Started.Code }
+        return [pscustomobject]@{ ProcessId = 4242; HasExited = [bool] $w.Started.Exited; ExitCode = $code }
     }.GetNewClosure()
     return $p
 }
@@ -576,6 +762,25 @@ function Assert-StrongPassword {
     Assert-True ($Password -cmatch '\A[A-Za-z0-9!#*+=?@_-]+\z') ($Message + ': alleen veilige tekens')
 }
 
+# Geen enkel wachtwoord van een run (gemaakt, bij het registreren, voor het ingebouwde account, bij het starten van een proces of bij de LOGONPROBE) staat in de uitvoer, de
+# statusregels, een geschreven bestand, een taak (XML) of een bestand in de nepmap van de case.
+function Assert-NoSecret {
+    param($Run, $World, $Case, [string] $Message)
+    $probeSecrets = @($World.ProbeCalls | ForEach-Object { $_.Secret })
+    $secrets = @(@($World.CreatePasswords) + @($World.RegisterPasswords) + @($World.BuiltinPasswords) + @($World.StartPasswords) + $probeSecrets | Where-Object { $null -ne $_ } | ForEach-Object { [string] $_ } | Select-Object -Unique)
+    Assert-True ($secrets.Count -ge 1) ($Message + ': er is een wachtwoord om op te zoeken')
+    foreach ($secret in $secrets) {
+        Assert-True ($secret.Length -ge 24) ($Message + ': een sterk wachtwoord')
+        Assert-True (-not $Run.Text.Contains($secret)) ($Message + ': niet in de uitvoer')
+        foreach ($line in $World.StatusLines) { Assert-True (-not ([string] $line).Contains($secret)) ($Message + ': niet in de statusregels') }
+        foreach ($text in $World.WrittenFiles.Values) { Assert-True (-not ([string] $text).Contains($secret)) ($Message + ': niet in een geschreven bestand') }
+        foreach ($xml in $World.Registered.Values) { Assert-True (-not ([string] $xml).Contains($secret)) ($Message + ': niet in de taak') }
+        foreach ($file in @(Get-ChildItem -LiteralPath $Case.Directory -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+            Assert-True (-not ([IO.File]::ReadAllText($file.FullName)).Contains($secret)) ($Message + ': niet in het bestand ' + $file.Name)
+        }
+    }
+}
+
 # Een mislukking van het laboratorium: de resultaatregel heeft er "strategy" en "lab" bij.
 function Assert-LabFailure {
     param($Run, [string] $Reason, [string] $Strategy, [string] $Message, [string] $Prefix = 'RISE-CAPTURE')
@@ -619,9 +824,23 @@ function Invoke-DiagnoseRun {
 try {
     Invoke-ImageTest -Name 'Prepare-Capture: geen dynamische code, geen herstart, SYSTEM alleen in het laboratorium; sysprep met /oobe /generalize /quiet /quit; het wachtwoord gaat nergens heen behalve naar de providers' -Action {
         $text = [IO.File]::ReadAllText($captureScript)
-        $codeLines = @(($text -split "`n") | Where-Object { $_.TrimStart() -notlike '#*' })
+        $codeLines = @(($text -split "`n") | Where-Object { $_.TrimStart() -notlike '#*' -and $_.TrimStart() -notlike '//*' })
         $code = $codeLines -join "`n"
-        Assert-True ($code -notmatch '(?i)\bAdd-Type\b|Reflection\.Emit|DefineDynamic|Invoke-Expression|\biex\b|\baz\s') 'geen dynamische code en geen az'
+        Assert-True ($code -notmatch '(?i)Reflection\.Emit|DefineDynamic|Invoke-Expression|\biex\b|\baz\s') 'geen Reflection.Emit, geen andere dynamische code en geen az'
+        # Add-Type staat alleen in Initialize-RiseNative (de native hulpklasse van het laboratorium en van de LOGONPROBE), en alleen de providers StartProcessAs en LogonProbe roepen die functie
+        # aan. De standaardloop van een geslaagde Capture raakt het dus niet.
+        $nativeFunction = [regex]::Match($code, '(?ms)^function Initialize-RiseNative \{.*?^\}')
+        Assert-True $nativeFunction.Success 'Initialize-RiseNative bestaat'
+        Assert-True ($nativeFunction.Value -match '(?i)\bAdd-Type -TypeDefinition\b') 'Add-Type staat in Initialize-RiseNative'
+        Assert-Equal 0 ([regex]::Matches($code.Replace($nativeFunction.Value, ''), '(?i)\bAdd-Type\b').Count) 'en nergens anders'
+        Assert-Equal 2 @($codeLines | Where-Object { $_.Trim() -eq 'Initialize-RiseNative' }).Count 'alleen twee aanroepen: StartProcessAs en LogonProbe'
+        Assert-True ($code -match 'LogonUser' -and $code -match 'CreateProcessAsUser' -and $code -match 'CreateEnvironmentBlock') 'het gedocumenteerde pad voor een proces als SYSTEM: LogonUser, CreateEnvironmentBlock en CreateProcessAsUser'
+        $parseErrors = $null
+        $parseTokens = $null
+        $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref] $parseTokens, [ref] $parseErrors)
+        $commandNames = @($scriptAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ })
+        Assert-Equal 0 @($commandNames | Where-Object { $_ -eq 'Start-Process' }).Count 'geen Start-Process: -Credential gebruikt CreateProcessWithLogonW en dat werkt niet vanuit SYSTEM'
+        Assert-True ($code -notmatch '(?i)CreateProcessWithLogon|PSCredential') 'geen CreateProcessWithLogonW en geen PSCredential: dat werkt niet vanuit SYSTEM'
         Assert-True ($code -notmatch '(?i)Restart-Computer|Stop-Computer|shutdown\.exe|\bshutdown\s') 'geen herstart en geen afsluiten'
         Assert-True ($code -notmatch '(?i)Read-Host|Get-Credential') 'niets dat een vraag kan stellen'
         $comObjects = @([regex]::Matches($code, '(?i)-ComObject\s+(\S+)') | ForEach-Object { $_.Groups[1].Value.Trim() })
@@ -643,12 +862,14 @@ try {
         Assert-True ($code -notmatch '(?i)Get-Random|System\.Random|\[Random\]') 'geen voorspelbare generator'
         Assert-True ($code -match '\$script:PasswordLength = (\d+)' -and [int] $Matches[1] -ge 24) 'het wachtwoord is minstens 24 tekens'
         foreach ($line in @($codeLines | Where-Object { $_ -cmatch '\$tempSecret\b' })) {
-            Assert-True ($line -match 'New-RandomPassword|Secrets\.Add|\$P\[''CreateAccount''\]|\$P\[''RegisterTask''\]|\$tempSecret = \$null') ('het wachtwoord komt alleen bij de generator, de lijst met geheimen en de twee providers: ' + $line.Trim())
+            Assert-True ($line -match 'New-RandomPassword|Secrets\.Add|\$P\[''CreateAccount''\]|\$P\[''RegisterTask''\]|\$P\[''SetAccountPassword''\]|\$P\[''StartProcessAs''\]|Get-LogonProbeLine|\$tempSecret = \$null') ('het wachtwoord komt alleen bij de generator, de lijst met geheimen, de vier providers en de LOGONPROBE (die het alleen aan de provider geeft): ' + $line.Trim())
         }
         foreach ($provider in 'IsElevated', 'Is64BitProcess', 'GetService', 'StopService', 'ProcessRunning', 'GetTask', 'RegisterTask', 'StartTask', 'StopTask', 'UnregisterTask', 'RegistryKeyExists',
             'GetRegistryValue', 'GetRegistrySubKeyNames', 'GetRegistryValueNames', 'SetRegistryValue', 'RemoveRegistryValue', 'GetImageState', 'GetEncryptedVolumes', 'GetUserRights', 'ResetWinHttpProxy', 'GetAccount', 'CreateAccount', 'RemoveAccount',
             'GetProfile', 'RemoveProfile', 'GetRiseAccounts', 'GetRiseProfileLeftovers', 'GetSysprepCommand', 'MarkerExists', 'WriteMarker', 'RemoveMarker', 'GetBootTime', 'Sleep', 'Now',
-            'AppendStatusLine', 'RemoveFile', 'WriteTextFile', 'GetProcesses', 'GetProcessOwner', 'GetThreadStates', 'GetLogonSessions', 'GetEvents', 'FindEventLog', 'GetTaskInfos', 'StopSysprepProcesses') {
+            'AppendStatusLine', 'RemoveFile', 'WriteTextFile', 'GetProcesses', 'GetProcessOwner', 'GetThreadStates', 'GetLogonSessions', 'GetEvents', 'FindEventLog', 'GetTaskInfos', 'StopSysprepProcesses',
+            'GetTaskDetail', 'GetSchtasksLines', 'GetAccountFlags', 'GetBuiltinAdmin', 'SetAccountPassword', 'EnableAccount', 'GetGroupMembers', 'ConvertSidToName', 'GetSecurityLogons', 'GetAuditLogon', 'SetAuditLogon',
+            'SetEventLogEnabled', 'GetDeviceGuard', 'StartProcessAs', 'GetStartedProcess', 'GetStartNotes', 'CloseStartedProcess', 'LogonProbe') {
             Assert-True ($text -match ("\`$p\['" + $provider + "'\]")) "provider $provider bestaat"
         }
     }
@@ -1403,7 +1624,7 @@ try {
         Assert-Equal 0 @($quietRun.Lines | Where-Object { $_.StartsWith('APPX: ') }).Count 'geen pakketten zonder regels met 0x80073cf2'
 
         $hang = New-Case 'sysprep-hangt'
-        $world = New-World @{ Outcome = 'hang'; SetupErr = @('Error SYSPRP hangt') }
+        $world = New-World @{ Outcome = 'hang'; ProcessSeconds = 5000; SetupErr = @('Error SYSPRP hangt') }
         $before = $world.Now
         $run = Invoke-Capture -Case $hang -World $world -Apply
         Assert-Failure $run 'sysprep-timeout' 'sysprep hangt'
@@ -1664,7 +1885,7 @@ try {
         $case = New-Case 'status-ok'
         $statusPath = Join-Path $case.Windows 'Temp\rise-capture-status.log'
         $world = New-World @{ RunSeconds = 100; EndSeconds = 10 }
-        $run = Invoke-Capture -Case $case -World $world -Apply
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ StartGraceSeconds = 300 }
         Assert-Equal 0 $run.Exit ('afsluitcode 0: ' + $run.Text)
         $status = @(Get-StatusLine $run)
         Assert-Equal '0,30,60,90' (($status | ForEach-Object { [regex]::Match($_, '^WACHT: ([0-9]+) s').Groups[1].Value }) -join ',') 'de eerste statusregel meteen, dan elke 30 seconden'
@@ -1682,7 +1903,7 @@ try {
         # Een hangende sysprep: het statusbestand heeft alle regels (de uitvoer is in het midden ingekort) en blijft staan.
         $hangCase = New-Case 'status-hangt'
         $hangPath = Join-Path $hangCase.Windows 'Temp\rise-capture-status.log'
-        $hangWorld = New-World @{ Outcome = 'hang' }
+        $hangWorld = New-World @{ Outcome = 'hang'; ProcessSeconds = 5000 }
         $hang = Invoke-Capture -Case $hangCase -World $hangWorld -Apply
         Assert-Failure $hang 'sysprep-timeout' 'sysprep hangt'
         $fileLines = @([IO.File]::ReadAllLines($hangPath))
@@ -1707,7 +1928,7 @@ try {
         # Een bron die niet te lezen is, stopt de wachtlus niet; een statusbestand dat niet te schrijven is, geeft een waarschuwing (een keer).
         $broken = New-Case 'status-onleesbaar'
         $brokenWorld = New-World @{ ProcessesThrow = $true; StatusWriteFails = $true; RunSeconds = 70 }
-        $brokenRun = Invoke-Capture -Case $broken -World $brokenWorld -Apply
+        $brokenRun = Invoke-Capture -Case $broken -World $brokenWorld -Apply -Extra @{ StartGraceSeconds = 300 }
         Assert-Equal 0 $brokenRun.Exit ('bronnen die niet te lezen zijn: ' + $brokenRun.Text)
         $brokenStatus = @(Get-StatusLine $brokenRun)
         Assert-True ($brokenStatus.Count -ge 3) 'de statusregels komen toch'
@@ -1717,7 +1938,7 @@ try {
 
     Invoke-ImageTest -Name 'Prepare-Capture: -SysprepTimeoutSeconds bepaalt de wachttijd (standaard 20 minuten, toegestaan 120 tot 3000 seconden) en de uitvoertijd van de taak' -Action {
         $case = New-Case 'timeout-300'
-        $world = New-World @{ Outcome = 'hang' }
+        $world = New-World @{ Outcome = 'hang'; ProcessSeconds = 5000 }
         $before = $world.Now
         $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ SysprepTimeoutSeconds = 300 }
         Assert-Failure $run 'sysprep-timeout' 'sysprep hangt'
@@ -1834,7 +2055,7 @@ try {
         Assert-Equal 0 @($world.Calls).Count 'de fase Diagnose wijzigt niets'
         Assert-True ((Get-OutputBytes $run) -le 3300) ('hoogstens 3300 bytes: ' + (Get-OutputBytes $run))
         foreach ($line in $run.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line) }
-        Assert-True ($run.Lines[0] -cmatch '^DEEL 1/5: rise-capture-status\.log: bestaat, [0-9]+ bytes, laatst geschreven [0-9]{2}:[0-9]{2}:[0-9]{2} \([0-9]+ s geleden\)$') ('de kop: ' + $run.Lines[0])
+        Assert-True ($run.Lines[0] -cmatch '^DEEL 1/6: rise-capture-status\.log: bestaat, [0-9]+ bytes, laatst geschreven [0-9]{2}:[0-9]{2}:[0-9]{2} \([0-9]+ s geleden\)$') ('de kop: ' + $run.Lines[0])
         Assert-True ($run.Lines[1].StartsWith('LEGENDA: ')) 'de regels passen niet volledig: de legenda staat erbij'
         $statusLines = @($run.Lines | Where-Object { $_ -cmatch '^W[0-9]+s IS=' })
         Assert-Equal 26 $statusLines.Count 'de eerste 6 en de laatste 20 regels'
@@ -1875,7 +2096,7 @@ try {
         Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":2}' $two.Last 'de resultaatregel van deel 2'
         Assert-True ((Get-OutputBytes $two) -le 3300) ('deel 2 is hoogstens 3300 bytes: ' + (Get-OutputBytes $two))
         foreach ($line in $two.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line) }
-        Assert-True ($two.Lines[0] -cmatch '^DEEL 2/5: setupact\.log: bestaat, [0-9]+ bytes, laatst geschreven ') ('de kop met grootte en tijd: ' + $two.Lines[0])
+        Assert-True ($two.Lines[0] -cmatch '^DEEL 2/6: setupact\.log: bestaat, [0-9]+ bytes, laatst geschreven ') ('de kop met grootte en tijd: ' + $two.Lines[0])
         $first = @($two.Lines | Where-Object { $_ -match 'regel-0(0[1-9]|1[0-5]) ' })
         $last = @($two.Lines | Where-Object { $_ -match 'regel-(37[6-9]|3[89][0-9]|400) ' })
         Assert-Equal 15 $first.Count 'de eerste 15 regels'
@@ -1891,7 +2112,7 @@ try {
         $three = Invoke-DiagnoseRun $case $world 3
         Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":3}' $three.Last 'de resultaatregel van deel 3'
         Assert-True ((Get-OutputBytes $three) -le 3300) ('deel 3 is hoogstens 3300 bytes: ' + (Get-OutputBytes $three))
-        Assert-True ($three.Lines[0] -cmatch '^DEEL 3/5: setuperr\.log: bestaat, ') 'de kop van setuperr.log'
+        Assert-True ($three.Lines[0] -cmatch '^DEEL 3/6: setuperr\.log: bestaat, ') 'de kop van setuperr.log'
         Assert-Equal 20 @($three.Lines | Where-Object { $_ -match 'fout-0(1[1-9]|2[0-9]|30) ' }).Count 'de laatste 20 regels van setuperr.log'
         Assert-Equal 0 @($three.Lines | Where-Object { $_ -match 'fout-010 ' }).Count 'niet de regel daarvoor'
         Assert-Equal 1 @($three.Lines | Where-Object { $_ -cmatch '^CBS\.log: bestaat, ' }).Count 'de kop van CBS.log'
@@ -1904,7 +2125,7 @@ try {
         Remove-Item -LiteralPath (Join-Path $bare.Windows 'System32\Sysprep\Panther\setuperr.log')
         $bareRun = Invoke-DiagnoseRun $bare (New-World) 3
         Assert-Equal 0 $bareRun.Exit 'zonder logboeken'
-        Assert-True ($bareRun.Text -match 'DEEL 3/5: setuperr\.log: ontbreekt \(FileNotFoundException 0x80070002\)') 'de reden voor setuperr.log'
+        Assert-True ($bareRun.Text -match 'DEEL 3/6: setuperr\.log: ontbreekt \(FileNotFoundException 0x80070002\)') 'de reden voor setuperr.log'
         Assert-True ($bareRun.Text -match 'CBS\.log: ontbreekt \(DirectoryNotFoundException 0x80070003\)') 'de reden voor CBS.log: de map ontbreekt'
         Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":3}' $bareRun.Last 'de resultaatregel'
 
@@ -1941,7 +2162,7 @@ try {
         Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":4}' $four.Last 'de resultaatregel van deel 4'
         Assert-True ((Get-OutputBytes $four) -le 3300) ('deel 4 is hoogstens 3300 bytes: ' + (Get-OutputBytes $four))
         foreach ($line in $four.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line) }
-        Assert-True ($four.Lines[0] -cmatch '^DEEL 4/5: processen, taken en diensten \([0-9]{2}:[0-9]{2}:[0-9]{2}\)$') 'de kop'
+        Assert-True ($four.Lines[0] -cmatch '^DEEL 4/6: processen, taken en diensten \([0-9]{2}:[0-9]{2}:[0-9]{2}\)$') 'de kop'
         Assert-True ($four.Text -match 'PROC sysprep#4242 p1000 s0 NT AUTHORITY\\SYSTEM cpu12\.5 t14 ' -and $four.Text -match 'PROC dism#5000 p4242 ') 'de processen'
         Assert-True ($four.Lines -contains 'THREADS sysprep#4242: 4 (Wait:UserRequest=2, Running=1, Wait:Executive=1)') 'de thread-staten'
         Assert-True ($four.Lines -contains 'TAAK RISE First Boot: Ready, resultaat 0x0, laatste start 11:00:00') 'de taak RISE First Boot'
@@ -1984,7 +2205,7 @@ try {
         Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":5}' $five.Last 'de resultaatregel van deel 5'
         Assert-True ((Get-OutputBytes $five) -le 3300) ('deel 5 is hoogstens 3300 bytes: ' + (Get-OutputBytes $five))
         foreach ($line in $five.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line) }
-        Assert-True ($five.Lines[0] -cmatch '^DEEL 5/5: gebeurtenissen van de laatste 30 minuten \(vanaf 11:30:00\)$') ('de kop: ' + $five.Lines[0])
+        Assert-True ($five.Lines[0] -cmatch '^DEEL 5/6: gebeurtenissen van de laatste 30 minuten \(vanaf 11:30:00\)$') ('de kop: ' + $five.Lines[0])
         $appSys = @($five.Lines | Where-Object { $_ -cmatch '^EV (Application|System) ' })
         Assert-Equal 8 $appSys.Count 'Application en System samen: hoogstens 8'
         Assert-Equal 'EV System 11:58:00 7000 Service Control Manager: De dienst AppXSvc is mislukt' $appSys[0] 'de nieuwste eerst, met ID, bron en tekst'
@@ -1994,9 +2215,9 @@ try {
         Assert-True ($five.Lines -contains 'EV Setup 11:59:00 2 Servicing: Windows Update is klaar <sid>') 'Setup, met de SID vervangen en zonder het voorvoegsel Microsoft-Windows- bij de bron'
         Assert-True ($five.Lines -contains 'EV AppX 11:57:00 404 AppXDeployment-Server: AppX-implementatie mislukt met 0x80073cf2') 'het AppX-logboek, gevonden op naam'
         Assert-True ($five.Lines -contains 'EV Profiel 11:56:00 1531 User Profile Service: Het profiel is geladen') 'de User Profile Service'
-        Assert-True ($five.Text -match 'EV Taken: het logboek staat uit \(Microsoft-Windows-TaskScheduler/Operational\)') 'TaskScheduler staat uit en wordt niet gelezen'
+        Assert-True ($five.Text -notmatch 'EV Taken' -and $five.Text -notmatch 'TaskScheduler') 'de gebeurtenissen van de Taakplanner staan niet meer in deel 5 maar in deel 6'
         $calls = @($eventWorld.EventCalls)
-        Assert-Equal 4 $calls.Count 'vier logboeken gelezen: TaskScheduler staat uit'
+        Assert-Equal 4 $calls.Count 'vier logboeken gelezen'
         Assert-Equal 'Application+System|8|1,2,3' ($calls[0].Key + '|' + $calls[0].Max + '|' + ($calls[0].Levels -join ',')) 'Application en System: niveau 3 of lager, hoogstens 8'
         Assert-True ($calls[1].Key -eq 'Setup' -and $calls[1].Max -eq 5 -and $null -eq $calls[1].Levels) 'Setup: hoogstens 5, alle niveaus'
         Assert-Equal 'Microsoft-Windows-AppXDeploymentServer/Operational|6|1,2,3' ($calls[2].Key + '|' + $calls[2].Max + '|' + ($calls[2].Levels -join ',')) 'AppX: niveau 3 of lager, hoogstens 6'
@@ -2005,18 +2226,15 @@ try {
         Assert-TreeUnchanged $eventBefore $eventCase.Directory 'deel 5'
         Assert-Equal 0 @($eventWorld.Calls).Count 'alleen lezen'
 
-        # TaskScheduler aan: dan wordt het gelezen (hoogstens 6). Heeft de deployment-server meer dan een logboek, dan worden ze samen gelezen. Een logboek dat
-        # ontbreekt of niet te lezen is, geeft een regel en breekt niets af.
-        $logs['Microsoft-Windows-TaskScheduler/Operational'] = [pscustomobject]@{ Name = 'Microsoft-Windows-TaskScheduler/Operational'; Enabled = $true }
+        # Heeft de deployment-server meer dan een logboek, dan worden ze samen gelezen (ook een dat uit staat). Een logboek dat ontbreekt of niet te lezen is,
+        # geeft een regel en breekt niets af.
         $logs['*AppXDeployment*Server*Operational'] = @([pscustomobject]@{ Name = 'Microsoft-Windows-AppXDeployment-Server/Operational'; Enabled = $true }, [pscustomobject]@{ Name = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Enabled = $false })
         $on = New-World @{ Events = $events; EventLogs = $logs; EventsThrow = @('Setup') }
         $onRun = Invoke-DiagnoseRun (New-Case 'diagnose-5-aan') $on 5
-        Assert-Equal 0 $onRun.Exit 'met TaskScheduler aan'
-        Assert-Equal 5 @($on.EventCalls).Count 'nu vijf logboeken gelezen'
+        Assert-Equal 0 $onRun.Exit 'met twee logboeken van de deployment-server'
+        Assert-Equal 4 @($on.EventCalls).Count 'nog steeds vier leesacties'
         Assert-Equal 'Microsoft-Windows-AppXDeployment-Server/Operational+Microsoft-Windows-AppXDeploymentServer/Operational' @($on.EventCalls)[2].Key 'alle gevonden logboeken van de deployment-server, ook een dat uit staat, samen'
-        Assert-Equal 6 @($on.EventCalls)[4].Max 'TaskScheduler: hoogstens 6'
         Assert-True ($onRun.Text -match 'EV Setup: niet te lezen \(RuntimeException\)') 'een logboek dat niet te lezen is'
-        Assert-True ($onRun.Text -match 'EV Taken: geen gebeurtenissen') 'een logboek zonder gebeurtenissen'
         $missing = Invoke-DiagnoseRun (New-Case 'diagnose-5-kaal') (New-World) 5
         Assert-Equal 0 $missing.Exit 'zonder logboeken'
         Assert-True ($missing.Text -match 'EV AppX: het logboek \*AppXDeployment\*Server\*Operational bestaat niet') 'het AppX-logboek bestaat niet'
@@ -2024,7 +2242,7 @@ try {
         Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":5}' $missing.Last 'de resultaatregel'
     }
 
-    Invoke-ImageTest -Name 'Prepare-Capture: de fase Diagnose vraagt een deel van 1 tot 5' -Action {
+    Invoke-ImageTest -Name 'Prepare-Capture: de fase Diagnose vraagt een deel van 1 tot 6' -Action {
         $case = New-Case 'diagnose-zonder-deel'
         $world = New-World
         $before = Get-Tree $case.Directory
@@ -2033,7 +2251,7 @@ try {
         Assert-Equal 'RISE-DIAGNOSE {"ok":false,"reason":"part-required"}' $run.Last 'part-required'
         Assert-TreeUnchanged $before $case.Directory 'zonder deel'
         Assert-Equal 0 @($world.Calls).Count 'niets veranderd'
-        foreach ($bad in 0, 6, -1) {
+        foreach ($bad in 0, 7, -1) {
             $threw = $false
             try { [void] (Invoke-Capture -Case (New-Case ('diagnose-deel-' + $bad)) -World (New-World) -Extra @{ Phase = 'Diagnose'; Part = $bad }) } catch { $threw = $true }
             Assert-True $threw ('deel ' + $bad + ' wordt bij het binden van de parameters geweigerd')
@@ -2092,9 +2310,19 @@ try {
         foreach ($skipped in 'lockdown-klaar', 'bouw-markering', 'rise-state-leeg', 'rise-logs-leeg', 'rise-tijdelijke-bestanden', 'eerste-start-taak', 'bouwmap-weg') {
             Assert-True ($run.Text -notmatch ('CONTROLE ' + $skipped + ':')) ('de RISE-controle ' + $skipped + ' is overgeslagen')
         }
-        foreach ($kept in 'proces-64-bit', 'beheerder', 'geen-herstart-nodig', 'geen-openstaande-servicing', 'geen-extensies', 'bitlocker-ontsleuteld', 'dvd-driver-aan', 'vm-agent-aanwezig', 'image-state-klaar', 'geen-rise-resten', 'aanmeldrecht-batchtaak', 'sysprep') {
-            Assert-True ($run.Text -match ('CONTROLE ' + $kept + ': OK')) ('de platformcontrole ' + $kept + ' blijft')
+        # De uitvoer van een geslaagd laboratorium is langer dan 3300 bytes (de aanmelding staat erbij) en wordt in het midden ingekort: de platformcontroles blijven
+        # dus alleen zichtbaar in een run die bij de controles stopt. Daarom stopt deze run op het aanmeldrecht, de een-na-laatste controle.
+        $checksCase = New-Case 'lab-account-controles'
+        $checksWorld = New-World @{ Rights = @{ SeBatchLogonRight = @('*S-1-5-32-559') } }
+        $checksRun = Invoke-Capture -Case $checksCase -World $checksWorld -Apply -Extra @{ Lab = $true; WeggegooideVm = $true }
+        Assert-LabFailure $checksRun 'batch-logon-right-missing' 'Account' 'het aanmeldrecht ontbreekt in het laboratorium'
+        foreach ($skipped in 'lockdown-klaar', 'bouw-markering', 'rise-state-leeg', 'rise-logs-leeg', 'rise-tijdelijke-bestanden', 'eerste-start-taak', 'bouwmap-weg') {
+            Assert-True ($checksRun.Text -notmatch ('CONTROLE ' + $skipped + ':')) ('de RISE-controle ' + $skipped + ' is overgeslagen (stoppende run)')
         }
+        foreach ($kept in 'proces-64-bit', 'beheerder', 'geen-herstart-nodig', 'geen-openstaande-servicing', 'geen-extensies', 'bitlocker-ontsleuteld', 'dvd-driver-aan', 'vm-agent-aanwezig', 'image-state-klaar', 'geen-rise-resten', 'sysprep') {
+            Assert-True ($checksRun.Text -match ('CONTROLE ' + $kept + ': OK')) ('de platformcontrole ' + $kept + ' blijft')
+        }
+        Assert-True ($checksRun.Text -match 'CONTROLE aanmeldrecht-batchtaak: FOUT batch-logon-right-missing') 'de controle op het aanmeldrecht blijft ook (en faalt hier)'
         $calls = @($world.Calls | Where-Object { $_ -notlike 'RemoveProfile*' })
         $expected = @('StopTask RISE Sysprep', 'StopSysprepProcesses', 'UnregisterTask RISE Sysprep', 'RemoveAccount rise-sysprep', 'StopService wuauserv', 'StopService usosvc', 'SetRegistryValue AutoDownload=2', 'ResetWinHttpProxy',
             'CreateAccount rise-sysprep', ('RegisterTask RISE Sysprep ' + $fullAccount), 'StartTask RISE Sysprep', 'UnregisterTask RISE Sysprep', 'RemoveAccount rise-sysprep')
@@ -2204,6 +2432,548 @@ try {
         Assert-True ($xml.Contains('<Command>' + (Join-Path $case.Windows 'System32\Sysprep\sysprep.exe') + '</Command>') -and $xml.Contains('<Arguments>/oobe /generalize /quiet /quit</Arguments>')) 'de taak start sysprep zelf'
         Assert-True ($xml -notmatch '(?i)<Password') 'geen wachtwoord in de XML'
         Assert-True ($run.Text -notmatch 'wachtwoord wordt niet getoond') 'geen wachtwoord in de uitvoer'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: staat de taak na -StartGraceSeconds nog op Queued, of is er dan geen sysprep, dan stopt het wachten met sysprep-not-started (Queued telt niet als actief), met de diagnose, de aanmelding en de opruiming' -Action {
+        # De control-run op een kale VM: de taak blijft Queued, er komt nooit een proces.
+        $case = New-Case 'queued'
+        $world = New-World @{ QueuedForever = $true }
+        $before = $world.Now
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'sysprep-not-started' 'de taak blijft Queued'
+        $waited = ($world.Now - $before).TotalSeconds
+        Assert-True ($waited -ge 60 -and $waited -le 70) ('na 60 seconden opgegeven (nepklok), niet na 90 of 1200: ' + $waited)
+        Assert-True ($run.Text -match 'SYSPREP: sysprep is niet gestart: na 60 seconden staat de taak op Queued \(resultaat 0x0\) zonder sysprep-proces en zonder setupact\.log of setuperr\.log') 'de uitvoer zegt waarom'
+        Assert-Equal '0,30,60' (@($world.StatusLines | ForEach-Object { [regex]::Match($_, '^WACHT: ([0-9]+) s').Groups[1].Value }) -join ',') 'de statusregels tot en met de grens'
+        foreach ($line in $world.StatusLines) { Assert-True ($line -match ', taak Queued/0x0, sysprep-proces 0, kinderen -, setupact -, setuperr -$') ('Queued zonder proces en zonder logboeken: ' + $line) }
+        Assert-Equal 1 @(Get-Calls $world 'StopTask*').Count 'de taak die op Queued staat, is gestopt'
+        Assert-True ($null -eq $world.Account -and -not $world.Tasks.ContainsKey('RISE Sysprep')) 'account en taak zijn opgeruimd'
+        Assert-True ($run.Text -match 'STATUSBESTAND: ') 'het statusbestand blijft staan'
+        Assert-True ($run.Text -notmatch 'SETUPERR:|SETUPACT:') 'er zijn geen logboeken van sysprep om te tonen'
+        $aanmelding = Get-LineIndex $run 'AANMELDING (in het kort; de rest staat in de diagnose, deel 6):'
+        Assert-True ($aanmelding -ge 0) 'de aanmelding staat erbij'
+        Assert-True ($aanmelding -gt (Get-LineIndex $run 'LOG setuperr.log: ontbreekt')) 'bij sysprep-not-started staat de aanmelding achter de processen (de aanmelding is wat telt)'
+        Assert-True ($run.Text.Contains('TAAKINFO RISE Sysprep: LogonType=Password RunLevel=Highest UserId=' + $fullAccount + ' Priority=5 MultipleInstances=IgnoreNew IdleSettings=PT10M/PT1H/stop True/restart False')) 'de gegevens van de taak volgens de Taakplanner, voor de opruiming'
+        Assert-True ($run.Text -match 'SCHTASKS Status=Queued; Last Run Time=11/30/1999 12:00:00 AM; Last Result=0; Scheduled Task State=Enabled') 'schtasks: de staat Queued'
+        Assert-True ($run.Text.Contains('SCHTASKS Logon Mode=Interactive/Background; Run As User=' + $fullAccount + '; Schedule Type=On demand only')) 'schtasks: het logontype en het account'
+        Assert-True ($run.Text -match 'ACCOUNT rise-sysprep: Enabled ja, PasswordExpires nooit, PasswordRequired ja, UserMayChangePassword nee, AccountExpires nooit, PasswordLastSet 2026-12-22 11:59') 'de vlaggen van het account'
+        Assert-True ($run.Text -match 'LSA: DisableDomainCreds=afwezig LsaCfgFlags=afwezig RunAsPPL=afwezig RunAsPPLBoot=afwezig LimitBlankPasswordUse=afwezig NoLMHash=afwezig ForceGuest=afwezig') 'de LSA-instellingen staan in de uitvoer'
+        Assert-True ($run.Text -match 'DEVICEGUARD: EnableVirtualizationBasedSecurity=afwezig RequirePlatformSecurityFeatures=afwezig CredentialGuard\.Enabled=afwezig') 'de Device Guard-instellingen'
+        Assert-True ($run.Text -match 'Win32_DeviceGuard: afwezig') 'Win32_DeviceGuard'
+        Assert-Equal 0 @(Get-Calls $world 'SetEventLogEnabled*').Count 'zonder -Lab en zonder -TaskEventLog gaat er geen logboek aan'
+        Assert-Equal 0 @(Get-Calls $world 'SetAuditLogon*').Count 'en de controle op aanmelden blijft zoals ze was'
+        foreach ($secret in @($world.CreatePasswords) + @($world.RegisterPasswords)) {
+            Assert-True ($secret.Length -ge 24 -and -not $run.Text.Contains($secret)) 'het wachtwoord staat nergens in de uitvoer'
+        }
+
+        # Het begin van de grens: 30 seconden (het minimum), en een grens boven de wachttijd geeft de wachttijd. Buiten 30 tot 300 wordt het geweigerd.
+        $short = New-World @{ QueuedForever = $true }
+        $shortBefore = $short.Now
+        $shortRun = Invoke-Capture -Case (New-Case 'queued-30') -World $short -Apply -Extra @{ StartGraceSeconds = 30 }
+        Assert-Failure $shortRun 'sysprep-not-started' 'na 30 seconden'
+        Assert-True ((($short.Now - $shortBefore).TotalSeconds) -ge 30 -and (($short.Now - $shortBefore).TotalSeconds) -le 40) 'de grens is 30 seconden'
+        $long = New-World @{ QueuedForever = $true }
+        $longBefore = $long.Now
+        $longRun = Invoke-Capture -Case (New-Case 'queued-300') -World $long -Apply -Extra @{ StartGraceSeconds = 300; SysprepTimeoutSeconds = 120 }
+        Assert-Failure $longRun 'sysprep-timeout' 'de wachttijd is korter dan de grens'
+        Assert-True ((($long.Now - $longBefore).TotalSeconds) -ge 120 -and (($long.Now - $longBefore).TotalSeconds) -le 130) 'de wachttijd telt eerst'
+        foreach ($bad in 29, 301, 0, -1) {
+            $threw = $false
+            try { [void] (Invoke-Capture -Case (New-Case ('queued-fout-' + $bad)) -World (New-World) -Apply -Extra @{ StartGraceSeconds = $bad }) } catch { $threw = $true }
+            Assert-True $threw ('een grens van ' + $bad + ' seconden wordt bij het binden van de parameters geweigerd')
+        }
+        $plan = Invoke-Capture -Case (New-Case 'queued-plan') -World (New-World) -Extra @{ StartGraceSeconds = 45 }
+        Assert-Equal 0 $plan.Exit 'het plan'
+        Assert-True ($plan.Text -match 'PLAN: staat de taak na 45 seconden nog op Queued, of draait er dan geen sysprep en is er geen setupact\.log of setuperr\.log: sysprep-not-started') 'het plan noemt de grens'
+
+        # Een taak die Running staat zonder sysprep-proces en zonder logboeken is ook niet gestart; met een proces of een logboek geldt de gewone wachttijd.
+        $running = New-World @{ Outcome = 'hang' }
+        $runningBefore = $running.Now
+        $runningRun = Invoke-Capture -Case (New-Case 'running-zonder-proces') -World $running -Apply
+        Assert-Failure $runningRun 'sysprep-not-started' 'Running zonder proces'
+        Assert-True ($runningRun.Text -match 'staat de taak op Running \(resultaat 0x41303\) zonder sysprep-proces') 'de uitvoer noemt Running'
+        Assert-True ((($running.Now - $runningBefore).TotalSeconds) -le 70) 'na 60 seconden'
+        $withProcess = New-World @{ Outcome = 'hang'; ProcessSeconds = 5000 }
+        $withProcessBefore = $withProcess.Now
+        $withProcessRun = Invoke-Capture -Case (New-Case 'running-met-proces') -World $withProcess -Apply -Extra @{ SysprepTimeoutSeconds = 120 }
+        Assert-Failure $withProcessRun 'sysprep-timeout' 'een sysprep-proces is gezien: de gewone wachttijd'
+        Assert-True ((($withProcess.Now - $withProcessBefore).TotalSeconds) -ge 120) 'de hele wachttijd'
+        $withLog = New-World @{ Outcome = 'hang'; PantherAtStart = @{ 'setuperr.log' = '' } }
+        $withLogRun = Invoke-Capture -Case (New-Case 'running-met-logboek') -World $withLog -Apply -Extra @{ SysprepTimeoutSeconds = 120 }
+        Assert-Failure $withLogRun 'sysprep-timeout' 'een logboek van sysprep is er: de gewone wachttijd'
+        Assert-True ($withLogRun.Text -notmatch 'LOG setuperr.log: ontbreekt') 'het logboek bestaat'
+        # De aanmelding staat bij een timeout voor de processen: sysprep liep, dus de aanmelding werkte.
+        Assert-True ((Get-LineIndex $withProcessRun 'AANMELDING (in het kort') -lt (Get-LineIndex $withProcessRun 'PROC sysprep#4242')) 'bij sysprep-timeout staat de aanmelding voor de processen'
+        # De bestaande code task-not-started blijft voor een taak die nooit liep (Ready, nooit gestart).
+        $never = New-World @{ StartIgnored = $true }
+        Assert-Failure (Invoke-Capture -Case (New-Case 'queued-nooit') -World $never -Apply) 'task-not-started' 'een taak die nooit liep, blijft task-not-started'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: een taak die geeindigd is met een resultaat anders dan 0, 0x41301 en 0x41303 is direct sysprep-failed, met het resultaat in hex; resultaat 0 zonder ImageState houdt het respijt van 15 seconden' -Action {
+        $case = New-Case 'resultaat-hex'
+        $world = New-World @{ Outcome = 'fail'; RunSeconds = 5; FailResult = 2147943726; SetupErr = @('Error SYSPRP aanmelding mislukt') }
+        $before = $world.Now
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'sysprep-failed' 'de taak eindigt met 0x8007052e'
+        Assert-True ($run.Text -match 'SYSPREP: de taak is geeindigd met resultaat 0x8007052e zonder dat ImageState is bereikt') 'het resultaat staat in hex in de uitvoer'
+        $waited = ($world.Now - $before).TotalSeconds
+        Assert-True ($waited -ge 5 -and $waited -lt 15) ('direct, zonder het respijt van 15 seconden: ' + $waited)
+        Assert-True ($run.Text -match 'AANMELDING \(in het kort') 'bij sysprep-failed staat ook de aanmelding in de uitvoer'
+
+        $zero = New-World @{ Outcome = 'fail'; RunSeconds = 5; FailResult = 0 }
+        $zeroBefore = $zero.Now
+        $zeroRun = Invoke-Capture -Case (New-Case 'resultaat-nul') -World $zero -Apply
+        Assert-Failure $zeroRun 'sysprep-failed' 'resultaat 0 zonder ImageState'
+        Assert-True ($zeroRun.Text -match 'SYSPREP: de taak is geeindigd met resultaat 0x0 zonder dat ImageState is bereikt') 'resultaat 0x0'
+        Assert-True ((($zero.Now - $zeroBefore).TotalSeconds) -ge 15) 'na het respijt van 15 seconden voor het register'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: het logboek van de Taakplanner en de controle op aanmelden gaan tijdelijk aan voor de taak wordt geregistreerd (laboratorium en -TaskEventLog) en in een finally terug naar de oorspronkelijke stand' -Action {
+        $logName = 'Microsoft-Windows-TaskScheduler/Operational'
+        $enable = "SetEventLogEnabled $logName True"
+        $disable = "SetEventLogEnabled $logName False"
+        $logs = { @{ 'Microsoft-Windows-TaskScheduler/Operational' = [pscustomobject]@{ Name = 'Microsoft-Windows-TaskScheduler/Operational'; Enabled = $false } } }
+        $lab = @{ Lab = $true; WeggegooideVm = $true }
+
+        # Het laboratorium, geslaagd: aan voor de eerste wijziging van het account en de taak, na afloop terug (audit: was alleen Success).
+        $case = New-Case 'logboek-lab'
+        $world = New-World @{ EventLogs = (& $logs); Audit = @{ Success = $true; Failure = $false; Text = 'Success' } }
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra $lab
+        Assert-Equal 0 $run.Exit ('laboratorium: ' + $run.Text)
+        $calls = @($world.Calls | Where-Object { $_ -notlike 'RemoveProfile*' })
+        $expected = @('StopService wuauserv', 'StopService usosvc', 'SetRegistryValue AutoDownload=2', 'ResetWinHttpProxy', $enable, 'SetAuditLogon True True', 'CreateAccount rise-sysprep', ('RegisterTask RISE Sysprep ' + $fullAccount), 'StartTask RISE Sysprep',
+            'UnregisterTask RISE Sysprep', 'RemoveAccount rise-sysprep', $disable, 'SetAuditLogon True False')
+        Assert-Equal ($expected -join ',') ($calls -join ',') 'aan voor de taak wordt geregistreerd, terug na het opruimen'
+        Assert-True (-not $world.EventLogs[$logName].Enabled) 'het logboek staat weer uit'
+        Assert-True ($world.Audit.Success -and -not $world.Audit.Failure -and $world.Audit.Text -eq 'Success') 'de controle op aanmelden is weer alleen Success'
+
+        # De uitvoer van een lab-run die vroeg stopt (zo blijft ze onder de 3300 bytes en wordt er niets ingekort).
+        $early = New-Case 'logboek-lab-vroeg'
+        $earlyWorld = New-World @{ EventLogs = (& $logs); Audit = @{ Success = $false; Failure = $false; Text = 'No Auditing' }; RegisterFails = $true }
+        $earlyRun = Invoke-Capture -Case $early -World $earlyWorld -Apply -Extra $lab
+        Assert-LabFailure $earlyRun 'task-register-failed' 'Account' 'registreren mislukt'
+        Assert-True ($earlyRun.Text -match "LOGBOEK: $logName staat tijdelijk aan \(wevtutil\.exe sl $logName /e:true\); het wordt na afloop teruggezet") 'de uitvoer meldt dat het logboek tijdelijk aan staat'
+        Assert-True ($earlyRun.Text -match 'AUDIT: de controle op aanmelden \(Logon\) staat tijdelijk op Success en Failure \(was No Auditing\); ze wordt na afloop teruggezet') 'en de controle op aanmelden'
+        Assert-True ($earlyRun.Text -match "LOGBOEK: $logName is teruggezet op uit") 'en dat het logboek is teruggezet'
+        Assert-True ($earlyRun.Text -match 'AUDIT: de controle op aanmelden \(Logon\) is teruggezet op de oorspronkelijke stand') 'en de controle op aanmelden ook'
+        Assert-True (-not $earlyWorld.EventLogs[$logName].Enabled -and -not $earlyWorld.Audit.Success -and -not $earlyWorld.Audit.Failure) 'na een mislukking is alles terug'
+        Assert-True (@($earlyWorld.Calls).IndexOf($enable) -lt @($earlyWorld.Calls).IndexOf(('RegisterTask RISE Sysprep ' + $fullAccount))) 'aan voor het registreren'
+
+        # Na een timeout en na sysprep-still-running ook: de finally zet terug.
+        $hang = New-World @{ EventLogs = (& $logs); Outcome = 'hang'; ProcessSeconds = 5000 }
+        $hangRun = Invoke-Capture -Case (New-Case 'logboek-timeout') -World $hang -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; SysprepTimeoutSeconds = 120 }
+        Assert-LabFailure $hangRun 'sysprep-timeout' 'Account' 'sysprep hangt'
+        Assert-True ($hang.Calls -contains $enable -and $hang.Calls -contains $disable -and -not $hang.EventLogs[$logName].Enabled) 'na een timeout is het logboek terug'
+        $still = New-World @{ EventLogs = (& $logs); Outcome = 'still-running' }
+        $stillRun = Invoke-Capture -Case (New-Case 'logboek-nog-bezig') -World $still -Apply -Extra $lab
+        Assert-LabFailure $stillRun 'sysprep-still-running' 'Account' 'sysprep draait nog'
+        Assert-True ($still.Calls -contains $disable -and -not $still.EventLogs[$logName].Enabled) 'ook bij sysprep-still-running (waar de rest blijft staan) is het logboek terug'
+
+        # Zonder het laboratorium en zonder -TaskEventLog verandert er niets; met -TaskEventLog in Capture wel, en dan ook terug.
+        $plain = New-World @{ EventLogs = (& $logs); Audit = @{ Success = $true; Failure = $false; Text = 'Success' } }
+        Assert-Equal 0 (Invoke-Capture -Case (New-Case 'logboek-gewoon') -World $plain -Apply).Exit 'gewone Capture'
+        Assert-Equal 0 @(Get-Calls $plain 'SetEventLogEnabled*').Count 'geen logboek aan zonder -TaskEventLog'
+        Assert-Equal 0 @(Get-Calls $plain 'SetAuditLogon*').Count 'en de controle op aanmelden blijft'
+        $switch = New-World @{ EventLogs = (& $logs); Audit = @{ Success = $true; Failure = $false; Text = 'Success' } }
+        Assert-Equal 0 (Invoke-Capture -Case (New-Case 'logboek-schakelaar') -World $switch -Apply -Extra @{ TaskEventLog = $true }).Exit 'Capture met -TaskEventLog'
+        $switchCalls = @($switch.Calls | Where-Object { $_ -like 'SetEventLogEnabled*' -or $_ -like 'SetAuditLogon*' })
+        Assert-Equal ($enable + ',SetAuditLogon True True,' + $disable + ',SetAuditLogon True False') ($switchCalls -join ',') 'met -TaskEventLog: aan en weer terug'
+        $planWorld = New-World
+        $planRun = Invoke-Capture -Case (New-Case 'logboek-plan') -World $planWorld -Extra @{ TaskEventLog = $true }
+        Assert-Equal 0 $planRun.Exit 'het plan met -TaskEventLog'
+        Assert-True ($planRun.Text -match 'PLAN: voor de taak wordt geregistreerd staan Microsoft-Windows-TaskScheduler/Operational en de controle op aanmelden \(auditpol, Logon\) tijdelijk aan; ze gaan in een finally terug') 'het plan noemt het'
+        Assert-Equal 0 @($planWorld.Calls).Count 'een plan wijzigt niets'
+
+        # Staat alles al aan, dan verandert er niets. Faalt het aanzetten, dan is dat een waarschuwing en gaat de run door; een controle op aanmelden die niet te lezen is, blijft ongemoeid.
+        $already = New-World @{ EventLogs = @{ 'Microsoft-Windows-TaskScheduler/Operational' = [pscustomobject]@{ Name = 'Microsoft-Windows-TaskScheduler/Operational'; Enabled = $true } } }
+        $alreadyRun = Invoke-Capture -Case (New-Case 'logboek-al-aan') -World $already -Apply -Extra $lab
+        Assert-Equal 0 $alreadyRun.Exit 'alles stond al aan'
+        Assert-Equal 0 @($already.Calls | Where-Object { $_ -like 'SetEventLogEnabled*' -or $_ -like 'SetAuditLogon*' }).Count 'dan verandert er niets'
+        $fails = New-World @{ EventLogs = (& $logs); EventLogSetFails = $true; Audit = @{ Success = $false; Failure = $false; Text = 'No Auditing' }; AuditSetFails = $true }
+        $failsRun = Invoke-Capture -Case (New-Case 'logboek-mislukt') -World $fails -Apply -Extra $lab
+        Assert-Equal 0 $failsRun.Exit ('het aanzetten mislukt: de run gaat door: ' + $failsRun.Text)
+        $unreadable = New-World @{ EventLogs = (& $logs); AuditThrows = $true }
+        $unreadableRun = Invoke-Capture -Case (New-Case 'logboek-audit-onleesbaar') -World $unreadable -Apply -Extra $lab
+        Assert-Equal 0 $unreadableRun.Exit 'een controle op aanmelden die niet te lezen is, stopt de run niet'
+        Assert-Equal 0 @(Get-Calls $unreadable 'SetAuditLogon*').Count 'en wordt niet gewijzigd'
+        $unparsed = New-World @{ Audit = @{ Success = $null; Failure = $null; Text = 'Geslaagd en mislukt' } }
+        $unparsedRun = Invoke-Capture -Case (New-Case 'logboek-audit-taal') -World $unparsed -Apply -Extra $lab
+        Assert-Equal 0 $unparsedRun.Exit 'een tekst die niet wordt herkend'
+        Assert-Equal 0 @(Get-Calls $unparsed 'SetAuditLogon*').Count 'laat de instelling ongemoeid'
+
+        # -TaskEventLog hoort bij de fase Capture.
+        $mark = Invoke-Capture -Case (New-Case 'logboek-mark') -World (New-World) -Apply -Extra @{ Phase = 'Mark'; TaskEventLog = $true }
+        Assert-MarkFailure $mark 'task-event-log-needs-capture' '-TaskEventLog bij de fase Mark'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: de fase Diagnose deel 6 toont de aanmelding en de taak (taak, accounts, LSA en Device Guard, rechten met namen, Administrators, auditpol, gebeurtenissen van de taak en Security) alleen lezen, zonder ID''s en binnen 3300 bytes' -Action {
+        $logName = 'Microsoft-Windows-TaskScheduler/Operational'
+        $now = (New-World).Now
+        $guid = '00000000-0000-0000-0000-000000000042'
+        $taskEvents = New-Object System.Collections.Generic.List[object]
+        foreach ($n in 1..14) {
+            [void] $taskEvents.Add([pscustomobject]@{ Time = $now.DateTime.AddMinutes(-1 * $n); Id = 100 + $n; Source = 'Microsoft-Windows-TaskScheduler'; Log = $logName; Level = 4; Text = ('Task Scheduler started "' + $guid + '" instance of the "\RISE Sysprep" task for user "TESTPC\rise-sysprep" gebeurtenis ' + $n + ' ' + ('x' * 150)) })
+        }
+        [void] $taskEvents.Add([pscustomobject]@{ Time = $now.DateTime.AddSeconds(-5); Id = 200; Source = 'Microsoft-Windows-TaskScheduler'; Log = $logName; Level = 4; Text = 'Task Scheduler launched action in instance of "\Microsoft\Windows\Defrag\ScheduledDefrag"' })
+        $builtinSid = 'S-1-5-21-1111111111-2222222222-3333333333-500'
+        $security = @(
+            [pscustomobject]@{ Time = $now.DateTime.AddMinutes(-2); Id = 4625; User = $accountName; LogonType = '4'; Status = '0xc000006d'; SubStatus = '0xc000006a'; FailureReason = '%%2313' },
+            [pscustomobject]@{ Time = $now.DateTime.AddMinutes(-3); Id = 4624; User = $accountName; LogonType = '5'; Status = ''; SubStatus = ''; FailureReason = '' },
+            [pscustomobject]@{ Time = $now.DateTime.AddMinutes(-4); Id = 4648; User = 'anderegebruiker'; LogonType = ''; Status = ''; SubStatus = ''; FailureReason = '' })
+        $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa|'
+        $guard = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard|'
+        $world = New-World @{
+            Events = @{ $logName = $taskEvents.ToArray() }
+            EventLogs = @{ $logName = [pscustomobject]@{ Name = $logName; Enabled = $false } }
+            SecurityLogons = $security
+            Audit = @{ Success = $true; Failure = $false; Text = 'Success' }
+            Rights = @{ SeBatchLogonRight = @('*S-1-5-32-544', '*S-1-5-32-551', '*S-1-5-32-559'); SeInteractiveLogonRight = @('*S-1-5-32-544', 'Guest'); SeDenyInteractiveLogonRight = @('*S-1-5-21-1111111111-2222222222-3333333333-501'); SeNetworkLogonRight = @('*S-1-1-0', '*S-1-5-11') }
+            Account = @{ Name = $accountName; Sid = $accountSid }
+            BuiltinAdmin = @{ Name = 'beheerder-xyz'; Sid = $builtinSid; Enabled = $true }
+            GroupMembers = @('TESTPC\Administrator', 'TESTPC\beheerder-xyz')
+            RegistryValues = @{ ($lsa + 'DisableDomainCreds') = 1; ($lsa + 'RunAsPPL') = 2; ($guard + 'EnableVirtualizationBasedSecurity') = 1; 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\CredentialGuard|Enabled' = 1 }
+            DeviceGuard = [pscustomobject]@{ Configured = @(1, 2); Running = @(1); Status = 2 }
+        }
+        $case = New-Case 'diagnose-6'
+        $before = Get-Tree $case.Directory
+        $six = Invoke-DiagnoseRun $case $world 6
+        Assert-Equal 0 $six.Exit ('deel 6: ' + $six.Text)
+        Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":6}' $six.Last 'de resultaatregel van deel 6'
+        Assert-True ((Get-OutputBytes $six) -le 3300) ('deel 6 is hoogstens 3300 bytes: ' + (Get-OutputBytes $six))
+        foreach ($line in $six.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line) }
+        Assert-True ($six.Lines[0] -cmatch '^DEEL 6/6: aanmelding en taak \([0-9]{2}:[0-9]{2}:[0-9]{2}\)$') ('de kop: ' + $six.Lines[0])
+        Assert-True ($six.Lines -contains 'TAAKINFO: de taak RISE Sysprep bestaat niet (meer)') 'de taak is er niet meer in een latere diagnose'
+        Assert-True ($six.Lines -contains 'ACCOUNT rise-sysprep: Enabled ja, PasswordExpires nooit, PasswordRequired ja, UserMayChangePassword nee, AccountExpires nooit, PasswordLastSet 2026-12-22 11:59') 'de vlaggen van het tijdelijke account'
+        Assert-True ($six.Lines -contains 'ACCOUNT beheerder-xyz: Enabled ja, PasswordExpires 2027-02-01 10:00, PasswordRequired ja, UserMayChangePassword ja, AccountExpires nooit, PasswordLastSet 2026-12-01 09:30') 'en van het ingebouwde beheerdersaccount (op de SID gevonden)'
+        Assert-True ($six.Lines -contains 'LSA: DisableDomainCreds=1 LsaCfgFlags=afwezig RunAsPPL=2 RunAsPPLBoot=afwezig LimitBlankPasswordUse=afwezig NoLMHash=afwezig ForceGuest=afwezig') 'de waarden onder Control\Lsa, als naam=waarde of afwezig'
+        Assert-True ($six.Lines -contains 'DEVICEGUARD: EnableVirtualizationBasedSecurity=1 RequirePlatformSecurityFeatures=afwezig CredentialGuard.Enabled=1') 'de waarden onder DeviceGuard en Scenarios\CredentialGuard'
+        Assert-True ($six.Lines -contains 'Win32_DeviceGuard: SecurityServicesConfigured=1,2 SecurityServicesRunning=1 VirtualizationBasedSecurityStatus=2') 'Win32_DeviceGuard'
+        Assert-True ($six.Lines -contains 'RECHT Batch: Administrators, Backup Operators, Performance Log Users') 'het recht SeBatchLogonRight met namen in plaats van SID''s'
+        Assert-True ($six.Lines -contains 'RECHT DenyBatch: -') 'een recht zonder leden'
+        Assert-True ($six.Lines -contains 'RECHT Interactive: Administrators, Guest') 'een naam blijft een naam'
+        Assert-True ($six.Lines -contains 'RECHT DenyInteractive: <sid>') 'een SID die Windows niet kent, is gemaskeerd'
+        Assert-True ($six.Lines -contains 'RECHT Network: Everyone, Authenticated Users') 'het voorvoegsel NT AUTHORITY valt weg'
+        Assert-True ($six.Lines -contains 'RECHT DenyNetwork: -') 'ook het weigerrecht voor het netwerk staat erbij'
+        Assert-True ($six.Lines -contains 'LOGONPROBE: niet uitgevoerd in de fase Diagnose (alleen lezen: geen wachtwoord, geen account); de proef staat in de uitvoer van het laboratorium en van een mislukte Capture') 'de LOGONPROBE kan in deze fase niet en zegt waarom'
+        Assert-Equal 0 @($world.ProbeCalls).Count 'er is geen LogonUser gedaan: de fase wijzigt niets en heeft geen wachtwoord'
+        Assert-True ($six.Lines -contains 'ADMINS: TESTPC\Administrator, TESTPC\beheerder-xyz') 'de leden van Administrators'
+        Assert-True ($six.Lines -contains 'AUDIT Logon: Success') 'de controle op aanmelden'
+        Assert-True ($six.Text -match 'LOGBOEK Taken: Microsoft-Windows-TaskScheduler/Operational staat uit; de laatste 10 gebeurtenissen van de taak RISE Sysprep \(laatste 60 minuten\)') 'het logboek van de Taakplanner (uit, maar wel gelezen)'
+        $taskLines = @($six.Lines | Where-Object { $_.StartsWith('TAAKEV ') })
+        Assert-Equal 10 $taskLines.Count 'de laatste 10 gebeurtenissen van de taak, de ene van een andere taak niet'
+        Assert-True ($taskLines[0] -cmatch '^TAAKEV 11:59:00 101 n4: Task Scheduler started "<guid>" instance of the "\\RISE Sysprep" task for user "TESTPC\\rise-sysprep" gebeurtenis 1 ') ('de nieuwste eerst, met ID en niveau, GUID gemaskeerd: ' + $taskLines[0])
+        foreach ($line in $taskLines) { Assert-True ($line.Length -ge 80 -and $line.Length -le 175) ('een gebeurtenis is niet korter dan 80 en niet langer dan 140 tekens tekst: ' + $line.Length) }
+        Assert-True ($six.Text -notmatch 'ScheduledDefrag') 'een gebeurtenis van een andere taak telt niet'
+        Assert-True ($six.Lines -contains ('SEC: Security 4624, 4625 en 4648 van de laatste 10 minuten voor ' + $accountName + ', beheerder-xyz: 2 gebeurtenis(sen)')) ('Security: voor de twee accounts, de gebeurtenis van een andere gebruiker niet: ' + (@($six.Lines | Where-Object { $_.StartsWith('SEC') }) -join ' | '))
+        Assert-True ($six.Lines -contains 'SEC 11:58:00 4625 rise-sysprep LogonType=4 Status=0xc000006d SubStatus=0xc000006a FailureReason=%%2313') 'een mislukte aanmelding met LogonType, Status, SubStatus en FailureReason'
+        Assert-True ($six.Lines -contains 'SEC 11:57:00 4624 rise-sysprep LogonType=5') 'een geslaagde aanmelding met alleen de velden die er zijn'
+        Assert-True ($six.Text -notmatch 'anderegebruiker') 'de gebeurtenis van een andere gebruiker is niet getoond'
+        Assert-True ($six.Text -notmatch 'S-1-5-21|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') 'geen SID en geen GUID in de uitvoer'
+        $securityCall = @($world.SecurityCalls)[0]
+        Assert-Equal 'rise-sysprep,beheerder-xyz' (@($securityCall.Users) -join ',') 'de gebruikers: het tijdelijke account en het ingebouwde beheerdersaccount'
+        Assert-Equal 10 ([int] ($world.Now.UtcDateTime - [DateTime] $securityCall.SinceUtc).TotalMinutes) 'Security: de laatste 10 minuten'
+        Assert-Equal 6 $securityCall.Max 'Security: hoogstens 6'
+        $taskCall = @($world.EventCalls | Where-Object { $_.Key -eq $logName })[0]
+        Assert-Equal 60 ([int] ($world.Now.UtcDateTime - [DateTime] $taskCall.SinceUtc).TotalMinutes) 'de Taakplanner: de laatste 60 minuten'
+        Assert-TreeUnchanged $before $case.Directory 'deel 6'
+        Assert-Equal 0 @($world.Calls).Count 'alleen lezen: geen logboek aangezet, niets gewijzigd'
+
+        # Elke bron die niet te lezen is, geeft een regel en het deel gaat door.
+        $broken = New-World @{ TaskDetailThrows = $true; AuditThrows = $true; SecurityThrows = $true; GroupMembersThrow = $true; RightsThrow = $true; DeviceGuardThrows = $true; EventsThrow = @($logName)
+            EventLogs = @{ $logName = [pscustomobject]@{ Name = $logName; Enabled = $true } }; Tasks = @{ 'RISE Sysprep' = 'Ready'; 'RISE First Boot' = 'Ready' } }
+        $brokenRun = Invoke-DiagnoseRun (New-Case 'diagnose-6-kapot') $broken 6
+        Assert-Equal 0 $brokenRun.Exit ('bronnen die niet te lezen zijn stoppen deel 6 niet: ' + $brokenRun.Text)
+        Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":6}' $brokenRun.Last 'de resultaatregel'
+        foreach ($pattern in 'TAAKINFO: niet te lezen \(RuntimeException: Taakplanner kapot\)', 'RECHTEN: niet te lezen \(RuntimeException: secedit kapot\)', 'ADMINS: niet te lezen \(RuntimeException: net kapot\)', 'AUDIT Logon: niet te lezen \(RuntimeException: auditpol kapot\)', 'SEC: niet te lezen \(RuntimeException: Security-logboek kapot\)',
+            'Win32_DeviceGuard: niet te lezen \(RuntimeException: WMI kapot\)', 'TAAKEV: niet te lezen \(RuntimeException: logboek kapot\)') {
+            Assert-True ($brokenRun.Text -match $pattern) ('de reden staat erbij, met het type en de melding: ' + $pattern)
+        }
+        Assert-True ($brokenRun.Text -match 'LSA: DisableDomainCreds=afwezig') 'de registerwaarden zijn er wel'
+
+        # Alles lang: het deel blijft onder 3300 bytes en de vaste regels blijven staan.
+        $members = @(1..40 | ForEach-Object { 'TESTPC\gebruiker-met-een-lange-naam-' + $_ })
+        $many = New-World @{
+            Events = @{ $logName = $taskEvents.ToArray() }; EventLogs = @{ $logName = [pscustomobject]@{ Name = $logName; Enabled = $true } }
+            SecurityLogons = @(1..9 | ForEach-Object { [pscustomobject]@{ Time = $now.DateTime.AddMinutes(-1 * $_); Id = 4625; User = $accountName; LogonType = '4'; Status = '0xc000006d'; SubStatus = '0xc000006a'; FailureReason = '%%2313' } })
+            Rights = @{ SeBatchLogonRight = $members; SeDenyBatchLogonRight = $members; SeInteractiveLogonRight = $members; SeDenyInteractiveLogonRight = $members; SeNetworkLogonRight = $members; SeDenyNetworkLogonRight = $members }
+            Account = @{ Name = $accountName; Sid = $accountSid }; BuiltinAdmin = @{ Name = 'beheerder-xyz'; Sid = $builtinSid; Enabled = $true }; GroupMembers = $members
+        }
+        $manyRun = Invoke-DiagnoseRun (New-Case 'diagnose-6-veel') $many 6
+        Assert-Equal 0 $manyRun.Exit 'veel en lange regels'
+        Assert-True ((Get-OutputBytes $manyRun) -le 3300) ('toch hoogstens 3300 bytes: ' + (Get-OutputBytes $manyRun))
+        Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":6}' $manyRun.Last 'de resultaatregel'
+        Assert-True ($manyRun.Text -match 'RECHT Batch: ' -and $manyRun.Text -match 'ADMINS: ') 'de vaste regels blijven staan'
+        Assert-True (@($manyRun.Lines | Where-Object { $_.StartsWith('TAAKEV ') }).Count -ge 3) 'en zoveel gebeurtenissen als passen'
+        foreach ($line in $manyRun.Lines) { Assert-True ($line.Length -le 240) ('hoogstens 240 tekens per regel: ' + $line.Length) }
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: strategie TaskS4U: een taak als het tijdelijke account met logontype S4U, het wachtwoord gaat bij het registreren mee en staat nergens in de uitvoer' -Action {
+        $case = New-Case 'lab-s4u'
+        $world = New-World
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'TaskS4U' }
+        Assert-Equal 0 $run.Exit ('TaskS4U: ' + $run.Text)
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"TaskS4U","lab":true}') $run.Last 'de laatste regel noemt de strategie'
+        Assert-Equal 'RISE capture-laboratorium (UITVOEREN, strategie TaskS4U)' $run.Lines[0] 'de eerste regel'
+        Assert-True ($run.Text -match 'STRATEGIE TaskS4U: een taak als het tijdelijke account met logontype S4U') 'de strategie wordt toegelicht'
+        Assert-Equal 'S4U' ([string] $world.RegisterLogonTypes[0]) 'de taak is met logontype S4U geregistreerd'
+        Assert-True (([string] $world.Registered['RISE Sysprep']).Contains('<LogonType>S4U</LogonType>')) 'ook in de XML'
+        Assert-True ($world.RegisterPasswords[0] -ceq $world.CreatePasswords[0]) 'het wachtwoord gaat bij het registreren mee (de Taakplanner vraagt erom voor een ander account)'
+        $calls = @($world.Calls | Where-Object { $_ -notlike 'RemoveProfile*' })
+        Assert-Equal 'StopService wuauserv,StopService usosvc,SetRegistryValue AutoDownload=2,ResetWinHttpProxy,CreateAccount rise-sysprep,RegisterTask RISE Sysprep TESTPC,StartTask RISE Sysprep,UnregisterTask RISE Sysprep,RemoveAccount rise-sysprep'.Replace('TESTPC', $fullAccount) ($calls -join ',') 'de volgorde van een taakstrategie'
+        Assert-True ($run.Text -match 'TAAKINFO RISE Sysprep: LogonType=S4U RunLevel=Highest') 'het laboratorium toont de gegevens van de taak, ook na een succes'
+        Assert-True ($run.Text -match 'PROFIEL rise-sysprep: ') 'en het profiel van het account'
+        Assert-Equal 0 @(Get-Calls $world 'StartProcessAs*').Count 'geen proces gestart'
+        Assert-NoSecret $run $world $case 'TaskS4U'
+        # De LOGONPROBE staat bij het begin van de strategie (voor de taak wordt geregistreerd), voor het account van de run, met het wachtwoord van dat account (alleen naar de
+        # provider). Per type: gelukt, de foutcode decimaal en hex, en de duur; de rechten staan in dezelfde melding.
+        Assert-Equal 1 @($world.ProbeCalls).Count 'een LogonUser-proef'
+        Assert-Equal $fullAccount ([string] $world.ProbeCalls[0].UserName) 'voor het tijdelijke account'
+        Assert-True ($world.ProbeCalls[0].Secret -ceq $world.CreatePasswords[0]) 'met het wachtwoord van het account'
+        Assert-Equal 1 $world.ProbeCountAtRegister 'de proef is gedaan voor de taak werd geregistreerd'
+        Assert-True ($run.Lines -contains 'LOGONPROBE rise-sysprep: BATCH ja 0/0x0 12 ms, INTERACTIVE ja 0/0x0 9 ms, NETWORK ja 0/0x0 8 ms') 'per type: gelukt, foutcode (decimaal en hex) en duur'
+        Assert-True ($run.Lines -contains 'LOGONPROBE rechten (secedit): Batch=Performance Log Users,Backup Operators,Administrators; Interactive=-') 'de rechten Batch en Interactive in dezelfde melding'
+        Assert-True ($run.Lines -contains 'LOGONPROBE rechten (secedit): DenyBatch=-; DenyInteractive=-; DenyNetwork=-; rise-sysprep lid van Administrators: nee') 'en de weigerrechten en het lidmaatschap van Administrators'
+        # Zonder -Strategy TaskS4U geeft -TaskLogonType het logontype; de strategie wint van -TaskLogonType.
+        $override = New-World
+        [void] (Invoke-Capture -Case (New-Case 'lab-s4u-voorrang') -World $override -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'TaskS4U'; TaskLogonType = 'Password' })
+        Assert-Equal 'S4U' ([string] $override.RegisterLogonTypes[0]) 'de strategie bepaalt het logontype'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: strategie StartProcess: zonder taak, LogonUser en CreateProcessAsUser als het tijdelijke account vanuit deze sessie, alles van het proces gesloten voor het account weg gaat; een fout (de Win32-foutcode) staat volledig bij de resultaatregel, zonder wachtwoord' -Action {
+        $profilePath = Join-Path (Join-Path 'C:\' 'Users') $accountName
+        $case = New-Case 'lab-startprocess'
+        $world = New-World @{ RunSeconds = 40; EndSeconds = 10; CreatesProfile = $true; ProfilePath = $profilePath }
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'StartProcess' }
+        Assert-Equal 0 $run.Exit ('StartProcess: ' + $run.Text)
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"StartProcess","lab":true}') $run.Last 'de laatste regel'
+        $calls = @($world.Calls | Where-Object { $_ -notlike 'RemoveProfile*' })
+        Assert-Equal ('StopService wuauserv,StopService usosvc,SetRegistryValue AutoDownload=2,ResetWinHttpProxy,CreateAccount rise-sysprep,StartProcessAs ' + $fullAccount + ',CloseStartedProcess,RemoveAccount rise-sysprep') ($calls -join ',') 'geen taak: alleen het proces, daarna alles van het proces gesloten voor het account verdwijnt'
+        Assert-Equal 0 @(Get-Calls $world 'RegisterTask*').Count 'er is geen taak geregistreerd'
+        Assert-True $world.StartedClosed 'het proces, het geladen profiel en het token zijn gesloten'
+        Assert-Equal (Join-Path $case.Windows 'System32\Sysprep\sysprep.exe') $world.Started.FilePath 'het programma'
+        Assert-Equal '/oobe /generalize /quiet /quit' $world.Started.Arguments 'dezelfde argumenten als de andere strategieen'
+        Assert-Equal (Join-Path $case.Windows 'System32\Sysprep') $world.Started.WorkingDirectory 'de werkmap is de Sysprep-map'
+        Assert-Equal $fullAccount $world.Started.UserName 'als het tijdelijke account'
+        Assert-True ($world.StartPasswords[0] -ceq $world.CreatePasswords[0]) 'met het wachtwoord van het account'
+        Assert-Equal 1 $world.ProbeCountAtStart 'de LOGONPROBE is gedaan voor het proces werd gestart'
+        Assert-Equal $fullAccount ([string] $world.ProbeCalls[0].UserName) 'voor het account dat het proces gebruikt'
+        Assert-True ($run.Text -match 'OK: sysprep gestart met LogonUser en CreateProcessAsUser als .* \(werkmap ') 'de uitvoer noemt de aanroep (niet Start-Process -Credential)'
+        Assert-True ($run.Text -notmatch 'Start-Process -Credential .* -LoadUserProfile') 'er staat geen Start-Process -Credential in de uitvoer van de aanroep'
+        Assert-True ($run.Text -match 'OK: ImageState is IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE en het proces en sysprep zijn geeindigd met resultaat 0') 'het proces is geeindigd met 0'
+        Assert-True (@($world.StatusLines | Where-Object { $_ -match ', taak Running/-, sysprep-proces 1 ' }).Count -ge 1 -and @($world.StatusLines | Where-Object { $_ -match ', taak Exited/0x0, ' }).Count -ge 0) 'de statusregel toont het gestarte proces als taak Running'
+        # De aantekeningen van de start (welk logontype, het token, het profiel, poging 1) en wat het sluiten opleverde, staan bij de resultaatregel: na de aanmelding, voor de rest.
+        foreach ($note in 'LogonUser BATCH gelukt in 5 ms', 'token: verhoogd ja (type Full), integriteit High (12288)', 'profiel geladen (LoadUserProfile)', 'poging 1 (CreateProcessAsUser met lpDesktop leeg): proces 4242 gestart', 'profiel ontladen (UnloadUserProfile)') {
+            Assert-True ($run.Lines -contains ('STARTPROC: ' + $note)) ('de aantekening: ' + $note)
+        }
+        Assert-True ((Get-LineIndex $run 'AANMELDING (in het kort') -lt (Get-LineIndex $run 'STARTPROC: LogonUser BATCH gelukt') -and (Get-LineIndex $run 'STARTPROC: profiel ontladen') -lt ($run.Lines.Count - 1)) 'de aantekeningen staan na de aanmelding en voor de resultaatregel'
+        Assert-NoSecret $run $world $case 'StartProcess'
+
+        # Een fout van Windows: LogonUser weigert beide logontypes met 1385. De volledige tekst met de Win32-foutcode staat erin, het wachtwoord niet, en account en profiel zijn opgeruimd.
+        $failCase = New-Case 'lab-startprocess-1385'
+        $failWorld = New-World @{ StartProcessFails = $true }
+        $failRun = Invoke-Capture -Case $failCase -World $failWorld -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'StartProcess' }
+        Assert-LabFailure $failRun 'process-start-failed' 'StartProcess' 'het starten van het proces mislukt'
+        $errorText = (@($failRun.Lines | Where-Object { $_.StartsWith('STARTFOUT: ') } | ForEach-Object { $_.Substring(11) }) -join '')
+        Assert-True ($errorText.Contains('InvalidOperationException: de aanmelding mislukte') -and $errorText.Contains('Win32Exception: LogonUser mislukte voor BATCH en INTERACTIVE') -and $errorText.Contains('(NativeErrorCode 1385)')) ('de volledige tekst, met de NativeErrorCode: ' + $errorText)
+        Assert-True ($errorText.Contains('***')) 'het wachtwoord in de foutmelding is vervangen'
+        Assert-True ($failRun.Text -match 'FOUT: het proces als .* starten \(LogonUser en CreateProcessAsUser\) mislukte, de volledige tekst:') 'de kop'
+        Assert-True ($failRun.Lines -contains 'STARTPROC: LogonUser BATCH mislukte: 1385 (0x569) na 8 ms: Logon failure: the user has not been granted the requested logon type at this machine') 'de aantekening noemt het logontype dat mislukte, met de foutcode decimaal en hex'
+        Assert-True ($failRun.Text -match 'LOGONPROBE rise-sysprep: BATCH ja') 'de LOGONPROBE staat in de uitvoer (de proef zelf is hier gelukt)'
+        Assert-True ($null -eq $failWorld.Account) 'het account is opgeruimd'
+        Assert-True ($failRun.Text -match 'AANMELDING \(in het kort') 'ook bij een mislukte start staat de aanmelding in de uitvoer'
+        Assert-Equal 0 @(Get-Calls $failWorld 'StartTask*').Count 'er is geen taak gestart'
+        Assert-Equal 1 @(Get-Calls $failWorld 'CloseStartedProcess').Count 'ook na een mislukte start wordt er opgeruimd (de provider sluit wat er open was)'
+        Assert-True ((Get-LineIndex $failRun 'STARTFOUT: ') -gt (Get-LineIndex $failRun 'AANMELDING (in het kort')) 'de foutmelding staat na de aanmelding, bij de resultaatregel'
+        Assert-NoSecret $failRun $failWorld $failCase 'StartProcess (fout)'
+
+        # Een proces dat eindigt met een foutcode (hier 0xC0000142): direct sysprep-failed, met de code in hex. Een proces dat blijft draaien: timeout, en het wordt gestopt.
+        $exit = New-World @{ Outcome = 'fail'; RunSeconds = 5; FailResult = 3221225794 }
+        $exitRun = Invoke-Capture -Case (New-Case 'lab-startprocess-exit') -World $exit -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'StartProcess' }
+        Assert-LabFailure $exitRun 'sysprep-failed' 'StartProcess' 'het proces eindigt met een foutcode'
+        Assert-True ($exitRun.Text -match 'SYSPREP: het gestarte proces is geeindigd met resultaat 0xc0000142 zonder dat ImageState is bereikt') 'de afsluitcode in hex'
+        # Een afsluitcode die Windows niet geeft (GetExitCodeProcess faalt): het proces is wel geeindigd, dus sysprep-failed met onleesbaar, geen stilzwijgende 0.
+        $unreadable = New-World @{ Outcome = 'fail'; RunSeconds = 5; FailResult = $null }
+        $unreadableRun = Invoke-Capture -Case (New-Case 'lab-startprocess-onleesbaar') -World $unreadable -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'StartProcess' }
+        Assert-LabFailure $unreadableRun 'sysprep-failed' 'StartProcess' 'een afsluitcode die niet te lezen is'
+        Assert-True ($unreadableRun.Text -match 'SYSPREP: het gestarte proces is geeindigd met resultaat onleesbaar zonder dat ImageState is bereikt') 'onleesbaar en niet 0'
+        $hang = New-World @{ Outcome = 'hang' }
+        $hangRun = Invoke-Capture -Case (New-Case 'lab-startprocess-hangt') -World $hang -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'StartProcess'; SysprepTimeoutSeconds = 120 }
+        Assert-LabFailure $hangRun 'sysprep-timeout' 'StartProcess' 'het proces hangt'
+        Assert-Equal 1 @(Get-Calls $hang 'StopSysprepProcesses*').Count 'het proces dat nog draait, is gestopt voor het account verdwijnt'
+        Assert-True ($hangRun.Text -match 'LAB: het gestarte sysprep-proces draaide nog en is gestopt met taskkill /F /T') 'de uitvoer meldt het'
+        # Een proces dat er niet is (geen sysprep-proces en geen logboeken) is niet gestart.
+        $invisible = New-World @{ Outcome = 'hang'; StartProcessInvisible = $true }
+        $invisibleBefore = $invisible.Now
+        $invisibleRun = Invoke-Capture -Case (New-Case 'lab-startprocess-onzichtbaar') -World $invisible -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'StartProcess' }
+        Assert-LabFailure $invisibleRun 'sysprep-not-started' 'StartProcess' 'er is geen sysprep-proces'
+        Assert-True ($invisibleRun.Text -match 'staat het gestarte proces op Running \(resultaat onleesbaar\) zonder sysprep-proces') 'de uitvoer noemt het proces'
+        Assert-True ((($invisible.Now - $invisibleBefore).TotalSeconds) -le 70) 'na de grens van 60 seconden'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: de strategieen TaskBuiltinAdmin en StartProcessBuiltinAdmin gebruiken het ingebouwde beheerdersaccount (RID 500, op de SID gevonden), zetten een nieuw wachtwoord, schakelen het zo nodig in en laten het staan' -Action {
+        $builtinSid = 'S-1-5-21-1111111111-2222222222-3333333333-500'
+        $builtinName = 'beheerder-xyz'
+        $builtinAccount = $env:COMPUTERNAME + '\' + $builtinName
+        $profilePath = Join-Path (Join-Path 'C:\' 'Users') $builtinName
+        $lab = @{ Lab = $true; WeggegooideVm = $true }
+
+        $case = New-Case 'lab-builtin-taak'
+        $world = New-World @{ BuiltinAdmin = @{ Name = $builtinName; Sid = $builtinSid; Enabled = $false }; CreatesProfile = $true; ProfilePath = $profilePath }
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra ($lab + @{ Strategy = 'TaskBuiltinAdmin' })
+        Assert-Equal 0 $run.Exit ('TaskBuiltinAdmin: ' + $run.Text)
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"TaskBuiltinAdmin","lab":true}') $run.Last 'de laatste regel'
+        $calls = @($world.Calls | Where-Object { $_ -notlike 'RemoveProfile*' })
+        Assert-Equal ('StopService wuauserv,StopService usosvc,SetRegistryValue AutoDownload=2,ResetWinHttpProxy,SetAccountPassword ' + $builtinName + ',EnableAccount ' + $builtinName + ',RegisterTask RISE Sysprep ' + $builtinAccount + ',StartTask RISE Sysprep,UnregisterTask RISE Sysprep') ($calls -join ',') 'nieuw wachtwoord, ingeschakeld omdat het uit stond, taak als dat account, geen account gemaakt of verwijderd'
+        Assert-Equal 'Password' ([string] $world.RegisterLogonTypes[0]) 'met logontype Password'
+        Assert-True ($world.RegisterPasswords[0] -ceq $world.BuiltinPasswords[0]) 'het nieuwe wachtwoord gaat naar de taak'
+        Assert-Equal 0 $world.CreatePasswords.Count 'er is geen tijdelijk account gemaakt'
+        Assert-True ($null -ne $world.BuiltinAdmin -and $world.BuiltinAdmin.Enabled) 'het account blijft staan, nu ingeschakeld'
+        Assert-True ($run.Text.Contains('OK: het ingebouwde beheerdersaccount (RID 500) is ' + $builtinName + ' (was ingeschakeld: nee); nieuw willekeurig wachtwoord gezet, niet getoond; het account blijft staan')) 'de uitvoer noemt het account (op de SID gevonden) en dat het blijft'
+        Assert-True ($run.Text.Contains('PROFIEL ' + $builtinName + ': geladen')) 'het profiel dat ontstond, staat in de uitvoer'
+        Assert-True ($run.Text.Contains($profilePath)) 'met het pad'
+        Assert-True ($run.Text -match ('ACCOUNT ' + [regex]::Escape($builtinName) + ': Enabled ja')) 'en de vlaggen van dat account'
+        Assert-NoSecret $run $world $case 'TaskBuiltinAdmin'
+        # De LOGONPROBE is voor het ingebouwde account, met het nieuwe wachtwoord, en gedaan voor de taak werd geregistreerd.
+        Assert-Equal 1 @($world.ProbeCalls).Count 'een LogonUser-proef'
+        Assert-Equal $builtinAccount ([string] $world.ProbeCalls[0].UserName) 'voor het ingebouwde beheerdersaccount'
+        Assert-True ($world.ProbeCalls[0].Secret -ceq $world.BuiltinPasswords[0]) 'met het nieuwe wachtwoord'
+        Assert-Equal 1 $world.ProbeCountAtRegister 'voor de taak werd geregistreerd'
+        Assert-True ($run.Text -match ('LOGONPROBE ' + [regex]::Escape($builtinName) + ': BATCH ja 0/0x0 12 ms')) 'de regel noemt het account (op de SID gevonden)'
+
+        # Staat het account al aan, dan wordt het niet opnieuw ingeschakeld.
+        $enabled = New-World @{ BuiltinAdmin = @{ Name = $builtinName; Sid = $builtinSid; Enabled = $true } }
+        Assert-Equal 0 (Invoke-Capture -Case (New-Case 'lab-builtin-aan') -World $enabled -Apply -Extra ($lab + @{ Strategy = 'TaskBuiltinAdmin' })).Exit 'een account dat al aan staat'
+        Assert-Equal 0 @(Get-Calls $enabled 'EnableAccount*').Count 'wordt niet opnieuw ingeschakeld'
+
+        # Zonder taak: LogonUser en CreateProcessAsUser als het ingebouwde account.
+        $processCase = New-Case 'lab-builtin-proces'
+        $processWorld = New-World @{ BuiltinAdmin = @{ Name = $builtinName; Sid = $builtinSid; Enabled = $true }; RunSeconds = 40; EndSeconds = 10 }
+        $processRun = Invoke-Capture -Case $processCase -World $processWorld -Apply -Extra ($lab + @{ Strategy = 'StartProcessBuiltinAdmin' })
+        Assert-Equal 0 $processRun.Exit ('StartProcessBuiltinAdmin: ' + $processRun.Text)
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"StartProcessBuiltinAdmin","lab":true}') $processRun.Last 'de laatste regel'
+        $processCalls = @($processWorld.Calls | Where-Object { $_ -notlike 'RemoveProfile*' })
+        Assert-Equal ('StopService wuauserv,StopService usosvc,SetRegistryValue AutoDownload=2,ResetWinHttpProxy,SetAccountPassword ' + $builtinName + ',StartProcessAs ' + $builtinAccount + ',CloseStartedProcess') ($processCalls -join ',') 'geen taak, geen account gemaakt of verwijderd, wel alles van het proces gesloten'
+        Assert-Equal $builtinAccount $processWorld.Started.UserName 'het proces draait als het ingebouwde account'
+        Assert-True ($processWorld.StartPasswords[0] -ceq $processWorld.BuiltinPasswords[0]) 'met het nieuwe wachtwoord'
+        Assert-Equal 1 $processWorld.ProbeCountAtStart 'de LOGONPROBE is gedaan voor het proces werd gestart'
+        Assert-Equal $builtinAccount ([string] $processWorld.ProbeCalls[0].UserName) 'voor het ingebouwde account'
+        Assert-NoSecret $processRun $processWorld $processCase 'StartProcessBuiltinAdmin'
+
+        # Geen account met RID 500, een account dat niet te wijzigen is: duidelijke codes, niets gemaakt.
+        $missing = New-World
+        $missingRun = Invoke-Capture -Case (New-Case 'lab-builtin-weg') -World $missing -Apply -Extra ($lab + @{ Strategy = 'TaskBuiltinAdmin' })
+        Assert-LabFailure $missingRun 'builtin-admin-missing' 'TaskBuiltinAdmin' 'er is geen account met RID 500'
+        Assert-Equal 0 @(Get-Calls $missing 'RegisterTask*').Count 'dan ook geen taak'
+        $locked = New-World @{ BuiltinAdmin = @{ Name = $builtinName; Sid = $builtinSid; Enabled = $true }; BuiltinSetFails = $true }
+        Assert-LabFailure (Invoke-Capture -Case (New-Case 'lab-builtin-vast') -World $locked -Apply -Extra ($lab + @{ Strategy = 'StartProcessBuiltinAdmin' })) 'builtin-admin-failed' 'StartProcessBuiltinAdmin' 'het wachtwoord zetten mislukt'
+        Assert-Equal 0 @(Get-Calls $locked 'StartProcessAs*').Count 'dan start er geen proces'
+
+        # Het ingebouwde account wordt op de SID gevonden en nooit op de naam: de code kent het patroon van de SID en geen vaste naam.
+        $source = [IO.File]::ReadAllText($captureScript)
+        Assert-True ($source.Contains("-cmatch '^S-1-5-21-[0-9-]+-500$'")) 'de provider zoekt op de SID (RID 500)'
+        Assert-True ($source -notmatch '(?i)risebuilder|Get-LocalUser\s+-Name\s+[''"]?Administrator') 'en kent geen vaste naam'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: de LOGONPROBE (LogonUser met BATCH, INTERACTIVE en NETWORK) wordt bij het begin van elke strategie met een account gedaan en staat bij de resultaatregel; in Capture alleen bij een mislukking (niet bij sysprep-still-running); elke foutcode, een hangende aanmelding en een proef die niet kan, geven een regel; nooit in de fase Diagnose' -Action {
+        $lab = @{ Lab = $true; WeggegooideVm = $true }
+
+        # Productie: een geslaagde Capture doet geen LogonUser en laadt de native hulpklasse dus niet.
+        $okCase = New-Case 'probe-productie-ok'
+        $okWorld = New-World
+        $okRun = Invoke-Capture -Case $okCase -World $okWorld -Apply
+        Assert-Equal 0 $okRun.Exit ('een geslaagde Capture: ' + $okRun.Text)
+        Assert-Equal 0 @($okWorld.ProbeCalls).Count 'geen LOGONPROBE bij een geslaagde Capture'
+        Assert-True ($okRun.Text -notmatch 'LOGONPROBE') 'ook niet in de uitvoer'
+
+        # Productie: bij een mislukking (sysprep hangt) staat de proef in de uitvoer, gedaan voor de opruiming (het account en het wachtwoord bestaan nog).
+        $hangCase = New-Case 'probe-productie-hangt'
+        $hangWorld = New-World @{ Outcome = 'hang'; ProcessSeconds = 5000; GroupMembers = @('TESTPC\Administrator', ('TESTPC\' + $accountName)) }
+        $hangRun = Invoke-Capture -Case $hangCase -World $hangWorld -Apply -Extra @{ SysprepTimeoutSeconds = 120 }
+        Assert-Failure $hangRun 'sysprep-timeout' 'sysprep hangt'
+        Assert-Equal 1 @($hangWorld.ProbeCalls).Count 'een LOGONPROBE bij de mislukking'
+        Assert-Equal $fullAccount ([string] $hangWorld.ProbeCalls[0].UserName) 'voor het tijdelijke account'
+        Assert-True ($hangWorld.ProbeCalls[0].Secret -ceq $hangWorld.CreatePasswords[0]) 'met het wachtwoord dat het script maakte'
+        Assert-True ($hangRun.Lines -contains 'LOGONPROBE rise-sysprep: BATCH ja 0/0x0 12 ms, INTERACTIVE ja 0/0x0 9 ms, NETWORK ja 0/0x0 8 ms') 'de regel staat in de uitvoer'
+        Assert-True ($hangRun.Text -match 'rise-sysprep lid van Administrators: ja') 'het account is lid van Administrators (net localgroup)'
+        Assert-True ((Get-LineIndex $hangRun 'LOGONPROBE rise-sysprep:') -gt (Get-LineIndex $hangRun 'DIAG: PROC naam#id') -and (Get-LineIndex $hangRun 'LOGONPROBE rise-sysprep:') -lt ($hangRun.Lines.Count - 1)) 'de proef staat bij de resultaatregel, na de diagnose'
+        Assert-True ($null -eq $hangWorld.Account) 'het account is daarna opgeruimd: de proef is dus voor de opruiming gedaan'
+        Assert-NoSecret $hangRun $hangWorld $hangCase 'productie hangt'
+
+        # Productie: sysprep dat nog draait na ImageState wordt niet gestoord door aanmeldingen: geen proef.
+        $stillWorld = New-World @{ Outcome = 'still-running'; ProcessSeconds = 5000 }
+        $stillRun = Invoke-Capture -Case (New-Case 'probe-productie-still') -World $stillWorld -Apply
+        Assert-Failure $stillRun 'sysprep-still-running' 'sysprep draait nog'
+        Assert-Equal 0 @($stillWorld.ProbeCalls).Count 'geen proef terwijl sysprep nog draait'
+
+        # Laboratorium: elke foutcode staat erbij, decimaal en hex, met de tekst van Windows op een eigen regel; de run gaat door.
+        $failResults = @(
+            [pscustomobject]@{ Type = 'BATCH'; Ok = $false; Error = 1385; Ms = 31; Text = 'Logon failure: the user has not been granted the requested logon type at this machine' },
+            [pscustomobject]@{ Type = 'INTERACTIVE'; Ok = $true; Error = 0; Ms = 12; Text = '' },
+            [pscustomobject]@{ Type = 'NETWORK'; Ok = $false; Error = 1326; Ms = 15000; Text = 'The user name or password is incorrect.' })
+        $failProbe = New-World @{ ProbeResults = $failResults }
+        $failProbeRun = Invoke-Capture -Case (New-Case 'probe-fouten') -World $failProbe -Apply -Extra ($lab + @{ Strategy = 'TaskS4U' })
+        Assert-Equal 0 $failProbeRun.Exit ('een proef met fouten stopt de run niet: ' + $failProbeRun.Text)
+        Assert-True ($failProbeRun.Lines -contains 'LOGONPROBE rise-sysprep: BATCH nee 1385/0x569 31 ms, INTERACTIVE ja 0/0x0 12 ms, NETWORK nee 1326/0x52e 15000 ms') 'per type: ja of nee, de foutcode decimaal en hex en de duur'
+        Assert-True ($failProbeRun.Lines -contains 'LOGONPROBE BATCH 1385: Logon failure: the user has not been granted the requested logon type at this machine') 'de tekst van Windows bij een mislukt type'
+        Assert-True ($failProbeRun.Lines -contains 'LOGONPROBE NETWORK 1326: The user name or password is incorrect.') 'ook voor het tweede mislukte type'
+        Assert-Equal 0 @($failProbeRun.Lines | Where-Object { $_.StartsWith('LOGONPROBE INTERACTIVE') }).Count 'een type dat slaagt, krijgt geen foutregel'
+
+        # Een aanmelding die hangt (de time-out van de hulpklasse): de foutcode 1460 en de tekst.
+        $hanging = @('BATCH', 'INTERACTIVE', 'NETWORK') | ForEach-Object { [pscustomobject]@{ Type = $_; Ok = $false; Error = 1460; Ms = 15000; Text = 'time-out: LogonUser hangt' } }
+        $hangingRun = Invoke-Capture -Case (New-Case 'probe-hangt') -World (New-World @{ ProbeResults = $hanging }) -Apply -Extra ($lab + @{ Strategy = 'Account' })
+        Assert-Equal 0 $hangingRun.Exit 'een LogonUser die hangt, stopt de run niet'
+        Assert-True ($hangingRun.Text -match 'LOGONPROBE BATCH 1460: time-out: LogonUser hangt') 'de time-out staat erbij'
+
+        # Een proef die niet kan (Add-Type geblokkeerd): een regel, geen fout, en de rechten staan er toch.
+        $blocked = New-World @{ ProbeThrows = $true }
+        $blockedRun = Invoke-Capture -Case (New-Case 'probe-geblokkeerd') -World $blocked -Apply -Extra ($lab + @{ Strategy = 'TaskS4U' })
+        Assert-Equal 0 $blockedRun.Exit ('de run gaat door: ' + $blockedRun.Text)
+        Assert-True ($blockedRun.Lines -contains 'LOGONPROBE rise-sysprep: niet uitgevoerd (RuntimeException: Add-Type is geblokkeerd (nep))') 'de reden staat in de uitvoer'
+        Assert-True ($blockedRun.Text -match 'LOGONPROBE rechten \(secedit\): Batch=') 'de rechten staan er toch'
+        # Secedit die faalt na de controle van het aanmeldrecht (die slaagde): een regel met de reden.
+        $noRights = New-World @{ RightsThrowAfter = 1 }
+        $noRightsRun = Invoke-Capture -Case (New-Case 'probe-rechten') -World $noRights -Apply -Extra ($lab + @{ Strategy = 'TaskS4U' })
+        Assert-True ($noRightsRun.Text -match 'LOGONPROBE rechten: niet te lezen \(RuntimeException: secedit kapot\)') 'secedit die faalt, staat erbij'
+
+        # Elke strategie met een account doet de proef voor het account dat zij gebruikt; System heeft geen account en doet geen LogonUser.
+        $systemWorld = New-World @{ Rights = @{} }
+        $systemRun = Invoke-Capture -Case (New-Case 'probe-system') -World $systemWorld -Apply -Extra ($lab + @{ Strategy = 'System' })
+        Assert-Equal 0 @($systemWorld.ProbeCalls).Count 'System: geen LogonUser'
+        Assert-True ($systemRun.Lines -contains 'LOGONPROBE: geen account (de taak draait als SYSTEM)') 'System: een regel met de reden'
+        foreach ($strategy in 'Account', 'AccountXaml', 'TaskS4U', 'StartProcess') {
+            $strategyWorld = New-World
+            $strategyRun = Invoke-Capture -Case (New-Case ('probe-' + $strategy)) -World $strategyWorld -Apply -Extra ($lab + @{ Strategy = $strategy })
+            Assert-Equal 0 $strategyRun.Exit ($strategy + ': ' + $strategyRun.Text)
+            Assert-Equal 1 @($strategyWorld.ProbeCalls).Count ($strategy + ': een proef')
+            Assert-Equal $fullAccount ([string] $strategyWorld.ProbeCalls[0].UserName) ($strategy + ': voor het tijdelijke account')
+        }
+        # Een plan en de fase Diagnose doen nooit een proef (zie deel 6), ook de fase Diagnose met -Apply niet.
+        $planWorld = New-World
+        [void] (Invoke-Capture -Case (New-Case 'probe-plan') -World $planWorld)
+        Assert-Equal 0 @($planWorld.ProbeCalls).Count 'een plan doet geen LogonUser'
+        $diagnoseWorld = New-World
+        [void] (Invoke-DiagnoseRun (New-Case 'probe-diagnose') $diagnoseWorld 6 -Apply)
+        Assert-Equal 0 @($diagnoseWorld.ProbeCalls).Count 'de fase Diagnose doet geen LogonUser, ook niet met -Apply'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: de nieuwe strategieen bestaan alleen in het laboratorium: zonder -Lab, zonder -Apply of zonder -WeggegooideVm weigert het script ze, en een onbekende strategie bestaat niet' -Action {
+        foreach ($strategy in 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin') {
+            $case = New-Case ('productie-' + $strategy)
+            $world = New-World
+            $before = Get-Tree $case.Directory
+            $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Strategy = $strategy }
+            Assert-Failure $run 'strategy-needs-lab' ('de strategie ' + $strategy + ' in productie (zonder -Lab)')
+            Assert-TreeUnchanged $before $case.Directory ('productie ' + $strategy)
+            Assert-Equal 0 @($world.Calls).Count ('productie ' + $strategy + ': niets veranderd')
+            $planWorld = New-World
+            $planRun = Invoke-Capture -Case (New-Case ('lab-plan-' + $strategy)) -World $planWorld -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = $strategy }
+            Assert-LabFailure $planRun 'lab-needs-apply' $strategy ('de strategie ' + $strategy + ' zonder -Apply')
+            Assert-Equal 0 @($planWorld.Calls).Count ('plan ' + $strategy + ': niets veranderd')
+            $vmWorld = New-World
+            $vmRun = Invoke-Capture -Case (New-Case ('lab-vm-' + $strategy)) -World $vmWorld -Apply -Extra @{ Lab = $true; Strategy = $strategy }
+            Assert-LabFailure $vmRun 'lab-needs-disposable-vm' $strategy ('de strategie ' + $strategy + ' zonder -WeggegooideVm')
+            Assert-Equal 0 @($vmWorld.Calls).Count ('zonder -WeggegooideVm ' + $strategy + ': niets veranderd')
+        }
     }
 }
 finally {

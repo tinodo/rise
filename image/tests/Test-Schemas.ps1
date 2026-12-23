@@ -176,7 +176,10 @@ Invoke-ImageTest -Name 'Configuratie: buildVm.sysprepTimeoutMinutes (2 tot 50) e
         $c
     }
     Assert-True (& $valid (& $withLab @{ strategies = @('AccountXaml', 'System') })) 'alleen strategies is geldig (control en timeoutMinutes zijn optioneel)'
-    Assert-True (& $valid (& $withLab @{ control = $true; strategies = @('Account', 'AccountXaml', 'System'); timeoutMinutes = 8 })) 'alle drie de strategieen, control en timeoutMinutes'
+    Assert-True (& $valid (& $withLab @{ control = $true; strategies = @('Account', 'AccountXaml', 'System'); timeoutMinutes = 8 })) 'de eerste drie strategieen, control en timeoutMinutes'
+    Assert-True (& $valid (& $withLab @{ control = $true; strategies = @('Account', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin', 'System'); timeoutMinutes = 5 })) 'de strategieen van de controlerun (de vier nieuwe: TaskS4U, StartProcess, TaskBuiltinAdmin en StartProcessBuiltinAdmin)'
+    Assert-True (& $valid (& $withLab @{ strategies = @('Account', 'AccountXaml', 'System', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin') })) 'alle zeven strategieen tegelijk'
+    Assert-True (-not (& $valid (& $withLab @{ strategies = @('taskS4U') }))) 'ook de nieuwe namen zijn hoofdlettergevoelig'
     Assert-True (& $valid (& $withLab @{ strategies = @('System', 'Account'); timeoutMinutes = 30 })) 'de volgorde is vrij, 30 minuten is het hoogste'
     Assert-True (-not (& $valid (& $withLab @{ control = $true }))) 'zonder strategies is het lab ongeldig'
     Assert-True (-not (& $valid (& $withLab @{ strategies = @() }))) 'een lege lijst strategieen is ongeldig'

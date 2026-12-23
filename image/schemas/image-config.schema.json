@@ -79,7 +79,7 @@
           "maximum": 50
         },
         "sysprepLab": {
-          "description": "Het sysprep-lab (alleen bij buildMethod vm en alleen met continueAfterStepFailure true: de proeven leggen niets vast en laten de run altijd mislukken). Faalt de gewone Capture met sysprep-timeout of sysprep-failed, dan draait de pipeline eerst de diagnose-delen 1 tot en met 5 van Prepare-Capture.ps1 (-Phase Diagnose -Part N, alleen lezen) en daarna per strategie een proef (-Phase Capture -Lab -Strategy X -WeggegooideVm -Apply), met na elke mislukte proef de diagnose-delen 1, 2, 4 en 5. Een geslaagde proef (RISE-CAPTURE ok met de ImageState van sysprep) stopt de reeks. Met control true slaat de pipeline de bouwstappen over (alleen verify-windows-build blijft), houdt de herstart, de extensierondes en remove-build-account, slaat de fase Mark en de gewone Capture over en loopt direct de strategieen af, om te meten of sysprep ook op een kale Windows 11-VM in deze omgeving hangt.",
+          "description": "Het sysprep-lab (alleen bij buildMethod vm en alleen met continueAfterStepFailure true: de proeven leggen niets vast en laten de run altijd mislukken). Faalt de gewone Capture met sysprep-timeout, sysprep-failed of sysprep-not-started, dan draait de pipeline eerst de diagnose-delen 1, 2, 4, 5 en 6 van Prepare-Capture.ps1 (-Phase Diagnose -Part N, alleen lezen) en daarna per strategie een proef (-Phase Capture -Lab -Strategy X -WeggegooideVm -Apply), met na elke mislukte proef dezelfde delen. Een geslaagde proef (RISE-CAPTURE ok met de ImageState van sysprep) stopt de reeks. Met control true slaat de pipeline de bouwstappen over (alleen verify-windows-build blijft), houdt de herstart, de extensierondes en remove-build-account, slaat de fase Mark en de gewone Capture over en loopt direct de strategieen af, om te meten of sysprep ook op een kale Windows 11-VM in deze omgeving hangt.",
           "type": "object",
           "additionalProperties": false,
           "required": ["strategies"],
@@ -89,12 +89,12 @@
               "type": "boolean"
             },
             "strategies": {
-              "description": "De strategieen die de pipeline in deze volgorde probeert: Account, AccountXaml en System. De namen zijn die van de parameter -Strategy van Prepare-Capture.ps1; wat elke strategie doet, staat in image/build/vm/README.md.",
+              "description": "De strategieen die de pipeline in deze volgorde probeert: Account, AccountXaml, System, TaskS4U, StartProcess, TaskBuiltinAdmin en StartProcessBuiltinAdmin. De namen zijn die van de parameter -Strategy van Prepare-Capture.ps1; wat elke strategie doet, staat in image/build/vm/README.md.",
               "type": "array",
               "minItems": 1,
-              "maxItems": 3,
+              "maxItems": 7,
               "uniqueItems": true,
-              "items": { "enum": ["Account", "AccountXaml", "System"] }
+              "items": { "enum": ["Account", "AccountXaml", "System", "TaskS4U", "StartProcess", "TaskBuiltinAdmin", "StartProcessBuiltinAdmin"] }
             },
             "timeoutMinutes": {
               "description": "Hoe lang een proef op sysprep wacht (-SysprepTimeoutSeconds, minuten maal 60). Standaard 8. De maximale stapduur van een proef ligt 30 minuten daarboven.",

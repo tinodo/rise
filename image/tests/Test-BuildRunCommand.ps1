@@ -68,8 +68,14 @@ try {
             $bytes = [IO.File]::ReadAllBytes($file.FullName)
             Assert-Equal 0 @($bytes | Where-Object { $_ -gt 127 }).Count "$($file.Name) bevat alleen ASCII"
             Assert-Equal 0 @($bytes | Where-Object { $_ -eq 13 }).Count "$($file.Name) heeft LF als regeleinde"
-            $code = (Get-Content -LiteralPath $file.FullName | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
-            Assert-True ($code -notmatch '\?\?|\?\.|\s\?\s.+\s:\s|&&|\|\|') "$($file.Name) gebruikt geen ??, ?., ternary of && en || (alleen PowerShell 7)"
+            # Een controle op de syntaxis en niet op de tekst: de C# in een here-string (Add-Type in Prepare-Capture.ps1) heeft wel && en ?: en dat is geen PowerShell.
+            $tokens = $null
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref] $tokens, [ref] $errors)
+            $sevenOnly = @($ast.FindAll({ param($node) $node.GetType().Name -in 'TernaryExpressionAst', 'PipelineChainAst' }, $true))
+            Assert-Equal 0 $sevenOnly.Count "$($file.Name) gebruikt geen ternary of && en || (alleen PowerShell 7)"
+            $sevenTokens = @($tokens | Where-Object { $_.Text -in '??', '??=', '?.', '?[' })
+            Assert-Equal 0 $sevenTokens.Count "$($file.Name) gebruikt geen ??, ??=, ?. of ?[ (alleen PowerShell 7)"
         }
         # Azure CLI leest --scripts @bestand regel voor regel. Een regel die met @ of - begint, kan dan voor een verwijzing of een optie doorgaan.
         foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path (Get-ImageRoot) 'build\runcommand') -Filter '*.ps1' -File)) {
