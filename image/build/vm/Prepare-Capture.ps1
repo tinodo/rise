@@ -1,7 +1,7 @@
 # Prepare-Capture.ps1 - het laatste script voor het vastleggen van het image, voor de bouwmethode zonder Image Builder. De
 # orchestrator roept het aan met Run Command (als SYSTEM), nadat de lockdown klaar is en nadat hij de Azure-extensies heeft
-# verwijderd. Windows PowerShell 5.1, alleen ASCII, geen modules en geen Reflection.Emit. Add-Type alleen voor de native hulpklasse van het laboratorium en van de LOGONPROBE
-# (zie hieronder); de standaardloop van een geslaagde Capture gebruikt het niet.
+# verwijderd. Windows PowerShell 5.1, alleen ASCII, geen modules en geen Reflection.Emit. Add-Type alleen voor de native hulpklasse (de strategie StartProcess, ook in de gewone Capture, en
+# de LOGONPROBE; zie hieronder); de strategieen Account en TaskS4U van een geslaagde Capture gebruiken het niet.
 #
 # TWEE FASEN, omdat de build na de lockdown de VM herstart (de pakketten en de lockdown laten een herstart achter; zonder herstart
 # weigert de fase Capture met reboot-pending):
@@ -21,6 +21,17 @@
 #     diensten, 5 gebeurtenissen van de laatste 30 minuten, 6 aanmelding en taak (de gebeurtenissen van de taak, Security 4624/4625/4648, de controle
 #     op aanmelden, de gegevens van de taak, de aanmeldrechten, de vlaggen van de accounts en de leden van Administrators). Zie hieronder en README
 #     'Diagnose en laboratorium'.
+#
+# STRATEGIE (-Strategy, alleen in de fase Capture): sysprep draait in een gebruikerscontext en niet als SYSTEM (Learn: Sysprep Overview). De gewone Capture (zonder -Lab) kent drie
+# strategieen, de productieset: Account (de standaard van het script: een taak als het tijdelijke account, logontype Password, of S4U met -TaskLogonType), TaskS4U (een taak met
+# logontype S4U; het wachtwoord gaat bij het registreren mee en wordt niet bewaard) en StartProcess (geen taak: LogonUser, LoadUserProfile en CreateProcessAsUser als het tijdelijke
+# account, vanuit deze SYSTEM-sessie). De pipeline geeft altijd een strategie mee (buildVm.sysprepStrategy, standaard StartProcess). Gemeten op een kale Azure-VM (control-run): Account en TaskS4U
+# startten daar nooit een proces (sysprep-not-started) en StartProcess slaagde; Account en TaskS4U blijven kiesbaar, maar starten op die VM niet. Elke strategie van de productieset doet ALLE
+# controles hieronder, maakt zelf het tijdelijke account (met een sterk willekeurig wachtwoord dat nergens wordt getoond of gelogd), gebruikt dezelfde wachtlus (vroege afbreking
+# sysprep-not-started, time-out, statusregels), haalt de markering als laatste voor de start weg, eist IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE als bewijs en ruimt proces (StartProcess:
+# eerst UnloadUserProfile), profiel en account op. De overige strategieen (AccountXaml, System, TaskBuiltinAdmin en StartProcessBuiltinAdmin) bestaan alleen in het laboratorium: zonder
+# -Lab geven ze strategy-needs-lab. Er is GEEN keten van strategieen: dit script probeert nooit een tweede. Na een gestarte sysprep die mislukt of verloopt is de VM onbruikbaar; bij
+# sysprep-not-started is sysprep niet gestart en dus niets gegeneraliseerd. De resultaatregel noemt de gebruikte strategie.
 #
 # WAARNEMING (run 5: sysprep bleef 1200 seconden op IMAGE_STATE_COMPLETE zonder iets in de logboeken): tijdens het wachten schrijft het script elke 30
 # seconden een statusregel WACHT (ImageState, taak, het proces sysprep met CPU, threads en kinderen, de grootte en leeftijd van setupact.log en
@@ -59,13 +70,14 @@
 # LOGONPROBE (lab: bij het begin van elke strategie, voor de taak of het proces; Capture: alleen bij een mislukking, voor de opruiming): LogonUser voor het account van de run met
 # BATCH, INTERACTIVE en NETWORK, per type gelukt ja of nee, de Win32-foutcode (decimaal en hex) en de duur in ms, en de rechten SeBatchLogonRight, SeInteractiveLogonRight en de
 # SeDeny*-rechten (secedit) in dezelfde melding. Het scheidt 'Windows weigert de aanmelding' van 'de Taakplanner start niets'. De fase Diagnose kan het niet (alleen lezen, geen
-# wachtwoord). LogonUser en CreateProcessAsUser zijn P/Invoke met Add-Type (Initialize-RiseNative): alleen hier, nooit in de standaardloop van een geslaagde Capture, en op een build-VM
-# waar nog geen applicatiecontrole actief is; faalt Add-Type, dan is dat een regel in de uitvoer.
+# wachtwoord). LogonUser en CreateProcessAsUser zijn P/Invoke met Add-Type (Initialize-RiseNative): alleen voor de strategie StartProcess (en StartProcessBuiltinAdmin) en de LOGONPROBE, nooit bij de strategieen Account en TaskS4U
+# van een geslaagde Capture, en op een build-VM waar nog geen applicatiecontrole actief is; faalt Add-Type, dan is dat een regel in de uitvoer (de gewone Capture met StartProcess stopt dan vooraf met native-compile-failed,
+# zonder iets te wijzigen).
 #
 # Sysprep draait hier NIET als SYSTEM en ook niet via een taak als SYSTEM: Learn (Sysprep Overview, Unsupported Scenarios) noemt
 # dat niet ondersteund. Het script maakt daarom een tijdelijk lokaal account (standaard rise-sysprep, lid van Administrators,
-# met een eigen willekeurig wachtwoord dat nergens wordt getoond, gelogd of bewaard), laat een eenmalige taak als dat account
-# sysprep draaien en ruimt taak en account daarna op, ook bij een fout. De taak heeft standaard het logontype Password;
+# met een eigen willekeurig wachtwoord dat nergens wordt getoond, gelogd of bewaard), laat een eenmalige taak als dat account (of, bij de strategie StartProcess, een proces dat dit script
+# zelf start) sysprep draaien en ruimt taak, proces en account daarna op, ook bij een fout. De taak heeft standaard het logontype Password;
 # -TaskLogonType S4U kan ook (het wachtwoord gaat dan bij het registreren mee en wordt niet bewaard). Gemeten op de runner, ook als
 # SYSTEM zoals Run Command: beide geven een verhoogd beheerderstoken en laten het profiel van het account geladen achter (hive in
 # HKEY_USERS, 0 aanmeldsessies en 0 processen), zodat Win32_UserProfile.Delete het profiel niet kan verwijderen; Windows Search is niet
@@ -120,11 +132,11 @@
 # Zonder -Apply is dit een plan: het leest, toont de controles, telt wat het zou wissen en toont de taak (als XML). De afsluitcode
 # is dan 0, ook als een controle faalt.
 #
-# De laatste regel is altijd het resultaat:
-#   RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}   (afsluitcode 0)
-#   RISE-CAPTURE {"ok":false,"reason":"<code>"}                                (afsluitcode 1)
-# Een plan geeft {"ok":true,"plan":true} of ok:false met erbij "plan":true. In het laboratorium staat er achter "state" of "reason" nog
-# ,"strategy":"<naam>","lab":true. De fase Diagnose geeft RISE-DIAGNOSE {"ok":true,"part":<n>} of ok:false met een reden.
+# De laatste regel is altijd het resultaat; de fase Capture noemt daarin de gebruikte strategie (de productieset: Account, TaskS4U of StartProcess):
+#   RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE","strategy":"StartProcess"}   (afsluitcode 0)
+#   RISE-CAPTURE {"ok":false,"reason":"<code>","strategy":"StartProcess"}                                (afsluitcode 1)
+# Een plan geeft {"ok":true,"plan":true,"strategy":"<naam>"} of ok:false met erbij "plan":true. In het laboratorium staat er achter de strategie nog ,"lab":true.
+# De fase Diagnose geeft RISE-DIAGNOSE {"ok":true,"part":<n>} of ok:false met een reden; de fase Mark RISE-MARK.
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [switch] $Apply,
@@ -219,6 +231,8 @@ $script:StartedProcess = $null
 $script:LogonUsers = $null
 $script:ProcessStrategies = @('StartProcess', 'StartProcessBuiltinAdmin')
 $script:BuiltinStrategies = @('TaskBuiltinAdmin', 'StartProcessBuiltinAdmin')
+$script:ProductionStrategies = @('Account', 'TaskS4U', 'StartProcess')
+$script:AllStrategies = @('Account', 'AccountXaml', 'System', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin')
 $script:TaskEventLogName = 'Microsoft-Windows-TaskScheduler/Operational'
 $script:AuditLogonSubcategory = 'Logon'
 $script:LogonDiagBudget = 1600
@@ -1400,10 +1414,12 @@ function New-DefaultProvider {
         foreach ($value in @($found[0].SecurityServicesRunning)) { if ($null -ne $value) { [void] $running.Add([int] $value) } }
         return [pscustomobject]@{ Configured = $configured.ToArray(); Running = $running.ToArray(); Status = [int] $found[0].VirtualizationBasedSecurityStatus }
     }
-    # Een proces starten als een ander account, alleen voor de strategieen StartProcess en StartProcessBuiltinAdmin van het laboratorium. Niet met Start-Process -Credential of
-    # een andere CreateProcessWithLogonW-route: Learn (CreateProcessWithLogonW, Remarks) zegt dat die niet werkt vanuit een proces dat als LocalSystem draait. In plaats daarvan
-    # LogonUser, LoadUserProfile, CreateEnvironmentBlock en CreateProcessAsUser met een lege lpDesktop (zie RiseNative.Launch). Geeft het proces-ID; de aantekeningen staan in
-    # GetStartNotes. Een fout (LogonUser, CreateProcessAsUser, Add-Type) gaat ongewijzigd naar de aanroeper, met de Win32-foutcode in NativeErrorCode.
+    # Een proces starten als een ander account, voor de strategie StartProcess (de gewone Capture en het laboratorium) en StartProcessBuiltinAdmin (alleen het laboratorium). Niet met
+    # Start-Process -Credential of een andere CreateProcessWithLogonW-route: Learn (CreateProcessWithLogonW, Remarks) zegt dat die niet werkt vanuit een proces dat als LocalSystem
+    # draait. In plaats daarvan LogonUser, LoadUserProfile, CreateEnvironmentBlock en CreateProcessAsUser met een lege lpDesktop (zie RiseNative.Launch). Geeft het proces-ID; de
+    # aantekeningen staan in GetStartNotes. Een fout (LogonUser, CreateProcessAsUser, Add-Type) gaat ongewijzigd naar de aanroeper, met de Win32-foutcode in NativeErrorCode.
+    # PrepareNative compileert de native hulpklasse vooraf, zodat een Add-Type dat faalt een controle is (native-hulpklasse) die de run stopt voor er iets is gewijzigd.
+    $p['PrepareNative'] = { Initialize-RiseNative }
     $p['StartProcessAs'] = {
         param($FilePath, $Arguments, $UserName, $Secret, $WorkingDirectory)
         Initialize-RiseNative
@@ -1710,6 +1726,16 @@ function Get-MarkerPath {
     return (Join-Path (Join-Path $Root 'state') $script:MarkerLeaf)
 }
 
+# Haalt de markering van de bouw-VM weg: de laatste actie voor sysprep start (een taak die start, of het proces dat het script zelf start). De VM draait dan minstens 120
+# seconden, dus de taak RISE First Boot is al gestart en weer gestopt en kan niet meer beginnen nadat de markering weg is. Faalt dit, dan start sysprep niet en blijft de markering
+# staan: de code marker-remove-failed. Het laboratorium heeft geen markering en roept dit niet aan.
+function Remove-BuildMarker {
+    param([hashtable] $P, [string] $MarkerPath)
+    try { [void] (& $P['RemoveMarker'] $MarkerPath) } catch { throw 'marker-remove-failed' }
+    if ([bool] (& $P['MarkerExists'] $MarkerPath)) { throw 'marker-remove-failed' }
+    Add-Line ('OK: de markering is verwijderd, als laatste voor de start van sysprep: ' + $MarkerPath)
+}
+
 # De controles op wat van RISE op de VM staat: de lockdown is klaar, de markering van de bouw-VM (alleen in de fase Capture: die eist ze;
 # de fase Mark schrijft ze nog), er is geen state en geen logboek van een eerste start, geen half bestand en de taak RISE First Boot is
 # er, staat aan en draait niet. De markering is het enige bestand in state dat naast lockdown.json mag staan. Beide fasen doen deze controles.
@@ -1903,6 +1929,21 @@ function Invoke-CaptureCheck {
     if (-not [System.IO.File]::Exists($SysprepPath)) { $code = 'sysprep-missing' }
     elseif ([bool] (& $P['ProcessRunning'] 'sysprep')) { $code = 'sysprep-running' }
     Add-Check -Name 'sysprep' -Code $code -Detail $SysprepPath
+
+    # De strategieen met een gestart proces (StartProcess en StartProcessBuiltinAdmin) compileren de native hulpklasse (Add-Type) voor LogonUser en CreateProcessAsUser. Dat doet de
+    # controle nu al, alleen met -Apply: faalt Add-Type (geblokkeerd, of een compilatiefout), dan stopt het script voor er iets is gewijzigd (voor de markering weg is en voor er een
+    # account is) en staat de fout in de uitvoer. Een mislukking later is dan een fout van Windows (LogonUser, CreateProcessAsUser), niet van het compileren.
+    if ($Apply -and ($script:ProcessStrategies -contains $Strategy)) {
+        $code = ''
+        $detail = ''
+        try { [void] (& $P['PrepareNative']) }
+        catch {
+            $code = 'native-compile-failed'
+            $detail = 'zie NATIVEFOUT'
+            Add-LongText -Prefix 'NATIVEFOUT: ' -Text (Get-FullExceptionText $_)
+        }
+        Add-Check -Name 'native-hulpklasse' -Code $code -Detail $detail
+    }
 }
 
 # Wist de bestanden onder een map en laat de map zelf staan. Een koppeling (junction of symlink) wordt nooit gevolgd. Een
@@ -3011,13 +3052,15 @@ function Stop-LabSysprep {
 
 # Bij de strategieen met een gestart proces (StartProcess en StartProcessBuiltinAdmin) is er geen taak die Remove-TempAccount stopt. Een sysprep die na een
 # mislukte wachttijd nog draait, gaat eerst weg (taskkill /F /T /IM sysprep.exe): anders blijft het proces onder een account dat verdwijnt en blijft zijn profiel
-# geladen. Alleen het laboratorium (een weggegooide VM) doet dit; een fout is een waarschuwing. Close-StartedProcess sluit daarna alles van het proces.
+# geladen. Dat is hetzelfde als wat Remove-TempAccount met de taak doet (StopTask); een fout is een waarschuwing. Close-StartedProcess sluit daarna alles van het proces.
 function Stop-StartedProcess {
     param([hashtable] $P)
+    $prefix = ''
+    if ($Lab) { $prefix = 'LAB: ' }
     try {
         if (-not [bool] (& $P['ProcessRunning'] 'sysprep')) { return }
         $code = [int] (& $P['StopSysprepProcesses'])
-        Add-Line ('LAB: het gestarte sysprep-proces draaide nog en is gestopt met taskkill /F /T (afsluitcode ' + $code + ')')
+        Add-Line ($prefix + 'het gestarte sysprep-proces draaide nog en is gestopt met taskkill /F /T (afsluitcode ' + $code + ')')
     }
     catch { Add-Line ('WAARSCHUWING: het gestarte sysprep-proces stoppen mislukte: ' + (Get-ReasonText $_)) }
 }
@@ -3866,13 +3909,15 @@ function Invoke-Capture {
         if ($Strategy -eq 'StartProcessBuiltinAdmin') { Add-Line 'STRATEGIE StartProcessBuiltinAdmin: zonder taak; LogonUser (BATCH), LoadUserProfile en CreateProcessAsUser als het ingebouwde beheerdersaccount (RID 500); het account blijft staan' }
     }
     else {
-        Add-Line ('RISE capture-voorbereiding (' + $mode + ')')
+        Add-Line ('RISE capture-voorbereiding (' + $mode + ', strategie ' + $Strategy + ')')
+        if ($Strategy -eq 'TaskS4U') { Add-Line 'STRATEGIE TaskS4U: een taak als het tijdelijke account met logontype S4U; het wachtwoord gaat bij het registreren mee en wordt niet bewaard' }
+        if ($Strategy -eq 'StartProcess') { Add-Line 'STRATEGIE StartProcess: zonder taak; LogonUser (BATCH, anders INTERACTIVE), LoadUserProfile en CreateProcessAsUser als het tijdelijke account, vanuit deze sessie' }
     }
     $command = & $P['GetSysprepCommand']
     $sysprepPath = [string] $command.Path
     $markerPath = Get-MarkerPath
     $systemTask = ($Lab -and $Strategy -eq 'System')
-    $processKind = ($Lab -and ($script:ProcessStrategies -contains $Strategy))
+    $processKind = ($script:ProcessStrategies -contains $Strategy)
     $builtinKind = ($Lab -and ($script:BuiltinStrategies -contains $Strategy))
     $traceLogs = ($Lab -or $TaskEventLog)
     $script:LaunchKind = 'task'
@@ -3926,16 +3971,32 @@ function Invoke-Capture {
         catch { $bootText = 'onbekend' }
         Add-Line ('PLAN: wachten tot de VM ' + $script:BootSettleSeconds + ' seconden draait, zodat de taak RISE First Boot (start 30 seconden na het opstarten) niet meer kan beginnen (nu ' + $bootText + ' seconden)')
         Add-Line ('PLAN: account ' + $AccountName + ' maken (lid van Administrators, willekeurig wachtwoord van ' + $script:PasswordLength + ' tekens, nergens getoond)')
-        Add-Line ('PLAN: taak ' + $TaskName + ' registreren als dat account met de hoogste rechten en logontype ' + $TaskLogonType + ': ' + $sysprepPath + ' ' + [string] $command.Arguments)
-        foreach ($line in (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath -Arguments ([string] $command.Arguments) -LogonType $TaskLogonType -TimeLimitMinutes $limitMinutes)) { Add-Line ('XML: ' + $line) }
+        $planLogon = $TaskLogonType
+        if ($Strategy -eq 'TaskS4U') { $planLogon = 'S4U' }
+        if ($processKind) {
+            Add-Line 'PLAN: de native hulpklasse compileren voor LogonUser en CreateProcessAsUser (de controle native-hulpklasse doet dat alleen met -Apply)'
+            Add-Line ('PLAN: zonder taak: sysprep starten als dat account met LogonUser (BATCH, anders INTERACTIVE), LoadUserProfile en CreateProcessAsUser met een lege lpDesktop: ' + $sysprepPath + ' ' + [string] $command.Arguments)
+        }
+        else {
+            Add-Line ('PLAN: taak ' + $TaskName + ' registreren als dat account met de hoogste rechten en logontype ' + $planLogon + ': ' + $sysprepPath + ' ' + [string] $command.Arguments)
+            foreach ($line in (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath -Arguments ([string] $command.Arguments) -LogonType $planLogon -TimeLimitMinutes $limitMinutes)) { Add-Line ('XML: ' + $line) }
+        }
         $markerNow = 'afwezig'
         if ([bool] (& $P['MarkerExists'] $markerPath)) { $markerNow = 'aanwezig' }
-        Add-Line ('PLAN: als laatste actie voor de taak start de markering verwijderen (nu ' + $markerNow + '): ' + $markerPath)
-        Add-Line ('PLAN: taak starten en wachten tot ImageState ' + $script:TargetImageState + ' is en tot taak en sysprep zijn geeindigd (hoogstens ' + $limitText + ')')
-        Add-Line ('PLAN: staat de taak na ' + $script:StartGraceLimit + ' seconden nog op Queued, of draait er dan geen sysprep en is er geen setupact.log of setuperr.log: sysprep-not-started')
+        if ($processKind) {
+            Add-Line ('PLAN: als laatste actie voor het proces start de markering verwijderen (nu ' + $markerNow + '): ' + $markerPath)
+            Add-Line ('PLAN: het proces starten en wachten tot ImageState ' + $script:TargetImageState + ' is en tot het proces is geeindigd met resultaat 0 (hoogstens ' + $limitText + ')')
+            Add-Line ('PLAN: draait er na ' + $script:StartGraceLimit + ' seconden geen sysprep en is er geen setupact.log of setuperr.log: sysprep-not-started')
+        }
+        else {
+            Add-Line ('PLAN: als laatste actie voor de taak start de markering verwijderen (nu ' + $markerNow + '): ' + $markerPath)
+            Add-Line ('PLAN: taak starten en wachten tot ImageState ' + $script:TargetImageState + ' is en tot taak en sysprep zijn geeindigd (hoogstens ' + $limitText + ')')
+            Add-Line ('PLAN: staat de taak na ' + $script:StartGraceLimit + ' seconden nog op Queued, of draait er dan geen sysprep en is er geen setupact.log of setuperr.log: sysprep-not-started')
+        }
         if ($TaskEventLog) { Add-Line ('PLAN: voor de taak wordt geregistreerd staan ' + $script:TaskEventLogName + ' en de controle op aanmelden (auditpol, Logon) tijdelijk aan; ze gaan in een finally terug') }
         Add-Line ('PLAN: tijdens het wachten elke ' + $script:StatusSeconds + ' seconden een statusregel WACHT, ook in het statusbestand (alleen SYSTEM en Administrators; weg bij een geslaagde capture): ' + (Get-StatusPath))
-        Add-Line 'PLAN: taak, account en profiel opruimen (een profiel dat blijft staan is een waarschuwing) en ImageState nalezen; de VM wordt niet afgesloten en niet herstart'
+        if ($processKind) { Add-Line 'PLAN: het proces sluiten (token, handvatten, UnloadUserProfile), dan account en profiel opruimen (een profiel dat blijft staan is een waarschuwing) en ImageState nalezen; de VM wordt niet afgesloten en niet herstart' }
+        else { Add-Line 'PLAN: taak, account en profiel opruimen (een profiel dat blijft staan is een waarschuwing) en ImageState nalezen; de VM wordt niet afgesloten en niet herstart' }
         Add-Line 'RISE capture-voorbereiding (PLAN): er is niets gewijzigd.'
         return [pscustomobject]@{ Ok = ($reason -eq ''); Reason = $reason; State = '' }
     }
@@ -4050,7 +4111,7 @@ function Invoke-Capture {
         $taskUser = $launchAccount
         $registerAccount = $launchAccount
         $registerLogon = $TaskLogonType
-        if ($Lab -and $Strategy -eq 'TaskS4U') { $registerLogon = 'S4U' }
+        if ($Strategy -eq 'TaskS4U') { $registerLogon = 'S4U' }
         if ($Lab -and $Strategy -eq 'TaskBuiltinAdmin') { $registerLogon = 'Password' }
         if ($Lab -and $Strategy -eq 'AccountXaml') {
             $labScriptText = New-LabScript -SysprepPath $sysprepPath -SysprepArguments $taskArguments -LogPath (Get-LabLogPath) -SystemAppsRoot (Join-Path $WindowsDirectory 'SystemApps')
@@ -4075,6 +4136,8 @@ function Invoke-Capture {
             # Zonder taak: het proces als het andere account, met LogonUser, LoadUserProfile en CreateProcessAsUser (zie RiseNative.Launch; geen Start-Process -Credential, dat kan niet als
             # SYSTEM). De fout van Windows staat volledig in de uitvoer, met de Win32-foutcode. De foutmelding en de aantekeningen (welk logontype, het token, het profiel, poging 1 en 2)
             # komen bij de resultaatregel te staan ($startReport): daar blijven ze staan als de uitvoer vooraan wordt ingekort.
+            # De gewone Capture haalt de markering van de bouw-VM als laatste weg voor het proces start (zoals bij de taak: na het registreren en voor het starten). Het laboratorium heeft geen markering.
+            if (-not $Lab) { Remove-BuildMarker -P $P -MarkerPath $markerPath }
             $workingDirectory = [System.IO.Path]::GetDirectoryName($sysprepPath)
             $startMark = $script:Lines.Count
             try { [void] (& $P['StartProcessAs'] $sysprepPath $taskArguments $launchAccount $tempSecret $workingDirectory) }
@@ -4099,11 +4162,7 @@ function Invoke-Capture {
             # Als laatste voor de start van sysprep: de markering van de bouw-VM weg. De VM draait dan minstens 120 seconden, dus de taak RISE First
             # Boot is al gestart en weer gestopt en kan niet meer beginnen nadat de markering weg is. Faalt dit, dan start sysprep niet en blijft
             # de markering staan. Het laboratorium heeft geen markering.
-            if (-not $Lab) {
-                try { [void] (& $P['RemoveMarker'] $markerPath) } catch { throw 'marker-remove-failed' }
-                if ([bool] (& $P['MarkerExists'] $markerPath)) { throw 'marker-remove-failed' }
-                Add-Line ('OK: de markering is verwijderd, als laatste voor de start van sysprep: ' + $markerPath)
-            }
+            if (-not $Lab) { Remove-BuildMarker -P $P -MarkerPath $markerPath }
 
             try { [void] (& $P['StartTask'] $TaskName) } catch { throw 'task-start-failed' }
             Add-Line ('OK: taak gestart: ' + $taskCommand + ' ' + $taskArguments)
@@ -4147,7 +4206,8 @@ function Invoke-Capture {
     finally {
         # Draait sysprep nog, dan blijft alles staan: de taak stoppen of het account verwijderen midden in sysprep kan de VM breken.
         if ($failure -eq 'sysprep-still-running') {
-            Add-Line ('WAARSCHUWING: de taak ' + $TaskName + ' en het account ' + $AccountName + ' blijven staan; leg deze VM niet vast')
+            if ($processKind) { Add-Line ('WAARSCHUWING: het gestarte sysprep-proces en het account ' + $AccountName + ' blijven staan; leg deze VM niet vast') }
+            else { Add-Line ('WAARSCHUWING: de taak ' + $TaskName + ' en het account ' + $AccountName + ' blijven staan; leg deze VM niet vast') }
         }
         else {
             if ($processKind) {
@@ -4199,15 +4259,24 @@ function Invoke-Capture {
 
 $exitCode = 0
 $final = ''
+# De strategie in de resultaatregel: in het laboratorium met "lab":true, in de gewone fase Capture zonder (de gebruikte strategie, ook de standaard Account). De fases Mark en Diagnose
+# hebben geen strategie. $Strategy komt uit een ValidateSet: alleen ASCII-namen, maar de hoofdletters kunnen afwijken; hier de vaste schrijfwijze.
+$canonicalStrategy = @($script:AllStrategies | Where-Object { $_ -ieq $Strategy })
+if ($canonicalStrategy.Count -eq 1) { $Strategy = [string] $canonicalStrategy[0] }
 $labText = ''
 if ($Lab) { $labText = ',"strategy":"' + $Strategy + '","lab":true' }
+elseif ($Phase -eq 'Capture') { $labText = ',"strategy":"' + $Strategy + '"' }
 try {
-    # Het laboratorium is gevaarlijk en weigert eerst: alleen met de fase Capture, met -Apply en met de schakelaar -WeggegooideVm. Een strategie
-    # zonder -Lab is een vergissing en wordt nooit stilzwijgend genegeerd. De fase Diagnose heeft een deel nodig.
+    # Het laboratorium is gevaarlijk en weigert eerst: alleen met de fase Capture, met -Apply en met de schakelaar -WeggegooideVm. Zonder -Lab is -Strategy er alleen voor de
+    # productieset (Account, TaskS4U en StartProcess) van de fase Capture; elke andere combinatie is een vergissing en wordt nooit stilzwijgend genegeerd. De fase Diagnose
+    # heeft een deel nodig.
     if ($Lab -and $Phase -ne 'Capture') { throw 'lab-needs-capture-phase' }
     if ($Lab -and -not $Apply) { throw 'lab-needs-apply' }
     if ($Lab -and -not $WeggegooideVm) { throw 'lab-needs-disposable-vm' }
-    if (-not $Lab -and $PSBoundParameters.ContainsKey('Strategy')) { throw 'strategy-needs-lab' }
+    if (-not $Lab -and $PSBoundParameters.ContainsKey('Strategy')) {
+        if ($script:ProductionStrategies -notcontains $Strategy) { throw 'strategy-needs-lab' }
+        if ($Phase -ne 'Capture') { throw 'strategy-needs-capture-phase' }
+    }
     if ($Phase -eq 'Diagnose' -and -not $PSBoundParameters.ContainsKey('Part')) { throw 'part-required' }
     if ($TaskEventLog -and $Phase -ne 'Capture') { throw 'task-event-log-needs-capture' }
     $script:TimeoutSeconds = $SysprepTimeoutSeconds
@@ -4273,7 +4342,7 @@ try {
             $final = 'RISE-CAPTURE {"ok":true,"state":"' + $result.State + '"' + $labText + '}'
         }
         elseif ($result.Ok) {
-            $final = 'RISE-CAPTURE {"ok":true' + $planText + '}'
+            $final = 'RISE-CAPTURE {"ok":true' + $planText + $labText + '}'
         }
         else {
             $final = 'RISE-CAPTURE {"ok":false,"reason":"' + $result.Reason + '"' + $planText + $labText + '}'

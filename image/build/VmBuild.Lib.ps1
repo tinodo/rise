@@ -104,7 +104,11 @@ function New-VmBuildSession {
         [bool] $Diagnose = $false,
 
         # De wachttijd op sysprep in minuten (buildVm.sysprepTimeoutMinutes); 0 als de configuratie er geen noemt.
-        [int] $SysprepTimeoutMinutes = 0
+        [int] $SysprepTimeoutMinutes = 0,
+
+        # De strategie van de gewone Capture (buildVm.sysprepStrategy: Account, TaskS4U of StartProcess); leeg als de aanroeper er geen kent.
+        [AllowEmptyString()]
+        [string] $CaptureStrategy = ''
     )
 
     return [pscustomobject]@{
@@ -118,6 +122,7 @@ function New-VmBuildSession {
         Clock = $Clock
         Diagnose = $Diagnose
         SysprepTimeoutMinutes = $SysprepTimeoutMinutes
+        CaptureStrategy = $CaptureStrategy
         Counter = 0
         BootTime = ''
         VmCreatedUtc = $null
@@ -1442,6 +1447,35 @@ function Test-VmCaptureReport {
     return ((Get-OptionalProperty -InputObject $report -Name 'ok') -eq $true -and $state -ceq $script:VmCaptureImageState)
 }
 
+# De strategie die Prepare-Capture.ps1 in RISE-CAPTURE meldt (de gebruikte strategie), naast die van de configuratie (buildVm.sysprepStrategy): de samenvatting toont wat de VM echt
+# gebruikte. Een script dat een andere strategie meldt of er geen meldt, is een waarschuwing en geen fout: het bewijs dat sysprep klaar is, blijft ok en de ImageState.
+function Add-VmCaptureStrategyNote {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [AllowNull()]
+        [string] $Output
+    )
+
+    $requested = [string] $Session.CaptureStrategy
+    if ($requested -eq '') {
+        return
+    }
+    $report = Get-VmSentinel -Output $Output -Name 'CAPTURE'
+    $reported = [string] (Get-OptionalProperty -InputObject $report -Name 'strategy' -Default '')
+    if ($reported -ceq $requested) {
+        $Session.Notes.Add("Sysprep is gelukt met de strategie $requested (RISE-CAPTURE meldt dezelfde strategie als buildVm.sysprepStrategy).")
+        return
+    }
+    $shown = 'geen strategie'
+    if ($reported -ne '') {
+        $shown = "de strategie $(Get-SafeName -Value $reported -MaxLength 24)"
+    }
+    $Session.Warnings.Add("Prepare-Capture.ps1 meldde $shown in RISE-CAPTURE; gevraagd was $requested (buildVm.sysprepStrategy). Het bewijs dat sysprep klaar is, blijft de ImageState.")
+}
+
 # De herstart van de bouw-VM voor het vastleggen. Prepare-Capture.ps1 weigert als er een herstart openstaat (CBS RebootPending,
 # PendingFileRenameOperations; run 4 stopte daar), en de pakketten en de lockdown laten er een achter, ook als Windows Update uit staat. De
 # pipeline herstart de VM daarom altijd, na de laatste bouwstap en de fase Mark (Invoke-VmMarkStep) en vóór al het andere van de vastlegfase:
@@ -1520,7 +1554,8 @@ function Invoke-VmMarkStep {
 # Het lab zoekt uit waarom sysprep op de bouw-VM niet klaar komt. In run 5 draaide sysprep (de taak als tijdelijk account) 1200 seconden zonder
 # de ImageState te halen (sysprep-timeout) en zonder dat er een logregel van te zien was. Het lab draait alleen in de diagnosemodus: de VM wordt
 # nooit vastgelegd (geen deallocate, geen generalize, geen imageversie, geen test-VM) en de run eindigt altijd als mislukt.
-#   - Faalt de gewone Capture met sysprep-timeout, sysprep-failed of sysprep-not-started, dan eerst de diagnose-delen 1, 2, 4, 5 en 6 van Prepare-Capture.ps1
+#   - Faalt de gewone Capture met sysprep-timeout, sysprep-failed of sysprep-not-started (of, bij de strategie StartProcess, met process-start-failed of native-compile-failed:
+#     het proces is dan niet gestart), dan eerst de diagnose-delen 1, 2, 4, 5 en 6 van Prepare-Capture.ps1
 #     (-Phase Diagnose -Part N, alleen lezen), dan per strategie van buildVm.sysprepLab.strategies een proef (-Phase Capture -Lab -Strategy X
 #     -WeggegooideVm -Apply), met na elke mislukte proef dezelfde delen opnieuw. Een geslaagde proef stopt de reeks.
 #   - Met buildVm.sysprepLab.control (de controlerun) draaien alleen verify-windows-build, de herstart, de extensierondes en
@@ -1574,8 +1609,12 @@ function Get-VmLabRecord {
     return $Session.Lab
 }
 
-# Is de laatste stap van de sessie een Capture die faalde met sysprep-timeout, sysprep-failed of sysprep-not-started? Dan geeft deze functie de reden, de stap en de
-# duur van de Run Command; anders $null. Alleen dan start het lab (zie hierboven). De reden komt uit Invoke-VmScript (Reason RISE-CAPTURE: <code>).
+# Is de laatste stap van de sessie een Capture die faalde met sysprep-timeout, sysprep-failed of sysprep-not-started, of (de strategie StartProcess) met process-start-failed of
+# native-compile-failed? Dan geeft deze functie de reden, de stap en de duur van de Run Command; anders $null. Alleen dan start het lab (zie hierboven). De reden komt uit
+# Invoke-VmScript (Reason RISE-CAPTURE: <code>). De twee laatste codes zijn de StartProcess-vorm van 'sysprep is niet gestart': LogonUser of CreateProcessAsUser faalde, of
+# de native hulpklasse is niet te compileren. Er is dan niets gegeneraliseerd, en het lab kan een strategie proberen die ze niet nodig heeft.
+$script:VmSysprepLabTriggerReasons = @('sysprep-timeout', 'sysprep-failed', 'sysprep-not-started', 'process-start-failed', 'native-compile-failed')
+
 function Get-VmSysprepFailure {
     [CmdletBinding()]
     param(
@@ -1593,7 +1632,7 @@ function Get-VmSysprepFailure {
     }
     $prefix = 'RISE-CAPTURE: '
     $reason = [string] $last.Reason
-    if ($reason -cnotin "${prefix}sysprep-timeout", "${prefix}sysprep-failed", "${prefix}sysprep-not-started") {
+    if (-not $reason.StartsWith($prefix, [StringComparison]::Ordinal) -or $script:VmSysprepLabTriggerReasons -cnotcontains $reason.Substring($prefix.Length)) {
         return $null
     }
     $seconds = 0
@@ -2063,7 +2102,9 @@ function Invoke-VmDiagnoseCaptureStep {
         Write-SafeLine "Diagnose: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)"
     }
     if ($null -ne $Lab -and $null -ne $sysprepFailure) {
-        $trigger = "de gewone Capture faalde met $($sysprepFailure.Reason) (stap $($sysprepFailure.Step), $($sysprepFailure.Seconds) seconden). De pipeline draait eerst de diagnose-delen $(Get-VmLabDiagnosePartText -Lab $Lab) en daarna de strategieen $($Lab.Strategies -join ', ') van $($Lab.TimeoutMinutes) minuten, met na elke mislukte proef dezelfde delen. Er komt geen imageversie en geen test-VM."
+        $captureText = 'de gewone Capture'
+        if ([string] $Session.CaptureStrategy -ne '') { $captureText = "de gewone Capture (strategie $([string] $Session.CaptureStrategy))" }
+        $trigger = "$captureText faalde met $($sysprepFailure.Reason) (stap $($sysprepFailure.Step), $($sysprepFailure.Seconds) seconden). De pipeline draait eerst de diagnose-delen $(Get-VmLabDiagnosePartText -Lab $Lab) en daarna de strategieen $($Lab.Strategies -join ', ') van $($Lab.TimeoutMinutes) minuten, met na elke mislukte proef dezelfde delen. Er komt geen imageversie en geen test-VM."
         Invoke-VmSysprepLab -Session $Session -Lab $Lab -Trigger $trigger -CaptureFailure $sysprepFailure
     }
 }
@@ -2129,6 +2170,7 @@ function Invoke-VmCapture {
         throw "Prepare-Capture.ps1 meldde niet RISE-CAPTURE met ok true en state $($script:VmCaptureImageState): sysprep is niet klaar. Dat de VM stilstaat, is geen bewijs."
     }
     Write-SafeLine "Sysprep klaar: de VM meldt $($script:VmCaptureImageState)."
+    Add-VmCaptureStrategyNote -Session $Session -Output $answer.Output
 
     [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-na-prepare-capture' -Clock $Session.Clock -Action {
             Assert-VmNoForeignExtension -Session $Session -Stage 'na Prepare-Capture'
@@ -2536,13 +2578,24 @@ function Invoke-VmImageBuild {
     if ($null -ne $configuredMinutes) { $sysprepMinutes = [int] $configuredMinutes }
     $lab = Get-OptionalProperty -InputObject $Parameters -Name 'LabSteps'
     $control = ($null -ne $lab -and $lab.Control -eq $true)
+    # De strategie van de gewone Capture (buildVm.sysprepStrategy). In de controlerun is er geen gewone Capture.
+    $captureStrategy = [string] (Get-OptionalProperty -InputObject $Parameters -Name 'CaptureStrategy' -Default '')
     $session = New-VmBuildSession -ResourceGroup $group -VmName $vmName -Location $Parameters.Location -WorkDirectory $Context.WorkDirectory `
         -BuildDeadlineUtc $started.AddMinutes($Parameters.BuildTimeoutMinutes) -BuildTimeoutMinutes $Parameters.BuildTimeoutMinutes `
-        -Sleep $Context.Sleep -Clock $clock -Diagnose $diagnose -SysprepTimeoutMinutes $sysprepMinutes
+        -Sleep $Context.Sleep -Clock $clock -Diagnose $diagnose -SysprepTimeoutMinutes $sysprepMinutes -CaptureStrategy $captureStrategy
     $Facts.BuildStarted = $true
     if ($diagnose) {
         $session.Notes.Add('Diagnosemodus (buildVm.continueAfterStepFailure): een stap die mislukt, stopt de build niet. Er komt dan nooit een imageversie en nooit een test-VM.')
         Write-SafeLine 'Diagnosemodus aan (buildVm.continueAfterStepFailure): een mislukte stap stopt de build niet; er komt dan geen imageversie en geen test-VM.'
+    }
+    if ($captureStrategy -ne '' -and -not $control) {
+        $session.Notes.Add("Sysprep draait in de gewone Capture met de strategie $captureStrategy (buildVm.sysprepStrategy; de productieset is $($script:SysprepProductionStrategies -join ', ')). Er is geen keten: na een gestarte sysprep die mislukt of verloopt is de VM onbruikbaar, dus de pipeline probeert nooit een tweede strategie; het sysprep-lab (buildVm.sysprepLab) is alleen diagnose.")
+        Write-SafeLine "Sysprep draait in de gewone Capture met de strategie $captureStrategy (buildVm.sysprepStrategy)."
+        $strategyMeasurement = Get-SysprepStrategyMeasurement -Strategy $captureStrategy
+        if ($strategyMeasurement -ne '') {
+            $session.Notes.Add($strategyMeasurement)
+            Write-SafeLine $strategyMeasurement
+        }
     }
     if ($sysprepMinutes -gt 0) {
         $session.Notes.Add("Sysprep wacht hoogstens $sysprepMinutes minuten (buildVm.sysprepTimeoutMinutes); de stap prepare-capture krijgt hoogstens $(Get-VmCaptureStepMinutes -Session $session) minuten.")

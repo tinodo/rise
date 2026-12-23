@@ -545,9 +545,12 @@ Invoke-ImageTest -Name 'Configuratie: het sysprep-lab hoort bij de bouwmethode v
     $aibLab.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue (& $lab)
     Assert-Throws { Assert-ImageConfig -ConfigText ($aibLab | ConvertTo-Json -Depth 10) } 'sysprepLab werkt alleen bij buildMethod vm' 'en geen lab bij Image Builder'
 
-    # De instellingen: zonder wachttijd en lab is er niets; de standaard van de proef is 8 minuten; control zet Account vooraan.
+    # De instellingen: zonder wachttijd en lab is er niets; de standaard van de proef is 8 minuten; control zet Account vooraan. De strategie van de gewone Capture is
+    # standaard StartProcess (zonder sleutel).
     $plain = Get-SysprepSettings -Config (Read-ImageConfig -Path 'image/config/rise-test.json' -CheckPacks)
     Assert-True ($null -eq $plain.TimeoutMinutes -and $null -eq $plain.Lab) 'rise-test.json heeft geen wachttijd en geen lab: Prepare-Capture.ps1 krijgt zijn eigen standaard'
+    Assert-Equal 'StartProcess' $plain.Strategy 'rise-test.json noemt geen strategie: de gewone Capture gebruikt de standaard StartProcess'
+    Assert-True ($null -eq (Get-OptionalProperty -InputObject (Read-ImageConfig -Path 'image/config/rise-test.json' -CheckPacks).buildVm -Name 'sysprepStrategy')) 'en de sleutel staat er niet in'
     $inMemory = Get-SysprepSettings -Config ([pscustomobject]@{ buildVm = [pscustomobject]@{ sysprepLab = [pscustomobject]@{ strategies = @('System', 'AccountXaml') } } })
     Assert-Equal 8 $inMemory.Lab.TimeoutMinutes 'de standaard van een proef is 8 minuten'
     Assert-Equal 'System,AccountXaml' ($inMemory.Lab.Strategies -join ',') 'de volgorde van de configuratie blijft'
@@ -563,13 +566,16 @@ Invoke-ImageTest -Name 'Configuratie: het sysprep-lab hoort bij de bouwmethode v
     $smokeSettings = Get-SysprepSettings -Config $smoke
     Assert-Equal 8 $smokeSettings.TimeoutMinutes 'de rooktest wacht hoogstens 8 minuten op sysprep'
     Assert-True ($null -ne $smokeSettings.Lab -and -not $smokeSettings.Lab.Control) 'de rooktest heeft het lab, zonder control'
-    Assert-Equal 'TaskS4U,StartProcess,TaskBuiltinAdmin,StartProcessBuiltinAdmin' ($smokeSettings.Lab.Strategies -join ',') 'met de strategieen TaskS4U, StartProcess, TaskBuiltinAdmin en StartProcessBuiltinAdmin, in die volgorde'
+    Assert-Equal 'TaskS4U,TaskBuiltinAdmin,StartProcessBuiltinAdmin' ($smokeSettings.Lab.Strategies -join ',') 'met de strategieen TaskS4U, TaskBuiltinAdmin en StartProcessBuiltinAdmin, in die volgorde (StartProcess is de strategie van de gewone Capture)'
+    Assert-Equal 'StartProcess' $smokeSettings.Strategy 'de gewone Capture van de rooktest draait met StartProcess (buildVm.sysprepStrategy)'
+    Assert-Equal 'StartProcess' ([string] $smoke.buildVm.sysprepStrategy) 'ook in de configuratie zelf'
     Assert-Equal 5 $smokeSettings.Lab.TimeoutMinutes 'van 5 minuten'
     Assert-Equal 120 ([int] $smoke.buildVm.buildTimeoutMinutes) 'en 120 minuten bouwtijd'
     $controlConfig = Read-ImageConfig -Path 'image/config/rise-smoke-control.json' -CheckPacks
     $controlSettings = Get-SysprepSettings -Config $controlConfig
     Assert-True ($controlSettings.Lab.Control) 'rise-smoke-control.json is de controlerun'
     Assert-Equal 'Account,TaskS4U,StartProcess,TaskBuiltinAdmin,StartProcessBuiltinAdmin,System' ($controlSettings.Lab.Strategies -join ',') 'met Account eerst en System als laatste'
+    Assert-True ($null -eq (Get-OptionalProperty -InputObject $controlConfig.buildVm -Name 'sysprepStrategy')) 'de controlerun heeft geen gewone Capture en dus geen sysprepStrategy'
     Assert-Equal 5 $controlSettings.Lab.TimeoutMinutes 'van 5 minuten'
     Assert-True (-not (Get-PostBuildSettings -Config $controlConfig).Enabled) 'zonder de tests na de build'
     Assert-Equal 'rise-testapp' ($controlConfig.packs -join ',') 'met het pakket dat het schema eist'
@@ -577,8 +583,9 @@ Invoke-ImageTest -Name 'Configuratie: het sysprep-lab hoort bij de bouwmethode v
     $expected = & $load 'rise-smoke.json'
     $expected.buildVm.sysprepLab.control = $true
     $expected.buildVm.sysprepLab.strategies = @('Account', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin', 'System')
+    $expected.buildVm.PSObject.Properties.Remove('sysprepStrategy')
     $expected.postBuild.enabled = $false
-    Assert-Equal ($expected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-control.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-control.json is rise-smoke.json met control, de zes strategieen en postBuild uit, en verder niets'
+    Assert-Equal ($expected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-control.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-control.json is rise-smoke.json met control, de zes strategieen, zonder sysprepStrategy en met postBuild uit, en verder niets'
 
     # Alle zeven strategieen zijn toegestaan (schema en Get-SysprepSettings); een achtste of een dubbele niet.
     $all = & $load 'rise-test.json'
@@ -596,6 +603,25 @@ Invoke-ImageTest -Name 'Configuratie: het sysprep-lab hoort bij de bouwmethode v
     Assert-Throws { Assert-ImageConfig -ConfigText ($double | ConvertTo-Json -Depth 10) } 'schema' 'een strategie twee keer wordt geweigerd'
     $slugs = @('Account', 'AccountXaml', 'System', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin') | ForEach-Object { Get-SysprepLabSlug -Strategy $_ }
     Assert-Equal 'account,account-xaml,system,task-s4u,start-process,task-builtin-admin,start-process-builtin-admin' ($slugs -join ',') 'de namen van de stappen per strategie'
+
+    # De strategie van de gewone Capture (buildVm.sysprepStrategy): de productieset Account, TaskS4U en StartProcess, standaard StartProcess. AccountXaml, System, TaskBuiltinAdmin en
+    # StartProcessBuiltinAdmin zijn alleen voor het lab.
+    foreach ($name in 'Account', 'TaskS4U', 'StartProcess') {
+        $allowed = & $load 'rise-test.json'
+        $allowed.buildVm | Add-Member -NotePropertyName sysprepStrategy -NotePropertyValue $name
+        Assert-ImageConfig -ConfigText ($allowed | ConvertTo-Json -Depth 10)
+        Assert-Equal $name (Get-SysprepSettings -Config $allowed).Strategy ('de strategie ' + $name + ' komt in de instellingen')
+    }
+    foreach ($name in 'AccountXaml', 'System', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin', 'Onbekend', 'startprocess') {
+        $refused = & $load 'rise-test.json'
+        $refused.buildVm | Add-Member -NotePropertyName sysprepStrategy -NotePropertyValue $name
+        Assert-Throws { Assert-ImageConfig -ConfigText ($refused | ConvertTo-Json -Depth 10) } 'schema' ('de strategie ' + $name + ' is er niet voor de gewone Capture (schema)')
+        Assert-Throws { Get-SysprepSettings -Config $refused } 'kent de strategie' ('en ook buiten het schema geweigerd: ' + $name)
+    }
+    Assert-Equal 'StartProcess' (Get-SysprepSettings -Config ([pscustomobject]@{ buildVm = [pscustomobject]@{ size = 'Standard_D4ds_v5' } })).Strategy 'zonder sleutel is de standaard StartProcess'
+    $aibStrategy = & $load 'rise-test-aib.json'
+    $aibStrategy.buildVm | Add-Member -NotePropertyName sysprepStrategy -NotePropertyValue 'StartProcess'
+    Assert-Throws { Assert-ImageConfig -ConfigText ($aibStrategy | ConvertTo-Json -Depth 10) } 'sysprepStrategy werkt alleen bij buildMethod vm' 'Image Builder voert sysprep zelf uit: geen strategie'
 }
 
 Invoke-ImageTest -Name 'Stappen: de lijst van de bouw-VM heeft dezelfde namen, soorten en volgorde als de customizers van image-template.bicep' -Action {

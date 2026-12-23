@@ -638,6 +638,155 @@ function Measure-LogonProbe {
     }
 }
 
+# Meet de gewone Capture (het productiepad, zonder -Lab) met een vervanger voor sysprep, vanuit SYSTEM zoals Run Command: het echte script Prepare-Capture.ps1 met -Apply -Phase Capture
+# -Strategy X, alle controles, de echte providers voor het tijdelijke account, het profiel, het proces (LogonUser en CreateProcessAsUser), de taak (Account en TaskS4U), de wachtlus en de
+# opruiming, op een nagemaakte map voor RISE, Windows en de pakketten. Nagemaakt is alleen wat de runner niet heeft of niet mag wijzigen: de staat van de lockdown en de markering (in de
+# nepmap), de taak RISE First Boot, TiWorker en een openstaande herstart (die hebben hun eigen toets), de diensten wuauserv en usosvc, de opstarttijd, het register van de Store en van
+# RDP, de WinHTTP-proxy en ImageState (een bestand). Het commando is cmd.exe in plaats van sysprep.exe: het schrijft zijn bewijs (wie het is) naar een map en zet daar ImageState (niet
+# bij -StandInExit anders dan 0). NOOIT het echte sysprep. Schrijft regels RESULT <id> <sleutel>=<waarde> en SCRIPT [<id>] <regel>. Gooit nooit: wat misgaat, staat als sleutel error.
+function Measure-ProductionCapture {
+    param([string] $Id, [string] $Directory, [string] $CaptureScript, [string] $Strategy, [int] $StandInExit = 0)
+    $AccountName = 'rise-lp-' + $Id.ToLowerInvariant()
+    $TaskName = 'RISE LivePrep ' + $Id
+    $full = $env:COMPUTERNAME + '\' + $AccountName
+    $base = Join-Path $Directory $Id
+    $root = Join-Path $base 'RISE'
+    $staging = Join-Path $base 'RISE-build'
+    $windows = Join-Path $base 'Windows'
+    $packages = Join-Path $base 'Packages'
+    $evidence = Join-Path $base 'evidence'
+    $tempOne = Join-Path $windows 'Temp'
+    $tempTwo = Join-Path $base 'tmp'
+    $marker = Join-Path $root 'state\build-vm.marker'
+    $stateFile = Join-Path $root 'state\lockdown.json'
+    $statusFile = Join-Path $tempOne 'rise-capture-status.log'
+    $ranFile = Join-Path $evidence 'ran.txt'
+    $userFile = Join-Path $evidence 'user.csv'
+    $stateText = Join-Path $evidence 'imagestate.txt'
+    $stateJson = '{"schemaVersion":1,"mode":"apply","dataSha256":"' + ('a' * 64) + '","steps":[{"name":"logs","changed":[],"unchanged":[],"absent":[],"skipped":[],"notes":[]},{"name":"remove-staging","changed":[],"unchanged":[],"absent":[],"skipped":[],"notes":[]}]}'
+    function Add-Fact {
+        param([string] $Key, $Value)
+        Write-Meting ('RESULT ' + $Id + ' ' + $Key + '=' + (([string] $Value) -replace '\s+', ' '))
+    }
+    Write-Meting ('METING: [' + $Id + '] de gewone Capture (productiepad, zonder -Lab) met de strategie ' + $Strategy + ' en een vervanger voor sysprep (afsluitcode ' + $StandInExit + '), vanuit ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+    try {
+        foreach ($folder in @((Join-Path $root 'state'), (Join-Path $root 'logs'), (Join-Path $root 'bin'), (Join-Path $windows 'System32\Sysprep\Panther'), $tempOne, $tempTwo, $packages, $evidence)) { [void] [System.IO.Directory]::CreateDirectory($folder) }
+        [System.IO.File]::WriteAllText($stateFile, $stateJson)
+        [System.IO.File]::WriteAllText($marker, 'RISE-BUILD-VM 1')
+        # De map voor het bewijs: het tijdelijke account is nog niet gemaakt, dus Administrators krijgen schrijfrechten (het account wordt er lid van en heeft een verhoogd token).
+        $null = & (Join-Path $env:WINDIR 'System32\icacls.exe') $evidence /grant '*S-1-5-32-544:(OI)(CI)M'
+        Add-Fact 'grantExit' $LASTEXITCODE
+        $cmd = Join-Path $env:WINDIR 'System32\cmd.exe'
+        $arguments = '/c "echo ran> ' + $ranFile + ' & whoami /user /fo csv /nh > ' + $userFile
+        if ($StandInExit -eq 0) { $arguments += ' & echo IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE> ' + $stateText }
+        $arguments += ' & exit ' + $StandInExit + '"'
+        $fake = @{ Store = $null }
+        $overrides = @{}
+        $overrides['GetSysprepCommand'] = { return [pscustomobject]@{ Path = $cmd; Arguments = $arguments } }.GetNewClosure()
+        $overrides['GetImageState'] = {
+            if ([System.IO.File]::Exists($stateText)) { return ([System.IO.File]::ReadAllText($stateText)).Trim() }
+            return 'IMAGE_STATE_COMPLETE'
+        }.GetNewClosure()
+        $overrides['ProcessRunning'] = {
+            param($Name)
+            if ($Name -eq 'TiWorker') { return $false }
+            return (@(Get-Process -Name $Name -ErrorAction SilentlyContinue).Count -gt 0)
+        }
+        $overrides['RegistryKeyExists'] = {
+            param($Path)
+            if ($Path -like '*Component Based Servicing*' -or $Path -like '*RebootRequired*') { return $false }
+            return (Test-Path -LiteralPath $Path)
+        }
+        $overrides['GetRegistryValue'] = {
+            param($Key, $Name)
+            if ($Name -eq 'AutoDownload') {
+                if ($null -eq $fake.Store) { return $null }
+                return , $fake.Store
+            }
+            if ($Name -eq 'SSLCertificateSHA1Hash' -or $Name -eq 'PendingFileRenameOperations') { return $null }
+            $item = Get-ItemProperty -LiteralPath $Key -Name $Name -ErrorAction SilentlyContinue
+            if ($null -eq $item) { return $null }
+            return , $item.$Name
+        }.GetNewClosure()
+        $overrides['SetRegistryValue'] = { param($Key, $Name, $Value) $fake.Store = [int] $Value }.GetNewClosure()
+        $overrides['ResetWinHttpProxy'] = { }
+        $overrides['GetService'] = {
+            param($Name)
+            if ($Name -eq 'wuauserv' -or $Name -eq 'usosvc') { return [pscustomobject]@{ Exists = $true; Status = 'Stopped'; StartType = 'Manual' } }
+            $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+            if ($null -eq $service) { return [pscustomobject]@{ Exists = $false; Status = ''; StartType = '' } }
+            return [pscustomobject]@{ Exists = $true; Status = [string] $service.Status; StartType = [string] $service.StartType }
+        }
+        $overrides['GetBootTime'] = { return [DateTimeOffset]::Now.AddHours(-1) }
+        $overrides['GetTask'] = {
+            param($Name)
+            if ($Name -eq 'RISE First Boot') { return [pscustomobject]@{ State = 'Ready'; LastTaskResult = [int64] 0 } }
+            $task = @(Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue)
+            if ($task.Count -eq 0) { return $null }
+            $result = $null
+            $info = Get-ScheduledTaskInfo -TaskName $Name -ErrorAction SilentlyContinue
+            if ($null -ne $info) { $result = [int64] $info.LastTaskResult }
+            return [pscustomobject]@{ State = [string] $task[0].State; LastTaskResult = $result }
+        }
+        # De accounts en profielen van EEN run: de resten van andere toetsen (profielen die niet meer te verwijderen zijn) horen er niet bij.
+        $overrides['GetRiseAccounts'] = {
+            $names = @(Get-LocalUser -ErrorAction Stop | Where-Object { $_.Name -like ($AccountName + '*') } | ForEach-Object { [string] $_.Name })
+            return , $names
+        }.GetNewClosure()
+        $overrides['GetRiseProfileLeftovers'] = {
+            $paths = New-Object System.Collections.Generic.List[string]
+            foreach ($item in @(Get-CimInstance -ClassName Win32_UserProfile -ErrorAction Stop)) {
+                $path = [string] $item.LocalPath
+                if ($path -and ([System.IO.Path]::GetFileName($path)) -like ($AccountName + '*')) { [void] $paths.Add($path) }
+            }
+            foreach ($directory in @(Get-ChildItem -LiteralPath (Join-Path $env:SystemDrive 'Users') -Directory -Force -Filter ($AccountName + '*') -ErrorAction SilentlyContinue)) {
+                if (-not ($paths -contains $directory.FullName)) { [void] $paths.Add($directory.FullName) }
+            }
+            return , $paths.ToArray()
+        }.GetNewClosure()
+
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        $global:LASTEXITCODE = $null
+        $lines = @(& $CaptureScript -Apply -Phase Capture -Strategy $Strategy -Root $root -StagingRoot $staging -WindowsDirectory $windows -PackagesRoot $packages -TempDirectory @($tempOne, $tempTwo) -AccountName $AccountName -TaskName $TaskName -SysprepTimeoutSeconds 120 -StartGraceSeconds 120 -Providers $overrides | ForEach-Object { [string] $_ })
+        $exit = $global:LASTEXITCODE
+        Add-Fact 'seconds' ([int] $watch.Elapsed.TotalSeconds)
+        Add-Fact 'exit' $exit
+        Add-Fact 'last' $lines[$lines.Count - 1]
+        Add-Fact 'lineCount' $lines.Count
+        $bytes = 0
+        foreach ($line in $lines) { $bytes += $line.Length + 2; Write-Meting ('SCRIPT [' + $Id + '] ' + $line) }
+        Add-Fact 'bytes' $bytes
+        Add-Fact 'ascii' (@($lines | Where-Object { $_ -cnotmatch '\A[\x20-\x7E]*\z' }).Count -eq 0)
+
+        Add-Fact 'markerLeft' ([System.IO.File]::Exists($marker))
+        Add-Fact 'lockdownLeft' ([System.IO.File]::Exists($stateFile))
+        Add-Fact 'stateFiles' (@(Get-ChildItem -LiteralPath (Join-Path $root 'state') -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object) -join ',')
+        Add-Fact 'logFiles' (@(Get-ChildItem -LiteralPath (Join-Path $root 'logs') -Force -ErrorAction SilentlyContinue).Count)
+        Add-Fact 'statusFile' ([System.IO.File]::Exists($statusFile))
+        Add-Fact 'storeValue' $fake.Store
+        Add-Fact 'evidenceRan' ([System.IO.File]::Exists($ranFile))
+        $userText = ''
+        if ([System.IO.File]::Exists($userFile)) { $userText = [System.IO.File]::ReadAllText($userFile) }
+        $userRows = @($userText -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | ConvertFrom-Csv -Header 'Name', 'Sid')
+        $userName = ''
+        if ($userRows.Count -gt 0) { $userName = [string] $userRows[0].Name }
+        Add-Fact 'evidenceUser' $userName
+        Add-Fact 'userIsAccount' ($userName -ieq $full)
+        Add-Fact 'accountLeft' (@(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $AccountName }).Count)
+        Add-Fact 'taskLeft' ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue))
+        Add-Fact 'profileFolderLeft' (@(Get-ChildItem -LiteralPath (Join-Path $env:SystemDrive 'Users') -Directory -Force -Filter ($AccountName + '*') -ErrorAction SilentlyContinue).Count)
+        if ('RiseNative' -as [type]) { Add-Fact 'openHandles' ([RiseNative]::OpenHandles) }
+    }
+    catch {
+        Add-Fact 'error' (([string] $_.Exception.Message) -replace '\s+', ' ')
+    }
+    finally {
+        # Wat een mislukte toets achterlaat, gaat toch weg: het account en de taak van deze run.
+        try { if (@(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $AccountName }).Count -gt 0) { Remove-LocalUser -Name $AccountName -ErrorAction SilentlyContinue; Add-Fact 'forcedCleanup' 'account' } } catch { $null = $_ }
+        try { if ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue; Add-Fact 'forcedCleanup' 'taak' } } catch { $null = $_ }
+    }
+}
+
 # Draait een script als SYSTEM, zoals Run Command op de bouw-VM, met een eenmalige taak, en geeft de regels terug die het script naar
 # het uitvoerbestand schreef (de laatste is KLAAR). Een taak die niet klaar komt, wordt gestopt.
 function Invoke-AsSystem {
@@ -702,7 +851,7 @@ try {
 
         Assert-Equal 0 $exit 'een plan geeft afsluitcode 0'
         $last = $lines[$lines.Count - 1]
-        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"lockdown-state-missing","plan":true}' $last 'op de runner ontbreekt de staat van de lockdown: dat is de eerste reden'
+        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"lockdown-state-missing","plan":true,"strategy":"Account"}' $last 'op de runner ontbreekt de staat van de lockdown: dat is de eerste reden; het plan noemt de strategie'
         Assert-Equal 1 @($lines | Where-Object { $_.StartsWith('RISE-CAPTURE ') }).Count 'precies een resultaatregel'
         foreach ($line in $lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line) }
 
@@ -938,7 +1087,7 @@ try {
         Assert-Equal '0' $script:SystemPlan.Exit 'het plan als SYSTEM geeft afsluitcode 0'
         Assert-True ($script:SystemPlan.Lines.Count -gt 0) 'het plan als SYSTEM heeft uitvoer'
         $planLast = $script:SystemPlan.Lines[$script:SystemPlan.Lines.Count - 1]
-        Assert-True ($planLast -cmatch '^RISE-CAPTURE \{"ok":(true|false)(,"reason":"[a-z0-9-]+")?,"plan":true\}$') ('de planregel als SYSTEM: ' + $planLast)
+        Assert-True ($planLast -cmatch '^RISE-CAPTURE \{"ok":(true|false)(,"reason":"[a-z0-9-]+")?,"plan":true,"strategy":"Account"\}$') ('de planregel als SYSTEM: ' + $planLast)
         Assert-Equal 18 @($script:SystemPlan.Lines | Where-Object { $_ -cmatch '^CONTROLE [a-z0-9-]+: (OK|FOUT )' }).Count 'het plan als SYSTEM toont alle 18 controles'
 
         foreach ($id in 'P1', 'S1') {
@@ -1272,18 +1421,19 @@ try {
         Assert-Equal $auditBefore.Text $auditAfter.Text 'en de controle op aanmelden ook'
     }
 
-    Invoke-ImageTest -Name 'Live: het laboratorium weigert zonder -Apply, zonder -WeggegooideVm en met een strategie zonder -Lab, en wijzigt niets' -Action {
+    Invoke-ImageTest -Name 'Live: het laboratorium weigert zonder -Apply en zonder -WeggegooideVm, de strategieen van alleen het laboratorium weigeren zonder -Lab en een strategie buiten de fase Capture bestaat niet; niets wijzigt' -Action {
         $before = Get-MachineSettings
         $cases = @(
             @{ Arguments = @{ Lab = $true; WeggegooideVm = $true }; Reason = 'lab-needs-apply'; Last = 'RISE-CAPTURE {"ok":false,"reason":"lab-needs-apply","strategy":"Account","lab":true}' },
             @{ Arguments = @{ Lab = $true; Apply = $true }; Reason = 'lab-needs-disposable-vm'; Last = 'RISE-CAPTURE {"ok":false,"reason":"lab-needs-disposable-vm","strategy":"Account","lab":true}' },
             @{ Arguments = @{ Lab = $true; Apply = $true; Strategy = 'System' }; Reason = 'lab-needs-disposable-vm'; Last = 'RISE-CAPTURE {"ok":false,"reason":"lab-needs-disposable-vm","strategy":"System","lab":true}' },
-            @{ Arguments = @{ Strategy = 'AccountXaml'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab"}' },
-            @{ Arguments = @{ Strategy = 'TaskS4U'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab"}' },
-            @{ Arguments = @{ Strategy = 'StartProcess'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab"}' },
-            @{ Arguments = @{ Strategy = 'TaskBuiltinAdmin'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab"}' },
-            @{ Arguments = @{ Strategy = 'StartProcessBuiltinAdmin'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab"}' },
+            @{ Arguments = @{ Strategy = 'AccountXaml'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab","strategy":"AccountXaml"}' },
+            @{ Arguments = @{ Strategy = 'System'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab","strategy":"System"}' },
+            @{ Arguments = @{ Strategy = 'TaskBuiltinAdmin'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab","strategy":"TaskBuiltinAdmin"}' },
+            @{ Arguments = @{ Strategy = 'StartProcessBuiltinAdmin'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab","strategy":"StartProcessBuiltinAdmin"}' },
             @{ Arguments = @{ Lab = $true; Apply = $true; Strategy = 'StartProcessBuiltinAdmin' }; Reason = 'lab-needs-disposable-vm'; Last = 'RISE-CAPTURE {"ok":false,"reason":"lab-needs-disposable-vm","strategy":"StartProcessBuiltinAdmin","lab":true}' },
+            @{ Arguments = @{ Phase = 'Mark'; Strategy = 'StartProcess'; Apply = $true }; Reason = 'strategy-needs-capture-phase'; Last = 'RISE-MARK {"ok":false,"reason":"strategy-needs-capture-phase"}' },
+            @{ Arguments = @{ Phase = 'Diagnose'; Part = 1; Strategy = 'TaskS4U' }; Reason = 'strategy-needs-capture-phase'; Last = 'RISE-DIAGNOSE {"ok":false,"reason":"strategy-needs-capture-phase"}' },
             @{ Arguments = @{ Phase = 'Diagnose'; Apply = $true }; Reason = 'part-required'; Last = 'RISE-DIAGNOSE {"ok":false,"reason":"part-required"}' },
             @{ Arguments = @{ Phase = 'Diagnose'; Part = 6; TaskEventLog = $true }; Reason = 'task-event-log-needs-capture'; Last = 'RISE-DIAGNOSE {"ok":false,"reason":"task-event-log-needs-capture"}' }
         )
@@ -1440,6 +1590,114 @@ try {
             Assert-Equal '0' $c['leftAccounts'] ($id + ': het account is weg')
             Assert-Equal '0' $c['openHandles'] ($id + ': alle handvatten zijn dicht')
         }
+    }
+
+    # De gewone Capture (het productiepad, zonder -Lab), als laatste: het echte script met -Apply -Phase Capture -Strategy X en alle controles, vanuit SYSTEM, met een vervanger voor sysprep (cmd.exe
+    # in plaats van sysprep.exe; NOOIT het echte sysprep op de runner) op een nagemaakte map voor RISE, Windows en de pakketten (zie Measure-ProductionCapture voor wat nagemaakt is). Vast staat:
+    #   P1  StartProcess, de vervanger slaagt: afsluitcode 0 en RISE-CAPTURE ok met de ImageState en de strategie, de vervanger draaide als het tijdelijke account (LogonUser en CreateProcessAsUser),
+    #       de markering is weg (als laatste voor het proces startte), lockdown.json blijft, het statusbestand is weg, het account en alle handvatten zijn weg, er is geen taak.
+    #   P2  StartProcess, de vervanger eindigt met 42: sysprep-failed met de code in hex, de LOGONPROBE bij een mislukking, het statusbestand blijft, account en handvatten zijn toch opgeruimd.
+    #   P3  TaskS4U, de vervanger slaagt: dezelfde eisen met een taak als het tijdelijke account (logontype S4U); de taak en het account zijn weg.
+    # Gemeten (METING, niet afgedwongen): of het profiel van het account na UnloadUserProfile (StartProcess) of na de taak (TaskS4U) te verwijderen is.
+    Invoke-ImageTest -Name 'Live: de gewone Capture (productiepad, zonder -Lab) draait met StartProcess en TaskS4U een vervanger voor sysprep als het tijdelijke account, met alle controles, en ruimt alles op' -Action {
+        $directory = Join-Path $env:WINDIR ('Temp\rise-prod-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void] [System.IO.Directory]::CreateDirectory($directory)
+        $measured = @{}
+        $scriptLines = @{}
+        try {
+            $copy = Join-Path $directory 'Prepare-Capture.ps1'
+            Copy-Item -LiteralPath $captureScript -Destination $copy
+            $helpers = Get-FunctionText -Path $liveTestFile -Name @('Write-Meting', 'Measure-ProductionCapture')
+            $outPath = Join-Path $directory 'out.txt'
+            $text = New-Object System.Collections.Generic.List[string]
+            [void] $text.Add('Set-StrictMode -Version Latest')
+            [void] $text.Add('$ErrorActionPreference = ''Stop''')
+            [void] $text.Add('$script:MeasureFile = ''' + $outPath + '''')
+            foreach ($helper in $helpers) { [void] $text.Add($helper) }
+            foreach ($line in @(
+                    'try {',
+                    ('    Measure-ProductionCapture -Id ''P1'' -Directory ''' + $directory + ''' -CaptureScript ''' + $copy + ''' -Strategy ''StartProcess'''),
+                    ('    Measure-ProductionCapture -Id ''P2'' -Directory ''' + $directory + ''' -CaptureScript ''' + $copy + ''' -Strategy ''StartProcess'' -StandInExit 42'),
+                    ('    Measure-ProductionCapture -Id ''P3'' -Directory ''' + $directory + ''' -CaptureScript ''' + $copy + ''' -Strategy ''TaskS4U'''),
+                    '}',
+                    'catch {',
+                    '    Write-Meting (''FOUT in het meetscript: '' + $_.Exception.Message)',
+                    '}',
+                    'finally {',
+                    '    Write-Meting ''KLAAR''',
+                    '}')) { [void] $text.Add($line) }
+
+            $run = Invoke-AsSystem -ScriptText ($text -join "`r`n") -Directory $directory -TimeoutSeconds 600
+            ('METING: de gewone Capture als SYSTEM: klaar ' + $run.Finished + ', resultaat van de taak 0x' + ([int64] $run.TaskResult).ToString('x') + ', ' + $run.Lines.Count + ' regels') | Out-Host
+            foreach ($line in $run.Lines) {
+                $result = [regex]::Match($line, '^RESULT (\S+) (\w+)=(.*)$')
+                if ($result.Success) {
+                    $id = $result.Groups[1].Value
+                    if (-not $measured.ContainsKey($id)) { $measured[$id] = @{} }
+                    $measured[$id][$result.Groups[2].Value] = $result.Groups[3].Value
+                }
+                ('METING: [productie] ' + $line) | Out-Host
+            }
+        }
+        finally {
+            foreach ($user in @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'rise-lp-*' })) { Remove-LocalUser -Name $user.Name -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Assert-Equal 0 @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'rise-lp-*' }).Count 'er blijft geen account van de meting staan'
+
+        foreach ($entry in @(
+                @{ Id = 'P1'; Strategy = 'StartProcess'; Exit = '0'; Ok = $true; Reason = '' },
+                @{ Id = 'P2'; Strategy = 'StartProcess'; Exit = '1'; Ok = $false; Reason = 'sysprep-failed' },
+                @{ Id = 'P3'; Strategy = 'TaskS4U'; Exit = '0'; Ok = $true; Reason = '' })) {
+            $id = [string] $entry.Id
+            Assert-True ($measured.ContainsKey($id)) ($id + ': de meting heeft resultaten')
+            $m = $measured[$id]
+            $errorText = ''
+            if ($m.ContainsKey('error')) { $errorText = [string] $m['error'] }
+            Assert-Equal '' $errorText ($id + ': de meting draaide zonder fout: ' + $errorText)
+            ('METING: ' + $id + ' (' + $entry.Strategy + '): ' + [string] $m['seconds'] + ' s, afsluitcode ' + [string] $m['exit'] + ', ' + [string] $m['last'] + ', het bewijs draaide als ' + [string] $m['evidenceUser'] + ', profielmap blijft ' + [string] $m['profileFolderLeft'] + ', openstaande handvatten ' + [string] $m['openHandles']) | Out-Host
+
+            # De resultaatregel en de afsluitcode, met de strategie.
+            Assert-Equal $entry.Exit $m['exit'] ($id + ': de afsluitcode')
+            if ($entry.Ok) { Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE","strategy":"' + $entry.Strategy + '"}') $m['last'] ($id + ': de resultaatregel: ok, de ImageState en de strategie, zonder lab') }
+            else { Assert-Equal ('RISE-CAPTURE {"ok":false,"reason":"' + $entry.Reason + '","strategy":"' + $entry.Strategy + '"}') $m['last'] ($id + ': de resultaatregel met de reden en de strategie, zonder lab') }
+            Assert-Equal 'True' $m['ascii'] ($id + ': alleen ASCII')
+            Assert-True ([int] $m['bytes'] -lt 3500) ($id + ': de uitvoer past in de 4 KB van Run Command: ' + [string] $m['bytes'] + ' bytes')
+
+            # Wat er van RISE op de VM blijft: de markering is weg, lockdown.json blijft, er is niets van een eerste start, en alles van de run is opgeruimd.
+            Assert-Equal 'False' $m['markerLeft'] ($id + ': de markering van de bouw-VM is weg (als laatste voor sysprep startte)')
+            Assert-Equal 'True' $m['lockdownLeft'] ($id + ': lockdown.json blijft')
+            Assert-Equal 'lockdown.json' $m['stateFiles'] ($id + ': state bevat alleen lockdown.json')
+            Assert-Equal '0' $m['logFiles'] ($id + ': logs is leeg')
+            Assert-Equal '0' $m['accountLeft'] ($id + ': het tijdelijke account is weg')
+            Assert-Equal 'False' $m['taskLeft'] ($id + ': er is geen taak van de run meer')
+            Assert-True (-not $m.ContainsKey('forcedCleanup')) ($id + ': het script ruimde zelf alles op (geen opruiming door de toets)')
+            Assert-Equal '2' $m['storeValue'] ($id + ': de Store-autoupdate is gezet (in het nepregister)')
+            if ($m.ContainsKey('openHandles')) { Assert-Equal '0' $m['openHandles'] ($id + ': alle handvatten van het proces zijn dicht') }
+            # De vervanger draaide, en als het tijdelijke account (niet als SYSTEM).
+            Assert-Equal 'True' $m['evidenceRan'] ($id + ': de vervanger voor sysprep draaide')
+            Assert-Equal 'True' $m['userIsAccount'] ($id + ': en draaide als het tijdelijke account: ' + [string] $m['evidenceUser'])
+            if ($entry.Ok) { Assert-Equal 'False' $m['statusFile'] ($id + ': het statusbestand gaat weg bij een succes') }
+            else { Assert-Equal 'True' $m['statusFile'] ($id + ': het statusbestand blijft bij een mislukking (de fase Diagnose deel 1 toont het)') }
+        }
+
+        # De uitvoer van het script zelf: wat bij de resultaatregel hoort. StartProcess noemt LogonUser en CreateProcessAsUser en sluit het profiel; een mislukking toont de LOGONPROBE.
+        $p1 = @($run.Lines | Where-Object { $_.StartsWith('SCRIPT [P1] ') } | ForEach-Object { $_.Substring(12) })
+        $p2 = @($run.Lines | Where-Object { $_.StartsWith('SCRIPT [P2] ') } | ForEach-Object { $_.Substring(12) })
+        $p3 = @($run.Lines | Where-Object { $_.StartsWith('SCRIPT [P3] ') } | ForEach-Object { $_.Substring(12) })
+        Assert-True ($p1.Count -gt 3 -and $p2.Count -gt 3 -and $p3.Count -gt 3) 'de uitvoer van de drie runs is er'
+        Assert-Equal 'RISE capture-voorbereiding (UITVOEREN, strategie StartProcess)' $p1[0] 'P1: de eerste regel noemt de strategie'
+        Assert-Equal 'RISE capture-voorbereiding (UITVOEREN, strategie TaskS4U)' $p3[0] 'P3: de eerste regel noemt de strategie'
+        Assert-True (@($p1 | Where-Object { $_ -match '^STARTPROC: LogonUser (BATCH|INTERACTIVE) gelukt' }).Count -eq 1) 'P1: LogonUser slaagde (en het type staat in de uitvoer)'
+        Assert-True (@($p1 | Where-Object { $_ -eq 'STARTPROC: profiel ontladen (UnloadUserProfile)' }).Count -eq 1) 'P1: het profiel is ontladen voor het account werd opgeruimd'
+        Assert-True (@($p1 | Where-Object { $_.StartsWith('LOGONPROBE') }).Count -eq 0) 'P1: geen LOGONPROBE bij een succes'
+        Assert-True (@($p2 | Where-Object { $_ -match '^SYSPREP: het gestarte proces is geeindigd met resultaat 0x2a zonder dat ImageState is bereikt$' }).Count -eq 1) 'P2: de afsluitcode in hex'
+        Assert-True (@($p2 | Where-Object { $_ -match '^LOGONPROBE rise-lp-p2: BATCH (ja|nee) ' }).Count -eq 1) 'P2: de LOGONPROBE staat bij de mislukking'
+        Assert-True (@($p3 | Where-Object { $_.StartsWith('STARTPROC:') }).Count -eq 0) 'P3: een taak en geen gestart proces'
+        foreach ($tail in @(@{ Id = 'P1'; Lines = $p1 }, @{ Id = 'P3'; Lines = $p3 })) {
+            Assert-True (@($tail.Lines | Where-Object { $_ -match '^OK: na het opruimen is ImageState nog IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE, markering weg, state en logs schoon, geen rise-account' }).Count -eq 1) ($tail.Id + ': de eindcontrole van de productie')
+        }
+        foreach ($id in 'P1', 'P2', 'P3') { Assert-True ([string] $measured[$id]['exit'] -ne '') ($id + ': het script gaf een afsluitcode') }
     }
 }
 finally {

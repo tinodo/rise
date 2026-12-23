@@ -214,7 +214,7 @@ function Invoke-ImageBuildPreflight {
         $labStrategies = @()
         if ($null -ne $sysprep.Lab) { $labStrategies = @($sysprep.Lab.Strategies) }
         $vmScripts = Get-VmBuildScriptInfo -RepositoryRoot $Context.RepositoryRoot -Repository $Context.Repository -CommitSha $Context.CommitSha -WindowsUpdate $update.Enabled `
-            -SysprepTimeout:($null -ne $sysprep.TimeoutMinutes) -Lab:($null -ne $sysprep.Lab) -LabStrategy $labStrategies
+            -SysprepTimeout:($null -ne $sysprep.TimeoutMinutes) -Lab:($null -ne $sysprep.Lab) -LabStrategy $labStrategies -CaptureStrategy $sysprep.Strategy
         if ($update.Enabled) {
             Write-SafeLine "Bouwmethode vm: Windows Update in hoogstens $($update.MaxPasses) passes (met herstart ertussen), daarna sysprep op de bouw-VM en een versie per gallery."
         }
@@ -241,13 +241,20 @@ function Invoke-ImageBuildPreflight {
         if ($null -ne $probe.SysprepTimeoutMinutes) {
             Write-SafeLine "Sysprep wacht hoogstens $($probe.SysprepTimeoutMinutes) minuten (buildVm.sysprepTimeoutMinutes, -SysprepTimeoutSeconds)."
         }
+        if (-not ($null -ne $probe.LabSteps -and $probe.LabSteps.Control)) {
+            Write-SafeLine "Sysprep draait in de gewone Capture met de strategie $($probe.CaptureStrategy) (buildVm.sysprepStrategy; de productieset is $($script:SysprepProductionStrategies -join ', '), standaard $($script:DefaultSysprepStrategy)). Er is geen keten: de pipeline probeert nooit een tweede strategie."
+            $strategyMeasurement = Get-SysprepStrategyMeasurement -Strategy ([string] $probe.CaptureStrategy)
+            if ($strategyMeasurement -ne '') {
+                Write-SafeLine $strategyMeasurement
+            }
+        }
         if ($null -ne $probe.LabSteps) {
             $partText = Get-VmLabDiagnosePartText -Lab $probe.LabSteps
             if ($probe.LabSteps.Control) {
                 Write-SafeLine "Sysprep-lab, CONTROLERUN (buildVm.sysprepLab.control): alleen verify-windows-build, geen fase Mark en geen gewone Capture; de strategieen $($probe.LabSteps.Strategies -join ', ') van $($probe.LabSteps.TimeoutMinutes) minuten, na een mislukte proef de diagnose-delen $partText. Er komt geen imageversie en geen test-VM."
             }
             else {
-                Write-SafeLine "Sysprep-lab (buildVm.sysprepLab): faalt de gewone Capture met sysprep-timeout, sysprep-failed of sysprep-not-started, dan eerst de diagnose-delen $partText en daarna de strategieen $($probe.LabSteps.Strategies -join ', ') van $($probe.LabSteps.TimeoutMinutes) minuten, met na een mislukte proef dezelfde delen. Er komt geen imageversie en geen test-VM."
+                Write-SafeLine "Sysprep-lab (buildVm.sysprepLab): faalt de gewone Capture met sysprep-timeout, sysprep-failed, sysprep-not-started, process-start-failed of native-compile-failed, dan eerst de diagnose-delen $partText en daarna de strategieen $($probe.LabSteps.Strategies -join ', ') van $($probe.LabSteps.TimeoutMinutes) minuten, met na een mislukte proef dezelfde delen. Slaagt de gewone Capture, dan komt er een imageversie (het lab draait dan niet); draait het lab, dan komt er geen imageversie en geen test-VM."
             }
         }
         [void] (New-BuildVmParameters -Config $config -Tags ([ordered]@{ 'rise-owner' = 'rise' }) -SourceVersion '26200.1.1' -AdminPassword (New-TestVmPassword))
