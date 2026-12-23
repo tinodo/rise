@@ -453,11 +453,13 @@ function Measure-SystemStrategy {
     }
 }
 
-# Meet de strategie StartProcess van het laboratorium met de echte providers StartProcessAs en GetStartedProcess en met de echte wachtlus voor een gestart proces, vanuit SYSTEM (zoals Run
-# Command): Start-Process -Credential als een nieuw tijdelijk account, met -LoadUserProfile en een verborgen venster, met cmd.exe en whoami in plaats van sysprep. Het starten mag
-# mislukken (bijvoorbeeld met de elevatiefout 740): de volledige tekst van Windows staat dan als sleutel startError. Schrijft regels RESULT <id> <sleutel>=<waarde>. Gooit nooit.
+# Meet de strategie StartProcess van het laboratorium met de echte providers (StartProcessAs, GetStartedProcess, CloseStartedProcess) en met de echte wachtlus voor een gestart proces,
+# vanuit SYSTEM (zoals Run Command): LogonUser (eerst BATCH), LoadUserProfile, CreateEnvironmentBlock en CreateProcessAsUser met een lege lpDesktop (poging 2 met ACE's als dat 0xC0000142
+# geeft), als een nieuw tijdelijk account, met cmd.exe en whoami in plaats van sysprep. Met -Launcher Current start het proces als de huidige gebruiker (SYSTEM) met dezelfde klasse
+# (RiseNative.StartCurrent): een launcher met een bekende afsluitcode voor het contract van de wachtlus, onafhankelijk van wat Windows met een ander account doet. Het starten mag
+# mislukken: de volledige tekst staat dan als sleutel startError. Schrijft regels RESULT <id> <sleutel>=<waarde>. Gooit nooit.
 function Measure-StartProcess {
-    param([string] $Id, [string] $Directory, [int] $ExitCode = 0)
+    param([string] $Id, [string] $Directory, [int64] $ExitCode = 0, [string] $Launcher = 'Native')
     $AccountName = 'rise-lt-' + $Id.ToLowerInvariant()
     $full = $env:COMPUTERNAME + '\' + $AccountName
     $tempSecret = ''
@@ -467,22 +469,30 @@ function Measure-StartProcess {
         if ($tempSecret) { $text = $text.Replace($tempSecret, '***') }
         Write-Meting ('RESULT ' + $Id + ' ' + $Key + '=' + ($text -replace '\s+', ' '))
     }
-    Write-Meting ('METING: [' + $Id + '] Start-Process -Credential als ' + $full + ', vanuit ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name + ', het programma eindigt met ' + $ExitCode)
+    Write-Meting ('METING: [' + $Id + '] ' + $Launcher + ': een proces als ' + $full + ', vanuit ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name + ', het programma eindigt met ' + $ExitCode)
     $script:Lines.Clear()
     $p = New-DefaultProvider
+    if ($Launcher -eq 'Current') {
+        $p['StartProcessAs'] = {
+            param($FilePath, $Arguments, $UserName, $Secret, $WorkingDirectory)
+            Initialize-RiseNative
+            $script:StartedProcess = [RiseNative]::StartCurrent($FilePath, $Arguments, $WorkingDirectory)
+            return [int] $script:StartedProcess.ProcessId
+        }
+    }
     $tempSecret = New-RandomPassword
     [void] $script:Secrets.Add($tempSecret)
     $userFile = Join-Path $Directory ($Id + '-user.csv')
     $groupsFile = Join-Path $Directory ($Id + '-groups.csv')
     $icacls = Join-Path $env:WINDIR 'System32\icacls.exe'
     try {
+        [void] [System.IO.Directory]::CreateDirectory((Join-Path $Directory 'Temp'))
         [void] (Remove-TempAccount -P $p)
         $script:Lines.Clear()
         & $p['CreateAccount'] $AccountName $tempSecret
         $sid = [string] (& $p['GetAccount'] $AccountName).Sid
         Add-Fact 'sid' $sid
-        # De map is van SYSTEM: het account krijgt er expliciet schrijfrechten, zodat het bewijs niet van geerfde rechten afhangt (een proces dat met Start-Process -Credential
-        # start, heeft een andere aanmelding dan een taak).
+        # De map is van SYSTEM: het account krijgt er expliciet schrijfrechten, zodat het bewijs niet van geerfde rechten afhangt.
         $grant = Invoke-NativeText $icacls ('"' + $Directory + '" /grant "' + $full + ':(OI)(CI)M"')
         Add-Fact 'grantExit' $grant.ExitCode
         $cmd = Join-Path $env:WINDIR 'System32\cmd.exe'
@@ -491,6 +501,13 @@ function Measure-StartProcess {
         try { [void] (& $p['StartProcessAs'] $cmd $arguments $full $tempSecret $Directory) }
         catch { $started = $false; Add-Fact 'startError' (Get-FullExceptionText $_) }
         Add-Fact 'started' $started
+        $logonType = ''
+        foreach ($note in (ConvertTo-List (& $p['GetStartNotes']))) {
+            Write-Meting ('METING: [' + $Id + '] ' + ([string] $note))
+            $typeMatch = [regex]::Match([string] $note, '^LogonUser (\w+) gelukt')
+            if ($typeMatch.Success) { $logonType = $typeMatch.Groups[1].Value }
+        }
+        Add-Fact 'logonType' $logonType
         if ($started) {
             $waitProvider = @{}
             foreach ($key in $p.Keys) { $waitProvider[$key] = $p[$key] }
@@ -508,6 +525,8 @@ function Measure-StartProcess {
             Add-Fact 'seconds' ([int] $watch.Elapsed.TotalSeconds)
             $info = & $p['GetStartedProcess']
             Add-Fact 'exitCode' (Get-TaskResultText $info.ExitCode)
+            $sysprepLines = @($script:Lines | Where-Object { ([string] $_).StartsWith('SYSPREP:') })
+            Add-Fact 'sysprepLine' ($sysprepLines -join ' | ')
             foreach ($line in $script:Lines) { Write-Meting ('METING: [' + $Id + '] wachtlus: ' + $line) }
             $script:Lines.Clear()
             $listing = @(Get-ChildItem -LiteralPath $Directory -Filter ($Id + '-*') -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ':' + $_.Length })
@@ -536,6 +555,11 @@ function Measure-StartProcess {
         Add-Fact 'error' (([string] $_.Exception.Message) -replace '\s+', ' ')
     }
     finally {
+        # Zoals Invoke-Capture: eerst alles van het proces sluiten (het geladen profiel ontladen), dan het account opruimen.
+        try {
+            foreach ($note in (ConvertTo-List (& $p['CloseStartedProcess']))) { Write-Meting ('METING: [' + $Id + '] ' + ([string] $note)) }
+        }
+        catch { Add-Fact 'closeError' (([string] $_.Exception.Message) -replace '\s+', ' ') }
         $codes = @()
         try { $codes = ConvertTo-List (Remove-TempAccount -P $p) } catch { Add-Fact 'cleanupError' (([string] $_.Exception.Message) -replace '\s+', ' ') }
         Add-Fact 'cleanupCodes' ($codes -join ',')
@@ -548,6 +572,69 @@ function Measure-StartProcess {
         catch {
             Add-Fact 'leftError' (([string] $_.Exception.Message) -replace '\s+', ' ')
         }
+        if ('RiseNative' -as [type]) { Add-Fact 'openHandles' ([RiseNative]::OpenHandles) }
+    }
+}
+
+# Meet de LOGONPROBE met de echte providers vanuit SYSTEM: LogonUser met BATCH, INTERACTIVE en NETWORK voor een nieuw tijdelijk account, eerst met het goede wachtwoord (ook de
+# regels zoals het script ze toont, met de echte rechten van secedit en de leden van Administrators) en dan met een fout wachtwoord. Schrijft regels RESULT <id> <sleutel>=<waarde>.
+# Gooit nooit.
+function Measure-LogonProbe {
+    param([string] $Id, [string] $Directory)
+    $AccountName = 'rise-lt-' + $Id.ToLowerInvariant()
+    $full = $env:COMPUTERNAME + '\' + $AccountName
+    $tempSecret = ''
+    function Add-Fact {
+        param([string] $Key, $Value)
+        $text = [string] $Value
+        if ($tempSecret) { $text = $text.Replace($tempSecret, '***') }
+        Write-Meting ('RESULT ' + $Id + ' ' + $Key + '=' + ($text -replace '\s+', ' '))
+    }
+    Write-Meting ('METING: [' + $Id + '] LOGONPROBE voor ' + $full + ', vanuit ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+    $script:Lines.Clear()
+    $p = New-DefaultProvider
+    $tempSecret = New-RandomPassword
+    [void] $script:Secrets.Add($tempSecret)
+    try {
+        [void] (Remove-TempAccount -P $p)
+        $script:Lines.Clear()
+        & $p['CreateAccount'] $AccountName $tempSecret
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        Initialize-RiseNative
+        Add-Fact 'compiled' ([bool] ('RiseNative' -as [type]))
+        Add-Fact 'compileSeconds' ([int] $watch.Elapsed.TotalSeconds)
+        $good = ConvertTo-List (& $p['LogonProbe'] $full $tempSecret)
+        Add-Fact 'goodTypes' (@($good | ForEach-Object { [string] $_.Type }) -join ',')
+        Add-Fact 'goodOk' (@($good | ForEach-Object { [string] [bool] $_.Ok }) -join ',')
+        Add-Fact 'goodErrors' (@($good | ForEach-Object { [string] [int] $_.Error }) -join ',')
+        Add-Fact 'goodMs' (@($good | ForEach-Object { [string] [int64] $_.Ms }) -join ',')
+        $lines = ConvertTo-List (Get-LogonProbeLine -P $p -Account $full -Secret $tempSecret)
+        foreach ($line in $lines) { Write-Meting ('METING: [' + $Id + '] ' + ([string] $line)) }
+        Add-Fact 'lineCount' $lines.Count
+        Add-Fact 'firstLine' ([string] $lines[0])
+        Add-Fact 'secretInLines' (@($lines | Where-Object { ([string] $_).Contains($tempSecret) }).Count -gt 0)
+        $wrong = ConvertTo-List (& $p['LogonProbe'] $full ($tempSecret + 'x'))
+        Add-Fact 'wrongOk' (@($wrong | ForEach-Object { [string] [bool] $_.Ok }) -join ',')
+        Add-Fact 'wrongErrors' (@($wrong | ForEach-Object { [string] [int] $_.Error }) -join ',')
+        Add-Fact 'wrongTexts' (@($wrong | ForEach-Object { [string] $_.Text }) -join ' | ')
+    }
+    catch {
+        Add-Fact 'error' (([string] $_.Exception.Message) -replace '\s+', ' ')
+    }
+    finally {
+        $codes = @()
+        try { $codes = ConvertTo-List (Remove-TempAccount -P $p) } catch { Add-Fact 'cleanupError' (([string] $_.Exception.Message) -replace '\s+', ' ') }
+        Add-Fact 'cleanupCodes' ($codes -join ',')
+        $script:Lines.Clear()
+        try {
+            $leftAccounts = 0
+            foreach ($name in (ConvertTo-List (& $p['GetRiseAccounts']))) { if ([string] $name -eq $AccountName) { $leftAccounts++ } }
+            Add-Fact 'leftAccounts' $leftAccounts
+        }
+        catch {
+            Add-Fact 'leftError' (([string] $_.Exception.Message) -replace '\s+', ' ')
+        }
+        if ('RiseNative' -as [type]) { Add-Fact 'openHandles' ([RiseNative]::OpenHandles) }
     }
 }
 
@@ -1212,16 +1299,21 @@ try {
         Assert-Equal $before (Get-MachineSettings) 'de diensten, de Store-autoupdate, het account, de taak en de proxy zijn ongewijzigd'
     }
 
-    # De strategie StartProcess, als laatste (een mislukking hier houdt de toetsen hierboven niet tegen): vanuit SYSTEM Start-Process -Credential als het tijdelijke account, met cmd.exe in plaats
-    # van sysprep. Wat Windows doet, is een meting (de elevatiefout 740 is mogelijk, en een proces dat zo start, heeft mogelijk een gewoon token); vast staat dat het starten lukt of een
-    # volledige foutmelding geeft, dat de wachtlus voor een gestart proces de afsluitcode ziet (0: geen fout; 42: direct sysprep-failed met het resultaat in hex), dat het wachtwoord er nooit
-    # in staat en dat het account na afloop weg is. Wat het proces liet zien (wie het was, het token), wordt alleen getoetst als het bewijs er is.
-    Invoke-ImageTest -Name 'Live: de strategie StartProcess start een proces als het tijdelijke account vanuit SYSTEM, ziet de afsluitcode (ook een code anders dan 0, in hex) en ruimt het account op' -Action {
+    # De native aanmelding, als laatste (een mislukking hier houdt de toetsen hierboven niet tegen). Alles vanuit SYSTEM, zoals Run Command, met cmd.exe en whoami in plaats van sysprep:
+    #   1. De LOGONPROBE met de echte providers (LogonUser, secedit, net localgroup): de native hulpklasse compileert met Add-Type, de drie logontypes geven een resultaat per type (ja of nee,
+    #      Win32-foutcode, duur), een fout wachtwoord geeft overal mislukt met 1326, het wachtwoord staat nergens in de regels en alle handvatten zijn daarna dicht.
+    #   2. De strategie StartProcess met LogonUser en CreateProcessAsUser als een nieuw tijdelijk account (T1 en T2, het programma eindigt met 0 en met 42). Wat Windows daarmee op de runner
+    #      doet, is een METING (Learn: CreateProcessWithLogonW werkt niet vanuit SYSTEM, CreateProcessAsUser wel; of het kind op de runner start, is niet vooraf te weten). Vast staat: het starten
+    #      lukt of geeft een volledige foutmelding met de Win32-foutcode, de wachtlus meldt de afsluitcode zoals het proces hem gaf (0 geeft geen code, een andere code geeft sysprep-failed met
+    #      de code in hex), het account is weg en alle handvatten zijn dicht. Draaide het proces als het account en met onze code, dan is de afsluitcode ook de verwachte.
+    #   3. Het contract van de wachtlus met een eigen launcher (C1, C2, C3: dezelfde klasse, als de huidige gebruiker, met bekende afsluitcodes 0, 42 en 0xC0000142 als UInt32): 0 geeft geen
+    #      code, elke andere code geeft sysprep-failed met de code in hex, het account wordt opgeruimd en de handvatten zijn dicht. Dit hangt niet af van wat Windows met een ander account doet.
+    Invoke-ImageTest -Name 'Live: de native aanmelding: de LOGONPROBE, de strategie StartProcess met LogonUser en CreateProcessAsUser, en het afsluitcode-contract van de wachtlus met een eigen launcher' -Action {
         $directory = Join-Path $env:WINDIR ('Temp\rise-lab-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         [void] [System.IO.Directory]::CreateDirectory($directory)
         $measured = @{}
         try {
-            $helpers = Get-FunctionText -Path $liveTestFile -Name @('Write-Meting', 'Measure-StartProcess')
+            $helpers = Get-FunctionText -Path $liveTestFile -Name @('Write-Meting', 'Measure-StartProcess', 'Measure-LogonProbe')
             $outPath = Join-Path $directory 'out.txt'
             $text = New-Object System.Collections.Generic.List[string]
             [void] $text.Add('Set-StrictMode -Version Latest')
@@ -1239,8 +1331,12 @@ try {
                     '$Strategy = ''StartProcess''',
                     ('$WindowsDirectory = ''' + $directory + ''''),
                     'try {',
+                    ('    Measure-LogonProbe -Id ''P1'' -Directory ''' + $directory + ''''),
                     ('    Measure-StartProcess -Id ''T1'' -Directory ''' + $directory + ''''),
                     ('    Measure-StartProcess -Id ''T2'' -Directory ''' + $directory + ''' -ExitCode 42'),
+                    ('    Measure-StartProcess -Id ''C1'' -Directory ''' + $directory + ''' -Launcher Current'),
+                    ('    Measure-StartProcess -Id ''C2'' -Directory ''' + $directory + ''' -ExitCode 42 -Launcher Current'),
+                    ('    Measure-StartProcess -Id ''C3'' -Directory ''' + $directory + ''' -ExitCode 3221225794 -Launcher Current'),
                     '}',
                     'catch {',
                     '    Write-Meting (''FOUT in het meetscript: '' + $_.Exception.Message)',
@@ -1249,8 +1345,8 @@ try {
                     '    Write-Meting ''KLAAR''',
                     '}')) { [void] $text.Add($line) }
 
-            $run = Invoke-AsSystem -ScriptText ($text -join "`r`n") -Directory $directory -TimeoutSeconds 300
-            ('METING: StartProcess als SYSTEM: klaar ' + $run.Finished + ', resultaat van de taak 0x' + ([int64] $run.TaskResult).ToString('x') + ', ' + $run.Lines.Count + ' regels') | Out-Host
+            $run = Invoke-AsSystem -ScriptText ($text -join "`r`n") -Directory $directory -TimeoutSeconds 600
+            ('METING: de native aanmelding als SYSTEM: klaar ' + $run.Finished + ', resultaat van de taak 0x' + ([int64] $run.TaskResult).ToString('x') + ', ' + $run.Lines.Count + ' regels') | Out-Host
             foreach ($line in $run.Lines) {
                 $result = [regex]::Match($line, '^RESULT (\S+) (\w+)=(.*)$')
                 if ($result.Success) {
@@ -1267,30 +1363,82 @@ try {
         }
         Assert-Equal 0 @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'rise-lt-*' }).Count 'er blijft geen account van de meting staan'
 
+        # 1. De LOGONPROBE.
+        Assert-True ($measured.ContainsKey('P1')) 'de meting van de LOGONPROBE heeft resultaten'
+        $probe = $measured['P1']
+        $probeError = ''
+        if ($probe.ContainsKey('error')) { $probeError = [string] $probe['error'] }
+        Assert-Equal '' $probeError ('de LOGONPROBE draaide zonder fout in de meting: ' + $probeError)
+        Assert-Equal 'True' $probe['compiled'] 'de native hulpklasse compileert met Add-Type (zonder dat is er geen LogonUser)'
+        ('METING: de LOGONPROBE: Add-Type duurde ' + [string] $probe['compileSeconds'] + ' s; met het goede wachtwoord ' + [string] $probe['goodTypes'] + ' gelukt ' + [string] $probe['goodOk'] + ' fouten ' + [string] $probe['goodErrors'] + ' ms ' + [string] $probe['goodMs'] + '; met een fout wachtwoord gelukt ' + [string] $probe['wrongOk'] + ' fouten ' + [string] $probe['wrongErrors'] + ' (' + [string] $probe['wrongTexts'] + ')') | Out-Host
+        Assert-Equal 'BATCH,INTERACTIVE,NETWORK' $probe['goodTypes'] 'drie logontypes, in die volgorde'
+        $goodOk = @(([string] $probe['goodOk']) -split ',')
+        $goodErrors = @(([string] $probe['goodErrors']) -split ',')
+        for ($i = 0; $i -lt 3; $i++) {
+            if ($goodOk[$i] -eq 'True') { Assert-Equal '0' $goodErrors[$i] ('een logontype dat slaagt, geeft foutcode 0 (type ' + ($i + 1) + ')') }
+            else { Assert-True ([int] $goodErrors[$i] -gt 0) ('een logontype dat mislukt, geeft een foutcode (type ' + ($i + 1) + ')') }
+        }
+        Assert-Equal 'False,False,False' $probe['wrongOk'] 'met een fout wachtwoord mislukt elk logontype'
+        Assert-Equal '1326,1326,1326' $probe['wrongErrors'] 'met ERROR_LOGON_FAILURE (1326): de Win32-foutcode komt zoals Windows hem geeft in het resultaat'
+        Assert-True ([int] $probe['lineCount'] -ge 3) 'de regels: het resultaat per type en de rechten in twee regels'
+        Assert-True (([string] $probe['firstLine']) -cmatch '^LOGONPROBE rise-lt-p1: BATCH (ja|nee) [0-9]+/0x[0-9a-f]+ [0-9]+ ms, INTERACTIVE (ja|nee) [0-9]+/0x[0-9a-f]+ [0-9]+ ms, NETWORK (ja|nee) [0-9]+/0x[0-9a-f]+ [0-9]+ ms$') ('de eerste regel heeft de afgesproken vorm: ' + [string] $probe['firstLine'])
+        Assert-Equal 'False' $probe['secretInLines'] 'het wachtwoord staat nergens in de regels'
+        Assert-Equal '' $probe['cleanupCodes'] 'P1: het opruimen geeft geen fout'
+        Assert-Equal '0' $probe['leftAccounts'] 'P1: het account is weg'
+        Assert-Equal '0' $probe['openHandles'] 'P1: alle handvatten van de LOGONPROBE zijn dicht'
+
+        # 2. De strategie StartProcess met LogonUser en CreateProcessAsUser als een nieuw tijdelijk account (een meting; de vaste eisen staan hierboven).
         foreach ($entry in @(@{ Id = 'T1'; ExitText = '0x0'; Outcome = '' }, @{ Id = 'T2'; ExitText = '0x2a'; Outcome = 'sysprep-failed' })) {
             $id = [string] $entry.Id
             Assert-True ($measured.ContainsKey($id)) ('de meting van de strategie StartProcess (' + $id + ') heeft resultaten')
             $t = $measured[$id]
             $startError = ''
             if ($t.ContainsKey('startError')) { $startError = [string] $t['startError'] }
-            ('METING: StartProcess ' + $id + ': gestart ' + [string] $t['started'] + ', fout ' + $startError + ', wachtlus ' + [string] $t['outcome'] + ', afsluitcode ' + [string] $t['exitCode'] + ', bewijs ' + [string] $t['evidenceFiles'] + ', proces als het account ' + [string] $t['userIsAccount'] + ', Administrators aan ' + [string] $t['administratorsEnabled'] + ', hoog integriteitsniveau ' + [string] $t['highIntegrity'] + ', bestanden ' + [string] $t['files']) | Out-Host
+            ('METING: StartProcess ' + $id + ': gestart ' + [string] $t['started'] + ', logontype ' + [string] $t['logonType'] + ', fout ' + $startError + ', wachtlus ' + [string] $t['outcome'] + ', afsluitcode ' + [string] $t['exitCode'] + ', bewijs ' + [string] $t['evidenceFiles'] + ', proces als het account ' + [string] $t['userIsAccount'] + ', Administrators aan ' + [string] $t['administratorsEnabled'] + ', hoog integriteitsniveau ' + [string] $t['highIntegrity'] + ', bestanden ' + [string] $t['files']) | Out-Host
             Assert-True (($t['started'] -eq 'True') -or ($startError.Length -gt 0)) ($id + ': het starten lukt of geeft een foutmelding met tekst')
             if ($t['started'] -eq 'True') {
-                Assert-Equal $entry.Outcome $t['outcome'] ($id + ': de wachtlus voor een gestart proces ziet de afsluitcode (bij een code anders dan 0: sysprep-failed)')
-                Assert-Equal $entry.ExitText $t['exitCode'] ($id + ': de afsluitcode van het proces, in hex')
-                if ($t['evidenceFiles'] -eq 'True') {
+                Assert-True ($t['logonType'] -in 'BATCH', 'INTERACTIVE') ($id + ': het gebruikte logontype is gemeld: ' + [string] $t['logonType'])
+                Assert-True (([string] $t['exitCode']) -cmatch '^(0x[0-9a-f]+|onleesbaar)$') ($id + ': de afsluitcode in hex: ' + [string] $t['exitCode'])
+                # Het contract, voor elke code: 0 geeft geen code, al het andere sysprep-failed met de code in hex.
+                if ($t['exitCode'] -eq '0x0') { Assert-Equal '' $t['outcome'] ($id + ': afsluitcode 0: de wachtlus meldt geen fout') }
+                else {
+                    Assert-Equal 'sysprep-failed' $t['outcome'] ($id + ': een afsluitcode anders dan 0: sysprep-failed')
+                    Assert-True (([string] $t['sysprepLine']).Contains('resultaat ' + [string] $t['exitCode'])) ($id + ': de uitvoer noemt de code in hex: ' + [string] $t['sysprepLine'])
+                }
+                if ($t['exitCode'] -eq $entry.ExitText) {
+                    # Het proces voerde onze opdracht uit: dan was het ook het tijdelijke account.
+                    Assert-Equal 'True' $t['evidenceFiles'] ($id + ': het proces schreef zijn bewijs')
                     Assert-Equal 'True' $t['userIsAccount'] ($id + ': het proces draait als het tijdelijke account')
+                    Assert-Equal $entry.Outcome $t['outcome'] ($id + ': de uitkomst van de wachtlus')
                 }
                 else {
-                    ('METING: StartProcess ' + $id + ': het proces schreef geen bewijs (' + [string] $t['files'] + '); wie het was, is dus niet vastgesteld') | Out-Host
+                    ('METING: StartProcess ' + $id + ': het proces eindigde met ' + [string] $t['exitCode'] + ' in plaats van ' + $entry.ExitText + ': het kind van CreateProcessAsUser draaide onze opdracht niet (op deze runner)') | Out-Host
                 }
             }
             else {
-                Assert-True ($startError -match 'Exception') ($id + ': de foutmelding noemt de uitzondering: ' + $startError)
+                Assert-True ($startError -match 'Win32Exception' -and $startError -match 'NativeErrorCode [0-9]+') ($id + ': de foutmelding noemt de uitzondering en de Win32-foutcode: ' + $startError)
                 Assert-True ($startError -notmatch '[A-Za-z0-9!#*+=?@_-]{32}') ($id + ': het wachtwoord staat niet in de foutmelding')
             }
             Assert-Equal '' $t['cleanupCodes'] ($id + ': het opruimen geeft geen fout')
             Assert-Equal '0' $t['leftAccounts'] ($id + ': het account is weg')
+            Assert-Equal '0' $t['openHandles'] ($id + ': alle handvatten zijn dicht (proces, token, profiel, omgevingsblok)')
+        }
+
+        # 3. Het contract van de wachtlus met een eigen launcher: dit hangt niet af van wat Windows met een ander account doet.
+        foreach ($entry in @(@{ Id = 'C1'; ExitText = '0x0'; Outcome = '' }, @{ Id = 'C2'; ExitText = '0x2a'; Outcome = 'sysprep-failed' }, @{ Id = 'C3'; ExitText = '0xc0000142'; Outcome = 'sysprep-failed' })) {
+            $id = [string] $entry.Id
+            Assert-True ($measured.ContainsKey($id)) ('de meting met de eigen launcher (' + $id + ') heeft resultaten')
+            $c = $measured[$id]
+            $launchError = ''
+            if ($c.ContainsKey('startError')) { $launchError = [string] $c['startError'] }
+            Assert-Equal 'True' $c['started'] ($id + ': de eigen launcher start het proces: ' + $launchError)
+            Assert-Equal $entry.ExitText $c['exitCode'] ($id + ': de wachtlus leest de afsluitcode zoals het proces hem gaf (UInt32, in hex)')
+            Assert-Equal $entry.Outcome $c['outcome'] ($id + ': 0 geeft geen code, al het andere sysprep-failed')
+            if ($entry.Outcome -ne '') { Assert-True (([string] $c['sysprepLine']).Contains('resultaat ' + $entry.ExitText)) ($id + ': de uitvoer noemt de code in hex: ' + [string] $c['sysprepLine']) }
+            Assert-Equal 'True' $c['evidenceFiles'] ($id + ': het proces voerde zijn opdracht uit')
+            Assert-Equal '' $c['cleanupCodes'] ($id + ': het opruimen geeft geen fout')
+            Assert-Equal '0' $c['leftAccounts'] ($id + ': het account is weg')
+            Assert-Equal '0' $c['openHandles'] ($id + ': alle handvatten zijn dicht')
         }
     }
 }

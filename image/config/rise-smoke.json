@@ -19,7 +19,7 @@
     "sysprepTimeoutMinutes": 8,
     "sysprepLab": {
       "control": false,
-      "strategies": ["TaskS4U", "StartProcess", "TaskBuiltinAdmin"],
+      "strategies": ["TaskS4U", "StartProcess", "TaskBuiltinAdmin", "StartProcessBuiltinAdmin"],
       "timeoutMinutes": 5
     }
   },

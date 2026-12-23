@@ -563,7 +563,7 @@ Invoke-ImageTest -Name 'Configuratie: het sysprep-lab hoort bij de bouwmethode v
     $smokeSettings = Get-SysprepSettings -Config $smoke
     Assert-Equal 8 $smokeSettings.TimeoutMinutes 'de rooktest wacht hoogstens 8 minuten op sysprep'
     Assert-True ($null -ne $smokeSettings.Lab -and -not $smokeSettings.Lab.Control) 'de rooktest heeft het lab, zonder control'
-    Assert-Equal 'TaskS4U,StartProcess,TaskBuiltinAdmin' ($smokeSettings.Lab.Strategies -join ',') 'met de strategieen TaskS4U, StartProcess en TaskBuiltinAdmin'
+    Assert-Equal 'TaskS4U,StartProcess,TaskBuiltinAdmin,StartProcessBuiltinAdmin' ($smokeSettings.Lab.Strategies -join ',') 'met de strategieen TaskS4U, StartProcess, TaskBuiltinAdmin en StartProcessBuiltinAdmin, in die volgorde'
     Assert-Equal 5 $smokeSettings.Lab.TimeoutMinutes 'van 5 minuten'
     Assert-Equal 120 ([int] $smoke.buildVm.buildTimeoutMinutes) 'en 120 minuten bouwtijd'
     $controlConfig = Read-ImageConfig -Path 'image/config/rise-smoke-control.json' -CheckPacks
