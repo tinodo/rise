@@ -1146,8 +1146,9 @@ function Write-SysprepLog {
 
 # De taak: een eenmalige taak zonder trigger (hij wordt met de hand gestart), als het tijdelijke account en met de hoogste rechten.
 # LogonType S4U (standaard) bewaart geen wachtwoord; Password bewaart het wachtwoord; ServiceAccount is voor SYSTEM (alleen de strategie System van het
-# laboratorium). Het wachtwoord staat nooit in de XML: het gaat apart naar RegisterTask. De werkmap is standaard de map van het programma (bij
-# sysprep de Sysprep-map). De uitvoertijd van de taak is de wachttijd van het script plus 10 minuten (30 minuten bij de standaard van 20).
+# laboratorium; die komt niet in de XML, zie hieronder). Het wachtwoord staat nooit in de XML: het gaat apart naar RegisterTask. De werkmap is standaard
+# de map van het programma (bij sysprep de Sysprep-map). De uitvoertijd van de taak is de wachttijd van het script plus 10 minuten (30 minuten bij de
+# standaard van 20).
 function New-SysprepTaskXml {
     param([string] $Account, [string] $SysprepPath, [string] $Arguments, [ValidateSet('S4U', 'Password', 'ServiceAccount')] [string] $LogonType = 'S4U', [string] $WorkingDirectory, [int] $TimeLimitMinutes = 30)
     if (-not $WorkingDirectory) { $WorkingDirectory = [System.IO.Path]::GetDirectoryName($SysprepPath) }
@@ -1187,6 +1188,9 @@ function New-SysprepTaskXml {
         '  </Actions>',
         '</Task>'
     )
+    # Het XML-schema van de Taakplanner kent het logontype ServiceAccount niet (alleen S4U, Password, InteractiveToken en InteractiveTokenOrPassword): voor SYSTEM
+    # staat er geen LogonType in de XML en krijgt RegisterTask (COM) het logontype ServiceAccount mee. Gemeten op de runner: (9,35):LogonType:ServiceAccount.
+    if ($LogonType -eq 'ServiceAccount') { $lines = @($lines | Where-Object { $_ -notlike '*<LogonType>*' }) }
     return , $lines
 }
 

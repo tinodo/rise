@@ -2155,9 +2155,9 @@ try {
         Assert-True ($xml -match ('<Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File (&quot;)?' + [regex]::Escape($scriptPath) + '(&quot;)?</Arguments>')) 'met het meetscript als bestand'
         Assert-True ($xml.Contains('<WorkingDirectory>' + (Join-Path $case.Windows 'System32\Sysprep') + '</WorkingDirectory>')) 'met de Sysprep-map als werkmap'
         Assert-True ($xml.Contains('<UserId>' + $fullAccount + '</UserId>') -and $xml.Contains('<LogonType>Password</LogonType>') -and $xml.Contains('<RunLevel>HighestAvailable</RunLevel>')) 'als het tijdelijke account met de hoogste rechten'
-        $password = [string] $world.CreatePasswords[0]
-        Assert-True (-not $labScript.Contains($password) -and -not $xml.Contains($password) -and -not $run.Text.Contains($password)) 'het wachtwoord staat nergens: niet in het meetscript, de taak of de uitvoer'
-        foreach ($line in $world.StatusLines) { Assert-True (-not ([string] $line).Contains($password)) 'en niet in de statusregels' }
+        $generated = [string] $world.CreatePasswords[0]
+        Assert-True (-not $labScript.Contains($generated) -and -not $xml.Contains($generated) -and -not $run.Text.Contains($generated)) 'het wachtwoord staat nergens: niet in het meetscript, de taak of de uitvoer'
+        foreach ($line in $world.StatusLines) { Assert-True (-not ([string] $line).Contains($generated)) 'en niet in de statusregels' }
         Assert-True ($labScript -notmatch '(?i)wachtwoord|password') 'het meetscript kent geen wachtwoord'
 
         # Een mislukking: het logboek van het meetscript staat in de uitvoer, het script is toch verwijderd en het logboek en het statusbestand blijven.
@@ -2199,7 +2199,8 @@ try {
         Assert-True ($null -eq $world.RegisterPasswords[0]) 'de taak is zonder wachtwoord geregistreerd'
         Assert-Equal 'ServiceAccount' ([string] $world.RegisterLogonTypes[0]) 'met het logontype ServiceAccount'
         $xml = [string] $world.Registered['RISE Sysprep']
-        Assert-True ($xml.Contains('<UserId>S-1-5-18</UserId>') -and $xml.Contains('<LogonType>ServiceAccount</LogonType>') -and $xml.Contains('<RunLevel>HighestAvailable</RunLevel>')) 'de XML: SYSTEM, ServiceAccount, de hoogste rechten'
+        Assert-True ($xml.Contains('<UserId>S-1-5-18</UserId>') -and $xml.Contains('<RunLevel>HighestAvailable</RunLevel>')) 'de XML: SYSTEM en de hoogste rechten'
+        Assert-True ($xml -notmatch '<LogonType>') 'zonder LogonType in de XML: het schema van de Taakplanner kent ServiceAccount niet (gemeten op de runner); RegisterTask krijgt het via COM'
         Assert-True ($xml.Contains('<Command>' + (Join-Path $case.Windows 'System32\Sysprep\sysprep.exe') + '</Command>') -and $xml.Contains('<Arguments>/oobe /generalize /quiet /quit</Arguments>')) 'de taak start sysprep zelf'
         Assert-True ($xml -notmatch '(?i)<Password') 'geen wachtwoord in de XML'
         Assert-True ($run.Text -notmatch 'wachtwoord wordt niet getoond') 'geen wachtwoord in de uitvoer'
