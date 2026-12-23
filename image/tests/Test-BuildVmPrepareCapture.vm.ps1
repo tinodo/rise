@@ -147,6 +147,26 @@ function New-World {
         RegisterLogonTypes = (New-Object System.Collections.ArrayList)
         Registered = @{}
         Calls = (New-Object System.Collections.ArrayList)
+        Processes = @()
+        Sessions = @()
+        ProcessesThrow = $false
+        OwnerThrows = $false
+        ThreadsThrow = $false
+        SessionsThrow = $false
+        StatusWriteFails = $false
+        PantherAtStart = @{}
+        LabLogAtStart = @()
+        Events = @{}
+        EventLogs = @{}
+        EventsThrow = @()
+        TaskInfos = @()
+        TaskInfosThrow = $false
+        StopSysprepStops = $true
+        StopSysprepCode = 0
+        StatusLines = (New-Object System.Collections.ArrayList)
+        Removed = (New-Object System.Collections.ArrayList)
+        WrittenFiles = @{}
+        EventCalls = (New-Object System.Collections.ArrayList)
         Sleeps = 0
         Now = [DateTimeOffset]::Parse('2026-12-22T12:00:00+01:00')
     }
@@ -218,6 +238,16 @@ function New-Provider {
         if ($w.MarkerReappears) { [System.IO.File]::WriteAllText((Join-Path (Join-Path $c.Root 'state') 'build-vm.marker'), 'terug') }
         if ($w.StateFileAfterStart) { [System.IO.File]::WriteAllText((Join-Path (Join-Path $c.Root 'state') 'first-boot.json'), '{}') }
         if ($w.LogFileAfterStart) { [void] [System.IO.Directory]::CreateDirectory((Join-Path $c.Root 'logs')); [System.IO.File]::WriteAllText((Join-Path (Join-Path $c.Root 'logs') 'first-boot.log'), 'x') }
+        foreach ($name in @($w.PantherAtStart.Keys)) {
+            $directory = Join-Path $c.Windows 'System32\Sysprep\Panther'
+            [void] [System.IO.Directory]::CreateDirectory($directory)
+            [System.IO.File]::WriteAllText((Join-Path $directory $name), [string] $w.PantherAtStart[$name])
+        }
+        if (@($w.LabLogAtStart).Count -gt 0) {
+            $temp = Join-Path $c.Windows 'Temp'
+            [void] [System.IO.Directory]::CreateDirectory($temp)
+            [System.IO.File]::WriteAllText((Join-Path $temp 'rise-sysprep-lab.log'), ((@($w.LabLogAtStart) -join "`r`n") + "`r`n"))
+        }
     }.GetNewClosure()
     $p['StopTask'] = {
         param($Name)
@@ -381,6 +411,72 @@ function New-Provider {
         }
     }.GetNewClosure()
     $p['Now'] = { return $w.Now }.GetNewClosure()
+
+    # De waarneming (statusbestand, processen, sessies, gebeurtenissen). Het statusbestand en het meetscript worden echt geschreven in de nepmap en in de wereld
+    # bijgehouden; wat het alleen leest, staat niet in Calls.
+    $p['AppendStatusLine'] = {
+        param($Path, $Text)
+        if ($w.StatusWriteFails) { throw 'schrijven mislukt' }
+        [void] $w.StatusLines.Add($Text)
+        [System.IO.File]::AppendAllText($Path, $Text + "`r`n")
+    }.GetNewClosure()
+    $p['RemoveFile'] = {
+        param($Path)
+        [void] $w.Removed.Add($Path)
+        if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Delete($Path) }
+    }.GetNewClosure()
+    $p['WriteTextFile'] = {
+        param($Path, $Text)
+        $w.WrittenFiles[$Path] = $Text
+        [System.IO.File]::WriteAllText($Path, $Text)
+    }.GetNewClosure()
+    $p['GetProcesses'] = {
+        if ($w.ProcessesThrow) { throw 'WMI kapot' }
+        $list = New-Object System.Collections.Generic.List[object]
+        if ($w.SysprepRunning) {
+            [void] $list.Add([pscustomobject]@{ Name = 'sysprep'; ProcessId = 4242; ParentProcessId = 1000; SessionId = 0; ThreadCount = 14; StartTime = $w.Now.DateTime.AddSeconds(-30); CpuSeconds = 12.5; WorkingSetMB = 31 })
+        }
+        foreach ($item in @($w.Processes)) { [void] $list.Add($item) }
+        return , $list.ToArray()
+    }.GetNewClosure()
+    $p['GetProcessOwner'] = {
+        param($ProcessId)
+        if ($w.OwnerThrows) { throw 'toegang geweigerd' }
+        if ($ProcessId -eq 4242) { return 'NT AUTHORITY\SYSTEM' }
+        return 'TESTPC\rise-sysprep'
+    }.GetNewClosure()
+    $p['GetThreadStates'] = {
+        param($ProcessId)
+        if ($w.ThreadsThrow) { throw 'toegang geweigerd' }
+        return , @('Wait:UserRequest', 'Wait:UserRequest', 'Wait:Executive', 'Running')
+    }.GetNewClosure()
+    $p['GetLogonSessions'] = {
+        if ($w.SessionsThrow) { throw 'WMI kapot' }
+        return , @($w.Sessions)
+    }.GetNewClosure()
+    $p['GetEvents'] = {
+        param($LogNames, $Max, $Levels, $SinceUtc)
+        $key = (@($LogNames) -join '+')
+        [void] $w.EventCalls.Add([pscustomobject]@{ Key = $key; Max = $Max; Levels = $Levels; SinceUtc = $SinceUtc })
+        if ($w.EventsThrow -contains $key) { throw 'logboek kapot' }
+        if ($w.Events.ContainsKey($key)) { return , @($w.Events[$key]) }
+        return , @()
+    }.GetNewClosure()
+    $p['FindEventLog'] = {
+        param($Pattern)
+        if ($w.EventLogs.ContainsKey($Pattern)) { return $w.EventLogs[$Pattern] }
+        return $null
+    }.GetNewClosure()
+    $p['GetTaskInfos'] = {
+        param($Pattern)
+        if ($w.TaskInfosThrow) { throw 'Taakplanner kapot' }
+        return , @($w.TaskInfos)
+    }.GetNewClosure()
+    $p['StopSysprepProcesses'] = {
+        [void] $w.Calls.Add('StopSysprepProcesses')
+        if ($w.StopSysprepStops) { $w.SysprepRunning = $false; $w.ProcessLeft = 0 }
+        return [int] $w.StopSysprepCode
+    }.GetNewClosure()
     return $p
 }
 
@@ -488,7 +584,11 @@ try {
         Assert-True ($text -match "\[string\] \`$TaskLogonType = 'Password'") 'het standaard logontype is Password (S4U is gemeten en geeft hetzelfde profiel; zie de README)'
         Assert-True ($text.Contains("'/oobe /generalize /quiet /quit'")) 'het sysprep-commando'
         Assert-True ($code -notmatch '/shutdown|/mode:vm|/reboot') 'geen /shutdown, /mode:vm of /reboot in de code'
-        Assert-True ($code -notmatch 'S-1-5-18\b') 'de taak loopt nooit als SYSTEM'
+        $systemLines = @($codeLines | Where-Object { $_ -match 'S-1-5-18\b' })
+        foreach ($line in $systemLines) {
+            Assert-True ($line -match "^\`$script:SystemSid = |foreach \(\`$sid in 'S-1-5-18', 'S-1-5-32-544'\)") ('SYSTEM komt alleen voor als constante van de strategie System van het laboratorium en in de rechten van het statusbestand: ' + $line.Trim())
+        }
+        Assert-True ($systemLines.Count -ge 1) 'de strategie System van het laboratorium kent SYSTEM'
         Assert-True ($code -notmatch '(?i)Remove-Item[^\r\n]*Packages|Remove-Item[^\r\n]*WindowsAzure') 'geen Remove-Item op de mappen van de VM-agent'
         Assert-True ($code -match 'RNGCryptoServiceProvider') 'het wachtwoord komt uit RNGCryptoServiceProvider'
         $description = [regex]::Match($code, "New-LocalUser[^\r\n]*-Description\s+'([^']*)'")
@@ -497,11 +597,12 @@ try {
         Assert-True ($code -notmatch '(?i)Get-Random|System\.Random|\[Random\]') 'geen voorspelbare generator'
         Assert-True ($code -match '\$script:PasswordLength = (\d+)' -and [int] $Matches[1] -ge 24) 'het wachtwoord is minstens 24 tekens'
         foreach ($line in @($codeLines | Where-Object { $_ -cmatch '\$tempSecret\b' })) {
-            Assert-True ($line -match 'New-RandomPassword|Secrets\.Add|\$P\[''CreateAccount''\]|\$P\[''RegisterTask''\]') ('het wachtwoord komt alleen bij de generator, de lijst met geheimen en de twee providers: ' + $line.Trim())
+            Assert-True ($line -match 'New-RandomPassword|Secrets\.Add|\$P\[''CreateAccount''\]|\$P\[''RegisterTask''\]|\$tempSecret = \$null') ('het wachtwoord komt alleen bij de generator, de lijst met geheimen en de twee providers: ' + $line.Trim())
         }
         foreach ($provider in 'IsElevated', 'Is64BitProcess', 'GetService', 'StopService', 'ProcessRunning', 'GetTask', 'RegisterTask', 'StartTask', 'StopTask', 'UnregisterTask', 'RegistryKeyExists',
             'GetRegistryValue', 'GetRegistrySubKeyNames', 'GetRegistryValueNames', 'SetRegistryValue', 'RemoveRegistryValue', 'GetImageState', 'GetEncryptedVolumes', 'GetUserRights', 'ResetWinHttpProxy', 'GetAccount', 'CreateAccount', 'RemoveAccount',
-            'GetProfile', 'RemoveProfile', 'GetRiseAccounts', 'GetRiseProfileLeftovers', 'GetSysprepCommand', 'MarkerExists', 'WriteMarker', 'RemoveMarker', 'GetBootTime', 'Sleep', 'Now') {
+            'GetProfile', 'RemoveProfile', 'GetRiseAccounts', 'GetRiseProfileLeftovers', 'GetSysprepCommand', 'MarkerExists', 'WriteMarker', 'RemoveMarker', 'GetBootTime', 'Sleep', 'Now',
+            'AppendStatusLine', 'RemoveFile', 'WriteTextFile', 'GetProcesses', 'GetProcessOwner', 'GetThreadStates', 'GetLogonSessions', 'GetEvents', 'FindEventLog', 'GetTaskInfos', 'StopSysprepProcesses') {
             Assert-True ($text -match ("\`$p\['" + $provider + "'\]")) "provider $provider bestaat"
         }
     }
@@ -1051,7 +1152,7 @@ try {
         $enoughWorld = New-World @{ BootAgeSeconds = 120 }
         $enoughRun = Invoke-Capture -Case $enough -World $enoughWorld -Apply
         Assert-Equal 0 $enoughRun.Exit ('120 seconden: ' + $enoughRun.Text)
-        Assert-True ($enoughRun.Text -notmatch 'WACHT:') '120 seconden is genoeg: niet gewacht'
+        Assert-True ($enoughRun.Text -notmatch 'WACHT: de VM draait pas') '120 seconden is genoeg: niet gewacht'
         Assert-True ($enoughRun.Text -match 'OK: de VM draait al 120 seconden') 'de uitvoer noemt de tijd'
 
         $future = New-Case 'opstarten-toekomst'
@@ -1065,7 +1166,7 @@ try {
         $unreadableRun = Invoke-Capture -Case $unreadable -World $unreadableWorld -Apply
         Assert-Equal 0 $unreadableRun.Exit ('een opstarttijd die niet te lezen is, stopt niets: ' + $unreadableRun.Text)
         Assert-True ($unreadableRun.Text -match 'WAARSCHUWING: de opstarttijd is niet te lezen; het script wacht niet tot de taak RISE First Boot is gestart') 'een waarschuwing'
-        Assert-True ($unreadableRun.Text -notmatch 'WACHT:') 'en geen wachttijd'
+        Assert-True ($unreadableRun.Text -notmatch 'WACHT: de VM draait pas') 'en geen wachttijd'
 
         $plan = New-Case 'opstarten-plan'
         $planWorld = New-World @{ BootAgeSeconds = 30 }
@@ -1073,7 +1174,7 @@ try {
         Assert-Equal 0 $planRun.Exit 'het plan: afsluitcode 0'
         Assert-Equal 0 $planWorld.Sleeps 'een plan wacht niet'
         Assert-True ($planRun.Text -match 'PLAN: wachten tot de VM 120 seconden draait, .* \(nu 30 seconden\)') 'het plan noemt hoe lang de VM draait'
-        Assert-True ($planRun.Text -notmatch 'WACHT:') 'een plan wacht niet'
+        Assert-True ($planRun.Text -notmatch 'WACHT: ') 'een plan wacht niet'
 
         $planUnknown = New-Case 'opstarten-plan-onleesbaar'
         $planUnknownRun = Invoke-Capture -Case $planUnknown -World (New-World @{ BootTimeUnreadable = $true })
