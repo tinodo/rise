@@ -233,7 +233,7 @@ function Invoke-ImageBuildPreflight {
     Write-SafeLine "Parameters gecontroleerd voor resource group $($probe.RunResourceGroup)."
     if ($method -eq 'vm') {
         $names = @($probe.Steps | ForEach-Object { [string] $_['name'] })
-        Write-SafeLine "Stappen op de bouw-VM, in volgorde: $($names -join ', '); daarna de extensies, Prepare-Capture en de versies in de galleries."
+        Write-SafeLine "Stappen op de bouw-VM, in volgorde: $($names -join ', '); daarna de vastlegfase: $((@($probe.MarkSteps | ForEach-Object { [string] $_['name'] }) -join ', ')), een herstart, de extensies, $((@($probe.CaptureSteps | ForEach-Object { [string] $_['name'] }) -join ', ')) en de versies in de galleries."
         [void] (New-BuildVmParameters -Config $config -Tags ([ordered]@{ 'rise-owner' = 'rise' }) -SourceVersion '26200.1.1' -AdminPassword (New-TestVmPassword))
     }
 
@@ -449,11 +449,19 @@ function New-BuildSummaryLine {
                 foreach ($tailLine in @($result.Tail)) { $lines.Add("    $tailLine") }
             }
         }
-        # De uitvoer van Prepare-Capture.ps1, ook bij succes: de laatste 25 regels van Get-VmCaptureOutputLine (alleen ASCII, zonder ID's).
+        # De uitvoer van Prepare-Capture.ps1, ook bij succes: de laatste 25 regels van Get-VmCaptureOutputLine (alleen ASCII, zonder ID's), eerst
+        # die van de fase Mark (voor de herstart) en dan die van de fase Capture (sysprep).
+        $markOutput = @(Get-OptionalProperty -InputObject $Facts -Name 'MarkOutput' -Default @())
+        if ($markOutput.Count -gt 0) {
+            $lines.Add('')
+            $lines.Add('### Uitvoer van Prepare-Capture.ps1, fase Mark (laatste 25 regels, ook bij succes; diagnose)')
+            $lines.Add('')
+            foreach ($markLine in $markOutput) { $lines.Add("    $markLine") }
+        }
         $captureOutput = @(Get-OptionalProperty -InputObject $Facts -Name 'CaptureOutput' -Default @())
         if ($captureOutput.Count -gt 0) {
             $lines.Add('')
-            $lines.Add('### Uitvoer van Prepare-Capture.ps1 (laatste 25 regels, ook bij succes; diagnose)')
+            $lines.Add('### Uitvoer van Prepare-Capture.ps1, fase Capture (laatste 25 regels, ook bij succes; diagnose)')
             $lines.Add('')
             foreach ($captureLine in $captureOutput) { $lines.Add("    $captureLine") }
         }

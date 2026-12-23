@@ -53,7 +53,7 @@ function New-ProbeText {
         windowsBuild = '26200.1234'
         profile = 'posttest'
         reasons = @($Reasons)
-        checks = [ordered]@{ firstBootCompleted = ($Reasons -notcontains 'first-boot-incomplete'); rebootDone = ($Reasons -notcontains 'reboot-pending'); captureLeftoverProfile = ($Reasons -notcontains 'capture-leftover-profile') }
+        checks = [ordered]@{ firstBootCompleted = ($Reasons -notcontains 'first-boot-incomplete'); rebootDone = ($Reasons -notcontains 'reboot-pending'); captureLeftoverProfile = ($Reasons -notcontains 'capture-leftover-profile'); buildMarkerAbsent = ($Reasons -notcontains 'build-marker-present') }
         time = '2026-12-21T20:30:00Z'
     }
     return ($document | ConvertTo-Json -Depth 5 -Compress)
@@ -252,7 +252,7 @@ function Invoke-VmFakeCommand {
                 $hygiene = $options.Hygiene
                 if ($hygiene -is [string]) { return New-RunCommandAnswer -StdOut $hygiene }
                 $vmNumber = ([string] (Get-OptionValue -Arguments $Arguments -Name '--name')) -replace '\D', ''
-                $values = [ordered]@{ computerName = "RISETEST$vmNumber"; buildAdminListed = $false; buildAccounts = @(); buildMembers = @(); buildFolders = @(); adminRid = '500'; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @() }
+                $values = [ordered]@{ computerName = "RISETEST$vmNumber"; buildAdminListed = $false; buildAccounts = @(); buildMembers = @(); buildFolders = @(); adminRid = '500'; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @(); buildMarker = $false }
                 if ($null -ne $hygiene) { foreach ($key in $hygiene.Keys) { $values[$key] = $hygiene[$key] } }
                 return New-RunCommandAnswer -StdOut ('RISE-HYGIENE ' + ($values | ConvertTo-Json -Compress))
             }
@@ -1253,7 +1253,7 @@ try {
     Invoke-ImageTest -Name 'Controle van het image: elk punt is gemeten of niet gemeten, en een afwijking laat de test mislukken' -Action {
         # De velden van het script over het bouwaccount (accounts, leden van Administrators en mappen met de naam risebuilder*, en het RID van
         # het account van de test-VM); de vaste voorbeelden hieronder hebben ze zonder afwijking.
-        $withBuildFields = { param([string] $Json) $Json.Replace('"buildAdminListed":false,', '"buildAdminListed":false,"buildAccounts":[],"buildMembers":[],"buildFolders":[],"adminRid":"500",') }
+        $withBuildFields = { param([string] $Json) $Json.Replace('"buildAdminListed":false,', '"buildAdminListed":false,"buildAccounts":[],"buildMembers":[],"buildFolders":[],"adminRid":"500","buildMarker":false,') }
         $good = & $withBuildFields 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'
         $probeOk = New-ProbeText -Ready $true | ConvertFrom-Json
         $points = @(Get-TestVmHygienePoint -Output "ruis`n$good`nmeer ruis" -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)
@@ -1316,6 +1316,8 @@ try {
         Assert-Throws { New-TestVmHygieneLine -BuildAdminName 'risebuilder' -TestAdminName 'risebuilder' -AllowedUser @('Administrator') -DeployedUtc ([datetime]::UtcNow) } 'hetzelfde als dat van de bouw-VM' 'ook niet met een uitdrukkelijke naam'
         $hygieneText = (New-TestVmHygieneLine -BuildAdminName 'risebuilder' -TestAdminName 'riseadmin' -AllowedUser @('Administrator', 'riseadmin') -DeployedUtc ([datetime]::UtcNow)) -join "`n"
         Assert-True ($hygieneText -match "\`$testAdmin = 'riseadmin'" -and $hygieneText -match "-like \(\`$buildAdmin \+ '\*'\)") 'het script kent het account van de test-VM en zoekt op de naam van het bouwaccount met een sterretje'
+        $realLeaf = [regex]::Match((Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'build\vm\Prepare-Capture.ps1') -Raw), "\`$script:MarkerLeaf = '(?<leaf>[^']+)'").Groups['leaf'].Value
+        Assert-True ($realLeaf -ne '' -and $hygieneText.Contains("'\RISE\state\$realLeaf'")) "het script zoekt het bestand dat Prepare-Capture.ps1 schrijft ($realLeaf) onder de systeemschijf"
         $vmArguments = @{
             Plan = [pscustomobject]@{ Region = 'westeurope'; VmName = 'vm-risetest-1'; ComputerName = 'risetest1'; NetworkName = 'vnet-risetest-1'; GalleryResourceGroup = 'rg-rise-gallery-primary'; Gallery = 'rise_exam_primary' }
             Settings = [pscustomobject]@{ VmSize = 'Standard_D4s_v5' }; ImageDefinitionName = 'rise-win11-exam'; ImageVersion = '2026.12.2'
@@ -1346,6 +1348,25 @@ try {
         Assert-Equal 'niet gemeten' (Get-TestVmHygienePoint -Output $good -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild')[5].State 'zonder probe is het punt niet gemeten'
         Assert-Equal 'afwijking' (Get-TestVmHygienePoint -Output '' -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeBad)[5].State 'een afwijking van de probe blijft ook zonder antwoord van het script staan'
         Assert-Equal 'afwijking' (Get-TestVmHygienePoint -Output $folderBad -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $null)[5].State 'een map rise-* is een afwijking, ook zonder probe'
+
+        # De markering van de bouw-VM: het bestand (buildMarker in het antwoord van het script) en de probe-check buildMarkerAbsent, allebei nodig;
+        # een afwijking noemt het bestand.
+        $markerAbsent = & $withBuildFields 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'
+        $markerFile = $markerAbsent.Replace('"buildMarker":false', '"buildMarker":true')
+        $probeMarkerBad = New-ProbeText -Ready $false -Reasons @('build-marker-present') | ConvertFrom-Json
+        $probeNoMarkerCheck = [pscustomobject]@{ checks = [pscustomobject]@{ captureLeftoverProfile = $true } }
+        $point = (Get-TestVmHygienePoint -Output $markerAbsent -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)[5]
+        Assert-Equal 'ok' $point.State 'geen bestand en een probe die in orde meldt: het punt is in orde'
+        $point = (Get-TestVmHygienePoint -Output $markerFile -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)[5]
+        Assert-True ($point.State -eq 'afwijking' -and $point.Detail -match 'build-vm\.marker' -and $point.Detail -match 'C:\\RISE\\state\\build-vm\.marker' -and $point.Detail -notmatch 'buildMarkerAbsent') 'het bestand bestaat terwijl de probe in orde meldt: een afwijking die het bestand noemt'
+        $point = (Get-TestVmHygienePoint -Output $markerAbsent -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeMarkerBad)[5]
+        Assert-True ($point.State -eq 'afwijking' -and $point.Detail -match 'build-marker-present' -and $point.Detail -match 'buildMarkerAbsent' -and $point.Detail -notmatch 'C:\\RISE') 'de probe meldt build-marker-present terwijl er geen bestand is: een afwijking'
+        $point = (Get-TestVmHygienePoint -Output $markerFile -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeMarkerBad)[5]
+        Assert-True ($point.State -eq 'afwijking' -and $point.Detail -match 'build-vm\.marker' -and $point.Detail -match 'build-marker-present') 'allebei: beide staan in de melding'
+        Assert-Equal 'afwijking' (Get-TestVmHygienePoint -Output $markerFile -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $null)[5].State 'het bestand is een afwijking, ook zonder probe'
+        Assert-Equal 'niet gemeten' (Get-TestVmHygienePoint -Output $markerAbsent.Replace('"buildMarker":false', '"buildMarker":null') -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)[5].State 'een bestand dat niet te lezen was, is niet gemeten'
+        Assert-Equal 'niet gemeten' (Get-TestVmHygienePoint -Output $markerAbsent.Replace('"buildMarker":false,', '') -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)[5].State 'een antwoord zonder dat veld is niet gemeten'
+        Assert-Equal 'niet gemeten' (Get-TestVmHygienePoint -Output $markerAbsent -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeNoMarkerCheck)[5].State 'een probe die buildMarkerAbsent niet meldt bewijst niets'
 
         Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ users = @('risesysprep'); folders = @('Microsoft.GuestConfiguration.ConfigurationforWindows') } }
         $context = New-HookContext -Name 'h1' -AppControlMode 'enforced'
@@ -1392,11 +1413,27 @@ try {
         Assert-True (($auditLeft.Lines -join "`n") -match 'Geen resten van het vastleggen[^:]*: gemeten, AFWIJKING') 'ook in de auditronde, waarin de probe zelf niets blokkeert, staat het punt als afwijking'
         Assert-True (($auditLeft.Lines -join "`n") -match 'Probleem: Controle van het image, Geen resten van het vastleggen') 'en telt het als probleem van de test-VM'
 
+        # De markering van de bouw-VM (build-vm.marker): het bestand op de test-VM en de probe-check buildMarkerAbsent, allebei nodig. Blijft de
+        # markering in het image, dan doet de eerste start van de examen-VM niets.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ buildMarker = $true } }
+        $context = New-HookContext -Name 'h8' -AppControlMode 'enforced'
+        $leftMarker = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $leftMarker.Passed) 'een markering van de bouw-VM op de test-VM is een mislukte test'
+        Assert-True (($leftMarker.Lines -join "`n") -match 'Geen resten van het vastleggen[^:]*: gemeten, AFWIJKING \(de markering build-vm\.marker van de bouw-VM \(C:\\RISE\\state\\build-vm\.marker\) staat in het image') 'het punt noemt het bestand'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM wordt toch verwijderd'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('build-marker-present') }) }
+        $context = New-HookContext -Name 'h9' -AppControlMode 'enforced'
+        $markerProbe = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $markerProbe.Passed) 'een probe met build-marker-present is een mislukte test'
+        $markerProbeText = $markerProbe.Lines -join "`n"
+        Assert-True ($markerProbeText -match 'De probe zegt niet ready\. Redenen: build-marker-present' -and $markerProbeText -match 'de probe meldt build-marker-present \(de check buildMarkerAbsent is onwaar\)') 'de reden van de probe en het punt van de controle van het image'
+
         Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
         $context = New-HookContext -Name 'h6' -AppControlMode 'enforced'
         $clean = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True $clean.Passed 'zonder resten slaagt de test-VM'
-        Assert-True (($clean.Lines -join "`n") -match 'Geen resten van het vastleggen[^:]*: gemeten, in orde \(geen map rise-\* onder Users en de probe-check captureLeftoverProfile is waar\)') 'en het punt staat als gemeten, in orde'
+        Assert-True (($clean.Lines -join "`n") -match 'Geen resten van het vastleggen[^:]*: gemeten, in orde \(geen map rise-\* onder Users, geen bestand build-vm\.marker en de probe-checks captureLeftoverProfile en buildMarkerAbsent zijn waar\)') 'en het punt staat als gemeten, in orde'
         Assert-True (($clean.Lines -join "`n") -match 'Bouwaccount staat niet in het image: gemeten, in orde \(geen account, geen lid van de groep Administrators en geen map onder Users met de naam van het bouwaccount \(risebuilder\*\); het account van de test-VM \(riseadmin\) heeft RID 500: het is het ingebouwde beheerdersaccount van het image, door Azure hernoemd\)') 'het bouwaccount staat er niet meer en het account van de test-VM is het ingebouwde account (RID 500)'
         $hygieneRun = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'RISE-HYGIENE' })[0]
         Assert-True ($hygieneRun -match "\`$testAdmin = 'riseadmin'" -and $hygieneRun -match "\`$buildAdmin = 'risebuilder'") 'het script op de test-VM kent beide namen, en ze verschillen'
@@ -1479,6 +1516,23 @@ try {
                 Assert-True ($buildPoint.Detail -match $case.BuildFolders -and $buildPoint.Detail -notmatch 'riseadmin|Public|Default|rise-sysprep') "alleen de mappen risebuilder* staan in de melding ($($case.Name)): $($buildPoint.Detail)"
             }
         }
+
+        # De markering van de bouw-VM, echt gelezen in een nagemaakte systeemschijf (<systeemschijf>\RISE\state\build-vm.marker): met het bestand
+        # is het punt een afwijking die het bestand noemt, zonder bestand (de gevallen hierboven) is het in orde.
+        $markerDrive = Join-Path $directory 'markering'
+        New-Item -ItemType Directory -Force -Path (Join-Path $markerDrive 'Users\riseadmin'), (Join-Path $markerDrive 'RISE\state') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $markerDrive 'RISE\state\build-vm.marker'), 'x')
+        $ErrorActionPreference = 'Continue'
+        try {
+            $markerOutput = @(& $powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:SystemDrive = '$markerDrive'; `$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'; & '$file'" 2>&1 | ForEach-Object { $_.ToString() })
+        }
+        finally {
+            $ErrorActionPreference = $previous
+        }
+        $markerLine = @($markerOutput | Where-Object { $_ -match '^RISE-HYGIENE \{' })
+        Assert-Equal 1 $markerLine.Count "het script geeft een regel (markering): $($markerOutput -join ' | ')"
+        $markerPoint = @(Get-TestVmHygienePoint -Output $markerLine[0] -ExpectedComputerName $env:COMPUTERNAME -BuildComputerName 'risebuild' -Probe $probeOk)[5]
+        Assert-True ($markerPoint.State -eq 'afwijking' -and $markerPoint.Detail -match 'build-vm\.marker') "een bestand build-vm.marker is een afwijking die het bestand noemt: $($markerPoint.Detail)"
     }
 }
 finally {

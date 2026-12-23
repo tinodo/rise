@@ -833,7 +833,8 @@ function Invoke-SignerTool {
 # pas na het maken van de VM. Een map in C:\Packages\Plugins telt daarom alleen als hij ouder is dan het moment waarop de pipeline de VM
 # uitrolde: die komt dan uit het image. De Run Command-extensie en de extensie voor de Entra-join zijn van ons. Het laatste punt: Prepare-Capture.ps1
 # laat het profiel van het tijdelijke account van sysprep als losse map (rise-sysprep, ook met het achtervoegsel .COMPUTERNAAM) in het image
-# achter; de eerste start van de examen-VM ruimt dat op. Na de eerste start mag er dus geen map rise-* meer onder Users staan.
+# achter; de eerste start van de examen-VM ruimt dat op. Na de eerste start mag er dus geen map rise-* meer onder Users staan. Het script meldt
+# ook of de markering van de bouw-VM bestaat (<systeemschijf>\RISE\state\build-vm.marker, buildMarker): die hoort er niet te zijn.
 # Het bouwaccount: het account waarmee Azure de bouw-VM inrichtte is het ingebouwde beheerdersaccount (RID 500) onder een andere naam en
 # blijft in het image staan (zie New-BuildAccountRemovalStep). Azure zet bij elke nieuwe VM een beheerdersaccount met de naam van die VM;
 # de test-VM heeft dus zijn eigen adminUsername (TestAdminName), anders dan dat van de bouw. Het script meldt elk account, elk lid van de
@@ -889,15 +890,21 @@ function New-TestVmHygieneLine {
         'try { $cdrom = (Get-ItemProperty -LiteralPath ''HKLM:\SYSTEM\CurrentControlSet\Services\cdrom'' -ErrorAction Stop).Start } catch { $cdrom = $null }',
         '$riseFolders = $null',
         'try { $riseFolders = @(Get-ChildItem -LiteralPath ($env:SystemDrive + ''\Users'') -Directory -Force -ErrorAction Stop | Where-Object { $_.Name -like ''rise-*'' } | ForEach-Object { $_.Name }) } catch { $riseFolders = $null }',
+        '$buildMarker = $null',
+        'try { $buildMarker = Test-Path -LiteralPath ($env:SystemDrive + ''\RISE\state\build-vm.marker'') -ErrorAction Stop } catch { $buildMarker = $null }',
         '$buildListed = (($buildAccounts.Count -gt 0) -or ($buildMembers.Count -gt 0) -or (($null -ne $buildFolders) -and ($buildFolders.Count -gt 0)))',
-        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = $buildListed; buildAccounts = $buildAccounts; buildMembers = $buildMembers; buildFolders = $buildFolders; adminRid = $adminRid; users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom; riseFolders = $riseFolders }',
+        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = $buildListed; buildAccounts = $buildAccounts; buildMembers = $buildMembers; buildFolders = $buildFolders; adminRid = $adminRid; users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom; riseFolders = $riseFolders; buildMarker = $buildMarker }',
         'Write-Output (''RISE-HYGIENE '' + (ConvertTo-Json -InputObject $result -Compress))')
 }
 
-# Het laatste punt van de controle van het image: geen resten van het vastleggen. Twee metingen, allebei nodig: de lijst met mappen rise-*
-# onder Users (uit het script op de VM) en de check captureLeftoverProfile van de probe (de laatste meting van de probe, na de eerste start
-# en de herstart). Wijkt een van de twee af, dan is het een afwijking. Is er geen afwijking maar is een van de twee niet gemeten, dan is het
-# punt niet gemeten: de probe meldt de check dan niet, of het script kon de map Users niet lezen.
+# Het laatste punt van de controle van het image: geen resten van het vastleggen. Drie soorten metingen, elk twee keer: de lijst met mappen
+# rise-* onder Users (uit het script op de VM) en de check captureLeftoverProfile van de probe, en de markering C:\RISE\state\build-vm.marker
+# (uit het script op de VM: bestaat het bestand?) en de check buildMarkerAbsent van de probe. De markering schrijft de fase Mark van
+# Prepare-Capture.ps1 op de bouw-VM, zodat de taak RISE First Boot bij de herstart voor het vastleggen niets doet; de fase Capture haalt haar
+# weg voor sysprep. Blijft ze in het image, dan doet de examen-VM nooit een eerste start: dat is een afwijking, met de naam van het bestand.
+# De probe is de laatste meting, na de eerste start en de herstart. Wijkt een van de metingen af, dan is het een afwijking. Is er geen
+# afwijking maar is een meting niet gedaan, dan is het punt niet gemeten: de probe meldt de check dan niet, of het script kon de map Users of
+# het bestand niet lezen.
 function Get-CaptureLeftoverPoint {
     [CmdletBinding()]
     param(
@@ -911,15 +918,21 @@ function Get-CaptureLeftoverPoint {
         [bool] $FoldersRead,
 
         [AllowNull()]
-        [object] $Probe
+        [object] $Probe,
+
+        # Of de markering van de bouw-VM op de test-VM bestaat (uit het script op de VM): $true, $false, of $null als dat niet te lezen was.
+        [AllowNull()]
+        [object] $MarkerPresent = $null
     )
 
     $folders = @($RiseFolders | Where-Object { $null -ne $_ })
     $probeValue = $null
+    $markerProbeValue = $null
     if ($null -ne $Probe) {
         $checks = Get-OptionalProperty -InputObject $Probe -Name 'checks'
         if ($null -ne $checks) {
             $probeValue = Get-OptionalProperty -InputObject $checks -Name 'captureLeftoverProfile'
+            $markerProbeValue = Get-OptionalProperty -InputObject $checks -Name 'buildMarkerAbsent'
         }
     }
     $bad = [System.Collections.Generic.List[string]]::new()
@@ -936,13 +949,25 @@ function Get-CaptureLeftoverPoint {
     elseif (-not $probeValue) {
         $bad.Add('de probe meldt capture-leftover-profile (de check captureLeftoverProfile is onwaar)')
     }
+    if ($MarkerPresent -isnot [bool]) {
+        $unknown.Add('het bestand build-vm.marker is niet gelezen')
+    }
+    elseif ($MarkerPresent) {
+        $bad.Add('de markering build-vm.marker van de bouw-VM (C:\RISE\state\build-vm.marker) staat in het image: de eerste start van de examen-VM doet dan niets')
+    }
+    if ($markerProbeValue -isnot [bool]) {
+        $unknown.Add('de probe meldt de check buildMarkerAbsent niet')
+    }
+    elseif (-not $markerProbeValue) {
+        $bad.Add('de probe meldt build-marker-present (de check buildMarkerAbsent is onwaar)')
+    }
     if ($bad.Count -gt 0) {
         return [pscustomobject]@{ Name = $Name; State = 'afwijking'; Detail = ($bad -join '; ') }
     }
     if ($unknown.Count -gt 0) {
         return [pscustomobject]@{ Name = $Name; State = 'niet gemeten'; Detail = ($unknown -join '; ') }
     }
-    return [pscustomobject]@{ Name = $Name; State = 'ok'; Detail = 'geen map rise-* onder Users en de probe-check captureLeftoverProfile is waar' }
+    return [pscustomobject]@{ Name = $Name; State = 'ok'; Detail = 'geen map rise-* onder Users, geen bestand build-vm.marker en de probe-checks captureLeftoverProfile en buildMarkerAbsent zijn waar' }
 }
 
 # Leest de regel RISE-HYGIENE {json} uit de uitvoer van het script en geeft per punt ok, afwijking of niet gemeten. Een punt dat het
@@ -973,7 +998,7 @@ function Get-TestVmHygienePoint {
     }
     $names = @('Computernaam is nieuw', 'Bouwaccount staat niet in het image', 'Geen overige lokale gebruikers of beheerders (ook het tijdelijke sysprep-account)',
         'Geen map van een beleidsextensie in C:\Packages\Plugins (ouder dan de uitrol van de VM)', 'Start van de service cdrom is 1',
-        'Geen resten van het vastleggen (geen map rise-* onder Users, probe-check captureLeftoverProfile waar)')
+        'Geen resten van het vastleggen (geen map rise-* onder Users, geen markering build-vm.marker, probe-checks captureLeftoverProfile en buildMarkerAbsent waar)')
     $points = [System.Collections.Generic.List[object]]::new()
     if ($null -eq $report) {
         foreach ($name in $names[0..4]) {
@@ -1072,7 +1097,9 @@ function Get-TestVmHygienePoint {
     }
     $riseProperty = $report.PSObject.Properties['riseFolders']
     $foldersRead = ($null -ne $riseProperty) -and ($null -ne $riseProperty.Value)
-    $points.Add((Get-CaptureLeftoverPoint -Name $names[5] -RiseFolders $(if ($foldersRead) { $riseProperty.Value } else { $null }) -FoldersRead $foldersRead -Probe $Probe))
+    $markerProperty = $report.PSObject.Properties['buildMarker']
+    $markerPresent = if (($null -ne $markerProperty) -and ($markerProperty.Value -is [bool])) { [bool] $markerProperty.Value } else { $null }
+    $points.Add((Get-CaptureLeftoverPoint -Name $names[5] -RiseFolders $(if ($foldersRead) { $riseProperty.Value } else { $null }) -FoldersRead $foldersRead -Probe $Probe -MarkerPresent $markerPresent))
     return @($points)
 }
 
@@ -1093,7 +1120,7 @@ function Get-TestVmHygiene {
         [Parameter(Mandatory)]
         [datetime] $DeployedUtc,
 
-        # De laatste meting van de probe, voor de check captureLeftoverProfile.
+        # De laatste meting van de probe, voor de checks captureLeftoverProfile en buildMarkerAbsent.
         [AllowNull()]
         [object] $Probe = $null
     )

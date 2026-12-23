@@ -725,7 +725,7 @@ function New-WindowsBuildCheckCustomizer {
 $script:ReservedCustomizerNames = @(
     'restart-before-updates', 'windows-update', 'restart-after-updates', 'verify-windows-build',
     'file-install-payload', 'install-payload', 'install-packs', 'file-install-payload-final', 'install-payload-final',
-    'remove-build-account', 'file-prepare-capture', 'prepare-capture')
+    'file-prepare-capture-mark', 'prepare-capture-mark', 'remove-build-account', 'file-prepare-capture', 'prepare-capture')
 
 function Assert-UniqueCustomizerName {
     [CmdletBinding()]
@@ -862,8 +862,91 @@ function New-BuildAccountRemovalStep {
     }
 }
 
+# De twee aanroepen van Prepare-Capture.ps1 in de vastlegfase van de bouwmethode vm, elk als een paar stappen (File en PowerShell, zie
+# ConvertTo-PostPackCustomizer): de fase Mark (stap prepare-capture-mark, na de lockdown en VOOR de herstart: het script schrijft de
+# markering waardoor de taak RISE First Boot bij die herstart niets doet) en de fase Capture (stap prepare-capture, NA de herstart: sysprep).
+# Elke aanroep haalt het script zelf op (file-prepare-capture-mark en file-prepare-capture): de PowerShell-stap ruimt het tijdelijke script
+# na afloop op, dus de tweede aanroep kan niet op het script van de eerste rekenen. De fase staat altijd als argument in de aanroep.
+function New-PrepareCaptureStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Mark', 'Capture')]
+        [string] $Phase,
+
+        # De gegevens van het script (Get-VmBuildScriptInfo: PrepareCapture).
+        [Parameter(Mandatory)]
+        [object] $Script,
+
+        [System.Collections.IDictionary] $Value = @{}
+    )
+
+    $step = [pscustomobject]@{
+        name = if ($Phase -eq 'Mark') { 'prepare-capture-mark' } else { 'prepare-capture' }
+        scriptUri = [string] $Script.scriptUri
+        sha256Checksum = [string] $Script.sha256Checksum
+        arguments = @([pscustomobject]@{ parameter = 'Phase'; value = $Phase })
+    }
+    return @(ConvertTo-PostPackCustomizer -Step $step -Value $Value)
+}
+
+# Wat de pipeline van Prepare-Capture.ps1 verwacht: de parameters -Apply en -Phase, met Mark en Capture in de ValidateSet van -Phase, en de
+# resultaatregels RISE-MARK {"ok":true,"marked":true} en RISE-CAPTURE {"ok":true,"state":"..."} in de tekst. De preflight controleert dit op
+# de commit van de build, zodat een script dat de fasen niet kent de run stopt voor er iets in Azure is gemaakt, in plaats van na een half uur op de
+# bouw-VM. Geeft de lijst met afwijkingen, leeg als alles klopt. Het script is Windows PowerShell 5.1; de syntaxis die de controle leest (de
+# parameters, hun ValidateSet) is voor de parser van PowerShell 7 gelijk.
+function Get-PrepareCaptureContractProblem {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $ScriptText
+    )
+
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($ScriptText, [ref] $tokens, [ref] $errors)
+    if (@($errors).Count -gt 0) {
+        $problems.Add('het script heeft parsefouten')
+        return @($problems)
+    }
+    $sets = @{}
+    $block = $ast.ParamBlock
+    if ($null -ne $block) {
+        foreach ($parameter in @($block.Parameters)) {
+            $values = @()
+            foreach ($attribute in @($parameter.Attributes)) {
+                if ($attribute -is [System.Management.Automation.Language.AttributeAst] -and $attribute.TypeName.Name -eq 'ValidateSet') {
+                    $values = @($attribute.PositionalArguments | ForEach-Object { [string] $_.Value })
+                }
+            }
+            $sets[[string] $parameter.Name.VariablePath.UserPath] = $values
+        }
+    }
+    foreach ($name in 'Apply', 'Phase') {
+        if (-not $sets.ContainsKey($name)) {
+            $problems.Add("de parameter -$name ontbreekt")
+        }
+    }
+    if ($sets.ContainsKey('Phase')) {
+        foreach ($value in 'Mark', 'Capture') {
+            if ($sets['Phase'] -notcontains $value) {
+                $problems.Add("-Phase kent de waarde $value niet")
+            }
+        }
+    }
+    foreach ($sentinel in 'RISE-MARK {"ok":true,"marked":true}', 'RISE-CAPTURE {"ok":true,"state":"') {
+        if (-not $ScriptText.Contains($sentinel)) {
+            $problems.Add("de resultaatregel $sentinel ontbreekt")
+        }
+    }
+    return @($problems)
+}
+
 # De scripts voor de VM die de bouwmethode vm naast het payload-script nodig heeft: Update-Windows.ps1 (alleen als Windows Update aan
 # staat) en Prepare-Capture.ps1. Ze komen op de VM via een File-stap: de URL op de commit en de SHA-256 (LF) rekent deze functie uit.
+# Prepare-Capture.ps1 moet bovendien de fasen kennen die de pipeline aanroept (Get-PrepareCaptureContractProblem), anders stopt de preflight.
 function Get-VmBuildScriptInfo {
     [CmdletBinding()]
     param(
@@ -896,6 +979,12 @@ function Get-VmBuildScriptInfo {
                 throw "$relative bevat tekens buiten ASCII. Een script voor de VM bevat alleen ASCII."
             }
         }
+        if ($name -eq 'Prepare-Capture.ps1') {
+            $problems = @(Get-PrepareCaptureContractProblem -ScriptText ([IO.File]::ReadAllText($full)))
+            if ($problems.Count -gt 0) {
+                throw "$relative past niet bij de pipeline: $($problems -join '; '). De pipeline roept het script aan met -Apply -Phase 'Mark' en -Apply -Phase 'Capture' en leest RISE-MARK en RISE-CAPTURE."
+            }
+        }
         $info[$name] = [pscustomobject]@{
             name = $name
             scriptUri = Get-RawGitHubUrl -Repository $Repository -CommitSha $CommitSha -RelativePath $relative
@@ -914,7 +1003,8 @@ function Get-VmBuildScriptInfo {
 #   PowerShell     de regels van inline als script, als SYSTEM
 #   WindowsRestart herstart de VM
 #   WindowsUpdate  Update-Windows.ps1 in passes met een herstart ertussen (zie VmBuild.Lib.ps1)
-# De hulpstappen van de bouwmethode (extensies verwijderen, het vastleggen) zijn geen onderdeel van deze lijst.
+# De hulpstappen van de bouwmethode zijn geen onderdeel van deze lijst: de vastlegfase (de fase Mark van Prepare-Capture.ps1, de herstart,
+# de extensies verwijderen, het bouwaccount en de fase Capture) staat in MarkSteps en CaptureSteps van New-ImageBuildParameters.
 function Get-ImageBuildStepList {
     [CmdletBinding()]
     param(
@@ -1266,12 +1356,10 @@ function New-ImageBuildParameters {
             Galleries = @($galleryParameters)
             Template = $null
             Steps = $vmStepList
-            CaptureSteps = @(New-BuildAccountRemovalStep) + @(ConvertTo-PostPackCustomizer -Step ([pscustomobject]@{
-                        name = 'prepare-capture'
-                        scriptUri = [string] $capture.scriptUri
-                        sha256Checksum = [string] $capture.sha256Checksum
-                        arguments = @()
-                    }) -Value $stepValues)
+            # De vastlegfase heeft twee delen: MarkSteps (de fase Mark van Prepare-Capture.ps1, na de lockdown en voor de herstart) en
+            # CaptureSteps (na de herstart: het bouwaccount en de fase Capture, sysprep). Zie VmBuild.Lib.ps1 (Invoke-VmCapture).
+            MarkSteps = @(New-PrepareCaptureStep -Phase Mark -Script $capture -Value $stepValues)
+            CaptureSteps = @(New-BuildAccountRemovalStep) + @(New-PrepareCaptureStep -Phase Capture -Script $capture -Value $stepValues)
             ArtifactTags = $artifactTags
             TargetGalleries = @($templateGalleries)
             BuildTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'buildTimeoutMinutes' -Default $script:DefaultBuildTimeoutMinutes)
@@ -1326,6 +1414,7 @@ function New-ImageBuildParameters {
         Galleries = @($galleryParameters)
         Template = $template
         Steps = @()
+        MarkSteps = @()
         CaptureSteps = @()
         ArtifactTags = $artifactTags
         TargetGalleries = @($templateGalleries)
