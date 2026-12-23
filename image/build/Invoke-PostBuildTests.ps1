@@ -169,7 +169,7 @@ function Invoke-TestVmCycle {
 
         # De controle van het image (computernaam, bouwaccounts, extensies, cdrom, de resten van het vastleggen: geen map rise-* onder Users, geen
         # markering van de bouw-VM en de probe-checks captureLeftoverProfile en buildMarkerAbsent, en de XAML-pakketten van Windows: de probe-check
-        # xamlFixPresent en de Status van de drie pakketten). Een map van een extensie telt alleen als hij
+        # xamlFixPresent (een afwijking) en de Status van de drie pakketten (alleen gemeld, een waarschuwing als hij afwijkt). Een map van een extensie telt alleen als hij
         # ouder is dan de uitrol van deze VM, dus het tijdstip van de controle doet er niet toe. Een afwijking is een mislukte test.
         $result.Stage = 'image-controle'
         $deployedUtc = $started

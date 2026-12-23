@@ -1912,7 +1912,7 @@ try {
     # (Windows Server 2025, geen Windows 11) van MicrosoftWindows.Client.CBS, Microsoft.UI.Xaml.CBS en MicrosoftWindows.Client.Core zegt voor SYSTEM (Get-AppxPackage -AllUsers, Get-AppxProvisionedPackage
     # -Online) en wat er voor een NIEUW tijdelijk account gebeurt dat via het pad van StartProcess (LogonUser, LoadUserProfile, CreateProcessAsUser, batch-aanmelding in sessie 0) een proces start dat
     # zestien seconden lang vraagt welke pakketten voor zijn profiel zijn geregistreerd. De uitkomst gaat naar de log (regels METING) en naar de documentatie; niets ervan is een eis, want wat een gezonde
-    # machine toont, is niet vastgesteld. Vast staat alleen dat de meting klaar kwam, dat de pakketten niet beschadigd zijn door de meting (die schrijft niets) en dat account en handvatten weg zijn.
+    # machine toont, is niet vastgesteld. Vast staat alleen dat de meting klaar kwam en dat account en handvatten weg zijn.
     Invoke-ImageTest -Name 'Live: meting van de XAML-pakketten van Windows als SYSTEM en voor een nieuw tijdelijk account via het pad van StartProcess (alleen een meting; het account en de handvatten zijn daarna weg)' -Action {
         $directory = Join-Path $env:WINDIR ('Temp\rise-xaml-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         [void] [System.IO.Directory]::CreateDirectory($directory)
