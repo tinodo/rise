@@ -15,6 +15,21 @@
 #     markering als laatste weg voor de taak met sysprep start. De markering is geen onderdeel van het image: een markering die in
 #     het image blijft, laat de examen-VM nooit een eerste start doen. Daarom is er een eindcontrole (build-marker-left) en meldt de
 #     probe op de test-VM een markering met de check buildMarkerAbsent.
+#   -Phase Diagnose -Part 1..5: alleen lezen (geen enkele wijziging op de VM, ook niet met -Apply). Elk deel is hoogstens 3300 bytes ASCII met de
+#     resultaatregel RISE-DIAGNOSE {"ok":true,"part":<n>}: 1 het statusbestand, 2 setupact.log, 3 setuperr.log en CBS.log, 4 processen, taken en
+#     diensten, 5 gebeurtenissen van de laatste 30 minuten. Zie hieronder en README 'Diagnose en laboratorium'.
+#
+# WAARNEMING (run 5: sysprep bleef 1200 seconden op IMAGE_STATE_COMPLETE zonder iets in de logboeken): tijdens het wachten schrijft het script elke 30
+# seconden een statusregel WACHT (ImageState, taak, het proces sysprep met CPU, threads en kinderen, de grootte en leeftijd van setupact.log en
+# setuperr.log) naar de uitvoer en naar C:\Windows\Temp\rise-capture-status.log (alleen SYSTEM en Administrators; weg bij een geslaagde capture). Bij een
+# wachttijd die mislukt verzamelt het VOOR de opruiming de diagnose (processen met eigenaar, thread-staten, sessies, het profiel van het tijdelijke
+# account en waarom de logboeken ontbreken; hoogstens 1800 tekens) en schrijft ze na de opruiming. -SysprepTimeoutSeconds is de wachttijd (standaard
+# 1200, 120 tot 3000).
+#
+# LABORATORIUM, alleen voor een weggegooide VM: -Phase Capture -Lab -Strategy Account|AccountXaml|System -Apply -WeggegooideVm. Het slaat de RISE-controles
+# over, tolereert resten van een eerdere poging (en stopt een draaiende sysprep.exe) en meet wat de strategie doet: Account is de standaardloop,
+# AccountXaml laat het tijdelijke account eerst een meetscript draaien (de XAML-pakketten van Windows 11 registreren, met limiet per stap) en dan sysprep, en
+# System draait de taak als SYSTEM (niet ondersteund door Microsoft; alleen om te meten). Zonder -Apply of zonder -WeggegooideVm weigert het.
 #
 # Sysprep draait hier NIET als SYSTEM en ook niet via een taak als SYSTEM: Learn (Sysprep Overview, Unsupported Scenarios) noemt
 # dat niet ondersteund. Het script maakt daarom een tijdelijk lokaal account (standaard rise-sysprep, lid van Administrators,
@@ -77,7 +92,8 @@
 # De laatste regel is altijd het resultaat:
 #   RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}   (afsluitcode 0)
 #   RISE-CAPTURE {"ok":false,"reason":"<code>"}                                (afsluitcode 1)
-# Een plan geeft {"ok":true,"plan":true} of ok:false met erbij "plan":true.
+# Een plan geeft {"ok":true,"plan":true} of ok:false met erbij "plan":true. In het laboratorium staat er achter "state" of "reason" nog
+# ,"strategy":"<naam>","lab":true. De fase Diagnose geeft RISE-DIAGNOSE {"ok":true,"part":<n>} of ok:false met een reden.
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [switch] $Apply,
@@ -1580,10 +1596,10 @@ function Write-Lab {
 # Een opdracht in een eigen powershell-kindproces met een tijdlimiet. Hangt het, dan wordt het kind met zijn kinderen beeindigd en gaat het script door.
 function Invoke-Limited {
     param([string] $Label, [string] $HangText, [string] $Command, [int] $Seconds)
-    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Command))
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes('$ProgressPreference = ''SilentlyContinue''; ' + $Command))
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = Join-Path $PSHOME 'powershell.exe'
-    $start.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + $encoded
+    $start.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand ' + $encoded
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
@@ -1603,6 +1619,12 @@ function Invoke-Limited {
     if ($out.IsCompleted) { $text = $out.Result }
     $problem = ''
     if ($err.IsCompleted) { $problem = $err.Result }
+    # Een kindproces met omgeleide uitvoer schrijft fouten als CLIXML: alleen de tekst van de fouten blijft over.
+    if ($problem.StartsWith('#< CLIXML')) {
+        $messages = New-Object System.Collections.Generic.List[string]
+        foreach ($match in [regex]::Matches($problem, '<S S="Error">(.*?)</S>')) { [void] $messages.Add(([regex]::Replace($match.Groups[1].Value, '_x[0-9A-Fa-f]{4}_', ' ')).Trim()) }
+        $problem = $messages -join "`n"
+    }
     Write-Lab ($Label + ': klaar in ' + [string] [int] $watch.Elapsed.TotalSeconds + ' s, afsluitcode ' + [string] $child.ExitCode)
     foreach ($line in @(($text -split "`r?`n") | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 6)) { Write-Lab ('  ' + $line.Trim()) }
     foreach ($line in @(($problem -split "`r?`n") | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3)) { Write-Lab ('  fout: ' + $line.Trim()) }
@@ -2411,6 +2433,7 @@ function Invoke-Capture {
     $showLog = $false
     $diag = @()
     $labScriptWritten = $false
+    $waited = $false
     try {
         $leftover = Remove-TempAccount -P $P
         if ($leftover.Count -gt 0) { throw [string] $leftover[0] }
@@ -2506,6 +2529,7 @@ function Invoke-Capture {
         try { [void] (& $P['StartTask'] $TaskName) } catch { throw 'task-start-failed' }
         Add-Line ('OK: taak gestart: ' + $taskCommand + ' ' + $taskArguments)
 
+        $waited = $true
         $outcome = Wait-ForSysprep -P $P
         if ($outcome -ne '') {
             if ($outcome -eq 'sysprep-failed' -or $outcome -eq 'sysprep-timeout') { $showLog = $true }
@@ -2541,8 +2565,8 @@ function Invoke-Capture {
             }
         }
     }
-    # Bij een mislukking staat het statusbestand er nog: de fase Diagnose (deel 1) toont het.
-    if ($failure -ne '') { Add-Line ('STATUSBESTAND: ' + (Get-StatusPath) + ' (blijft staan; de fase Diagnose deel 1 toont het)') }
+    # Bij een mislukking na het starten van de taak staat het statusbestand er nog: de fase Diagnose (deel 1) toont het.
+    if ($failure -ne '' -and $waited) { Add-Line ('STATUSBESTAND: ' + (Get-StatusPath) + ' (blijft staan; de fase Diagnose deel 1 toont het)') }
     # De uitvoer wordt zo nodig vooraan ingekort: wat het belangrijkst is, staat achteraan. Eerst het logboek van het meetscript (laboratorium), dan de diagnose
     # van de wachttijd (verzameld voor de opruiming) en als laatste de logboeken van sysprep, vlak voor de resultaatregel.
     if ($failure -ne '' -and $Lab -and $Strategy -eq 'AccountXaml') { Write-LabLogTail }

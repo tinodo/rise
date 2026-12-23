@@ -600,7 +600,7 @@ function New-DiagnoseFile {
     $panther = Join-Path $case.Windows 'System32\Sysprep\Panther'
     Write-TestFile (Join-Path $case.Windows 'Temp\rise-capture-status.log') (($status -join "`r`n") + "`r`n")
     $usersFolder = 'C:\' + 'Users'
-    $act = @(1..400 | ForEach-Object { '2026-12-22 12:00:00, Info                  SYSPRP regel-' + $_.ToString('000') + ' {3f2504e0-4f89-11d3-9a0c-0305e82c3301} S-1-5-21-1111111111-2222222222-3333333333-1001 ' + $usersFolder + '\jan.jansen\x caf' + [char] 0x00E9 + ' ' + ('x' * 60) })
+    $act = @(1..400 | ForEach-Object { '2026-12-22 12:00:00, Info                  SYSPRP regel-' + $_.ToString('000') + ' {00000000-0000-0000-0000-000000000042} S-1-5-21-1111111111-2222222222-3333333333-1001 ' + $usersFolder + '\jan.jansen\x caf' + [char] 0x00E9 + ' ' + ('x' * 60) })
     Write-TestFile (Join-Path $panther 'setupact.log') (($act -join "`r`n") + "`r`n")
     $err = @(1..30 | ForEach-Object { '2026-12-22 12:00:01, Error                 SYSPRP fout-' + $_.ToString('000') + ' 0x80073cf2 ' + ('y' * 80) })
     Write-TestFile (Join-Path $panther 'setuperr.log') (($err -join "`r`n") + "`r`n")
@@ -1691,6 +1691,9 @@ try {
         Assert-True ((Get-StatusLine $hang).Count -lt $fileLines.Count) 'de uitvoer is in het midden ingekort, het bestand niet'
         Assert-True ($hang.Text -match 'STATUSBESTAND: .*rise-capture-status\.log \(blijft staan') 'de uitvoer noemt het statusbestand'
         Assert-True ($hang.Text -match '\.\.\. \(uitvoer ingekort\)') 'de uitvoer is ingekort'
+        $early = Invoke-Capture -Case (New-Case 'status-vroeg') -World (New-World @{ RegisterFails = $true }) -Apply
+        Assert-Failure $early 'task-register-failed' 'de taak registreren mislukt'
+        Assert-True ($early.Text -notmatch 'STATUSBESTAND:') 'zonder wachtlus geen verwijzing naar een statusbestand'
 
         # Wat de statusregel laat zien: het proces, zijn kinderen en de logboeken.
         $detail = New-Case 'status-details'
@@ -1880,7 +1883,7 @@ try {
         Assert-Equal 0 @($two.Lines | Where-Object { $_ -match 'regel-016 |regel-375 ' }).Count 'niet de regels ertussen'
         Assert-True ($two.Lines -contains '  ... (360 regel(s) overgeslagen)') 'het aantal regels ertussen'
         Assert-True ($two.Text -match '<guid>' -and $two.Text -match '<sid>') 'GUID en SID zijn vervangen'
-        Assert-True ($two.Text -notmatch '3f2504e0|S-1-5-21|jan\.jansen') 'geen GUID, SID of gebruikersnaam'
+        Assert-True ($two.Text -notmatch '000000000042|S-1-5-21|jan\.jansen') 'geen GUID, SID of gebruikersnaam'
         Assert-True ($two.Text -match 'caf\?') 'een teken buiten ASCII is een vraagteken'
         Assert-True ($two.Text -notmatch '2026-12-22') 'de datum vooraan is weg (de kop heeft de schrijftijd)'
         Assert-Equal 0 @($world.Calls).Count 'alleen lezen'
@@ -1956,7 +1959,7 @@ try {
         Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":4}' $noTasks.Last 'de resultaatregel'
 
         # Deel 5: de gebeurtenissen.
-        $guid = '3f2504e0-4f89-11d3-9a0c-0305e82c3301'
+        $guid = '00000000-0000-0000-0000-000000000042'
         $now = (New-World).Now
         $mixed = New-Object System.Collections.Generic.List[object]
         [void] $mixed.Add([pscustomobject]@{ Time = $now.DateTime.AddMinutes(-5); Id = 1000; Source = 'Application Error'; Log = 'Application'; Text = ('Faulting application sysprep.exe ' + $guid + ' ' + ('lang ' * 80)) })
@@ -2142,7 +2145,7 @@ try {
         foreach ($pair in @('MicrosoftWindows.Client.CBS', 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'), @('Microsoft.UI.Xaml.CBS', 'Microsoft.UI.Xaml.CBS_8wekyb3d8bbwe'), @('MicrosoftWindows.Client.Core', 'MicrosoftWindows.Client.Core_cw5n1h2txyewy')) {
             Assert-True ($labScript.Contains("'" + $pair[0] + "', '" + $pair[1] + "'")) ('het pakket en de map: ' + $pair[1])
         }
-        foreach ($needle in 'Get-AppxPackage', 'Add-AppxPackage -Register -Path', '-DisableDevelopmentMode', 'AppX-registratie hangt', 'whoami.exe', 'S-1-16-', 'SessionId', 'appxmanifest.xml', '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand',
+        foreach ($needle in 'Get-AppxPackage', 'Add-AppxPackage -Register -Path', '-DisableDevelopmentMode', 'AppX-registratie hangt',         'whoami.exe', 'S-1-16-', 'SessionId', 'appxmanifest.xml', '-NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand',
             (Join-Path $case.Windows 'System32\Sysprep\sysprep.exe'), '/oobe /generalize /quiet /quit', $labLog, (Join-Path $case.Windows 'SystemApps')) {
             Assert-True ($labScript.Contains($needle)) ('het meetscript bevat ' + $needle)
         }
