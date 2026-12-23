@@ -24,7 +24,10 @@
 #     de taak 'RISE First Boot' bestaat, staat aan en draait niet (er is geen Windows-dienst RISE);
 #   - C:\RISE-build is weg;
 #   - er wacht geen herstart (CBS RebootPending, Windows Update RebootRequired, PendingFileRenameOperations) en er is geen
-#     openstaande servicing (CBS RebootInProgress en PackagesPending, een draaiende TiWorker);
+#     openstaande servicing (CBS RebootInProgress en PackagesPending, een draaiende TiWorker). Faalt een van die twee, dan staan
+#     in de uitvoer ook de regels DIAGNOSE herstart: welke CBS-sleutels er zijn (met de eerste pakketten van PackagesPending), de
+#     waarden van de sleutel RebootRequired van Windows Update en de eerste 10 vermeldingen van PendingFileRenameOperations (alleen het
+#     bronpad, hoogstens 120 tekens, zonder gebruikersnamen en zonder GUID's of SID's), samen hoogstens 1900 tekens;
 #   - er staan geen Azure-extensies meer in C:\Packages\Plugins, op Microsoft.CPlat.Core.* na (dat is Run Command zelf). Ze
 #     worden bij naam gemeld; de orchestrator verwijdert ze. Dit script verwijdert ze NIET;
 #   - geen enkel volume is versleuteld (Learn: Sysprep vraagt volledig ontsleutelde schijven);
@@ -110,6 +113,11 @@ $script:RdpTcpKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinS
 $script:RdpCertificateValue = 'SSLCertificateSHA1Hash'
 $script:LogTailChars = 600
 $script:LogScanBytes = 262144
+$script:DiagFileLimit = 10
+$script:DiagPathChars = 120
+$script:DiagNameLimit = 5
+$script:DiagNameChars = 100
+$script:DiagBudgetChars = 1900
 
 function ConvertTo-AsciiText {
     param([AllowNull()][string] $Text, [int] $MaxLength = 200)
@@ -217,6 +225,20 @@ function New-DefaultProvider {
         $item = Get-ItemProperty -LiteralPath $Key -Name $Name -ErrorAction SilentlyContinue
         if ($null -eq $item) { return $null }
         return , $item.$Name
+    }
+    # De namen van de subsleutels en van de waarden van een sleutel, alleen voor de diagnose van een openstaande herstart. Een sleutel die er
+    # niet is, geeft een lege lijst.
+    $p['GetRegistrySubKeyNames'] = {
+        param($Path)
+        if (-not (Test-Path -LiteralPath $Path)) { return , @() }
+        $names = @(Get-ChildItem -LiteralPath $Path -ErrorAction Stop | ForEach-Object { [string] $_.PSChildName })
+        return , $names
+    }
+    $p['GetRegistryValueNames'] = {
+        param($Path)
+        if (-not (Test-Path -LiteralPath $Path)) { return , @() }
+        $names = @((Get-Item -LiteralPath $Path -ErrorAction Stop).GetValueNames() | Where-Object { $_ -ne '' } | ForEach-Object { [string] $_ })
+        return , $names
     }
     $p['SetRegistryValue'] = {
         param($Key, $Name, $Value)
@@ -446,6 +468,121 @@ function New-RandomPassword {
     }
     finally {
         $rng.Dispose()
+    }
+}
+
+# Tekst voor de diagnose van een openstaande herstart: ASCII, zonder de voorvoegsels van het register (\??\ en !), zonder gebruikersnamen
+# (onder Users komt <naam> in de plaats; Public en Default blijven) en zonder ID's (GUID's en SID's), ingekort tot $MaxLength tekens.
+function ConvertTo-DiagText {
+    param([AllowNull()][string] $Text, [int] $MaxLength)
+    if ($null -eq $Text) { return '' }
+    $clean = [regex]::Replace($Text, '\A!?\\[?]{2}\\', '')
+    $clean = [regex]::Replace($clean, '(?i)(\\Users\\)(?!(Public|Default|All Users)(\\|\z))[^\\]+', '${1}<naam>')
+    $clean = [regex]::Replace($clean, '(?i)[{(]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[})]?', '<guid>')
+    $clean = [regex]::Replace($clean, '(?i)\bS-1-[0-9]+(-[0-9]+){2,}', '<sid>')
+    return (ConvertTo-AsciiText -Text $clean -MaxLength $MaxLength)
+}
+
+function Get-YesNo {
+    param($Value)
+    if ($null -eq $Value) { return 'onbekend' }
+    if ([bool] $Value) { return 'ja' }
+    return 'nee'
+}
+
+# Wat er aan herstart en servicing openstaat, voor de uitvoer: welke CBS-sleutels er zijn (RebootPending, RebootInProgress, PackagesPending
+# met de eerste pakketten), de waarden van de sleutel RebootRequired van Windows Update en de eerste vermeldingen van
+# PendingFileRenameOperations (alleen het bronpad: de waarde heeft paren van bron en doel). Elke bron wordt apart gelezen en een bron die
+# niet te lezen is, komt in Unreadable: de diagnose breekt de run nooit af. De controles zelf lezen het register los hiervan.
+function Get-RebootEvidence {
+    param([hashtable] $P)
+    $evidence = [pscustomobject]@{
+        CbsRebootPending = $null
+        CbsRebootInProgress = $null
+        CbsPackagesPending = $null
+        PackageTotal = 0
+        PackageNames = @()
+        WuRebootRequired = $null
+        WuValues = @()
+        RenameTotal = 0
+        RenameSources = @()
+        Unreadable = (New-Object System.Collections.Generic.List[string])
+    }
+    foreach ($name in 'RebootPending', 'RebootInProgress', 'PackagesPending') {
+        try { $evidence.('Cbs' + $name) = [bool] (& $P['RegistryKeyExists'] ($script:CbsRoot + '\' + $name)) } catch { [void] $evidence.Unreadable.Add('CBS ' + $name) }
+    }
+    try { $evidence.WuRebootRequired = [bool] (& $P['RegistryKeyExists'] $script:WuKey) } catch { [void] $evidence.Unreadable.Add('Windows Update RebootRequired') }
+    if ($evidence.CbsPackagesPending -eq $true) {
+        try {
+            $packages = ConvertTo-List (& $P['GetRegistrySubKeyNames'] ($script:CbsRoot + '\PackagesPending'))
+            $evidence.PackageTotal = $packages.Count
+            $evidence.PackageNames = @($packages | Select-Object -First $script:DiagNameLimit | ForEach-Object { ConvertTo-DiagText -Text ([string] $_) -MaxLength $script:DiagNameChars })
+        }
+        catch { [void] $evidence.Unreadable.Add('CBS PackagesPending (pakketten)') }
+    }
+    if ($evidence.WuRebootRequired -eq $true) {
+        try {
+            $valueNames = ConvertTo-List (& $P['GetRegistryValueNames'] $script:WuKey)
+            $values = New-Object System.Collections.Generic.List[string]
+            foreach ($valueName in @($valueNames | Select-Object -First $script:DiagNameLimit)) {
+                $data = & $P['GetRegistryValue'] $script:WuKey ([string] $valueName)
+                [void] $values.Add((ConvertTo-DiagText -Text (([string] $valueName) + '=' + (@($data) -join ',')) -MaxLength 60))
+            }
+            $evidence.WuValues = $values.ToArray()
+        }
+        catch { [void] $evidence.Unreadable.Add('Windows Update RebootRequired (waarden)') }
+    }
+    try {
+        $flat = New-Object System.Collections.Generic.List[string]
+        foreach ($entry in (ConvertTo-List (& $P['GetRegistryValue'] $script:SessionManagerKey 'PendingFileRenameOperations'))) {
+            foreach ($text in @($entry)) { [void] $flat.Add([string] $text) }
+        }
+        $sources = New-Object System.Collections.Generic.List[string]
+        for ($i = 0; $i -lt $flat.Count; $i += 2) {
+            if ($flat[$i] -ne '') { [void] $sources.Add($flat[$i]) }
+        }
+        $evidence.RenameTotal = $sources.Count
+        $evidence.RenameSources = @($sources | Select-Object -First $script:DiagFileLimit | ForEach-Object { ConvertTo-DiagText -Text $_ -MaxLength $script:DiagPathChars })
+    }
+    catch { [void] $evidence.Unreadable.Add('PendingFileRenameOperations') }
+    return $evidence
+}
+
+# De diagnose van een openstaande herstart als regels met het voorvoegsel DIAGNOSE herstart: ASCII, geen gebruikersnamen en geen ID's, samen
+# hoogstens $script:DiagBudgetChars tekens zodat ze met de rest van de uitvoer onder de 3500 bytes van Run Command blijven.
+function Write-RebootDiagnosis {
+    param($Evidence)
+    $prefix = 'DIAGNOSE herstart: '
+    $lines = New-Object System.Collections.Generic.List[string]
+    $cbs = 'CBS RebootPending ' + (Get-YesNo $Evidence.CbsRebootPending) + ', RebootInProgress ' + (Get-YesNo $Evidence.CbsRebootInProgress) + ', PackagesPending ' + (Get-YesNo $Evidence.CbsPackagesPending)
+    if ($Evidence.PackageTotal -gt 0) { $cbs += ' (' + $Evidence.PackageTotal + ' pakket(ten))' }
+    [void] $lines.Add($cbs)
+    $wu = 'Windows Update RebootRequired ' + (Get-YesNo $Evidence.WuRebootRequired)
+    if ($Evidence.WuValues.Count -gt 0) { $wu += ' (waarden: ' + ($Evidence.WuValues -join ', ') + ')' }
+    elseif ($Evidence.WuRebootRequired -eq $true) { $wu += ' (geen waarden)' }
+    [void] $lines.Add($wu)
+    if ($Evidence.RenameTotal -eq 0) {
+        [void] $lines.Add('PendingFileRenameOperations: geen')
+    }
+    else {
+        $head = 'PendingFileRenameOperations: ' + $Evidence.RenameTotal + ' vermelding(en)'
+        if ($Evidence.RenameTotal -gt $script:DiagFileLimit) { $head += ', de eerste ' + $script:DiagFileLimit + ' (alleen het bronpad)' } else { $head += ' (alleen het bronpad)' }
+        [void] $lines.Add($head)
+        $index = 0
+        foreach ($source in $Evidence.RenameSources) { $index++; [void] $lines.Add('  ' + $index + '. ' + $source) }
+    }
+    if ($Evidence.PackageNames.Count -gt 0) {
+        [void] $lines.Add('PackagesPending: de eerste ' + $Evidence.PackageNames.Count + ' van ' + $Evidence.PackageTotal)
+        $index = 0
+        foreach ($name in $Evidence.PackageNames) { $index++; [void] $lines.Add('  ' + $index + '. ' + $name) }
+    }
+    if ($Evidence.Unreadable.Count -gt 0) { [void] $lines.Add('niet te lezen: ' + ($Evidence.Unreadable -join ', ')) }
+    $used = 0
+    foreach ($line in $lines) {
+        $text = $prefix + $line
+        if ($used + $text.Length -gt $script:DiagBudgetChars) { Add-Line ($prefix + '... (ingekort)'); break }
+        $used += $text.Length + 2
+        Add-Line $text
     }
 }
 
@@ -1013,6 +1150,10 @@ function Invoke-Capture {
     $failedChecks = @($script:Checks | Where-Object { -not $_.Ok })
     $reason = ''
     if ($failedChecks.Count -gt 0) { $reason = [string] $failedChecks[0].Code }
+    # Wat er openstaat, zodat de volgende run de oorzaak laat zien: alleen als een herstart of servicing de controle laat falen.
+    if (@($failedChecks | Where-Object { $_.Name -eq 'geen-herstart-nodig' -or $_.Name -eq 'geen-openstaande-servicing' }).Count -gt 0) {
+        Write-RebootDiagnosis -Evidence (Get-RebootEvidence -P $P)
+    }
 
     $targets = Get-CleanupTarget
     $account = $env:COMPUTERNAME + '\' + $AccountName

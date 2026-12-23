@@ -79,7 +79,10 @@ function New-World {
         CbsRebootPending = $false
         CbsRebootInProgress = $false
         CbsPackagesPending = $false
+        CbsPackageNames = @()
         WuKey = $false
+        WuValues = @{}
+        DiagReadThrows = @()
         Renames = $null
         TiWorker = $false
         SysprepRunning = $false
@@ -219,6 +222,10 @@ function New-Provider {
     }.GetNewClosure()
     $p['GetRegistryValue'] = {
         param($Key, $Name)
+        if ($Key -like '*Auto Update\RebootRequired') {
+            if ($w.WuValues.ContainsKey($Name)) { return $w.WuValues[$Name] }
+            return $null
+        }
         if ($Name -eq 'AutoDownload') { return $w.StoreValue }
         if ($Name -eq 'Start') { return $w.CdromStart }
         if ($Name -eq 'SSLCertificateSHA1Hash') { return $w.RdpHash }
@@ -227,6 +234,18 @@ function New-Provider {
             return $null
         }
         return $null
+    }.GetNewClosure()
+    $p['GetRegistrySubKeyNames'] = {
+        param($Path)
+        if ($w.DiagReadThrows -contains 'subkeys') { throw 'sleutel onleesbaar' }
+        if ($Path -like '*Component Based Servicing\PackagesPending') { return , @($w.CbsPackageNames) }
+        return , @()
+    }.GetNewClosure()
+    $p['GetRegistryValueNames'] = {
+        param($Path)
+        if ($w.DiagReadThrows -contains 'valuenames') { throw 'sleutel onleesbaar' }
+        if ($Path -like '*Auto Update\RebootRequired') { return , @($w.WuValues.Keys | Sort-Object) }
+        return , @()
     }.GetNewClosure()
     $p['SetRegistryValue'] = {
         param($Key, $Name, $Value)
@@ -427,7 +446,7 @@ try {
             Assert-True ($line -match 'New-RandomPassword|Secrets\.Add|\$P\[''CreateAccount''\]|\$P\[''RegisterTask''\]') ('het wachtwoord komt alleen bij de generator, de lijst met geheimen en de twee providers: ' + $line.Trim())
         }
         foreach ($provider in 'IsElevated', 'Is64BitProcess', 'GetService', 'StopService', 'ProcessRunning', 'GetTask', 'RegisterTask', 'StartTask', 'StopTask', 'UnregisterTask', 'RegistryKeyExists',
-            'GetRegistryValue', 'SetRegistryValue', 'RemoveRegistryValue', 'GetImageState', 'GetEncryptedVolumes', 'GetUserRights', 'ResetWinHttpProxy', 'GetAccount', 'CreateAccount', 'RemoveAccount',
+            'GetRegistryValue', 'GetRegistrySubKeyNames', 'GetRegistryValueNames', 'SetRegistryValue', 'RemoveRegistryValue', 'GetImageState', 'GetEncryptedVolumes', 'GetUserRights', 'ResetWinHttpProxy', 'GetAccount', 'CreateAccount', 'RemoveAccount',
             'GetProfile', 'RemoveProfile', 'GetRiseAccounts', 'GetRiseProfileLeftovers', 'GetSysprepCommand', 'Sleep', 'Now') {
             Assert-True ($text -match ("\`$p\['" + $provider + "'\]")) "provider $provider bestaat"
         }
@@ -691,6 +710,90 @@ try {
         $long = Invoke-Capture -Case $many -World (New-World) -Apply
         Assert-Failure $long 'extensions-present' 'veel extensies'
         Assert-True ($long.Text -match '\.\.\. en 30 extensie\(s\) meer') 'de lijst is op tien na ingekort'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: een openstaande herstart of servicing toont wat openstaat (CBS, Windows Update, PendingFileRenameOperations), kort, in ASCII, zonder gebruikersnamen en zonder ID''s' -Action {
+        $usersFolder = 'C:\' + 'Users'
+        $user = 'jan.jansen'
+        $renames = New-Object System.Collections.Generic.List[string]
+        foreach ($number in 1..14) { [void] $renames.Add('\??\C:\Windows\Temp\rise-test-' + $number + '.tmp'); [void] $renames.Add('') }
+        $renames[3] = '\??\C:\Windows\Temp\TARGET-ONLY.tmp'
+        $renames[4] = '\??\' + $usersFolder + '\' + $user + '\AppData\Local\Temp\{00000000-0000-0000-0000-000000000007}\x.tmp'
+        $renames[6] = '\??\C:\Windows\' + ('lang\' * 40) + 'x.tmp'
+        $renames[8] = '\??\C:\Windows\Temp\sid-S-1-5-21-1111111111-2222222222-3333333333-1001.tmp'
+        $packages = @('Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.2894.1.7', 'Package_2_for_KB5000000~31bf3856ad364e35~amd64~~26100.1.1.0')
+        $world = New-World @{ CbsRebootPending = $true; CbsPackagesPending = $true; CbsPackageNames = $packages; WuKey = $true; WuValues = @{ Reason = 'RebootNeeded' }; Renames = $renames.ToArray() }
+        $case = New-Case 'diagnose'
+        $before = Get-Tree $case.Directory
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'reboot-pending' 'de herstart staat open'
+        Assert-TreeUnchanged $before $case.Directory 'diagnose'
+        Assert-Equal 0 @($world.Calls).Count 'de diagnose verandert niets'
+        $diag = @($run.Lines | Where-Object { $_.StartsWith('DIAGNOSE herstart: ') })
+        Assert-Equal 'DIAGNOSE herstart: CBS RebootPending ja, RebootInProgress nee, PackagesPending ja (2 pakket(ten))' $diag[0] 'de CBS-sleutels'
+        Assert-Equal 'DIAGNOSE herstart: Windows Update RebootRequired ja (waarden: Reason=RebootNeeded)' $diag[1] 'de sleutel van Windows Update'
+        Assert-Equal 'DIAGNOSE herstart: PendingFileRenameOperations: 14 vermelding(en), de eerste 10 (alleen het bronpad)' $diag[2] 'het aantal vermeldingen'
+        foreach ($number in 1..10) {
+            $line = [string] $diag[2 + $number]
+            Assert-True ($line -cmatch ('^DIAGNOSE herstart:   ' + $number + '\. (.+)$')) ('vermelding ' + $number + ' staat genummerd in de lijst: ' + $line)
+            Assert-True ($Matches[1].Length -le 120) ('het pad van vermelding ' + $number + ' is hoogstens 120 tekens')
+        }
+        Assert-Equal 'DIAGNOSE herstart: PackagesPending: de eerste 2 van 2' $diag[13] 'de pakketten van PackagesPending'
+        Assert-Equal 16 $diag.Count 'drie regels, tien vermeldingen, de kop van de pakketten en twee pakketten'
+        $text = $diag -join "`n"
+        Assert-True ($text -match 'Users\\<naam>\\AppData\\Local\\Temp\\<guid>\\x\.tmp') 'de gebruikersnaam en de GUID zijn vervangen'
+        Assert-True ($text -notmatch 'jan\.jansen') 'geen gebruikersnaam'
+        Assert-True ($text -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-') 'geen GUID'
+        Assert-True ($text -match 'sid-<sid>\.tmp') 'de SID is vervangen'
+        Assert-True ($text -notmatch 'S-1-5-21') 'geen SID'
+        Assert-True ($text -notmatch 'TARGET-ONLY') 'alleen het bronpad, nooit het doel'
+        Assert-True ($text -notmatch '\\\?\?\\') 'het voorvoegsel van het register is weg'
+        $longLine = @($diag | Where-Object { $_ -match 'lang\\lang\\' })
+        Assert-Equal 1 $longLine.Count 'een lang pad'
+        Assert-True ($longLine[0].EndsWith('...')) 'het lange pad is ingekort met puntjes'
+        Assert-True ($text -match 'Package_for_RollupFix~31bf3856ad364e35~amd64~~26100\.2894\.1\.7') 'een pakket van PackagesPending staat erbij'
+        $chars = 0
+        foreach ($line in $diag) { $chars += $line.Length + 2 }
+        Assert-True ($chars -le 1900 + 40) ('de diagnose is kort: ' + $chars + ' tekens')
+        Assert-True ($run.Lines.IndexOf($diag[0]) -lt $run.Lines.IndexOf('Gestopt: er is niets gewijzigd (reboot-pending)')) 'de diagnose staat voor de melding dat er niets is gewijzigd'
+
+        $planCase = New-Case 'diagnose-plan'
+        $planWorld = New-World @{ CbsRebootPending = $true; Renames = @('\??\C:\Windows\Temp\a.tmp', '') }
+        $plan = Invoke-Capture -Case $planCase -World $planWorld
+        Assert-Equal 0 $plan.Exit 'een plan faalt nooit: afsluitcode 0'
+        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"reboot-pending","plan":true}' $plan.Last 'het plan meldt de herstart'
+        $planDiag = @($plan.Lines | Where-Object { $_.StartsWith('DIAGNOSE herstart: ') })
+        Assert-Equal 'DIAGNOSE herstart: CBS RebootPending ja, RebootInProgress nee, PackagesPending nee' $planDiag[0] 'het plan toont de diagnose ook'
+        Assert-Equal 'DIAGNOSE herstart: Windows Update RebootRequired nee' $planDiag[1] 'zonder sleutel van Windows Update'
+        Assert-Equal 'DIAGNOSE herstart: PendingFileRenameOperations: 1 vermelding(en) (alleen het bronpad)' $planDiag[2] 'een vermelding'
+        Assert-Equal 'DIAGNOSE herstart:   1. C:\Windows\Temp\a.tmp' $planDiag[3] 'het bronpad zonder voorvoegsel'
+
+        $servicing = Invoke-Capture -Case (New-Case 'diagnose-servicing') -World (New-World @{ CbsRebootInProgress = $true }) -Apply
+        Assert-Failure $servicing 'servicing-pending' 'servicing loopt'
+        Assert-True ($servicing.Text -match 'DIAGNOSE herstart: CBS RebootPending nee, RebootInProgress ja, PackagesPending nee') 'ook servicing toont de diagnose'
+        Assert-True ($servicing.Text -match 'DIAGNOSE herstart: PendingFileRenameOperations: geen') 'zonder vermeldingen'
+
+        $healthy = Invoke-Capture -Case (New-Case 'diagnose-gezond') -World (New-World) -Apply
+        Assert-Equal 0 $healthy.Exit ('een gezonde machine: ' + $healthy.Text)
+        Assert-Equal 0 @($healthy.Lines | Where-Object { $_ -like 'DIAGNOSE*' }).Count 'zonder openstaande herstart geen diagnose'
+
+        $unreadableWorld = New-World @{ CbsRebootPending = $true; CbsPackagesPending = $true; CbsPackageNames = @('x'); WuKey = $true; DiagReadThrows = @('subkeys', 'valuenames') }
+        $unreadable = Invoke-Capture -Case (New-Case 'diagnose-onleesbaar') -World $unreadableWorld -Apply
+        Assert-Failure $unreadable 'reboot-pending' 'een bron van de diagnose die niet te lezen is, breekt de run niet af'
+        Assert-True ($unreadable.Text -match 'DIAGNOSE herstart: Windows Update RebootRequired ja \(geen waarden\)') 'zonder waarden'
+        Assert-True ($unreadable.Text -match 'DIAGNOSE herstart: niet te lezen: CBS PackagesPending \(pakketten\), Windows Update RebootRequired \(waarden\)') 'wat niet te lezen was, staat erbij'
+
+        $longPackages = @(1..5 | ForEach-Object { 'Package_' + $_ + '_' + ('x' * 150) })
+        $longRenames = New-Object System.Collections.Generic.List[string]
+        foreach ($number in 1..14) { [void] $longRenames.Add('\??\C:\Windows\' + ('lang\' * 40) + $number + '.tmp'); [void] $longRenames.Add('') }
+        $bigWorld = New-World @{ CbsRebootPending = $true; CbsPackagesPending = $true; CbsPackageNames = $longPackages; WuKey = $true; Renames = $longRenames.ToArray() }
+        $big = Invoke-Capture -Case (New-Case 'diagnose-groot') -World $bigWorld -Apply
+        Assert-Failure $big 'reboot-pending' 'de grootste diagnose'
+        $bigDiag = @($big.Lines | Where-Object { $_.StartsWith('DIAGNOSE herstart: ') })
+        Assert-Equal 'DIAGNOSE herstart: ... (ingekort)' $bigDiag[$bigDiag.Count - 1] 'wat niet past, wordt als ingekort gemeld'
+        $bigChars = 0
+        foreach ($line in $bigDiag) { $bigChars += $line.Length + 2 }
+        Assert-True ($bigChars -le 1900 + 40) ('de grootste diagnose blijft kort: ' + $bigChars + ' tekens')
     }
 
     Invoke-ImageTest -Name 'Prepare-Capture: een stap vooraf die mislukt (dienst, Store, proxy, Panther) geeft een fout voordat er een account is' -Action {
