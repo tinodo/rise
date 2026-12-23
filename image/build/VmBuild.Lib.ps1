@@ -104,6 +104,10 @@ function New-VmBuildSession {
         Timings = [System.Collections.Generic.List[object]]::new()
         StepResults = [System.Collections.Generic.List[object]]::new()
         Notes = [System.Collections.Generic.List[string]]::new()
+        # Wat de pipeline op de bouw-VM heeft gemeten (de samenvatting toont het onder 'Gemeten'), en de laatste regels van de uitvoer
+        # van Prepare-Capture.ps1 (de samenvatting toont ze ook bij succes).
+        Measured = [System.Collections.Generic.List[string]]::new()
+        CaptureOutput = [System.Collections.Generic.List[string]]::new()
         Warnings = [System.Collections.Generic.List[string]]::new()
         SeenVmWarnings = [System.Collections.Generic.HashSet[string]]::new()
     }
@@ -162,6 +166,34 @@ function Get-VmOutputTail {
         }
     }
     return @($lines | Select-Object -Last $MaxLines)
+}
+
+# De laatste regels van de uitvoer van Prepare-Capture.ps1 voor de samenvatting, ook als de stap slaagt: de eerste echte sysprep willen we
+# lezen. Zonder de resultaatregels van het omhulsel (RISE-BOOT, RISE-STEP en EXIT=), want die staan er niet voor het script zelf; met de
+# foutuitvoer erachter. Alleen ASCII, ingekort en zonder ID's (Get-VmOutputTail).
+function Get-VmCaptureOutputLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output,
+
+        [AllowNull()]
+        [string] $ErrorText,
+
+        [int] $MaxLines = 25
+    )
+
+    $kept = [System.Collections.Generic.List[string]]::new()
+    foreach ($raw in ([string] $Output -split "\r?\n")) {
+        if ($raw.Trim() -cmatch '^(RISE-BOOT |RISE-STEP |EXIT=-?[0-9]+$)') {
+            continue
+        }
+        $kept.Add($raw)
+    }
+    foreach ($raw in ([string] $ErrorText -split "\r?\n")) {
+        $kept.Add($raw)
+    }
+    return @(Get-VmOutputTail -Text ($kept -join "`n") -MaxLines $MaxLines)
 }
 
 # De regels die een script van ons als WAARSCHUWING meldt (de regel begint met WAARSCHUWING, zoals Update-Windows.ps1 en
@@ -553,6 +585,13 @@ function Invoke-VmScript {
 
     $timeout = Get-VmStepTimeoutMinutes -Session $Session -MaxMinutes $MaxMinutes -What $Label
     $result = Invoke-VmRunCommand -Session $Session -ScriptText (ConvertTo-VmRunScript -Label $Label -Line $Line) -TimeoutMinutes $timeout -Label $Label
+    # De laatste regels van Prepare-Capture.ps1 gaan in de samenvatting, ook bij succes en ook als de stap mislukt.
+    if ($Label -in 'prepare-capture', 'diagnose-prepare-capture') {
+        $Session.CaptureOutput.Clear()
+        foreach ($captureLine in @(Get-VmCaptureOutputLine -Output $result.Output -ErrorText $result.Error)) {
+            $Session.CaptureOutput.Add($captureLine)
+        }
+    }
     $problem = ''
     $stepFailure = $false
     $failureCode = $result.ExitLine
@@ -912,7 +951,53 @@ function Invoke-VmGuardedStep {
         return $null
     }
     $Session.StepResults.Add([pscustomobject]@{ Name = $name; Outcome = 'gelukt'; ExitCode = '0'; Reason = ''; AfterFailure = $afterFailure; Tail = @() })
+    if ($name -in 'remove-build-account', 'diagnose-remove-build-account') {
+        Add-VmAccountMeasurement -Session $Session -Output $answer.Output
+    }
     return $answer
+}
+
+# Wat de stap remove-build-account op de bouw-VM vond en deed, uit haar resultaatregel RISE-ACCOUNT, voor het log en voor de samenvatting
+# (onder 'Gemeten'). Het ingebouwde beheerdersaccount (RID 500) blijft staan; dat Azure het bij elke nieuwe VM hernoemt en er een nieuw
+# wachtwoord op zet, is afgeleid, niet gemeten: de test-VM toont het (controle 'Bouwaccount staat niet in het image').
+function Add-VmAccountMeasurement {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [AllowNull()]
+        [string] $Output
+    )
+
+    $name = $script:BuildAdminUsername
+    $report = Get-VmSentinel -Output $Output -Name 'ACCOUNT'
+    if ($null -eq $report) {
+        $text = "De stap remove-build-account meldde geen resultaatregel (RISE-ACCOUNT): niet vastgesteld wat er met het bouwaccount $name is gebeurd."
+    }
+    else {
+        $ridValue = Get-OptionalProperty -InputObject $report -Name 'rid'
+        $ridText = if ($null -ne $ridValue -and "$ridValue" -match '^[0-9]+$') { "RID $ridValue" } else { 'RID onbekend' }
+        if ((Get-OptionalProperty -InputObject $report -Name 'builtin') -eq $true) {
+            # -1 is een aantal dat niet te lezen was (de profielen komen uit WMI; alleen informatie bij het ingebouwde account).
+            $profiles = [string] (Get-OptionalProperty -InputObject $report -Name 'profiles' -Default '-1')
+            $folders = [string] (Get-OptionalProperty -InputObject $report -Name 'folders' -Default '-1')
+            $profileText = if ($profiles -match '^[0-9]+$') { "$profiles profiel(en)" } else { 'profielen die niet te lezen waren' }
+            $folderText = if ($folders -match '^[0-9]+$') { "$folders map(pen)" } else { 'mappen die niet te lezen waren' }
+            $text = "Het bouwaccount $name is het ingebouwde beheerdersaccount ($ridText; gemeten op de bouw-VM). Het is niet te verwijderen en blijft staan, net als zijn $profileText en $folderText met die naam (alleen gelezen). " +
+            "Azure hernoemt het en zet een nieuw wachtwoord bij elke nieuwe VM uit het image (afgeleid, niet gemeten); de test-VM bewijst dat er geen $name achterblijft."
+        }
+        elseif ((Get-OptionalProperty -InputObject $report -Name 'present') -eq $true) {
+            $profiles = [string] (Get-OptionalProperty -InputObject $report -Name 'profilesRemoved' -Default '?')
+            $folders = [string] (Get-OptionalProperty -InputObject $report -Name 'foldersRemoved' -Default '?')
+            $text = "Het bouwaccount $name was een gewoon lokaal account ($ridText) en is verwijderd, met $profiles profiel(en) en $folders map(pen)."
+        }
+        else {
+            $text = "Het bouwaccount $name bestond niet meer op de bouw-VM."
+        }
+    }
+    $Session.Measured.Add($text)
+    Write-SafeLine "Stap remove-build-account: $text"
 }
 
 # --- Extensies die een beleid op de bouw-VM zette ---
@@ -1145,19 +1230,21 @@ function Wait-VmMinimumAge {
         return
     }
     $age = ((& $Session.Clock) - [datetime] $Session.VmCreatedUtc).TotalMinutes
+    $ageText = [int] [math]::Floor($age)
     if ($age -ge $script:VmMinimumAgeMinutes) {
+        $Session.Notes.Add("Wachttijd op de minimumleeftijd van de bouw-VM: 0 minuten (de VM was $ageText minuten oud toen de laatste verwijderronde moest beginnen; het minimum is $($script:VmMinimumAgeMinutes) minuten).")
         return
     }
     $rest = [int] [math]::Ceiling($script:VmMinimumAgeMinutes - $age)
     $allowed = Get-VmStepTimeoutMinutes -Session $Session -MaxMinutes $rest -What 'wachten tot de bouw-VM oud genoeg is voor sysprep'
     if ($allowed -lt $rest) {
-        throw "De bouw-VM bestaat $([int] [math]::Floor($age)) minuten en moet er minstens $($script:VmMinimumAgeMinutes) zijn voor de laatste ronde waarin extensies van het beleid verwijderd worden. Er is niet genoeg bouwtijd over om de resterende $rest minuten af te wachten."
+        throw "De bouw-VM bestaat $ageText minuten en moet er minstens $($script:VmMinimumAgeMinutes) zijn voor de laatste ronde waarin extensies van het beleid verwijderd worden. Er is niet genoeg bouwtijd over om de resterende $rest minuten af te wachten."
     }
-    Write-SafeLine "De bouw-VM bestaat $([int] [math]::Floor($age)) minuten; de pipeline wacht nog $rest minuten, want een beleid zet zijn extensies pas na ongeveer 10 tot 15 minuten op de VM."
+    Write-SafeLine "De bouw-VM bestaat $ageText minuten; de pipeline wacht nog $rest minuten, want een beleid zet zijn extensies pas na ongeveer 10 tot 15 minuten op de VM."
     [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'wachten-op-minimumleeftijd' -Clock $Session.Clock -Action {
             & $Session.Sleep ($rest * 60)
         })
-    $Session.Notes.Add("De pipeline wachtte $rest minuten voor de laatste verwijderronde: de bouw-VM moet minstens $($script:VmMinimumAgeMinutes) minuten bestaan.")
+    $Session.Notes.Add("Wachttijd op de minimumleeftijd van de bouw-VM: $rest minuten (de VM was $ageText minuten oud toen de laatste verwijderronde moest beginnen; het minimum is $($script:VmMinimumAgeMinutes) minuten, want een beleid zet Guest Configuration pas na ongeveer 10 tot 15 minuten op de VM).")
 }
 
 # --- Vastleggen ---
@@ -1238,6 +1325,23 @@ function Invoke-VmDiagnoseCapture {
     [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-voor-sysprep' -Clock $Session.Clock -Action {
             Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
         })
+    Invoke-VmDiagnoseCaptureStep -Session $Session -CaptureStep $CaptureStep
+}
+
+# De stappen van de vastlegfase als diagnose (labels diagnose-...), gevolgd door de controle van het resultaat van Prepare-Capture en de
+# controle van de extensies (alleen lezen). Ze legt niets vast. Een stap die met een afsluitcode faalt, komt als mislukt in de sessie
+# (Invoke-VmGuardedStep) en stopt de diagnose niet. Dit is het tweede deel van Invoke-VmDiagnoseCapture, en wat Invoke-VmCapture draait
+# voor de stappen die na een mislukte stap van de vastlegfase nog komen.
+function Invoke-VmDiagnoseCaptureStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [AllowEmptyCollection()]
+        [object[]] $CaptureStep = @()
+    )
+
     $answer = $null
     foreach ($step in $CaptureStep) {
         $diagnose = [ordered]@{}
@@ -1273,6 +1377,10 @@ function Invoke-VmDiagnoseCapture {
 # de uitvoer van Prepare-Capture.ps1 (het profiel van het tijdelijke account blijft als losse map in het image staan; de eerste start
 # van de examen-VM ruimt het op) is geen fout: het oordeel is de laatste RISE-CAPTURE-regel met de afsluitcode, en de waarschuwing komt
 # in het log en de samenvatting (zie Invoke-VmScript).
+# In de diagnosemodus (buildVm.continueAfterStepFailure) stopt een stap van deze fase die met een afsluitcode faalt de build niet: de
+# overige stappen van de fase draaien als diagnose (Invoke-VmDiagnoseCaptureStep, labels diagnose-...), zodat dezelfde run ook laat zien of
+# sysprep na de lockdown werkt, en daarna keert deze functie terug zonder deallocate, generalize en imageversie. De aanroeper ziet in
+# de sessie dat er een stap mislukte en laat de run mislukken. Buiten de diagnosemodus stopt de eerste mislukte stap de build.
 function Invoke-VmCapture {
     [CmdletBinding()]
     param(
@@ -1288,8 +1396,14 @@ function Invoke-VmCapture {
             Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
         })
     $answer = $null
-    foreach ($step in $CaptureStep) {
-        $answer = Invoke-VmGuardedStep -Session $Session -Step $step -MaxMinutes $script:VmCaptureStepMinutes -NoContinue
+    $steps = @($CaptureStep)
+    for ($index = 0; $index -lt $steps.Count; $index++) {
+        $answer = Invoke-VmGuardedStep -Session $Session -Step $steps[$index] -MaxMinutes $script:VmCaptureStepMinutes -NoContinue:(-not $Session.Diagnose)
+        if ($null -eq $answer) {
+            Write-SafeLine "Diagnose: de stap $($steps[$index]['name']) van de vastlegfase is mislukt. De pipeline draait de overige stappen van deze fase als diagnose (labels diagnose-...), maar legt niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM."
+            Invoke-VmDiagnoseCaptureStep -Session $Session -CaptureStep @($steps | Select-Object -Skip ($index + 1))
+            return
+        }
     }
     if (-not (Test-VmCaptureReport -Output $answer.Output)) {
         foreach ($line in @(Get-VmOutputTail -Text $answer.Output)) { Write-Host "  vm: $line" }
@@ -1651,7 +1765,8 @@ function Get-MarketplaceImageVersion {
 
 # Maakt de bouw-VM, voert de stappen uit, legt de VM vast in de galleries en verwijdert de VM weer (ook na een fout). Facts is de
 # lijst met feiten voor de samenvatting van de orchestrator; deze functie vult SourceExactVersion, BuildStarted, RunState, RunSubState,
-# DurationMinutes, BuildNetworkMinutes, BuildSteps, BuildNotes, Warnings en Versions. Het resultaat is de lijst met versies, per gallery.
+# DurationMinutes, BuildNetworkMinutes, BuildSteps, BuildNotes, StepResults, Measured, CaptureOutput, Warnings en Versions. Het resultaat
+# is de lijst met versies, per gallery.
 function Invoke-VmImageBuild {
     [CmdletBinding()]
     param(
@@ -1742,13 +1857,18 @@ function Invoke-VmImageBuild {
             # Alleen in de diagnosemodus: anders had de eerste mislukte stap de build al gestopt.
             $Facts.RunSubState = 'diagnose'
             Invoke-VmDiagnoseCapture -Session $session -CaptureStep @($Parameters.CaptureSteps)
-            $failedSteps = @($session.StepResults | Where-Object { $_.Outcome -eq 'mislukt' })
+        }
+        else {
+            $Facts.RunSubState = 'vastleggen'
+            Invoke-VmCapture -Session $session -CaptureStep @($Parameters.CaptureSteps)
+        }
+        # In de diagnosemodus legt Invoke-VmCapture niets vast als een stap van de vastlegfase mislukte; de run mislukt dan met alle
+        # mislukte stappen, net als na een mislukte stap eerder in de build.
+        $failedSteps = @($session.StepResults | Where-Object { $_.Outcome -eq 'mislukt' })
+        if ($failedSteps.Count -gt 0) {
+            $Facts.RunSubState = 'diagnose'
             throw "De build mislukte in $($failedSteps.Count) stap(pen): $((@($failedSteps | ForEach-Object { $_.Name }) -join ', ')). Er is geen imageversie gemaakt en er komt geen test-VM (diagnosemodus, buildVm.continueAfterStepFailure)."
         }
-
-        $Facts.RunSubState = 'vastleggen'
-        Invoke-VmCapture -Session $session -CaptureStep @($Parameters.CaptureSteps)
-
         $Facts.RunSubState = 'versies in de galleries'
         [void] (New-VmImageVersion -Session $session -Parameters $Parameters -ImageDefinition $config.imageDefinition `
                 -ExcludeFromLatest $true -WaitMinutes $script:ReplicationTimeoutMinutes -Sink $versionSink)
@@ -1763,6 +1883,8 @@ function Invoke-VmImageBuild {
         $Facts.Versions = @($versionSink)
         $Facts.BuildSteps = @($session.Timings)
         $Facts.StepResults = @($session.StepResults)
+        $Facts.Measured = @($session.Measured)
+        $Facts.CaptureOutput = @($session.CaptureOutput)
         $session.Notes.Add("Run Commands: $($session.Counter), elk na het lezen verwijderd; het grootste script was $($session.LargestScript) tekens.")
         $Facts.BuildNotes = @($session.Notes)
         $Facts.Warnings = @($Facts.Warnings) + @($session.Warnings)

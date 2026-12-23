@@ -834,6 +834,12 @@ function Invoke-SignerTool {
 # uitrolde: die komt dan uit het image. De Run Command-extensie en de extensie voor de Entra-join zijn van ons. Het laatste punt: Prepare-Capture.ps1
 # laat het profiel van het tijdelijke account van sysprep als losse map (rise-sysprep, ook met het achtervoegsel .COMPUTERNAAM) in het image
 # achter; de eerste start van de examen-VM ruimt dat op. Na de eerste start mag er dus geen map rise-* meer onder Users staan.
+# Het bouwaccount: het account waarmee Azure de bouw-VM inrichtte is het ingebouwde beheerdersaccount (RID 500) onder een andere naam en
+# blijft in het image staan (zie New-BuildAccountRemovalStep). Azure zet bij elke nieuwe VM een beheerdersaccount met de naam van die VM;
+# de test-VM heeft dus zijn eigen adminUsername (TestAdminName), anders dan dat van de bouw. Het script meldt elk account, elk lid van de
+# groep Administrators en elke map onder Users waarvan de naam met de naam van het bouwaccount begint (risebuilder*), met per account of
+# het is ingeschakeld, en het RID van het account van de test-VM (500 is het ingebouwde account, door Azure hernoemd). Zijn beide namen
+# gelijk, dan bewijst de controle niets en weigert deze functie.
 function New-TestVmHygieneLine {
     [CmdletBinding()]
     param(
@@ -844,14 +850,18 @@ function New-TestVmHygieneLine {
         [string[]] $AllowedUser,
 
         [Parameter(Mandatory)]
-        [datetime] $DeployedUtc
+        [datetime] $DeployedUtc,
+
+        [string] $TestAdminName = $script:TestVmAdminUsername
     )
 
+    Assert-TestVmAdminDiffersFromBuildAdmin -BuildAdminName $BuildAdminName -TestAdminName $TestAdminName
     $allowed = (@($AllowedUser | ForEach-Object { ConvertTo-PowerShellLiteral -Text $_ }) -join ',')
     $deployed = $DeployedUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
     return @(
         '$ErrorActionPreference = ''Continue''',
         "`$buildAdmin = $(ConvertTo-PowerShellLiteral -Text $BuildAdminName)",
+        "`$testAdmin = $(ConvertTo-PowerShellLiteral -Text $TestAdminName)",
         "`$allowed = @($allowed)",
         "`$deployed = Get-Date -Date '$deployed'",
         '$users = @(Get-LocalUser -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })',
@@ -868,12 +878,19 @@ function New-TestVmHygieneLine {
         '$localMembers = @($members | Where-Object { $_ -notmatch ''\\'' })',
         '$extraUsers = @($users | Where-Object { $allowed -notcontains $_ })',
         '$extraAdmins = @($localMembers | Where-Object { $allowed -notcontains $_ })',
+        '$buildAccounts = @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -like ($buildAdmin + ''*'') } | ForEach-Object { @{ name = $_.Name; enabled = ($_.Enabled -eq $true) } })',
+        '$buildMembers = @($localMembers | Where-Object { $_ -like ($buildAdmin + ''*'') })',
+        '$buildFolders = $null',
+        'try { $buildFolders = @(Get-ChildItem -LiteralPath ($env:SystemDrive + ''\Users'') -Directory -Force -ErrorAction Stop | Where-Object { $_.Name -like ($buildAdmin + ''*'') } | ForEach-Object { $_.Name }) } catch { $buildFolders = $null }',
+        '$adminRid = $null',
+        'try { $adminUser = Get-LocalUser -Name $testAdmin -ErrorAction Stop; if ($adminUser.SID.Value -match ''-([0-9]+)$'') { $adminRid = $Matches[1] } } catch { $adminRid = $null }',
         '$folders = @(Get-ChildItem -LiteralPath ''C:\Packages\Plugins'' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -lt $deployed } | ForEach-Object { $_.Name } | Where-Object { $_ -notmatch ''RunCommand|AADLoginForWindows'' })',
         '$cdrom = $null',
         'try { $cdrom = (Get-ItemProperty -LiteralPath ''HKLM:\SYSTEM\CurrentControlSet\Services\cdrom'' -ErrorAction Stop).Start } catch { $cdrom = $null }',
         '$riseFolders = $null',
         'try { $riseFolders = @(Get-ChildItem -LiteralPath ($env:SystemDrive + ''\Users'') -Directory -Force -ErrorAction Stop | Where-Object { $_.Name -like ''rise-*'' } | ForEach-Object { $_.Name }) } catch { $riseFolders = $null }',
-        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = (($users -contains $buildAdmin) -or ($localMembers -contains $buildAdmin)); users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom; riseFolders = $riseFolders }',
+        '$buildListed = (($buildAccounts.Count -gt 0) -or ($buildMembers.Count -gt 0) -or (($null -ne $buildFolders) -and ($buildFolders.Count -gt 0)))',
+        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = $buildListed; buildAccounts = $buildAccounts; buildMembers = $buildMembers; buildFolders = $buildFolders; adminRid = $adminRid; users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom; riseFolders = $riseFolders }',
         'Write-Output (''RISE-HYGIENE '' + (ConvertTo-Json -InputObject $result -Compress))')
 }
 
@@ -976,14 +993,47 @@ function Get-TestVmHygienePoint {
         $points.Add([pscustomobject]@{ Name = $names[0]; State = 'afwijking'; Detail = "de VM heet $(Get-SafeName -Value ([string] $computer)); verwacht $ExpectedComputerName en niet $BuildComputerName" })
     }
     $listed = Get-OptionalProperty -InputObject $report -Name 'buildAdminListed'
+    # Wat van het bouwaccount (risebuilder*) op de test-VM staat: accounts met hun staat (ingeschakeld of niet), leden van Administrators en
+    # mappen onder Users. Het RID van het account van de test-VM is alleen informatie: 500 is het ingebouwde beheerdersaccount, door Azure hernoemd.
+    $buildName = $script:BuildAdminUsername
+    $buildAccounts = @(Get-OptionalProperty -InputObject $report -Name 'buildAccounts' | Where-Object { $null -ne $_ })
+    $buildMembers = @(Get-OptionalProperty -InputObject $report -Name 'buildMembers' | Where-Object { $null -ne $_ })
+    $buildFolderProperty = $report.PSObject.Properties['buildFolders']
+    $buildFoldersRead = ($null -ne $buildFolderProperty) -and ($null -ne $buildFolderProperty.Value)
+    $buildFolders = if ($buildFoldersRead) { @($buildFolderProperty.Value | Where-Object { $null -ne $_ }) } else { @() }
+    $remaining = [System.Collections.Generic.List[string]]::new()
+    foreach ($account in $buildAccounts) {
+        $accountName = Get-SafeName -Value ([string] (Get-OptionalProperty -InputObject $account -Name 'name' -Default '?'))
+        $enabled = Get-OptionalProperty -InputObject $account -Name 'enabled'
+        $enabledText = if ($enabled -eq $true) { 'ingeschakeld' } elseif ($enabled -eq $false) { 'uitgeschakeld' } else { 'niet gelezen of hij is ingeschakeld' }
+        $remaining.Add("account $accountName ($enabledText)")
+    }
+    foreach ($member in $buildMembers) { $remaining.Add("lid van de groep Administrators: $(Get-SafeName -Value ([string] $member))") }
+    foreach ($folder in $buildFolders) { $remaining.Add("map $(Get-SafeName -Value ([string] $folder)) onder Users") }
+    $ridValue = Get-OptionalProperty -InputObject $report -Name 'adminRid'
+    $ridInfo = ''
+    if ($null -ne $ridValue -and "$ridValue" -match '^[0-9]+$') {
+        $testAdmin = Get-SafeName -Value $script:TestVmAdminUsername
+        $ridInfo = if ("$ridValue" -eq '500') {
+            "het account van de test-VM ($testAdmin) heeft RID 500: het is het ingebouwde beheerdersaccount van het image, door Azure hernoemd"
+        }
+        else {
+            "het account van de test-VM ($testAdmin) heeft RID $ridValue en is dus niet het ingebouwde beheerdersaccount"
+        }
+    }
     if ($null -eq $listed) {
         $points.Add([pscustomobject]@{ Name = $names[1]; State = 'niet gemeten'; Detail = 'de lijst met lokale gebruikers is niet gelezen' })
     }
-    elseif ($listed -eq $true) {
-        $points.Add([pscustomobject]@{ Name = $names[1]; State = 'afwijking'; Detail = 'het beheerdersaccount van de bouw staat in de lokale gebruikers of in de groep Administrators' })
+    elseif ($listed -eq $true -or $remaining.Count -gt 0) {
+        $what = if ($remaining.Count -gt 0) { "na de eerste start staat er nog van het bouwaccount ($buildName*): $($remaining -join ', ')" } else { 'het beheerdersaccount van de bouw staat in de lokale gebruikers of in de groep Administrators' }
+        $points.Add([pscustomobject]@{ Name = $names[1]; State = 'afwijking'; Detail = $(if ($ridInfo) { "$what; $ridInfo" } else { $what }) })
+    }
+    elseif (-not $buildFoldersRead) {
+        $points.Add([pscustomobject]@{ Name = $names[1]; State = 'niet gemeten'; Detail = "geen account en geen lid van Administrators met de naam van het bouwaccount ($buildName*), maar de mappen onder Users zijn niet gelezen: een profiel met die naam is niet uitgesloten" })
     }
     else {
-        $points.Add([pscustomobject]@{ Name = $names[1]; State = 'ok'; Detail = 'het beheerdersaccount van de bouw staat er niet in' })
+        $good = "geen account, geen lid van de groep Administrators en geen map onder Users met de naam van het bouwaccount ($buildName*)"
+        $points.Add([pscustomobject]@{ Name = $names[1]; State = 'ok'; Detail = $(if ($ridInfo) { "$good; $ridInfo" } else { $good }) })
     }
     $usersValue = Get-OptionalProperty -InputObject $report -Name 'users'
     $adminsValue = Get-OptionalProperty -InputObject $report -Name 'admins'
@@ -1049,7 +1099,7 @@ function Get-TestVmHygiene {
     )
 
     $allowed = @('Administrator', 'DefaultAccount', 'Guest', 'WDAGUtilityAccount', $script:TestVmAdminUsername) + @(Get-OptionalProperty -InputObject $Settings -Name 'AllowedLocalUsers' -Default @())
-    $lines = @(New-TestVmHygieneLine -BuildAdminName $script:BuildAdminUsername -AllowedUser @($allowed | Select-Object -Unique) -DeployedUtc $DeployedUtc)
+    $lines = @(New-TestVmHygieneLine -BuildAdminName $script:BuildAdminUsername -TestAdminName $script:TestVmAdminUsername -AllowedUser @($allowed | Select-Object -Unique) -DeployedUtc $DeployedUtc)
     $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
         -ScriptText (($lines -join "`n") + "`n") -Description 'controle van het image op de test-VM'
     $output = if ($run.Success) { $run.StdOut } else { '' }

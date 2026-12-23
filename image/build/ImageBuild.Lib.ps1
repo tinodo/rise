@@ -756,17 +756,42 @@ $script:BuildPacksScriptPath = 'C:\RISE-build\vm\Install-Packs.ps1'
 $script:BuildVmName = 'vm-risebuild'
 $script:BuildComputerName = 'risebuild'
 $script:BuildAdminUsername = 'risebuilder'
-# Het beheerdersaccount van een test-VM (de standaardwaarde van adminUsername in test-vm.bicep).
+# Het beheerdersaccount van een test-VM (de standaardwaarde van adminUsername in test-vm.bicep; New-TestVmParameters geeft hem ook
+# uitdrukkelijk mee). Het verschilt van dat van de bouw: anders bewijst de controle op de test-VM niets.
 $script:TestVmAdminUsername = 'riseadmin'
 
-# De stap die het beheerdersaccount van de bouw-VM uit het image haalt, vlak voor Prepare-Capture.ps1. Dat script verwijdert alleen zijn eigen
-# tijdelijke account; het account waarmee Azure de bouw-VM inrichtte, blijft na sysprep in het image staan en zou in elke VM
-# uit het image staan, met hetzelfde wachtwoord. De regels zijn Windows PowerShell 5.1 en gebruiken alleen cmdlets. De naam is de vaste naam
-# van de bouw, nooit een invoer. De stap werkt op de SID, niet op de naam: ze leest de SID van het account vóór het verwijderen, weigert een
-# SID die niet van een gewoon lokaal account is (het laatste deel kleiner dan 1000; -500 is de ingebouwde beheerder), verwijdert het account
-# op die SID, de profielen via Win32_UserProfile op die SID (en op een pad dat op de naam eindigt) en elke map met de naam van het account,
-# of de naam met een punt en een achtervoegsel, in de map Users op de systeemschijf. Blijft er daarna een account, een profiel of een map
-# staan, dan MISLUKT de stap (afsluitcode 1): geen waarschuwing waarmee de build doorgaat.
+# De test-VM moet een ander beheerdersaccount hebben dan de bouw-VM: heten ze hetzelfde, dan zegt het ontbreken van dat account op de
+# test-VM niets over het image. Beide namen zijn vaste waarden van de pipeline (geen invoer); een test houdt ze ook uit elkaar en vergelijkt
+# de standaardwaarde in test-vm.bicep met de naam hier.
+function Assert-TestVmAdminDiffersFromBuildAdmin {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $BuildAdminName,
+
+        [Parameter(Mandatory)]
+        [string] $TestAdminName
+    )
+
+    if ($BuildAdminName -ieq $TestAdminName) {
+        throw "Het beheerdersaccount van de test-VM heet hetzelfde als dat van de bouw-VM ($BuildAdminName). Dan bewijst de controle op de test-VM niets over het image: geef de test-VM een ander adminUsername."
+    }
+}
+
+# De stap rond het beheerdersaccount van de bouw-VM, vlak voor Prepare-Capture.ps1. Het account waarmee Azure de bouw-VM inricht (de
+# adminUsername, bij ons risebuilder) is het INGEBOUWDE beheerdersaccount (RID 500) onder een andere naam: gemeten in run 3, de SID
+# eindigt op -500. Dat account is niet te verwijderen en hoeft ook niet weg: bij elke nieuwe VM uit een gegeneraliseerd image zet de
+# provisioning van Azure een beheerdersaccount met de naam en het wachtwoord van die VM (afgeleid uit Learn, niet gemeten; de test-VM
+# bewijst dat er geen risebuilder achterblijft, zie New-TestVmHygieneLine). De regels zijn Windows PowerShell 5.1 en gebruiken alleen
+# cmdlets. De naam is de vaste naam van de bouw, nooit een invoer. De stap werkt op de SID, niet op de naam, en kent drie uitkomsten:
+#   - RID 500 (het ingebouwde account): er wordt niets verwijderd (ook geen profiel of map) en de stap slaagt, zonder waarschuwing. De
+#     resultaatregel RISE-ACCOUNT zegt builtin true, het RID en hoeveel profielen en mappen er stonden (alleen gelezen).
+#   - een ander RID kleiner dan 1000 (501 Guest, 503 DefaultAccount, 504 WDAGUtilityAccount enz.) of een SID die niet van een lokaal
+#     account is: de stap weigert en verwijdert niets (afsluitcode 1, het RID staat in de melding).
+#   - een gewoon lokaal account (RID 1000 of hoger) met de naam van de bouw: de stap verwijdert het account op die SID, de profielen via
+#     Win32_UserProfile op die SID (en op een pad dat op de naam eindigt) en elke map met de naam van het account, of de naam met een punt
+#     en een achtervoegsel, in de map Users op de systeemschijf. Blijft er daarna een account, een profiel of een map staan, dan MISLUKT
+#     de stap (afsluitcode 1): geen waarschuwing waarmee de build doorgaat.
 function New-BuildAccountRemovalStep {
     [CmdletBinding()]
     param()
@@ -787,21 +812,30 @@ function New-BuildAccountRemovalStep {
             "`$profilePattern = $(ConvertTo-PowerShellLiteral -Text $profilePattern)",
             '$usersRoot = Join-Path $env:SystemDrive ''Users''',
             '$sid = ''''',
+            '$rid = -1',
             '$user = Get-LocalUser -Name $name -ErrorAction SilentlyContinue',
             'if ($null -ne $user) {',
             '    $sid = [string] $user.SID.Value',
-            '    $rid = -1',
             '    if ($sid -match ''^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-([0-9]+)$'') { $rid = [int] $Matches[1] }',
-            '    if ($rid -lt 1000) {',
-            '        Write-Output ''FOUT: het account heeft niet de SID van een gewoon lokaal account (het laatste deel moet minstens 1000 zijn; -500 is de ingebouwde beheerder). De stap verwijdert niets.''',
-            '        exit 1',
-            '    }',
             '}',
+            '$ridText = if ($null -eq $user) { ''geen account'' } elseif ($rid -ge 0) { ''RID '' + $rid } else { ''een onbekend RID (de SID is geen lokale SID)'' }',
+            '$ridJson = if ($rid -ge 0) { [string] $rid } else { ''null'' }',
             'function Get-BuildProfile {',
             '    @(Get-CimInstance -ClassName Win32_UserProfile | Where-Object { ($sid -ne '''' -and $_.SID -eq $sid) -or $_.LocalPath -match $profilePattern })',
             '}',
             'function Get-BuildFolder {',
             '    @(Get-ChildItem -LiteralPath $usersRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $folderPattern })',
+            '}',
+            'if ($null -ne $user -and $rid -eq 500) {',
+            '    $profileCount = -1',
+            '    try { $profileCount = @(Get-BuildProfile).Count } catch { $profileCount = -1 }',
+            '    Write-Output ''Het bouwaccount is het ingebouwde beheerdersaccount (RID 500) en blijft staan: het is niet te verwijderen en Azure zet bij elke nieuwe VM uit het image een beheerdersaccount met de naam en het wachtwoord van die VM.''',
+            '    Write-Output (''RISE-ACCOUNT {"present":true,"builtin":true,"rid":500,"removed":false,"profiles":'' + $profileCount + '',"folders":'' + @(Get-BuildFolder).Count + ''}'')',
+            '    exit 0',
+            '}',
+            'if ($null -ne $user -and $rid -lt 1000) {',
+            '    Write-Output (''FOUT: het bouwaccount is niet de ingebouwde beheerder (RID 500) en heeft '' + $ridText + ''. De stap laat alleen RID 500 (de ingebouwde beheerder) staan en verwijdert alleen een gewoon lokaal account (RID 1000 of hoger); 501 is Guest, 503 DefaultAccount, 504 WDAGUtilityAccount. De stap verwijdert niets.'')',
+            '    exit 1',
             '}',
             'if ($null -ne $user) {',
             '    Remove-LocalUser -SID $user.SID',
@@ -820,11 +854,11 @@ function New-BuildAccountRemovalStep {
             '$stillProfiles = @(Get-BuildProfile).Count',
             '$stillFolders = @(Get-BuildFolder).Count',
             'if ($null -ne $stillUser -or $stillProfiles -gt 0 -or $stillFolders -gt 0) {',
-            '    Write-Output (''FOUT: na het verwijderen staat er nog van het bouwaccount: account '' + [int] ($null -ne $stillUser) + '', profielen '' + $stillProfiles + '', mappen '' + $stillFolders + ''.'')',
+            '    Write-Output (''FOUT: na het verwijderen staat er nog van het bouwaccount ('' + $ridText + ''; niet de ingebouwde beheerder): account '' + [int] ($null -ne $stillUser) + '', profielen '' + $stillProfiles + '', mappen '' + $stillFolders + ''.'')',
             '    exit 1',
             '}',
             '$presentText = if ($null -ne $user) { ''true'' } else { ''false'' }',
-            'Write-Output (''RISE-ACCOUNT {"present":'' + $presentText + '',"profilesRemoved":'' + $profilesRemoved + '',"foldersRemoved":'' + $foldersRemoved + ''}'')')
+            'Write-Output (''RISE-ACCOUNT {"present":'' + $presentText + '',"builtin":false,"rid":'' + $ridJson + '',"removed":'' + $presentText + '',"profilesRemoved":'' + $profilesRemoved + '',"foldersRemoved":'' + $foldersRemoved + ''}'')')
     }
 }
 
@@ -1515,6 +1549,10 @@ function New-TestVmParameters {
         if ([string]::IsNullOrEmpty($AdminPassword)) {
             throw 'Zonder beheerderswachtwoord maakt de pipeline geen test-VM.'
         }
+        # Het beheerdersaccount van de test-VM staat hier vast, anders dan dat van de bouw-VM: de controle op de test-VM bewijst alleen iets
+        # als Azure het account van de bouw niet onder dezelfde naam kan hergebruiken.
+        Assert-TestVmAdminDiffersFromBuildAdmin -BuildAdminName $script:BuildAdminUsername -TestAdminName $script:TestVmAdminUsername
+        $parameters['adminUsername'] = $script:TestVmAdminUsername
         $parameters['adminPassword'] = $AdminPassword
         $parameters['profileJson'] = $ProfileJson
     }

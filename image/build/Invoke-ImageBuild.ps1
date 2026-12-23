@@ -415,6 +415,14 @@ function New-BuildSummaryLine {
             $lines.Add('- Er is geen stap op de bouw-VM uitgevoerd.')
         }
         foreach ($note in @(Get-OptionalProperty -InputObject $Facts -Name 'BuildNotes' -Default @())) { $lines.Add("- $note") }
+        # Wat de pipeline op de bouw-VM mat (bijvoorbeeld wat het bouwaccount bleek te zijn). Elke regel is door de pipeline zelf geschreven.
+        $measured = @(Get-OptionalProperty -InputObject $Facts -Name 'Measured' -Default @())
+        if ($measured.Count -gt 0) {
+            $lines.Add('')
+            $lines.Add('### Gemeten op de bouw-VM')
+            $lines.Add('')
+            foreach ($item in $measured) { $lines.Add("- $item") }
+        }
         # Mislukte stappen met hun laatste regels, en de stappen die na een fout nog draaiden (diagnosemodus). De regels komen van
         # Get-VmOutputTail: alleen ASCII, ingekort en zonder ID's.
         $results = @(Get-OptionalProperty -InputObject $Facts -Name 'StepResults' -Default @())
@@ -440,6 +448,14 @@ function New-BuildSummaryLine {
                 if (@($result.Tail).Count -eq 0) { $lines.Add('    (geen uitvoer)') }
                 foreach ($tailLine in @($result.Tail)) { $lines.Add("    $tailLine") }
             }
+        }
+        # De uitvoer van Prepare-Capture.ps1, ook bij succes: de laatste 25 regels van Get-VmCaptureOutputLine (alleen ASCII, zonder ID's).
+        $captureOutput = @(Get-OptionalProperty -InputObject $Facts -Name 'CaptureOutput' -Default @())
+        if ($captureOutput.Count -gt 0) {
+            $lines.Add('')
+            $lines.Add('### Uitvoer van Prepare-Capture.ps1 (laatste 25 regels, ook bij succes; diagnose)')
+            $lines.Add('')
+            foreach ($captureLine in $captureOutput) { $lines.Add("    $captureLine") }
         }
     }
     if (@($Facts.TestLines).Count -gt 0) {

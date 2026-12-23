@@ -79,7 +79,21 @@ function Get-FakeRunResult {
             $extra.Add('EXIT=0')
         }
     }
+    elseif ($label -in 'remove-build-account', 'diagnose-remove-build-account') {
+        # Wat de echte stap op de bouw-VM meldt: het account van Azure is het ingebouwde beheerdersaccount (RID 500, gemeten in run 3).
+        switch ($o.Account) {
+            'builtin' {
+                $extra.Add('Het bouwaccount is het ingebouwde beheerdersaccount (RID 500) en blijft staan: het is niet te verwijderen en Azure zet bij elke nieuwe VM uit het image een beheerdersaccount met de naam en het wachtwoord van die VM.')
+                $extra.Add('RISE-ACCOUNT {"present":true,"builtin":true,"rid":500,"removed":false,"profiles":0,"folders":0}')
+            }
+            'removed' { $extra.Add('RISE-ACCOUNT {"present":true,"builtin":false,"rid":1001,"removed":true,"profilesRemoved":2,"foldersRemoved":1}') }
+            'absent' { $extra.Add('RISE-ACCOUNT {"present":false,"builtin":false,"rid":null,"removed":false,"profilesRemoved":0,"foldersRemoved":0}') }
+            default { }
+        }
+    }
     elseif ($label -in 'prepare-capture', 'diagnose-prepare-capture') {
+        for ($i = 1; $i -le [int] $o.CaptureLines; $i++) { $extra.Add("sysprep regel $i") }
+        foreach ($line in @($o.CaptureExtra)) { $extra.Add([string] $line) }
         switch ($o.Capture) {
             'ok' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}') }
             'notok' { $extra.Add('RISE-CAPTURE {"ok":false,"state":"IMAGE_STATE_COMPLETE"}') }
@@ -110,6 +124,9 @@ function New-VmFake {
         Warnings = @{}
         FoldersLeft = @(0)
         Capture = 'ok'
+        Account = 'builtin'
+        CaptureLines = 0
+        CaptureExtra = @()
         FailLabel = ''
         InterruptLabel = ''
         MissingExit = ''
@@ -698,7 +715,7 @@ function Remove-Item { param([string] $LiteralPath, [switch] $Force, $ErrorActio
         Assert-Throws { ConvertTo-VmDownloadLine -SourceUri $uri -Sha256 'abc' -Destination 'C:\x.ps1' } 'controlesom' 'een controlesom van 64 tekens'
     }
 
-    Invoke-ImageTest -Name 'Bouwaccount: de stap werkt op de SID, haalt alleen het account van de bouw weg met zijn profielen en mappen, weigert een SID die geen gewoon lokaal account is, en mislukt als er daarna nog iets staat (Windows PowerShell 5.1, met nep-cmdlets)' -Action {
+    Invoke-ImageTest -Name 'Bouwaccount: de stap werkt op de SID: het ingebouwde account (RID 500) blijft staan en de stap slaagt, een ander account met een RID onder 1000 wordt geweigerd, een gewoon lokaal account (RID 1000 of hoger) gaat weg met zijn profielen en mappen, en blijft er iets staan, dan mislukt de stap (Windows PowerShell 5.1, met nep-cmdlets)' -Action {
         if (-not (Test-Path -LiteralPath $windowsPowerShell)) { 'SKIP: Windows PowerShell 5.1 ontbreekt op deze machine.' | Out-Host; return }
         $directory = Join-Path $work 'bouwaccount'
         New-Item -ItemType Directory -Force -Path $directory | Out-Null
@@ -784,25 +801,59 @@ function Remove-Item {
         foreach ($kept in 'riseadmin', 'risebuilder2', 'rise-sysprep', 'Public') {
             Assert-True (Test-Path -LiteralPath (Join-Path $present.Users $kept)) "de map $kept blijft staan (ook rise-sysprep: de stap raakt het tijdelijke account van sysprep niet en struikelt er niet over)"
         }
-        Assert-True ($present.Output -contains 'RISE-ACCOUNT {"present":true,"profilesRemoved":2,"foldersRemoved":2}') 'de resultaatregel'
+        Assert-True ($present.Output -contains 'RISE-ACCOUNT {"present":true,"builtin":false,"rid":1001,"removed":true,"profilesRemoved":2,"foldersRemoved":2}') 'de resultaatregel, met het RID en zonder het ingebouwde account'
         Assert-Equal 'EXIT=0' $present.Output[-1] 'EXIT=0 als laatste regel'
+
+        # Het ingebouwde beheerdersaccount (RID 500) onder de naam van de bouw: niet verwijderen en geen fout, geen waarschuwing. Ook geen
+        # profiel en geen map: alleen lezen. Dit is wat Azure op de bouw-VM maakt (gemeten in run 3: de SID van risebuilder eindigde op -500).
+        $builtinSid = 'S-1-5-21-1111111111-2222222222-3333333333-500'
+        $builtin = & $run -Mode 'present' -Name 'builtin' -Sid $builtinSid -Folders $names
+        Assert-Equal 0 $builtin.Code "het ingebouwde account (RID 500) laat de stap slagen: $($builtin.Output -join ' | ')"
+        Assert-Equal 'EXIT=0' $builtin.Output[-1] 'met EXIT=0 als laatste regel'
+        Assert-Equal 0 @($builtin.Output | Where-Object { $_ -like 'NEP *' }).Count 'er wordt niets verwijderd: geen account, geen profiel'
+        foreach ($kept in $names) {
+            Assert-True (Test-Path -LiteralPath (Join-Path $builtin.Users $kept)) "de map $kept blijft staan, ook die van het account zelf"
+        }
+        Assert-True ($builtin.Output -contains 'RISE-ACCOUNT {"present":true,"builtin":true,"rid":500,"removed":false,"profiles":2,"folders":2}') 'de resultaatregel zegt builtin, het RID en wat er stond (alleen gelezen)'
+        $sentence = @($builtin.Output | Where-Object { $_ -like 'Het bouwaccount is het ingebouwde beheerdersaccount (RID 500) en blijft staan:*' })
+        Assert-Equal 1 $sentence.Count 'een duidelijke regel in gewone taal'
+        Assert-Equal 0 @($builtin.Output | Where-Object { $_ -match '^(WAARSCHUWING|FOUT)' }).Count 'geen waarschuwing en geen fout'
+        $builtinAbsentFolders = & $run -Mode 'present' -Name 'builtin2' -Sid 'S-1-5-21-9-8-7-500' -Folders @('Public') -Leftovers $false
+        Assert-Equal 0 $builtinAbsentFolders.Code 'RID 500 zonder profiel en zonder map slaagt ook'
+        Assert-True ($builtinAbsentFolders.Output -contains 'RISE-ACCOUNT {"present":true,"builtin":true,"rid":500,"removed":false,"profiles":0,"folders":0}') 'met nul profielen en nul mappen'
+        # De aantallen bij het ingebouwde account zijn alleen informatie: kunnen de profielen niet gelezen worden, dan slaagt de stap toch (-1).
+        $builtinCim = & $run -Mode 'cimfails' -Name 'builtin3' -Sid $builtinSid -Folders @('risebuilder')
+        Assert-Equal 0 $builtinCim.Code "WMI dat de profielen niet geeft, laat de stap bij RID 500 niet mislukken: $($builtinCim.Output -join ' | ')"
+        Assert-True ($builtinCim.Output -contains 'RISE-ACCOUNT {"present":true,"builtin":true,"rid":500,"removed":false,"profiles":-1,"folders":1}') 'het aantal profielen is dan -1 (niet gelezen)'
 
         $absent = & $run -Mode 'absent' -Name 'absent' -Folders @('riseadmin', 'Public') -Leftovers $false
         Assert-Equal 0 $absent.Code "een account dat er niet is en geen profiel of map heeft, is geen fout: $($absent.Output -join ' | ')"
         Assert-Equal 0 @($absent.Output | Where-Object { $_ -like 'NEP *' }).Count 'er wordt niets verwijderd'
-        Assert-True ($absent.Output -contains 'RISE-ACCOUNT {"present":false,"profilesRemoved":0,"foldersRemoved":0}') 'de resultaatregel zegt dat er niets stond'
+        Assert-True ($absent.Output -contains 'RISE-ACCOUNT {"present":false,"builtin":false,"rid":null,"removed":false,"profilesRemoved":0,"foldersRemoved":0}') 'de resultaatregel zegt dat er niets stond'
 
         $left = & $run -Mode 'absent' -Name 'left' -Folders @('risebuilder', 'Public')
         Assert-Equal 0 $left.Code "een account dat weg is maar zijn profiel en map nog heeft: de stap ruimt ze op ($($left.Output -join ' | '))"
         Assert-Equal 0 @($left.Output | Where-Object { $_ -like 'NEP Remove-LocalUser *' }).Count 'zonder account geen Remove-LocalUser'
-        Assert-True ($left.Output -contains 'RISE-ACCOUNT {"present":false,"profilesRemoved":2,"foldersRemoved":1}') "wel de profielen en de map ($($left.Output -join ' | '))"
+        Assert-True ($left.Output -contains 'RISE-ACCOUNT {"present":false,"builtin":false,"rid":null,"removed":false,"profilesRemoved":2,"foldersRemoved":1}') "wel de profielen en de map ($($left.Output -join ' | '))"
 
+        # Elk ander RID onder 1000 (en een SID die geen lokale SID is) wordt geweigerd, met het RID in de melding.
         $guard = 0
-        foreach ($badSid in 'S-1-5-21-1111111111-2222222222-3333333333-500', 'S-1-5-21-1111111111-2222222222-3333333333-501', 'S-1-5-21-1111111111-2222222222-3333333333-999', 'S-1-5-32-544', 'S-1-12-1-1111111111-2222222222-3333333333-1001', '') {
+        $refusals = @(
+            @{ Sid = 'S-1-5-21-1111111111-2222222222-3333333333-501'; Says = 'RID 501' },
+            @{ Sid = 'S-1-5-21-1111111111-2222222222-3333333333-503'; Says = 'RID 503' },
+            @{ Sid = 'S-1-5-21-1111111111-2222222222-3333333333-504'; Says = 'RID 504' },
+            @{ Sid = 'S-1-5-21-1111111111-2222222222-3333333333-999'; Says = 'RID 999' },
+            @{ Sid = 'S-1-5-32-544'; Says = 'een onbekend RID' },
+            @{ Sid = 'S-1-12-1-1111111111-2222222222-3333333333-1001'; Says = 'een onbekend RID' },
+            @{ Sid = ''; Says = 'een onbekend RID' })
+        foreach ($case in $refusals) {
             $guard++
+            $badSid = $case.Sid
             $refused = & $run -Mode 'present' -Name "sid$guard" -Sid $badSid -Folders @('risebuilder')
-            Assert-Equal 1 $refused.Code "een SID die geen gewoon lokaal account is ('$badSid') stopt de stap"
-            Assert-True (@($refused.Output | Where-Object { $_ -like 'FOUT: het account heeft niet de SID van een gewoon lokaal account*' }).Count -eq 1) "met de melding ('$badSid')"
+            Assert-Equal 1 $refused.Code "een account dat niet het ingebouwde account is en geen gewoon lokaal account ('$badSid') stopt de stap"
+            $message = @($refused.Output | Where-Object { $_ -like 'FOUT: het bouwaccount is niet de ingebouwde beheerder (RID 500) en heeft *' })
+            Assert-Equal 1 $message.Count "met de melding ('$badSid')"
+            Assert-True ($message[0].Contains("en heeft $($case.Says)") -and $message[0].Contains('De stap verwijdert niets.')) "de melding noemt het RID en dat het niet de ingebouwde beheerder is ('$($message[0])')"
             Assert-Equal 0 @($refused.Output | Where-Object { $_ -like 'NEP *' }).Count "er wordt niets verwijderd ('$badSid')"
             Assert-True (Test-Path -LiteralPath (Join-Path $refused.Users 'risebuilder')) "ook geen map ('$badSid')"
             Assert-Equal 'EXIT=1' $refused.Output[-1] "en EXIT=1 ('$badSid')"
@@ -810,16 +861,16 @@ function Remove-Item {
 
         $stuck = & $run -Mode 'stuck' -Name 'stuck' -Folders @('risebuilder')
         Assert-Equal 1 $stuck.Code 'een account dat blijft staan laat de stap mislukken'
-        Assert-True (@($stuck.Output | Where-Object { $_ -like 'FOUT: na het verwijderen staat er nog van het bouwaccount: account 1,*' }).Count -eq 1) 'met de melding: account 1'
+        Assert-True (@($stuck.Output | Where-Object { $_ -like 'FOUT: na het verwijderen staat er nog van het bouwaccount (RID 1001; niet de ingebouwde beheerder): account 1,*' }).Count -eq 1) 'met de melding: het RID en account 1'
         Assert-Equal 'EXIT=1' $stuck.Output[-1] 'en EXIT=1'
 
         $profileStuck = & $run -Mode 'profilestuck' -Name 'profilestuck' -Folders @('risebuilder')
         Assert-Equal 1 $profileStuck.Code 'een profiel dat blijft staan laat de stap mislukken: geen waarschuwing waarmee de build doorgaat'
-        Assert-True (@($profileStuck.Output | Where-Object { $_ -like 'FOUT: na het verwijderen staat er nog van het bouwaccount: account 0, profielen 2,*' }).Count -eq 1) 'met de melding: profielen 2'
+        Assert-True (@($profileStuck.Output | Where-Object { $_ -like 'FOUT: na het verwijderen staat er nog van het bouwaccount (RID 1001; niet de ingebouwde beheerder): account 0, profielen 2,*' }).Count -eq 1) 'met de melding: profielen 2'
 
         $folderStuck = & $run -Mode 'folderstuck' -Name 'folderstuck' -Folders @('risebuilder', 'risebuilder.RISEBUILD')
         Assert-Equal 1 $folderStuck.Code 'een map die blijft staan laat de stap mislukken'
-        Assert-True (@($folderStuck.Output | Where-Object { $_ -like 'FOUT: na het verwijderen staat er nog van het bouwaccount: account 0, profielen 0, mappen 2.' }).Count -eq 1) 'met de melding: mappen 2'
+        Assert-True (@($folderStuck.Output | Where-Object { $_ -like 'FOUT: na het verwijderen staat er nog van het bouwaccount (RID 1001; niet de ingebouwde beheerder): account 0, profielen 0, mappen 2.' }).Count -eq 1) 'met de melding: mappen 2'
 
         $denied = & $run -Mode 'removefails' -Name 'denied' -Folders @('risebuilder')
         Assert-Equal 1 $denied.Code 'een weigering bij het verwijderen laat de stap mislukken'
@@ -1137,13 +1188,15 @@ function Remove-Item {
         $waited = ($script:Now - $begin).TotalMinutes
         Assert-True ($waited -ge 24 -and $waited -le 27) "de pipeline wacht het restant van 25 minuten ($([math]::Round($waited, 1)) minuten)"
         Assert-True (@($session.Timings | Where-Object { $_.Name -eq 'wachten-op-minimumleeftijd' }).Count -eq 1) 'het wachten staat in de tijdenlijst'
-        Assert-True (($session.Notes -join ' ') -match 'minstens 25 minuten bestaan') 'en in de notities van de samenvatting'
+        Assert-Equal 1 @($session.Notes | Where-Object { $_ -match '^Wachttijd op de minimumleeftijd van de bouw-VM: 2[4-7] minuten \(de VM was 0 minuten oud toen de laatste verwijderronde moest beginnen; het minimum is 25 minuten, want een beleid zet Guest Configuration' }).Count 'en de wachttijd staat in de notities van de samenvatting, met de leeftijd van de VM'
 
         $session = New-Session
         $session.VmCreatedUtc = $script:Now.AddMinutes(-30)
         $begin = $script:Now
         Wait-VmMinimumAge -Session $session
         Assert-True (($script:Now - $begin).TotalMinutes -lt 1) 'een VM die al 30 minuten bestaat, wacht niet'
+        Assert-Equal 0 @($session.Timings).Count 'en er komt geen tijd voor het wachten in de lijst'
+        Assert-Equal 1 @($session.Notes | Where-Object { $_ -match '^Wachttijd op de minimumleeftijd van de bouw-VM: 0 minuten \(de VM was 30 minuten oud toen de laatste verwijderronde moest beginnen; het minimum is 25 minuten\)\.$' }).Count 'de notitie zegt dat de wachttijd 0 minuten was, met de leeftijd'
         $session = New-Session
         $session.VmCreatedUtc = $null
         Wait-VmMinimumAge -Session $session
@@ -1772,6 +1825,112 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
         Assert-True ($run.Error -match 'Stap install-packs is mislukt: onderbroken: de uitvoer eindigt niet met EXIT=<code> \(staat Succeeded, exitCode 0 van de Run Command\); de VM is mogelijk herstart') "zonder diagnosemodus is het nog steeds een fout van de omgeving, nu met de exitCode (fout: '$($run.Error)')"
         Assert-True ($script:Vm.Executed -notcontains 'file-install-payload-final') 'de build stopt bij de eerste fout'
         Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+    }
+
+    Invoke-ImageTest -Name 'Diagnose in de vastlegfase: een stap van de vastlegfase die met een afsluitcode faalt laat de overige stappen van die fase als diagnose draaien (Prepare-Capture met het label diagnose) en legt niets vast; zonder diagnosemodus stopt de eerste mislukte stap de build' -Action {
+        $beforeCapture = [System.Collections.Generic.List[string]]::new()
+        foreach ($step in @($expectedSteps.Steps)) {
+            switch ([string] $step['type']) {
+                'WindowsUpdate' { $beforeCapture.Add('windows-update, pass 1'); $beforeCapture.Add('windows-update, pass 2') }
+                'WindowsRestart' { }
+                default { $beforeCapture.Add([string] $step['name']) }
+            }
+        }
+        $cases = @(
+            @{ Name = 'cp1'; Why = 'remove-build-account faalt'; Fail = @('remove-build-account'); Failed = 'remove-build-account'; Ran = @('diagnose-file-prepare-capture', 'diagnose-prepare-capture'); Later = @('diagnose-file-prepare-capture', 'diagnose-prepare-capture') },
+            @{ Name = 'cp2'; Why = 'file-prepare-capture faalt'; Fail = @('file-prepare-capture'); Failed = 'file-prepare-capture'; Ran = @('remove-build-account', 'diagnose-prepare-capture'); Later = @('diagnose-prepare-capture') },
+            @{ Name = 'cp3'; Why = 'prepare-capture zelf faalt'; Fail = @('prepare-capture'); Failed = 'prepare-capture'; Ran = @('remove-build-account', 'file-prepare-capture'); Later = @() },
+            @{ Name = 'cp4'; Why = 'de eerste en de laatste stap van de fase falen'; Fail = @('remove-build-account', 'diagnose-prepare-capture'); Failed = 'remove-build-account, diagnose-prepare-capture'; Ran = @('diagnose-file-prepare-capture'); Later = @('diagnose-file-prepare-capture') })
+        foreach ($case in $cases) {
+            $run = Invoke-VmRun -Name $case.Name -Config $diagnoseConfig -Option @{ FailLabel = $case.Fail }
+            $count = @($case.Failed -split ', ').Count
+            Assert-True ($run.Error -match "De build mislukte in $count stap\(pen\): $([regex]::Escape($case.Failed))\. Er is geen imageversie gemaakt en er komt geen test-VM \(diagnosemodus") "$($case.Why): de run eindigt als mislukt en noemt de mislukte stappen (fout: '$($run.Error)')"
+            $executed = @($script:Vm.Executed | Where-Object { $_ -ne 'boottijd' -and $_ -notlike 'mappen van extensies*' })
+            Assert-Equal ((@($beforeCapture) + @($case.Ran)) -join ' > ') ($executed -join ' > ') "$($case.Why): alle stappen voor de vastlegfase, dan de overige stappen van de fase (een stap die faalt, staat er niet bij); wat na de fout komt, draait als diagnose"
+            Assert-Equal 0 $script:Vm.DeallocateCalls "$($case.Why): geen deallocate"
+            Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create', 'sig image-version update' }).Count "$($case.Why): geen generalize en geen imageversie"
+            Assert-Equal 0 @($script:Vm.Versions.Keys).Count "$($case.Why): er bestaat geen versie"
+            Assert-Equal 3 @($script:Vm.Deployments).Count "$($case.Why): alleen de twee galleries en de bouw-VM, geen test-VM"
+            Assert-True (-not $script:Vm.Exists) "$($case.Why): de bouw-VM is verwijderd"
+            Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes "$($case.Why): elke Run Command is verwijderd"
+            Assert-True (@($script:Calls | Where-Object { $_ -eq 'vm extension list' }).Count -ge 1) "$($case.Why): de laatste verwijderronde van de extensies draaide voor de stappen van de fase"
+            $summary = $run.Summary
+            Assert-True ($summary -match '\| Resultaat \| mislukt \|') "$($case.Why): de samenvatting zegt mislukt"
+            foreach ($failed in @($case.Failed -split ', ')) {
+                Assert-True ($summary -match "\| $([regex]::Escape($failed)) \| mislukt \| 1 \|") "$($case.Why): $failed staat als mislukt in de samenvatting"
+                Assert-True ($summary -match "Laatste regels van de VM bij stap $([regex]::Escape($failed)):") "$($case.Why): met de laatste regels van de VM bij $failed"
+            }
+            foreach ($later in $case.Later) {
+                if ($later -in $case.Fail) { continue }
+                Assert-True ($summary -match "\| $([regex]::Escape($later)) \| gelukt \| 0 \| na eerdere fout uitgevoerd \(alleen diagnose\) \|") "$($case.Why): $later draaide na de fout en staat zo in de samenvatting"
+            }
+            Assert-True ($run.Output -match "Diagnose: de stap $([regex]::Escape(@($case.Failed -split ', ')[0])) van de vastlegfase is mislukt\. De pipeline draait de overige stappen van deze fase als diagnose") "$($case.Why): het log noemt de diagnose van de vastlegfase"
+            Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) "$($case.Why): geen ID's"
+            Assert-True (-not ($summary + $run.Output).Contains($script:Vm.Passwords[0])) "$($case.Why): geen wachtwoord"
+        }
+
+        # Zonder diagnosemodus stopt de eerste mislukte stap van de vastlegfase de build, zoals voorheen.
+        $run = Invoke-VmRun -Name 'cp5' -Option @{ FailLabel = @('remove-build-account') }
+        Assert-True ($run.Error -match 'Stap remove-build-account is mislukt: staat Failed, afsluitcode 1') "zonder diagnosemodus: de fout is die van de stap (fout: '$($run.Error)')"
+        Assert-True ($run.Error -notmatch 'De build mislukte in') 'zonder de afronding van de diagnose'
+        Assert-True (@($script:Vm.Executed | Where-Object { $_ -like '*prepare-capture' -or $_ -like 'diagnose-*' }).Count -eq 0) 'geen Prepare-Capture na de fout'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+        Assert-True ($run.Summary -notmatch 'na eerdere fout uitgevoerd') 'en niets draait na een fout'
+
+        # Een fout van de omgeving in de vastlegfase breekt ook in de diagnosemodus af.
+        $run = Invoke-VmRun -Name 'cp6' -Config $diagnoseConfig -Option @{ InterruptLabel = 'remove-build-account' }
+        Assert-True ($run.Error -match 'Stap remove-build-account is mislukt: onderbroken') "een onderbroken stap breekt af (fout: '$($run.Error)')"
+        Assert-True (@($script:Vm.Executed | Where-Object { $_ -like '*prepare-capture' -or $_ -like 'diagnose-*' }).Count -eq 0) 'zonder de volgende stappen van de fase'
+    }
+
+    Invoke-ImageTest -Name 'Samenvatting: wat het bouwaccount bleek te zijn staat onder Gemeten, de wachttijd op de minimumleeftijd staat onder de tijden en de laatste 25 regels van Prepare-Capture staan er ook bij succes in, zonder ID''s' -Action {
+        $guid = '00000000-0000-0000-0000-000000000202'
+        $run = Invoke-VmRun -Name 'sm1' -Option @{ CaptureLines = 40; CaptureExtra = @("sysprep bij $guid klaar", "accent $([char] 233) en spaties   ") }
+        Assert-Equal '' $run.Error "de run slaagt (fout: '$($run.Error)')"
+        $summary = $run.Summary
+        Assert-True ($summary -match '### Gemeten op de bouw-VM') 'een blok Gemeten'
+        Assert-True ($summary -match '- Het bouwaccount risebuilder is het ingebouwde beheerdersaccount \(RID 500; gemeten op de bouw-VM\)\. Het is niet te verwijderen en blijft staan, net als zijn 0 profiel\(en\) en 0 map\(pen\) met die naam \(alleen gelezen\)\. Azure hernoemt het en zet een nieuw wachtwoord bij elke nieuwe VM uit het image \(afgeleid, niet gemeten\); de test-VM bewijst dat er geen risebuilder achterblijft\.') 'het bouwaccount is het ingebouwde beheerdersaccount, met wat gemeten en wat afgeleid is'
+        Assert-True ($run.Output -match 'Stap remove-build-account: Het bouwaccount risebuilder is het ingebouwde beheerdersaccount \(RID 500') 'het log noemt het ook'
+        Assert-True ($summary -notmatch '(?m)^- Waarschuwing: .*(bouwaccount|RID 500)') 'het is geen waarschuwing'
+        Assert-True ($summary -match '- Wachttijd op de minimumleeftijd van de bouw-VM: \d+ minuten \(de VM was \d+ minuten oud') 'de wachttijd op de minimumleeftijd staat onder de tijden'
+        $timesAt = $summary.IndexOf('### Bouw op een eigen VM (duur per stap)')
+        $waitAt = $summary.IndexOf('- Wachttijd op de minimumleeftijd van de bouw-VM')
+        $measuredAt = $summary.IndexOf('### Gemeten op de bouw-VM')
+        Assert-True ($timesAt -ge 0 -and $waitAt -gt $timesAt -and $measuredAt -gt $waitAt) 'volgorde: de tijden, de wachttijd, dan het blok Gemeten'
+
+        $heading = '### Uitvoer van Prepare-Capture.ps1 (laatste 25 regels, ook bij succes; diagnose)'
+        Assert-True ($summary.Contains($heading)) 'een blok met de uitvoer van Prepare-Capture, ook nu de run slaagde'
+        $block = @(($summary.Substring($summary.IndexOf($heading) + $heading.Length) -split "\r?\n") | Select-Object -Skip 2)
+        $outputLines = @()
+        foreach ($line in $block) { if ($line.StartsWith('    ')) { $outputLines += $line.Substring(4) } else { break } }
+        Assert-Equal 25 $outputLines.Count 'precies 25 regels'
+        Assert-Equal 'RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}' $outputLines[-1] 'de laatste regel is die van het script zelf'
+        Assert-True ($outputLines -contains 'sysprep regel 40' -and $outputLines -notcontains 'sysprep regel 16') 'de laatste regels, niet de eerste'
+        Assert-Equal 0 @($outputLines | Where-Object { $_ -match '^(RISE-BOOT |RISE-STEP |EXIT=)' }).Count 'zonder de resultaatregels van het omhulsel'
+        Assert-Equal 0 @($outputLines | Where-Object { $_ -cmatch '[^\x20-\x7E]' }).Count 'alleen ASCII'
+        Assert-True ($outputLines -contains 'accent ? en spaties') 'een teken buiten ASCII is een vraagteken en de staart is weg'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) 'geen ID''s in de samenvatting en het log'
+        Assert-True (-not $summary.Contains($guid)) 'ook dat ID uit de uitvoer van het script niet'
+
+        # Ook een mislukte Prepare-Capture laat zijn uitvoer zien; zonder uitvoer is er geen blok.
+        $run = Invoke-VmRun -Name 'sm2' -Option @{ Capture = 'notok'; CaptureLines = 3 }
+        Assert-True ($run.Error -match 'RISE-CAPTURE') 'de run mislukt op het resultaat van sysprep'
+        Assert-True ($run.Summary.Contains($heading) -and $run.Summary -match '(?m)^    sysprep regel 3$' -and $run.Summary -match '(?m)^    RISE-CAPTURE \{"ok":false,') 'de uitvoer staat er ook bij een mislukking'
+        $run = Invoke-VmRun -Name 'sm3' -Option @{ FailLabel = @('install-packs') }
+        Assert-True (-not $run.Summary.Contains($heading)) 'een run die Prepare-Capture niet haalde, heeft geen blok'
+
+        # Wat het bouwaccount bleek te zijn: de andere uitkomsten, en een stap zonder resultaatregel.
+        $unreadable = New-Session
+        Add-VmAccountMeasurement -Session $unreadable -Output 'RISE-ACCOUNT {"present":true,"builtin":true,"rid":500,"removed":false,"profiles":-1,"folders":1}'
+        Assert-True ($unreadable.Measured[0] -match 'net als zijn profielen die niet te lezen waren en 1 map\(pen\) met die naam') 'profielen die niet te lezen waren (-1) staan niet als aantal in de samenvatting'
+        foreach ($case in @(
+                @{ Account = 'removed'; Pattern = 'Het bouwaccount risebuilder was een gewoon lokaal account \(RID 1001\) en is verwijderd, met 2 profiel\(en\) en 1 map\(pen\)\.' },
+                @{ Account = 'absent'; Pattern = 'Het bouwaccount risebuilder bestond niet meer op de bouw-VM\.' },
+                @{ Account = 'none'; Pattern = 'De stap remove-build-account meldde geen resultaatregel \(RISE-ACCOUNT\)' })) {
+            $run = Invoke-VmRun -Name "sm-$($case.Account)" -Option @{ Account = $case.Account }
+            Assert-Equal '' $run.Error "de run slaagt ook als het account $($case.Account) is (fout: '$($run.Error)')"
+            Assert-True ($run.Summary -match "(?m)^- $($case.Pattern)") "het blok Gemeten zegt het bij $($case.Account)"
+        }
     }
 
     Invoke-ImageTest -Name 'Mislukte stap zonder diagnosemodus: de build stopt bij de eerste fout; de samenvatting noemt de stap met zijn laatste regels en geen stap draait daarna nog' -Action {
