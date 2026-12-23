@@ -167,9 +167,9 @@ function Invoke-TestVmCycle {
             $result.TimeToReadySeconds = [int] ((& $clock) - $started).TotalSeconds
         }
 
-        # De controle van het image (computernaam, bouwaccounts, extensies, cdrom en de resten van het vastleggen: geen map rise-* onder Users en
-        # de probe-check captureLeftoverProfile). Een map van een extensie telt alleen als hij ouder is dan
-        # de uitrol van deze VM, dus het tijdstip van de controle doet er niet toe. Een afwijking is een mislukte test.
+        # De controle van het image (computernaam, bouwaccounts, extensies, cdrom en de resten van het vastleggen: geen map rise-* onder Users, geen
+        # markering van de bouw-VM en de probe-checks captureLeftoverProfile en buildMarkerAbsent). Een map van een extensie telt alleen als hij
+        # ouder is dan de uitrol van deze VM, dus het tijdstip van de controle doet er niet toe. Een afwijking is een mislukte test.
         $result.Stage = 'image-controle'
         $deployedUtc = $started
         $result.Hygiene = Invoke-TimedStep -Steps $steps -Name 'image-controle' -Clock $clock -Action {

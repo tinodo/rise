@@ -2,7 +2,7 @@
 
 Deze map bevat de code voor het Windows 11-image waarin een student een examen maakt, op Azure Virtual Desktop (AVD). Image Builder bouwt het image en een Compute Gallery bewaart het. Een instelling voegt zelf applicaties toe, zoals MATLAB, met een applicatiepakket.
 
-Status: in aanbouw. Er is nog niets van dit image in Azure gebouwd. Het ontwerp (versie 1.1 van 21 december 2026) staat bij de eigenaar. Waar iets niet gemeten is, staat het als open punt in de beschrijving van de map waar het hoort.
+Status: in aanbouw. Er is nog geen imageversie gebouwd. De build draait in Azure op een bouw-VM tot en met de lockdown; het vastleggen (de fase Mark, de herstart en sysprep) en de test-VM zijn nog niet in Azure gedraaid (zie `image/build/README.md`). Het ontwerp (versie 1.1 van 21 december 2026) staat bij de eigenaar. Waar iets niet gemeten is, staat het als open punt in de beschrijving van de map waar het hoort.
 
 Lees eerst `image/AGENTS.md`: daar staan het eigendom van de paden en de samenwerking met de RISE-sessie.
 
@@ -48,6 +48,7 @@ C:\RISE\                         SYSTEM en beheerders schrijven; gebruikers leze
   state\                         alleen SYSTEM schrijft
     profile.json                 het toegepaste profiel
     first-boot.json              stappen en uitkomst van de eerste start
+    build-vm.marker              alleen op de bouw-VM, tussen de fase Mark en sysprep; nooit in het image
   logs\                          alleen beheerders; nooit het registratietoken
 C:\Program Files\RISE\Shell\RiseShell.exe    de RISE-shell
 ```
@@ -76,6 +77,17 @@ Volgorde, zoals het ontwerp die vastlegt:
 5. De engine herstart de VM na het succes van de extensie. Het script herstart nooit zelf, want Microsoft raadt dat af binnen een Custom Script Extension.
 6. Na de herstart controleert `probe.ps1` het eindresultaat. De engine zet de host pas open voor studenten als `ready` true is.
 
+## Het vastleggen van de bouw-VM: de markering
+
+De bouwmethode `vm` (zie `image/build/README.md`) legt de bouw-VM vast met sysprep, na een herstart: `Prepare-Capture.ps1` weigert te beginnen als er een herstart openstaat, en de pakketten en de lockdown laten er een achter. De taak `RISE First Boot` staat ook op de bouw-VM en start bij het opstarten; zonder maatregel zou ze bij die herstart een eerste start proberen. `Prepare-Capture.ps1` (`image/build/vm/`) heeft daarom twee fasen, in een vaste volgorde: de lockdown, `-Phase Mark`, de herstart, het opruimen van extensies en het bouwaccount, en `-Phase Capture` (sysprep).
+
+| Fase | Wat |
+|---|---|
+| `-Phase Mark -Apply` | Eist vooraf dat `state` alleen `lockdown.json` bevat, dat `logs` leeg is en dat de taak `RISE First Boot` bestaat en aan staat. Toont wat er aan herstart openstaat en schrijft `C:\RISE\state\build-vm.marker`. Laatste regel `RISE-MARK {"ok":true,"marked":true}` met afsluitcode 0, of `RISE-MARK {"ok":false,"reason":"<code>"}` met afsluitcode 1. |
+| `-Phase Capture -Apply` (standaard) | Eist de markering (`build-marker-missing`: een Capture zonder Mark faalt), wacht tot de VM 120 seconden draait en tot `TiWorker.exe` stilstaat (hoogstens 300 seconden), haalt de markering **als laatste** weg en start sysprep. Controleert daarna dat ze weg is (`build-marker-left`). Laatste regel `RISE-CAPTURE {...}`. |
+
+Zolang `state\build-vm.marker` bestaat, doet `first-boot.ps1` niets en schrijft het niets. Een markering die in het image blijft, laat de examen-VM nooit een eerste start doen en dus nooit gereed worden. Er zijn drie vangnetten: `Prepare-Capture.ps1` controleert zelf dat ze weg is, de probe meldt haar met de check `buildMarkerAbsent` (reden `build-marker-present`), en de test-VM van de pipeline eist dat het bestand ontbreekt (punt 6 van de image-controle in `image/build/README.md`). Alleen de bouwmethode `vm` schrijft de markering; Image Builder herstart niet en roept `Prepare-Capture.ps1` niet aan.
+
 ## Het profiel
 
 Het image bevat alle applicaties en websites die de instelling toestaat: het plafond (`policy\ceiling.json`). Een profiel kiest daaruit en kan alleen versmallen. De engine geeft het profiel mee in de userData van de VM. Het schema is `profile.schema.json`. Een profiel is klein, bevat niets geheims en geeft nooit argumenten door aan een applicatie. Het veld `startPage` is optioneel: een https-URL waarvan de host in `sites` staat; Edge opent die pagina bij het starten. De code van de VM controleert dat de host in `sites` staat (`Get-RiseEdgeRegistrySettings -StartPage`). In `apps` staan de id's van de startbestanden die de shell toont. Het id `edge` is de ingebouwde platformapplicatie Microsoft Edge: vast pad, geen argumenten en geen pakket; het mag alleen als het profiel websites kiest en het plafond websites heeft. Het veld `tenantId` is optioneel: de Entra-tenant waarin de VM moet zijn gejoind. De eerste start vergelijkt het met `dsregcmd /status` en stopt bij een afwijking. De engine hoort het te zetten als de tenant gecontroleerd moet worden.
@@ -100,6 +112,8 @@ Een pakket is ook de grens van de toestemming. Staat een pakket in het profiel, 
 ## De probe
 
 `C:\RISE\probe.ps1` geeft één JSON-document van minder dan 3500 bytes (schema: `probe.schema.json`). `ready` is alleen true als alle checks true zijn. Een afgekapt, ontbrekend of ongeldig resultaat telt als niet-gereed.
+
+De probe heeft drieëntwintig checks: de vijftien vaste checks uit de opdracht, plus `rebootDone`, `policyFilesMatch`, `machinePolicyEffective`, `platformAppsPresent`, `appControlNoForeignPacks`, `commandLineAuditingOff`, `captureLeftoverProfile` en `buildMarkerAbsent`. De laatste twee horen bij het vastleggen van het image: `captureLeftoverProfile` (reden `capture-leftover-profile`) zegt dat het verweesde profiel van het tijdelijke account van sysprep na de eerste start is opgeruimd, `buildMarkerAbsent` (reden `build-marker-present`) dat de markering van de bouw-VM niet in het image staat. Elke reden is een korte code (`^[a-z0-9-]{1,48}$`) en de engine hoeft alleen `ready` en `reasons` te lezen. Wat elke check meet, staat in `image/payload/README.md`; `probe.schema.json` laat tot 60 checks toe.
 
 ## Wat de engine moet doen
 

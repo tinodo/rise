@@ -30,7 +30,14 @@ $script:VmScriptMaxChars = 200000
 
 $script:VmFileStepMinutes = 10
 $script:VmScriptStepMinutes = 60
-$script:VmCaptureStepMinutes = 35
+# De stappen van de vastlegfase. De fase Mark van Prepare-Capture.ps1 doet alleen controles en schrijft een bestand: seconden, hoogstens een paar
+# minuten. De fase Capture wacht eerst tot de VM 120 seconden draait (hoogstens 200 seconden) en tot TiWorker.exe stilstaat (hoogstens 300
+# seconden), wacht dan hoogstens 20 minuten op sysprep en hoogstens 2 minuten op het einde van de taak en het proces, en ruimt op: samen hoogstens
+# ongeveer 34 minuten volgens de constanten van het script (niet gemeten). De maximale stapduur van de fase Capture (en van de stappen die er
+# vlak voor komen) ligt daar ruim boven, die van de fase Mark ruim boven wat ze nodig heeft; wat er over is van de bouwtijd en van de bouwstap
+# van de workflow geldt ook (Get-VmStepTimeoutMinutes).
+$script:VmMarkStepMinutes = 10
+$script:VmCaptureStepMinutes = 50
 $script:VmWindowsUpdatePassMinutes = 75
 $script:VmBootProbeMinutes = 5
 $script:VmRestartWaitMinutes = 30
@@ -55,6 +62,10 @@ $script:VmExtensionRoot = 'C:\Packages\Plugins'
 
 # De staat die Prepare-Capture.ps1 meldt als sysprep klaar is (ImageState in het register). De VM sluit dan zelf niet af.
 $script:VmCaptureImageState = 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE'
+
+# De labels van de stap die Prepare-Capture.ps1 -Phase Mark -Apply draait (gewoon en als diagnose). Alleen voor die stappen controleert
+# Invoke-VmScript de resultaatregel RISE-MARK en bewaart het de laatste regels van de uitvoer voor de samenvatting.
+$script:VmMarkLabels = @('prepare-capture-mark', 'diagnose-prepare-capture-mark')
 
 $script:VmTerminalRunCommandStates = @('Succeeded', 'Failed', 'TimedOut', 'Canceled')
 
@@ -105,8 +116,9 @@ function New-VmBuildSession {
         StepResults = [System.Collections.Generic.List[object]]::new()
         Notes = [System.Collections.Generic.List[string]]::new()
         # Wat de pipeline op de bouw-VM heeft gemeten (de samenvatting toont het onder 'Gemeten'), en de laatste regels van de uitvoer
-        # van Prepare-Capture.ps1 (de samenvatting toont ze ook bij succes).
+        # van Prepare-Capture.ps1, fase Mark en fase Capture (de samenvatting toont ze ook bij succes).
         Measured = [System.Collections.Generic.List[string]]::new()
+        MarkOutput = [System.Collections.Generic.List[string]]::new()
         CaptureOutput = [System.Collections.Generic.List[string]]::new()
         Warnings = [System.Collections.Generic.List[string]]::new()
         SeenVmWarnings = [System.Collections.Generic.HashSet[string]]::new()
@@ -168,9 +180,9 @@ function Get-VmOutputTail {
     return @($lines | Select-Object -Last $MaxLines)
 }
 
-# De laatste regels van de uitvoer van Prepare-Capture.ps1 voor de samenvatting, ook als de stap slaagt: de eerste echte sysprep willen we
-# lezen. Zonder de resultaatregels van het omhulsel (RISE-BOOT, RISE-STEP en EXIT=), want die staan er niet voor het script zelf; met de
-# foutuitvoer erachter. Alleen ASCII, ingekort en zonder ID's (Get-VmOutputTail).
+# De laatste regels van de uitvoer van Prepare-Capture.ps1 voor de samenvatting (de fase Mark en de fase Capture), ook als de stap slaagt: de
+# eerste echte sysprep willen we lezen. Zonder de resultaatregels van het omhulsel (RISE-BOOT, RISE-STEP en EXIT=), want die staan er niet voor
+# het script zelf; met de foutuitvoer erachter. Alleen ASCII, ingekort en zonder ID's (Get-VmOutputTail).
 function Get-VmCaptureOutputLine {
     [CmdletBinding()]
     param(
@@ -412,6 +424,42 @@ function Get-VmSentinel {
     }
 }
 
+# Of de uitvoer van Prepare-Capture.ps1 -Phase Mark de resultaatregel RISE-MARK {"ok":true,"marked":true} heeft: het enige bewijs dat de
+# markering van de bouw-VM is geschreven. Een plan (zonder -Apply) meldt RISE-MARK met "plan":true en zonder marked: dat telt niet.
+function Test-VmMarkReport {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output
+    )
+
+    $report = Get-VmSentinel -Output $Output -Name 'MARK'
+    if ($null -eq $report) {
+        return $false
+    }
+    return ((Get-OptionalProperty -InputObject $report -Name 'ok') -eq $true -and (Get-OptionalProperty -InputObject $report -Name 'marked') -eq $true)
+}
+
+# De reden die Prepare-Capture.ps1 -Phase Mark bij een mislukking meldt: RISE-MARK {"ok":false,"reason":"<code>"}. Alleen een code van kleine
+# letters, cijfers en streepjes telt (de reden komt in de melding en de samenvatting); anders is het resultaat leeg.
+function Get-VmMarkReason {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output
+    )
+
+    $report = Get-VmSentinel -Output $Output -Name 'MARK'
+    if ($null -eq $report) {
+        return ''
+    }
+    $reason = [string] (Get-OptionalProperty -InputObject $report -Name 'reason' -Default '')
+    if ($reason -cmatch '^[a-z0-9][a-z0-9-]{0,59}$') {
+        return $reason
+    }
+    return ''
+}
+
 function ConvertFrom-VmRunCommandAnswer {
     [CmdletBinding()]
     param(
@@ -585,11 +633,15 @@ function Invoke-VmScript {
 
     $timeout = Get-VmStepTimeoutMinutes -Session $Session -MaxMinutes $MaxMinutes -What $Label
     $result = Invoke-VmRunCommand -Session $Session -ScriptText (ConvertTo-VmRunScript -Label $Label -Line $Line) -TimeoutMinutes $timeout -Label $Label
-    # De laatste regels van Prepare-Capture.ps1 gaan in de samenvatting, ook bij succes en ook als de stap mislukt.
-    if ($Label -in 'prepare-capture', 'diagnose-prepare-capture') {
-        $Session.CaptureOutput.Clear()
+    # De laatste regels van Prepare-Capture.ps1 (de fase Mark en de fase Capture) gaan in de samenvatting, ook bij succes en ook als de stap
+    # mislukt.
+    $markLabel = ($Label -in $script:VmMarkLabels)
+    if ($markLabel -or $Label -in 'prepare-capture', 'diagnose-prepare-capture') {
+        # Geen toewijzing van een if-expressie: die zou de lijst uitpakken (een lege lijst wordt dan $null).
+        if ($markLabel) { $outputList = $Session.MarkOutput } else { $outputList = $Session.CaptureOutput }
+        $outputList.Clear()
         foreach ($captureLine in @(Get-VmCaptureOutputLine -Output $result.Output -ErrorText $result.Error)) {
-            $Session.CaptureOutput.Add($captureLine)
+            $outputList.Add($captureLine)
         }
     }
     $problem = ''
@@ -624,6 +676,23 @@ function Invoke-VmScript {
         # Alleen een stap die klaar is en een afsluitcode gaf, is een stapfout (zie New-VmStepFailure). Een Run Command die op zijn
         # eigen tijdslimiet stuitte of werd geannuleerd, en het lezen van de boottijd, zijn fouten van de omgeving.
         $stepFailure = ($BootCheck -eq 'strict' -and $result.State -in 'Succeeded', 'Failed')
+    }
+    # De fase Mark van Prepare-Capture.ps1 meldt zelf of de markering is geschreven: RISE-MARK {"ok":true,"marked":true}. Een stap met
+    # afsluitcode 0 zonder die regel is een stapfout (Reason 'RISE-MARK niet ok'): zonder markering doet de taak RISE First Boot bij de herstart
+    # een eerste start op de bouw-VM. Bij een afsluitcode anders dan 0 komt de reden uit RISE-MARK {"ok":false,"reason":"<code>"} in de melding.
+    if ($markLabel) {
+        $markReason = Get-VmMarkReason -Output $result.Output
+        if ($problem -eq '') {
+            if (-not (Test-VmMarkReport -Output $result.Output)) {
+                $problem = 'Prepare-Capture.ps1 (fase Mark) meldde niet RISE-MARK met ok true en marked true: de markering van de bouw-VM is niet geschreven'
+                $stepFailure = $true
+                $failureReason = 'RISE-MARK niet ok'
+            }
+        }
+        elseif ($stepFailure -and $markReason -ne '') {
+            $problem += "; Prepare-Capture.ps1 (fase Mark) meldt de reden $markReason"
+            $failureReason = "RISE-MARK: $markReason"
+        }
     }
     if ($problem -ne '') {
         $tail = @(Get-VmOutputTail -Text ($result.Output + "`n" + $result.Error))
@@ -1308,12 +1377,13 @@ function Test-VmCaptureReport {
 
 # De herstart van de bouw-VM voor het vastleggen. Prepare-Capture.ps1 weigert als er een herstart openstaat (CBS RebootPending,
 # PendingFileRenameOperations; run 4 stopte daar), en de pakketten en de lockdown laten er een achter, ook als Windows Update uit staat. De
-# pipeline herstart de VM daarom altijd, na de laatste bouwstap en vóór al het andere van de vastlegfase: de minimumleeftijd, de
-# verwijderrondes van de extensies (het beleid kan Guest Configuration na de herstart opnieuw zetten, dus die rondes blijven nodig en lopen
-# erna), het bouwaccount en Prepare-Capture.ps1. Het is Invoke-VmRestart: az vm restart, dan wachten op een agent die Ready is én een
-# veranderde boottijd. Een herstart die mislukt, of een boottijd die niet verandert, is een fout van de omgeving en breekt altijd af, ook in
-# de diagnosemodus. De pipeline gaat er niet van uit wat de VM bij het opstarten doet (de taak RISE First Boot draait daar zonder profiel) en
-# wacht daar niet op; elke volgende stap controleert de boottijd zelf.
+# pipeline herstart de VM daarom altijd, na de laatste bouwstap en de fase Mark (Invoke-VmMarkStep) en vóór al het andere van de vastlegfase:
+# de minimumleeftijd, de verwijderrondes van de extensies (het beleid kan Guest Configuration na de herstart opnieuw zetten, dus die rondes
+# blijven nodig en lopen erna), het bouwaccount en de fase Capture van Prepare-Capture.ps1. Het is Invoke-VmRestart: az vm restart, dan wachten
+# op een agent die Ready is én een veranderde boottijd. Een herstart die mislukt, of een boottijd die niet verandert, is een fout van de
+# omgeving en breekt altijd af, ook in de diagnosemodus. De taak RISE First Boot draait bij dat opstarten op de bouw-VM, zonder profiel, en
+# doet niets zolang de markering er is (die schreef de fase Mark); de pipeline wacht daar niet op en elke volgende stap controleert de
+# boottijd zelf.
 function Invoke-VmRestartBeforeCapture {
     [CmdletBinding()]
     param(
@@ -1326,14 +1396,63 @@ function Invoke-VmRestartBeforeCapture {
             Invoke-VmRestart -Session $Session
         })
     $seconds = [int] $Session.Timings[$Session.Timings.Count - 1].Seconds
-    $Session.Notes.Add("Herstart van de bouw-VM voor het vastleggen: $(Format-Minute -Seconds $seconds) minuten (herstart-voor-vastleggen, na de laatste bouwstap en voor de verwijderrondes van de extensies). Prepare-Capture.ps1 weigert bij een openstaande herstart en de pakketten en de lockdown laten er een achter.")
+    $Session.Notes.Add("Herstart van de bouw-VM voor het vastleggen: $(Format-Minute -Seconds $seconds) minuten (herstart-voor-vastleggen, na de laatste bouwstap en de fase Mark, en voor de verwijderrondes van de extensies). Prepare-Capture.ps1 weigert bij een openstaande herstart en de pakketten en de lockdown laten er een achter.")
 }
 
-# De diagnosemodus na een mislukte stap (buildVm.continueAfterStepFailure): de pipeline herstart de VM zoals bij het vastleggen en draait
-# nog de stap rond het bouwaccount en Prepare-Capture (met de labels diagnose-...), om te zien of sysprep als tijdelijk account werkt, en
-# legt daarna niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM. De galleries hebben sloten; een versie is
-# niet door de pipeline te verwijderen. Een mislukking van deze stappen wordt vastgelegd in plaats van dat ze de build stopt; een fout
-# van de omgeving (ook een herstart die mislukt) breekt af.
+# Dezelfde stap met het label diagnose-<naam>: zo is in het log en in de samenvatting te zien dat de stap na een fout of in de diagnosefase draaide.
+function ConvertTo-VmDiagnoseStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Step
+    )
+
+    $diagnose = [ordered]@{}
+    foreach ($key in $Step.Keys) { $diagnose[$key] = $Step[$key] }
+    $diagnose['name'] = 'diagnose-' + [string] $Step['name']
+    return $diagnose
+}
+
+# De fase Mark van de vastlegfase: de stappen file-prepare-capture-mark en prepare-capture-mark (Prepare-Capture.ps1 -Phase Mark -Apply), na de
+# laatste bouwstap en VOOR de herstart. Het script schrijft de markering C:\RISE\state\build-vm.marker; bestaat die, dan doet de taak RISE First
+# Boot bij de herstart op de bouw-VM niets en schrijft niets (zie image/build/vm/README.md). Zonder markering zou de eerste start op de bouw-VM
+# tegelijk met het vastleggen draaien en state en logs vullen. Een stap die mislukt, stopt de build (buiten de diagnosemodus). In de
+# diagnosemodus gaat de fase door met de overige stappen van de fase (als diagnose, labels diagnose-...) en de functie geeft $false: de
+# herstart komt dan niet meer, en de aanroeper draait de stappen van de fase Capture als diagnose (die faalt dan op build-marker-missing;
+# dat is zichtbaar). -AsDiagnose geeft alle stappen het voorvoegsel diagnose- (de fase na een eerdere mislukte stap). Geeft $true als elke
+# stap slaagde: de stap prepare-capture-mark slaagt alleen met RISE-MARK {"ok":true,"marked":true} (zie Invoke-VmScript).
+function Invoke-VmMarkStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [AllowEmptyCollection()]
+        [object[]] $MarkStep = @(),
+
+        [switch] $AsDiagnose
+    )
+
+    $failed = $false
+    foreach ($step in @($MarkStep)) {
+        $current = $step
+        if ($AsDiagnose -or $failed) {
+            $current = ConvertTo-VmDiagnoseStep -Step $step
+        }
+        $answer = Invoke-VmGuardedStep -Session $Session -Step $current -MaxMinutes $script:VmMarkStepMinutes -NoContinue:(-not $Session.Diagnose)
+        if ($null -eq $answer -and -not $failed) {
+            $failed = $true
+            Write-SafeLine "Diagnose: de stap $($step['name']) (fase Mark van Prepare-Capture.ps1) is mislukt. De VM wordt niet herstart voor het vastleggen; de pipeline draait de overige stappen van de vastlegfase als diagnose (labels diagnose-...) en legt niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM."
+        }
+    }
+    return (-not $failed)
+}
+
+# De diagnosemodus na een mislukte stap (buildVm.continueAfterStepFailure): de pipeline draait de fase Mark, herstart de VM zoals bij het
+# vastleggen (alleen als de fase Mark slaagde) en draait nog de stap rond het bouwaccount en de fase Capture van Prepare-Capture (met de
+# labels diagnose-...), om te zien of sysprep als tijdelijk account werkt, en legt daarna niets vast: geen deallocate, geen generalize, geen
+# imageversie en geen test-VM. De galleries hebben sloten; een versie is niet door de pipeline te verwijderen. Een mislukking van deze
+# stappen wordt vastgelegd in plaats van dat ze de build stopt; een fout van de omgeving (ook een herstart die mislukt) breekt af.
 function Invoke-VmDiagnoseCapture {
     [CmdletBinding()]
     param(
@@ -1341,11 +1460,17 @@ function Invoke-VmDiagnoseCapture {
         [object] $Session,
 
         [Parameter(Mandatory)]
-        [object[]] $CaptureStep
+        [object[]] $CaptureStep,
+
+        [AllowEmptyCollection()]
+        [object[]] $MarkStep = @()
     )
 
-    Write-SafeLine 'Diagnose: er is een stap mislukt. De pipeline herstart de VM en draait nog de stap rond het bouwaccount en Prepare-Capture om te zien of sysprep werkt, maar legt niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM.'
-    Invoke-VmRestartBeforeCapture -Session $Session
+    Write-SafeLine 'Diagnose: er is een stap mislukt. De pipeline draait de fase Mark, herstart de VM en draait nog de stap rond het bouwaccount en Prepare-Capture om te zien of sysprep werkt, maar legt niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM.'
+    $marked = Invoke-VmMarkStep -Session $Session -MarkStep $MarkStep -AsDiagnose
+    if ($marked) {
+        Invoke-VmRestartBeforeCapture -Session $Session
+    }
     Wait-VmMinimumAge -Session $Session
     [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-voor-sysprep' -Clock $Session.Clock -Action {
             Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
@@ -1353,7 +1478,7 @@ function Invoke-VmDiagnoseCapture {
     Invoke-VmDiagnoseCaptureStep -Session $Session -CaptureStep $CaptureStep
 }
 
-# De stappen van de vastlegfase als diagnose (labels diagnose-...), gevolgd door de controle van het resultaat van Prepare-Capture en de
+# De stappen van de fase Capture als diagnose (labels diagnose-...), gevolgd door de controle van het resultaat van Prepare-Capture en de
 # controle van de extensies (alleen lezen). Ze legt niets vast. Een stap die met een afsluitcode faalt, komt als mislukt in de sessie
 # (Invoke-VmGuardedStep) en stopt de diagnose niet. Dit is het tweede deel van Invoke-VmDiagnoseCapture, en wat Invoke-VmCapture draait
 # voor de stappen die na een mislukte stap van de vastlegfase nog komen.
@@ -1369,10 +1494,7 @@ function Invoke-VmDiagnoseCaptureStep {
 
     $answer = $null
     foreach ($step in $CaptureStep) {
-        $diagnose = [ordered]@{}
-        foreach ($key in $step.Keys) { $diagnose[$key] = $step[$key] }
-        $diagnose['name'] = 'diagnose-' + [string] $step['name']
-        $answer = Invoke-VmGuardedStep -Session $Session -Step $diagnose -MaxMinutes $script:VmCaptureStepMinutes
+        $answer = Invoke-VmGuardedStep -Session $Session -Step (ConvertTo-VmDiagnoseStep -Step $step) -MaxMinutes $script:VmCaptureStepMinutes
     }
     if ($null -ne $answer) {
         if (Test-VmCaptureReport -Output $answer.Output) {
@@ -1394,11 +1516,12 @@ function Invoke-VmDiagnoseCaptureStep {
     }
 }
 
-# Legt de bouw-VM vast, in deze volgorde: de VM herstarten (Invoke-VmRestartBeforeCapture: Prepare-Capture.ps1 weigert bij een openstaande
+# Legt de bouw-VM vast, in deze volgorde: de fase Mark van Prepare-Capture.ps1 (Invoke-VmMarkStep: de markering waardoor de taak RISE First
+# Boot bij de herstart niets doet), de VM herstarten (Invoke-VmRestartBeforeCapture: Prepare-Capture.ps1 weigert bij een openstaande
 # herstart), wachten tot de VM minstens VmMinimumAgeMinutes bestaat, de extensies van het beleid weg (en de mappen ervan; de laatste
 # verwijderronde), de stap rond het bouwaccount (het ingebouwde beheerdersaccount, RID 500, blijft staan; een gewoon lokaal account gaat
-# weg) en Prepare-Capture.ps1 (sysprep met een tijdelijk beheerdersaccount; de VM sluit zelf niet af), de extensies nog eens controleren
-# (alleen lezen, via ARM: na sysprep schrijft de pipeline niets meer in de gast),
+# weg) en de fase Capture van Prepare-Capture.ps1 (sysprep met een tijdelijk beheerdersaccount; de VM sluit zelf niet af), de extensies nog
+# eens controleren (alleen lezen, via ARM: na sysprep schrijft de pipeline niets meer in de gast),
 # de VM vrijgeven (deallocate), wachten op deallocated en generaliseren. Het bewijs dat sysprep klaar is, is de resultaatregel
 # RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}. Dat de VM stilstaat, bewijst niets. Een regel WAARSCHUWING in
 # de uitvoer van Prepare-Capture.ps1 (het profiel van het tijdelijke account blijft als losse map in het image staan; de eerste start
@@ -1406,8 +1529,10 @@ function Invoke-VmDiagnoseCaptureStep {
 # in het log en de samenvatting (zie Invoke-VmScript).
 # In de diagnosemodus (buildVm.continueAfterStepFailure) stopt een stap van deze fase die met een afsluitcode faalt de build niet: de
 # overige stappen van de fase draaien als diagnose (Invoke-VmDiagnoseCaptureStep, labels diagnose-...), zodat dezelfde run ook laat zien of
-# sysprep na de lockdown werkt, en daarna keert deze functie terug zonder deallocate, generalize en imageversie. De aanroeper ziet in
-# de sessie dat er een stap mislukte en laat de run mislukken. Buiten de diagnosemodus stopt de eerste mislukte stap de build.
+# sysprep na de lockdown werkt, en daarna keert deze functie terug zonder deallocate, generalize en imageversie. Mislukt de fase Mark, dan
+# komt de herstart niet meer (de markering ontbreekt) en volgen de wachttijd, de extensies en de stappen van de fase Capture als diagnose; de
+# fase Capture faalt dan op build-marker-missing, en dat is zichtbaar. De aanroeper ziet in de sessie dat er een stap mislukte en laat de
+# run mislukken. Buiten de diagnosemodus stopt de eerste mislukte stap de build.
 function Invoke-VmCapture {
     [CmdletBinding()]
     param(
@@ -1415,14 +1540,24 @@ function Invoke-VmCapture {
         [object] $Session,
 
         [Parameter(Mandatory)]
-        [object[]] $CaptureStep
+        [object[]] $CaptureStep,
+
+        [AllowEmptyCollection()]
+        [object[]] $MarkStep = @()
     )
 
-    Invoke-VmRestartBeforeCapture -Session $Session
+    $marked = Invoke-VmMarkStep -Session $Session -MarkStep $MarkStep
+    if ($marked) {
+        Invoke-VmRestartBeforeCapture -Session $Session
+    }
     Wait-VmMinimumAge -Session $Session
     [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-voor-sysprep' -Clock $Session.Clock -Action {
             Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
         })
+    if (-not $marked) {
+        Invoke-VmDiagnoseCaptureStep -Session $Session -CaptureStep $CaptureStep
+        return
+    }
     $answer = $null
     $steps = @($CaptureStep)
     for ($index = 0; $index -lt $steps.Count; $index++) {
@@ -1793,7 +1928,7 @@ function Get-MarketplaceImageVersion {
 
 # Maakt de bouw-VM, voert de stappen uit, legt de VM vast in de galleries en verwijdert de VM weer (ook na een fout). Facts is de
 # lijst met feiten voor de samenvatting van de orchestrator; deze functie vult SourceExactVersion, BuildStarted, RunState, RunSubState,
-# DurationMinutes, BuildNetworkMinutes, BuildSteps, BuildNotes, StepResults, Measured, CaptureOutput, Warnings en Versions. Het resultaat
+# DurationMinutes, BuildNetworkMinutes, BuildSteps, BuildNotes, StepResults, Measured, MarkOutput, CaptureOutput, Warnings en Versions. Het resultaat
 # is de lijst met versies, per gallery.
 function Invoke-VmImageBuild {
     [CmdletBinding()]
@@ -1884,11 +2019,11 @@ function Invoke-VmImageBuild {
         if ($failedSteps.Count -gt 0) {
             # Alleen in de diagnosemodus: anders had de eerste mislukte stap de build al gestopt.
             $Facts.RunSubState = 'diagnose'
-            Invoke-VmDiagnoseCapture -Session $session -CaptureStep @($Parameters.CaptureSteps)
+            Invoke-VmDiagnoseCapture -Session $session -CaptureStep @($Parameters.CaptureSteps) -MarkStep @($Parameters.MarkSteps)
         }
         else {
             $Facts.RunSubState = 'vastleggen'
-            Invoke-VmCapture -Session $session -CaptureStep @($Parameters.CaptureSteps)
+            Invoke-VmCapture -Session $session -CaptureStep @($Parameters.CaptureSteps) -MarkStep @($Parameters.MarkSteps)
         }
         # In de diagnosemodus legt Invoke-VmCapture niets vast als een stap van de vastlegfase mislukte; de run mislukt dan met alle
         # mislukte stappen, net als na een mislukte stap eerder in de build.
@@ -1912,6 +2047,7 @@ function Invoke-VmImageBuild {
         $Facts.BuildSteps = @($session.Timings)
         $Facts.StepResults = @($session.StepResults)
         $Facts.Measured = @($session.Measured)
+        $Facts.MarkOutput = @($session.MarkOutput)
         $Facts.CaptureOutput = @($session.CaptureOutput)
         $session.Notes.Add("Run Commands: $($session.Counter), elk na het lezen verwijderd; het grootste script was $($session.LargestScript) tekens.")
         $Facts.BuildNotes = @($session.Notes)

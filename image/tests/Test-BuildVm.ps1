@@ -91,6 +91,19 @@ function Get-FakeRunResult {
             default { }
         }
     }
+    elseif ($label -in 'prepare-capture-mark', 'diagnose-prepare-capture-mark') {
+        # Wat de echte fase Mark van Prepare-Capture.ps1 meldt: RISE-MARK {"ok":true,"marked":true}; bij een mislukking de reden en afsluitcode 1.
+        for ($i = 1; $i -le [int] $o.MarkLines; $i++) { $extra.Add("markering regel $i") }
+        switch ($o.Mark) {
+            'fail' {
+                $failed = @($extra) + @('FOUT: de controle state-not-empty faalde', 'RISE-MARK {"ok":false,"reason":"state-not-empty"}')
+                return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
+            }
+            'plan' { $extra.Add('RISE-MARK {"ok":true,"plan":true}') }
+            'silent' { $extra.Add('markering gedaan') }
+            default { $extra.Add('RISE-MARK {"ok":true,"marked":true}') }
+        }
+    }
     elseif ($label -in 'prepare-capture', 'diagnose-prepare-capture') {
         for ($i = 1; $i -le [int] $o.CaptureLines; $i++) { $extra.Add("sysprep regel $i") }
         foreach ($line in @($o.CaptureExtra)) { $extra.Add([string] $line) }
@@ -124,6 +137,8 @@ function New-VmFake {
         Warnings = @{}
         FoldersLeft = @(0)
         Capture = 'ok'
+        Mark = 'ok'
+        MarkLines = 0
         Account = 'builtin'
         CaptureLines = 0
         CaptureExtra = @()
@@ -475,11 +490,11 @@ function New-VmContext {
 }
 
 function New-Session {
-    param([int] $BuildMinutes = 150)
+    param([int] $BuildMinutes = 150, [bool] $Diagnose = $false)
 
     $script:Now = $baseTime
     return New-VmBuildSession -ResourceGroup $runGroup -VmName 'vm-risebuild' -Location 'westeurope' -WorkDirectory (Join-Path $work 'session') `
-        -BuildDeadlineUtc $baseTime.AddMinutes($BuildMinutes) -BuildTimeoutMinutes $BuildMinutes `
+        -BuildDeadlineUtc $baseTime.AddMinutes($BuildMinutes) -BuildTimeoutMinutes $BuildMinutes -Diagnose $Diagnose `
         -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } -Clock { $script:Now = $script:Now.AddSeconds(1); $script:Now }
 }
 
@@ -1115,7 +1130,9 @@ function Remove-Item {
 
     # --- Extensies van het beleid ---
 
-    $captureSteps = @(ConvertTo-PostPackCustomizer -Step ([pscustomobject]@{ name = 'prepare-capture'; scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/Prepare-Capture.ps1"; sha256Checksum = ('f' * 64); arguments = @() }) -Value @{ appControlMode = 'audit' })
+    $fixtureCaptureScript = [pscustomobject]@{ scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/Prepare-Capture.ps1"; sha256Checksum = ('f' * 64) }
+    $captureSteps = @(New-PrepareCaptureStep -Phase Capture -Script $fixtureCaptureScript -Value @{ appControlMode = 'audit' })
+    $markSteps = @(New-PrepareCaptureStep -Phase Mark -Script $fixtureCaptureScript -Value @{ appControlMode = 'audit' })
 
     Invoke-ImageTest -Name 'Extensies: alles wat niet van ons is gaat via ARM weg, de Run Command-extensie blijft, en er wordt gewacht tot de instance view ze niet meer toont en de agent Ready is' -Action {
         New-VmFake -Options @{ ForeignExtensions = @('AzurePolicyforWindows', 'MDE.Windows') }
@@ -1275,7 +1292,7 @@ function Remove-Item {
             Assert-True ($names -contains $expected) "de duur van $expected staat in de tijdenlijst"
         }
         Assert-True ([array]::IndexOf($names, 'herstart-voor-vastleggen') -lt [array]::IndexOf($names, 'extensies-voor-sysprep') -and [array]::IndexOf($names, 'extensies-voor-sysprep') -lt [array]::IndexOf($names, 'file-prepare-capture')) 'in de volgorde: eerst de herstart, dan de extensies, dan Prepare-Capture'
-        Assert-Equal 1 @($session.Notes | Where-Object { $_ -match '^Herstart van de bouw-VM voor het vastleggen: \d+(\.\d+)? minuten \(herstart-voor-vastleggen, na de laatste bouwstap en voor de verwijderrondes van de extensies\)\. Prepare-Capture\.ps1 weigert bij een openstaande herstart' }).Count 'de samenvatting krijgt een notitie met de duur en de reden'
+        Assert-Equal 1 @($session.Notes | Where-Object { $_ -match '^Herstart van de bouw-VM voor het vastleggen: \d+(\.\d+)? minuten \(herstart-voor-vastleggen, na de laatste bouwstap en de fase Mark, en voor de verwijderrondes van de extensies\)\. Prepare-Capture\.ps1 weigert bij een openstaande herstart' }).Count 'de samenvatting krijgt een notitie met de duur en de reden'
         Assert-True ($names -notcontains 'wachten-op-sysprep') 'er wordt niet gewacht op een uitgezette VM: de VM sluit zelf niet af'
 
         # Een beleid dat na sysprep alsnog een extensie zet, stopt de build: er wordt niets verwijderd, vastgelegd of gepubliceerd.
@@ -1297,6 +1314,137 @@ function Remove-Item {
             Assert-Equal 0 $script:Vm.DeallocateCalls "capture $($case.Mode): geen deallocate zonder bewijs"
             Assert-True (-not $script:Vm.Generalized) "capture $($case.Mode): niet gegeneraliseerd"
         }
+    }
+
+    Invoke-ImageTest -Name 'Vastleggen met de fase Mark: Prepare-Capture.ps1 -Phase Mark draait na de laatste bouwstap en voor de herstart, de fase Capture erna met een eigen File-stap, en de herstart komt precies een keer' -Action {
+        New-VmFake -Options @{ ForeignExtensions = @(); MarkLines = 30 }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        Invoke-VmCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps
+        Assert-Equal 'boottijd,file-prepare-capture-mark,prepare-capture-mark,boottijd,file-prepare-capture,prepare-capture' (@($script:Vm.Executed) -join ',') 'de fase Mark (met een eigen ophaalstap) draait voor de herstart, de fase Capture (met een tweede ophaalstap) erna; de eerste boottijd is die van de opzet van deze test'
+        $timeline = @(Get-FakeTimeline)
+        $restartAt = [array]::IndexOf($timeline, 'RESTART')
+        Assert-Equal 1 @($timeline | Where-Object { $_ -eq 'RESTART' }).Count 'de VM is precies een keer herstart'
+        $at = @{}
+        foreach ($label in 'file-prepare-capture-mark', 'prepare-capture-mark', 'EXT-LIST', 'file-prepare-capture', 'prepare-capture') { $at[$label] = [array]::IndexOf($timeline, $label) }
+        Assert-True ($at['file-prepare-capture-mark'] -lt $at['prepare-capture-mark'] -and $at['prepare-capture-mark'] -lt $restartAt) 'eerst het ophalen, dan de fase Mark, dan de herstart'
+        Assert-True ($restartAt -lt $at['EXT-LIST'] -and $at['EXT-LIST'] -lt $at['file-prepare-capture'] -and $at['file-prepare-capture'] -lt $at['prepare-capture']) 'na de herstart: de extensies, het opnieuw ophalen en de fase Capture'
+        $markText = @($script:Vm.ScriptTexts | Where-Object { $_ -match 'RISE-STEP \{"name":"prepare-capture-mark"' })[0]
+        $captureText = @($script:Vm.ScriptTexts | Where-Object { $_ -match 'RISE-STEP \{"name":"prepare-capture"' })[0]
+        Assert-True ($markText.Contains("rise-step-prepare-capture-mark.ps1' -Apply -Phase 'Mark'")) 'de fase Mark krijgt -Apply en -Phase Mark'
+        Assert-True ($captureText.Contains("rise-step-prepare-capture.ps1' -Apply -Phase 'Capture'")) 'de fase Capture krijgt -Apply en -Phase Capture'
+        Assert-True ($markText.Contains('Remove-Item') -and $captureText.Contains('Remove-Item')) 'elke aanroep ruimt het tijdelijke script op, daarom haalt elke fase het script opnieuw op'
+        $fileTexts = @($script:Vm.ScriptTexts | Where-Object { $_ -match 'RISE-STEP \{"name":"file-prepare-capture(-mark)?"' })
+        Assert-Equal 2 $fileTexts.Count 'twee File-stappen: een voor elke fase'
+        Assert-True ($fileTexts[0].Contains('rise-step-prepare-capture-mark.ps1') -and $fileTexts[1].Contains('rise-step-prepare-capture.ps1') -and -not $fileTexts[1].Contains('rise-step-prepare-capture-mark.ps1')) 'elk naar een eigen bestand'
+        Assert-Equal 25 $session.MarkOutput.Count 'de laatste 25 regels van de fase Mark staan in de sessie'
+        Assert-Equal 'RISE-MARK {"ok":true,"marked":true}' $session.MarkOutput[-1] 'de laatste regel is die van het script'
+        Assert-True ($session.CaptureOutput.Count -gt 0 -and $session.CaptureOutput[-1] -match '^RISE-CAPTURE ' -and $session.MarkOutput -notcontains $session.CaptureOutput[-1]) 'de uitvoer van de fase Capture staat er los van'
+        Assert-Equal 0 @($session.StepResults | Where-Object { $_.Outcome -eq 'mislukt' }).Count 'er mislukte niets'
+        Assert-True $script:Vm.Generalized 'de VM is gegeneraliseerd'
+        $names = @($session.Timings | ForEach-Object { $_.Name })
+        Assert-True ([array]::IndexOf($names, 'prepare-capture-mark') -lt [array]::IndexOf($names, 'herstart-voor-vastleggen')) 'in de tijdenlijst staat de fase Mark voor de herstart'
+
+        # De maximale stapduur: de fase Mark doet alleen controles (10 minuten is ruim), de fase Capture wacht tot 200 + 300 seconden en sysprep tot 20
+        # minuten (ongeveer 34 minuten in het ergste geval volgens de constanten van het script): 50 minuten is daar ruim boven.
+        $timeouts = @{}
+        $createIndex = 0
+        for ($i = 0; $i -lt $script:Calls.Count; $i++) {
+            if ($script:Calls[$i] -ne 'vm run-command create') { continue }
+            $label = [regex]::Match($script:Vm.ScriptTexts[$createIndex], 'RISE-STEP \{"name":"(?<l>[^"]+)"').Groups['l'].Value
+            $timeouts[$label] = [int] (Get-OptionValue -Arguments $script:CallArgs[$i] -Name '--timeout-in-seconds')
+            $createIndex++
+        }
+        Assert-Equal 600 $timeouts['prepare-capture-mark'] 'de fase Mark krijgt hoogstens 10 minuten'
+        Assert-Equal 3000 $timeouts['prepare-capture'] 'de fase Capture krijgt hoogstens 50 minuten'
+        Assert-True ($timeouts['prepare-capture'] -ge 34 * 60 + 600) 'dat is ruim meer dan het ergste geval van het script (ongeveer 34 minuten)'
+
+        # Het resultaat van de fase Mark is een enkele waarde: wat de functie naar de pijplijn schrijft, mag niet in de returnwaarde komen.
+        New-VmFake -Options @{ ForeignExtensions = @() }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        $marked = Invoke-VmMarkStep -Session $session -MarkStep $markSteps
+        Assert-True ($marked -is [bool] -and $marked) 'Invoke-VmMarkStep geeft een enkele bool terug: $true als elke stap slaagde'
+        Assert-Equal 0 $script:Vm.Restarts 'de fase Mark herstart de VM zelf niet'
+        $none = Invoke-VmMarkStep -Session $session -MarkStep @()
+        Assert-True ($none -is [bool] -and $none) 'zonder stappen is er niets mislukt'
+    }
+
+    Invoke-ImageTest -Name 'Fase Mark: een mislukte stap, of een stap zonder RISE-MARK ok true en marked true, stopt de build voor de herstart, met de reden van het script in de melding' -Action {
+        foreach ($case in @(
+                @{ Why = 'het script meldt ok:false met afsluitcode 1'; Option = @{ Mark = 'fail' }; Pattern = 'Stap prepare-capture-mark is mislukt: staat Failed, afsluitcode 1, EXIT=1; Prepare-Capture\.ps1 \(fase Mark\) meldt de reden state-not-empty'; Reason = 'RISE-MARK: state-not-empty'; Exit = '1' },
+                @{ Why = 'afsluitcode 0 zonder RISE-MARK'; Option = @{ Mark = 'silent' }; Pattern = 'Stap prepare-capture-mark is mislukt: Prepare-Capture\.ps1 \(fase Mark\) meldde niet RISE-MARK met ok true en marked true'; Reason = 'RISE-MARK niet ok'; Exit = '0' },
+                @{ Why = 'een plan in plaats van een markering'; Option = @{ Mark = 'plan' }; Pattern = 'Stap prepare-capture-mark is mislukt: Prepare-Capture\.ps1 \(fase Mark\) meldde niet RISE-MARK met ok true en marked true'; Reason = 'RISE-MARK niet ok'; Exit = '0' })) {
+            New-VmFake -Options (@{ ForeignExtensions = @(); MarkLines = 3 } + $case.Option)
+            Set-FakeAz
+            $session = New-Session
+            $session.BootTime = Get-VmBootTime -Session $session
+            Assert-Failure -Action { Invoke-VmCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps } $case.Pattern "$($case.Why): de build stopt met de melding van de stap"
+            Assert-Equal 0 $script:Vm.Restarts "$($case.Why): de VM wordt niet herstart"
+            Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm extension list', 'vm deallocate', 'vm generalize' }).Count "$($case.Why): geen extensieronde, geen deallocate en geen generalize"
+            Assert-Equal 0 @($script:Vm.Executed | Where-Object { $_ -in 'file-prepare-capture', 'prepare-capture' -or $_ -like 'diagnose-*' }).Count "$($case.Why): de fase Capture draait niet"
+            $failed = @($session.StepResults | Where-Object { $_.Outcome -eq 'mislukt' })
+            Assert-Equal 1 $failed.Count "$($case.Why): een mislukte stap in de sessie"
+            Assert-Equal 'prepare-capture-mark' $failed[0].Name "$($case.Why): de stap"
+            Assert-Equal $case.Reason $failed[0].Reason "$($case.Why): de reden"
+            Assert-Equal $case.Exit $failed[0].ExitCode "$($case.Why): de afsluitcode"
+            Assert-True ($session.MarkOutput.Count -ge 3) "$($case.Why): de uitvoer van de fase Mark staat in de sessie, ook bij een mislukking"
+        }
+    }
+
+    Invoke-ImageTest -Name 'Fase Mark in de diagnosemodus: een mislukte Mark-stap laat de herstart weg en de overige stappen van de vastlegfase als diagnose draaien, zonder deallocate, generalize of versie' -Action {
+        # Mark mislukt (RISE-MARK ok false, afsluitcode 1): geen herstart, daarna de fase Capture als diagnose.
+        New-VmFake -Options @{ ForeignExtensions = @(); Mark = 'fail' }
+        Set-FakeAz
+        $session = New-Session -Diagnose $true
+        $session.BootTime = Get-VmBootTime -Session $session
+        Invoke-VmCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps
+        Assert-Equal 'boottijd,file-prepare-capture-mark,diagnose-file-prepare-capture,diagnose-prepare-capture' (@($script:Vm.Executed) -join ',') 'de fase Mark faalde in de laatste stap; de fase Capture draait als diagnose'
+        Assert-Equal 0 $script:Vm.Restarts 'er komt geen herstart meer: zonder markering zou de eerste start van de bouw-VM het vastleggen verstoren'
+        Assert-True (@($script:Calls | Where-Object { $_ -eq 'vm extension list' }).Count -ge 1) 'de wachttijd en de verwijderronde van de extensies lopen wel (daarna de controle alleen lezen)'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+        Assert-True (-not $script:Vm.Generalized) 'niet gegeneraliseerd'
+        $results = @($session.StepResults)
+        Assert-Equal 'file-prepare-capture-mark:gelukt:False,prepare-capture-mark:mislukt:False,diagnose-file-prepare-capture:gelukt:True,diagnose-prepare-capture:gelukt:True' (($results | ForEach-Object { "$($_.Name):$($_.Outcome):$($_.AfterFailure)" }) -join ',') 'de stappen na de fout zijn gemarkeerd als na een eerdere fout uitgevoerd'
+        Assert-Equal 'RISE-MARK: state-not-empty' $results[1].Reason 'de reden van de fase Mark staat bij de stap'
+
+        # De File-stap van de fase Mark mislukt: de overige Mark-stap draait als diagnose, daarna geen herstart.
+        New-VmFake -Options @{ ForeignExtensions = @(); FailLabel = @('file-prepare-capture-mark') }
+        Set-FakeAz
+        $session = New-Session -Diagnose $true
+        $session.BootTime = Get-VmBootTime -Session $session
+        Invoke-VmCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps
+        Assert-Equal 'boottijd,diagnose-prepare-capture-mark,diagnose-file-prepare-capture,diagnose-prepare-capture' (@($script:Vm.Executed) -join ',') 'de overige stappen van de vastlegfase draaien als diagnose'
+        Assert-Equal 0 $script:Vm.Restarts 'ook dan geen herstart'
+
+        # Zonder diagnosemodus verandert er niets: de eerste mislukte stap stopt de build (zie hierboven), ook als de sessie het niet vraagt.
+        New-VmFake -Options @{ ForeignExtensions = @(); FailLabel = @('file-prepare-capture-mark') }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        Assert-Failure -Action { Invoke-VmCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps } 'Stap file-prepare-capture-mark is mislukt' 'zonder diagnosemodus stopt de eerste mislukte stap de build'
+        Assert-Equal 'boottijd' (@($script:Vm.Executed) -join ',') 'er draait daarna niets meer'
+
+        # De diagnose na een eerdere fout (Invoke-VmDiagnoseCapture): de fase Mark draait als diagnose, de herstart alleen als die slaagde.
+        New-VmFake -Options @{ ForeignExtensions = @() }
+        Set-FakeAz
+        $session = New-Session -Diagnose $true
+        $session.BootTime = Get-VmBootTime -Session $session
+        Invoke-VmDiagnoseCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps
+        Assert-Equal 'boottijd,diagnose-file-prepare-capture-mark,diagnose-prepare-capture-mark,boottijd,diagnose-file-prepare-capture,diagnose-prepare-capture' (@($script:Vm.Executed) -join ',') 'de fase Mark als diagnose, de herstart, dan de fase Capture als diagnose'
+        Assert-Equal 1 $script:Vm.Restarts 'precies een herstart'
+        Assert-True ($session.MarkOutput.Count -gt 0 -and $session.MarkOutput[-1] -eq 'RISE-MARK {"ok":true,"marked":true}') 'de uitvoer van de fase Mark staat in de sessie'
+
+        New-VmFake -Options @{ ForeignExtensions = @(); Mark = 'fail' }
+        Set-FakeAz
+        $session = New-Session -Diagnose $true
+        $session.BootTime = Get-VmBootTime -Session $session
+        Invoke-VmDiagnoseCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps
+        Assert-Equal 0 $script:Vm.Restarts 'een mislukte fase Mark in de diagnose na een eerdere fout: geen herstart'
+        Assert-True ($script:Vm.Executed -contains 'diagnose-prepare-capture') 'de fase Capture draait toch als diagnose'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
     }
 
     # --- Waarschuwingen van de VM-scripts en het contract met de echte scripts ---
@@ -1341,36 +1489,43 @@ function Remove-Item {
         Assert-True ($run.Output -match 'vm: WAARSCHUWING: het profiel van rise-sysprep') 'het log noemt haar ook'
     }
 
-    Invoke-ImageTest -Name 'Contract met de echte VM-scripts (image/build/vm): ze parsen in Windows PowerShell 5.1, de parameters die de pipeline meegeeft bestaan, en de ImageState en de resultaatregels komen overeen' -Action {
+    Invoke-ImageTest -Name 'Contract met de echte VM-scripts (image/build/vm): ze parsen in Windows PowerShell 5.1, de parameters die de pipeline meegeeft bestaan (Prepare-Capture.ps1 -Apply -Phase Mark|Capture), en de ImageState en de resultaatregels (RISE-MARK, RISE-CAPTURE, RISE-WU) komen overeen' -Action {
         $vmDirectory = Join-Path (Get-ImageRoot) 'build\vm'
         $names = @('Update-Windows.ps1', 'Prepare-Capture.ps1')
         $parsed = @{}
-        if (Test-Path -LiteralPath $windowsPowerShell) {
-            $helper = Join-Path $work 'parse-vm-scripts.ps1'
-            [IO.File]::WriteAllText($helper, @'
+        # De parameters van elk script en de waarden van hun ValidateSet, uit de AST (Windows PowerShell 5.1 als die er is).
+        $helperText = @'
 $result = @{}
 foreach ($path in $args) {
     $tokens = $null
     $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref] $tokens, [ref] $errors)
-    $result[[IO.Path]::GetFileName($path)] = @{ errors = @($errors).Count; parameters = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) }
+    $sets = @{}
+    foreach ($parameter in @($ast.ParamBlock.Parameters)) {
+        foreach ($attribute in @($parameter.Attributes)) {
+            if ($attribute.TypeName.Name -eq 'ValidateSet') { $sets[$parameter.Name.VariablePath.UserPath] = @($attribute.PositionalArguments | ForEach-Object { $_.Value }) }
+        }
+    }
+    $result[[IO.Path]::GetFileName($path)] = @{ errors = @($errors).Count; parameters = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }); sets = $sets }
 }
-Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
-'@, [Text.UTF8Encoding]::new($false))
-            $answer = @(& $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $helper @($names | ForEach-Object { Join-Path $vmDirectory $_ }) 2>&1 | ForEach-Object { $_.ToString() })
+Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
+'@
+        $scriptPaths = @($names | ForEach-Object { Join-Path $vmDirectory $_ })
+        if (Test-Path -LiteralPath $windowsPowerShell) {
+            $helper = Join-Path $work 'parse-vm-scripts.ps1'
+            [IO.File]::WriteAllText($helper, $helperText, [Text.UTF8Encoding]::new($false))
+            $answer = @(& $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $helper @scriptPaths 2>&1 | ForEach-Object { $_.ToString() })
             $json = ($answer | Select-Object -Last 1) | ConvertFrom-Json
-            foreach ($name in $names) {
-                $parsed[$name] = [pscustomobject]@{ Errors = [int] $json.$name.errors; Parameters = @($json.$name.parameters) }
-            }
         }
         else {
             'SKIP: Windows PowerShell 5.1 ontbreekt op deze machine; de scripts worden met de parser van PowerShell 7 gelezen.' | Out-Host
-            foreach ($name in $names) {
-                $tokens = $null
-                $errors = $null
-                $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $vmDirectory $name), [ref] $tokens, [ref] $errors)
-                $parsed[$name] = [pscustomobject]@{ Errors = @($errors).Count; Parameters = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) }
-            }
+            $json = (& ([scriptblock]::Create($helperText)) @scriptPaths) | ConvertFrom-Json
+        }
+        foreach ($name in $names) {
+            $sets = $json.$name.sets
+            $phase = @()
+            if ($null -ne $sets -and $sets.PSObject.Properties['Phase']) { $phase = @($sets.Phase) }
+            $parsed[$name] = [pscustomobject]@{ Errors = [int] $json.$name.errors; Parameters = @($json.$name.parameters); Phase = $phase }
         }
         foreach ($name in $names) { Assert-Equal 0 $parsed[$name].Errors "$name heeft geen parsefouten" }
 
@@ -1384,9 +1539,14 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
         Assert-True ($usedUpdate.Count -ge 4) "de aanroep van Update-Windows.ps1 is herkend: $($usedUpdate -join ', ')"
         foreach ($parameter in $usedUpdate) { Assert-True ($parsed['Update-Windows.ps1'].Parameters -contains $parameter) "Update-Windows.ps1 kent -$parameter" }
         $captureCall = @($captureSteps | Where-Object { [string] $_['type'] -eq 'PowerShell' })[0]
-        $usedCapture = & $nameOf @($captureCall['inline'])
-        Assert-Equal 'Apply' ($usedCapture -join ',') 'Prepare-Capture.ps1 krijgt alleen -Apply: de standaardwaarden (taak met een wachtwoord, een waarschuwing bij een blijvend profiel) gelden'
-        foreach ($parameter in $usedCapture) { Assert-True ($parsed['Prepare-Capture.ps1'].Parameters -contains $parameter) "Prepare-Capture.ps1 kent -$parameter" }
+        $markCall = @($markSteps | Where-Object { [string] $_['type'] -eq 'PowerShell' })[0]
+        $usedCapture = @(& $nameOf @($captureCall['inline']))
+        $usedMark = @(& $nameOf @($markCall['inline']))
+        Assert-Equal 'Apply,Phase' ($usedCapture -join ',') 'de fase Capture van Prepare-Capture.ps1 krijgt -Apply en -Phase: de overige standaardwaarden (taak met een wachtwoord, een waarschuwing bij een blijvend profiel) gelden'
+        Assert-Equal 'Apply,Phase' ($usedMark -join ',') 'de fase Mark krijgt -Apply en -Phase'
+        foreach ($parameter in @($usedCapture) + @($usedMark)) { Assert-True ($parsed['Prepare-Capture.ps1'].Parameters -contains $parameter) "Prepare-Capture.ps1 kent -$parameter" }
+        Assert-True ((@($captureCall['inline']) -join "`n").Contains(" -Apply -Phase 'Capture'") -and (@($markCall['inline']) -join "`n").Contains(" -Apply -Phase 'Mark'")) 'de fase staat altijd in de aanroep: Mark voor de herstart, Capture erna'
+        Assert-True ($parsed['Prepare-Capture.ps1'].Phase -contains 'Mark' -and $parsed['Prepare-Capture.ps1'].Phase -contains 'Capture') "-Phase kent Mark en Capture (ValidateSet: $($parsed['Prepare-Capture.ps1'].Phase -join ', '))"
         Assert-True ($parsed['Prepare-Capture.ps1'].Parameters -contains 'RequireProfileRemoval') 'de schakelaar -RequireProfileRemoval bestaat, en de pipeline gebruikt die niet'
 
         # De resultaatregels en de ImageState in de bron van de scripts.
@@ -1395,6 +1555,32 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
         Assert-True ($updateSource.Contains('RISE-WU {"installed":') -and $updateSource.Contains('"failed":') -and $updateSource.Contains('"remaining":') -and $updateSource.Contains('"rebootRequired":')) 'RISE-WU met installed, failed, remaining en rebootRequired'
         Assert-True ($updateSource -match "'EXIT=' \+ \`$ExitCode") 'Update-Windows.ps1 schrijft zelf ook EXIT=: het omhulsel van de pipeline zet er zijn eigen regels achter'
         Assert-True ($captureSource.Contains('RISE-CAPTURE {"ok":true,"state":"')) 'RISE-CAPTURE met ok en state'
+        Assert-True ($captureSource.Contains('RISE-MARK {"ok":true,"marked":true}') -and $captureSource.Contains('RISE-MARK {"ok":false,"reason":"')) 'RISE-MARK met ok en marked, en bij een mislukking met ok false en de reden'
+        $markLine = 'RISE-MARK {"ok":true,"marked":true}'
+        Assert-True (Test-VmMarkReport -Output "ruis`n$markLine`nRISE-BOOT {""start"":""1"",""end"":""1""}`nEXIT=0") 'de pipeline herkent de resultaatregel van de fase Mark zoals het script hem schrijft'
+        Assert-True (-not (Test-VmMarkReport -Output 'RISE-MARK {"ok":true,"plan":true}')) 'een plan (zonder -Apply) is geen markering'
+        Assert-True (-not (Test-VmMarkReport -Output 'RISE-MARK {"ok":false,"reason":"state-not-empty"}')) 'ok:false is geen markering'
+        Assert-Equal 'state-not-empty' (Get-VmMarkReason -Output 'RISE-MARK {"ok":false,"reason":"state-not-empty"}') 'de reden komt uit de regel'
+        Assert-Equal '' (Get-VmMarkReason -Output 'RISE-MARK {"ok":false,"reason":"Geen code; rm -rf"}') 'een reden die geen code is, wordt niet overgenomen'
+        $markerLeaf = [regex]::Match($captureSource, "\`$script:MarkerLeaf = '(?<leaf>[^']+)'").Groups['leaf'].Value
+        Assert-Equal 'build-vm.marker' $markerLeaf 'de markering heet build-vm.marker: de controle van de test-VM zoekt dat bestand'
+
+        # Wat de preflight van het script eist (Get-PrepareCaptureContractProblem): het echte script voldoet, en elke afwijking wordt genoemd.
+        Assert-Equal 0 @(Get-PrepareCaptureContractProblem -ScriptText $captureSource).Count 'het echte Prepare-Capture.ps1 voldoet aan wat de preflight eist'
+        $sample = "param([switch] `$Apply, [ValidateSet('Capture', 'Mark')] [string] `$Phase = 'Capture')`n'RISE-MARK {""ok"":true,""marked"":true}'`n'RISE-CAPTURE {""ok"":true,""state"":""x""}'`n"
+        Assert-Equal 0 @(Get-PrepareCaptureContractProblem -ScriptText $sample).Count 'een script met de fasen voldoet'
+        foreach ($case in @(
+                @{ Text = $sample.Replace('$Phase', '$Stage'); Pattern = 'de parameter -Phase ontbreekt' },
+                @{ Text = $sample.Replace('$Apply', '$Go'); Pattern = 'de parameter -Apply ontbreekt' },
+                @{ Text = $sample.Replace("'Capture', 'Mark'", "'Capture'"); Pattern = '-Phase kent de waarde Mark niet' },
+                @{ Text = $sample.Replace("'Capture', 'Mark'", "'Mark'"); Pattern = '-Phase kent de waarde Capture niet' },
+                @{ Text = $sample.Replace('RISE-MARK', 'RISE-WAS'); Pattern = 'de resultaatregel RISE-MARK .* ontbreekt' },
+                @{ Text = $sample.Replace('RISE-CAPTURE', 'RISE-KLAAR'); Pattern = 'de resultaatregel RISE-CAPTURE .* ontbreekt' },
+                @{ Text = 'param(['; Pattern = 'parsefouten' },
+                @{ Text = ''; Pattern = 'de parameter -Apply ontbreekt' })) {
+            $found = @(Get-PrepareCaptureContractProblem -ScriptText $case.Text)
+            Assert-True (($found -join ' | ') -match $case.Pattern) "de afwijking wordt genoemd: $($case.Pattern) (gevonden: $($found -join ' | '))"
+        }
         $state = [regex]::Match($captureSource, "TargetImageState = '(?<state>[A-Z_]+)'").Groups['state'].Value
         Assert-Equal $script:VmCaptureImageState $state 'de ImageState die Prepare-Capture.ps1 afwacht is die waar de pipeline op beslist'
         Assert-True ($captureSource -match "\[string\] \`$TaskLogonType = 'Password'") 'het logontype van de taak is standaard Password'
@@ -1644,7 +1830,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
         Assert-True ([array]::IndexOf($calls, 'vm delete', $lastCreate) -gt $lastCreate) 'de bouw-VM gaat weg nadat de laatste versie is gemaakt en voor de metadata'
 
         $expectedLabels = [System.Collections.Generic.List[string]]::new()
-        foreach ($step in @($expectedSteps.Steps) + @($expectedSteps.CaptureSteps)) {
+        foreach ($step in @($expectedSteps.Steps) + @($expectedSteps.MarkSteps) + @($expectedSteps.CaptureSteps)) {
             switch ([string] $step['type']) {
                 'WindowsUpdate' { $expectedLabels.Add('windows-update, pass 1'); $expectedLabels.Add('windows-update, pass 2') }
                 'WindowsRestart' { }
@@ -1652,7 +1838,9 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
             }
         }
         $executed = @($script:Vm.Executed | Where-Object { $_ -ne 'boottijd' -and $_ -notlike 'mappen van extensies*' })
-        Assert-Equal ($expectedLabels -join ' > ') ($executed -join ' > ') 'de Run Commands volgen de stappen van het Bicep-sjabloon, daarna Prepare-Capture'
+        Assert-Equal ($expectedLabels -join ' > ') ($executed -join ' > ') 'de Run Commands volgen de stappen van het Bicep-sjabloon, daarna de fase Mark, het bouwaccount en de fase Capture van Prepare-Capture (met een eigen File-stap voor elke fase)'
+        Assert-Equal 2 @($expectedSteps.MarkSteps).Count 'de fase Mark is een File-stap en een PowerShell-stap'
+        Assert-Equal 'file-prepare-capture-mark,prepare-capture-mark,remove-build-account,file-prepare-capture,prepare-capture' ((@($expectedSteps.MarkSteps) + @($expectedSteps.CaptureSteps) | ForEach-Object { [string] $_['name'] }) -join ',') 'de volgorde van de vastlegfase: Mark (twee stappen), dan na de herstart het bouwaccount en Capture (twee stappen)'
         foreach ($tail in 'install-shell', 'build-policy', 'install-first-boot', 'lockdown') {
             Assert-True (($executed -join ' ') -match $tail.Substring(0, 5)) "de stap na de pakketten $tail draait"
         }
@@ -1672,6 +1860,10 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
         $rowHerstart = $summary.IndexOf('| herstart-voor-vastleggen |')
         Assert-True ($rowHerstart -ge 0 -and $summary -match '\| herstart-voor-vastleggen \| \d+(\.\d+)? minuten \|') 'de herstart voor het vastleggen staat als aparte regel in de tijdenlijst van de samenvatting'
         Assert-True ($rowHerstart -lt $summary.IndexOf('| extensies-voor-sysprep |') -and $summary.IndexOf('| extensies-voor-sysprep |') -lt $summary.IndexOf('| file-prepare-capture |')) 'in de volgorde van de run: de herstart, de extensies, Prepare-Capture'
+        $rowMark = $summary.IndexOf('| prepare-capture-mark |')
+        Assert-True ($summary.IndexOf('| file-prepare-capture-mark |') -gt $summary.IndexOf('| lockdown |') -and $rowMark -gt $summary.IndexOf('| file-prepare-capture-mark |') -and $rowMark -lt $rowHerstart) 'de fase Mark staat in de tijdenlijst na de lockdown en voor de herstart'
+        Assert-True ($summary -match '### Uitvoer van Prepare-Capture\.ps1, fase Mark \(laatste 25 regels' -and $summary -match '(?m)^    RISE-MARK \{"ok":true,"marked":true\}$') 'de samenvatting toont de uitvoer van de fase Mark, ook nu de run slaagde'
+        Assert-True ($summary.IndexOf('fase Mark (laatste 25 regels') -lt $summary.IndexOf('fase Capture (laatste 25 regels')) 'eerst de uitvoer van de fase Mark, dan die van de fase Capture'
         Assert-True ($summary -match '- Herstart van de bouw-VM voor het vastleggen: \d+(\.\d+)? minuten') 'en de notitie met de duur'
         Assert-True ($summary -match 'Versie in rise_exam_primary \| 2026\.12\.2 \(Succeeded\)' -and $summary -match 'Versie in rise_exam_standby \| 2026\.12\.2 \(Succeeded\)') 'beide versies'
         Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) 'geen ID''s in de samenvatting en het log'
@@ -1786,9 +1978,9 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
                 default { if ([string] $step['name'] -notin 'install-packs', 'lockdown') { $expected.Add([string] $step['name']) } }
             }
         }
-        foreach ($step in @($expectedSteps.CaptureSteps)) { $expected.Add('diagnose-' + [string] $step['name']) }
+        foreach ($step in @($expectedSteps.MarkSteps) + @($expectedSteps.CaptureSteps)) { $expected.Add('diagnose-' + [string] $step['name']) }
         $executed = @($script:Vm.Executed | Where-Object { $_ -ne 'boottijd' -and $_ -notlike 'mappen van extensies*' })
-        Assert-Equal ($expected -join ' > ') ($executed -join ' > ') 'de stappen na de fout draaien toch, daarna het opruimen van het bouwaccount en Prepare-Capture met het label diagnose'
+        Assert-Equal ($expected -join ' > ') ($executed -join ' > ') 'de stappen na de fout draaien toch, daarna de fase Mark, het opruimen van het bouwaccount en de fase Capture van Prepare-Capture met het label diagnose'
         Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
         Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create', 'sig image-version update' }).Count 'geen generalize en geen imageversie'
         Assert-Equal 0 @($script:Vm.Versions.Keys).Count 'er bestaat geen versie'
@@ -1873,6 +2065,8 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
                 default { $beforeCapture.Add([string] $step['name']) }
             }
         }
+        # De fase Mark slaagt in deze gevallen en draait voor de herstart, dus voor de stappen die hier falen.
+        foreach ($step in @($expectedSteps.MarkSteps)) { $beforeCapture.Add([string] $step['name']) }
         $cases = @(
             @{ Name = 'cp1'; Why = 'remove-build-account faalt'; Fail = @('remove-build-account'); Failed = 'remove-build-account'; Ran = @('diagnose-file-prepare-capture', 'diagnose-prepare-capture'); Later = @('diagnose-file-prepare-capture', 'diagnose-prepare-capture') },
             @{ Name = 'cp2'; Why = 'file-prepare-capture faalt'; Fail = @('file-prepare-capture'); Failed = 'file-prepare-capture'; Ran = @('remove-build-account', 'diagnose-prepare-capture'); Later = @('diagnose-prepare-capture') },
@@ -1922,7 +2116,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
 
     Invoke-ImageTest -Name 'Samenvatting: wat het bouwaccount bleek te zijn staat onder Gemeten, de wachttijd op de minimumleeftijd staat onder de tijden en de laatste 25 regels van Prepare-Capture staan er ook bij succes in, zonder ID''s' -Action {
         $guid = '00000000-0000-0000-0000-000000000202'
-        $run = Invoke-VmRun -Name 'sm1' -Option @{ CaptureLines = 40; CaptureExtra = @("sysprep bij $guid klaar", "accent $([char] 233) en spaties   ") }
+        $run = Invoke-VmRun -Name 'sm1' -Option @{ CaptureLines = 40; CaptureExtra = @("sysprep bij $guid klaar", "accent $([char] 233) en spaties   "); MarkLines = 30 }
         Assert-Equal '' $run.Error "de run slaagt (fout: '$($run.Error)')"
         $summary = $run.Summary
         Assert-True ($summary -match '### Gemeten op de bouw-VM') 'een blok Gemeten'
@@ -1935,8 +2129,8 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
         $measuredAt = $summary.IndexOf('### Gemeten op de bouw-VM')
         Assert-True ($timesAt -ge 0 -and $waitAt -gt $timesAt -and $measuredAt -gt $waitAt) 'volgorde: de tijden, de wachttijd, dan het blok Gemeten'
 
-        $heading = '### Uitvoer van Prepare-Capture.ps1 (laatste 25 regels, ook bij succes; diagnose)'
-        Assert-True ($summary.Contains($heading)) 'een blok met de uitvoer van Prepare-Capture, ook nu de run slaagde'
+        $heading = '### Uitvoer van Prepare-Capture.ps1, fase Capture (laatste 25 regels, ook bij succes; diagnose)'
+        Assert-True ($summary.Contains($heading)) 'een blok met de uitvoer van de fase Capture van Prepare-Capture, ook nu de run slaagde'
         $block = @(($summary.Substring($summary.IndexOf($heading) + $heading.Length) -split "\r?\n") | Select-Object -Skip 2)
         $outputLines = @()
         foreach ($line in $block) { if ($line.StartsWith('    ')) { $outputLines += $line.Substring(4) } else { break } }
@@ -1949,12 +2143,23 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
         Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) 'geen ID''s in de samenvatting en het log'
         Assert-True (-not $summary.Contains($guid)) 'ook dat ID uit de uitvoer van het script niet'
 
+        # De uitvoer van de fase Mark (voor de herstart): ook bij succes de laatste 25 regels, voor het blok van de fase Capture.
+        $markHeading = '### Uitvoer van Prepare-Capture.ps1, fase Mark (laatste 25 regels, ook bij succes; diagnose)'
+        Assert-True ($summary.Contains($markHeading) -and $summary.IndexOf($markHeading) -lt $summary.IndexOf($heading)) 'een blok met de uitvoer van de fase Mark, voor dat van de fase Capture'
+        $markBlock = @(($summary.Substring($summary.IndexOf($markHeading) + $markHeading.Length) -split "\r?\n") | Select-Object -Skip 2)
+        $markLines = @()
+        foreach ($line in $markBlock) { if ($line.StartsWith('    ')) { $markLines += $line.Substring(4) } else { break } }
+        Assert-Equal 25 $markLines.Count 'de fase Mark: precies 25 regels'
+        Assert-Equal 'RISE-MARK {"ok":true,"marked":true}' $markLines[-1] 'de laatste regel is die van het script zelf'
+        Assert-True ($markLines -contains 'markering regel 30' -and $markLines -contains 'markering regel 7' -and $markLines -notcontains 'markering regel 6') 'de laatste regels, niet de eerste'
+        Assert-Equal 0 @($markLines | Where-Object { $_ -match '^(RISE-BOOT |RISE-STEP |EXIT=)' }).Count 'zonder de resultaatregels van het omhulsel'
+
         # Ook een mislukte Prepare-Capture laat zijn uitvoer zien; zonder uitvoer is er geen blok.
         $run = Invoke-VmRun -Name 'sm2' -Option @{ Capture = 'notok'; CaptureLines = 3 }
         Assert-True ($run.Error -match 'RISE-CAPTURE') 'de run mislukt op het resultaat van sysprep'
         Assert-True ($run.Summary.Contains($heading) -and $run.Summary -match '(?m)^    sysprep regel 3$' -and $run.Summary -match '(?m)^    RISE-CAPTURE \{"ok":false,') 'de uitvoer staat er ook bij een mislukking'
         $run = Invoke-VmRun -Name 'sm3' -Option @{ FailLabel = @('install-packs') }
-        Assert-True (-not $run.Summary.Contains($heading)) 'een run die Prepare-Capture niet haalde, heeft geen blok'
+        Assert-True (-not $run.Summary.Contains($heading) -and -not $run.Summary.Contains($markHeading)) 'een run die Prepare-Capture niet haalde, heeft geen blok'
 
         # Wat het bouwaccount bleek te zijn: de andere uitkomsten, en een stap zonder resultaatregel.
         $unreadable = New-Session
@@ -1970,18 +2175,22 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
         }
     }
 
-    Invoke-ImageTest -Name 'Herstart voor het vastleggen: de VM wordt precies een keer herstart, direct na de laatste bouwstap en voor de verwijderrondes van de extensies, het bouwaccount en Prepare-Capture, ook in de diagnosemodus; een herstart die mislukt of de boottijd niet verandert breekt altijd af' -Action {
+    Invoke-ImageTest -Name 'Herstart voor het vastleggen: de VM wordt precies een keer herstart, direct na de laatste bouwstap en de fase Mark en voor de verwijderrondes van de extensies, het bouwaccount en Prepare-Capture, ook in de diagnosemodus; een herstart die mislukt of de boottijd niet verandert breekt altijd af' -Action {
         $lastStep = [string] @($expectedSteps.Steps)[-1]['name']
         $check = {
-            param([string] $Why, [string[]] $Later)
+            param([string] $Why, [string[]] $Mark, [string[]] $Later)
             $timeline = @(Get-FakeTimeline)
             $lastAt = [array]::LastIndexOf($timeline, $lastStep)
             Assert-True ($lastAt -ge 0) "${Why}: de laatste bouwstap ($lastStep) draaide"
-            Assert-Equal 'RESTART' $timeline[$lastAt + 1] "${Why}: direct na de laatste bouwstap volgt de herstart"
+            for ($i = 0; $i -lt $Mark.Count; $i++) {
+                Assert-Equal $Mark[$i] $timeline[$lastAt + 1 + $i] "${Why}: direct na de laatste bouwstap volgt de fase Mark ($($Mark[$i]))"
+            }
+            $restartAt = $lastAt + 1 + $Mark.Count
+            Assert-Equal 'RESTART' $timeline[$restartAt] "${Why}: direct na de fase Mark volgt de herstart"
             Assert-Equal 1 @(0..($timeline.Count - 1) | Where-Object { $_ -gt $lastAt -and $timeline[$_] -eq 'RESTART' }).Count "${Why}: na de laatste bouwstap is de VM precies een keer herstart"
-            Assert-Equal 'boottijd' $timeline[$lastAt + 2] "${Why}: daarna leest de pipeline de boottijd om de herstart te zien"
+            Assert-Equal 'boottijd' $timeline[$restartAt + 1] "${Why}: daarna leest de pipeline de boottijd om de herstart te zien"
             $position = [array]::IndexOf($timeline, 'EXT-LIST', $lastAt)
-            Assert-True ($position -gt $lastAt + 2) "${Why}: de verwijderronde van de extensies komt na de herstart"
+            Assert-True ($position -gt $restartAt + 1) "${Why}: de verwijderronde van de extensies komt na de herstart"
             foreach ($label in $Later) {
                 $next = [array]::IndexOf($timeline, $label, $position + 1)
                 Assert-True ($next -gt $position) "${Why}: $label komt daarna, in de volgorde van de vastlegfase"
@@ -1991,16 +2200,16 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
 
         $run = Invoke-VmRun -Name 'rs1'
         Assert-Equal '' $run.Error "de build slaagt (fout: '$($run.Error)')"
-        & $check 'een hele run' @('remove-build-account', 'file-prepare-capture', 'prepare-capture', 'EXT-LIST', 'DEALLOCATE', 'GENERALIZE')
+        & $check 'een hele run' @('file-prepare-capture-mark', 'prepare-capture-mark') @('remove-build-account', 'file-prepare-capture', 'prepare-capture', 'EXT-LIST', 'DEALLOCATE', 'GENERALIZE')
 
         $run = Invoke-VmRun -Name 'rs2' -Config $diagnoseConfig -Option @{ FailLabel = @('install-packs') }
         Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): install-packs\.') "de diagnose na een stapfout eindigt als mislukt (fout: '$($run.Error)')"
-        & $check 'diagnose na een stapfout' @('diagnose-remove-build-account', 'diagnose-file-prepare-capture', 'diagnose-prepare-capture', 'EXT-LIST')
+        & $check 'diagnose na een stapfout' @('diagnose-file-prepare-capture-mark', 'diagnose-prepare-capture-mark') @('diagnose-remove-build-account', 'diagnose-file-prepare-capture', 'diagnose-prepare-capture', 'EXT-LIST')
         Assert-True ($run.Summary -match '\| herstart-voor-vastleggen \| \d+(\.\d+)? minuten \|') 'ook dan staat de herstart in de tijdenlijst van de samenvatting'
 
         $run = Invoke-VmRun -Name 'rs3' -Config $diagnoseConfig -Option @{ FailLabel = @('remove-build-account') }
         Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): remove-build-account\.') "de diagnose in de vastlegfase eindigt als mislukt (fout: '$($run.Error)')"
-        & $check 'diagnose in de vastlegfase' @('remove-build-account', 'diagnose-file-prepare-capture', 'diagnose-prepare-capture', 'EXT-LIST')
+        & $check 'diagnose in de vastlegfase' @('file-prepare-capture-mark', 'prepare-capture-mark') @('remove-build-account', 'diagnose-file-prepare-capture', 'diagnose-prepare-capture', 'EXT-LIST')
         Assert-True ($script:Vm.Executed -contains 'diagnose-prepare-capture') 'de diagnosestappen van de vastlegfase draaien na de herstart'
 
         # Een herstart die mislukt: een fout van de omgeving, ook in de diagnosemodus. Er draait niets meer van de vastlegfase.
@@ -2019,7 +2228,8 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
             Assert-True ($restartAt -gt [array]::LastIndexOf($timeline, $lastStep)) "$($case.Why): de herstart is geprobeerd na de laatste bouwstap"
             $afterRestart = if ($restartAt -lt $timeline.Count - 1) { @($timeline[($restartAt + 1)..($timeline.Count - 1)]) } else { @() }
             Assert-Equal 0 @($afterRestart | Where-Object { $_ -ne 'boottijd' }).Count "$($case.Why): daarna gebeurt er niets meer van de vastlegfase (geen extensies, geen bouwaccount, geen Prepare-Capture), alleen het lezen van de boottijd"
-            Assert-True (@($script:Vm.Executed | Where-Object { $_ -in 'remove-build-account', 'file-prepare-capture', 'prepare-capture' -or $_ -like 'diagnose-*' }).Count -eq 0) "$($case.Why): geen stap van de vastlegfase draaide"
+            Assert-True (@($script:Vm.Executed | Where-Object { ($_ -in 'remove-build-account', 'file-prepare-capture', 'prepare-capture' -or $_ -like 'diagnose-*') -and $_ -notlike '*-mark' }).Count -eq 0) "$($case.Why): geen stap van de fase Capture draaide (de fase Mark draaide wel, voor de herstart)"
+            Assert-True ($script:Vm.Executed -contains $(if ($case.Name -eq 'rs6') { 'diagnose-prepare-capture-mark' } else { 'prepare-capture-mark' })) "$($case.Why): de fase Mark draaide voor de herstart die mislukte"
             Assert-Equal 0 $script:Vm.DeallocateCalls "$($case.Why): geen deallocate"
             Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create' }).Count "$($case.Why): geen generalize en geen versie"
             Assert-True (-not $script:Vm.Exists) "$($case.Why): de bouw-VM is verwijderd"
@@ -2057,6 +2267,11 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
             $smokePreflight = Invoke-Capture -Action { Invoke-ImageBuildPreflight -Context (New-VmContext -Config 'image/config/rise-smoke.json' -Directory 'p3') }
             Assert-Equal '' $smokePreflight.Error "een rooktest zonder Windows Update heeft Update-Windows.ps1 niet nodig (fout: '$($smokePreflight.Error)')"
             Assert-True ($smokePreflight.Output -match 'Windows Update staat uit') 'en de preflight zegt dat Windows Update uit staat'
+            # Een Prepare-Capture.ps1 die de fasen niet kent (hier zonder de parameter -Phase) stopt de preflight, voor er iets in Azure is gemaakt.
+            [IO.File]::WriteAllText($capture, $captureText.Replace('$Phase', '$Stage'))
+            $run = Invoke-VmRun -Name 'p4'
+            Assert-True ($run.Error -match 'Prepare-Capture\.ps1 past niet bij de pipeline: de parameter -Phase ontbreekt') "een Prepare-Capture.ps1 zonder -Phase stopt de preflight (fout: '$($run.Error)')"
+            Assert-Equal 0 @($script:Calls).Count 'en er is niets naar Azure gegaan'
         }
         finally {
             [IO.File]::WriteAllText($update, $updateText)
