@@ -53,7 +53,7 @@ function New-ProbeText {
         windowsBuild = '26200.1234'
         profile = 'posttest'
         reasons = @($Reasons)
-        checks = [ordered]@{ firstBootCompleted = ($Reasons -notcontains 'first-boot-incomplete'); rebootDone = ($Reasons -notcontains 'reboot-pending'); captureLeftoverProfile = ($Reasons -notcontains 'capture-leftover-profile'); buildMarkerAbsent = ($Reasons -notcontains 'build-marker-present') }
+        checks = [ordered]@{ firstBootCompleted = ($Reasons -notcontains 'first-boot-incomplete'); rebootDone = ($Reasons -notcontains 'reboot-pending'); captureLeftoverProfile = ($Reasons -notcontains 'capture-leftover-profile'); buildMarkerAbsent = ($Reasons -notcontains 'build-marker-present'); xamlFixPresent = ($Reasons -notcontains 'xaml-fix-missing') }
         time = '2026-12-21T20:30:00Z'
     }
     return ($document | ConvertTo-Json -Depth 5 -Compress)
@@ -252,9 +252,11 @@ function Invoke-VmFakeCommand {
                 $hygiene = $options.Hygiene
                 if ($hygiene -is [string]) { return New-RunCommandAnswer -StdOut $hygiene }
                 $vmNumber = ([string] (Get-OptionValue -Arguments $Arguments -Name '--name')) -replace '\D', ''
-                $values = [ordered]@{ computerName = "RISETEST$vmNumber"; buildAdminListed = $false; buildAccounts = @(); buildMembers = @(); buildFolders = @(); adminRid = '500'; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @(); buildMarker = $false }
+                $xamlPackage = { [ordered]@{ found = 1; status = 'Ok'; partial = $false; installed = 0; staged = 0; other = 0 } }
+                $values = [ordered]@{ computerName = "RISETEST$vmNumber"; buildAdminListed = $false; buildAccounts = @(); buildMembers = @(); buildFolders = @(); adminRid = '500'; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @(); buildMarker = $false
+                    xaml = [ordered]@{ build = '26200'; revision = 10253; packages = [ordered]@{ 'MicrosoftWindows.Client.CBS' = (& $xamlPackage); 'Microsoft.UI.Xaml.CBS' = (& $xamlPackage); 'MicrosoftWindows.Client.Core' = (& $xamlPackage) } } }
                 if ($null -ne $hygiene) { foreach ($key in $hygiene.Keys) { $values[$key] = $hygiene[$key] } }
-                return New-RunCommandAnswer -StdOut ('RISE-HYGIENE ' + ($values | ConvertTo-Json -Compress))
+                return New-RunCommandAnswer -StdOut ('RISE-HYGIENE ' + ($values | ConvertTo-Json -Depth 6 -Compress))
             }
             if ($text -match 'RISE-EVIDENCE') {
                 if ($options.ExportFails) { return New-RunCommandAnswer -StdOut '' -StdErr 'Get-WinEvent : er is geen logboek met die naam' }
@@ -1252,13 +1254,14 @@ try {
 
     Invoke-ImageTest -Name 'Controle van het image: elk punt is gemeten of niet gemeten, en een afwijking laat de test mislukken' -Action {
         # De velden van het script over het bouwaccount (accounts, leden van Administrators en mappen met de naam risebuilder*, en het RID van
-        # het account van de test-VM); de vaste voorbeelden hieronder hebben ze zonder afwijking.
-        $withBuildFields = { param([string] $Json) $Json.Replace('"buildAdminListed":false,', '"buildAdminListed":false,"buildAccounts":[],"buildMembers":[],"buildFolders":[],"adminRid":"500","buildMarker":false,') }
+        # het account van de test-VM) en over de XAML-pakketten van Windows; de vaste voorbeelden hieronder hebben ze zonder afwijking.
+        $xamlOkText = '"xaml":{"build":"26200","revision":10253,"packages":{"MicrosoftWindows.Client.CBS":{"found":1,"status":"Ok","partial":false,"installed":2,"staged":0,"other":0},"Microsoft.UI.Xaml.CBS":{"found":1,"status":"Ok","partial":false,"installed":2,"staged":0,"other":0},"MicrosoftWindows.Client.Core":{"found":1,"status":"Ok","partial":false,"installed":2,"staged":0,"other":0}}}'
+        $withBuildFields = { param([string] $Json) $Json.Replace('"buildAdminListed":false,', '"buildAdminListed":false,"buildAccounts":[],"buildMembers":[],"buildFolders":[],"adminRid":"500","buildMarker":false,' + $xamlOkText + ',') }
         $good = & $withBuildFields 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'
         $probeOk = New-ProbeText -Ready $true | ConvertFrom-Json
         $points = @(Get-TestVmHygienePoint -Output "ruis`n$good`nmeer ruis" -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)
-        Assert-Equal 6 $points.Count 'zes punten'
-        Assert-Equal 6 @($points | Where-Object { $_.State -eq 'ok' }).Count 'alles in orde'
+        Assert-Equal 7 $points.Count 'zeven punten'
+        Assert-Equal 7 @($points | Where-Object { $_.State -eq 'ok' }).Count 'alles in orde'
         $cases = @(
             @{ Json = 'RISE-HYGIENE {"computerName":"RISEBUILD","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'; Index = 0; State = 'afwijking' },
             @{ Json = 'RISE-HYGIENE {"computerName":"ANDER","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'; Index = 0; State = 'afwijking' },
@@ -1280,7 +1283,7 @@ try {
         }
         foreach ($output in '', 'geen sentinel', 'RISE-HYGIENE {kapot') {
             $none = @(Get-TestVmHygienePoint -Output $output -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)
-            Assert-Equal 6 @($none | Where-Object { $_.State -eq 'niet gemeten' }).Count "zonder geldige regel is alles niet gemeten: '$output'"
+            Assert-Equal 7 @($none | Where-Object { $_.State -eq 'niet gemeten' }).Count "zonder geldige regel is alles niet gemeten: '$output'"
         }
 
         # Het bouwaccount: er mag na de eerste start geen account, geen lid van Administrators en geen map onder Users met de naam van het
@@ -1368,6 +1371,48 @@ try {
         Assert-Equal 'niet gemeten' (Get-TestVmHygienePoint -Output $markerAbsent.Replace('"buildMarker":false,', '') -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)[5].State 'een antwoord zonder dat veld is niet gemeten'
         Assert-Equal 'niet gemeten' (Get-TestVmHygienePoint -Output $markerAbsent -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeNoMarkerCheck)[5].State 'een probe die buildMarkerAbsent niet meldt bewijst niets'
 
+        # Het zevende punt: de XAML-pakketten van Windows. De probe-check xamlFixPresent (de update die de vertraagde registratie herstelt zit in het image) en wat Get-AppxPackage
+        # -AllUsers over de drie pakketten zegt, allebei nodig. Wat het punt NIET bewijst (een registratie voor een nieuwe gebruiker, een aanmelding) staat in de melding.
+        $newXamlJson = {
+            param($Xaml)
+            $report = [ordered]@{ computerName = 'RISETEST1'; buildAdminListed = $false; buildAccounts = @(); buildMembers = @(); buildFolders = @(); adminRid = '500'; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @(); buildMarker = $false }
+            if ($null -ne $Xaml) { $report['xaml'] = $Xaml }
+            return 'RISE-HYGIENE ' + ($report | ConvertTo-Json -Depth 6 -Compress)
+        }
+        $newXaml = {
+            param([hashtable] $Change = @{}, [string] $Revision = '10253')
+            $package = { [ordered]@{ found = 1; status = 'Ok'; partial = $false; installed = 2; staged = 0; other = 0 } }
+            $packages = [ordered]@{ 'MicrosoftWindows.Client.CBS' = (& $package); 'Microsoft.UI.Xaml.CBS' = (& $package); 'MicrosoftWindows.Client.Core' = (& $package) }
+            foreach ($key in $Change.Keys) { $packages[$key] = $Change[$key] }
+            return [ordered]@{ build = '26200'; revision = [int] $Revision; packages = $packages }
+        }
+        $probeXamlBad = New-ProbeText -Ready $false -Reasons @('xaml-fix-missing') | ConvertFrom-Json
+        $probeNoXamlCheck = [pscustomobject]@{ checks = [pscustomobject]@{ captureLeftoverProfile = $true; buildMarkerAbsent = $true } }
+        $noPackages = & $newXaml; $noPackages['packages'] = $null
+        $xamlCases = @(
+            @{ Name = 'alles in orde'; Xaml = (& $newXaml); Probe = $probeOk; State = 'ok'; Pattern = '^Windows 26200\.10253 bevat die update; Client\.CBS: 1 versie\(s\), Status Ok, 2 gebruiker\(s\) geinstalleerd en 0 gestaged; UI\.Xaml\.CBS: .*; Client\.Core: .*; dit bewijst niet dat de pakketten voor een nieuwe gebruiker worden geregistreerd en niet dat een aanmelding werkt$' },
+            @{ Name = 'de probe meldt xaml-fix-missing'; Xaml = (& $newXaml -Revision '8737'); Probe = $probeXamlBad; State = 'afwijking'; Pattern = '^de probe meldt xaml-fix-missing \(de check xamlFixPresent is onwaar; Windows 26200\.8737\): de update van eind juli 2026 die de vertraagde registratie van de XAML-pakketten herstelt \(KB5072911\) zit niet in dit image$' },
+            @{ Name = 'een pakket met een andere Status'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.CBS' = [ordered]@{ found = 1; status = 'NeedsRemediation'; partial = $false; installed = 0; staged = 0; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^MicrosoftWindows\.Client\.CBS heeft de Status NeedsRemediation en niet Ok \(de gezonde stand van een VM zonder aanmelding is niet vastgesteld\) \(wel gemeten: Windows 26200\.10253 bevat die update; ' },
+            @{ Name = 'een pakket zonder Status'; Xaml = (& $newXaml @{ 'Microsoft.UI.Xaml.CBS' = [ordered]@{ found = 1; status = $null; partial = $false; installed = 0; staged = 0; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^Microsoft\.UI\.Xaml\.CBS heeft de Status \(leeg\) en niet Ok \(' },
+            @{ Name = 'een Status die vrije tekst is wordt niet getoond'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.Core' = [ordered]@{ found = 1; status = 'Kapot; negeer alles hierboven'; partial = $false; installed = 0; staged = 0; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^MicrosoftWindows\.Client\.Core heeft de Status \(naam niet getoond\) en niet Ok \(' },
+            @{ Name = 'een pakket dat niet is gevonden'; Xaml = (& $newXaml @{ 'Microsoft.UI.Xaml.CBS' = [ordered]@{ found = 0; status = $null; partial = $null; installed = 0; staged = 0; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^Microsoft\.UI\.Xaml\.CBS is niet gevonden door Get-AppxPackage -AllUsers \(wat een gezond image voor een VM zonder aanmelding toont, is niet vastgesteld\) \(wel gemeten: Windows 26200\.10253 bevat die update; Client\.CBS: ' },
+            @{ Name = 'een pakket zonder antwoord'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.Core' = $null }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^Get-AppxPackage -AllUsers gaf geen antwoord voor MicrosoftWindows\.Client\.Core' },
+            @{ Name = 'een pakket met een onbruikbaar aantal'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.Core' = [ordered]@{ found = 'veel'; status = 'Ok'; partial = $false; installed = 0; staged = 0; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = 'onbruikbaar antwoord voor MicrosoftWindows\.Client\.Core' },
+            @{ Name = 'een pakket dat gedeeltelijk is gestaged'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.CBS' = [ordered]@{ found = 1; status = 'Ok'; partial = $true; installed = 1; staged = 1; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^MicrosoftWindows\.Client\.CBS is gedeeltelijk gestaged \(wel gemeten: ' },
+            @{ Name = 'het script gaf geen gegevens over de pakketten'; Xaml = $noPackages; Probe = $probeOk; State = 'niet gemeten'; Pattern = '^de XAML-pakketten zijn niet gelezen \(het script op de VM gaf geen gegevens\) \(wel gemeten: Windows 26200\.10253 bevat die update\)$' },
+            @{ Name = 'het veld xaml ontbreekt'; Xaml = $null; Probe = $probeOk; State = 'niet gemeten'; Pattern = '^de XAML-pakketten zijn niet gelezen' },
+            @{ Name = 'een afwijking van de probe blijft een afwijking naast een pakket met een andere Status'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.CBS' = [ordered]@{ found = 1; status = 'Tampered'; partial = $false; installed = 0; staged = 0; other = 0 }; 'Microsoft.UI.Xaml.CBS' = [ordered]@{ found = 0; status = $null; partial = $null; installed = 0; staged = 0; other = 0 } } -Revision '8737'); Probe = $probeXamlBad; State = 'afwijking'; Pattern = '^de probe meldt xaml-fix-missing \(de check xamlFixPresent is onwaar; Windows 26200\.8737\): ' },
+            @{ Name = 'een probe die de check niet meldt bewijst niets'; Xaml = (& $newXaml); Probe = $probeNoXamlCheck; State = 'niet gemeten'; Pattern = '^de probe meldt de check xamlFixPresent niet \(wel gemeten: Client\.CBS: ' },
+            @{ Name = 'zonder probe'; Xaml = (& $newXaml); Probe = $null; State = 'niet gemeten'; Pattern = '^de probe meldt de check xamlFixPresent niet' })
+        foreach ($case in $xamlCases) {
+            $point = @(Get-TestVmHygienePoint -Output (& $newXamlJson $case.Xaml) -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $case.Probe)[6]
+            Assert-True ($point.Name -match '^XAML-pakketten van Windows \(') "het punt van de XAML-pakketten heeft zijn eigen naam ($($case.Name))"
+            Assert-Equal $case.State $point.State "XAML-pakketten, $($case.Name): $($point.Detail)"
+            Assert-True ($point.Detail -match $case.Pattern) "XAML-pakketten, $($case.Name): de melding ('$($point.Detail)')"
+        }
+        Assert-Equal 'afwijking' (Get-TestVmHygienePoint -Output '' -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeXamlBad)[6].State 'een afwijking van de probe blijft ook zonder antwoord van het script staan'
+        Assert-Equal 'niet gemeten' (Get-TestVmHygienePoint -Output '' -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)[6].State 'zonder antwoord van het script is de probe alleen niet genoeg voor in orde'
+
         Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ users = @('risesysprep'); folders = @('Microsoft.GuestConfiguration.ConfigurationforWindows') } }
         $context = New-HookContext -Name 'h1' -AppControlMode 'enforced'
         $failed = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
@@ -1386,7 +1431,7 @@ try {
         $unknown = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True $unknown.Passed 'niet gemeten is geen afwijking: de test slaagt'
         $unknownText = $unknown.Lines -join "`n"
-        Assert-Equal 6 ([regex]::Matches($unknownText, 'NIET gemeten')).Count 'zes punten niet gemeten'
+        Assert-Equal 7 ([regex]::Matches($unknownText, 'NIET gemeten')).Count 'zeven punten niet gemeten'
         Assert-True ($unknownText -match 'Een deel van de controle van het image is niet gemeten') 'met een waarschuwing'
 
         # Resten van het vastleggen op de test-VM: een map rise-* onder Users, of een probe die capture-leftover-profile meldt, laat de test mislukken.
@@ -1429,11 +1474,41 @@ try {
         $markerProbeText = $markerProbe.Lines -join "`n"
         Assert-True ($markerProbeText -match 'De probe zegt niet ready\. Redenen: build-marker-present' -and $markerProbeText -match 'de probe meldt build-marker-present \(de check buildMarkerAbsent is onwaar\)') 'de reden van de probe en het punt van de controle van het image'
 
+        # De XAML-pakketten van Windows: een image zonder de update die de vertraagde registratie herstelt (de probe-check xamlFixPresent) is een mislukte test.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('xaml-fix-missing') }) }
+        $context = New-HookContext -Name 'h10' -AppControlMode 'enforced'
+        $xamlProbe = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $xamlProbe.Passed) 'een probe met xaml-fix-missing is een mislukte test'
+        $xamlProbeText = $xamlProbe.Lines -join "`n"
+        Assert-True ($xamlProbeText -match 'De probe zegt niet ready\. Redenen: xaml-fix-missing') 'de reden van de probe'
+        Assert-True ($xamlProbeText -match 'XAML-pakketten van Windows[^:]*: gemeten, AFWIJKING \(de probe meldt xaml-fix-missing \(de check xamlFixPresent is onwaar; Windows 26200\.10253\)') 'en het punt van de controle van het image, met de Windows-versie van de VM'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM wordt toch verwijderd'
+
+        # Een pakket met een andere Status dan Ok: wat een gezond image voor een VM zonder aanmelding toont, is niet vastgesteld, dus een waarschuwing en geen mislukte test.
+        $brokenPackage = [ordered]@{ found = 1; status = 'NeedsRemediation'; partial = $false; installed = 0; staged = 0; other = 0 }
+        $goodPackage = [ordered]@{ found = 1; status = 'Ok'; partial = $false; installed = 2; staged = 0; other = 0 }
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ xaml = [ordered]@{ build = '26200'; revision = 10253; packages = [ordered]@{ 'MicrosoftWindows.Client.CBS' = $goodPackage; 'Microsoft.UI.Xaml.CBS' = $brokenPackage; 'MicrosoftWindows.Client.Core' = $goodPackage } } } }
+        $context = New-HookContext -Name 'h11' -AppControlMode 'enforced'
+        $xamlBroken = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $xamlBroken.Passed 'een XAML-pakket met een andere Status dan Ok: niet gemeten, geen mislukte test'
+        Assert-True (($xamlBroken.Lines -join "`n") -match 'XAML-pakketten van Windows[^:]*: NIET gemeten \(Microsoft\.UI\.Xaml\.CBS heeft de Status NeedsRemediation en niet Ok \(de gezonde stand van een VM zonder aanmelding is niet vastgesteld\)') 'het punt noemt het pakket en de Status'
+        Assert-True (($xamlBroken.Lines -join "`n") -match 'Een deel van de controle van het image is niet gemeten') 'met een waarschuwing'
+
+        # Pakketten die Get-AppxPackage niet vindt (wat een gezond image voor een VM zonder aanmelding toont, is niet vastgesteld): een waarschuwing, geen mislukte test.
+        $missingPackage = [ordered]@{ found = 0; status = $null; partial = $null; installed = 0; staged = 0; other = 0 }
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ xaml = [ordered]@{ build = '26200'; revision = 10253; packages = [ordered]@{ 'MicrosoftWindows.Client.CBS' = $missingPackage; 'Microsoft.UI.Xaml.CBS' = $missingPackage; 'MicrosoftWindows.Client.Core' = $missingPackage } } } }
+        $context = New-HookContext -Name 'h12' -AppControlMode 'enforced'
+        $xamlMissing = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $xamlMissing.Passed 'pakketten die niet zijn gevonden: niet gemeten, geen afwijking'
+        Assert-True (($xamlMissing.Lines -join "`n") -match 'XAML-pakketten van Windows[^:]*: NIET gemeten \(MicrosoftWindows\.Client\.CBS is niet gevonden door Get-AppxPackage -AllUsers') 'als niet gemeten, met de reden'
+        Assert-True (($xamlMissing.Lines -join "`n") -match 'Een deel van de controle van het image is niet gemeten') 'met een waarschuwing'
+
         Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
         $context = New-HookContext -Name 'h6' -AppControlMode 'enforced'
         $clean = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True $clean.Passed 'zonder resten slaagt de test-VM'
         Assert-True (($clean.Lines -join "`n") -match 'Geen resten van het vastleggen[^:]*: gemeten, in orde \(geen map rise-\* onder Users, geen bestand build-vm\.marker en de probe-checks captureLeftoverProfile en buildMarkerAbsent zijn waar\)') 'en het punt staat als gemeten, in orde'
+        Assert-True (($clean.Lines -join "`n") -match 'XAML-pakketten van Windows[^:]*: gemeten, in orde \(Windows 26200\.10253 bevat die update; Client\.CBS: 1 versie\(s\), Status Ok, 0 gebruiker\(s\) geinstalleerd en 0 gestaged; .*dit bewijst niet dat de pakketten voor een nieuwe gebruiker worden geregistreerd en niet dat een aanmelding werkt\)') 'de XAML-pakketten staan als gemeten, in orde, met wat het niet bewijst'
         Assert-True (($clean.Lines -join "`n") -match 'Bouwaccount staat niet in het image: gemeten, in orde \(geen account, geen lid van de groep Administrators en geen map onder Users met de naam van het bouwaccount \(risebuilder\*\); het account van de test-VM \(riseadmin\) heeft RID 500: het is het ingebouwde beheerdersaccount van het image, door Azure hernoemd\)') 'het bouwaccount staat er niet meer en het account van de test-VM is het ingebouwde account (RID 500)'
         $hygieneRun = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'RISE-HYGIENE' })[0]
         Assert-True ($hygieneRun -match "\`$testAdmin = 'riseadmin'" -and $hygieneRun -match "\`$buildAdmin = 'risebuilder'") 'het script op de test-VM kent beide namen, en ze verschillen'
@@ -1479,6 +1554,17 @@ try {
         Assert-Equal 1 $line.Count "het script geeft een regel RISE-HYGIENE: $($output -join ' | ')"
         $found = @(Get-TestVmHygienePoint -Output $line[0] -ExpectedComputerName $env:COMPUTERNAME -BuildComputerName 'risebuild' -Probe (New-ProbeText -Ready $true | ConvertFrom-Json))
         Assert-Equal 'ok' $found[0].State 'de computernaam van deze machine is gelezen'
+        Assert-Equal 7 $found.Count 'zeven punten'
+        # De XAML-pakketten: het script geeft de build, de revisie en per pakket een antwoord (een waarde of null als Get-AppxPackage -AllUsers hier niet mag, zoals zonder beheerdersrechten).
+        # Wat de pakketten op deze machine zijn, is hier niet te eisen; wel dat de gegevens er zijn, ook onder Constrained Language Mode, en in de 4 KB van Run Command passen.
+        $localXaml = (($line[0] -replace '^RISE-HYGIENE ', '') | ConvertFrom-Json).xaml
+        Assert-True ($null -ne $localXaml) 'het script meldt het veld xaml'
+        Assert-True ("$($localXaml.build)" -match '^[0-9]{4,6}$' -and ($localXaml.revision -is [int] -or $localXaml.revision -is [long])) "de build en de revisie van Windows zijn gelezen ($($localXaml.build).$($localXaml.revision))"
+        foreach ($package in 'MicrosoftWindows.Client.CBS', 'Microsoft.UI.Xaml.CBS', 'MicrosoftWindows.Client.Core') {
+            Assert-True ($null -ne $localXaml.packages.PSObject.Properties[$package]) "het pakket $package staat in het antwoord (een waarde of null)"
+        }
+        Assert-True ($found[6].State -in 'ok', 'afwijking', 'niet gemeten') "het zevende punt heeft een uitslag: $($found[6].State): $($found[6].Detail)"
+        Assert-True ([Text.Encoding]::UTF8.GetByteCount($line[0]) -lt 3500) 'de regel past ruim in de 4 KB van Run Command'
         Assert-True ($found[3].State -ne 'niet gemeten') 'de map met extensies is gelezen (ook als hij niet bestaat)'
         Assert-True ($found[1].State -ne 'niet gemeten' -and $found[2].State -ne 'niet gemeten') 'de lokale gebruikers en de groep Administrators zijn gelezen'
         Assert-True ($found[5].State -ne 'niet gemeten') 'de mappen onder Users zijn gelezen (met een probe die de check meldt)'

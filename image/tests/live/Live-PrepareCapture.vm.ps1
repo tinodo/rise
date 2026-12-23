@@ -24,6 +24,8 @@ Assert-LiveEnvironment
 #   6. De diagnose van de aanmelding met de echte providers (het ingebouwde beheerdersaccount op SID, accountvlaggen, leden van Administrators,
 #      auditpol, het Security-log, de LSA- en DeviceGuard-waarden, de gegevens van de taak) en het logboek van de Taakplanner dat tijdelijk
 #      aan gaat en daarna terug op de oorspronkelijke stand, met de gebeurtenissen van een onschuldige taak als SYSTEM.
+#   7. De registratie van de drie XAML-pakketten van Windows, alleen als METING (Measure-XamlRegistration): wat SYSTEM ziet en wat er voor een nieuw tijdelijk
+#      account gebeurt dat via het pad van StartProcess een proces start. Geen eis, want wat een gezonde machine toont, is niet vastgesteld.
 # De functies en de $script:-waarden komen uit het script zelf (de parser leest ze eruit), dus de toets draait de code die op de
 # VM draait. Wat hij meet, staat in de uitvoer (regels METING); de README noemt het onder 'Wat niet is gemeten'.
 $captureScript = Join-Path (Get-ImageRoot) 'build\vm\Prepare-Capture.ps1'
@@ -784,6 +786,212 @@ function Measure-ProductionCapture {
         # Wat een mislukte toets achterlaat, gaat toch weg: het account en de taak van deze run.
         try { if (@(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $AccountName }).Count -gt 0) { Remove-LocalUser -Name $AccountName -ErrorAction SilentlyContinue; Add-Fact 'forcedCleanup' 'account' } } catch { $null = $_ }
         try { if ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue; Add-Fact 'forcedCleanup' 'taak' } } catch { $null = $_ }
+    }
+}
+
+# Meet de registratie van de drie XAML-pakketten van Windows (MicrosoftWindows.Client.CBS, Microsoft.UI.Xaml.CBS en MicrosoftWindows.Client.Core) vanuit SYSTEM, zoals Run Command:
+#   1. wat Get-AppxPackage -AllUsers van de pakketten zegt (versie, Status, IsPartiallyStaged, NonRemovable, SignatureKind en hoeveel gebruikers ze hebben geinstalleerd of gestaged, zonder SID's)
+#      en wat Get-AppxProvisionedPackage -Online zegt;
+#   2. wat er met de registratie gebeurt voor een nieuw tijdelijk account dat met het pad van de strategie StartProcess (LogonUser, LoadUserProfile, CreateEnvironmentBlock en
+#      CreateProcessAsUser) een proces start dat 16 seconden lang vraagt welke van de drie pakketten voor zijn eigen profiel zijn geregistreerd (Get-AppxPackage -Name), en wat
+#      Get-AppxPackage -AllUsers daarna van dat account zegt;
+#   3. de gebeurtenissen van de AppX-deployment-server sinds het begin van de meting die een van de pakketten noemen (ID en een korte tekst, zonder GUID's en SID's).
+# Dit is een METING, geen eis: wat een gezonde machine toont, is niet vastgesteld, en de runner is Windows Server 2025 en geen Windows 11. Schrijft regels RESULT <id> <sleutel>=<waarde>
+# en METING. Gooit nooit.
+function Measure-XamlRegistration {
+    param([string] $Id, [string] $Directory)
+    $AccountName = 'rise-xm-' + $Id.ToLowerInvariant()
+    $full = $env:COMPUTERNAME + '\' + $AccountName
+    $names = @('MicrosoftWindows.Client.CBS', 'Microsoft.UI.Xaml.CBS', 'MicrosoftWindows.Client.Core')
+    $short = @{ 'MicrosoftWindows.Client.CBS' = 'ClientCBS'; 'Microsoft.UI.Xaml.CBS' = 'XamlCBS'; 'MicrosoftWindows.Client.Core' = 'ClientCore' }
+    $tempSecret = ''
+    $accountSid = ''
+    $startedAt = Get-Date
+    function Add-Fact {
+        param([string] $Key, $Value)
+        $text = [string] $Value
+        if ($tempSecret) { $text = $text.Replace($tempSecret, '***') }
+        Write-Meting ('RESULT ' + $Id + ' ' + $Key + '=' + ($text -replace '\s+', ' '))
+    }
+    function Add-PackageFacts {
+        param([string] $Prefix)
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $all = @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $names -contains $_.Name })
+            Add-Fact ($Prefix + '.seconds') ([int] $watch.Elapsed.TotalSeconds)
+            foreach ($name in $names) {
+                $key = $Prefix + '.' + $short[$name]
+                $items = @($all | Where-Object { $_.Name -eq $name })
+                Add-Fact ($key + '.found') $items.Count
+                if ($items.Count -eq 0) { continue }
+                $item = $items[0]
+                Add-Fact ($key + '.version') (Get-Prop $item 'Version')
+                Add-Fact ($key + '.status') (Get-Prop $item 'Status')
+                Add-Fact ($key + '.partial') (Get-Prop $item 'IsPartiallyStaged')
+                Add-Fact ($key + '.nonRemovable') (Get-Prop $item 'NonRemovable')
+                Add-Fact ($key + '.signatureKind') (Get-Prop $item 'SignatureKind')
+                $users = New-Object System.Collections.Generic.List[string]
+                foreach ($entry in $items) {
+                    $infoProperty = $entry.PSObject.Properties['PackageUserInformation']
+                    $infoItems = @()
+                    if ($null -ne $infoProperty -and $null -ne $infoProperty.Value) { $infoItems = @($infoProperty.Value) }
+                    foreach ($user in $infoItems) {
+                        # De SID en de InstallState uit de eigenschappen, en als het object die niet geeft uit de tekst ("SID[naam]: Installed").
+                        $sidText = ''
+                        $stateText = ''
+                        $sidProperty = $user.PSObject.Properties['UserSecurityId']
+                        if ($null -ne $sidProperty -and $null -ne $sidProperty.Value) { $sidText = [string] (Get-Prop $sidProperty.Value 'Sid') }
+                        $stateProperty = $user.PSObject.Properties['InstallState']
+                        if ($null -ne $stateProperty) { $stateText = [string] $stateProperty.Value }
+                        $entryText = [string] $user
+                        if ($users.Count -eq 0) { Add-Fact ($key + '.sample') ([regex]::Replace($entryText, 'S-1-[0-9-]+', '<sid>')) }
+                        if ($sidText -notmatch '^S-1-[0-9-]+$') {
+                            $sidMatch = [regex]::Match($entryText, 'S-1-[0-9-]+')
+                            $sidText = ''
+                            if ($sidMatch.Success) { $sidText = $sidMatch.Value }
+                        }
+                        if (-not $stateText) {
+                            $stateMatch = [regex]::Match($entryText, ':\s*([A-Za-z]+)\s*$')
+                            if ($stateMatch.Success) { $stateText = $stateMatch.Groups[1].Value }
+                        }
+                        $kind = 'other'
+                        if ($sidText -eq 'S-1-5-18') { $kind = 'system' }
+                        elseif ($accountSid -and $sidText -eq $accountSid) { $kind = 'temp' }
+                        [void] $users.Add($kind + ':' + $stateText)
+                    }
+                }
+                Add-Fact ($key + '.users') ($users -join ',')
+            }
+        }
+        catch {
+            Add-Fact ($Prefix + '.error') (([string] $_.Exception.Message) -replace '\s+', ' ')
+        }
+    }
+    Write-Meting ('METING: [' + $Id + '] de XAML-pakketten op deze machine, vanuit ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+    $script:Lines.Clear()
+    $p = New-DefaultProvider
+    $tempSecret = New-RandomPassword
+    [void] $script:Secrets.Add($tempSecret)
+    $icacls = Join-Path $env:WINDIR 'System32\icacls.exe'
+    $procId = 0
+    try {
+        $version = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        Add-Fact 'windows' ([string] $version.CurrentBuildNumber + '.' + [string] $version.UBR + ' ' + [string] $version.ProductName)
+        Add-PackageFacts 'before'
+        try {
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
+            Add-Fact 'provisioned.count' $provisioned.Count
+            Add-Fact 'provisioned.seconds' ([int] $watch.Elapsed.TotalSeconds)
+            foreach ($name in $names) { Add-Fact ('provisioned.' + $short[$name]) (@($provisioned | Where-Object { $_.DisplayName -eq $name }).Count) }
+        }
+        catch { Add-Fact 'provisioned.error' (([string] $_.Exception.Message) -replace '\s+', ' ') }
+
+        [void] (Remove-TempAccount -P $p)
+        $script:Lines.Clear()
+        & $p['CreateAccount'] $AccountName $tempSecret
+        $accountSid = [string] (& $p['GetAccount'] $AccountName).Sid
+        $grant = Invoke-NativeText $icacls ('"' + $Directory + '" /grant "' + $full + ':(OI)(CI)M"')
+        Add-Fact 'grantExit' $grant.ExitCode
+        $outFile = Join-Path $Directory ($Id + '-user.txt')
+        $userScript = Join-Path $Directory ($Id + '-user.ps1')
+        $userText = @'
+$ErrorActionPreference = 'Continue'
+$out = '@@OUT@@'
+function W { param([string] $Text) [System.IO.File]::AppendAllText($out, $Text + "`r`n") }
+$names = @('MicrosoftWindows.Client.CBS', 'Microsoft.UI.Xaml.CBS', 'MicrosoftWindows.Client.Core')
+$short = @{ 'MicrosoftWindows.Client.CBS' = 'ClientCBS'; 'Microsoft.UI.Xaml.CBS' = 'XamlCBS'; 'MicrosoftWindows.Client.Core' = 'ClientCore' }
+W ('whoami=' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+W ('session=' + [System.Diagnostics.Process]::GetCurrentProcess().SessionId)
+$watch = [System.Diagnostics.Stopwatch]::StartNew()
+$errorShown = $false
+while ($true) {
+    $cells = @()
+    foreach ($name in $names) {
+        $count = 0
+        $status = '-'
+        try {
+            $found = @(Get-AppxPackage -Name $name -ErrorAction Stop)
+            $count = $found.Count
+            if ($count -gt 0) { $status = [string] $found[0].Status }
+        }
+        catch {
+            $status = 'fout'
+            if (-not $errorShown) { $errorShown = $true; W ('fout=' + ([string] $_.Exception.Message -replace '\s+', ' ')) }
+        }
+        $cells += ($short[$name] + '=' + $count + '/' + $status)
+    }
+    W ('t=' + [int] $watch.Elapsed.TotalSeconds + ' ' + ($cells -join ' '))
+    if ($watch.Elapsed.TotalSeconds -ge 16) { break }
+    Start-Sleep -Seconds 2
+}
+W 'KLAAR'
+'@
+        [System.IO.File]::WriteAllText($userScript, $userText.Replace('@@OUT@@', $outFile))
+        $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $userScript + '"'
+        $started = $true
+        try { $procId = [int] (& $p['StartProcessAs'] $powershell $arguments $full $tempSecret $Directory) }
+        catch { $started = $false; Add-Fact 'startError' (Get-FullExceptionText $_) }
+        Add-Fact 'started' $started
+        foreach ($note in (ConvertTo-List (& $p['GetStartNotes']))) { Write-Meting ('METING: [' + $Id + '] ' + ([string] $note)) }
+        if ($started) {
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $ended = $false
+            while ($watch.Elapsed.TotalSeconds -lt 90) {
+                $info = & $p['GetStartedProcess']
+                if ($null -ne $info -and [bool] $info.HasExited) { $ended = $true; break }
+                Start-Sleep -Seconds 2
+            }
+            Add-Fact 'processEnded' $ended
+            Add-Fact 'processSeconds' ([int] $watch.Elapsed.TotalSeconds)
+            $info = & $p['GetStartedProcess']
+            if ($null -ne $info -and $null -ne $info.ExitCode) { Add-Fact 'exitCode' (Get-TaskResultText $info.ExitCode) }
+            $rows = @()
+            if ([System.IO.File]::Exists($outFile)) { $rows = @([System.IO.File]::ReadAllLines($outFile)) }
+            foreach ($row in $rows) { Write-Meting ('METING: [' + $Id + '] gebruiker: ' + $row) }
+            $dataRows = @($rows | Where-Object { $_ -match '^t=' })
+            Add-Fact 'user.rounds' $dataRows.Count
+            if ($dataRows.Count -gt 0) {
+                Add-Fact 'user.first' $dataRows[0]
+                Add-Fact 'user.last' $dataRows[$dataRows.Count - 1]
+            }
+            Add-Fact 'user.finished' ($rows -contains 'KLAAR')
+        }
+        # Het account bestaat nog: wat staat er nu voor zijn SID in Get-AppxPackage -AllUsers?
+        Add-PackageFacts 'after'
+        $raw = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; StartTime = $startedAt } -ErrorAction SilentlyContinue)
+        $events = @($raw | Where-Object { $eventText = [string] $_.Message; ($names | Where-Object { $eventText.Contains($_) }).Count -gt 0 })
+        Add-Fact 'events.all' $raw.Count
+        Add-Fact 'events.count' $events.Count
+        foreach ($logEntry in @($events | Select-Object -First 12)) {
+            $line = ([string] $logEntry.Message -replace '\s+', ' ')
+            $line = [regex]::Replace($line, 'S-1-[0-9-]+', '<sid>')
+            $line = [regex]::Replace($line, '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}', '<guid>')
+            if ($line.Length -gt 150) { $line = $line.Substring(0, 150) }
+            Write-Meting ('METING: [' + $Id + '] AppX-gebeurtenis ' + $logEntry.TimeCreated.ToString('HH:mm:ss') + ' ' + $logEntry.Id + ' n' + $logEntry.Level + ': ' + $line)
+        }
+    }
+    catch {
+        Add-Fact 'error' (([string] $_.Exception.Message) -replace '\s+', ' ')
+    }
+    finally {
+        if ($procId -gt 0) { try { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue } catch { $null = $_ } }
+        try {
+            foreach ($note in (ConvertTo-List (& $p['CloseStartedProcess']))) { Write-Meting ('METING: [' + $Id + '] ' + ([string] $note)) }
+        }
+        catch { Add-Fact 'closeError' (([string] $_.Exception.Message) -replace '\s+', ' ') }
+        $codes = @()
+        try { $codes = ConvertTo-List (Remove-TempAccount -P $p) } catch { Add-Fact 'cleanupError' (([string] $_.Exception.Message) -replace '\s+', ' ') }
+        Add-Fact 'cleanupCodes' ($codes -join ',')
+        $script:Lines.Clear()
+        try {
+            $leftAccounts = 0
+            foreach ($name in (ConvertTo-List (& $p['GetRiseAccounts']))) { if ([string] $name -eq $AccountName) { $leftAccounts++ } }
+            Add-Fact 'leftAccounts' $leftAccounts
+        }
+        catch { Add-Fact 'leftError' (([string] $_.Exception.Message) -replace '\s+', ' ') }
+        if ('RiseNative' -as [type]) { Add-Fact 'openHandles' ([RiseNative]::OpenHandles) }
     }
 }
 
@@ -1698,6 +1906,85 @@ try {
             Assert-True (@($tail.Lines | Where-Object { $_ -match '^OK: na het opruimen is ImageState nog IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE, markering weg, state en logs schoon, geen rise-account' }).Count -eq 1) ($tail.Id + ': de eindcontrole van de productie')
         }
         foreach ($id in 'P1', 'P2', 'P3') { Assert-True ([string] $measured[$id]['exit'] -ne '') ($id + ': het script gaf een afsluitcode') }
+    }
+
+    # De registratie van de XAML-pakketten van Windows (Learn: 'Fix Black Screen After Running Sysprep as System on Windows 11 or Windows Server 2025'), als laatste, ALLEEN ALS METING: wat de runner
+    # (Windows Server 2025, geen Windows 11) van MicrosoftWindows.Client.CBS, Microsoft.UI.Xaml.CBS en MicrosoftWindows.Client.Core zegt voor SYSTEM (Get-AppxPackage -AllUsers, Get-AppxProvisionedPackage
+    # -Online) en wat er voor een NIEUW tijdelijk account gebeurt dat via het pad van StartProcess (LogonUser, LoadUserProfile, CreateProcessAsUser, batch-aanmelding in sessie 0) een proces start dat
+    # zestien seconden lang vraagt welke pakketten voor zijn profiel zijn geregistreerd. De uitkomst gaat naar de log (regels METING) en naar de documentatie; niets ervan is een eis, want wat een gezonde
+    # machine toont, is niet vastgesteld. Vast staat alleen dat de meting klaar kwam en dat account en handvatten weg zijn.
+    Invoke-ImageTest -Name 'Live: meting van de XAML-pakketten van Windows als SYSTEM en voor een nieuw tijdelijk account via het pad van StartProcess (alleen een meting; het account en de handvatten zijn daarna weg)' -Action {
+        $directory = Join-Path $env:WINDIR ('Temp\rise-xaml-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void] [System.IO.Directory]::CreateDirectory($directory)
+        $measured = @{}
+        $run = $null
+        try {
+            $helpers = Get-FunctionText -Path $liveTestFile -Name @('Write-Meting', 'Get-Prop', 'Measure-XamlRegistration')
+            $outPath = Join-Path $directory 'out.txt'
+            $text = New-Object System.Collections.Generic.List[string]
+            [void] $text.Add('Set-StrictMode -Version Latest')
+            [void] $text.Add('$ErrorActionPreference = ''Stop''')
+            [void] $text.Add('$script:MeasureFile = ''' + $outPath + '''')
+            foreach ($definition in (Get-ScriptDefinition $captureScript)) { [void] $text.Add($definition) }
+            foreach ($helper in $helpers) { [void] $text.Add($helper) }
+            foreach ($line in @(
+                    '$TaskName = ''RISE LiveTest''',
+                    '$AccountName = ''rise-livetest''',
+                    '$Apply = $true',
+                    '$TaskLogonType = ''Password''',
+                    '$RequireProfileRemoval = $false',
+                    '$Lab = $true',
+                    '$Strategy = ''StartProcess''',
+                    ('$WindowsDirectory = ''' + $directory + ''''),
+                    'try {',
+                    ('    Measure-XamlRegistration -Id ''X1'' -Directory ''' + $directory + ''''),
+                    '}',
+                    'catch {',
+                    '    Write-Meting (''FOUT in het meetscript: '' + $_.Exception.Message)',
+                    '}',
+                    'finally {',
+                    '    Write-Meting ''KLAAR''',
+                    '}')) { [void] $text.Add($line) }
+
+            $run = Invoke-AsSystem -ScriptText ($text -join "`r`n") -Directory $directory -TimeoutSeconds 420
+            ('METING: de XAML-pakketten als SYSTEM: klaar ' + $run.Finished + ', resultaat van de taak 0x' + ([int64] $run.TaskResult).ToString('x') + ', ' + $run.Lines.Count + ' regels') | Out-Host
+            foreach ($line in $run.Lines) {
+                $result = [regex]::Match($line, '^RESULT (\S+) ([\w.]+)=(.*)$')
+                if ($result.Success) {
+                    $id = $result.Groups[1].Value
+                    if (-not $measured.ContainsKey($id)) { $measured[$id] = @{} }
+                    $measured[$id][$result.Groups[2].Value] = $result.Groups[3].Value
+                }
+                ('METING: [xaml] ' + $line) | Out-Host
+            }
+        }
+        finally {
+            foreach ($user in @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'rise-xm-*' })) { Remove-LocalUser -Name $user.Name -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Assert-Equal 0 @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'rise-xm-*' }).Count 'er blijft geen account van de meting staan'
+
+        Assert-True ($null -ne $run -and $run.Finished) 'de meting kwam klaar binnen de tijd'
+        Assert-True ($measured.ContainsKey('X1')) 'de meting heeft resultaten'
+        $x = $measured['X1']
+        $failure = ''
+        if ($x.ContainsKey('error')) { $failure = [string] $x['error'] }
+        Assert-Equal '' $failure ('de meting draaide zonder onverwachte fout: ' + $failure)
+        foreach ($when in 'before', 'after') {
+            foreach ($package in 'ClientCBS', 'XamlCBS', 'ClientCore') {
+                $key = $when + '.' + $package
+                $found = '(niet gemeten)'
+                if ($x.ContainsKey($key + '.found')) { $found = [string] $x[$key + '.found'] }
+                $status = ''
+                if ($x.ContainsKey($key + '.status')) { $status = [string] $x[$key + '.status'] }
+                $users = ''
+                if ($x.ContainsKey($key + '.users')) { $users = [string] $x[$key + '.users'] }
+                ('METING: XAML-pakket ' + $package + ' (' + $when + '): gevonden ' + $found + ', status ' + $status + ', gebruikers ' + $users) | Out-Host
+            }
+        }
+        ('METING: XAML: Windows ' + [string] $x['windows'] + '; gestart ' + [string] $x['started'] + '; afsluitcode ' + [string] $x['exitCode'] + '; de eerste ronde van het account: ' + [string] $x['user.first'] + '; de laatste: ' + [string] $x['user.last']) | Out-Host
+        Assert-Equal '0' $x['leftAccounts'] 'het tijdelijke account is weg'
+        if ($x.ContainsKey('openHandles')) { Assert-Equal '0' $x['openHandles'] 'alle handvatten van het proces zijn dicht' }
     }
 }
 finally {

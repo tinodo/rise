@@ -375,6 +375,7 @@ function New-RuntimeGoodProviders {
     $p.CommandLineAudit = { , [string[]] @() }
     $p.CaptureLeftovers = { , @() }
     $p.BuildMarker = { $false }
+    $p.WindowsRevision = { [pscustomobject]@{ Build = '26200'; Revision = 10253 } }
     $p.EdgeExpected = {
         param($Profile)
         , @([pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Microsoft\Edge\URLBlocklist'; name = '1'; type = 'String'; value = '*' },

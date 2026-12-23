@@ -9,8 +9,8 @@ Assert-LiveEnvironment
 # laatste toets na (die maakt een nagemaakt verweesd profiel en laat het door de code verwijderen).
 # Hij laat de lezers van de VM-code draaien die anders alleen met nepproviders getest zijn: de registratiestatus van de
 # agent, de registerwaarde van de opdrachtregelauditing, het beleid van Edge, TenantId uit dsregcmd, de filters van de
-# actieve firewallregels, de verweesde profielen van het vastleggen en de markering van de bouw-VM (met first-boot.ps1 zelf, op een
-# tijdelijke map). Wat hij meet, staat in de uitvoer; de README noemt het onder 'Open punten'.
+# actieve firewallregels, de verweesde profielen van het vastleggen, de markering van de bouw-VM (met first-boot.ps1 zelf, op een
+# tijdelijke map) en de build en de revisie van Windows voor de check xamlFixPresent. Wat hij meet, staat in de uitvoer; de README noemt het onder 'Open punten'.
 $imageRoot = Get-ImageRoot
 Import-Module (Join-Path $imageRoot 'payload\scripts\lib\RiseVm.psm1') -Force -DisableNameChecking
 
@@ -183,6 +183,26 @@ Invoke-ImageTest -Name 'Live: met de markering van de bouw-VM slaapt first-boot.
         Set-RiseRoot -Path 'C:\RISE'
         Remove-TestWorkspace -Path $workspace
     }
+}
+
+# De build en de revisie van Windows uit het register (CurrentBuildNumber en UBR) met de echte lezer van de probe, en de check xamlFixPresent die ze beoordeelt. De runner is
+# Windows Server 2025 (build 26100): of zijn revisie boven de drempel ligt, is een meting en geen eis. Vast staat dat de lezer een geldig antwoord geeft en dat het oordeel bij
+# de drempel van de build past.
+Invoke-ImageTest -Name 'Live: de lezer van de build en de revisie van Windows en de check xamlFixPresent geven een bruikbaar antwoord op de echte machine' -Action {
+    $windows = Get-RiseWindowsRevision
+    ('Windows op de runner: build ' + $windows.Build + ', revisie ' + $windows.Revision) | Out-Host
+    Assert-True ($windows.Build -cmatch '\A[0-9]{5}\z') ('de build is een getal van vijf cijfers: ' + $windows.Build)
+    Assert-True ($windows.Revision -is [int] -and $windows.Revision -ge 0) 'de revisie is een geheel getal'
+    $verdict = Test-RiseXamlFix -Windows $windows
+    $threshold = 'geen drempel voor deze build'
+    $expected = $true
+    if (@('26100', '26200') -contains $windows.Build) { $threshold = 'drempel 8973'; $expected = ($windows.Revision -ge 8973) }
+    ('xamlFixPresent op de runner: ' + $verdict + ' (' + $threshold + ')') | Out-Host
+    Assert-Equal $expected $verdict 'het oordeel volgt de drempel van de build'
+    $providers = New-RiseDefaultProviders
+    $viaProvider = & $providers['WindowsRevision']
+    Assert-Equal $windows.Build $viaProvider.Build 'de standaardprovider van de probe geeft dezelfde build'
+    Assert-Equal $windows.Revision $viaProvider.Revision 'en dezelfde revisie'
 }
 
 Write-TestSummary

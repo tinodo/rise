@@ -9,7 +9,7 @@ $sampleProfileJson = [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples '
 $ceilingJson = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
 $fixedCheckNames = @('firstBootCompleted', 'rebootDone', 'profileValid', 'profileApplied', 'appControlAllowEnforced', 'appControlDenyEnforced',
     'appControlNoForeignPacks', 'commandLineAuditingOff', 'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
-    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent', 'captureLeftoverProfile', 'buildMarkerAbsent')
+    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent', 'captureLeftoverProfile', 'buildMarkerAbsent', 'xamlFixPresent')
 
 # Providers waarbij alles klopt. Een test verandert een provider om een fout na te bootsen.
 function New-GoodProviders {
@@ -28,7 +28,7 @@ Invoke-ImageTest -Name 'Gereed: alle checks waar, in de vaste volgorde en met de
     $readiness = Get-RiseReadiness -Providers (New-GoodProviders)
     Assert-True $readiness.Ready ('gereed: ' + ($readiness.Reasons -join ','))
     Assert-Equal 0 $readiness.Reasons.Count 'geen redenen'
-    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 23 checks'
+    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 24 checks'
     foreach ($name in $fixedCheckNames) { Assert-True ($readiness.Checks[$name] -eq $true) "$name is waar" }
     Assert-Equal 'exam-sample' $readiness.ProfileId 'profiel-id'
     Assert-Equal 0 $readiness.Errors.Count 'geen providerfouten'
@@ -171,6 +171,38 @@ Invoke-ImageTest -Name 'Gereed: elke check wordt onwaar als de stand niet klopt 
     Assert-Equal 'build-marker-present,probe-error' ($readiness.Reasons -join ',') 'zonder provider: de reden en probe-error'
     $p = New-GoodProviders; $p.BuildMarker = { $false }
     Assert-True (Get-RiseReadiness -Providers $p).Ready 'geen markering is in orde'
+
+    # De Windows-update die de vertraagde registratie van de XAML-pakketten herstelt (KB5072911): build 26100 en 26200 vanaf revisie 8973 (2026-07 D, 28 juli 2026), niet meer
+    # dan dat. De check bewijst niet dat de pakketten zijn geregistreerd en niet dat een aanmelding werkt.
+    foreach ($case in @(
+            @{ Build = '26200'; Revision = 8973; Ok = $true; Text = 'de eerste update van eind juli 2026 (26200.8973)' },
+            @{ Build = '26200'; Revision = 10253; Ok = $true; Text = 'de nieuwste update van december 2026 (26200.10253)' },
+            @{ Build = '26100'; Revision = 8973; Ok = $true; Text = 'ook 24H2 heeft dezelfde revisie (26100.8973)' },
+            @{ Build = '26200'; Revision = 8972; Ok = $false; Text = 'een revisie eronder (26200.8972)' },
+            @{ Build = '26200'; Revision = 8737; Ok = $false; Text = 'de preview van 23 juni 2026 (KB5095093, 26200.8737) is geleidelijk uitgerold en telt niet' },
+            @{ Build = '26100'; Revision = 4946; Ok = $false; Text = 'een 24H2-build van augustus 2025 (26100.4946)' },
+            @{ Build = '26300'; Revision = 1; Ok = $true; Text = 'een nieuwere versie is niet gedocumenteerd en telt niet mee (26300.1)' },
+            @{ Build = '22631'; Revision = 1; Ok = $true; Text = 'Windows 11 23H2 heeft deze XAML-pakketten niet (22631.1)' })) {
+        $windows = [pscustomobject]@{ Build = $case.Build; Revision = $case.Revision }
+        $p = New-GoodProviders; $p.WindowsRevision = { $windows }.GetNewClosure()
+        if ($case.Ok) { Assert-True (Get-RiseReadiness -Providers $p).Ready ('xamlFixPresent: ' + $case.Text) }
+        else { Assert-OnlyFails $p 'xamlFixPresent' 'xaml-fix-missing' $case.Text }
+    }
+    foreach ($case in @(
+            @{ Name = 'geen antwoord (null)'; Block = { $null } },
+            @{ Name = 'een leeg object'; Block = { [pscustomobject]@{} } },
+            @{ Name = 'een revisie als tekst'; Block = { [pscustomobject]@{ Build = '26200'; Revision = '10253' } } },
+            @{ Name = 'een build zonder cijfers'; Block = { [pscustomobject]@{ Build = 'x'; Revision = 10253 } } },
+            @{ Name = 'een negatieve revisie'; Block = { [pscustomobject]@{ Build = '26200'; Revision = -1 } } })) {
+        $p = New-GoodProviders; $p.WindowsRevision = $case.Block
+        Assert-OnlyFails $p 'xamlFixPresent' 'xaml-fix-missing' ('niet vast te stellen: ' + $case.Name)
+    }
+    $p = New-GoodProviders; $p.WindowsRevision = { throw 'register onleesbaar' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-True ($readiness.Checks['xamlFixPresent'] -eq $false) 'een provider die niet antwoordt: niet vast te stellen, dus onwaar'
+    Assert-Equal 'xaml-fix-missing,probe-error' ($readiness.Reasons -join ',') 'de reden en probe-error'
+    $p = New-GoodProviders; $p.Remove('WindowsRevision')
+    Assert-Equal 'xaml-fix-missing,probe-error' ((Get-RiseReadiness -Providers $p).Reasons -join ',') 'zonder provider is niet vast te stellen dat de update erin zit'
 
     $machineExpected = @([pscustomobject]@{ scope = 'machine'; key = 'K'; name = 'N'; type = 'DWord'; value = 1 })
     $nonAdminExpected = @([pscustomobject]@{ scope = 'nonadmin'; key = 'K'; name = 'N'; type = 'String'; value = 'x' })
@@ -519,7 +551,7 @@ Invoke-ImageTest -Name 'Probe-resultaat: geldig volgens het schema, compact, ASC
     Assert-Equal '2026.12.1' $parsed.imageVersion 'imageVersion'
     Assert-Equal '26200.1000' $parsed.windowsBuild 'windowsBuild'
     Assert-Equal 'exam-sample' $parsed.profile 'profiel'
-    Assert-Equal 23 @($parsed.checks.PSObject.Properties).Count 'drieentwintig checks'
+    Assert-Equal 24 @($parsed.checks.PSObject.Properties).Count 'vierentwintig checks'
 
     $p = New-GoodProviders; $p.Listeners = { , @(5986) }
     $json = New-RiseProbeResult -Readiness (Get-RiseReadiness -Providers $p) -ImageInfo $info -ProfileId 'exam-sample'
@@ -650,7 +682,42 @@ Invoke-ImageTest -Name 'Providers: de machinegegevens zijn lezers zonder nevenef
     $guard = & $p.DeviceGuard
     Assert-True ($null -eq $guard -or $guard.VirtualizationBasedSecurityStatus -is [int]) 'Win32_DeviceGuard'
     Assert-True ((& $p.BootTime) -is [datetime]) 'opstarttijd van de machine'
-    foreach ($name in 'AppLockerStartType', 'PolicyFiles', 'BootTime', 'AppControl') { Assert-True $p.ContainsKey($name) "de provider $name bestaat" }
+    # De Windows-versie (build en revisie) voor xamlFixPresent: de echte lezer geeft cijfers, een geheel getal en een waar of onwaar zonder neveneffect.
+    $windows = & $p.WindowsRevision
+    Assert-True ($windows.Build -is [string] -and $windows.Build -match '\A[0-9]{4,6}\z') ('de build van deze machine: ' + $windows.Build)
+    Assert-True ($windows.Revision -is [int] -and $windows.Revision -ge 0) ('de revisie van deze machine: ' + $windows.Revision)
+    Assert-True ((Test-RiseXamlFix -Windows $windows) -is [bool]) 'Test-RiseXamlFix geeft een bool'
+    foreach ($name in 'AppLockerStartType', 'PolicyFiles', 'BootTime', 'AppControl', 'WindowsRevision') { Assert-True $p.ContainsKey($name) "de provider $name bestaat" }
+}
+
+Invoke-ImageTest -Name 'Windows-revisie: de lezer geeft build en revisie, en een waarde die ontbreekt of vreemd is, is een fout' -Action {
+    $good = Get-RiseWindowsRevision -Reader { [pscustomobject]@{ Build = '26200'; Revision = 10253 } }
+    Assert-Equal '26200' $good.Build 'build'
+    Assert-Equal 10253 $good.Revision 'revisie'
+    Assert-True ($good.Revision -is [int]) 'de revisie is een geheel getal'
+    $dword = Get-RiseWindowsRevision -Reader { [pscustomobject]@{ Build = '26100'; Revision = [uint32] 8737 } }
+    Assert-Equal 8737 $dword.Revision 'ook een DWORD als uint32 wordt een geheel getal'
+    foreach ($case in @(
+            @{ Name = 'null'; Reader = { $null } },
+            @{ Name = 'een leeg object'; Reader = { [pscustomobject]@{} } },
+            @{ Name = 'een build met letters'; Reader = { [pscustomobject]@{ Build = '26x00'; Revision = 1 } } },
+            @{ Name = 'een revisie als tekst'; Reader = { [pscustomobject]@{ Build = '26200'; Revision = '1' } } },
+            @{ Name = 'een revisie zonder waarde'; Reader = { [pscustomobject]@{ Build = '26200'; Revision = $null } } })) {
+        Assert-Throws { Get-RiseWindowsRevision -Reader $case.Reader } 'windows-revision-unreadable' ('een fout bij ' + $case.Name)
+    }
+    Assert-Throws { Get-RiseWindowsRevision -Reader { throw 'register geweigerd' } } 'register geweigerd' 'een lezer die faalt, geeft zijn fout door'
+    # De drempel: build 26100 en 26200 vanaf 8973, niets anders.
+    foreach ($case in @(
+            @{ Build = '26200'; Revision = 8973; Expected = $true }, @{ Build = '26200'; Revision = 8972; Expected = $false },
+            @{ Build = '26100'; Revision = 8973; Expected = $true }, @{ Build = '26100'; Revision = 8972; Expected = $false },
+            @{ Build = '26100'; Revision = [long] 10253; Expected = $true }, @{ Build = '25398'; Revision = 0; Expected = $true },
+            @{ Build = '28000'; Revision = 1; Expected = $true })) {
+        $windows = [pscustomobject]@{ Build = $case.Build; Revision = $case.Revision }
+        Assert-Equal $case.Expected (Test-RiseXamlFix -Windows $windows) ('Test-RiseXamlFix ' + $case.Build + '.' + $case.Revision)
+    }
+    foreach ($bad in $null, 'tekst', 5, [pscustomobject]@{}) {
+        Assert-Equal $false (Test-RiseXamlFix -Windows $bad) 'zonder bruikbare versie is het onwaar'
+    }
 }
 
 Invoke-ImageTest -Name 'Providers: AppLocker-hash uit de vingerafdruk, tekst, hash of object, en het register' -Action {
