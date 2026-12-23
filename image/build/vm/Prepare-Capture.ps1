@@ -1186,6 +1186,8 @@ function Get-TaskResultText {
 function Get-ExceptionText {
     param($ErrorRecord)
     $exception = $ErrorRecord.Exception
+    # PowerShell verpakt een fout van een .NET-methode of -constructor in een MethodInvocationException: de echte fout zit erin.
+    while ($null -ne $exception.InnerException -and $exception.GetType().FullName -like 'System.Management.Automation.*') { $exception = $exception.InnerException }
     $text = $exception.GetType().Name
     if ($exception -is [System.IO.IOException]) {
         $code = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int] $exception.HResult), 0)
@@ -1651,8 +1653,10 @@ catch {
 function Write-LabLogTail {
     $read = Read-LogLine -Path (Get-LabLogPath) -Head 0 -Tail 6 -MaxLength 110
     if ($read.Error -ne '') { Add-Line ('LABLOG: niet te lezen (' + $read.Error + ')'); return }
-    if ($read.Tail.Count -eq 0) { Add-Line 'LABLOG: het logboek van het meetscript is leeg of ontbreekt'; return }
-    foreach ($line in $read.Tail) { Add-Line ('LABLOG: ' + $line) }
+    # Past het hele bestand in Head en Tail samen, dan staan alle regels in Head.
+    $lines = @($read.Head) + @($read.Tail)
+    if ($lines.Count -eq 0) { Add-Line 'LABLOG: het logboek van het meetscript is leeg of ontbreekt'; return }
+    foreach ($line in $lines) { Add-Line ('LABLOG: ' + $line) }
 }
 
 # --- De fase Diagnose: alleen lezen, in vijf delen ---
@@ -1918,7 +1922,8 @@ function Get-DiagnoseItemFour {
     return , $items.ToArray()
 }
 
-# De regels van een groep gebeurtenissen voor deel 5: Label hh:mm:ss id bron: tekst (de tekst hoogstens 110 tekens, zonder ID's).
+# De regels van een groep gebeurtenissen voor deel 5: Label hh:mm:ss id bron: tekst (de tekst hoogstens 110 tekens, zonder ID's; van de bron is het
+# voorvoegsel Microsoft-Windows- weggelaten).
 function Get-EventItem {
     param([hashtable] $P, [string] $Label, [string[]] $LogNames, [int] $Max, $Levels, [DateTime] $SinceUtc)
     $items = New-Object System.Collections.Generic.List[object]
@@ -1929,7 +1934,7 @@ function Get-EventItem {
         foreach ($event in $sorted) {
             $name = $Label
             if ($LogNames.Count -gt 1) { $name = [string] $event.Log }
-            $source = ConvertTo-DiagText -Text ([string] $event.Source) -MaxLength 32
+            $source = ConvertTo-DiagText -Text ([regex]::Replace([string] $event.Source, '^Microsoft-Windows-', '')) -MaxLength 40
             $text = ConvertTo-DiagText -Text ([string] $event.Text) -MaxLength 110 -Collapse
             [void] $items.Add((New-DiagItem ('EV ' + $name + ' ' + (Format-Clock $event.Time) + ' ' + [string] $event.Id + ' ' + $source + ': ' + $text) $false))
         }
