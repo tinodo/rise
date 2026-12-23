@@ -957,7 +957,15 @@ function ConvertTo-DiagText {
     if ($null -eq $Text) { return '' }
     $clean = [regex]::Replace($Text, '\A!?\\[?]{2}\\', '')
     if ($StripDate) { $clean = [regex]::Replace($clean, '\A\s*[0-9]{4}-[0-9]{2}-[0-9]{2}[ T]', '') }
-    $clean = [regex]::Replace($clean, '(?i)(\\Users\\)(?!(Public|Default|All Users|rise-[^\\]*)(\\|\z))[^\\]+', '${1}<naam>')
+    # De profielmappen van de accounts van deze run (het tijdelijke account en het ingebouwde beheerdersaccount, ook met een achtervoegsel als .COMPUTER) blijven
+    # leesbaar; de mappen van andere gebruikers niet.
+    $keep = 'Public|Default|All Users|rise-[^\\]*'
+    if ($null -ne $script:LogonUsers) {
+        foreach ($name in @($script:LogonUsers)) {
+            if ($name) { $keep += '|' + [regex]::Escape([string] $name) + '(\.[^\\]*)?' }
+        }
+    }
+    $clean = [regex]::Replace($clean, '(?i)(\\Users\\)(?!(' + $keep + ')(\\|\z))[^\\]+', '${1}<naam>')
     $clean = [regex]::Replace($clean, '(?i)[{(]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[})]?', '<guid>')
     $clean = [regex]::Replace($clean, '(?i)\bS-1-[0-9]+(-[0-9]+){2,}', '<sid>')
     if ($Collapse) { $clean = [regex]::Replace($clean.Trim(), '[ \t]{2,}', ' ') }
@@ -2100,7 +2108,7 @@ function Get-SecurityEventItem {
     param([hashtable] $P, [int] $Max)
     $items = New-Object System.Collections.Generic.List[object]
     try {
-        $users = @(Get-LogonUser -P $P)
+        $users = ConvertTo-List (Get-LogonUser -P $P)
         if ($users.Count -eq 0) {
             [void] $items.Add((New-FixedItem 'SEC: geen account om naar aanmeldingen te zoeken (de taak draait als SYSTEM)'))
             return , $items.ToArray()
