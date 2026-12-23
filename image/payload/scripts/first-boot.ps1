@@ -13,6 +13,7 @@
 # en herstart de VM na het succes van die extensie. Wat pas na de herstart actief wordt (applicatiecontrole,
 # de service Application Identity, het beleid van de computer), staat als pendingReboot in de staat; de probe zegt
 # dan pas ready als de machine daarna is herstart.
+# Bestaat de markering van de bouw-VM (state\build-vm.marker), dan doet het script niets en schrijft het niets: zie Invoke-FirstBoot.
 # Zonder -Apply is dit een plan: het script leest de huidige stand en schrijft op wat het zou doen.
 # Het is herhaalbaar: een tweede keer na een geslaagde eerste start doet niets, en na een fout gaat het
 # verder zonder de metadata-service opnieuw te lezen als het profiel al is vastgelegd.
@@ -208,6 +209,14 @@ function Invoke-SelfCheck {
 }
 
 function Invoke-FirstBoot {
+    # Op de bouw-VM bestaat de markering state\build-vm.marker (Prepare-Capture.ps1, fase Mark, schrijft ze voor de herstart na de lockdown):
+    # de taak RISE First Boot staat daar al en draait bij die herstart, maar de VM is geen examen-VM. Dan doet dit script niets en schrijft het
+    # niets: geen logboek, geen staat, geen wijziging, en de taak blijft staan. Dit staat vooraan, voor elke schrijfactie. Zonder markering is
+    # het gedrag zoals het was.
+    if (Test-RiseBuildMarker) {
+        Add-Line ('Slaapstand: de markering ' + (Get-RisePath -Name BuildMarkerFile) + ' bestaat. Dit is de bouw-VM waarop het image wordt gemaakt, geen examen-VM: dit script doet niets en schrijft niets (geen logboek en geen staat) en de taak blijft staan. Prepare-Capture.ps1 haalt de markering weg vlak voor sysprep.')
+        return 0
+    }
     $ceilingFile = Get-RisePath -Name CeilingFile
     $profileFile = Get-RisePath -Name ProfileFile
     $previous = Read-RiseJsonSafe -Path (Get-RisePath -Name FirstBootFile)

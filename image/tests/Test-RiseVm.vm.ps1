@@ -45,11 +45,36 @@ Invoke-ImageTest -Name 'Paden: Set-RiseRoot bepaalt alle paden' -Action {
         Assert-Equal 'D:\Proef\policy\ceiling.json' (Get-RisePath -Name CeilingFile) 'ceiling.json'
         Assert-Equal 'D:\Proef\build-info.json' (Get-RisePath -Name ImageFile) 'build-info.json'
         Assert-Equal 'D:\Proef\vendor' (Get-RisePath -Name Vendor) 'vendor'
+        Assert-Equal 'D:\Proef\state\build-vm.marker' (Get-RisePath -Name BuildMarkerFile) 'de markering van de bouw-VM'
+        Assert-True (-not (Test-RiseBuildMarker)) 'zonder de map bestaat de markering niet'
     }
     finally {
         Set-RiseRoot -Path 'C:\RISE'
     }
     Assert-Equal 'C:\RISE' (Get-RiseRoot) 'standaard C:\RISE'
+}
+
+Invoke-ImageTest -Name 'Markering van de bouw-VM: Test-RiseBuildMarker kijkt alleen of het pad bestaat' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        Set-RiseRoot -Path $workspace
+        Assert-True (-not (Test-RiseBuildMarker)) 'geen map state: geen markering'
+        $state = Join-Path $workspace 'state'
+        New-Item -ItemType Directory -Path $state | Out-Null
+        Assert-True (-not (Test-RiseBuildMarker)) 'een lege map state: geen markering'
+        [IO.File]::WriteAllText((Join-Path $state 'lockdown.json'), '{}')
+        Assert-True (-not (Test-RiseBuildMarker)) 'een ander bestand in state is geen markering'
+        [IO.File]::WriteAllText((Join-Path $state 'build-vm.marker'), 'x')
+        Assert-True (Test-RiseBuildMarker) 'het bestand state\build-vm.marker is de markering'
+        Remove-Item -LiteralPath (Join-Path $state 'build-vm.marker')
+        Assert-True (-not (Test-RiseBuildMarker)) 'zonder het bestand is ze weg'
+        New-Item -ItemType Directory -Path (Join-Path $state 'build-vm.marker') | Out-Null
+        Assert-True (Test-RiseBuildMarker) 'elk pad dat bestaat telt, ook een map'
+    }
+    finally {
+        Set-RiseRoot -Path 'C:\RISE'
+        Remove-TestWorkspace -Path $workspace
+    }
 }
 
 Invoke-ImageTest -Name 'Tekst: ASCII, lengte en tijd' -Action {

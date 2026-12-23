@@ -68,7 +68,7 @@ function Get-RisePath {
     param(
         [Parameter(Mandatory)]
         [ValidateSet('Root', 'State', 'Logs', 'Policy', 'Packs', 'Bin', 'Vendor', 'ImageFile', 'ProfileFile',
-            'FirstBootFile', 'AppliedFile', 'FirewallExpectedFile', 'AppLockerHashFile', 'CeilingFile', 'ManifestFile')]
+            'FirstBootFile', 'AppliedFile', 'FirewallExpectedFile', 'AppLockerHashFile', 'CeilingFile', 'ManifestFile', 'BuildMarkerFile')]
         [string] $Name
     )
     $root = $script:RiseRoot
@@ -88,6 +88,7 @@ function Get-RisePath {
         'AppLockerHashFile' { return [System.IO.Path]::Combine($root, 'state\applocker.sha256') }
         'CeilingFile' { return [System.IO.Path]::Combine($root, 'policy\ceiling.json') }
         'ManifestFile' { return [System.IO.Path]::Combine($root, 'policy\manifest.json') }
+        'BuildMarkerFile' { return [System.IO.Path]::Combine($root, 'state\build-vm.marker') }
     }
 }
 
@@ -1744,6 +1745,15 @@ $script:RiseChecks = @(
             if ($null -eq $d.CaptureLeftovers) { return $false }
             return (@($d.CaptureLeftovers).Count -eq 0)
         }
+    },
+    # De markering van de bouw-VM hoort er op een examen-VM niet te zijn: zolang ze er is, doet first-boot.ps1 niets en wordt de VM nooit
+    # gereed. Prepare-Capture.ps1 haalt ze vlak voor sysprep weg; deze check vangt een markering die in het image is blijven staan. Een
+    # provider die niet antwoordt, telt als niet in orde.
+    @{ Name = 'buildMarkerAbsent'; Code = 'build-marker-present'; Test = {
+            param($d)
+            if ($null -eq $d.BuildMarker) { return $false }
+            return (-not [bool] $d.BuildMarker)
+        }
     }
 )
 
@@ -1780,7 +1790,7 @@ function Get-RiseReadiness {
     $d = @{}
     foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'DeviceGuard', 'Listeners',
         'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'Shell', 'BootTime',
-        'CommandLineAudit', 'CaptureLeftovers') {
+        'CommandLineAudit', 'CaptureLeftovers', 'BuildMarker') {
         $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
     }
     $d['AppControl'] = Invoke-RiseProvider -Providers $Providers -Name 'AppControl' -Errors $errors -Arguments @(, $d['Profile'])
@@ -2136,6 +2146,8 @@ function New-RiseDefaultProviders {
     $p['CommandLineAudit'] = { Get-RiseCommandLineAuditingProblems }
     # De verweesde profielen van het tijdelijke account waarmee het image is vastgelegd: de eerste start ruimt ze op.
     $p['CaptureLeftovers'] = { Get-RiseCaptureLeftoverProfile }
+    # De markering van de bouw-VM (state\build-vm.marker): op een examen-VM bestaat ze niet.
+    $p['BuildMarker'] = { Test-RiseBuildMarker }
     $p['PlatformApps'] = { param($Profile) Get-RisePlatformAppStatus -Profile $Profile }
     $p['ForeignPacks'] = { param($Profile, $Ceiling) Get-RiseForeignPackPolicies -Profile $Profile -Ceiling $Ceiling }
     $p['EdgeExpected'] = { param($Profile) Get-RiseEdgeSettingsForProfile -Profile $Profile }
@@ -2574,6 +2586,17 @@ function Disable-RiseFirstBootTask {
         Write-RiseLog -Message ('taak niet uitgezet: ' + $_.Exception.Message) -Level WARN
         return $false
     }
+}
+
+# De markering van de bouw-VM: state\build-vm.marker. Prepare-Capture.ps1 (image/build/vm, fase Mark) schrijft ze voor de herstart die de
+# build na de lockdown doet, en haalt ze vlak voor sysprep weg. De taak RISE First Boot staat dan al op de bouw-VM en draait bij die
+# herstart; zolang de markering er is, doet first-boot.ps1 niets en schrijft het niets (geen logboek, geen staat) en blijft de taak staan.
+# Op een examen-VM bestaat de markering nooit: de probe meldt het als ze er toch is (buildMarkerAbsent). Elk pad dat bestaat telt, ook een
+# map; de inhoud is alleen voor wie het bestand leest.
+function Test-RiseBuildMarker {
+    [CmdletBinding()]
+    param()
+    return [bool] (Test-Path -LiteralPath (Get-RisePath -Name BuildMarkerFile))
 }
 
 #endregion
