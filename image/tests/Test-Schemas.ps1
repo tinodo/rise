@@ -130,7 +130,7 @@ Invoke-ImageTest -Name 'Configuratie: bij buildMethod vm is network niet nodig, 
     $default.PSObject.Properties.Remove('buildMethod')
     Assert-True (Test-AgainstSchema ($default | ConvertTo-Json -Depth 20) 'image-config.schema.json') 'zonder buildMethod geldt vm en is network niet nodig'
 
-    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-test-aib.json') {
+    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw
         Assert-True (Test-AgainstSchema $json 'image-config.schema.json') "de configuratie $name voldoet aan het schema"
     }
@@ -146,12 +146,47 @@ Invoke-ImageTest -Name 'Configuratie: buildVm.continueAfterStepFailure is een bo
     Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een tekst is geen boolean'
     $config.buildVm.continueAfterStepFailure = 1
     Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een getal ook niet'
-    foreach ($name in 'rise-smoke.json', 'rise-test.json', 'rise-test-aib.json') {
+    foreach ($name in 'rise-smoke.json', 'rise-smoke-control.json', 'rise-test.json', 'rise-test-aib.json') {
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
         $value = $null
         if ($null -ne $json.buildVm.PSObject.Properties['continueAfterStepFailure']) { $value = $json.buildVm.continueAfterStepFailure }
-        Assert-Equal ($name -eq 'rise-smoke.json') ($value -eq $true) "continueAfterStepFailure in $name"
+        Assert-Equal ($name -in 'rise-smoke.json', 'rise-smoke-control.json') ($value -eq $true) "continueAfterStepFailure in $name"
     }
+}
+
+Invoke-ImageTest -Name 'Configuratie: buildVm.sysprepTimeoutMinutes (2 tot 50) en buildVm.sysprepLab (strategieen, control, timeoutMinutes) volgen het schema' -Action {
+    $schemaFile = 'image-config.schema.json'
+    $base = { Copy-Deep (Get-Content -LiteralPath (Join-Path $exampleDirectory 'image.sample.json') -Raw | ConvertFrom-Json) }
+    $valid = { param($c) Test-AgainstSchema ($c | ConvertTo-Json -Depth 20) $schemaFile }
+    $withTimeout = {
+        param($minutes)
+        $c = & $base
+        $c.buildVm | Add-Member -NotePropertyName sysprepTimeoutMinutes -NotePropertyValue $minutes
+        $c
+    }
+    foreach ($ok in 2, 20, 50) { Assert-True (& $valid (& $withTimeout $ok)) "sysprepTimeoutMinutes $ok is geldig" }
+    foreach ($bad in 1, 51, 0, -5) { Assert-True (-not (& $valid (& $withTimeout $bad))) "sysprepTimeoutMinutes $bad is ongeldig" }
+    Assert-True (-not (& $valid (& $withTimeout 'twintig'))) 'een tekst is geen aantal minuten'
+    Assert-True (-not (& $valid (& $withTimeout 8.5))) 'ook geen breuk'
+
+    $withLab = {
+        param($lab)
+        $c = & $base
+        $c.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue ([pscustomobject] $lab)
+        $c
+    }
+    Assert-True (& $valid (& $withLab @{ strategies = @('AccountXaml', 'System') })) 'alleen strategies is geldig (control en timeoutMinutes zijn optioneel)'
+    Assert-True (& $valid (& $withLab @{ control = $true; strategies = @('Account', 'AccountXaml', 'System'); timeoutMinutes = 8 })) 'alle drie de strategieen, control en timeoutMinutes'
+    Assert-True (& $valid (& $withLab @{ strategies = @('System', 'Account'); timeoutMinutes = 30 })) 'de volgorde is vrij, 30 minuten is het hoogste'
+    Assert-True (-not (& $valid (& $withLab @{ control = $true }))) 'zonder strategies is het lab ongeldig'
+    Assert-True (-not (& $valid (& $withLab @{ strategies = @() }))) 'een lege lijst strategieen is ongeldig'
+    Assert-True (-not (& $valid (& $withLab @{ strategies = @('Account', 'Account') }))) 'een strategie twee keer is ongeldig'
+    Assert-True (-not (& $valid (& $withLab @{ strategies = @('Onbekend') }))) 'een onbekende strategie is ongeldig'
+    Assert-True (-not (& $valid (& $withLab @{ strategies = @('account') }))) 'de naam van een strategie is hoofdlettergevoelig'
+    Assert-True (-not (& $valid (& $withLab @{ strategies = @('Account'); timeoutMinutes = 1 }))) 'timeoutMinutes 1 is ongeldig'
+    Assert-True (-not (& $valid (& $withLab @{ strategies = @('Account'); timeoutMinutes = 31 }))) 'timeoutMinutes 31 is ongeldig'
+    Assert-True (-not (& $valid (& $withLab @{ strategies = @('Account'); control = 'ja' }))) 'control is een boolean'
+    Assert-True (-not (& $valid (& $withLab @{ strategies = @('Account'); extra = 1 }))) 'een onbekende sleutel in het lab is ongeldig'
 }
 
 Invoke-ImageTest -Name 'Profiel: jokertekens, schema en onbekende sleutels worden geweigerd' -Action {

@@ -166,6 +166,14 @@ try {
                     -PayloadScriptSha256 ('b' * 64) -PostPackSteps @($step) -Now $now
             } 'vaste stap' "een stap mag niet heten $reserved"
         }
+        # De namen die met sysprep- beginnen zijn van het sysprep-lab (File-stappen: file-sysprep-...), ook met een achtervoegsel in de tijdenlijst.
+        foreach ($labName in 'sysprep-diagnose-1', 'sysprep-lab-account', 'sysprep-lab-account-xaml', 'sysprep-extra') {
+            $step = [pscustomobject]@{ name = $labName; scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/a.ps1"; sha256Checksum = ('c' * 64); arguments = @() }
+            Assert-Throws {
+                New-ImageBuildParameters -Config $config -RunId '1234567890' -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest `
+                    -PayloadScriptSha256 ('b' * 64) -PostPackSteps @($step) -Now $now
+            } 'sysprep-lab' "een stap mag niet heten $labName"
+        }
         $needsValue = [pscustomobject]@{
             name = 'x'; scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/a.ps1"; sha256Checksum = ('c' * 64)
             arguments = @([pscustomobject]@{ parameter = 'Mode'; source = 'appControlMode'; value = '' })

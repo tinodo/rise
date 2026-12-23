@@ -71,6 +71,38 @@
         "continueAfterStepFailure": {
           "description": "Diagnosemodus (alleen bij buildMethod vm; standaard false). Faalt een stap met een afsluitcode, dan legt de pipeline de naam, de afsluitcode en de laatste regels vast en draait ze de volgende stappen toch, daarna de vastlegfase als diagnose (labels diagnose-...). De vastlegfase heeft deze stappen: file-prepare-capture-mark en prepare-capture-mark (Prepare-Capture.ps1 -Phase Mark: de markering waardoor de eerste start op de bouw-VM bij de herstart niets doet), de herstart van de VM voor het vastleggen, remove-build-account, file-prepare-capture en prepare-capture (-Phase Capture: sysprep). Faalt een stap van de vastlegfase zelf, dan draaien de overige stappen van die fase als diagnose; faalt de fase Mark, dan komt de herstart niet meer en faalt de fase Capture op build-marker-missing. Er ontstaat nooit een imageversie en nooit een test-VM; de run eindigt als mislukt en de samenvatting noemt alle mislukte stappen. Fouten van de omgeving (VM niet te bereiken, een Run Command die blijft hangen, een tijdslimiet, een verkeerd beveiligingstype, een herstart die mislukt) breken altijd af.",
           "type": "boolean"
+        },
+        "sysprepTimeoutMinutes": {
+          "description": "Alleen bij buildMethod vm. Hoe lang de fase Capture van Prepare-Capture.ps1 op sysprep wacht (de parameter -SysprepTimeoutSeconds, minuten maal 60). Zonder deze sleutel krijgt het script de parameter niet mee en geldt zijn eigen standaard van 20 minuten. De maximale stapduur van de Capture-stap ligt 30 minuten boven deze wachttijd, voor het wachten op de opstarttijd en op TiWorker, de uitlooptijd en het opruimen.",
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 50
+        },
+        "sysprepLab": {
+          "description": "Het sysprep-lab (alleen bij buildMethod vm en alleen met continueAfterStepFailure true: de proeven leggen niets vast en laten de run altijd mislukken). Faalt de gewone Capture met sysprep-timeout of sysprep-failed, dan draait de pipeline eerst de diagnose-delen 1 tot en met 5 van Prepare-Capture.ps1 (-Phase Diagnose -Part N, alleen lezen) en daarna per strategie een proef (-Phase Capture -Lab -Strategy X -WeggegooideVm -Apply), met na elke mislukte proef de diagnose-delen 1, 2, 4 en 5. Een geslaagde proef (RISE-CAPTURE ok met de ImageState van sysprep) stopt de reeks. Met control true slaat de pipeline de bouwstappen over (alleen verify-windows-build blijft), houdt de herstart, de extensierondes en remove-build-account, slaat de fase Mark en de gewone Capture over en loopt direct de strategieen af, om te meten of sysprep ook op een kale Windows 11-VM in deze omgeving hangt.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["strategies"],
+          "properties": {
+            "control": {
+              "description": "Standaard false. Met true: de controlerun op een kale VM (zie hierboven). De strategie Account staat dan altijd vooraan; staat ze niet in de lijst, dan voegt de pipeline haar toe.",
+              "type": "boolean"
+            },
+            "strategies": {
+              "description": "De strategieen die de pipeline in deze volgorde probeert: Account, AccountXaml en System. De namen zijn die van de parameter -Strategy van Prepare-Capture.ps1; wat elke strategie doet, staat in image/build/vm/README.md.",
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 3,
+              "uniqueItems": true,
+              "items": { "enum": ["Account", "AccountXaml", "System"] }
+            },
+            "timeoutMinutes": {
+              "description": "Hoe lang een proef op sysprep wacht (-SysprepTimeoutSeconds, minuten maal 60). Standaard 8. De maximale stapduur van een proef ligt 30 minuten daarboven.",
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 30
+            }
+          }
         }
       }
     },

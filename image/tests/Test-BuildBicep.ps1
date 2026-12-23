@@ -487,7 +487,7 @@ Invoke-ImageTest -Name 'Configuratie: bouwmethode vm is de standaard en heeft ge
     Assert-Equal 1 @($smoke.galleries).Count 'de rooktest heeft een gallery'
     Assert-True ((Get-PostBuildSettings -Config $smoke).Enabled) 'de rooktest draait de tests na de build'
     Assert-Equal 'rise-testapp' ($smoke.packs -join ',') 'met het minimale pakket'
-    Assert-True ($smoke.buildVm.buildTimeoutMinutes -le 90) 'een rooktest van ongeveer een uur'
+    Assert-True ($smoke.buildVm.buildTimeoutMinutes -le 120) 'een rooktest met het sysprep-lab van hoogstens twee uur'
     $aib = Read-ImageConfig -Path 'image/config/rise-test-aib.json' -CheckPacks
     Assert-Equal 'aib' (Get-BuildMethod -Config $aib) 'rise-test-aib.json gebruikt Image Builder'
 
@@ -518,6 +518,66 @@ Invoke-ImageTest -Name 'Configuratie: bouwmethode vm is de standaard en heeft ge
     $passes = Get-Content -LiteralPath (Join-Path $imageRoot 'config\rise-test.json') -Raw | ConvertFrom-Json
     $passes.windowsUpdate.maxPasses = 13
     Assert-Throws { Assert-ImageConfig -ConfigText ($passes | ConvertTo-Json -Depth 10) } 'schema' 'hoogstens 12 passes'
+}
+
+Invoke-ImageTest -Name 'Configuratie: het sysprep-lab hoort bij de bouwmethode vm en de diagnosemodus; de rooktest heeft het lab en rise-smoke-control.json is de controlerun op een kale VM' -Action {
+    $load = { param([string] $Name) Get-Content -LiteralPath (Join-Path $imageRoot "config\$Name") -Raw | ConvertFrom-Json }
+    $lab = { [pscustomobject]@{ strategies = @('AccountXaml', 'System') } }
+
+    $noDiagnose = & $load 'rise-test.json'
+    $noDiagnose.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue (& $lab)
+    Assert-Throws { Assert-ImageConfig -ConfigText ($noDiagnose | ConvertTo-Json -Depth 10) } 'sysprepLab werkt alleen met buildVm\.continueAfterStepFailure true' 'de proeven van het lab leggen niets vast: zonder de diagnosemodus geweigerd'
+    $falseDiagnose = & $load 'rise-test.json'
+    $falseDiagnose.buildVm | Add-Member -NotePropertyName continueAfterStepFailure -NotePropertyValue $false
+    $falseDiagnose.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue (& $lab)
+    Assert-Throws { Assert-ImageConfig -ConfigText ($falseDiagnose | ConvertTo-Json -Depth 10) } 'sysprepLab werkt alleen met buildVm\.continueAfterStepFailure true' 'ook met continueAfterStepFailure false'
+    $diagnose = & $load 'rise-test.json'
+    $diagnose.buildVm | Add-Member -NotePropertyName continueAfterStepFailure -NotePropertyValue $true
+    $diagnose.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue (& $lab)
+    $diagnose.buildVm | Add-Member -NotePropertyName sysprepTimeoutMinutes -NotePropertyValue 12
+    Assert-ImageConfig -ConfigText ($diagnose | ConvertTo-Json -Depth 10)
+
+    $aibTimeout = & $load 'rise-test-aib.json'
+    $aibTimeout.buildVm | Add-Member -NotePropertyName sysprepTimeoutMinutes -NotePropertyValue 8
+    Assert-Throws { Assert-ImageConfig -ConfigText ($aibTimeout | ConvertTo-Json -Depth 10) } 'sysprepTimeoutMinutes werkt alleen bij buildMethod vm' 'Image Builder voert sysprep zelf uit: geen wachttijd'
+    $aibLab = & $load 'rise-test-aib.json'
+    $aibLab.buildVm | Add-Member -NotePropertyName continueAfterStepFailure -NotePropertyValue $true
+    $aibLab.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue (& $lab)
+    Assert-Throws { Assert-ImageConfig -ConfigText ($aibLab | ConvertTo-Json -Depth 10) } 'sysprepLab werkt alleen bij buildMethod vm' 'en geen lab bij Image Builder'
+
+    # De instellingen: zonder wachttijd en lab is er niets; de standaard van de proef is 8 minuten; control zet Account vooraan.
+    $plain = Get-SysprepSettings -Config (Read-ImageConfig -Path 'image/config/rise-test.json' -CheckPacks)
+    Assert-True ($null -eq $plain.TimeoutMinutes -and $null -eq $plain.Lab) 'rise-test.json heeft geen wachttijd en geen lab: Prepare-Capture.ps1 krijgt zijn eigen standaard'
+    $inMemory = Get-SysprepSettings -Config ([pscustomobject]@{ buildVm = [pscustomobject]@{ sysprepLab = [pscustomobject]@{ strategies = @('System', 'AccountXaml') } } })
+    Assert-Equal 8 $inMemory.Lab.TimeoutMinutes 'de standaard van een proef is 8 minuten'
+    Assert-Equal 'System,AccountXaml' ($inMemory.Lab.Strategies -join ',') 'de volgorde van de configuratie blijft'
+    Assert-True (-not $inMemory.Lab.Control) 'control is standaard onwaar'
+    $controlMemory = Get-SysprepSettings -Config ([pscustomobject]@{ buildVm = [pscustomobject]@{ sysprepLab = [pscustomobject]@{ control = $true; strategies = @('System', 'AccountXaml') } } })
+    Assert-Equal 'Account,System,AccountXaml' ($controlMemory.Lab.Strategies -join ',') 'met control staat Account vooraan, ook als de lijst haar niet noemt'
+    $controlInList = Get-SysprepSettings -Config ([pscustomobject]@{ buildVm = [pscustomobject]@{ sysprepLab = [pscustomobject]@{ control = $true; strategies = @('System', 'Account') } } })
+    Assert-Equal 'System,Account' ($controlInList.Lab.Strategies -join ',') 'staat Account al in de lijst, dan blijft de volgorde van de configuratie'
+    Assert-Throws { Get-SysprepSettings -Config ([pscustomobject]@{ buildVm = [pscustomobject]@{ sysprepLab = [pscustomobject]@{ strategies = @('Onbekend') } } }) } 'kent de strategie' 'een onbekende strategie wordt ook buiten het schema geweigerd'
+
+    # De rooktest en de controlerun.
+    $smoke = Read-ImageConfig -Path 'image/config/rise-smoke.json' -CheckPacks
+    $smokeSettings = Get-SysprepSettings -Config $smoke
+    Assert-Equal 8 $smokeSettings.TimeoutMinutes 'de rooktest wacht hoogstens 8 minuten op sysprep'
+    Assert-True ($null -ne $smokeSettings.Lab -and -not $smokeSettings.Lab.Control) 'de rooktest heeft het lab, zonder control'
+    Assert-Equal 'AccountXaml,System' ($smokeSettings.Lab.Strategies -join ',') 'met de strategieen AccountXaml en System'
+    Assert-Equal 8 $smokeSettings.Lab.TimeoutMinutes 'van 8 minuten'
+    Assert-Equal 120 ([int] $smoke.buildVm.buildTimeoutMinutes) 'en 120 minuten bouwtijd'
+    $controlConfig = Read-ImageConfig -Path 'image/config/rise-smoke-control.json' -CheckPacks
+    $controlSettings = Get-SysprepSettings -Config $controlConfig
+    Assert-True ($controlSettings.Lab.Control) 'rise-smoke-control.json is de controlerun'
+    Assert-Equal 'Account,AccountXaml,System' ($controlSettings.Lab.Strategies -join ',') 'met Account eerst'
+    Assert-True (-not (Get-PostBuildSettings -Config $controlConfig).Enabled) 'zonder de tests na de build'
+    Assert-Equal 'rise-testapp' ($controlConfig.packs -join ',') 'met het pakket dat het schema eist'
+    Assert-True ((Get-OptionalProperty -InputObject $controlConfig.buildVm -Name 'continueAfterStepFailure' -Default $false) -eq $true) 'in de diagnosemodus'
+    $expected = & $load 'rise-smoke.json'
+    $expected.buildVm.sysprepLab.control = $true
+    $expected.buildVm.sysprepLab.strategies = @('Account', 'AccountXaml', 'System')
+    $expected.postBuild.enabled = $false
+    Assert-Equal ($expected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-control.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-control.json is rise-smoke.json met control, alle drie de strategieen en postBuild uit, en verder niets'
 }
 
 Invoke-ImageTest -Name 'Stappen: de lijst van de bouw-VM heeft dezelfde namen, soorten en volgorde als de customizers van image-template.bicep' -Action {

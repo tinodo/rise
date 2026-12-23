@@ -210,7 +210,11 @@ function Invoke-ImageBuildPreflight {
     $vmScripts = $null
     if ($method -eq 'vm') {
         $update = Get-WindowsUpdateSettings -Config $config
-        $vmScripts = Get-VmBuildScriptInfo -RepositoryRoot $Context.RepositoryRoot -Repository $Context.Repository -CommitSha $Context.CommitSha -WindowsUpdate $update.Enabled
+        $sysprep = Get-SysprepSettings -Config $config
+        $labStrategies = @()
+        if ($null -ne $sysprep.Lab) { $labStrategies = @($sysprep.Lab.Strategies) }
+        $vmScripts = Get-VmBuildScriptInfo -RepositoryRoot $Context.RepositoryRoot -Repository $Context.Repository -CommitSha $Context.CommitSha -WindowsUpdate $update.Enabled `
+            -SysprepTimeout:($null -ne $sysprep.TimeoutMinutes) -Lab:($null -ne $sysprep.Lab) -LabStrategy $labStrategies
         if ($update.Enabled) {
             Write-SafeLine "Bouwmethode vm: Windows Update in hoogstens $($update.MaxPasses) passes (met herstart ertussen), daarna sysprep op de bouw-VM en een versie per gallery."
         }
@@ -234,6 +238,17 @@ function Invoke-ImageBuildPreflight {
     if ($method -eq 'vm') {
         $names = @($probe.Steps | ForEach-Object { [string] $_['name'] })
         Write-SafeLine "Stappen op de bouw-VM, in volgorde: $($names -join ', '); daarna de vastlegfase: $((@($probe.MarkSteps | ForEach-Object { [string] $_['name'] }) -join ', ')), een herstart, de extensies, $((@($probe.CaptureSteps | ForEach-Object { [string] $_['name'] }) -join ', ')) en de versies in de galleries."
+        if ($null -ne $probe.SysprepTimeoutMinutes) {
+            Write-SafeLine "Sysprep wacht hoogstens $($probe.SysprepTimeoutMinutes) minuten (buildVm.sysprepTimeoutMinutes, -SysprepTimeoutSeconds)."
+        }
+        if ($null -ne $probe.LabSteps) {
+            if ($probe.LabSteps.Control) {
+                Write-SafeLine "Sysprep-lab, CONTROLERUN (buildVm.sysprepLab.control): alleen verify-windows-build, geen fase Mark en geen gewone Capture; de strategieen $($probe.LabSteps.Strategies -join ', ') van $($probe.LabSteps.TimeoutMinutes) minuten, na een mislukte proef de diagnose-delen 1, 2, 4 en 5. Er komt geen imageversie en geen test-VM."
+            }
+            else {
+                Write-SafeLine "Sysprep-lab (buildVm.sysprepLab): faalt de gewone Capture met sysprep-timeout of sysprep-failed, dan eerst de diagnose-delen 1 tot en met 5 en daarna de strategieen $($probe.LabSteps.Strategies -join ', ') van $($probe.LabSteps.TimeoutMinutes) minuten, met na een mislukte proef de diagnose-delen 1, 2, 4 en 5. Er komt geen imageversie en geen test-VM."
+            }
+        }
         [void] (New-BuildVmParameters -Config $config -Tags ([ordered]@{ 'rise-owner' = 'rise' }) -SourceVersion '26200.1.1' -AdminPassword (New-TestVmPassword))
     }
 
@@ -465,6 +480,8 @@ function New-BuildSummaryLine {
             $lines.Add('')
             foreach ($captureLine in $captureOutput) { $lines.Add("    $captureLine") }
         }
+        # De sectie Sysprep-diagnose van het sysprep-lab (buildVm.sysprepLab): alleen als het lab draaide.
+        foreach ($labLine in @(Get-VmSysprepLabSummaryLine -Lab (Get-OptionalProperty -InputObject $Facts -Name 'SysprepLab'))) { $lines.Add($labLine) }
     }
     if (@($Facts.TestLines).Count -gt 0) {
         $lines.Add('')

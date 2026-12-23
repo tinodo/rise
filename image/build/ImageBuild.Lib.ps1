@@ -165,6 +165,50 @@ function Get-WindowsUpdateSettings {
     }
 }
 
+# Sysprep bij de bouwmethode vm (buildVm.sysprepTimeoutMinutes en buildVm.sysprepLab). TimeoutMinutes is $null als de configuratie geen
+# wachttijd noemt: de pipeline geeft Prepare-Capture.ps1 dan niet de parameter -SysprepTimeoutSeconds mee en het script gebruikt zijn eigen
+# standaard (20 minuten). Lab is $null zonder sysprepLab. De namen van de strategieen zijn die van de parameter -Strategy van
+# Prepare-Capture.ps1. Met control true staat de strategie Account altijd vooraan: staat ze niet in de lijst, dan komt ze erbij.
+$script:SysprepLabStrategies = @('Account', 'AccountXaml', 'System')
+$script:DefaultSysprepLabMinutes = 8
+
+function Get-SysprepSettings {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Config
+    )
+
+    $section = Get-OptionalProperty -InputObject $Config -Name 'buildVm'
+    $timeout = Get-OptionalProperty -InputObject $section -Name 'sysprepTimeoutMinutes'
+    $lab = Get-OptionalProperty -InputObject $section -Name 'sysprepLab'
+    $labSettings = $null
+    if ($null -ne $lab) {
+        $control = ((Get-OptionalProperty -InputObject $lab -Name 'control' -Default $false) -eq $true)
+        $strategies = [System.Collections.Generic.List[string]]::new()
+        foreach ($strategy in @(Get-OptionalProperty -InputObject $lab -Name 'strategies' -Default @())) {
+            if ($script:SysprepLabStrategies -cnotcontains [string] $strategy) {
+                throw "buildVm.sysprepLab.strategies kent de strategie '$strategy' niet. Bekend: $($script:SysprepLabStrategies -join ', ')."
+            }
+            if (-not $strategies.Contains([string] $strategy)) {
+                $strategies.Add([string] $strategy)
+            }
+        }
+        if ($control -and -not $strategies.Contains('Account')) {
+            $strategies.Insert(0, 'Account')
+        }
+        $labSettings = [pscustomobject]@{
+            Control = $control
+            Strategies = @($strategies)
+            TimeoutMinutes = [int] (Get-OptionalProperty -InputObject $lab -Name 'timeoutMinutes' -Default $script:DefaultSysprepLabMinutes)
+        }
+    }
+    return [pscustomobject]@{
+        TimeoutMinutes = $(if ($null -ne $timeout) { [int] $timeout } else { $null })
+        Lab = $labSettings
+    }
+}
+
 function Test-TextContainsGuid {
     [CmdletBinding()]
     param(
@@ -299,6 +343,19 @@ function Assert-ImageConfig {
     }
     if ($method -eq 'aib' -and (Get-OptionalProperty -InputObject $config.buildVm -Name 'continueAfterStepFailure' -Default $false) -eq $true) {
         $problems.Add('buildVm.continueAfterStepFailure werkt alleen bij buildMethod vm: Image Builder stopt bij de eerste mislukte stap.')
+    }
+    # Sysprep bij de bouwmethode vm: de wachttijd en het lab. Image Builder voert sysprep zelf uit; de lab-proeven leggen niets vast en laten
+    # de run altijd mislukken, dus ze horen bij de diagnosemodus.
+    if ($method -eq 'aib' -and $null -ne (Get-OptionalProperty -InputObject $config.buildVm -Name 'sysprepTimeoutMinutes')) {
+        $problems.Add('buildVm.sysprepTimeoutMinutes werkt alleen bij buildMethod vm: Image Builder voert sysprep zelf uit.')
+    }
+    if ($null -ne (Get-OptionalProperty -InputObject $config.buildVm -Name 'sysprepLab')) {
+        if ($method -eq 'aib') {
+            $problems.Add('buildVm.sysprepLab werkt alleen bij buildMethod vm: Image Builder voert sysprep zelf uit.')
+        }
+        if ((Get-OptionalProperty -InputObject $config.buildVm -Name 'continueAfterStepFailure' -Default $false) -ne $true) {
+            $problems.Add('buildVm.sysprepLab werkt alleen met buildVm.continueAfterStepFailure true: de proeven van het lab leggen niets vast en laten de run altijd mislukken.')
+        }
     }
     if ($method -eq 'aib' -and $null -eq $network) {
         $problems.Add('De sectie network is verplicht bij buildMethod aib.')
@@ -594,14 +651,25 @@ function ConvertTo-PostPackCustomizer {
         # De waarden voor argumenten met een source, bijvoorbeeld @{ appControlMode = 'audit' }.
         [System.Collections.IDictionary] $Value = @{},
 
-        [string] $TempDirectory = $script:PostPackTempDirectory
+        [string] $TempDirectory = $script:PostPackTempDirectory,
+
+        # Alleen voor de stappen die de pipeline zelf maakt en die alleen lezen (de diagnose van Prepare-Capture.ps1): zonder -Apply.
+        [switch] $NoApply
     )
 
     $name = [string] $Step.name
     $scriptPath = "$($TempDirectory.TrimEnd('\'))\rise-step-$name.ps1"
     $arguments = [System.Collections.Generic.List[string]]::new()
-    $arguments.Add('-Apply')
+    if (-not $NoApply) {
+        $arguments.Add('-Apply')
+    }
     foreach ($argument in @(Get-OptionalProperty -InputObject $Step -Name 'arguments' -Default @())) {
+        # Een schakelaar (zoals -Lab) heeft geen waarde. Alleen stappen die de pipeline zelf maakt hebben er een: Read-PostPackArgument geeft
+        # een argument uit post-pack-steps.json nooit het veld switch.
+        if ((Get-OptionalProperty -InputObject $argument -Name 'switch' -Default $false) -eq $true) {
+            $arguments.Add("-$($argument.parameter)")
+            continue
+        }
         $text = [string] (Get-OptionalProperty -InputObject $argument -Name 'value' -Default '')
         $source = [string] (Get-OptionalProperty -InputObject $argument -Name 'source' -Default '')
         if ($source -ne '') {
@@ -721,11 +789,13 @@ function New-WindowsBuildCheckCustomizer {
 }
 
 # Deze namen horen bij de vaste stappen in image-template.bicep en de stap hierboven, en bij de stappen van de bouwmethode vm. Een
-# stap na de pakketten mag ze niet hebben.
+# stap na de pakketten mag ze niet hebben. Hetzelfde geldt voor elke naam die begint met sysprep- of file-sysprep-: dat zijn de stappen
+# van het sysprep-lab (New-SysprepDiagnoseStep en New-SysprepLabStep), die ook met een achtervoegsel in de tijdenlijst komen.
 $script:ReservedCustomizerNames = @(
     'restart-before-updates', 'windows-update', 'restart-after-updates', 'verify-windows-build',
     'file-install-payload', 'install-payload', 'install-packs', 'file-install-payload-final', 'install-payload-final',
     'file-prepare-capture-mark', 'prepare-capture-mark', 'remove-build-account', 'file-prepare-capture', 'prepare-capture')
+$script:ReservedCustomizerPrefixes = @('sysprep-', 'file-sysprep-')
 
 function Assert-UniqueCustomizerName {
     [CmdletBinding()]
@@ -739,6 +809,11 @@ function Assert-UniqueCustomizerName {
     foreach ($name in $names) {
         if ($script:ReservedCustomizerNames -contains $name) {
             throw "De naam $name is van een vaste stap van het sjabloon. Kies een andere naam voor een stap na de pakketten."
+        }
+        foreach ($prefix in $script:ReservedCustomizerPrefixes) {
+            if ($name.StartsWith($prefix, [StringComparison]::Ordinal)) {
+                throw "De naam $name begint met $prefix en is van het sysprep-lab van de bouwmethode vm. Kies een andere naam voor een stap na de pakketten."
+            }
         }
     }
     if (@($names | Select-Object -Unique).Count -ne $names.Count) {
@@ -878,29 +953,121 @@ function New-PrepareCaptureStep {
         [Parameter(Mandatory)]
         [object] $Script,
 
-        [System.Collections.IDictionary] $Value = @{}
+        [System.Collections.IDictionary] $Value = @{},
+
+        # Alleen voor de fase Capture: hoe lang het script op sysprep wacht (-SysprepTimeoutSeconds). Bij 0 geeft de pipeline de parameter niet
+        # mee en geldt de standaard van het script (20 minuten).
+        [int] $SysprepTimeoutSeconds = 0
     )
 
+    $arguments = [System.Collections.Generic.List[object]]::new()
+    $arguments.Add([pscustomobject]@{ parameter = 'Phase'; value = $Phase })
+    if ($Phase -eq 'Capture' -and $SysprepTimeoutSeconds -gt 0) {
+        $arguments.Add([pscustomobject]@{ parameter = 'SysprepTimeoutSeconds'; value = [string] $SysprepTimeoutSeconds })
+    }
     $step = [pscustomobject]@{
         name = if ($Phase -eq 'Mark') { 'prepare-capture-mark' } else { 'prepare-capture' }
         scriptUri = [string] $Script.scriptUri
         sha256Checksum = [string] $Script.sha256Checksum
-        arguments = @([pscustomobject]@{ parameter = 'Phase'; value = $Phase })
+        arguments = @($arguments)
     }
     return @(ConvertTo-PostPackCustomizer -Step $step -Value $Value)
 }
 
+# Het sysprep-lab (buildVm.sysprepLab, zie VmBuild.Lib.ps1): de stappen die de pipeline draait als de gewone Capture met sysprep-timeout of
+# sysprep-failed faalt, of in de controlerun. Elke stap is, zoals de fasen hierboven, een File-stap en een PowerShell-stap met een eigen
+# aanroep van Prepare-Capture.ps1 (de PowerShell-stap ruimt het tijdelijke script op). De namen beginnen met sysprep- (de stap) en
+# file-sysprep- (het ophalen): die voorvoegsels zijn gereserveerd (Assert-UniqueCustomizerName).
+$script:SysprepDiagnoseParts = @(1, 2, 3, 4, 5)
+
+# De naam van een strategie in een stapnaam: Account wordt account, AccountXaml wordt account-xaml en System wordt system.
+function Get-SysprepLabSlug {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Account', 'AccountXaml', 'System')]
+        [string] $Strategy
+    )
+
+    return ([regex]::Replace($Strategy, '(?<=[a-z])(?=[A-Z])', '-')).ToLowerInvariant()
+}
+
+# Diagnose deel N van Prepare-Capture.ps1: -Phase Diagnose -Part N, alleen lezen, dus zonder -Apply. Het script schrijft hoogstens 3300 bytes
+# ASCII per deel (1 statuslog, 2 setupact.log, 3 setuperr.log en CBS.log, 4 processen, threads, taken en diensten, 5 gebeurtenissen).
+function New-SysprepDiagnoseStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateRange(1, 5)]
+        [int] $Part,
+
+        [Parameter(Mandatory)]
+        [object] $Script
+    )
+
+    $step = [pscustomobject]@{
+        name = "sysprep-diagnose-$Part"
+        scriptUri = [string] $Script.scriptUri
+        sha256Checksum = [string] $Script.sha256Checksum
+        arguments = @(
+            [pscustomobject]@{ parameter = 'Phase'; value = 'Diagnose' },
+            [pscustomobject]@{ parameter = 'Part'; value = [string] $Part })
+    }
+    return @(ConvertTo-PostPackCustomizer -Step $step -NoApply)
+}
+
+# Een proef van het lab: -Phase Capture -Lab -Strategy X -WeggegooideVm -Apply -SysprepTimeoutSeconds N. Het script slaat de controles van RISE
+# over, ruimt resten van een eerdere poging op en meldt RISE-CAPTURE met de strategie. -WeggegooideVm zegt dat de VM na de run wordt weggegooid:
+# de pipeline legt in de diagnosemodus nooit een VM vast (geen deallocate, geen generalize, geen versie).
+function New-SysprepLabStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Account', 'AccountXaml', 'System')]
+        [string] $Strategy,
+
+        [Parameter(Mandatory)]
+        [ValidateRange(120, 3000)]
+        [int] $TimeoutSeconds,
+
+        [Parameter(Mandatory)]
+        [object] $Script
+    )
+
+    $step = [pscustomobject]@{
+        name = "sysprep-lab-$(Get-SysprepLabSlug -Strategy $Strategy)"
+        scriptUri = [string] $Script.scriptUri
+        sha256Checksum = [string] $Script.sha256Checksum
+        arguments = @(
+            [pscustomobject]@{ parameter = 'Phase'; value = 'Capture' },
+            [pscustomobject]@{ parameter = 'Lab'; switch = $true },
+            [pscustomobject]@{ parameter = 'Strategy'; value = $Strategy },
+            [pscustomobject]@{ parameter = 'WeggegooideVm'; switch = $true },
+            [pscustomobject]@{ parameter = 'SysprepTimeoutSeconds'; value = [string] $TimeoutSeconds })
+    }
+    return @(ConvertTo-PostPackCustomizer -Step $step)
+}
+
 # Wat de pipeline van Prepare-Capture.ps1 verwacht: de parameters -Apply en -Phase, met Mark en Capture in de ValidateSet van -Phase, en de
-# resultaatregels RISE-MARK {"ok":true,"marked":true} en RISE-CAPTURE {"ok":true,"state":"..."} in de tekst. De preflight controleert dit op
-# de commit van de build, zodat een script dat de fasen niet kent de run stopt voor er iets in Azure is gemaakt, in plaats van na een half uur op de
-# bouw-VM. Geeft de lijst met afwijkingen, leeg als alles klopt. Het script is Windows PowerShell 5.1; de syntaxis die de controle leest (de
-# parameters, hun ValidateSet) is voor de parser van PowerShell 7 gelijk.
+# resultaatregels RISE-MARK {"ok":true,"marked":true} en RISE-CAPTURE {"ok":true,"state":"..."} in de tekst. Noemt de configuratie een wachttijd
+# voor sysprep (buildVm.sysprepTimeoutMinutes), dan ook de parameter -SysprepTimeoutSeconds. Heeft ze het sysprep-lab (buildVm.sysprepLab), dan
+# ook de fase Diagnose met -Part, en voor de proeven de parameters -Lab, -Strategy (met elke strategie van de configuratie) en
+# -WeggegooideVm. De preflight controleert dit op de commit van de build, zodat een script dat de fasen niet kent de run stopt voor er iets in
+# Azure is gemaakt, in plaats van na een half uur op de bouw-VM. Geeft de lijst met afwijkingen, leeg als alles klopt. Het script is Windows
+# PowerShell 5.1; de syntaxis die de controle leest (de parameters, hun ValidateSet) is voor de parser van PowerShell 7 gelijk.
 function Get-PrepareCaptureContractProblem {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
         [AllowEmptyString()]
-        [string] $ScriptText
+        [string] $ScriptText,
+
+        [switch] $SysprepTimeout,
+
+        [switch] $Lab,
+
+        [AllowEmptyCollection()]
+        [string[]] $Strategy = @()
     )
 
     $problems = [System.Collections.Generic.List[string]]::new()
@@ -924,15 +1091,48 @@ function Get-PrepareCaptureContractProblem {
             $sets[[string] $parameter.Name.VariablePath.UserPath] = $values
         }
     }
-    foreach ($name in 'Apply', 'Phase') {
+    $needed = [System.Collections.Generic.List[string]]::new()
+    $needed.Add('Apply')
+    $needed.Add('Phase')
+    if ($SysprepTimeout -or $Lab) {
+        $needed.Add('SysprepTimeoutSeconds')
+    }
+    if ($Lab) {
+        foreach ($name in 'Part', 'Lab', 'Strategy', 'WeggegooideVm') {
+            $needed.Add($name)
+        }
+    }
+    foreach ($name in $needed) {
         if (-not $sets.ContainsKey($name)) {
             $problems.Add("de parameter -$name ontbreekt")
         }
     }
+    $phases = [System.Collections.Generic.List[string]]::new()
+    $phases.Add('Mark')
+    $phases.Add('Capture')
+    if ($Lab) {
+        $phases.Add('Diagnose')
+    }
     if ($sets.ContainsKey('Phase')) {
-        foreach ($value in 'Mark', 'Capture') {
+        foreach ($value in $phases) {
             if ($sets['Phase'] -notcontains $value) {
                 $problems.Add("-Phase kent de waarde $value niet")
+            }
+        }
+    }
+    # De strategieen: staat er een ValidateSet bij -Strategy, dan moet elke strategie van de configuratie erin staan; zonder ValidateSet moet de
+    # naam als tekst in het script staan.
+    if ($Lab -and $sets.ContainsKey('Strategy')) {
+        foreach ($name in $Strategy) {
+            $known = $false
+            if (@($sets['Strategy']).Count -gt 0) {
+                $known = ($sets['Strategy'] -ccontains $name)
+            }
+            else {
+                $known = $ScriptText.Contains("'$name'")
+            }
+            if (-not $known) {
+                $problems.Add("-Strategy kent de strategie $name niet")
             }
         }
     }
@@ -959,7 +1159,15 @@ function Get-VmBuildScriptInfo {
         [Parameter(Mandatory)]
         [string] $CommitSha,
 
-        [bool] $WindowsUpdate = $true
+        [bool] $WindowsUpdate = $true,
+
+        # Wat de configuratie van Prepare-Capture.ps1 vraagt: een wachttijd voor sysprep, en het sysprep-lab met zijn strategieen.
+        [switch] $SysprepTimeout,
+
+        [switch] $Lab,
+
+        [AllowEmptyCollection()]
+        [string[]] $LabStrategy = @()
     )
 
     $info = @{}
@@ -980,9 +1188,12 @@ function Get-VmBuildScriptInfo {
             }
         }
         if ($name -eq 'Prepare-Capture.ps1') {
-            $problems = @(Get-PrepareCaptureContractProblem -ScriptText ([IO.File]::ReadAllText($full)))
+            $problems = @(Get-PrepareCaptureContractProblem -ScriptText ([IO.File]::ReadAllText($full)) -SysprepTimeout:$SysprepTimeout -Lab:$Lab -Strategy $LabStrategy)
             if ($problems.Count -gt 0) {
-                throw "$relative past niet bij de pipeline: $($problems -join '; '). De pipeline roept het script aan met -Apply -Phase 'Mark' en -Apply -Phase 'Capture' en leest RISE-MARK en RISE-CAPTURE."
+                $asked = "-Apply -Phase 'Mark' en -Apply -Phase 'Capture'"
+                if ($SysprepTimeout -or $Lab) { $asked += ' (met -SysprepTimeoutSeconds)' }
+                if ($Lab) { $asked += ", -Phase 'Diagnose' -Part N en -Phase 'Capture' -Lab -Strategy X -WeggegooideVm voor het sysprep-lab" }
+                throw "$relative past niet bij de pipeline: $($problems -join '; '). De pipeline roept het script aan met $asked en leest RISE-MARK en RISE-CAPTURE."
             }
         }
         $info[$name] = [pscustomobject]@{
@@ -1345,6 +1556,33 @@ function New-ImageBuildParameters {
         if ($null -eq $capture) {
             throw 'De bouwmethode vm heeft het script Prepare-Capture.ps1 nodig (image/build/vm).'
         }
+        $sysprep = Get-SysprepSettings -Config $Config
+        $captureTimeoutSeconds = 0
+        if ($null -ne $sysprep.TimeoutMinutes) {
+            $captureTimeoutSeconds = [int] $sysprep.TimeoutMinutes * 60
+        }
+        # Het sysprep-lab (buildVm.sysprepLab): de diagnose-delen en de proeven, als paren van een File-stap en een PowerShell-stap.
+        $labSteps = $null
+        if ($null -ne $sysprep.Lab) {
+            $diagnoseSteps = [System.Collections.Generic.List[object]]::new()
+            foreach ($part in $script:SysprepDiagnoseParts) {
+                $diagnoseSteps.Add([pscustomobject]@{ Part = [int] $part; Steps = @(New-SysprepDiagnoseStep -Part $part -Script $capture) })
+            }
+            $attemptSteps = [System.Collections.Generic.List[object]]::new()
+            foreach ($strategy in $sysprep.Lab.Strategies) {
+                $attemptSteps.Add([pscustomobject]@{
+                        Strategy = [string] $strategy
+                        Steps = @(New-SysprepLabStep -Strategy $strategy -TimeoutSeconds ([int] $sysprep.Lab.TimeoutMinutes * 60) -Script $capture)
+                    })
+            }
+            $labSteps = [pscustomobject]@{
+                Control = [bool] $sysprep.Lab.Control
+                TimeoutMinutes = [int] $sysprep.Lab.TimeoutMinutes
+                Strategies = @($sysprep.Lab.Strategies)
+                DiagnoseSteps = @($diagnoseSteps)
+                AttemptSteps = @($attemptSteps)
+            }
+        }
         return [pscustomobject]@{
             BuildMethod = 'vm'
             RunResourceGroup = $runResourceGroup
@@ -1359,7 +1597,10 @@ function New-ImageBuildParameters {
             # De vastlegfase heeft twee delen: MarkSteps (de fase Mark van Prepare-Capture.ps1, na de lockdown en voor de herstart) en
             # CaptureSteps (na de herstart: het bouwaccount en de fase Capture, sysprep). Zie VmBuild.Lib.ps1 (Invoke-VmCapture).
             MarkSteps = @(New-PrepareCaptureStep -Phase Mark -Script $capture -Value $stepValues)
-            CaptureSteps = @(New-BuildAccountRemovalStep) + @(New-PrepareCaptureStep -Phase Capture -Script $capture -Value $stepValues)
+            CaptureSteps = @(New-BuildAccountRemovalStep) + @(New-PrepareCaptureStep -Phase Capture -Script $capture -Value $stepValues -SysprepTimeoutSeconds $captureTimeoutSeconds)
+            # De wachttijd op sysprep in minuten ($null: niet gevraagd, het script gebruikt zijn standaard) en het sysprep-lab ($null zonder lab).
+            SysprepTimeoutMinutes = $sysprep.TimeoutMinutes
+            LabSteps = $labSteps
             ArtifactTags = $artifactTags
             TargetGalleries = @($templateGalleries)
             BuildTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'buildTimeoutMinutes' -Default $script:DefaultBuildTimeoutMinutes)
@@ -1416,6 +1657,8 @@ function New-ImageBuildParameters {
         Steps = @()
         MarkSteps = @()
         CaptureSteps = @()
+        SysprepTimeoutMinutes = $null
+        LabSteps = $null
         ArtifactTags = $artifactTags
         TargetGalleries = @($templateGalleries)
         BuildTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $Config.buildVm -Name 'buildTimeoutMinutes' -Default $script:DefaultBuildTimeoutMinutes)

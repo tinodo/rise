@@ -91,6 +91,36 @@ function Get-FakeRunResult {
             default { }
         }
     }
+    elseif ($label -match '^sysprep-diagnose-(?<n>[1-5])(, na (?<after>[a-z-]+))?$') {
+        # Een diagnose-deel van Prepare-Capture.ps1 (-Phase Diagnose -Part N): alleen lezen, gewone regels.
+        for ($i = 1; $i -le [int] $o.DiagnoseLines; $i++) { $extra.Add("diagnose deel $($Matches['n']) regel $i") }
+        foreach ($line in @($o.DiagnoseExtra)) { $extra.Add([string] $line) }
+    }
+    elseif ($label -match '^sysprep-lab-(?<slug>[a-z-]+)$') {
+        # Een proef van het sysprep-lab (-Phase Capture -Lab -Strategy X -WeggegooideVm -Apply): de uitslag per strategie staat in Lab.
+        $strategy = switch ($Matches['slug']) { 'account' { 'Account' } 'account-xaml' { 'AccountXaml' } 'system' { 'System' } default { 'Onbekend' } }
+        for ($i = 1; $i -le [int] $o.LabLines; $i++) { $extra.Add("proef $strategy regel $i") }
+        $labMode = 'timeout'
+        if ($o.Lab.ContainsKey($strategy)) { $labMode = [string] $o.Lab[$strategy] }
+        $tailFields = ',"strategy":"' + $strategy + '","lab":true}'
+        switch ($labMode) {
+            'ok' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"' + $tailFields) }
+            'ok-zonder-strategie' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}') }
+            'ok-andere-strategie' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE","strategy":"Anders","lab":true}') }
+            'silent' { $extra.Add('proef gedaan') }
+            'timeout' {
+                $failed = @($extra) + @('SYSPREP: na 480 seconden is ImageState niet bereikt', ('RISE-CAPTURE {"ok":false,"reason":"sysprep-timeout"' + $tailFields))
+                return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
+            }
+            'failed' {
+                $failed = @($extra) + @('SYSPREP: de taak is geeindigd zonder ImageState', ('RISE-CAPTURE {"ok":false,"reason":"sysprep-failed"' + $tailFields))
+                return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
+            }
+            'nosentinel-fail' {
+                return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra @($extra) -BootStart $start -BootEnd $now); Error = '' }
+            }
+        }
+    }
     elseif ($label -in 'prepare-capture-mark', 'diagnose-prepare-capture-mark') {
         # Wat de echte fase Mark van Prepare-Capture.ps1 meldt: RISE-MARK {"ok":true,"marked":true}; bij een mislukking de reden en afsluitcode 1.
         for ($i = 1; $i -le [int] $o.MarkLines; $i++) { $extra.Add("markering regel $i") }
@@ -111,6 +141,19 @@ function Get-FakeRunResult {
             'ok' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}') }
             'notok' { $extra.Add('RISE-CAPTURE {"ok":false,"state":"IMAGE_STATE_COMPLETE"}') }
             'wrongstate' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_COMPLETE"}') }
+            # Zoals het echte script bij een sysprep dat niet klaar komt: de reden in de resultaatregel en afsluitcode 1.
+            'timeout' {
+                $failed = @($extra) + @('SYSPREP: na 480 seconden is ImageState niet bereikt', 'RISE-CAPTURE {"ok":false,"reason":"sysprep-timeout"}')
+                return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
+            }
+            'sysprepfailed' {
+                $failed = @($extra) + @('SYSPREP: de taak is geeindigd zonder ImageState', 'RISE-CAPTURE {"ok":false,"reason":"sysprep-failed"}')
+                return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
+            }
+            'markerMissing' {
+                $failed = @($extra) + @('RISE-CAPTURE {"ok":false,"reason":"build-marker-missing"}')
+                return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
+            }
             default { $extra.Add('sysprep gestart') }
         }
         if ($o.AddExtensionAfterCapture) { $vm.Extensions.Add($o.AddExtensionAfterCapture) }
@@ -139,6 +182,12 @@ function New-VmFake {
         Capture = 'ok'
         Mark = 'ok'
         MarkLines = 0
+        # Het sysprep-lab: het aantal regels per diagnose-deel en per proef, extra regels in een diagnose-deel, en de uitslag per strategie
+        # (ok, timeout, failed, silent, nosentinel-fail, ok-zonder-strategie, ok-andere-strategie); een strategie die er niet staat, geeft timeout.
+        DiagnoseLines = 3
+        DiagnoseExtra = @()
+        LabLines = 2
+        Lab = @{}
         Account = 'builtin'
         CaptureLines = 0
         CaptureExtra = @()
@@ -458,12 +507,32 @@ New-Item -ItemType Directory -Path $privateTemp -Force | Out-Null
 $env:TEMP = $privateTemp
 $env:TMP = $privateTemp
 
+# Kent het echte Prepare-Capture.ps1 van deze repository het sysprep-lab al (de fase Diagnose, -Part, -Lab, -Strategy, -WeggegooideVm en
+# -SysprepTimeoutSeconds)? Zo niet, dan staan de problemen in RealLabProblems en krijgt de kopie in de proefopstelling de parameters (New-VmFixture).
+$script:RealLabProblems = @(Get-PrepareCaptureContractProblem -ScriptText (Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'build\vm\Prepare-Capture.ps1') -Raw) -SysprepTimeout -Lab -Strategy $script:SysprepLabStrategies)
+$script:RealScriptHasLab = ($script:RealLabProblems.Count -eq 0)
+
 function New-VmFixture {
     $repo = Join-Path $work 'repo'
     New-Item -ItemType Directory -Path (Join-Path $repo 'image') -Force | Out-Null
     foreach ($folder in 'bicep', 'build', 'config', 'packs', 'payload', 'policy', 'schemas', 'tools') {
         $source = Join-Path (Get-ImageRoot) $folder
         if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $repo "image\$folder") -Recurse }
+    }
+    # Het echte Prepare-Capture.ps1 kent het sysprep-lab (de fase Diagnose met -Part, -Lab, -Strategy, -WeggegooideVm en -SysprepTimeoutSeconds) pas
+    # als de bijdrage van de runtime-eigenaar op main staat. Zolang dat niet zo is, krijgt de kopie in deze proefopstelling die parameters
+    # erbij, zodat de logica van de pipeline toch getoetst wordt (de nep-VM voert het script nooit uit); de toets op het echte script slaat dan
+    # zichtbaar over (zie 'Contract met de echte VM-scripts'). Past de nepuitbreiding niet meer op de parameterregel, dan mislukt de opstelling
+    # met een duidelijke melding.
+    if (-not $script:RealScriptHasLab) {
+        $path = Join-Path $repo 'image\build\vm\Prepare-Capture.ps1'
+        $text = Get-Content -LiteralPath $path -Raw
+        $old = "[ValidateSet('Capture', 'Mark')] [string] `$Phase = 'Capture',"
+        if (-not $text.Contains($old)) {
+            throw 'De proefopstelling kan Prepare-Capture.ps1 niet uitbreiden met de parameters van het sysprep-lab: de regel met -Phase is anders dan verwacht. Pas de nepuitbreiding in Test-BuildVm.ps1 (New-VmFixture) aan, of laat het script de parameters zelf hebben.'
+        }
+        $new = "[ValidateSet('Capture', 'Mark', 'Diagnose')] [string] `$Phase = 'Capture', [ValidateRange(1, 5)] [int] `$Part = 1, [switch] `$Lab, [ValidateSet('Account', 'AccountXaml', 'System')] [string] `$Strategy = 'Account', [switch] `$WeggegooideVm, [ValidateRange(120, 3000)] [int] `$SysprepTimeoutSeconds = 1200,"
+        [IO.File]::WriteAllText($path, $text.Replace($old, $new))
     }
     return $repo
 }
@@ -548,6 +617,121 @@ function Get-FakeTimeline {
         }
     }
     return @($timeline)
+}
+
+# --- Hulpmiddelen voor de tests van het sysprep-lab (buildVm.sysprepLab) ---
+
+# Een variant van rise-test.json zoals de rooktest: zonder Windows Update, in de diagnosemodus, met een wachttijd voor sysprep en met het
+# sysprep-lab (of, met -NoLab, alleen met de wachttijd).
+function Set-LabConfig {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [bool] $Control = $false,
+
+        [string[]] $Strategy = @('AccountXaml', 'System'),
+
+        [int] $LabMinutes = 8,
+
+        [int] $SysprepMinutes = 8,
+
+        [switch] $NoLab
+    )
+
+    $script:LabOptions = @{ Control = $Control; Strategy = @($Strategy); LabMinutes = $LabMinutes; SysprepMinutes = $SysprepMinutes; NoLab = [bool] $NoLab }
+    return Set-FixtureConfig -Name $Name -Change {
+        param($c)
+        $o = $script:LabOptions
+        $c.windowsUpdate = [pscustomobject]@{ enabled = $false }
+        $c.buildVm | Add-Member -NotePropertyName 'continueAfterStepFailure' -NotePropertyValue $true
+        $c.buildVm | Add-Member -NotePropertyName 'sysprepTimeoutMinutes' -NotePropertyValue ([int] $o.SysprepMinutes)
+        if (-not $o.NoLab) {
+            $lab = [pscustomobject]@{ control = [bool] $o.Control; strategies = @($o.Strategy); timeoutMinutes = [int] $o.LabMinutes }
+            $c.buildVm | Add-Member -NotePropertyName 'sysprepLab' -NotePropertyValue $lab
+        }
+    }
+}
+
+# De labels van het sysprep-lab in de volgorde van de run (de tijdlijn van de nep-VM), zonder wat de gewone keten deed.
+function Get-LabTimeline {
+    return @(Get-FakeTimeline | Where-Object { $_ -like '*sysprep-*' })
+}
+
+# De labels van de diagnose-delen Part: voor elk deel een File-stap en een PowerShell-stap, na een proef met het achtervoegsel ', na <naam>'.
+function Get-DiagnoseLabel {
+    param(
+        [Parameter(Mandatory)]
+        [int[]] $Part,
+
+        [string] $After = ''
+    )
+
+    $suffix = ''
+    if ($After -ne '') { $suffix = ", na $After" }
+    $labels = [System.Collections.Generic.List[string]]::new()
+    foreach ($number in $Part) {
+        $labels.Add("file-sysprep-diagnose-$number$suffix")
+        $labels.Add("sysprep-diagnose-$number$suffix")
+    }
+    return @($labels)
+}
+
+# De eigen tijdslimiet (--timeout-in-seconds) van de Run Command met dit label, de eerste die er was.
+function Get-FakeRunTimeout {
+    param([Parameter(Mandatory)] [string] $Label)
+
+    $labels = @($script:Vm.ScriptTexts | ForEach-Object { [regex]::Match($_, 'RISE-STEP \{"name":"(?<l>[^"]+)"').Groups['l'].Value })
+    $created = 0
+    for ($i = 0; $i -lt $script:Calls.Count; $i++) {
+        if ($script:Calls[$i] -ne 'vm run-command create') { continue }
+        if ($labels[$created] -eq $Label) { return [int] (Get-OptionValue -Arguments $script:CallArgs[$i] -Name '--timeout-in-seconds') }
+        $created++
+    }
+    throw "Er was geen Run Command met het label $Label."
+}
+
+# Een blok van de sectie Sysprep-diagnose in de samenvatting: de kop die met Title begint en de regels eronder zonder hun 4 spaties.
+function Get-LabSection {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Summary,
+
+        [Parameter(Mandatory)]
+        [string] $Title
+    )
+
+    $lines = @($Summary -split "\r?\n")
+    $heading = "#### $Title"
+    $at = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i].StartsWith($heading, [StringComparison]::Ordinal)) { $at = $i; break }
+    }
+    if ($at -lt 0) {
+        return [pscustomobject]@{ Found = $false; Heading = ''; Lines = @() }
+    }
+    $found = [System.Collections.Generic.List[string]]::new()
+    for ($i = $at + 2; $i -lt $lines.Count; $i++) {
+        if (-not $lines[$i].StartsWith('    ')) { break }
+        $found.Add($lines[$i].Substring(4))
+    }
+    return [pscustomobject]@{ Found = $true; Heading = [string] $lines[$at]; Lines = @($found) }
+}
+
+# De rijen van de tabel bovenaan de sectie Sysprep-diagnose: strategie, uitslag, seconden en reden.
+function Get-LabRow {
+    param([Parameter(Mandatory)] [string] $Summary)
+
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $inTable = $false
+    foreach ($line in @($Summary -split "\r?\n")) {
+        if ($line -eq '| Strategie | Uitslag | Seconden | Reden |') { $inTable = $true; continue }
+        if (-not $inTable -or $line -eq '|---|---|---|---|') { continue }
+        if (-not $line.StartsWith('|')) { break }
+        $cells = @($line.Trim('|').Split('|') | ForEach-Object { $_.Trim() })
+        $rows.Add([pscustomobject]@{ Strategy = $cells[0]; Outcome = $cells[1]; Seconds = $cells[2]; Reason = $cells[3] })
+    }
+    return @($rows)
 }
 
 try {
@@ -1489,7 +1673,7 @@ function Remove-Item {
         Assert-True ($run.Output -match 'vm: WAARSCHUWING: het profiel van rise-sysprep') 'het log noemt haar ook'
     }
 
-    Invoke-ImageTest -Name 'Contract met de echte VM-scripts (image/build/vm): ze parsen in Windows PowerShell 5.1, de parameters die de pipeline meegeeft bestaan (Prepare-Capture.ps1 -Apply -Phase Mark|Capture), en de ImageState en de resultaatregels (RISE-MARK, RISE-CAPTURE, RISE-WU) komen overeen' -Action {
+    Invoke-ImageTest -Name 'Contract met de echte VM-scripts (image/build/vm): ze parsen in Windows PowerShell 5.1, de parameters die de pipeline meegeeft bestaan (Prepare-Capture.ps1 -Apply -Phase Mark|Capture; voor het sysprep-lab ook -Phase Diagnose -Part, -Lab -Strategy -WeggegooideVm en -SysprepTimeoutSeconds, zodra het script ze kent), en de ImageState en de resultaatregels (RISE-MARK, RISE-CAPTURE, RISE-WU) komen overeen' -Action {
         $vmDirectory = Join-Path (Get-ImageRoot) 'build\vm'
         $names = @('Update-Windows.ps1', 'Prepare-Capture.ps1')
         $parsed = @{}
@@ -1524,15 +1708,17 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         foreach ($name in $names) {
             $sets = $json.$name.sets
             $phase = @()
+            $strategy = @()
             if ($null -ne $sets -and $sets.PSObject.Properties['Phase']) { $phase = @($sets.Phase) }
-            $parsed[$name] = [pscustomobject]@{ Errors = [int] $json.$name.errors; Parameters = @($json.$name.parameters); Phase = $phase }
+            if ($null -ne $sets -and $sets.PSObject.Properties['Strategy']) { $strategy = @($sets.Strategy) }
+            $parsed[$name] = [pscustomobject]@{ Errors = [int] $json.$name.errors; Parameters = @($json.$name.parameters); Phase = $phase; Strategy = $strategy }
         }
         foreach ($name in $names) { Assert-Equal 0 $parsed[$name].Errors "$name heeft geen parsefouten" }
 
         # De parameters in de aanroepen die de pipeline maakt.
         $nameOf = {
             param([string[]] $Line)
-            $call = @($Line | Where-Object { $_ -match "^\s*& '[^']+' -Apply" })[0]
+            $call = @($Line | Where-Object { $_ -match "^\s*& '[^']+' -" })[0]
             @([regex]::Matches($call, '(?:^|\s)-(?<name>[A-Za-z]+)(?=\s|$)') | ForEach-Object { $_.Groups['name'].Value })
         }
         $usedUpdate = & $nameOf @(ConvertTo-VmWindowsUpdateLine -Step $updateStep)
@@ -1548,6 +1734,32 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         Assert-True ((@($captureCall['inline']) -join "`n").Contains(" -Apply -Phase 'Capture'") -and (@($markCall['inline']) -join "`n").Contains(" -Apply -Phase 'Mark'")) 'de fase staat altijd in de aanroep: Mark voor de herstart, Capture erna'
         Assert-True ($parsed['Prepare-Capture.ps1'].Phase -contains 'Mark' -and $parsed['Prepare-Capture.ps1'].Phase -contains 'Capture') "-Phase kent Mark en Capture (ValidateSet: $($parsed['Prepare-Capture.ps1'].Phase -join ', '))"
         Assert-True ($parsed['Prepare-Capture.ps1'].Parameters -contains 'RequireProfileRemoval') 'de schakelaar -RequireProfileRemoval bestaat, en de pipeline gebruikt die niet'
+
+        # Het sysprep-lab: de parameters in de aanroepen van de diagnose-delen, de proeven en de wachttijd. Ze zijn getoetst tegen het echte script
+        # zodra dat het lab kent; tot dan slaat die toets zichtbaar over (de logica van de pipeline is dan getoetst tegen de nepuitbreiding van de
+        # proefopstelling, zie New-VmFixture).
+        $labScriptInfo = [pscustomobject]@{ scriptUri = $fixtureCaptureScript.scriptUri; sha256Checksum = $fixtureCaptureScript.sha256Checksum }
+        $powerShellStep = { param([object[]] $Steps) @($Steps | Where-Object { [string] $_['type'] -eq 'PowerShell' })[0] }
+        $usedDiagnose = @(& $nameOf @((& $powerShellStep @(New-SysprepDiagnoseStep -Part 3 -Script $labScriptInfo))['inline']))
+        $usedAttempt = @(& $nameOf @((& $powerShellStep @(New-SysprepLabStep -Strategy 'AccountXaml' -TimeoutSeconds 480 -Script $labScriptInfo))['inline']))
+        $usedTimeout = @(& $nameOf @((& $powerShellStep @(New-PrepareCaptureStep -Phase Capture -Script $labScriptInfo -SysprepTimeoutSeconds 480))['inline']))
+        Assert-Equal 'Phase,Part' ($usedDiagnose -join ',') 'een diagnose-deel krijgt -Phase en -Part, alleen lezen: zonder -Apply'
+        Assert-Equal 'Apply,Phase,Lab,Strategy,WeggegooideVm,SysprepTimeoutSeconds' ($usedAttempt -join ',') 'een proef krijgt -Apply, -Phase, -Lab, -Strategy, -WeggegooideVm en -SysprepTimeoutSeconds'
+        Assert-Equal 'Apply,Phase,SysprepTimeoutSeconds' ($usedTimeout -join ',') 'de gewone Capture krijgt met een wachttijd ook -SysprepTimeoutSeconds'
+        if ($script:RealScriptHasLab) {
+            foreach ($parameter in @($usedDiagnose) + @($usedAttempt) + @($usedTimeout)) {
+                Assert-True ($parsed['Prepare-Capture.ps1'].Parameters -contains $parameter) "Prepare-Capture.ps1 kent -$parameter"
+            }
+            Assert-True ($parsed['Prepare-Capture.ps1'].Phase -contains 'Diagnose') "-Phase kent Diagnose (ValidateSet: $($parsed['Prepare-Capture.ps1'].Phase -join ', '))"
+            if (@($parsed['Prepare-Capture.ps1'].Strategy).Count -gt 0) {
+                foreach ($labStrategy in $script:SysprepLabStrategies) {
+                    Assert-True ($parsed['Prepare-Capture.ps1'].Strategy -ccontains $labStrategy) "-Strategy kent $labStrategy (ValidateSet: $($parsed['Prepare-Capture.ps1'].Strategy -join ', '))"
+                }
+            }
+        }
+        else {
+            ('SKIP: het echte Prepare-Capture.ps1 kent het sysprep-lab nog niet (' + ($script:RealLabProblems -join '; ') + '); de aanroepen van het lab zijn alleen getoetst tegen de nepuitbreiding van de proefopstelling.') | Out-Host
+        }
 
         # De resultaatregels en de ImageState in de bron van de scripts.
         $updateSource = Get-Content -LiteralPath (Join-Path $vmDirectory 'Update-Windows.ps1') -Raw
@@ -2247,6 +2459,392 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         Assert-True ($run.Summary -notmatch 'na eerdere fout uitgevoerd') 'zonder diagnosemodus draait er niets na een fout'
         Assert-True ($run.Summary -match '(?m)^    FOUT: de stap faalde$') 'met de laatste regels van de VM'
         Assert-True ($run.Summary -notmatch 'Diagnosemodus \(buildVm') 'en zonder de notitie over de diagnosemodus'
+    }
+
+    # --- Het sysprep-lab (buildVm.sysprepLab): diagnose-delen en proeven na een gewone Capture die met sysprep-timeout faalt, en de controlerun ---
+
+    $labPath = Set-LabConfig -Name 'rise-lab'
+    $labControlPath = Set-LabConfig -Name 'rise-lab-control' -Control $true
+
+    Invoke-ImageTest -Name 'Sysprep-lab: de stappen (diagnose-delen alleen lezen, proeven met -Lab -Strategy -WeggegooideVm en de wachttijd in seconden), unieke namen, Account vooraan in de controlerun; zonder sysprepLab en sysprepTimeoutMinutes geen lab en geen wachttijd' -Action {
+        $labConfigObject = Read-ImageConfig -Path (Set-LabConfig -Name 'rise-lab-steps') -RepositoryRoot $script:Repo -CheckPacks
+        $labScripts = Get-VmBuildScriptInfo -RepositoryRoot $script:Repo -Repository 'tinodo/rise' -CommitSha $sha -WindowsUpdate $false -SysprepTimeout -Lab -LabStrategy @('AccountXaml', 'System')
+        $built = New-ImageBuildParameters -Config $labConfigObject -RunId '1234567890' -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest `
+            -PayloadScriptSha256 ('b' * 64) -PostPackSteps $postPack -VmScripts $labScripts -Now $baseTime
+        $callOf = { param($Step) (@($Step['inline'] | Where-Object { $_ -match "^\s*& '" })[0]).Trim() }
+
+        Assert-Equal 8 $built.SysprepTimeoutMinutes 'de wachttijd van sysprep uit de configuratie'
+        $prepare = @($built.CaptureSteps | Where-Object { [string] $_['name'] -eq 'prepare-capture' })[0]
+        Assert-Equal "& 'C:\Windows\Temp\rise-step-prepare-capture.ps1' -Apply -Phase 'Capture' -SysprepTimeoutSeconds '480'" (& $callOf $prepare) 'de gewone Capture krijgt de wachttijd in seconden'
+        $mark = @($built.MarkSteps | Where-Object { [string] $_['name'] -eq 'prepare-capture-mark' })[0]
+        Assert-Equal "& 'C:\Windows\Temp\rise-step-prepare-capture-mark.ps1' -Apply -Phase 'Mark'" (& $callOf $mark) 'de fase Mark krijgt de wachttijd niet'
+
+        $lab = $built.LabSteps
+        Assert-True ($null -ne $lab) 'het lab heeft stappen'
+        Assert-Equal 8 $lab.TimeoutMinutes 'de duur van een proef in minuten'
+        Assert-Equal 'AccountXaml,System' (@($lab.Strategies) -join ',') 'de strategieen in de volgorde van de configuratie'
+        Assert-Equal $false $lab.Control 'geen controlerun'
+        Assert-Equal '1,2,3,4,5' (@($lab.DiagnoseSteps | ForEach-Object { [string] $_.Part }) -join ',') 'vijf diagnose-delen'
+        foreach ($pair in @($lab.DiagnoseSteps)) {
+            $n = [int] $pair.Part
+            $fileStep = $pair.Steps[0]
+            $scriptStep = $pair.Steps[1]
+            Assert-Equal "file-sysprep-diagnose-$n" ([string] $fileStep['name']) "deel ${n}: de File-stap"
+            Assert-Equal 'File' ([string] $fileStep['type']) "deel ${n}: een File-stap"
+            Assert-Equal "C:\Windows\Temp\rise-step-sysprep-diagnose-$n.ps1" ([string] $fileStep['destination']) "deel ${n}: een eigen tijdelijk bestand"
+            Assert-Equal $labScripts.PrepareCapture.scriptUri ([string] $fileStep['sourceUri']) "deel ${n}: hetzelfde script op dezelfde commit"
+            Assert-Equal $labScripts.PrepareCapture.sha256Checksum ([string] $fileStep['sha256Checksum']) "deel ${n}: met dezelfde controlesom"
+            Assert-Equal "sysprep-diagnose-$n" ([string] $scriptStep['name']) "deel ${n}: de PowerShell-stap"
+            Assert-Equal "& 'C:\Windows\Temp\rise-step-sysprep-diagnose-$n.ps1' -Phase 'Diagnose' -Part '$n'" (& $callOf $scriptStep) "deel ${n}: alleen lezen, dus zonder -Apply"
+        }
+        Assert-Equal 'AccountXaml,System' (@($lab.AttemptSteps | ForEach-Object { [string] $_.Strategy }) -join ',') 'een proef per strategie, in de volgorde van de configuratie'
+        foreach ($attempt in @($lab.AttemptSteps)) {
+            $strategy = [string] $attempt.Strategy
+            $slug = @{ AccountXaml = 'account-xaml'; System = 'system' }[$strategy]
+            Assert-Equal "file-sysprep-lab-$slug" ([string] $attempt.Steps[0]['name']) "proef ${strategy}: de File-stap"
+            Assert-Equal "C:\Windows\Temp\rise-step-sysprep-lab-$slug.ps1" ([string] $attempt.Steps[0]['destination']) "proef ${strategy}: een eigen tijdelijk bestand"
+            Assert-Equal "sysprep-lab-$slug" ([string] $attempt.Steps[1]['name']) "proef ${strategy}: de PowerShell-stap"
+            Assert-Equal "& 'C:\Windows\Temp\rise-step-sysprep-lab-$slug.ps1' -Apply -Phase 'Capture' -Lab -Strategy '$strategy' -WeggegooideVm -SysprepTimeoutSeconds '480'" (& $callOf $attempt.Steps[1]) "proef ${strategy}: -Lab, -Strategy, -WeggegooideVm en de duur van de proef in seconden"
+        }
+        $names = @(@($built.Steps) + @($built.MarkSteps) + @($built.CaptureSteps) + @($lab.DiagnoseSteps | ForEach-Object { $_.Steps }) + @($lab.AttemptSteps | ForEach-Object { $_.Steps }) | ForEach-Object { [string] $_['name'] })
+        Assert-Equal 0 @($names | Group-Object | Where-Object { $_.Count -gt 1 }).Count 'alle stapnamen zijn uniek, ook die van het lab'
+
+        $controlBuilt = New-ImageBuildParameters -Config (Read-ImageConfig -Path (Set-LabConfig -Name 'rise-lab-steps-control' -Control $true) -RepositoryRoot $script:Repo -CheckPacks) `
+            -RunId '1234567890' -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest -PayloadScriptSha256 ('b' * 64) -PostPackSteps $postPack -VmScripts $labScripts -Now $baseTime
+        Assert-True ($controlBuilt.LabSteps.Control -eq $true) 'de controlerun is herkend'
+        Assert-Equal 'Account,AccountXaml,System' (@($controlBuilt.LabSteps.Strategies) -join ',') 'in de controlerun staat Account vooraan, ook als de configuratie hem niet noemt'
+        Assert-Equal 'sysprep-lab-account,sysprep-lab-account-xaml,sysprep-lab-system' (@($controlBuilt.LabSteps.AttemptSteps | ForEach-Object { [string] $_.Steps[1]['name'] }) -join ',') 'en de proeven staan in die volgorde'
+
+        Assert-True ($null -eq $expectedSteps.LabSteps -and $null -eq $expectedSteps.SysprepTimeoutMinutes) 'zonder sysprepLab en sysprepTimeoutMinutes: geen lab en geen wachttijd'
+        $plainCapture = @($expectedSteps.CaptureSteps | Where-Object { [string] $_['name'] -eq 'prepare-capture' })[0]
+        Assert-Equal "& 'C:\Windows\Temp\rise-step-prepare-capture.ps1' -Apply -Phase 'Capture'" (& $callOf $plainCapture) 'en de gewone Capture krijgt dan geen -SysprepTimeoutSeconds: het script gebruikt zijn eigen standaard'
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-lab: faalt de gewone Capture met sysprep-timeout, dan eerst de diagnose-delen 1 tot en met 5, dan per strategie een proef met na een mislukte proef de delen 1, 2, 4 en 5; een geslaagde proef stopt de reeks; de samenvatting heeft de tabel en de volledige uitvoer (hoogstens 60 regels, ASCII, zonder ID''s); niets wordt vastgelegd' -Action {
+        $guid = '00000000-0000-0000-0000-000000000303'
+        $run = Invoke-VmRun -Name 'lab1' -Config $labPath -Option @{ Capture = 'timeout'; Lab = @{ AccountXaml = 'timeout'; System = 'ok' }; LabLines = 70; DiagnoseExtra = @("diagnose bij $guid", "accent $([char] 233)", ('y' * 400)) }
+        Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): prepare-capture\. Er is geen imageversie gemaakt en er komt geen test-VM \(diagnosemodus, buildVm\.continueAfterStepFailure\)\. Sysprep lukte met strategie System \(sysprep-lab\)\.$') "de run mislukt altijd en noemt wat lukte (fout: '$($run.Error)')"
+
+        $expectedLab = [System.Collections.Generic.List[string]]::new()
+        foreach ($label in (Get-DiagnoseLabel -Part 1, 2, 3, 4, 5)) { $expectedLab.Add($label) }
+        $expectedLab.Add('file-sysprep-lab-account-xaml')
+        $expectedLab.Add('sysprep-lab-account-xaml')
+        foreach ($label in (Get-DiagnoseLabel -Part 1, 2, 4, 5 -After 'account-xaml')) { $expectedLab.Add($label) }
+        $expectedLab.Add('file-sysprep-lab-system')
+        $expectedLab.Add('sysprep-lab-system')
+        Assert-Equal ($expectedLab -join ' > ') ((Get-LabTimeline) -join ' > ') 'eerst de delen 1 tot en met 5, dan AccountXaml, dan de delen 1, 2, 4 en 5 en dan System; na de geslaagde proef niets meer'
+        $timeline = @(Get-FakeTimeline)
+        Assert-True ([array]::IndexOf($timeline, 'prepare-capture') -ge 0 -and [array]::IndexOf($timeline, 'file-sysprep-diagnose-1') -gt [array]::LastIndexOf($timeline, 'prepare-capture')) 'het lab begint na de gewone Capture'
+        Assert-Equal 1 $script:Vm.Restarts 'alleen de herstart voor het vastleggen: het lab herstart de VM niet'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create', 'sig image-version update' }).Count 'geen generalize en geen imageversie'
+        Assert-Equal 0 @($script:Vm.Versions.Keys).Count 'er bestaat geen versie'
+        Assert-Equal 3 @($script:Vm.Deployments).Count 'alleen de twee galleries en de bouw-VM: er is geen test-VM'
+        Assert-True (-not $script:Vm.Exists) 'de bouw-VM is verwijderd'
+        Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes 'elke Run Command is verwijderd'
+
+        $captureText = @($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"prepare-capture"') })[0]
+        Assert-True ($captureText.Contains("rise-step-prepare-capture.ps1' -Apply -Phase 'Capture' -SysprepTimeoutSeconds '480'")) 'de gewone Capture draait op de VM met de wachttijd van de configuratie'
+        $diagnoseText = @($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"sysprep-diagnose-3"') })[0]
+        Assert-True ($diagnoseText.Contains("rise-step-sysprep-diagnose-3.ps1' -Phase 'Diagnose' -Part '3'") -and -not $diagnoseText.Contains("rise-step-sysprep-diagnose-3.ps1' -Apply")) 'een diagnose-deel draait alleen lezen: zonder -Apply'
+        $attemptText = @($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"sysprep-lab-account-xaml"') })[0]
+        Assert-True ($attemptText.Contains("rise-step-sysprep-lab-account-xaml.ps1' -Apply -Phase 'Capture' -Lab -Strategy 'AccountXaml' -WeggegooideVm -SysprepTimeoutSeconds '480'")) 'een proef draait met -Lab -Strategy -WeggegooideVm en zijn eigen duur'
+
+        # De maximale stapduur: de gewone Capture 50 minuten (boven de wachttijd van 8), een proef de duur van de proef plus 30 minuten, een diagnose-deel en een File-stap 10 minuten.
+        Assert-Equal 3000 (Get-FakeRunTimeout -Label 'prepare-capture') 'prepare-capture: 50 minuten, boven de wachttijd van sysprep'
+        Assert-Equal 2280 (Get-FakeRunTimeout -Label 'sysprep-lab-account-xaml') 'een proef: 8 + 30 minuten'
+        Assert-Equal 600 (Get-FakeRunTimeout -Label 'sysprep-diagnose-1') 'een diagnose-deel: 10 minuten'
+        Assert-Equal 600 (Get-FakeRunTimeout -Label 'file-sysprep-lab-system') 'een File-stap: 10 minuten'
+
+        $summary = $run.Summary
+        Assert-True ($summary -match '\| Resultaat \| mislukt \|') 'de samenvatting zegt mislukt'
+        Assert-True ($summary -match '\| prepare-capture \| mislukt \| 1 \| RISE-CAPTURE: sysprep-timeout \|') 'de gewone Capture staat als mislukte stap, met de reden van het script'
+        Assert-True ($summary -match '- Sysprep wacht hoogstens 8 minuten \(buildVm\.sysprepTimeoutMinutes\); de stap prepare-capture krijgt hoogstens 50 minuten\.') 'de samenvatting noemt de wachttijd en de stapduur'
+        $labAt = $summary.IndexOf('### Sysprep-diagnose')
+        Assert-True ($labAt -gt $summary.IndexOf('fase Capture (laatste 25 regels')) 'de sectie Sysprep-diagnose staat na de uitvoer van Prepare-Capture'
+        Assert-True ($summary -match '(?m)^Aanleiding: de gewone Capture faalde met sysprep-timeout \(stap prepare-capture, [0-9]+ seconden\)\. De pipeline draait eerst de diagnose-delen 1 tot en met 5 en daarna de strategieen AccountXaml, System van 8 minuten') 'de aanleiding'
+        Assert-True ($summary.Contains('**Sysprep lukte met strategie System.**')) 'de samenvatting zegt dat sysprep lukte met strategie System'
+        $rows = @(Get-LabRow -Summary $summary)
+        Assert-Equal 3 $rows.Count 'drie rijen: de gewone Capture en twee proeven'
+        Assert-Equal 'gewoon (volle keten)|timeout|sysprep-timeout' ($rows[0].Strategy + '|' + $rows[0].Outcome + '|' + $rows[0].Reason) 'rij 1: de gewone Capture'
+        Assert-Equal 'AccountXaml|timeout|sysprep-timeout' ($rows[1].Strategy + '|' + $rows[1].Outcome + '|' + $rows[1].Reason) 'rij 2: de eerste proef'
+        Assert-Equal 'System|gelukt|-' ($rows[2].Strategy + '|' + $rows[2].Outcome + '|' + $rows[2].Reason) 'rij 3: de tweede proef lukte'
+        foreach ($row in $rows) { Assert-True ($row.Seconds -match '^[0-9]+$' -and [int] $row.Seconds -gt 0) "de seconden van $($row.Strategy) zijn een getal groter dan 0 ($($row.Seconds))" }
+
+        $titles = @($summary -split "\r?\n" | Where-Object { $_.StartsWith('#### ') } | ForEach-Object { $_.Substring(5) })
+        $expectedTitles = [System.Collections.Generic.List[string]]::new()
+        foreach ($n in 1..5) { $expectedTitles.Add("^Diagnose deel $n, na de gewone Capture`$") }
+        $expectedTitles.Add('^Proef AccountXaml \(timeout, [0-9]+ seconden\): stap mislukt \(afsluitcode 1\)$')
+        foreach ($n in 1, 2, 4, 5) { $expectedTitles.Add("^Diagnose deel $n, na de proef account-xaml`$") }
+        $expectedTitles.Add('^Proef System \(gelukt, [0-9]+ seconden\)$')
+        Assert-Equal $expectedTitles.Count $titles.Count "de blokken met uitvoer in de volgorde van de run (gevonden: $($titles -join ' | '))"
+        for ($i = 0; $i -lt $titles.Count; $i++) { Assert-True ($titles[$i] -match $expectedTitles[$i]) "blok $($i + 1): '$($titles[$i])' past op '$($expectedTitles[$i])'" }
+
+        $part = Get-LabSection -Summary $summary -Title 'Diagnose deel 3, na de gewone Capture'
+        Assert-True ($part.Found -and $part.Lines -contains 'diagnose deel 3 regel 1' -and $part.Lines -contains 'diagnose bij <id>') 'de uitvoer van een diagnose-deel staat erin, met het ID als <id>'
+        Assert-True ($part.Lines -contains 'accent ?') 'een teken buiten ASCII is een vraagteken'
+        Assert-True (@($part.Lines | Where-Object { $_.StartsWith('yyy') -and $_.Length -eq 304 -and $_.EndsWith(' ...') }).Count -eq 1) 'een regel van meer dan 300 tekens is ingekort tot 300 tekens met ...'
+        $attempt = Get-LabSection -Summary $summary -Title 'Proef AccountXaml'
+        Assert-Equal 60 $attempt.Lines.Count 'een proef met meer dan 60 regels toont de laatste 60'
+        Assert-Equal 'proef AccountXaml regel 13' $attempt.Lines[0] 'de eerste van die 60 regels'
+        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"sysprep-timeout","strategy":"AccountXaml","lab":true}' $attempt.Lines[59] 'de laatste is de resultaatregel van het script'
+        foreach ($sectionTitle in @($titles)) {
+            $section = Get-LabSection -Summary $summary -Title $sectionTitle
+            Assert-True ($section.Lines.Count -le 60 -and @($section.Lines | Where-Object { $_ -cmatch '[^\x20-\x7E]' -or $_ -match '^(RISE-BOOT |RISE-STEP |EXIT=)' }).Count -eq 0) "blok '$sectionTitle': hoogstens 60 regels, alleen ASCII en zonder de regels van het omhulsel"
+        }
+        Assert-True ($summary.Substring($labAt) -cnotmatch '[^\x20-\x7E\r\n]') 'de hele sectie is ASCII'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) 'geen ID''s in de samenvatting en het log'
+        Assert-True (-not ($summary + $run.Output).Contains($script:Vm.Passwords[0])) 'geen wachtwoord'
+        Assert-True ($run.Output -match 'Sysprep-lab: sysprep lukte met strategie System\. De pipeline legt de VM niet vast') 'het log noemt het'
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-lab: lukt geen enkele proef, dan staat elke strategie met uitslag en reden in de tabel en zegt de samenvatting dat geen enkele strategie lukte; een proef zonder resultaatregel is mislukt' -Action {
+        $run = Invoke-VmRun -Name 'lab2' -Config $labPath -Option @{ Capture = 'sysprepfailed'; Lab = @{ AccountXaml = 'failed'; System = 'nosentinel-fail' } }
+        Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): prepare-capture\. .* Sysprep lukte met geen enkele strategie van het sysprep-lab\.$') "de run mislukt en noemt dat niets lukte (fout: '$($run.Error)')"
+        $expectedLab = [System.Collections.Generic.List[string]]::new()
+        foreach ($label in (Get-DiagnoseLabel -Part 1, 2, 3, 4, 5)) { $expectedLab.Add($label) }
+        $expectedLab.Add('file-sysprep-lab-account-xaml')
+        $expectedLab.Add('sysprep-lab-account-xaml')
+        foreach ($label in (Get-DiagnoseLabel -Part 1, 2, 4, 5 -After 'account-xaml')) { $expectedLab.Add($label) }
+        $expectedLab.Add('file-sysprep-lab-system')
+        $expectedLab.Add('sysprep-lab-system')
+        foreach ($label in (Get-DiagnoseLabel -Part 1, 2, 4, 5 -After 'system')) { $expectedLab.Add($label) }
+        Assert-Equal ($expectedLab -join ' > ') ((Get-LabTimeline) -join ' > ') 'na elke mislukte proef de delen 1, 2, 4 en 5, ook na de laatste'
+        $rows = @(Get-LabRow -Summary $run.Summary)
+        Assert-Equal 3 $rows.Count 'drie rijen'
+        Assert-Equal 'gewoon (volle keten)|mislukt|sysprep-failed' ($rows[0].Strategy + '|' + $rows[0].Outcome + '|' + $rows[0].Reason) 'de gewone Capture: sysprep-failed is geen timeout'
+        Assert-Equal 'AccountXaml|mislukt|sysprep-failed' ($rows[1].Strategy + '|' + $rows[1].Outcome + '|' + $rows[1].Reason) 'AccountXaml'
+        Assert-Equal 'System|mislukt|geen resultaatregel RISE-CAPTURE' ($rows[2].Strategy + '|' + $rows[2].Outcome + '|' + $rows[2].Reason) 'System zonder resultaatregel'
+        Assert-True ($run.Summary.Contains('**Sysprep lukte met geen enkele strategie van het lab.**')) 'de samenvatting zegt het'
+        Assert-True ((Get-LabSection -Summary $run.Summary -Title 'Proef System (mislukt,').Heading -match '^#### Proef System \(mislukt, [0-9]+ seconden\): stap mislukt \(afsluitcode 1\)$') 'een proef waarvan de stap een afsluitcode gaf, staat zo in de kop'
+        Assert-True ($run.Summary -notmatch 'Sysprep lukte met strategie') 'en er is geen geslaagde strategie'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+        Assert-Equal 0 @($script:Vm.Versions.Keys).Count 'geen versie'
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-lab: na een eerdere mislukte stap draait de gewone Capture als diagnose-prepare-capture; faalt die met sysprep-timeout, dan draait het lab ook daar' -Action {
+        $run = Invoke-VmRun -Name 'lab3' -Config $labPath -Option @{ FailLabel = @('install-packs'); Capture = 'timeout'; Lab = @{ AccountXaml = 'ok' } }
+        Assert-True ($run.Error -match 'De build mislukte in 2 stap\(pen\): install-packs, diagnose-prepare-capture\. .* Sysprep lukte met strategie AccountXaml \(sysprep-lab\)\.$') "de run noemt beide mislukte stappen en wat lukte (fout: '$($run.Error)')"
+        $expectedLab = [System.Collections.Generic.List[string]]::new()
+        foreach ($label in (Get-DiagnoseLabel -Part 1, 2, 3, 4, 5)) { $expectedLab.Add($label) }
+        $expectedLab.Add('file-sysprep-lab-account-xaml')
+        $expectedLab.Add('sysprep-lab-account-xaml')
+        Assert-Equal ($expectedLab -join ' > ') ((Get-LabTimeline) -join ' > ') 'de delen 1 tot en met 5 en een proef; na de geslaagde proef niets meer'
+        Assert-True ($run.Summary -match '\| diagnose-prepare-capture \| mislukt \| 1 \| RISE-CAPTURE: sysprep-timeout; na eerdere fout uitgevoerd \(alleen diagnose\) \|') 'de gewone Capture als diagnose staat als mislukte stap'
+        Assert-True ($run.Summary -match '(?m)^Aanleiding: de gewone Capture faalde met sysprep-timeout \(stap diagnose-prepare-capture, ') 'de aanleiding noemt de stap'
+        $rows = @(Get-LabRow -Summary $run.Summary)
+        Assert-Equal 'gewoon (volle keten),AccountXaml' (($rows | ForEach-Object { $_.Strategy }) -join ',') 'de rijen'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create' }).Count 'geen generalize en geen versie'
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-lab, controlerun: alleen verify-windows-build, de herstart, de extensierondes en remove-build-account, geen fase Mark en geen gewone Capture, dan direct de strategieen met Account vooraan; een geslaagde proef stopt de reeks' -Action {
+        $run = Invoke-VmRun -Name 'lab4' -Config $labControlPath -Option @{ Lab = @{ Account = 'timeout'; AccountXaml = 'ok' } }
+        Assert-True ($run.Error -match '^De build is een diagnoserun van het sysprep-lab \(buildVm\.sysprepLab\) en mislukt altijd\. Sysprep lukte met strategie AccountXaml \(sysprep-lab\)\. Er is geen imageversie gemaakt en er komt geen test-VM') "de run mislukt altijd, ook zonder mislukte stap (fout: '$($run.Error)')"
+        $timeline = @(Get-FakeTimeline | Where-Object { $_ -ne 'boottijd' -and $_ -notlike 'mappen van extensies*' })
+        $buildSide = @($timeline | Where-Object { $_ -notlike '*sysprep-*' -and $_ -notin 'EXT-LIST', 'EXT-DELETE' })
+        Assert-Equal 'verify-windows-build,RESTART,remove-build-account' ($buildSide -join ',') 'van de bouwstappen alleen verify-windows-build, dan de herstart en remove-build-account'
+        Assert-True ([array]::IndexOf($timeline, 'EXT-LIST') -gt [array]::IndexOf($timeline, 'RESTART') -and [array]::IndexOf($timeline, 'EXT-LIST') -lt [array]::IndexOf($timeline, 'remove-build-account')) 'de extensieronde komt na de herstart en voor remove-build-account'
+        $expectedLab = [System.Collections.Generic.List[string]]::new()
+        $expectedLab.Add('file-sysprep-lab-account')
+        $expectedLab.Add('sysprep-lab-account')
+        foreach ($label in (Get-DiagnoseLabel -Part 1, 2, 4, 5 -After 'account')) { $expectedLab.Add($label) }
+        $expectedLab.Add('file-sysprep-lab-account-xaml')
+        $expectedLab.Add('sysprep-lab-account-xaml')
+        Assert-Equal ($expectedLab -join ' > ') ((Get-LabTimeline) -join ' > ') 'Account eerst, na zijn mislukking de delen 1, 2, 4 en 5, dan AccountXaml; niet de eerste diagnose-delen en niet System'
+        foreach ($skipped in 'file-install-payload', 'install-payload', 'install-packs', 'install-shell', 'build-policy', 'install-first-boot', 'lockdown', 'file-prepare-capture-mark', 'prepare-capture-mark', 'file-prepare-capture', 'prepare-capture') {
+            Assert-True ($script:Vm.Executed -notcontains $skipped) "$skipped draait niet in de controlerun"
+        }
+        Assert-Equal 1 $script:Vm.Restarts 'precies een herstart'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create', 'sig image-version update' }).Count 'geen generalize en geen versie'
+        Assert-Equal 3 @($script:Vm.Deployments).Count 'geen test-VM'
+        Assert-True (-not $script:Vm.Exists) 'de bouw-VM is verwijderd'
+        Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes 'elke Run Command is verwijderd'
+        $summary = $run.Summary
+        $rows = @(Get-LabRow -Summary $summary)
+        Assert-Equal 'Account|timeout,AccountXaml|gelukt' (($rows | ForEach-Object { $_.Strategy + '|' + $_.Outcome }) -join ',') 'de tabel heeft geen rij voor een gewone Capture en toont de twee proeven'
+        Assert-True ($summary -match '(?m)^Aanleiding: controlerun op een kale VM \(alleen verify-windows-build; geen fase Mark en geen gewone Capture\): de strategieen Account, AccountXaml, System van 8 minuten') 'de aanleiding noemt de controlerun en de strategieen met Account vooraan'
+        Assert-True ($summary.Contains('**Sysprep lukte met strategie AccountXaml.**')) 'de samenvatting zegt dat sysprep lukte'
+        Assert-True ($summary -match '- Controlerun \(buildVm\.sysprepLab\.control\): alle bouwstappen zijn overgeslagen behalve verify-windows-build') 'de samenvatting noemt de controlerun'
+        Assert-True ($summary -notmatch '### Mislukte stappen' -and $summary -notmatch 'fase Capture \(laatste 25 regels' -and $summary -notmatch 'fase Mark \(laatste 25 regels') 'geen mislukte stappen en geen uitvoer van een gewone Capture of Mark'
+        foreach ($row in @('verify-windows-build', 'herstart-voor-vastleggen', 'extensies-voor-sysprep', 'remove-build-account', 'sysprep-lab-account', 'sysprep-lab-account-xaml')) {
+            Assert-True ($summary.Contains("| $row |")) "de tijdenlijst noemt $row"
+        }
+        Assert-True ($summary -notmatch '\| (install-packs|lockdown|prepare-capture-mark|prepare-capture) \|') 'maar geen stap die is overgeslagen'
+        Assert-True ($run.Output -match 'Controlerun \(buildVm\.sysprepLab\.control\): de bouwstappen zijn overgeslagen; alleen verify-windows-build draait') 'het log noemt de controlerun'
+
+        $run = Invoke-VmRun -Name 'lab4b' -Config $labControlPath -Option @{ Lab = @{ Account = 'ok' } }
+        Assert-True ($run.Error -match 'Sysprep lukte met strategie Account \(sysprep-lab\)') "lukt Account direct, dan is dat het resultaat (fout: '$($run.Error)')"
+        Assert-Equal 'file-sysprep-lab-account > sysprep-lab-account' ((Get-LabTimeline) -join ' > ') 'en er volgen geen diagnose-delen en geen andere proeven'
+        Assert-Equal 1 @(Get-LabRow -Summary $run.Summary).Count 'een rij in de tabel'
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-lab: een diagnose- of labstap met een afsluitcode anders dan 0 wordt genoteerd en de reeks gaat door; een File-stap die faalt laat de PowerShell-stap erna weg' -Action {
+        $run = Invoke-VmRun -Name 'lab5' -Config $labPath -Option @{ Capture = 'timeout'; FailLabel = @('sysprep-diagnose-2', 'file-sysprep-diagnose-3', 'file-sysprep-lab-account-xaml'); Lab = @{ System = 'ok' } }
+        Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): prepare-capture\. .* Sysprep lukte met strategie System \(sysprep-lab\)\.$') "alleen de gewone Capture telt als mislukte stap; het lab gaat door (fout: '$($run.Error)')"
+        $labTimeline = @(Get-LabTimeline)
+        Assert-True ($labTimeline -contains 'file-sysprep-diagnose-3' -and $labTimeline -notcontains 'sysprep-diagnose-3') 'een File-stap die faalt: de PowerShell-stap van dat deel draait niet'
+        Assert-True ($labTimeline -contains 'file-sysprep-lab-account-xaml' -and $labTimeline -notcontains 'sysprep-lab-account-xaml') 'dat geldt ook voor een proef'
+        Assert-True ($labTimeline -contains 'sysprep-diagnose-4' -and $labTimeline -contains 'sysprep-diagnose-5' -and $labTimeline -contains 'sysprep-lab-system') 'de rest van de reeks draait toch'
+        Assert-Equal 'file-sysprep-diagnose-1,sysprep-diagnose-1,file-sysprep-diagnose-2,sysprep-diagnose-2,file-sysprep-diagnose-3' (($labTimeline | Select-Object -First 5) -join ',') 'de volgorde van de eerste stappen'
+        Assert-True ((Get-LabSection -Summary $run.Summary -Title 'Diagnose deel 2, na de gewone Capture: stap mislukt (afsluitcode 1)').Found) 'een mislukte diagnosestap heeft een kop met zijn afsluitcode'
+        Assert-True ((Get-LabSection -Summary $run.Summary -Title 'Diagnose deel 2, na de gewone Capture: stap mislukt (afsluitcode 1)').Lines -contains 'FOUT: de stap faalde') 'en zijn uitvoer'
+        Assert-True ((Get-LabSection -Summary $run.Summary -Title 'Diagnose deel 3, na de gewone Capture (het script kon niet worden opgehaald): stap mislukt (afsluitcode 1)').Found) 'een File-stap die faalt, staat zo in de kop'
+        Assert-True ((Get-LabSection -Summary $run.Summary -Title 'Proef AccountXaml (het script kon niet worden opgehaald): stap mislukt (afsluitcode 1)').Found) 'ook bij een proef'
+        $rows = @(Get-LabRow -Summary $run.Summary)
+        Assert-Equal 'AccountXaml|mislukt|0|het script kon niet worden opgehaald' ($rows[1].Strategy + '|' + $rows[1].Outcome + '|' + $rows[1].Seconds + '|' + $rows[1].Reason) 'de rij van de proef die niet kon starten'
+        Assert-Equal 'System|gelukt' ($rows[2].Strategy + '|' + $rows[2].Outcome) 'en de volgende proef lukte'
+        Assert-True ($run.Summary -notmatch '\| sysprep-diagnose-2 \| mislukt' -and $run.Summary -notmatch '\| file-sysprep-lab-account-xaml \| mislukt') 'de labstappen staan niet in de tabel van de mislukte stappen'
+        Assert-True ($run.Output -match 'Stap sysprep-diagnose-2 is mislukt \(afsluitcode 1\)\. Sysprep-lab: de pipeline noteert het en gaat door\.') 'het log noemt het'
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-lab: een fout van de omgeving (onderbroken stap, hangende Run Command) breekt het lab altijd af, met het deel van het lab dat er al was in de samenvatting' -Action {
+        $cases = @(
+            @{ Name = 'lab6'; Why = 'een onderbroken diagnose-deel'; Option = @{ Capture = 'timeout'; InterruptLabel = 'sysprep-diagnose-2' }; Pattern = 'Stap sysprep-diagnose-2 is mislukt: onderbroken'; Rows = 'gewoon (volle keten)'; Sections = 1; Later = 'sysprep-diagnose-3' },
+            @{ Name = 'lab7'; Why = 'een hangende proef'; Option = @{ Capture = 'timeout'; NeverTerminal = 'sysprep-lab-account-xaml' }; Pattern = 'Stap sysprep-lab-account-xaml is mislukt: zonder eindstaat'; Rows = 'gewoon (volle keten)'; Sections = 5; Later = 'sysprep-lab-system' },
+            @{ Name = 'lab8'; Why = 'een onderbroken tweede proef'; Option = @{ Capture = 'timeout'; Lab = @{ AccountXaml = 'timeout' }; InterruptLabel = 'sysprep-lab-system' }; Pattern = 'Stap sysprep-lab-system is mislukt: onderbroken'; Rows = 'gewoon (volle keten),AccountXaml'; Sections = 10; Later = 'sysprep-diagnose-1, na system' })
+        foreach ($case in $cases) {
+            $run = Invoke-VmRun -Name $case.Name -Config $labPath -Option $case.Option
+            Assert-True ($run.Error -match $case.Pattern) "$($case.Why): de run faalt met de reden (fout: '$($run.Error)')"
+            Assert-True ($run.Error -notmatch 'De build mislukte in') "$($case.Why): het is geen stapfout, dus geen afronding van de diagnose"
+            Assert-True ((Get-LabTimeline) -notcontains $case.Later) "$($case.Why): $($case.Later) draait niet meer"
+            Assert-Equal 0 $script:Vm.DeallocateCalls "$($case.Why): geen deallocate"
+            Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create' }).Count "$($case.Why): geen versie"
+            Assert-True (-not $script:Vm.Exists) "$($case.Why): de bouw-VM is weg"
+            Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes "$($case.Why): elke Run Command is verwijderd"
+            Assert-True ($run.Summary.Contains('**Het lab is onderbroken door een fout van de omgeving: niet alle strategieen zijn geprobeerd.**')) "$($case.Why): de samenvatting zegt dat het lab is onderbroken"
+            Assert-Equal $case.Rows ((@(Get-LabRow -Summary $run.Summary) | ForEach-Object { $_.Strategy }) -join ',') "$($case.Why): de tabel toont de rijen van wat al klaar was"
+            Assert-Equal $case.Sections @($run.Summary -split "\r?\n" | Where-Object { $_.StartsWith('#### ') }).Count "$($case.Why): en de blokken met uitvoer van wat al klaar was"
+        }
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-lab: zonder sysprepLab, bij een andere reden of als sysprep lukt draait het lab niet; een gewone run met sysprepLab legt de VM vast zoals altijd' -Action {
+        $run = Invoke-VmRun -Name 'lab9' -Config $diagnoseConfig -Option @{ Capture = 'timeout' }
+        Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): prepare-capture\. Er is geen imageversie gemaakt en er komt geen test-VM \(diagnosemodus, buildVm\.continueAfterStepFailure\)\.$') "zonder sysprepLab: de diagnose eindigt zoals voorheen (fout: '$($run.Error)')"
+        Assert-Equal 0 @(Get-LabTimeline).Count 'zonder sysprepLab draait geen enkele stap van het lab'
+        Assert-True ($run.Summary -notmatch 'Sysprep-diagnose' -and $run.Summary -match '\| prepare-capture \| mislukt \| 1 \| RISE-CAPTURE: sysprep-timeout \|') 'en de samenvatting heeft de sectie niet, wel de reden van de stap'
+
+        $run = Invoke-VmRun -Name 'lab10' -Config $labPath -Option @{ Capture = 'markerMissing' }
+        Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): prepare-capture\.' -and $run.Error -notmatch 'sysprep-lab') "een andere reden dan sysprep-timeout of sysprep-failed: geen lab (fout: '$($run.Error)')"
+        Assert-Equal 0 @(Get-LabTimeline).Count 'geen enkele stap van het lab'
+        Assert-True ($run.Summary -notmatch 'Sysprep-diagnose' -and $run.Summary -match '\| prepare-capture \| mislukt \| 1 \| RISE-CAPTURE: build-marker-missing \|') 'de samenvatting noemt de reden van de stap'
+
+        $run = Invoke-VmRun -Name 'lab11' -Config $labPath -Option @{ FailLabel = @('install-packs') }
+        Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): install-packs\.' -and $run.Error -notmatch 'sysprep-lab') "een mislukte bouwstap en een gewone Capture die slaagt: geen lab (fout: '$($run.Error)')"
+        Assert-Equal 0 @(Get-LabTimeline).Count 'geen enkele stap van het lab'
+        Assert-True ($run.Summary -notmatch 'Sysprep-diagnose') 'en geen sectie'
+
+        $run = Invoke-VmRun -Name 'lab12' -Config $labPath
+        Assert-Equal '' $run.Error "een gewone run met sysprepLab slaagt als er niets mislukt (fout: '$($run.Error)')"
+        Assert-Equal 0 @(Get-LabTimeline).Count 'het lab draait dan niet'
+        Assert-Equal 2 @($script:Vm.Versions.Keys).Count 'er zijn twee versies gemaakt'
+        Assert-Equal 1 $script:Vm.DeallocateCalls 'en de VM is vrijgegeven en gegeneraliseerd'
+        Assert-True ($run.Summary -notmatch 'Sysprep-diagnose') 'zonder sectie in de samenvatting'
+        Assert-Equal 3000 (Get-FakeRunTimeout -Label 'prepare-capture') 'de gewone Capture krijgt hoogstens 50 minuten'
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-lab: de maximale stapduur van de Capture-stap ligt boven de wachttijd van sysprep (wachttijd + 30 minuten, minstens 50), en een proef krijgt zijn duur + 30 minuten' -Action {
+        foreach ($case in @(@{ Minutes = 0; Expected = 50 }, @{ Minutes = 2; Expected = 50 }, @{ Minutes = 20; Expected = 50 }, @{ Minutes = 21; Expected = 51 }, @{ Minutes = 30; Expected = 60 }, @{ Minutes = 50; Expected = 80 })) {
+            Assert-Equal $case.Expected (Get-VmCaptureStepMinutes -Session ([pscustomobject]@{ SysprepTimeoutMinutes = $case.Minutes })) "wachttijd $($case.Minutes) minuten"
+        }
+        foreach ($minutes in 2..50) {
+            Assert-True ((Get-VmCaptureStepMinutes -Session ([pscustomobject]@{ SysprepTimeoutMinutes = $minutes })) -gt $minutes) "de stapduur ligt boven de wachttijd van $minutes minuten"
+        }
+        $run = Invoke-VmRun -Name 'lab13' -Config (Set-LabConfig -Name 'rise-lab-long' -SysprepMinutes 50 -LabMinutes 30) -Option @{ Capture = 'timeout'; Lab = @{ AccountXaml = 'ok' } }
+        Assert-True ($run.Error -match 'Sysprep lukte met strategie AccountXaml') "de run eindigt zoals bedoeld (fout: '$($run.Error)')"
+        Assert-Equal 4800 (Get-FakeRunTimeout -Label 'prepare-capture') 'prepare-capture: 50 + 30 = 80 minuten'
+        Assert-Equal 3600 (Get-FakeRunTimeout -Label 'sysprep-lab-account-xaml') 'een proef: 30 + 30 = 60 minuten'
+        Assert-Equal 600 (Get-FakeRunTimeout -Label 'sysprep-diagnose-4') 'een diagnose-deel: 10 minuten'
+        Assert-True ((@($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"prepare-capture"') })[0]).Contains("-SysprepTimeoutSeconds '3000'")) 'de gewone Capture krijgt 50 minuten in seconden'
+        Assert-True ((@($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"sysprep-lab-account-xaml"') })[0]).Contains("-SysprepTimeoutSeconds '1800'")) 'en een proef 30 minuten in seconden'
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-lab: het oordeel over een proef (gelukt, timeout, mislukt), het herkennen van een sysprep-fout van de gewone Capture, en de samenvatting zonder lab' -Action {
+        $okLine = 'RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE","strategy":"System","lab":true}'
+        $cases = @(
+            @{ Why = 'ok, goede strategie'; Output = "ruis`n$okLine`nEXIT=0"; StepOk = $true; StepReason = ''; Outcome = 'gelukt'; Reason = ''; Note = '' },
+            @{ Why = 'ok zonder strategie'; Output = 'RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}'; StepOk = $true; StepReason = ''; Outcome = 'gelukt'; Reason = ''; Note = 'de resultaatregel noemt de strategie niet' },
+            @{ Why = 'ok met een andere strategie'; Output = 'RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE","strategy":"Anders"}'; StepOk = $true; StepReason = ''; Outcome = 'gelukt'; Reason = ''; Note = 'de resultaatregel noemt de strategie Anders' },
+            @{ Why = 'sysprep-timeout'; Output = 'RISE-CAPTURE {"ok":false,"reason":"sysprep-timeout","strategy":"System","lab":true}'; StepOk = $false; StepReason = 'RISE-CAPTURE: sysprep-timeout'; Outcome = 'timeout'; Reason = 'sysprep-timeout'; Note = '' },
+            @{ Why = 'sysprep-failed'; Output = 'RISE-CAPTURE {"ok":false,"reason":"sysprep-failed","strategy":"System","lab":true}'; StepOk = $false; StepReason = 'RISE-CAPTURE: sysprep-failed'; Outcome = 'mislukt'; Reason = 'sysprep-failed'; Note = '' },
+            @{ Why = 'geen resultaatregel en een afsluitcode'; Output = 'iets gebeurd'; StepOk = $false; StepReason = ''; Outcome = 'mislukt'; Reason = 'geen resultaatregel RISE-CAPTURE'; Note = '' },
+            @{ Why = 'geen resultaatregel en afsluitcode 0'; Output = 'iets gebeurd'; StepOk = $true; StepReason = ''; Outcome = 'mislukt'; Reason = 'geen resultaatregel RISE-CAPTURE'; Note = '' },
+            @{ Why = 'ok met een andere ImageState'; Output = 'RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_COMPLETE","strategy":"System"}'; StepOk = $true; StepReason = ''; Outcome = 'mislukt'; Reason = 'RISE-CAPTURE zonder ok true en de ImageState van sysprep'; Note = '' },
+            @{ Why = 'ok, maar de stap gaf een afsluitcode'; Output = $okLine; StepOk = $false; StepReason = ''; Outcome = 'mislukt'; Reason = 'de stap eindigde met een afsluitcode anders dan 0'; Note = '' })
+        foreach ($case in $cases) {
+            $verdict = Get-VmLabVerdict -Output $case.Output -StepOk $case.StepOk -StepReason $case.StepReason -Strategy 'System'
+            Assert-Equal "$($case.Outcome)|$($case.Reason)|$($case.Note)" "$($verdict.Outcome)|$($verdict.Reason)|$($verdict.Note)" "oordeel bij $($case.Why)"
+        }
+
+        $session = [pscustomobject]@{ StepResults = [System.Collections.Generic.List[object]]::new(); LastRun = [pscustomobject]@{ Label = 'prepare-capture'; Seconds = 321 } }
+        Assert-True ($null -eq (Get-VmSysprepFailure -Session $session)) 'zonder stappen is er geen sysprep-fout'
+        $addResult = { param($Name, $Outcome, $Reason) $session.StepResults.Add([pscustomobject]@{ Name = $Name; Outcome = $Outcome; ExitCode = '1'; Reason = $Reason; AfterFailure = $false; Tail = @() }) }
+        & $addResult 'prepare-capture' 'mislukt' 'RISE-CAPTURE: sysprep-timeout'
+        $failure = Get-VmSysprepFailure -Session $session
+        Assert-Equal 'prepare-capture|sysprep-timeout|321' "$($failure.Step)|$($failure.Reason)|$($failure.Seconds)" 'sysprep-timeout van prepare-capture, met de duur van de Run Command'
+        $session.LastRun = [pscustomobject]@{ Label = 'iets-anders'; Seconds = 9 }
+        Assert-Equal 0 (Get-VmSysprepFailure -Session $session).Seconds 'zonder Run Command van die stap is de duur 0'
+        $session.StepResults.Clear()
+        $session.LastRun = [pscustomobject]@{ Label = 'diagnose-prepare-capture'; Seconds = 400 }
+        & $addResult 'diagnose-prepare-capture' 'mislukt' 'RISE-CAPTURE: sysprep-failed'
+        Assert-Equal 'diagnose-prepare-capture|sysprep-failed|400' "$((Get-VmSysprepFailure -Session $session).Step)|$((Get-VmSysprepFailure -Session $session).Reason)|$((Get-VmSysprepFailure -Session $session).Seconds)" 'ook de gewone Capture als diagnose en sysprep-failed'
+        foreach ($other in @(
+                @{ Name = 'prepare-capture'; Outcome = 'mislukt'; Reason = 'RISE-CAPTURE: build-marker-missing'; Why = 'een andere reden' },
+                @{ Name = 'prepare-capture'; Outcome = 'mislukt'; Reason = ''; Why = 'geen reden' },
+                @{ Name = 'prepare-capture'; Outcome = 'gelukt'; Reason = ''; Why = 'een stap die slaagde' },
+                @{ Name = 'file-prepare-capture'; Outcome = 'mislukt'; Reason = 'RISE-CAPTURE: sysprep-timeout'; Why = 'een andere stap' },
+                @{ Name = 'sysprep-lab-system'; Outcome = 'mislukt'; Reason = 'RISE-CAPTURE: sysprep-timeout'; Why = 'een proef van het lab zelf' })) {
+            $session.StepResults.Clear()
+            & $addResult $other.Name $other.Outcome $other.Reason
+            Assert-True ($null -eq (Get-VmSysprepFailure -Session $session)) "geen sysprep-fout bij $($other.Why)"
+        }
+        $session.StepResults.Clear()
+        & $addResult 'prepare-capture' 'mislukt' 'RISE-CAPTURE: sysprep-timeout'
+        & $addResult 'remove-build-account' 'gelukt' ''
+        Assert-True ($null -eq (Get-VmSysprepFailure -Session $session)) 'alleen de laatste stap telt'
+        Assert-Equal 0 @(Get-VmSysprepLabSummaryLine -Lab $null).Count 'zonder record van het lab geeft de samenvatting niets'
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-lab: de preflight eist -SysprepTimeoutSeconds, -Part, -Lab, -Strategy, -WeggegooideVm, -Phase Diagnose en elke strategie van de configuratie alleen als de configuratie ze vraagt, en stopt een run voor er iets in Azure is gemaakt' -Action {
+        $sample = "param([switch] `$Apply, [ValidateSet('Capture', 'Mark', 'Diagnose')] [string] `$Phase = 'Capture', [int] `$Part = 1, [switch] `$Lab, [ValidateSet('Account', 'AccountXaml', 'System')] [string] `$Strategy = 'Account', [switch] `$WeggegooideVm, [int] `$SysprepTimeoutSeconds = 1200)`n'RISE-MARK {""ok"":true,""marked"":true}'`n'RISE-CAPTURE {""ok"":true,""state"":""x""}'`n"
+        $strategies = @('Account', 'AccountXaml', 'System')
+        Assert-Equal 0 @(Get-PrepareCaptureContractProblem -ScriptText $sample -SysprepTimeout -Lab -Strategy $strategies).Count 'een script met het sysprep-lab voldoet'
+        Assert-Equal 0 @(Get-PrepareCaptureContractProblem -ScriptText $sample.Replace('$Lab,', '$Proef,')).Count 'zonder sysprepLab in de configuratie is een script zonder -Lab geen bezwaar'
+        foreach ($case in @(
+                @{ Text = $sample.Replace('$SysprepTimeoutSeconds', '$Wacht'); Pattern = 'de parameter -SysprepTimeoutSeconds ontbreekt' },
+                @{ Text = $sample.Replace('$Part', '$Deel'); Pattern = 'de parameter -Part ontbreekt' },
+                @{ Text = $sample.Replace('$Lab,', '$Proef,'); Pattern = 'de parameter -Lab ontbreekt' },
+                @{ Text = $sample.Replace('$WeggegooideVm', '$Weg'); Pattern = 'de parameter -WeggegooideVm ontbreekt' },
+                @{ Text = $sample.Replace('$Strategy', '$Aanpak'); Pattern = 'de parameter -Strategy ontbreekt' },
+                @{ Text = $sample.Replace("'Capture', 'Mark', 'Diagnose'", "'Capture', 'Mark'"); Pattern = '-Phase kent de waarde Diagnose niet' },
+                @{ Text = $sample.Replace("'AccountXaml', ", ''); Pattern = '-Strategy kent de strategie AccountXaml niet' },
+                @{ Text = $sample.Replace("[ValidateSet('Account', 'AccountXaml', 'System')] ", ''); Pattern = '-Strategy kent de strategie System niet' })) {
+            $found = @(Get-PrepareCaptureContractProblem -ScriptText $case.Text -SysprepTimeout -Lab -Strategy $strategies)
+            Assert-True (($found -join ' | ') -match $case.Pattern) "de afwijking wordt genoemd: $($case.Pattern) (gevonden: $($found -join ' | '))"
+        }
+        $withoutSet = $sample.Replace("[ValidateSet('Account', 'AccountXaml', 'System')] ", '') + "'AccountXaml'`n'System'`n"
+        Assert-Equal 0 @(Get-PrepareCaptureContractProblem -ScriptText $withoutSet -SysprepTimeout -Lab -Strategy @('AccountXaml', 'System')).Count 'zonder ValidateSet bij -Strategy volstaat de naam als tekst in het script'
+        $onlyTimeout = @(Get-PrepareCaptureContractProblem -ScriptText $sample.Replace('$SysprepTimeoutSeconds', '$Wacht').Replace('$Lab,', '$Proef,') -SysprepTimeout)
+        Assert-Equal 'de parameter -SysprepTimeoutSeconds ontbreekt' ($onlyTimeout -join ' | ') 'met alleen een wachttijd in de configuratie eist de preflight alleen -SysprepTimeoutSeconds'
+
+        $capture = Join-Path $script:Repo 'image\build\vm\Prepare-Capture.ps1'
+        $original = Get-Content -LiteralPath $capture -Raw
+        try {
+            [IO.File]::WriteAllText($capture, [regex]::Replace($original, '\$Lab\b', '$Proef'))
+            $run = Invoke-VmRun -Name 'lab-p1' -Config $labPath
+            Assert-True ($run.Error -match 'Prepare-Capture\.ps1 past niet bij de pipeline: .*de parameter -Lab ontbreekt') "een script zonder -Lab stopt een run met sysprepLab (fout: '$($run.Error)')"
+            Assert-Equal 0 @($script:Calls).Count 'en er is niets naar Azure gegaan'
+            $plain = Invoke-Capture -Action { Invoke-ImageBuildPreflight -Context (New-VmContext -Config 'image/config/rise-test.json' -Directory 'lab-p2') }
+            Assert-Equal '' $plain.Error "dezelfde script is voldoende voor een configuratie zonder sysprepLab (fout: '$($plain.Error)')"
+            [IO.File]::WriteAllText($capture, [regex]::Replace($original, '\$SysprepTimeoutSeconds\b', '$Wacht'))
+            $run = Invoke-VmRun -Name 'lab-p3' -Config (Set-LabConfig -Name 'rise-timeout-only' -NoLab)
+            Assert-True ($run.Error -match 'Prepare-Capture\.ps1 past niet bij de pipeline: de parameter -SysprepTimeoutSeconds ontbreekt') "een script zonder -SysprepTimeoutSeconds stopt een run met sysprepTimeoutMinutes (fout: '$($run.Error)')"
+            Assert-Equal 0 @($script:Calls).Count 'ook dan is er niets naar Azure gegaan'
+        }
+        finally {
+            [IO.File]::WriteAllText($capture, $original)
+        }
     }
 
     Invoke-ImageTest -Name 'Run (vm): de preflight weigert een build zonder de VM-scripts van het contract, en Update-Windows.ps1 is alleen nodig als Windows Update aan staat' -Action {
