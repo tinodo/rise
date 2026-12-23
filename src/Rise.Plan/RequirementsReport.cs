@@ -90,6 +90,10 @@ public static class RequirementsReportFormatter
                 + $"{subnet.EgressPath}; {DutchProof(subnet.Proof)}; "
                 + $"{Integer(subnet.UsableIpAddresses(input.BudgetSettings.SubnetReserveMinimumIps, input.BudgetSettings.SubnetReservePercent))} "
                 + "adressen bruikbaar.");
+            if (subnet.Intake is { } intake)
+            {
+                writer.WriteLine($"  Intake (gelezen uit Azure): {DutchIntake(intake)}");
+            }
         }
 
         writer.WriteLine();
@@ -138,9 +142,14 @@ public static class RequirementsReportFormatter
             .ToArray();
         foreach (var exclusion in excludedSubnets)
         {
+            var subnet = input.Subnets.FirstOrDefault(item =>
+                string.Equals(item.StableId, exclusion.SubnetId, StringComparison.Ordinal));
+            var name = subnet is null
+                ? exclusion.SubnetId
+                : $"{subnet.ResourceGroup}/{subnet.VirtualNetwork}/{subnet.Subnet}";
             writer.WriteLine(
-                $"Subnet {exclusion.SubnetId} doet niet mee: "
-                + $"{DutchExclusion(exclusion.Reason)}.");
+                $"Subnet {name} doet niet mee: "
+                + $"{DutchExclusion(exclusion, subnet, input)}.");
         }
 
         writer.WriteLine();
@@ -242,6 +251,17 @@ public static class RequirementsReportFormatter
         foreach (var finding in plan.Findings)
         {
             writer.WriteLine($"- {DutchFinding(finding)}");
+        }
+
+        var advice = Advice(report).ToArray();
+        if (advice.Length > 0)
+        {
+            writer.WriteLine();
+            writer.WriteLine("Advies");
+            foreach (var line in advice)
+            {
+                writer.WriteLine($"- {line}");
+            }
         }
 
         return writer.ToString();
@@ -396,6 +416,187 @@ public static class RequirementsReportFormatter
         };
     }
 
+    private static string DutchExclusion(
+        CandidateExclusion exclusion,
+        DesignatedSubnet? subnet,
+        RequirementsPlanInput input)
+    {
+        switch (exclusion.Reason)
+        {
+            case CandidateExclusionReason.SubnetFull when subnet is not null:
+                var reserve = subnet.IpReserve(
+                    input.BudgetSettings.SubnetReserveMinimumIps,
+                    input.BudgetSettings.SubnetReservePercent);
+                var usable = subnet.UsableIpAddresses(
+                    input.BudgetSettings.SubnetReserveMinimumIps,
+                    input.BudgetSettings.SubnetReservePercent);
+                var planned = subnet.IpPlannedUnconfirmed > 0
+                    ? $", {Integer(subnet.IpPlannedUnconfirmed)} gepland"
+                    : string.Empty;
+                return $"te klein: {Integer(subnet.FreeIpAddresses)} vrij{planned}, "
+                    + $"reserve {Integer(reserve)}, {Integer(usable)} bruikbaar";
+            case CandidateExclusionReason.SubnetNotReady
+                when subnet?.Intake is { } notReady:
+                return NotSucceeded(notReady);
+            case CandidateExclusionReason.SubnetDelegated
+                when subnet?.Intake is { } delegated:
+                return Delegated(delegated) + "; RISE plaatst daar geen VM's";
+            default:
+                return DutchExclusion(exclusion.Reason);
+        }
+    }
+
+    private static string DutchIntake(SubnetIntake intake)
+    {
+        var problems = new List<string>();
+        if (!intake.IsSucceeded)
+        {
+            problems.Add(NotSucceeded(intake));
+        }
+
+        if (intake.IsDelegated)
+        {
+            problems.Add(Delegated(intake));
+        }
+
+        var warnings = new List<string>();
+        if (intake.CustomDnsServers > 0)
+        {
+            warnings.Add(
+                $"het virtuele netwerk gebruikt eigen DNS-servers ({Integer(intake.CustomDnsServers)}); "
+                + "deze lezing zegt niet of de namen oplossen");
+        }
+
+        if (intake.PeeringsNotInSync > 0)
+        {
+            warnings.Add(
+                intake.PeeringsNotInSync == 1
+                    ? "1 peering is niet verbonden of niet in sync"
+                    : $"{Integer(intake.PeeringsNotInSync)} peerings zijn niet verbonden of niet in sync");
+        }
+
+        var parts = new List<string>();
+        if (problems.Count > 0)
+        {
+            parts.Add("afgekeurd: " + string.Join("; ", problems) + ".");
+        }
+
+        if (warnings.Count > 0)
+        {
+            parts.Add(
+                (problems.Count > 0 ? "Ook let op: " : "waarschuwing: ")
+                + string.Join("; ", warnings)
+                + ".");
+        }
+
+        return parts.Count == 0 ? "in orde." : string.Join(" ", parts);
+    }
+
+    private static string NotSucceeded(SubnetIntake intake)
+    {
+        return string.Equals(
+                intake.ProvisioningState,
+                SubnetIntake.UnknownState,
+                StringComparison.OrdinalIgnoreCase)
+            ? "Azure geeft geen provisioningState voor dit subnet"
+            : $"het subnet staat in Azure op '{intake.ProvisioningState}' in plaats van 'Succeeded'";
+    }
+
+    private static string Delegated(SubnetIntake intake)
+    {
+        return "het subnet is gedelegeerd aan "
+            + string.Join(
+                ", ",
+                intake.Delegations.Select(service =>
+                    service == SubnetIntake.UnknownService
+                        ? "een onbekende dienst"
+                        : service));
+    }
+
+    /// <summary>
+    /// What a person can do about the plan, from what the report knows. The
+    /// planner decides nothing here: RISE does not create or change a
+    /// network.
+    /// </summary>
+    private static IEnumerable<string> Advice(RequirementsReport report)
+    {
+        var input = report.Input;
+        var set = report.Candidates;
+        var reserveMinimum = input.BudgetSettings.SubnetReserveMinimumIps;
+        var reservePercent = input.BudgetSettings.SubnetReservePercent;
+
+        // The subnets with a candidate take part. When the plan left out the
+        // subnets without proof or without a complete envelope, it can only
+        // use the others, so only those count.
+        var withCandidates = set.Candidates
+            .Select(candidate => candidate.Subnet.StableId)
+            .ToHashSet(StringComparer.Ordinal);
+        var evaluated = set.Subnets
+            .Where(subnet => withCandidates.Contains(subnet.StableId))
+            .ToArray();
+        if (report.Plan.Findings.Any(finding =>
+            finding.Kind == PlanFindingKind.UnqualifiedCandidatesLeftOut))
+        {
+            var completePaths = set.Subnets
+                .GroupBy(subnet => subnet.EgressPath, StringComparer.Ordinal)
+                .Where(group => EgressEnvelope
+                    .Combine(group.Select(subnet => subnet.Envelope))
+                    .IsComplete)
+                .Select(group => group.Key)
+                .ToHashSet(StringComparer.Ordinal);
+            evaluated = evaluated
+                .Where(subnet => subnet.Proof == SubnetProof.Proven
+                    && completePaths.Contains(subnet.EgressPath))
+                .ToArray();
+        }
+
+        var regions = evaluated
+            .Select(subnet => subnet.Region)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (regions.Length == 1)
+        {
+            yield return (evaluated.Length == 1
+                    ? $"Het subnet dat meedoet ligt in {regions[0]}. "
+                    : $"Alle subnetten die meedoen liggen in {regions[0]}. ")
+                + "Heeft Azure daar geen plek, dan kan RISE nergens anders heen. "
+                + "Een aangewezen subnet in een andere regio geeft RISE ruimte om uit te wijken.";
+        }
+
+        // A subnet that is too small counts with the addresses it has: none.
+        var tooSmall = set.Exclusions.Any(item =>
+            item.SizeName == "*" && item.Reason == CandidateExclusionReason.SubnetFull);
+        if (evaluated.Length > 0 || tooSmall)
+        {
+            var usable = evaluated.Sum(subnet =>
+                subnet.UsableIpAddresses(reserveMinimum, reservePercent));
+            if (usable < report.Plan.RequiredVms)
+            {
+                var needed = $"het examen heeft er minstens {Integer(report.Plan.RequiredVms)} nodig (één per VM). ";
+                yield return evaluated.Length switch
+                {
+                    0 => $"Geen subnet heeft bruikbare adressen; {needed}"
+                        + "Wijs een groter subnet aan, of laat het netwerkteam een subnet vergroten.",
+                    1 => $"Het subnet dat meedoet heeft {Addresses(usable)} bruikbaar; {needed}"
+                        + "Wijs een extra subnet aan, of laat het netwerkteam het subnet vergroten.",
+                    _ => $"De subnetten die meedoen hebben samen {Addresses(usable)} bruikbaar; {needed}"
+                        + "Wijs een extra subnet aan, of laat het netwerkteam een subnet vergroten.",
+                };
+            }
+        }
+
+        var withoutIntake = input.Subnets.Count(subnet => subnet.Intake is null);
+        if (withoutIntake > 0)
+        {
+            yield return $"Van {(withoutIntake == 1 ? "1 subnet" : $"{Integer(withoutIntake)} subnetten")} "
+                + "ontbreken de intakegegevens in de catalogus. "
+                + "Haal de catalogus opnieuw op met tools\\Collect-AzureCatalog.ps1.";
+        }
+    }
+
+    private static string Addresses(long count) =>
+        count == 1 ? "1 adres" : $"{Integer(count)} adressen";
+
     private static string DutchExclusion(CandidateExclusionReason reason)
     {
         return reason switch
@@ -403,6 +604,8 @@ public static class RequirementsReportFormatter
             CandidateExclusionReason.NoCatalog => "geen SKU-lijst voor dit abonnement en deze regio",
             CandidateExclusionReason.NoQuotaSnapshot => "geen quotagegevens voor dit abonnement en deze regio",
             CandidateExclusionReason.SubnetFailed => "de intake of de proefstart van het subnet is mislukt",
+            CandidateExclusionReason.SubnetNotReady => "het subnet staat in Azure niet op 'Succeeded'",
+            CandidateExclusionReason.SubnetDelegated => "het subnet is gedelegeerd aan een dienst; RISE plaatst daar geen VM's",
             CandidateExclusionReason.SubnetFull => "het subnet heeft geen vrije adressen",
             CandidateExclusionReason.LocationRestricted => "de regio is dicht voor dit abonnement",
             CandidateExclusionReason.AllZonesRestricted => "alle zones zijn dicht",

@@ -159,6 +159,42 @@ public sealed class CandidateBuilderTests
     }
 
     [TestMethod]
+    public void Build_IntakeThatBlocks_ExcludesTheSubnetWithItsOwnReason()
+    {
+        var subnets = new[]
+        {
+            Subnet("ready", "swedencentral", intake: new SubnetIntake("Succeeded")),
+            Subnet("updating", "swedencentral", intake: new SubnetIntake("Updating")),
+            Subnet(
+                "delegated",
+                "swedencentral",
+                intake: new SubnetIntake("Succeeded", ["Microsoft.Web/serverFarms"])),
+            Subnet(
+                "warned",
+                "swedencentral",
+                intake: new SubnetIntake("Succeeded", customDnsServers: 2, peeringsNotInSync: 1)),
+            Subnet("unread", "swedencentral"),
+        };
+
+        var set = CandidateBuilder.Build(
+            FourCores,
+            subnets,
+            [Catalog("swedencentral", SubscriptionA, Size(zones: ["1"]))],
+            [Quota("swedencentral", families: [(DsFamily, 100, 0)])],
+            [Prices("swedencentral", ("Standard_D4s_v5", 0.2m))]);
+
+        CollectionAssert.AreEquivalent(
+            new[] { "vnet-ready", "vnet-warned", "vnet-unread" },
+            set.Candidates.Select(c => c.Subnet.VirtualNetwork).Distinct().ToArray());
+        var reasons = set.Exclusions.ToDictionary(
+            exclusion => exclusion.SubnetId.Split('/')[8],
+            exclusion => exclusion.Reason);
+        Assert.AreEqual(2, reasons.Count);
+        Assert.AreEqual(CandidateExclusionReason.SubnetNotReady, reasons["vnet-updating"]);
+        Assert.AreEqual(CandidateExclusionReason.SubnetDelegated, reasons["vnet-delegated"]);
+    }
+
+    [TestMethod]
     public void Build_SubnetWithoutUsableAddresses_IsFullAfterTheReserve()
     {
         // 6 addresses are free, but the reserve of 10 leaves none.

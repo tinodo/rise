@@ -1409,6 +1409,204 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
     }
 }
 
+Invoke-RiseTest -Name 'Collector: de intake leest staat, delegaties, DNS en peerings uit het virtuele netwerk en bewaart alleen aantallen en namen van diensten' -Action {
+    $collector = Join-Path $script:Repository 'tools\Collect-AzureCatalog.ps1'
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($collector, [ref] $tokens, [ref] $parseErrors)
+    foreach ($name in 'Get-JsonValue', 'ConvertTo-ObjectList', 'Get-SubnetIntake') {
+        $definition = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq $name
+        }, $true)
+        Assert-True -Condition ($null -ne $definition) -Message "$name staat in het script"
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    # The shape follows the answer of Azure for a virtual network (API version 2024-05-01).
+    $healthy = @'
+{
+  "name": "vnet-x",
+  "location": "swedencentral",
+  "properties": {
+    "dhcpOptions": { "dnsServers": [] },
+    "subnets": [
+      { "name": "Avd", "properties": { "provisioningState": "Succeeded", "addressPrefix": "10.0.0.0/24", "delegations": [] } }
+    ],
+    "virtualNetworkPeerings": [
+      { "name": "naar-hub", "properties": { "peeringState": "Connected", "peeringSyncLevel": "FullyInSync" } }
+    ]
+  }
+}
+'@ | ConvertFrom-Json -Depth 20
+    $intake = Get-SubnetIntake $healthy 'avd'
+    Assert-Equal 'Succeeded' $intake.provisioningState 'de staat; de naam van het subnet is niet hoofdlettergevoelig'
+    Assert-Equal 0 @($intake.delegations).Count 'geen delegaties'
+    Assert-Equal 0 $intake.customDnsServers 'geen eigen DNS-servers'
+    Assert-Equal 0 $intake.peeringsNotInSync 'een verbonden peering die volledig in sync is, telt niet'
+
+    $problem = @'
+{
+  "name": "vnet-y",
+  "location": "swedencentral",
+  "properties": {
+    "dhcpOptions": { "dnsServers": [ "10.9.9.4", "10.9.9.5" ] },
+    "subnets": [
+      { "name": "andere", "properties": { "provisioningState": "Succeeded" } },
+      { "name": "web", "properties": {
+          "provisioningState": "Updating",
+          "delegations": [ { "name": "d", "properties": { "serviceName": "Microsoft.Web/serverFarms" } } ] } }
+    ],
+    "virtualNetworkPeerings": [
+      { "name": "goed", "properties": { "peeringState": "Connected", "peeringSyncLevel": "FullyInSync" } },
+      { "name": "los", "properties": { "peeringState": "Disconnected", "peeringSyncLevel": "FullyInSync" } },
+      { "name": "scheef", "properties": { "peeringState": "Connected", "peeringSyncLevel": "RemoteNotInSync" } },
+      { "name": "leeg", "properties": { "peeringState": "Connected", "peeringSyncLevel": "" } },
+      { "name": "oud", "properties": { "peeringState": "Connected" } }
+    ]
+  }
+}
+'@ | ConvertFrom-Json -Depth 20
+    $found = Get-SubnetIntake $problem 'web'
+    Assert-Equal 'Updating' $found.provisioningState 'een subnet dat nog wordt bijgewerkt'
+    Assert-Equal 'Microsoft.Web/serverFarms' (@($found.delegations) -join ',') 'de dienst van de delegatie'
+    Assert-Equal 2 $found.customDnsServers 'twee eigen DNS-servers'
+    Assert-Equal 3 $found.peeringsNotInSync 'een losgekoppelde, een scheve en een peering met een leeg sync-niveau; zonder sync-niveau telt een verbonden peering als gezond'
+    $json = ConvertTo-Json -InputObject $found -Depth 5
+    Assert-True -Condition ($json -notmatch '10\.9\.9\.|los|scheef|leeg|goed') -Message 'de DNS-adressen en de namen van peerings worden niet bewaard'
+    Assert-True -Condition ((($json | ConvertFrom-Json -Depth 5).delegations) -is [System.Array]) `
+        -Message 'één delegatie blijft een lijst in de JSON'
+    $clean = Get-SubnetIntake $problem 'andere'
+    Assert-Equal 'Succeeded' $clean.provisioningState 'het andere subnet van dit netwerk'
+    Assert-True -Condition ((($clean | ConvertTo-Json -Depth 5 | ConvertFrom-Json -Depth 5).delegations) -is [System.Array]) `
+        -Message 'zonder delegaties blijft het een lege lijst in de JSON'
+
+    # What Azure leaves out must not stop the read, and must not look healthy.
+    $azureDns = @'
+{
+  "properties": {
+    "dhcpOptions": { "dnsServers": [ "azureprovidedDNS" ] },
+    "subnets": [ { "name": "x", "properties": { "provisioningState": "Succeeded", "delegations": [] } } ]
+  }
+}
+'@ | ConvertFrom-Json -Depth 20
+    Assert-Equal 0 (Get-SubnetIntake $azureDns 'x').customDnsServers 'AzureProvidedDNS is het DNS van Azure zelf, geen eigen DNS-server'
+    $sparse = @'
+{
+  "properties": {
+    "subnets": [
+      { "name": "kaal", "properties": { "delegations": [ { "name": "zonder-dienst", "properties": {} }, null ] } }
+    ]
+  }
+}
+'@ | ConvertFrom-Json -Depth 20
+    $unknown = Get-SubnetIntake $sparse 'kaal'
+    Assert-Equal 'Unknown' $unknown.provisioningState 'zonder staat is het subnet niet Succeeded'
+    Assert-Equal 'unknown,unknown' (@($unknown.delegations) -join ',') 'een delegatie zonder naam van een dienst, of een lege, telt toch mee'
+    Assert-Equal 0 $unknown.customDnsServers 'zonder dhcpOptions geen eigen DNS'
+    Assert-Equal 0 $unknown.peeringsNotInSync 'zonder peerings geen peeringprobleem'
+
+    $message = ''
+    try { [void] (Get-SubnetIntake $healthy 'bestaat-niet') }
+    catch { $message = $_.Exception.Message }
+    Assert-True -Condition ($message -like '*does not list the subnet exactly once*') -Message 'een subnet dat het netwerk niet kent, stopt het lezen'
+}
+
+Invoke-RiseTest -Name 'Collector: de run schrijft de intake in subnets.json met één aanvraag voor het virtuele netwerk, alleen lezend, en een netwerk zonder dat subnet stopt de run' -Action {
+    $collector = Join-Path $script:Repository 'tools\Collect-AzureCatalog.ps1'
+    $subscription = '00000000-0000-0000-0000-000000000124'
+    $subnetId = "/subscriptions/$subscription/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet-x/subnets/avd"
+    $subnetFile = Get-TestRuntimePath -Name 'collector-intake-subnets.json'
+    [System.IO.File]::WriteAllText($subnetFile, (ConvertTo-Json -InputObject @(@{ resourceId = $subnetId })), $script:Utf8)
+
+    $originalAz = (Get-Command -Name az -CommandType Function).ScriptBlock
+    $global:COLLECT_FAKE = @{
+        Calls = [System.Collections.Generic.List[object]]::new()
+        Bodies = @{
+            Network = @'
+{
+  "name": "vnet-x",
+  "location": "swedencentral",
+  "properties": {
+    "dhcpOptions": { "dnsServers": [ "10.9.9.4", "10.9.9.5" ] },
+    "subnets": [ { "name": "avd", "properties": { "provisioningState": "Succeeded", "delegations": [] } } ],
+    "virtualNetworkPeerings": [
+      { "name": "peering-bij-de-klant", "properties": { "peeringState": "Disconnected" } }
+    ]
+  }
+}
+'@
+            Usages = (ConvertTo-Json -Depth 5 -InputObject @{ value = @(@{ id = $subnetId; limit = 251; currentValue = 11 }) })
+            Skus = '{ "value": [] }'
+            ComputeUsages = '{ "value": [] }'
+        }
+        Routes = @(
+            @{ Pattern = '*/virtualNetworks/vnet-x/usages?api-version=*'; Key = 'Usages' },
+            @{ Pattern = '*/virtualNetworks/vnet-x?api-version=*'; Key = 'Network' },
+            @{ Pattern = '*/providers/Microsoft.Compute/skus?*'; Key = 'Skus' },
+            @{ Pattern = '*/providers/Microsoft.Compute/locations/swedencentral/usages?*'; Key = 'ComputeUsages' }
+        )
+    }
+    function global:az {
+        $fake = $global:COLLECT_FAKE
+        $words = @($args | ForEach-Object { [string] $_ })
+        $fake.Calls.Add($words)
+        $global:LASTEXITCODE = 1
+        if ($words.Count -eq 0 -or $words[0] -ne 'rest') { return }
+        $url = (Get-FakeOption -Words $words -Name '--url').Trim('"')
+        $file = Get-FakeOption -Words $words -Name '--output-file'
+        foreach ($route in $fake.Routes) {
+            if ($url -like $route.Pattern) {
+                [System.IO.File]::WriteAllText($file, $fake.Bodies[$route.Key], [System.Text.UTF8Encoding]::new($false))
+                $global:LASTEXITCODE = 0
+                return
+            }
+        }
+    }
+    function Write-Host {
+        param([Parameter(ValueFromRemainingArguments)] $Object)
+    }
+    function Start-Sleep {
+        param($Seconds)
+    }
+
+    try {
+        $output = Get-TestRuntimePath -Name 'collector-intake'
+        & $collector -SubnetFile $subnetFile -OutputDirectory $output -SkipPrices
+        $text = [System.IO.File]::ReadAllText((Join-Path $output 'subnets.json'))
+        $facts = @($text | ConvertFrom-Json -Depth 20)
+        Assert-Equal 1 $facts.Count 'één subnet'
+        Assert-Equal 'swedencentral' $facts[0].region 'de regio volgt uit het virtuele netwerk'
+        Assert-Equal 251 ([int] $facts[0].addresses.limit) 'de adressen komen uit de usages'
+        Assert-Equal 'Succeeded' $facts[0].intake.provisioningState 'de staat van het subnet'
+        Assert-True -Condition ($facts[0].intake.delegations -is [System.Array] -and @($facts[0].intake.delegations).Count -eq 0) `
+            -Message 'zonder delegaties staat er een lege lijst'
+        Assert-Equal 2 ([int] $facts[0].intake.customDnsServers) 'twee eigen DNS-servers'
+        Assert-Equal 1 ([int] $facts[0].intake.peeringsNotInSync) 'een peering die niet verbonden is'
+        Assert-True -Condition ($text -notmatch '10\.9\.9\.|peering-bij-de-klant') `
+            -Message 'de DNS-adressen en de naam van de peering staan niet in het bestand'
+
+        $networkReads = @($global:COLLECT_FAKE.Calls | Where-Object { ($_ -join ' ') -like '*virtualNetworks/vnet-x?api-version=*' })
+        Assert-Equal 1 $networkReads.Count 'het virtuele netwerk wordt één keer gelezen: de intake komt uit hetzelfde antwoord'
+        $writes = @($global:COLLECT_FAKE.Calls | Where-Object { $_[0] -ne 'rest' -or $_[1] -ne '--method' -or $_[2] -ne 'get' })
+        Assert-Equal 0 $writes.Count 'de collector leest alleen'
+
+        $global:COLLECT_FAKE.Bodies.Network = '{ "name": "vnet-x", "location": "swedencentral", "properties": { } }'
+        $refused = Get-TestRuntimePath -Name 'collector-intake-refused'
+        $message = ''
+        try { & $collector -SubnetFile $subnetFile -OutputDirectory $refused -SkipPrices }
+        catch { $message = $_.Exception.Message }
+        Assert-True -Condition ($message -like "*has no subnet 'avd'*") `
+            -Message "een netwerk zonder lijst met subnets geeft deze melding, geen fout van de strikte modus: $message"
+        Assert-True -Condition (-not (Test-Path -LiteralPath $refused)) -Message 'er is niets geschreven'
+    }
+    finally {
+        Set-Item -Path Function:\global:az -Value $originalAz
+        Remove-Variable -Name COLLECT_FAKE -Scope Global
+    }
+}
+
 Invoke-RiseTest -Name 'Proof: P-13 kiest een regio buiten de lijst en toetst of het beleid weigert' -Action {
     foreach ($case in @(
         @{ Behavior = { param($P) @{ Outcome = 'SubmitFailure'; Text = '(RequestDisallowedByPolicy) disallowed by policy. Policy identifiers: policyAssignments/rise-allowed-locations' } }; Verdict = 'geweigerd' },

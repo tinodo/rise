@@ -2,16 +2,19 @@
   {
     "resourceId": "/subscriptions/00000000-0000-0000-0000-000000000101/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-swedencentral/subnets/avd",
     "region": "swedencentral",
-    "addresses": { "limit": 251, "current": 11 }
+    "addresses": { "limit": 251, "current": 11 },
+    "intake": { "provisioningState": "Succeeded", "delegations": [], "customDnsServers": 0, "peeringsNotInSync": 0 }
   },
   {
     "resourceId": "/subscriptions/00000000-0000-0000-0000-000000000101/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-germanywestcentral/subnets/avd",
     "region": "germanywestcentral",
-    "addresses": { "limit": 251, "current": 11 }
+    "addresses": { "limit": 251, "current": 11 },
+    "intake": { "provisioningState": "Succeeded", "delegations": [], "customDnsServers": 0, "peeringsNotInSync": 0 }
   },
   {
     "resourceId": "/subscriptions/00000000-0000-0000-0000-000000000101/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-northeurope/subnets/avd",
     "region": "northeurope",
-    "addresses": { "limit": 251, "current": 11 }
+    "addresses": { "limit": 251, "current": 11 },
+    "intake": { "provisioningState": "Succeeded", "delegations": [], "customDnsServers": 2, "peeringsNotInSync": 0 }
   }
 ]

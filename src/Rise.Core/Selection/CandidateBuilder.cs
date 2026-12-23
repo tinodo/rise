@@ -49,6 +49,18 @@ public enum CandidateExclusionReason
     /// subnet, so no VM can start there.
     /// </summary>
     NoImageInRegion,
+
+    /// <summary>
+    /// The intake read that the subnet is not in the state Succeeded in
+    /// Azure, or that Azure gives no state.
+    /// </summary>
+    SubnetNotReady,
+
+    /// <summary>
+    /// The intake read that the subnet is delegated to a service. RISE does
+    /// not place VMs there.
+    /// </summary>
+    SubnetDelegated,
 }
 
 /// <summary>
@@ -253,6 +265,26 @@ public static class CandidateBuilder
                     "*",
                     "*",
                     CandidateExclusionReason.SubnetFailed));
+                continue;
+            }
+
+            if (subnet.Intake is { IsSucceeded: false })
+            {
+                exclusions.Add(new CandidateExclusion(
+                    subnet.StableId,
+                    "*",
+                    "*",
+                    CandidateExclusionReason.SubnetNotReady));
+                continue;
+            }
+
+            if (subnet.Intake is { IsDelegated: true })
+            {
+                exclusions.Add(new CandidateExclusion(
+                    subnet.StableId,
+                    "*",
+                    "*",
+                    CandidateExclusionReason.SubnetDelegated));
                 continue;
             }
 

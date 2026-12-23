@@ -74,7 +74,8 @@ internal static class SelectionTestData
         SubnetProof proof = SubnetProof.Proven,
         long ipLimit = 251,
         long ipCurrent = 0,
-        long ipPlanned = 0)
+        long ipPlanned = 0,
+        SubnetIntake? intake = null)
     {
         return new DesignatedSubnet(
             SubnetId(subscriptionId, name),
@@ -85,7 +86,8 @@ internal static class SelectionTestData
             proof,
             ipLimit,
             ipCurrent,
-            ipPlanned);
+            ipPlanned,
+            intake);
     }
 
     public static QuotaSnapshot Quota(

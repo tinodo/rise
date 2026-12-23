@@ -107,7 +107,8 @@ public sealed record DesignatedSubnet
         SubnetProof proof,
         long ipLimit,
         long ipCurrent,
-        long ipPlannedUnconfirmed = 0)
+        long ipPlannedUnconfirmed = 0,
+        SubnetIntake? intake = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(resourceId);
         var match = IdPattern.Match(resourceId.Trim());
@@ -170,6 +171,7 @@ public sealed record DesignatedSubnet
         IpLimit = ipLimit;
         IpCurrent = ipCurrent;
         IpPlannedUnconfirmed = ipPlannedUnconfirmed;
+        Intake = intake;
     }
 
     public string SubscriptionId { get; }
@@ -211,12 +213,23 @@ public sealed record DesignatedSubnet
     public long IpPlannedUnconfirmed { get; }
 
     /// <summary>
-    /// The addresses RISE may use: the limit minus what is in use, minus
-    /// what is planned but unconfirmed, minus a reserve of at least
+    /// What the collector read about the subnet and its virtual network
+    /// besides the addresses, or null when the catalog has none.
+    /// </summary>
+    public SubnetIntake? Intake { get; }
+
+    /// <summary>
+    /// The addresses that Azure shows as free: the limit minus what is in
+    /// use.
+    /// </summary>
+    public long FreeIpAddresses => Math.Max(0, IpLimit - IpCurrent);
+
+    /// <summary>
+    /// The addresses that RISE keeps free: at least
     /// <paramref name="reserveMinimum"/> addresses and
     /// <paramref name="reservePercent"/> of the limit.
     /// </summary>
-    public long UsableIpAddresses(
+    public long IpReserve(
         long reserveMinimum,
         double reservePercent)
     {
@@ -232,11 +245,25 @@ public sealed record DesignatedSubnet
             throw new ArgumentOutOfRangeException(nameof(reservePercent));
         }
 
-        var reserve = Math.Max(
+        return Math.Max(
             reserveMinimum,
             (long)Math.Ceiling(IpLimit * reservePercent));
+    }
+
+    /// <summary>
+    /// The addresses RISE may use: the limit minus what is in use, minus
+    /// what is planned but unconfirmed, minus the reserve (see
+    /// <see cref="IpReserve"/>).
+    /// </summary>
+    public long UsableIpAddresses(
+        long reserveMinimum,
+        double reservePercent)
+    {
         return Math.Max(
             0,
-            IpLimit - IpCurrent - IpPlannedUnconfirmed - reserve);
+            IpLimit
+                - IpCurrent
+                - IpPlannedUnconfirmed
+                - IpReserve(reserveMinimum, reservePercent));
     }
 }

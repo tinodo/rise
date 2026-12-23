@@ -8,7 +8,10 @@ Two ways to start it:
 1. With -SubnetFile (the normal way). The file lists the subnets that a person
    designates (rise-plan --subnets). The script reads each subnet from Azure:
    the region follows from the location of its virtual network, and the
-   addresses in use from the usages of that network. It then collects the
+   addresses in use from the usages of that network. From the same answer it
+   reads the intake: the state of the subnet, its delegations, the number of
+   custom DNS servers and the number of peerings that are not connected or
+   not in sync (counts and service names only). It then collects the
    catalog of every subscription and region that the subnets need. A person
    never types a region.
 2. With -SubscriptionId and -Regions, to look at a subscription without
@@ -16,7 +19,7 @@ Two ways to start it:
 
 It saves, in the layout that `rise-plan --catalog-dir` reads:
 
-  <OutputDirectory>\subnets.json                           region and addresses of the designated subnets (mode 1)
+  <OutputDirectory>\subnets.json                           region, addresses and intake of the designated subnets (mode 1)
   <OutputDirectory>\images.json                            the disk controllers of the designated images (-ImageReference); absent without it
   <OutputDirectory>\<subscriptionId>\<region>\skus.json    VM sizes, zones and the restrictions of the subscription
   <OutputDirectory>\<subscriptionId>\<region>\usages.json  vCPU quota: the regional total and one row per VM family
@@ -211,6 +214,57 @@ function ConvertTo-RegionName([string]$Name) {
     return (($Name -replace '\s', '').ToLowerInvariant())
 }
 
+function ConvertTo-ObjectList([object]$Value) {
+    # A missing property is not a list of one empty item.
+    if ($null -eq $Value) { return @() }
+    return @($Value | Where-Object { $null -ne $_ })
+}
+
+function Get-SubnetIntake([object]$Network, [string]$SubnetName) {
+    # What the same read of the virtual network says about the subnet and its network. It reads
+    # and keeps only counts and service names: the DNS addresses and the peering names belong to the
+    # customer. A missing state is not Succeeded: the planner then leaves the subnet out.
+    $properties = Get-JsonValue $Network 'properties'
+    $subnet = @(ConvertTo-ObjectList (Get-JsonValue $properties 'subnets') |
+        Where-Object { [string](Get-JsonValue $_ 'name') -ieq $SubnetName })
+    if ($subnet.Count -ne 1) {
+        throw "The virtual network does not list the subnet exactly once."
+    }
+
+    $subnetProperties = Get-JsonValue $subnet[0] 'properties'
+    $state = [string](Get-JsonValue $subnetProperties 'provisioningState')
+    if ([string]::IsNullOrWhiteSpace($state)) { $state = 'Unknown' }
+
+    $delegations = @()
+    $rawDelegations = Get-JsonValue $subnetProperties 'delegations'
+    if ($null -ne $rawDelegations) {
+        # An empty or null item is still a delegation: it must not look like a subnet without one.
+        $delegations = @(@($rawDelegations) | ForEach-Object {
+            $name = if ($null -eq $_) { '' } else { [string](Get-JsonValue (Get-JsonValue $_ 'properties') 'serviceName') }
+            if ([string]::IsNullOrWhiteSpace($name)) { 'unknown' } else { $name }
+        })
+    }
+
+    # 'AzureProvidedDNS' stands for the DNS of Azure itself, not for a custom server.
+    $dnsServers = @(ConvertTo-ObjectList (Get-JsonValue (Get-JsonValue $properties 'dhcpOptions') 'dnsServers') |
+        Where-Object { [string]$_ -ine 'AzureProvidedDNS' })
+
+    # A peering counts as healthy when it is Connected and, where Azure gives a sync level, fully in sync.
+    $notInSync = @(ConvertTo-ObjectList (Get-JsonValue $properties 'virtualNetworkPeerings') | Where-Object {
+        $peering = Get-JsonValue $_ 'properties'
+        $syncLevel = Get-JsonValue $peering 'peeringSyncLevel'
+        ([string](Get-JsonValue $peering 'peeringState') -ine 'Connected') -or
+            ($null -ne $syncLevel -and [string]$syncLevel -ine 'FullyInSync')
+    })
+
+    return [ordered]@{
+        provisioningState = $state
+        delegations       = $delegations
+        customDnsServers  = $dnsServers.Count
+        peeringsNotInSync = $notInSync.Count
+    }
+}
+
 function Get-ImageFacts([string]$Reference, [string]$Region, [string]$Subscription) {
     # The features of an image say which disk controllers (SCSI, NVMe) it supports.
     # They are saved as Azure gives them; rise-plan reads DiskControllerType and
@@ -356,7 +410,8 @@ if ($PSCmdlet.ParameterSetName -eq 'Subnets') {
         $base = "https://management.azure.com/subscriptions/$($subnet.Subscription)/resourceGroups/$($subnet.ResourceGroup)" +
             "/providers/Microsoft.Network/virtualNetworks/$($subnet.VirtualNetwork)"
         $network = Invoke-AzGet "${base}?api-version=$NetworkApiVersion" $subnet.Subscription 'virtual network'
-        $known = @($network.properties.subnets | ForEach-Object { $_.name })
+        $known = @(ConvertTo-ObjectList (Get-JsonValue (Get-JsonValue $network 'properties') 'subnets') |
+            ForEach-Object { [string](Get-JsonValue $_ 'name') })
         if ($known -notcontains $subnet.Subnet) {
             throw "The virtual network '$($subnet.VirtualNetwork)' has no subnet '$($subnet.Subnet)'."
         }
@@ -372,6 +427,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Subnets') {
             resourceId = $subnet.ResourceId
             region     = $region
             addresses  = [ordered]@{ limit = [long]$row[0].limit; current = [long]$row[0].currentValue }
+            intake     = Get-SubnetIntake $network $subnet.Subnet
         })
         if (-not ($targets | Where-Object { $_.Subscription -eq $subnet.Subscription -and $_.Region -eq $region })) {
             $targets.Add([pscustomobject]@{ Subscription = $subnet.Subscription; Region = $region })

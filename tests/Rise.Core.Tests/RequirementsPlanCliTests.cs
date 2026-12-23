@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Rise.Plan;
@@ -511,6 +512,364 @@ public sealed class RequirementsPlanCliTests
         StringAssert.Contains(error.ToString(), "--subnets");
     }
 
+    [TestMethod]
+    public void RisePlan_Requirements_TooSmallSubnet_SaysWhatIsFreeReservedAndUsable()
+    {
+        var folder = CopySampleCatalog();
+        try
+        {
+            // The smallest subnet in Azure: 3 of its 8 addresses are free.
+            ChangeCatalogSubnets(
+                folder,
+                text => new Regex("\"limit\": 251, \"current\": 11")
+                    .Replace(text, "\"limit\": 3, \"current\": 0", 1));
+
+            var (exitCode, output, error) = Run(["--catalog-dir", folder], replaceCatalog: true);
+
+            Assert.AreEqual(0, exitCode, error);
+            StringAssert.Contains(
+                output,
+                "Subnet rg-network/vnet-swedencentral/avd doet niet mee: "
+                + "te klein: 3 vrij, reserve 10, 0 bruikbaar.");
+            Assert.IsFalse(
+                output.Contains("\nAdvies\n", StringComparison.Ordinal),
+                "The other subnets are enough: there is nothing to advise.");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_NotEnoughAddresses_AdvisesAnExtraOrALargerSubnet()
+    {
+        var folder = CopySampleCatalog();
+        try
+        {
+            // 59 addresses, 40 in use and a reserve of 10: 9 usable per subnet, 27 in all.
+            ChangeCatalogSubnets(
+                folder,
+                text => text.Replace(
+                    "\"limit\": 251, \"current\": 11",
+                    "\"limit\": 59, \"current\": 40",
+                    StringComparison.Ordinal));
+
+            var (exitCode, output, error) = Run(["--catalog-dir", folder], replaceCatalog: true);
+
+            Assert.AreEqual(0, exitCode, error);
+            StringAssert.Contains(output, "\nAdvies\n");
+            StringAssert.Contains(
+                output,
+                "De subnetten die meedoen hebben samen 27 adressen bruikbaar; "
+                + "het examen heeft er minstens 60 nodig (één per VM). "
+                + "Wijs een extra subnet aan, of laat het netwerkteam een subnet vergroten.");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_AddressAdvice_FollowsTheNumberOfSubnetsThatTakePart()
+    {
+        // One subnet of the three: 9 usable addresses (59 free after 40 in use, reserve 10).
+        var one = JsonNode.Parse(File.ReadAllText(Path.Combine(Sample, "subnets.json")))!.AsArray();
+        while (one.Count > 1)
+        {
+            one.RemoveAt(1);
+        }
+
+        var folder = CopySampleCatalog();
+        try
+        {
+            ChangeCatalogSubnets(
+                folder,
+                text => text.Replace(
+                    "\"limit\": 251, \"current\": 11",
+                    "\"limit\": 59, \"current\": 40",
+                    StringComparison.Ordinal));
+            var singular = RunWithChangedFile("subnets.json", one.ToJsonString(), folder);
+            Assert.AreEqual(0, singular.ExitCode, singular.Error);
+            StringAssert.Contains(
+                singular.Output,
+                "Het subnet dat meedoet heeft 9 adressen bruikbaar; "
+                + "het examen heeft er minstens 60 nodig (één per VM). "
+                + "Wijs een extra subnet aan, of laat het netwerkteam het subnet vergroten.");
+
+            // Every subnet too small: none takes part.
+            ChangeCatalogSubnets(
+                folder,
+                text => text.Replace(
+                    "\"limit\": 59, \"current\": 40",
+                    "\"limit\": 3, \"current\": 0",
+                    StringComparison.Ordinal));
+            var none = Run(["--catalog-dir", folder], replaceCatalog: true);
+            Assert.AreEqual(0, none.ExitCode, none.Error);
+            StringAssert.Contains(
+                none.Output,
+                "Geen subnet heeft bruikbare adressen; "
+                + "het examen heeft er minstens 60 nodig (één per VM). "
+                + "Wijs een groter subnet aan, of laat het netwerkteam een subnet vergroten.");
+            Assert.IsFalse(
+                none.Output.Contains("RISE ruimte om uit te wijken", StringComparison.Ordinal),
+                "No subnet takes part, so there is no region to speak of.");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_SubnetsInOneRegion_SayThatRiseCannotMoveAway()
+    {
+        var all = Run();
+        Assert.AreEqual(0, all.ExitCode, all.Error);
+        Assert.IsFalse(
+            all.Output.Contains("RISE ruimte om uit te wijken", StringComparison.Ordinal),
+            "Three regions take part.");
+        Assert.IsFalse(
+            all.Output.Contains("\nAdvies\n", StringComparison.Ordinal),
+            "The sample has nothing to advise.");
+
+        var array = JsonNode.Parse(File.ReadAllText(Path.Combine(Sample, "subnets.json")))!.AsArray();
+        while (array.Count > 1)
+        {
+            array.RemoveAt(1);
+        }
+
+        var single = RunWithChangedFile("subnets.json", array.ToJsonString());
+        Assert.AreEqual(0, single.ExitCode, single.Error);
+        StringAssert.Contains(
+            single.Output,
+            "Het subnet dat meedoet ligt in swedencentral. "
+            + "Heeft Azure daar geen plek, dan kan RISE nergens anders heen. "
+            + "Een aangewezen subnet in een andere regio geeft RISE ruimte om uit te wijken.");
+
+        // Three subnets that all lie in one region.
+        var folder = CopySampleCatalog();
+        try
+        {
+            ChangeCatalogSubnets(
+                folder,
+                text => text
+                    .Replace("\"germanywestcentral\"", "\"swedencentral\"", StringComparison.Ordinal)
+                    .Replace("\"northeurope\"", "\"swedencentral\"", StringComparison.Ordinal));
+            var plural = Run(["--catalog-dir", folder], replaceCatalog: true);
+            Assert.AreEqual(0, plural.ExitCode, plural.Error);
+            StringAssert.Contains(
+                plural.Output,
+                "Alle subnetten die meedoen liggen in swedencentral. "
+                + "Heeft Azure daar geen plek, dan kan RISE nergens anders heen.");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_Intake_LeavesOutWhatIsNotReadyOrDelegated_AndWarnsAboutTheRest()
+    {
+        var folder = CopySampleCatalog();
+        try
+        {
+            ChangeCatalogSubnets(folder, text =>
+            {
+                var array = JsonNode.Parse(text)!.AsArray();
+                array[0]!["intake"]!["provisioningState"] = "Updating";
+                array[1]!["intake"]!["delegations"] = new JsonArray("Microsoft.Web/serverFarms");
+                array[1]!["intake"]!["customDnsServers"] = 1;
+                array[2]!["intake"]!["peeringsNotInSync"] = 2;
+                return array.ToJsonString();
+            });
+
+            var text = Run(["--catalog-dir", folder], replaceCatalog: true);
+            Assert.AreEqual(0, text.ExitCode, text.Error);
+            StringAssert.Contains(
+                text.Output,
+                "Subnet rg-network/vnet-swedencentral/avd doet niet mee: "
+                + "het subnet staat in Azure op 'Updating' in plaats van 'Succeeded'.");
+            StringAssert.Contains(
+                text.Output,
+                "Subnet rg-network/vnet-germanywestcentral/avd doet niet mee: "
+                + "het subnet is gedelegeerd aan Microsoft.Web/serverFarms; RISE plaatst daar geen VM's.");
+            Assert.IsFalse(
+                text.Output.Contains("/subscriptions/", StringComparison.Ordinal),
+                "A subnet is shown by group, network and name: the subscription stays out of the text.");
+            StringAssert.Contains(
+                text.Output,
+                "Intake (gelezen uit Azure): afgekeurd: het subnet staat in Azure op 'Updating' in plaats van 'Succeeded'.");
+            StringAssert.Contains(
+                text.Output,
+                "Intake (gelezen uit Azure): afgekeurd: het subnet is gedelegeerd aan Microsoft.Web/serverFarms. "
+                + "Ook let op: het virtuele netwerk gebruikt eigen DNS-servers (1); "
+                + "deze lezing zegt niet of de namen oplossen.");
+            StringAssert.Contains(
+                text.Output,
+                "Intake (gelezen uit Azure): waarschuwing: het virtuele netwerk gebruikt eigen DNS-servers (2); "
+                + "deze lezing zegt niet of de namen oplossen; "
+                + "2 peerings zijn niet verbonden of niet in sync.");
+
+            var json = Run(["--catalog-dir", folder, "--format", "json"], replaceCatalog: true);
+            Assert.AreEqual(0, json.ExitCode, json.Error);
+            using var document = JsonDocument.Parse(json.Output);
+            var reasons = document.RootElement.GetProperty("excluded")
+                .EnumerateArray()
+                .Select(item => item.GetProperty("reason").GetString())
+                .ToArray();
+            CollectionAssert.IsSubsetOf(new[] { "subnetNotReady", "subnetDelegated" }, reasons);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_IntakeWithoutAStateFromAzure_SaysThatAzureGivesNone()
+    {
+        var folder = CopySampleCatalog();
+        try
+        {
+            ChangeCatalogSubnets(folder, text =>
+            {
+                var array = JsonNode.Parse(text)!.AsArray();
+                array[0]!["intake"]!["provisioningState"] = "Unknown";
+                return array.ToJsonString();
+            });
+
+            var (exitCode, output, error) = Run(["--catalog-dir", folder], replaceCatalog: true);
+
+            Assert.AreEqual(0, exitCode, error);
+            StringAssert.Contains(
+                output,
+                "Subnet rg-network/vnet-swedencentral/avd doet niet mee: "
+                + "Azure geeft geen provisioningState voor dit subnet.");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_UnprovenSubnets_AdviseOnlyWhatThePlanCanUse()
+    {
+        var array = JsonNode.Parse(File.ReadAllText(Path.Combine(Sample, "subnets.json")))!.AsArray();
+        array[1]!["proof"] = "notProven";
+        array[2]!["proof"] = "notProven";
+
+        // One proven region cannot hold 60 VMs: the plan falls back to all subnets, so three regions take part.
+        var fallback = RunWithChangedFile("subnets.json", array.ToJsonString());
+        Assert.AreEqual(0, fallback.ExitCode, fallback.Error);
+        StringAssert.Contains(fallback.Output, "het plan kan nog niet starten");
+        Assert.IsFalse(
+            fallback.Output.Contains("RISE ruimte om uit te wijken", StringComparison.Ordinal));
+
+        // 20 VMs fit in the one proven region: the plan leaves the others out and can only use that region.
+        var folder = Path.Combine(Path.GetTempPath(), "rise-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var requirements = JsonNode.Parse(File.ReadAllText(Path.Combine(Sample, "requirements.json")))!.AsObject();
+            requirements["requiredVms"] = 20;
+            var requirementsPath = Path.Combine(folder, "requirements.json");
+            var subnetsPath = Path.Combine(folder, "subnets.json");
+            File.WriteAllText(requirementsPath, requirements.ToJsonString());
+            File.WriteAllText(subnetsPath, array.ToJsonString());
+            var output = new StringWriter { NewLine = "\n" };
+            var error = new StringWriter { NewLine = "\n" };
+
+            var exitCode = RisePlanApplication.Run(
+                [
+                    "--requirements",
+                    requirementsPath,
+                    "--subnets",
+                    subnetsPath,
+                    "--catalog-dir",
+                    Path.Combine(Sample, "catalog"),
+                ],
+                output,
+                error);
+
+            Assert.AreEqual(0, exitCode, error.ToString());
+            StringAssert.Contains(output.ToString(), "2 subnetten doen niet mee");
+            StringAssert.Contains(
+                output.ToString(),
+                "Het subnet dat meedoet ligt in swedencentral.");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void RisePlan_Requirements_CatalogWithoutIntake_StillWorks_AndSaysThatTheDataIsMissing()
+    {
+        var folder = CopySampleCatalog();
+        try
+        {
+            ChangeCatalogSubnets(
+                folder,
+                text => new Regex(",\\s*\"intake\":\\s*\\{[^}]*\\}").Replace(text, string.Empty));
+
+            var (exitCode, output, error) = Run(["--catalog-dir", folder], replaceCatalog: true);
+
+            Assert.AreEqual(0, exitCode, error);
+            Assert.IsFalse(output.Contains("Intake (gelezen uit Azure)", StringComparison.Ordinal));
+            StringAssert.Contains(
+                output,
+                "Van 3 subnetten ontbreken de intakegegevens in de catalogus. "
+                + "Haal de catalogus opnieuw op met tools\\Collect-AzureCatalog.ps1.");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [DataRow("provisioningState")]
+    [DataRow("delegations")]
+    [DataRow("customDnsServers")]
+    [DataRow("peeringsNotInSync")]
+    public void RisePlan_Requirements_IntakeWithAFieldMissing_IsRefused(string field)
+    {
+        var folder = CopySampleCatalog();
+        try
+        {
+            ChangeCatalogSubnets(folder, text =>
+            {
+                var array = JsonNode.Parse(text)!.AsArray();
+                Assert.IsTrue(array[0]!["intake"]!.AsObject().Remove(field));
+                return array.ToJsonString();
+            });
+
+            var (exitCode, output, error) = Run(["--catalog-dir", folder], replaceCatalog: true);
+
+            Assert.AreEqual(2, exitCode);
+            Assert.AreEqual(string.Empty, output);
+            StringAssert.Contains(error, "intake." + field);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private static void ChangeCatalogSubnets(string folder, Func<string, string> change)
+    {
+        var path = Path.Combine(folder, "subnets.json");
+        var text = File.ReadAllText(path);
+        var changed = change(text);
+        Assert.AreNotEqual(text, changed);
+        File.WriteAllText(path, changed);
+    }
+
     private static string CopySampleCatalog()
     {
         var folder = Path.Combine(Path.GetTempPath(), "rise-" + Guid.NewGuid().ToString("N"));
@@ -611,7 +970,8 @@ public sealed class RequirementsPlanCliTests
 
     private static (int ExitCode, string Output, string Error) RunWithChangedFile(
         string file,
-        string content)
+        string content,
+        string? catalogDirectory = null)
     {
         var folder = Path.Combine(Path.GetTempPath(), "rise-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
@@ -634,7 +994,7 @@ public sealed class RequirementsPlanCliTests
                     "--subnets",
                     arguments["--subnets"],
                     "--catalog-dir",
-                    Path.Combine(Sample, "catalog"),
+                    catalogDirectory ?? Path.Combine(Sample, "catalog"),
                 ],
                 output,
                 error);

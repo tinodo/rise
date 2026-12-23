@@ -231,7 +231,8 @@ public static class RequirementsInputReader
                 PlanInputReader.RequiredNonNegative(
                     input.ReservedAddresses ?? 0,
                     $"{prefix}.reservedAddresses",
-                    path)));
+                    path),
+                fact.Intake));
         }
 
         if (result.Count == 0)
@@ -278,10 +279,60 @@ public static class RequirementsInputReader
                 PlanInputReader.RequiredNonNegative(
                     input.Addresses?.Current,
                     "addresses.current",
-                    path));
+                    path),
+                ReadIntake(input.Intake, path));
         }
 
         return facts;
+    }
+
+    /// <summary>
+    /// The intake of a subnet, as the collector wrote it: what it read
+    /// about the subnet and its virtual network. A catalog without the
+    /// whole object has no intake; the report says so. An intake with a
+    /// field missing is refused: a missing list of delegations must not
+    /// look like a subnet without delegations.
+    /// </summary>
+    private static SubnetIntake? ReadIntake(
+        IntakeFactInput? input,
+        string path)
+    {
+        if (input is null)
+        {
+            return null;
+        }
+
+        return new SubnetIntake(
+            PlanInputReader.Required(
+                input.ProvisioningState,
+                "intake.provisioningState",
+                path),
+            (input.Delegations
+                ?? throw MissingIntakeField("intake.delegations", path))
+                .Select(service => service ?? string.Empty),
+            IntakeCount(input.CustomDnsServers, "intake.customDnsServers", path),
+            IntakeCount(input.PeeringsNotInSync, "intake.peeringsNotInSync", path));
+    }
+
+    private static int IntakeCount(long? value, string field, string path)
+    {
+        var count = PlanInputReader.RequiredNonNegative(
+            value ?? throw MissingIntakeField(field, path),
+            field,
+            path);
+        return count > int.MaxValue
+            ? throw PlanInputReader.InputError(
+                path,
+                $"veld '{field}' is te groot")
+            : (int)count;
+    }
+
+    private static ArgumentException MissingIntakeField(string field, string path)
+    {
+        return PlanInputReader.InputError(
+            path,
+            $"verplicht veld '{field}' ontbreekt. Haal de catalogus opnieuw op met "
+            + "tools\\Collect-AzureCatalog.ps1.");
     }
 
     private static void RequireCatalogDirectory(string directory)
@@ -302,7 +353,11 @@ public static class RequirementsInputReader
         }
     }
 
-    private sealed record SubnetFact(string Region, long Limit, long Current);
+    private sealed record SubnetFact(
+        string Region,
+        long Limit,
+        long Current,
+        SubnetIntake? Intake);
 
     public static EvidenceBook ReadEvidence(string path)
     {
@@ -782,6 +837,19 @@ public static class RequirementsInputReader
         public string? Region { get; init; }
 
         public AddressInput? Addresses { get; init; }
+
+        public IntakeFactInput? Intake { get; init; }
+    }
+
+    private sealed class IntakeFactInput
+    {
+        public string? ProvisioningState { get; init; }
+
+        public List<string?>? Delegations { get; init; }
+
+        public long? CustomDnsServers { get; init; }
+
+        public long? PeeringsNotInSync { get; init; }
     }
 
     private sealed class ImageFactInput
