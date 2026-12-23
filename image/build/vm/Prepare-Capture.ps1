@@ -2,6 +2,20 @@
 # orchestrator roept het aan met Run Command (als SYSTEM), nadat de lockdown klaar is en nadat hij de Azure-extensies heeft
 # verwijderd. Windows PowerShell 5.1, alleen ASCII, geen modules, geen Add-Type en geen Reflection.Emit.
 #
+# TWEE FASEN, omdat de build na de lockdown de VM herstart (de pakketten en de lockdown laten een herstart achter; zonder herstart
+# weigert de fase Capture met reboot-pending):
+#   -Phase Mark (voor de herstart): schrijft de markering C:\RISE\state\build-vm.marker. De taak RISE First Boot staat op de bouw-VM
+#     en draait bij die herstart (bij het opstarten, na 30 seconden). Zonder markering zou first-boot.ps1 daar een eerste start
+#     proberen: wachten op de Entra-join (tot 20 minuten), state en een logboek schrijven, de taak laten herhalen, en dan falen de
+#     controles hieronder. Met de markering doet first-boot.ps1 niets en schrijft het niets, en de taak blijft staan. De fase
+#     controleert eerst dat er van de eerste start nog niets is, toont wat er aan herstart openstaat en schrijft dan de markering.
+#     Laatste regel RISE-MARK {"ok":true,"marked":true} (afsluitcode 0) of RISE-MARK {"ok":false,"reason":"<code>"} (1); een plan
+#     geeft RISE-MARK {"ok":true,"plan":true}.
+#   -Phase Capture (standaard, na de herstart): eist de markering, doet de controles en het vastleggen hieronder, en haalt de
+#     markering als laatste weg voor de taak met sysprep start. De markering is geen onderdeel van het image: een markering die in
+#     het image blijft, laat de examen-VM nooit een eerste start doen. Daarom is er een eindcontrole (build-marker-left) en meldt de
+#     probe op de test-VM een markering met de check buildMarkerAbsent.
+#
 # Sysprep draait hier NIET als SYSTEM en ook niet via een taak als SYSTEM: Learn (Sysprep Overview, Unsupported Scenarios) noemt
 # dat niet ondersteund. Het script maakt daarom een tijdelijk lokaal account (standaard rise-sysprep, lid van Administrators,
 # met een eigen willekeurig wachtwoord dat nergens wordt getoond, gelogd of bewaard), laat een eenmalige taak als dat account
@@ -16,12 +30,14 @@
 # De orchestrator doet az vm deallocate en az vm generalize.
 #
 # Eerst de controles (er verandert nog niets). Een controle die faalt, stopt het script zonder iets te wijzigen; alle controles
-# staan in de uitvoer, de eerste die faalt geeft de reden:
+# staan in de uitvoer, de eerste die faalt geeft de reden. Met -Apply wacht het script eerst tot de VM minstens 120 seconden draait
+# (de taak RISE First Boot start 30 seconden na het opstarten; de markering mag pas weg als die start voorbij is):
 #   - het proces is 64-bit (een 32-bit PowerShell ziet System32 als SysWOW64 en mist de cmdlets voor lokale accounts);
 #   - de lockdown is klaar: C:\RISE\state\lockdown.json bestaat (Lockdown.ps1 schrijft dat bestand als allerlaatste, alleen na
 #     een lockdown die volledig slaagde; schema lockdown-state.schema.json);
-#   - er is geen openstaande staat van RISE: state bevat niets anders dan lockdown.json, logs is leeg, er is geen *.rise-tmp en
-#     de taak 'RISE First Boot' bestaat, staat aan en draait niet (er is geen Windows-dienst RISE);
+#   - de markering van de bouw-VM bestaat (state\build-vm.marker; geschreven door de fase Mark);
+#   - er is geen openstaande staat van RISE: state bevat niets anders dan lockdown.json en de markering, logs is leeg, er is geen
+#     *.rise-tmp en de taak 'RISE First Boot' bestaat, staat aan en draait niet (er is geen Windows-dienst RISE);
 #   - C:\RISE-build is weg;
 #   - er wacht geen herstart (CBS RebootPending, Windows Update RebootRequired, PendingFileRenameOperations) en er is geen
 #     openstaande servicing (CBS RebootInProgress en PackagesPending, een draaiende TiWorker). Faalt een van die twee, dan staan
@@ -43,13 +59,14 @@
 # WindowsStore AutoDownload = 2), de WinHTTP-proxy terugzetten, wissen wat sysprep niet mag zien (C:\Windows\Panther, de logs van
 # een eerdere sysprep, het cachemapje van Windows Update en de tijdelijke mappen van SYSTEM), de waarde SSLCertificateSHA1Hash onder
 # HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp verwijderen als ze bestaat (Learn: Prepare a Windows
-# VHD to upload to Azure), het account en de taak maken, de taak starten en wachten tot HKLM\SOFTWARE\Microsoft\Windows\
+# VHD to upload to Azure), het account en de taak maken, als laatste voor de start de markering van de bouw-VM verwijderen, de
+# taak starten en wachten tot HKLM\SOFTWARE\Microsoft\Windows\
 # CurrentVersion\Setup\State ImageState gelijk is aan IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE (hoogstens 20 minuten). Succes eist ook
 # dat de taak en het sysprep-proces zijn geeindigd en dat het resultaat van de taak leesbaar 0 is; draait sysprep nog 2 minuten
 # nadat ImageState is bereikt, dan is dat een mislukking (sysprep-still-running) en blijven taak en account staan (de taak wordt
 # niet gestopt: de VM mag dan niet worden vastgelegd). Tot slot taak, account en profiel opruimen en controleren dat ImageState
-# nog steeds het doel is en dat er geen rise-account en geen ander rise-profiel bestaat (het profiel van het eigen account mag
-# blijven staan, zie boven). Bij een mislukte sysprep staan de staarten van
+# nog steeds het doel is, dat de markering weg is, dat state en logs schoon zijn en dat er geen rise-account en geen ander
+# rise-profiel bestaat (het profiel van het eigen account mag blijven staan, zie boven). Bij een mislukte sysprep staan de staarten van
 # setuperr.log en setupact.log (elk hoogstens 600 tekens) en de pakketten uit regels met 0x80073cf2 in de uitvoer. Het script wist
 # niets van de VM-agent of van Run Command: geen mappen, geen logboeken, geen scripts.
 #
@@ -63,6 +80,7 @@
 [CmdletBinding()]
 param(
     [switch] $Apply,
+    [ValidateSet('Capture', 'Mark')] [string] $Phase = 'Capture',
     [string] $Root = 'C:\RISE',
     [string] $StagingRoot = 'C:\RISE-build',
     [string] $WindowsDirectory,
@@ -118,6 +136,9 @@ $script:DiagPathChars = 120
 $script:DiagNameLimit = 5
 $script:DiagNameChars = 100
 $script:DiagBudgetChars = 1900
+$script:MarkerLeaf = 'build-vm.marker'
+$script:BootSettleSeconds = 120
+$script:BootSettleLoops = 40
 
 function ConvertTo-AsciiText {
     param([AllowNull()][string] $Text, [int] $MaxLength = 200)
@@ -253,6 +274,23 @@ function New-DefaultProvider {
         $item = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' -Name 'ImageState' -ErrorAction SilentlyContinue
         if ($null -eq $item) { return '' }
         return [string] $item.ImageState
+    }
+    # De markering van de bouw-VM (state\build-vm.marker): zolang ze er is, doet first-boot.ps1 niets (zie de kop van dit script). Een pad dat
+    # bestaat telt, ook een map (die wordt alleen verwijderd als ze leeg is).
+    $p['MarkerExists'] = { param($Path) return ([System.IO.File]::Exists($Path) -or [System.IO.Directory]::Exists($Path)) }
+    $p['WriteMarker'] = {
+        param($Path, $Text)
+        [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.ASCIIEncoding))
+    }
+    $p['RemoveMarker'] = {
+        param($Path)
+        if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Delete($Path) }
+        elseif ([System.IO.Directory]::Exists($Path)) { [System.IO.Directory]::Delete($Path, $false) }
+    }
+    # Het moment waarop Windows is opgestart (Win32_OperatingSystem.LastBootUpTime).
+    $p['GetBootTime'] = {
+        $system = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        return [DateTimeOffset] $system.LastBootUpTime
     }
     # Per volume de ConversionStatus van BitLocker (0 = FullyDecrypted). Zonder de BitLocker-onderdelen bestaat de WMI-naamruimte
     # niet: dan is er niets versleuteld.
@@ -408,9 +446,9 @@ function Get-LockdownStateCode {
 }
 
 function Get-ChildName {
-    param([string] $Path, [string] $Except = '')
+    param([string] $Path, [string[]] $Except = @())
     if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return , @() }
-    $names = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne $Except } | ForEach-Object { $_.Name })
+    $names = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Where-Object { $Except -notcontains $_.Name } | ForEach-Object { $_.Name })
     return , $names
 }
 
@@ -586,25 +624,28 @@ function Write-RebootDiagnosis {
     }
 }
 
-function Invoke-CaptureCheck {
-    param([hashtable] $P, [string] $SysprepPath)
+function Get-MarkerPath {
+    return (Join-Path (Join-Path $Root 'state') $script:MarkerLeaf)
+}
 
-    $code = ''
-    if (-not [bool] (& $P['Is64BitProcess'])) { $code = 'process-not-64-bit' }
-    Add-Check -Name 'proces-64-bit' -Code $code -Detail ''
-
-    if ($Apply) {
-        $code = ''
-        if (-not [bool] (& $P['IsElevated'])) { $code = 'not-elevated' }
-        Add-Check -Name 'beheerder' -Code $code -Detail ''
-    }
+# De controles op wat van RISE op de VM staat: de lockdown is klaar, de markering van de bouw-VM (alleen in de fase Capture: die eist ze;
+# de fase Mark schrijft ze nog), er is geen state en geen logboek van een eerste start, geen half bestand en de taak RISE First Boot is
+# er, staat aan en draait niet. De markering is het enige bestand in state dat naast lockdown.json mag staan. Beide fasen doen deze controles.
+function Invoke-StateCheck {
+    param([hashtable] $P, [bool] $MarkerRequired)
 
     $statePath = Join-Path (Join-Path $Root 'state') 'lockdown.json'
     Add-Check -Name 'lockdown-klaar' -Code (Get-LockdownStateCode -Path $statePath) -Detail $statePath
 
+    if ($MarkerRequired) {
+        $code = ''
+        if (-not [bool] (& $P['MarkerExists'] (Get-MarkerPath))) { $code = 'build-marker-missing' }
+        Add-Check -Name 'bouw-markering' -Code $code -Detail (Get-MarkerPath)
+    }
+
     $code = ''
     $detail = ''
-    $others = Get-ChildName -Path (Join-Path $Root 'state') -Except 'lockdown.json'
+    $others = Get-ChildName -Path (Join-Path $Root 'state') -Except @('lockdown.json', $script:MarkerLeaf)
     if ($others.Count -gt 0) { $code = 'state-not-empty'; $detail = Join-Names -Names $others }
     Add-Check -Name 'rise-state-leeg' -Code $code -Detail $detail
 
@@ -629,6 +670,22 @@ function Invoke-CaptureCheck {
     elseif ([string] $task.State -eq 'Disabled') { $code = 'first-boot-task-disabled' }
     elseif ([string] $task.State -eq 'Running') { $code = 'first-boot-task-running' }
     Add-Check -Name 'eerste-start-taak' -Code $code -Detail ''
+}
+
+function Invoke-CaptureCheck {
+    param([hashtable] $P, [string] $SysprepPath)
+
+    $code = ''
+    if (-not [bool] (& $P['Is64BitProcess'])) { $code = 'process-not-64-bit' }
+    Add-Check -Name 'proces-64-bit' -Code $code -Detail ''
+
+    if ($Apply) {
+        $code = ''
+        if (-not [bool] (& $P['IsElevated'])) { $code = 'not-elevated' }
+        Add-Check -Name 'beheerder' -Code $code -Detail ''
+    }
+
+    Invoke-StateCheck -P $P -MarkerRequired $true
 
     $code = ''
     if (Test-Path -LiteralPath $StagingRoot) { $code = 'staging-present' }
@@ -1108,6 +1165,18 @@ function Test-CaptureFinalState {
             Add-Line ('FOUT: na het opruimen is ImageState ' + $state)
             return 'image-state-changed'
         }
+        # De markering van de bouw-VM is vlak voor sysprep weggehaald en mag niet terug zijn: een markering in het image laat de examen-VM
+        # nooit een eerste start doen. Ook van een eerste start mag niets in state of logs staan (de taak draait na de markering niet meer).
+        if ([bool] (& $P['MarkerExists'] (Get-MarkerPath))) {
+            Add-Line ('FOUT: de markering ' + (Get-MarkerPath) + ' staat er nog')
+            return 'build-marker-left'
+        }
+        $stateLeft = Get-ChildName -Path (Join-Path $Root 'state') -Except @('lockdown.json')
+        $logsLeft = Get-ChildName -Path (Join-Path $Root 'logs')
+        if ($stateLeft.Count -gt 0 -or $logsLeft.Count -gt 0) {
+            Add-Line ('FOUT: er staat iets van een eerste start in state of logs: ' + (Join-Names -Names (@($stateLeft) + @($logsLeft))))
+            return 'rise-state-left'
+        }
         $accounts = ConvertTo-List (& $P['GetRiseAccounts'])
         if ($accounts.Count -gt 0) {
             Add-Line ('FOUT: er staat nog een account: ' + (Join-Names -Names @($accounts | ForEach-Object { [string] $_ })))
@@ -1130,12 +1199,91 @@ function Test-CaptureFinalState {
         return 'final-check-failed'
     }
     if ($tolerated -gt 0) {
-        Add-Line ('OK: na het opruimen is ImageState nog ' + $script:TargetImageState + ' en er staat geen rise-account meer; het profiel van ' + $AccountName + ' blijft staan; de eerste start ruimt het op')
+        Add-Line ('OK: na het opruimen is ImageState nog ' + $script:TargetImageState + ', markering weg, state en logs schoon, geen rise-account; profiel van ' + $AccountName + ' blijft staan (eerste start ruimt het op)')
     }
     else {
-        Add-Line ('OK: na het opruimen is ImageState nog ' + $script:TargetImageState + ' en er staat geen rise-account of -profiel meer')
+        Add-Line ('OK: na het opruimen is ImageState nog ' + $script:TargetImageState + ', markering weg, state en logs schoon, geen rise-account of -profiel')
     }
     return ''
+}
+
+# De taak RISE First Boot start 30 seconden na het opstarten (BootTrigger met Delay PT30S, zie RiseVm.psm1). De markering mag pas weg als die start
+# voorbij is: haal je haar eerder weg, dan kan de taak daarna nog beginnen en op de bouw-VM een eerste start doen. Daarom wacht het script (alleen
+# met -Apply) tot de VM minstens 120 seconden draait. Is de opstarttijd niet te lezen, dan is dat een waarschuwing en wacht het niet.
+function Wait-ForBootSettled {
+    param([hashtable] $P)
+    $boot = $null
+    try { $boot = & $P['GetBootTime'] } catch { $boot = $null }
+    if ($null -eq $boot) {
+        Add-Line 'WAARSCHUWING: de opstarttijd is niet te lezen; het script wacht niet tot de taak RISE First Boot is gestart'
+        return
+    }
+    $uptime = ((& $P['Now']) - ([DateTimeOffset] $boot)).TotalSeconds
+    if ($uptime -ge $script:BootSettleSeconds) {
+        Add-Line ('OK: de VM draait al ' + [int] $uptime + ' seconden; de taak RISE First Boot is dan al gestart')
+        return
+    }
+    Add-Line ('WACHT: de VM draait pas ' + [int] $uptime + ' seconden; het script wacht tot ' + $script:BootSettleSeconds + ' seconden na het opstarten (de taak RISE First Boot start 30 seconden na het opstarten)')
+    for ($loop = 0; $loop -lt $script:BootSettleLoops; $loop++) {
+        [void] (& $P['Sleep'] $script:PollSeconds)
+        $uptime = ((& $P['Now']) - ([DateTimeOffset] $boot)).TotalSeconds
+        if ($uptime -ge $script:BootSettleSeconds) { break }
+    }
+    Add-Line ('OK: de VM draait nu ' + [int] $uptime + ' seconden')
+}
+
+# De controles van de fase Mark: dezelfde als die van Capture voor wat van RISE op de VM staat, zonder de markering zelf (die schrijft deze fase).
+function Invoke-MarkCheck {
+    param([hashtable] $P)
+    $code = ''
+    if (-not [bool] (& $P['Is64BitProcess'])) { $code = 'process-not-64-bit' }
+    Add-Check -Name 'proces-64-bit' -Code $code -Detail ''
+    if ($Apply) {
+        $code = ''
+        if (-not [bool] (& $P['IsElevated'])) { $code = 'not-elevated' }
+        Add-Check -Name 'beheerder' -Code $code -Detail ''
+    }
+    Invoke-StateCheck -P $P -MarkerRequired $false
+}
+
+# De fase Mark. De orchestrator roept ze aan na de lockdown en voor de herstart die daarop volgt (Prepare-Capture.ps1 weigert bij een openstaande
+# herstart). De taak RISE First Boot staat dan al op de bouw-VM en draait bij die herstart: zonder markering zou first-boot.ps1 daar een eerste
+# start proberen (wachten op de Entra-join, state en een logboek schrijven, de taak laten herhalen). Met de markering doet het niets. Deze fase
+# controleert dat er van de eerste start nog niets is (state en logs leeg, de taak er en aan), toont wat er aan herstart openstaat (de oorzaak van de
+# herstart die nu volgt) en schrijft de markering (alleen met -Apply). De laatste regel is RISE-MARK.
+function Invoke-Mark {
+    param([hashtable] $P)
+
+    $mode = 'PLAN'
+    if ($Apply) { $mode = 'UITVOEREN' }
+    Add-Line ('RISE bouw-VM markeren (' + $mode + ')')
+    Invoke-MarkCheck -P $P
+    $failedChecks = @($script:Checks | Where-Object { -not $_.Ok })
+    $reason = ''
+    if ($failedChecks.Count -gt 0) { $reason = [string] $failedChecks[0].Code }
+    Write-RebootDiagnosis -Evidence (Get-RebootEvidence -P $P)
+    $markerPath = Get-MarkerPath
+
+    if (-not $Apply) {
+        $present = 'afwezig'
+        if ([bool] (& $P['MarkerExists'] $markerPath)) { $present = 'aanwezig' }
+        Add-Line ('PLAN: de markering ' + $markerPath + ' schrijven (nu ' + $present + '): first-boot.ps1 doet dan niets op deze VM; Prepare-Capture.ps1 haalt haar weg vlak voor sysprep')
+        Add-Line 'RISE bouw-VM markeren (PLAN): er is niets gewijzigd.'
+        return [pscustomobject]@{ Ok = ($reason -eq ''); Reason = $reason }
+    }
+    if ($reason -ne '') {
+        Add-Line ('Gestopt: er is niets gewijzigd (' + $reason + ')')
+        return [pscustomobject]@{ Ok = $false; Reason = $reason }
+    }
+    $stamp = ((& $P['Now']).UtcDateTime).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+    $crlf = "`r`n"
+    $text = 'RISE-BUILD-VM 1' + $crlf + 'Dit is de bouw-VM waarop het image wordt gemaakt, geen examen-VM. first-boot.ps1 doet niets zolang dit bestand er is.' + $crlf + 'Prepare-Capture.ps1 haalt het weg vlak voor sysprep.' + $crlf + 'geschreven: ' + $stamp + $crlf
+    $written = $true
+    try { [void] (& $P['WriteMarker'] $markerPath $text) } catch { $written = $false; Add-Line ('FOUT: de markering schrijven mislukte: ' + [string] $_.Exception.Message) }
+    if ($written -and -not [bool] (& $P['MarkerExists'] $markerPath)) { $written = $false }
+    if (-not $written) { return [pscustomobject]@{ Ok = $false; Reason = 'marker-write-failed' } }
+    Add-Line ('OK: de markering ' + $markerPath + ' staat er: first-boot.ps1 doet niets op deze VM tot Prepare-Capture.ps1 haar weghaalt')
+    return [pscustomobject]@{ Ok = $true; Reason = '' }
 }
 
 function Invoke-Capture {
@@ -1146,6 +1294,9 @@ function Invoke-Capture {
     Add-Line ('RISE capture-voorbereiding (' + $mode + ')')
     $command = & $P['GetSysprepCommand']
     $sysprepPath = [string] $command.Path
+    $markerPath = Get-MarkerPath
+    # Na een herstart: eerst afwachten tot de taak RISE First Boot (die bij het opstarten start) voorbij is, voor de controles ernaar kijken.
+    if ($Apply) { Wait-ForBootSettled -P $P }
     Invoke-CaptureCheck -P $P -SysprepPath $sysprepPath
     $failedChecks = @($script:Checks | Where-Object { -not $_.Ok })
     $reason = ''
@@ -1178,9 +1329,19 @@ function Invoke-Capture {
         Add-Line ('PLAN: de waarde ' + $script:RdpCertificateValue + ' onder ' + $script:RdpTcpKey + ' verwijderen als ze bestaat (nu ' + $rdpText + ')')
         if ($null -ne (& $P['GetTask'] $TaskName)) { Add-Line ('PLAN: een oude taak ' + $TaskName + ' wordt eerst verwijderd') }
         if ($null -ne (& $P['GetAccount'] $AccountName)) { Add-Line ('PLAN: een oud account ' + $AccountName + ' wordt eerst verwijderd') }
+        $bootText = 'onbekend'
+        try {
+            $boot = & $P['GetBootTime']
+            if ($null -ne $boot) { $bootText = [string] [int] (((& $P['Now']) - ([DateTimeOffset] $boot)).TotalSeconds) }
+        }
+        catch { $bootText = 'onbekend' }
+        Add-Line ('PLAN: wachten tot de VM ' + $script:BootSettleSeconds + ' seconden draait, zodat de taak RISE First Boot (start 30 seconden na het opstarten) niet meer kan beginnen (nu ' + $bootText + ' seconden)')
         Add-Line ('PLAN: account ' + $AccountName + ' maken (lid van Administrators, willekeurig wachtwoord van ' + $script:PasswordLength + ' tekens, nergens getoond)')
         Add-Line ('PLAN: taak ' + $TaskName + ' registreren als dat account met de hoogste rechten en logontype ' + $TaskLogonType + ': ' + $sysprepPath + ' ' + [string] $command.Arguments)
         foreach ($line in (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath -Arguments ([string] $command.Arguments) -LogonType $TaskLogonType)) { Add-Line ('XML: ' + $line) }
+        $markerNow = 'afwezig'
+        if ([bool] (& $P['MarkerExists'] $markerPath)) { $markerNow = 'aanwezig' }
+        Add-Line ('PLAN: de markering ' + $markerPath + ' verwijderen als laatste actie voor de taak start (nu ' + $markerNow + ')')
         Add-Line ('PLAN: taak starten en wachten tot ImageState ' + $script:TargetImageState + ' is en tot taak en sysprep zijn geeindigd (hoogstens ' + ($script:TimeoutSeconds / 60) + ' minuten)')
         Add-Line 'PLAN: taak, account en profiel opruimen (een profiel dat blijft staan is een waarschuwing) en ImageState nalezen; de VM wordt niet afgesloten en niet herstart'
         Add-Line 'RISE capture-voorbereiding (PLAN): er is niets gewijzigd.'
@@ -1244,6 +1405,13 @@ function Invoke-Capture {
         try { [void] (& $P['RegisterTask'] $TaskName $xml $account $tempSecret $TaskLogonType) } catch { throw 'task-register-failed' }
         if ($null -eq (& $P['GetTask'] $TaskName)) { throw 'task-register-failed' }
         Add-Line ('OK: taak ' + $TaskName + ' geregistreerd als ' + $account + ' (logontype ' + $TaskLogonType + ')')
+
+        # Als laatste voor de start van sysprep: de markering van de bouw-VM weg. De VM draait dan minstens 120 seconden, dus de taak RISE First
+        # Boot is al gestart en weer gestopt en kan niet meer beginnen nadat de markering weg is. Faalt dit, dan start sysprep niet en blijft
+        # de markering staan.
+        try { [void] (& $P['RemoveMarker'] $markerPath) } catch { throw 'marker-remove-failed' }
+        if ([bool] (& $P['MarkerExists'] $markerPath)) { throw 'marker-remove-failed' }
+        Add-Line ('OK: de markering ' + $markerPath + ' is verwijderd, als laatste voor de start van sysprep')
 
         try { [void] (& $P['StartTask'] $TaskName) } catch { throw 'task-start-failed' }
         Add-Line ('OK: taak gestart: ' + $sysprepPath + ' ' + [string] $command.Arguments)
@@ -1318,26 +1486,44 @@ try {
     }
 
     # Een functie die per ongeluk iets naar de pijplijn schrijft, mag het resultaat niet vervuilen: het laatste object telt.
-    $captureOutput = @(Invoke-Capture -P $provider)
-    $result = $captureOutput[$captureOutput.Count - 1]
     $planText = ''
     if (-not $Apply) { $planText = ',"plan":true' }
-    if ($result.Ok -and $Apply) {
-        $final = 'RISE-CAPTURE {"ok":true,"state":"' + $result.State + '"}'
-    }
-    elseif ($result.Ok) {
-        $final = 'RISE-CAPTURE {"ok":true' + $planText + '}'
+    if ($Phase -eq 'Mark') {
+        $markOutput = @(Invoke-Mark -P $provider)
+        $result = $markOutput[$markOutput.Count - 1]
+        if ($result.Ok -and $Apply) {
+            $final = 'RISE-MARK {"ok":true,"marked":true}'
+        }
+        elseif ($result.Ok) {
+            $final = 'RISE-MARK {"ok":true' + $planText + '}'
+        }
+        else {
+            $final = 'RISE-MARK {"ok":false,"reason":"' + $result.Reason + '"' + $planText + '}'
+            if ($Apply) { $exitCode = 1 }
+        }
     }
     else {
-        $final = 'RISE-CAPTURE {"ok":false,"reason":"' + $result.Reason + '"' + $planText + '}'
-        if ($Apply) { $exitCode = 1 }
+        $captureOutput = @(Invoke-Capture -P $provider)
+        $result = $captureOutput[$captureOutput.Count - 1]
+        if ($result.Ok -and $Apply) {
+            $final = 'RISE-CAPTURE {"ok":true,"state":"' + $result.State + '"}'
+        }
+        elseif ($result.Ok) {
+            $final = 'RISE-CAPTURE {"ok":true' + $planText + '}'
+        }
+        else {
+            $final = 'RISE-CAPTURE {"ok":false,"reason":"' + $result.Reason + '"' + $planText + '}'
+            if ($Apply) { $exitCode = 1 }
+        }
     }
 }
 catch {
     $message = [string] $_.Exception.Message
     $code = 'unexpected-error'
     if ($message -cmatch '^[a-z0-9-]{1,48}$') { $code = $message } else { Add-Line ('FOUT: ' + $message) }
-    $final = 'RISE-CAPTURE {"ok":false,"reason":"' + $code + '"}'
+    $prefix = 'RISE-CAPTURE'
+    if ($Phase -eq 'Mark') { $prefix = 'RISE-MARK' }
+    $final = $prefix + ' {"ok":false,"reason":"' + $code + '"}'
     $exitCode = 1
 }
 

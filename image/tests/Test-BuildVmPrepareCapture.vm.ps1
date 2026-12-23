@@ -42,6 +42,7 @@ function New-Case {
     $runCommand = Join-Path $case.Packages 'Plugins\Microsoft.CPlat.Core.RunCommandWindows\1.1.1'
     $hour = 3600
     Write-TestFile (Join-Path $case.Root 'state\lockdown.json') $stateJson
+    Write-TestFile (Join-Path $case.Root 'state\build-vm.marker') 'RISE-BUILD-VM 1'
     Write-TestFile (Join-Path $case.Root 'bin\first-boot.ps1') 'script'
     New-Item -ItemType Directory -Path (Join-Path $case.Root 'logs') -Force | Out-Null
     Write-TestFile (Join-Path $case.Windows 'System32\Sysprep\sysprep.exe') 'nep'
@@ -130,6 +131,16 @@ function New-World {
         SetupErr = @()
         SetupAct = @()
         ThrowOnGetTask = $false
+        BootTimeUnreadable = $false
+        BootAgeSeconds = 3600
+        MarkerWriteFails = $false
+        MarkerWriteIgnored = $false
+        MarkerRemoveFails = $false
+        MarkerRemoveIgnored = $false
+        MarkerReappears = $false
+        StateFileAfterStart = $false
+        LogFileAfterStart = $false
+        MarkerTexts = (New-Object System.Collections.ArrayList)
         CreatePasswords = (New-Object System.Collections.ArrayList)
         RegisterPasswords = (New-Object System.Collections.ArrayList)
         RegisterLogonTypes = (New-Object System.Collections.ArrayList)
@@ -139,6 +150,8 @@ function New-World {
         Now = [DateTimeOffset]::Parse('2026-12-22T12:00:00+01:00')
     }
     foreach ($key in $Override.Keys) { $world[$key] = $Override[$key] }
+    # Het moment van opstarten: standaard een uur geleden. BootAgeSeconds zegt hoe lang de VM draait op het begin van de run.
+    if (-not $world.ContainsKey('BootTime')) { $world['BootTime'] = $world.Now.AddSeconds(-1 * [double] $world.BootAgeSeconds) }
     return $world
 }
 
@@ -199,6 +212,9 @@ function New-Provider {
         if ($w.ProcessSeconds -gt 0) { $w.SysprepRunning = $true; $w.ProcessLeft = $w.RunSeconds + $w.ProcessSeconds }
         if ($w.CreatesProfile) { $w.Profile = [pscustomobject]@{ LocalPath = $w.ProfilePath; Loaded = $true } }
         if ($w.ProfileFolderAfterStart) { $w.ExtraProfiles = @($w.ExtraProfiles) + @($w.ProfilePath) }
+        if ($w.MarkerReappears) { [System.IO.File]::WriteAllText((Join-Path (Join-Path $c.Root 'state') 'build-vm.marker'), 'terug') }
+        if ($w.StateFileAfterStart) { [System.IO.File]::WriteAllText((Join-Path (Join-Path $c.Root 'state') 'first-boot.json'), '{}') }
+        if ($w.LogFileAfterStart) { [void] [System.IO.Directory]::CreateDirectory((Join-Path $c.Root 'logs')); [System.IO.File]::WriteAllText((Join-Path (Join-Path $c.Root 'logs') 'first-boot.log'), 'x') }
     }.GetNewClosure()
     $p['StopTask'] = {
         param($Name)
@@ -260,6 +276,24 @@ function New-Provider {
         if (-not $w.RdpRemoveIgnored) { $w.RdpHash = $null }
     }.GetNewClosure()
     $p['GetImageState'] = { return [string] $w.ImageState }.GetNewClosure()
+    $p['MarkerExists'] = { param($Path) return ([System.IO.File]::Exists($Path) -or [System.IO.Directory]::Exists($Path)) }
+    $p['WriteMarker'] = {
+        param($Path, $Text)
+        [void] $w.Calls.Add('WriteMarker')
+        [void] $w.MarkerTexts.Add($Text)
+        if ($w.MarkerWriteFails) { throw 'schrijven mislukt' }
+        if (-not $w.MarkerWriteIgnored) { [System.IO.File]::WriteAllText($Path, $Text) }
+    }.GetNewClosure()
+    $p['RemoveMarker'] = {
+        param($Path)
+        [void] $w.Calls.Add('RemoveMarker')
+        if ($w.MarkerRemoveFails) { throw 'verwijderen mislukt' }
+        if (-not $w.MarkerRemoveIgnored -and [System.IO.File]::Exists($Path)) { [System.IO.File]::Delete($Path) }
+    }.GetNewClosure()
+    $p['GetBootTime'] = {
+        if ($w.BootTimeUnreadable) { throw 'WMI kapot' }
+        return $w.BootTime
+    }.GetNewClosure()
     $p['GetEncryptedVolumes'] = {
         if ($w.VolumesThrow) { throw 'WMI kapot' }
         return , @($w.Volumes)
@@ -408,6 +442,23 @@ function Assert-Failure {
     Assert-True ((Get-OutputBytes $Run) -lt 3500) ($Message + ': de uitvoer is korter dan 3500 bytes')
 }
 
+# Hetzelfde voor de fase Mark: de resultaatregel heeft het voorvoegsel RISE-MARK.
+function Assert-MarkFailure {
+    param($Run, [string] $Reason, [string] $Message)
+    Assert-Equal 1 $Run.Exit ($Message + ': afsluitcode 1')
+    Assert-Equal ('RISE-MARK {"ok":false,"reason":"' + $Reason + '"}') $Run.Last ($Message + ': de foutregel is de laatste regel')
+    Assert-Equal 1 @($Run.Lines | Where-Object { $_.StartsWith('RISE-') }).Count ($Message + ': precies een resultaatregel')
+    foreach ($line in $Run.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ($Message + ': ASCII: ' + $line) }
+    Assert-True ((Get-OutputBytes $Run) -lt 3500) ($Message + ': de uitvoer is korter dan 3500 bytes')
+}
+
+# De plek van een regel in de uitvoer die met een tekst begint (of -1).
+function Get-LineIndex {
+    param($Run, [string] $Prefix)
+    for ($i = 0; $i -lt $Run.Lines.Count; $i++) { if ($Run.Lines[$i].StartsWith($Prefix)) { return $i } }
+    return -1
+}
+
 # Een wachtwoord dat voldoet: minstens 24 tekens met een hoofdletter, een kleine letter, een cijfer en een teken, en alleen tekens die
 # geen opdrachtregel of XML storen.
 function Assert-StrongPassword {
@@ -447,7 +498,7 @@ try {
         }
         foreach ($provider in 'IsElevated', 'Is64BitProcess', 'GetService', 'StopService', 'ProcessRunning', 'GetTask', 'RegisterTask', 'StartTask', 'StopTask', 'UnregisterTask', 'RegistryKeyExists',
             'GetRegistryValue', 'GetRegistrySubKeyNames', 'GetRegistryValueNames', 'SetRegistryValue', 'RemoveRegistryValue', 'GetImageState', 'GetEncryptedVolumes', 'GetUserRights', 'ResetWinHttpProxy', 'GetAccount', 'CreateAccount', 'RemoveAccount',
-            'GetProfile', 'RemoveProfile', 'GetRiseAccounts', 'GetRiseProfileLeftovers', 'GetSysprepCommand', 'Sleep', 'Now') {
+            'GetProfile', 'RemoveProfile', 'GetRiseAccounts', 'GetRiseProfileLeftovers', 'GetSysprepCommand', 'MarkerExists', 'WriteMarker', 'RemoveMarker', 'GetBootTime', 'Sleep', 'Now') {
             Assert-True ($text -match ("\`$p\['" + $provider + "'\]")) "provider $provider bestaat"
         }
     }
@@ -469,6 +520,10 @@ try {
         Assert-True ($run.Text -notmatch 'Run Command|VM-agent logboeken') 'het plan wist niets van de VM-agent of Run Command'
         Assert-True ($run.Text -match 'PLAN: account rise-sysprep maken \(lid van Administrators, willekeurig wachtwoord van 32 tekens, nergens getoond\)') 'het plan noemt het account'
         Assert-True ($run.Text -match 'PLAN: taak starten en wachten tot ImageState IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE is en tot taak en sysprep zijn geeindigd \(hoogstens 20 minuten\)') 'het plan noemt het doel en de tijd'
+        Assert-True ($run.Text -match 'PLAN: wachten tot de VM 120 seconden draait, zodat de taak RISE First Boot \(start 30 seconden na het opstarten\) niet meer kan beginnen \(nu 3600 seconden\)') 'het plan noemt het wachten na het opstarten'
+        Assert-True ($run.Text -match 'PLAN: de markering .*build-vm\.marker verwijderen als laatste actie voor de taak start \(nu aanwezig\)') 'het plan noemt de markering'
+        Assert-True ($run.Text -match 'CONTROLE bouw-markering: OK') 'het plan controleert de markering'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'state\build-vm.marker')) 'een plan laat de markering staan'
         Assert-True ($run.Text -match 'PLAN: de waarde SSLCertificateSHA1Hash onder .*RDP-Tcp verwijderen als ze bestaat \(nu ontbreekt\)') 'het plan noemt de RDP-certificaatverwijzing'
         Assert-True ($run.Text -match 'PLAN: taak RISE Sysprep registreren als dat account met de hoogste rechten en logontype Password: ') 'het plan noemt het logontype'
         Assert-True ($run.Text -match 'de VM wordt niet afgesloten en niet herstart') 'het plan zegt dat de VM blijft draaien'
@@ -502,7 +557,7 @@ try {
         $severalPlan = Invoke-Capture -Case $several -World $severalWorld
         Assert-Equal 0 $severalPlan.Exit 'meer fouten in een plan: afsluitcode 0'
         Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"lockdown-state-missing","plan":true}' $severalPlan.Last 'de eerste reden staat in de resultaatregel'
-        Assert-Equal 17 @($severalPlan.Lines | Where-Object { $_ -cmatch '^CONTROLE [a-z0-9-]+: (OK|FOUT )' }).Count 'een plan toont alle 17 controles, ook na de eerste die faalt (proces-64-bit heeft cijfers in de naam)'
+        Assert-Equal 18 @($severalPlan.Lines | Where-Object { $_ -cmatch '^CONTROLE [a-z0-9-]+: (OK|FOUT )' }).Count 'een plan toont alle 18 controles, ook na de eerste die faalt (proces-64-bit heeft cijfers in de naam)'
         Assert-True ($severalPlan.Text -match 'CONTROLE proces-64-bit: OK') 'de controle met cijfers in de naam staat erbij'
         Assert-True ($severalPlan.Text -match 'CONTROLE geen-herstart-nodig: FOUT reboot-pending \(CBS RebootPending\)') 'een latere fout: een herstart wacht'
         Assert-True ($severalPlan.Text -match 'CONTROLE geen-openstaande-servicing: FOUT servicing-pending \(TiWorker draait\)') 'een latere fout: servicing loopt'
@@ -534,8 +589,12 @@ try {
         Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'de laatste regel: ImageState is bereikt'
         $expected = @(
             'StopService wuauserv', 'StopService usosvc', 'SetRegistryValue AutoDownload=2', 'ResetWinHttpProxy', 'CreateAccount rise-sysprep',
-            ('RegisterTask RISE Sysprep ' + $fullAccount), 'StartTask RISE Sysprep', 'UnregisterTask RISE Sysprep', 'RemoveAccount rise-sysprep')
-        Assert-Equal ($expected -join ',') ($world.Calls -join ',') 'de volgorde: diensten, Store, proxy, account, taak, start, en dan opruimen (de nepwereld maakt hier geen profiel)'
+            ('RegisterTask RISE Sysprep ' + $fullAccount), 'RemoveMarker', 'StartTask RISE Sysprep', 'UnregisterTask RISE Sysprep', 'RemoveAccount rise-sysprep')
+        Assert-Equal ($expected -join ',') ($world.Calls -join ',') 'de volgorde: diensten, Store, proxy, account, taak, de markering weg als laatste voor de start, start, en dan opruimen (de nepwereld maakt hier geen profiel)'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Root 'state\build-vm.marker'))) 'de markering van de bouw-VM is weg'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'state\lockdown.json')) 'lockdown.json blijft'
+        Assert-True ($run.Text -match 'OK: de VM draait al 3600 seconden; de taak RISE First Boot is dan al gestart') 'de VM draait al lang genoeg: er is niet gewacht'
+        Assert-True ($run.Text -match 'OK: de markering .*build-vm\.marker is verwijderd, als laatste voor de start van sysprep') 'de uitvoer meldt dat de markering weg is'
         Assert-Equal 'Password' ([string] $world.RegisterLogonTypes[0]) 'de taak is met het logontype Password geregistreerd'
         Assert-Equal 2 $world.StoreValue 'de Store-autoupdate staat uit'
         Assert-True ($null -eq $world.Account) 'het account is weg'
@@ -545,7 +604,7 @@ try {
         Assert-True ($world.Sleeps -gt 0 -and $world.Sleeps -lt 20) 'er is gewacht, maar niet lang (nepklok)'
         Assert-Equal 0 @(Get-Calls $world 'Restart*').Count 'geen herstart'
         Assert-True ($run.Text -match 'OK: de waarde SSLCertificateSHA1Hash onder RDP-Tcp bestond niet') 'de RDP-certificaatverwijzing was er niet'
-        Assert-True ($run.Text -match ('OK: na het opruimen is ImageState nog ' + $targetState + ' en er staat geen rise-account of -profiel meer')) 'de eindcontrole staat in de uitvoer'
+        Assert-True ($run.Text -match ('OK: na het opruimen is ImageState nog ' + $targetState + ', markering weg, state en logs schoon, geen rise-account of -profiel')) 'de eindcontrole staat in de uitvoer'
         foreach ($line in $run.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line) }
         Assert-True ((Get-OutputBytes $run) -lt 3500) 'de uitvoer is korter dan 3500 bytes'
 
@@ -629,6 +688,7 @@ try {
             @{ Reason = 'lockdown-state-invalid'; Change = { param($c, $w) Write-TestFile (Join-Path $c.Root 'state\lockdown.json') $stateJson.Replace(('a' * 64), 'xyz') } },
             @{ Reason = 'lockdown-state-invalid'; Change = { param($c, $w) Write-TestFile (Join-Path $c.Root 'state\lockdown.json') $stateJson.Replace('{"name":"remove-staging"', '{"name":"logs"') } },
             @{ Reason = 'lockdown-state-invalid'; Change = { param($c, $w) Write-TestFile (Join-Path $c.Root 'state\lockdown.json') ('{"schemaVersion":1,"mode":"apply","dataSha256":"' + ('a' * 64) + '","steps":[]}') } },
+            @{ Reason = 'build-marker-missing'; Change = { param($c, $w) Remove-Item -LiteralPath (Join-Path $c.Root 'state\build-vm.marker') } },
             @{ Reason = 'state-not-empty'; Change = { param($c, $w) Write-TestFile (Join-Path $c.Root 'state\first-boot.json') '{}' } },
             @{ Reason = 'rise-logs-not-empty'; Change = { param($c, $w) Write-TestFile (Join-Path $c.Root 'logs\first-boot.log') 'x' } },
             @{ Reason = 'rise-temp-files'; Change = { param($c, $w) Write-TestFile (Join-Path $c.Root 'bin\half.rise-tmp') 'x' } },
@@ -796,6 +856,267 @@ try {
         Assert-True ($bigChars -le 1900 + 40) ('de grootste diagnose blijft kort: ' + $bigChars + ' tekens')
     }
 
+    Invoke-ImageTest -Name 'Prepare-Capture: de fase Mark schrijft de markering van de bouw-VM voor de herstart, na de controles, en toont wat er openstaat' -Action {
+        $case = New-Case 'mark'
+        $markerPath = Join-Path $case.Root 'state\build-vm.marker'
+        Remove-Item -LiteralPath $markerPath
+        $world = New-World @{ CbsRebootPending = $true; Renames = @('\??\C:\Windows\Temp\a.tmp', '') }
+        $before = Get-Tree $case.Directory
+        $plan = Invoke-Capture -Case $case -World $world -Extra @{ Phase = 'Mark' }
+        Assert-Equal 0 $plan.Exit 'het plan: afsluitcode 0'
+        Assert-Equal 'RISE-MARK {"ok":true,"plan":true}' $plan.Last 'de laatste regel van een plan'
+        Assert-TreeUnchanged $before $case.Directory 'plan van Mark'
+        Assert-Equal 0 @($world.Calls).Count 'een plan schrijft de markering niet'
+        Assert-Equal 6 @($plan.Lines | Where-Object { $_ -cmatch '^CONTROLE [a-z0-9-]+: (OK|FOUT )' }).Count 'zes controles in een plan: 64-bit, lockdown, state, logs, tijdelijke bestanden en de taak'
+        Assert-True ($plan.Text -notmatch 'CONTROLE bouw-markering') 'de fase Mark eist de markering niet: ze schrijft haar'
+        Assert-True ($plan.Text -notmatch 'CONTROLE geen-herstart-nodig') 'en keurt de herstart niet af: die komt nu juist'
+        Assert-True ($plan.Text -match 'DIAGNOSE herstart: CBS RebootPending ja') 'wat er openstaat, staat erbij'
+        Assert-True ($plan.Text -match 'PLAN: de markering .*build-vm\.marker schrijven \(nu afwezig\)') 'het plan noemt de markering'
+        Assert-True ($plan.Text -match 'RISE bouw-VM markeren \(PLAN\): er is niets gewijzigd\.') 'het is een plan'
+
+        $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Phase = 'Mark' }
+        Assert-Equal 0 $run.Exit ('afsluitcode 0: ' + $run.Text)
+        Assert-Equal 'RISE-MARK {"ok":true,"marked":true}' $run.Last 'de laatste regel: de markering staat'
+        Assert-Equal 'WriteMarker' ($world.Calls -join ',') 'alleen de markering is geschreven: geen dienst, account of taak'
+        Assert-True (Test-Path -LiteralPath $markerPath -PathType Leaf) 'de markering bestaat'
+        $markerText = [IO.File]::ReadAllText($markerPath)
+        Assert-True ($markerText -cmatch '\A[\x20-\x7E\r\n]+\z') 'de markering is ASCII'
+        Assert-True ($markerText.StartsWith('RISE-BUILD-VM 1' + "`r`n")) 'de eerste regel van de markering'
+        Assert-True ($markerText -match 'geschreven: 2026-12-22T11:00:00Z') 'het moment van schrijven, in UTC'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'state\lockdown.json')) 'lockdown.json blijft'
+        Assert-True ($run.Text -match 'DIAGNOSE herstart: PendingFileRenameOperations: 1 vermelding') 'de diagnose staat in de uitvoer van de fase Mark'
+        Assert-True ($run.Text -match 'OK: de markering .*build-vm\.marker staat er: first-boot\.ps1 doet niets op deze VM') 'de uitvoer meldt de markering'
+        Assert-Equal 1 @($run.Lines | Where-Object { $_.StartsWith('RISE-') }).Count 'een resultaatregel'
+        foreach ($line in $run.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line) }
+        Assert-True ((Get-OutputBytes $run) -lt 3500) 'de uitvoer is korter dan 3500 bytes'
+
+        $again = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Phase = 'Mark' }
+        Assert-Equal 0 $again.Exit 'een tweede keer is geen fout: de markering mag al bestaan'
+        Assert-Equal 'RISE-MARK {"ok":true,"marked":true}' $again.Last 'idem'
+        $planAgain = Invoke-Capture -Case $case -World $world -Extra @{ Phase = 'Mark' }
+        Assert-True ($planAgain.Text -match 'schrijven \(nu aanwezig\)') 'het plan ziet dat de markering er al is'
+
+        $short = New-Case 'mark-zonder-herstart'
+        $quiet = Invoke-Capture -Case $short -World (New-World) -Apply -Extra @{ Phase = 'Mark' }
+        Assert-Equal 0 $quiet.Exit 'zonder openstaande herstart kan de fase Mark ook'
+        Assert-True ($quiet.Text -match 'DIAGNOSE herstart: PendingFileRenameOperations: geen') 'dan staat er niets open'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: de fase Mark weigert als er al iets van een eerste start is of de taak niet klopt, en schrijft dan niets' -Action {
+        $cases = @(
+            @{ Reason = 'lockdown-state-missing'; Change = { param($c, $w) Remove-Item -LiteralPath (Join-Path $c.Root 'state\lockdown.json') } },
+            @{ Reason = 'state-not-empty'; Change = { param($c, $w) Write-TestFile (Join-Path $c.Root 'state\first-boot.json') '{}' } },
+            @{ Reason = 'state-not-empty'; Change = { param($c, $w) Write-TestFile (Join-Path $c.Root 'state\profile.json') '{}' } },
+            @{ Reason = 'rise-logs-not-empty'; Change = { param($c, $w) Write-TestFile (Join-Path $c.Root 'logs\first-boot.log') 'x' } },
+            @{ Reason = 'rise-temp-files'; Change = { param($c, $w) Write-TestFile (Join-Path $c.Root 'bin\half.rise-tmp') 'x' } },
+            @{ Reason = 'first-boot-task-missing'; Change = { param($c, $w) $w.Tasks.Remove('RISE First Boot') } },
+            @{ Reason = 'first-boot-task-disabled'; Change = { param($c, $w) $w.Tasks['RISE First Boot'] = 'Disabled' } },
+            @{ Reason = 'first-boot-task-running'; Change = { param($c, $w) $w.Tasks['RISE First Boot'] = 'Running' } },
+            @{ Reason = 'not-elevated'; Change = { param($c, $w) $w.Elevated = $false } },
+            @{ Reason = 'process-not-64-bit'; Change = { param($c, $w) $w.Is64Bit = $false } }
+        )
+        $index = 0
+        foreach ($entry in $cases) {
+            $index++
+            $case = New-Case ('mark-controle-' + $index)
+            Remove-Item -LiteralPath (Join-Path $case.Root 'state\build-vm.marker')
+            $world = New-World
+            & $entry.Change $case $world
+            $before = Get-Tree $case.Directory
+            $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Phase = 'Mark' }
+            Assert-MarkFailure $run $entry.Reason ('geval ' + $index + ' (' + $entry.Reason + ')')
+            Assert-TreeUnchanged $before $case.Directory ('geval ' + $index)
+            Assert-Equal 0 @($world.Calls).Count ('geval ' + $index + ': niets geschreven')
+            Assert-True ($run.Text -match 'Gestopt: er is niets gewijzigd') ('geval ' + $index + ': de uitvoer zegt dat er niets is gewijzigd')
+        }
+
+        $failing = New-Case 'mark-schrijven-mislukt'
+        Remove-Item -LiteralPath (Join-Path $failing.Root 'state\build-vm.marker')
+        $failWorld = New-World @{ MarkerWriteFails = $true }
+        $fail = Invoke-Capture -Case $failing -World $failWorld -Apply -Extra @{ Phase = 'Mark' }
+        Assert-MarkFailure $fail 'marker-write-failed' 'het schrijven van de markering mislukt'
+        Assert-True ($fail.Text -match 'FOUT: de markering schrijven mislukte: schrijven mislukt') 'de uitvoer noemt de fout'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $failing.Root 'state\build-vm.marker'))) 'er is geen markering'
+
+        $ignored = New-Case 'mark-schrijven-genegeerd'
+        Remove-Item -LiteralPath (Join-Path $ignored.Root 'state\build-vm.marker')
+        Assert-MarkFailure (Invoke-Capture -Case $ignored -World (New-World @{ MarkerWriteIgnored = $true }) -Apply -Extra @{ Phase = 'Mark' }) 'marker-write-failed' 'de markering staat er na het schrijven niet'
+
+        $threw = $false
+        try { [void] (Invoke-Capture -Case (New-Case 'mark-fase') -World (New-World) -Apply -Extra @{ Phase = 'Onbekend' }) } catch { $threw = $true }
+        Assert-True $threw 'een onbekende fase wordt bij het binden van de parameters geweigerd'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: de levenscyclus van de markering: Mark voor de herstart, na de herstart wacht Capture, haalt de markering als laatste weg en eist haar' -Action {
+        $case = New-Case 'cyclus'
+        $markerPath = Join-Path $case.Root 'state\build-vm.marker'
+        Remove-Item -LiteralPath $markerPath
+        $beforeRestart = New-World @{ CbsRebootPending = $true; CbsPackagesPending = $true; CbsPackageNames = @('Package_for_X'); Renames = @('\??\C:\Windows\Temp\a.tmp', '') }
+        $mark = Invoke-Capture -Case $case -World $beforeRestart -Apply -Extra @{ Phase = 'Mark' }
+        Assert-Equal 'RISE-MARK {"ok":true,"marked":true}' $mark.Last 'voor de herstart staat de markering'
+        Assert-True (Test-Path -LiteralPath $markerPath) 'de markering bestaat na de fase Mark'
+
+        # Zonder herstart weigert Capture (reboot-pending) en haalt de markering niet weg.
+        $noRestart = New-Case 'cyclus-zonder-herstart'
+        $stuckWorld = New-World @{ CbsRebootPending = $true }
+        $stuck = Invoke-Capture -Case $noRestart -World $stuckWorld -Apply
+        Assert-Failure $stuck 'reboot-pending' 'zonder herstart weigert Capture'
+        Assert-True (Test-Path -LiteralPath (Join-Path $noRestart.Root 'state\build-vm.marker')) 'de markering blijft staan als Capture weigert'
+        Assert-Equal 0 @($stuckWorld.Calls).Count 'en er is niets veranderd'
+
+        # Na de herstart: de VM draait 30 seconden, de taak RISE First Boot heeft (met de markering) niets gedaan.
+        $afterRestart = New-World @{ BootAgeSeconds = 30 }
+        $start = $afterRestart.Now
+        $run = Invoke-Capture -Case $case -World $afterRestart -Apply
+        Assert-Equal 0 $run.Exit ('Capture slaagt na de herstart: ' + $run.Text)
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'sysprep is klaar'
+        $waiting = Get-LineIndex $run 'WACHT: de VM draait pas 30 seconden; het script wacht tot 120 seconden na het opstarten'
+        $settled = Get-LineIndex $run 'OK: de VM draait nu 120 seconden'
+        $removed = Get-LineIndex $run 'OK: de markering '
+        $started = Get-LineIndex $run 'OK: taak gestart: '
+        Assert-True ($waiting -ge 0 -and $waiting -lt $settled -and $settled -lt $removed -and $removed -lt $started) ('eerst wachten (' + $waiting + '), dan de markering weg (' + $removed + ') en dan sysprep (' + $started + ')')
+        Assert-True (($afterRestart.Now - $start).TotalSeconds -ge 90) 'de nepklok is minstens 90 seconden opgeschoven (van 30 naar 120)'
+        Assert-True (-not (Test-Path -LiteralPath $markerPath)) 'de markering is weg'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'state\lockdown.json')) 'lockdown.json blijft'
+        $calls = @($afterRestart.Calls)
+        Assert-Equal 'RemoveMarker' $calls[[array]::IndexOf($calls, 'StartTask RISE Sysprep') - 1] 'de markering weghalen is de laatste actie voor de start van de taak'
+        Assert-Equal 1 @($calls | Where-Object { $_ -eq 'RemoveMarker' }).Count 'een keer'
+        Assert-True ($afterRestart.Sleeps -ge 18) 'er is gewacht op het opstarten'
+
+        # Een tweede keer, zonder markering, weigert Capture: de markering is niet terug te halen en first-boot.ps1 zou nu draaien.
+        $second = Invoke-Capture -Case $case -World (New-World) -Apply
+        Assert-Failure $second 'build-marker-missing' 'zonder markering weigert Capture'
+        Assert-True ($second.Text -match 'CONTROLE bouw-markering: FOUT build-marker-missing') 'de controle heet bouw-markering'
+
+        # first-boot.ps1 heeft op de bouw-VM gedraaid (de markering ontbrak): Capture noemt eerst de markering, en toont de resten.
+        $ran = New-Case 'cyclus-first-boot-gelopen'
+        Remove-Item -LiteralPath (Join-Path $ran.Root 'state\build-vm.marker')
+        Write-TestFile (Join-Path $ran.Root 'state\first-boot.json') '{}'
+        Write-TestFile (Join-Path $ran.Root 'logs\first-boot.log') 'x'
+        $ranRun = Invoke-Capture -Case $ran -World (New-World) -Apply
+        Assert-Failure $ranRun 'build-marker-missing' 'de eerste reden is de ontbrekende markering'
+        Assert-True ($ranRun.Text -match 'CONTROLE rise-state-leeg: FOUT state-not-empty \(first-boot\.json\)') 'de state van first-boot staat erbij'
+        Assert-True ($ranRun.Text -match 'CONTROLE rise-logs-leeg: FOUT rise-logs-not-empty \(first-boot\.log\)') 'het logboek van first-boot staat erbij'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: faalt het weghalen van de markering, dan start sysprep niet; komt ze terug of staat er iets van een eerste start, dan faalt de eindcontrole' -Action {
+        $case = New-Case 'marker-weg-mislukt'
+        $world = New-World @{ MarkerRemoveFails = $true }
+        $run = Invoke-Capture -Case $case -World $world -Apply
+        Assert-Failure $run 'marker-remove-failed' 'het weghalen van de markering mislukt'
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'state\build-vm.marker')) 'de markering blijft staan'
+        Assert-Equal 0 @(Get-Calls $world 'StartTask*').Count 'sysprep is niet gestart'
+        Assert-Equal 1 @(Get-Calls $world 'UnregisterTask*').Count 'de taak is opgeruimd'
+        Assert-Equal 1 @(Get-Calls $world 'RemoveAccount*').Count 'het account is opgeruimd'
+        Assert-True ($null -eq $world.Account) 'het account is weg'
+
+        $silent = New-Case 'marker-weg-genegeerd'
+        $silentWorld = New-World @{ MarkerRemoveIgnored = $true }
+        $silentRun = Invoke-Capture -Case $silent -World $silentWorld -Apply
+        Assert-Failure $silentRun 'marker-remove-failed' 'de markering staat er na het weghalen nog'
+        Assert-Equal 0 @(Get-Calls $silentWorld 'StartTask*').Count 'ook dan start sysprep niet'
+
+        $back = New-Case 'marker-terug'
+        $backWorld = New-World @{ MarkerReappears = $true }
+        $backRun = Invoke-Capture -Case $back -World $backWorld -Apply
+        Assert-Failure $backRun 'build-marker-left' 'de markering is na de start terug'
+        Assert-True ($backRun.Text -match 'FOUT: de markering .*build-vm\.marker staat er nog') 'de uitvoer noemt de markering'
+        Assert-Equal 1 @(Get-Calls $backWorld 'UnregisterTask*').Count 'taak en account zijn toch opgeruimd'
+
+        $late = New-Case 'first-boot-laat'
+        $lateWorld = New-World @{ StateFileAfterStart = $true }
+        $lateRun = Invoke-Capture -Case $late -World $lateWorld -Apply
+        Assert-Failure $lateRun 'rise-state-left' 'er staat iets van een eerste start in state'
+        Assert-True ($lateRun.Text -match 'FOUT: er staat iets van een eerste start in state of logs: first-boot\.json') 'de uitvoer noemt het bestand'
+
+        $log = New-Case 'logboek-laat'
+        $logWorld = New-World @{ LogFileAfterStart = $true }
+        $logRun = Invoke-Capture -Case $log -World $logWorld -Apply
+        Assert-Failure $logRun 'rise-state-left' 'ook een logboek van een eerste start telt'
+        Assert-True ($logRun.Text -match 'FOUT: er staat iets van een eerste start in state of logs: first-boot\.log') 'de uitvoer noemt het logboek'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: na het opstarten wacht Capture tot de VM 120 seconden draait, begrensd, en alleen met -Apply; een opstarttijd die niet te lezen is, is een waarschuwing' -Action {
+        $young = New-Case 'opstarten-119'
+        $youngWorld = New-World @{ BootAgeSeconds = 119 }
+        $youngRun = Invoke-Capture -Case $young -World $youngWorld -Apply
+        Assert-Equal 0 $youngRun.Exit ('119 seconden: ' + $youngRun.Text)
+        Assert-True ($youngRun.Text -match 'WACHT: de VM draait pas 119 seconden') '119 seconden is te jong'
+        Assert-True ($youngWorld.Sleeps -ge 1) 'er is gewacht'
+
+        $enough = New-Case 'opstarten-120'
+        $enoughWorld = New-World @{ BootAgeSeconds = 120 }
+        $enoughRun = Invoke-Capture -Case $enough -World $enoughWorld -Apply
+        Assert-Equal 0 $enoughRun.Exit ('120 seconden: ' + $enoughRun.Text)
+        Assert-True ($enoughRun.Text -notmatch 'WACHT:') '120 seconden is genoeg: niet gewacht'
+        Assert-True ($enoughRun.Text -match 'OK: de VM draait al 120 seconden') 'de uitvoer noemt de tijd'
+
+        $future = New-Case 'opstarten-toekomst'
+        $futureWorld = New-World @{ BootAgeSeconds = -50 }
+        $futureRun = Invoke-Capture -Case $future -World $futureWorld -Apply
+        Assert-Equal 0 $futureRun.Exit ('een opstarttijd in de toekomst (klokverschil): ' + $futureRun.Text)
+        Assert-True ($futureWorld.Sleeps -le 60) 'het wachten is begrensd'
+
+        $unreadable = New-Case 'opstarten-onleesbaar'
+        $unreadableWorld = New-World @{ BootTimeUnreadable = $true }
+        $unreadableRun = Invoke-Capture -Case $unreadable -World $unreadableWorld -Apply
+        Assert-Equal 0 $unreadableRun.Exit ('een opstarttijd die niet te lezen is, stopt niets: ' + $unreadableRun.Text)
+        Assert-True ($unreadableRun.Text -match 'WAARSCHUWING: de opstarttijd is niet te lezen; het script wacht niet tot de taak RISE First Boot is gestart') 'een waarschuwing'
+        Assert-True ($unreadableRun.Text -notmatch 'WACHT:') 'en geen wachttijd'
+
+        $plan = New-Case 'opstarten-plan'
+        $planWorld = New-World @{ BootAgeSeconds = 30 }
+        $planRun = Invoke-Capture -Case $plan -World $planWorld
+        Assert-Equal 0 $planRun.Exit 'het plan: afsluitcode 0'
+        Assert-Equal 0 $planWorld.Sleeps 'een plan wacht niet'
+        Assert-True ($planRun.Text -match 'PLAN: wachten tot de VM 120 seconden draait, .* \(nu 30 seconden\)') 'het plan noemt hoe lang de VM draait'
+        Assert-True ($planRun.Text -notmatch 'WACHT:') 'een plan wacht niet'
+
+        $planUnknown = New-Case 'opstarten-plan-onleesbaar'
+        $planUnknownRun = Invoke-Capture -Case $planUnknown -World (New-World @{ BootTimeUnreadable = $true })
+        Assert-True ($planUnknownRun.Text -match '\(nu onbekend seconden\)') 'het plan met een opstarttijd die niet te lezen is'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: de echte haken van de markering (schrijven, bestaan, weghalen) en van de opstarttijd werken op een tijdelijke map' -Action {
+        # De standaardhaken van het script zelf, zonder het script te draaien: de functie New-DefaultProvider uit de tekst van het script.
+        $tokens = $null
+        $parseErrors = $null
+        $tree = [System.Management.Automation.Language.Parser]::ParseFile($captureScript, [ref] $tokens, [ref] $parseErrors)
+        $definition = $tree.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'New-DefaultProvider' }, $true)
+        Assert-True ($null -ne $definition) 'New-DefaultProvider staat in het script'
+        . ([scriptblock]::Create($definition.Extent.Text))
+        $defaults = New-DefaultProvider
+
+        $directory = Join-Path $workspace 'echte-haken'
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+        $path = Join-Path $directory 'build-vm.marker'
+        Assert-True (-not [bool] (& $defaults['MarkerExists'] $path)) 'eerst is er geen markering'
+        & $defaults['WriteMarker'] $path ("RISE-BUILD-VM 1`r`nregel`r`n")
+        Assert-True ([bool] (& $defaults['MarkerExists'] $path)) 'na het schrijven bestaat ze'
+        Assert-Equal ("RISE-BUILD-VM 1`r`nregel`r`n") ([IO.File]::ReadAllText($path)) 'met de tekst die is meegegeven'
+        Assert-True (@([IO.File]::ReadAllBytes($path) | Where-Object { $_ -gt 127 }).Count -eq 0) 'ASCII, zonder BOM'
+        & $defaults['WriteMarker'] $path 'nieuw'
+        Assert-Equal 'nieuw' ([IO.File]::ReadAllText($path)) 'een tweede keer schrijven overschrijft'
+        & $defaults['RemoveMarker'] $path
+        Assert-True (-not [bool] (& $defaults['MarkerExists'] $path)) 'na het weghalen is ze weg'
+        & $defaults['RemoveMarker'] $path
+        Assert-True $true 'weghalen zonder markering is geen fout'
+
+        New-Item -ItemType Directory -Path $path | Out-Null
+        Assert-True ([bool] (& $defaults['MarkerExists'] $path)) 'een map met die naam telt ook als markering'
+        & $defaults['RemoveMarker'] $path
+        Assert-True (-not [bool] (& $defaults['MarkerExists'] $path)) 'een lege map wordt weggehaald'
+        New-Item -ItemType Directory -Path $path | Out-Null
+        [IO.File]::WriteAllText((Join-Path $path 'x.txt'), 'x')
+        Assert-Throws { & $defaults['RemoveMarker'] $path } '.' 'een map met inhoud wordt niet recursief verwijderd'
+        Assert-True ([bool] (& $defaults['MarkerExists'] $path)) 'en blijft staan'
+
+        $boot = & $defaults['GetBootTime']
+        Assert-True ($boot -is [DateTimeOffset]) 'de opstarttijd is een DateTimeOffset'
+        $age = ([DateTimeOffset]::Now - $boot).TotalSeconds
+        Assert-True ($age -gt 0 -and $age -lt (3650 * 86400)) 'en ligt in het verleden'
+    }
+
     Invoke-ImageTest -Name 'Prepare-Capture: een stap vooraf die mislukt (dienst, Store, proxy, Panther) geeft een fout voordat er een account is' -Action {
         $case = New-Case 'dienst'
         $world = New-World @{ StopFails = @('wuauserv') }
@@ -948,7 +1269,7 @@ try {
         Assert-Equal 3 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen'
         Assert-True ($run.Text -match ('Het profiel van het tijdelijke account staat er nog: ' + [regex]::Escape($profileFolder) + ' \(geladen True; Delete: profiel is in gebruik\)')) 'de uitvoer noemt de map en de foutmelding'
         Assert-True ($run.Text -match 'WAARSCHUWING: het profiel van rise-sysprep blijft als losse map in het image staan; de eerste start van de examen-VM verwijdert het en de probe controleert dat \(captureLeftoverProfile\)') 'een duidelijke waarschuwing met de vervolgstap'
-        Assert-True ($run.Text -match 'OK: na het opruimen is ImageState nog IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE en er staat geen rise-account meer; het profiel van rise-sysprep blijft staan; de eerste start ruimt het op') 'de eindcontrole noemt het profiel dat blijft staan'
+        Assert-True ($run.Text -match 'OK: na het opruimen is ImageState nog IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE, markering weg, state en logs schoon, geen rise-account; profiel van rise-sysprep blijft staan \(eerste start ruimt het op\)') 'de eindcontrole noemt het profiel dat blijft staan'
         Assert-True ($null -eq $world.Account -and -not $world.Tasks.ContainsKey('RISE Sysprep')) 'account en taak zijn toch verwijderd'
         Assert-True ($null -ne $world.Profile) 'het profiel staat er nog (de nepwereld laat het niet los)'
 
@@ -1067,7 +1388,7 @@ try {
         $world = New-World @{ ProfileFolderAfterStart = $true }
         $run = Invoke-Capture -Case $case -World $world -Apply
         Assert-Equal 0 $run.Exit ('een profielmap van het eigen account blijft toegestaan: ' + $run.Text)
-        Assert-True ($run.Text -match 'het profiel van rise-sysprep blijft staan; de eerste start ruimt het op') 'de eindcontrole noemt het'
+        Assert-True ($run.Text -match 'profiel van rise-sysprep blijft staan \(eerste start ruimt het op\)') 'de eindcontrole noemt het'
         Assert-True ($null -eq $world.Account) 'het account is wel verwijderd'
 
         $case = New-Case 'eind-profiel-vreemd'

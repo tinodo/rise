@@ -266,6 +266,58 @@ Invoke-ImageTest -Name 'first-boot: met de markering van de bouw-VM slaapt het s
     }
 }
 
+Invoke-ImageTest -Name 'Markering van de bouw-VM: wat Prepare-Capture.ps1 (fase Mark) schrijft, leest first-boot.ps1, ziet de probe en laat first-boot.ps1 slapen' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $state = Join-Path $environment.Root 'state'
+        $lockdown = '{"schemaVersion":1,"mode":"apply","dataSha256":"' + ('a' * 64) + '","steps":[{"name":"remove-staging","changed":[],"unchanged":[],"absent":[],"skipped":[],"notes":[]}]}'
+        [IO.File]::WriteAllText((Join-Path $state 'lockdown.json'), $lockdown)
+        New-Item -ItemType Directory -Path (Join-Path $environment.Root 'logs') -Force | Out-Null
+        $captureScript = Join-Path (Get-ImageRoot) 'build\vm\Prepare-Capture.ps1'
+        # Alleen wat de machine aanraakt is nagemaakt; het schrijven en lezen van de markering zijn de echte haken van het script.
+        $machine = @{
+            Is64BitProcess         = { $true }
+            IsElevated             = { $true }
+            GetTask                = { param($Name) [pscustomobject]@{ State = 'Ready'; LastTaskResult = [int64] 0 } }
+            RegistryKeyExists      = { param($Path) $false }
+            GetRegistryValue       = { param($Key, $Name) $null }
+            GetRegistrySubKeyNames = { param($Path) , @() }
+            GetRegistryValueNames  = { param($Path) , @() }
+        }
+        $output = @(& $captureScript -Phase Mark -Apply -Root $environment.Root -Providers $machine | ForEach-Object { [string] $_ })
+        Assert-Equal 'RISE-MARK {"ok":true,"marked":true}' $output[$output.Count - 1] ('de fase Mark slaagt: ' + ($output -join "`n"))
+        $expectedPath = Join-Path $state 'build-vm.marker'
+        Assert-True (Test-Path -LiteralPath $expectedPath -PathType Leaf) 'Prepare-Capture.ps1 schrijft de markering op state\build-vm.marker'
+        Set-RiseRoot -Path $environment.Root
+        Assert-Equal $expectedPath (Get-RisePath -Name BuildMarkerFile) 'dat is het pad dat RiseVm.psm1 leest'
+        Assert-True (Test-RiseBuildMarker) 'Test-RiseBuildMarker ziet haar'
+
+        # De probe ziet haar: alleen buildMarkerAbsent is onwaar.
+        $good = New-RuntimeGoodProviders
+        $good.BuildMarker = { Test-RiseBuildMarker }
+        $readiness = Get-RiseReadiness -Providers $good
+        Assert-True ($readiness.Checks['buildMarkerAbsent'] -eq $false) 'buildMarkerAbsent is onwaar zolang de markering er is'
+        Assert-Equal 'build-marker-present' ($readiness.Reasons -join ',') 'met de reden build-marker-present'
+
+        # first-boot.ps1 slaapt en schrijft niets.
+        $setup = New-FirstBootProviders -Environment $environment
+        $before = Get-FirstBootTree -Path $environment.Root
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode 0: ' + $result.Text)
+        Assert-True ($result.Text -match '^Slaapstand: ') 'first-boot.ps1 slaapt'
+        Assert-Equal 0 $environment.Events.Count 'en roept niets aan'
+        Assert-Equal $before (Get-FirstBootTree -Path $environment.Root) 'en schrijft niets'
+
+        # Zonder markering ziet de probe haar niet meer.
+        Remove-Item -LiteralPath $expectedPath
+        Assert-True (-not (Test-RiseBuildMarker)) 'zonder het bestand is er geen markering'
+        Assert-True (Get-RiseReadiness -Providers $good).Ready 'de probe is dan weer in orde'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
 Invoke-ImageTest -Name 'first-boot: de hele volgorde slaagt, in de goede volgorde, met pendingReboot en zonder te registreren of te herstarten' -Action {
     $environment = New-FirstBootEnvironment
     try {

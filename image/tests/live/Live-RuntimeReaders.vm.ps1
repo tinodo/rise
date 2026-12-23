@@ -9,8 +9,8 @@ Assert-LiveEnvironment
 # laatste toets na (die maakt een nagemaakt verweesd profiel en laat het door de code verwijderen).
 # Hij laat de lezers van de VM-code draaien die anders alleen met nepproviders getest zijn: de registratiestatus van de
 # agent, de registerwaarde van de opdrachtregelauditing, het beleid van Edge, TenantId uit dsregcmd, de filters van de
-# actieve firewallregels en de verweesde profielen van het vastleggen. Wat hij meet, staat in de uitvoer; de README noemt het
-# onder 'Open punten'.
+# actieve firewallregels, de verweesde profielen van het vastleggen en de markering van de bouw-VM (met first-boot.ps1 zelf, op een
+# tijdelijke map). Wat hij meet, staat in de uitvoer; de README noemt het onder 'Open punten'.
 $imageRoot = Get-ImageRoot
 Import-Module (Join-Path $imageRoot 'payload\scripts\lib\RiseVm.psm1') -Force -DisableNameChecking
 
@@ -133,6 +133,55 @@ Invoke-ImageTest -Name 'Live: verweesde profielen van het vastleggen: de echte l
     finally {
         Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# De markering van de bouw-VM (state\build-vm.marker). first-boot.ps1 draait hier echt, met de echte modules, op een tijdelijke map en met de
+# markering: dan doet het niets en schrijft het niets. De echte lezer van de markering en de echte provider van de probe zien haar. Er is
+# geen herstart en geen taak RISE First Boot: dat is op de runner niet te toetsen.
+Invoke-ImageTest -Name 'Live: met de markering van de bouw-VM slaapt first-boot.ps1 en schrijft niets; de echte lezer van de markering en de provider van de probe zien haar' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $root = Join-Path $workspace 'RISE'
+        $state = Join-Path $root 'state'
+        [void] [System.IO.Directory]::CreateDirectory($state)
+        [System.IO.File]::WriteAllText((Join-Path $state 'lockdown.json'), '{}')
+        $marker = Join-Path $state 'build-vm.marker'
+        Set-RiseRoot -Path $root
+        $providers = New-RiseDefaultProviders
+        Assert-True (-not (Test-RiseBuildMarker)) 'zonder het bestand is er geen markering'
+        Assert-True (-not [bool] (& $providers['BuildMarker'])) 'de echte provider van de probe: geen markering'
+        [System.IO.File]::WriteAllText($marker, 'RISE-BUILD-VM 1')
+        Assert-True (Test-RiseBuildMarker) 'de echte lezer ziet de markering'
+        Assert-True ([bool] (& $providers['BuildMarker']) ) 'de echte provider van de probe ziet haar ook'
+
+        $tree = {
+            param($Path)
+            $base = $Path.TrimEnd('\') + '\'
+            $entries = @(Get-ChildItem -LiteralPath $Path -Recurse -Force | ForEach-Object {
+                    $length = 0
+                    $ticks = 0
+                    if (-not $_.PSIsContainer) { $length = $_.Length; $ticks = $_.LastWriteTimeUtc.Ticks }
+                    $_.FullName.Substring($base.Length) + '|' + $length + '|' + $ticks
+                })
+            return (($entries | Sort-Object) -join "`n")
+        }
+        $before = & $tree $root
+        $global:LASTEXITCODE = $null
+        $output = @(& (Join-Path $imageRoot 'payload\scripts\first-boot.ps1') -Root $root -LibPath (Join-Path $imageRoot 'payload\scripts\lib') -Apply | ForEach-Object { [string] $_ })
+        $exit = $global:LASTEXITCODE
+        ('first-boot.ps1 met de markering: afsluitcode ' + $exit + ', uitvoer: ' + ($output -join ' | ')) | Out-Host
+        Assert-Equal 0 $exit 'afsluitcode 0'
+        Assert-Equal 1 $output.Count 'een regel uitvoer'
+        Assert-True ($output[0] -match '^Slaapstand: de markering .*build-vm\.marker bestaat\.') 'het script slaapt'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'logs'))) 'geen logboek'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $state 'first-boot.json'))) 'geen first-boot.json'
+        Assert-Equal $before (& $tree $root) 'er is niets geschreven of gewijzigd'
+        Assert-True (Test-Path -LiteralPath $marker) 'de markering blijft: first-boot.ps1 haalt haar nooit zelf weg'
+    }
+    finally {
+        Set-RiseRoot -Path 'C:\RISE'
+        Remove-TestWorkspace -Path $workspace
     }
 }
 
