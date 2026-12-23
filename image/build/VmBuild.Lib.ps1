@@ -1306,10 +1306,34 @@ function Test-VmCaptureReport {
     return ((Get-OptionalProperty -InputObject $report -Name 'ok') -eq $true -and $state -ceq $script:VmCaptureImageState)
 }
 
-# De diagnosemodus na een mislukte stap (buildVm.continueAfterStepFailure): de pipeline draait nog het opruimen van het bouwaccount en
-# Prepare-Capture (met de labels diagnose-...), om te zien of sysprep als tijdelijk account werkt, en legt daarna niets vast: geen
-# deallocate, geen generalize, geen imageversie en geen test-VM. De galleries hebben sloten; een versie is niet door de pipeline te
-# verwijderen. Een mislukking van deze stappen wordt vastgelegd in plaats van dat ze de build stopt; een fout van de omgeving breekt af.
+# De herstart van de bouw-VM voor het vastleggen. Prepare-Capture.ps1 weigert als er een herstart openstaat (CBS RebootPending,
+# PendingFileRenameOperations; run 4 stopte daar), en de pakketten en de lockdown laten er een achter, ook als Windows Update uit staat. De
+# pipeline herstart de VM daarom altijd, na de laatste bouwstap en vóór al het andere van de vastlegfase: de minimumleeftijd, de
+# verwijderrondes van de extensies (het beleid kan Guest Configuration na de herstart opnieuw zetten, dus die rondes blijven nodig en lopen
+# erna), het bouwaccount en Prepare-Capture.ps1. Het is Invoke-VmRestart: az vm restart, dan wachten op een agent die Ready is én een
+# veranderde boottijd. Een herstart die mislukt, of een boottijd die niet verandert, is een fout van de omgeving en breekt altijd af, ook in
+# de diagnosemodus. De pipeline gaat er niet van uit wat de VM bij het opstarten doet (de taak RISE First Boot draait daar zonder profiel) en
+# wacht daar niet op; elke volgende stap controleert de boottijd zelf.
+function Invoke-VmRestartBeforeCapture {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    Write-SafeLine 'De bouw-VM wordt herstart voor het vastleggen: Prepare-Capture.ps1 weigert bij een openstaande herstart en de pakketten en de lockdown laten er een achter.'
+    [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'herstart-voor-vastleggen' -Clock $Session.Clock -Action {
+            Invoke-VmRestart -Session $Session
+        })
+    $seconds = [int] $Session.Timings[$Session.Timings.Count - 1].Seconds
+    $Session.Notes.Add("Herstart van de bouw-VM voor het vastleggen: $(Format-Minute -Seconds $seconds) minuten (herstart-voor-vastleggen, na de laatste bouwstap en voor de verwijderrondes van de extensies). Prepare-Capture.ps1 weigert bij een openstaande herstart en de pakketten en de lockdown laten er een achter.")
+}
+
+# De diagnosemodus na een mislukte stap (buildVm.continueAfterStepFailure): de pipeline herstart de VM zoals bij het vastleggen en draait
+# nog de stap rond het bouwaccount en Prepare-Capture (met de labels diagnose-...), om te zien of sysprep als tijdelijk account werkt, en
+# legt daarna niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM. De galleries hebben sloten; een versie is
+# niet door de pipeline te verwijderen. Een mislukking van deze stappen wordt vastgelegd in plaats van dat ze de build stopt; een fout
+# van de omgeving (ook een herstart die mislukt) breekt af.
 function Invoke-VmDiagnoseCapture {
     [CmdletBinding()]
     param(
@@ -1320,7 +1344,8 @@ function Invoke-VmDiagnoseCapture {
         [object[]] $CaptureStep
     )
 
-    Write-SafeLine 'Diagnose: er is een stap mislukt. De pipeline draait nog het opruimen van het bouwaccount en Prepare-Capture om te zien of sysprep werkt, maar legt niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM.'
+    Write-SafeLine 'Diagnose: er is een stap mislukt. De pipeline herstart de VM en draait nog de stap rond het bouwaccount en Prepare-Capture om te zien of sysprep werkt, maar legt niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM.'
+    Invoke-VmRestartBeforeCapture -Session $Session
     Wait-VmMinimumAge -Session $Session
     [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-voor-sysprep' -Clock $Session.Clock -Action {
             Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
@@ -1369,9 +1394,11 @@ function Invoke-VmDiagnoseCaptureStep {
     }
 }
 
-# Legt de bouw-VM vast, in deze volgorde: wachten tot de VM minstens VmMinimumAgeMinutes bestaat, de extensies van het beleid weg (en de
-# mappen ervan; de laatste verwijderronde), het bouwaccount weg en Prepare-Capture.ps1 (sysprep met een tijdelijk beheerdersaccount; de VM
-# sluit zelf niet af), de extensies nog eens controleren (alleen lezen, via ARM: na sysprep schrijft de pipeline niets meer in de gast),
+# Legt de bouw-VM vast, in deze volgorde: de VM herstarten (Invoke-VmRestartBeforeCapture: Prepare-Capture.ps1 weigert bij een openstaande
+# herstart), wachten tot de VM minstens VmMinimumAgeMinutes bestaat, de extensies van het beleid weg (en de mappen ervan; de laatste
+# verwijderronde), de stap rond het bouwaccount (het ingebouwde beheerdersaccount, RID 500, blijft staan; een gewoon lokaal account gaat
+# weg) en Prepare-Capture.ps1 (sysprep met een tijdelijk beheerdersaccount; de VM sluit zelf niet af), de extensies nog eens controleren
+# (alleen lezen, via ARM: na sysprep schrijft de pipeline niets meer in de gast),
 # de VM vrijgeven (deallocate), wachten op deallocated en generaliseren. Het bewijs dat sysprep klaar is, is de resultaatregel
 # RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}. Dat de VM stilstaat, bewijst niets. Een regel WAARSCHUWING in
 # de uitvoer van Prepare-Capture.ps1 (het profiel van het tijdelijke account blijft als losse map in het image staan; de eerste start
@@ -1391,6 +1418,7 @@ function Invoke-VmCapture {
         [object[]] $CaptureStep
     )
 
+    Invoke-VmRestartBeforeCapture -Session $Session
     Wait-VmMinimumAge -Session $Session
     [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-voor-sysprep' -Clock $Session.Clock -Action {
             Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
