@@ -168,8 +168,10 @@ function Get-WindowsUpdateSettings {
 # Sysprep bij de bouwmethode vm (buildVm.sysprepTimeoutMinutes en buildVm.sysprepLab). TimeoutMinutes is $null als de configuratie geen
 # wachttijd noemt: de pipeline geeft Prepare-Capture.ps1 dan niet de parameter -SysprepTimeoutSeconds mee en het script gebruikt zijn eigen
 # standaard (20 minuten). Lab is $null zonder sysprepLab. De namen van de strategieen zijn die van de parameter -Strategy van
-# Prepare-Capture.ps1. Met control true staat de strategie Account altijd vooraan: staat ze niet in de lijst, dan komt ze erbij.
-$script:SysprepLabStrategies = @('Account', 'AccountXaml', 'System')
+# Prepare-Capture.ps1. Met control true staat de strategie Account altijd vooraan: staat ze niet in de lijst, dan komt ze erbij. De strategieen na Account,
+# AccountXaml en System (TaskS4U, StartProcess, TaskBuiltinAdmin en StartProcessBuiltinAdmin) zijn er om te meten waarom de taak als het tijdelijke account op
+# Queued blijft staan; wat elke doet, staat in image/build/vm/README.md.
+$script:SysprepLabStrategies = @('Account', 'AccountXaml', 'System', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin')
 $script:DefaultSysprepLabMinutes = 8
 
 function Get-SysprepSettings {
@@ -974,18 +976,20 @@ function New-PrepareCaptureStep {
     return @(ConvertTo-PostPackCustomizer -Step $step -Value $Value)
 }
 
-# Het sysprep-lab (buildVm.sysprepLab, zie VmBuild.Lib.ps1): de stappen die de pipeline draait als de gewone Capture met sysprep-timeout of
-# sysprep-failed faalt, of in de controlerun. Elke stap is, zoals de fasen hierboven, een File-stap en een PowerShell-stap met een eigen
+# Het sysprep-lab (buildVm.sysprepLab, zie VmBuild.Lib.ps1): de stappen die de pipeline draait als de gewone Capture met sysprep-timeout,
+# sysprep-failed of sysprep-not-started faalt, of in de controlerun. Elke stap is, zoals de fasen hierboven, een File-stap en een PowerShell-stap met een eigen
 # aanroep van Prepare-Capture.ps1 (de PowerShell-stap ruimt het tijdelijke script op). De namen beginnen met sysprep- (de stap) en
 # file-sysprep- (het ophalen): die voorvoegsels zijn gereserveerd (Assert-UniqueCustomizerName).
-$script:SysprepDiagnoseParts = @(1, 2, 3, 4, 5)
+$script:SysprepDiagnoseParts = @(1, 2, 4, 5, 6)
 
-# De naam van een strategie in een stapnaam: Account wordt account, AccountXaml wordt account-xaml en System wordt system.
+# De naam van een strategie in een stapnaam, in kleine letters met koppeltekens voor elke hoofdletter na een kleine letter: Account wordt account,
+# AccountXaml account-xaml, System system, TaskS4U task-s4u, StartProcess start-process, TaskBuiltinAdmin task-builtin-admin en StartProcessBuiltinAdmin
+# start-process-builtin-admin.
 function Get-SysprepLabSlug {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('Account', 'AccountXaml', 'System')]
+        [ValidateSet('Account', 'AccountXaml', 'System', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin')]
         [string] $Strategy
     )
 
@@ -993,12 +997,13 @@ function Get-SysprepLabSlug {
 }
 
 # Diagnose deel N van Prepare-Capture.ps1: -Phase Diagnose -Part N, alleen lezen, dus zonder -Apply. Het script schrijft hoogstens 3300 bytes
-# ASCII per deel (1 statuslog, 2 setupact.log, 3 setuperr.log en CBS.log, 4 processen, threads, taken en diensten, 5 gebeurtenissen).
+# ASCII per deel (1 statuslog, 2 setupact.log, 3 setuperr.log en CBS.log, 4 processen, threads, taken en diensten, 5 gebeurtenissen, 6 de aanmelding en de
+# taak). De pipeline draait de delen 1, 2, 4, 5 en 6 ($script:SysprepDiagnoseParts); deel 3 kan het script ook, maar de pipeline roept het niet aan.
 function New-SysprepDiagnoseStep {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [ValidateRange(1, 5)]
+        [ValidateRange(1, 6)]
         [int] $Part,
 
         [Parameter(Mandatory)]
@@ -1023,7 +1028,7 @@ function New-SysprepLabStep {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('Account', 'AccountXaml', 'System')]
+        [ValidateSet('Account', 'AccountXaml', 'System', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin')]
         [string] $Strategy,
 
         [Parameter(Mandatory)]
@@ -1051,7 +1056,8 @@ function New-SysprepLabStep {
 # Wat de pipeline van Prepare-Capture.ps1 verwacht: de parameters -Apply en -Phase, met Mark en Capture in de ValidateSet van -Phase, en de
 # resultaatregels RISE-MARK {"ok":true,"marked":true} en RISE-CAPTURE {"ok":true,"state":"..."} in de tekst. Noemt de configuratie een wachttijd
 # voor sysprep (buildVm.sysprepTimeoutMinutes), dan ook de parameter -SysprepTimeoutSeconds. Heeft ze het sysprep-lab (buildVm.sysprepLab), dan
-# ook de fase Diagnose met -Part, en voor de proeven de parameters -Lab, -Strategy (met elke strategie van de configuratie) en
+# ook de fase Diagnose met -Part (een ValidateRange van -Part moet het hoogste deel van $script:SysprepDiagnoseParts toelaten), en voor de proeven de
+# parameters -Lab, -Strategy (met elke strategie van de configuratie) en
 # -WeggegooideVm. De preflight controleert dit op de commit van de build, zodat een script dat de fasen niet kent de run stopt voor er iets in
 # Azure is gemaakt, in plaats van na een half uur op de bouw-VM. Geeft de lijst met afwijkingen, leeg als alles klopt. Het script is Windows
 # PowerShell 5.1; de syntaxis die de controle leest (de parameters, hun ValidateSet) is voor de parser van PowerShell 7 gelijk.
@@ -1079,6 +1085,7 @@ function Get-PrepareCaptureContractProblem {
         return @($problems)
     }
     $sets = @{}
+    $ranges = @{}
     $block = $ast.ParamBlock
     if ($null -ne $block) {
         foreach ($parameter in @($block.Parameters)) {
@@ -1086,6 +1093,9 @@ function Get-PrepareCaptureContractProblem {
             foreach ($attribute in @($parameter.Attributes)) {
                 if ($attribute -is [System.Management.Automation.Language.AttributeAst] -and $attribute.TypeName.Name -eq 'ValidateSet') {
                     $values = @($attribute.PositionalArguments | ForEach-Object { [string] $_.Value })
+                }
+                if ($attribute -is [System.Management.Automation.Language.AttributeAst] -and $attribute.TypeName.Name -eq 'ValidateRange') {
+                    $ranges[[string] $parameter.Name.VariablePath.UserPath] = @($attribute.PositionalArguments | ForEach-Object { $_.Value })
                 }
             }
             $sets[[string] $parameter.Name.VariablePath.UserPath] = $values
@@ -1134,6 +1144,13 @@ function Get-PrepareCaptureContractProblem {
             if (-not $known) {
                 $problems.Add("-Strategy kent de strategie $name niet")
             }
+        }
+    }
+    # De delen van de diagnose: heeft -Part een ValidateRange, dan moet het hoogste deel dat de pipeline draait erin passen.
+    if ($Lab -and $ranges.ContainsKey('Part') -and @($ranges['Part']).Count -ge 2) {
+        $highest = [int] ($script:SysprepDiagnoseParts | Measure-Object -Maximum).Maximum
+        if ([int] @($ranges['Part'])[1] -lt $highest) {
+            $problems.Add("-Part laat het deel $highest niet toe")
         }
     }
     foreach ($sentinel in 'RISE-MARK {"ok":true,"marked":true}', 'RISE-CAPTURE {"ok":true,"state":"') {

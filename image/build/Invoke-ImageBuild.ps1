@@ -242,11 +242,12 @@ function Invoke-ImageBuildPreflight {
             Write-SafeLine "Sysprep wacht hoogstens $($probe.SysprepTimeoutMinutes) minuten (buildVm.sysprepTimeoutMinutes, -SysprepTimeoutSeconds)."
         }
         if ($null -ne $probe.LabSteps) {
+            $partText = Get-VmLabDiagnosePartText -Lab $probe.LabSteps
             if ($probe.LabSteps.Control) {
-                Write-SafeLine "Sysprep-lab, CONTROLERUN (buildVm.sysprepLab.control): alleen verify-windows-build, geen fase Mark en geen gewone Capture; de strategieen $($probe.LabSteps.Strategies -join ', ') van $($probe.LabSteps.TimeoutMinutes) minuten, na een mislukte proef de diagnose-delen 1, 2, 4 en 5. Er komt geen imageversie en geen test-VM."
+                Write-SafeLine "Sysprep-lab, CONTROLERUN (buildVm.sysprepLab.control): alleen verify-windows-build, geen fase Mark en geen gewone Capture; de strategieen $($probe.LabSteps.Strategies -join ', ') van $($probe.LabSteps.TimeoutMinutes) minuten, na een mislukte proef de diagnose-delen $partText. Er komt geen imageversie en geen test-VM."
             }
             else {
-                Write-SafeLine "Sysprep-lab (buildVm.sysprepLab): faalt de gewone Capture met sysprep-timeout of sysprep-failed, dan eerst de diagnose-delen 1 tot en met 5 en daarna de strategieen $($probe.LabSteps.Strategies -join ', ') van $($probe.LabSteps.TimeoutMinutes) minuten, met na een mislukte proef de diagnose-delen 1, 2, 4 en 5. Er komt geen imageversie en geen test-VM."
+                Write-SafeLine "Sysprep-lab (buildVm.sysprepLab): faalt de gewone Capture met sysprep-timeout, sysprep-failed of sysprep-not-started, dan eerst de diagnose-delen $partText en daarna de strategieen $($probe.LabSteps.Strategies -join ', ') van $($probe.LabSteps.TimeoutMinutes) minuten, met na een mislukte proef dezelfde delen. Er komt geen imageversie en geen test-VM."
             }
         }
         [void] (New-BuildVmParameters -Config $config -Tags ([ordered]@{ 'rise-owner' = 'rise' }) -SourceVersion '26200.1.1' -AdminPassword (New-TestVmPassword))
