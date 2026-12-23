@@ -631,7 +631,10 @@ function New-Provider {
     }.GetNewClosure()
     $p['GetStartedProcess'] = {
         if ($null -eq $w.Started) { return $null }
-        return [pscustomobject]@{ ProcessId = 4242; HasExited = [bool] $w.Started.Exited; ExitCode = [int64] $w.Started.Code }
+        # Een code die $null is, is een afsluitcode die Windows niet geeft.
+        $code = $null
+        if ($null -ne $w.Started.Code) { $code = [int64] $w.Started.Code }
+        return [pscustomobject]@{ ProcessId = 4242; HasExited = [bool] $w.Started.Exited; ExitCode = $code }
     }.GetNewClosure()
     return $p
 }
@@ -2715,6 +2718,11 @@ try {
         $exitRun = Invoke-Capture -Case (New-Case 'lab-startprocess-exit') -World $exit -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'StartProcess' }
         Assert-LabFailure $exitRun 'sysprep-failed' 'StartProcess' 'het proces eindigt met een foutcode'
         Assert-True ($exitRun.Text -match 'SYSPREP: het gestarte proces is geeindigd met resultaat 0xc0000142 zonder dat ImageState is bereikt') 'de afsluitcode in hex'
+        # Een afsluitcode die Windows niet geeft (Start-Process -PassThru zonder vastgehouden handle): het proces is wel geeindigd, dus sysprep-failed met onleesbaar, geen stilzwijgende 0.
+        $unreadable = New-World @{ Outcome = 'fail'; RunSeconds = 5; FailResult = $null }
+        $unreadableRun = Invoke-Capture -Case (New-Case 'lab-startprocess-onleesbaar') -World $unreadable -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'StartProcess' }
+        Assert-LabFailure $unreadableRun 'sysprep-failed' 'StartProcess' 'een afsluitcode die niet te lezen is'
+        Assert-True ($unreadableRun.Text -match 'SYSPREP: het gestarte proces is geeindigd met resultaat onleesbaar zonder dat ImageState is bereikt') 'onleesbaar en niet 0'
         $hang = New-World @{ Outcome = 'hang' }
         $hangRun = Invoke-Capture -Case (New-Case 'lab-startprocess-hangt') -World $hang -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'StartProcess'; SysprepTimeoutSeconds = 120 }
         Assert-LabFailure $hangRun 'sysprep-timeout' 'StartProcess' 'het proces hangt'

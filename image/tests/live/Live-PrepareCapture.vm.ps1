@@ -497,7 +497,7 @@ function Measure-StartProcess {
             $getStarted = $p['GetStartedProcess']
             $waitProvider['GetImageState'] = {
                 $info = & $getStarted
-                if ($null -ne $info -and [bool] $info.HasExited -and [int64] $info.ExitCode -eq 0) { return 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE' }
+                if ($null -ne $info -and [bool] $info.HasExited -and $null -ne $info.ExitCode -and [int64] $info.ExitCode -eq 0) { return 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE' }
                 return 'IMAGE_STATE_COMPLETE'
             }.GetNewClosure()
             $script:LaunchKind = 'process'

@@ -800,17 +800,22 @@ function New-DefaultProvider {
         $secure = ConvertTo-SecureString -String $Password -AsPlainText -Force
         $credential = New-Object System.Management.Automation.PSCredential($UserName, $secure)
         $script:StartedProcess = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Credential $credential -LoadUserProfile -PassThru -WindowStyle Hidden -WorkingDirectory $WorkingDirectory -ErrorAction Stop
+        # Zonder de handle vast te houden kan ExitCode na afloop ontbreken (een bekende eigenaardigheid van Start-Process -PassThru).
+        try { $null = $script:StartedProcess.Handle } catch { $null = $_ }
         return [int] $script:StartedProcess.Id
     }
-    # Het proces dat StartProcessAs startte: $null als er geen is, anders HasExited en ExitCode (de code als niet-negatief getal, zoals een taakresultaat).
+    # Het proces dat StartProcessAs startte: $null als er geen is, anders HasExited en ExitCode (de code als niet-negatief getal, zoals een taakresultaat; $null als Windows hem niet geeft).
     $p['GetStartedProcess'] = {
         if ($null -eq $script:StartedProcess) { return $null }
         $exited = $false
-        $code = [int64] 0
+        $code = $null
         try {
             $script:StartedProcess.Refresh()
             $exited = [bool] $script:StartedProcess.HasExited
-            if ($exited) { $code = [int64] [BitConverter]::ToUInt32([BitConverter]::GetBytes([int] $script:StartedProcess.ExitCode), 0) }
+            if ($exited) {
+                $raw = $script:StartedProcess.ExitCode
+                if ($null -ne $raw) { $code = [int64] [BitConverter]::ToUInt32([BitConverter]::GetBytes([int] $raw), 0) }
+            }
         }
         catch { $exited = $false }
         return [pscustomobject]@{ ProcessId = [int] $script:StartedProcess.Id; HasExited = $exited; ExitCode = $code }
@@ -1458,7 +1463,7 @@ function Get-LaunchInfo {
         if ($null -eq $started) { return $info }
         if ([bool] $started.HasExited) {
             $info.State = 'Exited'
-            $info.Result = [int64] $started.ExitCode
+            if ($null -ne $started.ExitCode) { $info.Result = [int64] $started.ExitCode }
         }
         else {
             $info.State = 'Running'
@@ -2807,7 +2812,7 @@ function Wait-ForSysprep {
             $started = $true
             $finishedAt = $null
         }
-        elseif (-not $queued -and $null -ne $result -and [int64] $result -ne $script:TaskNeverRan) {
+        elseif (-not $queued -and (($null -ne $result -and [int64] $result -ne $script:TaskNeverRan) -or [string] $launch.State -eq 'Exited')) {
             $started = $true
         }
         if ($active -or $queued) {
