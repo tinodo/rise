@@ -1113,16 +1113,16 @@ try {
             foreach ($field in 'Status', 'Last Run Time', 'Last Result', 'Logon Mode', 'Run As User', 'Schedule Type', 'Scheduled Task State') {
                 Assert-True (@($lines | Where-Object { ([string] $_) -match ('^\s*' + [regex]::Escape($field) + '\s*:') }).Count -ge 1) ('schtasks geeft het veld ' + $field)
             }
-            $items = @(Get-TaskDetailItem -P $p)
+            $items = ConvertTo-List (Get-TaskDetailItem -P $p)
             foreach ($item in $items) { ('METING: ' + $item.Text) | Out-Host }
             Assert-True (@($items | Where-Object { $_.Text -match '^TAAKINFO RISE LiveTest Detail: LogonType=\S+ RunLevel=\S+ UserId=\S+ Priority=[0-9]+ MultipleInstances=\S+ IdleSettings=' }).Count -eq 1) 'de regel TAAKINFO'
             Assert-True (@($items | Where-Object { $_.Text -match '^SCHTASKS Status=\S+; Last Run Time=.+; Last Result=\S+; Scheduled Task State=Enabled$' }).Count -eq 1) 'de eerste regel SCHTASKS'
             Assert-True (@($items | Where-Object { $_.Text -match '^SCHTASKS Logon Mode=.+; Run As User=.+; Schedule Type=.+$' }).Count -eq 1) 'de tweede regel SCHTASKS'
-            $account = @(Get-AccountFlagItem -P $p)
+            $account = ConvertTo-List (Get-AccountFlagItem -P $p)
             Assert-True ($account.Count -eq 1 -and $account[0].Text -cmatch ('^ACCOUNT ' + [regex]::Escape($builtin.Name) + ': Enabled (ja|nee), PasswordExpires ')) 'de regel ACCOUNT voor het ingebouwde beheerdersaccount'
-            $security = @(Get-SecuritySettingItem -P $p)
+            $security = ConvertTo-List (Get-SecuritySettingItem -P $p)
             Assert-Equal 3 $security.Count 'drie regels voor LSA, Device Guard en Win32_DeviceGuard'
-            $rights = @(Get-RightItem -P $p)
+            $rights = ConvertTo-List (Get-RightItem -P $p)
             Assert-True (@($rights | Where-Object { $_.Text -cmatch '^RECHT Batch: .*Administrators' }).Count -eq 1) 'het recht Batch noemt Administrators met een naam'
         }
         finally {
@@ -1165,7 +1165,8 @@ try {
             $found = @()
             for ($i = 0; $i -lt 20 -and $found.Count -lt 2; $i++) {
                 Start-Sleep -Seconds 2
-                $found = @(Get-TaskEventItem -P $p -Max 10 | Where-Object { $_.Text -match '^TAAKEV ' })
+                $taskEvents = ConvertTo-List (Get-TaskEventItem -P $p -Max 10)
+                $found = @($taskEvents | Where-Object { $_.Text -match '^TAAKEV ' })
             }
             foreach ($item in $found) { ('METING: ' + $item.Text) | Out-Host }
             Assert-True ($found.Count -ge 1) 'de Taakplanner heeft gebeurtenissen van de taak geschreven en het script leest ze'
