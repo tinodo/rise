@@ -38,6 +38,12 @@ $script:VmScriptStepMinutes = 60
 # van de workflow geldt ook (Get-VmStepTimeoutMinutes).
 $script:VmMarkStepMinutes = 10
 $script:VmCaptureStepMinutes = 50
+# Noemt de configuratie een wachttijd voor sysprep (buildVm.sysprepTimeoutMinutes, -SysprepTimeoutSeconds), dan is de maximale stapduur van de
+# fase Capture die wachttijd plus deze minuten (de wachttijden die er niet bij horen staan hierboven: samen ruim onder de 30 minuten), en
+# minstens VmCaptureStepMinutes. Hetzelfde geldt voor een proef van het sysprep-lab. Een diagnose-deel (alleen lezen) krijgt hoogstens
+# VmDiagnoseStepMinutes.
+$script:VmCaptureOverheadMinutes = 30
+$script:VmDiagnoseStepMinutes = 10
 $script:VmWindowsUpdatePassMinutes = 75
 $script:VmBootProbeMinutes = 5
 $script:VmRestartWaitMinutes = 30
@@ -95,7 +101,10 @@ function New-VmBuildSession {
         [scriptblock] $Clock = { [DateTime]::UtcNow },
 
         # De diagnosemodus (buildVm.continueAfterStepFailure): na een mislukte stap gaat de build door met de volgende stappen.
-        [bool] $Diagnose = $false
+        [bool] $Diagnose = $false,
+
+        # De wachttijd op sysprep in minuten (buildVm.sysprepTimeoutMinutes); 0 als de configuratie er geen noemt.
+        [int] $SysprepTimeoutMinutes = 0
     )
 
     return [pscustomobject]@{
@@ -108,10 +117,16 @@ function New-VmBuildSession {
         Sleep = $Sleep
         Clock = $Clock
         Diagnose = $Diagnose
+        SysprepTimeoutMinutes = $SysprepTimeoutMinutes
         Counter = 0
         BootTime = ''
         VmCreatedUtc = $null
         LargestScript = 0
+        # Het resultaat van de laatste Run Command (Invoke-VmRunCommand): de stappen van het sysprep-lab lezen er de volledige uitvoer uit,
+        # ook als de stap mislukte.
+        LastRun = $null
+        # Het record van het sysprep-lab (Get-VmLabRecord); $null zolang het lab niet draaide.
+        Lab = $null
         Timings = [System.Collections.Generic.List[object]]::new()
         StepResults = [System.Collections.Generic.List[object]]::new()
         Notes = [System.Collections.Generic.List[string]]::new()
@@ -192,7 +207,9 @@ function Get-VmCaptureOutputLine {
         [AllowNull()]
         [string] $ErrorText,
 
-        [int] $MaxLines = 25
+        [int] $MaxLines = 25,
+
+        [int] $MaxLineLength = 220
     )
 
     $kept = [System.Collections.Generic.List[string]]::new()
@@ -205,7 +222,45 @@ function Get-VmCaptureOutputLine {
     foreach ($raw in ([string] $ErrorText -split "\r?\n")) {
         $kept.Add($raw)
     }
-    return @(Get-VmOutputTail -Text ($kept -join "`n") -MaxLines $MaxLines)
+    return @(Get-VmOutputTail -Text ($kept -join "`n") -MaxLines $MaxLines -MaxLineLength $MaxLineLength)
+}
+
+# De reden die Prepare-Capture.ps1 (fase Capture, ook als proef van het sysprep-lab) bij een mislukking meldt:
+# RISE-CAPTURE {"ok":false,"reason":"<code>"}, bijvoorbeeld sysprep-timeout of sysprep-failed. Alleen een code van kleine letters, cijfers en
+# streepjes telt; anders is het resultaat leeg.
+function Get-VmCaptureReason {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output
+    )
+
+    $report = Get-VmSentinel -Output $Output -Name 'CAPTURE'
+    if ($null -eq $report) {
+        return ''
+    }
+    $reason = [string] (Get-OptionalProperty -InputObject $report -Name 'reason' -Default '')
+    if ($reason -cmatch '^[a-z0-9][a-z0-9-]{0,59}$') {
+        return $reason
+    }
+    return ''
+}
+
+# De maximale stapduur van de fase Capture van Prepare-Capture.ps1 (en van de stappen van die fase): VmCaptureStepMinutes, of bij een
+# wachttijd voor sysprep in de configuratie die wachttijd plus VmCaptureOverheadMinutes als dat meer is. Zo ligt de stapduur altijd boven wat
+# het script zelf aan wachten en opruimen nodig heeft.
+function Get-VmCaptureStepMinutes {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $timeout = [int] $Session.SysprepTimeoutMinutes
+    if ($timeout -le 0) {
+        return [int] $script:VmCaptureStepMinutes
+    }
+    return [int] [math]::Max([double] $script:VmCaptureStepMinutes, [double] ($timeout + $script:VmCaptureOverheadMinutes))
 }
 
 # De regels die een script van ons als WAARSCHUWING meldt (de regel begint met WAARSCHUWING, zoals Update-Windows.ps1 en
@@ -633,6 +688,8 @@ function Invoke-VmScript {
 
     $timeout = Get-VmStepTimeoutMinutes -Session $Session -MaxMinutes $MaxMinutes -What $Label
     $result = Invoke-VmRunCommand -Session $Session -ScriptText (ConvertTo-VmRunScript -Label $Label -Line $Line) -TimeoutMinutes $timeout -Label $Label
+    # De volledige uitvoer van deze Run Command, voor de stappen van het sysprep-lab (ook als de stap hieronder mislukt).
+    $Session.LastRun = $result
     # De laatste regels van Prepare-Capture.ps1 (de fase Mark en de fase Capture) gaan in de samenvatting, ook bij succes en ook als de stap
     # mislukt.
     $markLabel = ($Label -in $script:VmMarkLabels)
@@ -692,6 +749,16 @@ function Invoke-VmScript {
         elseif ($stepFailure -and $markReason -ne '') {
             $problem += "; Prepare-Capture.ps1 (fase Mark) meldt de reden $markReason"
             $failureReason = "RISE-MARK: $markReason"
+        }
+    }
+    # De fase Capture van Prepare-Capture.ps1 (de gewone stap, als diagnose en als proef van het sysprep-lab) meldt bij een mislukking de reden:
+    # RISE-CAPTURE {"ok":false,"reason":"<code>"}, bijvoorbeeld sysprep-timeout of sysprep-failed. Die reden komt in de melding en als Reason bij
+    # de stap (Invoke-VmGuardedStep), zodat de pipeline weet waarom sysprep mislukte (Get-VmSysprepFailure).
+    if ($stepFailure -and $failureReason -eq '' -and ($Label -in 'prepare-capture', 'diagnose-prepare-capture' -or $Label.StartsWith('sysprep-lab-', [StringComparison]::Ordinal))) {
+        $captureReason = Get-VmCaptureReason -Output $result.Output
+        if ($captureReason -ne '') {
+            $problem += "; Prepare-Capture.ps1 (fase Capture) meldt de reden $captureReason"
+            $failureReason = "RISE-CAPTURE: $captureReason"
         }
     }
     if ($problem -ne '') {
@@ -1448,6 +1515,461 @@ function Invoke-VmMarkStep {
     return (-not $failed)
 }
 
+# --- Het sysprep-lab (buildVm.sysprepLab) ---
+
+# Het lab zoekt uit waarom sysprep op de bouw-VM niet klaar komt. In run 5 draaide sysprep (de taak als tijdelijk account) 1200 seconden zonder
+# de ImageState te halen (sysprep-timeout) en zonder dat er een logregel van te zien was. Het lab draait alleen in de diagnosemodus: de VM wordt
+# nooit vastgelegd (geen deallocate, geen generalize, geen imageversie, geen test-VM) en de run eindigt altijd als mislukt.
+#   - Faalt de gewone Capture met sysprep-timeout of sysprep-failed, dan eerst de diagnose-delen 1 tot en met 5 van Prepare-Capture.ps1
+#     (-Phase Diagnose -Part N, alleen lezen), dan per strategie van buildVm.sysprepLab.strategies een proef (-Phase Capture -Lab -Strategy X
+#     -WeggegooideVm -Apply), met na elke mislukte proef de delen 1, 2, 4 en 5 opnieuw. Een geslaagde proef stopt de reeks.
+#   - Met buildVm.sysprepLab.control (de controlerun) draaien alleen verify-windows-build, de herstart, de extensierondes en
+#     remove-build-account; de fase Mark en de gewone Capture vervallen en de pipeline loopt direct de strategieen af. Zo meten we of sysprep
+#     ook op een kale Windows 11-VM in deze omgeving hangt.
+# Een stap van het lab die met een afsluitcode anders dan 0 eindigt, is geen fout van de build: de pipeline noteert het en gaat door. Een fout van
+# de omgeving (de VM is weg of herstart, een Run Command die blijft hangen, de tijd van de run) breekt altijd af. De samenvatting toont alles in
+# de sectie Sysprep-diagnose (Get-VmSysprepLabSummaryLine).
+
+$script:VmLabOutputLines = 60
+$script:VmLabOutputLineLength = 300
+
+# Dezelfde stap onder een andere naam (het label van de Run Command en de naam in de tijdenlijst); de aanroep zelf blijft gelijk.
+function Copy-VmStepWithName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Step,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $copy = [ordered]@{}
+    foreach ($key in $Step.Keys) { $copy[$key] = $Step[$key] }
+    $copy['name'] = $Name
+    return $copy
+}
+
+# Het record van het lab in de sessie (Session.Lab), dat de samenvatting toont: Rows is de tabel bovenaan (strategie, uitslag, seconden,
+# reden), Sections de volledige uitvoer per diagnose-deel en per proef, in de volgorde van de run. Success is de strategie die slaagde.
+function Get-VmLabRecord {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    if ($null -eq $Session.Lab) {
+        $Session.Lab = [pscustomobject]@{
+            Control = $false
+            Trigger = ''
+            Success = ''
+            # Onwaar zolang het lab loopt; waar als het klaar is. Breekt een fout van de omgeving het lab af, dan blijft het onwaar en zegt de
+            # samenvatting dat niet alle strategieen zijn geprobeerd.
+            Done = $false
+            Rows = [System.Collections.Generic.List[object]]::new()
+            Sections = [System.Collections.Generic.List[object]]::new()
+        }
+    }
+    return $Session.Lab
+}
+
+# Is de laatste stap van de sessie een Capture die faalde met sysprep-timeout of sysprep-failed? Dan geeft deze functie de reden, de stap en de duur
+# van de Run Command; anders $null. Alleen dan start het lab (zie hierboven). De reden komt uit Invoke-VmScript (Reason RISE-CAPTURE: <code>).
+function Get-VmSysprepFailure {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $results = @($Session.StepResults)
+    if ($results.Count -eq 0) {
+        return $null
+    }
+    $last = $results[$results.Count - 1]
+    if ($last.Outcome -ne 'mislukt' -or $last.Name -cnotin 'prepare-capture', 'diagnose-prepare-capture') {
+        return $null
+    }
+    $prefix = 'RISE-CAPTURE: '
+    $reason = [string] $last.Reason
+    if ($reason -cnotin "${prefix}sysprep-timeout", "${prefix}sysprep-failed") {
+        return $null
+    }
+    $seconds = 0
+    $run = $Session.LastRun
+    if ($null -ne $run -and $run.Label -eq $last.Name) {
+        $seconds = [int] $run.Seconds
+    }
+    return [pscustomobject]@{ Step = [string] $last.Name; Reason = $reason.Substring($prefix.Length); Seconds = $seconds }
+}
+
+# Voert een stap van het lab uit (een File-stap of een PowerShell-stap) en geeft het resultaat, ook als de stap met een afsluitcode anders dan 0
+# eindigde: dan is Ok onwaar en noteert de pipeline het in plaats van de build te stoppen. Een fout van de omgeving breekt af. Het resultaat
+# heeft de volledige uitvoer die Run Command teruggaf (hoogstens de laatste 4 KB) en de duur van de Run Command in seconden.
+function Invoke-VmLabStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object] $Step,
+
+        [Parameter(Mandatory)]
+        [int] $MaxMinutes
+    )
+
+    $name = [string] $Step['name']
+    $ok = $true
+    $exitCode = '0'
+    $reason = ''
+    try {
+        [void] (Invoke-VmBuildStep -Session $Session -Step $Step -MaxMinutes $MaxMinutes)
+    }
+    catch {
+        $failure = Get-VmStepFailure -ErrorRecord $_
+        if ($null -eq $failure) {
+            throw
+        }
+        $ok = $false
+        $exitCode = $failure.ExitCode
+        $reason = $failure.Reason
+        $shown = 'geen afsluitcode'
+        if ($exitCode -ne '') { $shown = "afsluitcode $exitCode" }
+        if ($reason -ne '') { $shown = "$reason, $shown" }
+        Write-SafeLine "Stap $name is mislukt ($shown). Sysprep-lab: de pipeline noteert het en gaat door."
+    }
+    $output = ''
+    $errorText = ''
+    $seconds = 0
+    $run = $Session.LastRun
+    if ($null -ne $run -and $run.Label -eq $name) {
+        $output = [string] $run.Output
+        $errorText = [string] $run.Error
+        $seconds = [int] $run.Seconds
+    }
+    return [pscustomobject]@{ Name = $name; Ok = $ok; ExitCode = $exitCode; Reason = $reason; Seconds = $seconds; Output = $output; Error = $errorText }
+}
+
+# Het oordeel over een proef van het lab, uit de resultaatregel RISE-CAPTURE van het script: gelukt (ok waar met de ImageState van sysprep en de
+# stap zelf met afsluitcode 0), timeout (de reden sysprep-timeout) of mislukt (al het andere, ook geen resultaatregel). Reason is de reden van het
+# script, of van de stap als het script er geen meldt. Note is een opmerking als de resultaatregel de strategie niet of anders noemt dan gevraagd:
+# het oordeel blijft dan staan, want sysprep lukte of niet.
+function Get-VmLabVerdict {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output,
+
+        [Parameter(Mandatory)]
+        [bool] $StepOk,
+
+        [AllowEmptyString()]
+        [string] $StepReason = '',
+
+        [Parameter(Mandatory)]
+        [string] $Strategy
+    )
+
+    $report = Get-VmSentinel -Output $Output -Name 'CAPTURE'
+    $reason = Get-VmCaptureReason -Output $Output
+    $state = ''
+    if ($null -ne $report) {
+        $state = [string] (Get-OptionalProperty -InputObject $report -Name 'state' -Default '')
+    }
+    if ($StepOk -and $null -ne $report -and (Get-OptionalProperty -InputObject $report -Name 'ok') -eq $true -and $state -ceq $script:VmCaptureImageState) {
+        $note = ''
+        $reported = [string] (Get-OptionalProperty -InputObject $report -Name 'strategy' -Default '')
+        if ($reported -eq '') {
+            $note = 'de resultaatregel noemt de strategie niet'
+        }
+        elseif ($reported -cne $Strategy) {
+            $note = "de resultaatregel noemt de strategie $(Get-SafeName -Value $reported -MaxLength 20)"
+        }
+        return [pscustomobject]@{ Outcome = 'gelukt'; Reason = ''; Note = $note }
+    }
+    if ($reason -eq '') {
+        $reason = $StepReason
+    }
+    if ($reason -eq '') {
+        if ($null -eq $report) { $reason = 'geen resultaatregel RISE-CAPTURE' }
+        elseif (-not $StepOk) { $reason = 'de stap eindigde met een afsluitcode anders dan 0' }
+        else { $reason = 'RISE-CAPTURE zonder ok true en de ImageState van sysprep' }
+    }
+    $outcome = 'mislukt'
+    if ($reason -ceq 'sysprep-timeout' -or $reason -ceq 'RISE-CAPTURE: sysprep-timeout') {
+        $outcome = 'timeout'
+    }
+    return [pscustomobject]@{ Outcome = $outcome; Reason = $reason; Note = '' }
+}
+
+# Een rij van de tabel bovenaan de sectie Sysprep-diagnose.
+function Add-VmLabRow {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [string] $Strategy,
+
+        [Parameter(Mandatory)]
+        [string] $Outcome,
+
+        [Parameter(Mandatory)]
+        [int] $Seconds,
+
+        [AllowEmptyString()]
+        [string] $Reason = ''
+    )
+
+    $record = Get-VmLabRecord -Session $Session
+    $record.Rows.Add([pscustomobject]@{ Strategy = $Strategy; Outcome = $Outcome; Seconds = $Seconds; Reason = $Reason })
+}
+
+# Een blok met de volledige uitvoer (hoogstens 60 regels, alleen ASCII, zonder ID's) van een diagnose-deel of een proef.
+function Add-VmLabSection {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [string] $Title,
+
+        [Parameter(Mandatory)]
+        [object] $Result
+    )
+
+    $record = Get-VmLabRecord -Session $Session
+    $lines = @(Get-VmCaptureOutputLine -Output $Result.Output -ErrorText $Result.Error -MaxLines $script:VmLabOutputLines -MaxLineLength $script:VmLabOutputLineLength)
+    $heading = $Title
+    if (-not $Result.Ok) {
+        $code = 'zonder afsluitcode'
+        if ($Result.ExitCode -ne '') { $code = "afsluitcode $($Result.ExitCode)" }
+        $heading = "${Title}: stap mislukt ($code)"
+    }
+    $record.Sections.Add([pscustomobject]@{ Title = $heading; Lines = @($lines) })
+}
+
+# De diagnose-delen van Prepare-Capture.ps1 (-Phase Diagnose -Part N, alleen lezen), elk met een eigen File-stap en PowerShell-stap. After is
+# leeg voor de eerste ronde (na de gewone Capture) en anders de naam van de proef waarna de delen draaien: de stappen krijgen dan een
+# achtervoegsel, zodat de namen in de tijdenlijst uniek blijven.
+function Invoke-VmSysprepDiagnose {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object] $Lab,
+
+        [Parameter(Mandatory)]
+        [int[]] $Part,
+
+        [AllowEmptyString()]
+        [string] $After = ''
+    )
+
+    foreach ($number in $Part) {
+        $pair = @($Lab.DiagnoseSteps | Where-Object { $_.Part -eq $number }) | Select-Object -First 1
+        if ($null -eq $pair) {
+            throw "Het sysprep-lab heeft geen diagnose-deel $number."
+        }
+        $fileStep = $pair.Steps[0]
+        $scriptStep = $pair.Steps[1]
+        $title = "Diagnose deel $number, na de gewone Capture"
+        if ($After -ne '') {
+            $fileStep = Copy-VmStepWithName -Step $fileStep -Name "$($fileStep['name']), na $After"
+            $scriptStep = Copy-VmStepWithName -Step $scriptStep -Name "$($scriptStep['name']), na $After"
+            $title = "Diagnose deel $number, na de proef $After"
+        }
+        $file = Invoke-VmLabStep -Session $Session -Step $fileStep -MaxMinutes $script:VmFileStepMinutes
+        if (-not $file.Ok) {
+            Add-VmLabSection -Session $Session -Title "$title (het script kon niet worden opgehaald)" -Result $file
+            continue
+        }
+        $result = Invoke-VmLabStep -Session $Session -Step $scriptStep -MaxMinutes $script:VmDiagnoseStepMinutes
+        Add-VmLabSection -Session $Session -Title $title -Result $result
+    }
+}
+
+# Een proef van het lab: de strategie draait met -Lab en -WeggegooideVm. Geeft het oordeel (Get-VmLabVerdict). De proef staat als rij in de tabel
+# en met haar volledige uitvoer in de sectie.
+function Invoke-VmSysprepLabAttempt {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object] $Lab,
+
+        [Parameter(Mandatory)]
+        [object] $Attempt
+    )
+
+    $strategy = [string] $Attempt.Strategy
+    Write-SafeLine "Sysprep-lab: proef met strategie $strategy (hoogstens $($Lab.TimeoutMinutes) minuten)."
+    $file = Invoke-VmLabStep -Session $Session -Step $Attempt.Steps[0] -MaxMinutes $script:VmFileStepMinutes
+    if (-not $file.Ok) {
+        Add-VmLabRow -Session $Session -Strategy $strategy -Outcome 'mislukt' -Seconds 0 -Reason 'het script kon niet worden opgehaald'
+        Add-VmLabSection -Session $Session -Title "Proef $strategy (het script kon niet worden opgehaald)" -Result $file
+        Write-SafeLine "Sysprep-lab: strategie ${strategy}: het script kon niet worden opgehaald."
+        return [pscustomobject]@{ Outcome = 'mislukt'; Reason = 'het script kon niet worden opgehaald'; Note = '' }
+    }
+    $run = Invoke-VmLabStep -Session $Session -Step $Attempt.Steps[1] -MaxMinutes ($Lab.TimeoutMinutes + $script:VmCaptureOverheadMinutes)
+    $verdict = Get-VmLabVerdict -Output $run.Output -StepOk $run.Ok -StepReason $run.Reason -Strategy $strategy
+    $remark = $verdict.Reason
+    if ($verdict.Note -ne '') {
+        if ($remark -ne '') { $remark += '; ' }
+        $remark += $verdict.Note
+    }
+    Add-VmLabRow -Session $Session -Strategy $strategy -Outcome $verdict.Outcome -Seconds $run.Seconds -Reason $remark
+    Add-VmLabSection -Session $Session -Title "Proef $strategy ($($verdict.Outcome), $($run.Seconds) seconden)" -Result $run
+    $because = ''
+    if ($verdict.Reason -ne '') { $because = " ($($verdict.Reason))" }
+    Write-SafeLine "Sysprep-lab: strategie ${strategy}: $($verdict.Outcome) na $($run.Seconds) seconden$because."
+    return $verdict
+}
+
+# Het lab zelf: de diagnose-delen (behalve in de controlerun, die geen gewone Capture heeft), dan de strategieen in de volgorde van de
+# configuratie tot er een slaagt. Na elke mislukte proef de delen 1, 2, 4 en 5. CaptureFailure is wat Get-VmSysprepFailure van de gewone Capture
+# gaf; het komt als eerste rij in de tabel.
+function Invoke-VmSysprepLab {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object] $Lab,
+
+        [Parameter(Mandatory)]
+        [string] $Trigger,
+
+        [AllowNull()]
+        [object] $CaptureFailure = $null,
+
+        [switch] $SkipFirstDiagnose
+    )
+
+    $record = Get-VmLabRecord -Session $Session
+    $record.Control = [bool] $Lab.Control
+    $record.Trigger = $Trigger
+    $Session.Notes.Add("Sysprep-lab (buildVm.sysprepLab): $Trigger")
+    Write-SafeLine "Sysprep-lab: $Trigger"
+    if ($null -ne $CaptureFailure) {
+        $outcome = 'mislukt'
+        if ($CaptureFailure.Reason -ceq 'sysprep-timeout') { $outcome = 'timeout' }
+        Add-VmLabRow -Session $Session -Strategy 'gewoon (volle keten)' -Outcome $outcome -Seconds $CaptureFailure.Seconds -Reason $CaptureFailure.Reason
+    }
+    if (-not $SkipFirstDiagnose) {
+        Invoke-VmSysprepDiagnose -Session $Session -Lab $Lab -Part 1, 2, 3, 4, 5
+    }
+    foreach ($attempt in @($Lab.AttemptSteps)) {
+        $verdict = Invoke-VmSysprepLabAttempt -Session $Session -Lab $Lab -Attempt $attempt
+        if ($verdict.Outcome -eq 'gelukt') {
+            $record.Success = [string] $attempt.Strategy
+            Write-SafeLine "Sysprep-lab: sysprep lukte met strategie $($attempt.Strategy). De pipeline legt de VM niet vast (diagnose) en de run eindigt als mislukt."
+            break
+        }
+        Invoke-VmSysprepDiagnose -Session $Session -Lab $Lab -Part 1, 2, 4, 5 -After (Get-SysprepLabSlug -Strategy ([string] $attempt.Strategy))
+    }
+    $text = 'sysprep lukte met geen enkele strategie van het lab.'
+    if ($record.Success -ne '') { $text = "sysprep lukte met strategie $($record.Success)." }
+    $record.Done = $true
+    $Session.Notes.Add("Sysprep-lab: $(@($record.Rows | Where-Object { $_.Strategy -ne 'gewoon (volle keten)' }).Count) proef/proeven; $text (zie de sectie Sysprep-diagnose).")
+}
+
+# De controlerun (buildVm.sysprepLab.control): na de bouwstap verify-windows-build alleen de herstart, de extensierondes en remove-build-account,
+# dan direct de strategieen van het lab. Zonder fase Mark en zonder gewone Capture: de VM is kaal, er staat niets van RISE op.
+function Invoke-VmLabControl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object[]] $CaptureStep,
+
+        [Parameter(Mandatory)]
+        [object] $Lab
+    )
+
+    Write-SafeLine 'Controlerun (buildVm.sysprepLab.control): de bouwstappen zijn overgeslagen (alleen verify-windows-build draaide), er is geen fase Mark en geen gewone Capture. De pipeline herstart de VM, ruimt de extensies en het bouwaccount op en loopt dan de strategieen van het lab af.'
+    Invoke-VmRestartBeforeCapture -Session $Session
+    Wait-VmMinimumAge -Session $Session
+    [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-voor-sysprep' -Clock $Session.Clock -Action {
+            Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
+        })
+    foreach ($step in @($CaptureStep | Where-Object { [string] $_['name'] -eq 'remove-build-account' })) {
+        [void] (Invoke-VmGuardedStep -Session $Session -Step $step -MaxMinutes (Get-VmCaptureStepMinutes -Session $Session) -NoContinue:(-not $Session.Diagnose))
+    }
+    $trigger = "controlerun op een kale VM (alleen verify-windows-build; geen fase Mark en geen gewone Capture): de strategieen $($Lab.Strategies -join ', ') van $($Lab.TimeoutMinutes) minuten, met na elke mislukte proef de diagnose-delen 1, 2, 4 en 5. Doel: meten of sysprep ook op een kale Windows 11-VM in deze omgeving hangt."
+    Invoke-VmSysprepLab -Session $Session -Lab $Lab -Trigger $trigger -SkipFirstDiagnose
+}
+
+# De sectie Sysprep-diagnose van de samenvatting, uit het record van het lab (Facts.SysprepLab): bovenaan de tabel (strategie, uitslag,
+# seconden, reden), dan wat slaagde, en per diagnose-deel en per proef de volledige uitvoer (hoogstens 60 regels, alleen ASCII, zonder ID's;
+# Add-VmLabSection). Zonder record (het lab draaide niet) geeft ze niets.
+function Get-VmSysprepLabSummaryLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Lab
+    )
+
+    if ($null -eq $Lab) {
+        return @()
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('')
+    $lines.Add('### Sysprep-diagnose')
+    $lines.Add('')
+    if ($Lab.Trigger -ne '') {
+        $lines.Add("Aanleiding: $($Lab.Trigger)")
+        $lines.Add('')
+    }
+    $lines.Add('| Strategie | Uitslag | Seconden | Reden |')
+    $lines.Add('|---|---|---|---|')
+    $rows = @($Lab.Rows)
+    if ($rows.Count -eq 0) {
+        $lines.Add('| (nog geen proef uitgevoerd) | - | - | - |')
+    }
+    foreach ($row in $rows) {
+        $reason = [string] $row.Reason
+        if ($reason -eq '') { $reason = '-' }
+        $lines.Add("| $($row.Strategy) | $($row.Outcome) | $($row.Seconds) | $reason |")
+    }
+    $lines.Add('')
+    if ($Lab.Success -ne '') {
+        $lines.Add("**Sysprep lukte met strategie $($Lab.Success).** De pipeline legt de VM in de diagnosemodus niet vast: er is geen imageversie gemaakt.")
+    }
+    elseif (-not $Lab.Done) {
+        $lines.Add('**Het lab is onderbroken door een fout van de omgeving: niet alle strategieen zijn geprobeerd.** De fout staat bovenaan deze samenvatting.')
+    }
+    else {
+        $lines.Add('**Sysprep lukte met geen enkele strategie van het lab.**')
+    }
+    foreach ($section in @($Lab.Sections)) {
+        $lines.Add('')
+        $lines.Add("#### $($section.Title)")
+        $lines.Add('')
+        $output = @($section.Lines)
+        if ($output.Count -eq 0) {
+            $lines.Add('    (geen uitvoer)')
+        }
+        foreach ($line in $output) {
+            $lines.Add("    $line")
+        }
+    }
+    return @($lines)
+}
+
+# --- Einde van het sysprep-lab ---
+
 # De diagnosemodus na een mislukte stap (buildVm.continueAfterStepFailure): de pipeline draait de fase Mark, herstart de VM zoals bij het
 # vastleggen (alleen als de fase Mark slaagde) en draait nog de stap rond het bouwaccount en de fase Capture van Prepare-Capture (met de
 # labels diagnose-...), om te zien of sysprep als tijdelijk account werkt, en legt daarna niets vast: geen deallocate, geen generalize, geen
@@ -1463,7 +1985,11 @@ function Invoke-VmDiagnoseCapture {
         [object[]] $CaptureStep,
 
         [AllowEmptyCollection()]
-        [object[]] $MarkStep = @()
+        [object[]] $MarkStep = @(),
+
+        # Het sysprep-lab (Parameters.LabSteps); $null zonder lab.
+        [AllowNull()]
+        [object] $Lab = $null
     )
 
     Write-SafeLine 'Diagnose: er is een stap mislukt. De pipeline draait de fase Mark, herstart de VM en draait nog de stap rond het bouwaccount en Prepare-Capture om te zien of sysprep werkt, maar legt niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM.'
@@ -1475,13 +2001,14 @@ function Invoke-VmDiagnoseCapture {
     [void] (Invoke-TimedStep -Steps $Session.Timings -Name 'extensies-voor-sysprep' -Clock $Session.Clock -Action {
             Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
         })
-    Invoke-VmDiagnoseCaptureStep -Session $Session -CaptureStep $CaptureStep
+    Invoke-VmDiagnoseCaptureStep -Session $Session -CaptureStep $CaptureStep -Lab $Lab
 }
 
 # De stappen van de fase Capture als diagnose (labels diagnose-...), gevolgd door de controle van het resultaat van Prepare-Capture en de
 # controle van de extensies (alleen lezen). Ze legt niets vast. Een stap die met een afsluitcode faalt, komt als mislukt in de sessie
 # (Invoke-VmGuardedStep) en stopt de diagnose niet. Dit is het tweede deel van Invoke-VmDiagnoseCapture, en wat Invoke-VmCapture draait
-# voor de stappen die na een mislukte stap van de vastlegfase nog komen.
+# voor de stappen die na een mislukte stap van de vastlegfase nog komen. Faalt de laatste stap met sysprep-timeout of sysprep-failed en heeft de
+# configuratie een sysprep-lab (Lab), dan draait daarna het lab (Invoke-VmSysprepLab).
 function Invoke-VmDiagnoseCaptureStep {
     [CmdletBinding()]
     param(
@@ -1489,13 +2016,18 @@ function Invoke-VmDiagnoseCaptureStep {
         [object] $Session,
 
         [AllowEmptyCollection()]
-        [object[]] $CaptureStep = @()
+        [object[]] $CaptureStep = @(),
+
+        [AllowNull()]
+        [object] $Lab = $null
     )
 
     $answer = $null
     foreach ($step in $CaptureStep) {
-        $answer = Invoke-VmGuardedStep -Session $Session -Step (ConvertTo-VmDiagnoseStep -Step $step) -MaxMinutes $script:VmCaptureStepMinutes
+        $answer = Invoke-VmGuardedStep -Session $Session -Step (ConvertTo-VmDiagnoseStep -Step $step) -MaxMinutes (Get-VmCaptureStepMinutes -Session $Session)
     }
+    # Voor de controles hieronder: die voegen zelf stappen toe aan de sessie.
+    $sysprepFailure = Get-VmSysprepFailure -Session $Session
     if ($null -ne $answer) {
         if (Test-VmCaptureReport -Output $answer.Output) {
             Write-SafeLine "Diagnose: sysprep klaar, de VM meldt $($script:VmCaptureImageState)."
@@ -1513,6 +2045,10 @@ function Invoke-VmDiagnoseCaptureStep {
     catch {
         $Session.StepResults.Add([pscustomobject]@{ Name = 'extensies-na-prepare-capture'; Outcome = 'mislukt'; ExitCode = ''; Reason = ''; AfterFailure = $true; Tail = @(Get-ShortText -Text $_.Exception.Message -MaxLength 220) })
         Write-SafeLine "Diagnose: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)"
+    }
+    if ($null -ne $Lab -and $null -ne $sysprepFailure) {
+        $trigger = "de gewone Capture faalde met $($sysprepFailure.Reason) (stap $($sysprepFailure.Step), $($sysprepFailure.Seconds) seconden). De pipeline draait eerst de diagnose-delen 1 tot en met 5 en daarna de strategieen $($Lab.Strategies -join ', ') van $($Lab.TimeoutMinutes) minuten, met na elke mislukte proef de delen 1, 2, 4 en 5. Er komt geen imageversie en geen test-VM."
+        Invoke-VmSysprepLab -Session $Session -Lab $Lab -Trigger $trigger -CaptureFailure $sysprepFailure
     }
 }
 
@@ -1543,7 +2079,11 @@ function Invoke-VmCapture {
         [object[]] $CaptureStep,
 
         [AllowEmptyCollection()]
-        [object[]] $MarkStep = @()
+        [object[]] $MarkStep = @(),
+
+        # Het sysprep-lab (Parameters.LabSteps); $null zonder lab. Alleen in de diagnosemodus, want de proeven leggen niets vast.
+        [AllowNull()]
+        [object] $Lab = $null
     )
 
     $marked = Invoke-VmMarkStep -Session $Session -MarkStep $MarkStep
@@ -1555,16 +2095,16 @@ function Invoke-VmCapture {
             Remove-VmForeignExtension -Session $Session -Stage 'voor sysprep' -FolderCheck fail
         })
     if (-not $marked) {
-        Invoke-VmDiagnoseCaptureStep -Session $Session -CaptureStep $CaptureStep
+        Invoke-VmDiagnoseCaptureStep -Session $Session -CaptureStep $CaptureStep -Lab $Lab
         return
     }
     $answer = $null
     $steps = @($CaptureStep)
     for ($index = 0; $index -lt $steps.Count; $index++) {
-        $answer = Invoke-VmGuardedStep -Session $Session -Step $steps[$index] -MaxMinutes $script:VmCaptureStepMinutes -NoContinue:(-not $Session.Diagnose)
+        $answer = Invoke-VmGuardedStep -Session $Session -Step $steps[$index] -MaxMinutes (Get-VmCaptureStepMinutes -Session $Session) -NoContinue:(-not $Session.Diagnose)
         if ($null -eq $answer) {
             Write-SafeLine "Diagnose: de stap $($steps[$index]['name']) van de vastlegfase is mislukt. De pipeline draait de overige stappen van deze fase als diagnose (labels diagnose-...), maar legt niets vast: geen deallocate, geen generalize, geen imageversie en geen test-VM."
-            Invoke-VmDiagnoseCaptureStep -Session $Session -CaptureStep @($steps | Select-Object -Skip ($index + 1))
+            Invoke-VmDiagnoseCaptureStep -Session $Session -CaptureStep @($steps | Select-Object -Skip ($index + 1)) -Lab $Lab
             return
         }
     }
@@ -1928,8 +2468,8 @@ function Get-MarketplaceImageVersion {
 
 # Maakt de bouw-VM, voert de stappen uit, legt de VM vast in de galleries en verwijdert de VM weer (ook na een fout). Facts is de
 # lijst met feiten voor de samenvatting van de orchestrator; deze functie vult SourceExactVersion, BuildStarted, RunState, RunSubState,
-# DurationMinutes, BuildNetworkMinutes, BuildSteps, BuildNotes, StepResults, Measured, MarkOutput, CaptureOutput, Warnings en Versions. Het resultaat
-# is de lijst met versies, per gallery.
+# DurationMinutes, BuildNetworkMinutes, BuildSteps, BuildNotes, StepResults, Measured, MarkOutput, CaptureOutput, SysprepLab (het record van het
+# sysprep-lab, $null als het niet draaide), Warnings en Versions. Het resultaat is de lijst met versies, per gallery.
 function Invoke-VmImageBuild {
     [CmdletBinding()]
     param(
@@ -1974,13 +2514,22 @@ function Invoke-VmImageBuild {
 
     $started = & $clock
     $diagnose = ((Get-OptionalProperty -InputObject $config.buildVm -Name 'continueAfterStepFailure' -Default $false) -eq $true)
+    # De wachttijd op sysprep en het sysprep-lab (buildVm.sysprepTimeoutMinutes en buildVm.sysprepLab, zie New-ImageBuildParameters).
+    $sysprepMinutes = 0
+    $configuredMinutes = Get-OptionalProperty -InputObject $Parameters -Name 'SysprepTimeoutMinutes'
+    if ($null -ne $configuredMinutes) { $sysprepMinutes = [int] $configuredMinutes }
+    $lab = Get-OptionalProperty -InputObject $Parameters -Name 'LabSteps'
+    $control = ($null -ne $lab -and $lab.Control -eq $true)
     $session = New-VmBuildSession -ResourceGroup $group -VmName $vmName -Location $Parameters.Location -WorkDirectory $Context.WorkDirectory `
         -BuildDeadlineUtc $started.AddMinutes($Parameters.BuildTimeoutMinutes) -BuildTimeoutMinutes $Parameters.BuildTimeoutMinutes `
-        -Sleep $Context.Sleep -Clock $clock -Diagnose $diagnose
+        -Sleep $Context.Sleep -Clock $clock -Diagnose $diagnose -SysprepTimeoutMinutes $sysprepMinutes
     $Facts.BuildStarted = $true
     if ($diagnose) {
         $session.Notes.Add('Diagnosemodus (buildVm.continueAfterStepFailure): een stap die mislukt, stopt de build niet. Er komt dan nooit een imageversie en nooit een test-VM.')
         Write-SafeLine 'Diagnosemodus aan (buildVm.continueAfterStepFailure): een mislukte stap stopt de build niet; er komt dan geen imageversie en geen test-VM.'
+    }
+    if ($sysprepMinutes -gt 0) {
+        $session.Notes.Add("Sysprep wacht hoogstens $sysprepMinutes minuten (buildVm.sysprepTimeoutMinutes); de stap prepare-capture krijgt hoogstens $(Get-VmCaptureStepMinutes -Session $session) minuten.")
     }
     $versionSink = [System.Collections.Generic.List[object]]::new()
     try {
@@ -2005,7 +2554,14 @@ function Invoke-VmImageBuild {
             Get-VmBootTime -Session $session
         }
 
-        foreach ($step in @($Parameters.Steps)) {
+        # De controlerun van het sysprep-lab slaat alle bouwstappen over behalve verify-windows-build: de VM blijft kaal.
+        $buildSteps = @($Parameters.Steps)
+        if ($control) {
+            $buildSteps = @($buildSteps | Where-Object { [string] $_['name'] -eq 'verify-windows-build' })
+            $session.Notes.Add('Controlerun (buildVm.sysprepLab.control): alle bouwstappen zijn overgeslagen behalve verify-windows-build; ook de fase Mark en de gewone Capture vervallen.')
+            Write-SafeLine "Controlerun (buildVm.sysprepLab.control): de bouwstappen zijn overgeslagen; alleen $((@($buildSteps | ForEach-Object { [string] $_['name'] }) -join ', ')) draait."
+        }
+        foreach ($step in $buildSteps) {
             $Facts.RunSubState = [string] $step['name']
             if ([string] $step['name'] -eq 'file-install-payload') {
                 [void] (Invoke-TimedStep -Steps $session.Timings -Name 'extensies-voor-de-pakketten' -Clock $clock -Action {
@@ -2016,21 +2572,34 @@ function Invoke-VmImageBuild {
         }
 
         $failedSteps = @($session.StepResults | Where-Object { $_.Outcome -eq 'mislukt' })
-        if ($failedSteps.Count -gt 0) {
+        if ($control) {
+            $Facts.RunSubState = 'sysprep-lab (controle)'
+            Invoke-VmLabControl -Session $session -CaptureStep @($Parameters.CaptureSteps) -Lab $lab
+        }
+        elseif ($failedSteps.Count -gt 0) {
             # Alleen in de diagnosemodus: anders had de eerste mislukte stap de build al gestopt.
             $Facts.RunSubState = 'diagnose'
-            Invoke-VmDiagnoseCapture -Session $session -CaptureStep @($Parameters.CaptureSteps) -MarkStep @($Parameters.MarkSteps)
+            Invoke-VmDiagnoseCapture -Session $session -CaptureStep @($Parameters.CaptureSteps) -MarkStep @($Parameters.MarkSteps) -Lab $lab
         }
         else {
             $Facts.RunSubState = 'vastleggen'
-            Invoke-VmCapture -Session $session -CaptureStep @($Parameters.CaptureSteps) -MarkStep @($Parameters.MarkSteps)
+            Invoke-VmCapture -Session $session -CaptureStep @($Parameters.CaptureSteps) -MarkStep @($Parameters.MarkSteps) -Lab $lab
         }
         # In de diagnosemodus legt Invoke-VmCapture niets vast als een stap van de vastlegfase mislukte; de run mislukt dan met alle
-        # mislukte stappen, net als na een mislukte stap eerder in de build.
+        # mislukte stappen, net als na een mislukte stap eerder in de build. Heeft het sysprep-lab gedraaid, dan mislukt de run altijd, ook als
+        # er geen stap mislukte (een geslaagde proef van het lab of de controlerun): de VM is dan wel door sysprep gehaald maar nooit vastgelegd.
         $failedSteps = @($session.StepResults | Where-Object { $_.Outcome -eq 'mislukt' })
-        if ($failedSteps.Count -gt 0) {
+        if ($failedSteps.Count -gt 0 -or $null -ne $session.Lab) {
             $Facts.RunSubState = 'diagnose'
-            throw "De build mislukte in $($failedSteps.Count) stap(pen): $((@($failedSteps | ForEach-Object { $_.Name }) -join ', ')). Er is geen imageversie gemaakt en er komt geen test-VM (diagnosemodus, buildVm.continueAfterStepFailure)."
+            $labText = ''
+            if ($null -ne $session.Lab) {
+                if ($session.Lab.Success -ne '') { $labText = " Sysprep lukte met strategie $($session.Lab.Success) (sysprep-lab)." }
+                else { $labText = ' Sysprep lukte met geen enkele strategie van het sysprep-lab.' }
+            }
+            if ($failedSteps.Count -gt 0) {
+                throw "De build mislukte in $($failedSteps.Count) stap(pen): $((@($failedSteps | ForEach-Object { $_.Name }) -join ', ')). Er is geen imageversie gemaakt en er komt geen test-VM (diagnosemodus, buildVm.continueAfterStepFailure).$labText"
+            }
+            throw "De build is een diagnoserun van het sysprep-lab (buildVm.sysprepLab) en mislukt altijd.$labText Er is geen imageversie gemaakt en er komt geen test-VM (diagnosemodus, buildVm.continueAfterStepFailure)."
         }
         $Facts.RunSubState = 'versies in de galleries'
         [void] (New-VmImageVersion -Session $session -Parameters $Parameters -ImageDefinition $config.imageDefinition `
@@ -2049,6 +2618,7 @@ function Invoke-VmImageBuild {
         $Facts.Measured = @($session.Measured)
         $Facts.MarkOutput = @($session.MarkOutput)
         $Facts.CaptureOutput = @($session.CaptureOutput)
+        $Facts.SysprepLab = $session.Lab
         $session.Notes.Add("Run Commands: $($session.Counter), elk na het lezen verwijderd; het grootste script was $($session.LargestScript) tekens.")
         $Facts.BuildNotes = @($session.Notes)
         $Facts.Warnings = @($Facts.Warnings) + @($session.Warnings)

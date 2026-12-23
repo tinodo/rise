@@ -14,8 +14,14 @@
   "buildVm": {
     "size": "Standard_D4ds_v5",
     "osDiskSizeGB": 128,
-    "buildTimeoutMinutes": 90,
-    "continueAfterStepFailure": true
+    "buildTimeoutMinutes": 120,
+    "continueAfterStepFailure": true,
+    "sysprepTimeoutMinutes": 8,
+    "sysprepLab": {
+      "control": false,
+      "strategies": ["AccountXaml", "System"],
+      "timeoutMinutes": 8
+    }
   },
   "galleries": [
     {
