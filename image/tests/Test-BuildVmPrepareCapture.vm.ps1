@@ -2630,9 +2630,9 @@ try {
         $brokenRun = Invoke-DiagnoseRun (New-Case 'diagnose-6-kapot') $broken 6
         Assert-Equal 0 $brokenRun.Exit ('bronnen die niet te lezen zijn stoppen deel 6 niet: ' + $brokenRun.Text)
         Assert-Equal 'RISE-DIAGNOSE {"ok":true,"part":6}' $brokenRun.Last 'de resultaatregel'
-        foreach ($pattern in 'TAAKINFO: niet te lezen \(RuntimeException\)', 'RECHTEN: niet te lezen \(RuntimeException\)', 'ADMINS: niet te lezen \(RuntimeException\)', 'AUDIT Logon: niet te lezen \(RuntimeException\)', 'SEC: niet te lezen \(RuntimeException\)',
-            'Win32_DeviceGuard: niet te lezen \(RuntimeException\)', 'TAAKEV: niet te lezen \(RuntimeException\)') {
-            Assert-True ($brokenRun.Text -match $pattern) ('de reden staat erbij: ' + $pattern)
+        foreach ($pattern in 'TAAKINFO: niet te lezen \(RuntimeException: Taakplanner kapot\)', 'RECHTEN: niet te lezen \(RuntimeException: secedit kapot\)', 'ADMINS: niet te lezen \(RuntimeException: net kapot\)', 'AUDIT Logon: niet te lezen \(RuntimeException: auditpol kapot\)', 'SEC: niet te lezen \(RuntimeException: Security-logboek kapot\)',
+            'Win32_DeviceGuard: niet te lezen \(RuntimeException: WMI kapot\)', 'TAAKEV: niet te lezen \(RuntimeException: logboek kapot\)') {
+            Assert-True ($brokenRun.Text -match $pattern) ('de reden staat erbij, met het type en de melding: ' + $pattern)
         }
         Assert-True ($brokenRun.Text -match 'LSA: DisableDomainCreds=afwezig') 'de registerwaarden zijn er wel'
 

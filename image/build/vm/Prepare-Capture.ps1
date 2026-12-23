@@ -211,7 +211,7 @@ $script:LogonUsers = $null
 $script:ProcessStrategies = @('StartProcess', 'StartProcessBuiltinAdmin')
 $script:BuiltinStrategies = @('TaskBuiltinAdmin', 'StartProcessBuiltinAdmin')
 $script:TaskEventLogName = 'Microsoft-Windows-TaskScheduler/Operational'
-$script:AuditLogonSubcategory = '{0CCE9215-69AE-11D9-BED3-505054503030}'
+$script:AuditLogonSubcategory = 'Logon'
 $script:LogonDiagBudget = 1600
 $script:LogonRights = @('SeBatchLogonRight', 'SeDenyBatchLogonRight', 'SeInteractiveLogonRight', 'SeDenyInteractiveLogonRight', 'SeNetworkLogonRight')
 $script:SchtasksFields = @('Status', 'Last Run Time', 'Last Result', 'Logon Mode', 'Run As User', 'Schedule Type', 'Scheduled Task State')
@@ -747,17 +747,16 @@ function New-DefaultProvider {
         if ($sorted.Count -gt [int] $Max) { $sorted = @($sorted[0..([int] $Max - 1)]) }
         return , $sorted
     }
-    # De controle op aanmeldingen (auditpol, subcategorie Logon, op GUID want de naam is per taal anders). Success en Failure zijn $null als de tekst niet
-    # te lezen is (alleen Engelse tekst wordt herkend); Text is de tekst van Windows.
+    # De controle op aanmeldingen (auditpol, subcategorie Logon, op naam: die is per taal anders, dus op een VM die niet Engels is geeft auditpol een fout en staat er
+    # dat het niet te lezen is). Success en Failure zijn $null als de tekst niet te lezen is (alleen Engelse tekst wordt herkend); Text is de tekst van Windows.
     $p['GetAuditLogon'] = {
         $run = Invoke-NativeText (Join-Path $env:WINDIR 'System32\auditpol.exe') ('/get /subcategory:"' + $script:AuditLogonSubcategory + '" /r')
         if ($run.ExitCode -ne 0) { throw ('auditpol /get mislukte (afsluitcode ' + $run.ExitCode + ')') }
         $text = ''
         foreach ($line in ($run.Text -split "`r?`n")) {
-            if ($line.IndexOf($script:AuditLogonSubcategory, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                $fields = @($line.Split(','))
-                if ($fields.Count -ge 5) { $text = ([string] $fields[4]).Trim() }
-            }
+            $fields = @($line.Split(','))
+            # De gegevensregel van /r heeft de naam van de subcategorie als derde veld en de instelling als vijfde; de kopregel heeft Subcategory als derde veld.
+            if ($fields.Count -ge 5 -and ([string] $fields[2]).Trim() -ieq $script:AuditLogonSubcategory) { $text = ([string] $fields[4]).Trim() }
         }
         $success = $null
         $failure = $null
@@ -1505,6 +1504,16 @@ function Get-ExceptionText {
     return $text
 }
 
+# De reden van een fout bij de aanmelding en de logboeken in de uitvoer: het type en de melding (ASCII, hoogstens 80 tekens), zodat er bijvoorbeeld staat dat
+# secedit /export mislukte en met welke afsluitcode, en niet alleen RuntimeException.
+function Get-ReasonText {
+    param($ErrorRecord)
+    $type = Get-ExceptionText $ErrorRecord
+    $message = ConvertTo-DiagText -Text ([string] $ErrorRecord.Exception.Message) -MaxLength 80 -Collapse
+    if ($message -eq '') { return $type }
+    return ($type + ': ' + $message)
+}
+
 # De volledige tekst van een fout voor de uitvoer: van elke uitzondering in de keten (hoogstens vier) het type en de melding, en bij een Win32Exception de
 # NativeErrorCode (740 is een elevatiefout). Dit is voor de fout van Start-Process in de strategieen StartProcess en StartProcessBuiltinAdmin.
 function Get-FullExceptionText {
@@ -1935,7 +1944,7 @@ function Get-SchtasksItem {
             [void] $items.Add((New-FixedItem ('SCHTASKS ' + ($parts -join '; '))))
         }
     }
-    catch { [void] $items.Add((New-FixedItem ('SCHTASKS: niet te lezen (' + (Get-ExceptionText $_) + ')'))) }
+    catch { [void] $items.Add((New-FixedItem ('SCHTASKS: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
     return , $items.ToArray()
 }
 
@@ -1955,7 +1964,7 @@ function Get-TaskDetailItem {
             foreach ($item in (Get-SchtasksItem -P $P)) { [void] $items.Add($item) }
         }
     }
-    catch { [void] $items.Add((New-FixedItem ('TAAKINFO: niet te lezen (' + (Get-ExceptionText $_) + ')'))) }
+    catch { [void] $items.Add((New-FixedItem ('TAAKINFO: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
     return , $items.ToArray()
 }
 
@@ -1975,7 +1984,7 @@ function Get-AccountFlagItem {
             [void] $items.Add((New-FixedItem $text))
         }
     }
-    catch { [void] $items.Add((New-FixedItem ('ACCOUNT: niet te lezen (' + (Get-ExceptionText $_) + ')'))) }
+    catch { [void] $items.Add((New-FixedItem ('ACCOUNT: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
     return , $items.ToArray()
 }
 
@@ -2014,7 +2023,7 @@ function Get-SecuritySettingItem {
             [void] $items.Add((New-FixedItem ('Win32_DeviceGuard: SecurityServicesConfigured=' + $configured + ' SecurityServicesRunning=' + $running + ' VirtualizationBasedSecurityStatus=' + [string] $cim.Status)))
         }
     }
-    catch { [void] $items.Add((New-FixedItem ('Win32_DeviceGuard: niet te lezen (' + (Get-ExceptionText $_) + ')'))) }
+    catch { [void] $items.Add((New-FixedItem ('Win32_DeviceGuard: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
     return , $items.ToArray()
 }
 
@@ -2042,14 +2051,14 @@ function Get-RightItem {
             [void] $items.Add((New-FixedItem ('RECHT ' + $label + ': ' + $list)))
         }
     }
-    catch { [void] $items.Add((New-FixedItem ('RECHTEN: niet te lezen (' + (Get-ExceptionText $_) + ')'))) }
+    catch { [void] $items.Add((New-FixedItem ('RECHTEN: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
     try {
         $members = ConvertTo-List (& $P['GetGroupMembers'] 'S-1-5-32-544')
         $list = '-'
         if ($members.Count -gt 0) { $list = (@($members | ForEach-Object { [string] $_ }) -join ', ') }
         [void] $items.Add((New-FixedItem ('ADMINS: ' + $list)))
     }
-    catch { [void] $items.Add((New-FixedItem ('ADMINS: niet te lezen (' + (Get-ExceptionText $_) + ')'))) }
+    catch { [void] $items.Add((New-FixedItem ('ADMINS: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
     return , $items.ToArray()
 }
 
@@ -2062,7 +2071,7 @@ function Get-AuditItem {
         if ($text -eq '') { $text = 'onbekend' }
         return , @((New-FixedItem ('AUDIT Logon: ' + $text) 120))
     }
-    catch { return , @((New-FixedItem ('AUDIT Logon: niet te lezen (' + (Get-ExceptionText $_) + ')'))) }
+    catch { return , @((New-FixedItem ('AUDIT Logon: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
 }
 
 # De laatste gebeurtenissen van de taak uit Microsoft-Windows-TaskScheduler/Operational (laatste 60 minuten, de gebeurtenissen waarvan de tekst de taaknaam
@@ -2098,7 +2107,7 @@ function Get-TaskEventItem {
             [void] $items.Add((New-DiagItem ('TAAKEV ' + (Format-Clock $event.Time) + ' ' + [string] $event.Id + ' ' + $levelText + ': ' + $text) $false))
         }
     }
-    catch { [void] $items.Add((New-FixedItem ('TAAKEV: niet te lezen (' + (Get-ExceptionText $_) + ')'))) }
+    catch { [void] $items.Add((New-FixedItem ('TAAKEV: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
     return , $items.ToArray()
 }
 
@@ -2125,7 +2134,7 @@ function Get-SecurityEventItem {
             [void] $items.Add((New-DiagItem (ConvertTo-DiagText -Text $text -MaxLength 160) $false))
         }
     }
-    catch { [void] $items.Add((New-FixedItem ('SEC: niet te lezen (' + (Get-ExceptionText $_) + ')'))) }
+    catch { [void] $items.Add((New-FixedItem ('SEC: niet te lezen (' + (Get-ReasonText $_) + ')'))) }
     return , $items.ToArray()
 }
 
@@ -2198,7 +2207,7 @@ function Enable-DiagLogging {
             Add-Line ('LOGBOEK: ' + $name + ' staat tijdelijk aan (wevtutil.exe sl ' + $name + ' /e:true); het wordt na afloop teruggezet')
         }
     }
-    catch { Add-Line ('WAARSCHUWING: het logboek van de Taakplanner aanzetten mislukte: ' + (Get-ExceptionText $_)) }
+    catch { Add-Line ('WAARSCHUWING: het logboek van de Taakplanner aanzetten mislukte: ' + (Get-ReasonText $_)) }
     try {
         $audit = & $P['GetAuditLogon']
         $text = ConvertTo-DiagText -Text ([string] $audit.Text) -MaxLength 40
@@ -2216,7 +2225,7 @@ function Enable-DiagLogging {
             Add-Line ('AUDIT: de controle op aanmelden (Logon) staat tijdelijk op Success en Failure (was ' + $text + '); ze wordt na afloop teruggezet')
         }
     }
-    catch { Add-Line ('WAARSCHUWING: de controle op aanmelden aanzetten mislukte: ' + (Get-ExceptionText $_)) }
+    catch { Add-Line ('WAARSCHUWING: de controle op aanmelden aanzetten mislukte: ' + (Get-ReasonText $_)) }
     return $state
 }
 
@@ -2229,14 +2238,14 @@ function Restore-DiagLogging {
             [void] (& $P['SetEventLogEnabled'] ([string] $State.LogName) $false)
             Add-Line ('LOGBOEK: ' + [string] $State.LogName + ' is teruggezet op uit')
         }
-        catch { Add-Line ('WAARSCHUWING: het logboek ' + [string] $State.LogName + ' terugzetten op uit mislukte: ' + (Get-ExceptionText $_)) }
+        catch { Add-Line ('WAARSCHUWING: het logboek ' + [string] $State.LogName + ' terugzetten op uit mislukte: ' + (Get-ReasonText $_)) }
     }
     if ($State.AuditChanged) {
         try {
             [void] (& $P['SetAuditLogon'] ([bool] $State.AuditSuccess) ([bool] $State.AuditFailure))
             Add-Line 'AUDIT: de controle op aanmelden (Logon) is teruggezet op de oorspronkelijke stand'
         }
-        catch { Add-Line ('WAARSCHUWING: de controle op aanmelden terugzetten mislukte: ' + (Get-ExceptionText $_)) }
+        catch { Add-Line ('WAARSCHUWING: de controle op aanmelden terugzetten mislukte: ' + (Get-ReasonText $_)) }
     }
 }
 
@@ -2272,7 +2281,7 @@ function Stop-StartedProcess {
         $code = [int] (& $P['StopSysprepProcesses'])
         Add-Line ('LAB: het gestarte sysprep-proces draaide nog en is gestopt met taskkill /F /T (afsluitcode ' + $code + ')')
     }
-    catch { Add-Line ('WAARSCHUWING: het gestarte sysprep-proces stoppen mislukte: ' + (Get-ExceptionText $_)) }
+    catch { Add-Line ('WAARSCHUWING: het gestarte sysprep-proces stoppen mislukte: ' + (Get-ReasonText $_)) }
 }
 
 # Het meetscript van de strategie AccountXaml: de taak start dit script als het tijdelijke account (verhoogd) in plaats van sysprep zelf. Het script

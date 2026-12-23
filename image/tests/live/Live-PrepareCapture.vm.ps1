@@ -18,8 +18,12 @@ Assert-LiveEnvironment
 #      het account blijft geladen staan (zie de README), ook met S4U, en dat is een waarschuwing van het script.
 #   5. De waarneming en het laboratorium met de echte providers: het statusbestand van de wachtlus (formaat, rechten, verwijderen), het
 #      meetscript van AccountXaml als tijdelijk account (met cmd.exe in plaats van sysprep, een SystemApps-map die ontbreekt of ongeldige
-#      manifesten heeft), de strategie System (een taak als SYSTEM zonder wachtwoord), de fase Diagnose (vijf delen, alleen lezen) en de
-#      weigeringen van het laboratorium.
+#      manifesten heeft), de strategie System (een taak als SYSTEM zonder wachtwoord), de strategie StartProcess (Start-Process -Credential
+#      vanuit SYSTEM, met een foutmelding als het starten mislukt), de fase Diagnose (zes delen, alleen lezen) en de weigeringen van het
+#      laboratorium.
+#   6. De diagnose van de aanmelding met de echte providers (het ingebouwde beheerdersaccount op SID, accountvlaggen, leden van Administrators,
+#      auditpol, het Security-log, de LSA- en DeviceGuard-waarden, de gegevens van de taak) en het logboek van de Taakplanner dat tijdelijk
+#      aan gaat en daarna terug op de oorspronkelijke stand, met de gebeurtenissen van een onschuldige taak als SYSTEM.
 # De functies en de $script:-waarden komen uit het script zelf (de parser leest ze eruit), dus de toets draait de code die op de
 # VM draait. Wat hij meet, staat in de uitvoer (regels METING); de README noemt het onder 'Wat niet is gemeten'.
 $captureScript = Join-Path (Get-ImageRoot) 'build\vm\Prepare-Capture.ps1'
@@ -449,6 +453,90 @@ function Measure-SystemStrategy {
     }
 }
 
+# Meet de strategie StartProcess van het laboratorium met de echte providers StartProcessAs en GetStartedProcess en met de echte wachtlus voor een gestart proces, vanuit SYSTEM (zoals Run
+# Command): Start-Process -Credential als een nieuw tijdelijk account, met -LoadUserProfile en een verborgen venster, met cmd.exe en whoami in plaats van sysprep. Het starten mag
+# mislukken (bijvoorbeeld met de elevatiefout 740): de volledige tekst van Windows staat dan als sleutel startError. Schrijft regels RESULT <id> <sleutel>=<waarde>. Gooit nooit.
+function Measure-StartProcess {
+    param([string] $Id, [string] $Directory)
+    $AccountName = 'rise-lt-' + $Id.ToLowerInvariant()
+    $full = $env:COMPUTERNAME + '\' + $AccountName
+    $tempSecret = ''
+    function Add-Fact {
+        param([string] $Key, $Value)
+        $text = [string] $Value
+        if ($tempSecret) { $text = $text.Replace($tempSecret, '***') }
+        Write-Meting ('RESULT ' + $Id + ' ' + $Key + '=' + ($text -replace '\s+', ' '))
+    }
+    Write-Meting ('METING: [' + $Id + '] Start-Process -Credential als ' + $full + ', vanuit ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+    $script:Lines.Clear()
+    $p = New-DefaultProvider
+    $tempSecret = New-RandomPassword
+    [void] $script:Secrets.Add($tempSecret)
+    $userFile = Join-Path $Directory ($Id + '-user.csv')
+    $groupsFile = Join-Path $Directory ($Id + '-groups.csv')
+    try {
+        [void] (Remove-TempAccount -P $p)
+        $script:Lines.Clear()
+        & $p['CreateAccount'] $AccountName $tempSecret
+        $sid = [string] (& $p['GetAccount'] $AccountName).Sid
+        Add-Fact 'sid' $sid
+        $cmd = Join-Path $env:WINDIR 'System32\cmd.exe'
+        $arguments = '/c "whoami /user /fo csv /nh > ' + $userFile + ' & whoami /groups /fo csv /nh > ' + $groupsFile + '"'
+        $started = $true
+        try { [void] (& $p['StartProcessAs'] $cmd $arguments $full $tempSecret $Directory) }
+        catch { $started = $false; Add-Fact 'startError' (Get-FullExceptionText $_) }
+        Add-Fact 'started' $started
+        if ($started) {
+            $waitProvider = @{}
+            foreach ($key in $p.Keys) { $waitProvider[$key] = $p[$key] }
+            $getStarted = $p['GetStartedProcess']
+            $waitProvider['GetImageState'] = {
+                $info = & $getStarted
+                if ($null -ne $info -and [bool] $info.HasExited -and [int64] $info.ExitCode -eq 0) { return 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE' }
+                return 'IMAGE_STATE_COMPLETE'
+            }.GetNewClosure()
+            $script:LaunchKind = 'process'
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $outcome = ''
+            try { $outcome = Wait-ForSysprep -P $waitProvider } finally { $script:LaunchKind = 'task' }
+            Add-Fact 'outcome' $outcome
+            Add-Fact 'seconds' ([int] $watch.Elapsed.TotalSeconds)
+            $info = & $p['GetStartedProcess']
+            Add-Fact 'exitCode' (Get-TaskResultText $info.ExitCode)
+            foreach ($line in $script:Lines) { Write-Meting ('METING: [' + $Id + '] wachtlus: ' + $line) }
+            $script:Lines.Clear()
+            $userText = ''
+            if ([System.IO.File]::Exists($userFile)) { $userText = [System.IO.File]::ReadAllText($userFile) }
+            $groupsText = ''
+            if ([System.IO.File]::Exists($groupsFile)) { $groupsText = [System.IO.File]::ReadAllText($groupsFile) }
+            Add-Fact 'evidenceFiles' ($userText.Length -gt 0 -and $groupsText.Length -gt 0)
+            $userRows = @($userText -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | ConvertFrom-Csv -Header 'Name', 'Sid')
+            $userSid = ''
+            if ($userRows.Count -gt 0) { $userSid = [string] $userRows[0].Sid }
+            Add-Fact 'userIsAccount' ($userSid -eq $sid)
+            $groups = @($groupsText -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | ConvertFrom-Csv -Header 'Name', 'Type', 'Sid', 'Attributes')
+            Add-Fact 'highIntegrity' (@($groups | Where-Object { $_.Sid -eq 'S-1-16-12288' }).Count -gt 0)
+        }
+    }
+    catch {
+        Add-Fact 'error' (([string] $_.Exception.Message) -replace '\s+', ' ')
+    }
+    finally {
+        $codes = @()
+        try { $codes = ConvertTo-List (Remove-TempAccount -P $p) } catch { Add-Fact 'cleanupError' (([string] $_.Exception.Message) -replace '\s+', ' ') }
+        Add-Fact 'cleanupCodes' ($codes -join ',')
+        $script:Lines.Clear()
+        try {
+            $leftAccounts = 0
+            foreach ($name in (ConvertTo-List (& $p['GetRiseAccounts']))) { if ([string] $name -eq $AccountName) { $leftAccounts++ } }
+            Add-Fact 'leftAccounts' $leftAccounts
+        }
+        catch {
+            Add-Fact 'leftError' (([string] $_.Exception.Message) -replace '\s+', ' ')
+        }
+    }
+}
+
 # Draait een script als SYSTEM, zoals Run Command op de bouw-VM, met een eenmalige taak, en geeft de regels terug die het script naar
 # het uitvoerbestand schreef (de laatste is KLAAR). Een taak die niet klaar komt, wordt gestopt.
 function Invoke-AsSystem {
@@ -792,7 +880,7 @@ try {
         [void] [System.IO.Directory]::CreateDirectory($directory)
         $measured = @{}
         try {
-            $helpers = Get-FunctionText -Path $liveTestFile -Name @('Write-Meting', 'Measure-LabScript', 'Measure-SystemStrategy')
+            $helpers = Get-FunctionText -Path $liveTestFile -Name @('Write-Meting', 'Measure-LabScript', 'Measure-SystemStrategy', 'Measure-StartProcess')
             $outPath = Join-Path $directory 'out.txt'
             $text = New-Object System.Collections.Generic.List[string]
             [void] $text.Add('Set-StrictMode -Version Latest')
@@ -813,6 +901,7 @@ try {
                     ('    Measure-LabScript -Id ''L1'' -Directory ''' + $directory + ''' -WithManifests $false'),
                     ('    Measure-LabScript -Id ''L2'' -Directory ''' + $directory + ''' -WithManifests $true'),
                     ('    Measure-SystemStrategy -Id ''Y1'' -Directory ''' + $directory + ''''),
+                    ('    Measure-StartProcess -Id ''T1'' -Directory ''' + $directory + ''''),
                     '}',
                     'catch {',
                     '    Write-Meting (''FOUT in het meetscript: '' + $_.Exception.Message)',
@@ -873,11 +962,31 @@ try {
         Assert-Equal '0x0' $y['taskResult'] 'Y1: de taak eindigt met 0'
         Assert-Equal 'S-1-5-18' $y['whoamiSid'] 'Y1: het programma draait als SYSTEM'
         Assert-Equal 'False' $y['taskLeft'] 'Y1: de taak is opgeruimd'
+
+        # De strategie StartProcess: vanuit SYSTEM Start-Process -Credential als het tijdelijke account. Wat Windows doet, is een meting (de elevatiefout 740 is mogelijk);
+        # vast staat dat het starten lukt of een volledige foutmelding geeft, dat het wachtwoord er nooit in staat en dat het account na afloop weg is.
+        Assert-True ($measured.ContainsKey('T1')) 'de meting van de strategie StartProcess heeft resultaten'
+        $t = $measured['T1']
+        $startError = ''
+        if ($t.ContainsKey('startError')) { $startError = [string] $t['startError'] }
+        ('METING: StartProcess: gestart ' + [string] $t['started'] + ', fout ' + $startError + ', wachtlus ' + [string] $t['outcome'] + ', afsluitcode ' + [string] $t['exitCode'] + ', proces als het account ' + [string] $t['userIsAccount']) | Out-Host
+        Assert-True (($t['started'] -eq 'True') -or ($startError.Length -gt 0)) 'het starten lukt of geeft een foutmelding met tekst'
+        if ($t['started'] -eq 'True') {
+            Assert-Equal '' $t['outcome'] 'de wachtlus voor een gestart proces ziet het proces eindigen met 0 (of meldt sysprep-failed met de afsluitcode in hex)'
+            Assert-Equal '0x0' $t['exitCode'] 'het proces eindigt met 0'
+            Assert-Equal 'True' $t['userIsAccount'] 'het proces draait als het tijdelijke account'
+        }
+        else {
+            Assert-True ($startError -match 'Exception') ('de foutmelding noemt de uitzondering: ' + $startError)
+            Assert-True ($startError -notmatch '[A-Za-z0-9!#*+=?@_-]{32}') 'het wachtwoord staat niet in de foutmelding'
+        }
+        Assert-Equal '' $t['cleanupCodes'] 'T1: het opruimen geeft geen fout'
+        Assert-Equal '0' $t['leftAccounts'] 'T1: het account is weg'
     }
 
-    # De fase Diagnose met de echte providers (processen, taken, diensten, gebeurtenissen) en echte bestanden in een tijdelijke Windows-map: elk deel is hoogstens 3300 bytes ASCII en de machine
-    # en de map blijven ongewijzigd. Wat de runner aan gebeurtenissen en taken heeft, verschilt per run: de toets controleert de vorm en niet de inhoud.
-    Invoke-ImageTest -Name 'Live: de fase Diagnose leest de echte machine in vijf delen van hoogstens 3300 bytes ASCII en wijzigt niets' -Action {
+    # De fase Diagnose met de echte providers (processen, taken, diensten, gebeurtenissen, accounts, rechten) en echte bestanden in een tijdelijke Windows-map: elk deel is hoogstens 3300 bytes ASCII
+    # en de machine en de map blijven ongewijzigd. Wat de runner aan gebeurtenissen en taken heeft, verschilt per run: de toets controleert de vorm en niet de inhoud.
+    Invoke-ImageTest -Name 'Live: de fase Diagnose leest de echte machine in zes delen van hoogstens 3300 bytes ASCII en wijzigt niets' -Action {
         $directory = Join-Path $workspace 'diagnose'
         $inv = [System.Globalization.CultureInfo]::InvariantCulture
         $status = @(1..60 | ForEach-Object { 'WACHT: ' + (($_ - 1) * 30) + ' s, ImageState IMAGE_STATE_COMPLETE, taak Running/0x41301, sysprep-proces 1 (CPU ' + ([double] $_ * 0.4).ToString('0.0', $inv) + ' s, threads 14, start 12:00:05), kinderen dism, setupact ' + (1000 * $_) + '/' + $_ + ', setuperr 0/30' })
@@ -892,7 +1001,7 @@ try {
         $treeBefore = Get-Tree $directory
 
         $parts = @{}
-        foreach ($part in 1..5) {
+        foreach ($part in 1..6) {
             $global:LASTEXITCODE = $null
             $lines = @(& $captureScript -Phase Diagnose -Part $part -WindowsDirectory $directory | ForEach-Object { [string] $_ })
             $exit = $global:LASTEXITCODE
@@ -905,26 +1014,42 @@ try {
             foreach ($line in $lines) { $bytes += $line.Length + 2; Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('deel ' + $part + ': ASCII: ' + $line) }
             Assert-True ($bytes -le 3300) ('deel ' + $part + ': hoogstens 3300 bytes, nu ' + $bytes)
         }
-        Assert-True ($parts[1][0] -cmatch '^DEEL 1/5: rise-capture-status\.log: bestaat, [0-9]+ bytes') 'deel 1: de kop van het statusbestand'
+        Assert-True ($parts[1][0] -cmatch '^DEEL 1/6: rise-capture-status\.log: bestaat, [0-9]+ bytes') 'deel 1: de kop van het statusbestand'
         Assert-Equal 26 @($parts[1] | Where-Object { $_ -cmatch '^W[0-9]+s IS=' }).Count 'deel 1: de eerste 6 en de laatste 20 regels, korter geschreven met een legenda'
-        Assert-True ($parts[2][0] -cmatch '^DEEL 2/5: setupact\.log: bestaat, [0-9]+ bytes') 'deel 2: de kop van setupact.log'
+        Assert-True ($parts[2][0] -cmatch '^DEEL 2/6: setupact\.log: bestaat, [0-9]+ bytes') 'deel 2: de kop van setupact.log'
         Assert-Equal 40 @($parts[2] | Where-Object { $_ -match 'regel-[0-9]{3} ' }).Count 'deel 2: de eerste 15 en de laatste 25 regels'
         Assert-True ($parts[2] -contains '  ... (360 regel(s) overgeslagen)') 'deel 2: het aantal regels ertussen'
         Assert-True (($parts[2] -join "`n") -notmatch '000000000042') 'deel 2: de GUID is vervangen'
-        Assert-True ($parts[3][0] -cmatch '^DEEL 3/5: setuperr\.log: bestaat, ' -and @($parts[3] | Where-Object { $_ -cmatch '^CBS\.log: bestaat, ' }).Count -eq 1) 'deel 3: setuperr.log en CBS.log'
+        Assert-True ($parts[3][0] -cmatch '^DEEL 3/6: setuperr\.log: bestaat, ' -and @($parts[3] | Where-Object { $_ -cmatch '^CBS\.log: bestaat, ' }).Count -eq 1) 'deel 3: setuperr.log en CBS.log'
         Assert-Equal 20 @($parts[3] | Where-Object { $_ -match 'fout-[0-9]{3} ' }).Count 'deel 3: de laatste 20 regels van setuperr.log'
         Assert-Equal 10 @($parts[3] | Where-Object { $_ -match 'cbs-[0-9]{3} ' }).Count 'deel 3: de laatste 10 regels van CBS.log'
-        Assert-True ($parts[4][0] -cmatch '^DEEL 4/5: processen, taken en diensten \([0-9]{2}:[0-9]{2}:[0-9]{2}\)$') 'deel 4: de kop'
+        Assert-True ($parts[4][0] -cmatch '^DEEL 4/6: processen, taken en diensten \([0-9]{2}:[0-9]{2}:[0-9]{2}\)$') 'deel 4: de kop'
         Assert-True ($parts[4] -contains 'DIAG: PROC naam#id pOuder sSessie eigenaar cpu(s) tThreads start werkset') 'deel 4: de legenda van de processen'
         Assert-True (@($parts[4] | Where-Object { $_ -cmatch '^PROC \S+#[0-9]+ p[0-9]+ s[0-9]+ ' }).Count -ge 1) 'deel 4: processen uit de lijst, met ouder en sessie'
         Assert-True (@($parts[4] | Where-Object { $_ -cmatch '^(TAKEN: |TAAK )' }).Count -ge 1) 'deel 4: de taken met RISE in de naam (of de melding dat er geen zijn)'
         $services = ($parts[4] | Where-Object { $_.StartsWith('DIENSTEN:') }) -join ' '
         foreach ($name in 'AppXSvc', 'ClipSVC', 'StateRepository', 'TrustedInstaller', 'wuauserv', 'UsoSvc', 'CryptSvc', 'Winmgmt', 'ProfSvc', 'Schedule') { Assert-True ($services -match ([regex]::Escape($name) + ' ')) ('deel 4: de dienst ' + $name) }
         Assert-True ($services -match 'Schedule Running/Automatic;') 'deel 4: de Taakplanner draait en staat op automatisch'
-        Assert-True ($parts[5][0] -cmatch '^DEEL 5/5: gebeurtenissen van de laatste 30 minuten \(vanaf [0-9]{2}:[0-9]{2}:[0-9]{2}\)$') 'deel 5: de kop'
+        Assert-True ($parts[5][0] -cmatch '^DEEL 5/6: gebeurtenissen van de laatste 30 minuten \(vanaf [0-9]{2}:[0-9]{2}:[0-9]{2}\)$') 'deel 5: de kop'
         Assert-True (@($parts[5] | Where-Object { $_ -cmatch '^EV (Application|System|App/Sys): ' -or $_ -cmatch '^EV (Application|System) [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]+ ' }).Count -ge 1) 'deel 5: Application en System'
         Assert-True (@($parts[5] | Where-Object { $_ -cmatch '^EV Setup' }).Count -ge 1) 'deel 5: Setup'
-        Assert-True (@($parts[5] | Where-Object { $_ -cmatch '^EV Taken' }).Count -ge 1) 'deel 5: TaskScheduler (aan of uit)'
+        Assert-True (@($parts[5] | Where-Object { $_ -cmatch '^EV Profiel' }).Count -ge 1) 'deel 5: de User Profile Service'
+
+        # Deel 6: de aanmelding en de taak, met de echte providers (accounts, rechten, Administrators, auditpol, Security, WMI en het register).
+        Assert-True ($parts[6][0] -cmatch '^DEEL 6/6: aanmelding en taak \([0-9]{2}:[0-9]{2}:[0-9]{2}\)$') 'deel 6: de kop'
+        Assert-True ($parts[6] -contains 'TAAKINFO: de taak RISE Sysprep bestaat niet (meer)') 'deel 6: er is geen taak RISE Sysprep op de runner'
+        Assert-True (@($parts[6] | Where-Object { $_ -cmatch '^ACCOUNT rise-sysprep: bestaat niet$' }).Count -eq 1) 'deel 6: het tijdelijke account bestaat niet'
+        Assert-True (@($parts[6] | Where-Object { $_ -cmatch '^ACCOUNT \S+: Enabled (ja|nee), PasswordExpires \S+( [0-9:]+)?, PasswordRequired (ja|nee), UserMayChangePassword (ja|nee), AccountExpires \S+( [0-9:]+)?, PasswordLastSet ' }).Count -ge 1) 'deel 6: de vlaggen van het ingebouwde beheerdersaccount (RID 500)'
+        Assert-True (@($parts[6] | Where-Object { $_ -cmatch '^LSA: DisableDomainCreds=\S+ LsaCfgFlags=\S+ RunAsPPL=\S+ RunAsPPLBoot=\S+ LimitBlankPasswordUse=\S+ NoLMHash=\S+ ForceGuest=\S+$' }).Count -eq 1) 'deel 6: de LSA-instellingen, elke waarde als naam=waarde of afwezig'
+        Assert-True (@($parts[6] | Where-Object { $_ -cmatch '^DEVICEGUARD: EnableVirtualizationBasedSecurity=\S+ RequirePlatformSecurityFeatures=\S+ CredentialGuard\.Enabled=\S+$' }).Count -eq 1) 'deel 6: de Device Guard-instellingen'
+        Assert-True (@($parts[6] | Where-Object { $_ -cmatch '^Win32_DeviceGuard: ' }).Count -eq 1) 'deel 6: Win32_DeviceGuard (de waarden, afwezig of de reden dat het niet te lezen is)'
+        foreach ($label in 'Batch', 'DenyBatch', 'Interactive', 'DenyInteractive', 'Network') { Assert-Equal 1 @($parts[6] | Where-Object { $_.StartsWith('RECHT ' + $label + ': ') }).Count ('deel 6: het recht ' + $label) }
+        Assert-True (@($parts[6] | Where-Object { $_ -cmatch '^RECHT Batch: .*Administrators' }).Count -eq 1) 'deel 6: Administrators hebben het recht Aanmelden als batchtaak, met een naam in plaats van een SID'
+        Assert-True (@($parts[6] | Where-Object { $_.StartsWith('ADMINS: ') -and $_ -notmatch 'niet te lezen' }).Count -eq 1) 'deel 6: de leden van Administrators zijn te lezen'
+        Assert-True (@($parts[6] | Where-Object { $_.StartsWith('AUDIT Logon: ') }).Count -eq 1) 'deel 6: de controle op aanmelden'
+        Assert-True (@($parts[6] | Where-Object { $_.StartsWith('LOGBOEK Taken: ') }).Count -eq 1) 'deel 6: het logboek van de Taakplanner (aan, uit of ontbreekt)'
+        Assert-True (@($parts[6] | Where-Object { $_.StartsWith('SEC: ') -and $_ -notmatch 'niet te lezen' }).Count -eq 1) 'deel 6: Security is te lezen als beheerder'
+        Assert-True (($parts[6] -join "`n") -notmatch 'S-1-5-21|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') 'deel 6: geen SID en geen GUID'
 
         # Een logboek dat vastgehouden wordt zonder delen: de reden is een sharing violation en de fase breekt niet af.
         $locked = New-Object System.IO.FileStream((Join-Path $directory 'System32\Sysprep\Panther\setuperr.log'), [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
@@ -942,6 +1067,130 @@ try {
         Assert-Equal $treeBefore (Get-Tree $directory) 'de map is ongewijzigd'
     }
 
+    # De providers van de aanmelding met de echte machine, alleen lezen (op een taak na die de toets zelf maakt en weer verwijdert): het ingebouwde beheerdersaccount op de SID, de
+    # vlaggen van een account, de leden van Administrators, een SID naar een naam, de controle op aanmelden, Security, Win32_DeviceGuard, het register en een taak volgens de
+    # Taakplanner en schtasks. Wat de runner aan waarden heeft, verschilt per run: de toets controleert de vorm en niet de inhoud.
+    Invoke-ImageTest -Name 'Live: de echte providers van de aanmelding (RID 500 op de SID, vlaggen, Administrators, auditpol, Security, LSA, taakgegevens) lezen de machine' -Action {
+        foreach ($definition in (Get-ScriptDefinition $captureScript)) { . ([scriptblock]::Create($definition)) }
+        $p = New-DefaultProvider
+        $builtin = & $p['GetBuiltinAdmin']
+        Assert-True ($null -ne $builtin) 'er is een account met RID 500'
+        Assert-True ($builtin.Sid -cmatch '^S-1-5-21-[0-9-]+-500$') ('het is op de SID gevonden: ' + $builtin.Sid)
+        ('METING: het ingebouwde beheerdersaccount (RID 500) heet ' + $builtin.Name + ', ingeschakeld ' + $builtin.Enabled) | Out-Host
+        $flags = & $p['GetAccountFlags'] $builtin.Name
+        Assert-True ($null -ne $flags -and $flags.Name -eq $builtin.Name -and $flags.Enabled -is [bool] -and $flags.PasswordRequired -is [bool]) 'de vlaggen van het account zijn te lezen'
+        Assert-True ($null -eq (& $p['GetAccountFlags'] 'rise-bestaatniet')) 'een account dat niet bestaat geeft niets'
+        $members = ConvertTo-List (& $p['GetGroupMembers'] 'S-1-5-32-544')
+        ('METING: de leden van Administrators: ' + (@($members | ForEach-Object { [string] $_ }) -join ', ')) | Out-Host
+        Assert-True ($members.Count -ge 1) 'Administrators heeft leden'
+        Assert-True (@($members | Where-Object { ([string] $_) -like ('*\' + $builtin.Name) }).Count -ge 1) 'het ingebouwde beheerdersaccount is lid van Administrators'
+        Assert-Equal 'BUILTIN\Administrators' (& $p['ConvertSidToName'] 'S-1-5-32-544') 'een SID wordt een naam'
+        Assert-True ($null -eq (& $p['ConvertSidToName'] 'S-1-5-21-1-2-3-9999')) 'een SID die Windows niet kent geeft niets'
+        $audit = & $p['GetAuditLogon']
+        ('METING: de controle op aanmelden (Logon): ' + $audit.Text + ' (Success ' + [string] $audit.Success + ', Failure ' + [string] $audit.Failure + ')') | Out-Host
+        Assert-True (@('Success and Failure', 'Success', 'Failure', 'No Auditing') -contains $audit.Text) ('de Engelse tekst van auditpol wordt herkend: ' + $audit.Text)
+        Assert-True (($null -ne $audit.Success) -and ($null -ne $audit.Failure)) 'en Success en Failure zijn bekend'
+        $events = ConvertTo-List (& $p['GetSecurityLogons'] @($env:USERNAME, $builtin.Name) ([DateTime]::UtcNow.AddMinutes(-10)) 6)
+        ('METING: Security 4624, 4625 en 4648 van de laatste 10 minuten voor ' + $env:USERNAME + ' en ' + $builtin.Name + ': ' + $events.Count) | Out-Host
+        Assert-True ($events.Count -le 6) 'hoogstens 6'
+        try {
+            $guard = & $p['GetDeviceGuard']
+            if ($null -eq $guard) { 'METING: Win32_DeviceGuard: geen instantie' | Out-Host }
+            else { ('METING: Win32_DeviceGuard: ingesteld ' + (@($guard.Configured) -join ',') + ', draait ' + (@($guard.Running) -join ',') + ', VBS-status ' + $guard.Status) | Out-Host }
+        }
+        catch { ('METING: Win32_DeviceGuard is niet te lezen: ' + $_.Exception.Message) | Out-Host }
+        foreach ($name in $script:LsaValues) { ('METING: Lsa ' + $name + ' = ' + [string] (& $p['GetRegistryValue'] $script:LsaKey $name)) | Out-Host }
+        foreach ($name in $script:DeviceGuardValues) { ('METING: DeviceGuard ' + $name + ' = ' + [string] (& $p['GetRegistryValue'] $script:DeviceGuardKey $name)) | Out-Host }
+        ('METING: DeviceGuard CredentialGuard Enabled = ' + [string] (& $p['GetRegistryValue'] $script:CredentialGuardKey 'Enabled')) | Out-Host
+
+        # Een taak volgens de Taakplanner en volgens schtasks, en zoals het script ze toont.
+        $taskName = 'RISE LiveTest Detail'
+        $TaskName = $taskName
+        $script:LogonUsers = @($builtin.Name)
+        $cmd = Join-Path $env:WINDIR 'System32\cmd.exe'
+        try {
+            $action = New-ScheduledTaskAction -Execute $cmd -Argument '/c exit 0'
+            $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            [void] (Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force)
+            $detail = & $p['GetTaskDetail'] $taskName
+            Assert-True ($null -ne $detail) 'de taak is te lezen'
+            Assert-True ($detail.LogonType -match '^(ServiceAccount|5)$' -and $detail.RunLevel -match '^(Highest|1)$' -and $detail.UserId -match '^(SYSTEM|S-1-5-18|NT AUTHORITY\\SYSTEM)$') ('de gegevens van de taak: ' + $detail.LogonType + '/' + $detail.RunLevel + '/' + $detail.UserId)
+            Assert-True ($detail.Priority -match '^[0-9]+$' -and $detail.MultipleInstances -ne '' -and $detail.IdleSettings -ne '') 'met de prioriteit, wat er bij een tweede start gebeurt en de instellingen voor stilstand'
+            $lines = ConvertTo-List (& $p['GetSchtasksLines'] $taskName)
+            foreach ($field in 'Status', 'Last Run Time', 'Last Result', 'Logon Mode', 'Run As User', 'Schedule Type', 'Scheduled Task State') {
+                Assert-True (@($lines | Where-Object { ([string] $_) -match ('^\s*' + [regex]::Escape($field) + '\s*:') }).Count -ge 1) ('schtasks geeft het veld ' + $field)
+            }
+            $items = @(Get-TaskDetailItem -P $p)
+            foreach ($item in $items) { ('METING: ' + $item.Text) | Out-Host }
+            Assert-True (@($items | Where-Object { $_.Text -match '^TAAKINFO RISE LiveTest Detail: LogonType=\S+ RunLevel=\S+ UserId=\S+ Priority=[0-9]+ MultipleInstances=\S+ IdleSettings=' }).Count -eq 1) 'de regel TAAKINFO'
+            Assert-True (@($items | Where-Object { $_.Text -match '^SCHTASKS Status=\S+; Last Run Time=.+; Last Result=\S+; Scheduled Task State=Enabled$' }).Count -eq 1) 'de eerste regel SCHTASKS'
+            Assert-True (@($items | Where-Object { $_.Text -match '^SCHTASKS Logon Mode=.+; Run As User=.+; Schedule Type=.+$' }).Count -eq 1) 'de tweede regel SCHTASKS'
+            $account = @(Get-AccountFlagItem -P $p)
+            Assert-True ($account.Count -eq 1 -and $account[0].Text -cmatch ('^ACCOUNT ' + [regex]::Escape($builtin.Name) + ': Enabled (ja|nee), PasswordExpires ')) 'de regel ACCOUNT voor het ingebouwde beheerdersaccount'
+            $security = @(Get-SecuritySettingItem -P $p)
+            Assert-Equal 3 $security.Count 'drie regels voor LSA, Device Guard en Win32_DeviceGuard'
+            $rights = @(Get-RightItem -P $p)
+            Assert-True (@($rights | Where-Object { $_.Text -cmatch '^RECHT Batch: .*Administrators' }).Count -eq 1) 'het recht Batch noemt Administrators met een naam'
+        }
+        finally {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            $script:LogonUsers = $null
+        }
+        Assert-True ($null -eq (& $p['GetTaskDetail'] $taskName)) 'de taak is weer weg'
+    }
+
+    # Het logboek van de Taakplanner en de controle op aanmelden aan en weer terug, met de echte providers (wevtutil en auditpol), en de gebeurtenissen van een taak lezen.
+    Invoke-ImageTest -Name 'Live: het logboek van de Taakplanner en de controle op aanmelden gaan tijdelijk aan en daarna terug naar de oorspronkelijke stand, en de gebeurtenissen van een taak zijn te lezen' -Action {
+        foreach ($definition in (Get-ScriptDefinition $captureScript)) { . ([scriptblock]::Create($definition)) }
+        $p = New-DefaultProvider
+        $script:Lines.Clear()
+        $logName = $script:TaskEventLogName
+        $original = ConvertTo-List (& $p['FindEventLog'] $logName)
+        Assert-Equal 1 $original.Count 'het logboek van de Taakplanner bestaat'
+        $wasEnabled = [bool] $original[0].Enabled
+        $auditBefore = & $p['GetAuditLogon']
+        ('METING: voor de run: ' + $logName + ' aan ' + $wasEnabled + ', auditpol Logon: ' + $auditBefore.Text) | Out-Host
+        $taskName = 'RISE LiveTest Gebeurtenis'
+        $TaskName = $taskName
+        $state = $null
+        try {
+            $state = Enable-DiagLogging -P $p
+            foreach ($line in $script:Lines) { ('METING: ' + $line) | Out-Host }
+            $script:Lines.Clear()
+            $during = ConvertTo-List (& $p['FindEventLog'] $logName)
+            Assert-True ([bool] $during[0].Enabled) 'tijdens de run staat het logboek aan'
+            if ($null -ne $auditBefore.Success) {
+                $auditDuring = & $p['GetAuditLogon']
+                Assert-True ([bool] $auditDuring.Success -and [bool] $auditDuring.Failure) 'en de controle op aanmelden staat op Success en Failure'
+            }
+            # Een taak die iets doet: de Taakplanner schrijft er gebeurtenissen over, en het script leest ze (alleen die van de taak).
+            $cmd = Join-Path $env:WINDIR 'System32\cmd.exe'
+            $action = New-ScheduledTaskAction -Execute $cmd -Argument '/c exit 0'
+            $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            [void] (Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force)
+            Start-ScheduledTask -TaskName $taskName
+            $found = @()
+            for ($i = 0; $i -lt 20 -and $found.Count -lt 2; $i++) {
+                Start-Sleep -Seconds 2
+                $found = @(Get-TaskEventItem -P $p -Max 10 | Where-Object { $_.Text -match '^TAAKEV ' })
+            }
+            foreach ($item in $found) { ('METING: ' + $item.Text) | Out-Host }
+            Assert-True ($found.Count -ge 1) 'de Taakplanner heeft gebeurtenissen van de taak geschreven en het script leest ze'
+            Assert-True ($found.Count -le 10) 'hoogstens 10'
+            foreach ($item in $found) { Assert-True ($item.Text -cmatch '^TAAKEV [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]+ n[0-9?]: .+' -and $item.Text.Length -le 175) ('de vorm van een gebeurtenis: ' + $item.Text) }
+            Assert-True (@($found | Where-Object { $_.Text -cmatch '^TAAKEV [0-9:]{8} (100|102|107|110|129|200|201) n' }).Count -ge 1) 'met een bekende gebeurtenis van de taak (100, 102, 107, 110, 129, 200 of 201)'
+        }
+        finally {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            Restore-DiagLogging -P $p -State $state
+        }
+        foreach ($line in $script:Lines) { ('METING: ' + $line) | Out-Host }
+        $after = ConvertTo-List (& $p['FindEventLog'] $logName)
+        Assert-Equal $wasEnabled ([bool] $after[0].Enabled) 'het logboek van de Taakplanner staat weer zoals het stond'
+        $auditAfter = & $p['GetAuditLogon']
+        Assert-Equal $auditBefore.Text $auditAfter.Text 'en de controle op aanmelden ook'
+    }
+
     Invoke-ImageTest -Name 'Live: het laboratorium weigert zonder -Apply, zonder -WeggegooideVm en met een strategie zonder -Lab, en wijzigt niets' -Action {
         $before = Get-MachineSettings
         $cases = @(
@@ -949,7 +1198,13 @@ try {
             @{ Arguments = @{ Lab = $true; Apply = $true }; Reason = 'lab-needs-disposable-vm'; Last = 'RISE-CAPTURE {"ok":false,"reason":"lab-needs-disposable-vm","strategy":"Account","lab":true}' },
             @{ Arguments = @{ Lab = $true; Apply = $true; Strategy = 'System' }; Reason = 'lab-needs-disposable-vm'; Last = 'RISE-CAPTURE {"ok":false,"reason":"lab-needs-disposable-vm","strategy":"System","lab":true}' },
             @{ Arguments = @{ Strategy = 'AccountXaml'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab"}' },
-            @{ Arguments = @{ Phase = 'Diagnose'; Apply = $true }; Reason = 'part-required'; Last = 'RISE-DIAGNOSE {"ok":false,"reason":"part-required"}' }
+            @{ Arguments = @{ Strategy = 'TaskS4U'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab"}' },
+            @{ Arguments = @{ Strategy = 'StartProcess'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab"}' },
+            @{ Arguments = @{ Strategy = 'TaskBuiltinAdmin'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab"}' },
+            @{ Arguments = @{ Strategy = 'StartProcessBuiltinAdmin'; Apply = $true }; Reason = 'strategy-needs-lab'; Last = 'RISE-CAPTURE {"ok":false,"reason":"strategy-needs-lab"}' },
+            @{ Arguments = @{ Lab = $true; Apply = $true; Strategy = 'StartProcessBuiltinAdmin' }; Reason = 'lab-needs-disposable-vm'; Last = 'RISE-CAPTURE {"ok":false,"reason":"lab-needs-disposable-vm","strategy":"StartProcessBuiltinAdmin","lab":true}' },
+            @{ Arguments = @{ Phase = 'Diagnose'; Apply = $true }; Reason = 'part-required'; Last = 'RISE-DIAGNOSE {"ok":false,"reason":"part-required"}' },
+            @{ Arguments = @{ Phase = 'Diagnose'; Part = 6; TaskEventLog = $true }; Reason = 'task-event-log-needs-capture'; Last = 'RISE-DIAGNOSE {"ok":false,"reason":"task-event-log-needs-capture"}' }
         )
         foreach ($entry in $cases) {
             $global:LASTEXITCODE = $null
