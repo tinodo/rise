@@ -31,7 +31,8 @@
 #
 # Eerst de controles (er verandert nog niets). Een controle die faalt, stopt het script zonder iets te wijzigen; alle controles
 # staan in de uitvoer, de eerste die faalt geeft de reden. Met -Apply wacht het script eerst tot de VM minstens 120 seconden draait
-# (de taak RISE First Boot start 30 seconden na het opstarten; de markering mag pas weg als die start voorbij is):
+# (de taak RISE First Boot start 30 seconden na het opstarten; de markering mag pas weg als die start voorbij is) en daarna hoogstens
+# 300 seconden tot TiWorker.exe (servicing na de herstart) stilstaat:
 #   - het proces is 64-bit (een 32-bit PowerShell ziet System32 als SysWOW64 en mist de cmdlets voor lokale accounts);
 #   - de lockdown is klaar: C:\RISE\state\lockdown.json bestaat (Lockdown.ps1 schrijft dat bestand als allerlaatste, alleen na
 #     een lockdown die volledig slaagde; schema lockdown-state.schema.json);
@@ -139,6 +140,7 @@ $script:DiagBudgetChars = 1900
 $script:MarkerLeaf = 'build-vm.marker'
 $script:BootSettleSeconds = 120
 $script:BootSettleLoops = 40
+$script:ServicingWaitLoops = 60
 
 function ConvertTo-AsciiText {
     param([AllowNull()][string] $Text, [int] $MaxLength = 200)
@@ -1168,7 +1170,7 @@ function Test-CaptureFinalState {
         # De markering van de bouw-VM is vlak voor sysprep weggehaald en mag niet terug zijn: een markering in het image laat de examen-VM
         # nooit een eerste start doen. Ook van een eerste start mag niets in state of logs staan (de taak draait na de markering niet meer).
         if ([bool] (& $P['MarkerExists'] (Get-MarkerPath))) {
-            Add-Line ('FOUT: de markering ' + (Get-MarkerPath) + ' staat er nog')
+            Add-Line ('FOUT: de markering staat er nog: ' + (Get-MarkerPath))
             return 'build-marker-left'
         }
         $stateLeft = Get-ChildName -Path (Join-Path $Root 'state') -Except @('lockdown.json')
@@ -1209,27 +1211,40 @@ function Test-CaptureFinalState {
 
 # De taak RISE First Boot start 30 seconden na het opstarten (BootTrigger met Delay PT30S, zie RiseVm.psm1). De markering mag pas weg als die start
 # voorbij is: haal je haar eerder weg, dan kan de taak daarna nog beginnen en op de bouw-VM een eerste start doen. Daarom wacht het script (alleen
-# met -Apply) tot de VM minstens 120 seconden draait. Is de opstarttijd niet te lezen, dan is dat een waarschuwing en wacht het niet.
+# met -Apply) tot de VM minstens 120 seconden draait. Is de opstarttijd niet te lezen, dan is dat een waarschuwing en wacht het niet. Daarna
+# wacht het hoogstens 300 seconden tot TiWorker.exe (de servicing van Windows, die na een herstart nog een tijd kan draaien) stilstaat: de
+# controle geen-openstaande-servicing weigert anders een VM die alleen nog even bezig is. Blijft TiWorker draaien, dan beslist die controle.
 function Wait-ForBootSettled {
     param([hashtable] $P)
     $boot = $null
     try { $boot = & $P['GetBootTime'] } catch { $boot = $null }
     if ($null -eq $boot) {
         Add-Line 'WAARSCHUWING: de opstarttijd is niet te lezen; het script wacht niet tot de taak RISE First Boot is gestart'
-        return
     }
-    $uptime = ((& $P['Now']) - ([DateTimeOffset] $boot)).TotalSeconds
-    if ($uptime -ge $script:BootSettleSeconds) {
-        Add-Line ('OK: de VM draait al ' + [int] $uptime + ' seconden; de taak RISE First Boot is dan al gestart')
-        return
-    }
-    Add-Line ('WACHT: de VM draait pas ' + [int] $uptime + ' seconden; het script wacht tot ' + $script:BootSettleSeconds + ' seconden na het opstarten (de taak RISE First Boot start 30 seconden na het opstarten)')
-    for ($loop = 0; $loop -lt $script:BootSettleLoops; $loop++) {
-        [void] (& $P['Sleep'] $script:PollSeconds)
+    else {
         $uptime = ((& $P['Now']) - ([DateTimeOffset] $boot)).TotalSeconds
-        if ($uptime -ge $script:BootSettleSeconds) { break }
+        if ($uptime -ge $script:BootSettleSeconds) {
+            Add-Line ('OK: de VM draait al ' + [int] $uptime + ' seconden; de taak RISE First Boot is dan al gestart')
+        }
+        else {
+            Add-Line ('WACHT: de VM draait pas ' + [int] $uptime + ' seconden; het script wacht tot ' + $script:BootSettleSeconds + ' seconden na het opstarten (de taak RISE First Boot start 30 seconden na het opstarten)')
+            for ($loop = 0; $loop -lt $script:BootSettleLoops; $loop++) {
+                [void] (& $P['Sleep'] $script:PollSeconds)
+                $uptime = ((& $P['Now']) - ([DateTimeOffset] $boot)).TotalSeconds
+                if ($uptime -ge $script:BootSettleSeconds) { break }
+            }
+            Add-Line ('OK: de VM draait nu ' + [int] $uptime + ' seconden')
+        }
     }
-    Add-Line ('OK: de VM draait nu ' + [int] $uptime + ' seconden')
+    if ([bool] (& $P['ProcessRunning'] 'TiWorker')) {
+        Add-Line ('WACHT: TiWorker.exe (servicing) draait; het script wacht hoogstens ' + ($script:ServicingWaitLoops * $script:PollSeconds) + ' seconden tot hij stilstaat')
+        for ($loop = 0; $loop -lt $script:ServicingWaitLoops; $loop++) {
+            [void] (& $P['Sleep'] $script:PollSeconds)
+            if (-not [bool] (& $P['ProcessRunning'] 'TiWorker')) { break }
+        }
+        if ([bool] (& $P['ProcessRunning'] 'TiWorker')) { Add-Line 'WAARSCHUWING: TiWorker.exe draait nog; de controle geen-openstaande-servicing beslist' }
+        else { Add-Line 'OK: TiWorker.exe staat stil' }
+    }
 }
 
 # De controles van de fase Mark: dezelfde als die van Capture voor wat van RISE op de VM staat, zonder de markering zelf (die schrijft deze fase).
@@ -1267,7 +1282,7 @@ function Invoke-Mark {
     if (-not $Apply) {
         $present = 'afwezig'
         if ([bool] (& $P['MarkerExists'] $markerPath)) { $present = 'aanwezig' }
-        Add-Line ('PLAN: de markering ' + $markerPath + ' schrijven (nu ' + $present + '): first-boot.ps1 doet dan niets op deze VM; Prepare-Capture.ps1 haalt haar weg vlak voor sysprep')
+        Add-Line ('PLAN: de markering schrijven (nu ' + $present + '): first-boot.ps1 doet dan niets op deze VM; Prepare-Capture.ps1 haalt haar weg vlak voor sysprep; pad: ' + $markerPath)
         Add-Line 'RISE bouw-VM markeren (PLAN): er is niets gewijzigd.'
         return [pscustomobject]@{ Ok = ($reason -eq ''); Reason = $reason }
     }
@@ -1282,7 +1297,7 @@ function Invoke-Mark {
     try { [void] (& $P['WriteMarker'] $markerPath $text) } catch { $written = $false; Add-Line ('FOUT: de markering schrijven mislukte: ' + [string] $_.Exception.Message) }
     if ($written -and -not [bool] (& $P['MarkerExists'] $markerPath)) { $written = $false }
     if (-not $written) { return [pscustomobject]@{ Ok = $false; Reason = 'marker-write-failed' } }
-    Add-Line ('OK: de markering ' + $markerPath + ' staat er: first-boot.ps1 doet niets op deze VM tot Prepare-Capture.ps1 haar weghaalt')
+    Add-Line ('OK: de markering staat er (first-boot.ps1 doet niets op deze VM tot Prepare-Capture.ps1 haar weghaalt): ' + $markerPath)
     return [pscustomobject]@{ Ok = $true; Reason = '' }
 }
 
@@ -1341,7 +1356,7 @@ function Invoke-Capture {
         foreach ($line in (New-SysprepTaskXml -Account $account -SysprepPath $sysprepPath -Arguments ([string] $command.Arguments) -LogonType $TaskLogonType)) { Add-Line ('XML: ' + $line) }
         $markerNow = 'afwezig'
         if ([bool] (& $P['MarkerExists'] $markerPath)) { $markerNow = 'aanwezig' }
-        Add-Line ('PLAN: de markering ' + $markerPath + ' verwijderen als laatste actie voor de taak start (nu ' + $markerNow + ')')
+        Add-Line ('PLAN: als laatste actie voor de taak start de markering verwijderen (nu ' + $markerNow + '): ' + $markerPath)
         Add-Line ('PLAN: taak starten en wachten tot ImageState ' + $script:TargetImageState + ' is en tot taak en sysprep zijn geeindigd (hoogstens ' + ($script:TimeoutSeconds / 60) + ' minuten)')
         Add-Line 'PLAN: taak, account en profiel opruimen (een profiel dat blijft staan is een waarschuwing) en ImageState nalezen; de VM wordt niet afgesloten en niet herstart'
         Add-Line 'RISE capture-voorbereiding (PLAN): er is niets gewijzigd.'
@@ -1411,7 +1426,7 @@ function Invoke-Capture {
         # de markering staan.
         try { [void] (& $P['RemoveMarker'] $markerPath) } catch { throw 'marker-remove-failed' }
         if ([bool] (& $P['MarkerExists'] $markerPath)) { throw 'marker-remove-failed' }
-        Add-Line ('OK: de markering ' + $markerPath + ' is verwijderd, als laatste voor de start van sysprep')
+        Add-Line ('OK: de markering is verwijderd, als laatste voor de start van sysprep: ' + $markerPath)
 
         try { [void] (& $P['StartTask'] $TaskName) } catch { throw 'task-start-failed' }
         Add-Line ('OK: taak gestart: ' + $sysprepPath + ' ' + [string] $command.Arguments)

@@ -214,7 +214,7 @@ function Invoke-FirstBoot {
     # niets: geen logboek, geen staat, geen wijziging, en de taak blijft staan. Dit staat vooraan, voor elke schrijfactie. Zonder markering is
     # het gedrag zoals het was.
     if (Test-RiseBuildMarker) {
-        Add-Line ('Slaapstand: de markering ' + (Get-RisePath -Name BuildMarkerFile) + ' bestaat. Dit is de bouw-VM waarop het image wordt gemaakt, geen examen-VM: dit script doet niets en schrijft niets (geen logboek en geen staat) en de taak blijft staan. Prepare-Capture.ps1 haalt de markering weg vlak voor sysprep.')
+        Add-Line ('Slaapstand: de markering ' + (Get-RisePath -Name BuildMarkerFile) + ' bestaat. Dit is de bouw-VM, geen examen-VM: dit script doet niets en schrijft niets (geen logboek, geen staat) en de taak blijft staan.')
         return 0
     }
     $ceilingFile = Get-RisePath -Name CeilingFile

@@ -395,7 +395,7 @@ try {
         Assert-Equal 'HighestAvailable' $xml.Task.Principals.Principal.RunLevel 'met de hoogste rechten'
         Assert-True ($xml.Task.Actions.Exec.WorkingDirectory -like '*\System32\Sysprep') 'met de Sysprep-map als werkmap'
         Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^PLAN: de waarde SSLCertificateSHA1Hash onder .*RDP-Tcp verwijderen als ze bestaat \(nu (aanwezig|ontbreekt)\)$' }).Count 'het plan noemt de RDP-certificaatverwijzing'
-        Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^PLAN: de markering .*build-vm\.marker verwijderen als laatste actie voor de taak start \(nu afwezig\)' }).Count 'het plan noemt het weghalen van de markering'
+        Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^PLAN: als laatste actie voor de taak start de markering verwijderen \(nu afwezig\): ' }).Count 'het plan noemt het weghalen van de markering'
         Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^PLAN: wachten tot de VM 120 seconden draait, .* \(nu [0-9]+ seconden\)$' }).Count 'het plan noemt hoe lang de VM draait (de echte opstarttijd is te lezen)'
 
         # De fase Mark als plan, met de echte lezers van het register voor de diagnose van een openstaande herstart.
@@ -413,7 +413,7 @@ try {
         Assert-True ($diagnosis[0] -cmatch '^DIAGNOSE herstart: CBS RebootPending (ja|nee), RebootInProgress (ja|nee), PackagesPending (ja|nee)') 'de CBS-sleutels zijn gelezen'
         Assert-True ($diagnosis[1] -cmatch '^DIAGNOSE herstart: Windows Update RebootRequired (ja|nee)') 'de sleutel van Windows Update is gelezen'
         Assert-True (@($diagnosis | Where-Object { $_ -match 'niet te lezen|onbekend' }).Count -eq 0) 'elke bron van de diagnose is op de runner te lezen'
-        Assert-Equal 1 @($markLines | Where-Object { $_ -cmatch '^PLAN: de markering .*build-vm\.marker schrijven \(nu afwezig\)' }).Count 'het plan noemt de markering'
+        Assert-Equal 1 @($markLines | Where-Object { $_ -cmatch '^PLAN: de markering schrijven \(nu afwezig\)' }).Count 'het plan noemt de markering'
 
         Assert-Equal $before (Get-MachineSettings) 'de diensten, de Store-autoupdate, het account, de taak en de proxy zijn ongewijzigd'
         Assert-Equal $treeBefore (Get-Tree $directory) 'de tijdelijke map is ongewijzigd'

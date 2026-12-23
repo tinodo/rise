@@ -86,6 +86,7 @@ function New-World {
         DiagReadThrows = @()
         Renames = $null
         TiWorker = $false
+        TiWorkerBusySeconds = 0
         SysprepRunning = $false
         Volumes = @([pscustomobject]@{ Volume = 'C:'; ConversionStatus = 0 }, [pscustomobject]@{ Volume = 'D:'; ConversionStatus = 0 })
         VolumesThrow = $false
@@ -152,6 +153,8 @@ function New-World {
     foreach ($key in $Override.Keys) { $world[$key] = $Override[$key] }
     # Het moment van opstarten: standaard een uur geleden. BootAgeSeconds zegt hoe lang de VM draait op het begin van de run.
     if (-not $world.ContainsKey('BootTime')) { $world['BootTime'] = $world.Now.AddSeconds(-1 * [double] $world.BootAgeSeconds) }
+    # TiWorker.exe draait nog TiWorkerBusySeconds seconden (nepklok) na het begin van de run, behalve als TiWorker waar is: dan altijd.
+    if (-not $world.ContainsKey('TiWorkerUntil')) { $world['TiWorkerUntil'] = $world.Now.AddSeconds([double] $world.TiWorkerBusySeconds) }
     return $world
 }
 
@@ -180,7 +183,7 @@ function New-Provider {
     }.GetNewClosure()
     $p['ProcessRunning'] = {
         param($Name)
-        if ($Name -eq 'TiWorker') { return [bool] $w.TiWorker }
+        if ($Name -eq 'TiWorker') { return ([bool] $w.TiWorker -or $w.TiWorkerUntil -gt $w.Now) }
         if ($Name -eq 'sysprep') { return [bool] $w.SysprepRunning }
         return $false
     }.GetNewClosure()
@@ -521,7 +524,7 @@ try {
         Assert-True ($run.Text -match 'PLAN: account rise-sysprep maken \(lid van Administrators, willekeurig wachtwoord van 32 tekens, nergens getoond\)') 'het plan noemt het account'
         Assert-True ($run.Text -match 'PLAN: taak starten en wachten tot ImageState IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE is en tot taak en sysprep zijn geeindigd \(hoogstens 20 minuten\)') 'het plan noemt het doel en de tijd'
         Assert-True ($run.Text -match 'PLAN: wachten tot de VM 120 seconden draait, zodat de taak RISE First Boot \(start 30 seconden na het opstarten\) niet meer kan beginnen \(nu 3600 seconden\)') 'het plan noemt het wachten na het opstarten'
-        Assert-True ($run.Text -match 'PLAN: de markering .*build-vm\.marker verwijderen als laatste actie voor de taak start \(nu aanwezig\)') 'het plan noemt de markering'
+        Assert-True ($run.Text -match 'PLAN: als laatste actie voor de taak start de markering verwijderen \(nu aanwezig\): ') 'het plan noemt de markering'
         Assert-True ($run.Text -match 'CONTROLE bouw-markering: OK') 'het plan controleert de markering'
         Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'state\build-vm.marker')) 'een plan laat de markering staan'
         Assert-True ($run.Text -match 'PLAN: de waarde SSLCertificateSHA1Hash onder .*RDP-Tcp verwijderen als ze bestaat \(nu ontbreekt\)') 'het plan noemt de RDP-certificaatverwijzing'
@@ -594,7 +597,7 @@ try {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Root 'state\build-vm.marker'))) 'de markering van de bouw-VM is weg'
         Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'state\lockdown.json')) 'lockdown.json blijft'
         Assert-True ($run.Text -match 'OK: de VM draait al 3600 seconden; de taak RISE First Boot is dan al gestart') 'de VM draait al lang genoeg: er is niet gewacht'
-        Assert-True ($run.Text -match 'OK: de markering .*build-vm\.marker is verwijderd, als laatste voor de start van sysprep') 'de uitvoer meldt dat de markering weg is'
+        Assert-True ($run.Text -match 'OK: de markering is verwijderd, als laatste voor de start van sysprep: ') 'de uitvoer meldt dat de markering weg is'
         Assert-Equal 'Password' ([string] $world.RegisterLogonTypes[0]) 'de taak is met het logontype Password geregistreerd'
         Assert-Equal 2 $world.StoreValue 'de Store-autoupdate staat uit'
         Assert-True ($null -eq $world.Account) 'het account is weg'
@@ -871,7 +874,7 @@ try {
         Assert-True ($plan.Text -notmatch 'CONTROLE bouw-markering') 'de fase Mark eist de markering niet: ze schrijft haar'
         Assert-True ($plan.Text -notmatch 'CONTROLE geen-herstart-nodig') 'en keurt de herstart niet af: die komt nu juist'
         Assert-True ($plan.Text -match 'DIAGNOSE herstart: CBS RebootPending ja') 'wat er openstaat, staat erbij'
-        Assert-True ($plan.Text -match 'PLAN: de markering .*build-vm\.marker schrijven \(nu afwezig\)') 'het plan noemt de markering'
+        Assert-True ($plan.Text -match 'PLAN: de markering schrijven \(nu afwezig\)') 'het plan noemt de markering'
         Assert-True ($plan.Text -match 'RISE bouw-VM markeren \(PLAN\): er is niets gewijzigd\.') 'het is een plan'
 
         $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Phase = 'Mark' }
@@ -885,7 +888,7 @@ try {
         Assert-True ($markerText -match 'geschreven: 2026-12-22T11:00:00Z') 'het moment van schrijven, in UTC'
         Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'state\lockdown.json')) 'lockdown.json blijft'
         Assert-True ($run.Text -match 'DIAGNOSE herstart: PendingFileRenameOperations: 1 vermelding') 'de diagnose staat in de uitvoer van de fase Mark'
-        Assert-True ($run.Text -match 'OK: de markering .*build-vm\.marker staat er: first-boot\.ps1 doet niets op deze VM') 'de uitvoer meldt de markering'
+        Assert-True ($run.Text -match 'OK: de markering staat er \(first-boot\.ps1 doet niets op deze VM tot Prepare-Capture\.ps1 haar weghaalt\)') 'de uitvoer meldt de markering'
         Assert-Equal 1 @($run.Lines | Where-Object { $_.StartsWith('RISE-') }).Count 'een resultaatregel'
         foreach ($line in $run.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line) }
         Assert-True ((Get-OutputBytes $run) -lt 3500) 'de uitvoer is korter dan 3500 bytes'
@@ -1020,7 +1023,7 @@ try {
         $backWorld = New-World @{ MarkerReappears = $true }
         $backRun = Invoke-Capture -Case $back -World $backWorld -Apply
         Assert-Failure $backRun 'build-marker-left' 'de markering is na de start terug'
-        Assert-True ($backRun.Text -match 'FOUT: de markering .*build-vm\.marker staat er nog') 'de uitvoer noemt de markering'
+        Assert-True ($backRun.Text -match 'FOUT: de markering staat er nog: ') 'de uitvoer noemt de markering'
         Assert-Equal 1 @(Get-Calls $backWorld 'UnregisterTask*').Count 'taak en account zijn toch opgeruimd'
 
         $late = New-Case 'first-boot-laat'
@@ -1075,6 +1078,36 @@ try {
         $planUnknown = New-Case 'opstarten-plan-onleesbaar'
         $planUnknownRun = Invoke-Capture -Case $planUnknown -World (New-World @{ BootTimeUnreadable = $true })
         Assert-True ($planUnknownRun.Text -match '\(nu onbekend seconden\)') 'het plan met een opstarttijd die niet te lezen is'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: na de herstart wacht Capture hoogstens 300 seconden tot TiWorker.exe stilstaat; blijft hij draaien, dan beslist de controle' -Action {
+        $busy = New-Case 'tiworker-bezig'
+        $busyWorld = New-World @{ TiWorkerBusySeconds = 60 }
+        $busyRun = Invoke-Capture -Case $busy -World $busyWorld -Apply
+        Assert-Equal 0 $busyRun.Exit ('TiWorker die nog even bezig is: ' + $busyRun.Text)
+        Assert-True ($busyRun.Text -match 'WACHT: TiWorker\.exe \(servicing\) draait; het script wacht hoogstens 300 seconden tot hij stilstaat') 'het script meldt dat het wacht'
+        Assert-True ($busyRun.Text -match 'OK: TiWorker\.exe staat stil') 'en dat hij stilstaat'
+        Assert-True ($busyRun.Text -match 'CONTROLE geen-openstaande-servicing: OK') 'de controle slaagt daarna'
+        Assert-True ($busyWorld.Sleeps -ge 12) 'er is minstens 60 seconden (nepklok) gewacht'
+        Assert-True ((Get-LineIndex $busyRun 'WACHT: TiWorker') -lt (Get-LineIndex $busyRun 'CONTROLE proces-64-bit')) 'het wachten gaat aan de controles vooraf'
+
+        $stuck = New-Case 'tiworker-blijft'
+        $stuckWorld = New-World @{ TiWorker = $true }
+        $stuckRun = Invoke-Capture -Case $stuck -World $stuckWorld -Apply
+        Assert-Failure $stuckRun 'servicing-pending' 'TiWorker blijft draaien'
+        Assert-True ($stuckRun.Text -match 'WAARSCHUWING: TiWorker\.exe draait nog; de controle geen-openstaande-servicing beslist') 'na de wachttijd een waarschuwing'
+        Assert-True ($stuckWorld.Sleeps -ge 60) 'de wachttijd is 60 keer 5 seconden'
+        Assert-Equal 0 @($stuckWorld.Calls).Count 'er is niets veranderd'
+
+        $plan = New-Case 'tiworker-plan'
+        $planWorld = New-World @{ TiWorkerBusySeconds = 60 }
+        $planRun = Invoke-Capture -Case $plan -World $planWorld
+        Assert-Equal 0 $planWorld.Sleeps 'een plan wacht niet'
+        Assert-True ($planRun.Text -match 'CONTROLE geen-openstaande-servicing: FOUT servicing-pending \(TiWorker draait\)') 'het plan meldt de servicing'
+
+        $none = New-Case 'tiworker-stil'
+        $noneRun = Invoke-Capture -Case $none -World (New-World) -Apply
+        Assert-True ($noneRun.Text -notmatch 'TiWorker\.exe \(servicing\)') 'zonder TiWorker geen melding'
     }
 
     Invoke-ImageTest -Name 'Prepare-Capture: de echte haken van de markering (schrijven, bestaan, weghalen) en van de opstarttijd werken op een tijdelijke map' -Action {
