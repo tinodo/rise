@@ -456,6 +456,14 @@ Invoke-ImageTest -Name 'Parameters: de bouw-VM krijgt een exacte versie, een eig
     Assert-Equal 128 $parameters.osDiskSizeGB 'de schijf uit de configuratie'
     Assert-Equal 'risebuilder' $parameters.adminUsername 'het beheerdersaccount van de bouw'
     Assert-True ($parameters.adminUsername -cne $script:TestVmAdminUsername) 'anders dan dat van een test-VM, zodat de controle op de test-VM het verschil ziet'
+    # De standaardwaarden in de Bicep-bestanden volgen de namen van de pipeline: wijkt er een af, dan bewijst de controle op de test-VM niets.
+    $buildBicep = Get-Content -LiteralPath (Join-Path $bicepDirectory 'build-vm.bicep') -Raw
+    $testBicep = Get-Content -LiteralPath (Join-Path $bicepDirectory 'test-vm.bicep') -Raw
+    Assert-True ($buildBicep -match "(?m)^param adminUsername string = '(?<name>[^']+)'") 'build-vm.bicep heeft een standaardwaarde voor adminUsername'
+    Assert-Equal $script:BuildAdminUsername $Matches['name'] 'de standaardwaarde in build-vm.bicep is het beheerdersaccount van de bouw'
+    Assert-True ($testBicep -match "(?m)^param adminUsername string = '(?<name>[^']+)'") 'test-vm.bicep heeft een standaardwaarde voor adminUsername'
+    Assert-Equal $script:TestVmAdminUsername $Matches['name'] 'de standaardwaarde in test-vm.bicep is het beheerdersaccount van de test-VM'
+    Assert-True ($script:BuildAdminUsername -ine $script:TestVmAdminUsername) 'en de twee verschillen'
     Assert-True ($parameters.computerName.Length -le 15 -and $parameters.computerName -cne 'risetest1') 'de computernaam van de bouw-VM past in 15 tekens'
     $json = ConvertTo-DeploymentParameterFile -Parameters $parameters
     Assert-True (-not (Test-TextContainsGuid -Text $json)) 'geen GUID in de parameters'

@@ -252,7 +252,7 @@ function Invoke-VmFakeCommand {
                 $hygiene = $options.Hygiene
                 if ($hygiene -is [string]) { return New-RunCommandAnswer -StdOut $hygiene }
                 $vmNumber = ([string] (Get-OptionValue -Arguments $Arguments -Name '--name')) -replace '\D', ''
-                $values = [ordered]@{ computerName = "RISETEST$vmNumber"; buildAdminListed = $false; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @() }
+                $values = [ordered]@{ computerName = "RISETEST$vmNumber"; buildAdminListed = $false; buildAccounts = @(); buildMembers = @(); buildFolders = @(); adminRid = '500'; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @() }
                 if ($null -ne $hygiene) { foreach ($key in $hygiene.Keys) { $values[$key] = $hygiene[$key] } }
                 return New-RunCommandAnswer -StdOut ('RISE-HYGIENE ' + ($values | ConvertTo-Json -Compress))
             }
@@ -1251,7 +1251,10 @@ try {
     }
 
     Invoke-ImageTest -Name 'Controle van het image: elk punt is gemeten of niet gemeten, en een afwijking laat de test mislukken' -Action {
-        $good = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'
+        # De velden van het script over het bouwaccount (accounts, leden van Administrators en mappen met de naam risebuilder*, en het RID van
+        # het account van de test-VM); de vaste voorbeelden hieronder hebben ze zonder afwijking.
+        $withBuildFields = { param([string] $Json) $Json.Replace('"buildAdminListed":false,', '"buildAdminListed":false,"buildAccounts":[],"buildMembers":[],"buildFolders":[],"adminRid":"500",') }
+        $good = & $withBuildFields 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'
         $probeOk = New-ProbeText -Ready $true | ConvertFrom-Json
         $points = @(Get-TestVmHygienePoint -Output "ruis`n$good`nmeer ruis" -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)
         Assert-Equal 6 $points.Count 'zes punten'
@@ -1272,13 +1275,62 @@ try {
             @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":null}'; Index = 5; State = 'niet gemeten' },
             @{ Json = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1}'; Index = 5; State = 'niet gemeten' })
         foreach ($case in $cases) {
-            $found = @(Get-TestVmHygienePoint -Output $case.Json -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)
+            $found = @(Get-TestVmHygienePoint -Output (& $withBuildFields $case.Json) -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)
             Assert-Equal $case.State $found[$case.Index].State "punt $($case.Index + 1): $($case.Json)"
         }
         foreach ($output in '', 'geen sentinel', 'RISE-HYGIENE {kapot') {
             $none = @(Get-TestVmHygienePoint -Output $output -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)
             Assert-Equal 6 @($none | Where-Object { $_.State -eq 'niet gemeten' }).Count "zonder geldige regel is alles niet gemeten: '$output'"
         }
+
+        # Het bouwaccount: er mag na de eerste start geen account, geen lid van Administrators en geen map onder Users met de naam van het
+        # bouwaccount (risebuilder*) meer zijn. Bij een afwijking staat welke naam er staat en of het account is ingeschakeld. Het RID van
+        # het account van de test-VM is informatie: 500 is het ingebouwde account, door Azure hernoemd.
+        $buildCases = @(
+            @{ Name = 'een ingeschakeld account'; Fields = '"buildAdminListed":true,"buildAccounts":[{"name":"risebuilder","enabled":true}],"buildMembers":[],"buildFolders":[],"adminRid":"500"'; State = 'afwijking'; Pattern = 'na de eerste start staat er nog van het bouwaccount \(risebuilder\*\): account risebuilder \(ingeschakeld\)' },
+            @{ Name = 'een uitgeschakeld account'; Fields = '"buildAdminListed":true,"buildAccounts":[{"name":"risebuilder","enabled":false}],"buildMembers":[],"buildFolders":[],"adminRid":"1001"'; State = 'afwijking'; Pattern = 'account risebuilder \(uitgeschakeld\).*RID 1001 en is dus niet het ingebouwde beheerdersaccount' },
+            @{ Name = 'een account met een achtervoegsel'; Fields = '"buildAdminListed":true,"buildAccounts":[{"name":"risebuilder2","enabled":true}],"buildMembers":[],"buildFolders":[],"adminRid":null'; State = 'afwijking'; Pattern = 'account risebuilder2 \(ingeschakeld\)' },
+            @{ Name = 'een account zonder bekende staat'; Fields = '"buildAdminListed":true,"buildAccounts":[{"name":"risebuilder"}],"buildMembers":[],"buildFolders":[],"adminRid":"500"'; State = 'afwijking'; Pattern = 'account risebuilder \(niet gelezen of hij is ingeschakeld\)' },
+            @{ Name = 'een lid van Administrators'; Fields = '"buildAdminListed":true,"buildAccounts":[],"buildMembers":["risebuilder"],"buildFolders":[],"adminRid":"500"'; State = 'afwijking'; Pattern = 'lid van de groep Administrators: risebuilder' },
+            @{ Name = 'een map onder Users (een profiel)'; Fields = '"buildAdminListed":true,"buildAccounts":[],"buildMembers":[],"buildFolders":["risebuilder","risebuilder.RISETEST1"],"adminRid":"500"'; State = 'afwijking'; Pattern = 'map risebuilder onder Users, map risebuilder\.RISETEST1 onder Users.*RID 500: het is het ingebouwde beheerdersaccount van het image, door Azure hernoemd' },
+            @{ Name = 'alles schoon, account van de test-VM is RID 500'; Fields = '"buildAdminListed":false,"buildAccounts":[],"buildMembers":[],"buildFolders":[],"adminRid":"500"'; State = 'ok'; Pattern = 'geen account, geen lid van de groep Administrators en geen map onder Users met de naam van het bouwaccount \(risebuilder\*\); het account van de test-VM \(riseadmin\) heeft RID 500: het is het ingebouwde beheerdersaccount van het image, door Azure hernoemd' },
+            @{ Name = 'alles schoon, een ander RID'; Fields = '"buildAdminListed":false,"buildAccounts":[],"buildMembers":[],"buildFolders":[],"adminRid":"1001"'; State = 'ok'; Pattern = 'RID 1001 en is dus niet het ingebouwde beheerdersaccount' },
+            @{ Name = 'alles schoon, RID onbekend'; Fields = '"buildAdminListed":false,"buildAccounts":[],"buildMembers":[],"buildFolders":[],"adminRid":null'; State = 'ok'; Pattern = '^geen account, geen lid van de groep Administrators en geen map onder Users met de naam van het bouwaccount \(risebuilder\*\)$' },
+            @{ Name = 'de mappen onder Users zijn niet gelezen'; Fields = '"buildAdminListed":false,"buildAccounts":[],"buildMembers":[],"buildFolders":null,"adminRid":"500"'; State = 'niet gemeten'; Pattern = 'de mappen onder Users zijn niet gelezen: een profiel met die naam is niet uitgesloten' },
+            @{ Name = 'het veld voor de mappen ontbreekt'; Fields = '"buildAdminListed":false,"buildAccounts":[],"buildMembers":[],"adminRid":"500"'; State = 'niet gemeten'; Pattern = 'niet gelezen' },
+            @{ Name = 'een afwijking blijft een afwijking als de mappen niet zijn gelezen'; Fields = '"buildAdminListed":true,"buildAccounts":[{"name":"risebuilder","enabled":true}],"buildMembers":[],"buildFolders":null,"adminRid":"500"'; State = 'afwijking'; Pattern = 'account risebuilder \(ingeschakeld\)' },
+            @{ Name = 'het oude veld alleen: afwijking zonder namen'; Fields = '"buildAdminListed":true'; State = 'afwijking'; Pattern = 'het beheerdersaccount van de bouw staat in de lokale gebruikers of in de groep Administrators' },
+            @{ Name = 'geen lijst met lokale gebruikers'; Fields = '"buildAccounts":[],"buildMembers":[],"buildFolders":[]'; State = 'niet gemeten'; Pattern = 'de lijst met lokale gebruikers is niet gelezen' })
+        foreach ($case in $buildCases) {
+            $json = 'RISE-HYGIENE {"computerName":"RISETEST1",' + $case.Fields + ',"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":[]}'
+            $point = @(Get-TestVmHygienePoint -Output $json -ExpectedComputerName 'risetest1' -BuildComputerName 'risebuild' -Probe $probeOk)[1]
+            Assert-Equal 'Bouwaccount staat niet in het image' $point.Name "het punt van het bouwaccount ($($case.Name))"
+            Assert-Equal $case.State $point.State "bouwaccount, $($case.Name): $($point.Detail)"
+            Assert-True ($point.Detail -match $case.Pattern) "bouwaccount, $($case.Name): de melding noemt de naam en de staat ('$($point.Detail)')"
+        }
+
+        # De test-VM heeft een ander beheerdersaccount dan de bouw-VM, anders bewijst het ontbreken van het bouwaccount niets.
+        Assert-True ($script:BuildAdminUsername -ine $script:TestVmAdminUsername) 'de namen van de bouw-VM en de test-VM verschillen'
+        Assert-Throws { Assert-TestVmAdminDiffersFromBuildAdmin -BuildAdminName 'risebuilder' -TestAdminName 'RiseBuilder' } 'zelfde naam|hetzelfde' 'dezelfde naam, ook met andere hoofdletters, wordt geweigerd'
+        Assert-Throws { New-TestVmHygieneLine -BuildAdminName 'riseadmin' -AllowedUser @('Administrator') -DeployedUtc ([datetime]::UtcNow) } 'hetzelfde als dat van de bouw-VM' 'het script wordt niet gemaakt als de namen gelijk zijn'
+        Assert-Throws { New-TestVmHygieneLine -BuildAdminName 'risebuilder' -TestAdminName 'risebuilder' -AllowedUser @('Administrator') -DeployedUtc ([datetime]::UtcNow) } 'hetzelfde als dat van de bouw-VM' 'ook niet met een uitdrukkelijke naam'
+        $hygieneText = (New-TestVmHygieneLine -BuildAdminName 'risebuilder' -TestAdminName 'riseadmin' -AllowedUser @('Administrator', 'riseadmin') -DeployedUtc ([datetime]::UtcNow)) -join "`n"
+        Assert-True ($hygieneText -match "\`$testAdmin = 'riseadmin'" -and $hygieneText -match "-like \(\`$buildAdmin \+ '\*'\)") 'het script kent het account van de test-VM en zoekt op de naam van het bouwaccount met een sterretje'
+        $vmArguments = @{
+            Plan = [pscustomobject]@{ Region = 'westeurope'; VmName = 'vm-risetest-1'; ComputerName = 'risetest1'; NetworkName = 'vnet-risetest-1'; GalleryResourceGroup = 'rg-rise-gallery-primary'; Gallery = 'rise_exam_primary' }
+            Settings = [pscustomobject]@{ VmSize = 'Standard_D4s_v5' }; ImageDefinitionName = 'rise-win11-exam'; ImageVersion = '2026.12.2'
+            Tags = [ordered]@{ 'rise-owner' = 'rise' }; ProfileJson = '{}'; AdminPassword = ('Voorbeeld' + '-1.wachtwoord')
+        }
+        $testVm = New-TestVmParameters @vmArguments -Phase Vm
+        Assert-Equal $script:TestVmAdminUsername $testVm.adminUsername 'de test-VM krijgt zijn eigen beheerdersaccount uitdrukkelijk mee'
+        Assert-True ($testVm.adminUsername -ine $script:BuildAdminUsername) 'dat is een ander dan dat van de bouw'
+        Assert-True (-not (New-TestVmParameters @vmArguments -Phase Entra).Contains('adminUsername')) 'fase Entra geeft het niet nogmaals mee'
+        $previousBuildName = $script:BuildAdminUsername
+        try {
+            $script:BuildAdminUsername = 'RISEADMIN'
+            Assert-Throws { New-TestVmParameters @vmArguments -Phase Vm } 'hetzelfde als dat van de bouw-VM' 'gelijke namen: de pipeline maakt de test-VM niet'
+        }
+        finally { $script:BuildAdminUsername = $previousBuildName }
 
         # Het laatste punt: de lijst met mappen rise-* onder Users en de check captureLeftoverProfile van de probe, allebei nodig.
         $folderBad = 'RISE-HYGIENE {"computerName":"RISETEST1","buildAdminListed":false,"users":[],"admins":[],"folders":[],"cdrom":1,"riseFolders":["rise-sysprep"]}'
@@ -1345,6 +1397,17 @@ try {
         $clean = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True $clean.Passed 'zonder resten slaagt de test-VM'
         Assert-True (($clean.Lines -join "`n") -match 'Geen resten van het vastleggen[^:]*: gemeten, in orde \(geen map rise-\* onder Users en de probe-check captureLeftoverProfile is waar\)') 'en het punt staat als gemeten, in orde'
+        Assert-True (($clean.Lines -join "`n") -match 'Bouwaccount staat niet in het image: gemeten, in orde \(geen account, geen lid van de groep Administrators en geen map onder Users met de naam van het bouwaccount \(risebuilder\*\); het account van de test-VM \(riseadmin\) heeft RID 500: het is het ingebouwde beheerdersaccount van het image, door Azure hernoemd\)') 'het bouwaccount staat er niet meer en het account van de test-VM is het ingebouwde account (RID 500)'
+        $hygieneRun = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'RISE-HYGIENE' })[0]
+        Assert-True ($hygieneRun -match "\`$testAdmin = 'riseadmin'" -and $hygieneRun -match "\`$buildAdmin = 'risebuilder'") 'het script op de test-VM kent beide namen, en ze verschillen'
+
+        # Een bouwaccount dat na de eerste start nog bestaat (Azure hernoemde het ingebouwde account dan niet): een mislukte test, met de naam
+        # en de staat.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ buildAdminListed = $true; buildAccounts = @(@{ name = 'risebuilder'; enabled = $true }); adminRid = '1001' } }
+        $context = New-HookContext -Name 'h7' -AppControlMode 'enforced'
+        $leftAccount = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $leftAccount.Passed) 'een bouwaccount dat na de eerste start nog bestaat, is een mislukte test: de versie komt niet op de goedgekeurde lijst'
+        Assert-True (($leftAccount.Lines -join "`n") -match 'Bouwaccount staat niet in het image: gemeten, AFWIJKING \(na de eerste start staat er nog van het bouwaccount \(risebuilder\*\): account risebuilder \(ingeschakeld\); het account van de test-VM \(riseadmin\) heeft RID 1001 en is dus niet het ingebouwde beheerdersaccount\)') 'met de naam, de staat en het RID in de samenvatting'
 
         $settings = Get-PostBuildSettings -Config $context.Config
         $withExtra = [pscustomobject]@{ AllowedLocalUsers = @('examenbeheer') }
@@ -1384,10 +1447,14 @@ try {
         Assert-True ($found[5].State -ne 'niet gemeten') 'de mappen onder Users zijn gelezen (met een probe die de check meldt)'
 
         # De mappen rise-* onder Users, echt gelezen in een nagemaakte systeemschijf: rise-sysprep (ook met een achtervoegsel) telt, de rest niet.
+        # Het bouwaccount: een map risebuilder* onder Users telt als resten van het bouwaccount (ook met een achtervoegsel en in andere hoofdletters);
+        # riseadmin, risebuilder2 is er ook een (begint met risebuilder) en Public niet.
         $probeOk = New-ProbeText -Ready $true | ConvertFrom-Json
         $local = @(
-            @{ Name = 'met'; Folders = @('rise-sysprep', 'RISE-SYSPREP.TESTVM', 'riseadmin', 'risebuilder', 'Public'); State = 'afwijking' },
-            @{ Name = 'zonder'; Folders = @('riseadmin', 'risebuilder', 'Public', 'Default'); State = 'ok' })
+            @{ Name = 'met'; Folders = @('rise-sysprep', 'RISE-SYSPREP.TESTVM', 'riseadmin', 'risebuilder', 'RiseBuilder.TESTVM', 'Public'); State = 'afwijking'; Build = 'afwijking'; BuildFolders = 'map risebuilder onder Users, map RiseBuilder\.TESTVM onder Users' },
+            @{ Name = 'zonder'; Folders = @('riseadmin', 'risebuilder', 'Public', 'Default'); State = 'ok'; Build = 'afwijking'; BuildFolders = 'map risebuilder onder Users' },
+            @{ Name = 'achtervoegsel'; Folders = @('riseadmin', 'risebuilder2', 'Public'); State = 'ok'; Build = 'afwijking'; BuildFolders = 'map risebuilder2 onder Users' },
+            @{ Name = 'schoon'; Folders = @('riseadmin', 'Public', 'Default'); State = 'ok'; Build = 'ok'; BuildFolders = '' })
         foreach ($case in $local) {
             $fakeDrive = Join-Path $directory $case.Name
             foreach ($folder in $case.Folders) { New-Item -ItemType Directory -Force -Path (Join-Path (Join-Path $fakeDrive 'Users') $folder) | Out-Null }
@@ -1400,10 +1467,16 @@ try {
             }
             $localLine = @($localOutput | Where-Object { $_ -match '^RISE-HYGIENE \{' })
             Assert-Equal 1 $localLine.Count "het script geeft een regel ($($case.Name)): $($localOutput -join ' | ')"
-            $localPoint = (Get-TestVmHygienePoint -Output $localLine[0] -ExpectedComputerName $env:COMPUTERNAME -BuildComputerName 'risebuild' -Probe $probeOk)[5]
+            $localPoints = @(Get-TestVmHygienePoint -Output $localLine[0] -ExpectedComputerName $env:COMPUTERNAME -BuildComputerName 'risebuild' -Probe $probeOk)
+            $localPoint = $localPoints[5]
             Assert-Equal $case.State $localPoint.State "mappen onder Users ($($case.Name)): $($localPoint.Detail)"
             if ($case.State -eq 'afwijking') {
                 Assert-True ($localPoint.Detail -match 'rise-sysprep' -and $localPoint.Detail -match 'RISE-SYSPREP\.TESTVM' -and $localPoint.Detail -notmatch 'riseadmin|risebuilder|Public') 'precies de twee mappen rise-*'
+            }
+            $buildPoint = $localPoints[1]
+            Assert-Equal $case.Build $buildPoint.State "het bouwaccount ($($case.Name)): $($buildPoint.Detail)"
+            if ($case.Build -eq 'afwijking') {
+                Assert-True ($buildPoint.Detail -match $case.BuildFolders -and $buildPoint.Detail -notmatch 'riseadmin|Public|Default|rise-sysprep') "alleen de mappen risebuilder* staan in de melding ($($case.Name)): $($buildPoint.Detail)"
             }
         }
     }

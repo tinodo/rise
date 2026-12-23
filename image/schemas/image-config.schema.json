@@ -69,7 +69,7 @@
           "maximum": 210
         },
         "continueAfterStepFailure": {
-          "description": "Diagnosemodus (alleen bij buildMethod vm; standaard false). Faalt een stap met een afsluitcode, dan legt de pipeline de naam, de afsluitcode en de laatste regels vast en draait ze de volgende stappen toch, daarna het opruimen van het bouwaccount en Prepare-Capture (met de labels diagnose-...). Er ontstaat nooit een imageversie en nooit een test-VM; de run eindigt als mislukt en de samenvatting noemt alle mislukte stappen. Fouten van de omgeving (VM niet te bereiken, een Run Command die blijft hangen, een tijdslimiet, een verkeerd beveiligingstype) breken altijd af.",
+          "description": "Diagnosemodus (alleen bij buildMethod vm; standaard false). Faalt een stap met een afsluitcode, dan legt de pipeline de naam, de afsluitcode en de laatste regels vast en draait ze de volgende stappen toch, daarna het opruimen van het bouwaccount en Prepare-Capture (met de labels diagnose-...). Faalt een stap van de vastlegfase zelf (remove-build-account, file-prepare-capture, prepare-capture), dan draaien de overige stappen van die fase als diagnose. Er ontstaat nooit een imageversie en nooit een test-VM; de run eindigt als mislukt en de samenvatting noemt alle mislukte stappen. Fouten van de omgeving (VM niet te bereiken, een Run Command die blijft hangen, een tijdslimiet, een verkeerd beveiligingstype) breken altijd af.",
           "type": "boolean"
         }
       }
