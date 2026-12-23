@@ -17,9 +17,10 @@
     "buildTimeoutMinutes": 120,
     "continueAfterStepFailure": true,
     "sysprepTimeoutMinutes": 8,
+    "sysprepStrategy": "StartProcess",
     "sysprepLab": {
       "control": false,
-      "strategies": ["TaskS4U", "StartProcess", "TaskBuiltinAdmin", "StartProcessBuiltinAdmin"],
+      "strategies": ["TaskS4U", "TaskBuiltinAdmin", "StartProcessBuiltinAdmin"],
       "timeoutMinutes": 5
     }
   },

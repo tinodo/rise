@@ -165,14 +165,33 @@ function Get-WindowsUpdateSettings {
     }
 }
 
-# Sysprep bij de bouwmethode vm (buildVm.sysprepTimeoutMinutes en buildVm.sysprepLab). TimeoutMinutes is $null als de configuratie geen
+# Sysprep bij de bouwmethode vm (buildVm.sysprepStrategy, buildVm.sysprepTimeoutMinutes en buildVm.sysprepLab). TimeoutMinutes is $null als de configuratie geen
 # wachttijd noemt: de pipeline geeft Prepare-Capture.ps1 dan niet de parameter -SysprepTimeoutSeconds mee en het script gebruikt zijn eigen
-# standaard (20 minuten). Lab is $null zonder sysprepLab. De namen van de strategieen zijn die van de parameter -Strategy van
+# standaard (20 minuten). Strategy is de strategie van de gewone Capture (-Strategy): de productieset Account, TaskS4U en StartProcess, standaard StartProcess
+# (geen Taakplanner). Gemeten op een kale Azure-VM (control-run, zonder de lockdown van de volle keten): StartProcess slaagde, Account en TaskS4U startten nooit een
+# proces (sysprep-not-started). De pipeline geeft de strategie altijd mee en probeert er nooit een tweede na een mislukking: na een gestarte
+# sysprep die mislukt of verloopt is de VM onbruikbaar. Lab is $null zonder sysprepLab. De namen van de strategieen zijn die van de parameter -Strategy van
 # Prepare-Capture.ps1. Met control true staat de strategie Account altijd vooraan: staat ze niet in de lijst, dan komt ze erbij. De strategieen na Account,
 # AccountXaml en System (TaskS4U, StartProcess, TaskBuiltinAdmin en StartProcessBuiltinAdmin) zijn er om te meten waarom de taak als het tijdelijke account op
-# Queued blijft staan; wat elke doet, staat in image/build/vm/README.md.
+# Queued blijft staan; wat elke doet, staat in image/build/vm/README.md. AccountXaml, System, TaskBuiltinAdmin en StartProcessBuiltinAdmin zijn alleen voor het lab.
 $script:SysprepLabStrategies = @('Account', 'AccountXaml', 'System', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin')
+$script:SysprepProductionStrategies = @('Account', 'TaskS4U', 'StartProcess')
+$script:DefaultSysprepStrategy = 'StartProcess'
 $script:DefaultSysprepLabMinutes = 8
+
+# Wat de control-run op een kale Azure-VM over een strategie van de gewone Capture liet zien, voor de preflight en de samenvatting. Leeg voor StartProcess.
+function Get-SysprepStrategyMeasurement {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Strategy
+    )
+
+    if ($Strategy -ceq 'Account' -or $Strategy -ceq 'TaskS4U') {
+        return "Let op: op een kale Azure-VM (control-run, zonder de lockdown van de volle keten) startte de taak van de strategie $Strategy nooit een proces (sysprep-not-started); StartProcess slaagde daar. Account en TaskS4U blijven kiesbaar, maar starten op die VM niet."
+    }
+    return ''
+}
 
 function Get-SysprepSettings {
     [CmdletBinding()]
@@ -183,17 +202,24 @@ function Get-SysprepSettings {
 
     $section = Get-OptionalProperty -InputObject $Config -Name 'buildVm'
     $timeout = Get-OptionalProperty -InputObject $section -Name 'sysprepTimeoutMinutes'
+    $strategy = Get-OptionalProperty -InputObject $section -Name 'sysprepStrategy'
+    if ($null -eq $strategy) {
+        $strategy = $script:DefaultSysprepStrategy
+    }
+    if ($script:SysprepProductionStrategies -cnotcontains [string] $strategy) {
+        throw "buildVm.sysprepStrategy kent de strategie '$strategy' niet. Productie: $($script:SysprepProductionStrategies -join ', '). AccountXaml, System, TaskBuiltinAdmin en StartProcessBuiltinAdmin zijn alleen voor het sysprep-lab."
+    }
     $lab = Get-OptionalProperty -InputObject $section -Name 'sysprepLab'
     $labSettings = $null
     if ($null -ne $lab) {
         $control = ((Get-OptionalProperty -InputObject $lab -Name 'control' -Default $false) -eq $true)
         $strategies = [System.Collections.Generic.List[string]]::new()
-        foreach ($strategy in @(Get-OptionalProperty -InputObject $lab -Name 'strategies' -Default @())) {
-            if ($script:SysprepLabStrategies -cnotcontains [string] $strategy) {
-                throw "buildVm.sysprepLab.strategies kent de strategie '$strategy' niet. Bekend: $($script:SysprepLabStrategies -join ', ')."
+        foreach ($labStrategy in @(Get-OptionalProperty -InputObject $lab -Name 'strategies' -Default @())) {
+            if ($script:SysprepLabStrategies -cnotcontains [string] $labStrategy) {
+                throw "buildVm.sysprepLab.strategies kent de strategie '$labStrategy' niet. Bekend: $($script:SysprepLabStrategies -join ', ')."
             }
-            if (-not $strategies.Contains([string] $strategy)) {
-                $strategies.Add([string] $strategy)
+            if (-not $strategies.Contains([string] $labStrategy)) {
+                $strategies.Add([string] $labStrategy)
             }
         }
         if ($control -and -not $strategies.Contains('Account')) {
@@ -207,6 +233,7 @@ function Get-SysprepSettings {
     }
     return [pscustomobject]@{
         TimeoutMinutes = $(if ($null -ne $timeout) { [int] $timeout } else { $null })
+        Strategy = [string] $strategy
         Lab = $labSettings
     }
 }
@@ -346,10 +373,19 @@ function Assert-ImageConfig {
     if ($method -eq 'aib' -and (Get-OptionalProperty -InputObject $config.buildVm -Name 'continueAfterStepFailure' -Default $false) -eq $true) {
         $problems.Add('buildVm.continueAfterStepFailure werkt alleen bij buildMethod vm: Image Builder stopt bij de eerste mislukte stap.')
     }
-    # Sysprep bij de bouwmethode vm: de wachttijd en het lab. Image Builder voert sysprep zelf uit; de lab-proeven leggen niets vast en laten
+    # Sysprep bij de bouwmethode vm: de strategie, de wachttijd en het lab. Image Builder voert sysprep zelf uit; de lab-proeven leggen niets vast en laten
     # de run altijd mislukken, dus ze horen bij de diagnosemodus.
     if ($method -eq 'aib' -and $null -ne (Get-OptionalProperty -InputObject $config.buildVm -Name 'sysprepTimeoutMinutes')) {
         $problems.Add('buildVm.sysprepTimeoutMinutes werkt alleen bij buildMethod vm: Image Builder voert sysprep zelf uit.')
+    }
+    $sysprepStrategy = Get-OptionalProperty -InputObject $config.buildVm -Name 'sysprepStrategy'
+    if ($null -ne $sysprepStrategy) {
+        if ($method -eq 'aib') {
+            $problems.Add('buildVm.sysprepStrategy werkt alleen bij buildMethod vm: Image Builder voert sysprep zelf uit.')
+        }
+        if ($script:SysprepProductionStrategies -cnotcontains [string] $sysprepStrategy) {
+            $problems.Add("buildVm.sysprepStrategy '$sysprepStrategy' is geen strategie voor de gewone Capture. Toegestaan: $($script:SysprepProductionStrategies -join ', '). AccountXaml, System, TaskBuiltinAdmin en StartProcessBuiltinAdmin zijn alleen voor het sysprep-lab (buildVm.sysprepLab).")
+        }
     }
     if ($null -ne (Get-OptionalProperty -InputObject $config.buildVm -Name 'sysprepLab')) {
         if ($method -eq 'aib') {
@@ -943,7 +979,8 @@ function New-BuildAccountRemovalStep {
 # ConvertTo-PostPackCustomizer): de fase Mark (stap prepare-capture-mark, na de lockdown en VOOR de herstart: het script schrijft de
 # markering waardoor de taak RISE First Boot bij die herstart niets doet) en de fase Capture (stap prepare-capture, NA de herstart: sysprep).
 # Elke aanroep haalt het script zelf op (file-prepare-capture-mark en file-prepare-capture): de PowerShell-stap ruimt het tijdelijke script
-# na afloop op, dus de tweede aanroep kan niet op het script van de eerste rekenen. De fase staat altijd als argument in de aanroep.
+# na afloop op, dus de tweede aanroep kan niet op het script van de eerste rekenen. De fase staat altijd als argument in de aanroep. De fase Capture
+# krijgt ook -Strategy (buildVm.sysprepStrategy: Account, TaskS4U of StartProcess) en, als de configuratie een wachttijd noemt, -SysprepTimeoutSeconds.
 function New-PrepareCaptureStep {
     [CmdletBinding()]
     param(
@@ -959,11 +996,22 @@ function New-PrepareCaptureStep {
 
         # Alleen voor de fase Capture: hoe lang het script op sysprep wacht (-SysprepTimeoutSeconds). Bij 0 geeft de pipeline de parameter niet
         # mee en geldt de standaard van het script (20 minuten).
-        [int] $SysprepTimeoutSeconds = 0
+        [int] $SysprepTimeoutSeconds = 0,
+
+        # Alleen voor de fase Capture: de strategie van de gewone Capture (-Strategy; de productieset, zie $script:SysprepProductionStrategies). Leeg: de pipeline
+        # geeft de parameter niet mee en het script gebruikt zijn eigen standaard (Account). De pipeline zelf geeft altijd een strategie mee.
+        [AllowEmptyString()]
+        [string] $Strategy = ''
     )
 
+    if ($Strategy -ne '' -and $script:SysprepProductionStrategies -cnotcontains $Strategy) {
+        throw "De strategie '$Strategy' is niet voor de gewone Capture. Toegestaan: $($script:SysprepProductionStrategies -join ', ')."
+    }
     $arguments = [System.Collections.Generic.List[object]]::new()
     $arguments.Add([pscustomobject]@{ parameter = 'Phase'; value = $Phase })
+    if ($Phase -eq 'Capture' -and $Strategy -ne '') {
+        $arguments.Add([pscustomobject]@{ parameter = 'Strategy'; value = $Strategy })
+    }
     if ($Phase -eq 'Capture' -and $SysprepTimeoutSeconds -gt 0) {
         $arguments.Add([pscustomobject]@{ parameter = 'SysprepTimeoutSeconds'; value = [string] $SysprepTimeoutSeconds })
     }
@@ -1055,7 +1103,9 @@ function New-SysprepLabStep {
 
 # Wat de pipeline van Prepare-Capture.ps1 verwacht: de parameters -Apply en -Phase, met Mark en Capture in de ValidateSet van -Phase, en de
 # resultaatregels RISE-MARK {"ok":true,"marked":true} en RISE-CAPTURE {"ok":true,"state":"..."} in de tekst. Noemt de configuratie een wachttijd
-# voor sysprep (buildVm.sysprepTimeoutMinutes), dan ook de parameter -SysprepTimeoutSeconds. Heeft ze het sysprep-lab (buildVm.sysprepLab), dan
+# voor sysprep (buildVm.sysprepTimeoutMinutes), dan ook de parameter -SysprepTimeoutSeconds. De gewone Capture krijgt altijd een strategie
+# (buildVm.sysprepStrategy, -CaptureStrategy): dan moet -Strategy bestaan en die strategie in zijn ValidateSet staan (zonder ValidateSet in de tekst van het script).
+# Heeft ze het sysprep-lab (buildVm.sysprepLab), dan
 # ook de fase Diagnose met -Part (een ValidateRange van -Part moet het hoogste deel van $script:SysprepDiagnoseParts toelaten), en voor de proeven de
 # parameters -Lab, -Strategy (met elke strategie van de configuratie) en
 # -WeggegooideVm. De preflight controleert dit op de commit van de build, zodat een script dat de fasen niet kent de run stopt voor er iets in
@@ -1073,7 +1123,11 @@ function Get-PrepareCaptureContractProblem {
         [switch] $Lab,
 
         [AllowEmptyCollection()]
-        [string[]] $Strategy = @()
+        [string[]] $Strategy = @(),
+
+        # De strategie van de gewone Capture (buildVm.sysprepStrategy); leeg als de aanroeper er geen vraagt.
+        [AllowEmptyString()]
+        [string] $CaptureStrategy = ''
     )
 
     $problems = [System.Collections.Generic.List[string]]::new()
@@ -1112,6 +1166,9 @@ function Get-PrepareCaptureContractProblem {
             $needed.Add($name)
         }
     }
+    if ($CaptureStrategy -ne '' -and -not $needed.Contains('Strategy')) {
+        $needed.Add('Strategy')
+    }
     foreach ($name in $needed) {
         if (-not $sets.ContainsKey($name)) {
             $problems.Add("de parameter -$name ontbreekt")
@@ -1130,10 +1187,19 @@ function Get-PrepareCaptureContractProblem {
             }
         }
     }
-    # De strategieen: staat er een ValidateSet bij -Strategy, dan moet elke strategie van de configuratie erin staan; zonder ValidateSet moet de
-    # naam als tekst in het script staan.
-    if ($Lab -and $sets.ContainsKey('Strategy')) {
+    # De strategieen: staat er een ValidateSet bij -Strategy, dan moet elke strategie van de configuratie erin staan (die van het lab en die van de gewone Capture);
+    # zonder ValidateSet moet de naam als tekst in het script staan.
+    $strategyNames = [System.Collections.Generic.List[string]]::new()
+    if ($Lab) {
         foreach ($name in $Strategy) {
+            $strategyNames.Add([string] $name)
+        }
+    }
+    if ($CaptureStrategy -ne '' -and -not $strategyNames.Contains($CaptureStrategy)) {
+        $strategyNames.Add($CaptureStrategy)
+    }
+    if ($sets.ContainsKey('Strategy')) {
+        foreach ($name in $strategyNames) {
             $known = $false
             if (@($sets['Strategy']).Count -gt 0) {
                 $known = ($sets['Strategy'] -ccontains $name)
@@ -1178,13 +1244,16 @@ function Get-VmBuildScriptInfo {
 
         [bool] $WindowsUpdate = $true,
 
-        # Wat de configuratie van Prepare-Capture.ps1 vraagt: een wachttijd voor sysprep, en het sysprep-lab met zijn strategieen.
+        # Wat de configuratie van Prepare-Capture.ps1 vraagt: een wachttijd voor sysprep, het sysprep-lab met zijn strategieen en de strategie van de gewone Capture.
         [switch] $SysprepTimeout,
 
         [switch] $Lab,
 
         [AllowEmptyCollection()]
-        [string[]] $LabStrategy = @()
+        [string[]] $LabStrategy = @(),
+
+        [AllowEmptyString()]
+        [string] $CaptureStrategy = ''
     )
 
     $info = @{}
@@ -1205,9 +1274,10 @@ function Get-VmBuildScriptInfo {
             }
         }
         if ($name -eq 'Prepare-Capture.ps1') {
-            $problems = @(Get-PrepareCaptureContractProblem -ScriptText ([IO.File]::ReadAllText($full)) -SysprepTimeout:$SysprepTimeout -Lab:$Lab -Strategy $LabStrategy)
+            $problems = @(Get-PrepareCaptureContractProblem -ScriptText ([IO.File]::ReadAllText($full)) -SysprepTimeout:$SysprepTimeout -Lab:$Lab -Strategy $LabStrategy -CaptureStrategy $CaptureStrategy)
             if ($problems.Count -gt 0) {
                 $asked = "-Apply -Phase 'Mark' en -Apply -Phase 'Capture'"
+                if ($CaptureStrategy -ne '') { $asked = "-Apply -Phase 'Mark' en -Apply -Phase 'Capture' -Strategy '$CaptureStrategy'" }
                 if ($SysprepTimeout -or $Lab) { $asked += ' (met -SysprepTimeoutSeconds)' }
                 if ($Lab) { $asked += ", -Phase 'Diagnose' -Part N en -Phase 'Capture' -Lab -Strategy X -WeggegooideVm voor het sysprep-lab" }
                 throw "$relative past niet bij de pipeline: $($problems -join '; '). De pipeline roept het script aan met $asked en leest RISE-MARK en RISE-CAPTURE."
@@ -1614,8 +1684,10 @@ function New-ImageBuildParameters {
             # De vastlegfase heeft twee delen: MarkSteps (de fase Mark van Prepare-Capture.ps1, na de lockdown en voor de herstart) en
             # CaptureSteps (na de herstart: het bouwaccount en de fase Capture, sysprep). Zie VmBuild.Lib.ps1 (Invoke-VmCapture).
             MarkSteps = @(New-PrepareCaptureStep -Phase Mark -Script $capture -Value $stepValues)
-            CaptureSteps = @(New-BuildAccountRemovalStep) + @(New-PrepareCaptureStep -Phase Capture -Script $capture -Value $stepValues -SysprepTimeoutSeconds $captureTimeoutSeconds)
-            # De wachttijd op sysprep in minuten ($null: niet gevraagd, het script gebruikt zijn standaard) en het sysprep-lab ($null zonder lab).
+            CaptureSteps = @(New-BuildAccountRemovalStep) + @(New-PrepareCaptureStep -Phase Capture -Script $capture -Value $stepValues -SysprepTimeoutSeconds $captureTimeoutSeconds -Strategy $sysprep.Strategy)
+            # De strategie van de gewone Capture (buildVm.sysprepStrategy, standaard StartProcess) en de wachttijd op sysprep in minuten ($null: niet gevraagd, het script
+            # gebruikt zijn standaard) en het sysprep-lab ($null zonder lab).
+            CaptureStrategy = [string] $sysprep.Strategy
             SysprepTimeoutMinutes = $sysprep.TimeoutMinutes
             LabSteps = $labSteps
             ArtifactTags = $artifactTags
@@ -1674,6 +1746,7 @@ function New-ImageBuildParameters {
         Steps = @()
         MarkSteps = @()
         CaptureSteps = @()
+        CaptureStrategy = ''
         SysprepTimeoutMinutes = $null
         LabSteps = $null
         ArtifactTags = $artifactTags

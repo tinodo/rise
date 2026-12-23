@@ -150,26 +150,38 @@ function Get-FakeRunResult {
     elseif ($label -in 'prepare-capture', 'diagnose-prepare-capture') {
         for ($i = 1; $i -le [int] $o.CaptureLines; $i++) { $extra.Add("sysprep regel $i") }
         foreach ($line in @($o.CaptureExtra)) { $extra.Add([string] $line) }
+        # De strategie die het script in RISE-CAPTURE meldt (de gebruikte strategie): standaard die van de gewone Capture. Leeg: een script dat geen strategie meldt.
+        $strategyField = ''
+        if ([string] $o.ReportedStrategy -ne '') { $strategyField = ',"strategy":"' + [string] $o.ReportedStrategy + '"' }
         switch ($o.Capture) {
-            'ok' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}') }
-            'notok' { $extra.Add('RISE-CAPTURE {"ok":false,"state":"IMAGE_STATE_COMPLETE"}') }
-            'wrongstate' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_COMPLETE"}') }
+            'ok' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"' + $strategyField + '}') }
+            'notok' { $extra.Add('RISE-CAPTURE {"ok":false,"state":"IMAGE_STATE_COMPLETE"' + $strategyField + '}') }
+            'wrongstate' { $extra.Add('RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_COMPLETE"' + $strategyField + '}') }
             # Zoals het echte script bij een sysprep dat niet klaar komt: de reden in de resultaatregel en afsluitcode 1.
             'timeout' {
-                $failed = @($extra) + @('SYSPREP: na 480 seconden is ImageState niet bereikt', 'RISE-CAPTURE {"ok":false,"reason":"sysprep-timeout"}')
+                $failed = @($extra) + @('SYSPREP: na 480 seconden is ImageState niet bereikt', ('RISE-CAPTURE {"ok":false,"reason":"sysprep-timeout"' + $strategyField + '}'))
                 return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
             }
             'sysprepfailed' {
-                $failed = @($extra) + @('SYSPREP: de taak is geeindigd zonder ImageState', 'RISE-CAPTURE {"ok":false,"reason":"sysprep-failed"}')
+                $failed = @($extra) + @('SYSPREP: de taak is geeindigd zonder ImageState', ('RISE-CAPTURE {"ok":false,"reason":"sysprep-failed"' + $strategyField + '}'))
                 return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
             }
             # Zoals het echte script als de taak op Queued blijft: sysprep-not-started na de grens van 60 seconden.
             'notstarted' {
-                $failed = @($extra) + @('SYSPREP: sysprep is niet gestart: na 60 seconden staat de taak op Queued (resultaat 0x0) zonder sysprep-proces en zonder setupact.log of setuperr.log', 'RISE-CAPTURE {"ok":false,"reason":"sysprep-not-started"}')
+                $failed = @($extra) + @('SYSPREP: sysprep is niet gestart: na 60 seconden staat de taak op Queued (resultaat 0x0) zonder sysprep-proces en zonder setupact.log of setuperr.log', ('RISE-CAPTURE {"ok":false,"reason":"sysprep-not-started"' + $strategyField + '}'))
+                return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
+            }
+            # De strategie StartProcess: LogonUser of CreateProcessAsUser faalde (het proces is niet gestart), of de native hulpklasse is niet te compileren (een controle, er is niets gewijzigd).
+            'processstartfailed' {
+                $failed = @($extra) + @('FOUT: het proces als rise-sysprep starten (LogonUser en CreateProcessAsUser) mislukte, de volledige tekst:', ('RISE-CAPTURE {"ok":false,"reason":"process-start-failed"' + $strategyField + '}'))
+                return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
+            }
+            'nativefailed' {
+                $failed = @($extra) + @('CONTROLE native-hulpklasse: FOUT native-compile-failed (zie NATIVEFOUT)', ('RISE-CAPTURE {"ok":false,"reason":"native-compile-failed"' + $strategyField + '}'))
                 return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
             }
             'markerMissing' {
-                $failed = @($extra) + @('RISE-CAPTURE {"ok":false,"reason":"build-marker-missing"}')
+                $failed = @($extra) + @('RISE-CAPTURE {"ok":false,"reason":"build-marker-missing"' + $strategyField + '}')
                 return @{ State = 'Failed'; ExitCode = 1; Output = (New-RunText -Label $label -Code 1 -Extra $failed -BootStart $start -BootEnd $now); Error = '' }
             }
             default { $extra.Add('sysprep gestart') }
@@ -198,6 +210,8 @@ function New-VmFake {
         Warnings = @{}
         FoldersLeft = @(0)
         Capture = 'ok'
+        # De strategie die de nep-Capture in RISE-CAPTURE meldt (standaard die van de gewone Capture); leeg: een script dat geen strategie meldt.
+        ReportedStrategy = 'StartProcess'
         Mark = 'ok'
         MarkLines = 0
         # Het sysprep-lab: het aantal regels per diagnose-deel en per proef, extra regels in een diagnose-deel, en de uitslag per strategie
@@ -654,16 +668,22 @@ function Set-LabConfig {
 
         [int] $SysprepMinutes = 8,
 
-        [switch] $NoLab
+        [switch] $NoLab,
+
+        # De strategie van de gewone Capture (buildVm.sysprepStrategy); leeg: geen sleutel, dus de standaard StartProcess.
+        [string] $CaptureStrategy = ''
     )
 
-    $script:LabOptions = @{ Control = $Control; Strategy = @($Strategy); LabMinutes = $LabMinutes; SysprepMinutes = $SysprepMinutes; NoLab = [bool] $NoLab }
+    $script:LabOptions = @{ Control = $Control; Strategy = @($Strategy); LabMinutes = $LabMinutes; SysprepMinutes = $SysprepMinutes; NoLab = [bool] $NoLab; CaptureStrategy = $CaptureStrategy }
     return Set-FixtureConfig -Name $Name -Change {
         param($c)
         $o = $script:LabOptions
         $c.windowsUpdate = [pscustomobject]@{ enabled = $false }
         $c.buildVm | Add-Member -NotePropertyName 'continueAfterStepFailure' -NotePropertyValue $true
         $c.buildVm | Add-Member -NotePropertyName 'sysprepTimeoutMinutes' -NotePropertyValue ([int] $o.SysprepMinutes)
+        if ($o.CaptureStrategy -ne '') {
+            $c.buildVm | Add-Member -NotePropertyName 'sysprepStrategy' -NotePropertyValue ([string] $o.CaptureStrategy)
+        }
         if (-not $o.NoLab) {
             $lab = [pscustomobject]@{ control = [bool] $o.Control; strategies = @($o.Strategy); timeoutMinutes = [int] $o.LabMinutes }
             $c.buildVm | Add-Member -NotePropertyName 'sysprepLab' -NotePropertyValue $lab
@@ -1764,6 +1784,13 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         Assert-Equal 'Phase,Part' ($usedDiagnose -join ',') 'een diagnose-deel krijgt -Phase en -Part, alleen lezen: zonder -Apply'
         Assert-Equal 'Apply,Phase,Lab,Strategy,WeggegooideVm,SysprepTimeoutSeconds' ($usedAttempt -join ',') 'een proef krijgt -Apply, -Phase, -Lab, -Strategy, -WeggegooideVm en -SysprepTimeoutSeconds'
         Assert-Equal 'Apply,Phase,SysprepTimeoutSeconds' ($usedTimeout -join ',') 'de gewone Capture krijgt met een wachttijd ook -SysprepTimeoutSeconds'
+        # De strategie van de gewone Capture (buildVm.sysprepStrategy): -Strategy staat na -Phase, en het echte script kent de hele productieset zonder -Lab.
+        $usedStrategy = @(& $nameOf @((& $powerShellStep @(New-PrepareCaptureStep -Phase Capture -Script $labScriptInfo -Strategy 'StartProcess' -SysprepTimeoutSeconds 480))['inline']))
+        Assert-Equal 'Apply,Phase,Strategy,SysprepTimeoutSeconds' ($usedStrategy -join ',') 'de gewone Capture krijgt -Strategy (de productieset) na -Phase'
+        Assert-True ($parsed['Prepare-Capture.ps1'].Parameters -contains 'Strategy') 'Prepare-Capture.ps1 kent -Strategy'
+        foreach ($production in $script:SysprepProductionStrategies) {
+            Assert-True ($parsed['Prepare-Capture.ps1'].Strategy -ccontains $production) "-Strategy kent de productiestrategie $production (ValidateSet: $($parsed['Prepare-Capture.ps1'].Strategy -join ', '))"
+        }
         if ($script:RealScriptHasLab) {
             foreach ($parameter in @($usedDiagnose) + @($usedAttempt) + @($usedTimeout)) {
                 Assert-True ($parsed['Prepare-Capture.ps1'].Parameters -contains $parameter) "Prepare-Capture.ps1 kent -$parameter"
@@ -2365,7 +2392,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         $outputLines = @()
         foreach ($line in $block) { if ($line.StartsWith('    ')) { $outputLines += $line.Substring(4) } else { break } }
         Assert-Equal 25 $outputLines.Count 'precies 25 regels'
-        Assert-Equal 'RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE"}' $outputLines[-1] 'de laatste regel is die van het script zelf'
+        Assert-Equal 'RISE-CAPTURE {"ok":true,"state":"IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE","strategy":"StartProcess"}' $outputLines[-1] 'de laatste regel is die van het script zelf, met de strategie'
         Assert-True ($outputLines -contains 'sysprep regel 40' -and $outputLines -notcontains 'sysprep regel 16') 'de laatste regels, niet de eerste'
         Assert-Equal 0 @($outputLines | Where-Object { $_ -match '^(RISE-BOOT |RISE-STEP |EXIT=)' }).Count 'zonder de resultaatregels van het omhulsel'
         Assert-Equal 0 @($outputLines | Where-Object { $_ -cmatch '[^\x20-\x7E]' }).Count 'alleen ASCII'
@@ -2493,7 +2520,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
 
         Assert-Equal 8 $built.SysprepTimeoutMinutes 'de wachttijd van sysprep uit de configuratie'
         $prepare = @($built.CaptureSteps | Where-Object { [string] $_['name'] -eq 'prepare-capture' })[0]
-        Assert-Equal "& 'C:\Windows\Temp\rise-step-prepare-capture.ps1' -Apply -Phase 'Capture' -SysprepTimeoutSeconds '480'" (& $callOf $prepare) 'de gewone Capture krijgt de wachttijd in seconden'
+        Assert-Equal "& 'C:\Windows\Temp\rise-step-prepare-capture.ps1' -Apply -Phase 'Capture' -Strategy 'StartProcess' -SysprepTimeoutSeconds '480'" (& $callOf $prepare) 'de gewone Capture krijgt de strategie (standaard StartProcess) en de wachttijd in seconden'
         $mark = @($built.MarkSteps | Where-Object { [string] $_['name'] -eq 'prepare-capture-mark' })[0]
         Assert-Equal "& 'C:\Windows\Temp\rise-step-prepare-capture-mark.ps1' -Apply -Phase 'Mark'" (& $callOf $mark) 'de fase Mark krijgt de wachttijd niet'
 
@@ -2535,7 +2562,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
 
         Assert-True ($null -eq $expectedSteps.LabSteps -and $null -eq $expectedSteps.SysprepTimeoutMinutes) 'zonder sysprepLab en sysprepTimeoutMinutes: geen lab en geen wachttijd'
         $plainCapture = @($expectedSteps.CaptureSteps | Where-Object { [string] $_['name'] -eq 'prepare-capture' })[0]
-        Assert-Equal "& 'C:\Windows\Temp\rise-step-prepare-capture.ps1' -Apply -Phase 'Capture'" (& $callOf $plainCapture) 'en de gewone Capture krijgt dan geen -SysprepTimeoutSeconds: het script gebruikt zijn eigen standaard'
+        Assert-Equal "& 'C:\Windows\Temp\rise-step-prepare-capture.ps1' -Apply -Phase 'Capture' -Strategy 'StartProcess'" (& $callOf $plainCapture) 'en de gewone Capture krijgt dan geen -SysprepTimeoutSeconds: het script gebruikt zijn eigen standaard; de strategie krijgt hij altijd'
     }
 
     Invoke-ImageTest -Name 'Sysprep-lab: faalt de gewone Capture met sysprep-timeout, dan eerst de diagnose-delen 1, 2, 4, 5 en 6, dan per strategie een proef met na een mislukte proef dezelfde delen; een geslaagde proef stopt de reeks; de samenvatting heeft de tabel en de volledige uitvoer (hoogstens 60 regels, ASCII, zonder ID''s); niets wordt vastgelegd' -Action {
@@ -2562,7 +2589,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes 'elke Run Command is verwijderd'
 
         $captureText = @($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"prepare-capture"') })[0]
-        Assert-True ($captureText.Contains("rise-step-prepare-capture.ps1' -Apply -Phase 'Capture' -SysprepTimeoutSeconds '480'")) 'de gewone Capture draait op de VM met de wachttijd van de configuratie'
+        Assert-True ($captureText.Contains("rise-step-prepare-capture.ps1' -Apply -Phase 'Capture' -Strategy 'StartProcess' -SysprepTimeoutSeconds '480'")) 'de gewone Capture draait op de VM met de strategie en de wachttijd van de configuratie'
         $diagnoseText = @($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"sysprep-diagnose-4"') })[0]
         Assert-True ($diagnoseText.Contains("rise-step-sysprep-diagnose-4.ps1' -Phase 'Diagnose' -Part '4'") -and -not $diagnoseText.Contains("rise-step-sysprep-diagnose-4.ps1' -Apply")) 'een diagnose-deel draait alleen lezen: zonder -Apply'
         $sixText = @($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"sysprep-diagnose-6"') })[0]
@@ -2583,7 +2610,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         Assert-True ($summary -match '- Sysprep wacht hoogstens 8 minuten \(buildVm\.sysprepTimeoutMinutes\); de stap prepare-capture krijgt hoogstens 50 minuten\.') 'de samenvatting noemt de wachttijd en de stapduur'
         $labAt = $summary.IndexOf('### Sysprep-diagnose')
         Assert-True ($labAt -gt $summary.IndexOf('fase Capture (laatste 25 regels')) 'de sectie Sysprep-diagnose staat na de uitvoer van Prepare-Capture'
-        Assert-True ($summary -match '(?m)^Aanleiding: de gewone Capture faalde met sysprep-timeout \(stap prepare-capture, [0-9]+ seconden\)\. De pipeline draait eerst de diagnose-delen 1, 2, 4, 5 en 6 en daarna de strategieen AccountXaml, System van 8 minuten, met na elke mislukte proef dezelfde delen') 'de aanleiding'
+        Assert-True ($summary -match '(?m)^Aanleiding: de gewone Capture \(strategie StartProcess\) faalde met sysprep-timeout \(stap prepare-capture, [0-9]+ seconden\)\. De pipeline draait eerst de diagnose-delen 1, 2, 4, 5 en 6 en daarna de strategieen AccountXaml, System van 8 minuten, met na elke mislukte proef dezelfde delen') 'de aanleiding, met de strategie van de gewone Capture'
         Assert-True ($summary.Contains('**Sysprep lukte met strategie System.**')) 'de samenvatting zegt dat sysprep lukte met strategie System'
         $rows = @(Get-LabRow -Summary $summary)
         Assert-Equal 3 $rows.Count 'drie rijen: de gewone Capture en twee proeven'
@@ -2651,7 +2678,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         Assert-Equal 'gewoon (volle keten)|mislukt|sysprep-not-started' ($rows[0].Strategy + '|' + $rows[0].Outcome + '|' + $rows[0].Reason) 'de gewone Capture: sysprep-not-started is geen timeout'
         Assert-Equal 'AccountXaml|mislukt|sysprep-not-started' ($rows[1].Strategy + '|' + $rows[1].Outcome + '|' + $rows[1].Reason) 'een proef die niet start, is mislukt met de reden'
         Assert-Equal 'System|gelukt|-' ($rows[2].Strategy + '|' + $rows[2].Outcome + '|' + $rows[2].Reason) 'en System lukt'
-        Assert-True ($run.Summary -match '(?m)^Aanleiding: de gewone Capture faalde met sysprep-not-started \(stap prepare-capture, ') 'de aanleiding noemt de reden'
+        Assert-True ($run.Summary -match '(?m)^Aanleiding: de gewone Capture \(strategie StartProcess\) faalde met sysprep-not-started \(stap prepare-capture, ') 'de aanleiding noemt de reden'
         $expectedLab = [System.Collections.Generic.List[string]]::new()
         foreach ($label in (Get-DiagnoseLabel -Part 1, 2, 4, 5, 6)) { $expectedLab.Add($label) }
         $expectedLab.Add('file-sysprep-lab-account-xaml')
@@ -2704,7 +2731,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         $expectedLab.Add('sysprep-lab-account-xaml')
         Assert-Equal ($expectedLab -join ' > ') ((Get-LabTimeline) -join ' > ') 'de delen 1, 2, 4, 5 en 6 en een proef; na de geslaagde proef niets meer'
         Assert-True ($run.Summary -match '\| diagnose-prepare-capture \| mislukt \| 1 \| RISE-CAPTURE: sysprep-timeout; na eerdere fout uitgevoerd \(alleen diagnose\) \|') 'de gewone Capture als diagnose staat als mislukte stap'
-        Assert-True ($run.Summary -match '(?m)^Aanleiding: de gewone Capture faalde met sysprep-timeout \(stap diagnose-prepare-capture, ') 'de aanleiding noemt de stap'
+        Assert-True ($run.Summary -match '(?m)^Aanleiding: de gewone Capture \(strategie StartProcess\) faalde met sysprep-timeout \(stap diagnose-prepare-capture, ') 'de aanleiding noemt de stap'
         $rows = @(Get-LabRow -Summary $run.Summary)
         Assert-Equal 'gewoon (volle keten),AccountXaml' (($rows | ForEach-Object { $_.Strategy }) -join ',') 'de rijen'
         Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
@@ -2817,6 +2844,138 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         Assert-Equal 3000 (Get-FakeRunTimeout -Label 'prepare-capture') 'de gewone Capture krijgt hoogstens 50 minuten'
     }
 
+    Invoke-ImageTest -Name 'Sysprep-strategie: de gewone Capture krijgt -Strategy (standaard StartProcess), de strategie staat in de preflight, de stap en de samenvatting; slaagt ze, dan komt er een imageversie, ook met sysprepLab; er is geen keten van strategieen' -Action {
+        # De stap en de plannen: de productieset, elk met zijn eigen -Strategy en de wachttijd.
+        foreach ($name in 'Account', 'TaskS4U', 'StartProcess') {
+            $configObject = Read-ImageConfig -Path (Set-LabConfig -Name ('rise-strategie-' + $name) -NoLab -CaptureStrategy $name) -RepositoryRoot $script:Repo -CheckPacks
+            $scripts = Get-VmBuildScriptInfo -RepositoryRoot $script:Repo -Repository 'tinodo/rise' -CommitSha $sha -WindowsUpdate $false -SysprepTimeout -CaptureStrategy $name
+            $planned = New-ImageBuildParameters -Config $configObject -RunId '1234567890' -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest `
+                -PayloadScriptSha256 ('b' * 64) -PostPackSteps $postPack -VmScripts $scripts -Now $baseTime
+            Assert-Equal $name $planned.CaptureStrategy "de plannen noemen de strategie $name"
+            $capturePlan = @($planned.CaptureSteps | Where-Object { [string] $_['name'] -eq 'prepare-capture' })[0]
+            $callOf = { param($Step) (@($Step['inline'] | Where-Object { $_ -match "^\s*& '" })[0]).Trim() }
+            Assert-Equal "& 'C:\Windows\Temp\rise-step-prepare-capture.ps1' -Apply -Phase 'Capture' -Strategy '$name' -SysprepTimeoutSeconds '480'" (& $callOf $capturePlan) "de gewone Capture krijgt -Strategy $name"
+            $markPlan = @($planned.MarkSteps | Where-Object { [string] $_['name'] -eq 'prepare-capture-mark' })[0]
+            Assert-Equal "& 'C:\Windows\Temp\rise-step-prepare-capture-mark.ps1' -Apply -Phase 'Mark'" (& $callOf $markPlan) 'de fase Mark krijgt geen strategie'
+        }
+        Assert-Equal 'StartProcess' $expectedSteps.CaptureStrategy 'zonder sleutel in de configuratie is de strategie StartProcess'
+        Assert-Throws { New-PrepareCaptureStep -Phase Capture -Script $fixtureCaptureScript -Strategy 'AccountXaml' } 'niet voor de gewone Capture' 'een strategie die alleen voor het lab is, bestaat niet voor de gewone Capture'
+        $none = @(New-PrepareCaptureStep -Phase Capture -Script $fixtureCaptureScript)
+        Assert-True (((@($none[1]['inline'])) -join "`n") -notmatch "-Strategy") 'zonder strategie krijgt de aanroep er geen (het script gebruikt zijn eigen standaard)'
+
+        # De preflight toont de strategie, behalve in de controlerun (daar is geen gewone Capture).
+        $pre = Invoke-Capture -Action { Invoke-ImageBuildPreflight -Context (New-VmContext -Config 'image/config/rise-test.json' -Directory 'strat-pre') }
+        Assert-Equal '' $pre.Error "de preflight slaagt (fout: '$($pre.Error)')"
+        Assert-True ($pre.Output -match 'Sysprep draait in de gewone Capture met de strategie StartProcess \(buildVm\.sysprepStrategy; de productieset is Account, TaskS4U, StartProcess, standaard StartProcess\)\. Er is geen keten') 'de preflight noemt de strategie en dat er geen keten is'
+        $controlPre = Invoke-Capture -Action { Invoke-ImageBuildPreflight -Context (New-VmContext -Config $labControlPath -Directory 'strat-pre-control') }
+        Assert-True ($controlPre.Output -notmatch 'Sysprep draait in de gewone Capture') 'de controlerun heeft geen gewone Capture en dus geen regel over de strategie'
+        Assert-True ($pre.Output -notmatch 'Let op: op een kale Azure-VM') 'StartProcess (de standaard) krijgt geen waarschuwing'
+        # Account en TaskS4U blijven kiesbaar, maar de control-run liet op een kale Azure-VM zien dat ze er geen proces starten: de preflight zegt het.
+        foreach ($weakName in 'Account', 'TaskS4U') {
+            $weakPath = Set-LabConfig -Name ('rise-strategie-pre-' + $weakName) -NoLab -CaptureStrategy $weakName
+            $weakPre = Invoke-Capture -Action { Invoke-ImageBuildPreflight -Context (New-VmContext -Config $weakPath -Directory ('strat-pre-' + $weakName)) }
+            Assert-Equal '' $weakPre.Error "de preflight met $weakName slaagt (fout: '$($weakPre.Error)')"
+            Assert-True ($weakPre.Output -match ('Let op: op een kale Azure-VM \(control-run, zonder de lockdown van de volle keten\) startte de taak van de strategie ' + $weakName + ' nooit een proces \(sysprep-not-started\); StartProcess slaagde daar\. Account en TaskS4U blijven kiesbaar, maar starten op die VM niet\.')) "de preflight zegt wat de control-run liet zien: $weakName"
+        }
+
+        # Een hele run met de standaard (StartProcess): de stap op de VM, de samenvatting en de versies.
+        $run = Invoke-VmRun -Name 'strat1'
+        Assert-Equal '' $run.Error "een run met de standaardstrategie slaagt (fout: '$($run.Error)')"
+        $captureText = @($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"prepare-capture"') })[0]
+        Assert-True ($captureText.Contains("rise-step-prepare-capture.ps1' -Apply -Phase 'Capture' -Strategy 'StartProcess'")) 'de gewone Capture draait op de VM met -Strategy StartProcess'
+        Assert-Equal 2 @($script:Vm.Versions.Keys).Count 'er zijn twee versies gemaakt'
+        Assert-True ($run.Summary -match '- Sysprep draait in de gewone Capture met de strategie StartProcess \(buildVm\.sysprepStrategy; de productieset is Account, TaskS4U, StartProcess\)\. Er is geen keten') 'de samenvatting noemt de strategie'
+        Assert-True ($run.Summary -match '- Sysprep is gelukt met de strategie StartProcess \(RISE-CAPTURE meldt dezelfde strategie als buildVm\.sysprepStrategy\)\.') 'en dat het script dezelfde strategie meldt'
+        Assert-True ($run.Summary -notmatch 'Waarschuwing: Prepare-Capture\.ps1 meldde') 'zonder waarschuwing over de strategie'
+        Assert-True ($run.Output -match 'Sysprep draait in de gewone Capture met de strategie StartProcess \(buildVm\.sysprepStrategy\)\.') 'en het log noemt haar'
+        Assert-True ($run.Summary -notmatch 'Let op: op een kale Azure-VM' -and $run.Output -notmatch 'Let op: op een kale Azure-VM') 'StartProcess: geen opmerking over wat de control-run liet zien'
+
+        # Een andere strategie uit de productieset gaat zoals ze is.
+        $s4uPath = Set-LabConfig -Name 'rise-strategie-s4u-run' -NoLab -CaptureStrategy 'TaskS4U'
+        $run = Invoke-VmRun -Name 'strat2' -Config $s4uPath -Option @{ ReportedStrategy = 'TaskS4U' }
+        Assert-Equal '' $run.Error "TaskS4U: de run slaagt (fout: '$($run.Error)')"
+        $captureText = @($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"prepare-capture"') })[0]
+        Assert-True ($captureText.Contains("-Apply -Phase 'Capture' -Strategy 'TaskS4U' -SysprepTimeoutSeconds '480'")) 'TaskS4U staat in de aanroep'
+        Assert-True ($run.Summary -match '- Sysprep is gelukt met de strategie TaskS4U ') 'en in de samenvatting'
+        Assert-True ($run.Summary -match '- Let op: op een kale Azure-VM \(control-run, zonder de lockdown van de volle keten\) startte de taak van de strategie TaskS4U nooit een proces') 'TaskS4U: de samenvatting zegt wat de control-run op een kale Azure-VM liet zien'
+
+        # Meldt het script geen of een andere strategie, dan is dat een waarschuwing (geen fout: het bewijs blijft de ImageState).
+        $run = Invoke-VmRun -Name 'strat3' -Option @{ ReportedStrategy = '' }
+        Assert-Equal '' $run.Error "een script dat geen strategie meldt, laat de run slagen (fout: '$($run.Error)')"
+        Assert-True ($run.Summary -match '- Waarschuwing: Prepare-Capture\.ps1 meldde geen strategie in RISE-CAPTURE; gevraagd was StartProcess \(buildVm\.sysprepStrategy\)\.') 'met een waarschuwing'
+        $run = Invoke-VmRun -Name 'strat3b' -Option @{ ReportedStrategy = 'Account' }
+        Assert-Equal '' $run.Error "ook een andere strategie laat de run slagen (fout: '$($run.Error)')"
+        Assert-True ($run.Summary -match '- Waarschuwing: Prepare-Capture\.ps1 meldde de strategie Account in RISE-CAPTURE; gevraagd was StartProcess') 'met een waarschuwing die beide noemt'
+
+        # Met sysprepLab en een gewone Capture die slaagt: een imageversie en geen lab (de strategie van de gewone Capture is niet die van het lab).
+        $withLab = Set-LabConfig -Name 'rise-strategie-lab' -Strategy @('TaskS4U', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin') -LabMinutes 5 -CaptureStrategy 'StartProcess'
+        $run = Invoke-VmRun -Name 'strat4' -Config $withLab
+        Assert-Equal '' $run.Error "sysprepLab met een gewone Capture die slaagt: de run slaagt (fout: '$($run.Error)')"
+        Assert-Equal 0 @(Get-LabTimeline).Count 'het lab draait niet'
+        Assert-Equal 2 @($script:Vm.Versions.Keys).Count 'er zijn twee versies gemaakt'
+        Assert-True ($run.Summary -notmatch 'Sysprep-diagnose') 'zonder sectie in de samenvatting'
+        Assert-Equal 1 $script:Vm.DeallocateCalls 'en de VM is vrijgegeven en gegeneraliseerd'
+
+        # Faalt de gewone Capture, dan blijft het lab diagnose: de strategie van de gewone Capture staat in de aanleiding, er komt geen versie en er is geen tweede gewone Capture.
+        $run = Invoke-VmRun -Name 'strat5' -Config $withLab -Option @{ Capture = 'notstarted'; Lab = @{ TaskS4U = 'notstarted'; TaskBuiltinAdmin = 'ok' } }
+        Assert-True ($run.Error -match 'Sysprep lukte met strategie TaskBuiltinAdmin \(sysprep-lab\)') "het lab draait na een mislukte gewone Capture (fout: '$($run.Error)')"
+        Assert-Equal 0 @($script:Vm.Versions.Keys).Count 'er is geen imageversie'
+        Assert-Equal 1 @($script:Vm.ScriptTexts | Where-Object { $_.Contains('RISE-STEP {"name":"prepare-capture"') }).Count 'de gewone Capture draait een keer: er is geen keten van strategieen'
+        Assert-Equal 0 @($script:Vm.ScriptTexts | Where-Object { $_.Contains("-Phase 'Capture' -Strategy 'TaskS4U'") -and -not $_.Contains(' -Lab ') }).Count 'en geen tweede gewone Capture met een andere strategie'
+        Assert-True ($run.Summary -match '(?m)^Aanleiding: de gewone Capture \(strategie StartProcess\) faalde met sysprep-not-started ') 'de aanleiding noemt de strategie van de gewone Capture'
+        Assert-Equal 'TaskS4U,TaskBuiltinAdmin' ((@(Get-LabRow -Summary $run.Summary) | Where-Object { $_.Strategy -ne 'gewoon (volle keten)' } | ForEach-Object { $_.Strategy }) -join ',') 'de proeven van het lab zijn de strategieen van sysprepLab, tot er een slaagt'
+
+        # De StartProcess-vorm van sysprep-not-started: het proces start niet (LogonUser of CreateProcessAsUser faalt) of de native hulpklasse is niet te compileren. Ook dan draait het lab.
+        foreach ($case in @(@{ Name = 'strat6'; Mode = 'processstartfailed'; Reason = 'process-start-failed' }, @{ Name = 'strat7'; Mode = 'nativefailed'; Reason = 'native-compile-failed' })) {
+            $run = Invoke-VmRun -Name $case.Name -Config $withLab -Option @{ Capture = $case.Mode; Lab = @{ TaskS4U = 'ok' } }
+            Assert-True ($run.Error -match 'Sysprep lukte met strategie TaskS4U \(sysprep-lab\)') "$($case.Reason): het lab draait (fout: '$($run.Error)')"
+            Assert-True ($run.Summary -match ('(?m)^Aanleiding: de gewone Capture \(strategie StartProcess\) faalde met ' + $case.Reason + ' ')) "$($case.Reason): de aanleiding noemt de reden"
+            Assert-True ($run.Summary -match ('\| prepare-capture \| mislukt \| 1 \| RISE-CAPTURE: ' + $case.Reason + ' \|')) "$($case.Reason): de stap noemt de reden van het script"
+            Assert-Equal 0 @($script:Vm.Versions.Keys).Count "$($case.Reason): er is geen imageversie"
+        }
+
+        # De controlerun heeft geen gewone Capture: geen strategie in de notities.
+        $control = Invoke-VmRun -Name 'strat8' -Config $labControlPath -Option @{ Lab = @{ AccountXaml = 'ok' } }
+        Assert-True ($control.Summary -notmatch 'Sysprep draait in de gewone Capture') 'de controlerun noemt geen strategie van de gewone Capture'
+    }
+
+    Invoke-ImageTest -Name 'Sysprep-strategie: de preflight eist -Strategy met de strategie van de configuratie in zijn ValidateSet (of als tekst zonder ValidateSet) en stopt een run voor er iets in Azure is gemaakt' -Action {
+        $captureSource = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'build\vm\Prepare-Capture.ps1') -Raw
+        foreach ($name in $script:SysprepProductionStrategies) {
+            Assert-Equal 0 @(Get-PrepareCaptureContractProblem -ScriptText $captureSource -CaptureStrategy $name).Count "het echte Prepare-Capture.ps1 kent -Strategy $name"
+        }
+        $set = "[ValidateSet('Account', 'TaskS4U', 'StartProcess')] "
+        $sample = "param([switch] `$Apply, [ValidateSet('Capture', 'Mark')] [string] `$Phase = 'Capture', $set[string] `$Strategy = 'Account')`n'RISE-MARK {""ok"":true,""marked"":true}'`n'RISE-CAPTURE {""ok"":true,""state"":""x""}'`n"
+        Assert-Equal 0 @(Get-PrepareCaptureContractProblem -ScriptText $sample -CaptureStrategy 'StartProcess').Count 'een script met -Strategy voldoet'
+        Assert-Equal 0 @(Get-PrepareCaptureContractProblem -ScriptText $sample.Replace('$Strategy', '$Aanpak')).Count 'zonder strategie in de aanvraag is een script zonder -Strategy geen bezwaar'
+        foreach ($case in @(
+                @{ Text = $sample.Replace('$Strategy', '$Aanpak'); Pattern = 'de parameter -Strategy ontbreekt' },
+                @{ Text = $sample.Replace("'TaskS4U', ", ''); Pattern = '-Strategy kent de strategie TaskS4U niet'; Name = 'TaskS4U' },
+                @{ Text = $sample.Replace(", 'StartProcess'", ''); Pattern = '-Strategy kent de strategie StartProcess niet' },
+                @{ Text = $sample.Replace($set, ''); Pattern = '-Strategy kent de strategie StartProcess niet' })) {
+            $name = 'StartProcess'
+            if ($case.ContainsKey('Name')) { $name = [string] $case.Name }
+            $found = @(Get-PrepareCaptureContractProblem -ScriptText $case.Text -CaptureStrategy $name)
+            Assert-True (($found -join ' | ') -match $case.Pattern) "de afwijking wordt genoemd: $($case.Pattern) (gevonden: $($found -join ' | '))"
+        }
+        Assert-Equal 0 @(Get-PrepareCaptureContractProblem -ScriptText ($sample.Replace($set, '') + "'StartProcess'`n") -CaptureStrategy 'StartProcess').Count 'zonder ValidateSet volstaat de naam als tekst in het script'
+        # Het lab en de gewone Capture samen: elke strategie van beide moet erin staan, en een strategie die in beide staat telt een keer.
+        $both = @(Get-PrepareCaptureContractProblem -ScriptText $sample.Replace("'TaskS4U', ", '') -SysprepTimeout -Lab -Strategy @('TaskS4U', 'StartProcess') -CaptureStrategy 'StartProcess')
+        Assert-Equal 1 @($both | Where-Object { $_ -match 'TaskS4U' }).Count 'de strategie van het lab die ontbreekt, wordt een keer genoemd'
+
+        $capture = Join-Path $script:Repo 'image\build\vm\Prepare-Capture.ps1'
+        $original = Get-Content -LiteralPath $capture -Raw
+        try {
+            [IO.File]::WriteAllText($capture, [regex]::Replace($original, '\$Strategy\b', '$Aanpak'))
+            $run = Invoke-VmRun -Name 'strat-p1'
+            Assert-True ($run.Error -match "Prepare-Capture\.ps1 past niet bij de pipeline: de parameter -Strategy ontbreekt\. De pipeline roept het script aan met -Apply -Phase 'Mark' en -Apply -Phase 'Capture' -Strategy 'StartProcess'") "een script zonder -Strategy stopt de run, ook zonder sysprepLab (fout: '$($run.Error)')"
+            Assert-Equal 0 @($script:Calls).Count 'en er is niets naar Azure gegaan'
+        }
+        finally {
+            [IO.File]::WriteAllText($capture, $original)
+        }
+    }
+
     Invoke-ImageTest -Name 'Sysprep-lab: de maximale stapduur van de Capture-stap ligt boven de wachttijd van sysprep (wachttijd + 30 minuten, minstens 50), en een proef krijgt zijn duur + 30 minuten' -Action {
         foreach ($case in @(@{ Minutes = 0; Expected = 50 }, @{ Minutes = 2; Expected = 50 }, @{ Minutes = 20; Expected = 50 }, @{ Minutes = 21; Expected = 51 }, @{ Minutes = 30; Expected = 60 }, @{ Minutes = 50; Expected = 80 })) {
             Assert-Equal $case.Expected (Get-VmCaptureStepMinutes -Session ([pscustomobject]@{ SysprepTimeoutMinutes = $case.Minutes })) "wachttijd $($case.Minutes) minuten"
@@ -2868,6 +3027,12 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         $session.LastRun = [pscustomobject]@{ Label = 'prepare-capture'; Seconds = 77 }
         & $addResult 'prepare-capture' 'mislukt' 'RISE-CAPTURE: sysprep-not-started'
         Assert-Equal 'prepare-capture|sysprep-not-started|77' "$((Get-VmSysprepFailure -Session $session).Step)|$((Get-VmSysprepFailure -Session $session).Reason)|$((Get-VmSysprepFailure -Session $session).Seconds)" 'sysprep-not-started start het lab ook'
+        # De StartProcess-vorm van sysprep-not-started (het proces startte niet, of de native hulpklasse is niet te compileren) start het lab ook.
+        foreach ($startReason in 'process-start-failed', 'native-compile-failed') {
+            $session.StepResults.Clear()
+            & $addResult 'prepare-capture' 'mislukt' "RISE-CAPTURE: $startReason"
+            Assert-Equal "prepare-capture|$startReason|77" "$((Get-VmSysprepFailure -Session $session).Step)|$((Get-VmSysprepFailure -Session $session).Reason)|$((Get-VmSysprepFailure -Session $session).Seconds)" "$startReason start het lab ook"
+        }
         foreach ($other in @(
                 @{ Name = 'prepare-capture'; Outcome = 'mislukt'; Reason = 'RISE-CAPTURE: build-marker-missing'; Why = 'een andere reden' },
                 @{ Name = 'prepare-capture'; Outcome = 'mislukt'; Reason = ''; Why = 'geen reden' },

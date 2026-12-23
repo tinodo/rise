@@ -190,6 +190,8 @@ function New-World {
         StartedClosed = $false
         StartProcessFails = $false
         StartProcessInvisible = $false
+        NativeThrows = $false
+        NativePrepared = 0
         StartPasswords = (New-Object System.Collections.ArrayList)
         StartNotes = @('LogonUser BATCH gelukt in 5 ms', 'token: verhoogd ja (type Full), integriteit High (12288)', 'profiel geladen (LoadUserProfile)', 'poging 1 (CreateProcessAsUser met lpDesktop leeg): proces 4242 gestart', 'poging 1: het proces draait na 3 s nog')
         CloseNotes = @('profiel ontladen (UnloadUserProfile)')
@@ -627,6 +629,10 @@ function New-Provider {
         if ($w.DeviceGuardThrows) { throw 'WMI kapot' }
         return $w.DeviceGuard
     }.GetNewClosure()
+    $p['PrepareNative'] = {
+        $w.NativePrepared = $w.NativePrepared + 1
+        if ($w.NativeThrows) { throw (New-Object System.InvalidOperationException('de native hulpklasse is niet te compileren met Add-Type: Add-Type is geblokkeerd (nep)')) }
+    }.GetNewClosure()
     $p['StartProcessAs'] = {
         param($FilePath, $Arguments, $UserName, $Secret, $WorkingDirectory)
         [void] $w.Calls.Add('StartProcessAs ' + $UserName)
@@ -725,9 +731,9 @@ function Get-OutputBytes {
 }
 
 function Assert-Failure {
-    param($Run, [string] $Reason, [string] $Message)
+    param($Run, [string] $Reason, [string] $Message, [string] $Strategy = 'Account')
     Assert-Equal 1 $Run.Exit ($Message + ': afsluitcode 1')
-    Assert-Equal ('RISE-CAPTURE {"ok":false,"reason":"' + $Reason + '"}') $Run.Last ($Message + ': de foutregel is de laatste regel')
+    Assert-Equal ('RISE-CAPTURE {"ok":false,"reason":"' + $Reason + '","strategy":"' + $Strategy + '"}') $Run.Last ($Message + ': de foutregel is de laatste regel, met de strategie')
     Assert-Equal 1 @($Run.Lines | Where-Object { $_.StartsWith('RISE-CAPTURE ') }).Count ($Message + ': precies een resultaatregel')
     foreach ($line in $Run.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ($Message + ': ASCII: ' + $line) }
     Assert-True ((Get-OutputBytes $Run) -lt 3500) ($Message + ': de uitvoer is korter dan 3500 bytes')
@@ -833,7 +839,8 @@ try {
         Assert-True $nativeFunction.Success 'Initialize-RiseNative bestaat'
         Assert-True ($nativeFunction.Value -match '(?i)\bAdd-Type -TypeDefinition\b') 'Add-Type staat in Initialize-RiseNative'
         Assert-Equal 0 ([regex]::Matches($code.Replace($nativeFunction.Value, ''), '(?i)\bAdd-Type\b').Count) 'en nergens anders'
-        Assert-Equal 2 @($codeLines | Where-Object { $_.Trim() -eq 'Initialize-RiseNative' }).Count 'alleen twee aanroepen: StartProcessAs en LogonProbe'
+        Assert-Equal 2 @($codeLines | Where-Object { $_.Trim() -eq 'Initialize-RiseNative' }).Count 'twee aanroepen in de providers StartProcessAs en LogonProbe'
+        Assert-Equal 1 @($codeLines | Where-Object { $_.Trim() -eq '$p[''PrepareNative''] = { Initialize-RiseNative }' }).Count 'en een in de provider PrepareNative (de controle native-hulpklasse, alleen met -Apply en een strategie met een proces)'
         Assert-True ($code -match 'LogonUser' -and $code -match 'CreateProcessAsUser' -and $code -match 'CreateEnvironmentBlock') 'het gedocumenteerde pad voor een proces als SYSTEM: LogonUser, CreateEnvironmentBlock en CreateProcessAsUser'
         $parseErrors = $null
         $parseTokens = $null
@@ -869,7 +876,7 @@ try {
             'GetProfile', 'RemoveProfile', 'GetRiseAccounts', 'GetRiseProfileLeftovers', 'GetSysprepCommand', 'MarkerExists', 'WriteMarker', 'RemoveMarker', 'GetBootTime', 'Sleep', 'Now',
             'AppendStatusLine', 'RemoveFile', 'WriteTextFile', 'GetProcesses', 'GetProcessOwner', 'GetThreadStates', 'GetLogonSessions', 'GetEvents', 'FindEventLog', 'GetTaskInfos', 'StopSysprepProcesses',
             'GetTaskDetail', 'GetSchtasksLines', 'GetAccountFlags', 'GetBuiltinAdmin', 'SetAccountPassword', 'EnableAccount', 'GetGroupMembers', 'ConvertSidToName', 'GetSecurityLogons', 'GetAuditLogon', 'SetAuditLogon',
-            'SetEventLogEnabled', 'GetDeviceGuard', 'StartProcessAs', 'GetStartedProcess', 'GetStartNotes', 'CloseStartedProcess', 'LogonProbe') {
+            'SetEventLogEnabled', 'GetDeviceGuard', 'PrepareNative', 'StartProcessAs', 'GetStartedProcess', 'GetStartNotes', 'CloseStartedProcess', 'LogonProbe') {
             Assert-True ($text -match ("\`$p\['" + $provider + "'\]")) "provider $provider bestaat"
         }
     }
@@ -880,10 +887,10 @@ try {
         $before = Get-Tree $case.Directory
         $run = Invoke-Capture -Case $case -World $world
         Assert-Equal 0 $run.Exit 'afsluitcode 0'
-        Assert-Equal 'RISE-CAPTURE {"ok":true,"plan":true}' $run.Last 'de laatste regel van een plan'
+        Assert-Equal 'RISE-CAPTURE {"ok":true,"plan":true,"strategy":"Account"}' $run.Last 'de laatste regel van een plan'
         Assert-TreeUnchanged $before $case.Directory 'plan'
         Assert-Equal 0 @($world.Calls).Count 'niets veranderd: geen dienst, register, proxy, account of taak'
-        Assert-True ($run.Text -match 'RISE capture-voorbereiding \(PLAN\)') 'het is een plan'
+        Assert-True ($run.Text -match 'RISE capture-voorbereiding \(PLAN, strategie Account\)') 'het is een plan, met de strategie'
         Assert-True ($run.Text -match 'PLAN: dienst wuauserv stoppen \(nu Running\)') 'het plan noemt de diensten'
         Assert-True ($run.Text -match 'PLAN: Store-autoupdate uitzetten: .*AutoDownload = 2 \(nu afwezig\)') 'het plan noemt de Store-autoupdate'
         Assert-True ($run.Text -match 'PLAN: WinHTTP-proxy terugzetten: netsh.exe winhttp reset proxy') 'het plan noemt de proxy'
@@ -920,14 +927,14 @@ try {
         Remove-Item -LiteralPath (Join-Path $failing.Root 'state\lockdown.json')
         $plan = Invoke-Capture -Case $failing -World (New-World)
         Assert-Equal 0 $plan.Exit 'een plan faalt nooit: afsluitcode 0'
-        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"lockdown-state-missing","plan":true}' $plan.Last 'het plan meldt wat er niet klopt'
+        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"lockdown-state-missing","plan":true,"strategy":"Account"}' $plan.Last 'het plan meldt wat er niet klopt'
 
         $several = New-Case 'plan-meer'
         Remove-Item -LiteralPath (Join-Path $several.Root 'state\lockdown.json')
         $severalWorld = New-World @{ CbsRebootPending = $true; TiWorker = $true }
         $severalPlan = Invoke-Capture -Case $several -World $severalWorld
         Assert-Equal 0 $severalPlan.Exit 'meer fouten in een plan: afsluitcode 0'
-        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"lockdown-state-missing","plan":true}' $severalPlan.Last 'de eerste reden staat in de resultaatregel'
+        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"lockdown-state-missing","plan":true,"strategy":"Account"}' $severalPlan.Last 'de eerste reden staat in de resultaatregel'
         Assert-Equal 18 @($severalPlan.Lines | Where-Object { $_ -cmatch '^CONTROLE [a-z0-9-]+: (OK|FOUT )' }).Count 'een plan toont alle 18 controles, ook na de eerste die faalt (proces-64-bit heeft cijfers in de naam)'
         Assert-True ($severalPlan.Text -match 'CONTROLE proces-64-bit: OK') 'de controle met cijfers in de naam staat erbij'
         Assert-True ($severalPlan.Text -match 'CONTROLE geen-herstart-nodig: FOUT reboot-pending \(CBS RebootPending\)') 'een latere fout: een herstart wacht'
@@ -945,7 +952,7 @@ try {
         $fallback = New-Case 'plan-s4u'
         $fallbackWorld = New-World @{ RdpHash = 'aanwezig' }
         $fallbackPlan = Invoke-Capture -Case $fallback -World $fallbackWorld -Extra @{ TaskLogonType = 'S4U' }
-        Assert-Equal 'RISE-CAPTURE {"ok":true,"plan":true}' $fallbackPlan.Last 'een plan met S4U'
+        Assert-Equal 'RISE-CAPTURE {"ok":true,"plan":true,"strategy":"Account"}' $fallbackPlan.Last 'een plan met S4U'
         Assert-True ($fallbackPlan.Text -match 'registreren als dat account met de hoogste rechten en logontype S4U: ') 'het plan noemt het logontype S4U'
         Assert-True ($fallbackPlan.Text -match 'XML: +<LogonType>S4U</LogonType>') 'de XML heeft het logontype S4U'
         Assert-True ($fallbackPlan.Text -match 'RDP-Tcp verwijderen als ze bestaat \(nu aanwezig\)') 'het plan ziet dat de RDP-certificaatverwijzing er is'
@@ -957,7 +964,7 @@ try {
         $world = New-World
         $run = Invoke-Capture -Case $case -World $world -Apply
         Assert-Equal 0 $run.Exit ('afsluitcode 0: ' + $run.Text)
-        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'de laatste regel: ImageState is bereikt'
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"Account"}') $run.Last 'de laatste regel: ImageState is bereikt, met de strategie'
         $expected = @(
             'StopService wuauserv', 'StopService usosvc', 'SetRegistryValue AutoDownload=2', 'ResetWinHttpProxy', 'CreateAccount rise-sysprep',
             ('RegisterTask RISE Sysprep ' + $fullAccount), 'RemoveMarker', 'StartTask RISE Sysprep', 'UnregisterTask RISE Sysprep', 'RemoveAccount rise-sysprep')
@@ -1192,7 +1199,7 @@ try {
         $planWorld = New-World @{ CbsRebootPending = $true; Renames = @('\??\C:\Windows\Temp\a.tmp', '') }
         $plan = Invoke-Capture -Case $planCase -World $planWorld
         Assert-Equal 0 $plan.Exit 'een plan faalt nooit: afsluitcode 0'
-        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"reboot-pending","plan":true}' $plan.Last 'het plan meldt de herstart'
+        Assert-Equal 'RISE-CAPTURE {"ok":false,"reason":"reboot-pending","plan":true,"strategy":"Account"}' $plan.Last 'het plan meldt de herstart'
         $planDiag = @($plan.Lines | Where-Object { $_.StartsWith('DIAGNOSE herstart: ') })
         Assert-Equal 'DIAGNOSE herstart: CBS RebootPending ja, RebootInProgress nee, PackagesPending nee' $planDiag[0] 'het plan toont de diagnose ook'
         Assert-Equal 'DIAGNOSE herstart: Windows Update RebootRequired nee' $planDiag[1] 'zonder sleutel van Windows Update'
@@ -1340,7 +1347,7 @@ try {
         $start = $afterRestart.Now
         $run = Invoke-Capture -Case $case -World $afterRestart -Apply
         Assert-Equal 0 $run.Exit ('Capture slaagt na de herstart: ' + $run.Text)
-        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'sysprep is klaar'
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"Account"}') $run.Last 'sysprep is klaar'
         $waiting = Get-LineIndex $run 'WACHT: de VM draait pas 30 seconden; het script wacht tot 120 seconden na het opstarten'
         $settled = Get-LineIndex $run 'OK: de VM draait nu 120 seconden'
         $removed = Get-LineIndex $run 'OK: de markering '
@@ -1666,7 +1673,7 @@ try {
         $world = New-World @{ CreatesProfile = $true; ProfileRemoveFailures = 99 }
         $run = Invoke-Capture -Case $case -World $world -Apply
         Assert-Equal 0 $run.Exit ('een profiel dat blijft staan is een waarschuwing, geen mislukking: ' + $run.Text)
-        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'de laatste regel is een succes'
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"Account"}') $run.Last 'de laatste regel is een succes'
         Assert-Equal 3 @(Get-Calls $world 'RemoveProfile S-*').Count 'drie pogingen'
         Assert-True ($run.Text -match ('Het profiel van het tijdelijke account staat er nog: ' + [regex]::Escape($profileFolder) + ' \(geladen True; Delete: profiel is in gebruik\)')) 'de uitvoer noemt de map en de foutmelding'
         Assert-True ($run.Text -match 'WAARSCHUWING: het profiel van rise-sysprep blijft als losse map in het image staan; de eerste start van de examen-VM verwijdert het en de probe controleert dat \(captureLeftoverProfile\)') 'een duidelijke waarschuwing met de vervolgstap'
@@ -1722,7 +1729,7 @@ try {
         $world = New-World @{ EndSeconds = 45; ProcessSeconds = 60 }
         $run = Invoke-Capture -Case $case -World $world -Apply
         Assert-Equal 0 $run.Exit ('de taak en het proces eindigen binnen de respijt: ' + $run.Text)
-        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '"}') $run.Last 'een succes'
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"Account"}') $run.Last 'een succes'
         Assert-Equal 0 @(Get-Calls $world 'StopTask*').Count 'er is niets gestopt'
 
         # Het resultaat van de taak moet leesbaar 0 zijn.
@@ -1847,7 +1854,7 @@ try {
         Assert-Equal 1 $run.Exit 'afsluitcode 1'
         Assert-True ($run.Text -match 'FOUT: .*\*\*\*') 'de foutmelding staat er, met *** voor het wachtwoord'
         Assert-True ($world.CreatePasswords.Count -eq 1 -and -not $run.Text.Contains([string] $world.CreatePasswords[0])) 'het wachtwoord staat nergens in de uitvoer'
-        Assert-True ($run.Last -match '^RISE-CAPTURE \{"ok":false,"reason":"[a-z0-9-]{1,48}"\}$') 'de laatste regel is een foutregel'
+        Assert-True ($run.Last -match '^RISE-CAPTURE \{"ok":false,"reason":"[a-z0-9-]{1,48}","strategy":"Account"\}$') 'de laatste regel is een foutregel, met de strategie'
     }
 
     Invoke-ImageTest -Name 'Prepare-Capture: ongeldige parameters en een onbekende provider geven een foutregel en wijzigen niets' -Action {
@@ -2279,12 +2286,12 @@ try {
             Assert-Equal 0 @($world.Calls).Count ('weigering ' + $index + ': niets veranderd')
             Assert-Equal 0 @($run.Lines | Where-Object { $_.StartsWith('CONTROLE') }).Count ('weigering ' + $index + ': geen controle gedaan')
         }
-        foreach ($strategy in 'System', 'AccountXaml', 'Account') {
+        foreach ($strategy in 'System', 'AccountXaml') {
             $case = New-Case ('lab-strategie-zonder-lab-' + $strategy)
             $world = New-World
             $before = Get-Tree $case.Directory
             $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Strategy = $strategy }
-            Assert-Failure $run 'strategy-needs-lab' ('de strategie ' + $strategy + ' zonder -Lab')
+            Assert-Failure $run 'strategy-needs-lab' ('de strategie ' + $strategy + ' zonder -Lab') $strategy
             Assert-TreeUnchanged $before $case.Directory ('strategie ' + $strategy)
             Assert-Equal 0 @($world.Calls).Count ('strategie ' + $strategy + ': niets veranderd')
         }
@@ -2956,15 +2963,18 @@ try {
         Assert-Equal 0 @($diagnoseWorld.ProbeCalls).Count 'de fase Diagnose doet geen LogonUser, ook niet met -Apply'
     }
 
-    Invoke-ImageTest -Name 'Prepare-Capture: de nieuwe strategieen bestaan alleen in het laboratorium: zonder -Lab, zonder -Apply of zonder -WeggegooideVm weigert het script ze, en een onbekende strategie bestaat niet' -Action {
-        foreach ($strategy in 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin') {
+    Invoke-ImageTest -Name 'Prepare-Capture: de strategieen die alleen voor het laboratorium zijn, weigeren zonder -Lab; het laboratorium weigert elke strategie zonder -Apply of zonder -WeggegooideVm; een strategie buiten de fase Capture bestaat niet' -Action {
+        foreach ($strategy in 'AccountXaml', 'System', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin') {
             $case = New-Case ('productie-' + $strategy)
             $world = New-World
             $before = Get-Tree $case.Directory
             $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Strategy = $strategy }
-            Assert-Failure $run 'strategy-needs-lab' ('de strategie ' + $strategy + ' in productie (zonder -Lab)')
+            Assert-Failure $run 'strategy-needs-lab' ('de strategie ' + $strategy + ' in productie (zonder -Lab)') $strategy
             Assert-TreeUnchanged $before $case.Directory ('productie ' + $strategy)
             Assert-Equal 0 @($world.Calls).Count ('productie ' + $strategy + ': niets veranderd')
+            Assert-Equal 0 @($run.Lines | Where-Object { $_.StartsWith('CONTROLE') }).Count ('productie ' + $strategy + ': geen controle gedaan')
+        }
+        foreach ($strategy in 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin') {
             $planWorld = New-World
             $planRun = Invoke-Capture -Case (New-Case ('lab-plan-' + $strategy)) -World $planWorld -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = $strategy }
             Assert-LabFailure $planRun 'lab-needs-apply' $strategy ('de strategie ' + $strategy + ' zonder -Apply')
@@ -2974,6 +2984,199 @@ try {
             Assert-LabFailure $vmRun 'lab-needs-disposable-vm' $strategy ('de strategie ' + $strategy + ' zonder -WeggegooideVm')
             Assert-Equal 0 @($vmWorld.Calls).Count ('zonder -WeggegooideVm ' + $strategy + ': niets veranderd')
         }
+        # Zonder -Lab is -Strategy er alleen voor de productieset van de fase Capture: in de fase Mark of Diagnose is het een vergissing.
+        foreach ($strategy in 'Account', 'TaskS4U', 'StartProcess') {
+            $markCase = New-Case ('mark-strategie-' + $strategy)
+            $markWorld = New-World
+            $markBefore = Get-Tree $markCase.Directory
+            $markRun = Invoke-Capture -Case $markCase -World $markWorld -Apply -Extra @{ Phase = 'Mark'; Strategy = $strategy }
+            Assert-MarkFailure $markRun 'strategy-needs-capture-phase' ('de strategie ' + $strategy + ' in de fase Mark')
+            Assert-TreeUnchanged $markBefore $markCase.Directory ('Mark ' + $strategy)
+            Assert-Equal 0 @($markWorld.Calls).Count ('Mark ' + $strategy + ': niets veranderd')
+            $diagnoseWorld = New-World
+            $diagnoseRun = Invoke-Capture -Case (New-Case ('diagnose-strategie-' + $strategy)) -World $diagnoseWorld -Extra @{ Phase = 'Diagnose'; Part = 1; Strategy = $strategy }
+            Assert-Equal 1 $diagnoseRun.Exit ('Diagnose ' + $strategy + ': afsluitcode 1')
+            Assert-Equal 'RISE-DIAGNOSE {"ok":false,"reason":"strategy-needs-capture-phase"}' $diagnoseRun.Last ('Diagnose ' + $strategy + ': de foutregel')
+            Assert-Equal 0 @($diagnoseWorld.Calls).Count ('Diagnose ' + $strategy + ': niets veranderd')
+        }
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: de gewone Capture kent de productieset Account, TaskS4U en StartProcess: een strategie zonder -Lab, met alle controles, het tijdelijke account, dezelfde wachtlus en de strategie in de resultaatregel' -Action {
+        $seen = @{}
+        $cases = @{}
+        foreach ($strategy in 'Account', 'TaskS4U', 'StartProcess') {
+            $profilePath = Join-Path (Join-Path 'C:\' 'Users') $accountName
+            $case = New-Case ('productie-ok-' + $strategy)
+            $cases[$strategy] = $case
+            $world = New-World @{ CreatesProfile = ($strategy -eq 'StartProcess'); ProfilePath = $profilePath; RunSeconds = 40; EndSeconds = 10 }
+            $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Strategy = $strategy }
+            Assert-Equal 0 $run.Exit ($strategy + ': ' + $run.Text)
+            Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"' + $strategy + '"}') $run.Last ($strategy + ': de resultaatregel noemt de strategie en niet het laboratorium')
+            Assert-Equal ('RISE capture-voorbereiding (UITVOEREN, strategie ' + $strategy + ')') $run.Lines[0] ($strategy + ': de eerste regel')
+            Assert-True ($run.Text -notmatch 'LAB:|capture-laboratorium') ($strategy + ': geen laboratorium')
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Root 'state\build-vm.marker'))) ($strategy + ': de markering is weg (als laatste voor sysprep start)')
+            Assert-True (Test-Path -LiteralPath (Join-Path $case.Root 'state\lockdown.json')) ($strategy + ': lockdown.json blijft')
+            Assert-True ($run.Text -match ('OK: na het opruimen is ImageState nog ' + $targetState + ', markering weg, state en logs schoon')) ($strategy + ': de eindcontrole van de productie')
+            Assert-True ($null -eq $world.Account) ($strategy + ': het account is weg')
+            Assert-True ($null -eq $world.Profile) ($strategy + ': het profiel is weg')
+            Assert-Equal 1 @($world.CreatePasswords).Count ($strategy + ': een tijdelijk account met een eigen wachtwoord')
+            Assert-StrongPassword ([string] $world.CreatePasswords[0]) ($strategy + ': het wachtwoord')
+            Assert-NoSecret $run $world $case $strategy
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Windows 'Temp\rise-capture-status.log'))) ($strategy + ': het statusbestand gaat weg bij een succes')
+            Assert-Equal 0 @($run.Lines | Where-Object { $_.StartsWith('LOGONPROBE') }).Count ($strategy + ': de LOGONPROBE hoort bij het laboratorium en bij een mislukking, niet bij een succes')
+            Assert-Equal 0 @($world.ProbeCalls).Count ($strategy + ': geen LogonUser-proef bij een succes')
+            Assert-True ((Get-OutputBytes $run) -lt 3500) ($strategy + ': de uitvoer is korter dan 3500 bytes')
+            $seen[$strategy] = $world
+        }
+        # Account en TaskS4U: een taak; het logontype volgt de strategie. StartProcess: geen taak en geen Add-Type bij een succes buiten de controle native-hulpklasse.
+        Assert-Equal 'Password' ([string] $seen['Account'].RegisterLogonTypes[0]) 'Account: logontype Password'
+        Assert-Equal 'S4U' ([string] $seen['TaskS4U'].RegisterLogonTypes[0]) 'TaskS4U: logontype S4U'
+        Assert-True ($seen['TaskS4U'].RegisterPasswords[0] -ceq $seen['TaskS4U'].CreatePasswords[0]) 'TaskS4U: het wachtwoord gaat bij het registreren mee'
+        Assert-Equal 0 $seen['Account'].NativePrepared 'Account: de native hulpklasse wordt niet gecompileerd'
+        Assert-Equal 0 $seen['TaskS4U'].NativePrepared 'TaskS4U: de native hulpklasse wordt niet gecompileerd'
+        $process = $seen['StartProcess']
+        Assert-Equal 1 $process.NativePrepared 'StartProcess: de native hulpklasse is een keer vooraf gecompileerd (de controle native-hulpklasse)'
+        Assert-Equal 0 @(Get-Calls $process 'RegisterTask*').Count 'StartProcess: geen taak'
+        Assert-Equal 0 @(Get-Calls $process 'StartTask*').Count 'StartProcess: geen taak gestart'
+        $expected = @('StopService wuauserv', 'StopService usosvc', 'SetRegistryValue AutoDownload=2', 'ResetWinHttpProxy', 'CreateAccount rise-sysprep', 'RemoveMarker', ('StartProcessAs ' + $fullAccount), 'CloseStartedProcess', 'RemoveAccount rise-sysprep')
+        Assert-Equal ($expected -join ',') (@($process.Calls | Where-Object { $_ -notlike 'RemoveProfile*' }) -join ',') 'StartProcess: de volgorde: voorbereiden, account, de markering weg als laatste voor het proces start, proces, alles van het proces sluiten (UnloadUserProfile) voor het account weg gaat'
+        Assert-Equal '/oobe /generalize /quiet /quit' $process.Started.Arguments 'StartProcess: dezelfde argumenten'
+        Assert-Equal (Join-Path $cases['StartProcess'].Windows 'System32\Sysprep') $process.Started.WorkingDirectory 'StartProcess: de werkmap is de Sysprep-map'
+        Assert-True $process.StartedClosed 'StartProcess: het proces, het token en het geladen profiel zijn gesloten'
+        Assert-True ($process.StartPasswords[0] -ceq $process.CreatePasswords[0]) 'StartProcess: met het wachtwoord van het account'
+
+        # Alle productiecontroles blijven, voor elke strategie van de productieset. Een geslaagde run is te lang voor de grens van Run Command en wordt in het midden ingekort,
+        # dus de controles staan in een run die bij de controles stopt: hier op het aanmeldrecht, de een-na-laatste controle (die voor StartProcess ook geldt).
+        foreach ($strategy in 'Account', 'TaskS4U', 'StartProcess') {
+            $checksWorld = New-World @{ Rights = @{ SeBatchLogonRight = @('*S-1-5-32-559') } }
+            $checksRun = Invoke-Capture -Case (New-Case ('productie-controles-' + $strategy)) -World $checksWorld -Apply -Extra @{ Strategy = $strategy }
+            Assert-Failure $checksRun 'batch-logon-right-missing' ($strategy + ': het aanmeldrecht ontbreekt') $strategy
+            Assert-Equal 0 @($checksWorld.Calls).Count ($strategy + ': de controles wijzigen niets')
+            foreach ($check in 'proces-64-bit', 'beheerder', 'lockdown-klaar', 'bouw-markering', 'rise-state-leeg', 'rise-logs-leeg', 'rise-tijdelijke-bestanden', 'eerste-start-taak', 'bouwmap-weg', 'geen-herstart-nodig', 'geen-openstaande-servicing', 'geen-extensies', 'bitlocker-ontsleuteld', 'dvd-driver-aan', 'vm-agent-aanwezig', 'image-state-klaar', 'geen-rise-resten', 'sysprep') {
+                Assert-True ($checksRun.Text -match ('CONTROLE ' + $check + ': OK')) ($strategy + ': de productiecontrole ' + $check + ' staat erin en slaagt')
+            }
+            Assert-True ($checksRun.Text -match 'CONTROLE aanmeldrecht-batchtaak: FOUT batch-logon-right-missing') ($strategy + ': de controle op het aanmeldrecht geldt ook (en faalt hier)')
+            Assert-True ($checksRun.Text -match 'OK: de VM draait al 3600 seconden') ($strategy + ': het script wacht tot de VM 120 seconden draait (het laboratorium slaat dat over)')
+            if ($strategy -eq 'StartProcess') { Assert-True ($checksRun.Text -match 'CONTROLE native-hulpklasse: OK') 'StartProcess: ook de controle native-hulpklasse' }
+            else { Assert-True ($checksRun.Text -notmatch 'native-hulpklasse') ($strategy + ': geen controle native-hulpklasse') }
+        }
+        # Elke productiecontrole die faalt, stopt de gewone Capture met een strategie zonder iets te wijzigen: de markering blijft, er is geen account en er start niets.
+        foreach ($case in @(
+                @{ Name = 'markering ontbreekt'; Reason = 'build-marker-missing'; Prepare = { param($c) Remove-Item -LiteralPath (Join-Path $c.Root 'state\build-vm.marker') } },
+                @{ Name = 'lockdown niet klaar'; Reason = 'lockdown-state-missing'; Prepare = { param($c) Remove-Item -LiteralPath (Join-Path $c.Root 'state\lockdown.json') } },
+                @{ Name = 'bouwmap staat er nog'; Reason = 'staging-present'; Prepare = { param($c) New-Item -ItemType Directory -Path $c.Staging | Out-Null } })) {
+            $stopCase = New-Case ('productie-stopt-' + ($case.Reason))
+            & $case.Prepare $stopCase
+            $stopWorld = New-World
+            $stopRun = Invoke-Capture -Case $stopCase -World $stopWorld -Apply -Extra @{ Strategy = 'StartProcess' }
+            Assert-Failure $stopRun $case.Reason ('StartProcess: ' + $case.Name) 'StartProcess'
+            Assert-Equal 0 @($stopWorld.Calls).Count ('StartProcess: ' + $case.Name + ': niets gewijzigd')
+        }
+
+        # De opruimvolgorde zoals op een kale Azure-VM gemeten (control-run): eerst het proces en het geladen profiel sluiten (UnloadUserProfile), dan het profiel verwijderen
+        # (hoogstens drie pogingen) en dan het account. Een profiel dat blijft staan is ook bij StartProcess een waarschuwing en geen mislukking.
+        $accountSid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+        foreach ($failures in 0, 2) {
+            $tries = $failures + 1
+            $orderWorld = New-World @{ CreatesProfile = $true; ProfilePath = (Join-Path (Join-Path 'C:\' 'Users') $accountName); ProfileRemoveFailures = $failures }
+            $orderRun = Invoke-Capture -Case (New-Case ('productie-opruimen-' + $failures)) -World $orderWorld -Apply -Extra @{ Strategy = 'StartProcess' }
+            Assert-Equal 0 $orderRun.Exit ('StartProcess met ' + $failures + ' mislukte pogingen: ' + $orderRun.Text)
+            $orderCalls = @($orderWorld.Calls | Where-Object { $_ -like 'StartProcessAs*' -or $_ -eq 'CloseStartedProcess' -or $_ -like 'RemoveProfile*' -or $_ -like 'RemoveAccount*' })
+            $expectedOrder = @(('StartProcessAs ' + $fullAccount), 'CloseStartedProcess') + @(1..$tries | ForEach-Object { 'RemoveProfile ' + $accountSid }) + @('RemoveAccount rise-sysprep')
+            Assert-Equal ($expectedOrder -join ',') ($orderCalls -join ',') ('StartProcess: het proces sluiten (UnloadUserProfile), dan het profiel verwijderen (poging ' + $tries + '), dan het account')
+            Assert-True ($orderRun.Text -match ('OK: profiel van het tijdelijke account verwijderd \(poging ' + $tries + ' van 3\)')) ('de uitvoer zegt: poging ' + $tries + ' van 3')
+            Assert-True ($null -eq $orderWorld.Profile -and $null -eq $orderWorld.Account) 'profiel en account zijn weg'
+        }
+        $staysWorld = New-World @{ CreatesProfile = $true; ProfilePath = (Join-Path (Join-Path 'C:\' 'Users') $accountName); ProfileRemoveFailures = 99 }
+        $staysRun = Invoke-Capture -Case (New-Case 'productie-profiel-blijft') -World $staysWorld -Apply -Extra @{ Strategy = 'StartProcess' }
+        Assert-Equal 0 $staysRun.Exit ('StartProcess: een profiel dat blijft staan is een waarschuwing: ' + $staysRun.Text)
+        Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"StartProcess"}') $staysRun.Last 'en de laatste regel is een succes met de strategie'
+        Assert-Equal 3 @(Get-Calls $staysWorld 'RemoveProfile S-*').Count 'hoogstens drie pogingen'
+        Assert-True ($staysRun.Text -match 'WAARSCHUWING: het profiel van rise-sysprep blijft als losse map in het image staan') 'met de waarschuwing'
+        Assert-True ($null -eq $staysWorld.Account) 'het account is toch verwijderd'
+        $staysCalls = @($staysWorld.Calls)
+        Assert-True ($staysCalls.IndexOf('CloseStartedProcess') -ge 0 -and $staysCalls.IndexOf('CloseStartedProcess') -lt $staysCalls.IndexOf(('RemoveProfile ' + $accountSid)) -and $staysCalls.IndexOf(('RemoveProfile ' + $accountSid)) -lt $staysCalls.IndexOf('RemoveAccount rise-sysprep')) 'de volgorde blijft: sluiten, profiel, account'
+    }
+
+    Invoke-ImageTest -Name 'Prepare-Capture: de gewone Capture met StartProcess: elke mislukking geeft een code en de strategie, ruimt het proces, het profiel en het account op, en probeert nooit een tweede strategie' -Action {
+        $profilePath = Join-Path (Join-Path 'C:\' 'Users') $accountName
+
+        # De native hulpklasse is niet te compileren: een controle, voor er iets is gewijzigd (de markering staat er nog, er is geen account).
+        $nativeCase = New-Case 'productie-native'
+        $nativeWorld = New-World @{ NativeThrows = $true }
+        $nativeBefore = Get-Tree $nativeCase.Directory
+        $nativeRun = Invoke-Capture -Case $nativeCase -World $nativeWorld -Apply -Extra @{ Strategy = 'StartProcess' }
+        Assert-Failure $nativeRun 'native-compile-failed' 'Add-Type faalt' 'StartProcess'
+        Assert-True ($nativeRun.Text -match 'CONTROLE native-hulpklasse: FOUT native-compile-failed \(zie NATIVEFOUT\)') 'de controle noemt de reden'
+        Assert-True ($nativeRun.Text -match 'NATIVEFOUT: InvalidOperationException: de native hulpklasse is niet te compileren met Add-Type: Add-Type is geblokkeerd \(nep\)') 'de volledige tekst staat erin'
+        Assert-TreeUnchanged $nativeBefore $nativeCase.Directory 'Add-Type faalt'
+        Assert-Equal 0 @($nativeWorld.Calls).Count 'er is niets gewijzigd: geen dienst, account, markering of proces'
+        Assert-Equal 1 $nativeWorld.NativePrepared 'een keer geprobeerd'
+        # Een plan compileert niets: het zegt alleen dat de controle het met -Apply doet.
+        $planWorld = New-World @{ NativeThrows = $true }
+        $planRun = Invoke-Capture -Case (New-Case 'productie-native-plan') -World $planWorld -Extra @{ Strategy = 'StartProcess' }
+        Assert-Equal 0 $planWorld.NativePrepared 'een plan compileert niet'
+        Assert-Equal 'RISE-CAPTURE {"ok":true,"plan":true,"strategy":"StartProcess"}' $planRun.Last 'een plan met StartProcess'
+        Assert-True ($planRun.Text -match 'PLAN: zonder taak: sysprep starten als dat account met LogonUser \(BATCH, anders INTERACTIVE\), LoadUserProfile en CreateProcessAsUser met een lege lpDesktop: ') 'het plan noemt het proces'
+        Assert-True ($planRun.Text -match 'PLAN: als laatste actie voor het proces start de markering verwijderen \(nu aanwezig\)') 'en de markering'
+        Assert-True ($planRun.Text -notmatch 'PLAN: taak RISE Sysprep registreren|XML: ') 'geen taak en geen XML in het plan'
+        Assert-Equal 0 @($planWorld.Calls).Count 'het plan wijzigt niets'
+
+        # Het weghalen van de markering faalt: het proces start niet en de markering blijft staan.
+        $markerCase = New-Case 'productie-marker'
+        $markerWorld = New-World @{ MarkerRemoveFails = $true }
+        $markerRun = Invoke-Capture -Case $markerCase -World $markerWorld -Apply -Extra @{ Strategy = 'StartProcess' }
+        Assert-Failure $markerRun 'marker-remove-failed' 'de markering kan niet weg' 'StartProcess'
+        Assert-Equal 0 @(Get-Calls $markerWorld 'StartProcessAs*').Count 'het proces is niet gestart'
+        Assert-True (Test-Path -LiteralPath (Join-Path $markerCase.Root 'state\build-vm.marker')) 'de markering staat er nog'
+        Assert-True ($null -eq $markerWorld.Account) 'het account is opgeruimd'
+
+        # LogonUser of CreateProcessAsUser faalt: de volledige tekst met de Win32-foutcode, de LOGONPROBE (alleen bij een mislukking), alles opgeruimd, geen tweede strategie.
+        $startCase = New-Case 'productie-start-faalt'
+        $startWorld = New-World @{ StartProcessFails = $true }
+        $startRun = Invoke-Capture -Case $startCase -World $startWorld -Apply -Extra @{ Strategy = 'StartProcess' }
+        Assert-Failure $startRun 'process-start-failed' 'het starten van het proces mislukt' 'StartProcess'
+        $errorText = (@($startRun.Lines | Where-Object { $_.StartsWith('STARTFOUT: ') } | ForEach-Object { $_.Substring(11) }) -join '')
+        Assert-True ($errorText.Contains('(NativeErrorCode 1385)')) 'de Win32-foutcode staat erin'
+        Assert-True ($startRun.Text -match 'LOGONPROBE rise-sysprep: BATCH ja') 'de LOGONPROBE staat er bij een mislukking'
+        Assert-Equal 1 @($startWorld.ProbeCalls).Count 'een LogonUser-proef'
+        Assert-True ($null -eq $startWorld.Account) 'het account is opgeruimd'
+        Assert-Equal 1 @(Get-Calls $startWorld 'CloseStartedProcess').Count 'alles van het proces is gesloten'
+        Assert-Equal 0 @(Get-Calls $startWorld 'RegisterTask*').Count 'er is geen tweede strategie geprobeerd (geen taak)'
+        Assert-Equal 1 @(Get-Calls $startWorld 'StartProcessAs*').Count 'het proces is een keer gestart'
+        Assert-NoSecret $startRun $startWorld $startCase 'StartProcess (start faalt)'
+
+        # Sysprep eindigt met een foutcode: direct sysprep-failed, met de code in hex, de LOGONPROBE bij de resultaatregel.
+        $exitWorld = New-World @{ Outcome = 'fail'; RunSeconds = 5; FailResult = 3221225794; CreatesProfile = $true; ProfilePath = $profilePath }
+        $exitRun = Invoke-Capture -Case (New-Case 'productie-exit') -World $exitWorld -Apply -Extra @{ Strategy = 'StartProcess' }
+        Assert-Failure $exitRun 'sysprep-failed' 'het proces eindigt met een foutcode' 'StartProcess'
+        Assert-True ($exitRun.Text -match 'SYSPREP: het gestarte proces is geeindigd met resultaat 0xc0000142 zonder dat ImageState is bereikt') 'de afsluitcode in hex'
+        Assert-True ($exitRun.Text -match 'LOGONPROBE rise-sysprep: BATCH ja') 'de LOGONPROBE'
+        Assert-True ($null -eq $exitWorld.Account -and $null -eq $exitWorld.Profile) 'account en profiel zijn opgeruimd'
+        Assert-True $exitWorld.StartedClosed 'het proces is gesloten voor het account verdween'
+
+        # Het proces draait niet (sysprep-not-started) en het proces dat blijft hangen (sysprep-timeout): met de diagnose, het proces gestopt en alles opgeruimd.
+        $invisible = New-World @{ Outcome = 'hang'; StartProcessInvisible = $true }
+        $invisibleRun = Invoke-Capture -Case (New-Case 'productie-onzichtbaar') -World $invisible -Apply -Extra @{ Strategy = 'StartProcess' }
+        Assert-Failure $invisibleRun 'sysprep-not-started' 'er is geen sysprep-proces' 'StartProcess'
+        Assert-True ($invisibleRun.Text -match 'staat het gestarte proces op Running \(resultaat onleesbaar\) zonder sysprep-proces') 'de uitvoer noemt het proces'
+        Assert-True ($null -eq $invisible.Account) 'het account is opgeruimd'
+        $hang = New-World @{ Outcome = 'hang' }
+        $hangRun = Invoke-Capture -Case (New-Case 'productie-hangt') -World $hang -Apply -Extra @{ Strategy = 'StartProcess'; SysprepTimeoutSeconds = 120 }
+        Assert-Failure $hangRun 'sysprep-timeout' 'het proces hangt' 'StartProcess'
+        Assert-Equal 1 @(Get-Calls $hang 'StopSysprepProcesses*').Count 'het proces dat nog draait, is gestopt voor het account verdwijnt (zoals Remove-TempAccount de taak stopt)'
+        Assert-True ($hangRun.Text -match 'het gestarte sysprep-proces draaide nog en is gestopt met taskkill /F /T' -and $hangRun.Text -notmatch 'LAB: het gestarte sysprep-proces') 'de uitvoer meldt het, zonder LAB: in de gewone Capture'
+        Assert-True ($null -eq $hang.Account) 'het account is opgeruimd'
+        Assert-Equal 0 @(Get-Calls $hang 'RegisterTask*').Count 'ook na een time-out komt er geen tweede strategie'
+
+        # Sysprep draait nog na ImageState: alles blijft staan (de VM mag niet worden vastgelegd) en de waarschuwing noemt het proces.
+        $still = New-World @{ Outcome = 'still-running'; RunSeconds = 5 }
+        $stillRun = Invoke-Capture -Case (New-Case 'productie-blijft-draaien') -World $still -Apply -Extra @{ Strategy = 'StartProcess' }
+        Assert-Failure $stillRun 'sysprep-still-running' 'sysprep draait nog' 'StartProcess'
+        Assert-True ($stillRun.Text -match 'WAARSCHUWING: het gestarte sysprep-proces en het account rise-sysprep blijven staan; leg deze VM niet vast') 'de waarschuwing'
+        Assert-True ($null -ne $still.Account) 'het account blijft staan'
+        Assert-Equal 0 @(Get-Calls $still 'CloseStartedProcess').Count 'het proces wordt niet gesloten'
+        Assert-Equal 0 @($still.ProbeCalls).Count 'bij sysprep-still-running geen aanmelding (het script blijft eraf)'
     }
 }
 finally {
