@@ -132,6 +132,8 @@ function New-VmFake {
         MissingExit = ''
         UnplannedRestartBefore = ''
         RestartKeepsBoot = $false
+        RestartFailsAfter = ''
+        RestartKeepsBootAfter = ''
         NeverTerminal = ''
         CreateFails = ''
         SecurityType = ''
@@ -312,8 +314,12 @@ function Invoke-FakeCommand {
             return $null
         }
         'vm restart' {
+            # RestartFailsAfter: een herstart mislukt zodra het script met dit label is uitgevoerd (de herstart na de laatste bouwstap);
+            # RestartKeepsBootAfter: de herstart verandert dan de boottijd niet.
+            if ($o.RestartFailsAfter -and $vm.Executed -contains $o.RestartFailsAfter) { return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) de VM kon niet worden herstart' }
             $vm.Restarts++
-            if (-not $o.RestartKeepsBoot) { $vm.Boot++ }
+            $keepsBoot = $o.RestartKeepsBoot -or ($o.RestartKeepsBootAfter -and $vm.Executed -contains $o.RestartKeepsBootAfter)
+            if (-not $keepsBoot) { $vm.Boot++ }
             $vm.AgentNotReady = [int] $o.AgentNotReadyAfterRestart
             return $null
         }
@@ -507,6 +513,26 @@ function Invoke-VmRun {
     $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context -Mode $Mode }
     $summary = if (Test-Path -LiteralPath $summaryFile) { Get-Content -LiteralPath $summaryFile -Raw } else { '' }
     return [pscustomobject]@{ Summary = $summary; Output = $captured.Output; Error = $captured.Error; Directory = (Join-Path $work $Name) }
+}
+
+# De volgorde van wat er op de nep-VM gebeurde: het label van elke Run Command (op het moment dat hij werd gemaakt), RESTART voor elke
+# poging tot een herstart, EXT-LIST en EXT-DELETE voor de extensies, DEALLOCATE en GENERALIZE.
+function Get-FakeTimeline {
+    $labels = [System.Collections.Generic.List[string]]::new()
+    foreach ($text in $script:Vm.ScriptTexts) { $labels.Add([regex]::Match($text, 'RISE-STEP \{"name":"(?<l>[^"]+)"').Groups['l'].Value) }
+    $timeline = [System.Collections.Generic.List[string]]::new()
+    $created = 0
+    foreach ($command in @($script:Vm.Order)) {
+        switch ($command) {
+            'vm run-command create' { $timeline.Add($labels[$created]); $created++ }
+            'vm restart' { $timeline.Add('RESTART') }
+            'vm extension list' { $timeline.Add('EXT-LIST') }
+            'vm extension delete' { $timeline.Add('EXT-DELETE') }
+            'vm deallocate' { $timeline.Add('DEALLOCATE') }
+            'vm generalize' { $timeline.Add('GENERALIZE') }
+        }
+    }
+    return @($timeline)
 }
 
 try {
@@ -1227,8 +1253,13 @@ function Remove-Item {
         $session = New-Session
         $session.BootTime = Get-VmBootTime -Session $session
         Invoke-VmCapture -Session $session -CaptureStep $captureSteps
-        Assert-Equal 'boottijd,file-prepare-capture,prepare-capture' (@($script:Vm.Executed) -join ',') 'alleen het ophalen en het uitvoeren van Prepare-Capture draaien op de VM (zonder extensies is er geen mappencontrole)'
+        Assert-Equal 'boottijd,boottijd,file-prepare-capture,prepare-capture' (@($script:Vm.Executed) -join ',') 'alleen de boottijd na de herstart (de eerste is die van de opzet van deze test), het ophalen en het uitvoeren van Prepare-Capture draaien op de VM (zonder extensies is er geen mappencontrole)'
         $calls = @($script:Calls)
+        Assert-Equal 1 $script:Vm.Restarts 'de VM is precies een keer herstart: voor het vastleggen'
+        $restartAt = [array]::IndexOf($calls, 'vm restart')
+        $firstExtensionRead = [array]::IndexOf($calls, 'vm extension list')
+        $firstFileStep = @(0..($calls.Count - 1) | Where-Object { $calls[$_] -eq 'vm run-command create' })[2]
+        Assert-True ($restartAt -ge 0 -and $restartAt -lt $firstExtensionRead -and $restartAt -lt $firstFileStep) 'de herstart komt voor de verwijderronde van de extensies en voor het ophalen van Prepare-Capture'
         $lastCreate = [array]::LastIndexOf($calls, 'vm run-command create')
         $after = @($calls[($lastCreate + 1)..($calls.Count - 1)])
         Assert-True (@($after | Where-Object { $_ -in 'vm run-command create', 'vm restart', 'vm extension delete' }).Count -eq 0) 'na Prepare-Capture draait er geen Run Command, geen herstart en geen verwijderopdracht meer: de pipeline schrijft niets meer in de gast'
@@ -1240,9 +1271,11 @@ function Remove-Item {
         Assert-True ($script:Vm.Generalized) 'gegeneraliseerd'
         Assert-True ($script:Vm.DeallocPolls -ge 1) 'de pipeline wacht op deallocated'
         $names = @($session.Timings | ForEach-Object { $_.Name })
-        foreach ($expected in 'extensies-voor-sysprep', 'file-prepare-capture', 'prepare-capture', 'extensies-na-prepare-capture', 'vm-deallocate', 'vm-generalize') {
+        foreach ($expected in 'herstart-voor-vastleggen', 'extensies-voor-sysprep', 'file-prepare-capture', 'prepare-capture', 'extensies-na-prepare-capture', 'vm-deallocate', 'vm-generalize') {
             Assert-True ($names -contains $expected) "de duur van $expected staat in de tijdenlijst"
         }
+        Assert-True ([array]::IndexOf($names, 'herstart-voor-vastleggen') -lt [array]::IndexOf($names, 'extensies-voor-sysprep') -and [array]::IndexOf($names, 'extensies-voor-sysprep') -lt [array]::IndexOf($names, 'file-prepare-capture')) 'in de volgorde: eerst de herstart, dan de extensies, dan Prepare-Capture'
+        Assert-Equal 1 @($session.Notes | Where-Object { $_ -match '^Herstart van de bouw-VM voor het vastleggen: \d+(\.\d+)? minuten \(herstart-voor-vastleggen, na de laatste bouwstap en voor de verwijderrondes van de extensies\)\. Prepare-Capture\.ps1 weigert bij een openstaande herstart' }).Count 'de samenvatting krijgt een notitie met de duur en de reden'
         Assert-True ($names -notcontains 'wachten-op-sysprep') 'er wordt niet gewacht op een uitgezette VM: de VM sluit zelf niet af'
 
         # Een beleid dat na sysprep alsnog een extensie zet, stopt de build: er wordt niets verwijderd, vastgelegd of gepubliceerd.
@@ -1624,7 +1657,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
             Assert-True (($executed -join ' ') -match $tail.Substring(0, 5)) "de stap na de pakketten $tail draait"
         }
         $restartSteps = @(@($expectedSteps.Steps) | Where-Object { [string] $_['type'] -eq 'WindowsRestart' }).Count
-        Assert-Equal ($restartSteps + 1) $script:Vm.Restarts 'de herstarten van de stappen en een herstart na de eerste Windows Update-pas'
+        Assert-Equal ($restartSteps + 2) $script:Vm.Restarts 'de herstarten van de stappen, een herstart na de eerste Windows Update-pas en een herstart voor het vastleggen'
         Assert-Equal $script:Vm.RunCreates $script:Vm.RunDeletes 'elke Run Command is na het lezen verwijderd'
         Assert-Equal 0 @($script:Vm.RunCommands.Keys).Count 'er staat er geen meer op de VM'
         Assert-True ($script:Vm.ScriptTexts.Count -eq $script:Vm.RunCreates -and (@($script:Vm.ScriptTexts | Where-Object { $_ -match '(?i)core\.windows\.net|[?&]s[i]g=|blob' }).Count -eq 0)) 'geen script wijst naar opslag'
@@ -1636,6 +1669,10 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
         Assert-True ($summary -match 'Bouwmethode \| vm') 'de bouwmethode'
         Assert-True ($summary -notmatch 'Naam van de staging|IT_rg|Resources in de staging') 'geen gegevens van een staging-groep'
         Assert-True ($summary -match 'Run Commands: \d+, elk na het lezen verwijderd') 'de notitie over de Run Commands'
+        $rowHerstart = $summary.IndexOf('| herstart-voor-vastleggen |')
+        Assert-True ($rowHerstart -ge 0 -and $summary -match '\| herstart-voor-vastleggen \| \d+(\.\d+)? minuten \|') 'de herstart voor het vastleggen staat als aparte regel in de tijdenlijst van de samenvatting'
+        Assert-True ($rowHerstart -lt $summary.IndexOf('| extensies-voor-sysprep |') -and $summary.IndexOf('| extensies-voor-sysprep |') -lt $summary.IndexOf('| file-prepare-capture |')) 'in de volgorde van de run: de herstart, de extensies, Prepare-Capture'
+        Assert-True ($summary -match '- Herstart van de bouw-VM voor het vastleggen: \d+(\.\d+)? minuten') 'en de notitie met de duur'
         Assert-True ($summary -match 'Versie in rise_exam_primary \| 2026\.12\.2 \(Succeeded\)' -and $summary -match 'Versie in rise_exam_standby \| 2026\.12\.2 \(Succeeded\)') 'beide versies'
         Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) 'geen ID''s in de samenvatting en het log'
         $generated = $script:Vm.Passwords[0]
@@ -1930,6 +1967,63 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 4 -Compress)
             $run = Invoke-VmRun -Name "sm-$($case.Account)" -Option @{ Account = $case.Account }
             Assert-Equal '' $run.Error "de run slaagt ook als het account $($case.Account) is (fout: '$($run.Error)')"
             Assert-True ($run.Summary -match "(?m)^- $($case.Pattern)") "het blok Gemeten zegt het bij $($case.Account)"
+        }
+    }
+
+    Invoke-ImageTest -Name 'Herstart voor het vastleggen: de VM wordt precies een keer herstart, direct na de laatste bouwstap en voor de verwijderrondes van de extensies, het bouwaccount en Prepare-Capture, ook in de diagnosemodus; een herstart die mislukt of de boottijd niet verandert breekt altijd af' -Action {
+        $lastStep = [string] @($expectedSteps.Steps)[-1]['name']
+        $check = {
+            param([string] $Why, [string[]] $Later)
+            $timeline = @(Get-FakeTimeline)
+            $lastAt = [array]::LastIndexOf($timeline, $lastStep)
+            Assert-True ($lastAt -ge 0) "${Why}: de laatste bouwstap ($lastStep) draaide"
+            Assert-Equal 'RESTART' $timeline[$lastAt + 1] "${Why}: direct na de laatste bouwstap volgt de herstart"
+            Assert-Equal 1 @(0..($timeline.Count - 1) | Where-Object { $_ -gt $lastAt -and $timeline[$_] -eq 'RESTART' }).Count "${Why}: na de laatste bouwstap is de VM precies een keer herstart"
+            Assert-Equal 'boottijd' $timeline[$lastAt + 2] "${Why}: daarna leest de pipeline de boottijd om de herstart te zien"
+            $position = [array]::IndexOf($timeline, 'EXT-LIST', $lastAt)
+            Assert-True ($position -gt $lastAt + 2) "${Why}: de verwijderronde van de extensies komt na de herstart"
+            foreach ($label in $Later) {
+                $next = [array]::IndexOf($timeline, $label, $position + 1)
+                Assert-True ($next -gt $position) "${Why}: $label komt daarna, in de volgorde van de vastlegfase"
+                $position = $next
+            }
+        }
+
+        $run = Invoke-VmRun -Name 'rs1'
+        Assert-Equal '' $run.Error "de build slaagt (fout: '$($run.Error)')"
+        & $check 'een hele run' @('remove-build-account', 'file-prepare-capture', 'prepare-capture', 'EXT-LIST', 'DEALLOCATE', 'GENERALIZE')
+
+        $run = Invoke-VmRun -Name 'rs2' -Config $diagnoseConfig -Option @{ FailLabel = @('install-packs') }
+        Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): install-packs\.') "de diagnose na een stapfout eindigt als mislukt (fout: '$($run.Error)')"
+        & $check 'diagnose na een stapfout' @('diagnose-remove-build-account', 'diagnose-file-prepare-capture', 'diagnose-prepare-capture', 'EXT-LIST')
+        Assert-True ($run.Summary -match '\| herstart-voor-vastleggen \| \d+(\.\d+)? minuten \|') 'ook dan staat de herstart in de tijdenlijst van de samenvatting'
+
+        $run = Invoke-VmRun -Name 'rs3' -Config $diagnoseConfig -Option @{ FailLabel = @('remove-build-account') }
+        Assert-True ($run.Error -match 'De build mislukte in 1 stap\(pen\): remove-build-account\.') "de diagnose in de vastlegfase eindigt als mislukt (fout: '$($run.Error)')"
+        & $check 'diagnose in de vastlegfase' @('remove-build-account', 'diagnose-file-prepare-capture', 'diagnose-prepare-capture', 'EXT-LIST')
+        Assert-True ($script:Vm.Executed -contains 'diagnose-prepare-capture') 'de diagnosestappen van de vastlegfase draaien na de herstart'
+
+        # Een herstart die mislukt: een fout van de omgeving, ook in de diagnosemodus. Er draait niets meer van de vastlegfase.
+        foreach ($case in @(
+                @{ Name = 'rs4'; Why = 'zonder diagnosemodus'; Config = 'image/config/rise-test.json'; Option = @{ RestartFailsAfter = $lastStep } },
+                @{ Name = 'rs5'; Why = 'in de diagnosemodus'; Config = $diagnoseConfig; Option = @{ RestartFailsAfter = $lastStep } },
+                @{ Name = 'rs6'; Why = 'in de diagnosemodus na een stapfout'; Config = $diagnoseConfig; Option = @{ RestartFailsAfter = $lastStep; FailLabel = @('install-packs') } },
+                @{ Name = 'rs7'; Why = 'met een boottijd die niet verandert'; Config = 'image/config/rise-test.json'; Option = @{ RestartKeepsBootAfter = $lastStep }; Pattern = 'na de herstart en [0-9]+ minuten niet klaar met een veranderde boottijd' },
+                @{ Name = 'rs8'; Why = 'met een boottijd die niet verandert, in de diagnosemodus'; Config = $diagnoseConfig; Option = @{ RestartKeepsBootAfter = $lastStep }; Pattern = 'na de herstart en [0-9]+ minuten niet klaar met een veranderde boottijd' })) {
+            $pattern = if ($case.ContainsKey('Pattern')) { $case.Pattern } else { 'De bouw-VM herstarten is mislukt' }
+            $run = Invoke-VmRun -Name $case.Name -Config $case.Config -Option $case.Option
+            Assert-True ($run.Error -match $pattern) "$($case.Why): de run breekt af met de reden (fout: '$($run.Error)')"
+            Assert-True ($run.Error -notmatch 'De build mislukte in') "$($case.Why): het is geen stapfout, dus de diagnose gaat niet door"
+            $timeline = @(Get-FakeTimeline)
+            $restartAt = [array]::LastIndexOf($timeline, 'RESTART')
+            Assert-True ($restartAt -gt [array]::LastIndexOf($timeline, $lastStep)) "$($case.Why): de herstart is geprobeerd na de laatste bouwstap"
+            $afterRestart = if ($restartAt -lt $timeline.Count - 1) { @($timeline[($restartAt + 1)..($timeline.Count - 1)]) } else { @() }
+            Assert-Equal 0 @($afterRestart | Where-Object { $_ -ne 'boottijd' }).Count "$($case.Why): daarna gebeurt er niets meer van de vastlegfase (geen extensies, geen bouwaccount, geen Prepare-Capture), alleen het lezen van de boottijd"
+            Assert-True (@($script:Vm.Executed | Where-Object { $_ -in 'remove-build-account', 'file-prepare-capture', 'prepare-capture' -or $_ -like 'diagnose-*' }).Count -eq 0) "$($case.Why): geen stap van de vastlegfase draaide"
+            Assert-Equal 0 $script:Vm.DeallocateCalls "$($case.Why): geen deallocate"
+            Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'vm generalize', 'sig image-version create' }).Count "$($case.Why): geen generalize en geen versie"
+            Assert-True (-not $script:Vm.Exists) "$($case.Why): de bouw-VM is verwijderd"
+            Assert-True ($run.Summary -match '\| Resultaat \| mislukt \|' -and $run.Summary -match '\| herstart-voor-vastleggen \| \d+(\.\d+)? minuten \|') "$($case.Why): de samenvatting zegt mislukt en toont de duur van de herstart"
         }
     }
 
