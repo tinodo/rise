@@ -457,7 +457,7 @@ function Measure-SystemStrategy {
 # Command): Start-Process -Credential als een nieuw tijdelijk account, met -LoadUserProfile en een verborgen venster, met cmd.exe en whoami in plaats van sysprep. Het starten mag
 # mislukken (bijvoorbeeld met de elevatiefout 740): de volledige tekst van Windows staat dan als sleutel startError. Schrijft regels RESULT <id> <sleutel>=<waarde>. Gooit nooit.
 function Measure-StartProcess {
-    param([string] $Id, [string] $Directory)
+    param([string] $Id, [string] $Directory, [int] $ExitCode = 0)
     $AccountName = 'rise-lt-' + $Id.ToLowerInvariant()
     $full = $env:COMPUTERNAME + '\' + $AccountName
     $tempSecret = ''
@@ -467,21 +467,26 @@ function Measure-StartProcess {
         if ($tempSecret) { $text = $text.Replace($tempSecret, '***') }
         Write-Meting ('RESULT ' + $Id + ' ' + $Key + '=' + ($text -replace '\s+', ' '))
     }
-    Write-Meting ('METING: [' + $Id + '] Start-Process -Credential als ' + $full + ', vanuit ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+    Write-Meting ('METING: [' + $Id + '] Start-Process -Credential als ' + $full + ', vanuit ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name + ', het programma eindigt met ' + $ExitCode)
     $script:Lines.Clear()
     $p = New-DefaultProvider
     $tempSecret = New-RandomPassword
     [void] $script:Secrets.Add($tempSecret)
     $userFile = Join-Path $Directory ($Id + '-user.csv')
     $groupsFile = Join-Path $Directory ($Id + '-groups.csv')
+    $icacls = Join-Path $env:WINDIR 'System32\icacls.exe'
     try {
         [void] (Remove-TempAccount -P $p)
         $script:Lines.Clear()
         & $p['CreateAccount'] $AccountName $tempSecret
         $sid = [string] (& $p['GetAccount'] $AccountName).Sid
         Add-Fact 'sid' $sid
+        # De map is van SYSTEM: het account krijgt er expliciet schrijfrechten, zodat het bewijs niet van geerfde rechten afhangt (een proces dat met Start-Process -Credential
+        # start, heeft een andere aanmelding dan een taak).
+        $grant = Invoke-NativeText $icacls ('"' + $Directory + '" /grant "' + $full + ':(OI)(CI)M"')
+        Add-Fact 'grantExit' $grant.ExitCode
         $cmd = Join-Path $env:WINDIR 'System32\cmd.exe'
-        $arguments = '/c "whoami /user /fo csv /nh > ' + $userFile + ' & whoami /groups /fo csv /nh > ' + $groupsFile + '"'
+        $arguments = '/c "whoami /user /fo csv /nh > ' + $userFile + ' & whoami /groups /fo csv /nh > ' + $groupsFile + ' & exit ' + $ExitCode + '"'
         $started = $true
         try { [void] (& $p['StartProcessAs'] $cmd $arguments $full $tempSecret $Directory) }
         catch { $started = $false; Add-Fact 'startError' (Get-FullExceptionText $_) }
@@ -505,6 +510,10 @@ function Measure-StartProcess {
             Add-Fact 'exitCode' (Get-TaskResultText $info.ExitCode)
             foreach ($line in $script:Lines) { Write-Meting ('METING: [' + $Id + '] wachtlus: ' + $line) }
             $script:Lines.Clear()
+            $listing = @(Get-ChildItem -LiteralPath $Directory -Filter ($Id + '-*') -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ':' + $_.Length })
+            Add-Fact 'files' ($listing -join ',')
+            $acl = Invoke-NativeText $icacls ('"' + $Directory + '"')
+            foreach ($line in ($acl.Text -split "`r?`n")) { if ($line.Trim().Length -gt 0) { Write-Meting ('METING: [' + $Id + '] rechten van de map: ' + $line.Trim()) } }
             $userText = ''
             if ([System.IO.File]::Exists($userFile)) { $userText = [System.IO.File]::ReadAllText($userFile) }
             $groupsText = ''
@@ -516,6 +525,11 @@ function Measure-StartProcess {
             Add-Fact 'userIsAccount' ($userSid -eq $sid)
             $groups = @($groupsText -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | ConvertFrom-Csv -Header 'Name', 'Type', 'Sid', 'Attributes')
             Add-Fact 'highIntegrity' (@($groups | Where-Object { $_.Sid -eq 'S-1-16-12288' }).Count -gt 0)
+            $adminRows = @($groups | Where-Object { $_.Sid -eq 'S-1-5-32-544' })
+            $adminAttributes = ''
+            if ($adminRows.Count -gt 0) { $adminAttributes = [string] $adminRows[0].Attributes }
+            Add-Fact 'administratorsEnabled' ($adminAttributes -match 'Enabled group' -and $adminAttributes -notmatch 'deny only')
+            Write-Meting ('METING: [' + $Id + '] Administrators in het token: ' + $adminAttributes)
         }
     }
     catch {
@@ -880,7 +894,7 @@ try {
         [void] [System.IO.Directory]::CreateDirectory($directory)
         $measured = @{}
         try {
-            $helpers = Get-FunctionText -Path $liveTestFile -Name @('Write-Meting', 'Measure-LabScript', 'Measure-SystemStrategy', 'Measure-StartProcess')
+            $helpers = Get-FunctionText -Path $liveTestFile -Name @('Write-Meting', 'Measure-LabScript', 'Measure-SystemStrategy')
             $outPath = Join-Path $directory 'out.txt'
             $text = New-Object System.Collections.Generic.List[string]
             [void] $text.Add('Set-StrictMode -Version Latest')
@@ -901,7 +915,6 @@ try {
                     ('    Measure-LabScript -Id ''L1'' -Directory ''' + $directory + ''' -WithManifests $false'),
                     ('    Measure-LabScript -Id ''L2'' -Directory ''' + $directory + ''' -WithManifests $true'),
                     ('    Measure-SystemStrategy -Id ''Y1'' -Directory ''' + $directory + ''''),
-                    ('    Measure-StartProcess -Id ''T1'' -Directory ''' + $directory + ''''),
                     '}',
                     'catch {',
                     '    Write-Meting (''FOUT in het meetscript: '' + $_.Exception.Message)',
@@ -962,26 +975,6 @@ try {
         Assert-Equal '0x0' $y['taskResult'] 'Y1: de taak eindigt met 0'
         Assert-Equal 'S-1-5-18' $y['whoamiSid'] 'Y1: het programma draait als SYSTEM'
         Assert-Equal 'False' $y['taskLeft'] 'Y1: de taak is opgeruimd'
-
-        # De strategie StartProcess: vanuit SYSTEM Start-Process -Credential als het tijdelijke account. Wat Windows doet, is een meting (de elevatiefout 740 is mogelijk);
-        # vast staat dat het starten lukt of een volledige foutmelding geeft, dat het wachtwoord er nooit in staat en dat het account na afloop weg is.
-        Assert-True ($measured.ContainsKey('T1')) 'de meting van de strategie StartProcess heeft resultaten'
-        $t = $measured['T1']
-        $startError = ''
-        if ($t.ContainsKey('startError')) { $startError = [string] $t['startError'] }
-        ('METING: StartProcess: gestart ' + [string] $t['started'] + ', fout ' + $startError + ', wachtlus ' + [string] $t['outcome'] + ', afsluitcode ' + [string] $t['exitCode'] + ', proces als het account ' + [string] $t['userIsAccount']) | Out-Host
-        Assert-True (($t['started'] -eq 'True') -or ($startError.Length -gt 0)) 'het starten lukt of geeft een foutmelding met tekst'
-        if ($t['started'] -eq 'True') {
-            Assert-Equal '' $t['outcome'] 'de wachtlus voor een gestart proces ziet het proces eindigen met 0 (of meldt sysprep-failed met de afsluitcode in hex)'
-            Assert-Equal '0x0' $t['exitCode'] 'het proces eindigt met 0'
-            Assert-Equal 'True' $t['userIsAccount'] 'het proces draait als het tijdelijke account'
-        }
-        else {
-            Assert-True ($startError -match 'Exception') ('de foutmelding noemt de uitzondering: ' + $startError)
-            Assert-True ($startError -notmatch '[A-Za-z0-9!#*+=?@_-]{32}') 'het wachtwoord staat niet in de foutmelding'
-        }
-        Assert-Equal '' $t['cleanupCodes'] 'T1: het opruimen geeft geen fout'
-        Assert-Equal '0' $t['leftAccounts'] 'T1: het account is weg'
     }
 
     # De fase Diagnose met de echte providers (processen, taken, diensten, gebeurtenissen, accounts, rechten) en echte bestanden in een tijdelijke Windows-map: elk deel is hoogstens 3300 bytes ASCII
@@ -1083,7 +1076,7 @@ try {
         $members = ConvertTo-List (& $p['GetGroupMembers'] 'S-1-5-32-544')
         ('METING: de leden van Administrators: ' + (@($members | ForEach-Object { [string] $_ }) -join ', ')) | Out-Host
         Assert-True ($members.Count -ge 1) 'Administrators heeft leden'
-        Assert-True (@($members | Where-Object { ([string] $_) -like ('*\' + $builtin.Name) }).Count -ge 1) 'het ingebouwde beheerdersaccount is lid van Administrators'
+        Assert-True (@($members | Where-Object { ([string] $_) -eq $builtin.Name -or ([string] $_) -like ('*\' + $builtin.Name) }).Count -ge 1) 'het ingebouwde beheerdersaccount is lid van Administrators (net localgroup toont een lokaal account zonder de naam van de computer)'
         Assert-Equal 'BUILTIN\Administrators' (& $p['ConvertSidToName'] 'S-1-5-32-544') 'een SID wordt een naam'
         Assert-True ($null -eq (& $p['ConvertSidToName'] 'S-1-5-21-1-2-3-9999')) 'een SID die Windows niet kent geeft niets'
         $audit = & $p['GetAuditLogon']
@@ -1216,6 +1209,88 @@ try {
             Assert-Equal 0 @($lines | Where-Object { $_.StartsWith('CONTROLE') }).Count ($entry.Reason + ': geen controle gedaan')
         }
         Assert-Equal $before (Get-MachineSettings) 'de diensten, de Store-autoupdate, het account, de taak en de proxy zijn ongewijzigd'
+    }
+
+    # De strategie StartProcess, als laatste (een mislukking hier houdt de toetsen hierboven niet tegen): vanuit SYSTEM Start-Process -Credential als het tijdelijke account, met cmd.exe in plaats
+    # van sysprep. Wat Windows doet, is een meting (de elevatiefout 740 is mogelijk, en een proces dat zo start, heeft mogelijk een gewoon token); vast staat dat het starten lukt of een
+    # volledige foutmelding geeft, dat de wachtlus voor een gestart proces de afsluitcode ziet (0: geen fout; 42: direct sysprep-failed met het resultaat in hex), dat het wachtwoord er nooit
+    # in staat en dat het account na afloop weg is. Wat het proces liet zien (wie het was, het token), wordt alleen getoetst als het bewijs er is.
+    Invoke-ImageTest -Name 'Live: de strategie StartProcess start een proces als het tijdelijke account vanuit SYSTEM, ziet de afsluitcode (ook een code anders dan 0, in hex) en ruimt het account op' -Action {
+        $directory = Join-Path $env:WINDIR ('Temp\rise-lab-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        [void] [System.IO.Directory]::CreateDirectory($directory)
+        $measured = @{}
+        try {
+            $helpers = Get-FunctionText -Path $liveTestFile -Name @('Write-Meting', 'Measure-StartProcess')
+            $outPath = Join-Path $directory 'out.txt'
+            $text = New-Object System.Collections.Generic.List[string]
+            [void] $text.Add('Set-StrictMode -Version Latest')
+            [void] $text.Add('$ErrorActionPreference = ''Stop''')
+            [void] $text.Add('$script:MeasureFile = ''' + $outPath + '''')
+            foreach ($definition in (Get-ScriptDefinition $captureScript)) { [void] $text.Add($definition) }
+            foreach ($helper in $helpers) { [void] $text.Add($helper) }
+            foreach ($line in @(
+                    '$TaskName = ''RISE LiveTest''',
+                    '$AccountName = ''rise-livetest''',
+                    '$Apply = $true',
+                    '$TaskLogonType = ''Password''',
+                    '$RequireProfileRemoval = $false',
+                    '$Lab = $true',
+                    '$Strategy = ''StartProcess''',
+                    ('$WindowsDirectory = ''' + $directory + ''''),
+                    'try {',
+                    ('    Measure-StartProcess -Id ''T1'' -Directory ''' + $directory + ''''),
+                    ('    Measure-StartProcess -Id ''T2'' -Directory ''' + $directory + ''' -ExitCode 42'),
+                    '}',
+                    'catch {',
+                    '    Write-Meting (''FOUT in het meetscript: '' + $_.Exception.Message)',
+                    '}',
+                    'finally {',
+                    '    Write-Meting ''KLAAR''',
+                    '}')) { [void] $text.Add($line) }
+
+            $run = Invoke-AsSystem -ScriptText ($text -join "`r`n") -Directory $directory -TimeoutSeconds 300
+            ('METING: StartProcess als SYSTEM: klaar ' + $run.Finished + ', resultaat van de taak 0x' + ([int64] $run.TaskResult).ToString('x') + ', ' + $run.Lines.Count + ' regels') | Out-Host
+            foreach ($line in $run.Lines) {
+                $result = [regex]::Match($line, '^RESULT (\S+) (\w+)=(.*)$')
+                if ($result.Success) {
+                    $id = $result.Groups[1].Value
+                    if (-not $measured.ContainsKey($id)) { $measured[$id] = @{} }
+                    $measured[$id][$result.Groups[2].Value] = $result.Groups[3].Value
+                }
+                ('METING: [lab] ' + $line) | Out-Host
+            }
+        }
+        finally {
+            foreach ($user in @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'rise-lt-*' })) { Remove-LocalUser -Name $user.Name -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Assert-Equal 0 @(Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'rise-lt-*' }).Count 'er blijft geen account van de meting staan'
+
+        foreach ($entry in @(@{ Id = 'T1'; ExitText = '0x0'; Outcome = '' }, @{ Id = 'T2'; ExitText = '0x2a'; Outcome = 'sysprep-failed' })) {
+            $id = [string] $entry.Id
+            Assert-True ($measured.ContainsKey($id)) ('de meting van de strategie StartProcess (' + $id + ') heeft resultaten')
+            $t = $measured[$id]
+            $startError = ''
+            if ($t.ContainsKey('startError')) { $startError = [string] $t['startError'] }
+            ('METING: StartProcess ' + $id + ': gestart ' + [string] $t['started'] + ', fout ' + $startError + ', wachtlus ' + [string] $t['outcome'] + ', afsluitcode ' + [string] $t['exitCode'] + ', bewijs ' + [string] $t['evidenceFiles'] + ', proces als het account ' + [string] $t['userIsAccount'] + ', Administrators aan ' + [string] $t['administratorsEnabled'] + ', hoog integriteitsniveau ' + [string] $t['highIntegrity'] + ', bestanden ' + [string] $t['files']) | Out-Host
+            Assert-True (($t['started'] -eq 'True') -or ($startError.Length -gt 0)) ($id + ': het starten lukt of geeft een foutmelding met tekst')
+            if ($t['started'] -eq 'True') {
+                Assert-Equal $entry.Outcome $t['outcome'] ($id + ': de wachtlus voor een gestart proces ziet de afsluitcode (bij een code anders dan 0: sysprep-failed)')
+                Assert-Equal $entry.ExitText $t['exitCode'] ($id + ': de afsluitcode van het proces, in hex')
+                if ($t['evidenceFiles'] -eq 'True') {
+                    Assert-Equal 'True' $t['userIsAccount'] ($id + ': het proces draait als het tijdelijke account')
+                }
+                else {
+                    ('METING: StartProcess ' + $id + ': het proces schreef geen bewijs (' + [string] $t['files'] + '); wie het was, is dus niet vastgesteld') | Out-Host
+                }
+            }
+            else {
+                Assert-True ($startError -match 'Exception') ($id + ': de foutmelding noemt de uitzondering: ' + $startError)
+                Assert-True ($startError -notmatch '[A-Za-z0-9!#*+=?@_-]{32}') ($id + ': het wachtwoord staat niet in de foutmelding')
+            }
+            Assert-Equal '' $t['cleanupCodes'] ($id + ': het opruimen geeft geen fout')
+            Assert-Equal '0' $t['leftAccounts'] ($id + ': het account is weg')
+        }
     }
 }
 finally {
