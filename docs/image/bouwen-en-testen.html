@@ -62,7 +62,7 @@
 </div>
 
 <h2 id="gemeten">Wat op de Windows-computer van GitHub is gemeten</h2>
-<p>Dit is gemeten op een Windows-computer van GitHub (Windows Server 2025, build 26100), op 21 en 22 december 2026. Dat is geen VM in Azure en ook geen Windows 11. Wat daar werkt, hoeft op een VM nog niet te werken.<sup class="ref"><a href="#b-meting-runner">[meting-runner]</a></sup></p>
+<p>Dit is gemeten op een Windows-computer van GitHub (Windows Server 2025, build 26100), op 21, 22 en 23 december 2026. Dat is geen VM in Azure en ook geen Windows 11. Wat daar werkt, hoeft op een VM nog niet te werken.<sup class="ref"><a href="#b-meting-runner">[meting-runner]</a></sup></p>
 <ul>
 <li>De beleidsbestanden van applicatiecontrole (de toegestane lijst, de verbodslijst en een aanvulling per pakket) compileren met de ConfigCI-module van Windows en laden met CiTool in auditmodus.</li>
 <li>De aanvulling en de toegestane lijst waren meteen actief. De verbodslijst, die de optie voor bijwerken zonder herstart niet heeft, werd niet meteen actief. Dat volgt uit één meting en betekent dat een herstart nodig lijkt.</li>
@@ -71,6 +71,7 @@
 <li>De firewallregels worden zo aangemaakt als het plan zegt: gebonden aan een service of programma, met de juiste poort, het juiste protocol en de juiste adressen. Een tweede toepassing geeft dezelfde regels zonder dubbelen. De 344 regels van Windows op de computer bleven ongemoeid.</li>
 <li>Onder Windows zijn 20 mappen gemeten waarin gewone gebruikers kunnen schrijven. Een kopie van een programma in zo'n map is voor de groep Users toegestaan door de gewone toestemmingsregel van AppLocker en geweigerd zodra de uitzonderingen van het image gelden. Dat is zonder echte aanmelding getoetst met <code>Test-AppLockerPolicy</code> voor de groep Users.</li>
 <li>De installatiebestanden van de AVD-agent en de boot loader zijn opgehaald. Hun handtekening is geldig (Microsoft Corporation) en de ondertekenaars van de bestanden zijn uitgelezen. Een mens zet ze daarna in de lijst van platformonderdelen.</li>
+<li>De drie XAML-pakketten van Windows (MicrosoftWindows.Client.CBS, Microsoft.UI.Xaml.CBS en MicrosoftWindows.Client.Core): voor SYSTEM staan ze als geïnstalleerd en zonder beschadiging (status Ok). Een nieuw tijdelijk account dat op dezelfde manier wordt aangemeld als bij sysprep (een batchaanmelding met een geladen profiel, zonder Verkenner) kreeg ze meteen geregistreerd. Dat is een aanwijzing en geen bewijs: het toont niet wat sysprep zelf doet, niet de situatie na een update voor de eerste aanmelding en niet Windows 11. De runner toont de fout uit de melding van Microsoft nergens.</li>
 </ul>
 
 <h2 id="rechten">Rechten en kosten</h2>

@@ -2621,7 +2621,8 @@ function Test-RiseBuildMarker {
 #      het met de updates vanaf 23 juni 2026 (KB5095093, build 26100.8737 en 26200.8737), geleidelijk uitgerold en 'volledig beschikbaar in de maand erna'; wie een
 #      update van voor eind juli 2026 gebruikt, kan het probleem nog hebben.
 # De drempel hieronder is de eerste update van eind juli 2026 (2026-07 D, 28 juli 2026, revisie 8973 voor zowel 26100 als 26200): een voorzichtige lezing van die tekst,
-# niet het getal van Microsoft zelf. xamlFixPresent bewijst alleen dat die update in het image zit. Het bewijst NIET dat de pakketten zijn geregistreerd en niet dat een
+# niet het getal van Microsoft zelf. Windows Server 2025 heeft hetzelfde buildnummer (26100) maar een andere reeks revisienummers (de runner van GitHub gaf 34034): de drempel is
+# alleen voor Windows 11 bedoeld, en RISE draait niet op Windows Server. xamlFixPresent bewijst alleen dat die update in het image zit. Het bewijst NIET dat de pakketten zijn geregistreerd en niet dat een
 # aanmelding werkt: dat toont alleen een echte aanmelding (zie image/build/README.md, 'De XAML-pakketten na sysprep'). Een andere build (ouder dan 26100 of een nieuwere
 # versie) is niet gedocumenteerd: daar is de check waar, zolang de build en de revisie te lezen zijn.
 $script:RiseXamlFixRevision = @{ 26100 = 8973; 26200 = 8973 }
