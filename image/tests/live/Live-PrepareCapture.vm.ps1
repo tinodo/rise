@@ -361,14 +361,15 @@ try {
                 $checks[$match.Groups[1].Value] = $outcome
             }
         }
-        $expectedChecks = @('proces-64-bit', 'lockdown-klaar', 'rise-state-leeg', 'rise-logs-leeg', 'rise-tijdelijke-bestanden', 'eerste-start-taak', 'bouwmap-weg', 'geen-herstart-nodig', 'geen-openstaande-servicing',
+        $expectedChecks = @('proces-64-bit', 'lockdown-klaar', 'bouw-markering', 'rise-state-leeg', 'rise-logs-leeg', 'rise-tijdelijke-bestanden', 'eerste-start-taak', 'bouwmap-weg', 'geen-herstart-nodig', 'geen-openstaande-servicing',
             'geen-extensies', 'bitlocker-ontsleuteld', 'dvd-driver-aan', 'vm-agent-aanwezig', 'image-state-klaar', 'geen-rise-resten', 'aanmeldrecht-batchtaak', 'sysprep')
         foreach ($name in $expectedChecks) {
             Assert-True ($checks.ContainsKey($name)) "de controle $name staat in de uitvoer"
         }
         Assert-Equal $expectedChecks.Count $checks.Count 'het plan toont alle controles en geen andere, ook als de eerste al faalt'
-        Assert-Equal 17 $checks.Count 'zeventien controles'
+        Assert-Equal 18 $checks.Count 'achttien controles'
         Assert-Equal 'lockdown-state-missing' $checks['lockdown-klaar'] 'de staat van de lockdown ontbreekt in de tijdelijke map'
+        Assert-Equal 'build-marker-missing' $checks['bouw-markering'] 'de markering van de bouw-VM ontbreekt in de tijdelijke map'
         foreach ($name in 'rise-state-leeg', 'rise-logs-leeg', 'rise-tijdelijke-bestanden', 'bouwmap-weg') { Assert-Equal 'OK' $checks[$name] "controle $name in een lege tijdelijke map" }
         Assert-True (@('OK', 'first-boot-task-missing', 'first-boot-task-disabled', 'first-boot-task-running') -contains $checks['eerste-start-taak']) 'de echte taaklezer geeft een bekende uitkomst'
         Assert-True ($checks['bitlocker-ontsleuteld'] -ne 'bitlocker-unknown') 'de BitLocker-lezer (WMI) geeft een uitkomst: een naamruimte die ontbreekt telt als niets versleuteld'
@@ -394,6 +395,25 @@ try {
         Assert-Equal 'HighestAvailable' $xml.Task.Principals.Principal.RunLevel 'met de hoogste rechten'
         Assert-True ($xml.Task.Actions.Exec.WorkingDirectory -like '*\System32\Sysprep') 'met de Sysprep-map als werkmap'
         Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^PLAN: de waarde SSLCertificateSHA1Hash onder .*RDP-Tcp verwijderen als ze bestaat \(nu (aanwezig|ontbreekt)\)$' }).Count 'het plan noemt de RDP-certificaatverwijzing'
+        Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^PLAN: als laatste actie voor de taak start de markering verwijderen \(nu afwezig\): ' }).Count 'het plan noemt het weghalen van de markering'
+        Assert-Equal 1 @($lines | Where-Object { $_ -cmatch '^PLAN: wachten tot de VM 120 seconden draait, .* \(nu [0-9]+ seconden\)$' }).Count 'het plan noemt hoe lang de VM draait (de echte opstarttijd is te lezen)'
+
+        # De fase Mark als plan, met de echte lezers van het register voor de diagnose van een openstaande herstart.
+        $global:LASTEXITCODE = $null
+        $markLines = @(& $captureScript -Phase Mark -Root (Join-Path $directory 'RISE') -StagingRoot (Join-Path $directory 'RISE-build') -TempDirectory @((Join-Path $directory 'Temp')) | ForEach-Object { [string] $_ })
+        $markExit = $global:LASTEXITCODE
+        foreach ($line in $markLines) { ('METING: [Mark] ' + $line) | Out-Host }
+        Assert-Equal 0 $markExit 'het plan van de fase Mark geeft afsluitcode 0'
+        Assert-Equal 'RISE-MARK {"ok":false,"reason":"lockdown-state-missing","plan":true}' $markLines[$markLines.Count - 1] 'op de runner ontbreekt de staat van de lockdown: dat is de eerste reden'
+        Assert-Equal 1 @($markLines | Where-Object { $_.StartsWith('RISE-') }).Count 'precies een resultaatregel'
+        foreach ($line in $markLines) { Assert-True ($line -cmatch '\A[\x20-\x7E]*\z') ('ASCII: ' + $line); Assert-True ($line.Length -le 200) 'hoogstens 200 tekens' }
+        Assert-Equal 0 @($markLines | Where-Object { $_ -match 'bouw-markering' }).Count 'de fase Mark eist de markering niet'
+        $diagnosis = @($markLines | Where-Object { $_.StartsWith('DIAGNOSE herstart: ') })
+        Assert-True ($diagnosis.Count -ge 3) 'de diagnose van de herstart staat erbij'
+        Assert-True ($diagnosis[0] -cmatch '^DIAGNOSE herstart: CBS RebootPending (ja|nee), RebootInProgress (ja|nee), PackagesPending (ja|nee)') 'de CBS-sleutels zijn gelezen'
+        Assert-True ($diagnosis[1] -cmatch '^DIAGNOSE herstart: Windows Update RebootRequired (ja|nee)') 'de sleutel van Windows Update is gelezen'
+        Assert-True (@($diagnosis | Where-Object { $_ -match 'niet te lezen|onbekend' }).Count -eq 0) 'elke bron van de diagnose is op de runner te lezen'
+        Assert-Equal 1 @($markLines | Where-Object { $_ -cmatch '^PLAN: de markering schrijven \(nu afwezig\)' }).Count 'het plan noemt de markering'
 
         Assert-Equal $before (Get-MachineSettings) 'de diensten, de Store-autoupdate, het account, de taak en de proxy zijn ongewijzigd'
         Assert-Equal $treeBefore (Get-Tree $directory) 'de tijdelijke map is ongewijzigd'
@@ -562,7 +582,7 @@ try {
         Assert-True ($script:SystemPlan.Lines.Count -gt 0) 'het plan als SYSTEM heeft uitvoer'
         $planLast = $script:SystemPlan.Lines[$script:SystemPlan.Lines.Count - 1]
         Assert-True ($planLast -cmatch '^RISE-CAPTURE \{"ok":(true|false)(,"reason":"[a-z0-9-]+")?,"plan":true\}$') ('de planregel als SYSTEM: ' + $planLast)
-        Assert-Equal 17 @($script:SystemPlan.Lines | Where-Object { $_ -cmatch '^CONTROLE [a-z0-9-]+: (OK|FOUT )' }).Count 'het plan als SYSTEM toont alle 17 controles'
+        Assert-Equal 18 @($script:SystemPlan.Lines | Where-Object { $_ -cmatch '^CONTROLE [a-z0-9-]+: (OK|FOUT )' }).Count 'het plan als SYSTEM toont alle 18 controles'
 
         foreach ($id in 'P1', 'S1') {
             Assert-True ($script:Measured.ContainsKey($id)) ('de meting van ' + $id + ' heeft resultaten')

@@ -1,6 +1,8 @@
 # Install-FirstBootTask.ps1 - zet de taak 'RISE First Boot' klaar (draait in de build).
 # De taak draait first-boot.ps1 als SYSTEM met de hoogste rechten bij het opstarten, met een beperkt
 # aantal nieuwe pogingen, en zet zichzelf uit na een geslaagde eerste start.
+# De taak staat ook op de bouw-VM. Bestaat daar de markering state\build-vm.marker (die Prepare-Capture.ps1 in de
+# fase Mark schrijft, voor de herstart na de lockdown), dan doet first-boot.ps1 niets: zie first-boot.ps1.
 # Zonder -Apply is dit een plan: het script toont de taak als XML en registreert niets.
 [CmdletBinding()]
 param(

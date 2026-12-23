@@ -374,6 +374,7 @@ function New-RuntimeGoodProviders {
     $p.ForeignPacks = { param($Profile, $Ceiling) , [string[]] @() }
     $p.CommandLineAudit = { , [string[]] @() }
     $p.CaptureLeftovers = { , @() }
+    $p.BuildMarker = { $false }
     $p.EdgeExpected = {
         param($Profile)
         , @([pscustomobject]@{ scope = 'machine'; key = 'SOFTWARE\Policies\Microsoft\Edge\URLBlocklist'; name = '1'; type = 'String'; value = '*' },

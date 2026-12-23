@@ -37,7 +37,7 @@ Invoke-ImageTest -Name 'Probe: alles in orde geeft ready true, een regel JSON, g
         Assert-Equal '2026.12.1' $probe.imageVersion 'imageVersion uit build-info.json'
         Assert-Equal '26200.1000' $probe.windowsBuild 'windowsBuild uit build-info.json'
         Assert-Equal 'exam-sample' $probe.profile 'profiel-id'
-        Assert-Equal 22 @($probe.checks.PSObject.Properties).Count 'tweeentwintig checks: de vijftien vaste, rebootDone, policyFilesMatch, machinePolicyEffective, platformAppsPresent, appControlNoForeignPacks, commandLineAuditingOff en captureLeftoverProfile'
+        Assert-Equal 23 @($probe.checks.PSObject.Properties).Count 'drieentwintig checks: de vijftien vaste, rebootDone, policyFilesMatch, machinePolicyEffective, platformAppsPresent, appControlNoForeignPacks, commandLineAuditingOff, captureLeftoverProfile en buildMarkerAbsent'
         Assert-Equal 0 $LASTEXITCODE 'afsluitcode 0'
     }
     finally {
@@ -84,7 +84,8 @@ Invoke-ImageTest -Name 'Probe: een mislukte check geeft ready false met de juist
             @{ Name = 'MachineRegistry'; Block = { param($Keys) @{} }; Check = 'machinePolicyEffective'; Reason = 'machine-policy-not-effective' },
             @{ Name = 'MachineRegistry'; Block = { param($Keys) @{ 'software\policies\microsoft\edge' = @{ 'downloadrestrictions' = 0 } } }; Check = 'machinePolicyEffective'; Reason = 'machine-policy-not-effective' },
             @{ Name = 'Shell'; Block = { [pscustomobject]@{ Expected = ('b' * 64); Actual = ('c' * 64) } }; Check = 'shellPresent'; Reason = 'shell-mismatch' },
-            @{ Name = 'CaptureLeftovers'; Block = { , @([pscustomobject]@{ Name = 'rise-sysprep'; Path = 'x'; Sid = 'S-1-5-21-1-2-3-1001'; Source = 'profile'; Loaded = $false }) }; Check = 'captureLeftoverProfile'; Reason = 'capture-leftover-profile' }
+            @{ Name = 'CaptureLeftovers'; Block = { , @([pscustomobject]@{ Name = 'rise-sysprep'; Path = 'x'; Sid = 'S-1-5-21-1-2-3-1001'; Source = 'profile'; Loaded = $false }) }; Check = 'captureLeftoverProfile'; Reason = 'capture-leftover-profile' },
+            @{ Name = 'BuildMarker'; Block = { $true }; Check = 'buildMarkerAbsent'; Reason = 'build-marker-present' }
         )
         foreach ($case in $cases) {
             $providers = New-RuntimeGoodProviders
@@ -253,7 +254,7 @@ Invoke-ImageTest -Name 'Probe: met de echte providers en zonder de andere module
         Assert-True (-not $probe.ready) 'een machine zonder eerste start is niet gereed'
         Assert-True (@($probe.reasons) -contains 'first-boot-incomplete') 'eerste start niet gedaan'
         Assert-True (@($probe.reasons) -contains 'probe-error') 'ontbrekende modules geven probe-error'
-        Assert-Equal 22 @($probe.checks.PSObject.Properties).Count 'alle checks aanwezig'
+        Assert-Equal 23 @($probe.checks.PSObject.Properties).Count 'alle checks aanwezig'
     }
     finally {
         Remove-RuntimeWorkspace -Path $workspace
