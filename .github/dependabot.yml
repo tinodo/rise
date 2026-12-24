@@ -5,9 +5,44 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      # Pakketten uit dezelfde .NET-uitgave moeten samen omhoog, anders past het ene niet op het andere.
+      dotnet-uitgave:
+        patterns:
+          - "Microsoft.AspNetCore.*"
+          - "Microsoft.Extensions.*"
+        update-types:
+          - minor
+          - patch
+      testpakketten:
+        patterns:
+          - "MSTest*"
+          - "bunit*"
+        update-types:
+          - minor
+          - patch
+      azure-sdk:
+        patterns:
+          - "Azure.*"
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # Het doelframework is net10.0 (LTS). Een nieuwe hoofdversie van deze pakketten vraagt een ander
+      # doelframework en is een eigen besluit: haal deze regels weg als dat besluit valt.
+      - dependency-name: "Microsoft.AspNetCore.*"
+        update-types:
+          - version-update:semver-major
+      - dependency-name: "Microsoft.Extensions.*"
+        update-types:
+          - version-update:semver-major
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
