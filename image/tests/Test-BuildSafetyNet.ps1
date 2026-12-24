@@ -5,6 +5,20 @@ $ErrorActionPreference = 'Stop'
 $buildRoot = Join-Path (Get-ImageRoot) 'build'
 . (Join-Path $buildRoot 'Invoke-PostBuildTests.ps1')
 
+# Deze test gaat over het net en de bewaking. De aanvalstest en het lezen van de firewall van de eerste start hebben eigen tests (Test-BuildAcceptance.ps1 en
+# Test-BuildFirstBootFirewall.ps1); hier geven ze een vast antwoord, zodat deze nep-VM de scripts ervan niet hoeft te kennen.
+function Invoke-AcceptanceRun {
+    param([object] $Session)
+    return [pscustomobject]@{ Valid = $true; Result = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText)).Result; Problem = '' }
+}
+
+function Get-FirstBootFirewallReport {
+    param([object] $Session)
+    $parsed = ConvertFrom-FirstBootFirewallOutput -Text 'RISE-FIREWALLSTART {"ok":true,"firstBoot":"found","result":"success","failure":"","applyStatus":"success","applyCode":"applied","failedStep":"","failedCode":"","log":true,"selfCheck":"info","applied":true,"stepFailed":false,"expected":true,"expectedRules":31,"snapshot":false}'
+    $outcome = Get-FirstBootFirewallOutcome -Data $parsed.Data
+    return [pscustomobject]@{ Ok = $true; Detail = ''; Data = $parsed.Data; Lines = @(); Outcome = $outcome; SelfCheck = (Get-FirstBootFirewallSelfCheck -Data $parsed.Data -Outcome $outcome) }
+}
+
 # Het veiligheidsnet van de test-VM en de bewaking van een VM-agent die niet antwoordt (SafetyNet.Lib.ps1), met de echte teststap Invoke-PostBuildTests, een nep-az en een
 # nepklok: er gaat niets naar Azure en alle wachttijden zijn nep. De nep-VM heeft een agent die op een tijdstip uitvalt en (alleen als het net afgaat) terugkomt, een bestand
 # safetynet.txt dat het net op zijn tijd schrijft, en antwoordt op de scripts van het net (de echte scripts voor de VM staan in Test-BuildSafetyNetScripts.vm.ps1) en op de delen
@@ -15,6 +29,7 @@ $guid = '00000000-0000-0000-0000-000000000301'
 $runGroup = 'rg-riseproof-image-1234567890'
 $baseTime = [datetime]::Parse('2026-12-24T09:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
 $required = 'de pipeline heeft na 12 minuten de standaard voor uitgaand verkeer op Allow gezet om te kunnen lezen; de VM is daarna NIET representatief; dit bewijst het image niet'
+$nothing = 'het veiligheidsnet is na 12 minuten afgegaan maar deed niets: de VM-agent was gezond, dus de standaard voor uitgaand verkeer is niet veranderd en de VM is representatief; de test telt mee'
 
 function Get-OptionValue {
     param([object[]] $Arguments, [string] $Name)
@@ -64,8 +79,9 @@ function New-AcceptanceText {
 }
 
 # Het bestand dat het net schreef, zoals SafetyNet.ps1 het schrijft (de eerste en de laatste regels, de kernregels en wat vulling zodat het in meer stukken gelezen wordt).
+# Decision is ongezond (de standaard: het besluit en het herstel) of gezond (het besluit en geen herstel).
 function New-NetFileLine {
-    param([datetime] $FiredAt, [int] $Filler = 70)
+    param([datetime] $FiredAt, [int] $Filler = 70, [ValidateSet('ongezond', 'gezond')] [string] $Decision = 'ongezond')
 
     $stamp = $FiredAt.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
     $lines = [System.Collections.Generic.List[string]]::new()
@@ -86,9 +102,25 @@ function New-NetFileLine {
     $lines.Add('APPLY-PROFILE firewall toegepast: 1 keer; laatste: 2026-12-24 09:05:00 firewall toegepast')
     $lines.Add('APPLY-PROFILE stap firewall mislukt: 0 keer')
     for ($i = 1; $i -le $Filler; $i++) { $lines.Add("| regel $i van de logboeken") }
-    $lines.Add('HERSTEL voor: Domain=Block, Private=Block, Public=Block')
-    $lines.Add('HERSTEL Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow: gelukt')
-    $lines.Add('HERSTEL erna: Domain=Allow, Private=Allow, Public=Allow')
+    $lines.Add('== besluit: is de VM-agent gezond? ==')
+    $lines.Add('BESLUIT venster: de laatste 3 minuten tot ' + $stamp + '; de laatste heartbeat mag hoogstens 5 minuten oud zijn')
+    if ($Decision -eq 'gezond') {
+        $lines.Add('BESLUIT regels met forbidden by its access permissions in het venster: 0')
+        $lines.Add('BESLUIT regels met Unable to retrieve the Fabric goal state in het venster: 0')
+        $lines.Add('BESLUIT gezond: de agent logt, de heartbeat is vers en er zijn geen geweigerde verbindingen of mislukte opvragen van de goal state in het venster; de verbinding wordt NIET hersteld')
+        $lines.Add('== geen herstel: de agent is gezond ==')
+        $lines.Add('GEEN HERSTEL de standaard voor uitgaand verkeer is niet veranderd: het net deed niets aan de firewall')
+        $lines.Add('GEEN HERSTEL profielen nu: Domain=Block, Private=Block, Public=Block')
+        $lines.Add('OPRUIMEN taak RISE-TestSafetyNet: verwijderd')
+        $lines.Add('OPRUIMEN taak RISE-TestSafetyNet-Restore: verwijderd')
+    }
+    else {
+        $lines.Add('BESLUIT regels met forbidden by its access permissions in het venster: 14')
+        $lines.Add('BESLUIT ongezond: 14 regels met forbidden by its access permissions in de laatste 3 minuten; de standaard voor uitgaand verkeer gaat op Allow')
+        $lines.Add('HERSTEL voor: Domain=Block, Private=Block, Public=Block')
+        $lines.Add('HERSTEL Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow: gelukt')
+        $lines.Add('HERSTEL erna: Domain=Allow, Private=Allow, Public=Allow')
+    }
     $lines.Add("EINDE veiligheidsnet $stamp")
     return @($lines)
 }
@@ -128,6 +160,7 @@ function Set-FakeAz {
         InstallRefuses = ''
         DisarmFails = $false
         NetWorks = $true
+        NetHealthy = $false
         FileIncomplete = $false
         PartLines = 30
         FileFiller = 70
@@ -238,7 +271,6 @@ function Invoke-FakeCommand {
                 $ready = ($null -ne $o.FirstStartOkAtMinutes) -and $script:Now -ge $fake.CreatedAt.AddMinutes([double] $o.FirstStartOkAtMinutes)
                 return New-RunCommandAnswer -StdOut (New-ProbeText -Ready $ready)
             }
-            if ($trimmed -eq 'C:\RISE\bin\acceptance.ps1') { return New-RunCommandAnswer -StdOut (New-AcceptanceText) }
             if ($text -match '(?m)^\$RiseSafetyNetMinutes = (\d+)\r?$') {
                 $fake.InstallCalls++
                 $fake.Events.Add('net-install')
@@ -265,7 +297,7 @@ function Invoke-FakeCommand {
                 if (-not (Test-FakeNetFired)) {
                     return New-RunCommandAnswer -StdOut ("TAAK RISE-TestSafetyNet: Ready; laatste resultaat 0x00041303; volgende run $($fake.NetFiresAt.ToString('yyyy-MM-dd HH:mm:ss'))Z`n" + 'RISE-SAFETYNET {"ok":true,"action":"read","exists":false}')
                 }
-                $all = @(New-NetFileLine -FiredAt $fake.NetFiresAt -Filler ([int] $o.FileFiller))
+                $all = @(New-NetFileLine -FiredAt $fake.NetFiresAt -Filler ([int] $o.FileFiller) -Decision $(if ($o.NetHealthy) { 'gezond' } else { 'ongezond' }))
                 if ($o.FileIncomplete) { $all = @($all | Select-Object -First ($all.Count - 1)) }
                 $part = @($all | Select-Object -Skip $skip -First ([int] $o.PartLines))
                 $next = $skip + $part.Count
@@ -304,10 +336,11 @@ function Invoke-Capture {
 }
 
 function New-HookContext {
-    param([string] $Name, [int] $NetMinutes = 0, [int] $FirstBootMinutes = 10)
+    param([string] $Name, [int] $NetMinutes = 0, [int] $FirstBootMinutes = 10, [string] $AppControlMode = 'audit')
 
     $config = Read-ImageConfig -Path 'image/config/rise-test.json'
     $config.postBuild.enabled = $true
+    $config.appControl.mode = $AppControlMode
     $config.postBuild | Add-Member -NotePropertyName firstBootTimeoutMinutes -NotePropertyValue $FirstBootMinutes -Force
     if ($NetMinutes -gt 0) {
         $config.postBuild | Add-Member -NotePropertyName safetyNetMinutes -NotePropertyValue $NetMinutes -Force
@@ -335,10 +368,10 @@ function New-HookContext {
 
 # Een hele cyclus van een test-VM met de echte teststap. Geeft het resultaat, de uitvoer en de verstreken nepminuten.
 function Invoke-NetCycle {
-    param([Parameter(Mandatory)] [string] $Name, [hashtable] $Option = @{}, [int] $NetMinutes = 0, [int] $FirstBootMinutes = 10)
+    param([Parameter(Mandatory)] [string] $Name, [hashtable] $Option = @{}, [int] $NetMinutes = 0, [int] $FirstBootMinutes = 10, [string] $AppControlMode = 'audit')
 
     Set-FakeAz -Option $Option
-    $context = New-HookContext -Name $Name -NetMinutes $NetMinutes -FirstBootMinutes $FirstBootMinutes
+    $context = New-HookContext -Name $Name -NetMinutes $NetMinutes -FirstBootMinutes $FirstBootMinutes -AppControlMode $AppControlMode
     $start = $script:Now
     $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
     $hook = $captured.Value
@@ -464,13 +497,17 @@ try {
         Assert-Equal 1 $script:Fake.Deleted 'de VM is verwijderd'
         Assert-Equal 'delete-vm' $script:Fake.Events[$script:Fake.Events.Count - 1] 'als laatste'
         Assert-True ($run.Section.Contains($required)) 'de sectie heeft de vaste tekst'
-        Assert-True ($run.Section -match '\*\*Let op: de pipeline heeft na 12 minuten') 'in vet, bovenaan'
+        Assert-True ($run.Section -match '\*\*Let op: het net vond de VM-agent ongezond \(14 regels met forbidden by its access permissions in de laatste 3 minuten.*\) en herstelde de verbinding: de pipeline heeft na 12 minuten') 'in vet, bovenaan: het besluit en het herstel'
+        Assert-True ($run.Section -match 'het net herstelt de verbinding alleen als|Het net herstelt de verbinding alleen als de VM-agent ongezond is') 'met de uitleg dat het net alleen herstelt als de agent ongezond is'
+        Assert-Equal 'ongezond' $net.Decision 'het besluit van het net is ongezond'
+        Assert-True ($net.Restored) 'en het herstelde'
+        Assert-True ($run.Lines -match 'afgegaan en gelezen: de agent was ongezond en het net zette de standaard voor uitgaand verkeer op Allow \(de VM is niet representatief\)') 'de regel van de test-VM zegt dat het net herstelde'
         Assert-True ($run.Section -match 'De VM-agent was onbereikbaar van \d{4}-\d\d-\d\dT[\d:]+Z tot \d{4}-\d\d-\d\dT[\d:]+Z') 'met de onderbreking van de agent'
         Assert-True ($run.Section -match 'telde \d+\.\d minuten niet mee voor zijn tijdslimiet') 'en de tijd die niet meetelde'
         Assert-True ($run.Section -match 'VM-agent na het herstel: JA, de agent kwam terug nadat het uitgaande verkeer weer op Allow stond') 'het antwoord op: kwam de agent terug na het herstel'
         Assert-True ($run.Section -match 'Afgeleid, niet bewezen') 'met de grens van die afleiding'
         Assert-True ($run.Section -match 'Het bestand safetynet\.txt is gelezen: \d+ regels in \d+ stuk') 'het bestand is gelezen'
-        Assert-True ($run.Section -match '(?s)Kernregels uit het bestand.*```text.*SIDTYPE WindowsAzureGuestAgent: NONE.*REGELS rise-\*: 31.*WAAPPAGENT regels met forbidden by its access permissions: 14.*HERSTEL Set-NetFirewallProfile.*gelukt.*```') 'de kernregels staan eerst'
+        Assert-True ($run.Section -match '(?s)Kernregels uit het bestand.*```text.*SIDTYPE WindowsAzureGuestAgent: NONE.*REGELS rise-\*: 31.*WAAPPAGENT regels met forbidden by its access permissions: 14.*BESLUIT ongezond: 14 regels.*HERSTEL Set-NetFirewallProfile.*gelukt.*```') 'de kernregels staan eerst, met het besluit'
         Assert-True ($run.Section -match '(?s)Het hele bestand:.*```text.*PROFIEL Domain: Enabled=True.*EINDE veiligheidsnet') 'en het hele bestand'
         Assert-True ($run.Lines -match 'Veiligheidsnet \(alleen test-VM\): afgegaan en gelezen') 'het testresultaat noemt het net'
         Assert-True (-not (Test-TextContainsGuid -Text ($run.Section + $run.Lines + $run.DiagnoseText + $run.Output))) 'geen ID''s'
@@ -486,9 +523,89 @@ try {
         Assert-True ($net.Fired -and -not $net.Disarmed) 'het net ging af'
         Assert-True ($null -ne $net.Read -and $net.Read.Ok) 'en is gelezen, ook al slaagde de eerste start'
         Assert-True (-not $cycle.Passed) 'de test is niet geslaagd'
-        Assert-True (@($cycle.Problems | Where-Object { $_ -ceq "Het veiligheidsnet is afgegaan: $required." }).Count -eq 1) 'met de reden bij de problemen, met dezelfde vaste tekst'
+        Assert-True (@($cycle.Problems | Where-Object { $_ -ceq "Het veiligheidsnet is afgegaan, vond de VM-agent ongezond en heeft de verbinding hersteld: $required." }).Count -eq 1) 'met de reden bij de problemen, met dezelfde vaste tekst'
         Assert-True ($run.Section.Contains($required)) 'en de vaste tekst in de sectie'
         Assert-True ($script:Fake.RunCommandFailures -le 2) 'zonder reeks mislukte aanroepen'
+    }
+
+    Invoke-ImageTest -Name 'Het net gaat af en vindt de agent gezond: het doet niets aan de firewall, het zegt dat, en het is geen reden om de test te laten mislukken' -Action {
+        # Gehandhaafde modus: dan heeft de test geen bewijsstap die deze nep-VM niet kent, en kan een gezonde eerste start echt slagen.
+        $run = Invoke-NetCycle -Name 'n3b' -NetMinutes 12 -FirstBootMinutes 25 -AppControlMode 'enforced' -Option @{ NetHealthy = $true; FirstStartOkAtMinutes = 17 }
+        $cycle = $run.Cycle
+        $net = $cycle.SafetyNet
+        Assert-Equal 'geslaagd' $cycle.FirstStart 'de eerste start slaagde (nadat het net afging)'
+        Assert-True ($net.Fired -and -not $net.Disarmed) 'het net ging af'
+        Assert-True ($null -ne $net.Read -and $net.Read.Ok -and $net.Read.Complete) 'en het bestand is gelezen en compleet'
+        Assert-Equal 'gezond' $net.Decision 'het besluit van het net: gezond'
+        Assert-True (-not $net.Restored) 'er is niets hersteld'
+        Assert-Equal '' (Get-SafetyNetProblem -Net $net) 'het net geeft geen probleem'
+        Assert-Equal 0 @($cycle.Problems | Where-Object { $_ -match 'eiligheidsnet' }).Count 'en dus ook niet bij de problemen van de test-VM'
+        Assert-True ($cycle.Passed) "een geslaagde test telt mee als het net niets deed (problemen: $($cycle.Problems -join ' | '))"
+        Assert-True ($run.Section.Contains($nothing)) 'de sectie heeft de vaste tekst dat het net niets deed'
+        Assert-True ($run.Section -match 'Besluit van het net: gezond \(de agent logt, de heartbeat is vers') 'met het besluit van het net'
+        Assert-True ($run.Section -match 'Besluit van het net: de VM-agent was gezond, dus er is niets hersteld') 'en de regel over wat er daarna gebeurde: niets'
+        Assert-True ($run.Section -notmatch 'NIET representatief') 'zonder de waarschuwing dat de VM niet representatief is'
+        Assert-True (-not $run.Section.Contains($required)) 'en zonder de tekst van het herstel'
+        Assert-True ($run.Section -match '(?s)Kernregels.*BESLUIT gezond:.*GEEN HERSTEL de standaard voor uitgaand verkeer is niet veranderd.*GEEN HERSTEL profielen nu: Domain=Block, Private=Block, Public=Block.*EINDE') 'de kernregels laten de dichte eindstand zien'
+        Assert-True ($run.Lines -match 'Veiligheidsnet \(alleen test-VM\): afgegaan en gelezen: de agent was gezond en het net deed niets \(de standaard voor uitgaand verkeer is niet veranderd; de test telt mee\)') 'de regel van de test-VM'
+        Assert-True ($run.Lines -match 'GESLAAGD') 'de test-VM is GESLAAGD'
+    }
+
+    Invoke-ImageTest -Name 'Het besluit van het net uit het bestand: gezond, ongezond, onbekend en de tweede taak; en wat dat voor de test betekent' -Action {
+        $healthy = @(New-NetFileLine -FiredAt $baseTime -Filler 2 -Decision gezond)
+        $unhealthy = @(New-NetFileLine -FiredAt $baseTime -Filler 2 -Decision ongezond)
+        $d = Get-SafetyNetDecision -FileLine $healthy
+        Assert-True ($d.Decision -eq 'gezond' -and -not $d.Restored -and $d.Detail -match '^de agent logt, de heartbeat is vers') 'gezond: niets hersteld'
+        $d = Get-SafetyNetDecision -FileLine $unhealthy
+        Assert-True ($d.Decision -eq 'ongezond' -and $d.Restored -and $d.Detail -match '^14 regels met forbidden by its access permissions') 'ongezond: hersteld, met de reden'
+        $d = Get-SafetyNetDecision -FileLine $healthy -Complete $false
+        Assert-Equal 'onbekend' $d.Decision 'een gezond besluit in een bestand dat niet klaar is (geen EINDE), telt niet'
+        $noDecision = @($healthy | Where-Object { $_ -notmatch '^(BESLUIT|GEEN HERSTEL)' })
+        Assert-Equal 'onbekend' (Get-SafetyNetDecision -FileLine $noDecision).Decision 'zonder regel BESLUIT is het onbekend'
+        $secondTask = @($unhealthy | Where-Object { $_ -notmatch '^BESLUIT' })
+        $d = Get-SafetyNetDecision -FileLine $secondTask
+        Assert-True ($d.Decision -eq 'ongezond' -and $d.Restored) 'een herstel zonder besluit (een net van de tweede taak of van vroeger) telt als herstel'
+        $contradiction = @($healthy) + 'HERSTEL Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow: gelukt'
+        $d = Get-SafetyNetDecision -FileLine $contradiction
+        Assert-True ($d.Decision -eq 'onbekend' -and $d.Restored) 'gezond en toch een herstel: onbekend, en voor de zekerheid hersteld'
+        $both = @($unhealthy) + 'BESLUIT gezond: x' + 'GEEN HERSTEL de standaard voor uitgaand verkeer is niet veranderd'
+        Assert-Equal 'ongezond' (Get-SafetyNetDecision -FileLine $both).Decision 'bij twijfel: ongezond'
+        Assert-Equal 'onbekend' (Get-SafetyNetDecision -FileLine @()).Decision 'een leeg bestand'
+
+        $net = New-SafetyNetState -Minutes 12
+        $net.Installed = $true
+        Assert-True ((Get-SafetyNetProblem -Net $net) -match 'kon niet worden weggehaald') 'niet weggehaald en niet afgegaan: een probleem'
+        $net.Disarmed = $true
+        Assert-Equal '' (Get-SafetyNetProblem -Net $net) 'weggehaald: geen probleem'
+        $net.Disarmed = $false
+        $net.Fired = $true
+        Assert-True ((Get-SafetyNetProblem -Net $net) -match 'niet vastgesteld is of het de verbinding herstelde') 'afgegaan zonder besluit: een probleem'
+        $net.Decision = 'onbekend'
+        Assert-True ((Get-SafetyNetProblem -Net $net) -match 'niet vastgesteld is of het de verbinding herstelde') 'afgegaan en onbekend: een probleem'
+        $net.Decision = 'ongezond'
+        Assert-True ((Get-SafetyNetProblem -Net $net) -ceq "Het veiligheidsnet is afgegaan, vond de VM-agent ongezond en heeft de verbinding hersteld: $required.") 'afgegaan en ongezond: een probleem met de vaste tekst'
+        $net.Decision = 'gezond'
+        Assert-Equal '' (Get-SafetyNetProblem -Net $net) 'afgegaan en gezond: geen probleem'
+        Assert-Equal '' (Get-SafetyNetProblem -Net $null) 'zonder net niets'
+        Assert-Equal '' (Get-SafetyNetProblem -Net (New-SafetyNetState -Minutes 12)) 'een net dat niet is geplaatst geeft geen probleem'
+
+        # De korte statustekst en de vaste tekst voor een net dat niets deed.
+        Assert-Equal $nothing (Get-SafetyNetNothingNotice -Minutes 12) 'de vaste tekst voor een net dat niets deed'
+        Assert-True ((Get-SafetyNetStatusText -Net $net) -match 'de agent was gezond en het net deed niets') 'status: gezond'
+        $net.Decision = 'ongezond'
+        Assert-True ((Get-SafetyNetStatusText -Net $net) -match 'de agent was ongezond en het net zette de standaard voor uitgaand verkeer op Allow') 'status: ongezond'
+        $net.Decision = ''
+        Assert-True ((Get-SafetyNetStatusText -Net $net) -match 'niet vastgesteld of het net de verbinding herstelde') 'status: onbekend'
+
+        # De regel na het besluit voor een gezonde agent, en de waarschuwing als de pipeline de VM tegelijk niet kon bereiken.
+        $reach = [pscustomobject]@{ Since = $null; LastAgentText = 'Ready'; ReadyAfterWaitUtc = $null; Episodes = @() }
+        $text = (Get-SafetyNetReturnLine -Net $net -Reach $reach -FileLine $healthy) -join ' '
+        Assert-True ($text -match 'Besluit van het net: de VM-agent was gezond, dus er is niets hersteld' -and $text -notmatch 'LET OP') 'gezond: alleen het besluit'
+        $stuck = [pscustomobject]@{ Since = $baseTime.AddMinutes(6); LastAgentText = 'Not Ready; VM Agent is unresponsive.'; ReadyAfterWaitUtc = $null; Episodes = @() }
+        $text = (Get-SafetyNetReturnLine -Net $net -Reach $stuck -FileLine $healthy) -join ' '
+        Assert-True ($text -match 'LET OP: de pipeline kon de VM niet meer bereiken sinds .*hoewel het net de agent gezond vond' -and $text -match 'Not Ready; VM Agent is unresponsive') 'gezond, maar de VM antwoordt niet: het oordeel van het net klopt niet, en dat staat erbij'
+        $key = @(Get-SafetyNetKeyLine -FileLine $healthy)
+        Assert-True ($key -contains 'GEEN HERSTEL profielen nu: Domain=Block, Private=Block, Public=Block' -and @($key | Where-Object { $_ -match '^BESLUIT gezond: ' }).Count -eq 1 -and @($key | Where-Object { $_ -match '^OPRUIMEN taak' }).Count -eq 2) 'de kernregels hebben het besluit, de eindstand en het opruimen'
     }
 
     Invoke-ImageTest -Name 'Agent valt uit zonder net: na 10 minuten geeft de pipeline op, de diagnose wordt overgeslagen en de VM wordt verwijderd' -Action {
@@ -754,9 +871,9 @@ try {
         Assert-Equal 'weggehaald (de eerste start was klaar voor het afging)' (Get-SafetyNetStatusText -Net $state) 'weggehaald'
         $state.Disarmed = $false
         $state.Fired = $true
-        Assert-Equal 'afgegaan' (Get-SafetyNetStatusText -Net $state) 'afgegaan'
+        Assert-Equal 'afgegaan; niet vastgesteld of het net de verbinding herstelde (de VM is niet representatief)' (Get-SafetyNetStatusText -Net $state) 'afgegaan, zonder besluit'
         $state.Read = [pscustomobject]@{ Ok = $true }
-        Assert-Equal 'afgegaan en gelezen' (Get-SafetyNetStatusText -Net $state) 'afgegaan en gelezen'
+        Assert-Equal 'afgegaan en gelezen; niet vastgesteld of het net de verbinding herstelde (de VM is niet representatief)' (Get-SafetyNetStatusText -Net $state) 'afgegaan en gelezen, zonder besluit'
     }
 
     Invoke-ImageTest -Name 'Wachtlus: tijd die de pipeline op een VM zonder agent wachtte terwijl het net liep, telt niet mee voor de tijdslimiet; het einde van de run blijft gelden' -Action {

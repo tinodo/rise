@@ -44,6 +44,22 @@ $RiseSafetyNetProviders = @{
         @{ Exists = $true; Bytes = 2048000; Lines = 9100; Forbidden = 7; LastForbidden = '[00000010] [12/24/2026 09:08:59.12] [ERROR] An attempt was made to access a socket in a way forbidden by its access permissions 168.63.129.16:80 GUIDHERE'
             Heartbeat = 31; LastHeartbeat = '[00000011] [12/24/2026 09:03:01.55] [INFO] Heartbeat: sent'; Note = '' }
     }
+    AgentHealth = {
+        param($Path, $Now, $WindowMinutes, $TailLines)
+        $Record.Calls = $Record.Calls + 'AgentHealth'
+        $mode = 'forbidden'
+        if ($Record.ContainsKey('Health')) { $mode = [string] $Record['Health'] }
+        if ($mode -eq 'throws') { throw 'WaAppAgent.log kapot' }
+        if ($mode -eq 'missing') { return @{ Exists = $false } }
+        $h = @{ Exists = $true; Read = 4000; Dated = 3990; InWindow = 41; Forbidden = 0; GoalState = 0; Newest = $Now.AddSeconds(-3); Heartbeat = $Now.AddSeconds(-40) }
+        if ($mode -eq 'forbidden') { $h.Forbidden = 7 }
+        if ($mode -eq 'goal') { $h.GoalState = 2 }
+        if ($mode -eq 'silent') { $h.Newest = $Now.AddMinutes(-10); $h.InWindow = 0 }
+        if ($mode -eq 'stale') { $h.Heartbeat = $Now.AddMinutes(-9) }
+        if ($mode -eq 'noheartbeat') { $h.Heartbeat = $null }
+        if ($mode -eq 'undated') { $h.Dated = 0; $h.Newest = $null; $h.Heartbeat = $null }
+        $h
+    }
     NamedRule = {
         param($Name)
         if ($Name -eq 'rise-azure-https-guest-agent') { return @{ Found = $false } }
@@ -204,7 +220,7 @@ Invoke-ImageTest -Name 'Scripts van het veiligheidsnet: alleen ASCII, LF, geen r
 Invoke-ImageTest -Name 'SafetyNet.ps1: het bestand heeft alle delen in volgorde, groepeert op programma, adres en poort, maskeert en herstelt pas daarna de verbinding' -Action {
     $run = Invoke-Net
     $text = $run.Text
-    $order = @('== RISE veiligheidsnet', '== firewallprofielen', '== firewallregels', '== type service-SID', '== Security 5157', '== AppLocker', '== diensten', '== WaAppAgent.log', '== C:\\RISE\\logs\\apply-profile.log', '== de staat van de eerste start', '== de logboeken van RISE', '== herstel van de verbinding', '^EINDE veiligheidsnet')
+    $order = @('== RISE veiligheidsnet', '== firewallprofielen', '== firewallregels', '== type service-SID', '== Security 5157', '== AppLocker', '== diensten', '== WaAppAgent.log', '== C:\\RISE\\logs\\apply-profile.log', '== de staat van de eerste start', '== de logboeken van RISE', '== besluit: is de VM-agent gezond\?', '== herstel van de verbinding', '^EINDE veiligheidsnet')
     $previous = -1
     foreach ($pattern in $order) {
         $index = Get-LineIndex -Lines $run.Lines -Pattern $pattern
@@ -249,6 +265,14 @@ Invoke-ImageTest -Name 'SafetyNet.ps1: het bestand heeft alle delen in volgorde,
     Assert-True ($text.Contains('LOGBOEK first-boot.log: 900 bytes') -and $text.Contains('LOGBOEK apply-profile.log: 700 bytes')) 'de nieuwste logboeken'
     Assert-True (-not $text.Contains('LOGBOEK b.log')) 'hoogstens de drie nieuwste logboeken'
     Assert-Equal 3 @($run.Lines | Where-Object { $_ -match '^\| 2026-12-24T09:11:12Z regel 12 ' }).Count 'de laatste 12 regels van de twee andere logboeken van RISE (apply-profile.log heeft zijn eigen deel) en de regels van het logboek van de VM-agent (40)'
+    # Het besluit (de agent is ongezond: 7 regels met forbidden by its access permissions in het venster) staat voor het herstel, met de feiten.
+    Assert-True ($text.Contains('BESLUIT venster: de laatste 3 minuten tot 2026-12-24 09:12:00Z; de laatste heartbeat mag hoogstens 5 minuten oud zijn')) 'het venster van het besluit'
+    Assert-True ($text.Contains('BESLUIT WaAppAgent.log: 4000 regels gelezen (het einde van het bestand), 3990 met een tijd, 41 in het venster')) 'wat er gelezen is'
+    Assert-True ($text.Contains('BESLUIT regels met forbidden by its access permissions in het venster: 7') -and $text.Contains('BESLUIT regels met Unable to retrieve the Fabric goal state in het venster: 0')) 'de twee tellingen'
+    Assert-True ($text.Contains('BESLUIT nieuwste regel: 2026-12-24 09:11:57Z (3 seconden oud)') -and $text.Contains('BESLUIT laatste heartbeat: 2026-12-24 09:11:20Z (40 seconden oud)')) 'de leeftijd van de nieuwste regel en van de heartbeat'
+    Assert-True ($text.Contains('BESLUIT ongezond: 7 regels met forbidden by its access permissions in de laatste 3 minuten; de standaard voor uitgaand verkeer gaat op Allow')) 'het besluit: ongezond, met de reden'
+    Assert-True ((Get-LineIndex -Lines $run.Lines -Pattern '^BESLUIT ongezond: ') -lt (Get-LineIndex -Lines $run.Lines -Pattern '^HERSTEL Set-NetFirewallProfile')) 'het besluit komt voor het herstel'
+    Assert-Equal 0 @($run.Lines | Where-Object { $_ -match '^(GEEN HERSTEL|OPRUIMEN) ' }).Count 'en er staan geen regels van een net dat niets deed'
     # Het herstel: een keer, alleen de standaard voor uitgaand, na alle delen, met een lezing ervoor en erna, en beide taken weg.
     Assert-Equal 1 @($run.Record.Calls | Where-Object { $_ -eq 'SetOutboundAllow' }).Count 'het herstel draait een keer'
     Assert-Equal 'RISE-TestSafetyNet,RISE-TestSafetyNet-Restore' ($run.Record.Removed -join ',') 'beide taken zijn weggehaald'
@@ -277,7 +301,7 @@ Invoke-ImageTest -Name 'SafetyNet.ps1: een groep telt hoogstens 25 regels en wat
     Assert-True ($many.Text.Contains('BLOKKADES 40 gebeurtenissen')) 'het totaal blijft 40'
     $long = Invoke-Net -Override @{ LogTail = { param($Path, $Count) @(1..400 | ForEach-Object { 'regel ' + $_ }) } }
     Assert-Equal 1 @($long.Lines | Where-Object { $_ -match '^\.\.\. afgekapt: de grens van 260 regels is bereikt' }).Count 'een melding over de regelgrens, een keer'
-    Assert-True ($long.Lines.Count -le 275) "het bestand blijft klein ($($long.Lines.Count) regels)"
+    Assert-True ($long.Lines.Count -le 290) "het bestand blijft klein ($($long.Lines.Count) regels)"
     Assert-True ($long.Text.Contains('HERSTEL Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow: gelukt') -and $long.Lines[$long.Lines.Count - 1].StartsWith('EINDE veiligheidsnet')) 'het herstel en het einde staan er toch'
 }
 
@@ -393,21 +417,77 @@ Invoke-ImageTest -Name 'SafetyNet.ps1 met de echte terugvallen (alleen lezen): n
     finally { Remove-TestWorkspace -Path $work }
 }
 
-Invoke-ImageTest -Name 'SafetyNet.ps1 -RestoreOnly: de tweede taak doet niets als de eerste klaar is, en herstelt alsnog als hij niet klaar kwam' -Action {
+Invoke-ImageTest -Name 'SafetyNet.ps1 -RestoreOnly: de tweede taak doet niets als de eerste klaar is, en neemt anders alsnog het besluit (ongezond herstelt, gezond doet niets)' -Action {
     $done = Invoke-Net -RestoreOnly -Seed "== RISE veiligheidsnet`nEINDE veiligheidsnet 2026-12-24 09:12:00Z`n"
     Assert-Equal 0 @($done.Record.Calls | Where-Object { $_ -eq 'SetOutboundAllow' }).Count 'een klaar bestand: geen herstel'
+    Assert-Equal 0 @($done.Record.Calls | Where-Object { $_ -eq 'AgentHealth' }).Count 'en geen besluit'
     Assert-Equal 'RISE-TestSafetyNet,RISE-TestSafetyNet-Restore' ($done.Record.Removed -join ',') 'maar de taken gaan wel weg'
     Assert-Equal 2 $done.Lines.Count 'het bestand blijft zoals het was'
 
     $partial = Invoke-Net -RestoreOnly -Seed "== RISE veiligheidsnet`nPROFIEL Domain: Enabled=True; DefaultInboundAction=Block; DefaultOutboundAction=Block`n"
-    Assert-Equal 1 @($partial.Record.Calls | Where-Object { $_ -eq 'SetOutboundAllow' }).Count 'een bestand zonder EINDE: de verbinding wordt alsnog hersteld'
-    Assert-True ($partial.Text.Contains('de tweede taak (alleen herstel); de eerste taak is niet klaar gekomen')) 'met een regel die zegt waarom'
+    Assert-Equal 1 @($partial.Record.Calls | Where-Object { $_ -eq 'SetOutboundAllow' }).Count 'een bestand zonder EINDE en een ongezonde agent: de verbinding wordt alsnog hersteld'
+    Assert-True ($partial.Text.Contains('de tweede taak (neemt alleen het besluit); de eerste taak is niet klaar gekomen')) 'met een regel die zegt waarom'
     Assert-True ($partial.Text.Contains('PROFIEL Domain: Enabled=True') -and $partial.Lines[$partial.Lines.Count - 1].StartsWith('EINDE')) 'wat er al stond blijft, met EINDE erachter'
+    Assert-True ($partial.Text.Contains('BESLUIT ongezond: ')) 'met het besluit'
     Assert-Equal 0 @($partial.Record.Calls | Where-Object { $_ -like 'Events *' }).Count 'er wordt niets meer verzameld'
 
     $none = Invoke-Net -RestoreOnly
-    Assert-Equal 1 @($none.Record.Calls | Where-Object { $_ -eq 'SetOutboundAllow' }).Count 'zonder bestand: ook herstellen'
+    Assert-Equal 1 @($none.Record.Calls | Where-Object { $_ -eq 'SetOutboundAllow' }).Count 'zonder bestand en met een ongezonde agent: ook herstellen'
     Assert-True ($none.Lines[0] -match '^== RISE veiligheidsnet: de tweede taak') 'het bestand begint met de tweede taak'
+
+    # Een gezonde agent: ook de tweede taak laat de firewall met rust.
+    $healthy = Invoke-Net -RestoreOnly -RecordInit @{ Health = 'healthy' } -Seed "== RISE veiligheidsnet`nPROFIEL Domain: Enabled=True; DefaultInboundAction=Block; DefaultOutboundAction=Block`n"
+    Assert-Equal 0 @($healthy.Record.Calls | Where-Object { $_ -eq 'SetOutboundAllow' }).Count 'de tweede taak herstelt niets als de agent gezond is'
+    Assert-True ($healthy.Text.Contains('BESLUIT gezond: ') -and $healthy.Text.Contains('GEEN HERSTEL de standaard voor uitgaand verkeer is niet veranderd') -and $healthy.Lines[$healthy.Lines.Count - 1].StartsWith('EINDE')) 'met het besluit en een slot'
+    Assert-Equal 'RISE-TestSafetyNet,RISE-TestSafetyNet-Restore' ($healthy.Record.Removed -join ',') 'en de taken gaan weg'
+}
+
+Invoke-ImageTest -Name 'SafetyNet.ps1: het besluit. Een gezonde agent laat de firewall met rust, elke twijfel en elke aanwijzing voor een ongezonde agent herstelt' -Action {
+    $healthy = Invoke-Net -RecordInit @{ Health = 'healthy' }
+    $text = $healthy.Text
+    Assert-True ($text.Contains('BESLUIT gezond: de agent logt, de heartbeat is vers en er zijn geen geweigerde verbindingen of mislukte opvragen van de goal state in het venster; de verbinding wordt NIET hersteld')) 'het besluit: gezond'
+    Assert-Equal 0 @($healthy.Record.Calls | Where-Object { $_ -in 'SetOutboundAllow', 'SetOutboundAllowNetsh' }).Count 'de standaard voor uitgaand verkeer is niet aangeraakt'
+    Assert-Equal 0 @($healthy.Lines | Where-Object { $_ -match '^HERSTEL ' }).Count 'geen enkele regel HERSTEL'
+    Assert-True ($text.Contains('== geen herstel: de agent is gezond ==') -and $text.Contains('GEEN HERSTEL de standaard voor uitgaand verkeer is niet veranderd: het net deed niets aan de firewall')) 'de regels van een net dat niets deed'
+    Assert-True ($text.Contains('GEEN HERSTEL profielen nu: Domain=Block, Private=Block, Public=Block')) 'de eindstand: uitgaand blijft Block'
+    Assert-Equal 'RISE-TestSafetyNet,RISE-TestSafetyNet-Restore' ($healthy.Record.Removed -join ',') 'alleen de taken gaan weg'
+    Assert-True ($text.Contains('OPRUIMEN taak RISE-TestSafetyNet: verwijderd') -and $text.Contains('OPRUIMEN taak RISE-TestSafetyNet-Restore: verwijderd')) 'en dat staat erin'
+    Assert-True ($healthy.Lines[$healthy.Lines.Count - 1] -match '^EINDE veiligheidsnet \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z$') 'het bestand eindigt met EINDE'
+    Assert-True ((Get-LineIndex -Lines $healthy.Lines -Pattern '^PROFIEL Domain: ') -lt (Get-LineIndex -Lines $healthy.Lines -Pattern '^BESLUIT gezond: ')) 'alle gegevens zijn voor het besluit verzameld'
+
+    $cases = @(
+        @{ Health = 'forbidden'; Pattern = 'BESLUIT ongezond: 7 regels met forbidden by its access permissions in de laatste 3 minuten; ' }
+        @{ Health = 'goal'; Pattern = 'BESLUIT ongezond: 2 regels met Unable to retrieve the Fabric goal state in de laatste 3 minuten; ' }
+        @{ Health = 'silent'; Pattern = 'BESLUIT ongezond: de agent heeft 600 seconden niets gelogd \(grens 3 minuten\)' }
+        @{ Health = 'stale'; Pattern = 'BESLUIT ongezond: de laatste heartbeat is 540 seconden oud \(grens 5 minuten\)' }
+        @{ Health = 'noheartbeat'; Pattern = 'BESLUIT ongezond: geen regel met heartbeat in het gelezen deel van WaAppAgent.log' }
+        @{ Health = 'undated'; Pattern = 'BESLUIT ongezond: geen regel in WaAppAgent.log heeft een tijd die te lezen is' }
+        @{ Health = 'missing'; Pattern = 'BESLUIT ongezond: WaAppAgent.log bestaat niet' }
+        @{ Health = 'throws'; Pattern = 'BESLUIT ongezond: WaAppAgent.log is niet te lezen \(WaAppAgent.log kapot\)' }
+    )
+    foreach ($case in $cases) {
+        $run = Invoke-Net -RecordInit @{ Health = $case.Health }
+        Assert-True ($run.Text -match $case.Pattern) "$($case.Health): het besluit en de reden`n$(@($run.Lines | Where-Object { $_ -like 'BESLUIT*' }) -join "`n")"
+        Assert-Equal 1 @($run.Record.Calls | Where-Object { $_ -eq 'SetOutboundAllow' }).Count "$($case.Health): de verbinding is hersteld"
+        Assert-True ($run.Text.Contains('HERSTEL Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow: gelukt') -and $run.Text.Contains('; de standaard voor uitgaand verkeer gaat op Allow')) "$($case.Health): met de regels van het herstel"
+        Assert-Equal 0 @($run.Lines | Where-Object { $_ -match '^(GEEN HERSTEL|OPRUIMEN) ' }).Count "$($case.Health): zonder regels van een net dat niets deed"
+        Assert-True ($run.Lines[$run.Lines.Count - 1].StartsWith('EINDE veiligheidsnet')) "$($case.Health): het bestand eindigt met EINDE"
+    }
+    # Meer dan een aanwijzing: ze staan alle in een besluit.
+    $multi = Invoke-Net -RecordInit @{ Health = 'forbidden' } -Override @{ AgentHealth = { param($Path, $Now, $WindowMinutes, $TailLines) @{ Exists = $true; Read = 10; Dated = 10; InWindow = 2; Forbidden = 1; GoalState = 1; Newest = $Now.AddSeconds(-1); Heartbeat = $null } } }
+    Assert-True ($multi.Text -match 'BESLUIT ongezond: 1 regels met forbidden by its access permissions in de laatste 3 minuten; 1 regels met Unable to retrieve the Fabric goal state in de laatste 3 minuten; geen regel met heartbeat') 'alle aanwijzingen staan in een besluit'
+
+    # De grenzen: precies 180 seconden zonder een regel en precies 300 seconden zonder heartbeat zijn nog gezond, een seconde meer niet.
+    $edge = { param($newest, $heartbeat) @{ AgentHealth = [scriptblock]::Create('param($Path, $Now, $WindowMinutes, $TailLines) @{ Exists = $true; Read = 10; Dated = 10; InWindow = 2; Forbidden = 0; GoalState = 0; Newest = $Now.AddSeconds(-' + $newest + '); Heartbeat = $Now.AddSeconds(-' + $heartbeat + ') }') } }
+    Assert-True ((Invoke-Net -Override (& $edge 180 300)).Text.Contains('BESLUIT gezond: ')) 'precies op de grenzen: gezond'
+    Assert-True ((Invoke-Net -Override (& $edge 181 300)).Text.Contains('BESLUIT ongezond: de agent heeft 181 seconden niets gelogd')) 'een seconde langer zonder regel: ongezond'
+    Assert-True ((Invoke-Net -Override (& $edge 10 301)).Text.Contains('BESLUIT ongezond: de laatste heartbeat is 301 seconden oud')) 'een seconde langer zonder heartbeat: ongezond'
+
+    # Een besluit dat zelf mislukt (een fout in de bron die niet door Get-Data wordt opgevangen) is ongezond: dan herstelt het net.
+    $broken = Invoke-Net -RecordInit @{ Health = 'healthy' } -Override @{ AgentHealth = { param($Path, $Now, $WindowMinutes, $TailLines) @{ Exists = $true; Read = 1; Dated = 1; InWindow = 1; Forbidden = 0; GoalState = 0; Newest = 'geen datum'; Heartbeat = $Now } } }
+    Assert-True ($broken.Text -match 'BESLUIT ongezond: het besluit mislukte \(') 'een besluit dat mislukt, is ongezond'
+    Assert-Equal 1 @($broken.Record.Calls | Where-Object { $_ -eq 'SetOutboundAllow' }).Count 'en het net herstelt'
+    Assert-True ($broken.Lines[$broken.Lines.Count - 1].StartsWith('EINDE veiligheidsnet')) 'het bestand blijft compleet'
 }
 
 # De nepbronnen van Install-SafetyNet.ps1 en Disarm-SafetyNet.ps1: ze schrijven op wat ze zouden doen.
@@ -503,7 +583,7 @@ Invoke-ImageTest -Name 'Install-SafetyNet.ps1: weigeringen en fouten (minuten bu
     Assert-True ($register.Last -match '"reason":"task-register-failed"') 'de eerste taak is niet te registreren'
     $second = Invoke-Install -RecordInit @{ RegisterFails = @('RISE-TestSafetyNet-Restore') }
     Assert-True ($second.Json.ok -eq $true -and $second.Json.restoreTask -eq $false) 'zonder de tweede taak is het net er nog wel, met een melding'
-    Assert-True ($second.Text -match 'zonder die taak herstelt alleen de eerste taak de verbinding') 'en de uitvoer zegt wat dat betekent'
+    Assert-True ($second.Text -match 'zonder die taak neemt alleen de eerste taak het besluit') 'en de uitvoer zegt wat dat betekent'
     $audit = Invoke-Install -RecordInit @{ AuditSetFails = $true }
     Assert-True ($audit.Json.ok -eq $true -and $audit.Json.audit -eq 'failed') 'een auditpol die mislukt laat het net bestaan'
     $unreadable = Invoke-Install -RecordInit @{ AuditBefore = 'Geen controle' }
@@ -639,7 +719,7 @@ Invoke-ImageTest -Name 'Read-SafetyNet.ps1: leest het bestand in stukken binnen 
     $open = Invoke-Read -FileLines @('REGEL 1', 'REGEL 2') -Skip 0
     Assert-True ($open.Json.complete -eq $false -and [int] $open.Json.total -eq 2 -and [int] $open.Json.next -eq 2) 'zonder EINDE is het bestand niet klaar'
     $dirty = Invoke-Read -FileLines @(('REGEL met ' + [string] [char] 233 + ' en ' + ('y' * 400)))
-    Assert-True ($dirty.Body[0] -cmatch '^[\x20-\x7e]+$' -and $dirty.Body[0].Length -le 200) 'een regel is ASCII en hoogstens 200 tekens'
+    Assert-True ($dirty.Body[0] -cmatch '^[\x20-\x7e]+$' -and $dirty.Body[0].Length -le 340) 'een regel is ASCII en hoogstens 340 tekens'
 
     $tasks = @{
         'RISE-TestSafetyNet' = @{ Found = $true; State = 'Ready'; Last = [datetime] '1999-11-30T00:00:00Z'; Next = [datetime] '2026-12-24T09:40:00Z'; Result = '0x00041303' }
@@ -672,6 +752,103 @@ Invoke-ImageTest -Name 'Read-SafetyNet.ps1 met de echte bronnen: een tijdelijk b
 }
 
 if ($null -ne $windowsPowerShell) {
+    Invoke-ImageTest -Name 'SafetyNet.ps1: het besluit met de echte bron (WaAppAgent.log van een tijdelijk bestand), in FullLanguage en in Constrained Language Mode, voor beide vormen van de tijd in het logboek' -Action {
+        $work = New-TestWorkspace
+        try {
+            $text = $netProviderText.Replace('GUIDHERE', $guid).Replace('MAILHERE', $mail)
+            $log = Join-Path $work 'WaAppAgent.log'
+            # De tijden worden hier gemaakt (FullLanguage): de stuurscripts zetten ze als tekst in het kindproces, ook in Constrained Language Mode.
+            $base = [datetime] '2026-12-24T09:12:00Z'
+            $iso = { param($seconds) '[00000005] ' + $base.AddSeconds(-1 * $seconds).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture) + 'Z' }
+            $old = { param($seconds) '[00000011] [' + $base.AddSeconds(-1 * $seconds).ToString('MM/dd/yyyy HH:mm:ss.ff', [Globalization.CultureInfo]::InvariantCulture) + ']' }
+            $fresh = @(((& $iso 150) + ' [INFO]  Beginning goal state'), ((& $iso 60) + ' [TRACE] saving value Heartbeat to the registry'), ((& $iso 5) + ' [INFO]  Goal state fetched'))
+            # De vorm van een geblokkeerde agent zoals de test van 24 december 2026 (run 51571818905) hem op een echte test-VM liet zien: een melding met een tijd, daarna regels zonder tijd (de stacktrace en
+            # de ingesloten fouten, waarvan een de tekst 'forbidden by its access permissions' heeft), en de melding 'Unable to retrieve the Fabric goal state' op niveau ERROR en WARN.
+            $blockTail = @('   at System.Net.Sockets.Socket.InternalEndConnect(IAsyncResult asyncResult)', '---> (Inner Exception #0) System.Net.Http.HttpRequestException: An error occurred while sending the request. ---> System.Net.WebException: Unable to connect to the remote server ---> System.Net.Sockets.SocketException: An attempt was made to access a socket in a way forbidden by its access permissions 168.63.129.16:80', '   --- End of inner exception stack trace ---')
+            $blockHead = { param($seconds) (& $iso $seconds) + ' [WARN]  GetMachineGoalState() failed with exception: System.AggregateException: One or more errors occurred.' }
+            $cases = @(
+                @{ Name = 'gezond-iso'; Lines = $fresh; Expect = '^BESLUIT gezond: ' },
+                @{ Name = 'gezond-oud'; Lines = @(((& $old 150) + ' [INFO] Beginning goal state'), ((& $old 60) + ' [INFO] Heartbeat: sent'), ((& $old 5) + ' [INFO] Goal state fetched')); Expect = '^BESLUIT gezond: ' },
+                @{ Name = 'forbidden'; Lines = $fresh + ((& $iso 60) + ' [ERROR] An attempt was made to access a socket in a way forbidden by its access permissions 168.63.129.16:80'); Expect = '^BESLUIT ongezond: 1 regels met forbidden by its access permissions in de laatste 3 minuten' },
+                @{ Name = 'forbidden-oud'; Lines = $fresh + ((& $iso 600) + ' [ERROR] An attempt was made to access a socket in a way forbidden by its access permissions 168.63.129.16:80'); Expect = '^BESLUIT gezond: ' },
+                @{ Name = 'goal'; Lines = $fresh + ((& $iso 30) + ' [WARN]  Unable to retrieve the Fabric goal state: de verbinding is geweigerd'); Expect = '^BESLUIT ongezond: 1 regels met Unable to retrieve the Fabric goal state in de laatste 3 minuten' },
+                @{ Name = 'echt-blokkade'; Lines = @(((& $iso 150) + ' [INFO]  Beginning goal state'), ((& $iso 60) + ' [TRACE] saving value Heartbeat to the registry'), (& $blockHead 20)) + $blockTail; Expect = '^BESLUIT ongezond: 1 regels met forbidden by its access permissions in de laatste 3 minuten' },
+                @{ Name = 'echt-blokkade-oud'; Lines = @((& $blockHead 600)) + $blockTail + @(((& $iso 150) + ' [INFO]  Beginning goal state'), ((& $iso 60) + ' [TRACE] saving value Heartbeat to the registry'), ((& $iso 5) + ' [INFO]  Goal state fetched')); Expect = '^BESLUIT gezond: ' },
+                @{ Name = 'echt-goal'; Lines = $fresh + ((& $iso 12) + ' [WARN]  [RemoteAccessRequestExecutor] Unable to retrieve the Fabric goal state. Will retry in the next interval.') + ((& $iso 8) + ' [ERROR] Unable to retrieve the Fabric goal state. Will retry in the next interval.'); Expect = '^BESLUIT ongezond: 2 regels met Unable to retrieve the Fabric goal state in de laatste 3 minuten' },
+                @{ Name = 'stil'; Lines = @(((& $iso 700) + ' [INFO]  Beginning goal state'), ((& $iso 650) + ' [TRACE] saving value Heartbeat')); Expect = '^BESLUIT ongezond: de agent heeft 650 seconden niets gelogd' },
+                @{ Name = 'heartbeat-oud'; Lines = @(((& $iso 420) + ' [TRACE] saving value Heartbeat'), ((& $iso 5) + ' [INFO]  Goal state fetched')); Expect = '^BESLUIT ongezond: de laatste heartbeat is 420 seconden oud' },
+                @{ Name = 'geen-heartbeat'; Lines = @(((& $iso 60) + ' [INFO]  Beginning goal state'), ((& $iso 5) + ' [INFO]  Goal state fetched')); Expect = '^BESLUIT ongezond: geen regel met heartbeat' },
+                @{ Name = 'zonder-tijd'; Lines = @('rommel zonder tijd', 'nog meer rommel met heartbeat'); Expect = '^BESLUIT ongezond: geen regel in WaAppAgent.log heeft een tijd die te lezen is' },
+                @{ Name = 'ontbreekt'; Lines = $null; Expect = '^BESLUIT ongezond: WaAppAgent.log bestaat niet' }
+            )
+            $driver = New-Object System.Collections.Generic.List[string]
+            $driver.Add('$ErrorActionPreference = ''Stop''')
+            $driver.Add('$Record = @{ Allowed = $false; Calls = @(); Removed = @(); Tick = 0; ManyBlocked = $false; SetFails = $false; Tasks = @{}; Existing = @(); States = @{}; Health = ''forbidden'' }')
+            $driver.Add($text)
+            $driver.Add('$RiseSafetyNetProviders.Remove(''AgentHealth'')')
+            $driver.Add('$RiseSafetyNetAgentLog = ''' + $log + '''')
+            $driver.Add('$RiseSafetyNetRiseRoot = ''' + (Join-Path $work 'rise') + '''')
+            $driver.Add('$RiseSafetyNetTaskName = ''RISE-test-bestaat-niet-clm''')
+            $driver.Add('$RiseSafetyNetResults = $env:RISE_TEST_RESULTS')
+            $index = 0
+            $driver.Add('if ($env:RISE_TEST_CLM -eq ''1'') { $ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage'' }')
+            foreach ($case in $cases) {
+                $index++
+                $stateDir = Join-Path $work ('state-' + $index)
+                $driver.Add('$RiseSafetyNetRoot = ''' + $stateDir + '''')
+                if ($null -eq $case.Lines) { $driver.Add('if (Test-Path -LiteralPath $RiseSafetyNetAgentLog) { Remove-Item -LiteralPath $RiseSafetyNetAgentLog -Force }') }
+                else {
+                    $lineText = (@($case.Lines | ForEach-Object { "'" + ([string] $_).Replace("'", "''") + "'" }) -join ', ')
+                    $driver.Add('Set-Content -LiteralPath $RiseSafetyNetAgentLog -Value @(' + $lineText + ') -Encoding Ascii')
+                }
+                $driver.Add('$null = @(& ''' + $netScript + ''' -Minutes 12)')
+                $driver.Add('Add-Content -LiteralPath $RiseSafetyNetResults -Value ''CASE ' + $case.Name + ''' -Encoding Ascii')
+                $driver.Add('Get-Content -LiteralPath (Join-Path $RiseSafetyNetRoot ''safetynet.txt'') | Where-Object { $_ -like ''BESLUIT*'' -or $_ -like ''GEEN HERSTEL *'' -or $_ -like ''HERSTEL Set-*'' } | Add-Content -LiteralPath $RiseSafetyNetResults -Encoding Ascii')
+            }
+            $file = Join-Path $work 'driver.ps1'
+            [IO.File]::WriteAllText($file, ($driver -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+            foreach ($clm in '0', '1') {
+                # Het net voegt regels toe aan een bestaand safetynet.txt: begin elke ronde met lege mappen.
+                foreach ($old in @(Get-ChildItem -LiteralPath $work -Directory -Filter 'state-*')) { Remove-Item -LiteralPath $old.FullName -Recurse -Force }
+                $results = Join-Path $work ('results-' + $clm + '.txt')
+                $info = New-Object System.Diagnostics.ProcessStartInfo
+                $info.FileName = $windowsPowerShell.Source
+                $info.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $file + '"'
+                $info.RedirectStandardOutput = $true
+                $info.RedirectStandardError = $true
+                $info.UseShellExecute = $false
+                $info.EnvironmentVariables['RISE_TEST_CLM'] = $clm
+                $info.EnvironmentVariables['RISE_TEST_RESULTS'] = $results
+                $process = [System.Diagnostics.Process]::Start($info)
+                $stdout = $process.StandardOutput.ReadToEnd()
+                $stderr = $process.StandardError.ReadToEnd()
+                $process.WaitForExit()
+                Assert-Equal 0 $process.ExitCode "het kindproces slaagt (CLM $clm): $stderr $stdout"
+                $mode = if ($clm -eq '1') { 'Constrained Language Mode' } else { 'FullLanguage' }
+                Assert-True ($stdout -notmatch 'Cannot invoke method|supported only on core types|not allowed in this language mode|Cannot convert') "$mode : geen blokkade van de taalmode"
+                $blocks = @{}
+                $current = ''
+                foreach ($line in @(Get-Content -LiteralPath $results)) {
+                    if ($line -match '^CASE (.+)$') { $current = $Matches[1]; $blocks[$current] = @(); continue }
+                    if ($current -and $line.Trim()) { $blocks[$current] += $line }
+                }
+                foreach ($case in $cases) {
+                    $lines = @($blocks[$case.Name])
+                    Assert-True (@($lines | Where-Object { $_ -match $case.Expect }).Count -eq 1) "$mode, $($case.Name): het besluit klopt`n$($lines -join "`n")"
+                    if ($case.Expect -match '^\^BESLUIT gezond') {
+                        Assert-True (@($lines | Where-Object { $_ -like 'GEEN HERSTEL de standaard voor uitgaand verkeer is niet veranderd*' }).Count -eq 1 -and @($lines | Where-Object { $_ -like 'HERSTEL Set-*' }).Count -eq 0) "$mode, $($case.Name): zonder herstel"
+                    }
+                    else {
+                        Assert-True (@($lines | Where-Object { $_ -like 'HERSTEL Set-*' }).Count -ge 1 -and @($lines | Where-Object { $_ -like 'GEEN HERSTEL *' }).Count -eq 0) "$mode, $($case.Name): met herstel"
+                    }
+                }
+            }
+        }
+        finally {
+            Remove-TestWorkspace -Path $work
+        }
+    }
+
     Invoke-ImageTest -Name 'Constrained Language Mode: het net, het lezen en het weghalen draaien met de nepbronnen in een kindproces zonder blokkade en geven dezelfde uitvoer' -Action {
         $work = New-TestWorkspace
         try {

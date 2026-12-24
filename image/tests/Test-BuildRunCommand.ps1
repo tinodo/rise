@@ -21,6 +21,9 @@ function Invoke-WindowsPowerShell {
     $file = Join-Path $Folder ('run-' + [guid]::NewGuid().ToString('N') + '.ps1')
     [IO.File]::WriteAllText($file, $ScriptText, [Text.UTF8Encoding]::new($false))
     $info = [Diagnostics.ProcessStartInfo]::new($windowsPowerShell.Source, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$file`"")
+    # PowerShell 7 zet in PSModulePath zijn eigen modulemappen voorop; Windows PowerShell 5.1 vindt dan cmdlets zoals Get-FileHash niet meer. Zonder de variabele bouwt 5.1 zijn eigen pad op,
+    # zoals het op de VM is.
+    [void] $info.EnvironmentVariables.Remove('PSModulePath')
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.UseShellExecute = $false
@@ -301,6 +304,201 @@ $RiseEntraEvents = @()
             $log3 = ($out -split '=== LOG3')[1].Trim()
             Assert-True ($log3 -match 'ENTRA-LOG geen gebeurtenissen van AADLoginForWindowsHandler in het logboek Application') 'zonder gebeurtenissen staat dat er'
             Assert-True ($log3 -match 'RISE-ENTRA-LOG \{"ok":true,"events":0,"distinct":0\}') 'en is dat geen fout'
+        }
+
+        Invoke-ImageTest -Name 'Aanvalstest op de VM: Run-Acceptance.ps1 start acceptance.ps1 met -Apply, schrijft een regel met lengte en controlesom, en Read-AcceptanceChunk.ps1 leest stukken; ook in Constrained Language Mode' -Action {
+            $folder = Join-Path $work 'acceptance'
+            New-Item -ItemType Directory -Force -Path $folder | Out-Null
+            $runScript = Join-Path (Get-ImageRoot) 'build\runcommand\Run-Acceptance.ps1'
+            $chunkScript = Join-Path (Get-ImageRoot) 'build\runcommand\Read-AcceptanceChunk.ps1'
+            $utf8Bom = [Text.UTF8Encoding]::new($true)
+            $lines = @('{"schema":1,"pass":true,"results":{"a":"blocked",', ("`t" + '"b":"' + ('x' * 4500) + '","c":"' + [char] 233 + '"}}'))
+            $textFile = Join-Path $folder 'uitvoer.txt'
+            [IO.File]::WriteAllText($textFile, ($lines -join "`n"), $utf8Bom)
+            $okScript = Join-Path $folder 'acceptance-ok.ps1'
+            [IO.File]::WriteAllText($okScript, ((@(
+                        'param([switch] $Apply)',
+                        'if (-not $Apply) { Write-Output ''Plan voor acceptance.ps1 (er wordt niets gewijzigd; met -Apply voert het script dit uit).''; exit 0 }',
+                        "Get-Content -LiteralPath '$textFile' | ForEach-Object { Write-Output `$_ }",
+                        'exit 3')) -join "`n"), [Text.UTF8Encoding]::new($false))
+            $throwScript = Join-Path $folder 'acceptance-throw.ps1'
+            [IO.File]::WriteAllText($throwScript, ((@('param([switch] $Apply)', 'throw ''boem "met" aanhalingstekens en een backslash \ en nog iets''')) -join "`n"), [Text.UTF8Encoding]::new($false))
+            $expected = ((($lines -join ' ') -replace "[`r`n`t]+", ' ') -replace '[^\x20-\x7E]', '?').Trim()
+            $driverText = @'
+$RiseAcceptanceScript = '@@OK@@'
+$RiseAcceptanceResult = '@@RES@@'
+Write-Output '=== RUN'
+& '@@RUN@@'
+Write-Output '=== CHUNK0'
+$RiseAcceptanceOffset = 0
+$RiseAcceptanceSize = 3000
+& '@@CHUNK@@'
+Write-Output '=== CHUNK1'
+$RiseAcceptanceOffset = 3000
+& '@@CHUNK@@'
+Write-Output '=== RANGE'
+$RiseAcceptanceOffset = 99999
+& '@@CHUNK@@'
+Write-Output '=== MISSING'
+$RiseAcceptanceResult = '@@NORES@@'
+$RiseAcceptanceOffset = 0
+& '@@CHUNK@@'
+Write-Output '=== NOSCRIPT'
+$RiseAcceptanceScript = '@@NOSCRIPT@@'
+$RiseAcceptanceResult = '@@RES2@@'
+& '@@RUN@@'
+Write-Output '=== THROW'
+$RiseAcceptanceScript = '@@THROW@@'
+& '@@RUN@@'
+Write-Output '=== CLIP'
+$RiseAcceptanceScript = '@@OK@@'
+$RiseAcceptanceMaxChars = 100
+& '@@RUN@@'
+'@
+            $driverText = $driverText.Replace('@@OK@@', $okScript).Replace('@@RES@@', (Join-Path $folder 'state\resultaat.txt')).Replace('@@RUN@@', $runScript).Replace('@@CHUNK@@', $chunkScript).Replace('@@NORES@@', (Join-Path $folder 'state\bestaat-niet.txt')).Replace('@@NOSCRIPT@@', (Join-Path $folder 'bestaat-niet.ps1')).Replace('@@RES2@@', (Join-Path $folder 'state\resultaat2.txt')).Replace('@@THROW@@', $throwScript)
+            $driver = @($driverText -split "`r?`n")
+            $normal = Invoke-WindowsPowerShell -ScriptText ($driver -join "`n") -Folder $folder
+            Assert-Equal 0 $normal.ExitCode "de scripts draaien: $($normal.StdErr)"
+            $constrained = Invoke-WindowsPowerShell -ScriptText ((@("`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'") + $driver) -join "`n") -Folder $folder
+            Assert-Equal 0 $constrained.ExitCode "in Constrained Language Mode: $($constrained.StdErr)"
+            Assert-Equal $normal.StdOut $constrained.StdOut 'dezelfde uitvoer in Constrained Language Mode (ook de controlesom: Get-FileHash laadt daar niet, certutil.exe is de terugval)'
+
+            $sections = @{}
+            foreach ($part in @($normal.StdOut -split '(?m)^=== ' | Where-Object { $_.Trim() })) {
+                $name, $body = $part -split "\r?\n", 2
+                $sections[$name.Trim()] = [string] $body
+            }
+            $header = ConvertFrom-AcceptanceRunOutput -Text $sections['RUN']
+            Assert-True ($header.Valid -and $header.Ok) "de kopregel: $($sections['RUN'])"
+            Assert-Equal $expected.Length $header.Length 'de lengte van de uitvoer als een regel'
+            Assert-Equal 2 $header.Lines 'het aantal regels van acceptance.ps1'
+            Assert-Equal 3 $header.ExitCode 'de afsluitcode van acceptance.ps1'
+            Assert-Equal '' $header.Error 'geen fout'
+            Assert-True (-not $header.Clipped) 'niet afgekapt'
+            Assert-Equal (Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($expected))) $header.Sha256 'de controlesom (SHA-256 over de ASCII-bytes) klopt met die van de runner'
+            Assert-True ($sections['RUN'] -notmatch 'Plan voor acceptance') 'het script draaide met -Apply: geen plan'
+            Assert-True ($expected.Length -gt 4500) 'het resultaat is langer dan een stuk'
+
+            $chunk0 = ConvertFrom-AcceptanceChunkOutput -Text $sections['CHUNK0']
+            $chunk1 = ConvertFrom-AcceptanceChunkOutput -Text $sections['CHUNK1']
+            Assert-True ($chunk0.Kind -eq 'chunk' -and $chunk0.Offset -eq 0 -and $chunk0.Length -eq 3000 -and $chunk0.Total -eq $expected.Length) 'het eerste stuk'
+            Assert-True ($chunk1.Kind -eq 'chunk' -and $chunk1.Offset -eq 3000 -and $chunk1.Length -eq $expected.Length - 3000 -and $chunk1.Total -eq $expected.Length) 'het tweede stuk'
+            Assert-Equal $expected ($chunk0.Data + $chunk1.Data) 'de stukken samen zijn de uitvoer: een tab is een spatie en een teken buiten ASCII een vraagteken'
+            Assert-True ($sections['CHUNK0'].Length -lt 4096 -and $sections['CHUNK1'].Length -lt 4096) 'een stuk past in de 4096 tekens van Run Command'
+            $range = ConvertFrom-AcceptanceChunkOutput -Text $sections['RANGE']
+            Assert-True ($range.Kind -eq 'range' -and $range.Total -eq $expected.Length) 'een offset buiten het bestand'
+            Assert-Equal 'missing' (ConvertFrom-AcceptanceChunkOutput -Text $sections['MISSING']).Kind 'een bestand dat er niet is'
+
+            $noScript = ConvertFrom-AcceptanceRunOutput -Text $sections['NOSCRIPT']
+            Assert-True ($noScript.Valid -and -not $noScript.Ok -and $noScript.Reason -eq 'script-missing') 'acceptance.ps1 ontbreekt'
+            Assert-True ($sections['NOSCRIPT'] -match 'acceptance\.ps1 ontbreekt op de VM\.') 'met een zin ervoor'
+            $thrown = ConvertFrom-AcceptanceRunOutput -Text $sections['THROW']
+            Assert-True ($thrown.Valid -and $thrown.Ok) "een fout van het script is geen reden voor een ontbrekende kopregel: $($sections['THROW'])"
+            Assert-Equal 'boem "met" aanhalingstekens en een backslash \ en nog iets' $thrown.Error 'de fout komt mee, met aanhalingstekens en backslash heel'
+            Assert-Equal 0 $thrown.Length 'zonder uitvoer'
+            Assert-Equal (Get-BytesSha256Hex -Bytes ([byte[]] @())) $thrown.Sha256 'een lege uitvoer heeft de SHA-256 van een lege tekst, ook in Constrained Language Mode (certutil.exe kan een leeg bestand niet hashen)'
+            $clipped = ConvertFrom-AcceptanceRunOutput -Text $sections['CLIP']
+            Assert-True ($clipped.Valid -and $clipped.Ok -and $clipped.Clipped -and $clipped.Length -eq 100) 'te lange uitvoer wordt op het maximum afgekapt en dat staat in de kopregel'
+            Assert-True ($normal.StdOut -cmatch '\A[\x20-\x7e\r\n]+\z') 'alle uitvoer van de VM is ASCII'
+        }
+
+        Invoke-ImageTest -Name 'Firewall van de eerste start lezen: Read-FirstBootFirewall.ps1 geeft de staat, de zelfcontrole en de bestanden als gemaskeerde regels en een resultaatregel; ook in Constrained Language Mode' -Action {
+            $folder = Join-Path $work 'firewall'
+            New-Item -ItemType Directory -Force -Path $folder | Out-Null
+            $readScript = Join-Path (Get-ImageRoot) 'build\runcommand\Read-FirstBootFirewall.ps1'
+            $guid = '00000000-0000-0000-0000-000000000902'
+            $mail = 'jan.jansen' + '@' + 'example.com'
+            $profileFolder = 'C:\' + 'Users\' + 'jan.jansen' + '\AppData\Local'
+            $step = { param($Name, $Status, $Code) [ordered]@{ name = $Name; status = $Status; time = '2026-12-21T20:08:00Z'; code = $Code } }
+            $state = { param($Result, $Failure, $Steps) ([ordered]@{ schemaVersion = 1; result = $Result; attempts = 1; failure = $Failure; pendingReboot = $false; steps = @($Steps) } | ConvertTo-Json -Depth 5) }
+            $fixtures = [ordered]@{
+                ok = @{
+                    FirstBoot = (& $state 'success' '' @((& $step 'entra-join' 'success' 'joined'), (& $step 'apply-profile' 'success' 'applied')))
+                    Log = @('2026-12-21T20:07:30Z [INFO] firewall: momentopname: 20 regels en 3 profielen vastgelegd', '2026-12-21T20:07:50Z [INFO] firewall: controle als SYSTEM: wireserver-80=ok; wireserver-32526=ok; dns=ok; imds-80=ok', '2026-12-21T20:07:51Z [INFO] firewall toegepast: 31 regels')
+                    Expected = $true; Snapshot = $false
+                }
+                agent = @{
+                    FirstBoot = (& $state 'failed' 'firewall-agent-unreachable' @((& $step 'entra-join' 'success' 'joined'), (& $step 'apply-profile' 'failed' 'firewall-agent-unreachable')))
+                    Log = @('2026-12-21T20:07:50Z [ERROR] firewall: controle als SYSTEM: wireserver-80=blocked; wireserver-32526=timeout', '2026-12-21T20:07:55Z [ERROR] stap firewall mislukt: firewall-agent-unreachable: wireserver-80=blocked (de firewall is teruggedraaid)')
+                    Expected = $false; Snapshot = $false
+                }
+                rollback = @{
+                    FirstBoot = (& $state 'failed' 'firewall-rollback-failed' @((& $step 'apply-profile' 'failed' 'firewall-rollback-failed')))
+                    Log = @('2026-12-21T20:07:55Z [ERROR] stap firewall mislukt: firewall-rollback-failed: terugdraaien gaf problemen')
+                    Expected = $false; Snapshot = $true
+                }
+                entra = @{
+                    FirstBoot = (& $state 'failed' 'entra-join-timeout' @((& $step 'entra-join' 'failed' 'entra-join-timeout')))
+                    Log = $null
+                    Expected = $false; Snapshot = $false
+                }
+                none = @{ FirstBoot = $null; Log = $null; Expected = $false; Snapshot = $false }
+                broken = @{ FirstBoot = '{dit is geen json'; Log = @('2026-12-21T20:07:51Z [INFO] firewall toegepast: 31 regels'); Expected = $false; Snapshot = $false }
+                evil = @{
+                    FirstBoot = (& $state 'success' 'x" , "ok":false' @((& $step 'apply-profile' 'success' 'applied')))
+                    Log = @("2026-12-21T20:07:51Z [WARN] firewall: gebruiker $mail in $profileFolder id $guid teken $([char] 233) " + ('x' * 300))
+                    Expected = $false; Snapshot = $false
+                }
+            }
+            $driver = [System.Collections.Generic.List[string]]::new()
+            foreach ($name in $fixtures.Keys) {
+                $fixture = $fixtures[$name]
+                $root = Join-Path $folder $name
+                New-Item -ItemType Directory -Force -Path (Join-Path $root 'state'), (Join-Path $root 'logs') | Out-Null
+                if ($null -ne $fixture.FirstBoot) { [IO.File]::WriteAllText((Join-Path $root 'state\first-boot.json'), $fixture.FirstBoot, [Text.UTF8Encoding]::new($true)) }
+                if ($null -ne $fixture.Log) { [IO.File]::WriteAllText((Join-Path $root 'logs\apply-profile.log'), (($fixture.Log -join "`r`n") + "`r`n"), [Text.UTF8Encoding]::new($true)) }
+                if ($fixture.Expected) { [IO.File]::WriteAllText((Join-Path $root 'state\firewall-expected.json'), '{"schemaVersion":1,"rules":["rise-a","rise-b","rise-c"]}') }
+                if ($fixture.Snapshot) { [IO.File]::WriteAllText((Join-Path $root 'state\firewall-before.wfw'), 'x') }
+                $driver.Add("`$RiseFirewallRoot = '$root'")
+                $driver.Add("Write-Output '=== $name'")
+                $driver.Add("& '$readScript'")
+            }
+            $normal = Invoke-WindowsPowerShell -ScriptText ($driver -join "`n") -Folder $folder
+            Assert-Equal 0 $normal.ExitCode "het script draait: $($normal.StdErr)"
+            $constrained = Invoke-WindowsPowerShell -ScriptText ((@("`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'") + $driver) -join "`n") -Folder $folder
+            Assert-Equal 0 $constrained.ExitCode "in Constrained Language Mode: $($constrained.StdErr)"
+            Assert-Equal $normal.StdOut $constrained.StdOut 'dezelfde uitvoer in Constrained Language Mode'
+
+            $sections = @{}
+            foreach ($part in @($normal.StdOut -split '(?m)^=== ' | Where-Object { $_.Trim() })) {
+                $name, $body = $part -split "\r?\n", 2
+                $sections[$name.Trim()] = [string] $body
+            }
+            $parsed = @{}
+            foreach ($name in $fixtures.Keys) {
+                $parsed[$name] = ConvertFrom-FirstBootFirewallOutput -Text $sections[$name]
+                Assert-True $parsed[$name].Valid "${name}: de resultaatregel is geldig"
+            }
+            $ok = $parsed['ok'].Data
+            Assert-True ($ok.firstBoot -eq 'found' -and $ok.result -eq 'success' -and $ok.failure -eq '' -and $ok.applyStatus -eq 'success' -and $ok.applyCode -eq 'applied') 'ok: first-boot.json'
+            Assert-True ($ok.log -and $ok.selfCheck -eq 'info' -and $ok.applied -and -not $ok.stepFailed -and $ok.expected -and $ok.expectedRules -eq 3 -and -not $ok.snapshot) 'ok: logboek en bestanden van de transactie'
+            Assert-True ($sections['ok'] -match 'EERSTE START result=success; failure=; attempts=1; pendingReboot=False') 'ok: de eerste regel'
+            Assert-True ($sections['ok'] -match 'ZELFCONTROLE 2026-12-21T20:07:50Z \[INFO\] firewall: controle als SYSTEM: wireserver-80=ok; wireserver-32526=ok; dns=ok; imds-80=ok') 'ok: de zelfcontrole als ruwe regel'
+            Assert-True ($sections['ok'] -match 'BESTAND state\\firewall-expected\.json bestaat \(3 regels\)' -and $sections['ok'] -match 'BESTAND state\\firewall-before\.wfw ontbreekt') 'ok: de bestanden'
+
+            $agent = $parsed['agent'].Data
+            Assert-True ($agent.result -eq 'failed' -and $agent.failure -eq 'firewall-agent-unreachable' -and $agent.applyStatus -eq 'failed' -and $agent.applyCode -eq 'firewall-agent-unreachable') 'agent: de reden'
+            Assert-True ($agent.selfCheck -eq 'error' -and $agent.stepFailed -and -not $agent.applied -and -not $agent.expected -and $agent.failedStep -eq 'apply-profile') 'agent: de zelfcontrole mislukte (ERROR) en de stap ook'
+            $rollback = $parsed['rollback'].Data
+            Assert-True ($rollback.failure -eq 'firewall-rollback-failed' -and $rollback.snapshot -and $rollback.selfCheck -eq 'none') 'rollback: de momentopname staat nog en de zelfcontrole liep niet'
+            Assert-True ($sections['rollback'] -match 'BESTAND state\\firewall-before\.wfw bestaat \(de momentopname staat nog') 'rollback: de regel erover'
+            $entra = $parsed['entra'].Data
+            Assert-True ($entra.failure -eq 'entra-join-timeout' -and $entra.applyStatus -eq 'absent' -and $entra.failedStep -eq 'entra-join' -and $entra.failedCode -eq 'entra-join-timeout' -and -not $entra.log) 'entra: de eerste start stopte voor de firewall en er is geen logboek'
+            Assert-True ($sections['entra'] -match 'LOGBOEK apply-profile\.log bestaat niet') 'entra: de regel over het logboek'
+            Assert-Equal 'missing' $parsed['none'].Data.firstBoot 'none: first-boot.json ontbreekt'
+            Assert-True ($sections['none'] -match 'EERSTE START first-boot\.json ontbreekt') 'none: de regel'
+            Assert-Equal 'unreadable' $parsed['broken'].Data.firstBoot 'broken: first-boot.json is geen JSON'
+            Assert-True ($parsed['broken'].Data.applied) 'broken: het logboek wordt toch gelezen'
+
+            $evil = $parsed['evil'].Data
+            Assert-Equal 'onbekend' $evil.failure 'evil: een code met tekens buiten [a-z0-9-] wordt onbekend, zodat de resultaatregel geldige JSON blijft'
+            $evilBody = $sections['evil']
+            Assert-True (-not $evilBody.Contains($guid) -and -not $evilBody.Contains($mail) -and -not $evilBody.Contains('jan.jansen')) 'evil: geen GUID, e-mailadres of gebruikersnaam'
+            Assert-True ($evilBody.Contains('<id>') -and $evilBody.Contains('<upn>') -and $evilBody.Contains('<user>')) 'evil: wel de plaatsvervangers'
+            $logLine = @($evilBody -split "`r?`n" | Where-Object { $_ -match '^LOGBOEK ' })[0]
+            Assert-True ($logLine.Length -le 208 -and $logLine.EndsWith('...')) 'evil: een regel van het logboek is ingekort'
+            Assert-True ($evilBody.Contains('teken ?')) 'evil: een teken buiten ASCII is een vraagteken'
+            Assert-True ($normal.StdOut -cmatch '\A[\x20-\x7e\r\n]+\z') 'alle uitvoer van de VM is ASCII'
         }
     }
 }

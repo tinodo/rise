@@ -11,11 +11,13 @@ Set-StrictMode -Version Latest
 #      az heeft er zelf geen; zo kan een run nooit meer uren op een VM blijven wachten.
 #   2. Het veiligheidsnet (alleen met postBuild.safetyNetMinutes): vlak na de VM-agent, en voor de extensie van de Entra-join, zet de pipeline met Run Command een
 #      eenmalige taak op de test-VM (runcommand\Install-SafetyNet.ps1 en SafetyNet.ps1). Die taak schrijft N minuten later wat er op de VM te zien is naar
-#      C:\RISE\state\safetynet.txt en herstelt daarna de verbinding (de standaard voor uitgaand verkeer op Allow), zodat de pipeline kan lezen. Tot N + 10 minuten na de
-#      installatie verdraagt de pipeline een VM die niet antwoordt (de wachtlus telt die tijd niet mee en wacht met goedkope leesaanroepen van de instance view op de
-#      agent in plaats van met Run Commands die minuten duren), en daarna leest ze het bestand. Is de eerste start klaar voor het net afgaat, dan haalt de pipeline het
-#      net weg (Disarm-SafetyNet.ps1): een net dat later afgaat, zou de firewall veranderen van een VM die nog wordt getest. Een net dat WEL afging, maakt de VM niet
-#      meer representatief: de test van de versie telt dan nooit als geslaagd.
+#      C:\RISE\state\safetynet.txt en stelt dan vast of de VM-agent gezond is (WaAppAgent.log van de laatste 3 minuten). Een GEZONDE agent: het net doet niets aan de
+#      firewall (de test ziet de echte eindstand van het image en telt gewoon mee). Een ONGEZONDE agent: het herstelt de verbinding (de standaard voor uitgaand verkeer op
+#      Allow), zodat de pipeline kan lezen. Tot N + 10 minuten na de installatie verdraagt de pipeline een VM die niet antwoordt (de wachtlus telt die tijd niet mee en
+#      wacht met goedkope leesaanroepen van de instance view op de agent in plaats van met Run Commands die minuten duren), en daarna leest ze het bestand. Is de eerste start
+#      klaar voor het net afgaat, dan haalt de pipeline het net weg (Disarm-SafetyNet.ps1): een net dat later afgaat, zou de firewall veranderen van een VM die nog wordt
+#      getest. Een net dat WEL afging en de verbinding herstelde (of waarvan niet vast te stellen is wat het deed), maakt de VM niet meer representatief: de test van de
+#      versie telt dan nooit als geslaagd; een net dat afging en niets deed, laat de uitkomst zoals ze is.
 # Het net wijzigt alleen de wegwerp test-VM van de run. Assert-ExperimentTarget (FirstBootDiagnose.Lib.ps1) bewaakt dat: alleen de resource group van de run en een naam
 # vm-risetest-N. De orchestrator verwijdert de VM altijd, en de opruimstap van de run ruimt wat dan nog staat.
 
@@ -385,8 +387,44 @@ function New-SafetyNetState {
         DisarmDetail = ''
         DisarmAudit = ''
         Fired = $false
+        Decision = ''
+        Restored = $false
+        DecisionDetail = ''
         Read = $null
     }
+}
+
+# Wat het net besliste en deed, uit de regels van het bestand (SafetyNet.ps1): BESLUIT gezond met GEEN HERSTEL, of BESLUIT ongezond met HERSTEL ... Decision is 'gezond' (alleen
+# als het bestand ook klaar is, met EINDE, en er niets is hersteld), 'ongezond' (het net herstelde, of probeerde het) of 'onbekend' (geen besluit in het bestand, of een
+# bestand dat niet klaar is). Restored is waar als het net de standaard voor uitgaand verkeer probeerde te veranderen. Detail is de tekst na BESLUIT.
+function Get-SafetyNetDecision {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()]
+        [string[]] $FileLine = @(),
+
+        [bool] $Complete = $true
+    )
+
+    $healthy = $false
+    $unhealthy = $false
+    $detail = ''
+    foreach ($line in @($FileLine)) {
+        $match = [regex]::Match($line, '^BESLUIT (?<d>gezond|ongezond): (?<t>.*)$')
+        if (-not $match.Success) { continue }
+        $detail = $match.Groups['t'].Value
+        if ($match.Groups['d'].Value -eq 'gezond') { $healthy = $true } else { $unhealthy = $true }
+    }
+    $attempted = @($FileLine | Where-Object { $_ -match '^HERSTEL (Set-NetFirewallProfile|netsh advfirewall set) ' }).Count -gt 0
+    $untouched = @($FileLine | Where-Object { $_ -match '^GEEN HERSTEL de standaard voor uitgaand verkeer is niet veranderd' }).Count -gt 0
+    $decision = 'onbekend'
+    if ($healthy -and -not $unhealthy -and -not $attempted -and $untouched -and $Complete) {
+        $decision = 'gezond'
+    }
+    elseif ($unhealthy -or ($attempted -and -not $healthy)) {
+        $decision = 'ongezond'
+    }
+    return [pscustomobject]@{ Decision = $decision; Restored = $attempted; Detail = (Get-ShortText -Text $detail -MaxLength 400) }
 }
 
 # De regels van een script van het net voor de resultaatregel RISE-SAFETYNET {...}, en die regel zelf als object.
@@ -670,6 +708,10 @@ function Receive-VmSafetyNet {
             $read.Complete = ($first.Complete -and $next -ge $total)
             $read.Ok = $true
             $net.Fired = $true
+            $decision = Get-SafetyNetDecision -FileLine @($read.Lines) -Complete $read.Complete
+            $net.Decision = $decision.Decision
+            $net.Restored = $decision.Restored
+            $net.DecisionDetail = $decision.Detail
             if (-not $first.Complete) {
                 $read.Detail = "het bestand is niet afgesloten (geen EINDE) en al $($first.Age) seconden niet bijgewerkt: het script brak af; wat er staat, is wat het schreef"
             }
@@ -699,14 +741,18 @@ function Get-SafetyNetStatusText {
     if (-not $Net.Installed) { return 'niet geplaatst' }
     if ($Net.Fired) {
         $read = Get-OptionalProperty -InputObject $Net -Name 'Read'
-        if ($null -ne $read -and $read.Ok) { return 'afgegaan en gelezen' }
-        return 'afgegaan'
+        $gelezen = if ($null -ne $read -and $read.Ok) { 'afgegaan en gelezen' } else { 'afgegaan' }
+        switch ([string] (Get-OptionalProperty -InputObject $Net -Name 'Decision' -Default '')) {
+            'gezond' { return "${gelezen}: de agent was gezond en het net deed niets (de standaard voor uitgaand verkeer is niet veranderd; de test telt mee)" }
+            'ongezond' { return "${gelezen}: de agent was ongezond en het net zette de standaard voor uitgaand verkeer op Allow (de VM is niet representatief)" }
+            default { return "${gelezen}; niet vastgesteld of het net de verbinding herstelde (de VM is niet representatief)" }
+        }
     }
     if ($Net.Disarmed) { return 'weggehaald (de eerste start was klaar voor het afging)' }
     return 'geplaatst; niet vastgesteld of het afging'
 }
 
-# De vaste tekst bij een net dat afging, letterlijk zoals de opdracht hem vraagt: de VM is daarna niet representatief en dit bewijst het image niet.
+# De vaste tekst bij een net dat afging en de verbinding herstelde: de VM is daarna niet representatief en dit bewijst het image niet.
 function Get-SafetyNetNotice {
     [CmdletBinding()]
     param(
@@ -715,6 +761,42 @@ function Get-SafetyNetNotice {
     )
 
     return "de pipeline heeft na $Minutes minuten de standaard voor uitgaand verkeer op Allow gezet om te kunnen lezen; de VM is daarna NIET representatief; dit bewijst het image niet"
+}
+
+# De vaste tekst bij een net dat afging maar niets deed: de agent was gezond, dus de firewall is zoals het image ze zette en de test telt mee.
+function Get-SafetyNetNothingNotice {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int] $Minutes
+    )
+
+    return "het veiligheidsnet is na $Minutes minuten afgegaan maar deed niets: de VM-agent was gezond, dus de standaard voor uitgaand verkeer is niet veranderd en de VM is representatief; de test telt mee"
+}
+
+# Het probleem dat het net aan de uitkomst van een test-VM geeft, of een lege tekst. Een net dat afging en de agent gezond vond, deed niets en geeft geen probleem; elk ander
+# afgegaan net (de verbinding is hersteld, of niet vast te stellen wat het deed) maakt de VM niet representatief, en een net dat niet is weggehaald kan nog afgaan.
+function Get-SafetyNetProblem {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Net
+    )
+
+    if ($null -eq $Net -or -not $Net.Installed) {
+        return ''
+    }
+    if ($Net.Fired) {
+        switch ([string] (Get-OptionalProperty -InputObject $Net -Name 'Decision' -Default '')) {
+            'gezond' { return '' }
+            'ongezond' { return "Het veiligheidsnet is afgegaan, vond de VM-agent ongezond en heeft de verbinding hersteld: $(Get-SafetyNetNotice -Minutes $Net.Minutes)." }
+            default { return "Het veiligheidsnet is afgegaan, maar niet vastgesteld is of het de verbinding herstelde (het bestand is niet gelezen of bevat geen besluit): de VM is NIET representatief en dit bewijst het image niet." }
+        }
+    }
+    if (-not $Net.Disarmed) {
+        return "Het veiligheidsnet kon niet worden weggehaald ($($Net.DisarmDetail)): het kan nog afgaan en de VM verandert dan. De test is niet representatief."
+    }
+    return ''
 }
 
 # De regels van de sectie Veiligheidsnet (alleen test-VM) voor een test-VM. Leeg als er voor deze VM geen net was.
@@ -738,14 +820,26 @@ function Get-SafetyNetSectionLine {
         $lines.Add('')
         return @($lines)
     }
+    $decision = [string] (Get-OptionalProperty -InputObject $net -Name 'Decision' -Default '')
+    $decisionDetail = [string] (Get-OptionalProperty -InputObject $net -Name 'DecisionDetail' -Default '')
     if ($net.Fired) {
-        $lines.Add("**Let op: $(Get-SafetyNetNotice -Minutes $net.Minutes).** (veiligheidsnet op de test-VM, die daarna wordt verwijderd)")
+        switch ($decision) {
+            'gezond' {
+                $lines.Add("**$(Get-SafetyNetNothingNotice -Minutes $net.Minutes).** Besluit van het net: gezond ($decisionDetail). (veiligheidsnet op de test-VM, die daarna wordt verwijderd)")
+            }
+            'ongezond' {
+                $lines.Add("**Let op: het net vond de VM-agent ongezond ($decisionDetail) en herstelde de verbinding: $(Get-SafetyNetNotice -Minutes $net.Minutes).** (veiligheidsnet op de test-VM, die daarna wordt verwijderd)")
+            }
+            default {
+                $lines.Add("**Let op: het veiligheidsnet is afgegaan, maar niet vastgesteld is of het de verbinding herstelde: het bestand is niet gelezen of bevat geen besluit. Als het de agent ongezond vond, staat de standaard voor uitgaand verkeer op Allow; de VM is dan NIET representatief en dit bewijst het image niet.** (veiligheidsnet op de test-VM, die daarna wordt verwijderd)")
+            }
+        }
     }
     elseif ($net.Disarmed) {
         $lines.Add("Het veiligheidsnet ging niet af: de eerste start was klaar na $([int] ($net.DisarmedUtc - $net.InstalledUtc).TotalMinutes) minuten (het net was ingesteld op $($net.Minutes) minuten) en de pipeline haalde het weg. De VM is niet aangepast, behalve dat de controle op mislukte verbindingen kort aan stond$(if ($net.DisarmAudit -eq 'restored') { ' en is teruggezet' } else { '' }). (veiligheidsnet op de test-VM, die daarna wordt verwijderd)")
     }
     else {
-        $lines.Add("Het veiligheidsnet stond klaar ($($net.Minutes) minuten) maar niet vastgesteld is of het afging: $(if ($net.DisarmDetail) { 'het weghalen mislukte (' + $net.DisarmDetail + '); ' } else { '' })de pipeline las het bestand niet. Als het afging, is de VM NIET representatief: de standaard voor uitgaand verkeer staat dan op Allow en dit bewijst het image niet. (veiligheidsnet op de test-VM, die daarna wordt verwijderd)")
+        $lines.Add("Het veiligheidsnet stond klaar ($($net.Minutes) minuten) maar niet vastgesteld is of het afging: $(if ($net.DisarmDetail) { 'het weghalen mislukte (' + $net.DisarmDetail + '); ' } else { '' })de pipeline las het bestand niet. Als het afging en de agent ongezond vond, heeft het de standaard voor uitgaand verkeer op Allow gezet en is de VM NIET representatief; dit bewijst het image niet. Vond het de agent gezond, dan deed het niets. (veiligheidsnet op de test-VM, die daarna wordt verwijderd)")
     }
     $lines.Add('')
     $audit = switch ([string] $net.Audit) {
@@ -754,7 +848,7 @@ function Get-SafetyNetSectionLine {
         'failed' { 'de controle op mislukte verbindingen kon niet worden aangezet (dan zijn er geen gebeurtenissen 5157)' }
         default { 'de controle op mislukte verbindingen was niet te lezen (alleen Engelse tekst van auditpol wordt herkend) en is niet aangezet' }
     }
-    $lines.Add("- Geplaatst na de VM-agent en voor de extensie van de Entra-join, in $($net.InstallSeconds) seconden; gaat af $($net.Minutes) minuten later, met een tweede taak 4 minuten daarna die alleen herstelt als het verzamelen blijft hangen ($(if ($net.RestoreTask) { 'geplaatst' } else { 'NIET geplaatst' })); $audit.")
+    $lines.Add("- Geplaatst na de VM-agent en voor de extensie van de Entra-join, in $($net.InstallSeconds) seconden; gaat af $($net.Minutes) minuten later, met een tweede taak 4 minuten daarna die het besluit alleen neemt als het verzamelen blijft hangen ($(if ($net.RestoreTask) { 'geplaatst' } else { 'NIET geplaatst' })); $audit. Het net herstelt de verbinding alleen als de VM-agent ongezond is (WaAppAgent.log van de laatste 3 minuten: een regel met 'forbidden by its access permissions' of 'Unable to retrieve the Fabric goal state', een agent die niet meer logt of een heartbeat ouder dan 5 minuten); is hij gezond, dan doet het niets aan de firewall. Het kijkt een keer.")
     $read = Get-OptionalProperty -InputObject $net -Name 'Read'
     if ($null -ne $reach) {
         foreach ($episode in @($reach.Episodes)) {
@@ -776,8 +870,8 @@ function Get-SafetyNetSectionLine {
     }
     else {
         $lines.Add("- Het bestand safetynet.txt is gelezen: $(@($read.Lines).Count) regels in $($read.Parts) stuk(ken), $($read.Seconds) seconden$(if ($read.Detail) { '; ' + $read.Detail } else { '' }). Alles is ruw en afgekapt; ID's, namen van gebruikers en e-mailadressen zijn gemaskeerd.")
-        # Kwam de agent terug nadat het uitgaande verkeer weer op Allow stond? De pipeline mat de onderbreking zelf: wanneer de instance view weer Ready meldde en wanneer
-        # Run Command weer antwoordde. De zin zegt wat er gemeten is en wat daaruit is afgeleid.
+        # Wat gebeurde er na het besluit? Bij een gezonde agent niets; bij een ongezonde: kwam de agent terug nadat het uitgaande verkeer weer op Allow stond? De pipeline mat de
+        # onderbreking zelf: wanneer de instance view weer Ready meldde en wanneer Run Command weer antwoordde. De zin zegt wat er gemeten is en wat daaruit is afgeleid.
         foreach ($line in @(Get-SafetyNetReturnLine -Net $net -Reach $reach -FileLine @($read.Lines))) { $lines.Add($line) }
         $key = @(Get-SafetyNetKeyLine -FileLine @($read.Lines))
         if ($key.Count -gt 0) {
@@ -811,7 +905,7 @@ function Get-SafetyNetKeyLine {
     $key = [System.Collections.Generic.List[string]]::new()
     $blocked = 0
     foreach ($line in @($FileLine)) {
-        if ($line -match '^(SIDTYPE |REGELS rise-|REGEL |DIENST |PROFIEL |APPLY-PROFILE (firewall|stap|het laatst)|WAAPPAGENT (regels|laatste (daarvan|heartbeat))|HERSTEL |EINDE )') {
+        if ($line -match '^(SIDTYPE |REGELS rise-|REGEL |DIENST |PROFIEL |APPLY-PROFILE (firewall|stap|het laatst)|WAAPPAGENT (regels|laatste (daarvan|heartbeat))|BESLUIT |GEEN HERSTEL |HERSTEL |OPRUIMEN |EINDE )') {
             $key.Add($line)
         }
         elseif ($line -match '^BLOKKADES? ') {
@@ -823,7 +917,8 @@ function Get-SafetyNetKeyLine {
 }
 
 # Kwam de agent terug na het herstel? Alleen wat de pipeline zelf mat (de onderbreking van de agent) en wat de VM schreef (het herstel); de afleiding is als zodanig
-# genoemd. Zonder gemeten onderbreking staat er alleen dat die er niet was.
+# genoemd. Zonder gemeten onderbreking staat er alleen dat die er niet was. Vond het net de agent gezond, dan was er geen herstel: dan staat er alleen dat besluit, en een
+# waarschuwing als de pipeline de VM tegelijk niet kon bereiken (dan klopt het oordeel van het net niet met wat Run Command meet).
 function Get-SafetyNetReturnLine {
     [CmdletBinding()]
     param(
@@ -845,6 +940,14 @@ function Get-SafetyNetReturnLine {
         if ($match.Success) { $vmEnd = $match.Groups[1].Value }
     }
     $when = $(if ($vmEnd) { " (volgens de VM was het net klaar om $vmEnd)" } else { '' })
+    if ((Get-SafetyNetDecision -FileLine @($FileLine)).Decision -eq 'gezond') {
+        $result = [System.Collections.Generic.List[string]]::new()
+        $result.Add("- Besluit van het net: de VM-agent was gezond, dus er is niets hersteld: de standaard voor uitgaand verkeer is zoals het image ze zette$when. De profielen zoals het net ze toen las, staan bij de kernregels (GEEN HERSTEL profielen nu).")
+        if ($null -ne $Reach -and $null -ne $Reach.Since) {
+            $result.Add("- LET OP: de pipeline kon de VM niet meer bereiken sinds $(Format-UtcStamp -Time $Reach.Since), hoewel het net de agent gezond vond. Het oordeel van het net (WaAppAgent.log) klopt dan niet met wat Run Command meet; laatste agentstatus uit de instance view: $($Reach.LastAgentText).")
+        }
+        return @($result)
+    }
     if (-not $restored) {
         return @("- VM-agent na het herstel: het herstel van de verbinding is niet gelukt volgens het bestand$when; er valt niets te zeggen over de terugkeer van de agent.")
     }

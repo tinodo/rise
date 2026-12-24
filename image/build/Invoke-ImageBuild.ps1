@@ -212,7 +212,7 @@ function Invoke-ImageBuildPreflight {
     }
     if ([int] $postBuild.SafetyNetMinutes -gt 0) {
         if ($postBuild.Enabled) {
-            Write-SafeLine "Veiligheidsnet (alleen test-VM): aan (postBuild.safetyNetMinutes = $($postBuild.SafetyNetMinutes)). Elke test-VM krijgt een eenmalige taak die na $($postBuild.SafetyNetMinutes) minuten de toestand van firewall en agent in C:\RISE\state\safetynet.txt schrijft en daarna de standaard voor uitgaand verkeer op Allow zet; de VM is dan NIET representatief en de test telt niet als geslaagd. Slaagt de eerste start, dan haalt de pipeline het net weg. De pipeline wacht op een onbereikbare VM tot $($postBuild.SafetyNetMinutes + $script:SafetyNetGraceMinutes) minuten na het plaatsen van het net."
+            Write-SafeLine "Veiligheidsnet (alleen test-VM): aan (postBuild.safetyNetMinutes = $($postBuild.SafetyNetMinutes)). Elke test-VM krijgt een eenmalige taak die na $($postBuild.SafetyNetMinutes) minuten de toestand van firewall en agent in C:\RISE\state\safetynet.txt schrijft en dan vaststelt of de VM-agent gezond is: is hij gezond, dan doet het net niets aan de firewall en telt de test gewoon mee; is hij ongezond, dan zet het de standaard voor uitgaand verkeer op Allow en is de VM NIET representatief en telt de test niet als geslaagd. Slaagt de eerste start, dan haalt de pipeline het net weg. De pipeline wacht op een onbereikbare VM tot $($postBuild.SafetyNetMinutes + $script:SafetyNetGraceMinutes) minuten na het plaatsen van het net."
         }
         else {
             Write-SafeLine "Waarschuwing: postBuild.safetyNetMinutes is $($postBuild.SafetyNetMinutes), maar de tests na de build staan uit (postBuild.enabled): er komt geen test-VM en dus ook geen veiligheidsnet."
@@ -551,6 +551,14 @@ function New-BuildSummaryLine {
         $lines.Add('')
         foreach ($line in @($Facts.TestLines)) { $lines.Add($line) }
     }
+    # Wat de eerste start met de firewall deed (FirstBootFirewall.Lib.ps1): de reden uit first-boot.json en of de zelfcontrole van de transactie liep, per test-VM.
+    $firewallLines = @(Get-OptionalProperty -InputObject $Facts -Name 'FirewallLines' -Default @())
+    if ($firewallLines.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Firewall bij de eerste start')
+        $lines.Add('')
+        foreach ($line in $firewallLines) { $lines.Add($line) }
+    }
     # De diagnose van een eerste start die niet klaar kwam (FirstBootDiagnose.Lib.ps1): per test-VM een korte regel of de volledige diagnose.
     $diagnoseLines = @(Get-OptionalProperty -InputObject $Facts -Name 'DiagnoseLines' -Default @())
     if ($diagnoseLines.Count -gt 0) {
@@ -654,6 +662,7 @@ function Invoke-ImageBuildAzure {
         TestLines = @()
         DiagnoseLines = @()
         SafetyNetLines = @()
+        FirewallLines = @()
         Warnings = @()
         Error = ''
     }
@@ -743,6 +752,7 @@ function Invoke-ImageBuildAzure {
             $facts.TestLines = @(Get-OptionalProperty -InputObject $hook -Name 'Lines' -Default @())
             $facts.DiagnoseLines = @(Get-OptionalProperty -InputObject $hook -Name 'DiagnoseLines' -Default @())
             $facts.SafetyNetLines = @(Get-OptionalProperty -InputObject $hook -Name 'SafetyNetLines' -Default @())
+            $facts.FirewallLines = @(Get-OptionalProperty -InputObject $hook -Name 'FirewallLines' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
                 throw 'De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.'
             }

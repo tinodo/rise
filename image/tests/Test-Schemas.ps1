@@ -169,7 +169,7 @@ Invoke-ImageTest -Name 'Configuratie: postBuild.payloadOverlay is een boolean en
     }
 }
 
-Invoke-ImageTest -Name 'Configuratie: postBuild.safetyNetMinutes is een geheel getal van 0 tot en met 30 en alleen de configuraties voor mode test zetten het net aan' -Action {
+Invoke-ImageTest -Name 'Configuratie: postBuild.safetyNetMinutes is een geheel getal van 0 tot en met 30; de configuraties voor mode test en de smoke-bouw zetten het net aan' -Action {
     $config = Copy-Deep (Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'config\rise-smoke-test.json') -Raw | ConvertFrom-Json)
     Assert-Equal 12 ([int] $config.postBuild.safetyNetMinutes) 'rise-smoke-test.json heeft 12 minuten'
     Assert-True (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json') '12 is geldig'
@@ -185,11 +185,11 @@ Invoke-ImageTest -Name 'Configuratie: postBuild.safetyNetMinutes is een geheel g
         $config.postBuild.safetyNetMinutes = $bad
         Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) "geen geheel getal: $(ConvertTo-Json -InputObject $bad -Compress)"
     }
-    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
+    foreach ($name in 'rise-test.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
         Assert-True ($null -eq $json.postBuild.PSObject.Properties['safetyNetMinutes']) "het veiligheidsnet staat niet aan in $name"
     }
-    foreach ($name in 'rise-smoke-test.json', 'rise-smoke-test-overlay.json') {
+    foreach ($name in 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json') {
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
         Assert-Equal 12 ([int] $json.postBuild.safetyNetMinutes) "het veiligheidsnet staat op 12 minuten in $name"
     }

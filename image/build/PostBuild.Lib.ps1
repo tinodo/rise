@@ -4,6 +4,8 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'FirstBootDiagnose.Lib.ps1')
 . (Join-Path $PSScriptRoot 'PayloadOverlay.Lib.ps1')
 . (Join-Path $PSScriptRoot 'SafetyNet.Lib.ps1')
+. (Join-Path $PSScriptRoot 'AcceptanceRun.Lib.ps1')
+. (Join-Path $PSScriptRoot 'FirstBootFirewall.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -14,7 +16,6 @@ $script:RunCommandCounter = 0
 $script:ProbeSchemaFile = Join-Path $script:ImageBuildImageRoot 'schemas\probe.schema.json'
 $script:AcceptanceSchemaFile = Join-Path $script:ImageBuildImageRoot 'schemas\acceptance-result.schema.json'
 $script:ProbeScript = 'C:\RISE\probe.ps1'
-$script:AcceptanceScript = 'C:\RISE\bin\acceptance.ps1'
 $script:AcceptanceOutcomes = @('blocked', 'allowed', 'absent', 'error')
 
 # Run Command geeft hoogstens 4096 bytes terug. Een stuk van het bewijs is daarom hoogstens 3000 tekens.
@@ -382,7 +383,8 @@ function Wait-ProbeResult {
 # --- De aanvalstest ---
 
 # Het resultaat volgt acceptance-result.schema.json (dat schrijft de eigenaar van de VM-kant). Daarnaast controleert deze functie de
-# verplichte velden zelf. Een afgekapt, ontbrekend of ongeldig resultaat is niet geldig.
+# verplichte velden zelf. Een afgekapt, ontbrekend of ongeldig resultaat is niet geldig. Is de tekst het PLAN van acceptance.ps1 (het script zonder -Apply), dan zegt de
+# melding dat: de aanvallen zijn dan niet gedraaid.
 function ConvertFrom-AcceptanceOutput {
     [CmdletBinding()]
     param(
@@ -390,9 +392,17 @@ function ConvertFrom-AcceptanceOutput {
         [string] $Text
     )
 
+    $trimmed = ([string] $Text).Trim()
+    if ($trimmed.Length -eq 0) {
+        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = 'de aanvalstest gaf geen uitvoer'; Shape = (Get-OutputShape -Text $Text) }
+    }
+    if ($trimmed -match '^Plan voor acceptance\.ps1\b') {
+        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = 'de uitvoer van de aanvalstest is het PLAN van acceptance.ps1: het script is zonder -Apply gestart, dus er is geen enkele aanval uitgevoerd'; Shape = (Get-OutputShape -Text $Text) }
+    }
     $json = Get-JsonDocumentText -Text $Text
     if ($null -eq $json) {
-        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = 'de uitvoer van de aanvalstest bevat geen JSON-document'; Shape = (Get-OutputShape -Text $Text) }
+        $why = if ($trimmed.StartsWith('{')) { 'de uitvoer van de aanvalstest begint als een JSON-document maar is afgekapt (er staat geen sluitende accolade in)' } else { 'de uitvoer van de aanvalstest bevat geen JSON-document' }
+        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = $why; Shape = (Get-OutputShape -Text $Text) }
     }
     $problem = ''
     if (Test-Path -LiteralPath $script:AcceptanceSchemaFile -PathType Leaf) {
@@ -442,14 +452,14 @@ function Invoke-AcceptanceRun {
         [object] $Session
     )
 
-    $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -ScriptText $script:AcceptanceScript `
-        -WorkDirectory $Session.WorkDirectory -Description 'aanvalstest uitvoeren'
-    if (-not $run.Success) {
-        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = "Run Command gaf geen antwoord: $($run.Detail)" }
+    $received = Receive-VmAcceptanceResult -Session $Session
+    if (-not $received.Ok) {
+        return [pscustomobject]@{ Valid = $false; Result = $null; Problem = [string] $received.Problem }
     }
-    $parsed = ConvertFrom-AcceptanceOutput -Text $run.StdOut
+    $parsed = ConvertFrom-AcceptanceOutput -Text $received.Text
     if (-not $parsed.Valid) {
-        $detail = "$($parsed.Problem) (uitvoer: $($parsed.Shape); foutuitvoer: $(Get-OutputShape -Text $run.StdErr); de tekst zelf wordt niet getoond)"
+        $scriptError = if ($received.Header.Error) { "; het script meldde een fout: $(Get-ShortText -Text (ConvertTo-SafeText -Text $received.Header.Error) -MaxLength 160)" } else { '' }
+        $detail = "$($parsed.Problem) (uitvoer: $($parsed.Shape), in $($received.Chunks) stuk(ken) volledig ontvangen: lengte en controlesom kloppen; afsluitcode van acceptance.ps1: $($received.Header.ExitCode); de tekst zelf wordt niet getoond)$scriptError"
         return [pscustomobject]@{ Valid = $false; Result = $null; Problem = $detail }
     }
     return [pscustomobject]@{ Valid = $true; Result = $parsed.Result; Problem = '' }
@@ -1550,6 +1560,12 @@ function Get-EntraJoinSectionLine {
 
 # enforced: de probe moet ready zijn en de aanvalstest moet slagen. audit: er blokkeert niets, dus slaagt de VM als de stappen
 # draaiden en de uitkomst geldig is; de redenen van de probe en de aanvallen die niet geblokkeerd zijn, worden gemeld.
+# De probe weet niet welke modus de build vroeg: ze leest de beleidsbestanden zoals ze geladen zijn en meldt appcontrol-allow-not-enforced en appcontrol-deny-not-enforced zodra
+# een basisbeleid niet in de modus enforced staat. Dat is in de auditronde (appControl.mode audit) per definitie zo: een auditbeleid is niet gehandhaafd. Het oordeel hangt daarom
+# van de modus af: in audit zijn die twee redenen verwacht en geen fout, in enforced zijn ze een fout. Elke andere reden in audit blijft een melding (een waarschuwing).
+$script:AuditExpectedProbeReasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced')
+$script:AuditNotEnforcedNote = 'audit: niet gehandhaafd, zoals gevraagd'
+
 function Get-TestVmVerdict {
     [CmdletBinding()]
     param(
@@ -1575,6 +1591,7 @@ function Get-TestVmVerdict {
     else {
         $reasons = @($Probe.reasons)
         $reasonText = if ($reasons.Count -gt 0) { $reasons -join ', ' } else { 'geen' }
+        $modeReasons = @($reasons | Where-Object { $script:AuditExpectedProbeReasons -contains $_ })
         if ($reasons -contains 'first-boot-incomplete') {
             $problems.Add('De eerste start is niet klaar.')
         }
@@ -1586,7 +1603,14 @@ function Get-TestVmVerdict {
             $problems.Add("De probe meldt imageversie $reported, maar de build maakte $ImageVersion.")
         }
         if ($Mode -eq 'enforced' -and $Probe.ready -ne $true) {
-            $problems.Add("De probe zegt niet ready. Redenen: $reasonText.")
+            $tail = if ($modeReasons.Count -gt 0) { " $($modeReasons -join ' en ') betekent dat het beleid van de applicatiecontrole niet gehandhaafd is, terwijl appControl.mode enforced vraagt." } else { '' }
+            $problems.Add("De probe zegt niet ready. Redenen: $reasonText.$tail")
+        }
+        if ($Mode -eq 'audit') {
+            $unexplained = @($reasons | Where-Object { $script:AuditExpectedProbeReasons -notcontains $_ -and $_ -ne 'first-boot-incomplete' })
+            if ($unexplained.Count -gt 0) {
+                $warnings.Add("De probe meldt in de auditronde redenen die niet uit de modus volgen: $($unexplained -join ', '). Alleen $($script:AuditExpectedProbeReasons -join ' en ') zijn in audit verwacht ($($script:AuditNotEnforcedNote)).")
+            }
         }
     }
     if ($null -eq $Acceptance) {
@@ -1658,6 +1682,15 @@ function Format-TestVmLine {
     if ($null -ne $Result.Probe) {
         $reasons = @($Result.Probe.reasons)
         $lines.Add("  - Probe: ready=$(([string] $Result.Probe.ready).ToLowerInvariant()); imageversie $(if ($Result.Probe.imageVersion) { $Result.Probe.imageVersion } else { '(leeg)' }); Windows-build $(if ($Result.Probe.windowsBuild) { $Result.Probe.windowsBuild } else { '(leeg)' }); redenen: $(if ($reasons.Count -gt 0) { $reasons -join ', ' } else { 'geen' })")
+        $modeReasons = @($reasons | Where-Object { $script:AuditExpectedProbeReasons -contains $_ })
+        if ($modeReasons.Count -gt 0) {
+            if ($Mode -eq 'audit') {
+                $lines.Add("  - Redenen van de probe die bij de modus horen ($($modeReasons -join ', ')): $($script:AuditNotEnforcedNote) (appControl.mode is audit); dat is verwacht en geen fout.")
+            }
+            else {
+                $lines.Add("  - Redenen van de probe die bij de modus horen ($($modeReasons -join ', ')): FOUT: appControl.mode is enforced, dus het beleid van de applicatiecontrole had gehandhaafd moeten zijn.")
+            }
+        }
     }
     if ($null -ne $Result.Acceptance) {
         $counts = @{ blocked = 0; allowed = 0; absent = 0; error = 0 }
@@ -1684,6 +1717,10 @@ function Format-TestVmLine {
     if ($Result.FirstBootState) {
         $lines.Add('  - Staat van de eerste start op de VM:')
         foreach ($line in @($Result.FirstBootState)) { $lines.Add("    - $line") }
+    }
+    $firewall = Get-OptionalProperty -InputObject $Result -Name 'Firewall'
+    if ($null -ne $firewall) {
+        $lines.Add("  - Firewall bij de eerste start: $(Get-FirstBootFirewallStatusText -Firewall $firewall); zie de sectie 'Firewall bij de eerste start' hieronder.")
     }
     $safetyNet = Get-OptionalProperty -InputObject $Result -Name 'SafetyNet'
     if ($null -ne $safetyNet) {

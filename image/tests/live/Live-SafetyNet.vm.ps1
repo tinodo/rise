@@ -11,13 +11,19 @@ Assert-LiveEnvironment
 #      auditpol de subcategorie Filtering Platform Connection op failure; het weghalen haalt de taken en het script weg en zet de instelling terug. Een tijdelijke map in plaats
 #      van C:\RISE\state en een tijdelijke taaknaam; in finally gaan de taken weg en wordt de instelling van auditpol hersteld.
 #   2. Het net zelf draait met alle echte bronnen (firewallprofielen en -regels, sc.exe qsidtype, Security en AppLocker, diensten, een nagemaakte WaAppAgent.log en
-#      apply-profile.log in de tijdelijke map) en voert ook het herstel echt uit (Set-NetFirewallProfile met de standaard voor uitgaand verkeer op Allow). Dat is op deze
-#      wegwerp-runner onschadelijk: de standaard staat er al op Allow en het inkomende beleid verandert niet. Elk van de twee manieren draait in FullLanguage en in een proces dat
-#      zichzelf in Constrained Language Mode zet (de gehandhaafde ronde van de test-VM laat Run Command daarin draaien; WDAC zelf is hier niet te proeven). In die taalmodus laadt
-#      NetSecurity niet: dan zijn netsh advfirewall, reg.exe en schtasks.exe de terugval, ook voor het herstel.
+#      apply-profile.log in de tijdelijke map). Het net stelt eerst vast of de VM-agent gezond is en herstelt de verbinding alleen als hij dat niet is: de toets draait twee
+#      scenario's, een log met een geweigerde verbinding in de laatste minuten (ongezond: het herstel gebeurt echt, Set-NetFirewallProfile met de standaard voor uitgaand
+#      verkeer op Allow; op deze wegwerp-runner onschadelijk, want de standaard staat er al op Allow en het inkomende beleid verandert niet) en een log met alleen een verse
+#      heartbeat (gezond: er komt GEEN herstel). De tijden in de nagemaakte logs zijn die van nu, want de agent beoordeelt de laatste minuten. Elk scenario draait in FullLanguage
+#      en in een proces dat zichzelf in Constrained Language Mode zet (de gehandhaafde ronde van de test-VM laat Run Command daarin draaien; WDAC zelf is hier niet te proeven); de
+#      twee vormen van de tijd in WaAppAgent.log komen aan bod. In die taalmodus laadt NetSecurity niet: dan zijn netsh advfirewall, reg.exe en schtasks.exe de terugval, ook voor
+#      het herstel.
+#   3. Het besluit met de echte WaAppAgent.log van de runner (alleen lezen): wat de runner meldt staat in regels METING, ook de leeftijd van de nieuwste regel en de afstand tussen
+#      de heartbeats; dat is de meting die de grenzen van het besluit (3 minuten, 5 minuten) onderbouwt, op een Azure-VM van GitHub en niet op de test-VM.
 #
 # Wat de runner zelf bepaalt (hoeveel regels, welke diensten, of Security 5157 gebeurtenissen heeft) staat in regels METING en laat de toets niet mislukken. Een afwijkende
-# structuur van het bestand, een teken buiten ASCII, een GUID, een ontbrekend EINDE, een herstel dat niet slaagt en taken die blijven staan laten hem wel mislukken.
+# structuur van het bestand, een teken buiten ASCII, een GUID, een ontbrekend EINDE, een herstel dat niet slaagt (of juist wel gebeurt bij een gezonde agent) en taken die
+# blijven staan laten hem wel mislukken.
 $imageRoot = Get-ImageRoot
 $runcommand = Join-Path $imageRoot 'build\runcommand'
 $netScript = Join-Path $runcommand 'SafetyNet.ps1'
@@ -79,6 +85,21 @@ function Set-LiveAudit {
     $failure = if ($Setting -in 'Failure', 'Success and Failure') { 'enable' } else { 'disable' }
     $exe = Join-Path $env:SystemRoot 'System32\auditpol.exe'
     & $exe /set ('/subcategory:' + $auditGuid) ('/success:' + $success) ('/failure:' + $failure) 2>&1 | Out-Null
+}
+
+# Een nagemaakte WaAppAgent.log met de tijden van nu (de agent beoordeelt de laatste minuten): een heartbeat van een minuut geleden en een van seconden geleden en, bij het scenario
+# ongezond, een geweigerde verbinding van seconden geleden. Iso kiest de vorm van de tijd: ISO 8601 in UTC (zo schrijft de agent op de runner) of de oudere vorm in lokale tijd.
+function New-FakeAgentLog {
+    param([Parameter(Mandatory)] [string] $Scenario, [Parameter(Mandatory)] [bool] $Iso)
+    $culture = [System.Globalization.CultureInfo]::InvariantCulture
+    $stamp = {
+        param([int] $SecondsAgo)
+        if ($Iso) { return '[0000001A] ' + (Get-Date).ToUniversalTime().AddSeconds(-1 * $SecondsAgo).ToString('yyyy-MM-ddTHH:mm:ss.ffZ', $culture) }
+        return '[0000001A] [' + (Get-Date).AddSeconds(-1 * $SecondsAgo).ToString('MM/dd/yyyy HH:mm:ss.ff', $culture) + ']'
+    }
+    $lines = @(((& $stamp 65) + ' [INFO] Heartbeat: sent'), ((& $stamp 5) + ' [INFO] Heartbeat: sent'))
+    if ($Scenario -eq 'ongezond') { $lines += ((& $stamp 4) + ' [ERROR] An attempt was made to access a socket in a way forbidden by its access permissions 168.63.129.16:80') }
+    return $lines
 }
 
 Invoke-ImageTest -Name 'Live: Install-SafetyNet.ps1 registreert twee echte eenmalige taken en zet de controle op mislukte verbindingen aan; Disarm-SafetyNet.ps1 haalt alles weg en zet de instelling terug' -Action {
@@ -168,17 +189,23 @@ Invoke-ImageTest -Name 'Live: Install-SafetyNet.ps1 registreert twee echte eenma
     }
 }
 
-Invoke-ImageTest -Name 'Live: SafetyNet.ps1 draait met alle echte bronnen en het echte herstel, in FullLanguage en in Constrained Language Mode (met netsh, het register en schtasks.exe als terugval)' -Action {
+Invoke-ImageTest -Name 'Live: SafetyNet.ps1 draait met alle echte bronnen: bij een ongezonde agent herstelt het echt, bij een gezonde agent doet het niets, in FullLanguage en in Constrained Language Mode (met netsh, het register en schtasks.exe als terugval)' -Action {
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-live-net-run-' + [guid]::NewGuid().ToString('N'))
     $taskName = 'RISE-live-net-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
     try {
         New-Item -ItemType Directory -Path $work -Force | Out-Null
-        foreach ($mode in 'FullLanguage', 'ConstrainedLanguage') {
-            $root = Join-Path $work $mode
+        $cases = @(
+            @{ Scenario = 'ongezond'; Mode = 'FullLanguage' }, @{ Scenario = 'ongezond'; Mode = 'ConstrainedLanguage' },
+            @{ Scenario = 'gezond'; Mode = 'FullLanguage' }, @{ Scenario = 'gezond'; Mode = 'ConstrainedLanguage' })
+        foreach ($case in $cases) {
+            $scenario = [string] $case.Scenario
+            $clm = ($case.Mode -eq 'ConstrainedLanguage')
+            $mode = $scenario + '/' + $case.Mode
+            $root = Join-Path $work ($scenario + '-' + $case.Mode)
             $state = Join-Path $root 'state'
             foreach ($folder in 'state', 'logs') { New-Item -ItemType Directory -Path (Join-Path $root $folder) -Force | Out-Null }
             $agentLog = Join-Path $root 'WaAppAgent.log'
-            Set-Content -LiteralPath $agentLog -Value @('[00000011] [12/24/2026 09:03:01.55] [INFO] Heartbeat: sent', '[00000010] [12/24/2026 09:08:59.12] [ERROR] An attempt was made to access a socket in a way forbidden by its access permissions 168.63.129.16:80') -Encoding Ascii
+            Set-Content -LiteralPath $agentLog -Value (New-FakeAgentLog -Scenario $scenario -Iso (-not $clm)) -Encoding Ascii
             Set-Content -LiteralPath (Join-Path $root 'logs\apply-profile.log') -Value @('2026-12-24T09:07:00Z start', '2026-12-24T09:08:00Z firewall toegepast: 31 stappen') -Encoding Ascii
             $driver = @(
                 '$ErrorActionPreference = ''Stop''',
@@ -190,7 +217,7 @@ Invoke-ImageTest -Name 'Live: SafetyNet.ps1 draait met alle echte bronnen en het
                 ('& ''' + $netScript + ''' -Minutes 12')
             ) -join "`n"
             $started = Get-Date
-            $child = Invoke-LiveChild -DriverText $driver -Directory $work -ConstrainedLanguage ($mode -eq 'ConstrainedLanguage') -TimeoutSeconds 300
+            $child = Invoke-LiveChild -DriverText $driver -Directory $work -ConstrainedLanguage $clm -TimeoutSeconds 300
             $seconds = [int] ((Get-Date) - $started).TotalSeconds
             ('METING: het net in ' + $mode + ' duurde ' + $seconds + ' seconden; afsluitcode ' + $child.ExitCode) | Out-Host
             Assert-Equal 0 $child.ExitCode ("het kindproces slaagt ($mode): " + $child.Error)
@@ -199,10 +226,10 @@ Invoke-ImageTest -Name 'Live: SafetyNet.ps1 draait met alle echte bronnen en het
             Assert-True (Test-Path -LiteralPath $file) "$mode : het bestand bestaat"
             $lines = @(Get-Content -LiteralPath $file)
             ('METING: ' + $mode + ': ' + $lines.Count + ' regels in safetynet.txt') | Out-Host
-            foreach ($line in @($lines | Where-Object { $_ -match '^(PROFIEL|PROFIELEN|REGELS|REGEL |SIDTYPE|BLOKKADES|APPLOCKER|DIENST|WAAPPAGENT|APPLY-PROFILE (firewall|stap|het laatst)|HERSTEL|EINDE)' })) {
+            foreach ($line in @($lines | Where-Object { $_ -match '^(PROFIEL|PROFIELEN|REGELS|REGEL |SIDTYPE|BLOKKADES|APPLOCKER|DIENST|WAAPPAGENT|APPLY-PROFILE (firewall|stap|het laatst)|BESLUIT|GEEN HERSTEL|HERSTEL|OPRUIMEN|EINDE)' })) {
                 ('METING: ' + $mode + ' > ' + $line) | Out-Host
             }
-            Assert-True ($lines.Count -le 275) "$mode : hoogstens ongeveer 260 regels ($($lines.Count))"
+            Assert-True ($lines.Count -le 290) "$mode : hoogstens ongeveer 260 regels en de regels van het besluit en het slot ($($lines.Count))"
             Assert-True ($lines[0] -match '^== RISE veiligheidsnet') "$mode : het bestand begint met de kop"
             Assert-True ($lines[$lines.Count - 1] -match '^EINDE veiligheidsnet \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z$') "$mode : het bestand eindigt met EINDE ($($lines[$lines.Count - 1]))"
             Assert-True (@($lines | Where-Object { $_ -cnotmatch '^[\x20-\x7e]*$' }).Count -eq 0) "$mode : alleen ASCII"
@@ -218,24 +245,41 @@ Invoke-ImageTest -Name 'Live: SafetyNet.ps1 draait met alle echte bronnen en het
             Assert-Equal 4 @($lines | Where-Object { $_ -match '^SIDTYPE (WindowsAzureGuestAgent|RdAgent|RDAgentBootLoader|TermService): ' }).Count "$mode : het type service-SID van vier diensten"
             Assert-True (@($lines | Where-Object { $_ -match '^SIDTYPE TermService: ' }).Count -eq 1) "$mode : sc.exe qsidtype is geprobeerd voor TermService"
             Assert-Equal 5 @($lines | Where-Object { $_ -match '^DIENST ' }).Count "$mode : vijf diensten"
-            Assert-True ($lines -contains 'WAAPPAGENT regels met forbidden by its access permissions: 1') "$mode : WaAppAgent.log is doorzocht"
+            $forbiddenCount = $(if ($scenario -eq 'ongezond') { 1 } else { 0 })
+            Assert-True ($lines -contains ('WAAPPAGENT regels met forbidden by its access permissions: ' + $forbiddenCount)) "$mode : WaAppAgent.log is doorzocht"
             Assert-True (@($lines | Where-Object { $_ -match '^WAAPPAGENT laatste heartbeat: .*Heartbeat: sent' }).Count -eq 1) "$mode : de laatste heartbeat staat erin"
             Assert-True (@($lines | Where-Object { $_ -match '^APPLY-PROFILE firewall toegepast: 1 keer' }).Count -eq 1) "$mode : apply-profile.log is gelezen"
 
-            # Het herstel is echt gebeurd en de taken (die niet bestonden) zijn netjes afgehandeld.
-            Assert-True (@($lines | Where-Object { $_ -match '^HERSTEL (Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow|netsh advfirewall set \(domainprofile, privateprofile, publicprofile\) firewallpolicy <inkomend zoals het was>,allowoutbound): gelukt$' }).Count -eq 1) "$mode : het herstel is gelukt (de regel zegt hoe)"
-            Assert-True ($lines -notcontains 'HERSTEL NIET GELUKT: minstens een profiel blokkeert uitgaand nog') "$mode : geen profiel blokkeert uitgaand nog"
-            Assert-True (@($lines | Where-Object { $_ -match '^HERSTEL erna: Domain=Allow, Private=Allow, Public=Allow$' }).Count -eq 1) "$mode : de lezing erna: alles Allow"
-            Assert-Equal 2 @($lines | Where-Object { $_ -match '^HERSTEL taak RISE-live-net-[0-9a-f]+(-Restore)?: (bestond niet|verwijderd)' }).Count "$mode : beide taken afgehandeld"
-            if ($mode -eq 'ConstrainedLanguage') {
+            # Het besluit: een regel BESLUIT met de uitkomst, de feiten ervoor en daarna het herstel of juist niets.
+            Assert-Equal 1 @($lines | Where-Object { $_ -match '^BESLUIT (gezond|ongezond): ' }).Count "$mode : een besluit"
+            Assert-True (@($lines | Where-Object { $_ -match '^BESLUIT nieuwste regel: .* \(\d+ seconden oud\)$' }).Count -eq 1) "$mode : de leeftijd van de nieuwste regel staat erin (de tijd in het log is gelezen)"
+            Assert-True (@($lines | Where-Object { $_ -match '^BESLUIT laatste heartbeat: .* \(\d+ seconden oud\)$' }).Count -eq 1) "$mode : de leeftijd van de laatste heartbeat staat erin"
+            Assert-True ($lines -contains ('BESLUIT regels met forbidden by its access permissions in het venster: ' + $forbiddenCount)) "$mode : de geweigerde verbindingen in het venster zijn geteld"
+            if ($scenario -eq 'ongezond') {
+                Assert-True (@($lines | Where-Object { $_ -match '^BESLUIT ongezond: 1 regels met forbidden by its access permissions in de laatste 3 minuten; de standaard voor uitgaand verkeer gaat op Allow$' }).Count -eq 1) "$mode : ongezond, om de geweigerde verbinding"
+                # Het herstel is echt gebeurd en de taken (die niet bestonden) zijn netjes afgehandeld.
+                Assert-True (@($lines | Where-Object { $_ -match '^HERSTEL (Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow|netsh advfirewall set \(domainprofile, privateprofile, publicprofile\) firewallpolicy <inkomend zoals het was>,allowoutbound): gelukt$' }).Count -eq 1) "$mode : het herstel is gelukt (de regel zegt hoe)"
+                Assert-True ($lines -notcontains 'HERSTEL NIET GELUKT: minstens een profiel blokkeert uitgaand nog') "$mode : geen profiel blokkeert uitgaand nog"
+                Assert-True (@($lines | Where-Object { $_ -match '^HERSTEL erna: Domain=Allow, Private=Allow, Public=Allow$' }).Count -eq 1) "$mode : de lezing erna: alles Allow"
+                Assert-Equal 2 @($lines | Where-Object { $_ -match '^HERSTEL taak RISE-live-net-[0-9a-f]+(-Restore)?: (bestond niet|verwijderd)' }).Count "$mode : beide taken afgehandeld"
+                Assert-Equal 0 @($lines | Where-Object { $_ -match '^GEEN HERSTEL ' }).Count "$mode : geen regel die zegt dat er niets is hersteld"
+            }
+            else {
+                Assert-True (@($lines | Where-Object { $_ -match '^BESLUIT gezond: de agent logt, de heartbeat is vers en er zijn geen geweigerde verbindingen of mislukte opvragen van de goal state in het venster; de verbinding wordt NIET hersteld$' }).Count -eq 1) "$mode : gezond"
+                Assert-True ($lines -contains 'GEEN HERSTEL de standaard voor uitgaand verkeer is niet veranderd: het net deed niets aan de firewall') "$mode : het net deed niets aan de firewall"
+                Assert-True (@($lines | Where-Object { $_ -match '^GEEN HERSTEL profielen nu: Domain=\w+, Private=\w+, Public=\w+$' }).Count -eq 1) "$mode : de profielen zoals ze zijn gebleven"
+                Assert-Equal 0 @($lines | Where-Object { $_ -match '^HERSTEL ' }).Count "$mode : er is niets hersteld (geen enkele regel HERSTEL)"
+                Assert-Equal 2 @($lines | Where-Object { $_ -match '^OPRUIMEN taak RISE-live-net-[0-9a-f]+(-Restore)?: (bestond niet|verwijderd)' }).Count "$mode : beide taken zijn alleen opgeruimd"
+            }
+            if ($clm) {
                 $fallback = @($lines | Where-Object { $_ -match 'is de terugval' })
                 ('METING: in Constrained Language Mode ' + $(if ($fallback.Count -gt 0) { 'laadt NetSecurity niet en is een terugval gebruikt (' + $fallback.Count + ' regels)' } else { 'laadt NetSecurity wel: er is geen terugval nodig geweest' }) + ' op deze runner') | Out-Host
             }
         }
-        $inboundLines = @(Get-Content -LiteralPath (Join-Path $work 'FullLanguage\state\safetynet.txt') | Where-Object { $_ -match '^PROFIEL ' })
-        $inboundLinesClm = @(Get-Content -LiteralPath (Join-Path $work 'ConstrainedLanguage\state\safetynet.txt') | Where-Object { $_ -match '^PROFIEL ' })
-        ('METING: de profielen in FullLanguage: ' + ($inboundLines -join ' | ')) | Out-Host
-        ('METING: de profielen in Constrained Language Mode: ' + ($inboundLinesClm -join ' | ')) | Out-Host
+        foreach ($case in $cases) {
+            $profiles = @(Get-Content -LiteralPath (Join-Path $work ($case.Scenario + '-' + $case.Mode + '\state\safetynet.txt')) | Where-Object { $_ -match '^PROFIEL ' })
+            ('METING: de profielen in ' + $case.Scenario + '/' + $case.Mode + ': ' + ($profiles -join ' | ')) | Out-Host
+        }
     }
     finally {
         Remove-LiveTask -Name $taskName
@@ -271,6 +315,60 @@ Invoke-ImageTest -Name 'Live: SafetyNet.ps1 leest de echte WaAppAgent.log van de
         $sid = @($lines | Where-Object { $_ -match '^SIDTYPE (WindowsAzureGuestAgent|RdAgent|RDAgentBootLoader): ' })
         foreach ($line in $sid) { ('METING: ' + $line) | Out-Host }
         Assert-True (@($lines | Where-Object { $_ -match $guidPattern }).Count -eq 0) 'geen GUID in het bestand'
+
+        # Het besluit van het net over de echte log van de runner. Is de agent gezond, dan doet het net niets; anders herstelt het (op deze runner onschadelijk). Dat is een METING: de
+        # toets mislukt er niet op, maar er moet wel een besluit zijn, en een gezond besluit gaat niet samen met een herstel.
+        foreach ($line in @($lines | Where-Object { $_ -match '^(BESLUIT|GEEN HERSTEL|HERSTEL) ' })) { ('METING: ' + $line) | Out-Host }
+        $verdict = @($lines | Where-Object { $_ -match '^BESLUIT (gezond|ongezond): ' })
+        Assert-Equal 1 $verdict.Count 'het net neemt een besluit over de echte log'
+        if ($verdict[0] -match '^BESLUIT gezond: ') { Assert-Equal 0 @($lines | Where-Object { $_ -match '^HERSTEL ' }).Count 'een gezonde agent geeft geen herstel' }
+
+        # De echte log van de runner, alleen lezen: hoe oud is de nieuwste regel, hoe ver liggen de heartbeats uit elkaar en hoe ziet een regel eruit? Dat onderbouwt de grenzen van
+        # het besluit (3 minuten en 5 minuten), die een keuze van de pipeline zijn en niet door Microsoft zijn gedocumenteerd. De tekst van de regels komt niet in het log: alleen
+        # tijden, tellingen en de vorm van een regel met de cijfers als #.
+        $realLog = 'C:\WindowsAzure\Logs\WaAppAgent.log'
+        if (-not (Test-Path -LiteralPath $realLog)) { 'METING: C:\WindowsAzure\Logs\WaAppAgent.log bestaat niet op deze runner' | Out-Host }
+        else {
+            $tail = @(Get-Content -LiteralPath $realLog -Tail 20000)
+            $pattern = '^\[[0-9A-Fa-f]+\]\s+\[?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z|\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\]?\s'
+            $dated = @()
+            $beats = @()
+            $goalShapes = @()
+            $goalExact = 0
+            $firstShape = ''
+            foreach ($entry in $tail) {
+                $text = [string] $entry
+                $m = [regex]::Match($text, $pattern)
+                if (-not $m.Success) { continue }
+                $time = $null
+                try { $time = [datetime] $m.Groups[1].Value } catch { continue }
+                if ($dated.Count -eq 0) { $firstShape = [regex]::Replace($text, '\d', '#'); if ($firstShape.Length -gt 70) { $firstShape = $firstShape.Substring(0, 70) } }
+                $dated += $time
+                if ($text -like '*heartbeat*') { $beats += $time }
+                if ($text -like '*goal state*') {
+                    $shape = [regex]::Replace($text, '\d', '#')
+                    if ($shape.Length -gt 110) { $shape = $shape.Substring(0, 110) }
+                    $goalShapes += $shape
+                }
+                if ($text -like '*Unable to retrieve the Fabric goal state*') { $goalExact++ }
+            }
+            ('METING: WaAppAgent.log van de runner: ' + $tail.Count + ' regels gelezen (hoogstens 20000), ' + $dated.Count + ' met een tijd die het besluit kan lezen; de vorm van de eerste: ' + $firstShape) | Out-Host
+            if ($dated.Count -gt 0) {
+                $newest = ($dated | Sort-Object | Select-Object -Last 1)
+                ('METING: de nieuwste regel in WaAppAgent.log is ' + [int] ((Get-Date) - $newest).TotalSeconds + ' seconden oud (de grens van het besluit is 180)') | Out-Host
+            }
+            $sortedBeats = @($beats | Sort-Object)
+            ('METING: ' + $sortedBeats.Count + ' regels met heartbeat in het gelezen deel') | Out-Host
+            if ($sortedBeats.Count -ge 2) {
+                $recent = @($sortedBeats | Select-Object -Last 16)
+                $gaps = @()
+                for ($i = 1; $i -lt $recent.Count; $i++) { $gaps += [int] ($recent[$i] - $recent[$i - 1]).TotalSeconds }
+                $sortedGaps = @($gaps | Sort-Object)
+                ('METING: de laatste ' + $recent.Count + ' heartbeats liggen ' + $sortedGaps[0] + ' (kleinste), ' + $sortedGaps[[int] [math]::Floor($sortedGaps.Count / 2)] + ' (mediaan) en ' + $sortedGaps[$sortedGaps.Count - 1] + ' (grootste) seconden uit elkaar; de laatste is ' + [int] ((Get-Date) - $recent[$recent.Count - 1]).TotalSeconds + ' seconden oud (de grens van het besluit is 300)') | Out-Host
+            }
+            ('METING: regels met goal state: ' + $goalShapes.Count + ', waarvan ' + $goalExact + ' met de tekst Unable to retrieve the Fabric goal state (die tekst is in het besluit een aanname)') | Out-Host
+            foreach ($shape in @($goalShapes | Select-Object -Unique | Select-Object -First 3)) { ('METING: vorm van een regel met goal state: ' + $shape) | Out-Host }
+        }
     }
     finally {
         Remove-LiveTask -Name $taskName

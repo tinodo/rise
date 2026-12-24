@@ -6,6 +6,20 @@ $buildRoot = Join-Path (Get-ImageRoot) 'build'
 . (Join-Path $buildRoot 'Invoke-PostBuildTests.ps1')
 . (Join-Path $buildRoot 'ImageManifest.Lib.ps1')
 
+# De aanvalstest en het lezen van de firewall van de eerste start hebben eigen tests (Test-BuildAcceptance.ps1 en Test-BuildFirstBootFirewall.ps1); hier geven ze een vast antwoord,
+# zodat de Run Commands van de nep-VM alleen die van de diagnose zijn (dit is de test van het tellen van de metingen).
+function Invoke-AcceptanceRun {
+    param([object] $Session)
+    return [pscustomobject]@{ Valid = $true; Result = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText)).Result; Problem = '' }
+}
+
+function Get-FirstBootFirewallReport {
+    param([object] $Session)
+    $parsed = ConvertFrom-FirstBootFirewallOutput -Text 'RISE-FIREWALLSTART {"ok":true,"firstBoot":"found","result":"success","failure":"","applyStatus":"success","applyCode":"applied","failedStep":"","failedCode":"","log":true,"selfCheck":"info","applied":true,"stepFailed":false,"expected":true,"expectedRules":31,"snapshot":false}'
+    $outcome = Get-FirstBootFirewallOutcome -Data $parsed.Data
+    return [pscustomobject]@{ Ok = $true; Detail = ''; Data = $parsed.Data; Lines = @(); Outcome = $outcome; SelfCheck = (Get-FirstBootFirewallSelfCheck -Data $parsed.Data -Outcome $outcome) }
+}
+
 # De diagnose van een eerste start die niet klaar komt (FirstBootDiagnose.Lib.ps1), met de echte teststap Invoke-PostBuildTests en een nep-az.
 # Alles draait met een nep-az; er gaat niets naar Azure en alle wachttijden zijn nep. De nep-VM antwoordt op de delen van
 # Diagnose-FirstBoot.ps1 (de echte scripts staan in Test-BuildDiagnoseFirstBoot.vm.ps1) en op de experimenten: de herstart (az vm restart), de taak
@@ -227,7 +241,6 @@ function Invoke-FakeCommand {
                 if ($o.FirstStartOk) { return New-RunCommandAnswer -StdOut (New-ProbeText -Ready $true) }
                 return New-RunCommandAnswer -StdOut (New-ProbeText -Ready $false -Reasons @('first-boot-incomplete'))
             }
-            if ($trimmed -eq 'C:\RISE\bin\acceptance.ps1') { return New-RunCommandAnswer -StdOut (New-AcceptanceText) }
             if ($text -match 'RiseDiagnosePart = (\d+)') {
                 if ($o.FailDiagnoseParts) { return New-Answer -ExitCode 1 -Error "ERROR: (Conflict) Run command extension execution is in progress. Correlation $guid" }
                 return New-RunCommandAnswer -StdOut (New-DiagnoseAnswer -Number ([int] $Matches[1]))

@@ -123,6 +123,7 @@ function Invoke-ImageTestExisting {
         TestLines = @()
         DiagnoseLines = @()
         SafetyNetLines = @()
+        FirewallLines = @()
         PayloadOverlay = $false
         OverlayApplied = $false
         SafetyNetMinutes = 0
@@ -187,6 +188,7 @@ function Invoke-ImageTestExisting {
         $facts.TestLines = @(Get-OptionalProperty -InputObject $hook -Name 'Lines' -Default @())
         $facts.DiagnoseLines = @(Get-OptionalProperty -InputObject $hook -Name 'DiagnoseLines' -Default @())
         $facts.SafetyNetLines = @(Get-OptionalProperty -InputObject $hook -Name 'SafetyNetLines' -Default @())
+        $facts.FirewallLines = @(Get-OptionalProperty -InputObject $hook -Name 'FirewallLines' -Default @())
         $facts.OverlayApplied = @(@(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @()) | Where-Object { Test-OverlayExperimentRan -Result $_ }).Count -gt 0
         if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
             throw "De tests van versie $version zijn niet geslaagd."
@@ -237,7 +239,7 @@ function New-TestModeSummaryLine {
     $lines.Add("| Versie | $($Facts.Version) |")
     $netMinutes = [int] (Get-OptionalProperty -InputObject $Facts -Name 'SafetyNetMinutes' -Default 0)
     if ($netMinutes -gt 0) {
-        $lines.Add("| Veiligheidsnet | aan in deze configuratie (postBuild.safetyNetMinutes = $netMinutes): alleen op de test-VM('s) van deze run; zie de sectie Veiligheidsnet (alleen test-VM) |")
+        $lines.Add("| Veiligheidsnet | aan in deze configuratie (postBuild.safetyNetMinutes = $netMinutes): alleen op de test-VM('s) van deze run; het net herstelt de verbinding alleen als de VM-agent ongezond is; zie de sectie Veiligheidsnet (alleen test-VM) |")
     }
     if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'PayloadOverlay' -Default $false)) {
         $applied = if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'OverlayApplied' -Default $false)) {
@@ -268,6 +270,12 @@ function New-TestModeSummaryLine {
         $lines.Add('### Tests na de build')
         $lines.Add('')
         foreach ($line in @($Facts.TestLines)) { $lines.Add($line) }
+    }
+    if (@(Get-OptionalProperty -InputObject $Facts -Name 'FirewallLines' -Default @()).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Firewall bij de eerste start')
+        $lines.Add('')
+        foreach ($line in @($Facts.FirewallLines)) { $lines.Add($line) }
     }
     if (@($Facts.DiagnoseLines).Count -gt 0) {
         $lines.Add('')

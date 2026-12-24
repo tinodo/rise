@@ -34,7 +34,7 @@ function Get-ErrorText {
 }
 
 function ConvertTo-Ascii {
-    param([AllowNull()][string] $Text, [int] $Max = 200)
+    param([AllowNull()][string] $Text, [int] $Max = 340)
     if ($null -eq $Text) { return '' }
     $t = [regex]::Replace($Text, '[\r\n\t]+', ' ')
     $t = [regex]::Replace($t, '[^\x20-\x7E]', '?')

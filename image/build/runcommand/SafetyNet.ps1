@@ -8,13 +8,18 @@
 #      (8003, 8004, 8006, 8007, gegroepeerd op bestandspad), de diensten, WaAppAgent.log (het aantal regels met 'forbidden by its access permissions', de laatste
 #      heartbeat en de laatste regels), de laatste regels van apply-profile.log met de vraag of de firewall is toegepast, de staat van de eerste start en de
 #      laatste regels van de logboeken van RISE;
-#   2. DAARNA herstelt het de verbinding: Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow (alleen de standaard voor
-#      uitgaand verkeer; de regels blijven), noteert dat in het bestand en haalt de taken weg.
+#   2. DAARNA stelt het vast of de VM-agent gezond is (WaAppAgent.log van de laatste 3 minuten: geen regel met 'forbidden by its access permissions' en geen regel met
+#      'Unable to retrieve the Fabric goal state', de agent logt nog en de laatste heartbeat is niet ouder dan 5 minuten; elke twijfel, ook een log dat niet te lezen is,
+#      telt als ongezond) en schrijft het besluit (regels BESLUIT) in het bestand:
+#      - gezond: het net doet NIETS aan de firewall (regel GEEN HERSTEL): de test ziet de echte eindstand van het image. Het haalt alleen de taken weg;
+#      - ongezond: het herstelt de verbinding: Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow (alleen de standaard voor
+#        uitgaand verkeer; de regels blijven), noteert dat in het bestand (regels HERSTEL) en haalt de taken weg. De VM is daarna NIET representatief.
 # Een tweede taak (RISE-TestSafetyNet-Restore) start 4 minuten later hetzelfde script met -RestoreOnly, voor het geval het verzamelen blijft hangen: de eerste
-# taak heeft een tijdslimiet van 3 minuten en de tweede herstelt dan alsnog de verbinding. Het bestand wordt regel voor regel geschreven, dus een script dat
-# afbreekt, laat toch iets achter. Na het herstel is de VM NIET meer representatief voor het image: de standaard voor uitgaand verkeer is Allow.
+# taak heeft een tijdslimiet van 3 minuten en de tweede neemt dan het besluit alsnog (zelfde regels: gezond doet niets, ongezond herstelt). Is de eerste taak klaar
+# (het bestand eindigt met EINDE), dan haalt de tweede alleen de taken weg. Het bestand wordt regel voor regel geschreven, dus een script dat afbreekt, laat toch iets achter.
+# Het net kijkt een keer: wordt de agent pas na het besluit ongezond, dan herstelt niemand meer iets.
 # Het script gebruikt alleen cmdlets en gewone operators, geen .NET-typen buiten de kern en geen [math], [pscustomobject] of generieke lijsten: zo werkt het
-# ook in Constrained Language Mode. Een bron die ontbreekt of niet te lezen is, geeft een regel met de reden; het script breekt nooit af voor het herstel.
+# ook in Constrained Language Mode. Een bron die ontbreekt of niet te lezen is, geeft een regel met de reden; het script breekt nooit af voor het besluit.
 # De tests zetten $RiseSafetyNetRoot (in plaats van C:\RISE\state), $RiseSafetyNetRiseRoot, $RiseSafetyNetAgentLog, $RiseSafetyNetTaskName en
 # $RiseSafetyNetProviders (een hashtable met scriptblokken per bron).
 param(
@@ -45,6 +50,11 @@ $script:Started = $null
 $script:NamedRules = @('rise-wireserver-guest-agent', 'rise-wireserver-rdagent', 'rise-imds-guest-agent', 'rise-azure-https-guest-agent')
 $script:Services = @('WindowsAzureGuestAgent', 'RdAgent', 'AppIDSvc', 'Dnscache', 'Dhcp')
 $script:SidTypeServices = @('WindowsAzureGuestAgent', 'RdAgent', 'RDAgentBootLoader', 'TermService')
+# Het besluit of de agent gezond is: het venster (in minuten) waarin geweigerde verbindingen en mislukte opvragen van de goal state tellen, de hoogste leeftijd van de laatste
+# heartbeat (in minuten) en het aantal regels dat van het einde van WaAppAgent.log wordt gelezen. De grenzen zijn een keuze van de pipeline, geen gegeven van Microsoft.
+$script:HealthWindowMinutes = 3
+$script:HeartbeatMinutes = 5
+$script:HealthTailLines = 20000
 
 # Maskeert wat niet in een samenvatting van een publieke repository hoort: GUID's (ook zonder streepjes of met accolades), SID's van accounts, profielmappen,
 # e-mailadressen en tenantdomeinen, domein\naam en de naam van deze computer met een gebruiker erachter.
@@ -222,6 +232,49 @@ $script:Default['AgentLogScan'] = {
     $lastHeartbeat = ''
     if ($heartbeat.Count -gt 0) { $lastHeartbeat = [string] $heartbeat[$heartbeat.Count - 1] }
     @{ Exists = $true; Bytes = [int64] $item.Length; Lines = [int] $lines.Count; Forbidden = [int] $forbidden.Count; LastForbidden = $lastForbidden; Heartbeat = [int] $heartbeat.Count; LastHeartbeat = $lastHeartbeat; Note = $note }
+}
+# De gezondheid van de VM-agent volgens WaAppAgent.log: wat er in het venster van de laatste minuten in staat. Een regel heeft de vorm '[<proces-ID>] <tijd in ISO 8601 met Z>
+# [<niveau>] <bericht>' (gemeten op de runner en op een test-VM; oudere versies van de agent schrijven '[<proces-ID>] [MM/dd/yyyy HH:mm:ss.ff] [<niveau>] <bericht>' in de lokale tijd). Een
+# regel zonder tijd, de stacktrace en de ingesloten fouten van een uitzondering (gemeten in de test van 24 december 2026, run 51571818905, op een test-VM met een geblokkeerde agent),
+# hoort bij de melding erboven en telt met haar tijd mee: daar staat 'forbidden by its access permissions' soms alleen in een regel zonder tijd. 'Unable to retrieve the Fabric goal state'
+# staat in een melding op niveau ERROR of WARN (zelfde run). De bron geeft alleen tellingen en tijden; het besluit zelf staat in Get-AgentVerdict.
+$script:Default['AgentHealth'] = {
+    param($Path, $Now, $WindowMinutes, $TailLines)
+    if (-not (Test-Path -LiteralPath $Path)) { return @{ Exists = $false } }
+    $lines = @(Get-Content -LiteralPath $Path -Tail $TailLines -ErrorAction Stop)
+    $start = $Now.AddMinutes(-1 * $WindowMinutes)
+    $dated = 0
+    $inWindow = 0
+    $forbidden = 0
+    $goal = 0
+    $newest = $null
+    $heartbeat = $null
+    $current = $null
+    foreach ($line in $lines) {
+        $text = [string] $line
+        $m = [regex]::Match($text, '^\[[0-9A-Fa-f]+\]\s+\[?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z|\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\]?\s')
+        $time = $null
+        if ($m.Success) {
+            try { $time = [datetime] $m.Groups[1].Value } catch { $time = $null }
+            $current = $time
+            if ($null -eq $time) { continue }
+            $dated = $dated + 1
+            if (($null -eq $newest) -or ($time -gt $newest)) { $newest = $time }
+            if ($text -like '*heartbeat*') {
+                if (($null -eq $heartbeat) -or ($time -gt $heartbeat)) { $heartbeat = $time }
+            }
+            if ($time -ge $start) { $inWindow = $inWindow + 1 }
+        }
+        else {
+            # Een regel zonder tijd hoort bij de melding erboven (de stacktrace en de ingesloten fouten van een uitzondering staan op volgende regels): ze krijgt de tijd van die melding.
+            $time = $current
+        }
+        if (($null -ne $time) -and ($time -ge $start)) {
+            if ($text -like '*forbidden by its access permissions*') { $forbidden = $forbidden + 1 }
+            if ($text -like '*Unable to retrieve the Fabric goal state*') { $goal = $goal + 1 }
+        }
+    }
+    @{ Exists = $true; Read = [int] $lines.Count; Dated = [int] $dated; InWindow = [int] $inWindow; Forbidden = [int] $forbidden; GoalState = [int] $goal; Newest = $newest; Heartbeat = $heartbeat }
 }
 $script:Default['LogTail'] = { param($Path, $Count) @(Get-Content -LiteralPath $Path -Tail $Count -ErrorAction Stop) }
 $script:Default['PathExists'] = { param($Path) [bool] (Test-Path -LiteralPath $Path) }
@@ -617,11 +670,25 @@ function Add-RiseLogLine {
 }
 
 # Het herstel: de standaard voor uitgaand verkeer op Allow (alleen die; de regels blijven), met een lezing ervoor en erna, en de taken weg. Laadt NetSecurity niet (Constrained
-# Language Mode), dan is netsh advfirewall de terugval, voor de lezing en voor het zetten; het herstel mag niet aan een taalmodus mislukken.
+# Language Mode), dan is netsh advfirewall de terugval, voor de lezing en voor het zetten; het herstel mag niet aan een taalmodus mislukken. Het herstel gebeurt alleen als de
+# agent ongezond is (Get-AgentVerdict); is de agent gezond, dan doet Invoke-NoRestore niets aan de firewall.
 function Read-Profile {
     $r = Get-Data -Name 'Profiles'
     if (-not $r.Ok) { $r = Get-Data -Name 'ProfilesNetsh' }
     return $r
+}
+
+# De taken van het net weghalen (met schtasks.exe als terugval) en daarvan een regel per taak schrijven, met het voorvoegsel van de lijn (HERSTEL of OPRUIMEN). Met -Quiet
+# schrijft het niets: de tweede taak mag een bestand dat al met EINDE eindigt, niet meer verlengen.
+function Remove-NetTask {
+    param([string] $Prefix, [switch] $Quiet)
+    foreach ($name in $mainName, $restoreName) {
+        $removed = Get-Data -Name 'RemoveTask' -Arguments @($name)
+        if (-not $removed.Ok) { $removed = Get-Data -Name 'RemoveTaskSchtasks' -Arguments @($name) }
+        if ($Quiet) { continue }
+        if ($removed.Ok) { Add-Net ($Prefix + ' taak ' + $name + ': ' + $removed.Value) -Force }
+        else { Add-Net ($Prefix + ' taak ' + $name + ': niet te verwijderen (' + $removed.Error + ')') -Force }
+    }
 }
 
 function Invoke-Restore {
@@ -647,13 +714,78 @@ function Invoke-Restore {
         if ($notAllow.Count -gt 0) { Add-Net 'HERSTEL NIET GELUKT: minstens een profiel blokkeert uitgaand nog' -Force }
     }
     else { Add-Net ('HERSTEL erna: niet te lezen (' + $after.Error + ')') -Force }
-    foreach ($name in $mainName, $restoreName) {
-        $removed = Get-Data -Name 'RemoveTask' -Arguments @($name)
-        if (-not $removed.Ok) { $removed = Get-Data -Name 'RemoveTaskSchtasks' -Arguments @($name) }
-        if ($removed.Ok) { Add-Net ('HERSTEL taak ' + $name + ': ' + $removed.Value) -Force }
-        else { Add-Net ('HERSTEL taak ' + $name + ': niet te verwijderen (' + $removed.Error + ')') -Force }
-    }
+    Remove-NetTask -Prefix 'HERSTEL'
     Add-Net ('EINDE veiligheidsnet ' + (Format-Time (Get-Now))) -Force
+}
+
+# De agent is gezond: de firewall blijft zoals het image ze zette. Het net leest de profielen nog een keer (dat is de echte eindstand), haalt alleen zijn taken weg en sluit af.
+function Invoke-NoRestore {
+    Add-Net '== geen herstel: de agent is gezond ==' -Force
+    Add-Net 'GEEN HERSTEL de standaard voor uitgaand verkeer is niet veranderd: het net deed niets aan de firewall' -Force
+    $now = Read-Profile
+    if ($now.Ok) { Add-Net ('GEEN HERSTEL profielen nu: ' + (@($now.Value | ForEach-Object { $_.Name + '=' + $_.Out }) -join ', ')) -Force }
+    else { Add-Net ('GEEN HERSTEL profielen nu: niet te lezen (' + $now.Error + ')') -Force }
+    Remove-NetTask -Prefix 'OPRUIMEN'
+    Add-Net ('EINDE veiligheidsnet ' + (Format-Time (Get-Now))) -Force
+}
+
+# Het besluit: is de VM-agent gezond? Gezond is alleen: WaAppAgent.log is te lezen, heeft regels met een tijd, de nieuwste regel is hoogstens HealthWindowMinutes oud, in dat
+# venster staat geen regel met 'forbidden by its access permissions' en geen regel met 'Unable to retrieve the Fabric goal state', en de laatste heartbeat is hoogstens
+# HeartbeatMinutes oud. Elke twijfel telt als ongezond (dan herstelt het net, zodat de pipeline kan lezen). De feiten staan als regels BESLUIT in het bestand.
+function Get-AgentVerdict {
+    $now = Get-Now
+    $reasons = @()
+    Add-Net ('== besluit: is de VM-agent gezond? ==') -Force
+    Add-Net ('BESLUIT venster: de laatste ' + $script:HealthWindowMinutes + ' minuten tot ' + (Format-Time $now) + '; de laatste heartbeat mag hoogstens ' + $script:HeartbeatMinutes + ' minuten oud zijn') -Force
+    $scan = Get-Data -Name 'AgentHealth' -Arguments @($agentLog, $now, $script:HealthWindowMinutes, $script:HealthTailLines)
+    if (-not $scan.Ok) {
+        $reasons += ('WaAppAgent.log is niet te lezen (' + $scan.Error + ')')
+        Add-Net ('BESLUIT WaAppAgent.log: niet te lezen (' + $scan.Error + ')') -Force
+    }
+    elseif (-not $scan.Value.Exists) {
+        $reasons += 'WaAppAgent.log bestaat niet'
+        Add-Net 'BESLUIT WaAppAgent.log: het bestand bestaat niet' -Force
+    }
+    else {
+        $v = $scan.Value
+        Add-Net ('BESLUIT WaAppAgent.log: ' + $v.Read + ' regels gelezen (het einde van het bestand), ' + $v.Dated + ' met een tijd, ' + $v.InWindow + ' in het venster') -Force
+        Add-Net ('BESLUIT regels met forbidden by its access permissions in het venster: ' + $v.Forbidden) -Force
+        Add-Net ('BESLUIT regels met Unable to retrieve the Fabric goal state in het venster: ' + $v.GoalState) -Force
+        if ($v.Dated -eq 0) { $reasons += 'geen regel in WaAppAgent.log heeft een tijd die te lezen is' }
+        else {
+            $newestAge = [int] ($now - $v.Newest).TotalSeconds
+            if ($newestAge -lt 0) { $newestAge = 0 }
+            Add-Net ('BESLUIT nieuwste regel: ' + (Format-Time $v.Newest) + ' (' + $newestAge + ' seconden oud)') -Force
+            if ($newestAge -gt ($script:HealthWindowMinutes * 60)) { $reasons += ('de agent heeft ' + $newestAge + ' seconden niets gelogd (grens ' + $script:HealthWindowMinutes + ' minuten)') }
+            if ($v.Forbidden -gt 0) { $reasons += ([string] $v.Forbidden + ' regels met forbidden by its access permissions in de laatste ' + $script:HealthWindowMinutes + ' minuten') }
+            if ($v.GoalState -gt 0) { $reasons += ([string] $v.GoalState + ' regels met Unable to retrieve the Fabric goal state in de laatste ' + $script:HealthWindowMinutes + ' minuten') }
+            if ($null -eq $v.Heartbeat) { $reasons += 'geen regel met heartbeat in het gelezen deel van WaAppAgent.log' }
+            else {
+                $heartbeatAge = [int] ($now - $v.Heartbeat).TotalSeconds
+                if ($heartbeatAge -lt 0) { $heartbeatAge = 0 }
+                Add-Net ('BESLUIT laatste heartbeat: ' + (Format-Time $v.Heartbeat) + ' (' + $heartbeatAge + ' seconden oud)') -Force
+                if ($heartbeatAge -gt ($script:HeartbeatMinutes * 60)) { $reasons += ('de laatste heartbeat is ' + $heartbeatAge + ' seconden oud (grens ' + $script:HeartbeatMinutes + ' minuten)') }
+            }
+        }
+    }
+    if ($reasons.Count -eq 0) {
+        Add-Net 'BESLUIT gezond: de agent logt, de heartbeat is vers en er zijn geen geweigerde verbindingen of mislukte opvragen van de goal state in het venster; de verbinding wordt NIET hersteld' -Force -Max 330
+    }
+    else {
+        Add-Net ('BESLUIT ongezond: ' + ($reasons -join '; ') + '; de standaard voor uitgaand verkeer gaat op Allow') -Force -Max 330
+    }
+    return @{ Healthy = ($reasons.Count -eq 0) }
+}
+
+# Het slot: eerst het besluit, dan alleen bij een ongezonde agent het herstel. Een besluit dat zelf mislukt, is ongezond: dan herstelt het net.
+function Complete-Net {
+    $healthy = $false
+    try { $healthy = [bool] (Get-AgentVerdict).Healthy }
+    catch {
+        Add-Net ('BESLUIT ongezond: het besluit mislukte (' + (Get-ErrorText -ErrorRecord $_) + '); de standaard voor uitgaand verkeer gaat op Allow') -Force -Max 330
+        $healthy = $false
+    }
+    if ($healthy) { Invoke-NoRestore } else { Invoke-Restore }
 }
 
 # --- Het script ---
@@ -667,13 +799,10 @@ if ($RestoreOnly) {
         if (($last.Count -gt 0) -and ([string] $last[0]).StartsWith('EINDE')) { $done = $true }
     }
     if ($done) {
-        foreach ($name in $mainName, $restoreName) {
-            $r = Get-Data -Name 'RemoveTask' -Arguments @($name)
-            if (-not $r.Ok) { $null = Get-Data -Name 'RemoveTaskSchtasks' -Arguments @($name) }
-        }
+        Remove-NetTask -Prefix 'OPRUIMEN' -Quiet
         exit 0
     }
-    Add-Net '== RISE veiligheidsnet: de tweede taak (alleen herstel); de eerste taak is niet klaar gekomen ==' -Force
+    Add-Net '== RISE veiligheidsnet: de tweede taak (neemt alleen het besluit); de eerste taak is niet klaar gekomen ==' -Force
 }
 else {
     try {
@@ -695,6 +824,6 @@ else {
         Add-Net ('FOUT in het veiligheidsnet: ' + (Get-ErrorText -ErrorRecord $_)) -Force
     }
 }
-Invoke-Restore
+Complete-Net
 Write-Output ('veiligheidsnet: ' + $script:Count + ' regels in ' + $outFile)
 exit 0
