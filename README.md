@@ -49,6 +49,8 @@ Een plan berekenen, zonder iets in Azure te maken:
 dotnet run --project src\Rise.Plan\Rise.Plan.csproj -c Release -- --exam samples\1000-two-regions\exam.json --pools samples\1000-two-regions\pools.json --params samples\1000-two-regions\params.json
 ```
 
+Controles in GitHub, geen ervan raakt Azure. `codeql.yml` bouwt en scant de engine (`Rise.sln`) en de app (`Rise.App.sln`) bij pushes naar `main`, bij pull requests en elke week. `dependency-review.yml` weigert een pull request die een pakket met een bekende kwetsbaarheid van ernst gemiddeld of hoger toevoegt. Dependabot werkt de NuGet-pakketten en de GitHub Actions bij (`.github\dependabot.yml`) en zet pakketten uit dezelfde .NET-uitgave samen in één pull request. Geheimscan en push-beveiliging staan in de instellingen van de repository aan.
+
 ## De app
 
 Rond de engine komt een webapp om examens te plannen, te volgen en te beheren. De eerste ronde bouwt één scherm, de agenda (vraag tegen aanbod per uur), van de browser tot de rekenkern. De app draait lokaal op een nagespeelde gegevensstroom met verzonnen waarden (`src\Rise.App.Host.Dev\Fixtures`). Ze doet niets in Azure, gebruikt geen Azure SDK (de architectuurtest bewaakt dat), kent nog geen aanmelding met Entra (de ontwikkelhost geeft een vaste ontwikkelaar met een rol) en schrijft niets naar de engine.

@@ -29,6 +29,12 @@ dotnet test Rise.sln -c Release
 dotnet format Rise.sln --verify-no-changes
 ```
 
+## Controles in GitHub
+
+- `codeql.yml` bouwt en scant `Rise.sln` en `Rise.App.sln`. Komt er een derde oplossing bij, zet haar dan ook in die workflow, anders blijft haar code buiten de scan.
+- `dependency-review.yml` weigert een pull request die een pakket met een bekende kwetsbaarheid van ernst gemiddeld of hoger toevoegt. Dependabot (`.github/dependabot.yml`) groepeert pakketten uit dezelfde .NET-uitgave in één pull request; het doelframework blijft net10.0 tot de eigenaar anders besluit.
+- Zet Copilot code review niet automatisch aan (geen ruleset): elke review verbruikt AI-credits van de maker van de pull request, ook in een publieke repository.
+
 ## App
 
 - De app staat in `src\Rise.App.*` en `tests\Rise.App.*`, met een eigen oplossing: `Rise.App.sln`. Ze maakt, wijzigt en verwijdert niets in Azure en gebruikt geen Azure SDK. De architectuurtest (`tests\Rise.App.Architecture.Tests`) bewaakt de lagen en dat de engine en de app elkaar niet als code kennen: ze praten via een gegevensstroom en opdrachten.
