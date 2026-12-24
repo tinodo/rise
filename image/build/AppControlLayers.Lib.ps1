@@ -148,6 +148,24 @@ function ConvertFrom-LayersOutput {
     return [pscustomobject]@{ Valid = $valid; Data = $(if ($valid) { $data } else { $null }); Lines = @($body); Truncated = (-not $begin) }
 }
 
+# De scripttekst van Read-AppControlLayers.ps1 voor Run Command: zonder de commentaarregels, op de eerste na (het kenmerk van het script, waar de tests en de controle voor Constrained Language Mode op zoeken).
+# Met commentaar is het script ongeveer 71 KB en dus groter dan de grootste scripttekst die Run Command op een test-VM heeft geaccepteerd (het veiligheidsnet, ongeveer 59 KB); Learn noemt geen grens en een grens is
+# niet gemeten. Elke commentaarregel wordt een lege regel, zodat de regelnummers in een foutmelding van de VM met het bestand overeenkomen (plus de twee regels van het voorvoegsel). Het script heeft geen
+# here-strings en geen blokcommentaar; een test vergelijkt de tokens van beide teksten.
+function Get-LayersScriptText {
+    [CmdletBinding()]
+    param()
+
+    $lines = (Get-RunCommandScriptText -Name $script:LayersScriptName) -split "`n"
+    $keepFirst = $true
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if (-not $lines[$i].TrimStart().StartsWith('#', [StringComparison]::Ordinal)) { continue }
+        if ($keepFirst) { $keepFirst = $false; continue }
+        $lines[$i] = ''
+    }
+    return ($lines -join "`n")
+}
+
 # Een deel van de VM lezen met Run Command (Read-AppControlLayers.ps1 met het voorvoegsel $RiseLayersPart en $RiseLayersSince). Geeft altijd een object; Ok zegt of de VM antwoordde met een geldige
 # resultaatregel en Detail waarom niet. Skipped is waar als de bewaker van de VM opgaf (de agent antwoordt niet): dan is er niets aangeroepen. Gooit niet.
 function Read-LayersPart {
@@ -167,7 +185,7 @@ function Read-LayersPart {
     try {
         $sinceText = $(if ($Since -is [datetime]) { Format-UtcStamp -Time $Since } else { '' })
         $prefix = "`$RiseLayersPart = '$Part'`n`$RiseLayersSince = '$sinceText'`n"
-        $text = $prefix + (Get-RunCommandScriptText -Name $script:LayersScriptName)
+        $text = $prefix + (Get-LayersScriptText)
         for ($attempt = 1; $attempt -le $script:LayersAttempts; $attempt++) {
             if ($attempt -gt 1) { & $Session.Sleep $script:LayersRetrySeconds }
             $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `

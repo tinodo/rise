@@ -214,6 +214,36 @@ Invoke-ImageTest -Name 'Een deel lezen: het script krijgt het deel en het venste
     Assert-True ((Read-LayersPart -Session (New-Session) -Part 'state').Detail -match 'Run Command geeft hoogstens 4096 tekens terug en de uitvoer was afgekapt') 'een uitvoer van bijna 4096 tekens zonder resultaatregel: de reden noemt de grens'
 }
 
+Invoke-ImageTest -Name 'De scripttekst voor Run Command: zonder commentaarregels (op de eerste na), met dezelfde regels en dezelfde tokens, en kleiner dan de grootste scripttekst die Run Command op een test-VM aannam' -Action {
+    $original = Get-RunCommandScriptText -Name 'Read-AppControlLayers.ps1'
+    $sent = Get-LayersScriptText
+    $originalLines = @($original -split "`n")
+    $sentLines = @($sent -split "`n")
+    Assert-Equal $originalLines.Count $sentLines.Count 'even veel regels, zodat de regelnummers van een foutmelding van de VM met het bestand overeenkomen'
+    Assert-True $sentLines[0].StartsWith('# Read-AppControlLayers.ps1 - ') 'de eerste regel, het kenmerk van het script, blijft'
+    Assert-Equal 0 @($sentLines | Select-Object -Skip 1 | Where-Object { $_.TrimStart().StartsWith('#') }).Count 'geen commentaarregel meer, op de eerste na'
+    Assert-True ($sent.Length -lt $original.Length - 10000) "de tekst is merkbaar korter ($($original.Length) tekens met commentaar, $($sent.Length) zonder)"
+    # Het script is ASCII, dus tekens zijn bytes. De grens is de grootste scripttekst die Run Command op een test-VM heeft aangenomen (het veiligheidsnet, ongeveer 59 KB); het voorvoegsel is minder dan 100 bytes.
+    Assert-True ($sent.Length + 100 -lt 60000) "kleiner dan de grootste scripttekst die op een test-VM is geslaagd: $($sent.Length + 100) bytes met het voorvoegsel"
+
+    $tokenize = {
+        param([string] $Text)
+        $errors = $null
+        $tokens = [System.Management.Automation.PSParser]::Tokenize($Text, [ref] $errors)
+        Assert-Equal 0 @($errors).Count 'de tekst is geldig PowerShell'
+        return @($tokens | Where-Object { $_.Type -ne 'Comment' -and $_.Type -ne 'NewLine' } | ForEach-Object { "$($_.Type)|$($_.Content)" })
+    }
+    $before = @(& $tokenize $original)
+    $after = @(& $tokenize $sent)
+    Assert-True ($before.Count -gt 1000) "de tokens zijn gelezen ($($before.Count))"
+    Assert-True (($before -join "`n") -ceq ($after -join "`n")) 'dezelfde tokens zonder de commentaren: er is niets anders dan commentaar weggevallen'
+
+    $session = New-Session
+    Reset-Fake
+    $part = Read-LayersPart -Session $session -Part 'wdac'
+    Assert-True ($part.Ok -and $script:FakeCalls[0].Text.EndsWith($sent) -and $script:FakeCalls[0].Text.Length -lt 60000) 'Run Command krijgt die tekst, met het voorvoegsel ervoor'
+}
+
 Invoke-ImageTest -Name 'Alle delen lezen: acht delen in vaste volgorde met het venster een minuut voor de aanvalstest, het logboek van de aanvalstest in stukken met controle, en een bewaker die opgaf slaat de rest over' -Action {
     Reset-Fake
     $layers = Get-AppControlLayers -Session (New-Session) -AcceptanceStarted $acceptanceStarted
