@@ -26,6 +26,30 @@ $script:AgentTimeoutMinutes = 20
 $script:ProbeIntervalSeconds = 30
 $script:StablePolls = 3
 
+# De echte staat van de Entra-join (dsregcmd /status op de VM) komt binnen enkele minuten na de extensie; de pipeline wacht hoogstens zo lang.
+$script:EntraJoinTimeoutMinutes = 5
+$script:EntraJoinIntervalSeconds = 20
+$script:EntraJoinScriptName = 'Read-EntraJoin.ps1'
+$script:EntraJoinLogScriptName = 'Read-EntraJoinLog.ps1'
+$script:EntraJoinLogMaxLines = 14
+# Bekende foutcodes van de extensie AADLoginForWindows. Bron: Microsoft Learn, 'Sign in to a Windows virtual machine in Azure by using
+# Microsoft Entra ID' (Troubleshoot deployment problems: Device name already exists, -2145648574, -2145648607) en voor 0x801c0083 een antwoord
+# op Microsoft Q&A (geen documentatie). De hex-waarden zijn de omrekening van het getal met teken.
+$script:EntraJoinKnownCodes = @(
+    [pscustomobject]@{
+        Decimal = '-2145648509'; Hex = '0x801c0083'
+        Meaning = 'de hostnaam (de computernaam van de VM) is al in gebruik door een ander apparaat in de tenant. Azure ruimt het apparaat van een verwijderde VM niet op in Entra. Geef de VM een unieke computernaam of verwijder het oude apparaat in Entra (Devices).'
+    },
+    [pscustomobject]@{
+        Decimal = '-2145648574'; Hex = '0x801c0042'
+        Meaning = 'de extensie kan de tenantgegevens niet opvragen (DSREG_E_MSI_TENANTID_UNAVAILABLE): de VM heeft geen systeemtoegewezen identiteit, of de metadata-service van Azure is niet bereikbaar.'
+    },
+    [pscustomobject]@{
+        Decimal = '-2145648607'; Hex = '0x801c0021'
+        Meaning = 'enterpriseregistration.windows.net is niet bereikbaar (DSREG_AUTOJOIN_DISC_FAILED): controleer het uitgaande verkeer en de DNS van de VM.'
+    }
+)
+
 function Format-Minute {
     [CmdletBinding()]
     param(
@@ -1285,6 +1309,213 @@ function Get-FirstBootStateLine {
         })
 }
 
+# --- De Entra-join ---
+
+# De extensie AADLoginForWindows meldt provisioningState Succeeded ook als de join mislukte (gemeten in de rooktest van 24 december 2026: de
+# extensie was klaar na 1,2 minuten terwijl AzureAdJoined=NO bleef). De pipeline meet daarom de echte staat met dsregcmd /status op de VM
+# (Read-EntraJoin.ps1: alleen AzureAdJoined en DomainJoined) en wacht hoogstens EntraJoinTimeoutMinutes op AzureAdJoined=YES.
+function ConvertFrom-EntraJoinOutput {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    $result = $null
+    foreach ($line in @([string] $Text -split "`r?`n")) {
+        $match = [regex]::Match($line, '^RISE-ENTRA (\{.*\})\s*$')
+        if ($match.Success) {
+            try { $result = $match.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop } catch { $result = $null }
+        }
+    }
+    if ($null -eq $result) {
+        return [pscustomobject]@{ Valid = $false; AzureAdJoined = 'onbekend'; DomainJoined = 'onbekend' }
+    }
+    $azure = [string] (Get-OptionalProperty -InputObject $result -Name 'azureAdJoined' -Default 'onbekend')
+    $domain = [string] (Get-OptionalProperty -InputObject $result -Name 'domainJoined' -Default 'onbekend')
+    if ($azure -cnotin 'YES', 'NO') { $azure = 'onbekend' }
+    if ($domain -cnotin 'YES', 'NO') { $domain = 'onbekend' }
+    return [pscustomobject]@{ Valid = $true; AzureAdJoined = $azure; DomainJoined = $domain }
+}
+
+# Een meting: joined (AzureAdJoined=YES), not-joined, unreachable (de Run Command mislukte) of invalid (geen geldige resultaatregel).
+function Invoke-EntraJoinOnce {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
+        -ScriptText (Get-RunCommandScriptText -Name $script:EntraJoinScriptName) -Description 'Entra-join meten (dsregcmd /status)'
+    if (-not $run.Success) {
+        return [pscustomobject]@{ Kind = 'unreachable'; AzureAdJoined = 'onbekend'; DomainJoined = 'onbekend'; Detail = $run.Detail }
+    }
+    $parsed = ConvertFrom-EntraJoinOutput -Text $run.StdOut
+    if (-not $parsed.Valid) {
+        # De tekst die de VM teruggaf wordt niet getoond: het is vrije tekst van een VM in het subscription. Alleen de omvang telt.
+        return [pscustomobject]@{
+            Kind = 'invalid'; AzureAdJoined = 'onbekend'; DomainJoined = 'onbekend'
+            Detail = "de uitvoer bevat geen geldige resultaatregel RISE-ENTRA (uitvoer: $(Get-OutputShape -Text $run.StdOut); de tekst zelf wordt niet getoond)"
+        }
+    }
+    $kind = if ($parsed.AzureAdJoined -eq 'YES') { 'joined' } else { 'not-joined' }
+    return [pscustomobject]@{ Kind = $kind; AzureAdJoined = $parsed.AzureAdJoined; DomainJoined = $parsed.DomainJoined; Detail = '' }
+}
+
+# Wacht tot AzureAdJoined YES is, of tot de limiet. Joined is alleen waar bij YES; de laatste meting staat in AzureAdJoined.
+function Wait-EntraJoined {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [int] $TimeoutMinutes = $script:EntraJoinTimeoutMinutes,
+
+        [int] $IntervalSeconds = $script:EntraJoinIntervalSeconds
+    )
+
+    $state = [pscustomobject]@{ Polls = 0; Unreachable = 0; Invalid = 0; Last = $null }
+    $poll = {
+        param($Session, $State)
+
+        $one = Invoke-EntraJoinOnce -Session $Session
+        $State.Polls++
+        $State.Last = $one
+        if ($one.Kind -eq 'unreachable') { $State.Unreachable++ }
+        if ($one.Kind -eq 'invalid') { $State.Invalid++ }
+        Write-SafeLine "  Entra-join $($State.Polls): AzureAdJoined=$($one.AzureAdJoined)$(if ($one.Detail) { "; $($one.Detail)" } else { '' })"
+        [pscustomobject]@{ Done = ($one.Kind -eq 'joined'); Value = $one }
+    }
+    $wait = Invoke-WithPolling -Probe $poll -ProbeArgument @($Session, $state) -TimeoutSeconds ($TimeoutMinutes * 60) `
+        -IntervalSeconds $IntervalSeconds -Sleep $Session.Sleep -Clock $Session.Clock
+    $last = $state.Last
+    return [pscustomobject]@{
+        Measured = $true
+        Joined = (-not $wait.TimedOut)
+        AzureAdJoined = $(if ($null -ne $last) { [string] $last.AzureAdJoined } else { 'onbekend' })
+        DomainJoined = $(if ($null -ne $last) { [string] $last.DomainJoined } else { 'onbekend' })
+        Polls = $state.Polls
+        Unreachable = $state.Unreachable
+        Invalid = $state.Invalid
+        WaitedSeconds = $wait.WaitedSeconds
+        TimeoutMinutes = $TimeoutMinutes
+        Evidence = $null
+    }
+}
+
+# Een korte uitleg bij elke bekende code die in de tekst voorkomt (het getal met teken of de hex-waarde).
+function Get-EntraJoinExplanation {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    $found = [System.Collections.Generic.List[string]]::new()
+    foreach ($known in $script:EntraJoinKnownCodes) {
+        $decimal = '(?<![0-9])' + [regex]::Escape($known.Decimal) + '(?![0-9])'
+        $hex = '(?i)(?<![0-9a-f])' + [regex]::Escape($known.Hex) + '(?![0-9a-f])'
+        if ([regex]::IsMatch([string] $Text, $decimal) -or [regex]::IsMatch([string] $Text, $hex)) {
+            $found.Add("$($known.Decimal) ($($known.Hex)): $($known.Meaning)")
+        }
+    }
+    return @($found)
+}
+
+# Na een mislukte join: de nieuwste meldingen van de bron AADLoginForWindowsHandler in het logboek Application (Read-EntraJoinLog.ps1, alleen
+# lezen), afgekapt en gemaskeerd, met de uitleg van de bekende codes. Gooit nooit een fout.
+function Get-EntraJoinEvidence {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $evidence = [ordered]@{ Ran = $false; Ok = $false; Events = 0; Lines = @(); Explanations = @(); Detail = '' }
+    try {
+        $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
+            -ScriptText (Get-RunCommandScriptText -Name $script:EntraJoinLogScriptName) -Description 'logboek van de extensie AADLoginForWindows lezen'
+        if (-not $run.Success) {
+            $evidence.Detail = "de Run Command mislukte: $($run.Detail)"
+        }
+        else {
+            $lines = [System.Collections.Generic.List[string]]::new()
+            foreach ($line in @($run.StdOut -split "`r?`n")) {
+                $match = [regex]::Match($line, '^RISE-ENTRA-LOG (\{.*\})\s*$')
+                if ($match.Success) {
+                    try {
+                        $result = $match.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop
+                        $evidence.Ok = (([string] (Get-OptionalProperty -InputObject $result -Name 'ok' -Default $false)) -eq 'True')
+                        $evidence.Events = [int] (Get-OptionalProperty -InputObject $result -Name 'events' -Default 0)
+                    }
+                    catch {
+                        $evidence.Ok = $false
+                    }
+                }
+                elseif ($line.StartsWith('ENTRA-LOG ', [StringComparison]::Ordinal) -and $lines.Count -lt $script:EntraJoinLogMaxLines) {
+                    $lines.Add((ConvertTo-DiagnoseLine -Text $line.Substring(10)))
+                }
+            }
+            $evidence.Ran = $true
+            $evidence.Lines = @($lines)
+            $evidence.Explanations = @(Get-EntraJoinExplanation -Text ($lines -join "`n"))
+            if (-not $evidence.Ok) { $evidence.Detail = 'het script gaf geen geldige resultaatregel RISE-ENTRA-LOG met ok waar' }
+        }
+    }
+    catch {
+        $evidence.Detail = "het lezen van het logboek brak af: $(Get-ShortText -Text $_.Exception.Message -MaxLength 200)"
+    }
+    return [pscustomobject]$evidence
+}
+
+# De sectie Diagnose eerste start voor een test-VM waarvan de Entra-join niet lukte: wat de pipeline mat en wat het logboek van de extensie zegt.
+function Get-EntraJoinSectionLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Result
+    )
+
+    $join = Get-OptionalProperty -InputObject $Result -Name 'EntraJoin'
+    if ($null -eq $join -or $join.Joined -eq $true) {
+        return @()
+    }
+    $extension = @($Result.Steps | Where-Object { $_.Name -eq 'entra-extensie' }) | Select-Object -First 1
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("#### Entra-join van test-VM $($Result.Index) (gallery $($Result.Gallery), regio $($Result.Region))")
+    $lines.Add('')
+    $lines.Add("De test-VM kwam niet verder dan de Entra-join. De pipeline mat met dsregcmd /status op de VM: na $(Format-Minute -Seconds $join.WaitedSeconds) minuten ($($join.Polls) metingen, hoogstens $($join.TimeoutMinutes) minuten wachten) was AzureAdJoined=$($join.AzureAdJoined) en DomainJoined=$($join.DomainJoined).$(if ($null -ne $extension) { " De extensie AADLoginForWindows meldde klaar na $(Format-Minute -Seconds $extension.Seconds) minuten, maar de extensie meldt dat ook als de join mislukt." } else { '' })")
+    $lines.Add('')
+    $lines.Add("- Computernaam van de VM: $($Result.ComputerName)")
+    $evidence = Get-OptionalProperty -InputObject $join -Name 'Evidence'
+    if ($null -eq $evidence -or -not $evidence.Ran) {
+        $detail = if ($null -ne $evidence -and $evidence.Detail) { $evidence.Detail } else { 'het logboek is niet gelezen' }
+        $lines.Add("- Logboek van de extensie: niet gelezen ($detail).")
+        return @($lines)
+    }
+    $lines.Add("- Logboek Application, bron AADLoginForWindowsHandler: $($evidence.Events) gebeurtenis(sen); hieronder elke melding een keer, de nieuwste eerst, afgekapt en gemaskeerd (x is het aantal keer).")
+    $lines.Add('')
+    if (@($evidence.Lines).Count -gt 0) {
+        foreach ($line in @(ConvertTo-DiagnoseBlockLine -Line @($evidence.Lines))) { $lines.Add($line) }
+    }
+    else {
+        $lines.Add('Er staat geen melding van die bron in het logboek.')
+    }
+    $lines.Add('')
+    if ($evidence.Detail) {
+        $lines.Add("- Let op: $($evidence.Detail).")
+    }
+    if (@($evidence.Explanations).Count -gt 0) {
+        $lines.Add('- Uitleg bij bekende codes:')
+        foreach ($text in @($evidence.Explanations)) { $lines.Add("  - $text") }
+    }
+    else {
+        $lines.Add('- De meldingen bevatten geen code die de pipeline kent; de oorzaak is niet vastgesteld.')
+    }
+    return @($lines)
+}
+
 # --- Het oordeel ---
 
 # enforced: de probe moet ready zijn en de aanvalstest moet slagen. audit: er blokkeert niets, dus slaagt de VM als de stappen
@@ -1367,9 +1598,29 @@ function Format-TestVmLine {
     if (@($Result.Steps).Count -gt 0) {
         $lines.Add("  - Duur per stap: $(@($Result.Steps | ForEach-Object { "$($_.Name) $(Format-Minute -Seconds $_.Seconds) min" }) -join '; ')")
     }
-    $join = @($Result.Steps | Where-Object { $_.Name -eq 'entra-join' }) | Select-Object -First 1
-    if ($null -ne $join) {
-        $lines.Add("  - Meetpunt Entra-join: de extensie AADLoginForWindows was klaar na $(Format-Minute -Seconds $join.Seconds) minuten")
+    $computerName = [string] (Get-OptionalProperty -InputObject $Result -Name 'ComputerName' -Default '')
+    $entraJoin = Get-OptionalProperty -InputObject $Result -Name 'EntraJoin'
+    $extension = @($Result.Steps | Where-Object { $_.Name -eq 'entra-extensie' }) | Select-Object -First 1
+    if ($computerName) {
+        # Een test-VM die aan Entra joint, laat een apparaat achter dat bij het verwijderen van de VM blijft staan; de pipeline heeft geen
+        # Graph-rechten om het te verwijderen. De naam hier maakt het opruimen in Entra (Devices) mogelijk.
+        $device = if ($null -ne $entraJoin -and $entraJoin.AzureAdJoined -eq 'YES') {
+            'AzureAdJoined was YES: er staat een apparaat met deze naam in Entra dat blijft staan als de VM verdwijnt (de pipeline kan het niet verwijderen); ruim het op in Entra, Devices'
+        }
+        elseif ($null -ne $entraJoin) {
+            "AzureAdJoined was $($entraJoin.AzureAdJoined): volgens dsregcmd is er geen apparaat aangemaakt"
+        }
+        else {
+            'de join is niet gemeten (postBuild.entraJoin staat uit of de VM bereikte die stap niet)'
+        }
+        $lines.Add("  - Computernaam van de VM: $computerName; $device")
+    }
+    if ($null -ne $extension) {
+        $measure = ''
+        if ($null -ne $entraJoin) {
+            $measure = "; dsregcmd /status op de VM meldde AzureAdJoined=$($entraJoin.AzureAdJoined) na $(Format-Minute -Seconds $entraJoin.WaitedSeconds) minuten wachten ($($entraJoin.Polls) metingen)$(if ($entraJoin.Joined) { '' } else { ': de join is NIET gelukt' })"
+        }
+        $lines.Add("  - Meetpunt Entra-join: de extensie AADLoginForWindows was klaar na $(Format-Minute -Seconds $extension.Seconds) minuten (dat bewijst de join niet)$measure")
     }
     if ($null -ne $Result.TimeToReadySeconds) {
         $lines.Add("  - Meetpunt tijd tot ready: $(Format-Minute -Seconds $Result.TimeToReadySeconds) minuten, gerekend vanaf het begin van de uitrol van de VM$(if ($Result.Restarted) { ' en met een herstart' } else { '' })")

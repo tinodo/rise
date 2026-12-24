@@ -55,6 +55,7 @@ function Invoke-TestVmCycle {
         Gallery = $Plan.Gallery
         Region = $Plan.Region
         VmName = $Plan.VmName
+        ComputerName = $Plan.ComputerName
         Passed = $false
         Stage = 'voorbereiding'
         Failure = ''
@@ -65,6 +66,7 @@ function Invoke-TestVmCycle {
         Acceptance = $null
         Evidence = $null
         Hygiene = $null
+        EntraJoin = $null
         FirstBootState = @()
         FirstStart = 'niet bereikt'
         Diagnose = $null
@@ -122,12 +124,21 @@ function Invoke-TestVmCycle {
 
         if ($Settings.EntraJoin) {
             $result.Stage = 'entra-join'
-            [void] (Invoke-TimedStep -Steps $steps -Name 'entra-join' -Clock $clock -Action {
+            [void] (Invoke-TimedStep -Steps $steps -Name 'entra-extensie' -Clock $clock -Action {
                     $joinParameters = New-TestVmParameters -Plan $Plan -Settings $Settings -ImageDefinitionName $Context.Config.imageDefinition `
                         -ImageVersion $ImageVersion -Tags $Context.RunTags -ProfileJson $PostProfile.Json -Phase Entra
                     Invoke-ValidatedAzDeployment -ResourceGroup $group -Name "rise-testvm-$($Plan.Index)-entra-$($Context.RunId)" -TemplateFile $Context.TestVmTemplate `
                         -Parameters $joinParameters -WorkDirectory $Context.WorkDirectory
                 })
+            # De extensie meldt klaar ook als de join mislukte: de echte staat (AzureAdJoined) komt van dsregcmd op de VM.
+            $join = Invoke-TimedStep -Steps $steps -Name 'entra-join' -Clock $clock -Action {
+                Wait-EntraJoined -Session $session
+            }
+            $result.EntraJoin = $join
+            if (-not $join.Joined) {
+                $join.Evidence = Get-EntraJoinEvidence -Session $session
+                throw "De Entra-join is niet gelukt: dsregcmd /status op de VM meldde na $(Format-Minute -Seconds $join.WaitedSeconds) minuten nog AzureAdJoined=$($join.AzureAdJoined) ($($join.Polls) metingen). De extensie AADLoginForWindows meldt klaar, maar dat bewijst de join niet. Het logboek van de extensie staat in de sectie 'Diagnose eerste start'."
+            }
         }
         else {
             $warnings.Add('postBuild.entraJoin staat uit. De eerste start van het image wacht dan tevergeefs op de Entra-join.')
@@ -309,6 +320,7 @@ function Invoke-PostBuildTests {
         WorkDirectory = $Context.WorkDirectory
         RepositoryRoot = Get-OptionalProperty -InputObject $Context -Name 'RepositoryRoot' -Default (Get-ImageRepositoryRoot)
         RunId = $Context.RunId
+        RunAttempt = [int] (Get-OptionalProperty -InputObject $Context -Name 'RunAttempt' -Default 1)
         RunResourceGroup = $Context.RunResourceGroup
         RunTags = $Context.RunTags
         TestVmTemplate = $Context.TestVmTemplate
@@ -322,7 +334,7 @@ function Invoke-PostBuildTests {
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })")
     $failed = $false
     try {
-        $plans = @(Get-TestVmPlan -Config $Context.Config -Settings $settings)
+        $plans = @(Get-TestVmPlan -Config $Context.Config -Settings $settings -RunId ([string] $Context.RunId) -RunAttempt $effective.RunAttempt)
         [void] (Assert-VmBudget -TestVmCount $plans.Count)
         $postProfile = New-PostBuildProfile -Config $Context.Config -RepositoryRoot $effective.RepositoryRoot
         $lines.Add("- Test-VM's: $($plans.Count) van maat $($settings.VmSize), elk in de resource group van de run met een eigen tijdelijk testnetwerk; zonder AVD-registratie")

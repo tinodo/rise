@@ -237,6 +237,71 @@ try {
             Assert-Equal 0 $constrained.ExitCode "in Constrained Language Mode: $($constrained.StdErr)"
             Assert-Equal $normal.StdOut $constrained.StdOut 'dezelfde uitvoer in Constrained Language Mode'
         }
+
+        Invoke-ImageTest -Name 'Entra-join lezen: dsregcmd levert alleen YES of NO, het logboek van de extensie is gemaskeerd, gegroepeerd en begrensd, ook in Constrained Language Mode' -Action {
+            $folder = Join-Path $work 'entra'
+            New-Item -ItemType Directory -Force -Path $folder | Out-Null
+            $joinScript = Join-Path (Get-ImageRoot) 'build\runcommand\Read-EntraJoin.ps1'
+            $logScript = Join-Path (Get-ImageRoot) 'build\runcommand\Read-EntraJoinLog.ps1'
+            $guid = '00000000-0000-0000-0000-000000000902'
+            $mail = 'jan.jansen' + '@' + 'example.com'
+            $profileFolder = 'C:\' + 'Users\' + 'jan.jansen' + '\AppData\Local'
+            $driverText = @'
+$RiseEntraDsreg = @('             AzureAdJoined : NO', '          EnterpriseJoined : NO', '              DomainJoined : NO', '                  TenantId : @@GUID@@')
+Write-Output ('CASE1 ' + (& '@@JOIN@@'))
+$RiseEntraDsreg = @('             AzureAdJoined : YES', '              DomainJoined : NO')
+Write-Output ('CASE2 ' + (& '@@JOIN@@'))
+$RiseEntraDsreg = @('             AzureAdJoined : MISSCHIEN @@MAIL@@', '              DomainJoined : ja')
+Write-Output ('CASE3 ' + (& '@@JOIN@@'))
+$RiseEntraDsreg = @()
+Write-Output ('CASE4 ' + (& '@@JOIN@@'))
+Write-Output '=== LOG1'
+$RiseEntraEvents = @(
+    @{ Time = [datetime] '2026-12-21T20:10:00Z'; Id = 1; Message = 'AAD Join failed with status code: -2145648509. DeviceEnroller:AzureSecureVMEnroll failed 0x801c0083. The hostname is already used by another device in this tenant for @@MAIL@@ in @@PROFILE@@ id @@GUID@@' },
+    @{ Time = [datetime] '2026-12-21T20:09:00Z'; Id = 1; Message = 'AAD Join failed with status code: -2145648509. DeviceEnroller:AzureSecureVMEnroll failed 0x801c0083. The hostname is already used by another device in this tenant for @@MAIL@@ in @@PROFILE@@ id @@GUID@@' },
+    @{ Time = [datetime] '2026-12-21T20:08:00Z'; Id = 7; Message = ('een tweede melding met een teken ' + [char] 233 + ' en een nieuwe regel' + [char] 10 + 'op regel twee') }
+)
+& '@@LOG@@'
+Write-Output '=== LOG2'
+$RiseEntraEvents = @(1..20 | ForEach-Object { @{ Time = [datetime] '2026-12-21T20:00:00Z'; Id = 5; Message = ('melding ' + $_) } })
+& '@@LOG@@'
+Write-Output '=== LOG3'
+$RiseEntraEvents = @()
+& '@@LOG@@'
+'@
+            $driverText = $driverText.Replace('@@JOIN@@', $joinScript).Replace('@@LOG@@', $logScript).Replace('@@GUID@@', $guid).Replace('@@MAIL@@', $mail).Replace('@@PROFILE@@', $profileFolder)
+            $driver = @($driverText -split "`r?`n")
+            $normal = Invoke-WindowsPowerShell -ScriptText ($driver -join "`n") -Folder $folder
+            Assert-Equal 0 $normal.ExitCode "de scripts draaien: $($normal.StdErr)"
+            $constrained = Invoke-WindowsPowerShell -ScriptText ((@("`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'") + $driver) -join "`n") -Folder $folder
+            Assert-Equal 0 $constrained.ExitCode "in Constrained Language Mode: $($constrained.StdErr)"
+            Assert-Equal $normal.StdOut $constrained.StdOut 'dezelfde uitvoer in Constrained Language Mode'
+
+            $out = $normal.StdOut
+            Assert-True ($out -match 'CASE1 RISE-ENTRA \{"azureAdJoined":"NO","domainJoined":"NO"\}') 'NO en NO'
+            Assert-True ($out -match 'CASE2 RISE-ENTRA \{"azureAdJoined":"YES","domainJoined":"NO"\}') 'YES'
+            Assert-True ($out -match 'CASE3 RISE-ENTRA \{"azureAdJoined":"onbekend","domainJoined":"onbekend"\}') 'een andere waarde is onbekend en komt niet in de uitvoer'
+            Assert-True ($out -match 'CASE4 RISE-ENTRA \{"azureAdJoined":"onbekend","domainJoined":"onbekend"\}') 'zonder regels is alles onbekend'
+            Assert-True (-not $out.Contains($guid) -and -not $out.Contains($mail) -and -not $out.Contains('MISSCHIEN')) 'de uitvoer van de meting bevat geen ID, geen e-mailadres en geen vrije tekst van dsregcmd'
+            $log1 = [regex]::Match($out, '(?s)=== LOG1\s*(.*?)\s*=== LOG2').Groups[1].Value
+            $log1Lines = @($log1 -split "`r?`n" | Where-Object { $_ })
+            Assert-Equal 3 $log1Lines.Count 'twee verschillende meldingen en de resultaatregel'
+            Assert-True ($log1Lines[0] -match '^ENTRA-LOG 2026-12-21 20:10:00Z id 1 x2: AAD Join failed with status code: -2145648509\. DeviceEnroller:AzureSecureVMEnroll failed 0x801c0083\.') 'dezelfde melding komt een keer, met het aantal en de tijd van de nieuwste'
+            Assert-True ($log1Lines[0].Contains('for <upn> in ') -and $log1Lines[0].Contains('\<user>\AppData\Local id <id>')) 'het e-mailadres, de profielmap en de GUID zijn gemaskeerd'
+            Assert-True ($log1Lines[1] -cmatch '^ENTRA-LOG 2026-12-21 20:08:00Z id 7 x1: een tweede melding met een teken \? en een nieuwe regel op regel twee$') 'tekens buiten ASCII zijn vraagtekens en een nieuwe regel is een spatie'
+            Assert-Equal 'RISE-ENTRA-LOG {"ok":true,"events":3,"distinct":2}' $log1Lines[2] 'de resultaatregel telt de gebeurtenissen en de verschillende meldingen'
+            Assert-True ($log1 -cmatch '\A[\x20-\x7e\r\n]+\z') 'alleen ASCII'
+            Assert-True (-not $log1.Contains($guid) -and -not $log1.Contains($mail) -and -not $log1.Contains('jan.jansen')) 'geen ID, e-mailadres of gebruikersnaam'
+            $log2 = [regex]::Match($out, '(?s)=== LOG2\s*(.*?)\s*=== LOG3').Groups[1].Value
+            $log2Lines = @($log2 -split "`r?`n" | Where-Object { $_ })
+            Assert-Equal 14 $log2Lines.Count 'hoogstens 12 meldingen, een regel voor wat niet getoond is en de resultaatregel'
+            Assert-Equal 12 @($log2Lines | Where-Object { $_ -match '^ENTRA-LOG 2026-12-21 20:00:00Z id 5 x1: melding \d+$' }).Count 'twaalf meldingen'
+            Assert-Equal 'ENTRA-LOG nog 8 andere melding(en) niet getoond' $log2Lines[12] 'de rest wordt geteld'
+            Assert-Equal 'RISE-ENTRA-LOG {"ok":true,"events":20,"distinct":20}' $log2Lines[13] 'de resultaatregel'
+            $log3 = ($out -split '=== LOG3')[1].Trim()
+            Assert-True ($log3 -match 'ENTRA-LOG geen gebeurtenissen van AADLoginForWindowsHandler in het logboek Application') 'zonder gebeurtenissen staat dat er'
+            Assert-True ($log3 -match 'RISE-ENTRA-LOG \{"ok":true,"events":0,"distinct":0\}') 'en is dat geen fout'
+        }
     }
 }
 finally {

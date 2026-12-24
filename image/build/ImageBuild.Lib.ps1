@@ -1932,7 +1932,55 @@ function New-TestVmPassword {
     return -join $chars
 }
 
-# Eén test-VM per gallery uit postBuild.galleries, in de eerste doelregio van die gallery.
+# De Windows-computernaam van een test-VM: uniek per run, poging en index. Een test-VM die verdwijnt, laat zijn apparaat in Entra achter (Azure
+# ruimt het niet op); een volgende VM met dezelfde naam kan dan niet joinen (0x801c0083: de hostnaam is al in gebruik in de tenant). Vorm: rt, de
+# laatste 8 cijfers van het run-id (met nullen aangevuld), a en de poging (1 tot 9), i en de index (1 tot 99), bijvoorbeeld rt74783276a1i1. Hoogstens
+# 15 tekens (Windows), alleen letters en cijfers (dus nooit alleen cijfers) en uit het run-id te herleiden, zodat een apparaat in Entra bij een
+# run te vinden is. De naam van de resource blijft vm-risetest-N: die staat in de eigen resource group van de run.
+function New-TestVmComputerName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $RunId,
+
+        [int] $RunAttempt = 1,
+
+        [Parameter(Mandatory)]
+        [int] $Index
+    )
+
+    if ($RunId -notmatch '^[0-9]{1,20}$') {
+        throw 'Het run-id van de computernaam van een test-VM bestaat uit 1 tot 20 cijfers.'
+    }
+    if ($RunAttempt -lt 1 -or $RunAttempt -gt 9) {
+        throw "De poging van de run ($RunAttempt) past niet in de computernaam van een test-VM (1 tot 9)."
+    }
+    if ($Index -lt 1 -or $Index -gt 99) {
+        throw "De index van de test-VM ($Index) past niet in de computernaam van een test-VM (1 tot 99)."
+    }
+    $padded = $RunId.PadLeft(8, '0')
+    return ('rt' + $padded.Substring($padded.Length - 8) + 'a' + $RunAttempt + 'i' + $Index)
+}
+
+# Een geldige Windows-computernaam voor een test-VM: 1 tot 15 tekens, letters, cijfers en koppeltekens, niet alleen cijfers en niet met een
+# koppelteken aan het begin of het eind.
+function Test-TestVmComputerName {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string] $Name
+    )
+
+    if ([string]::IsNullOrEmpty($Name) -or $Name.Length -gt 15) {
+        return $false
+    }
+    return ($Name -cmatch '^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$') -and ($Name -notmatch '^[0-9]+$')
+}
+
+# Eén test-VM per gallery uit postBuild.galleries, in de eerste doelregio van die gallery. Met een RunId krijgt elke VM een eigen
+# computernaam (New-TestVmComputerName); zonder RunId is het plan alleen bruikbaar om de galleries en regio's te lezen, en New-TestVmParameters
+# weigert dan een VM te maken.
 function Get-TestVmPlan {
     [CmdletBinding()]
     param(
@@ -1940,7 +1988,11 @@ function Get-TestVmPlan {
         [object] $Config,
 
         [Parameter(Mandatory)]
-        [object] $Settings
+        [object] $Settings,
+
+        [string] $RunId = '',
+
+        [int] $RunAttempt = 1
     )
 
     $plans = [System.Collections.Generic.List[object]]::new()
@@ -1951,13 +2003,17 @@ function Get-TestVmPlan {
         if ($null -eq $gallery) {
             throw "postBuild.galleries noemt gallery '$name', maar die staat niet in galleries."
         }
+        $computerName = ''
+        if (-not [string]::IsNullOrEmpty($RunId)) {
+            $computerName = New-TestVmComputerName -RunId $RunId -RunAttempt $RunAttempt -Index $index
+        }
         $plans.Add([pscustomobject]@{
                 Index = $index
                 Gallery = [string] $gallery.name
                 GalleryResourceGroup = [string] $gallery.resourceGroup
                 Region = [string] @($gallery.targetRegions)[0].name
                 VmName = "vm-risetest-$index"
-                ComputerName = "risetest$index"
+                ComputerName = $computerName
                 NetworkName = "vnet-risetest-$index"
             })
     }
@@ -1996,6 +2052,9 @@ function New-TestVmParameters {
 
     if ($ImageVersion -notmatch '^[0-9]{4}\.[0-9]{1,2}\.[0-9]+$') {
         throw 'De test-VM gebruikt een exacte imageversie in de vorm jjjj.m.n, nooit latest.'
+    }
+    if (-not (Test-TestVmComputerName -Name ([string] $Plan.ComputerName))) {
+        throw 'De test-VM heeft geen geldige computernaam. Maak het plan met Get-TestVmPlan -RunId: elke test-VM krijgt een eigen naam per run, poging en index.'
     }
     $parameters = [ordered]@{
         location = $Plan.Region

@@ -196,6 +196,8 @@ function Invoke-FakeCommand {
         'vm run-command' {
             $scriptFile = ([string] (Get-OptionValue -Arguments $Arguments -Name '--scripts')).TrimStart('@')
             $text = Get-Content -LiteralPath $scriptFile -Raw
+            # De meting van de Entra-join (voor de eerste start) staat buiten de lijst met scripts en buiten de tellingen van deze test.
+            if ($text -match 'RISE-ENTRA \{') { return New-RunCommandAnswer -StdOut 'RISE-ENTRA {"azureAdJoined":"YES","domainJoined":"NO"}' }
             $fake.ScriptTexts.Add($text)
             $trimmed = $text.Trim()
             if ($fake.Restarted) {
