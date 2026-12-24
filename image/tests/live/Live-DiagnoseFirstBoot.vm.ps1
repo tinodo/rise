@@ -170,7 +170,7 @@ Invoke-ImageTest -Name 'Live: elk deel van Diagnose-FirstBoot.ps1 draait met de 
 
             # Het plan van first-boot.ps1: de opdracht van de taak zonder -Apply, afsluitcode 0, de uitvoer van de stub.
             Assert-True ($texts[3] -match 'PLAN opdracht \(argumenten van de taak, zonder -Apply\): ') "$mode : deel 3 gebruikt de argumenten van de taak"
-            Assert-True ($texts[3] -notmatch 'PLAN opdracht [^\r\n]* -Apply') "$mode : het plan draait zonder -Apply"
+            Assert-True ($texts[3] -notmatch 'PLAN opdracht \([^)]*\): [^\r\n]*-Apply') "$mode : het plan draait zonder -Apply"
             Assert-True ($texts[3] -match 'PLAN afsluitcode: 0;') "$mode : het plan geeft afsluitcode 0 ($($texts[3]))"
             Assert-True ($texts[3] -match '\| Plan voor first-boot\.ps1 \(stub van de live toets\)') "$mode : de uitvoer van het plan staat in het deel"
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'bin\applied.txt'))) "$mode : de stub kreeg geen -Apply"
