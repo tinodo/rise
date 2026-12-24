@@ -306,17 +306,22 @@ function Measure-LiveWindow {
 
     $events = @()
     if (-not $Baseline) {
-        $deadline = (Get-Date).AddSeconds($EventWaitSeconds)
-        while ($true) {
-            $events = @(Get-LiveFilterEvents -Since $started)
-            $agentAllowed = @($events | Where-Object { $_.Agent -and $_.Id -eq 5156 }).Count
-            if ($agentAllowed -gt 0 -or (Get-Date) -ge $deadline) { break }
-            Start-Sleep -Seconds 4
+        try {
+            $deadline = (Get-Date).AddSeconds($EventWaitSeconds)
+            while ($true) {
+                $events = @(Get-LiveFilterEvents -Since $started)
+                $agentAllowed = @($events | Where-Object { $_.Agent -and $_.Id -eq 5156 }).Count
+                if ($agentAllowed -gt 0 -or (Get-Date) -ge $deadline) { break }
+                Start-Sleep -Seconds 4
+            }
+            foreach ($line in @(Format-LiveEvents -Events $events)) { Write-Measurement ($Label + ': Security ' + $line) }
+            if ($events.Count -eq 0) { Write-Measurement ($Label + ': geen Security 5156 of 5157 gezien (de controle van het Filtering Platform staat mogelijk niet aan)') }
+            $forbidden = Get-LiveAgentLogForbidden -From $logFrom
+            Write-Measurement ($Label + ': WaAppAgent.log: ' + $forbidden + ' regels met forbidden by its access permissions in het venster (-1 is niet te lezen)')
         }
-        foreach ($line in @(Format-LiveEvents -Events $events)) { Write-Measurement ($Label + ': Security ' + $line) }
-        if ($events.Count -eq 0) { Write-Measurement ($Label + ': geen Security 5156 of 5157 gezien (de controle van het Filtering Platform staat mogelijk niet aan)') }
-        $forbidden = Get-LiveAgentLogForbidden -From $logFrom
-        Write-Measurement ($Label + ': WaAppAgent.log: ' + $forbidden + ' regels met forbidden by its access permissions in het venster (-1 is niet te lezen)')
+        catch {
+            Write-Measurement ($Label + ': de gebeurtenissen of het logboek van de agent waren niet te lezen: ' + $_.Exception.Message)
+        }
     }
     return [pscustomobject]@{ Label = $Label; Results = $results; Events = $events }
 }
@@ -404,9 +409,17 @@ function Remove-LiveWatchdog {
     Unregister-ScheduledTask -TaskName 'rise-live-watchdog' -Confirm:$false -ErrorAction SilentlyContinue
 }
 
-# Het plan van RISE (base.json) zoals first-boot.ps1 het maakt; hier zonder RemoveForeignRules.
+# Het plan van RISE (base.json) zoals first-boot.ps1 het maakt; hier zonder RemoveForeignRules. De hosts (activering en
+# certificaten) krijgen een nepresolver met adressen uit 10.200.0.0/16: de regels worden alleen aangemaakt, niet gebruikt.
 $rules = @(Get-RiseFirewallRules -Directory $firewallDirectory)
-$basePlan = @(Get-RiseFirewallPlan -Rules $rules -Resolver { param($HostName) throw 'base.json heeft geen hosts' })
+$fakeAddresses = @{}
+$number = 0
+foreach ($hostName in @($rules | ForEach-Object { $_.hosts } | Sort-Object -Unique)) {
+    $number++
+    $fakeAddresses[[string] $hostName] = @(('10.200.{0}.1' -f $number), ('10.200.{0}.2' -f $number))
+}
+$resolver = { param($HostName) return $fakeAddresses[$HostName] }.GetNewClosure()
+$basePlan = @(Get-RiseFirewallPlan -Rules $rules -Resolver $resolver)
 $baseCreate = @($basePlan | Where-Object { $_.Operation -ceq 'CreateRule' })
 
 $profilesBefore = @(Get-LiveProfiles)

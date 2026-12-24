@@ -1,70 +1,102 @@
 # Firewall van de VM
 
-Uitgaand verkeer op de VM staat standaard dicht (besluit 7). Deze map bevat de regels die daar doorheen mogen. Het schema is [`firewall.schema.json`](../../schemas/firewall.schema.json). De code die de regels laadt, er een plan van maakt en dat plan toepast, staat in [`RisePolicy.psm1`](../../payload/scripts/lib/RisePolicy.psm1).
+Uitgaand verkeer op de VM staat standaard dicht (besluit 7). Deze map bevat de regels die daar doorheen mogen. Het schema is [`firewall.schema.json`](../../schemas/firewall.schema.json). De code die de regels laadt, er een plan van maakt en dat plan toepast (als transactie, met een controle en terugdraaien), staat in [`RisePolicy.psm1`](../../payload/scripts/lib/RisePolicy.psm1). De controle na het dichtzetten (`Test-RiseAgentReachable`) en het oordeel van de probe staan in [`RiseVm.psm1`](../../payload/scripts/lib/RiseVm.psm1).
 
 De netwerkbeheerder blijft de eerste grens. De firewall van de VM is een tweede laag, onafhankelijk van die van het netwerk.
 
 Verwijzingen naar een besluit, § of proef gaan over het ontwerp (versie 1.1), dat bij de eigenaar staat (zie `image/README.md`).
 
+Bewijs staat hier met een label: **gemeten** (op de wegwerp-runner van GitHub, met de run erbij), **afgeleid** (uit gemeten feiten of uit de code, niet zelf waargenomen) en **NIET GEMETEN**. Een regel die NIET GEMETEN en NIET bewezen is, staat ook zo in zijn eigen beschrijving in `base.json`.
+
 ## Bestanden
 
 | Bestand | Inhoud |
 |---|---|
-| `base.json` | de regels voor het systeem: DNS, DHCP, de Azure-agent, de AVD-agent, activering en certificaten |
+| `base.json` | de regels voor het systeem: DNS, DHCP (aanvraag en antwoord), het platformverkeer van de Azure-agent (voor SYSTEM), de AVD-agent, activering en certificaten |
 | `packs\<pack>.json` | de eindpunten van een pakket, een bestand per pakket (maakt de build; zie `image/README.md`) |
 
 Elke regelnaam begint met `rise-`. Het plan verwijdert elke firewallregel die zo niet begint (of zet hem uit, als verwijderen niet lukt). Zo gelden alleen de eigen regels.
 
-Een toestemming noemt altijd een `service` (de korte naam van een Windows-service) of een `program` (een volledig pad zonder jokerteken), nooit allebei en nooit geen van beide. Een regel voor een pakket noemt het programma van het pakket. Een regel voor `svchost.exe`, `cmd.exe`, `powershell.exe` en enkele andere programma's wordt geweigerd, want zo'n regel zet ook het programma van een student open. Hosts zijn gewone hostnamen zonder jokerteken. Het plan zet ze om in adressen.
+Een toestemming is aan precies een ding gebonden: een `service` (de korte naam van een Windows-service), een `program` (een volledig pad zonder jokerteken) of, **alleen in `base.json`**, `localUser` met precies de SDDL van SYSTEM, `D:(A;;CC;;;S-1-5-18)`. Nooit twee van de drie en nooit geen. Een regel voor een pakket noemt het programma van het pakket. Een regel voor `svchost.exe`, `cmd.exe`, `powershell.exe` en enkele andere programma's wordt geweigerd, want zo'n regel zet ook het programma van een student open. Een `localUser` bij een toestemming buiten `base.json`, of met een andere waarde dan die van SYSTEM, wordt geweigerd. Een blokregel mag een vrije `localUser` houden; `base.json` heeft geen blokregel (een test controleert dat). Hosts zijn gewone hostnamen zonder jokerteken. Het plan zet ze om in adressen.
 
 ## Zo gebruik je het
 
 ```powershell
 Import-Module .\image\payload\scripts\lib\RisePolicy.psm1
+Import-Module .\image\payload\scripts\lib\RiseVm.psm1
 $rules = @(Get-RiseFirewallRules -Directory .\image\policy\firewall)
 $rules += @(Get-RiseFirewallRules -Directory .\image\policy\firewall\packs -Name $packs)
 $rules += @(Get-RiseEdgeFirewallRules -Sites $sites)
 $resolver = { param($HostName) Resolve-RiseHostAddress -HostName $HostName }
 $plan = @(Get-RiseFirewallPlan -Rules $rules -Resolver $resolver)
-Invoke-RiseFirewallPlan -Plan $plan
+Invoke-RiseFirewallPlan -Plan $plan                       # alleen tonen
+Invoke-RiseFirewallPlan -Plan $plan -Apply -Verify { Test-RiseAgentReachable } -SnapshotPath C:\RISE\state\firewall-before.wfw
 ```
 
 - `Invoke-RiseFirewallPlan` toont zonder `-Apply` alleen wat er zou gebeuren en verandert niets. Met `-Apply` voert het de stappen uit met de NetSecurity-cmdlets. Dat is alleen bedoeld voor de VM tijdens de eerste start en voor een wegwerp-runner. De gewone tests gebruiken `-Apply` nooit.
-- `-OnlySteps` beperkt het plan tot de stappen `RemoveRiseRules`, `CreateRule`, `SkipRule` en `Warning`. Elke andere stap (de profielen op Block zetten, vreemde regels weghalen of uitzetten) wordt geweigerd, ook zonder `-Apply` en voordat er iets gebeurt. Zo kan een live-test op de runner de regels meten zonder de firewall dicht te kunnen zetten: `Invoke-RiseFirewallPlan -Plan $plan -OnlySteps RemoveRiseRules,CreateRule -Apply`. Een test controleert dat de live-tests alleen die vorm gebruiken.
+- Een plan dat de firewall dichtzet (de stappen `SetProfile` of `RemoveForeignRules`) wordt met `-Apply` altijd als **transactie** uitgevoerd en vraagt dan `-Verify` (de controle erna) en `-SnapshotPath` (waar de momentopname komt). Ontbreekt een van beide, dan is de fout `firewall-apply-failed` en is er niets toegepast. Zie 'Sluitvolgorde, controle en terugdraaien'.
+- `-OnlySteps` beperkt het plan tot de stappen `RemoveRiseRules`, `CreateRule`, `SkipRule` en `Warning`. Elke andere stap (de profielen op Block zetten, vreemde regels weghalen of uitzetten) wordt geweigerd, ook zonder `-Apply` en voordat er iets gebeurt. Zo kan een live-test op de runner de regels meten zonder de firewall dicht te kunnen zetten: `Invoke-RiseFirewallPlan -Plan $plan -OnlySteps RemoveRiseRules,CreateRule -Apply`. Een test controleert dat de live-tests alleen die vorm gebruiken, op een uitzondering na: `Live-Firewall-Closing.vm.ps1` zet uitgaand wel dicht, met compensatieregel, bewaker en terugdraaien (zie 'Live gemeten').
 - Het plan hangt niet af van de machine waarop het wordt gemaakt. Alleen de resolver levert adressen. De tests geven een nepresolver mee. Maak het plan voordat je het toepast: de echte resolver heeft dan nog DNS nodig.
-- `Get-RiseFirewallRules` laadt de `*.json`-bestanden direct in de map, niet in submappen. Het geeft de waarde van `localUser` ongecontroleerd door aan `New-NetFirewallRule -LocalUser`.
-- De volgorde van het plan is vast: drie profielen (Domain, Private, Public) op uitgaand en inkomend Block, daarna alle vreemde regels weg, daarna de regels van RISE weg en opnieuw maken (gesorteerd op naam). Het plan is zo gemaakt dat opnieuw toepassen dezelfde regels geeft. Voor de regelstappen is dat live gemeten (zie hieronder).
-- Een host zonder adres is een fout. Met `-SkipUnresolved` geeft het plan een waarschuwing en slaat het de regel over (of laat alleen de adressen over die wel bekend zijn). De VM blijft dan dicht: dat is de veilige kant.
+- `Get-RiseFirewallRules` laadt de `*.json`-bestanden direct in de map, niet in submappen.
+- De volgorde van het plan is vast en veilig: eerst de regels van RISE weg en alle toestaanregels maken (gesorteerd op naam), dan de vreemde regels weg, en pas als **laatste** de drie profielen (Domain, Private, Public) aan met uitgaand en inkomend Block. Het plan is zo gemaakt dat opnieuw toepassen dezelfde regels geeft.
+- Een host zonder adres is een fout. Met `-SkipUnresolved` geeft het plan een waarschuwing en slaat het de regel over (of laat alleen de adressen over die wel bekend zijn). De VM blijft dan dicht voor die host: dat is de veilige kant.
 - `-ProfileApps` (alias `-Packs`) laat regels van andere pakketten weg. Een regel van een pakket krijgt de eigenschap `pack` als het bestand in een map `packs` staat.
 - `Get-RiseEdgeFirewallRules` maakt de regels voor de websites van het profiel: exacte hosts, TCP 443, gebonden aan `msedge.exe` (standaardpad van de stabiele versie), in blokken van 50 hosts (`rise-edge-sites-1`, `-2`, ...).
 - **Het platform is alleen voor `base.json`.** Een regel van een pakket of van Edge mag de metadata-service (169.254.169.254), de WireServer (168.63.129.16), het bereik 169.254.0.0/16 en het bereik 127.0.0.0/8 niet noemen, en ook geen bereik dat er een deel van insluit (bijvoorbeeld 168.63.0.0/16 of 0.0.0.0/0). In IPv6 gaat het om `::1`, `fe80::/10` en IPv4-adressen in IPv6-schrijfwijze (`::ffff:0:0/96`). `Get-RiseFirewallRules` weigert zo'n regel bij het laden en `Get-RiseFirewallPlan` weigert hem bij het maken van het plan. Het plan weigert ook als de resolver een host omzet naar zo'n adres (de resolver kan een naam naar een platformadres laten wijzen), ook met `-SkipUnresolved`. Reden: standaard dicht beschermt niet tegen een expliciete toestemming.
-- Om dezelfde reden geldt een toestemming buiten `base.json` zonder hosts of adressen als te ruim: ze zou voor elk adres gelden. Ze wordt geweigerd. `base.json` mag dat wel (DNS en DHCP noemen geen adres) en een blokregel ook. Alleen een bestand dat precies `base.json` heet en niet in een map `packs` staat, telt als base.
+- Om dezelfde reden geldt een toestemming buiten `base.json` zonder hosts of adressen als te ruim: ze zou voor elk adres gelden. Ze wordt geweigerd. `base.json` mag dat wel (DNS, DHCP en TCP 443 voor SYSTEM noemen geen adres) en een blokregel ook. Alleen een bestand dat precies `base.json` heet en niet in een map `packs` staat, telt als base.
 - Zet het resultaat van deze functies altijd in `@()`.
+
+## Sluitvolgorde, controle en terugdraaien
+
+De belangrijkste eis voor de productie: **de VM mag nooit onbereikbaar achterblijven.** Een VM zonder agent is voor de pipeline niet meer te lezen of te herstellen (Run Command en de extensies lopen via de agent). Daarom sluit de firewall in deze volgorde, als transactie (`Invoke-RiseFirewallTransaction`, aangeroepen door `Invoke-RiseFirewallPlan`):
+
+1. **Momentopname.** De profielen (aan, standaard inkomend, standaard uitgaand) en de namen van alle regels worden gelezen en het beleid gaat naar `C:\RISE\state\firewall-before.wfw` (`netsh advfirewall export`; Learn: *Exports the current firewall policy settings to a specified file*). Lukt dat niet, dan is er niets veranderd en is de fout `firewall-apply-failed`.
+2. **Eerst alle toestaanregels.** De regels van RISE worden weggehaald en opnieuw gemaakt. Er is dan nog geen standaard dicht.
+3. **Dan de vreemde regels weg** (verwijderen, of uitzetten als dat niet lukt).
+4. **Pas als laatste** gaan uitgaand en inkomend op Block, voor elk van de drie profielen.
+5. **Zelfcontrole als SYSTEM** (`Test-RiseAgentReachable`): TCP-verbindingen naar de WireServer op poort 80 en 32526 (hoogstens drie pogingen, 3 seconden time-out, 2 seconden wachten) en een DNS-vraag (`login.microsoftonline.com`, ook drie pogingen). De metadata-service (TCP 80) wordt een keer geprobeerd en alleen gemeld: ze houdt de firewall niet tegen. De controle draait als SYSTEM, zoals de taak van de eerste start en zoals de agent: de regels voor SYSTEM gelden voor dit proces ook, dus een fout daarin zie je hier en niet pas als de agent wegvalt.
+6. **Mislukt een stap of de controle, dan draait alles terug:** het beleid uit de momentopname wordt teruggezet (`netsh advfirewall import`; Learn: *Imports firewall policy settings from a specified file into the current policy store*), elke regel van RISE die er voor de momentopname niet was wordt weggehaald (een import kan samenvoegen in plaats van vervangen) en de standaardacties van de profielen worden hersteld. Blijft er na het terugzetten iets staan dat niet klopt, dan gaat uitgaand toch open (Allow voor elk profiel) als laatste redding. De VM blijft bereikbaar voor diagnose.
+7. **Na een geslaagde controle** wordt de momentopname verwijderd. Na een geslaagd terugdraaien ook; na een mislukt terugdraaien blijft het bestand staan voor diagnose.
+
+| Code | Afsluitcode van `apply-profile.ps1` | Betekenis |
+|---|---|---|
+| `firewall-agent-unreachable` | 21 | de WireServer is na het dichtzetten niet bereikbaar voor SYSTEM; de firewall is teruggedraaid |
+| `firewall-dns-unreachable` | 22 | een naam is na het dichtzetten niet op te lossen (de WireServer wel); de firewall is teruggedraaid |
+| `firewall-apply-failed` | 23 | een stap mislukte, of de momentopname, of de aanroep was onvolledig; de firewall is teruggedraaid (of nooit veranderd) |
+| `firewall-rollback-failed` | 24 | het terugdraaien zelf liet iets staan; uitgaand is dan geopend; de foutmelding noemt de oorspronkelijke code |
+
+`first-boot.ps1` maakt van de afsluitcode de reden in `state\first-boot.json` (`failure`); elke andere afsluitcode van `apply-profile.ps1` blijft `apply-profile-failed`. De taak van de eerste start probeert het daarna opnieuw (herstart bij een fout, hoogstens vijf pogingen): elke poging maakt een nieuwe momentopname. De lijst met codes staat op twee plaatsen (`RisePolicy.psm1` en `RiseVm.psm1`); een test houdt ze gelijk.
+
+**Wat de zelfcontrole wel en niet bewijst.** Ze bewijst dat een SYSTEM-proces vlak na het dichtzetten de WireServer (TCP 80 en 32526) bereikt en een naam kan oplossen. Ze bewijst niet dat de handlers van de extensies (Run Command, AADLoginForWindows) dat ook kunnen: of die onder een ander token draaien, is **NIET GEMETEN**. Ze bewijst ook niets over TCP 443 naar Azure (Run Command geeft zijn resultaat daarover), over de AVD-agent (de registratie ontbreekt op een testVM), over DHCP na een herstart of over wat er later gebeurt.
 
 ## Besluiten
 
-- Er is geen blokregel voor studenten en geen regel per gebruiker (`localUser`). In Windows Firewall wint een blokregel van een toestemming. Een voorwaarde op de groep Users zou ook SYSTEM raken en de gastagent breken. De bescherming is: standaard dicht, plus toestemmingen die aan een service zijn gebonden. Een test controleert dat `base.json` geen blokregel heeft.
-- Het ontwerp (besluit 7) noemt ook een expliciete blokregel voor studenten. Dat is hier bewust niet gedaan. Of een regel per gebruiker op uitgaand verkeer werkt, is niet gemeten (proef 5).
-- DNS (UDP en TCP 53) is gebonden aan de DNS Client-service (`Dnscache`), want de resolver van Windows vraagt namens de applicaties. Een applicatie met een eigen resolver krijgt dus geen DNS. De DNS-server is `168.63.129.16` of een eigen server van het netwerk, daarom staat er geen adres bij.
-- De metadata-service en de WireServer krijgen alleen de services die ze nodig hebben (besluit 7).
+- **De platformregels zijn aan SYSTEM gebonden, niet aan een service** (`rise-wireserver-system`, `rise-imds-system`, `rise-azure-https-system`; `localUser` met de SDDL van SYSTEM). Reden, gemeten op de runner (24 december 2026, run 51548668604; Windows Server 2025, build 26100, Guest Agent 2.7.41491.1243): `RdAgent` en `WindowsAzureGuestAgent` draaien als LocalSystem met service-SID-type **NONE**. Een regel die op een service is gebonden, past op verkeer van een proces met het service-SID van die service; bij NONE heeft het proces dat SID niet. Een uitgaande blokregel op `-Service WindowsAzureGuestAgent` of `-Service RdAgent` pakte in vier van vier vensters niets, terwijl een blokregel op het programma (`-Program`) wel verkeer pakte (5 tot 13 gebeurtenissen per venster), een blokregel op `Dnscache` (type UNRESTRICTED) wel en een blokregel met `-LocalUser 'D:(A;;CC;;;S-1-5-18)'` precies de agentprocessen en een SYSTEM-taak, en het proces van de gewone beheerder van de runner niet. De bevinding hoort bij dit platform; of de Windows 11-VM dezelfde agent draait, is **afgeleid**, niet gemeten.
+- **Een binding aan het programma van de agent is er niet:** het pad is versioneerd (`C:\WindowsAzure\GuestAgent_<versie>_<datum>\WaAppAgent.exe`) en verandert bij een update van de agent.
+- **Geen regel zonder binding voor de WireServer of de metadata-service.** Dan kan elk goedgekeurd programma, ook Edge, erbij. De metadata-service levert de userData en dus het profiel; de WireServer levert de extensies en hun instellingen. Alleen SYSTEM heeft een regel. De winst: een student (een gewone gebruiker) bereikt geen van beide.
+- **TCP 443 voor SYSTEM (`rise-azure-https-system`) is een bewuste verbreding.** Elk SYSTEM-proces mag naar elk adres op 443. De adresset AzureCloud is geen vaste lijst; een student draait niet als SYSTEM. Wie SYSTEM wordt, is al door de rest van het beleid (applicatiecontrole, rechten) tegengehouden of verloren. Dit is een afweging, geen meting.
+- Er is geen blokregel voor studenten. In Windows Firewall wint een blokregel van een toestemming, en een voorwaarde op de groep Users zou ook SYSTEM kunnen raken. De bescherming is: standaard dicht, plus toestemmingen die aan SYSTEM of aan een service of programma zijn gebonden. Een test controleert dat `base.json` geen blokregel heeft. Een blokregel met `-LocalUser` voor SYSTEM is gemeten (zie boven), maar een blokregel voor studenten is niet gebouwd.
+- **DNS en DHCP blijven aan hun service gebonden** (`Dnscache` en `Dhcp` zijn UNRESTRICTED: gemeten). DNS (UDP en TCP 53) heeft geen adres, want de DNS-server is `168.63.129.16` of een eigen server van het netwerk. Een applicatie met een eigen resolver krijgt dus geen DNS.
+- **Het DHCP-antwoord** (`rise-dhcp-client-reply`, inkomend UDP, bronpoort 67, service `Dhcp`) is nieuw: de ingebouwde inkomende regels (Core Networking) zijn weg, en een verlenging van de lease heeft het antwoord nodig. De regel is als inkomende regel met `remotePorts` 67 en de service `Dhcp` gemaakt; dat past op het antwoord omdat de service de lokale poort 68 bezit (**afgeleid**). **NIET GEMETEN** op een VM, ook niet na een herstart.
+- **De AVD-regels** (`rise-imds-avd-agent`, `rise-avd-agent-https`, `rise-avd-session-https`, `rise-avd-turn-optional`) blijven gebonden aan `RDAgentBootLoader` en `TermService`. **NIET GEMETEN en NIET bewezen:** het SID-type van `RDAgentBootLoader` is onbekend en kan NONE zijn, zoals bij de Azure-agent (dan past de regel niet); `TermService` is UNRESTRICTED (gemeten op de runner), maar of de sessie via die service naar de AVD-gateway gaat, is een aanname. De testVM's hebben geen AVD-registratie, dus dit is nu niet te bewijzen. Een VM met een echte AVD-registratie moet het tonen (de agent op `RDAgentBootLoader`, `Get-Service` en `sc.exe qsidtype`, en Security 5157).
 - Hosts met een regiocode zijn gegevens, geen code. Er staat er geen in de regels: de AVD-regels zijn niet op een host gericht (zie hieronder).
 
 ## Regels in base.json
 
-| Regel | Service | Verkeer | Status |
+| Regel | Binding | Verkeer | Status |
 |---|---|---|---|
-| `rise-dns-client-udp`, `rise-dns-client-tcp` | `Dnscache` | poort 53, elk adres | ontwerp §8 |
-| `rise-dhcp-client` | `Dhcp` | UDP 67, elk adres | de eerste aanvraag is een broadcast |
-| `rise-wireserver-guest-agent` | `WindowsAzureGuestAgent` | TCP 80 en 32526 naar 168.63.129.16 | Learn: de VM-agent gebruikt de WireServer |
-| `rise-wireserver-rdagent` | `RdAgent` | idem | idem |
-| `rise-imds-guest-agent` | `WindowsAzureGuestAgent` | TCP 80 naar 169.254.169.254 | binding is een aanname (proef 5) |
-| `rise-imds-avd-agent` | `RDAgentBootLoader` | idem | staat in de lijst van de session host op Learn; binding is een aanname (proef 5) |
-| `rise-azure-https-guest-agent` | `WindowsAzureGuestAgent` | TCP 443, elk adres | Run Command, extensies, Entra-join: zie open punten |
-| `rise-avd-agent-https` | `RDAgentBootLoader` | TCP 443, elk adres | AVD-hosts met jokertekens: zie open punten |
-| `rise-avd-session-https` | `TermService` | TCP 443, elk adres | aanname (proef 5) |
-| `rise-avd-turn-optional` | `TermService` | UDP 3478 naar 51.5.0.0/16 | optioneel (TURN); zonder deze regel gaat AVD via TCP; aanname (proef 5) |
-| `rise-activation-kms` | `sppsvc` | TCP 1688 naar `azkms.core.windows.net` | host wordt omgezet; aanname (proef 5) |
-| `rise-cert-root-update` | `CryptSvc` | TCP 80 naar `ctldl.windowsupdate.com` | host wordt omgezet; aanname (proef 5) |
+| `rise-dns-client-udp`, `rise-dns-client-tcp` | service `Dnscache` | uitgaand poort 53, elk adres | ontwerp §8; service-binding gemeten (UNRESTRICTED) |
+| `rise-dhcp-client` | service `Dhcp` | uitgaand UDP 67, elk adres | de eerste aanvraag is een broadcast |
+| `rise-dhcp-client-reply` | service `Dhcp` | inkomend UDP, bronpoort 67 | nieuw; NIET GEMETEN op een VM |
+| `rise-wireserver-system` | SYSTEM | uitgaand TCP 80 en 32526 naar 168.63.129.16 | Learn: de VM-agent gebruikt de WireServer; binding zie 'Live gemeten' |
+| `rise-imds-system` | SYSTEM | uitgaand TCP 80 naar 169.254.169.254 | idem; de metadata-service bevat het profiel |
+| `rise-azure-https-system` | SYSTEM | uitgaand TCP 443, elk adres | Run Command, extensies, Entra-join, updates van RdAgent; bewuste verbreding |
+| `rise-imds-avd-agent` | service `RDAgentBootLoader` | uitgaand TCP 80 naar 169.254.169.254 | staat in de lijst van de session host op Learn; NIET GEMETEN en NIET bewezen |
+| `rise-avd-agent-https` | service `RDAgentBootLoader` | uitgaand TCP 443, elk adres | AVD-hosts met jokertekens; NIET GEMETEN en NIET bewezen |
+| `rise-avd-session-https` | service `TermService` | uitgaand TCP 443, elk adres | NIET GEMETEN en NIET bewezen (aanname) |
+| `rise-avd-turn-optional` | service `TermService` | uitgaand UDP 3478 naar 51.5.0.0/16 | optioneel (TURN); zonder deze regel gaat AVD via TCP; NIET GEMETEN en NIET bewezen |
+| `rise-activation-kms` | service `sppsvc` | uitgaand TCP 1688 naar `azkms.core.windows.net` | host wordt omgezet; aanname (proef 5) |
+| `rise-cert-root-update` | service `CryptSvc` | uitgaand TCP 80 naar `ctldl.windowsupdate.com` | host wordt omgezet; aanname (proef 5) |
 
 De regel voor TURN is optioneel. Zonder deze regel gaat AVD via TCP.
 
@@ -72,52 +104,70 @@ De regel voor TURN is optioneel. Zonder deze regel gaat AVD via TCP.
 
 | Host of groep | Regel of status |
 |---|---|
-| `*.wvd.microsoft.com`, `*.service.windows.cloud.microsoft`, `*.windows.cloud.microsoft`, `*.windows.static.microsoft` | Jokertekens kunnen niet in een regel van de VM. Learn geeft voor AVD geen IP-bereiken. `rise-avd-agent-https` laat de agent daarom TCP 443 naar elk adres doen. De grens op hostnaam ligt bij de netwerkbeheerder. |
+| `*.wvd.microsoft.com`, `*.service.windows.cloud.microsoft`, `*.windows.cloud.microsoft`, `*.windows.static.microsoft` | Jokertekens kunnen niet in een regel van de VM. Learn geeft voor AVD geen IP-bereiken. `rise-avd-agent-https` laat de agent daarom TCP 443 naar elk adres doen. De grens op hostnaam ligt bij de netwerkbeheerder. De binding aan `RDAgentBootLoader` is NIET GEMETEN en NIET bewezen. |
 | `mrsglobalsteus2prod.blob.core.windows.net` (regiocode), `wvdportalstorageblob.blob.core.windows.net`, `catalogartifact.azureedge.net` | Vallen onder `rise-avd-agent-https`, voor zover de agent het verkeer maakt. Niet gemeten (proef 5). |
-| `enterpriseregistration.windows.net`, `pas.windows.net` (Entra-join) | Vallen onder `rise-azure-https-guest-agent`, voor zover de gastagent of een kindproces het verkeer maakt (zie open punten). Een regel op alleen deze hosts voegt niets toe zolang die regel bestaat. |
+| `enterpriseregistration.windows.net`, `pas.windows.net` (Entra-join) | Vallen onder `rise-azure-https-system`, voor zover SYSTEM het verkeer maakt (de extensie AADLoginForWindows en zijn kindprocessen: het token van de handlers is NIET GEMETEN). Een regel op alleen deze hosts voegt niets toe zolang die regel bestaat. |
 | `azkms.core.windows.net` | `rise-activation-kms`. |
 | `ctldl.windowsupdate.com` | `rise-cert-root-update`. |
-| `login.microsoftonline.com`, `oneocsp.microsoft.com`, `www.microsoft.com` en verwante certificaathosts | Niet in de gegevens: welke service ze opvraagt, is niet vastgesteld. Open punt. |
+| `login.microsoftonline.com`, `oneocsp.microsoft.com`, `www.microsoft.com` en verwante certificaathosts | Niet in de gegevens: welke service ze opvraagt, is niet vastgesteld. Open punt. De zelfcontrole na het dichtzetten lost wel `login.microsoftonline.com` op (alleen DNS, geen verbinding). |
 | `*.prod.warm.ingest.monitor.core.windows.net`, `gcs.prod.monitoring.core.windows.net` | Niet in de gegevens: het monitoringprogramma is niet vastgesteld. Open punt. |
-| 168.63.129.16 en 169.254.169.254 | De regels voor WireServer en metadata-service hierboven. |
+| 168.63.129.16 en 169.254.169.254 | De regels voor SYSTEM hierboven. Geen student kan erbij. |
 
 ## Live gemeten
 
-De live-test `Live-Firewall-Rules.vm.ps1` past alleen de regelstappen toe (`RemoveRiseRules` en `CreateRule`, via `-OnlySteps`). Dat doet hij op de wegwerp-runner van GitHub (Windows Server 2025, gemeten op 21 december 2026), in de workflow `image-live-tests.yml`, nooit lokaal. Hij maakt de 13 regels van `base.json` en 1 regel voor Edge, met een nepresolver (10.x-adressen). De profielen gaan nooit dicht en vreemde regels worden nooit aangeraakt.
+De runner van GitHub is een Azure-VM met dezelfde Guest Agent-familie als een VM van het image. Wat daar gemeten is, geldt voor die runner (Windows Server 2025, build 26100); of een Windows 11-VM zich gelijk gedraagt, is **afgeleid** uit dezelfde agent, niet gemeten.
+
+**Een meting van 24 december 2026 (run 51548668604; het meetscript staat niet in de repository):**
 
 | Onderwerp | Uitkomst |
 |---|---|
-| Regels | Elke regel is zo aangemaakt als het plan zegt: service of programma, protocol, poorten, adressen, uitgaand, Allow, alle profielen, geen gebruiker. Ze staan ook in de actieve opslag (`ActiveStore`). |
+| Service-SID-type | `RdAgent` en `WindowsAzureGuestAgent`: LocalSystem, type **NONE**. `Dnscache`, `Dhcp`, `sppsvc`, `CryptSvc`, `TermService`: UNRESTRICTED. `mpssvc` en `BFE`: RESTRICTED. |
+| Blokregel op een service | Op `RdAgent` en `WindowsAzureGuestAgent` pakte hij niets (0 gebeurtenissen in 4 van 4 vensters); op `Dnscache` wel. |
+| Blokregel op een programma | Pakte het verkeer van de agent wel (5 tot 13 gebeurtenissen per venster). |
+| Blokregel met `-LocalUser` voor SYSTEM | Blokkeerde precies de agentprocessen en een SYSTEM-taak; het proces van de gewone beheerder van de runner kon nog verbinden. |
+| Welke processen praten met het platform | `WaAppAgent.exe` en `WindowsAzureGuestAgent.exe` (en `WaSecAgentProv.exe`, een kind van `WaAppAgent.exe`) naar 168.63.129.16 op TCP 80 en 32526 en een keer naar 169.254.169.254 op TCP 80, allemaal onder `C:\WindowsAzure\GuestAgent_<versie>_<datum>\`. |
+| Wat een geblokkeerde verbinding laat zien | De verbinding mislukt met WSAEACCES ('forbidden by its access permissions') en de agent schrijft dat in `C:\WindowsAzure\Logs\WaAppAgent.log`. Security 5157 bestaat alleen als het auditbeleid *Filtering Platform Connection* voor mislukkingen aan staat. |
+
+De volgende tabel komt uit de live-tests en wordt na elke run bijgewerkt; de METING-regels staan in de uitvoer van de workflow `image-live-tests.yml`.
+
+<!-- LIVE-RESULTAAT-VOLGT -->
+
+### Live-Firewall-Rules.vm.ps1
+
+De live-test `Live-Firewall-Rules.vm.ps1` past alleen de regelstappen toe (`RemoveRiseRules` en `CreateRule`, via `-OnlySteps`). Dat doet hij op de wegwerp-runner van GitHub (Windows Server 2025), in de workflow `image-live-tests.yml`, nooit lokaal. Hij maakt de 13 regels van `base.json` en 1 regel voor Edge, met een nepresolver (10.x-adressen). De profielen gaan nooit dicht en vreemde regels worden nooit aangeraakt.
+
+| Onderwerp | Uitkomst |
+|---|---|
+| Regels | Elke regel is zo aangemaakt als het plan zegt: service of programma of SYSTEM, protocol, poorten, adressen, richting, Allow, alle profielen. Ze staan ook in de actieve opslag (`ActiveStore`). De lokale gebruiker wordt als SID-lijst vergeleken, want Windows schrijft de SDDL anders (de test toont het gelezen LocalUser als METING). |
 | Namen van services | `Dnscache`, `Dhcp`, `RdAgent`, `WindowsAzureGuestAgent`, `CryptSvc`, `sppsvc` en `TermService` bestaan op de runner (een Azure-VM). Dat zegt niets over welke service het verkeer maakt. |
 | Een service die niet bestaat | `RDAgentBootLoader` bestaat niet op de runner en de regel is toch gemaakt. Een typfout in een servicenaam valt dus niet op bij het toepassen. |
 | CIDR | `51.5.0.0/16` komt terug als `51.5.0.0/255.255.0.0`. |
 | Opnieuw toepassen | Dezelfde regels, zonder dubbelen. |
 | Alleen `RemoveRiseRules` | Haalt alle regels van RISE weg en niets anders. |
 | `-WhatIf` | Maakt niets aan. |
-| Vreemde regels en profielen | 341 vreemde regels voor en na, de profielen onveranderd. |
+| Vreemde regels en profielen | Het aantal vreemde regels en de profielen zijn na de test gelijk aan ervoor. |
 
 ### Nog niet gemeten
 
-- Wat uitgaand standaard dicht doet met het verkeer. De runner mag nooit dicht.
-- Of verkeer van een service echt onder de regel van die service valt (de service-SID), ook voor kindprocessen.
-- Inkomend DHCP en al het echte verkeer van de VM.
-- De stappen die uitgaand dichtzetten en vreemde regels weghalen. Die draaien in geen enkele test.
+- Of een proces van een **handler van een extensie** (Run Command, AADLoginForWindows) als SYSTEM draait en dus onder `rise-wireserver-system` valt. De agent zelf is gemeten, de handlers niet.
+- De AVD-agent en de sessie (zie 'Besluiten'): service-SID-type van `RDAgentBootLoader`, de binding aan `TermService`.
+- Inkomend DHCP (het antwoord op een verlenging, ook na een herstart).
+- De stap die vreemde regels weghaalt, op de runner: die draait in geen enkele live-test (de transactie draait er wel, zonder `RemoveForeignRules`).
+- Het gedrag op een Windows 11-VM met Trusted Launch, na de bouw van een nieuw image. Het beleid wordt in het image gebakken: het bewijs op een echte VM komt pas na een nieuwe bouw.
 
 ## Open punten
 
 Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens gezet.
 
-- **Regels per gebruiker op uitgaand verkeer zijn niet gemeten (proef 5).** Daarom is er geen blokregel en geen `localUser`. Werkt zo'n regel wel, dan kan een latere versie een expliciete blokregel voor studenten toevoegen.
-- **Werkt het met uitgaand dicht?** Of de AVD-agent, de extensies en het bijwerken van de agent werken met uitgaand standaard dicht, staat niet vast (ontwerp, besluit 7). Dat geldt voor alle bindingen aan een service. Proef 5 meet het.
-- **Kindprocessen.** Of een kindproces van een service (de extensies draaien onder de gastagent) onder de regel van die service valt, is niet vastgesteld. Het gaat onder meer om de Entra-join.
+- **Werkt het met uitgaand dicht?** Of de AVD-agent, de extensies en het bijwerken van de agent werken met uitgaand standaard dicht, staat niet vast (ontwerp, besluit 7). De agent zelf en SYSTEM zijn op de runner gemeten (zie boven); de AVD-agent en de handlers niet. Proef 5 meet het op een echte VM.
+- **Kindprocessen.** De handlers van de extensies draaien onder de gastagent; welk token ze hebben, is niet vastgesteld. Draaien ze als SYSTEM, dan vallen ze onder de regels voor SYSTEM; draaien ze als een ander account, dan niet en vraagt een handler een eigen regel. Het gaat onder meer om de Entra-join.
 - **Welke service maakt het verkeer?** `TermService` (sessie en TURN), `sppsvc` (activering), `CryptSvc` (certificaten) en `RDAgentBootLoader` (metadata-service) zijn aannames. Dat staat ook in de beschrijving van de regels.
-- **Run Command** geeft zijn resultaat via TCP 443 naar Azure. De adresset AzureCloud is geen vaste lijst en staat niet als hosts in de gegevens. `rise-azure-https-guest-agent` laat daarom elk adres toe voor de gastagent. Beperken kan alleen met een lijst die steeds wordt bijgewerkt. Dat is niet gebouwd.
-- **Ontbrekende hosts.** Zie de tabel hierboven: `login.microsoftonline.com`, de overige certificaathosts, de hosts voor monitoring, en de controle op netwerkverbinding van Windows (`www.msftconnecttest.com`). DHCPv6 (UDP 547) staat ook niet open.
+- **Run Command** geeft zijn resultaat via TCP 443 naar Azure. De adresset AzureCloud is geen vaste lijst en staat niet als hosts in de gegevens. `rise-azure-https-system` laat daarom elk adres toe voor SYSTEM. Beperken kan alleen met een lijst die steeds wordt bijgewerkt. Dat is niet gebouwd.
+- **Ontbrekende hosts.** Zie de tabel hierboven: `login.microsoftonline.com`, de overige certificaathosts, de hosts voor monitoring, en de controle op netwerkverbinding van Windows (`www.msftconnecttest.com`). DHCPv6 (UDP 547), NTP (UDP 123) en ICMP staan ook niet open. Of de tijd van de VM dan nog klopt, is niet gemeten (Azure kan de tijd via de Hyper-V-integratie van de host halen; dat is niet nagegaan).
 - **Adressen van hosts.** Het plan zet hosts één keer om. Hosts achter een CDN wisselen van adres. Het ontwerp wil de adressen tijdens de sessie verversen. Dat is niet gebouwd: het plan is opnieuw te maken en opnieuw toe te passen, omdat het de regels van RISE eerst verwijdert.
-- **Volgorde bij een fout.** Het plan sluit eerst en maakt daarna de regels. Gaat het toepassen halverwege mis, dan blijft de VM dicht, met alleen de regels die al waren gemaakt. Dat is veilig, maar de VM is dan niet bruikbaar. Het alternatief (eerst de regels maken) laat een VM achter die deels open is.
-- **Beleid en lokale opslag.** Beleid (GPO) gaat normaal boven lokale instellingen. Staat de standaardactie van de firewall ook in een beleid, bijvoorbeeld in de basislijn van Microsoft (besluit 17), dan geldt mogelijk niet wat `Set-NetFirewallProfile` in de lokale opslag zet. Het plan raakt alleen de lokale opslag aan, dus ook geen regels uit een beleid. Niet gemeten op dit image. De probe moet de actieve opslag controleren (`-PolicyStore ActiveStore`).
+- **Terugdraaien is niet gedekt voor alles.** De transactie draait terug bij een fout in een stap of bij een mislukte zelfcontrole. Ze dekt niet: een VM die na een geslaagde controle later onbereikbaar wordt (bijvoorbeeld door een agentupdate die een nieuw proces of een nieuw adres gebruikt). Het veiligheidsnet voor een testVM (een geplande taak die blokkades vastlegt en uitgaand weer opent) is niet van deze map.
+- **Een import kan samenvoegen of vervangen.** De code veronderstelt niets: ze haalt na de import elke regel van RISE weg die er voor de momentopname niet was en herstelt de standaardacties. Wat `netsh advfirewall import` met een regel doet die niet in de momentopname staat, meet de live-test (zie boven).
+- **Beleid en lokale opslag.** Beleid (GPO) gaat normaal boven lokale instellingen. Staat de standaardactie van de firewall ook in een beleid, bijvoorbeeld in de basislijn van Microsoft (besluit 17), dan geldt mogelijk niet wat `Set-NetFirewallProfile` in de lokale opslag zet. Het plan raakt alleen de lokale opslag aan, dus ook geen regels uit een beleid. Niet gemeten op dit image. De probe controleert de actieve opslag (`-PolicyStore ActiveStore`).
 - **Ingebouwde regels.** Een regel die Windows opnieuw maakt, bijvoorbeeld na het aanzetten van een onderdeel, is niet getest. Ook niet: vaste filters van Windows die geen regel in de opslag zijn.
-- **Inkomend DHCP.** Het ontwerp laat inkomend verkeer dicht. Een DHCP-antwoord op een aanvraag (UDP 68) hoort bij het kernverkeer van Windows. Niet vastgesteld is of het nog binnenkomt als de ingebouwde inkomende regels weg zijn, zeker na de herstart die de engine na de eerste start doet. Proef 5 meet het. Blokkeert de firewall het antwoord, dan past een inkomende toestemming voor de service `Dhcp` (UDP, bronpoort 67) binnen het schema.
-- **Toepassen is maar deels getest.** `Invoke-RiseFirewallPlan -Apply` draait in geen enkele gewone test, want dat verandert de firewall van de machine. De live-test op de wegwerp-runner meet alleen de stappen voor regels (zie Live gemeten). De stappen die uitgaand dichtzetten en andere regels weghalen mogen daar nooit draaien: `-OnlySteps` weigert ze.
 - **Edge.** Het standaardpad van `msedge.exe` is het pad van de stabiele versie volgens Learn. Een andere versie of een ander pad vraagt `-Program`.
 - **Het platform, voor pakketten en Edge.** De controle werkt op adressen. Een host die niet via de resolver van het plan wordt omgezet, bijvoorbeeld omdat DNS na het dichtgaan anders antwoordt dan op het moment van het plan, valt buiten de controle. De IPv6-bereiken (`::1`, `fe80::/10`, `::ffff:0:0/96`) zijn afgeleid, niet uit Learn: Learn noemt voor de metadata-service en de WireServer alleen IPv4-adressen. Of Windows Firewall een regel naar een IPv4-adres in IPv6-schrijfwijze (`::ffff:a.b.c.d`) als het IPv4-adres behandelt, is niet gemeten; het is daarom geweigerd. De regel dat een toestemming buiten `base.json` hosts of adressen noemt, is een gevolg van dezelfde redenering en is niet gemeten. Een profiel met een host die naar het platform wijst, laat het plan falen: `apply-profile.ps1` stopt dan met `-Apply` en geeft zonder `-Apply` een waarschuwing (gelezen in de code van de runtime, niet gemeten).
