@@ -904,6 +904,53 @@ function Format-ProofAvdLines {
         }
         $lines.Add('')
     }
+    $measured = @($hosts | Where-Object {
+        $null -ne (Get-ProofValue -InputObject $_ -Name 'Guest') -or
+        [string] (Get-ProofValue -InputObject $_ -Name 'Diagnosis' -Default '')
+    })
+    if ($measured.Count -gt 0) {
+        $lines.Add('Gemeten in de VM na de herstart (bij een mislukte host: ten tijde van de diagnose):')
+        $lines.Add('')
+        foreach ($item in $measured) {
+            $guest = Get-ProofValue -InputObject $item -Name 'Guest'
+            $parts = [System.Collections.Generic.List[string]]::new()
+            $boot = Get-ProofValue -InputObject $item -Name 'BootAfterRequestSeconds'
+            if ($null -ne $boot) {
+                $parts.Add("opgestart $(Format-ProofSeconds -Seconds $boot) s na het verzoek")
+            }
+            if ($guest -is [System.Collections.IDictionary]) {
+                foreach ($pair in @(
+                    @('bootloader', 'BootLoader'), @('rdagent', 'RdAgent'),
+                    @('termservice', 'TermService'), @('guestagent', 'VM-agent'))) {
+                    if ($guest.Contains($pair[0])) {
+                        $parts.Add("$($pair[1]) $($guest[$pair[0]])")
+                    }
+                }
+                if ($guest.Contains('registered')) {
+                    $parts.Add("geregistreerd $($guest['registered'])")
+                }
+                if ($guest.Contains('aadjoined')) {
+                    $parts.Add("Entra-join $($guest['aadjoined'])")
+                }
+                if ($guest.Contains('agenterrors')) {
+                    $errorsText = "agentfouten in het logboek (laatste uur) $($guest['agenterrors'])"
+                    if ($guest.Contains('lasterrorid') -and $guest['lasterrorid'] -ne '0') {
+                        $errorsText += " (laatste id $($guest['lasterrorid']))"
+                    }
+                    $parts.Add($errorsText)
+                }
+                if ($guest.Contains('egresslogin') -and $guest.Contains('egresscatalog')) {
+                    $parts.Add("uitgaand: login $($guest['egresslogin']), catalogus $($guest['egresscatalog'])")
+                }
+            }
+            $diagnosis = [string] (Get-ProofValue -InputObject $item -Name 'Diagnosis' -Default '')
+            if ($diagnosis) {
+                $parts.Add($diagnosis)
+            }
+            $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $($parts -join '; ').")
+        }
+        $lines.Add('')
+    }
     $devices = @(Get-ProofValue -InputObject $Avd -Name 'LeftBehindDevices' -Default @())
     $possible = @(Get-ProofValue -InputObject $Avd -Name 'PossibleDevices' -Default @())
     if ($devices.Count -gt 0 -or $possible.Count -gt 0) {

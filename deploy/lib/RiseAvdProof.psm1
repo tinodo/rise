@@ -16,6 +16,7 @@ Import-Module (Join-Path $PSScriptRoot 'RiseProof.psm1')
 $script:ComputeApiVersion = '2024-07-01'
 $script:ExtensionName = 'AADLoginForWindows'
 $script:RunCommandName = 'rise-avd-agent'
+$script:CheckRunCommandName = 'rise-avd-check'
 # Upper bound of what a NAT gateway and a Standard public IP cost together per hour: the list price
 # of a NAT gateway is about 0.045 USD and of the address 0.005 USD. The data volume is negligible.
 $script:EgressUsdPerHourPerRegion = [decimal] 0.06
@@ -645,6 +646,150 @@ function Wait-ProofAvdDeployments {
     return @($failures)
 }
 
+function ConvertFrom-ProofAvdBootTime {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [hashtable] $Facts
+    )
+
+    # The boot time that the guest script reports, in seconds since 1 January 1970 (UTC), or $null.
+    if ($null -eq $Facts -or -not $Facts.ContainsKey('boottime')) {
+        return $null
+    }
+    $seconds = [long] 0
+    if ([long]::TryParse(
+            [string] $Facts['boottime'],
+            [System.Globalization.NumberStyles]::None,
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [ref] $seconds) -and $seconds -gt 1000000000 -and $seconds -lt 4000000000) {
+        return [DateTimeOffset]::FromUnixTimeSeconds($seconds).UtcDateTime
+    }
+    return $null
+}
+
+function Invoke-ProofAvdGuestCheck {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Hosts,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [string] $ScriptText,
+
+        [Parameter(Mandatory)]
+        [double] $TimeoutMinutes,
+
+        [Parameter(Mandatory)]
+        [datetime] $DeadlineUtc,
+
+        [ValidateRange(0, 300)]
+        [int] $PollSeconds = 20
+    )
+
+    # Asks every VM what it looks like from inside: one managed Run Command per VM, without a secret,
+    # read until it ends, deleted again. The answer per VM is a state and the allow-listed facts.
+    $results = @{}
+    $submitted = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in $Hosts) {
+        $put = Invoke-ProofAvdRest `
+            -Method put -ResourceId "$($item.VmId)/runCommands/$script:CheckRunCommandName" `
+            -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+            -Body @{
+                location = $item.Region
+                properties = @{
+                    source = @{ script = $ScriptText }
+                    asyncExecution = $true
+                    timeoutInSeconds = 300
+                }
+            } `
+            -RetrySeconds $PollSeconds
+        if ($put.Success) {
+            $submitted.Add($item)
+        }
+        else {
+            $results[$item.VmName] = [pscustomobject]@{ State = 'niet gestart'; Facts = @{} }
+        }
+    }
+    [void] (Wait-ProofAvdCondition `
+        -TimeoutMinutes $TimeoutMinutes -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
+        -Condition {
+            foreach ($item in @($submitted | Where-Object { -not $results.ContainsKey($_.VmName) })) {
+                $get = Invoke-ProofAvdRest `
+                    -Method get -ResourceId "$($item.VmId)/runCommands/$script:CheckRunCommandName" `
+                    -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+                    -QueryParameters @('$expand=instanceView') -Attempts 1
+                if (-not $get.Success) {
+                    continue
+                }
+                $view = Get-ProofValue -InputObject (
+                    Get-ProofValue -InputObject $get.Data -Name 'properties') -Name 'instanceView'
+                $execution = [string] (Get-ProofValue -InputObject $view -Name 'executionState' -Default '')
+                if ($execution -notin @('Succeeded', 'Failed', 'TimedOut', 'Canceled')) {
+                    continue
+                }
+                $results[$item.VmName] = [pscustomobject]@{
+                    State = $execution
+                    Facts = ConvertFrom-ProofAvdFacts -Output ([string] (Get-ProofValue -InputObject $view -Name 'output' -Default ''))
+                }
+            }
+            return (@($submitted | Where-Object { -not $results.ContainsKey($_.VmName) }).Count -eq 0)
+        })
+    foreach ($item in $submitted) {
+        if (-not $results.ContainsKey($item.VmName)) {
+            $results[$item.VmName] = [pscustomobject]@{ State = 'tijdslimiet'; Facts = @{} }
+        }
+        [void] (Invoke-ProofAvdRest `
+            -Method delete -ResourceId "$($item.VmId)/runCommands/$script:CheckRunCommandName" `
+            -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+            -Attempts 2 -RetrySeconds $PollSeconds)
+    }
+    return $results
+}
+
+function Get-ProofAvdVmView {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Item,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [ValidateRange(0, 300)]
+        [int] $RetrySeconds = 10
+    )
+
+    # What Azure itself says about the VM: power state, provisioning state and the VM agent. Only
+    # short values of a fixed shape reach the text.
+    $get = Invoke-ProofAvdRest `
+        -Method get -ResourceId $Item.VmId -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+        -QueryParameters @('$expand=instanceView') -Attempts 2 -RetrySeconds $RetrySeconds
+    if (-not $get.Success) {
+        return 'VM niet te lezen'
+    }
+    $view = Get-ProofValue -InputObject (Get-ProofValue -InputObject $get.Data -Name 'properties') -Name 'instanceView'
+    $codes = @(
+        @(Get-ProofValue -InputObject $view -Name 'statuses' -Default @()) |
+            ForEach-Object { [string] (Get-ProofValue -InputObject $_ -Name 'code' -Default '') } |
+            Where-Object { $_ -match '^[A-Za-z]{3,30}/[A-Za-z]{3,30}$' }
+    )
+    $agent = Get-ProofValue -InputObject $view -Name 'vmAgent'
+    $agentStatus = [string] (Get-ProofValue -InputObject @(Get-ProofValue -InputObject $agent -Name 'statuses' -Default @())[0] -Name 'displayStatus' -Default '')
+    if ($agentStatus -notmatch '^[A-Za-z ]{1,30}$') {
+        $agentStatus = 'onbekend'
+    }
+    $agentVersion = [string] (Get-ProofValue -InputObject $agent -Name 'vmAgentVersion' -Default '')
+    if ($agentVersion -notmatch '^[0-9.]{1,30}$') {
+        $agentVersion = ''
+    }
+    return ("VM: $($codes -join ', '); VM-agent: $agentStatus $agentVersion").Trim()
+}
+
 function Invoke-ProofAvd {
     [CmdletBinding()]
     param(
@@ -746,6 +891,11 @@ function Invoke-ProofAvd {
                 BootstrapRestart = $false
                 RestartStartedUtc = $null
                 RestartDoneUtc = $null
+                BootUtc = $null
+                BootAfterRequestSeconds = $null
+                Guest = $null
+                Diagnosis = ''
+                LastHeartbeat = $null
             })
         }
         $state.Hosts = @($hosts)
@@ -916,6 +1066,7 @@ function Invoke-ProofAvd {
         # ReadAllText, not Get-Content: Get-Content decorates the string with provider properties
         # and ConvertTo-Json then walks the whole drive object (very slow, and it runs out of memory).
         $guestScript = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Install-AvdAgent.ps1'))
+        $guestCheckScript = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Get-AvdGuestCheck.ps1'))
         $removeRunCommand = {
             param($Item)
             $delete = Invoke-ProofAvdRest `
@@ -1073,8 +1224,10 @@ function Invoke-ProofAvd {
         $token = $null
         $state.TokenRevoked = $tokenRevoked
 
-        # 8. A restart: the host must come back Available with a heartbeat from after the restart
-        # operation finished (az vm restart waits for it), so a heartbeat of the old boot cannot count.
+        # 8. A restart. Three things must hold, in this order: the restart operation ends (az vm restart
+        # waits for it); the VM says from the inside that it booted after our request (a Run Command reads
+        # the boot time, and the state of the AVD services and the outbound connections along with it); and
+        # the session host shows Available, without a failed check, with a heartbeat from after that boot.
         $phaseStart = [datetime]::UtcNow
         [void] (Stop-ProofAvdHostsAtDeadline -Hosts @($hosts) -Stages @('registered') -DeadlineUtc $DeadlineUtc -What 'herstart')
         $toRestart = @($hosts | Where-Object { $_.Stage -eq 'registered' })
@@ -1093,6 +1246,44 @@ function Invoke-ProofAvd {
                     $item.Stage = 'failed'
                 }
             }
+        }
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $need = @($hosts | Where-Object { $_.Stage -eq 'restarting' -and $null -eq $_.BootUtc })
+            if ($need.Count -eq 0 -or [datetime]::UtcNow -ge $DeadlineUtc) {
+                break
+            }
+            $answers = Invoke-ProofAvdGuestCheck `
+                -Hosts $need -SubscriptionId $SubscriptionId -ScriptText $guestCheckScript `
+                -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+            foreach ($item in $need) {
+                $answer = $answers[$item.VmName]
+                if ($null -eq $answer -or $answer.State -ne 'Succeeded') {
+                    continue
+                }
+                $item.Guest = $answer.Facts
+                $boot = ConvertFrom-ProofAvdBootTime -Facts $answer.Facts
+                if ($null -ne $boot -and $boot -ge $item.RestartStartedUtc.AddSeconds(-10)) {
+                    $item.BootUtc = $boot
+                    $item.BootAfterRequestSeconds = [math]::Round(($boot - $item.RestartStartedUtc).TotalSeconds)
+                }
+            }
+            if ($attempt -lt 3 -and $PollSeconds -gt 0 -and
+                @($hosts | Where-Object { $_.Stage -eq 'restarting' -and $null -eq $_.BootUtc }).Count -gt 0) {
+                Start-Sleep -Seconds $PollSeconds
+            }
+        }
+        foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'restarting' -and $null -eq $_.BootUtc })) {
+            $reason = if ($null -eq $item.Guest) {
+                'de VM antwoordt niet na de herstart'
+            }
+            elseif ($null -eq (ConvertFrom-ProofAvdBootTime -Facts $item.Guest)) {
+                'de VM meldt geen geldige starttijd'
+            }
+            else {
+                'de VM is niet opnieuw opgestart na het verzoek'
+            }
+            $item.Failure = "herstart: $reason"
+            $item.Stage = 'failed'
         }
         [void] (Wait-ProofAvdCondition `
             -TimeoutMinutes (10 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
@@ -1114,12 +1305,14 @@ function Invoke-ProofAvd {
                     $current = @($found | Where-Object { $_.ComputerName -eq $item.ComputerName })[0]
                     if ($current.Found) {
                         $item.StatusAfterRestart = $current.Status
+                        $item.FailedChecks = @($current.FailedChecks)
+                        $item.LastHeartbeat = $current.Heartbeat
                     }
                     if ($current.Found -and
                         $current.Status -eq 'Available' -and
                         $current.FailedChecks.Count -eq 0 -and
                         $null -ne $current.Heartbeat -and
-                        $current.Heartbeat -gt $item.RestartDoneUtc) {
+                        $current.Heartbeat -gt $item.BootUtc) {
                         $item.RestartSeconds = ([datetime]::UtcNow - $item.RestartStartedUtc).TotalSeconds
                         $item.Stage = 'restarted'
                     }
@@ -1127,7 +1320,21 @@ function Invoke-ProofAvd {
                 return (@($hosts | Where-Object { $_.Stage -eq 'restarting' }).Count -eq 0)
             })
         foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'restarting' })) {
-            $item.Failure = 'herstart: geen nieuwe hartslag binnen de tijd'
+            $why = if (@($item.FailedChecks).Count -gt 0) {
+                'gezondheidscontrole mislukt: ' + (@($item.FailedChecks) -join ', ')
+            }
+            elseif ($item.StatusAfterRestart -ne 'Available') {
+                "status $($item.StatusAfterRestart)"
+            }
+            elseif ($null -ne $item.LastHeartbeat) {
+                'geen hartslag na het opstarten (de laatste was ' +
+                    [int] [math]::Abs(($item.LastHeartbeat - $item.BootUtc).TotalSeconds) + ' s ' +
+                    $(if ($item.LastHeartbeat -lt $item.BootUtc) { 'vóór' } else { 'na' }) + ' het opstarten)'
+            }
+            else {
+                'de session host is niet gevonden'
+            }
+            $item.Failure = "herstart: $why"
             $item.Stage = 'failed'
         }
         $state.Phases['herstart'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
@@ -1154,6 +1361,28 @@ function Invoke-ProofAvd {
             }
         }
         $state.Phases['drain'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+
+        # 9b. For a host that did not get through the registration or the restart: what is the matter?
+        # What Azure says about the VM, and, when the VM still answers, what it says about itself.
+        $phaseStart = [datetime]::UtcNow
+        $diagnose = @($hosts | Where-Object { $_.Stage -eq 'failed' -and ($_.Failure -like 'registratie:*' -or $_.Failure -like 'herstart:*') })
+        if ($diagnose.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+            $answers = Invoke-ProofAvdGuestCheck `
+                -Hosts $diagnose -SubscriptionId $SubscriptionId -ScriptText $guestCheckScript `
+                -TimeoutMinutes (4 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+            foreach ($item in $diagnose) {
+                $answer = $answers[$item.VmName]
+                $diagnosis = Get-ProofAvdVmView -Item $item -SubscriptionId $SubscriptionId -RetrySeconds $PollSeconds
+                if ($null -ne $answer -and $answer.State -eq 'Succeeded') {
+                    $item.Guest = $answer.Facts
+                }
+                elseif ($null -ne $answer) {
+                    $diagnosis += "; de VM zelf: $($answer.State)"
+                }
+                $item.Diagnosis = $diagnosis
+            }
+            $state.Phases['diagnose'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+        }
 
         # 10. One last look at the whole pool, in one answer: exactly our hosts and no others, each
         # Available without a failed check and drained. A host that was healthy once but is not now,
@@ -1255,6 +1484,9 @@ Export-ModuleMember -Function @(
     'Stop-ProofAvdHostsAtDeadline',
     'Test-ProofAvdSessionHostMatch',
     'Get-ProofAvdUnmatchedCount',
+    'Get-ProofAvdVmView',
+    'ConvertFrom-ProofAvdBootTime',
+    'Invoke-ProofAvdGuestCheck',
     'Restart-ProofAvdVms',
     'Wait-ProofAvdCondition'
 )

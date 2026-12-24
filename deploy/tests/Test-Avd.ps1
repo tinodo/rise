@@ -39,6 +39,10 @@ function Reset-AvdFake {
             AgentFails = @()
             NeverAvailable = @()
             NoNewHeartbeat = @()
+            NoRebootHosts = @()
+            GuestUnreachable = @()
+            ServicesDown = @()
+            ChecksFailAfterRestart = @()
             AgentHangs = @()
             RebootHosts = @()
             RestartFails = @()
@@ -311,6 +315,53 @@ function global:az {
                 & $send @{ properties = @{ provisioningState = $state } }
                 return
             }
+            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-check$') {
+                $vm = $Matches['vm']
+                $item = Get-AvdFakeVm -Name $vm
+                $item.VmId = $Matches['vmid']
+                if ($method -eq 'put') {
+                    $fake.Events.Add("check-put:$vm")
+                    $item.CheckPolls = 0
+                    & $send @{ properties = @{ provisioningState = 'Succeeded' } }
+                    return
+                }
+                if ($method -eq 'delete') {
+                    $fake.Events.Add("check-delete:$vm")
+                    return
+                }
+                $item.CheckPolls++
+                if ($item.CheckPolls -lt 2) {
+                    & $send @{ properties = @{ instanceView = @{ executionState = 'Running' } } }
+                    return
+                }
+                if ($vm -in @($fake.Scenario.GuestUnreachable)) {
+                    & $send @{ properties = @{ instanceView = @{ executionState = 'Failed'; exitCode = 1; output = '' } } }
+                    return
+                }
+                $restarted = $item.Restarted
+                $boot = if ($null -eq $restarted) { [datetime]::UtcNow.AddHours(-1) } elseif ($vm -in @($fake.Scenario.NoRebootHosts)) { $restarted.AddHours(-1) } else { $restarted }
+                $epoch = [DateTimeOffset]::new($boot).ToUnixTimeSeconds()
+                $bootloader = if ($vm -in @($fake.Scenario.ServicesDown)) { 'Stopped' } else { 'Running' }
+                $facts = "rise.boottime=$epoch`nrise.uptime=60`nrise.bootloader=$bootloader`nrise.rdagent=Running`n" +
+                    "rise.termservice=Running`nrise.guestagent=Running`nrise.registered=1`nrise.aadjoined=YES`n" +
+                    "rise.agenterrors=0`nrise.lasterrorid=0`nrise.egresslogin=True`nrise.egresscatalog=True`n"
+                & $send @{ properties = @{ instanceView = @{ executionState = 'Succeeded'; exitCode = 0; output = $facts } } }
+                return
+            }
+            if ($path -match '/virtualMachines/(?<vm>[^/]+)$' -and $method -eq 'get') {
+                & $send @{
+                    properties = @{
+                        instanceView = @{
+                            statuses = @(
+                                @{ code = 'ProvisioningState/succeeded'; displayStatus = 'Provisioning succeeded' },
+                                @{ code = 'PowerState/running'; displayStatus = 'VM running' }
+                            )
+                            vmAgent = @{ vmAgentVersion = '2.7.41491.1124'; statuses = @(@{ displayStatus = 'Ready' }) }
+                        }
+                    }
+                }
+                return
+            }
             if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-agent$') {
                 $vm = $Matches['vm']
                 $item = Get-AvdFakeVm -Name $vm
@@ -379,6 +430,9 @@ function global:az {
                         if ($vm -in @($fake.Scenario.NoNewHeartbeat) -or $item.ListsAfterRestart -lt 2) {
                             $heartbeat = $item.Restarted.AddSeconds(-30)
                             $status = 'Available'
+                        }
+                        if ($vm -in @($fake.Scenario.ChecksFailAfterRestart)) {
+                            $checks = @(@{ healthCheckName = 'UrlsAccessibleCheck'; healthCheckResult = 'HealthCheckFailed' })
                         }
                     }
                     $value += @{
@@ -711,8 +765,14 @@ Invoke-RiseTest -Name 'AVD: de hele keten slaagt, het token komt nooit in de uit
     Assert-True -Condition (($fake.Calls -join "`n") -notlike "*$script:Token*") -Message 'het token staat in geen enkele opdrachtregel'
     Assert-True -Condition ($logText -notmatch '(?i)registrationInfo|eyJ[A-Za-z0-9]|Enable succeeded|subscriptions/') `
         -Message 'geen ruwe uitvoer van Azure of van de VM en geen ID in het log'
-    $runCommandBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/*' -and $_.Method -eq 'put' })
-    Assert-Equal 3 $runCommandBodies.Count 'een run command per host'
+    $runCommandBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-agent' -and $_.Method -eq 'put' })
+    Assert-Equal 3 $runCommandBodies.Count 'een run command voor de agent per host'
+    $checkBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-check' -and $_.Method -eq 'put' })
+    Assert-Equal 3 $checkBodies.Count 'een run command voor de meting per host'
+    foreach ($bodyItem in $checkBodies) {
+        Assert-True -Condition ($bodyItem.Json -notlike "*$script:Token*" -and $bodyItem.Json -notmatch 'protectedParameters|RegistrationToken') `
+            -Message 'het run command van de meting heeft geen token en geen beschermde parameter'
+    }
     foreach ($bodyItem in $runCommandBodies) {
         $json = $bodyItem.Json | ConvertFrom-Json
         Assert-Equal 'RegistrationToken' $json.properties.protectedParameters[0].name 'het token gaat als beschermde parameter'
@@ -746,10 +806,18 @@ Invoke-RiseTest -Name 'AVD: de hele keten slaagt, het token komt nooit in de uit
         'session-list',
         'token-delete',
         'restart:',
+        'check-put:',
+        'check-delete:',
         'session-list',
         'drain:',
         'session-list'
-    ) -Message 'groep, uitrol, token, extensie, agent, herstart na de installatie, registratie, intrekken, herstart, drain, eindcontrole'
+    ) -Message 'groep, uitrol, token, extensie, agent, herstart na de installatie, registratie, intrekken, herstart, meting in de VM, hartslag, drain, eindcontrole'
+    Assert-Equal 3 @($fake.Events | Where-Object { $_ -like 'check-put:*' }).Count 'een meting in de VM per host, na de herstart'
+    foreach ($item in $state.Hosts) {
+        Assert-True -Condition ($item.Guest -is [hashtable] -and $item.Guest['bootloader'] -eq 'Running' -and $null -ne $item.BootUtc -and
+            $null -ne $item.BootAfterRequestSeconds -and $item.BootUtc -ge $item.RestartStartedUtc.AddSeconds(-1)) `
+            -Message "$($item.VmName): de VM meldt een starttijd van na het verzoek en draaiende services"
+    }
     Assert-Equal 3 @($fake.Deleted | Where-Object { $_ -like 'runCommand/*' }).Count 'elk run command is verwijderd'
     Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'deployment:*' }).Count 'drie NAT-uitrollen en de AVD-objecten'
     Assert-True -Condition (@($fake.Calls | Where-Object { $_ -like 'rest --method post*restart*' }).Count -eq 0 -and
@@ -763,14 +831,17 @@ Invoke-RiseTest -Name 'AVD: een host die faalt, houdt de andere niet tegen en la
         @{ Scenario = @{ NotJoined = @('riseproof-02') }; Vm = 'riseproof-02'; Failure = 'agent: NotJoined'; Joined = 'NO' },
         @{ Scenario = @{ AgentFails = @('riseproof-04') }; Vm = 'riseproof-04'; Failure = 'agent: AgentInstallFailed'; Joined = 'YES' },
         @{ Scenario = @{ NeverAvailable = @('riseproof-02') }; Vm = 'riseproof-02'; Failure = 'registratie: niet Available binnen de tijd'; Joined = 'YES' },
-        @{ Scenario = @{ NoNewHeartbeat = @('riseproof-03') }; Vm = 'riseproof-03'; Failure = 'herstart: geen nieuwe hartslag binnen de tijd'; Joined = 'YES' }
+        @{ Scenario = @{ NoNewHeartbeat = @('riseproof-03') }; Vm = 'riseproof-03'; Failure = 'herstart: geen hartslag na het opstarten (de laatste was * s vóór het opstarten)'; Joined = 'YES' },
+        @{ Scenario = @{ ChecksFailAfterRestart = @('riseproof-04') }; Vm = 'riseproof-04'; Failure = 'herstart: gezondheidscontrole mislukt: UrlsAccessibleCheck'; Joined = 'YES' },
+        @{ Scenario = @{ NoRebootHosts = @('riseproof-02') }; Vm = 'riseproof-02'; Failure = 'herstart: de VM is niet opnieuw opgestart na het verzoek'; Joined = 'YES' },
+        @{ Scenario = @{ GuestUnreachable = @('riseproof-03') }; Vm = 'riseproof-03'; Failure = 'herstart: de VM antwoordt niet na de herstart'; Joined = 'YES' }
     )
     foreach ($case in $cases) {
         $run = Invoke-AvdFakeRun -Hosts 3 -Scenario $case.Scenario
         $state = $run.State
         Assert-True -Condition (-not $state.Passed) -Message "niet geslaagd: $($case.Failure)"
         $bad = @($state.Hosts | Where-Object { $_.VmName -eq $case.Vm })[0]
-        Assert-Equal $case.Failure $bad.Failure 'de reden van de mislukking'
+        Assert-True -Condition ($bad.Failure -like $case.Failure) -Message "de reden van de mislukking: '$($bad.Failure)' hoort bij '$($case.Failure)'"
         Assert-Equal $case.Joined $bad.AadJoined 'de Entra-join zoals het gastscript hem meldt'
         Assert-True -Condition (-not $bad.Drained) -Message 'die host is niet gedraind'
         Assert-Equal 2 @($state.Hosts | Where-Object { $_.Drained }).Count "de andere twee hosts liepen door ($($case.Failure))"
@@ -782,6 +853,16 @@ Invoke-RiseTest -Name 'AVD: een host die faalt, houdt de andere niet tegen en la
     $stuck = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-02' })[0]
     Assert-Equal 'UrlsAccessibleCheck' ($stuck.FailedChecks -join ',') 'de naam van de mislukte controle staat in de uitkomst'
     Assert-Equal 3 @($global:AVD_FAKE.Events | Where-Object { $_ -like 'rc-delete:*' }).Count 'ook van een mislukte host is het run command verwijderd'
+    Assert-True -Condition ($stuck.Diagnosis -like 'VM: ProvisioningState/succeeded, PowerState/running; VM-agent: Ready 2.7.41491.1124' -and
+        $stuck.Guest -is [hashtable] -and $stuck.Guest['rdagent'] -eq 'Running') `
+        -Message 'een host die niet registreert krijgt een diagnose: wat Azure van de VM zegt en wat de VM van zichzelf zegt'
+    Assert-Equal 1 @($global:AVD_FAKE.Events | Where-Object { $_ -eq 'check-put:riseproof-02' }).Count 'de meting in de VM gebeurt eenmaal, bij de diagnose'
+    Assert-Equal 1 @($global:AVD_FAKE.Events | Where-Object { $_ -eq 'check-delete:riseproof-02' }).Count 'en het run command van de meting is weer weg'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ NoNewHeartbeat = @('riseproof-03'); ServicesDown = @('riseproof-03') }
+    $silent = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
+    Assert-True -Condition ($silent.Guest['bootloader'] -eq 'Stopped' -and $silent.Diagnosis -like 'VM: *') `
+        -Message 'bij een host zonder hartslag staat bij de diagnose dat de boot loader niet draait'
 }
 
 Invoke-RiseTest -Name 'AVD: zonder token, zonder regio of zonder genoeg VM''s stopt de fase netjes, en een tijdelijke fout wordt opnieuw geprobeerd' -Action {
@@ -881,6 +962,32 @@ Invoke-RiseTest -Name 'AVD: een installatie die blijft hangen, een herstart die 
     $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ ExtensionFails = @('riseproof-03') }
     Assert-Equal 'rp616492-03' ($run.State.PossibleDevices -join ',') 'een extensie die mislukte na te zijn gestart, kan een apparaat hebben achtergelaten'
     Assert-Equal 'rp616492-02,rp616492-04' ($run.State.LeftBehindDevices -join ',') 'de bevestigde apparaten staan apart'
+}
+
+Invoke-RiseTest -Name 'AVD: de starttijd uit het gastscript wordt alleen geloofd als hij een redelijk tijdstip is, en het gastscript voor de meting leest alleen' -Action {
+    $good = ConvertFrom-ProofAvdFacts -Output "rise.boottime=1767225600`nrise.uptime=45"
+    Assert-Equal ([datetime]::SpecifyKind([datetime] '2026-01-01T00:00:00', 'Utc')) (ConvertFrom-ProofAvdBootTime -Facts $good) 'seconden sinds 1970, in UTC'
+    foreach ($bad in @('unknown', '12', '9999999999', '-5', '17672256001234', 'abc')) {
+        Assert-True -Condition ($null -eq (ConvertFrom-ProofAvdBootTime -Facts @{ boottime = $bad })) -Message "geen geldige starttijd: $bad"
+    }
+    Assert-True -Condition ($null -eq (ConvertFrom-ProofAvdBootTime -Facts @{}) -and $null -eq (ConvertFrom-ProofAvdBootTime -Facts $null)) `
+        -Message 'zonder feit geen starttijd'
+
+    $text = [System.IO.File]::ReadAllText((Join-Path $script:ProofDirectory 'guest\Get-AvdGuestCheck.ps1'))
+    $errors = $null
+    $tokens = $null
+    [void] [System.Management.Automation.Language.Parser]::ParseInput($text, [ref] $tokens, [ref] $errors)
+    Assert-Equal 0 @($errors).Count 'het script is geldig PowerShell'
+    Assert-True -Condition ($text -notmatch '(?i)Set-(?!StrictMode)|Remove-|Restart-|Stop-|Start-Service|New-Item|Out-File|Add-Content|Write-Host|Write-Output|Invoke-WebRequest|RegistrationToken') `
+        -Message 'het meetscript verandert niets, schrijft niets weg en raakt het token niet aan'
+    Assert-True -Condition ($text -match "Name 'IsRegistered'" -and $text -notmatch "(?i)Get-ItemProperty[^\r\n]*RDInfraAgent'\s*\)?\s*$") `
+        -Message 'uit het register wordt alleen IsRegistered gelezen'
+    $facts = @([regex]::Matches($text, "Write-Fact -Name '(?<name>[a-z]+)'") | ForEach-Object { $_.Groups['name'].Value } | Sort-Object -Unique)
+    Assert-Equal 'aadjoined,agenterrors,bootloader,boottime,egresscatalog,egresslogin,guestagent,lasterrorid,rdagent,registered,termservice,uptime' ($facts -join ',') `
+        'de feiten die het meetscript meldt'
+    foreach ($fact in $facts) {
+        Assert-True -Condition (ConvertFrom-ProofAvdFacts -Output "rise.$fact=True").ContainsKey($fact) -Message "de proef leest het feit $fact"
+    }
 }
 
 Invoke-RiseTest -Name 'AVD: een REST-aanroep probeert alleen opnieuw bij een tijdelijke fout en ruimt zijn bodybestand op' -Action {
@@ -1010,6 +1117,8 @@ Invoke-RiseTest -Name 'AVD: de samenvatting toont de keten en wat niet bewezen i
         -Message 'het AVD-deel staat in de samenvatting'
     Assert-True -Condition ($markdown -match 'rp616492-02' -and $markdown -match 'UrlsAccessibleCheck' -and $markdown -match 'Achtergebleven in Microsoft Entra') `
         -Message 'de hosts, de mislukte controle en de achtergebleven apparaten staan erin'
+    Assert-True -Condition ($markdown -match 'Gemeten in de VM na de herstart' -and $markdown -match 'rp616492-02: .*BootLoader Running; RdAgent Running; TermService Running; VM-agent Running; geregistreerd 1; Entra-join YES; agentfouten in het logboek \(laatste uur\) 0; uitgaand: login True, catalogus True; VM: ProvisioningState/succeeded, PowerState/running; VM-agent: Ready 2\.7\.41491\.1124\.') `
+        -Message 'wat de VM van zichzelf zegt en wat Azure van de VM zegt, staat bij de mislukte host'
     Assert-True -Condition ($markdown -match 'Niet getoond door deze proef: inloggen door een student') -Message 'wat niet bewezen is, staat erbij'
     Assert-True -Condition ($markdown -notlike "*$script:Token*" -and $markdown -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}' -and $markdown -notmatch 'subscriptions/') `
         -Message 'geen token en geen ID in de samenvatting'
