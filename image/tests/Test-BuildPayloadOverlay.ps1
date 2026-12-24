@@ -225,8 +225,41 @@ try {
             Assert-True (@($statusLines | Where-Object { $_ -match '^OVERLAY bin\\first-boot\.ps1 gewijzigd \d+ bytes sha256 [0-9a-f]{12}$' }).Count -eq 1) 'het afwijkende bestand is gewijzigd'
             Assert-True (@($statusLines | Where-Object { $_ -match '^OVERLAY probe\.ps1 ongewijzigd ' }).Count -eq 1) 'het bestand dat al klopte is ongewijzigd'
             Assert-True (@($statusLines | Where-Object { $_ -match '^OVERLAY bin\\lib\\RiseVm\.psm1 nieuw ' }).Count -eq 1) 'een bestand in een map die er niet was is nieuw'
+            Assert-True (@($package.Files | Where-Object { $_.Relative -eq 'bin\lib\RiseLaunch.psm1' }).Count -eq 1) 'RiseLaunch.psm1 staat alleen in de repository en zit in het pakket'
+            Assert-True (@($statusLines | Where-Object { $_ -match '^OVERLAY bin\\lib\\RiseLaunch\.psm1 nieuw ' }).Count -eq 1) 'en wordt aangemaakt'
             Assert-True (-not (Test-Path -LiteralPath $staging)) 'de tijdelijke map is opgeruimd'
             Assert-Equal 1 (& $everyoneRule) 'het bestand is ter plekke overschreven: de eigen toegangsregel is gebleven'
+        }
+
+        Invoke-ImageTest -Name 'Overlay op de VM, een bestand dat alleen in de repository staat: het wordt aangemaakt in een map die er al is, met de geërfde toegangsregels van de map, naast een bestand dat wordt overschreven' -Action {
+            $folder = Join-Path $work 'vm4'
+            $root = Join-Path $folder 'root'
+            $staging = Join-Path $folder 'staging'
+            $lib = Join-Path $root 'bin\lib'
+            New-Item -ItemType Directory -Force -Path $lib | Out-Null
+            $manifest = New-ImageManifest -RepositoryRoot (Get-RepositoryRoot) -CommitSha ('a' * 40) -GeneratedUtc $baseTime
+            $package = New-PayloadOverlayPackage -RepositoryRoot (Get-RepositoryRoot) -File @($manifest.Files)
+            $launch = @($package.Files | Where-Object { $_.Relative -eq 'bin\lib\RiseLaunch.psm1' })
+            Assert-Equal 1 $launch.Count 'RiseLaunch.psm1 staat in het pakket (het manifest neemt elk .psm1 onder scripts\lib op)'
+            # Het image heeft de map en een oudere module, maar nog niet RiseLaunch.psm1: dat bestand komt alleen uit de repository.
+            $sibling = Join-Path $lib 'RiseVm.psm1'
+            [IO.File]::WriteAllText($sibling, "Write-Output 'oud'`n")
+            $target = Join-Path $lib 'RiseLaunch.psm1'
+            Assert-True (-not (Test-Path -LiteralPath $target)) 'het bestand bestaat nog niet'
+            $case = @{ Name = 'nieuw'; Staging = $staging; Root = $root; Chunks = @($package.Chunks); Length0 = $package.Length; Sha256 = $package.Sha256 }
+            $run = Invoke-WindowsPowerShell -ScriptText (New-OverlayDriver -Case @($case)) -Folder $folder
+            Assert-Equal 0 $run.ExitCode "de scripts draaien: $($run.StdErr)"
+            $parsed = (ConvertFrom-OverlayOutput -Text $run.StdOut)['nieuw']
+            Assert-True ($null -ne $parsed.Result -and $parsed.Result.ok -eq $true) "het neerzetten slaagde: $($run.StdOut -split "`n" | Select-Object -Last 3)"
+            Assert-True (@($parsed.Apply | Where-Object { $_ -match '^OVERLAY bin\\lib\\RiseLaunch\.psm1 nieuw \d+ bytes sha256 [0-9a-f]{12}$' }).Count -eq 1) 'RiseLaunch.psm1 is nieuw'
+            Assert-True (@($parsed.Apply | Where-Object { $_ -match '^OVERLAY bin\\lib\\RiseVm\.psm1 gewijzigd ' }).Count -eq 1) 'de oudere module is gewijzigd'
+            Assert-True (Test-Path -LiteralPath $target -PathType Leaf) 'het nieuwe bestand is aangemaakt'
+            Assert-Equal $launch[0].Sha256 (Get-BytesSha256Hex -Bytes ([IO.File]::ReadAllBytes($target))) 'met de SHA-256 uit het manifest'
+            # Een nieuw bestand erft de toegangsregels van de map, zoals het bestand ernaast.
+            $inherited = { param($path) (@((Get-Acl -LiteralPath $path).Access | Where-Object { $_.IsInherited } | ForEach-Object { "$($_.IdentityReference)|$($_.FileSystemRights)|$($_.AccessControlType)" }) | Sort-Object) -join ';' }
+            Assert-True ((& $inherited $target).Length -gt 0) 'het nieuwe bestand heeft geërfde toegangsregels'
+            Assert-Equal (& $inherited $sibling) (& $inherited $target) 'dezelfde geërfde toegangsregels als het bestand ernaast'
+            Assert-True (-not (Test-Path -LiteralPath $staging)) 'de tijdelijke map is opgeruimd'
         }
 
         Invoke-ImageTest -Name 'Overlay op de VM, weigeringen: een stuk dat niet klopt, een stuk dat ontbreekt, een verkeerde lengte en een pakket met een gevaarlijk pad zetten niets neer' -Action {

@@ -76,6 +76,7 @@ function Invoke-TestVmCycle {
         SafetyNet = $null
         Firewall = $null
         EndState = $null
+        Overlay = $null
         Reach = $null
     }
     $entry = @{ Size = $Settings.VmSize; Minutes = [double] 0; NetworkMinutes = [double] 0; Region = $Plan.Region; Gallery = $Plan.Gallery }
@@ -83,6 +84,7 @@ function Invoke-TestVmCycle {
     $created = $false
     $first = $null
     $second = $null
+    $reprobe = $null
     $guard = $null
     Write-SafeLine "Test-VM $($Plan.Index): gallery $($Plan.Gallery), regio $($Plan.Region), maat $($Settings.VmSize), modus $Mode."
     try {
@@ -205,7 +207,41 @@ function Invoke-TestVmCycle {
             Get-FirstBootFirewallReport -Session $session
         }
         foreach ($warning in @(Get-FirstBootFirewallWarning -Firewall $result.Firewall -FirstStartSucceeded $true)) { $warnings.Add($warning) }
-        if ($first.Kind -eq 'reboot-pending') {
+
+        # De overlay van de payload na een GESLAAGDE eerste start (PayloadOverlay.Lib.ps1; alleen mode test met postBuild.payloadOverlay, alleen op deze test-VM). De eerste start draaide met
+        # de scripts uit het image en is klaar; nu komen de scripts van de gecheckte commit over C:\RISE\probe.ps1 en C:\RISE\bin heen, voor de herstart, de probe, de aanvalstest en de eindstand:
+        # de rest van de test draait met de scripts uit de repository. De stap gooit niet (wat mislukt, staat in het resultaat) en de test van deze VM telt daarna nooit als geslaagd.
+        $overlayApplied = $false
+        $overlayRequested = ((Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false) -eq $true) -and ((Get-OptionalProperty -InputObject $Settings -Name 'PayloadOverlay' -Default $false) -eq $true)
+        if ($overlayRequested) {
+            $result.Stage = 'overlay'
+            $result.Overlay = Invoke-TimedStep -Steps $steps -Name 'overlay' -Clock $clock -Action {
+                Invoke-PayloadOverlayAfterFirstStart -Session $session -Overlay (Get-OptionalProperty -InputObject $Context -Name 'PayloadOverlay' -Default $null)
+            }
+            $overlayApplied = ($result.Overlay.Applied -eq $true)
+        }
+        $needsRestart = ($first.Kind -eq 'reboot-pending')
+        if ($overlayApplied -and -not $needsRestart) {
+            # De probe voor de overlay kwam van het image; meet opnieuw met de scripts uit de repository. Zegt die een herstart nodig te hebben, dan volgt die hieronder.
+            $result.Stage = 'probe-na-overlay'
+            $reprobe = Invoke-TimedStep -Steps $steps -Name 'probe-na-overlay' -Clock $clock -Action {
+                Wait-ProbeResult -Session $session -TimeoutMinutes $Settings.FirstBootTimeoutMinutes
+            }
+            if ($reprobe.AgentUnreachable) {
+                throw (Get-AgentUnreachableFailure)
+            }
+            if ($reprobe.FirstBootFailed) {
+                throw (Get-FirstBootFailedFailure -Wait $reprobe -Phase 'Na de overlay (scripts uit de repository)' -LimitMinutes $Settings.FirstBootTimeoutMinutes)
+            }
+            if ($reprobe.TimedOut) {
+                throw "Na de overlay (scripts uit de repository) gaf de probe na $($Settings.FirstBootTimeoutMinutes) minuten geen eindtoestand. Laatste staat van de probe: $($reprobe.Kind) ($($reprobe.Polls) metingen$(if ($reprobe.Detail) { "; $($reprobe.Detail)" } else { '' })). Dit antwoord komt van C:\RISE\probe.ps1 uit de repository, niet van het image.$(Get-VmSilenceNote -Guard $guard)"
+            }
+            $final = $reprobe
+            if ($reprobe.Kind -eq 'reboot-pending') {
+                $needsRestart = $true
+            }
+        }
+        if ($needsRestart) {
             $result.Restarted = $true
             $result.Stage = 'herstart'
             [void] (Invoke-TimedStep -Steps $steps -Name 'herstart' -Clock $clock -Action {
@@ -312,6 +348,10 @@ function Invoke-TestVmCycle {
         $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion
         foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
         foreach ($warning in @($verdict.Warnings)) { $warnings.Add($warning) }
+        # Een test waarin de scripts uit de repository over het image zijn gezet (of dat is geprobeerd) bewijst het image niet: ze telt nooit als geslaagd.
+        if ($null -ne $result.Overlay) {
+            $problems.Add((Get-PayloadOverlayProblem -Overlay $result.Overlay))
+        }
         # Een test-VM met een veiligheidsnet dat afging en de verbinding herstelde (of waarvan niet vast te stellen is wat het deed), is niet representatief voor het image (de
         # standaard voor uitgaand verkeer staat dan op Allow), en een net dat niet is weggehaald, kan nog afgaan: zo'n test telt nooit als geslaagd. Een net dat afging en de
         # agent gezond vond, deed niets: dan telt de uitkomst gewoon (Get-SafetyNetProblem).
@@ -325,7 +365,7 @@ function Invoke-TestVmCycle {
     catch {
         $result.Passed = $false
         $result.Failure = Get-ShortText -Text $_.Exception.Message -MaxLength 600
-        if ($created -and $result.Stage -in 'eerste-start', 'herstart', 'na-herstart') {
+        if ($created -and $result.Stage -in 'eerste-start', 'probe-na-overlay', 'herstart', 'na-herstart') {
             if ($result.Stage -eq 'eerste-start') { $result.FirstStart = 'mislukt' }
             try {
                 $result.FirstBootState = @(Get-FirstBootStateLine -Session $session)
@@ -340,7 +380,7 @@ function Invoke-TestVmCycle {
             # (experiment D) draait alleen als de configuratie het vraagt (postBuild.payloadOverlay), de context experimenten toestaat en de
             # orchestrator de bestanden van de payload meegaf; anders is $overlay leeg.
             try {
-                $lastWait = if ($null -ne $second) { $second } else { $first }
+                $lastWait = if ($null -ne $second) { $second } elseif ($null -ne $reprobe) { $reprobe } else { $first }
                 $experimentsAllowed = [bool] (Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false)
                 $overlay = $null
                 if ($experimentsAllowed -and $Settings.PayloadOverlay) {
@@ -400,11 +440,13 @@ function Invoke-TestVmCycle {
 # en Ok per gallery), WorkDirectory, RepositoryRoot, RunId, RunResourceGroup, RunTags (de tags van de run), TestVmTemplate (het
 # gecompileerde test-vm.bicep), TestVmSink (lijst die de orchestrator leest, ook na een onverwachte fout), Sleep en Clock, en optioneel
 # Experiments (alleen mode test: na een mislukte eerste start mag de diagnose de test-VM herstarten en de taak starten; standaard false) en
-# PayloadOverlay ({RepositoryRoot, Files, CommitSha}: de bestanden van het manifest voor experiment D; alleen gebruikt met Experiments en postBuild.payloadOverlay).
+# PayloadOverlay ({RepositoryRoot, Files, CommitSha}: de bestanden van het manifest voor de overlay van de payload; alleen gebruikt met Experiments en postBuild.payloadOverlay: na een
+# mislukte eerste start voor de diagnose (experiment D) en na een geslaagde eerste start voor de rest van de test, voor de herstart, de probe, de aanvalstest en de eindstand).
 # Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results,
 # DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose), FirewallLines (de sectie Firewall bij de eerste start: wat de eerste
 # start met de firewall deed, per test-VM), EndStateLines (de sectie Geblokkeerd in de eindstand: wat de dichte firewall na de aanvalstest blokkeert, of de agent dan gezond is en hoeveel
-# Run Commands er slaagden) en SafetyNetLines (de sectie Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes).
+# Run Commands er slaagden), OverlayLines (de sectie Overlay van de payload (experiment): alleen met postBuild.payloadOverlay na een geslaagde eerste start) en SafetyNetLines (de sectie
+# Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes).
 function Invoke-PostBuildTests {
     [CmdletBinding()]
     param(
@@ -442,6 +484,7 @@ function Invoke-PostBuildTests {
     $safetyNetLines = [System.Collections.Generic.List[string]]::new()
     $firewallLines = [System.Collections.Generic.List[string]]::new()
     $endStateLines = [System.Collections.Generic.List[string]]::new()
+    $overlayLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })")
     $failed = $false
@@ -467,6 +510,7 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Get-SafetyNetSectionLine -Result $cycle)) { $safetyNetLines.Add($line) }
             foreach ($line in @(Get-FirstBootFirewallSectionLine -Result $cycle)) { $firewallLines.Add($line) }
             foreach ($line in @(Get-EndStateSectionLine -Result $cycle)) { $endStateLines.Add($line) }
+            foreach ($line in @(Get-PayloadOverlaySectionLine -Result $cycle)) { $overlayLines.Add($line) }
         }
     }
     catch {
@@ -476,5 +520,5 @@ function Invoke-PostBuildTests {
     $failedVms = @($results | Where-Object { -not $_.Passed })
     $passed = (-not $failed) -and $results.Count -gt 0 -and $failedVms.Count -eq 0
     $lines.Add("- Uitkomst van de tests na de build: $(if ($passed) { 'geslaagd' } else { 'NIET geslaagd' })")
-    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines) }
+    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines) }
 }

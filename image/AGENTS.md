@@ -10,7 +10,7 @@ Aan RISE werken twee sessies tegelijk: die van de engine en die van het image. O
 - De RISE-sessie is eigenaar van al het andere: `src/`, `tests/`, `tools/`, `deploy/`, de bestaande bestanden in `docs/`, `.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, `README.md`, `AGENTS.md` en `Rise.sln`.
 - Wijzig niets in een pad van de ander. Heb je daar een wijziging nodig, vraag die dan aan met een bericht met de exacte tekst. De eigenaar van het pad voert haar zelf door.
 - Werk op een branch `image/<onderwerp>`, open een PR en laat CI groen worden. Merge met squash na een rebase op `origin/main`. Push nooit direct naar `main`.
-- Azure-jobs van beide sessies gebruiken `concurrency: group: rise-azure` met `cancel-in-progress: false`, zodat er nooit twee runs tegelijk in het subscription werken. Het subscription heeft een quotum van 20 vCPU per regio.
+- Azure-jobs van het image gebruiken `concurrency: group: rise-azure` met `cancel-in-progress: false`. De proef-workflow van de engine draait in een eigen wachtrij (`rise-azure-engine`) en blijft uit de regio's in `image/config`, zodat een image-run en een proef tegelijk mogen draaien. Het quotum geldt per regio (20 vCPU per regio). Een regio die in een configuratie staat, telt automatisch als regio van het image.
 
 ## Azure
 

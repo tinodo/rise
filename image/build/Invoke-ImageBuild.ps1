@@ -192,10 +192,10 @@ function Invoke-ImageBuildPreflight {
     # zodat een fout in de sectie postBuild nu al opvalt en niet pas als iemand de tests aanzet.
     $postBuild = Get-PostBuildSettings -Config $config
     if ($postBuild.PayloadOverlay -and $Context.Mode -ne 'test') {
-        throw 'postBuild.payloadOverlay staat aan, maar dat is alleen voor mode test: experiment D zet de payload uit de repository over het image op een test-VM en bewijst de scripts, niet het image. Een build of een controle gebruikt zo''n configuratie niet; kies een gewone configuratie.'
+        throw 'postBuild.payloadOverlay staat aan, maar dat is alleen voor mode test: de overlay zet de payload uit de repository over het image op een test-VM (na een mislukte eerste start voor de diagnose, na een geslaagde eerste start voor de rest van de test) en bewijst de scripts, niet het image. Een build of een controle gebruikt zo''n configuratie niet; kies een gewone configuratie.'
     }
     if ($postBuild.PayloadOverlay) {
-        Write-SafeLine 'postBuild.payloadOverlay staat aan: komt de eerste start van de test-VM niet klaar, dan zet experiment D de payload uit de repository over het image heen. Dit bewijst de scripts, NIET het image; de test van de versie blijft mislukt.'
+        Write-SafeLine 'postBuild.payloadOverlay staat aan: de pipeline zet de payload uit de repository over het image heen op de test-VM, na een geslaagde eerste start voor de rest van de test (herstart, probe, aanvalstest en eindstand) en na een mislukte eerste start voor de diagnose (experiment D). Dit bewijst de scripts, NIET het image; de test van de versie telt nooit als geslaagd.'
     }
     $appControl = Get-AppControlMode -Config $config
     $plannedTestVms = if ($postBuild.Enabled) { @($postBuild.Galleries).Count } else { 0 }

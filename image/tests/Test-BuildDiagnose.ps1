@@ -10,6 +10,9 @@ $buildRoot = Join-Path (Get-ImageRoot) 'build'
 # zodat de Run Commands van de nep-VM alleen die van de diagnose zijn (dit is de test van het tellen van de metingen).
 function Invoke-AcceptanceRun {
     param([object] $Session)
+    # De nep-VM onthoudt of de overlay al was neergezet: de aanvalstest draait dan met de scripts uit de repository.
+    $script:Fake.AcceptanceRuns++
+    if ($script:Fake.OverlayApplied) { $script:Fake.AcceptanceAfterOverlay++ }
     return [pscustomobject]@{ Valid = $true; Result = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText)).Result; Problem = '' }
 }
 
@@ -150,6 +153,10 @@ function Set-FakeAz {
         StateNeverUpdates = $false
         ApplyFailsOnce = $false
         ApplyFailsAlways = $false
+        OverlayNew = @()
+        StateAfterOverlayLine = ''
+        FirstProbeRebootPending = $false
+        ProbeAfterOverlay = ''
     }
     foreach ($key in $Option.Keys) { $defaults[$key] = $Option[$key] }
     Clear-AzDeploymentValidation
@@ -174,6 +181,10 @@ function Set-FakeAz {
         OverlayApplied = $false
         OverlayFiles = @()
         StopFirstUsed = $false
+        ProbesAfterOverlay = 0
+        RestartedAfterOverlay = $false
+        AcceptanceRuns = 0
+        AcceptanceAfterOverlay = 0
     }
     Set-AzSafeRunner -Runner {
         param($Arguments)
@@ -216,6 +227,7 @@ function Invoke-FakeCommand {
         'vm restart' {
             $fake.Restarts++
             if ($o.RestartFails) { return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) herstart mislukt' }
+            if ($fake.OverlayApplied) { $fake.RestartedAfterOverlay = $true }
             $fake.Restarted = $true
             $fake.AgentPolls = 0
             return $null
@@ -238,6 +250,13 @@ function Invoke-FakeCommand {
                 if ($fake.RunCommandsAfterRestart -le $o.FailRunCommandsAfterRestart) { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
             }
             if ($trimmed -eq 'C:\RISE\probe.ps1') {
+                # Na de overlay draait de probe uit de repository: de nep-VM telt het en kan een afwijkend antwoord geven.
+                if ($fake.OverlayApplied) {
+                    $fake.ProbesAfterOverlay++
+                    if ($o.ProbeAfterOverlay -eq 'invalid') { return New-RunCommandAnswer -StdOut 'probe.ps1 : de module RiseVm kon niet worden geladen' }
+                    if ($o.ProbeAfterOverlay -eq 'reboot-pending' -and -not $fake.Restarted) { return New-RunCommandAnswer -StdOut (New-ProbeText -Ready $false -Reasons @('reboot-pending')) }
+                }
+                if ($o.FirstProbeRebootPending -and -not $fake.Restarted -and -not $fake.OverlayApplied) { return New-RunCommandAnswer -StdOut (New-ProbeText -Ready $false -Reasons @('reboot-pending')) }
                 if ($o.FirstStartOk) { return New-RunCommandAnswer -StdOut (New-ProbeText -Ready $true) }
                 return New-RunCommandAnswer -StdOut (New-ProbeText -Ready $false -Reasons @('first-boot-incomplete'))
             }
@@ -282,7 +301,7 @@ function Invoke-FakeCommand {
                 foreach ($entry in $joined.Split('~')) {
                     if (-not $entry) { continue }
                     $fields = $entry.Split('|')
-                    $status = if (@($o.OverlayUnchanged) -contains $fields[0]) { 'ongewijzigd' } else { 'gewijzigd' }
+                    $status = if (@($o.OverlayNew) -contains $fields[0]) { 'nieuw' } elseif (@($o.OverlayUnchanged) -contains $fields[0]) { 'ongewijzigd' } else { 'gewijzigd' }
                     if ($status -ne 'ongewijzigd') { $changed++ }
                     $total += [int] $fields[2]
                     $names.Add($fields[0])
@@ -312,6 +331,8 @@ function Invoke-FakeCommand {
                         if ($o.FinalStateLine -and $fake.StatePollsAfterManual -gt ([int] $o.PollsBeforeAppearing + [int] $o.RunningPolls)) { $stateLine = $o.FinalStateLine }
                     }
                     elseif ($o.StateAlreadyPresent -and $o.ExistingStateLine) { $stateLine = $o.ExistingStateLine }
+                    # De staat na een overlay die de eerste start zou raken (alleen voor de test die dat nagaat).
+                    if ($fake.OverlayApplied -and $o.StateAfterOverlayLine) { $stateLine = $o.StateAfterOverlayLine }
                     return New-RunCommandAnswer -StdOut "$stateLine`nstap entra-join=running () 2026-12-24T08:20:00Z"
                 }
                 return New-RunCommandAnswer -StdOut 'first-boot.json ontbreekt'
@@ -340,11 +361,13 @@ function Invoke-Capture {
 }
 
 function New-HookContext {
-    param([string] $Name, [switch] $Experiments, [int] $FirstBootMinutes = 10, [switch] $Overlay, [object] $OverlayData = $null, [switch] $ConfigOverlay)
+    param([string] $Name, [switch] $Experiments, [int] $FirstBootMinutes = 10, [switch] $Overlay, [object] $OverlayData = $null, [switch] $ConfigOverlay, [switch] $Enforced)
 
     $config = Read-ImageConfig -Path 'image/config/rise-test.json'
     $config.postBuild.enabled = $true
     $config.postBuild | Add-Member -NotePropertyName firstBootTimeoutMinutes -NotePropertyValue $FirstBootMinutes -Force
+    # Een gehandhaafde ronde verzamelt het bewijs voor de ondertekenaars niet (dat is er alleen in de auditronde): zo kan een test van de nep-VM slagen.
+    if ($Enforced) { $config.appControl.mode = 'enforced' }
     if ($Overlay -or $ConfigOverlay) {
         $config.postBuild | Add-Member -NotePropertyName payloadOverlay -NotePropertyValue $true -Force
     }
@@ -850,7 +873,7 @@ try {
         Assert-True (-not $result.Passed -and $script:Fake.Deleted -eq 1) 'geen geslaagde test en de VM is verwijderd'
     }
 
-    Invoke-ImageTest -Name 'Mode test, experiment D: alleen in mode test, alleen met de instelling en de bestanden, nooit bij een geslaagde eerste start of een staat die al result=success meldt, en alleen met genoeg tijd' -Action {
+    Invoke-ImageTest -Name 'Mode test, experiment D: alleen in mode test, alleen met de instelling en de bestanden, nooit bij een staat die al result=success meldt, niet als experiment D bij een geslaagde eerste start (dan volgt de overlay voor de rest van de test), en alleen met genoeg tijd' -Action {
         $data = Get-OverlayData
         # Mode build: de configuratie vraagt de overlay, maar de context heeft geen Experiments: niets draait.
         Set-FakeAz
@@ -884,13 +907,15 @@ try {
         Assert-True ($diagnose.ExperimentGate -match 'Geen overlay \(experiment D\): de staat van de eerste start zegt al result=success') 'de reden'
         Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RiseOverlay|RISE-EXPERIMENT' }).Count 'er is niets gestuurd'
 
-        # Een geslaagde eerste start: geen diagnose en dus geen overlay.
+        # Een geslaagde eerste start: geen diagnose en dus geen experiment D (de taak start niet opnieuw); de overlay voor de rest van de test draait wel (zie de tests hieronder).
         Set-FakeAz -Option @{ FirstStartOk = $true }
         $context = New-HookContext -Name 'o4e' -Experiments -Overlay
         $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True ($null -eq $result.Results[0].Diagnose) 'geen diagnose'
-        Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RiseOverlay|RISE-EXPERIMENT' }).Count 'er is niets gestuurd'
-        Assert-True (-not (Test-OverlayExperimentRan -Result $result.Results[0])) 'Test-OverlayExperimentRan ziet geen experiment'
+        Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RISE-EXPERIMENT' }).Count 'de taak is niet gestart'
+        Assert-True ($script:Fake.OverlayApplied) 'de scripts zijn wel neergezet: de overlay na een geslaagde eerste start'
+        Assert-True (-not (Test-OverlayExperimentRan -Result $result.Results[0])) 'Test-OverlayExperimentRan ziet geen experiment D'
+        Assert-True (Test-PayloadOverlayApplied -Result $result.Results[0]) 'Test-PayloadOverlayApplied ziet de overlay na een geslaagde eerste start'
 
         # Tijd: net genoeg voor het lezen maar niet voor de overlay (minstens 20 minuten).
         Set-FakeAz
@@ -918,6 +943,247 @@ try {
             Assert-Throws { Invoke-ExperimentOverlay -Session $session -SinceUtc '2026-12-24T08:00:00Z' -Overlay $data } 'Een experiment mag alleen' "geweigerd: $($other.g) / $($other.v)"
         }
         Assert-Equal 0 $script:Calls.Count 'en er is niets aan Azure gevraagd'
+    }
+
+    Invoke-ImageTest -Name 'Mode test, overlay na een geslaagde eerste start: de scripts uit de repository komen voor de probe, de aanvalstest en de eindstand over het image, de eerste start wordt niet aangeraakt en de test telt nooit als geslaagd' -Action {
+        $afterBanner = 'experiment: scripts uit de repository; dit bewijst de scripts, NIET het image; de test telt nooit als geslaagd'
+        $successState = 'result=success failure= attempts=1 pendingReboot=False'
+        $data = Get-OverlayData
+        $package = New-PayloadOverlayPackage -RepositoryRoot $data.RepositoryRoot -File @($data.Files)
+        # De controle zonder overlay: dezelfde nep-VM, dezelfde eerste start; zonder de instelling slaagt de test van de VM.
+        Set-FakeAz -Option @{ FirstStartOk = $true; StateAlreadyPresent = $true; ExistingStateLine = $successState }
+        $baseline = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name 'a0' -Experiments -OverlayData $data -Enforced) }).Value
+        Assert-True ($baseline.Passed -and $baseline.Results[0].Passed) "zonder de instelling slaagt de test van deze nep-VM ($($baseline.Results[0].Problems -join ' | '); $($baseline.Results[0].Failure))"
+        Assert-True ($null -eq $baseline.Results[0].Overlay -and @($baseline.OverlayLines).Count -eq 0) 'en er is niets over de overlay'
+        Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RiseOverlay' }).Count 'er is niets over het image gezet'
+
+        Set-FakeAz -Option @{ FirstStartOk = $true; StateAlreadyPresent = $true; ExistingStateLine = $successState; OverlayUnchanged = @('probe.ps1'); OverlayNew = @('bin\lib\RiseLaunch.psm1') }
+        $context = New-HookContext -Name 'a1' -Experiments -Overlay -Enforced
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        $cycle = $result.Results[0]
+        $overlay = $cycle.Overlay
+        # De eerste start: gewoon geslaagd met de scripts uit het image, zonder diagnose en zonder experiment: de taak is niet opnieuw gestart.
+        Assert-Equal 'geslaagd' $cycle.FirstStart 'de eerste start slaagde'
+        Assert-True ($null -eq $cycle.Diagnose) 'geen diagnose'
+        Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RISE-EXPERIMENT' }).Count 'de taak RISE First Boot is niet gestart'
+        Assert-Equal 0 $script:Fake.Restarts 'geen herstart: de probe zegt ready'
+        # De overlay: het pakket, het neerzetten en wat de VM meldde.
+        Assert-True ($null -ne $overlay -and $overlay.Applied -and $overlay.Outcome -eq 'applied' -and $overlay.Phase -eq 'na-eerste-start') 'de overlay is toegepast, na de eerste start'
+        Assert-Equal @($package.Files).Count $overlay.Package.Files 'het pakket heeft de bestanden van het manifest'
+        Assert-Equal $package.TotalBytes $overlay.Package.Bytes 'en zoveel bytes'
+        Assert-Equal @($package.Chunks).Count $overlay.Package.Chunks 'en zoveel stukken'
+        Assert-True ($overlay.Sent.Ok -and $overlay.Sent.Files -eq @($package.Files).Count -and $overlay.Sent.Changed -eq (@($package.Files).Count - 1)) 'neergezet: alles nieuw of gewijzigd behalve probe.ps1'
+        Assert-Equal $true $overlay.StateUnchanged 'de staat van de eerste start is voor en na het neerzetten gelijk'
+        Assert-Equal ('a' * 40) $overlay.CommitSha 'van de gecheckte commit'
+        $received = @(0..(@($package.Chunks).Count - 1) | ForEach-Object { [string] $script:Fake.OverlayChunks[$_] })
+        Assert-True (($received -join '') -ceq $package.Text) 'de stukken op de VM samen zijn het pakket'
+        Assert-True ($script:Fake.OverlayFiles -contains 'bin\lib\RiseLaunch.psm1') 'RiseLaunch.psm1 staat alleen in de repository en gaat mee'
+        # De volgorde op de VM: de probe uit het image, de staat, de stukken, het neerzetten, de staat, en pas daarna de probe uit de repository en de aanvalstest.
+        $texts = $script:Fake.ScriptTexts
+        $probes = @(0..($texts.Count - 1) | Where-Object { $texts[$_].Trim() -eq 'C:\RISE\probe.ps1' })
+        $stateReads = @(0..($texts.Count - 1) | Where-Object { $texts[$_] -match 'first-boot\.json' -and $texts[$_] -notmatch 'RiseDiagnosePart' })
+        $chunk0 = Get-ScriptIndex -Pattern '(?s)\A\$RiseOverlayIndex = 0\r?\n'
+        $apply = Get-ScriptIndex -Pattern '(?s)\A\$RiseOverlayChunks = '
+        Assert-Equal 2 $stateReads.Count 'de staat van de eerste start is twee keer gelezen: voor en na het neerzetten'
+        Assert-True ($probes[0] -lt $stateReads[0] -and $stateReads[0] -lt $chunk0 -and $chunk0 -lt $apply -and $apply -lt $stateReads[1] -and $stateReads[1] -lt $probes[-1]) 'probe uit het image, staat, stukken, neerzetten, staat, probe uit de repository'
+        Assert-True ($script:Fake.ProbesAfterOverlay -ge 1 -and $probes.Count -ge 2) 'de probe is na de overlay opnieuw gemeten'
+        Assert-Equal 1 $script:Fake.AcceptanceRuns 'een aanvalstest'
+        Assert-Equal 1 $script:Fake.AcceptanceAfterOverlay 'en die draaide na de overlay, dus met de scripts uit de repository'
+        $names = @($cycle.Steps | ForEach-Object { $_.Name })
+        $position = { param($n) [array]::IndexOf($names, $n) }
+        Assert-True ((& $position 'firewall-eerste-start') -ge 0 -and (& $position 'firewall-eerste-start') -lt (& $position 'overlay') -and (& $position 'overlay') -lt (& $position 'probe-na-overlay') -and (& $position 'probe-na-overlay') -lt (& $position 'image-controle') -and (& $position 'image-controle') -lt (& $position 'aanvalstest') -and (& $position 'aanvalstest') -lt (& $position 'eindstand')) "de stappen: $($names -join ', ')"
+        # Het oordeel: nooit geslaagd, met de woorden van het kader.
+        Assert-True ((-not $result.Passed) -and (-not $cycle.Passed)) 'de test slaagt nooit met de overlay'
+        Assert-Equal 1 @($cycle.Problems | Where-Object { $_.Contains($afterBanner) -and $_ -match 'postBuild\.payloadOverlay staat aan, dus de test telt niet mee' }).Count 'het probleem noemt het kader'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match '- Test-VM 1 \(gallery rise_exam_primary, regio westeurope\): MISLUKT') 'de test-VM is MISLUKT'
+        Assert-True ($text -match '  - Probleem: postBuild\.payloadOverlay staat aan, dus de test telt niet mee: ') 'met het probleem in de regels'
+        Assert-True ($text -match "Overlay van de payload \(experiment, na de geslaagde eerste start\): toegepast na de geslaagde eerste start \($(@($package.Files).Count) bestanden, $(@($package.Files).Count - 1) nieuw of gewijzigd\), voor de herstart, de probe, de aanvalstest en de eindstand; zie de sectie 'Overlay van de payload \(experiment\)' hieronder\. $([regex]::Escape($afterBanner))\.") 'de regel van de test-VM'
+        Assert-True ($text -match '  - Probe: ready=true;[^\n]*\[experiment: gemeten met de scripts uit de repository, niet met die uit het image\]') 'de probe-regel zegt dat ze met de scripts uit de repository is gemeten'
+        Assert-True ($text -match '  - Aanvalstest: pass=true;[^\n]*\[experiment: gemeten met de scripts uit de repository, niet met die uit het image\]') 'de regel van de aanvalstest ook'
+        Assert-True ($text -match 'Uitkomst van de tests na de build: NIET geslaagd') 'en de uitkomst van de tests'
+        # De sectie.
+        $section = $result.OverlayLines -join "`n"
+        Assert-True ($section -match '#### Test-VM 1 \(gallery rise_exam_primary, regio westeurope\)') 'de sectie per test-VM'
+        Assert-True ($section.Contains("**$afterBanner.**")) 'met het kader in vette tekst'
+        Assert-True ($section -match 'Uitkomst: de scripts van commit aaaaaaaaaaaa zijn na de geslaagde eerste start over het image gezet; wat daarna draaide \(de probe en de aanvalstest\), draaide met de scripts uit de repository') 'de uitkomst'
+        Assert-True ($section -match 'de eerste start van het image draaide met de scripts uit het image en was klaar toen de overlay begon') 'dat de eerste start met het image draaide'
+        Assert-True ($section -match "De scripts: $(@($package.Files).Count) bestanden, $($package.TotalBytes) bytes, als gzip en base64 $($package.Length) tekens in $(@($package.Chunks).Count) stukken") 'wat is overgezet: aantal, omvang en stukken'
+        Assert-True ($section -match 'Controle tegen het manifest: elk bestand is op de runner gecontroleerd tegen de SHA-256 van het manifest van deze commit \(wijkt er een af, dan gaat er niets naar de VM\) en op de VM per bestand en voor het geheel') 'de controle tegen het manifest'
+        Assert-True ($section -match "Neergezet in \d+\.\d minuten: $(@($package.Files).Count - 1) van $(@($package.Files).Count) bestanden zijn nieuw of gewijzigd \(1 nieuw, $(@($package.Files).Count - 2) gewijzigd, 1 ongewijzigd\)") 'wat de VM neerzette: nieuw, gewijzigd en ongewijzigd'
+        Assert-True ($section -match 'Nieuw in het image \(die bestanden staan alleen in de repository en zijn aangemaakt\): bin\\lib\\RiseLaunch\.psm1\.') 'de bestanden die alleen in de repository staan zijn aangemaakt'
+        Assert-True ($section -match 'De eerste start zelf is niet veranderd: hij draaide met de scripts uit het image en was klaar voordat de overlay begon; de overlay zet alleen C:\\RISE\\probe\.ps1 en C:\\RISE\\bin neer en start geen taak\. Gemeten: de staat van de eerste start \(first-boot\.json\) was na het neerzetten gelijk aan die ervoor \(result=success failure= attempts=1 pendingReboot=False\)') 'de eerste start is niet veranderd, met de meting'
+        Assert-True ($section -match 'Wat met de scripts uit de repository draaide: de probe \(C:\\RISE\\probe\.ps1 met bin\\lib\\RiseVm\.psm1\) en de aanvalstest \(C:\\RISE\\bin\\acceptance\.ps1 met zijn modules\)\. De controle van het image, het bewijs en de eindstand zijn scripts van de pipeline zelf') 'wat met de scripts uit de repository draaide en wat niet'
+        Assert-True ($section -match 'Wat de overlay niet doet: ze verwijdert niets') 'wat de overlay niet doet'
+        Assert-True ($section -match '(?m)^OVERLAY bin\\lib\\RiseLaunch\.psm1 nieuw \d+ bytes sha256 [0-9a-f]{12}$' -and $section -match '(?m)^OVERLAY probe\.ps1 ongewijzigd ') 'de regels van de VM per bestand'
+        Assert-True (-not (Test-TextContainsGuid -Text ($section + $text + $captured.Output))) 'geen ID''s'
+        Assert-True ($section -cmatch '\A[\x20-\x7e\r\n]+\z') 'alleen ASCII'
+        Assert-Equal 1 $script:Fake.Deleted 'de VM is verwijderd'
+        Assert-True ($script:Calls.IndexOf('vm delete') -gt $script:Calls.LastIndexOf('vm run-command')) 'pas na de laatste lezing'
+    }
+
+    Invoke-ImageTest -Name 'Mode test, overlay na een geslaagde eerste start: een herstart komt na de overlay, ook als de probe uit de repository er om vraagt, en een staat die niet te vergelijken of anders is wordt gemeld' -Action {
+        $successState = 'result=success failure= attempts=1 pendingReboot=False'
+        # De probe voor de overlay vraagt een herstart: de overlay komt voor die herstart, de tweede meting (na de herstart) draait met de scripts uit de repository en er is geen aparte probe na de overlay.
+        Set-FakeAz -Option @{ FirstStartOk = $true; FirstProbeRebootPending = $true; StateAlreadyPresent = $true; ExistingStateLine = $successState }
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name 'b1' -Experiments -Overlay) }).Value
+        $cycle = $result.Results[0]
+        Assert-True ($cycle.Overlay.Applied -and $cycle.Restarted) 'de overlay is toegepast en de VM is herstart'
+        Assert-Equal 1 $script:Fake.Restarts 'een herstart'
+        Assert-True ($script:Fake.RestartedAfterOverlay) 'na de overlay'
+        $names = @($cycle.Steps | ForEach-Object { $_.Name })
+        Assert-True ([array]::IndexOf($names, 'overlay') -ge 0 -and [array]::IndexOf($names, 'overlay') -lt [array]::IndexOf($names, 'herstart') -and [array]::IndexOf($names, 'herstart') -lt [array]::IndexOf($names, 'na-herstart')) "de stappen: $($names -join ', ')"
+        Assert-Equal 0 @($names | Where-Object { $_ -eq 'probe-na-overlay' }).Count 'geen aparte probe na de overlay: de meting na de herstart is die van de scripts uit de repository'
+        Assert-True ($script:Fake.ProbesAfterOverlay -ge 1) 'de probe na de herstart draaide na de overlay'
+        Assert-Equal 1 $script:Fake.AcceptanceAfterOverlay 'en de aanvalstest ook'
+        Assert-True (-not $cycle.Passed -and -not $result.Passed) 'geen geslaagde test'
+
+        # De probe uit de repository vraagt zelf om een herstart (de probe uit het image deed dat niet): de pipeline herstart dan na de overlay.
+        Set-FakeAz -Option @{ FirstStartOk = $true; ProbeAfterOverlay = 'reboot-pending'; StateAlreadyPresent = $true; ExistingStateLine = $successState }
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name 'b2' -Experiments -Overlay) }).Value
+        $cycle = $result.Results[0]
+        $names = @($cycle.Steps | ForEach-Object { $_.Name })
+        Assert-True ($cycle.Restarted -and $script:Fake.RestartedAfterOverlay) 'de VM is na de overlay herstart'
+        Assert-Equal 'overlay,probe-na-overlay,herstart,na-herstart' ((@($names | Where-Object { $_ -in 'overlay', 'probe-na-overlay', 'herstart', 'na-herstart' })) -join ',') 'de volgorde: overlay, probe, herstart, probe'
+        Assert-True (-not $cycle.Passed) 'geen geslaagde test'
+
+        # Een eerste start die niet te vergelijken is (de staat bestond niet te lezen): de overlay meldt dat en telt toch.
+        Set-FakeAz -Option @{ FirstStartOk = $true }
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name 'b3' -Experiments -Overlay) }).Value
+        $overlay = $result.Results[0].Overlay
+        Assert-True ($overlay.Applied -and $null -eq $overlay.StateUnchanged) 'toegepast, maar niet vast te stellen of de staat veranderde'
+        Assert-True (($result.OverlayLines -join "`n") -match 'NIET vast te stellen of de staat van de eerste start is veranderd') 'de sectie zegt dat'
+        Assert-True (($result.OverlayLines -join "`n") -notmatch 'Gemeten: de staat van de eerste start') 'en claimt geen meting'
+
+        # De staat van de eerste start is na het neerzetten anders: dat staat er met beide regels, als opmerking.
+        Set-FakeAz -Option @{ FirstStartOk = $true; StateAlreadyPresent = $true; ExistingStateLine = $successState; StateAfterOverlayLine = 'result=success failure= attempts=2 pendingReboot=False' }
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name 'b4' -Experiments -Overlay) }).Value
+        $overlay = $result.Results[0].Overlay
+        Assert-Equal $false $overlay.StateUnchanged 'de staat is anders'
+        $section = $result.OverlayLines -join "`n"
+        Assert-True ($section -match 'is na het neerzetten ANDERS dan ervoor: voor result=success failure= attempts=1 pendingReboot=False; na result=success failure= attempts=2 pendingReboot=False') 'met de regel voor en na'
+        Assert-True ($section -match 'Let op: de staat van de eerste start is na het neerzetten anders dan ervoor') 'en als opmerking'
+    }
+
+    Invoke-ImageTest -Name 'Mode test, overlay na een geslaagde eerste start: een weigering van de VM, een stuk dat blijft mislukken, een pakket dat niet klopt met het manifest en ontbrekende bestanden laten de rest van de test met de scripts uit het image draaien en tellen nooit als geslaagd' -Action {
+        $successState = 'result=success failure= attempts=1 pendingReboot=False'
+        $base = @{ FirstStartOk = $true; StateAlreadyPresent = $true; ExistingStateLine = $successState }
+        $cases = @(
+            @{ Name = 'c1'; Option = @{ ApplyRefuses = 'language-mode' }; Outcome = 'overlay-failed'; Note = 'Constrained Language Mode \(gehandhaafde applicatiecontrole\): de overlay werkt alleen op een image in auditmodus' },
+            @{ Name = 'c2'; Option = @{ ChunkFailsAt = 1 }; Outcome = 'overlay-failed'; Note = 'stuk 1 van \d+: de Run Command mislukte.*na 3 pogingen' },
+            @{ Name = 'c3'; Option = @{ ApplyFailsAlways = $true }; Outcome = 'overlay-failed'; Note = 'de Run Command mislukte.*na 3 pogingen' })
+        foreach ($case in $cases) {
+            $option = @{}
+            foreach ($key in $base.Keys) { $option[$key] = $base[$key] }
+            foreach ($key in $case.Option.Keys) { $option[$key] = $case.Option[$key] }
+            Set-FakeAz -Option $option
+            $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name $case.Name -Experiments -Overlay) }).Value
+            $cycle = $result.Results[0]
+            Assert-True ((-not $cycle.Overlay.Applied) -and $cycle.Overlay.Outcome -eq $case.Outcome) "$($case.Name): de overlay is niet toegepast"
+            Assert-True (($cycle.Overlay.Notes -join ' ') -match $case.Note) "$($case.Name): de reden staat in de opmerkingen ($($cycle.Overlay.Notes -join ' '))"
+            Assert-True (($cycle.Overlay.Notes -join ' ') -notmatch $guid) "$($case.Name): zonder ID uit de foutmelding"
+            Assert-Equal 0 @($cycle.Steps | Where-Object { $_.Name -eq 'probe-na-overlay' }).Count "$($case.Name): geen probe na de overlay"
+            Assert-Equal 1 $script:Fake.AcceptanceRuns "$($case.Name): de test liep door"
+            Assert-Equal 0 $script:Fake.AcceptanceAfterOverlay "$($case.Name): de aanvalstest draaide met de scripts uit het image"
+            Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RISE-EXPERIMENT' }).Count "$($case.Name): de taak is niet gestart"
+            Assert-True (-not $cycle.Passed -and -not $result.Passed) "$($case.Name): geen geslaagde test"
+            Assert-True (@($cycle.Problems | Where-Object { $_.Contains('experiment: scripts uit de repository; dit bewijst de scripts, NIET het image; de test telt nooit als geslaagd') -and $_ -match 'NIET toegepast, of niet vast te stellen: het neerzetten mislukte' }).Count -eq 1) "$($case.Name): het probleem zegt dat de overlay niet is toegepast"
+            $section = $result.OverlayLines -join "`n"
+            Assert-True ($section -match 'Uitkomst: NIET toegepast, of niet vast te stellen: het neerzetten mislukte \(zie de reden\); de rest van de test is geen meting van de scripts uit de repository') "$($case.Name): de sectie zegt dat de rest van de test geen meting van de repository is"
+            Assert-True ($section -notmatch 'De eerste start zelf is niet veranderd') "$($case.Name): geen claim over de eerste start"
+            Assert-True (($result.Lines -join "`n") -notmatch 'gemeten met de scripts uit de repository') "$($case.Name): de regels van de probe en de aanvalstest zeggen niet dat ze uit de repository komen"
+            Assert-Equal 1 $script:Fake.Deleted "$($case.Name): de VM is verwijderd"
+        }
+        Assert-Equal 3 @($script:Fake.ScriptTexts | Where-Object { $_ -match '(?s)\A\$RiseOverlayChunks = ' }).Count 'de laatste: drie pogingen voor het neerzetten'
+
+        # Een pakket dat niet klopt met het manifest van de run: er wordt niets gestuurd.
+        $good = Get-OverlayData
+        $bad = [pscustomobject]@{ RepositoryRoot = $good.RepositoryRoot; CommitSha = $good.CommitSha; Files = @($good.Files | ForEach-Object { [pscustomobject]@{ source = $_.source; target = $_.target; sha256 = $(if ($_.target -eq 'C:\RISE\bin\first-boot.ps1') { '0' * 64 } else { $_.sha256 }); class = $_.class } }) }
+        Set-FakeAz -Option $base
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name 'c4' -Experiments -Overlay -OverlayData $bad) }).Value
+        $overlay = $result.Results[0].Overlay
+        Assert-Equal 'package-failed' $overlay.Outcome 'het pakket kon niet worden gemaakt'
+        Assert-True (($overlay.Notes -join ' ') -match 'first-boot\.ps1 in de checkout komt niet overeen met het manifest') 'met de reden'
+        Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RiseOverlay|RISE-EXPERIMENT' }).Count 'er is niets naar de VM gestuurd en de taak is niet gestart'
+        Assert-True (($result.OverlayLines -join "`n") -match 'Uitkomst: NIET toegepast: het pakket met de scripts kon niet worden gemaakt \(zie de reden\); er is niets naar de VM gestuurd') 'de sectie'
+        Assert-True (-not $result.Results[0].Passed) 'geen geslaagde test'
+
+        # De instelling zonder de bestanden van de orchestrator: er is niets over te zetten.
+        Set-FakeAz -Option $base
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name 'c5' -Experiments -ConfigOverlay) }).Value
+        $overlay = $result.Results[0].Overlay
+        Assert-Equal 'no-files' $overlay.Outcome 'zonder bestanden: niets te doen'
+        Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RiseOverlay|RISE-EXPERIMENT' }).Count 'er is niets gestuurd'
+        Assert-True (-not $result.Results[0].Passed -and (($result.OverlayLines -join "`n") -match 'NIET toegepast: de orchestrator gaf geen bestanden van het manifest mee')) 'geen geslaagde test, en de sectie noemt de reden'
+    }
+
+    Invoke-ImageTest -Name 'Mode test, overlay na een geslaagde eerste start: een probe uit de repository die geen antwoord geeft laat de test mislukken met de diagnose, en de overlay komt niet opnieuw' -Action {
+        Set-FakeAz -Option @{ FirstStartOk = $true; ProbeAfterOverlay = 'invalid'; StateAlreadyPresent = $true; ExistingStateLine = 'result=success failure= attempts=1 pendingReboot=False' }
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name 'e1' -Experiments -Overlay) }).Value
+        $cycle = $result.Results[0]
+        Assert-True ($cycle.Overlay.Applied) 'de overlay is toegepast'
+        Assert-Equal 'probe-na-overlay' $cycle.Stage 'de test stopte bij de probe na de overlay'
+        Assert-True ($cycle.Failure -match 'Na de overlay \(scripts uit de repository\) gaf de probe na 10 minuten geen eindtoestand\. Laatste staat van de probe: invalid') "de melding: $($cycle.Failure)"
+        Assert-True ($cycle.Failure -match 'Dit antwoord komt van C:\\RISE\\probe\.ps1 uit de repository, niet van het image') 'met de herkomst van het antwoord'
+        Assert-Equal 'geslaagd' $cycle.FirstStart 'de eerste start zelf was geslaagd'
+        Assert-True ($null -ne $cycle.Diagnose -and $cycle.Diagnose.Ran) 'de diagnose las de VM voordat die wegging'
+        Assert-Equal 0 @($cycle.Diagnose.Experiments).Count 'zonder experiment: de eerste start was al geslaagd'
+        Assert-True ($cycle.Diagnose.ExperimentGate -match 'Geen overlay \(experiment D\): de staat van de eerste start zegt al result=success') 'de reden'
+        Assert-Equal 1 @($script:Fake.ScriptTexts | Where-Object { $_ -match '(?s)\A\$RiseOverlayIndex = 0\r?\n' }).Count 'de stukken zijn maar een keer gestuurd'
+        Assert-Equal 0 $script:Fake.AcceptanceRuns 'de aanvalstest is niet gedraaid'
+        Assert-True (-not $cycle.Passed -and -not $result.Passed) 'geen geslaagde test'
+        Assert-Equal 1 $script:Fake.Deleted 'de VM is verwijderd'
+        Assert-True (($result.OverlayLines -join "`n") -match 'Uitkomst: de scripts van commit aaaaaaaaaaaa zijn na de geslaagde eerste start over het image gezet') 'de sectie noemt de overlay ook na de fout'
+    }
+
+    Invoke-ImageTest -Name 'Mode test, overlay na een geslaagde eerste start: alleen in mode test, alleen met de instelling, alleen op de test-VM van de run en alleen met genoeg tijd' -Action {
+        $successState = 'result=success failure= attempts=1 pendingReboot=False'
+        $base = @{ FirstStartOk = $true; StateAlreadyPresent = $true; ExistingStateLine = $successState }
+        $data = Get-OverlayData
+        # Mode build: de configuratie vraagt de overlay, maar de context heeft geen Experiments: niets draait en de test slaagt gewoon.
+        Set-FakeAz -Option $base
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name 'g1' -Overlay -Enforced) }).Value
+        Assert-True ($null -eq $result.Results[0].Overlay -and $result.Results[0].Passed -and @($result.OverlayLines).Count -eq 0) 'zonder Experiments geen overlay en een gewone uitkomst'
+        Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RiseOverlay|RISE-EXPERIMENT' }).Count 'er is niets gestuurd'
+        Assert-Equal 0 @($result.Results[0].Steps | Where-Object { $_.Name -in 'overlay', 'probe-na-overlay' }).Count 'en er zijn geen stappen voor de overlay'
+        # De bestanden zonder de instelling in de configuratie: geen overlay.
+        Set-FakeAz -Option $base
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context (New-HookContext -Name 'g2' -Experiments -OverlayData $data -Enforced) }).Value
+        Assert-True ($null -eq $result.Results[0].Overlay -and $result.Results[0].Passed) 'zonder postBuild.payloadOverlay geen overlay'
+        Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RiseOverlay' }).Count 'niets over de overlay'
+
+        # Te weinig tijd: de overlay begint niet en stuurt niets; de VM wordt niet geraakt.
+        Set-FakeAz -Option $base
+        $script:Now = $baseTime
+        $session = [pscustomobject]@{ ResourceGroup = $runGroup; VmName = 'vm-risetest-1'; WorkDirectory = $work; Sleep = { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) }; Clock = { $script:Now } }
+        Set-RunDeadline -Utc $baseTime.AddMinutes(10)
+        try {
+            $skipped = Invoke-PayloadOverlayAfterFirstStart -Session $session -Overlay $data
+            Assert-Equal 'skipped-time' $skipped.Outcome 'te weinig tijd'
+            Assert-True (-not $skipped.Applied -and ($skipped.Notes -join ' ') -match 'de run heeft nog 10 minuten en deze overlay heeft er minstens 15 nodig') "de reden noemt de tijd: $($skipped.Notes -join ' ')"
+            Assert-Equal 0 $script:Calls.Count 'er is niets aan Azure gevraagd'
+            Assert-True ((Get-PayloadOverlayOutcomeText -Overlay $skipped) -match 'NIET toegepast: te weinig tijd in de run; er is niets naar de VM gestuurd') 'in woorden'
+        }
+        finally {
+            Set-RunDeadline -Utc $null
+        }
+        # Met genoeg tijd, zonder einde: wel.
+        $session.Clock = { [datetime]::UtcNow }
+        $none = Invoke-PayloadOverlayAfterFirstStart -Session $session -Overlay $null
+        Assert-True ($none.Outcome -eq 'no-files' -and -not $none.Applied) 'zonder object van de orchestrator: no-files'
+
+        # Alleen de test-VM van de run: een andere groep of VM wordt geweigerd voordat er iets gebeurt.
+        Set-FakeAz -Option $base
+        foreach ($other in @(@{ g = 'rg-rise-gallery-primary'; v = 'vm-risetest-1' }, @{ g = $runGroup; v = 'vm-risebuild' }, @{ g = 'rg-other'; v = 'vm-risetest-1' })) {
+            $target = [pscustomobject]@{ ResourceGroup = $other.g; VmName = $other.v; WorkDirectory = $work; Sleep = {}; Clock = { [datetime]::UtcNow } }
+            Assert-Throws { Invoke-PayloadOverlayAfterFirstStart -Session $target -Overlay $data } 'Een experiment mag alleen' "geweigerd: $($other.g) / $($other.v)"
+        }
+        Assert-Equal 0 $script:Calls.Count 'en er is niets aan Azure gevraagd'
+
+        # De tekst van het probleem: leeg zonder overlay.
+        Assert-Equal '' (Get-PayloadOverlayProblem -Overlay $null) 'zonder overlay geen probleem'
+        Assert-Equal 0 @(Get-PayloadOverlaySectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'g'; Region = 'r' })).Count 'en geen sectie'
     }
 
     Invoke-ImageTest -Name 'Wat de VM teruggeeft is vrije tekst: ID''s, SID''s, profielmappen, adressen en namen van de beheerders komen niet in de samenvatting' -Action {
