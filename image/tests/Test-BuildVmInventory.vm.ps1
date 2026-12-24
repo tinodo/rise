@@ -358,7 +358,7 @@ Invoke-ImageTest -Name 'Windows zelf: de tabel met regels is klein, exact en hee
         Assert-True ($placeholders -le 1) "$label heeft hoogstens een plaats voor een versie"
         if ($placeholders -eq 1) {
             Assert-True ($rule.Version.StartsWith('^') -and $rule.Version.EndsWith('$')) "$label heeft een versiepatroon met begin en einde"
-            foreach ($bad in @('..\x', '1\2', '4.18.1.1-0\x', '', 'x', '4.18.1.1-0 /y')) {
+            foreach ($bad in @('..\x', '1\2', '4.18.26100.4-0\x', '', 'x', '4.18.26100.4-0 /y')) {
                 Assert-True (-not [regex]::IsMatch($bad, $rule.Version)) "$label laat '$bad' niet toe als versie"
             }
         }
