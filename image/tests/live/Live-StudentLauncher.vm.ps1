@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'LiveGuard.ps1')
 Assert-LiveEnvironment
 . (Join-Path $PSScriptRoot '..\TestHelpers.ps1')
+. (Join-Path $PSScriptRoot 'LiveSystem.ps1')
 
 # Live toets op de wegwerp-runner van GitHub, in Windows PowerShell 5.1: de launcher van de aanvalstest (RiseLaunch.psm1) start echt een proces als een echte,
 # tijdelijke standaardgebruiker, vanuit SYSTEM en zonder de Taakplanner: LogonUser, LoadUserProfile en CreateProcessAsUser. Dat kan alleen als SYSTEM
@@ -22,65 +23,6 @@ Assert-LiveEnvironment
 # (BATCH of INTERACTIVE) staat als METING in de uitvoer; de toets eist alleen dat een van beide werkt.
 $moduleFile = Join-Path (Get-ImageRoot) 'payload\scripts\lib\RiseLaunch.psm1'
 $liveTestFile = $PSCommandPath
-
-function Read-SharedText {
-    param([string] $Path)
-    $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-    try {
-        $reader = New-Object System.IO.StreamReader($stream)
-        return $reader.ReadToEnd()
-    }
-    finally {
-        $stream.Dispose()
-    }
-}
-
-# Draait een script als SYSTEM, zoals Run Command op de VM, met een eenmalige taak, en geeft de regels terug die het script naar het uitvoerbestand schreef (de laatste is KLAAR).
-function Invoke-AsSystem {
-    param([string] $ScriptText, [string] $Directory, [int] $TimeoutSeconds)
-    [void] [System.IO.Directory]::CreateDirectory($Directory)
-    $scriptPath = Join-Path $Directory 'measure.ps1'
-    $outPath = Join-Path $Directory 'out.txt'
-    [System.IO.File]::WriteAllText($scriptPath, $ScriptText)
-    $tokens = $null
-    $errors = $null
-    [void] [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref] $tokens, [ref] $errors)
-    if (@($errors).Count -gt 0) { throw ('het meetscript parseert niet: ' + $errors[0].Message + ' (regel ' + $errors[0].Extent.StartLineNumber + ')') }
-    $taskName = 'RISE LiveLauncher'
-    $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $action = New-ScheduledTaskAction -Execute $powershell -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $scriptPath + '"')
-    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    [void] (Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force)
-    $finished = $false
-    try {
-        Start-ScheduledTask -TaskName $taskName
-        $watch = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($watch.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
-            Start-Sleep -Seconds 3
-            $text = ''
-            try { if ([System.IO.File]::Exists($outPath)) { $text = Read-SharedText -Path $outPath } } catch { $text = '' }
-            if ($text.Contains('KLAAR')) { $finished = $true; break }
-            $task = Get-ScheduledTask -TaskName $taskName
-            $info = Get-ScheduledTaskInfo -TaskName $taskName
-            if ([string] $task.State -eq 'Ready' -and [int64] $info.LastTaskResult -ne 267011L -and $watch.Elapsed.TotalSeconds -gt 20) { break }
-        }
-        for ($i = 0; $i -lt 10; $i++) {
-            if ([string] (Get-ScheduledTask -TaskName $taskName).State -ne 'Running') { break }
-            Start-Sleep -Seconds 3
-        }
-        if ([string] (Get-ScheduledTask -TaskName $taskName).State -eq 'Running') { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue }
-    }
-    finally {
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-    }
-    $lines = @()
-    if ([System.IO.File]::Exists($outPath)) {
-        $lines = @((Read-SharedText -Path $outPath) -split "`r?`n")
-        if ($lines.Count -ge 1 -and $lines[$lines.Count - 1] -eq '') { $lines = @($lines | Select-Object -First ($lines.Count - 1)) }
-    }
-    return [pscustomobject]@{ Lines = $lines; Finished = $finished }
-}
 
 # Het meetscript voor SYSTEM. Elke stap schrijft RESULT <sleutel>=<waarde> en METING-regels; het eindigt altijd met KLAAR, ook na een fout.
 $measureTemplate = @'
@@ -279,7 +221,7 @@ try {
         try {
             $outPath = Join-Path $directory 'out.txt'
             $text = $measureTemplate.Replace('@@OUT@@', $outPath).Replace('@@MODULE@@', $moduleFile)
-            $run = Invoke-AsSystem -ScriptText $text -Directory $directory -TimeoutSeconds 360
+            $run = Invoke-AsSystem -ScriptText $text -Directory $directory -TimeoutSeconds 360 -TaskName 'RISE LiveLauncher'
             $facts = @{}
             foreach ($line in $run.Lines) {
                 if ($line.StartsWith('METING: ')) { $line | Out-Host }

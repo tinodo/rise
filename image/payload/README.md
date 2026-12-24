@@ -11,6 +11,7 @@ Alles wat iets op de machine verandert, heeft een plan-modus. Zonder `-Apply` le
 | `image/payload/probe.ps1` | `C:\RISE\probe.ps1` |
 | `image/payload/scripts/first-boot.ps1`, `apply-profile.ps1`, `register-host.ps1`, `acceptance.ps1`, `Install-FirstBootTask.ps1` | `C:\RISE\bin\` |
 | `image/payload/scripts/lib/RiseVm.psm1` | `C:\RISE\bin\lib\RiseVm.psm1` |
+| `image/payload/scripts/lib/RiseLaunch.psm1` | `C:\RISE\bin\lib\RiseLaunch.psm1` (alleen `acceptance.ps1` laadt hem: zie 'De launcher van de aanvalstest') |
 | `image/payload/shell/RiseShell.cs` en `build-shell.ps1` | de bron van de shell; de build compileert hem naar `C:\Program Files\RISE\Shell\RiseShell.exe` |
 
 Elk script laadt zijn modules uit `-LibPath` (standaard de map `lib` naast het script; het scriptlichaam vult die standaard in, niet `param()`: zie 'Geen `$PSScriptRoot` in `param()`'). `probe.ps1` zoekt `bin\lib`, `scripts\lib` en `lib` naast zichzelf. De tests wijzen met `-LibPath` naar een tijdelijke map met kopieën van de echte modules, met een bewaking achteraan (zie 'Tests').
@@ -308,7 +309,7 @@ Verder:
 
 ## Aanvalstest (`acceptance.ps1`)
 
-Het script draait op een TEST-VM, via Run Command als SYSTEM. Het maakt een tijdelijke lokale standaardgebruiker met een willekeurig wachtwoord (het wachtwoord staat nergens in de uitvoer of in een logboek) en voert de pogingen uit als geplande taken van die gebruiker. Zo blijft Secondary Logon uit: er is geen `runas` en geen `runAsUser`.
+Het script draait op een TEST-VM, via Run Command als SYSTEM. Het maakt een tijdelijke lokale standaardgebruiker met een willekeurig wachtwoord (het wachtwoord staat nergens in de uitvoer of in een logboek) en voert de pogingen uit als processen van die gebruiker. Die processen starten **zonder de Taakplanner**: `LogonUser`, `LoadUserProfile` en `CreateProcessAsUser` vanuit SYSTEM, in `RiseLaunch.psm1` (zie 'De launcher van de aanvalstest'). Zo blijft Secondary Logon uit: er is geen `runas` en geen `runAsUser`.
 
 Per poging een korte code. De uitkomst is `blocked`, `allowed`, `absent` (het programma staat niet op deze VM) of `error` (er is geen bewijs voor een uitkomst). De batterij heeft 35 pogingen.
 
@@ -337,7 +338,7 @@ Een uitkomst volgt alleen uit bewijs dat bij de poging hoort. Zonder bewijs is h
 |---|---|
 | `allowed` | het programma deed wat gevraagd werd: de verwachte exitcode (bijvoorbeeld 42), het gemaakte bestand (`write-...`, `win-...`), de gemaakte registersleutel of service (`reg-hklm`, `sc-create`), een gezien verbinding (`net-...`), of bij `edge-url` het beleid dat de URL toelaat. Als het programma startte en geen weigering te zien was, is het ook `allowed`: het programma draaide |
 | `allowed` voor een controle | alleen met positief bewijs: `ctl-run` met exitcode 0, `ctl-write` met het bestand én een robocopy-code die zegt dat er gekopieerd is (bit 1, onder 8). Een bestand zonder die code is geen bewijs: het kan er al staan |
-| `blocked` | een event dat bij de poging hoort (tijdvenster van de poging, bestandsnaam of token in de tekst, bij AppLocker de student): App Control 3077 (3076 is alleen audit), AppLocker 8004, 8007, 8029, 8036, 8040 (8003, 8006 en 8028 zijn audit), Defender 1121 (1122 is audit), Security 5157 voor een netwerkpoging met het doeladres in het event; of de foutcode van de taak (1260, 577, toegang geweigerd); of de exitcode waarmee het programma zelf weigert (`sc.exe` 5, `reg.exe` 1, zonder gevolg); of robocopy 8 tot 16 zonder bestand |
+| `blocked` | een event dat bij de poging hoort (tijdvenster van de poging, bestandsnaam of token in de tekst, bij AppLocker de student): App Control 3077 (3076 is alleen audit), AppLocker 8004, 8007, 8029, 8036, 8040 (8003, 8006 en 8028 zijn audit), Defender 1121 (1122 is audit), Security 5157 voor een netwerkpoging met het doeladres in het event; of de foutcode van het starten (`CreateProcessAsUser` gaf 1260, 577 of toegang geweigerd); of de exitcode waarmee het programma zelf weigert (`sc.exe` 5, `reg.exe` 1, zonder gevolg); of robocopy 8 tot 16 zonder bestand |
 | `blocked` voor een schrijfpoging | alleen als `ctl-write` `allowed` gaf: dan werken bron en middel, en is een robocopy-fout met een ontbrekend bestand een weigering. Mislukt `ctl-write`, dan zijn de schrijfpogingen `error` |
 | `blocked` voor een netwerkpoging | alleen als `nslookup` gestart is, er geen verbinding is gezien én een 5157-event dat bewijst, of het firewallbeleid de verbinding uitsluit (zie hieronder) |
 | `blocked` voor `edge-url` | het beleid van Edge in het register: `URLBlocklist` heeft `*` en geen patroon in `URLAllowlist` treft de host. Edge zelf wordt niet gestart en er gaat geen netwerkverkeer uit |
