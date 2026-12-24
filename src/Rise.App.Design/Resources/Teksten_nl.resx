@@ -28,7 +28,7 @@
   <!-- De vijf uitkomsten van de statustaal -->
   <data name="StatusTaal_OpDoel" xml:space="preserve"><value>Op doel</value></data>
   <data name="StatusTaal_OnderDoel" xml:space="preserve"><value>Onder doel</value></data>
-  <data name="StatusTaal_NietGekwalificeerd" xml:space="preserve"><value>Niet gekwalificeerd</value></data>
+  <data name="StatusTaal_NietGekwalificeerd" xml:space="preserve"><value>Voorwaarde ontbreekt</value></data>
   <data name="StatusTaal_Onhaalbaar" xml:space="preserve"><value>Onhaalbaar</value></data>
   <data name="StatusTaal_Onbekend" xml:space="preserve"><value>Onbekend</value></data>
 

@@ -18,7 +18,7 @@ public sealed class StatusLabelTests : UiTestBasis
         Assert.AreEqual(5, uitkomsten.Select(u => u.Woord).Distinct().Count());
         Assert.AreEqual(5, uitkomsten.Select(u => u.Vorm).Distinct().Count());
         CollectionAssert.AreEquivalent(
-            new[] { "Op doel", "Onder doel", "Niet gekwalificeerd", "Onhaalbaar", "Onbekend" },
+            new[] { "Op doel", "Onder doel", "Voorwaarde ontbreekt", "Onhaalbaar", "Onbekend" },
             uitkomsten.Select(u => u.Woord).ToArray());
     }
 
