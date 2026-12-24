@@ -439,6 +439,31 @@ try {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Staging 'packs'))) 'de pakketbestanden zijn verwijderd'
     }
 
+    Invoke-ImageTest -Name 'Pakketten: werk van Windows zelf (BITS wisselt van starttype) laat de build niet mislukken en staat als INFO in de uitvoer, met voor en na' -Action {
+        Reset-FakeMachine
+        $bits = 'BITS|{0}|C:\Windows\System32\svchost.exe -k netsvcs -p|LocalSystem'
+        $global:TestMachine['Services'] = @(($bits -f 'Auto'))
+        $case = New-PackCase 'pdrift'
+        $global:TestInstallEffect = { $global:TestMachine['Services'] = @('BITS|Manual|C:\Windows\System32\svchost.exe -k netsvcs -p|LocalSystem') }
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true })
+        Assert-Equal '' $result.Error 'het pakket slaagt: het pakket deed niets'
+        Assert-True ($result.Output -match 'INFO: Windows zelf wijzigde services: voor: BITS\|Auto\|') 'de uitvoer zegt wat is genegeerd, met de ruwe tekst van voor'
+        Assert-True ($result.Output -match 'na: BITS\|Manual\|C:\\Windows\\System32\\svchost\.exe -k netsvcs -p\|LocalSystem') 'en van na'
+        Assert-True ($result.Output -match 'alleen genoemde wijzigingen gedaan \(0 genoemd\)') 'het pakket noemt niets en deed niets'
+        Assert-Equal 1 $global:TestSfcCalls 'sfc draait daarna'
+
+        # Hetzelfde met een pakket dat het pad van BITS verandert: dat blijft een fout en de melding toont voor en na.
+        Reset-FakeMachine
+        $global:TestMachine['Services'] = @(($bits -f 'Auto'))
+        $case = New-PackCase 'pdrift2'
+        $global:TestInstallEffect = { $global:TestMachine['Services'] = @('BITS|Manual|C:\Tools\evil.exe|LocalSystem') }
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true })
+        Assert-True ($result.Error -match 'wijzigingen gedaan die het niet noemt: 2 stuks') 'een ander pad is een fout'
+        Assert-True ($result.Output -match 'FOUT: Ongenoemde wijziging in services: toegevoegd BITS\|Manual\|C:\\Tools\\evil\.exe\|LocalSystem \(voor: BITS\|Auto\|C:\\Windows\\System32\\svchost\.exe -k netsvcs -p\|LocalSystem\)') 'de melding toont de nieuwe tekst en wat er voor stond'
+        Assert-True ($result.Output -match 'FOUT: Ongenoemde wijziging in services: verwijderd BITS\|Auto\|.*\(na: BITS\|Manual\|C:\\Tools\\evil\.exe\|LocalSystem\)') 'en de oude tekst en wat er nu staat'
+        Assert-Equal 0 $global:TestSfcCalls 'sfc draait niet na een mislukte inventaris'
+    }
+
     Invoke-ImageTest -Name 'Pakketten: elke ongenoemde wijziging laat de build mislukken, in elke categorie' -Action {
         $effects = @(
             @{ Category = 'Services'; Item = 'Evil|Auto|x'; Label = 'services' },

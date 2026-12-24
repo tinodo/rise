@@ -276,6 +276,11 @@ foreach ($name in $Packs) {
         $declares = $declaresProperty.Value
     }
     $comparison = Compare-RiseInventory -Before $before -After $after -Declares $declares -IgnorePath $IgnorePath
+    # Werk van Windows zelf dat exact bij een regel van Inventory.ps1 past, telt niet mee. Het staat wel in de uitvoer, met de ruwe
+    # tekst van voor en na, zodat te zien is wat er is genegeerd.
+    foreach ($driftLine in @($comparison.Allowed)) {
+        Write-RiseLine "INFO: $($driftLine.Text)"
+    }
     if (-not $comparison.Ok) {
         foreach ($message in $comparison.Messages) {
             Write-RiseLine "FOUT: $message"
