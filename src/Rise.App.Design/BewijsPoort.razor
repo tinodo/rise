@@ -1,0 +1,55 @@
+@namespace Rise.App.Design
+
+<div class="rise-bewijs" role="group" aria-label="Bewijs in drie lagen">
+    @if (Bewijs.BewezenGereed && Bewijs.GereedSinds is { } sinds)
+    {
+        <span class="rise-bewijs__uitkomst rise-groen" data-bewezen="ja">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M5 8.2 L7.2 10.4 L11 5.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            Bewezen gereed @Nl.TijdKort(sinds)
+        </span>
+    }
+    else
+    {
+        <span class="rise-bewijs__uitkomst rise-neutraal" data-bewezen="nee">Nog niet bewezen gereed</span>
+    }
+    <ul class="rise-bewijs__lagen">
+        @foreach (var laag in Bewijs.Lagen)
+        {
+            <li class="rise-bewijs__laag rise-bewijs__laag--@Klasse(laag.Toestand)" data-toestand="@laag.Toestand">
+                <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false">@((MarkupString)Symbool(laag.Toestand))</svg>
+                <span class="rise-bewijs__naam">@laag.Naam</span>
+                <span class="rise-bewijs__toestand">@Woord(laag.Toestand)@(laag.Tijdstip is { } t ? $" · {Nl.TijdKort(t)}" : string.Empty)</span>
+            </li>
+        }
+    </ul>
+</div>
+
+@code {
+    /// <summary>Bewezen gereed is laag 1 voor elk gebruikt netwerk plus laag 2 en 3, alle drie geldig. Alleen dan is er groen.</summary>
+    [Parameter, EditorRequired]
+    public BewijsDto Bewijs { get; set; } = default!;
+
+    private static string Klasse(BewijsToestandDto toestand) => toestand switch
+    {
+        BewijsToestandDto.Geldig => "geldig",
+        BewijsToestandDto.Verouderd => "verouderd",
+        _ => "ontbreekt",
+    };
+
+    private static string Woord(BewijsToestandDto toestand) => toestand switch
+    {
+        BewijsToestandDto.Geldig => "Geldig",
+        BewijsToestandDto.Verouderd => "Bewijs verouderd",
+        _ => "Ontbreekt",
+    };
+
+    private static string Symbool(BewijsToestandDto toestand) => toestand switch
+    {
+        BewijsToestandDto.Geldig =>
+            """<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5 8.2 L7.2 10.4 L11 5.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>""",
+        BewijsToestandDto.Verouderd =>
+            """<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.8 V8 L10.2 9.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>""",
+        _ =>
+            """<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2 1.6"/>""",
+    };
+}

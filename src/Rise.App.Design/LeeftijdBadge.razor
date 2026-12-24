@@ -1,0 +1,35 @@
+@namespace Rise.App.Design
+
+<span class="rise-leeftijd rise-leeftijd--@Css" data-leeftijd="@Css" role="status">
+    @if (Toestand == LeeftijdToestand.Onbekend)
+    {
+        <span>Onbekend: geen verse gegevens. Laatste waarde van @Nl.Tijd(ObservedAt).</span>
+    }
+    else
+    {
+        <span>bijgewerkt @Nl.Tijd(ObservedAt) (± @Leeftijd.Minuten(ObservedAt, Nu) min oud)</span>
+    }
+</span>
+
+@code {
+    [Parameter, EditorRequired]
+    public DateTimeOffset ObservedAt { get; set; }
+
+    [Parameter, EditorRequired]
+    public DateTimeOffset Nu { get; set; }
+
+    [Parameter]
+    public int AandachtSeconden { get; set; } = Leeftijd.AandachtSeconden;
+
+    [Parameter]
+    public int VerouderdSeconden { get; set; } = Leeftijd.VerouderdSeconden;
+
+    private LeeftijdToestand Toestand => Leeftijd.Bepaal(ObservedAt, Nu, AandachtSeconden, VerouderdSeconden);
+
+    private string Css => Toestand switch
+    {
+        LeeftijdToestand.Vers => "vers",
+        LeeftijdToestand.Aandacht => "aandacht",
+        _ => "onbekend",
+    };
+}

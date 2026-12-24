@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RISE engine-feed, schemaversie 1",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "type": "integer"
+    },
+    "generatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "profiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "naam": {
+            "type": "string"
+          },
+          "vraagtGpu": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "naam",
+          "vraagtGpu"
+        ]
+      }
+    },
+    "exams": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "profielId": {
+            "type": "string"
+          },
+          "naam": {
+            "type": "string"
+          },
+          "dag": {
+            "type": "string",
+            "format": "date"
+          },
+          "start": {
+            "type": "string",
+            "pattern": "^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$"
+          },
+          "einde": {
+            "type": "string",
+            "pattern": "^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$"
+          },
+          "plekken": {
+            "type": "integer"
+          },
+          "kans": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "doel": {
+            "type": "number"
+          },
+          "voorwaarden": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "naam": {
+                  "type": "string"
+                },
+                "toestand": {
+                  "enum": [
+                    "InOrde",
+                    "Ontbreekt",
+                    "Onhaalbaar",
+                    "NietGemeten"
+                  ]
+                }
+              },
+              "required": [
+                "naam",
+                "toestand"
+              ]
+            }
+          }
+        },
+        "required": [
+          "id",
+          "profielId",
+          "naam",
+          "dag",
+          "start",
+          "einde",
+          "plekken",
+          "kans",
+          "doel",
+          "voorwaarden"
+        ]
+      }
+    },
+    "networks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "naam": {
+            "type": "string"
+          },
+          "aangewezen": {
+            "type": "boolean"
+          },
+          "bewijsGeldig": {
+            "type": "boolean"
+          },
+          "beperktDoor": {
+            "type": "string"
+          },
+          "quotumTekortVcpu": {
+            "type": "integer"
+          },
+          "aanbod": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "uur": {
+                  "type": "integer"
+                },
+                "plekken": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "uur",
+                "plekken"
+              ]
+            }
+          }
+        },
+        "required": [
+          "id",
+          "naam",
+          "aangewezen",
+          "bewijsGeldig",
+          "beperktDoor",
+          "quotumTekortVcpu",
+          "aanbod"
+        ]
+      }
+    },
+    "gpuPools": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "profielId": {
+            "type": "string"
+          },
+          "capaciteit": {
+            "type": "integer"
+          },
+          "gepland": {
+            "type": "integer"
+          },
+          "buffer": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "profielId",
+          "capaciteit",
+          "gepland",
+          "buffer"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "generatedAt",
+    "profiles",
+    "exams",
+    "networks",
+    "gpuPools"
+  ]
+}

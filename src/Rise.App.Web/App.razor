@@ -1,0 +1,12 @@
+<Router AppAssembly="@typeof(App).Assembly">
+    <Found Context="routeData">
+        <RouteView RouteData="@routeData" DefaultLayout="@typeof(MainLayout)" />
+        <FocusOnNavigate RouteData="@routeData" Selector="h1" />
+    </Found>
+    <NotFound>
+        <LayoutView Layout="@typeof(MainLayout)">
+            <h1>Niet gevonden</h1>
+            <p>Deze pagina bestaat niet. Ga terug naar de <a href="">agenda</a>.</p>
+        </LayoutView>
+    </NotFound>
+</Router>

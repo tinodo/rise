@@ -1,0 +1,60 @@
+@namespace Rise.App.Design
+@using System.Globalization
+
+<figure class="rise-weer" aria-label="Vraag en aanbod per uur">
+    <div class="rise-weer__kolommen" aria-hidden="true">
+        @foreach (var punt in Uren)
+        {
+            <div class="rise-weer__kolom @(punt.Tekort > 0 ? "rise-weer__kolom--boven" : string.Empty) @(InVenster(punt.Uur) ? "rise-weer__kolom--venster" : string.Empty)">
+                <div class="rise-weer__balken">
+                    <i class="rise-weer__vraag" style="height:@Hoogte(punt.Vraag)%"></i>
+                    <i class="rise-weer__aanbod" style="height:@Hoogte(punt.Aanbod)%"></i>
+                    <i class="rise-weer__voorwaardelijk" style="height:@Hoogte(punt.Voorwaardelijk)%"></i>
+                </div>
+                <span class="rise-weer__uur">@punt.Uur.ToString("00", CultureInfo.InvariantCulture)</span>
+            </div>
+        }
+    </div>
+    <figcaption class="rise-weer__legenda">
+        <span><i class="rise-weer__sleutel rise-weer__vraag"></i>vraag</span>
+        <span><i class="rise-weer__sleutel rise-weer__aanbod"></i>aanbod op bewezen netwerken</span>
+        <span><i class="rise-weer__sleutel rise-weer__voorwaardelijk"></i>voorwaardelijk aanbod</span>
+        <span><i class="rise-weer__sleutel rise-weer__boven"></i>tekort: vraag boven aanbod in een soort plekken</span>
+    </figcaption>
+    <details class="rise-weer__tabel">
+        <summary>Toon als tabel</summary>
+        <table>
+            <caption class="rise-visueel-verborgen">Vraag en aanbod per uur</caption>
+            <thead><tr><th scope="col">Uur</th><th scope="col">Vraag</th><th scope="col">Aanbod op bewezen netwerken</th><th scope="col">Voorwaardelijk aanbod</th><th scope="col">Tekort</th></tr></thead>
+            <tbody>
+                @foreach (var punt in Uren)
+                {
+                    <tr><th scope="row">@punt.Uur.ToString("00", CultureInfo.InvariantCulture):00</th><td>@Nl.Aantal(punt.Vraag)</td><td>@Nl.Aantal(punt.Aanbod)</td><td>@Nl.Aantal(punt.Voorwaardelijk)</td><td>@Nl.Aantal(punt.Tekort)</td></tr>
+                }
+            </tbody>
+        </table>
+    </details>
+</figure>
+
+@code {
+    [Parameter, EditorRequired]
+    public IReadOnlyList<UurPuntDto> Uren { get; set; } = [];
+
+    /// <summary>De uren van het gekozen venster; die staan vet.</summary>
+    [Parameter]
+    public IReadOnlyCollection<int> Venster { get; set; } = [];
+
+    private int Schaal
+    {
+        get
+        {
+            var hoogste = Uren.Count == 0 ? 0 : Uren.Max(p => Math.Max(p.Vraag, Math.Max(p.Aanbod, p.Voorwaardelijk)));
+            return Math.Max(100, (int)Math.Ceiling(hoogste * 1.1 / 100.0) * 100);
+        }
+    }
+
+    private bool InVenster(int uur) => Venster.Contains(uur);
+
+    private string Hoogte(int waarde) =>
+        (Math.Clamp(waarde / (double)Schaal, 0, 1) * 100).ToString("F1", CultureInfo.InvariantCulture);
+}

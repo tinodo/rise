@@ -29,6 +29,19 @@ dotnet test Rise.sln -c Release
 dotnet format Rise.sln --verify-no-changes
 ```
 
+## App
+
+- De app staat in `src\Rise.App.*` en `tests\Rise.App.*`, met een eigen oplossing: `Rise.App.sln`. Ze maakt, wijzigt en verwijdert niets in Azure en gebruikt geen Azure SDK. De architectuurtest (`tests\Rise.App.Architecture.Tests`) bewaakt de lagen en dat de engine en de app elkaar niet als code kennen: ze praten via een gegevensstroom en opdrachten.
+- `Rise.App.Host.Dev` is alleen voor je eigen machine: hij geeft een vaste ontwikkelaar en laat een kop de rollen kiezen. Zet hem nooit in een omgeving die een ander kan bereiken.
+- De app heeft een eigen workflow, `app-ci.yml`, die Azure nooit raakt.
+- Het schema van de feed (`src\Rise.App.Contracts\schemas\engine-feed-v1.schema.json`) komt uit de code. Wijzig je het contract, voer dan de test `Het_schema_in_de_repository_is_het_schema_van_de_code` uit met `RISE_SCHEMA_SCHRIJVEN=1` en lees de diff.
+
+```text
+dotnet build Rise.App.sln -c Release
+dotnet test Rise.App.sln -c Release
+dotnet format Rise.App.sln --verify-no-changes
+```
+
 ## Image
 
 - De map `image/` heeft een eigen eigenaar, de image-sessie, en eigen werkafspraken in `image/AGENTS.md`. Wijzig daar niets zonder overleg; vraag het aan met een bericht.

@@ -1,0 +1,198 @@
+/* RISE ontwerpsysteem: componenten op Fluent-tokens. Waarden komen uit het thema van Fluent; alleen de merkkleur is van RISE. */
+
+/*
+ * Het merkthema: de petrolramp van het ontwerpsysteem, gelegd over de merktokens van Fluent.
+ * Fluent zet zijn tokens op html; deze regels staan op body en gelden dus voor alles eronder.
+ * Licht gebruikt brand-80 voor vlakken en tekst, donker brand-100 voor tekst en lijnen (contrast, zie de test).
+ */
+body {
+    --rise-brand-10: #08181e;
+    --rise-brand-20: #0b252e;
+    --rise-brand-30: #0d303d;
+    --rise-brand-40: #113e4e;
+    --rise-brand-50: #0e4c60;
+    --rise-brand-60: #0b5a72;
+    --rise-brand-70: #006783;
+    --rise-brand-80: #007696;
+    --rise-brand-90: #1691b5;
+    --rise-brand-100: #40a8cc;
+    --rise-brand-110: #60b2d2;
+    --rise-brand-120: #78bdd8;
+    --rise-brand-130: #95cbe0;
+    --rise-brand-140: #b5d9e8;
+    --rise-brand-150: #d0e6ef;
+    --rise-brand-160: #ebf4f7;
+
+    --colorBrandBackground: var(--rise-brand-80);
+    --colorBrandBackgroundHover: var(--rise-brand-70);
+    --colorBrandBackgroundPressed: var(--rise-brand-40);
+    --colorBrandBackgroundSelected: var(--rise-brand-60);
+    --colorBrandBackground2: var(--rise-brand-160);
+    --colorBrandBackground2Hover: var(--rise-brand-150);
+    --colorBrandForeground1: var(--rise-brand-80);
+    --colorBrandForeground2: var(--rise-brand-70);
+    --colorBrandForegroundLink: var(--rise-brand-70);
+    --colorBrandForegroundLinkHover: var(--rise-brand-60);
+    --colorBrandStroke1: var(--rise-brand-80);
+    --colorBrandStroke2: var(--rise-brand-140);
+    --colorCompoundBrandBackground: var(--rise-brand-80);
+}
+
+body[data-theme="dark"] {
+    --colorBrandBackground: var(--rise-brand-70);
+    --colorBrandBackgroundHover: var(--rise-brand-80);
+    --colorBrandBackgroundPressed: var(--rise-brand-40);
+    --colorBrandBackgroundSelected: var(--rise-brand-60);
+    --colorBrandBackground2: var(--rise-brand-20);
+    --colorBrandBackground2Hover: var(--rise-brand-40);
+    --colorBrandForeground1: var(--rise-brand-100);
+    --colorBrandForeground2: var(--rise-brand-110);
+    --colorBrandForegroundLink: var(--rise-brand-100);
+    --colorBrandForegroundLinkHover: var(--rise-brand-110);
+    --colorBrandStroke1: var(--rise-brand-100);
+    --colorBrandStroke2: var(--rise-brand-50);
+    --colorCompoundBrandBackground: var(--rise-brand-100);
+}
+
+/* Zonder gekozen thema volgt Fluent het systeem: dan geldt hetzelfde donkere merkthema. */
+@media (prefers-color-scheme: dark) {
+    body:not([data-theme]) {
+        --colorBrandBackground: var(--rise-brand-70);
+        --colorBrandBackgroundHover: var(--rise-brand-80);
+        --colorBrandBackgroundPressed: var(--rise-brand-40);
+        --colorBrandBackgroundSelected: var(--rise-brand-60);
+        --colorBrandBackground2: var(--rise-brand-20);
+        --colorBrandBackground2Hover: var(--rise-brand-40);
+        --colorBrandForeground1: var(--rise-brand-100);
+        --colorBrandForeground2: var(--rise-brand-110);
+        --colorBrandForegroundLink: var(--rise-brand-100);
+        --colorBrandForegroundLinkHover: var(--rise-brand-110);
+        --colorBrandStroke1: var(--rise-brand-100);
+        --colorBrandStroke2: var(--rise-brand-50);
+        --colorCompoundBrandBackground: var(--rise-brand-100);
+    }
+}
+
+.rise-visueel-verborgen {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+.rise-groen {
+    color: var(--colorStatusSuccessForeground1, #0e700e);
+    background: var(--colorStatusSuccessBackground1, #f1faf1);
+    border: 1px solid var(--colorStatusSuccessBorder1, #9fd89f);
+}
+
+.rise-neutraal {
+    color: var(--colorNeutralForeground2, #424242);
+    background: var(--colorNeutralBackground3, #f0f0f0);
+    border: 1px solid var(--colorNeutralStroke2, #e0e0e0);
+}
+
+/* Statuslabel: woord, vorm en kleur, nooit alleen kleur. Groen komt hier niet voor. */
+.rise-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font: 600 12px/16px var(--fontFamilyBase, "Segoe UI", system-ui, sans-serif);
+    border: 1px solid transparent;
+    white-space: nowrap;
+}
+
+.rise-status--op-doel { color: var(--colorBrandForeground1, #006783); background: var(--colorBrandBackground2, #ebf4f7); border-color: var(--colorBrandStroke2, #95cbe0); }
+.rise-status--onder-doel { color: var(--colorStatusWarningForeground1, #bc4b09); background: var(--colorStatusWarningBackground1, #fff9f5); border-color: var(--colorStatusWarningBorder1, #fdcfb4); }
+.rise-status--niet-gekwalificeerd { color: var(--colorStatusWarningForeground1, #bc4b09); background: var(--colorStatusWarningBackground1, #fff9f5); border-color: var(--colorStatusWarningBorder1, #fdcfb4); }
+.rise-status--onhaalbaar { color: var(--colorStatusDangerForeground1, #b10e1c); background: var(--colorStatusDangerBackground1, #fdf3f4); border-color: var(--colorStatusDangerBorder1, #eeacb2); }
+.rise-status--onbekend { color: var(--colorNeutralForeground2, #424242); background: var(--colorNeutralBackground3, #f0f0f0); border-color: var(--colorNeutralStroke1, #d1d1d1); border-style: dashed; }
+
+/* Verwachtingsring: telt negens en toont het doel als streepje. */
+.rise-ring {
+    position: relative;
+    display: inline-block;
+    width: var(--rise-ring-grootte, 56px);
+    height: var(--rise-ring-grootte, 56px);
+    vertical-align: middle;
+}
+
+.rise-ring svg { width: 100%; height: 100%; display: block; }
+.rise-ring__spoor { stroke: var(--colorNeutralStroke2, #e0e0e0); }
+.rise-ring__vulling { stroke: var(--colorBrandStroke1, #007696); }
+.rise-ring--onder-doel .rise-ring__vulling { stroke: var(--colorStatusWarningForeground1, #bc4b09); }
+.rise-ring__doel { stroke: var(--colorNeutralForeground1, #242424); }
+.rise-ring__getal {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    font: 600 calc(var(--rise-ring-grootte, 56px) * 0.27)/1 var(--fontFamilyNumeric, var(--fontFamilyBase, system-ui));
+    font-variant-numeric: tabular-nums;
+    color: var(--colorNeutralForeground1, #242424);
+}
+
+.rise-ring__raming { margin-left: 6px; color: var(--colorNeutralForeground3, #616161); font-size: 12px; }
+
+/* Bewijs in drie lagen. */
+.rise-bewijs { display: grid; gap: 8px; }
+.rise-bewijs__uitkomst {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    padding: 4px 10px;
+    border-radius: 4px;
+    font: 600 14px/20px var(--fontFamilyBase, system-ui);
+}
+.rise-bewijs__lagen { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.rise-bewijs__laag { display: flex; align-items: center; gap: 8px; font: 400 14px/20px var(--fontFamilyBase, system-ui); }
+.rise-bewijs__laag--geldig svg { color: var(--colorStatusSuccessForeground1, #0e700e); }
+.rise-bewijs__laag--verouderd svg { color: var(--colorStatusWarningForeground1, #bc4b09); }
+.rise-bewijs__laag--ontbreekt svg { color: var(--colorNeutralForeground3, #616161); }
+.rise-bewijs__toestand { margin-left: auto; color: var(--colorNeutralForeground2, #424242); }
+
+/* Capaciteitsweer: vraag, aanbod en voorwaardelijk aanbod per uur. */
+.rise-weer { margin: 0; }
+.rise-weer__kolommen { display: flex; gap: 12px; align-items: flex-end; }
+.rise-weer__kolom { flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.rise-weer__balken { display: flex; gap: 4px; align-items: flex-end; height: 140px; }
+.rise-weer__balken i { flex: 1; display: block; min-height: 1px; }
+.rise-weer__vraag { background: var(--colorBrandStroke1, #007696); }
+.rise-weer__aanbod { background: var(--colorNeutralStroke1, #d1d1d1); }
+.rise-weer__voorwaardelijk {
+    background: repeating-linear-gradient(45deg, transparent 0 3px, var(--colorNeutralStroke1, #c4c4c4) 3px 4px);
+    border: 1px dashed var(--colorNeutralStroke1, #c4c4c4);
+}
+.rise-weer__kolom--boven .rise-weer__vraag { background: var(--colorStatusWarningForeground1, #bc4b09); }
+.rise-weer__uur { text-align: center; font: 400 12px/16px var(--fontFamilyBase, system-ui); color: var(--colorNeutralForeground2, #424242); }
+.rise-weer__kolom--venster .rise-weer__uur { font-weight: 700; color: var(--colorNeutralForeground1, #242424); }
+.rise-weer__legenda { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; font: 400 12px/16px var(--fontFamilyBase, system-ui); color: var(--colorNeutralForeground2, #424242); }
+.rise-weer__legenda span { display: inline-flex; align-items: center; gap: 6px; }
+.rise-weer__sleutel { display: inline-block; width: 12px; height: 12px; border-radius: 2px; }
+.rise-weer__sleutel.rise-weer__boven { background: var(--colorStatusWarningForeground1, #bc4b09); }
+.rise-weer__tabel { margin-top: 10px; font: 400 12px/16px var(--fontFamilyBase, system-ui); color: var(--colorNeutralForeground2, #424242); }
+.rise-weer__tabel summary { cursor: pointer; width: fit-content; color: var(--colorBrandForegroundLink, #006783); }
+.rise-weer__tabel table { border-collapse: collapse; margin-top: 8px; min-width: 60%; }
+.rise-weer__tabel th, .rise-weer__tabel td { padding: 4px 12px 4px 0; text-align: right; font-weight: 400; border-bottom: 1px solid var(--colorNeutralStroke2, #e0e0e0); font-variant-numeric: tabular-nums; }
+.rise-weer__tabel th:first-child { text-align: left; }
+.rise-weer__tabel thead th { font-weight: 600; }
+
+/* Leeftijd van een live waarde. */
+.rise-leeftijd { font: 400 12px/16px var(--fontFamilyBase, system-ui); color: var(--colorNeutralForeground2, #424242); }
+.rise-leeftijd--aandacht { color: var(--colorStatusWarningForeground1, #bc4b09); font-weight: 600; }
+.rise-leeftijd--onbekend { color: var(--colorNeutralForeground1, #242424); font-weight: 600; }
+
+/* Zichtbare focus van 2 px. */
+:focus-visible { outline: 2px solid var(--colorStrokeFocus2, #005a70); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+}

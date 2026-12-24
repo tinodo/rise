@@ -1,0 +1,80 @@
+@namespace Rise.App.Design
+@using System.Globalization
+
+<span class="rise-ring rise-ring--@Css" style="--rise-ring-grootte:@(Grootte.ToString(CultureInfo.InvariantCulture))px"
+      role="img" aria-label="@Beschrijving" data-status="@Status">
+    <svg viewBox="0 0 100 100" aria-hidden="true" focusable="false">
+        <circle class="rise-ring__spoor" cx="50" cy="50" r="@Straal" fill="none" stroke-width="9" />
+        @if (Vulling is > 0)
+        {
+            <circle class="rise-ring__vulling" cx="50" cy="50" r="@Straal" fill="none" stroke-width="9"
+                    stroke-dasharray="@Streep(Vulling.Value) @OmtrekTekst" transform="rotate(-90 50 50)" />
+        }
+        <line class="rise-ring__doel" x1="@Getal(DoelX(36))" y1="@Getal(DoelY(36))" x2="@Getal(DoelX(48))" y2="@Getal(DoelY(48))"
+              stroke-width="3" stroke-linecap="round" />
+    </svg>
+    <span class="rise-ring__getal">@Midden</span>
+</span>
+@if (Raming && Kans is not null)
+{
+    <span class="rise-ring__raming caption">% (raming)</span>
+}
+
+@code {
+    private const double Straal = 42;
+    private static readonly double Omtrek = 2 * Math.PI * Straal;
+    private static readonly string OmtrekTekst = Omtrek.ToString("F2", CultureInfo.InvariantCulture);
+
+    [Parameter, EditorRequired]
+    public StatusTaal Status { get; set; }
+
+    /// <summary>De geraamde kans (0 tot 1). Zonder getal staat er een streepje of een vraagteken.</summary>
+    [Parameter]
+    public double? Kans { get; set; }
+
+    /// <summary>Het doel van het examen (0 tot 1).</summary>
+    [Parameter]
+    public double Doel { get; set; }
+
+    /// <summary>De vulling van de ring (0 tot 1), uit negens: (negens - 1) / 3.</summary>
+    [Parameter]
+    public double? Vulling { get; set; }
+
+    /// <summary>De plaats van het doelstreepje op de ring (0 tot 1).</summary>
+    [Parameter]
+    public double DoelVulling { get; set; }
+
+    [Parameter]
+    public bool Raming { get; set; } = true;
+
+    [Parameter]
+    public int Grootte { get; set; } = 56;
+
+    private string Css => Status switch
+    {
+        StatusTaal.OpDoel => "op-doel",
+        StatusTaal.OnderDoel => "onder-doel",
+        StatusTaal.NietGekwalificeerd => "niet-gekwalificeerd",
+        StatusTaal.Onhaalbaar => "onhaalbaar",
+        _ => "onbekend",
+    };
+
+    private string Midden => Kans is not null
+        ? Nl.Procent(Kans.Value, 1)
+        : Status == StatusTaal.Onbekend ? "?" : "–";
+
+    private string Beschrijving => Kans is not null
+        ? $"Verwachting {Nl.Procent(Kans.Value, 1)} procent, doel {Nl.Procent(Doel, 1)} procent, {Status.Woord().ToLowerInvariant()}{(Raming ? ", raming" : string.Empty)}"
+        : $"Geen verwachting: {Status.Woord().ToLowerInvariant()}";
+
+    private static string Streep(double vulling) =>
+        (Math.Clamp(vulling, 0, 1) * Omtrek).ToString("F2", CultureInfo.InvariantCulture);
+
+    private static string Getal(double waarde) => waarde.ToString("F2", CultureInfo.InvariantCulture);
+
+    private double Hoek => (Math.Clamp(DoelVulling, 0, 1) * 360 - 90) * Math.PI / 180;
+
+    private double DoelX(double straal) => 50 + straal * Math.Cos(Hoek);
+
+    private double DoelY(double straal) => 50 + straal * Math.Sin(Hoek);
+}
