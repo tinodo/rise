@@ -1365,7 +1365,10 @@ function Invoke-ProofAvd {
         # 9b. For a host that did not get through the registration or the restart: what is the matter?
         # What Azure says about the VM, and, when the VM still answers, what it says about itself.
         $phaseStart = [datetime]::UtcNow
-        $diagnose = @($hosts | Where-Object { $_.Stage -eq 'failed' -and ($_.Failure -like 'registratie:*' -or $_.Failure -like 'herstart:*') })
+        $diagnose = @($hosts | Where-Object {
+            $_.Stage -eq 'failed' -and
+            ($_.Failure -like 'agent:*' -or $_.Failure -like 'registratie:*' -or $_.Failure -like 'herstart:*')
+        })
         if ($diagnose.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
             $answers = Invoke-ProofAvdGuestCheck `
                 -Hosts $diagnose -SubscriptionId $SubscriptionId -ScriptText $guestCheckScript `

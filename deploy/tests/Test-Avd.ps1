@@ -863,6 +863,11 @@ Invoke-RiseTest -Name 'AVD: een host die faalt, houdt de andere niet tegen en la
     $silent = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
     Assert-True -Condition ($silent.Guest['bootloader'] -eq 'Stopped' -and $silent.Diagnosis -like 'VM: *') `
         -Message 'bij een host zonder hartslag staat bij de diagnose dat de boot loader niet draait'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ AgentFails = @('riseproof-04') }
+    $installFailed = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-04' })[0]
+    Assert-True -Condition ($installFailed.Diagnosis -like 'VM: *' -and $installFailed.Guest -is [hashtable]) `
+        -Message 'ook een host waarvan de installatie mislukte, krijgt een diagnose: de VM antwoordt dan vaak nog'
 }
 
 Invoke-RiseTest -Name 'AVD: zonder token, zonder regio of zonder genoeg VM''s stopt de fase netjes, en een tijdelijke fout wordt opnieuw geprobeerd' -Action {
@@ -983,11 +988,13 @@ Invoke-RiseTest -Name 'AVD: de starttijd uit het gastscript wordt alleen geloofd
     Assert-True -Condition ($text -match "Name 'IsRegistered'" -and $text -notmatch "(?i)Get-ItemProperty[^\r\n]*RDInfraAgent'\s*\)?\s*$") `
         -Message 'uit het register wordt alleen IsRegistered gelezen'
     $facts = @([regex]::Matches($text, "Write-Fact -Name '(?<name>[a-z]+)'") | ForEach-Object { $_.Groups['name'].Value } | Sort-Object -Unique)
-    Assert-Equal 'aadjoined,agenterrors,bootloader,boottime,egresscatalog,egresslogin,guestagent,lasterrorid,rdagent,registered,termservice,uptime' ($facts -join ',') `
+    Assert-Equal 'aadjoined,agenterrors,bootloader,boottime,egresscatalog,egresslogin,fwdrops,guestagent,lasterrorid,rdagent,registered,termservice,uptime' ($facts -join ',') `
         'de feiten die het meetscript meldt'
-    foreach ($fact in $facts) {
+    foreach ($fact in @($facts) + @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope')) {
         Assert-True -Condition (ConvertFrom-ProofAvdFacts -Output "rise.$fact=True").ContainsKey($fact) -Message "de proef leest het feit $fact"
     }
+    Assert-True -Condition ($text -match 'fwdropa' -and $text -notmatch '(?i)DestAddress|SourceAddress|\bIpAddress\b') `
+        -Message 'van geblokkeerde verbindingen gaan alleen programmanaam en poort mee, nooit een adres'
 }
 
 Invoke-RiseTest -Name 'AVD: een REST-aanroep probeert alleen opnieuw bij een tijdelijke fout en ruimt zijn bodybestand op' -Action {
