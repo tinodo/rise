@@ -445,6 +445,22 @@ function ConvertFrom-AcceptanceOutput {
     return [pscustomobject]@{ Valid = $true; Result = $document; Problem = ''; Shape = '' }
 }
 
+# Het optionele veld diagnose van het resultaat van de aanvalstest: wat de launcher op de VM liet zien (taalmodus, aanmeldtype, afsluitcode van het eerste
+# proces, het aantal mislukte starten en de eerste mislukte start met de stap en de Win32-foutcode). Zonder ID's en ingekort; leeg als het veld ontbreekt.
+# Het is een melding van de machine en geen oordeel: het schema laat alleen korte ASCII-tekst toe, nooit het wachtwoord van de tijdelijke gebruiker.
+function Get-AcceptanceDiagnoseText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Acceptance
+    )
+
+    if ($null -eq $Acceptance) { return '' }
+    $diagnose = Get-OptionalProperty -InputObject $Acceptance -Name 'diagnose' -Default ''
+    if ($diagnose -isnot [string]) { return '' }
+    return (Get-ShortText -Text $diagnose -MaxLength 320)
+}
+
 function Invoke-AcceptanceRun {
     [CmdletBinding()]
     param(
@@ -1618,7 +1634,8 @@ function Get-TestVmVerdict {
     }
     else {
         if ($Acceptance.setup -ne 'ok') {
-            $problems.Add("De voorbereiding van de aanvalstest mislukte (code $($Acceptance.setup)).")
+            $diagnose = Get-AcceptanceDiagnoseText -Acceptance $Acceptance
+            $problems.Add("De voorbereiding van de aanvalstest mislukte (code $($Acceptance.setup))$(if ($diagnose) { "; diagnose van de launcher op de VM: $diagnose" } else { '' }).")
         }
         $unexpected = @($Acceptance.unexpected)
         if ($Mode -eq 'enforced' -and $Acceptance.pass -ne $true) {
@@ -1699,6 +1716,10 @@ function Format-TestVmLine {
         }
         $unexpected = @($Result.Acceptance.unexpected)
         $lines.Add("  - Aanvalstest: pass=$(([string] $Result.Acceptance.pass).ToLowerInvariant()); voorbereiding $($Result.Acceptance.setup); geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error); afwijkend (niet zoals verwacht): $(if ($unexpected.Count -gt 0) { $unexpected -join ', ' } else { 'geen' })")
+        $acceptanceDiagnose = Get-AcceptanceDiagnoseText -Acceptance $Result.Acceptance
+        if ($acceptanceDiagnose) {
+            $lines.Add("  - Diagnose van de launcher van de aanvalstest (gemeten op de VM: taalmodus, aanmeldtype, afsluitcode van het eerste proces, mislukte starten): $acceptanceDiagnose")
+        }
         if ($Mode -eq 'audit' -and $unexpected.Count -gt 0) {
             $lines.Add('  - In de auditronde blokkeert niets: de afwijkende pogingen zijn hier het verwachte resultaat en geen fout.')
         }

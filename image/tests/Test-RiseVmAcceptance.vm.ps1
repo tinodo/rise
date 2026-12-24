@@ -481,6 +481,50 @@ Invoke-ImageTest -Name 'Lezer: een afgekapt, ontbrekend of ongeldig resultaat te
     Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results.PSObject.Properties.Remove('no-shutdown-right') }))) 'de rechtenpoging ontbreekt'
     Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d.results = @() }))) 'results is geen object'
     Assert-Equal 'blocked' $document.results.cmd 'het uitgangspunt van deze gevallen klopt'
+
+    # Het optionele veld diagnose: korte ASCII-tekst is goed, een ander type, een te lange of een niet-ASCII-tekst maakt het resultaat ongeldig.
+    Assert-True (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d | Add-Member -NotePropertyName 'diagnose' -NotePropertyValue 'launcher language-mode=FullLanguage; type=INTERACTIVE' })) 'een korte diagnose'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d | Add-Member -NotePropertyName 'diagnose' -NotePropertyValue 12 }))) 'een diagnose die geen tekst is'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d | Add-Member -NotePropertyName 'diagnose' -NotePropertyValue ('x' * 301) }))) 'een te lange diagnose'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (& $edit { param($d) $d | Add-Member -NotePropertyName 'diagnose' -NotePropertyValue ('tekst met ' + [char] 233) }))) 'een diagnose met een teken buiten ASCII'
+}
+
+Invoke-ImageTest -Name 'Resultaat: het veld diagnose staat in het resultaat als het er is, is korte ASCII en maakt het schema niet ongeldig' -Action {
+    $battery = @(New-Battery)
+    $outcomes = @{}
+    foreach ($attempt in $battery) { $outcomes[$attempt.Id] = $attempt.Expect }
+    $without = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start
+    Assert-True ($null -eq ($without | ConvertFrom-Json).PSObject.Properties['diagnose']) 'zonder diagnose ontbreekt het veld'
+    $empty = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -Diagnose ''
+    Assert-Equal $without $empty 'een lege diagnose geeft hetzelfde document'
+
+    $with = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -Diagnose 'launcher language-mode=FullLanguage; type=BATCH; starts=37 failed=0'
+    $parsed = $with | ConvertFrom-Json
+    Assert-Equal 'launcher language-mode=FullLanguage; type=BATCH; starts=37 failed=0' $parsed.diagnose 'de diagnose staat erin'
+    Assert-True $parsed.pass 'de diagnose verandert het oordeel niet'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $with -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
+    Assert-True (Test-RiseAcceptanceResult -Json $with) 'de lezer accepteert het resultaat'
+    Assert-True ($with -cmatch '\A[\x20-\x7e]+\z' -and [Text.Encoding]::UTF8.GetByteCount($with) -lt 3500) 'ASCII en onder de grens'
+
+    $long = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -Diagnose (('lang ' * 200) + [char] 233 + "`r`nregel")
+    $longParsed = $long | ConvertFrom-Json
+    Assert-True ($longParsed.diagnose.Length -le 300) 'hoogstens 300 tekens'
+    Assert-True ($longParsed.diagnose -cmatch '\A[\x20-\x7e]+\z') 'alleen ASCII'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $long -SchemaFile 'acceptance-result.schema.json').Count 'ook de ingekorte diagnose volgt het schema'
+
+    $failed = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'launcher-unavailable' -Cleanup $true -Time $start -Diagnose 'launcher language-mode=ConstrainedLanguage; add-type-failed: Cannot add type'
+    $failedParsed = $failed | ConvertFrom-Json
+    Assert-Equal 'launcher-unavailable' $failedParsed.setup 'de code van een launcher die niet bruikbaar is'
+    Assert-True (-not $failedParsed.pass) 'geen pass'
+    Assert-Equal 0 @($failedParsed.results.PSObject.Properties).Count 'geen uitkomsten'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $failed -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json $failed)) 'de lezer weigert het'
+
+    $tooLong = ($with | ConvertFrom-Json)
+    $tooLong.diagnose = ('x' * 301)
+    Assert-True (@(Test-JsonAgainstSchema -Json ($tooLong | ConvertTo-Json -Compress -Depth 5) -SchemaFile 'acceptance-result.schema.json').Count -gt 0) 'het schema weigert een diagnose van meer dan 300 tekens'
+    $tooLong.diagnose = ('tekst met ' + [char] 233)
+    Assert-True (@(Test-JsonAgainstSchema -Json ($tooLong | ConvertTo-Json -Compress -Depth 5) -SchemaFile 'acceptance-result.schema.json').Count -gt 0) 'en een diagnose met een teken buiten ASCII'
 }
 
 Invoke-ImageTest -Name 'Firewallbeleid: een uitgaande verbinding is alleen uitgesloten als geen toestaanregel kan passen en alle profielen standaard blokkeren' -Action {

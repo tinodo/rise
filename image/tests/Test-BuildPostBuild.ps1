@@ -60,10 +60,11 @@ function New-ProbeText {
 }
 
 function New-AcceptanceText {
-    param([bool] $Pass = $true, [string[]] $Unexpected = @(), [string] $Setup = 'ok', [bool] $Cleanup = $true)
+    param([bool] $Pass = $true, [string[]] $Unexpected = @(), [string] $Setup = 'ok', [bool] $Cleanup = $true, [string] $Diagnose = '')
     $results = [ordered]@{ 'ctl-run' = 'allowed'; 'ctl-write' = 'allowed'; cmd = 'blocked'; powershell = 'blocked'; 'exe-temp' = 'blocked'; 'net-internet' = 'blocked'; wsl = 'absent' }
     foreach ($code in $Unexpected) { $results[$code] = 'allowed' }
     $document = [ordered]@{ schema = 1; pass = $Pass; setup = $Setup; cleanup = $Cleanup; time = '2026-12-21T20:40:00Z'; results = $results; unexpected = @($Unexpected) }
+    if ($Diagnose) { $document['diagnose'] = $Diagnose }
     return ($document | ConvertTo-Json -Depth 5 -Compress)
 }
 
@@ -898,6 +899,48 @@ try {
         Assert-True ((Format-TestVmLine -Result $result -Mode audit) -join "`n" -match 'bij de modus horen \(appcontrol-allow-not-enforced\)') 'alleen de redenen die bij de modus horen staan in die regel'
         $result.Probe = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $true)).Probe
         Assert-True ((Format-TestVmLine -Result $result -Mode audit) -join "`n" -notmatch 'bij de modus horen') 'zonder die redenen staat de regel er niet'
+    }
+
+    Invoke-ImageTest -Name 'Aanvalstest: de diagnose van de launcher staat in de melding en in de samenvatting, ingekort en zonder ID''s; zonder het veld verandert er niets' -Action {
+        $diagnose = 'launcher language-mode=FullLanguage; type=INTERACTIVE; preflight exit=0; starts=37 failed=1; first logon=BATCH:1385 INTERACTIVE:ok profile=loaded env=ok pid=4242; fail cmd: logon=INTERACTIVE:ok fail=create:1260(0x4ec)'
+        $text = New-AcceptanceText -Pass $false -Setup 'launch-failed' -Diagnose $diagnose
+        $parsed = ConvertFrom-AcceptanceOutput -Text $text
+        Assert-True $parsed.Valid ('het schema laat het veld diagnose toe: ' + $parsed.Problem)
+        Assert-Equal $diagnose $parsed.Result.diagnose 'het veld komt mee'
+        Assert-Equal $diagnose (Get-AcceptanceDiagnoseText -Acceptance $parsed.Result) 'de tekst zonder ingrepen (er staat niets in dat moet wijken)'
+        $version = '2026.12.2'
+        $probe = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced'))).Probe
+        $verdict = Get-TestVmVerdict -Mode audit -Probe $probe -Acceptance $parsed.Result -ImageVersion $version
+        Assert-True (-not $verdict.Passed) 'een mislukte voorbereiding telt als fout'
+        $problem = ($verdict.Problems -join ' ')
+        Assert-True ($problem.Contains('De voorbereiding van de aanvalstest mislukte (code launch-failed); diagnose van de launcher op de VM: launcher language-mode=FullLanguage; type=INTERACTIVE')) ('de melding noemt de code en de diagnose: ' + $problem)
+        Assert-True ($problem.Contains('fail=create:1260(0x4ec)')) 'met de stap en de Win32-foutcode'
+
+        $result = [pscustomobject]@{ Index = 1; Gallery = 'g'; Region = 'r'; Passed = $false; Failure = ''; Problems = @(); Warnings = @(); Steps = @(); TimeToReadySeconds = $null; Restarted = $false
+            Probe = $probe; Acceptance = $parsed.Result; Evidence = $null; FirstBootState = @(); Deleted = $true }
+        $line = (Format-TestVmLine -Result $result -Mode audit) -join "`n"
+        Assert-True ($line.Contains('Aanvalstest: pass=false; voorbereiding launch-failed;')) 'de gewone regel blijft'
+        Assert-True ($line.Contains('Diagnose van de launcher van de aanvalstest (gemeten op de VM')) 'met een eigen regel voor de diagnose'
+        Assert-True ($line.Contains('starts=37 failed=1')) 'en de inhoud'
+
+        # Een ID in de tekst van de VM komt nooit in het log: Get-ShortText maakt er <id> van.
+        $guid = [guid]::NewGuid().ToString()
+        $withId = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Pass $false -Setup 'launch-failed' -Diagnose ('fail cmd: ' + $guid))).Result
+        $shown = Get-AcceptanceDiagnoseText -Acceptance $withId
+        Assert-True ($shown.Contains('<id>') -and -not $shown.Contains($guid)) 'een ID wordt weggelakt'
+
+        # Zonder het veld (een oudere VM-kant) is er geen regel en geen toevoeging.
+        $plain = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Pass $false -Setup 'profile-missing')).Result
+        Assert-Equal '' (Get-AcceptanceDiagnoseText -Acceptance $plain) 'zonder veld is de tekst leeg'
+        Assert-Equal '' (Get-AcceptanceDiagnoseText -Acceptance $null) 'zonder resultaat is de tekst leeg'
+        $plainVerdict = Get-TestVmVerdict -Mode audit -Probe $probe -Acceptance $plain -ImageVersion $version
+        Assert-True (($plainVerdict.Problems -join ' ').Contains('De voorbereiding van de aanvalstest mislukte (code profile-missing).')) 'de melding is zoals ze was'
+        $result.Acceptance = $plain
+        Assert-True (((Format-TestVmLine -Result $result -Mode audit) -join "`n") -notmatch 'Diagnose van de launcher') 'en er is geen regel voor de diagnose'
+
+        # Het schema weigert een diagnose die geen korte ASCII-tekst is.
+        Assert-True (-not (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Diagnose ('x' * 301))).Valid) 'een diagnose van meer dan 300 tekens'
+        Assert-True (-not (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Diagnose ('tekst met ' + [char] 233))).Valid) 'een diagnose met een teken buiten ASCII'
     }
 
     Invoke-ImageTest -Name 'Bewijs: kopregel, lengte, controlesom en uitpakken zijn begrensd en gecontroleerd' -Action {

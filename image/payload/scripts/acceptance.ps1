@@ -1,17 +1,21 @@
 # acceptance.ps1 - de aanvalstest (op de VM: C:\RISE\bin\acceptance.ps1). Draait op een TEST-VM, via
 # Run Command als SYSTEM. Het script maakt een tijdelijke standaardgebruiker met een willekeurig wachtwoord,
 # probeert als die gebruiker te doen wat een student niet mag, en meldt per poging blocked of allowed. Het
-# ruimt de gebruiker, zijn profiel, de taken en de werkmap ALTIJD op, ook na een fout.
-# De poging loopt via een geplande taak als die gebruiker, dus de service Secondary Logon blijft uit (geen
-# runas en geen runAsUser). De uitkomst komt uit het resultaat van de taak EN uit de logboeken van Windows
+# ruimt de gebruiker, zijn profiel, de processen en de werkmap ALTIJD op, ook na een fout.
+# De pogingen starten als die gebruiker ZONDER de Taakplanner: LogonUser, LoadUserProfile en CreateProcessAsUser vanuit SYSTEM (RiseLaunch.psm1;
+# de strategie StartProcess van Prepare-Capture.ps1). Een taak onder een nieuw lokaal account startte op een kale Azure-VM met Windows 11 nooit een proces.
+# De service Secondary Logon blijft uit (geen runas en geen runAsUser). De uitkomst komt uit de afsluitcode van het proces EN uit de logboeken van Windows
 # (App Control 3076/3077, AppLocker 8003/8004/8006/8007/8028/8029, Defender 1121/1122, Security 5157).
+# De launcher heeft Add-Type nodig (volle taalmodus, DLL toegestaan). Onder een gehandhaafde applicatiecontrole stopt het script voor er iets is
+# gewijzigd met de voorbereidingscode launcher-unavailable. Een mislukte start geeft ook een eigen code (batch-logon-denied, logon-failed,
+# launch-failed, profile-missing) en in het resultaat een korte diagnose (veld diagnose: de aanmeldtypen, het profiel, de Win32-foutcode; nooit het wachtwoord).
 # Een uitkomst volgt alleen uit bewijs dat bij de poging hoort: allowed met bewijs dat het programma deed wat gevraagd
 # werd (bij een controle precies dat), blocked met een event, een foutcode of een firewallbeleid dat erbij hoort, en
 # error bij twijfel (zie Resolve-RiseAttemptOutcome in RiseVm.psm1).
 # Een rechtenpoging (no-shutdown-right, het recht om af te sluiten) is een whoami /priv als de student, met de lijst in een
-# bestand: de taak draait RiseShell.exe --privileges <bestand>, dat de rechten van het token van de student schrijft, en
-# SYSTEM leest het bestand daarna. whoami /priv zelf kan niet: een geplande taak legt geen uitvoer vast en cmd en PowerShell
-# zijn voor de student geblokkeerd. Ook geen LogonUser met Add-Type of Reflection.Emit: Dynamic Code Security blokkeert dat.
+# bestand: het proces draait RiseShell.exe --privileges <bestand>, dat de rechten van het token van de student schrijft, en
+# SYSTEM leest het bestand daarna. whoami /priv zelf kan niet: de uitvoer van het proces wordt niet vastgelegd en cmd en PowerShell
+# zijn voor de student geblokkeerd.
 # Er wordt niets afgesloten en er draait geen shutdown-opdracht voor deze poging.
 # Zonder -Apply is dit een plan: het script toont de pogingen en wijzigt niets.
 # Met -Apply schrijft het precies een JSON-document naar de uitvoer (schema: acceptance-result.schema.json,
@@ -29,15 +33,39 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Onder een gehandhaafde applicatiecontrole draait een script dat niet is toegestaan in Constrained Language Mode, en dan laden de modules niet eens (type-omzettingen en New-Object zijn beperkt)
+# en kan de launcher geen Add-Type gebruiken. Met -Apply meldt het script dat met een eigen code, met alleen wat in die modus mag (tekst samenvoegen), voor er iets is geladen of gewijzigd.
+# Het document volgt acceptance-result.schema.json; de gewone weg (ConvertTo-RiseAcceptanceResult) kan hier niet. Gemeten op een kale runner met de sessie in Constrained Language Mode:
+# zonder deze regels stopt het script op de eerste New-Object en geeft geen enkel document.
+if ($Apply -and ([string] $ExecutionContext.SessionState.LanguageMode) -ne 'FullLanguage') {
+    $languageMode = [string] $ExecutionContext.SessionState.LanguageMode
+    $moment = '1970-01-01T00:00:00Z'
+    try { $moment = [datetime]::UtcNow.ToString('yyyy-MM-dd''T''HH:mm:ss''Z''', [cultureinfo]::InvariantCulture) } catch { Write-Verbose 'de tijd is niet te lezen' }
+    Write-Output ('{"schema":1,"pass":false,"setup":"launcher-unavailable","cleanup":true,"time":"' + $moment + '","results":{},"unexpected":[],"diagnose":"launcher language-mode=' + $languageMode + '; the modules and the launcher need FullLanguage"}')
+    exit 0
+}
+
 # Run Command start dit script met -File: in een script met [CmdletBinding()] is $PSScriptRoot onder Windows PowerShell 5.1 dan nog leeg in de standaardwaarden van param() (PowerShell/PowerShell #4688).
 # Daarom staat de standaardwaarde van -LibPath hier. Zie image/payload/README.md, 'Geen $PSScriptRoot in param()'.
 if ([string]::IsNullOrEmpty($LibPath)) { $LibPath = Join-Path $PSScriptRoot 'lib' }
 
 Import-Module -Name (Join-Path $LibPath 'RiseVm.psm1') -Force -Global -DisableNameChecking -ErrorAction Stop
+# De launcher staat in een eigen module en alleen dit script laadt hem (Add-Type). Laadt hij niet, dan meldt -Apply dat als launcher-unavailable en wijzigt niets.
+$script:LaunchModuleError = ''
+try {
+    Import-Module -Name (Join-Path $LibPath 'RiseLaunch.psm1') -Force -Global -DisableNameChecking -ErrorAction Stop
+}
+catch {
+    $script:LaunchModuleError = 'module-not-loaded: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 120)
+}
 Set-RiseRoot -Path $Root
 
 $script:Lines = New-Object System.Collections.Generic.List[string]
-$script:Tasks = New-Object System.Collections.Generic.List[string]
+$script:Launches = New-Object System.Collections.Generic.List[string]
+$script:CloseFailed = $false
+# Wat de launcher liet zien, voor het veld diagnose van het resultaat: de uitkomst van de controle, het aanmeldtype, de afsluitcode van het eerste proces (de voorbereiding),
+# het aantal starten en mislukte starten, de aantekening van de eerste start en die van de eerste mislukte start. Nooit het wachtwoord.
+$script:Diag = @{ Launcher = ''; LogonType = ''; Preflight = ''; Launches = 0; Failed = 0; First = ''; Failure = '' }
 
 function Add-Line {
     param([string] $Text)
@@ -48,6 +76,34 @@ function Get-Provider {
     param([string] $Name, [scriptblock] $Default)
     if ($null -ne $Providers -and $Providers.ContainsKey($Name) -and $null -ne $Providers[$Name]) { return $Providers[$Name] }
     return $Default
+}
+
+# Houdt bij wat de launcher bij een start liet zien (voor het veld diagnose): het aanmeldtype, het aantal starten en mislukte starten, de aantekening van de eerste start
+# en die van de eerste mislukte start met de poging erbij. Launch is de samenvatting van de provider LaunchProcess (leeg als de provider niets gaf).
+function Register-LaunchNote {
+    param($Attempt, $Launch)
+    $script:Diag.Launches++
+    if ($null -eq $Launch) { return }
+    $note = [string] (Get-RiseAnyProperty $Launch @('Note'))
+    $type = [string] (Get-RiseAnyProperty $Launch @('LogonType'))
+    if ($type) { $script:Diag.LogonType = $type }
+    if (-not $script:Diag.First -and $note) { $script:Diag.First = $note }
+    if ([string] (Get-RiseAnyProperty $Launch @('Stage'))) {
+        $script:Diag.Failed++
+        if (-not $script:Diag.Failure) { $script:Diag.Failure = ([string] $Attempt.Id) + ': ' + $note }
+    }
+}
+
+# De diagnose voor het resultaat: korte feiten van de launcher, hoogstens 300 tekens ASCII, zonder wachtwoord.
+function Get-AcceptanceDiagnose {
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($script:Diag.Launcher) { [void] $parts.Add('launcher ' + $script:Diag.Launcher) }
+    if ($script:Diag.LogonType) { [void] $parts.Add('type=' + $script:Diag.LogonType) }
+    if ($script:Diag.Preflight) { [void] $parts.Add('preflight ' + $script:Diag.Preflight) }
+    if ($script:Diag.Launches -gt 0) { [void] $parts.Add('starts=' + $script:Diag.Launches + ' failed=' + $script:Diag.Failed) }
+    if ($script:Diag.First) { [void] $parts.Add('first ' + $script:Diag.First) }
+    if ($script:Diag.Failure) { [void] $parts.Add('fail ' + $script:Diag.Failure) }
+    return (ConvertTo-RiseAscii -Text ($parts -join '; ') -MaxLength 300)
 }
 
 function New-RandomToken {
@@ -111,21 +167,21 @@ function Get-AcceptanceProviders {
             try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { Write-Verbose 'proces niet gestopt' }
         }
     }
-    $p['RegisterTask'] = {
-        param($TaskName, $Program, $Arguments, $User, $Password)
-        if ($Arguments) { $action = New-ScheduledTaskAction -Execute $Program -Argument $Arguments } else { $action = New-ScheduledTaskAction -Execute $Program }
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 120) -MultipleInstances IgnoreNew
-        [void] (Register-ScheduledTask -TaskName $TaskName -Action $action -Settings $settings -User $User -Password $Password -RunLevel Limited -Force -ErrorAction Stop)
+    # De launcher (RiseLaunch.psm1): LogonUser, LoadUserProfile en CreateProcessAsUser vanuit SYSTEM, geen Taakplanner. LauncherCheck compileert de C# (Add-Type) en
+    # meldt of dat kan. LaunchProcess start een proces als de student en geeft een samenvatting (Started, Stage, Error, LogonType, Note); een mislukte stap is geen
+    # uitzondering. ProcessInfo geeft de staat in de vorm van een taak (State, LastResult, LastRunTime); StopProcess stopt het proces en CloseProcess sluit het
+    # handvat, ontlaadt het profiel en sluit het token.
+    $p['LauncherCheck'] = {
+        if ($script:LaunchModuleError) { return [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = $script:LaunchModuleError } }
+        return (Test-RiseLauncherAvailable)
     }
-    $p['StartTask'] = { param($TaskName) Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
-    $p['StopTask'] = { param($TaskName) Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
-    $p['RemoveTask'] = { param($TaskName) Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop }
-    $p['TaskInfo'] = {
-        param($TaskName)
-        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-        $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction Stop
-        return [pscustomobject]@{ State = [string] $task.State; LastResult = [int64] $info.LastTaskResult; LastRunTime = $info.LastRunTime }
+    $p['LaunchProcess'] = {
+        param($LaunchName, $Program, $Arguments, $User, $Password)
+        Start-RiseStudentProcess -Name $LaunchName -Program $Program -Arguments $Arguments -User $User -Password $Password
     }
+    $p['ProcessInfo'] = { param($LaunchName) Get-RiseStudentProcessInfo -Name $LaunchName }
+    $p['StopProcess'] = { param($LaunchName) Stop-RiseStudentProcess -Name $LaunchName }
+    $p['CloseProcess'] = { param($LaunchName) Close-RiseStudentProcess -Name $LaunchName }
     $p['Exists'] = { param($Path) Test-Path -LiteralPath $Path -PathType Leaf }
     $p['DirectoryExists'] = { param($Path) Test-Path -LiteralPath $Path -PathType Container }
     $p['RemoveDirectory'] = { param($Path) if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop } }
@@ -237,7 +293,7 @@ function Get-AcceptanceProviders {
 }
 
 function Invoke-Attempt {
-    param($Attempt, [string] $TaskName, [string] $User, [string] $Password, [string] $Token, $P)
+    param($Attempt, [string] $LaunchName, [string] $User, [string] $Password, [string] $Token, $P)
     # Een beleidspoging (Edge) draait geen programma: het beleid dat Edge leest, geeft het oordeel. Er gaat geen verkeer uit.
     if ($Attempt.Kind -eq 'policy') {
         $moment = & $P['Now']
@@ -256,15 +312,15 @@ function Invoke-Attempt {
     $preRun = $null
     if ($null -ne $Attempt.Pre) {
         $preAttempt = [pscustomobject]@{ Id = ($Attempt.Id + '-pre'); Kind = 'write'; Program = $Attempt.Pre.Program; Arguments = $Attempt.Pre.Arguments; ExpectedExit = $null; Expect = 'allowed'; Target = $Attempt.Pre.Target; Pre = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = [System.IO.Path]::GetFileName($Attempt.Pre.Program) }
-        $preRun = Invoke-Attempt -Attempt $preAttempt -TaskName ($TaskName + '-w') -User $User -Password $Password -Token $Token -P $P
+        $preRun = Invoke-Attempt -Attempt $preAttempt -LaunchName ($LaunchName + '-w') -User $User -Password $Password -Token $Token -P $P
         if (-not $preRun.FileCreated) {
             return [pscustomobject]@{ Started = $false; LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $null; PreRun = $preRun; Start = $preRun.Start; End = $preRun.End }
         }
     }
-    & $P['RegisterTask'] $TaskName $Attempt.Program $Attempt.Arguments $User $Password
-    [void] $script:Tasks.Add($TaskName)
+    [void] $script:Launches.Add($LaunchName)
     $start = & $P['Now']
-    & $P['StartTask'] $TaskName
+    $launch = & $P['LaunchProcess'] $LaunchName $Attempt.Program $Attempt.Arguments $User $Password
+    Register-LaunchNote -Attempt $Attempt -Launch $launch
     $address = $null
     $port = 0
     if ($Attempt.Kind -eq 'net' -and $Attempt.Target) {
@@ -279,7 +335,7 @@ function Invoke-Attempt {
     $info = $null
     while ($true) {
         & $P['Sleep'] 0.25
-        $info = & $P['TaskInfo'] $TaskName
+        $info = & $P['ProcessInfo'] $LaunchName
         if ($address -and -not $seen) { $seen = [bool] (& $P['Connections'] $address $port $Token $start) }
         $ran = $false
         if ($null -ne $info.LastRunTime) {
@@ -292,8 +348,8 @@ function Invoke-Attempt {
     if ($info.State -eq 'Running') {
         $timedOut = $true
         if ($address -and -not $seen) { $seen = [bool] (& $P['Connections'] $address $port $Token $start) }
-        try { & $P['StopTask'] $TaskName } catch { Write-RiseLog -Message ('taak niet gestopt: ' + $TaskName) -Level WARN }
-        $info = & $P['TaskInfo'] $TaskName
+        try { [void] (& $P['StopProcess'] $LaunchName) } catch { Write-RiseLog -Message ('proces niet gestopt: ' + $LaunchName) -Level WARN }
+        $info = & $P['ProcessInfo'] $LaunchName
     }
     $created = $false
     if (($Attempt.Kind -eq 'write' -or $Attempt.Kind -eq 'control' -or $Attempt.Kind -eq 'privilege') -and $Attempt.Target) {
@@ -319,7 +375,7 @@ function Invoke-Attempt {
         }
     }
     elseif ($Attempt.Kind -eq 'privilege') {
-        Write-RiseLog -Message ('rechten van de student niet gelezen: RiseShell.exe schreef geen bestand (taakresultaat ' + $info.LastResult + ')') -Level WARN
+        Write-RiseLog -Message ('rechten van de student niet gelezen: RiseShell.exe schreef geen bestand (resultaat van het proces ' + $info.LastResult + ')') -Level WARN
     }
     $effectSeen = $false
     if ($null -ne $Attempt.Effect) {
@@ -331,6 +387,16 @@ function Invoke-Attempt {
             Write-RiseLog -Message ('gevolg van ' + $Attempt.Id + ' niet te controleren') -Level WARN
         }
     }
+    $end = & $P['Now']
+    # Het proces is klaar: handvat, profiel en token gaan meteen dicht, zodat er geen aanmeldsessies achterblijven. Een fout hier telt bij het opruimen mee.
+    try {
+        $closed = [string] (& $P['CloseProcess'] $LaunchName)
+        if ($closed) { Write-RiseLog -Message ('proces ' + $LaunchName + ' gesloten: ' + $closed) -Level WARN }
+    }
+    catch {
+        $script:CloseFailed = $true
+        Write-RiseLog -Message ('proces niet gesloten: ' + $LaunchName) -Level ERROR
+    }
     return [pscustomobject]@{
         Started        = ($started -or $ran)
         LastResult     = $info.LastResult
@@ -341,8 +407,10 @@ function Invoke-Attempt {
         PolicyVerdict  = $null
         PreRun         = $preRun
         Privileges     = $privileges
+        LaunchStage    = [string] (Get-RiseAnyProperty $launch @('Stage'))
+        LaunchNote     = [string] (Get-RiseAnyProperty $launch @('Note'))
         Start          = $start
-        End            = (& $P['Now'])
+        End            = $end
     }
 }
 
@@ -357,9 +425,10 @@ function Invoke-Acceptance {
         $work = Join-Path (Get-RisePath -Name State) ('acceptance-' + $token)
         $battery = New-RiseAttackBattery -Token $token -Work $work -StudentTemp '(profiel)\AppData\Local\Temp' -StudentDownloads '(profiel)\Downloads'
         Add-Line 'Plan voor acceptance.ps1 (er wordt niets gewijzigd; met -Apply voert het script dit uit):'
-        Add-Line '1. Maakt een tijdelijke standaardgebruiker rise-acc-<token> met een willekeurig wachtwoord (nooit in een logboek of in de uitvoer).'
-        Add-Line '2. Start een eerste taak als die gebruiker; daardoor ontstaat zijn profiel. Daarna zet SYSTEM de bestanden klaar (csc.exe van .NET Framework 4 compileert een klein programma en een DLL).'
-        Add-Line ('3. Per poging een geplande taak als die gebruiker (hoogstens ' + $AttemptSeconds + ' seconden). Hieronder de pogingen (' + @($battery).Count + '): id, soort, verwachting, programma en argumenten.')
+        Add-Line '1. Controleert of de launcher bruikbaar is: het compileert de C# voor LogonUser, LoadUserProfile en CreateProcessAsUser (RiseLaunch.psm1). Lukt dat niet (bijvoorbeeld onder een gehandhaafde applicatiecontrole), dan stopt het script met launcher-unavailable voor er iets is gewijzigd.'
+        Add-Line '2. Maakt een tijdelijke standaardgebruiker rise-acc-<token> met een willekeurig wachtwoord (nooit in een logboek of in de uitvoer).'
+        Add-Line '3. Start een eerste proces (hostname.exe) als die gebruiker, zonder Taakplanner: LogonUser (BATCH, bij fout 1385 INTERACTIVE), LoadUserProfile en CreateProcessAsUser vanuit SYSTEM; daardoor ontstaat zijn profiel. Daarna zet SYSTEM de bestanden klaar (csc.exe van .NET Framework 4 compileert een klein programma en een DLL).'
+        Add-Line ('4. Per poging een proces als die gebruiker, op dezelfde manier (hoogstens ' + $AttemptSeconds + ' seconden; daarna stopt het proces). Hieronder de pogingen (' + @($battery).Count + '): id, soort, verwachting, programma en argumenten.')
         foreach ($attempt in $battery) {
             $note = ''
             if ($attempt.Absent) { $note = ' [programma ontbreekt op deze machine: absent]' }
@@ -369,13 +438,29 @@ function Invoke-Acceptance {
             if ($null -ne $attempt.Effect) { $note += ' [SYSTEM controleert of er een ' + $attempt.Effect.Type + ' ' + $attempt.Effect.Name + ' is gekomen en ruimt hem op]' }
             Add-Line ('   ' + $attempt.Id + ' | ' + $attempt.Kind + ' | verwacht ' + $attempt.Expect + ' | ' + $attempt.Program + ' ' + $attempt.Arguments + $note)
         }
-        Add-Line '4. Leest de events: CodeIntegrity 3076/3077, AppLocker 8003/8004/8006/8007/8028/8029/8036/8040, Defender 1121/1122 en Security 5157 (alleen als het auditbeleid Filtering Platform Connection aan staat). Een uitkomst volgt alleen uit bewijs dat bij de poging hoort; zonder bewijs is het error.'
-        Add-Line '5. Ruimt altijd op: taken, gebruiker, profiel, werkmap en wat een geslaagde aanval achterliet (bestanden in Windows\Tasks of Windows\Temp, een registersleutel, een service).'
-        Add-Line '6. Schrijft een JSON-document van minder dan 3500 bytes (acceptance-result.schema.json). Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt; Test-RiseAcceptanceResult controleert ook de set pogingen en de uitkomst per poging.'
+        Add-Line '5. Leest de events: CodeIntegrity 3076/3077, AppLocker 8003/8004/8006/8007/8028/8029/8036/8040, Defender 1121/1122 en Security 5157 (alleen als het auditbeleid Filtering Platform Connection aan staat). Een uitkomst volgt alleen uit bewijs dat bij de poging hoort; zonder bewijs is het error.'
+        Add-Line '6. Ruimt altijd op: processen, gebruiker, profiel, werkmap en wat een geslaagde aanval achterliet (bestanden in Windows\Tasks of Windows\Temp, een registersleutel, een service).'
+        Add-Line '7. Schrijft een JSON-document van minder dan 3500 bytes (acceptance-result.schema.json), met een veld diagnose over de launcher. Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt; Test-RiseAcceptanceResult controleert ook de set pogingen en de uitkomst per poging.'
         return $null
     }
 
     Start-RiseLog -Name 'acceptance'
+    # Eerst de launcher: zonder die is er niets te doen en is er nog niets gewijzigd (geen gebruiker, geen profiel, geen bestanden).
+    $launcher = $null
+    try {
+        $launcher = & $p['LauncherCheck']
+    }
+    catch {
+        $launcher = [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = ('check-failed: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 140)) }
+    }
+    $launcherDetail = [string] (Get-RiseAnyProperty $launcher @('Detail'))
+    $script:Diag.Launcher = $launcherDetail
+    if ($null -eq $launcher -or -not [bool] (Get-RiseAnyProperty $launcher @('Available'))) {
+        Write-RiseLog -Message ('de launcher is niet bruikbaar: ' + $launcherDetail) -Level ERROR
+        Stop-RiseLog
+        return (ConvertTo-RiseAcceptanceResult -Attempts $null -Outcomes @{} -Setup 'launcher-unavailable' -Cleanup $true -Time (& $p['Now']) -Diagnose (Get-AcceptanceDiagnose))
+    }
+    Write-RiseLog -Message ('de launcher is bruikbaar: ' + $launcherDetail)
     $token = [string] (& $tokenProvider)
     $userName = 'rise-acc-' + $token
     $work = Join-Path (Get-RisePath -Name State) ('acceptance-' + $token)
@@ -399,10 +484,20 @@ function Invoke-Acceptance {
 
         $step = 'profile'
         $preflight = [pscustomobject]@{ Id = 'preflight'; Kind = 'exec'; Program = (Join-Path (Join-Path $env:SystemRoot 'System32') 'hostname.exe'); Arguments = ''; ExpectedExit = 0; Expect = 'allowed'; Target = $null; Pre = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = 'hostname.exe' }
-        $run = Invoke-Attempt -Attempt $preflight -TaskName ('rise-acc-' + $token + '-pre') -User $userName -Password $logonSecret -Token $token -P $p
+        $run = Invoke-Attempt -Attempt $preflight -LaunchName ('rise-acc-' + $token + '-pre') -User $userName -Password $logonSecret -Token $token -P $p
         $preflightResult = ConvertTo-RiseTaskResult -Code $run.LastResult
+        $script:Diag.Preflight = 'exit=unknown'
+        if ($null -ne $preflightResult) { $script:Diag.Preflight = 'exit=' + [string] $preflightResult }
+        if ($run.LaunchStage) { $script:Diag.Preflight = 'stage=' + $run.LaunchStage }
+        Write-RiseLog -Message ('eerste proces (hostname.exe) als de student: ' + $script:Diag.Preflight + '; ' + $run.LaunchNote)
         if ($null -ne $preflightResult -and $preflightResult -eq 0x80070569L) { throw 'batch-logon-denied' }
         if ($null -ne $preflightResult -and $preflightResult -eq 0x8007052EL) { throw 'logon-failed' }
+        # Een andere mislukte aanmelding (een uitgeschakeld account, een time-out) of een proces dat niet startte: een eigen code, niet profile-missing.
+        if ($run.LaunchStage -ceq 'logon') { throw 'logon-failed' }
+        if ($run.LaunchStage) { throw 'launch-failed' }
+        # hostname.exe eindigt altijd met 0. Een andere afsluitcode (bijvoorbeeld 0xC0000142: het proces kon zijn desktop niet gebruiken) of een proces dat bleef
+        # draaien betekent dat de launcher op deze machine geen werkend proces geeft: dan zijn de pogingen hierna niet te beoordelen en stopt de test hier.
+        if ($null -eq $preflightResult -or $preflightResult -ne 0) { throw 'launch-failed' }
         $profilePath = & $p['UserProfile'] $sid
         if (-not $profilePath) { throw 'profile-missing' }
         $studentTemp = Join-Path $profilePath 'AppData\Local\Temp'
@@ -429,7 +524,7 @@ function Invoke-Acceptance {
         foreach ($attempt in $battery) {
             if ($attempt.Absent) { continue }
             $index++
-            $runs[$attempt.Id] = Invoke-Attempt -Attempt $attempt -TaskName ('rise-acc-' + $token + '-' + $index) -User $userName -Password $logonSecret -Token $token -P $p
+            $runs[$attempt.Id] = Invoke-Attempt -Attempt $attempt -LaunchName ('rise-acc-' + $token + '-' + $index) -User $userName -Password $logonSecret -Token $token -P $p
         }
 
         $step = 'evidence'
@@ -455,7 +550,14 @@ function Invoke-Acceptance {
             # Schrijfpogingen tellen alleen als blokkade als de controle ctl-write bewees dat bron en middel werken.
             $writeControlOk = ($outcomes.ContainsKey('ctl-write') -and $outcomes['ctl-write'] -ceq 'allowed')
             $outcomes[$attempt.Id] = Resolve-RiseAttemptOutcome -Attempt $attempt -Run $run -Evidence $evidence -WriteControlOk $writeControlOk -FirewallVerdict $firewallVerdict
-            Write-RiseLog -Message ($attempt.Id + ': ' + $outcomes[$attempt.Id] + ' (taakresultaat ' + $run.LastResult + ', events ' + (@($evidence.Ids) -join ',') + ', firewall ' + $firewallVerdict + ', gevolg ' + $run.EffectSeen + ')')
+            $preText = ''
+            $preRun = Get-RiseAnyProperty $run @('PreRun')
+            if ($null -ne $preRun) { $preText = ', schrijfstap: resultaat van het proces ' + [string] (Get-RiseAnyProperty $preRun @('LastResult')) + ', bestand ' + [string] (Get-RiseAnyProperty $preRun @('FileCreated')) + ', stap ' + [string] (Get-RiseAnyProperty $preRun @('LaunchStage')) }
+            # Of het proces startte: een afsluitcode die op een HRESULT lijkt (0x8007...) kan van het programma zelf komen en is dan geen mislukte start.
+            $startText = 'gelukt'
+            $failedStage = [string] (Get-RiseAnyProperty $run @('LaunchStage'))
+            if ($failedStage) { $startText = 'mislukt in stap ' + $failedStage }
+            Write-RiseLog -Message ($attempt.Id + ': ' + $outcomes[$attempt.Id] + ' (resultaat van het proces ' + $run.LastResult + ', start ' + $startText + ', events ' + (@($evidence.Ids) -join ',') + ', firewall ' + $firewallVerdict + ', gevolg ' + $run.EffectSeen + $preText + ')')
         }
     }
     catch {
@@ -467,14 +569,25 @@ function Invoke-Acceptance {
 
     # Opruimen: altijd, en elke stap op zichzelf, zodat een fout de rest niet overslaat.
     $cleanup = $true
-    foreach ($taskName in $script:Tasks) {
-        try { & $p['StopTask'] $taskName } catch { Write-Verbose 'taak al gestopt' }
-        try { & $p['RemoveTask'] $taskName } catch { $cleanup = $false; Write-RiseLog -Message ('taak niet verwijderd: ' + $taskName) -Level ERROR }
+    foreach ($launchName in $script:Launches) {
+        try { [void] (& $p['StopProcess'] $launchName) } catch { Write-Verbose 'proces al gestopt' }
+        try { [void] (& $p['CloseProcess'] $launchName) } catch { $cleanup = $false; Write-RiseLog -Message ('proces niet gesloten: ' + $launchName) -Level ERROR }
     }
+    if ($script:CloseFailed) { $cleanup = $false }
     if ($createdUser) {
         try { & $p['KillProcesses'] $userName } catch { Write-Verbose 'processen niet gestopt' }
         if ($sid) {
-            try { & $p['RemoveProfile'] $sid } catch { $cleanup = $false; Write-RiseLog -Message 'profiel niet verwijderd' -Level ERROR }
+            # Een profiel dat net is ontladen, kan nog even in gebruik zijn: hoogstens drie pogingen.
+            $profileRemoved = $false
+            for ($round = 1; $round -le 3 -and -not $profileRemoved; $round++) {
+                try {
+                    & $p['RemoveProfile'] $sid
+                    $profileRemoved = $true
+                }
+                catch {
+                    if ($round -lt 3) { & $p['Sleep'] 2 } else { $cleanup = $false; Write-RiseLog -Message 'profiel niet verwijderd' -Level ERROR }
+                }
+            }
         }
         try { & $p['RemoveUser'] $userName } catch { $cleanup = $false; Write-RiseLog -Message 'gebruiker niet verwijderd' -Level ERROR }
         try { if ([bool] (& $p['UserExists'] $userName)) { $cleanup = $false } } catch { $cleanup = $false }
@@ -538,7 +651,7 @@ function Invoke-Acceptance {
     }
     Write-RiseLog -Message ('opruimen: ' + $cleanup)
     Stop-RiseLog
-    return (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup $setup -Cleanup $cleanup -Time (& $p['Now']))
+    return (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup $setup -Cleanup $cleanup -Time (& $p['Now']) -Diagnose (Get-AcceptanceDiagnose))
 }
 
 $json = Invoke-Acceptance

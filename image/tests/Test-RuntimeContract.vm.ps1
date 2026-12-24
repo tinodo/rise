@@ -543,19 +543,34 @@ Invoke-ImageTest -Name 'Contract: de scripts van de VM gebruiken geen COM-object
     }
 }
 
-Invoke-ImageTest -Name 'Contract: de scripts van de VM bouwen geen dynamische code (Dynamic Code Security blokkeert Reflection.Emit)' -Action {
+Invoke-ImageTest -Name 'Contract: de scripts van de VM bouwen geen dynamische code (Dynamic Code Security blokkeert Reflection.Emit); alleen RiseLaunch.psm1 gebruikt Add-Type en alleen acceptance.ps1 laadt hem' -Action {
     # Optie 19 (Enabled:Dynamic Code Security) staat in de toegestane lijst: ongetekende assemblies die met Reflection.Emit zijn
     # gebouwd, worden dan altijd geblokkeerd en kunnen het bovenliggende proces laten vallen (Learn: App Control for Business and .NET).
+    # De enige uitzondering is RiseLaunch.psm1, de launcher van de aanvalstest (LogonUser, LoadUserProfile en CreateProcessAsUser): die compileert C# met Add-Type
+    # (CodeDom en csc.exe, niet Reflection.Emit). Dat werkt in de auditronde en niet onder gehandhaafde applicatiecontrole; acceptance.ps1 meldt dat als launcher-unavailable.
+    # Geen enkel ander script of andere module mag Add-Type gebruiken of de launcher laden.
     $pattern = '(?i)\bAdd-Type\b|Reflection\.Emit|DefineDynamicAssembly|DefineDynamicModule|DefinePInvokeMethod|Assembly\]::Load'
+    $strictPattern = '(?i)Reflection\.Emit|DefineDynamicAssembly|DefineDynamicModule|DefinePInvokeMethod|Assembly\]::Load'
     foreach ($sample in 'Add-Type -TypeDefinition $source', '[System.Reflection.Emit.AssemblyBuilder]::Foo()', '$domain.DefineDynamicAssembly($name, $access)', '[System.Reflection.Assembly]::Load($bytes)') {
         Assert-True ($sample -match $pattern) "het patroon herkent: $sample"
     }
     $payload = Join-Path $script:RuntimeRepositoryRoot 'image\payload'
     $files = @(Get-ChildItem -LiteralPath $payload -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' })
     Assert-True ($files.Count -ge 8) 'de scripts en modules van de payload'
+    $launcherModule = 'RiseLaunch.psm1'
+    Assert-True (@($files | Where-Object { $_.Name -eq $launcherModule }).Count -eq 1) 'de launcher staat in de payload'
     foreach ($file in $files) {
-        $hits = @([IO.File]::ReadAllLines($file.FullName) | Where-Object { $_.TrimStart() -notlike '#*' -and $_ -match $pattern })
+        $code = @([IO.File]::ReadAllLines($file.FullName) | Where-Object { $_.TrimStart() -notlike '#*' })
+        if ($file.Name -eq $launcherModule) {
+            Assert-Equal 0 @($code | Where-Object { $_ -match $strictPattern }).Count "$($file.Name) bouwt geen Reflection.Emit en laadt geen assembly uit bytes"
+            Assert-True (@($code | Where-Object { $_ -match '\bAdd-Type\b' }).Count -ge 1) "$($file.Name) is de module met Add-Type"
+            continue
+        }
+        $hits = @($code | Where-Object { $_ -match $pattern })
         Assert-Equal 0 $hits.Count "$($file.Name) bouwt geen dynamische code: $($hits -join ' | ')"
+        $loads = @($code | Where-Object { $_ -match 'RiseLaunch\.psm1' })
+        if ($file.Name -eq 'acceptance.ps1') { Assert-True ($loads.Count -ge 1) 'acceptance.ps1 laadt de launcher' }
+        else { Assert-Equal 0 $loads.Count "$($file.Name) laadt de launcher niet: $($loads -join ' | ')" }
     }
 }
 
