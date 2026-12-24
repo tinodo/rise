@@ -13,6 +13,7 @@ Set-StrictMode -Version Latest
 
 $script:OverlayChunkChars = 20000
 $script:OverlayChunkRetries = 3
+$script:OverlayRetryWaitSeconds = 15
 $script:OverlayWriteScriptName = 'Write-OverlayChunk.ps1'
 $script:OverlayApplyScriptName = 'Apply-PayloadOverlay.ps1'
 $script:OverlayTargetPattern = '^C:\\RISE\\(?<relative>probe\.ps1|bin(?:\\[A-Za-z0-9._-]+)+)$'
@@ -116,6 +117,10 @@ function Send-OverlayChunk {
     $text = "`$RiseOverlayIndex = $Index`n`$RiseOverlayData = '$Data'`n" + $body
     $detail = ''
     for ($attempt = 1; $attempt -le $script:OverlayChunkRetries; $attempt++) {
+        if ($attempt -gt 1) {
+            # Een Run Command die nog loopt, laat een volgende met een Conflict weigeren; even wachten helpt dan.
+            & $Session.Sleep $script:OverlayRetryWaitSeconds
+        }
         $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
             -ScriptText $text -Description "overlay: stuk $Index naar de VM"
         if (-not $run.Success) {
@@ -165,11 +170,17 @@ function Send-PayloadOverlay {
     }
     $body = Get-RunCommandScriptText -Name $script:OverlayApplyScriptName
     $text = "`$RiseOverlayChunks = $(@($Package.Chunks).Count)`n`$RiseOverlayLength = $($Package.Length)`n`$RiseOverlaySha256 = '$($Package.Sha256)'`n" + $body
-    $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
-        -ScriptText $text -Description 'overlay: de payload neerzetten'
+    # Alleen een Run Command die zelf mislukt, wordt opnieuw geprobeerd; een antwoord van het script (ook een weigering) is definitief.
+    $run = $null
+    for ($attempt = 1; $attempt -le $script:OverlayChunkRetries; $attempt++) {
+        if ($attempt -gt 1) { & $Session.Sleep $script:OverlayRetryWaitSeconds }
+        $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
+            -ScriptText $text -Description 'overlay: de payload neerzetten'
+        if ($run.Success) { break }
+    }
     if (-not $run.Success) {
         $answer.Reason = 'run-command'
-        $answer.Detail = "de Run Command mislukte: $($run.Detail)"
+        $answer.Detail = "de Run Command mislukte: $($run.Detail) (na $($script:OverlayChunkRetries) pogingen)"
         return [pscustomobject]$answer
     }
     $lines = [System.Collections.Generic.List[string]]::new()

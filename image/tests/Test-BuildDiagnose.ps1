@@ -134,6 +134,8 @@ function Set-FakeAz {
         OverlayUnchanged = @()
         TaskRunningBeforeStart = $false
         StateNeverUpdates = $false
+        ApplyFailsOnce = $false
+        ApplyFailsAlways = $false
     }
     foreach ($key in $Option.Keys) { $defaults[$key] = $Option[$key] }
     Clear-AzDeploymentValidation
@@ -154,6 +156,7 @@ function Set-FakeAz {
         VmExists = $false
         OverlayChunks = @{}
         ChunkFailedOnce = $false
+        ApplyFailedOnce = $false
         OverlayApplied = $false
         OverlayFiles = @()
         StopFirstUsed = $false
@@ -245,6 +248,11 @@ function Invoke-FakeCommand {
                 $count = [int] $Matches[1]
                 $length = [int] $Matches[2]
                 $sha = $Matches[3]
+                if ($o.ApplyFailsAlways) { return New-Answer -ExitCode 1 -Error "ERROR: (Conflict) Run command extension execution is in progress. Correlation $guid" }
+                if ($o.ApplyFailsOnce -and -not $fake.ApplyFailedOnce) {
+                    $fake.ApplyFailedOnce = $true
+                    return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet'
+                }
                 if ($o.ApplyRefuses) { return New-RunCommandAnswer -StdOut ('RISE-OVERLAY {"ok":false,"reason":"' + $o.ApplyRefuses + '"}') }
                 $parts = [System.Collections.Generic.List[string]]::new()
                 for ($i = 0; $i -lt $count; $i++) {
@@ -792,6 +800,21 @@ try {
         Assert-True (-not $script:Fake.OverlayApplied) 'en niets is neergezet'
         Assert-True (($d.Notes -join ' ') -match 'stuk 1 van \d+: de Run Command mislukte' -and ($d.Notes -join ' ') -match 'na 3 pogingen') 'de melding noemt het stuk en de pogingen'
         Assert-True ((($d.Notes -join ' ') + ($d.Sent.Detail)) -notmatch $guid) 'zonder ID uit de foutmelding'
+        Assert-True ($d.UploadSeconds -ge 30) "tussen de pogingen is gewacht (twee keer 15 seconden; het versturen duurde $($d.UploadSeconds) seconden)"
+
+        # Het neerzetten zelf: een Run Command die een keer mislukt, wordt opnieuw geprobeerd; een die blijft mislukken stopt het experiment zonder te starten.
+        Set-FakeAz -Option @{ ApplyFailsOnce = $true; StateAppearsAfterManual = $true; PollsBeforeAppearing = 1; FinalStateLine = 'result=success failure= attempts=1 pendingReboot=True' }
+        $context = New-HookContext -Name 'o3e' -Experiments -Overlay
+        $d = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value.Results[0].Diagnose.Experiments[0]
+        Assert-Equal 2 @($script:Fake.ScriptTexts | Where-Object { $_ -match '(?s)\A\$RiseOverlayChunks = ' }).Count 'twee pogingen voor het neerzetten'
+        Assert-True ($d.Sent.Ok -and $d.Outcome -eq 'state-appeared') 'de tweede poging slaagt en de rest loopt door'
+        Set-FakeAz -Option @{ ApplyFailsAlways = $true }
+        $context = New-HookContext -Name 'o3f' -Experiments -Overlay
+        $d = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value.Results[0].Diagnose.Experiments[0]
+        Assert-Equal 3 @($script:Fake.ScriptTexts | Where-Object { $_ -match '(?s)\A\$RiseOverlayChunks = ' }).Count 'drie pogingen voor het neerzetten'
+        Assert-Equal 'overlay-failed' $d.Outcome 'dan stopt het experiment'
+        Assert-True (($d.Notes -join ' ') -match 'de Run Command mislukte' -and ($d.Notes -join ' ') -match 'na 3 pogingen' -and ($d.Notes -join ' ') -notmatch $guid) 'met de melding, zonder ID'
+        Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RISE-EXPERIMENT' }).Count 'de taak is niet gestart'
 
         # Een stuk dat een keer mislukt: de tweede poging slaagt en de rest loopt door.
         Set-FakeAz -Option @{ ChunkFailsOnce = $true; StateAppearsAfterManual = $true; PollsBeforeAppearing = 1; FinalStateLine = 'result=success failure= attempts=1 pendingReboot=True' }
