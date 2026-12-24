@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+
+  <!-- English. Every key here also exists in Teksten_nl.resx (the first language), with the same placeholders {0}, {1}. -->
+
+  <!-- Shell and general -->
+  <data name="Shell_SlaOver" xml:space="preserve"><value>Skip to content</value></data>
+  <data name="Shell_Merk_Label" xml:space="preserve"><value>RISE, go to the schedule</value></data>
+  <data name="Shell_Nav_Label" xml:space="preserve"><value>Main navigation</value></data>
+  <data name="Nav_Agenda" xml:space="preserve"><value>Schedule</value></data>
+  <data name="Nav_Ontwerp" xml:space="preserve"><value>Design</value></data>
+  <data name="NietGevonden_Kop" xml:space="preserve"><value>Not found</value></data>
+  <data name="NietGevonden_Tekst" xml:space="preserve"><value>This page does not exist. Go back to the {0}.</value></data>
+  <data name="NietGevonden_Link" xml:space="preserve"><value>schedule</value></data>
+  <data name="Taal_Nl" xml:space="preserve"><value>Nederlands</value></data>
+  <data name="Taal_En" xml:space="preserve"><value>English</value></data>
+  <data name="Lijst_Scheiding" xml:space="preserve"><value>, </value></data>
+  <data name="Lijst_Laatste" xml:space="preserve"><value> and </value></data>
+  <data name="Thema_Licht" xml:space="preserve"><value>Light theme</value></data>
+  <data name="Thema_Donker" xml:space="preserve"><value>Dark theme</value></data>
+  <data name="Thema_NaarLicht_Label" xml:space="preserve"><value>Switch to the light theme</value></data>
+  <data name="Thema_NaarDonker_Label" xml:space="preserve"><value>Switch to the dark theme</value></data>
+
+  <!-- The five outcomes of the status language -->
+  <data name="StatusTaal_OpDoel" xml:space="preserve"><value>On target</value></data>
+  <data name="StatusTaal_OnderDoel" xml:space="preserve"><value>Below target</value></data>
+  <data name="StatusTaal_NietGekwalificeerd" xml:space="preserve"><value>Missing prerequisite</value></data>
+  <data name="StatusTaal_Onhaalbaar" xml:space="preserve"><value>Not feasible</value></data>
+  <data name="StatusTaal_Onbekend" xml:space="preserve"><value>Unknown</value></data>
+
+  <!-- Forecast ring -->
+  <data name="Ring_Beschrijving" xml:space="preserve"><value>Forecast {0} percent, target {1} percent, {2}</value></data>
+  <data name="Ring_Beschrijving_Raming" xml:space="preserve"><value>Forecast {0} percent, target {1} percent, {2}, estimate</value></data>
+  <data name="Ring_GeenVerwachting" xml:space="preserve"><value>No forecast: {0}</value></data>
+  <data name="Ring_Raming" xml:space="preserve"><value>% (estimate)</value></data>
+
+  <!-- Proof in three layers -->
+  <data name="Bewijs_Groep_Label" xml:space="preserve"><value>Proof in three layers</value></data>
+  <data name="Bewijs_Gereed" xml:space="preserve"><value>Proven ready {0}</value></data>
+  <data name="Bewijs_NogNiet" xml:space="preserve"><value>Not yet proven ready</value></data>
+  <data name="BewijsLaagSoort_Netwerkproef" xml:space="preserve"><value>Test per network</value></data>
+  <data name="BewijsLaagSoort_BureaubladenKlaar" xml:space="preserve"><value>Desktops ready</value></data>
+  <data name="BewijsLaagSoort_KlaarVoorToegang" xml:space="preserve"><value>Ready for access</value></data>
+  <data name="BewijsToestandDto_Geldig" xml:space="preserve"><value>Valid</value></data>
+  <data name="BewijsToestandDto_Verouderd" xml:space="preserve"><value>Proof out of date</value></data>
+  <data name="BewijsToestandDto_Ontbreekt" xml:space="preserve"><value>Missing</value></data>
+
+  <!-- Demand and supply per hour -->
+  <data name="Weer_Label" xml:space="preserve"><value>Demand and supply per hour</value></data>
+  <data name="Weer_Legenda_Vraag" xml:space="preserve"><value>demand</value></data>
+  <data name="Weer_Legenda_Voorwaardelijk" xml:space="preserve"><value>conditional supply</value></data>
+  <data name="Weer_Legenda_Tekort" xml:space="preserve"><value>shortfall: demand above supply in one kind of seat</value></data>
+  <data name="Weer_ToonTabel" xml:space="preserve"><value>Show as table</value></data>
+  <data name="Weer_Kolom_Uur" xml:space="preserve"><value>Hour</value></data>
+  <data name="Weer_Kolom_Vraag" xml:space="preserve"><value>Demand</value></data>
+  <data name="Weer_Kolom_Voorwaardelijk" xml:space="preserve"><value>Conditional supply</value></data>
+  <data name="Weer_Kolom_Tekort" xml:space="preserve"><value>Shortfall</value></data>
+
+  <!-- What supply means depends on the kind of seat: networks, the GPU pool, or both -->
+  <data name="Aanbod_Kop_ZonderGpu" xml:space="preserve"><value>Supply on proven networks</value></data>
+  <data name="Aanbod_Kop_MetGpu" xml:space="preserve"><value>Bookable GPU seats</value></data>
+  <data name="Aanbod_Kop_Alles" xml:space="preserve"><value>Supply: proven networks and GPU pool</value></data>
+  <data name="Aanbod_Legenda_ZonderGpu" xml:space="preserve"><value>supply on proven networks</value></data>
+  <data name="Aanbod_Legenda_MetGpu" xml:space="preserve"><value>bookable GPU seats (pool, without buffer)</value></data>
+  <data name="Aanbod_Legenda_Alles" xml:space="preserve"><value>supply: proven networks and GPU pool</value></data>
+
+  <!-- Age of a live value -->
+  <data name="Leeftijd_Onbekend" xml:space="preserve"><value>Unknown: no fresh data. Last value from {0}.</value></data>
+  <data name="Leeftijd_Bijgewerkt" xml:space="preserve"><value>updated {0} (± {1} min old)</value></data>
+
+  <!-- Schedule: heading, choice and messages -->
+  <data name="Agenda_Titel" xml:space="preserve"><value>Schedule · RISE</value></data>
+  <data name="Agenda_Kop" xml:space="preserve"><value>Schedule</value></data>
+  <data name="Agenda_Kop_Datum" xml:space="preserve"><value>Schedule · {0}</value></data>
+  <data name="Agenda_Soort_Label" xml:space="preserve"><value>Kind of seats</value></data>
+  <data name="Agenda_Laden" xml:space="preserve"><value>Loading the schedule…</value></data>
+  <data name="Agenda_GeenGegevens" xml:space="preserve"><value>There is no data from the engine yet.</value></data>
+  <data name="Agenda_Onbekend_GeenGetal" xml:space="preserve"><value>There is no number: better nothing than a wrong number.</value></data>
+  <data name="Agenda_Verouderd_Melding" xml:space="preserve"><value>No fresh data from the engine. The numbers have been removed; the last value is from {0}.</value></data>
+  <data name="Melding_Kop_NietIngelogd" xml:space="preserve"><value>Sign-in required</value></data>
+  <data name="Melding_Kop_GeenToegang" xml:space="preserve"><value>No access</value></data>
+  <data name="Melding_Kop_Verversen" xml:space="preserve"><value>Refreshing failed</value></data>
+  <data name="AgendaUitkomst_NietIngelogd" xml:space="preserve"><value>Sign in with your account from your own organisation.</value></data>
+  <data name="AgendaUitkomst_GeenToegang" xml:space="preserve"><value>You have no role for this. Ask Security and privacy.</value></data>
+  <data name="AgendaUitkomst_TeVeelVerzoeken" xml:space="preserve"><value>Too many requests. Try again in a few seconds.</value></data>
+  <data name="AgendaUitkomst_GeenGegevens" xml:space="preserve"><value>No data from the engine is available.</value></data>
+  <data name="AgendaUitkomst_Fout" xml:space="preserve"><value>The server cannot be reached or gave an unexpected answer. Try again in a moment.</value></data>
+  <data name="AgendaUitkomst_Onverwacht" xml:space="preserve"><value>The schedule could not be refreshed. Try again in a moment.</value></data>
+  <data name="OnbekendReden_SchemaversieOnbekend" xml:space="preserve"><value>The schema version of the engine ({0}) is not known.</value></data>
+
+  <!-- Schedule: the four cards -->
+  <data name="Kpi_Vraag_Label" xml:space="preserve"><value>Demand, {0} to {1}</value></data>
+  <data name="Kpi_Beschikbaar_Label" xml:space="preserve"><value>Available now</value></data>
+  <data name="Kpi_Voorwaardelijk_Label" xml:space="preserve"><value>Conditional</value></data>
+  <data name="Kpi_Onbekend_Toelichting" xml:space="preserve"><value>no fresh data</value></data>
+  <data name="Kpi_Vraag_GeenExamens" xml:space="preserve"><value>No exams in this window.</value></data>
+  <data name="Kpi_Aanbod_Geen" xml:space="preserve"><value>No proven networks.</value></data>
+  <data name="Kpi_Aanbod_Gpu" xml:space="preserve"><value>GPU without buffer {0}</value></data>
+  <data name="Kpi_Beschikbaar_VrijMetTekort" xml:space="preserve"><value>free in one kind of seat; shortfall of {0} in another kind</value></data>
+  <data name="Kpi_Beschikbaar_Vrij" xml:space="preserve"><value>free alongside the planned demand</value></data>
+  <data name="Kpi_Beschikbaar_Tekort" xml:space="preserve"><value>demand is greater than supply</value></data>
+  <data name="Kpi_Beschikbaar_Precies" xml:space="preserve"><value>supply is exactly what is needed</value></data>
+  <data name="Voorwaardelijk_Geen" xml:space="preserve"><value>No conditional supply.</value></data>
+  <data name="Voorwaardelijk_Zin" xml:space="preserve"><value>Estimated {0} available if {1}</value></data>
+  <data name="Voorwaardelijk_Voegwoord" xml:space="preserve"><value> and </value></data>
+  <data name="Voorwaarde_AangewezenEnBewezen" xml:space="preserve"><value>{0} is designated and proven</value></data>
+  <data name="Voorwaarde_Aangewezen" xml:space="preserve"><value>{0} is designated</value></data>
+  <data name="Voorwaarde_Bewezen" xml:space="preserve"><value>{0} is proven</value></data>
+  <data name="Voorwaarde_Quotum_Netwerk" xml:space="preserve"><value>the quota of {0} is raised by at least {1} vCPU</value></data>
+  <data name="Voorwaarde_Quotum" xml:space="preserve"><value>the quota is raised by at least {0} vCPU</value></data>
+
+  <!-- Schedule: the panels -->
+  <data name="ProfielFilter_ZonderGpu" xml:space="preserve"><value>Without GPU</value></data>
+  <data name="ProfielFilter_MetGpu" xml:space="preserve"><value>With GPU</value></data>
+  <data name="ProfielFilter_Alles" xml:space="preserve"><value>All</value></data>
+  <data name="Profiel_Naam_ZonderGpu" xml:space="preserve"><value>profile without GPU</value></data>
+  <data name="Profiel_Naam_MetGpu" xml:space="preserve"><value>with GPU</value></data>
+  <data name="Profiel_Naam_Alles" xml:space="preserve"><value>all profiles</value></data>
+  <data name="Paneel_Weer_Kop" xml:space="preserve"><value>Demand and supply per hour {0}</value></data>
+  <data name="Paneel_Weer_Toelichting" xml:space="preserve"><value>Supply is what can be offered within the build window. Hatched is conditional supply: it only exists once the conditions under Conditional are met.</value></data>
+  <data name="Paneel_Beperking_Kop" xml:space="preserve"><value>Binding constraint</value></data>
+  <data name="Beperking_Geen" xml:space="preserve"><value>There is no proven network: there is no supply.</value></data>
+  <data name="Beperking_Gpu" xml:space="preserve"><value>For GPU seats the pool determines the supply, not a network.</value></data>
+  <data name="Beperking_Zin" xml:space="preserve"><value>{0} in Network {1}. {1} supplies {2} of the {3}</value></data>
+  <data name="Beperking_Onbekend" xml:space="preserve"><value>unknown</value></data>
+  <data name="BeperkingsFactor_Adressen" xml:space="preserve"><value>addresses</value></data>
+  <data name="BeperkingsFactor_Quotum" xml:space="preserve"><value>quota</value></data>
+  <data name="BeperkingsFactor_Uitrolsnelheid" xml:space="preserve"><value>rollout speed</value></data>
+  <data name="Paneel_Profiel_Kop" xml:space="preserve"><value>Per exam profile, {0} {1} to {2}</value></data>
+  <data name="Profiel_Tabel_Caption" xml:space="preserve"><value>Demand per exam profile</value></data>
+  <data name="Profiel_ZonderGpuSamen" xml:space="preserve"><value>Without GPU combined</value></data>
+  <data name="Profiel_MetGpu_Naam" xml:space="preserve"><value>{0} (with GPU)</value></data>
+  <data name="Profiel_NogTePlannen" xml:space="preserve"><value>GPU seats available to schedule</value></data>
+  <data name="Profiel_Gpu_VanCapaciteit" xml:space="preserve"><value>{0} of {1}</value></data>
+  <data name="Profiel_Toelichting" xml:space="preserve"><value>Seats are not interchangeable: a GPU seat, a licence and a free address each count separately.</value></data>
+  <data name="Profiel_Buffer" xml:space="preserve"><value>Reserved GPU buffer: {0} (not bookable for another exam).</value></data>
+  <data name="Voetnoten_Label" xml:space="preserve"><value>Notes</value></data>
+  <data name="Voetnoot_1" xml:space="preserve"><value>Supply on proven networks is what can be built within the build window with the designated and proven networks, the quota and the free addresses. The test per network proves the path and the isolation, not the capacity: supply is calculated from quota, free addresses and earlier rollout speed, and remains an estimate.</value></data>
+  <data name="Voetnoot_1_Gpu" xml:space="preserve"><value>GPU seats come from the pool of the exam profile, not from a network. The reserved buffer is not counted as bookable.</value></data>
+  <data name="Voetnoot_2" xml:space="preserve"><value>Conditional supply never counts towards "available now". It only exists once the stated conditions are met.</value></data>
+  <data name="Voetnoot_3" xml:space="preserve"><value>Demand and supply per hour. Orange means: there is a shortfall in one kind of seat; a surplus in another kind of seat does not cover it.</value></data>
+  <data name="Voetnoot_4" xml:space="preserve"><value>The binding constraint says in one sentence what determines the supply now, in the hour in which supply is smallest.</value></data>
+  <data name="Voetnoot_5" xml:space="preserve"><value>Supply and demand are per profile, not one total: GPU, licences and addresses can each be a constraint on their own. This schedule says nothing about licences: the feed gives no counts for them.</value></data>
+
+  <!-- Exam conditions (no screen yet; the contract already knows them) -->
+  <data name="VoorwaardeSoort_NetwerkAangewezen" xml:space="preserve"><value>Network {0} designated</value></data>
+  <data name="VoorwaardeSoort_NetwerkBewezen" xml:space="preserve"><value>Network {0} proven</value></data>
+  <data name="VoorwaardeSoort_ImageGoedgekeurd" xml:space="preserve"><value>Image version approved</value></data>
+  <data name="VoorwaardeSoort_LicentieOpgegeven" xml:space="preserve"><value>Licence {0} declared</value></data>
+  <data name="VoorwaardeSoort_GpuBeschikbaar" xml:space="preserve"><value>GPU seats available</value></data>
+  <data name="VoorwaardeSoort_QuotumGemeten" xml:space="preserve"><value>Quota of {0} measured</value></data>
+
+  <!-- Design -->
+  <data name="Ontwerp_Titel" xml:space="preserve"><value>Design · RISE</value></data>
+  <data name="Ontwerp_Kop" xml:space="preserve"><value>Design</value></data>
+  <data name="Ontwerp_Inleiding" xml:space="preserve"><value>The building blocks of RISE as the app uses them: five outcomes (never green), the ring that counts nines, proof in three layers and the age of a live value. Green only appears for proof.</value></data>
+  <data name="Ontwerp_Uitkomsten_Kop" xml:space="preserve"><value>Five outcomes</value></data>
+  <data name="Ontwerp_Ring_Kop" xml:space="preserve"><value>Forecast ring</value></data>
+  <data name="Ontwerp_Ring_Toelichting" xml:space="preserve"><value>The ring fills with the number of nines: (nines − 1) / 3. The tick is the target. A number only appears for {0} and {1}, and remains an estimate.</value></data>
+  <data name="Ontwerp_Leeftijd_Kop" xml:space="preserve"><value>Age of a live value</value></data>
+  <data name="Ontwerp_Live_Kop" xml:space="preserve"><value>Forecasts from the engine's trial data</value></data>
+  <data name="Ontwerp_Live_Toelichting" xml:space="preserve"><value>Read again every five seconds. If the engine's data is older than two minutes, it says {0} and shows no number.</value></data>
+  <data name="Ontwerp_Laden" xml:space="preserve"><value>Loading the forecasts…</value></data>
+  <data name="Ontwerp_GeenVerwachtingen" xml:space="preserve"><value>No forecasts are available.</value></data>
+</root>

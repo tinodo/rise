@@ -5,17 +5,18 @@
 @inject TimeProvider Tijd
 @inject NavigationManager Navigatie
 @inject ILogger<Agenda> Logger
+@inject ITeksten T
 
-<PageTitle>Agenda · RISE</PageTitle>
+<PageTitle>@T["Agenda_Titel"]</PageTitle>
 
 <div class="rise-paginakop">
     <h1>@Kop</h1>
-    <div class="rise-segment" role="group" aria-label="Soort plekken">
+    <div class="rise-segment" role="group" aria-label="@T["Agenda_Soort_Label"]">
         @foreach (var keuze in Keuzes)
         {
             <FluentButton Appearance="@(keuze.Filter == _filter ? ButtonAppearance.Primary : ButtonAppearance.Outline)"
                           aria-pressed="@(keuze.Filter == _filter ? "true" : "false")"
-                          OnClick="@(() => Kies(keuze.Filter))">@keuze.Naam</FluentButton>
+                          OnClick="@(() => Kies(keuze.Filter))">@T.Woord(keuze.Filter)</FluentButton>
         }
     </div>
     @if (Gegevens is { } kopAgenda)
@@ -26,12 +27,12 @@
 
 @if (_laatste is null)
 {
-    <p class="rise-laden" role="status">De agenda wordt geladen…</p>
+    <p class="rise-laden" role="status">@T["Agenda_Laden"]</p>
 }
 else if (_laatste.Uitkomst is AgendaUitkomst.NietIngelogd or AgendaUitkomst.GeenToegang)
 {
-    <FluentMessageBar Intent="MessageBarIntent.Warning" Title="@(_laatste.Uitkomst == AgendaUitkomst.NietIngelogd ? "Aanmelden nodig" : "Geen toegang")" Layout="MessageBarLayout.MultiLine">
-        @_laatste.Melding
+    <FluentMessageBar Intent="MessageBarIntent.Warning" Title="@(_laatste.Uitkomst == AgendaUitkomst.NietIngelogd ? T["Melding_Kop_NietIngelogd"] : T["Melding_Kop_GeenToegang"])" Layout="MessageBarLayout.MultiLine">
+        @T.Woord(_laatste.Uitkomst)
     </FluentMessageBar>
 }
 else
@@ -39,16 +40,16 @@ else
     @if (_laatste.Uitkomst != AgendaUitkomst.Ok)
     {
         <div class="rise-melding" role="status">
-            <FluentMessageBar Intent="MessageBarIntent.Warning" Title="Verversen lukt niet" Layout="MessageBarLayout.MultiLine">
-                @_laatste.Melding
+            <FluentMessageBar Intent="MessageBarIntent.Warning" Title="@T["Melding_Kop_Verversen"]" Layout="MessageBarLayout.MultiLine">
+                @T.Woord(_laatste.Uitkomst)
             </FluentMessageBar>
         </div>
     }
 
     @if (_goed?.Antwoord is { Bekend: false } onbekend)
     {
-        <FluentMessageBar Intent="MessageBarIntent.Info" Title="Onbekend" Layout="MessageBarLayout.MultiLine">
-            @onbekend.Reden Er staat geen getal: liever niets dan een verkeerd getal.
+        <FluentMessageBar Intent="MessageBarIntent.Info" Title="@T.Woord(StatusTaal.Onbekend)" Layout="MessageBarLayout.MultiLine">
+            @OnbekendTekst(onbekend) @T["Agenda_Onbekend_GeenGetal"]
         </FluentMessageBar>
     }
     else if (Gegevens is { } agenda)
@@ -56,31 +57,31 @@ else
         @if (Verouderd)
         {
             <div class="rise-melding" role="status">
-                <FluentMessageBar Intent="MessageBarIntent.Info" Title="Onbekend" Layout="MessageBarLayout.MultiLine">
-                    Geen verse gegevens van de engine. De getallen zijn weggehaald; de laatste waarde is van @Nl.Tijd(agenda.ObservedAt).
+                <FluentMessageBar Intent="MessageBarIntent.Info" Title="@T.Woord(StatusTaal.Onbekend)" Layout="MessageBarLayout.MultiLine">
+                    @T["Agenda_Verouderd_Melding", O.Tijd(agenda.ObservedAt)]
                 </FluentMessageBar>
             </div>
         }
 
         <div class="rise-kpi4">
             <FluentCard Class="rise-kpi">
-                <div class="rise-kpi__label">Vraag, @Nl.Tijd(agenda.Van) tot @Nl.Tijd(agenda.Tot)</div>
+                <div class="rise-kpi__label">@T["Kpi_Vraag_Label", O.Tijd(agenda.Van), O.Tijd(agenda.Tot)]</div>
                 <div class="rise-kpi__waarde" data-kpi="vraag">@Getal(agenda.Vraag)</div>
                 <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : VraagToelichting(agenda))</div>
             </FluentCard>
             <FluentCard Class="rise-kpi">
-                <div class="rise-kpi__label">Aanbod op bewezen netwerken <sup>1</sup></div>
+                <div class="rise-kpi__label">@T.Kop(agenda.Filter) <sup>1</sup></div>
                 <div class="rise-kpi__waarde" data-kpi="aanbod">@Getal(agenda.AanbodBewezen)</div>
                 <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : AanbodToelichting(agenda))</div>
             </FluentCard>
             <FluentCard Class="rise-kpi">
-                <div class="rise-kpi__label">Nu beschikbaar</div>
+                <div class="rise-kpi__label">@T["Kpi_Beschikbaar_Label"]</div>
                 <div class="rise-kpi__waarde @(!Verouderd && agenda.NuBeschikbaar == 0 && agenda.Tekort > 0 ? "rise-kpi__waarde--waarschuwing" : string.Empty)" data-kpi="beschikbaar">@Getal(agenda.NuBeschikbaar)</div>
                 <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : BeschikbaarToelichting(agenda))</div>
             </FluentCard>
             <FluentCard Class="rise-kpi rise-kpi--voorwaardelijk">
-                <div class="rise-kpi__label">Voorwaardelijk <sup>2</sup></div>
-                <div class="rise-kpi__waarde" data-kpi="voorwaardelijk">@(Verouderd ? "?" : "+" + Nl.Aantal(agenda.Voorwaardelijk.Totaal))</div>
+                <div class="rise-kpi__label">@T["Kpi_Voorwaardelijk_Label"] <sup>2</sup></div>
+                <div class="rise-kpi__waarde" data-kpi="voorwaardelijk">@(Verouderd ? "?" : "+" + O.Aantal(agenda.Voorwaardelijk.Totaal))</div>
                 <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : VoorwaardelijkToelichting(agenda.Voorwaardelijk))</div>
             </FluentCard>
         </div>
@@ -89,22 +90,19 @@ else
         {
         <div class="rise-kolommen">
             <FluentCard Class="rise-paneel">
-                <h2 class="rise-paneel__kop">Vraag en aanbod per uur @ProfielNaam(agenda.Filter) <sup>3</sup></h2>
-                <Capaciteitsweer Uren="agenda.PerUur" Venster="agenda.VensterUren" />
-                <p class="rise-toelichting">
-                    Aanbod is wat binnen het bouwvenster gebouwd kan worden met de aangewezen en bewezen netwerken, het quotum en de vrije adressen.
-                    Alleen aangewezen en bewezen netwerken tellen mee; gearceerd telt pas mee als het netwerk is aangewezen en bewezen én het quotum is verhoogd.
-                </p>
+                <h2 class="rise-paneel__kop">@T["Paneel_Weer_Kop", ProfielNaam(agenda.Filter)] <sup>3</sup></h2>
+                <Capaciteitsweer Uren="agenda.PerUur" Venster="agenda.VensterUren" Soort="agenda.Filter" />
+                <p class="rise-toelichting">@T["Paneel_Weer_Toelichting"]</p>
             </FluentCard>
             <div class="rise-kolom">
                 <FluentCard Class="rise-paneel">
-                    <h2 class="rise-paneel__kop">Bindende beperking <sup>4</sup></h2>
+                    <h2 class="rise-paneel__kop">@T["Paneel_Beperking_Kop"] <sup>4</sup></h2>
                     <p>@BeperkingZin(agenda.Beperking, agenda.Filter)</p>
                 </FluentCard>
                 <FluentCard Class="rise-paneel">
-                    <h2 class="rise-paneel__kop">Per examenprofiel, @Nl.DatumKort(agenda.Dag) @Nl.Tijd(agenda.Van) tot @Nl.Tijd(agenda.Tot)</h2>
+                    <h2 class="rise-paneel__kop">@T["Paneel_Profiel_Kop", O.DatumKort(agenda.Dag), O.Tijd(agenda.Van), O.Tijd(agenda.Tot)]</h2>
                     <table class="rise-tabel">
-                        <caption class="rise-visueel-verborgen">Vraag per examenprofiel</caption>
+                        <caption class="rise-visueel-verborgen">@T["Profiel_Tabel_Caption"]</caption>
                         <tbody>
                             @foreach (var regel in agenda.PerProfiel.Where(r => !r.VraagtGpu))
                             {
@@ -112,42 +110,35 @@ else
                             }
                             @if (agenda.PerProfiel.Count(r => !r.VraagtGpu) > 1)
                             {
-                                <tr class="rise-tabel__totaal"><th scope="row">Zonder GPU samen</th><td class="rise-tabel__getal">@Getal(agenda.PerProfiel.Where(r => !r.VraagtGpu).Sum(r => r.Vraag))</td></tr>
+                                <tr class="rise-tabel__totaal"><th scope="row">@T["Profiel_ZonderGpuSamen"]</th><td class="rise-tabel__getal">@Getal(agenda.PerProfiel.Where(r => !r.VraagtGpu).Sum(r => r.Vraag))</td></tr>
                             }
                             @foreach (var regel in agenda.PerProfiel.Where(r => r.VraagtGpu))
                             {
-                                <tr><th scope="row">@regel.Naam (met GPU)</th><td class="rise-tabel__getal">@GpuVraag(regel)</td></tr>
+                                <tr><th scope="row">@T["Profiel_MetGpu_Naam", regel.Naam]</th><td class="rise-tabel__getal">@GpuVraag(regel)</td></tr>
                             }
                             @if (agenda.Filter != ProfielFilter.ZonderGpu)
                             {
-                                <tr><th scope="row" class="rise-tabel__zacht">Met GPU nog te plannen</th><td class="rise-tabel__getal">@Getal(agenda.Gpu.NogTePlannen)</td></tr>
+                                <tr><th scope="row" class="rise-tabel__zacht">@T["Profiel_NogTePlannen"]</th><td class="rise-tabel__getal">@Getal(agenda.Gpu.NogTePlannen)</td></tr>
                             }
                         </tbody>
                     </table>
-                    <p class="rise-toelichting">
-                        Plekken zijn niet uitwisselbaar: een GPU-plek, een licentie en een vrij adres tellen apart.
-                        @if (agenda.Filter != ProfielFilter.ZonderGpu && agenda.Gpu.Buffer > 0)
-                        {
-                            <text>De @Nl.Aantal(agenda.Gpu.Buffer) GPU-plekken die overblijven zijn buffer: niet boekbaar voor een ander examen. </text>
-                        }
-                        <sup>5</sup>
-                    </p>
+                    <p class="rise-toelichting">@ProfielToelichting(agenda) <sup>5</sup></p>
                 </FluentCard>
             </div>
         </div>
 
-        <ol class="rise-voetnoten" aria-label="Toelichting">
-            <li><sup>1</sup> De proef per netwerk bewijst het pad en de scheiding, niet de capaciteit. Aanbod op bewezen netwerken is een berekening uit quotum, vrije adressen en eerdere uitrolsnelheid, en blijft een raming.</li>
-            <li><sup>2</sup> Voorwaardelijk aanbod telt nooit mee in "nu beschikbaar". Het bestaat pas als aan de genoemde voorwaarden is voldaan.</li>
-            <li><sup>3</sup> Vraag en aanbod per uur. Oranje betekent: er is een tekort in een soort plekken; een overschot in een andere soort plekken dekt dat niet.</li>
-            <li><sup>4</sup> De bindende beperking zegt in één zin wat het aanbod nu bepaalt, in het uur waarin het aanbod het kleinst is.</li>
-            <li><sup>5</sup> Aanbod en vraag zijn per profiel, niet één totaal: GPU, licenties en adressen kunnen elk zelfstandig knellen. Over licenties zegt deze agenda niets: de feed geeft er geen aantallen van.</li>
+        <ol class="rise-voetnoten" aria-label="@T["Voetnoten_Label"]">
+            <li><sup>1</sup> @Voetnoot1(agenda.Filter)</li>
+            <li><sup>2</sup> @T["Voetnoot_2"]</li>
+            <li><sup>3</sup> @T["Voetnoot_3"]</li>
+            <li><sup>4</sup> @T["Voetnoot_4"]</li>
+            <li><sup>5</sup> @T["Voetnoot_5"]</li>
         </ol>
         }
     }
     else
     {
-        <p class="rise-laden" role="status">Er zijn nog geen gegevens van de engine.</p>
+        <p class="rise-laden" role="status">@T["Agenda_GeenGegevens"]</p>
     }
 }
 
@@ -156,11 +147,11 @@ else
     private static readonly TimeOnly Tot = new(12, 0);
     private const int VerversSeconden = 5;
 
-    private static readonly (ProfielFilter Filter, string Naam, string Sleutel)[] Keuzes =
+    private static readonly (ProfielFilter Filter, string Sleutel)[] Keuzes =
     [
-        (ProfielFilter.ZonderGpu, "Zonder GPU", "zonder-gpu"),
-        (ProfielFilter.MetGpu, "Met GPU", "met-gpu"),
-        (ProfielFilter.Alles, "Alles", "alles"),
+        (ProfielFilter.ZonderGpu, "zonder-gpu"),
+        (ProfielFilter.MetGpu, "met-gpu"),
+        (ProfielFilter.Alles, "alles"),
     ];
 
     private readonly CancellationTokenSource _stop = new();
@@ -177,11 +168,13 @@ else
     [SupplyParameterFromQuery(Name = "profiel")]
     public string? ProfielTekst { get; set; }
 
+    private Opmaak O => T.Opmaak;
+
     private AgendaDto? Gegevens => _goed?.Antwoord?.Agenda;
 
     private bool Verouderd => Gegevens is { } agenda && Leeftijd.Bepaal(agenda.ObservedAt, _nu) == LeeftijdToestand.Onbekend;
 
-    private string Kop => Gegevens is { } agenda ? $"Agenda · {Nl.Datum(agenda.Dag)}" : "Agenda";
+    private string Kop => Gegevens is { } agenda ? T["Agenda_Kop_Datum", O.Datum(agenda.Dag)] : T["Agenda_Kop"];
 
     protected override void OnInitialized()
     {
@@ -269,7 +262,7 @@ else
         {
             // Een onverwachte fout mag de app niet laten vallen: de laatste waarde blijft verouderen en de fout staat in het log.
             Logger.LogError(ex, "De agenda kon niet worden ververst.");
-            Verwerk(new AgendaResultaat(AgendaUitkomst.Fout, null, "De agenda kon niet worden ververst. Probeer het zo opnieuw.", null));
+            Verwerk(new AgendaResultaat(AgendaUitkomst.Onverwacht, null, null));
         }
         finally
         {
@@ -297,58 +290,81 @@ else
         }
     }
 
-    private string Getal(int waarde) => Verouderd ? "?" : Nl.Aantal(waarde);
+    private string Getal(int waarde) => Verouderd ? "?" : O.Aantal(waarde);
 
     private string GpuVraag(ProfielRegelDto regel) =>
-        Verouderd ? "?" : regel.Capaciteit is { } capaciteit ? $"{Nl.Aantal(regel.Vraag)} van {Nl.Aantal(capaciteit)}" : Nl.Aantal(regel.Vraag);
+        Verouderd
+            ? "?"
+            : regel.Capaciteit is { } capaciteit
+                ? T["Profiel_Gpu_VanCapaciteit", O.Aantal(regel.Vraag), O.Aantal(capaciteit)]
+                : O.Aantal(regel.Vraag);
 
-    private static string ProfielNaam(ProfielFilter filter) => filter switch
+    private string ProfielNaam(ProfielFilter filter) => filter switch
     {
-        ProfielFilter.MetGpu => "met GPU",
-        ProfielFilter.Alles => "alle profielen",
-        _ => "profiel zonder GPU",
+        ProfielFilter.MetGpu => T["Profiel_Naam_MetGpu"],
+        ProfielFilter.Alles => T["Profiel_Naam_Alles"],
+        _ => T["Profiel_Naam_ZonderGpu"],
     };
 
-    private static string VraagToelichting(AgendaDto agenda) =>
-        agenda.Examens.Count == 0
-            ? "Geen examens in dit venster."
-            : string.Join(", ", agenda.Examens.Select(e => $"{e.Naam} {Nl.Aantal(e.Plekken)}"));
+    // De reden komt als code uit de API; de woorden kiest de pagina in de gekozen taal.
+    private string OnbekendTekst(AgendaAntwoordDto antwoord) =>
+        antwoord.Reden is { } reden
+            ? T.Woord(reden, antwoord.SchemaVersie?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "?")
+            : string.Empty;
 
-    private static string AanbodToelichting(AgendaDto agenda)
+    private string ProfielToelichting(AgendaDto agenda) =>
+        agenda.Filter != ProfielFilter.ZonderGpu && agenda.Gpu.Buffer > 0
+            ? $"{T["Profiel_Toelichting"]} {T["Profiel_Buffer", O.Aantal(agenda.Gpu.Buffer)]}"
+            : T["Profiel_Toelichting"];
+
+    // Gewone plekken komen van bewezen netwerken, GPU-plekken uit de pool: de voetnoot noemt wat bij de keuze hoort.
+    private string Voetnoot1(ProfielFilter filter) => filter switch
+    {
+        ProfielFilter.MetGpu => T["Voetnoot_1_Gpu"],
+        ProfielFilter.Alles => $"{T["Voetnoot_1"]} {T["Voetnoot_1_Gpu"]}",
+        _ => T["Voetnoot_1"],
+    };
+
+    private string VraagToelichting(AgendaDto agenda) =>
+        agenda.Examens.Count == 0
+            ? T["Kpi_Vraag_GeenExamens"]
+            : string.Join(", ", agenda.Examens.Select(e => $"{e.Naam} {O.Aantal(e.Plekken)}"));
+
+    private string AanbodToelichting(AgendaDto agenda)
     {
         var delen = new List<string>();
         if (agenda.Filter != ProfielFilter.MetGpu)
         {
-            delen.AddRange(agenda.Beperking.Netwerken.Select(n => $"{n.Naam} {Nl.Aantal(n.Plekken)}"));
+            delen.AddRange(agenda.Beperking.Netwerken.Select(n => $"{n.Naam} {O.Aantal(n.Plekken)}"));
         }
 
         if (agenda.Filter != ProfielFilter.ZonderGpu)
         {
-            delen.Add($"GPU zonder buffer {Nl.Aantal(Math.Max(0, agenda.Gpu.Capaciteit - agenda.Gpu.Buffer))}");
+            delen.Add(T["Kpi_Aanbod_Gpu", O.Aantal(Math.Max(0, agenda.Gpu.Capaciteit - agenda.Gpu.Buffer))]);
         }
 
-        return delen.Count == 0 ? "Geen bewezen netwerken." : string.Join(" + ", delen);
+        return delen.Count == 0 ? T["Kpi_Aanbod_Geen"] : string.Join(" + ", delen);
     }
 
-    private const string OnbekendToelichting = "geen verse gegevens";
+    private string OnbekendToelichting => T["Kpi_Onbekend_Toelichting"];
 
-    private static string BeschikbaarToelichting(AgendaDto agenda)
+    private string BeschikbaarToelichting(AgendaDto agenda)
     {
         if (agenda.NuBeschikbaar > 0)
         {
             return agenda.Tekort > 0
-                ? $"vrij in een soort plekken; tekort van {Nl.Aantal(agenda.Tekort)} in een andere soort"
-                : "vrij naast de geplande vraag";
+                ? T["Kpi_Beschikbaar_VrijMetTekort", O.Aantal(agenda.Tekort)]
+                : T["Kpi_Beschikbaar_Vrij"];
         }
 
-        return agenda.Tekort > 0 ? "de vraag is groter dan het aanbod" : "het aanbod is precies nodig";
+        return agenda.Tekort > 0 ? T["Kpi_Beschikbaar_Tekort"] : T["Kpi_Beschikbaar_Precies"];
     }
 
-    private static string VoorwaardelijkToelichting(VoorwaardelijkDto voorwaardelijk)
+    private string VoorwaardelijkToelichting(VoorwaardelijkDto voorwaardelijk)
     {
         if (voorwaardelijk.Netwerken.Count == 0)
         {
-            return "Geen voorwaardelijk aanbod.";
+            return T["Voorwaardelijk_Geen"];
         }
 
         // Alle netwerken in de lijst moeten aan hun voorwaarden voldoen voor het getal dat er staat.
@@ -358,43 +374,43 @@ else
         {
             if (netwerk.NogAanTeWijzen && netwerk.NogTeBewijzen)
             {
-                voorwaarden.Add($"{netwerk.Naam} is aangewezen en bewezen");
+                voorwaarden.Add(T["Voorwaarde_AangewezenEnBewezen", netwerk.Naam]);
             }
             else if (netwerk.NogAanTeWijzen)
             {
-                voorwaarden.Add($"{netwerk.Naam} is aangewezen");
+                voorwaarden.Add(T["Voorwaarde_Aangewezen", netwerk.Naam]);
             }
             else if (netwerk.NogTeBewijzen)
             {
-                voorwaarden.Add($"{netwerk.Naam} is bewezen");
+                voorwaarden.Add(T["Voorwaarde_Bewezen", netwerk.Naam]);
             }
 
             if (netwerk.QuotumTekortVcpu > 0)
             {
                 voorwaarden.Add(meerdere
-                    ? $"het quotum van {netwerk.Naam} {Nl.Aantal(netwerk.QuotumTekortVcpu)} vCPU hoger is"
-                    : $"het quotum {Nl.Aantal(netwerk.QuotumTekortVcpu)} vCPU hoger is");
+                    ? T["Voorwaarde_Quotum_Netwerk", netwerk.Naam, O.Aantal(netwerk.QuotumTekortVcpu)]
+                    : T["Voorwaarde_Quotum", O.Aantal(netwerk.QuotumTekortVcpu)]);
             }
         }
 
-        return $"{Nl.Aantal(voorwaardelijk.VrijNaVoorwaarden)} vrij zodra {string.Join(" én ", voorwaarden)}";
+        return T["Voorwaardelijk_Zin", O.Aantal(voorwaardelijk.VrijNaVoorwaarden), string.Join(T["Voorwaardelijk_Voegwoord"], voorwaarden)];
     }
 
-    private static string BeperkingZin(BeperkingDto beperking, ProfielFilter filter)
+    private string BeperkingZin(BeperkingDto beperking, ProfielFilter filter)
     {
         if (beperking.Netwerk is null)
         {
-            return filter == ProfielFilter.MetGpu
-                ? "Voor GPU-plekken bepaalt de pool het aanbod, niet een netwerk."
-                : "Er is geen bewezen netwerk: er is geen aanbod.";
+            return filter == ProfielFilter.MetGpu ? T["Beperking_Gpu"] : T["Beperking_Geen"];
         }
 
-        var zin = $"{Hoofdletter(beperking.BeperktDoor ?? "onbekend")} in Netwerk {beperking.Netwerk}. " +
-                  $"{beperking.Netwerk} levert {Nl.Aantal(beperking.Bijdrage)} van de {Nl.Aantal(beperking.Totaal)}";
+        var factoren = beperking.BeperktDoor.Count == 0
+            ? T["Beperking_Onbekend"]
+            : T.Lijst(beperking.BeperktDoor.Select(f => T.Woord(f)));
+        var zin = T["Beperking_Zin", Hoofdletter(factoren), beperking.Netwerk, O.Aantal(beperking.Bijdrage), O.Aantal(beperking.Totaal)];
         var anderen = beperking.Netwerken.Where(n => n.Naam != beperking.Netwerk).ToList();
         return anderen.Count == 0
             ? zin + "."
-            : zin + "; " + string.Join(", ", anderen.Select(n => $"{n.Naam} {Nl.Aantal(n.Plekken)}")) + ".";
+            : zin + "; " + string.Join(", ", anderen.Select(n => $"{n.Naam} {O.Aantal(n.Plekken)}")) + ".";
     }
 
     private static string Hoofdletter(string tekst) =>

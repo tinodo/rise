@@ -1,7 +1,7 @@
 using Bunit;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.FluentUI.AspNetCore.Components;
 using Rise.App.Contracts;
+using Rise.App.Design;
 using Rise.App.Web.Services;
 
 namespace Rise.App.Ui.Tests;
@@ -96,16 +96,16 @@ internal static class Voorbeeld
             : new VoorwaardelijkDto(260, 98, [new("Zweden", 260, true, true, 120)]),
         [new(7, 126, 720, 260, 0), new(8, 540, 720, 260, 0), new(9, 882, 720, 260, 162), new(10, 882, 720, 260, 162), new(11, 882, 720, 260, 162), new(12, 400, 720, 260, 0)],
         filter == ProfielFilter.MetGpu
-            ? new BeperkingDto(null, null, 0, 0, [])
-            : new BeperkingDto("West", "adressen en quotum", 380, 720, [new("West", 380), new("Noord", 340)]),
+            ? new BeperkingDto(null, [], 0, 0, [])
+            : new BeperkingDto("West", [BeperkingsFactor.Adressen, BeperkingsFactor.Quotum], 380, 720, [new("West", 380), new("Noord", 340)]),
         [new("Statistiek 1", 630), new("Wiskunde B", 252)],
         [new("Wiskunde met MATLAB", 252, false, null), new("Statistiek met SPSS en R", 630, false, null), new("Technisch Tekenen", 66, true, 70)],
         new GpuDto(70, 66, 4, 0));
 
     public static AgendaResultaat Ok(DateTimeOffset bronMoment, DateTimeOffset? serverTijd = null, ProfielFilter filter = ProfielFilter.ZonderGpu) =>
-        new(AgendaUitkomst.Ok, new AgendaAntwoordDto(true, null, Agenda(bronMoment, filter)), null, serverTijd);
+        new(AgendaUitkomst.Ok, new AgendaAntwoordDto(true, null, Agenda(bronMoment, filter)), serverTijd);
 
-    public static AgendaResultaat Weiger(AgendaUitkomst uitkomst, string melding) => new(uitkomst, null, melding, null);
+    public static AgendaResultaat Weiger(AgendaUitkomst uitkomst) => new(uitkomst, null, null);
 }
 
 public abstract class UiTestBasis : BunitContext
@@ -113,6 +113,12 @@ public abstract class UiTestBasis : BunitContext
     protected UiTestBasis()
     {
         JSInterop.Mode = JSRuntimeMode.Loose;
-        Services.AddFluentUIComponents();
+        Keuze = new TaalKeuze();
+        Services.AddRiseUi(Keuze);
     }
+
+    /// <summary>De taalkeuze van deze test; Nederlands tenzij de test een andere taal zet.</summary>
+    protected TaalKeuze Keuze { get; }
+
+    protected ITeksten Teksten => Services.GetRequiredService<ITeksten>();
 }

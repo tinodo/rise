@@ -33,8 +33,19 @@ public sealed record ApiAntwoord(
 
     public static ApiAntwoord NietGewijzigd(string etag) => new(304, null, etag);
 
-    public static ApiAntwoord Fout(int status, string melding, IReadOnlyDictionary<string, string>? koppen = null) =>
-        new(status, new MeldingDto(melding), null, koppen);
+    public static ApiAntwoord Fout(int status, MeldingCode code, IReadOnlyDictionary<string, string>? koppen = null) =>
+        new(status, new MeldingDto(code), null, koppen);
 }
 
-public sealed record MeldingDto(string Melding);
+/// <summary>Waarom een verzoek mislukte. Een code, geen tekst: de browser kiest de woorden per taal.</summary>
+public enum MeldingCode
+{
+    NietIngelogd = 0,
+    GeenRol = 1,
+    TeVeelVerzoeken = 2,
+    GeenGegevens = 3,
+    VraagOnjuist = 4,
+    OnbekendEindpunt = 5,
+}
+
+public sealed record MeldingDto(MeldingCode Code);

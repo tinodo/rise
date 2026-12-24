@@ -98,7 +98,7 @@ public sealed class RiseClientTests
     [TestMethod]
     public async Task Een_onbekende_schemaversie_wordt_niet_onthouden()
     {
-        var stub = new Stub(_ => Json(HttpStatusCode.OK, new AgendaAntwoordDto(false, "De schemaversie van de engine (2) is niet bekend.", null), "\"a\""));
+        var stub = new Stub(_ => Json(HttpStatusCode.OK, new AgendaAntwoordDto(false, OnbekendReden.SchemaversieOnbekend, null, 2), "\"a\""));
         var client = Maak(stub);
 
         var eerste = await client.AgendaAsync(Vraag, CancellationToken.None);
@@ -126,40 +126,36 @@ public sealed class RiseClientTests
     [DataRow(HttpStatusCode.TooManyRequests, AgendaUitkomst.TeVeelVerzoeken)]
     [DataRow(HttpStatusCode.InternalServerError, AgendaUitkomst.Fout)]
     [DataRow(HttpStatusCode.BadRequest, AgendaUitkomst.Fout)]
-    public async Task De_statuscode_bepaalt_de_uitkomst_en_de_melding_van_de_server_blijft_behouden(HttpStatusCode status, AgendaUitkomst verwacht)
+    public async Task De_statuscode_bepaalt_de_uitkomst_en_de_client_neemt_geen_tekst_van_de_server_over(HttpStatusCode status, AgendaUitkomst verwacht)
     {
-        var stub = new Stub(_ => Json(status, new { Melding = "Een melding." }, datum: Bron));
+        var stub = new Stub(_ => Json(status, new { Code = "TeVeelVerzoeken" }, datum: Bron));
 
         var resultaat = await Maak(stub).AgendaAsync(Vraag, CancellationToken.None);
 
         Assert.AreEqual(verwacht, resultaat.Uitkomst);
         Assert.IsNull(resultaat.Antwoord);
-        if (verwacht != AgendaUitkomst.Fout)
-        {
-            Assert.AreEqual("Een melding.", resultaat.Melding);
-        }
     }
 
     [TestMethod]
-    public async Task Een_netwerkfout_is_een_fout_met_een_gewone_melding()
+    public async Task Een_netwerkfout_is_een_fout_zonder_antwoord()
     {
         var client = new RiseClient(new HttpClient(new FoutenStub()) { BaseAddress = new Uri("http://localhost/") });
 
         var resultaat = await client.AgendaAsync(Vraag, CancellationToken.None);
 
         Assert.AreEqual(AgendaUitkomst.Fout, resultaat.Uitkomst);
-        StringAssert.Contains(resultaat.Melding!, "niet bereikbaar");
+        Assert.IsNull(resultaat.Antwoord);
     }
 
     [TestMethod]
-    public async Task Een_melding_die_geen_json_is_geeft_geen_melding_en_geen_crash()
+    public async Task Een_weigering_zonder_json_geeft_toch_de_juiste_uitkomst_en_geen_crash()
     {
         var stub = new Stub(_ => new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("verboden", System.Text.Encoding.UTF8, "text/plain") });
 
         var resultaat = await Maak(stub).AgendaAsync(Vraag, CancellationToken.None);
 
         Assert.AreEqual(AgendaUitkomst.GeenToegang, resultaat.Uitkomst);
-        Assert.IsNull(resultaat.Melding);
+        Assert.IsNull(resultaat.Antwoord);
     }
 
     [TestMethod]
@@ -197,7 +193,7 @@ public sealed class RiseClientTests
         var stub = new Stub(_ => ++aantal switch
         {
             1 => Json(HttpStatusCode.OK, Gegevens(), "\"a\"", Bron),
-            2 => Json(HttpStatusCode.Forbidden, new { Melding = "Geen rol." }),
+            2 => Json(HttpStatusCode.Forbidden, new { Code = "GeenRol" }),
             _ => Json(HttpStatusCode.OK, Gegevens(), "\"a\"", Bron),
         });
         var client = Maak(stub);
@@ -240,7 +236,7 @@ public sealed class RiseClientTests
         var resultaat = await client.AgendaAsync(Vraag, CancellationToken.None);
 
         Assert.AreEqual(AgendaUitkomst.Fout, resultaat.Uitkomst);
-        StringAssert.Contains(resultaat.Melding!, "niet bereikbaar");
+        Assert.IsNull(resultaat.Antwoord);
     }
 
     [TestMethod]

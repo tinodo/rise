@@ -35,7 +35,7 @@ app.MapGet("/api/verwachtingen", async (HttpContext context, RiseApi api, DevOpt
 app.MapGet("/api/health", async (HttpContext context, RiseApi api, DevOpties dev) =>
     Vertaler.Schrijf(context, await api.GezondheidAsync(Vertaler.Verzoek(context, dev), context.RequestAborted)));
 
-app.MapFallback("/api/{**rest}", () => Results.Json(new MeldingDto("Dit eindpunt bestaat niet."), RiseJson.Opties, statusCode: 404));
+app.MapFallback("/api/{**rest}", () => Results.Json(new MeldingDto(MeldingCode.OnbekendEindpunt), RiseJson.Opties, statusCode: 404));
 app.MapFallbackToFile("index.html");
 
 app.Run();

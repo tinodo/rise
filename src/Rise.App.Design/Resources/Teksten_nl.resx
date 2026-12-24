@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+
+  <!-- Nederlands is de eerste taal. Voor elke sleutel hier staat dezelfde sleutel in Teksten_en.resx, met dezelfde plaatsen {0}, {1}. -->
+
+  <!-- Schil en algemeen -->
+  <data name="Shell_SlaOver" xml:space="preserve"><value>Ga naar de inhoud</value></data>
+  <data name="Shell_Merk_Label" xml:space="preserve"><value>RISE, naar de agenda</value></data>
+  <data name="Shell_Nav_Label" xml:space="preserve"><value>Hoofdnavigatie</value></data>
+  <data name="Nav_Agenda" xml:space="preserve"><value>Agenda</value></data>
+  <data name="Nav_Ontwerp" xml:space="preserve"><value>Ontwerp</value></data>
+  <data name="NietGevonden_Kop" xml:space="preserve"><value>Niet gevonden</value></data>
+  <data name="NietGevonden_Tekst" xml:space="preserve"><value>Deze pagina bestaat niet. Ga terug naar de {0}.</value></data>
+  <data name="NietGevonden_Link" xml:space="preserve"><value>agenda</value></data>
+  <data name="Taal_Nl" xml:space="preserve"><value>Nederlands</value></data>
+  <data name="Taal_En" xml:space="preserve"><value>English</value></data>
+  <data name="Lijst_Scheiding" xml:space="preserve"><value>, </value></data>
+  <data name="Lijst_Laatste" xml:space="preserve"><value> en </value></data>
+  <data name="Thema_Licht" xml:space="preserve"><value>Licht thema</value></data>
+  <data name="Thema_Donker" xml:space="preserve"><value>Donker thema</value></data>
+  <data name="Thema_NaarLicht_Label" xml:space="preserve"><value>Schakel over naar het lichte thema</value></data>
+  <data name="Thema_NaarDonker_Label" xml:space="preserve"><value>Schakel over naar het donkere thema</value></data>
+
+  <!-- De vijf uitkomsten van de statustaal -->
+  <data name="StatusTaal_OpDoel" xml:space="preserve"><value>Op doel</value></data>
+  <data name="StatusTaal_OnderDoel" xml:space="preserve"><value>Onder doel</value></data>
+  <data name="StatusTaal_NietGekwalificeerd" xml:space="preserve"><value>Niet gekwalificeerd</value></data>
+  <data name="StatusTaal_Onhaalbaar" xml:space="preserve"><value>Onhaalbaar</value></data>
+  <data name="StatusTaal_Onbekend" xml:space="preserve"><value>Onbekend</value></data>
+
+  <!-- Verwachtingsring -->
+  <data name="Ring_Beschrijving" xml:space="preserve"><value>Verwachting {0} procent, doel {1} procent, {2}</value></data>
+  <data name="Ring_Beschrijving_Raming" xml:space="preserve"><value>Verwachting {0} procent, doel {1} procent, {2}, raming</value></data>
+  <data name="Ring_GeenVerwachting" xml:space="preserve"><value>Geen verwachting: {0}</value></data>
+  <data name="Ring_Raming" xml:space="preserve"><value>% (raming)</value></data>
+
+  <!-- Bewijs in drie lagen -->
+  <data name="Bewijs_Groep_Label" xml:space="preserve"><value>Bewijs in drie lagen</value></data>
+  <data name="Bewijs_Gereed" xml:space="preserve"><value>Bewezen gereed {0}</value></data>
+  <data name="Bewijs_NogNiet" xml:space="preserve"><value>Nog niet bewezen gereed</value></data>
+  <data name="BewijsLaagSoort_Netwerkproef" xml:space="preserve"><value>Proef per netwerk</value></data>
+  <data name="BewijsLaagSoort_BureaubladenKlaar" xml:space="preserve"><value>Bureaubladen klaar</value></data>
+  <data name="BewijsLaagSoort_KlaarVoorToegang" xml:space="preserve"><value>Klaar voor toegang</value></data>
+  <data name="BewijsToestandDto_Geldig" xml:space="preserve"><value>Geldig</value></data>
+  <data name="BewijsToestandDto_Verouderd" xml:space="preserve"><value>Bewijs verouderd</value></data>
+  <data name="BewijsToestandDto_Ontbreekt" xml:space="preserve"><value>Ontbreekt</value></data>
+
+  <!-- Vraag en aanbod per uur -->
+  <data name="Weer_Label" xml:space="preserve"><value>Vraag en aanbod per uur</value></data>
+  <data name="Weer_Legenda_Vraag" xml:space="preserve"><value>vraag</value></data>
+  <data name="Weer_Legenda_Voorwaardelijk" xml:space="preserve"><value>voorwaardelijk aanbod</value></data>
+  <data name="Weer_Legenda_Tekort" xml:space="preserve"><value>tekort: vraag boven aanbod in een soort plekken</value></data>
+  <data name="Weer_ToonTabel" xml:space="preserve"><value>Toon als tabel</value></data>
+  <data name="Weer_Kolom_Uur" xml:space="preserve"><value>Uur</value></data>
+  <data name="Weer_Kolom_Vraag" xml:space="preserve"><value>Vraag</value></data>
+  <data name="Weer_Kolom_Voorwaardelijk" xml:space="preserve"><value>Voorwaardelijk aanbod</value></data>
+  <data name="Weer_Kolom_Tekort" xml:space="preserve"><value>Tekort</value></data>
+
+  <!-- Wat aanbod betekent hangt af van de soort plekken: netwerken, de GPU-pool, of allebei -->
+  <data name="Aanbod_Kop_ZonderGpu" xml:space="preserve"><value>Aanbod op bewezen netwerken</value></data>
+  <data name="Aanbod_Kop_MetGpu" xml:space="preserve"><value>Boekbare GPU-plekken</value></data>
+  <data name="Aanbod_Kop_Alles" xml:space="preserve"><value>Aanbod: bewezen netwerken en GPU-pool</value></data>
+  <data name="Aanbod_Legenda_ZonderGpu" xml:space="preserve"><value>aanbod op bewezen netwerken</value></data>
+  <data name="Aanbod_Legenda_MetGpu" xml:space="preserve"><value>boekbare GPU-plekken (pool, zonder buffer)</value></data>
+  <data name="Aanbod_Legenda_Alles" xml:space="preserve"><value>aanbod: bewezen netwerken en GPU-pool</value></data>
+
+  <!-- Leeftijd van een live waarde -->
+  <data name="Leeftijd_Onbekend" xml:space="preserve"><value>Onbekend: geen verse gegevens. Laatste waarde van {0}.</value></data>
+  <data name="Leeftijd_Bijgewerkt" xml:space="preserve"><value>bijgewerkt {0} (± {1} min oud)</value></data>
+
+  <!-- Agenda: kop, keuze en meldingen -->
+  <data name="Agenda_Titel" xml:space="preserve"><value>Agenda · RISE</value></data>
+  <data name="Agenda_Kop" xml:space="preserve"><value>Agenda</value></data>
+  <data name="Agenda_Kop_Datum" xml:space="preserve"><value>Agenda · {0}</value></data>
+  <data name="Agenda_Soort_Label" xml:space="preserve"><value>Soort plekken</value></data>
+  <data name="Agenda_Laden" xml:space="preserve"><value>De agenda wordt geladen…</value></data>
+  <data name="Agenda_GeenGegevens" xml:space="preserve"><value>Er zijn nog geen gegevens van de engine.</value></data>
+  <data name="Agenda_Onbekend_GeenGetal" xml:space="preserve"><value>Er staat geen getal: liever niets dan een verkeerd getal.</value></data>
+  <data name="Agenda_Verouderd_Melding" xml:space="preserve"><value>Geen verse gegevens van de engine. De getallen zijn weggehaald; de laatste waarde is van {0}.</value></data>
+  <data name="Melding_Kop_NietIngelogd" xml:space="preserve"><value>Aanmelden nodig</value></data>
+  <data name="Melding_Kop_GeenToegang" xml:space="preserve"><value>Geen toegang</value></data>
+  <data name="Melding_Kop_Verversen" xml:space="preserve"><value>Verversen lukt niet</value></data>
+  <data name="AgendaUitkomst_NietIngelogd" xml:space="preserve"><value>Meld je aan met je account van de eigen organisatie.</value></data>
+  <data name="AgendaUitkomst_GeenToegang" xml:space="preserve"><value>Je hebt hiervoor geen rol. Vraag het aan Security en privacy.</value></data>
+  <data name="AgendaUitkomst_TeVeelVerzoeken" xml:space="preserve"><value>Te veel verzoeken. Probeer het over een paar seconden opnieuw.</value></data>
+  <data name="AgendaUitkomst_GeenGegevens" xml:space="preserve"><value>Er zijn geen gegevens van de engine beschikbaar.</value></data>
+  <data name="AgendaUitkomst_Fout" xml:space="preserve"><value>De server is niet bereikbaar of gaf een onverwacht antwoord. Probeer het zo opnieuw.</value></data>
+  <data name="AgendaUitkomst_Onverwacht" xml:space="preserve"><value>De agenda kon niet worden ververst. Probeer het zo opnieuw.</value></data>
+  <data name="OnbekendReden_SchemaversieOnbekend" xml:space="preserve"><value>De schemaversie van de engine ({0}) is niet bekend.</value></data>
+
+  <!-- Agenda: de vier kaarten -->
+  <data name="Kpi_Vraag_Label" xml:space="preserve"><value>Vraag, {0} tot {1}</value></data>
+  <data name="Kpi_Beschikbaar_Label" xml:space="preserve"><value>Nu beschikbaar</value></data>
+  <data name="Kpi_Voorwaardelijk_Label" xml:space="preserve"><value>Voorwaardelijk</value></data>
+  <data name="Kpi_Onbekend_Toelichting" xml:space="preserve"><value>geen verse gegevens</value></data>
+  <data name="Kpi_Vraag_GeenExamens" xml:space="preserve"><value>Geen examens in dit venster.</value></data>
+  <data name="Kpi_Aanbod_Geen" xml:space="preserve"><value>Geen bewezen netwerken.</value></data>
+  <data name="Kpi_Aanbod_Gpu" xml:space="preserve"><value>GPU zonder buffer {0}</value></data>
+  <data name="Kpi_Beschikbaar_VrijMetTekort" xml:space="preserve"><value>vrij in een soort plekken; tekort van {0} in een andere soort</value></data>
+  <data name="Kpi_Beschikbaar_Vrij" xml:space="preserve"><value>vrij naast de geplande vraag</value></data>
+  <data name="Kpi_Beschikbaar_Tekort" xml:space="preserve"><value>de vraag is groter dan het aanbod</value></data>
+  <data name="Kpi_Beschikbaar_Precies" xml:space="preserve"><value>het aanbod is precies nodig</value></data>
+  <data name="Voorwaardelijk_Geen" xml:space="preserve"><value>Geen voorwaardelijk aanbod.</value></data>
+  <data name="Voorwaardelijk_Zin" xml:space="preserve"><value>Naar schatting {0} beschikbaar als {1}</value></data>
+  <data name="Voorwaardelijk_Voegwoord" xml:space="preserve"><value> én </value></data>
+  <data name="Voorwaarde_AangewezenEnBewezen" xml:space="preserve"><value>{0} is aangewezen en bewezen</value></data>
+  <data name="Voorwaarde_Aangewezen" xml:space="preserve"><value>{0} is aangewezen</value></data>
+  <data name="Voorwaarde_Bewezen" xml:space="preserve"><value>{0} is bewezen</value></data>
+  <data name="Voorwaarde_Quotum_Netwerk" xml:space="preserve"><value>het quotum van {0} met minstens {1} vCPU is verhoogd</value></data>
+  <data name="Voorwaarde_Quotum" xml:space="preserve"><value>het quotum met minstens {0} vCPU is verhoogd</value></data>
+
+  <!-- Agenda: de panelen -->
+  <data name="ProfielFilter_ZonderGpu" xml:space="preserve"><value>Zonder GPU</value></data>
+  <data name="ProfielFilter_MetGpu" xml:space="preserve"><value>Met GPU</value></data>
+  <data name="ProfielFilter_Alles" xml:space="preserve"><value>Alles</value></data>
+  <data name="Profiel_Naam_ZonderGpu" xml:space="preserve"><value>profiel zonder GPU</value></data>
+  <data name="Profiel_Naam_MetGpu" xml:space="preserve"><value>met GPU</value></data>
+  <data name="Profiel_Naam_Alles" xml:space="preserve"><value>alle profielen</value></data>
+  <data name="Paneel_Weer_Kop" xml:space="preserve"><value>Vraag en aanbod per uur {0}</value></data>
+  <data name="Paneel_Weer_Toelichting" xml:space="preserve"><value>Aanbod is wat binnen het bouwvenster aangeboden kan worden. Gearceerd is voorwaardelijk aanbod: dat bestaat pas als aan de voorwaarden onder Voorwaardelijk is voldaan.</value></data>
+  <data name="Paneel_Beperking_Kop" xml:space="preserve"><value>Bindende beperking</value></data>
+  <data name="Beperking_Geen" xml:space="preserve"><value>Er is geen bewezen netwerk: er is geen aanbod.</value></data>
+  <data name="Beperking_Gpu" xml:space="preserve"><value>Voor GPU-plekken bepaalt de pool het aanbod, niet een netwerk.</value></data>
+  <data name="Beperking_Zin" xml:space="preserve"><value>{0} in Netwerk {1}. {1} levert {2} van de {3}</value></data>
+  <data name="Beperking_Onbekend" xml:space="preserve"><value>onbekend</value></data>
+  <data name="BeperkingsFactor_Adressen" xml:space="preserve"><value>adressen</value></data>
+  <data name="BeperkingsFactor_Quotum" xml:space="preserve"><value>quotum</value></data>
+  <data name="BeperkingsFactor_Uitrolsnelheid" xml:space="preserve"><value>uitrolsnelheid</value></data>
+  <data name="Paneel_Profiel_Kop" xml:space="preserve"><value>Per examenprofiel, {0} {1} tot {2}</value></data>
+  <data name="Profiel_Tabel_Caption" xml:space="preserve"><value>Vraag per examenprofiel</value></data>
+  <data name="Profiel_ZonderGpuSamen" xml:space="preserve"><value>Zonder GPU samen</value></data>
+  <data name="Profiel_MetGpu_Naam" xml:space="preserve"><value>{0} (met GPU)</value></data>
+  <data name="Profiel_NogTePlannen" xml:space="preserve"><value>GPU-plekken beschikbaar om te plannen</value></data>
+  <data name="Profiel_Gpu_VanCapaciteit" xml:space="preserve"><value>{0} van {1}</value></data>
+  <data name="Profiel_Toelichting" xml:space="preserve"><value>Plekken zijn niet uitwisselbaar: een GPU-plek, een licentie en een vrij adres tellen apart.</value></data>
+  <data name="Profiel_Buffer" xml:space="preserve"><value>Gereserveerde GPU-buffer: {0} (niet boekbaar voor een ander examen).</value></data>
+  <data name="Voetnoten_Label" xml:space="preserve"><value>Toelichting</value></data>
+  <data name="Voetnoot_1" xml:space="preserve"><value>Aanbod op bewezen netwerken is wat binnen het bouwvenster gebouwd kan worden met de aangewezen en bewezen netwerken, het quotum en de vrije adressen. De proef per netwerk bewijst het pad en de scheiding, niet de capaciteit: het aanbod wordt berekend uit quotum, vrije adressen en eerdere uitrolsnelheid, en blijft een raming.</value></data>
+  <data name="Voetnoot_1_Gpu" xml:space="preserve"><value>GPU-plekken komen uit de pool van het examenprofiel, niet uit een netwerk. De gereserveerde buffer telt niet mee als boekbaar.</value></data>
+  <data name="Voetnoot_2" xml:space="preserve"><value>Voorwaardelijk aanbod telt nooit mee in "nu beschikbaar". Het bestaat pas als aan de genoemde voorwaarden is voldaan.</value></data>
+  <data name="Voetnoot_3" xml:space="preserve"><value>Vraag en aanbod per uur. Oranje betekent: er is een tekort in een soort plekken; een overschot in een andere soort plekken dekt dat niet.</value></data>
+  <data name="Voetnoot_4" xml:space="preserve"><value>De bindende beperking zegt in één zin wat het aanbod nu bepaalt, in het uur waarin het aanbod het kleinst is.</value></data>
+  <data name="Voetnoot_5" xml:space="preserve"><value>Aanbod en vraag zijn per profiel, niet één totaal: GPU, licenties en adressen kunnen elk zelfstandig knellen. Over licenties zegt deze agenda niets: de feed geeft er geen aantallen van.</value></data>
+
+  <!-- Voorwaarden van een examen (nog geen scherm; het contract kent ze al) -->
+  <data name="VoorwaardeSoort_NetwerkAangewezen" xml:space="preserve"><value>Netwerk {0} aangewezen</value></data>
+  <data name="VoorwaardeSoort_NetwerkBewezen" xml:space="preserve"><value>Netwerk {0} bewezen</value></data>
+  <data name="VoorwaardeSoort_ImageGoedgekeurd" xml:space="preserve"><value>Imageversie goedgekeurd</value></data>
+  <data name="VoorwaardeSoort_LicentieOpgegeven" xml:space="preserve"><value>Licentie {0} opgegeven</value></data>
+  <data name="VoorwaardeSoort_GpuBeschikbaar" xml:space="preserve"><value>GPU-plekken beschikbaar</value></data>
+  <data name="VoorwaardeSoort_QuotumGemeten" xml:space="preserve"><value>Quotum {0} gemeten</value></data>
+
+  <!-- Ontwerp -->
+  <data name="Ontwerp_Titel" xml:space="preserve"><value>Ontwerp · RISE</value></data>
+  <data name="Ontwerp_Kop" xml:space="preserve"><value>Ontwerp</value></data>
+  <data name="Ontwerp_Inleiding" xml:space="preserve"><value>De bouwstenen van RISE zoals de app ze gebruikt: vijf uitkomsten (nooit groen), de ring die negens telt, bewijs in drie lagen en de leeftijd van een live waarde. Groen komt alleen voor bij bewijs.</value></data>
+  <data name="Ontwerp_Uitkomsten_Kop" xml:space="preserve"><value>Vijf uitkomsten</value></data>
+  <data name="Ontwerp_Ring_Kop" xml:space="preserve"><value>Verwachtingsring</value></data>
+  <data name="Ontwerp_Ring_Toelichting" xml:space="preserve"><value>De ring vult met het aantal negens: (negens − 1) / 3. Het streepje is het doel. Een getal staat er alleen bij {0} en {1}, en blijft een raming.</value></data>
+  <data name="Ontwerp_Leeftijd_Kop" xml:space="preserve"><value>Leeftijd van een live waarde</value></data>
+  <data name="Ontwerp_Live_Kop" xml:space="preserve"><value>Verwachtingen uit de proefdata van de engine</value></data>
+  <data name="Ontwerp_Live_Toelichting" xml:space="preserve"><value>Elke vijf seconden opnieuw gelezen. Zijn de gegevens van de engine ouder dan twee minuten, dan staat er {0} en geen getal.</value></data>
+  <data name="Ontwerp_Laden" xml:space="preserve"><value>De verwachtingen worden geladen…</value></data>
+  <data name="Ontwerp_GeenVerwachtingen" xml:space="preserve"><value>Er zijn geen verwachtingen beschikbaar.</value></data>
+</root>

@@ -32,10 +32,9 @@ public sealed class EngineFeedContractTests
 
     private static string GenereerSchema()
     {
-        // Het contract eist echte getallen; de lezer in de app accepteert ruimer, het schema is de afspraak.
-        var strikt = new JsonSerializerOptions(RiseJson.Opties) { NumberHandling = JsonNumberHandling.Strict };
+        // Het contract eist echte getallen en de lezer van de feed doet dat ook: het schema komt uit dezelfde opties.
         var schema = JsonSchemaExporter.GetJsonSchemaAsNode(
-            strikt,
+            RiseJson.FeedOpties,
             typeof(EngineFeed),
             new JsonSchemaExporterOptions
             {
@@ -91,7 +90,7 @@ public sealed class EngineFeedContractTests
     [TestMethod]
     public void De_voorbeeldfeed_heeft_alleen_velden_die_het_contract_kent()
     {
-        var strikt = new JsonSerializerOptions(RiseJson.Opties) { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
+        var strikt = new JsonSerializerOptions(RiseJson.FeedOpties) { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
         using var stroom = File.OpenRead(Path.Combine(AppContext.BaseDirectory, "Fixtures", "engine-feed-v1.json"));
 
         var feed = JsonSerializer.Deserialize<EngineFeed>(stroom, strikt);
@@ -130,9 +129,66 @@ public sealed class EngineFeedContractTests
     [TestMethod]
     public void Een_onbekend_veld_in_de_feed_valt_op()
     {
-        var strikt = new JsonSerializerOptions(RiseJson.Opties) { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
+        var strikt = new JsonSerializerOptions(RiseJson.FeedOpties) { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
         const string json = """{"schemaVersion":1,"generatedAt":"2026-12-31T11:02:10+01:00","profiles":[],"exams":[],"networks":[],"gpuPools":[],"extra":1}""";
 
         Assert.ThrowsExactly<JsonException>(() => JsonSerializer.Deserialize<EngineFeed>(json, strikt));
+    }
+
+    // Eén netwerk en één examen, waarvan de waarden te vervangen zijn: zo staat bij elk geval precies één afwijking.
+    private static string Feed(string beperktDoor = "[\"Adressen\"]", string toestand = "\"InOrde\"", string soort = "\"ImageGoedgekeurd\"", string plekken = "126") => $$"""
+        {"schemaVersion":1,"generatedAt":"2026-12-31T11:02:10+01:00","profiles":[],
+         "exams":[{"id":"e","profielId":"p","naam":"Examen","dag":"2027-01-14","start":"09:00","einde":"12:00","plekken":{{plekken}},"kans":0.99,"doel":0.995,
+                   "voorwaarden":[{"soort":{{soort}},"toestand":{{toestand}}}]}],
+         "networks":[{"id":"n","naam":"West","aangewezen":true,"bewijsGeldig":true,"beperktDoor":{{beperktDoor}},"quotumTekortVcpu":0,"aanbod":[]}],
+         "gpuPools":[]}
+        """;
+
+    private static string ZonderVeld(string json, string lijst, string veld)
+    {
+        var knoop = JsonNode.Parse(json)!;
+        ((JsonObject)knoop[lijst]!.AsArray()[0]!).Remove(veld);
+        return knoop.ToJsonString();
+    }
+
+    [TestMethod]
+    public void De_feedlezer_neemt_een_feed_aan_die_het_schema_volgt()
+    {
+        var feed = JsonSerializer.Deserialize<EngineFeed>(Feed(), RiseJson.FeedOpties);
+
+        Assert.IsNotNull(feed);
+        CollectionAssert.AreEqual(new[] { BeperkingsFactor.Adressen }, feed.Networks.Single().BeperktDoor.ToArray());
+        Assert.AreEqual(FeedVoorwaardeToestand.InOrde, feed.Exams.Single().Voorwaarden.Single().Toestand);
+    }
+
+    [TestMethod]
+    [DataRow("[7]", "\"InOrde\"", "\"ImageGoedgekeurd\"", "126", DisplayName = "getal voor een beperkende factor")]
+    [DataRow("[\"7\"]", "\"InOrde\"", "\"ImageGoedgekeurd\"", "126", DisplayName = "getal als tekst voor een beperkende factor")]
+    [DataRow("[\"Onbekend\"]", "\"InOrde\"", "\"ImageGoedgekeurd\"", "126", DisplayName = "onbekende beperkende factor")]
+    [DataRow("null", "\"InOrde\"", "\"ImageGoedgekeurd\"", "126", DisplayName = "lege lijst van beperkende factoren")]
+    [DataRow("[null]", "\"InOrde\"", "\"ImageGoedgekeurd\"", "126", DisplayName = "leeg element in de lijst")]
+    [DataRow("[\"Adressen\"]", "99", "\"ImageGoedgekeurd\"", "126", DisplayName = "getal voor de toestand van een voorwaarde")]
+    [DataRow("[\"Adressen\"]", "\"Bestaatniet\"", "\"ImageGoedgekeurd\"", "126", DisplayName = "onbekende toestand")]
+    [DataRow("[\"Adressen\"]", "\"InOrde\"", "1", "126", DisplayName = "getal voor de soort van een voorwaarde")]
+    [DataRow("[\"Adressen\"]", "\"InOrde\"", "\"ImageGoedgekeurd\"", "\"126\"", DisplayName = "getal als tekst")]
+    public void De_feedlezer_weigert_een_waarde_die_het_schema_verbiedt_in_plaats_van_hem_te_raden(string beperktDoor, string toestand, string soort, string plekken)
+    {
+        var json = Feed(beperktDoor, toestand, soort, plekken);
+        Assert.AreNotEqual(Feed(), json, "De proef wijkt niet af van een geldige feed.");
+
+        Assert.ThrowsExactly<JsonException>(() => JsonSerializer.Deserialize<EngineFeed>(json, RiseJson.FeedOpties));
+    }
+
+    [TestMethod]
+    [DataRow("networks", "beperktDoor")]
+    [DataRow("networks", "aanbod")]
+    [DataRow("exams", "voorwaarden")]
+    [DataRow("exams", "kans")]
+    public void De_feedlezer_weigert_een_feed_waar_een_verplicht_veld_ontbreekt(string lijst, string veld)
+    {
+        var json = ZonderVeld(Feed(), lijst, veld);
+        Assert.IsFalse(json.Contains($"\"{veld}\"", StringComparison.Ordinal), "Het veld is niet weggehaald.");
+
+        Assert.ThrowsExactly<JsonException>(() => JsonSerializer.Deserialize<EngineFeed>(json, RiseJson.FeedOpties));
     }
 }

@@ -28,7 +28,9 @@ public sealed record AgendaDto(
 
 public sealed record ExamenVraagDto(string Naam, int Plekken);
 
-public sealed record AgendaAntwoordDto(bool Bekend, string? Reden, AgendaDto? Agenda);
+/// <param name="Reden">Alleen als de agenda onbekend is; een code, geen tekst.</param>
+/// <param name="SchemaVersie">De schemaversie van de feed die de app niet kent, bij <see cref="OnbekendReden.SchemaversieOnbekend"/>.</param>
+public sealed record AgendaAntwoordDto(bool Bekend, OnbekendReden? Reden, AgendaDto? Agenda, int? SchemaVersie = null);
 
 /// <param name="Totaal">Het voorwaardelijke aanbod dat het hele venster geldt (het minimum over de uren).</param>
 /// <param name="VrijNaVoorwaarden">Wat er vrij zou zijn als aan alle voorwaarden van alle netwerken in de lijst is voldaan.</param>
@@ -49,7 +51,7 @@ public sealed record UurPuntDto(int Uur, int Vraag, int Aanbod, int Voorwaardeli
 
 public sealed record BeperkingDto(
     string? Netwerk,
-    string? BeperktDoor,
+    IReadOnlyList<BeperkingsFactor> BeperktDoor,
     int Bijdrage,
     int Totaal,
     IReadOnlyList<NetwerkBijdrageDto> Netwerken);
@@ -71,7 +73,7 @@ public sealed record VerwachtingDto(
     bool Raming,
     IReadOnlyList<VoorwaardeDto> Voorwaarden);
 
-public sealed record VoorwaardeDto(string Naam, string Toestand);
+public sealed record VoorwaardeDto(VoorwaardeSoort Soort, FeedVoorwaardeToestand Toestand, string? Onderwerp = null);
 
 public enum BewijsToestandDto
 {
@@ -80,8 +82,8 @@ public enum BewijsToestandDto
     Ontbreekt = 2,
 }
 
-public sealed record BewijsLaagDto(string Naam, BewijsToestandDto Toestand, DateTimeOffset? Tijdstip);
+public sealed record BewijsLaagDto(BewijsLaagSoort Laag, BewijsToestandDto Toestand, DateTimeOffset? Tijdstip);
 
 public sealed record BewijsDto(IReadOnlyList<BewijsLaagDto> Lagen, bool BewezenGereed, DateTimeOffset? GereedSinds);
 
-public sealed record HealthDto(string Status);
+public sealed record HealthDto(GezondheidStatus Status);

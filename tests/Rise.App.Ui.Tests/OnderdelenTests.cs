@@ -161,9 +161,9 @@ public sealed class BewijsPoortTests : UiTestBasis
     {
         var bewijs = new BewijsDto(
             [
-                new BewijsLaagDto("Proef per netwerk", BewijsToestandDto.Geldig, Moment.AddMinutes(-40)),
-                new BewijsLaagDto("Bureaubladen klaar", BewijsToestandDto.Geldig, Moment.AddMinutes(-6)),
-                new BewijsLaagDto("Klaar voor toegang", BewijsToestandDto.Geldig, Moment),
+                new BewijsLaagDto(BewijsLaagSoort.Netwerkproef, BewijsToestandDto.Geldig, Moment.AddMinutes(-40)),
+                new BewijsLaagDto(BewijsLaagSoort.BureaubladenKlaar, BewijsToestandDto.Geldig, Moment.AddMinutes(-6)),
+                new BewijsLaagDto(BewijsLaagSoort.KlaarVoorToegang, BewijsToestandDto.Geldig, Moment),
             ],
             true,
             Moment);
@@ -180,9 +180,9 @@ public sealed class BewijsPoortTests : UiTestBasis
     {
         var bewijs = new BewijsDto(
             [
-                new BewijsLaagDto("Proef per netwerk", BewijsToestandDto.Geldig, Moment.AddMinutes(-40)),
-                new BewijsLaagDto("Bureaubladen klaar", BewijsToestandDto.Verouderd, Moment.AddMinutes(-90)),
-                new BewijsLaagDto("Klaar voor toegang", BewijsToestandDto.Ontbreekt, null),
+                new BewijsLaagDto(BewijsLaagSoort.Netwerkproef, BewijsToestandDto.Geldig, Moment.AddMinutes(-40)),
+                new BewijsLaagDto(BewijsLaagSoort.BureaubladenKlaar, BewijsToestandDto.Verouderd, Moment.AddMinutes(-90)),
+                new BewijsLaagDto(BewijsLaagSoort.KlaarVoorToegang, BewijsToestandDto.Ontbreekt, null),
             ],
             false,
             null);
@@ -200,7 +200,7 @@ public sealed class BewijsPoortTests : UiTestBasis
     [TestMethod]
     public void Bewezen_zonder_tijdstip_telt_niet_als_bewijs()
     {
-        var bewijs = new BewijsDto([new BewijsLaagDto("Proef per netwerk", BewijsToestandDto.Geldig, Moment)], true, null);
+        var bewijs = new BewijsDto([new BewijsLaagDto(BewijsLaagSoort.Netwerkproef, BewijsToestandDto.Geldig, Moment)], true, null);
 
         var cut = Render<BewijsPoort>(p => p.Add(x => x.Bewijs, bewijs));
 
@@ -344,8 +344,11 @@ public sealed class CapaciteitsweerTests : UiTestBasis
 }
 
 [TestClass]
-public sealed class NlTests
+public sealed class OpmaakTests
 {
+    private static readonly Opmaak Nl = new(Taal.Nl);
+    private static readonly Opmaak En = new(Taal.En);
+
     [TestMethod]
     public void Datums_en_tijden_zijn_nederlands_en_van_24_uur()
     {
@@ -366,5 +369,37 @@ public sealed class NlTests
         Assert.AreEqual("1.234", Nl.Aantal(1234));
         Assert.AreEqual("882", Nl.Aantal(882));
         Assert.AreEqual("1.000.000", Nl.Aantal(1_000_000));
+    }
+
+    [TestMethod]
+    public void Engelse_datums_hebben_engelse_woorden_en_de_tijd_blijft_van_24_uur()
+    {
+        Assert.AreEqual("Thursday 14 January", En.Datum(new DateOnly(2027, 1, 14)));
+        Assert.AreEqual("Thu 14 Jan", En.DatumKort(new DateOnly(2027, 1, 14)));
+        Assert.AreEqual("13:05", En.Tijd(new TimeOnly(13, 5)));
+        Assert.AreEqual("08:52:10", En.Tijd(new DateTimeOffset(2027, 1, 14, 8, 52, 10, TimeSpan.FromHours(1))));
+    }
+
+    [TestMethod]
+    public void Engelse_getallen_hebben_een_punt_en_duizendtallen_een_komma()
+    {
+        Assert.AreEqual("99.6", En.Procent(0.996));
+        Assert.AreEqual("0.5", En.Getal(0.5, 1));
+        Assert.AreEqual("1,234", En.Aantal(1234));
+        Assert.AreEqual("882", En.Aantal(882));
+        Assert.AreEqual("1,000,000", En.Aantal(1_000_000));
+    }
+
+    [TestMethod]
+    public void Elke_dag_en_maand_heeft_een_eigen_naam_in_beide_talen()
+    {
+        foreach (var opmaak in new[] { Nl, En })
+        {
+            var dagen = Enumerable.Range(0, 7).Select(i => opmaak.Datum(new DateOnly(2027, 1, 10).AddDays(i))).Select(d => d.Split(' ')[0]).Distinct().Count();
+            var maanden = Enumerable.Range(1, 12).Select(m => opmaak.Datum(new DateOnly(2027, m, 1)).Split(' ')[2]).Distinct().Count();
+
+            Assert.AreEqual(7, dagen);
+            Assert.AreEqual(12, maanden);
+        }
     }
 }

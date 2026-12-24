@@ -104,9 +104,9 @@ public static class BewijsBeoordelaar
             [.. beoordeling.Lagen.Select(l => new BewijsLaagDto(
                 l.Laag switch
                 {
-                    BewijsLaag.Netwerkproef => "Proef per netwerk",
-                    BewijsLaag.BureaubladenKlaar => "Bureaubladen klaar",
-                    _ => "Klaar voor toegang",
+                    BewijsLaag.Netwerkproef => BewijsLaagSoort.Netwerkproef,
+                    BewijsLaag.BureaubladenKlaar => BewijsLaagSoort.BureaubladenKlaar,
+                    _ => BewijsLaagSoort.KlaarVoorToegang,
                 },
                 l.Toestand switch
                 {

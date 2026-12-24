@@ -57,10 +57,10 @@ Rond de engine komt een webapp om examens te plannen, te volgen en te beheren. D
 
 | Map | Inhoud |
 |---|---|
-| `src\Rise.App.Contracts` | De afspraken met de engine en de browser: de feed van schemaversie 1 (met `schemas\engine-feed-v1.schema.json`, door een test vergeleken met de code) en de antwoorden van de API. |
+| `src\Rise.App.Contracts` | De afspraken met de engine en de browser: de feed van schemaversie 1 (met `schemas\engine-feed-v1.schema.json`, door een test vergeleken met de code) en de antwoorden van de API. De app leest de feed streng: een ontbrekend verplicht veld, een getal of een onbekende code waar een code hoort geeft "geen gegevens" in plaats van een gok. |
 | `src\Rise.App.Domain` | De rekenkern zonder Azure: de agenda, de negens van de verwachtingsring, de statustaal, het bewijs in drie lagen en het tijdsbudget van een besluit. |
 | `src\Rise.App.Api` | De eindpunten als gewone C#: beleid per eindpunt, snelheidsbegrenzing, beveiligingskoppen en ETag. Nog geen host. |
-| `src\Rise.App.Design` | Fluent UI Blazor-componenten van RISE: statuslabel, verwachtingsring, bewijspoort, capaciteitsweer en de leeftijd van een live waarde. |
+| `src\Rise.App.Design` | Fluent UI Blazor-componenten van RISE: statuslabel, verwachtingsring, bewijspoort, capaciteitsweer, de leeftijd van een live waarde en de taalknop. Ook de taalbestanden (`Resources`) en de opmaak van datums en getallen per taal. |
 | `src\Rise.App.Web` | De Blazor WebAssembly-app met de pagina's Agenda en Ontwerp. |
 | `src\Rise.App.Host.Dev` | Alleen voor ontwikkeling: speelt de feed na, bedient de API en serveert de app op `http://127.0.0.1:5088`. Hij heeft een vaste ontwikkelaar en een kop om rollen te kiezen, dus nooit buiten je eigen machine bereikbaar maken. |
 
@@ -73,9 +73,11 @@ dotnet format Rise.App.sln --verify-no-changes
 dotnet run --project src\Rise.App.Host.Dev
 ```
 
+Taal. De app spreekt Nederlands (de eerste taal) en Engels. Elke tekst staat onder een sleutel in `src\Rise.App.Design\Resources\Teksten_nl.resx` en `Teksten_en.resx`; een getal, tijd of naam in een zin komt als argument ({0}, {1}) en wordt eerst opgemaakt met `Opmaak` (komma of punt, tijden van 24 uur). De gekozen taal staat in de opslag van de browser (`rise.taal`) en geldt vanaf het starten van de pagina: de knop in de kop bewaart de keuze en laadt de pagina opnieuw. Zonder keuze geldt Nederlands. Kan de browser de keuze niet bewaren (de opslag is geblokkeerd), dan gaat de taal mee in het adres (`?taal=en`) en geldt ze voor die pagina. De contracten (de feed van de engine en de antwoorden van de API) dragen codes en namen, nooit tekst om te tonen. De eigen teksten van Fluent UI (zoals het label van de sluitknop van een melding) staan in `Fluent_nl.resx`. Tests bewaken dat de twee taalbestanden bij elkaar passen, dat elke sleutel gebruikt wordt en bestaat, dat een scherm geen vaste tekst heeft en dat een contract geen tekst draagt.
+
 Wat nog niet af is:
 
-- De UI-teksten staan in het Nederlands in de componenten. Resourcebestanden met Nederlands en Engels ontbreken nog.
+- Een taal per instelling of per gebruiker (uit Entra) en woorden die een instelling zelf aanpast ("groep", "plek"). De taal volgt nu alleen de keuze in de browser.
 - De engine publiceert de feed nog niet. Het schema is een voorstel aan de engine; zolang de engine het niet levert, speelt de ontwikkelhost een bestand na. Tijden in de feed dragen de offset van de organisatie; de app toont ze zoals ze zijn.
 - De aanmelding met Entra, de opslag, de Functions-host en de schrijfacties bestaan niet. De app heeft daarom geen enkel recht in Azure nodig.
 - De grootte en de starttijd van de webapp zijn alleen op de ontwikkelmachine gemeten, via localhost. Het zijn geen beloftes voor productie.

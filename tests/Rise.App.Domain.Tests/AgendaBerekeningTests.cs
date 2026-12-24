@@ -31,7 +31,7 @@ public sealed class AgendaBerekeningTests
         var agenda = AgendaBerekening.Bereken(VoorbeeldFeed.Lees(), VoorbeeldFeed.Dag, VoorbeeldFeed.Van, VoorbeeldFeed.Tot, ProfielFilter.ZonderGpu);
 
         Assert.AreEqual("West", agenda.Beperking.Netwerk);
-        Assert.AreEqual("adressen en quotum", agenda.Beperking.BeperktDoor);
+        CollectionAssert.AreEqual(new[] { BeperkingsFactor.Adressen, BeperkingsFactor.Quotum }, agenda.Beperking.BeperktDoor.ToArray());
         Assert.AreEqual(380, agenda.Beperking.Bijdrage);
         Assert.AreEqual(720, agenda.Beperking.Totaal);
         CollectionAssert.AreEqual(new[] { "West", "Noord" }, agenda.Beperking.Netwerken.Select(n => n.Naam).ToArray());
