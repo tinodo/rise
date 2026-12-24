@@ -104,6 +104,99 @@ function Get-ProofRegionList {
     return $names
 }
 
+function Get-ProofImageRegions {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ConfigDirectory
+    )
+
+    # The regions the image session works in: every location and every target
+    # region in its configurations. The quota counts per region, so a proof
+    # that stays out of these regions can run next to an image run. A
+    # configuration that cannot be read fails the check: a region that is
+    # missed here could be starved by a proof.
+    if (-not (Test-Path -LiteralPath $ConfigDirectory -PathType Container)) {
+        throw 'De map met de image-configuraties ontbreekt; de regio''s van het image zijn niet vast te stellen.'
+    }
+    $found = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::Ordinal)
+    $add = {
+        param($Value)
+        $name = ([string] $Value).Trim().ToLowerInvariant()
+        if ($name -match '^[a-z]{4,30}[0-9]{0,2}$') {
+            [void] $found.Add($name)
+        }
+    }
+    $walk = $null
+    $walk = {
+        param($Node)
+        if ($null -eq $Node -or $Node -is [string]) {
+            return
+        }
+        if ($Node -is [System.Collections.IEnumerable] -and $Node -isnot [System.Collections.IDictionary]) {
+            foreach ($item in $Node) {
+                & $walk $item
+            }
+            return
+        }
+        if ($Node -isnot [pscustomobject]) {
+            return
+        }
+        foreach ($property in $Node.PSObject.Properties) {
+            if ($property.Name -ieq 'location' -and $property.Value -is [string]) {
+                & $add $property.Value
+            }
+            elseif ($property.Name -ieq 'targetRegions') {
+                foreach ($target in @($property.Value)) {
+                    $targetName = Get-ProofValue -InputObject $target -Name 'name'
+                    if ($targetName -is [string]) {
+                        & $add $targetName
+                    }
+                }
+            }
+            else {
+                & $walk $property.Value
+            }
+        }
+    }
+    foreach ($file in @(Get-ChildItem -LiteralPath $ConfigDirectory -Filter '*.json' -File -Recurse)) {
+        try {
+            $document = [System.IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json -Depth 50
+        }
+        catch {
+            throw "De image-configuratie $($file.Name) is geen geldige JSON; de regio's van het image zijn niet vast te stellen."
+        }
+        & $walk $document
+    }
+    if ($found.Count -eq 0) {
+        throw 'In de image-configuraties staat geen regio; de regio''s van het image zijn niet vast te stellen.'
+    }
+    return @($found)
+}
+
+function Assert-ProofRegionPartition {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string[]] $Regions,
+
+        [Parameter(Mandatory)]
+        [string[]] $ImageRegions,
+
+        [switch] $IncludeImageRegions
+    )
+
+    # Returns the regions that both lists name. A proof may use them only when a
+    # person asks for it with IncludeImageRegions; the workflow then waits in the
+    # queue of the image runs, so that nobody takes the quota of the other.
+    $overlap = @($Regions | Where-Object { $_ -in $ImageRegions } | Sort-Object -Unique)
+    if ($overlap.Count -gt 0 -and -not $IncludeImageRegions) {
+        throw ("De regio's {0} zijn van de image-sessie (ze staan in image/config). " +
+            'Laat ze weg, of zet include_image_regions aan: dan wacht de run in dezelfde wachtrij als de image-runs.') -f ($overlap -join ', ')
+    }
+    return $overlap
+}
+
 function Get-ProofLayout {
     [CmdletBinding()]
     param(
@@ -1710,6 +1803,7 @@ Export-ModuleMember -Function @(
     'Add-ProofCatalogExclusion',
     'Assert-ProofAccess',
     'Assert-ProofImageTrustedLaunch',
+    'Assert-ProofRegionPartition',
     'ConvertFrom-ProofPlan',
     'ConvertTo-ProofImageReference',
     'Format-ProofSummary',
@@ -1719,6 +1813,7 @@ Export-ModuleMember -Function @(
     'Get-ProofExpiredGroups',
     'Get-ProofFailureClass',
     'Get-ProofFailureReason',
+    'Get-ProofImageRegions',
     'Get-ProofLayout',
     'Get-ProofRegionList',
     'Get-ProofRunGroups',

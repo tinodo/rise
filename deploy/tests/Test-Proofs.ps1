@@ -808,8 +808,8 @@ Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goe
     Assert-Equal 1 ([regex]::Matches($text, '(?m)^\s+environment:')).Count 'alleen de Azure-job heeft een environment'
     Assert-Equal 1 ([regex]::Matches($text, '(?m)^      id-token: write$')).Count 'alleen de Azure-job meldt zich aan bij Azure'
     Assert-True -Condition ($text -match '(?m)^    needs: check$') -Message 'de Azure-job wacht op de controle zonder Azure'
-    Assert-True -Condition ($text -match '(?m)^  group: rise-azure$' -and $text -match 'cancel-in-progress: false') `
-        -Message 'de gedeelde wachtrij voor Azure'
+    Assert-True -Condition ($text -match '(?m)^  group: \$\{\{ inputs\.include_image_regions && ''rise-azure'' \|\| ''rise-azure-engine'' \}\}\s*$' -and $text -match 'cancel-in-progress: false') `
+        -Message 'een eigen wachtrij voor de engine, en de wachtrij van de image-runs alleen met include_image_regions'
     Assert-True -Condition ($text -match '(?m)^      id-token: write$') -Message 'OIDC op jobniveau'
     Assert-True -Condition ($text -notmatch '(?m)^permissions:\s*\r?\n(?:  .*\r?\n)*  id-token') `
         -Message 'geen id-token op workflowniveau'
@@ -844,6 +844,78 @@ Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goe
     Assert-True -Condition ($text -match '(?s)\n  check:.*Test-ProofImageInput.*\n  vm-creation:') `
         -Message 'het image wordt gecontroleerd in de job vóór de goedkeuring'
     Assert-True -Condition ($text -match '-Image \$env:RISE_PROOF_IMAGE') -Message 'het image gaat via een omgevingsvariabele naar de proef'
+}
+
+Invoke-RiseTest -Name 'Proof: de proef blijft uit de regio''s van het image tenzij iemand ze kiest, en de controle vóór de goedkeuring dwingt dat af' -Action {
+    $text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\.github\workflows\proof-vm-creation.yml'))
+    Assert-True -Condition ($text -match '(?s)\n      include_image_regions:\s*\r?\n.*?\n        default: false\s*\r?\n        type: boolean') `
+        -Message 'include_image_regions is een schakelaar die uit staat'
+    Assert-True -Condition ($text -match '(?s)\n  check:.*Get-ProofImageRegions.*Assert-ProofRegionPartition.*\n  vm-creation:') `
+        -Message 'de regio''s van het image worden gecontroleerd in de job vóór de goedkeuring'
+    Assert-True -Condition ($text -match '-IncludeImageRegions:\(\[bool\]::Parse\(\$env:RISE_PROOF_INCLUDE_IMAGE_REGIONS\)\)') `
+        -Message 'de schakelaar gaat via een omgevingsvariabele'
+    $imageRegions = @(Get-ProofImageRegions -ConfigDirectory (Join-Path $script:Repository 'image\config'))
+    Assert-True -Condition ($imageRegions -contains 'westeurope') -Message 'de regio van de smoke-configuratie staat erbij'
+    Assert-True -Condition ($text -match '(?s)\n      regions:\s*\r?\n.*?\n        default: (?<list>[a-z0-9,]+)\s*\r?\n') `
+        -Message 'regions heeft een standaardlijst'
+    $defaults = @(Get-ProofRegionList -Regions $Matches['list'])
+    Assert-Equal 0 @($defaults | Where-Object { $_ -in $imageRegions }).Count `
+        'de standaardlijst bevat geen regio van het image'
+    Assert-True -Condition ($defaults.Count -ge 2) -Message 'de standaardlijst heeft genoeg regio''s voor een verdeling'
+}
+
+Invoke-RiseTest -Name 'Proof: Get-ProofImageRegions leest elke locatie en doelregio uit de image-configuraties' -Action {
+    $directory = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-image-regions-' + [guid]::NewGuid().ToString('N'))
+    [void] [System.IO.Directory]::CreateDirectory((Join-Path $directory 'sub'))
+    try {
+        $one = '{ "galleries": [ { "location": "westeurope", "targetRegions": [ { "name": "westeurope" }, { "name": "northeurope", "replicaCount": 1 } ] } ], "other": { "location": "Europe/Amsterdam" } }'
+        $two = '{ "galleries": [ { "location": "swedencentral", "targetRegions": [ { "name": "swedencentral" } ] } ], "postBuild": { "location": 7, "name": "uksouth" } }'
+        [System.IO.File]::WriteAllText((Join-Path $directory 'one.json'), $one, $script:Utf8)
+        [System.IO.File]::WriteAllText((Join-Path $directory 'sub\two.json'), $two, $script:Utf8)
+        $regions = @(Get-ProofImageRegions -ConfigDirectory $directory)
+        Assert-Equal 'northeurope,swedencentral,westeurope' ($regions -join ',') `
+            'locaties en doelregio''s, zonder iets wat geen regio is of geen locatie of doelregio'
+
+        [System.IO.File]::WriteAllText((Join-Path $directory 'bad.json'), '{ geen json', $script:Utf8)
+        $thrown = $null
+        try { [void] (Get-ProofImageRegions -ConfigDirectory $directory) }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown -and $thrown -like '*bad.json*') `
+            -Message 'een configuratie die niet te lezen is, stopt de controle in plaats van een regio te missen'
+        Remove-Item -LiteralPath (Join-Path $directory 'bad.json') -Force
+
+        foreach ($file in @(Get-ChildItem -LiteralPath $directory -Filter '*.json' -File -Recurse)) {
+            Remove-Item -LiteralPath $file.FullName -Force
+        }
+        $thrown = $null
+        try { [void] (Get-ProofImageRegions -ConfigDirectory $directory) }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown) -Message 'zonder regio in de configuraties is er niets om op te vertrouwen'
+
+        $thrown = $null
+        try { [void] (Get-ProofImageRegions -ConfigDirectory (Join-Path $directory 'bestaat-niet')) }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown) -Message 'een ontbrekende map stopt de controle'
+    }
+    finally {
+        Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-RiseTest -Name 'Proof: Assert-ProofRegionPartition weigert een regio van het image zonder schakelaar en laat haar met schakelaar door' -Action {
+    $image = @('swedencentral', 'westeurope')
+    $overlap = @(Assert-ProofRegionPartition -Regions @('northeurope', 'uksouth') -ImageRegions $image)
+    Assert-Equal 0 $overlap.Count 'geen overlap, geen bezwaar'
+
+    $thrown = $null
+    try { [void] (Assert-ProofRegionPartition -Regions @('northeurope', 'westeurope') -ImageRegions $image) }
+    catch { $thrown = $_.Exception.Message }
+    Assert-True -Condition ($null -ne $thrown -and $thrown -like '*westeurope*' -and $thrown -like '*include_image_regions*') `
+        -Message 'een regio van het image zonder schakelaar wordt geweigerd, met de naam en de schakelaar in de melding'
+    Assert-True -Condition ($thrown -notlike '*northeurope*') -Message 'de melding noemt alleen de regio''s die botsen'
+
+    $overlap = @(Assert-ProofRegionPartition -Regions @('northeurope', 'westeurope') -ImageRegions $image -IncludeImageRegions)
+    Assert-Equal 'westeurope' ($overlap -join ',') 'met de schakelaar mag het, en de overlap wordt teruggegeven'
 }
 
 Invoke-RiseTest -Name 'Proof: Nederlandse tekst bevat de verboden woorden niet' -Action {
