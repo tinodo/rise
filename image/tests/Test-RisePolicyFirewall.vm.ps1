@@ -193,25 +193,97 @@ Invoke-ImageTest -Name 'Firewallregels: ongeldige regels en bestanden worden gew
     finally { Remove-TestWorkspace -Path $workspace }
 }
 
+Invoke-ImageTest -Name 'Firewallregels: een toestemming voor SYSTEM (localUser) is alleen voor base.json, met alleen die SDDL en zonder service of programma' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $system = 'D:(A;;CC;;;S-1-5-18)'
+        $head = '"name": "rise-sys", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "remoteAddresses": ["168.63.129.16"], "remotePorts": [80]'
+        $other = '"name": "rise-sys", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "remoteAddresses": ["203.0.113.9"], "remotePorts": [80]'
+        Write-RuleFile $workspace 'base.json' (New-RuleDocument @("{ $head, `"localUser`": `"$system`" }"))
+        $rules = @(Get-RiseFirewallRules -Directory $workspace)
+        Assert-Equal 1 $rules.Count 'een toestemming voor SYSTEM in base.json'
+        Assert-Equal $system $rules[0].localUser 'de SDDL van SYSTEM'
+        Assert-True ($null -eq $rules[0].service -and $null -eq $rules[0].program) 'geen service en geen programma'
+
+        $plan = @(Get-RiseFirewallPlan -Rules $rules)
+        $create = (Get-StepsOf $plan 'CreateRule')[0]
+        Assert-Equal $system $create.LocalUser 'het plan geeft de SDDL door'
+        Assert-True ($null -eq $create.Service -and $null -eq $create.Program) 'het plan heeft geen service en geen programma'
+        $text = @(Invoke-RiseFirewallPlan -Plan $plan)
+        Assert-True ($text[1].EndsWith('voor SYSTEM')) 'de tekst van het plan noemt SYSTEM'
+
+        $cases = @(
+            @{ n = 'een ander bestand dan base.json'; f = 'app.json'; r = "{ $other, `"localUser`": `"$system`" }"; p = 'alleen voor base\.json' },
+            @{ n = 'base.json in een map packs telt niet'; f = 'packs\base.json'; r = "{ $other, `"localUser`": `"$system`" }"; p = 'alleen voor base\.json' },
+            @{ n = 'een andere SDDL bij een toestemming'; f = 'base.json'; r = "{ $other, `"localUser`": `"D:(A;;CC;;;WD)`" }"; p = 'alleen de SDDL van SYSTEM.*blokregel' },
+            @{ n = 'dezelfde SDDL in kleine letters'; f = 'base.json'; r = "{ $other, `"localUser`": `"d:(a;;cc;;;s-1-5-18)`" }"; p = 'alleen de SDDL van SYSTEM' },
+            @{ n = 'SYSTEM en een service'; f = 'base.json'; r = "{ $other, `"service`": `"Dnscache`", `"localUser`": `"$system`" }"; p = 'noemt geen service en geen programma' },
+            @{ n = 'SYSTEM en een programma'; f = 'base.json'; r = "{ $other, `"program`": `"C:\\App\\a.exe`", `"localUser`": `"$system`" }"; p = 'noemt geen service en geen programma' }
+        )
+        foreach ($case in $cases) {
+            Get-ChildItem -LiteralPath $workspace -Recurse -Filter '*.json' | Remove-Item -Force
+            $directory = $workspace
+            $file = $case.f
+            if ($file -like 'packs\*') {
+                $directory = Join-Path $workspace 'packs'
+                New-Item -ItemType Directory -Path $directory -Force | Out-Null
+                $file = $file.Substring(6)
+            }
+            Write-RuleFile $directory $file (New-RuleDocument @($case.r))
+            Assert-Throws -Action { Get-RiseFirewallRules -Directory $directory } -Pattern $case.p -Message $case.n
+        }
+
+        # Een blokregel mag een vrije SDDL houden, ook buiten base.json (voor een blokregel voor studenten).
+        Get-ChildItem -LiteralPath $workspace -Recurse -Filter '*.json' | Remove-Item -Force
+        $block = '{ "name": "rise-blok", "action": "Block", "direction": "Outbound", "protocol": "TCP", "program": "C:\\App\\a.exe", "localUser": "D:(A;;CC;;;S-1-5-32-545)" }'
+        Write-RuleFile $workspace 'app.json' (New-RuleDocument @($block))
+        Assert-Equal 'D:(A;;CC;;;S-1-5-32-545)' (@(Get-RiseFirewallRules -Directory $workspace))[0].localUser 'een blokregel met een gebruiker'
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+
+    # Het plan controleert dezelfde regels nog een keer, ook als ze niet via het bestand kwamen.
+    $make = {
+        param($Source, $Pack, $LocalUser)
+        [pscustomobject]@{ name = 'rise-sys'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remoteAddresses = @('203.0.113.9'); remotePorts = @(80); localUser = $LocalUser; source = $Source; pack = $Pack }
+    }
+    Assert-Equal 1 @(Get-StepsOf @(Get-RiseFirewallPlan -Rules @(& $make 'base.json' $null 'D:(A;;CC;;;S-1-5-18)')) 'CreateRule').Count 'base.json mag het'
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $make $null $null 'D:(A;;CC;;;S-1-5-18)') } -Pattern 'regel 1 \(rise-sys\).*alleen voor base\.json' -Message 'zonder bron (Edge)'
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $make 'word.json' 'word' 'D:(A;;CC;;;S-1-5-18)') } -Pattern 'alleen voor base\.json' -Message 'een pakket'
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $make 'base.json' 'base' 'D:(A;;CC;;;S-1-5-18)') } -Pattern 'alleen voor base\.json' -Message 'base.json in een map packs'
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $make 'base.json' $null 'D:(A;;CC;;;WD)') } -Pattern 'alleen de SDDL van SYSTEM' -Message 'een andere SDDL in het plan'
+
+    # De stap zelf wordt ook gecontroleerd: een toestemming voor iemand anders dan SYSTEM komt de backend niet in.
+    $step = [pscustomobject]@{
+        Operation = 'CreateRule'; Name = 'rise-sys'; DisplayName = 'rise-sys'; Description = ''; Direction = 'Outbound'; Action = 'Allow'
+        Protocol = 'TCP'; RemoteAddress = @('203.0.113.9'); RemotePort = @('80'); Service = $null; Program = $null; LocalUser = 'D:(A;;CC;;;WD)'; Profile = 'Any'; Enabled = 'True'
+    }
+    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan @($step) } -Pattern 'alleen de SDDL van SYSTEM' -Message 'een toestemming voor iedereen als stap'
+    $step.LocalUser = 'D:(A;;CC;;;S-1-5-18)'
+    $step.Service = 'Dnscache'
+    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan @($step) } -Pattern 'noemt geen service en geen programma' -Message 'SYSTEM en een service als stap'
+    $step.Service = $null
+    Assert-Equal 1 @(Invoke-RiseFirewallPlan -Plan @($step)).Count 'de stap voor SYSTEM is geldig'
+}
+
 # ---------------------------------------------------------------------------
 # Het plan
 # ---------------------------------------------------------------------------
 
-Invoke-ImageTest -Name 'Plan: eerst de profielen op Block, dan de vreemde en eigen regels weg, dan de regels' -Action {
+Invoke-ImageTest -Name 'Plan: eerst de eigen regels, dan de vreemde regels weg, en als laatste de profielen op Block' -Action {
     $calls = New-Object System.Collections.Generic.List[string]
     $plan = @(Get-RiseFirewallPlan -Rules $testRules -Resolver (New-Resolver -Map $testMap -Calls $calls))
-    Assert-Equal 7 $plan.Count 'drie profielen, twee verwijderstappen en twee regels'
-    Assert-Equal 'SetProfile,SetProfile,SetProfile,RemoveForeignRules,RemoveRiseRules,CreateRule,CreateRule' (($plan | ForEach-Object { $_.Operation }) -join ',') 'volgorde van de stappen'
-    Assert-Equal 'Domain,Private,Public' (($plan[0..2] | ForEach-Object { $_.Name }) -join ',') 'alle drie de profielen'
-    foreach ($step in $plan[0..2]) {
+    Assert-Equal 7 $plan.Count 'twee verwijderstappen, twee regels en drie profielen'
+    Assert-Equal 'RemoveRiseRules,CreateRule,CreateRule,RemoveForeignRules,SetProfile,SetProfile,SetProfile' (($plan | ForEach-Object { $_.Operation }) -join ',') 'volgorde van de stappen: standaard dicht komt als laatste'
+    Assert-Equal 'rise-*' $plan[0].Name 'eigen regels worden opnieuw gemaakt'
+    Assert-Equal 'rise-a-service,rise-b-hosts' (($plan[1..2] | ForEach-Object { $_.Name }) -join ',') 'regels op naam, ongeacht de volgorde van de invoer'
+    Assert-Equal 'rise-*' $plan[3].Except 'alleen regels met rise- blijven'
+    Assert-Equal '*' $plan[3].Name 'alle regels'
+    Assert-Equal 'Domain,Private,Public' (($plan[4..6] | ForEach-Object { $_.Name }) -join ',') 'alle drie de profielen'
+    foreach ($step in $plan[4..6]) {
         Assert-Equal 'Block' $step.DefaultOutboundAction "uitgaand Block ($($step.Name))"
         Assert-Equal 'Block' $step.DefaultInboundAction "inkomend Block ($($step.Name))"
         Assert-Equal 'True' $step.Enabled "profiel aan ($($step.Name))"
     }
-    Assert-Equal 'rise-*' $plan[3].Except 'alleen regels met rise- blijven'
-    Assert-Equal '*' $plan[3].Name 'alle regels'
-    Assert-Equal 'rise-*' $plan[4].Name 'eigen regels worden opnieuw gemaakt'
-    Assert-Equal 'rise-a-service,rise-b-hosts' (($plan[5..6] | ForEach-Object { $_.Name }) -join ',') 'regels op naam, ongeacht de volgorde van de invoer'
 }
 
 Invoke-ImageTest -Name 'Plan: hosts worden omgezet met de resolver, adressen gesorteerd en uniek, poorten op getal' -Action {
@@ -258,7 +330,7 @@ Invoke-ImageTest -Name 'Plan: dezelfde uitkomst bij een andere volgorde van de i
 
 Invoke-ImageTest -Name 'Plan: zonder regels blijven de profielen en de verwijderstappen; ongeldige regels geven een fout' -Action {
     $plan = @(Get-RiseFirewallPlan -Rules @())
-    Assert-Equal 'SetProfile,SetProfile,SetProfile,RemoveForeignRules,RemoveRiseRules' (($plan | ForEach-Object { $_.Operation }) -join ',') 'alleen de vaste stappen'
+    Assert-Equal 'RemoveRiseRules,RemoveForeignRules,SetProfile,SetProfile,SetProfile' (($plan | ForEach-Object { $_.Operation }) -join ',') 'alleen de vaste stappen'
     $dup = @($testRules[1], $testRules[1])
     Assert-Throws -Action { Get-RiseFirewallPlan -Rules $dup } -Pattern 'twee keer' -Message 'dubbele naam'
     $bad = [pscustomobject]@{ name = 'allow-all'; action = 'Allow'; direction = 'Outbound'; protocol = 'Any'; service = 'Dnscache' }
@@ -279,17 +351,17 @@ Invoke-ImageTest -Name 'Plan: een host zonder adres geeft een fout, of met -Skip
     $calls = New-Object System.Collections.Generic.List[string]
     Assert-Throws -Action { Get-RiseFirewallPlan -Rules $rules -Resolver (New-Resolver -Map $map -Calls $calls) } -Pattern 'rise-half.*weg\.example\.nl' -Message 'zonder -SkipUnresolved'
     $plan = @(Get-RiseFirewallPlan -Rules $rules -Resolver (New-Resolver -Map $map -Calls $calls) -SkipUnresolved)
-    Assert-Equal 'Warning,CreateRule,Warning,Warning,SkipRule' (($plan[5..9] | ForEach-Object { $_.Operation }) -join ',') 'waarschuwingen en overgeslagen regel'
+    Assert-Equal 'Warning,CreateRule,Warning,Warning,SkipRule' (($plan[1..5] | ForEach-Object { $_.Operation }) -join ',') 'waarschuwingen en overgeslagen regel'
     Assert-Equal 10 $plan.Count 'geen CreateRule voor de regel zonder adressen'
-    Assert-Equal 'rise-half' $plan[6].Name 'de regel met een bekend adres blijft'
-    Assert-Equal '192.0.2.1' (Join-Values $plan[6].RemoteAddress) 'alleen het bekende adres'
-    Assert-True ($plan[5].Message -match 'weg\.example\.nl') 'waarschuwing noemt de host'
-    Assert-True ($plan[7].Message -match 'DNS-fout voor de test') 'waarschuwing noemt de reden van de resolver'
-    Assert-True ($plan[8].Message -match 'nul\.example\.nl') '0.0.0.0 telt als geen adres'
-    Assert-Equal 'rise-none' $plan[9].Name 'de overgeslagen regel'
+    Assert-Equal 'rise-half' $plan[2].Name 'de regel met een bekend adres blijft'
+    Assert-Equal '192.0.2.1' (Join-Values $plan[2].RemoteAddress) 'alleen het bekende adres'
+    Assert-True ($plan[1].Message -match 'weg\.example\.nl') 'waarschuwing noemt de host'
+    Assert-True ($plan[3].Message -match 'DNS-fout voor de test') 'waarschuwing noemt de reden van de resolver'
+    Assert-True ($plan[4].Message -match 'nul\.example\.nl') '0.0.0.0 telt als geen adres'
+    Assert-Equal 'rise-none' $plan[5].Name 'de overgeslagen regel'
     $text = @(Invoke-RiseFirewallPlan -Plan $plan)
-    Assert-True ($text[5].StartsWith('plan: Waarschuwing bij regel rise-half')) 'tekst van de waarschuwing'
-    Assert-True ($text[9].StartsWith('plan: Sla regel rise-none over')) 'tekst van de overgeslagen regel'
+    Assert-True ($text[1].StartsWith('plan: Waarschuwing bij regel rise-half')) 'tekst van de waarschuwing'
+    Assert-True ($text[5].StartsWith('plan: Sla regel rise-none over')) 'tekst van de overgeslagen regel'
 }
 
 Invoke-ImageTest -Name 'Plan: een resolver zonder resultaat of met onzin wordt niet stil genegeerd' -Action {
@@ -481,11 +553,11 @@ Invoke-ImageTest -Name 'Tonen: het plan geeft leesbare regels, per stap een rege
     $text = @(Invoke-RiseFirewallPlan -Plan $plan)
     Assert-Equal $plan.Count $text.Count 'een regel per stap'
     foreach ($line in $text) { Assert-True ($line.StartsWith('plan: ')) "regel begint met plan: ($line)" }
-    Assert-Equal 'plan: Profiel Domain: Enabled=True, DefaultInboundAction=Block, DefaultOutboundAction=Block' $text[0] 'profiel'
+    Assert-Equal 'plan: Profiel Domain: Enabled=True, DefaultInboundAction=Block, DefaultOutboundAction=Block' $text[4] 'profiel'
     Assert-True ($text[3] -match "'rise-'") 'verwijder de vreemde regels'
-    Assert-True ($text[4] -match "'rise-'") 'verwijder de eigen regels'
-    Assert-Equal 'plan: Maak regel rise-a-service: Allow Outbound UDP naar 10.0.0.1 op poort 53 voor service Dnscache' $text[5] 'regel met service'
-    Assert-True ($text[6].EndsWith('voor programma C:\Program Files\App\app.exe')) 'regel met programma'
+    Assert-True ($text[0] -match "'rise-'") 'verwijder de eigen regels'
+    Assert-Equal 'plan: Maak regel rise-a-service: Allow Outbound UDP naar 10.0.0.1 op poort 53 voor service Dnscache' $text[1] 'regel met service'
+    Assert-True ($text[2].EndsWith('voor programma C:\Program Files\App\app.exe')) 'regel met programma'
     Assert-Equal 0 @(Invoke-RiseFirewallPlan -Plan @()).Count 'een leeg plan geeft niets'
 }
 
@@ -684,6 +756,274 @@ Invoke-ImageTest -Name 'Stappen: de namen en waarden die het plan aan de NetSecu
     foreach ($expected in @('New-NetFirewallRule Service', 'New-NetFirewallRule Program', 'New-NetFirewallRule LocalUser', 'New-NetFirewallRule RemotePort', 'Set-NetFirewallProfile DefaultOutboundAction')) {
         Assert-True $keysSeen.Contains($expected) "de test dekt $expected"
     }
+}
+
+# ---------------------------------------------------------------------------
+# De transactie: momentopname, stappen, controle en terugdraaien (nepbackend, geen enkele cmdlet)
+# ---------------------------------------------------------------------------
+
+# Een nepfirewall: drie profielen, regels (alleen namen) en een logboek van wat de backend doet. FailOn bepaalt waar het misgaat
+# ('NewRule:<naam>', 'RemoveRule:<naam>', 'DisableRule:<naam>', 'SetProfile:<profiel>'); ExportFails en ImportFails laten netsh
+# falen; ImportMerges laat de import regels toevoegen zonder de nieuwe weg te halen (de import kan samenvoegen).
+function New-FakeFirewall {
+    param([string[]] $Rules = @('Core Networking - DNS', 'Remote Desktop (TCP-In)', 'vast-1'), [string] $Outbound = 'NotConfigured', [string] $Inbound = 'Block')
+    $profiles = [ordered]@{}
+    foreach ($name in 'Domain', 'Private', 'Public') {
+        $profiles[$name] = [pscustomobject]@{ Name = $name; Enabled = 'True'; DefaultInboundAction = $Inbound; DefaultOutboundAction = $Outbound }
+    }
+    $state = [pscustomobject]@{
+        Profiles = $profiles
+        Rules = (New-Object System.Collections.Generic.List[string])
+        Log = (New-Object System.Collections.Generic.List[string])
+        Saved = $null
+        FailOn = @{}
+        ExportFails = $false
+        ImportFails = $false
+        ImportMerges = $false
+    }
+    foreach ($rule in $Rules) { $state.Rules.Add($rule) }
+    return $state
+}
+
+function New-FakeBackend {
+    param($State)
+    $s = $State
+    $copyProfiles = {
+        @($s.Profiles.Values | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Enabled = $_.Enabled; DefaultInboundAction = $_.DefaultInboundAction; DefaultOutboundAction = $_.DefaultOutboundAction } })
+    }.GetNewClosure()
+    return @{
+        SetProfile = {
+            param($Parameters)
+            $out = '-'
+            if ($Parameters.ContainsKey('DefaultOutboundAction')) { $out = [string] $Parameters.DefaultOutboundAction }
+            $s.Log.Add('SetProfile ' + $Parameters.Name + ' uitgaand=' + $out)
+            if ($s.FailOn.ContainsKey('SetProfile:' + $Parameters.Name)) { throw 'profiel kan niet' }
+            $profile = $s.Profiles[[string] $Parameters.Name]
+            foreach ($key in 'Enabled', 'DefaultInboundAction', 'DefaultOutboundAction') {
+                if ($Parameters.ContainsKey($key)) { $profile.$key = [string] $Parameters[$key] }
+            }
+        }.GetNewClosure()
+        GetProfiles = { & $copyProfiles }.GetNewClosure()
+        GetRules = { @($s.Rules | ForEach-Object { [pscustomobject]@{ Name = $_ } }) }.GetNewClosure()
+        RemoveRule = {
+            param($Rule)
+            $s.Log.Add('Remove ' + $Rule.Name)
+            if ($s.FailOn.ContainsKey('RemoveRule:' + $Rule.Name)) { throw 'verwijderen kan niet' }
+            [void] $s.Rules.Remove([string] $Rule.Name)
+        }.GetNewClosure()
+        DisableRule = {
+            param($Rule)
+            $s.Log.Add('Disable ' + $Rule.Name)
+            if ($s.FailOn.ContainsKey('DisableRule:' + $Rule.Name)) { throw 'uitzetten kan niet' }
+        }.GetNewClosure()
+        NewRule = {
+            param($Parameters)
+            $s.Log.Add('New ' + $Parameters.Name)
+            if ($s.FailOn.ContainsKey('NewRule:' + $Parameters.Name)) { throw 'regel maken kan niet' }
+            $s.Rules.Add([string] $Parameters.Name)
+        }.GetNewClosure()
+        Export = {
+            param($Path)
+            $s.Log.Add('Export')
+            if ($s.ExportFails) { throw 'netsh export kapot' }
+            $s.Saved = [pscustomobject]@{ Rules = @($s.Rules); Profiles = (& $copyProfiles) }
+            [System.IO.File]::WriteAllText($Path, 'momentopname', [System.Text.Encoding]::ASCII)
+        }.GetNewClosure()
+        Import = {
+            param($Path)
+            $s.Log.Add('Import')
+            if ($s.ImportFails) { throw 'netsh import kapot' }
+            if ($null -eq $s.Saved) { throw 'geen momentopname' }
+            if (-not $s.ImportMerges) { $s.Rules.Clear() }
+            foreach ($name in @($s.Saved.Rules)) { if (-not $s.Rules.Contains($name)) { $s.Rules.Add($name) } }
+            foreach ($saved in @($s.Saved.Profiles)) {
+                $profile = $s.Profiles[[string] $saved.Name]
+                $profile.Enabled = $saved.Enabled
+                $profile.DefaultInboundAction = $saved.DefaultInboundAction
+                $profile.DefaultOutboundAction = $saved.DefaultOutboundAction
+            }
+        }.GetNewClosure()
+        Discard = {
+            param($Path)
+            $s.Log.Add('Discard')
+            if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+        }.GetNewClosure()
+    }
+}
+
+function Invoke-FakeTransaction {
+    param($State, [object[]] $Plan, [scriptblock] $Verify, [string] $Path)
+    $backend = New-FakeBackend -State $State
+    $run = $module.NewBoundScriptBlock({ param($Plan, $Backend, $Verify, $Path) Invoke-RiseFirewallTransaction -Plan $Plan -Backend $Backend -Verify $Verify -SnapshotPath $Path })
+    return @(& $run $Plan $backend $Verify $Path)
+}
+
+function Get-FakeState {
+    param($State)
+    $profiles = (@($State.Profiles.Values | ForEach-Object { $_.Name + '=' + $_.Enabled + '/' + $_.DefaultInboundAction + '/' + $_.DefaultOutboundAction }) -join ' ')
+    return ($profiles + ' | ' + (@($State.Rules | Sort-Object) -join ','))
+}
+
+$verifyOk = { [pscustomobject]@{ Ok = $true; Code = $null; Detail = 'wireserver-80=ok; dns=ok' } }
+$transactionRules = @(
+    [pscustomobject]@{ name = 'rise-a-service'; action = 'Allow'; direction = 'Outbound'; protocol = 'UDP'; remoteAddresses = @('10.0.0.1'); remotePorts = @(53); service = 'Dnscache' },
+    [pscustomobject]@{ name = 'rise-b-sys'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remoteAddresses = @('203.0.113.9'); remotePorts = @(80); localUser = 'D:(A;;CC;;;S-1-5-18)'; source = 'base.json' }
+)
+
+Invoke-ImageTest -Name 'Transactie: de regels komen eerst, de vreemde regels gaan weg en standaard dicht komt als laatste; daarna de controle' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $path = Join-Path $workspace 'before.wfw'
+        $state = New-FakeFirewall
+        $plan = @(Get-RiseFirewallPlan -Rules $transactionRules)
+        $verify = { $state.Log.Add('Verify'); [pscustomobject]@{ Ok = $true; Code = $null; Detail = 'alles ok' } }.GetNewClosure()
+        $lines = Invoke-FakeTransaction -State $state -Plan $plan -Verify $verify -Path $path
+        Assert-Equal 'Export|New rise-a-service|New rise-b-sys|Remove Core Networking - DNS|Remove Remote Desktop (TCP-In)|Remove vast-1|SetProfile Domain uitgaand=Block|SetProfile Private uitgaand=Block|SetProfile Public uitgaand=Block|Verify|Discard' ($state.Log -join '|') 'volgorde: momentopname, regels, vreemde regels weg, profielen dicht, controle, opruimen'
+        Assert-Equal 'Domain=True/Block/Block Private=True/Block/Block Public=True/Block/Block | rise-a-service,rise-b-sys' (Get-FakeState $state) 'alleen de regels van RISE, alles dicht'
+        Assert-True (-not (Test-Path -LiteralPath $path)) 'na een geslaagde transactie is de momentopname weg'
+        Assert-True ($lines[0] -match '^momentopname: 3 regels en 3 profielen') 'de momentopname staat in de uitvoer'
+        Assert-True ($lines -contains 'controle: alles ok') 'de uitkomst van de controle staat in de uitvoer'
+        Assert-True (@($lines | Where-Object { $_ -like 'gedaan: *' }).Count -eq $plan.Count) 'elke stap staat als gedaan in de uitvoer'
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
+Invoke-ImageTest -Name 'Transactie: een mislukte controle zet alles terug en meldt de code; de momentopname is dan weg' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $path = Join-Path $workspace 'before.wfw'
+        $plan = @(Get-RiseFirewallPlan -Rules $transactionRules)
+        $cases = @(
+            @{ n = 'de WireServer is niet te bereiken'; v = { [pscustomobject]@{ Ok = $false; Code = 'firewall-agent-unreachable'; Detail = 'wireserver-80=blocked' } }; c = 'firewall-agent-unreachable'; d = 'wireserver-80=blocked' },
+            @{ n = 'DNS werkt niet'; v = { [pscustomobject]@{ Ok = $false; Code = 'firewall-dns-unreachable'; Detail = 'dns=timeout' } }; c = 'firewall-dns-unreachable'; d = 'dns=timeout' },
+            @{ n = 'een onbekende code wordt de code van de agent'; v = { [pscustomobject]@{ Ok = $false; Code = 'iets-anders'; Detail = 'x' } }; c = 'firewall-agent-unreachable'; d = 'x' },
+            @{ n = 'een kale false'; v = { $false }; c = 'firewall-agent-unreachable'; d = 'onwaar' },
+            @{ n = 'geen uitkomst'; v = { $null }; c = 'firewall-apply-failed'; d = 'geen uitkomst' },
+            @{ n = 'Ok is geen boolean'; v = { [pscustomobject]@{ Ok = 'yes'; Code = $null; Detail = '' } }; c = 'firewall-agent-unreachable'; d = 'mislukte' },
+            @{ n = 'de controle zelf geeft een fout'; v = { throw 'verifier kapot' }; c = 'firewall-apply-failed'; d = 'verifier kapot' }
+        )
+        foreach ($case in $cases) {
+            $state = New-FakeFirewall
+            $before = Get-FakeState $state
+            $thrown = $null
+            try { [void] (Invoke-FakeTransaction -State $state -Plan $plan -Verify $case.v -Path $path) }
+            catch { $thrown = $_.Exception.Message }
+            Assert-True ($null -ne $thrown) "$($case.n): een fout"
+            Assert-True ($thrown.StartsWith($case.c + ': ')) "$($case.n): de foutmelding begint met de code (kreeg: $thrown)"
+            Assert-True ($thrown.Contains($case.d)) "$($case.n): de foutmelding noemt de reden (kreeg: $thrown)"
+            Assert-True ($thrown.EndsWith('(de firewall is teruggedraaid)')) "$($case.n): de foutmelding zegt dat het is teruggedraaid"
+            Assert-Equal $before (Get-FakeState $state) "$($case.n): de firewall is precies zoals voor de transactie"
+            Assert-True (-not (Test-Path -LiteralPath $path)) "$($case.n): de momentopname is opgeruimd"
+        }
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
+Invoke-ImageTest -Name 'Transactie: een fout halverwege (regel maken, vreemde regel, profiel) zet alles terug' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $path = Join-Path $workspace 'before.wfw'
+        $plan = @(Get-RiseFirewallPlan -Rules $transactionRules)
+        $cases = @(
+            @{ n = 'de tweede regel maken lukt niet'; f = @{ 'NewRule:rise-b-sys' = $true }; p = 'regel maken kan niet' },
+            @{ n = 'een vreemde regel is niet weg te halen en niet uit te zetten'; f = @{ 'RemoveRule:vast-1' = $true; 'DisableRule:vast-1' = $true }; p = 'Er blijven 1 regels staan.*vast-1' },
+            @{ n = 'het profiel Private kan niet dicht (Domain is al dicht)'; f = @{ 'SetProfile:Private' = $true }; p = 'profiel kan niet' }
+        )
+        foreach ($case in $cases) {
+            $state = New-FakeFirewall
+            $state.FailOn = $case.f
+            $before = Get-FakeState $state
+            $thrown = $null
+            try { [void] (Invoke-FakeTransaction -State $state -Plan $plan -Verify $verifyOk -Path $path) }
+            catch { $thrown = $_.Exception.Message }
+            Assert-True ($null -ne $thrown -and $thrown.StartsWith('firewall-apply-failed: ')) "$($case.n): firewall-apply-failed (kreeg: $thrown)"
+            Assert-True ($thrown -match $case.p) "$($case.n): de oorspronkelijke fout staat erin (kreeg: $thrown)"
+            Assert-True ($thrown.EndsWith('(de firewall is teruggedraaid)')) "$($case.n): teruggedraaid"
+            Assert-Equal $before (Get-FakeState $state) "$($case.n): de firewall is precies zoals voor de transactie"
+            Assert-True (-not (Test-Path -LiteralPath $path)) "$($case.n): de momentopname is opgeruimd"
+        }
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
+Invoke-ImageTest -Name 'Transactie: een import die regels samenvoegt laat niets van RISE achter; de eerdere staat (ook met regels van RISE en dicht) komt terug' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $path = Join-Path $workspace 'before.wfw'
+        $plan = @(Get-RiseFirewallPlan -Rules $transactionRules)
+        $failing = { [pscustomobject]@{ Ok = $false; Code = 'firewall-agent-unreachable'; Detail = 'wireserver-80=blocked' } }
+
+        $merge = New-FakeFirewall
+        $merge.ImportMerges = $true
+        $before = Get-FakeState $merge
+        $thrown = $null
+        try { [void] (Invoke-FakeTransaction -State $merge -Plan $plan -Verify $failing -Path $path) } catch { $thrown = $_.Exception.Message }
+        Assert-True ($thrown -match 'teruggedraaid') 'teruggedraaid'
+        Assert-Equal $before (Get-FakeState $merge) 'ook als de import samenvoegt: de regels van RISE van deze transactie zijn weg, de vreemde regels terug'
+
+        # Een tweede toepassing op een VM die al dicht is, met regels van een vorige geslaagde keer: die staat komt terug.
+        $again = New-FakeFirewall -Rules @('rise-a-service', 'rise-b-sys', 'rise-oud') -Outbound 'Block'
+        $again.ImportMerges = $true
+        $beforeAgain = Get-FakeState $again
+        $thrown = $null
+        try { [void] (Invoke-FakeTransaction -State $again -Plan $plan -Verify $failing -Path $path) } catch { $thrown = $_.Exception.Message }
+        Assert-True ($thrown -match 'teruggedraaid') 'teruggedraaid bij een tweede toepassing'
+        Assert-Equal $beforeAgain (Get-FakeState $again) 'de eerdere regels van RISE (ook rise-oud) en de standaardactie blijven'
+        Assert-True ($again.Rules.Contains('rise-oud')) 'een regel van RISE die er voor de momentopname al was, wordt niet weggehaald'
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
+Invoke-ImageTest -Name 'Transactie: de momentopname mislukt voordat er iets verandert; mislukt het terugzetten, dan gaat uitgaand toch open' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $path = Join-Path $workspace 'before.wfw'
+        $plan = @(Get-RiseFirewallPlan -Rules $transactionRules)
+
+        $state = New-FakeFirewall
+        $state.ExportFails = $true
+        $before = Get-FakeState $state
+        $thrown = $null
+        try { [void] (Invoke-FakeTransaction -State $state -Plan $plan -Verify $verifyOk -Path $path) } catch { $thrown = $_.Exception.Message }
+        Assert-True ($null -ne $thrown -and $thrown.StartsWith('firewall-apply-failed: de momentopname van de firewall mislukte')) "de momentopname mislukt (kreeg: $thrown)"
+        Assert-Equal 'Export,Discard' ($state.Log -join ',') 'er is niets aangeraakt voordat de momentopname lukte'
+        Assert-Equal $before (Get-FakeState $state) 'de firewall is niet veranderd'
+
+        $failing = { [pscustomobject]@{ Ok = $false; Code = 'firewall-agent-unreachable'; Detail = 'wireserver-80=blocked' } }
+        $state = New-FakeFirewall
+        $state.ImportFails = $true
+        $thrown = $null
+        try { [void] (Invoke-FakeTransaction -State $state -Plan $plan -Verify $failing -Path $path) } catch { $thrown = $_.Exception.Message }
+        Assert-True ($null -ne $thrown -and $thrown.StartsWith('firewall-rollback-failed: firewall-agent-unreachable (wireserver-80=blocked)')) "het terugzetten mislukt (kreeg: $thrown)"
+        Assert-True ($thrown -match 'terugzetten: netsh import kapot') 'de reden van het terugzetten staat erin'
+        Assert-True ($thrown.EndsWith('uitgaand weer open')) 'uitgaand is toch open gezet'
+        foreach ($name in 'Domain', 'Private', 'Public') { Assert-Equal 'Allow' $state.Profiles[$name].DefaultOutboundAction "uitgaand is open op $name" }
+        Assert-True (Test-Path -LiteralPath $path) 'de momentopname blijft staan voor onderzoek als het terugzetten mislukte'
+
+        # Lukt ook het openzetten niet, dan staat dat in de melding.
+        $state = New-FakeFirewall
+        $state.ImportFails = $true
+        $state.FailOn = @{ 'SetProfile:Public' = $true }
+        Remove-Item -LiteralPath $path -Force
+        $thrown = $null
+        try { [void] (Invoke-FakeTransaction -State $state -Plan $plan -Verify $failing -Path $path) } catch { $thrown = $_.Exception.Message }
+        Assert-True ($thrown -match 'firewall-rollback-failed' -and $thrown.EndsWith('uitgaand openzetten mislukte voor 1 profielen')) "ook het openzetten mislukt (kreeg: $thrown)"
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
+Invoke-ImageTest -Name 'Transactie: de codes van een mislukte firewall zijn een vaste lijst die RiseVm en apply-profile delen' -Action {
+    $codes = $module.NewBoundScriptBlock({ $script:RiseFirewallFailureCodes })
+    $known = @(& $codes)
+    Assert-Equal 'firewall-agent-unreachable,firewall-apply-failed,firewall-dns-unreachable,firewall-rollback-failed' (($known | Sort-Object) -join ',') 'de vier codes'
+    foreach ($code in $known) { Assert-True ($code -cmatch '^[a-z0-9-]{1,48}$') "de code $code past in de staat van de eerste start" }
+    $codeOf = $module.NewBoundScriptBlock({ param($Message) Get-RiseFirewallFailureCode -Message $Message })
+    Assert-Equal 'firewall-agent-unreachable' (& $codeOf 'firewall-agent-unreachable: wireserver-80=blocked') 'een code met uitleg'
+    Assert-Equal 'firewall-dns-unreachable' (& $codeOf 'firewall-dns-unreachable') 'een kale code'
+    Assert-Equal 'firewall-apply-failed' (& $codeOf 'iets anders') 'een andere fout is apply-failed'
+    Assert-Equal 'firewall-apply-failed' (& $codeOf 'firewall-agent-unreachable-nogiets') 'een code die er alleen op lijkt'
+    Assert-Equal 'firewall-apply-failed' (& $codeOf $null) 'geen melding'
 }
 
 Invoke-ImageTest -Name 'Geen gewone test van dit onderdeel past een firewall toe: -Apply staat alleen in de live-tests' -Action {

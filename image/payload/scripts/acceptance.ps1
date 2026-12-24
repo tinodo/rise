@@ -450,7 +450,7 @@ function Invoke-Acceptance {
             $firewallVerdict = $null
             if ($attempt.Kind -eq 'net' -and $null -ne $firewallState) {
                 $target = ([string] $attempt.Target).Split(':')
-                $firewallVerdict = (Get-RiseFirewallVerdict -Profiles $firewallState.Profiles -Rules $firewallState.Rules -Program $attempt.Program -Address $target[0] -Port ([int] $target[1])).Verdict
+                $firewallVerdict = (Get-RiseFirewallVerdict -Profiles $firewallState.Profiles -Rules $firewallState.Rules -Program $attempt.Program -Address $target[0] -Port ([int] $target[1]) -UserSid $sid).Verdict
             }
             # Schrijfpogingen tellen alleen als blokkade als de controle ctl-write bewees dat bron en middel werken.
             $writeControlOk = ($outcomes.ContainsKey('ctl-write') -and $outcomes['ctl-write'] -ceq 'allowed')

@@ -68,7 +68,7 @@ function Get-RisePath {
     param(
         [Parameter(Mandatory)]
         [ValidateSet('Root', 'State', 'Logs', 'Policy', 'Packs', 'Bin', 'Vendor', 'ImageFile', 'ProfileFile',
-            'FirstBootFile', 'AppliedFile', 'FirewallExpectedFile', 'AppLockerHashFile', 'CeilingFile', 'ManifestFile', 'BuildMarkerFile')]
+            'FirstBootFile', 'AppliedFile', 'FirewallExpectedFile', 'FirewallSnapshotFile', 'AppLockerHashFile', 'CeilingFile', 'ManifestFile', 'BuildMarkerFile')]
         [string] $Name
     )
     $root = $script:RiseRoot
@@ -85,6 +85,7 @@ function Get-RisePath {
         'FirstBootFile' { return [System.IO.Path]::Combine($root, 'state\first-boot.json') }
         'AppliedFile' { return [System.IO.Path]::Combine($root, 'state\applied-profile.json') }
         'FirewallExpectedFile' { return [System.IO.Path]::Combine($root, 'state\firewall-expected.json') }
+        'FirewallSnapshotFile' { return [System.IO.Path]::Combine($root, 'state\firewall-before.wfw') }
         'AppLockerHashFile' { return [System.IO.Path]::Combine($root, 'state\applocker.sha256') }
         'CeilingFile' { return [System.IO.Path]::Combine($root, 'policy\ceiling.json') }
         'ManifestFile' { return [System.IO.Path]::Combine($root, 'policy\manifest.json') }
@@ -1473,9 +1474,46 @@ function ConvertTo-RiseFirewallBindingKey {
     return $text.ToLowerInvariant()
 }
 
+# De SID's in de toestaan-regels (ACE's) van een SDDL, zoals de lokale gebruiker van een firewallregel ze noemt:
+# D:(A;;CC;;;S-1-5-18) of, zoals Windows het kan teruggeven, O:LSD:(A;;CC;;;SY). Een bekende afkorting (SY, BA, ...) wordt de
+# SID. Elke SID komt als 'A:<sid>' (toestaan) of 'D:<sid>' (weigeren) terug, zonder dubbelen en gesorteerd. Een tekst zonder
+# ACE's (bijvoorbeeld Any) geeft een lege lijst.
+function Get-RiseFirewallUserSid {
+    [CmdletBinding()]
+    param([AllowNull()] $Value)
+    $aliases = @{
+        'SY' = 'S-1-5-18'; 'LS' = 'S-1-5-19'; 'NS' = 'S-1-5-20'; 'BA' = 'S-1-5-32-544'; 'BU' = 'S-1-5-32-545'
+        'WD' = 'S-1-1-0'; 'AU' = 'S-1-5-11'; 'IU' = 'S-1-5-4'; 'NU' = 'S-1-5-2'; 'BG' = 'S-1-5-32-546'
+    }
+    $keys = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
+    $text = ([string] $Value).Trim()
+    foreach ($match in [regex]::Matches($text, '\(([A-Za-z]+);[^;)]*;[^;)]*;[^;)]*;[^;)]*;([^)]+)\)')) {
+        $kind = $match.Groups[1].Value.ToUpperInvariant()
+        $sid = $match.Groups[2].Value.Trim().ToUpperInvariant()
+        if ($aliases.ContainsKey($sid)) { $sid = $aliases[$sid] }
+        if ($kind -ceq 'A') { [void] $keys.Add('A:' + $sid) }
+        elseif ($kind -ceq 'D') { [void] $keys.Add('D:' + $sid) }
+        else { [void] $keys.Add($kind + ':' + $sid) }
+    }
+    return [string[]] @($keys)
+}
+
+# De lokale gebruiker van een regel als een vaste tekst om te vergelijken: leeg, Any of * is 'any'; anders de lijst met
+# ACE's (Get-RiseFirewallUserSid). Een tekst die geen ACE's heeft, blijft tekst (kleine letters), zodat een onbekende
+# schrijfwijze als afwijking telt en niet als gelijk.
+function ConvertTo-RiseFirewallUserKey {
+    [CmdletBinding()]
+    param([AllowNull()] $Value)
+    $text = ([string] $Value).Trim()
+    if ($text.Length -eq 0 -or $text -ieq 'Any' -or $text -eq '*') { return 'any' }
+    $sids = @(Get-RiseFirewallUserSid -Value $text)
+    if ($sids.Count -eq 0) { return $text.ToLowerInvariant() }
+    return ($sids -join ',')
+}
+
 # De velden waarin een actieve regel afwijkt van wat het plan wilde (korte namen). Expected heeft name, direction,
-# action, protocol, remoteAddress, remotePort, program en service (state\firewall-expected.json). Actual komt uit de
-# ActiveStore (ConvertTo-RiseFirewallDetail).
+# action, protocol, remoteAddress, remotePort, program, service en localUser (state\firewall-expected.json; een bestand
+# zonder localUser telt als 'any'). Actual komt uit de ActiveStore (ConvertTo-RiseFirewallDetail).
 function Get-RiseFirewallRuleDifferences {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Expected, [Parameter(Mandatory)] $Actual)
@@ -1490,6 +1528,7 @@ function Get-RiseFirewallRuleDifferences {
     if ((ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Expected @('remoteAddress')) -Kind address) -cne (ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Actual @('remoteAddress')) -Kind address)) { [void] $differences.Add('remote-address') }
     if ((ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Expected @('program')) -Path) -cne (ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Actual @('program')) -Path)) { [void] $differences.Add('program') }
     if ((ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Expected @('service'))) -cne (ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Actual @('service')))) { [void] $differences.Add('service') }
+    if ((ConvertTo-RiseFirewallUserKey (Get-RiseAnyProperty $Expected @('localUser'))) -cne (ConvertTo-RiseFirewallUserKey (Get-RiseAnyProperty $Actual @('localUser')))) { [void] $differences.Add('local-user') }
     return , ([string[]] $differences.ToArray())
 }
 
@@ -1525,11 +1564,12 @@ function Test-RiseFirewallDetails {
     return [pscustomobject]@{ Ok = ($differences.Count -eq 0); Differences = [string[]] $differences.ToArray() }
 }
 
-# Een actieve regel met haar filters (Get-NetFirewallRule en de filters voor poort, adres, programma en service) als een
-# object voor Get-RiseFirewallRuleDifferences.
+# Een actieve regel met haar filters (Get-NetFirewallRule en de filters voor poort, adres, programma, service en
+# beveiliging) als een object voor Get-RiseFirewallRuleDifferences. LocalUser komt uit het beveiligingsfilter
+# (Get-NetFirewallSecurityFilter): Any, of de SDDL van de regel.
 function ConvertTo-RiseFirewallDetail {
     [CmdletBinding()]
-    param([Parameter(Mandatory)] $Rule, [AllowNull()] $Port, [AllowNull()] $Address, [AllowNull()] $Application, [AllowNull()] $Service)
+    param([Parameter(Mandatory)] $Rule, [AllowNull()] $Port, [AllowNull()] $Address, [AllowNull()] $Application, [AllowNull()] $Service, [AllowNull()] $Security = $null)
     $list = {
         param($Value)
         $texts = New-Object System.Collections.Generic.List[string]
@@ -1546,11 +1586,12 @@ function ConvertTo-RiseFirewallDetail {
         RemoteAddress = (& $list (Get-RiseAnyProperty $Address @('RemoteAddress')))
         Program       = [string] (Get-RiseAnyProperty $Application @('Program'))
         Service       = [string] (Get-RiseAnyProperty $Service @('Service'))
+        LocalUser     = [string] (Get-RiseAnyProperty $Security @('LocalUser'))
     }
 }
 
-# De regels met hun filters (poort, adres, programma en service) als lijst voor Get-RiseFirewallRuleDifferences. De filters
-# komen per regel terug in een andere volgorde dan de regels (gemeten); InstanceID is de naam van de regel.
+# De regels met hun filters (poort, adres, programma, service en beveiliging) als lijst voor Get-RiseFirewallRuleDifferences.
+# De filters komen per regel terug in een andere volgorde dan de regels (gemeten); InstanceID is de naam van de regel.
 function Get-RiseFirewallRuleDetails {
     [CmdletBinding()]
     param([AllowNull()] $Rules)
@@ -1561,13 +1602,15 @@ function Get-RiseFirewallRuleDetails {
     $address = @{}
     $application = @{}
     $service = @{}
+    $security = @{}
     foreach ($filter in @($ruleList | Get-NetFirewallPortFilter -ErrorAction Stop)) { $port[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
     foreach ($filter in @($ruleList | Get-NetFirewallAddressFilter -ErrorAction Stop)) { $address[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
     foreach ($filter in @($ruleList | Get-NetFirewallApplicationFilter -ErrorAction Stop)) { $application[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
     foreach ($filter in @($ruleList | Get-NetFirewallServiceFilter -ErrorAction Stop)) { $service[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
+    foreach ($filter in @($ruleList | Get-NetFirewallSecurityFilter -ErrorAction Stop)) { $security[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
     foreach ($rule in $ruleList) {
         $id = ([string] $rule.InstanceID).ToLowerInvariant()
-        [void] $details.Add((ConvertTo-RiseFirewallDetail -Rule $rule -Port $port[$id] -Address $address[$id] -Application $application[$id] -Service $service[$id]))
+        [void] $details.Add((ConvertTo-RiseFirewallDetail -Rule $rule -Port $port[$id] -Address $address[$id] -Application $application[$id] -Service $service[$id] -Security $security[$id]))
     }
     return , $details.ToArray()
 }
@@ -3358,7 +3401,8 @@ function Get-RiseExpectedFirewallNames {
 }
 
 # Per regel die het plan maakt (stap CreateRule) wat er na het toepassen moet staan: richting, actie, protocol, adressen,
-# poorten en de binding aan een service of programma. De probe vergelijkt de actieve regels hiermee (state\firewall-expected.json).
+# poorten en de binding aan een service, programma of gebruiker (SYSTEM). De probe vergelijkt de actieve regels hiermee
+# (state\firewall-expected.json).
 function Get-RiseExpectedFirewallRules {
     [CmdletBinding()]
     param([AllowNull()] $Plan)
@@ -3373,6 +3417,7 @@ function Get-RiseExpectedFirewallRules {
         foreach ($port in (ConvertTo-RiseFlatList (Get-RiseAnyProperty $item @('RemotePort')))) { [void] $ports.Add([string] $port) }
         $program = [string] (Get-RiseAnyProperty $item @('Program'))
         $service = [string] (Get-RiseAnyProperty $item @('Service'))
+        $localUser = [string] (Get-RiseAnyProperty $item @('LocalUser'))
         $detail = [ordered]@{
             name          = $name
             direction     = [string] (Get-RiseAnyProperty $item @('Direction'))
@@ -3382,6 +3427,7 @@ function Get-RiseExpectedFirewallRules {
             remotePort    = [string[]] $ports.ToArray()
             program       = $(if ($program) { $program } else { $null })
             service       = $(if ($service) { $service } else { $null })
+            localUser     = $(if ($localUser) { $localUser } else { $null })
         }
         $byName[$name] = $detail
     }
@@ -3430,6 +3476,137 @@ function Invoke-RiseGroupPolicyRefresh {
         }
     }
     return (& $Runner)
+}
+
+# De afsluitcodes van apply-profile.ps1 voor een mislukte firewall (de stap firewall) en de codes die first-boot.ps1 erbij in de
+# staat zet. Elke andere mislukking is afsluitcode 1 (apply-profile-failed). De codes staan ook in RisePolicy.psm1
+# ($script:RiseFirewallFailureCodes); een test houdt ze gelijk.
+$script:RiseApplyProfileFailureCodes = @{
+    21 = 'firewall-agent-unreachable'
+    22 = 'firewall-dns-unreachable'
+    23 = 'firewall-apply-failed'
+    24 = 'firewall-rollback-failed'
+}
+
+function Get-RiseApplyProfileFailureCode {
+    [CmdletBinding()]
+    param([int] $ExitCode)
+    if ($script:RiseApplyProfileFailureCodes.ContainsKey($ExitCode)) { return [string] $script:RiseApplyProfileFailureCodes[$ExitCode] }
+    return 'apply-profile-failed'
+}
+
+function Get-RiseApplyProfileExitCode {
+    [CmdletBinding()]
+    param([AllowNull()][string] $Code)
+    foreach ($key in @($script:RiseApplyProfileFailureCodes.Keys)) {
+        if ([string] $script:RiseApplyProfileFailureCodes[$key] -ceq [string] $Code) { return [int] $key }
+    }
+    return 1
+}
+
+# De controle na het dichtzetten van de firewall, als SYSTEM (net als de agent): kan dit proces de WireServer bereiken
+# (TCP 80 en 32526) en een naam oplossen? De agent doet hetzelfde als SYSTEM: de regels voor SYSTEM gelden voor dit proces
+# ook, dus een fout in die regels zie je hier en niet pas als de agent wegvalt. De metadata-service (TCP 80) wordt alleen
+# gemeld: mislukt die, dan blijft de firewall dicht. Connector en Resolver zijn providers (de tests geven ze mee); de
+# standaard doen echt verkeer, met een korte time-out en een paar pogingen. Geeft {Ok, Code, Detail, Checks}; Code is
+# firewall-agent-unreachable (WireServer) of firewall-dns-unreachable (naam oplossen).
+function Test-RiseAgentReachable {
+    [CmdletBinding()]
+    param(
+        [scriptblock] $Connector,
+        [scriptblock] $Resolver,
+        [scriptblock] $Sleep,
+        [string] $WireServer = '168.63.129.16',
+        [string] $MetadataService = '169.254.169.254',
+        [string] $DnsName = 'login.microsoftonline.com',
+        [int] $Attempts = 3,
+        [int] $TimeoutMilliseconds = 3000,
+        [int] $WaitSeconds = 2
+    )
+    if ($null -eq $Connector) {
+        # Een TCP-verbinding met een time-out. connected, of een korte reden: blocked (WSAEACCES: de firewall weigert),
+        # timeout of socket-<code>.
+        $Connector = {
+            param([string] $Address, [int] $Port, [int] $TimeoutMilliseconds)
+            $client = New-Object System.Net.Sockets.TcpClient
+            try {
+                $pending = $client.BeginConnect($Address, $Port, $null, $null)
+                if (-not $pending.AsyncWaitHandle.WaitOne($TimeoutMilliseconds, $false)) { return 'timeout' }
+                $client.EndConnect($pending)
+                return 'connected'
+            }
+            catch [System.Net.Sockets.SocketException] {
+                if ($_.Exception.SocketErrorCode -eq [System.Net.Sockets.SocketError]::AccessDenied) { return 'blocked' }
+                return ('socket-' + [int] $_.Exception.SocketErrorCode)
+            }
+            finally {
+                $client.Close()
+            }
+        }
+    }
+    if ($null -eq $Resolver) {
+        # Het aantal adressen dat de naam oplost, of een korte reden.
+        $Resolver = {
+            param([string] $Name, [int] $TimeoutMilliseconds)
+            $pending = [System.Net.Dns]::BeginGetHostAddresses($Name, $null, $null)
+            if (-not $pending.AsyncWaitHandle.WaitOne($TimeoutMilliseconds, $false)) { return 'timeout' }
+            return @([System.Net.Dns]::EndGetHostAddresses($pending)).Count
+        }
+    }
+    if ($null -eq $Sleep) { $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds } }
+
+    $connectAction = {
+        param($Provider, [string] $Address, [int] $Port, [int] $Timeout)
+        $result = & $Provider $Address $Port $Timeout
+        if ([string] $result -ceq 'connected') { return 'ok' }
+        return ([string] $result)
+    }
+    $resolveAction = {
+        param($Provider, [string] $Name, [int] $Timeout)
+        $count = & $Provider $Name $Timeout
+        if ($count -is [int] -and $count -gt 0) { return 'ok' }
+        return ('geen-adres-' + [string] $count)
+    }
+    $wire80 = Invoke-RiseCheckWithRetry -Name 'wireserver-80' -Action $connectAction -ActionArguments @($Connector, $WireServer, 80, $TimeoutMilliseconds) -Tries $Attempts -WaitSeconds $WaitSeconds -Sleep $Sleep
+    $wire32526 = Invoke-RiseCheckWithRetry -Name 'wireserver-32526' -Action $connectAction -ActionArguments @($Connector, $WireServer, 32526, $TimeoutMilliseconds) -Tries $Attempts -WaitSeconds $WaitSeconds -Sleep $Sleep
+    $dns = Invoke-RiseCheckWithRetry -Name 'dns' -Action $resolveAction -ActionArguments @($Resolver, $DnsName, $TimeoutMilliseconds) -Tries $Attempts -WaitSeconds $WaitSeconds -Sleep $Sleep
+    $metadata = Invoke-RiseCheckWithRetry -Name 'imds-80' -Action $connectAction -ActionArguments @($Connector, $MetadataService, 80, $TimeoutMilliseconds) -Tries 1 -WaitSeconds 0 -Sleep $Sleep
+
+    $checks = @($wire80, $wire32526, $dns, $metadata)
+    $code = $null
+    if (-not $wire80.Ok -or -not $wire32526.Ok) { $code = 'firewall-agent-unreachable' }
+    elseif (-not $dns.Ok) { $code = 'firewall-dns-unreachable' }
+    $texts = New-Object System.Collections.Generic.List[string]
+    foreach ($check in $checks) {
+        $state = 'ok'
+        if (-not $check.Ok) { $state = $check.Detail }
+        [void] $texts.Add($check.Name + '=' + $state)
+    }
+    return [pscustomobject]@{ Ok = ($null -eq $code); Code = $code; Detail = ($texts -join '; '); Checks = $checks }
+}
+
+# Een controle met een paar pogingen: Action geeft 'ok' of een korte reden. Een uitzondering telt als mislukte poging.
+function Invoke-RiseCheckWithRetry {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Mandatory)][scriptblock] $Action,
+        [object[]] $ActionArguments = @(),
+        [int] $Tries = 1,
+        [int] $WaitSeconds = 0,
+        [Parameter(Mandatory)][scriptblock] $Sleep
+    )
+    $detail = 'niet gedaan'
+    $ok = $false
+    $used = 0
+    for ($n = 1; $n -le $Tries; $n++) {
+        $used = $n
+        try { $detail = [string] (& $Action @ActionArguments) }
+        catch { $detail = 'fout' }
+        if ($detail -ceq 'ok') { $ok = $true; break }
+        if ($n -lt $Tries) { & $Sleep $WaitSeconds }
+    }
+    return [pscustomobject]@{ Name = $Name; Ok = $ok; Detail = (ConvertTo-RiseAscii -Text $detail -MaxLength 40); Attempts = $used }
 }
 
 #endregion
@@ -4226,7 +4403,8 @@ function Get-RiseFirewallVerdict {
         [AllowNull()] $Rules,
         [Parameter(Mandatory)][string] $Program,
         [Parameter(Mandatory)][string] $Address,
-        [Parameter(Mandatory)][int] $Port
+        [Parameter(Mandatory)][int] $Port,
+        [AllowNull()][string] $UserSid
     )
     $profileList = ConvertTo-RiseFlatList $Profiles
     if ($profileList.Count -eq 0) { return [pscustomobject]@{ Verdict = 'unknown'; Reason = 'profiles-unreadable' } }
@@ -4237,6 +4415,10 @@ function Get-RiseFirewallVerdict {
     }
     if ($null -eq $Rules) { return [pscustomobject]@{ Verdict = 'unknown'; Reason = 'rules-unreadable' } }
     $programKey = ConvertTo-RiseFirewallBindingKey $Program -Path
+    # Een toestemming voor SYSTEM (of een service-account) past niet op een gewone gebruiker. Alleen als de poging van een
+    # bekende gebruiker is (UserSid) en elke SID van de regel van SYSTEM, LOCAL SERVICE of NETWORK SERVICE is. Zonder UserSid
+    # of met een andere SID kan de regel passen.
+    $serviceAccounts = @('S-1-5-18', 'S-1-5-19', 'S-1-5-20')
     foreach ($rule in (ConvertTo-RiseFlatList $Rules)) {
         if (([string] (Get-RiseAnyProperty $rule @('Direction'))) -ine 'Outbound') { continue }
         if (([string] (Get-RiseAnyProperty $rule @('Action'))) -ine 'Allow') { continue }
@@ -4246,6 +4428,14 @@ function Get-RiseFirewallVerdict {
         if ((ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $rule @('Service'))) -cne 'any') { continue }
         $ruleProgram = ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $rule @('Program')) -Path
         if ($ruleProgram -cne 'any' -and $ruleProgram -cne $programKey) { continue }
+        if ((ConvertTo-RiseFirewallUserKey (Get-RiseAnyProperty $rule @('LocalUser'))) -cne 'any' -and -not [string]::IsNullOrEmpty($UserSid) -and ($serviceAccounts -cnotcontains $UserSid.ToUpperInvariant())) {
+            $ruleSids = @(Get-RiseFirewallUserSid -Value (Get-RiseAnyProperty $rule @('LocalUser')))
+            $onlyServiceAccounts = ($ruleSids.Count -gt 0)
+            foreach ($ruleSid in $ruleSids) {
+                if (-not $ruleSid.StartsWith('A:', [System.StringComparison]::Ordinal) -or ($serviceAccounts -cnotcontains $ruleSid.Substring(2))) { $onlyServiceAccounts = $false }
+            }
+            if ($onlyServiceAccounts) { continue }
+        }
         if ((Test-RiseFirewallPortSet -Values (Get-RiseAnyProperty $rule @('RemotePort')) -Port $Port) -ceq 'no') { continue }
         if ((Test-RiseFirewallAddressSet -Values (Get-RiseAnyProperty $rule @('RemoteAddress')) -Address $Address) -ceq 'no') { continue }
         return [pscustomobject]@{ Verdict = 'unknown'; Reason = ('rule:' + [string] (Get-RiseAnyProperty $rule @('Name'))) }

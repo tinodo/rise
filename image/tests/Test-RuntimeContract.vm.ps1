@@ -16,6 +16,7 @@ $script:RuntimeGuards = @{
 
 # Testbewaking: de testlib raakt de firewall van de machine nooit aan.
 function New-RiseFirewallBackend { throw 'test-guard: New-RiseFirewallBackend' }
+function Invoke-RiseNetsh { param([string[]] $Arguments) throw 'test-guard: Invoke-RiseNetsh' }
 '@
     RiseAppControl = @'
 
@@ -33,7 +34,7 @@ function Get-RiseActivePolicyDirectory {
 # De namen van de interne functies die de testbewaking vervangt. Bestaat er een niet meer in de echte module,
 # dan bewaakt de testlib niet meer wat hij bewaken moet; de contracttest meldt dat.
 $script:RuntimeGuardedFunctions = [ordered]@{
-    RisePolicy     = @('New-RiseFirewallBackend')
+    RisePolicy     = @('New-RiseFirewallBackend', 'Invoke-RiseNetsh')
     RiseAppControl = @('Invoke-RiseAppLocker', 'Invoke-RiseCiTool', 'Get-RiseActivePolicyDirectory')
 }
 
@@ -48,7 +49,7 @@ $script:ModuleContract = [ordered]@{
         'Get-RiseFirewallRules'        = @('Directory', 'Name')
         'Get-RiseEdgeFirewallRules'    = @('Sites')
         'Get-RiseFirewallPlan'         = @('Rules', 'Resolver', 'SkipUnresolved')
-        'Invoke-RiseFirewallPlan'      = @('Plan', 'Apply')
+        'Invoke-RiseFirewallPlan'      = @('Plan', 'Apply', 'Verify', 'SnapshotPath')
         'Resolve-RiseHostAddress'      = @('HostName')
     }
     RiseAppControl = [ordered]@{
@@ -317,7 +318,9 @@ function ConvertTo-RuntimeActualFirewallDetails {
         if ($step.Program) { $program = [string] $step.Program }
         $service = 'Any'
         if ($step.Service) { $service = [string] $step.Service }
-        [void] $details.Add([pscustomobject]@{ Name = $step.Name; Direction = $step.Direction; Action = $step.Action; Enabled = 'True'; Protocol = $step.Protocol; RemotePort = [string[]] @($step.RemotePort); RemoteAddress = [string[]] @($step.RemoteAddress); Program = $program; Service = $service })
+        $localUser = 'Any'
+        if ($step.LocalUser) { $localUser = [string] $step.LocalUser }
+        [void] $details.Add([pscustomobject]@{ Name = $step.Name; Direction = $step.Direction; Action = $step.Action; Enabled = 'True'; Protocol = $step.Protocol; RemotePort = [string[]] @($step.RemotePort); RemoteAddress = [string[]] @($step.RemoteAddress); Program = $program; Service = $service; LocalUser = $localUser })
     }
     return $details.ToArray()
 }

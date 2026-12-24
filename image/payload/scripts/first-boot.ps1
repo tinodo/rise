@@ -254,7 +254,7 @@ function Invoke-FirstBoot {
             Add-Line ('3. Dienst ' + $name + ': stoppen en op Disabled zetten (nu: ' + $info.Status + '/' + $info.StartType + ').')
         }
         Add-Line '3. Controleert dat niets luistert op TCP 5985 en 5986.'
-        Add-Line ('4. Roept ' + (Join-Path $PSScriptRoot 'apply-profile.ps1') + ' -Apply aan (zie het plan van dat script). Is dit profiel al toegepast en slaagt de eigen controle (stap 5) nu, dan wordt de stap overgeslagen; anders wordt het profiel opnieuw toegepast.')
+        Add-Line ('4. Roept ' + (Join-Path $PSScriptRoot 'apply-profile.ps1') + ' -Apply aan (zie het plan van dat script). De firewall gaat daarin als transactie en als laatste dicht, met een controle als SYSTEM (WireServer, DNS); mislukt die, dan wordt alles teruggedraaid en is de reden firewall-agent-unreachable, firewall-dns-unreachable, firewall-apply-failed of firewall-rollback-failed. Is dit profiel al toegepast en slaagt de eigen controle (stap 5) nu, dan wordt de stap overgeslagen; anders wordt het profiel opnieuw toegepast.')
         Add-Line '5. Eigen controle. Moet nu kloppen: firewall standaard dicht op de drie profielen, actieve regels gelijk aan de verwachte lijst, AppLocker-regels gelijk aan de vastgelegde vingerafdruk, Application Identity op automatisch, profiel toegepast, WinRM en Secondary Logon uit, de .cip-bestanden van applicatiecontrole (twee basisbeleiden en de aanvullingen) gekopieerd, beide lagen van Registry.pol compleet en elk met een gpt.ini met de extensielijst van het register. Mag na de herstart pas actief zijn (pendingReboot): applicatiecontrole, de service Application Identity en het beleid van de computer.'
         Add-Line ('6. Schrijft ' + (Get-RisePath -Name FirstBootFile) + ' (met pendingReboot en de opstarttijd) en zet de taak ''RISE First Boot'' uit. Het script registreert de host niet en herstart de machine niet; de probe zegt pas ready na een herstart als pendingReboot waar is.')
         if ($previousResult -eq 'success') { Add-Line 'Let op: de eerste start is al geslaagd; een uitvoering met -Apply doet niets meer.' }
@@ -409,7 +409,7 @@ function Invoke-FirstBoot {
             # apply-profile.ps1 laadt de modules opnieuw en sluit het logboek af; hier gaat het eigen logboek verder.
             Set-RiseRoot -Path $Root
             Start-RiseLog -Name 'first-boot'
-            if ($code -ne 0) { return (Stop-WithFailure -State $state -Step 'apply-profile' -Code 'apply-profile-failed') }
+            if ($code -ne 0) { return (Stop-WithFailure -State $state -Step 'apply-profile' -Code (Get-RiseApplyProfileFailureCode -ExitCode $code)) }
             $applyCode = 'applied'
             if ($reapply) { $applyCode = 'reapplied' }
             Set-RiseFirstBootStep -State $state -Name 'apply-profile' -Status success -Code $applyCode -Time (& $now)

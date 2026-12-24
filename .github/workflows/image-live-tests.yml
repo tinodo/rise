@@ -24,7 +24,7 @@ concurrency:
 jobs:
   live-tests:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - name: Checkout

@@ -115,7 +115,11 @@ Invoke-ImageTest -Name 'Schema applied-profile en firewall-expected' -Action {
     Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0].protocol = 'ICMP' }) 'firewall-expected.schema.json' 'een ander protocol'
     Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0].remotePort = @('http') }) 'firewall-expected.schema.json' 'een poort die geen getal is'
     Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0].PSObject.Properties.Remove('service') }) 'firewall-expected.schema.json' 'zonder de binding aan een service'
-    Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0] | Add-Member -NotePropertyName localUser -NotePropertyValue 'x' }) 'firewall-expected.schema.json' 'een onbekende eigenschap in een regel'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0] | Add-Member -NotePropertyName owner -NotePropertyValue 'x' }) 'firewall-expected.schema.json' 'een onbekende eigenschap in een regel'
+    Assert-Valid (Edit-Doc $expected { param($d) $d.details[0] | Add-Member -NotePropertyName localUser -NotePropertyValue 'D:(A;;CC;;;S-1-5-18)' }) 'firewall-expected.schema.json' 'een regel gebonden aan SYSTEM (localUser)'
+    Assert-Valid (Edit-Doc $expected { param($d) $d.details[0] | Add-Member -NotePropertyName localUser -NotePropertyValue $null }) 'firewall-expected.schema.json' 'localUser mag leeg zijn'
+    Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0] | Add-Member -NotePropertyName localUser -NotePropertyValue 5 }) 'firewall-expected.schema.json' 'localUser is een tekst'
+    Assert-Valid (Edit-Doc $expected { param($d) $d.details[0].direction = 'Inbound' }) 'firewall-expected.schema.json' 'een inkomende regel (het DHCP-antwoord)'
     Assert-Invalid (Edit-Doc $expected { param($d) $d.details[0].name = 'azure-wireserver' }) 'firewall-expected.schema.json' 'een regel zonder voorvoegsel rise- bij de details'
 }
 

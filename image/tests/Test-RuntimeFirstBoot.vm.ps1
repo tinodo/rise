@@ -715,6 +715,34 @@ Invoke-ImageTest -Name 'first-boot: hervatten na een fout leest het vastgelegde 
     }
 }
 
+Invoke-ImageTest -Name 'first-boot: de afsluitcode van apply-profile (21 tot en met 24, de firewall) wordt de reden in de staat; een andere afsluitcode blijft apply-profile-failed' -Action {
+    $cases = @(
+        @{ Exit = 21; Code = 'firewall-agent-unreachable' },
+        @{ Exit = 22; Code = 'firewall-dns-unreachable' },
+        @{ Exit = 23; Code = 'firewall-apply-failed' },
+        @{ Exit = 24; Code = 'firewall-rollback-failed' },
+        @{ Exit = 1; Code = 'apply-profile-failed' },
+        @{ Exit = 99; Code = 'apply-profile-failed' }
+    )
+    foreach ($case in $cases) {
+        $environment = New-FirstBootEnvironment
+        try {
+            $setup = New-FirstBootProviders -Environment $environment
+            $exit = [int] $case.Exit
+            $setup.Providers['ApplyProfile'] = { param($ApplyRoot, $ApplyLibPath) return $exit }.GetNewClosure()
+            $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+            Assert-Equal 1 $result.Exit ('first-boot mislukt bij afsluitcode ' + $exit)
+            $state = Read-FirstBootState -Environment $environment
+            Assert-Equal $case.Code $state.failure ('de reden bij afsluitcode ' + $exit)
+            Assert-Equal 'failed' $state.result 'mislukt'
+            Assert-Equal 0 $environment.Clock.Disables ('de taak blijft aan: de VM blijft bereikbaar voor een nieuwe poging (' + $exit + ')')
+        }
+        finally {
+            Remove-FirstBootEnvironment -Environment $environment
+        }
+    }
+}
+
 Invoke-ImageTest -Name 'first-boot: een profiel dat al is toegepast wordt alleen overgeslagen als de eigen controle nu slaagt, anders opnieuw toegepast' -Action {
     # Een eerste poging die op de eigen controle strandt (de firewall heeft een extra regel), en een tweede poging waarin
     # dat is hersteld: de controle slaagt, dus de stap wordt overgeslagen.

@@ -537,6 +537,35 @@ Invoke-ImageTest -Name 'Firewallbeleid: een uitgaande verbinding is alleen uitge
     Assert-Equal 'unknown' (& $verdict @((& $rule 'imds' '169.254.169.254' '80')) $profiles '169.254.169.254' 80) 'en voor de metadata-service zelf kan hij passen'
 }
 
+Invoke-ImageTest -Name 'Firewallbeleid: een toestemming voor SYSTEM sluit een student uit, maar niet als de gebruiker onbekend is of een andere regel kan passen' -Action {
+    $block = { param($n) [pscustomobject]@{ Name = $n; Enabled = 'True'; DefaultOutboundAction = 'Block' } }
+    $profiles = @((& $block 'Domain'), (& $block 'Private'), (& $block 'Public'))
+    $system = 'D:(A;;CC;;;S-1-5-18)'
+    $rule = {
+        param($Name, $LocalUser, $Address = '168.63.129.16', $Port = '80')
+        [pscustomobject]@{ Name = $Name; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemoteAddress = @($Address); RemotePort = @($Port); Program = 'Any'; Service = 'Any'; LocalUser = $LocalUser }
+    }
+    $nslookup = 'C:\Windows\System32\nslookup.exe'
+    $student = 'S-1-5-21-1-2-3-1001'
+    $verdict = { param($Rules, $UserSid) (Get-RiseFirewallVerdict -Profiles $profiles -Rules $Rules -Program $nslookup -Address '168.63.129.16' -Port 80 -UserSid $UserSid).Verdict }
+
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'wire' $system)) $student) 'een regel voor SYSTEM laat een student niet door'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'wire' 'O:LSD:(A;;CC;;;SY)')) $student) 'ook als Windows de SDDL met SY schrijft'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' $system)) 'S-1-5-18') 'voor SYSTEM zelf kan hij passen'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' $system)) 's-1-5-19') 'voor LOCAL SERVICE kan hij passen (hoofdletters maken niet uit)'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' $system)) $null) 'zonder gebruiker is niets uitgesloten'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' $system)) '') 'ook niet met een lege gebruiker'
+    Assert-Equal 'unknown' ((Get-RiseFirewallVerdict -Profiles $profiles -Rules @((& $rule 'wire' $system)) -Program $nslookup -Address '168.63.129.16' -Port 80).Verdict) 'en niet als de parameter ontbreekt (het gedrag van voor de binding)'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' 'D:(A;;CC;;;BU)')) $student) 'een regel voor gewone gebruikers kan een student wel treffen'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' 'D:(A;;CC;;;WD)')) $student) 'een regel voor iedereen ook'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' 'D:(A;;CC;;;S-1-5-18)(A;;CC;;;BU)')) $student) 'een regel voor SYSTEM en gebruikers ook'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' 'D:(D;;CC;;;S-1-5-18)')) $student) 'een weigering telt niet als een toestemming voor SYSTEM: voorzichtig, dus kan passen'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' 'onleesbaar')) $student) 'een SDDL die niet te lezen is, kan passen'
+    Assert-Equal 'blocked' (& $verdict @((& $rule 'wire' $system '10.0.0.0/8' '443')) $student) 'een SYSTEM-regel voor een ander adres blijft uitgesloten'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' $system), (& $rule 'open' 'Any')) $student) 'een tweede regel zonder gebruiker kan wel passen'
+    Assert-Equal 'unknown' (& $verdict @((& $rule 'wire' 'Any')) $student) 'LocalUser Any is een regel voor iedereen'
+}
+
 Invoke-ImageTest -Name 'Edge: een URL buiten de lijst is geblokkeerd volgens het beleid, zonder Edge te starten' -Action {
     $url = 'https://rise-acc-abcdef01.invalid/'
     $allow = @('https://.exam.example.nl', 'https://.docs.example.nl')

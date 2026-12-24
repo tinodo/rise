@@ -29,38 +29,46 @@
       "service": "Dhcp"
     },
     {
-      "name": "rise-wireserver-guest-agent",
-      "description": "WireServer voor de Azure Guest Agent (TCP 80 en 32526). Learn: de VM-agent moet dit kunnen bereiken. Geen blokregel voor studenten (zie README).",
+      "name": "rise-dhcp-client-reply",
+      "description": "DHCP-antwoord (inkomend UDP, bronpoort 67, naar poort 68) voor de DHCP Client-service. De ingebouwde inkomende regels zijn weg. NIET GEMETEN op een VM.",
+      "action": "Allow",
+      "direction": "Inbound",
+      "protocol": "UDP",
+      "remotePorts": [67],
+      "service": "Dhcp"
+    },
+    {
+      "name": "rise-wireserver-system",
+      "description": "WireServer (TCP 80 en 32526) voor SYSTEM: RdAgent en WindowsAzureGuestAgent. Een regel per service past niet (service-SID-type NONE, gemeten op de runner en op een test-VM). Geen regel voor studenten.",
       "action": "Allow",
       "direction": "Outbound",
       "protocol": "TCP",
       "remoteAddresses": ["168.63.129.16"],
       "remotePorts": [80, 32526],
-      "service": "WindowsAzureGuestAgent"
+      "localUser": "D:(A;;CC;;;S-1-5-18)"
     },
     {
-      "name": "rise-wireserver-rdagent",
-      "description": "WireServer voor de service RdAgent van de Azure VM-agent: heartbeats naar de host (TCP 80 en 32526).",
-      "action": "Allow",
-      "direction": "Outbound",
-      "protocol": "TCP",
-      "remoteAddresses": ["168.63.129.16"],
-      "remotePorts": [80, 32526],
-      "service": "RdAgent"
-    },
-    {
-      "name": "rise-imds-guest-agent",
-      "description": "Metadata-service (TCP 80) voor de Guest Agent en de extensies, onder meer de Entra-join. Binding aan de agentservice is een aanname: proef 5.",
+      "name": "rise-imds-system",
+      "description": "Metadata-service (TCP 80) voor SYSTEM: de Guest Agent, de handlers van de extensies, de Entra-join en de AVD-agent. Niet voor studenten: de metadata-service bevat het profiel.",
       "action": "Allow",
       "direction": "Outbound",
       "protocol": "TCP",
       "remoteAddresses": ["169.254.169.254"],
       "remotePorts": [80],
-      "service": "WindowsAzureGuestAgent"
+      "localUser": "D:(A;;CC;;;S-1-5-18)"
+    },
+    {
+      "name": "rise-azure-https-system",
+      "description": "TCP 443 voor SYSTEM: agent, Run Command, extensies, Entra-join. Bewust ruim: elk SYSTEM-proces (ook Defender, Edge Update, Windows Update) mag overal heen. AzureCloud is geen vaste lijst. Zie README.",
+      "action": "Allow",
+      "direction": "Outbound",
+      "protocol": "TCP",
+      "remotePorts": [443],
+      "localUser": "D:(A;;CC;;;S-1-5-18)"
     },
     {
       "name": "rise-imds-avd-agent",
-      "description": "Metadata-service (TCP 80) voor de AVD-agent; staat in de lijst van de session host op Learn. Binding aan RDAgentBootLoader is een aanname: proef 5.",
+      "description": "Metadata-service (TCP 80) voor de AVD-agent (RDAgentBootLoader). NIET GEMETEN en NIET bewezen: het SID-type van die service is onbekend en kan NONE zijn, zoals bij de Azure-agent.",
       "action": "Allow",
       "direction": "Outbound",
       "protocol": "TCP",
@@ -69,17 +77,8 @@
       "service": "RDAgentBootLoader"
     },
     {
-      "name": "rise-azure-https-guest-agent",
-      "description": "Uitgaand TCP 443 voor de Guest Agent: resultaat van Run Command, extensies en Entra-join. De adresset AzureCloud is geen vaste lijst: open punt, daarom geen adres.",
-      "action": "Allow",
-      "direction": "Outbound",
-      "protocol": "TCP",
-      "remotePorts": [443],
-      "service": "WindowsAzureGuestAgent"
-    },
-    {
       "name": "rise-avd-agent-https",
-      "description": "AVD-agent naar de AVD-hosts (TCP 443). De lijst heeft jokertekens en Learn geeft geen IP-bereiken: daarom geen adres. De grens op hostnaam ligt bij de netwerkbeheerder.",
+      "description": "AVD-agent naar de AVD-hosts (TCP 443), zonder adres: jokertekens kunnen niet. NIET GEMETEN en NIET bewezen: de binding aan RDAgentBootLoader (SID-type onbekend, kan NONE zijn).",
       "action": "Allow",
       "direction": "Outbound",
       "protocol": "TCP",
@@ -88,7 +87,7 @@
     },
     {
       "name": "rise-avd-session-https",
-      "description": "Verbinding van de sessie naar de AVD-gateway (reverse connect, TCP 443). Welke service dat verkeer maakt is niet vastgesteld; aanname TermService, proef 5.",
+      "description": "Verbinding van de sessie naar de AVD-gateway (TCP 443). NIET GEMETEN en NIET bewezen: welke service dat verkeer maakt (aanname TermService; het SID-type is op een werkplek UNRESTRICTED).",
       "action": "Allow",
       "direction": "Outbound",
       "protocol": "TCP",
@@ -97,7 +96,7 @@
     },
     {
       "name": "rise-avd-turn-optional",
-      "description": "OPTIONEEL: relayverbinding (TURN) naar 51.5.0.0/16 (UDP 3478). Zonder deze regel gaat AVD via TCP. Binding aan TermService is een aanname: proef 5.",
+      "description": "OPTIONEEL: relay (TURN) naar 51.5.0.0/16 (UDP 3478). Zonder deze regel gaat AVD via TCP. NIET GEMETEN en NIET bewezen: de binding aan TermService (aanname).",
       "action": "Allow",
       "direction": "Outbound",
       "protocol": "UDP",

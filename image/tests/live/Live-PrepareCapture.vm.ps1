@@ -105,12 +105,32 @@ function Get-MachineSettings {
 }
 
 # Een regel voor de log. In het meetscript voor SYSTEM (waar $script:MeasureFile gezet is) gaat ze naar het uitvoerbestand dat de toets
-# daarna leest; anders naar de log.
+# daarna leest; anders naar de log. De toets leest dat bestand terwijl het script nog schrijft: een schrijfpoging die precies dan op een
+# deelschending stuit, wordt een paar keer herhaald (anders stopt het meetscript en komt er nooit een KLAAR).
 function Write-Meting {
     param([string] $Text)
     $line = [string] ($Text -replace '[^\x20-\x7E]', '?')
-    if ($script:MeasureFile) { [System.IO.File]::AppendAllText($script:MeasureFile, $line + "`r`n") }
+    if ($script:MeasureFile) {
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try { [System.IO.File]::AppendAllText($script:MeasureFile, $line + "`r`n"); break }
+            catch [System.IO.IOException] { if ($attempt -ge 5) { throw }; Start-Sleep -Milliseconds 100 }
+        }
+    }
     else { $line | Out-Host }
+}
+
+# Leest een bestand waar een ander proces nog in schrijft, zonder die schrijver te blokkeren: de lezer deelt schrijftoegang (de gewone
+# ReadAllText niet, en dan faalt AppendAllText van het meetscript op een deelschending als de toets precies dan leest).
+function Read-SharedText {
+    param([string] $Path)
+    $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+    try {
+        $reader = New-Object System.IO.StreamReader($stream)
+        return $reader.ReadToEnd()
+    }
+    finally {
+        $stream.Dispose()
+    }
 }
 
 function Get-Prop {
@@ -1021,7 +1041,7 @@ function Invoke-AsSystem {
         while ($watch.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
             Start-Sleep -Seconds 3
             $text = ''
-            try { if ([System.IO.File]::Exists($outPath)) { $text = [System.IO.File]::ReadAllText($outPath) } } catch { $text = '' }
+            try { if ([System.IO.File]::Exists($outPath)) { $text = Read-SharedText -Path $outPath } } catch { $text = '' }
             if ($text.Contains('KLAAR')) { $finished = $true; break }
             $task = Get-ScheduledTask -TaskName $taskName
             $info = Get-ScheduledTaskInfo -TaskName $taskName
@@ -1039,7 +1059,10 @@ function Invoke-AsSystem {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
     }
     $lines = @()
-    if ([System.IO.File]::Exists($outPath)) { $lines = @([System.IO.File]::ReadAllLines($outPath)) }
+    if ([System.IO.File]::Exists($outPath)) {
+        $lines = @((Read-SharedText -Path $outPath) -split "`r?`n")
+        if ($lines.Count -ge 1 -and $lines[$lines.Count - 1] -eq '') { $lines = @($lines | Select-Object -First ($lines.Count - 1)) }
+    }
     return [pscustomobject]@{ Lines = $lines; TaskResult = $taskResult; Finished = $finished }
 }
 

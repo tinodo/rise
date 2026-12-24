@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Firewallregels van de VM (policy/firewall/*.json)",
-  "description": "Uitgaand is standaard dicht. Een regel noemt een service of een programma, nooit allebei leeg voor een toestemming. De hosts worden bij de eerste start omgezet naar adressen.",
+  "description": "Uitgaand is standaard dicht. Een toestemming noemt een service, een programma of (alleen in base.json) SYSTEM via localUser, nooit geen van die drie en nooit meer dan een. De hosts worden bij de eerste start omgezet naar adressen.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "rules"],
@@ -47,7 +47,7 @@
             "maxLength": 260
           },
           "localUser": {
-            "description": "Alleen voor expliciete blokregels voor studenten. Of dat op uitgaand verkeer werkt, is niet vastgesteld.",
+            "description": "SDDL van de gebruiker of groep waarvan het verkeer is (New-NetFirewallRule -LocalUser). Bij een toestemming alleen in base.json en alleen de SDDL van SYSTEM: D:(A;;CC;;;S-1-5-18); zo'n toestemming noemt dan geen service en geen programma. Bij een blokregel een vrije SDDL (bijvoorbeeld voor studenten). De services van de Azure-agent hebben service-SID-type NONE, dus een regel per service past er niet op.",
             "type": ["string", "null"],
             "maxLength": 100
           }

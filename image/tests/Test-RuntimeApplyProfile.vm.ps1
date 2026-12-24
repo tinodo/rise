@@ -47,7 +47,8 @@ function Invoke-Apply {
         [switch] $RealProtector,
         [scriptblock] $Resolver,
         [scriptblock] $AppLockerRunner,
-        [scriptblock] $FirewallApplier
+        [scriptblock] $FirewallApplier,
+        [scriptblock] $FirewallVerifier
     )
     $seen = $Environment.Seen
     $seen.AppLocker.Clear()
@@ -85,6 +86,7 @@ function Invoke-Apply {
         FirewallApplier      = $FirewallApplier
     }
     if ($RealProtector) { $arguments.Remove('PathProtector') }
+    if ($null -ne $FirewallVerifier) { $arguments['FirewallVerifier'] = $FirewallVerifier }
     if ($Apply) { $arguments['Apply'] = $true }
     if ($SkipUnresolved) { $arguments['SkipUnresolved'] = $true }
     $output = & $applyScript @arguments
@@ -636,6 +638,112 @@ Invoke-ImageTest -Name 'apply-profile: een fout in een stap geeft afsluitcode 1 
         $output = & $applyScript -Root $environment.Root -LibPath $empty
         Assert-Equal 1 $LASTEXITCODE 'ontbrekende module: afsluitcode 1'
         Assert-True ((@($output) -join ' ') -match 'FOUT: de module RiseVm is niet te laden') 'melding over de module'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: een mislukte firewall krijgt een eigen afsluitcode en wordt niet als toegepast vastgelegd; first-boot maakt er de reden van' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $cases = @(
+            @{ Message = 'firewall-agent-unreachable: wireserver-80=blocked (de firewall is teruggedraaid)'; Exit = 21; Code = 'firewall-agent-unreachable' },
+            @{ Message = 'firewall-dns-unreachable: dns=timeout (de firewall is teruggedraaid)'; Exit = 22; Code = 'firewall-dns-unreachable' },
+            @{ Message = 'firewall-apply-failed: regel maken kan niet (de firewall is teruggedraaid)'; Exit = 23; Code = 'firewall-apply-failed' },
+            @{ Message = 'firewall-rollback-failed: firewall-agent-unreachable (x); uitgaand weer open'; Exit = 24; Code = 'firewall-rollback-failed' },
+            @{ Message = 'firewall-kapot'; Exit = 1; Code = 'apply-profile-failed' },
+            @{ Message = 'iets anders'; Exit = 1; Code = 'apply-profile-failed' }
+        )
+        foreach ($case in $cases) {
+            Reset-ApplyOutputs -Environment $environment
+            $message = [string] $case.Message
+            $result = Invoke-Apply -Environment $environment -Apply -FirewallApplier { param($Plan, $Verify) throw $message }.GetNewClosure()
+            Assert-Equal $case.Exit $result.Exit ('afsluitcode voor: ' + $message)
+            Assert-True ($result.Text -match 'stap firewall mislukt: ') ('de stap staat in de melding: ' + $message)
+            Assert-Equal $case.Code (Get-RiseApplyProfileFailureCode -ExitCode $result.Exit) ('de reden in de staat van de eerste start: ' + $message)
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applied-profile.json'))) 'niet als toegepast vastgelegd'
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\firewall-expected.json'))) 'geen verwachte regels na een mislukte firewall'
+        }
+        # Een mislukking in een andere stap houdt afsluitcode 1, ook als de melding op een firewallcode lijkt.
+        Reset-ApplyOutputs -Environment $environment
+        $broken = { param($Action, $Arguments) if ($Action -eq 'set-policy') { throw 'firewall-agent-unreachable: nep' }; return 'ok' }
+        $result = Invoke-Apply -Environment $environment -Apply -AppLockerRunner $broken
+        Assert-Equal 1 $result.Exit 'alleen de stap firewall geeft een firewallcode'
+        Assert-Equal 'apply-profile-failed' (Get-RiseApplyProfileFailureCode -ExitCode 0x10) 'een onbekende afsluitcode'
+        Assert-Equal 1 (Get-RiseApplyProfileExitCode -Code $null) 'geen code geeft afsluitcode 1'
+        Assert-Equal 1 (Get-RiseApplyProfileExitCode -Code 'firewall-agent-unreachable-x') 'een code die er alleen op lijkt geeft afsluitcode 1'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: de firewall krijgt het plan, de controle en het pad van de momentopname; de uitvoer komt in het logboek' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $captured = @{ Plan = $null; Verify = $null }
+        $applier = {
+            param($Plan, $Verify)
+            $captured.Plan = $Plan
+            $captured.Verify = $Verify
+            return @('momentopname: 3 regels en 3 profielen vastgelegd', 'gedaan: stap', 'controle: wireserver-80=ok')
+        }.GetNewClosure()
+        $verifier = { [pscustomobject]@{ Ok = $true; Code = $null; Detail = 'nep' } }
+        $result = Invoke-Apply -Environment $environment -Apply -FirewallApplier $applier -FirewallVerifier $verifier
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        Assert-True ([object]::ReferenceEquals($verifier, $captured.Verify)) 'de controle van de aanroeper gaat naar de applier'
+        $operations = @($captured.Plan | ForEach-Object { $_.Operation })
+        Assert-Equal 'RemoveRiseRules' $operations[0] 'het plan begint met de eigen regels'
+        Assert-Equal 'RemoveForeignRules,SetProfile,SetProfile,SetProfile' ($operations[($operations.Count - 4)..($operations.Count - 1)] -join ',') 'en eindigt met de vreemde regels en standaard dicht'
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\apply-profile.log'))
+        Assert-True ($log.Contains('firewall: momentopname: 3 regels en 3 profielen vastgelegd') -and $log.Contains('firewall: controle: wireserver-80=ok')) 'wat de firewall deed staat in het logboek'
+        Assert-True ($log.Contains('firewall toegepast: 3 regels')) 'en het aantal regels'
+
+        # Zonder eigen controle maakt apply-profile er een die als SYSTEM de WireServer en DNS probeert.
+        $captured.Verify = $null
+        Reset-ApplyOutputs -Environment $environment
+        $result = Invoke-Apply -Environment $environment -Apply -FirewallApplier $applier
+        Assert-Equal 0 $result.Exit 'afsluitcode zonder eigen controle'
+        Assert-True ($captured.Verify -is [scriptblock] -and $captured.Verify.ToString().Contains('Test-RiseAgentReachable')) 'de standaardcontrole roept Test-RiseAgentReachable aan'
+        Assert-True ($captured.Verify.ToString().Contains('Write-RiseLog')) 'en schrijft de uitkomst in het logboek'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: een toestemming voor SYSTEM en een inkomende regel komen met localUser en richting in state\firewall-expected.json en in de vergelijking van de probe' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $base = '{"schemaVersion":1,"rules":[' +
+        '{"name":"rise-azure-wireserver","action":"Allow","direction":"Outbound","protocol":"TCP","remoteAddresses":["168.63.129.16"],"remotePorts":[80,32526],"localUser":"D:(A;;CC;;;S-1-5-18)"},' +
+        '{"name":"rise-dhcp-client-reply","action":"Allow","direction":"Inbound","protocol":"UDP","remotePorts":[67],"service":"Dhcp"}]}'
+        [IO.File]::WriteAllText((Join-Path $environment.Root 'policy\firewall\base.json'), $base, [Text.Encoding]::ASCII)
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
+        $expectedJson = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\firewall-expected.json'))
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json $expectedJson -SchemaFile 'firewall-expected.schema.json').Count 'firewall-expected.json volgens het schema'
+        $details = @(($expectedJson | ConvertFrom-Json).details)
+        $wire = $details | Where-Object { $_.name -eq 'rise-azure-wireserver' }
+        Assert-Equal 'D:(A;;CC;;;S-1-5-18)' $wire.localUser 'de platformregel is aan SYSTEM gebonden'
+        Assert-True ($null -eq $wire.service -and $null -eq $wire.program) 'en noemt geen service en geen programma'
+        $reply = $details | Where-Object { $_.name -eq 'rise-dhcp-client-reply' }
+        Assert-Equal 'Inbound|UDP|67|Dhcp' ($reply.direction + '|' + $reply.protocol + '|' + (@($reply.remotePort) -join ',') + '|' + $reply.service) 'het DHCP-antwoord is inkomend en aan de service gebonden'
+        Assert-True ($null -eq $reply.localUser) 'zonder gebruiker'
+
+        # De probe vergelijkt de actieve regels met wat het plan vastlegde, ook de gebruiker (en Windows schrijft SYSTEM als SY).
+        $plan = $environment.Seen.Plans[0]
+        $actual = @(ConvertTo-RuntimeActualFirewallDetails -Plan $plan)
+        $names = @($actual | ForEach-Object { $_.Name.ToLowerInvariant() })
+        $same = Test-RiseFirewallDetails -ExpectedDetails $details -ActualDetails $actual -Names $names
+        Assert-True $same.Ok ('het plan en de actieve regels zijn gelijk: ' + ($same.Differences -join ','))
+        ($actual | Where-Object { $_.Name -eq 'rise-azure-wireserver' }).LocalUser = 'O:LSD:(A;;CC;;;SY)'
+        Assert-True (Test-RiseFirewallDetails -ExpectedDetails $details -ActualDetails $actual -Names $names).Ok 'SYSTEM als SY in de SDDL van Windows is dezelfde gebruiker'
+        ($actual | Where-Object { $_.Name -eq 'rise-azure-wireserver' }).LocalUser = 'Any'
+        Assert-Equal 'rise-azure-wireserver:local-user' ((Test-RiseFirewallDetails -ExpectedDetails $details -ActualDetails $actual -Names $names).Differences -join ',') 'een regel die niet meer aan SYSTEM gebonden is, wijkt af'
+        ($actual | Where-Object { $_.Name -eq 'rise-azure-wireserver' }).LocalUser = 'O:LSD:(A;;CC;;;WD)'
+        Assert-Equal 'rise-azure-wireserver:local-user' ((Test-RiseFirewallDetails -ExpectedDetails $details -ActualDetails $actual -Names $names).Differences -join ',') 'een regel voor iedereen wijkt af'
     }
     finally {
         Remove-ApplyEnvironment -Environment $environment

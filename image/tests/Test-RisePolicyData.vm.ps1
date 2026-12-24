@@ -236,40 +236,67 @@ Invoke-ImageTest -Name 'Registry.pol: de echte gegevens geven per scope een best
     Assert-Equal ($script:Machine.Count + $sites.Count) $readEdge.Count 'de dynamische Edge-regels botsen niet met de vaste'
 }
 
-Invoke-ImageTest -Name 'Firewallgegevens: geen blokregels, geen regels per gebruiker, elke toestemming is gebonden aan een service' -Action {
+Invoke-ImageTest -Name 'Firewallgegevens: geen blokregels; elke toestemming is gebonden aan een service of, voor het platform, aan SYSTEM' -Action {
     $script:Rules = @(Get-RiseFirewallRules -Directory $firewallDirectory)
     Assert-True ($script:Rules.Count -ge 10) 'er zijn regels'
-    $known = @('Dnscache', 'Dhcp', 'WindowsAzureGuestAgent', 'RdAgent', 'RDAgentBootLoader', 'TermService', 'sppsvc', 'CryptSvc')
+    # De services van de Azure-agent (WindowsAzureGuestAgent, RdAgent) hebben service-SID-type NONE (gemeten op de runner):
+    # een regel per service past nooit op hun verkeer. Daarom staan ze hier niet, en is het platform aan SYSTEM gebonden.
+    $known = @('Dnscache', 'Dhcp', 'RDAgentBootLoader', 'TermService', 'sppsvc', 'CryptSvc')
+    $system = 'D:(A;;CC;;;S-1-5-18)'
+    $systemRules = @('rise-wireserver-system', 'rise-imds-system', 'rise-azure-https-system')
     foreach ($rule in $script:Rules) {
         Assert-True ($rule.name.StartsWith('rise-')) "naam begint met rise-: $($rule.name)"
         Assert-Equal 'Allow' $rule.action "geen blokregel: $($rule.name)"
-        Assert-Equal 'Outbound' $rule.direction "alleen uitgaand: $($rule.name)"
-        Assert-True ($null -eq $rule.localUser) "geen regel per gebruiker: $($rule.name)"
-        Assert-True ($null -ne $rule.service -and $null -eq $rule.program) "gebonden aan een service: $($rule.name)"
-        Assert-True ($known -ccontains $rule.service) "bekende service: $($rule.service)"
+        $direction = 'Outbound'
+        if ($rule.name -ceq 'rise-dhcp-client-reply') { $direction = 'Inbound' }
+        Assert-Equal $direction $rule.direction "uitgaand, behalve het DHCP-antwoord: $($rule.name)"
+        if ($systemRules -ccontains $rule.name) {
+            Assert-Equal $system $rule.localUser "gebonden aan SYSTEM: $($rule.name)"
+            Assert-True ($null -eq $rule.service -and $null -eq $rule.program) "SYSTEM en geen service of programma: $($rule.name)"
+        }
+        else {
+            Assert-True ($null -eq $rule.localUser) "alleen de platformregels zijn aan een gebruiker gebonden: $($rule.name)"
+            Assert-True ($null -ne $rule.service -and $null -eq $rule.program) "gebonden aan een service: $($rule.name)"
+            Assert-True ($known -ccontains $rule.service) "bekende service: $($rule.service)"
+        }
         Assert-True (-not [string]::IsNullOrWhiteSpace($rule.description)) "uitleg bij $($rule.name)"
         Assert-True ($rule.hosts.Count -eq 0 -or $rule.remoteAddresses.Count -eq 0) "hosts of adressen, niet allebei: $($rule.name)"
     }
+    $withUser = @($script:Rules | Where-Object { $null -ne $_.localUser } | ForEach-Object { $_.name } | Sort-Object)
+    Assert-Equal (@($systemRules | Sort-Object) -join ',') ($withUser -join ',') 'precies drie regels voor SYSTEM'
+    Assert-Equal 0 @($script:Rules | Where-Object { @('WindowsAzureGuestAgent', 'RdAgent') -ccontains $_.service }).Count 'geen regel is aan de services van de Azure-agent gebonden'
     foreach ($file in (Get-ChildItem -LiteralPath $firewallDirectory -Filter '*.json' -File)) {
         $raw = [System.IO.File]::ReadAllText($file.FullName)
         Assert-True ($raw -notmatch '"action"\s*:\s*"Block"') "$($file.Name) bevat geen blokregel"
-        Assert-True ($raw -notmatch '"localUser"') "$($file.Name) bevat geen regel per gebruiker"
+        Assert-Equal 3 ([regex]::Matches($raw, '"localUser"')).Count "$($file.Name) heeft precies drie regels voor SYSTEM"
+        Assert-True ($raw -notmatch '"service"\s*:\s*"(WindowsAzureGuestAgent|RdAgent)"') "$($file.Name) bindt niets aan de services van de Azure-agent"
     }
 }
 
 Invoke-ImageTest -Name 'Firewallgegevens: de regels van de beslissing zijn aanwezig' -Action {
     $byName = @{}
     foreach ($rule in $script:Rules) { $byName[$rule.name] = $rule }
+    $system = 'D:(A;;CC;;;S-1-5-18)'
     $find = { param($Service, $Protocol, $Port, $Address) @($script:Rules | Where-Object {
                 $_.service -ceq $Service -and $_.protocol -ceq $Protocol -and (@($_.remotePorts) -contains $Port) -and
                 ([string]::IsNullOrEmpty($Address) -or (@($_.remoteAddresses) -contains $Address)) }).Count }
+    $findSystem = { param($Protocol, $Port, $Address) @($script:Rules | Where-Object {
+                $_.localUser -ceq $system -and $_.direction -ceq 'Outbound' -and $_.protocol -ceq $Protocol -and (@($_.remotePorts) -contains $Port) -and
+                ([string]::IsNullOrEmpty($Address) -or (@($_.remoteAddresses) -contains $Address)) }).Count }
     Assert-True ((& $find 'Dnscache' 'UDP' 53 '') -ge 1) 'DNS over UDP voor de DNS Client'
     Assert-True ((& $find 'Dnscache' 'TCP' 53 '') -ge 1) 'DNS over TCP voor de DNS Client'
-    Assert-True ((& $find 'Dhcp' 'UDP' 67 '') -ge 1) 'DHCP'
-    foreach ($port in 80, 32526) { Assert-True ((& $find 'WindowsAzureGuestAgent' 'TCP' $port '168.63.129.16') -ge 1) "WireServer poort $port voor de gastagent" }
-    Assert-True ((& $find 'WindowsAzureGuestAgent' 'TCP' 80 '169.254.169.254') -ge 1) 'metadata-service voor de gastagent'
+    Assert-True ((& $find 'Dhcp' 'UDP' 67 '') -ge 2) 'DHCP: de aanvraag (uitgaand) en het antwoord (inkomend)'
+    $reply = @($script:Rules | Where-Object { $_.service -ceq 'Dhcp' -and $_.direction -ceq 'Inbound' })
+    Assert-Equal 1 $reply.Count 'een inkomende regel voor de DHCP Client'
+    Assert-Equal 'UDP,67' ($reply[0].protocol + ',' + (@($reply[0].remotePorts) -join ',')) 'het antwoord komt van bronpoort 67 (UDP)'
+    foreach ($port in 80, 32526) { Assert-True ((& $findSystem 'TCP' $port '168.63.129.16') -ge 1) "WireServer poort $port voor SYSTEM (de agent)" }
+    Assert-True ((& $findSystem 'TCP' 80 '169.254.169.254') -ge 1) 'metadata-service voor SYSTEM'
+    Assert-True ((& $findSystem 'TCP' 443 '') -ge 1) 'TCP 443 voor SYSTEM: de gastagent en RdAgent (voor updates)'
     Assert-True ((& $find 'RDAgentBootLoader' 'TCP' 80 '169.254.169.254') -ge 1) 'metadata-service voor de AVD-agent'
     Assert-True ((& $find 'RDAgentBootLoader' 'TCP' 443 '') -ge 1) 'AVD-agent naar de AVD-hosts op 443'
+    foreach ($name in 'rise-imds-avd-agent', 'rise-avd-agent-https', 'rise-avd-session-https', 'rise-avd-turn-optional') {
+        Assert-True ($byName[$name].description -cmatch 'NIET GEMETEN en NIET bewezen') "de AVD-regel $name is als niet gemeten en niet bewezen gemarkeerd"
+    }
     Assert-True ((& $find 'sppsvc' 'TCP' 1688 '') -ge 1) 'activering (KMS) op 1688'
     Assert-True ((& $find 'CryptSvc' 'TCP' 80 '') -ge 1) 'certificaathosts op 80'
     Assert-Equal 'azkms.core.windows.net' (@($script:Rules | Where-Object { $_.name -ceq 'rise-activation-kms' })[0].hosts -join ',') 'host van de activering'
@@ -282,7 +309,7 @@ Invoke-ImageTest -Name 'Firewallgegevens: de regels van de beslissing zijn aanwe
     Assert-True (@($script:Rules | Where-Object { $_.hosts.Count -gt 0 -and $_.hosts -match '[*]' }).Count -eq 0) 'geen jokertekens in hosts'
 }
 
-Invoke-ImageTest -Name 'Firewallplan van de echte regels: alles dicht, alleen de regels van RISE, hosts via de resolver' -Action {
+Invoke-ImageTest -Name 'Firewallplan van de echte regels: eerst de regels, standaard dicht als laatste, alleen de regels van RISE, hosts via de resolver' -Action {
     $calls = New-Object System.Collections.Generic.List[string]
     $resolver = {
         param($HostName)
@@ -294,24 +321,34 @@ Invoke-ImageTest -Name 'Firewallplan van de echte regels: alles dicht, alleen de
     $edge = @(Get-RiseEdgeFirewallRules -Sites @('exam.example.nl'))
     $plan = @(Get-RiseFirewallPlan -Rules (@($script:Rules) + $edge) -Resolver $resolver)
     Assert-Equal ($script:Rules.Count + 1 + 5) $plan.Count 'vijf vaste stappen en een stap per regel, ook de Edge-regel'
-    Assert-Equal 'SetProfile,SetProfile,SetProfile,RemoveForeignRules,RemoveRiseRules' (($plan[0..4] | ForEach-Object { $_.Operation }) -join ',') 'eerst dicht, dan opruimen'
-    foreach ($step in $plan[0..2]) { Assert-Equal 'Block,Block' ($step.DefaultInboundAction + ',' + $step.DefaultOutboundAction) "profiel $($step.Name) dicht" }
+    Assert-Equal 'RemoveRiseRules' $plan[0].Operation 'de eigen regels gaan eerst weg en worden opnieuw gemaakt'
+    Assert-Equal 'RemoveForeignRules,SetProfile,SetProfile,SetProfile' (($plan[($plan.Count - 4)..($plan.Count - 1)] | ForEach-Object { $_.Operation }) -join ',') 'eerst de vreemde regels weg, en dicht als laatste'
+    Assert-Equal ($script:Rules.Count + 1) @($plan | Where-Object { $_.Operation -ceq 'CreateRule' }).Count 'alle regels staan voor de vreemde regels'
+    $lastCreate = [array]::FindLastIndex($plan, [Predicate[object]] { param($s) $s.Operation -ceq 'CreateRule' })
+    Assert-True ($lastCreate -lt ($plan.Count - 4)) 'elke regel wordt gemaakt voordat de vreemde regels weggaan en voordat het dicht gaat'
+    foreach ($step in $plan[($plan.Count - 3)..($plan.Count - 1)]) { Assert-Equal 'Block,Block' ($step.DefaultInboundAction + ',' + $step.DefaultOutboundAction) "profiel $($step.Name) dicht" }
     $creates = @($plan | Where-Object { $_.Operation -ceq 'CreateRule' })
     foreach ($step in $creates) {
-        Assert-Equal 'Allow,Outbound' ($step.Action + ',' + $step.Direction) "toestemming uitgaand: $($step.Name)"
+        $direction = 'Outbound'
+        if ($step.Name -ceq 'rise-dhcp-client-reply') { $direction = 'Inbound' }
+        Assert-Equal "Allow,$direction" ($step.Action + ',' + $step.Direction) "toestemming: $($step.Name)"
         Assert-True ($step.Name.StartsWith('rise-')) "naam: $($step.Name)"
-        Assert-True (($null -ne $step.Service) -xor ($null -ne $step.Program)) "gebonden: $($step.Name)"
+        $bound = @($step.Service, $step.Program, $step.LocalUser | Where-Object { -not [string]::IsNullOrEmpty([string] $_) }).Count
+        Assert-Equal 1 $bound "gebonden aan precies een service, programma of SYSTEM: $($step.Name)"
     }
     $kms = $creates | Where-Object { $_.Name -ceq 'rise-activation-kms' }
     Assert-Equal '192.0.2.50' (@($kms.RemoteAddress) -join ',') 'de host van de activering is omgezet'
     $cert = $creates | Where-Object { $_.Name -ceq 'rise-cert-root-update' }
     Assert-Equal '192.0.2.60,192.0.2.61' (@($cert.RemoteAddress) -join ',') 'de certificaathost is omgezet'
     Assert-Equal 'azkms.core.windows.net,ctldl.windowsupdate.com,exam.example.nl' (($calls | Sort-Object) -join ',') 'de resolver kreeg alleen de hosts uit de gegevens en het profiel'
-    $wire = $creates | Where-Object { $_.Name -ceq 'rise-wireserver-guest-agent' }
+    $wire = $creates | Where-Object { $_.Name -ceq 'rise-wireserver-system' }
     Assert-Equal '168.63.129.16' (@($wire.RemoteAddress) -join ',') 'WireServer-adres'
-    Assert-Equal 'WindowsAzureGuestAgent' $wire.Service 'WireServer voor de service van de gastagent'
+    Assert-Equal '80,32526' (@($wire.RemotePort) -join ',') 'WireServer-poorten'
+    Assert-Equal 'D:(A;;CC;;;S-1-5-18)' $wire.LocalUser 'WireServer voor SYSTEM'
+    Assert-True ($null -eq $wire.Service -and $null -eq $wire.Program) 'de WireServer-regel noemt geen service en geen programma'
     $text = @(Invoke-RiseFirewallPlan -Plan $plan)
     Assert-Equal $plan.Count $text.Count 'het plan is te tonen'
+    Assert-True (@($text | Where-Object { $_ -like '*rise-wireserver-system*voor SYSTEM' }).Count -eq 1) 'de tekst van het plan noemt SYSTEM'
     Assert-Throws -Action { Get-RiseFirewallPlan -Rules $script:Rules } -Pattern 'geen resolver' -Message 'hosts zonder resolver geven een fout'
 }
 

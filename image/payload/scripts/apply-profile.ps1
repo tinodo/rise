@@ -16,8 +16,13 @@
 #         niet-beheerders   %SystemRoot%\System32\GroupPolicyUsers\S-1-5-32-545\User\Registry.pol
 #      Elke laag krijgt een gpt.ini met de extensielijst van het register; zonder die lijst past de engine niets toe.
 #      Daarna een beleidsverversing voor de computer (gpupdate /target:computer /force)
-#   5. de firewall: standaard dicht, alleen de regels van het systeem, van de pakketten en van de websites van het
-#      profiel; de namen van de verwachte regels komen in state\firewall-expected.json
+#   5. de firewall, als een transactie en als laatste: eerst alle toestaanregels (de regels van base, van de pakketten en
+#      van de websites van het profiel), dan de vreemde regels weg, en pas daarna uitgaand en inkomend standaard dicht.
+#      Daarna een controle als SYSTEM (TCP 80 en 32526 naar de WireServer en een naam oplossen); de namen van de
+#      verwachte regels komen in state\firewall-expected.json. Mislukt een stap of de controle, dan draait het script
+#      de firewall terug naar de momentopname van voor stap 5 (state\firewall-before.wfw): de VM blijft bereikbaar.
+#      Afsluitcodes: 21 firewall-agent-unreachable, 22 firewall-dns-unreachable, 23 firewall-apply-failed,
+#      24 firewall-rollback-failed (het terugzetten mislukte; uitgaand is dan toch open gezet); 1 voor elke andere fout
 #   6. vastleggen dat dit profiel is toegepast (state\applied-profile.json)
 # Zonder -Apply is dit een plan: het script leest alleen, schrijft op wat het zou doen en wijzigt niets.
 # -SkipUnresolved laat het plan hosts zonder adres overslaan (de VM blijft dan dicht voor die host). Standaard is
@@ -38,7 +43,8 @@ param(
     [scriptblock] $PathProtector,
     [scriptblock] $PolicyRefresh,
     [scriptblock] $AppLockerRunner,
-    [scriptblock] $FirewallApplier
+    [scriptblock] $FirewallApplier,
+    [scriptblock] $FirewallVerifier
 )
 
 $ErrorActionPreference = 'Stop'
@@ -190,6 +196,7 @@ function Invoke-ApplyProfile {
         else {
             Add-Line ('- firewall: plan met ' + $plan.Count + ' stappen; verwachte regels: ' + ($expectedNames -join ','))
             foreach ($line in @(Invoke-RiseFirewallPlan -Plan $plan)) { Add-Line ('    ' + $line) }
+            Add-Line '  Met -Apply: eerst een momentopname van de firewall, dan deze stappen (uitgaand en inkomend gaat als laatste dicht), dan een controle als SYSTEM (TCP 80 en 32526 naar de WireServer en een naam oplossen). Mislukt een stap of de controle, dan wordt de momentopname teruggezet en blijft de VM bereikbaar (afsluitcode 21 tot 24).'
         }
 
         $step = 'appcontrol'
@@ -261,12 +268,27 @@ function Invoke-ApplyProfile {
             Add-Line '  Daarna vraagt het script een beleidsverversing voor de computer: gpupdate /target:computer /force (alleen met -Apply). Het beleid voor niet-beheerders geldt bij de aanmelding van een student.'
         }
 
-        # De firewall gaat als laatste dicht. Na deze stap zijn er alleen nog bestanden te schrijven.
+        # De firewall gaat als laatste dicht, als transactie: de stappen staan in een vaste volgorde (eerst de regels, dan de vreemde
+        # regels weg, dan standaard dicht), daarna de controle als SYSTEM. Mislukt een stap of de controle, dan zet
+        # Invoke-RiseFirewallPlan de momentopname terug en gooit het een fout met een code (firewall-agent-unreachable, ...).
+        # Na deze stap zijn er alleen nog bestanden te schrijven.
         $step = 'firewall'
         if ($Apply) {
             if ($expectedNames.Count -lt 1) { throw 'firewall-expected-empty' }
-            if ($null -ne $FirewallApplier) { [void] (& $FirewallApplier $plan) }
-            else { [void] (Invoke-RiseFirewallPlan -Plan $plan -Apply) }
+            $verify = $FirewallVerifier
+            if ($null -eq $verify) {
+                $verify = {
+                    $result = Test-RiseAgentReachable
+                    $level = 'INFO'
+                    if (-not $result.Ok) { $level = 'ERROR' }
+                    Write-RiseLog -Message ('firewall: controle als SYSTEM: ' + $result.Detail) -Level $level
+                    return $result
+                }
+            }
+            $applied = @()
+            if ($null -ne $FirewallApplier) { $applied = @(& $FirewallApplier $plan $verify) }
+            else { $applied = @(Invoke-RiseFirewallPlan -Plan $plan -Apply -Verify $verify -SnapshotPath (Get-RisePath -Name FirewallSnapshotFile)) }
+            foreach ($line in $applied) { Write-RiseLog -Message ('firewall: ' + (ConvertTo-RiseAscii -Text ([string] $line) -MaxLength 300)) }
             Write-RiseJson -Path (Get-RisePath -Name FirewallExpectedFile) -InputObject ([ordered]@{
                     schemaVersion = 1
                     time          = (Format-RiseTime)
@@ -296,6 +318,8 @@ function Invoke-ApplyProfile {
         $message = ConvertTo-RiseAscii -Text ('' + $_.Exception.Message) -MaxLength 250
         Write-RiseLog -Message ('stap ' + $step + ' mislukt: ' + $message) -Level ERROR
         Add-Line ('FOUT: stap ' + $step + ' mislukt: ' + $message)
+        # Een mislukte firewall heeft een eigen afsluitcode (de foutmelding begint met de code); first-boot.ps1 maakt er de reden van.
+        if ($step -ceq 'firewall' -and $message -match '\A(firewall-[a-z]+(-[a-z]+){0,3})(: |\z)') { return (Get-RiseApplyProfileExitCode -Code $Matches[1]) }
         return 1
     }
     finally {

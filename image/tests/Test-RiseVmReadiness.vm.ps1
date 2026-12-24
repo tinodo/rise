@@ -415,6 +415,45 @@ Invoke-ImageTest -Name 'Firewall: adressen, poorten, protocol en binding worden 
     Assert-Equal 0 (Get-RiseExpectedFirewallRules -Plan $null).Count 'zonder plan geen regels'
 }
 
+Invoke-ImageTest -Name 'Firewall: de lokale gebruiker van een regel (SYSTEM) wordt als SID vergeleken, ook als Windows hem anders schrijft' -Action {
+    Assert-Equal 'A:S-1-5-18' (@(Get-RiseFirewallUserSid -Value 'D:(A;;CC;;;S-1-5-18)') -join ',') 'de SDDL van RISE'
+    Assert-Equal 'A:S-1-5-18' (@(Get-RiseFirewallUserSid -Value 'O:LSD:(A;;CC;;;SY)') -join ',') 'de afkorting SY met een eigenaar'
+    Assert-Equal 'A:S-1-5-18' (@(Get-RiseFirewallUserSid -Value 'D:(A;;CC;;;SY)') -join ',') 'de afkorting SY'
+    Assert-Equal 'A:S-1-5-18,A:S-1-5-32-545' (@(Get-RiseFirewallUserSid -Value 'D:(A;;CC;;;BU)(A;;CC;;;SY)') -join ',') 'meer SID''s, gesorteerd'
+    Assert-Equal 'A:S-1-5-18,D:S-1-5-32-545' (@(Get-RiseFirewallUserSid -Value 'D:(D;;CC;;;BU)(A;;CC;;;S-1-5-18)') -join ',') 'toestaan en weigeren blijven verschillend'
+    Assert-Equal 'A:S-1-5-18' (@(Get-RiseFirewallUserSid -Value 'D:(A;;CC;;;SY)(A;;CC;;;S-1-5-18)') -join ',') 'dezelfde SID in twee schrijfwijzen telt een keer'
+    Assert-Equal 0 @(Get-RiseFirewallUserSid -Value 'Any').Count 'Any heeft geen ACE''s'
+    Assert-Equal 0 @(Get-RiseFirewallUserSid -Value $null).Count 'leeg'
+    Assert-Equal 'any' (ConvertTo-RiseFirewallUserKey 'Any') 'Any'
+    Assert-Equal 'any' (ConvertTo-RiseFirewallUserKey '') 'leeg'
+    Assert-Equal 'any' (ConvertTo-RiseFirewallUserKey $null) 'null'
+    Assert-Equal 'any' (ConvertTo-RiseFirewallUserKey '*') 'een ster'
+    Assert-Equal (ConvertTo-RiseFirewallUserKey 'D:(A;;CC;;;S-1-5-18)') (ConvertTo-RiseFirewallUserKey 'O:LSD:(A;;CC;;;SY)') 'SYSTEM is SYSTEM'
+    Assert-True ((ConvertTo-RiseFirewallUserKey 'D:(A;;CC;;;S-1-5-18)') -cne (ConvertTo-RiseFirewallUserKey 'D:(A;;CC;;;S-1-5-19)')) 'een andere SID is een andere gebruiker'
+    Assert-True ((ConvertTo-RiseFirewallUserKey 'onbekend') -cne 'any') 'een tekst zonder ACE''s is geen Any'
+
+    $base = [pscustomobject]@{ name = 'rise-x'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @('168.63.129.16'); remotePort = @('80'); program = $null; service = $null; localUser = 'D:(A;;CC;;;S-1-5-18)' }
+    $actual = { param($User) [pscustomobject]@{ Name = 'rise-x'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('80'); RemoteAddress = @('168.63.129.16'); Program = 'Any'; Service = 'Any'; LocalUser = $User } }
+    Assert-Equal 0 (Get-RiseFirewallRuleDifferences -Expected $base -Actual (& $actual 'O:LSD:(A;;CC;;;SY)')).Count 'gelijk, met de SDDL van Windows'
+    Assert-Equal 'local-user' ((Get-RiseFirewallRuleDifferences -Expected $base -Actual (& $actual 'Any')) -join ',') 'een regel voor iedereen is een afwijking'
+    Assert-Equal 'local-user' ((Get-RiseFirewallRuleDifferences -Expected $base -Actual (& $actual $null)) -join ',') 'een regel zonder gebruiker ook'
+    Assert-Equal 'local-user' ((Get-RiseFirewallRuleDifferences -Expected $base -Actual (& $actual 'D:(A;;CC;;;S-1-5-19)')) -join ',') 'een andere gebruiker ook'
+    Assert-Equal 'local-user' ((Get-RiseFirewallRuleDifferences -Expected $base -Actual (& $actual 'D:(A;;CC;;;S-1-5-18)(A;;CC;;;BU)')) -join ',') 'een extra gebruiker ook'
+    $noUser = [pscustomobject]@{ name = 'rise-x'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @('168.63.129.16'); remotePort = @('80'); program = $null; service = $null }
+    Assert-Equal 0 (Get-RiseFirewallRuleDifferences -Expected $noUser -Actual (& $actual 'Any')).Count 'een bestand van voor de binding (geen localUser) betekent Any'
+    Assert-Equal 'local-user' ((Get-RiseFirewallRuleDifferences -Expected $noUser -Actual (& $actual 'D:(A;;CC;;;S-1-5-18)')) -join ',') 'en wijkt af als de regel nu aan SYSTEM gebonden is'
+
+    $rule = [pscustomobject]@{ Name = 'rise-x'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True' }
+    $withSecurity = ConvertTo-RiseFirewallDetail -Rule $rule -Port $null -Address $null -Application $null -Service $null -Security ([pscustomobject]@{ LocalUser = 'O:LSD:(A;;CC;;;SY)' })
+    Assert-Equal 'O:LSD:(A;;CC;;;SY)' $withSecurity.LocalUser 'het beveiligingsfilter geeft LocalUser'
+    Assert-Equal '' (ConvertTo-RiseFirewallDetail -Rule $rule -Port $null -Address $null -Application $null -Service $null).LocalUser 'zonder filter is LocalUser leeg (en dat is Any)'
+
+    $plan = @([pscustomobject]@{ Operation = 'CreateRule'; Name = 'rise-wireserver-system'; DisplayName = 'x'; Description = ''; Direction = 'Outbound'; Action = 'Allow'; Protocol = 'TCP'; RemoteAddress = [string[]] @('168.63.129.16'); RemotePort = [string[]] @('80', '32526'); Service = $null; Program = $null; LocalUser = 'D:(A;;CC;;;S-1-5-18)'; Hosts = @(); Profile = 'Any'; Enabled = 'True' })
+    $expected = @(Get-RiseExpectedFirewallRules -Plan $plan)
+    Assert-Equal 'D:(A;;CC;;;S-1-5-18)' $expected[0].localUser 'het plan legt de gebruiker vast'
+    Assert-True ($null -eq $expected[0].service -and $null -eq $expected[0].program) 'en geen service of programma'
+}
+
 Invoke-ImageTest -Name 'Gereed: een provider die HKLM leest geeft het type van elke waarde, en het type telt mee' -Action {
     $leaf = New-RiseRegistryLeaf -Kind 'DWord' -Value 1
     Assert-True (Test-RiseRegistryLeaf $leaf) 'een waarde met type'
