@@ -128,7 +128,7 @@ function Invoke-PostBuildTests {
         $Context.TestVmSink.Add(@{ Size = 'Standard_D4s_v5'; Minutes = [double] 30; NetworkMinutes = [double] 30; Region = 'westeurope'; Gallery = 'rise_exam_primary' })
         $script:Fake.Vms.Add("vm-risetest-$i")
     }
-    return [pscustomobject]@{ Passed = [bool] $hook.Passed; TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines) }
+    return [pscustomobject]@{ Passed = [bool] $hook.Passed; TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }) }
 }
 
 function Invoke-Capture {
@@ -354,6 +354,38 @@ try {
         Assert-True ($modeText -match 'De versie is niet gelezen: de run stopte voor het lezen') 'en met de uitleg dat de versie niet is gelezen'
     }
 
+    Invoke-ImageTest -Name 'Samenvatting: de sectie Veiligheidsnet (alleen test-VM) staat bij mode build en mode test alleen als de teststap regels geeft, na de diagnose en voor de telling' -Action {
+        $net = @('#### Test-VM 1 (gallery g, regio r)', '', '- de pipeline heeft na 12 minuten de standaard voor uitgaand verkeer op Allow gezet om te kunnen lezen; de VM is daarna NIET representatief; dit bewijst het image niet')
+        $facts = [ordered]@{
+            Config = 'rise-test.json'; ImageVersion = '2026.12.2'; Location = 'westeurope'; BuildMethod = 'vm'; NetworkMode = 'eigen'; BuildVmSize = 'Standard_D4ds_v5'; BuildStarted = $true
+            RunState = 'Succeeded'; RunSubState = ''; DurationMinutes = 60.0; BuildNetworkMinutes = 60.0; BuildSteps = @(); BuildNotes = @(); StepResults = @(); SourceExactVersion = '26200.1'
+            Versions = @(); Staging = $null; Activity = $null; Locks = @(); Validations = @(); TestVms = @(); TestLines = @('- Test-VM 1: MISLUKT'); DiagnoseLines = @('- diagnose'); Warnings = @(); Error = ''
+        }
+        $without = (New-BuildSummaryLine -Facts $facts) -join "`n"
+        Assert-True ($without -notmatch 'Veiligheidsnet') 'mode build zonder regels: geen sectie'
+        $facts['SafetyNetLines'] = $net
+        $with = (New-BuildSummaryLine -Facts $facts) -join "`n"
+        Assert-True ($with -match '### Veiligheidsnet \(alleen test-VM\)\s+#### Test-VM 1 \(gallery g, regio r\)') 'mode build met regels: de sectie'
+        Assert-True ($with.IndexOf('### Diagnose eerste start') -lt $with.IndexOf('### Veiligheidsnet (alleen test-VM)') -and $with.IndexOf('### Veiligheidsnet (alleen test-VM)') -lt $with.IndexOf('### Telling voor het gedeelde budget')) 'na de diagnose en voor de telling'
+        $mode = [ordered]@{ Config = 'c.json'; Version = '2026.12.1'; Readings = @(); TestVms = @(); TestLines = @('- t'); DiagnoseLines = @('- d'); Warnings = @(); Activity = $null; DurationMinutes = 1.0; Error = '' }
+        Assert-True (((New-TestModeSummaryLine -Facts $mode) -join "`n") -notmatch 'Veiligheidsnet') 'mode test zonder regels en zonder instelling: niets'
+        $mode['SafetyNetMinutes'] = 12
+        $mode['SafetyNetLines'] = $net
+        $modeText = (New-TestModeSummaryLine -Facts $mode) -join "`n"
+        Assert-True ($modeText -match '\| Veiligheidsnet \| aan in deze configuratie \(postBuild\.safetyNetMinutes = 12\)') 'mode test: de tabel noemt de instelling'
+        Assert-True ($modeText -match '### Veiligheidsnet \(alleen test-VM\)\s+#### Test-VM 1') 'en de sectie met de regels'
+        Assert-True ($modeText.Contains('de pipeline heeft na 12 minuten de standaard voor uitgaand verkeer op Allow gezet om te kunnen lezen; de VM is daarna NIET representatief; dit bewijst het image niet')) 'met de vaste tekst'
+        Assert-True ($modeText.IndexOf('### Diagnose eerste start') -lt $modeText.IndexOf('### Veiligheidsnet (alleen test-VM)') -and $modeText.IndexOf('### Veiligheidsnet (alleen test-VM)') -lt $modeText.IndexOf('### Telling voor het gedeelde budget')) 'mode test: na de diagnose en voor de telling'
+
+        # Een hele run van mode test: de regels van de teststap komen in de samenvatting en de instelling van de configuratie in de tabel.
+        $hook = @{ Passed = $false; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT'); DiagnoseLines = @('- diagnose'); SafetyNetLines = $net; Vms = 1 }
+        $run = Invoke-ModeRun -Name 'n1' -Option @{ Hook = $hook }
+        Assert-True ($run.Summary -match '\| Veiligheidsnet \| aan in deze configuratie \(postBuild\.safetyNetMinutes = 12\)') 'rise-smoke-test.json zet het net aan (12 minuten)'
+        Assert-True ($run.Summary -match '### Veiligheidsnet \(alleen test-VM\)') 'de sectie staat in de samenvatting van de run'
+        Assert-True ($run.Output -match 'Veiligheidsnet \(alleen test-VM\): aan \(postBuild\.safetyNetMinutes = 12\)') 'het log van de controle noemt het net'
+        Assert-True ($run.Output -match 'tot 22 minuten na het plaatsen van het net') 'en hoe lang de pipeline een onbereikbare VM verdraagt (N plus 10)'
+    }
+
     Invoke-ImageTest -Name 'Mode test met postBuild.payloadOverlay: de teststap krijgt de bestanden van het manifest en de commit, een gewone configuratie krijgt niets, en de samenvatting noemt de overlay' -Action {
         $overlayConfig = 'image/config/rise-smoke-test-overlay.json'
         $banner = 'experiment: payload uit de repository over het image gezet; dit bewijst de scripts, NIET het image'
@@ -403,6 +435,7 @@ try {
         Assert-Equal ($base | ConvertTo-Json -Depth 20) ($copy | ConvertTo-Json -Depth 20) 'verder is het rise-smoke-test.json'
         $settings = Get-PostBuildSettings -Config (Read-ImageConfig -Path $overlayConfig -CheckPacks)
         Assert-True ($settings.PayloadOverlay -and $settings.Enabled -and $settings.FirstBootTimeoutMinutes -eq 5) 'de instellingen: overlay aan, een korte eerste start'
+        Assert-Equal 12 $settings.SafetyNetMinutes 'met het veiligheidsnet van 12 minuten, net als rise-smoke-test.json'
         Assert-True (-not (Get-PostBuildSettings -Config (Read-ImageConfig -Path $testConfig -CheckPacks)).PayloadOverlay) 'de gewone rooktest heeft hem niet'
 
         # De offline controle: mode test laat hem door, een build en een controle weigeren hem voordat er iets gebeurt.

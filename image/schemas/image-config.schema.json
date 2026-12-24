@@ -234,6 +234,12 @@
           "description": "Alleen voor mode test en alleen in een eigen configuratie (image/config/rise-smoke-test-overlay.json), nooit in een gewone configuratie: mode build weigert true. Experiment D: komt de eerste start van de test-VM niet klaar, dan zet de pipeline de scripts van de payload uit de gecheckte commit (C:\\RISE\\bin, C:\\RISE\\bin\\lib en C:\\RISE\\probe.ps1) over de scripts in het image heen, start de taak RISE First Boot opnieuw en leest wat er gebeurt. Dit bewijst de scripts, niet het image: de test van de versie blijft mislukt, ook als de overlay slaagt. Standaard false.",
           "type": "boolean"
         },
+        "safetyNetMinutes": {
+          "description": "Alleen voor de test-VM van de run. Een veiligheidsnet voor een test-VM die zijn Azure VM-agent verliest (bijvoorbeeld door de firewall met standaard dicht): 0 is uit (de standaard), anders het aantal minuten (5 tot en met 30) na de installatie waarna een eenmalige taak op de VM schrijft wat er te zien is (de firewallprofielen en -regels, de geblokkeerde verbindingen, AppLocker, de diensten, WaAppAgent.log, de logboeken van RISE) naar C:\\RISE\\state\\safetynet.txt en daarna de standaard voor uitgaand verkeer op Allow zet, zodat de pipeline kan lezen. De pipeline plaatst het net na de VM-agent en voor de extensie van de Entra-join, verdraagt een onbereikbare VM tot 10 minuten na het afgaan en haalt het net weg als de eerste start klaar is voor het afgaat. Een net dat afging, maakt de VM niet representatief: de test telt dan nooit als geslaagd. Zet het alleen in een configuratie voor een test van een bestaande versie (rise-smoke-test.json en rise-smoke-test-overlay.json).",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30
+        },
         "sites": {
           "description": "Optioneel. De sites van het testprofiel: hostnamen zonder schema en zonder jokerteken. Zonder deze sleutel zijn het de sites van edge.allowedSites (het plafond van het image). Een profiel kan alleen versmallen, dus elke site moet ook in edge.allowedSites staan. Een lege lijst is toegestaan: het testprofiel heeft dan geen sites en de firewallregels rise-edge-sites-N worden niet beproefd. De preflight controleert, als postBuild.enabled true is, dat elke host op de runner een adres heeft: de eerste start van de test-VM maakt het firewallplan met dezelfde naamomzetting en een host zonder adres laat apply-profile mislukken (zie image/payload/README.md).",
           "type": "array",

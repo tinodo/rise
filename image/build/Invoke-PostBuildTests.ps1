@@ -73,12 +73,15 @@ function Invoke-TestVmCycle {
         Restarted = $false
         TimeToReadySeconds = $null
         Deleted = $false
+        SafetyNet = $null
+        Reach = $null
     }
     $entry = @{ Size = $Settings.VmSize; Minutes = [double] 0; NetworkMinutes = [double] 0; Region = $Plan.Region; Gallery = $Plan.Gallery }
     $started = $null
     $created = $false
     $first = $null
     $second = $null
+    $guard = $null
     Write-SafeLine "Test-VM $($Plan.Index): gallery $($Plan.Gallery), regio $($Plan.Region), maat $($Settings.VmSize), modus $Mode."
     try {
         $result.Stage = 'replicatie'
@@ -113,6 +116,11 @@ function Invoke-TestVmCycle {
                     -Parameters $vmParameters -WorkDirectory $Context.WorkDirectory -RemoveParameterFile
             })
 
+        # De bewaker van deze VM (SafetyNet.Lib.ps1): elke Run Command loopt erdoor. Hij onthoudt sinds wanneer de VM-agent niet antwoordt en geeft op als dat langer dan
+        # 10 minuten duurt zonder dat een veiligheidsnet loopt, zodat een test-VM zonder agent de run nooit meer uren kan vasthouden.
+        $guard = Enter-VmGuard -Session $session
+        $result.Reach = $guard.Reach
+
         $result.Stage = 'vm-agent'
         $agent = Invoke-TimedStep -Steps $steps -Name 'vm-agent' -Clock $clock -Action {
             Wait-AzVmAgentReady -ResourceGroup $group -VmName $Plan.VmName -Sleep $sleep -Clock $clock
@@ -121,6 +129,19 @@ function Invoke-TestVmCycle {
             throw "De VM-agent van de test-VM was na $($script:AgentTimeoutMinutes) minuten niet Ready (laatste status: $($agent.Status))."
         }
 
+        # Het veiligheidsnet (alleen met postBuild.safetyNetMinutes, alleen op deze test-VM): vlak na de VM-agent en VOOR de extensie van de Entra-join. De eerste start van het
+        # image wacht in stap 1 op die join (first-boot.ps1, JoinTimeoutSeconds 1200) en komt dus pas daarna bij apply-profile, waar de firewall dichtgaat; zonder de extensie is er
+        # geen join. Het net staat er dus altijd voor die stap draait: er is geen race.
+        $safetyMinutes = [int] (Get-OptionalProperty -InputObject $Settings -Name 'SafetyNetMinutes' -Default 0)
+        if ($safetyMinutes -gt 0) {
+            $result.Stage = 'veiligheidsnet'
+            $result.SafetyNet = Invoke-TimedStep -Steps $steps -Name 'veiligheidsnet' -Clock $clock -Action {
+                Install-VmSafetyNet -Guard $guard -Minutes $safetyMinutes
+            }
+            if (-not $result.SafetyNet.Installed) {
+                $warnings.Add("Het veiligheidsnet is niet geplaatst: $($result.SafetyNet.InstallDetail). Zonder het net kan een test-VM die zijn VM-agent verliest, niet worden gelezen.")
+            }
+        }
 
         if ($Settings.EntraJoin) {
             $result.Stage = 'entra-join'
@@ -148,10 +169,25 @@ function Invoke-TestVmCycle {
         $first = Invoke-TimedStep -Steps $steps -Name 'eerste-start' -Clock $clock -Action {
             Wait-ProbeResult -Session $session -TimeoutMinutes $Settings.FirstBootTimeoutMinutes
         }
+        if ($first.AgentUnreachable) {
+            # De VM-agent antwoordt niet meer en er loopt geen veiligheidsnet dat dat kan herstellen: wachten kost alleen tijd (zie SafetyNet.Lib.ps1).
+            throw (Get-AgentUnreachableFailure)
+        }
         if ($first.TimedOut) {
-            throw "De eerste start was na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat van de probe: $($first.Kind) ($($first.Polls) metingen$(if ($first.Detail) { "; $($first.Detail)" } else { '' }))."
+            # Antwoordde de VM aan het einde van de wachttijd niet, dan zegt de melding sinds wanneer (de bewaker geeft na AgentGiveUpMinutes op; de diagnose probeert het eerst nog).
+            throw "De eerste start was na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat van de probe: $($first.Kind) ($($first.Polls) metingen$(if ($first.Detail) { "; $($first.Detail)" } else { '' })).$(Get-VmSilenceNote -Guard $guard)"
         }
         $result.FirstStart = 'geslaagd'
+        # De eerste start is klaar: een net dat daarna nog afgaat, zou de firewall veranderen van een VM die nog wordt getest. De pipeline haalt het weg. Ging het net al af,
+        # dan leest ze het bestand nu (de VM antwoordt) en is de VM niet meer representatief.
+        if ($null -ne $result.SafetyNet -and $result.SafetyNet.Installed) {
+            [void] (Invoke-TimedStep -Steps $steps -Name 'veiligheidsnet-weghalen' -Clock $clock -Action {
+                    Disarm-VmSafetyNet -Guard $guard
+                })
+            if ($result.SafetyNet.Fired) {
+                [void] (Receive-VmSafetyNet -Guard $guard)
+            }
+        }
         $final = $first
         if ($first.Kind -eq 'reboot-pending') {
             $result.Restarted = $true
@@ -170,8 +206,11 @@ function Invoke-TestVmCycle {
             $second = Invoke-TimedStep -Steps $steps -Name 'na-herstart' -Clock $clock -Action {
                 Wait-ProbeResult -Session $session -TimeoutMinutes $Settings.FirstBootTimeoutMinutes
             }
+            if ($second.AgentUnreachable) {
+                throw (Get-AgentUnreachableFailure)
+            }
             if ($second.TimedOut) {
-                throw "Na de herstart was de probe na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat: $($second.Kind) ($($second.Polls) metingen$(if ($second.Detail) { "; $($second.Detail)" } else { '' }))."
+                throw "Na de herstart was de probe na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat: $($second.Kind) ($($second.Polls) metingen$(if ($second.Detail) { "; $($second.Detail)" } else { '' })).$(Get-VmSilenceNote -Guard $guard)"
             }
             if ($second.Kind -eq 'reboot-pending') {
                 throw 'De probe vraagt na de herstart opnieuw om een herstart. Er is één herstart toegestaan (restart-limiet).'
@@ -239,6 +278,16 @@ function Invoke-TestVmCycle {
         $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion
         foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
         foreach ($warning in @($verdict.Warnings)) { $warnings.Add($warning) }
+        # Een test-VM met een veiligheidsnet dat afging, is niet representatief voor het image (de standaard voor uitgaand verkeer staat op Allow), en een net dat niet is
+        # weggehaald, kan nog afgaan: zo'n test telt nooit als geslaagd.
+        if ($null -ne $result.SafetyNet -and $result.SafetyNet.Installed) {
+            if ($result.SafetyNet.Fired) {
+                $problems.Add("Het veiligheidsnet is afgegaan: $(Get-SafetyNetNotice -Minutes $result.SafetyNet.Minutes).")
+            }
+            elseif (-not $result.SafetyNet.Disarmed) {
+                $problems.Add("Het veiligheidsnet kon niet worden weggehaald ($($result.SafetyNet.DisarmDetail)): het kan nog afgaan en de VM verandert dan. De test is niet representatief.")
+            }
+        }
         $result.Stage = 'klaar'
         $result.Passed = ($problems.Count -eq 0)
     }
@@ -274,9 +323,20 @@ function Invoke-TestVmCycle {
                     Experiments = @(); Reading = @(); Seconds = 0
                 }
             }
+            # Het veiligheidsnet lezen (SafetyNet.Lib.ps1): het net heeft de verbinding hersteld, dus de VM antwoordt weer. Zonder net doet dit niets.
+            if ($null -ne $guard -and $null -ne $guard.Net -and $guard.Net.Installed -and -not $guard.Net.Disarmed) {
+                try {
+                    [void] (Receive-VmSafetyNet -Guard $guard)
+                }
+                catch {
+                    $warnings.Add("Het veiligheidsnet is niet gelezen: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)")
+                }
+            }
         }
     }
     finally {
+        # De VM verdwijnt zo: de bewaker hoort niet langer bij een VM die er is.
+        Exit-VmGuard
         if ($created) {
             try {
                 $removed = Invoke-TimedStep -Steps $steps -Name 'verwijderen' -Clock $clock -Action {
@@ -303,8 +363,9 @@ function Invoke-TestVmCycle {
 # gecompileerde test-vm.bicep), TestVmSink (lijst die de orchestrator leest, ook na een onverwachte fout), Sleep en Clock, en optioneel
 # Experiments (alleen mode test: na een mislukte eerste start mag de diagnose de test-VM herstarten en de taak starten; standaard false) en
 # PayloadOverlay ({RepositoryRoot, Files, CommitSha}: de bestanden van het manifest voor experiment D; alleen gebruikt met Experiments en postBuild.payloadOverlay).
-# Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results en
-# DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose).
+# Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results,
+# DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose) en SafetyNetLines (de sectie Veiligheidsnet (alleen test-VM): alleen
+# met postBuild.safetyNetMinutes).
 function Invoke-PostBuildTests {
     [CmdletBinding()]
     param(
@@ -339,6 +400,7 @@ function Invoke-PostBuildTests {
     }
     $lines = [System.Collections.Generic.List[string]]::new()
     $diagnoseLines = [System.Collections.Generic.List[string]]::new()
+    $safetyNetLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })")
     $failed = $false
@@ -361,6 +423,7 @@ function Invoke-PostBuildTests {
             $results.Add($cycle)
             foreach ($line in @(Format-TestVmLine -Result $cycle -Mode $modeInfo.Mode)) { $lines.Add($line) }
             foreach ($line in @(Get-FirstBootDiagnoseSectionLine -Result $cycle)) { $diagnoseLines.Add($line) }
+            foreach ($line in @(Get-SafetyNetSectionLine -Result $cycle)) { $safetyNetLines.Add($line) }
         }
     }
     catch {
@@ -370,5 +433,5 @@ function Invoke-PostBuildTests {
     $failedVms = @($results | Where-Object { -not $_.Passed })
     $passed = (-not $failed) -and $results.Count -gt 0 -and $failedVms.Count -eq 0
     $lines.Add("- Uitkomst van de tests na de build: $(if ($passed) { 'geslaagd' } else { 'NIET geslaagd' })")
-    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines) }
+    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines) }
 }

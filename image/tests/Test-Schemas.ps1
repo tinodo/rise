@@ -169,6 +169,32 @@ Invoke-ImageTest -Name 'Configuratie: postBuild.payloadOverlay is een boolean en
     }
 }
 
+Invoke-ImageTest -Name 'Configuratie: postBuild.safetyNetMinutes is een geheel getal van 0 tot en met 30 en alleen de configuraties voor mode test zetten het net aan' -Action {
+    $config = Copy-Deep (Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'config\rise-smoke-test.json') -Raw | ConvertFrom-Json)
+    Assert-Equal 12 ([int] $config.postBuild.safetyNetMinutes) 'rise-smoke-test.json heeft 12 minuten'
+    Assert-True (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json') '12 is geldig'
+    foreach ($ok in 0, 5, 30) {
+        $config.postBuild.safetyNetMinutes = $ok
+        Assert-True (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json') "$ok is geldig"
+    }
+    foreach ($bad in -1, 31, 100) {
+        $config.postBuild.safetyNetMinutes = $bad
+        Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) "$bad is ongeldig"
+    }
+    foreach ($bad in 'twaalf', 12.5, $true, @(12)) {
+        $config.postBuild.safetyNetMinutes = $bad
+        Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) "geen geheel getal: $(ConvertTo-Json -InputObject $bad -Compress)"
+    }
+    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
+        $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
+        Assert-True ($null -eq $json.postBuild.PSObject.Properties['safetyNetMinutes']) "het veiligheidsnet staat niet aan in $name"
+    }
+    foreach ($name in 'rise-smoke-test.json', 'rise-smoke-test-overlay.json') {
+        $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
+        Assert-Equal 12 ([int] $json.postBuild.safetyNetMinutes) "het veiligheidsnet staat op 12 minuten in $name"
+    }
+}
+
 Invoke-ImageTest -Name 'Configuratie: buildVm.sysprepTimeoutMinutes (2 tot 50) en buildVm.sysprepLab (strategieen, control, timeoutMinutes) volgen het schema' -Action {
     $schemaFile = 'image-config.schema.json'
     $base = { Copy-Deep (Get-Content -LiteralPath (Join-Path $exampleDirectory 'image.sample.json') -Raw | ConvertFrom-Json) }

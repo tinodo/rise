@@ -54,6 +54,7 @@
     "firstBootTimeoutMinutes": 5,
     "entraJoin": true,
     "sites": [],
+    "safetyNetMinutes": 12,
     "payloadOverlay": true
   }
 }

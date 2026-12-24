@@ -364,6 +364,11 @@ function Assert-ImageConfig {
                 }
             }
         }
+        # Het veiligheidsnet van de test-VM: 0 is uit, anders 5 tot en met 30 minuten (korter geeft de eerste start geen kans, langer is een uur verloren aan een VM zonder agent).
+        $safetyNetMinutes = Get-OptionalProperty -InputObject $postBuild -Name 'safetyNetMinutes'
+        if ($null -ne $safetyNetMinutes -and [int] $safetyNetMinutes -ne 0 -and ([int] $safetyNetMinutes -lt 5 -or [int] $safetyNetMinutes -gt 30)) {
+            $problems.Add("postBuild.safetyNetMinutes is $safetyNetMinutes. Toegestaan is 0 (uit) of 5 tot en met 30 minuten.")
+        }
         $startPage = [string] (Get-OptionalProperty -InputObject $postBuild -Name 'startPage' -Default '')
         if ($startPage) {
             $startHost = ([uri] $startPage).Host
@@ -1866,6 +1871,8 @@ function Get-PostBuildSettings {
         FirstBootTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $section -Name 'firstBootTimeoutMinutes' -Default 30)
         EntraJoin = (Get-OptionalProperty -InputObject $section -Name 'entraJoin' -Default $true) -ne $false
         PayloadOverlay = (Get-OptionalProperty -InputObject $section -Name 'payloadOverlay' -Default $false) -eq $true
+        # Het veiligheidsnet van de test-VM (SafetyNet.Lib.ps1): 0 is uit, anders het aantal minuten (5 tot en met 30) tot het net afgaat.
+        SafetyNetMinutes = [int] (Get-OptionalProperty -InputObject $section -Name 'safetyNetMinutes' -Default 0)
         Sites = @($sites | ForEach-Object { [string] $_ })
         SitesFromConfig = ($null -ne $sitesProperty)
         StartPage = [string] (Get-OptionalProperty -InputObject $section -Name 'startPage' -Default '')
@@ -2324,7 +2331,11 @@ function Invoke-WithPolling {
 
         [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
 
-        [scriptblock] $Clock = { [DateTime]::UtcNow }
+        [scriptblock] $Clock = { [DateTime]::UtcNow },
+
+        # Seconden die niet meetellen voor de tijdslimiet: tijd die de aanroeper om een reden die niet de schuld van de test is, kwijt was (bijvoorbeeld het wachten van de
+        # pipeline op het veiligheidsnet van een test-VM). De standaard is 0. Het einde van de bouwstap (Set-RunDeadline) blijft altijd gelden.
+        [scriptblock] $ExtraSeconds = { 0 }
     )
 
     $start = & $Clock
@@ -2338,7 +2349,7 @@ function Invoke-WithPolling {
             }
         }
         $elapsed = ((& $Clock) - $start).TotalSeconds
-        if ($elapsed + $IntervalSeconds -gt $TimeoutSeconds) {
+        if ($elapsed + $IntervalSeconds -gt $TimeoutSeconds + [double] (& $ExtraSeconds)) {
             return [pscustomobject]@{
                 TimedOut = $true
                 Value = $answer.Value

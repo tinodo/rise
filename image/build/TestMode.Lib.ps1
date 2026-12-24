@@ -122,8 +122,10 @@ function Invoke-ImageTestExisting {
         TestVms = @()
         TestLines = @()
         DiagnoseLines = @()
+        SafetyNetLines = @()
         PayloadOverlay = $false
         OverlayApplied = $false
+        SafetyNetMinutes = 0
         Warnings = @()
         Activity = $null
         DurationMinutes = 0.0
@@ -138,6 +140,7 @@ function Invoke-ImageTestExisting {
         Assert-AzResourceProviderRegistered -Namespace @(Get-RequiredResourceProvider -Method 'vm')
         $settings = Get-PostBuildSettings -Config $config
         $facts.PayloadOverlay = [bool] $settings.PayloadOverlay
+        $facts.SafetyNetMinutes = [int] $settings.SafetyNetMinutes
         # Experiment D (alleen in deze mode en alleen met postBuild.payloadOverlay in een eigen configuratie): de bestanden van het manifest van deze commit.
         # De diagnose gebruikt ze pas als de eerste start van een test-VM niet klaar komt.
         $overlay = $null
@@ -183,6 +186,7 @@ function Invoke-ImageTestExisting {
             })
         $facts.TestLines = @(Get-OptionalProperty -InputObject $hook -Name 'Lines' -Default @())
         $facts.DiagnoseLines = @(Get-OptionalProperty -InputObject $hook -Name 'DiagnoseLines' -Default @())
+        $facts.SafetyNetLines = @(Get-OptionalProperty -InputObject $hook -Name 'SafetyNetLines' -Default @())
         $facts.OverlayApplied = @(@(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @()) | Where-Object { Test-OverlayExperimentRan -Result $_ }).Count -gt 0
         if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
             throw "De tests van versie $version zijn niet geslaagd."
@@ -231,6 +235,10 @@ function New-TestModeSummaryLine {
     $lines.Add('| Modus | test: alleen lezen en testen van een bestaande versie; geen bouw-VM, geen nieuwe versie en geen wijziging in de galleries |')
     $lines.Add("| Configuratie | $($Facts.Config) |")
     $lines.Add("| Versie | $($Facts.Version) |")
+    $netMinutes = [int] (Get-OptionalProperty -InputObject $Facts -Name 'SafetyNetMinutes' -Default 0)
+    if ($netMinutes -gt 0) {
+        $lines.Add("| Veiligheidsnet | aan in deze configuratie (postBuild.safetyNetMinutes = $netMinutes): alleen op de test-VM('s) van deze run; zie de sectie Veiligheidsnet (alleen test-VM) |")
+    }
     if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'PayloadOverlay' -Default $false)) {
         $applied = if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'OverlayApplied' -Default $false)) {
             'toegepast: de eerste start van een test-VM kwam niet klaar, dus de scripts van deze commit zijn over het image gezet (zie "Diagnose eerste start")'
@@ -266,6 +274,12 @@ function New-TestModeSummaryLine {
         $lines.Add('### Diagnose eerste start')
         $lines.Add('')
         foreach ($line in @($Facts.DiagnoseLines)) { $lines.Add($line) }
+    }
+    if (@(Get-OptionalProperty -InputObject $Facts -Name 'SafetyNetLines' -Default @()).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Veiligheidsnet (alleen test-VM)')
+        $lines.Add('')
+        foreach ($line in @($Facts.SafetyNetLines)) { $lines.Add($line) }
     }
     $lines.Add('')
     $lines.Add('### Telling voor het gedeelde budget')

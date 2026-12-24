@@ -340,6 +340,28 @@ try {
         Assert-True ($captured.Error -match 'faalt dan in apply-profile') 'ook de offline controle van de workflow (-PreflightOnly) weigert'
     }
 
+    Invoke-ImageTest -Name 'Preflight: het veiligheidsnet van de test-VM staat in het log, en zonder tests na de build is het een waarschuwing' -Action {
+        $fake = New-FakeResolver
+        $captured = Invoke-Capture -Action { Invoke-ImageBuildPreflight -Context (New-PreflightContext -Config 'image/config/rise-smoke-test.json' -Directory 'pf-net1' -Resolver $fake.Resolver -Mode test) }
+        Assert-Equal '' $captured.Error "de preflight slaagt (fout: '$($captured.Error)')"
+        Assert-True ($captured.Output -match 'Veiligheidsnet \(alleen test-VM\): aan \(postBuild\.safetyNetMinutes = 12\)') "het log noemt het net ($($captured.Output))"
+        Assert-True ($captured.Output -match 'na 12 minuten de toestand van firewall en agent in C:\\RISE\\state\\safetynet\.txt schrijft en daarna de standaard voor uitgaand verkeer op Allow zet') 'en wat het doet'
+        Assert-True ($captured.Output -match 'de VM is dan NIET representatief en de test telt niet als geslaagd') 'met de gevolgen'
+        Assert-True ($captured.Output -match 'tot 22 minuten na het plaatsen van het net') 'en hoe lang de pipeline een onbereikbare VM verdraagt'
+
+        $plain = Invoke-Capture -Action { Invoke-ImageBuildPreflight -Context (New-PreflightContext -Config 'image/config/rise-smoke.json' -Directory 'pf-net2' -Resolver $fake.Resolver) }
+        Assert-True ($plain.Output -notmatch 'Veiligheidsnet') 'een gewone configuratie zwijgt over het net'
+
+        $offPath = Set-PreflightConfig -Name 'rise-net-off' -Change { param($c) $c.postBuild.enabled = $false; $c.postBuild | Add-Member -NotePropertyName safetyNetMinutes -NotePropertyValue 12 }
+        $off = Invoke-Capture -Action { Invoke-ImageBuildPreflight -Context (New-PreflightContext -Config $offPath -Directory 'pf-net3' -Resolver $fake.Resolver) }
+        Assert-Equal '' $off.Error "zonder tests is dat geen fout (fout: '$($off.Error)')"
+        Assert-True ($off.Output -match 'Waarschuwing: postBuild\.safetyNetMinutes is 12, maar de tests na de build staan uit \(postBuild\.enabled\): er komt geen test-VM en dus ook geen veiligheidsnet') 'maar wel een waarschuwing'
+
+        $tooShort = Set-PreflightConfig -Name 'rise-net-short' -Change { param($c) $c.postBuild | Add-Member -NotePropertyName safetyNetMinutes -NotePropertyValue 3 }
+        $short = Invoke-Capture -Action { Invoke-ImageBuildPreflight -Context (New-PreflightContext -Config $tooShort -Directory 'pf-net4' -Resolver $fake.Resolver) }
+        Assert-True ($short.Error -match 'Toegestaan is 0 \(uit\) of 5 tot en met 30 minuten') "3 minuten wordt in de preflight geweigerd (fout: '$($short.Error)')"
+    }
+
     Invoke-ImageTest -Name 'Context: zonder eigen resolver gebruikt de preflight Resolve-ImageHostName, en de context draagt de resolver' -Action {
         $default = New-ImageBuildContext -Config 'image/config/rise-test.json' -Repository 'tinodo/rise' -CommitSha $sha -Ref 'refs/heads/main' -RunId '1' -WorkDirectory $work
         Assert-True ($default.ResolveHost -is [scriptblock]) 'de context heeft een resolver'

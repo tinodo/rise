@@ -88,6 +88,11 @@ jobs:
   azure:
     name: Azure
     needs: offline
+    # Zonder voorwaarde geldt voor de job success(). Wordt de run geannuleerd, dan markeert GitHub zo'n job voor annulering en beeindigt de server hem na
+    # 5 minuten met geweld, ook als de opruimstap (always()) dan nog bezig is. Met always() op jobniveau blijft de job doorlopen en draait de opruimstap tot
+    # zijn eigen tijdslimiet. De controles zonder Azure moeten wel geslaagd zijn: anders start deze job niet, zoals voorheen. De stappen die bouwen of testen
+    # hebben geen always() en stoppen dus bij het annuleren. Bron: docs.github.com, Workflow cancellation reference (afgeleid uit de documentatie, niet gemeten).
+    if: ${{ always() && needs.offline.result == 'success' }}
     runs-on: windows-latest
     # Een job op een door GitHub gehoste runner draait hoogstens 360 minuten. De bouwstap (270) en de opruimstap (80) passen daarin;
     # de run eindigt zelf 15 minuten voor het einde van de bouwstap. De teststap van mode test (150) heeft dezelfde reserve en dezelfde

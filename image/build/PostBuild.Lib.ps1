@@ -3,6 +3,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'ImageBuild.Azure.ps1')
 . (Join-Path $PSScriptRoot 'FirstBootDiagnose.Lib.ps1')
 . (Join-Path $PSScriptRoot 'PayloadOverlay.Lib.ps1')
+. (Join-Path $PSScriptRoot 'SafetyNet.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -114,6 +115,10 @@ function ConvertFrom-RunCommandResult {
 
 # Voert een script uit op de VM met Run Command (als SYSTEM). De scripttekst gaat via een bestand in de werkmap (--scripts @bestand),
 # zodat er geen aanhalingstekens van de shell in de weg zitten. Success is alleen true als az slaagde en het antwoord een StdOut heeft.
+# Reached is true als az slaagde (de VM antwoordde): bij false is de VM niet bereikt (de agent antwoordt niet, of de aanroep verliep).
+# Hoort de VM bij de bewaker van de test-VM (SafetyNet.Lib.ps1), dan wacht deze functie eerst op de agent als het veiligheidsnet loopt, of geeft ze meteen op als de
+# agent al te lang onbereikbaar is (Skipped is dan true en az is niet aangeroepen). Elke aanroep heeft een harde tijdslimiet (RunCommandHardLimitSeconds): az heeft er
+# zelf geen, en een Run Command op een VM zonder agent kan uren duren.
 function Invoke-AzVmRunCommand {
     [CmdletBinding()]
     param(
@@ -129,9 +134,20 @@ function Invoke-AzVmRunCommand {
         [Parameter(Mandatory)]
         [string] $WorkDirectory,
 
-        [string] $Description = 'script op de VM uitvoeren'
+        [string] $Description = 'script op de VM uitvoeren',
+
+        [int] $TimeoutSeconds = $script:RunCommandHardLimitSeconds
     )
 
+    $guard = Get-VmGuardFor -ResourceGroup $ResourceGroup -VmName $VmName
+    $startedAt = $null
+    if ($null -ne $guard) {
+        $gate = Wait-VmGuardReady -Guard $guard
+        if ($gate.GiveUp) {
+            return [pscustomobject]@{ Success = $false; StdOut = ''; StdErr = ''; Detail = (Get-ShortText -Text ([string] $gate.Text) -MaxLength 500); Reached = $false; Skipped = $true }
+        }
+        $startedAt = & $guard.Clock
+    }
     $folder = Join-Path $WorkDirectory 'runcommand'
     New-Item -ItemType Directory -Force -Path $folder | Out-Null
     $script:RunCommandCounter++
@@ -141,17 +157,20 @@ function Invoke-AzVmRunCommand {
         $answer = Invoke-AzSafe -Arguments @(
             'vm', 'run-command', 'invoke', '--resource-group', $ResourceGroup, '--name', $VmName,
             '--command-id', 'RunPowerShellScript', '--scripts', "@$file", '--output', 'json') `
-            -AllowFailure -Quiet -Description $Description
+            -AllowFailure -Quiet -Description $Description -TimeoutSeconds $TimeoutSeconds
     }
     finally {
         Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
     }
     if (-not $answer.Success) {
-        return [pscustomobject]@{ Success = $false; StdOut = ''; StdErr = ''; Detail = (Get-ShortText -Text $answer.SafeError) }
+        $detail = Get-ShortText -Text $answer.SafeError
+        if ($null -ne $guard) { Register-VmGuardResult -Guard $guard -Reached $false -Started $startedAt -Detail $detail }
+        return [pscustomobject]@{ Success = $false; StdOut = ''; StdErr = ''; Detail = $detail; Reached = $false; Skipped = $false }
     }
+    if ($null -ne $guard) { Register-VmGuardResult -Guard $guard -Reached $true -Started $startedAt }
     $result = ConvertFrom-RunCommandResult -Raw $answer.Raw
     $detail = if ($result.Parsed) { '' } else { 'het antwoord van Run Command bevat geen StdOut' }
-    return [pscustomobject]@{ Success = $result.Parsed; StdOut = $result.StdOut; StdErr = $result.StdErr; Detail = $detail }
+    return [pscustomobject]@{ Success = $result.Parsed; StdOut = $result.StdOut; StdErr = $result.StdErr; Detail = $detail; Reached = $true; Skipped = $false }
 }
 
 function Invoke-TimedStep {
@@ -313,7 +332,8 @@ function Wait-ProbeResult {
         [int] $StablePolls = $script:StablePolls
     )
 
-    $state = [pscustomobject]@{ Polls = 0; Stable = 0; Unreachable = 0; Invalid = 0; LastProbe = $null }
+    $guard = Get-VmGuardFor -ResourceGroup ([string] $Session.ResourceGroup) -VmName ([string] $Session.VmName)
+    $state = [pscustomobject]@{ Polls = 0; Stable = 0; Unreachable = 0; Invalid = 0; LastProbe = $null; Guard = $guard }
     $poll = {
         param($Session, $State, $StablePolls)
 
@@ -334,10 +354,18 @@ function Wait-ProbeResult {
         elseif ($one.Kind -eq 'not-ready') {
             $done = ($Session.Mode -eq 'audit') -or ($State.Stable -ge $StablePolls)
         }
+        elseif ($one.Kind -eq 'unreachable' -and $null -ne $State.Guard -and $State.Guard.Reach.GaveUp) {
+            # De agent is te lang onbereikbaar en er loopt geen net: doorpollen kost alleen tijd.
+            $one = [pscustomobject]@{ Kind = 'agent-unreachable'; Probe = $one.Probe; Detail = [string] $State.Guard.Reach.GiveUpText }
+            $done = $true
+        }
         [pscustomobject]@{ Done = $done; Value = $one }
     }
+    # De tijd die de pipeline wachtte op een VM die niet antwoordde terwijl het veiligheidsnet liep, telt niet mee voor de tijdslimiet.
+    $excusedBefore = if ($null -ne $guard) { [double] $guard.Reach.ExcusedSeconds } else { [double] 0 }
+    $extra = { if ($null -ne $guard) { [double] $guard.Reach.ExcusedSeconds - $excusedBefore } else { [double] 0 } }.GetNewClosure()
     $wait = Invoke-WithPolling -Probe $poll -ProbeArgument @($Session, $state, $StablePolls) -TimeoutSeconds ($TimeoutMinutes * 60) `
-        -IntervalSeconds $IntervalSeconds -Sleep $Session.Sleep -Clock $Session.Clock
+        -IntervalSeconds $IntervalSeconds -Sleep $Session.Sleep -Clock $Session.Clock -ExtraSeconds $extra
     return [pscustomobject]@{
         TimedOut = $wait.TimedOut
         Kind = [string] $wait.Value.Kind
@@ -347,6 +375,7 @@ function Wait-ProbeResult {
         Unreachable = $state.Unreachable
         Invalid = $state.Invalid
         WaitedSeconds = $wait.WaitedSeconds
+        AgentUnreachable = ([string] $wait.Value.Kind -eq 'agent-unreachable')
     }
 }
 
@@ -1655,6 +1684,10 @@ function Format-TestVmLine {
     if ($Result.FirstBootState) {
         $lines.Add('  - Staat van de eerste start op de VM:')
         foreach ($line in @($Result.FirstBootState)) { $lines.Add("    - $line") }
+    }
+    $safetyNet = Get-OptionalProperty -InputObject $Result -Name 'SafetyNet'
+    if ($null -ne $safetyNet) {
+        $lines.Add("  - Veiligheidsnet (alleen test-VM): $(Get-SafetyNetStatusText -Net $safetyNet); zie de sectie 'Veiligheidsnet (alleen test-VM)' hieronder.")
     }
     if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Diagnose')) {
         $lines.Add("  - Diagnose van de eerste start: zie de sectie 'Diagnose eerste start' hieronder.")

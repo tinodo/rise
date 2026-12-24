@@ -350,9 +350,15 @@ function Invoke-AzProcess {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [string[]] $Arguments
+        [string[]] $Arguments,
+
+        # Meer dan 0: een tijdslimiet in seconden (Invoke-AzProcessWithLimit). Zonder limiet blijft de aanroep zoals hij was.
+        [int] $TimeoutSeconds = 0
     )
 
+    if ($TimeoutSeconds -gt 0) {
+        return (Invoke-AzProcessWithLimit -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds)
+    }
     $previous = $ErrorActionPreference
     $output = @()
     try {
@@ -379,6 +385,64 @@ function Invoke-AzProcess {
         ExitCode = $exitCode
         StdOut = @($stdout)
         StdErr = @($stderr)
+        TimedOut = $false
+    }
+}
+
+# Een az-aanroep als eigen proces met een tijdslimiet. Een Run Command op een VM waarvan de Azure VM-agent niet meer antwoordt, kan veel langer duren dan de pipeline
+# wil wachten (en az heeft er zelf geen tijdslimiet voor): na de limiet stopt de pipeline het proces met zijn kindprocessen (az.cmd start python) en is de aanroep
+# mislukt met afsluitcode 124 en een melding van het soort Timeout. Wat Azure daarna met de opdracht doet, blijft aan Azure. De argumenten gaan als lijst naar het proces,
+# zoals PowerShell ze zelf zou doorgeven; de uitvoer wordt gedecodeerd zoals PowerShell dat bij een opdracht doet.
+function Invoke-AzProcessWithLimit {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string[]] $Arguments,
+
+        [Parameter(Mandatory)]
+        [int] $TimeoutSeconds
+    )
+
+    $command = Get-Command -Name az -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $command) {
+        return [pscustomobject]@{ ExitCode = 127; StdOut = @(); StdErr = @('ERROR: az is niet gevonden op het pad'); TimedOut = $false }
+    }
+    $info = [System.Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $command.Source
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.StandardOutputEncoding = [Console]::OutputEncoding
+    $info.StandardErrorEncoding = [Console]::OutputEncoding
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $info
+    try {
+        [void] $process.Start()
+        $outTask = $process.StandardOutput.ReadToEndAsync()
+        $errTask = $process.StandardError.ReadToEndAsync()
+        $finished = $process.WaitForExit([int] ($TimeoutSeconds * 1000))
+        if (-not $finished) {
+            try { $process.Kill($true) } catch { $null = $_ }
+            [void] $process.WaitForExit(10000)
+        }
+        # Een kindproces dat de uitvoer openhoudt, laat de lezers hangen: na een korte wacht telt wat er is.
+        [void] [System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), 5000)
+        $out = if ($outTask.IsCompleted) { $outTask.Result } else { '' }
+        $err = if ($errTask.IsCompleted) { $errTask.Result } else { '' }
+        $stdout = @($out -split "`r?`n")
+        $stderr = @($err -split "`r?`n")
+        if ($stdout.Count -gt 0 -and $stdout[$stdout.Count - 1] -eq '') { $stdout = @($stdout | Select-Object -First ($stdout.Count - 1)) }
+        if ($stderr.Count -gt 0 -and $stderr[$stderr.Count - 1] -eq '') { $stderr = @($stderr | Select-Object -First ($stderr.Count - 1)) }
+        if (-not $finished) {
+            $stderr = @($stderr) + "ERROR: timed out: de pipeline brak de az-opdracht af na $TimeoutSeconds seconden (tijdslimiet van de pipeline)"
+            return [pscustomobject]@{ ExitCode = 124; StdOut = @($stdout); StdErr = @($stderr); TimedOut = $true }
+        }
+        return [pscustomobject]@{ ExitCode = [int] $process.ExitCode; StdOut = @($stdout); StdErr = @($stderr); TimedOut = $false }
+    }
+    finally {
+        $process.Dispose()
     }
 }
 
@@ -429,7 +493,10 @@ function Invoke-AzSafe {
 
         [switch] $AllowFailure,
 
-        [switch] $Quiet
+        [switch] $Quiet,
+
+        # Alleen voor een aanroep die kan blijven hangen (Run Command op een test-VM): na zoveel seconden stopt de pipeline az (Invoke-AzProcessWithLimit). 0 is geen limiet.
+        [int] $TimeoutSeconds = 0
     )
 
     if ($SubscriptionId -notmatch ('(?i)^' + $script:GuidBody + '$')) {
@@ -463,8 +530,10 @@ function Invoke-AzSafe {
         & $script:AzRunner $finalArguments
     }
     else {
-        Invoke-AzProcess -Arguments $finalArguments
+        Invoke-AzProcess -Arguments $finalArguments -TimeoutSeconds $TimeoutSeconds
     }
+    $timedOut = $false
+    if ($null -ne $result.PSObject.Properties['TimedOut']) { $timedOut = [bool] $result.TimedOut }
 
     $raw = (@($result.StdOut) -join [Environment]::NewLine).Trim()
     $errorText = (@($result.StdErr) -join [Environment]::NewLine).Trim()
@@ -497,6 +566,7 @@ function Invoke-AzSafe {
         ErrorInfo = $errorInfo
         NotFound = $notFound
         AuthorizationFailure = $authorizationFailure
+        TimedOut = $timedOut
     }
 }
 
