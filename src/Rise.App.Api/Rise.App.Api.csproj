@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Rise.App.Contracts\Rise.App.Contracts.csproj" />
+    <ProjectReference Include="..\Rise.App.Domain\Rise.App.Domain.csproj" />
+  </ItemGroup>
+
+</Project>

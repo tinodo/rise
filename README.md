@@ -10,7 +10,7 @@ Licentie: MIT.
 
 Er is nog geen werkend product. De engine is de basis van RISE. Hij moet de VM's voor een examen klaarzetten, controleren en daarna opruimen. Volgens het ontwerp gebruikt de engine geen capacity reservations. Hij plant vooraf, maakt extra VM's en wijkt uit naar andere VM-maten, zones, regio's en subscriptions.
 
-Deze repository bevat de documentatie en de eerste onderdelen van de engine als code (C# op .NET 10). Die code is experimenteel en niet af. Nog niet aanwezig zijn opslag van de toestand buiten het geheugen, de koppeling met Azure Virtual Desktop, de Function-app voor de engine en de voorzieningen voor standby en failover. Ook ontbreken het sjabloon met de knop "Deploy to Azure" en de applicatie rond de engine. Er is één workflow voor een proef in Azure: VM's maken uit eisen (`proof-vm-creation.yml`). Wel staan er scripts in `deploy` voor de eenmalige installatie in Azure en om op te ruimen wat het script als van RISE herkent. Het verwijderscript is bedoeld om zoveel mogelijk weg te halen, maar het garandeert geen volledige reset: resource providers blijven geregistreerd, een gemengde groep blijft staan en Entra vraagt aparte toegang. De scripts hebben tests met nepversies van `az` en `gh`. Die tonen geen werking in Azure aan. De installatie is uitgevoerd in een testsubscription, en een run van de proefworkflow is daar geslaagd (zie `deploy\README.md`); het verwijderscript is nog niet met `-Execute` in Azure uitgevoerd. Een geslaagde dry run van het verwijderscript tegen een echt subscription is vastgelegd. De dry run gebruikte alleen leesaanroepen. Eerdere pogingen brachten fouten aan het licht die de tests met nepversies niet toonden. Het verwijderscript is niet vrijgegeven voor `-Execute`: de open punten staan in `deploy\README.md`.
+Deze repository bevat de documentatie en de eerste onderdelen van de engine als code (C# op .NET 10). Die code is experimenteel en niet af. Nog niet aanwezig zijn opslag van de toestand buiten het geheugen, de koppeling met Azure Virtual Desktop, de Function-app voor de engine en de voorzieningen voor standby en failover. Ook ontbreekt het sjabloon met de knop "Deploy to Azure". De applicatie rond de engine is begonnen met één scherm, de agenda, op verzonnen gegevens en zonder Azure (zie 'De app'). Er is één workflow voor een proef in Azure: VM's maken uit eisen (`proof-vm-creation.yml`). Wel staan er scripts in `deploy` voor de eenmalige installatie in Azure en om op te ruimen wat het script als van RISE herkent. Het verwijderscript is bedoeld om zoveel mogelijk weg te halen, maar het garandeert geen volledige reset: resource providers blijven geregistreerd, een gemengde groep blijft staan en Entra vraagt aparte toegang. De scripts hebben tests met nepversies van `az` en `gh`. Die tonen geen werking in Azure aan. De installatie is uitgevoerd in een testsubscription, en een run van de proefworkflow is daar geslaagd (zie `deploy\README.md`); het verwijderscript is nog niet met `-Execute` in Azure uitgevoerd. Een geslaagde dry run van het verwijderscript tegen een echt subscription is vastgelegd. De dry run gebruikte alleen leesaanroepen. Eerdere pogingen brachten fouten aan het licht die de tests met nepversies niet toonden. Het verwijderscript is niet vrijgegeven voor `-Execute`: de open punten staan in `deploy\README.md`.
 
 ## Wat er in de code staat
 
@@ -21,6 +21,7 @@ Deze repository bevat de documentatie en de eerste onderdelen van de engine als 
 | `src\Rise.Simulation` en `src\Rise.Sim` | `rise-sim` simuleert Azure met een virtuele klok en scenario's. Het bevat ook een fuzz-test die storingen, trage antwoorden en crashes van de engine nabootst. |
 | `src\Rise.Azure` en `src\Rise.Runner` | Adapters voor Azure Resource Manager. `rise-run` is een proefprogramma dat met een vereenvoudigd plan echte VM's moet uitrollen in één test-subscription, zonder extra VM's en zonder Azure Virtual Desktop, en daarna moet opruimen. Het is bedoeld voor de pipeline die nog moet komen en heeft bekende fouten (zie hieronder). |
 | `tests` | De tests van deze onderdelen. |
+| `src\Rise.App.*` en `tests\Rise.App.*` | De webapp rond de engine, in aanbouw en los van de engine gebouwd (eigen oplossing `Rise.App.sln`). Zie 'De app'. |
 | `deploy` | Scripts voor de eenmalige installatie in Azure (`bootstrap`) en om objecten van RISE op te ruimen (`teardown`). De tests gebruiken nepversies van `az` en `gh` en vergelijken de opties van de aanroepen met de lokale help. Zie `deploy\README.md`. |
 
 ## Bekende fouten
@@ -47,6 +48,35 @@ Een plan berekenen, zonder iets in Azure te maken:
 ```text
 dotnet run --project src\Rise.Plan\Rise.Plan.csproj -c Release -- --exam samples\1000-two-regions\exam.json --pools samples\1000-two-regions\pools.json --params samples\1000-two-regions\params.json
 ```
+
+## De app
+
+Rond de engine komt een webapp om examens te plannen, te volgen en te beheren. De eerste ronde bouwt één scherm, de agenda (vraag tegen aanbod per uur), van de browser tot de rekenkern. De app draait lokaal op een nagespeelde gegevensstroom met verzonnen waarden (`src\Rise.App.Host.Dev\Fixtures`). Ze doet niets in Azure, gebruikt geen Azure SDK (de architectuurtest bewaakt dat), kent nog geen aanmelding met Entra (de ontwikkelhost geeft een vaste ontwikkelaar met een rol) en schrijft niets naar de engine.
+
+| Map | Inhoud |
+|---|---|
+| `src\Rise.App.Contracts` | De afspraken met de engine en de browser: de feed van schemaversie 1 (met `schemas\engine-feed-v1.schema.json`, door een test vergeleken met de code) en de antwoorden van de API. |
+| `src\Rise.App.Domain` | De rekenkern zonder Azure: de agenda, de negens van de verwachtingsring, de statustaal, het bewijs in drie lagen en het tijdsbudget van een besluit. |
+| `src\Rise.App.Api` | De eindpunten als gewone C#: beleid per eindpunt, snelheidsbegrenzing, beveiligingskoppen en ETag. Nog geen host. |
+| `src\Rise.App.Design` | Fluent UI Blazor-componenten van RISE: statuslabel, verwachtingsring, bewijspoort, capaciteitsweer en de leeftijd van een live waarde. |
+| `src\Rise.App.Web` | De Blazor WebAssembly-app met de pagina's Agenda en Ontwerp. |
+| `src\Rise.App.Host.Dev` | Alleen voor ontwikkeling: speelt de feed na, bedient de API en serveert de app op `http://127.0.0.1:5088`. Hij heeft een vaste ontwikkelaar en een kop om rollen te kiezen, dus nooit buiten je eigen machine bereikbaar maken. |
+
+Bouwen, testen en starten. De workflow `app-ci.yml` doet de eerste drie stappen en meldt de grootte van de webapp in de samenvatting van de run; hij gebruikt geen Azure.
+
+```text
+dotnet build Rise.App.sln -c Release
+dotnet test Rise.App.sln -c Release
+dotnet format Rise.App.sln --verify-no-changes
+dotnet run --project src\Rise.App.Host.Dev
+```
+
+Wat nog niet af is:
+
+- De UI-teksten staan in het Nederlands in de componenten. Resourcebestanden met Nederlands en Engels ontbreken nog.
+- De engine publiceert de feed nog niet. Het schema is een voorstel aan de engine; zolang de engine het niet levert, speelt de ontwikkelhost een bestand na. Tijden in de feed dragen de offset van de organisatie; de app toont ze zoals ze zijn.
+- De aanmelding met Entra, de opslag, de Functions-host en de schrijfacties bestaan niet. De app heeft daarom geen enkel recht in Azure nodig.
+- De grootte en de starttijd van de webapp zijn alleen op de ontwikkelmachine gemeten, via localhost. Het zijn geen beloftes voor productie.
 
 ## Eisen in plaats van maten
 

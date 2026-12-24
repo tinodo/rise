@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk.Razor">
+
+  <ItemGroup>
+    <SupportedPlatform Include="browser" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.FluentUI.AspNetCore.Components" Version="5.1.0" />
+    <!-- Fluent haalt 10.0.15 binnen (CVE-2026-136568, GHSA-rqwp-67g9-2w53); 10.0.16 is de gepatchte versie. -->
+    <PackageReference Include="Microsoft.Extensions.Validation" Version="10.0.16" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Rise.App.Contracts\Rise.App.Contracts.csproj" />
+  </ItemGroup>
+
+</Project>

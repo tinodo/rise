@@ -1,0 +1,27 @@
+@namespace Rise.App.Design
+@inject IThemeService Thema
+
+<FluentButton Appearance="ButtonAppearance.Subtle" OnClick="WisselAsync" aria-label="@Label" aria-pressed="@(_donker ? "true" : "false")">
+    @(_donker ? "Licht thema" : "Donker thema")
+</FluentButton>
+
+@code {
+    private bool _donker;
+
+    private string Label => _donker ? "Schakel over naar het lichte thema" : "Schakel over naar het donkere thema";
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            _donker = await Thema.IsDarkModeAsync();
+            StateHasChanged();
+        }
+    }
+
+    private async Task WisselAsync()
+    {
+        await Thema.SwitchThemeAsync();
+        _donker = await Thema.IsDarkModeAsync();
+    }
+}

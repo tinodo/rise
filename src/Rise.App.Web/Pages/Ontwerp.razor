@@ -1,0 +1,180 @@
+@page "/ontwerp"
+@implements IDisposable
+@inject IRiseClient Client
+@inject TimeProvider Tijd
+
+<PageTitle>Ontwerp · RISE</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>Ontwerp</h1>
+</div>
+<p class="rise-toelichting">
+    De bouwstenen van RISE zoals de app ze gebruikt: vijf uitkomsten (nooit groen), de ring die negens telt, bewijs in drie lagen
+    en de leeftijd van een live waarde. Groen komt alleen voor bij bewijs.
+</p>
+
+<div class="rise-kolommen rise-kolommen--gelijk">
+    <FluentCard Class="rise-paneel">
+        <h2 class="rise-paneel__kop">Vijf uitkomsten</h2>
+        <ul class="rise-lijst">
+            @foreach (var status in Alle)
+            {
+                <li><StatusLabel Status="status" /></li>
+            }
+        </ul>
+    </FluentCard>
+
+    <FluentCard Class="rise-paneel">
+        <h2 class="rise-paneel__kop">Verwachtingsring</h2>
+        <ul class="rise-lijst rise-lijst--ringen">
+            <li><VerwachtingsRing Status="StatusTaal.OpDoel" Kans="0.996" Doel="0.995" Vulling="0.466" DoelVulling="0.434" /> <StatusLabel Status="StatusTaal.OpDoel" /></li>
+            <li><VerwachtingsRing Status="StatusTaal.OnderDoel" Kans="0.914" Doel="0.995" Vulling="0.022" DoelVulling="0.434" /> <StatusLabel Status="StatusTaal.OnderDoel" /></li>
+            <li><VerwachtingsRing Status="StatusTaal.NietGekwalificeerd" Doel="0.995" DoelVulling="0.434" /> <StatusLabel Status="StatusTaal.NietGekwalificeerd" /></li>
+            <li><VerwachtingsRing Status="StatusTaal.Onbekend" Doel="0.995" DoelVulling="0.434" /> <StatusLabel Status="StatusTaal.Onbekend" /></li>
+        </ul>
+        <p class="rise-toelichting">De ring vult met het aantal negens: (negens − 1) / 3. Het streepje is het doel. Een getal staat er alleen bij Op doel en Onder doel, en blijft een raming.</p>
+    </FluentCard>
+
+    <FluentCard Class="rise-paneel">
+        <h2 class="rise-paneel__kop">Bewijs in drie lagen</h2>
+        <BewijsPoort Bewijs="BewezenVoorbeeld" />
+        <hr class="rise-scheiding" />
+        <BewijsPoort Bewijs="OnbewezenVoorbeeld" />
+    </FluentCard>
+
+    <FluentCard Class="rise-paneel">
+        <h2 class="rise-paneel__kop">Leeftijd van een live waarde</h2>
+        <ul class="rise-lijst">
+            <li><LeeftijdBadge ObservedAt="Bron" Nu="Bron.AddSeconds(20)" /></li>
+            <li><LeeftijdBadge ObservedAt="Bron" Nu="Bron.AddSeconds(100)" /></li>
+            <li><LeeftijdBadge ObservedAt="Bron" Nu="Bron.AddSeconds(130)" /></li>
+        </ul>
+    </FluentCard>
+
+    <FluentCard Class="rise-paneel rise-paneel--breed">
+        <h2 class="rise-paneel__kop">Vraag en aanbod per uur</h2>
+        <Capaciteitsweer Uren="WeerVoorbeeld" Venster="new[] { 9, 10, 11 }" />
+    </FluentCard>
+
+    <FluentCard Class="rise-paneel rise-paneel--breed">
+        <h2 class="rise-paneel__kop">Verwachtingen uit de proefdata van de engine</h2>
+        <p class="rise-toelichting">Elke vijf seconden opnieuw gelezen. Zijn de gegevens van de engine ouder dan twee minuten, dan staat er Onbekend en geen getal.</p>
+        @if (_laden)
+        {
+            <p class="rise-laden" role="status">De verwachtingen worden geladen…</p>
+        }
+        else if (_verwachtingen is null)
+        {
+            <p class="rise-toelichting">Er zijn geen verwachtingen beschikbaar.</p>
+        }
+        else
+        {
+            <ul class="rise-lijst rise-lijst--ringen">
+                @foreach (var verwachting in _verwachtingen)
+                {
+                    <li>
+                        <VerwachtingsRing Status="verwachting.Status" Kans="verwachting.Kans" Doel="verwachting.Doel"
+                                          Vulling="verwachting.Vulling" DoelVulling="verwachting.DoelVulling" Raming="verwachting.Raming" />
+                        <span class="rise-lijst__naam">@verwachting.Naam</span>
+                        <StatusLabel Status="verwachting.Status" />
+                    </li>
+                }
+            </ul>
+        }
+    </FluentCard>
+</div>
+
+@code {
+    private static readonly StatusTaal[] Alle = [StatusTaal.OpDoel, StatusTaal.OnderDoel, StatusTaal.NietGekwalificeerd, StatusTaal.Onhaalbaar, StatusTaal.Onbekend];
+
+    private static readonly DateTimeOffset Bron = new(2027, 1, 14, 8, 52, 10, TimeSpan.FromHours(1));
+
+    private static readonly BewijsDto BewezenVoorbeeld = new(
+        [
+            new BewijsLaagDto("Proef per netwerk", BewijsToestandDto.Geldig, Bron),
+            new BewijsLaagDto("Bureaubladen klaar", BewijsToestandDto.Geldig, Bron.AddMinutes(4)),
+            new BewijsLaagDto("Klaar voor toegang", BewijsToestandDto.Geldig, Bron.AddMinutes(6)),
+        ],
+        true,
+        Bron.AddMinutes(6));
+
+    private static readonly BewijsDto OnbewezenVoorbeeld = new(
+        [
+            new BewijsLaagDto("Proef per netwerk", BewijsToestandDto.Geldig, Bron),
+            new BewijsLaagDto("Bureaubladen klaar", BewijsToestandDto.Verouderd, Bron.AddMinutes(-50)),
+            new BewijsLaagDto("Klaar voor toegang", BewijsToestandDto.Ontbreekt, null),
+        ],
+        false,
+        null);
+
+    private static readonly IReadOnlyList<UurPuntDto> WeerVoorbeeld =
+    [
+        new(7, 126, 720, 260, 0),
+        new(8, 540, 720, 260, 0),
+        new(9, 882, 720, 260, 162),
+        new(10, 882, 720, 260, 162),
+        new(11, 882, 720, 260, 162),
+        new(12, 400, 720, 260, 0),
+    ];
+
+    private IReadOnlyList<VerwachtingDto>? _verwachtingen;
+    private bool _laden = true;
+    private readonly CancellationTokenSource _stop = new();
+    private ITimer? _timer;
+    private bool _bezig;
+    private bool _afgesloten;
+
+    protected override async Task OnInitializedAsync()
+    {
+        _verwachtingen = await Client.VerwachtingenAsync(_stop.Token);
+        _laden = false;
+        _timer = Tijd.CreateTimer(Tik, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+    }
+
+    private async void Tik(object? staat)
+    {
+        if (_afgesloten || _bezig)
+        {
+            return;
+        }
+
+        _bezig = true;
+        try
+        {
+            await InvokeAsync(async () =>
+            {
+                if (_afgesloten)
+                {
+                    return;
+                }
+
+                // Een mislukte vraag haalt de oude verwachtingen weg: liever niets dan een verouderd getal.
+                _verwachtingen = await Client.VerwachtingenAsync(_stop.Token);
+                StateHasChanged();
+            });
+        }
+        catch (OperationCanceledException) when (_stop.IsCancellationRequested)
+        {
+        }
+        catch (ObjectDisposedException) when (_afgesloten)
+        {
+            // De pagina is gesloten terwijl de tik nog liep.
+        }
+        finally
+        {
+            _bezig = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_afgesloten)
+        {
+            return;
+        }
+
+        _afgesloten = true;
+        _timer?.Dispose();
+        _stop.Cancel();
+    }
+}

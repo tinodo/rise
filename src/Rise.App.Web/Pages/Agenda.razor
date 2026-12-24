@@ -1,0 +1,417 @@
+@page "/"
+@page "/agenda"
+@implements IDisposable
+@inject IRiseClient Client
+@inject TimeProvider Tijd
+@inject NavigationManager Navigatie
+@inject ILogger<Agenda> Logger
+
+<PageTitle>Agenda · RISE</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@Kop</h1>
+    <div class="rise-segment" role="group" aria-label="Soort plekken">
+        @foreach (var keuze in Keuzes)
+        {
+            <FluentButton Appearance="@(keuze.Filter == _filter ? ButtonAppearance.Primary : ButtonAppearance.Outline)"
+                          aria-pressed="@(keuze.Filter == _filter ? "true" : "false")"
+                          OnClick="@(() => Kies(keuze.Filter))">@keuze.Naam</FluentButton>
+        }
+    </div>
+    @if (Gegevens is { } kopAgenda)
+    {
+        <LeeftijdBadge ObservedAt="kopAgenda.ObservedAt" Nu="_nu" />
+    }
+</div>
+
+@if (_laatste is null)
+{
+    <p class="rise-laden" role="status">De agenda wordt geladen…</p>
+}
+else if (_laatste.Uitkomst is AgendaUitkomst.NietIngelogd or AgendaUitkomst.GeenToegang)
+{
+    <FluentMessageBar Intent="MessageBarIntent.Warning" Title="@(_laatste.Uitkomst == AgendaUitkomst.NietIngelogd ? "Aanmelden nodig" : "Geen toegang")" Layout="MessageBarLayout.MultiLine">
+        @_laatste.Melding
+    </FluentMessageBar>
+}
+else
+{
+    @if (_laatste.Uitkomst != AgendaUitkomst.Ok)
+    {
+        <div class="rise-melding" role="status">
+            <FluentMessageBar Intent="MessageBarIntent.Warning" Title="Verversen lukt niet" Layout="MessageBarLayout.MultiLine">
+                @_laatste.Melding
+            </FluentMessageBar>
+        </div>
+    }
+
+    @if (_goed?.Antwoord is { Bekend: false } onbekend)
+    {
+        <FluentMessageBar Intent="MessageBarIntent.Info" Title="Onbekend" Layout="MessageBarLayout.MultiLine">
+            @onbekend.Reden Er staat geen getal: liever niets dan een verkeerd getal.
+        </FluentMessageBar>
+    }
+    else if (Gegevens is { } agenda)
+    {
+        @if (Verouderd)
+        {
+            <div class="rise-melding" role="status">
+                <FluentMessageBar Intent="MessageBarIntent.Info" Title="Onbekend" Layout="MessageBarLayout.MultiLine">
+                    Geen verse gegevens van de engine. De getallen zijn weggehaald; de laatste waarde is van @Nl.Tijd(agenda.ObservedAt).
+                </FluentMessageBar>
+            </div>
+        }
+
+        <div class="rise-kpi4">
+            <FluentCard Class="rise-kpi">
+                <div class="rise-kpi__label">Vraag, @Nl.Tijd(agenda.Van) tot @Nl.Tijd(agenda.Tot)</div>
+                <div class="rise-kpi__waarde" data-kpi="vraag">@Getal(agenda.Vraag)</div>
+                <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : VraagToelichting(agenda))</div>
+            </FluentCard>
+            <FluentCard Class="rise-kpi">
+                <div class="rise-kpi__label">Aanbod op bewezen netwerken <sup>1</sup></div>
+                <div class="rise-kpi__waarde" data-kpi="aanbod">@Getal(agenda.AanbodBewezen)</div>
+                <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : AanbodToelichting(agenda))</div>
+            </FluentCard>
+            <FluentCard Class="rise-kpi">
+                <div class="rise-kpi__label">Nu beschikbaar</div>
+                <div class="rise-kpi__waarde @(!Verouderd && agenda.NuBeschikbaar == 0 && agenda.Tekort > 0 ? "rise-kpi__waarde--waarschuwing" : string.Empty)" data-kpi="beschikbaar">@Getal(agenda.NuBeschikbaar)</div>
+                <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : BeschikbaarToelichting(agenda))</div>
+            </FluentCard>
+            <FluentCard Class="rise-kpi rise-kpi--voorwaardelijk">
+                <div class="rise-kpi__label">Voorwaardelijk <sup>2</sup></div>
+                <div class="rise-kpi__waarde" data-kpi="voorwaardelijk">@(Verouderd ? "?" : "+" + Nl.Aantal(agenda.Voorwaardelijk.Totaal))</div>
+                <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : VoorwaardelijkToelichting(agenda.Voorwaardelijk))</div>
+            </FluentCard>
+        </div>
+
+        @if (!Verouderd)
+        {
+        <div class="rise-kolommen">
+            <FluentCard Class="rise-paneel">
+                <h2 class="rise-paneel__kop">Vraag en aanbod per uur @ProfielNaam(agenda.Filter) <sup>3</sup></h2>
+                <Capaciteitsweer Uren="agenda.PerUur" Venster="agenda.VensterUren" />
+                <p class="rise-toelichting">
+                    Aanbod is wat binnen het bouwvenster gebouwd kan worden met de aangewezen en bewezen netwerken, het quotum en de vrije adressen.
+                    Alleen aangewezen en bewezen netwerken tellen mee; gearceerd telt pas mee als het netwerk is aangewezen en bewezen én het quotum is verhoogd.
+                </p>
+            </FluentCard>
+            <div class="rise-kolom">
+                <FluentCard Class="rise-paneel">
+                    <h2 class="rise-paneel__kop">Bindende beperking <sup>4</sup></h2>
+                    <p>@BeperkingZin(agenda.Beperking, agenda.Filter)</p>
+                </FluentCard>
+                <FluentCard Class="rise-paneel">
+                    <h2 class="rise-paneel__kop">Per examenprofiel, @Nl.DatumKort(agenda.Dag) @Nl.Tijd(agenda.Van) tot @Nl.Tijd(agenda.Tot)</h2>
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">Vraag per examenprofiel</caption>
+                        <tbody>
+                            @foreach (var regel in agenda.PerProfiel.Where(r => !r.VraagtGpu))
+                            {
+                                <tr><th scope="row">@regel.Naam</th><td class="rise-tabel__getal">@Getal(regel.Vraag)</td></tr>
+                            }
+                            @if (agenda.PerProfiel.Count(r => !r.VraagtGpu) > 1)
+                            {
+                                <tr class="rise-tabel__totaal"><th scope="row">Zonder GPU samen</th><td class="rise-tabel__getal">@Getal(agenda.PerProfiel.Where(r => !r.VraagtGpu).Sum(r => r.Vraag))</td></tr>
+                            }
+                            @foreach (var regel in agenda.PerProfiel.Where(r => r.VraagtGpu))
+                            {
+                                <tr><th scope="row">@regel.Naam (met GPU)</th><td class="rise-tabel__getal">@GpuVraag(regel)</td></tr>
+                            }
+                            @if (agenda.Filter != ProfielFilter.ZonderGpu)
+                            {
+                                <tr><th scope="row" class="rise-tabel__zacht">Met GPU nog te plannen</th><td class="rise-tabel__getal">@Getal(agenda.Gpu.NogTePlannen)</td></tr>
+                            }
+                        </tbody>
+                    </table>
+                    <p class="rise-toelichting">
+                        Plekken zijn niet uitwisselbaar: een GPU-plek, een licentie en een vrij adres tellen apart.
+                        @if (agenda.Filter != ProfielFilter.ZonderGpu && agenda.Gpu.Buffer > 0)
+                        {
+                            <text>De @Nl.Aantal(agenda.Gpu.Buffer) GPU-plekken die overblijven zijn buffer: niet boekbaar voor een ander examen. </text>
+                        }
+                        <sup>5</sup>
+                    </p>
+                </FluentCard>
+            </div>
+        </div>
+
+        <ol class="rise-voetnoten" aria-label="Toelichting">
+            <li><sup>1</sup> De proef per netwerk bewijst het pad en de scheiding, niet de capaciteit. Aanbod op bewezen netwerken is een berekening uit quotum, vrije adressen en eerdere uitrolsnelheid, en blijft een raming.</li>
+            <li><sup>2</sup> Voorwaardelijk aanbod telt nooit mee in "nu beschikbaar". Het bestaat pas als aan de genoemde voorwaarden is voldaan.</li>
+            <li><sup>3</sup> Vraag en aanbod per uur. Oranje betekent: er is een tekort in een soort plekken; een overschot in een andere soort plekken dekt dat niet.</li>
+            <li><sup>4</sup> De bindende beperking zegt in één zin wat het aanbod nu bepaalt, in het uur waarin het aanbod het kleinst is.</li>
+            <li><sup>5</sup> Aanbod en vraag zijn per profiel, niet één totaal: GPU, licenties en adressen kunnen elk zelfstandig knellen. Over licenties zegt deze agenda niets: de feed geeft er geen aantallen van.</li>
+        </ol>
+        }
+    }
+    else
+    {
+        <p class="rise-laden" role="status">Er zijn nog geen gegevens van de engine.</p>
+    }
+}
+
+@code {
+    private static readonly TimeOnly Van = new(9, 0);
+    private static readonly TimeOnly Tot = new(12, 0);
+    private const int VerversSeconden = 5;
+
+    private static readonly (ProfielFilter Filter, string Naam, string Sleutel)[] Keuzes =
+    [
+        (ProfielFilter.ZonderGpu, "Zonder GPU", "zonder-gpu"),
+        (ProfielFilter.MetGpu, "Met GPU", "met-gpu"),
+        (ProfielFilter.Alles, "Alles", "alles"),
+    ];
+
+    private readonly CancellationTokenSource _stop = new();
+    private ITimer? _timer;
+    private ProfielFilter _filter = ProfielFilter.ZonderGpu;
+    private AgendaResultaat? _laatste;
+    private AgendaResultaat? _goed;
+    private TimeSpan _klokVerschil = TimeSpan.Zero;
+    private DateTimeOffset _nu;
+    private int _tikken;
+    private bool _bezig;
+    private bool _afgesloten;
+
+    [SupplyParameterFromQuery(Name = "profiel")]
+    public string? ProfielTekst { get; set; }
+
+    private AgendaDto? Gegevens => _goed?.Antwoord?.Agenda;
+
+    private bool Verouderd => Gegevens is { } agenda && Leeftijd.Bepaal(agenda.ObservedAt, _nu) == LeeftijdToestand.Onbekend;
+
+    private string Kop => Gegevens is { } agenda ? $"Agenda · {Nl.Datum(agenda.Dag)}" : "Agenda";
+
+    protected override void OnInitialized()
+    {
+        _nu = Tijd.GetUtcNow();
+        _timer = Tijd.CreateTimer(Tik, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        var gevraagd = Keuzes.FirstOrDefault(k => k.Sleutel == ProfielTekst);
+        var filter = gevraagd.Sleutel is null ? ProfielFilter.ZonderGpu : gevraagd.Filter;
+        if (_laatste is null || filter != _filter)
+        {
+            _filter = filter;
+            _laatste = null;
+            _goed = null;
+            await VernieuwAsync();
+        }
+    }
+
+    private void Kies(ProfielFilter filter)
+    {
+        var sleutel = Keuzes.First(k => k.Filter == filter).Sleutel;
+        Navigatie.NavigateTo(Navigatie.GetUriWithQueryParameter("profiel", sleutel));
+    }
+
+    private async void Tik(object? staat)
+    {
+        if (_afgesloten)
+        {
+            return;
+        }
+
+        try
+        {
+            await InvokeAsync(async () =>
+            {
+                if (_afgesloten)
+                {
+                    return;
+                }
+
+                _nu = Tijd.GetUtcNow() + _klokVerschil;
+                _tikken++;
+                if (_tikken % VerversSeconden == 0)
+                {
+                    await VernieuwAsync();
+                }
+
+                StateHasChanged();
+            });
+        }
+        catch (ObjectDisposedException) when (_afgesloten)
+        {
+            // De pagina is gesloten terwijl de tik nog liep.
+        }
+    }
+
+    private async Task VernieuwAsync()
+    {
+        if (_bezig)
+        {
+            return;
+        }
+
+        _bezig = true;
+        try
+        {
+            // Een keuze van een ander filter tijdens het wachten krijgt direct een eigen vraag.
+            while (true)
+            {
+                var filter = _filter;
+                var resultaat = await Client.AgendaAsync(new AgendaVraag(null, Van, Tot, filter), _stop.Token);
+                if (filter == _filter)
+                {
+                    Verwerk(resultaat);
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (_stop.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Een onverwachte fout mag de app niet laten vallen: de laatste waarde blijft verouderen en de fout staat in het log.
+            Logger.LogError(ex, "De agenda kon niet worden ververst.");
+            Verwerk(new AgendaResultaat(AgendaUitkomst.Fout, null, "De agenda kon niet worden ververst. Probeer het zo opnieuw.", null));
+        }
+        finally
+        {
+            _bezig = false;
+        }
+    }
+
+    private void Verwerk(AgendaResultaat resultaat)
+    {
+        if (resultaat.ServerTijd is { } serverTijd)
+        {
+            _klokVerschil = serverTijd - Tijd.GetUtcNow();
+        }
+
+        _nu = Tijd.GetUtcNow() + _klokVerschil;
+        _laatste = resultaat;
+        if (resultaat.Uitkomst == AgendaUitkomst.Ok)
+        {
+            _goed = resultaat;
+        }
+        else if (resultaat.Uitkomst is AgendaUitkomst.NietIngelogd or AgendaUitkomst.GeenToegang)
+        {
+            // Zonder toegang blijft er niets staan van eerdere gegevens.
+            _goed = null;
+        }
+    }
+
+    private string Getal(int waarde) => Verouderd ? "?" : Nl.Aantal(waarde);
+
+    private string GpuVraag(ProfielRegelDto regel) =>
+        Verouderd ? "?" : regel.Capaciteit is { } capaciteit ? $"{Nl.Aantal(regel.Vraag)} van {Nl.Aantal(capaciteit)}" : Nl.Aantal(regel.Vraag);
+
+    private static string ProfielNaam(ProfielFilter filter) => filter switch
+    {
+        ProfielFilter.MetGpu => "met GPU",
+        ProfielFilter.Alles => "alle profielen",
+        _ => "profiel zonder GPU",
+    };
+
+    private static string VraagToelichting(AgendaDto agenda) =>
+        agenda.Examens.Count == 0
+            ? "Geen examens in dit venster."
+            : string.Join(", ", agenda.Examens.Select(e => $"{e.Naam} {Nl.Aantal(e.Plekken)}"));
+
+    private static string AanbodToelichting(AgendaDto agenda)
+    {
+        var delen = new List<string>();
+        if (agenda.Filter != ProfielFilter.MetGpu)
+        {
+            delen.AddRange(agenda.Beperking.Netwerken.Select(n => $"{n.Naam} {Nl.Aantal(n.Plekken)}"));
+        }
+
+        if (agenda.Filter != ProfielFilter.ZonderGpu)
+        {
+            delen.Add($"GPU zonder buffer {Nl.Aantal(Math.Max(0, agenda.Gpu.Capaciteit - agenda.Gpu.Buffer))}");
+        }
+
+        return delen.Count == 0 ? "Geen bewezen netwerken." : string.Join(" + ", delen);
+    }
+
+    private const string OnbekendToelichting = "geen verse gegevens";
+
+    private static string BeschikbaarToelichting(AgendaDto agenda)
+    {
+        if (agenda.NuBeschikbaar > 0)
+        {
+            return agenda.Tekort > 0
+                ? $"vrij in een soort plekken; tekort van {Nl.Aantal(agenda.Tekort)} in een andere soort"
+                : "vrij naast de geplande vraag";
+        }
+
+        return agenda.Tekort > 0 ? "de vraag is groter dan het aanbod" : "het aanbod is precies nodig";
+    }
+
+    private static string VoorwaardelijkToelichting(VoorwaardelijkDto voorwaardelijk)
+    {
+        if (voorwaardelijk.Netwerken.Count == 0)
+        {
+            return "Geen voorwaardelijk aanbod.";
+        }
+
+        // Alle netwerken in de lijst moeten aan hun voorwaarden voldoen voor het getal dat er staat.
+        var meerdere = voorwaardelijk.Netwerken.Count > 1;
+        var voorwaarden = new List<string>();
+        foreach (var netwerk in voorwaardelijk.Netwerken)
+        {
+            if (netwerk.NogAanTeWijzen && netwerk.NogTeBewijzen)
+            {
+                voorwaarden.Add($"{netwerk.Naam} is aangewezen en bewezen");
+            }
+            else if (netwerk.NogAanTeWijzen)
+            {
+                voorwaarden.Add($"{netwerk.Naam} is aangewezen");
+            }
+            else if (netwerk.NogTeBewijzen)
+            {
+                voorwaarden.Add($"{netwerk.Naam} is bewezen");
+            }
+
+            if (netwerk.QuotumTekortVcpu > 0)
+            {
+                voorwaarden.Add(meerdere
+                    ? $"het quotum van {netwerk.Naam} {Nl.Aantal(netwerk.QuotumTekortVcpu)} vCPU hoger is"
+                    : $"het quotum {Nl.Aantal(netwerk.QuotumTekortVcpu)} vCPU hoger is");
+            }
+        }
+
+        return $"{Nl.Aantal(voorwaardelijk.VrijNaVoorwaarden)} vrij zodra {string.Join(" én ", voorwaarden)}";
+    }
+
+    private static string BeperkingZin(BeperkingDto beperking, ProfielFilter filter)
+    {
+        if (beperking.Netwerk is null)
+        {
+            return filter == ProfielFilter.MetGpu
+                ? "Voor GPU-plekken bepaalt de pool het aanbod, niet een netwerk."
+                : "Er is geen bewezen netwerk: er is geen aanbod.";
+        }
+
+        var zin = $"{Hoofdletter(beperking.BeperktDoor ?? "onbekend")} in Netwerk {beperking.Netwerk}. " +
+                  $"{beperking.Netwerk} levert {Nl.Aantal(beperking.Bijdrage)} van de {Nl.Aantal(beperking.Totaal)}";
+        var anderen = beperking.Netwerken.Where(n => n.Naam != beperking.Netwerk).ToList();
+        return anderen.Count == 0
+            ? zin + "."
+            : zin + "; " + string.Join(", ", anderen.Select(n => $"{n.Naam} {Nl.Aantal(n.Plekken)}")) + ".";
+    }
+
+    private static string Hoofdletter(string tekst) =>
+        tekst.Length == 0 ? tekst : char.ToUpperInvariant(tekst[0]) + tekst[1..];
+
+    public void Dispose()
+    {
+        if (_afgesloten)
+        {
+            return;
+        }
+
+        _afgesloten = true;
+        _timer?.Dispose();
+
+        // Alleen annuleren: een tik of vraag die nog loopt leest daarna nog het token. Het token heeft geen timer
+        // of koppeling, dus weggooien is niet nodig.
+        _stop.Cancel();
+    }
+}

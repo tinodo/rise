@@ -1,0 +1,158 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-31T11:02:10+01:00",
+  "profiles": [
+    { "id": "wiskunde", "naam": "Wiskunde met MATLAB", "vraagtGpu": false },
+    { "id": "statistiek", "naam": "Statistiek met SPSS en R", "vraagtGpu": false },
+    { "id": "biologie", "naam": "Biologie met R", "vraagtGpu": false },
+    { "id": "natuurkunde", "naam": "Natuurkunde met Python", "vraagtGpu": false },
+    { "id": "scheikunde", "naam": "Scheikunde met ChemDraw", "vraagtGpu": false },
+    { "id": "tekenen", "naam": "Technisch Tekenen", "vraagtGpu": true }
+  ],
+  "exams": [
+    {
+      "id": "e-biologie",
+      "profielId": "biologie",
+      "naam": "Biologie",
+      "dag": "2027-01-14",
+      "start": "07:00",
+      "einde": "09:00",
+      "plekken": 126,
+      "kans": 0.999,
+      "doel": 0.995,
+      "voorwaarden": [
+        { "naam": "Netwerk West aangewezen en bewezen", "toestand": "InOrde" },
+        { "naam": "Imageversie goedgekeurd", "toestand": "InOrde" }
+      ]
+    },
+    {
+      "id": "e-natuurkunde",
+      "profielId": "natuurkunde",
+      "naam": "Natuurkunde 2",
+      "dag": "2027-01-14",
+      "start": "08:00",
+      "einde": "09:00",
+      "plekken": 414,
+      "kans": 0.995,
+      "doel": 0.995,
+      "voorwaarden": [
+        { "naam": "Netwerk Noord aangewezen en bewezen", "toestand": "InOrde" },
+        { "naam": "Imageversie goedgekeurd", "toestand": "InOrde" }
+      ]
+    },
+    {
+      "id": "e-wiskunde-b",
+      "profielId": "wiskunde",
+      "naam": "Wiskunde B",
+      "dag": "2027-01-14",
+      "start": "09:00",
+      "einde": "12:00",
+      "plekken": 252,
+      "kans": 0.996,
+      "doel": 0.995,
+      "voorwaarden": [
+        { "naam": "Netwerk West aangewezen en bewezen", "toestand": "InOrde" },
+        { "naam": "Licentie MATLAB opgegeven", "toestand": "InOrde" },
+        { "naam": "Imageversie goedgekeurd", "toestand": "InOrde" }
+      ]
+    },
+    {
+      "id": "e-statistiek-1",
+      "profielId": "statistiek",
+      "naam": "Statistiek 1",
+      "dag": "2027-01-14",
+      "start": "09:00",
+      "einde": "12:00",
+      "plekken": 630,
+      "kans": null,
+      "doel": 0.995,
+      "voorwaarden": [
+        { "naam": "Netwerk West aangewezen en bewezen", "toestand": "InOrde" },
+        { "naam": "Licentie SPSS opgegeven", "toestand": "Ontbreekt" }
+      ]
+    },
+    {
+      "id": "e-tekenen",
+      "profielId": "tekenen",
+      "naam": "Technisch Tekenen",
+      "dag": "2027-01-14",
+      "start": "09:00",
+      "einde": "12:00",
+      "plekken": 66,
+      "kans": 0.914,
+      "doel": 0.995,
+      "voorwaarden": [
+        { "naam": "GPU-plekken beschikbaar", "toestand": "InOrde" },
+        { "naam": "Imageversie goedgekeurd", "toestand": "InOrde" }
+      ]
+    },
+    {
+      "id": "e-scheikunde",
+      "profielId": "scheikunde",
+      "naam": "Scheikunde 1",
+      "dag": "2027-01-14",
+      "start": "12:00",
+      "einde": "13:00",
+      "plekken": 400,
+      "kans": 0.99,
+      "doel": 0.995,
+      "voorwaarden": [
+        { "naam": "Netwerk Noord aangewezen en bewezen", "toestand": "InOrde" },
+        { "naam": "Quotum Noord gemeten", "toestand": "NietGemeten" }
+      ]
+    }
+  ],
+  "networks": [
+    {
+      "id": "n-west",
+      "naam": "West",
+      "aangewezen": true,
+      "bewijsGeldig": true,
+      "beperktDoor": "adressen en quotum",
+      "quotumTekortVcpu": 0,
+      "aanbod": [
+        { "uur": 7, "plekken": 380 },
+        { "uur": 8, "plekken": 380 },
+        { "uur": 9, "plekken": 380 },
+        { "uur": 10, "plekken": 380 },
+        { "uur": 11, "plekken": 380 },
+        { "uur": 12, "plekken": 380 }
+      ]
+    },
+    {
+      "id": "n-noord",
+      "naam": "Noord",
+      "aangewezen": true,
+      "bewijsGeldig": true,
+      "beperktDoor": "quotum",
+      "quotumTekortVcpu": 0,
+      "aanbod": [
+        { "uur": 7, "plekken": 340 },
+        { "uur": 8, "plekken": 340 },
+        { "uur": 9, "plekken": 340 },
+        { "uur": 10, "plekken": 340 },
+        { "uur": 11, "plekken": 340 },
+        { "uur": 12, "plekken": 340 }
+      ]
+    },
+    {
+      "id": "n-zweden",
+      "naam": "Zweden",
+      "aangewezen": false,
+      "bewijsGeldig": false,
+      "beperktDoor": "quotum",
+      "quotumTekortVcpu": 120,
+      "aanbod": [
+        { "uur": 7, "plekken": 260 },
+        { "uur": 8, "plekken": 260 },
+        { "uur": 9, "plekken": 260 },
+        { "uur": 10, "plekken": 260 },
+        { "uur": 11, "plekken": 260 },
+        { "uur": 12, "plekken": 260 }
+      ]
+    }
+  ],
+  "gpuPools": [
+    { "profielId": "tekenen", "capaciteit": 70, "gepland": 66, "buffer": 4 }
+  ]
+}

@@ -1,0 +1,71 @@
+# Deze workflow raakt Azure nooit.
+name: App CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/Rise.App.*/**'
+      - 'tests/Rise.App.*/**'
+      - 'Rise.App.sln'
+      - 'Directory.Build.props'
+      - '.github/workflows/app-ci.yml'
+  pull_request:
+    paths:
+      - 'src/Rise.App.*/**'
+      - 'tests/Rise.App.*/**'
+      - 'Rise.App.sln'
+      - 'Directory.Build.props'
+      - '.github/workflows/app-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app-build-test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore
+        run: dotnet restore Rise.App.sln
+
+      - name: Build
+        run: dotnet build Rise.App.sln --no-restore -c Release
+
+      - name: Test
+        run: dotnet test Rise.App.sln --no-build -c Release
+
+      - name: Format
+        run: dotnet format Rise.App.sln --verify-no-changes --no-restore
+
+      - name: Publish de webapp en meet de grootte
+        shell: pwsh
+        run: |
+          dotnet publish src/Rise.App.Web/Rise.App.Web.csproj -c Release -o "$env:RUNNER_TEMP/rise-app-web"
+          $files = Get-ChildItem "$env:RUNNER_TEMP/rise-app-web/wwwroot" -Recurse -File
+          $brotli = $files | Where-Object Extension -eq '.br'
+          $plain = $files | Where-Object { $_.Extension -notin '.br', '.gz' }
+          $lines = @(
+            '## Grootte van de webapp (gemeten, geen drempel)',
+            '',
+            '| Onderdeel | MB |',
+            '|---|---|',
+            ('| Zonder compressie | {0:N2} |' -f (($plain | Measure-Object Length -Sum).Sum / 1MB)),
+            ('| Met Brotli | {0:N2} |' -f (($brotli | Measure-Object Length -Sum).Sum / 1MB))
+          )
+          $lines | Add-Content -Path $env:GITHUB_STEP_SUMMARY
