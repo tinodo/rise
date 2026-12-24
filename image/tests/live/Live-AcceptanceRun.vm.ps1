@@ -18,6 +18,8 @@ Assert-LiveEnvironment
 # dus de meeste aanvallen zijn allowed en pass is false; dat is geen fout van de toets. RiseShell.exe en het beleid van Edge staan er niet, dus no-shutdown-right is error. Wat op de
 # Azure-VM met het image gebeurt, is hiermee NIET gemeten.
 $acceptanceScript = Join-Path (Get-ImageRoot) 'payload\scripts\acceptance.ps1'
+# Alleen voor de lijst van de pogingen (Get-RiseAttackIds): de aanvalstest zelf draait hieronder in een eigen proces als SYSTEM.
+Import-Module (Join-Path (Get-ImageRoot) 'payload\scripts\lib\RiseVm.psm1') -Force -DisableNameChecking
 
 $measureTemplate = @'
 Set-StrictMode -Version Latest
