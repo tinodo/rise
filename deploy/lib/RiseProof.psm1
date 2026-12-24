@@ -942,6 +942,14 @@ function Format-ProofAvdLines {
                 if ($guest.Contains('egresslogin') -and $guest.Contains('egresscatalog')) {
                     $parts.Add("uitgaand: login $($guest['egresslogin']), catalogus $($guest['egresscatalog'])")
                 }
+                if ($guest.Contains('fwdrops') -and $guest['fwdrops'] -ne '0') {
+                    $top = @(
+                        @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope') |
+                            Where-Object { $guest.Contains($_) } |
+                            ForEach-Object { $guest[$_] }
+                    )
+                    $parts.Add("firewall hield $($guest['fwdrops']) verbinding(en) tegen (programma-poort-aantal): $($top -join ', ')")
+                }
             }
             $diagnosis = [string] (Get-ProofValue -InputObject $item -Name 'Diagnosis' -Default '')
             if ($diagnosis) {

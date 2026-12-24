@@ -77,17 +77,31 @@ catch {
 }
 Write-Fact -Name 'registered' -Value $registered
 
-$joined = (& "$env:SystemRoot\System32\dsregcmd.exe" /status 2>&1 | Out-String) -match '(?m)^\s*AzureAdJoined\s*:\s*YES\s*$'
-Write-Fact -Name 'aadjoined' -Value $(if ($joined) { 'YES' } else { 'NO' })
+$joined = 'unknown'
+try {
+    $joined = $(
+        if ((& "$env:SystemRoot\System32\dsregcmd.exe" /status 2>&1 | Out-String) -match '(?m)^\s*AzureAdJoined\s*:\s*YES\s*$') { 'YES' } else { 'NO' }
+    )
+}
+catch {
+    $joined = 'unknown'
+}
+Write-Fact -Name 'aadjoined' -Value $joined
 
-$errors = @(
-    Get-WinEvent -FilterHashtable @{
-        LogName = 'Application'
-        ProviderName = @('WVD-Agent', 'RDAgentBootLoader')
-        Level = 2
-        StartTime = (Get-Date).AddHours(-1)
-    } -ErrorAction SilentlyContinue
-)
+$errors = @()
+try {
+    $errors = @(
+        Get-WinEvent -FilterHashtable @{
+            LogName = 'Application'
+            ProviderName = @('WVD-Agent', 'RDAgentBootLoader')
+            Level = 2
+            StartTime = (Get-Date).AddHours(-1)
+        } -ErrorAction SilentlyContinue
+    )
+}
+catch {
+    $errors = @()
+}
 Write-Fact -Name 'agenterrors' -Value ([string] $errors.Count)
 $last = 0
 if ($errors.Count -gt 0) {
@@ -97,4 +111,46 @@ Write-Fact -Name 'lasterrorid' -Value ([string] $last)
 
 Write-Fact -Name 'egresslogin' -Value ([string] (Test-Tcp443 -Name 'login.microsoftonline.com'))
 Write-Fact -Name 'egresscatalog' -Value ([string] (Test-Tcp443 -Name 'catalogartifact.azureedge.net'))
+
+# Connections that the Windows firewall dropped in the last hour (event 5157), counted per program and
+# destination port: the five most frequent. Only the name of the program (no path) and the port are
+# reported, never an address.
+$drops = @()
+try {
+    $drops = @(
+        Get-WinEvent -FilterHashtable @{
+            LogName = 'Security'
+            Id = 5157
+            StartTime = (Get-Date).AddHours(-1)
+        } -MaxEvents 1000 -ErrorAction SilentlyContinue
+    )
+}
+catch {
+    $drops = @()
+}
+Write-Fact -Name 'fwdrops' -Value ([string] $drops.Count)
+$names = @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope')
+$counted = @{}
+foreach ($event in $drops) {
+    try {
+        $fields = @{}
+        foreach ($data in ([xml] $event.ToXml()).Event.EventData.Data) {
+            $fields[[string] $data.Name] = [string] $data.'#text'
+        }
+        $program = ([string] $fields['Application']).Split('\')[-1] -replace '[^A-Za-z0-9._]', ''
+        $port = ([string] $fields['DestPort']) -replace '[^0-9]', ''
+        if ($program -and $port) {
+            $key = "$program-$port"
+            $counted[$key] = 1 + [int] $(if ($counted.ContainsKey($key)) { $counted[$key] } else { 0 })
+        }
+    }
+    catch {
+        continue
+    }
+}
+$position = 0
+foreach ($entry in @($counted.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 5)) {
+    Write-Fact -Name $names[$position] -Value ("{0}-{1}" -f $entry.Key, $entry.Value)
+    $position++
+}
 exit 0
