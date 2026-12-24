@@ -88,6 +88,10 @@ function New-VmGuard {
             Episodes = [System.Collections.Generic.List[object]]::new()
         }
         Net = $null
+        # Het logboek van de Run Commands van deze VM (omschrijving, of ze slaagde en wanneer) en markeringen daarin (een naam en het aantal aanroepen op dat moment): zo
+        # telt de pipeline hoeveel stappen er slaagden nadat de firewall dicht was en na de herstart (EndState.Lib.ps1).
+        Journal = [System.Collections.Generic.List[object]]::new()
+        Marks = @{}
     }
 }
 
@@ -107,6 +111,55 @@ function Exit-VmGuard {
     param()
 
     $script:VmGuard = $null
+}
+
+# Een Run Command in het logboek van de bewaker zetten: de omschrijving en of de aanroep slaagde (az slaagde en het antwoord had een StdOut).
+function Add-VmGuardJournal {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Guard,
+
+        [Parameter(Mandatory)]
+        [string] $Description,
+
+        [Parameter(Mandatory)]
+        [bool] $Success
+    )
+
+    $Guard.Journal.Add([pscustomobject]@{ Description = $Description; Success = $Success; Time = (& $Guard.Clock) })
+}
+
+# Een markering in het logboek: alles wat erna komt, telt als 'na' die markering (bijvoorbeeld firewall-dicht en herstart).
+function Set-VmGuardMark {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Guard,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $Guard.Marks[$Name] = [int] $Guard.Journal.Count
+}
+
+# De Run Commands na een markering, of $null als die markering niet is gezet.
+function Get-VmGuardJournalAfter {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Guard,
+
+        [Parameter(Mandatory)]
+        [string] $Mark
+    )
+
+    if (-not $Guard.Marks.ContainsKey($Mark)) {
+        return $null
+    }
+    # De komma houdt een lege lijst een lege lijst (zonder haar zou de functie niets teruggeven en leest de aanroeper $null: 'markering niet gezet').
+    return , @($Guard.Journal | Select-Object -Skip ([int] $Guard.Marks[$Mark]))
 }
 
 # De bewaker als hij bij deze VM hoort, anders $null: een Run Command op een andere VM (of zonder test-VM) wordt niet bewaakt en niet gevolgd.
@@ -522,12 +575,15 @@ function Install-VmSafetyNet {
 }
 
 # Het net weghalen zodra de eerste start klaar is (Disarm-SafetyNet.ps1). Disarmed is waar als het weg is; Fired is waar als het net al afging of nu draait (dan blijft het
-# bestand staan en is de VM niet meer representatief). Gooit niet.
+# bestand staan en is de VM niet meer representatief). Met -KeepAudit blijft de controle op mislukte verbindingen aan (de VM wordt toch verwijderd): de pipeline leest er na de
+# aanvalstest Security 5157 uit, de eindstand van de firewall (EndState.Lib.ps1). Gooit niet.
 function Disarm-VmSafetyNet {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [object] $Guard
+        [object] $Guard,
+
+        [switch] $KeepAudit
     )
 
     $net = $Guard.Net
@@ -543,7 +599,8 @@ function Disarm-VmSafetyNet {
         return $net
     }
     $before = $(if ($script:SafetyNetAuditValues -contains [string] $net.AuditBefore) { [string] $net.AuditBefore } else { '' })
-    $text = "`$RiseSafetyNetAuditBefore = '$before'`n" + (Get-RunCommandScriptText -Name $script:SafetyNetDisarmScriptName)
+    $keep = $(if ($KeepAudit) { 'true' } else { 'false' })
+    $text = "`$RiseSafetyNetAuditBefore = '$before'`n`$RiseSafetyNetKeepAudit = '$keep'`n" + (Get-RunCommandScriptText -Name $script:SafetyNetDisarmScriptName)
     $run = Invoke-AzVmRunCommand -ResourceGroup $session.ResourceGroup -VmName $session.VmName -WorkDirectory $session.WorkDirectory `
         -ScriptText $text -Description 'veiligheidsnet van de test-VM weghalen'
     if (-not $run.Success) {
@@ -836,7 +893,7 @@ function Get-SafetyNetSectionLine {
         }
     }
     elseif ($net.Disarmed) {
-        $lines.Add("Het veiligheidsnet ging niet af: de eerste start was klaar na $([int] ($net.DisarmedUtc - $net.InstalledUtc).TotalMinutes) minuten (het net was ingesteld op $($net.Minutes) minuten) en de pipeline haalde het weg. De VM is niet aangepast, behalve dat de controle op mislukte verbindingen kort aan stond$(if ($net.DisarmAudit -eq 'restored') { ' en is teruggezet' } else { '' }). (veiligheidsnet op de test-VM, die daarna wordt verwijderd)")
+        $lines.Add("Het veiligheidsnet ging niet af: de eerste start was klaar na $([int] ($net.DisarmedUtc - $net.InstalledUtc).TotalMinutes) minuten (het net was ingesteld op $($net.Minutes) minuten) en de pipeline haalde het weg. De VM is niet aangepast, behalve dat de controle op mislukte verbindingen aan stond$(if ($net.DisarmAudit -eq 'restored') { ' en is teruggezet' } elseif ($net.DisarmAudit -eq 'kept') { ' en aan blijft tot de VM wordt verwijderd: de pipeline leest er na de aanvalstest de eindstand uit (sectie Geblokkeerd in de eindstand)' } else { '' }). (veiligheidsnet op de test-VM, die daarna wordt verwijderd)")
     }
     else {
         $lines.Add("Het veiligheidsnet stond klaar ($($net.Minutes) minuten) maar niet vastgesteld is of het afging: $(if ($net.DisarmDetail) { 'het weghalen mislukte (' + $net.DisarmDetail + '); ' } else { '' })de pipeline las het bestand niet. Als het afging en de agent ongezond vond, heeft het de standaard voor uitgaand verkeer op Allow gezet en is de VM NIET representatief; dit bewijst het image niet. Vond het de agent gezond, dan deed het niets. (veiligheidsnet op de test-VM, die daarna wordt verwijderd)")

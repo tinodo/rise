@@ -6,6 +6,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'SafetyNet.Lib.ps1')
 . (Join-Path $PSScriptRoot 'AcceptanceRun.Lib.ps1')
 . (Join-Path $PSScriptRoot 'FirstBootFirewall.Lib.ps1')
+. (Join-Path $PSScriptRoot 'EndState.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -28,6 +29,8 @@ $script:ReplicationTimeoutMinutes = 30
 $script:AgentTimeoutMinutes = 20
 $script:ProbeIntervalSeconds = 30
 $script:StablePolls = 3
+# Vanaf welke meting van de probe (bij first-boot-incomplete) de pipeline ook first-boot.json leest, om een mislukte eerste start te zien.
+$script:FirstBootFailureCheckFromPoll = 2
 
 # De echte staat van de Entra-join (dsregcmd /status op de VM) komt binnen enkele minuten na de extensie; de pipeline wacht hoogstens zo lang.
 $script:EntraJoinTimeoutMinutes = 5
@@ -165,11 +168,15 @@ function Invoke-AzVmRunCommand {
     }
     if (-not $answer.Success) {
         $detail = Get-ShortText -Text $answer.SafeError
-        if ($null -ne $guard) { Register-VmGuardResult -Guard $guard -Reached $false -Started $startedAt -Detail $detail }
+        if ($null -ne $guard) {
+            Register-VmGuardResult -Guard $guard -Reached $false -Started $startedAt -Detail $detail
+            Add-VmGuardJournal -Guard $guard -Description $Description -Success $false
+        }
         return [pscustomobject]@{ Success = $false; StdOut = ''; StdErr = ''; Detail = $detail; Reached = $false; Skipped = $false }
     }
     if ($null -ne $guard) { Register-VmGuardResult -Guard $guard -Reached $true -Started $startedAt }
     $result = ConvertFrom-RunCommandResult -Raw $answer.Raw
+    if ($null -ne $guard) { Add-VmGuardJournal -Guard $guard -Description $Description -Success ([bool] $result.Parsed) }
     $detail = if ($result.Parsed) { '' } else { 'het antwoord van Run Command bevat geen StdOut' }
     return [pscustomobject]@{ Success = $result.Parsed; StdOut = $result.StdOut; StdErr = $result.StdErr; Detail = $detail; Reached = $true; Skipped = $false }
 }
@@ -316,9 +323,32 @@ function Invoke-ProbeOnce {
     return [pscustomobject]@{ Kind = (Get-ProbeKind -Probe $parsed.Probe); Probe = $parsed.Probe; Detail = '' }
 }
 
+# Is de eerste start al mislukt? first-boot.json (Read-FirstBootState.ps1, een korte Run Command) meldt dan result=failed: de eerste start is dan klaar en er verandert niets meer
+# zonder een nieuwe start. Result is success, failed, running, missing of unknown; Failure is de code uit het bestand (of leeg), Attempts het aantal pogingen (of $null).
+function Get-FirstBootFailureCheck {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $lines = @(Get-FirstBootStateLine -Session $Session)
+    $failure = ''
+    $match = [regex]::Match([string] ($lines | Select-Object -First 1), 'failure=([a-z0-9-]{1,48})(?:\s|$)')
+    if ($match.Success) { $failure = $match.Groups[1].Value }
+    return [pscustomobject]@{
+        Result = (Get-FirstBootStateResult -Line $lines)
+        Failure = $failure
+        Attempts = (Get-FirstBootStateAttempt -Line $lines)
+        Lines = $lines
+    }
+}
+
 # Pollt de probe tot ze ready zegt, een herstart vraagt of (bij een eindtoestand die niet klopt) niet meer verandert, of tot de limiet.
 # In de modus audit is elke toestand zonder first-boot-incomplete, reboot-pending en probe-error een eindtoestand: er blokkeert dan
 # niets en de redenen worden alleen gemeld. In de modus enforced telt not-ready pas als eindtoestand na een aantal polls achter elkaar.
+# Zegt de probe first-boot-incomplete, dan leest de pipeline vanaf de tweede meting ook first-boot.json: staat daar result=failed, dan is de eerste start mislukt en wacht ze
+# de rest van de limiet niet af (Kind first-boot-failed; de diagnose volgt direct). Een staat die niet te lezen is, telt niet: de pipeline pollt door.
 function Wait-ProbeResult {
     [CmdletBinding()]
     param(
@@ -334,7 +364,7 @@ function Wait-ProbeResult {
     )
 
     $guard = Get-VmGuardFor -ResourceGroup ([string] $Session.ResourceGroup) -VmName ([string] $Session.VmName)
-    $state = [pscustomobject]@{ Polls = 0; Stable = 0; Unreachable = 0; Invalid = 0; LastProbe = $null; Guard = $guard }
+    $state = [pscustomobject]@{ Polls = 0; Stable = 0; Unreachable = 0; Invalid = 0; LastProbe = $null; Guard = $guard; FirstBootFailure = $null; StateReads = 0 }
     $poll = {
         param($Session, $State, $StablePolls)
 
@@ -360,6 +390,16 @@ function Wait-ProbeResult {
             $one = [pscustomobject]@{ Kind = 'agent-unreachable'; Probe = $one.Probe; Detail = [string] $State.Guard.Reach.GiveUpText }
             $done = $true
         }
+        elseif ($one.Kind -eq 'first-boot-incomplete' -and $State.Polls -ge $script:FirstBootFailureCheckFromPoll) {
+            $check = Get-FirstBootFailureCheck -Session $Session
+            $State.StateReads++
+            Write-SafeLine "  first-boot.json: $($check.Result)$(if ($check.Failure) { "; failure=$($check.Failure)" } else { '' })"
+            if ($check.Result -eq 'failed') {
+                $State.FirstBootFailure = $check
+                $one = [pscustomobject]@{ Kind = 'first-boot-failed'; Probe = $one.Probe; Detail = "first-boot.json meldt result=failed$(if ($check.Failure) { "; failure=$($check.Failure)" } else { '' })$(if ($null -ne $check.Attempts) { "; poging $($check.Attempts)" } else { '' })" }
+                $done = $true
+            }
+        }
         [pscustomobject]@{ Done = $done; Value = $one }
     }
     # De tijd die de pipeline wachtte op een VM die niet antwoordde terwijl het veiligheidsnet liep, telt niet mee voor de tijdslimiet.
@@ -367,6 +407,7 @@ function Wait-ProbeResult {
     $extra = { if ($null -ne $guard) { [double] $guard.Reach.ExcusedSeconds - $excusedBefore } else { [double] 0 } }.GetNewClosure()
     $wait = Invoke-WithPolling -Probe $poll -ProbeArgument @($Session, $state, $StablePolls) -TimeoutSeconds ($TimeoutMinutes * 60) `
         -IntervalSeconds $IntervalSeconds -Sleep $Session.Sleep -Clock $Session.Clock -ExtraSeconds $extra
+    $failedCheck = $state.FirstBootFailure
     return [pscustomobject]@{
         TimedOut = $wait.TimedOut
         Kind = [string] $wait.Value.Kind
@@ -377,7 +418,32 @@ function Wait-ProbeResult {
         Invalid = $state.Invalid
         WaitedSeconds = $wait.WaitedSeconds
         AgentUnreachable = ([string] $wait.Value.Kind -eq 'agent-unreachable')
+        FirstBootFailed = ([string] $wait.Value.Kind -eq 'first-boot-failed')
+        FirstBootFailure = $(if ($null -ne $failedCheck) { [string] $failedCheck.Failure } else { '' })
+        FirstBootAttempts = $(if ($null -ne $failedCheck) { $failedCheck.Attempts } else { $null })
+        StateReads = $state.StateReads
     }
+}
+
+# De melding bij een eerste start die first-boot.json als mislukt (result=failed) meldt: de pipeline wachtte de rest van de limiet niet af. Phase is 'De eerste start' of 'Na de herstart'.
+function Get-FirstBootFailedFailure {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Wait,
+
+        [Parameter(Mandatory)]
+        [string] $Phase,
+
+        [Parameter(Mandatory)]
+        [int] $LimitMinutes
+    )
+
+    $failure = [string] (Get-OptionalProperty -InputObject $Wait -Name 'FirstBootFailure' -Default '')
+    $attempts = Get-OptionalProperty -InputObject $Wait -Name 'FirstBootAttempts' -Default $null
+    $reason = $(if ($failure) { "reden: $failure" } else { 'geen reden in het bestand' })
+    $attemptText = $(if ($null -ne $attempts) { "; poging $attempts" } else { '' })
+    return "${Phase}: first-boot.json meldde na $(Format-Minute -Seconds ([double] (Get-OptionalProperty -InputObject $Wait -Name 'WaitedSeconds' -Default 0))) minuten wachten result=failed ($reason$attemptText). De pipeline wachtte de rest van de limiet ($LimitMinutes minuten) niet af en leest de diagnose direct (sectie 'Diagnose eerste start')."
 }
 
 # --- De aanvalstest ---
@@ -816,17 +882,17 @@ function Get-SafeLabel {
     return '(niet getoond)'
 }
 
-# Zet de uitvoer van image/tools/Get-AppControlAuditSigners.ps1 om in een korte lijst voor de samenvatting: de uitgever, de
-# bestandsnamen en de dekking, zonder ID's of hashes. Namen gaan door Get-SafeLabel.
+# Zet de uitvoer van image/tools/Get-AppControlAuditSigners.ps1 om in een paar regels met alleen AANTALLEN voor de samenvatting: de gebeurtenissen die de tool las, de
+# kandidaat-ondertekenaars per soort en per dekking, de bestanden zonder handtekening per reden en het aantal opmerkingen van de tool. De namen van uitgevers en bestanden, de
+# paden en de hashes staan niet in de samenvatting: de lijst zelf staat alleen in de werkmap van de run (Invoke-SignerTool) en wordt niet gepubliceerd.
+# Een document met 'candidates': [] is GELDIG (er waren dan geen kandidaten). Get-OptionalProperty geeft voor een lege array $null terug (de functie rolt de array uit), dus de
+# aanwezigheid van het veld wordt met PSObject.Properties getoetst. Zo meldde de test van 24 december 2026 (run 51608006326) bij een geldig document met een lege lijst
+# 'De tool gaf geen lijst met kandidaten terug (uitvoer: 21311 tekens in 1 regel(s))': de uitvoer was niet afgekapt, de lijst was leeg.
 function ConvertTo-SignerSummaryLine {
     [CmdletBinding()]
     param(
         [AllowNull()]
-        [string] $Json,
-
-        [int] $MaxCandidates = 12,
-
-        [int] $MaxFiles = 6
+        [string] $Json
     )
 
     $document = $null
@@ -836,43 +902,59 @@ function ConvertTo-SignerSummaryLine {
     catch {
         $document = $null
     }
-    if ($null -eq $document -or $null -eq (Get-OptionalProperty -InputObject $document -Name 'candidates')) {
-        return @("De tool gaf geen lijst met kandidaten terug (uitvoer: $(Get-OutputShape -Text $Json); de tekst zelf wordt niet getoond).")
+    if ($null -eq $document -or $null -eq $document.PSObject.Properties['candidates']) {
+        return @("De tool gaf geen document met het veld candidates terug (uitvoer: $(Get-OutputShape -Text $Json); de tekst zelf wordt niet getoond).")
     }
     $lines = [System.Collections.Generic.List[string]]::new()
     $events = Get-OptionalProperty -InputObject $document -Name 'events'
-    $lines.Add("gebeurtenissen gelezen door de tool: $(Get-OptionalProperty -InputObject $events -Name 'read' -Default '?') (3076: $(Get-OptionalProperty -InputObject $events -Name 'audit3076' -Default '?'), 3077: $(Get-OptionalProperty -InputObject $events -Name 'block3077' -Default '?'), 3089: $(Get-OptionalProperty -InputObject $events -Name 'signature3089' -Default '?'))")
-    $candidates = @(Get-OptionalProperty -InputObject $document -Name 'candidates' -Default @())
-    $lines.Add("kandidaat-ondertekenaars: $($candidates.Count)")
-    foreach ($candidate in @($candidates | Select-Object -First $MaxCandidates)) {
-        $signer = Get-OptionalProperty -InputObject $candidate -Name 'signer'
-        $publisher = Get-SafeLabel -Value ([string] (Get-OptionalProperty -InputObject $signer -Name 'publisher' -Default '')) -MaxLength 80
-        $names = @(Get-OptionalProperty -InputObject $signer -Name 'files' -Default @()) |
-            ForEach-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'fileName' -Default '') } |
-            Where-Object { $_ } | Select-Object -Unique
-        $shown = @($names | Select-Object -First $MaxFiles | ForEach-Object { Get-SafeLabel -Value $_ -MaxLength 100 })
-        $more = if (@($names).Count -gt $shown.Count) { " en nog $(@($names).Count - $shown.Count)" } else { '' }
-        $class = Get-SafeLabel -Value ([string] (Get-OptionalProperty -InputObject $candidate -Name 'classification' -Default 'onbekend')) -MaxLength 40
-        $component = [string] (Get-OptionalProperty -InputObject $candidate -Name 'component' -Default '')
-        $coverage = [string] (Get-OptionalProperty -InputObject $candidate -Name 'coverage' -Default '')
-        $detail = "$class$(if ($component) { ', ' + (Get-SafeLabel -Value $component -MaxLength 60) } else { '' })$(if ($coverage) { '; dekking ' + (Get-SafeLabel -Value $coverage -MaxLength 40) } else { '' })"
-        $lines.Add("  - $publisher ($detail): $($shown -join ', ')$more")
+    $count = {
+        param($Source, $Name)
+        $text = [string] (Get-OptionalProperty -InputObject $Source -Name $Name -Default '')
+        $number = 0
+        if ([int]::TryParse($text, [ref] $number) -and $number -ge 0) { return [string] $number }
+        return '?'
     }
-    if ($candidates.Count -gt $MaxCandidates) {
-        $lines.Add("  - en nog $($candidates.Count - $MaxCandidates) andere kandidaten")
+    $lines.Add("gebeurtenissen gelezen door de tool: $(& $count $events 'read') (3076: $(& $count $events 'audit3076'), 3077: $(& $count $events 'block3077'), 3089: $(& $count $events 'signature3089'), 3089 zonder koppeling: $(& $count $events 'unlinked3089'), dubbel: $(& $count $events 'duplicates'), overgeslagen: $(& $count $events 'skipped'))")
+    $tally = {
+        param($Items, $Property, $Known)
+        $parts = [System.Collections.Generic.List[string]]::new()
+        $other = 0
+        $counted = @{}
+        foreach ($item in @($Items)) {
+            $value = [string] (Get-OptionalProperty -InputObject $item -Name $Property -Default '')
+            if ($Known -contains $value) { $counted[$value] = 1 + [int] $counted[$value] } else { $other++ }
+        }
+        foreach ($name in $Known) {
+            if ($counted.ContainsKey($name)) { $parts.Add("$name $($counted[$name])") }
+        }
+        if ($other -gt 0) { $parts.Add("andere $other") }
+        return ($parts -join ', ')
     }
-    $unsigned = @(Get-OptionalProperty -InputObject $document -Name 'unsigned' -Default @())
+    $candidates = @(Get-OptionalProperty -InputObject $document -Name 'candidates' -Default @() | Where-Object { $null -ne $_ })
+    if ($candidates.Count -eq 0) {
+        $lines.Add('kandidaat-ondertekenaars: 0 (de tool vond geen ondertekenaars om voor te stellen)')
+    }
+    else {
+        $lines.Add("kandidaat-ondertekenaars: $($candidates.Count) (soort: $(& $tally $candidates 'classification' @('platform', 'gemengd', 'RISE', 'onbekend')); dekking door de bekende lijst: $(& $tally $candidates 'coverage' @('none', 'partial', 'full')))")
+    }
+    $unsigned = @(Get-OptionalProperty -InputObject $document -Name 'unsigned' -Default @() | Where-Object { $null -ne $_ })
     if ($unsigned.Count -gt 0) {
-        $unsignedNames = @($unsigned | ForEach-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'fileName' -Default '') } | Where-Object { $_ } | Select-Object -Unique | Select-Object -First 8 | ForEach-Object { Get-SafeLabel -Value $_ -MaxLength 100 })
-        $lines.Add("bestanden zonder handtekening: $($unsigned.Count) ($($unsignedNames -join ', '))")
+        $lines.Add("bestanden zonder handtekening: $($unsigned.Count) (reden: $(& $tally $unsigned 'reason' @('unsigned', 'self-signed', 'no-signature-event')))")
     }
-    foreach ($note in @(Get-OptionalProperty -InputObject $document -Name 'notes' -Default @() | Select-Object -First 5)) {
-        $lines.Add("opmerking van de tool: $(Get-SafeLabel -Value ([string] $note) -MaxLength 220)")
+    else {
+        $lines.Add('bestanden zonder handtekening: 0')
+    }
+    $notes = @(Get-OptionalProperty -InputObject $document -Name 'notes' -Default @() | Where-Object { $null -ne $_ })
+    if ($notes.Count -gt 0) {
+        $lines.Add("opmerkingen van de tool: $($notes.Count) (de tekst staat in de werkmap van de run)")
     }
     return @($lines)
 }
 
-# Roept de tool van de eigenaar van applicatiecontrole aan als hij er is. Een ontbrekende of falende tool is een melding, geen fout.
+# Roept de tool van de eigenaar van applicatiecontrole aan als hij er is. Een ontbrekende of falende tool is een melding, geen fout. De tool draait op de RUNNER (PowerShell 7) en
+# leest het bewijs dat al in de werkmap staat (Receive-VmEvidence haalde het in stukken met controlesom van de VM): er is dus geen transport dat kan afkappen. Geeft OutputFile
+# een pad, dan wordt de uitvoer van de tool daar bewaard (UTF-8 zonder BOM) en teruggelezen: lengte en SHA-256 moeten kloppen. De lijst blijft in de werkmap van de run en wordt
+# niet gepubliceerd; de samenvatting toont alleen aantallen (ConvertTo-SignerSummaryLine) en dat de lijst is opgehaald.
 function Invoke-SignerTool {
     [CmdletBinding()]
     param(
@@ -880,19 +962,21 @@ function Invoke-SignerTool {
         [string] $RepositoryRoot,
 
         [Parameter(Mandatory)]
-        [string] $EventsFile
+        [string] $EventsFile,
+
+        [string] $OutputFile = ''
     )
 
     $tool = Join-Path $RepositoryRoot 'image\tools\Get-AppControlAuditSigners.ps1'
     if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
-        return [pscustomobject]@{ Status = 'missing'; Lines = @('De tool image/tools/Get-AppControlAuditSigners.ps1 bestaat niet in deze versie van de repository. De lijst met kandidaat-ondertekenaars is daarom niet gemaakt; het bewijs staat wel in de werkmap van de run.') }
+        return [pscustomobject]@{ Status = 'missing'; Lines = @('De tool image/tools/Get-AppControlAuditSigners.ps1 bestaat niet in deze versie van de repository. De lijst met kandidaat-ondertekenaars is daarom niet gemaakt; het bewijs staat wel in de werkmap van de run.'); File = ''; Length = 0; Sha256 = '' }
     }
     try {
         $command = Get-Command -Name $tool -CommandType ExternalScript -ErrorAction Stop
         $inputName = @('Path', 'XmlPath', 'EventXmlPath', 'EventsPath', 'InputPath', 'File', 'LiteralPath') |
             Where-Object { $command.Parameters.ContainsKey($_) } | Select-Object -First 1
         if (-not $inputName) {
-            return [pscustomobject]@{ Status = 'unsupported'; Lines = @('De tool voor de ondertekenaars heeft geen invoerparameter die deze stap kent (Path, XmlPath, EventXmlPath, EventsPath, InputPath, File of LiteralPath). De lijst is niet gemaakt.') }
+            return [pscustomobject]@{ Status = 'unsupported'; Lines = @('De tool voor de ondertekenaars heeft geen invoerparameter die deze stap kent (Path, XmlPath, EventXmlPath, EventsPath, InputPath, File of LiteralPath). De lijst is niet gemaakt.'); File = ''; Length = 0; Sha256 = '' }
         }
         $arguments = @{ $inputName = $EventsFile }
         if ($command.Parameters.ContainsKey('Compress')) {
@@ -901,10 +985,34 @@ function Invoke-SignerTool {
         $output = @(& $tool @arguments)
     }
     catch {
-        return [pscustomobject]@{ Status = 'failed'; Lines = @("De tool voor de ondertekenaars is mislukt ($($_.Exception.GetType().Name)). De tekst van de fout wordt niet getoond: de tool leest de gebeurtenissen van de test-VM.") }
+        return [pscustomobject]@{ Status = 'failed'; Lines = @("De tool voor de ondertekenaars is mislukt ($($_.Exception.GetType().Name)). De tekst van de fout wordt niet getoond: de tool leest de gebeurtenissen van de test-VM."); File = ''; Length = 0; Sha256 = '' }
     }
     $text = ($output | ForEach-Object { [string] $_ }) -join "`n"
-    return [pscustomobject]@{ Status = 'ok'; Lines = @(ConvertTo-SignerSummaryLine -Json $text) }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $saved = ''
+    $sha = ''
+    if ($OutputFile) {
+        try {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutputFile) | Out-Null
+            $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text)
+            [IO.File]::WriteAllBytes($OutputFile, $bytes)
+            $sha = Get-BytesSha256Hex -Bytes $bytes
+            $readBack = [IO.File]::ReadAllBytes($OutputFile)
+            if ($readBack.Length -ne $bytes.Length -or (Get-BytesSha256Hex -Bytes $readBack) -ne $sha) {
+                throw 'het bestand komt niet overeen met wat is geschreven'
+            }
+            $saved = $OutputFile
+        }
+        catch {
+            $lines.Add("De uitvoer van de tool kon niet in de werkmap van de run worden bewaard ($(Get-ShortText -Text $_.Exception.Message -MaxLength 120)); de aantallen hieronder komen uit het geheugen.")
+        }
+    }
+    $summary = @(ConvertTo-SignerSummaryLine -Json $text)
+    if ($saved -and $summary[0] -notmatch '^De tool gaf geen document') {
+        $lines.Add("De lijst met kandidaat-ondertekenaars is opgehaald ($($text.Length) tekens) en bewaard in de werkmap van de run (evidence\<vm>\signers.json, lengte en SHA-256 gecontroleerd); ze wordt niet gepubliceerd.")
+    }
+    foreach ($line in $summary) { $lines.Add($line) }
+    return [pscustomobject]@{ Status = 'ok'; Lines = @($lines); File = $saved; Length = $text.Length; Sha256 = $sha }
 }
 
 # --- Controle van het image op de test-VM (bouwaccounts, extensies, resten van het vastleggen, de service cdrom en de XAML-pakketten van Windows) ---
@@ -923,9 +1031,13 @@ function Invoke-SignerTool {
 # het is ingeschakeld, en het RID van het account van de test-VM (500 is het ingebouwde account, door Azure hernoemd). Zijn beide namen
 # gelijk, dan bewijst de controle niets en weigert deze functie.
 # De XAML-pakketten van Windows (MicrosoftWindows.Client.CBS, Microsoft.UI.Xaml.CBS en MicrosoftWindows.Client.Core; zie image/build/README.md, 'De XAML-pakketten
-# na sysprep'): het script meldt de build en de revisie van Windows (xaml.build en xaml.revision) en per pakket wat Get-AppxPackage -AllUsers geeft: het aantal gevonden
-# versies, de Status, of het pakket gedeeltelijk is gestaged en hoeveel gebruikers het hebben geinstalleerd of gestaged (alleen tellingen, geen SID's). Een pakket
-# waarvoor de opdracht faalt, staat als null. Dit zijn gegevens van een VM zonder aanmelding: wat een gezond image dan toont, is niet vastgesteld.
+# na sysprep'): het script meldt de build en de revisie van Windows (xaml.build en xaml.revision) en per pakket wat Get-AppxPackage -AllUsers -Name <pakket> geeft (per pakket gevraagd,
+# zodat een mislukking een pakket treft en niet alle drie): het aantal gevonden versies, de Status, of het pakket gedeeltelijk is gestaged en hoeveel gebruikers het hebben
+# geinstalleerd of gestaged (alleen tellingen, geen SID's). Een pakket waarvoor de opdracht faalt, heeft geen found maar wel error (de afgekapte tekst van de fout). Aanvullend meldt
+# het of er een map <pakket>_* in C:\Windows\SystemApps staat en hoeveel sleutels <pakket>_* er onder AppxAllUserStore\Applications en \InboxApplications staan. De JSON gaat met
+# -Depth 6 de deur uit: Windows PowerShell 5.1 kapt ConvertTo-Json standaard af op diepte 2, en dan is elk pakket (resultaat, xaml, packages, pakket) de tekst
+# System.Collections.Hashtable. Zo kwam in de test van 24 december 2026 (run 51608006326) drie keer 'Get-AppxPackage -AllUsers gaf een onbruikbaar antwoord'. Dit zijn gegevens van
+# een VM zonder aanmelding: wat een gezond image dan toont, is niet vastgesteld.
 function New-TestVmHygieneLine {
     [CmdletBinding()]
     param(
@@ -982,24 +1094,31 @@ function New-TestVmHygieneLine {
         '$xamlRevision = $null',
         'try { $nt = Get-ItemProperty -LiteralPath ''HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'' -ErrorAction Stop; $xamlBuild = [string] $nt.CurrentBuildNumber; $xamlRevision = [int] $nt.UBR } catch { $xamlBuild = $null; $xamlRevision = $null }',
         '$xamlNames = @(''MicrosoftWindows.Client.CBS'', ''Microsoft.UI.Xaml.CBS'', ''MicrosoftWindows.Client.Core'')',
-        '$xamlAll = $null',
-        'try { $xamlAll = @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object { $xamlNames -contains $_.Name }) } catch { $xamlAll = $null }',
         '$xamlPackages = @{}',
         'foreach ($xamlName in $xamlNames) {',
-        '    $xamlEntry = $null',
-        '    if ($null -ne $xamlAll) {',
-        '        $xamlFound = @($xamlAll | Where-Object { $_.Name -eq $xamlName })',
+        '    $xamlFound = $null',
+        '    $xamlError = $null',
+        '    try { $xamlFound = @(Get-AppxPackage -AllUsers -Name $xamlName -ErrorAction Stop) } catch { $xamlFound = $null; $xamlError = ([string] $_.Exception.Message) -replace ''[^\x20-\x7E]'', ''?''; if ($xamlError.Length -gt 80) { $xamlError = $xamlError.Substring(0, 80) } }',
+        '    $xamlFolder = $null',
+        '    try { $xamlFolder = @(Get-ChildItem -LiteralPath ($env:SystemRoot + ''\SystemApps'') -Directory -Force -ErrorAction Stop | Where-Object { $_.Name -like ($xamlName + ''_*'') }).Count } catch { $xamlFolder = $null }',
+        '    $xamlStore = $null',
+        '    try { $xamlStore = @(Get-ChildItem -LiteralPath ''HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications'' -ErrorAction Stop | Where-Object { $_.PSChildName -like ($xamlName + ''_*'') }).Count } catch { $xamlStore = $null }',
+        '    $xamlInbox = $null',
+        '    try { $xamlInbox = @(Get-ChildItem -LiteralPath ''HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\InboxApplications'' -ErrorAction Stop | Where-Object { $_.PSChildName -like ($xamlName + ''_*'') }).Count } catch { $xamlInbox = $null }',
+        '    $xamlEntry = @{ folder = $xamlFolder; store = $xamlStore; inbox = $xamlInbox; error = $xamlError }',
+        '    if ($null -ne $xamlFound) {',
         '        $xamlInstalled = 0; $xamlStaged = 0; $xamlOther = 0',
         '        foreach ($xamlItem in $xamlFound) { foreach ($xamlUser in @($xamlItem.PackageUserInformation)) { $xamlState = [string] $xamlUser.InstallState; if ($xamlState -eq ''Installed'') { $xamlInstalled++ } elseif ($xamlState -eq ''Staged'') { $xamlStaged++ } else { $xamlOther++ } } }',
         '        $xamlStatus = $null; $xamlPartial = $null',
         '        if ($xamlFound.Count -gt 0) { $xamlStatus = [string] $xamlFound[0].Status; $xamlPartial = ($xamlFound[0].IsPartiallyStaged -eq $true) }',
-        '        $xamlEntry = @{ found = $xamlFound.Count; status = $xamlStatus; partial = $xamlPartial; installed = $xamlInstalled; staged = $xamlStaged; other = $xamlOther }',
+        '        $xamlEntry.found = $xamlFound.Count; $xamlEntry.status = $xamlStatus; $xamlEntry.partial = $xamlPartial; $xamlEntry.installed = $xamlInstalled; $xamlEntry.staged = $xamlStaged; $xamlEntry.other = $xamlOther',
         '    }',
         '    $xamlPackages[$xamlName] = $xamlEntry',
         '}',
         '$xaml = @{ build = $xamlBuild; revision = $xamlRevision; packages = $xamlPackages }',
         '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = $buildListed; buildAccounts = $buildAccounts; buildMembers = $buildMembers; buildFolders = $buildFolders; adminRid = $adminRid; users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom; riseFolders = $riseFolders; buildMarker = $buildMarker; xaml = $xaml }',
-        'Write-Output (''RISE-HYGIENE '' + (ConvertTo-Json -InputObject $result -Compress))')
+        # Windows PowerShell 5.1 kapt ConvertTo-Json standaard af op diepte 2: een pakket (result, xaml, packages, pakket) is dan de tekst System.Collections.Hashtable.
+        'Write-Output (''RISE-HYGIENE '' + (ConvertTo-Json -InputObject $result -Compress -Depth 6))')
 }
 
 # Het laatste punt van de controle van het image: geen resten van het vastleggen. Drie soorten metingen, elk twee keer: de lijst met mappen
@@ -1140,13 +1259,18 @@ function Get-XamlPackagesPoint {
                 $unknown.Add("Get-AppxPackage -AllUsers gaf geen antwoord voor $package")
                 continue
             }
+            # Wat de map in C:\Windows\SystemApps en het register van AppxAllUserStore zeggen: aanvullend, voor als Get-AppxPackage geen bruikbaar antwoord geeft.
+            $evidence = Get-XamlEvidenceText -Entry $entry
+            $evidenceFact = $(if ($evidence) { "$($short[$package]): $evidence" } else { '' })
             $found = 0
             if (-not [int]::TryParse([string] (Get-OptionalProperty -InputObject $entry -Name 'found' -Default ''), [ref] $found) -or $found -lt 0) {
-                $unknown.Add("Get-AppxPackage -AllUsers gaf een onbruikbaar antwoord voor $package")
+                $unknown.Add("Get-AppxPackage -AllUsers gaf geen bruikbaar antwoord voor $package ($(Get-XamlRawText -Entry $entry))")
+                if ($evidenceFact) { $facts.Add($evidenceFact) }
                 continue
             }
             if ($found -eq 0) {
                 $unknown.Add("$package is niet gevonden door Get-AppxPackage -AllUsers (wat een gezond image voor een VM zonder aanmelding toont, is niet vastgesteld)")
+                if ($evidenceFact) { $facts.Add($evidenceFact) }
                 continue
             }
             $installed = 0
@@ -1160,7 +1284,7 @@ function Get-XamlPackagesPoint {
             elseif ((Get-OptionalProperty -InputObject $entry -Name 'partial') -eq $true) {
                 $unknown.Add("$package is gedeeltelijk gestaged")
             }
-            $facts.Add("$($short[$package]): $found versie(s), Status $(if ($status) { $status } else { '(leeg)' }), $installed gebruiker(s) geinstalleerd en $staged gestaged")
+            $facts.Add("$($short[$package]): $found versie(s), Status $(if ($status) { $status } else { '(leeg)' }), $installed gebruiker(s) geinstalleerd en $staged gestaged$(if ($evidence) { '; ' + $evidence } else { '' })")
         }
     }
     if ($bad.Count -gt 0) {
@@ -1171,6 +1295,48 @@ function Get-XamlPackagesPoint {
         return [pscustomobject]@{ Name = $Name; State = 'niet gemeten'; Detail = "$($unknown -join '; ')$known" }
     }
     return [pscustomobject]@{ Name = $Name; State = 'ok'; Detail = "$($facts -join '; '); dit bewijst niet dat de pakketten voor een nieuwe gebruiker worden geregistreerd en niet dat een aanmelding werkt" }
+}
+
+# De aanvullende gegevens van een pakket uit het script op de VM: of er een map <pakket>_* in C:\Windows\SystemApps staat (het pakket is dan op schijf gezet) en hoeveel sleutels
+# <pakket>_* er onder Applications en InboxApplications van HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore staan. Leeg als het script ze niet gaf. Wat een
+# gezond image daar toont, is niet vastgesteld: op een Windows 11-werkplek (26300) stonden de drie pakketten wel in SystemApps en niet in die twee sleutels.
+function Get-XamlEvidenceText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Entry
+    )
+
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $folder = 0
+    if ([int]::TryParse([string] (Get-OptionalProperty -InputObject $Entry -Name 'folder' -Default ''), [ref] $folder) -and $folder -ge 0) {
+        $parts.Add("map in SystemApps: $(if ($folder -gt 0) { 'ja' } else { 'nee' })")
+    }
+    $store = 0
+    $inbox = 0
+    if ([int]::TryParse([string] (Get-OptionalProperty -InputObject $Entry -Name 'store' -Default ''), [ref] $store) -and $store -ge 0 -and
+        [int]::TryParse([string] (Get-OptionalProperty -InputObject $Entry -Name 'inbox' -Default ''), [ref] $inbox) -and $inbox -ge 0) {
+        $parts.Add("AppxAllUserStore: $store sleutel(s) onder Applications en $inbox onder InboxApplications")
+    }
+    return ($parts -join '; ')
+}
+
+# Een korte, gemaskeerde ruwe tekst van een antwoord dat niet bruikbaar is: de fout die de opdracht gaf, of de waarde zelf (bijvoorbeeld de tekst System.Collections.Hashtable als
+# Windows PowerShell 5.1 het antwoord te diep afkapte).
+function Get-XamlRawText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Entry
+    )
+
+    if ($null -eq $Entry) { return 'geen waarde' }
+    if ($Entry -is [string]) { return "ruw: $(ConvertTo-DiagnoseLine -Text $Entry -MaxLength 100)" }
+    $errorText = [string] (Get-OptionalProperty -InputObject $Entry -Name 'error' -Default '')
+    if ($errorText) { return "de opdracht gaf een fout: $(ConvertTo-DiagnoseLine -Text $errorText -MaxLength 100)" }
+    $json = ''
+    try { $json = [string] ($Entry | ConvertTo-Json -Compress -Depth 3) } catch { $json = '' }
+    return "ruw: $(ConvertTo-DiagnoseLine -Text $json -MaxLength 100)"
 }
 
 # Leest de regel RISE-HYGIENE {json} uit de uitvoer van het script en geeft per punt ok, afwijking of niet gemeten. Een punt dat het
@@ -1674,7 +1840,7 @@ function Format-TestVmLine {
     $extension = @($Result.Steps | Where-Object { $_.Name -eq 'entra-extensie' }) | Select-Object -First 1
     if ($computerName) {
         # Een test-VM die aan Entra joint, laat een apparaat achter dat bij het verwijderen van de VM blijft staan; de pipeline heeft geen
-        # Graph-rechten om het te verwijderen. De naam hier maakt het opruimen in Entra (Devices) mogelijk.
+        # Graph-rechten om het te verwijderen. De vaste regel 'Op te ruimen in Entra' met de computernaam maakt het opruimen in Entra (Devices) mogelijk.
         $device = if ($null -ne $entraJoin -and $entraJoin.AzureAdJoined -eq 'YES') {
             'AzureAdJoined was YES: er staat een apparaat met deze naam in Entra dat blijft staan als de VM verdwijnt (de pipeline kan het niet verwijderen); ruim het op in Entra, Devices'
         }
@@ -1684,7 +1850,7 @@ function Format-TestVmLine {
         else {
             'de join is niet gemeten (postBuild.entraJoin staat uit of de VM bereikte die stap niet)'
         }
-        $lines.Add("  - Computernaam van de VM: $computerName; $device")
+        $lines.Add("  - Op te ruimen in Entra: computernaam van de VM $computerName; $device")
     }
     if ($null -ne $extension) {
         $measure = ''
@@ -1746,6 +1912,10 @@ function Format-TestVmLine {
     $safetyNet = Get-OptionalProperty -InputObject $Result -Name 'SafetyNet'
     if ($null -ne $safetyNet) {
         $lines.Add("  - Veiligheidsnet (alleen test-VM): $(Get-SafetyNetStatusText -Net $safetyNet); zie de sectie 'Veiligheidsnet (alleen test-VM)' hieronder.")
+    }
+    $endState = Get-OptionalProperty -InputObject $Result -Name 'EndState'
+    if ($null -ne $endState) {
+        $lines.Add("  - Eindstand na de aanvalstest: $(Get-EndStateStatusText -EndState $endState); zie de sectie 'Geblokkeerd in de eindstand' hieronder.")
     }
     if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Diagnose')) {
         $lines.Add("  - Diagnose van de eerste start: zie de sectie 'Diagnose eerste start' hieronder.")

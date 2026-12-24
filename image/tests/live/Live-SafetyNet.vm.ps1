@@ -377,4 +377,67 @@ Invoke-ImageTest -Name 'Live: SafetyNet.ps1 leest de echte WaAppAgent.log van de
     }
 }
 
+Invoke-ImageTest -Name 'Live: Read-EndState.ps1 draait met alle echte bronnen (alleen lezen) in FullLanguage en in Constrained Language Mode: geldige uitvoer van minder dan 4096 tekens, de runner verandert niet en wat de runner meldt staat in regels METING' -Action {
+    $endScript = Join-Path $runcommand 'Read-EndState.ps1'
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-live-endstate-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $work -Force | Out-Null
+    $profilesBefore = @(Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { "$($_.Name)=$($_.Enabled)/$($_.DefaultInboundAction)/$($_.DefaultOutboundAction)" })
+    $auditBefore = Get-LiveAudit
+    try {
+        $stamp = { param([int] $MinutesAgo) (Get-Date).ToUniversalTime().AddMinutes(-1 * $MinutesAgo).ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) }
+        $outputs = @{}
+        foreach ($mode in 'FullLanguage', 'ConstrainedLanguage') {
+            # De echte bronnen: geen $RiseEndStateProviders en geen $RiseEndStateAgentLog (het echte pad C:\WindowsAzure\Logs\WaAppAgent.log). Alleen de twee tijden komen van de toets.
+            $driver = @(
+                '$ErrorActionPreference = ''Stop''',
+                ('$RiseEndStateSince = ''' + (& $stamp 60) + ''''),
+                ('$RiseEndStateSplit = ''' + (& $stamp 10) + ''''),
+                'if ($env:RISE_TEST_CLM -eq ''1'') { $ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage'' }',
+                ('& ''' + $endScript + '''')
+            ) -join "`n"
+            $child = Invoke-LiveChild -DriverText $driver -Directory $work -ConstrainedLanguage ($mode -eq 'ConstrainedLanguage')
+            Assert-Equal 0 $child.ExitCode ("$mode : het kindproces slaagt: " + $child.Error)
+            $outputs[$mode] = $child.Output
+            $lines = @($child.Output -split "`r?`n" | Where-Object { $_.Trim() })
+            Assert-True ($lines.Count -ge 8) "$mode : de uitvoer heeft regels ($($lines.Count))"
+            Assert-Equal 'ENDSTATE begin' $lines[0] "$mode : de eerste regel is de markering"
+            Assert-True ($lines[$lines.Count - 1] -match '^RISE-ENDSTATE \{"ok":true,') "$mode : de laatste regel is de resultaatregel"
+            Assert-True ($child.Output.Length -lt 4096) "$mode : de uitvoer past in de 4096 tekens van Run Command ($($child.Output.Length) tekens)"
+            Assert-True ($child.Output -cmatch '\A[\x20-\x7e\r\n]+\z') "$mode : alleen ASCII"
+            Assert-True ($child.Output -notmatch $guidPattern) "$mode : geen GUID in de uitvoer"
+            Assert-True ($child.Output -notmatch '(?i)runneradmin') "$mode : geen naam van een gebruiker"
+            Assert-True ($child.Output -notmatch 'Cannot invoke method|supported only on core types|not allowed in this language mode|Cannot convert') "$mode : geen blokkade van de taalmode"
+            $json = ($lines[$lines.Count - 1] -replace '^RISE-ENDSTATE ', '') | ConvertFrom-Json
+            Assert-True ($json.audit -in 'none', 'success', 'failure', 'both', 'unknown') "$mode : de controle op mislukte verbindingen is een bekende code ($($json.audit))"
+            Assert-True ($json.agent -in 'healthy', 'unhealthy', 'unknown') "$mode : het besluit over de agent is een bekende code ($($json.agent))"
+            $profileLines = @($lines | Where-Object { $_ -match '^PROFIEL (Domain|Private|Public): Enabled=(True|False|onbekend); In=\w+; Out=\w+' })
+            Assert-Equal 3 $profileLines.Count "$mode : drie profielen"
+            Assert-True ($json.outbound -in 'Block', 'Allow', 'mixed') "$mode : de standaard voor uitgaand verkeer is gelezen ($($json.outbound))"
+            Assert-Equal 1 @($lines | Where-Object { $_ -match '^REGELS rise-\*: \d+ ingeschakeld van \d+' }).Count "$mode : het aantal regels rise-*"
+            Assert-Equal 1 @($lines | Where-Object { $_ -match '^AGENT BESLUIT (gezond|ongezond): ' }).Count "$mode : een besluit over de agent"
+            if ($mode -eq 'ConstrainedLanguage') {
+                Assert-True (@($profileLines | Where-Object { $_ -match '\(netsh\)$' }).Count -eq 3) 'zonder NetSecurity (Constrained Language Mode) zijn de profielen van netsh'
+            }
+            else {
+                Assert-True (@($profileLines | Where-Object { $_ -match '\(netsh\)$' }).Count -eq 0) 'in FullLanguage komen de profielen van de cmdlet'
+            }
+            # Wat de runner meldt: alleen regels zonder namen van programma's of adressen (de groepen blokkades staan niet in het log: ze noemen programma's en adressen van een VM van GitHub).
+            foreach ($line in @($lines | Where-Object { $_ -match '^(TIJD|AUDIT|PROFIEL|REGELS|BLOKKADES|AGENT) ' -or $_ -match '^RISE-ENDSTATE ' })) { ("METING $mode : " + $line) | Out-Host }
+        }
+        # Dezelfde gegevens in beide taalmodi (op de tijden van de uitvoer na): de resultaatregel is gelijk, op de aantallen na die tussen de twee runs kunnen verschuiven.
+        $jsonFull = (@($outputs['FullLanguage'] -split "`r?`n" | Where-Object { $_ -like 'RISE-ENDSTATE *' })[0] -replace '^RISE-ENDSTATE ', '') | ConvertFrom-Json
+        $jsonClm = (@($outputs['ConstrainedLanguage'] -split "`r?`n" | Where-Object { $_ -like 'RISE-ENDSTATE *' })[0] -replace '^RISE-ENDSTATE ', '') | ConvertFrom-Json
+        Assert-Equal $jsonFull.audit $jsonClm.audit 'de instelling van de controle is in beide taalmodi gelijk'
+        Assert-Equal $jsonFull.outbound $jsonClm.outbound 'de standaard voor uitgaand verkeer is in beide taalmodi gelijk'
+        Assert-Equal $jsonFull.firewallOn $jsonClm.firewallOn 'of de firewall aan staat is in beide taalmodi gelijk'
+        # Alleen lezen: de profielen en de instelling van auditpol zijn na het lezen zoals ervoor.
+        $profilesAfter = @(Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { "$($_.Name)=$($_.Enabled)/$($_.DefaultInboundAction)/$($_.DefaultOutboundAction)" })
+        Assert-Equal ($profilesBefore -join ',') ($profilesAfter -join ',') 'de firewallprofielen zijn niet veranderd'
+        Assert-Equal $auditBefore (Get-LiveAudit) 'de instelling van auditpol is niet veranderd'
+    }
+    finally {
+        if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 Write-TestSummary

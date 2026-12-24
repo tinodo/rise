@@ -75,6 +75,7 @@ function Invoke-TestVmCycle {
         Deleted = $false
         SafetyNet = $null
         Firewall = $null
+        EndState = $null
         Reach = $null
     }
     $entry = @{ Size = $Settings.VmSize; Minutes = [double] 0; NetworkMinutes = [double] 0; Region = $Plan.Region; Gallery = $Plan.Gallery }
@@ -174,16 +175,23 @@ function Invoke-TestVmCycle {
             # De VM-agent antwoordt niet meer en er loopt geen veiligheidsnet dat dat kan herstellen: wachten kost alleen tijd (zie SafetyNet.Lib.ps1).
             throw (Get-AgentUnreachableFailure)
         }
+        if ($first.FirstBootFailed) {
+            # first-boot.json meldt result=failed: de eerste start is klaar en verandert niet meer zonder een nieuwe start. Wachten kost alleen tijd; de diagnose volgt direct (catch hieronder).
+            throw (Get-FirstBootFailedFailure -Wait $first -Phase 'De eerste start' -LimitMinutes $Settings.FirstBootTimeoutMinutes)
+        }
         if ($first.TimedOut) {
             # Antwoordde de VM aan het einde van de wachttijd niet, dan zegt de melding sinds wanneer (de bewaker geeft na AgentGiveUpMinutes op; de diagnose probeert het eerst nog).
             throw "De eerste start was na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat van de probe: $($first.Kind) ($($first.Polls) metingen$(if ($first.Detail) { "; $($first.Detail)" } else { '' })).$(Get-VmSilenceNote -Guard $guard)"
         }
         $result.FirstStart = 'geslaagd'
-        # De eerste start is klaar: een net dat daarna nog afgaat, zou de firewall veranderen van een VM die nog wordt getest. De pipeline haalt het weg. Ging het net al af,
-        # dan leest ze het bestand nu (de VM antwoordt) en is de VM niet meer representatief.
+        # De eerste start is klaar, dus apply-profile (de laatste stap) heeft de firewall dichtgezet: alle Run Commands vanaf hier slaagden of mislukten met de firewall dicht. De markering
+        # laat de pipeline later tellen hoeveel er slaagden (EndState.Lib.ps1, de sectie 'Geblokkeerd in de eindstand').
+        Set-VmGuardMark -Guard $guard -Name 'firewall-dicht'
+        # De eerste start is klaar: een net dat daarna nog afgaat, zou de firewall veranderen van een VM die nog wordt getest. De pipeline haalt het weg, maar laat de controle op mislukte
+        # verbindingen aan (de VM wordt toch verwijderd): na de aanvalstest leest de pipeline daar de eindstand uit. Ging het net al af, dan leest ze het bestand nu (de VM antwoordt) en is de VM niet meer representatief.
         if ($null -ne $result.SafetyNet -and $result.SafetyNet.Installed) {
             [void] (Invoke-TimedStep -Steps $steps -Name 'veiligheidsnet-weghalen' -Clock $clock -Action {
-                    Disarm-VmSafetyNet -Guard $guard
+                    Disarm-VmSafetyNet -Guard $guard -KeepAudit
                 })
             if ($result.SafetyNet.Fired) {
                 [void] (Receive-VmSafetyNet -Guard $guard)
@@ -210,12 +218,17 @@ function Invoke-TestVmCycle {
                         throw "De VM-agent was na de herstart niet Ready binnen $($script:AgentTimeoutMinutes) minuten."
                     }
                 })
+            # De Run Commands vanaf hier zijn van na de herstart (EndState.Lib.ps1).
+            Set-VmGuardMark -Guard $guard -Name 'herstart'
             $result.Stage = 'na-herstart'
             $second = Invoke-TimedStep -Steps $steps -Name 'na-herstart' -Clock $clock -Action {
                 Wait-ProbeResult -Session $session -TimeoutMinutes $Settings.FirstBootTimeoutMinutes
             }
             if ($second.AgentUnreachable) {
                 throw (Get-AgentUnreachableFailure)
+            }
+            if ($second.FirstBootFailed) {
+                throw (Get-FirstBootFailedFailure -Wait $second -Phase 'Na de herstart' -LimitMinutes $Settings.FirstBootTimeoutMinutes)
             }
             if ($second.TimedOut) {
                 throw "Na de herstart was de probe na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat: $($second.Kind) ($($second.Polls) metingen$(if ($second.Detail) { "; $($second.Detail)" } else { '' })).$(Get-VmSilenceNote -Guard $guard)"
@@ -258,7 +271,8 @@ function Invoke-TestVmCycle {
                         [pscustomobject]@{ Summary = 'de VM heeft geen gebeurtenissen 3076, 3077 of 3089. Het beleid in auditmodus is dan niet actief of het logboek is leeg.'; Lines = @() }
                     }
                     else {
-                        $signers = Invoke-SignerTool -RepositoryRoot $Context.RepositoryRoot -EventsFile $received.File
+                        $signers = Invoke-SignerTool -RepositoryRoot $Context.RepositoryRoot -EventsFile $received.File `
+                            -OutputFile (Join-Path $Context.WorkDirectory "evidence\$($Plan.VmName)\signers.json")
                         $cut = if ($received.Header.Truncated) { ' Het bewijs is ingekort tot wat in de grens past.' } else { '' }
                         [pscustomobject]@{
                             Summary = "$($received.Header.Read) gebeurtenissen gelezen, $($received.Events) bewaard in $($received.Chunks) stukken van hoogstens $($script:EvidenceChunkChars) tekens; alleen in de werkmap van de run, nooit als artifact.$cut"
@@ -273,6 +287,8 @@ function Invoke-TestVmCycle {
         }
 
         $result.Stage = 'aanvalstest'
+        # Het moment waarop de aanvalstest begon (de klok van de runner): de eindstand deelt de geblokkeerde verbindingen in voor en vanaf dat moment (EndState.Lib.ps1).
+        $acceptanceStarted = & $clock
         $acceptance = Invoke-TimedStep -Steps $steps -Name 'aanvalstest' -Clock $clock -Action {
             Invoke-AcceptanceRun -Session $session
         }
@@ -282,6 +298,16 @@ function Invoke-TestVmCycle {
         else {
             $problems.Add("Detail van de aanvalstest: $($acceptance.Problem)")
         }
+
+        # De eindstand van de firewall (EndState.Lib.ps1, runcommand\Read-EndState.ps1): wat de dichte firewall aan het einde blokkeert (Security 5157, gegroepeerd), of de VM-agent dan
+        # gezond is (dezelfde regels als het veiligheidsnet; alleen lezen) en hoeveel Run Commands er slaagden nadat de firewall dicht was. Alleen lezen; de VM wordt daarna verwijderd. De stap
+        # gooit nooit een fout en maakt de test niet mislukt: een ongezonde agent of een eindstand die niet te lezen is, is een waarschuwing.
+        $result.Stage = 'eindstand'
+        $closedSince = Get-EndStateSince -Firewall $result.Firewall -DeployedUtc $started
+        $result.EndState = Invoke-TimedStep -Steps $steps -Name 'eindstand' -Clock $clock -Action {
+            Get-EndState -Session $session -Guard $guard -Since $closedSince.Time -SinceSource $closedSince.Source -Split $acceptanceStarted
+        }
+        foreach ($warning in @(Get-EndStateWarning -EndState $result.EndState)) { $warnings.Add($warning) }
 
         $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion
         foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
@@ -377,7 +403,8 @@ function Invoke-TestVmCycle {
 # PayloadOverlay ({RepositoryRoot, Files, CommitSha}: de bestanden van het manifest voor experiment D; alleen gebruikt met Experiments en postBuild.payloadOverlay).
 # Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results,
 # DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose), FirewallLines (de sectie Firewall bij de eerste start: wat de eerste
-# start met de firewall deed, per test-VM) en SafetyNetLines (de sectie Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes).
+# start met de firewall deed, per test-VM), EndStateLines (de sectie Geblokkeerd in de eindstand: wat de dichte firewall na de aanvalstest blokkeert, of de agent dan gezond is en hoeveel
+# Run Commands er slaagden) en SafetyNetLines (de sectie Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes).
 function Invoke-PostBuildTests {
     [CmdletBinding()]
     param(
@@ -414,6 +441,7 @@ function Invoke-PostBuildTests {
     $diagnoseLines = [System.Collections.Generic.List[string]]::new()
     $safetyNetLines = [System.Collections.Generic.List[string]]::new()
     $firewallLines = [System.Collections.Generic.List[string]]::new()
+    $endStateLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })")
     $failed = $false
@@ -438,6 +466,7 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Get-FirstBootDiagnoseSectionLine -Result $cycle)) { $diagnoseLines.Add($line) }
             foreach ($line in @(Get-SafetyNetSectionLine -Result $cycle)) { $safetyNetLines.Add($line) }
             foreach ($line in @(Get-FirstBootFirewallSectionLine -Result $cycle)) { $firewallLines.Add($line) }
+            foreach ($line in @(Get-EndStateSectionLine -Result $cycle)) { $endStateLines.Add($line) }
         }
     }
     catch {
@@ -447,5 +476,5 @@ function Invoke-PostBuildTests {
     $failedVms = @($results | Where-Object { -not $_.Passed })
     $passed = (-not $failed) -and $results.Count -gt 0 -and $failedVms.Count -eq 0
     $lines.Add("- Uitkomst van de tests na de build: $(if ($passed) { 'geslaagd' } else { 'NIET geslaagd' })")
-    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines) }
+    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines) }
 }
