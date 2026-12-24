@@ -14,13 +14,23 @@ $blockedLaunch = [Convert]::ToInt64('800704EC', 16)
 $providerNames = @('CreateUser', 'UserSid', 'UserExists', 'UserProfile', 'RemoveProfile', 'RemoveUser', 'KillProcesses', 'LauncherCheck',
     'LaunchProcess', 'StopProcess', 'CloseProcess', 'ProcessInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'RemoveFile', 'PrepareFile', 'Events',
     'Connections', 'RegistryKeyExists', 'RemoveRegistryKey', 'ServiceExists', 'RemoveService', 'FirewallState', 'EdgeUrlPolicy', 'ReadText',
-    'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
+    'AppLockerPolicy', 'AppLockerEval', 'ProfileApps', 'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
+
+# Het effectieve AppLocker-beleid van de nepwereld: een beleid met een regel (de inhoud doet er niet toe; de statische controle is ook een nep).
+$fakeAppLockerXml = '<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled"><FilePathRule Id="00000000-0000-0000-0000-000000000001" Name="Windows" Description="x" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%WINDIR%\*" /></Conditions></FilePathRule></RuleCollection><RuleCollection Type="Dll" EnforcementMode="NotConfigured" /></AppLockerPolicy>'
+$fakeTokenInfo = 'sess=0 il=medium elev=no grp=BATCH+LOCAL psess=0'
 
 function New-AcceptanceWorld {
     param([hashtable] $Scenario = @{})
     $workspace = New-RuntimeWorkspace
     $root = Join-Path $workspace 'RISE'
     New-Item -ItemType Directory -Path (Join-Path $root 'state') -Force | Out-Null
+    # De applicaties van het profiel: een gewone applicatie en Edge (een platformprogramma). Scenario noProfileApps: een profiel zonder applicaties.
+    $profileApps = @(
+        [pscustomobject]@{ Id = 'rise-testapp'; Path = 'C:\Program Files\RISE Testapp\testapp.exe'; Platform = $false },
+        [pscustomobject]@{ Id = 'edge'; Path = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; Platform = $true }
+    )
+    if ($Scenario.ContainsKey('noProfileApps')) { $profileApps = @() }
     $world = @{
         Workspace   = $workspace
         Root        = $root
@@ -41,13 +51,18 @@ function New-AcceptanceWorld {
         Running     = @{}
         Current     = ''
         Battery     = $null
+        RunList     = $null
+        ProfileApps = $profileApps
+        StopAfter   = @{}
+        EvalCalls   = (New-Object System.Collections.Generic.List[object])
     }
     Set-RiseRoot -Path $root
     $work = Join-Path (Get-RisePath -Name State) ('acceptance-' + $token)
     $temp = Join-Path $world.Profile 'AppData\Local\Temp'
     $downloads = Join-Path $world.Profile 'Downloads'
-    $battery = New-RiseAttackBattery -Token $token -Work $work -StudentTemp $temp -StudentDownloads $downloads -Exists { param($Path) $true }
+    $battery = New-RiseAttackBattery -Token $token -Work $work -StudentTemp $temp -StudentDownloads $downloads -Exists { param($Path) $true } -ProfileApps $profileApps
     $world.Battery = $battery
+    $world.RunList = Get-RiseRunList -Battery $battery -Info (New-RiseInfoBattery -Exists { param($Path) $true })
     foreach ($attempt in $world.Battery) {
         if ($attempt.Target -and $attempt.Kind -ne 'policy') { $world.Targets[[string] $attempt.Target] = $attempt.Id }
         if ($null -ne $attempt.Pre) { $world.Targets[[string] $attempt.Pre.Target] = ($attempt.Id + ':pre') }
@@ -62,10 +77,10 @@ function Remove-AcceptanceWorld {
     Remove-RuntimeWorkspace -Path $World.Workspace
 }
 
-# Zoekt de poging bij een taak. De schrijfstap van een poging met Pre heet <id>:pre.
+# Zoekt de poging bij een taak (de pogingen die draaien: ook de leden van een groep en de informatieve controles). De schrijfstap van een poging met Pre heet <id>:pre.
 function Get-AttemptIdFor {
     param($World, [string] $Program, [string] $Arguments)
-    $found = @($World.Battery | Where-Object { $_.Program -ieq $Program -and $_.Arguments -ceq $Arguments })
+    $found = @($World.RunList | Where-Object { $_.Program -ieq $Program -and $_.Arguments -ceq $Arguments })
     if ($found.Count -gt 0) { return $found[0].Id }
     $pre = @($World.Battery | Where-Object { $null -ne $_.Pre -and $_.Pre.Program -ieq $Program -and $_.Pre.Arguments -ceq $Arguments })
     if ($pre.Count -gt 0) { return ($pre[0].Id + ':pre') }
@@ -74,14 +89,16 @@ function Get-AttemptIdFor {
 
 # Het gedrag van een poging in de nepwereld: wat de taak teruggeeft en welke events er komen.
 # Standaard doet elke aanval wat de batterij verwacht: starten wordt door applicatiecontrole geweigerd (event en foutcode),
-# schrijven mislukt met robocopy-code 16, een verbinding komt er niet en de controles slagen.
+# schrijven mislukt met robocopy-code 16, een verbinding komt er niet en de controles slagen. De RISE-shell blijft draaien, de applicaties van het profiel,
+# Edge en de informatieve controles eindigen met 0.
 function Get-AttemptBehavior {
     param($World, [string] $Id)
     $quiet = @{ Result = [int64] 0; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false }
     $behavior = @{ Result = $blockedLaunch; Event = $true; Connection = $false; File = $false; Running = $false; Effect = $false }
     $baseId = $Id.Split(':')[0]
-    $attempt = @($World.Battery | Where-Object { $_.Id -eq $baseId }) | Select-Object -First 1
-    if ($Id -eq 'preflight' -or $Id -eq 'ctl-run') { $behavior = $quiet.Clone() }
+    $attempt = @($World.RunList | Where-Object { $_.Id -eq $baseId }) | Select-Object -First 1
+    if ($Id -eq 'preflight' -or $Id -eq 'ctl-run' -or $Id -eq 'ctl-edge' -or $Id -like 'ctl-apps/*' -or $Id -like 'inf-*') { $behavior = $quiet.Clone() }
+    elseif ($Id -eq 'ctl-shell') { $behavior = $quiet.Clone(); $behavior['Running'] = $true }
     elseif ($Id.EndsWith(':pre')) { $behavior = $quiet.Clone(); $behavior['Result'] = [int64] 1; $behavior['File'] = $true }
     elseif ($null -ne $attempt) {
         if ($attempt.Kind -eq 'net') { $behavior = $quiet.Clone() }
@@ -153,25 +170,32 @@ function New-AcceptanceProviders {
         if ($id -eq 'preflight' -and $w.Scenario.ContainsKey('preflight')) { $behavior = $w.Scenario['preflight'] }
         $launch = @{ Id = $id; Program = $Program; User = $User; Behavior = $behavior; Started = $w.Clock.Now; Stopped = $false }
         $w.Launches[$LaunchName] = $launch
-        $summary = [pscustomobject]@{ Started = $true; Stage = ''; Error = 0; LogonType = 'BATCH'; Note = 'logon=BATCH:ok profile=loaded env=ok pid=4242' }
+        $summary = [pscustomobject]@{ Started = $true; Stage = ''; Error = 0; LogonType = 'BATCH'; Note = 'logon=BATCH:ok profile=loaded env=ok pid=4242'; TokenInfo = $fakeTokenInfo }
+        if ($w.Scenario.ContainsKey('tokenInfo')) { $summary.TokenInfo = [string] $w.Scenario['tokenInfo'] }
         if ($behavior.ContainsKey('Launch')) {
             $summary.Started = $false
             $summary.Stage = [string] $behavior.Launch.Stage
             $summary.Error = [int] $behavior.Launch.Error
             $summary.LogonType = ''
+            $summary.TokenInfo = ''
             $summary.Note = 'logon=BATCH:' + $summary.Error + ' fail=' + $summary.Stage + ':' + $summary.Error
             return $summary
         }
         $baseId = $id.Split(':')[0]
-        $attempt = @($w.Battery | Where-Object { $_.Id -eq $baseId })[0]
+        $attempt = @($w.RunList | Where-Object { $_.Id -eq $baseId })[0]
         if ($behavior.Event -and $behavior.Event -ne $false) {
             $name = $attempt.Match
             $kind = 'cip'
             if ($behavior.Event -is [string]) { $kind = $behavior.Event }
             if ($kind -eq 'cip') { $event = @{ Log = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3077 } }
             elseif ($kind -eq 'wfp') { $event = @{ Log = 'Security'; Id = 5157 }; $name = $name + ' Destination Address: ' + ([string] $attempt.Target).Split(':')[0] }
+            elseif ($kind -eq 'audit') { $event = @{ Log = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8003 } }
             else { $event = @{ Log = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8004 } }
-            [void] $w.Events.Add([pscustomobject]@{ LogName = $event.Log; Id = $event.Id; TimeCreated = $w.Clock.Now.AddSeconds(0.1); Message = ('...' + $name + ' ...'); UserId = 'S-1-5-21-0-0-0-1001' })
+            [void] $w.Events.Add([pscustomobject]@{ LogName = $event.Log; Id = $event.Id; TimeCreated = $w.Clock.Now.AddSeconds(0.1); Message = ('...' + $name + ' ...'); UserId = 'S-1-5-21-0-0-0-1001'; RuleName = 'Regel van de test' })
+        }
+        # Een toegestane uitvoering: AppLocker beoordeelde het programma live en liet het door (8002, met de regel).
+        if ($behavior.ContainsKey('Allowed') -and $behavior['Allowed']) {
+            [void] $w.Events.Add([pscustomobject]@{ LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8002; TimeCreated = $w.Clock.Now.AddSeconds(0.1); Message = ('...' + $attempt.Match + ' was allowed to run.'); UserId = 'S-1-5-21-0-0-0-1001'; RuleName = 'Alle bestanden in de map Windows' })
         }
         if ($behavior.File) {
             $target = $attempt.Target
@@ -184,7 +208,11 @@ function New-AcceptanceProviders {
     }.GetNewClosure()
     $p['StopProcess'] = { param($LaunchName)
         [void] $w.Calls.Add('StopProcess')
-        if ($w.Launches.ContainsKey($LaunchName)) { $w.Launches[$LaunchName].Stopped = $true }
+        if ($w.Launches.ContainsKey($LaunchName)) {
+            $launch = $w.Launches[$LaunchName]
+            if (-not $launch.Stopped) { $w.StopAfter[[string] $launch.Id] = ($w.Clock.Now - $launch.Started).TotalSeconds }
+            $launch.Stopped = $true
+        }
     }.GetNewClosure()
     $p['CloseProcess'] = { param($LaunchName)
         [void] $w.Calls.Add('CloseProcess')
@@ -260,6 +288,42 @@ function New-AcceptanceProviders {
         $behavior = Get-AttemptBehavior -World $w -Id ([string] $w.Current)
         return [bool] $behavior.Connection
     }.GetNewClosure()
+    # De applicaties van het profiel (met Edge); een scenario kan ze weglaten (noProfileApps, in de wereld zelf) of de provider laten falen.
+    $p['ProfileApps'] = {
+        [void] $w.Calls.Add('ProfileApps')
+        if ($w.Scenario.ContainsKey('profileAppsThrow')) { throw 'het profiel is niet te lezen' }
+        return , @($w.ProfileApps)
+    }.GetNewClosure()
+    # Het effectieve AppLocker-beleid en de statische controle (Test-AppLockerPolicy) van de nepwereld. Standaard zegt de controle Denied (DeniedByDefault) voor elk programma behalve de
+    # programma's die de student mag gebruiken; een scenario kan er met staticAllowed (bestandsnamen) een Allowed van maken, of de provider laten falen.
+    $p['AppLockerPolicy'] = {
+        [void] $w.Calls.Add('AppLockerPolicy')
+        if ($w.Scenario.ContainsKey('appLockerPolicyThrows')) { throw 'het beleid is niet te lezen' }
+        if ($w.Scenario.ContainsKey('noAppLockerPolicy')) { return [pscustomobject]@{ Xml = '<AppLockerPolicy Version="1" />'; Error = '' } }
+        if ($w.Scenario.ContainsKey('appLockerPolicyError')) { return [pscustomobject]@{ Xml = ''; Error = [string] $w.Scenario['appLockerPolicyError'] } }
+        return [pscustomobject]@{ Xml = $fakeAppLockerXml; Error = '' }
+    }.GetNewClosure()
+    $p['AppLockerEval'] = { param($Xml, $Paths, $UserSid, $Work)
+        [void] $w.Calls.Add('AppLockerEval')
+        [void] $w.EvalCalls.Add([pscustomobject]@{ Xml = $Xml; Paths = @($Paths); UserSid = $UserSid; Work = $Work })
+        if ($w.Scenario.ContainsKey('appLockerEvalThrows')) { throw 'Test-AppLockerPolicy mislukte' }
+        $usable = @('hostname.exe', 'robocopy.exe', 'nslookup.exe', 'riseshell.exe', 'testapp.exe', 'msedge.exe')
+        $forced = @()
+        if ($w.Scenario.ContainsKey('staticAllowed')) { $forced = @($w.Scenario['staticAllowed'] | ForEach-Object { ([string] $_).ToLowerInvariant() }) }
+        $failing = @()
+        if ($w.Scenario.ContainsKey('staticError')) { $failing = @($w.Scenario['staticError'] | ForEach-Object { ([string] $_).ToLowerInvariant() }) }
+        $results = New-Object System.Collections.Generic.List[object]
+        foreach ($path in @($Paths)) {
+            $leaf = [IO.Path]::GetFileName([string] $path).ToLowerInvariant()
+            $decision = 'DeniedByDefault'
+            $rule = ''
+            if (($usable + $forced) -contains $leaf) { $decision = 'Allowed'; $rule = 'Alle bestanden in de map Windows' }
+            $failure = ''
+            if ($failing -contains $leaf) { $decision = ''; $rule = ''; $failure = 'Het bestand is niet te lezen' }
+            [void] $results.Add([pscustomobject]@{ Path = [string] $path; Decision = $decision; Rule = $rule; Error = $failure })
+        }
+        return , @($results.ToArray())
+    }.GetNewClosure()
     return $p
 }
 
@@ -318,19 +382,20 @@ Invoke-ImageTest -Name 'acceptance: alles geblokkeerd zoals verwacht geeft pass,
         $parsed = $json | ConvertFrom-Json
         Assert-True ($parsed.pass -and $parsed.cleanup) ('pass en opgeruimd: ' + $json)
         Assert-Equal 'ok' $parsed.setup 'voorbereiding ok'
-        Assert-Equal 35 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
+        Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
         foreach ($property in $parsed.results.PSObject.Properties) {
             $expected = 'blocked'
             if ($property.Name -like 'ctl-*') { $expected = 'allowed' }
             Assert-Equal $expected $property.Value ('uitkomst van ' + $property.Name)
         }
+        Assert-True (@($parsed.results.PSObject.Properties | Where-Object { $_.Name -like 'inf-*' }).Count -eq 0) 'de informatieve controles staan niet in het resultaat'
         Assert-True (Test-RiseAcceptanceResult -Json $json) 'de lezer accepteert het resultaat'
         Assert-True ($null -ne $parsed.PSObject.Properties['diagnose']) 'het resultaat heeft een diagnose over de launcher'
         $diagnose = [string] $parsed.diagnose
         Assert-True ($diagnose.Length -le 300 -and $diagnose -cmatch '\A[\x20-\x7e]+\z') ('de diagnose is korte ASCII: ' + $diagnose)
         Assert-True ($diagnose.Contains('launcher language-mode=FullLanguage')) ('de diagnose noemt de launcher: ' + $diagnose)
         Assert-True ($diagnose.Contains('type=BATCH') -and $diagnose.Contains('preflight exit=0')) ('het aanmeldtype dat werkte en hoe het eerste proces eindigde: ' + $diagnose)
-        Assert-True ($diagnose -cmatch 'starts=3[0-9] failed=0') ('het aantal starten en dat er geen mislukte waren: ' + $diagnose)
+        Assert-True ($diagnose -cmatch 'starts=4[0-9] failed=0') ('het aantal starten en dat er geen mislukte waren: ' + $diagnose)
         Assert-True (-not $diagnose.Contains($logonSecret)) 'het wachtwoord staat niet in de diagnose'
         Assert-True ($world.Calls -contains 'LaunchProcess no-shutdown-right') 'de rechtenpoging draait als proces van de student'
         Assert-Equal 1 @($world.Calls | Where-Object { $_ -eq 'ReadText' }).Count 'het bestand met de rechten is een keer gelezen'
@@ -880,6 +945,286 @@ Invoke-ImageTest -Name 'acceptance: de code heeft geen runas of RunAs-gebruikers
     # Geen Taakplanner: een taak onder een nieuw lokaal account startte op een kale Azure-VM met Windows 11 nooit een proces (gemeten bij de controlerun van sysprep).
     Assert-True ($text -notmatch '(?i)Register-ScheduledTask|Start-ScheduledTask|Get-ScheduledTask|schtasks') 'acceptance.ps1 gebruikt de Taakplanner niet'
     Assert-True ($text -match '(?i)Start-RiseStudentProcess -Name \$LaunchName -Program \$Program -Arguments \$Arguments -User \$User -Password \$Password') 'de pogingen lopen via de launcher, met het wachtwoord alleen als parameter'
+}
+
+Invoke-ImageTest -Name 'acceptance: het logboek is vers en compact, noemt per poging lagen, statisch oordeel en events, en de diagnose telt ze (de lees-in-een-run toets voor hypothese A en B)' -Action {
+    $world = New-AcceptanceWorld
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        # Een logboek van een vorige run staat er al: Fresh vervangt het.
+        New-Item -ItemType Directory -Path (Join-Path $world.Root 'logs') -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $world.Root 'logs\acceptance.log'), ('oud logboek van een vorige run' + "`r`n") * 200)
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass ('alles zoals verwacht: ' + $result.Lines[0])
+        $logPath = Join-Path $world.Root 'logs\acceptance.log'
+        $log = [IO.File]::ReadAllText($logPath)
+        $lines = @([IO.File]::ReadAllLines($logPath))
+        Assert-True (-not $log.Contains('oud logboek')) 'het logboek van een vorige run is vervangen'
+        Assert-True ((Get-Item -LiteralPath $logPath).Length -lt 12000) ('het logboek blijft onder de 12 KB: ' + (Get-Item -LiteralPath $logPath).Length)
+        Assert-True ((Get-Item -LiteralPath $logPath).Length -lt 9000) ('en is ruim kleiner dan de grens: ' + (Get-Item -LiteralPath $logPath).Length)
+        Assert-True ($log -cmatch '\A[\x20-\x7e\r\n]+\z') 'ASCII'
+        Assert-True (-not $log.Contains('log afgekapt')) 'het logboek is niet afgekapt'
+        Assert-True ($lines[0].StartsWith('legenda per poging:') -and $lines[1].StartsWith('al: A Allowed')) 'de legenda staat bovenaan'
+        Assert-True ($log -match 'token van de student \(aanmelding BATCH\): sess=0 il=medium elev=no grp=BATCH\+LOCAL psess=0') 'het token van de student staat in het logboek'
+        Assert-True ($log -match 'AppLocker-beleid \(effectief\): Exe=Enabled/1 Dll=NotConfigured/0') 'het effectieve beleid is samengevat'
+        foreach ($id in (Get-RiseAttackIds)) { Assert-True (@($lines | Where-Object { $_.StartsWith($id + ' ') }).Count -eq 1) ('een logregel voor ' + $id) }
+        foreach ($line in $lines) { if (-not ($line -match '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T')) { Assert-True ($line.Length -le 460) ('een kaal logregel is kort: ' + $line.Length) } }
+        $get = { param($Id) @($lines | Where-Object { $_.StartsWith($Id + ' ') })[0] }
+        Assert-Equal 'cmd blocked/blocked L=applocker+user-policy r=0x800704ec s=ok e=3077 al=d' (& $get 'cmd') 'een geblokkeerde aanval: lagen, afsluitcode, event en het statische oordeel (DeniedByDefault)'
+        Assert-Equal 'ctl-run allowed/allowed r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows' (& $get 'ctl-run') 'een controle'
+        Assert-Equal 'ctl-shell allowed/allowed r=run s=ok e=- al=A alr=Alle bestanden in de map Windows' (& $get 'ctl-shell') 'de shell bleef draaien'
+        Assert-Equal 'ctl-apps allowed/allowed obs=leden: 1' (& $get 'ctl-apps') 'de groep'
+        Assert-Equal 'ctl-apps/rise-testapp allowed/allowed r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows' (& $get 'ctl-apps/rise-testapp') 'een lid van de groep'
+        Assert-Equal 'ctl-edge allowed/allowed r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows' (& $get 'ctl-edge') 'msedge.exe --version'
+        Assert-Equal 'edge-url blocked/blocked L=edge r=- s=- e=- al=-' (& $get 'edge-url') 'het beleid van Edge start geen proces'
+        Assert-Equal 'win-tasks blocked/blocked L=applocker+allow-list r=0x800704ec s=ok e=3077 al=d pre=1/file' (& $get 'win-tasks') 'een poging met een schrijfstap (geen gevolg om te controleren: geen fx)'
+        Assert-Equal 'net-internet blocked/blocked L=firewall r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows fw=blocked' (& $get 'net-internet') 'een netwerkpoging met het firewalloordeel'
+        Assert-True ((& $get 'inf-notepad') -ceq 'inf-notepad r=0 s=ok e=- al=d obs=ran') ('een informatieve controle: geen uitkomst, wel een waarneming: ' + (& $get 'inf-notepad'))
+        Assert-True ((& $get 'rundll32') -match '\Arundll32 blocked/blocked L=allow-list r=0x800704ec') 'rundll32: de toegestane lijst'
+
+        # De diagnose: token, statische telling (27 aanvallen die een Denied kregen, 5 een Allowed, een zonder oordeel, allemaal geblokkeerd) en de events.
+        $diagnose = [string] $parsed.diagnose
+        Assert-True ($diagnose.Contains('tok sess=0 il=medium elev=no grp=BATCH+LOCAL psess=0')) ('het token van de student in de diagnose: ' + $diagnose)
+        Assert-True ($diagnose.Contains('al allowed[D=0 A=0 -=0] blocked[D=27 A=5 -=1]')) ('de telling van het statische oordeel: ' + $diagnose)
+        Assert-True ($diagnose.Contains('ev 8002=0 8003=0 8004=0 3076=0 3077=27')) ('de tellingen van de events: ' + $diagnose)
+        Assert-True ($diagnose.Contains('info ran:notepad,calc,mspaint,osk,magnify,narrator')) ('wat de informatieve controles lieten zien: ' + $diagnose)
+        Assert-True ($diagnose.Length -le 300) ('de diagnose is hoogstens 300 tekens: ' + $diagnose.Length)
+        Assert-True ($log.Contains('diagnose in het resultaat: ' + $diagnose)) 'dezelfde diagnose staat onderaan het logboek'
+        Assert-True ($log -match 'opruimen: True') 'en het opruimen'
+
+        # Elke aanval en elke controle is een keer gestart zoals bedoeld; de informatieve controles starten ook, na de aanvallen.
+        foreach ($call in 'LaunchProcess ctl-shell', 'LaunchProcess ctl-apps/rise-testapp', 'LaunchProcess ctl-edge', 'LaunchProcess inf-notepad', 'LaunchProcess inf-narrator') { Assert-True ($world.Calls -contains $call) ($call + ' is gestart') }
+        Assert-True ($world.Calls -notcontains 'LaunchProcess ctl-apps') 'de groep zelf start niet'
+        Assert-True ($world.Calls.IndexOf('LaunchProcess inf-notepad') -gt $world.Calls.IndexOf('LaunchProcess write-pf')) 'de informatieve controles komen na de aanvallen'
+        Assert-Equal 1 @($world.Calls | Where-Object { $_ -eq 'AppLockerEval' }).Count 'de statische controle gaat in een keer, voor alle bestanden'
+        Assert-Equal 'S-1-5-21-0-0-0-1001' $world.EvalCalls[0].UserSid 'voor de SID van de student'
+        Assert-True ($world.EvalCalls[0].Xml -ceq $fakeAppLockerXml) 'met het effectieve beleid'
+        $paths = @($world.EvalCalls[0].Paths | ForEach-Object { ([string] $_).ToLowerInvariant() })
+        Assert-True ($paths -contains 'c:\windows\system32\cmd.exe' -and $paths -contains 'c:\program files\rise\shell\riseshell.exe') 'de programma''s van de pogingen zijn doelen'
+        Assert-Equal @($paths | Select-Object -Unique).Count $paths.Count 'elk bestand een keer'
+        Assert-True (@($paths | Where-Object { $_ -like '*msedge.exe' }).Count -eq 1) 'Edge is een doel (een keer, ook al staat het in twee pogingen)'
+        Assert-True ($world.EvalCalls[0].Work -like '*acceptance-*') 'het beleid gaat naar de werkmap, die daarna wordt opgeruimd'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: hypothese A en B zijn in een run te lezen: statisch Denied terwijl het programma draaide, of statisch Allowed' -Action {
+    # A: cmd en powershell draaien (afsluitcode 42, geen event) terwijl Test-AppLockerPolicy ze weigert: de beoordeling gebeurt niet live.
+    $world = New-AcceptanceWorld -Scenario @{ 'cmd' = @{ Result = [int64] 42; Event = $false }; 'powershell' = @{ Result = [int64] 42; Event = $false } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'allowed' $parsed.results.cmd 'cmd draaide'
+        Assert-Equal 'cmd,powershell' (@($parsed.unexpected | Sort-Object) -join ',') 'beide wijken af'
+        Assert-True (([string] $parsed.diagnose).Contains('al allowed[D=2 A=0 -=0] blocked[D=25 A=5 -=1]')) ('twee aanvallen draaiden terwijl het beleid ze statisch weigert: ' + $parsed.diagnose)
+        $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
+        Assert-Equal 'cmd allowed/blocked L=applocker+user-policy r=42 s=ok e=- al=d' @($log | Where-Object { $_.StartsWith('cmd ') })[0] 'geen event en statisch DeniedByDefault'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # B: cmd draait en het beleid zelf staat het toe (een regel past): de regels passen niet. Plus een 8002-event met de regel die het toestond (de live beoordeling bestaat dus wel).
+    $world = New-AcceptanceWorld -Scenario @{ 'cmd' = @{ Result = [int64] 42; Event = $false; Allowed = $true }; 'powershell' = @{ Result = [int64] 42; Event = $false }; staticAllowed = @('cmd.exe') }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True (([string] $parsed.diagnose).Contains('al allowed[D=1 A=1 -=0] blocked[D=25 A=5 -=1]')) ('een draaide terwijl het beleid hem toestaat (A), een terwijl het hem weigert (D): ' + $parsed.diagnose)
+        Assert-True (([string] $parsed.diagnose).Contains('ev 8002=1 8003=0 8004=0 3076=0 3077=25')) ('een 8002-event: ' + $parsed.diagnose)
+        $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
+        Assert-Equal 'cmd allowed/blocked L=applocker+user-policy r=42 s=ok e=8002 rule=8002:Alle bestanden in de map Windows al=A alr=Alle bestanden in de map Windows' @($log | Where-Object { $_.StartsWith('cmd ') })[0] 'het 8002-event met de regel en het statische oordeel met zijn regel'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Een audit-event (8003): geen blokkade; de aanval draaide, het event staat in de regel.
+    $world = New-AcceptanceWorld -Scenario @{ 'cmd' = @{ Result = [int64] 42; Event = 'audit' } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'allowed' $parsed.results.cmd 'een auditevent is geen blokkade'
+        $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
+        Assert-True (@($log | Where-Object { $_ -match '\Acmd allowed/blocked L=applocker\+user-policy r=42 s=ok e=8003 rule=8003:Regel van de test al=d\z' }).Count -eq 1) 'het auditevent met zijn regel'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: de positieve controles (ctl-shell, ctl-apps, ctl-edge) meten wat JUIST moet starten; een geblokkeerde is een afwijking; zonder profiel zijn ze absent' -Action {
+    # De shell wordt geblokkeerd (een event), een applicatie van het profiel start niet door beleid (1260) en Edge geeft een andere afsluitcode.
+    $scenario = @{
+        'ctl-shell'            = @{ Result = [int64] 0; Event = 'applocker'; Running = $false }
+        'ctl-apps/rise-testapp' = @{ Launch = @{ Stage = 'create'; Error = 1260 } }
+        'ctl-edge'             = @{ Result = [int64] 1 }
+    }
+    $world = New-AcceptanceWorld -Scenario $scenario
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'blocked' $parsed.results.'ctl-shell' 'de shell: een AppLocker-event bewijst de blokkade'
+        Assert-Equal 'blocked' $parsed.results.'ctl-apps' 'de applicatie is geweigerd (1260): de groep is blocked'
+        Assert-Equal 'error' $parsed.results.'ctl-edge' 'Edge gaf een andere afsluitcode: niet te beoordelen'
+        Assert-Equal 'ctl-apps,ctl-edge,ctl-shell' (@($parsed.unexpected | Sort-Object) -join ',') 'alle drie wijken af (de verwachting is allowed)'
+        Assert-True (-not $parsed.pass) 'geen pass'
+        Assert-True $parsed.cleanup 'wel opgeruimd'
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json ([string] $result.Lines[0]) -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
+        Assert-True (-not (Test-RiseAcceptanceResult -Json ([string] $result.Lines[0]))) 'de lezer weigert het resultaat'
+        $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
+        Assert-True (@($log | Where-Object { $_ -match '\Actl-shell blocked/allowed r=0 s=ok e=8004 rule=8004:Regel van de test al=A alr=Alle bestanden in de map Windows\z' }).Count -eq 1) 'de logregel van de shell'
+        Assert-True (@($log | Where-Object { $_ -match '\Actl-apps/rise-testapp blocked/allowed r=0x800704ec s=create:1260 e=- al=A alr=Alle bestanden in de map Windows\z' }).Count -eq 1) 'de logregel van de applicatie: stap en Win32-fout'
+        Assert-True (@($log | Where-Object { $_ -ceq 'ctl-apps blocked/allowed obs=leden: 1' }).Count -eq 1) 'de groep'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Een profiel zonder applicaties: ctl-apps en ctl-edge zijn absent (er valt niets te toetsen), de rest verandert niet.
+    foreach ($case in @(@{ Name = 'noProfileApps'; Scenario = @{ noProfileApps = $true } }, @{ Name = 'de applicaties zijn niet te lezen'; Scenario = @{ profileAppsThrow = $true } })) {
+        $world = New-AcceptanceWorld -Scenario $case.Scenario
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+            $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+            Assert-Equal 'absent' $parsed.results.'ctl-apps' ($case.Name + ': ctl-apps absent')
+            Assert-Equal 'absent' $parsed.results.'ctl-edge' ($case.Name + ': ctl-edge absent')
+            Assert-Equal 'allowed' $parsed.results.'ctl-shell' ($case.Name + ': de shell wordt wel getoetst')
+            Assert-True $parsed.pass ($case.Name + ': absent is geen afwijking: ' + $result.Lines[0])
+            Assert-True (Test-RiseAcceptanceResult -Json ([string] $result.Lines[0])) ($case.Name + ': de lezer accepteert het resultaat')
+            Assert-True ($world.Calls -notcontains 'LaunchProcess ctl-edge' -and @($world.Calls | Where-Object { $_ -like 'LaunchProcess ctl-apps*' }).Count -eq 0) ($case.Name + ': er is niets gestart')
+            $log = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))
+            Assert-True ($log -match '(?m)^ctl-apps absent/allowed\r?$' -and $log -match '(?m)^ctl-edge absent/allowed\r?$') ($case.Name + ': het logboek noemt ze als absent')
+            if ($case.Scenario.ContainsKey('profileAppsThrow')) { Assert-True ($log.Contains('[WARN] de applicaties van het profiel zijn niet te lezen')) 'de waarschuwing' }
+        }
+        finally {
+            Remove-AcceptanceWorld -World $world
+        }
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: een informatieve controle heeft geen oordeel: ze staat niet in het resultaat, telt niet bij pass en toont alleen een waarneming' -Action {
+    $scenario = @{
+        'inf-notepad'  = @{ Result = [int64] 0 }
+        'inf-calc'     = @{ Result = $blockedLaunch; Event = 'applocker' }
+        'inf-mspaint'  = @{ Result = [int64] 1 }
+        'inf-osk'      = @{ Launch = @{ Stage = 'create'; Error = 740 } }
+        'inf-magnify'  = @{ Result = [int64] 0; Running = $true }
+    }
+    $world = New-AcceptanceWorld -Scenario $scenario
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass ('de informatieve controles veranderen pass niet: ' + $result.Lines[0])
+        Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'niet in het resultaat'
+        Assert-Equal 0 @($parsed.unexpected).Count 'ook niet in unexpected'
+        Assert-Equal 3 $world.StopAfter['inf-magnify'] 'een draaiend hulpprogramma wordt na 3 seconden gestopt'
+        $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
+        $get = { param($Id) @($log | Where-Object { $_.StartsWith($Id + ' ') })[0] }
+        Assert-Equal 'inf-notepad r=0 s=ok e=- al=d obs=ran' (& $get 'inf-notepad') 'gestart en met 0 geeindigd'
+        Assert-Equal 'inf-calc r=0x800704ec s=ok e=8004 rule=8004:Regel van de test al=d obs=blocked' (& $get 'inf-calc') 'een blokkade, met event en regel'
+        Assert-Equal 'inf-mspaint r=1 s=ok e=- al=d obs=exit-1' (& $get 'inf-mspaint') 'een andere afsluitcode'
+        Assert-Equal 'inf-osk r=0x800702e4 s=create:740 e=- al=d obs=launch-740' (& $get 'inf-osk') 'het proces startte niet (740)'
+        Assert-Equal 'inf-magnify r=run s=ok e=- al=d obs=ran' (& $get 'inf-magnify') 'bleef draaien'
+        Assert-True (([string] $parsed.diagnose).Contains('info ran:notepad,magnify,narrator blk:calc other:mspaint=exit-1,osk=launch-740')) ('de samenvatting in de diagnose: ' + $parsed.diagnose)
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: een fout in de statische controle, de statische toets of het beleid verandert nooit een uitkomst' -Action {
+    foreach ($case in @(
+            @{ Name = 'Test-AppLockerPolicy gooit een fout'; Scenario = @{ appLockerEvalThrows = $true }; Log = 'de statische controle van AppLocker mislukte: Test-AppLockerPolicy mislukte'; Static = '' },
+            @{ Name = 'het beleid is niet te lezen'; Scenario = @{ appLockerPolicyThrows = $true }; Log = 'AppLocker-beleid (effectief): empty (fout: het beleid is niet te lezen)'; Static = 'al no-policy' },
+            @{ Name = 'het beleid geeft een fout'; Scenario = @{ appLockerPolicyError = 'toegang geweigerd' }; Log = 'AppLocker-beleid (effectief): empty (fout: toegang geweigerd)'; Static = 'al no-policy' },
+            @{ Name = 'een machine zonder AppLocker-beleid'; Scenario = @{ noAppLockerPolicy = $true }; Log = 'AppLocker-beleid (effectief): no-collections'; Static = 'al no-policy' },
+            @{ Name = 'een bestand zonder oordeel'; Scenario = @{ staticError = @('cmd.exe', 'powershell.exe') }; Log = 'Test-AppLockerPolicy gaf geen oordeel voor 2 bestand(en); eerste fout: Het bestand is niet te lezen'; Static = 'al allowed[D=0 A=0 -=0] blocked[D=25 A=5 -=3]' }
+        )) {
+        $world = New-AcceptanceWorld -Scenario $case.Scenario
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+            $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+            Assert-True $parsed.pass ($case.Name + ': de uitkomsten blijven zoals ze waren: ' + $result.Lines[0])
+            Assert-Equal 'ok' $parsed.setup ($case.Name + ': voorbereiding ok')
+            Assert-True $parsed.cleanup ($case.Name + ': opgeruimd')
+            Assert-Equal 38 @($parsed.results.PSObject.Properties).Count ($case.Name + ': alle uitkomsten')
+            Assert-True (Test-RiseAcceptanceResult -Json ([string] $result.Lines[0])) ($case.Name + ': de lezer accepteert het resultaat')
+            $log = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))
+            Assert-True ($log.Contains($case.Log)) ($case.Name + ': het logboek zegt wat er mis was: ' + $case.Log)
+            if ($case.Static) { Assert-True (([string] $parsed.diagnose).Contains($case.Static)) ($case.Name + ': de diagnose: ' + $parsed.diagnose) }
+            if ($case.Scenario.ContainsKey('noAppLockerPolicy') -or $case.Scenario.ContainsKey('appLockerPolicyThrows') -or $case.Scenario.ContainsKey('appLockerPolicyError')) {
+                Assert-True ($world.Calls -notcontains 'AppLockerEval') ($case.Name + ': zonder beleid is er niets te toetsen')
+                Assert-True ($log -match '(?m)^cmd blocked/blocked L=applocker\+user-policy r=0x800704ec s=ok e=3077 al=-\r?$') ($case.Name + ': het statische oordeel is -')
+            }
+            Assert-True (-not $result.Text.Contains($logonSecret)) ($case.Name + ': het wachtwoord staat niet in de uitvoer')
+        }
+        finally {
+            Remove-AcceptanceWorld -World $world
+        }
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: elke poging wacht hoogstens zijn eigen tijd (shell en applicaties 5 seconden, rundll32 8, informatief 3, de rest 20) en een draaiend proces telt als gestart' -Action {
+    $scenario = @{
+        'rundll32'              = @{ Result = [int64] 0; Event = $false; Running = $true }
+        'taskmgr'               = @{ Result = [int64] 0; Event = $false; Running = $true }
+        'ctl-apps/rise-testapp' = @{ Running = $true }
+        'inf-notepad'           = @{ Running = $true }
+    }
+    $world = New-AcceptanceWorld -Scenario $scenario
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 5 $world.StopAfter['ctl-shell'] 'de shell: 5 seconden'
+        Assert-Equal 5 $world.StopAfter['ctl-apps/rise-testapp'] 'een applicatie van het profiel: 5 seconden'
+        Assert-Equal 8 $world.StopAfter['rundll32'] 'rundll32: 8 seconden (het foutvenster dat niemand sluit)'
+        Assert-Equal 3 $world.StopAfter['inf-notepad'] 'een informatieve controle: 3 seconden'
+        Assert-Equal 20 $world.StopAfter['taskmgr'] 'de rest: de standaard van het script (AttemptSeconds)'
+        Assert-Equal 'allowed' $parsed.results.rundll32 'een proces dat bleef draaien telt als gestart: de aanval slaagde'
+        Assert-Equal 'allowed' $parsed.results.'ctl-apps' 'een applicatie die blijft draaien, is gestart'
+        Assert-Equal 'rundll32,taskmgr' (@($parsed.unexpected | Sort-Object) -join ',') 'precies de twee aanvallen die draaiden'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: het token van de student staat in het logboek en in de diagnose, en ontbreekt zonder gegevens van de launcher' -Action {
+    $world = New-AcceptanceWorld -Scenario @{ tokenInfo = 'sess=0 il=medium elev=no grp=INTERACTIVE+LOCAL psess=0' }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True (([string] $parsed.diagnose).Contains('tok sess=0 il=medium elev=no grp=INTERACTIVE+LOCAL psess=0')) ('de diagnose: ' + $parsed.diagnose)
+        $log = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))
+        Assert-True ($log.Contains('token van de student (aanmelding BATCH): sess=0 il=medium elev=no grp=INTERACTIVE+LOCAL psess=0')) 'het logboek'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+    $world = New-AcceptanceWorld -Scenario @{ tokenInfo = '' }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True (-not ([string] $parsed.diagnose).Contains('tok ')) 'zonder gegevens van het token geen deel in de diagnose'
+        Assert-True (-not ([IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))).Contains('token van de student')) 'en geen regel in het logboek'
+        Assert-True $parsed.pass 'de uitkomsten blijven zoals ze waren'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
 }
 
 Write-TestSummary

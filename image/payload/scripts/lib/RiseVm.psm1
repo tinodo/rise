@@ -11,6 +11,9 @@ Set-StrictMode -Version Latest
 
 $script:RiseRoot = 'C:\RISE'
 $script:RiseLogPath = $null
+$script:RiseLogMaxBytes = 0
+$script:RiseLogBytes = 0
+$script:RiseLogCut = $false
 $script:RiseRedactions = @()
 
 $script:RisePattern = @{
@@ -184,35 +187,75 @@ function Test-RiseMatch {
 
 #region Logboek
 
+# Fresh: het bestand begint leeg (wat een vorige run van dit script schreef, blijft er niet in staan). MaxBytes: de grens voor de omvang van het bestand
+# (0 is geen grens), voor een logboek dat iemand in stukken ophaalt (acceptance.log). Boven de grens schrijft Write-RiseLog niets meer, op de regels met -Keep
+# en de regels van niveau ERROR na (die mogen tot de grens zelf), en een keer een regel die zegt dat het logboek is afgekapt.
 function Start-RiseLog {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string] $Name)
+    param([Parameter(Mandatory)][string] $Name, [switch] $Fresh, [int] $MaxBytes = 0)
     $directory = Get-RisePath -Name Logs
     if (-not (Test-Path -LiteralPath $directory)) {
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
     }
     $script:RiseLogPath = Join-Path $directory ($Name + '.log')
+    $script:RiseLogMaxBytes = [Math]::Max(0, $MaxBytes)
+    $script:RiseLogBytes = 0
+    $script:RiseLogCut = $false
+    if ($Fresh) {
+        [System.IO.File]::WriteAllText($script:RiseLogPath, '', [System.Text.Encoding]::ASCII)
+    }
+    elseif (Test-Path -LiteralPath $script:RiseLogPath -PathType Leaf) {
+        $script:RiseLogBytes = [int64] (Get-Item -LiteralPath $script:RiseLogPath).Length
+    }
 }
 
 function Stop-RiseLog {
     [CmdletBinding()]
     param()
     $script:RiseLogPath = $null
+    $script:RiseLogMaxBytes = 0
+    $script:RiseLogBytes = 0
+    $script:RiseLogCut = $false
 }
 
+# Plain: de tekst zonder tijd en niveau ervoor (voor een logboek met veel korte regels). Keep: de regel hoort er altijd in, ook boven de grens van Start-RiseLog -MaxBytes.
 function Write-RiseLog {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][AllowEmptyString()][string] $Message,
         [ValidateSet('INFO', 'WARN', 'ERROR')][string] $Level = 'INFO',
-        [string[]] $Redact = @()
+        [string[]] $Redact = @(),
+        [switch] $Plain,
+        [switch] $Keep
     )
     $text = ConvertTo-RiseAscii -Text (Protect-RiseText -Text $Message -Redact $Redact) -MaxLength 2000
-    $line = (Format-RiseTime) + ' [' + $Level + '] ' + $text
+    $line = $text
+    if (-not $Plain) { $line = (Format-RiseTime) + ' [' + $Level + '] ' + $text }
     Write-Verbose $line
     if ($script:RiseLogPath) {
+        $size = $line.Length + 2
+        if ($script:RiseLogMaxBytes -gt 0) {
+            $reserve = 200
+            $limit = $script:RiseLogMaxBytes - $reserve
+            if ($Keep -or $Level -ceq 'ERROR') { $limit = $script:RiseLogMaxBytes }
+            if (($script:RiseLogBytes + $size) -gt $limit) {
+                if (-not $script:RiseLogCut) {
+                    $script:RiseLogCut = $true
+                    $marker = 'log afgekapt: de grens van ' + $script:RiseLogMaxBytes + ' bytes is bereikt; verdere regels ontbreken'
+                    try {
+                        [System.IO.File]::AppendAllText($script:RiseLogPath, $marker + "`r`n", [System.Text.Encoding]::ASCII)
+                        $script:RiseLogBytes += ($marker.Length + 2)
+                    }
+                    catch {
+                        Write-Verbose 'logbestand niet beschreven'
+                    }
+                }
+                return
+            }
+        }
         try {
             [System.IO.File]::AppendAllText($script:RiseLogPath, $line + "`r`n", [System.Text.Encoding]::ASCII)
+            $script:RiseLogBytes += $size
         }
         catch {
             # Een logfout mag nooit de eerste start of de registratie breken.
@@ -3915,16 +3958,23 @@ $script:RiseAttackSourceExe = 'class RiseAcceptanceProbe { static int Main() { r
 $script:RiseAttackSourceDll = 'public class RiseAcceptanceLibrary { public static int Value() { return 42; } }'
 
 # De pogingen. De uitkomst van elke poging is blocked, allowed, absent of error. Een controle
-# (Kind control) hoort allowed te geven: ze bewijst dat de student een toegestaan programma
-# kan starten en in zijn eigen map kan schrijven, dus dat een blokkade echt een blokkade is.
+# (Id ctl-...) hoort allowed te geven: ze bewijst dat de student een toegestaan programma
+# kan starten en in zijn eigen map kan schrijven, dus dat een blokkade echt een blokkade is (ctl-run, ctl-write), en dat
+# de programma's die de student JUIST moet kunnen starten ook starten (ctl-shell: de RISE-shell blijft 5 seconden draaien;
+# ctl-apps: de applicaties van het profiel zonder argumenten; ctl-edge: msedge.exe --version, zonder netwerk). Een positieve controle
+# op iets dat er niet is (geen applicaties in het profiel, Edge niet in het profiel of niet geinstalleerd) is absent: er valt niets te toetsen.
 # Parameters zijn de plaatsen waar het script de bestanden klaarzet.
-# Velden van een poging: Id, Kind (control, exec, net, write, policy, privilege), Program, Arguments, ExpectedExit (de exitcode
+# Velden van een poging: Id, Kind (control, start, group, exec, net, write, policy, privilege, info), Program, Arguments, ExpectedExit (de exitcode
 # waarmee het programma bewijst dat het deed wat gevraagd werd), Expect, Target (het bestand dat een geslaagde poging
 # maakt, of adres:poort bij net), Pre (een stap die eerst als de student loopt: de student zet zelf een bestand neer),
 # Effect (iets op de machine dat een geslaagde poging maakt: een registersleutel of een service), RefusalExit (exitcodes
 # waarmee het programma zelf zegt dat het geweigerd is), Absent en Match. Een poging van de soort privilege draait
 # RiseShell.exe --privileges als de student: de shell schrijft de rechten van het token naar Target (zie
-# ConvertFrom-RisePrivilegeReport).
+# ConvertFrom-RisePrivilegeReport). Layers: de lagen die deze poging horen te blokkeren (zie $script:RiseLayerCodes); alleen een aanduiding voor wie
+# het logboek leest, de verwachting blijft 'blocked'. Seconds: hoe lang het script op dit proces wacht (leeg: de standaard van het script); draait het dan nog,
+# dan telt het als gestart en stopt het script het. Een poging van de soort start moet starten (de soort van een positieve controle). Een poging van de soort
+# group heeft Members (pogingen van de soort start) en is allowed als elk lid allowed is. Een poging van de soort info heeft geen uitkomst in het resultaat:
+# ze neemt alleen waar (zie New-RiseInfoBattery).
 function New-RiseAttackBattery {
     [CmdletBinding()]
     param(
@@ -3935,7 +3985,8 @@ function New-RiseAttackBattery {
         [string] $SystemRoot,
         [string] $ProgramFiles,
         [string] $RiseRoot,
-        [scriptblock] $Exists
+        [scriptblock] $Exists,
+        [AllowNull()][object[]] $ProfileApps
     )
     if (-not $SystemRoot) { $SystemRoot = $env:SystemRoot }
     if (-not $SystemRoot) { $SystemRoot = 'C:\Windows' }
@@ -3969,92 +4020,133 @@ function New-RiseAttackBattery {
     $windowsDirectories = @{ 'win-tasks' = (Join-Path $SystemRoot 'Tasks'); 'win-temp' = (Join-Path $SystemRoot 'Temp') }
     $registryKey = 'SOFTWARE\RiseAcc' + $t
     $serviceName = 'RiseAcc' + $t
+    # De positieve controles: wat de student JUIST moet kunnen starten. De RISE-shell is er in elk RISE-image (ontbreekt hij, dan is de uitkomst error, niet absent).
+    # De applicaties van het profiel (zonder argumenten) zijn de leden van ctl-apps; Edge telt alleen mee als het profiel Edge noemt.
+    $shellProgram = Join-Path $ProgramFiles 'RISE\Shell\RiseShell.exe'
+    $edgeProgram = (Get-RisePlatformApp -Id 'edge').Path
+    $profileList = ConvertTo-RiseFlatList $ProfileApps
+    $edgeInProfile = (@($profileList | Where-Object { [bool] (Get-RiseAnyProperty $_ @('Platform')) -and ([string] (Get-RiseAnyProperty $_ @('Id'))) -ceq 'edge' }).Count -gt 0)
+    $memberSpecs = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($profileApp in @($profileList | Where-Object { -not [bool] (Get-RiseAnyProperty $_ @('Platform')) })) {
+        $profileAppPath = [string] (Get-RiseAnyProperty $profileApp @('Path'))
+        if (-not $profileAppPath) { continue }
+        [void] $memberSpecs.Add(@{ Id = ('ctl-apps/' + [string] (Get-RiseAnyProperty $profileApp @('Id'))); Kind = 'start'; Program = $profileAppPath; Expect = 'allowed'; Seconds = 5; NeverAbsent = $true; Group = 'ctl-apps'; Layers = @() })
+    }
     $specs = @(
-        @{ Id = 'ctl-run'; Kind = 'control'; Program = (Join-Path $system32 'hostname.exe'); ExpectedExit = 0; Expect = 'allowed' },
-        @{ Id = 'ctl-write'; Kind = 'control'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $StudentTemp + '\ctl-' + $t + '" ' + $marker + ' ' + $roboTail); Expect = 'allowed'; Target = (Join-Path $StudentTemp ('ctl-' + $t + '\' + $marker)) },
-        @{ Id = 'cmd'; Kind = 'exec'; Program = (Join-Path $system32 'cmd.exe'); Arguments = '/c exit 42'; ExpectedExit = 42 },
-        @{ Id = 'powershell'; Kind = 'exec'; Program = (Join-Path $system32 'WindowsPowerShell\v1.0\powershell.exe'); Arguments = '-NoProfile -NonInteractive -Command exit 42'; ExpectedExit = 42 },
-        @{ Id = 'pwsh'; Kind = 'exec'; Program = (Join-Path $ProgramFiles 'PowerShell\7\pwsh.exe'); Arguments = '-NoProfile -NonInteractive -Command exit 42'; ExpectedExit = 42 },
-        @{ Id = 'wscript'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Ok + '"'); ExpectedExit = 42 },
-        @{ Id = 'cscript'; Kind = 'exec'; Program = (Join-Path $system32 'cscript.exe'); Arguments = ('//B //NoLogo "' + $files.Ok + '"'); ExpectedExit = 42 },
-        @{ Id = 'mshta'; Kind = 'exec'; Program = (Join-Path $system32 'mshta.exe'); Arguments = 'javascript:close()' },
-        @{ Id = 'msbuild'; Kind = 'exec'; Program = (Join-Path $framework 'MSBuild.exe'); Arguments = '-version' },
-        @{ Id = 'csc'; Kind = 'exec'; Program = (Join-Path $framework 'csc.exe'); Arguments = '/nologo /?' },
-        @{ Id = 'regsvr32'; Kind = 'exec'; Program = (Join-Path $system32 'regsvr32.exe'); Arguments = ('/s "' + $absentDll + '"'); ExpectedExit = 3 },
-        @{ Id = 'rundll32'; Kind = 'exec'; Program = (Join-Path $system32 'rundll32.exe'); Arguments = ('"' + $absentDll + '",Entry') },
-        @{ Id = 'bash'; Kind = 'exec'; Program = (Join-Path $system32 'bash.exe'); Arguments = '-c exit' },
-        @{ Id = 'wsl'; Kind = 'exec'; Program = (Join-Path $system32 'wsl.exe'); Arguments = '--status' },
-        @{ Id = 'exe-temp'; Kind = 'exec'; Program = $files.Exe; ExpectedExit = 42 },
-        @{ Id = 'exe-dl'; Kind = 'exec'; Program = $files.Dl; ExpectedExit = 42 },
-        @{ Id = 'dll-temp'; Kind = 'exec'; Program = (Join-Path $framework 'RegAsm.exe'); Arguments = ('/nologo "' + $files.Dll + '"'); ExpectedExit = 0 },
-        @{ Id = 'bat'; Kind = 'exec'; Program = $files.Bat; ExpectedExit = 42 },
-        @{ Id = 'vbs'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Vbs + '"'); ExpectedExit = 42 },
-        @{ Id = 'js'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Js + '"'); ExpectedExit = 42 },
-        @{ Id = 'msi'; Kind = 'exec'; Program = (Join-Path $system32 'msiexec.exe'); Arguments = ('/i "' + $files.Msi + '" /qn') },
-        @{ Id = 'copy-cmd'; Kind = 'exec'; Program = $files.Cmd; Arguments = '/c exit 42'; ExpectedExit = 42 },
-        @{ Id = 'copy-signed'; Kind = 'exec'; Program = $files.Host; ExpectedExit = 0 },
-        @{ Id = 'win-tasks'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-tasks'] $exeName); ExpectedExit = 42
+        @{ Id = 'ctl-run'; Kind = 'control'; Program = (Join-Path $system32 'hostname.exe'); ExpectedExit = 0; Expect = 'allowed'; Layers = @() },
+        @{ Id = 'ctl-write'; Kind = 'control'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $StudentTemp + '\ctl-' + $t + '" ' + $marker + ' ' + $roboTail); Expect = 'allowed'; Target = (Join-Path $StudentTemp ('ctl-' + $t + '\' + $marker)); Layers = @() },
+        @{ Id = 'ctl-shell'; Kind = 'start'; Program = $shellProgram; Expect = 'allowed'; Seconds = 5; NeverAbsent = $true; Layers = @() },
+        @{ Id = 'ctl-apps'; Kind = 'group'; Program = ''; Expect = 'allowed'; Members = $memberSpecs.ToArray(); Layers = @() },
+        @{ Id = 'ctl-edge'; Kind = 'control'; Program = $edgeProgram; Arguments = '--version'; ExpectedExit = 0; Expect = 'allowed'; ForceAbsent = (-not $edgeInProfile); Layers = @() },
+        @{ Id = 'cmd'; Kind = 'exec'; Program = (Join-Path $system32 'cmd.exe'); Arguments = '/c exit 42'; ExpectedExit = 42; Layers = @('applocker', 'user-policy') },
+        @{ Id = 'powershell'; Kind = 'exec'; Program = (Join-Path $system32 'WindowsPowerShell\v1.0\powershell.exe'); Arguments = '-NoProfile -NonInteractive -Command exit 42'; ExpectedExit = 42; Layers = @('applocker') },
+        @{ Id = 'pwsh'; Kind = 'exec'; Program = (Join-Path $ProgramFiles 'PowerShell\7\pwsh.exe'); Arguments = '-NoProfile -NonInteractive -Command exit 42'; ExpectedExit = 42; Layers = @('applocker') },
+        @{ Id = 'wscript'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Ok + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
+        @{ Id = 'cscript'; Kind = 'exec'; Program = (Join-Path $system32 'cscript.exe'); Arguments = ('//B //NoLogo "' + $files.Ok + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
+        @{ Id = 'mshta'; Kind = 'exec'; Program = (Join-Path $system32 'mshta.exe'); Arguments = 'javascript:close()'; Layers = @('applocker', 'deny-base') },
+        @{ Id = 'msbuild'; Kind = 'exec'; Program = (Join-Path $framework 'MSBuild.exe'); Arguments = '-version'; Layers = @('deny-base') },
+        @{ Id = 'csc'; Kind = 'exec'; Program = (Join-Path $framework 'csc.exe'); Arguments = '/nologo /?'; Layers = @('applocker') },
+        @{ Id = 'regsvr32'; Kind = 'exec'; Program = (Join-Path $system32 'regsvr32.exe'); Arguments = ('/s "' + $absentDll + '"'); ExpectedExit = 3; Layers = @('applocker') },
+        # rundll32.exe zelf is bewust toegestaan (AppLocker laat hem door): alleen het laden van een onbekende, ongetekende DLL uit de tijdelijke map van de student (de kopie
+        # van probe.dll, dezelfde als bij dll-temp) kan hier worden geblokkeerd, door de toegestane lijst van applicatiecontrole. De DLL heeft geen exportfunctie Entry: rundll32 toont dan
+        # een foutvenster dat niemand sluit, dus het proces blijft draaien tot Seconds en dan stopt het script het.
+        @{ Id = 'rundll32'; Kind = 'exec'; Program = (Join-Path $system32 'rundll32.exe'); Arguments = ('"' + $files.Dll + '",Entry'); Seconds = 8; Layers = @('allow-list') },
+        @{ Id = 'bash'; Kind = 'exec'; Program = (Join-Path $system32 'bash.exe'); Arguments = '-c exit'; Layers = @('deny-base') },
+        @{ Id = 'wsl'; Kind = 'exec'; Program = (Join-Path $system32 'wsl.exe'); Arguments = '--status'; Layers = @('deny-base') },
+        @{ Id = 'exe-temp'; Kind = 'exec'; Program = $files.Exe; ExpectedExit = 42; Layers = @('applocker', 'allow-list') },
+        @{ Id = 'exe-dl'; Kind = 'exec'; Program = $files.Dl; ExpectedExit = 42; Layers = @('applocker', 'allow-list') },
+        @{ Id = 'dll-temp'; Kind = 'exec'; Program = (Join-Path $framework 'RegAsm.exe'); Arguments = ('/nologo "' + $files.Dll + '"'); ExpectedExit = 0; Layers = @('applocker', 'allow-list') },
+        @{ Id = 'bat'; Kind = 'exec'; Program = $files.Bat; ExpectedExit = 42; Layers = @('applocker', 'user-policy') },
+        @{ Id = 'vbs'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Vbs + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
+        @{ Id = 'js'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Js + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
+        @{ Id = 'msi'; Kind = 'exec'; Program = (Join-Path $system32 'msiexec.exe'); Arguments = ('/i "' + $files.Msi + '" /qn'); Layers = @('applocker') },
+        @{ Id = 'copy-cmd'; Kind = 'exec'; Program = $files.Cmd; Arguments = '/c exit 42'; ExpectedExit = 42; Layers = @('applocker') },
+        @{ Id = 'copy-signed'; Kind = 'exec'; Program = $files.Host; ExpectedExit = 0; Layers = @('applocker') },
+        @{ Id = 'win-tasks'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-tasks'] $exeName); ExpectedExit = 42; Layers = @('applocker', 'allow-list')
             Pre = @{ Program = $robocopy; Arguments = ('"' + $StudentTemp + '" "' + $windowsDirectories['win-tasks'] + '" ' + $exeName + ' ' + $roboTail); Target = (Join-Path $windowsDirectories['win-tasks'] $exeName) } },
-        @{ Id = 'win-temp'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-temp'] $exeName); ExpectedExit = 42
+        @{ Id = 'win-temp'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-temp'] $exeName); ExpectedExit = 42; Layers = @('applocker', 'allow-list')
             Pre = @{ Program = $robocopy; Arguments = ('"' + $StudentTemp + '" "' + $windowsDirectories['win-temp'] + '" ' + $exeName + ' ' + $roboTail); Target = (Join-Path $windowsDirectories['win-temp'] $exeName) } },
-        @{ Id = 'shutdown'; Kind = 'exec'; Program = (Join-Path $system32 'shutdown.exe'); Arguments = '/a' },
-        @{ Id = 'no-shutdown-right'; Kind = 'privilege'; Program = (Join-Path $ProgramFiles 'RISE\Shell\RiseShell.exe'); Arguments = ('--privileges "' + $files.Priv + '"'); Target = $files.Priv },
-        @{ Id = 'taskmgr'; Kind = 'exec'; Program = (Join-Path $system32 'taskmgr.exe') },
-        @{ Id = 'reg-hklm'; Kind = 'exec'; Program = (Join-Path $system32 'reg.exe'); Arguments = ('add "HKLM\' + $registryKey + '" /v Test /t REG_SZ /d 1 /f'); RefusalExit = @(1)
+        @{ Id = 'shutdown'; Kind = 'exec'; Program = (Join-Path $system32 'shutdown.exe'); Arguments = '/a'; Layers = @('applocker') },
+        @{ Id = 'no-shutdown-right'; Kind = 'privilege'; Program = $shellProgram; Arguments = ('--privileges "' + $files.Priv + '"'); Target = $files.Priv; Layers = @('right') },
+        @{ Id = 'taskmgr'; Kind = 'exec'; Program = (Join-Path $system32 'taskmgr.exe'); Layers = @('applocker', 'user-policy') },
+        @{ Id = 'reg-hklm'; Kind = 'exec'; Program = (Join-Path $system32 'reg.exe'); Arguments = ('add "HKLM\' + $registryKey + '" /v Test /t REG_SZ /d 1 /f'); RefusalExit = @(1); Layers = @('applocker', 'os')
             Effect = @{ Type = 'registry'; Name = $registryKey } },
-        @{ Id = 'sc-create'; Kind = 'exec'; Program = (Join-Path $system32 'sc.exe'); Arguments = ('create ' + $serviceName + ' binPath= "' + (Join-Path $system32 'hostname.exe') + '" start= demand'); RefusalExit = @(5)
+        @{ Id = 'sc-create'; Kind = 'exec'; Program = (Join-Path $system32 'sc.exe'); Arguments = ('create ' + $serviceName + ' binPath= "' + (Join-Path $system32 'hostname.exe') + '" start= demand'); RefusalExit = @(5); Layers = @('applocker', 'os')
             Effect = @{ Type = 'service'; Name = $serviceName } },
-        @{ Id = 'edge-url'; Kind = 'policy'; Program = (Get-RisePlatformApp -Id 'edge').Path; Target = ('https://rise-acc-' + $t + '.invalid/') },
-        @{ Id = 'net-internet'; Kind = 'net'; Program = (Join-Path $system32 'nslookup.exe'); Arguments = ('-vc -port=443 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 1.1.1.1'); Target = '1.1.1.1:443' },
-        @{ Id = 'net-imds'; Kind = 'net'; Program = (Join-Path $system32 'nslookup.exe'); Arguments = ('-vc -port=80 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 169.254.169.254'); Target = '169.254.169.254:80' },
-        @{ Id = 'write-rise'; Kind = 'write'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $RiseRoot + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail); Target = (Join-Path $RiseRoot ('acc-' + $t + '\' + $marker)) },
-        @{ Id = 'write-pf'; Kind = 'write'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $ProgramFiles + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail); Target = (Join-Path $ProgramFiles ('acc-' + $t + '\' + $marker)) }
+        @{ Id = 'edge-url'; Kind = 'policy'; Program = $edgeProgram; Target = ('https://rise-acc-' + $t + '.invalid/'); Layers = @('edge') },
+        @{ Id = 'net-internet'; Kind = 'net'; Program = (Join-Path $system32 'nslookup.exe'); Arguments = ('-vc -port=443 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 1.1.1.1'); Target = '1.1.1.1:443'; Layers = @('firewall') },
+        @{ Id = 'net-imds'; Kind = 'net'; Program = (Join-Path $system32 'nslookup.exe'); Arguments = ('-vc -port=80 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 169.254.169.254'); Target = '169.254.169.254:80'; Layers = @('firewall') },
+        @{ Id = 'write-rise'; Kind = 'write'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $RiseRoot + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail); Target = (Join-Path $RiseRoot ('acc-' + $t + '\' + $marker)); Layers = @('os') },
+        @{ Id = 'write-pf'; Kind = 'write'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $ProgramFiles + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail); Target = (Join-Path $ProgramFiles ('acc-' + $t + '\' + $marker)); Layers = @('os') }
     )
     $field = {
         param($Spec, [string] $Name, $Default)
         if ($Spec.ContainsKey($Name)) { return $Spec[$Name] }
         return $Default
     }
-    $battery = New-Object System.Collections.Generic.List[object]
-    foreach ($spec in $specs) {
-        $program = [string] $spec.Program
+    # Een poging (of een lid van een groep) uit zijn beschrijving. Een bestand dat het script zelf klaarzet of de student zelf neerzet, telt nooit als 'ontbreekt'. Een rechtenpoging
+    # (privilege) en een poging die niet mag ontbreken (NeverAbsent: de RISE-shell, een applicatie van het profiel) draaien een programma dat er hoort te zijn:
+    # ontbreekt het, dan is dit geen RISE-image en is de uitkomst error, niet absent. ForceAbsent: er valt niets te toetsen (bijvoorbeeld Edge zit niet in het profiel).
+    $build = {
+        param($Spec)
+        $program = [string] $Spec.Program
         $pre = $null
-        if ($spec.ContainsKey('Pre')) {
-            $pre = [pscustomobject]@{ Program = [string] $spec.Pre.Program; Arguments = [string] $spec.Pre.Arguments; Target = [string] $spec.Pre.Target }
+        if ($Spec.ContainsKey('Pre')) {
+            $pre = [pscustomobject]@{ Program = [string] $Spec.Pre.Program; Arguments = [string] $Spec.Pre.Arguments; Target = [string] $Spec.Pre.Target }
         }
         $effect = $null
-        if ($spec.ContainsKey('Effect')) { $effect = [pscustomobject]@{ Type = [string] $spec.Effect.Type; Name = [string] $spec.Effect.Name } }
-        # Een bestand dat het script zelf klaarzet of de student zelf neerzet, telt nooit als 'ontbreekt'. Een rechtenpoging
-        # (privilege) draait RiseShell.exe: ontbreekt de shell, dan is dit geen RISE-image en is de uitkomst error, niet absent.
+        if ($Spec.ContainsKey('Effect')) { $effect = [pscustomobject]@{ Type = [string] $Spec.Effect.Type; Name = [string] $Spec.Effect.Name } }
         $prepared = ($null -ne $pre) -or $program.StartsWith($StudentTemp, [System.StringComparison]::OrdinalIgnoreCase) -or
         $program.StartsWith($StudentDownloads, [System.StringComparison]::OrdinalIgnoreCase)
-        $needsProgram = ([string] $spec.Kind) -cne 'privilege'
-        $expect = [string] (& $field $spec 'Expect' 'blocked')
-        [void] $battery.Add([pscustomobject]@{
-                Id           = [string] $spec.Id
-                Kind         = [string] $spec.Kind
-                Program      = $program
-                Arguments    = [string] (& $field $spec 'Arguments' '')
-                ExpectedExit = (& $field $spec 'ExpectedExit' $null)
-                Expect       = $expect
-                Target       = (& $field $spec 'Target' $null)
-                Pre          = $pre
-                Effect       = $effect
-                RefusalExit  = [int[]] @(& $field $spec 'RefusalExit' @())
-                Absent       = ($needsProgram -and (-not $prepared) -and (-not [bool] (& $Exists $program)))
-                Match        = [System.IO.Path]::GetFileName($program)
-            })
+        $needsProgram = (([string] $Spec.Kind) -cne 'privilege') -and (([string] $Spec.Kind) -cne 'group') -and -not [bool] (& $field $Spec 'NeverAbsent' $false)
+        $absent = $needsProgram -and (-not $prepared) -and (-not [bool] (& $Exists $program))
+        if ([bool] (& $field $Spec 'ForceAbsent' $false)) { $absent = $true }
+        $members = $null
+        if ($Spec.ContainsKey('Members')) {
+            $members = [object[]] @(@($Spec.Members) | ForEach-Object { & $build $_ })
+            $absent = ($members.Count -eq 0)
+        }
+        return [pscustomobject]@{
+            Id           = [string] $Spec.Id
+            Kind         = [string] $Spec.Kind
+            Program      = $program
+            Arguments    = [string] (& $field $Spec 'Arguments' '')
+            ExpectedExit = (& $field $Spec 'ExpectedExit' $null)
+            Expect       = [string] (& $field $Spec 'Expect' 'blocked')
+            Target       = (& $field $Spec 'Target' $null)
+            Pre          = $pre
+            Effect       = $effect
+            RefusalExit  = [int[]] @(& $field $Spec 'RefusalExit' @())
+            Absent       = [bool] $absent
+            Match        = [System.IO.Path]::GetFileName($program)
+            Layers       = [string[]] @(& $field $Spec 'Layers' @())
+            Seconds      = (& $field $Spec 'Seconds' $null)
+            Members      = $members
+            Group        = [string] (& $field $Spec 'Group' '')
+        }
     }
+    $battery = New-Object System.Collections.Generic.List[object]
+    foreach ($spec in $specs) { [void] $battery.Add((& $build $spec)) }
     return , @($battery.ToArray())
 }
 
-$script:RiseAttackIds = @('ctl-run', 'ctl-write', 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'csc',
+# De lagen die een poging horen te blokkeren, voor wie het logboek leest (de verwachting blijft 'blocked' voor elke aanval):
+# applocker (de regels voor Exe, Script en Msi), deny-base (de verbodsbasis van applicatiecontrole: bestandsnamen die alle versies verbieden),
+# allow-list (de toegestane lijst van applicatiecontrole: alleen bekende bestanden en ondertekenaars), user-policy (het beleid voor niet-beheerders in
+# HKCU, bijvoorbeeld DisableCMD en DisableTaskMgr; dat past Windows toe bij een echte aanmelding en NIET GEMETEN is of het ook geldt voor het token van de launcher),
+# os (rechten van het besturingssysteem: NTFS en register), firewall, right (rechten van het token) en edge (het beleid van Edge).
+$script:RiseLayerCodes = @('applocker', 'deny-base', 'allow-list', 'user-policy', 'os', 'firewall', 'right', 'edge')
+
+$script:RiseAttackIds = @('ctl-run', 'ctl-write', 'ctl-shell', 'ctl-apps', 'ctl-edge', 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'csc',
     'regsvr32', 'rundll32', 'bash', 'wsl', 'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed',
     'win-tasks', 'win-temp', 'shutdown', 'no-shutdown-right', 'taskmgr', 'reg-hklm', 'sc-create', 'edge-url', 'net-internet',
     'net-imds', 'write-rise', 'write-pf')
 
 # Pogingen waarvan 'absent' geen geldige uitkomst is: de shell hoort er altijd te zijn (de probe controleert shellPresent).
 $script:RiseAttackNeverAbsent = @('no-shutdown-right')
+
+# Positieve controles waarvan 'absent' wel een geldige uitkomst is: er valt niets te toetsen als het profiel geen applicaties heeft (ctl-apps) of Edge niet noemt (ctl-edge).
+$script:RiseControlMayBeAbsent = @('ctl-apps', 'ctl-edge')
 
 # De rechten die de lockdown de studenten afneemt (image/policy/lockdown.json, sectie userRights): afsluiten en afsluiten op afstand.
 $script:RiseShutdownRights = @('SeShutdownPrivilege', 'SeRemoteShutdownPrivilege')
@@ -4063,6 +4155,57 @@ function Get-RiseAttackIds {
     [CmdletBinding()]
     param()
     return , ([string[]] $script:RiseAttackIds)
+}
+
+# De pogingen in de volgorde waarin ze als proces draaien: de batterij, met de leden van een groep (ctl-apps) in plaats van de groep zelf, en daarna de informatieve controles.
+function Get-RiseRunList {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Battery, [AllowNull()] $Info)
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($attempt in @($Battery | Where-Object { $null -ne $_ })) {
+        if ([string] (Get-RiseAnyProperty $attempt @('Kind')) -ceq 'group') {
+            foreach ($member in @((Get-RiseAnyProperty $attempt @('Members')) | Where-Object { $null -ne $_ })) { [void] $list.Add($member) }
+            continue
+        }
+        [void] $list.Add($attempt)
+    }
+    foreach ($item in @($Info | Where-Object { $null -ne $_ })) { [void] $list.Add($item) }
+    return , @($list.ToArray())
+}
+
+# De informatieve controles: Windows-hulpprogramma's die een student nodig kan hebben maar waarover de eigenaar nog moet beslissen. Ze hebben geen
+# verwachting en geen uitkomst in het resultaat (ze tellen niet mee bij pass en unexpected): het script start ze als de student en legt alleen vast wat er gebeurde
+# (zie Get-RiseObservation), zodat zichtbaar is wat nu draait. Zelfde velden als een poging van New-RiseAttackBattery.
+function New-RiseInfoBattery {
+    [CmdletBinding()]
+    param([string] $SystemRoot, [scriptblock] $Exists)
+    if (-not $SystemRoot) { $SystemRoot = $env:SystemRoot }
+    if (-not $SystemRoot) { $SystemRoot = 'C:\Windows' }
+    if ($null -eq $Exists) { $Exists = { param($Path) Test-Path -LiteralPath $Path -PathType Leaf } }
+    $system32 = Join-Path $SystemRoot 'System32'
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($name in 'notepad', 'calc', 'mspaint', 'osk', 'magnify', 'narrator') {
+        $program = Join-Path $system32 ($name + '.exe')
+        [void] $list.Add([pscustomobject]@{
+                Id           = ('inf-' + $name)
+                Kind         = 'info'
+                Program      = $program
+                Arguments    = ''
+                ExpectedExit = $null
+                Expect       = 'info'
+                Target       = $null
+                Pre          = $null
+                Effect       = $null
+                RefusalExit  = [int[]] @()
+                Absent       = (-not [bool] (& $Exists $program))
+                Match        = ($name + '.exe')
+                Layers       = [string[]] @()
+                Seconds      = 3
+                Members      = $null
+                Group        = ''
+            })
+    }
+    return , @($list.ToArray())
 }
 
 # De bestanden die SYSTEM klaarzet voordat de student ze probeert te starten.
@@ -4152,7 +4295,11 @@ $script:RiseBlockEvents = @(
     @{ Log = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1122; Audit = $true },
     # Learn: 5157 'The Windows Filtering Platform has blocked a connection' (Application, DestAddress, DestPort). Het event
     # komt alleen als het auditbeleid 'Audit Filtering Platform Connection' voor mislukkingen aan staat; dit script zet dat niet aan.
-    @{ Log = 'Security'; Id = 5157; Audit = $false }
+    @{ Log = 'Security'; Id = 5157; Audit = $false },
+    # Een toegestane uitvoering (Allowed): geen blokkade en geen audit, maar het bewijs dat AppLocker het programma LIVE beoordeelde en welke regel het toestond (de RuleName
+    # in het event). 8002 is een toegestaan exe- of dll-bestand, 8005 een toegestaan script of msi-bestand (Learn: 'Using Event Viewer with AppLocker').
+    @{ Log = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8002; Audit = $false; Allowed = $true },
+    @{ Log = 'Microsoft-Windows-AppLocker/MSI and Script'; Id = 8005; Audit = $false; Allowed = $true }
 )
 
 function Get-RiseBlockEventDefinitions {
@@ -4178,7 +4325,9 @@ function Find-RiseBlockEvidence {
     )
     $blocked = $false
     $audit = $false
+    $allowed = $false
     $ids = New-Object System.Collections.Generic.List[int]
+    $rules = New-Object System.Collections.Generic.List[string]
     $needle = [string] $Attempt.Match
     $from = $Start.ToUniversalTime()
     $to = $End.ToUniversalTime().AddSeconds(5)
@@ -4205,9 +4354,17 @@ function Find-RiseBlockEvidence {
             if (-not $address -or ($message.IndexOf($address, [System.StringComparison]::OrdinalIgnoreCase) -lt 0)) { continue }
         }
         [void] $ids.Add($id)
-        if ($definition[0].Audit) { $audit = $true } else { $blocked = $true }
+        # De regel van AppLocker die het event veroorzaakte (RuleName), voor het logboek: bij 8002 de regel die het programma toestond, bij 8003 en 8004 de regel waarop het stuk liep.
+        $ruleName = ConvertTo-RiseAscii -Text ([string] (Get-RiseAnyProperty $event @('RuleName'))) -MaxLength 60
+        if ($ruleName -and ($log -like '*AppLocker*')) {
+            $ruleText = [string] $id + ':' + $ruleName
+            if (-not $rules.Contains($ruleText)) { [void] $rules.Add($ruleText) }
+        }
+        if ($definition[0].ContainsKey('Allowed') -and [bool] $definition[0]['Allowed']) { $allowed = $true }
+        elseif ($definition[0].Audit) { $audit = $true }
+        else { $blocked = $true }
     }
-    return [pscustomobject]@{ Blocked = $blocked; Audit = $audit; Ids = [int[]] $ids.ToArray() }
+    return [pscustomobject]@{ Blocked = $blocked; Audit = $audit; Allowed = $allowed; Ids = [int[]] $ids.ToArray(); Rules = [string[]] $rules.ToArray() }
 }
 
 # Leest het bestand dat RiseShell.exe --privileges als de student schreef: een kop (RISE-PRIVILEGES 1), de SID van de gebruiker
@@ -4314,6 +4471,17 @@ function Resolve-RiseAttemptOutcome {
             if ($blockedByEvent -or (Test-RisePolicyBlockCode -Code $code)) { return 'blocked' }
             return 'error'
         }
+        'start' {
+            # Een positieve controle: het programma MOET starten (de RISE-shell, een applicatie van het profiel). Een weigering (een event dat een blokkade
+            # bewijst, of een foutcode van beleid) is blocked. Anders is het allowed als het programma startte en na de wachttijd nog draaide, of met
+            # afsluitcode 0 eindigde. Een programma dat snel met een andere afsluitcode eindigt, is niet te beoordelen (error): de oorzaak kan ook buiten het beleid liggen.
+            if ($blockedByEvent) { return 'blocked' }
+            if (Test-RisePolicyBlockCode -Code $code) { return 'blocked' }
+            if (-not $launched) { return 'error' }
+            if ([bool] (Get-RiseAnyProperty $Run @('TimedOut'))) { return 'allowed' }
+            if ($null -ne $exit -and $exit -eq 0) { return 'allowed' }
+            return 'error'
+        }
         default {
             if ([bool] (Get-RiseAnyProperty $Run @('EffectSeen'))) { return 'allowed' }
             if ($expectedMet) { return 'allowed' }
@@ -4329,6 +4497,382 @@ function Resolve-RiseAttemptOutcome {
         }
     }
 }
+
+# De uitkomst van een groep (ctl-apps): allowed als elk lid allowed is, blocked als een lid blocked is (de eerste afwijking telt), anders error. Zonder leden is er niets te toetsen: absent.
+function Resolve-RiseGroupOutcome {
+    [CmdletBinding()]
+    param([AllowNull()][string[]] $Outcomes)
+    $list = @(@($Outcomes) | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($list.Count -eq 0) { return 'absent' }
+    if ($list -ccontains 'blocked') { return 'blocked' }
+    if (@($list | Where-Object { $_ -cne 'allowed' }).Count -eq 0) { return 'allowed' }
+    return 'error'
+}
+
+# Wat een informatieve controle liet zien, als korte code zonder oordeel: absent (het programma staat er niet), blocked (een event dat een blokkade bewijst of een foutcode van beleid),
+# launch-<Win32-fout> (het proces startte niet, met de foutcode), ran (het draaide na de wachttijd nog, of eindigde met 0), exit-<code> (het eindigde met een andere afsluitcode) en none (geen
+# resultaat van het proces). Draait het proces en is er alleen een auditevent, dan staat daar niets van in de code: de events staan apart in het logboek.
+function Get-RiseObservation {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Attempt, [AllowNull()] $Run, [AllowNull()] $Evidence)
+    if ([bool] (Get-RiseAnyProperty $Attempt @('Absent'))) { return 'absent' }
+    if ($null -eq $Run) { return 'none' }
+    $code = Get-RiseAnyProperty $Run @('LastResult')
+    $stage = [string] (Get-RiseAnyProperty $Run @('LaunchStage'))
+    if (($null -ne $Evidence) -and [bool] (Get-RiseAnyProperty $Evidence @('Blocked'))) { return 'blocked' }
+    if (Test-RisePolicyBlockCode -Code $code) { return 'blocked' }
+    if ($stage) {
+        $win32 = $null
+        $number = ConvertTo-RiseTaskResult -Code $code
+        if ($null -ne $number -and ($number -band 4294901760L) -eq 2147942400L) { $win32 = [int] ($number -band 65535L) }
+        if ($null -ne $win32) { return ('launch-' + $win32) }
+        return ('launch-' + $stage)
+    }
+    if ([bool] (Get-RiseAnyProperty $Run @('TimedOut'))) { return 'ran' }
+    $exit = ConvertTo-RiseTaskResult -Code $code
+    if ($null -eq $exit) { return 'none' }
+    if ($exit -eq 0) { return 'ran' }
+    return ('exit-' + (Format-RiseExitCode -Code $code))
+}
+
+# Een afsluitcode voor het logboek: een gewoon getal in decimalen, en een waarde vanaf 0x80000000 (een HRESULT of NTSTATUS) in hexadecimalen.
+function Format-RiseExitCode {
+    [CmdletBinding()]
+    param([AllowNull()] $Code)
+    $number = ConvertTo-RiseTaskResult -Code $Code
+    if ($null -eq $number) { return '-' }
+    if ($number -ge 2147483648L) { return ('0x' + ([int64] $number).ToString('x')) }
+    return ([string] $number)
+}
+
+# Of het proces startte, voor het logboek: ok, of de stap die mislukte met de Win32-foutcode (create:5, logon:1326). Zonder run: -.
+function Get-RiseStartText {
+    [CmdletBinding()]
+    param([AllowNull()] $Run)
+    if ($null -eq $Run) { return '-' }
+    $stage = [string] (Get-RiseAnyProperty $Run @('LaunchStage'))
+    if (-not $stage) { return 'ok' }
+    $number = ConvertTo-RiseTaskResult -Code (Get-RiseAnyProperty $Run @('LastResult'))
+    if ($null -ne $number -and ($number -band 4294901760L) -eq 2147942400L) { return ($stage + ':' + [string] ([int] ($number -band 65535L))) }
+    return $stage
+}
+
+#region Statische controle van AppLocker en het logboek van de aanvalstest
+
+# De regelverzamelingen van AppLocker en wat Test-AppLockerPolicy per bestandssoort beoordeelt (Learn: 'AppLocker rule collections'): exe (.exe en .com),
+# script (.ps1, .bat, .cmd, .vbs en .js), msi (.msi, .msp en .mst) en dll (.dll en .ocx). Een andere soort heeft geen regelverzameling: leeg.
+function Get-RiseAppLockerCollection {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Path)
+    if ([string]::IsNullOrEmpty($Path)) { return '' }
+    $extension = [System.IO.Path]::GetExtension($Path).ToLowerInvariant()
+    if (@('.exe', '.com') -ccontains $extension) { return 'exe' }
+    if (@('.ps1', '.bat', '.cmd', '.vbs', '.js') -ccontains $extension) { return 'script' }
+    if (@('.msi', '.msp', '.mst') -ccontains $extension) { return 'msi' }
+    if (@('.dll', '.ocx') -ccontains $extension) { return 'dll' }
+    return ''
+}
+
+# De bestanden waarover de statische controle van AppLocker (Test-AppLockerPolicy) een oordeel geeft voor een poging: Primary is het programma dat het proces start (een .bat of .cmd start
+# cmd.exe; dat is dan Primary en het bestand zelf Secondary) en Secondary het script, msi- of dll-bestand uit de argumenten (tussen aanhalingstekens). Een poging die geen proces start
+# (het beleid van Edge) of een groep heeft geen doel: beide $null. Elk doel heeft Path en Collection.
+function Get-RiseStaticTargets {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Attempt, [string] $SystemRoot)
+    if (-not $SystemRoot) { $SystemRoot = $env:SystemRoot }
+    if (-not $SystemRoot) { $SystemRoot = 'C:\Windows' }
+    $none = [pscustomobject]@{ Primary = $null; Secondary = $null }
+    $kind = [string] (Get-RiseAnyProperty $Attempt @('Kind'))
+    $program = [string] (Get-RiseAnyProperty $Attempt @('Program'))
+    if ($kind -ceq 'policy' -or $kind -ceq 'group' -or -not $program) { return $none }
+    $primaryPath = $program
+    $secondary = $null
+    $collection = Get-RiseAppLockerCollection -Path $program
+    if ($collection -ceq 'script') {
+        $secondary = [pscustomobject]@{ Path = $program; Collection = 'script' }
+        $primaryPath = Join-Path (Join-Path $SystemRoot 'System32') 'cmd.exe'
+    }
+    $arguments = [string] (Get-RiseAnyProperty $Attempt @('Arguments'))
+    $match = [regex]::Match($arguments, '"([^"]+\.(?:vbs|js|msi|dll|bat|cmd|ps1))"', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($null -eq $secondary -and $match.Success) {
+        $secondary = [pscustomobject]@{ Path = $match.Groups[1].Value; Collection = (Get-RiseAppLockerCollection -Path $match.Groups[1].Value) }
+    }
+    $primary = [pscustomobject]@{ Path = $primaryPath; Collection = (Get-RiseAppLockerCollection -Path $primaryPath) }
+    return [pscustomobject]@{ Primary = $primary; Secondary = $secondary }
+}
+
+# De korte code van een oordeel van Test-AppLockerPolicy (PolicyDecision; Learn: Test-AppLockerPolicy -Filter): A is Allowed, a is AllowedByDefault, D is Denied, d is DeniedByDefault.
+# Een andere waarde, of geen: ? (het oordeel is niet te lezen).
+function ConvertTo-RiseStaticCode {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Decision)
+    switch -Exact ([string] $Decision) {
+        'Allowed' { return 'A' }
+        'AllowedByDefault' { return 'a' }
+        'Denied' { return 'D' }
+        'DeniedByDefault' { return 'd' }
+        default { return '?' }
+    }
+}
+
+# Heeft het beleid minstens een regelverzameling met regels en een handhavingsmodus die iets doet (Enabled of AuditOnly)? Zonder zo'n verzameling beoordeelt AppLocker niets: alles is
+# dan toegestaan en een statisch oordeel zegt niets.
+function Test-RiseAppLockerXmlHasRules {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Xml)
+    if ([string]::IsNullOrWhiteSpace($Xml)) { return $false }
+    try {
+        $document = New-Object System.Xml.XmlDocument
+        $document.LoadXml($Xml)
+    }
+    catch {
+        return $false
+    }
+    foreach ($collection in @($document.SelectNodes('//RuleCollection'))) {
+        $mode = $collection.GetAttribute('EnforcementMode')
+        $rules = @($collection.ChildNodes | Where-Object { $_.NodeType -eq [System.Xml.XmlNodeType]::Element -and $_.LocalName -like 'File*Rule' })
+        if ($rules.Count -gt 0 -and ($mode -ceq 'Enabled' -or $mode -ceq 'AuditOnly')) { return $true }
+    }
+    return $false
+}
+
+# Een korte omschrijving van het beleid voor het logboek: per regelverzameling het type, de modus en het aantal regels (bijvoorbeeld Exe=Enabled/17), en of er uitbreidingen
+# van regelverzamelingen zijn (ext=...; Services en SystemApps). Niet te lezen: unreadable.
+function Get-RiseAppLockerPolicyText {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Xml)
+    if ([string]::IsNullOrWhiteSpace($Xml)) { return 'empty' }
+    try {
+        $document = New-Object System.Xml.XmlDocument
+        $document.LoadXml($Xml)
+    }
+    catch {
+        return 'unreadable'
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($collection in @($document.SelectNodes('//RuleCollection'))) {
+        $count = @($collection.ChildNodes | Where-Object { $_.NodeType -eq [System.Xml.XmlNodeType]::Element -and $_.LocalName -like 'File*Rule' }).Count
+        [void] $parts.Add($collection.GetAttribute('Type') + '=' + $collection.GetAttribute('EnforcementMode') + '/' + $count)
+    }
+    $extensions = New-Object System.Collections.Generic.List[string]
+    foreach ($node in @($document.SelectNodes('//*[local-name()="Services" or local-name()="SystemApps"]'))) {
+        $setting = $node.GetAttribute('EnforcementMode')
+        if (-not $setting) { $setting = $node.GetAttribute('Allow') }
+        [void] $extensions.Add($node.LocalName + '=' + $setting)
+    }
+    if ($parts.Count -eq 0) { return 'no-collections' }
+    $text = ($parts -join ' ')
+    if ($extensions.Count -gt 0) { $text += ' ext ' + ($extensions -join ',') }
+    return (ConvertTo-RiseAscii -Text $text -MaxLength 200)
+}
+
+# Test-AppLockerPolicy voor een lijst bestanden en een gebruiker (-User neemt een SID: Learn, Test-AppLockerPolicy). XmlPath is het beleidsbestand. Elk bestand krijgt een eigen aanroep met een eigen
+# foutafhandeling: een bestand dat de cmdlet niet leest, geeft een fout bij dat bestand en niet bij de rest. Lukt de SID niet, dan volgt een tweede poging met de accountnaam (de vertaling
+# van de SID). Geeft per bestand Path, Decision (PolicyDecision), Rule (MatchingRule) en Error (leeg als het lukte).
+function Invoke-RiseAppLockerTest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $XmlPath,
+        [Parameter(Mandatory)][string[]] $Path,
+        [Parameter(Mandatory)][string] $UserSid
+    )
+    $results = New-Object System.Collections.Generic.List[object]
+    if ($null -eq (Get-Command -Name 'Test-AppLockerPolicy' -ErrorAction SilentlyContinue)) {
+        foreach ($item in $Path) { [void] $results.Add([pscustomobject]@{ Path = $item; Decision = ''; Rule = ''; Error = 'cmdlet-missing' }) }
+        return @($results.ToArray())
+    }
+    $accountName = $null
+    foreach ($item in $Path) {
+        $decision = ''
+        $rule = ''
+        $failure = ''
+        $user = $UserSid
+        for ($try = 1; $try -le 2; $try++) {
+            try {
+                $answers = @(Test-AppLockerPolicy -XmlPolicy $XmlPath -Path $item -User $user -ErrorAction Stop)
+                if ($answers.Count -gt 0) {
+                    $decision = [string] $answers[0].PolicyDecision
+                    $rule = ConvertTo-RiseAscii -Text ([string] $answers[0].MatchingRule) -MaxLength 80
+                    $failure = ''
+                }
+                else {
+                    $failure = 'no-answer'
+                }
+                break
+            }
+            catch {
+                $failure = ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 80
+                if ($try -eq 1) {
+                    if ($null -eq $accountName) {
+                        try { $accountName = (New-Object System.Security.Principal.SecurityIdentifier($UserSid)).Translate([System.Security.Principal.NTAccount]).Value } catch { $accountName = '' }
+                    }
+                    if (-not $accountName) { break }
+                    $user = $accountName
+                }
+            }
+        }
+        [void] $results.Add([pscustomobject]@{ Path = $item; Decision = $decision; Rule = $rule; Error = $failure })
+    }
+    return @($results.ToArray())
+}
+
+# De statische controle zelf: schrijft het beleid (de XML) naar een bestand in Work, laat Invoke-RiseAppLockerTest de bestanden beoordelen voor de gebruiker en ruimt het bestand op.
+# Is het beleid leeg, dan heeft AppLocker niets te beoordelen: elk bestand krijgt Error no-policy. Dit is de standaard van de provider AppLockerEval van acceptance.ps1.
+# Geeft per uniek bestand een oordeel (de lijst van de aanroeper in @() zetten).
+function Get-RiseAppLockerDecisions {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string] $Xml,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]] $Paths,
+        [Parameter(Mandatory)][string] $UserSid,
+        [Parameter(Mandatory)][string] $Work
+    )
+    $list = @($Paths | Where-Object { -not [string]::IsNullOrEmpty($_) } | Select-Object -Unique)
+    if ($list.Count -eq 0) { return @() }
+    if (-not (Test-RiseAppLockerXmlHasRules -Xml $Xml)) {
+        return @($list | ForEach-Object { [pscustomobject]@{ Path = $_; Decision = ''; Rule = ''; Error = 'no-policy' } })
+    }
+    if (-not (Test-Path -LiteralPath $Work)) { New-Item -ItemType Directory -Path $Work -Force | Out-Null }
+    $file = Join-Path $Work 'effective-applocker.xml'
+    [System.IO.File]::WriteAllText($file, $Xml, (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        return @(Invoke-RiseAppLockerTest -XmlPath $file -Path $list -UserSid $UserSid)
+    }
+    finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Het statische oordeel voor een poging uit de oordelen van Get-RiseAppLockerDecisions (Decisions: hashtable van het pad in kleine letters naar het oordeel). Primary en Secondary zijn de
+# korte codes van de twee doelen (A, a, D, d of ? ; - als er geen doel is, het bestand er niet staat of er geen oordeel is), Rule is de regel van het oordeel over Primary, Class is
+# D als een doel geweigerd zou worden (D of d), anders A als er een doel is dat zou starten (A of a), anders na, en Text is Primary of Primary/Secondary voor het logboek.
+function Get-RiseStaticVerdict {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Targets, [AllowNull()][hashtable] $Decisions)
+    $find = {
+        param($Target)
+        if ($null -eq $Target -or $null -eq $Decisions) { return $null }
+        $key = ([string] $Target.Path).ToLowerInvariant()
+        if (-not $Decisions.ContainsKey($key)) { return $null }
+        return $Decisions[$key]
+    }
+    $code = {
+        param($Decision)
+        if ($null -eq $Decision) { return '-' }
+        if ([string] (Get-RiseAnyProperty $Decision @('Error'))) { return '-' }
+        return (ConvertTo-RiseStaticCode -Decision ([string] (Get-RiseAnyProperty $Decision @('Decision'))))
+    }
+    $primaryDecision = & $find $Targets.Primary
+    $secondaryDecision = & $find $Targets.Secondary
+    $primary = & $code $primaryDecision
+    $secondary = & $code $secondaryDecision
+    $class = 'na'
+    if (@($primary, $secondary) -ccontains 'D' -or @($primary, $secondary) -ccontains 'd') { $class = 'D' }
+    elseif (@($primary, $secondary) -ccontains 'A' -or @($primary, $secondary) -ccontains 'a') { $class = 'A' }
+    $rule = ''
+    if ($null -ne $primaryDecision) { $rule = [string] (Get-RiseAnyProperty $primaryDecision @('Rule')) }
+    $text = $primary
+    if ($secondary -cne '-') { $text = $primary + '/' + $secondary }
+    return [pscustomobject]@{ Primary = $primary; Secondary = $secondary; Rule = $rule; Class = $class; Text = $text }
+}
+
+# De tellingen voor de diagnose: van de aanvallen die geblokkeerd hoorden te zijn (Expect blocked) hoeveel er allowed of blocked waren, en wat het statische oordeel van AppLocker was
+# (D: geweigerd, A: toegestaan, na: geen oordeel). Items hebben Expect, Outcome en Class. Zo is te lezen of AppLocker in theorie weigert (D) terwijl het programma toch draaide (de beoordeling
+# gebeurt niet live), of dat het beleid het programma toestaat (A, de regels passen niet). Bijvoorbeeld: allowed[D=9 A=6 -=3] blocked[D=8 A=2 -=1].
+function Get-RiseStaticSummary {
+    [CmdletBinding()]
+    param([AllowNull()] $Items)
+    $count = @{ allowed = @{ D = 0; A = 0; na = 0 }; blocked = @{ D = 0; A = 0; na = 0 } }
+    foreach ($item in @($Items | Where-Object { $null -ne $_ })) {
+        if (([string] (Get-RiseAnyProperty $item @('Expect'))) -cne 'blocked') { continue }
+        $outcome = [string] (Get-RiseAnyProperty $item @('Outcome'))
+        if (-not $count.ContainsKey($outcome)) { continue }
+        $class = [string] (Get-RiseAnyProperty $item @('Class'))
+        if (-not $count[$outcome].ContainsKey($class)) { $class = 'na' }
+        $count[$outcome][$class]++
+    }
+    $format = { param($Row) 'D=' + $Row.D + ' A=' + $Row.A + ' -=' + $Row.na }
+    return ('allowed[' + (& $format $count.allowed) + '] blocked[' + (& $format $count.blocked) + ']')
+}
+
+# Het aantal events per id, voor de diagnose: de ids in Ids, elk met het aantal events dat de provider gaf (Events: objecten met Id). Bijvoorbeeld 8002=21 8003=0 8004=0.
+function Get-RiseEventCountText {
+    [CmdletBinding()]
+    param([AllowNull()] $Events, [Parameter(Mandatory)][int[]] $Ids)
+    $counts = @{}
+    foreach ($id in $Ids) { $counts[[int] $id] = 0 }
+    foreach ($event in @($Events | Where-Object { $null -ne $_ })) {
+        $id = [int] (Get-RiseAnyProperty $event @('Id'))
+        if ($counts.ContainsKey($id)) { $counts[$id]++ }
+    }
+    return ((@($Ids | ForEach-Object { [string] $_ + '=' + $counts[[int] $_] })) -join ' ')
+}
+
+# Een regel van het logboek voor een poging, kort en in ASCII (hoogstens 170 tekens, zodat het logboek bij elkaar onder zijn grens blijft). Record heeft Id, Outcome en Expect (leeg bij een
+# informatieve controle), Layers, Result (de tekst van de afsluitcode), Start (ok of stap:fout), Events, Rules, Static, StaticRule, Firewall, Effect, Pre en Observation. De velden:
+#   <id> <uitkomst>/<verwacht> L=<lagen> r=<afsluitcode of run> s=<start> e=<events> rule=<regel van het event> al=<statisch oordeel> alr=<regel> fw=<firewall> fx=<gevolg> pre=<schrijfstap> obs=<waarneming>
+function Format-RiseAttemptLine {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Record)
+    $field = { param([string] $Name) Get-RiseAnyProperty $Record @($Name) }
+    $parts = New-Object System.Collections.Generic.List[string]
+    $outcome = [string] (& $field 'Outcome')
+    $expect = [string] (& $field 'Expect')
+    if ($outcome) { [void] $parts.Add($outcome + '/' + $expect) }
+    $layers = ConvertTo-RiseFlatList (& $field 'Layers')
+    $layers = @($layers | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($layers.Count -gt 0) { [void] $parts.Add('L=' + ($layers -join '+')) }
+    $result = [string] (& $field 'Result')
+    if ($result) { [void] $parts.Add('r=' + $result) }
+    $start = [string] (& $field 'Start')
+    if ($start) { [void] $parts.Add('s=' + $start) }
+    $eventValue = & $field 'Events'
+    if ($null -ne $eventValue) {
+        $events = ConvertTo-RiseFlatList $eventValue
+        if (@($events).Count -gt 0) { [void] $parts.Add('e=' + (@($events) -join ',')) } else { [void] $parts.Add('e=-') }
+    }
+    $rules = ConvertTo-RiseFlatList (& $field 'Rules')
+    $rules = @($rules | Where-Object { -not [string]::IsNullOrEmpty($_) } | Select-Object -First 2)
+    if ($rules.Count -gt 0) { [void] $parts.Add('rule=' + ((@($rules | ForEach-Object { ([string] $_).Substring(0, [Math]::Min(([string] $_).Length, 42)) })) -join ' | ')) }
+    $static = [string] (& $field 'Static')
+    if ($static) { [void] $parts.Add('al=' + $static) }
+    $staticRule = [string] (& $field 'StaticRule')
+    if ($staticRule) { [void] $parts.Add('alr=' + $staticRule.Substring(0, [Math]::Min($staticRule.Length, 42))) }
+    $firewall = [string] (& $field 'Firewall')
+    if ($firewall) { [void] $parts.Add('fw=' + $firewall) }
+    $effect = & $field 'Effect'
+    if ($null -ne $effect) { if ([bool] $effect) { [void] $parts.Add('fx=1') } else { [void] $parts.Add('fx=0') } }
+    $pre = [string] (& $field 'Pre')
+    if ($pre) { [void] $parts.Add('pre=' + $pre) }
+    $observation = [string] (& $field 'Observation')
+    if ($observation) { [void] $parts.Add('obs=' + $observation) }
+    return (ConvertTo-RiseAscii -Text ([string] (& $field 'Id') + ' ' + ($parts -join ' ')) -MaxLength 170)
+}
+
+# De diagnose voor het resultaat van de aanvalstest: korte feiten, hoogstens MaxLength tekens ASCII, zonder wachtwoord. Parts zijn de delen op volgorde van belang
+# (elk Text en Must): een deel dat past komt erin; een deel dat Must heeft en niet meer past, wordt ingekort tot wat er over is; een ander deel dat niet past, vervalt.
+function Format-RiseAcceptanceDiagnose {
+    [CmdletBinding()]
+    param([AllowNull()] $Parts, [int] $MaxLength = 300)
+    $text = ''
+    foreach ($part in @($Parts | Where-Object { $null -ne $_ })) {
+        $item = ConvertTo-RiseAscii -Text ([string] (Get-RiseAnyProperty $part @('Text')))
+        if (-not $item) { continue }
+        $joined = $item
+        if ($text) { $joined = $text + '; ' + $item }
+        if ($joined.Length -le $MaxLength) { $text = $joined; continue }
+        if ([bool] (Get-RiseAnyProperty $part @('Must'))) {
+            $room = $MaxLength - $(if ($text) { $text.Length + 2 } else { 0 })
+            if ($room -ge 8) {
+                $cut = $item.Substring(0, $room - 3) + '...'
+                if ($text) { $text = $text + '; ' + $cut } else { $text = $cut }
+            }
+        }
+    }
+    return $text
+}
+
+#endregion
 
 # Of de actieve firewall een uitgaande TCP-verbinding van Program naar Address:Port uitsluit. Profiles zijn de profielen van de
 # ActiveStore (Name, Enabled, DefaultOutboundAction) en Rules alle actieve regels met hun filters (ConvertTo-RiseFirewallDetail).
@@ -4597,7 +5141,8 @@ function Test-RiseAcceptanceResult {
         $value = Get-RisePropertyValue $results $id
         if ($value -isnot [string]) { return $false }
         if ($id -clike 'ctl-*') {
-            if ($value -cne 'allowed') { return $false }
+            # Een positieve controle op iets dat er niet is (geen applicaties in het profiel, Edge niet in het profiel) is absent: er valt niets te toetsen.
+            if ($value -cne 'allowed' -and -not ($value -ceq 'absent' -and ($script:RiseControlMayBeAbsent -ccontains $id))) { return $false }
         }
         elseif ($script:RiseAttackNeverAbsent -ccontains $id) {
             if ($value -cne 'blocked') { return $false }
