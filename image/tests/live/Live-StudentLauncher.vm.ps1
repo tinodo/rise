@@ -87,7 +87,7 @@ $measureTemplate = @'
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $out = '@@OUT@@'
-function W {
+function Write-OutLine {
     param([string] $Text)
     $line = [string] ($Text -replace '[^\x20-\x7E]', '?')
     for ($attempt = 1; $attempt -le 5; $attempt++) {
@@ -95,13 +95,13 @@ function W {
         catch [System.IO.IOException] { if ($attempt -ge 5) { throw }; Start-Sleep -Milliseconds 100 }
     }
 }
-function R {
+function Write-Fact {
     param([string] $Key, $Value)
-    W ('RESULT ' + $Key + '=' + ([string] $Value -replace '\s+', ' '))
+    Write-OutLine ('RESULT ' + $Key + '=' + ([string] $Value -replace '\s+', ' '))
 }
-function M {
+function Write-Meting {
     param([string] $Text)
-    W ('METING: ' + $Text)
+    Write-OutLine ('METING: ' + $Text)
 }
 function New-Secret {
     $sets = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#%+=?@_')
@@ -131,15 +131,15 @@ function Wait-Ready {
 function Invoke-Step {
     param([string] $Step, [string] $Program, [string] $Arguments = '')
     $summary = Start-RiseStudentProcess -Name $Step -Program $Program -Arguments $Arguments -User $script:UserName -Password $script:Secret
-    R ($Step + '.started') $summary.Started
-    R ($Step + '.stage') $summary.Stage
-    R ($Step + '.error') $summary.Error
-    M ($Step + ': ' + $summary.Note)
+    Write-Fact ($Step + '.started') $summary.Started
+    Write-Fact ($Step + '.stage') $summary.Stage
+    Write-Fact ($Step + '.error') $summary.Error
+    Write-Meting ($Step + ': ' + $summary.Note)
     $info = Wait-Ready -Name $Step
-    R ($Step + '.state') $info.State
+    Write-Fact ($Step + '.state') $info.State
     $result = 'null'
     if ($null -ne $info.LastResult) { $result = [string] $info.LastResult }
-    R ($Step + '.result') $result
+    Write-Fact ($Step + '.result') $result
     [void] (Close-RiseStudentProcess -Name $Step)
     return $info
 }
@@ -149,29 +149,29 @@ $sid = $null
 $profilePath = $null
 try {
     $version = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
-    M ('windows ' + [string] $version.CurrentBuildNumber + '.' + [string] $version.UBR + ' ' + [string] $version.ProductName)
-    R 'whoamiSystem' ([System.Security.Principal.WindowsIdentity]::GetCurrent().IsSystem)
+    Write-Meting ('windows ' + [string] $version.CurrentBuildNumber + '.' + [string] $version.UBR + ' ' + [string] $version.ProductName)
+    Write-Fact 'whoamiSystem' ([System.Security.Principal.WindowsIdentity]::GetCurrent().IsSystem)
     Import-Module -Name '@@MODULE@@' -Force -DisableNameChecking
     $check = Test-RiseLauncherAvailable
-    R 'available' $check.Available
-    M ('launcher: ' + $check.Detail)
+    Write-Fact 'available' $check.Available
+    Write-Meting ('launcher: ' + $check.Detail)
     if (-not $check.Available) { throw 'launcher-unavailable' }
-    R 'openHandles.start' ([RiseStudentLaunch]::OpenHandles)
+    Write-Fact 'openHandles.start' ([RiseStudentLaunch]::OpenHandles)
 
     [void] (New-LocalUser -Name $script:UserName -Password (ConvertTo-SecureString -String $script:Secret -AsPlainText -Force) -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'RISE live test (tijdelijk)')
     Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $script:UserName
     $sid = (Get-LocalUser -Name $script:UserName).SID.Value
-    R 'profileBefore' ([bool] (Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction SilentlyContinue))
+    Write-Fact 'profileBefore' ([bool] (Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction SilentlyContinue))
     $system32 = Join-Path $env:SystemRoot 'System32'
 
     # 1. Het eerste proces: daardoor ontstaat het profiel.
     $info = Invoke-Step -Step 'hostname' -Program (Join-Path $system32 'hostname.exe')
     $userProfile = Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction SilentlyContinue
-    R 'hostname.profileExists' ($null -ne $userProfile)
+    Write-Fact 'hostname.profileExists' ($null -ne $userProfile)
     if ($null -ne $userProfile) {
         $profilePath = [string] $userProfile.LocalPath
-        R 'hostname.profileDirectory' ([System.IO.Directory]::Exists($profilePath))
-        R 'hostname.profileLoadedAfterClose' ([bool] $userProfile.Loaded)
+        Write-Fact 'hostname.profileDirectory' ([System.IO.Directory]::Exists($profilePath))
+        Write-Fact 'hostname.profileLoadedAfterClose' ([bool] $userProfile.Loaded)
     }
     if (-not $profilePath) { throw 'profile-missing' }
 
@@ -183,24 +183,24 @@ try {
     $info = Invoke-Step -Step 'whoami' -Program (Join-Path $system32 'cmd.exe') -Arguments ('/c whoami > ' + $whoFile)
     $who = ''
     if ([System.IO.File]::Exists($whoFile)) { $who = ([System.IO.File]::ReadAllText($whoFile)).Trim() }
-    R 'whoami.isStudent' ($who.ToLowerInvariant().EndsWith('\' + $script:UserName))
+    Write-Fact 'whoami.isStudent' ($who.ToLowerInvariant().EndsWith('\' + $script:UserName))
     $groupsFile = Join-Path $profilePath 'groups.txt'
     $info = Invoke-Step -Step 'groups' -Program (Join-Path $system32 'cmd.exe') -Arguments ('/c whoami /groups > ' + $groupsFile)
     if ([System.IO.File]::Exists($groupsFile)) {
         $groups = [System.IO.File]::ReadAllText($groupsFile)
-        R 'groups.administrators' ([regex]::IsMatch($groups, 'BUILTIN\\Administrators\s+Alias\s+S-1-5-32-544\s+Mandatory group, Enabled by default, Enabled group'))
-        R 'groups.batch' ($groups.Contains('NT AUTHORITY\BATCH'))
-        R 'groups.interactive' ($groups.Contains('NT AUTHORITY\INTERACTIVE'))
-        R 'groups.users' ([regex]::IsMatch($groups, 'BUILTIN\\Users\s+Alias'))
+        Write-Fact 'groups.administrators' ([regex]::IsMatch($groups, 'BUILTIN\\Administrators\s+Alias\s+S-1-5-32-544\s+Mandatory group, Enabled by default, Enabled group'))
+        Write-Fact 'groups.batch' ($groups.Contains('NT AUTHORITY\BATCH'))
+        Write-Fact 'groups.interactive' ($groups.Contains('NT AUTHORITY\INTERACTIVE'))
+        Write-Fact 'groups.users' ([regex]::IsMatch($groups, 'BUILTIN\\Users\s+Alias'))
     }
-    else { R 'groups.file' 'ontbreekt' }
+    else { Write-Fact 'groups.file' 'ontbreekt' }
     $privFile = Join-Path $profilePath 'priv.txt'
     $info = Invoke-Step -Step 'privileges' -Program (Join-Path $system32 'cmd.exe') -Arguments ('/c whoami /priv > ' + $privFile)
     if ([System.IO.File]::Exists($privFile)) {
         $names = @([regex]::Matches([System.IO.File]::ReadAllText($privFile), 'Se[A-Za-z]+Privilege') | ForEach-Object { $_.Value } | Select-Object -Unique)
-        M ('rechten van het token van de student: ' + ($names -join ' '))
-        R 'privileges.count' $names.Count
-        R 'privileges.shutdown' ($names -contains 'SeShutdownPrivilege')
+        Write-Meting ('rechten van het token van de student: ' + ($names -join ' '))
+        Write-Fact 'privileges.count' $names.Count
+        Write-Fact 'privileges.shutdown' ($names -contains 'SeShutdownPrivilege')
     }
 
     # 4. Een .bat start zonder cmd.exe op de opdrachtregel (Windows start cmd.exe zelf).
@@ -210,19 +210,19 @@ try {
 
     # 5. Een draaiend proces: Running, dan stoppen met Stop-RiseStudentProcess.
     $summary = Start-RiseStudentProcess -Name 'long' -Program (Join-Path $system32 'ping.exe') -Arguments '-n 60 127.0.0.1' -User $script:UserName -Password $script:Secret
-    M ('long: ' + $summary.Note)
+    Write-Meting ('long: ' + $summary.Note)
     Start-Sleep -Seconds 1
     $info = Get-RiseStudentProcessInfo -Name 'long'
-    R 'long.stateBefore' $info.State
-    R 'long.resultBefore' $info.LastResult
+    Write-Fact 'long.stateBefore' $info.State
+    Write-Fact 'long.resultBefore' $info.LastResult
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     Stop-RiseStudentProcess -Name 'long'
     $info = Wait-Ready -Name 'long' -Seconds 10
-    R 'long.stopSeconds' ([int] [Math]::Ceiling($watch.Elapsed.TotalSeconds))
-    R 'long.stateAfter' $info.State
-    R 'long.resultAfter' $info.LastResult
+    Write-Fact 'long.stopSeconds' ([int] [Math]::Ceiling($watch.Elapsed.TotalSeconds))
+    Write-Fact 'long.stateAfter' $info.State
+    Write-Fact 'long.resultAfter' $info.LastResult
     $left = @(Get-Process -Name 'ping' -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like ('*\' + $script:UserName) })
-    R 'long.processesLeft' $left.Count
+    Write-Fact 'long.processesLeft' $left.Count
     [void] (Close-RiseStudentProcess -Name 'long')
 
     # 6. Een programma dat niet bestaat: stap create, fout 2, geen uitzondering.
@@ -230,16 +230,16 @@ try {
 
     # 7. Een verkeerd wachtwoord: stap logon, fout 1326 (en geen terugval naar een ander aanmeldtype).
     $summary = Start-RiseStudentProcess -Name 'wrong' -Program (Join-Path $system32 'hostname.exe') -User $script:UserName -Password 'Verkeerd-Wachtwoord-1!'
-    R 'wrong.started' $summary.Started
-    R 'wrong.stage' $summary.Stage
-    R 'wrong.error' $summary.Error
-    R 'wrong.result' (Get-RiseStudentProcessInfo -Name 'wrong').LastResult
-    M ('wrong: ' + $summary.Note)
+    Write-Fact 'wrong.started' $summary.Started
+    Write-Fact 'wrong.stage' $summary.Stage
+    Write-Fact 'wrong.error' $summary.Error
+    Write-Fact 'wrong.result' (Get-RiseStudentProcessInfo -Name 'wrong').LastResult
+    Write-Meting ('wrong: ' + $summary.Note)
     [void] (Close-RiseStudentProcess -Name 'wrong')
-    R 'openHandles.end' ([RiseStudentLaunch]::OpenHandles)
+    Write-Fact 'openHandles.end' ([RiseStudentLaunch]::OpenHandles)
 }
 catch {
-    R 'error' ([string] $_.Exception.Message)
+    Write-Fact 'error' ([string] $_.Exception.Message)
 }
 finally {
     # Opruimen: processen van de gebruiker, het profiel (een profiel dat net is ontladen kan nog even in gebruik zijn), de gebruiker.
@@ -258,14 +258,17 @@ finally {
         }
         if (Get-LocalUser -Name $script:UserName -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $script:UserName -ErrorAction Stop }
     }
-    catch { R 'cleanupError' ([string] $_.Exception.Message) }
-    R 'userGone' (-not [bool] (Get-LocalUser -Name $script:UserName -ErrorAction SilentlyContinue))
-    $profileLeft = $false
-    if ($sid) { $profileLeft = [bool] (Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction SilentlyContinue) }
-    if ($profilePath -and [System.IO.Directory]::Exists($profilePath)) { $profileLeft = $true }
-    R 'profileGone' (-not $profileLeft)
-    if ('RiseStudentLaunch' -as [type]) { R 'openHandles.cleanup' ([RiseStudentLaunch]::OpenHandles) }
-    W 'KLAAR'
+    catch { Write-Fact 'cleanupError' ([string] $_.Exception.Message) }
+    try {
+        Write-Fact 'userGone' (-not [bool] (Get-LocalUser -Name $script:UserName -ErrorAction SilentlyContinue))
+        $profileLeft = $false
+        if ($sid) { $profileLeft = [bool] (Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction SilentlyContinue) }
+        if ($profilePath -and [System.IO.Directory]::Exists($profilePath)) { $profileLeft = $true }
+        Write-Fact 'profileGone' (-not $profileLeft)
+        if ('RiseStudentLaunch' -as [type]) { Write-Fact 'openHandles.cleanup' ([RiseStudentLaunch]::OpenHandles) }
+    }
+    catch { Write-Fact 'finalError' ([string] $_.Exception.Message) }
+    Write-OutLine 'KLAAR'
 }
 '@
 
