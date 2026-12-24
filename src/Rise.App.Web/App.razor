@@ -1,3 +1,5 @@
+@inject ITeksten T
+
 <Router AppAssembly="@typeof(App).Assembly">
     <Found Context="routeData">
         <RouteView RouteData="@routeData" DefaultLayout="@typeof(MainLayout)" />
@@ -5,8 +7,21 @@
     </Found>
     <NotFound>
         <LayoutView Layout="@typeof(MainLayout)">
-            <h1>Niet gevonden</h1>
-            <p>Deze pagina bestaat niet. Ga terug naar de <a href="">agenda</a>.</p>
+            <h1>@T["NietGevonden_Kop"]</h1>
+            <p>@Delen[0]<a href="">@T["NietGevonden_Link"]</a>@Delen[1]</p>
         </LayoutView>
     </NotFound>
 </Router>
+
+@code {
+    // De zin heeft één plaats {0} voor de verwijzing; de volgorde van de woorden hoort bij de taal. Een tekst zonder die
+    // plaats (een fout in een taalbestand, die een test vangt) laat de pagina niet vallen: dan staat de verwijzing erna.
+    private string[] Delen
+    {
+        get
+        {
+            var delen = T["NietGevonden_Tekst"].Split("{0}");
+            return delen.Length == 2 ? delen : [T["NietGevonden_Tekst"] + " ", string.Empty];
+        }
+    }
+}

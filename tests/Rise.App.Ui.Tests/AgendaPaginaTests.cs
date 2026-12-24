@@ -53,7 +53,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
         StringAssert.Contains(tekst, "Statistiek 1 630, Wiskunde B 252");
         StringAssert.Contains(tekst, "West 380 + Noord 340");
         StringAssert.Contains(tekst, "de vraag is groter dan het aanbod");
-        StringAssert.Contains(tekst, "98 vrij zodra Zweden is aangewezen en bewezen én het quotum 120 vCPU hoger is");
+        StringAssert.Contains(tekst, "Naar schatting 98 beschikbaar als Zweden is aangewezen en bewezen én het quotum met minstens 120 vCPU is verhoogd");
         StringAssert.Contains(tekst, "Adressen en quotum in Netwerk West. West levert 380 van de 720; Noord 340.");
         StringAssert.Contains(tekst, "Zonder GPU samen 882");
         StringAssert.Contains(tekst, "bijgewerkt 11:02:20 (± 1 min oud)");
@@ -164,12 +164,11 @@ public sealed class AgendaPaginaTests : UiTestBasis
             {
                 Voorwaardelijk = new VoorwaardelijkDto(600, 98, [new("Noord", 340, false, true, 0), new("Zweden", 260, true, true, 120)]),
             }),
-            null,
             null));
 
         var tekst = Tekst(Render<Agenda>());
 
-        StringAssert.Contains(tekst, "98 vrij zodra Noord is bewezen én Zweden is aangewezen en bewezen én het quotum van Zweden 120 vCPU hoger is");
+        StringAssert.Contains(tekst, "Naar schatting 98 beschikbaar als Noord is bewezen én Zweden is aangewezen en bewezen én het quotum van Zweden met minstens 120 vCPU is verhoogd");
     }
 
     [TestMethod]
@@ -178,7 +177,6 @@ public sealed class AgendaPaginaTests : UiTestBasis
         Opzet((t, _) => new AgendaResultaat(
             AgendaUitkomst.Ok,
             new AgendaAntwoordDto(true, null, Voorbeeld.Agenda(t.GetUtcNow().AddSeconds(-10), ProfielFilter.Alles) with { NuBeschikbaar = 166, Tekort = 162 }),
-            null,
             null));
 
         var tekst = Tekst(Render<Agenda>());
@@ -199,6 +197,41 @@ public sealed class AgendaPaginaTests : UiTestBasis
     }
 
     [TestMethod]
+    [DataRow("zonder-gpu", "Aanbod op bewezen netwerken", "aanbod op bewezen netwerken", true, false)]
+    [DataRow("met-gpu", "Boekbare GPU-plekken", "boekbare GPU-plekken (pool, zonder buffer)", false, true)]
+    [DataRow("alles", "Aanbod: bewezen netwerken en GPU-pool", "aanbod: bewezen netwerken en GPU-pool", true, true)]
+    public void Aanbod_heet_per_soort_plekken_anders_zodat_gpu_uit_de_pool_niet_voor_een_netwerk_doorgaat(string profiel, string naam, string legenda, bool netwerkVoetnoot, bool gpuVoetnoot)
+    {
+        Opzet((t, vraag) => Voorbeeld.Ok(t.GetUtcNow().AddSeconds(-10), filter: vraag.Filter));
+        Services.GetRequiredService<NavigationManager>().NavigateTo("/agenda?profiel=" + profiel);
+
+        var cut = Render<Agenda>();
+
+        Assert.AreEqual(naam, cut.Find("[data-kpi=aanbod]").ParentElement!.QuerySelector(".rise-kpi__label")!.ChildNodes[0].TextContent.Trim());
+        Assert.AreEqual(legenda, cut.Find(".rise-weer__legenda span:nth-child(2)").TextContent.Trim());
+        Assert.AreEqual(naam, cut.FindAll(".rise-weer__tabel thead th")[2].TextContent.Trim());
+        var voetnoot = cut.Find(".rise-voetnoten li").TextContent;
+        Assert.AreEqual(netwerkVoetnoot, voetnoot.Contains("De proef per netwerk bewijst het pad", StringComparison.Ordinal));
+        Assert.AreEqual(gpuVoetnoot, voetnoot.Contains("GPU-plekken komen uit de pool van het examenprofiel", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void Een_onverwachte_fout_in_de_pagina_geeft_een_eigen_melding_en_laat_de_pagina_niet_vallen()
+    {
+        var kapot = false;
+        var bron = Nu.AddSeconds(-10);
+        var (_, tijd) = Opzet((_, _) => kapot ? throw new InvalidOperationException("Onverwacht.") : Voorbeeld.Ok(bron));
+        var cut = Render<Agenda>();
+
+        kapot = true;
+        tijd.Verstrijk(TimeSpan.FromSeconds(5));
+
+        cut.WaitForAssertion(() => StringAssert.Contains(Tekst(cut), "De agenda kon niet worden ververst. Probeer het zo opnieuw."));
+        Assert.IsFalse(Tekst(cut).Contains("De server is niet bereikbaar", StringComparison.Ordinal), "Een fout in de pagina zelf is geen onbereikbare server.");
+        Assert.AreEqual("882", Kpi(cut, "vraag"));
+    }
+
+    [TestMethod]
     public void De_klok_van_de_browser_loopt_niet_mee_in_de_leeftijd_maar_die_van_de_server()
     {
         // De browser loopt drie minuten voor op de server. Het bronmoment is 20 seconden voor het moment van de server.
@@ -214,7 +247,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
     [TestMethod]
     public void Zonder_toegang_staat_er_geen_getal_en_geen_afgeleide_informatie()
     {
-        Opzet((_, _) => Voorbeeld.Weiger(AgendaUitkomst.GeenToegang, "Je hebt hiervoor geen rol. Vraag het aan Security en privacy."));
+        Opzet((_, _) => Voorbeeld.Weiger(AgendaUitkomst.GeenToegang));
 
         var cut = Render<Agenda>();
 
@@ -228,7 +261,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
     [TestMethod]
     public void Niet_aangemeld_vraagt_om_aan_te_melden_zonder_getallen()
     {
-        Opzet((_, _) => Voorbeeld.Weiger(AgendaUitkomst.NietIngelogd, "Meld je aan met je account van de eigen organisatie."));
+        Opzet((_, _) => Voorbeeld.Weiger(AgendaUitkomst.NietIngelogd));
 
         var cut = Render<Agenda>();
 
@@ -242,7 +275,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
     {
         var weiger = false;
         var (_, tijd) = Opzet((t, _) => weiger
-            ? Voorbeeld.Weiger(AgendaUitkomst.GeenToegang, "Je hebt hiervoor geen rol. Vraag het aan Security en privacy.")
+            ? Voorbeeld.Weiger(AgendaUitkomst.GeenToegang)
             : Voorbeeld.Ok(t.GetUtcNow().AddSeconds(-10)));
         var cut = Render<Agenda>();
         Assert.AreEqual("882", Kpi(cut, "vraag"));
@@ -260,7 +293,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
         var kapot = false;
         var bron = Nu.AddSeconds(-10);
         var (_, tijd) = Opzet((_, _) => kapot
-            ? Voorbeeld.Weiger(AgendaUitkomst.Fout, "De server is niet bereikbaar of gaf een onverwacht antwoord. Probeer het zo opnieuw.")
+            ? Voorbeeld.Weiger(AgendaUitkomst.Fout)
             : Voorbeeld.Ok(bron));
         var cut = Render<Agenda>();
 
@@ -274,7 +307,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
     [TestMethod]
     public void Zonder_eerste_gegevens_van_de_engine_staat_er_geen_getal()
     {
-        Opzet((_, _) => Voorbeeld.Weiger(AgendaUitkomst.GeenGegevens, "Er zijn geen gegevens van de engine beschikbaar."));
+        Opzet((_, _) => Voorbeeld.Weiger(AgendaUitkomst.GeenGegevens));
 
         var cut = Render<Agenda>();
 
@@ -288,8 +321,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
     {
         Opzet((_, _) => new AgendaResultaat(
             AgendaUitkomst.Ok,
-            new AgendaAntwoordDto(false, "De schemaversie van de engine (2) is niet bekend.", null),
-            null,
+            new AgendaAntwoordDto(false, OnbekendReden.SchemaversieOnbekend, null, 2),
             null));
 
         var cut = Render<Agenda>();

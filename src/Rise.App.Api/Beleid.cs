@@ -36,7 +36,7 @@ public sealed record Beleid(string Naam, IReadOnlySet<string> ToegestaneRollen, 
 
     public static ApiAntwoord Weiger(BeleidUitkomst uitkomst) => uitkomst switch
     {
-        BeleidUitkomst.NietIngelogd => ApiAntwoord.Fout(401, "Meld je aan met je account van de eigen organisatie."),
-        _ => ApiAntwoord.Fout(403, "Je hebt hiervoor geen rol. Vraag het aan Security en privacy."),
+        BeleidUitkomst.NietIngelogd => ApiAntwoord.Fout(401, MeldingCode.NietIngelogd),
+        _ => ApiAntwoord.Fout(403, MeldingCode.GeenRol),
     };
 }

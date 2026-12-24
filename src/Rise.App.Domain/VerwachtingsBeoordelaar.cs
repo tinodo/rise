@@ -25,7 +25,8 @@ public static class VerwachtingsBeoordelaar
             return StatusTaal.NietGekwalificeerd;
         }
 
-        if (kans is null || voorwaarden.Any(v => v.Toestand == FeedVoorwaardeToestand.NietGemeten))
+        // Een toestand die het contract niet kent (een getal buiten de enum) is geen "in orde": liever Onbekend dan een kans.
+        if (kans is null || voorwaarden.Any(v => v.Toestand == FeedVoorwaardeToestand.NietGemeten || !Enum.IsDefined(v.Toestand)))
         {
             return StatusTaal.Onbekend;
         }
@@ -53,6 +54,6 @@ public static class VerwachtingsBeoordelaar
             kans is null ? null : Negens.Vulling(kans.Value),
             Negens.Vulling(examen.Doel),
             Raming: true,
-            [.. examen.Voorwaarden.Select(v => new VoorwaardeDto(v.Naam, v.Toestand.ToString()))]);
+            [.. examen.Voorwaarden.Select(v => new VoorwaardeDto(v.Soort, v.Toestand, v.Onderwerp))]);
     }
 }

@@ -1,10 +1,11 @@
 @namespace Rise.App.Design
+@inject ITeksten T
 
 <span class="rise-status rise-status--@Css" data-status="@Status" data-vorm="@Vorm">
     <svg class="rise-status__symbool" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false">
         @((MarkupString)Pad)
     </svg>
-    <span class="rise-status__woord">@Status.Woord()</span>
+    <span class="rise-status__woord">@T.Woord(Status)</span>
 </span>
 
 @code {

@@ -135,13 +135,13 @@ public sealed class BewijsBeoordelaarTests
     }
 
     [TestMethod]
-    public void De_dto_noemt_de_lagen_in_gewone_woorden()
+    public void De_dto_draagt_de_lagen_als_codes_en_geen_tekst()
     {
         var dto = Beoordeel([], "west").NaarDto();
 
         CollectionAssert.AreEqual(
-            new[] { "Proef per netwerk", "Bureaubladen klaar", "Klaar voor toegang" },
-            dto.Lagen.Select(l => l.Naam).ToArray());
+            new[] { BewijsLaagSoort.Netwerkproef, BewijsLaagSoort.BureaubladenKlaar, BewijsLaagSoort.KlaarVoorToegang },
+            dto.Lagen.Select(l => l.Laag).ToArray());
         Assert.IsFalse(dto.BewezenGereed);
         Assert.IsTrue(dto.Lagen.All(l => l.Toestand == BewijsToestandDto.Ontbreekt));
     }

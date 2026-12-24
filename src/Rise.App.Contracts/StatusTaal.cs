@@ -20,16 +20,3 @@ public enum StatusTaal
     /// <summary>Geen verse gegevens of geen geschiedenis: geen getal, nooit groen.</summary>
     Onbekend = 4,
 }
-
-public static class StatusTaalTekst
-{
-    public static string Woord(this StatusTaal status) => status switch
-    {
-        StatusTaal.OpDoel => "Op doel",
-        StatusTaal.OnderDoel => "Onder doel",
-        StatusTaal.NietGekwalificeerd => "Niet gekwalificeerd",
-        StatusTaal.Onhaalbaar => "Onhaalbaar",
-        StatusTaal.Onbekend => "Onbekend",
-        _ => throw new ArgumentOutOfRangeException(nameof(status)),
-    };
-}

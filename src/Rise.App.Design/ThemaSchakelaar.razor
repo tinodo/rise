@@ -1,14 +1,15 @@
 @namespace Rise.App.Design
 @inject IThemeService Thema
+@inject ITeksten T
 
 <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="WisselAsync" aria-label="@Label" aria-pressed="@(_donker ? "true" : "false")">
-    @(_donker ? "Licht thema" : "Donker thema")
+    @(_donker ? T["Thema_Licht"] : T["Thema_Donker"])
 </FluentButton>
 
 @code {
     private bool _donker;
 
-    private string Label => _donker ? "Schakel over naar het lichte thema" : "Schakel over naar het donkere thema";
+    private string Label => _donker ? T["Thema_NaarLicht_Label"] : T["Thema_NaarDonker_Label"];
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {

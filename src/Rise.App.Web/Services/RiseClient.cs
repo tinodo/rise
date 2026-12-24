@@ -13,6 +13,9 @@ public enum AgendaUitkomst
     GeenGegevens,
     TeVeelVerzoeken,
     Fout,
+
+    /// <summary>Het verversen faalde in de pagina zelf (geen antwoord van de server): een eigen melding, niet "server onbereikbaar".</summary>
+    Onverwacht,
 }
 
 public sealed record AgendaVraag(DateOnly? Dag, TimeOnly Van, TimeOnly Tot, ProfielFilter Filter);
@@ -21,7 +24,6 @@ public sealed record AgendaVraag(DateOnly? Dag, TimeOnly Van, TimeOnly Tot, Prof
 public sealed record AgendaResultaat(
     AgendaUitkomst Uitkomst,
     AgendaAntwoordDto? Antwoord,
-    string? Melding,
     DateTimeOffset? ServerTijd);
 
 public interface IRiseClient
@@ -75,7 +77,7 @@ public sealed class RiseClient(HttpClient http) : IRiseClient
                         return Fout(serverTijd);
                     }
 
-                    var resultaat = new AgendaResultaat(AgendaUitkomst.Ok, inhoud, null, serverTijd);
+                    var resultaat = new AgendaResultaat(AgendaUitkomst.Ok, inhoud, serverTijd);
                     if (antwoord.Headers.ETag is { } etag && inhoud.Bekend)
                     {
                         _geheugen[pad] = (etag.ToString(), resultaat);
@@ -84,14 +86,14 @@ public sealed class RiseClient(HttpClient http) : IRiseClient
                     return resultaat;
                 case HttpStatusCode.Unauthorized:
                     _geheugen.Clear();
-                    return Weiger(AgendaUitkomst.NietIngelogd, await Melding(antwoord, token), serverTijd);
+                    return Weiger(AgendaUitkomst.NietIngelogd, serverTijd);
                 case HttpStatusCode.Forbidden:
                     _geheugen.Clear();
-                    return Weiger(AgendaUitkomst.GeenToegang, await Melding(antwoord, token), serverTijd);
+                    return Weiger(AgendaUitkomst.GeenToegang, serverTijd);
                 case HttpStatusCode.ServiceUnavailable:
-                    return Weiger(AgendaUitkomst.GeenGegevens, await Melding(antwoord, token), serverTijd);
+                    return Weiger(AgendaUitkomst.GeenGegevens, serverTijd);
                 case HttpStatusCode.TooManyRequests:
-                    return Weiger(AgendaUitkomst.TeVeelVerzoeken, await Melding(antwoord, token), serverTijd);
+                    return Weiger(AgendaUitkomst.TeVeelVerzoeken, serverTijd);
                 default:
                     return Fout(serverTijd);
             }
@@ -132,24 +134,10 @@ public sealed class RiseClient(HttpClient http) : IRiseClient
                $"&tot={Uri.EscapeDataString(vraag.Tot.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture))}&profiel={profiel}";
     }
 
-    private static async Task<string?> Melding(HttpResponseMessage antwoord, CancellationToken cancellationToken)
-    {
-        try
-        {
-            var melding = await antwoord.Content.ReadFromJsonAsync<MeldingTekst>(RiseJson.Opties, cancellationToken);
-            return melding?.Melding;
-        }
-        catch (Exception ex) when (ex is System.Text.Json.JsonException or NotSupportedException)
-        {
-            return null;
-        }
-    }
-
-    private static AgendaResultaat Weiger(AgendaUitkomst uitkomst, string? melding, DateTimeOffset? serverTijd) =>
-        new(uitkomst, null, melding, serverTijd);
+    // De server geeft bij een weigering alleen een code; de pagina kiest de woorden bij de uitkomst, in de gekozen taal.
+    private static AgendaResultaat Weiger(AgendaUitkomst uitkomst, DateTimeOffset? serverTijd) =>
+        new(uitkomst, null, serverTijd);
 
     private static AgendaResultaat Fout(DateTimeOffset? serverTijd) =>
-        new(AgendaUitkomst.Fout, null, "De server is niet bereikbaar of gaf een onverwacht antwoord. Probeer het zo opnieuw.", serverTijd);
-
-    private sealed record MeldingTekst(string? Melding);
+        new(AgendaUitkomst.Fout, null, serverTijd);
 }

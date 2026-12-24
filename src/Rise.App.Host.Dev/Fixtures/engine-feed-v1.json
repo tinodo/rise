@@ -21,8 +21,9 @@
       "kans": 0.999,
       "doel": 0.995,
       "voorwaarden": [
-        { "naam": "Netwerk West aangewezen en bewezen", "toestand": "InOrde" },
-        { "naam": "Imageversie goedgekeurd", "toestand": "InOrde" }
+        { "soort": "NetwerkAangewezen", "onderwerp": "West", "toestand": "InOrde" },
+        { "soort": "NetwerkBewezen", "onderwerp": "West", "toestand": "InOrde" },
+        { "soort": "ImageGoedgekeurd", "toestand": "InOrde" }
       ]
     },
     {
@@ -36,8 +37,9 @@
       "kans": 0.995,
       "doel": 0.995,
       "voorwaarden": [
-        { "naam": "Netwerk Noord aangewezen en bewezen", "toestand": "InOrde" },
-        { "naam": "Imageversie goedgekeurd", "toestand": "InOrde" }
+        { "soort": "NetwerkAangewezen", "onderwerp": "Noord", "toestand": "InOrde" },
+        { "soort": "NetwerkBewezen", "onderwerp": "Noord", "toestand": "InOrde" },
+        { "soort": "ImageGoedgekeurd", "toestand": "InOrde" }
       ]
     },
     {
@@ -51,9 +53,10 @@
       "kans": 0.996,
       "doel": 0.995,
       "voorwaarden": [
-        { "naam": "Netwerk West aangewezen en bewezen", "toestand": "InOrde" },
-        { "naam": "Licentie MATLAB opgegeven", "toestand": "InOrde" },
-        { "naam": "Imageversie goedgekeurd", "toestand": "InOrde" }
+        { "soort": "NetwerkAangewezen", "onderwerp": "West", "toestand": "InOrde" },
+        { "soort": "NetwerkBewezen", "onderwerp": "West", "toestand": "InOrde" },
+        { "soort": "LicentieOpgegeven", "onderwerp": "MATLAB", "toestand": "InOrde" },
+        { "soort": "ImageGoedgekeurd", "toestand": "InOrde" }
       ]
     },
     {
@@ -67,8 +70,9 @@
       "kans": null,
       "doel": 0.995,
       "voorwaarden": [
-        { "naam": "Netwerk West aangewezen en bewezen", "toestand": "InOrde" },
-        { "naam": "Licentie SPSS opgegeven", "toestand": "Ontbreekt" }
+        { "soort": "NetwerkAangewezen", "onderwerp": "West", "toestand": "InOrde" },
+        { "soort": "NetwerkBewezen", "onderwerp": "West", "toestand": "InOrde" },
+        { "soort": "LicentieOpgegeven", "onderwerp": "SPSS", "toestand": "Ontbreekt" }
       ]
     },
     {
@@ -82,8 +86,8 @@
       "kans": 0.914,
       "doel": 0.995,
       "voorwaarden": [
-        { "naam": "GPU-plekken beschikbaar", "toestand": "InOrde" },
-        { "naam": "Imageversie goedgekeurd", "toestand": "InOrde" }
+        { "soort": "GpuBeschikbaar", "toestand": "InOrde" },
+        { "soort": "ImageGoedgekeurd", "toestand": "InOrde" }
       ]
     },
     {
@@ -97,8 +101,9 @@
       "kans": 0.99,
       "doel": 0.995,
       "voorwaarden": [
-        { "naam": "Netwerk Noord aangewezen en bewezen", "toestand": "InOrde" },
-        { "naam": "Quotum Noord gemeten", "toestand": "NietGemeten" }
+        { "soort": "NetwerkAangewezen", "onderwerp": "Noord", "toestand": "InOrde" },
+        { "soort": "NetwerkBewezen", "onderwerp": "Noord", "toestand": "InOrde" },
+        { "soort": "QuotumGemeten", "onderwerp": "Noord", "toestand": "NietGemeten" }
       ]
     }
   ],
@@ -108,7 +113,7 @@
       "naam": "West",
       "aangewezen": true,
       "bewijsGeldig": true,
-      "beperktDoor": "adressen en quotum",
+      "beperktDoor": ["Adressen", "Quotum"],
       "quotumTekortVcpu": 0,
       "aanbod": [
         { "uur": 7, "plekken": 380 },
@@ -124,7 +129,7 @@
       "naam": "Noord",
       "aangewezen": true,
       "bewijsGeldig": true,
-      "beperktDoor": "quotum",
+      "beperktDoor": ["Quotum"],
       "quotumTekortVcpu": 0,
       "aanbod": [
         { "uur": 7, "plekken": 340 },
@@ -140,7 +145,7 @@
       "naam": "Zweden",
       "aangewezen": false,
       "bewijsGeldig": false,
-      "beperktDoor": "quotum",
+      "beperktDoor": ["Quotum"],
       "quotumTekortVcpu": 120,
       "aanbod": [
         { "uur": 7, "plekken": 260 },

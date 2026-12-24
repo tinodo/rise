@@ -15,7 +15,7 @@ public sealed class RiseApiTests
         return (new RiseApi(bron, tijd, new ApiOpties { VerzoekenPerMinuut = verzoekenPerMinuut }), bron, tijd);
     }
 
-    private static string Melding(ApiAntwoord antwoord) => ((MeldingDto)antwoord.Body!).Melding;
+    private static MeldingCode Code(ApiAntwoord antwoord) => ((MeldingDto)antwoord.Body!).Code;
 
     [TestMethod]
     public async Task Zonder_gebruiker_is_het_antwoord_401_en_de_bron_wordt_niet_gelezen()
@@ -26,7 +26,7 @@ public sealed class RiseApiTests
 
         Assert.AreEqual(401, antwoord.Status);
         Assert.AreEqual(0, bron.Gelezen);
-        Assert.AreEqual("Meld je aan met je account van de eigen organisatie.", Melding(antwoord));
+        Assert.AreEqual(MeldingCode.NietIngelogd, Code(antwoord));
     }
 
     [TestMethod]
@@ -43,7 +43,7 @@ public sealed class RiseApiTests
 
         Assert.AreEqual(403, antwoord.Status);
         Assert.AreEqual(0, bron.Gelezen);
-        Assert.AreEqual("Je hebt hiervoor geen rol. Vraag het aan Security en privacy.", Melding(antwoord));
+        Assert.AreEqual(MeldingCode.GeenRol, Code(antwoord));
     }
 
     [TestMethod]
@@ -73,6 +73,7 @@ public sealed class RiseApiTests
         var andereBeller = await api.AgendaAsync(Voorbeeld.Verzoek(null, client: "client-2"), CancellationToken.None);
 
         Assert.AreEqual(429, derde.Status);
+        Assert.AreEqual(MeldingCode.TeVeelVerzoeken, Code(derde));
         Assert.IsTrue(int.Parse(derde.Koppen!["Retry-After"], System.Globalization.CultureInfo.InvariantCulture) >= 1);
         Assert.AreEqual(401, andereBeller.Status);
         Assert.AreEqual(0, bron.Gelezen);
@@ -101,6 +102,7 @@ public sealed class RiseApiTests
         var antwoord = await api.AgendaAsync(Voorbeeld.Verzoek(Voorbeeld.Gebruiker(Rollen.Platformbeheerder)), CancellationToken.None);
 
         Assert.AreEqual(503, antwoord.Status);
+        Assert.AreEqual(MeldingCode.GeenGegevens, Code(antwoord));
     }
 
     [TestMethod]
@@ -116,7 +118,8 @@ public sealed class RiseApiTests
         var inhoud = (AgendaAntwoordDto)agenda.Body!;
         Assert.IsFalse(inhoud.Bekend);
         Assert.IsNull(inhoud.Agenda);
-        StringAssert.Contains(inhoud.Reden!, "2");
+        Assert.AreEqual(OnbekendReden.SchemaversieOnbekend, inhoud.Reden);
+        Assert.AreEqual(2, inhoud.SchemaVersie);
         Assert.AreEqual(0, ((IReadOnlyCollection<VerwachtingDto>)verwachtingen.Body!).Count);
     }
 
@@ -187,6 +190,7 @@ public sealed class RiseApiTests
             CancellationToken.None);
 
         Assert.AreEqual(400, antwoord.Status);
+        Assert.AreEqual(MeldingCode.VraagOnjuist, Code(antwoord));
     }
 
     [TestMethod]
@@ -199,6 +203,7 @@ public sealed class RiseApiTests
             CancellationToken.None);
 
         Assert.AreEqual(400, antwoord.Status);
+        Assert.AreEqual(MeldingCode.VraagOnjuist, Code(antwoord));
     }
 
     [TestMethod]
@@ -265,21 +270,21 @@ public sealed class RiseApiTests
     }
 
     [TestMethod]
-    public async Task De_gezondheid_is_anoniem_en_noemt_alleen_een_paar_woorden_over_de_bron()
+    public async Task De_gezondheid_is_anoniem_en_noemt_alleen_een_code_over_de_bron()
     {
         var (api, _, _) = Maak(Voorbeeld.Feed());
 
         var antwoord = await api.GezondheidAsync(Voorbeeld.Verzoek(null), CancellationToken.None);
 
         Assert.AreEqual(200, antwoord.Status);
-        Assert.AreEqual("ok", ((HealthDto)antwoord.Body!).Status);
-        Assert.AreEqual("{\"status\":\"ok\"}", System.Text.Json.JsonSerializer.Serialize(antwoord.Body, RiseJson.Opties), "Geen schemaversie of tijdstip voor wie niet is aangemeld.");
+        Assert.AreEqual(GezondheidStatus.Ok, ((HealthDto)antwoord.Body!).Status);
+        Assert.AreEqual("{\"status\":\"Ok\"}", System.Text.Json.JsonSerializer.Serialize(antwoord.Body, RiseJson.Opties), "Geen schemaversie of tijdstip voor wie niet is aangemeld.");
     }
 
     [TestMethod]
-    [DataRow(-121, "verouderd")]
-    [DataRow(-119, "ok")]
-    public async Task De_gezondheid_meldt_verouderd_als_de_feed_ouder_is_dan_de_grens(int seconden, string verwacht)
+    [DataRow(-121, GezondheidStatus.Verouderd)]
+    [DataRow(-119, GezondheidStatus.Ok)]
+    public async Task De_gezondheid_meldt_verouderd_als_de_feed_ouder_is_dan_de_grens(int seconden, GezondheidStatus verwacht)
     {
         var feed = Voorbeeld.Feed() with { GeneratedAt = Nu.AddSeconds(seconden) };
         var (api, _, _) = Maak(feed);
@@ -296,7 +301,7 @@ public sealed class RiseApiTests
 
         var antwoord = await api.GezondheidAsync(Voorbeeld.Verzoek(null), CancellationToken.None);
 
-        Assert.AreEqual("onbekende schemaversie", ((HealthDto)antwoord.Body!).Status);
+        Assert.AreEqual(GezondheidStatus.SchemaversieOnbekend, ((HealthDto)antwoord.Body!).Status);
     }
 
     [TestMethod]
@@ -325,6 +330,6 @@ public sealed class RiseApiTests
         var antwoord = await api.GezondheidAsync(Voorbeeld.Verzoek(null), CancellationToken.None);
 
         Assert.AreEqual(200, antwoord.Status);
-        Assert.AreEqual("geen bron", ((HealthDto)antwoord.Body!).Status);
+        Assert.AreEqual(GezondheidStatus.GeenBron, ((HealthDto)antwoord.Body!).Status);
     }
 }

@@ -1,5 +1,6 @@
 @namespace Rise.App.Design
 @using System.Globalization
+@inject ITeksten T
 
 <span class="rise-ring rise-ring--@Css" style="--rise-ring-grootte:@(Grootte.ToString(CultureInfo.InvariantCulture))px"
       role="img" aria-label="@Beschrijving" data-status="@Status">
@@ -17,7 +18,7 @@
 </span>
 @if (Raming && Kans is not null)
 {
-    <span class="rise-ring__raming caption">% (raming)</span>
+    <span class="rise-ring__raming caption">@T["Ring_Raming"]</span>
 }
 
 @code {
@@ -60,12 +61,26 @@
     };
 
     private string Midden => Kans is not null
-        ? Nl.Procent(Kans.Value, 1)
+        ? T.Opmaak.Procent(Kans.Value, 1)
         : Status == StatusTaal.Onbekend ? "?" : "–";
 
-    private string Beschrijving => Kans is not null
-        ? $"Verwachting {Nl.Procent(Kans.Value, 1)} procent, doel {Nl.Procent(Doel, 1)} procent, {Status.Woord().ToLowerInvariant()}{(Raming ? ", raming" : string.Empty)}"
-        : $"Geen verwachting: {Status.Woord().ToLowerInvariant()}";
+    private string Beschrijving
+    {
+        get
+        {
+            var woord = T.Woord(Status).ToLowerInvariant();
+            if (Kans is null)
+            {
+                return T["Ring_GeenVerwachting", woord];
+            }
+
+            var kans = T.Opmaak.Procent(Kans.Value, 1);
+            var doel = T.Opmaak.Procent(Doel, 1);
+            return Raming
+                ? T["Ring_Beschrijving_Raming", kans, doel, woord]
+                : T["Ring_Beschrijving", kans, doel, woord];
+        }
+    }
 
     private static string Streep(double vulling) =>
         (Math.Clamp(vulling, 0, 1) * Omtrek).ToString("F2", CultureInfo.InvariantCulture);

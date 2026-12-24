@@ -69,7 +69,7 @@ public sealed class ReplayFeedBron : IEngineFeedBron
                 return new EngineFeed(schemaVersie, bronMoment, [], [], [], []);
             }
 
-            return JsonSerializer.Deserialize<EngineFeed>(bytes, RiseJson.Opties);
+            return JsonSerializer.Deserialize<EngineFeed>(bytes, RiseJson.FeedOpties);
         }
         catch (JsonException)
         {

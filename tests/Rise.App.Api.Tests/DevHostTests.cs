@@ -90,6 +90,10 @@ public sealed class DevHostTests
         {
             var tekst = await antwoord.Content.ReadAsStringAsync();
             Assert.IsFalse(tekst.Contains("882", StringComparison.Ordinal), "Een weigering geeft geen gegevens.");
+
+            // De weigering is een code, geen zin: de browser kiest de woorden in de gekozen taal.
+            var code = verwacht == HttpStatusCode.Unauthorized ? "NietIngelogd" : "GeenRol";
+            Assert.AreEqual($"{{\"code\":\"{code}\"}}", tekst);
         }
     }
 
@@ -102,7 +106,7 @@ public sealed class DevHostTests
         using var antwoord = await client.SendAsync(Verzoek("/api/health", "anoniem"));
 
         Assert.AreEqual(HttpStatusCode.OK, antwoord.StatusCode);
-        Assert.AreEqual("{\"status\":\"ok\"}", await antwoord.Content.ReadAsStringAsync());
+        Assert.AreEqual("{\"status\":\"Ok\"}", await antwoord.Content.ReadAsStringAsync());
     }
 
     [TestMethod]
@@ -152,6 +156,31 @@ public sealed class DevHostTests
     }
 
     [TestMethod]
+    public async Task Een_feed_waar_een_verplicht_veld_ontbreekt_geeft_geen_gegevens_in_plaats_van_een_halve_agenda()
+    {
+        var feed = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "engine-feed-v1.json"));
+        var kapot = feed.Replace("\"beperktDoor\": [\"Adressen\", \"Quotum\"],", string.Empty, StringComparison.Ordinal);
+        Assert.AreNotEqual(feed, kapot, "De proef past niets aan.");
+        var pad = Path.Combine(Path.GetTempPath(), $"rise-veld-{Guid.NewGuid():N}.json");
+        await File.WriteAllTextAsync(pad, kapot);
+        try
+        {
+            await using var fabriek = Maak(("Replay:Bestand", pad));
+            using var client = fabriek.CreateClient();
+
+            using var agenda = await client.GetAsync("/api/agenda");
+            var gezondheid = await client.GetFromJsonAsync<HealthDto>("/api/health", RiseJson.Opties);
+
+            Assert.AreEqual(HttpStatusCode.ServiceUnavailable, agenda.StatusCode);
+            Assert.AreEqual(GezondheidStatus.GeenBron, gezondheid!.Status);
+        }
+        finally
+        {
+            File.Delete(pad);
+        }
+    }
+
+    [TestMethod]
     public async Task Een_feed_van_een_andere_schemaversie_met_een_andere_vorm_geeft_onbekend_en_geen_crash()
     {
         await using var fabriek = Maak(("Replay:Bestand", "Fixtures/engine-feed-v2.json"));
@@ -161,7 +190,7 @@ public sealed class DevHostTests
         var gezondheid = await client.GetFromJsonAsync<HealthDto>("/api/health", RiseJson.Opties);
 
         Assert.AreEqual("[]", verwachtingen);
-        Assert.AreEqual("onbekende schemaversie", gezondheid!.Status);
+        Assert.AreEqual(GezondheidStatus.SchemaversieOnbekend, gezondheid!.Status);
     }
 
     [TestMethod]
@@ -174,7 +203,7 @@ public sealed class DevHostTests
         var gezondheid = await client.GetFromJsonAsync<HealthDto>("/api/health", RiseJson.Opties);
 
         Assert.AreEqual(HttpStatusCode.ServiceUnavailable, agenda.StatusCode);
-        Assert.AreEqual("geen bron", gezondheid!.Status);
+        Assert.AreEqual(GezondheidStatus.GeenBron, gezondheid!.Status);
     }
 
     [TestMethod]
@@ -207,5 +236,6 @@ public sealed class DevHostTests
 
         Assert.AreEqual(HttpStatusCode.NotFound, antwoord.StatusCode);
         Assert.AreEqual("application/json", antwoord.Content.Headers.ContentType!.MediaType);
+        Assert.AreEqual("{\"code\":\"OnbekendEindpunt\"}", await antwoord.Content.ReadAsStringAsync());
     }
 }

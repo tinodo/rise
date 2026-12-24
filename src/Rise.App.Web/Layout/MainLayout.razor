@@ -1,13 +1,14 @@
 @inherits LayoutComponentBase
+@inject ITeksten T
 
-<a class="rise-sla-over" href="#hoofdinhoud">Ga naar de inhoud</a>
+<a class="rise-sla-over" href="#hoofdinhoud">@T["Shell_SlaOver"]</a>
 <header class="rise-kop">
-    <a class="rise-merk" href="" aria-label="RISE, naar de agenda">RISE</a>
-    <nav class="rise-nav" aria-label="Hoofdnavigatie">
-        <NavLink href="" Match="NavLinkMatch.All">Agenda</NavLink>
-        <NavLink href="ontwerp">Ontwerp</NavLink>
+    <a class="rise-merk" href="" aria-label="@T["Shell_Merk_Label"]">RISE</a>
+    <nav class="rise-nav" aria-label="@T["Shell_Nav_Label"]">
+        <NavLink href="" Match="NavLinkMatch.All">@T["Nav_Agenda"]</NavLink>
+        <NavLink href="ontwerp">@T["Nav_Ontwerp"]</NavLink>
     </nav>
-    <span class="rise-kop__rechts"><ThemaSchakelaar /></span>
+    <span class="rise-kop__rechts"><TaalSchakelaar /> <ThemaSchakelaar /></span>
 </header>
 <main id="hoofdinhoud" class="rise-inhoud">
     @Body

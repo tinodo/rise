@@ -114,7 +114,7 @@ public static class AgendaBerekening
             tekort,
             Voorwaardelijk(filter, netwerkenVoorwaardelijk, venster, voorwaardelijkTotaal, vrijNaVoorwaarden),
             perUur,
-            filter == ProfielFilter.MetGpu ? new BeperkingDto(null, null, 0, 0, []) : Beperking(netwerkenBewezen, venster),
+            filter == ProfielFilter.MetGpu ? new BeperkingDto(null, [], 0, 0, []) : Beperking(netwerkenBewezen, venster),
             ExamensInVenster(filter == ProfielFilter.Alles ? examens : filter == ProfielFilter.MetGpu ? gpuExamens : gewoneExamens, venster),
             PerProfiel(examens, feed.Profiles, feed.GpuPools, venster, filter),
             new GpuDto(gpuCapaciteit, feed.GpuPools.Sum(p => p.Gepland), gpuBuffer, gpuVrij));
@@ -222,7 +222,7 @@ public static class AgendaBerekening
     {
         if (bewezen.Count == 0)
         {
-            return new BeperkingDto(null, null, 0, 0, []);
+            return new BeperkingDto(null, [], 0, 0, []);
         }
 
         var krapsteUur = venster

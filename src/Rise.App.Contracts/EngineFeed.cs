@@ -26,7 +26,8 @@ public sealed record FeedExam(
     double Doel,
     IReadOnlyList<FeedVoorwaarde> Voorwaarden);
 
-public sealed record FeedVoorwaarde(string Naam, FeedVoorwaardeToestand Toestand);
+/// <param name="Onderwerp">Het netwerk of de licentie waar de voorwaarde over gaat; een naam uit de gegevens van de instelling, geen tekst om te tonen.</param>
+public sealed record FeedVoorwaarde(VoorwaardeSoort Soort, FeedVoorwaardeToestand Toestand, string? Onderwerp = null);
 
 public enum FeedVoorwaardeToestand
 {
@@ -41,7 +42,7 @@ public sealed record FeedNetwork(
     string Naam,
     bool Aangewezen,
     bool BewijsGeldig,
-    string BeperktDoor,
+    IReadOnlyList<BeperkingsFactor> BeperktDoor,
     int QuotumTekortVcpu,
     IReadOnlyList<FeedUurAanbod> Aanbod);
 

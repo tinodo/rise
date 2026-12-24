@@ -63,7 +63,7 @@ public sealed class RiseApi
         {
             return ApiAntwoord.Fout(
                 429,
-                "Te veel verzoeken. Probeer het over een paar seconden opnieuw.",
+                MeldingCode.TeVeelVerzoeken,
                 new Dictionary<string, string> { ["Retry-After"] = wacht.ToString(CultureInfo.InvariantCulture) });
         }
 
@@ -76,18 +76,18 @@ public sealed class RiseApi
         var feed = await _bron.LeesAsync(cancellationToken);
         if (feed is null)
         {
-            return ApiAntwoord.Fout(503, "Er zijn geen gegevens van de engine beschikbaar.");
+            return ApiAntwoord.Fout(503, MeldingCode.GeenGegevens);
         }
 
         if (feed.SchemaVersion != _opties.ToegestaneSchemaVersie)
         {
             // Een onbekende schemaversie geeft Onbekend en geen getal: liever niets dan een verkeerd getal.
-            return ApiAntwoord.Ok(new AgendaAntwoordDto(false, $"De schemaversie van de engine ({feed.SchemaVersion}) is niet bekend.", null));
+            return ApiAntwoord.Ok(new AgendaAntwoordDto(false, OnbekendReden.SchemaversieOnbekend, null, feed.SchemaVersion));
         }
 
         if (!TryVraag(verzoek, feed, out var vraag))
         {
-            return ApiAntwoord.Fout(400, "De vraag klopt niet: controleer de dag, de tijden (in hele uren) en het profiel.");
+            return ApiAntwoord.Fout(400, MeldingCode.VraagOnjuist);
         }
 
         // De ETag volgt de inhoud van het antwoord, niet alleen het bronmoment: een andere inhoud met hetzelfde
@@ -111,7 +111,7 @@ public sealed class RiseApi
         var feed = await _bron.LeesAsync(cancellationToken);
         if (feed is null)
         {
-            return ApiAntwoord.Fout(503, "Er zijn geen gegevens van de engine beschikbaar.");
+            return ApiAntwoord.Fout(503, MeldingCode.GeenGegevens);
         }
 
         if (feed.SchemaVersion != _opties.ToegestaneSchemaVersie)
@@ -124,7 +124,7 @@ public sealed class RiseApi
             : feed.Exams.Select(e => e.Dag).DefaultIfEmpty().Min();
         if (dag is null)
         {
-            return ApiAntwoord.Fout(400, "De vraag klopt niet: controleer de dag.");
+            return ApiAntwoord.Fout(400, MeldingCode.VraagOnjuist);
         }
 
         var verouderd = _tijd.GetUtcNow() - feed.GeneratedAt > TimeSpan.FromSeconds(_opties.StaleSeconden);
@@ -138,7 +138,7 @@ public sealed class RiseApi
     }
 
     /// <summary>
-    /// De gezondheid is voor iedereen te lezen en noemt daarom alleen de staat van de bron, in een paar woorden:
+    /// De gezondheid is voor iedereen te lezen en noemt daarom alleen de staat van de bron, als vaste code:
     /// geen schemaversie of tijdstip van de feed.
     /// </summary>
     private async ValueTask<ApiAntwoord> Gezondheid(CancellationToken cancellationToken)
@@ -146,10 +146,10 @@ public sealed class RiseApi
         var feed = await _bron.LeesAsync(cancellationToken);
         var status = feed switch
         {
-            null => "geen bron",
-            _ when feed.SchemaVersion != _opties.ToegestaneSchemaVersie => "onbekende schemaversie",
-            _ when _tijd.GetUtcNow() - feed.GeneratedAt > TimeSpan.FromSeconds(_opties.StaleSeconden) => "verouderd",
-            _ => "ok",
+            null => GezondheidStatus.GeenBron,
+            _ when feed.SchemaVersion != _opties.ToegestaneSchemaVersie => GezondheidStatus.SchemaversieOnbekend,
+            _ when _tijd.GetUtcNow() - feed.GeneratedAt > TimeSpan.FromSeconds(_opties.StaleSeconden) => GezondheidStatus.Verouderd,
+            _ => GezondheidStatus.Ok,
         };
         return ApiAntwoord.Ok(new HealthDto(status));
     }

@@ -75,8 +75,15 @@
             "items": {
               "type": "object",
               "properties": {
-                "naam": {
-                  "type": "string"
+                "soort": {
+                  "enum": [
+                    "NetwerkBewezen",
+                    "ImageGoedgekeurd",
+                    "LicentieOpgegeven",
+                    "GpuBeschikbaar",
+                    "QuotumGemeten",
+                    "NetwerkAangewezen"
+                  ]
                 },
                 "toestand": {
                   "enum": [
@@ -85,10 +92,17 @@
                     "Onhaalbaar",
                     "NietGemeten"
                   ]
+                },
+                "onderwerp": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
                 }
               },
               "required": [
-                "naam",
+                "soort",
                 "toestand"
               ]
             }
@@ -126,7 +140,14 @@
             "type": "boolean"
           },
           "beperktDoor": {
-            "type": "string"
+            "type": "array",
+            "items": {
+              "enum": [
+                "Adressen",
+                "Quotum",
+                "Uitrolsnelheid"
+              ]
+            }
           },
           "quotumTekortVcpu": {
             "type": "integer"

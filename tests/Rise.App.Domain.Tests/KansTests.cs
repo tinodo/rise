@@ -46,7 +46,7 @@ public sealed class NegensTests
 [TestClass]
 public sealed class VerwachtingsBeoordelaarTests
 {
-    private static FeedVoorwaarde Voorwaarde(FeedVoorwaardeToestand toestand) => new("Voorwaarde", toestand);
+    private static FeedVoorwaarde Voorwaarde(FeedVoorwaardeToestand toestand) => new(VoorwaardeSoort.ImageGoedgekeurd, toestand);
 
     private static FeedExam Examen(double? kans, params FeedVoorwaardeToestand[] toestanden) =>
         new("e1", "p1", "Wiskunde B", new DateOnly(2027, 1, 14), new TimeOnly(9, 0), new TimeOnly(12, 0), 252, kans, 0.995,
@@ -107,6 +107,15 @@ public sealed class VerwachtingsBeoordelaarTests
     }
 
     [TestMethod]
+    public void Een_toestand_die_het_contract_niet_kent_is_onbekend_en_nooit_op_doel()
+    {
+        var uitkomst = VerwachtingsBeoordelaar.Maak(Examen(0.999, FeedVoorwaardeToestand.InOrde, (FeedVoorwaardeToestand)99), verouderd: false);
+
+        Assert.AreEqual(StatusTaal.Onbekend, uitkomst.Status);
+        Assert.IsNull(uitkomst.Kans);
+    }
+
+    [TestMethod]
     public void Verouderde_gegevens_zijn_onbekend_wat_de_kans_ook_is()
     {
         var uitkomst = VerwachtingsBeoordelaar.Maak(Examen(0.999, FeedVoorwaardeToestand.InOrde), verouderd: true);
@@ -123,12 +132,12 @@ public sealed class VerwachtingsBeoordelaarTests
     }
 
     [TestMethod]
-    public void De_vijf_uitkomsten_hebben_elk_een_eigen_woord_en_groen_hoort_er_niet_bij()
+    public void De_vijf_uitkomsten_zijn_vijf_waarden_en_groen_hoort_er_niet_bij()
     {
-        var woorden = Enum.GetValues<StatusTaal>().Select(s => s.Woord()).ToList();
+        // De woorden staan in de taalbestanden van de app (zie TekstenTests); hier gaat het om de uitkomsten zelf.
+        var namen = Enum.GetNames<StatusTaal>();
 
-        Assert.AreEqual(5, woorden.Count);
-        Assert.AreEqual(5, woorden.Distinct().Count());
-        Assert.IsFalse(woorden.Any(w => w.Contains("groen", StringComparison.OrdinalIgnoreCase) || w.Contains("gereed", StringComparison.OrdinalIgnoreCase)));
+        Assert.AreEqual(5, namen.Length);
+        Assert.IsFalse(namen.Any(n => n.Contains("Groen", StringComparison.OrdinalIgnoreCase) || n.Contains("Gereed", StringComparison.OrdinalIgnoreCase)));
     }
 }

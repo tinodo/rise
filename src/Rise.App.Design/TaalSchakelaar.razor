@@ -1,0 +1,32 @@
+@namespace Rise.App.Design
+@using Microsoft.JSInterop
+@inject TaalKeuze Keuze
+@inject ITeksten T
+@inject IJSRuntime Js
+@inject NavigationManager Navigatie
+
+@* De knop noemt de andere taal in die taal zelf, met het lang-attribuut van die taal. *@
+<FluentButton Appearance="ButtonAppearance.Subtle" OnClick="WisselAsync" lang="@Andere.Code()">
+    @T.Woord(Andere)
+</FluentButton>
+
+@code {
+    private Taal Andere => Keuze.Huidig == Taal.En ? Taal.Nl : Taal.En;
+
+    // De taal geldt vanaf het starten van de pagina: de keuze gaat in de opslag van de browser en de pagina laadt opnieuw,
+    // zonder een taal in het adres (die zou de opslag overrulen). Is de opslag niet te gebruiken (geblokkeerd), dan gaat de
+    // keuze mee in het adres en geldt zij voor deze pagina.
+    private async Task WisselAsync()
+    {
+        var code = Andere.Code();
+        try
+        {
+            await Js.InvokeVoidAsync("localStorage.setItem", TaalKeuze.OpslagSleutel, code);
+            Navigatie.NavigateTo(Navigatie.GetUriWithQueryParameter(TaalKeuze.AdresSleutel, (string?)null), forceLoad: true);
+        }
+        catch (JSException)
+        {
+            Navigatie.NavigateTo(Navigatie.GetUriWithQueryParameter(TaalKeuze.AdresSleutel, code), forceLoad: true);
+        }
+    }
+}

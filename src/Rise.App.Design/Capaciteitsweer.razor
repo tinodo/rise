@@ -1,7 +1,8 @@
 @namespace Rise.App.Design
 @using System.Globalization
+@inject ITeksten T
 
-<figure class="rise-weer" aria-label="Vraag en aanbod per uur">
+<figure class="rise-weer" aria-label="@T["Weer_Label"]">
     <div class="rise-weer__kolommen" aria-hidden="true">
         @foreach (var punt in Uren)
         {
@@ -16,20 +17,20 @@
         }
     </div>
     <figcaption class="rise-weer__legenda">
-        <span><i class="rise-weer__sleutel rise-weer__vraag"></i>vraag</span>
-        <span><i class="rise-weer__sleutel rise-weer__aanbod"></i>aanbod op bewezen netwerken</span>
-        <span><i class="rise-weer__sleutel rise-weer__voorwaardelijk"></i>voorwaardelijk aanbod</span>
-        <span><i class="rise-weer__sleutel rise-weer__boven"></i>tekort: vraag boven aanbod in een soort plekken</span>
+        <span><i class="rise-weer__sleutel rise-weer__vraag"></i>@T["Weer_Legenda_Vraag"]</span>
+        <span><i class="rise-weer__sleutel rise-weer__aanbod"></i>@T.Legenda(Soort)</span>
+        <span><i class="rise-weer__sleutel rise-weer__voorwaardelijk"></i>@T["Weer_Legenda_Voorwaardelijk"]</span>
+        <span><i class="rise-weer__sleutel rise-weer__boven"></i>@T["Weer_Legenda_Tekort"]</span>
     </figcaption>
     <details class="rise-weer__tabel">
-        <summary>Toon als tabel</summary>
+        <summary>@T["Weer_ToonTabel"]</summary>
         <table>
-            <caption class="rise-visueel-verborgen">Vraag en aanbod per uur</caption>
-            <thead><tr><th scope="col">Uur</th><th scope="col">Vraag</th><th scope="col">Aanbod op bewezen netwerken</th><th scope="col">Voorwaardelijk aanbod</th><th scope="col">Tekort</th></tr></thead>
+            <caption class="rise-visueel-verborgen">@T["Weer_Label"]</caption>
+            <thead><tr><th scope="col">@T["Weer_Kolom_Uur"]</th><th scope="col">@T["Weer_Kolom_Vraag"]</th><th scope="col">@T.Kop(Soort)</th><th scope="col">@T["Weer_Kolom_Voorwaardelijk"]</th><th scope="col">@T["Weer_Kolom_Tekort"]</th></tr></thead>
             <tbody>
                 @foreach (var punt in Uren)
                 {
-                    <tr><th scope="row">@punt.Uur.ToString("00", CultureInfo.InvariantCulture):00</th><td>@Nl.Aantal(punt.Vraag)</td><td>@Nl.Aantal(punt.Aanbod)</td><td>@Nl.Aantal(punt.Voorwaardelijk)</td><td>@Nl.Aantal(punt.Tekort)</td></tr>
+                    <tr><th scope="row">@punt.Uur.ToString("00", CultureInfo.InvariantCulture):00</th><td>@T.Opmaak.Aantal(punt.Vraag)</td><td>@T.Opmaak.Aantal(punt.Aanbod)</td><td>@T.Opmaak.Aantal(punt.Voorwaardelijk)</td><td>@T.Opmaak.Aantal(punt.Tekort)</td></tr>
                 }
             </tbody>
         </table>
@@ -43,6 +44,10 @@
     /// <summary>De uren van het gekozen venster; die staan vet.</summary>
     [Parameter]
     public IReadOnlyCollection<int> Venster { get; set; } = [];
+
+    /// <summary>De soort plekken in de grafiek: bepaalt wat "aanbod" noemt (netwerken, de GPU-pool of allebei).</summary>
+    [Parameter]
+    public ProfielFilter Soort { get; set; } = ProfielFilter.ZonderGpu;
 
     private int Schaal
     {
