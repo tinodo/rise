@@ -547,7 +547,10 @@ function Invoke-Acceptance {
             # Schrijfpogingen tellen alleen als blokkade als de controle ctl-write bewees dat bron en middel werken.
             $writeControlOk = ($outcomes.ContainsKey('ctl-write') -and $outcomes['ctl-write'] -ceq 'allowed')
             $outcomes[$attempt.Id] = Resolve-RiseAttemptOutcome -Attempt $attempt -Run $run -Evidence $evidence -WriteControlOk $writeControlOk -FirewallVerdict $firewallVerdict
-            Write-RiseLog -Message ($attempt.Id + ': ' + $outcomes[$attempt.Id] + ' (resultaat van het proces ' + $run.LastResult + ', events ' + (@($evidence.Ids) -join ',') + ', firewall ' + $firewallVerdict + ', gevolg ' + $run.EffectSeen + ')')
+            $preText = ''
+            $preRun = Get-RiseAnyProperty $run @('PreRun')
+            if ($null -ne $preRun) { $preText = ', schrijfstap: resultaat van het proces ' + [string] (Get-RiseAnyProperty $preRun @('LastResult')) + ', bestand ' + [string] (Get-RiseAnyProperty $preRun @('FileCreated')) + ', stap ' + [string] (Get-RiseAnyProperty $preRun @('LaunchStage')) }
+            Write-RiseLog -Message ($attempt.Id + ': ' + $outcomes[$attempt.Id] + ' (resultaat van het proces ' + $run.LastResult + ', events ' + (@($evidence.Ids) -join ',') + ', firewall ' + $firewallVerdict + ', gevolg ' + $run.EffectSeen + $preText + ')')
         }
     }
     catch {
