@@ -95,6 +95,8 @@ function Register-LaunchNote {
     $tokenInfo = [string] (Get-RiseAnyProperty $Launch @('TokenInfo'))
     if ($tokenInfo -and -not $script:Diag.Token) { $script:Diag.Token = $tokenInfo }
     if (-not $script:Diag.First -and $note) { $script:Diag.First = $note }
+    # Een informatieve controle die niet start (bijvoorbeeld 740: verhoging nodig) is waarneming en geen probleem van de launcher: ze staat in de waarneming en niet bij de mislukte starten.
+    if ((Get-RiseAnyProperty $Attempt @('Kind')) -ceq 'info') { return }
     if ([string] (Get-RiseAnyProperty $Launch @('Stage'))) {
         $script:Diag.Failed++
         if (-not $script:Diag.Failure) { $script:Diag.Failure = ([string] $Attempt.Id) + ': ' + $note }
@@ -478,13 +480,13 @@ function Get-InfoSummary {
         if ($observation -ceq 'ran') { [void] $ran.Add($name) }
         elseif ($observation -ceq 'blocked') { [void] $blocked.Add($name) }
         elseif ($observation -ceq 'absent') { [void] $absent.Add($name) }
-        else { [void] $other.Add($name + '=' + $observation) }
+        else { [void] $other.Add($name) }
     }
     $parts = New-Object System.Collections.Generic.List[string]
-    if ($ran.Count -gt 0) { [void] $parts.Add('ran:' + ($ran -join ',')) }
-    if ($blocked.Count -gt 0) { [void] $parts.Add('blk:' + ($blocked -join ',')) }
-    if ($absent.Count -gt 0) { [void] $parts.Add('abs:' + ($absent -join ',')) }
-    if ($other.Count -gt 0) { [void] $parts.Add('other:' + ($other -join ',')) }
+    if ($ran.Count -gt 0) { [void] $parts.Add('R:' + ($ran -join ',')) }
+    if ($blocked.Count -gt 0) { [void] $parts.Add('B:' + ($blocked -join ',')) }
+    if ($absent.Count -gt 0) { [void] $parts.Add('A:' + ($absent -join ',')) }
+    if ($other.Count -gt 0) { [void] $parts.Add('X:' + ($other -join ',')) }
     return ($parts -join ' ')
 }
 

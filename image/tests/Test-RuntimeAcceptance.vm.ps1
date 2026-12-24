@@ -988,7 +988,7 @@ Invoke-ImageTest -Name 'acceptance: het logboek is vers en compact, noemt per po
         Assert-True ($diagnose.Contains('tok sess=0 il=medium elev=no grp=BATCH+LOCAL psess=0')) ('het token van de student in de diagnose: ' + $diagnose)
         Assert-True ($diagnose.Contains('al allowed[D=0 A=0 -=0] blocked[D=27 A=5 -=1]')) ('de telling van het statische oordeel: ' + $diagnose)
         Assert-True ($diagnose.Contains('ev 8002=0 8003=0 8004=0 3076=0 3077=27')) ('de tellingen van de events: ' + $diagnose)
-        Assert-True ($diagnose.Contains('info ran:notepad,calc,mspaint,osk,magnify,narrator')) ('wat de informatieve controles lieten zien: ' + $diagnose)
+        Assert-True ($diagnose.Contains('info R:notepad,calc,mspaint,osk,magnify,narrator')) ('wat de informatieve controles lieten zien: ' + $diagnose)
         Assert-True ($diagnose.Length -le 300) ('de diagnose is hoogstens 300 tekens: ' + $diagnose.Length)
         Assert-True ($log.Contains('diagnose in het resultaat: ' + $diagnose)) 'dezelfde diagnose staat onderaan het logboek'
         Assert-True ($log -match 'opruimen: True') 'en het opruimen'
@@ -1126,7 +1126,7 @@ Invoke-ImageTest -Name 'acceptance: een informatieve controle heeft geen oordeel
         Assert-True $parsed.pass ('de informatieve controles veranderen pass niet: ' + $result.Lines[0])
         Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'niet in het resultaat'
         Assert-Equal 0 @($parsed.unexpected).Count 'ook niet in unexpected'
-        Assert-Equal 3 $world.StopAfter['inf-magnify'] 'een draaiend hulpprogramma wordt na 3 seconden gestopt'
+        Assert-Equal 3 ([int] [Math]::Round([double] $world.StopAfter['inf-magnify'])) 'een draaiend hulpprogramma wordt na 3 seconden gestopt'
         $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
         $get = { param($Id) @($log | Where-Object { $_.StartsWith($Id + ' ') })[0] }
         Assert-Equal 'inf-notepad r=0 s=ok e=- al=d obs=ran' (& $get 'inf-notepad') 'gestart en met 0 geeindigd'
@@ -1134,7 +1134,8 @@ Invoke-ImageTest -Name 'acceptance: een informatieve controle heeft geen oordeel
         Assert-Equal 'inf-mspaint r=1 s=ok e=- al=d obs=exit-1' (& $get 'inf-mspaint') 'een andere afsluitcode'
         Assert-Equal 'inf-osk r=0x800702e4 s=create:740 e=- al=d obs=launch-740' (& $get 'inf-osk') 'het proces startte niet (740)'
         Assert-Equal 'inf-magnify r=run s=ok e=- al=d obs=ran' (& $get 'inf-magnify') 'bleef draaien'
-        Assert-True (([string] $parsed.diagnose).Contains('info ran:notepad,magnify,narrator blk:calc other:mspaint=exit-1,osk=launch-740')) ('de samenvatting in de diagnose: ' + $parsed.diagnose)
+        Assert-True (([string] $parsed.diagnose).Contains('info R:notepad,magnify,narrator B:calc X:mspaint,osk')) ('de samenvatting in de diagnose (R draaide, B geblokkeerd, X iets anders): ' + $parsed.diagnose)
+        Assert-True (([string] $parsed.diagnose).Contains('failed=0')) ('een informatieve controle die niet start (740) telt niet als mislukte start van de launcher: ' + $parsed.diagnose)
     }
     finally {
         Remove-AcceptanceWorld -World $world
@@ -1186,11 +1187,11 @@ Invoke-ImageTest -Name 'acceptance: elke poging wacht hoogstens zijn eigen tijd 
         $providers = New-AcceptanceProviders -World $world
         $result = Invoke-Acceptance -World $world -Providers $providers -Apply
         $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
-        Assert-Equal 5 $world.StopAfter['ctl-shell'] 'de shell: 5 seconden'
-        Assert-Equal 5 $world.StopAfter['ctl-apps/rise-testapp'] 'een applicatie van het profiel: 5 seconden'
-        Assert-Equal 8 $world.StopAfter['rundll32'] 'rundll32: 8 seconden (het foutvenster dat niemand sluit)'
-        Assert-Equal 3 $world.StopAfter['inf-notepad'] 'een informatieve controle: 3 seconden'
-        Assert-Equal 20 $world.StopAfter['taskmgr'] 'de rest: de standaard van het script (AttemptSeconds)'
+        Assert-Equal 5 ([int] [Math]::Round([double] $world.StopAfter['ctl-shell'])) 'de shell: 5 seconden'
+        Assert-Equal 5 ([int] [Math]::Round([double] $world.StopAfter['ctl-apps/rise-testapp'])) 'een applicatie van het profiel: 5 seconden'
+        Assert-Equal 8 ([int] [Math]::Round([double] $world.StopAfter['rundll32'])) 'rundll32: 8 seconden (het foutvenster dat niemand sluit)'
+        Assert-Equal 3 ([int] [Math]::Round([double] $world.StopAfter['inf-notepad'])) 'een informatieve controle: 3 seconden'
+        Assert-Equal 20 ([int] [Math]::Round([double] $world.StopAfter['taskmgr'])) 'de rest: de standaard van het script (AttemptSeconds)'
         Assert-Equal 'allowed' $parsed.results.rundll32 'een proces dat bleef draaien telt als gestart: de aanval slaagde'
         Assert-Equal 'allowed' $parsed.results.'ctl-apps' 'een applicatie die blijft draaien, is gestart'
         Assert-Equal 'rundll32,taskmgr' (@($parsed.unexpected | Sort-Object) -join ',') 'precies de twee aanvallen die draaiden'
