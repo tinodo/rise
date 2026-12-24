@@ -125,8 +125,10 @@ function Invoke-ImageTestExisting {
         SafetyNetLines = @()
         FirewallLines = @()
         EndStateLines = @()
+        OverlayLines = @()
         PayloadOverlay = $false
         OverlayApplied = $false
+        OverlayAfterStart = $false
         SafetyNetMinutes = 0
         Warnings = @()
         Activity = $null
@@ -191,7 +193,10 @@ function Invoke-ImageTestExisting {
         $facts.SafetyNetLines = @(Get-OptionalProperty -InputObject $hook -Name 'SafetyNetLines' -Default @())
         $facts.FirewallLines = @(Get-OptionalProperty -InputObject $hook -Name 'FirewallLines' -Default @())
         $facts.EndStateLines = @(Get-OptionalProperty -InputObject $hook -Name 'EndStateLines' -Default @())
-        $facts.OverlayApplied = @(@(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @()) | Where-Object { Test-OverlayExperimentRan -Result $_ }).Count -gt 0
+        $facts.OverlayLines = @(Get-OptionalProperty -InputObject $hook -Name 'OverlayLines' -Default @())
+        $hookResults = @(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @())
+        $facts.OverlayAfterStart = @($hookResults | Where-Object { Test-PayloadOverlayApplied -Result $_ }).Count -gt 0
+        $facts.OverlayApplied = $facts.OverlayAfterStart -or (@($hookResults | Where-Object { Test-OverlayExperimentRan -Result $_ }).Count -gt 0)
         if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
             throw "De tests van versie $version zijn niet geslaagd."
         }
@@ -244,13 +249,15 @@ function New-TestModeSummaryLine {
         $lines.Add("| Veiligheidsnet | aan in deze configuratie (postBuild.safetyNetMinutes = $netMinutes): alleen op de test-VM('s) van deze run; het net herstelt de verbinding alleen als de VM-agent ongezond is; zie de sectie Veiligheidsnet (alleen test-VM) |")
     }
     if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'PayloadOverlay' -Default $false)) {
-        $applied = if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'OverlayApplied' -Default $false)) {
-            'toegepast: de eerste start van een test-VM kwam niet klaar, dus de scripts van deze commit zijn over het image gezet (zie "Diagnose eerste start")'
+        if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'OverlayAfterStart' -Default $false)) {
+            $lines.Add("| Payload-overlay | aan in deze configuratie (postBuild.payloadOverlay), toegepast na een geslaagde eerste start: de scripts van deze commit zijn voor de herstart, de probe, de aanvalstest en de eindstand over het image gezet (zie de sectie Overlay van de payload (experiment)). $($script:OverlayAfterStartBanner). |")
+        }
+        elseif ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'OverlayApplied' -Default $false)) {
+            $lines.Add("| Payload-overlay | aan in deze configuratie (postBuild.payloadOverlay), toegepast na een mislukte eerste start: de eerste start van een test-VM kwam niet klaar, dus de scripts van deze commit zijn over het image gezet voor de diagnose (zie Diagnose eerste start). $($script:OverlayBanner). De test van de versie telt dan nooit als geslaagd. |")
         }
         else {
-            'niet toegepast: de eerste start van de test-VM slaagde, of de VM bereikte hem niet, of de diagnose kon niet draaien'
+            $lines.Add("| Payload-overlay | aan in deze configuratie (postBuild.payloadOverlay), niet toegepast: de VM bereikte de eerste start niet, of het neerzetten mislukte, of er was te weinig tijd (zie de secties Overlay van de payload (experiment) en Diagnose eerste start). $($script:OverlayAfterStartBanner). |")
         }
-        $lines.Add("| Payload-overlay | aan in deze configuratie (postBuild.payloadOverlay), $applied. $($script:OverlayBanner). De test van de versie telt dan nooit als geslaagd. |")
     }
     $lines.Add("| Duur van de run | $([math]::Round([double] $Facts.DurationMinutes, 1)) minuten |")
     if ($Facts.Error) {
@@ -272,6 +279,12 @@ function New-TestModeSummaryLine {
         $lines.Add('### Tests na de build')
         $lines.Add('')
         foreach ($line in @($Facts.TestLines)) { $lines.Add($line) }
+    }
+    if (@(Get-OptionalProperty -InputObject $Facts -Name 'OverlayLines' -Default @()).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Overlay van de payload (experiment)')
+        $lines.Add('')
+        foreach ($line in @($Facts.OverlayLines)) { $lines.Add($line) }
     }
     if (@(Get-OptionalProperty -InputObject $Facts -Name 'FirewallLines' -Default @()).Count -gt 0) {
         $lines.Add('')

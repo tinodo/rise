@@ -1,5 +1,6 @@
-# Write-OverlayChunk.ps1 - draait met Run Command op de test-VM (SYSTEM, Windows PowerShell 5.1, alleen ASCII), alleen voor experiment D (de overlay van
-# de payload: alleen in mode test, alleen met postBuild.payloadOverlay, alleen op de test-VM van de run). De pipeline zet voor dit script
+# Write-OverlayChunk.ps1 - draait met Run Command op de test-VM (SYSTEM, Windows PowerShell 5.1, alleen ASCII), alleen voor de overlay van de payload (alleen in
+# mode test, alleen met postBuild.payloadOverlay, alleen op de test-VM van de run: na een mislukte eerste start voor de diagnose en na een geslaagde eerste start voor de rest van
+# de test). De pipeline zet voor dit script
 # $RiseOverlayIndex (het nummer van het stuk, vanaf 0) en $RiseOverlayData (het stuk tekst, met ~ voor een regeleinde). Het script zet het stuk in een
 # eigen bestand in een tijdelijke map (een stuk opnieuw sturen overschrijft hetzelfde bestand) en meldt de lengte. De laatste regel is
 # RISE-OVERLAY-CHUNK {"ok":true,"index":0,"length":20000}

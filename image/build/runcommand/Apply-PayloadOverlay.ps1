@@ -1,5 +1,5 @@
-# Apply-PayloadOverlay.ps1 - draait met Run Command op de test-VM (SYSTEM, Windows PowerShell 5.1, alleen ASCII), alleen voor experiment D (de overlay van
-# de payload: alleen in mode test, alleen met postBuild.payloadOverlay, alleen op de test-VM van de run, en alleen als de eerste start niet klaar kwam).
+# Apply-PayloadOverlay.ps1 - draait met Run Command op de test-VM (SYSTEM, Windows PowerShell 5.1, alleen ASCII), alleen voor de overlay van de payload (alleen in
+# mode test, alleen met postBuild.payloadOverlay, alleen op de test-VM van de run: na een mislukte eerste start voor de diagnose en na een geslaagde eerste start voor de rest van de test).
 # Het script voegt de stukken van Write-OverlayChunk.ps1 samen, controleert de lengte en de SHA-256 van het geheel (de pipeline zet $RiseOverlayChunks,
 # $RiseOverlayLength en $RiseOverlaySha256) en pakt elk bestand uit (base64, gzip) en controleert zijn lengte en SHA-256. Pas als alles klopt, zet het
 # de bestanden neer onder C:\RISE (alleen probe.ps1 en bin\...): een bestaand bestand wordt ter plekke overschreven, zodat het zijn rechten houdt; een nieuw

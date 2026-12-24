@@ -1836,6 +1836,8 @@ function Format-TestVmLine {
         $lines.Add("  - Duur per stap: $(@($Result.Steps | ForEach-Object { "$($_.Name) $(Format-Minute -Seconds $_.Seconds) min" }) -join '; ')")
     }
     $computerName = [string] (Get-OptionalProperty -InputObject $Result -Name 'ComputerName' -Default '')
+    # Na de overlay van de payload draaien de probe en de aanvalstest met de scripts uit de repository: de regels zeggen dat.
+    $repositoryNote = if (Test-PayloadOverlayApplied -Result $Result) { ' [experiment: gemeten met de scripts uit de repository, niet met die uit het image]' } else { '' }
     $entraJoin = Get-OptionalProperty -InputObject $Result -Name 'EntraJoin'
     $extension = @($Result.Steps | Where-Object { $_.Name -eq 'entra-extensie' }) | Select-Object -First 1
     if ($computerName) {
@@ -1864,7 +1866,7 @@ function Format-TestVmLine {
     }
     if ($null -ne $Result.Probe) {
         $reasons = @($Result.Probe.reasons)
-        $lines.Add("  - Probe: ready=$(([string] $Result.Probe.ready).ToLowerInvariant()); imageversie $(if ($Result.Probe.imageVersion) { $Result.Probe.imageVersion } else { '(leeg)' }); Windows-build $(if ($Result.Probe.windowsBuild) { $Result.Probe.windowsBuild } else { '(leeg)' }); redenen: $(if ($reasons.Count -gt 0) { $reasons -join ', ' } else { 'geen' })")
+        $lines.Add("  - Probe: ready=$(([string] $Result.Probe.ready).ToLowerInvariant()); imageversie $(if ($Result.Probe.imageVersion) { $Result.Probe.imageVersion } else { '(leeg)' }); Windows-build $(if ($Result.Probe.windowsBuild) { $Result.Probe.windowsBuild } else { '(leeg)' }); redenen: $(if ($reasons.Count -gt 0) { $reasons -join ', ' } else { 'geen' })$repositoryNote")
         $modeReasons = @($reasons | Where-Object { $script:AuditExpectedProbeReasons -contains $_ })
         if ($modeReasons.Count -gt 0) {
             if ($Mode -eq 'audit') {
@@ -1881,7 +1883,7 @@ function Format-TestVmLine {
             $counts[[string] $property.Value]++
         }
         $unexpected = @($Result.Acceptance.unexpected)
-        $lines.Add("  - Aanvalstest: pass=$(([string] $Result.Acceptance.pass).ToLowerInvariant()); voorbereiding $($Result.Acceptance.setup); geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error); afwijkend (niet zoals verwacht): $(if ($unexpected.Count -gt 0) { $unexpected -join ', ' } else { 'geen' })")
+        $lines.Add("  - Aanvalstest: pass=$(([string] $Result.Acceptance.pass).ToLowerInvariant()); voorbereiding $($Result.Acceptance.setup); geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error); afwijkend (niet zoals verwacht): $(if ($unexpected.Count -gt 0) { $unexpected -join ', ' } else { 'geen' })$repositoryNote")
         $acceptanceDiagnose = Get-AcceptanceDiagnoseText -Acceptance $Result.Acceptance
         if ($acceptanceDiagnose) {
             $lines.Add("  - Diagnose van de launcher van de aanvalstest (gemeten op de VM: taalmodus, aanmeldtype, afsluitcode van het eerste proces, mislukte starten): $acceptanceDiagnose")
@@ -1908,6 +1910,10 @@ function Format-TestVmLine {
     $firewall = Get-OptionalProperty -InputObject $Result -Name 'Firewall'
     if ($null -ne $firewall) {
         $lines.Add("  - Firewall bij de eerste start: $(Get-FirstBootFirewallStatusText -Firewall $firewall); zie de sectie 'Firewall bij de eerste start' hieronder.")
+    }
+    $overlayAfterStart = Get-OptionalProperty -InputObject $Result -Name 'Overlay'
+    if ($null -ne $overlayAfterStart) {
+        $lines.Add("  - Overlay van de payload (experiment, na de geslaagde eerste start): $(Get-PayloadOverlayStatusText -Overlay $overlayAfterStart); zie de sectie 'Overlay van de payload (experiment)' hieronder. $($script:OverlayAfterStartBanner).")
     }
     $safetyNet = Get-OptionalProperty -InputObject $Result -Name 'SafetyNet'
     if ($null -ne $safetyNet) {

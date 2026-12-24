@@ -231,7 +231,7 @@
           "type": "boolean"
         },
         "payloadOverlay": {
-          "description": "Alleen voor mode test en alleen in een eigen configuratie (image/config/rise-smoke-test-overlay.json), nooit in een gewone configuratie: mode build weigert true. Experiment D: komt de eerste start van de test-VM niet klaar, dan zet de pipeline de scripts van de payload uit de gecheckte commit (C:\\RISE\\bin, C:\\RISE\\bin\\lib en C:\\RISE\\probe.ps1) over de scripts in het image heen, start de taak RISE First Boot opnieuw en leest wat er gebeurt. Dit bewijst de scripts, niet het image: de test van de versie blijft mislukt, ook als de overlay slaagt. Standaard false.",
+          "description": "Alleen voor mode test en alleen in een eigen configuratie (image/config/rise-smoke-test-overlay.json), nooit in een gewone configuratie: mode build weigert true. De pipeline zet de scripts van de payload uit de gecheckte commit (C:\\RISE\\bin, C:\\RISE\\bin\\lib en C:\\RISE\\probe.ps1, ook bestanden die alleen in de repository staan) over de scripts in het image heen, alleen op de test-VM van de run en met Run Command: na een geslaagde eerste start voor de herstart, de probe, de aanvalstest en de eindstand (zodat de rest van de test met de scripts uit de repository draait) en na een mislukte eerste start voor de diagnose (experiment D: de taak RISE First Boot start dan opnieuw en de pipeline leest wat er gebeurt). De overlay verwijdert niets. Dit bewijst de scripts, niet het image: de test van de versie telt nooit als geslaagd, ook als de overlay slaagt. Standaard false.",
           "type": "boolean"
         },
         "safetyNetMinutes": {

@@ -128,7 +128,7 @@ function Invoke-PostBuildTests {
         $Context.TestVmSink.Add(@{ Size = 'Standard_D4s_v5'; Minutes = [double] 30; NetworkMinutes = [double] 30; Region = 'westeurope'; Gallery = 'rise_exam_primary' })
         $script:Fake.Vms.Add("vm-risetest-$i")
     }
-    return [pscustomobject]@{ Passed = [bool] $hook.Passed; TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }) }
+    return [pscustomobject]@{ Passed = [bool] $hook.Passed; TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }); OverlayLines = $(if ($hook.ContainsKey('OverlayLines')) { @($hook.OverlayLines) } else { @() }) }
 }
 
 function Invoke-Capture {
@@ -389,10 +389,11 @@ try {
     Invoke-ImageTest -Name 'Mode test met postBuild.payloadOverlay: de teststap krijgt de bestanden van het manifest en de commit, een gewone configuratie krijgt niets, en de samenvatting noemt de overlay' -Action {
         $overlayConfig = 'image/config/rise-smoke-test-overlay.json'
         $banner = 'experiment: payload uit de repository over het image gezet; dit bewijst de scripts, NIET het image'
+        $afterBanner = 'experiment: scripts uit de repository; dit bewijst de scripts, NIET het image; de test telt nooit als geslaagd'
         $plain = Invoke-ModeRun -Name 'o0'
         Assert-Equal '' $plain.Error "een gewone configuratie slaagt (fout: '$($plain.Error)')"
         Assert-True ($null -eq $script:HookContext.PayloadOverlay) 'een gewone configuratie: de teststap krijgt geen bestanden voor de overlay'
-        Assert-True ($plain.Summary -notmatch 'Payload-overlay') 'en de samenvatting noemt de overlay niet'
+        Assert-True ($plain.Summary -notmatch 'Payload-overlay' -and $plain.Summary -notmatch 'Overlay van de payload') 'en de samenvatting noemt de overlay niet'
 
         $run = Invoke-ModeRun -Name 'o1' -Config $overlayConfig
         Assert-Equal '' $run.Error "met de overlay-configuratie slaagt de run als de teststap slaagt (fout: '$($run.Error)')"
@@ -403,19 +404,36 @@ try {
         Assert-Equal 1 @($given.Files | Where-Object { $_.target -eq 'C:\RISE\bin\first-boot.ps1' -and $_.class -eq 'runtime' -and $_.sha256 -match '^[0-9a-f]{64}$' }).Count 'met de records van het manifest (first-boot.ps1, runtime, SHA-256)'
         Assert-True ($script:HookContext.Experiments -eq $true) 'in mode test, met de experimenten'
         Assert-Equal 'rise_exam_primary' $script:HookContext.Versions[0].Gallery 'nog steeds alleen een bestaande versie'
-        Assert-True ($run.Output -match 'postBuild\.payloadOverlay staat aan: komt de eerste start van de test-VM niet klaar') 'het log meldt dat de overlay aan staat'
-        Assert-True ($run.Summary -match '\| Payload-overlay \| aan in deze configuratie \(postBuild\.payloadOverlay\), niet toegepast: de eerste start van de test-VM slaagde') 'de samenvatting: aan, niet toegepast'
-        Assert-True ($run.Summary.Contains($banner) -and $run.Summary -match 'De test van de versie telt dan nooit als geslaagd') 'met het kader'
+        Assert-True ($run.Output -match 'postBuild\.payloadOverlay staat aan: de pipeline zet de payload uit de repository over het image heen op de test-VM, na een geslaagde eerste start voor de rest van de test') 'het log meldt dat de overlay aan staat'
+        Assert-True ($run.Output.Contains('de test van de versie telt nooit als geslaagd')) 'en dat de test nooit als geslaagd telt'
+        Assert-True ($run.Summary -match '\| Payload-overlay \| aan in deze configuratie \(postBuild\.payloadOverlay\), niet toegepast: de VM bereikte de eerste start niet, of het neerzetten mislukte, of er was te weinig tijd') 'de samenvatting: aan, niet toegepast'
+        Assert-True ($run.Summary.Contains($afterBanner)) 'met het kader van de overlay na een geslaagde eerste start'
+        Assert-True ($run.Summary -notmatch '### Overlay van de payload') 'zonder regels van de teststap geen sectie'
         Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'sig image-version create', 'sig image-version update', 'sig image-version delete', 'vm create', 'deployment group create' }).Count 'nog steeds niets gebouwd en niets in de galleries gewijzigd'
 
-        # De teststap meldt dat de overlay draaide: de samenvatting zegt toegepast, en de run mislukt omdat de test mislukt is.
+        # De teststap meldt dat de overlay na een mislukte eerste start draaide (experiment D): de samenvatting zegt toegepast, en de run mislukt omdat de test mislukt is.
         $overlayRan = [pscustomobject]@{ Diagnose = [pscustomobject]@{ Experiments = @([pscustomobject]@{ Id = 'D' }) } }
         $hook = @{ Passed = $false; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT'); DiagnoseLines = @('#### Test-VM 1 (gallery rise_exam_primary, regio westeurope)'); Vms = 1; Results = @($overlayRan) }
         $applied = Invoke-ModeRun -Name 'o2' -Config $overlayConfig -Option @{ Hook = $hook }
         Assert-True ($applied.Error -match 'De tests van versie 2026\.12\.1 zijn niet geslaagd') 'de run mislukt'
         Assert-True ($applied.Summary -match '\| Resultaat \| mislukt \|') 'de samenvatting zegt mislukt'
-        Assert-True ($applied.Summary -match '\| Payload-overlay \| aan in deze configuratie \(postBuild\.payloadOverlay\), toegepast: de eerste start van een test-VM kwam niet klaar, dus de scripts van deze commit zijn over het image gezet') 'en dat de overlay is toegepast'
-        Assert-True ($applied.Summary.Contains($banner)) 'met het kader'
+        Assert-True ($applied.Summary -match '\| Payload-overlay \| aan in deze configuratie \(postBuild\.payloadOverlay\), toegepast na een mislukte eerste start: de eerste start van een test-VM kwam niet klaar, dus de scripts van deze commit zijn over het image gezet voor de diagnose') 'en dat de overlay is toegepast, na een mislukte eerste start'
+        Assert-True ($applied.Summary.Contains($banner) -and $applied.Summary -match 'De test van de versie telt dan nooit als geslaagd') 'met het kader van experiment D'
+
+        # De teststap meldt dat de overlay na een GESLAAGDE eerste start de scripts neerzette: de rij zegt dat, de sectie staat na Tests na de build en voor de firewall, en de run mislukt omdat de test nooit slaagt.
+        $afterStart = [pscustomobject]@{ Overlay = [pscustomobject]@{ Applied = $true; Outcome = 'applied' } }
+        $sectionLines = @('#### Test-VM 1 (gallery rise_exam_primary, regio westeurope)', '', "**$afterBanner.**", '', '- Uitkomst: de scripts zijn neergezet.')
+        $hook = @{ Passed = $false; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT'); DiagnoseLines = @(); Vms = 1; Results = @($afterStart); OverlayLines = $sectionLines }
+        $after = Invoke-ModeRun -Name 'o3' -Config $overlayConfig -Option @{ Hook = $hook }
+        Assert-True ($after.Error -match 'De tests van versie 2026\.12\.1 zijn niet geslaagd') 'de run mislukt, want de test slaagt nooit met de overlay'
+        Assert-True ($after.Summary -match '\| Payload-overlay \| aan in deze configuratie \(postBuild\.payloadOverlay\), toegepast na een geslaagde eerste start: de scripts van deze commit zijn voor de herstart, de probe, de aanvalstest en de eindstand over het image gezet') 'de rij: toegepast na een geslaagde eerste start'
+        Assert-True ($after.Summary.Contains($afterBanner)) 'met het kader'
+        Assert-True ($after.Summary -notmatch 'toegepast na een mislukte eerste start') 'en niet als experiment D'
+        $tests = $after.Summary.IndexOf('### Tests na de build')
+        $section = $after.Summary.IndexOf('### Overlay van de payload (experiment)')
+        $telling = $after.Summary.IndexOf('### Telling voor het gedeelde budget')
+        Assert-True ($tests -ge 0 -and $section -gt $tests -and $telling -gt $section) 'de sectie Overlay van de payload staat na Tests na de build en voor de telling'
+        Assert-True ($after.Summary -match '(?s)### Overlay van de payload \(experiment\)\s+#### Test-VM 1 \(gallery rise_exam_primary, regio westeurope\)') 'met de regels van de teststap'
     }
 
     Invoke-ImageTest -Name 'Configuratie: postBuild.payloadOverlay staat alleen in rise-smoke-test-overlay.json (een kopie van rise-smoke-test.json) en alleen mode test accepteert die configuratie' -Action {
