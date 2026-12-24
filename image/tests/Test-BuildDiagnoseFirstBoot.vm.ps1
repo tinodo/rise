@@ -157,7 +157,8 @@ Invoke-ImageTest -Name 'Deel 2: de taak (staat, laatste uitvoering als hex, prin
     Assert-True ($run.Text.Contains('gemiste uitvoeringen 0')) 'NumberOfMissedRuns'
     Assert-True ($run.Text.Contains('TAAK triggers: BootTrigger (Enabled true; Delay PT30S)')) 'de trigger uit de XML: alleen een BootTrigger'
     Assert-True ($run.Text.Contains('TAAK principal: UserId S-1-5-18; RunLevel HighestAvailable')) 'de principal'
-    Assert-True ($run.Text.Contains('first-boot.ps1" -Apply; Enabled (instelling) true')) 'de actie en de instelling Enabled'
+    Assert-True ($run.Text.Contains('first-boot.ps1" -Apply')) 'de actie'
+    Assert-True ($run.Text.Contains('TAAK instelling: Enabled true')) 'de instelling Enabled staat op een eigen regel, buiten het bereik van een lange actie'
     Assert-True ($run.Text.Contains('TAAKLOG Microsoft-Windows-TaskScheduler/Operational: UIT')) 'het logboek van de Taakplanner staat uit'
     Assert-True ($run.Json.task -eq 'found') 'de resultaatregel zegt dat de taak er is'
 
@@ -178,6 +179,12 @@ Invoke-ImageTest -Name 'Deel 2: de taak (staat, laatste uitvoering als hex, prin
     Assert-True ($unsigned.Text -match 'resultaat 0x80041326 \(de taak is uitgezet\); volgende ; gemiste uitvoeringen 2') 'hetzelfde resultaat als getal zonder teken, met gemiste uitvoeringen'
     Assert-True ($unsigned.Text.Contains('TAAK XML: niet te lezen')) 'zonder XML wordt dat gemeld'
     Assert-True ($disabled.Text.Contains('TAAK triggers: GEEN in de XML')) 'zonder triggers'
+
+    # De XML van schtasks.exe (Constrained Language Mode) laat standaardwaarden weg: een BootTrigger zonder eigenschappen is <BootTrigger />.
+    $bare = Invoke-DiagnosePart -Part 2 -Provider (New-FakeProvider -Override @{ Task = { param($Name) @{ Found = $true; Source = 'schtasks.exe'; Note = ''; State = 'Ready'; LastRun = 'N/A'; NextRun = 'N/A'; LastResult = '267011'; Missed = $null; Xml = '<Task><Triggers><BootTrigger /><TimeTrigger><Enabled>false</Enabled><Delay>PT1M</Delay></TimeTrigger></Triggers><Principals><Principal id="Author"><UserId>S-1-5-18</UserId></Principal></Principals><Settings></Settings><Actions><Exec><Command>powershell.exe</Command></Exec></Actions></Task>' } } })
+    Assert-True ($bare.Text.Contains('TAAK triggers: BootTrigger (Enabled niet in de XML (standaard aan); Delay geen); TimeTrigger (Enabled false; Delay PT1M)')) "een trigger zonder eigenschappen wordt gevonden en een lege Enabled is de standaard ($($bare.Text))"
+    Assert-True ($bare.Text.Contains('RunLevel niet in de XML (standaard LeastPrivilege); LogonType niet in de XML')) 'een ontbrekende RunLevel en LogonType'
+    Assert-True ($bare.Text.Contains('TAAK instelling: Enabled niet in de XML (standaard aan)')) 'een ontbrekende instelling Enabled is de standaard'
 }
 
 Invoke-ImageTest -Name 'Deel 3: het plan van first-boot.ps1 zonder -Apply, met de opdracht van de taak, de afsluitcode, een tijdslimiet en fouten' -Action {
