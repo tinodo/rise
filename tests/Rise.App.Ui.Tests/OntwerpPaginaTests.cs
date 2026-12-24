@@ -99,7 +99,7 @@ public sealed class OntwerpPaginaTests : UiTestBasis
         var cut = Render<Ontwerp>();
 
         var woorden = cut.FindAll(".rise-paneel")[0].QuerySelectorAll(".rise-status__woord").Select(w => w.TextContent).ToArray();
-        CollectionAssert.AreEqual(new[] { "Op doel", "Onder doel", "Niet gekwalificeerd", "Onhaalbaar", "Onbekend" }, woorden);
+        CollectionAssert.AreEqual(new[] { "Op doel", "Onder doel", "Voorwaarde ontbreekt", "Onhaalbaar", "Onbekend" }, woorden);
         Assert.AreEqual(1, cut.FindAll(".rise-groen").Count, "Alleen het bewezen voorbeeld is groen.");
     }
 }

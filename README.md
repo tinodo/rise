@@ -49,7 +49,7 @@ Een plan berekenen, zonder iets in Azure te maken:
 dotnet run --project src\Rise.Plan\Rise.Plan.csproj -c Release -- --exam samples\1000-two-regions\exam.json --pools samples\1000-two-regions\pools.json --params samples\1000-two-regions\params.json
 ```
 
-Controles in GitHub, geen ervan raakt Azure. `codeql.yml` bouwt en scant de engine (`Rise.sln`) en de app (`Rise.App.sln`) bij pushes naar `main`, bij pull requests en elke week. `dependency-review.yml` weigert een pull request die een pakket met een bekende kwetsbaarheid van ernst gemiddeld of hoger toevoegt. Dependabot werkt de NuGet-pakketten en de GitHub Actions bij (`.github\dependabot.yml`) en zet pakketten uit dezelfde .NET-uitgave samen in één pull request. Geheimscan en push-beveiliging staan in de instellingen van de repository aan.
+Controles in GitHub, geen ervan raakt Azure. `codeql.yml` bouwt en scant de engine (`Rise.sln`) en de app (`Rise.App.sln`) bij pushes naar `main`, bij pull requests en elke week. `dependency-review.yml` weigert een pull request die een pakket met een bekende kwetsbaarheid van ernst gemiddeld of hoger toevoegt. Dependabot werkt de NuGet-pakketten en de GitHub Actions bij (`.github\dependabot.yml`) en zet pakketten uit dezelfde .NET-uitgave samen in één pull request. Geheimscan en push-beveiliging staan in de instellingen van de repository aan, en ook het privé melden van kwetsbaarheden: wie iets vindt, hoeft het niet in het openbaar te melden.
 
 ## De app
 

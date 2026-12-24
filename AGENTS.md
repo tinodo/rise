@@ -34,6 +34,7 @@ dotnet format Rise.sln --verify-no-changes
 - `codeql.yml` bouwt en scant `Rise.sln` en `Rise.App.sln`. Komt er een derde oplossing bij, zet haar dan ook in die workflow, anders blijft haar code buiten de scan.
 - `dependency-review.yml` weigert een pull request die een pakket met een bekende kwetsbaarheid van ernst gemiddeld of hoger toevoegt. Dependabot (`.github/dependabot.yml`) groepeert pakketten uit dezelfde .NET-uitgave in één pull request; het doelframework blijft net10.0 tot de eigenaar anders besluit.
 - Zet Copilot code review niet automatisch aan (geen ruleset): elke review verbruikt AI-credits van de maker van de pull request, ook in een publieke repository.
+- Privé melden van kwetsbaarheden staat aan (instelling van de repository): wie iets vindt, hoeft het niet in het openbaar te melden. Behandel zo'n melding nooit in een openbare issue of pull request.
 
 ## App
 
