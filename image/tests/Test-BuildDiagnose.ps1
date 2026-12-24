@@ -133,6 +133,7 @@ function Set-FakeAz {
         ApplyRefuses = ''
         OverlayUnchanged = @()
         TaskRunningBeforeStart = $false
+        StateNeverUpdates = $false
     }
     foreach ($key in $Option.Keys) { $defaults[$key] = $Option[$key] }
     Clear-AzDeploymentValidation
@@ -282,7 +283,11 @@ function Invoke-FakeCommand {
                 if ($fake.ManualStarted) { $fake.StatePollsAfterManual++ } elseif ($fake.Restarted) { $fake.StatePollsAfterRestart++ }
                 if (Test-FakeStateVisible) {
                     $stateLine = 'result=running failure= attempts=1 pendingReboot=False'
-                    if ($fake.ManualStarted) {
+                    if ($fake.ManualStarted -and $o.StateNeverUpdates) {
+                        # De nieuwe uitvoering schrijft niets: de staat blijft die van de vorige poging.
+                        $stateLine = $o.ExistingStateLine
+                    }
+                    elseif ($fake.ManualStarted) {
                         if ($o.FinalStateLine -and $fake.StatePollsAfterManual -gt ([int] $o.PollsBeforeAppearing + [int] $o.RunningPolls)) { $stateLine = $o.FinalStateLine }
                     }
                     elseif ($o.StateAlreadyPresent -and $o.ExistingStateLine) { $stateLine = $o.ExistingStateLine }
@@ -713,6 +718,23 @@ try {
         Assert-True (@($d.StateLines | Where-Object { $_ -match 'failure=profile-missing attempts=2' }).Count -eq 1) 'met de nieuwe foutcode'
         $reading = @($diagnose.Reading) -join ' '
         Assert-True ($reading -match 'dit is de volgende fout' -and $reading.Contains($banner)) 'de lezing noemt de volgende fout en het kader'
+        Assert-True (-not $result.Passed) 'geen geslaagde test'
+        Assert-True (@($d.StateBefore).Count -eq 1 -and $d.StateBefore[0] -match 'result=failed failure=entra-join-timeout attempts=1') 'de staat voor het starten staat in het resultaat'
+        Assert-True (($result.DiagnoseLines -join "`n") -match 'De staat van de eerste start voor het starten \(het aantal pogingen laat zien of een staat daarna nieuw is\): result=failed failure=entra-join-timeout attempts=1') 'en in de samenvatting'
+        Assert-True ($script:Fake.StatePollsAfterManual -ge 3) 'de staat van de vorige poging (attempts=1, ook result=running) telde niet als nieuw: er is doorgewacht tot attempts=2'
+
+        # De nieuwe uitvoering schrijft zijn staat niet (de taak start niet of het script stierf eerder): de staat blijft die van de vorige poging en telt niet als bewijs.
+        Set-FakeAz -Option @{ StateAlreadyPresent = $true; ExistingStateLine = 'result=failed failure=entra-join-timeout attempts=1 pendingReboot=False'; StateNeverUpdates = $true }
+        $context = New-HookContext -Name 'o2f' -Experiments -Overlay
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        $diagnose = $result.Results[0].Diagnose
+        $d = $diagnose.Experiments[0]
+        Assert-True ($d.Outcome -eq 'state-stale' -and $d.WaitSeconds -ge 570) "de staat is niet bijgewerkt ($($d.Outcome), $($d.WaitSeconds) seconden)"
+        Assert-Equal '12,5,2,3' ((@($d.Rereads) | ForEach-Object { $_.Number }) -join ',') 'met deel 3 erbij, zoals bij een ontbrekende staat'
+        $reading = @($diagnose.Reading) -join ' '
+        Assert-True ($reading -match 'NIET bijgewerkt \(nog hetzelfde aantal pogingen als voor het starten\)' -and $reading -match 'bewijst niets over deze scripts' -and $reading.Contains($banner)) 'de lezing zegt dat de oude staat niets bewijst'
+        Assert-True ($reading -notmatch 'dit is de volgende fout') 'en noemt de oude fout niet als nieuwe'
+        Assert-True (($result.DiagnoseLines -join "`n") -match 'state\\first-boot\.json bestond al en is NIET bijgewerkt binnen \d+\.\d minuten') 'de samenvatting'
         Assert-True (-not $result.Passed) 'geen geslaagde test'
 
         # De eerste start is na tien minuten nog bezig: de staat bestaat, maar het resultaat is running.

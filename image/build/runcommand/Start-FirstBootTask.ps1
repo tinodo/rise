@@ -1,7 +1,7 @@
 # Start-FirstBootTask.ps1 - experiment op de test-VM (Run Command, SYSTEM, Windows PowerShell 5.1, alleen ASCII): start de taak RISE First Boot
 # met Start-ScheduledTask, om te zien of de taak zelf werkt als de trigger niet start. Dit WIJZIGT de VM: first-boot.ps1 draait dan echt, met
-# -Apply. De pipeline gebruikt het script alleen in mode test, alleen na een mislukte eerste start waarvan state\first-boot.json ontbreekt en
-# alleen op de test-VM van de run; die VM wordt daarna verwijderd. Het script gebruikt alleen cmdlets en gewone operators (Constrained
+# -Apply. De pipeline gebruikt het script alleen in mode test, alleen na een mislukte eerste start (experiment C: waarvan state\first-boot.json ontbreekt;
+# experiment D: ook als de staat wel bestaat) en alleen op de test-VM van de run; die VM wordt daarna verwijderd. Het script gebruikt alleen cmdlets en gewone operators (Constrained
 # Language Mode), valt terug op schtasks.exe en meldt kort wat er gebeurde, zonder ID's. De laatste regel is
 # RISE-EXPERIMENT {"ok":true,"started":true} of RISE-EXPERIMENT {"ok":false,"reason":"task-missing"} of ...{"reason":"start-failed"}.
 # Met $RiseTaskStopFirst = $true (experiment D, de overlay van de payload) stopt het script eerst een uitvoering die nog loopt: een taak die al draait

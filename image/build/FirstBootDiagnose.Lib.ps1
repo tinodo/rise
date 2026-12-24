@@ -268,8 +268,29 @@ function Test-FirstBootStateAppeared {
     return [bool] ($first -and $first -ne 'first-boot.json ontbreekt' -and $first -notlike 'niet te lezen*')
 }
 
+# Het aantal pogingen (attempts=N) uit de eerste regel van Read-FirstBootState.ps1, of $null. first-boot.ps1 telt het op bij elke uitvoering: zo is te zien of een
+# staat van een nieuwe uitvoering komt of nog van de vorige poging is.
+function Get-FirstBootStateAttempt {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [object[]] $Line
+    )
+
+    $items = @($Line | Where-Object { $null -ne $_ })
+    $first = if ($items.Count -gt 0) { [string] $items[0] } else { '' }
+    $match = [regex]::Match($first, '\battempts=([0-9]{1,4})\b')
+    if ($match.Success) {
+        return [int] $match.Groups[1].Value
+    }
+    return $null
+}
+
 # Pollt of state\first-boot.json bestaat, met de bestaande leesopdracht (een korte Run Command). Met -UntilFinished wacht het tot de eerste start klaar
-# is (result=success of result=failed): de overlay wil weten waar de eerste start met de nieuwe scripts strandt, en dat is zelden in de eerste regel.
+# is (result=success of result=failed): de overlay wil weten waar de eerste start met de nieuwe scripts strandt, en dat is zelden in de eerste regel. Met
+# -MinimumAttempt telt een staat pas mee als het aantal pogingen daar minstens zo hoog is: een staat van de vorige poging bewijst niets over de nieuwe uitvoering.
+# Appeared: de staat bestaat; Fresh: hij bestaat en is niet van de vorige poging.
 function Wait-FirstBootStateAppear {
     [CmdletBinding()]
     param(
@@ -279,23 +300,33 @@ function Wait-FirstBootStateAppear {
         [Parameter(Mandatory)]
         [int] $TimeoutMinutes,
 
-        [switch] $UntilFinished
+        [switch] $UntilFinished,
+
+        [int] $MinimumAttempt = 0
     )
 
+    $isFresh = {
+        param($Lines, $Minimum)
+        if (-not (Test-FirstBootStateAppeared -Line $Lines)) { return $false }
+        if ($Minimum -le 0) { return $true }
+        $attempt = Get-FirstBootStateAttempt -Line $Lines
+        return (($null -eq $attempt) -or ($attempt -ge $Minimum))
+    }
     $poll = {
-        param($Session, $UntilFinished)
+        param($Session, $UntilFinished, $MinimumAttempt, $IsFresh)
         $lines = @(Get-FirstBootStateLine -Session $Session)
-        $done = Test-FirstBootStateAppeared -Line $lines
+        $done = [bool] (& $IsFresh $lines $MinimumAttempt)
         if ($done -and $UntilFinished) {
             $done = (Get-FirstBootStateResult -Line $lines) -in 'success', 'failed'
         }
         [pscustomobject]@{ Done = $done; Value = $lines }
     }
-    $wait = Invoke-WithPolling -Probe $poll -ProbeArgument @($Session, [bool] $UntilFinished) -TimeoutSeconds ($TimeoutMinutes * 60) `
+    $wait = Invoke-WithPolling -Probe $poll -ProbeArgument @($Session, [bool] $UntilFinished, $MinimumAttempt, $isFresh) -TimeoutSeconds ($TimeoutMinutes * 60) `
         -IntervalSeconds $script:ExperimentPollSeconds -Sleep $Session.Sleep -Clock $Session.Clock
     $lines = @($wait.Value)
     return [pscustomobject]@{
         Appeared = (Test-FirstBootStateAppeared -Line $lines)
+        Fresh = [bool] (& $isFresh $lines $MinimumAttempt)
         Result = (Get-FirstBootStateResult -Line $lines)
         Lines = $lines
         WaitedSeconds = $wait.WaitedSeconds
@@ -465,7 +496,12 @@ function Invoke-ExperimentOverlay {
         [string] $SinceUtc,
 
         [Parameter(Mandatory)]
-        [object] $Overlay
+        [object] $Overlay,
+
+        # De regels van Read-FirstBootState.ps1 voor het starten: hun aantal pogingen bepaalt wanneer een staat nieuw is.
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [string[]] $StateBefore = @()
     )
 
     Assert-ExperimentTarget -Session $Session
@@ -484,6 +520,13 @@ function Invoke-ExperimentOverlay {
     if ($commit -notmatch '^[0-9a-f]{40}$') {
         $commit = ''
     }
+    # Bestond de staat al, dan moet een nieuwe uitvoering het aantal pogingen ophogen; anders is wat er staat van de vorige poging.
+    $beforeAttempt = $null
+    if (Test-FirstBootStateAppeared -Line @($StateBefore)) {
+        $beforeAttempt = Get-FirstBootStateAttempt -Line @($StateBefore)
+    }
+    $minimumAttempt = if ($null -ne $beforeAttempt) { $beforeAttempt + 1 } else { 0 }
+    $beforeLines = @(@($StateBefore) | Select-Object -First 1 | ForEach-Object { ConvertTo-DiagnoseLine -Text $_ })
 
     try {
         $package = New-PayloadOverlayPackage -RepositoryRoot ([string] $Overlay.RepositoryRoot) -File @($Overlay.Files)
@@ -509,17 +552,17 @@ function Invoke-ExperimentOverlay {
             if ($start.Note) { $note.Add($start.Note) }
         }
         else {
-            $wait = Wait-FirstBootStateAppear -Session $Session -TimeoutMinutes $script:ExperimentOverlayWaitMinutes -UntilFinished
+            $wait = Wait-FirstBootStateAppear -Session $Session -TimeoutMinutes $script:ExperimentOverlayWaitMinutes -UntilFinished -MinimumAttempt $minimumAttempt
             $waitSeconds = $wait.WaitedSeconds
             $stateLines = @($wait.Lines)
             $stateResult = $wait.Result
-            $outcome = if ($wait.Appeared) { 'state-appeared' } else { 'state-missing' }
+            $outcome = if ($wait.Fresh) { 'state-appeared' } elseif ($wait.Appeared) { 'state-stale' } else { 'state-missing' }
         }
     }
 
     $rereads = [System.Collections.Generic.List[object]]::new()
     $numbers = @($script:DiagnoseStateRead, 5, 2)
-    if ($outcome -eq 'state-missing') {
+    if ($outcome -in 'state-missing', 'state-stale') {
         $numbers += 3
     }
     foreach ($number in $numbers) {
@@ -547,6 +590,7 @@ function Invoke-ExperimentOverlay {
         UploadSeconds = $uploadSeconds
         StartLines = @($startLines)
         WaitSeconds = $waitSeconds
+        StateBefore = @($beforeLines)
         StateLines = @($stateLines)
         StateResult = $stateResult
         Rereads = @($rereads)
@@ -579,6 +623,7 @@ function Get-OverlayReadingText {
             }
         }
         'state-missing' { "de scripts$commit zijn neergezet en de taak is gestart, maar state\first-boot.json verscheen NIET binnen $minutes minuten: de taak start niet, of het script stierf voor het zijn staat schreef. Het plan van first-boot.ps1 (deel 3) en de logboeken (delen 5 en 2) geven de reden, voor zover ze iets tonen." }
+        'state-stale' { "de scripts$commit zijn neergezet en de taak is gestart, maar de staat van de eerste start is na $minutes minuten NIET bijgewerkt (nog hetzelfde aantal pogingen als voor het starten): het nieuwe script schreef zijn staat niet, want de taak startte niet of het script stierf voor het zijn staat schreef. Wat er in de staat staat, is van de vorige poging en bewijst niets over deze scripts. Het plan van first-boot.ps1 (deel 3) en de logboeken (delen 5 en 2) geven de reden, voor zover ze iets tonen." }
         default { 'de scripts zijn neergezet, maar het starten van de taak mislukte (zie hierboven). Niet vastgesteld wat de scripts doen.' }
     }
     return "Experiment D ($banner): $text De test van de versie blijft mislukt, ook als de overlay slaagt."
@@ -736,7 +781,7 @@ function Invoke-FirstBootDiagnosis {
             else {
                 $result.ExperimentGate = "postBuild.payloadOverlay staat aan: experiment D draait in plaats van B en C (staat van de eerste start: $(if ($stateResult -eq 'unknown') { 'niet vastgesteld' } else { "result=$stateResult" })), alleen op de test-VM van de run. $($script:OverlayBanner)."
                 try {
-                    $result.Experiments = @(Invoke-ExperimentOverlay -Session $Session -SinceUtc $sinceUtc -Overlay $Overlay)
+                    $result.Experiments = @(Invoke-ExperimentOverlay -Session $Session -SinceUtc $sinceUtc -Overlay $Overlay -StateBefore @($StateLine))
                 }
                 catch {
                     $result.ExperimentGate += " Het experiment brak af: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)"
@@ -855,9 +900,15 @@ function ConvertTo-OverlayExperimentLine {
     }
     foreach ($line in @($Experiment.StartLines)) { $lines.Add("- Uitvoer van het script: $line") }
     foreach ($note in @($Experiment.Notes)) { $lines.Add("- Let op: $note") }
+    if (@($Experiment.StateBefore).Count -gt 0) {
+        $before = @($Experiment.StateBefore)
+        $explain = if (Test-FirstBootStateAppeared -Line $before) { 'het aantal pogingen laat zien of een staat daarna nieuw is' } else { 'elke staat daarna is nieuw' }
+        $lines.Add("- De staat van de eerste start voor het starten ($explain): $($before[0])")
+    }
     $waited = if ($null -ne $Experiment.WaitSeconds) { Format-Minute -Seconds $Experiment.WaitSeconds } else { '' }
     $text = switch ($Experiment.Outcome) {
         'state-appeared' { "state\first-boot.json VERSCHEEN na $waited minuten wachten; de eerste start meldt $(if ($Experiment.StateResult -in 'success', 'failed', 'running') { "result=$($Experiment.StateResult)" } else { 'een resultaat dat niet te lezen is' })" }
+        'state-stale' { "state\first-boot.json bestond al en is NIET bijgewerkt$(if ($waited) { " binnen $waited minuten" } else { '' }) (nog hetzelfde aantal pogingen als voor het starten)" }
         'state-missing' { "state\first-boot.json verscheen NIET$(if ($waited) { " binnen $waited minuten" } else { '' })" }
         'task-missing' { 'de taak RISE First Boot bestaat niet, dus er viel niets te starten' }
         'start-failed' { 'het starten van de taak mislukte' }
