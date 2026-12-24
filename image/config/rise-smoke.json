@@ -36,7 +36,7 @@
   ],
   "packs": ["rise-testapp"],
   "edge": {
-    "allowedSites": ["exam.example.nl"]
+    "allowedSites": ["example.com"]
   },
   "appControl": {
     "mode": "audit"

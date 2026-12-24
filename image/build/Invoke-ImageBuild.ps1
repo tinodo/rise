@@ -103,7 +103,9 @@ function New-ImageBuildContext {
         [scriptblock] $GitHead = { param($Root) Get-GitHeadSha -RepositoryRoot $Root },
         [scriptblock] $GitClean = { param($Root) Test-GitWorkingTreeClean -RepositoryRoot $Root },
         [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
-        [scriptblock] $Clock = { [DateTime]::UtcNow }
+        [scriptblock] $Clock = { [DateTime]::UtcNow },
+        # De naamomzetting voor de controle van de sites van het testprofiel (Test-TestProfileSiteResolution); een test geeft een eigen resolver.
+        [scriptblock] $ResolveHost = { param($Name) Resolve-ImageHostName -Name $Name }
     )
 
     $started = & $Clock
@@ -125,6 +127,7 @@ function New-ImageBuildContext {
         GitClean = $GitClean
         Sleep = $Sleep
         Clock = $Clock
+        ResolveHost = $ResolveHost
         StartedUtc = $started
         DeadlineUtc = $started.AddMinutes($stepMinutes - $script:BuildStepReserveMinutes)
     }
@@ -208,6 +211,32 @@ function Invoke-ImageBuildPreflight {
         Write-SafeLine 'Tests na de build: uit (postBuild.enabled staat niet op true in de configuratie).'
     }
 
+    # De sites van het testprofiel moeten op de runner oplosbaar zijn: de eerste start van de test-VM maakt het firewallplan met dezelfde naamomzetting en een
+    # host zonder adres is daar een fout (apply-profile faalt en de eerste start komt niet klaar, zie image/payload/README.md). Zo valt het op voor een uur Azure.
+    # Een tijdelijke fout van de naamomzetting is een waarschuwing, 'No such host' een fout.
+    $siteCheck = $null
+    if ($postBuild.Enabled) {
+        $resolver = Get-OptionalProperty -InputObject $Context -Name 'ResolveHost' -Default $null
+        if ($null -eq $resolver) {
+            $resolver = { param($Name) Resolve-ImageHostName -Name $Name }
+        }
+        $siteCheck = Test-TestProfileSiteResolution -Site @($postBuild.Sites) -Resolver $resolver
+        $origin = if ($postBuild.SitesFromConfig) { 'postBuild.sites' } else { 'de sites uit edge.allowedSites; postBuild.sites ontbreekt' }
+        foreach ($warning in @($siteCheck.Warnings)) {
+            Write-SafeLine "Waarschuwing: $warning"
+        }
+        if (@($siteCheck.Problems).Count -gt 0) {
+            throw "De sites van het testprofiel zijn niet allemaal oplosbaar op de runner ($origin): $(@($siteCheck.Problems) -join '; '). De eerste start van de test-VM faalt dan in apply-profile (het firewallplan maakt per site een regel rise-edge-sites-N en een host zonder adres is een fout), zie image/payload/README.md. Kies een host die bestaat, of zet postBuild.sites op een kleinere lijst (ook een lege lijst mag; elke site moet in edge.allowedSites staan)."
+        }
+        if (@($siteCheck.Sites).Count -eq 0) {
+            Write-SafeLine 'Sites van het testprofiel: geen (postBuild.sites is leeg). De firewallregels rise-edge-sites-N worden in deze test niet beproefd.'
+        }
+        else {
+            $resolved = @($siteCheck.Hosts | Where-Object { $_.Outcome -eq 'resolved' }).Count
+            Write-SafeLine "Sites van het testprofiel ($origin): $(@($siteCheck.Sites) -join ', '); op de runner oplosbaar: $resolved van $(@($siteCheck.Sites).Count)."
+        }
+    }
+
     $manifest = New-ImageManifest -RepositoryRoot $Context.RepositoryRoot -CommitSha $Context.CommitSha -Packs @($config.packs) -GeneratedUtc (& $Context.Clock) -ConfigSource $Context.Config
     $manifestCheck = Test-ImageManifest -Json $manifest.Json -RepositoryRoot $Context.RepositoryRoot
     if (-not $manifestCheck.Valid) {
@@ -284,6 +313,7 @@ function Invoke-ImageBuildPreflight {
         PostPackSteps = $steps
         VmScripts = $vmScripts
         Compiled = $compiled
+        TestSites = $siteCheck
     }
 }
 
@@ -1003,9 +1033,14 @@ function Invoke-ImageCheck {
                 -PostPackSteps $r.Preflight.PostPackSteps -VmScripts (Get-OptionalProperty -InputObject $r.Preflight -Name 'VmScripts') `
                 -Now (& $r.Context.Clock) -DiskControllerTypes @(Get-DiskControllerType)
             $networkText = if ((Get-BuildMethod -Config $r.Config) -eq 'aib') { "netwerk $($r.Config.network.mode)" } else { 'bouwmethode vm (eigen netwerk van de bouw-VM)' }
+            $testSites = Get-OptionalProperty -InputObject $r.Preflight -Name 'TestSites'
+            $siteText = ''
+            if ($null -ne $testSites) {
+                $siteText = " Sites van het testprofiel: $(@($testSites.Hosts | Where-Object { $_.Outcome -eq 'resolved' }).Count) van $(@($testSites.Sites).Count) oplosbaar op de runner."
+            }
             [pscustomobject]@{
                 State = 'gelukt'
-                Detail = "$(Split-Path -Leaf $r.Context.Config): $(@($r.Config.galleries).Count) gallery's, $networkText, $(@($r.Config.packs).Count) pakket(ten), manifest met $(@($r.Preflight.Manifest.Files).Count) bestanden, $($r.Preflight.Compiled.Count) Bicep-bestanden gecompileerd."
+                Detail = "$(Split-Path -Leaf $r.Context.Config): $(@($r.Config.galleries).Count) gallery's, $networkText, $(@($r.Config.packs).Count) pakket(ten), manifest met $(@($r.Preflight.Manifest.Files).Count) bestanden, $($r.Preflight.Compiled.Count) Bicep-bestanden gecompileerd.$siteText"
             }
         }
         if ($step.State -ne 'gelukt' -and [string]::IsNullOrEmpty($run.Blocked)) {

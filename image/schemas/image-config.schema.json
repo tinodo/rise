@@ -234,8 +234,15 @@
           "description": "Alleen voor mode test en alleen in een eigen configuratie (image/config/rise-smoke-test-overlay.json), nooit in een gewone configuratie: mode build weigert true. Experiment D: komt de eerste start van de test-VM niet klaar, dan zet de pipeline de scripts van de payload uit de gecheckte commit (C:\\RISE\\bin, C:\\RISE\\bin\\lib en C:\\RISE\\probe.ps1) over de scripts in het image heen, start de taak RISE First Boot opnieuw en leest wat er gebeurt. Dit bewijst de scripts, niet het image: de test van de versie blijft mislukt, ook als de overlay slaagt. Standaard false.",
           "type": "boolean"
         },
+        "sites": {
+          "description": "Optioneel. De sites van het testprofiel: hostnamen zonder schema en zonder jokerteken. Zonder deze sleutel zijn het de sites van edge.allowedSites (het plafond van het image). Een profiel kan alleen versmallen, dus elke site moet ook in edge.allowedSites staan. Een lege lijst is toegestaan: het testprofiel heeft dan geen sites en de firewallregels rise-edge-sites-N worden niet beproefd. De preflight controleert, als postBuild.enabled true is, dat elke host op de runner een adres heeft: de eerste start van de test-VM maakt het firewallplan met dezelfde naamomzetting en een host zonder adres laat apply-profile mislukken (zie image/payload/README.md).",
+          "type": "array",
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$" }
+        },
         "startPage": {
-          "description": "Optioneel. De startpagina van Edge in het testprofiel: een https-adres zonder poort, met een host uit edge.allowedSites. Zonder deze waarde heeft het testprofiel geen startPage.",
+          "description": "Optioneel. De startpagina van Edge in het testprofiel: een https-adres zonder poort, met een host uit de sites van het testprofiel (postBuild.sites, standaard edge.allowedSites). Zonder deze waarde heeft het testprofiel geen startPage.",
           "type": "string",
           "maxLength": 2048,
           "pattern": "^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(/[^\\s]*)?$"

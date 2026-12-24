@@ -3,5 +3,5 @@
   "profileId": "posttest",
   "packs": ["rise-testapp"],
   "apps": ["rise-testapp"],
-  "sites": ["exam.example.nl"]
+  "sites": ["example.com"]
 }

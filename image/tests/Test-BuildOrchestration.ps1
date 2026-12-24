@@ -63,7 +63,8 @@ function New-TestContext {
         -Bicep { param($File, $Out) [IO.File]::WriteAllText($Out, '{}') } `
         -GitHead { param($Root) $sha } -GitClean { param($Root) $true } `
         -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } `
-        -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now }
+        -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now } `
+        -ResolveHost { param($Name) [pscustomobject]@{ Outcome = 'resolved'; Detail = '' } }
 }
 
 # De tests na de build staan in rise-test.json uit. Deze hulp zet ze voor een run aan, zoals een eigenaar dat in de configuratie doet.

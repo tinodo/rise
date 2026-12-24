@@ -52,6 +52,7 @@
     "galleries": ["rise_exam_primary"],
     "vmSize": "Standard_D4s_v5",
     "firstBootTimeoutMinutes": 10,
-    "entraJoin": true
+    "entraJoin": true,
+    "sites": []
   }
 }
