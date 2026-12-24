@@ -789,6 +789,9 @@ try {
             [ordered]@{ name = 'rg-riseproof-image-12-x'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '12'; 'rise-created-utc' = $old } },
             [ordered]@{ name = 'rg-riseproof-image-13'; tags = $null },
             [ordered]@{ name = 'rg-van-een-ander'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '1'; 'rise-created-utc' = $old } },
+            # De groepen van de proef van de engine (rg-riseproof-r<run>a<poging>-<regio>) kunnen tijdens een image-run bestaan en dezelfde tags hebben: de herstelrun raakt ze niet.
+            [ordered]@{ name = 'rg-riseproof-r1234567890a1-westeurope'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '1234567890'; 'rise-created-utc' = $old } },
+            [ordered]@{ name = 'rg-riseproof-r1234567891a2-northeurope'; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '1234567891'; 'rise-created-utc' = $old } },
             [ordered]@{ name = "IT_rg-riseproof-image-9_it-rise_$stagingId"; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '9'; 'rise-created-utc' = $old } },
             [ordered]@{ name = "IT_rg-riseproof-image-8_it-rise_$stagingId"; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-run' = '77'; 'rise-created-utc' = $old } },
             [ordered]@{ name = "IT_rg-riseproof-image-10_it-rise_$stagingId"; tags = [ordered]@{ 'rise-owner' = 'rise'; 'rise-created-utc' = $old } },
@@ -813,7 +816,8 @@ try {
         Assert-True ($deleted -contains 'rg-riseproof-image-1') 'de oude groep met alle tags'
         Assert-True ($deleted -contains "IT_rg-riseproof-image-9_it-rise_$stagingId") 'de achtergebleven staging-groep met alle tags'
         foreach ($untouched in 'rg-riseproof-image-2', 'rg-riseproof-image-3', 'rg-riseproof-image-4', 'rg-riseproof-image-5', 'rg-riseproof-image-6', 'rg-riseproof-image-7',
-            'rg-riseproof-image-abc', 'rg-riseproof-image-12-x', 'rg-riseproof-image-13', 'rg-van-een-ander', 'IT_rg-ander_it_x', "IT_rg-riseproof-image-8_it-rise_$stagingId", "IT_rg-riseproof-image-10_it-rise_$stagingId") {
+            'rg-riseproof-image-abc', 'rg-riseproof-image-12-x', 'rg-riseproof-image-13', 'rg-van-een-ander', 'IT_rg-ander_it_x', "IT_rg-riseproof-image-8_it-rise_$stagingId", "IT_rg-riseproof-image-10_it-rise_$stagingId",
+            'rg-riseproof-r1234567890a1-westeurope', 'rg-riseproof-r1234567891a2-northeurope') {
             Assert-True ($deleted -notcontains $untouched) "$untouched blijft staan"
         }
         $summary = Get-Content -LiteralPath $summaryFile -Raw
@@ -833,6 +837,7 @@ try {
         Assert-True ($everything -contains 'rg-riseproof-image-2') 'met 0 uur telt de leeftijd niet'
         Assert-True ($everything -notcontains 'rg-riseproof-image-4' -and $everything -notcontains 'rg-riseproof-image-7') 'maar een leesbare leeftijd is er altijd bij nodig, ook met 0 uur'
         Assert-True ($everything -notcontains 'rg-riseproof-image-3' -and $everything -notcontains 'rg-van-een-ander') 'zonder tag of voorvoegsel blijft het staan'
+        Assert-True ($everything -notcontains 'rg-riseproof-r1234567890a1-westeurope' -and $everything -notcontains 'rg-riseproof-r1234567891a2-northeurope') 'de groepen van de proef van de engine blijven staan, ook met alle tags en zonder leeftijdsgrens'
         Assert-Throws { Invoke-LeftoverCleanup -OlderThanHours 5000 } 'tussen 0 en 720' 'het aantal uren is begrensd'
     }
 
@@ -1002,6 +1007,7 @@ try {
         Set-FakeAz -Handler (New-BuildHandler)
         Assert-Throws { Remove-AzRunResourceGroup -Name 'rg-rise-gallery-primary' } 'rg-riseproof-image-' 'een gallery-groep wordt nooit verwijderd'
         Assert-Throws { Remove-AzRunResourceGroup -Name 'rg-andere' } 'rg-riseproof-image-' 'een vreemde groep ook niet'
+        Assert-Throws { Remove-AzRunResourceGroup -Name 'rg-riseproof-r1234567890a1-westeurope' } 'rg-riseproof-image-' 'een groep van de proef van de engine ook niet'
         Assert-Throws { Remove-AzOrphanStagingGroup -Name 'IT_rg-rise-gallery-primary_x' } 'IT_rg-riseproof-image-' 'een vreemde IT_-groep ook niet'
         Assert-Equal (-1) (Get-FirstCallIndex 'group delete') 'er is niets aan az doorgegeven'
     }

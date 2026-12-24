@@ -83,7 +83,7 @@ Deze job heeft geen environment en geen toegang tot Azure.
 
 ### Azure (job `azure`, `mode: build`)
 
-De job start na goedkeuring van de eigenaar. Er draait nooit meer dan één Azure-run tegelijk (`concurrency: rise-azure`, zonder annuleren). De stappen 1 tot en met 7 zijn voor beide bouwmethoden gelijk; bij `vm` leest stap 2 alleen de providers `Microsoft.Compute` en `Microsoft.Network`, is er in stap 3 en 5 geen bouwnetwerk en vervangen de stappen uit "De bouwmethode vm" de stappen 8 tot en met 10 (stap 10 begint daar met de versies in de galleries, die de bouw zelf maakt).
+De job start na goedkeuring van de eigenaar. Er draait nooit meer dan één Azure-run van het image tegelijk (`concurrency: rise-azure`, zonder annuleren). Een proef van de engine mag tegelijk draaien, in andere regio's (zie `AGENTS.md`). De stappen 1 tot en met 7 zijn voor beide bouwmethoden gelijk; bij `vm` leest stap 2 alleen de providers `Microsoft.Compute` en `Microsoft.Network`, is er in stap 3 en 5 geen bouwnetwerk en vervangen de stappen uit "De bouwmethode vm" de stappen 8 tot en met 10 (stap 10 begint daar met de versies in de galleries, die de bouw zelf maakt).
 
 1. Controles op de run: de ref is `refs/heads/main`, de commit-SHA is 40 tekens, `HEAD` is die commit en de werkmap is schoon.
 2. Controle van de resource providers `Microsoft.VirtualMachineImages`, `Microsoft.Compute`, `Microsoft.KeyVault`, `Microsoft.Storage`, `Microsoft.Network`, `Microsoft.ContainerInstance` en `Microsoft.ManagedIdentity` (Learn). De workflow leest alleen (`az provider show`). Staat er een niet op `Registered` of is de staat niet te lezen, dan stopt de run met een melding die alle providers noemt, nog voor er iets is gemaakt. Registreren doet de eenmalige installatie, nooit de workflow.
