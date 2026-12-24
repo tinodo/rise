@@ -244,4 +244,39 @@ Invoke-ImageTest -Name 'Live: SafetyNet.ps1 draait met alle echte bronnen en het
     }
 }
 
+Invoke-ImageTest -Name 'Live: SafetyNet.ps1 leest de echte WaAppAgent.log van de runner (alleen lezen, de runner is zelf een Azure-VM) en meldt wat erin staat' -Action {
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-live-net-agentlog-' + [guid]::NewGuid().ToString('N'))
+    $taskName = 'RISE-live-net-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+    try {
+        $state = Join-Path $work 'state'
+        New-Item -ItemType Directory -Path $state -Force | Out-Null
+        # Geen $RiseSafetyNetAgentLog: het script gebruikt het echte pad C:\WindowsAzure\Logs\WaAppAgent.log. Alleen de tijdelijke map en de taaknaam zijn van de toets.
+        $driver = @(
+            '$ErrorActionPreference = ''Stop''',
+            ('$RiseSafetyNetRoot = ''' + $state + ''''),
+            ('$RiseSafetyNetRiseRoot = ''' + $work + ''''),
+            ('$RiseSafetyNetTaskName = ''' + $taskName + ''''),
+            ('& ''' + $netScript + ''' -Minutes 12')
+        ) -join "`n"
+        $child = Invoke-LiveChild -DriverText $driver -Directory $work
+        Assert-Equal 0 $child.ExitCode ('het kindproces slaagt: ' + $child.Error)
+        $lines = @(Get-Content -LiteralPath (Join-Path $state 'safetynet.txt'))
+        Assert-True ($lines[$lines.Count - 1] -match '^EINDE veiligheidsnet ') 'het bestand eindigt met EINDE'
+        # Alleen de samenvattende regels komen in het log, niet de laatste 40 regels van het logboek: dat is tekst van een VM van GitHub.
+        $agent = @($lines | Where-Object { $_ -match '^WAAPPAGENT (het bestand bestaat niet|doorzocht|regels met|laatste)' })
+        Assert-True ($agent.Count -ge 1) 'het net meldt iets over WaAppAgent.log'
+        foreach ($line in $agent) { ('METING: ' + $line) | Out-Host }
+        $services = @($lines | Where-Object { $_ -match '^DIENST (WindowsAzureGuestAgent|RdAgent): ' })
+        foreach ($line in $services) { ('METING: ' + $line) | Out-Host }
+        $sid = @($lines | Where-Object { $_ -match '^SIDTYPE (WindowsAzureGuestAgent|RdAgent|RDAgentBootLoader): ' })
+        foreach ($line in $sid) { ('METING: ' + $line) | Out-Host }
+        Assert-True (@($lines | Where-Object { $_ -match $guidPattern }).Count -eq 0) 'geen GUID in het bestand'
+    }
+    finally {
+        Remove-LiveTask -Name $taskName
+        Remove-LiveTask -Name ($taskName + '-Restore')
+        if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 Write-TestSummary
