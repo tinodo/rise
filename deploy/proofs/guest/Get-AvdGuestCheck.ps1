@@ -21,6 +21,13 @@ function Write-Fact {
     [Console]::Out.WriteLine(('rise.{0}={1}' -f $Name, $Value))
 }
 
+# Whatever goes wrong in one part of the measurement must neither stop the other parts nor end the
+# script with an error: the pipeline gets the facts that did work, and a fact that says it is partial.
+trap {
+    Write-Fact -Name 'partial' -Value 'true'
+    continue
+}
+
 function Get-ServiceFact {
     param(
         [Parameter(Mandatory)]
@@ -51,6 +58,136 @@ function Test-Tcp443 {
     finally {
         $client.Dispose()
     }
+}
+
+function Test-TcpTargets {
+    param(
+        [Parameter(Mandatory)]
+        [System.Collections.Specialized.OrderedDictionary] $Targets
+    )
+
+    # Tries every `name:port` at once and waits at most five seconds. The answer is true or false per
+    # fact name. The firewall of Windows refuses a blocked connection at once, so a refusal is quick.
+    $clients = @{}
+    $tasks = @{}
+    foreach ($key in @($Targets.Keys)) {
+        $name, $port = ([string] $Targets[$key]).Split(':')
+        $clients[$key] = [System.Net.Sockets.TcpClient]::new()
+        try {
+            $tasks[$key] = $clients[$key].ConnectAsync($name, [int] $port)
+        }
+        catch {
+            $tasks[$key] = $null
+        }
+    }
+    try {
+        [void] [System.Threading.Tasks.Task]::WaitAll(
+            [System.Threading.Tasks.Task[]] @($tasks.Values | Where-Object { $null -ne $_ }), 5000)
+    }
+    catch {
+        # A refused connection ends its task with an error: that is an answer, not a failure here.
+        $null = $_
+    }
+    $answers = @{}
+    foreach ($key in @($Targets.Keys)) {
+        $task = $tasks[$key]
+        $answers[$key] = ($null -ne $task -and $task.Status -eq 'RanToCompletion' -and $clients[$key].Connected)
+        $clients[$key].Dispose()
+    }
+    return $answers
+}
+
+function Get-DropAddress {
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    # A public IPv4 address as it is, and the two addresses of the Azure platform by name. Any other
+    # address (the private network of the proof, link-local, multicast, IPv6) is reduced to its kind,
+    # so that nothing of the network of the proof reaches the log.
+    $address = $null
+    if (-not [System.Net.IPAddress]::TryParse([string] $Text, [ref] $address)) {
+        return 'other'
+    }
+    if ($address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        if ($address.IsIPv4MappedToIPv6) {
+            $address = $address.MapToIPv4()
+        }
+        else {
+            return 'ipv6'
+        }
+    }
+    $bytes = $address.GetAddressBytes()
+    $dotted = $address.ToString()
+    if ($dotted -eq '168.63.129.16') {
+        return 'wireserver'
+    }
+    if ($dotted -eq '169.254.169.254') {
+        return 'imds'
+    }
+    if ($dotted -eq '255.255.255.255') {
+        return 'broadcast'
+    }
+    if ($bytes[0] -eq 0) {
+        return 'any'
+    }
+    if ($bytes[0] -eq 127) {
+        return 'loopback'
+    }
+    if ($bytes[0] -eq 169 -and $bytes[1] -eq 254) {
+        return 'linklocal'
+    }
+    if ($bytes[0] -eq 10 -or
+        ($bytes[0] -eq 172 -and $bytes[1] -ge 16 -and $bytes[1] -le 31) -or
+        ($bytes[0] -eq 192 -and $bytes[1] -eq 168)) {
+        return 'private'
+    }
+    if ($bytes[0] -eq 100 -and $bytes[1] -ge 64 -and $bytes[1] -le 127) {
+        return 'shared'
+    }
+    if ($bytes[0] -ge 224) {
+        return 'multicast'
+    }
+    return $dotted
+}
+
+function ConvertFrom-DropEvent {
+    param(
+        [Parameter(Mandatory)]
+        [object] $Record
+    )
+
+    # One event 5157 of the Security log: `skip` for a connection that was refused on the way in,
+    # `noise` for an outbound one to an address that cannot be routed, and otherwise the key
+    # `program-protocol-port-address` of an outbound drop to a public address (see Get-DropAddress).
+    $fields = @{}
+    foreach ($data in ([xml] $Record.ToXml()).Event.EventData.Data) {
+        $fields[[string] $data.Name] = [string] $data.InnerText
+    }
+    if ($fields.ContainsKey('Direction') -and $fields['Direction'] -ne '%%14593') {
+        return @{ Kind = 'skip'; Key = '' }
+    }
+    $address = Get-DropAddress -Text $fields['DestAddress']
+    if ($address -in @('private', 'shared', 'linklocal', 'multicast', 'broadcast', 'loopback', 'any', 'ipv6', 'other')) {
+        return @{ Kind = 'noise'; Key = '' }
+    }
+    $program = ([string] $fields['Application']).Split('\')[-1] -replace '[^A-Za-z0-9._]', ''
+    if (-not $program) {
+        $program = 'unknown'
+    }
+    $program = $program.Substring(0, [Math]::Min(24, $program.Length))
+    $port = ([string] $fields['DestPort']) -replace '[^0-9]', ''
+    if (-not $port -or $port.Length -gt 5) {
+        $port = '0'
+    }
+    $protocol = switch (([string] $fields['Protocol']) -replace '[^0-9]', '') {
+        '6' { 'tcp' }
+        '17' { 'udp' }
+        '1' { 'icmp' }
+        default { 'ip' }
+    }
+    return @{ Kind = 'drop'; Key = ('{0}-{1}-{2}-{3}' -f $program, $protocol, $port, $address) }
 }
 
 function Get-EventCountFact {
@@ -123,7 +260,7 @@ function Invoke-UrlTool {
         }
         $result.State = 'ran'
         $hostPattern = '(?i)(?<![A-Za-z0-9.-])[a-z0-9][a-z0-9-]{0,40}(?:\.[a-z0-9][a-z0-9-]{0,40}){1,5}(?![A-Za-z0-9-])'
-        $knownDomain = '\.(?:microsoft\.com|windows\.net|azureedge\.net|microsoftonline\.com|azure\.com|azure\.net|windowsazure\.com|digicert\.com|windowsupdate\.com|msftconnecttest\.com|msocsp\.com|msauth\.net|live\.com|office\.com|windows\.com|trafficmanager\.net)$'
+        $knownDomain = '(?:^|\.)(?:microsoft\.com|windows\.net|azureedge\.net|microsoftonline\.com|azure\.com|azure\.net|windowsazure\.com|digicert\.com|windowsupdate\.com|msftconnecttest\.com|msocsp\.com|msauth\.net|live\.com|office\.com|windows\.com|trafficmanager\.net|azure-dns\.com|azure-dns\.net|sfx\.ms|aka\.ms|microsoft)$'
         $notReached = '(?i)not\s+accessible|inaccessible|not\s+reachable|unreachable|cannot|can''t|unable|fail|block|denied|error|time(?:d)?\s*out'
         $reached = '(?i)accessible|reachable|success|passed|\bok\b'
         $section = 'unknown'
@@ -231,45 +368,75 @@ Write-Fact -Name 'lasterrorid' -Value ([string] $last)
 Write-Fact -Name 'egresslogin' -Value ([string] (Test-Tcp443 -Name 'login.microsoftonline.com'))
 Write-Fact -Name 'egresscatalog' -Value ([string] (Test-Tcp443 -Name 'catalogartifact.azureedge.net'))
 
-# Connections that the Windows firewall dropped in the last hour (event 5157), counted per program and
-# destination port: the five most frequent. Only the name of the program (no path) and the port are
-# reported, never an address.
+# Can this session (SYSTEM, from PowerShell: not the agent itself) make a TCP connection to the other
+# addresses that Azure Virtual Desktop needs, including those on port 80 and the activation port? The
+# fact names and addresses are the same as in `$script:ProofAvdTcpTargets` of the pipeline (a test
+# keeps them equal).
+$targets = [ordered]@{
+    tcpocsp = 'oneocsp.microsoft.com:80'
+    tcpmscom = 'www.microsoft.com:80'
+    tcpctldl = 'ctldl.windowsupdate.com:80'
+    tcpaikblob = 'azcsprodeusaikpublish.blob.core.windows.net:80'
+    tcpkms = 'azkms.core.windows.net:1688'
+    tcpimds = '169.254.169.254:80'
+    tcpwire = '168.63.129.16:80'
+    tcpbroker = 'rdbroker.wvd.microsoft.com:443'
+    tcpmonitor = 'gcs.prod.monitoring.core.windows.net:443'
+    tcpagentstore = 'mrsglobalsteus2prod.blob.core.windows.net:443'
+    tcpportal = 'wvdportalstorageblob.blob.core.windows.net:443'
+}
+$reached = Test-TcpTargets -Targets $targets
+foreach ($key in $targets.Keys) {
+    Write-Fact -Name $key -Value ([string] $reached[$key])
+}
+
+# Connections that the Windows firewall dropped (event 5157, outbound only), counted per program,
+# protocol, destination port and destination address: the twelve most frequent. A destination address is
+# printed only when it is public (the Azure platform addresses by name); any other address is reduced to
+# its kind (see Get-DropAddress), and a source address is never read. Drops to addresses that cannot be
+# routed (private network, multicast, broadcast, link-local, IPv6) are only counted, as noise.
 $drops = @()
 try {
     $drops = @(
         Get-WinEvent -FilterHashtable @{
             LogName = 'Security'
             Id = 5157
-            StartTime = (Get-Date).AddHours(-1)
-        } -MaxEvents 1000 -ErrorAction SilentlyContinue
+            StartTime = (Get-Date).AddHours(-2)
+        } -MaxEvents 3000 -ErrorAction SilentlyContinue
     )
 }
 catch {
     $drops = @()
 }
-Write-Fact -Name 'fwdrops' -Value ([string] $drops.Count)
-$names = @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope')
 $counted = @{}
-foreach ($event in $drops) {
+$total = 0
+$noise = 0
+foreach ($record in $drops) {
     try {
-        $fields = @{}
-        foreach ($data in ([xml] $event.ToXml()).Event.EventData.Data) {
-            $fields[[string] $data.Name] = [string] $data.'#text'
+        $drop = ConvertFrom-DropEvent -Record $record
+        if ($drop.Kind -eq 'skip') {
+            continue
         }
-        $program = ([string] $fields['Application']).Split('\')[-1] -replace '[^A-Za-z0-9._]', ''
-        $port = ([string] $fields['DestPort']) -replace '[^0-9]', ''
-        if ($program -and $port) {
-            $key = "$program-$port"
-            $counted[$key] = 1 + [int] $(if ($counted.ContainsKey($key)) { $counted[$key] } else { 0 })
+        $total++
+        if ($drop.Kind -eq 'noise') {
+            $noise++
+            continue
         }
+        $counted[$drop.Key] = 1 + [int] $(if ($counted.ContainsKey($drop.Key)) { $counted[$drop.Key] } else { 0 })
     }
     catch {
         continue
     }
 }
+Write-Fact -Name 'fwdrops' -Value ([string] $total)
+Write-Fact -Name 'fwnoise' -Value ([string] $noise)
+$names = @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope', 'fwdropf', 'fwdropg', 'fwdroph', 'fwdropi', 'fwdropj', 'fwdropk', 'fwdropl')
 $position = 0
-foreach ($entry in @($counted.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 5)) {
-    Write-Fact -Name $names[$position] -Value ("{0}-{1}" -f $entry.Key, $entry.Value)
+foreach ($entry in @(
+    $counted.GetEnumerator() |
+        Sort-Object -Property @{ Expression = 'Value'; Descending = $true }, @{ Expression = 'Key' } |
+        Select-Object -First $names.Count)) {
+    Write-Fact -Name $names[$position] -Value ('{0}-{1}' -f $entry.Key, $entry.Value)
     $position++
 }
 

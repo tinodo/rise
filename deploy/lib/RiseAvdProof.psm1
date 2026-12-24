@@ -22,7 +22,7 @@ $script:CheckRunCommandName = 'rise-avd-check'
 $script:EgressUsdPerHourPerRegion = [decimal] 0.06
 # The service domains of Microsoft whose names may appear in a report of a failed check. A tenant domain
 # (contoso.onmicrosoft.com) or the name of a VM is not in it.
-$script:ServiceDomainPattern = '\.(?:microsoft\.com|windows\.net|azureedge\.net|microsoftonline\.com|azure\.com|azure\.net|windowsazure\.com|digicert\.com|windowsupdate\.com|msftconnecttest\.com|msocsp\.com|msauth\.net|live\.com|office\.com|windows\.com|trafficmanager\.net)$'
+$script:ServiceDomainPattern = '(?:^|\.)(?:microsoft\.com|windows\.net|azureedge\.net|microsoftonline\.com|azure\.com|azure\.net|windowsazure\.com|digicert\.com|windowsupdate\.com|msftconnecttest\.com|msocsp\.com|msauth\.net|live\.com|office\.com|windows\.com|trafficmanager\.net|azure-dns\.com|azure-dns\.net|sfx\.ms|aka\.ms|microsoft)$'
 
 function Write-ProofAvdLog {
     param(
@@ -947,6 +947,7 @@ function Invoke-ProofAvd {
                 AadJoined = '-'
                 AgentExit = '-'
                 BootLoaderExit = '-'
+                AuditSet = '-'
                 Registered = $false
                 RegisteredSeconds = $null
                 Status = '-'
@@ -1196,7 +1197,8 @@ function Invoke-ProofAvd {
                     foreach ($pair in @(
                         @('aadjoined', 'AadJoined'),
                         @('agentexit', 'AgentExit'),
-                        @('bootloaderexit', 'BootLoaderExit')
+                        @('bootloaderexit', 'BootLoaderExit'),
+                        @('auditset', 'AuditSet')
                     )) {
                         if ($facts.ContainsKey($pair[0])) {
                             $item.($pair[1]) = $facts[$pair[0]]
