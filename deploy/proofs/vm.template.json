@@ -47,6 +47,21 @@
     "adminPassword": {
       "type": "securestring"
     },
+    "computerName": {
+      "type": "string",
+      "defaultValue": "",
+      "maxLength": 15,
+      "metadata": {
+        "description": "The Windows computer name (at most 15 characters). Empty means the first 15 characters of the VM name. The AVD proof sets it so that the Entra device of a run carries the run."
+      }
+    },
+    "systemAssignedIdentity": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Give the VM a SYSTEM-assigned identity. The AVD proof needs it for the Entra login extension."
+      }
+    },
     "tags": {
       "type": "object"
     }
@@ -82,6 +97,7 @@
       "location": "[parameters('location')]",
       "tags": "[parameters('tags')]",
       "zones": "[if(equals(parameters('zone'), 'none'), json('null'), array(parameters('zone')))]",
+      "identity": "[if(parameters('systemAssignedIdentity'), createObject('type', 'SystemAssigned'), json('null'))]",
       "dependsOn": [
         "[resourceId('Microsoft.Network/networkInterfaces', variables('nicName'))]"
       ],
@@ -91,7 +107,7 @@
         },
         "licenseType": "Windows_Client",
         "osProfile": {
-          "computerName": "[take(parameters('vmName'), 15)]",
+          "computerName": "[if(empty(parameters('computerName')), take(parameters('vmName'), 15), parameters('computerName'))]",
           "adminUsername": "[parameters('adminUsername')]",
           "adminPassword": "[parameters('adminPassword')]",
           "windowsConfiguration": {

@@ -1,0 +1,1067 @@
+[CmdletBinding()]
+param()
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+Import-Module (Join-Path $PSScriptRoot '..\lib\RiseProof.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot '..\lib\RiseAvdProof.psm1') -Force
+Initialize-TestRuntime
+
+# Tests of the AVD part of the VM-creation proof (P-16) without Azure. A fake `az` plays Azure:
+# deployments, the REST calls for the host pool, the extension, the run command, the session hosts,
+# the restart and the teardown. The fake also plays the failures that the proof must survive.
+
+$script:Repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$script:ProofDirectory = Join-Path $script:Repository 'deploy\proofs'
+$script:Subscription = '00000000-0000-0000-0000-000000000123'
+$script:RunTag = 'r51655616492a1'
+$script:Token = 'eyJhbGciOiJSUzI1NiJ9.eyJmYWtlIjoidG9rZW4ifQ.ZmFrZXNpZ25hdHVyZQ'
+$script:Utf8 = [System.Text.UTF8Encoding]::new($false)
+
+function Reset-AvdFake {
+    $global:AVD_FAKE = @{
+        Calls = [System.Collections.Generic.List[string]]::new()
+        Events = [System.Collections.Generic.List[string]]::new()
+        Deleted = [System.Collections.Generic.List[string]]::new()
+        Bodies = [System.Collections.Generic.List[object]]::new()
+        BodyPaths = [System.Collections.Generic.List[string]]::new()
+        Vms = @{}
+        Groups = @{}
+        Deployments = @{}
+        Resources = [System.Collections.Generic.List[object]]::new()
+        TokenRevoked = 0
+        Scenario = @{
+            ProviderState = 'Registered'
+            ExtensionFails = @()
+            NotJoined = @()
+            AgentFails = @()
+            NeverAvailable = @()
+            NoNewHeartbeat = @()
+            AgentHangs = @()
+            RebootHosts = @()
+            RestartFails = @()
+            ExtraSessionHost = $false
+            TokenUpdateFails = $false
+            EgressFails = $false
+            HostPoolDeleteFails = $false
+            RestFailures = @()
+        }
+    }
+}
+
+function Get-AvdFakeVm {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $fake = $global:AVD_FAKE
+    if (-not $fake.Vms.ContainsKey($Name)) {
+        $fake.Vms[$Name] = @{
+            ExtPolls = 0
+            RcPolls = 0
+            RcDone = $false
+            VmId = ''
+            Listings = 0
+            Restarted = $null
+            ListsAfterRestart = 0
+            AllowNewSession = $true
+        }
+    }
+    return $fake.Vms[$Name]
+}
+
+function Get-AvdFakeTags {
+    param(
+        [Parameter(Mandatory)]
+        [string[]] $Words
+    )
+
+    $tags = @{}
+    $index = [Array]::IndexOf($Words, '--tags')
+    if ($index -lt 0) {
+        return $tags
+    }
+    for ($position = $index + 1; $position -lt $Words.Count; $position++) {
+        if ($Words[$position].StartsWith('--')) {
+            break
+        }
+        $pair = $Words[$position].Split('=', 2)
+        $tags[$pair[0]] = $pair[1]
+    }
+    return $tags
+}
+
+function global:az {
+    $words = @($args | ForEach-Object { [string] $_ })
+    $fake = $global:AVD_FAKE
+    $fake.Calls.Add(($words -join ' '))
+    $global:LASTEXITCODE = 0
+    if (@($words | Where-Object { $_.Contains('"') }).Count -gt 0) {
+        throw 'Fake az: een argument bevat een dubbel aanhalingsteken.'
+    }
+    $send = { param($Object) ConvertTo-Json -InputObject $Object -Depth 12 -Compress }
+    $prefix = ($words | Select-Object -First 3) -join ' '
+    switch -Wildcard ($prefix) {
+        'provider show *' {
+            & $send @{
+                registrationState = $fake.Scenario.ProviderState
+                resourceTypes = @(
+                    @{ resourceType = 'hostPools'; locations = @('North Europe', 'UK South', 'West Europe') }
+                )
+            }
+            return
+        }
+        'provider register *' {
+            $fake.Events.Add('provider-register')
+            $fake.Scenario.ProviderState = 'Registered'
+            return
+        }
+        'group exists*' {
+            $name = Get-FakeOption -Words $words -Name '--name'
+            if (-not $fake.Groups.ContainsKey($name) -or $fake.Groups[$name].Gone) {
+                'false'
+                return
+            }
+            if ($fake.Groups[$name].Deleting -gt 0) {
+                $fake.Groups[$name].Deleting--
+                if ($fake.Groups[$name].Deleting -eq 0) {
+                    $fake.Groups[$name].Gone = $true
+                    'false'
+                    return
+                }
+            }
+            'true'
+            return
+        }
+        'group create*' {
+            $name = Get-FakeOption -Words $words -Name '--name'
+            $fake.Groups[$name] = @{ Tags = (Get-AvdFakeTags -Words $words); Deleting = 0; Gone = $false }
+            $fake.Events.Add("group-create:$name")
+            return
+        }
+        'group show*' {
+            $name = Get-FakeOption -Words $words -Name '--name'
+            if ($fake.Groups.ContainsKey($name) -and -not $fake.Groups[$name].Gone) {
+                & $send @{ name = $name; tags = $fake.Groups[$name].Tags }
+                return
+            }
+            $global:LASTEXITCODE = 1
+            'ResourceGroupNotFound'
+            return
+        }
+        'group delete*' {
+            $name = Get-FakeOption -Words $words -Name '--name'
+            $fake.Groups[$name].Deleting = 2
+            $fake.Events.Add("group-delete:$name")
+            return
+        }
+        'deployment group create' {
+            $group = Get-FakeOption -Words $words -Name '--resource-group'
+            $name = Get-FakeOption -Words $words -Name '--name'
+            $fake.Events.Add("deployment:$name")
+            $fake.Deployments["$group|$name"] = @{
+                Polls = 0
+                Fail = ($fake.Scenario.EgressFails -and $name -like 'egress-*')
+            }
+            if ($name -eq 'avd-objects') {
+                foreach ($type in @('workspaces', 'applicationGroups', 'hostPools')) {
+                    $fake.Resources.Add([pscustomobject]@{
+                        id = "/subscriptions/$script:Subscription/resourceGroups/$group/providers/Microsoft.DesktopVirtualization/$type/rise-x-$type"
+                        type = "Microsoft.DesktopVirtualization/$type"
+                        name = "rise-x-$type"
+                    })
+                }
+            }
+            return
+        }
+        'deployment group show' {
+            $group = Get-FakeOption -Words $words -Name '--resource-group'
+            $name = Get-FakeOption -Words $words -Name '--name'
+            $deployment = $fake.Deployments["$group|$name"]
+            $deployment.Polls++
+            $properties = @{ provisioningState = 'Running' }
+            if ($deployment.Polls -ge 2) {
+                $properties.provisioningState = 'Succeeded'
+                if ($deployment.Fail) {
+                    $properties.provisioningState = 'Failed'
+                    $properties.error = @{ code = 'SubnetIsInUseByAnotherThing'; message = 'details die niet in het log horen' }
+                }
+            }
+            & $send @{ properties = $properties }
+            return
+        }
+        'resource list *' {
+            $fake.Events.Add('resource-list')
+            & $send @($fake.Resources | ForEach-Object { @{ id = $_.id; type = $_.type; name = $_.name } })
+            return
+        }
+        'vm restart *' {
+            $vm = Get-FakeOption -Words $words -Name '--name'
+            if ($vm -in @($fake.Scenario.RestartFails)) {
+                $global:LASTEXITCODE = 1
+                'InternalServerError'
+                return
+            }
+            $fake.Events.Add("restart:$vm")
+            $item = Get-AvdFakeVm -Name $vm
+            $item.Restarted = [datetime]::UtcNow
+            $item.ListsAfterRestart = 0
+            return
+        }
+        'rest --method *' {
+            $method = Get-FakeOption -Words $words -Name '--method'
+            $url = Get-FakeOption -Words $words -Name '--url'
+            if (-not $url.StartsWith('https://management.azure.com/subscriptions/')) {
+                throw 'Fake az: de URL begint niet met het ARM-adres.'
+            }
+            if ($words -notcontains '--uri-parameters' -or $url.Contains('?') -or $url.Contains('&')) {
+                throw 'Fake az: query-parameters horen in --uri-parameters en niet in de URL.'
+            }
+            $path = $url.Substring('https://management.azure.com'.Length)
+            $bodyIndex = [Array]::IndexOf($words, '--body')
+            $body = $null
+            if ($bodyIndex -ge 0) {
+                $fake.BodyPaths.Add($words[$bodyIndex + 1])
+                $bodyText = Get-FakeOption -Words $words -Name '--body'
+                $body = $bodyText | ConvertFrom-Json
+                $fake.Bodies.Add([pscustomobject]@{ Method = $method; Path = $path; Json = $bodyText })
+            }
+            if (@($fake.Scenario.RestFailures).Count -gt 0) {
+                $text = @($fake.Scenario.RestFailures)[0]
+                $fake.Scenario.RestFailures = @(@($fake.Scenario.RestFailures) | Select-Object -Skip 1)
+                $global:LASTEXITCODE = 1
+                $text
+                return
+            }
+
+            if ($path -match '/hostPools/(?<pool>[^/]+)/retrieveRegistrationToken$' -and $method -eq 'post') {
+                $fake.Events.Add('token-retrieve')
+                Write-Host 'FAKE token-retrieve'
+                & $send @{ expirationTime = '2027-01-01T00:00:00Z'; token = $script:Token }
+                return
+            }
+            if ($path -match '/hostPools/(?<pool>[^/]+)$' -and $method -eq 'patch') {
+                $operation = $body.properties.registrationInfo.registrationTokenOperation
+                if ($operation -eq 'Update') {
+                    $fake.Events.Add('token-update')
+                    if ($fake.Scenario.TokenUpdateFails) {
+                        $global:LASTEXITCODE = 1
+                        'AuthorizationFailed'
+                        return
+                    }
+                    & $send @{ properties = @{ registrationInfo = @{ token = $script:Token; registrationTokenOperation = 'Update' } } }
+                    return
+                }
+                $fake.Events.Add('token-delete')
+                $fake.TokenRevoked++
+                & $send @{ properties = @{ registrationInfo = @{ registrationTokenOperation = 'Delete' } } }
+                return
+            }
+            if ($method -eq 'delete' -and
+                $path -match '/providers/Microsoft\.DesktopVirtualization/(?<type>workspaces|applicationGroups|hostPools)/(?<name>[^/]+)$') {
+                $type = $Matches['type']
+                $stillThere = {
+                    param($Kind)
+                    @($fake.Resources | Where-Object { $_.type -like "*/$Kind" }).Count -gt 0
+                }
+                $refusal = $null
+                if ($type -eq 'applicationGroups' -and (& $stillThere 'workspaces')) {
+                    $refusal = 'CannotDeleteResource (ApplicationGroupIsReferencedByAWorkspace)'
+                }
+                if ($type -eq 'hostPools' -and (& $stillThere 'applicationGroups')) {
+                    $refusal = 'CannotDeleteResource (HostPoolHasApplicationGroups)'
+                }
+                if ($type -eq 'hostPools' -and $words -notcontains 'force=true') {
+                    $refusal = 'CannotDeleteResource (HostPoolHasSessionHosts)'
+                }
+                if ($type -eq 'hostPools' -and $fake.Scenario.HostPoolDeleteFails) {
+                    $refusal = 'InternalServerError'
+                }
+                if ($null -ne $refusal) {
+                    $global:LASTEXITCODE = 1
+                    $refusal
+                    return
+                }
+                $fake.Resources.RemoveAll([Predicate[object]] { param($r) $r.type -like "*/$type" }) | Out-Null
+                $fake.Deleted.Add($type)
+                $fake.Events.Add("avd-delete:$type")
+                return
+            }
+
+            if ($path -match '/virtualMachines/(?<vm>[^/]+)/extensions/AADLoginForWindows$') {
+                $vm = $Matches['vm']
+                $item = Get-AvdFakeVm -Name $vm
+                if ($method -eq 'put') {
+                    $fake.Events.Add("ext-put:$vm")
+                    $item.ExtPolls = 0
+                    & $send @{ properties = @{ provisioningState = 'Creating' } }
+                    return
+                }
+                $item.ExtPolls++
+                $state = 'Creating'
+                if ($vm -in @($fake.Scenario.ExtensionFails)) {
+                    $state = 'Failed'
+                }
+                elseif ($item.ExtPolls -ge 2) {
+                    $state = 'Succeeded'
+                }
+                & $send @{ properties = @{ provisioningState = $state } }
+                return
+            }
+            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-agent$') {
+                $vm = $Matches['vm']
+                $item = Get-AvdFakeVm -Name $vm
+                $item.VmId = $Matches['vmid']
+                if ($method -eq 'put') {
+                    $fake.Events.Add("rc-put:$vm")
+                    Write-Host 'FAKE runcommand-put'
+                    $item.RcPolls = 0
+                    & $send @{ properties = @{ provisioningState = 'Succeeded' } }
+                    return
+                }
+                if ($method -eq 'delete') {
+                    $fake.Events.Add("rc-delete:$vm")
+                    $fake.Deleted.Add("runCommand/$vm")
+                    return
+                }
+                $item.RcPolls++
+                if ($item.RcPolls -lt 2 -or $vm -in @($fake.Scenario.AgentHangs)) {
+                    & $send @{ properties = @{ instanceView = @{ executionState = 'Running' } } }
+                    return
+                }
+                # The VM echoes the token on purpose: the proof must never print the raw output.
+                $installerExit = if ($vm -in @($fake.Scenario.RebootHosts)) { '3010' } else { '0' }
+                $facts = "Enable succeeded:`n$script:Token`n" +
+                    "rise.aadjoined=YES`nrise.signatureagent=valid`nrise.signaturebootloader=valid`n" +
+                    "rise.agentexit=0`nrise.bootloaderexit=$installerExit`nrise.result=ok`n"
+                $execution = 'Succeeded'
+                $exit = 0
+                if ($vm -in @($fake.Scenario.AgentFails)) {
+                    $execution = 'Failed'
+                    $exit = 1
+                    $facts = "rise.aadjoined=YES`nrise.agentexit=1603`nrise.error=AgentInstallFailed`n"
+                }
+                if ($vm -in @($fake.Scenario.NotJoined)) {
+                    $execution = 'Failed'
+                    $exit = 1
+                    $facts = "rise.aadjoined=NO`nrise.error=NotJoined`n"
+                }
+                $item.RcDone = ($execution -eq 'Succeeded')
+                & $send @{ properties = @{ instanceView = @{ executionState = $execution; exitCode = $exit; output = $facts } } }
+                return
+            }
+            if ($path -match '/hostPools/(?<pool>[^/]+)/sessionHosts$' -and $method -eq 'get') {
+                $fake.Events.Add('session-list')
+                $value = @()
+                foreach ($entry in @($fake.Vms.GetEnumerator())) {
+                    $item = $entry.Value
+                    if (-not $item.RcDone) {
+                        continue
+                    }
+                    $item.Listings++
+                    $vm = [string] $entry.Key
+                    $computer = Get-ProofComputerName -RunTag $script:RunTag -VmName $vm
+                    $status = if ($item.Listings -ge 2) { 'Available' } else { 'Unavailable' }
+                    $checks = @(
+                        @{ healthCheckName = 'DomainJoinedCheck'; healthCheckResult = 'HealthCheckSucceeded' },
+                        @{ healthCheckName = 'UrlsAccessibleCheck'; healthCheckResult = 'HealthCheckSucceeded' }
+                    )
+                    if ($vm -in @($fake.Scenario.NeverAvailable)) {
+                        $status = 'Unavailable'
+                        $checks = @(@{ healthCheckName = 'UrlsAccessibleCheck'; healthCheckResult = 'HealthCheckFailed' })
+                    }
+                    $heartbeat = [datetime]::UtcNow
+                    if ($null -ne $item.Restarted) {
+                        $item.ListsAfterRestart++
+                        if ($vm -in @($fake.Scenario.NoNewHeartbeat) -or $item.ListsAfterRestart -lt 2) {
+                            $heartbeat = $item.Restarted.AddSeconds(-30)
+                            $status = 'Available'
+                        }
+                    }
+                    $value += @{
+                        id = "$path/$computer"
+                        name = "$($Matches['pool'])/$computer"
+                        properties = @{
+                            resourceId = $item.VmId
+                            status = $status
+                            lastHeartBeat = $heartbeat.ToString('o')
+                            allowNewSession = $item.AllowNewSession
+                            sessionHostHealthCheckResults = $checks
+                        }
+                    }
+                }
+                if ($fake.Scenario.ExtraSessionHost) {
+                    $value += @{
+                        id = "$path/rp999999-99"
+                        name = "$($Matches['pool'])/rp999999-99"
+                        properties = @{
+                            resourceId = "/subscriptions/$script:Subscription/resourceGroups/rg-x/providers/Microsoft.Compute/virtualMachines/een-andere-vm"
+                            status = 'Available'
+                            lastHeartBeat = [datetime]::UtcNow.ToString('o')
+                            allowNewSession = $true
+                            sessionHostHealthCheckResults = @()
+                        }
+                    }
+                }
+                & $send @{ value = $value }
+                return
+            }
+            if ($path -match '/sessionHosts/(?<computer>[^/]+)$') {
+                $computer = $Matches['computer']
+                $owner = @($fake.Vms.Keys | Where-Object {
+                    (Get-ProofComputerName -RunTag $script:RunTag -VmName ([string] $_)) -eq $computer
+                })[0]
+                $item = Get-AvdFakeVm -Name ([string] $owner)
+                if ($method -eq 'patch') {
+                    $fake.Events.Add("drain:$owner")
+                    $item.AllowNewSession = [bool] $body.properties.allowNewSession
+                    & $send @{ properties = @{ allowNewSession = $item.AllowNewSession } }
+                    return
+                }
+                & $send @{ properties = @{ allowNewSession = $item.AllowNewSession } }
+                return
+            }
+        }
+    }
+    $global:LASTEXITCODE = 1
+    "Fake az: onbekende opdracht '$prefix'."
+}
+
+function New-AvdTestVm {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $Region,
+
+        [Parameter(Mandatory)]
+        [string] $Size,
+
+        [string] $Controller = 'SCSI'
+    )
+
+    return [pscustomobject]@{
+        Name = $Name
+        Region = $Region
+        Zone = '1'
+        VmSize = $Size
+        ResourceGroup = "rg-riseproof-$script:RunTag-$Region"
+        DiskController = $Controller
+        Status = 'geslaagd'
+    }
+}
+
+function Invoke-AvdFakeRun {
+    param(
+        [int] $Hosts = 3,
+
+        [hashtable] $Scenario = @{},
+
+        [string] $AvdRegion = 'northeurope',
+
+        [double] $DeadlineMinutes = 30
+    )
+
+    Reset-AvdFake
+    foreach ($key in $Scenario.Keys) {
+        $global:AVD_FAKE.Scenario[$key] = $Scenario[$key]
+    }
+    $vms = @(
+        (New-AvdTestVm -Name 'riseproof-01' -Region 'northeurope' -Size 'Standard_D4s_v5'),
+        (New-AvdTestVm -Name 'riseproof-02' -Region 'uksouth' -Size 'Standard_D4as_v6' -Controller 'NVMe'),
+        (New-AvdTestVm -Name 'riseproof-03' -Region 'northeurope' -Size 'Standard_D4as_v5'),
+        (New-AvdTestVm -Name 'riseproof-04' -Region 'germanywestcentral' -Size 'Standard_D4s_v5')
+    )
+    $networks = @(Get-ProofLayout `
+        -Regions @('northeurope', 'uksouth', 'germanywestcentral') `
+        -SubscriptionId $script:Subscription `
+        -RunTag $script:RunTag)
+    $groups = [System.Collections.Generic.List[string]]::new()
+    $everything = @(Invoke-ProofAvd `
+        -ReadyVms $vms `
+        -Networks $networks `
+        -SubscriptionId $script:Subscription `
+        -RunTag $script:RunTag `
+        -AvdRegion $AvdRegion `
+        -AllowedLocations @('northeurope', 'uksouth', 'germanywestcentral') `
+        -HostCount $Hosts `
+        -Tags (Get-ProofTags -RunTag $script:RunTag -DeleteAfter '2027-01-01') `
+        -ProofDirectory $script:ProofDirectory `
+        -DeadlineUtc ([datetime]::UtcNow.AddMinutes($DeadlineMinutes)) `
+        -GroupsToDelete $groups `
+        -PollSeconds 0 `
+        -BudgetScale 0.002 *>&1)
+    $isState = { $null -ne $_.PSObject.Properties['Verdict'] -and $null -ne $_.PSObject.Properties['Hosts'] }
+    $state = @($everything | Where-Object $isState)[0]
+    $log = @(
+        $everything | Where-Object { -not (& $isState) } | ForEach-Object { [string] $_ }
+    )
+    Remove-RiseJsonArgumentFiles
+    return [pscustomobject]@{ State = $state; Log = $log; Groups = @($groups) }
+}
+
+try {
+Invoke-RiseTest -Name 'AVD: de maskeeropdracht escapet %, regeleinden en laat de rest staan' -Action {
+    Assert-Equal '::add-mask::abc' (Get-ProofMaskCommand -Value 'abc') 'gewone tekst blijft gelijk'
+    Assert-Equal '::add-mask::a%25b%250Dc' (Get-ProofMaskCommand -Value 'a%b%0Dc') `
+        'een % wordt %25, ook als er tekst volgt die op een code lijkt: de runner decodeert anders een ander geheim'
+    Assert-Equal '::add-mask::a%0Db%0Ac' (Get-ProofMaskCommand -Value "a`rb`nc") 'CR en LF worden geescaped'
+    foreach ($index in 1..200) {
+        $generated = New-ProofPassword
+        $command = Get-ProofMaskCommand -Value $generated
+        $decoded = $command.Substring('::add-mask::'.Length).Replace('%0D', "`r").Replace('%0A', "`n").Replace('%25', '%')
+        Assert-Equal $generated $decoded 'wat de runner decodeert is precies het wachtwoord'
+    }
+}
+
+Invoke-RiseTest -Name 'AVD: een computernaam draagt de run, past in 15 tekens en komt alleen in de parameters als erom gevraagd wordt' -Action {
+    Assert-Equal 'rp616492-03' (Get-ProofComputerName -RunTag $script:RunTag -VmName 'riseproof-03') 'zes cijfers van de run en het nummer'
+    Assert-Equal 'rp12-01' (Get-ProofComputerName -RunTag 'r12a1' -VmName 'riseproof-01') 'een korte run-id wordt niet aangevuld'
+    foreach ($bad in @(@('x1a1', 'riseproof-01'), @('r1a1', 'andere-naam'), @('r1a1', 'riseproof-1'))) {
+        $refused = $false
+        try { [void] (Get-ProofComputerName -RunTag $bad[0] -VmName $bad[1]) } catch { $refused = $true }
+        Assert-True -Condition $refused -Message 'een naam of run-tag met een andere vorm wordt geweigerd'
+    }
+    $vm = [pscustomobject]@{
+        Name = 'riseproof-01'; Region = 'northeurope'; Zone = '1'; VmSize = 'Standard_D4s_v5'
+        SubnetId = '/x'; Image = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'; DiskController = 'SCSI'
+    }
+    $tags = Get-ProofTags -RunTag $script:RunTag -DeleteAfter '2027-01-01'
+    $plain = New-ProofVmParametersJson -Vm $vm -Password 'x' -Tags $tags | ConvertFrom-Json
+    Assert-True -Condition ($null -eq $plain.parameters.PSObject.Properties['computerName'] -and
+        $null -eq $plain.parameters.PSObject.Properties['systemAssignedIdentity']) `
+        -Message 'zonder AVD verandert de aanvraag niet'
+    $avd = New-ProofVmParametersJson -Vm $vm -Password 'x' -Tags $tags -ComputerName 'rp616492-01' -SystemAssignedIdentity | ConvertFrom-Json
+    Assert-Equal 'rp616492-01' $avd.parameters.computerName.value 'de computernaam gaat mee'
+    Assert-Equal $true $avd.parameters.systemAssignedIdentity.value 'de identiteit gaat mee'
+    $refused = $false
+    try { [void] (New-ProofVmParametersJson -Vm $vm -Password 'x' -Tags $tags -ComputerName ('a' * 16)) } catch { $refused = $true }
+    Assert-True -Condition $refused -Message 'een computernaam van 16 tekens wordt geweigerd'
+}
+
+Invoke-RiseTest -Name 'AVD: de hostkeuze dekt eerst regio''s, dan maten, en is deterministisch' -Action {
+    $vms = @(
+        (New-AvdTestVm -Name 'riseproof-01' -Region 'northeurope' -Size 'Standard_D4s_v5'),
+        (New-AvdTestVm -Name 'riseproof-02' -Region 'uksouth' -Size 'Standard_D4as_v6'),
+        (New-AvdTestVm -Name 'riseproof-03' -Region 'northeurope' -Size 'Standard_D4as_v5'),
+        (New-AvdTestVm -Name 'riseproof-04' -Region 'germanywestcentral' -Size 'Standard_D4s_v5'),
+        (New-AvdTestVm -Name 'riseproof-05' -Region 'northeurope' -Size 'Standard_D4s_v5')
+    )
+    $three = @(Select-ProofAvdHosts -Vms $vms -Count 3)
+    Assert-Equal 'riseproof-02,riseproof-03,riseproof-04' (($three | ForEach-Object { $_.Name }) -join ',') `
+        'drie hosts in drie regio''s'
+    $four = @(Select-ProofAvdHosts -Vms $vms -Count 4)
+    Assert-Equal 'riseproof-01,riseproof-02,riseproof-03,riseproof-04' (($four | ForEach-Object { $_.Name }) -join ',') `
+        'de vierde host brengt een nieuwe maat in een regio die er al is'
+    $all = @(Select-ProofAvdHosts -Vms $vms -Count 6)
+    Assert-Equal 5 $all.Count 'er zijn er maar vijf'
+    Assert-Equal (($three | ForEach-Object { $_.Name }) -join ',') (
+        (Select-ProofAvdHosts -Vms @($vms[4], $vms[2], $vms[0], $vms[3], $vms[1]) -Count 3 | ForEach-Object { $_.Name }) -join ','
+    ) 'de volgorde van de invoer doet er niet toe'
+    Assert-Equal 0 @(Select-ProofAvdHosts -Vms @() -Count 3).Count 'zonder VM''s geen hosts'
+}
+
+Invoke-RiseTest -Name 'AVD: de AVD-regio komt van een mens en wordt gecontroleerd tegen de provider en het beleid; de provider wordt zo nodig geregistreerd' -Action {
+    $locations = @('northeurope', 'uksouth')
+    $allowed = @('northeurope', 'uksouth', 'germanywestcentral')
+    Assert-Equal 'northeurope' (Assert-ProofAvdRegion -Region ' NorthEurope ' -ProviderLocations $locations -AllowedLocations $allowed) 'netjes genormaliseerd'
+    foreach ($case in @(
+        @{ Region = ''; Why = 'leeg' },
+        @{ Region = 'north europe'; Why = 'spatie' },
+        @{ Region = 'germanywestcentral'; Why = 'geen AVD-objecten in die regio' },
+        @{ Region = 'uksouth'; Why = 'beleid'; Allowed = @('northeurope') }
+    )) {
+        $thrown = $null
+        $useAllowed = if ($case.ContainsKey('Allowed')) { $case.Allowed } else { $allowed }
+        try { [void] (Assert-ProofAvdRegion -Region $case.Region -ProviderLocations $locations -AllowedLocations $useAllowed) }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown) -Message "geweigerd: $($case.Why)"
+        Assert-True -Condition ($case.Region -eq '' -or $thrown -notlike "*$($case.Region)*") `
+            -Message 'de melding herhaalt de invoer niet'
+    }
+    Reset-AvdFake
+    $found = @(Get-ProofAvdProviderLocations -SubscriptionId $script:Subscription)
+    Assert-Equal 'northeurope,uksouth,westeurope' ($found -join ',') 'regionamen zonder spaties en in kleine letters'
+    Assert-Equal 0 @($global:AVD_FAKE.Events | Where-Object { $_ -eq 'provider-register' }).Count 'een geregistreerde provider wordt niet opnieuw geregistreerd'
+    Reset-AvdFake
+    $global:AVD_FAKE.Scenario.ProviderState = 'NotRegistered'
+    [void] (Get-ProofAvdProviderLocations -SubscriptionId $script:Subscription)
+    Assert-Equal 1 @($global:AVD_FAKE.Events | Where-Object { $_ -eq 'provider-register' }).Count 'een niet geregistreerde provider wordt geregistreerd'
+}
+
+Invoke-RiseTest -Name 'AVD: de sjablonen maken een host pool zonder token, een NAT-gateway zonder inkomend verkeer en een VM met identiteit op verzoek' -Action {
+    $avdText = [System.IO.File]::ReadAllText((Join-Path $script:ProofDirectory 'avd.template.json'))
+    $avd = $avdText | ConvertFrom-Json
+    $types = @($avd.resources | ForEach-Object { $_.type })
+    Assert-Equal 'Microsoft.DesktopVirtualization/hostPools,Microsoft.DesktopVirtualization/applicationGroups,Microsoft.DesktopVirtualization/workspaces' ($types -join ',') `
+        'host pool, application group, workspace'
+    Assert-True -Condition ($avdText -notmatch '(?i)registrationInfo|registrationToken|"token"') `
+        -Message 'het sjabloon bevat geen registratietoken: dat komt uit een aanvraag en blijft in het geheugen'
+    $pool = $avd.resources[0]
+    Assert-Equal (Get-ProofAvdApiVersion) $pool.apiVersion 'de API-versie van het sjabloon is die van de proef'
+    Assert-Equal 'Pooled' $pool.properties.hostPoolType 'gedeelde pool'
+    Assert-Equal 1 ([int] $pool.properties.maxSessionLimit) 'een sessie per host'
+    Assert-True -Condition ($pool.properties.customRdpProperty -like '*enablerdsaadauth:i:1*' -and
+        $pool.properties.customRdpProperty -like '*targetisaadjoined:i:1*') -Message 'RDP-eigenschappen voor Entra-hosts'
+    Assert-Equal 'Desktop' $avd.resources[1].properties.applicationGroupType 'een desktop application group'
+    Assert-Equal 1 @($avd.resources[2].properties.applicationGroupReferences).Count 'de workspace verwijst naar de application group'
+
+    $egressText = [System.IO.File]::ReadAllText((Join-Path $script:ProofDirectory 'egress.template.json'))
+    $egress = $egressText | ConvertFrom-Json
+    Assert-Equal 'Microsoft.Network/publicIPAddresses,Microsoft.Network/natGateways,Microsoft.Network/virtualNetworks/subnets' (
+        @($egress.resources | ForEach-Object { $_.type }) -join ',') 'adres, gateway, subnet'
+    Assert-Equal 'Standard' $egress.resources[0].sku.name 'een Standard-adres'
+    $subnet = $egress.resources[2]
+    Assert-True -Condition ($null -ne $subnet.properties.natGateway -and $null -ne $subnet.properties.networkSecurityGroup) `
+        -Message 'het subnet houdt zijn NSG en krijgt de NAT-gateway'
+    Assert-True -Condition ($egressText -notmatch '(?i)loadBalancer|inboundNat|securityRules') `
+        -Message 'geen inkomend pad in het sjabloon'
+
+    $vm = [System.IO.File]::ReadAllText((Join-Path $script:ProofDirectory 'vm.template.json')) | ConvertFrom-Json
+    Assert-Equal $false $vm.parameters.systemAssignedIdentity.defaultValue 'zonder verzoek geen identiteit'
+    Assert-Equal "[if(parameters('systemAssignedIdentity'), createObject('type', 'SystemAssigned'), json('null'))]" `
+        ($vm.resources | Where-Object { $_.type -eq 'Microsoft.Compute/virtualMachines' }).identity 'de identiteit volgt de parameter'
+}
+
+Invoke-RiseTest -Name 'AVD: alleen de feiten van het gastscript tellen; de rest van de uitvoer wordt nooit gebruikt' -Action {
+    $text = "Enable succeeded:`n$script:Token`nrise.aadjoined=YES`nrise.agentexit=0`n  rise.result=ok  `nrise.error=with space`nrise.bad=" + ('x' * 100) + "`nrise.UPPER=1`nzzz rise.fake=1"
+    $facts = ConvertFrom-ProofAvdFacts -Output $text
+    Assert-Equal 'YES' $facts['aadjoined'] 'een geldige regel'
+    Assert-Equal 'ok' $facts['result'] 'spaties om de regel zijn toegestaan'
+    Assert-Equal 3 @($facts.Keys).Count 'alleen de drie geldige regels'
+    Assert-True -Condition (-not $facts.ContainsKey('error') -and -not $facts.ContainsKey('bad') -and -not $facts.ContainsKey('fake')) `
+        -Message 'een waarde met spaties, een te lange waarde of tekst voor de regel telt niet'
+    Assert-Equal 0 (ConvertFrom-ProofAvdFacts -Output $null).Count 'geen uitvoer geeft geen feiten'
+}
+
+Invoke-RiseTest -Name 'AVD: session hosts worden gekoppeld op resource-ID of computernaam en geven status, mislukte controles en hartslag' -Action {
+    $vmId = "/subscriptions/$script:Subscription/resourceGroups/rg-x/providers/Microsoft.Compute/virtualMachines/riseproof-01"
+    $hosts = @(
+        [pscustomobject]@{ ComputerName = 'rp616492-01'; VmId = $vmId },
+        [pscustomobject]@{ ComputerName = 'rp616492-02'; VmId = "$vmId-niet-aanwezig" },
+        [pscustomobject]@{ ComputerName = 'rp616492-03'; VmId = "$vmId-ook-niet" }
+    )
+    $sessionHosts = @(
+        [pscustomobject]@{
+            id = '/x/1'; name = 'pool/andere-naam.contoso.com'
+            properties = [pscustomobject]@{
+                resourceId = $vmId.ToUpperInvariant(); status = 'NeedsAssistance'; allowNewSession = $true
+                lastHeartBeat = '2026-12-24T20:00:00.0000000Z'
+                sessionHostHealthCheckResults = @(
+                    [pscustomobject]@{ healthCheckName = 'DomainJoinedCheck'; healthCheckResult = 'HealthCheckSucceeded' },
+                    [pscustomobject]@{ healthCheckName = 'UrlsAccessibleCheck'; healthCheckResult = 'HealthCheckFailed' },
+                    [pscustomobject]@{ healthCheckName = 'Naam met spaties/en tekens'; healthCheckResult = 'HealthCheckFailed' }
+                )
+            }
+        },
+        [pscustomobject]@{
+            id = '/x/2'; name = 'pool/rp616492-02.contoso.com'
+            properties = [pscustomobject]@{ status = 'Ongeldig/ding'; lastHeartBeat = 'geen datum' }
+        }
+    )
+    $states = @(Get-ProofAvdHostStates -SessionHosts $sessionHosts -Hosts $hosts)
+    Assert-Equal 3 $states.Count 'een uitkomst per host'
+    Assert-True -Condition ($states[0].Found -and $states[0].Status -eq 'NeedsAssistance') -Message 'gekoppeld op resource-ID, hoofdletters tellen niet'
+    Assert-Equal 'UrlsAccessibleCheck' ($states[0].FailedChecks -join ',') 'alleen een veilige naam van een mislukte controle'
+    Assert-Equal ([datetime]::SpecifyKind([datetime] '2026-12-24T20:00:00', 'Utc')) $states[0].Heartbeat 'de hartslag in UTC'
+    Assert-Equal '/x/1' $states[0].Id 'het ID van de session host'
+    Assert-True -Condition ($states[1].Found -and $states[1].Status -eq 'onbekend' -and $null -eq $states[1].Heartbeat) `
+        -Message 'gekoppeld op computernaam; een vreemde status en een vreemde datum worden onschadelijk'
+    Assert-True -Condition (-not $states[2].Found) -Message 'een host zonder session host is niet gevonden'
+    Assert-Equal 0 @(Get-ProofAvdHostStates -SessionHosts @() -Hosts @()).Count 'niets in, niets uit'
+}
+
+Invoke-RiseTest -Name 'AVD: de hele keten slaagt, het token komt nooit in de uitvoer en de volgorde klopt' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ RebootHosts = @('riseproof-03') }
+    $state = $run.State
+    $fake = $global:AVD_FAKE
+    Assert-True -Condition $state.Passed -Message "de keten slaagt ($($state.Verdict))"
+    Assert-Equal 'riseproof-02,riseproof-03,riseproof-04' (($state.Hosts | ForEach-Object { $_.VmName }) -join ',') 'drie hosts in drie regio''s'
+    foreach ($item in $state.Hosts) {
+        $expectedLoader = if ($item.VmName -eq 'riseproof-03') { '3010' } else { '0' }
+        Assert-True -Condition ($item.Drained -and $item.StatusAfterRestart -eq 'Available' -and $item.AadJoined -eq 'YES' -and
+            $item.Registered -and $item.Extension -eq 'geslaagd' -and $item.AgentExit -eq '0' -and $item.BootLoaderExit -eq $expectedLoader -and
+            $item.RunCommand -eq 'deleted') `
+            -Message "$($item.VmName) doorliep de hele keten"
+        Assert-True -Condition ($null -ne $item.RegisteredSeconds -and $null -ne $item.RestartSeconds) -Message 'de duren zijn gemeten'
+        Assert-Equal ($item.VmName -eq 'riseproof-03') $item.BootstrapRestart 'alleen de VM waarvan een installer om een herstart vroeg, kreeg er een vóór de registratie'
+    }
+    Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'restart:*' }).Count 'drie herstarts voor de proef en een na de installatie'
+    Assert-Equal 'rp616492-02,rp616492-03,rp616492-04' ($state.LeftBehindDevices -join ',') 'de Entra-apparaten die achterblijven staan met naam in de uitkomst'
+    Assert-Equal 0 @($state.PossibleDevices).Count 'geen apparaten waarvan de koppeling onzeker is'
+    Assert-True -Condition ($state.Inventory.Checked -and $state.Inventory.SessionHosts -eq 3 -and $state.Inventory.NotOurs -eq 0 -and $state.Inventory.Unhealthy -eq 0) `
+        -Message 'de eindcontrole van de pool: drie session hosts, allemaal van ons en gezond'
+    Assert-True -Condition $state.TokenRevoked -Message 'het token is ingetrokken'
+    Assert-Equal 'germanywestcentral,northeurope,uksouth' ($state.EgressRegions -join ',') 'een NAT-gateway per regio van een host'
+    Assert-Equal 'rg-riseproof-r51655616492a1-avd' ($run.Groups -join ',') 'de AVD-groep staat in de lijst om op te ruimen'
+    Assert-True -Condition ($fake.Groups.ContainsKey('rg-riseproof-r51655616492a1-avd') -and
+        $fake.Groups['rg-riseproof-r51655616492a1-avd'].Tags['rise-purpose'] -eq 'proof-vm' -and
+        $fake.Groups['rg-riseproof-r51655616492a1-avd'].Tags['rise-run'] -eq $script:RunTag) `
+        -Message 'de AVD-groep draagt de tags waarmee de opruiming hem vindt'
+
+    # No secret anywhere: not in the log, not in the result, not in any command line, not in the script.
+    # The runner swallows the add-mask command itself; everything else is what a reader of the log sees.
+    $logText = (@($run.Log | Where-Object { $_ -notlike '::add-mask::*' })) -join "`n"
+    Assert-True -Condition ($logText -notlike "*$script:Token*") -Message 'het token staat niet in het log'
+    Assert-True -Condition ((ConvertTo-Json -InputObject $state -Depth 8) -notlike "*$script:Token*") -Message 'het token staat niet in de uitkomst'
+    Assert-True -Condition (($fake.Calls -join "`n") -notlike "*$script:Token*") -Message 'het token staat in geen enkele opdrachtregel'
+    Assert-True -Condition ($logText -notmatch '(?i)registrationInfo|eyJ[A-Za-z0-9]|Enable succeeded|subscriptions/') `
+        -Message 'geen ruwe uitvoer van Azure of van de VM en geen ID in het log'
+    $runCommandBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/*' -and $_.Method -eq 'put' })
+    Assert-Equal 3 $runCommandBodies.Count 'een run command per host'
+    foreach ($bodyItem in $runCommandBodies) {
+        $json = $bodyItem.Json | ConvertFrom-Json
+        Assert-Equal 'RegistrationToken' $json.properties.protectedParameters[0].name 'het token gaat als beschermde parameter'
+        Assert-Equal $script:Token $json.properties.protectedParameters[0].value 'met de waarde van het token'
+        Assert-True -Condition ($null -eq $json.properties.PSObject.Properties['parameters'] -and
+            $json.properties.source.script -notlike "*$script:Token*") -Message 'niet als gewone parameter en niet in het script'
+        Assert-True -Condition $json.properties.asyncExecution -Message 'asynchroon, zodat de hosts naast elkaar lopen'
+    }
+    foreach ($path in $fake.BodyPaths) {
+        Assert-True -Condition (-not (Test-Path -LiteralPath $path.TrimStart('@'))) -Message 'een bestand met een body is na de aanroep weg'
+    }
+
+    # The mask is registered between the moment the token exists and the first use of it.
+    $lines = @($run.Log)
+    $retrieve = [Array]::IndexOf($lines, 'FAKE token-retrieve')
+    $mask = [Array]::IndexOf($lines, "::add-mask::$script:Token")
+    $first = [Array]::IndexOf($lines, 'FAKE runcommand-put')
+    Assert-True -Condition ($retrieve -ge 0 -and $mask -gt $retrieve -and $first -gt $mask) `
+        -Message 'het masker staat vóór het eerste gebruik van het token'
+
+    Assert-Sequence -Commands @($fake.Events) -ExpectedInOrder @(
+        'group-create:rg-riseproof-r51655616492a1-avd',
+        'deployment:egress-',
+        'deployment:avd-objects',
+        'token-update',
+        'token-retrieve',
+        'ext-put:',
+        'rc-put:',
+        'rc-delete:',
+        'restart:riseproof-03',
+        'session-list',
+        'token-delete',
+        'restart:',
+        'session-list',
+        'drain:',
+        'session-list'
+    ) -Message 'groep, uitrol, token, extensie, agent, herstart na de installatie, registratie, intrekken, herstart, drain, eindcontrole'
+    Assert-Equal 3 @($fake.Deleted | Where-Object { $_ -like 'runCommand/*' }).Count 'elk run command is verwijderd'
+    Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'deployment:*' }).Count 'drie NAT-uitrollen en de AVD-objecten'
+    Assert-True -Condition (@($fake.Calls | Where-Object { $_ -like 'rest --method post*restart*' }).Count -eq 0 -and
+        @($fake.Calls | Where-Object { $_ -like 'vm restart --resource-group*' }).Count -eq 4) `
+        -Message 'een herstart gaat met az vm restart, dat op de bewerking wacht, en niet met een POST die direct 202 antwoordt'
+}
+
+Invoke-RiseTest -Name 'AVD: een host die faalt, houdt de andere niet tegen en laat de reden zien zonder ruwe tekst' -Action {
+    $cases = @(
+        @{ Scenario = @{ ExtensionFails = @('riseproof-03') }; Vm = 'riseproof-03'; Failure = 'extensie: provisioningState Failed'; Joined = '-' },
+        @{ Scenario = @{ NotJoined = @('riseproof-02') }; Vm = 'riseproof-02'; Failure = 'agent: NotJoined'; Joined = 'NO' },
+        @{ Scenario = @{ AgentFails = @('riseproof-04') }; Vm = 'riseproof-04'; Failure = 'agent: AgentInstallFailed'; Joined = 'YES' },
+        @{ Scenario = @{ NeverAvailable = @('riseproof-02') }; Vm = 'riseproof-02'; Failure = 'registratie: niet Available binnen de tijd'; Joined = 'YES' },
+        @{ Scenario = @{ NoNewHeartbeat = @('riseproof-03') }; Vm = 'riseproof-03'; Failure = 'herstart: geen nieuwe hartslag binnen de tijd'; Joined = 'YES' }
+    )
+    foreach ($case in $cases) {
+        $run = Invoke-AvdFakeRun -Hosts 3 -Scenario $case.Scenario
+        $state = $run.State
+        Assert-True -Condition (-not $state.Passed) -Message "niet geslaagd: $($case.Failure)"
+        $bad = @($state.Hosts | Where-Object { $_.VmName -eq $case.Vm })[0]
+        Assert-Equal $case.Failure $bad.Failure 'de reden van de mislukking'
+        Assert-Equal $case.Joined $bad.AadJoined 'de Entra-join zoals het gastscript hem meldt'
+        Assert-True -Condition (-not $bad.Drained) -Message 'die host is niet gedraind'
+        Assert-Equal 2 @($state.Hosts | Where-Object { $_.Drained }).Count "de andere twee hosts liepen door ($($case.Failure))"
+        Assert-True -Condition $state.TokenRevoked -Message 'het token is toch ingetrokken'
+        Assert-True -Condition ($state.Verdict -like '2 van de 3 session hosts*') -Message 'de uitkomst telt de hosts die slaagden'
+        Assert-True -Condition ((@($run.Log | Where-Object { $_ -notlike '::add-mask::*' }) -join "`n") -notlike "*$script:Token*") -Message 'ook bij een mislukking staat het token niet in het log'
+    }
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ NeverAvailable = @('riseproof-02') }
+    $stuck = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-02' })[0]
+    Assert-Equal 'UrlsAccessibleCheck' ($stuck.FailedChecks -join ',') 'de naam van de mislukte controle staat in de uitkomst'
+    Assert-Equal 3 @($global:AVD_FAKE.Events | Where-Object { $_ -like 'rc-delete:*' }).Count 'ook van een mislukte host is het run command verwijderd'
+}
+
+Invoke-RiseTest -Name 'AVD: zonder token, zonder regio of zonder genoeg VM''s stopt de fase netjes, en een tijdelijke fout wordt opnieuw geprobeerd' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ TokenUpdateFails = $true }
+    Assert-True -Condition (-not $run.State.Passed -and $run.State.Verdict -like 'De AVD-fase stopte: Een registratietoken voor de host pool is niet te maken*') `
+        -Message 'zonder token stopt de fase met een duidelijke reden'
+    Assert-Equal 0 @($global:AVD_FAKE.Events | Where-Object { $_ -like 'rc-put:*' }).Count 'zonder token gaat er niets naar een VM'
+    Assert-True -Condition ($run.State.Verdict -like '*authorization (AuthorizationFailed).') -Message 'alleen de klasse en de code van Azure staan in de uitkomst, verder niets'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -AvdRegion 'switzerlandnorth'
+    Assert-True -Condition (-not $run.State.Passed -and $run.State.Verdict -like '*kan Microsoft.DesktopVirtualization geen host pools maken*') `
+        -Message 'een regio zonder AVD-objecten stopt de fase'
+    Assert-Equal 0 @($global:AVD_FAKE.Events | Where-Object { $_ -like 'group-create:*' }).Count 'en er is niets aangemaakt'
+
+    $run = Invoke-AvdFakeRun -Hosts 6
+    Assert-True -Condition (-not $run.State.Passed -and $run.State.Verdict -like '*4 VM''s klaar en 6 nodig*') -Message 'te weinig VM''s stoppen de fase'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ EgressFails = $true }
+    Assert-True -Condition (-not $run.State.Passed -and $run.State.Verdict -like '*NAT*' -or $run.State.Verdict -like '*uitgaande verkeer*') `
+        -Message 'een mislukte NAT-uitrol stopt de fase'
+    Assert-True -Condition ($run.State.Verdict -like '*code SubnetIsInUseByAnotherThing*' -and $run.State.Verdict -notlike '*details die niet in het log horen*') `
+        -Message 'alleen de foutcode staat in de uitkomst, niet de tekst van Azure'
+    Assert-Equal 0 @($global:AVD_FAKE.Events | Where-Object { $_ -like 'token-*' }).Count 'zonder uitgaand verkeer wordt er geen token gemaakt'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ RestFailures = @('TooManyRequests (429)', 'ServiceUnavailable (503)') }
+    Assert-True -Condition $run.State.Passed -Message 'een 429 en een 503 worden opnieuw geprobeerd en de keten slaagt toch'
+}
+
+Invoke-RiseTest -Name 'AVD: een session host van een andere VM telt niet, ook niet met dezelfde naam, en een vreemde host in de pool laat de eindcontrole falen' -Action {
+    $vmId = "/subscriptions/$script:Subscription/resourceGroups/rg-x/providers/Microsoft.Compute/virtualMachines/riseproof-01"
+    $ours = [pscustomobject]@{ ComputerName = 'rp616492-01'; VmId = $vmId }
+    $sameName = [pscustomobject]@{ name = 'pool/rp616492-01.contoso.com'; properties = [pscustomobject]@{ resourceId = "$vmId-een-andere-vm" } }
+    $noId = [pscustomobject]@{ name = 'pool/rp616492-01'; properties = [pscustomobject]@{ status = 'Available' } }
+    $right = [pscustomobject]@{ name = 'pool/andere-naam'; properties = [pscustomobject]@{ resourceId = $vmId.ToUpperInvariant() } }
+    Assert-True -Condition (-not (Test-ProofAvdSessionHostMatch -SessionHost $sameName -HostItem $ours)) `
+        -Message 'dezelfde naam maar een andere VM is geen match: Azure noemt een resource-ID en dat beslist'
+    Assert-True -Condition (Test-ProofAvdSessionHostMatch -SessionHost $noId -HostItem $ours) -Message 'zonder resource-ID beslist de naam'
+    Assert-True -Condition (Test-ProofAvdSessionHostMatch -SessionHost $right -HostItem $ours) -Message 'hetzelfde resource-ID is een match, ook met een andere naam en hoofdletters'
+    Assert-Equal 1 (Get-ProofAvdUnmatchedCount -SessionHosts @($sameName, $right) -Hosts @($ours)) 'een vreemde session host wordt geteld'
+    Assert-Equal 0 (Get-ProofAvdUnmatchedCount -SessionHosts @() -Hosts @($ours)) 'een lege pool heeft geen vreemde hosts'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ ExtraSessionHost = $true }
+    Assert-True -Condition (-not $run.State.Passed) -Message 'een vreemde session host in de pool laat de proef falen'
+    Assert-True -Condition ($run.State.Inventory.Checked -and $run.State.Inventory.NotOurs -eq 1 -and $run.State.Inventory.SessionHosts -eq 4) `
+        -Message 'de eindcontrole telt vier session hosts, waarvan een niet van ons'
+    Assert-True -Condition ($run.State.Verdict -like '3 van de 3 session hosts*eindcontrole van de pool klopt niet*') `
+        -Message 'de uitkomst noemt de eindcontrole, ook al doorliepen alle drie onze hosts de keten'
+}
+
+Invoke-RiseTest -Name 'AVD: na de tijdlimiet van de hele proef begint er niets nieuws en wordt er niet meer gewacht' -Action {
+    $items = @(
+        [pscustomobject]@{ Stage = 'new'; Failure = '' },
+        [pscustomobject]@{ Stage = 'registered'; Failure = '' }
+    )
+    Assert-Equal 0 (Stop-ProofAvdHostsAtDeadline -Hosts $items -Stages @('new') -DeadlineUtc ([datetime]::UtcNow.AddMinutes(5)) -What 'extensie') `
+        'vóór de limiet gebeurt er niets'
+    Assert-Equal 'new' $items[0].Stage 'de host blijft staan'
+    Assert-Equal 1 (Stop-ProofAvdHostsAtDeadline -Hosts $items -Stages @('new') -DeadlineUtc ([datetime]::UtcNow.AddMinutes(-1)) -What 'extensie') `
+        'na de limiet stopt de host die op deze stap wacht'
+    Assert-True -Condition ($items[0].Stage -eq 'failed' -and $items[0].Failure -eq 'extensie: tijdslimiet van de hele proef bereikt') -Message 'met de reden'
+    Assert-Equal 'registered' $items[1].Stage 'een host in een andere fase blijft staan'
+
+    $script:waitCalls = 0
+    $late = Wait-ProofAvdCondition -TimeoutMinutes 5 -DeadlineUtc ([datetime]::UtcNow.AddMinutes(-1)) -PollSeconds 0 -Condition { $script:waitCalls++; $true }
+    Assert-True -Condition (-not $late -and $script:waitCalls -eq 0) -Message 'na de limiet wordt de voorwaarde niet eens meer gecontroleerd'
+    $ontime = Wait-ProofAvdCondition -TimeoutMinutes 5 -DeadlineUtc ([datetime]::UtcNow.AddMinutes(5)) -PollSeconds 0 -Condition { $script:waitCalls++; $true }
+    Assert-True -Condition ($ontime -and $script:waitCalls -eq 1) -Message 'vóór de limiet wel'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -DeadlineMinutes -1
+    Assert-True -Condition (-not $run.State.Passed -and $run.State.Verdict -like '*De tijd van de hele proef was al op*') `
+        -Message 'een AVD-fase die na de limiet zou beginnen, begint niet'
+    Assert-Equal 0 @($global:AVD_FAKE.Events).Count 'en maakt niets aan'
+}
+
+Invoke-RiseTest -Name 'AVD: een installatie die blijft hangen, een herstart die mislukt en een onzekere koppeling worden gezien en opgeruimd' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ AgentHangs = @('riseproof-02') }
+    $hung = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-02' })[0]
+    Assert-Equal 'agent: niet klaar binnen de tijd' $hung.Failure 'de reden'
+    Assert-Equal 'deleted' $hung.RunCommand 'het Run Command van een host die blijft hangen, gaat weg, met zijn token'
+    Assert-True -Condition (@($global:AVD_FAKE.Events | Where-Object { $_ -eq 'rc-delete:riseproof-02' }).Count -ge 1) -Message 'en de verwijdering is gevraagd'
+    Assert-Equal 'rp616492-03,rp616492-04' ($run.State.LeftBehindDevices -join ',') 'bevestigde apparaten: alleen waar de koppeling is gemeld'
+    Assert-Equal 'rp616492-02' ($run.State.PossibleDevices -join ',') 'de host die hing: de extensie was klaar, de koppeling is niet bevestigd, dus mogelijk'
+    Assert-Equal 2 @($run.State.Hosts | Where-Object { $_.Drained }).Count 'de andere twee hosts liepen door'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ RestartFails = @('riseproof-03') }
+    $bad = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
+    Assert-Equal 'herstart: de herstart van de VM is niet gelukt' $bad.Failure 'een herstart die mislukt, telt niet als bewezen'
+    Assert-Equal 2 @($run.State.Hosts | Where-Object { $_.Drained }).Count 'de andere twee hosts liepen door'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ RebootHosts = @('riseproof-03'); RestartFails = @('riseproof-03') }
+    $bad = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
+    Assert-Equal 'herstart na installatie: niet gelukt' $bad.Failure 'een herstart na de installatie die mislukt, stopt die host'
+    Assert-Equal 1 @($global:AVD_FAKE.Calls | Where-Object { $_ -like 'vm restart*--name riseproof-03*' }).Count `
+        'voor die host is het bij die ene poging gebleven'
+    Assert-True -Condition (-not $run.State.Passed) -Message 'de proef slaagt dan niet'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ ExtensionFails = @('riseproof-03') }
+    Assert-Equal 'rp616492-03' ($run.State.PossibleDevices -join ',') 'een extensie die mislukte na te zijn gestart, kan een apparaat hebben achtergelaten'
+    Assert-Equal 'rp616492-02,rp616492-04' ($run.State.LeftBehindDevices -join ',') 'de bevestigde apparaten staan apart'
+}
+
+Invoke-RiseTest -Name 'AVD: een REST-aanroep probeert alleen opnieuw bij een tijdelijke fout en ruimt zijn bodybestand op' -Action {
+    Reset-AvdFake
+    $global:AVD_FAKE.Scenario.RestFailures = @('TooManyRequests (429)')
+    $poolId = "/subscriptions/$script:Subscription/resourceGroups/rg-x/providers/Microsoft.DesktopVirtualization/hostPools/p"
+    $result = Invoke-ProofAvdRest -Method patch -ResourceId $poolId -ApiVersion '2026-04-16' -SubscriptionId $script:Subscription `
+        -Body @{ properties = @{ registrationInfo = @{ registrationTokenOperation = 'Delete' } } } -RetrySeconds 0
+    Assert-True -Condition $result.Success -Message 'na een 429 lukt de tweede poging'
+    Assert-Equal 2 @($global:AVD_FAKE.Calls | Where-Object { $_ -like 'rest --method patch*' }).Count 'twee pogingen'
+
+    Reset-AvdFake
+    $global:AVD_FAKE.Scenario.RestFailures = @('AuthorizationFailed')
+    $result = Invoke-ProofAvdRest -Method get -ResourceId $poolId -ApiVersion '2026-04-16' -SubscriptionId $script:Subscription -RetrySeconds 0
+    Assert-True -Condition (-not $result.Success) -Message 'een autorisatiefout is definitief'
+    Assert-Equal 1 @($global:AVD_FAKE.Calls | Where-Object { $_ -like 'rest --method get*' }).Count 'een autorisatiefout wordt niet opnieuw geprobeerd'
+    foreach ($bad in @('/andere/weg', '/subscriptions/x?api-version=1', '/subscriptions/x&y')) {
+        $refused = $false
+        try { [void] (Invoke-ProofAvdRest -Method get -ResourceId $bad -ApiVersion '2026-04-16' -SubscriptionId $script:Subscription) } catch { $refused = $true }
+        Assert-True -Condition $refused -Message 'een resource-ID met een andere vorm of met een query in de URL wordt geweigerd'
+    }
+}
+
+Invoke-RiseTest -Name 'AVD: het opruimen haalt de AVD-objecten in de goede volgorde weg, ook als iets mislukt, en alleen in een -avd-groep' -Action {
+    Reset-AvdFake
+    $group = 'rg-riseproof-r1a1-avd'
+    foreach ($type in @('hostPools', 'applicationGroups', 'workspaces')) {
+        $global:AVD_FAKE.Resources.Add([pscustomobject]@{
+            id = "/subscriptions/$script:Subscription/resourceGroups/$group/providers/Microsoft.DesktopVirtualization/$type/x-$type"
+            type = "Microsoft.DesktopVirtualization/$type"
+            name = "x-$type"
+        })
+    }
+    $outcome = Remove-ProofAvdObjects -ResourceGroup $group -SubscriptionId $script:Subscription -PollSeconds 0
+    Assert-True -Condition $outcome.Success -Message 'de volgorde werkt: de fake weigert elke andere volgorde'
+    Assert-Equal 'token-delete,avd-delete:workspaces,avd-delete:applicationGroups,avd-delete:hostPools' (
+        @($global:AVD_FAKE.Events | Where-Object { $_ -like 'token-*' -or $_ -like 'avd-delete:*' }) -join ',') `
+        'token intrekken, workspace, application group, host pool'
+    Assert-True -Condition ($outcome.TokenRevoked -and $outcome.Found -eq 3 -and $outcome.Remaining -eq 0) -Message 'drie objecten gevonden, geen over'
+    Assert-Equal 1 @($global:AVD_FAKE.Calls | Where-Object { $_ -like 'rest --method delete*force=true*' }).Count 'de host pool gaat met force weg'
+
+    Reset-AvdFake
+    $global:AVD_FAKE.Scenario.HostPoolDeleteFails = $true
+    foreach ($type in @('hostPools', 'applicationGroups', 'workspaces')) {
+        $global:AVD_FAKE.Resources.Add([pscustomobject]@{
+            id = "/subscriptions/$script:Subscription/resourceGroups/$group/providers/Microsoft.DesktopVirtualization/$type/x-$type"
+            type = "Microsoft.DesktopVirtualization/$type"
+            name = "x-$type"
+        })
+    }
+    $outcome = Remove-ProofAvdObjects -ResourceGroup $group -SubscriptionId $script:Subscription -PollSeconds 0 -VerifyAttempts 2
+    Assert-True -Condition (-not $outcome.Success -and $outcome.Remaining -eq 1 -and ($outcome.Failed -join ',') -eq 'hostPools') `
+        -Message 'een host pool die blijft staan, geeft Success false zonder dat er een fout wordt gegooid'
+
+    Reset-AvdFake
+    $fake = $global:AVD_FAKE
+    foreach ($name in @($group, 'rg-riseproof-r1a1-northeurope')) {
+        $fake.Groups[$name] = @{
+            Tags = @{ 'rise-owner' = 'rise'; 'rise-purpose' = 'proof-vm'; 'rise-run' = 'r1a1' }
+            Deleting = 0
+            Gone = $false
+        }
+    }
+    foreach ($type in @('hostPools', 'applicationGroups', 'workspaces')) {
+        $fake.Resources.Add([pscustomobject]@{
+            id = "/subscriptions/$script:Subscription/resourceGroups/$group/providers/Microsoft.DesktopVirtualization/$type/x-$type"
+            type = "Microsoft.DesktopVirtualization/$type"
+            name = "x-$type"
+        })
+    }
+    $result = Remove-ProofGroups `
+        -Names @('rg-riseproof-r1a1-northeurope', $group) `
+        -SubscriptionId $script:Subscription `
+        -RunTag 'r1a1' `
+        -TimeoutMinutes 0.5 `
+        -PollSeconds 0
+    Assert-Equal 2 @($result.Requested).Count 'beide groepen worden verwijderd'
+    Assert-Equal 0 @($result.AvdIncomplete).Count 'de AVD-objecten gingen netjes'
+    Assert-Equal 1 @($fake.Events | Where-Object { $_ -eq 'resource-list' } | Select-Object -First 1).Count 'de AVD-groep wordt gelezen'
+    Assert-Equal 0 @($fake.Calls | Where-Object { $_ -like 'resource list*rg-riseproof-r1a1-northeurope*' }).Count 'een gewone groep wordt niet op AVD-objecten gelezen'
+    $order = @($fake.Events | Where-Object { $_ -like 'avd-delete:*' -or $_ -like 'group-delete:*' })
+    Assert-Equal "group-delete:rg-riseproof-r1a1-northeurope,avd-delete:workspaces,avd-delete:applicationGroups,avd-delete:hostPools,group-delete:$group" ($order -join ',') `
+        'eerst de verwijdering van de gewone groep aanvragen, dan de AVD-objecten in volgorde, dan de AVD-groep'
+}
+
+Invoke-RiseTest -Name 'AVD: het gastscript installeert met een beschermd token en zegt alleen wat het doet' -Action {
+    $path = Join-Path $script:ProofDirectory 'guest\Install-AvdAgent.ps1'
+    $text = [System.IO.File]::ReadAllText($path)
+    $errors = $null
+    $tokens = $null
+    [void] [System.Management.Automation.Language.Parser]::ParseInput($text, [ref] $tokens, [ref] $errors)
+    Assert-Equal 0 @($errors).Count 'het script is geldig PowerShell'
+    Assert-True -Condition ($text -match 'linkid=\$LinkId' -and $text -match "'2310011'" -and $text -match "'2311028'") `
+        -Message 'agent en boot loader komen van de Microsoft-links'
+    Assert-True -Condition ($text -match 'Get-AuthenticodeSignature' -and $text -match 'O=Microsoft Corporation' -and $text -match 'InvalidSignature') `
+        -Message 'de handtekening van Microsoft wordt gecontroleerd vóór het installeren'
+    Assert-True -Condition ($text -match 'REGISTRATIONTOKEN=\$RegistrationToken' -and $text -match "'/quiet', '/qn', '/norestart'") `
+        -Message 'het token gaat in de installatieopdracht van de agent, stil en zonder herstart'
+    Assert-True -Condition ($text -match 'AzureAdJoined' -and $text -match "NotJoined") -Message 'de Entra-join wordt gecontroleerd en een host zonder join mislukt'
+    Assert-True -Condition ($text -match '1618' -and $text -match '3010') -Message 'exitcode 1618 wordt opnieuw geprobeerd en 3010 telt als gelukt'
+    Assert-True -Condition ($text -notmatch '(?i)/l\*v|/log\b|-Verbose|Out-File|Set-Content|Add-Content|Tee-Object|Start-Transcript|Write-Host|Write-Output|Write-Verbose|Write-Debug') `
+        -Message 'geen installatielog, geen bestand en geen andere uitvoer dan Write-Fact'
+    $withToken = @($text -split "`n" | Where-Object { $_ -match '(?i)\$RegistrationToken' })
+    Assert-Equal 2 $withToken.Count 'het token komt voor in de parameter en in de ene installatieopdracht'
+    Assert-True -Condition (@($withToken | Where-Object { $_ -match 'Write-|\[Console\]' }).Count -eq 0) -Message 'het token gaat nergens naar de uitvoer'
+    $factPattern = 'Write-Fact -Name (?:''(?<name>[a-z]+)''|\(''(?<prefix>[a-z]+)'' \+ \$Name\))'
+    $facts = @([regex]::Matches($text, $factPattern) | ForEach-Object {
+        if ($_.Groups['name'].Success) { $_.Groups['name'].Value } else { $_.Groups['prefix'].Value + '*' }
+    } | Sort-Object -Unique)
+    Assert-Equal 'aadjoined,agentexit,bootloaderexit,error,result,signature*' ($facts -join ',') 'de feiten die het script meldt'
+    foreach ($fact in @('aadjoined', 'agentexit', 'bootloaderexit', 'error', 'result', 'signatureagent', 'signaturebootloader')) {
+        Assert-True -Condition (ConvertFrom-ProofAvdFacts -Output "rise.$fact=ok").ContainsKey($fact) -Message "de proef leest het feit $fact"
+    }
+    Assert-True -Condition ($text -match 'Remove-Item -LiteralPath \$directory') -Message 'de gedownloade bestanden gaan weg'
+}
+
+Invoke-RiseTest -Name 'AVD: de samenvatting toont de keten en wat niet bewezen is, zonder ID''s of tokens, en Assert-ProofAccess eist de AVD-rechten' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ NeverAvailable = @('riseproof-02') }
+    $state = [pscustomobject]@{
+        Passed = $false; RequiredVms = 4; ReadyVms = 4; Image = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'
+        Rounds = @(); RegionsUsed = @('northeurope'); RegionsDropped = @(); InjectQuota = $false; InjectedVCpus = 20
+        PolicyTest = 'Overgeslagen op verzoek.'; Avd = $run.State; Cleanup = 'Alles verwijderd.'
+        EstimatedCost = [decimal] 1.5; Notes = [System.Collections.Generic.List[string]]::new()
+    }
+    $markdown = Format-ProofSummary -State $state
+    Assert-True -Condition ($markdown -match '## AVD-proef \(P-16\)' -and $markdown -match '\*\*Uitkomst AVD: NIET GESLAAGD\.\*\*') `
+        -Message 'het AVD-deel staat in de samenvatting'
+    Assert-True -Condition ($markdown -match 'rp616492-02' -and $markdown -match 'UrlsAccessibleCheck' -and $markdown -match 'Achtergebleven in Microsoft Entra') `
+        -Message 'de hosts, de mislukte controle en de achtergebleven apparaten staan erin'
+    Assert-True -Condition ($markdown -match 'Niet getoond door deze proef: inloggen door een student') -Message 'wat niet bewezen is, staat erbij'
+    Assert-True -Condition ($markdown -notlike "*$script:Token*" -and $markdown -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}' -and $markdown -notmatch 'subscriptions/') `
+        -Message 'geen token en geen ID in de samenvatting'
+    $without = Format-ProofSummary -State ([pscustomobject]@{
+        Passed = $true; RequiredVms = 1; ReadyVms = 1; Rounds = @(); RegionsUsed = @(); RegionsDropped = @(); InjectQuota = $false
+        InjectedVCpus = 20; PolicyTest = 'x'; Cleanup = 'y'; EstimatedCost = [decimal] 0; Notes = @()
+    })
+    Assert-True -Condition ($without -notmatch 'AVD-proef') -Message 'zonder AVD verandert de samenvatting niet'
+    Assert-Equal ([decimal] 0.18) (Get-ProofAvdEgressCost -RegionCount 3 -Hours 1) 'de raming van het uitgaande verkeer: 0,06 USD per regio per uur'
+    Assert-Equal ([decimal] 0) (Get-ProofAvdEgressCost -RegionCount 0 -Hours 5) 'zonder regio geen kosten'
+
+    $reader = {
+        param($Id)
+        [pscustomobject]@{ Success = $true; Items = @([pscustomobject]@{
+            actions = @('Microsoft.Resources/*', 'Microsoft.Compute/*', 'Microsoft.Network/*'); notActions = @()
+        }) }
+    }
+    $contributor = {
+        param($Id)
+        [pscustomobject]@{ Success = $true; Items = @([pscustomobject]@{
+            actions = @('*'); notActions = @('Microsoft.Authorization/*/Write', 'Microsoft.Authorization/*/Delete')
+        }) }
+    }
+    Assert-Equal 'ok' (& { Assert-ProofAccess -SubscriptionId 'x' -PermissionReader $reader; 'ok' }) 'zonder AVD zijn de bekende rechten genoeg'
+    $thrown = $null
+    try { Assert-ProofAccess -SubscriptionId 'x' -PermissionReader $reader -Avd } catch { $thrown = $_.Exception.Message }
+    Assert-True -Condition ($null -ne $thrown) -Message 'met AVD ontbreken de rechten voor Microsoft.DesktopVirtualization'
+    Assert-Equal 'ok' (& { Assert-ProofAccess -SubscriptionId 'x' -PermissionReader $contributor -Avd; 'ok' }) 'Contributor zonder roltoewijzingen heeft genoeg voor de AVD-fase'
+}
+
+Invoke-RiseTest -Name 'AVD: de workflow en het script vragen om de AVD-regio, controleren de invoer vóór de goedkeuring en lopen door na annulering' -Action {
+    $text = [System.IO.File]::ReadAllText((Join-Path $script:Repository '.github\workflows\proof-vm-creation.yml'))
+    foreach ($input in @('avd', 'avd_hosts', 'avd_region')) {
+        Assert-True -Condition ($text -match "(?m)^      ${input}:\s*$") -Message "invoer $input bestaat"
+    }
+    Assert-True -Condition ($text -match '(?s)\n      avd:\s*\r?\n.*?\n        default: false\s*\r?\n        type: boolean') -Message 'avd staat standaard uit'
+    Assert-True -Condition ($text -match '(?s)\n      avd_region:\s*\r?\n.*?\n        default: ''''\s*\r?\n') -Message 'er is geen standaardregio voor de AVD-objecten'
+    Assert-True -Condition ($text -match '(?s)\n  check:.*avd_hosts moet een geheel getal van 1 tot 6.*avd_region is verplicht bij avd.*\n  vm-creation:') `
+        -Message 'avd_hosts en avd_region worden gecontroleerd in de job vóór de goedkeuring'
+    Assert-True -Condition ($text -match '(?s)\n  check:.*Test-Avd\.ps1.*\n  vm-creation:') -Message 'de AVD-tests draaien vóór de goedkeuring'
+    Assert-True -Condition ($text -match '-Avd:\(\[bool\]::Parse\(\$env:RISE_PROOF_AVD\)\)' -and $text -match '-AvdRegion \$env:RISE_PROOF_AVD_REGION' -and
+        $text -match '-AvdHosts \(\[int\] \$env:RISE_PROOF_AVD_HOSTS\)') -Message 'de invoer gaat via omgevingsvariabelen naar het script'
+    $script = [System.IO.File]::ReadAllText((Join-Path $script:ProofDirectory 'Invoke-VmCreationProof.ps1'))
+    Assert-True -Condition ($script -match 'Register-ProofSecretMask -Value \$adminSecret' -and $script -notmatch '::add-mask::\$') `
+        -Message 'het wachtwoord gaat door dezelfde escapefunctie als het token'
+    Assert-True -Condition ($script -match 'AvdRegion is verplicht bij -Avd') -Message 'het script weigert -Avd zonder regio'
+    Assert-True -Condition ($script -match 'AddMinutes\(50\)' -and $script -match '-MaxMinutes \$\(if \(\$Avd\) \{ 25 \} else \{ 45 \}\)') `
+        -Message 'een harde tijdgrens voor alles vóór het opruimen en kortere VM-rondes met AVD'
+}
+
+Get-TestCounts | ConvertTo-Json -Compress
+}
+finally {
+    Remove-TestRuntime
+}

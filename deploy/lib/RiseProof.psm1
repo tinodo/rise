@@ -680,7 +680,12 @@ function New-ProofVmParametersJson {
         [string] $Password,
 
         [Parameter(Mandatory)]
-        [System.Collections.IDictionary] $Tags
+        [System.Collections.IDictionary] $Tags,
+
+        [ValidatePattern('^$|^[A-Za-z][A-Za-z0-9-]{0,14}$')]
+        [string] $ComputerName = '',
+
+        [switch] $SystemAssignedIdentity
     )
 
     # The image and the disk controller come from the plan, never from a default:
@@ -708,7 +713,72 @@ function New-ProofVmParametersJson {
             tags = @{ value = $Tags }
         }
     }
+    # Only set when the caller asks for it, so a run without AVD sends exactly
+    # what it sent before.
+    if ($ComputerName) {
+        $document.parameters['computerName'] = @{ value = $ComputerName }
+    }
+    if ($SystemAssignedIdentity) {
+        $document.parameters['systemAssignedIdentity'] = @{ value = $true }
+    }
     return ConvertTo-Json -InputObject $document -Depth 8
+}
+
+function Get-ProofComputerName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $RunTag,
+
+        [Parameter(Mandatory)]
+        [string] $VmName
+    )
+
+    # rp<last six digits of the run>-<number of the VM>, for example rp616492-03.
+    # The name of the VM (riseproof-03) is the same in every run; the computer
+    # name becomes the display name of the Microsoft Entra device, so it carries
+    # the run: devices of different runs can then be told apart, and the devices
+    # of the image session never look like ours. At most 12 of the 15 characters
+    # that Windows allows.
+    if ($RunTag -notmatch '^r(?<run>[0-9]{1,14})a[0-9]{1,3}$') {
+        throw 'De run-tag heeft niet de vorm r<run-id>a<poging>.'
+    }
+    $digits = $Matches['run']
+    $suffix = $digits.Substring([Math]::Max(0, $digits.Length - 6))
+    if ($VmName -notmatch '^riseproof-(?<number>[0-9]{2,3})$') {
+        throw 'De naam van de VM heeft niet de vorm riseproof-<nummer>.'
+    }
+    return ('rp{0}-{1}' -f $suffix, $Matches['number'])
+}
+
+function Get-ProofMaskCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Value
+    )
+
+    # The runner percent-decodes the data of a workflow command. A secret with a
+    # literal % (the password alphabet has one) would register another string than
+    # the secret itself, and a secret with a line break would register only its
+    # first line. Escape them the way the runner expects.
+    $escaped = $Value.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+    return "::add-mask::$escaped"
+}
+
+function Register-ProofSecretMask {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Value
+    )
+
+    if ([string]::IsNullOrEmpty($Value)) {
+        return
+    }
+    Write-Host (Get-ProofMaskCommand -Value $Value)
 }
 
 function Format-ProofSeconds {
@@ -742,6 +812,125 @@ function Test-ProofCheapestFirst {
         $previous = $price
     }
     return $true
+}
+
+function Format-ProofAvdLines {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Avd
+    )
+
+    # The AVD part of the summary. Only names, counts and allow-listed values: the
+    # summary is public, so no ID, no token and no raw text of Azure or of the VM.
+    $culture = [System.Globalization.CultureInfo]::InvariantCulture
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $hosts = @(Get-ProofValue -InputObject $Avd -Name 'Hosts' -Default @())
+    $passed = [bool] (Get-ProofValue -InputObject $Avd -Name 'Passed' -Default $false)
+    $requested = [int] (Get-ProofValue -InputObject $Avd -Name 'Requested' -Default 0)
+    $verdict = if ($passed) { 'GESLAAGD' } else { 'NIET GESLAAGD' }
+    $ready = @($hosts | Where-Object {
+        [bool] (Get-ProofValue -InputObject $_ -Name 'Drained' -Default $false) -and
+        (Get-ProofValue -InputObject $_ -Name 'StatusAfterRestart' -Default '') -eq 'Available'
+    }).Count
+    $lines.Add('## AVD-proef (P-16)')
+    $lines.Add('')
+    $lines.Add(
+        "**Uitkomst AVD: $verdict.** $ready van de $requested gevraagde VM's zijn Entra-gekoppelde session hosts " +
+        'van een host pool geworden, melden zich Available, doen dat na een herstart opnieuw en zijn daarna in drain-modus gezet. ' +
+        'Dit toont registratie en gezondheid, niet dat een student kan inloggen.')
+    $lines.Add('')
+    $verdictText = [string] (Get-ProofValue -InputObject $Avd -Name 'Verdict' -Default '')
+    if ($verdictText) {
+        $lines.Add($verdictText)
+        $lines.Add('')
+    }
+    $region = [string] (Get-ProofValue -InputObject $Avd -Name 'Region' -Default '')
+    if ($region) {
+        $lines.Add(
+            "- AVD-objecten (host pool, application group, workspace) staan in $region " +
+            "(API $(Get-ProofValue -InputObject $Avd -Name 'ApiVersion' -Default '-')). Host pool: gedeeld, breadth-first, een sessie per host; " +
+            'de VM''s zelf staan in hun eigen regio.')
+    }
+    $egress = @(Get-ProofValue -InputObject $Avd -Name 'EgressRegions' -Default @())
+    if ($egress.Count -gt 0) {
+        $lines.Add("- Uitgaand verkeer: een NAT-gateway met een publiek IP-adres per regio ($($egress -join ', ')); alleen uitgaand.")
+    }
+    $phases = Get-ProofValue -InputObject $Avd -Name 'Phases'
+    if ($null -ne $phases -and @($phases.Keys).Count -gt 0) {
+        $parts = foreach ($key in @($phases.Keys)) {
+            '{0} {1}' -f $key, (Format-ProofSeconds -Seconds $phases[$key])
+        }
+        $lines.Add("- Duur per fase (seconden): $($parts -join ', ').")
+    }
+    $lines.Add(
+        "- Registratietoken ingetrokken: $(if ([bool] (Get-ProofValue -InputObject $Avd -Name 'TokenRevoked' -Default $false)) { 'ja' } else { 'nee' }).")
+    $inventory = Get-ProofValue -InputObject $Avd -Name 'Inventory'
+    if ($null -ne $inventory) {
+        if ([bool] (Get-ProofValue -InputObject $inventory -Name 'Checked' -Default $false)) {
+            $lines.Add(
+                "- Eindcontrole van de pool: $(Get-ProofValue -InputObject $inventory -Name 'SessionHosts' -Default 0) session host(s), " +
+                "waarvan $(Get-ProofValue -InputObject $inventory -Name 'NotOurs' -Default 0) niet van ons en " +
+                "$(Get-ProofValue -InputObject $inventory -Name 'Unhealthy' -Default 0) niet Available, met een mislukte controle of niet gedraind.")
+        }
+        else {
+            $lines.Add('- Eindcontrole van de pool: niet gedaan (de lijst was niet te lezen of de tijd was op).')
+        }
+    }
+    $lines.Add('')
+    if ($hosts.Count -gt 0) {
+        $lines.Add('| VM | Computernaam | Regio | Maat | Schijfcontroller | Entra-join | Agent | Boot loader | Available na (s) | Status | Na herstart (s) | Status na herstart | Gedraind | Mislukte controles | Reden |')
+        $lines.Add('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+        foreach ($item in $hosts) {
+            $checks = @(Get-ProofValue -InputObject $item -Name 'FailedChecks' -Default @())
+            $drained = if ([bool] (Get-ProofValue -InputObject $item -Name 'Drained' -Default $false)) { 'ja' } else { 'nee' }
+            $lines.Add(
+                '| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} | {9} | {10} | {11} | {12} | {13} | {14} |' -f @(
+                    (Get-ProofValue -InputObject $item -Name 'VmName' -Default '-'),
+                    (Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'),
+                    (Get-ProofValue -InputObject $item -Name 'Region' -Default '-'),
+                    (Get-ProofValue -InputObject $item -Name 'VmSize' -Default '-'),
+                    (Get-ProofValue -InputObject $item -Name 'DiskController' -Default '-'),
+                    (Get-ProofValue -InputObject $item -Name 'AadJoined' -Default '-'),
+                    (Get-ProofValue -InputObject $item -Name 'AgentExit' -Default '-'),
+                    (Get-ProofValue -InputObject $item -Name 'BootLoaderExit' -Default '-'),
+                    (Format-ProofSeconds -Seconds (Get-ProofValue -InputObject $item -Name 'RegisteredSeconds')),
+                    (Get-ProofValue -InputObject $item -Name 'Status' -Default '-'),
+                    (Format-ProofSeconds -Seconds (Get-ProofValue -InputObject $item -Name 'RestartSeconds')),
+                    (Get-ProofValue -InputObject $item -Name 'StatusAfterRestart' -Default '-'),
+                    $drained,
+                    $(if ($checks.Count -gt 0) { $checks -join ', ' } else { '-' }),
+                    $(if ([string] (Get-ProofValue -InputObject $item -Name 'Failure' -Default '')) { Get-ProofValue -InputObject $item -Name 'Failure' } else { '-' })))
+        }
+        $lines.Add('')
+    }
+    $devices = @(Get-ProofValue -InputObject $Avd -Name 'LeftBehindDevices' -Default @())
+    $possible = @(Get-ProofValue -InputObject $Avd -Name 'PossibleDevices' -Default @())
+    if ($devices.Count -gt 0 -or $possible.Count -gt 0) {
+        $text = 'Achtergebleven in Microsoft Entra:'
+        if ($devices.Count -gt 0) {
+            $text += " $($devices.Count) apparaat-object(en) met de weergavenaam $($devices -join ', ')."
+        }
+        if ($possible.Count -gt 0) {
+            $text += " Mogelijk ook $($possible.Count) met de weergavenaam $($possible -join ', '): de koppeling is daar niet bevestigd, maar de extensie is wel gestart."
+        }
+        $text += ' Een groep verwijderen haalt ze niet weg en de pipeline-identiteit heeft geen Graph-rechten. ' +
+            'Opruimen kan met Cloud Device Administrator, of met een app met Device.ReadWrite.All.'
+        $lines.Add($text)
+        $lines.Add('')
+    }
+    $lines.Add(
+        'Niet getoond door deze proef: inloggen door een student (de rollen Desktop Virtualization User op de application group en ' +
+        'Virtual Machine User Login op de VM''s kan de pipeline-identiteit niet toewijzen), het image van de image-sessie ' +
+        '(dit is het Marketplace-image), en een netwerk van een klant.')
+    $lines.Add('')
+    foreach ($note in @(Get-ProofValue -InputObject $Avd -Name 'Notes' -Default @())) {
+        $lines.Add("- $note")
+    }
+    if (@(Get-ProofValue -InputObject $Avd -Name 'Notes' -Default @()).Count -gt 0) {
+        $lines.Add('')
+    }
+    return @($lines)
 }
 
 function Format-ProofSummary {
@@ -847,6 +1036,12 @@ function Format-ProofSummary {
     $lines.Add('')
     $lines.Add($State.PolicyTest)
     $lines.Add('')
+    $avd = Get-ProofValue -InputObject $State -Name 'Avd'
+    if ($null -ne $avd) {
+        foreach ($line in @(Format-ProofAvdLines -Avd $avd)) {
+            $lines.Add($line)
+        }
+    }
     $lines.Add('## Opruimen')
     $lines.Add('')
     $lines.Add($State.Cleanup)
@@ -934,6 +1129,8 @@ function Assert-ProofAccess {
         [Parameter(Mandatory)]
         [string] $SubscriptionId,
 
+        [switch] $Avd,
+
         [scriptblock] $PermissionReader = {
             param($Id)
             Get-RiseEffectivePermissions -SubscriptionId $Id -AllowFailure
@@ -956,6 +1153,28 @@ function Assert-ProofAccess {
         'Microsoft.Network/networkSecurityGroups/write',
         'Microsoft.Network/networkInterfaces/write'
     )
+    if ($Avd) {
+        # The AVD phase: host pool objects, outbound access, the Entra login
+        # extension and the run command that installs the agent. No action
+        # here writes a role assignment or touches Entra: the identity has neither.
+        $required += @(
+            'Microsoft.DesktopVirtualization/hostPools/write',
+            'Microsoft.DesktopVirtualization/hostPools/delete',
+            'Microsoft.DesktopVirtualization/hostPools/retrieveRegistrationToken/action',
+            'Microsoft.DesktopVirtualization/hostPools/sessionHosts/write',
+            'Microsoft.DesktopVirtualization/hostPools/sessionHosts/delete',
+            'Microsoft.DesktopVirtualization/applicationGroups/write',
+            'Microsoft.DesktopVirtualization/applicationGroups/delete',
+            'Microsoft.DesktopVirtualization/workspaces/write',
+            'Microsoft.DesktopVirtualization/workspaces/delete',
+            'Microsoft.Network/publicIPAddresses/write',
+            'Microsoft.Network/natGateways/write',
+            'Microsoft.Compute/virtualMachines/extensions/write',
+            'Microsoft.Compute/virtualMachines/runCommands/write',
+            'Microsoft.Compute/virtualMachines/runCommands/delete',
+            'Microsoft.Compute/virtualMachines/restart/action'
+        )
+    }
     $missing = @(
         $required | Where-Object {
             -not (
@@ -1155,6 +1374,11 @@ function Invoke-ProofVmRound {
         [Parameter(Mandatory)]
         [string] $Password,
 
+        [ValidatePattern('^$|^r[0-9]{1,14}a[0-9]{1,3}$')]
+        [string] $ComputerNameRunTag = '',
+
+        [switch] $SystemAssignedIdentity,
+
         [ValidateRange(0.005, 120)]
         [double] $TimeoutMinutes = 25,
 
@@ -1167,8 +1391,18 @@ function Invoke-ProofVmRound {
     $results = [System.Collections.Generic.List[object]]::new()
     $pending = [System.Collections.Generic.List[object]]::new()
     foreach ($vm in $Vms) {
-        $parameterArgument = New-RiseJsonArgument -Json (
-            New-ProofVmParametersJson -Vm $vm -Password $Password -Tags $Tags)
+        $parametersJson = if ($ComputerNameRunTag) {
+            New-ProofVmParametersJson `
+                -Vm $vm -Password $Password -Tags $Tags `
+                -ComputerName (Get-ProofComputerName -RunTag $ComputerNameRunTag -VmName $vm.Name) `
+                -SystemAssignedIdentity:$SystemAssignedIdentity
+        }
+        else {
+            New-ProofVmParametersJson `
+                -Vm $vm -Password $Password -Tags $Tags `
+                -SystemAssignedIdentity:$SystemAssignedIdentity
+        }
+        $parameterArgument = New-RiseJsonArgument -Json $parametersJson
         $submitted = [datetime]::UtcNow
         $submit = Invoke-RiseAz `
             -Arguments @(
@@ -1599,6 +1833,226 @@ function Invoke-ProofPolicyTest {
     return $outcome
 }
 
+function Get-ProofAvdApiVersion {
+    [CmdletBinding()]
+    param()
+
+    # The latest stable API of Microsoft.DesktopVirtualization on 24 December 2026
+    # (az provider show lists 2026-04-16 next to previews up to 2026-09-01-preview).
+    return '2026-04-16'
+}
+
+function Invoke-ProofAvdRest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('get', 'put', 'patch', 'post', 'delete')]
+        [string] $Method,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('^/subscriptions/[^?& ]+$')]
+        [string] $ResourceId,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('^[0-9]{4}-[0-9]{2}-[0-9]{2}(-preview)?$')]
+        [string] $ApiVersion,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [string[]] $QueryParameters = @(),
+
+        [AllowNull()]
+        [object] $Body = $null,
+
+        [ValidateRange(0, 3600)]
+        [int] $TimeoutSeconds = 180,
+
+        [ValidateRange(1, 6)]
+        [int] $Attempts = 3,
+
+        [ValidateRange(0, 300)]
+        [int] $RetrySeconds = 10
+    )
+
+    # One REST call through az rest, with a bounded retry on throttling and on
+    # transient errors only. The answer can hold a secret (a registration token), so
+    # this function never prints and never puts the answer in an error: the caller
+    # takes what it needs from Data. Query parameters go through --uri-parameters,
+    # because a & in a URL breaks az.cmd on Windows. A body goes through a file.
+    $result = $null
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        $arguments = @(
+            'rest',
+            '--method', $Method,
+            '--url', "https://management.azure.com$ResourceId",
+            '--uri-parameters', "api-version=$ApiVersion"
+        ) + @($QueryParameters)
+        if ($null -ne $Body) {
+            $arguments += @(
+                '--body',
+                (New-RiseJsonArgument -Json (ConvertTo-Json -InputObject $Body -Depth 12 -Compress))
+            )
+        }
+        try {
+            $raw = Invoke-RiseAz `
+                -Arguments $arguments `
+                -SubscriptionId $SubscriptionId `
+                -AllowFailure `
+                -TimeoutSeconds $TimeoutSeconds
+            $data = $null
+            if ($raw.Success -and -not [string]::IsNullOrWhiteSpace($raw.Output)) {
+                try {
+                    $data = ConvertFrom-RiseJson -Json $raw.Output
+                }
+                catch {
+                    $data = $null
+                }
+            }
+            $result = [pscustomobject]@{
+                Success = $raw.Success
+                Data = $data
+                NotFound = $raw.NotFound
+                FailureText = $raw.FailureText
+            }
+        }
+        catch {
+            # The call ran into its time limit: treat it like a transient error.
+            $result = [pscustomobject]@{
+                Success = $false
+                Data = $null
+                NotFound = $false
+                FailureText = 'OperationTimedOut'
+            }
+        }
+        finally {
+            # The body can hold a token: the file goes as soon as az has read it.
+            if ($null -ne $Body) {
+                Remove-RiseJsonArgumentFiles
+            }
+        }
+        if ($result.Success) {
+            break
+        }
+        $class = (Get-ProofFailureClass -Text $result.FailureText).Class
+        if ($class -notin @('throttled', 'transient') -or $attempt -eq $Attempts) {
+            break
+        }
+        if ($RetrySeconds -gt 0) {
+            Start-Sleep -Seconds ($RetrySeconds * $attempt)
+        }
+    }
+    return $result
+}
+
+function Remove-ProofAvdObjects {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [ValidateRange(0, 300)]
+        [int] $PollSeconds = 10,
+
+        [ValidateRange(1, 30)]
+        [int] $VerifyAttempts = 12
+    )
+
+    # Takes the AVD objects of one group down in the order that Microsoft Learn
+    # prescribes (delete a host pool): revoke the registration token, delete the
+    # workspace (that drops the reference to the application group), delete the
+    # application group, then delete the host pool with force, which unregisters
+    # the session hosts and leaves the VMs alone. The caller deletes the group
+    # afterwards; a group delete alone can hit "host pool has children" and fail.
+    # It never throws: an error here must not stop the group delete that follows.
+    $api = Get-ProofAvdApiVersion
+    $failed = [System.Collections.Generic.List[string]]::new()
+    $list = Invoke-RiseAzJson `
+        -Arguments @('resource', 'list', '--resource-group', $ResourceGroup, '--output', 'json') `
+        -SubscriptionId $SubscriptionId `
+        -AllowFailure
+    if (-not $list.Success) {
+        return [pscustomobject]@{
+            Success = [bool] $list.NotFound
+            Found = 0
+            Remaining = 0
+            TokenRevoked = $false
+            Failed = @()
+        }
+    }
+    $objects = @(
+        @($list.Data) | Where-Object {
+            [string] (Get-ProofValue -InputObject $_ -Name 'type' -Default '') -like 'Microsoft.DesktopVirtualization/*'
+        }
+    )
+    $idsOfType = {
+        param($Type)
+        @(
+            $objects |
+                Where-Object { [string] (Get-ProofValue -InputObject $_ -Name 'type' -Default '') -ieq $Type } |
+                ForEach-Object { [string] (Get-ProofValue -InputObject $_ -Name 'id' -Default '') } |
+                Where-Object { $_ }
+        )
+    }
+    $pools = @(& $idsOfType 'Microsoft.DesktopVirtualization/hostPools')
+    $revoked = $pools.Count -eq 0
+    foreach ($pool in $pools) {
+        $revoke = Invoke-ProofAvdRest `
+            -Method patch -ResourceId $pool -ApiVersion $api -SubscriptionId $SubscriptionId `
+            -Body @{ properties = @{ registrationInfo = @{ registrationTokenOperation = 'Delete' } } } `
+            -RetrySeconds $PollSeconds
+        $revoked = $revoke.Success
+    }
+    foreach ($step in @(
+        @{ Type = 'Microsoft.DesktopVirtualization/workspaces'; Query = @() },
+        @{ Type = 'Microsoft.DesktopVirtualization/applicationGroups'; Query = @() },
+        @{ Type = 'Microsoft.DesktopVirtualization/hostPools'; Query = @('force=true') }
+    )) {
+        foreach ($id in @(& $idsOfType $step.Type)) {
+            $delete = Invoke-ProofAvdRest `
+                -Method delete -ResourceId $id -ApiVersion $api -SubscriptionId $SubscriptionId `
+                -QueryParameters $step.Query -RetrySeconds $PollSeconds
+            if (-not $delete.Success -and -not $delete.NotFound) {
+                $failed.Add($step.Type.Split('/')[-1])
+            }
+        }
+    }
+
+    $remaining = $objects.Count
+    for ($attempt = 1; $attempt -le $VerifyAttempts -and $objects.Count -gt 0; $attempt++) {
+        $again = Invoke-RiseAzJson `
+            -Arguments @('resource', 'list', '--resource-group', $ResourceGroup, '--output', 'json') `
+            -SubscriptionId $SubscriptionId `
+            -AllowFailure
+        if ($again.Success) {
+            $remaining = @(
+                @($again.Data) | Where-Object {
+                    [string] (Get-ProofValue -InputObject $_ -Name 'type' -Default '') -like 'Microsoft.DesktopVirtualization/*'
+                }
+            ).Count
+        }
+        elseif ($again.NotFound) {
+            $remaining = 0
+        }
+        if ($remaining -eq 0) {
+            break
+        }
+        if ($PollSeconds -gt 0) {
+            Start-Sleep -Seconds $PollSeconds
+        }
+    }
+    return [pscustomobject]@{
+        Success = ($remaining -eq 0 -and $failed.Count -eq 0)
+        Found = $objects.Count
+        Remaining = $remaining
+        TokenRevoked = $revoked
+        Failed = @($failed | Sort-Object -Unique)
+    }
+}
+
 function Remove-ProofGroups {
     [CmdletBinding()]
     param(
@@ -1621,10 +2075,16 @@ function Remove-ProofGroups {
     # Deletes only groups that carry the RISE tags of this proof, and with
     # -RunTag only the groups of that run. A group that cannot be read counts
     # as failed: absence must be confirmed, never assumed.
+    # The groups with AVD objects come last: their ordered teardown takes minutes,
+    # and the deletion of every other group (VMs, disks, NAT gateways) is already
+    # asked for by then. A cancelled run has little time.
     $requested = [System.Collections.Generic.List[string]]::new()
     $skipped = [System.Collections.Generic.List[string]]::new()
     $failed = [System.Collections.Generic.List[string]]::new()
-    foreach ($name in @($Names | Where-Object { $_ } | Sort-Object -Unique)) {
+    $avdIncomplete = [System.Collections.Generic.List[string]]::new()
+    $unique = @($Names | Where-Object { $_ } | Sort-Object -Unique)
+    $inOrder = @(@($unique | Where-Object { $_ -notlike 'rg-riseproof-*-avd' }) + @($unique | Where-Object { $_ -like 'rg-riseproof-*-avd' }))
+    foreach ($name in $inOrder) {
         if ($name -notlike 'rg-riseproof-*') {
             $skipped.Add($name)
             continue
@@ -1645,6 +2105,15 @@ function Remove-ProofGroups {
             ($RunTag -and (Get-ProofValue -InputObject $tags -Name 'rise-run') -ne $RunTag)) {
             $skipped.Add($name)
             continue
+        }
+        if ($name -like 'rg-riseproof-*-avd') {
+            $avdOutcome = Remove-ProofAvdObjects `
+                -ResourceGroup $name `
+                -SubscriptionId $SubscriptionId `
+                -PollSeconds $PollSeconds
+            if (-not $avdOutcome.Success) {
+                $avdIncomplete.Add($name)
+            }
         }
         $delete = Invoke-RiseAz `
             -Arguments @('group', 'delete', '--name', $name, '--yes', '--no-wait') `
@@ -1680,6 +2149,7 @@ function Remove-ProofGroups {
         Remaining = @($remaining)
         Skipped = @($skipped)
         Failed = @($failed)
+        AvdIncomplete = @($avdIncomplete)
     }
 }
 
@@ -1806,8 +2276,12 @@ Export-ModuleMember -Function @(
     'Assert-ProofRegionPartition',
     'ConvertFrom-ProofPlan',
     'ConvertTo-ProofImageReference',
+    'ConvertTo-ProofTagArguments',
+    'Format-ProofAvdLines',
     'Format-ProofSummary',
     'Get-ProofAllowedLocations',
+    'Get-ProofAvdApiVersion',
+    'Get-ProofComputerName',
     'Get-ProofCostEstimate',
     'Get-ProofExclusion',
     'Get-ProofExpiredGroups',
@@ -1815,9 +2289,12 @@ Export-ModuleMember -Function @(
     'Get-ProofFailureReason',
     'Get-ProofImageRegions',
     'Get-ProofLayout',
+    'Get-ProofMaskCommand',
     'Get-ProofRegionList',
     'Get-ProofRunGroups',
     'Get-ProofTags',
+    'Get-ProofValue',
+    'Invoke-ProofAvdRest',
     'Invoke-ProofPolicyTest',
     'Invoke-ProofRounds',
     'Invoke-ProofVmRound',
@@ -1826,6 +2303,8 @@ Export-ModuleMember -Function @(
     'New-ProofRequirementsJson',
     'New-ProofSubnetsJson',
     'New-ProofVmParametersJson',
+    'Register-ProofSecretMask',
+    'Remove-ProofAvdObjects',
     'Remove-ProofGroups',
     'Resolve-ProofImage',
     'Set-ProofQuotaOverstatement',
