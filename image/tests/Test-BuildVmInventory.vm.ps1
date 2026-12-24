@@ -174,6 +174,230 @@ Invoke-ImageTest -Name 'Vergelijking: de VM-agent en de extensies van Azure word
     Assert-Equal 2 @($result.Undeclared | Where-Object { $_.Category -eq 'LocalUsers' }).Count 'het account rise-sysprep wordt niet genegeerd'
 }
 
+function New-ServiceItem {
+    param([string] $Name, [string] $Mode, [string] $Path, [string] $Account = 'LocalSystem')
+    return ('{0}|{1}|{2}|{3}' -f $Name, $Mode, $Path, $Account)
+}
+
+function New-DefenderPath {
+    param([string] $Version, [string] $File)
+    return ('"C:\ProgramData\Microsoft\Windows Defender\Platform\{0}\{1}"' -f $Version, $File)
+}
+
+$bitsPath = 'C:\Windows\System32\svchost.exe -k netsvcs -p'
+$kslDriver = 'KslD|C:\Windows\system32\drivers\wd\KslD.sys'
+
+Invoke-ImageTest -Name 'Windows zelf: BITS wisselt van Auto naar Manual en terug, ook met de hoofdletters van een andere machine: genegeerd, gemeld in Allowed en geen wijziging van het pakket' -Action {
+    $keep = 'keep|Auto|C:\Tools\keep.exe|LocalSystem'
+    $auto = New-ServiceItem 'BITS' 'Auto' $bitsPath
+    $manual = New-ServiceItem 'BITS' 'Manual' $bitsPath
+    $before = New-Snapshot -Items @{ Services = @($auto, $keep) }
+    $after = New-Snapshot -Items @{ Services = @($manual, $keep) }
+
+    $forward = Compare-RiseInventory -Before $before -After $after -Declares (New-Declares)
+    Assert-True $forward.Ok 'Auto naar Manual door Windows zelf is geen fout'
+    Assert-Equal 0 @($forward.Changes).Count 'en geen wijziging van het pakket'
+    Assert-Equal 0 @($forward.Messages).Count 'en geen melding'
+    Assert-Equal 1 @($forward.Allowed).Count 'maar wel gemeld als genegeerd'
+    Assert-Equal $auto $forward.Allowed[0].Before 'de ruwe tekst van voor'
+    Assert-Equal $manual $forward.Allowed[0].After 'de ruwe tekst van na'
+    Assert-True ($forward.Allowed[0].Text -match [regex]::Escape('voor: ' + $auto + ' | na: ' + $manual)) 'de regel voor de uitvoer toont voor en na'
+
+    $back = Compare-RiseInventory -Before $after -After $before -Declares (New-Declares)
+    Assert-True ($back.Ok -and @($back.Allowed).Count -eq 1) 'Manual naar Auto is ook goed'
+
+    $upper = New-ServiceItem 'BITS' 'Manual' 'C:\WINDOWS\System32\svchost.exe -k netsvcs -p' 'localsystem'
+    $cased = Compare-RiseInventory -Before $before -After (New-Snapshot -Items @{ Services = @($upper, $keep) }) -Declares (New-Declares)
+    Assert-True $cased.Ok 'hoofdletters in het pad en het account maken niet uit (Windows is er niet gevoelig voor)'
+
+    $mixed = New-Snapshot -Items @{ Services = @($manual, $keep, 'EvilSvc|Auto|C:\Program Files\Evil\evil.exe|LocalSystem') }
+    $result = Compare-RiseInventory -Before $before -After $mixed -Declares (New-Declares)
+    Assert-True (-not $result.Ok) 'een echte wijziging ernaast blijft een fout'
+    Assert-Equal 1 @($result.Undeclared).Count 'alleen de nieuwe dienst'
+    Assert-True ($result.Messages[0] -match 'toegevoegd EvilSvc') 'de melding gaat over EvilSvc'
+    Assert-Equal 1 @($result.Allowed).Count 'BITS blijft genegeerd'
+}
+
+Invoke-ImageTest -Name 'Windows zelf: BITS met een ander pad, ander account of ander starttype, en een andere dienst met dezelfde waarden, blijven een fout' -Action {
+    $auto = New-ServiceItem 'BITS' 'Auto' $bitsPath
+    $cases = @(
+        @{ Label = 'een ander programma als pad'; After = (New-ServiceItem 'BITS' 'Manual' 'C:\Tools\evil.exe') },
+        @{ Label = 'hetzelfde pad zonder -p'; After = (New-ServiceItem 'BITS' 'Manual' 'C:\Windows\System32\svchost.exe -k netsvcs') },
+        @{ Label = 'een ander pad met -p erbij'; After = (New-ServiceItem 'BITS' 'Manual' 'C:\Windows\System32\svchost.exe -k netsvcs -p C:\Tools\evil.dll') },
+        @{ Label = 'een ander account (NetworkService)'; After = (New-ServiceItem 'BITS' 'Manual' $bitsPath 'NT AUTHORITY\NetworkService') },
+        @{ Label = 'een gewoon account'; After = (New-ServiceItem 'BITS' 'Manual' $bitsPath '.\student') },
+        @{ Label = 'Disabled'; After = (New-ServiceItem 'BITS' 'Disabled' $bitsPath) },
+        @{ Label = 'Boot'; After = (New-ServiceItem 'BITS' 'Boot' $bitsPath) },
+        @{ Label = 'een item zonder account (drie velden)'; After = ('BITS|Manual|' + $bitsPath) },
+        @{ Label = 'een andere dienst met dezelfde waarden'; Before = (New-ServiceItem 'wuauserv' 'Auto' $bitsPath); After = (New-ServiceItem 'wuauserv' 'Manual' $bitsPath) },
+        @{ Label = 'een naam met een cijfer erachter'; Before = (New-ServiceItem 'BITS2' 'Auto' $bitsPath); After = (New-ServiceItem 'BITS2' 'Manual' $bitsPath) },
+        @{ Label = 'een naam met een letter erachter'; Before = (New-ServiceItem 'BITSX' 'Auto' $bitsPath); After = (New-ServiceItem 'BITSX' 'Manual' $bitsPath) }
+    )
+    foreach ($case in $cases) {
+        $beforeItem = $auto
+        if ($case.ContainsKey('Before')) { $beforeItem = $case.Before }
+        $result = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($beforeItem) }) -After (New-Snapshot -Items @{ Services = @($case.After) }) -Declares (New-Declares)
+        Assert-True (-not $result.Ok) "$($case.Label): blijft een fout"
+        Assert-Equal 2 @($result.Undeclared).Count "$($case.Label): beide kanten staan er"
+        Assert-Equal 0 @($result.Allowed).Count "$($case.Label): niets genegeerd"
+    }
+
+    $only = Compare-RiseInventory -Before (New-Snapshot) -After (New-Snapshot -Items @{ Services = @($auto) }) -Declares (New-Declares)
+    Assert-True ((-not $only.Ok) -and @($only.Undeclared).Count -eq 1 -and @($only.Allowed).Count -eq 0) 'een nieuwe dienst BITS (er was er geen) is een fout'
+    $gone = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($auto) }) -After (New-Snapshot) -Declares (New-Declares)
+    Assert-True ((-not $gone.Ok) -and @($gone.Undeclared).Count -eq 1 -and @($gone.Allowed).Count -eq 0) 'een verdwenen dienst BITS is een fout'
+
+    $twoAtOnce = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($auto) }) `
+        -After (New-Snapshot -Items @{ Services = @((New-ServiceItem 'BITS' 'Manual' $bitsPath), (New-ServiceItem 'BITS' 'Auto' 'C:\Tools\evil.exe')) }) -Declares (New-Declares)
+    Assert-True (-not $twoAtOnce.Ok) 'twee items met de naam BITS erachteraf: niet te beoordelen, dus een fout'
+}
+
+Invoke-ImageTest -Name 'Windows zelf: een beveiligingsdienst die naar Disabled of een ander starttype gaat, blijft een fout' -Action {
+    $defender = New-DefenderPath '4.18.26110.10-0' 'MsMpEng.exe'
+    $firewall = 'C:\Windows\System32\svchost.exe -k LocalServiceNoNetworkFirewall -p'
+    $cases = @(
+        @{ Label = 'Defender naar Disabled'; Before = (New-ServiceItem 'WinDefend' 'Auto' $defender); After = (New-ServiceItem 'WinDefend' 'Disabled' $defender) },
+        @{ Label = 'Defender naar Manual'; Before = (New-ServiceItem 'WinDefend' 'Auto' $defender); After = (New-ServiceItem 'WinDefend' 'Manual' $defender) },
+        @{ Label = 'Defender naar Disabled met een nieuwe versie'; Before = (New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath '4.18.26100.4-0' 'MsMpEng.exe')); After = (New-ServiceItem 'WinDefend' 'Disabled' $defender) },
+        @{ Label = 'de firewall naar Disabled'; Before = (New-ServiceItem 'mpssvc' 'Auto' $firewall 'NT AUTHORITY\LocalService'); After = (New-ServiceItem 'mpssvc' 'Disabled' $firewall 'NT AUTHORITY\LocalService') },
+        @{ Label = 'het logboek naar Disabled'; Before = (New-ServiceItem 'EventLog' 'Auto' 'C:\Windows\System32\svchost.exe -k LocalServiceNetworkRestricted -p' 'NT AUTHORITY\LocalService'); After = (New-ServiceItem 'EventLog' 'Disabled' 'C:\Windows\System32\svchost.exe -k LocalServiceNetworkRestricted -p' 'NT AUTHORITY\LocalService') }
+    )
+    foreach ($case in $cases) {
+        $result = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($case.Before) }) -After (New-Snapshot -Items @{ Services = @($case.After) }) -Declares (New-Declares)
+        Assert-True (-not $result.Ok) "$($case.Label): blijft een fout"
+        Assert-Equal 2 @($result.Undeclared).Count "$($case.Label): beide kanten staan er"
+        Assert-Equal 0 @($result.Allowed).Count "$($case.Label): niets genegeerd"
+    }
+}
+
+Invoke-ImageTest -Name 'Windows zelf: een platformupdate van Defender (de metingen van de runner) is genegeerd: de drie diensten met een nieuwe versiemap en de driver KslD' -Action {
+    $old = '4.18.26100.4-0'
+    $new = '4.18.26110.10-0'
+    $beforeServices = @(
+        (New-ServiceItem 'MDCoreSvc' 'Auto' (New-DefenderPath $old 'MpDefenderCoreService.exe')),
+        (New-ServiceItem 'WdNisSvc' 'Manual' (New-DefenderPath $old 'NisSrv.exe') 'NT AUTHORITY\LocalService'),
+        (New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath $old 'MsMpEng.exe'))
+    )
+    $afterServices = @(
+        (New-ServiceItem 'MDCoreSvc' 'Auto' (New-DefenderPath $new 'MpDefenderCoreService.exe')),
+        (New-ServiceItem 'WdNisSvc' 'Manual' (New-DefenderPath $new 'NisSrv.exe') 'NT AUTHORITY\LocalService'),
+        (New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath $new 'MsMpEng.exe'))
+    )
+    $before = New-Snapshot -Items @{ Services = $beforeServices }
+    $after = New-Snapshot -Items @{ Services = $afterServices; Drivers = @($kslDriver) }
+    $result = Compare-RiseInventory -Before $before -After $after -Declares (New-Declares)
+    Assert-True $result.Ok 'de update van Defender is geen fout'
+    Assert-Equal 0 @($result.Changes).Count 'en geen wijziging van het pakket'
+    Assert-Equal 4 @($result.Allowed).Count 'drie diensten en een driver, allemaal gemeld'
+    Assert-Equal 3 @($result.Allowed | Where-Object { $_.Category -eq 'Services' -and $null -ne $_.Before -and $null -ne $_.After }).Count 'de diensten met voor en na'
+    Assert-True (@($result.Allowed | Where-Object { $_.Text -match [regex]::Escape($old) -and $_.Text -match [regex]::Escape($new) }).Count -eq 3) 'de uitvoer toont de oude en de nieuwe versie'
+
+    $driverGone = Compare-RiseInventory -Before (New-Snapshot -Items @{ Drivers = @($kslDriver) }) -After (New-Snapshot) -Declares (New-Declares)
+    Assert-True ($driverGone.Ok -and @($driverGone.Allowed).Count -eq 1) 'de driver KslD die verdwijnt, is ook goed (de runner zag dat apart)'
+
+    $one = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($beforeServices[2]) }) -After (New-Snapshot -Items @{ Services = @($afterServices[2]) }) -Declares (New-Declares)
+    Assert-True ($one.Ok -and @($one.Allowed).Count -eq 1) 'elke dienst wordt apart beoordeeld'
+
+    $older = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @((New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath '4.18.2211.5-0' 'MsMpEng.exe'))) }) `
+        -After (New-Snapshot -Items @{ Services = @((New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath '4.18.23080.2006-0' 'MsMpEng.exe'))) }) -Declares (New-Declares)
+    Assert-True $older.Ok 'ook de versienummers van eerdere platformen (vier cijfers, een lange laatste groep)'
+}
+
+Invoke-ImageTest -Name 'Windows zelf: Defender met een ander programma, een andere map, een rare versie, een ander starttype of account, of de driver KslD op een ander pad, blijft een fout' -Action {
+    $good = New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath '4.18.26100.4-0' 'MsMpEng.exe')
+    $cases = @(
+        @{ Label = 'een ander programma in de versiemap'; After = (New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath '4.18.26110.10-0' 'Evil.exe')) },
+        @{ Label = 'een andere map'; After = (New-ServiceItem 'WinDefend' 'Auto' '"C:\ProgramData\Evil\Platform\4.18.26110.10-0\MsMpEng.exe"') },
+        @{ Label = 'een map een niveau dieper'; After = (New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath '4.18.26110.10-0\sub' 'MsMpEng.exe')) },
+        @{ Label = 'een pad met ..'; After = (New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath '..\..\Evil\4.18.26110.10-0' 'MsMpEng.exe')) },
+        @{ Label = 'een versie met letters'; After = (New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath '4.18.evil.1-0' 'MsMpEng.exe')) },
+        @{ Label = 'een andere hoofdversie'; After = (New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath '5.0.26110.10-0' 'MsMpEng.exe')) },
+        @{ Label = 'een lege versie'; After = (New-ServiceItem 'WinDefend' 'Auto' '"C:\ProgramData\Microsoft\Windows Defender\Platform\\MsMpEng.exe"') },
+        @{ Label = 'zonder aanhalingstekens'; After = (New-ServiceItem 'WinDefend' 'Auto' 'C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26110.10-0\MsMpEng.exe') },
+        @{ Label = 'een argument erachter'; After = (New-ServiceItem 'WinDefend' 'Auto' ((New-DefenderPath '4.18.26110.10-0' 'MsMpEng.exe') + ' /evil')) },
+        @{ Label = 'het starttype'; After = (New-ServiceItem 'WinDefend' 'Manual' (New-DefenderPath '4.18.26110.10-0' 'MsMpEng.exe')) },
+        @{ Label = 'het account'; After = (New-ServiceItem 'WinDefend' 'Auto' (New-DefenderPath '4.18.26110.10-0' 'MsMpEng.exe') 'NT AUTHORITY\LocalService') }
+    )
+    foreach ($case in $cases) {
+        $result = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($good) }) -After (New-Snapshot -Items @{ Services = @($case.After) }) -Declares (New-Declares)
+        Assert-True (-not $result.Ok) "$($case.Label): blijft een fout"
+        Assert-Equal 2 @($result.Undeclared).Count "$($case.Label): beide kanten staan er"
+        Assert-Equal 0 @($result.Allowed).Count "$($case.Label): niets genegeerd"
+    }
+
+    $removed = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($good) }) -After (New-Snapshot) -Declares (New-Declares)
+    Assert-True ((-not $removed.Ok) -and @($removed.Allowed).Count -eq 0) 'een verdwenen dienst Defender is een fout'
+    $added = Compare-RiseInventory -Before (New-Snapshot) -After (New-Snapshot -Items @{ Services = @($good) }) -Declares (New-Declares)
+    Assert-True ((-not $added.Ok) -and @($added.Allowed).Count -eq 0) 'een nieuwe dienst Defender is een fout'
+
+    foreach ($driver in @('KslD|C:\Tools\KslD.sys', 'KslD|C:\Windows\system32\drivers\KslD.sys', 'KslD2|C:\Windows\system32\drivers\wd\KslD.sys', 'evildrv|C:\Windows\system32\drivers\wd\evildrv.sys')) {
+        $result = Compare-RiseInventory -Before (New-Snapshot) -After (New-Snapshot -Items @{ Drivers = @($driver) }) -Declares (New-Declares)
+        Assert-True ((-not $result.Ok) -and @($result.Allowed).Count -eq 0) "de driver '$driver' blijft een fout"
+    }
+    $moved = Compare-RiseInventory -Before (New-Snapshot -Items @{ Drivers = @($kslDriver) }) -After (New-Snapshot -Items @{ Drivers = @('KslD|C:\Tools\KslD.sys') }) -Declares (New-Declares)
+    Assert-True (-not $moved.Ok) 'KslD die van pad wisselt, is een fout'
+    Assert-Equal 1 @($moved.Undeclared).Count 'alleen de nieuwe dienst telt; dat het oude item verdween is werk van Windows'
+    Assert-True ($moved.Messages[0] -match 'toegevoegd KslD\|C:\\Tools\\KslD\.sys') 'de melding noemt de nieuwe dienst'
+}
+
+Invoke-ImageTest -Name 'Windows zelf: de tabel met regels is klein, exact en heeft bewijs (geen Disabled, geen jokertekens, bron en reden bij elke regel)' -Action {
+    $rules = @($script:RiseOsServiceDrift)
+    Assert-Equal 'BITS,WinDefend,WdNisSvc,MDCoreSvc' (($rules | ForEach-Object { $_.Name }) -join ',') 'alleen wat bewijs heeft (Learn of een meting)'
+    foreach ($rule in $rules) {
+        $label = "regel $($rule.Name)"
+        Assert-True ($rule.Name -match '^[A-Za-z0-9]+$') "$label heeft een letterlijke naam, zonder patroon"
+        Assert-True (@($rule.StartModes).Count -ge 1) "$label noemt starttypes"
+        foreach ($mode in @($rule.StartModes)) {
+            Assert-True ($mode -in @('Auto', 'Manual')) "$label laat alleen Auto of Manual toe, nooit Disabled, Boot of System ($mode)"
+        }
+        Assert-True ($rule.Account.Length -gt 0 -and $rule.Account -notmatch '[*?|]') "$label noemt een exact account"
+        Assert-True ($rule.Path -match '^"?[A-Za-z]:\\') "$label heeft een volledig pad met stationsletter"
+        Assert-True ($rule.Path -notmatch '[*?|]') "$label heeft geen jokertekens in het pad"
+        Assert-True ($rule.Reason.Length -gt 10 -and $rule.Source.Length -gt 10) "$label noemt reden en bron"
+        $placeholders = [regex]::Matches($rule.Path, '\{version\}').Count
+        Assert-True ($placeholders -le 1) "$label heeft hoogstens een plaats voor een versie"
+        if ($placeholders -eq 1) {
+            Assert-True ($rule.Version.StartsWith('^') -and $rule.Version.EndsWith('$')) "$label heeft een versiepatroon met begin en einde"
+            foreach ($bad in @('..\x', '1\2', '4.18.1.1-0\x', '', 'x', '4.18.1.1-0 /y')) {
+                Assert-True (-not [regex]::IsMatch($bad, $rule.Version)) "$label laat '$bad' niet toe als versie"
+            }
+        }
+        else {
+            Assert-Equal '' $rule.Version "$label heeft geen versiepatroon zonder plaats ervoor"
+        }
+    }
+    $presence = @($script:RiseOsPresenceDrift)
+    Assert-Equal 1 $presence.Count 'een regel voor aanwezigheid: de driver KslD'
+    foreach ($rule in $presence) {
+        Assert-True ($rule.Item -match '^[A-Za-z0-9]+\|[A-Za-z]:\\[^*?|]+$') 'het hele item, naam en pad, zonder jokertekens'
+        Assert-True ($rule.Reason.Length -gt 10 -and $rule.Source.Length -gt 10) 'reden en bron staan erbij'
+    }
+}
+
+Invoke-ImageTest -Name 'Melding: elke ongenoemde wijziging toont de ruwe tekst van voor en na' -Action {
+    $auto = New-ServiceItem 'BITS' 'Auto' $bitsPath
+    $moved = New-ServiceItem 'BITS' 'Manual' 'C:\Tools\evil.exe'
+    $result = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($auto, 'keep|Auto|C:\x.exe|LocalSystem') }) `
+        -After (New-Snapshot -Items @{ Services = @($moved, 'EvilSvc|Auto|C:\Program Files\Evil\evil.exe|LocalSystem') }) -Declares (New-Declares)
+    Assert-Equal 4 @($result.Messages).Count 'een melding per wijziging'
+    $text = @($result.Messages)
+    Assert-True (@($text | Where-Object { $_ -ceq ('Ongenoemde wijziging in services: toegevoegd ' + $moved + ' (voor: ' + $auto + ')') }).Count -eq 1) 'toegevoegd: de nieuwe tekst en wat er voor stond'
+    Assert-True (@($text | Where-Object { $_ -ceq ('Ongenoemde wijziging in services: verwijderd ' + $auto + ' (na: ' + $moved + ')') }).Count -eq 1) 'verwijderd: de oude tekst en wat er nu staat'
+    Assert-True (@($text | Where-Object { $_ -match 'toegevoegd EvilSvc.*\(voor: niet aanwezig\)$' }).Count -eq 1) 'een nieuw onderdeel: voor is niet aanwezig'
+    Assert-True (@($text | Where-Object { $_ -match 'verwijderd keep.*\(na: niet aanwezig\)$' }).Count -eq 1) 'een verdwenen onderdeel: na is niet aanwezig'
+
+    $hashBefore = 'c:\windows\system32\grouppolicy\machine\registry.pol|' + ('a' * 64)
+    $hashAfter = 'c:\windows\system32\grouppolicy\machine\registry.pol|' + ('b' * 64)
+    $policy = Compare-RiseInventory -Before (New-Snapshot -Items @{ PolicyFiles = @($hashBefore) }) -After (New-Snapshot -Items @{ PolicyFiles = @($hashAfter) }) -Declares (New-Declares)
+    Assert-True ($policy.Messages[0] -match [regex]::Escape($hashAfter) -and $policy.Messages[0] -match [regex]::Escape('(voor: ' + $hashBefore + ')')) 'een bestand dat van inhoud wisselt: beide hashes zijn te zien'
+
+    $longPath = 'C:\Program Files\' + ('Lange map\' * 30) + 'tool.exe'
+    $long = Compare-RiseInventory -Before (New-Snapshot -Items @{ RiseAcls = @('c:\rise|' + $longPath + '|D:P(A;;FA;;;SY)') }) `
+        -After (New-Snapshot -Items @{ RiseAcls = @('c:\rise|' + $longPath + '|D:P(A;;FA;;;SY)(A;;FA;;;BU)') }) -Declares (New-Declares)
+    Assert-True (@($long.Messages | Where-Object { $_ -match '\(A;;FA;;;BU\)' }).Count -ge 1) 'een lang item wordt in het midden ingekort, het einde blijft staan'
+    Assert-True (@($long.Messages | Where-Object { $_.Length -gt 600 }).Count -eq 0) 'en een melding blijft kort genoeg voor de uitvoer van Run Command'
+}
+
 Invoke-ImageTest -Name 'Echte providers: lezen de machine zonder iets te veranderen en geven tekst terug' -Action {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $snapshot = Get-RiseInventory
@@ -184,6 +408,7 @@ Invoke-ImageTest -Name 'Echte providers: lezen de machine zonder iets te verande
         Assert-Equal $sorted.Count $items.Count "$category heeft geen dubbelen"
     }
     Assert-True (@($snapshot.Services).Count -gt 20) 'een Windows-machine heeft meer dan twintig services'
+    Assert-Equal 0 @(@($snapshot.Services) | Where-Object { $null -eq (ConvertFrom-RiseServiceItem -Item $_) }).Count 'elke dienst heeft vier velden: naam, starttype, pad en account'
     Assert-True (@($snapshot.FirewallRules).Count -gt 0) 'er zijn firewallregels'
     Assert-True (@($snapshot.LocalUsers | Where-Object { $_ -like 'admin:*' }).Count -ge 1) 'de groep beheerders heeft leden'
     "Inventaris van de echte machine in $([int] $watch.Elapsed.TotalSeconds) seconden." | Out-Host
