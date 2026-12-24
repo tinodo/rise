@@ -20,7 +20,7 @@
 [CmdletBinding()]
 param(
     [string] $Root = 'C:\RISE',
-    [string] $LibPath = (Join-Path $PSScriptRoot 'lib'),
+    [string] $LibPath,
     [switch] $Apply,
     [int] $JoinTimeoutSeconds = 1200,
     [int] $JoinPollSeconds = 15,
@@ -34,6 +34,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# De taak start dit script met -File. In een script met [CmdletBinding()] vult Windows PowerShell 5.1 $PSScriptRoot dan pas in het scriptlichaam en nog niet in de standaardwaarden van param()
+# (PowerShell/PowerShell #4688): een standaardwaarde met $PSScriptRoot in param() faalt hier met 'Cannot bind argument to parameter Path because it is an
+# empty string', voor er een logboek of een staat is. Daarom staat de standaardwaarde hier. Zie image/payload/README.md, 'Geen $PSScriptRoot in param()'.
+if ([string]::IsNullOrEmpty($LibPath)) { $LibPath = Join-Path $PSScriptRoot 'lib' }
 
 Import-Module -Name (Join-Path $LibPath 'RiseVm.psm1') -Force -Global -DisableNameChecking -ErrorAction Stop
 $script:ModulesMissing = $false

@@ -8,13 +8,17 @@
 param(
     [string] $TaskName = 'RISE First Boot',
     [string] $ScriptPath = 'C:\RISE\bin\first-boot.ps1',
-    [string] $LibPath = (Join-Path $PSScriptRoot 'lib'),
+    [string] $LibPath,
     [switch] $Apply,
     [hashtable] $Providers
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# Onder -File is $PSScriptRoot in Windows PowerShell 5.1 (in een script met [CmdletBinding()]) nog leeg in de standaardwaarden van param() (PowerShell/PowerShell #4688): de standaardwaarde van
+# -LibPath staat daarom hier. Zie image/payload/README.md, 'Geen $PSScriptRoot in param()'.
+if ([string]::IsNullOrEmpty($LibPath)) { $LibPath = Join-Path $PSScriptRoot 'lib' }
 
 Import-Module -Name (Join-Path $LibPath 'RiseVm.psm1') -Force -Global -DisableNameChecking -ErrorAction Stop
 
