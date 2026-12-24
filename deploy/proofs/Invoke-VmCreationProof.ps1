@@ -134,7 +134,7 @@ $runTag = $context.RunTag
 # Everything before the cleanup must end while the first sign-in of the job is still valid (the
 # OIDC session lasts about an hour). The cleanup step signs in again.
 $startUtc = [datetime]::UtcNow
-$deadlineUtc = $startUtc.AddMinutes(55)
+$deadlineUtc = $startUtc.AddMinutes(50)
 
 function Write-ProofLog {
     param(

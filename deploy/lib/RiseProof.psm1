@@ -865,6 +865,18 @@ function Format-ProofAvdLines {
     }
     $lines.Add(
         "- Registratietoken ingetrokken: $(if ([bool] (Get-ProofValue -InputObject $Avd -Name 'TokenRevoked' -Default $false)) { 'ja' } else { 'nee' }).")
+    $inventory = Get-ProofValue -InputObject $Avd -Name 'Inventory'
+    if ($null -ne $inventory) {
+        if ([bool] (Get-ProofValue -InputObject $inventory -Name 'Checked' -Default $false)) {
+            $lines.Add(
+                "- Eindcontrole van de pool: $(Get-ProofValue -InputObject $inventory -Name 'SessionHosts' -Default 0) session host(s), " +
+                "waarvan $(Get-ProofValue -InputObject $inventory -Name 'NotOurs' -Default 0) niet van ons en " +
+                "$(Get-ProofValue -InputObject $inventory -Name 'Unhealthy' -Default 0) niet Available, met een mislukte controle of niet gedraind.")
+        }
+        else {
+            $lines.Add('- Eindcontrole van de pool: niet gedaan (de lijst was niet te lezen of de tijd was op).')
+        }
+    }
     $lines.Add('')
     if ($hosts.Count -gt 0) {
         $lines.Add('| VM | Computernaam | Regio | Maat | Schijfcontroller | Entra-join | Agent | Boot loader | Available na (s) | Status | Na herstart (s) | Status na herstart | Gedraind | Mislukte controles | Reden |')
@@ -893,11 +905,18 @@ function Format-ProofAvdLines {
         $lines.Add('')
     }
     $devices = @(Get-ProofValue -InputObject $Avd -Name 'LeftBehindDevices' -Default @())
-    if ($devices.Count -gt 0) {
-        $lines.Add(
-            "Achtergebleven in Microsoft Entra: $($devices.Count) apparaat-object(en) met de weergavenaam $($devices -join ', '). " +
-            'Een groep verwijderen haalt ze niet weg en de pipeline-identiteit heeft geen Graph-rechten. ' +
-            'Opruimen kan met Cloud Device Administrator, of met een app met Device.ReadWrite.All.')
+    $possible = @(Get-ProofValue -InputObject $Avd -Name 'PossibleDevices' -Default @())
+    if ($devices.Count -gt 0 -or $possible.Count -gt 0) {
+        $text = 'Achtergebleven in Microsoft Entra:'
+        if ($devices.Count -gt 0) {
+            $text += " $($devices.Count) apparaat-object(en) met de weergavenaam $($devices -join ', ')."
+        }
+        if ($possible.Count -gt 0) {
+            $text += " Mogelijk ook $($possible.Count) met de weergavenaam $($possible -join ', '): de koppeling is daar niet bevestigd, maar de extensie is wel gestart."
+        }
+        $text += ' Een groep verwijderen haalt ze niet weg en de pipeline-identiteit heeft geen Graph-rechten. ' +
+            'Opruimen kan met Cloud Device Administrator, of met een app met Device.ReadWrite.All.'
+        $lines.Add($text)
         $lines.Add('')
     }
     $lines.Add(
@@ -2056,11 +2075,16 @@ function Remove-ProofGroups {
     # Deletes only groups that carry the RISE tags of this proof, and with
     # -RunTag only the groups of that run. A group that cannot be read counts
     # as failed: absence must be confirmed, never assumed.
+    # The groups with AVD objects come last: their ordered teardown takes minutes,
+    # and the deletion of every other group (VMs, disks, NAT gateways) is already
+    # asked for by then. A cancelled run has little time.
     $requested = [System.Collections.Generic.List[string]]::new()
     $skipped = [System.Collections.Generic.List[string]]::new()
     $failed = [System.Collections.Generic.List[string]]::new()
     $avdIncomplete = [System.Collections.Generic.List[string]]::new()
-    foreach ($name in @($Names | Where-Object { $_ } | Sort-Object -Unique)) {
+    $unique = @($Names | Where-Object { $_ } | Sort-Object -Unique)
+    $inOrder = @(@($unique | Where-Object { $_ -notlike 'rg-riseproof-*-avd' }) + @($unique | Where-Object { $_ -like 'rg-riseproof-*-avd' }))
+    foreach ($name in $inOrder) {
         if ($name -notlike 'rg-riseproof-*') {
             $skipped.Add($name)
             continue

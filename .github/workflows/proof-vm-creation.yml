@@ -140,13 +140,16 @@ jobs:
   vm-creation:
     name: VM-creation proof
     needs: check
-    # Zonder statusfunctie geldt success(): een geannuleerde run markeert deze job dan voor annulering en
-    # GitHub beeindigt hem na 5 minuten met geweld, ook als de opruimstap nog bezig is. Met always() loopt de
-    # job door tot de opruimstap klaar is of zijn eigen tijdslimiet bereikt. De controles zonder Azure moeten
-    # wel geslaagd zijn. Dezelfde aanpak als in image-build.yml.
+    # Zonder statusfunctie geldt success(). Bij een annulering evalueert de server de voorwaarde van elke draaiende job
+    # opnieuw: een job waarvan die voorwaarde waar blijft, wordt niet voor annulering gemarkeerd en loopt door. De stappen
+    # zonder always() stoppen dan, de opruimstap draait tot zijn eigen tijdslimiet, en na 5 minuten beeindigt GitHub alleen
+    # wat voor annulering is gemarkeerd. Bron: docs.github.com, Workflow cancellation reference (stap 1, 3 en 5). Afgeleid
+    # uit de documentatie; een echte geannuleerde run toont of het klopt. De controles zonder Azure moeten wel geslaagd
+    # zijn. Dezelfde aanpak als in image-build.yml.
     if: ${{ always() && needs.check.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: windows-latest
-    timeout-minutes: 100
+    # Opzetten (ongeveer 5 minuten), de proefstap (65) en de opruimstap (25) passen er met ruimte in.
+    timeout-minutes: 120
     environment: azure-proof
     permissions:
       contents: read
@@ -199,9 +202,20 @@ jobs:
             -AvdRegion $env:RISE_PROOF_AVD_REGION
 
       # Een tweede aanmelding: de OIDC-sessie van de eerste duurt ongeveer een uur, en de proef kan
-      # langer lopen of zijn geannuleerd. Mislukt deze aanmelding, dan blijft de eerste sessie staan.
+      # langer lopen of zijn geannuleerd. Mislukt de aanmelding, dan volgt een tweede poging; mislukken
+      # beide, dan probeert de opruimstap het nog met de eerste sessie.
       - name: Sign in to Azure again for the cleanup
+        id: login-again
         if: ${{ always() && steps.login.outcome == 'success' }}
+        continue-on-error: true
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign in to Azure a third time when the second sign-in failed
+        if: ${{ always() && steps.login.outcome == 'success' && steps.login-again.outcome == 'failure' }}
         continue-on-error: true
         uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:

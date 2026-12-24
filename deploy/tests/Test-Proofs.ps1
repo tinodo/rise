@@ -841,9 +841,9 @@ Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goe
         -Message 'het opruimen draait altijd, ook na een mislukking of annulering, zodra de eerste aanmelding gelukt is'
     Assert-True -Condition ($text -match '(?m)^    if: \$\{\{ always\(\) && needs\.check\.result == ''success'' && github\.ref == ''refs/heads/main'' \}\}\s*$') `
         -Message 'de Azure-job loopt door na een annulering, zodat de opruimstap niet na 5 minuten wordt afgebroken'
-    Assert-Equal 2 ([regex]::Matches($text, '(?m)^        uses: azure/login@')).Count `
-        'twee aanmeldingen: een voor de proef en een nieuwe voor het opruimen'
-    Assert-True -Condition ($text -match '(?s)- name: Sign in to Azure again for the cleanup\s+if: \$\{\{ always\(\) && steps\.login\.outcome == ''success'' \}\}\s+continue-on-error: true') `
+    Assert-Equal 3 ([regex]::Matches($text, '(?m)^        uses: azure/login@')).Count `
+        'drie aanmeldingen: een voor de proef, een nieuwe voor het opruimen en een tweede poging daarvan'
+    Assert-True -Condition ($text -match '(?s)- name: Sign in to Azure again for the cleanup\s+id: login-again\s+if: \$\{\{ always\(\) && steps\.login\.outcome == ''success'' \}\}\s+continue-on-error: true') `
         -Message 'de tweede aanmelding mag mislukken: dan blijft de eerste sessie staan'
     Assert-True -Condition ($text -match '(?s)\n  check:.*Get-ProofRegionList.*\n  vm-creation:') `
         -Message 'de invoer wordt gecontroleerd in de job vóór de goedkeuring'

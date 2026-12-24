@@ -70,6 +70,8 @@ function New-ProofAvdState {
         Phases = [ordered]@{}
         TokenRevoked = $false
         LeftBehindDevices = @()
+        PossibleDevices = @()
+        Inventory = $null
         EgressStartedUtc = $null
         Notes = [System.Collections.Generic.List[string]]::new()
     }
@@ -253,6 +255,49 @@ function ConvertFrom-ProofAvdFacts {
     return $facts
 }
 
+function Test-ProofAvdSessionHostMatch {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $SessionHost,
+
+        [Parameter(Mandatory)]
+        [object] $HostItem
+    )
+
+    # By the resource ID of the VM, which the agent reports. When Azure gives a resource ID it must be
+    # ours: a session host with the right name but another VM is not ours. Only when Azure gives no
+    # resource ID yet, the computer name in the name of the session host decides.
+    $properties = Get-ProofValue -InputObject $SessionHost -Name 'properties'
+    $resourceId = [string] (Get-ProofValue -InputObject $properties -Name 'resourceId' -Default '')
+    if ($resourceId) {
+        return ($resourceId -ieq $HostItem.VmId)
+    }
+    $leaf = ([string] (Get-ProofValue -InputObject $SessionHost -Name 'name' -Default '')).Split('/')[-1].Split('.')[0]
+    return ($leaf -ieq $HostItem.ComputerName)
+}
+
+function Get-ProofAvdUnmatchedCount {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $SessionHosts,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Hosts
+    )
+
+    # How many session hosts in the pool are none of our hosts.
+    return @(
+        @($SessionHosts) | Where-Object {
+            $sessionHost = $_
+            @($Hosts | Where-Object { Test-ProofAvdSessionHostMatch -SessionHost $sessionHost -HostItem $_ }).Count -eq 0
+        }
+    ).Count
+}
+
 function Get-ProofAvdHostStates {
     [CmdletBinding()]
     param(
@@ -265,16 +310,10 @@ function Get-ProofAvdHostStates {
         [object[]] $Hosts
     )
 
-    # Matches the session hosts of the answer to our hosts: by the resource ID of the VM, which the
-    # agent reports, and otherwise by the computer name in the name of the session host.
+    # Matches the session hosts of the answer to our hosts (see Test-ProofAvdSessionHostMatch).
     foreach ($item in $Hosts) {
         $match = @(
-            @($SessionHosts) | Where-Object {
-                $properties = Get-ProofValue -InputObject $_ -Name 'properties'
-                $resourceId = [string] (Get-ProofValue -InputObject $properties -Name 'resourceId' -Default '')
-                $leaf = ([string] (Get-ProofValue -InputObject $_ -Name 'name' -Default '')).Split('/')[-1].Split('.')[0]
-                ($resourceId -and $resourceId -ieq $item.VmId) -or ($leaf -ieq $item.ComputerName)
-            }
+            @($SessionHosts) | Where-Object { Test-ProofAvdSessionHostMatch -SessionHost $_ -HostItem $item }
         ) | Select-Object -First 1
         if ($null -eq $match) {
             [pscustomobject]@{
@@ -334,23 +373,151 @@ function Wait-ProofAvdCondition {
     )
 
     # Polls until the condition holds, the budget of this wait ends, or the deadline of the whole
-    # proof passes, whichever comes first. The condition returns a bool as its last output.
+    # proof passes, whichever comes first. The condition returns a bool as its last output. After the
+    # deadline of the whole proof no call is made at all, so that the cleanup gets the time that is
+    # left; a sleep never runs past the end of the budget.
     $end = [datetime]::UtcNow.AddMinutes($TimeoutMinutes)
     if ($end -gt $DeadlineUtc) {
         $end = $DeadlineUtc
     }
     while ($true) {
+        if ([datetime]::UtcNow -ge $DeadlineUtc) {
+            return $false
+        }
         $output = @(& $Condition)
         if ($output.Count -gt 0 -and [bool] $output[-1]) {
             return $true
         }
-        if ([datetime]::UtcNow -ge $end) {
+        $now = [datetime]::UtcNow
+        if ($now -ge $end) {
             return $false
         }
         if ($PollSeconds -gt 0) {
-            Start-Sleep -Seconds $PollSeconds
+            $left = ($end - $now).TotalSeconds
+            Start-Sleep -Milliseconds ([int] ([math]::Min($PollSeconds, $left) * 1000))
         }
     }
+}
+
+function Stop-ProofAvdHostsAtDeadline {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Hosts,
+
+        [Parameter(Mandatory)]
+        [string[]] $Stages,
+
+        [Parameter(Mandatory)]
+        [datetime] $DeadlineUtc,
+
+        [Parameter(Mandatory)]
+        [string] $What
+    )
+
+    # After the deadline of the whole proof no new step starts: the hosts that still wait for this
+    # step stop here, with the reason, and the cleanup gets the time that is left.
+    if ([datetime]::UtcNow -lt $DeadlineUtc) {
+        return 0
+    }
+    $stopped = 0
+    foreach ($item in @($Hosts | Where-Object { $_.Stage -in $Stages })) {
+        $item.Failure = "${What}: tijdslimiet van de hele proef bereikt"
+        $item.Stage = 'failed'
+        $stopped++
+    }
+    return $stopped
+}
+
+function Restart-ProofAvdVms {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Hosts,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [ValidateRange(1, 3600)]
+        [int] $TimeoutSeconds = 480
+    )
+
+    # `az vm restart` waits for the restart operation. A plain REST POST answers 202 at once and says
+    # nothing about the moment that the VM is back, so a heartbeat from a VM that has not restarted
+    # yet could pass for proof of a restart. The completion time of the operation is the cutoff for
+    # the heartbeat of that VM. In the pipeline the restarts run next to each other, as jobs; with a
+    # fake az (a function, which a job cannot see) they run one after the other.
+    $results = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in $Hosts) {
+        if ($item.Vm.ResourceGroup -notmatch '^[A-Za-z0-9._()-]{1,90}$' -or $item.VmName -notmatch '^[A-Za-z0-9-]{1,64}$') {
+            throw 'Een VM heeft een naam of groep met een andere vorm dan verwacht.'
+        }
+    }
+    $azCommand = Get-Command 'az' -ErrorAction SilentlyContinue
+    if ($null -ne $azCommand -and $azCommand.CommandType -eq 'Application') {
+        $jobs = @{}
+        foreach ($item in $Hosts) {
+            $jobs[$item.VmName] = Start-Job `
+                -ArgumentList $item.Vm.ResourceGroup, $item.VmName, $SubscriptionId `
+                -ScriptBlock {
+                    param($Group, $Name, $Subscription)
+                    $previous = $ErrorActionPreference
+                    try {
+                        $ErrorActionPreference = 'Continue'
+                        $null = @(& az vm restart --resource-group $Group --name $Name --subscription $Subscription --output none 2>&1)
+                    }
+                    finally {
+                        $ErrorActionPreference = $previous
+                    }
+                    # No exit code at all (az did not even start) is a failure, not a success.
+                    if ($null -eq $global:LASTEXITCODE) { 1 } else { [int] $global:LASTEXITCODE }
+                }
+        }
+        $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
+        $pending = [System.Collections.Generic.List[string]]::new()
+        foreach ($name in @($jobs.Keys)) {
+            $pending.Add($name)
+        }
+        while ($pending.Count -gt 0 -and [datetime]::UtcNow -lt $deadline) {
+            foreach ($name in @($pending)) {
+                $job = $jobs[$name]
+                if ($job.State -in @('Running', 'NotStarted')) {
+                    continue
+                }
+                $exit = @(Receive-Job -Job $job -ErrorAction SilentlyContinue)
+                Remove-Job -Job $job -Force
+                $results.Add([pscustomobject]@{
+                    VmName = $name
+                    Success = ($exit.Count -gt 0 -and [int] $exit[-1] -eq 0)
+                    CompletedUtc = [datetime]::UtcNow
+                })
+                [void] $pending.Remove($name)
+            }
+            if ($pending.Count -gt 0) {
+                Start-Sleep -Seconds 2
+            }
+        }
+        foreach ($name in @($pending)) {
+            Stop-Job -Job $jobs[$name]
+            Remove-Job -Job $jobs[$name] -Force
+            $results.Add([pscustomobject]@{ VmName = $name; Success = $false; CompletedUtc = [datetime]::UtcNow })
+        }
+        return @($results)
+    }
+    foreach ($item in $Hosts) {
+        $restart = Invoke-RiseAz `
+            -Arguments @('vm', 'restart', '--resource-group', $item.Vm.ResourceGroup, '--name', $item.VmName, '--output', 'none') `
+            -SubscriptionId $SubscriptionId `
+            -AllowFailure
+        $results.Add([pscustomobject]@{
+            VmName = $item.VmName
+            Success = $restart.Success
+            CompletedUtc = [datetime]::UtcNow
+        })
+    }
+    return @($results)
 }
 
 function New-ProofAvdParametersJson {
@@ -538,6 +705,9 @@ function Invoke-ProofAvd {
 
     try {
         # 1. Provider, region, hosts.
+        if ([datetime]::UtcNow -ge $DeadlineUtc) {
+            throw 'De tijd van de hele proef was al op voordat de AVD-fase kon beginnen.'
+        }
         $locations = @(Get-ProofAvdProviderLocations -SubscriptionId $SubscriptionId)
         $region = Assert-ProofAvdRegion `
             -Region $AvdRegion `
@@ -571,6 +741,11 @@ function Invoke-ProofAvd {
                 Stage = 'new'
                 ScriptDoneUtc = $null
                 SessionHostId = ''
+                RunCommand = 'none'
+                NeedsReboot = $false
+                BootstrapRestart = $false
+                RestartStartedUtc = $null
+                RestartDoneUtc = $null
             })
         }
         $state.Hosts = @($hosts)
@@ -680,7 +855,8 @@ function Invoke-ProofAvd {
 
         # 4. SYSTEM identity exists since the VM was made; the Entra login extension joins the VM.
         $phaseStart = [datetime]::UtcNow
-        foreach ($item in $hosts) {
+        [void] (Stop-ProofAvdHostsAtDeadline -Hosts @($hosts) -Stages @('new') -DeadlineUtc $DeadlineUtc -What 'extensie')
+        foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'new' })) {
             $put = Invoke-ProofAvdRest `
                 -Method put -ResourceId "$($item.VmId)/extensions/$script:ExtensionName" `
                 -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
@@ -698,7 +874,7 @@ function Invoke-ProofAvd {
                 $item.Stage = 'extension'
             }
             else {
-                $item.Extension = 'mislukt'
+                $item.Extension = 'niet gestart'
                 $item.Failure = "extensie: $(Get-ProofFailureReason -Text $put.FailureText)"
                 $item.Stage = 'failed'
             }
@@ -740,6 +916,15 @@ function Invoke-ProofAvd {
         # ReadAllText, not Get-Content: Get-Content decorates the string with provider properties
         # and ConvertTo-Json then walks the whole drive object (very slow, and it runs out of memory).
         $guestScript = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Install-AvdAgent.ps1'))
+        $removeRunCommand = {
+            param($Item)
+            $delete = Invoke-ProofAvdRest `
+                -Method delete -ResourceId "$($Item.VmId)/runCommands/$script:RunCommandName" `
+                -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+                -Attempts 2 -RetrySeconds $PollSeconds
+            $Item.RunCommand = if ($delete.Success -or $delete.NotFound) { 'deleted' } else { 'delete-failed' }
+        }
+        [void] (Stop-ProofAvdHostsAtDeadline -Hosts @($hosts) -Stages @('extension-done') -DeadlineUtc $DeadlineUtc -What 'agent')
         foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'extension-done' })) {
             $put = Invoke-ProofAvdRest `
                 -Method put -ResourceId "$($item.VmId)/runCommands/$script:RunCommandName" `
@@ -755,6 +940,7 @@ function Invoke-ProofAvd {
                 } `
                 -RetrySeconds $PollSeconds
             if ($put.Success) {
+                $item.RunCommand = 'submitted'
                 $item.Stage = 'script'
             }
             else {
@@ -791,6 +977,7 @@ function Invoke-ProofAvd {
                     }
                     $item.ScriptDoneUtc = [datetime]::UtcNow
                     if ($execution -eq 'Succeeded' -and $facts['result'] -eq 'ok' -and $item.AadJoined -eq 'YES') {
+                        $item.NeedsReboot = ($item.AgentExit -eq '3010' -or $item.BootLoaderExit -eq '3010')
                         $item.Stage = 'script-done'
                     }
                     else {
@@ -799,21 +986,43 @@ function Invoke-ProofAvd {
                         $item.Stage = 'failed'
                     }
                     # The Run Command holds the token as a protected parameter: it goes now.
-                    [void] (Invoke-ProofAvdRest `
-                        -Method delete -ResourceId "$($item.VmId)/runCommands/$script:RunCommandName" `
-                        -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
-                        -Attempts 2 -RetrySeconds $PollSeconds)
+                    & $removeRunCommand $item
                 }
                 return (@($hosts | Where-Object { $_.Stage -eq 'script' }).Count -eq 0)
             })
         foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'script' })) {
             $item.Failure = 'agent: niet klaar binnen de tijd'
             $item.Stage = 'failed'
+            # The script may still be running in the VM: take the Run Command away with its token.
+            & $removeRunCommand $item
         }
         $state.Phases['agent'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
 
+        # 5b. An installer that asks for a reboot (exit code 3010) gets it before we wait for the
+        # registration; the proof restart further on is a separate one.
+        $rebooting = @($hosts | Where-Object { $_.Stage -eq 'script-done' -and $_.NeedsReboot })
+        if ($rebooting.Count -gt 0) {
+            [void] (Stop-ProofAvdHostsAtDeadline -Hosts @($hosts) -Stages @('script-done') -DeadlineUtc $DeadlineUtc -What 'herstart na installatie')
+            $rebooting = @($rebooting | Where-Object { $_.Stage -eq 'script-done' })
+        }
+        if ($rebooting.Count -gt 0) {
+            Write-ProofAvdLog ("AVD: {0} VM('s) vragen na de installatie om een herstart; die gebeurt eerst." -f $rebooting.Count)
+            foreach ($done in @(Restart-ProofAvdVms -Hosts $rebooting -SubscriptionId $SubscriptionId)) {
+                $item = @($rebooting | Where-Object { $_.VmName -eq $done.VmName })[0]
+                if ($done.Success) {
+                    $item.BootstrapRestart = $true
+                    $item.ScriptDoneUtc = $done.CompletedUtc
+                }
+                else {
+                    $item.Failure = 'herstart na installatie: niet gelukt'
+                    $item.Stage = 'failed'
+                }
+            }
+        }
+
         # 6. Registration: every host must show up Available, without a failed health check.
         $phaseStart = [datetime]::UtcNow
+        [void] (Stop-ProofAvdHostsAtDeadline -Hosts @($hosts) -Stages @('script-done') -DeadlineUtc $DeadlineUtc -What 'registratie')
         foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'script-done' })) {
             $item.Stage = 'registering'
         }
@@ -864,20 +1073,25 @@ function Invoke-ProofAvd {
         $token = $null
         $state.TokenRevoked = $tokenRevoked
 
-        # 8. A restart: the host must come back Available with a heartbeat after the restart.
+        # 8. A restart: the host must come back Available with a heartbeat from after the restart
+        # operation finished (az vm restart waits for it), so a heartbeat of the old boot cannot count.
         $phaseStart = [datetime]::UtcNow
-        $restartUtc = [datetime]::UtcNow
-        foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'registered' })) {
-            $restart = Invoke-ProofAvdRest `
-                -Method post -ResourceId "$($item.VmId)/restart" `
-                -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
-                -RetrySeconds $PollSeconds
-            if ($restart.Success) {
-                $item.Stage = 'restarting'
+        [void] (Stop-ProofAvdHostsAtDeadline -Hosts @($hosts) -Stages @('registered') -DeadlineUtc $DeadlineUtc -What 'herstart')
+        $toRestart = @($hosts | Where-Object { $_.Stage -eq 'registered' })
+        if ($toRestart.Count -gt 0) {
+            foreach ($item in $toRestart) {
+                $item.RestartStartedUtc = [datetime]::UtcNow
             }
-            else {
-                $item.Failure = "herstart: $(Get-ProofFailureReason -Text $restart.FailureText)"
-                $item.Stage = 'failed'
+            foreach ($done in @(Restart-ProofAvdVms -Hosts $toRestart -SubscriptionId $SubscriptionId)) {
+                $item = @($toRestart | Where-Object { $_.VmName -eq $done.VmName })[0]
+                if ($done.Success) {
+                    $item.RestartDoneUtc = $done.CompletedUtc
+                    $item.Stage = 'restarting'
+                }
+                else {
+                    $item.Failure = 'herstart: de herstart van de VM is niet gelukt'
+                    $item.Stage = 'failed'
+                }
             }
         }
         [void] (Wait-ProofAvdCondition `
@@ -905,8 +1119,8 @@ function Invoke-ProofAvd {
                         $current.Status -eq 'Available' -and
                         $current.FailedChecks.Count -eq 0 -and
                         $null -ne $current.Heartbeat -and
-                        $current.Heartbeat -gt $restartUtc) {
-                        $item.RestartSeconds = ([datetime]::UtcNow - $restartUtc).TotalSeconds
+                        $current.Heartbeat -gt $item.RestartDoneUtc) {
+                        $item.RestartSeconds = ([datetime]::UtcNow - $item.RestartStartedUtc).TotalSeconds
                         $item.Stage = 'restarted'
                     }
                 }
@@ -920,6 +1134,7 @@ function Invoke-ProofAvd {
 
         # 9. Drain: no new sessions; read it back.
         $phaseStart = [datetime]::UtcNow
+        [void] (Stop-ProofAvdHostsAtDeadline -Hosts @($hosts) -Stages @('restarted') -DeadlineUtc $DeadlineUtc -What 'drain')
         foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'restarted' })) {
             $patch = Invoke-ProofAvdRest `
                 -Method patch -ResourceId $item.SessionHostId -ApiVersion $api -SubscriptionId $SubscriptionId `
@@ -940,14 +1155,49 @@ function Invoke-ProofAvd {
         }
         $state.Phases['drain'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
 
+        # 10. One last look at the whole pool, in one answer: exactly our hosts and no others, each
+        # Available without a failed check and drained. A host that was healthy once but is not now,
+        # or a session host that is not ours, fails the proof.
+        $phaseStart = [datetime]::UtcNow
+        $inventoryOk = $false
+        $inventory = [pscustomobject]@{ Checked = $false; SessionHosts = 0; NotOurs = 0; Unhealthy = 0 }
+        if ([datetime]::UtcNow -lt $DeadlineUtc) {
+            $last = Invoke-ProofAvdRest `
+                -Method get -ResourceId "$poolId/sessionHosts" -ApiVersion $api `
+                -SubscriptionId $SubscriptionId -Attempts 2 -RetrySeconds $PollSeconds
+            if ($last.Success) {
+                $everyone = @(Get-ProofValue -InputObject $last.Data -Name 'value' -Default @())
+                $inventory.Checked = $true
+                $inventory.SessionHosts = $everyone.Count
+                $inventory.NotOurs = Get-ProofAvdUnmatchedCount -SessionHosts $everyone -Hosts @($hosts)
+                $finalStates = @(Get-ProofAvdHostStates -SessionHosts $everyone -Hosts @($hosts | Where-Object { $_.Stage -eq 'drained' }))
+                foreach ($current in $finalStates) {
+                    if (-not ($current.Found -and
+                        $current.Status -eq 'Available' -and
+                        $current.FailedChecks.Count -eq 0 -and
+                        $null -ne $current.AllowNewSession -and
+                        -not [bool] $current.AllowNewSession)) {
+                        $inventory.Unhealthy++
+                        $item = @($hosts | Where-Object { $_.ComputerName -eq $current.ComputerName })[0]
+                        $item.Failure = 'eindcontrole: niet meer Available, met een mislukte controle of niet gedraind'
+                        $item.Stage = 'failed'
+                    }
+                }
+                $inventoryOk = ($inventory.NotOurs -eq 0 -and $inventory.Unhealthy -eq 0 -and $inventory.SessionHosts -eq $HostCount)
+            }
+        }
+        $state.Inventory = $inventory
+        $state.Phases['eindcontrole'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+
         $drained = @($hosts | Where-Object { $_.Stage -eq 'drained' }).Count
-        $state.Passed = ($drained -eq $HostCount) -and $tokenRevoked
+        $state.Passed = ($drained -eq $HostCount) -and $tokenRevoked -and $inventoryOk
         $state.Verdict = if ($state.Passed) {
-            "Alle $HostCount session hosts doorliepen de keten: Entra-join, registratie, herstart, drain."
+            "Alle $HostCount session hosts doorliepen de keten: Entra-join, registratie, herstart, drain, en de eindcontrole van de pool klopt."
         }
         else {
             "$drained van de $HostCount session hosts doorliepen de hele keten" +
-            $(if (-not $tokenRevoked) { '; het registratietoken is niet bevestigd ingetrokken' } else { '' }) + '.'
+            $(if (-not $tokenRevoked) { '; het registratietoken is niet bevestigd ingetrokken' } else { '' }) +
+            $(if (-not $inventoryOk) { '; de eindcontrole van de pool klopt niet of kon niet worden gedaan' } else { '' }) + '.'
         }
     }
     catch {
@@ -965,9 +1215,28 @@ function Invoke-ProofAvd {
             $state.TokenRevoked = $late.Success
             $token = $null
         }
+        # A Run Command that was submitted and not yet removed (an error or a stop halfway) goes too.
+        foreach ($item in @($hosts | Where-Object { $_.RunCommand -in @('submitted', 'delete-failed') })) {
+            $gone = Invoke-ProofAvdRest `
+                -Method delete -ResourceId "$($item.VmId)/runCommands/$script:RunCommandName" `
+                -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+                -Attempts 2 -RetrySeconds $PollSeconds
+            $item.RunCommand = if ($gone.Success -or $gone.NotFound) { 'deleted' } else { 'delete-failed' }
+        }
+        if (@($hosts | Where-Object { $_.RunCommand -eq 'delete-failed' }).Count -gt 0) {
+            $state.Notes.Add('Het Run Command van een of meer VM''s is niet verwijderd; het gaat mee met het verwijderen van de groep, en het registratietoken is ingetrokken.')
+        }
+        if ($hosts.Count -gt 0 -and @($hosts | Where-Object { $_.BootstrapRestart }).Count -gt 0) {
+            $state.Notes.Add("$(@($hosts | Where-Object { $_.BootstrapRestart }).Count) VM('s) vroegen na de installatie om een herstart en kregen die voordat de registratie werd afgewacht.")
+        }
         $state.Hosts = @($hosts)
         $state.LeftBehindDevices = @(
             $hosts | Where-Object { $_.AadJoined -eq 'YES' } | ForEach-Object { $_.ComputerName }
+        )
+        $state.PossibleDevices = @(
+            $hosts |
+                Where-Object { $_.AadJoined -ne 'YES' -and $_.Extension -in @('geslaagd', 'mislukt', 'tijdslimiet') } |
+                ForEach-Object { $_.ComputerName }
         )
     }
     return $state
@@ -982,5 +1251,10 @@ Export-ModuleMember -Function @(
     'Invoke-ProofAvd',
     'New-ProofAvdNames',
     'New-ProofAvdState',
-    'Select-ProofAvdHosts'
+    'Select-ProofAvdHosts',
+    'Stop-ProofAvdHostsAtDeadline',
+    'Test-ProofAvdSessionHostMatch',
+    'Get-ProofAvdUnmatchedCount',
+    'Restart-ProofAvdVms',
+    'Wait-ProofAvdCondition'
 )
