@@ -553,7 +553,11 @@ function Invoke-Acceptance {
             $preText = ''
             $preRun = Get-RiseAnyProperty $run @('PreRun')
             if ($null -ne $preRun) { $preText = ', schrijfstap: resultaat van het proces ' + [string] (Get-RiseAnyProperty $preRun @('LastResult')) + ', bestand ' + [string] (Get-RiseAnyProperty $preRun @('FileCreated')) + ', stap ' + [string] (Get-RiseAnyProperty $preRun @('LaunchStage')) }
-            Write-RiseLog -Message ($attempt.Id + ': ' + $outcomes[$attempt.Id] + ' (resultaat van het proces ' + $run.LastResult + ', events ' + (@($evidence.Ids) -join ',') + ', firewall ' + $firewallVerdict + ', gevolg ' + $run.EffectSeen + $preText + ')')
+            # Of het proces startte: een afsluitcode die op een HRESULT lijkt (0x8007...) kan van het programma zelf komen en is dan geen mislukte start.
+            $startText = 'gelukt'
+            $failedStage = [string] (Get-RiseAnyProperty $run @('LaunchStage'))
+            if ($failedStage) { $startText = 'mislukt in stap ' + $failedStage }
+            Write-RiseLog -Message ($attempt.Id + ': ' + $outcomes[$attempt.Id] + ' (resultaat van het proces ' + $run.LastResult + ', start ' + $startText + ', events ' + (@($evidence.Ids) -join ',') + ', firewall ' + $firewallVerdict + ', gevolg ' + $run.EffectSeen + $preText + ')')
         }
     }
     catch {
