@@ -254,16 +254,23 @@ function Invoke-TestVmCycle {
                 $result.FirstBootState = @('niet te lezen')
             }
             # De diagnose van de eerste start (FirstBootDiagnose.Lib.ps1), voordat de VM in finally wordt verwijderd. Ze gooit nooit een fout;
-            # de experimenten (herstarten, de taak starten) draaien alleen als de context dat toestaat (mode test).
+            # de experimenten (herstarten, de taak starten) draaien alleen als de context dat toestaat (mode test). De overlay van de payload
+            # (experiment D) draait alleen als de configuratie het vraagt (postBuild.payloadOverlay), de context experimenten toestaat en de
+            # orchestrator de bestanden van de payload meegaf; anders is $overlay leeg.
             try {
                 $lastWait = if ($null -ne $second) { $second } else { $first }
+                $experimentsAllowed = [bool] (Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false)
+                $overlay = $null
+                if ($experimentsAllowed -and $Settings.PayloadOverlay) {
+                    $overlay = Get-OptionalProperty -InputObject $Context -Name 'PayloadOverlay' -Default $null
+                }
                 $result.Diagnose = Invoke-FirstBootDiagnosis -Session $session -DeployedUtc $started -Stage $result.Stage -Failure $result.Failure `
-                    -Wait $lastWait -Experiments:([bool] (Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false))
+                    -Wait $lastWait -Experiments:$experimentsAllowed -Overlay $overlay -StateLine @($result.FirstBootState)
             }
             catch {
                 $result.Diagnose = [pscustomobject]@{
                     Ran = $false; Skipped = "de diagnose brak af: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)"; Stage = $result.Stage
-                    Failure = $result.Failure; ExperimentsAllowed = $false; ProbeLines = @(); Parts = @(); PartsSeconds = 0; ExperimentGate = ''
+                    Failure = $result.Failure; ExperimentsAllowed = $false; OverlayConfigured = $false; ProbeLines = @(); Parts = @(); PartsSeconds = 0; ExperimentGate = ''
                     Experiments = @(); Reading = @(); Seconds = 0
                 }
             }
@@ -294,7 +301,8 @@ function Invoke-TestVmCycle {
 # Het haakpunt dat de orchestrator aanroept nadat de imageversies bestaan. Context heeft Config, ImageVersion, Versions (gallery, versie
 # en Ok per gallery), WorkDirectory, RepositoryRoot, RunId, RunResourceGroup, RunTags (de tags van de run), TestVmTemplate (het
 # gecompileerde test-vm.bicep), TestVmSink (lijst die de orchestrator leest, ook na een onverwachte fout), Sleep en Clock, en optioneel
-# Experiments (alleen mode test: na een mislukte eerste start mag de diagnose de test-VM herstarten en de taak starten; standaard false).
+# Experiments (alleen mode test: na een mislukte eerste start mag de diagnose de test-VM herstarten en de taak starten; standaard false) en
+# PayloadOverlay ({RepositoryRoot, Files, CommitSha}: de bestanden van het manifest voor experiment D; alleen gebruikt met Experiments en postBuild.payloadOverlay).
 # Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results en
 # DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose).
 function Invoke-PostBuildTests {
@@ -325,6 +333,7 @@ function Invoke-PostBuildTests {
         RunTags = $Context.RunTags
         TestVmTemplate = $Context.TestVmTemplate
         Experiments = [bool] (Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false)
+        PayloadOverlay = Get-OptionalProperty -InputObject $Context -Name 'PayloadOverlay' -Default $null
         Sleep = Get-OptionalProperty -InputObject $Context -Name 'Sleep' -Default { param($Seconds) Start-Sleep -Seconds $Seconds }
         Clock = Get-OptionalProperty -InputObject $Context -Name 'Clock' -Default { [DateTime]::UtcNow }
     }

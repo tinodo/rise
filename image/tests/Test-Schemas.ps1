@@ -130,7 +130,7 @@ Invoke-ImageTest -Name 'Configuratie: bij buildMethod vm is network niet nodig, 
     $default.PSObject.Properties.Remove('buildMethod')
     Assert-True (Test-AgainstSchema ($default | ConvertTo-Json -Depth 20) 'image-config.schema.json') 'zonder buildMethod geldt vm en is network niet nodig'
 
-    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
+    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw
         Assert-True (Test-AgainstSchema $json 'image-config.schema.json') "de configuratie $name voldoet aan het schema"
     }
@@ -146,11 +146,26 @@ Invoke-ImageTest -Name 'Configuratie: buildVm.continueAfterStepFailure is een bo
     Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een tekst is geen boolean'
     $config.buildVm.continueAfterStepFailure = 1
     Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een getal ook niet'
-    foreach ($name in 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-control.json', 'rise-test.json', 'rise-test-aib.json') {
+    foreach ($name in 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-control.json', 'rise-test.json', 'rise-test-aib.json') {
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
         $value = $null
         if ($null -ne $json.buildVm.PSObject.Properties['continueAfterStepFailure']) { $value = $json.buildVm.continueAfterStepFailure }
-        Assert-Equal ($name -in 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-control.json') ($value -eq $true) "continueAfterStepFailure in $name"
+        Assert-Equal ($name -in 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-control.json') ($value -eq $true) "continueAfterStepFailure in $name"
+    }
+}
+
+Invoke-ImageTest -Name 'Configuratie: postBuild.payloadOverlay is een boolean en de gewone configuraties hebben hem niet' -Action {
+    $config = Copy-Deep (Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'config\rise-smoke-test-overlay.json') -Raw | ConvertFrom-Json)
+    Assert-True (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json') 'true is geldig'
+    $config.postBuild.payloadOverlay = $false
+    Assert-True (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json') 'false is geldig'
+    $config.postBuild.payloadOverlay = 'ja'
+    Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een tekst is geen boolean'
+    $config.postBuild.payloadOverlay = 1
+    Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een getal ook niet'
+    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
+        $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
+        Assert-True ($null -eq $json.postBuild.PSObject.Properties['payloadOverlay'] -or $json.postBuild.payloadOverlay -ne $true) "payloadOverlay staat niet aan in $name"
     }
 }
 

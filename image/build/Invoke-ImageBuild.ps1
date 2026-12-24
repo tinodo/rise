@@ -188,6 +188,12 @@ function Invoke-ImageBuildPreflight {
     # De tests na de build: de instellingen, de grens van 20 VM's per proef en het testprofiel. Ze gelden ook als de tests uit staan,
     # zodat een fout in de sectie postBuild nu al opvalt en niet pas als iemand de tests aanzet.
     $postBuild = Get-PostBuildSettings -Config $config
+    if ($postBuild.PayloadOverlay -and $Context.Mode -ne 'test') {
+        throw 'postBuild.payloadOverlay staat aan, maar dat is alleen voor mode test: experiment D zet de payload uit de repository over het image op een test-VM en bewijst de scripts, niet het image. Een build of een controle gebruikt zo''n configuratie niet; kies een gewone configuratie.'
+    }
+    if ($postBuild.PayloadOverlay) {
+        Write-SafeLine 'postBuild.payloadOverlay staat aan: komt de eerste start van de test-VM niet klaar, dan zet experiment D de payload uit de repository over het image heen. Dit bewijst de scripts, NIET het image; de test van de versie blijft mislukt.'
+    }
     $appControl = Get-AppControlMode -Config $config
     $plannedTestVms = if ($postBuild.Enabled) { @($postBuild.Galleries).Count } else { 0 }
     [void] (Assert-VmBudget -TestVmCount $plannedTestVms)

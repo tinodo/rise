@@ -1,11 +1,14 @@
 Set-StrictMode -Version Latest
 
-# De diagnose van een eerste start die niet klaar kwam, op de test-VM, voordat die wordt verwijderd. Drie lagen:
+# De diagnose van een eerste start die niet klaar kwam, op de test-VM, voordat die wordt verwijderd. Vier lagen:
 #   A. Lezen (zonder wijziging): het script runcommand\Diagnose-FirstBoot.ps1 met Run Command, een keer per deel (elk deel past in de 4096 bytes
 #      die Run Command teruggeeft), plus de laatste probe-meting van de pipeline zelf. Dit draait in elke mode.
 #   B. Het herstart-experiment en C. het handmatig-experiment: alleen in mode test (de context heeft Experiments), alleen als state\first-boot.json
-#      ontbreekt, alleen op de test-VM van de run (Assert-ExperimentTarget) en elk met een korte tijdsgrens. Na elk experiment draait deel 12, de
-#      compacte herlezing van A. Een experiment wijzigt de test-VM; die wordt daarna verwijderd.
+#      ontbreekt, alleen op de test-VM van de run (Assert-ExperimentTarget) en elk met een korte tijdsgrens. Na elk experiment draait deel 12,
+#      de compacte herlezing van A. Een experiment wijzigt de test-VM; die wordt daarna verwijderd.
+#   D. De overlay van de payload (PayloadOverlay.Lib.ps1): alleen in mode test, alleen met postBuild.payloadOverlay in de configuratie, alleen op de
+#      test-VM van de run. Dan draait D in plaats van B en C, ook als de staat wel bestaat maar de eerste start mislukte: de scripts uit de gecheckte
+#      commit komen over het image heen, de taak start opnieuw en de herlezing volgt. Dit bewijst de scripts, NIET het image.
 # De diagnose gooit nooit een fout: wat mislukt, komt als regel in het resultaat, en de test-VM wordt altijd verwijderd door de aanroeper.
 # Wat de VM teruggeeft, is vrije tekst van een VM in het subscription: elke regel gaat door ConvertTo-DiagnoseLine (ASCII, geen ID's, geen
 # namen van gebruikers, geen e-mailadressen) en komt in de samenvatting in een codeblok.
@@ -38,6 +41,10 @@ $script:ExperimentManualMinimumMinutes = 8
 $script:ExperimentAgentWaitMinutes = 10
 $script:ExperimentRestartWaitMinutes = 8
 $script:ExperimentManualWaitMinutes = 3
+# Experiment D (de overlay van de payload, zie PayloadOverlay.Lib.ps1): het pakket naar de VM (een Run Command van ruim 20 seconden per stuk, drie of vier stuks),
+# de taak starten, hoogstens ExperimentOverlayWaitMinutes wachten op de staat en drie delen herlezen. Het begint alleen met nog minstens zoveel tijd.
+$script:ExperimentOverlayMinimumMinutes = 20
+$script:ExperimentOverlayWaitMinutes = 10
 $script:ExperimentPollSeconds = 20
 $script:DiagnoseMaxLinesPerPart = 60
 $script:DiagnoseMaxLineLength = 230
@@ -224,8 +231,45 @@ function Get-DiagnoseRemainingMinute {
     return (Get-RunRemainingMinutes -Clock $Session.Clock)
 }
 
-# Pollt of state\first-boot.json bestaat, met de bestaande leesopdracht (een korte Run Command). Een regel 'niet te lezen' telt als nog niet:
-# tijdens een herstart antwoordt de VM-agent eerst niet.
+# Het oordeel van de eerste regel die Read-FirstBootState.ps1 geeft: missing (het bestand ontbreekt), success, failed of running (de staat), of unknown
+# (niet te lezen of een regel die niet te duiden is).
+function Get-FirstBootStateResult {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [object[]] $Line
+    )
+
+    $items = @($Line | Where-Object { $null -ne $_ })
+    $first = if ($items.Count -gt 0) { [string] $items[0] } else { '' }
+    if ($first -eq 'first-boot.json ontbreekt') {
+        return 'missing'
+    }
+    $match = [regex]::Match($first, '^result=(success|failed|running)(?:\s|$)')
+    if ($match.Success) {
+        return $match.Groups[1].Value
+    }
+    return 'unknown'
+}
+
+# Bestaat state\first-boot.json volgens de eerste regel van Read-FirstBootState.ps1? Een regel 'niet te lezen' telt als nog niet: tijdens een
+# herstart antwoordt de VM-agent eerst niet.
+function Test-FirstBootStateAppeared {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [object[]] $Line
+    )
+
+    $items = @($Line | Where-Object { $null -ne $_ })
+    $first = if ($items.Count -gt 0) { [string] $items[0] } else { '' }
+    return [bool] ($first -and $first -ne 'first-boot.json ontbreekt' -and $first -notlike 'niet te lezen*')
+}
+
+# Pollt of state\first-boot.json bestaat, met de bestaande leesopdracht (een korte Run Command). Met -UntilFinished wacht het tot de eerste start klaar
+# is (result=success of result=failed): de overlay wil weten waar de eerste start met de nieuwe scripts strandt, en dat is zelden in de eerste regel.
 function Wait-FirstBootStateAppear {
     [CmdletBinding()]
     param(
@@ -233,19 +277,29 @@ function Wait-FirstBootStateAppear {
         [object] $Session,
 
         [Parameter(Mandatory)]
-        [int] $TimeoutMinutes
+        [int] $TimeoutMinutes,
+
+        [switch] $UntilFinished
     )
 
     $poll = {
-        param($Session)
+        param($Session, $UntilFinished)
         $lines = @(Get-FirstBootStateLine -Session $Session)
-        $first = if ($lines.Count -gt 0) { [string] $lines[0] } else { '' }
-        $appeared = [bool] ($first -and $first -ne 'first-boot.json ontbreekt' -and $first -notlike 'niet te lezen*')
-        [pscustomobject]@{ Done = $appeared; Value = $lines }
+        $done = Test-FirstBootStateAppeared -Line $lines
+        if ($done -and $UntilFinished) {
+            $done = (Get-FirstBootStateResult -Line $lines) -in 'success', 'failed'
+        }
+        [pscustomobject]@{ Done = $done; Value = $lines }
     }
-    $wait = Invoke-WithPolling -Probe $poll -ProbeArgument @($Session) -TimeoutSeconds ($TimeoutMinutes * 60) `
+    $wait = Invoke-WithPolling -Probe $poll -ProbeArgument @($Session, [bool] $UntilFinished) -TimeoutSeconds ($TimeoutMinutes * 60) `
         -IntervalSeconds $script:ExperimentPollSeconds -Sleep $Session.Sleep -Clock $Session.Clock
-    return [pscustomobject]@{ Appeared = (-not $wait.TimedOut); Lines = @($wait.Value); WaitedSeconds = $wait.WaitedSeconds }
+    $lines = @($wait.Value)
+    return [pscustomobject]@{
+        Appeared = (Test-FirstBootStateAppeared -Line $lines)
+        Result = (Get-FirstBootStateResult -Line $lines)
+        Lines = $lines
+        WaitedSeconds = $wait.WaitedSeconds
+    }
 }
 
 # B. Het herstart-experiment: az vm restart, wachten op de VM-agent, wachten tot state\first-boot.json bestaat, dan deel 12.
@@ -307,6 +361,51 @@ function Invoke-ExperimentRestart {
     }
 }
 
+# De taak RISE First Boot starten met runcommand\Start-FirstBootTask.ps1 (experiment C en D). Geeft Outcome 'started' of de reden waarom niet
+# (run-command-failed, no-result-line, task-missing, start-failed), de regels van het script (ASCII, zonder ID's) en een Note. Met -StopFirst stopt het
+# script eerst een uitvoering die nog loopt.
+function Invoke-FirstBootTaskStart {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [string] $Description,
+
+        [switch] $StopFirst
+    )
+
+    $scriptText = Get-RunCommandScriptText -Name $script:DiagnoseStartScriptName
+    if ($StopFirst) {
+        $scriptText = "`$RiseTaskStopFirst = `$true`n" + $scriptText
+    }
+    $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
+        -ScriptText $scriptText -Description $Description
+    if (-not $run.Success) {
+        return [pscustomobject]@{ Outcome = 'run-command-failed'; Note = "de Run Command mislukte: $($run.Detail)"; Lines = @() }
+    }
+    $result = $null
+    $startLines = @()
+    foreach ($line in @($run.StdOut -split "`r?`n")) {
+        $match = [regex]::Match($line, '^RISE-EXPERIMENT (\{.*\})\s*$')
+        if ($match.Success) {
+            try { $result = $match.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop } catch { $result = $null }
+        }
+        elseif ($line.Trim()) {
+            $startLines += (ConvertTo-DiagnoseLine -Text $line)
+        }
+    }
+    if ($null -eq $result) {
+        return [pscustomobject]@{ Outcome = 'no-result-line'; Note = 'het script gaf geen geldige resultaatregel RISE-EXPERIMENT'; Lines = @($startLines) }
+    }
+    if ([string] (Get-OptionalProperty -InputObject $result -Name 'ok' -Default $false) -ne 'True') {
+        $outcome = if ([string] (Get-OptionalProperty -InputObject $result -Name 'reason' -Default '') -eq 'task-missing') { 'task-missing' } else { 'start-failed' }
+        return [pscustomobject]@{ Outcome = $outcome; Note = ''; Lines = @($startLines) }
+    }
+    return [pscustomobject]@{ Outcome = 'started'; Note = ''; Lines = @($startLines) }
+}
+
 # C. Het handmatig-experiment: Start-ScheduledTask via Run Command, wachten tot de staat bestaat, dan deel 12.
 function Invoke-ExperimentManual {
     [CmdletBinding()]
@@ -325,37 +424,17 @@ function Invoke-ExperimentManual {
     $outcome = 'state-missing'
     $waitSeconds = $null
     $stateLines = @()
-    $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
-        -ScriptText (Get-RunCommandScriptText -Name $script:DiagnoseStartScriptName) -Description 'experiment: de taak RISE First Boot handmatig starten'
-    $startLines = @()
-    if (-not $run.Success) {
-        $outcome = 'run-command-failed'
-        $note.Add("de Run Command mislukte: $($run.Detail)")
+    $start = Invoke-FirstBootTaskStart -Session $Session -Description 'experiment: de taak RISE First Boot handmatig starten'
+    $startLines = @($start.Lines)
+    if ($start.Outcome -ne 'started') {
+        $outcome = $start.Outcome
+        if ($start.Note) { $note.Add($start.Note) }
     }
     else {
-        $result = $null
-        foreach ($line in @($run.StdOut -split "`r?`n")) {
-            $match = [regex]::Match($line, '^RISE-EXPERIMENT (\{.*\})\s*$')
-            if ($match.Success) {
-                try { $result = $match.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop } catch { $result = $null }
-            }
-            elseif ($line.Trim()) {
-                $startLines += (ConvertTo-DiagnoseLine -Text $line)
-            }
-        }
-        if ($null -eq $result) {
-            $outcome = 'no-result-line'
-            $note.Add('het script gaf geen geldige resultaatregel RISE-EXPERIMENT')
-        }
-        elseif ([string] (Get-OptionalProperty -InputObject $result -Name 'ok' -Default $false) -ne 'True') {
-            $outcome = if ([string] (Get-OptionalProperty -InputObject $result -Name 'reason' -Default '') -eq 'task-missing') { 'task-missing' } else { 'start-failed' }
-        }
-        else {
-            $wait = Wait-FirstBootStateAppear -Session $Session -TimeoutMinutes $script:ExperimentManualWaitMinutes
-            $waitSeconds = $wait.WaitedSeconds
-            $stateLines = @($wait.Lines)
-            $outcome = if ($wait.Appeared) { 'state-appeared' } else { 'state-missing' }
-        }
+        $wait = Wait-FirstBootStateAppear -Session $Session -TimeoutMinutes $script:ExperimentManualWaitMinutes
+        $waitSeconds = $wait.WaitedSeconds
+        $stateLines = @($wait.Lines)
+        $outcome = if ($wait.Appeared) { 'state-appeared' } else { 'state-missing' }
     }
     $reread = Invoke-DiagnosePart -Session $Session -Number $script:DiagnoseStateRead -SinceUtc $SinceUtc
     return [pscustomobject]@{
@@ -372,6 +451,139 @@ function Invoke-ExperimentManual {
     }
 }
 
+# D. De overlay van de payload (experiment, alleen met postBuild.payloadOverlay): de scripts uit de gecheckte commit over C:\RISE\probe.ps1 en
+# C:\RISE\bin heen zetten (PayloadOverlay.Lib.ps1), de taak RISE First Boot opnieuw starten (een lopende uitvoering eerst stoppen), wachten tot de eerste
+# start klaar is en de staat en de logboeken herlezen (de delen 12, 5 en 2, en deel 3 als de staat ontbreekt). Overlay is
+# {RepositoryRoot, Files (de records van het manifest) en CommitSha}. Dit bewijst de scripts, NIET het image.
+function Invoke-ExperimentOverlay {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [string] $SinceUtc,
+
+        [Parameter(Mandatory)]
+        [object] $Overlay
+    )
+
+    Assert-ExperimentTarget -Session $Session
+    $clock = $Session.Clock
+    $started = & $clock
+    $note = [System.Collections.Generic.List[string]]::new()
+    $outcome = 'state-missing'
+    $package = $null
+    $sent = $null
+    $uploadSeconds = $null
+    $waitSeconds = $null
+    $startLines = @()
+    $stateLines = @()
+    $stateResult = 'missing'
+    $commit = [string] (Get-OptionalProperty -InputObject $Overlay -Name 'CommitSha' -Default '')
+    if ($commit -notmatch '^[0-9a-f]{40}$') {
+        $commit = ''
+    }
+
+    try {
+        $package = New-PayloadOverlayPackage -RepositoryRoot ([string] $Overlay.RepositoryRoot) -File @($Overlay.Files)
+    }
+    catch {
+        $outcome = 'package-failed'
+        $note.Add("het pakket met de scripts kon niet worden gemaakt: $(Get-ShortText -Text (ConvertTo-SafeText -Text $_.Exception.Message) -MaxLength 300)")
+    }
+    if ($null -ne $package) {
+        $step = & $clock
+        $sent = Send-PayloadOverlay -Session $Session -Package $package
+        $uploadSeconds = [int] ((& $clock) - $step).TotalSeconds
+        if (-not $sent.Ok) {
+            $outcome = 'overlay-failed'
+            $note.Add("de scripts zijn niet neergezet: $($sent.Detail)")
+        }
+    }
+    if ($null -ne $sent -and $sent.Ok) {
+        $start = Invoke-FirstBootTaskStart -Session $Session -Description 'experiment: de taak RISE First Boot opnieuw starten met de scripts uit de repository' -StopFirst
+        $startLines = @($start.Lines)
+        if ($start.Outcome -ne 'started') {
+            $outcome = $start.Outcome
+            if ($start.Note) { $note.Add($start.Note) }
+        }
+        else {
+            $wait = Wait-FirstBootStateAppear -Session $Session -TimeoutMinutes $script:ExperimentOverlayWaitMinutes -UntilFinished
+            $waitSeconds = $wait.WaitedSeconds
+            $stateLines = @($wait.Lines)
+            $stateResult = $wait.Result
+            $outcome = if ($wait.Appeared) { 'state-appeared' } else { 'state-missing' }
+        }
+    }
+
+    $rereads = [System.Collections.Generic.List[object]]::new()
+    $numbers = @($script:DiagnoseStateRead, 5, 2)
+    if ($outcome -eq 'state-missing') {
+        $numbers += 3
+    }
+    foreach ($number in $numbers) {
+        $left = Get-DiagnoseRemainingMinute -Session $Session
+        if ($null -ne $left -and $left -lt $script:DiagnosePartMinimumMinutes) {
+            $rereads.Add([pscustomobject]@{ Number = $number; Title = [string] $script:DiagnoseTitles[$number]; Ok = $false; Reason = 'overgeslagen'; Detail = 'niet gelezen: de tijd van de run is bijna op'; Empty = $false; Task = ''; State = ''; Lines = @(); Seconds = 0 })
+            continue
+        }
+        $rereads.Add((Invoke-DiagnosePart -Session $Session -Number $number -SinceUtc $SinceUtc))
+    }
+    $packageInfo = $null
+    if ($null -ne $package) {
+        $packageInfo = [pscustomobject]@{ Files = @($package.Files).Count; Bytes = $package.TotalBytes; Chunks = @($package.Chunks).Count; Length = $package.Length }
+    }
+    $commitText = if ($commit) { $commit.Substring(0, 12) } else { 'onbekend' }
+    return [pscustomobject]@{
+        Id = 'D'
+        Title = 'Overlay-experiment'
+        Did = 'de scripts van de payload uit commit ' + $commitText + ' (C:\RISE\probe.ps1 en C:\RISE\bin, ook bin\lib) met Run Command over de scripts in het image gezet (gzip en base64 in stukken van hoogstens ' + $script:OverlayChunkChars + ' tekens, de SHA-256 per bestand uit het manifest op de runner en op de VM gecontroleerd), de taak RISE First Boot opnieuw gestart (een lopende uitvoering eerst gestopt) en elke ' + $script:ExperimentPollSeconds + ' seconden gelezen of state\first-boot.json bestaat en de eerste start klaar is (hoogstens ' + $script:ExperimentOverlayWaitMinutes + ' minuten)'
+        Outcome = $outcome
+        Notes = @($note)
+        CommitSha = $commit
+        Package = $packageInfo
+        Sent = $sent
+        UploadSeconds = $uploadSeconds
+        StartLines = @($startLines)
+        WaitSeconds = $waitSeconds
+        StateLines = @($stateLines)
+        StateResult = $stateResult
+        Rereads = @($rereads)
+        Seconds = [int] ((& $clock) - $started).TotalSeconds
+    }
+}
+
+# De lezing van experiment D (de overlay): wat de uitkomst wel en niet bewijst. Het noemt het kader elke keer, zodat een geslaagde overlay nergens als een
+# geslaagde test kan worden gelezen.
+function Get-OverlayReadingText {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Experiment
+    )
+
+    $banner = $script:OverlayBanner
+    $minutes = if ($null -ne $Experiment.WaitSeconds) { Format-Minute -Seconds $Experiment.WaitSeconds } else { 'onbekend' }
+    $commit = if ($Experiment.CommitSha) { " van commit $($Experiment.CommitSha.Substring(0, 12))" } else { '' }
+    $text = switch ($Experiment.Outcome) {
+        'package-failed' { 'het pakket met de scripts kon niet worden gemaakt, dus er is niets over het image gezet en niets gestart (zie de reden hierboven). Niet vastgesteld.' }
+        'overlay-failed' { 'de scripts zijn niet (allemaal) neergezet op de test-VM (zie de reden hierboven); er is niets gestart. Niet vastgesteld wat de scripts doen.' }
+        'task-missing' { 'de scripts zijn neergezet, maar de taak RISE First Boot bestaat niet op de test-VM (kandidaat 2: de taak ontbreekt of is verwijderd na sysprep). Er viel niets te starten.' }
+        'state-appeared' {
+            switch ($Experiment.StateResult) {
+                'success' { "met de scripts$commit uit de repository meldt de eerste start result=success (na $minutes minuten wachten). Dat bewijst die scripts, NIET het image: het image bevat nog de oude scripts. Bouw een nieuwe versie om het image te bewijzen." }
+                'failed' { "met de scripts$commit uit de repository schreef de eerste start zijn staat en meldde result=failed (na $minutes minuten wachten): dit is de volgende fout. De staat en de logboeken hieronder tonen de stap en de code. Het bewijst de scripts, NIET het image." }
+                'running' { "met de scripts$commit uit de repository verscheen de staat, maar de eerste start was na $minutes minuten wachten nog niet klaar (result=running): het script draait nog of hangt. Zie de logboeken hieronder. Het bewijst de scripts, NIET het image." }
+                default { "met de scripts$commit uit de repository verscheen de staat, maar het resultaat daarin is niet te lezen (zie de staat hieronder). Het bewijst de scripts, NIET het image." }
+            }
+        }
+        'state-missing' { "de scripts$commit zijn neergezet en de taak is gestart, maar state\first-boot.json verscheen NIET binnen $minutes minuten: de taak start niet, of het script stierf voor het zijn staat schreef. Het plan van first-boot.ps1 (deel 3) en de logboeken (delen 5 en 2) geven de reden, voor zover ze iets tonen." }
+        default { 'de scripts zijn neergezet, maar het starten van de taak mislukte (zie hierboven). Niet vastgesteld wat de scripts doen.' }
+    }
+    return "Experiment D ($banner): $text De test van de versie blijft mislukt, ook als de overlay slaagt."
+}
+
 # De lezing van de uitkomst, volgens de regels van de opdracht. Het is een lezing van deze ene meting, geen bewijs voor andere images of
 # andere regio's; wat niet gemeten kon worden, staat er als niet vastgesteld.
 function Get-DiagnoseReading {
@@ -386,6 +598,11 @@ function Get-DiagnoseReading {
     )
 
     $lines = [System.Collections.Generic.List[string]]::new()
+    $d = @($Experiment | Where-Object { $_.Id -eq 'D' }) | Select-Object -First 1
+    if ($null -ne $d) {
+        $lines.Add((Get-OverlayReadingText -Experiment $d))
+        return @($lines)
+    }
     $b = @($Experiment | Where-Object { $_.Id -eq 'B' }) | Select-Object -First 1
     $c = @($Experiment | Where-Object { $_.Id -eq 'C' }) | Select-Object -First 1
     if ($null -ne $b -and $b.Outcome -eq 'state-appeared') {
@@ -427,7 +644,16 @@ function Invoke-FirstBootDiagnosis {
         [AllowNull()]
         [object] $Wait = $null,
 
-        [switch] $Experiments
+        [switch] $Experiments,
+
+        # De overlay van de payload (experiment D): {RepositoryRoot, Files, CommitSha}. Alleen met -Experiments (mode test); zonder dit object draait D niet.
+        [AllowNull()]
+        [object] $Overlay = $null,
+
+        # De regels van Read-FirstBootState.ps1 die de aanroeper al las (de eerste is result=...): D slaat over als de eerste start al result=success meldt.
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [string[]] $StateLine = @()
     )
 
     $clock = $Session.Clock
@@ -439,6 +665,7 @@ function Invoke-FirstBootDiagnosis {
         Stage = $Stage
         Failure = $Failure
         ExperimentsAllowed = [bool] $Experiments
+        OverlayConfigured = ($null -ne $Overlay)
         ProbeLines = @()
         Parts = @()
         PartsSeconds = 0
@@ -494,6 +721,27 @@ function Invoke-FirstBootDiagnosis {
         }
         elseif (-not $answered) {
             $result.ExperimentGate = 'Geen experimenten: de VM antwoordde niet op Run Command, dus er is niets gelezen om op te bouwen. Niet vastgesteld.'
+        }
+        elseif ($null -ne $Overlay) {
+            # D: ook als de staat bestaat (de eerste start mislukte in een latere stap) en ook als hij ontbreekt. Alleen een eerste start die al result=success
+            # meldt, is niets om over te zetten. D draait in plaats van B en C: die zouden de oude scripts nog eens proberen.
+            $stateResult = Get-FirstBootStateResult -Line @($StateLine)
+            $left = Get-DiagnoseRemainingMinute -Session $Session
+            if ($stateResult -eq 'success') {
+                $result.ExperimentGate = 'Geen overlay (experiment D): de staat van de eerste start zegt al result=success, dus er is niets over te zetten en niets opnieuw te starten.'
+            }
+            elseif ($null -ne $left -and $left -lt $script:ExperimentOverlayMinimumMinutes) {
+                $result.ExperimentGate = "Geen overlay (experiment D): de run heeft nog $([int] [math]::Floor([math]::Max(0, $left))) minuten en experiment D heeft er minstens $($script:ExperimentOverlayMinimumMinutes) nodig."
+            }
+            else {
+                $result.ExperimentGate = "postBuild.payloadOverlay staat aan: experiment D draait in plaats van B en C (staat van de eerste start: $(if ($stateResult -eq 'unknown') { 'niet vastgesteld' } else { "result=$stateResult" })), alleen op de test-VM van de run. $($script:OverlayBanner)."
+                try {
+                    $result.Experiments = @(Invoke-ExperimentOverlay -Session $Session -SinceUtc $sinceUtc -Overlay $Overlay)
+                }
+                catch {
+                    $result.ExperimentGate += " Het experiment brak af: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)"
+                }
+            }
         }
         elseif ($stateSignal -eq 'present') {
             $result.ExperimentGate = 'Geen experimenten: state\first-boot.json bestaat, dus de taak draaide en het script schreef zijn staat. De oorzaak staat in de staat en de logboeken hierboven.'
@@ -575,6 +823,64 @@ function ConvertTo-DiagnosePartLine {
     return @($lines)
 }
 
+function ConvertTo-OverlayExperimentLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Experiment
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("**$($Experiment.Id). $($Experiment.Title)** (experiment op de test-VM, die daarna wordt verwijderd), $(Format-Minute -Seconds $Experiment.Seconds) minuten:")
+    $lines.Add('')
+    $lines.Add("**$($script:OverlayBanner).** De test van de versie blijft mislukt, ook als de overlay slaagt.")
+    $lines.Add('')
+    $lines.Add("- Wat de pipeline deed: $($Experiment.Did).")
+    if ($null -ne $Experiment.Package) {
+        $lines.Add("- De scripts: $($Experiment.Package.Files) bestanden, $($Experiment.Package.Bytes) bytes, als gzip en base64 $($Experiment.Package.Length) tekens in $($Experiment.Package.Chunks) stukken.")
+    }
+    if ($null -ne $Experiment.Sent) {
+        $sentText = if ($Experiment.Sent.Ok) {
+            "gelukt in $(Format-Minute -Seconds $Experiment.UploadSeconds) minuten: $($Experiment.Sent.Changed) van $($Experiment.Sent.Files) bestanden zijn nieuw of gewijzigd ($($Experiment.Sent.Bytes) bytes in totaal)"
+        }
+        else {
+            "MISLUKT na $(Format-Minute -Seconds $Experiment.UploadSeconds) minuten"
+        }
+        $lines.Add("- Naar de VM en neergezet: $sentText.")
+        if (@($Experiment.Sent.Lines).Count -gt 0) {
+            $lines.Add('')
+            foreach ($line in @(ConvertTo-DiagnoseBlockLine -Line @($Experiment.Sent.Lines))) { $lines.Add($line) }
+            $lines.Add('')
+        }
+    }
+    foreach ($line in @($Experiment.StartLines)) { $lines.Add("- Uitvoer van het script: $line") }
+    foreach ($note in @($Experiment.Notes)) { $lines.Add("- Let op: $note") }
+    $waited = if ($null -ne $Experiment.WaitSeconds) { Format-Minute -Seconds $Experiment.WaitSeconds } else { '' }
+    $text = switch ($Experiment.Outcome) {
+        'state-appeared' { "state\first-boot.json VERSCHEEN na $waited minuten wachten; de eerste start meldt $(if ($Experiment.StateResult -in 'success', 'failed', 'running') { "result=$($Experiment.StateResult)" } else { 'een resultaat dat niet te lezen is' })" }
+        'state-missing' { "state\first-boot.json verscheen NIET$(if ($waited) { " binnen $waited minuten" } else { '' })" }
+        'task-missing' { 'de taak RISE First Boot bestaat niet, dus er viel niets te starten' }
+        'start-failed' { 'het starten van de taak mislukte' }
+        'run-command-failed' { 'een Run Command mislukte' }
+        'overlay-failed' { 'de scripts zijn niet neergezet, dus er is niets gestart' }
+        'package-failed' { 'het pakket kon niet worden gemaakt, dus er is niets neergezet en niets gestart' }
+        default { "geen uitkomst ($($Experiment.Outcome))" }
+    }
+    $lines.Add("- Wat er verscheen: $text.")
+    if (@($Experiment.StateLines).Count -gt 0) {
+        $lines.Add('- De staat van de eerste start na het wachten:')
+        $lines.Add('')
+        foreach ($line in @(ConvertTo-DiagnoseBlockLine -Line @($Experiment.StateLines | ForEach-Object { ConvertTo-DiagnoseLine -Text $_ }))) { $lines.Add($line) }
+    }
+    $lines.Add('')
+    $lines.Add('Herlezing na dit experiment:')
+    $lines.Add('')
+    foreach ($part in @($Experiment.Rereads)) {
+        foreach ($line in @(ConvertTo-DiagnosePartLine -Part $part)) { $lines.Add($line) }
+    }
+    return @($lines)
+}
+
 function ConvertTo-ExperimentLine {
     [CmdletBinding()]
     param(
@@ -582,6 +888,9 @@ function ConvertTo-ExperimentLine {
         [object] $Experiment
     )
 
+    if ($Experiment.Id -eq 'D') {
+        return @(ConvertTo-OverlayExperimentLine -Experiment $Experiment)
+    }
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("**$($Experiment.Id). $($Experiment.Title)** (experiment op de test-VM, die daarna wordt verwijderd), $(Format-Minute -Seconds $Experiment.Seconds) minuten:")
     $lines.Add('')
@@ -663,6 +972,24 @@ function ConvertTo-DiagnoseSummaryLine {
     $lines.Add('')
     $lines.Add("Duur van de hele diagnose: $(Format-Minute -Seconds $Diagnose.Seconds) minuten.")
     return @($lines)
+}
+
+# Heeft experiment D (de overlay van de payload) op deze test-VM gedraaid? Dan telt de test van de versie nooit als geslaagd.
+function Test-OverlayExperimentRan {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Result
+    )
+
+    if ($null -eq $Result) {
+        return $false
+    }
+    $diagnose = Get-OptionalProperty -InputObject $Result -Name 'Diagnose' -Default $null
+    if ($null -eq $diagnose) {
+        return $false
+    }
+    return (@(@(Get-OptionalProperty -InputObject $diagnose -Name 'Experiments' -Default @()) | Where-Object { $_.Id -eq 'D' }).Count -gt 0)
 }
 
 # Wat de sectie Diagnose eerste start over een test-VM meldt: de volledige diagnose als er een draaide, anders een korte regel (de eerste start

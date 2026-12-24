@@ -260,4 +260,69 @@ Invoke-ImageTest -Name 'Live: Start-FirstBootTask.ps1 start een echte taak (Star
     }
 }
 
+Invoke-ImageTest -Name 'Live: Start-FirstBootTask.ps1 met RiseTaskStopFirst stopt een lopende uitvoering van een echte taak en start de taak opnieuw (FullLanguage en Constrained Language Mode)' -Action {
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-live-stopfirst-' + [guid]::NewGuid().ToString('N'))
+    $taskName = 'RISE-live-test-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+    try {
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        $runs = Join-Path $work 'runs.txt'
+        $runScript = Join-Path $work 'run-long.ps1'
+        # Elke uitvoering van de taak schrijft een regel en blijft dan lang staan: zo draait de taak nog als de pipeline hem opnieuw wil starten.
+        [IO.File]::WriteAllText($runScript, ('Add-Content -LiteralPath ''' + $runs + ''' -Value (''start '' + [guid]::NewGuid().ToString(''N''))' + "`r`n" + 'Start-Sleep -Seconds 600'), (New-Object System.Text.UTF8Encoding($false)))
+        $action = New-ScheduledTaskAction -Execute $windowsPowerShell -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $runScript + '"')
+        $trigger = New-ScheduledTaskTrigger -AtStartup
+        $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal | Out-Null
+
+        $countRuns = { if (Test-Path -LiteralPath $runs) { @(Get-Content -LiteralPath $runs).Count } else { 0 } }
+        $waitForRuns = {
+            param([int] $Expected)
+            $deadline = [datetime]::UtcNow.AddSeconds(90)
+            while ((& $countRuns) -lt $Expected -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Seconds 2 }
+            return (& $countRuns)
+        }
+        Start-ScheduledTask -TaskName $taskName
+        Assert-Equal 1 (& $waitForRuns 1) 'de taak draait (een uitvoering)'
+        Assert-Equal 'Running' ([string] (Get-ScheduledTask -TaskName $taskName).State) 'en blijft lopen'
+
+        # Zonder RiseTaskStopFirst start een taak die al draait niet nog eens (de standaard van de Taakplanner is IgnoreNew); dat is waarom het stoppen nodig is.
+        $plain = @(
+            '$ErrorActionPreference = ''Stop''',
+            ('$RiseTaskName = ''' + $taskName + ''''),
+            ('& ''' + $startScript + '''')
+        ) -join "`n"
+        $control = Invoke-LiveChild -DriverText $plain -Directory $work -TimeoutSeconds 120
+        Assert-Equal 0 $control.ExitCode ("het kindproces slaagt zonder stoppen: " + $control.Error)
+        Start-Sleep -Seconds 8
+        ('METING: zonder RiseTaskStopFirst waren er na het starten van een draaiende taak ' + (& $countRuns) + ' uitvoering(en) (1 betekent: er startte geen tweede)') | Out-Host
+
+        $expected = [int] (& $countRuns)
+        foreach ($mode in 'FullLanguage', 'ConstrainedLanguage') {
+            Assert-Equal 'Running' ([string] (Get-ScheduledTask -TaskName $taskName).State) "$mode : de taak draait nog voor het starten"
+            $driver = @(
+                '$ErrorActionPreference = ''Stop''',
+                ('$RiseTaskName = ''' + $taskName + ''''),
+                '$RiseTaskStopFirst = $true',
+                'if ($env:RISE_TEST_CLM -eq ''1'') { $ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage'' }',
+                ('& ''' + $startScript + '''')
+            ) -join "`n"
+            $child = Invoke-LiveChild -DriverText $driver -Directory $work -ConstrainedLanguage ($mode -eq 'ConstrainedLanguage') -TimeoutSeconds 120
+            Assert-Equal 0 $child.ExitCode ("het kindproces slaagt ($mode): " + $child.Error)
+            $text = [string] $child.Output
+            ('METING: ' + $mode + ' Start-FirstBootTask.ps1 met RiseTaskStopFirst:' + "`n" + $text.Trim()) | Out-Host
+            Assert-True ($text -match ('TAAK ' + [regex]::Escape($taskName) + ' voor het starten: staat Running')) "$mode : de taak draaide nog voor het starten"
+            Assert-True ($text -match 'TAAK draaide nog \(de oude uitvoering\): stoppen gelukt; staat nu ') "$mode : de oude uitvoering is gestopt"
+            Assert-True ($text.Trim().EndsWith('RISE-EXPERIMENT {"ok":true,"started":true}')) "$mode : de resultaatregel"
+            Assert-True ($text -cmatch '\A[\x20-\x7e\r\n]+\z') "$mode : alleen ASCII"
+            $expected++
+            Assert-Equal $expected (& $waitForRuns $expected) "$mode : de taak is opnieuw gestart (een nieuwe uitvoering)"
+        }
+    }
+    finally {
+        try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch { }
+        Remove-LiveTask -Name $taskName
+        if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 Write-TestSummary
