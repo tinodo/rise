@@ -133,6 +133,9 @@ function Set-FakeAz {
         ApplyRefuses = ''
         OverlayUnchanged = @()
         TaskRunningBeforeStart = $false
+        StateNeverUpdates = $false
+        ApplyFailsOnce = $false
+        ApplyFailsAlways = $false
     }
     foreach ($key in $Option.Keys) { $defaults[$key] = $Option[$key] }
     Clear-AzDeploymentValidation
@@ -153,6 +156,7 @@ function Set-FakeAz {
         VmExists = $false
         OverlayChunks = @{}
         ChunkFailedOnce = $false
+        ApplyFailedOnce = $false
         OverlayApplied = $false
         OverlayFiles = @()
         StopFirstUsed = $false
@@ -244,6 +248,11 @@ function Invoke-FakeCommand {
                 $count = [int] $Matches[1]
                 $length = [int] $Matches[2]
                 $sha = $Matches[3]
+                if ($o.ApplyFailsAlways) { return New-Answer -ExitCode 1 -Error "ERROR: (Conflict) Run command extension execution is in progress. Correlation $guid" }
+                if ($o.ApplyFailsOnce -and -not $fake.ApplyFailedOnce) {
+                    $fake.ApplyFailedOnce = $true
+                    return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet'
+                }
                 if ($o.ApplyRefuses) { return New-RunCommandAnswer -StdOut ('RISE-OVERLAY {"ok":false,"reason":"' + $o.ApplyRefuses + '"}') }
                 $parts = [System.Collections.Generic.List[string]]::new()
                 for ($i = 0; $i -lt $count; $i++) {
@@ -282,7 +291,11 @@ function Invoke-FakeCommand {
                 if ($fake.ManualStarted) { $fake.StatePollsAfterManual++ } elseif ($fake.Restarted) { $fake.StatePollsAfterRestart++ }
                 if (Test-FakeStateVisible) {
                     $stateLine = 'result=running failure= attempts=1 pendingReboot=False'
-                    if ($fake.ManualStarted) {
+                    if ($fake.ManualStarted -and $o.StateNeverUpdates) {
+                        # De nieuwe uitvoering schrijft niets: de staat blijft die van de vorige poging.
+                        $stateLine = $o.ExistingStateLine
+                    }
+                    elseif ($fake.ManualStarted) {
                         if ($o.FinalStateLine -and $fake.StatePollsAfterManual -gt ([int] $o.PollsBeforeAppearing + [int] $o.RunningPolls)) { $stateLine = $o.FinalStateLine }
                     }
                     elseif ($o.StateAlreadyPresent -and $o.ExistingStateLine) { $stateLine = $o.ExistingStateLine }
@@ -714,6 +727,23 @@ try {
         $reading = @($diagnose.Reading) -join ' '
         Assert-True ($reading -match 'dit is de volgende fout' -and $reading.Contains($banner)) 'de lezing noemt de volgende fout en het kader'
         Assert-True (-not $result.Passed) 'geen geslaagde test'
+        Assert-True (@($d.StateBefore).Count -eq 1 -and $d.StateBefore[0] -match 'result=failed failure=entra-join-timeout attempts=1') 'de staat voor het starten staat in het resultaat'
+        Assert-True (($result.DiagnoseLines -join "`n") -match 'De staat van de eerste start voor het starten \(het aantal pogingen laat zien of een staat daarna nieuw is\): result=failed failure=entra-join-timeout attempts=1') 'en in de samenvatting'
+        Assert-True ($script:Fake.StatePollsAfterManual -ge 3) 'de staat van de vorige poging (attempts=1, ook result=running) telde niet als nieuw: er is doorgewacht tot attempts=2'
+
+        # De nieuwe uitvoering schrijft zijn staat niet (de taak start niet of het script stierf eerder): de staat blijft die van de vorige poging en telt niet als bewijs.
+        Set-FakeAz -Option @{ StateAlreadyPresent = $true; ExistingStateLine = 'result=failed failure=entra-join-timeout attempts=1 pendingReboot=False'; StateNeverUpdates = $true }
+        $context = New-HookContext -Name 'o2f' -Experiments -Overlay
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        $diagnose = $result.Results[0].Diagnose
+        $d = $diagnose.Experiments[0]
+        Assert-True ($d.Outcome -eq 'state-stale' -and $d.WaitSeconds -ge 570) "de staat is niet bijgewerkt ($($d.Outcome), $($d.WaitSeconds) seconden)"
+        Assert-Equal '12,5,2,3' ((@($d.Rereads) | ForEach-Object { $_.Number }) -join ',') 'met deel 3 erbij, zoals bij een ontbrekende staat'
+        $reading = @($diagnose.Reading) -join ' '
+        Assert-True ($reading -match 'NIET bijgewerkt \(nog hetzelfde aantal pogingen als voor het starten\)' -and $reading -match 'bewijst niets over deze scripts' -and $reading.Contains($banner)) 'de lezing zegt dat de oude staat niets bewijst'
+        Assert-True ($reading -notmatch 'dit is de volgende fout') 'en noemt de oude fout niet als nieuwe'
+        Assert-True (($result.DiagnoseLines -join "`n") -match 'state\\first-boot\.json bestond al en is NIET bijgewerkt binnen \d+\.\d minuten') 'de samenvatting'
+        Assert-True (-not $result.Passed) 'geen geslaagde test'
 
         # De eerste start is na tien minuten nog bezig: de staat bestaat, maar het resultaat is running.
         Set-FakeAz -Option @{ StateAppearsAfterManual = $true; PollsBeforeAppearing = 1 }
@@ -770,6 +800,21 @@ try {
         Assert-True (-not $script:Fake.OverlayApplied) 'en niets is neergezet'
         Assert-True (($d.Notes -join ' ') -match 'stuk 1 van \d+: de Run Command mislukte' -and ($d.Notes -join ' ') -match 'na 3 pogingen') 'de melding noemt het stuk en de pogingen'
         Assert-True ((($d.Notes -join ' ') + ($d.Sent.Detail)) -notmatch $guid) 'zonder ID uit de foutmelding'
+        Assert-True ($d.UploadSeconds -ge 30) "tussen de pogingen is gewacht (twee keer 15 seconden; het versturen duurde $($d.UploadSeconds) seconden)"
+
+        # Het neerzetten zelf: een Run Command die een keer mislukt, wordt opnieuw geprobeerd; een die blijft mislukken stopt het experiment zonder te starten.
+        Set-FakeAz -Option @{ ApplyFailsOnce = $true; StateAppearsAfterManual = $true; PollsBeforeAppearing = 1; FinalStateLine = 'result=success failure= attempts=1 pendingReboot=True' }
+        $context = New-HookContext -Name 'o3e' -Experiments -Overlay
+        $d = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value.Results[0].Diagnose.Experiments[0]
+        Assert-Equal 2 @($script:Fake.ScriptTexts | Where-Object { $_ -match '(?s)\A\$RiseOverlayChunks = ' }).Count 'twee pogingen voor het neerzetten'
+        Assert-True ($d.Sent.Ok -and $d.Outcome -eq 'state-appeared') 'de tweede poging slaagt en de rest loopt door'
+        Set-FakeAz -Option @{ ApplyFailsAlways = $true }
+        $context = New-HookContext -Name 'o3f' -Experiments -Overlay
+        $d = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value.Results[0].Diagnose.Experiments[0]
+        Assert-Equal 3 @($script:Fake.ScriptTexts | Where-Object { $_ -match '(?s)\A\$RiseOverlayChunks = ' }).Count 'drie pogingen voor het neerzetten'
+        Assert-Equal 'overlay-failed' $d.Outcome 'dan stopt het experiment'
+        Assert-True (($d.Notes -join ' ') -match 'de Run Command mislukte' -and ($d.Notes -join ' ') -match 'na 3 pogingen' -and ($d.Notes -join ' ') -notmatch $guid) 'met de melding, zonder ID'
+        Assert-Equal 0 @($script:Fake.ScriptTexts | Where-Object { $_ -match 'RISE-EXPERIMENT' }).Count 'de taak is niet gestart'
 
         # Een stuk dat een keer mislukt: de tweede poging slaagt en de rest loopt door.
         Set-FakeAz -Option @{ ChunkFailsOnce = $true; StateAppearsAfterManual = $true; PollsBeforeAppearing = 1; FinalStateLine = 'result=success failure= attempts=1 pendingReboot=True' }
