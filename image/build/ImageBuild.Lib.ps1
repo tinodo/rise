@@ -1838,6 +1838,7 @@ function Get-PostBuildSettings {
         VmSize = [string] (Get-OptionalProperty -InputObject $section -Name 'vmSize' -Default 'Standard_D4s_v5')
         FirstBootTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $section -Name 'firstBootTimeoutMinutes' -Default 30)
         EntraJoin = (Get-OptionalProperty -InputObject $section -Name 'entraJoin' -Default $true) -ne $false
+        PayloadOverlay = (Get-OptionalProperty -InputObject $section -Name 'payloadOverlay' -Default $false) -eq $true
         StartPage = [string] (Get-OptionalProperty -InputObject $section -Name 'startPage' -Default '')
         AllowedLocalUsers = @(@(Get-OptionalProperty -InputObject $section -Name 'allowedLocalUsers' -Default @()) | Where-Object { $_ } | ForEach-Object { [string] $_ })
     }

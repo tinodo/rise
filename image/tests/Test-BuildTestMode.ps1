@@ -128,7 +128,7 @@ function Invoke-PostBuildTests {
         $Context.TestVmSink.Add(@{ Size = 'Standard_D4s_v5'; Minutes = [double] 30; NetworkMinutes = [double] 30; Region = 'westeurope'; Gallery = 'rise_exam_primary' })
         $script:Fake.Vms.Add("vm-risetest-$i")
     }
-    return [pscustomobject]@{ Passed = [bool] $hook.Passed; TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = @(); DiagnoseLines = @($hook.DiagnoseLines) }
+    return [pscustomobject]@{ Passed = [bool] $hook.Passed; TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines) }
 }
 
 function Invoke-Capture {
@@ -351,6 +351,70 @@ try {
         $modeText = $mode -join "`n"
         Assert-True ($modeText -match '\| Resultaat \| mislukt \|' -and $modeText -notmatch '### Tests na de build' -and $modeText -notmatch '### Diagnose eerste start') 'mode test: zonder regels geen secties'
         Assert-True ($modeText -match 'De versie is niet gelezen: de run stopte voor het lezen') 'en met de uitleg dat de versie niet is gelezen'
+    }
+
+    Invoke-ImageTest -Name 'Mode test met postBuild.payloadOverlay: de teststap krijgt de bestanden van het manifest en de commit, een gewone configuratie krijgt niets, en de samenvatting noemt de overlay' -Action {
+        $overlayConfig = 'image/config/rise-smoke-test-overlay.json'
+        $banner = 'experiment: payload uit de repository over het image gezet; dit bewijst de scripts, NIET het image'
+        $plain = Invoke-ModeRun -Name 'o0'
+        Assert-Equal '' $plain.Error "een gewone configuratie slaagt (fout: '$($plain.Error)')"
+        Assert-True ($null -eq $script:HookContext.PayloadOverlay) 'een gewone configuratie: de teststap krijgt geen bestanden voor de overlay'
+        Assert-True ($plain.Summary -notmatch 'Payload-overlay') 'en de samenvatting noemt de overlay niet'
+
+        $run = Invoke-ModeRun -Name 'o1' -Config $overlayConfig
+        Assert-Equal '' $run.Error "met de overlay-configuratie slaagt de run als de teststap slaagt (fout: '$($run.Error)')"
+        $given = $script:HookContext.PayloadOverlay
+        Assert-True ($null -ne $given) 'de teststap krijgt de bestanden voor de overlay'
+        Assert-Equal $sha $given.CommitSha 'van de gecheckte commit'
+        Assert-Equal (Get-RepositoryRoot) $given.RepositoryRoot 'uit de gecheckte repository'
+        Assert-Equal 1 @($given.Files | Where-Object { $_.target -eq 'C:\RISE\bin\first-boot.ps1' -and $_.class -eq 'runtime' -and $_.sha256 -match '^[0-9a-f]{64}$' }).Count 'met de records van het manifest (first-boot.ps1, runtime, SHA-256)'
+        Assert-True ($script:HookContext.Experiments -eq $true) 'in mode test, met de experimenten'
+        Assert-Equal 'rise_exam_primary' $script:HookContext.Versions[0].Gallery 'nog steeds alleen een bestaande versie'
+        Assert-True ($run.Output -match 'postBuild\.payloadOverlay staat aan: komt de eerste start van de test-VM niet klaar') 'het log meldt dat de overlay aan staat'
+        Assert-True ($run.Summary -match '\| Payload-overlay \| aan in deze configuratie \(postBuild\.payloadOverlay\), niet toegepast: de eerste start van de test-VM slaagde') 'de samenvatting: aan, niet toegepast'
+        Assert-True ($run.Summary.Contains($banner) -and $run.Summary -match 'De test van de versie telt dan nooit als geslaagd') 'met het kader'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'sig image-version create', 'sig image-version update', 'sig image-version delete', 'vm create', 'deployment group create' }).Count 'nog steeds niets gebouwd en niets in de galleries gewijzigd'
+
+        # De teststap meldt dat de overlay draaide: de samenvatting zegt toegepast, en de run mislukt omdat de test mislukt is.
+        $overlayRan = [pscustomobject]@{ Diagnose = [pscustomobject]@{ Experiments = @([pscustomobject]@{ Id = 'D' }) } }
+        $hook = @{ Passed = $false; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT'); DiagnoseLines = @('#### Test-VM 1 (gallery rise_exam_primary, regio westeurope)'); Vms = 1; Results = @($overlayRan) }
+        $applied = Invoke-ModeRun -Name 'o2' -Config $overlayConfig -Option @{ Hook = $hook }
+        Assert-True ($applied.Error -match 'De tests van versie 2026\.12\.1 zijn niet geslaagd') 'de run mislukt'
+        Assert-True ($applied.Summary -match '\| Resultaat \| mislukt \|') 'de samenvatting zegt mislukt'
+        Assert-True ($applied.Summary -match '\| Payload-overlay \| aan in deze configuratie \(postBuild\.payloadOverlay\), toegepast: de eerste start van een test-VM kwam niet klaar, dus de scripts van deze commit zijn over het image gezet') 'en dat de overlay is toegepast'
+        Assert-True ($applied.Summary.Contains($banner)) 'met het kader'
+    }
+
+    Invoke-ImageTest -Name 'Configuratie: postBuild.payloadOverlay staat alleen in rise-smoke-test-overlay.json (een kopie van rise-smoke-test.json) en alleen mode test accepteert die configuratie' -Action {
+        $overlayConfig = 'image/config/rise-smoke-test-overlay.json'
+        $withOverlay = @(Get-ChildItem -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config') -Filter '*.json' -File | Where-Object {
+                $json = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+                $postBuild = Get-OptionalProperty -InputObject $json -Name 'postBuild'
+                (Get-OptionalProperty -InputObject $postBuild -Name 'payloadOverlay' -Default $false) -eq $true
+            } | ForEach-Object { $_.Name })
+        Assert-Equal 'rise-smoke-test-overlay.json' ($withOverlay -join ',') 'alleen de eigen configuratie vraagt de overlay, nooit een gewone'
+        $base = Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config\rise-smoke-test.json') -Raw | ConvertFrom-Json
+        $copy = Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) $overlayConfig) -Raw | ConvertFrom-Json
+        foreach ($document in $base, $copy) {
+            $document.postBuild.PSObject.Properties.Remove('firstBootTimeoutMinutes')
+            $document.postBuild.PSObject.Properties.Remove('payloadOverlay')
+        }
+        Assert-Equal ($base | ConvertTo-Json -Depth 20) ($copy | ConvertTo-Json -Depth 20) 'verder is het rise-smoke-test.json'
+        $settings = Get-PostBuildSettings -Config (Read-ImageConfig -Path $overlayConfig -CheckPacks)
+        Assert-True ($settings.PayloadOverlay -and $settings.Enabled -and $settings.FirstBootTimeoutMinutes -eq 5) 'de instellingen: overlay aan, een korte eerste start'
+        Assert-True (-not (Get-PostBuildSettings -Config (Read-ImageConfig -Path $testConfig -CheckPacks)).PayloadOverlay) 'de gewone rooktest heeft hem niet'
+
+        # De offline controle: mode test laat hem door, een build en een controle weigeren hem voordat er iets gebeurt.
+        $ok = Invoke-ModeRun -Name 'p6' -Config $overlayConfig -PreflightOnly
+        Assert-Equal '' $ok.Error "mode test laat hem door (fout: '$($ok.Error)')"
+        Assert-True ($ok.Output -match 'De controles zonder Azure zijn geslaagd') 'de offline controle slaagt'
+        Assert-Equal 0 $script:Calls.Count 'en vraagt niets aan Azure'
+        foreach ($mode in 'build', 'check') {
+            $context = New-ModeContext -Name "p7$mode" -Mode $mode -Version '' -Config $overlayConfig
+            $refused = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context -Mode $mode -PreflightOnly }
+            Assert-True ($refused.Error -match 'postBuild\.payloadOverlay staat aan, maar dat is alleen voor mode test') "mode $mode weigert de overlay (fout: '$($refused.Error)')"
+            Assert-True ($refused.Error -match 'bewijst de scripts, niet het image') "mode ${mode}: met de reden"
+        }
     }
 
     Invoke-ImageTest -Name 'Context: de stap van mode test heeft een eigen tijdslimiet en de versie en mode zitten in de context' -Action {

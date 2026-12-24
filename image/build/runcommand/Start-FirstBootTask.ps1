@@ -4,9 +4,13 @@
 # alleen op de test-VM van de run; die VM wordt daarna verwijderd. Het script gebruikt alleen cmdlets en gewone operators (Constrained
 # Language Mode), valt terug op schtasks.exe en meldt kort wat er gebeurde, zonder ID's. De laatste regel is
 # RISE-EXPERIMENT {"ok":true,"started":true} of RISE-EXPERIMENT {"ok":false,"reason":"task-missing"} of ...{"reason":"start-failed"}.
+# Met $RiseTaskStopFirst = $true (experiment D, de overlay van de payload) stopt het script eerst een uitvoering die nog loopt: een taak die al draait
+# start niet nog eens, en dan zou de oude uitvoering met de oude scripts doorlopen en lijken te bewijzen wat de nieuwe scripts doen.
 $ErrorActionPreference = 'Continue'
 $name = 'RISE First Boot'
 if (Test-Path variable:RiseTaskName) { $name = [string] $RiseTaskName }
+$stopFirst = $false
+if (Test-Path variable:RiseTaskStopFirst) { $stopFirst = [bool] $RiseTaskStopFirst }
 
 function Get-TaskStateText {
     param([string] $TaskName)
@@ -39,6 +43,17 @@ if (-not $before.Found) {
 }
 else {
     Write-Output ('TAAK ' + $name + ' voor het starten: staat ' + $before.State + '; laatste resultaat ' + $before.Result)
+    if ($stopFirst -and $before.State -eq 'Running') {
+        $stopped = $false
+        try { Stop-ScheduledTask -TaskName $name -ErrorAction Stop; $stopped = $true } catch { $stopped = $false }
+        if (-not $stopped) {
+            $null = @(& schtasks.exe /end /tn $name 2>&1)
+            if ($LASTEXITCODE -eq 0) { $stopped = $true }
+        }
+        Start-Sleep -Seconds 3
+        $middle = Get-TaskStateText -TaskName $name
+        Write-Output ('TAAK draaide nog (de oude uitvoering): stoppen ' + $(if ($stopped) { 'gelukt' } else { 'MISLUKT' }) + '; staat nu ' + $middle.State)
+    }
     $started = $false
     $problem = ''
     try { Start-ScheduledTask -TaskName $name -ErrorAction Stop; $started = $true; Write-Output 'Start-ScheduledTask: gelukt' }

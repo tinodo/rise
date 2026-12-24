@@ -122,6 +122,8 @@ function Invoke-ImageTestExisting {
         TestVms = @()
         TestLines = @()
         DiagnoseLines = @()
+        PayloadOverlay = $false
+        OverlayApplied = $false
         Warnings = @()
         Activity = $null
         DurationMinutes = 0.0
@@ -135,6 +137,13 @@ function Invoke-ImageTestExisting {
         Assert-ImageTestConfig -Config $config
         Assert-AzResourceProviderRegistered -Namespace @(Get-RequiredResourceProvider -Method 'vm')
         $settings = Get-PostBuildSettings -Config $config
+        $facts.PayloadOverlay = [bool] $settings.PayloadOverlay
+        # Experiment D (alleen in deze mode en alleen met postBuild.payloadOverlay in een eigen configuratie): de bestanden van het manifest van deze commit.
+        # De diagnose gebruikt ze pas als de eerste start van een test-VM niet klaar komt.
+        $overlay = $null
+        if ($settings.PayloadOverlay) {
+            $overlay = [pscustomobject]@{ RepositoryRoot = $Context.RepositoryRoot; Files = @($Preflight.Manifest.Files); CommitSha = [string] $Context.CommitSha }
+        }
         $plans = @(Get-TestVmPlan -Config $config -Settings $settings -RunId ([string] $Context.RunId) -RunAttempt $Context.RunAttempt)
         # Geen build-VM in deze run: alleen de test-VM's tellen mee voor de grens van een proef.
         [void] (Assert-VmBudget -TestVmCount $plans.Count -BuildVmCount 0)
@@ -170,9 +179,11 @@ function Invoke-ImageTestExisting {
                 Sleep = $Context.Sleep
                 Clock = $Context.Clock
                 Experiments = $true
+                PayloadOverlay = $overlay
             })
         $facts.TestLines = @(Get-OptionalProperty -InputObject $hook -Name 'Lines' -Default @())
         $facts.DiagnoseLines = @(Get-OptionalProperty -InputObject $hook -Name 'DiagnoseLines' -Default @())
+        $facts.OverlayApplied = @(@(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @()) | Where-Object { Test-OverlayExperimentRan -Result $_ }).Count -gt 0
         if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
             throw "De tests van versie $version zijn niet geslaagd."
         }
@@ -220,6 +231,15 @@ function New-TestModeSummaryLine {
     $lines.Add('| Modus | test: alleen lezen en testen van een bestaande versie; geen bouw-VM, geen nieuwe versie en geen wijziging in de galleries |')
     $lines.Add("| Configuratie | $($Facts.Config) |")
     $lines.Add("| Versie | $($Facts.Version) |")
+    if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'PayloadOverlay' -Default $false)) {
+        $applied = if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'OverlayApplied' -Default $false)) {
+            'toegepast: de eerste start van een test-VM kwam niet klaar, dus de scripts van deze commit zijn over het image gezet (zie "Diagnose eerste start")'
+        }
+        else {
+            'niet toegepast: de eerste start van de test-VM slaagde, of de VM bereikte hem niet, of de diagnose kon niet draaien'
+        }
+        $lines.Add("| Payload-overlay | aan in deze configuratie (postBuild.payloadOverlay), $applied. $($script:OverlayBanner). De test van de versie telt dan nooit als geslaagd. |")
+    }
     $lines.Add("| Duur van de run | $([math]::Round([double] $Facts.DurationMinutes, 1)) minuten |")
     if ($Facts.Error) {
         $lines.Add("| Fout | $($Facts.Error) |")
