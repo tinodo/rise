@@ -210,6 +210,20 @@ function New-EndStateFakeText {
     return (($raw + ('RISE-ENDSTATE ' + ($values | ConvertTo-Json -Compress))) -join "`n")
 }
 
+# De uitvoer van Read-AppControlLayers.ps1 zoals de VM hem geeft, per deel, met lege gegevens (geen poging in het plan, geen logboek van de aanvalstest).
+function New-LayersFakeText {
+    param([string] $Part)
+    $json = switch ($Part) {
+        'acceptance' { '{"ok":true,"part":"acceptance","plan":0,"log":0,"attempts":0,"limited":false}' }
+        'state' { '{"ok":true,"part":"state","appid":"Running","collections":0,"enforced":0,"audit":0,"fingerprint":"unknown","citool":0,"limited":false}' }
+        'wdac' { '{"ok":true,"part":"wdac","logsize":-1,"maxsize":-1,"records":-1,"oldest":-1,"usermode":-1,"events3099":-1,"read":0,"window":0,"capped":false,"limited":false}' }
+        'defender' { '{"ok":true,"part":"defender","realtime":"unknown","asr":-1,"read":0,"window":0,"capped":false,"limited":false}' }
+        'acceptance-log' { '{"ok":true,"part":"acceptance-log","state":"missing","length":0,"sha256":"","lines":0,"clipped":false,"limited":false}' }
+        default { ('{"ok":true,"part":"' + $Part + '","logs":0,"read":0,"window":0,"capped":false,"limited":false}') }
+    }
+    return (@("LAGEN begin $Part", ('RISE-LAYERS ' + $json)) -join "`n")
+}
+
 # Een stateful nep van Azure voor een test-VM. De opties staan in $script:VmFake.Options.
 function Set-FakeAz {
     param([Parameter(Mandatory)] [hashtable] $Options)
@@ -237,6 +251,7 @@ function Set-FakeAz {
         EntraJoin = @()
         EntraLog = $null
         EndState = $null
+        Layers = $null
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -262,6 +277,8 @@ function Set-FakeAz {
         FirewallReads = 0
         EndStateReads = 0
         EndStateScripts = [System.Collections.Generic.List[string]]::new()
+        LayersReads = 0
+        LayersParts = [System.Collections.Generic.List[string]]::new()
         ReplicationCalls = 0
         AgentPolls = 0
         ProbeIndex = 0
@@ -429,6 +446,18 @@ function Invoke-VmFakeCommand {
                     return New-RunCommandAnswer -StdOut $endState
                 }
                 return New-RunCommandAnswer -StdOut (New-EndStateFakeText -Fields $(if ($null -ne $endState) { $endState } else { @{} }))
+            }
+            if ($text -match '(?m)^# Read-AppControlLayers\.ps1 - ') {
+                # De echte uitvoer van het script is getest in Test-BuildLayersScript.vm.ps1 en Test-BuildLayers.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm (zonder logboek van de aanvalstest).
+                $fake.LayersReads++
+                $layersPart = [regex]::Match($text, "(?m)^\`$RiseLayersPart = '([a-z-]+)'").Groups[1].Value
+                $fake.LayersParts.Add($layersPart)
+                $layers = $options.Layers
+                if ($layers -is [string]) {
+                    if ($layers -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                    return New-RunCommandAnswer -StdOut $layers
+                }
+                return New-RunCommandAnswer -StdOut (New-LayersFakeText -Part $layersPart)
             }
             if ($text -match 'RISE-HYGIENE') {
                 $hygiene = $options.Hygiene
@@ -1124,18 +1153,19 @@ try {
         Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
         Assert-True (-not $script:VmFake.VmExists) 'en bestaat niet meer'
         $all = $script:VmFake.ScriptTexts
-        Assert-True ($all[$all.Count - 1] -match '(?m)^# Read-EndState\.ps1 - ') 'de eindstand is de laatste Run Command-aanroep, na de aanvalstest'
-        Assert-True ($all[$all.Count - 2] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'daarvoor het laatste stuk van de aanvalstest'
+        Assert-True ($all[$all.Count - 1] -match '(?m)^# Read-EndState\.ps1 - ') 'de eindstand is de laatste Run Command-aanroep, na de aanvalstest en na de lagen'
+        Assert-True (@(2..9 | Where-Object { $all[$all.Count - $_] -match '(?m)^# Read-AppControlLayers\.ps1 - ' }).Count -eq 8) 'daarvoor de acht delen van Welke laag deed wat'
+        Assert-True ($all[$all.Count - 10] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'daarvoor het laatste stuk van de aanvalstest'
         Assert-Equal 1 $script:VmFake.EndStateReads 'de eindstand is een keer gelezen'
         Assert-Equal 1 $script:VmFake.AcceptanceRuns 'de aanvalstest draaide een keer (Run-Acceptance.ps1, met -Apply)'
         Assert-True ($script:VmFake.AcceptanceChunkReads -ge 1) 'en het resultaat is in stukken gelezen'
         Assert-Equal 1 $script:VmFake.FirewallReads 'de firewall van de eerste start is een keer gelezen'
 
         $texts = @($script:VmFake.ScriptTexts | ForEach-Object { $_.Trim() })
-        $clmSafe = 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState)\.ps1 - '
+        $clmSafe = 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState|Read-AppControlLayers)\.ps1 - '
         $outsiders = @($texts | Where-Object { $_ -ne 'C:\RISE\probe.ps1' -and $_ -notmatch $clmSafe })
-        Assert-Equal 0 $outsiders.Count "in de gehandhaafde ronde draait alleen wat in het image staat, op de scripts na die voor Constrained Language Mode zijn geschreven (de controle van het image, de aanvalstest met haar stukken, het lezen van de firewall en de eindstand): $(@($outsiders | ForEach-Object { $_.Substring(0, [math]::Min(60, $_.Length)) }) -join ' | ')"
-        foreach ($name in 'Run-Acceptance', 'Read-AcceptanceChunk', 'Read-FirstBootFirewall', 'Read-EndState') {
+        Assert-Equal 0 $outsiders.Count "in de gehandhaafde ronde draait alleen wat in het image staat, op de scripts na die voor Constrained Language Mode zijn geschreven (de controle van het image, de aanvalstest met haar stukken, het lezen van de firewall, de lagen en de eindstand): $(@($outsiders | ForEach-Object { $_.Substring(0, [math]::Min(60, $_.Length)) }) -join ' | ')"
+        foreach ($name in 'Run-Acceptance', 'Read-AcceptanceChunk', 'Read-FirstBootFirewall', 'Read-EndState', 'Read-AppControlLayers') {
             $own = @($texts | Where-Object { $_ -match "(?m)^# $name\.ps1 - " })
             Assert-True ($own.Count -ge 1 -and @($own | Where-Object { $_ -match '\[(?!regex\]|string\])[A-Za-z.]+\]::' }).Count -eq 0) "$name.ps1 gebruikt alleen [regex] en [string] als .NET-aanroep (Constrained Language Mode)"
         }
@@ -1169,7 +1199,7 @@ try {
         Assert-True ($text -match 'Op te ruimen in Entra: computernaam van de VM rt34567890a1i1; AzureAdJoined was YES: er staat een apparaat met deze naam in Entra') 'de vaste regel Op te ruimen in Entra met de computernaam en het apparaat dat achterblijft'
         Assert-True ($text -notmatch 'Computernaam van de VM:') 'de oude benaming is weg'
         Assert-True ($text -match 'Meetpunt tijd tot ready.*met een herstart') 'het meetpunt voor de tijd tot ready'
-        Assert-True ($text -match 'Duur per stap: replicatie .* vm-maken .* vm-agent .* entra-extensie .* entra-join .* eerste-start .* herstart .* na-herstart .* aanvalstest .* eindstand .* verwijderen') 'de duur van elke stap, met de eindstand na de aanvalstest'
+        Assert-True ($text -match 'Duur per stap: replicatie .* vm-maken .* vm-agent .* entra-extensie .* entra-join .* eerste-start .* herstart .* na-herstart .* aanvalstest .* lagen .* eindstand .* verwijderen') 'de duur van elke stap, met de lagen en de eindstand na de aanvalstest'
         Assert-True ($text -match 'Eindstand na de aanvalstest: agent aan het einde: gezond; blokkades NIET gemeten \(de controle op mislukte verbindingen stond niet aan\); \d+ van \d+ Run Commands slaagden na het dichtzetten van de firewall; zie de sectie ''Geblokkeerd in de eindstand''') 'de regel van de test-VM over de eindstand'
         $end = $result.EndStateLines -join "`n"
         Assert-True ($end -match '(?m)^- agent aan het einde: gezond\.') 'de vaste regel: agent aan het einde: gezond'
@@ -1584,7 +1614,7 @@ try {
         Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
     }
 
-    Invoke-ImageTest -Name 'Audit: er blokkeert niets; de redenen en de niet geblokkeerde aanvallen worden gemeld en het bewijs wordt verzameld vóór de aanvalstest' -Action {
+    Invoke-ImageTest -Name 'Audit: de redenen en de niet geblokkeerde aanvallen worden gemeld zonder te beweren dat audit niets blokkeert, de uitkomst is geslaagd (auditversie), de lagen worden gelezen en het bewijs wordt verzameld vóór de aanvalstest' -Action {
         $xml = New-EventsXml -Count 120
         $fixture = New-EvidenceFixture -Xml $xml -Read 120 -Kept 120
         Assert-True ($fixture.Length -gt 3000) 'het bewijs is groter dan een stuk'
@@ -1604,7 +1634,19 @@ try {
         Assert-True ($text.Contains('Redenen van de probe die bij de modus horen (appcontrol-allow-not-enforced, appcontrol-deny-not-enforced): audit: niet gehandhaafd, zoals gevraagd (appControl.mode is audit); dat is verwacht en geen fout.')) 'en dat die twee redenen in audit verwacht zijn'
         Assert-Equal 0 @($result.Results[0].Warnings | Where-Object { $_ -match 'niet uit de modus volgen' }).Count 'zonder waarschuwing voor die twee'
         Assert-True ($text -match 'afwijkend \(niet zoals verwacht\): cmd, powershell, exe-temp') 'de aanvallen die niet geblokkeerd werden'
-        Assert-True ($text -match 'blokkeert niets: de afwijkende pogingen zijn hier het verwachte resultaat') 'de uitleg dat dat in audit hoort'
+        Assert-True ($text.Contains('Auditronde (appControl.mode audit): de modus geldt voor App Control (WDAC). Dat AppLocker dan ook niets blokkeert, is NIET vastgesteld')) 'de uitleg: audit geldt voor App Control en dat AppLocker niets blokkeert is niet vastgesteld'
+        Assert-True ($text -notmatch 'In de auditronde blokkeert niets|verwachte resultaat en geen fout\.$') 'de aanname dat audit niets blokkeert staat er niet meer'
+        Assert-True ($text.Contains("Uitkomst van de tests na de build: geslaagd (auditversie)") -and $text.Contains('- AUDITVERSIE: applicatiecontrole staat in audit; deze versie is nooit bruikbaar voor een examen')) 'de uitkomst zegt geslaagd (auditversie) en de waarschuwing staat erbij'
+        Assert-True ($text.Contains("Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): 8 van 8 delen gelezen; zie de sectie 'Welke laag deed wat' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
+        Assert-Equal 'acceptance,state,events-exe,events-script,events-rules,wdac,defender,acceptance-log' ($script:VmFake.LayersParts -join ',') 'de acht delen zijn gelezen, het logboek als laatste'
+        $layersIndex = -1; $acceptanceRunIndex = -1; $endStateIndex = -1
+        for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Read-AppControlLayers\.ps1 - ' -and $layersIndex -lt 0) { $layersIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-Acceptance\.ps1 - ') { $acceptanceRunIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Read-EndState\.ps1 - ') { $endStateIndex = $i }
+        }
+        Assert-True ($acceptanceRunIndex -ge 0 -and $layersIndex -gt $acceptanceRunIndex -and $endStateIndex -gt $layersIndex) 'de lagen worden gelezen na de aanvalstest en voor de eindstand, in dezelfde run'
+        Assert-True ((@($result.LayersLines) -join "`n").Contains('##### De pogingen van de aanvalstest')) 'de sectie Welke laag deed wat is van deze test-VM'
         Assert-True ($text -match 'Bewijs voor de ondertekenaars: 120 gebeurtenissen gelezen, 120 bewaard in \d+ stukken van hoogstens 3000 tekens; alleen in de werkmap van de run, nooit als artifact') 'het bewijs'
         Assert-True ($text -match 'tool image/tools/Get-AppControlAuditSigners\.ps1 bestaat niet in deze versie|kandidaat-ondertekenaars') 'de lijst met kandidaten, of de melding dat de tool er niet is'
 
@@ -1836,7 +1878,7 @@ try {
         Assert-Equal 2 $script:VmFake.Deleted 'beide zijn verwijderd'
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'Test-VM 2 \(gallery rise_exam_standby, regio swedencentral\): GESLAAGD') 'de tweede VM in de samenvatting'
-        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -ne 'C:\RISE\probe.ps1' -and $_ -notmatch 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState)\.ps1 - ' }).Count 'alleen scripts uit het image, op de scripts na die voor Constrained Language Mode zijn geschreven'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -ne 'C:\RISE\probe.ps1' -and $_ -notmatch 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState|Read-AppControlLayers)\.ps1 - ' }).Count 'alleen scripts uit het image, op de scripts na die voor Constrained Language Mode zijn geschreven'
     }
 
     Invoke-ImageTest -Name 'Meer galleries: mislukt de eerste VM, dan wordt de tweede toch getest en blijft de run rood' -Action {

@@ -1822,6 +1822,10 @@ function New-ImageBuildParameters {
 # --- De teststap na de build (sectie postBuild van de configuratie) ---
 
 # De sectie appControl komt van een andere bijdrage. Staat ze er niet, dan geldt audit.
+# Een build of test met appControl.mode audit levert nooit een bruikbaar examenimage: de applicatiecontrole (App Control) staat dan in audit. De samenvatting zegt dat vlak onder 'Resultaat' en de uitkomst van de
+# tests heet dan 'geslaagd (auditversie)', zodat niemand een geslaagde auditversie voor een geaccepteerde versie aanziet.
+$script:AuditVersionBanner = 'AUDITVERSIE: applicatiecontrole staat in audit; deze versie is nooit bruikbaar voor een examen'
+
 function Get-AppControlMode {
     [CmdletBinding()]
     param(
@@ -1838,6 +1842,22 @@ function Get-AppControlMode {
         throw "appControl.mode is audit of enforced, niet '$mode'."
     }
     return [pscustomobject]@{ Mode = [string] $mode; FromConfig = $true }
+}
+
+# Is de applicatiecontrole van deze configuratie een audit? Dan is elke versie die ermee gebouwd of getest wordt een auditversie: nooit bruikbaar voor een examen (AuditVersionBanner). Gooit niet.
+function Test-AuditVersion {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Config
+    )
+
+    try {
+        return ((Get-AppControlMode -Config $Config).Mode -eq 'audit')
+    }
+    catch {
+        return $false
+    }
 }
 
 function Get-PostBuildSettings {

@@ -76,6 +76,8 @@ function Invoke-TestVmCycle {
         SafetyNet = $null
         Firewall = $null
         EndState = $null
+        Layers = $null
+        AppControlMode = $Mode
         Overlay = $null
         Reach = $null
     }
@@ -335,6 +337,14 @@ function Invoke-TestVmCycle {
             $problems.Add("Detail van de aanvalstest: $($acceptance.Problem)")
         }
 
+        # Welke laag van de applicatiecontrole wat deed (AppControlLayers.Lib.ps1, runcommand\Read-AppControlLayers.ps1): alleen lezen, direct na de aanvalstest, in dezelfde run en op dezelfde VM, zodat de tijden kloppen.
+        # Het toont per poging wat het plan en het logboek van de aanvalstest zeggen, de staat van AppLocker (de dienst, het effectieve beleid per collectie, de vingerafdruk), de AppLocker-gebeurtenissen en CiTool.
+        # De stap gooit nooit een fout en maakt de test niet mislukt: een deel dat niet te lezen is, is een waarschuwing en NIET gemeten. Is de agent onbereikbaar, dan slaat ze de overige delen over.
+        $result.Stage = 'lagen'
+        $result.Layers = Invoke-TimedStep -Steps $steps -Name 'lagen' -Clock $clock -Action {
+            Get-AppControlLayers -Session $session -AcceptanceStarted $acceptanceStarted
+        }
+        foreach ($warning in @(Get-LayersWarning -Layers $result.Layers)) { $warnings.Add($warning) }
         # De eindstand van de firewall (EndState.Lib.ps1, runcommand\Read-EndState.ps1): wat de dichte firewall aan het einde blokkeert (Security 5157, gegroepeerd), of de VM-agent dan
         # gezond is (dezelfde regels als het veiligheidsnet; alleen lezen) en hoeveel Run Commands er slaagden nadat de firewall dicht was. Alleen lezen; de VM wordt daarna verwijderd. De stap
         # gooit nooit een fout en maakt de test niet mislukt: een ongezonde agent of een eindstand die niet te lezen is, is een waarschuwing.
@@ -445,8 +455,9 @@ function Invoke-TestVmCycle {
 # Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results,
 # DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose), FirewallLines (de sectie Firewall bij de eerste start: wat de eerste
 # start met de firewall deed, per test-VM), EndStateLines (de sectie Geblokkeerd in de eindstand: wat de dichte firewall na de aanvalstest blokkeert, of de agent dan gezond is en hoeveel
-# Run Commands er slaagden), OverlayLines (de sectie Overlay van de payload (experiment): alleen met postBuild.payloadOverlay na een geslaagde eerste start) en SafetyNetLines (de sectie
-# Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes).
+# Run Commands er slaagden), OverlayLines (de sectie Overlay van de payload (experiment): alleen met postBuild.payloadOverlay na een geslaagde eerste start), LayersLines (de sectie Welke laag deed wat: per poging van
+# de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen) en SafetyNetLines (de sectie
+# Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes). De regel 'Uitkomst van de tests na de build' zegt bij een geslaagde test in de modus audit 'geslaagd (auditversie)': een auditversie is nooit bruikbaar voor een examen.
 function Invoke-PostBuildTests {
     [CmdletBinding()]
     param(
@@ -485,6 +496,7 @@ function Invoke-PostBuildTests {
     $firewallLines = [System.Collections.Generic.List[string]]::new()
     $endStateLines = [System.Collections.Generic.List[string]]::new()
     $overlayLines = [System.Collections.Generic.List[string]]::new()
+    $layersLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })")
     $failed = $false
@@ -511,6 +523,7 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Get-FirstBootFirewallSectionLine -Result $cycle)) { $firewallLines.Add($line) }
             foreach ($line in @(Get-EndStateSectionLine -Result $cycle)) { $endStateLines.Add($line) }
             foreach ($line in @(Get-PayloadOverlaySectionLine -Result $cycle)) { $overlayLines.Add($line) }
+            foreach ($line in @(Get-LayersSectionLine -Result $cycle)) { $layersLines.Add($line) }
         }
     }
     catch {
@@ -519,6 +532,10 @@ function Invoke-PostBuildTests {
     }
     $failedVms = @($results | Where-Object { -not $_.Passed })
     $passed = (-not $failed) -and $results.Count -gt 0 -and $failedVms.Count -eq 0
-    $lines.Add("- Uitkomst van de tests na de build: $(if ($passed) { 'geslaagd' } else { 'NIET geslaagd' })")
-    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines) }
+    $outcome = $(if (-not $passed) { 'NIET geslaagd' } elseif ($modeInfo.Mode -eq 'audit') { 'geslaagd (auditversie)' } else { 'geslaagd' })
+    $lines.Add("- Uitkomst van de tests na de build: $outcome")
+    if ($modeInfo.Mode -eq 'audit') {
+        $lines.Add("- $($script:AuditVersionBanner)")
+    }
+    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); LayersLines = @($layersLines) }
 }

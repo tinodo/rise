@@ -1,0 +1,843 @@
+Set-StrictMode -Version Latest
+
+# Welke laag van de applicatiecontrole deed wat, apart in de samenvatting (sectie 'Welke laag deed wat'). Aanleiding: in de auditbouw 2026.12.4 (volle bouw 51655616492) werden 20 van de 35 aanvalspogingen niet
+# geblokkeerd (cmd, powershell, wscript, mshta, msbuild, csc, regsvr32, ...). De pipeline noemde dat verwacht, omdat 'audit niets blokkeert'. Maar apply-profile.ps1 maakt het AppLocker-beleid zonder -AuditOnly
+# (EnforcementMode Enabled) en alleen App Control (WDAC) staat in audit: voor veel van die twintig is 'audit blokkeert niets' dus niet de verklaring. Deze sectie toont wat de VM zelf zegt, per laag, zodat
+# de vraag 'welke laag deed wat' uit metingen te beantwoorden is. De pipeline beoordeelt hier niets en wijst niets af; een deel dat niet te lezen is, is een waarschuwing en NIET gemeten.
+# Wat de VM levert (runcommand\Read-AppControlLayers.ps1, een Run Command per deel, alleen lezen, in dezelfde run en op dezelfde VM als de aanvalstest, zodat de tijden kloppen):
+#   - acceptance: per poging soort en verwachting uit het plan van acceptance.ps1 (zonder -Apply) en afsluitcode, start, events, firewalloordeel en gevolg uit C:\RISE\logs\acceptance.log. Het resultaat van de
+#     aanvalstest (JSON, acceptance-result.schema.json) heeft die velden niet: alleen id -> blocked, allowed, absent of error, pass, setup, unexpected en een korte diagnose. De pipeline voegt het JSON-resultaat
+#     (de waarneming) en deze gegevens samen tot een tabel van alle pogingen;
+#   - state: de dienst Application Identity, het EFFECTIEVE AppLocker-beleid (alleen type, EnforcementMode en aantal regels per collectie), of dat beleid het bedoelde RISE-beleid is (de vingerafdruk in
+#     C:\RISE\state\applocker.sha256 tegen die van Get-RiseAppLockerState, zoals de probe) en CiTool --list-policies -json (per beleid FriendlyName, IsEnforced, IsAuthorized en PolicyOptions);
+#   - events-exe en events-script: de AppLocker-logboeken (EXE and DLL, MSI and Script, Packaged app-Execution): het aantal per gebeurtenis-ID (totaal en vanaf een minuut voor de aanvalstest) en de top 10 paden van
+#     8003 (audit: zou blokkeren), 8004 (blokkeerde), 8006 (audit) en 8007 (blokkeerde), gemaskeerd.
+#   - events-rules: per AppLocker-logboek en per gebeurtenis-ID 8000 tot en met 8007 het aantal vanaf het venster naar SYSTEM, student en overig (de SID in UserId; alleen de klasse, nooit een naam) en de namen van de
+#     regels (RuleName): 8002 en 8005 (toegestaan) bewijzen dat AppLocker de processen beoordeelt (de hypothese dat AppLocker de processen van de launcher niet beoordeelt, is NIET gemeten);
+#   - wdac: het logboek Code Integrity (grootte, instelling, aantal records, oudste record: een circulair logboek van 1 MB loopt vol), de tijden van gebeurtenissen 3099 naast de start van WaAppAgent.exe,
+#     UsermodeCodeIntegrityPolicyEnforcementStatus uit Win32_DeviceGuard en de top 10 bestanden van 3076 en 3077 vanaf het venster;
+#   - defender: Get-MpPreference (alleen DisableRealtimeMonitoring en de ASR-regels met hun actie) en de gebeurtenissen 1121 en 1122;
+#   - acceptance-log: het hele logboek van de aanvalstest (C:\RISE\logs\acceptance.log), als kopie op een regel op de VM, met lengte en SHA-256, in stukken van 3000 tekens opgehaald (Receive-VmChunkedText in
+#     AcceptanceRun.Lib.ps1, zoals het resultaat van de aanvalstest) en gecontroleerd op volledigheid; in de samenvatting, ingeklapt, met elke regel gemaskeerd en ingekort.
+# Elke kolom 'Laag volgens de events' is AFGELEID van de event-ID's (Microsoft Learn: AppLocker 8003 en 8006 audit, 8004 en 8007 blokkade; Code Integrity 3076 audit en 3077 blokkade; Defender 1121 blokkade en 1122 audit):
+# het is een leeshulp, geen meting van de pipeline. Zonder events is de laag niet vast te stellen; dat zegt de kolom.
+
+$script:LayersScriptName = 'Read-AppControlLayers.ps1'
+$script:LayersParts = @('acceptance', 'state', 'events-exe', 'events-script', 'events-rules', 'wdac', 'defender', 'acceptance-log')
+# De kopie van acceptance.log als een regel, die Read-AppControlLayers.ps1 (deel acceptance-log) op de VM maakt en de pipeline in stukken ophaalt.
+$script:LayersLogCopyPath = 'C:\RISE\state\pipeline-acceptance-log.txt'
+$script:LayersLogLineLength = 600
+$script:LayersAttempts = 2
+$script:LayersRetrySeconds = 10
+$script:LayersTimeoutSeconds = 300
+# Het venster voor de gebeurtenissen begint zo veel seconden voor het begin van de aanvalstest (op de klok van de runner): de klok van de VM kan een paar seconden afwijken en de aanvalstest doet
+# eerst de launcher, de gebruiker en het profiel voor de eerste poging.
+$script:LayersWindowMarginSeconds = 60
+$script:LayersLineLength = 260
+$script:LayersMaxRows = 80
+
+# De bekende event-ID's per laag. De sleutel is de ID, de waarde (laag, soort).
+$script:LayersEventMap = @{
+    '8004' = @('AppLocker', 'blokkeerde')
+    '8007' = @('AppLocker', 'blokkeerde')
+    '8003' = @('AppLocker', 'audit: zou blokkeren')
+    '8006' = @('AppLocker', 'audit: zou blokkeren')
+    '3077' = @('App Control', 'blokkeerde')
+    '3076' = @('App Control', 'audit: zou blokkeren')
+    '1121' = @('Defender', 'blokkeerde')
+    '1122' = @('Defender', 'audit')
+    '5157' = @('firewall', 'blokkeerde')
+}
+
+function Test-LayersInteger {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Value,
+
+        [int] $Minimum = 0
+    )
+
+    $number = 0
+    if ($Value -is [bool] -or $null -eq $Value) { return $false }
+    return ([int]::TryParse([string] $Value, [ref] $number) -and $number -ge $Minimum)
+}
+
+# De velden van de resultaatregel RISE-LAYERS per deel. ok moet true zijn, part moet het gevraagde deel zijn en limited een bool.
+function Test-LayersData {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Data,
+
+        [Parameter(Mandatory)]
+        [string] $Part
+    )
+
+    if ($null -eq $Data) { return $false }
+    if ((Get-OptionalProperty -InputObject $Data -Name 'ok' -Default $null) -isnot [bool] -or -not [bool] $Data.ok) { return $false }
+    if ([string] (Get-OptionalProperty -InputObject $Data -Name 'part' -Default '') -cne $Part) { return $false }
+    if ((Get-OptionalProperty -InputObject $Data -Name 'limited' -Default $null) -isnot [bool]) { return $false }
+    switch ($Part) {
+        'acceptance' {
+            foreach ($name in 'plan', 'log') { if (-not (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name $name -Default $null) -Minimum -1)) { return $false } }
+            return (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name 'attempts' -Default $null) -Minimum 0)
+        }
+        'state' {
+            if ([string] (Get-OptionalProperty -InputObject $Data -Name 'appid' -Default '#') -cnotmatch '^[A-Za-z_]{1,24}$') { return $false }
+            if ([string] (Get-OptionalProperty -InputObject $Data -Name 'fingerprint' -Default '#') -cnotin 'equal', 'differs', 'unknown') { return $false }
+            foreach ($name in 'collections', 'enforced', 'audit', 'citool') { if (-not (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name $name -Default $null) -Minimum -1)) { return $false } }
+            return $true
+        }
+        { $_ -in 'events-exe', 'events-script', 'events-rules' } {
+            foreach ($name in 'logs', 'read', 'window') { if (-not (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name $name -Default $null) -Minimum 0)) { return $false } }
+            return ((Get-OptionalProperty -InputObject $Data -Name 'capped' -Default $null) -is [bool])
+        }
+        'wdac' {
+            foreach ($name in 'logsize', 'maxsize', 'records', 'oldest', 'usermode', 'events3099') { if (-not (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name $name -Default $null) -Minimum -1)) { return $false } }
+            foreach ($name in 'read', 'window') { if (-not (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name $name -Default $null) -Minimum 0)) { return $false } }
+            return ((Get-OptionalProperty -InputObject $Data -Name 'capped' -Default $null) -is [bool])
+        }
+        'defender' {
+            if ([string] (Get-OptionalProperty -InputObject $Data -Name 'realtime' -Default '#') -cnotmatch '^[A-Za-z_]{1,24}$') { return $false }
+            if (-not (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name 'asr' -Default $null) -Minimum -1)) { return $false }
+            foreach ($name in 'read', 'window') { if (-not (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name $name -Default $null) -Minimum 0)) { return $false } }
+            return ((Get-OptionalProperty -InputObject $Data -Name 'capped' -Default $null) -is [bool])
+        }
+        'acceptance-log' {
+            $state = [string] (Get-OptionalProperty -InputObject $Data -Name 'state' -Default '#')
+            if ($state -cnotin 'ok', 'missing', 'failed') { return $false }
+            foreach ($name in 'length', 'lines') { if (-not (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name $name -Default $null) -Minimum 0)) { return $false } }
+            if ((Get-OptionalProperty -InputObject $Data -Name 'clipped' -Default $null) -isnot [bool]) { return $false }
+            $sha = [string] (Get-OptionalProperty -InputObject $Data -Name 'sha256' -Default '#')
+            if ($state -ceq 'ok') { return ($sha -cmatch '^[0-9a-f]{64}$') }
+            return ($sha -ceq '')
+        }
+        default { return $false }
+    }
+}
+
+# De uitvoer van een deel: de regels (gemaskeerd, ASCII, ingekort) en de resultaatregel RISE-LAYERS {...}. Geldig is alleen een resultaatregel met de verwachte velden van het gevraagde deel. Truncated is waar als
+# 'LAGEN begin <deel>' ontbreekt: Run Command geeft hoogstens 4096 tekens terug en houdt dan het EINDE over.
+function ConvertFrom-LayersOutput {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text,
+
+        [Parameter(Mandatory)]
+        [string] $Part
+    )
+
+    $data = $null
+    $begin = $false
+    $body = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in @([string] $Text -split "`r?`n")) {
+        $match = [regex]::Match($line, '^RISE-LAYERS (\{.*\})\s*$')
+        if ($match.Success) {
+            try { $data = $match.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop } catch { $data = $null }
+        }
+        elseif ($line.Trim() -ceq "LAGEN begin $Part") {
+            $begin = $true
+        }
+        elseif ($line.Trim()) {
+            $body.Add((ConvertTo-DiagnoseLine -Text $line -MaxLength $script:LayersLineLength))
+        }
+    }
+    $valid = Test-LayersData -Data $data -Part $Part
+    return [pscustomobject]@{ Valid = $valid; Data = $(if ($valid) { $data } else { $null }); Lines = @($body); Truncated = (-not $begin) }
+}
+
+# Een deel van de VM lezen met Run Command (Read-AppControlLayers.ps1 met het voorvoegsel $RiseLayersPart en $RiseLayersSince). Geeft altijd een object; Ok zegt of de VM antwoordde met een geldige
+# resultaatregel en Detail waarom niet. Skipped is waar als de bewaker van de VM opgaf (de agent antwoordt niet): dan is er niets aangeroepen. Gooit niet.
+function Read-LayersPart {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [string] $Part,
+
+        [AllowNull()]
+        [object] $Since = $null
+    )
+
+    $state = [pscustomobject]@{ Part = $Part; Attempted = $true; Ok = $false; Skipped = $false; Detail = ''; Data = $null; Lines = @(); Truncated = $false; Log = $null }
+    try {
+        $sinceText = $(if ($Since -is [datetime]) { Format-UtcStamp -Time $Since } else { '' })
+        $prefix = "`$RiseLayersPart = '$Part'`n`$RiseLayersSince = '$sinceText'`n"
+        $text = $prefix + (Get-RunCommandScriptText -Name $script:LayersScriptName)
+        for ($attempt = 1; $attempt -le $script:LayersAttempts; $attempt++) {
+            if ($attempt -gt 1) { & $Session.Sleep $script:LayersRetrySeconds }
+            $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
+                -ScriptText $text -Description "applicatiecontrole per laag lezen ($Part)" -TimeoutSeconds $script:LayersTimeoutSeconds
+            if (-not $run.Success) {
+                $state.Detail = "de Run Command mislukte: $($run.Detail)"
+                if ($run.Skipped) { $state.Skipped = $true; break }
+                continue
+            }
+            $parsed = ConvertFrom-LayersOutput -Text $run.StdOut -Part $Part
+            $state.Lines = @($parsed.Lines)
+            if (-not $parsed.Valid) {
+                $state.Detail = "geen geldige resultaatregel RISE-LAYERS voor het deel $Part (uitvoer: $(Get-OutputShape -Text $run.StdOut); de tekst zelf wordt niet getoond)$(if ($parsed.Truncated -and $run.StdOut.Length -ge 4000) { '; Run Command geeft hoogstens 4096 tekens terug en de uitvoer was afgekapt' } else { '' })"
+                continue
+            }
+            $state.Ok = $true
+            $state.Detail = ''
+            $state.Data = $parsed.Data
+            $state.Truncated = $parsed.Truncated
+            break
+        }
+    }
+    catch {
+        $state.Ok = $false
+        $state.Detail = "het lezen brak af: $(Get-ShortText -Text (ConvertTo-SafeText -Text $_.Exception.Message) -MaxLength 300)"
+    }
+    return $state
+}
+
+# Het logboek van de aanvalstest ophalen: de kopie op de VM (deel acceptance-log) in stukken van 3000 tekens, met controle van elk stuk, de lengte en de SHA-256 (AcceptanceRun.Lib.ps1). Geeft altijd een
+# object; Ok zegt of het logboek er volledig is en Detail waarom niet. Lines zijn de regels van het logboek (gemaskeerd en ingekort). Gooit niet.
+function Receive-LayersLog {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object] $Part
+    )
+
+    $log = [pscustomobject]@{ Attempted = $false; Ok = $false; Detail = ''; Lines = @(); Chunks = 0; Length = 0; Clipped = $false }
+    try {
+        $data = $Part.Data
+        if ($data.state -ceq 'missing') { $log.Detail = 'acceptance.log bestaat niet op de VM (de aanvalstest schreef geen logboek)'; return $log }
+        if ($data.state -cne 'ok') { $log.Detail = 'de kopie van acceptance.log kon op de VM niet worden gemaakt'; return $log }
+        $log.Attempted = $true
+        $log.Clipped = [bool] $data.clipped
+        $log.Length = [int] $data.length
+        if ($log.Length -eq 0) { $log.Ok = $true; return $log }
+        $header = [pscustomobject]@{ Length = [int] $data.length; Sha256 = [string] $data.sha256 }
+        $receipt = Receive-VmChunkedText -Session $Session -Header $header -Path $script:LayersLogCopyPath -What 'acceptance.log'
+        $log.Chunks = [int] $receipt.Chunks
+        if (-not $receipt.Ok) { $log.Detail = $receipt.Problem; return $log }
+        $lines = [System.Collections.Generic.List[string]]::new()
+        foreach ($raw in [regex]::Split([string] $receipt.Text, '(?<=\S) (?=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z \[(?:INFO|WARN|ERROR)\])')) {
+            if ($raw.Trim()) { $lines.Add((ConvertTo-DiagnoseLine -Text $raw -MaxLength $script:LayersLogLineLength)) }
+        }
+        $log.Lines = @($lines)
+        $log.Ok = $true
+    }
+    catch {
+        $log.Ok = $false
+        $log.Detail = "het ophalen brak af: $(Get-ShortText -Text (ConvertTo-SafeText -Text $_.Exception.Message) -MaxLength 300)"
+    }
+    return $log
+}
+
+# Alle delen lezen, een voor een. Zodra de bewaker opgeeft (de agent antwoordt niet), worden de overige delen overgeslagen: ze zouden elk ruim 5 minuten wachten. AcceptanceStarted is het begin van de
+# aanvalstest op de klok van de runner; het venster voor de gebeurtenissen begint een minuut eerder. Geeft altijd een object en gooit niet.
+function Get-AppControlLayers {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [AllowNull()]
+        [object] $AcceptanceStarted = $null
+    )
+
+    $since = $null
+    if ($AcceptanceStarted -is [datetime]) { $since = $AcceptanceStarted.ToUniversalTime().AddSeconds(-1 * $script:LayersWindowMarginSeconds) }
+    $parts = [System.Collections.Generic.List[object]]::new()
+    $gaveUp = ''
+    foreach ($name in $script:LayersParts) {
+        if ($gaveUp) {
+            $parts.Add([pscustomobject]@{ Part = $name; Attempted = $false; Ok = $false; Skipped = $true; Detail = "overgeslagen: $gaveUp"; Data = $null; Lines = @(); Truncated = $false; Log = $null })
+            continue
+        }
+        $read = Read-LayersPart -Session $Session -Part $name -Since $since
+        if ($name -eq 'acceptance-log' -and $read.Ok) {
+            $read.Log = Receive-LayersLog -Session $Session -Part $read
+        }
+        $parts.Add($read)
+        if ($read.Skipped) { $gaveUp = $read.Detail }
+    }
+    return [pscustomobject]@{ Attempted = $true; Since = $since; Parts = @($parts); Ok = (@($parts | Where-Object { -not $_.Ok }).Count -eq 0) }
+}
+
+function Get-LayersPart {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Layers,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    if ($null -eq $Layers) { return $null }
+    return (@(Get-OptionalProperty -InputObject $Layers -Name 'Parts' -Default @()) | Where-Object { $_.Part -eq $Name } | Select-Object -First 1)
+}
+
+# Een regel ATT van het deel acceptance: id|soort|verwacht|waargenomen|afsluitcode|start|events|firewall|gevolg|schrijfstap.
+function ConvertFrom-LayersAttemptLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Line
+    )
+
+    $match = [regex]::Match([string] $Line, '^ATT (?<fields>.+)$')
+    if (-not $match.Success) { return $null }
+    $fields = @($match.Groups['fields'].Value -split '\|')
+    if ($fields.Count -lt 10) { return $null }
+    return [pscustomobject]@{
+        Id = $fields[0].Trim(); Kind = $fields[1].Trim(); Expect = $fields[2].Trim(); Outcome = $fields[3].Trim(); Exit = $fields[4].Trim()
+        Start = $fields[5].Trim(); Events = $fields[6].Trim(); Firewall = $fields[7].Trim(); Effect = $fields[8].Trim(); Pre = (($fields[9..($fields.Count - 1)] -join '|').Trim())
+    }
+}
+
+# De schrijfstap w=<afsluitcode>/<bestand>/<stap> als tekst.
+function Format-LayersWriteStep {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    if (-not $Text -or $Text -eq '-') { return '' }
+    $match = [regex]::Match($Text, '^w=(?<exit>[^/]*)/(?<file>[^/]*)/(?<stage>.*)$')
+    if (-not $match.Success) { return "schrijfstap: $Text" }
+    $stage = $(if ($match.Groups['stage'].Value -eq '-') { 'geen mislukte stap' } else { "mislukt in stap $($match.Groups['stage'].Value)" })
+    return "schrijfstap: afsluitcode $($match.Groups['exit'].Value), bestand klaargezet $($match.Groups['file'].Value), $stage"
+}
+
+# De event-ID's van een poging als lijst (alleen getallen).
+function Get-LayersEventId {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Events
+    )
+
+    return @(([string] $Events -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9]{1,5}$' })
+}
+
+# De laag volgens de event-ID's van een poging, als tekst en als categorieen. AFGELEID van de ID's (zie de kop van dit bestand): een leeshulp, geen meting. Categorieen: applocker-block, applocker-audit,
+# appcontrol-block, appcontrol-audit, defender, firewall, other en none.
+function Get-LayersEventReading {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Events,
+
+        [AllowNull()]
+        [string] $Firewall = ''
+    )
+
+    $ids = @(Get-LayersEventId -Events $Events)
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $categories = [System.Collections.Generic.List[string]]::new()
+    foreach ($id in $ids) {
+        if ($script:LayersEventMap.ContainsKey($id)) {
+            $entry = $script:LayersEventMap[$id]
+            $parts.Add("$($entry[0]) $($entry[1]) ($id)")
+            $category = switch ($entry[0]) { 'AppLocker' { 'applocker' } 'App Control' { 'appcontrol' } 'Defender' { 'defender' } default { 'firewall' } }
+            if ($category -in 'applocker', 'appcontrol') { $category = $category + $(if ($entry[1] -eq 'blokkeerde') { '-block' } else { '-audit' }) }
+            if (-not $categories.Contains($category)) { $categories.Add($category) }
+        }
+        else {
+            $parts.Add("overig event $id")
+            if (-not $categories.Contains('other')) { $categories.Add('other') }
+        }
+    }
+    if ($ids.Count -eq 0) { $parts.Insert(0, 'geen event') }
+    if ($Firewall -and $Firewall -ne '-') {
+        $parts.Add("firewalloordeel $Firewall")
+    }
+    if ($categories.Count -eq 0) { $categories.Add('none') }
+    return [pscustomobject]@{ Text = ($parts -join '; '); Categories = @($categories); Ids = @($ids) }
+}
+
+# De rijen van de tabel met alle pogingen: de waarneming komt uit het resultaat van de aanvalstest (JSON), de rest uit het plan en het logboek op de VM. Staat een poging in het resultaat maar niet in het plan
+# of het logboek, dan blijft de rest 'niet gelezen'. Geeft Rows en Source (wat er bruikbaar was).
+function Get-LayersAttemptRow {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Layers,
+
+        [AllowNull()]
+        [object] $Acceptance
+    )
+
+    $detail = @{}
+    $order = [System.Collections.Generic.List[string]]::new()
+    $part = Get-LayersPart -Layers $Layers -Name 'acceptance'
+    $partOk = ($null -ne $part -and $part.Ok)
+    if ($partOk) {
+        foreach ($line in @($part.Lines)) {
+            $parsed = ConvertFrom-LayersAttemptLine -Line $line
+            if ($null -eq $parsed) { continue }
+            if (-not $detail.ContainsKey($parsed.Id)) { $order.Add($parsed.Id) }
+            $detail[$parsed.Id] = $parsed
+        }
+    }
+    $observed = @{}
+    if ($null -ne $Acceptance) {
+        $results = Get-OptionalProperty -InputObject $Acceptance -Name 'results'
+        if ($null -ne $results) {
+            foreach ($property in $results.PSObject.Properties) {
+                $observed[[string] $property.Name] = [string] $property.Value
+                if (-not $order.Contains([string] $property.Name)) { $order.Add([string] $property.Name) }
+            }
+        }
+    }
+    $rows = [System.Collections.Generic.List[object]]::new()
+    foreach ($id in $order) {
+        $info = $(if ($detail.ContainsKey($id)) { $detail[$id] } else { $null })
+        $hasLog = ($null -ne $info -and $info.Outcome -ne '-')
+        $seen = ''
+        $source = ''
+        if ($observed.ContainsKey($id)) { $seen = $observed[$id]; $source = 'resultaat' }
+        elseif ($hasLog) { $seen = $info.Outcome; $source = 'acceptance.log' }
+        $expect = $(if ($null -ne $info) { $info.Expect } else { '?' })
+        $reading = Get-LayersEventReading -Events $(if ($hasLog) { $info.Events } else { '' }) -Firewall $(if ($hasLog) { $info.Firewall } else { '' })
+        $deviates = $null
+        if ($seen -and $expect -ne '?') { $deviates = ($seen -ne $expect) }
+        $rows.Add([pscustomobject]@{
+                Id = $id
+                Kind = $(if ($null -ne $info) { $info.Kind } else { '?' })
+                Expect = $expect
+                Seen = $(if ($seen) { $seen } else { 'niet gelezen' })
+                SeenSource = $source
+                Exit = $(if ($hasLog) { $info.Exit } else { '' })
+                Start = $(if ($hasLog) { $info.Start } else { '' })
+                Events = $(if ($hasLog) { $info.Events } else { '' })
+                Reading = $reading
+                Firewall = $(if ($hasLog) { $info.Firewall } else { '' })
+                Effect = $(if ($hasLog) { $info.Effect } else { '' })
+                WriteStep = $(if ($hasLog) { Format-LayersWriteStep -Text $info.Pre } else { '' })
+                HasLog = $hasLog
+                InPlan = ($null -ne $info)
+                Deviates = $deviates
+            })
+    }
+    return [pscustomobject]@{ Rows = @($rows); PartOk = $partOk; HasResult = ($observed.Count -gt 0) }
+}
+
+function ConvertTo-LayersCell {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    $cell = ([string] $Text).Replace('|', '/').Trim()
+    if (-not $cell -or $cell -eq '-') { return '-' }
+    return $cell
+}
+
+# De tabel van alle pogingen en wat eruit volgt (aantallen per soort waarneming en per laag volgens de events).
+function Get-LayersAttemptSection {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Layers,
+
+        [AllowNull()]
+        [object] $Acceptance
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $table = Get-LayersAttemptRow -Layers $Layers -Acceptance $Acceptance
+    $part = Get-LayersPart -Layers $Layers -Name 'acceptance'
+    $lines.Add('##### De pogingen van de aanvalstest')
+    $lines.Add('')
+    if (-not $table.PartOk) {
+        $why = $(if ($null -ne $part) { $part.Detail } else { 'het deel is niet gelezen' })
+        $lines.Add("- Soort, verwachting, afsluitcode, start, events en firewalloordeel per poging zijn NIET gelezen van de VM ($why). Hieronder staat alleen wat het resultaat van de aanvalstest zegt.")
+    }
+    if ($table.Rows.Count -eq 0) {
+        $lines.Add('- Er zijn geen pogingen om te tonen: het resultaat van de aanvalstest was niet geldig en er is niets van de VM gelezen.')
+        $lines.Add('')
+        return @($lines)
+    }
+    $limited = $(if ($null -ne $part -and $part.Ok -and (Get-OptionalProperty -InputObject $part.Data -Name 'limited' -Default $false) -eq $true) { ' De uitvoer van de VM was begrensd (Run Command geeft hoogstens 4096 tekens terug): niet alle pogingen hebben gegevens van de VM.' } else { '' })
+    $lines.Add("- Bron: de waarneming (kolom Waargenomen) komt uit het resultaat van de aanvalstest; soort en verwachting uit het plan van acceptance.ps1 (zonder -Apply) op de VM; afsluitcode, start, events, firewalloordeel en gevolg uit C:\RISE\logs\acceptance.log (de laatste regel per poging). Een poging die absent is, wordt niet uitgevoerd en staat dus niet in het logboek.$limited")
+    $lines.Add('')
+    $lines.Add('| Id | Soort | Verwacht | Waargenomen | Afsluitcode | Start | Events | Laag volgens de events (afgeleid) | Overig |')
+    $lines.Add('|---|---|---|---|---|---|---|---|---|')
+    $shown = 0
+    foreach ($row in $table.Rows) {
+        if ($shown -ge $script:LayersMaxRows) { break }
+        $shown++
+        $seen = $(if ($row.Deviates -eq $true) { "**$($row.Seen)**" } else { $row.Seen })
+        $other = [System.Collections.Generic.List[string]]::new()
+        if ($row.Firewall -and $row.Firewall -ne '-') { $other.Add("firewall $($row.Firewall)") }
+        if ($row.Effect -and $row.Effect -ne '-') { $other.Add("gevolg $($row.Effect)") }
+        if ($row.WriteStep) { $other.Add($row.WriteStep) }
+        if (-not $row.HasLog) {
+            $other.Add($(if ($row.Seen -eq 'absent') { 'niet uitgevoerd (programma ontbreekt)' } elseif ($table.PartOk) { 'geen regel in acceptance.log' } else { 'niet gelezen' }))
+        }
+        $layer = $(if ($row.HasLog) { $row.Reading.Text } else { 'niet te zeggen' })
+        $lines.Add("| $(ConvertTo-LayersCell $row.Id) | $(ConvertTo-LayersCell $row.Kind) | $(ConvertTo-LayersCell $row.Expect) | $(ConvertTo-LayersCell $seen) | $(ConvertTo-LayersCell $row.Exit) | $(ConvertTo-LayersCell $row.Start) | $(ConvertTo-LayersCell $row.Events) | $(ConvertTo-LayersCell $layer) | $(ConvertTo-LayersCell ($other -join '; ')) |")
+    }
+    if ($table.Rows.Count -gt $shown) { $lines.Add("- Nog $($table.Rows.Count - $shown) pogingen zijn niet getoond.") }
+    $lines.Add('')
+    $counts = [ordered]@{ blocked = 0; allowed = 0; absent = 0; error = 0; other = 0 }
+    foreach ($row in $table.Rows) {
+        $key = $(if ($counts.Contains($row.Seen)) { $row.Seen } else { 'other' })
+        $counts[$key]++
+    }
+    $deviating = @($table.Rows | Where-Object { $_.Deviates -eq $true })
+    $lines.Add("- Waargenomen: geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error)$(if ($counts.other -gt 0) { ", niet gelezen $($counts.other)" } else { '' }); afwijkend van de verwachting: $($deviating.Count)$(if ($deviating.Count -gt 0) { " ($((@($deviating | ForEach-Object { $_.Id }) -join ', ')))" } else { '' }).")
+    $errorRows = @($table.Rows | Where-Object { $_.Seen -eq 'error' })
+    if ($errorRows.Count -gt 0) {
+        $lines.Add("- Niet te beoordelen (error): $($errorRows.Count) pogingen ($((@($errorRows | ForEach-Object { $_.Id }) -join ', '))). Volgens acceptance.ps1 volgt een uitkomst alleen uit bewijs dat bij de poging hoort en is het zonder bewijs error: die pogingen tellen niet als toegestaan. De regels van acceptance.log in de sectie 'Het logboek van de aanvalstest' tonen wat de VM per poging noteerde.")
+    }
+    $open = @($table.Rows | Where-Object { $_.Deviates -eq $true -and $_.Expect -eq 'blocked' -and $_.Seen -eq 'allowed' })
+    if ($table.PartOk -and $open.Count -gt 0) {
+        $with = { param($category) @($open | Where-Object { $_.HasLog -and $_.Reading.Categories -contains $category }).Count }
+        $nothing = @($open | Where-Object { $_.HasLog -and $_.Reading.Categories -contains 'none' }).Count
+        $noLog = @($open | Where-Object { -not $_.HasLog }).Count
+        $lines.Add("- Van de $($open.Count) pogingen die toegestaan werden terwijl blokkeren verwacht was, hadden volgens de events (afgeleid van de ID's; een poging kan er meer dan een hebben): een AppLocker-auditevent (8003 of 8006, de poging zou geblokkeerd zijn met gehandhaafd beleid) $(& $with 'applocker-audit'); een AppLocker-blokkade-event (8004 of 8007) $(& $with 'applocker-block'); een App Control-auditevent (3076) $(& $with 'appcontrol-audit'); een App Control-blokkade-event (3077) $(& $with 'appcontrol-block'); een Defender-event $(& $with 'defender'); geen enkel event $nothing$(if ($noLog -gt 0) { "; geen logregel $noLog" } else { '' }).")
+    }
+    $lines.Add('- Leeswijzer (Microsoft Learn, Using Event Viewer with AppLocker en Understanding Application Control event IDs): AppLocker 8003 en 8006 betekenen dat het bestand mocht draaien maar met gehandhaafd beleid geblokkeerd zou zijn (audit); 8004 en 8007 betekenen dat AppLocker het blokkeerde. Code Integrity 3076 is hetzelfde voor App Control (audit) en 3077 betekent dat App Control het blokkeerde. Een poging zonder event is niet door een van die lagen gezien: de pipeline kan dan niet zeggen welke laag (of geen) het deed.')
+    $lines.Add('')
+    return @($lines)
+}
+
+# De regels van een deel die met een voorvoegsel beginnen, zonder dat voorvoegsel.
+function Get-LayersPrefixedLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Part,
+
+        [Parameter(Mandatory)]
+        [string] $Prefix
+    )
+
+    if ($null -eq $Part -or -not $Part.Ok) { return @() }
+    return @(@($Part.Lines) | Where-Object { $_.StartsWith("$Prefix ", [StringComparison]::Ordinal) } | ForEach-Object { $_.Substring($Prefix.Length + 1) })
+}
+
+# De staat van AppLocker en App Control: de dienst, het effectieve beleid per collectie, de vingerafdruk en CiTool.
+function Get-LayersStateSection {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Layers,
+
+        [AllowNull()]
+        [object] $Probe,
+
+        [AllowNull()]
+        [string] $Mode
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $part = Get-LayersPart -Layers $Layers -Name 'state'
+    $lines.Add('##### AppLocker en App Control op de VM aan het einde (alleen lezen)')
+    $lines.Add('')
+    if ($null -eq $part -or -not $part.Ok) {
+        $lines.Add("- NIET gemeten: de staat van AppLocker en App Control is niet gelezen ($(if ($null -ne $part) { $part.Detail } else { 'het deel is niet gelezen' })).")
+        $lines.Add('')
+        return @($lines)
+    }
+    $appId = @(Get-LayersPrefixedLine -Part $part -Prefix 'APPID')
+    $lines.Add($(if ($appId.Count -gt 0) { "- $($appId[0])" } else { '- De dienst Application Identity (AppIDSvc) is niet gelezen.' }))
+    foreach ($service in @(Get-LayersPrefixedLine -Part $part -Prefix 'DIENST')) { $lines.Add("- sc query $service") }
+    foreach ($trigger in @(Get-LayersPrefixedLine -Part $part -Prefix 'TRIGGER')) { $lines.Add("- Triggers: $trigger") }
+    $source = @(Get-LayersPrefixedLine -Part $part -Prefix 'APPLOCKER')
+    $collections = @(Get-LayersPrefixedLine -Part $part -Prefix 'COLL')
+    if ($source.Count -gt 0) {
+        $lines.Add("- Effectief AppLocker-beleid (per collectie alleen het type, de EnforcementMode en het aantal regels; de regels zelf worden niet getoond): $($source[0] -replace '^effectief beleid, ', '').")
+    }
+    if ($collections.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('| Collectie | EnforcementMode | Regels | Allow | Deny | Diensten |')
+        $lines.Add('|---|---|---|---|---|---|')
+        $enabled = [System.Collections.Generic.List[string]]::new()
+        $auditOnly = [System.Collections.Generic.List[string]]::new()
+        $other = [System.Collections.Generic.List[string]]::new()
+        foreach ($collection in $collections) {
+            $match = [regex]::Match($collection, '^(?<type>[^|]*) \| (?<mode>[^|]*) \| (?<rules>[0-9]+) regels(?: \(allow (?<allow>[0-9]+), deny (?<deny>[0-9]+)\))?(?:; diensten (?<services>.*))?$')
+            if (-not $match.Success) {
+                $lines.Add("| $(ConvertTo-LayersCell $collection) | | | | | |")
+                continue
+            }
+            $type = $match.Groups['type'].Value.Trim()
+            $collectionMode = $match.Groups['mode'].Value.Trim()
+            $lines.Add("| $(ConvertTo-LayersCell $type) | $(ConvertTo-LayersCell $collectionMode) | $($match.Groups['rules'].Value) | $(if ($match.Groups['allow'].Success) { $match.Groups['allow'].Value } else { '-' }) | $(if ($match.Groups['deny'].Success) { $match.Groups['deny'].Value } else { '-' }) | $(if ($match.Groups['services'].Success) { ConvertTo-LayersCell $match.Groups['services'].Value } else { '-' }) |")
+            switch ($collectionMode) { 'Enabled' { $enabled.Add($type) } 'AuditOnly' { $auditOnly.Add($type) } default { $other.Add("$type ($collectionMode)") } }
+        }
+        $lines.Add('')
+        $lines.Add("- Volgens dit effectieve beleid handhaaft AppLocker (EnforcementMode Enabled) voor: $(if ($enabled.Count -gt 0) { $enabled -join ', ' } else { 'geen enkele collectie' }); alleen loggen (AuditOnly): $(if ($auditOnly.Count -gt 0) { $auditOnly -join ', ' } else { 'geen' }); anders: $(if ($other.Count -gt 0) { $other -join ', ' } else { 'geen' }). Dit is een lezing van het beleid zoals de VM het meldt, geen proef: of het ook blokkeert, blijkt uit de gebeurtenissen en de pogingen hierboven.")
+    }
+    elseif ($source.Count -eq 0) {
+        $lines.Add('- Het effectieve AppLocker-beleid is NIET gelezen.')
+    }
+    else {
+        $lines.Add('- Het effectieve beleid heeft geen collecties: er is geen AppLocker-beleid.')
+    }
+    $fingerprint = @(Get-LayersPrefixedLine -Part $part -Prefix 'VINGERAFDRUK')
+    $lines.Add("- Is dit het bedoelde RISE-beleid? $(if ($fingerprint.Count -gt 0) { $fingerprint[0] } else { 'niet gemeten (geen regel van de VM)' })")
+    if ($null -ne $Probe) {
+        $reasons = @(Get-OptionalProperty -InputObject $Probe -Name 'reasons' -Default @())
+        $appLockerReasons = @($reasons | Where-Object { $_ -like 'applocker-*' })
+        $lines.Add("- De probe (gelezen na de eerste start) meldde $(if ($appLockerReasons.Count -gt 0) { 'de AppLocker-redenen ' + ($appLockerReasons -join ', ') } else { 'geen AppLocker-reden (geen applocker-not-running en geen applocker-rules-differ)' }). De probe controleert dezelfde vingerafdruk en of de dienst draait.")
+    }
+    $modeText = $(if ($Mode) { $Mode } else { 'onbekend' })
+    $lines.Add("- appControl.mode van deze run: $modeText. Die modus bepaalt de basisbeleiden van App Control (WDAC, zie hieronder). apply-profile.ps1 maakt het AppLocker-beleid zonder -AuditOnly (gelezen in de code, niet gemeten): de EnforcementMode van AppLocker staat in de tabel hierboven en volgt niet uit appControl.mode.")
+    $ciLines = @(Get-LayersPrefixedLine -Part $part -Prefix 'CITOOL')
+    $lines.Add('')
+    if ($ciLines.Count -eq 0) {
+        $lines.Add('- App Control (CiTool --list-policies -json): NIET gelezen.')
+    }
+    else {
+        $header = @($ciLines | Where-Object { $_ -notmatch ' \| IsEnforced=' } | Select-Object -First 1)
+        $lines.Add("- App Control (CiTool --list-policies -json; alleen FriendlyName, IsEnforced, IsAuthorized en PolicyOptions, geen inhoud): $(if ($header.Count -gt 0) { $header[0] } else { 'de lijst met beleidsregels' }).")
+        $lines.Add('')
+        $lines.Add('| Beleid | Systeembeleid | IsEnforced | IsAuthorized | PolicyOptions |')
+        $lines.Add('|---|---|---|---|---|')
+        foreach ($ci in @($ciLines | Where-Object { $_ -match ' \| IsEnforced=' })) {
+            $match = [regex]::Match($ci, '^(?<system>\(systeem\) )?(?<name>.*?) \| IsEnforced=(?<enforced>[^ |]*) \| IsAuthorized=(?<authorized>[^ |]*) \| (?:PolicyOptions: (?<options>.*)|(?<count>[0-9]+) opties)$')
+            if (-not $match.Success) {
+                $lines.Add("| $(ConvertTo-LayersCell $ci) | | | | |")
+                continue
+            }
+            $options = $(if ($match.Groups['options'].Success) { $match.Groups['options'].Value } else { "$($match.Groups['count'].Value) opties (niet getoond)" })
+            $lines.Add("| $(ConvertTo-LayersCell $match.Groups['name'].Value) | $(if ($match.Groups['system'].Success) { 'ja' } else { 'nee' }) | $(ConvertTo-LayersCell $match.Groups['enforced'].Value) | $(ConvertTo-LayersCell $match.Groups['authorized'].Value) | $(ConvertTo-LayersCell $options) |")
+        }
+    }
+    $lines.Add('')
+    return @($lines)
+}
+
+# De AppLocker-gebeurtenissen: aantal per ID en de top paden, zoals de VM ze geeft (een blok ruwe regels, gemaskeerd).
+function Get-LayersEventSection {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Layers
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('##### AppLocker-gebeurtenissen (logboeken EXE and DLL, MSI and Script en Packaged app-Execution)')
+    $lines.Add('')
+    $raw = [System.Collections.Generic.List[string]]::new()
+    $notRead = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in 'events-exe', 'events-script', 'events-rules') {
+        $part = Get-LayersPart -Layers $Layers -Name $name
+        if ($null -eq $part -or -not $part.Ok) {
+            $notRead.Add("deel $name ($(if ($null -ne $part) { $part.Detail } else { 'niet gelezen' }))")
+            continue
+        }
+        foreach ($line in @($part.Lines)) {
+            if ($line -match '^(TIJD|GETAL|PADEN|PAD|LAGEN|ACCOUNTS|GEBRUIKER|REGEL) ') { $raw.Add($line) }
+        }
+    }
+    if ($notRead.Count -gt 0) {
+        $lines.Add("- NIET gemeten: $($notRead -join '; ').")
+    }
+    if ($raw.Count -gt 0) {
+        $lines.Add('- Per logboek het aantal per gebeurtenis-ID, totaal en vanaf het venster (een minuut voor het begin van de aanvalstest, op de klok van de VM), en de 10 meest voorkomende paden van 8003 en 8004 (EXE and DLL) en van 8006 en 8007 (MSI and Script). Alleen paden: ID''s, gebruikersnamen, e-mailadressen en het token van de aanvalstest zijn gemaskeerd en lange paden zijn ingekort. 8003 en 8006 zijn audit (zou blokkeren), 8004 en 8007 zijn geblokkeerd.')
+        $lines.Add('- Regels GEBRUIKER: per ID van 8000 tot en met 8007 het aantal vanaf het venster naar SYSTEM, student en overig (de SID in UserId; alleen de klasse). De student is AFGELEID: een lokaal account met RID 1000 of hoger dat niet meer bestaat (de tijdelijke gebruiker van de aanvalstest wordt na de test verwijderd). 8002 (EXE and DLL) en 8005 (MSI and Script) zijn toegestaan: een poging van de student met zo''n event bewijst dat AppLocker zijn proces beoordeelde; zonder events van de student (8002 tot en met 8007) is NIET vastgesteld dat AppLocker zijn processen beoordeelde. Regels REGEL: de namen van de regels (RuleName) per ID, de 3 meest genoemde.')
+        $lines.Add('')
+        $lines.Add('```text')
+        foreach ($line in $raw) { $lines.Add($line) }
+        $lines.Add('```')
+    }
+    $lines.Add('')
+    return @($lines)
+}
+
+# Het logboek van de aanvalstest: de regels zoals de VM ze noteerde, ingeklapt (een blok van tientallen regels), gemaskeerd en ingekort.
+function Get-LayersLogSection {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Layers
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $part = Get-LayersPart -Layers $Layers -Name 'acceptance-log'
+    $lines.Add('##### Het logboek van de aanvalstest (C:\RISE\logs\acceptance.log)')
+    $lines.Add('')
+    if ($null -eq $part -or -not $part.Ok) {
+        $lines.Add("- NIET gelezen: $(if ($null -ne $part) { $part.Detail } else { 'het deel is niet gelezen' }).")
+        $lines.Add('')
+        return @($lines)
+    }
+    $log = Get-OptionalProperty -InputObject $part -Name 'Log'
+    if ($null -eq $log -or -not $log.Ok) {
+        $why = $(if ($null -ne $log -and $log.Detail) { $log.Detail } else { 'het ophalen is niet gedaan' })
+        $lines.Add("- NIET opgehaald: $why.")
+        $lines.Add('')
+        return @($lines)
+    }
+    $clipped = $(if ($log.Clipped) { ' Het logboek was langer dan de grens van de kopie: het einde is NIET opgehaald.' } else { '' })
+    $lines.Add("- Opgehaald in $($log.Chunks) stuk(ken) van hoogstens 3000 tekens; de lengte ($($log.Length) tekens) en de SHA-256 klopten met de kopie op de VM, dus het is volledig.$clipped $(@($log.Lines).Count) regels; elke regel is gemaskeerd (ID's, SID's, gebruikersnamen, e-mailadressen) en ingekort tot $($script:LayersLogLineLength) tekens. De details per poging, ook van de pogingen die error zijn, staan hieronder.")
+    $lines.Add('')
+    $lines.Add("<details><summary>acceptance.log: $(@($log.Lines).Count) regels (klik om te openen)</summary>")
+    $lines.Add('')
+    $lines.Add('```text')
+    foreach ($line in @($log.Lines)) { $lines.Add($line) }
+    $lines.Add('```')
+    $lines.Add('')
+    $lines.Add('</details>')
+    $lines.Add('')
+    return @($lines)
+}
+
+# De regels van een deel die met een van de voorvoegsels (regex) beginnen, voor een codeblok.
+function Get-LayersRawLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Part,
+
+        [Parameter(Mandatory)]
+        [string] $Pattern
+    )
+
+    if ($null -eq $Part -or -not $Part.Ok) { return @() }
+    return @(@($Part.Lines) | Where-Object { $_ -match $Pattern })
+}
+
+# App Control (WDAC): het logboek Code Integrity (grootte, instelling, aantal records, oudste record), de status uit Win32_DeviceGuard, de tijden van 3099 naast de start van de agent en de top bestanden van 3076 en 3077.
+function Get-LayersWdacSection {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Layers
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $part = Get-LayersPart -Layers $Layers -Name 'wdac'
+    $lines.Add('##### App Control (WDAC): het logboek Code Integrity en de status (alleen lezen)')
+    $lines.Add('')
+    if ($null -eq $part -or -not $part.Ok) {
+        $lines.Add("- NIET gemeten: $(if ($null -ne $part) { $part.Detail } else { 'het deel is niet gelezen' }).")
+        $lines.Add('')
+        return @($lines)
+    }
+    $data = $part.Data
+    if ([int] $data.logsize -ge 0 -and [int] $data.maxsize -gt 0) {
+        $percent = [int] [math]::Round(100.0 * [double] $data.logsize / [double] $data.maxsize, 0)
+        $wrapped = $(if ([int] $data.oldest -gt 1) { "; het oudste record dat er nog is, heeft nummer $($data.oldest) (nummer 1 is de eerste gebeurtenis van het logboek: records ervoor zijn overschreven, want het logboek is circulair)" } elseif ([int] $data.oldest -eq 1) { '; het oudste record is nummer 1: er is nog niets overschreven' } else { '' })
+        $lines.Add("- Het logboek Microsoft-Windows-CodeIntegrity/Operational is $($data.logsize) bytes groot bij een maximum van $($data.maxsize) bytes ($percent%), met $($data.records) records$wrapped. $(if ([int] $data.maxsize -eq 67108864) { 'Het maximum is 64 MB: dat heeft het veiligheidsnet gezet (sectie Veiligheidsnet).' } else { 'Het maximum is niet 64 MB: het veiligheidsnet zette het niet (er was geen net, of het zetten mislukte) of het is later veranderd.' })")
+    }
+    else {
+        $lines.Add('- De grootte en het maximum van het logboek Code Integrity zijn NIET (volledig) gelezen: zie de regels CILOG hieronder.')
+    }
+    $names = @{ 0 = 'uit'; 1 = 'audit'; 2 = 'gehandhaafd' }
+    if ([int] $data.usermode -ge 0) {
+        $lines.Add("- Win32_DeviceGuard meldt voor App Control van user mode (UsermodeCodeIntegrityPolicyEnforcementStatus): $($data.usermode) ($(if ($names.ContainsKey([int] $data.usermode)) { $names[[int] $data.usermode] } else { 'onbekende waarde' }); 0 uit, 1 audit, 2 gehandhaafd volgens Microsoft Learn, DeviceGuardConfigCodeIntegrityStatus).")
+    }
+    else {
+        $lines.Add('- UsermodeCodeIntegrityPolicyEnforcementStatus uit Win32_DeviceGuard is NIET gelezen.')
+    }
+    $lines.Add("- Gebeurtenissen 3099 (een beleid is geladen): $(if ([int] $data.events3099 -ge 0) { "$($data.events3099) in het logboek" } else { 'het aantal is niet gelezen' }); hieronder de nieuwste met hun tijd naast de start van WaAppAgent.exe. Een circulair logboek dat vol is, heeft geen gebeurtenissen meer van het begin: dan ontbreken ook de gebeurtenissen van de Azure-agent.")
+    $raw = @(Get-LayersRawLine -Part $part -Pattern '^(TIJD|OPSTART|CILOG|DEVICEGUARD|GETAL|CI3099|PADEN|PAD|LAGEN) ')
+    if ($raw.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('```text')
+        foreach ($line in $raw) { $lines.Add($line) }
+        $lines.Add('```')
+    }
+    $lines.Add('')
+    return @($lines)
+}
+
+# Defender: de instellingen die voor de vraag tellen (real-time bescherming, ASR-regels) en de gebeurtenissen 1121 en 1122.
+function Get-LayersDefenderSection {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Layers
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $part = Get-LayersPart -Layers $Layers -Name 'defender'
+    $lines.Add('##### Defender: instellingen en gebeurtenissen 1121 en 1122 (alleen lezen)')
+    $lines.Add('')
+    if ($null -eq $part -or -not $part.Ok) {
+        $lines.Add("- NIET gemeten: $(if ($null -ne $part) { $part.Detail } else { 'het deel is niet gelezen' }).")
+        $lines.Add('')
+        return @($lines)
+    }
+    $lines.Add("- Alleen DisableRealtimeMonitoring en de regels voor het verkleinen van het aanvalsoppervlak (ASR: AttackSurfaceReductionRules_Ids en _Actions; per regel de eerste acht tekens van het ID en de actie) uit Get-MpPreference; 1121 is een blokkade en 1122 een audit van een ASR-regel (Microsoft Learn). Staat er bij MPPREF 'niet te lezen', dan staat de reden erbij (Get-MpPreference laadt bijvoorbeeld niet in Constrained Language Mode): dan is dat NIET gemeten.")
+    $raw = @(Get-LayersRawLine -Part $part -Pattern '^(TIJD|MPPREF|ASR|GETAL|PADEN|PAD|LAGEN) ')
+    if ($raw.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('```text')
+        foreach ($line in $raw) { $lines.Add($line) }
+        $lines.Add('```')
+    }
+    $lines.Add('')
+    return @($lines)
+}
+
+# De regels van de sectie 'Welke laag deed wat' voor een test-VM. Leeg als de pipeline de lagen niet las (de test-VM bereikte die stap niet).
+function Get-LayersSectionLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Result
+    )
+
+    $layers = Get-OptionalProperty -InputObject $Result -Name 'Layers'
+    if ($null -eq $layers) {
+        return @()
+    }
+    $mode = [string] (Get-OptionalProperty -InputObject $Result -Name 'AppControlMode' -Default '')
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("#### Test-VM $($Result.Index) (gallery $($Result.Gallery), regio $($Result.Region))")
+    $lines.Add('')
+    $lines.Add('- Alleen gelezen op de VM, na de aanvalstest, in dezelfde run en op dezelfde VM (zo kloppen de tijden). De pipeline geeft hier waarnemingen per laag en trekt geen conclusie over het image; wat een gezond image hier toont, is niet vastgesteld.')
+    $count = @(@($layers.Parts) | Where-Object { $_.Ok }).Count
+    $lines.Add("- $count van $(@($layers.Parts).Count) delen gelezen$(if (-not $layers.Ok) { '; wat niet gelezen is, staat bij zijn onderdeel als NIET gemeten' } else { '' }).")
+    $lines.Add('')
+    foreach ($line in @(Get-LayersAttemptSection -Layers $layers -Acceptance (Get-OptionalProperty -InputObject $Result -Name 'Acceptance'))) { $lines.Add($line) }
+    foreach ($line in @(Get-LayersLogSection -Layers $layers)) { $lines.Add($line) }
+    foreach ($line in @(Get-LayersStateSection -Layers $layers -Probe (Get-OptionalProperty -InputObject $Result -Name 'Probe') -Mode $mode)) { $lines.Add($line) }
+    foreach ($line in @(Get-LayersEventSection -Layers $layers)) { $lines.Add($line) }
+    foreach ($line in @(Get-LayersWdacSection -Layers $layers)) { $lines.Add($line) }
+    foreach ($line in @(Get-LayersDefenderSection -Layers $layers)) { $lines.Add($line) }
+    return @($lines)
+}
+
+# Een korte zin voor de regel van de test-VM.
+function Get-LayersStatusText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Layers
+    )
+
+    if ($null -eq $Layers) { return '' }
+    $parts = @(Get-OptionalProperty -InputObject $Layers -Name 'Parts' -Default @())
+    $ok = @($parts | Where-Object { $_.Ok }).Count
+    $bad = @($parts | Where-Object { -not $_.Ok } | ForEach-Object { $_.Part })
+    return "$ok van $($parts.Count) delen gelezen$(if ($bad.Count -gt 0) { " (NIET gelezen: $($bad -join ', '))" } else { '' })"
+}
+
+# De waarschuwing bij delen die niet te lezen waren: wat die delen meten, is dan niet gemeten. De test mislukt er niet door: de pipeline beoordeelt hier niets.
+function Get-LayersWarning {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Layers
+    )
+
+    if ($null -eq $Layers) { return @() }
+    $bad = @(@(Get-OptionalProperty -InputObject $Layers -Name 'Parts' -Default @()) | Where-Object { -not $_.Ok })
+    if ($bad.Count -eq 0) { return @() }
+    $items = @($bad | ForEach-Object { "$($_.Part) ($($_.Detail))" })
+    return @("De sectie 'Welke laag deed wat' is niet compleet: $($items -join '; '). Wat die delen meten, is NIET gemeten.")
+}

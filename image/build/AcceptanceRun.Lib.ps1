@@ -127,16 +127,22 @@ function Read-AcceptanceChunk {
         [int] $Count,
 
         [Parameter(Mandatory)]
-        [object] $Header
+        [object] $Header,
+
+        [string] $Path = '',
+
+        [string] $What = 'de aanvalstest'
     )
 
     $offset = $Index * $script:AcceptanceChunkChars
     $expected = [int] [math]::Min($script:AcceptanceChunkChars, $Header.Length - $offset)
     $detail = ''
     for ($attempt = 1; $attempt -le $script:AcceptanceChunkRetries; $attempt++) {
-        $text = "`$RiseAcceptanceOffset = $offset`n`$RiseAcceptanceSize = $($script:AcceptanceChunkChars)`n" + (Get-RunCommandScriptText -Name $script:AcceptanceChunkScriptName)
+        $prefix = "`$RiseAcceptanceOffset = $offset`n`$RiseAcceptanceSize = $($script:AcceptanceChunkChars)`n"
+        if ($Path) { $prefix = "`$RiseAcceptanceResult = '$Path'`n" + $prefix }
+        $text = $prefix + (Get-RunCommandScriptText -Name $script:AcceptanceChunkScriptName)
         $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
-            -ScriptText $text -Description "stuk $($Index + 1) van $Count van de aanvalstest ophalen"
+            -ScriptText $text -Description "stuk $($Index + 1) van $Count van $What ophalen"
         if (-not $run.Success) {
             $detail = "Run Command gaf geen antwoord: $($run.Detail)"
         }
@@ -153,7 +159,7 @@ function Read-AcceptanceChunk {
                     }
                 }
                 'missing' {
-                    return [pscustomobject]@{ Ok = $false; Data = ''; Detail = "het resultaatbestand ontbreekt op de VM ($($script:AcceptanceResultPath)), terwijl het script het net schreef"; Permanent = $true }
+                    return [pscustomobject]@{ Ok = $false; Data = ''; Detail = "het resultaatbestand ontbreekt op de VM ($(if ($Path) { $Path } else { $script:AcceptanceResultPath })), terwijl het script het net schreef"; Permanent = $true }
                 }
                 'unreadable' { $detail = 'het resultaatbestand op de VM is niet te lezen' }
                 'range' { $detail = "de VM meldt dat teken $offset buiten het bestand valt (lengte $($parsed.Total))" }
@@ -203,25 +209,44 @@ function Receive-VmAcceptanceResult {
     if ($header.Length -eq 0) {
         return New-AcceptanceReceipt -Text '' -Chunks 0 -Header $header
     }
+    return (Receive-VmChunkedText -Session $Session -Header $header)
+}
 
+# Een tekstbestand op de VM in stukken van hoogstens 3000 tekens ophalen (Read-AcceptanceChunk.ps1, een Run Command per stuk) en controleren: elk stuk, de totale lengte en de SHA-256 uit de kopregel
+# (Header.Length en Header.Sha256). Path is het bestand op de VM (leeg: het resultaatbestand van de aanvalstest) en What zegt waar het om gaat, voor de meldingen. Ok is alleen waar als alles klopt.
+function Receive-VmChunkedText {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object] $Header,
+
+        [string] $Path = '',
+
+        [string] $What = 'de aanvalstest'
+    )
+
+    $header = $Header
     $count = [int] [math]::Ceiling($header.Length / [double] $script:AcceptanceChunkChars)
     $parts = [System.Collections.Generic.List[string]]::new()
     $received = 0
     for ($index = 0; $index -lt $count; $index++) {
-        $chunk = Read-AcceptanceChunk -Session $Session -Index $index -Count $count -Header $header
+        $chunk = Read-AcceptanceChunk -Session $Session -Index $index -Count $count -Header $header -Path $Path -What $What
         if (-not $chunk.Ok) {
             $tries = $(if ($chunk.Permanent) { '' } else { " na $($script:AcceptanceChunkRetries) pogingen" })
-            return New-AcceptanceReceipt -Problem "het resultaat van de aanvalstest is onvolledig binnengekomen: stuk $($index + 1) van $count ontbreekt$tries ($($chunk.Detail)); $received van $($header.Length) tekens zijn binnen" -Chunks $index -Header $header
+            return New-AcceptanceReceipt -Problem "het resultaat van $What is onvolledig binnengekomen: stuk $($index + 1) van $count ontbreekt$tries ($($chunk.Detail)); $received van $($header.Length) tekens zijn binnen" -Chunks $index -Header $header
         }
         $parts.Add($chunk.Data)
         $received += $chunk.Data.Length
     }
     $text = $parts -join ''
     if ($text.Length -ne $header.Length) {
-        return New-AcceptanceReceipt -Problem "het resultaat van de aanvalstest is afgekapt: $($text.Length) van $($header.Length) tekens" -Chunks $count -Header $header
+        return New-AcceptanceReceipt -Problem "het resultaat van $What is afgekapt: $($text.Length) van $($header.Length) tekens" -Chunks $count -Header $header
     }
     if ((Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($text))) -ne $header.Sha256) {
-        return New-AcceptanceReceipt -Problem 'de controlesom van het resultaat van de aanvalstest klopt niet: een stuk is onderweg veranderd of verloren gegaan' -Chunks $count -Header $header
+        return New-AcceptanceReceipt -Problem "de controlesom van het resultaat van $What klopt niet: een stuk is onderweg veranderd of verloren gegaan" -Chunks $count -Header $header
     }
     return New-AcceptanceReceipt -Text $text -Chunks $count -Header $header
 }
