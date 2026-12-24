@@ -7,8 +7,9 @@ param(
     [string] $RunId,
     [int] $RunAttempt = 1,
     [string] $WorkDirectory,
-    [ValidateSet('build', 'check')]
+    [ValidateSet('build', 'check', 'test')]
     [string] $Mode = 'build',
+    [string] $Version = '',
     [switch] $PreflightOnly
 )
 
@@ -19,6 +20,8 @@ $ErrorActionPreference = 'Stop'
 # daarna de einddatum van de versies en, als postBuild.enabled in de configuratie aan staat, de tests met een test-VM.
 # Het opruimen staat in Invoke-ImageCleanup.ps1 en draait altijd als aparte stap.
 # Met -Mode check maakt het niets: het leest en valideert alleen (zie Invoke-ImageCheck), zonder kosten.
+# Met -Mode test -Version <exacte versie> bouwt het niet: het test een bestaande versie (zie TestMode.Lib.ps1): alleen lezen in de galleries,
+# dan dezelfde teststap als na een build met een eigen testnetwerk, daarna opruimen en de kosten tellen.
 # Alles in Azure loopt via Invoke-AzSafe. Er komen geen ID's in het log.
 
 . (Join-Path $PSScriptRoot 'ImageBuild.Azure.ps1')
@@ -26,6 +29,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ImageManifest.Lib.ps1')
 . (Join-Path $PSScriptRoot 'VmBuild.Lib.ps1')
 . (Join-Path $PSScriptRoot 'Invoke-PostBuildTests.ps1')
+. (Join-Path $PSScriptRoot 'TestMode.Lib.ps1')
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\RisePack.Lib.ps1')
 
 # De controles van mode check die Azure nodig hebben. Ze staan als niet beantwoord in de samenvatting als de controles ervoor mislukken.
@@ -93,6 +97,8 @@ function New-ImageBuildContext {
         [int] $RunAttempt = 1,
         [string] $WorkDirectory,
         [string] $RepositoryRoot = (Get-ImageRepositoryRoot),
+        [string] $Mode = 'build',
+        [string] $Version = '',
         [scriptblock] $Bicep = { param($File, $Out) Invoke-BicepBuild -BicepFile $File -OutFile $Out },
         [scriptblock] $GitHead = { param($Root) Get-GitHeadSha -RepositoryRoot $Root },
         [scriptblock] $GitClean = { param($Root) Test-GitWorkingTreeClean -RepositoryRoot $Root },
@@ -101,6 +107,8 @@ function New-ImageBuildContext {
     )
 
     $started = & $Clock
+    # De stap van mode test heeft een eigen tijdslimiet (TestStepTimeoutMinutes); de run eindigt zelf ook BuildStepReserveMinutes eerder.
+    $stepMinutes = if ($Mode -eq 'test') { $script:TestStepTimeoutMinutes } else { $script:BuildStepTimeoutMinutes }
     return [pscustomobject]@{
         Config = $Config
         Repository = $Repository
@@ -110,13 +118,15 @@ function New-ImageBuildContext {
         RunAttempt = $RunAttempt
         WorkDirectory = $WorkDirectory
         RepositoryRoot = $RepositoryRoot
+        Mode = $Mode
+        Version = $Version
         Bicep = $Bicep
         GitHead = $GitHead
         GitClean = $GitClean
         Sleep = $Sleep
         Clock = $Clock
         StartedUtc = $started
-        DeadlineUtc = $started.AddMinutes($script:BuildStepTimeoutMinutes - $script:BuildStepReserveMinutes)
+        DeadlineUtc = $started.AddMinutes($stepMinutes - $script:BuildStepReserveMinutes)
     }
 }
 
@@ -497,6 +507,14 @@ function New-BuildSummaryLine {
         $lines.Add('')
         foreach ($line in @($Facts.TestLines)) { $lines.Add($line) }
     }
+    # De diagnose van een eerste start die niet klaar kwam (FirstBootDiagnose.Lib.ps1): per test-VM een korte regel of de volledige diagnose.
+    $diagnoseLines = @(Get-OptionalProperty -InputObject $Facts -Name 'DiagnoseLines' -Default @())
+    if ($diagnoseLines.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Diagnose eerste start')
+        $lines.Add('')
+        foreach ($line in $diagnoseLines) { $lines.Add($line) }
+    }
     $lines.Add('')
     $lines.Add('### Telling voor het gedeelde budget')
     $lines.Add('')
@@ -582,6 +600,7 @@ function Invoke-ImageBuildAzure {
         Validations = @()
         TestVms = @()
         TestLines = @()
+        DiagnoseLines = @()
         Warnings = @()
         Error = ''
     }
@@ -641,18 +660,8 @@ function Invoke-ImageBuildAzure {
             -CommitSha $Context.CommitSha -ImageVersion $version -ManifestJson $Preflight.Manifest.Json -PayloadScriptSha256 $Preflight.PayloadSha `
             -PostPackSteps $Preflight.PostPackSteps -VmScripts $vmScripts -Now $now -DiskControllerTypes $disk
 
-        # De groep van de run is van deze run. Bestaat hij al, dan neemt de pipeline hem niet over: az group create zou een bestaande
-        # groep bijwerken (de tags) in plaats van te weigeren, en het opruimen verwijdert later alles in deze groep.
-        if (Test-AzResourceGroup -Name $parameters.RunResourceGroup) {
-            throw "De resource group $($parameters.RunResourceGroup) bestaat al. De pipeline maakt de groep van een run alleen als hij nog niet bestaat en neemt een bestaande groep niet over. Verwijder de groep als hij van een eerdere poging is, of start de run opnieuw."
-        }
-        [void] (Invoke-AzSafe -Arguments (@('group', 'create', '--name', $parameters.RunResourceGroup, '--location', $parameters.Location) + (ConvertTo-AzTagArgument -Tags $parameters.RunResourceGroupTags) + @('--output', 'none')) `
-                -Description 'resource group van deze run maken')
-        $created = Get-AzGroupDetail -Name $parameters.RunResourceGroup
-        $createdProblems = @(if ($created.Found) { Get-AzRunGroupTagProblem -Tags $created.Tags -RunId $Context.RunId } else { 'de groep is na het maken niet te lezen' })
-        if ($createdProblems.Count -gt 0) {
-            throw "De resource group $($parameters.RunResourceGroup) heeft na het maken niet de tags van deze run ($($createdProblems -join '; ')). De pipeline gebruikt hem niet."
-        }
+        # De groep van de run is van deze run: New-AzRunResourceGroup maakt hem alleen als hij nog niet bestaat en controleert de tags.
+        New-AzRunResourceGroup -Parameters $parameters -RunId $Context.RunId
 
         if ($method -eq 'vm') {
             $facts.Versions = @(Invoke-VmImageBuild -Context $Context -Preflight $Preflight -Parameters $parameters -Facts $facts)
@@ -678,6 +687,7 @@ function Invoke-ImageBuildAzure {
                     Clock = $Context.Clock
                 })
             $facts.TestLines = @(Get-OptionalProperty -InputObject $hook -Name 'Lines' -Default @())
+            $facts.DiagnoseLines = @(Get-OptionalProperty -InputObject $hook -Name 'DiagnoseLines' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
                 throw 'De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.'
             }
@@ -1023,18 +1033,27 @@ function Invoke-ImageCheck {
 function Invoke-ImageBuildMain {
     param(
         [Parameter(Mandatory)] [object] $Context,
-        [ValidateSet('build', 'check')] [string] $Mode = 'build',
+        [ValidateSet('build', 'check', 'test')] [string] $Mode = 'build',
         [switch] $PreflightOnly
     )
 
+    # De invoer 'version' hoort alleen bij mode test: een exacte naam, nooit latest. Dit staat vooraan, ook in de offline controle van de workflow.
+    Assert-ImageBuildInput -Mode $Mode -Version ([string] (Get-OptionalProperty -InputObject $Context -Name 'Version' -Default ''))
     if ($Mode -eq 'check' -and -not $PreflightOnly) {
         Invoke-ImageCheck -Context $Context
         return
     }
     Assert-ImageBuildContext -Context $Context -SkipRefCheck:$PreflightOnly
     $preflight = Invoke-ImageBuildPreflight -Context $Context
+    if ($Mode -eq 'test') {
+        Assert-ImageTestConfig -Config $preflight.Config
+    }
     if ($PreflightOnly) {
         Write-SafeLine 'De controles zonder Azure zijn geslaagd.'
+        return
+    }
+    if ($Mode -eq 'test') {
+        Invoke-ImageTestExisting -Context $Context -Preflight $preflight
         return
     }
     Invoke-ImageBuildAzure -Context $Context -Preflight $preflight
@@ -1045,7 +1064,7 @@ if ($MyInvocation.InvocationName -eq '.') {
 }
 
 $context = New-ImageBuildContext -Config $Config -Repository $Repository -CommitSha $CommitSha -Ref $Ref -RunId $RunId `
-    -RunAttempt $RunAttempt -WorkDirectory $WorkDirectory
+    -RunAttempt $RunAttempt -WorkDirectory $WorkDirectory -Mode $Mode -Version $Version
 try {
     Invoke-ImageBuildMain -Context $context -Mode $Mode -PreflightOnly:$PreflightOnly
 }

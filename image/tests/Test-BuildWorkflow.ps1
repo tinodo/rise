@@ -75,7 +75,7 @@ $azureSteps = @(Get-StepBlock -JobLine $azure)
 $offlineSteps = @(Get-StepBlock -JobLine $offline)
 $allRunScripts = @((Get-RunScript -Block $lines))
 
-Invoke-ImageTest -Name 'Workflow: alleen workflow_dispatch met de invoer config en mode' -Action {
+Invoke-ImageTest -Name 'Workflow: alleen workflow_dispatch met de invoer config, mode en version' -Action {
     $onBlock = @()
     $inside = $false
     foreach ($line in $lines) {
@@ -90,9 +90,12 @@ Invoke-ImageTest -Name 'Workflow: alleen workflow_dispatch met de invoer config 
     Assert-True ($block -match '(?m)^        default: image/config/rise-test\.json\s*$') 'de standaardconfiguratie'
     Assert-True ($block -match '(?m)^      mode:\s*$') 'invoer mode'
     Assert-True ($block -match '(?m)^        type: choice\s*$') 'mode is een keuze'
-    Assert-True ($block -match '(?m)^          - build\s*$' -and $block -match '(?m)^          - check\s*$' -and $block -match '(?m)^          - cleanup\s*$') 'build, check en cleanup'
+    Assert-True ($block -match '(?m)^          - build\s*$' -and $block -match '(?m)^          - check\s*$' -and $block -match '(?m)^          - test\s*$' -and $block -match '(?m)^          - cleanup\s*$') 'build, check, test en cleanup'
     Assert-True ($block -match '(?ms)^        default: build\s*\n        options:') 'de standaard blijft build'
     Assert-True ($block -match '(?m)^      cleanup_older_than_hours:\s*$') 'het aantal uren voor de herstelrun is instelbaar'
+    # De invoer version hoort bij mode test: een tekst zonder standaardwaarde die op een versie lijkt, nooit een keuze met latest.
+    Assert-True ($block -match '(?ms)^      version:\s*\n        description: [^\n]*mode test[^\n]*\n        type: string\s*\n        required: false\s*\n        default: ''''\s*\n') 'invoer version: een tekst, niet verplicht, standaard leeg'
+    Assert-True ($block -notmatch '(?m)^\s+- latest\s*$') 'latest is geen optie van een invoer'
 }
 
 Invoke-ImageTest -Name 'Workflow: rechten, environment en concurrency van de Azure-job' -Action {
@@ -193,9 +196,13 @@ Invoke-ImageTest -Name 'Workflow: de tijden van de job, de stappen, het opruimen
     $cleanup = Get-StepTimeout -Pattern 'Invoke-ImageCleanup\.ps1 -Mode Run '
     $leftovers = Get-StepTimeout -Pattern 'Invoke-ImageCleanup\.ps1 -Mode Leftovers'
     $check = Get-StepTimeout -Pattern "Mode = 'check'"
+    $test = Get-StepTimeout -Pattern "Mode = 'test'"
     Assert-Equal $script:BuildStepTimeoutMinutes $build 'de bouwstap'
     Assert-Equal $script:CleanupStepTimeoutMinutes $cleanup 'de opruimstap'
+    Assert-Equal $script:TestStepTimeoutMinutes $test 'de teststap van mode test staat ook in de bibliotheek'
     Assert-True ($build + $cleanup -le $job - 5) 'bouwen en opruimen passen in de job, met tijd over voor het uitchecken en aanmelden'
+    Assert-True ($test + $cleanup -le $job - 5) 'testen en opruimen passen in de job, met tijd over voor het uitchecken en aanmelden'
+    Assert-True ($script:TestStepTimeoutMinutes - $script:BuildStepReserveMinutes -ge $script:MinimumTestVmMinutes) 'in de teststap past minstens een test-VM, ook na de reserve van het einde'
     Assert-True ($leftovers -le $job -and $check -le $job) 'de herstelrun en de controle passen in de job'
 
     # De bouwstap eindigt zelf voor het einde, en de limiet van de build past erin.
@@ -203,7 +210,7 @@ Invoke-ImageTest -Name 'Workflow: de tijden van de job, de stappen, het opruimen
     Assert-True ($script:DefaultBuildTimeoutMinutes -le $script:MaxBuildTimeoutMinutes) 'de standaardlimiet van de build past'
     $schema = Get-Content -LiteralPath (Join-Path $repositoryRoot 'image\schemas\image-config.schema.json') -Raw | ConvertFrom-Json
     Assert-Equal $script:MaxBuildTimeoutMinutes ([int] $schema.properties.buildVm.properties.buildTimeoutMinutes.maximum) 'het schema laat niet meer toe dan de bouwstap aankan'
-    foreach ($file in 'image\config\rise-test.json', 'image\config\rise-smoke.json', 'image\config\rise-smoke-control.json', 'image\config\rise-test-aib.json', 'image\examples\image.sample.json') {
+    foreach ($file in 'image\config\rise-test.json', 'image\config\rise-smoke.json', 'image\config\rise-smoke-test.json', 'image\config\rise-smoke-control.json', 'image\config\rise-test-aib.json', 'image\examples\image.sample.json') {
         $config = Get-Content -LiteralPath (Join-Path $repositoryRoot $file) -Raw | ConvertFrom-Json
         Assert-True ($config.buildVm.buildTimeoutMinutes -le $script:MaxBuildTimeoutMinutes) "de limiet in $file past in de bouwstap"
     }
@@ -222,20 +229,27 @@ Invoke-ImageTest -Name 'Workflow: de tijden van de job, de stappen, het opruimen
     Assert-Equal "$($script:CleanupCancelWaitMinutes)" $defaults['CancelWaitMinutes'].Extent.Text 'de standaardwachttijd van het script voor het annuleren'
 }
 
-Invoke-ImageTest -Name 'Workflow: opruimen is de laatste stap en draait altijd, alleen bij build' -Action {
+Invoke-ImageTest -Name 'Workflow: opruimen is de laatste stap en draait altijd, bij build en bij test' -Action {
     $last = $azureSteps[$azureSteps.Count - 1] -join "`n"
-    Assert-True ($last -match "if: \$\{\{ always\(\) && steps\.login\.outcome == 'success' && inputs\.mode == 'build' \}\}") 'de laatste stap draait altijd na een geslaagde aanmelding, maar alleen bij build'
+    Assert-True ($last -match "if: \$\{\{ always\(\) && steps\.login\.outcome == 'success' && \(inputs\.mode == 'build' \|\| inputs\.mode == 'test'\) \}\}") 'de laatste stap draait altijd na een geslaagde aanmelding, maar alleen bij build en bij test'
     Assert-True ($last -match 'Invoke-ImageCleanup\.ps1 -Mode Run') 'de laatste stap ruimt de run op'
     $build = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' -and ($_ -join "`n") -match "if: \$\{\{ inputs\.mode == 'build' \}\}" })
     Assert-Equal 1 $build.Count 'een buildstap'
-    Assert-True (($build[0] -join "`n") -notmatch "Mode = 'check'") 'de buildstap draait niet in de modus check'
+    Assert-True (($build[0] -join "`n") -notmatch "Mode = 'check'|Mode = 'test'") 'de buildstap draait niet in de modus check of test'
     $check = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' -and ($_ -join "`n") -match "if: \$\{\{ inputs\.mode == 'check' \}\}" })
     Assert-Equal 1 $check.Count 'een controlestap'
     $checkText = $check[0] -join "`n"
     Assert-True ($checkText -match "(?m)^\s+Mode = 'check'\s*$") 'de controlestap draait in de modus check'
     Assert-True ($checkText -match "rise-check") 'de controlestap heeft een eigen werkmap'
     Assert-True ($checkText -notmatch 'Invoke-ImageCleanup') 'de controlestap ruimt niets op: er is niets gemaakt'
-    Assert-Equal 2 @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' }).Count 'alleen de build en de controle roepen Invoke-ImageBuild.ps1 aan'
+    $testStep = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' -and ($_ -join "`n") -match "if: \$\{\{ inputs\.mode == 'test' \}\}" })
+    Assert-Equal 1 $testStep.Count 'een teststap voor een bestaande versie'
+    $testText = $testStep[0] -join "`n"
+    Assert-True ($testText -match "(?m)^\s+Mode = 'test'\s*$") 'de teststap draait in de modus test'
+    Assert-True ($testText -match '(?m)^\s+Version = \$env:INPUT_VERSION\s*$') 'de versie komt uit de omgeving, niet uit een expressie in het script'
+    Assert-True ($testText -match 'rise-test') 'de teststap heeft een eigen werkmap'
+    Assert-True ($testText -notmatch 'Invoke-ImageCleanup') 'het opruimen is de laatste stap van de job, niet de teststap'
+    Assert-Equal 3 @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' }).Count 'alleen de build, de controle en de test roepen Invoke-ImageBuild.ps1 aan'
     $leftover = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageCleanup\.ps1 -Mode Leftovers' })
     Assert-Equal 1 $leftover.Count 'een herstelstap'
     Assert-True (($leftover[0] -join "`n") -match "if: \$\{\{ inputs\.mode == 'cleanup' \}\}") 'de herstelstap alleen bij mode cleanup'
@@ -243,6 +257,27 @@ Invoke-ImageTest -Name 'Workflow: opruimen is de laatste stap en draait altijd, 
     foreach ($step in $cleanupSteps) {
         Assert-True (($step -join "`n") -notmatch "inputs\.mode == 'check'") 'geen opruimstap bij mode check'
     }
+}
+
+# De buitenstaander die een run goedkeurt (approve-run.ps1 van de eigenaar) zoekt de run op deze kenmerken: de naam van de workflow, de
+# job zonder Azure die geslaagd moet zijn, de branch main, de gebeurtenis workflow_dispatch en precies een wachtende uitrol op de environment
+# azure-proof. Mode test mag daar niets aan veranderen: dezelfde poort, dezelfde concurrency-groep en dezelfde namen.
+Invoke-ImageTest -Name 'Workflow: mode test houdt de poort, de namen en de concurrency van de build, zodat approve-run.ps1 hem kan goedkeuren' -Action {
+    Assert-True ($lines[0] -eq 'name: Image build (Azure)') 'de naam van de workflow is ongewijzigd'
+    Assert-True (($offline -join "`n") -match '(?m)^    name: Controles zonder Azure\s*$') 'de job zonder Azure heet ongewijzigd Controles zonder Azure'
+    $azureText = $azure -join "`n"
+    Assert-True ($azureText -match '(?m)^    environment: azure-proof\s*$') 'dezelfde environment'
+    Assert-True ($azureText -match '(?ms)group: rise-azure\s*\n      cancel-in-progress: false') 'dezelfde concurrency-groep, zonder annuleren'
+    Assert-Equal 1 ([regex]::Matches($text, '(?m)^\s+environment:').Count) 'een job met een environment: er is een wachtende uitrol'
+    Assert-True ($text -notmatch '(?m)^\s+if: .*github\.event_name') 'geen voorwaarde op de gebeurtenis in de workflow'
+    foreach ($job in $offline, $azure) {
+        Assert-True (($job -join "`n") -match '(?m)^      INPUT_VERSION: \$\{\{ inputs\.version \}\}\s*$') 'de invoer version komt als omgevingsvariabele binnen'
+    }
+    # De offline controle weigert een version bij elke andere mode dan test, en een ongeldige versie bij mode test, voor de goedkeuring.
+    $offlineScript = (@($offlineSteps | ForEach-Object { Get-RunScript -Block $_ }) -join "`n")
+    Assert-True ($offlineScript -match '(?m)^\s+-Mode \$mode `\s*$') 'de offline controle geeft de mode door'
+    Assert-True ($offlineScript -match '(?m)^\s+-Version \$env:INPUT_VERSION `\s*$') 'de offline controle geeft de versie door'
+    Assert-True ($offlineScript -match "\`$mode = if \(\`$env:INPUT_MODE -eq 'test'\) \{ 'test' \} else \{ 'build' \}") 'mode test wordt alleen bij test doorgegeven'
 }
 
 Invoke-ImageTest -Name 'Workflow: de scripts die de stappen noemen bestaan en de controles lopen vooraf' -Action {

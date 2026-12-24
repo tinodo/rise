@@ -332,6 +332,31 @@ function Get-AzRunGroupTagProblem {
     return @($problems)
 }
 
+# De groep van een run maken, en alleen als hij nog niet bestaat. De pipeline neemt een bestaande groep niet over: az group create zou een
+# bestaande groep bijwerken (de tags) in plaats van te weigeren, en het opruimen verwijdert later alles in deze groep. Na het maken leest ze
+# de tags terug: alleen een groep met de tags van deze run wordt gebruikt. Mode build en mode test maken hun groep hiermee.
+function New-AzRunResourceGroup {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Parameters,
+
+        [Parameter(Mandatory)]
+        [string] $RunId
+    )
+
+    if (Test-AzResourceGroup -Name $Parameters.RunResourceGroup) {
+        throw "De resource group $($Parameters.RunResourceGroup) bestaat al. De pipeline maakt de groep van een run alleen als hij nog niet bestaat en neemt een bestaande groep niet over. Verwijder de groep als hij van een eerdere poging is, of start de run opnieuw."
+    }
+    [void] (Invoke-AzSafe -Arguments (@('group', 'create', '--name', $Parameters.RunResourceGroup, '--location', $Parameters.Location) + (ConvertTo-AzTagArgument -Tags $Parameters.RunResourceGroupTags) + @('--output', 'none')) `
+            -Description 'resource group van deze run maken')
+    $created = Get-AzGroupDetail -Name $Parameters.RunResourceGroup
+    $createdProblems = @(if ($created.Found) { Get-AzRunGroupTagProblem -Tags $created.Tags -RunId $RunId } else { 'de groep is na het maken niet te lezen' })
+    if ($createdProblems.Count -gt 0) {
+        throw "De resource group $($Parameters.RunResourceGroup) heeft na het maken niet de tags van deze run ($($createdProblems -join '; ')). De pipeline gebruikt hem niet."
+    }
+}
+
 # De staat van de laatste run van een Image Builder-sjabloon. De staten Succeeded, PartiallySucceeded, Failed en Canceled zijn
 # eindstaten. Een andere staat (Running, Canceling) betekent dat de build nog draait.
 $script:TerminalRunStates = @('Succeeded', 'PartiallySucceeded', 'Failed', 'Canceled')

@@ -893,7 +893,7 @@ try {
         Assert-Equal 1 @($context.TestVmSink).Count 'de VM telt mee'
         Assert-True ($text -match 'Staat van de eerste start op de VM:') 'de staat van de eerste start is erbij gezocht'
         Assert-True ($text -match 'entra-join-timeout') 'en toont waarom de eerste start niet klaar kwam'
-        $diagnosis = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'first-boot\.json' })
+        $diagnosis = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'first-boot\.json' -and $_ -notmatch 'RiseDiagnosePart' })
         Assert-Equal 1 $diagnosis.Count 'een keer gelezen'
         Assert-True ($diagnosis[0] -notmatch 'New-Object|::|\[System|Add-Type') 'het hulpscript gebruikt alleen cmdlets, zodat het ook in Constrained Language Mode werkt'
         Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'

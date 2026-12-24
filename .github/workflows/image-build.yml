@@ -1,9 +1,13 @@
 name: Image build (Azure)
 
 # Bouwt een nieuwe imageversie (mode build) met een eigen bouw-VM zonder Image Builder (buildMethod vm, de standaard) of met Image Builder
-# (buildMethod aib), ruimt achtergebleven objecten op (mode cleanup) of controleert alleen de installatie en de sjablonen (mode check).
+# (buildMethod aib), ruimt achtergebleven objecten op (mode cleanup), controleert alleen de installatie en de sjablonen (mode check) of test een
+# BESTAANDE imageversie zonder te bouwen (mode test).
 # Welke bouwmethode een run gebruikt, staat in de configuratie; de stappen van deze workflow zijn voor beide gelijk.
 # Mode check leest en valideert alleen: er wordt niets gemaakt en er zijn geen kosten. Draai die eerst, voordat een build draait.
+# Mode test heeft de invoer version nodig (de exacte naam van een bestaande versie, nooit latest): de run leest alleen of die versie er is en
+# klaar is, draait dan alleen de teststap met een test-VM en een eigen testnetwerk, ruimt op en telt de kosten. Er is geen bouw-VM, er komt
+# geen nieuwe versie en er verandert niets in de galleries.
 # De Azure-job start pas na goedkeuring van de eigenaar in de environment azure-proof. Die environment laat alleen
 # de branch main toe, dus deze workflow draait alleen na een merge. Er is geen opgeslagen wachtwoord: de aanmelding
 # gebruikt OpenID Connect.
@@ -22,14 +26,20 @@ on:
         required: false
         default: image/config/rise-test.json
       mode:
-        description: build bouwt een nieuwe imageversie, check leest en valideert alleen (niets gemaakt, geen kosten), cleanup ruimt achtergebleven objecten van het project op
+        description: build bouwt een nieuwe imageversie, check leest en valideert alleen (niets gemaakt, geen kosten), test test een bestaande versie zonder te bouwen (geef ook version op), cleanup ruimt achtergebleven objecten van het project op
         type: choice
         required: false
         default: build
         options:
           - build
           - check
+          - test
           - cleanup
+      version:
+        description: Alleen bij mode test. De exacte naam van een bestaande imageversie, bijvoorbeeld 2026.12.1 (nooit latest). Leeg bij elke andere mode.
+        type: string
+        required: false
+        default: ''
       cleanup_older_than_hours:
         description: Alleen bij cleanup. Ruim alleen objecten op die ouder zijn dan dit aantal uren. 0 betekent alles van het project.
         type: string
@@ -46,6 +56,8 @@ jobs:
     timeout-minutes: 30
     env:
       INPUT_CONFIG: ${{ inputs.config }}
+      INPUT_MODE: ${{ inputs.mode }}
+      INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,8 +71,12 @@ jobs:
       - name: Controleer de configuratie, de pakketten, het manifest en de Bicep-bestanden
         shell: pwsh
         run: |
+          # Bij mode test controleert dit ook de invoer version (een exacte naam, nooit latest); bij elke andere mode moet die leeg zijn.
+          $mode = if ($env:INPUT_MODE -eq 'test') { 'test' } else { 'build' }
           ./image/build/Invoke-ImageBuild.ps1 `
             -PreflightOnly `
+            -Mode $mode `
+            -Version $env:INPUT_VERSION `
             -Config $env:INPUT_CONFIG `
             -Repository $env:GITHUB_REPOSITORY `
             -CommitSha $env:GITHUB_SHA `
@@ -74,7 +90,8 @@ jobs:
     needs: offline
     runs-on: windows-latest
     # Een job op een door GitHub gehoste runner draait hoogstens 360 minuten. De bouwstap (270) en de opruimstap (80) passen daarin;
-    # de run eindigt zelf 15 minuten voor het einde van de bouwstap. De getallen staan ook in image/build/ImageBuild.Lib.ps1 en het schema;
+    # de run eindigt zelf 15 minuten voor het einde van de bouwstap. De teststap van mode test (150) heeft dezelfde reserve en dezelfde
+    # opruimstap. De getallen staan ook in image/build/ImageBuild.Lib.ps1 en het schema;
     # image/tests/Test-BuildWorkflow.ps1 controleert dat ze bij elkaar passen.
     timeout-minutes: 360
     environment: azure-proof
@@ -88,6 +105,7 @@ jobs:
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       INPUT_CONFIG: ${{ inputs.config }}
       INPUT_MODE: ${{ inputs.mode }}
+      INPUT_VERSION: ${{ inputs.version }}
       INPUT_OLDER_THAN_HOURS: ${{ inputs.cleanup_older_than_hours }}
     steps:
       - name: Checkout
@@ -152,8 +170,26 @@ jobs:
         run: |
           ./image/build/Invoke-ImageCleanup.ps1 -Mode Leftovers -OlderThanHours ([int] $env:INPUT_OLDER_THAN_HOURS)
 
+      - name: Test een bestaande versie (geen bouw-VM, geen nieuwe versie)
+        if: ${{ inputs.mode == 'test' }}
+        shell: pwsh
+        timeout-minutes: 150
+        run: |
+          $arguments = @{
+            Config = $env:INPUT_CONFIG
+            Repository = $env:GITHUB_REPOSITORY
+            CommitSha = $env:GITHUB_SHA
+            Ref = $env:GITHUB_REF
+            RunId = $env:GITHUB_RUN_ID
+            RunAttempt = [int] $env:GITHUB_RUN_ATTEMPT
+            WorkDirectory = (Join-Path $env:RUNNER_TEMP 'rise-test')
+            Mode = 'test'
+            Version = $env:INPUT_VERSION
+          }
+          ./image/build/Invoke-ImageBuild.ps1 @arguments
+
       - name: Ruim het sjabloon en de resource groups van deze run op
-        if: ${{ always() && steps.login.outcome == 'success' && inputs.mode == 'build' }}
+        if: ${{ always() && steps.login.outcome == 'success' && (inputs.mode == 'build' || inputs.mode == 'test') }}
         shell: pwsh
         timeout-minutes: 80
         run: |
