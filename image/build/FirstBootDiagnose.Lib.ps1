@@ -682,5 +682,9 @@ function Get-FirstBootDiagnoseSectionLine {
     if ((Get-OptionalProperty -InputObject $Result -Name 'FirstStart' -Default 'niet bereikt') -eq 'geslaagd') {
         return @("- ${name}: de eerste start slaagde; geen diagnose nodig.")
     }
+    $entra = @(Get-EntraJoinSectionLine -Result $Result)
+    if ($entra.Count -gt 0) {
+        return @("- ${name}: de Entra-join mislukte (stap entra-join); de pipeline wachtte daarom niet op de eerste start en er is geen diagnose van de eerste start. De meting en het logboek van de extensie staan hieronder.", '') + $entra
+    }
     return @("- ${name}: de test-VM bereikte de eerste start niet (mislukt in stap $($Result.Stage)); er is geen diagnose van de eerste start.")
 }

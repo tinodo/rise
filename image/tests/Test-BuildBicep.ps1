@@ -66,7 +66,7 @@ Invoke-ImageTest -Name 'Bicep: de gegenereerde parameters passen bij de paramete
 
     $config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
     $settings = Get-PostBuildSettings -Config $config
-    $plan = @(Get-TestVmPlan -Config $config -Settings $settings)[0]
+    $plan = @(Get-TestVmPlan -Config $config -Settings $settings -RunId '1234567890' -RunAttempt 1)[0]
     $sample = 'Voorbeeld' + '-wachtwoord-1'
     $vmArguments = @{
         Plan = $plan; Settings = $settings; ImageDefinitionName = $config.imageDefinition; ImageVersion = '2026.12.2'
@@ -464,7 +464,7 @@ Invoke-ImageTest -Name 'Parameters: de bouw-VM krijgt een exacte versie, een eig
     Assert-True ($testBicep -match "(?m)^param adminUsername string = '(?<name>[^']+)'") 'test-vm.bicep heeft een standaardwaarde voor adminUsername'
     Assert-Equal $script:TestVmAdminUsername $Matches['name'] 'de standaardwaarde in test-vm.bicep is het beheerdersaccount van de test-VM'
     Assert-True ($script:BuildAdminUsername -ine $script:TestVmAdminUsername) 'en de twee verschillen'
-    Assert-True ($parameters.computerName.Length -le 15 -and $parameters.computerName -cne 'risetest1') 'de computernaam van de bouw-VM past in 15 tekens'
+    Assert-True ($parameters.computerName.Length -le 15 -and $parameters.computerName -cnotmatch '^rt[0-9]{8}a[0-9]+i[0-9]+$') 'de computernaam van de bouw-VM past in 15 tekens en lijkt niet op die van een test-VM'
     $json = ConvertTo-DeploymentParameterFile -Parameters $parameters
     Assert-True (-not (Test-TextContainsGuid -Text $json)) 'geen GUID in de parameters'
     Assert-True (-not $json.Contains('subscriptions/')) 'geen resource-ID in de parameters'

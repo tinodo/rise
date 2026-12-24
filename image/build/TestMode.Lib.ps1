@@ -135,7 +135,7 @@ function Invoke-ImageTestExisting {
         Assert-ImageTestConfig -Config $config
         Assert-AzResourceProviderRegistered -Namespace @(Get-RequiredResourceProvider -Method 'vm')
         $settings = Get-PostBuildSettings -Config $config
-        $plans = @(Get-TestVmPlan -Config $config -Settings $settings)
+        $plans = @(Get-TestVmPlan -Config $config -Settings $settings -RunId ([string] $Context.RunId) -RunAttempt $Context.RunAttempt)
         # Geen build-VM in deze run: alleen de test-VM's tellen mee voor de grens van een proef.
         [void] (Assert-VmBudget -TestVmCount $plans.Count -BuildVmCount 0)
 
@@ -162,6 +162,7 @@ function Invoke-ImageTestExisting {
                 WorkDirectory = $Context.WorkDirectory
                 RepositoryRoot = $Context.RepositoryRoot
                 RunId = $Context.RunId
+                RunAttempt = $Context.RunAttempt
                 RunResourceGroup = $parameters.RunResourceGroup
                 RunTags = $parameters.RunResourceGroupTags
                 TestVmTemplate = $Preflight.Compiled['test-vm']

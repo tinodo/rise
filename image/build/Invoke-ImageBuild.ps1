@@ -192,7 +192,7 @@ function Invoke-ImageBuildPreflight {
     $plannedTestVms = if ($postBuild.Enabled) { @($postBuild.Galleries).Count } else { 0 }
     [void] (Assert-VmBudget -TestVmCount $plannedTestVms)
     $testProfile = New-PostBuildProfile -Config $config -RepositoryRoot $Context.RepositoryRoot
-    $testPlans = @(Get-TestVmPlan -Config $config -Settings $postBuild)
+    $testPlans = @(Get-TestVmPlan -Config $config -Settings $postBuild -RunId ([string] $Context.RunId) -RunAttempt $Context.RunAttempt)
     [void] (New-TestVmParameters -Plan $testPlans[0] -Settings $postBuild -ImageDefinitionName $config.imageDefinition -ImageVersion '2000.1.1' `
             -Tags ([ordered]@{ 'rise-owner' = 'rise' }) -ProfileJson $testProfile.Json -AdminPassword (New-TestVmPassword) -Phase Vm)
     if ($postBuild.Enabled) {
@@ -679,6 +679,7 @@ function Invoke-ImageBuildAzure {
                     WorkDirectory = $Context.WorkDirectory
                     RepositoryRoot = $Context.RepositoryRoot
                     RunId = $Context.RunId
+                    RunAttempt = $Context.RunAttempt
                     RunResourceGroup = $parameters.RunResourceGroup
                     RunTags = $parameters.RunResourceGroupTags
                     TestVmTemplate = $Preflight.Compiled['test-vm']

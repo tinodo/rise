@@ -122,6 +122,8 @@ function Set-FakeAz {
         ProbeNotJson = $false
         FirstBootText = ''
         Hygiene = $null
+        EntraJoin = @()
+        EntraLog = $null
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -142,6 +144,10 @@ function Set-FakeAz {
         Passwords = [System.Collections.Generic.List[string]]::new()
         VmExists = $false
         Deleted = 0
+        EntraPolls = 0
+        EntraLogReads = 0
+        EntraScripts = [System.Collections.Generic.List[string]]::new()
+        ComputerNames = @{}
     }
     Set-AzSafeRunner -Runner {
         param($Arguments)
@@ -199,6 +205,9 @@ function Invoke-VmFakeCommand {
             if (-not $entra) {
                 if (-not $fake.Passwords.Contains([string] $parameters.adminPassword.value)) { $fake.Passwords.Add([string] $parameters.adminPassword.value) }
                 $fake.VmExists = $true
+                if ($parameters.PSObject.Properties['vmName'] -and $parameters.PSObject.Properties['computerName']) {
+                    $fake.ComputerNames[[string] $parameters.vmName.value] = [string] $parameters.computerName.value
+                }
             }
             $phase = if ($entra) { 'Entra' } else { 'Vm' }
             if ($options.FailDeployment -eq $phase) {
@@ -226,6 +235,27 @@ function Invoke-VmFakeCommand {
             return $null
         }
         'vm run-command' {
+            # De metingen van de Entra-join staan buiten de telling van FailRunCommands en de lijst met scripts van de probe: ze komen bij elke test-VM
+            # met entraJoin voor de eerste start, en de opties EntraJoin en EntraLog sturen ze.
+            $entraFile = ([string] (Get-OptionValue -Arguments $Arguments -Name '--scripts')).TrimStart('@')
+            $entraText = Get-Content -LiteralPath $entraFile -Raw
+            if ($entraText -match 'RISE-ENTRA-LOG') {
+                $fake.EntraLogReads++
+                $fake.EntraScripts.Add($entraText)
+                if ($options.EntraLog -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) Run command extension execution is in progress.' }
+                if ($null -ne $options.EntraLog) { return New-RunCommandAnswer -StdOut ([string] $options.EntraLog) }
+                $sample = 'ENTRA-LOG 2026-12-21 20:10:00Z id 1 x19: AAD Join failed with status code: -2145648509. AzureSecureVMJoinOperation: DeviceEnroller:AzureSecureVMEnroll failed 0x801c0083. The hostname is already used by another device in this tenant, please change the VM name to redeploy the extension.'
+                return New-RunCommandAnswer -StdOut ($sample + "`n" + 'RISE-ENTRA-LOG {"ok":true,"events":19,"distinct":1}')
+            }
+            if ($entraText -match 'RISE-ENTRA \{') {
+                $item = Get-FakeSequenceItem -Sequence $options.EntraJoin -Index $fake.EntraPolls
+                $fake.EntraPolls++
+                $fake.EntraScripts.Add($entraText)
+                if ($null -eq $item -or $item -eq 'YES') { return New-RunCommandAnswer -StdOut 'RISE-ENTRA {"azureAdJoined":"YES","domainJoined":"NO"}' }
+                if ($item -eq 'NO') { return New-RunCommandAnswer -StdOut 'RISE-ENTRA {"azureAdJoined":"NO","domainJoined":"NO"}' }
+                if ($item -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                return New-RunCommandAnswer -StdOut ([string] $item)
+            }
             $fake.RunCommandCalls++
             if ($fake.RunCommandCalls -le $options.FailRunCommands) {
                 return New-Answer -ExitCode 1 -Error "ERROR: (Conflict) Run command extension execution is in progress. Correlation $guidInError"
@@ -252,8 +282,10 @@ function Invoke-VmFakeCommand {
                 $hygiene = $options.Hygiene
                 if ($hygiene -is [string]) { return New-RunCommandAnswer -StdOut $hygiene }
                 $vmNumber = ([string] (Get-OptionValue -Arguments $Arguments -Name '--name')) -replace '\D', ''
+                $deployedName = [string] (Get-OptionValue -Arguments $Arguments -Name '--name')
+                $computerName = if ($fake.ComputerNames.ContainsKey($deployedName)) { $fake.ComputerNames[$deployedName].ToUpperInvariant() } else { "RISETEST$vmNumber" }
                 $xamlPackage = { [ordered]@{ found = 1; status = 'Ok'; partial = $false; installed = 0; staged = 0; other = 0 } }
-                $values = [ordered]@{ computerName = "RISETEST$vmNumber"; buildAdminListed = $false; buildAccounts = @(); buildMembers = @(); buildFolders = @(); adminRid = '500'; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @(); buildMarker = $false
+                $values = [ordered]@{ computerName = $computerName; buildAdminListed = $false; buildAccounts = @(); buildMembers = @(); buildFolders = @(); adminRid = '500'; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @(); buildMarker = $false
                     xaml = [ordered]@{ build = '26200'; revision = 10253; packages = [ordered]@{ 'MicrosoftWindows.Client.CBS' = (& $xamlPackage); 'Microsoft.UI.Xaml.CBS' = (& $xamlPackage); 'MicrosoftWindows.Client.Core' = (& $xamlPackage) } } }
                 if ($null -ne $hygiene) { foreach ($key in $hygiene.Keys) { $values[$key] = $hygiene[$key] } }
                 return New-RunCommandAnswer -StdOut ('RISE-HYGIENE ' + ($values | ConvertTo-Json -Depth 6 -Compress))
@@ -462,16 +494,50 @@ try {
         Assert-Equal 64 (New-TestVmPassword -Length 64).Length 'een andere lengte'
     }
 
+    Invoke-ImageTest -Name 'Computernaam van een test-VM: uniek per run, poging en index, herleidbaar, hoogstens 15 tekens en nooit alleen cijfers' -Action {
+        Assert-Equal 'rt74783276a1i1' (New-TestVmComputerName -RunId '51474783276' -RunAttempt 1 -Index 1) 'rt, de laatste 8 cijfers van het run-id, a en de poging, i en de index'
+        Assert-Equal 'rt74783276a2i1' (New-TestVmComputerName -RunId '51474783276' -RunAttempt 2 -Index 1) 'een tweede poging van dezelfde run heeft een eigen naam'
+        Assert-Equal 'rt74783276a1i2' (New-TestVmComputerName -RunId '51474783276' -RunAttempt 1 -Index 2) 'een tweede VM van dezelfde run heeft een eigen naam'
+        Assert-Equal 'rt00001234a1i1' (New-TestVmComputerName -RunId '1234' -RunAttempt 1 -Index 1) 'een kort run-id wordt met nullen aangevuld'
+        Assert-Equal 'rt34567890a1i1' (New-TestVmComputerName -RunId '1234567890' -RunAttempt 1 -Index 1) 'alleen de laatste 8 cijfers tellen'
+        $names = foreach ($run in '51474783276', '51474783277', '51429100387', '51210696682') {
+            foreach ($attempt in 1, 2, 9) {
+                foreach ($index in 1, 2, 9, 10, 19, 20, 99) { New-TestVmComputerName -RunId $run -RunAttempt $attempt -Index $index }
+            }
+        }
+        Assert-Equal @($names).Count @($names | Select-Object -Unique).Count 'elke combinatie van run, poging en index geeft een andere naam'
+        foreach ($name in $names) {
+            Assert-True ($name.Length -le 15) "$name past in 15 tekens"
+            Assert-True ($name -cmatch '^[a-z0-9]+$' -and $name -notmatch '^[0-9]+$') "$name heeft alleen letters en cijfers en is niet alleen cijfers"
+            Assert-True (Test-TestVmComputerName -Name $name) "$name is een geldige computernaam"
+        }
+        Assert-Equal 'rt74783276a9i99' (New-TestVmComputerName -RunId '51474783276' -RunAttempt 9 -Index 99) 'de langste naam'
+        Assert-Equal 15 (New-TestVmComputerName -RunId '51474783276' -RunAttempt 9 -Index 99).Length 'de langste naam is precies 15 tekens'
+        Assert-Throws { New-TestVmComputerName -RunId '51474783276' -RunAttempt 10 -Index 1 } 'poging' 'een poging die niet past, wordt geweigerd'
+        Assert-Throws { New-TestVmComputerName -RunId '51474783276' -RunAttempt 0 -Index 1 } 'poging' 'poging 0 bestaat niet'
+        Assert-Throws { New-TestVmComputerName -RunId '51474783276' -RunAttempt 1 -Index 100 } 'index' 'een index die niet past, wordt geweigerd'
+        Assert-Throws { New-TestVmComputerName -RunId '51474783276' -RunAttempt 1 -Index 0 } 'index' 'index 0 bestaat niet'
+        Assert-Throws { New-TestVmComputerName -RunId 'abc' -RunAttempt 1 -Index 1 } 'cijfers' 'een run-id zonder cijfers wordt geweigerd'
+        Assert-Throws { New-TestVmComputerName -RunId '' -RunAttempt 1 -Index 1 } 'Cannot bind|empty string|cijfers' 'een leeg run-id wordt geweigerd'
+        foreach ($bad in '', 'risetest1234567890', '12345678', '-abc', 'abc-', 'ab_c', 'ab.c', 'ab c') {
+            Assert-True (-not (Test-TestVmComputerName -Name $bad)) "'$bad' is geen geldige computernaam"
+        }
+        Assert-True (Test-TestVmComputerName -Name 'rt-1234') 'een koppelteken in het midden mag'
+        Assert-True (-not (Test-TestVmComputerName -Name $null)) 'een lege naam is niet geldig'
+    }
+
     Invoke-ImageTest -Name 'Parameters van de test-VM: per fase, zonder ID''s en alleen met een exacte versie' -Action {
         $config = Read-ImageConfig -Path 'image/config/rise-test.json'
         $settings = Get-PostBuildSettings -Config $config
         $settings.Galleries = @('rise_exam_primary', 'rise_exam_standby')
-        $plans = @(Get-TestVmPlan -Config $config -Settings $settings)
+        $plans = @(Get-TestVmPlan -Config $config -Settings $settings -RunId '1234567890' -RunAttempt 1)
         Assert-Equal 2 $plans.Count 'een plan per gallery'
         Assert-Equal 'westeurope' $plans[0].Region 'de regio uit targetRegions van de gallery'
         Assert-Equal 'swedencentral' $plans[1].Region 'de reservegallery heeft zijn eigen regio'
         Assert-Equal 'vm-risetest-2' $plans[1].VmName 'eigen naam per VM'
-        Assert-Equal 'risetest2' $plans[1].ComputerName 'computernaam van hoogstens 15 tekens'
+        Assert-Equal 'rt34567890a1i2' $plans[1].ComputerName 'computernaam van hoogstens 15 tekens, per run, poging en index'
+        Assert-Equal 'rt34567890a1i1' $plans[0].ComputerName 'en de eerste VM heet anders'
+        Assert-Equal 'rt34567890a2i1' @(Get-TestVmPlan -Config $config -Settings $settings -RunId '1234567890' -RunAttempt 2)[0].ComputerName 'een tweede poging heet anders'
         Assert-Equal 'rg-rise-gallery-standby' $plans[1].GalleryResourceGroup 'de resource group van de gallery'
         $tags = [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-run' = '1234567890' }
         $sampleSecret = 'Voorbeeld' + '-1.wachtwoord'
@@ -479,11 +545,13 @@ try {
         $vm = New-TestVmParameters @arguments -Phase Vm
         Assert-True ($vm.deployVm -eq $true -and $vm.joinEntra -eq $false) 'fase Vm maakt het netwerk en de VM'
         Assert-Equal $sampleSecret $vm.adminPassword 'het wachtwoord gaat in fase Vm mee'
+        Assert-Equal 'rt34567890a1i1' $vm.computerName 'de unieke computernaam gaat naar het sjabloon'
         Assert-Equal 'rise' $vm.tags['rise-owner'] 'de tags van de run'
         Assert-Equal 'Standard_D4s_v5' $vm.vmSize 'de maat uit postBuild'
         Assert-Equal 'westeurope' $vm.location 'in de regio van de gallery'
         $entra = New-TestVmParameters @arguments -Phase Entra
         Assert-True ($entra.deployVm -eq $false -and $entra.joinEntra -eq $true) 'fase Entra zet alleen de extensie'
+        Assert-Equal $vm.computerName $entra.computerName 'beide fasen gebruiken dezelfde computernaam'
         Assert-True (-not $entra.Contains('adminPassword') -and -not $entra.Contains('profileJson')) 'het wachtwoord en het profiel gaan niet nogmaals mee'
         $withoutPassword = [ordered]@{}
         foreach ($key in $vm.Keys) { if ($key -ne 'adminPassword') { $withoutPassword[$key] = $vm[$key] } }
@@ -494,8 +562,15 @@ try {
         $arguments.ImageVersion = '2026.12.2'
         $arguments.AdminPassword = ''
         Assert-Throws { New-TestVmParameters @arguments -Phase Vm } 'beheerderswachtwoord' 'zonder wachtwoord geen VM'
+        $arguments.AdminPassword = $sampleSecret
+        $withoutRun = @(Get-TestVmPlan -Config $config -Settings $settings)
+        Assert-Equal '' $withoutRun[0].ComputerName 'een plan zonder run-id heeft geen computernaam: het is alleen om de galleries te lezen'
+        $arguments.Plan = $withoutRun[0]
+        Assert-Throws { New-TestVmParameters @arguments -Phase Vm } 'geldige computernaam' 'zonder computernaam maakt de pipeline geen VM'
+        $arguments.Plan = [pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; GalleryResourceGroup = 'rg-rise-gallery-primary'; Region = 'westeurope'; VmName = 'vm-risetest-1'; ComputerName = '1234567'; NetworkName = 'vnet-risetest-1' }
+        Assert-Throws { New-TestVmParameters @arguments -Phase Vm } 'geldige computernaam' 'een computernaam van alleen cijfers wordt geweigerd'
         $settings.Galleries = @('bestaat-niet')
-        Assert-Throws { Get-TestVmPlan -Config $config -Settings $settings } 'niet in galleries' 'een onbekende gallery'
+        Assert-Throws { Get-TestVmPlan -Config $config -Settings $settings -RunId '1234567890' } 'niet in galleries' 'een onbekende gallery'
     }
 
     Invoke-ImageTest -Name 'Run Command: het antwoord wordt gelezen en de scripttekst gaat via een bestand' -Action {
@@ -800,6 +875,9 @@ try {
         Assert-Equal 1 @($texts | Where-Object { $_ -match 'RISE-HYGIENE' }).Count 'een controle van het image per test-VM'
         Assert-True (@($texts | Where-Object { $_ -match 'RISE-HYGIENE' })[0] -notmatch '\[[A-Za-z.]+\]::') 'de controle van het image gebruikt geen .NET-aanroepen (Constrained Language Mode)'
         Assert-Equal 4 @($texts | Where-Object { $_ -eq 'C:\RISE\probe.ps1' }).Count 'vier probes: drie voor de herstart, een erna'
+        Assert-Equal 1 $script:VmFake.EntraPolls 'de Entra-join is een keer gemeten: AzureAdJoined was meteen YES'
+        Assert-Equal 0 $script:VmFake.EntraLogReads 'het logboek van de extensie is niet gelezen: de join lukte'
+        Assert-True (@($script:VmFake.EntraScripts | Where-Object { $_ -match '\[(?!regex\])[A-Za-z.]+\]::' }).Count -eq 0) 'de meting van de Entra-join gebruikt alleen [regex] als .NET-aanroep (Constrained Language Mode)'
 
         $parameters = @($script:VmFake.Deployments)
         Assert-Equal 2 $parameters.Count 'twee uitrollen: de VM en de Entra-extensie'
@@ -807,6 +885,8 @@ try {
         Assert-Equal $runGroup $parameters[0].Group 'in de resource group van de run'
         Assert-Equal 'westeurope' $parameters[0].Parameters.location.value 'in de regio van de gallery'
         Assert-Equal 'vm-risetest-1' $parameters[0].Parameters.vmName.value 'de naam van de VM'
+        Assert-Equal 'rt34567890a1i1' $parameters[0].Parameters.computerName.value 'de computernaam is uniek per run, poging en index'
+        Assert-Equal 'rt34567890a1i1' $parameters[1].Parameters.computerName.value 'de extensie hoort bij dezelfde VM'
         Assert-Equal 'rise' $parameters[0].Parameters.tags.value.'rise-owner' 'de tags van de run'
         Assert-True ($parameters[0].Parameters.profileJson.value -match '"profileId":"posttest"') 'het testprofiel gaat mee'
         Assert-True ($parameters[0].Parameters.adminPassword.value.Length -ge 24) 'een lang wachtwoord'
@@ -816,9 +896,10 @@ try {
         $text = ($result.Lines -join "`n")
         Assert-True ($text -match 'Modus van de applicatiecontrole: enforced') 'de modus'
         Assert-True ($text -match 'Test-VM 1 \(gallery rise_exam_primary, regio westeurope\): GESLAAGD') 'de uitkomst per VM'
-        Assert-True ($text -match 'Meetpunt Entra-join') 'het meetpunt voor de Entra-join'
+        Assert-True ($text -match 'Meetpunt Entra-join: de extensie AADLoginForWindows was klaar na .* minuten \(dat bewijst de join niet\); dsregcmd /status op de VM meldde AzureAdJoined=YES na') 'het meetpunt voor de Entra-join: de extensie en de echte staat'
+        Assert-True ($text -match 'Computernaam van de VM: rt34567890a1i1; AzureAdJoined was YES: er staat een apparaat met deze naam in Entra') 'de computernaam en het apparaat dat in Entra achterblijft'
         Assert-True ($text -match 'Meetpunt tijd tot ready.*met een herstart') 'het meetpunt voor de tijd tot ready'
-        Assert-True ($text -match 'Duur per stap: replicatie .* vm-maken .* vm-agent .* entra-join .* eerste-start .* herstart .* na-herstart .* aanvalstest .* verwijderen') 'de duur van elke stap'
+        Assert-True ($text -match 'Duur per stap: replicatie .* vm-maken .* vm-agent .* entra-extensie .* entra-join .* eerste-start .* herstart .* na-herstart .* aanvalstest .* verwijderen') 'de duur van elke stap'
         Assert-True ($text -match 'Probe: ready=true') 'de probe'
         Assert-True ($text -match 'Aanvalstest: pass=true') 'de aanvalstest'
         Assert-True ($text -match 'Test-VM verwijderd: ja') 'verwijderd'
@@ -874,6 +955,125 @@ try {
         Assert-Equal 1 @($script:Calls | Where-Object { $_ -eq 'deployment group create' }).Count 'alleen de VM is uitgerold'
         Assert-Equal 1 $script:VmFake.Deleted 'de VM die er al was, is verwijderd'
         Assert-Equal 1 @($context.TestVmSink).Count 'en telt mee'
+    }
+
+    Invoke-ImageTest -Name 'Entra-join: de uitvoer van de meting wordt streng gelezen en alleen YES en NO tellen' -Action {
+        $ok = ConvertFrom-EntraJoinOutput -Text "ruis`nRISE-ENTRA {""azureAdJoined"":""YES"",""domainJoined"":""NO""}`nmeer ruis"
+        Assert-True ($ok.Valid -and $ok.AzureAdJoined -eq 'YES' -and $ok.DomainJoined -eq 'NO') 'een geldige uitvoer'
+        $no = ConvertFrom-EntraJoinOutput -Text 'RISE-ENTRA {"azureAdJoined":"NO","domainJoined":"YES"}'
+        Assert-True ($no.Valid -and $no.AzureAdJoined -eq 'NO' -and $no.DomainJoined -eq 'YES') 'NO is een uitkomst'
+        $odd = ConvertFrom-EntraJoinOutput -Text 'RISE-ENTRA {"azureAdJoined":"yes","domainJoined":"MISSCHIEN"}'
+        Assert-True ($odd.Valid -and $odd.AzureAdJoined -eq 'onbekend' -and $odd.DomainJoined -eq 'onbekend') 'een andere waarde (ook kleine letters) is onbekend en komt niet verder'
+        Assert-True (-not (ConvertFrom-EntraJoinOutput -Text 'AzureAdJoined : YES').Valid) 'zonder resultaatregel is de uitvoer niet geldig'
+        Assert-True (-not (ConvertFrom-EntraJoinOutput -Text 'RISE-ENTRA {kapot').Valid) 'kapotte JSON ook niet'
+        Assert-True (-not (ConvertFrom-EntraJoinOutput -Text $null).Valid) 'niets ook niet'
+        Assert-Equal 'onbekend' (ConvertFrom-EntraJoinOutput -Text 'RISE-ENTRA {"domainJoined":"NO"}').AzureAdJoined 'een ontbrekend veld is onbekend'
+
+        $known = @(Get-EntraJoinExplanation -Text 'AAD Join failed with status code: -2145648509. DeviceEnroller:AzureSecureVMEnroll failed 0x801c0083.')
+        Assert-Equal 1 $known.Count 'een code, een uitleg (het getal en de hex-waarde tellen samen een keer)'
+        Assert-True ($known[0] -match '^-2145648509 \(0x801c0083\): de hostnaam .* al in gebruik door een ander apparaat in de tenant') 'de uitleg van 0x801c0083'
+        Assert-True (@(Get-EntraJoinExplanation -Text 'exit code -2145648574').Count -eq 1 -and @(Get-EntraJoinExplanation -Text 'exit code -2145648574')[0] -match 'tenantgegevens') 'de uitleg van -2145648574'
+        Assert-True (@(Get-EntraJoinExplanation -Text 'status 0X801C0021')[0] -match 'enterpriseregistration') 'de hex-waarde in hoofdletters'
+        Assert-Equal 0 @(Get-EntraJoinExplanation -Text 'status code -21456485091 en 0x801c00831').Count 'een langer getal is een andere code'
+        Assert-Equal 0 @(Get-EntraJoinExplanation -Text 'een melding zonder code').Count 'zonder bekende code geen uitleg'
+        Assert-Equal 0 @(Get-EntraJoinExplanation -Text $null).Count 'zonder tekst geen uitleg'
+    }
+
+    Invoke-ImageTest -Name 'Entra-join: de pipeline meet AzureAdJoined met dsregcmd en wacht tot YES, ook als de extensie al klaar meldde' -Action {
+        Set-FakeAz -Options @{ EntraJoin = @('NO', 'NO', 'YES'); Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 'e1' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-True $result.Passed ('de tests slagen: ' + ($result.Lines -join ' | '))
+        Assert-Equal 3 $script:VmFake.EntraPolls 'drie metingen: twee keer NO, daarna YES'
+        Assert-Equal 0 $script:VmFake.EntraLogReads 'het logboek van de extensie is niet gelezen: de join lukte'
+        Assert-Equal 'C:\RISE\probe.ps1' $script:VmFake.ScriptTexts[0].Trim() 'de eerste start wordt pas afgewacht na de join'
+        Assert-True ($captured.Output -match 'Entra-join 1: AzureAdJoined=NO' -and $captured.Output -match 'Entra-join 3: AzureAdJoined=YES') 'het log toont elke meting'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match 'dsregcmd /status op de VM meldde AzureAdJoined=YES na [0-9.]+ minuten wachten \(3 metingen\)') 'de samenvatting noemt de meting'
+        Assert-True ($text -notmatch 'NIET gelukt') 'en geen mislukking'
+        Assert-Equal 'entra-extensie,entra-join' (@($result.Results[0].Steps | Where-Object { $_.Name -like 'entra-*' } | ForEach-Object { $_.Name }) -join ',') 'twee stappen: de extensie en de meting'
+        Assert-True ($result.Results[0].EntraJoin.Joined -and $result.Results[0].EntraJoin.AzureAdJoined -eq 'YES' -and $result.Results[0].EntraJoin.Polls -eq 3) 'het resultaat bewaart de meting'
+        Assert-Equal "- Test-VM 1 (gallery rise_exam_primary, regio westeurope): de eerste start slaagde; geen diagnose nodig." (@($result.DiagnoseLines)[0]) 'de sectie Diagnose eerste start blijft kort'
+    }
+
+    Invoke-ImageTest -Name 'Entra-join: blijft AzureAdJoined NO, dan mislukt de stap met de meting, het logboek van de extensie en de uitleg, en de eerste start wordt niet afgewacht' -Action {
+        Set-FakeAz -Options @{ EntraJoin = @('NO'); Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 'e2' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-True (-not $result.Passed) 'de tests slagen niet'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match 'Fout in stap entra-join: De Entra-join is niet gelukt: dsregcmd /status op de VM meldde na [0-9.]+ minuten nog AzureAdJoined=NO \(\d+ metingen\)') 'de melding noemt de stap, de meting en de duur'
+        Assert-True ($text -match 'De extensie AADLoginForWindows meldt klaar, maar dat bewijst de join niet') 'en dat de extensie niets bewijst'
+        Assert-True ($script:VmFake.EntraPolls -ge 5 -and $script:VmFake.EntraPolls -le 20) "de lus is begrensd door de limiet ($($script:VmFake.EntraPolls) metingen)"
+        Assert-Equal 1 $script:VmFake.EntraLogReads 'het logboek van de extensie is een keer gelezen'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -eq 'C:\RISE\probe.ps1' }).Count 'de eerste start is niet afgewacht'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'acceptance' }).Count 'en de aanvalstest draait niet'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
+        Assert-Equal 1 @($context.TestVmSink).Count 'en telt mee'
+        Assert-True ($text -match 'Computernaam van de VM: rt34567890a1i1; AzureAdJoined was NO: volgens dsregcmd is er geen apparaat aangemaakt') 'de computernaam staat in de samenvatting'
+        Assert-True ($text -match 'de join is NIET gelukt') 'het meetpunt zegt dat'
+        $diagnose = $result.DiagnoseLines -join "`n"
+        Assert-True ($diagnose -match 'Test-VM 1 \(gallery rise_exam_primary, regio westeurope\): de Entra-join mislukte \(stap entra-join\); de pipeline wachtte daarom niet op de eerste start') 'de sectie Diagnose eerste start verwijst naar de Entra-join'
+        Assert-True ($diagnose -match '#### Entra-join van test-VM 1 \(gallery rise_exam_primary, regio westeurope\)') 'een eigen kopje'
+        Assert-True ($diagnose -match 'was AzureAdJoined=NO en DomainJoined=NO') 'de meting'
+        Assert-True ($diagnose -match 'De extensie AADLoginForWindows meldde klaar na [0-9.]+ minuten, maar de extensie meldt dat ook als de join mislukt') 'de extensie'
+        Assert-True ($diagnose -match '(?s)```text\r?\n2026-12-21 20:10:00Z id 1 x19: AAD Join failed with status code: -2145648509\. AzureSecureVMJoinOperation: DeviceEnroller:AzureSecureVMEnroll failed 0x801c0083\.[^\r\n]*\r?\n```') 'de regel van het logboek in een codeblok'
+        Assert-True ($diagnose -match '- -2145648509 \(0x801c0083\): de hostnaam \(de computernaam van de VM\) is al in gebruik door een ander apparaat in de tenant') 'de uitleg van de bekende code'
+        Assert-Equal 1 @($result.Results).Count 'een resultaat'
+        Assert-Equal 'entra-join' $result.Results[0].Stage 'mislukt in de stap entra-join'
+        Assert-Equal 'niet bereikt' $result.Results[0].FirstStart 'de eerste start is niet bereikt'
+        Assert-True ($null -eq $result.Results[0].Diagnose) 'er is geen diagnose van de eerste start'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text + "`n" + $diagnose) -Where 'het log en de samenvatting'
+    }
+
+    Invoke-ImageTest -Name 'Entra-join: een Run Command die mislukt of onleesbare uitvoer geeft, telt niet als YES en de tekst van de VM komt niet in het log' -Action {
+        Set-FakeAz -Options @{ EntraJoin = @('ERROR'); EntraLog = 'ERROR'; Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 'e3' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-True (-not $result.Passed) 'de tests slagen niet'
+        Assert-True (($result.Lines -join "`n") -match 'nog AzureAdJoined=onbekend') 'zonder antwoord blijft de staat onbekend'
+        Assert-True ($captured.Output -match 'Entra-join 1: AzureAdJoined=onbekend') 'het log toont de meting'
+        $diagnose = $result.DiagnoseLines -join "`n"
+        Assert-True ($diagnose -match 'Logboek van de extensie: niet gelezen \(de Run Command mislukte') 'een logboek dat niet te lezen was, wordt gemeld'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
+
+        $garbage = 'iets onverwachts ' + $mail
+        Set-FakeAz -Options @{ EntraJoin = @($garbage); EntraLog = $garbage; Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 'e3b' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-True (-not $result.Passed) 'ook onleesbare uitvoer is geen YES'
+        Assert-True ($captured.Output -match 'geen geldige resultaatregel RISE-ENTRA \(uitvoer: \d+ tekens in 1 regel\(s\); de tekst zelf wordt niet getoond\)') 'het log noemt alleen de omvang'
+        Assert-True (-not $captured.Output.Contains($mail) -and -not ($result.Lines -join "`n").Contains($mail) -and -not ($result.DiagnoseLines -join "`n").Contains($mail)) 'de tekst van de VM komt nergens in het log of de samenvatting'
+        Assert-True (($result.DiagnoseLines -join "`n") -match 'geen geldige resultaatregel RISE-ENTRA-LOG met ok waar') 'een logboek zonder resultaatregel wordt gemeld'
+    }
+
+    Invoke-ImageTest -Name 'Entra-join: de regels uit het logboek van de extensie zijn gemaskeerd, ASCII en begrensd, en een onbekende code krijgt geen verzonnen uitleg' -Action {
+        $guid = '00000000-0000-0000-0000-000000000812'
+        $profileFolder = 'C:\' + 'Users\' + 'jan.jansen' + '\AppData\Local\x'
+        $rows = @(
+            "ENTRA-LOG 2026-12-21 20:10:00Z id 1 x3: Fout voor $mail in $profileFolder met $guid en ``backticks`` en een teken $([char] 233) erbij",
+            ("ENTRA-LOG 2026-12-21 20:09:00Z id 2 x1: " + ('lang ' * 100))
+        )
+        foreach ($number in 3..30) { $rows += "ENTRA-LOG 2026-12-21 20:08:00Z id 3 x1: melding $number" }
+        Set-FakeAz -Options @{ EntraJoin = @('NO'); EntraLog = (($rows -join "`n") + "`n" + 'RISE-ENTRA-LOG {"ok":true,"events":40,"distinct":30}'); Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 'e4' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        $diagnose = $result.DiagnoseLines -join "`n"
+        Assert-True (-not $diagnose.Contains($mail) -and -not $diagnose.Contains('jan.jansen') -and -not $diagnose.Contains($guid)) 'geen e-mailadres, profielmap of GUID'
+        Assert-True ($diagnose -match 'Fout voor <upn> in .*\\Users\\<user>\\AppData\\Local\\x met <id> en') 'maskers op de plaats van de gegevens'
+        $block = [regex]::Match($diagnose, '(?s)```text\r?\n(.*?)\r?\n```').Groups[1].Value
+        Assert-True ($block -cmatch '\A[\x20-\x7e\r\n]+\z') 'alleen ASCII in het codeblok'
+        Assert-True ($block -notmatch '`') 'geen backticks in het codeblok'
+        Assert-Equal 14 @($block -split "`r?`n").Count 'hoogstens 14 regels'
+        Assert-True ((@($block -split "`r?`n") | Measure-Object -Property Length -Maximum).Maximum -le 230) 'elke regel is hoogstens 230 tekens'
+        Assert-True ($diagnose -match 'de oorzaak is niet vastgesteld') 'zonder bekende code staat er geen uitleg, alleen dat de oorzaak niet is vastgesteld'
+        Assert-True ($diagnose -match '40 gebeurtenis\(sen\)') 'het aantal gebeurtenissen uit de resultaatregel'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + ($result.Lines -join "`n") + "`n" + $diagnose) -Where 'het log en de samenvatting'
     }
 
     Invoke-ImageTest -Name 'Enforced: een eerste start die niet klaar komt, laat de run mislukken na de limiet en ruimt toch op' -Action {

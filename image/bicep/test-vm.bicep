@@ -15,7 +15,9 @@ param location string
 param tags object = {}
 
 param vmName string
+@minLength(1)
 @maxLength(15)
+@description('De Windows-computernaam: uniek per run, poging en index (rt, de laatste 8 cijfers van het run-id, a, de poging, i, de index). Een VM die aan Entra joint, laat een apparaat met deze naam achter; een volgende VM met dezelfde naam kan dan niet joinen (0x801c0083).')
 param computerName string
 param vmSize string = 'Standard_D4s_v5'
 
