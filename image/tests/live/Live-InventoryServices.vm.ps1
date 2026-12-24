@@ -6,7 +6,7 @@ Assert-LiveEnvironment
 . (Join-Path $PSScriptRoot '..\TestHelpers.ps1')
 
 # Live toets op de wegwerp-runner van GitHub, in Windows PowerShell 5.1 zoals op de build-VM. Hij leest alleen: de echte providers van
-# de inventaris voor diensten, drivers en geplande taken. Wat hij eist:
+# de inventaris voor diensten, drivers, geplande taken en firewallregels. Wat hij eist:
 #   - elke dienst heeft vier velden (naam, starttype, pad en account);
 #   - elke regel voor werk van Windows zelf in Inventory.ps1 past op de echte dienst als die op de runner bestaat: dezelfde naam, een
 #     toegestaan starttype, het exacte account en het exacte pad (bij Defender met de versie op de plaats van {version}). Een regel die
@@ -122,7 +122,7 @@ Invoke-ImageTest -Name 'Live: met de echte items als uitgangspunt is werk van Wi
     }
 }
 
-Invoke-ImageTest -Name 'Live: de echte drivers en taken van de runner (KslD, Defender, Edge Update) staan als METING in de uitvoer' -Action {
+Invoke-ImageTest -Name 'Live: de echte drivers, taken en firewallregels van de runner (KslD, Defender, Edge Update, Edge) staan als METING in de uitvoer' -Action {
     $drivers = @(Get-RiseDriverItem)
     Assert-True ($drivers.Count -gt 20) 'de runner heeft meer dan twintig drivers'
     foreach ($name in 'KslD', 'WdFilter', 'WdBoot', 'WdNisDrv', 'MsSecFlt') {
@@ -142,6 +142,14 @@ Invoke-ImageTest -Name 'Live: de echte drivers en taken van de runner (KslD, Def
     if ($edge.Count -eq 0) { 'METING: er zijn geen taken van Edge Update op deze runner' | Out-Host }
     foreach ($task in ($edge | Select-Object -First 6)) { ('METING: taak ' + $task) | Out-Host }
     ('METING: ' + @($tasks | Where-Object { $_ -match '^\\Microsoft\\Windows\\Windows Defender\\' }).Count + ' taken van Defender onder \Microsoft\Windows\Windows Defender') | Out-Host
+
+    # Edge zet firewallregels met een GUID als naam; op een ontwikkel-pc stonden er 53 met de naam Microsoft Edge (mDNS-In).
+    $rules = @(Get-RiseFirewallRuleItem)
+    Assert-True ($rules.Count -gt 50) 'de runner heeft meer dan vijftig firewallregels'
+    $mdns = @($rules | Where-Object { $_.StartsWith('Microsoft Edge (mDNS-In)|', [StringComparison]::OrdinalIgnoreCase) })
+    $example = 'geen'
+    if ($mdns.Count -gt 0) { $example = $mdns[0] }
+    ('METING: ' + $mdns.Count + ' firewallregels Microsoft Edge (mDNS-In) van ' + $rules.Count + ' regels; een voorbeeld: ' + $example) | Out-Host
 }
 
 Write-TestSummary
