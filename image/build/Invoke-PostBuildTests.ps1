@@ -66,6 +66,8 @@ function Invoke-TestVmCycle {
         Evidence = $null
         Hygiene = $null
         FirstBootState = @()
+        FirstStart = 'niet bereikt'
+        Diagnose = $null
         Restarted = $false
         TimeToReadySeconds = $null
         Deleted = $false
@@ -73,6 +75,8 @@ function Invoke-TestVmCycle {
     $entry = @{ Size = $Settings.VmSize; Minutes = [double] 0; NetworkMinutes = [double] 0; Region = $Plan.Region; Gallery = $Plan.Gallery }
     $started = $null
     $created = $false
+    $first = $null
+    $second = $null
     Write-SafeLine "Test-VM $($Plan.Index): gallery $($Plan.Gallery), regio $($Plan.Region), maat $($Settings.VmSize), modus $Mode."
     try {
         $result.Stage = 'replicatie'
@@ -136,6 +140,7 @@ function Invoke-TestVmCycle {
         if ($first.TimedOut) {
             throw "De eerste start was na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat van de probe: $($first.Kind) ($($first.Polls) metingen$(if ($first.Detail) { "; $($first.Detail)" } else { '' }))."
         }
+        $result.FirstStart = 'geslaagd'
         $final = $first
         if ($first.Kind -eq 'reboot-pending') {
             $result.Restarted = $true
@@ -230,11 +235,26 @@ function Invoke-TestVmCycle {
         $result.Passed = $false
         $result.Failure = Get-ShortText -Text $_.Exception.Message -MaxLength 600
         if ($created -and $result.Stage -in 'eerste-start', 'herstart', 'na-herstart') {
+            if ($result.Stage -eq 'eerste-start') { $result.FirstStart = 'mislukt' }
             try {
                 $result.FirstBootState = @(Get-FirstBootStateLine -Session $session)
             }
             catch {
                 $result.FirstBootState = @('niet te lezen')
+            }
+            # De diagnose van de eerste start (FirstBootDiagnose.Lib.ps1), voordat de VM in finally wordt verwijderd. Ze gooit nooit een fout;
+            # de experimenten (herstarten, de taak starten) draaien alleen als de context dat toestaat (mode test).
+            try {
+                $lastWait = if ($null -ne $second) { $second } else { $first }
+                $result.Diagnose = Invoke-FirstBootDiagnosis -Session $session -DeployedUtc $started -Stage $result.Stage -Failure $result.Failure `
+                    -Wait $lastWait -Experiments:([bool] (Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false))
+            }
+            catch {
+                $result.Diagnose = [pscustomobject]@{
+                    Ran = $false; Skipped = "de diagnose brak af: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)"; Stage = $result.Stage
+                    Failure = $result.Failure; ExperimentsAllowed = $false; ProbeLines = @(); Parts = @(); PartsSeconds = 0; ExperimentGate = ''
+                    Experiments = @(); Reading = @(); Seconds = 0
+                }
             }
         }
     }
@@ -262,8 +282,10 @@ function Invoke-TestVmCycle {
 
 # Het haakpunt dat de orchestrator aanroept nadat de imageversies bestaan. Context heeft Config, ImageVersion, Versions (gallery, versie
 # en Ok per gallery), WorkDirectory, RepositoryRoot, RunId, RunResourceGroup, RunTags (de tags van de run), TestVmTemplate (het
-# gecompileerde test-vm.bicep), TestVmSink (lijst die de orchestrator leest, ook na een onverwachte fout), Sleep en Clock.
-# Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting en Results.
+# gecompileerde test-vm.bicep), TestVmSink (lijst die de orchestrator leest, ook na een onverwachte fout), Sleep en Clock, en optioneel
+# Experiments (alleen mode test: na een mislukte eerste start mag de diagnose de test-VM herstarten en de taak starten; standaard false).
+# Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results en
+# DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose).
 function Invoke-PostBuildTests {
     [CmdletBinding()]
     param(
@@ -290,10 +312,12 @@ function Invoke-PostBuildTests {
         RunResourceGroup = $Context.RunResourceGroup
         RunTags = $Context.RunTags
         TestVmTemplate = $Context.TestVmTemplate
+        Experiments = [bool] (Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false)
         Sleep = Get-OptionalProperty -InputObject $Context -Name 'Sleep' -Default { param($Seconds) Start-Sleep -Seconds $Seconds }
         Clock = Get-OptionalProperty -InputObject $Context -Name 'Clock' -Default { [DateTime]::UtcNow }
     }
     $lines = [System.Collections.Generic.List[string]]::new()
+    $diagnoseLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })")
     $failed = $false
@@ -315,6 +339,7 @@ function Invoke-PostBuildTests {
             $cycle = Invoke-TestVmCycle -Context $effective -Settings $settings -Mode $modeInfo.Mode -Plan $plan -PostProfile $postProfile -ImageVersion $version -Sink $sink
             $results.Add($cycle)
             foreach ($line in @(Format-TestVmLine -Result $cycle -Mode $modeInfo.Mode)) { $lines.Add($line) }
+            foreach ($line in @(Get-FirstBootDiagnoseSectionLine -Result $cycle)) { $diagnoseLines.Add($line) }
         }
     }
     catch {
@@ -324,5 +349,5 @@ function Invoke-PostBuildTests {
     $failedVms = @($results | Where-Object { -not $_.Passed })
     $passed = (-not $failed) -and $results.Count -gt 0 -and $failedVms.Count -eq 0
     $lines.Add("- Uitkomst van de tests na de build: $(if ($passed) { 'geslaagd' } else { 'NIET geslaagd' })")
-    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results) }
+    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines) }
 }

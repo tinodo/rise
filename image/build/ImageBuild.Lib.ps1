@@ -74,6 +74,11 @@ $script:MaxBuildTimeoutMinutes = $script:BuildStepTimeoutMinutes - $script:Build
 $script:DefaultBuildTimeoutMinutes = 180
 # Een test-VM begint alleen als er nog minstens zoveel minuten over zijn in de bouwstap.
 $script:MinimumTestVmMinutes = 45
+# Mode test (een bestaande imageversie testen) heeft een eigen stap in de workflow, zonder build: alleen de test-VM's, het opruimen erna en de
+# kosten tellen. De stap krijgt 150 minuten en eindigt zelf ook BuildStepReserveMinutes eerder; een test-VM begint alleen als er nog minstens
+# MinimumTestVmMinutes over zijn. De opruimstap (CleanupStepTimeoutMinutes) is dezelfde als bij mode build. Een test controleert dat dit getal
+# en het YAML-bestand bij elkaar passen.
+$script:TestStepTimeoutMinutes = 150
 
 # Het opruimen in de workflow (mode build, stap 'Ruim het sjabloon en de resource groups van deze run op') heeft CleanupStepTimeoutMinutes. De
 # wachttijden in het opruimen zijn samen kleiner dan dat: een lopende build annuleren en op de eindstatus wachten, wachten tot de
@@ -546,6 +551,45 @@ function Get-NextImageVersion {
         }
     }
     return ('{0}.{1}.{2}' -f $utc.Year, $utc.Month, ($highest + 1))
+}
+
+# De exacte naam van een imageversie zoals Get-NextImageVersion ze maakt: jaar.maand.nummer, zonder voorloopnullen, zonder spaties of een
+# nieuwe regel (\z, niet $) en nooit het woord latest. De naam gaat in de naam van een resource en in het log, dus alleen deze vorm is toegestaan.
+$script:ImageVersionNamePattern = '^[0-9]{4}\.(?:[1-9]|1[0-2])\.[1-9][0-9]{0,5}\z'
+
+function Test-ImageVersionName {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Version
+    )
+
+    return (-not [string]::IsNullOrEmpty($Version)) -and ($Version -cmatch $script:ImageVersionNamePattern)
+}
+
+# De invoer van de run: bij mode test hoort een exacte versie, bij elke andere mode is die leeg. De ongeldige invoer zelf komt nooit in de
+# melding (alleen de lengte), want hij is vrije tekst van degene die de workflow start.
+function Assert-ImageBuildInput {
+    [CmdletBinding()]
+    param(
+        [string] $Mode = 'build',
+
+        [AllowNull()]
+        [string] $Version = ''
+    )
+
+    if ($Mode -eq 'test') {
+        if ([string]::IsNullOrEmpty($Version)) {
+            throw "Mode test heeft de invoer 'version' nodig: de exacte naam van een bestaande imageversie, bijvoorbeeld 2026.12.1. 'latest' bestaat niet."
+        }
+        if (-not (Test-ImageVersionName -Version $Version)) {
+            throw "De invoer 'version' ($($Version.Length) tekens) is geen exacte imageversie. Gebruik de vorm jaar.maand.nummer zonder voorloopnullen, bijvoorbeeld 2026.12.1; 'latest' en spaties zijn niet toegestaan."
+        }
+        return
+    }
+    if (-not [string]::IsNullOrEmpty($Version)) {
+        throw "De invoer 'version' hoort alleen bij mode test. Bij mode $Mode is hij leeg."
+    }
 }
 
 function Get-VersionFromArtifactId {

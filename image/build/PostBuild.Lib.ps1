@@ -1,6 +1,7 @@
 Set-StrictMode -Version Latest
 
 . (Join-Path $PSScriptRoot 'ImageBuild.Azure.ps1')
+. (Join-Path $PSScriptRoot 'FirstBootDiagnose.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -1402,6 +1403,9 @@ function Format-TestVmLine {
     if ($Result.FirstBootState) {
         $lines.Add('  - Staat van de eerste start op de VM:')
         foreach ($line in @($Result.FirstBootState)) { $lines.Add("    - $line") }
+    }
+    if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Diagnose')) {
+        $lines.Add("  - Diagnose van de eerste start: zie de sectie 'Diagnose eerste start' hieronder.")
     }
     $lines.Add("  - Test-VM verwijderd: $(if ($Result.Deleted) { 'ja' } else { 'nee, de opruimstap van de run doet dat' })")
     return @($lines)

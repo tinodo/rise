@@ -1,0 +1,375 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+$buildRoot = Join-Path (Get-ImageRoot) 'build'
+. (Join-Path $buildRoot 'Invoke-ImageBuild.ps1')
+. (Join-Path $buildRoot 'Invoke-ImageCleanup.ps1')
+
+# Mode test van de image-build: een bestaande imageversie testen, zonder te bouwen. Alles draait met een nep-az en een nepteststap; er gaat
+# niets naar Azure en alle wachttijden zijn nep. De echte teststap (Invoke-PostBuildTests, met de diagnose en de experimenten) wordt in
+# Test-BuildPostBuild.ps1 en Test-BuildDiagnose.ps1 getest; hier staat een nepversie die onthoudt wat ze kreeg.
+
+$subscription = '00000000-0000-0000-0000-000000000101'
+$sha = ('a' * 40)
+$runGroup = 'rg-riseproof-image-1234567890'
+$galleryGroup = 'rg-rise-gallery-primary'
+$baseTime = [datetime]::Parse('2026-12-24T08:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+$testConfig = 'image/config/rise-smoke-test.json'
+
+function Get-OptionValue {
+    param([object[]] $Arguments, [string] $Name)
+    $index = [array]::IndexOf(@($Arguments), $Name)
+    if ($index -lt 0) { return $null }
+    return $Arguments[$index + 1]
+}
+
+function New-Answer {
+    param([string] $Json = '', [int] $ExitCode = 0, [string] $Error = '')
+    return [pscustomobject]@{
+        ExitCode = $ExitCode
+        StdOut = $(if ($Json) { @($Json) } else { @() })
+        StdErr = $(if ($Error) { @($Error) } else { @() })
+    }
+}
+
+# Een nep van Azure voor mode test: de galleries, de versie, de groep van de run en een VM die de nepteststap maakt.
+function Set-ModeFake {
+    param([hashtable] $Option = @{})
+
+    $defaults = @{
+        VersionExists = $true
+        Provisioning = 'Succeeded'
+        Regions = @{ 'West Europe' = 'Completed' }
+        NoReplicationStatus = $false
+        ShowFails = $false
+        GalleryTags = @{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-purpose' = 'gallery' }
+        RunGroupExists = $false
+        GroupCreateFails = $false
+        DeleteVmFails = $false
+        Hook = @{ Passed = $true; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): GESLAAGD'); DiagnoseLines = @("- Test-VM 1 (gallery rise_exam_primary, regio westeurope): de eerste start slaagde; geen diagnose nodig."); Vms = 1 }
+    }
+    foreach ($key in $Option.Keys) { $defaults[$key] = $Option[$key] }
+    Reset-AzSafeState
+    $script:Calls = [System.Collections.Generic.List[string]]::new()
+    $script:CallArgs = [System.Collections.Generic.List[object]]::new()
+    $script:Fake = [pscustomobject]@{ Options = $defaults; Groups = @{}; Vms = [System.Collections.Generic.List[string]]::new() }
+    if ($defaults.RunGroupExists) { $script:Fake.Groups[$runGroup] = $true }
+    $script:Fake.Groups[$galleryGroup] = $true
+    $script:HookContext = $null
+    $script:HookRemaining = $null
+    Set-AzSafeRunner -Runner {
+        param($Arguments)
+        $words = @($Arguments | Where-Object { $_ -notlike '-*' } | Select-Object -First 3)
+        $command = if ($words.Count -ge 3 -and $words[0] -in 'deployment', 'image', 'sig') { $words -join ' ' } else { ($words | Select-Object -First 2) -join ' ' }
+        $script:Calls.Add($command)
+        $script:CallArgs.Add(@($Arguments))
+        $answer = Invoke-ModeFakeCommand -Command $command -Arguments @($Arguments)
+        if ($null -eq $answer) { $answer = [pscustomobject]@{ ExitCode = 0; StdOut = @(); StdErr = @() } }
+        $answer
+    }
+}
+
+function Invoke-ModeFakeCommand {
+    param([string] $Command, [object[]] $Arguments)
+
+    $fake = $script:Fake
+    $o = $fake.Options
+    switch ($Command) {
+        'provider show' { return New-Answer -Json 'Registered' }
+        'group list' { return New-Answer -Json '[]' }
+        'monitor activity-log' { return New-Answer -Json '[]' }
+        'image builder list' { return New-Answer -Json '[]' }
+        'resource list' { return New-Answer -Json '[]' }
+        'group exists' {
+            $name = Get-OptionValue -Arguments $Arguments -Name '--name'
+            return New-Answer -Json $(if ($fake.Groups.ContainsKey($name) -and $fake.Groups[$name]) { 'true' } else { 'false' })
+        }
+        'group create' {
+            if ($o.GroupCreateFails) { return New-Answer -ExitCode 1 -Error 'ERROR: (AuthorizationFailed) Microsoft.Resources/subscriptions/resourcegroups/write' }
+            $fake.Groups[(Get-OptionValue -Arguments $Arguments -Name '--name')] = $true
+            return $null
+        }
+        'group delete' { $fake.Groups[(Get-OptionValue -Arguments $Arguments -Name '--name')] = $false; return $null }
+        'group show' {
+            $name = Get-OptionValue -Arguments $Arguments -Name '--name'
+            if (-not ($fake.Groups.ContainsKey($name) -and $fake.Groups[$name])) { return New-Answer -ExitCode 3 -Error "ERROR: (ResourceGroupNotFound) Resource group '$name' could not be found." }
+            $tags = if ($name -eq $runGroup) { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-run' = '1234567890'; 'rise-created-utc' = '2026-12-24T08:00:00Z'; 'delete-after' = '2026-12-24T16:00:00Z' } } else { $o.GalleryTags }
+            return New-Answer -Json (([ordered]@{ name = $name; managedBy = $null; tags = $tags }) | ConvertTo-Json -Depth 5 -Compress)
+        }
+        'sig image-version show' {
+            if ($o.ShowFails) { return New-Answer -ExitCode 1 -Error 'ERROR: (InternalServerError) probeer het later opnieuw' }
+            if (-not $o.VersionExists) { return New-Answer -ExitCode 3 -Error 'ERROR: (ResourceNotFound) de versie bestaat niet' }
+            $summary = @($o.Regions.Keys | ForEach-Object { [ordered]@{ region = $_; state = $o.Regions[$_]; progress = 100 } })
+            $document = [ordered]@{ provisioningState = $o.Provisioning }
+            if (-not $o.NoReplicationStatus) { $document['replicationStatus'] = [ordered]@{ aggregatedState = 'Completed'; summary = $summary } }
+            return New-Answer -Json ($document | ConvertTo-Json -Depth 6 -Compress)
+        }
+        'vm list' { return New-Answer -Json (@($fake.Vms) | ConvertTo-Json -Compress -AsArray) }
+        'vm delete' {
+            if ($o.DeleteVmFails) { return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) de VM is bezig' }
+            $name = Get-OptionValue -Arguments $Arguments -Name '--name'
+            [void] $fake.Vms.Remove([string] $name)
+            return $null
+        }
+        default { return $null }
+    }
+}
+
+# De nepteststap: onthoudt de context die ze kreeg, maakt (naar de opties) een VM die telt, en geeft de uitkomst terug. Ze vervangt
+# Invoke-PostBuildTests in deze test; de echte functie draait in Test-BuildPostBuild.ps1 en Test-BuildDiagnose.ps1.
+function Invoke-PostBuildTests {
+    param([Parameter(Mandatory)] [object] $Context)
+
+    $script:HookContext = $Context
+    $script:HookRemaining = Get-RunRemainingMinutes -Clock $Context.Clock
+    $hook = $script:Fake.Options.Hook
+    for ($i = 1; $i -le [int] $hook.Vms; $i++) {
+        $Context.TestVmSink.Add(@{ Size = 'Standard_D4s_v5'; Minutes = [double] 30; NetworkMinutes = [double] 30; Region = 'westeurope'; Gallery = 'rise_exam_primary' })
+        $script:Fake.Vms.Add("vm-risetest-$i")
+    }
+    return [pscustomobject]@{ Passed = [bool] $hook.Passed; TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = @(); DiagnoseLines = @($hook.DiagnoseLines) }
+}
+
+function Invoke-Capture {
+    param([scriptblock] $Action)
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $failure = ''
+    try { & $Action *>&1 | ForEach-Object { $lines.Add($_.ToString()) } } catch { $failure = $_.Exception.Message }
+    return [pscustomobject]@{ Output = ($lines -join "`n"); Error = $failure }
+}
+
+function New-ModeContext {
+    param([string] $Name, [string] $Config = $testConfig, [string] $Mode = 'test', [string] $Version = '2026.12.1')
+
+    $script:Now = $baseTime
+    return New-ImageBuildContext -Config $Config -Repository 'tinodo/rise' -CommitSha $sha -Ref 'refs/heads/main' -RunId '1234567890' -RunAttempt 1 `
+        -WorkDirectory (Join-Path $work $Name) -RepositoryRoot (Get-RepositoryRoot) -Mode $Mode -Version $Version `
+        -Bicep { param($File, $Out) [IO.File]::WriteAllText($Out, '{}') } -GitHead { param($Root) $sha } -GitClean { param($Root) $true } `
+        -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } -Clock { $script:Now = $script:Now.AddSeconds(1); $script:Now }
+}
+
+# Een hele run van mode test via Invoke-ImageBuildMain, met de nep-az en de nepteststap. Geeft de samenvatting, het log en de fout.
+function Invoke-ModeRun {
+    param([Parameter(Mandatory)] [string] $Name, [hashtable] $Option = @{}, [string] $Version = '2026.12.1', [string] $Config = $testConfig, [switch] $PreflightOnly)
+
+    $summaryFile = Join-Path $work "summary-$Name.md"
+    $env:GITHUB_STEP_SUMMARY = $summaryFile
+    Set-ModeFake -Option $Option
+    $context = New-ModeContext -Name $Name -Version $Version -Config $Config
+    $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context -Mode test -PreflightOnly:$PreflightOnly }
+    $summary = if (Test-Path -LiteralPath $summaryFile) { Get-Content -LiteralPath $summaryFile -Raw } else { '' }
+    return [pscustomobject]@{ Summary = $summary; Output = $captured.Output; Error = $captured.Error; Context = $context }
+}
+
+$work = New-TestWorkspace
+$previousSubscription = $env:AZURE_SUBSCRIPTION_ID
+$previousSummary = $env:GITHUB_STEP_SUMMARY
+$previousDisk = $env:RISE_DISK_CONTROLLERS
+$env:AZURE_SUBSCRIPTION_ID = $subscription
+$env:RISE_DISK_CONTROLLERS = ''
+$env:GITHUB_STEP_SUMMARY = ''
+try {
+    Invoke-ImageTest -Name 'Invoer: de versie is een exacte naam jaar.maand.nummer, nooit latest, en hoort alleen bij mode test' -Action {
+        foreach ($good in '2026.12.1', '2027.1.12', '2026.9.999999', '2030.11.7') {
+            Assert-True (Test-ImageVersionName -Version $good) "geldig: $good"
+            Assert-ImageBuildInput -Mode test -Version $good
+        }
+        $bad = @('', 'latest', 'LATEST', 'Latest', '2026.12', '2026.12.1.1', '2026.012.1', '2026.12.01', '2026.13.1', '2026.0.1', '2026.12.0', '2026.12.1000000', ' 2026.12.1', '2026.12.1 ',
+            "2026.12.1`n", "2026.12.1`r`n", '2026.12.1;whoami', '../2026.12.1', '2026-12-1', '26.12.1', '2026.12.1-beta', 'v2026.12.1', '00000000-0000-0000-0000-000000000301', ('2026.12.' + [string] [char] 0x0661))
+        foreach ($item in $bad) {
+            Assert-True (-not (Test-ImageVersionName -Version $item)) "ongeldig: '$($item -replace "`r", '\r' -replace "`n", '\n')'"
+            Assert-Throws { Assert-ImageBuildInput -Mode test -Version $item } 'version' 'mode test weigert een versie die geen exacte naam is'
+        }
+        Assert-True (-not (Test-ImageVersionName -Version $null)) 'geen versie'
+        # De melding noemt de invoer nooit zelf: alleen de lengte. Een ID dat als versie wordt meegegeven, komt dus niet in het log.
+        $secret = '00000000-0000-0000-0000-000000000301'
+        $captured = Invoke-Capture -Action { Assert-ImageBuildInput -Mode test -Version $secret }
+        Assert-True ($captured.Error -ne '' -and -not $captured.Error.Contains($secret)) 'de ongeldige invoer staat niet in de melding'
+        Assert-True ($captured.Error -match '\(36 tekens\)') 'wel de lengte'
+        Assert-Throws { Assert-ImageBuildInput -Mode test -Version '' } 'heeft de invoer .version. nodig' 'mode test zonder versie'
+        foreach ($mode in 'build', 'check') {
+            Assert-ImageBuildInput -Mode $mode -Version ''
+            Assert-Throws { Assert-ImageBuildInput -Mode $mode -Version '2026.12.1' } "alleen bij mode test.*Bij mode $mode is hij leeg" "een versie bij mode $mode"
+        }
+    }
+
+    Invoke-ImageTest -Name 'Invoer: de offline controle weigert een ongeldige versie, een versie bij een andere mode en een configuratie zonder tests, en laat een geldige door' -Action {
+        $good = Invoke-ModeRun -Name 'p1' -PreflightOnly
+        Assert-Equal '' $good.Error "een geldige versie met rise-smoke-test.json (fout: '$($good.Error)')"
+        Assert-True ($good.Output -match 'De controles zonder Azure zijn geslaagd') 'de offline controle slaagt'
+        Assert-Equal 0 $script:Calls.Count 'de offline controle vraagt niets aan Azure'
+        foreach ($item in 'latest', '2026.12', "2026.12.1`n") {
+            $bad = Invoke-ModeRun -Name 'p2' -Version $item -PreflightOnly
+            Assert-True ($bad.Error -match "invoer 'version'") "de offline controle weigert '$($item -replace "`n", '\n')'"
+            Assert-Equal 0 $script:Calls.Count 'en vraagt niets aan Azure'
+        }
+        $none = Invoke-ModeRun -Name 'p3' -Version '' -PreflightOnly
+        Assert-True ($none.Error -match "heeft de invoer 'version' nodig") 'mode test zonder versie wordt vooraf geweigerd'
+        # Een tekst bij een andere mode: de offline controle draait dan als build en weigert de stray versie.
+        $context = New-ModeContext -Name 'p4' -Mode build -Version '2026.12.1'
+        $stray = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context -Mode build -PreflightOnly }
+        Assert-True ($stray.Error -match "alleen bij mode test.*Bij mode build is hij leeg") 'een versie bij mode build wordt vooraf geweigerd'
+        # De configuratie zonder tests na de build: mode test heeft ze nodig.
+        $disabled = Invoke-ModeRun -Name 'p5' -Config 'image/config/rise-test.json' -PreflightOnly
+        Assert-True ($disabled.Error -match 'postBuild\.enabled staat niet op true') 'zonder postBuild.enabled is er niets te testen'
+    }
+
+    Invoke-ImageTest -Name 'Configuratie: elke gallery die getest wordt staat in een groep die met rg-rise-gallery- begint' -Action {
+        $config = Read-ImageConfig -Path $testConfig -CheckPacks
+        Assert-ImageTestConfig -Config $config
+        Assert-Equal 'rg-rise-gallery-primary' $config.galleries[0].resourceGroup 'de groep van de rooktest'
+        $config.galleries[0].resourceGroup = 'rg-rise-aib-we'
+        Assert-Throws { Assert-ImageTestConfig -Config $config } 'rg-rise-gallery-' 'een groep die niet van de galleries is, wordt geweigerd'
+        $config.galleries[0].resourceGroup = 'RG-RISE-GALLERY-X'
+        Assert-Throws { Assert-ImageTestConfig -Config $config } 'rg-rise-gallery-' 'ook in hoofdletters niet (de naam wordt letterlijk vergeleken)'
+        $off = Read-ImageConfig -Path 'image/config/rise-test.json' -CheckPacks
+        Assert-Throws { Assert-ImageTestConfig -Config $off } 'postBuild\.enabled' 'de tests moeten aan staan'
+    }
+
+    Invoke-ImageTest -Name 'Mode test: leest de versie, maakt alleen de groep van de run, test met de nepteststap en bouwt niets (geen bouw-VM, geen versie, geen wijziging in de galleries)' -Action {
+        $run = Invoke-ModeRun -Name 'm1'
+        Assert-Equal '' $run.Error "de run slaagt (fout: '$($run.Error)')"
+        $allowed = @('provider show', 'group show', 'sig image-version show', 'group exists', 'group create', 'monitor activity-log')
+        $unexpected = @($script:Calls | Where-Object { $_ -notin $allowed } | Select-Object -Unique)
+        Assert-Equal 0 $unexpected.Count "alleen lezen, de groep van de run en de nepteststap: $($unexpected -join ', ')"
+        foreach ($forbidden in 'sig image-version create', 'sig image-version update', 'sig image-version delete', 'vm create', 'image builder run', 'group delete', 'lock delete', 'lock create', 'deployment group create', 'deployment group validate') {
+            Assert-True ($script:Calls -notcontains $forbidden) "geen $forbidden"
+        }
+        Assert-Equal 1 @($script:Calls | Where-Object { $_ -eq 'group create' }).Count 'een groep gemaakt'
+        $createIndex = $script:Calls.IndexOf('group create')
+        Assert-Equal $runGroup (Get-OptionValue -Arguments $script:CallArgs[$createIndex] -Name '--name') 'de groep van deze run'
+        Assert-True (($script:CallArgs[$createIndex] -join ' ') -match 'rise-run=1234567890') 'met de tag van deze run'
+        # Het lezen van de versie gebeurt in de groep van de gallery, met de definitie en de exacte naam.
+        $showIndex = $script:Calls.IndexOf('sig image-version show')
+        Assert-Equal $galleryGroup (Get-OptionValue -Arguments $script:CallArgs[$showIndex] -Name '--resource-group') 'gelezen in de groep van de gallery'
+        Assert-Equal '2026.12.1' (Get-OptionValue -Arguments $script:CallArgs[$showIndex] -Name '--gallery-image-version') 'de exacte versie, niet latest'
+        Assert-Equal 'rise-win11-exam' (Get-OptionValue -Arguments $script:CallArgs[$showIndex] -Name '--gallery-image-definition') 'de imagedefinitie uit de configuratie'
+        # Wat de teststap kreeg.
+        $hook = $script:HookContext
+        Assert-True ($null -ne $hook) 'de teststap draaide'
+        Assert-Equal '2026.12.1' $hook.ImageVersion 'de versie die getest wordt'
+        Assert-Equal 1 @($hook.Versions).Count 'een gallery'
+        Assert-True ($hook.Versions[0].Ok -eq $true -and $hook.Versions[0].Gallery -eq 'rise_exam_primary' -and $hook.Versions[0].Version -eq '2026.12.1') 'de lezing als geslaagde versie van de gallery'
+        Assert-Equal $runGroup $hook.RunResourceGroup 'in de groep van de run'
+        Assert-True ($hook.Experiments -eq $true) 'de experimenten van de diagnose zijn toegestaan (alleen mode test)'
+        Assert-True ($hook.RunTags.'rise-run' -eq '1234567890') 'met de tags van de run'
+        Assert-True ($script:HookRemaining -gt 120 -and $script:HookRemaining -le ($script:TestStepTimeoutMinutes - $script:BuildStepReserveMinutes)) "de teststap heeft zijn eigen tijdslimiet ($([int] $script:HookRemaining) minuten over)"
+        # De samenvatting.
+        $summary = $run.Summary
+        Assert-True ($summary -match '## Test van bestaande versie 2026\.12\.1') 'de koptekst noemt Test van bestaande versie'
+        Assert-True ($summary -match '\| Resultaat \| gelukt \|') 'gelukt'
+        Assert-True ($summary -match 'geen bouw-VM, geen nieuwe versie en geen wijziging in de galleries') 'de modus staat erin'
+        Assert-True ($summary -match '### Versie in de galleries \(alleen gelezen\)') 'de sectie met de gelezen versie'
+        Assert-True ($summary -match 'Gallery rise_exam_primary \(groep rg-rise-gallery-primary\), versie 2026\.12\.1: provisioningState Succeeded, replica in westeurope: Completed; klaar voor de test') 'met de staat van de replica'
+        Assert-True ($summary -match '### Tests na de build') 'de sectie Tests na de build'
+        Assert-True ($summary -match '### Diagnose eerste start') 'de sectie Diagnose eerste start'
+        Assert-True ($summary.IndexOf('### Tests na de build') -lt $summary.IndexOf('### Diagnose eerste start')) 'de diagnose staat na de tests'
+        Assert-True ($summary -match 'VM''s aangemaakt door deze run: 1 \(build-VM: 0, test-VM''s: 1\)') 'geen bouw-VM in de telling'
+        Assert-True ($summary -match 'RISE-BUDGET vms=1 eur=\d+\.\d\d') 'de telling voor het gedeelde budget'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $run.Output))) 'geen ID''s in de samenvatting en het log'
+        Assert-True ($summary -notmatch '2026\.12\.2') 'er is geen nieuwe versie bepaald'
+    }
+
+    Invoke-ImageTest -Name 'Mode test: wat niet klaar is of ontbreekt wordt geweigerd voordat er een groep of VM is gemaakt, met de reden in de samenvatting' -Action {
+        $cases = @(
+            @{ Name = 'r1'; Option = @{ VersionExists = $false }; Pattern = 'bestaat niet in gallery rise_exam_primary \(groep rg-rise-gallery-primary\)' },
+            @{ Name = 'r2'; Option = @{ Provisioning = 'Creating' }; Pattern = "provisioningState 'Creating' en moet Succeeded zijn" },
+            @{ Name = 'r3'; Option = @{ Regions = @{ 'West Europe' = 'Replicating' } }; Pattern = 'geen afgeronde replica in regio westeurope \(staat: Replicating\)' },
+            @{ Name = 'r4'; Option = @{ Regions = @{ 'Sweden Central' = 'Completed' } }; Pattern = 'geen afgeronde replica in regio westeurope \(staat: niet gemeld\)' },
+            @{ Name = 'r5'; Option = @{ NoReplicationStatus = $true }; Pattern = 'geen afgeronde replica in regio westeurope \(staat: niet gemeld\)' },
+            @{ Name = 'r6'; Option = @{ ShowFails = $true }; Pattern = 'niet te lezen' },
+            @{ Name = 'r7'; Option = @{ GalleryTags = @{ 'rise-owner' = 'rise'; 'rise-purpose' = 'image-network' } }; Pattern = 'niet zoals de eenmalige installatie hem maakt' },
+            @{ Name = 'r8'; Option = @{ GalleryTags = @{ workload = 'rise' } }; Pattern = 'rise-owner=rise ontbreekt' }
+        )
+        foreach ($case in $cases) {
+            $run = Invoke-ModeRun -Name $case.Name -Option $case.Option
+            Assert-True ($run.Error -match 'kan niet getest worden; er is niets gemaakt') "$($case.Name): de run weigert (fout: '$($run.Error)')"
+            Assert-True ($run.Error -match $case.Pattern) "$($case.Name): de reden past op '$($case.Pattern)' (fout: '$($run.Error)')"
+            Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'group create', 'vm create', 'deployment group create' }).Count "$($case.Name): er is niets gemaakt"
+            Assert-True ($null -eq $script:HookContext) "$($case.Name): de teststap is niet gestart"
+            Assert-True ($run.Summary -match '\| Resultaat \| mislukt \|') "$($case.Name): de samenvatting zegt mislukt"
+            Assert-True ($run.Summary -match 'NIET klaar voor de test') "$($case.Name): en dat de versie niet klaar is"
+            Assert-True ($run.Summary -match 'RISE-BUDGET vms=0 eur=0\.00') "$($case.Name): er zijn geen VM's en geen kosten"
+            Assert-True (-not (Test-TextContainsGuid -Text ($run.Summary + $run.Output + $run.Error))) "$($case.Name): geen ID's"
+        }
+    }
+
+    Invoke-ImageTest -Name 'Mode test: een groep van de run die al bestaat wordt niet overgenomen, en een groep die niet gemaakt kan worden stopt de run zonder VM' -Action {
+        $exists = Invoke-ModeRun -Name 'g1' -Option @{ RunGroupExists = $true }
+        Assert-True ($exists.Error -match 'bestaat al\. De pipeline maakt de groep van een run alleen als hij nog niet bestaat') 'een bestaande groep wordt geweigerd'
+        Assert-True ($null -eq $script:HookContext) 'de teststap is niet gestart'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'group create' }).Count 'er is niets gemaakt'
+        $denied = Invoke-ModeRun -Name 'g2' -Option @{ GroupCreateFails = $true }
+        Assert-True ($denied.Error -ne '') 'een groep die niet te maken is, stopt de run'
+        Assert-True ($null -eq $script:HookContext) 'de teststap is niet gestart'
+        Assert-True ($denied.Summary -match '\| Resultaat \| mislukt \|') 'de samenvatting staat er ook dan'
+    }
+
+    Invoke-ImageTest -Name 'Mode test: een mislukte teststap laat de run mislukken met de samenvatting, de diagnose en de kosten van de VM; daarna ruimt de opruimstap de VM en de groep op' -Action {
+        $hook = @{ Passed = $false; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT', '  - Fout in stap eerste-start: De eerste start was na 10 minuten niet klaar.'); DiagnoseLines = @('#### Test-VM 1 (gallery rise_exam_primary, regio westeurope)', '', 'Alles is ruw en afgekapt.'); Vms = 1 }
+        $run = Invoke-ModeRun -Name 'f1' -Option @{ Hook = $hook }
+        Assert-True ($run.Error -match 'De tests van versie 2026\.12\.1 zijn niet geslaagd') "de run mislukt (fout: '$($run.Error)')"
+        Assert-True ($run.Summary -match '\| Resultaat \| mislukt \|') 'de samenvatting zegt mislukt'
+        Assert-True ($run.Summary -match 'Fout in stap eerste-start') 'met de regels van de teststap'
+        Assert-True ($run.Summary -match '### Diagnose eerste start\s+#### Test-VM 1') 'en de diagnose'
+        Assert-True ($run.Summary -match 'VM''s aangemaakt door deze run: 1 \(build-VM: 0, test-VM''s: 1\)') 'de VM telt mee'
+        Assert-True ($run.Summary -match 'RISE-BUDGET vms=1 eur=0\.\d\d') 'en de kosten'
+        Assert-True ($script:Fake.Groups[$runGroup] -eq $true -and $script:Fake.Vms.Count -eq 1) 'de VM en de groep staan er nog: de opruimstap van de workflow ruimt ze op'
+
+        # De opruimstap (Invoke-ImageCleanup.ps1 -Mode Run) is voor mode test dezelfde als voor de build: eerst de VM, dan de groep van de run.
+        $env:GITHUB_STEP_SUMMARY = Join-Path $work 'summary-cleanup.md'
+        $script:Now = $baseTime
+        $cleanup = Invoke-Capture -Action { Invoke-RunCleanup -RunId '1234567890' -ActivityDelaySeconds 0 -Sleep { param($s) $script:Now = $script:Now.AddSeconds($s) } -Clock { $script:Now = $script:Now.AddSeconds(5); $script:Now } }
+        Assert-Equal '' $cleanup.Error "het opruimen slaagt (fout: '$($cleanup.Error)')"
+        $vmDelete = $script:Calls.IndexOf('vm delete')
+        $groupDelete = $script:Calls.IndexOf('group delete')
+        Assert-True ($vmDelete -ge 0 -and $groupDelete -gt $vmDelete) 'eerst de test-VM, dan de groep'
+        Assert-Equal $runGroup (Get-OptionValue -Arguments $script:CallArgs[$groupDelete] -Name '--name') 'alleen de groep van deze run'
+        Assert-True ($script:Fake.Vms.Count -eq 0 -and $script:Fake.Groups[$runGroup] -eq $false) 'de VM en de groep zijn weg'
+        Assert-True ($script:Fake.Groups[$galleryGroup] -eq $true) 'de groep van de gallery is ongemoeid'
+        Assert-Equal 0 @($script:CallArgs | Where-Object { (Get-OptionValue -Arguments $_ -Name '--resource-group') -eq $galleryGroup -and ($_ -contains 'delete') }).Count 'er is niets uit de gallery verwijderd'
+        $cleanupSummary = Get-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Raw
+        Assert-True ($cleanupSummary -match 'Opruimen van de VM''s en de resource group van de run: geslaagd') 'de samenvatting van het opruimen zegt geslaagd'
+        Assert-True ($cleanupSummary -match 'expliciet verwijderd: 1 \(vm-risetest-1\)') 'de test-VM is expliciet verwijderd'
+    }
+
+    Invoke-ImageTest -Name 'Samenvatting: de sectie Diagnose eerste start staat bij mode build alleen als er regels zijn, na Tests na de build' -Action {
+        $facts = [ordered]@{
+            Config = 'rise-test.json'; ImageVersion = '2026.12.2'; Location = 'westeurope'; BuildMethod = 'vm'; NetworkMode = 'eigen'; BuildVmSize = 'Standard_D4ds_v5'; BuildStarted = $true
+            RunState = 'Succeeded'; RunSubState = ''; DurationMinutes = 60.0; BuildNetworkMinutes = 60.0; BuildSteps = @(); BuildNotes = @(); StepResults = @(); SourceExactVersion = '26200.1'
+            Versions = @(); Staging = $null; Activity = $null; Locks = @(); Validations = @(); TestVms = @(); TestLines = @('- Test-VM 1: MISLUKT'); Warnings = @(); Error = ''
+        }
+        $without = (New-BuildSummaryLine -Facts $facts) -join "`n"
+        Assert-True ($without -notmatch 'Diagnose eerste start') 'zonder regels geen sectie'
+        $facts['DiagnoseLines'] = @('- Test-VM 1 (gallery g, regio r): de eerste start slaagde; geen diagnose nodig.')
+        $with = (New-BuildSummaryLine -Facts $facts) -join "`n"
+        Assert-True ($with -match '### Tests na de build[\s\S]*### Diagnose eerste start\s+- Test-VM 1 \(gallery g, regio r\): de eerste start slaagde; geen diagnose nodig\.') 'met een regel: de sectie na de tests'
+        Assert-True ($with.IndexOf('### Diagnose eerste start') -lt $with.IndexOf('### Telling voor het gedeelde budget')) 'en voor de telling'
+        $mode = New-TestModeSummaryLine -Facts ([ordered]@{ Config = 'c.json'; Version = '2026.12.1'; Readings = @(); TestVms = @(); TestLines = @(); DiagnoseLines = @(); Warnings = @(); Activity = $null; DurationMinutes = 1.0; Error = 'iets' })
+        $modeText = $mode -join "`n"
+        Assert-True ($modeText -match '\| Resultaat \| mislukt \|' -and $modeText -notmatch '### Tests na de build' -and $modeText -notmatch '### Diagnose eerste start') 'mode test: zonder regels geen secties'
+        Assert-True ($modeText -match 'De versie is niet gelezen: de run stopte voor het lezen') 'en met de uitleg dat de versie niet is gelezen'
+    }
+
+    Invoke-ImageTest -Name 'Context: de stap van mode test heeft een eigen tijdslimiet en de versie en mode zitten in de context' -Action {
+        $test = New-ModeContext -Name 'c1'
+        Assert-Equal 'test' $test.Mode 'de mode'
+        Assert-Equal '2026.12.1' $test.Version 'de versie'
+        Assert-Equal ($script:TestStepTimeoutMinutes - $script:BuildStepReserveMinutes) ([int] ($test.DeadlineUtc - $test.StartedUtc).TotalMinutes) 'de teststap eindigt zelf 15 minuten voor het einde'
+        $build = New-ModeContext -Name 'c2' -Mode build -Version ''
+        Assert-Equal ($script:BuildStepTimeoutMinutes - $script:BuildStepReserveMinutes) ([int] ($build.DeadlineUtc - $build.StartedUtc).TotalMinutes) 'de bouwstap houdt zijn eigen tijd'
+        Assert-True ($script:TestStepTimeoutMinutes -lt $script:BuildStepTimeoutMinutes) 'een test is korter dan een build'
+    }
+}
+finally {
+    Set-AzSafeRunner -Runner $null
+    Reset-AzSafeState
+    $env:AZURE_SUBSCRIPTION_ID = $previousSubscription
+    $env:GITHUB_STEP_SUMMARY = $previousSummary
+    $env:RISE_DISK_CONTROLLERS = $previousDisk
+    Remove-TestWorkspace -Path $work
+}
+
+Write-TestSummary
