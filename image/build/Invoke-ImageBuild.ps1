@@ -210,6 +210,14 @@ function Invoke-ImageBuildPreflight {
     else {
         Write-SafeLine 'Tests na de build: uit (postBuild.enabled staat niet op true in de configuratie).'
     }
+    if ([int] $postBuild.SafetyNetMinutes -gt 0) {
+        if ($postBuild.Enabled) {
+            Write-SafeLine "Veiligheidsnet (alleen test-VM): aan (postBuild.safetyNetMinutes = $($postBuild.SafetyNetMinutes)). Elke test-VM krijgt een eenmalige taak die na $($postBuild.SafetyNetMinutes) minuten de toestand van firewall en agent in C:\RISE\state\safetynet.txt schrijft en daarna de standaard voor uitgaand verkeer op Allow zet; de VM is dan NIET representatief en de test telt niet als geslaagd. Slaagt de eerste start, dan haalt de pipeline het net weg. De pipeline wacht op een onbereikbare VM tot $($postBuild.SafetyNetMinutes + $script:SafetyNetGraceMinutes) minuten na het plaatsen van het net."
+        }
+        else {
+            Write-SafeLine "Waarschuwing: postBuild.safetyNetMinutes is $($postBuild.SafetyNetMinutes), maar de tests na de build staan uit (postBuild.enabled): er komt geen test-VM en dus ook geen veiligheidsnet."
+        }
+    }
 
     # De sites van het testprofiel moeten op de runner oplosbaar zijn: de eerste start van de test-VM maakt het firewallplan met dezelfde naamomzetting en een
     # host zonder adres is daar een fout (apply-profile faalt en de eerste start komt niet klaar, zie image/payload/README.md). Zo valt het op voor een uur Azure.
@@ -551,6 +559,14 @@ function New-BuildSummaryLine {
         $lines.Add('')
         foreach ($line in $diagnoseLines) { $lines.Add($line) }
     }
+    # Het veiligheidsnet van de test-VM (SafetyNet.Lib.ps1): alleen als de configuratie het aanzette.
+    $safetyNetLines = @(Get-OptionalProperty -InputObject $Facts -Name 'SafetyNetLines' -Default @())
+    if ($safetyNetLines.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Veiligheidsnet (alleen test-VM)')
+        $lines.Add('')
+        foreach ($line in $safetyNetLines) { $lines.Add($line) }
+    }
     $lines.Add('')
     $lines.Add('### Telling voor het gedeelde budget')
     $lines.Add('')
@@ -637,6 +653,7 @@ function Invoke-ImageBuildAzure {
         TestVms = @()
         TestLines = @()
         DiagnoseLines = @()
+        SafetyNetLines = @()
         Warnings = @()
         Error = ''
     }
@@ -725,6 +742,7 @@ function Invoke-ImageBuildAzure {
                 })
             $facts.TestLines = @(Get-OptionalProperty -InputObject $hook -Name 'Lines' -Default @())
             $facts.DiagnoseLines = @(Get-OptionalProperty -InputObject $hook -Name 'DiagnoseLines' -Default @())
+            $facts.SafetyNetLines = @(Get-OptionalProperty -InputObject $hook -Name 'SafetyNetLines' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
                 throw 'De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.'
             }

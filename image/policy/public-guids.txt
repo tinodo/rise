@@ -51,3 +51,7 @@ d02b1f72-3407-48ae-ba88-e8213c6761f1
 
 # Tool-extensie-ID van Group Policy voor de instellingen van de gebruiker. Learn: MS-GPREG, Standards Assignments. Staat in gpt.ini van de live test voor de lagen.
 d02b1f73-3407-48ae-ba88-e8213c6761f1
+
+# Auditbeleid: de GUID van de subcategorie 'Audit Filtering Platform Connection' (gebeurtenis 5157, een geblokkeerde verbinding). Het veiligheidsnet van de test-VM (image/build/runcommand/Install-SafetyNet.ps1) zet
+# die subcategorie met auditpol op GUID op failure, want de naam is per taal anders. Learn: Advanced security audit policy settings, Audit Filtering Platform Connection (hetzelfde ID staat in de uitvoer van auditpol).
+0cce9226-69ae-11d9-bed3-505054503030

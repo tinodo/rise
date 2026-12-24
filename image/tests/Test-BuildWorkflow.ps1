@@ -259,6 +259,26 @@ Invoke-ImageTest -Name 'Workflow: opruimen is de laatste stap en draait altijd, 
     }
 }
 
+Invoke-ImageTest -Name 'Workflow: een geannuleerde run laat de opruimstap afmaken (always() op jobniveau en alleen op de opruimstap), en een stap die de tijd overschrijdt laat hem ook lopen' -Action {
+    $azureText = $azure -join "`n"
+    # Zonder voorwaarde op de job markeert GitHub de job bij annuleren voor annulering en beeindigt de server hem na 5 minuten, ook midden in de opruimstap.
+    Assert-True ($azureText -match "(?m)^    if: \$\{\{ always\(\) && needs\.offline\.result == 'success' \}\}\s*$") 'de Azure-job heeft always() op jobniveau, met de controles zonder Azure als voorwaarde'
+    Assert-True ($azureText -match '(?m)^    needs: offline\s*$') 'en wacht nog steeds op die controles'
+    Assert-True (($offline -join "`n") -notmatch 'always\(\)|cancelled\(\)') 'de job zonder Azure stopt bij annuleren: hij heeft geen always()'
+    # Alleen de opruimstap draait na annuleren; de stappen die bouwen of testen stoppen dan.
+    $withAlways = @($azureSteps | Where-Object { ($_ -join "`n") -match '(?m)^\s+if: .*(always|cancelled)\(\)' })
+    Assert-Equal 1 $withAlways.Count 'precies een stap met always()'
+    Assert-True (($withAlways[0] -join "`n") -match 'Invoke-ImageCleanup\.ps1 -Mode Run') 'en dat is de opruimstap'
+    Assert-True (($azureSteps[$azureSteps.Count - 1] -join "`n") -eq ($withAlways[0] -join "`n")) 'die als laatste staat'
+    Assert-True ((($withAlways[0] -join "`n") -notmatch '!cancelled\(\)') -and (($withAlways[0] -join "`n") -notmatch "if: \`$\{\{ success\(\)")) 'de opruimstap wacht niet op success() of !cancelled()'
+    # De stap die de tijd overschrijdt, faalt gewoon (geen annulering): de volgende stap met always() draait dan zonder de grens van 5 minuten.
+    foreach ($pattern in "Mode = 'test'", "Mode = 'check'", 'Invoke-ImageCleanup\.ps1 -Mode Leftovers') {
+        $step = @($azureSteps | Where-Object { ($_ -join "`n") -match $pattern })
+        Assert-Equal 1 $step.Count "een stap voor $pattern"
+        Assert-True (($step[0] -join "`n") -match '(?m)^        timeout-minutes: \d+\s*$') "de stap voor $pattern heeft een eigen tijdslimiet (die de job niet laat afbreken)"
+    }
+}
+
 # De buitenstaander die een run goedkeurt (approve-run.ps1 van de eigenaar) zoekt de run op deze kenmerken: de naam van de workflow, de
 # job zonder Azure die geslaagd moet zijn, de branch main, de gebeurtenis workflow_dispatch en precies een wachtende uitrol op de environment
 # azure-proof. Mode test mag daar niets aan veranderen: dezelfde poort, dezelfde concurrency-groep en dezelfde namen.

@@ -319,6 +319,10 @@ function Wait-FirstBootStateAppear {
         if ($done -and $UntilFinished) {
             $done = (Get-FirstBootStateResult -Line $lines) -in 'success', 'failed'
         }
+        # De agent is te lang onbereikbaar (SafetyNet.Lib.ps1) en er loopt geen net: doorpollen kost alleen tijd.
+        if (-not $done -and (Test-VmGuardGaveUp)) {
+            $done = $true
+        }
         [pscustomobject]@{ Done = $done; Value = $lines }
     }
     $wait = Invoke-WithPolling -Probe $poll -ProbeArgument @($Session, [bool] $UntilFinished, $MinimumAttempt, $isFresh) -TimeoutSeconds ($TimeoutMinutes * 60) `
@@ -330,6 +334,7 @@ function Wait-FirstBootStateAppear {
         Result = (Get-FirstBootStateResult -Line $lines)
         Lines = $lines
         WaitedSeconds = $wait.WaitedSeconds
+        GaveUp = (Test-VmGuardGaveUp)
     }
 }
 
@@ -374,6 +379,7 @@ function Invoke-ExperimentRestart {
             $waitSeconds = $wait.WaitedSeconds
             $stateLines = @($wait.Lines)
             $outcome = if ($wait.Appeared) { 'state-appeared' } else { 'state-missing' }
+            if ($wait.GaveUp) { $note.Add("de wachtlus stopte vroeg: $(Get-VmGuardGiveUpText)") }
         }
     }
     $reread = Invoke-DiagnosePart -Session $Session -Number $script:DiagnoseStateRead -SinceUtc $SinceUtc
@@ -466,6 +472,7 @@ function Invoke-ExperimentManual {
         $waitSeconds = $wait.WaitedSeconds
         $stateLines = @($wait.Lines)
         $outcome = if ($wait.Appeared) { 'state-appeared' } else { 'state-missing' }
+        if ($wait.GaveUp) { $note.Add("de wachtlus stopte vroeg: $(Get-VmGuardGiveUpText)") }
     }
     $reread = Invoke-DiagnosePart -Session $Session -Number $script:DiagnoseStateRead -SinceUtc $SinceUtc
     return [pscustomobject]@{
@@ -557,6 +564,7 @@ function Invoke-ExperimentOverlay {
             $stateLines = @($wait.Lines)
             $stateResult = $wait.Result
             $outcome = if ($wait.Fresh) { 'state-appeared' } elseif ($wait.Appeared) { 'state-stale' } else { 'state-missing' }
+            if ($wait.GaveUp) { $note.Add("de wachtlus stopte vroeg: $(Get-VmGuardGiveUpText)") }
         }
     }
 
@@ -722,6 +730,12 @@ function Invoke-FirstBootDiagnosis {
     try {
         $probe = if ($null -ne $Wait) { Get-OptionalProperty -InputObject $Wait -Name 'Probe' -Default $null } else { $null }
         $result.ProbeLines = @(Get-ProbeDiagnoseLine -Probe $probe -Wait $Wait)
+        # Is de VM-agent te lang onbereikbaar (SafetyNet.Lib.ps1)? Dan duurt elk deel ruim 5 minuten en mislukt het toch: de diagnose slaat alles over.
+        if (Test-VmGuardGaveUp) {
+            $result.Skipped = "de diagnose is niet gedraaid: $(Get-VmGuardGiveUpText)"
+            $result.Seconds = [int] ((& $clock) - $started).TotalSeconds
+            return [pscustomobject]$result
+        }
         $remaining = Get-DiagnoseRemainingMinute -Session $Session
         if ($null -ne $remaining -and $remaining -lt $script:DiagnoseMinimumMinutes) {
             $result.Skipped = "de diagnose is niet gedraaid: de run heeft nog $([int] [math]::Floor([math]::Max(0, $remaining))) minuten en de diagnose heeft er minstens $($script:DiagnoseMinimumMinutes) nodig"
@@ -735,7 +749,15 @@ function Invoke-FirstBootDiagnosis {
         $stateSignal = ''
         $skipLogs = $false
         $partsStarted = & $clock
+        $giveUpShown = $false
         foreach ($number in $script:DiagnoseOrder) {
+            if (Test-VmGuardGaveUp) {
+                # De agent werd tijdens de diagnose te lang onbereikbaar: de eerste overgeslagen regel noemt de reden, de rest verwijst ernaar.
+                $reason = if ($giveUpShown) { 'niet gelezen: de VM-agent is onbereikbaar (zie het eerste deel dat niet gelezen is)' } else { "niet gelezen: $(Get-VmGuardGiveUpText)" }
+                $giveUpShown = $true
+                $parts.Add([pscustomobject]@{ Number = $number; Title = [string] $script:DiagnoseTitles[$number]; Ok = $false; Reason = 'overgeslagen'; Detail = $reason; Empty = $false; Task = ''; State = ''; Lines = @(); Seconds = 0 })
+                continue
+            }
             if ($failures -ge $script:DiagnoseMaxFailures) {
                 $parts.Add([pscustomobject]@{ Number = $number; Title = [string] $script:DiagnoseTitles[$number]; Ok = $false; Reason = 'overgeslagen'; Detail = "niet gelezen: de VM antwoordde $($script:DiagnoseMaxFailures) keer achter elkaar niet"; Empty = $false; Task = ''; State = ''; Lines = @(); Seconds = 0 })
                 continue

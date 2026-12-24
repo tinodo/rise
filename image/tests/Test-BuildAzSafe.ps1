@@ -510,4 +510,84 @@ Invoke-ImageTest -Name 'De keten maakt geen rollen en geen sloten en registreert
     }
 }
 
+Invoke-ImageTest -Name 'Tijdslimiet: een az-aanroep die blijft hangen wordt na de limiet gestopt (met zijn kindprocessen) en is mislukt met afsluitcode 124 en het soort fout Timeout; zonder limiet verandert er niets' -Action {
+    $shims = Join-Path ([IO.Path]::GetTempPath()) ('rise-fake-az-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $shims | Out-Null
+    $savedPath = $env:PATH
+    $savedMode = $env:RISE_FAKE_AZ_MODE
+    $savedSubscription = $env:AZURE_SUBSCRIPTION_ID
+    try {
+        $lines = @(
+            '@echo off',
+            'if "%RISE_FAKE_AZ_MODE%"=="args" goto args',
+            'if "%RISE_FAKE_AZ_MODE%"=="sleep" goto sleep',
+            'if "%RISE_FAKE_AZ_MODE%"=="fail" goto fail',
+            'exit /b 9',
+            ':args',
+            'echo [%~1] [%~2] [%~3] [%~4]',
+            'exit /b 0',
+            ':sleep',
+            'echo begin',
+            'ping -n 60 127.0.0.1 > nul',
+            'echo einde',
+            'exit /b 0',
+            ':fail',
+            'echo gedeeltelijke uitvoer',
+            'echo foutmelding van de nep-az 1>&2',
+            'exit /b 3'
+        )
+        [IO.File]::WriteAllText((Join-Path $shims 'az.cmd'), (($lines -join "`r`n") + "`r`n"))
+        $env:PATH = "$shims;$savedPath"
+        $env:AZURE_SUBSCRIPTION_ID = $subscription
+
+        $env:RISE_FAKE_AZ_MODE = 'args'
+        $plain = Invoke-AzProcess -Arguments @('vm', 'run-command', 'twee woorden', 'x[0].y') -TimeoutSeconds 60
+        Assert-Equal 0 $plain.ExitCode 'een aanroep die slaagt'
+        Assert-Equal '[vm] [run-command] [twee woorden] [x[0].y]' (@($plain.StdOut) -join '|') 'de argumenten komen heel aan, ook met een spatie en haken'
+        Assert-True ($plain.TimedOut -eq $false) 'niet afgebroken'
+
+        $env:RISE_FAKE_AZ_MODE = 'fail'
+        $failed = Invoke-AzProcess -Arguments @('x') -TimeoutSeconds 60
+        Assert-Equal 3 $failed.ExitCode 'de afsluitcode van az komt door'
+        Assert-Equal 'gedeeltelijke uitvoer' (@($failed.StdOut) -join '|') 'stdout'
+        Assert-Equal 'foutmelding van de nep-az' (@($failed.StdErr) -join '|').Trim() 'stderr'
+
+        $env:RISE_FAKE_AZ_MODE = 'sleep'
+        $pingsBefore = @(Get-Process -Name ping -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $slow = Invoke-AzProcess -Arguments @('x') -TimeoutSeconds 3
+        $stopwatch.Stop()
+        Assert-True ($slow.TimedOut -eq $true -and $slow.ExitCode -eq 124) "na de limiet: afgebroken met afsluitcode 124 ($($slow.ExitCode))"
+        Assert-True ($stopwatch.Elapsed.TotalSeconds -lt 30) "de aanroep keerde snel terug ($([int] $stopwatch.Elapsed.TotalSeconds) seconden, de nep-az slaapt 60)"
+        Assert-True (@($slow.StdOut) -contains 'begin') 'wat er voor de limiet was uitgevoerd, blijft staan'
+        Assert-True ((@($slow.StdErr) -join "`n") -match 'timed out: de pipeline brak de az-opdracht af na 3 seconden') 'met een melding'
+        Start-Sleep -Seconds 1
+        $leftover = @(Get-Process -Name ping -ErrorAction SilentlyContinue | Where-Object { $pingsBefore -notcontains $_.Id })
+        foreach ($process in $leftover) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+        Assert-Equal 0 $leftover.Count 'het kindproces van de nep-az is ook gestopt'
+
+        # Via Invoke-AzSafe, zonder nepuitvoerder: het soort fout Timeout, zonder tekst van az, en TimedOut in het antwoord.
+        Set-AzSafeRunner -Runner $null
+        $answer = Invoke-AzSafe -Arguments @('vm', 'run-command', 'invoke', '--resource-group', 'rg-x', '--name', 'vm-x') -AllowFailure -Quiet -TimeoutSeconds 3
+        Assert-True ($answer.Success -eq $false -and $answer.TimedOut -eq $true) 'Invoke-AzSafe meldt de tijdslimiet'
+        Assert-True ($answer.SafeError -match 'soort fout: Timeout') "de melding is van het soort Timeout ($($answer.SafeError))"
+        Start-Sleep -Seconds 1
+        foreach ($process in @(Get-Process -Name ping -ErrorAction SilentlyContinue | Where-Object { $pingsBefore -notcontains $_.Id })) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+
+        # Zonder az op het pad: een duidelijke fout in plaats van een uitzondering.
+        $empty = Join-Path $shims 'leeg'
+        New-Item -ItemType Directory -Force -Path $empty | Out-Null
+        $env:PATH = $empty
+        $missing = Invoke-AzProcess -Arguments @('x') -TimeoutSeconds 5
+        Assert-Equal 127 $missing.ExitCode 'az ontbreekt'
+    }
+    finally {
+        $env:PATH = $savedPath
+        $env:RISE_FAKE_AZ_MODE = $savedMode
+        $env:AZURE_SUBSCRIPTION_ID = $savedSubscription
+        Set-AzSafeRunner -Runner $null
+        Remove-Item -LiteralPath $shims -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-TestSummary
