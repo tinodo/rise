@@ -25,6 +25,10 @@ $script:RiseRefusedPrograms = @(
     'svchost.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'wscript.exe', 'cscript.exe',
     'mshta.exe', 'rundll32.exe', 'regsvr32.exe', 'msiexec.exe', 'certutil.exe'
 )
+# De SDDL van SYSTEM. De platformregels van base.json (WireServer, metadata-service, TCP 443 van de agent) binden hieraan
+# met -LocalUser: de services van de Azure-agent hebben service-SID-type NONE (gemeten op de runner), dus een regel per
+# service past er nooit op. Een toestemming met localUser is alleen voor base.json en alleen met deze waarde.
+$script:RiseSystemSddl = 'D:(A;;CC;;;S-1-5-18)'
 # Alleen base.json mag het platform van Azure en de machine zelf noemen. Een regel van een pakket of van Edge die een
 # van deze bereiken raakt, wordt geweigerd. De IPv6-bereiken zijn afgeleid: dezelfde betekenis als in IPv4. Het
 # IPv4-in-IPv6-bereik staat er omdat die schrijfwijze hetzelfde doel kan bereiken als het IPv4-adres.
@@ -1209,6 +1213,19 @@ function Assert-RiseRuleAvoidsPlatform {
     }
 }
 
+# Een toestemming voor SYSTEM (localUser) is alleen voor base.json. Een pakket of Edge bindt een toestemming aan een
+# service of aan het eigen programma: een toestemming voor SYSTEM zou ook de services van Windows laten passen.
+function Assert-RiseRuleBinding {
+    param(
+        [Parameter(Mandatory)] [object] $Rule,
+        [Parameter(Mandatory)] [string] $Context
+    )
+
+    if ($Rule.action -cne 'Allow' -or $null -eq $Rule.localUser) { return }
+    if (Test-RiseBaseFirewallRule -Rule $Rule) { return }
+    throw "$Context ($($Rule.name)): localUser bij een toestemming is alleen voor base.json; een regel van een pakket of van Edge noemt een service of het eigen programma."
+}
+
 function ConvertTo-RiseFirewallRule {
     [CmdletBinding()]
     param(
@@ -1292,12 +1309,17 @@ function ConvertTo-RiseFirewallRule {
         if ($localUser -isnot [string] -or $localUser.Length -lt 1 -or $localUser.Length -gt 100) {
             throw "${where}: localUser is een tekst van 1 tot 100 tekens, of null."
         }
-        if ($action -cne 'Block') { throw "${where}: localUser hoort alleen bij een blokregel." }
+        if ($action -ceq 'Allow' -and $localUser -cne $script:RiseSystemSddl) {
+            throw "${where}: localUser bij een toestemming is alleen de SDDL van SYSTEM ($($script:RiseSystemSddl)); een andere waarde hoort alleen bij een blokregel."
+        }
     }
 
     if ($null -ne $service -and $null -ne $program) { throw "${where}: kies een service of een programma, niet allebei." }
-    if ($action -ceq 'Allow' -and $null -eq $service -and $null -eq $program) {
-        throw "${where}: een toestemming noemt een service of een programma. Zonder die binding geldt ze voor elk programma, ook voor dat van een student."
+    if ($action -ceq 'Allow' -and $null -ne $localUser -and ($null -ne $service -or $null -ne $program)) {
+        throw "${where}: een toestemming voor SYSTEM (localUser) noemt geen service en geen programma."
+    }
+    if ($action -ceq 'Allow' -and $null -eq $service -and $null -eq $program -and $null -eq $localUser) {
+        throw "${where}: een toestemming noemt een service of een programma (of, alleen in base.json, SYSTEM via localUser). Zonder die binding geldt ze voor elk programma, ook voor dat van een student."
     }
 
     $packName = $null
@@ -1379,6 +1401,7 @@ function Get-RiseFirewallRules {
             $rule.pack = $packName
             $rule.source = $fileName
             Assert-RiseRuleAvoidsPlatform -Rule $rule -Context "${fileName}, regel $index"
+            Assert-RiseRuleBinding -Rule $rule -Context "${fileName}, regel $index"
             $all.Add($rule)
         }
     }
@@ -1476,6 +1499,7 @@ function Get-RiseFirewallPlan {
         $rule = ConvertTo-RiseFirewallRule -InputObject $item -Context "regel $index"
         if (-not $seen.Add($rule.name)) { throw "De regelnaam $($rule.name) komt twee keer voor." }
         Assert-RiseRuleAvoidsPlatform -Rule $rule -Context "regel $index"
+        Assert-RiseRuleBinding -Rule $rule -Context "regel $index"
         if ($PSBoundParameters.ContainsKey('ProfileApps') -and -not [string]::IsNullOrEmpty($rule.pack)) {
             if (@($ProfileApps) -notcontains $rule.pack) { continue }
         }
@@ -1485,17 +1509,10 @@ function Get-RiseFirewallPlan {
     $sorted = New-Object 'System.Collections.Generic.SortedDictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($rule in $normalized) { $sorted.Add($rule.name, $rule) }
 
+    # De volgorde is vast en veilig: eerst de eigen regels (er is dan nog geen standaard dicht), dan de vreemde regels weg en
+    # pas als laatste uitgaand en inkomend standaard dicht. Een fout of een mislukte controle daarna draait alles terug
+    # (Invoke-RiseFirewallPlan met een momentopname); de VM blijft dan bereikbaar.
     $plan = New-Object System.Collections.Generic.List[object]
-    foreach ($profileName in @('Domain', 'Private', 'Public')) {
-        $plan.Add([pscustomobject]@{
-                Operation = 'SetProfile'
-                Name = $profileName
-                Enabled = 'True'
-                DefaultInboundAction = 'Block'
-                DefaultOutboundAction = 'Block'
-            })
-    }
-    $plan.Add([pscustomobject]@{ Operation = 'RemoveForeignRules'; Name = '*'; Except = 'rise-*' })
     $plan.Add([pscustomobject]@{ Operation = 'RemoveRiseRules'; Name = 'rise-*' })
 
     $cache = @{}
@@ -1553,6 +1570,16 @@ function Get-RiseFirewallPlan {
                 Enabled = 'True'
             })
     }
+    $plan.Add([pscustomobject]@{ Operation = 'RemoveForeignRules'; Name = '*'; Except = 'rise-*' })
+    foreach ($profileName in @('Domain', 'Private', 'Public')) {
+        $plan.Add([pscustomobject]@{
+                Operation = 'SetProfile'
+                Name = $profileName
+                Enabled = 'True'
+                DefaultInboundAction = 'Block'
+                DefaultOutboundAction = 'Block'
+            })
+    }
     return $plan.ToArray()
 }
 
@@ -1598,6 +1625,12 @@ function Test-RiseFirewallStep {
         if (@('Outbound', 'Inbound') -cnotcontains [string] $Step.Direction) { throw 'CreateRule: Direction is Outbound of Inbound.' }
         if (@('Allow', 'Block') -cnotcontains [string] $Step.Action) { throw 'CreateRule: Action is Allow of Block.' }
         if (@('TCP', 'UDP', 'Any') -cnotcontains [string] $Step.Protocol) { throw 'CreateRule: Protocol is TCP, UDP of Any.' }
+        if ([string] $Step.Action -ceq 'Allow' -and -not [string]::IsNullOrEmpty([string] $Step.LocalUser)) {
+            if ([string] $Step.LocalUser -cne $script:RiseSystemSddl) { throw 'CreateRule: LocalUser bij een toestemming is alleen de SDDL van SYSTEM.' }
+            if (-not [string]::IsNullOrEmpty([string] $Step.Service) -or -not [string]::IsNullOrEmpty([string] $Step.Program)) {
+                throw 'CreateRule: een toestemming voor SYSTEM noemt geen service en geen programma.'
+            }
+        }
     }
 }
 
@@ -1637,6 +1670,8 @@ function Get-RiseFirewallStepText {
             $binding = 'voor elk programma'
             if ($Step.Service) { $binding = "voor service $($Step.Service)" }
             elseif ($Step.Program) { $binding = "voor programma $($Step.Program)" }
+            elseif ($Step.LocalUser -ceq $script:RiseSystemSddl) { $binding = 'voor SYSTEM' }
+            elseif ($Step.LocalUser) { $binding = "voor gebruiker $($Step.LocalUser)" }
             return "Maak regel $($Step.Name): $($Step.Action) $($Step.Direction) $($Step.Protocol) $remote $ports $binding"
         }
         'SkipRule' { return "Sla regel $($Step.Name) over: $($Step.Reason)" }
@@ -1646,13 +1681,50 @@ function Get-RiseFirewallStepText {
 }
 
 function New-RiseFirewallBackend {
-    # De enige plek waar de NetSecurity-cmdlets worden aangeroepen.
+    # De enige plek waar de NetSecurity-cmdlets en netsh worden aangeroepen.
     return @{
         SetProfile = { param([hashtable] $Parameters) Set-NetFirewallProfile @Parameters -ErrorAction Stop }
+        GetProfiles = {
+            Get-NetFirewallProfile -PolicyStore PersistentStore -ErrorAction Stop | ForEach-Object {
+                [pscustomobject]@{
+                    Name = [string] $_.Name
+                    Enabled = [string] $_.Enabled
+                    DefaultInboundAction = [string] $_.DefaultInboundAction
+                    DefaultOutboundAction = [string] $_.DefaultOutboundAction
+                }
+            }
+        }
         GetRules = { Get-NetFirewallRule -ErrorAction Stop }
         RemoveRule = { param($Rule) $Rule | Remove-NetFirewallRule -ErrorAction Stop }
         DisableRule = { param($Rule) $Rule | Disable-NetFirewallRule -ErrorAction Stop }
         NewRule = { param([hashtable] $Parameters) New-NetFirewallRule @Parameters -ErrorAction Stop | Out-Null }
+        Export = { param([string] $Path) Invoke-RiseNetsh -Arguments @('advfirewall', 'export', $Path) }
+        Import = { param([string] $Path) Invoke-RiseNetsh -Arguments @('advfirewall', 'import', $Path) }
+        Discard = { param([string] $Path) if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop } }
+    }
+}
+
+# netsh advfirewall export en import (Learn: netsh advfirewall): de momentopname van het beleid van de firewall en het
+# terugzetten ervan. Alleen de backend roept dit aan.
+function Invoke-RiseNetsh {
+    param([Parameter(Mandatory)] [string[]] $Arguments)
+
+    $folder = 'System32'
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { $folder = 'Sysnative' }
+    $netsh = Join-Path (Join-Path $env:SystemRoot $folder) 'netsh.exe'
+    $previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $netsh @Arguments 2>&1)
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($exitCode -ne 0) {
+        $text = (@($output | ForEach-Object { ([string] $_).Trim() }) -join ' ')
+        if ($text.Length -gt 120) { $text = $text.Substring(0, 120) }
+        throw ('netsh ' + ($Arguments[0..1] -join ' ') + ' gaf code ' + $exitCode + ': ' + $text)
     }
 }
 
@@ -1714,12 +1786,193 @@ function Invoke-RiseFirewallStep {
     }
 }
 
+# De codes van een mislukt toepassen van het plan. Ze komen als begin van de foutmelding terug ('code: uitleg'), zodat
+# apply-profile.ps1 er een afsluitcode van maakt en first-boot.ps1 een duidelijke reden in de staat zet.
+$script:RiseFirewallFailureCodes = @('firewall-agent-unreachable', 'firewall-dns-unreachable', 'firewall-apply-failed', 'firewall-rollback-failed')
+
+function Get-RiseFirewallFailureCode {
+    param([AllowNull()] [string] $Message)
+
+    $text = [string] $Message
+    foreach ($code in $script:RiseFirewallFailureCodes) {
+        if ($text -ceq $code -or $text.StartsWith($code + ': ', [System.StringComparison]::Ordinal)) { return $code }
+    }
+    return 'firewall-apply-failed'
+}
+
+function ConvertTo-RiseFirewallShortText {
+    param([AllowNull()] [string] $Text, [int] $MaxLength = 200)
+
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($character in ([string] $Text).ToCharArray()) {
+        $code = [int] $character
+        if ($code -ge 32 -and $code -le 126) { [void] $builder.Append($character) } else { [void] $builder.Append(' ') }
+    }
+    $result = $builder.ToString().Trim()
+    if ($result.Length -gt $MaxLength) { $result = $result.Substring(0, $MaxLength) }
+    return $result
+}
+
+# De uitkomst van de controle na het dichtzetten (-Verify) als {Ok, Code, Detail}. Een kale boolean of een leeg antwoord
+# telt ook: alleen een uitkomst met Ok gelijk aan true laat de firewall dicht.
+function ConvertTo-RiseFirewallVerdict {
+    param([AllowNull()] $Result)
+
+    if ($null -eq $Result) {
+        return [pscustomobject]@{ Ok = $false; Code = 'firewall-apply-failed'; Detail = 'de controle gaf geen uitkomst' }
+    }
+    if ($Result -is [bool]) {
+        if ($Result) { return [pscustomobject]@{ Ok = $true; Code = $null; Detail = 'ok' } }
+        return [pscustomobject]@{ Ok = $false; Code = 'firewall-agent-unreachable'; Detail = 'de controle gaf onwaar' }
+    }
+    $read = {
+        param([string] $Name)
+        if ($Result -is [System.Collections.IDictionary]) { return $Result[$Name] }
+        $property = $Result.PSObject.Properties[$Name]
+        if ($null -eq $property) { return $null }
+        return $property.Value
+    }
+    $ok = ((& $read 'Ok') -is [bool]) -and [bool] (& $read 'Ok')
+    $detail = ConvertTo-RiseFirewallShortText -Text ([string] (& $read 'Detail')) -MaxLength 300
+    if ($ok) { return [pscustomobject]@{ Ok = $true; Code = $null; Detail = $detail } }
+    $code = [string] (& $read 'Code')
+    if ($script:RiseFirewallFailureCodes -cnotcontains $code) { $code = 'firewall-agent-unreachable' }
+    if ($detail.Length -eq 0) { $detail = 'de controle mislukte' }
+    return [pscustomobject]@{ Ok = $false; Code = $code; Detail = $detail }
+}
+
+# Zet de firewall terug zoals de momentopname hem had: het beleid terugzetten (netsh import), wat van RISE is en er voor de
+# momentopname niet was weghalen (een import kan samenvoegen in plaats van vervangen) en de standaardacties herstellen.
+# Geeft de problemen terug; een lege lijst betekent dat alles is teruggezet.
+function Restore-RiseFirewallSnapshot {
+    param(
+        [Parameter(Mandatory)] [hashtable] $Backend,
+        [Parameter(Mandatory)] [string] $SnapshotPath,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]] $NamesBefore,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $ProfilesBefore
+    )
+
+    $problems = New-Object System.Collections.Generic.List[string]
+    try { & $Backend.Import $SnapshotPath }
+    catch { $problems.Add('terugzetten: ' + (ConvertTo-RiseFirewallShortText -Text $_.Exception.Message -MaxLength 120)) }
+    try {
+        foreach ($rule in @(& $Backend.GetRules)) {
+            $name = [string] $rule.Name
+            if ($name -like 'rise-*' -and $NamesBefore -notcontains $name) { & $Backend.RemoveRule $rule }
+        }
+    }
+    catch { $problems.Add('opruimen: ' + (ConvertTo-RiseFirewallShortText -Text $_.Exception.Message -MaxLength 120)) }
+    try {
+        $now = @(& $Backend.GetProfiles)
+        foreach ($before in $ProfilesBefore) {
+            $found = @($now | Where-Object { [string] $_.Name -ieq [string] $before.Name })
+            $same = ($found.Count -eq 1 -and
+                [string] $found[0].Enabled -ieq [string] $before.Enabled -and
+                [string] $found[0].DefaultInboundAction -ieq [string] $before.DefaultInboundAction -and
+                [string] $found[0].DefaultOutboundAction -ieq [string] $before.DefaultOutboundAction)
+            if (-not $same) {
+                & $Backend.SetProfile @{
+                    Name = [string] $before.Name
+                    Enabled = [string] $before.Enabled
+                    DefaultInboundAction = [string] $before.DefaultInboundAction
+                    DefaultOutboundAction = [string] $before.DefaultOutboundAction
+                }
+            }
+        }
+    }
+    catch { $problems.Add('profielen: ' + (ConvertTo-RiseFirewallShortText -Text $_.Exception.Message -MaxLength 120)) }
+    return $problems.ToArray()
+}
+
+# De laatste redding als het terugzetten mislukt: uitgaand weer open op elk profiel, zodat de VM bereikbaar blijft. Geeft het
+# aantal profielen terug waarvoor dat niet lukte.
+function Open-RiseFirewallOutbound {
+    param([Parameter(Mandatory)] [hashtable] $Backend)
+
+    $failed = 0
+    foreach ($name in @('Domain', 'Private', 'Public')) {
+        try { & $Backend.SetProfile @{ Name = $name; DefaultOutboundAction = 'Allow' } }
+        catch { $failed++ }
+    }
+    return $failed
+}
+
+# Past een plan toe dat de firewall dichtzet, als een transactie: eerst een momentopname (netsh export), dan de stappen en
+# daarna de controle (-Verify: kan de agent de WireServer nog bereiken?). Een fout in een stap of een mislukte controle zet
+# alles terug. De VM mag nooit onbereikbaar achterblijven. Blijft er na het terugzetten iets staan dat niet klopt, dan
+# gaat uitgaand toch open (Open-RiseFirewallOutbound) en is de fout firewall-rollback-failed. De foutmelding begint met een
+# code uit $script:RiseFirewallFailureCodes.
+function Invoke-RiseFirewallTransaction {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Plan,
+        [Parameter(Mandatory)] [hashtable] $Backend,
+        [Parameter(Mandatory)] [scriptblock] $Verify,
+        [Parameter(Mandatory)] [string] $SnapshotPath
+    )
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $profilesBefore = @()
+    $namesBefore = @()
+    try {
+        $profilesBefore = @(& $Backend.GetProfiles)
+        $namesBefore = @(@(& $Backend.GetRules) | ForEach-Object { [string] $_.Name })
+        & $Backend.Export $SnapshotPath
+    }
+    catch {
+        try { & $Backend.Discard $SnapshotPath } catch { Write-Verbose 'momentopname niet verwijderd' }
+        throw ('firewall-apply-failed: de momentopname van de firewall mislukte: ' + (ConvertTo-RiseFirewallShortText -Text $_.Exception.Message -MaxLength 150))
+    }
+    $lines.Add('momentopname: ' + $namesBefore.Count + ' regels en ' + $profilesBefore.Count + ' profielen vastgelegd')
+
+    $code = $null
+    $detail = $null
+    try {
+        foreach ($step in $Plan) {
+            $text = Get-RiseFirewallStepText -Step $step
+            Invoke-RiseFirewallStep -Step $step -Backend $Backend
+            $lines.Add('gedaan: ' + $text)
+        }
+        $verdict = ConvertTo-RiseFirewallVerdict -Result (& $Verify)
+        if (-not $verdict.Ok) {
+            $code = $verdict.Code
+            $detail = $verdict.Detail
+        }
+        else {
+            $lines.Add('controle: ' + $verdict.Detail)
+        }
+    }
+    catch {
+        $message = $_.Exception.Message
+        $code = Get-RiseFirewallFailureCode -Message $message
+        $detail = ConvertTo-RiseFirewallShortText -Text $message -MaxLength 250
+        if ($detail.StartsWith($code + ': ', [System.StringComparison]::Ordinal)) { $detail = $detail.Substring($code.Length + 2) }
+    }
+
+    if ($null -eq $code) {
+        try { & $Backend.Discard $SnapshotPath } catch { Write-Verbose 'momentopname niet verwijderd' }
+        return $lines.ToArray()
+    }
+
+    $problems = @(Restore-RiseFirewallSnapshot -Backend $Backend -SnapshotPath $SnapshotPath -NamesBefore $namesBefore -ProfilesBefore $profilesBefore)
+    if ($problems.Count -gt 0) {
+        $failedProfiles = Open-RiseFirewallOutbound -Backend $Backend
+        $reopened = 'uitgaand weer open'
+        if ($failedProfiles -gt 0) { $reopened = 'uitgaand openzetten mislukte voor ' + $failedProfiles + ' profielen' }
+        throw ('firewall-rollback-failed: ' + $code + ' (' + $detail + '); terugdraaien gaf problemen (' + ($problems -join '; ') + '); ' + $reopened)
+    }
+    try { & $Backend.Discard $SnapshotPath } catch { Write-Verbose 'momentopname niet verwijderd' }
+    throw ($code + ': ' + $detail + ' (de firewall is teruggedraaid)')
+}
+
 # -OnlySteps is de veilige route voor machines die open moeten blijven, zoals de
 # wegwerp-runner van de live tests. Het plan mag dan alleen de genoemde stappen
 # bevatten. Bevat het een andere stap, dan faalt de functie voordat iets wordt
 # toegepast, ook zonder -Apply. De waarden SetProfile en RemoveForeignRules
 # (het dichtzetten van de profielen en het weghalen van vreemde regels) kun je
 # daar niet opgeven.
+# Een plan dat wel een van die twee stappen heeft, wordt met -Apply altijd als transactie toegepast
+# (Invoke-RiseFirewallTransaction) en vraagt dan -Verify (de controle erna) en -SnapshotPath (waar de momentopname komt).
 function Invoke-RiseFirewallPlan {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -1727,7 +1980,9 @@ function Invoke-RiseFirewallPlan {
         [switch] $Apply,
         [ValidateSet('RemoveRiseRules', 'CreateRule', 'SkipRule', 'Warning')]
         [ValidateCount(1, 4)]
-        [string[]] $OnlySteps
+        [string[]] $OnlySteps,
+        [scriptblock] $Verify,
+        [string] $SnapshotPath
     )
 
     $allowedSteps = $null
@@ -1741,6 +1996,18 @@ function Invoke-RiseFirewallPlan {
     }
 
     $backend = New-RiseFirewallBackend
+    $closing = (@($Plan | Where-Object { @('SetProfile', 'RemoveForeignRules') -ccontains [string] $_.Operation }).Count -gt 0)
+    if ($closing) {
+        if ($null -eq $Verify -or [string]::IsNullOrEmpty($SnapshotPath)) {
+            throw 'firewall-apply-failed: een plan dat de firewall dichtzet vraagt -Verify en -SnapshotPath. Er is niets toegepast.'
+        }
+        $summary = 'de firewall: momentopname, ' + @($Plan).Count + ' stappen, controle en terugdraaien bij een fout'
+        if ($PSCmdlet.ShouldProcess($summary, 'Firewall toepassen')) {
+            return (Invoke-RiseFirewallTransaction -Plan $Plan -Backend $backend -Verify $Verify -SnapshotPath $SnapshotPath)
+        }
+        foreach ($step in $Plan) { $lines.Add('overgeslagen: ' + (Get-RiseFirewallStepText -Step $step)) }
+        return $lines.ToArray()
+    }
     foreach ($step in $Plan) {
         $text = Get-RiseFirewallStepText -Step $step
         if ($PSCmdlet.ShouldProcess($text, 'Firewall toepassen')) {

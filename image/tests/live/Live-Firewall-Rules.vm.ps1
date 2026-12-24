@@ -9,6 +9,7 @@ Assert-LiveEnvironment
 # regelstappen (RemoveRiseRules en CreateRule) worden toegepast, via -OnlySteps. Het dichtzetten
 # van de profielen en het weghalen van vreemde regels draait hier nooit: dat breekt de runner.
 Import-Module (Join-Path (Get-ImageRoot) 'payload\scripts\lib\RisePolicy.psm1') -Force
+Import-Module (Join-Path (Get-ImageRoot) 'payload\scripts\lib\RiseVm.psm1') -Force -DisableNameChecking
 
 $firewallDirectory = Join-Path (Get-ImageRoot) 'policy\firewall'
 
@@ -97,7 +98,15 @@ function Test-LiveRule {
     & $same 'Protocol' $Step.Protocol $port.Protocol
     & $same 'LocalPort' 'Any' (@($port.LocalPort) -join ',')
     & $same 'LocalAddress' 'Any' (@($address.LocalAddress) -join ',')
-    & $same 'LocalUser' 'Any' $security.LocalUser
+    # De lokale gebruiker (SYSTEM bij de platformregels) wordt als SID-lijst vergeleken: Windows schrijft de SDDL anders dan RISE.
+    $expectedUser = 'Any'
+    if (-not [string]::IsNullOrEmpty([string] $Step.LocalUser)) { $expectedUser = (@(Get-RiseFirewallUserSid -Value ([string] $Step.LocalUser)) -join ',') }
+    $actualUser = 'Any'
+    if (-not [string]::IsNullOrEmpty([string] $security.LocalUser) -and ([string] $security.LocalUser) -ine 'Any') { $actualUser = (@(Get-RiseFirewallUserSid -Value ([string] $security.LocalUser)) -join ',') }
+    & $same 'LocalUser' $expectedUser $actualUser
+    if (-not [string]::IsNullOrEmpty([string] $Step.LocalUser)) {
+        Write-Measurement ("regel {0}: LocalUser staat in het plan als '{1}' en wordt door Windows teruggegeven als '{2}'" -f $name, $Step.LocalUser, $security.LocalUser)
+    }
     & $same 'RemoteUser' 'Any' $security.RemoteUser
 
     $expectedPorts = (@(ConvertTo-LivePort $Step.RemotePort) -join ',')
@@ -168,7 +177,7 @@ try {
             foreach ($problem in @(Test-LiveRule -Step $step)) { $problems.Add($problem) }
         }
         foreach ($step in $createSteps) {
-            Write-Measurement ("regel {0}: service={1} programma={2} {3} {4} poort={5} adressen={6}" -f $step.Name, $step.Service, $step.Program, $step.Direction, $step.Protocol, (@($step.RemotePort) -join ','), @($step.RemoteAddress).Count)
+            Write-Measurement ("regel {0}: service={1} programma={2} gebruiker={3} {4} {5} poort={6} adressen={7}" -f $step.Name, $step.Service, $step.Program, $step.LocalUser, $step.Direction, $step.Protocol, (@($step.RemotePort) -join ','), @($step.RemoteAddress).Count)
         }
         if ($problems.Count -gt 0) {
             foreach ($problem in $problems) { ('MISMATCH: ' + $problem) | Out-Host }

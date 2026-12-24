@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Verwachte firewallregels (C:\\RISE\\state\\firewall-expected.json)",
-  "description": "apply-profile.ps1 noteert hier de regels die na het toepassen actief horen te zijn: de namen (rules) en per regel wat het plan wilde (details). De probe vergelijkt de actieve regels uit de ActiveStore met beide: de namen en per regel richting, actie, protocol, poorten, adressen en de binding aan een service of programma.",
+  "description": "apply-profile.ps1 noteert hier de regels die na het toepassen actief horen te zijn: de namen (rules) en per regel wat het plan wilde (details). De probe vergelijkt de actieve regels uit de ActiveStore met beide: de namen en per regel richting, actie, protocol, poorten, adressen, de binding aan een service of programma en de lokale gebruiker (SYSTEM).",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "time", "rules", "details"],
@@ -32,7 +32,12 @@
           "remoteAddress": { "type": "array", "maxItems": 500, "items": { "type": "string", "maxLength": 64 } },
           "remotePort": { "type": "array", "maxItems": 20, "items": { "type": "string", "pattern": "^[0-9]{1,5}$" } },
           "program": { "type": ["string", "null"], "maxLength": 260 },
-          "service": { "type": ["string", "null"], "maxLength": 100 }
+          "service": { "type": ["string", "null"], "maxLength": 100 },
+          "localUser": {
+            "description": "De SDDL waaraan het verkeer van de regel gebonden is (alleen de SDDL van SYSTEM, D:(A;;CC;;;S-1-5-18), voor de platformregels van base.json), anders null. Optioneel: een bestand van een eerdere versie heeft het niet en telt als null.",
+            "type": ["string", "null"],
+            "maxLength": 100
+          }
         }
       }
     }
