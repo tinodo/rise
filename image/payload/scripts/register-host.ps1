@@ -19,7 +19,7 @@ param(
     [string] $AgentMsi,
     [string] $BootLoaderMsi,
     [string] $Root = 'C:\RISE',
-    [string] $LibPath = (Join-Path $PSScriptRoot 'lib'),
+    [string] $LibPath,
     [ValidateRange(0, 3600)] [int] $RegistrationTimeoutSeconds = 300,
     [ValidateRange(1, 300)] [int] $RegistrationPollSeconds = 5,
     [switch] $Apply,
@@ -28,6 +28,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# De extensie start dit script met -File: in een script met [CmdletBinding()] is $PSScriptRoot onder Windows PowerShell 5.1 dan nog leeg in de standaardwaarden van param()
+# (PowerShell/PowerShell #4688). Daarom staat de standaardwaarde van -LibPath hier. Zie image/payload/README.md, 'Geen $PSScriptRoot in param()'.
+if ([string]::IsNullOrEmpty($LibPath)) { $LibPath = Join-Path $PSScriptRoot 'lib' }
 
 Import-Module -Name (Join-Path $LibPath 'RiseVm.psm1') -Force -Global -DisableNameChecking -ErrorAction Stop
 Set-RiseRoot -Path $Root

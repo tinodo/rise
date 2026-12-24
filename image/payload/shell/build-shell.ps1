@@ -7,12 +7,16 @@
 [CmdletBinding()]
 param(
     [string] $OutputDirectory = (Join-Path $(if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }) 'RISE\Shell'),
-    [string] $SourcePath = (Join-Path $PSScriptRoot 'RiseShell.cs'),
+    [string] $SourcePath,
     [switch] $Apply
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# Onder -File is $PSScriptRoot in Windows PowerShell 5.1 (in een script met [CmdletBinding()]) nog leeg in de standaardwaarden van param() (PowerShell/PowerShell #4688): de standaardwaarde van
+# -SourcePath staat daarom hier. Zie image/payload/README.md, 'Geen $PSScriptRoot in param()'.
+if ([string]::IsNullOrEmpty($SourcePath)) { $SourcePath = Join-Path $PSScriptRoot 'RiseShell.cs' }
 
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) { throw 'csc.exe van .NET Framework 4 ontbreekt.' }

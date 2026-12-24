@@ -25,7 +25,7 @@
 [CmdletBinding()]
 param(
     [string] $Root = 'C:\RISE',
-    [string] $LibPath = (Join-Path $PSScriptRoot 'lib'),
+    [string] $LibPath,
     [switch] $Apply,
     [switch] $SkipUnresolved,
     [string] $GroupPolicyRoot,
@@ -43,6 +43,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# Onder -File is $PSScriptRoot in Windows PowerShell 5.1 (in een script met [CmdletBinding()]) nog leeg in de standaardwaarden van param() (PowerShell/PowerShell #4688): de standaardwaarde van
+# -LibPath staat daarom hier. Zie image/payload/README.md, 'Geen $PSScriptRoot in param()'.
+if ([string]::IsNullOrEmpty($LibPath)) { $LibPath = Join-Path $PSScriptRoot 'lib' }
 
 foreach ($moduleName in 'RiseVm', 'RisePolicy', 'RiseAppControl') {
     try {
