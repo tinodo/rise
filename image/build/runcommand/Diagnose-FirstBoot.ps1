@@ -608,14 +608,26 @@ function Add-TaskLines {
     $xml = [string] $t.Xml
     if ($xml.Length -eq 0) { Add-Line 'TAAK XML: niet te lezen'; return }
     $triggers = @()
-    foreach ($m in [regex]::Matches($xml, '(?s)<(\w+Trigger)>(.*?)</\1>')) {
+    # Een trigger zonder eigenschappen staat in de XML van schtasks.exe als <BootTrigger />, want Enabled is dan de standaard (aan).
+    foreach ($m in [regex]::Matches($xml, '(?s)<(\w+Trigger)(?:\s*/>|>(.*?)</\1>)')) {
         $inner = $m.Groups[2].Value
-        $triggers += ($m.Groups[1].Value + ' (Enabled ' + (Get-XmlValue $inner 'Enabled') + '; Delay ' + (Get-XmlValue $inner 'Delay') + ')')
+        $enabled = Get-XmlValue $inner 'Enabled'
+        if ($enabled.Length -eq 0) { $enabled = 'niet in de XML (standaard aan)' }
+        $delay = Get-XmlValue $inner 'Delay'
+        if ($delay.Length -eq 0) { $delay = 'geen' }
+        $triggers += ($m.Groups[1].Value + ' (Enabled ' + $enabled + '; Delay ' + $delay + ')')
     }
     if ($triggers.Count -eq 0) { Add-Line 'TAAK triggers: GEEN in de XML' } else { Add-Line ('TAAK triggers: ' + ($triggers -join '; ')) }
     if ($Brief) { return }
-    Add-Line ('TAAK principal: UserId ' + (Get-XmlValue $xml 'UserId') + '; RunLevel ' + (Get-XmlValue $xml 'RunLevel') + '; LogonType ' + (Get-XmlValue $xml 'LogonType'))
-    Add-Line ('TAAK actie: ' + (Get-XmlValue $xml 'Command') + ' ' + (Get-XmlValue $xml 'Arguments') + '; Enabled (instelling) ' + (Get-XmlValue (Get-XmlBlock $xml 'Settings') 'Enabled'))
+    $runLevel = Get-XmlValue $xml 'RunLevel'
+    if ($runLevel.Length -eq 0) { $runLevel = 'niet in de XML (standaard LeastPrivilege)' }
+    $logonType = Get-XmlValue $xml 'LogonType'
+    if ($logonType.Length -eq 0) { $logonType = 'niet in de XML' }
+    $settingsEnabled = Get-XmlValue (Get-XmlBlock $xml 'Settings') 'Enabled'
+    if ($settingsEnabled.Length -eq 0) { $settingsEnabled = 'niet in de XML (standaard aan)' }
+    Add-Line ('TAAK principal: UserId ' + (Get-XmlValue $xml 'UserId') + '; RunLevel ' + $runLevel + '; LogonType ' + $logonType)
+    Add-Line ('TAAK instelling: Enabled ' + $settingsEnabled)
+    Add-Line ('TAAK actie: ' + (Get-XmlValue $xml 'Command') + ' ' + (Get-XmlValue $xml 'Arguments'))
 }
 
 function Invoke-PartTask {
