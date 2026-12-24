@@ -587,10 +587,13 @@ Invoke-ImageTest -Name 'Configuratie: het sysprep-lab hoort bij de bouwmethode v
     $expected.postBuild.enabled = $false
     Assert-Equal ($expected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-control.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-control.json is rise-smoke.json met control, de zes strategieen, zonder sysprepStrategy en met postBuild uit, en verder niets'
 
-    # rise-smoke-test.json is voor mode test (een bestaande versie testen): rise-smoke.json met een korte tijd voor de eerste start, zodat een mislukking snel blijkt.
+    # rise-smoke-test.json is voor mode test (een bestaande versie testen): rise-smoke.json met een korte tijd voor de eerste start, zodat een mislukking snel blijkt. Het beschrijft de
+    # bestaande versie 2026.12.2, die met het plafond exam.example.nl is gebouwd, en beproeft geen sites: postBuild.sites is leeg (het testprofiel heeft dan geen sites).
     $testExpected = & $load 'rise-smoke.json'
     $testExpected.postBuild.firstBootTimeoutMinutes = 10
-    Assert-Equal ($testExpected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-test.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-test.json is rise-smoke.json met firstBootTimeoutMinutes 10, en verder niets'
+    $testExpected.edge.allowedSites = @('exam.example.nl')
+    $testExpected.postBuild | Add-Member -NotePropertyName sites -NotePropertyValue @()
+    Assert-Equal ($testExpected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-test.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-test.json is rise-smoke.json met firstBootTimeoutMinutes 10, het plafond exam.example.nl van de bestaande versie en postBuild.sites leeg, en verder niets'
     $testConfig = Read-ImageConfig -Path 'image/config/rise-smoke-test.json' -CheckPacks
     $testPostBuild = Get-PostBuildSettings -Config $testConfig
     Assert-True ($testPostBuild.Enabled) 'mode test heeft postBuild.enabled nodig: het staat aan'

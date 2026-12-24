@@ -96,7 +96,7 @@ Invoke-ImageTest -Name 'Build-Policy -Apply (audit): de boom van het runtime-con
         Assert-Equal 1 @($ceiling.packs).Count 'een pakket in het plafond'
         Assert-Equal 'rise-testapp' $ceiling.packs[0].name 'naam van het pakket'
         Assert-Equal 'rise-testapp' (@($ceiling.packs[0].apps) -join ',') 'het id van het startbestand'
-        Assert-Equal 'exam.example.nl' (@($ceiling.sites) -join ',') 'de websites uit de configuratie'
+        Assert-Equal 'example.com' (@($ceiling.sites) -join ',') 'de websites uit de configuratie'
         $violations = @(Test-JsonAgainstSchema -Json ([System.IO.File]::ReadAllText((Join-Path $policy 'ceiling.json'))) -SchemaFile 'ceiling.schema.json')
         Assert-Equal 0 $violations.Count ('ceiling.json volgt het schema: ' + ($violations -join '; '))
 

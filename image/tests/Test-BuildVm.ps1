@@ -587,7 +587,8 @@ function New-VmContext {
     return New-ImageBuildContext -Config $Config -Repository 'tinodo/rise' -CommitSha $sha -Ref 'refs/heads/main' -RunId '1234567890' -RunAttempt 1 `
         -WorkDirectory (Join-Path $work $Directory) -RepositoryRoot $script:Repo `
         -Bicep { param($File, $Out) [IO.File]::WriteAllText($Out, '{}') } -GitHead { param($Root) $sha } -GitClean { param($Root) $true } `
-        -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } -Clock { $script:Now = $script:Now.AddSeconds(1); $script:Now }
+        -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } -Clock { $script:Now = $script:Now.AddSeconds(1); $script:Now } `
+        -ResolveHost { param($Name) [pscustomobject]@{ Outcome = 'resolved'; Detail = '' } }
 }
 
 function New-Session {

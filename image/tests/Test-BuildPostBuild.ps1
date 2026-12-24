@@ -448,7 +448,7 @@ try {
             Assert-Throws { Assert-ImageConfig -ConfigText ($copy | ConvertTo-Json -Depth 10) -CheckPacks } $mutation.Pattern "de configuratie weigert: $($mutation.Pattern)"
         }
         $good = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-        $good.postBuild | Add-Member -NotePropertyName startPage -NotePropertyValue 'https://exam.example.nl/start' -Force
+        $good.postBuild | Add-Member -NotePropertyName startPage -NotePropertyValue 'https://example.com/start' -Force
         Assert-ImageConfig -ConfigText ($good | ConvertTo-Json -Depth 10) -CheckPacks
         Assert-True $true 'een startpagina op een toegestane site is geldig'
     }
@@ -470,11 +470,11 @@ try {
         $profile = $generated.Json | ConvertFrom-Json
         Assert-Equal 'rise-testapp' ($profile.packs -join ',') 'de pakketten uit de configuratie'
         Assert-Equal 'rise-testapp' ($profile.apps -join ',') 'de id''s van de startbestanden uit pack.json'
-        Assert-Equal 'exam.example.nl' ($profile.sites -join ',') 'de sites uit edge.allowedSites'
+        Assert-Equal 'example.com' ($profile.sites -join ',') 'de sites uit edge.allowedSites (postBuild.sites ontbreekt in rise-test.json)'
         Assert-True ($null -eq $profile.PSObject.Properties['startPage']) 'zonder startPage in de configuratie geen startPage'
-        $config.postBuild | Add-Member -NotePropertyName startPage -NotePropertyValue 'https://exam.example.nl/start' -Force
+        $config.postBuild | Add-Member -NotePropertyName startPage -NotePropertyValue 'https://example.com/start' -Force
         $withPage = (New-PostBuildProfile -Config $config).Json | ConvertFrom-Json
-        Assert-Equal 'https://exam.example.nl/start' $withPage.startPage 'de optionele startPage'
+        Assert-Equal 'https://example.com/start' $withPage.startPage 'de optionele startPage'
         Assert-True (-not (Test-TextContainsGuid -Text $generated.Json)) 'geen ID''s in het profiel'
         $config.packs = @('bestaat-niet')
         Assert-Throws { New-PostBuildProfile -Config $config } 'geen pack\.json' 'een pakket zonder beschrijving geeft geen profiel'

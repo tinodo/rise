@@ -353,11 +353,26 @@ function Assert-ImageConfig {
                 $problems.Add("postBuild.galleries noemt gallery '$galleryName', maar die staat niet in galleries.")
             }
         }
+        # De sites van het testprofiel (postBuild.sites, standaard edge.allowedSites): een profiel kan alleen versmallen, dus elke site staat ook in het plafond
+        # van het image. Een lege lijst is toegestaan. De startpagina moet een host uit de sites van het testprofiel hebben (de eerste start weigert anders het profiel).
+        $allowedSites = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $config -Name 'edge') -Name 'allowedSites' -Default @())
+        $sitesProperty = $postBuild.PSObject.Properties['sites']
+        if ($null -ne $sitesProperty) {
+            foreach ($site in @($sitesProperty.Value)) {
+                if ($allowedSites -cnotcontains [string] $site) {
+                    $problems.Add("postBuild.sites: de host '$site' staat niet in edge.allowedSites. Het testprofiel kan alleen versmallen: elke site moet in het plafond van het image staan.")
+                }
+            }
+        }
         $startPage = [string] (Get-OptionalProperty -InputObject $postBuild -Name 'startPage' -Default '')
         if ($startPage) {
             $startHost = ([uri] $startPage).Host
-            $sites = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $config -Name 'edge') -Name 'allowedSites' -Default @())
-            if ($sites -notcontains $startHost) {
+            if ($null -ne $sitesProperty) {
+                if (@($sitesProperty.Value) -cnotcontains $startHost) {
+                    $problems.Add("postBuild.startPage: de host '$startHost' staat niet in postBuild.sites. Het profiel van de test-VM zou ongeldig zijn: de eerste start weigert een startpagina buiten de sites van het profiel.")
+                }
+            }
+            elseif ($allowedSites -notcontains $startHost) {
                 $problems.Add("postBuild.startPage: de host '$startHost' staat niet in edge.allowedSites. Het profiel van de test-VM zou ongeldig zijn.")
             }
         }
@@ -1832,6 +1847,18 @@ function Get-PostBuildSettings {
     if ($galleries.Count -eq 0) {
         $galleries = @($Config.galleries[0].name)
     }
+    # De sites van het testprofiel: postBuild.sites als die er is (ook een lege lijst telt), anders het plafond van het image (edge.allowedSites).
+    $sitesProperty = $null
+    if ($null -ne $section) {
+        $sitesProperty = $section.PSObject.Properties['sites']
+    }
+    $sites = @()
+    if ($null -ne $sitesProperty) {
+        $sites = @($sitesProperty.Value)
+    }
+    else {
+        $sites = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $Config -Name 'edge') -Name 'allowedSites' -Default @())
+    }
     return [pscustomobject]@{
         Enabled = (Get-OptionalProperty -InputObject $section -Name 'enabled' -Default $false) -eq $true
         Galleries = @($galleries | ForEach-Object { [string] $_ })
@@ -1839,6 +1866,8 @@ function Get-PostBuildSettings {
         FirstBootTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $section -Name 'firstBootTimeoutMinutes' -Default 30)
         EntraJoin = (Get-OptionalProperty -InputObject $section -Name 'entraJoin' -Default $true) -ne $false
         PayloadOverlay = (Get-OptionalProperty -InputObject $section -Name 'payloadOverlay' -Default $false) -eq $true
+        Sites = @($sites | ForEach-Object { [string] $_ })
+        SitesFromConfig = ($null -ne $sitesProperty)
         StartPage = [string] (Get-OptionalProperty -InputObject $section -Name 'startPage' -Default '')
         AllowedLocalUsers = @(@(Get-OptionalProperty -InputObject $section -Name 'allowedLocalUsers' -Default @()) | Where-Object { $_ } | ForEach-Object { [string] $_ })
     }
@@ -1863,7 +1892,7 @@ function Assert-VmBudget {
     return $planned
 }
 
-# Het testprofiel komt uit de configuratie: de pakketten, de id's van hun startbestanden en de sites van Edge.
+# Het testprofiel komt uit de configuratie: de pakketten, de id's van hun startbestanden en de sites (postBuild.sites, standaard de sites van Edge uit edge.allowedSites).
 function New-PostBuildProfile {
     [CmdletBinding()]
     param(
@@ -1893,7 +1922,7 @@ function New-PostBuildProfile {
         profileId = 'posttest'
         packs = @($Config.packs)
         apps = @($apps)
-        sites = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $Config -Name 'edge') -Name 'allowedSites' -Default @())
+        sites = @($settings.Sites)
     }
     if ($settings.StartPage) {
         $profile['startPage'] = $settings.StartPage
@@ -1904,6 +1933,105 @@ function New-PostBuildProfile {
         throw "Het testprofiel volgt profile.schema.json niet. $(@($check.Errors)[0])"
     }
     return [pscustomobject]@{ Profile = $profile; Json = $json }
+}
+
+# --- De sites van het testprofiel op de runner ---
+
+# Wat een fout van de naamomzetting betekent. 'no-such-host': de naam bestaat niet of heeft geen adres (SocketError HostNotFound en NoData, of een naam die geen
+# geldige hostnaam is). 'temporary': een time-out of een tijdelijke fout van de resolver (bijvoorbeeld TryAgain); daar zegt een enkele meting niets over.
+function ConvertTo-HostResolutionError {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Exception] $Exception
+    )
+
+    $inner = $Exception
+    while ($null -ne $inner.InnerException) {
+        $inner = $inner.InnerException
+    }
+    if ($inner -is [System.Net.Sockets.SocketException]) {
+        $code = [string] $inner.SocketErrorCode
+        if ($code -in 'HostNotFound', 'NoData') {
+            return [pscustomobject]@{ Outcome = 'no-such-host'; Detail = $code }
+        }
+        return [pscustomobject]@{ Outcome = 'temporary'; Detail = $code }
+    }
+    if ($inner -is [System.ArgumentException]) {
+        return [pscustomobject]@{ Outcome = 'no-such-host'; Detail = 'ongeldige hostnaam' }
+    }
+    return [pscustomobject]@{ Outcome = 'temporary'; Detail = $inner.GetType().Name }
+}
+
+# Lost een hostnaam op zoals de eerste start van de test-VM dat doet ([System.Net.Dns], zoals Resolve-RiseHostAddress in de runtime), met een tijdslimiet.
+# Geeft Outcome 'resolved', 'no-such-host' of 'temporary' (zie ConvertTo-HostResolutionError) en een korte Detail. Lookup is de aanroep van de resolver (een
+# Task met de adressen); de tests geven een eigen Lookup, zodat er geen DNS-aanroep in een eenheidstest zit.
+function Resolve-ImageHostName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [ValidateRange(0, 120)]
+        [int] $TimeoutSeconds = 10,
+
+        [scriptblock] $Lookup = { param($HostName) [System.Net.Dns]::GetHostAddressesAsync($HostName) }
+    )
+
+    try {
+        $task = & $Lookup $Name
+        if (-not $task.Wait([TimeSpan]::FromSeconds($TimeoutSeconds))) {
+            return [pscustomobject]@{ Outcome = 'temporary'; Detail = "geen antwoord binnen $TimeoutSeconds seconden" }
+        }
+        if (@($task.Result).Count -eq 0) {
+            return [pscustomobject]@{ Outcome = 'no-such-host'; Detail = 'geen adres' }
+        }
+        return [pscustomobject]@{ Outcome = 'resolved'; Detail = '' }
+    }
+    catch {
+        return (ConvertTo-HostResolutionError -Exception $_.Exception)
+    }
+}
+
+# Controleert of elke site van het testprofiel op de runner oplosbaar is. De eerste start van de test-VM maakt het firewallplan met dezelfde naamomzetting
+# (een regel rise-edge-sites-N per site) en een host zonder adres is daar een fout: apply-profile faalt dan en de eerste start komt niet klaar (zie
+# image/payload/README.md). Resolver is een scriptblock dat een hostnaam krijgt en { Outcome; Detail } teruggeeft. 'no-such-host' is een probleem; een
+# tijdelijke fout is een waarschuwing, want een enkele meting van de runner bewijst niet dat de naam niet bestaat.
+function Test-TestProfileSiteResolution {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()]
+        [string[]] $Site = @(),
+
+        [Parameter(Mandatory)]
+        [scriptblock] $Resolver
+    )
+
+    $hosts = [System.Collections.Generic.List[object]]::new()
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in @($Site | Select-Object -Unique)) {
+        $answer = & $Resolver $name
+        $outcome = [string] (Get-OptionalProperty -InputObject $answer -Name 'Outcome' -Default 'temporary')
+        $detail = ConvertTo-SafeText -Text ([string] (Get-OptionalProperty -InputObject $answer -Name 'Detail' -Default ''))
+        if ($detail.Length -gt 80) {
+            $detail = $detail.Substring(0, 77) + '...'
+        }
+        if ($outcome -notin 'resolved', 'no-such-host', 'temporary') {
+            $outcome = 'temporary'
+            $detail = 'geen antwoord van de resolver'
+        }
+        $hosts.Add([pscustomobject]@{ Name = $name; Outcome = $outcome; Detail = $detail })
+        $shown = if ($name -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,251}$') { $name } else { '(naam niet getoond)' }
+        $extra = if ($detail) { " ($detail)" } else { '' }
+        if ($outcome -eq 'no-such-host') {
+            $problems.Add("de host '$shown' heeft geen adres$extra")
+        }
+        elseif ($outcome -eq 'temporary') {
+            $warnings.Add("de host '$shown' van het testprofiel is op de runner niet te controleren: tijdelijke fout van de naamomzetting$extra. De controle gaat door; heeft de host echt geen adres, dan faalt de eerste start van de test-VM in apply-profile.")
+        }
+    }
+    return [pscustomobject]@{ Sites = @($hosts | ForEach-Object { $_.Name }); Hosts = @($hosts); Problems = @($problems); Warnings = @($warnings) }
 }
 
 # Een willekeurig wachtwoord met kleine letters, hoofdletters, cijfers en een van - _ . (drie van de vier soorten is de eis van Azure).

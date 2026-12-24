@@ -147,7 +147,8 @@ function New-ModeContext {
     return New-ImageBuildContext -Config $Config -Repository 'tinodo/rise' -CommitSha $sha -Ref 'refs/heads/main' -RunId '1234567890' -RunAttempt 1 `
         -WorkDirectory (Join-Path $work $Name) -RepositoryRoot (Get-RepositoryRoot) -Mode $Mode -Version $Version `
         -Bicep { param($File, $Out) [IO.File]::WriteAllText($Out, '{}') } -GitHead { param($Root) $sha } -GitClean { param($Root) $true } `
-        -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } -Clock { $script:Now = $script:Now.AddSeconds(1); $script:Now }
+        -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } -Clock { $script:Now = $script:Now.AddSeconds(1); $script:Now } `
+        -ResolveHost { param($Name) [pscustomobject]@{ Outcome = 'resolved'; Detail = '' } }
 }
 
 # Een hele run van mode test via Invoke-ImageBuildMain, met de nep-az en de nepteststap. Geeft de samenvatting, het log en de fout.

@@ -163,7 +163,10 @@ function Invoke-BuildPolicyScript {
 function Invoke-ApplyProfilePlan {
     param([Parameter(Mandatory)] $Environment)
     $profile = Join-Path $Environment.Root 'state\profile.json'
-    Copy-Item -LiteralPath (Join-Path $script:BuildPolicyImageRoot 'examples\profile.sample.json') -Destination $profile -Force
+    # Het plafond komt uit rise-test.json; het voorbeeldprofiel (exam.example.nl) moet binnen dat plafond blijven.
+    $sample = [System.IO.File]::ReadAllText((Join-Path $script:BuildPolicyImageRoot 'examples\profile.sample.json'))
+    $ceilingSite = [string] @((ConvertFrom-Json ([System.IO.File]::ReadAllText((Join-Path $script:BuildPolicyImageRoot 'config\rise-test.json')))).edge.allowedSites)[0]
+    [System.IO.File]::WriteAllText($profile, $sample.Replace('exam.example.nl', $ceilingSite), [System.Text.Encoding]::ASCII)
     $arguments = @{
         Root = $Environment.Root
         LibPath = $Environment.Lib

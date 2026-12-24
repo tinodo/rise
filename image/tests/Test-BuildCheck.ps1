@@ -58,7 +58,8 @@ function New-CheckContext {
         -Ref $Ref -RunId '1234567890' -RunAttempt 1 -WorkDirectory $WorkDirectory -RepositoryRoot (Get-RepositoryRoot) `
         -Bicep { param($File, $Out) [IO.File]::WriteAllText($Out, '{}') } `
         -GitHead { param($Root) $script:TestHead } -GitClean { param($Root) $script:TestClean } `
-        -Sleep { param($Seconds) } -Clock { [datetime]::Parse('2026-12-23T08:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) }
+        -Sleep { param($Seconds) } -Clock { [datetime]::Parse('2026-12-23T08:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) } `
+        -ResolveHost { param($Name) [pscustomobject]@{ Outcome = 'resolved'; Detail = '' } }
 }
 
 # Outcome per uitrol: template (fout in het sjabloon), unavailable (de dienst kan niet valideren), authorization (rechten ontbreken).

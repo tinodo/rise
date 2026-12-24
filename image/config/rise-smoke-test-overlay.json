@@ -53,6 +53,7 @@
     "vmSize": "Standard_D4s_v5",
     "firstBootTimeoutMinutes": 5,
     "entraJoin": true,
+    "sites": [],
     "payloadOverlay": true
   }
 }
