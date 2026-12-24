@@ -59,7 +59,7 @@ Invoke-ImageTest -Name 'Live: acceptance.ps1 -Apply met de echte providers en de
         $facts = @{}
         $output = @{}
         foreach ($line in $run.Lines) {
-            $match = [regex]::Match($line, '^RESULT ([A-Za-z0-9.]+)=(.*)$')
+            $match = [regex]::Match($line, '^RESULT ([A-Za-z0-9.-]+)=(.*)$')
             if ($match.Success) { $facts[$match.Groups[1].Value] = $match.Groups[2].Value; ('METING: ' + $match.Groups[1].Value + ' = ' + $match.Groups[2].Value) | Out-Host }
             $outputMatch = [regex]::Match($line, '^OUTPUT ([0-9]+) (.*)$')
             if ($outputMatch.Success) { $output[[int] $outputMatch.Groups[1].Value] = $outputMatch.Groups[2].Value }

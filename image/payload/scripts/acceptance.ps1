@@ -495,6 +495,9 @@ function Invoke-Acceptance {
         # Een andere mislukte aanmelding (een uitgeschakeld account, een time-out) of een proces dat niet startte: een eigen code, niet profile-missing.
         if ($run.LaunchStage -ceq 'logon') { throw 'logon-failed' }
         if ($run.LaunchStage) { throw 'launch-failed' }
+        # hostname.exe eindigt altijd met 0. Een andere afsluitcode (bijvoorbeeld 0xC0000142: het proces kon zijn desktop niet gebruiken) of een proces dat bleef
+        # draaien betekent dat de launcher op deze machine geen werkend proces geeft: dan zijn de pogingen hierna niet te beoordelen en stopt de test hier.
+        if ($null -eq $preflightResult -or $preflightResult -ne 0) { throw 'launch-failed' }
         $profilePath = & $p['UserProfile'] $sid
         if (-not $profilePath) { throw 'profile-missing' }
         $studentTemp = Join-Path $profilePath 'AppData\Local\Temp'

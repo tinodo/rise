@@ -246,7 +246,7 @@ try {
             $facts = @{}
             foreach ($line in $run.Lines) {
                 if ($line.StartsWith('METING: ')) { $line | Out-Host }
-                $match = [regex]::Match($line, '^RESULT ([A-Za-z0-9.]+)=(.*)$')
+                $match = [regex]::Match($line, '^RESULT ([A-Za-z0-9.-]+)=(.*)$')
                 if ($match.Success) { $facts[$match.Groups[1].Value] = $match.Groups[2].Value; ('METING: ' + $match.Groups[1].Value + ' = ' + $match.Groups[2].Value) | Out-Host }
             }
             Assert-True $run.Finished ('het meetscript kwam klaar (KLAAR): ' + (@($run.Lines | Select-Object -Last 3) -join ' | '))
