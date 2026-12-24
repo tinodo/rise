@@ -7,7 +7,7 @@
 #      het net niet nodig blijkt;
 #   b. schrijft SafetyNet.ps1 naar C:\RISE\state\safetynet.ps1;
 #   c. registreert de eenmalige taak RISE-TestSafetyNet (SYSTEM, TimeTrigger over N minuten, StartWhenAvailable, tijdslimiet 3 minuten) en de eenmalige taak
-#      RISE-TestSafetyNet-Restore (4 minuten later, alleen het herstel, voor het geval de eerste taak blijft hangen).
+#      RISE-TestSafetyNet-Restore (4 minuten later, neemt alleen het besluit over als de eerste taak blijft hangen: een ongezonde agent herstelt, een gezonde niet).
 # De laatste regel is RISE-SAFETYNET {"ok":true,"action":"install","minutes":N,"auditBefore":"...","audit":"set|already|failed|unreadable"} of
 # RISE-SAFETYNET {"ok":false,"reason":"..."}. Het script gebruikt alleen cmdlets en gewone operators (Constrained Language Mode). De subcategorie wordt op GUID gezocht en
 # gezet, maar de tekst van de instelling die auditpol toont, is Engels: op een VM in een andere taal blijft de instelling ongemoeid. De tests zetten $RiseSafetyNetRoot,
@@ -178,7 +178,7 @@ if ($mainInfo.Ok -and $mainInfo.Value.Found) { $nextText = Format-Time $mainInfo
 Write-Output ('TAAK ' + $mainName + ': geregistreerd; gaat af om ' + $nextText)
 $restoreOk = $restore.Ok
 if ($restoreOk) { Write-Output ('TAAK ' + $restoreName + ': geregistreerd; gaat af om ' + (Format-Time $whenRestore)) }
-else { Write-Output ('TAAK ' + $restoreName + ': registreren mislukte (' + $restore.Error + '); zonder die taak herstelt alleen de eerste taak de verbinding') }
+else { Write-Output ('TAAK ' + $restoreName + ': registreren mislukte (' + $restore.Error + '); zonder die taak neemt alleen de eerste taak het besluit') }
 $restoreWord = 'true'
 if (-not $restoreOk) { $restoreWord = 'false' }
 Write-Result ('{"ok":true,"action":"install","minutes":' + $minutes + ',"auditBefore":"' + $auditBefore + '","audit":"' + $auditResult + '","restoreTask":' + $restoreWord + '}')

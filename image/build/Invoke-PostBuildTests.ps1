@@ -74,6 +74,7 @@ function Invoke-TestVmCycle {
         TimeToReadySeconds = $null
         Deleted = $false
         SafetyNet = $null
+        Firewall = $null
         Reach = $null
     }
     $entry = @{ Size = $Settings.VmSize; Minutes = [double] 0; NetworkMinutes = [double] 0; Region = $Plan.Region; Gallery = $Plan.Gallery }
@@ -189,6 +190,13 @@ function Invoke-TestVmCycle {
             }
         }
         $final = $first
+        # Wat de eerste start met de firewall deed (FirstBootFirewall.Lib.ps1): de reden uit first-boot.json en of de zelfcontrole van de transactie liep. Alleen lezen; het komt
+        # als aparte sectie in de samenvatting. De VM antwoordt (de eerste start is klaar), dus dit kost een Run Command.
+        $result.Stage = 'firewall-eerste-start'
+        $result.Firewall = Invoke-TimedStep -Steps $steps -Name 'firewall-eerste-start' -Clock $clock -Action {
+            Get-FirstBootFirewallReport -Session $session
+        }
+        foreach ($warning in @(Get-FirstBootFirewallWarning -Firewall $result.Firewall -FirstStartSucceeded $true)) { $warnings.Add($warning) }
         if ($first.Kind -eq 'reboot-pending') {
             $result.Restarted = $true
             $result.Stage = 'herstart'
@@ -278,15 +286,12 @@ function Invoke-TestVmCycle {
         $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion
         foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
         foreach ($warning in @($verdict.Warnings)) { $warnings.Add($warning) }
-        # Een test-VM met een veiligheidsnet dat afging, is niet representatief voor het image (de standaard voor uitgaand verkeer staat op Allow), en een net dat niet is
-        # weggehaald, kan nog afgaan: zo'n test telt nooit als geslaagd.
-        if ($null -ne $result.SafetyNet -and $result.SafetyNet.Installed) {
-            if ($result.SafetyNet.Fired) {
-                $problems.Add("Het veiligheidsnet is afgegaan: $(Get-SafetyNetNotice -Minutes $result.SafetyNet.Minutes).")
-            }
-            elseif (-not $result.SafetyNet.Disarmed) {
-                $problems.Add("Het veiligheidsnet kon niet worden weggehaald ($($result.SafetyNet.DisarmDetail)): het kan nog afgaan en de VM verandert dan. De test is niet representatief.")
-            }
+        # Een test-VM met een veiligheidsnet dat afging en de verbinding herstelde (of waarvan niet vast te stellen is wat het deed), is niet representatief voor het image (de
+        # standaard voor uitgaand verkeer staat dan op Allow), en een net dat niet is weggehaald, kan nog afgaan: zo'n test telt nooit als geslaagd. Een net dat afging en de
+        # agent gezond vond, deed niets: dan telt de uitkomst gewoon (Get-SafetyNetProblem).
+        $netProblem = Get-SafetyNetProblem -Net $result.SafetyNet
+        if ($netProblem) {
+            $problems.Add($netProblem)
         }
         $result.Stage = 'klaar'
         $result.Passed = ($problems.Count -eq 0)
@@ -302,6 +307,8 @@ function Invoke-TestVmCycle {
             catch {
                 $result.FirstBootState = @('niet te lezen')
             }
+            # Wat de eerste start met de firewall deed (FirstBootFirewall.Lib.ps1): eerst lezen, voordat de diagnose de VM herstart of de taak start en first-boot.json verandert.
+            $result.Firewall = Get-FirstBootFirewallReport -Session $session
             # De diagnose van de eerste start (FirstBootDiagnose.Lib.ps1), voordat de VM in finally wordt verwijderd. Ze gooit nooit een fout;
             # de experimenten (herstarten, de taak starten) draaien alleen als de context dat toestaat (mode test). De overlay van de payload
             # (experiment D) draait alleen als de configuratie het vraagt (postBuild.payloadOverlay), de context experimenten toestaat en de
@@ -323,7 +330,7 @@ function Invoke-TestVmCycle {
                     Experiments = @(); Reading = @(); Seconds = 0
                 }
             }
-            # Het veiligheidsnet lezen (SafetyNet.Lib.ps1): het net heeft de verbinding hersteld, dus de VM antwoordt weer. Zonder net doet dit niets.
+            # Het veiligheidsnet lezen (SafetyNet.Lib.ps1): het net heeft de verbinding hersteld (alleen bij een ongezonde agent), dus de VM antwoordt weer. Zonder net doet dit niets.
             if ($null -ne $guard -and $null -ne $guard.Net -and $guard.Net.Installed -and -not $guard.Net.Disarmed) {
                 try {
                     [void] (Receive-VmSafetyNet -Guard $guard)
@@ -331,6 +338,11 @@ function Invoke-TestVmCycle {
                 catch {
                     $warnings.Add("Het veiligheidsnet is niet gelezen: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)")
                 }
+            }
+            # Kon de VM de firewall niet lezen omdat de agent niet antwoordde, dan lukt het nu misschien: het net heeft de verbinding dan hersteld.
+            if (-not $result.Firewall.Ok) {
+                $again = Get-FirstBootFirewallReport -Session $session
+                if ($again.Ok) { $result.Firewall = $again }
             }
         }
     }
@@ -364,8 +376,8 @@ function Invoke-TestVmCycle {
 # Experiments (alleen mode test: na een mislukte eerste start mag de diagnose de test-VM herstarten en de taak starten; standaard false) en
 # PayloadOverlay ({RepositoryRoot, Files, CommitSha}: de bestanden van het manifest voor experiment D; alleen gebruikt met Experiments en postBuild.payloadOverlay).
 # Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results,
-# DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose) en SafetyNetLines (de sectie Veiligheidsnet (alleen test-VM): alleen
-# met postBuild.safetyNetMinutes).
+# DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose), FirewallLines (de sectie Firewall bij de eerste start: wat de eerste
+# start met de firewall deed, per test-VM) en SafetyNetLines (de sectie Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes).
 function Invoke-PostBuildTests {
     [CmdletBinding()]
     param(
@@ -401,6 +413,7 @@ function Invoke-PostBuildTests {
     $lines = [System.Collections.Generic.List[string]]::new()
     $diagnoseLines = [System.Collections.Generic.List[string]]::new()
     $safetyNetLines = [System.Collections.Generic.List[string]]::new()
+    $firewallLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })")
     $failed = $false
@@ -424,6 +437,7 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Format-TestVmLine -Result $cycle -Mode $modeInfo.Mode)) { $lines.Add($line) }
             foreach ($line in @(Get-FirstBootDiagnoseSectionLine -Result $cycle)) { $diagnoseLines.Add($line) }
             foreach ($line in @(Get-SafetyNetSectionLine -Result $cycle)) { $safetyNetLines.Add($line) }
+            foreach ($line in @(Get-FirstBootFirewallSectionLine -Result $cycle)) { $firewallLines.Add($line) }
         }
     }
     catch {
@@ -433,5 +447,5 @@ function Invoke-PostBuildTests {
     $failedVms = @($results | Where-Object { -not $_.Passed })
     $passed = (-not $failed) -and $results.Count -gt 0 -and $failedVms.Count -eq 0
     $lines.Add("- Uitkomst van de tests na de build: $(if ($passed) { 'geslaagd' } else { 'NIET geslaagd' })")
-    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines) }
+    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines) }
 }

@@ -585,14 +585,17 @@ Invoke-ImageTest -Name 'Configuratie: het sysprep-lab hoort bij de bouwmethode v
     $expected.buildVm.sysprepLab.strategies = @('Account', 'TaskS4U', 'StartProcess', 'TaskBuiltinAdmin', 'StartProcessBuiltinAdmin', 'System')
     $expected.buildVm.PSObject.Properties.Remove('sysprepStrategy')
     $expected.postBuild.enabled = $false
-    Assert-Equal ($expected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-control.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-control.json is rise-smoke.json met control, de zes strategieen, zonder sysprepStrategy en met postBuild uit, en verder niets'
+    # De controlerun heeft geen tests na de build en dus geen test-VM: het veiligheidsnet van rise-smoke.json hoort er niet in.
+    $expected.postBuild.PSObject.Properties.Remove('safetyNetMinutes')
+    Assert-Equal ($expected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-control.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-control.json is rise-smoke.json met control, de zes strategieen, zonder sysprepStrategy en met postBuild uit (zonder veiligheidsnet), en verder niets'
 
     # rise-smoke-test.json is voor mode test (een bestaande versie testen): rise-smoke.json met een korte tijd voor de eerste start, zodat een mislukking snel blijkt. Het beschrijft de
-    # bestaande versie 2026.12.2, die met het plafond exam.example.nl is gebouwd, en beproeft geen sites: postBuild.sites is leeg (het testprofiel heeft dan geen sites). Het heeft het
-    # veiligheidsnet van de test-VM aan (postBuild.safetyNetMinutes 12); de gewone configuraties hebben het niet.
+    # bestaande versie 2026.12.2, die met het plafond exam.example.nl is gebouwd, en beproeft geen sites: postBuild.sites is leeg (het testprofiel heeft dan geen sites). Het veiligheidsnet
+    # van de test-VM (postBuild.safetyNetMinutes 12) staat ook in rise-smoke.json, voor de volgende volle build; rise-test.json heeft het niet.
     $testExpected = & $load 'rise-smoke.json'
     $testExpected.postBuild.firstBootTimeoutMinutes = 10
     $testExpected.edge.allowedSites = @('exam.example.nl')
+    $testExpected.postBuild.PSObject.Properties.Remove('safetyNetMinutes')
     $testExpected.postBuild | Add-Member -NotePropertyName sites -NotePropertyValue @()
     $testExpected.postBuild | Add-Member -NotePropertyName safetyNetMinutes -NotePropertyValue 12
     Assert-Equal ($testExpected | ConvertTo-Json -Depth 10 -Compress) ((& $load 'rise-smoke-test.json') | ConvertTo-Json -Depth 10 -Compress) 'rise-smoke-test.json is rise-smoke.json met firstBootTimeoutMinutes 10, het plafond exam.example.nl van de bestaande versie, postBuild.sites leeg en postBuild.safetyNetMinutes 12, en verder niets'
@@ -602,8 +605,9 @@ Invoke-ImageTest -Name 'Configuratie: het sysprep-lab hoort bij de bouwmethode v
     Assert-Equal 10 $testPostBuild.FirstBootTimeoutMinutes 'de eerste start krijgt 10 minuten'
     Assert-Equal 12 $testPostBuild.SafetyNetMinutes 'het veiligheidsnet gaat na 12 minuten af'
     Assert-Equal 'rise_exam_primary' ($testPostBuild.Galleries -join ',') 'een test-VM, uit de primaire gallery'
-    foreach ($plain in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
-        Assert-Equal 0 (Get-PostBuildSettings -Config (& $load $plain)).SafetyNetMinutes "$plain heeft het veiligheidsnet niet (alleen de configuraties voor mode test)"
+    Assert-Equal 12 (Get-PostBuildSettings -Config (& $load 'rise-smoke.json')).SafetyNetMinutes 'rise-smoke.json (de volgende volle build) heeft het veiligheidsnet van 12 minuten'
+    foreach ($plain in 'rise-test.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
+        Assert-Equal 0 (Get-PostBuildSettings -Config (& $load $plain)).SafetyNetMinutes "$plain heeft het veiligheidsnet niet"
     }
 
     # Alle zeven strategieen zijn toegestaan (schema en Get-SysprepSettings); een achtste of een dubbele niet.

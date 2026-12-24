@@ -67,6 +67,94 @@ function New-AcceptanceText {
     return ($document | ConvertTo-Json -Depth 5 -Compress)
 }
 
+# De nep-VM voert de ECHTE scripts voor de aanvalstest (Run-Acceptance.ps1 en Read-AcceptanceChunk.ps1) en voor het lezen van de firewall (Read-FirstBootFirewall.ps1) uit, in dit
+# proces en met een eigen map in plaats van C:\RISE: de pipeline krijgt dan precies de uitvoer die de VM geeft. De scripts eindigen met exit 0 en draaien dus als bestand.
+function Invoke-VmScriptLocally {
+    param([Parameter(Mandatory)] [string] $Text, [Parameter(Mandatory)] [string] $Folder)
+    New-Item -ItemType Directory -Force -Path $Folder | Out-Null
+    $file = Join-Path $Folder ('vm-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    [IO.File]::WriteAllText($file, $Text, [Text.UTF8Encoding]::new($false))
+    try {
+        return ((@(& $file 2>&1 | ForEach-Object { "$_" })) -join "`n")
+    }
+    finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Het nepscript acceptance.ps1: zonder -Apply het plan, met -Apply de tekst uit het bestand (een of meer regels).
+function New-FakeAcceptanceFiles {
+    param([Parameter(Mandatory)] [string] $Folder, [AllowNull()] [string] $Text)
+    New-Item -ItemType Directory -Force -Path $Folder | Out-Null
+    $textFile = Join-Path $Folder 'acceptance-output.txt'
+    [IO.File]::WriteAllText($textFile, $Text, [Text.UTF8Encoding]::new($false))
+    $script = @(
+        'param([switch] $Apply)',
+        'if (-not $Apply) {',
+        '    Write-Output ''Plan voor acceptance.ps1 (er wordt niets gewijzigd; met -Apply voert het script dit uit):''',
+        '    Write-Output ''1. Maakt een tijdelijke standaardgebruiker.''',
+        '    exit 0',
+        '}',
+        ('Get-Content -LiteralPath ''' + $textFile + ''' | ForEach-Object { Write-Output $_ }'),
+        'exit 0') -join "`n"
+    $scriptFile = Join-Path $Folder 'acceptance.ps1'
+    [IO.File]::WriteAllText($scriptFile, $script, [Text.UTF8Encoding]::new($false))
+    return $scriptFile
+}
+
+# Een nep-C:\RISE voor Read-FirstBootFirewall.ps1: first-boot.json, apply-profile.log en de twee bestanden van de transactie, voor een scenario:
+# success (de standaard), agent-unreachable, dns-unreachable, apply-failed, rollback-failed, entra-timeout (de eerste start stopte voor de firewall) of none (niets op de VM).
+function New-FakeRiseTree {
+    param([Parameter(Mandatory)] [string] $Root, [string] $Scenario = 'success')
+    foreach ($folder in 'state', 'logs') { New-Item -ItemType Directory -Force -Path (Join-Path $Root $folder) | Out-Null }
+    if ($Scenario -eq 'none') { return }
+    $steps = @([ordered]@{ name = 'entra-join'; status = 'success'; time = '2026-12-21T20:05:00Z'; code = 'joined' })
+    $result = 'success'
+    $failure = ''
+    $log = @('2026-12-21T20:06:00Z [INFO] profiel posttest gelezen')
+    $expected = $false
+    $snapshot = $false
+    switch ($Scenario) {
+        'success' {
+            $steps += [ordered]@{ name = 'apply-profile'; status = 'success'; time = '2026-12-21T20:08:00Z'; code = 'applied' }
+            $log += '2026-12-21T20:07:30Z [INFO] firewall: momentopname: 20 regels en 3 profielen vastgelegd'
+            $log += '2026-12-21T20:07:50Z [INFO] firewall: controle als SYSTEM: wireserver-80=ok; wireserver-32526=ok; dns=ok; imds-80=ok'
+            $log += '2026-12-21T20:07:51Z [INFO] firewall toegepast: 31 regels'
+            $expected = $true
+        }
+        { $_ -in 'agent-unreachable', 'dns-unreachable' } {
+            $code = 'firewall-' + $Scenario
+            $result = 'failed'; $failure = $code
+            $steps += [ordered]@{ name = 'apply-profile'; status = 'failed'; time = '2026-12-21T20:08:00Z'; code = $code }
+            $detail = if ($Scenario -eq 'agent-unreachable') { 'wireserver-80=blocked; wireserver-32526=timeout; dns=ok; imds-80=blocked' } else { 'wireserver-80=ok; wireserver-32526=ok; dns=geen-adres-timeout; imds-80=ok' }
+            $log += '2026-12-21T20:07:30Z [INFO] firewall: momentopname: 20 regels en 3 profielen vastgelegd'
+            $log += "2026-12-21T20:07:50Z [ERROR] firewall: controle als SYSTEM: $detail"
+            $log += "2026-12-21T20:07:55Z [ERROR] stap firewall mislukt: ${code}: $detail (de firewall is teruggedraaid)"
+        }
+        'apply-failed' {
+            $result = 'failed'; $failure = 'firewall-apply-failed'
+            $steps += [ordered]@{ name = 'apply-profile'; status = 'failed'; time = '2026-12-21T20:08:00Z'; code = 'firewall-apply-failed' }
+            $log += '2026-12-21T20:07:55Z [ERROR] stap firewall mislukt: firewall-apply-failed: de momentopname van de firewall mislukte: netsh gaf afsluitcode 1'
+        }
+        'rollback-failed' {
+            $result = 'failed'; $failure = 'firewall-rollback-failed'
+            $steps += [ordered]@{ name = 'apply-profile'; status = 'failed'; time = '2026-12-21T20:08:00Z'; code = 'firewall-rollback-failed' }
+            $log += '2026-12-21T20:07:50Z [ERROR] firewall: controle als SYSTEM: wireserver-80=blocked; wireserver-32526=blocked; dns=ok; imds-80=blocked'
+            $log += '2026-12-21T20:07:55Z [ERROR] stap firewall mislukt: firewall-rollback-failed: firewall-agent-unreachable (wireserver-80=blocked); terugdraaien gaf problemen (profielen: toegang geweigerd); uitgaand weer open'
+            $snapshot = $true
+        }
+        'entra-timeout' {
+            $result = 'failed'; $failure = 'entra-join-timeout'
+            $steps = @([ordered]@{ name = 'entra-join'; status = 'failed'; time = '2026-12-21T20:05:00Z'; code = 'entra-join-timeout' })
+        }
+    }
+    $state = [ordered]@{ schemaVersion = 1; result = $result; attempts = 1; failure = $failure; pendingReboot = $false; steps = @($steps) }
+    [IO.File]::WriteAllText((Join-Path $Root 'state\first-boot.json'), ($state | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $Root 'logs\apply-profile.log'), (($log -join "`r`n") + "`r`n"), [Text.UTF8Encoding]::new($false))
+    if ($expected) { [IO.File]::WriteAllText((Join-Path $Root 'state\firewall-expected.json'), '{"schemaVersion":1,"rules":["rise-a","rise-b","rise-c"]}', [Text.UTF8Encoding]::new($false)) }
+    if ($snapshot) { [IO.File]::WriteAllText((Join-Path $Root 'state\firewall-before.wfw'), 'x', [Text.UTF8Encoding]::new($false)) }
+}
+
 # Het bewijs zoals Export-CodeIntegrityEvents.ps1 het maakt: gzip, base64, een kopregel met lengte en controlesom.
 function New-EvidenceFixture {
     param([Parameter(Mandatory)] [string] $Xml, [int] $Read = 3, [int] $Kept = 3, [bool] $Truncated = $false)
@@ -110,6 +198,7 @@ function Set-FakeAz {
         Probes = @()
         ProbesAfterRestart = @()
         Acceptance = $null
+        Firewall = 'success'
         FailRunCommands = 0
         FailDeployment = ''
         ValidateFails = ''
@@ -129,8 +218,24 @@ function Set-FakeAz {
     Clear-AzDeploymentValidation
     $script:Calls = [System.Collections.Generic.List[string]]::new()
     $script:CallArgs = [System.Collections.Generic.List[object]]::new()
+    # De uitvoer van acceptance.ps1 op de nep-VM en het nep-C:\RISE.
+    $acceptanceText = $null
+    $acceptance = $defaults.Acceptance
+    if ($null -eq $acceptance) { $acceptanceText = New-AcceptanceText }
+    elseif ($acceptance -is [string]) { $acceptanceText = $acceptance }
+    else { $acceptanceText = New-AcceptanceText -Pass $acceptance.Pass -Unexpected @($acceptance.Unexpected) }
+    $folder = Join-Path $work ('vmfake-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $acceptanceScript = New-FakeAcceptanceFiles -Folder $folder -Text $acceptanceText
+    New-FakeRiseTree -Root (Join-Path $folder 'rise') -Scenario ([string] $defaults.Firewall)
     $script:VmFake = [pscustomobject]@{
         Options = $defaults
+        Folder = $folder
+        AcceptanceScript = $acceptanceScript
+        AcceptanceResult = (Join-Path $folder 'rise\state\pipeline-acceptance.txt')
+        RiseRoot = (Join-Path $folder 'rise')
+        AcceptanceRuns = 0
+        AcceptanceChunkReads = 0
+        FirewallReads = 0
         ReplicationCalls = 0
         AgentPolls = 0
         ProbeIndex = 0
@@ -272,11 +377,21 @@ function Invoke-VmFakeCommand {
                 if ($item -is [string]) { return New-RunCommandAnswer -StdOut $item }
                 return New-RunCommandAnswer -StdOut (New-ProbeText -Ready $item.Ready -Reasons @($item.Reasons) -ImageVersion $(if ($item.ContainsKey('ImageVersion')) { $item.ImageVersion } else { '2026.12.2' }))
             }
-            if ($trimmed -eq 'C:\RISE\bin\acceptance.ps1') {
-                $acceptance = $options.Acceptance
-                if ($null -eq $acceptance) { return New-RunCommandAnswer -StdOut (New-AcceptanceText) }
-                if ($acceptance -is [string]) { return New-RunCommandAnswer -StdOut $acceptance }
-                return New-RunCommandAnswer -StdOut (New-AcceptanceText -Pass $acceptance.Pass -Unexpected @($acceptance.Unexpected))
+            if ($text -match '(?m)^# Run-Acceptance\.ps1 - ') {
+                $fake.AcceptanceRuns++
+                $prefix = "`$RiseAcceptanceScript = '$($fake.AcceptanceScript)'`n`$RiseAcceptanceResult = '$($fake.AcceptanceResult)'`n"
+                return New-RunCommandAnswer -StdOut (Invoke-VmScriptLocally -Text ($prefix + $text) -Folder $fake.Folder)
+            }
+            if ($text -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') {
+                $fake.AcceptanceChunkReads++
+                $answer = Invoke-VmScriptLocally -Text ("`$RiseAcceptanceResult = '$($fake.AcceptanceResult)'`n" + $text) -Folder $fake.Folder
+                # Run Command geeft hoogstens de laatste 4096 tekens terug.
+                if ($answer.Length -gt 4096) { $answer = $answer.Substring($answer.Length - 4096) }
+                return New-RunCommandAnswer -StdOut $answer
+            }
+            if ($text -match '(?m)^# Read-FirstBootFirewall\.ps1 - ') {
+                $fake.FirewallReads++
+                return New-RunCommandAnswer -StdOut (Invoke-VmScriptLocally -Text ("`$RiseFirewallRoot = '$($fake.RiseRoot)'`n" + $text) -Folder $fake.Folder)
             }
             if ($text -match 'RISE-HYGIENE') {
                 $hygiene = $options.Hygiene
@@ -750,6 +865,41 @@ try {
         Assert-True ($v.Passed -and ($v.Warnings -join ' ') -match 'opruimen') 'opruimen op de VM dat niet lukte, is een waarschuwing'
     }
 
+    Invoke-ImageTest -Name 'Probe en modus: appcontrol-allow-not-enforced en appcontrol-deny-not-enforced zijn in audit verwacht (audit: niet gehandhaafd, zoals gevraagd) en in enforced een fout' -Action {
+        $both = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced'))).Probe
+        $pass = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText)).Result
+        $version = '2026.12.2'
+        $audit = Get-TestVmVerdict -Mode audit -Probe $both -Acceptance $pass -ImageVersion $version
+        Assert-True ($audit.Passed -and @($audit.Problems).Count -eq 0 -and @($audit.Warnings).Count -eq 0) 'audit: geen fout en geen waarschuwing'
+        $enforced = Get-TestVmVerdict -Mode enforced -Probe $both -Acceptance $pass -ImageVersion $version
+        Assert-True (-not $enforced.Passed) 'enforced: een fout'
+        Assert-True (($enforced.Problems -join ' ') -match 'niet ready\. Redenen: appcontrol-allow-not-enforced, appcontrol-deny-not-enforced\. appcontrol-allow-not-enforced en appcontrol-deny-not-enforced betekent dat het beleid van de applicatiecontrole niet gehandhaafd is, terwijl appControl\.mode enforced vraagt\.') 'met de reden en wat die betekent'
+        $one = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-deny-not-enforced'))).Probe
+        Assert-True ((Get-TestVmVerdict -Mode audit -Probe $one -Acceptance $pass -ImageVersion $version).Passed) 'audit: een van de twee is ook verwacht'
+        $other = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-allow-not-enforced', 'firewall-not-default-block', 'xaml-fix-missing'))).Probe
+        $v = Get-TestVmVerdict -Mode audit -Probe $other -Acceptance $pass -ImageVersion $version
+        Assert-True ($v.Passed -and @($v.Problems).Count -eq 0) 'audit: een andere reden maakt de test niet mislukt (de auditronde meldt alleen)'
+        Assert-True (($v.Warnings -join ' ') -match 'redenen die niet uit de modus volgen: firewall-not-default-block, xaml-fix-missing\. Alleen appcontrol-allow-not-enforced en appcontrol-deny-not-enforced zijn in audit verwacht \(audit: niet gehandhaafd, zoals gevraagd\)\.') 'maar is wel een waarschuwing, met alleen de redenen die niet uit de modus volgen'
+        $v = Get-TestVmVerdict -Mode enforced -Probe $other -Acceptance $pass -ImageVersion $version
+        Assert-True (-not $v.Passed -and @($v.Warnings | Where-Object { $_ -match 'niet uit de modus volgen' }).Count -eq 0) 'enforced: een fout, zonder die waarschuwing'
+        $incomplete = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('first-boot-incomplete', 'appcontrol-allow-not-enforced'))).Probe
+        $v = Get-TestVmVerdict -Mode audit -Probe $incomplete -Acceptance $pass -ImageVersion $version
+        Assert-True (-not $v.Passed -and @($v.Warnings).Count -eq 0) 'audit: first-boot-incomplete is al een fout en geen extra waarschuwing'
+
+        # De regel voor de samenvatting: de ruwe redenen blijven staan en de uitleg staat erbij, per modus.
+        $result = [pscustomobject]@{ Index = 1; Gallery = 'g'; Region = 'r'; Passed = $true; Failure = ''; Problems = @(); Warnings = @(); Steps = @(); TimeToReadySeconds = $null; Restarted = $false
+            Probe = $both; Acceptance = $null; Evidence = $null; FirstBootState = @(); Deleted = $true }
+        $auditText = (Format-TestVmLine -Result $result -Mode audit) -join "`n"
+        Assert-True ($auditText -match 'Probe: ready=false;.*redenen: appcontrol-allow-not-enforced, appcontrol-deny-not-enforced') 'de redenen blijven zoals de probe ze meldt'
+        Assert-True ($auditText.Contains('Redenen van de probe die bij de modus horen (appcontrol-allow-not-enforced, appcontrol-deny-not-enforced): audit: niet gehandhaafd, zoals gevraagd (appControl.mode is audit); dat is verwacht en geen fout.')) 'audit: de uitleg'
+        $enforcedText = (Format-TestVmLine -Result $result -Mode enforced) -join "`n"
+        Assert-True ($enforcedText.Contains('Redenen van de probe die bij de modus horen (appcontrol-allow-not-enforced, appcontrol-deny-not-enforced): FOUT: appControl.mode is enforced, dus het beleid van de applicatiecontrole had gehandhaafd moeten zijn.')) 'enforced: een fout'
+        $result.Probe = $other
+        Assert-True ((Format-TestVmLine -Result $result -Mode audit) -join "`n" -match 'bij de modus horen \(appcontrol-allow-not-enforced\)') 'alleen de redenen die bij de modus horen staan in die regel'
+        $result.Probe = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $true)).Probe
+        Assert-True ((Format-TestVmLine -Result $result -Mode audit) -join "`n" -notmatch 'bij de modus horen') 'zonder die redenen staat de regel er niet'
+    }
+
     Invoke-ImageTest -Name 'Bewijs: kopregel, lengte, controlesom en uitpakken zijn begrensd en gecontroleerd' -Action {
         $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 3)
         $header = ConvertFrom-EvidenceHeader -Text ("ruis`r`n" + $fixture.Header + "`r`n")
@@ -868,10 +1018,18 @@ try {
         Assert-Equal 1 $script:VmFake.Restarts 'precies een herstart'
         Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
         Assert-True (-not $script:VmFake.VmExists) 'en bestaat niet meer'
-        Assert-Equal 'C:\RISE\bin\acceptance.ps1' $script:VmFake.ScriptTexts[$script:VmFake.ScriptTexts.Count - 1].Trim() 'de aanvalstest is de laatste Run Command-aanroep'
+        Assert-True ($script:VmFake.ScriptTexts[$script:VmFake.ScriptTexts.Count - 1] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'het laatste stuk van de aanvalstest is de laatste Run Command-aanroep'
+        Assert-Equal 1 $script:VmFake.AcceptanceRuns 'de aanvalstest draaide een keer (Run-Acceptance.ps1, met -Apply)'
+        Assert-True ($script:VmFake.AcceptanceChunkReads -ge 1) 'en het resultaat is in stukken gelezen'
+        Assert-Equal 1 $script:VmFake.FirewallReads 'de firewall van de eerste start is een keer gelezen'
 
         $texts = @($script:VmFake.ScriptTexts | ForEach-Object { $_.Trim() })
-        Assert-Equal 0 @($texts | Where-Object { $_ -notin 'C:\RISE\probe.ps1', 'C:\RISE\bin\acceptance.ps1' -and $_ -notmatch 'RISE-HYGIENE' }).Count 'in de gehandhaafde ronde draait alleen wat in het image staat, op de controle van het image na (die is voor Constrained Language Mode geschreven)'
+        $clmSafe = 'RISE-HYGIENE|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall)\.ps1 - '
+        Assert-Equal 0 @($texts | Where-Object { $_ -ne 'C:\RISE\probe.ps1' -and $_ -notmatch $clmSafe }).Count 'in de gehandhaafde ronde draait alleen wat in het image staat, op de scripts na die voor Constrained Language Mode zijn geschreven (de controle van het image, de aanvalstest met haar stukken en het lezen van de firewall)'
+        foreach ($name in 'Run-Acceptance', 'Read-AcceptanceChunk', 'Read-FirstBootFirewall') {
+            $own = @($texts | Where-Object { $_ -match "(?m)^# $name\.ps1 - " })
+            Assert-True ($own.Count -ge 1 -and @($own | Where-Object { $_ -match '\[(?!regex\]|string\])[A-Za-z.]+\]::' }).Count -eq 0) "$name.ps1 gebruikt alleen [regex] en [string] als .NET-aanroep (Constrained Language Mode)"
+        }
         Assert-Equal 1 @($texts | Where-Object { $_ -match 'RISE-HYGIENE' }).Count 'een controle van het image per test-VM'
         Assert-True (@($texts | Where-Object { $_ -match 'RISE-HYGIENE' })[0] -notmatch '\[[A-Za-z.]+\]::') 'de controle van het image gebruikt geen .NET-aanroepen (Constrained Language Mode)'
         Assert-Equal 4 @($texts | Where-Object { $_ -eq 'C:\RISE\probe.ps1' }).Count 'vier probes: drie voor de herstart, een erna'
@@ -1009,7 +1167,7 @@ try {
         Assert-True ($script:VmFake.EntraPolls -ge 5 -and $script:VmFake.EntraPolls -le 20) "de lus is begrensd door de limiet ($($script:VmFake.EntraPolls) metingen)"
         Assert-Equal 1 $script:VmFake.EntraLogReads 'het logboek van de extensie is een keer gelezen'
         Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -eq 'C:\RISE\probe.ps1' }).Count 'de eerste start is niet afgewacht'
-        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'acceptance' }).Count 'en de aanvalstest draait niet'
+        Assert-Equal 0 $script:VmFake.AcceptanceRuns 'en de aanvalstest draait niet'
         Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
         Assert-Equal 1 @($context.TestVmSink).Count 'en telt mee'
         Assert-True ($text -match 'Computernaam van de VM: rt34567890a1i1; AzureAdJoined was NO: volgens dsregcmd is er geen apparaat aangemaakt') 'de computernaam staat in de samenvatting'
@@ -1077,7 +1235,7 @@ try {
     }
 
     Invoke-ImageTest -Name 'Enforced: een eerste start die niet klaar komt, laat de run mislukken na de limiet en ruimt toch op' -Action {
-        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }) }
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }); Firewall = 'entra-timeout' }
         $context = New-HookContext -Name 's2' -AppControlMode 'enforced' -PostBuild @{ firstBootTimeoutMinutes = 10 }
         $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
         $result = $captured.Value
@@ -1087,15 +1245,19 @@ try {
         Assert-True ($text -match 'first-boot-incomplete') 'en de laatste staat van de probe'
         $probes = @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -eq 'C:\RISE\probe.ps1' }).Count
         Assert-True ($probes -ge 8 -and $probes -le 25) "de lus is begrensd door de limiet ($probes metingen)"
-        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'acceptance' }).Count 'de aanvalstest draait niet zonder eerste start'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'acceptance\.ps1 -Apply|Run-Acceptance' -and $_ -notmatch '(?m)^# Read-FirstBootFirewall' }).Count 'de aanvalstest draait niet zonder eerste start'
+        Assert-Equal 0 $script:VmFake.AcceptanceRuns 'ook niet via Run-Acceptance.ps1'
         Assert-Equal 0 $script:VmFake.Restarts 'geen herstart'
         Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
         Assert-Equal 1 @($context.TestVmSink).Count 'de VM telt mee'
         Assert-True ($text -match 'Staat van de eerste start op de VM:') 'de staat van de eerste start is erbij gezocht'
         Assert-True ($text -match 'entra-join-timeout') 'en toont waarom de eerste start niet klaar kwam'
-        $diagnosis = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'first-boot\.json' -and $_ -notmatch 'RiseDiagnosePart' })
+        $diagnosis = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'first-boot\.json' -and $_ -notmatch 'RiseDiagnosePart' -and $_ -notmatch '(?m)^# Read-FirstBootFirewall\.ps1 - ' })
         Assert-Equal 1 $diagnosis.Count 'een keer gelezen'
         Assert-True ($diagnosis[0] -notmatch 'New-Object|::|\[System|Add-Type') 'het hulpscript gebruikt alleen cmdlets, zodat het ook in Constrained Language Mode werkt'
+        Assert-Equal 1 $script:VmFake.FirewallReads 'wat de eerste start met de firewall deed is gelezen, voor de diagnose'
+        Assert-True ($text -match 'Firewall bij de eerste start: de eerste start stopte voor de firewall bij entra-join \(entra-join-timeout\)') 'de regel van de test-VM zegt dat de firewall niet aan de beurt kwam'
+        Assert-True (($result.FirewallLines -join "`n") -match 'Firewall-stap van de eerste start: de eerste start stopte voor de firewall bij entra-join \(entra-join-timeout\) \(reden in first-boot\.json: entra-join-timeout\)') 'en de sectie ook'
         Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'
     }
 
@@ -1109,6 +1271,8 @@ try {
         Assert-Equal 3 $probes 'drie metingen achter elkaar met dezelfde toestand'
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'De probe zegt niet ready\. Redenen: appcontrol-deny-not-enforced, vbs-not-running') 'de redenen staan in de uitkomst'
+        Assert-True ($text -match 'De probe zegt niet ready\. Redenen: appcontrol-deny-not-enforced, vbs-not-running\. appcontrol-deny-not-enforced betekent dat het beleid van de applicatiecontrole niet gehandhaafd is, terwijl appControl\.mode enforced vraagt') 'met wat de eerste reden betekent'
+        Assert-True ($text -match 'Redenen van de probe die bij de modus horen \(appcontrol-deny-not-enforced\): FOUT: appControl\.mode is enforced') 'en de regel van de test-VM noemt hem een fout'
         Assert-True ($text -match 'Aanvalstest: pass=true') 'de aanvalstest is toch gedraaid voor het volledige beeld'
         Assert-Equal 0 $script:VmFake.Restarts 'er was geen herstart gevraagd'
         Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
@@ -1132,6 +1296,78 @@ try {
         Assert-True (($invalid.Lines -join "`n") -match 'Er is geen geldig resultaat van de aanvalstest') 'de reden'
         Assert-True (($invalid.Lines -join "`n") -match 'Detail van de aanvalstest: de uitvoer van de aanvalstest') 'met het detail'
         Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
+    }
+
+    Invoke-ImageTest -Name 'Aanvalstest: acceptance.ps1 draait met -Apply; een plan, een lege uitvoer of een afgekapt document is een duidelijke fout en nooit alleen "geen JSON-document"' -Action {
+        $plan = "Plan voor acceptance.ps1 (er wordt niets gewijzigd; met -Apply voert het script dit uit):`n1. Maakt een tijdelijke standaardgebruiker rise-acc-<token>.`n2. Start een eerste taak als die gebruiker."
+        foreach ($case in @(
+                @{ Name = 'plan'; Text = $plan; Pattern = 'is het PLAN van acceptance\.ps1: het script is zonder -Apply gestart, dus er is geen enkele aanval uitgevoerd' },
+                @{ Name = 'leeg'; Text = ''; Pattern = 'de aanvalstest gaf geen uitvoer' },
+                @{ Name = 'afgekapt'; Text = (New-AcceptanceText).Substring(0, 70); Pattern = 'begint als een JSON-document maar is afgekapt' },
+                @{ Name = 'rommel'; Text = 'ik ben geen json'; Pattern = 'bevat geen JSON-document' })) {
+            Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Acceptance = $case.Text }
+            $context = New-HookContext -Name ('a-' + $case.Name) -AppControlMode 'enforced'
+            $run = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+            Assert-True (-not $run.Passed) "$($case.Name): de test mislukt"
+            $detail = (@($run.Lines -split "`n") | Where-Object { $_ -match 'Detail van de aanvalstest' }) -join ' | '
+            Assert-True ($detail -match $case.Pattern) "$($case.Name): de fout is duidelijk ($detail)"
+            Assert-True ($detail -match 'in \d stuk\(ken\) volledig ontvangen: lengte en controlesom kloppen') "$($case.Name): de overdracht is volledig en gecontroleerd, het resultaat zelf is het probleem"
+            Assert-Equal 1 $script:VmFake.AcceptanceRuns "$($case.Name): de aanvalstest is een keer gestart"
+        }
+        # Het script draait met -Apply: zonder -Apply geeft de nep-acceptance.ps1 (net als de echte) het plan, en een geldig resultaat bewijst dus dat -Apply is meegegeven.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 'a-ok' -AppControlMode 'enforced'
+        $ok = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True ($ok.Passed -and ($ok.Lines -join "`n") -match 'Aanvalstest: pass=true') 'een geldig resultaat: de aanvallen zijn gedraaid'
+        Assert-True ((Get-RunCommandScriptText -Name 'Run-Acceptance.ps1') -match '& \$acceptanceScript -Apply') 'Run-Acceptance.ps1 start acceptance.ps1 met -Apply'
+    }
+
+    Invoke-ImageTest -Name 'Firewall bij de eerste start: de reden uit first-boot.json en of de zelfcontrole van de transactie liep, apart in de samenvatting' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 'f-ok' -AppControlMode 'enforced'
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        $section = $result.FirewallLines -join "`n"
+        Assert-True ($section -match '#### Test-VM 1 \(gallery rise_exam_primary, regio westeurope\)') 'de sectie noemt de test-VM'
+        Assert-True ($section -match 'Firewall-stap van de eerste start: de firewall-stap is GESLAAGD \(stap apply-profile: applied\)\.') 'geslaagd'
+        Assert-True ($section -match 'Reden uit first-boot\.json: result=success; failure=geen; stap apply-profile=success \(applied\)\.') 'de reden uit first-boot.json'
+        Assert-True ($section -match 'Zelfcontrole van de transactie \(Test-RiseAgentReachable als SYSTEM.*\): gelopen en geslaagd\.') 'de zelfcontrole liep en slaagde'
+        Assert-True ($section -match 'state\\firewall-expected\.json bestaat \(3 regels;') 'het bestand van de transactie bestaat'
+        Assert-True ($section -match 'state\\firewall-before\.wfw ontbreekt \(hoort zo na een geslaagde transactie') 'de momentopname is weg'
+        Assert-True ($section -match '(?s)```text.*ZELFCONTROLE .*firewall: controle als SYSTEM: wireserver-80=ok; wireserver-32526=ok; dns=ok; imds-80=ok.*```') 'de ruwe regel van de zelfcontrole'
+        Assert-True ($section -match 'Niet gemeten: de zelfcontrole bewijst alleen de WireServer en DNS als SYSTEM') 'met de grens van wat de zelfcontrole bewijst'
+        Assert-Equal 0 @($result.Results[0].Warnings | Where-Object { $_ -match 'firewall' }).Count 'zonder waarschuwing'
+        Assert-True (($result.Lines -join "`n") -match 'Firewall bij de eerste start: de firewall-stap is GESLAAGD \(stap apply-profile: applied\); zelfcontrole van de transactie: gelopen en geslaagd; zie de sectie') 'en de regel van de test-VM'
+        Assert-Equal 'firewall-eerste-start' (@($result.Results[0].Steps | Where-Object { $_.Name -eq 'firewall-eerste-start' })[0].Name) 'met een eigen stap in de duur per stap'
+
+        $scenarios = @(
+            @{ Name = 'agent-unreachable'; Code = 'firewall-agent-unreachable'; Check = 'gelopen en MISLUKT'; Explain = 'afsluitcode 21: na het dichtzetten kon de zelfcontrole als SYSTEM de WireServer'; Raw = 'wireserver-80=blocked; wireserver-32526=timeout' },
+            @{ Name = 'dns-unreachable'; Code = 'firewall-dns-unreachable'; Check = 'gelopen en MISLUKT'; Explain = 'afsluitcode 22: na het dichtzetten kon de zelfcontrole als SYSTEM geen naam oplossen'; Raw = 'dns=geen-adres-timeout' },
+            @{ Name = 'apply-failed'; Code = 'firewall-apply-failed'; Check = 'NIET gelopen: de transactie stopte voor de zelfcontrole \(firewall-apply-failed\)'; Explain = 'afsluitcode 23: een stap van de transactie'; Raw = 'de momentopname van de firewall mislukte' },
+            @{ Name = 'rollback-failed'; Code = 'firewall-rollback-failed'; Check = 'gelopen en MISLUKT'; Explain = 'afsluitcode 24: de transactie mislukte en het terugdraaien zelf ook'; Raw = 'terugdraaien gaf problemen' })
+        foreach ($scenario in $scenarios) {
+            Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }); Firewall = $scenario.Name }
+            $context = New-HookContext -Name ('f-' + $scenario.Name) -AppControlMode 'enforced' -PostBuild @{ firstBootTimeoutMinutes = 10 }
+            $run = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+            $section = $run.FirewallLines -join "`n"
+            $name = $scenario.Name
+            Assert-True (-not $run.Passed) "${name}: de test mislukt"
+            Assert-True ($section -match "Firewall-stap van de eerste start: de firewall-stap MISLUKTE met de reden $($scenario.Code)\.") "${name}: de code"
+            Assert-True ($section -match "failure=$($scenario.Code); stap apply-profile=failed \($($scenario.Code)\)") "${name}: uit first-boot.json"
+            Assert-True ($section.Contains($scenario.Explain)) "${name}: wat de code betekent"
+            Assert-True ($section -match 'volgens image/payload/README\.md, niet door de pipeline gemeten') "${name}: met de herkomst van die uitleg"
+            Assert-True ($section -match "Zelfcontrole van de transactie .*: $($scenario.Check)\.") "${name}: of de zelfcontrole liep"
+            Assert-True ($section.Contains($scenario.Raw)) "${name}: de ruwe regel van het logboek"
+            Assert-True (($run.Lines -join "`n") -match "Firewall bij de eerste start: de firewall-stap MISLUKTE met de reden $($scenario.Code); zelfcontrole van de transactie: ") "${name}: de regel van de test-VM"
+            Assert-Equal 1 $script:VmFake.FirewallReads "${name}: een keer gelezen"
+            if ($name -eq 'rollback-failed') { Assert-True ($section -match 'state\\firewall-before\.wfw bestaat \(de momentopname') 'rollback-failed: de momentopname staat nog' }
+            else { Assert-True ($section -match 'state\\firewall-before\.wfw ontbreekt') "${name}: de momentopname is weg" }
+        }
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }); Firewall = 'none' }
+        $context = New-HookContext -Name 'f-none' -AppControlMode 'enforced' -PostBuild @{ firstBootTimeoutMinutes = 10 }
+        $none = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (($none.FirewallLines -join "`n") -match 'Firewall-stap van de eerste start: first-boot\.json ontbreekt: de eerste start heeft niets vastgelegd, dus de firewall is niet aan de beurt geweest\.') 'zonder first-boot.json: niet aan de beurt'
+        Assert-True (($none.FirewallLines -join "`n") -match 'niet vast te stellen: apply-profile\.log bestaat niet op de VM') 'en de zelfcontrole is niet vast te stellen'
     }
 
     Invoke-ImageTest -Name 'Herstart: hoogstens een, en een tweede vraag erom is een fout' -Action {
@@ -1168,6 +1404,8 @@ try {
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'Modus van de applicatiecontrole: audit \(appControl\.mode staat niet in de configuratie') 'zonder appControl geldt audit en dat staat erbij'
         Assert-True ($text -match 'Probe: ready=false;.*redenen: appcontrol-allow-not-enforced, appcontrol-deny-not-enforced') 'de redenen van de probe'
+        Assert-True ($text.Contains('Redenen van de probe die bij de modus horen (appcontrol-allow-not-enforced, appcontrol-deny-not-enforced): audit: niet gehandhaafd, zoals gevraagd (appControl.mode is audit); dat is verwacht en geen fout.')) 'en dat die twee redenen in audit verwacht zijn'
+        Assert-Equal 0 @($result.Results[0].Warnings | Where-Object { $_ -match 'niet uit de modus volgen' }).Count 'zonder waarschuwing voor die twee'
         Assert-True ($text -match 'afwijkend \(niet zoals verwacht\): cmd, powershell, exe-temp') 'de aanvallen die niet geblokkeerd werden'
         Assert-True ($text -match 'blokkeert niets: de afwijkende pogingen zijn hier het verwachte resultaat') 'de uitleg dat dat in audit hoort'
         Assert-True ($text -match 'Bewijs voor de ondertekenaars: 120 gebeurtenissen gelezen, 120 bewaard in \d+ stukken van hoogstens 3000 tekens; alleen in de werkmap van de run, nooit als artifact') 'het bewijs'
@@ -1182,7 +1420,7 @@ try {
         $acceptanceIndex = -1; $exportIndex = -1
         for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
             if ($script:VmFake.ScriptTexts[$i] -match 'RISE-EVIDENCE') { $exportIndex = $i }
-            if ($script:VmFake.ScriptTexts[$i].Trim() -eq 'C:\RISE\bin\acceptance.ps1') { $acceptanceIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-Acceptance\.ps1 - ') { $acceptanceIndex = $i }
         }
         Assert-True ($exportIndex -gt 0 -and $acceptanceIndex -gt $exportIndex) 'het bewijs is verzameld voor de aanvalstest, zodat de aanvallen het niet vervuilen'
         $file = Join-Path $context.WorkDirectory 'evidence\vm-risetest-1\codeintegrity-events.xml'
@@ -1397,7 +1635,7 @@ try {
         Assert-Equal 2 $script:VmFake.Deleted 'beide zijn verwijderd'
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'Test-VM 2 \(gallery rise_exam_standby, regio swedencentral\): GESLAAGD') 'de tweede VM in de samenvatting'
-        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -notin 'C:\RISE\probe.ps1', 'C:\RISE\bin\acceptance.ps1' -and $_ -notmatch 'RISE-HYGIENE' }).Count 'alleen scripts uit het image, op de controle van het image na'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -ne 'C:\RISE\probe.ps1' -and $_ -notmatch 'RISE-HYGIENE|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall)\.ps1 - ' }).Count 'alleen scripts uit het image, op de scripts na die voor Constrained Language Mode zijn geschreven'
     }
 
     Invoke-ImageTest -Name 'Meer galleries: mislukt de eerste VM, dan wordt de tweede toch getest en blijft de run rood' -Action {
