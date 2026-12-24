@@ -3,6 +3,7 @@
 # onder applicatiecontrole en moeten ook zonder die onderdelen werken. Ook geen Reflection.Emit: Dynamic Code Security
 # (optie 19 in de toegestane lijst) blokkeert ongetekende assemblies die zo zijn gebouwd altijd (Learn: 'App Control for
 # Business and .NET'). Wat een token van een student moet melden, doet RiseShell.exe --privileges (zie acceptance.ps1).
+# De enige uitzondering is RiseLaunch.psm1 (een proces starten als de tijdelijke student, met Add-Type): alleen acceptance.ps1 laadt die module.
 # Elke functie die iets op de machine verandert, doet dat alleen met -Apply of via een
 # provider die de aanroeper meegeeft. Zonder dat is het een plan.
 
@@ -4513,7 +4514,8 @@ function Get-RiseEdgeUrlPolicy {
 
 # Het resultaat voor Run Command: compact, ASCII en kleiner dan 3500 bytes. pass is alleen true als
 # de voorbereiding slaagde, alles is opgeruimd en elke uitkomst gelijk is aan de verwachting.
-# 'absent' (het programma bestaat niet op deze VM) telt niet als afwijking.
+# 'absent' (het programma bestaat niet op deze VM) telt niet als afwijking. Diagnose is een korte tekst van de launcher (hoogstens 300 tekens
+# ASCII, nooit het wachtwoord): welk aanmeldtype werkte, hoe het eerste proces eindigde en wat de eerste mislukte start meldde. Leeg: het veld ontbreekt.
 function ConvertTo-RiseAcceptanceResult {
     [CmdletBinding()]
     param(
@@ -4521,7 +4523,8 @@ function ConvertTo-RiseAcceptanceResult {
         [AllowNull()][hashtable] $Outcomes,
         [string] $Setup = 'ok',
         [bool] $Cleanup = $true,
-        [datetime] $Time = [datetime]::UtcNow
+        [datetime] $Time = [datetime]::UtcNow,
+        [AllowNull()][AllowEmptyString()][string] $Diagnose = ''
     )
     $results = [ordered]@{}
     $unexpected = New-Object System.Collections.Generic.List[string]
@@ -4545,6 +4548,8 @@ function ConvertTo-RiseAcceptanceResult {
         results    = $results
         unexpected = [string[]] $unexpected.ToArray()
     }
+    $diagnoseText = ConvertTo-RiseAscii -Text $Diagnose -MaxLength 300
+    if ($diagnoseText) { $document['diagnose'] = $diagnoseText }
     $json = ConvertTo-Json -InputObject $document -Compress -Depth 5
     if ([System.Text.Encoding]::UTF8.GetByteCount($json) -ge 3400) {
         $document['results'] = [ordered]@{}
@@ -4566,6 +4571,11 @@ function Test-RiseAcceptanceResult {
     if (-not (Test-RiseObject $result)) { return $false }
     foreach ($name in 'schema', 'pass', 'setup', 'cleanup', 'time', 'results', 'unexpected') {
         if (-not (Test-RiseProperty $result $name)) { return $false }
+    }
+    # Het veld diagnose is optioneel; als het er is, is het een korte tekst in ASCII.
+    if (Test-RiseProperty $result 'diagnose') {
+        $diagnose = Get-RisePropertyValue $result 'diagnose'
+        if ($diagnose -isnot [string] -or $diagnose.Length -gt 300 -or $diagnose -cnotmatch '\A[\x20-\x7e]*\z') { return $false }
     }
     if ((Get-RisePropertyValue $result 'schema') -ne 1) { return $false }
     if ((Get-RisePropertyValue $result 'pass') -ne $true) { return $false }

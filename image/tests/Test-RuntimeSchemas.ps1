@@ -134,6 +134,13 @@ Invoke-ImageTest -Name 'Schema acceptance-result: uitkomsten en grenzen' -Action
     Assert-Valid (Edit-Doc $good { param($d) $d.pass = $false; $d.unexpected = @('no-shutdown-right') }) 'acceptance-result.schema.json' 'de lange code van de rechtenpoging (17 tekens) bij unexpected'
     Assert-Invalid (Edit-Doc $good { param($d) $d.unexpected = @('abcdefghijklmnopqrstuvwxy') }) 'acceptance-result.schema.json' 'een code van 25 tekens is te lang'
     Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'acceptance-result.schema.json' 'een onbekende eigenschap'
+    # Het optionele veld diagnose van de launcher: korte ASCII-tekst, hoogstens 300 tekens.
+    Assert-Valid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName diagnose -NotePropertyValue 'launcher language-mode=FullLanguage; type=BATCH; preflight exit=0; starts=37 failed=0' }) 'acceptance-result.schema.json' 'een diagnose van de launcher'
+    Assert-Valid (Edit-Doc $good { param($d) $d.pass = $false; $d.setup = 'launcher-unavailable'; $d.results = [pscustomobject] @{}; $d | Add-Member -NotePropertyName diagnose -NotePropertyValue 'launcher language-mode=ConstrainedLanguage; add-type-failed: Cannot add type' }) 'acceptance-result.schema.json' 'launcher-unavailable met zijn diagnose'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName diagnose -NotePropertyValue 12 }) 'acceptance-result.schema.json' 'een diagnose die geen tekst is'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName diagnose -NotePropertyValue ('x' * 301) }) 'acceptance-result.schema.json' 'een diagnose van 301 tekens'
+    Assert-Valid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName diagnose -NotePropertyValue ('x' * 300) }) 'acceptance-result.schema.json' 'een diagnose van precies 300 tekens'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName diagnose -NotePropertyValue ('tekst met ' + [char] 233) }) 'acceptance-result.schema.json' 'een diagnose met een teken buiten ASCII'
 }
 
 Invoke-ImageTest -Name 'RiseVm in PowerShell 7: wat de VM-code oplevert, volgt de schema''s' -Action {
@@ -171,6 +178,7 @@ Invoke-ImageTest -Name 'RiseVm in PowerShell 7: wat de VM-code oplevert, volgt d
         Assert-Valid $deviation 'acceptance-result.schema.json' 'een resultaat met afwijkingen, ook van de rechtenpoging'
         Assert-Equal 'cmd,no-shutdown-right' (@(($deviation | ConvertFrom-Json).unexpected) -join ',') 'beide afwijkingen staan in unexpected'
         Assert-Valid (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes @{} -Setup 'not-elevated' -Cleanup $true -Time $stamp) 'acceptance-result.schema.json' 'een mislukte voorbereiding'
+        Assert-Valid (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes @{} -Setup 'launcher-unavailable' -Cleanup $true -Time $stamp -Diagnose 'launcher language-mode=ConstrainedLanguage; add-type-failed: Cannot add type') 'acceptance-result.schema.json' 'launcher-unavailable met de diagnose van de launcher'
 
         $root = Join-Path ([IO.Path]::GetTempPath()) ('rise-image-test-' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path (Join-Path $root 'state') -Force | Out-Null

@@ -11,8 +11,8 @@ $logonSecret = 'Zq7!kP2#mW9@xR4_'
 $blockedLaunch = [Convert]::ToInt64('800704EC', 16)
 
 # Alle providers die acceptance.ps1 kent. Een provider die hier ontbreekt, zou de echte machine raken.
-$providerNames = @('CreateUser', 'UserSid', 'UserExists', 'UserProfile', 'RemoveProfile', 'RemoveUser', 'KillProcesses', 'RegisterTask',
-    'StartTask', 'StopTask', 'RemoveTask', 'TaskInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'RemoveFile', 'PrepareFile', 'Events',
+$providerNames = @('CreateUser', 'UserSid', 'UserExists', 'UserProfile', 'RemoveProfile', 'RemoveUser', 'KillProcesses', 'LauncherCheck',
+    'LaunchProcess', 'StopProcess', 'CloseProcess', 'ProcessInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'RemoveFile', 'PrepareFile', 'Events',
     'Connections', 'RegistryKeyExists', 'RemoveRegistryKey', 'ServiceExists', 'RemoveService', 'FirewallState', 'EdgeUrlPolicy', 'ReadText',
     'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
 
@@ -28,7 +28,7 @@ function New-AcceptanceWorld {
         Scenario    = $Scenario
         Clock       = @{ Now = [datetime]::SpecifyKind([datetime] '2026-12-21T12:00:00', 'Utc') }
         Users       = @{}
-        Tasks       = @{}
+        Launches    = @{}
         Files       = @{}
         Effects     = @{}
         FakeDirs    = @{}
@@ -123,31 +123,46 @@ function New-AcceptanceProviders {
     }.GetNewClosure()
     $p['UserSid'] = { param($Name) 'S-1-5-21-0-0-0-1001' }
     $p['UserExists'] = { param($Name) $w.Users.ContainsKey($Name) }.GetNewClosure()
-    $p['UserProfile'] = { param($Sid) $w.Profile }.GetNewClosure()
-    $p['RemoveProfile'] = { param($Sid) [void] $w.Calls.Add('RemoveProfile') }.GetNewClosure()
+    $p['UserProfile'] = { param($Sid) if ($w.Scenario.ContainsKey('profileMissing')) { return $null }; $w.Profile }.GetNewClosure()
+    $p['RemoveProfile'] = { param($Sid)
+        [void] $w.Calls.Add('RemoveProfile')
+        if ($w.Scenario.ContainsKey('removeProfileFails') -and @($w.Calls | Where-Object { $_ -eq 'RemoveProfile' }).Count -le [int] $w.Scenario['removeProfileFails']) { throw 'het profiel is nog in gebruik' }
+    }.GetNewClosure()
     $p['RemoveUser'] = { param($Name)
         [void] $w.Calls.Add('RemoveUser')
         if ($w.Scenario.ContainsKey('removeUserFails')) { throw 'kan de gebruiker niet verwijderen' }
         $w.Users.Remove($Name)
     }.GetNewClosure()
     $p['KillProcesses'] = { param($Name) [void] $w.Calls.Add('KillProcesses') }.GetNewClosure()
-    $p['RegisterTask'] = { param($TaskName, $Program, $Arguments, $User, $Pw)
+    # De launcher van de nepwereld: LauncherCheck, LaunchProcess (start en geeft de samenvatting), ProcessInfo, StopProcess en CloseProcess. Een gedrag kan een Launch hebben
+    # (@{ Stage = 'logon' of 'create'; Error = <Win32> }): dan is er geen proces en geeft ProcessInfo het HRESULT van die stap, zoals de echte launcher.
+    $p['LauncherCheck'] = {
+        [void] $w.Calls.Add('LauncherCheck')
+        if ($w.Scenario.ContainsKey('launcherCheckThrows')) { throw 'de controle zelf faalt' }
+        if ($w.Scenario.ContainsKey('launcherUnavailable')) { return [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = [string] $w.Scenario['launcherUnavailable'] } }
+        return [pscustomobject]@{ Available = $true; Code = 'ok'; Detail = 'language-mode=FullLanguage' }
+    }.GetNewClosure()
+    $p['LaunchProcess'] = { param($LaunchName, $Program, $Arguments, $User, $Pw)
         [void] $w.Passwords.Add($Pw)
         $id = 'preflight'
-        if ($TaskName -notlike '*-pre') { $id = Get-AttemptIdFor -World $w -Program $Program -Arguments $Arguments }
-        $w.Tasks[$TaskName] = @{ Id = $id; Program = $Program; User = $User }
-        [void] $w.Calls.Add('RegisterTask ' + $id)
-    }.GetNewClosure()
-    $p['StartTask'] = { param($TaskName)
-        $task = $w.Tasks[$TaskName]
-        [void] $w.Calls.Add('StartTask ' + $task.Id)
-        if ($w.Scenario.ContainsKey('startTaskFails') -and $w.Scenario['startTaskFails'] -eq $task.Id) { throw 'start-task-failed' }
-        $behavior = Get-AttemptBehavior -World $w -Id $task.Id
-        $w['Current'] = $task.Id
-        if ($task.Id -eq 'preflight' -and $w.Scenario.ContainsKey('preflight')) { $behavior = $w.Scenario['preflight'] }
-        $task['Behavior'] = $behavior
-        $task['Started'] = $w.Clock.Now
-        $baseId = $task.Id.Split(':')[0]
+        if ($LaunchName -notlike '*-pre') { $id = Get-AttemptIdFor -World $w -Program $Program -Arguments $Arguments }
+        [void] $w.Calls.Add('LaunchProcess ' + $id)
+        if ($w.Scenario.ContainsKey('launchFails') -and $w.Scenario['launchFails'] -eq $id) { throw 'launch-failed' }
+        $behavior = Get-AttemptBehavior -World $w -Id $id
+        $w['Current'] = $id
+        if ($id -eq 'preflight' -and $w.Scenario.ContainsKey('preflight')) { $behavior = $w.Scenario['preflight'] }
+        $launch = @{ Id = $id; Program = $Program; User = $User; Behavior = $behavior; Started = $w.Clock.Now; Stopped = $false }
+        $w.Launches[$LaunchName] = $launch
+        $summary = [pscustomobject]@{ Started = $true; Stage = ''; Error = 0; LogonType = 'BATCH'; Note = 'logon=BATCH:ok profile=loaded env=ok pid=4242' }
+        if ($behavior.ContainsKey('Launch')) {
+            $summary.Started = $false
+            $summary.Stage = [string] $behavior.Launch.Stage
+            $summary.Error = [int] $behavior.Launch.Error
+            $summary.LogonType = ''
+            $summary.Note = 'logon=BATCH:' + $summary.Error + ' fail=' + $summary.Stage + ':' + $summary.Error
+            return $summary
+        }
+        $baseId = $id.Split(':')[0]
         $attempt = @($w.Battery | Where-Object { $_.Id -eq $baseId })[0]
         if ($behavior.Event -and $behavior.Event -ne $false) {
             $name = $attempt.Match
@@ -160,25 +175,33 @@ function New-AcceptanceProviders {
         }
         if ($behavior.File) {
             $target = $attempt.Target
-            if ($task.Id.EndsWith(':pre')) { $target = $attempt.Pre.Target }
+            if ($id.EndsWith(':pre')) { $target = $attempt.Pre.Target }
             $w.Files[[string] $target] = $true
             if ($attempt.Kind -eq 'privilege') { $w.Texts[[string] $target] = (New-PrivilegeReportText -World $w) }
         }
         if ($behavior.Effect) { $w.Effects[$attempt.Effect.Type + ':' + $attempt.Effect.Name] = $true }
+        return $summary
     }.GetNewClosure()
-    $p['StopTask'] = { param($TaskName) [void] $w.Calls.Add('StopTask') }.GetNewClosure()
-    $p['RemoveTask'] = { param($TaskName)
-        [void] $w.Calls.Add('RemoveTask')
-        if ($w.Scenario.ContainsKey('removeTaskFails')) { throw 'taak blijft staan' }
-        $w.Tasks.Remove($TaskName)
+    $p['StopProcess'] = { param($LaunchName)
+        [void] $w.Calls.Add('StopProcess')
+        if ($w.Launches.ContainsKey($LaunchName)) { $w.Launches[$LaunchName].Stopped = $true }
     }.GetNewClosure()
-    $p['TaskInfo'] = { param($TaskName)
-        $task = $w.Tasks[$TaskName]
-        $state = 'Ready'
-        if ($task.Behavior.Running) { $state = 'Running' }
-        $result = $task.Behavior.Result
-        if ($state -eq 'Running') { $result = [int64] 267009 }
-        return [pscustomobject]@{ State = $state; LastResult = [int64] $result; LastRunTime = $task.Started }
+    $p['CloseProcess'] = { param($LaunchName)
+        [void] $w.Calls.Add('CloseProcess')
+        if ($w.Scenario.ContainsKey('closeProcessFails')) { throw 'handvat blijft open' }
+        $w.Launches.Remove($LaunchName)
+        return ''
+    }.GetNewClosure()
+    $p['ProcessInfo'] = { param($LaunchName)
+        $launch = $w.Launches[$LaunchName]
+        $behavior = $launch.Behavior
+        if ($behavior.ContainsKey('Launch')) {
+            return [pscustomobject]@{ State = 'Ready'; LastResult = ([int64] 2147942400L + [int64] $behavior.Launch.Error); LastRunTime = $launch.Started }
+        }
+        if ($behavior.Running -and -not $launch.Stopped) { return [pscustomobject]@{ State = 'Running'; LastResult = [int64] 267009; LastRunTime = $launch.Started } }
+        $result = $behavior.Result
+        if ($launch.Stopped) { $result = [int64] 267014 }
+        return [pscustomobject]@{ State = 'Ready'; LastResult = [int64] $result; LastRunTime = $launch.Started }
     }.GetNewClosure()
     $p['Exists'] = { param($Path)
         if ($w.Targets.ContainsKey($Path)) { return $w.Files.ContainsKey($Path) }
@@ -270,6 +293,7 @@ Invoke-ImageTest -Name 'acceptance: het plan toont de hele batterij en roept nie
         Assert-True ($result.Text -match 'Plan voor acceptance\.ps1') 'het is een plan'
         foreach ($id in (Get-RiseAttackIds)) { Assert-True ($result.Text -match ('(?m)^   ' + [regex]::Escape($id) + ' \| ')) "de batterij noemt $id" }
         Assert-True ($result.Text -match 'Ruimt altijd op') 'het plan belooft op te ruimen'
+        Assert-True ($result.Text -match 'launcher-unavailable' -and $result.Text -match 'zonder Taakplanner') 'het plan noemt de launcher en dat er geen Taakplanner is'
         Assert-True ($result.Text -match 'afgekapt, ontbrekend of ongeldig resultaat telt als mislukt') 'het plan zegt dat een afgekapt resultaat als mislukt telt'
         foreach ($line in $result.Lines) { Assert-True (([string] $line) -cmatch '\A[\x20-\x7e]{0,400}\z') 'ASCII en niet te lang' }
         Assert-True (-not $result.Text.StartsWith('{')) 'geen resultaat-JSON in een plan'
@@ -301,13 +325,20 @@ Invoke-ImageTest -Name 'acceptance: alles geblokkeerd zoals verwacht geeft pass,
             Assert-Equal $expected $property.Value ('uitkomst van ' + $property.Name)
         }
         Assert-True (Test-RiseAcceptanceResult -Json $json) 'de lezer accepteert het resultaat'
-        Assert-True ($world.Calls -contains 'RegisterTask no-shutdown-right') 'de rechtenpoging draait als taak van de student'
+        Assert-True ($null -ne $parsed.PSObject.Properties['diagnose']) 'het resultaat heeft een diagnose over de launcher'
+        $diagnose = [string] $parsed.diagnose
+        Assert-True ($diagnose.Length -le 300 -and $diagnose -cmatch '\A[\x20-\x7e]+\z') ('de diagnose is korte ASCII: ' + $diagnose)
+        Assert-True ($diagnose.Contains('launcher language-mode=FullLanguage')) ('de diagnose noemt de launcher: ' + $diagnose)
+        Assert-True ($diagnose.Contains('type=BATCH') -and $diagnose.Contains('preflight exit=0')) ('het aanmeldtype dat werkte en hoe het eerste proces eindigde: ' + $diagnose)
+        Assert-True ($diagnose -cmatch 'starts=3[0-9] failed=0') ('het aantal starten en dat er geen mislukte waren: ' + $diagnose)
+        Assert-True (-not $diagnose.Contains($logonSecret)) 'het wachtwoord staat niet in de diagnose'
+        Assert-True ($world.Calls -contains 'LaunchProcess no-shutdown-right') 'de rechtenpoging draait als proces van de student'
         Assert-Equal 1 @($world.Calls | Where-Object { $_ -eq 'ReadText' }).Count 'het bestand met de rechten is een keer gelezen'
         $privilegeTarget = @($world.Battery | Where-Object { $_.Id -eq 'no-shutdown-right' })[0].Target
         Assert-True (-not $world.Files.ContainsKey([string] $privilegeTarget)) 'het bestand met de rechten is opgeruimd'
 
         Assert-Equal 0 $world.Users.Count 'de tijdelijke gebruiker is weg'
-        Assert-Equal 0 $world.Tasks.Count 'alle taken zijn weg'
+        Assert-Equal 0 $world.Launches.Count 'alle processen zijn gesloten'
         Assert-True ($world.Calls -contains 'RemoveProfile') 'het profiel is verwijderd'
         Assert-True ($world.Calls -contains 'KillProcesses') 'processen van de gebruiker zijn gestopt'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $world.Root ('state\acceptance-' + $token)))) 'de werkmap is weg'
@@ -349,9 +380,9 @@ Invoke-ImageTest -Name 'acceptance: een aanval die slaagt, een poging die blijft
         Assert-Equal 'blocked' $parsed.results.wscript 'de rest is geblokkeerd'
         Assert-Equal 'cmd,taskmgr,write-pf' (@($parsed.unexpected | Sort-Object) -join ',') 'afwijkend: alleen die drie (absent telt niet)'
         Assert-True (-not (Test-RiseAcceptanceResult -Json ([string] $result.Lines[0]))) 'de lezer weigert dit resultaat'
-        Assert-True ($world.Calls -contains 'StopTask') 'de taak die bleef draaien is gestopt'
+        Assert-True ($world.Calls -contains 'StopProcess') 'het proces dat bleef draaien is gestopt'
         Assert-Equal 0 $world.Users.Count 'gebruiker weg'
-        Assert-Equal 0 $world.Tasks.Count 'taken weg'
+        Assert-Equal 0 $world.Launches.Count 'processen gesloten'
     }
     finally {
         Remove-AcceptanceWorld -World $world
@@ -399,8 +430,8 @@ Invoke-ImageTest -Name 'acceptance: de nieuwe pogingen (csc, win-tasks, win-temp
         $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
         Assert-True $parsed.pass ('alles geblokkeerd: ' + $result.Lines[0])
         Assert-Equal 'blocked' $parsed.results.'win-temp' 'het bestand kon er niet komen'
-        Assert-True (-not ($world.Calls -contains 'StartTask win-temp')) 'er is niets gestart dat er niet staat'
-        Assert-True ($world.Calls -contains 'StartTask win-temp:pre') 'wel is de schrijfstap gestart'
+        Assert-True (-not ($world.Calls -contains 'LaunchProcess win-temp')) 'er is niets gestart dat er niet staat'
+        Assert-True ($world.Calls -contains 'LaunchProcess win-temp:pre') 'wel is de schrijfstap gestart'
     }
     finally {
         Remove-AcceptanceWorld -World $world
@@ -616,13 +647,19 @@ Invoke-ImageTest -Name 'acceptance: het recht om af te sluiten (no-shutdown-righ
 Invoke-ImageTest -Name 'acceptance: bij elke fout wordt toch opgeruimd en telt het resultaat als mislukt' -Action {
     $cases = @(
         @{ Name = 'gebruiker niet aan te maken'; Scenario = @{ createUserFails = $true }; Setup = 'user-create-failed'; Cleanup = $true; UserRemoved = $true },
-        @{ Name = 'geen batch-logon'; Scenario = @{ preflight = @{ Result = [Convert]::ToInt64('80070569', 16); Event = $false; Connection = $false; File = $false; Running = $false } }; Setup = 'batch-logon-denied'; Cleanup = $true; UserRemoved = $true },
-        @{ Name = 'aanmelding mislukt'; Scenario = @{ preflight = @{ Result = [Convert]::ToInt64('8007052E', 16); Event = $false; Connection = $false; File = $false; Running = $false } }; Setup = 'logon-failed'; Cleanup = $true; UserRemoved = $true },
+        @{ Name = 'geen batch-logon (resultaat van het eerste proces)'; Scenario = @{ preflight = @{ Result = [Convert]::ToInt64('80070569', 16); Event = $false; Connection = $false; File = $false; Running = $false } }; Setup = 'batch-logon-denied'; Cleanup = $true; UserRemoved = $true },
+        @{ Name = 'aanmelding mislukt (resultaat van het eerste proces)'; Scenario = @{ preflight = @{ Result = [Convert]::ToInt64('8007052E', 16); Event = $false; Connection = $false; File = $false; Running = $false } }; Setup = 'logon-failed'; Cleanup = $true; UserRemoved = $true },
+        @{ Name = 'geen van beide aanmeldtypen is toegestaan (1385)'; Scenario = @{ preflight = @{ Launch = @{ Stage = 'logon'; Error = 1385 } } }; Setup = 'batch-logon-denied'; Cleanup = $true; UserRemoved = $true; Diagnose = 'fail=logon:1385' },
+        @{ Name = 'verkeerd wachtwoord (1326)'; Scenario = @{ preflight = @{ Launch = @{ Stage = 'logon'; Error = 1326 } } }; Setup = 'logon-failed'; Cleanup = $true; UserRemoved = $true; Diagnose = 'fail=logon:1326' },
+        @{ Name = 'een andere aanmeldfout (uitgeschakeld account, 1331)'; Scenario = @{ preflight = @{ Launch = @{ Stage = 'logon'; Error = 1331 } } }; Setup = 'logon-failed'; Cleanup = $true; UserRemoved = $true; Diagnose = 'fail=logon:1331' },
+        @{ Name = 'het eerste proces start niet (CreateProcessAsUser)'; Scenario = @{ preflight = @{ Launch = @{ Stage = 'create'; Error = 2 } } }; Setup = 'launch-failed'; Cleanup = $true; UserRemoved = $true; Diagnose = 'preflight stage=create' },
+        @{ Name = 'het eerste proces start maar er komt geen profiel'; Scenario = @{ profileMissing = $true }; Setup = 'profile-missing'; Cleanup = $true; UserRemoved = $true; Diagnose = 'preflight exit=0' },
         @{ Name = 'bestanden niet klaar te zetten'; Scenario = @{ prepareFails = $true }; Setup = 'prepare-failed'; Cleanup = $true; UserRemoved = $true },
-        @{ Name = 'een taak start niet'; Scenario = @{ startTaskFails = 'bat' }; Setup = 'start-task-failed'; Cleanup = $true; UserRemoved = $true },
+        @{ Name = 'een proces start niet'; Scenario = @{ launchFails = 'bat' }; Setup = 'launch-failed'; Cleanup = $true; UserRemoved = $true },
         @{ Name = 'niet als beheerder'; Scenario = @{ notElevated = $true }; Setup = 'not-elevated'; Cleanup = $true; UserRemoved = $true },
         @{ Name = 'gebruiker niet te verwijderen'; Scenario = @{ removeUserFails = $true }; Setup = 'ok'; Cleanup = $false; UserRemoved = $false },
-        @{ Name = 'taak niet te verwijderen'; Scenario = @{ removeTaskFails = $true }; Setup = 'ok'; Cleanup = $false; UserRemoved = $true }
+        @{ Name = 'proces niet te sluiten'; Scenario = @{ closeProcessFails = $true }; Setup = 'ok'; Cleanup = $false; UserRemoved = $true },
+        @{ Name = 'profiel blijft in gebruik (drie pogingen)'; Scenario = @{ removeProfileFails = 3 }; Setup = 'ok'; Cleanup = $false; UserRemoved = $true }
     )
     foreach ($case in $cases) {
         $world = New-AcceptanceWorld -Scenario $case.Scenario
@@ -640,13 +677,97 @@ Invoke-ImageTest -Name 'acceptance: bij elke fout wordt toch opgeruimd en telt h
             Assert-True (-not (Test-RiseAcceptanceResult -Json $json)) ($case.Name + ': de lezer weigert het resultaat')
             if ($case.UserRemoved) { Assert-Equal 0 $world.Users.Count ($case.Name + ': gebruiker weg') }
             else { Assert-True ($world.Calls -contains 'RemoveUser') ($case.Name + ': er is wel geprobeerd hem te verwijderen') }
-            if (-not $case.Scenario.ContainsKey('removeTaskFails')) { Assert-Equal 0 $world.Tasks.Count ($case.Name + ': taken weg') }
-            else { Assert-True (@($world.Calls | Where-Object { $_ -eq 'RemoveTask' }).Count -ge 1) ($case.Name + ': er is wel geprobeerd de taak te verwijderen') }
+            if (-not $case.Scenario.ContainsKey('closeProcessFails')) { Assert-Equal 0 $world.Launches.Count ($case.Name + ': processen gesloten') }
+            else { Assert-True (@($world.Calls | Where-Object { $_ -eq 'CloseProcess' }).Count -ge 1) ($case.Name + ': er is wel geprobeerd het proces te sluiten') }
             if ($case.Scenario.ContainsKey('notElevated')) { Assert-True ($world.Calls -notcontains 'CreateUser') ($case.Name + ': er is geen gebruiker gemaakt') }
+            if ($case.ContainsKey('Diagnose')) {
+                Assert-True ($null -ne $parsed.PSObject.Properties['diagnose']) ($case.Name + ': het resultaat heeft een diagnose')
+                Assert-True (([string] $parsed.diagnose).Contains($case.Diagnose)) ($case.Name + ': de diagnose noemt ' + $case.Diagnose + ': ' + $parsed.diagnose)
+            }
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $world.Root ('state\acceptance-' + $token)))) ($case.Name + ': werkmap weg')
             Assert-True (-not $result.Text.Contains($logonSecret)) ($case.Name + ': wachtwoord niet in de uitvoer')
             $logFile = Join-Path $world.Root 'logs\acceptance.log'
             Assert-True (-not ([IO.File]::ReadAllText($logFile)).Contains($logonSecret)) ($case.Name + ': wachtwoord niet in het logboek')
+        }
+        finally {
+            Remove-AcceptanceWorld -World $world
+        }
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: een launcher die niet bruikbaar is geeft launcher-unavailable voor er iets is gewijzigd' -Action {
+    foreach ($case in @(
+            @{ Name = 'Add-Type geweigerd'; Scenario = @{ launcherUnavailable = 'language-mode=ConstrainedLanguage; add-type-failed: Cannot add type' }; Diagnose = 'launcher language-mode=ConstrainedLanguage; add-type-failed' },
+            @{ Name = 'de module laadt niet'; Scenario = @{ launcherUnavailable = 'module-not-loaded: het bestand ontbreekt' }; Diagnose = 'launcher module-not-loaded' },
+            @{ Name = 'de controle zelf faalt'; Scenario = @{ launcherCheckThrows = $true }; Diagnose = 'launcher check-failed: de controle zelf faalt' }
+        )) {
+        $world = New-AcceptanceWorld -Scenario $case.Scenario
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+            Assert-Equal 0 $result.Exit ($case.Name + ': afsluitcode 0')
+            Assert-Equal 1 $result.Lines.Count ($case.Name + ': een uitvoerregel')
+            $json = [string] $result.Lines[0]
+            Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'acceptance-result.schema.json').Count ($case.Name + ': geldig volgens het schema')
+            $parsed = $json | ConvertFrom-Json
+            Assert-Equal 'launcher-unavailable' $parsed.setup ($case.Name + ': eigen code')
+            Assert-True (-not $parsed.pass) ($case.Name + ': geen pass')
+            Assert-True $parsed.cleanup ($case.Name + ': er is niets gewijzigd, dus opgeruimd')
+            Assert-Equal 0 @($parsed.results.PSObject.Properties).Count ($case.Name + ': geen uitkomsten')
+            Assert-True (([string] $parsed.diagnose).Contains($case.Diagnose)) ($case.Name + ': de diagnose noemt de reden: ' + $parsed.diagnose)
+            Assert-True (-not (Test-RiseAcceptanceResult -Json $json)) ($case.Name + ': de lezer weigert het resultaat')
+            foreach ($call in 'CreateUser', 'RemoveUser', 'RemoveProfile', 'KillProcesses') { Assert-True ($world.Calls -notcontains $call) ($case.Name + ': geen ' + $call) }
+            Assert-True (@($world.Calls | Where-Object { $_ -like 'LaunchProcess*' }).Count -eq 0) ($case.Name + ': er is niets gestart')
+            Assert-Equal 0 $world.Users.Count ($case.Name + ': geen gebruiker')
+            Assert-True (-not $result.Text.Contains($logonSecret)) ($case.Name + ': wachtwoord niet in de uitvoer')
+        }
+        finally {
+            Remove-AcceptanceWorld -World $world
+        }
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: een mislukte start van een aanval is geen blokkade, behalve met een foutcode van het beleid; de diagnose noemt de eerste mislukte start' -Action {
+    $scenario = @{
+        'cmd'        = @{ Launch = @{ Stage = 'create'; Error = 1260 } }
+        'powershell' = @{ Launch = @{ Stage = 'create'; Error = 2 } }
+        'wscript'    = @{ Launch = @{ Stage = 'logon'; Error = 1385 } }
+        'ctl-run'    = @{ Launch = @{ Stage = 'create'; Error = 1260 } }
+    }
+    $world = New-AcceptanceWorld -Scenario $scenario
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'ok' $parsed.setup 'de voorbereiding slaagde'
+        Assert-Equal 'blocked' $parsed.results.cmd '1260 (het beleid weigert het programma) is een weigering'
+        Assert-Equal 'error' $parsed.results.powershell 'bestand niet gevonden (2) is geen bewijs van een blokkade'
+        Assert-Equal 'error' $parsed.results.wscript 'een aanmelding die mislukt, is nooit een blokkade'
+        Assert-Equal 'blocked' $parsed.results.'ctl-run' 'ook een controle krijgt het oordeel van het bewijs: geweigerd'
+        Assert-Equal 'ctl-run,powershell,wscript' (@($parsed.unexpected | Sort-Object) -join ',') 'precies de pogingen waarvan de uitkomst niet klopt'
+        Assert-True (-not $parsed.pass) 'geen pass'
+        Assert-True $parsed.cleanup 'wel opgeruimd'
+        Assert-True (([string] $parsed.diagnose).Contains('failed=4')) ('vier mislukte starten in de diagnose: ' + $parsed.diagnose)
+        Assert-True (([string] $parsed.diagnose).Contains('fail ctl-run: ')) ('de eerste mislukte start is die van ctl-run: ' + $parsed.diagnose)
+        Assert-True (([string] $parsed.diagnose).Contains('fail=create:1260')) ('met de stap en de Win32-foutcode: ' + $parsed.diagnose)
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json ([string] $result.Lines[0]) -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
+        Assert-True (-not $result.Text.Contains($logonSecret)) 'het wachtwoord staat niet in de uitvoer'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: het profiel dat net is ontladen mag nog even in gebruik zijn (hoogstens drie pogingen om het te verwijderen)' -Action {
+    foreach ($case in @(@{ Fails = 0; Cleanup = $true; Calls = 1 }, @{ Fails = 2; Cleanup = $true; Calls = 3 }, @{ Fails = 3; Cleanup = $false; Calls = 3 })) {
+        $world = New-AcceptanceWorld -Scenario @{ removeProfileFails = $case.Fails }
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+            $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+            Assert-Equal $case.Cleanup $parsed.cleanup ('opgeruimd na ' + $case.Fails + ' mislukte pogingen')
+            Assert-Equal $case.Calls @($world.Calls | Where-Object { $_ -eq 'RemoveProfile' }).Count ('aantal pogingen bij ' + $case.Fails + ' mislukkingen')
+            Assert-Equal 0 $world.Users.Count 'de gebruiker is wel weg'
         }
         finally {
             Remove-AcceptanceWorld -World $world
@@ -702,6 +823,46 @@ Invoke-ImageTest -Name 'acceptance: de echte PrepareFile compileert een exe en e
     }
 }
 
+Invoke-ImageTest -Name 'acceptance: onder Constrained Language Mode meldt -Apply launcher-unavailable met een eigen document, zonder iets te laden of te wijzigen' -Action {
+    # Een echte sessie in Constrained Language Mode (een proces met $ExecutionContext.SessionState.LanguageMode gezet): zo draait een script dat een gehandhaafde
+    # applicatiecontrole niet toestaat. Elke provider is een valstrik: er mag niets van de machine worden aangeraakt.
+    $workspace = New-RuntimeWorkspace
+    try {
+        $root = Join-Path $workspace 'RISE'
+        $driver = Join-Path $workspace 'driver.ps1'
+        $quoted = (($providerNames | ForEach-Object { "'" + $_ + "'" }) -join ',')
+        $text = @'
+$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'
+Write-Output ('mode=' + $ExecutionContext.SessionState.LanguageMode)
+$providers = @{}
+foreach ($n in @@NAMES@@) { $providers[$n] = { throw 'tripwire' } }
+& '@@SCRIPT@@' -Apply -Root '@@ROOT@@' -Providers $providers
+Write-Output ('exit=' + $LASTEXITCODE)
+'@
+        $text = $text.Replace('@@NAMES@@', $quoted).Replace('@@SCRIPT@@', $acceptanceScript).Replace('@@ROOT@@', $root)
+        [IO.File]::WriteAllText($driver, $text, [Text.Encoding]::ASCII)
+        $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $output = @(& $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $driver 2>&1 | ForEach-Object { [string] $_ })
+        Assert-Equal 'mode=ConstrainedLanguage' $output[0] ('de sessie draait in Constrained Language Mode: ' + ($output -join ' | '))
+        Assert-Equal 'exit=0' $output[$output.Count - 1] 'afsluitcode 0'
+        Assert-Equal 3 $output.Count ('precies een document: ' + ($output -join ' | '))
+        $json = $output[1]
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
+        $parsed = $json | ConvertFrom-Json
+        Assert-Equal 'launcher-unavailable' $parsed.setup 'eigen code'
+        Assert-True (-not $parsed.pass) 'geen pass'
+        Assert-True $parsed.cleanup 'er is niets gewijzigd'
+        Assert-Equal 0 @($parsed.results.PSObject.Properties).Count 'geen uitkomsten'
+        Assert-True (([string] $parsed.diagnose).Contains('language-mode=ConstrainedLanguage')) ('de diagnose noemt de taalmodus: ' + $parsed.diagnose)
+        Assert-True ($json -cmatch '\A[\x20-\x7e]+\z' -and [Text.Encoding]::UTF8.GetByteCount($json) -lt 3500) 'ASCII en onder de 3500 bytes'
+        Assert-True (-not (Test-RiseAcceptanceResult -Json $json)) 'de lezer weigert het resultaat'
+        Assert-True (-not (Test-Path -LiteralPath $root)) 'er is niets aangemaakt: geen map, geen logboek'
+    }
+    finally {
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
 Invoke-ImageTest -Name 'acceptance: de code heeft geen runas of RunAs-gebruikers van Secondary Logon en geen wachtwoord in een opdrachtregel' -Action {
     $tokens = $null
     $errors = $null
@@ -714,7 +875,9 @@ Invoke-ImageTest -Name 'acceptance: de code heeft geen runas of RunAs-gebruikers
     }
     $text = [IO.File]::ReadAllText($acceptanceScript)
     Assert-True ($text -notmatch '(?i)-Credential|runas\.exe|/savecred') 'geen -Credential, runas of savecred'
-    Assert-True ($text -match "(?i)Register-ScheduledTask -TaskName \`$TaskName -Action \`$action -Settings \`$settings -User \`$User -Password \`$Password") 'de taak draait als de tijdelijke gebruiker met een wachtwoord'
+    # Geen Taakplanner: een taak onder een nieuw lokaal account startte op een kale Azure-VM met Windows 11 nooit een proces (gemeten bij de controlerun van sysprep).
+    Assert-True ($text -notmatch '(?i)Register-ScheduledTask|Start-ScheduledTask|Get-ScheduledTask|schtasks') 'acceptance.ps1 gebruikt de Taakplanner niet'
+    Assert-True ($text -match '(?i)Start-RiseStudentProcess -Name \$LaunchName -Program \$Program -Arguments \$Arguments -User \$User -Password \$Password') 'de pogingen lopen via de launcher, met het wachtwoord alleen als parameter'
 }
 
 Write-TestSummary
