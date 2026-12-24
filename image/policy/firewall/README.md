@@ -71,15 +71,46 @@ De belangrijkste eis voor de productie: **de VM mag nooit onbereikbaar achterbli
 
 ## Besluiten
 
-- **De platformregels zijn aan SYSTEM gebonden, niet aan een service** (`rise-wireserver-system`, `rise-imds-system`, `rise-azure-https-system`; `localUser` met de SDDL van SYSTEM). Reden, gemeten op de runner (24 december 2026, run 51548668604; Windows Server 2025, build 26100, Guest Agent 2.7.41491.1243): `RdAgent` en `WindowsAzureGuestAgent` draaien als LocalSystem met service-SID-type **NONE**. Een regel die op een service is gebonden, past op verkeer van een proces met het service-SID van die service; bij NONE heeft het proces dat SID niet. Een uitgaande blokregel op `-Service WindowsAzureGuestAgent` of `-Service RdAgent` pakte in vier van vier vensters niets, terwijl een blokregel op het programma (`-Program`) wel verkeer pakte (5 tot 13 gebeurtenissen per venster), een blokregel op `Dnscache` (type UNRESTRICTED) wel en een blokregel met `-LocalUser 'D:(A;;CC;;;S-1-5-18)'` precies de agentprocessen en een SYSTEM-taak, en het proces van de gewone beheerder van de runner niet. De toestaanvariant (een toestaanregel met `-LocalUser` voor SYSTEM onder uitgaand dicht) is daarna ook gemeten: zie 'Live gemeten'. De bevinding hoort bij dit platform; of de Windows 11-VM dezelfde agent draait, is **afgeleid**, niet gemeten.
-- **Een binding aan het programma van de agent is er niet:** het pad is versioneerd (`C:\WindowsAzure\GuestAgent_<versie>_<datum>\WaAppAgent.exe`) en verandert bij een update van de agent.
-- **Geen regel zonder binding voor de WireServer of de metadata-service.** Dan kan elk goedgekeurd programma, ook Edge, erbij. De metadata-service levert de userData en dus het profiel; de WireServer levert de extensies en hun instellingen. Alleen SYSTEM heeft een regel. De winst: een student (een gewone gebruiker) bereikt geen van beide.
-- **TCP 443 voor SYSTEM (`rise-azure-https-system`) is een bewuste verbreding.** Elk SYSTEM-proces mag naar elk adres op 443. De adresset AzureCloud is geen vaste lijst; een student draait niet als SYSTEM. Wie SYSTEM wordt, is al door de rest van het beleid (applicatiecontrole, rechten) tegengehouden of verloren. Dit is een afweging, geen meting.
+- **De platformregels zijn aan SYSTEM gebonden, niet aan een service** (`rise-wireserver-system`, `rise-imds-system`, `rise-azure-https-system`; `localUser` met de SDDL van SYSTEM). Reden, gemeten op de runner (24 december 2026, run 51548668604; Windows Server 2025, build 26100, Guest Agent 2.7.41491.1243): `RdAgent` en `WindowsAzureGuestAgent` draaien als LocalSystem met service-SID-type **NONE**. Een regel die op een service is gebonden, past op verkeer van een proces met het service-SID van die service; bij NONE heeft het proces dat SID niet. Een uitgaande blokregel op `-Service WindowsAzureGuestAgent` of `-Service RdAgent` pakte in vier van vier vensters niets, terwijl een blokregel op het programma (`-Program`) wel verkeer pakte (5 tot 13 gebeurtenissen per venster), een blokregel op `Dnscache` (type UNRESTRICTED) wel en een blokregel met `-LocalUser 'D:(A;;CC;;;S-1-5-18)'` precies de agentprocessen en een SYSTEM-taak, en het proces van de gewone beheerder van de runner niet. De toestaanvariant (een toestaanregel met `-LocalUser` voor SYSTEM onder uitgaand dicht) is daarna ook gemeten: zie 'Live gemeten'. **Bevestigd op een echte test-VM van het image** (versie 2026.12.2, 24 december 2026): `sc qsidtype` geeft NONE voor `WindowsAzureGuestAgent` en `RdAgent`, en met de oude regels per service blokkeerde het standaardfilter het verkeer van de agent (zie 'Gemeten op een echte test-VM'). Wat de nieuwe regels op een echte VM doen, is **NIET GEMETEN**: het beleid wordt in het image gebakken, dus dat komt pas na een nieuwe bouw.
+- **Een binding aan het programma van de agent is er niet:** het pad is versioneerd (`C:\WindowsAzure\GuestAgent_<versie>_<datum>\WaAppAgent.exe`) en verandert bij een update van de agent; een regel mag geen jokerteken in een pad hebben.
+- **Geen regel zonder binding voor de WireServer of de metadata-service.** Dan kan elk goedgekeurd programma, ook Edge, erbij. De metadata-service levert de userData en dus het profiel; de WireServer levert de extensies en hun instellingen. Alleen SYSTEM heeft een regel. De winst: een student (een gewone gebruiker) bereikt geen van beide. De metadata-service (TCP 80) is voor `WindowsAzureGuestAgent.exe`, de handlers van de extensies (Run Command, AADLoginForWindows) en de Entra-join dezelfde binding aan SYSTEM: `rise-imds-system`. Of die handlers als SYSTEM draaien, is **NIET GEMETEN**.
+- **TCP 443 voor SYSTEM (`rise-azure-https-system`) is een bewuste verbreding, met gevolgen voor Defender, EdgeUpdate en Windows Update.** Zie 'TCP 443 voor SYSTEM: afweging en keuze' hieronder: elk SYSTEM-proces mag naar elk adres op 443.
 - Er is geen blokregel voor studenten. In Windows Firewall wint een blokregel van een toestemming, en een voorwaarde op de groep Users zou ook SYSTEM kunnen raken. De bescherming is: standaard dicht, plus toestemmingen die aan SYSTEM of aan een service of programma zijn gebonden. Een test controleert dat `base.json` geen blokregel heeft. Een blokregel met `-LocalUser` voor SYSTEM is gemeten (zie boven) en de toestaanvariant ook (zie 'Live gemeten'); een blokregel voor studenten is niet gebouwd.
 - **DNS en DHCP blijven aan hun service gebonden** (`Dnscache` en `Dhcp` zijn UNRESTRICTED: gemeten). DNS (UDP en TCP 53) heeft geen adres, want de DNS-server is `168.63.129.16` of een eigen server van het netwerk. Een applicatie met een eigen resolver krijgt dus geen DNS.
 - **Het DHCP-antwoord** (`rise-dhcp-client-reply`, inkomend UDP, bronpoort 67, service `Dhcp`) is nieuw: de ingebouwde inkomende regels (Core Networking) zijn weg, en een verlenging van de lease heeft het antwoord nodig. De regel is als inkomende regel met `remotePorts` 67 en de service `Dhcp` gemaakt; dat past op het antwoord omdat de service de lokale poort 68 bezit (**afgeleid**). **NIET GEMETEN** op een VM, ook niet na een herstart.
-- **De AVD-regels** (`rise-imds-avd-agent`, `rise-avd-agent-https`, `rise-avd-session-https`, `rise-avd-turn-optional`) blijven gebonden aan `RDAgentBootLoader` en `TermService`. **NIET GEMETEN en NIET bewezen:** het SID-type van `RDAgentBootLoader` is onbekend en kan NONE zijn, zoals bij de Azure-agent (dan past de regel niet); `TermService` is UNRESTRICTED (gemeten op de runner), maar of de sessie via die service naar de AVD-gateway gaat, is een aanname. De testVM's hebben geen AVD-registratie, dus dit is nu niet te bewijzen. Een VM met een echte AVD-registratie moet het tonen (de agent op `RDAgentBootLoader`, `Get-Service` en `sc.exe qsidtype`, en Security 5157).
+- **De AVD-regels** (`rise-imds-avd-agent`, `rise-avd-agent-https`, `rise-avd-session-https`, `rise-avd-turn-optional`) blijven gebonden aan `RDAgentBootLoader` en `TermService`. **NIET GEMETEN en NIET bewezen:** het SID-type van `RDAgentBootLoader` is onbekend en kan NONE zijn, zoals bij de Azure-agent (dan past de regel niet); `TermService` is UNRESTRICTED (gemeten op de runner en op de test-VM), maar of de sessie via die service naar de AVD-gateway gaat, is een aanname. De service `RDAgentBootLoader` bestaat niet op de test-VM (gemeten): de testVM's hebben geen AVD-agent en geen AVD-registratie, dus dit is nu niet te bewijzen. Een VM met een echte AVD-registratie moet het tonen (`Get-Service`, `sc.exe qsidtype` en Security 5157). Draait `RDAgentBootLoader` als LocalSystem (**afgeleid**, niet gemeten), dan vallen zijn verkeer naar de metadata-service en op 443 al onder `rise-imds-system` en `rise-azure-https-system`, ook bij service-SID-type NONE; de aparte AVD-regels zijn dan overbodig maar schaden niet.
 - Hosts met een regiocode zijn gegevens, geen code. Er staat er geen in de regels: de AVD-regels zijn niet op een host gericht (zie hieronder).
+
+## TCP 443 voor SYSTEM: afweging en keuze
+
+**Wat de regel doet.** `rise-azure-https-system` is een toestemming voor uitgaand TCP 443 naar **elk adres** voor **elk proces dat als SYSTEM draait**. Het verkeer van de agent is daar maar een deel van. Op de echte test-VM kwamen de pogingen van `WindowsAzureGuestAgent.exe` naar een Azure-adres op 443 (78 keer) in het logboek van geblokkeerde verbindingen terecht: dat is een bestemming zonder vast adres (extensies, Run Command, statusrapportage). De regel laat daarmee ook dit toe, voor zover het als SYSTEM draait (**afgeleid** uit de identiteit van de services; niet gemeten):
+
+- Microsoft Defender (`MsMpEng.exe`: cloudbescherming en handtekeningen), die op de test-VM naar adressen van Microsoft op 443 wilde;
+- Microsoft Edge Update (`MicrosoftEdgeUpdate.exe`);
+- Windows Update en de services eromheen (`wuauserv`, `UsoSvc`) en elke andere `svchost.exe`-instantie die als SYSTEM draait;
+- elke andere SYSTEM-service of geplande taak als SYSTEM.
+
+Niet onder de regel vallen: processen van een student, en services die als LOCAL SERVICE of NETWORK SERVICE draaien (bijvoorbeeld Delivery Optimization, de DNS-client). Voor die laatste staan alleen de regels van hun eigen service.
+
+**Waarom niet smaller.** De alternatieven, en waarom ze niet gekozen zijn:
+
+| Alternatief | Voordeel | Waarom niet |
+|---|---|---|
+| Binden aan het programma van de agent (`-Program`) | alleen de agent | Het pad is versioneerd (`C:\WindowsAzure\GuestAgent_<versie>_<datum>\`) en een regel mag geen jokerteken hebben. Na een update van de agent past de regel niet meer en valt Run Command uit. Elke handler (`C:\Packages\Plugins\...`) heeft bovendien een eigen, versioneerd pad. |
+| Bij de eerste start de paden van de agent en de handlers opzoeken en daar regels voor maken | smal, voor de huidige versies | Niet gebouwd en niet gemeten. Een update van de agent na de eerste start breekt de regels, en welke handlers er zijn is niet vastgesteld. |
+| Het service-SID-type van `WindowsAzureGuestAgent` en `RdAgent` op UNRESTRICTED zetten (`sc.exe sidtype`) en dan aan de service binden | smal, en stabiel over versies heen als de kindprocessen het SID erven | Verandert de configuratie van een platformservice. Of de agent dat bij een update terugzet en of de handlers het SID erven, is niet gemeten. Open punt. |
+| Een adresbereik (de service tags AzureCloud of Storage) | smal naar bestemming | Geen vaste lijst: honderden bereiken die wekelijks wijzigen. Past niet als regel in een image. |
+| De netwerkbeheerder filtert op naam (Azure Firewall of een NSG met FQDN-regels) | de juiste laag voor namen | Dat is de eerste grens en blijft nodig. De firewall van de VM kent geen namen. |
+
+**Keuze.** Ruim (SYSTEM, elk adres, TCP 443) boven smal maar brozig, bewust. De belangrijkste eis is dat de VM bereikbaar blijft; een regel die na een update van de agent stilzwijgend niet meer past, kost dat (dit is precies wat er met de regels per service gebeurde). De regel is geen toestemming voor studenten: een student draait niet als SYSTEM. Welke SYSTEM-service een adres van een gewone gebruiker kan overnemen en daar zelf mee verbindt over 443 (bijvoorbeeld de printspooler voor een printer via https), is niet onderzocht.
+
+**Gevolg en punt voor de eigenaar.** Defender, Edge Update en Windows Update zijn met deze regel **niet geblokkeerd door de firewall van de VM**, voor zover ze als SYSTEM op 443 praten. Dat wijkt af van wat de test-VM liet zien (daar waren ze geblokkeerd, samen met alles anders) en misschien van wat voor een examen-VM gewenst is. Er is bewust **geen** regel voor hen bijgekomen: ze zijn niet apart toegestaan. Wie ze wel wil blokkeren, heeft deze keuzes:
+
+1. Het beleid van de instellingen: Windows Update (geen automatische updates en geen herstart tijdens een examen), Edge Update (`UpdateDefault`) en Defender (cloudbescherming en het insturen van voorbeelden; dat laatste gaat ook over de privacy van examengegevens). Dat is aan de eigenaar van de instellingen; geen enkele van die waarden is hier gemeten.
+2. Expliciete blokregels voor die programma's of services. Een blokregel wint van een toestemming. Dat vraagt eerst een meting van hun service-SID-type (`sc.exe qsidtype <naam>`), en dan geldt niet meer dat `base.json` geen blokregel heeft (een test controleert dat nu). Niet gebouwd.
+3. De netwerkbeheerder (eerste grens): alleen de namen van de agent toelaten.
+
+Zonder blokkade kan Defender zijn handtekeningen bijwerken. Met een blokkade (keuze 2 of 3) kan hij dat niet: dat is de prijs (**afgeleid**).
 
 ## Regels in base.json
 
@@ -89,8 +120,8 @@ De belangrijkste eis voor de productie: **de VM mag nooit onbereikbaar achterbli
 | `rise-dhcp-client` | service `Dhcp` | uitgaand UDP 67, elk adres | de eerste aanvraag is een broadcast |
 | `rise-dhcp-client-reply` | service `Dhcp` | inkomend UDP, bronpoort 67 | nieuw; NIET GEMETEN op een VM |
 | `rise-wireserver-system` | SYSTEM | uitgaand TCP 80 en 32526 naar 168.63.129.16 | Learn: de VM-agent gebruikt de WireServer; gemeten op de runner: SYSTEM wel, gewone gebruiker, LOCAL SERVICE en NETWORK SERVICE niet |
-| `rise-imds-system` | SYSTEM | uitgaand TCP 80 naar 169.254.169.254 | idem; de metadata-service bevat het profiel |
-| `rise-azure-https-system` | SYSTEM | uitgaand TCP 443, elk adres | Run Command, extensies, Entra-join, updates van RdAgent; bewuste verbreding |
+| `rise-imds-system` | SYSTEM | uitgaand TCP 80 naar 169.254.169.254 | idem; voor de agent, de handlers van de extensies en de Entra-join; de metadata-service bevat het profiel |
+| `rise-azure-https-system` | SYSTEM | uitgaand TCP 443, elk adres | Run Command, extensies, Entra-join, updates van RdAgent; **bewuste verbreding: elk SYSTEM-proces, ook Defender, Edge Update en Windows Update** (zie 'TCP 443 voor SYSTEM') |
 | `rise-imds-avd-agent` | service `RDAgentBootLoader` | uitgaand TCP 80 naar 169.254.169.254 | staat in de lijst van de session host op Learn; NIET GEMETEN en NIET bewezen |
 | `rise-avd-agent-https` | service `RDAgentBootLoader` | uitgaand TCP 443, elk adres | AVD-hosts met jokertekens; NIET GEMETEN en NIET bewezen |
 | `rise-avd-session-https` | service `TermService` | uitgaand TCP 443, elk adres | NIET GEMETEN en NIET bewezen (aanname) |
@@ -110,12 +141,13 @@ De regel voor TURN is optioneel. Zonder deze regel gaat AVD via TCP.
 | `azkms.core.windows.net` | `rise-activation-kms`. |
 | `ctldl.windowsupdate.com` | `rise-cert-root-update`. |
 | `login.microsoftonline.com`, `oneocsp.microsoft.com`, `www.microsoft.com` en verwante certificaathosts | Niet in de gegevens: welke service ze opvraagt, is niet vastgesteld. Open punt. De zelfcontrole na het dichtzetten lost wel `login.microsoftonline.com` op (alleen DNS, geen verbinding). |
+| Defender (cloud, handtekeningen), Edge Update, Windows Update | Niet in de gegevens en niet apart toegestaan. Voor zover ze als SYSTEM op TCP 443 praten, vallen ze onder `rise-azure-https-system` (zie 'TCP 443 voor SYSTEM'). Dat is een punt voor de eigenaar. |
 | `*.prod.warm.ingest.monitor.core.windows.net`, `gcs.prod.monitoring.core.windows.net` | Niet in de gegevens: het monitoringprogramma is niet vastgesteld. Open punt. |
 | 168.63.129.16 en 169.254.169.254 | De regels voor SYSTEM hierboven. Geen student kan erbij. |
 
 ## Live gemeten
 
-De runner van GitHub is een Azure-VM met dezelfde Guest Agent-familie als een VM van het image. Wat daar gemeten is, geldt voor die runner (Windows Server 2025, build 26100); of een Windows 11-VM zich gelijk gedraagt, is **afgeleid** uit dezelfde agent, niet gemeten.
+De runner van GitHub is een Azure-VM met dezelfde Guest Agent-familie als een VM van het image. Wat daar gemeten is, geldt voor die runner (Windows Server 2025, build 26100). Wat op een echte test-VM van het image (Windows 11) is bevestigd, staat apart in 'Gemeten op een echte test-VM'; de rest is **afgeleid** uit dezelfde agent.
 
 **Een meting van 24 december 2026 (run 51548668604; het meetscript staat niet in de repository):**
 
@@ -128,7 +160,21 @@ De runner van GitHub is een Azure-VM met dezelfde Guest Agent-familie als een VM
 | Welke processen praten met het platform | `WaAppAgent.exe` en `WindowsAzureGuestAgent.exe` (en `WaSecAgentProv.exe`, een kind van `WaAppAgent.exe`) naar 168.63.129.16 op TCP 80 en 32526 en een keer naar 169.254.169.254 op TCP 80, allemaal onder `C:\WindowsAzure\GuestAgent_<versie>_<datum>\`. |
 | Wat een geblokkeerde verbinding laat zien | De verbinding mislukt met WSAEACCES ('forbidden by its access permissions') en de agent schrijft dat in `C:\WindowsAzure\Logs\WaAppAgent.log`. Security 5157 bestaat alleen als het auditbeleid *Filtering Platform Connection* voor mislukkingen aan staat. |
 
-De rest van deze sectie komt uit de live-tests `Live-Firewall-Closing.vm.ps1` en `Live-Firewall-Rules.vm.ps1`; de METING-regels staan in de uitvoer van de workflow `image-live-tests.yml`.
+### Gemeten op een echte test-VM
+
+De pipeline-run met het veiligheidsnet (testrun 51571818905, 24 december 2026) meetde op een echte test-VM van versie 2026.12.2, **met de regels van voor deze wijziging** (elke platformregel aan een service gebonden). Dit is de reden voor de wijziging, geen bewijs voor de nieuwe regels.
+
+| Onderwerp | Uitkomst (gemeten op de test-VM) |
+|---|---|
+| Eerste start | `result` is `success` (Entra-join, profiel, diensten en `apply-profile` met 'firewall toegepast: 13 regels'); de eigen controle meldde alleen `pendingReboot` voor `appcontrol-allow` en `appcontrol-deny`. Alle 13 regels van RISE bestonden en waren ingeschakeld, met de binding aan een service. |
+| Verlies van de agent | Daarna 632 geblokkeerde uitgaande verbindingen (Security 5157), allemaal door filter 7, het standaardfilter voor uitgaand dicht. `WaAppAgent.exe` naar de WireServer op poort 80 (122 keer) en 32526 (11 keer); `WindowsAzureGuestAgent.exe` naar de WireServer op poort 80 (112 keer) en 32526 (36 keer), naar de metadata-service op poort 80 (12 keer) en naar een Azure-adres op 443 (78 keer). Verder `svchost.exe` naar twee adressen op 443, `MsMpEng.exe` (Defender) naar adressen van Microsoft op 443 en `MicrosoftEdgeUpdate.exe` naar adressen van Microsoft op 443. |
+| Logboek van de agent | `WaAppAgent.log`: 217 regels 'forbidden by its access permissions' en 'Unable to retrieve the Fabric goal state'. |
+| Service-SID-type | `sc qsidtype`: `WindowsAzureGuestAgent` NONE, `RdAgent` NONE, `TermService` UNRESTRICTED. `RDAgentBootLoader` bestaat niet: de test-VM heeft geen AVD-agent. |
+| AppLocker | Geen enkele gebeurtenis 8003, 8004, 8006 of 8007: AppLocker blokkeerde niets. |
+
+De oorzaak is daarmee op een echte VM bevestigd: de regels per service pasten niet op de agent (service-SID-type NONE) en daarna bleef alleen het standaardfilter over. De nieuwe regels, aan SYSTEM gebonden, zijn op een echte VM **NIET GEMETEN**: het beleid wordt in het image gebakken, dus dat bewijs komt pas na een nieuwe bouw.
+
+De rest van deze sectie komt uit de live-tests `Live-Firewall-Closing.vm.ps1` en `Live-Firewall-Rules.vm.ps1` op de runner; de METING-regels staan in de uitvoer van de workflow `image-live-tests.yml`.
 
 ### Live-Firewall-Closing.vm.ps1
 
@@ -182,6 +228,8 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 - **Kindprocessen.** De handlers van de extensies draaien onder de gastagent; welk token ze hebben, is niet vastgesteld. Draaien ze als SYSTEM, dan vallen ze onder de regels voor SYSTEM; draaien ze als een ander account, dan niet en vraagt een handler een eigen regel. Het gaat onder meer om de Entra-join.
 - **Welke service maakt het verkeer?** `TermService` (sessie en TURN), `sppsvc` (activering), `CryptSvc` (certificaten) en `RDAgentBootLoader` (metadata-service) zijn aannames. Dat staat ook in de beschrijving van de regels.
 - **Run Command** geeft zijn resultaat via TCP 443 naar Azure. De adresset AzureCloud is geen vaste lijst en staat niet als hosts in de gegevens. `rise-azure-https-system` laat daarom elk adres toe voor SYSTEM. Beperken kan alleen met een lijst die steeds wordt bijgewerkt. Dat is niet gebouwd.
+- **Defender, Edge Update en Windows Update** zijn met de 443-regel voor SYSTEM niet geblokkeerd door de firewall van de VM (voor zover ze als SYSTEM draaien). Of dat voor een examen-VM gewenst is, beslist de eigenaar; de keuzes en de prijs staan onder 'TCP 443 voor SYSTEM: afweging en keuze'.
+- **SYSTEM-services die een adres van een gebruiker overnemen.** Of een SYSTEM-service (bijvoorbeeld de printspooler voor een printer via https) met een adres van een student over 443 kan verbinden, is niet onderzocht.
 - **Ontbrekende hosts.** Zie de tabel hierboven: `login.microsoftonline.com`, de overige certificaathosts, de hosts voor monitoring, en de controle op netwerkverbinding van Windows (`www.msftconnecttest.com`). DHCPv6 (UDP 547), NTP (UDP 123) en ICMP staan ook niet open. Of de tijd van de VM dan nog klopt, is niet gemeten (Azure kan de tijd via de Hyper-V-integratie van de host halen; dat is niet nagegaan).
 - **Adressen van hosts.** Het plan zet hosts één keer om. Hosts achter een CDN wisselen van adres. Het ontwerp wil de adressen tijdens de sessie verversen. Dat is niet gebouwd: het plan is opnieuw te maken en opnieuw toe te passen, omdat het de regels van RISE eerst verwijdert.
 - **Terugdraaien is niet gedekt voor alles.** De transactie draait terug bij een fout in een stap of bij een mislukte zelfcontrole. Ze dekt niet: een VM die na een geslaagde controle later onbereikbaar wordt (bijvoorbeeld door een agentupdate die een nieuw proces of een nieuw adres gebruikt). Het veiligheidsnet voor een testVM (een geplande taak die blokkades vastlegt en uitgaand weer opent) is niet van deze map.

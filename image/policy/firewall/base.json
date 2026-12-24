@@ -39,7 +39,7 @@
     },
     {
       "name": "rise-wireserver-system",
-      "description": "WireServer (TCP 80 en 32526) voor SYSTEM: RdAgent en WindowsAzureGuestAgent. Een regel per service past niet (service-SID-type NONE, gemeten). Geen regel voor studenten.",
+      "description": "WireServer (TCP 80 en 32526) voor SYSTEM: RdAgent en WindowsAzureGuestAgent. Een regel per service past niet (service-SID-type NONE, gemeten op de runner en op een test-VM). Geen regel voor studenten.",
       "action": "Allow",
       "direction": "Outbound",
       "protocol": "TCP",
@@ -49,7 +49,7 @@
     },
     {
       "name": "rise-imds-system",
-      "description": "Metadata-service (TCP 80) voor SYSTEM: de Guest Agent, de extensies (onder meer de Entra-join) en de AVD-agent. Niet voor studenten: de metadata-service bevat het profiel.",
+      "description": "Metadata-service (TCP 80) voor SYSTEM: de Guest Agent, de handlers van de extensies, de Entra-join en de AVD-agent. Niet voor studenten: de metadata-service bevat het profiel.",
       "action": "Allow",
       "direction": "Outbound",
       "protocol": "TCP",
@@ -59,7 +59,7 @@
     },
     {
       "name": "rise-azure-https-system",
-      "description": "Uitgaand TCP 443 voor SYSTEM: de agent (ook RdAgent, voor updates), Run Command, extensies en Entra-join. Elk SYSTEM-proces mag dit; de adresset AzureCloud is geen vaste lijst.",
+      "description": "TCP 443 voor SYSTEM: agent, Run Command, extensies, Entra-join. Bewust ruim: elk SYSTEM-proces (ook Defender, Edge Update, Windows Update) mag overal heen. AzureCloud is geen vaste lijst. Zie README.",
       "action": "Allow",
       "direction": "Outbound",
       "protocol": "TCP",
