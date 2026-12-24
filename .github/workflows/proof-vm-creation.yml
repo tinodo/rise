@@ -4,6 +4,10 @@
 # de code of de tests falen. Pas daarna wacht de
 # Azure-job op de goedkeuring van de eigenaar in de environment azure-proof. Het resultaat staat in
 # de jobsamenvatting; die bevat geen ID's.
+# Wachtrij: het quotum geldt per regio. De proef blijft daarom uit de regio's van de image-sessie
+# (de regio's in image/config) en draait in zijn eigen wachtrij, zodat hij tegelijk met een image-run
+# kan lopen. Wie die regio's toch wil gebruiken, zet include_image_regions aan: dan wacht de run in
+# de wachtrij van de image-runs (rise-azure) en werken nooit twee runs in dezelfde regio's tegelijk.
 name: Proof VM creation
 
 on:
@@ -15,10 +19,15 @@ on:
         default: '12'
         type: string
       regions:
-        description: Regio's met een testnetwerk, komma-gescheiden. Alleen regio's die het beleid toestaat doen mee.
+        description: Regio's met een testnetwerk, komma-gescheiden. Alleen regio's die het beleid toestaat doen mee. De regio's van de image-sessie (image/config) mogen alleen mee met include_image_regions.
         required: true
-        default: northeurope,westeurope,swedencentral,germanywestcentral,francecentral,uksouth,switzerlandnorth,norwayeast
+        default: northeurope,germanywestcentral,francecentral,uksouth,switzerlandnorth,norwayeast
         type: string
+      include_image_regions:
+        description: Neem ook de regio's van de image-sessie mee. De run wacht dan in dezelfde wachtrij als de image-runs en werkt nooit tegelijk met hen.
+        required: true
+        default: false
+        type: boolean
       image:
         description: "Het Windows 11-image van de VM's: een Marketplace-URN (uitgever:aanbod:sku:versie) of de namen van een gallery-versie (gallery:<groep>/<gallery>/<definitie>/<versie>, een groep die met rg-rise-gallery- begint). Of een VM SCSI of NVMe krijgt, volgt uit het image en de maat; niemand kiest dat."
         required: true
@@ -39,7 +48,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: rise-azure
+  group: ${{ inputs.include_image_regions && 'rise-azure' || 'rise-azure-engine' }}
   cancel-in-progress: false
 
 jobs:
@@ -62,6 +71,7 @@ jobs:
         env:
           RISE_PROOF_REQUIRED_VMS: ${{ inputs.required_vms }}
           RISE_PROOF_REGIONS: ${{ inputs.regions }}
+          RISE_PROOF_INCLUDE_IMAGE_REGIONS: ${{ inputs.include_image_regions }}
           RISE_PROOF_IMAGE: ${{ inputs.image }}
         run: |
           $vms = 0
@@ -69,7 +79,12 @@ jobs:
             throw 'required_vms moet een geheel getal van 1 tot 14 zijn.'
           }
           Import-Module ./deploy/lib/RiseProof.psm1 -Force
-          [void] (Get-ProofRegionList -Regions $env:RISE_PROOF_REGIONS)
+          $regions = Get-ProofRegionList -Regions $env:RISE_PROOF_REGIONS
+          $imageRegions = Get-ProofImageRegions -ConfigDirectory ./image/config
+          [void] (Assert-ProofRegionPartition `
+            -Regions $regions `
+            -ImageRegions $imageRegions `
+            -IncludeImageRegions:([bool]::Parse($env:RISE_PROOF_INCLUDE_IMAGE_REGIONS)))
           [void] (Test-ProofImageInput -Image $env:RISE_PROOF_IMAGE)
 
       - name: Set up .NET
