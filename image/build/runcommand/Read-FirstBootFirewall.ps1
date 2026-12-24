@@ -10,8 +10,9 @@
 #   - C:\RISE\state\firewall-before.wfw: de momentopname; blijft alleen staan als het terugdraaien zelf mislukte.
 # De uitvoer is een paar ruwe regels (afgekapt en gemaskeerd) en als laatste regel
 # RISE-FIREWALLSTART {"ok":true,"firstBoot":"found|missing|unreadable","result":"...","failure":"...","applyStatus":"...","applyCode":"...","failedStep":"...","failedCode":"...",
-# "log":true,"selfCheck":"none|info|warn|error","applied":false,"stepFailed":false,"expected":false,"expectedRules":-1,"snapshot":false}
-# met alleen codes ([a-z0-9-]), getallen en true of false. De tests zetten $RiseFirewallRoot (in plaats van C:\RISE).
+# "applyTime":"<yyyy-MM-ddTHH:mm:ssZ of leeg>","log":true,"selfCheck":"none|info|warn|error","applied":false,"stepFailed":false,"expected":false,"expectedRules":-1,"snapshot":false}
+# met alleen codes ([a-z0-9-]), getallen, true of false en de tijd van de stap apply-profile (de pipeline leest daar de eindstand van de firewall vanaf: EndState.Lib.ps1).
+# De tests zetten $RiseFirewallRoot (in plaats van C:\RISE).
 $ErrorActionPreference = 'Continue'
 
 $root = 'C:\RISE'
@@ -73,7 +74,9 @@ if (Test-Path -LiteralPath $stateFile) {
             if ([string] $step.name -eq 'apply-profile') {
                 $applyStatus = Get-Code $step.status
                 $applyCode = Get-Code $step.code
-                $applyTime = Get-Excerpt -Text ([string] $step.time) -Max 30
+                # Windows PowerShell 5.1 laat de tijd een tekst; PowerShell 7 maakt er een [datetime] van (de tests draaien dit script ook daar): dan weer de tekst van de payload.
+                if ($step.time -is [datetime]) { $applyTime = $step.time.ToUniversalTime().ToString('yyyy-MM-dd') + 'T' + $step.time.ToUniversalTime().ToString('HH:mm:ss') + 'Z' }
+                else { $applyTime = Get-Excerpt -Text ([string] $step.time) -Max 30 }
             }
             if (([string] $step.status -eq 'failed') -and ($failedStep -eq '')) {
                 $failedStep = Get-Code $step.name
@@ -136,6 +139,10 @@ if ($expected) { Write-Output ('BESTAND state\firewall-expected.json bestaat (' 
 if ($snapshot) { Write-Output 'BESTAND state\firewall-before.wfw bestaat (de momentopname staat nog: het terugdraaien mislukte, of de transactie liep nog)' } else { Write-Output 'BESTAND state\firewall-before.wfw ontbreekt' }
 
 $json = '{"ok":true,"firstBoot":"' + $firstBoot + '","result":"' + $result + '","failure":"' + $failure + '","applyStatus":"' + $applyStatus + '","applyCode":"' + $applyCode + '","failedStep":"' + $failedStep + '","failedCode":"' + $failedCode + '"'
+# De tijd van de stap alleen in de vorm die de payload schrijft (Format-RiseTime), anders leeg: de pipeline gebruikt hem als begin van een venster.
+$applyStamp = ''
+if ($applyTime -match '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') { $applyStamp = $applyTime }
+$json = $json + ',"applyTime":"' + $applyStamp + '"'
 $json = $json + ',"log":' + (Get-Bool $logFound) + ',"selfCheck":"' + $selfLevel + '","applied":' + (Get-Bool ($appliedLine -ne '')) + ',"stepFailed":' + (Get-Bool ($failedLine -ne '')) + ',"expected":' + (Get-Bool $expected) + ',"expectedRules":' + $expectedRules + ',"snapshot":' + (Get-Bool $snapshot) + '}'
 Write-Output ('RISE-FIREWALLSTART ' + $json)
 exit 0

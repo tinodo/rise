@@ -48,6 +48,12 @@ function ConvertFrom-FirstBootFirewallOutput {
         }
         if ([string] (Get-OptionalProperty -InputObject $data -Name 'firstBoot' -Default '') -notin 'found', 'missing', 'unreadable') { $valid = $false }
         if ([string] (Get-OptionalProperty -InputObject $data -Name 'selfCheck' -Default '') -notin 'none', 'info', 'warn', 'error') { $valid = $false }
+        # applyTime is nieuw en mag ontbreken; als hij er is, is hij leeg of een tijd in de vorm van de payload. PowerShell 7 maakt van zo'n tekst in JSON een [datetime]: dat wordt hier weer
+        # de tekst. De genormaliseerde tijd staat in Data.applyStamp (leeg als hij ontbreekt).
+        $rawTime = Get-OptionalProperty -InputObject $data -Name 'applyTime' -Default ''
+        $stamp = $(if ($rawTime -is [datetime]) { $rawTime.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } else { [string] $rawTime })
+        if ($stamp -notmatch '^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$') { $valid = $false; $stamp = '' }
+        $data | Add-Member -NotePropertyName 'applyStamp' -NotePropertyValue $stamp -Force
         foreach ($name in 'log', 'applied', 'stepFailed', 'expected', 'snapshot') {
             if ((Get-OptionalProperty -InputObject $data -Name $name -Default $null) -isnot [bool]) { $valid = $false }
         }
@@ -238,7 +244,7 @@ function Get-FirstBootFirewallSectionLine {
     $expectedText = $(if ($data.expected) { "bestaat ($($data.expectedRules) regels; apply-profile.ps1 schrijft het pas als de firewall dicht is en de zelfcontrole slaagde)" } else { 'ontbreekt (de transactie is niet geslaagd of niet gedraaid)' })
     $snapshotText = $(if ($data.snapshot) { 'bestaat (de momentopname: het terugdraaien mislukte, of de transactie liep nog)' } else { 'ontbreekt (hoort zo na een geslaagde transactie en na een geslaagd terugdraaien)' })
     $lines.Add("- Bestanden van de transactie: state\firewall-expected.json $expectedText; state\firewall-before.wfw $snapshotText.")
-    $lines.Add('- Niet gemeten: de zelfcontrole bewijst alleen de WireServer en DNS als SYSTEM vlak na het dichtzetten; dat de Azure VM-agent daarna blijft werken, bewijst ze niet (zie het veiligheidsnet en de aanvalstest).')
+    $lines.Add('- Niet gemeten: de zelfcontrole bewijst alleen de WireServer en DNS als SYSTEM vlak na het dichtzetten; dat de Azure VM-agent daarna blijft werken, bewijst ze niet. Dat bewijzen de Run Commands die daarna slaagden: hun aantal, ook na de herstart, staat in de sectie "Geblokkeerd in de eindstand". Ook die tonen niet dat er niets wordt geblokkeerd.')
     if (@($firewall.Lines).Count -gt 0) {
         $lines.Add('')
         $lines.Add('Ruwe regels van de VM (afgekapt; ID''s, namen van gebruikers en e-mailadressen zijn gemaskeerd):')

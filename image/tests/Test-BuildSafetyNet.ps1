@@ -184,6 +184,8 @@ function Set-FakeAz {
         InstallCalls = 0
         Deleted = 0
         DiagParts = 0
+        DisarmTexts = [System.Collections.Generic.List[string]]::new()
+        EndStateReads = 0
     }
     Set-AzSafeRunner -Runner {
         param($Arguments)
@@ -284,12 +286,20 @@ function Invoke-FakeCommand {
             }
             if ($text -match 'RiseSafetyNetAuditBefore') {
                 $fake.Events.Add('net-disarm')
+                $fake.DisarmTexts.Add($text)
                 if ($o.DisarmFails) { return New-Answer -ExitCode 1 -Error "ERROR: (Conflict) Run command extension execution is in progress. Correlation $guid" }
                 if (Test-FakeNetFired) {
                     return New-RunCommandAnswer -StdOut 'RISE-SAFETYNET {"ok":true,"action":"disarm","fired":true,"removed":0,"audit":"skipped"}'
                 }
                 $fake.NetDisarmed = $true
-                return New-RunCommandAnswer -StdOut 'RISE-SAFETYNET {"ok":true,"action":"disarm","fired":false,"removed":2,"audit":"restored"}'
+                # Zoals Disarm-SafetyNet.ps1: met de schakelaar KeepAudit blijft de controle op mislukte verbindingen aan (kept), anders wordt ze teruggezet (restored).
+                $auditWord = if ($text -match "(?m)^\`$RiseSafetyNetKeepAudit = 'true'\r?$") { 'kept' } else { 'restored' }
+                return New-RunCommandAnswer -StdOut ('RISE-SAFETYNET {"ok":true,"action":"disarm","fired":false,"removed":2,"audit":"' + $auditWord + '"}')
+            }
+            if ($text -match '(?m)^# Read-EndState\.ps1 - ') {
+                $fake.EndStateReads++
+                $fake.Events.Add('end-state')
+                return New-RunCommandAnswer -StdOut ((@('ENDSTATE begin', 'AGENT BESLUIT gezond: de agent logt', 'RISE-ENDSTATE {"ok":true,"audit":"failure","outbound":"Block","firewallOn":"true","riseRules":14,"blocked":0,"blockedBefore":0,"blockedAfter":0,"groups":0,"capped":false,"agent":"healthy","forbidden":0,"goalState":0,"newestAge":3,"heartbeatAge":40}')) -join "`n")
             }
             if ($text -match '(?m)^\$RiseSafetyNetSkip = (\d+)\r?$') {
                 $skip = [int] $Matches[1]
@@ -454,7 +464,15 @@ try {
         Assert-True ($null -ne $net -and $net.Installed) "het net is geplaatst ($($net.InstallDetail))"
         Assert-Equal 12 $net.Minutes 'van 12 minuten'
         Assert-True ($net.Disarmed -and -not $net.Fired) 'en weggehaald, het ging niet af'
-        Assert-Equal 'restored' $net.DisarmAudit 'de controle op mislukte verbindingen is teruggezet'
+        Assert-Equal 'kept' $net.DisarmAudit 'de controle op mislukte verbindingen blijft aan: de pipeline leest er na de aanvalstest de eindstand uit'
+        Assert-True ($script:Fake.DisarmTexts[0] -match "(?m)^\`$RiseSafetyNetKeepAudit = 'true'\r?$") 'de pipeline vraagt het script de controle aan te laten'
+        Assert-True ($run.Section -match 'de controle op mislukte verbindingen aan stond en aan blijft tot de VM wordt verwijderd: de pipeline leest er na de aanvalstest de eindstand uit \(sectie Geblokkeerd in de eindstand\)') 'de sectie van het net zegt dat de controle aan blijft'
+        Assert-True ($run.Section -notmatch 'is teruggezet') 'en niet dat ze is teruggezet'
+        Assert-Equal 1 $script:Fake.EndStateReads 'de eindstand is na de aanvalstest gelezen'
+        $endIndex = Get-EventIndex -Name 'end-state'
+        Assert-True ($endIndex -gt (Get-EventIndex -Name 'net-disarm')) 'na het weghalen van het net'
+        Assert-True (($run.Hook.EndStateLines -join "`n") -match 'Geblokkeerde verbindingen \(Security 5157; de controle op mislukte verbindingen staat aan: failure\)') 'de sectie Geblokkeerd in de eindstand meldt de blokkades, want de controle staat aan'
+        Assert-True (($run.Hook.EndStateLines -join "`n") -notmatch 'NIET gemeten\. De controle') 'en dat ze gemeten zijn'
         $agent = Get-EventIndex -Name 'agent-poll'
         $install = Get-EventIndex -Name 'net-install'
         $entra = Get-EventIndex -Name 'entra-deploy'
@@ -473,6 +491,28 @@ try {
         Assert-True (-not $run.Section.Contains($required)) 'de waarschuwing voor een net dat afging, staat er niet'
         Assert-True ($run.Lines -match 'Veiligheidsnet \(alleen test-VM\): weggehaald') 'het testresultaat noemt het net'
         Assert-True (-not (Test-TextContainsGuid -Text ($run.Section + $run.Lines + $run.Output))) 'geen ID''s'
+    }
+
+    Invoke-ImageTest -Name 'Het net weghalen: zonder KeepAudit zet het script de controle op mislukte verbindingen terug, met KeepAudit blijft ze aan' -Action {
+        foreach ($case in @(@{ Keep = $false; Word = 'restored'; Flag = 'false' }, @{ Keep = $true; Word = 'kept'; Flag = 'true' })) {
+            Set-FakeAz -Option @{}
+            $script:Now = $baseTime
+            $script:Fake.CreatedAt = $script:Now.AddSeconds(-600)
+            $session = [pscustomobject]@{ ResourceGroup = $runGroup; VmName = 'vm-risetest-1'; WorkDirectory = (Join-Path $work "kd-$($case.Word)"); Sleep = { param($s) $script:Now = $script:Now.AddSeconds($s) }; Clock = { $script:Now = $script:Now.AddSeconds(1); $script:Now } }
+            $guard = Enter-VmGuard -Session $session
+            try {
+                $net = Install-VmSafetyNet -Guard $guard -Minutes 12
+                Assert-True $net.Installed "het net is geplaatst ($($net.InstallDetail))"
+                $result = if ($case.Keep) { Disarm-VmSafetyNet -Guard $guard -KeepAudit } else { Disarm-VmSafetyNet -Guard $guard }
+                Assert-True ($result.Disarmed -and $result.DisarmAudit -eq $case.Word) "weggehaald, met audit $($case.Word) (kreeg '$($result.DisarmAudit)')"
+                Assert-True ($script:Fake.DisarmTexts[0] -match "(?m)^\`$RiseSafetyNetKeepAudit = '$($case.Flag)'\r?$") "het voorvoegsel van het script zegt KeepAudit '$($case.Flag)'"
+                Assert-True ($script:Fake.DisarmTexts[0] -match "(?m)^\`$RiseSafetyNetAuditBefore = 'No Auditing'\r?$") 'met wat de instelling was, voor het geval ze terug moet'
+            }
+            finally { Exit-VmGuard }
+        }
+        # Het script zelf is voor beide gevallen hetzelfde bestand: zonder voorvoegsel gedraagt het zich als voorheen (terugzetten).
+        $source = Get-Content -LiteralPath (Join-Path $buildRoot 'runcommand\Disarm-SafetyNet.ps1') -Raw
+        Assert-True ($source.Contains("`$keepAudit = `$false") -and $source.Contains("Test-Path variable:RiseSafetyNetKeepAudit")) 'zonder het voorvoegsel is KeepAudit onwaar: de controle wordt teruggezet'
     }
 
     Invoke-ImageTest -Name 'Agent valt uit, het net gaat af en herstelt: de pipeline wacht zonder fouten te tellen, leest het bestand en meldt dat de VM niet representatief is' -Action {
@@ -631,7 +671,10 @@ try {
     }
 
     Invoke-ImageTest -Name 'Agent valt uit zonder net, wachttijd van 10 minuten: de eerste start meldt sinds wanneer de VM niet antwoordde en de diagnose stopt zodra de 10 minuten om zijn' -Action {
-        $run = Invoke-NetCycle -Name 'n4b' -Option @{ AgentDownAfterMinutes = 4; FailSeconds = 90 }
+        # De agent valt na 6 minuten uit, dus midden in de wachtlus van de eerste start (die begint na ongeveer 3,6 minuten): de eerste mislukte aanroep komt na de uitval, de wachttijd van
+        # 10 minuten is om voordat de bewaker 10 minuten na die aanroep opgeeft, en de bewaker geeft op tijdens de diagnose. De pipeline leest first-boot.json nu ook tijdens de wachtlus
+        # (extra aanroepen zolang de agent antwoordt); de volgorde hangt daarom af van het moment van de uitval en niet van een paar seconden.
+        $run = Invoke-NetCycle -Name 'n4b' -Option @{ AgentDownAfterMinutes = 6; FailSeconds = 90 }
         $cycle = $run.Cycle
         Assert-True ($cycle.Failure -match 'De eerste start was na 10 minuten niet klaar\. Laatste staat van de probe: unreachable') "de wachttijd van de eerste start was om (fout: $($cycle.Failure))"
         Assert-True ($cycle.Failure -match 'De VM-agent antwoordde niet meer sinds \d{4}-\d\d-\d\dT[\d:]+Z \(\d+ aanroepen van Run Command mislukten sinds die tijd\); is de VM-agent 10 minuten onbereikbaar zonder veiligheidsnet, dan geeft de pipeline op') 'met sinds wanneer de VM niet antwoordde'

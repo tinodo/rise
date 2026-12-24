@@ -187,6 +187,28 @@ function New-EventsXml {
     return '<Events>' + ($events -join '') + '</Events>'
 }
 
+# De uitvoer van Read-EndState.ps1 zoals de VM hem geeft, met de velden van de resultaatregel uit Fields (standaard: geen veiligheidsnet, dus de controle op mislukte verbindingen
+# staat uit, en een gezonde agent). Zet Lines om de ruwe regels te vervangen.
+function New-EndStateFakeText {
+    param([hashtable] $Fields = @{})
+    $values = [ordered]@{ ok = $true; audit = 'none'; outbound = 'Block'; firewallOn = 'true'; riseRules = 14; blocked = 0; blockedBefore = 0; blockedAfter = 0; groups = 0; capped = $false; agent = 'healthy'; forbidden = 0; goalState = 0; newestAge = 3; heartbeatAge = 40 }
+    foreach ($key in $Fields.Keys) { if ($key -ne 'Lines') { $values[$key] = $Fields[$key] } }
+    $raw = @(
+        'ENDSTATE begin',
+        'TIJD nu 2026-12-21 20:50:00Z; 5157 gelezen sinds 2026-12-21 20:08:00Z; de aanvalstest begon om 20:45:00Z',
+        $(if ($values.audit -eq 'failure') { 'AUDIT Filtering Platform Connection: Failure' } else { 'AUDIT Filtering Platform Connection: No Auditing' }),
+        'PROFIEL Domain: Enabled=True; In=Block; Out=Block',
+        'REGELS rise-*: 14 ingeschakeld van 14')
+    if ($values.audit -eq 'failure' -and $values.blocked -gt 0) {
+        $raw += "BLOKKADES 5157: $($values.blocked) gebeurtenissen in $($values.groups) groepen"
+        $raw += 'BLOKKADE 5x uit \windowsazure\guestagent_2.7.0_1\waappagent.exe -> 168.63.129.16:80 TCP filter 7 (voor 0, vanaf 5; laatst 20:46:05Z)'
+        $raw += 'BLOKKADE 3x uit \windows\system32\svchost.exe -> 203.0.113.7:443 TCP filter 9 (voor 3, vanaf 0; laatst 20:30:00Z)'
+    }
+    $raw += $(if ($values.agent -eq 'healthy') { 'AGENT BESLUIT gezond: de agent logt, de heartbeat is vers en er zijn geen geweigerde verbindingen of mislukte opvragen van de goal state in het venster' } elseif ($values.agent -eq 'unhealthy') { 'AGENT BESLUIT ongezond: 7 regels met forbidden by its access permissions in de laatste 3 minuten' } else { 'AGENT WaAppAgent.log: niet te lezen' })
+    if ($Fields.ContainsKey('Lines')) { $raw = @($Fields.Lines) }
+    return (($raw + ('RISE-ENDSTATE ' + ($values | ConvertTo-Json -Compress))) -join "`n")
+}
+
 # Een stateful nep van Azure voor een test-VM. De opties staan in $script:VmFake.Options.
 function Set-FakeAz {
     param([Parameter(Mandatory)] [hashtable] $Options)
@@ -213,6 +235,7 @@ function Set-FakeAz {
         Hygiene = $null
         EntraJoin = @()
         EntraLog = $null
+        EndState = $null
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -236,6 +259,8 @@ function Set-FakeAz {
         AcceptanceRuns = 0
         AcceptanceChunkReads = 0
         FirewallReads = 0
+        EndStateReads = 0
+        EndStateScripts = [System.Collections.Generic.List[string]]::new()
         ReplicationCalls = 0
         AgentPolls = 0
         ProbeIndex = 0
@@ -392,6 +417,17 @@ function Invoke-VmFakeCommand {
             if ($text -match '(?m)^# Read-FirstBootFirewall\.ps1 - ') {
                 $fake.FirewallReads++
                 return New-RunCommandAnswer -StdOut (Invoke-VmScriptLocally -Text ("`$RiseFirewallRoot = '$($fake.RiseRoot)'`n" + $text) -Folder $fake.Folder)
+            }
+            if ($text -match '(?m)^# Read-EndState\.ps1 - ') {
+                # De echte uitvoer van het script is getest in Test-BuildEndStateScript.vm.ps1 en Test-BuildEndState.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm.
+                $fake.EndStateReads++
+                $fake.EndStateScripts.Add($text)
+                $endState = $options.EndState
+                if ($endState -is [string]) {
+                    if ($endState -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                    return New-RunCommandAnswer -StdOut $endState
+                }
+                return New-RunCommandAnswer -StdOut (New-EndStateFakeText -Fields $(if ($null -ne $endState) { $endState } else { @{} }))
             }
             if ($text -match 'RISE-HYGIENE') {
                 $hygiene = $options.Hygiene
@@ -931,40 +967,49 @@ try {
         }
     }
 
-    Invoke-ImageTest -Name 'Ondertekenaars: de uitvoer van de tool wordt een korte lijst zonder hashes en ID''s' -Action {
+    Invoke-ImageTest -Name 'Ondertekenaars: de uitvoer van de tool wordt een paar regels met alleen aantallen, zonder namen, paden, hashes en ID''s' -Action {
         $json = @{
             schemaVersion = 1
             tool = 'Get-AppControlAuditSigners'
-            events = @{ read = 40; duplicates = 0; skipped = 0; audit3076 = 20; block3077 = 0; signature3089 = 20; unlinked3089 = 0 }
+            events = @{ read = 40; duplicates = 1; skipped = 2; audit3076 = 20; block3077 = 0; signature3089 = 20; unlinked3089 = 3 }
             candidates = @(
                 @{ classification = 'platform'; component = 'azure-guest-agent'; coverage = 'none'; signer = @{ name = 'Microsoft Code Signing PCA'; publisher = 'Microsoft Corporation'; certRoot = @{ type = 'TBS'; value = ('AB' * 20) }; files = @(@{ fileName = 'WaAppAgent.exe'; minimumFileVersion = '2.7.0.0'; productName = 'Azure' }, @{ fileName = 'WindowsAzureGuestAgent.exe' }) } },
-                @{ classification = 'onbekend'; component = $null; coverage = 'partial'; signer = @{ publisher = 'Voorbeeld BV'; files = @(1..9 | ForEach-Object { @{ fileName = "tool$_.dll" } }) } })
-            unsigned = @(@{ fileName = 'testapp.exe'; path = 'C:\Program Files\RISE Testapp\testapp.exe'; sha256 = @('CD' * 32) })
-            notes = @('Een opmerking van de tool.')
+                @{ classification = 'onbekend'; component = $null; coverage = 'partial'; signer = @{ publisher = 'Voorbeeld BV'; files = @(1..9 | ForEach-Object { @{ fileName = "tool$_.dll" } }) } },
+                @{ classification = 'onbekend'; component = $null; coverage = 'none'; signer = @{ publisher = 'Nog een BV' } })
+            unsigned = @(@{ fileName = 'testapp.exe'; path = 'C:\Program Files\RISE Testapp\testapp.exe'; reason = 'unsigned'; sha256 = @('CD' * 32) }, @{ fileName = 'tweede.exe'; reason = 'no-signature-event' })
+            notes = @('Een opmerking van de tool.', 'Nog een opmerking.')
         } | ConvertTo-Json -Depth 8 -Compress
         $lines = @(ConvertTo-SignerSummaryLine -Json $json)
         $text = $lines -join "`n"
-        Assert-True ($text -match 'kandidaat-ondertekenaars: 2') 'het aantal kandidaten'
-        Assert-True ($text -match 'Microsoft Corporation \(platform, azure-guest-agent; dekking none\): WaAppAgent\.exe, WindowsAzureGuestAgent\.exe') 'uitgever, soort, component en bestandsnamen'
-        Assert-True ($text -match 'Voorbeeld BV.*tool1\.dll.*tool6\.dll en nog 3') 'bij veel bestanden een kort overzicht'
-        Assert-True ($text -match 'bestanden zonder handtekening: 1 \(testapp\.exe\)') 'bestanden zonder handtekening'
-        Assert-True ($text -match 'opmerking van de tool: Een opmerking') 'de opmerkingen van de tool'
-        Assert-True ($text -notmatch 'ABABAB|CDCDCD|Program Files') 'geen hashes en geen paden'
+        Assert-True ($text.Contains('gebeurtenissen gelezen door de tool: 40 (3076: 20, 3077: 0, 3089: 20, 3089 zonder koppeling: 3, dubbel: 1, overgeslagen: 2)')) "de gebeurtenissen, alleen getallen`n$text"
+        Assert-True ($text.Contains('kandidaat-ondertekenaars: 3 (soort: platform 1, onbekend 2; dekking door de bekende lijst: none 2, partial 1)')) "het aantal kandidaten per soort en per dekking`n$text"
+        Assert-True ($text.Contains('bestanden zonder handtekening: 2 (reden: unsigned 1, no-signature-event 1)')) 'bestanden zonder handtekening per reden'
+        Assert-True ($text.Contains('opmerkingen van de tool: 2 (de tekst staat in de werkmap van de run)')) 'alleen het aantal opmerkingen'
+        Assert-Equal 4 $lines.Count 'vier regels: gebeurtenissen, kandidaten, zonder handtekening en opmerkingen'
+        Assert-True ($text -notmatch 'Microsoft|Voorbeeld|Nog een BV|WaAppAgent|tool1|testapp|tweede|Program Files|ABAB|CDCD|opmerking van de tool: Een') 'geen namen van uitgevers of bestanden, geen paden, geen hashes en geen tekst van de opmerkingen'
         $hostile = @{
             events = @{ read = 1 }
-            candidates = @(@{ classification = 'platform'; component = $mail; signer = @{ publisher = "CN=Contoso, mail $mail"; files = @(@{ fileName = 'D:\werk\jan\geheim.exe' }, @{ fileName = 'gewoon.dll' }) } })
+            candidates = @(@{ classification = $mail; component = $mail; coverage = 'https://example.com/geheim'; signer = @{ publisher = "CN=Contoso, mail $mail"; files = @(@{ fileName = 'D:\werk\jan\geheim.exe' }) } })
+            unsigned = @(@{ fileName = 'x.exe'; reason = "D:\werk\jan $mail" })
             notes = @('Zie https://example.com/geheim voor meer')
         } | ConvertTo-Json -Depth 6 -Compress
         $hostileText = (ConvertTo-SignerSummaryLine -Json $hostile) -join "`n"
-        Assert-True ($hostileText -notmatch 'jan@|contoso|D:\\werk|geheim\.exe|https://') 'tekst met een e-mailadres, een pad of een adres wordt niet getoond'
-        Assert-True ($hostileText.Contains('(niet getoond)') -and $hostileText.Contains('gewoon.dll')) 'een gewone bestandsnaam wel'
-        $many = @{ candidates = @(1..30 | ForEach-Object { @{ signer = @{ publisher = "Uitgever $_" } } }); events = @{} } | ConvertTo-Json -Depth 6 -Compress
-        $manyText = (ConvertTo-SignerSummaryLine -Json $many) -join "`n"
-        Assert-True ($manyText -match 'en nog 18 andere kandidaten') 'de lijst is begrensd'
-        Assert-True ((ConvertTo-SignerSummaryLine -Json 'geen json') -join ' ' -match 'geen lijst met kandidaten') 'tekst die geen JSON is'
+        Assert-True ($hostileText -notmatch 'jan@|contoso|D:\\werk|geheim|https://') 'tekst met een e-mailadres, een pad of een adres wordt niet getoond'
+        Assert-True ($hostileText.Contains('soort: andere 1') -and $hostileText.Contains('dekking door de bekende lijst: andere 1') -and $hostileText.Contains('reden: andere 1')) 'een waarde die de tool niet kent, telt als andere'
+        # Het document uit de test van 24 december 2026 (run 51608006326): geldig en met een lege lijst. Het meldde 'De tool gaf geen lijst met kandidaten terug (uitvoer: 21311 tekens in 1 regel(s))'.
+        $empty = @{ schemaVersion = 1; tool = 'Get-AppControlAuditSigners'; events = @{ read = 68; audit3076 = 34; block3077 = 0; signature3089 = 34; unlinked3089 = 0; duplicates = 0; skipped = 0 }; policies = @('RISE-allow'); candidates = @(); unsigned = @(); notes = @() } | ConvertTo-Json -Depth 8 -Compress
+        Assert-True ($empty.Contains('"candidates":[]')) 'het document heeft een lege lijst met kandidaten'
+        $emptyText = (ConvertTo-SignerSummaryLine -Json $empty) -join "`n"
+        Assert-True ($emptyText -notmatch 'geen document') "een lege lijst is een geldig document, geen afgekapte uitvoer`n$emptyText"
+        Assert-True ($emptyText.Contains('gebeurtenissen gelezen door de tool: 68') -and $emptyText.Contains('kandidaat-ondertekenaars: 0 (de tool vond geen ondertekenaars om voor te stellen)') -and $emptyText.Contains('bestanden zonder handtekening: 0')) 'met nul kandidaten en nul bestanden'
+        Assert-True ((@(ConvertTo-SignerSummaryLine -Json '{"candidates":null}') -join ' ').Contains('kandidaat-ondertekenaars: 0')) 'een veld candidates dat null is, telt nul'
+        foreach ($notDocument in 'geen json', '{"events":{"read":1}}', '[]', '"tekst"', '') {
+            $notText = (ConvertTo-SignerSummaryLine -Json $notDocument) -join ' '
+            Assert-True ($notText -match 'geen document met het veld candidates') "geen document met candidates: '$notDocument'"
+        }
     }
 
-    Invoke-ImageTest -Name 'Ondertekenaars: een ontbrekende, onbekende of falende tool is een melding en geen fout' -Action {
+    Invoke-ImageTest -Name 'Ondertekenaars: een ontbrekende, onbekende of falende tool is een melding en geen fout; de lijst staat alleen in de werkmap' -Action {
         $repo = Join-Path $work 'tool-repo'
         New-Item -ItemType Directory -Force -Path (Join-Path $repo 'image\tools') | Out-Null
         $events = Join-Path $work 'events.xml'
@@ -973,10 +1018,27 @@ try {
         Assert-Equal 'missing' $missing.Status 'zonder tool'
         Assert-True (($missing.Lines -join ' ') -match 'bestaat niet in deze versie') 'de melding zegt waarom er geen lijst is'
         $toolPath = Join-Path $repo 'image\tools\Get-AppControlAuditSigners.ps1'
-        [IO.File]::WriteAllText($toolPath, "param([Parameter(Mandatory)] [string] `$Path, [switch] `$Compress)`r`n`$received = Get-Content -LiteralPath `$Path -Raw`r`n@{ candidates = @(@{ signer = @{ publisher = 'Nep BV'; files = @(@{ fileName = 'nep.exe' }) } }); events = @{ read = 1 }; compress = [bool] `$Compress; path = (Split-Path -Leaf `$Path) } | ConvertTo-Json -Depth 6 -Compress`r`n")
+        [IO.File]::WriteAllText($toolPath, "param([Parameter(Mandatory)] [string] `$Path, [switch] `$Compress)`r`n`$received = Get-Content -LiteralPath `$Path -Raw`r`n@{ candidates = @(@{ classification = 'platform'; coverage = 'none'; signer = @{ publisher = 'Nep BV'; files = @(@{ fileName = 'nep.exe' }) } }); events = @{ read = 1 }; compress = [bool] `$Compress; path = (Split-Path -Leaf `$Path) } | ConvertTo-Json -Depth 6 -Compress`r`n")
         $ok = Invoke-SignerTool -RepositoryRoot $repo -EventsFile $events
         Assert-Equal 'ok' $ok.Status 'met een tool'
-        Assert-True (($ok.Lines -join ' ') -match 'Nep BV.*nep\.exe') 'de lijst komt uit de tool'
+        Assert-True (($ok.Lines -join ' ') -match 'kandidaat-ondertekenaars: 1 \(soort: platform 1') 'de aantallen komen uit de tool'
+        Assert-True (($ok.Lines -join ' ') -notmatch 'Nep BV|nep\.exe') 'zonder namen'
+        Assert-Equal '' $ok.File 'zonder OutputFile wordt er niets bewaard'
+        $saved = Join-Path $work 'evidence\vm-risetest-1\signers.json'
+        $stored = Invoke-SignerTool -RepositoryRoot $repo -EventsFile $events -OutputFile $saved
+        Assert-Equal $saved $stored.File 'met OutputFile staat de uitvoer van de tool in de werkmap'
+        $bytes = [IO.File]::ReadAllBytes($saved)
+        Assert-Equal $bytes.Length $stored.Length 'de lengte komt overeen met het bestand'
+        Assert-Equal (Get-BytesSha256Hex -Bytes $bytes) $stored.Sha256 'de SHA-256 komt overeen met het bestand'
+        Assert-True ([Text.Encoding]::UTF8.GetString($bytes).Contains('Nep BV')) 'de volledige lijst staat in het bestand'
+        $storedText = $stored.Lines -join "`n"
+        Assert-True ($storedText -match 'De lijst met kandidaat-ondertekenaars is opgehaald \(\d+ tekens\) en bewaard in de werkmap van de run \(evidence\\<vm>\\signers\.json, lengte en SHA-256 gecontroleerd\); ze wordt niet gepubliceerd\.') 'de melding dat de lijst is opgehaald en niet wordt gepubliceerd'
+        Assert-True ($storedText -notmatch 'Nep BV|nep\.exe' -and -not $storedText.Contains($work)) 'het pad van de werkmap en de namen staan niet in de samenvatting'
+        $blockedFile = Join-Path $events 'onder-een-bestand\signers.json'
+        $notSaved = Invoke-SignerTool -RepositoryRoot $repo -EventsFile $events -OutputFile $blockedFile
+        Assert-Equal 'ok' $notSaved.Status 'een lijst die niet te bewaren is, laat de stap slagen'
+        Assert-Equal '' $notSaved.File 'maar meldt geen bestand'
+        Assert-True (($notSaved.Lines -join ' ') -match 'kon niet in de werkmap van de run worden bewaard' -and ($notSaved.Lines -join ' ') -match 'kandidaat-ondertekenaars: 1') 'met de reden en toch de aantallen'
         [IO.File]::WriteAllText($toolPath, "param([string] `$Naam)`r`n'x'`r`n")
         Assert-Equal 'unsupported' (Invoke-SignerTool -RepositoryRoot $repo -EventsFile $events).Status 'een tool zonder bekende invoerparameter'
         [IO.File]::WriteAllText($toolPath, "param([string] `$Path)`r`nthrow 'de tool is stuk'`r`n")
@@ -1018,19 +1080,25 @@ try {
         Assert-Equal 1 $script:VmFake.Restarts 'precies een herstart'
         Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
         Assert-True (-not $script:VmFake.VmExists) 'en bestaat niet meer'
-        Assert-True ($script:VmFake.ScriptTexts[$script:VmFake.ScriptTexts.Count - 1] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'het laatste stuk van de aanvalstest is de laatste Run Command-aanroep'
+        $all = $script:VmFake.ScriptTexts
+        Assert-True ($all[$all.Count - 1] -match '(?m)^# Read-EndState\.ps1 - ') 'de eindstand is de laatste Run Command-aanroep, na de aanvalstest'
+        Assert-True ($all[$all.Count - 2] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'daarvoor het laatste stuk van de aanvalstest'
+        Assert-Equal 1 $script:VmFake.EndStateReads 'de eindstand is een keer gelezen'
         Assert-Equal 1 $script:VmFake.AcceptanceRuns 'de aanvalstest draaide een keer (Run-Acceptance.ps1, met -Apply)'
         Assert-True ($script:VmFake.AcceptanceChunkReads -ge 1) 'en het resultaat is in stukken gelezen'
         Assert-Equal 1 $script:VmFake.FirewallReads 'de firewall van de eerste start is een keer gelezen'
 
         $texts = @($script:VmFake.ScriptTexts | ForEach-Object { $_.Trim() })
-        $clmSafe = 'RISE-HYGIENE|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall)\.ps1 - '
-        Assert-Equal 0 @($texts | Where-Object { $_ -ne 'C:\RISE\probe.ps1' -and $_ -notmatch $clmSafe }).Count 'in de gehandhaafde ronde draait alleen wat in het image staat, op de scripts na die voor Constrained Language Mode zijn geschreven (de controle van het image, de aanvalstest met haar stukken en het lezen van de firewall)'
-        foreach ($name in 'Run-Acceptance', 'Read-AcceptanceChunk', 'Read-FirstBootFirewall') {
+        $clmSafe = 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState)\.ps1 - '
+        $outsiders = @($texts | Where-Object { $_ -ne 'C:\RISE\probe.ps1' -and $_ -notmatch $clmSafe })
+        Assert-Equal 0 $outsiders.Count "in de gehandhaafde ronde draait alleen wat in het image staat, op de scripts na die voor Constrained Language Mode zijn geschreven (de controle van het image, de aanvalstest met haar stukken, het lezen van de firewall en de eindstand): $(@($outsiders | ForEach-Object { $_.Substring(0, [math]::Min(60, $_.Length)) }) -join ' | ')"
+        foreach ($name in 'Run-Acceptance', 'Read-AcceptanceChunk', 'Read-FirstBootFirewall', 'Read-EndState') {
             $own = @($texts | Where-Object { $_ -match "(?m)^# $name\.ps1 - " })
             Assert-True ($own.Count -ge 1 -and @($own | Where-Object { $_ -match '\[(?!regex\]|string\])[A-Za-z.]+\]::' }).Count -eq 0) "$name.ps1 gebruikt alleen [regex] en [string] als .NET-aanroep (Constrained Language Mode)"
         }
         Assert-Equal 1 @($texts | Where-Object { $_ -match 'RISE-HYGIENE' }).Count 'een controle van het image per test-VM'
+        $stateReads = @($texts | Where-Object { $_ -match '^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start' })
+        Assert-True ($stateReads.Count -ge 1 -and @($stateReads | Where-Object { $_ -match '\[[A-Za-z.]+\]::' }).Count -eq 0) 'first-boot.json is gelezen (vanaf de tweede meting met first-boot-incomplete, om een mislukte eerste start meteen te zien) met een script zonder .NET-aanroepen (Constrained Language Mode)'
         Assert-True (@($texts | Where-Object { $_ -match 'RISE-HYGIENE' })[0] -notmatch '\[[A-Za-z.]+\]::') 'de controle van het image gebruikt geen .NET-aanroepen (Constrained Language Mode)'
         Assert-Equal 4 @($texts | Where-Object { $_ -eq 'C:\RISE\probe.ps1' }).Count 'vier probes: drie voor de herstart, een erna'
         Assert-Equal 1 $script:VmFake.EntraPolls 'de Entra-join is een keer gemeten: AzureAdJoined was meteen YES'
@@ -1055,9 +1123,23 @@ try {
         Assert-True ($text -match 'Modus van de applicatiecontrole: enforced') 'de modus'
         Assert-True ($text -match 'Test-VM 1 \(gallery rise_exam_primary, regio westeurope\): GESLAAGD') 'de uitkomst per VM'
         Assert-True ($text -match 'Meetpunt Entra-join: de extensie AADLoginForWindows was klaar na .* minuten \(dat bewijst de join niet\); dsregcmd /status op de VM meldde AzureAdJoined=YES na') 'het meetpunt voor de Entra-join: de extensie en de echte staat'
-        Assert-True ($text -match 'Computernaam van de VM: rt34567890a1i1; AzureAdJoined was YES: er staat een apparaat met deze naam in Entra') 'de computernaam en het apparaat dat in Entra achterblijft'
+        Assert-True ($text -match 'Op te ruimen in Entra: computernaam van de VM rt34567890a1i1; AzureAdJoined was YES: er staat een apparaat met deze naam in Entra') 'de vaste regel Op te ruimen in Entra met de computernaam en het apparaat dat achterblijft'
+        Assert-True ($text -notmatch 'Computernaam van de VM:') 'de oude benaming is weg'
         Assert-True ($text -match 'Meetpunt tijd tot ready.*met een herstart') 'het meetpunt voor de tijd tot ready'
-        Assert-True ($text -match 'Duur per stap: replicatie .* vm-maken .* vm-agent .* entra-extensie .* entra-join .* eerste-start .* herstart .* na-herstart .* aanvalstest .* verwijderen') 'de duur van elke stap'
+        Assert-True ($text -match 'Duur per stap: replicatie .* vm-maken .* vm-agent .* entra-extensie .* entra-join .* eerste-start .* herstart .* na-herstart .* aanvalstest .* eindstand .* verwijderen') 'de duur van elke stap, met de eindstand na de aanvalstest'
+        Assert-True ($text -match 'Eindstand na de aanvalstest: agent aan het einde: gezond; blokkades NIET gemeten \(de controle op mislukte verbindingen stond niet aan\); \d+ van \d+ Run Commands slaagden na het dichtzetten van de firewall; zie de sectie ''Geblokkeerd in de eindstand''') 'de regel van de test-VM over de eindstand'
+        $end = $result.EndStateLines -join "`n"
+        Assert-True ($end -match '(?m)^- agent aan het einde: gezond\.') 'de vaste regel: agent aan het einde: gezond'
+        Assert-True ($end -match 'Run Command-stappen nadat de eerste start de firewall had dichtgezet: (\d+) van (\d+) slaagden \(' -and $Matches[1] -eq $Matches[2] -and [int] $Matches[2] -ge 5) "het aantal Run Commands na het dichtzetten, allemaal geslaagd`n$end"
+        Assert-True ($end -match 'Na de herstart: (\d+) van (\d+) slaagden \(probe uitvoeren: 1 van 1' -and $Matches[1] -eq $Matches[2]) 'en het aantal na de herstart (de probe na de herstart en de stappen erna)'
+        Assert-True ($end -match 'bewijst niet dat er niets wordt geblokkeerd') 'het bewijst niet dat er niets geblokkeerd wordt'
+        Assert-True ($end -match 'NIET gemeten\. De controle op mislukte verbindingen staat niet aan \(instelling: none\)') 'zonder veiligheidsnet: de blokkade is niet gemeten'
+        Assert-True ($end -match '(?m)^```text' -and $end -match 'AGENT BESLUIT gezond') 'de ruwe regels van de VM staan erbij'
+        Assert-Equal 0 @($result.Results[0].Warnings | Where-Object { $_ -match 'eindstand' }).Count 'een gezonde agent en een gelezen eindstand geven geen waarschuwing'
+        $firewallText = $result.FirewallLines -join "`n"
+        Assert-True ($firewallText -match 'de zelfcontrole bewijst alleen de WireServer en DNS als SYSTEM vlak na het dichtzetten; dat de Azure VM-agent daarna blijft werken, bewijst ze niet\. Dat bewijzen de Run Commands die daarna slaagden' -and $firewallText.Contains('Geblokkeerd in de eindstand')) 'de sectie Firewall verwijst voor het bewijs naar de latere Run Commands'
+        Assert-True ($script:VmFake.EndStateScripts[0] -match '(?m)^\$RiseEndStateSince = ''2026-12-21T20:08:00Z''$') 'de eindstand wordt gelezen vanaf het moment van de stap apply-profile in first-boot.json'
+        Assert-True ($script:VmFake.EndStateScripts[0] -match '(?m)^\$RiseEndStateSplit = ''\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z''$') 'en deelt in vanaf het begin van de aanvalstest'
         Assert-True ($text -match 'Probe: ready=true') 'de probe'
         Assert-True ($text -match 'Aanvalstest: pass=true') 'de aanvalstest'
         Assert-True ($text -match 'Test-VM verwijderd: ja') 'verwijderd'
@@ -1170,7 +1252,7 @@ try {
         Assert-Equal 0 $script:VmFake.AcceptanceRuns 'en de aanvalstest draait niet'
         Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
         Assert-Equal 1 @($context.TestVmSink).Count 'en telt mee'
-        Assert-True ($text -match 'Computernaam van de VM: rt34567890a1i1; AzureAdJoined was NO: volgens dsregcmd is er geen apparaat aangemaakt') 'de computernaam staat in de samenvatting'
+        Assert-True ($text -match 'Op te ruimen in Entra: computernaam van de VM rt34567890a1i1; AzureAdJoined was NO: volgens dsregcmd is er geen apparaat aangemaakt') 'de computernaam staat in de samenvatting'
         Assert-True ($text -match 'de join is NIET gelukt') 'het meetpunt zegt dat'
         $diagnose = $result.DiagnoseLines -join "`n"
         Assert-True ($diagnose -match 'Test-VM 1 \(gallery rise_exam_primary, regio westeurope\): de Entra-join mislukte \(stap entra-join\); de pipeline wachtte daarom niet op de eerste start') 'de sectie Diagnose eerste start verwijst naar de Entra-join'
@@ -1253,12 +1335,84 @@ try {
         Assert-True ($text -match 'Staat van de eerste start op de VM:') 'de staat van de eerste start is erbij gezocht'
         Assert-True ($text -match 'entra-join-timeout') 'en toont waarom de eerste start niet klaar kwam'
         $diagnosis = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'first-boot\.json' -and $_ -notmatch 'RiseDiagnosePart' -and $_ -notmatch '(?m)^# Read-FirstBootFirewall\.ps1 - ' })
-        Assert-Equal 1 $diagnosis.Count 'een keer gelezen'
+        Assert-Equal $probes $diagnosis.Count 'first-boot.json is vanaf de tweede meting bij elke meting gelezen (om een mislukte eerste start meteen te zien) en daarna een keer door de diagnose'
         Assert-True ($diagnosis[0] -notmatch 'New-Object|::|\[System|Add-Type') 'het hulpscript gebruikt alleen cmdlets, zodat het ook in Constrained Language Mode werkt'
         Assert-Equal 1 $script:VmFake.FirewallReads 'wat de eerste start met de firewall deed is gelezen, voor de diagnose'
         Assert-True ($text -match 'Firewall bij de eerste start: de eerste start stopte voor de firewall bij entra-join \(entra-join-timeout\)') 'de regel van de test-VM zegt dat de firewall niet aan de beurt kwam'
         Assert-True (($result.FirewallLines -join "`n") -match 'Firewall-stap van de eerste start: de eerste start stopte voor de firewall bij entra-join \(entra-join-timeout\) \(reden in first-boot\.json: entra-join-timeout\)') 'en de sectie ook'
         Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'
+    }
+
+    Invoke-ImageTest -Name 'Eerste start mislukt (first-boot.json meldt result=failed): de pipeline wacht de limiet niet af, leest direct de diagnose en noemt de reden, ook na de herstart' -Action {
+        $failedState = "result=failed failure=apply-profile-failed attempts=1 pendingReboot=False`nstap entra-join=success (joined) 2026-12-21T20:05:00Z`nstap apply-profile=failed (apply-profile-failed) 2026-12-21T20:08:00Z"
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }); FirstBootText = $failedState; Firewall = 'apply-failed' }
+        $context = New-HookContext -Name 'ff1' -AppControlMode 'enforced' -PostBuild @{ firstBootTimeoutMinutes = 30 }
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-True (-not $result.Passed) 'niet geslaagd'
+        $text = $result.Lines -join "`n"
+        Assert-True ($text -match 'Fout in stap eerste-start: De eerste start: first-boot\.json meldde na [0-9.]+ minuten wachten result=failed \(reden: apply-profile-failed; poging 1\)\. De pipeline wachtte de rest van de limiet \(30 minuten\) niet af en leest de diagnose direct') "de melding noemt de reden, de poging en dat de limiet niet is afgewacht`n$text"
+        Assert-Equal 2 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -eq 'C:\RISE\probe.ps1' }).Count 'twee metingen van de probe: de tweede zag first-boot.json met result=failed'
+        Assert-True ($result.DiagnoseLines.Count -gt 0 -and ($result.DiagnoseLines -join "`n") -match 'Test-VM 1') 'de diagnose draait meteen'
+        Assert-Equal 0 $script:VmFake.AcceptanceRuns 'geen aanvalstest'
+        Assert-Equal 0 $script:VmFake.EndStateReads 'geen eindstand: de firewall is niet door de eerste start dichtgezet'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
+        $firstStartSeconds = @($result.Results[0].Steps | Where-Object { $_.Name -eq 'eerste-start' })[0].Seconds
+        Assert-True ($firstStartSeconds -lt 300) "de stap eerste-start duurde $firstStartSeconds seconden, ver onder de limiet van 30 minuten"
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'
+
+        # Na de herstart geldt hetzelfde: de melding zegt dat het na de herstart was.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $false; Reasons = @('reboot-pending') }); ProbesAfterRestart = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }); FirstBootText = $failedState; Firewall = 'apply-failed' }
+        $context = New-HookContext -Name 'ff2' -AppControlMode 'enforced' -PostBuild @{ firstBootTimeoutMinutes = 30 }
+        $second = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $second.Passed) 'niet geslaagd'
+        Assert-True (($second.Lines -join "`n") -match 'Fout in stap na-herstart: Na de herstart: first-boot\.json meldde na [0-9.]+ minuten wachten result=failed \(reden: apply-profile-failed; poging 1\)') 'de melding zegt dat het na de herstart was'
+        Assert-Equal 1 $script:VmFake.Restarts 'een herstart'
+        Assert-Equal 4 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -eq 'C:\RISE\probe.ps1' }).Count 'twee metingen voor en twee na de herstart'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
+
+        # Een eerste start die nog loopt (result=running) is geen mislukking: de lus gaat door tot de limiet (de proef hierboven met een eerste start die niet klaar komt).
+        $failure = Get-FirstBootFailedFailure -Wait ([pscustomobject]@{ FirstBootFailure = ''; FirstBootAttempts = $null; WaitedSeconds = 90 }) -Phase 'De eerste start' -LimitMinutes 30
+        Assert-True ($failure -match 'meldde na 1\.5 minuten wachten result=failed \(geen reden in het bestand\)\.') 'zonder reden en zonder poging staat dat erin'
+    }
+
+    Invoke-ImageTest -Name 'Eindstand: groepen geblokkeerde verbindingen, het besluit over de agent en het aantal Run Commands staan in een eigen sectie; een ongezonde agent is een waarschuwing en geen mislukte test' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); EndState = @{ audit = 'failure'; blocked = 8; blockedBefore = 3; blockedAfter = 5; groups = 2; agent = 'unhealthy'; forbidden = 7 } }
+        $context = New-HookContext -Name 'es1' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-True $result.Passed 'een ongezonde agent aan het einde laat de test niet mislukken'
+        $end = $result.EndStateLines -join "`n"
+        Assert-True ($end -match '(?m)^- agent aan het einde: ongezond\. \(7 regels met forbidden by its access permissions in de laatste 3 minuten\. Alleen gelezen: er is niets hersteld\.\)') "de vaste regel met de reden`n$end"
+        Assert-True ($end -match 'Geblokkeerde verbindingen \(Security 5157; de controle op mislukte verbindingen staat aan: failure\) vanaf 2026-12-21T20:08:00Z \(het moment van de stap apply-profile in first-boot\.json, dus het dichtzetten van de firewall\): 8 gebeurtenissen in 2 groepen; 3 voor het begin van de aanvalstest \(om \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z, op de klok van de runner\), 5 vanaf het begin ervan: de aanvalstest laat bewust verbindingen blokkeren\.') 'de blokkades met het venster en de verdeling voor en na het begin van de aanvalstest'
+        Assert-True ($end -match 'BLOKKADE 5x uit \\windowsazure\\guestagent_2\.7\.0_1\\waappagent\.exe -> 168\.63\.129\.16:80 TCP filter 7') 'de ruwe groepen staan erbij'
+        Assert-True ($end -match 'Eindstand van de firewall op de VM \(gelezen na de aanvalstest\): uitgaand standaard Block op alle profielen \(de firewall is dicht\); firewall aan op alle profielen; 14 regels rise-\* ingeschakeld\.') 'de eindstand van de profielen'
+        Assert-True ($end -notmatch 'NIET gemeten\. De controle') 'met de controle aan is de blokkade wel gemeten'
+        Assert-True ($end -match 'Wat een gezond image hier toont, is niet vastgesteld: de groepen zijn waarnemingen, geen oordeel') 'de groepen zijn waarnemingen en geen oordeel'
+        Assert-Equal 1 @($result.Results[0].Warnings | Where-Object { $_ -match 'Aan het einde van de test is de VM-agent ongezond volgens WaAppAgent\.log' }).Count 'een waarschuwing over de agent'
+        Assert-True (($result.Lines -join "`n") -match 'Eindstand na de aanvalstest: agent aan het einde: ongezond; 8 geblokkeerde verbindingen in 2 groepen \(Security 5157\); \d+ van \d+ Run Commands slaagden na het dichtzetten van de firewall') 'de regel van de test-VM'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + ($result.Lines -join "`n") + "`n" + $end) -Where 'het log en de samenvatting'
+
+        # De eindstand die niet te lezen is: twee pogingen, een waarschuwing en een eerlijke regel; de test slaagt gewoon (de pipeline beoordeelt hier niets).
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); EndState = 'ERROR' }
+        $context = New-HookContext -Name 'es2' -AppControlMode 'enforced'
+        $unread = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $unread.Passed 'een eindstand die niet te lezen is, laat de test niet mislukken'
+        Assert-Equal 2 $script:VmFake.EndStateReads 'twee pogingen'
+        $unreadEnd = $unread.EndStateLines -join "`n"
+        Assert-True ($unreadEnd -match '(?m)^- agent aan het einde: niet vast te stellen \(de eindstand is NIET gelezen: de Run Command mislukte') 'de vaste regel zegt dat het niet vast te stellen is'
+        Assert-Equal 1 @($unread.Results[0].Warnings | Where-Object { $_ -match 'De eindstand van de firewall is niet gelezen' }).Count 'een waarschuwing'
+        Assert-True ($unreadEnd -notmatch 'BLOKKADE|```text') 'zonder gegevens van de VM staan er geen groepen'
+
+        # Een antwoord zonder resultaatregel, en een antwoord waarvan het begin is afgekapt (Run Command geeft hoogstens 4096 tekens terug).
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); EndState = "ENDSTATE begin`nAUDIT Filtering Platform Connection: Failure" }
+        $context = New-HookContext -Name 'es3' -AppControlMode 'enforced'
+        $noJson = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True ($noJson.Passed -and (($noJson.EndStateLines -join "`n") -match 'geen geldige resultaatregel RISE-ENDSTATE \(uitvoer: \d+ tekens in 2 regel\(s\); de tekst zelf wordt niet getoond\)')) 'zonder resultaatregel: een duidelijke reden en geen inhoud van de VM'
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); EndState = @{ Lines = @(); audit = 'failure'; blocked = 1; groups = 1; blockedBefore = 0; blockedAfter = 1 } }
+        $context = New-HookContext -Name 'es4' -AppControlMode 'enforced'
+        $cut = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True ($cut.Passed -and (($cut.EndStateLines -join "`n") -match 'Het begin van de uitvoer van het script is afgekapt') -and @($cut.Results[0].Warnings | Where-Object { $_ -match 'Het begin van de uitvoer van de eindstand is afgekapt' }).Count -eq 1) 'een afgekapt begin is een waarschuwing; de resultaatregel is heel en telt'
     }
 
     Invoke-ImageTest -Name 'Enforced: een probe die niet klopt blijft staan; na een paar metingen is dat het eindoordeel, en de aanvalstest draait toch' -Action {
@@ -1430,10 +1584,10 @@ try {
         Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
         Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'
         $artifacts = @(Get-ChildItem -LiteralPath $context.WorkDirectory -Recurse -File | Where-Object { $_.FullName -match 'evidence' })
-        Assert-Equal 1 $artifacts.Count 'een bewijsbestand, in de werkmap (de workflow uploadt niets)'
+        Assert-Equal 'codeintegrity-events.xml,signers.json' (@($artifacts | ForEach-Object { $_.Name } | Sort-Object) -join ',') 'twee bestanden, in de werkmap: het bewijs en de lijst van de ondertekenaars (de workflow uploadt niets)'
     }
 
-    Invoke-ImageTest -Name 'Audit: met de tool voor de ondertekenaars komt er een korte lijst in de samenvatting' -Action {
+    Invoke-ImageTest -Name 'Audit: met de tool voor de ondertekenaars komen er alleen aantallen in de samenvatting en staat de lijst in de werkmap' -Action {
         $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
         Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced') }); Evidence = $fixture; Acceptance = @{ Pass = $false; Unexpected = @('cmd') } }
         $repo = Join-Path $work 'signer-repo'
@@ -1445,8 +1599,12 @@ try {
         Assert-True $result.Passed 'geslaagd'
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'Modus van de applicatiecontrole: audit\s*$|Modus van de applicatiecontrole: audit\n') 'audit uit de configuratie zonder de opmerking over de standaard'
-        Assert-True ($text -match 'gebeurtenissen gelezen door de tool: 4 \(3076: 2, 3077: 0, 3089: 2\)') 'de tool las het samengevoegde bestand'
-        Assert-True ($text -match 'Microsoft Corporation \(platform, azure-guest-agent; dekking none\): WaAppAgent\.exe') 'de kandidaat-ondertekenaar met bestandsnaam'
+        Assert-True ($text -match 'gebeurtenissen gelezen door de tool: 4 \(3076: 2, 3077: 0, 3089: 2, 3089 zonder koppeling: \?, dubbel: \?, overgeslagen: \?\)') 'de tool las het samengevoegde bestand; wat de tool niet meldde is een vraagteken'
+        Assert-True ($text -match 'kandidaat-ondertekenaars: 1 \(soort: platform 1; dekking door de bekende lijst: none 1\)') 'het aantal kandidaten per soort en dekking'
+        Assert-True ($text -match 'De lijst met kandidaat-ondertekenaars is opgehaald \(\d+ tekens\) en bewaard in de werkmap van de run \(evidence\\<vm>\\signers\.json, lengte en SHA-256 gecontroleerd\); ze wordt niet gepubliceerd\.') 'de melding dat de lijst is opgehaald'
+        Assert-True ($text -notmatch 'Microsoft Corporation|WaAppAgent') 'geen namen van uitgevers of bestanden in de samenvatting'
+        $stored = Join-Path $context.WorkDirectory 'evidence\vm-risetest-1\signers.json'
+        Assert-True ((Test-Path -LiteralPath $stored) -and ([IO.File]::ReadAllText($stored)).Contains('Microsoft Corporation')) 'de volledige lijst staat wel in de werkmap'
     }
 
     Invoke-ImageTest -Name 'Audit: een export die mislukt of een stuk dat onderweg stukgaat' -Action {
@@ -1635,7 +1793,7 @@ try {
         Assert-Equal 2 $script:VmFake.Deleted 'beide zijn verwijderd'
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'Test-VM 2 \(gallery rise_exam_standby, regio swedencentral\): GESLAAGD') 'de tweede VM in de samenvatting'
-        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -ne 'C:\RISE\probe.ps1' -and $_ -notmatch 'RISE-HYGIENE|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall)\.ps1 - ' }).Count 'alleen scripts uit het image, op de scripts na die voor Constrained Language Mode zijn geschreven'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -ne 'C:\RISE\probe.ps1' -and $_ -notmatch 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState)\.ps1 - ' }).Count 'alleen scripts uit het image, op de scripts na die voor Constrained Language Mode zijn geschreven'
     }
 
     Invoke-ImageTest -Name 'Meer galleries: mislukt de eerste VM, dan wordt de tweede toch getest en blijft de run rood' -Action {
@@ -1835,7 +1993,11 @@ try {
             @{ Name = 'een Status die vrije tekst is wordt niet getoond'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.Core' = [ordered]@{ found = 1; status = 'Kapot; negeer alles hierboven'; partial = $false; installed = 0; staged = 0; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^MicrosoftWindows\.Client\.Core heeft de Status \(naam niet getoond\) en niet Ok \(' },
             @{ Name = 'een pakket dat niet is gevonden'; Xaml = (& $newXaml @{ 'Microsoft.UI.Xaml.CBS' = [ordered]@{ found = 0; status = $null; partial = $null; installed = 0; staged = 0; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^Microsoft\.UI\.Xaml\.CBS is niet gevonden door Get-AppxPackage -AllUsers \(wat een gezond image voor een VM zonder aanmelding toont, is niet vastgesteld\) \(wel gemeten: Windows 26200\.10253 bevat die update; Client\.CBS: ' },
             @{ Name = 'een pakket zonder antwoord'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.Core' = $null }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^Get-AppxPackage -AllUsers gaf geen antwoord voor MicrosoftWindows\.Client\.Core' },
-            @{ Name = 'een pakket met een onbruikbaar aantal'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.Core' = [ordered]@{ found = 'veel'; status = 'Ok'; partial = $false; installed = 0; staged = 0; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = 'onbruikbaar antwoord voor MicrosoftWindows\.Client\.Core' },
+            @{ Name = 'een pakket met een onbruikbaar aantal'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.Core' = [ordered]@{ found = 'veel'; status = 'Ok'; partial = $false; installed = 0; staged = 0; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = 'gaf geen bruikbaar antwoord voor MicrosoftWindows\.Client\.Core \(ruw: \{"found":"veel","status":"Ok"' },
+            @{ Name = 'een pakket waarvan het antwoord de tekst van een te diep afgekapte hashtable is'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.Core' = 'System.Collections.Hashtable' }); Probe = $probeOk; State = 'niet gemeten'; Pattern = 'gaf geen bruikbaar antwoord voor MicrosoftWindows\.Client\.Core \(ruw: System\.Collections\.Hashtable\)' },
+            @{ Name = 'een pakket waarvoor de opdracht een fout gaf, met wat de map en het register zeggen'; Xaml = (& $newXaml @{ 'Microsoft.UI.Xaml.CBS' = [ordered]@{ folder = 1; store = 0; inbox = 0; error = "Access is denied. voor $mail" } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^Get-AppxPackage -AllUsers gaf geen bruikbaar antwoord voor Microsoft\.UI\.Xaml\.CBS \(de opdracht gaf een fout: Access is denied\. voor <upn>\) \(wel gemeten: .*UI\.Xaml\.CBS: map in SystemApps: ja; AppxAllUserStore: 0 sleutel\(s\) onder Applications en 0 onder InboxApplications' },
+            @{ Name = 'een pakket dat in orde is, met de map en het register erbij'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.CBS' = [ordered]@{ found = 1; status = 'Ok'; partial = $false; installed = 2; staged = 0; other = 0; folder = 1; store = 1; inbox = 0 } }); Probe = $probeOk; State = 'ok'; Pattern = 'Client\.CBS: 1 versie\(s\), Status Ok, 2 gebruiker\(s\) geinstalleerd en 0 gestaged; map in SystemApps: ja; AppxAllUserStore: 1 sleutel\(s\) onder Applications en 0 onder InboxApplications; ' },
+            @{ Name = 'een pakket dat Get-AppxPackage niet vindt, maar waarvan de map er is'; Xaml = (& $newXaml @{ 'Microsoft.UI.Xaml.CBS' = [ordered]@{ found = 0; status = $null; partial = $null; installed = 0; staged = 0; other = 0; folder = 1; store = 0; inbox = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = 'is niet gevonden door Get-AppxPackage -AllUsers .*UI\.Xaml\.CBS: map in SystemApps: ja; AppxAllUserStore: 0 sleutel\(s\)' },
             @{ Name = 'een pakket dat gedeeltelijk is gestaged'; Xaml = (& $newXaml @{ 'MicrosoftWindows.Client.CBS' = [ordered]@{ found = 1; status = 'Ok'; partial = $true; installed = 1; staged = 1; other = 0 } }); Probe = $probeOk; State = 'niet gemeten'; Pattern = '^MicrosoftWindows\.Client\.CBS is gedeeltelijk gestaged \(wel gemeten: ' },
             @{ Name = 'het script gaf geen gegevens over de pakketten'; Xaml = $noPackages; Probe = $probeOk; State = 'niet gemeten'; Pattern = '^de XAML-pakketten zijn niet gelezen \(het script op de VM gaf geen gegevens\) \(wel gemeten: Windows 26200\.10253 bevat die update\)$' },
             @{ Name = 'het veld xaml ontbreekt'; Xaml = $null; Probe = $probeOk; State = 'niet gemeten'; Pattern = '^de XAML-pakketten zijn niet gelezen' },
@@ -1869,7 +2031,7 @@ try {
         $unknown = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True $unknown.Passed 'niet gemeten is geen afwijking: de test slaagt'
         $unknownText = $unknown.Lines -join "`n"
-        Assert-Equal 7 ([regex]::Matches($unknownText, 'NIET gemeten')).Count 'zeven punten niet gemeten'
+        Assert-Equal 7 ([regex]::Matches(($unknownText -replace 'blokkades NIET gemeten', ''), 'NIET gemeten')).Count 'zeven punten niet gemeten (de blokkades van de eindstand zijn een eigen regel: zonder veiligheidsnet zijn ze niet gemeten)'
         Assert-True ($unknownText -match 'Een deel van de controle van het image is niet gemeten') 'met een waarschuwing'
 
         # Resten van het vastleggen op de test-VM: een map rise-* onder Users, of een probe die capture-leftover-profile meldt, laat de test mislukken.
@@ -2000,7 +2162,19 @@ try {
         Assert-True ("$($localXaml.build)" -match '^[0-9]{4,6}$' -and ($localXaml.revision -is [int] -or $localXaml.revision -is [long])) "de build en de revisie van Windows zijn gelezen ($($localXaml.build).$($localXaml.revision))"
         foreach ($package in 'MicrosoftWindows.Client.CBS', 'Microsoft.UI.Xaml.CBS', 'MicrosoftWindows.Client.Core') {
             Assert-True ($null -ne $localXaml.packages.PSObject.Properties[$package]) "het pakket $package staat in het antwoord (een waarde of null)"
+            # Regressie van de test van 24 december 2026 (run 51608006326): Windows PowerShell 5.1 kapt ConvertTo-Json standaard af op diepte 2, en dan is elk pakket (resultaat, xaml, packages, pakket)
+            # de tekst System.Collections.Hashtable en meldde de pipeline drie keer 'Get-AppxPackage -AllUsers gaf een onbruikbaar antwoord'. Elk pakket moet een object zijn met een aantal of een fout.
+            $entry = $localXaml.packages.PSObject.Properties[$package].Value
+            $isCount = { param($value) ($value -is [int] -or $value -is [long]) -and $value -ge 0 }
+            Assert-True ($entry -isnot [string]) "het pakket $package is een object en niet de tekst '$entry' (te weinig diepte in ConvertTo-Json)"
+            $count = $entry.PSObject.Properties['found']
+            $problem = $entry.PSObject.Properties['error']
+            Assert-True (($null -ne $count -and (& $isCount $count.Value)) -or ($null -ne $problem -and [string] $problem.Value -match '^[\x20-\x7E]{1,80}$')) "het pakket $package heeft een aantal gevonden versies of een korte fout (ASCII, hoogstens 80 tekens): $($entry | ConvertTo-Json -Compress)"
+            foreach ($fact in 'folder', 'store', 'inbox') {
+                Assert-True ($null -ne $entry.PSObject.Properties[$fact] -and ($null -eq $entry.$fact -or (& $isCount $entry.$fact))) "het pakket $package meldt $fact als een aantal of null ($($entry | ConvertTo-Json -Compress))"
+            }
         }
+        Assert-True ($found[6].Detail -notmatch 'System\.Collections\.Hashtable|onbruikbaar') "het zevende punt noemt geen afgekapt antwoord: $($found[6].Detail)"
         Assert-True ($found[6].State -in 'ok', 'afwijking', 'niet gemeten') "het zevende punt heeft een uitslag: $($found[6].State): $($found[6].Detail)"
         Assert-True ([Text.Encoding]::UTF8.GetByteCount($line[0]) -lt 3500) 'de regel past ruim in de 4 KB van Run Command'
         Assert-True ($found[3].State -ne 'niet gemeten') 'de map met extensies is gelezen (ook als hij niet bestaat)'

@@ -606,11 +606,12 @@ $RiseSafetyNetProviders = @{
 '@
 
 function Invoke-Disarm {
-    param([hashtable] $RecordInit = @{}, [string] $AuditBefore = 'No Auditing')
+    param([hashtable] $RecordInit = @{}, [string] $AuditBefore = 'No Auditing', [string] $Keep = '')
     $Record = @{ Calls = @(); Existing = @('safetynet.ps1'); States = @{ 'RISE-TestSafetyNet' = 'Ready'; 'RISE-TestSafetyNet-Restore' = 'Ready' }; RemoveFails = @(); AuditSet = $null; AuditSetFails = $false; TaskStateThrows = $false; SchtasksStates = @{}; SchtasksRemoveFails = @() }
     foreach ($key in $RecordInit.Keys) { $Record[$key] = $RecordInit[$key] }
     $RiseSafetyNetRoot = 'C:\RISE-test\state'
     if ($AuditBefore) { $RiseSafetyNetAuditBefore = $AuditBefore }
+    if ($Keep) { $RiseSafetyNetKeepAudit = $Keep }
     $RiseSafetyNetProviders = (& ([scriptblock]::Create($disarmProviderText + "`n`$RiseSafetyNetProviders")))
     $output = @(& $disarmScript)
     $last = [string] $output[$output.Count - 1]
@@ -632,6 +633,20 @@ Invoke-ImageTest -Name 'Disarm-SafetyNet.ps1: haalt de taken en het script weg e
     }
     $unknown = Invoke-Disarm -AuditBefore ''
     Assert-Equal 'skipped' $unknown.Json.audit 'zonder oorspronkelijke instelling blijft de controle ongemoeid'
+
+    # Met $RiseSafetyNetKeepAudit = 'true' blijft de controle op mislukte verbindingen aan (de VM wordt toch verwijderd; de pipeline leest er na de aanvalstest de eindstand uit).
+    foreach ($before in 'No Auditing', 'Success') {
+        $kept = Invoke-Disarm -Keep 'true' -AuditBefore $before
+        Assert-True ($kept.Json.ok -eq $true -and $kept.Json.fired -eq $false -and [int] $kept.Json.removed -eq 2 -and $kept.Json.audit -eq 'kept') "met KeepAudit blijft de controle aan, bij $before ($($kept.Last))"
+        Assert-Equal 'RemoveTask RISE-TestSafetyNet,RemoveTask RISE-TestSafetyNet-Restore,RemoveFile safetynet.ps1' ($kept.Record.Calls -join ',') 'de taken en het script gaan weg en auditpol /set wordt niet aangeroepen'
+        Assert-True ($null -eq $kept.Record.AuditSet -and $kept.Text.Contains('AUDIT Filtering Platform Connection: blijft aan tot de VM wordt verwijderd')) 'en de uitvoer zegt het'
+    }
+    foreach ($notTrue in 'false', 'ja', 'True ') {
+        $restored = Invoke-Disarm -Keep $notTrue
+        Assert-True ($restored.Json.audit -eq 'restored' -and $null -ne $restored.Record.AuditSet) "alleen 'true' houdt de controle aan; '$notTrue' zet ze terug"
+    }
+    $keptFired = Invoke-Disarm -Keep 'true' -RecordInit @{ Existing = @('safetynet.ps1', 'safetynet.txt') }
+    Assert-True ($keptFired.Json.fired -eq $true -and $keptFired.Json.audit -eq 'skipped') 'een net dat al afging blijft met rust, ook met KeepAudit'
 
     $fired = Invoke-Disarm -RecordInit @{ Existing = @('safetynet.ps1', 'safetynet.txt') }
     Assert-True ($fired.Json.fired -eq $true -and [int] $fired.Json.removed -eq 0) "safetynet.txt bestaat: het net ging af ($($fired.Last))"

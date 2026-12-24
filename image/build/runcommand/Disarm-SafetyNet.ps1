@@ -4,14 +4,18 @@
 #   - meldt fired=true als het net al afging of nu draait: safetynet.txt bestaat of de taak RISE-TestSafetyNet staat op Running. Dan verandert het niets meer, want
 #     het bestand is wat de pipeline wil lezen;
 #   - anders haalt het de taken RISE-TestSafetyNet en RISE-TestSafetyNet-Restore weg, verwijdert safetynet.ps1 en zet de controle op mislukte verbindingen
-#     terug naar wat hij was ($RiseSafetyNetAuditBefore: Success, Failure, Success and Failure of No Auditing; de pipeline kreeg de waarde van Install-SafetyNet.ps1).
-# De laatste regel is RISE-SAFETYNET {"ok":true,"action":"disarm","fired":false,"removed":2,"audit":"restored|unchanged|failed|skipped"}. Het script gebruikt alleen
+#     terug naar wat hij was ($RiseSafetyNetAuditBefore: Success, Failure, Success and Failure of No Auditing; de pipeline kreeg de waarde van Install-SafetyNet.ps1),
+#     tenzij de pipeline $RiseSafetyNetKeepAudit op 'true' zet: dan blijft de controle aan (de VM wordt toch verwijderd) en leest de pipeline er na de aanvalstest
+#     de geblokkeerde verbindingen van de eindstand uit (Read-EndState.ps1).
+# De laatste regel is RISE-SAFETYNET {"ok":true,"action":"disarm","fired":false,"removed":2,"audit":"restored|unchanged|kept|failed|skipped"}. Het script gebruikt alleen
 # cmdlets en gewone operators (Constrained Language Mode). De tests zetten $RiseSafetyNetRoot, $RiseSafetyNetTaskName en $RiseSafetyNetProviders.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
 $auditBefore = ''
 if (Test-Path variable:RiseSafetyNetAuditBefore) { $auditBefore = [string] $RiseSafetyNetAuditBefore }
+$keepAudit = $false
+if (Test-Path variable:RiseSafetyNetKeepAudit) { $keepAudit = (([string] $RiseSafetyNetKeepAudit) -eq 'true') }
 $root = 'C:\RISE\state'
 if (Test-Path variable:RiseSafetyNetRoot) { $root = [string] $RiseSafetyNetRoot }
 $mainName = 'RISE-TestSafetyNet'
@@ -127,9 +131,13 @@ if ($scriptFile.Ok -and $scriptFile.Value) {
     if ($deleted.Ok) { Write-Output 'SCRIPT safetynet.ps1: verwijderd' } else { Write-Output ('SCRIPT safetynet.ps1: niet te verwijderen (' + $deleted.Error + ')') }
 }
 
-# De controle op mislukte verbindingen terug naar wat hij was. Alleen als de installatie hem veranderde: bij No Auditing of Success.
+# De controle op mislukte verbindingen terug naar wat hij was. Alleen als de installatie hem veranderde: bij No Auditing of Success. Met $RiseSafetyNetKeepAudit blijft hij aan.
 $audit = 'unchanged'
-if (($auditBefore -eq 'No Auditing') -or ($auditBefore -eq 'Success')) {
+if ($keepAudit) {
+    $audit = 'kept'
+    Write-Output ('AUDIT ' + $subcategory + ': blijft aan tot de VM wordt verwijderd (de pipeline leest er na de aanvalstest de eindstand uit)')
+}
+elseif (($auditBefore -eq 'No Auditing') -or ($auditBefore -eq 'Success')) {
     $keepSuccess = ($auditBefore -eq 'Success')
     $reset = Get-Data -Name 'AuditSet' -Arguments @($keepSuccess, $false)
     if ($reset.Ok) { $audit = 'restored'; Write-Output ('AUDIT ' + $subcategory + ': teruggezet naar ' + $auditBefore) }
