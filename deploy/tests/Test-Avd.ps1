@@ -344,7 +344,10 @@ function global:az {
                 $bootloader = if ($vm -in @($fake.Scenario.ServicesDown)) { 'Stopped' } else { 'Running' }
                 $facts = "rise.boottime=$epoch`nrise.uptime=60`nrise.bootloader=$bootloader`nrise.rdagent=Running`n" +
                     "rise.termservice=Running`nrise.guestagent=Running`nrise.registered=1`nrise.aadjoined=YES`n" +
-                    "rise.agenterrors=0`nrise.lasterrorid=0`nrise.egresslogin=True`nrise.egresscatalog=True`n"
+                    "rise.agenterrors=0`nrise.lasterrorid=0`nrise.egresslogin=True`nrise.egresscatalog=True`n" +
+                    "rise.fwdrops=0`nrise.fwaudit=failure`nrise.bootstart=delayed`nrise.evgateway=0`nrise.evsocket=0`nrise.evbroker=2`n" +
+                    "rise.svctimeouts=0`nrise.urltool=ran`nrise.urllines=6`nrise.urlgood=4`nrise.urlbad=2`nrise.urlunknown=0`n" +
+                    "rise.urlbada=gcs.prod.monitoring.core.windows.net`nrise.urlbadb=azkms.core.windows.net`n"
                 & $send @{ properties = @{ instanceView = @{ executionState = 'Succeeded'; exitCode = 0; output = $facts } } }
                 return
             }
@@ -432,7 +435,15 @@ function global:az {
                             $status = 'Available'
                         }
                         if ($vm -in @($fake.Scenario.ChecksFailAfterRestart)) {
-                            $checks = @(@{ healthCheckName = 'UrlsAccessibleCheck'; healthCheckResult = 'HealthCheckFailed' })
+                            $checks = @(@{
+                                healthCheckName = 'UrlsAccessibleCheck'
+                                healthCheckResult = 'HealthCheckFailed'
+                                additionalFailureDetails = @{
+                                    errorCode = 12007
+                                    message = 'Cannot reach https://RDGateway-g-eu-r0.wvd.microsoft.com and gcs.prod.monitoring.core.windows.net:443 for contoso.onmicrosoft.com on C:\secret\x or rise-vm-01.'
+                                    lastHealthCheckDateTime = $item.Restarted.AddSeconds(40).ToString('o')
+                                }
+                            })
                         }
                     }
                     $value += @{
@@ -443,6 +454,8 @@ function global:az {
                             status = $status
                             lastHeartBeat = $heartbeat.ToString('o')
                             allowNewSession = $item.AllowNewSession
+                            agentVersion = '1.0.9999.1200'
+                            updateState = 'Succeeded'
                             sessionHostHealthCheckResults = $checks
                         }
                     }
@@ -705,22 +718,36 @@ Invoke-RiseTest -Name 'AVD: session hosts worden gekoppeld op resource-ID of com
             properties = [pscustomobject]@{
                 resourceId = $vmId.ToUpperInvariant(); status = 'NeedsAssistance'; allowNewSession = $true
                 lastHeartBeat = '2026-12-24T20:00:00.0000000Z'
+                agentVersion = '1.0.9999.1200'; updateState = 'Succeeded'
                 sessionHostHealthCheckResults = @(
                     [pscustomobject]@{ healthCheckName = 'DomainJoinedCheck'; healthCheckResult = 'HealthCheckSucceeded' },
-                    [pscustomobject]@{ healthCheckName = 'UrlsAccessibleCheck'; healthCheckResult = 'HealthCheckFailed' },
+                    [pscustomobject]@{
+                        healthCheckName = 'UrlsAccessibleCheck'; healthCheckResult = 'HealthCheckFailed'
+                        additionalFailureDetails = [pscustomobject]@{
+                            errorCode = -2147012889
+                            message = 'Not reachable: https://RDGateway-g-eu-r0.wvd.microsoft.com:443, gcs.prod.monitoring.core.windows.net, a.b.contoso.onmicrosoft.com, rise-vm-01, 10.1.2.3, 1.0.9999.1200 and a.microsoft.com.evil.example'
+                            lastHealthCheckDateTime = '2026-12-24T20:01:30.0000000Z'
+                        }
+                    },
                     [pscustomobject]@{ healthCheckName = 'Naam met spaties/en tekens'; healthCheckResult = 'HealthCheckFailed' }
                 )
             }
         },
         [pscustomobject]@{
             id = '/x/2'; name = 'pool/rp616492-02.contoso.com'
-            properties = [pscustomobject]@{ status = 'Ongeldig/ding'; lastHeartBeat = 'geen datum' }
+            properties = [pscustomobject]@{ status = 'Ongeldig/ding'; lastHeartBeat = 'geen datum'; agentVersion = 'x;rm -rf'; updateState = 'Een ding' }
         }
     )
     $states = @(Get-ProofAvdHostStates -SessionHosts $sessionHosts -Hosts $hosts)
     Assert-Equal 3 $states.Count 'een uitkomst per host'
     Assert-True -Condition ($states[0].Found -and $states[0].Status -eq 'NeedsAssistance') -Message 'gekoppeld op resource-ID, hoofdletters tellen niet'
     Assert-Equal 'UrlsAccessibleCheck' ($states[0].FailedChecks -join ',') 'alleen een veilige naam van een mislukte controle'
+    Assert-Equal 'UrlsAccessibleCheck (code -2147012889): rdgateway-g-eu-r0.wvd.microsoft.com, gcs.prod.monitoring.core.windows.net' ($states[0].FailedDetails -join ';') `
+        'van een mislukte controle gaan de code en alleen de adressen van Microsoft-diensten mee, geen tenant, geen VM-naam, geen IP-adres'
+    Assert-Equal ([datetime]::SpecifyKind([datetime] '2026-12-24T20:01:30', 'Utc')) $states[0].FailedCheckedUtc 'het tijdstip van de laatste controle'
+    Assert-True -Condition ($states[0].AgentVersion -eq '1.0.9999.1200' -and $states[0].UpdateState -eq 'Succeeded') -Message 'agentversie en updatestatus'
+    Assert-True -Condition ($states[1].AgentVersion -eq '' -and $states[1].UpdateState -eq '' -and $null -eq $states[1].FailedCheckedUtc -and $states[1].FailedDetails.Count -eq 0) `
+        -Message 'een vreemde versie of updatestatus wordt onschadelijk'
     Assert-Equal ([datetime]::SpecifyKind([datetime] '2026-12-24T20:00:00', 'Utc')) $states[0].Heartbeat 'de hartslag in UTC'
     Assert-Equal '/x/1' $states[0].Id 'het ID van de session host'
     Assert-True -Condition ($states[1].Found -and $states[1].Status -eq 'onbekend' -and $null -eq $states[1].Heartbeat) `
@@ -832,7 +859,7 @@ Invoke-RiseTest -Name 'AVD: een host die faalt, houdt de andere niet tegen en la
         @{ Scenario = @{ AgentFails = @('riseproof-04') }; Vm = 'riseproof-04'; Failure = 'agent: AgentInstallFailed'; Joined = 'YES' },
         @{ Scenario = @{ NeverAvailable = @('riseproof-02') }; Vm = 'riseproof-02'; Failure = 'registratie: niet Available binnen de tijd'; Joined = 'YES' },
         @{ Scenario = @{ NoNewHeartbeat = @('riseproof-03') }; Vm = 'riseproof-03'; Failure = 'herstart: geen hartslag na het opstarten (de laatste was * s vóór het opstarten)'; Joined = 'YES' },
-        @{ Scenario = @{ ChecksFailAfterRestart = @('riseproof-04') }; Vm = 'riseproof-04'; Failure = 'herstart: gezondheidscontrole mislukt: UrlsAccessibleCheck'; Joined = 'YES' },
+        @{ Scenario = @{ ChecksFailAfterRestart = @('riseproof-04') }; Vm = 'riseproof-04'; Failure = 'herstart: gezondheidscontrole mislukt: UrlsAccessibleCheck (code 12007): rdgateway-g-eu-r0.wvd.microsoft.com, gcs.prod.monitoring.core.windows.net (laatst gecontroleerd 4[01] s na het opstarten)'; Joined = 'YES' },
         @{ Scenario = @{ NoRebootHosts = @('riseproof-02') }; Vm = 'riseproof-02'; Failure = 'herstart: de VM is niet opnieuw opgestart na het verzoek'; Joined = 'YES' },
         @{ Scenario = @{ GuestUnreachable = @('riseproof-03') }; Vm = 'riseproof-03'; Failure = 'herstart: de VM antwoordt niet na de herstart'; Joined = 'YES' }
     )
@@ -988,13 +1015,15 @@ Invoke-RiseTest -Name 'AVD: de starttijd uit het gastscript wordt alleen geloofd
     Assert-True -Condition ($text -match "Name 'IsRegistered'" -and $text -notmatch "(?i)Get-ItemProperty[^\r\n]*RDInfraAgent'\s*\)?\s*$") `
         -Message 'uit het register wordt alleen IsRegistered gelezen'
     $facts = @([regex]::Matches($text, "Write-Fact -Name '(?<name>[a-z]+)'") | ForEach-Object { $_.Groups['name'].Value } | Sort-Object -Unique)
-    Assert-Equal 'aadjoined,agenterrors,bootloader,boottime,egresscatalog,egresslogin,fwdrops,guestagent,lasterrorid,rdagent,registered,termservice,uptime' ($facts -join ',') `
+    Assert-Equal 'aadjoined,agenterrors,bootloader,bootstart,boottime,egresscatalog,egresslogin,evbroker,evgateway,evsocket,fwaudit,fwdrops,guestagent,lasterrorid,rdagent,registered,svctimeouts,termservice,uptime,urlbad,urlgood,urllines,urltool,urlunknown' ($facts -join ',') `
         'de feiten die het meetscript meldt'
-    foreach ($fact in @($facts) + @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope')) {
+    foreach ($fact in @($facts) + @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope', 'urlbada', 'urlbadb', 'urlbadc', 'urlbadd')) {
         Assert-True -Condition (ConvertFrom-ProofAvdFacts -Output "rise.$fact=True").ContainsKey($fact) -Message "de proef leest het feit $fact"
     }
     Assert-True -Condition ($text -match 'fwdropa' -and $text -notmatch '(?i)DestAddress|SourceAddress|\bIpAddress\b') `
         -Message 'van geblokkeerde verbindingen gaan alleen programmanaam en poort mee, nooit een adres'
+    Assert-True -Condition ($text -match 'WaitForExit\(45000\)' -and $text -match 'WVDAgentUrlTool\.exe') `
+        -Message 'de adrestool van de agent draait hoogstens 45 seconden en alleen zijn uitkomst gaat mee'
 }
 
 Invoke-RiseTest -Name 'AVD: een REST-aanroep probeert alleen opnieuw bij een tijdelijke fout en ruimt zijn bodybestand op' -Action {
@@ -1124,8 +1153,10 @@ Invoke-RiseTest -Name 'AVD: de samenvatting toont de keten en wat niet bewezen i
         -Message 'het AVD-deel staat in de samenvatting'
     Assert-True -Condition ($markdown -match 'rp616492-02' -and $markdown -match 'UrlsAccessibleCheck' -and $markdown -match 'Achtergebleven in Microsoft Entra') `
         -Message 'de hosts, de mislukte controle en de achtergebleven apparaten staan erin'
-    Assert-True -Condition ($markdown -match 'Gemeten in de VM na de herstart' -and $markdown -match 'rp616492-02: .*BootLoader Running; RdAgent Running; TermService Running; VM-agent Running; geregistreerd 1; Entra-join YES; agentfouten in het logboek \(laatste uur\) 0; uitgaand: login True, catalogus True; VM: ProvisioningState/succeeded, PowerState/running; VM-agent: Ready 2\.7\.41491\.1124\.') `
-        -Message 'wat de VM van zichzelf zegt en wat Azure van de VM zegt, staat bij de mislukte host'
+    Assert-True -Condition ($markdown -match 'Gemeten in de VM na de herstart' -and $markdown -match 'rp616492-02: .*BootLoader Running; RdAgent Running; TermService Running; VM-agent Running; geregistreerd 1; Entra-join YES; agentfouten in het logboek \(laatste uur\) 0; uitgaand: login True, catalogus True; ') `
+        -Message 'wat de VM van zichzelf zegt, staat bij de mislukte host'
+    Assert-True -Condition ($markdown -match 'uitgaand: login True, catalogus True; firewall hield niets tegen \(de registratie van tegengehouden verbindingen staat aan\); boot loader start: delayed; agentmelding sinds het opstarten: fout bij broker of registratie \(3277\), 2x; adrestool van de agent: 4 bereikbaar, 2 niet bereikbaar \(gcs\.prod\.monitoring\.core\.windows\.net, azkms\.core\.windows\.net\); agentversie 1\.0\.9999\.1200 \(bijwerken: Succeeded\); VM: ProvisioningState/succeeded, PowerState/running; VM-agent: Ready 2\.7\.41491\.1124\.') `
+        -Message 'de uitkomst van de firewall, de boot loader, de agentmeldingen, de adrestool en de agentversie staan erbij, en wat Azure van de VM zegt'
     Assert-True -Condition ($markdown -match 'Niet getoond door deze proef: inloggen door een student') -Message 'wat niet bewezen is, staat erbij'
     Assert-True -Condition ($markdown -notlike "*$script:Token*" -and $markdown -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}' -and $markdown -notmatch 'subscriptions/') `
         -Message 'geen token en geen ID in de samenvatting'

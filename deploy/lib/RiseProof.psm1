@@ -883,6 +883,8 @@ function Format-ProofAvdLines {
         $lines.Add('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
         foreach ($item in $hosts) {
             $checks = @(Get-ProofValue -InputObject $item -Name 'FailedChecks' -Default @())
+            $checkDetails = @(Get-ProofValue -InputObject $item -Name 'FailedDetails' -Default @())
+            $checksText = $(if ($checkDetails.Count -gt 0) { $checkDetails -join '; ' } elseif ($checks.Count -gt 0) { $checks -join ', ' } else { '-' })
             $drained = if ([bool] (Get-ProofValue -InputObject $item -Name 'Drained' -Default $false)) { 'ja' } else { 'nee' }
             $lines.Add(
                 '| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} | {9} | {10} | {11} | {12} | {13} | {14} |' -f @(
@@ -899,7 +901,7 @@ function Format-ProofAvdLines {
                     (Format-ProofSeconds -Seconds (Get-ProofValue -InputObject $item -Name 'RestartSeconds')),
                     (Get-ProofValue -InputObject $item -Name 'StatusAfterRestart' -Default '-'),
                     $drained,
-                    $(if ($checks.Count -gt 0) { $checks -join ', ' } else { '-' }),
+                    $checksText,
                     $(if ([string] (Get-ProofValue -InputObject $item -Name 'Failure' -Default '')) { Get-ProofValue -InputObject $item -Name 'Failure' } else { '-' })))
         }
         $lines.Add('')
@@ -942,14 +944,67 @@ function Format-ProofAvdLines {
                 if ($guest.Contains('egresslogin') -and $guest.Contains('egresscatalog')) {
                     $parts.Add("uitgaand: login $($guest['egresslogin']), catalogus $($guest['egresscatalog'])")
                 }
-                if ($guest.Contains('fwdrops') -and $guest['fwdrops'] -ne '0') {
-                    $top = @(
-                        @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope') |
-                            Where-Object { $guest.Contains($_) } |
-                            ForEach-Object { $guest[$_] }
-                    )
-                    $parts.Add("firewall hield $($guest['fwdrops']) verbinding(en) tegen (programma-poort-aantal): $($top -join ', ')")
+                if ($guest.Contains('fwdrops')) {
+                    if ($guest['fwdrops'] -ne '0') {
+                        $top = @(
+                            @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope') |
+                                Where-Object { $guest.Contains($_) } |
+                                ForEach-Object { $guest[$_] }
+                        )
+                        $parts.Add("firewall hield $($guest['fwdrops']) verbinding(en) tegen (programma-poort-aantal): $($top -join ', ')")
+                    }
+                    elseif ($guest.Contains('fwaudit')) {
+                        $parts.Add($(switch ($guest['fwaudit']) {
+                            'failure' { 'firewall hield niets tegen (de registratie van tegengehouden verbindingen staat aan)' }
+                            'none' { 'firewall: de registratie van tegengehouden verbindingen staat uit, een tegengehouden verbinding blijft onzichtbaar' }
+                            default { 'firewall: of tegengehouden verbindingen worden geregistreerd is onbekend' }
+                        }))
+                    }
                 }
+                if ($guest.Contains('bootstart') -and $guest['bootstart'] -ne 'unknown') {
+                    $parts.Add("boot loader start: $($guest['bootstart'])")
+                }
+                foreach ($pair in @(
+                    @('evgateway', 'adres van de gateway onbereikbaar (3703)'),
+                    @('evsocket', 'adressen voor de websocket onbereikbaar (3019)'),
+                    @('evbroker', 'fout bij broker of registratie (3277)'))) {
+                    if ($guest.Contains($pair[0]) -and $guest[$pair[0]] -notin @('0', 'unknown')) {
+                        $parts.Add("agentmelding sinds het opstarten: $($pair[1]), $($guest[$pair[0]])x")
+                    }
+                }
+                if ($guest.Contains('svctimeouts') -and $guest['svctimeouts'] -notin @('0', 'unknown')) {
+                    $parts.Add("start-timeouts van de boot loader sinds het opstarten: $($guest['svctimeouts'])")
+                }
+                if ($guest.Contains('urltool')) {
+                    $parts.Add($(switch ($guest['urltool']) {
+                        'ran' {
+                            $urlText = "adrestool van de agent: $($guest['urlgood']) bereikbaar, $($guest['urlbad']) niet bereikbaar"
+                            $unreachable = @(
+                                @('urlbada', 'urlbadb', 'urlbadc', 'urlbadd') |
+                                    Where-Object { $guest.Contains($_) } |
+                                    ForEach-Object { $guest[$_] }
+                            )
+                            if ($unreachable.Count -gt 0) {
+                                $urlText += " ($($unreachable -join ', '))"
+                            }
+                            if ($guest.Contains('urlunknown') -and $guest['urlunknown'] -ne '0') {
+                                $urlText += ", $($guest['urlunknown']) zonder duidelijke uitkomst"
+                            }
+                            if ($guest['urlgood'] -eq '0' -and $guest['urlbad'] -eq '0' -and $guest['urlunknown'] -eq '0') {
+                                $urlText += " (de uitvoer had $($guest['urllines']) regels en liet zich niet lezen)"
+                            }
+                            $urlText
+                        }
+                        'timeout' { 'adrestool van de agent: geen antwoord binnen 45 s' }
+                        'error' { 'adrestool van de agent: gaf een fout' }
+                        default { 'adrestool van de agent: niet gevonden in de VM' }
+                    }))
+                }
+            }
+            $agentVersion = [string] (Get-ProofValue -InputObject $item -Name 'AgentVersion' -Default '')
+            if ($agentVersion) {
+                $updateState = [string] (Get-ProofValue -InputObject $item -Name 'UpdateState' -Default '')
+                $parts.Add("agentversie $agentVersion" + $(if ($updateState) { " (bijwerken: $updateState)" } else { '' }))
             }
             $diagnosis = [string] (Get-ProofValue -InputObject $item -Name 'Diagnosis' -Default '')
             if ($diagnosis) {

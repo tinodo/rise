@@ -1,7 +1,8 @@
 # Runs inside a Windows 11 VM, as SYSTEM, through a managed Run Command of proof P-16, after the VM was
 # restarted. It answers two questions with facts: did the VM really start again (boot time), and what
-# do the AVD services and the outbound connections look like. It reads, it changes nothing, and it
-# prints nothing but the facts at the end of this file: the pipeline reads those lines and nothing else.
+# do the AVD services and the outbound connections look like. It reads, it changes nothing (the URL
+# tool of the agent only tests outbound connections), and it prints nothing but the facts at the end
+# of this file: the pipeline reads those lines and nothing else.
 # It never reads the registration token: it asks the registry only whether the agent is registered.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -52,6 +53,124 @@ function Test-Tcp443 {
     }
 }
 
+function Get-EventCountFact {
+    param(
+        [Parameter(Mandatory)]
+        [string] $LogName,
+
+        [Parameter(Mandatory)]
+        [int[]] $Id,
+
+        [Parameter(Mandatory)]
+        [datetime] $Since,
+
+        [string[]] $Provider = @(),
+
+        [string] $MessagePattern = ''
+    )
+
+    # How many events with these ids the log holds since a moment, optionally from named providers and
+    # with a pattern in the text. Only the number leaves this function.
+    try {
+        $filter = @{ LogName = $LogName; Id = $Id; StartTime = $Since }
+        if ($Provider.Count -gt 0) {
+            $filter['ProviderName'] = $Provider
+        }
+        $found = @(Get-WinEvent -FilterHashtable $filter -MaxEvents 500 -ErrorAction SilentlyContinue)
+        if ($MessagePattern) {
+            $found = @($found | Where-Object { $_.Message -match $MessagePattern })
+        }
+        return [string] $found.Count
+    }
+    catch {
+        return 'unknown'
+    }
+}
+
+function Invoke-UrlTool {
+    # Runs the URL tool that comes with the AVD agent, for at most 45 seconds, and keeps only how many
+    # entries it could and could not reach, and the names of the Microsoft services of the unreachable
+    # ones (at most four). The rest of what the tool prints is dropped.
+    $result = @{ State = 'missing'; Good = 0; Unknown = 0; Bad = @(); BadCount = 0; Lines = 0 }
+    try {
+        $tools = @(
+            Get-ChildItem -Path (Join-Path $env:ProgramFiles 'Microsoft RDInfra') -Filter 'WVDAgentUrlTool.exe' -Recurse -ErrorAction SilentlyContinue |
+                Sort-Object -Property FullName -Descending
+        )
+        if ($tools.Count -eq 0) {
+            return $result
+        }
+        $tool = $tools[0]
+        $info = [System.Diagnostics.ProcessStartInfo]::new($tool.FullName)
+        $info.WorkingDirectory = $tool.DirectoryName
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $process = [System.Diagnostics.Process]::Start($info)
+        $process.StandardInput.Close()
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $failure = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(45000)) {
+            $process.Kill()
+            $result.State = 'timeout'
+            return $result
+        }
+        if (-not ($output.Wait(5000) -and $failure.Wait(5000))) {
+            $result.State = 'error'
+            return $result
+        }
+        $result.State = 'ran'
+        $hostPattern = '(?i)(?<![A-Za-z0-9.-])[a-z0-9][a-z0-9-]{0,40}(?:\.[a-z0-9][a-z0-9-]{0,40}){1,5}(?![A-Za-z0-9-])'
+        $knownDomain = '\.(?:microsoft\.com|windows\.net|azureedge\.net|microsoftonline\.com|azure\.com|azure\.net|windowsazure\.com|digicert\.com|windowsupdate\.com|msftconnecttest\.com|msocsp\.com|msauth\.net|live\.com|office\.com|windows\.com|trafficmanager\.net)$'
+        $notReached = '(?i)not\s+accessible|inaccessible|not\s+reachable|unreachable|cannot|can''t|unable|fail|block|denied|error|time(?:d)?\s*out'
+        $reached = '(?i)accessible|reachable|success|passed|\bok\b'
+        $section = 'unknown'
+        foreach ($line in @(([string] $output.Result + "`n" + [string] $failure.Result) -split "`r?`n")) {
+            if ([string]::IsNullOrWhiteSpace($line)) {
+                continue
+            }
+            $result.Lines++
+            $names = @(
+                [regex]::Matches($line, $hostPattern) |
+                    ForEach-Object { $_.Value.ToLowerInvariant() } |
+                    Where-Object { $_.Length -le 60 -and $_ -match $knownDomain }
+            )
+            $outcome = $(if ($line -match $notReached) { 'bad' } elseif ($line -match $reached) { 'good' } else { '' })
+            if ($names.Count -eq 0) {
+                if ($outcome) {
+                    $section = $outcome
+                }
+                continue
+            }
+            if (-not $outcome) {
+                $outcome = $section
+            }
+            foreach ($name in $names) {
+                if ($outcome -eq 'bad') {
+                    $result.BadCount++
+                    if (@($result.Bad).Count -lt 4 -and $result.Bad -notcontains $name) {
+                        $result.Bad = @($result.Bad) + $name
+                    }
+                }
+                elseif ($outcome -eq 'good') {
+                    $result.Good++
+                }
+                else {
+                    $result.Unknown++
+                }
+            }
+        }
+        return $result
+    }
+    catch {
+        $result.State = 'error'
+        return $result
+    }
+}
+
+$boot = $null
 try {
     $system = Get-CimInstance -ClassName Win32_OperatingSystem
     $boot = $system.LastBootUpTime.ToUniversalTime()
@@ -152,5 +271,64 @@ $position = 0
 foreach ($entry in @($counted.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 5)) {
     Write-Fact -Name $names[$position] -Value ("{0}-{1}" -f $entry.Key, $entry.Value)
     $position++
+}
+
+# Whether the firewall writes down what it drops at all (the audit setting 'Filtering Platform
+# Connection'): without it a count of 0 above means nothing. The id is the same in every language.
+$audit = 'unknown'
+try {
+    $policy = & "$env:SystemRoot\System32\auditpol.exe" /get '/subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}' /r 2>&1 | Out-String
+    $audit = $(if ($policy -match '(?i)failure') { 'failure' } elseif ($policy -match '(?i)no auditing') { 'none' } else { 'unknown' })
+}
+catch {
+    $audit = 'unknown'
+}
+Write-Fact -Name 'fwaudit' -Value $audit
+
+# How the boot loader starts, and what the log says since the start of this boot about the agent
+# (3703: gateway address not reachable, 3019: web socket addresses not reachable, 3277: broker or
+# registration error) and about service start timeouts of the boot loader.
+$bootStart = 'unknown'
+try {
+    $loader = Get-CimInstance -ClassName Win32_Service -Filter "Name='RDAgentBootLoader'" -ErrorAction Stop
+    if ($null -ne $loader) {
+        $bootStart = switch ([string] $loader.StartMode) {
+            'Auto' { $(if ([bool] $loader.DelayedAutoStart) { 'delayed' } else { 'auto' }) }
+            'Manual' { 'manual' }
+            'Disabled' { 'disabled' }
+            default { 'unknown' }
+        }
+    }
+}
+catch {
+    $bootStart = 'unknown'
+}
+Write-Fact -Name 'bootstart' -Value $bootStart
+
+$since = (Get-Date).AddHours(-1)
+if ($null -ne $boot) {
+    $since = $boot.ToLocalTime()
+}
+$agentProviders = @('WVD-Agent', 'RDAgentBootLoader')
+Write-Fact -Name 'evgateway' -Value (Get-EventCountFact -LogName 'Application' -Id @(3703) -Since $since -Provider $agentProviders)
+Write-Fact -Name 'evsocket' -Value (Get-EventCountFact -LogName 'Application' -Id @(3019) -Since $since -Provider $agentProviders)
+Write-Fact -Name 'evbroker' -Value (Get-EventCountFact -LogName 'Application' -Id @(3277) -Since $since -Provider $agentProviders)
+Write-Fact -Name 'svctimeouts' -Value (Get-EventCountFact -LogName 'System' -Id @(7000, 7009, 7011) -Since $since `
+    -Provider @('Service Control Manager') -MessagePattern 'RDAgentBootLoader|Remote Desktop Agent Loader')
+
+# The URL tool of the agent: which of the addresses that the agent needs, it cannot reach.
+$urls = Invoke-UrlTool
+Write-Fact -Name 'urltool' -Value ([string] $urls.State)
+if ($urls.State -eq 'ran') {
+    Write-Fact -Name 'urllines' -Value ([string] $urls.Lines)
+    Write-Fact -Name 'urlgood' -Value ([string] $urls.Good)
+    Write-Fact -Name 'urlbad' -Value ([string] $urls.BadCount)
+    Write-Fact -Name 'urlunknown' -Value ([string] $urls.Unknown)
+    $badNames = @('urlbada', 'urlbadb', 'urlbadc', 'urlbadd')
+    $slot = 0
+    foreach ($name in @($urls.Bad)) {
+        Write-Fact -Name $badNames[$slot] -Value ([string] $name)
+        $slot++
+    }
 }
 exit 0
