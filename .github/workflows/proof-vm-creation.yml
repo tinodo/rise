@@ -8,6 +8,10 @@
 # (de regio's in image/config) en draait in zijn eigen wachtrij, zodat hij tegelijk met een image-run
 # kan lopen. Wie die regio's toch wil gebruiken, zet include_image_regions aan: dan wacht de run in
 # de wachtrij van de image-runs (rise-azure) en werken nooit twee runs in dezelfde regio's tegelijk.
+# AVD (proef P-16): met avd aan worden enkele van de VM's session hosts van een host pool, met
+# Microsoft Entra-join, registratie, herstart en drain. De AVD-objecten komen in de regio die een mens
+# aanwijst (avd_region); de VM's blijven in hun eigen regio's. De job loopt door na een annulering
+# (always() op jobniveau), zodat de opruimstap met een nieuwe aanmelding nog draait.
 name: Proof VM creation
 
 on:
@@ -43,6 +47,21 @@ on:
         required: true
         default: false
         type: boolean
+      avd:
+        description: "Proef P-16: maak van enkele VM's session hosts van een AVD host pool (Entra-join, registratie, herstart, drain). Vereist avd_region."
+        required: true
+        default: false
+        type: boolean
+      avd_hosts:
+        description: Met avd aan, het aantal VM's dat session host wordt (1 tot 6, hoogstens required_vms).
+        required: true
+        default: '3'
+        type: string
+      avd_region:
+        description: Met avd aan, de regio van de AVD-objecten (host pool, application group, workspace), bijvoorbeeld northeurope of uksouth. Een mens wijst die aan; er is geen standaard. De session hosts blijven in hun eigen regio's.
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -73,6 +92,9 @@ jobs:
           RISE_PROOF_REGIONS: ${{ inputs.regions }}
           RISE_PROOF_INCLUDE_IMAGE_REGIONS: ${{ inputs.include_image_regions }}
           RISE_PROOF_IMAGE: ${{ inputs.image }}
+          RISE_PROOF_AVD: ${{ inputs.avd }}
+          RISE_PROOF_AVD_HOSTS: ${{ inputs.avd_hosts }}
+          RISE_PROOF_AVD_REGION: ${{ inputs.avd_region }}
         run: |
           $vms = 0
           if (-not [int]::TryParse($env:RISE_PROOF_REQUIRED_VMS, [ref] $vms) -or $vms -lt 1 -or $vms -gt 14) {
@@ -86,6 +108,18 @@ jobs:
             -ImageRegions $imageRegions `
             -IncludeImageRegions:([bool]::Parse($env:RISE_PROOF_INCLUDE_IMAGE_REGIONS)))
           [void] (Test-ProofImageInput -Image $env:RISE_PROOF_IMAGE)
+          $hosts = 0
+          if (-not [int]::TryParse($env:RISE_PROOF_AVD_HOSTS, [ref] $hosts) -or $hosts -lt 1 -or $hosts -gt 6) {
+            throw 'avd_hosts moet een geheel getal van 1 tot 6 zijn.'
+          }
+          if ([bool]::Parse($env:RISE_PROOF_AVD)) {
+            if ($hosts -gt $vms) {
+              throw 'avd_hosts mag niet groter zijn dan required_vms.'
+            }
+            if ($env:RISE_PROOF_AVD_REGION -notmatch '^[a-z]{4,30}[0-9]{0,2}$') {
+              throw 'avd_region is verplicht bij avd: de regio van de AVD-objecten, in kleine letters met hooguit twee cijfers aan het eind.'
+            }
+          }
 
       - name: Set up .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -99,10 +133,18 @@ jobs:
         shell: pwsh
         run: ./deploy/tests/Test-Proofs.ps1
 
+      - name: Test the AVD part of the proof without Azure
+        shell: pwsh
+        run: ./deploy/tests/Test-Avd.ps1
+
   vm-creation:
     name: VM-creation proof
     needs: check
-    if: github.ref == 'refs/heads/main'
+    # Zonder statusfunctie geldt success(): een geannuleerde run markeert deze job dan voor annulering en
+    # GitHub beeindigt hem na 5 minuten met geweld, ook als de opruimstap nog bezig is. Met always() loopt de
+    # job door tot de opruimstap klaar is of zijn eigen tijdslimiet bereikt. De controles zonder Azure moeten
+    # wel geslaagd zijn. Dezelfde aanpak als in image-build.yml.
+    if: ${{ always() && needs.check.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: windows-latest
     timeout-minutes: 100
     environment: azure-proof
@@ -125,6 +167,7 @@ jobs:
         run: dotnet build src/Rise.Plan/Rise.Plan.csproj -c Release
 
       - name: Sign in to Azure
+        id: login
         uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -141,16 +184,33 @@ jobs:
           RISE_PROOF_IMAGE: ${{ inputs.image }}
           RISE_PROOF_INJECT: ${{ inputs.inject_quota_failure }}
           RISE_PROOF_SKIP_POLICY: ${{ inputs.skip_policy_test }}
+          RISE_PROOF_AVD: ${{ inputs.avd }}
+          RISE_PROOF_AVD_HOSTS: ${{ inputs.avd_hosts }}
+          RISE_PROOF_AVD_REGION: ${{ inputs.avd_region }}
         run: |
           ./deploy/proofs/Invoke-VmCreationProof.ps1 `
             -RequiredVms ([int] $env:RISE_PROOF_REQUIRED_VMS) `
             -Regions $env:RISE_PROOF_REGIONS `
             -Image $env:RISE_PROOF_IMAGE `
             -InjectQuotaFailure:([bool]::Parse($env:RISE_PROOF_INJECT)) `
-            -SkipPolicyTest:([bool]::Parse($env:RISE_PROOF_SKIP_POLICY))
+            -SkipPolicyTest:([bool]::Parse($env:RISE_PROOF_SKIP_POLICY)) `
+            -Avd:([bool]::Parse($env:RISE_PROOF_AVD)) `
+            -AvdHosts ([int] $env:RISE_PROOF_AVD_HOSTS) `
+            -AvdRegion $env:RISE_PROOF_AVD_REGION
+
+      # Een tweede aanmelding: de OIDC-sessie van de eerste duurt ongeveer een uur, en de proef kan
+      # langer lopen of zijn geannuleerd. Mislukt deze aanmelding, dan blijft de eerste sessie staan.
+      - name: Sign in to Azure again for the cleanup
+        if: ${{ always() && steps.login.outcome == 'success' }}
+        continue-on-error: true
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Clean up
-        if: always()
+        if: ${{ always() && steps.login.outcome == 'success' }}
         timeout-minutes: 25
         shell: pwsh
         env:

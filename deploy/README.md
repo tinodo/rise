@@ -6,7 +6,7 @@ Deze map bevat drie scripts, twee gedeelde modules en tests. De scripts gebruike
 |---|---|
 | `bootstrap\Install-RiseAzure.ps1` | De eenmalige installatie voor de pipeline. Alleen op opdracht van de eigenaar. |
 | `teardown\Remove-RiseAzure.ps1` | Ruimt objecten op die het script als van RISE herkent. |
-| `proofs\Invoke-VmCreationProof.ps1` | Proef P-15 (met P-13 en het quotadeel van P-14): maakt VM's uit eisen. Draait alleen in de workflow `proof-vm-creation`. |
+| `proofs\Invoke-VmCreationProof.ps1` | Proef P-15 (met P-13 en het quotadeel van P-14): maakt VM's uit eisen. Met `-Avd` ook proef P-16: enkele VM's worden hosts van een AVD-host pool (zie hieronder). Draait alleen in de workflow `proof-vm-creation`. |
 
 ## Status
 
@@ -163,7 +163,33 @@ Wat het script doet, in volgorde:
 
 Grenzen: hoogstens 20 VM's, de voorzichtig geraamde prijs van alle plannen samen blijft onder 8 USD (het Windows-tarief telt mee als dat hoger is dan het Linux-tarief), en de hele run duurt hoogstens 90 minuten. Een uitvoering schrijft haar uitkomst in de samenvatting van de run, zonder ID's en zonder geheimen. De samenvatting noemt de geraamde kosten als bovengrens, voorzichtig tegen het Windows-tarief: een VM telt van het begin van zijn ronde tot het opruimen klaar was. Het wachtwoord van de VM's is willekeurig, wordt in de log gemaskeerd en gaat via een tijdelijk parameterbestand naar Azure.
 
-Wat de proef niet toont: er is geen AVD-koppeling, geen image van het examen (de proef gebruikt het Marketplace-image van Windows 11 en niet de image die de image-sessie bouwt), geen tranche-planning en geen echte canary. Dat Windows 11 uit het Marketplace-image start op NVMe-maten (v6 en v7) in dit subscription, toont run 51159611194; voor het image van de image-sessie is dat nog niet getoond. De tests met nepantwoorden tonen het niet. MANA is geen filter: zonder MANA-stuurprogramma loopt het netwerkverkeer via de virtuele switch van de hypervisor. De test op een verzonnen quotaprobleem bewijst niet dat Azure bij een echt capaciteitstekort hetzelfde gedrag toont. Een echt tekort (`ZonalAllocationFailed`, voor één maat in alle drie de zones van één regio) kwam in de derde run wel voor, maar de proef klasseerde het toen nog niet. Na de aanpassing is de afhandeling van die klasse alleen met nagebootste antwoorden getest.
+Wat de proef niet toont: er is zonder de invoer `avd` geen AVD-koppeling (die toont P-16, hieronder), geen image van het examen (de proef gebruikt het Marketplace-image van Windows 11 en niet de image die de image-sessie bouwt), geen tranche-planning en geen echte canary. Dat Windows 11 uit het Marketplace-image start op NVMe-maten (v6 en v7) in dit subscription, toont run 51159611194; voor het image van de image-sessie is dat nog niet getoond. De tests met nepantwoorden tonen het niet. MANA is geen filter: zonder MANA-stuurprogramma loopt het netwerkverkeer via de virtuele switch van de hypervisor. De test op een verzonnen quotaprobleem bewijst niet dat Azure bij een echt capaciteitstekort hetzelfde gedrag toont. Een echt tekort (`ZonalAllocationFailed`, voor één maat in alle drie de zones van één regio) kwam in de derde run wel voor, maar de proef klasseerde het toen nog niet. Na de aanpassing is de afhandeling van die klasse alleen met nagebootste antwoorden getest.
+
+## Proef: AVD-omgeving op de VM's (P-16)
+
+Met de invoer `avd` aan voegt dezelfde workflow na de VM-rondes en de beleidstest een AVD-fase toe. Die toont dat VM's die RISE over meer maten en regio's verdeelde, hosts van één Azure Virtual Desktop-host pool kunnen worden: gekoppeld aan Microsoft Entra, geregistreerd, gezond na een herstart, in drain-modus te zetten en weer op te ruimen. De proef gebruikt het Marketplace-image van Windows 11 en wacht dus niet op het image van de image-sessie.
+
+Invoer: `avd`, `avd_hosts` (1 tot 6, hoogstens `required_vms`) en `avd_region`: de regio van de AVD-objecten (host pool, application group en workspace). Een mens wijst die aan, er is geen standaard. De objecten zijn alleen metadata; de VM's blijven in hun eigen regio's. De controle vóór de goedkeuring weigert een ongeldige invoer.
+
+Wat de AVD-fase doet, in volgorde:
+
+1. Controleert de rechten van de identiteit voor de AVD-acties en registreert de resource provider `Microsoft.DesktopVirtualization` als dat nodig is. De aangewezen regio moet daar host pools kunnen hebben en door het beleid zijn toegestaan.
+2. Maakt de VM's met een SYSTEM-identiteit en een computernaam die de run draagt (`rp<zes cijfers van de run>-<nummer>`), zodat de Entra-apparaten van een run te herkennen zijn.
+3. Kiest de hosts: eerst zoveel mogelijk verschillende regio's, dan verschillende maten.
+4. Geeft elke regio van een gekozen VM uitgaand verkeer: een Standard-IP-adres en een NAT-gateway op het proefsubnet. Alleen uitgaand: er komt geen inkomend pad, en de VM's hebben geen openbaar adres.
+5. Maakt in een eigen groep `rg-riseproof-<run>-avd` een gedeelde host pool (breadth-first, een sessie per host), een desktop application group en een workspace die ernaar verwijst. API-versie 2026-04-16.
+6. Vraagt een registratietoken (2 uur geldig). Het token staat niet in een sjabloon, een opdrachtregel, het log of de samenvatting: het leeft in het geheugen van het script, wordt meteen gemaskeerd (`::add-mask::`, met `%` en regeleinden geëscaped) en gaat als beschermde parameter naar een Run Command. Zodra de hosts zijn geregistreerd, trekt de proef het in; het opruimen doet dat nog eens.
+7. Per VM: de extensie `AADLoginForWindows` koppelt de VM aan Entra, en een managed Run Command (`deploy/proofs/guest/Install-AvdAgent.ps1`) wacht tot de koppeling er is (`dsregcmd`), controleert de handtekening van Microsoft op de agent en de boot loader, installeert ze zonder installatielog en meldt alleen een paar korte feiten terug. Daarna verwijdert de proef het Run Command.
+8. Wacht tot elke session host `Available` is zonder mislukte gezondheidscontrole, koppelt ze aan de VM's via het resource-ID, herstart de VM's en wacht tot ze met een nieuwe hartslag weer `Available` zijn. Dan gaat elke host in drain-modus (`allowNewSession=false`), wat de proef terugleest.
+9. Opruimen, ook na een mislukking of annulering (de stap draait met een nieuwe aanmelding, en de job loopt door na een annulering): eerst het token intrekken, dan de workspace, de application group en de host pool met `force`, daarna de groepen. Dezelfde volgorde geldt voor een groep van een eerdere run die de volgende run opruimt.
+
+Tijd: alles vóór het opruimen eindigt 55 minuten na de start, zodat de eerste aanmelding bij Azure nog geldt; met `avd` aan krijgen de VM-rondes hoogstens 25 minuten. De raming van de kosten telt het uitgaande verkeer mee, ruim geraamd op 0,06 USD per uur per regio.
+
+Wat de proef niet toont, en wat een mens moet beslissen:
+
+- Inloggen door een student. Daarvoor moeten de rollen Desktop Virtualization User (op de application group) en Virtual Machine User Login (op de VM's) zijn toegewezen. De proof-identiteit mag geen roltoewijzingen schrijven en dat blijft zo. De smalle route voor de latere engine is de rol Role Based Access Control Administrator op de application group, met een ABAC-voorwaarde die alleen het toewijzen en intrekken van de rol Desktop Virtualization User aan groepen toestaat.
+- Het opruimen van Entra-apparaten. Elke gekoppelde VM laat een apparaat-object achter in Entra: het verwijderen van de VM of de groep haalt het niet weg, en de pipeline-identiteit heeft geen Graph-rechten. De samenvatting noemt de computernamen. Opruimen kan met de rol Cloud Device Administrator, of met een app met `Device.ReadWrite.All`. Een mens beslist of een opruim-identiteit die rechten krijgt.
+- Het image van de image-sessie (firewall, geen updates), en een netwerk van een klant: de proef maakt zijn eigen VNets en NAT-gateways.
 
 ## Wat het niet garandeert
 

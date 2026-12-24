@@ -785,8 +785,10 @@ Invoke-RiseTest -Name 'Proof: het VM-sjabloon maakt een Windows 11-VM zonder ope
     Assert-True -Condition ($text -match '"windowsConfiguration"' -and $text -notmatch '(?i)linuxConfiguration|ubuntu|canonical') `
         -Message 'een Windows-VM, geen Linux'
     Assert-Equal 'Windows_Client' $vm.properties.licenseType 'de licentie van Windows 11 als client'
-    Assert-Equal "[take(parameters('vmName'), 15)]" $vm.properties.osProfile.computerName `
-        'een Windows-computernaam is hoogstens 15 tekens'
+    Assert-Equal "[if(empty(parameters('computerName')), take(parameters('vmName'), 15), parameters('computerName'))]" $vm.properties.osProfile.computerName `
+        'de computernaam is de eerste 15 tekens van de VM-naam, of de naam die de AVD-proef meegeeft'
+    Assert-Equal 15 ([int] $template.parameters.computerName.maxLength) `
+        'een Windows-computernaam is hoogstens 15 tekens, ook als de aanroeper hem kiest'
     Assert-Equal "[parameters('imageReference')]" $vm.properties.storageProfile.imageReference `
         'de image komt uit de parameter'
     Assert-Equal "[parameters('diskControllerType')]" $vm.properties.storageProfile.diskControllerType `
@@ -835,8 +837,14 @@ Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goe
         Assert-True -Condition (($body -join "`n") -notmatch '\$\{\{') `
             -Message 'invoer gaat via env en niet rechtstreeks in een opdracht'
     }
-    Assert-True -Condition ($text -match '(?s)- name: Clean up\s+if: always\(\)') `
-        -Message 'het opruimen draait altijd'
+    Assert-True -Condition ($text -match '(?s)- name: Clean up\s+if: \$\{\{ always\(\) && steps\.login\.outcome == ''success'' \}\}') `
+        -Message 'het opruimen draait altijd, ook na een mislukking of annulering, zodra de eerste aanmelding gelukt is'
+    Assert-True -Condition ($text -match '(?m)^    if: \$\{\{ always\(\) && needs\.check\.result == ''success'' && github\.ref == ''refs/heads/main'' \}\}\s*$') `
+        -Message 'de Azure-job loopt door na een annulering, zodat de opruimstap niet na 5 minuten wordt afgebroken'
+    Assert-Equal 2 ([regex]::Matches($text, '(?m)^        uses: azure/login@')).Count `
+        'twee aanmeldingen: een voor de proef en een nieuwe voor het opruimen'
+    Assert-True -Condition ($text -match '(?s)- name: Sign in to Azure again for the cleanup\s+if: \$\{\{ always\(\) && steps\.login\.outcome == ''success'' \}\}\s+continue-on-error: true') `
+        -Message 'de tweede aanmelding mag mislukken: dan blijft de eerste sessie staan'
     Assert-True -Condition ($text -match '(?s)\n  check:.*Get-ProofRegionList.*\n  vm-creation:') `
         -Message 'de invoer wordt gecontroleerd in de job vóór de goedkeuring'
     Assert-True -Condition ($text -match '(?m)^      image:\s*$' -and $text -match '(?m)^        default: MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest\s*$') `
@@ -921,6 +929,7 @@ Invoke-RiseTest -Name 'Proof: Assert-ProofRegionPartition weigert een regio van 
 Invoke-RiseTest -Name 'Proof: Nederlandse tekst bevat de verboden woorden niet' -Action {
     foreach ($file in @(
         'deploy\lib\RiseProof.psm1',
+        'deploy\lib\RiseAvdProof.psm1',
         'deploy\proofs\Invoke-VmCreationProof.ps1',
         '.github\workflows\proof-vm-creation.yml'
     )) {

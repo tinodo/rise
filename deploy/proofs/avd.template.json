@@ -1,0 +1,76 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "RISE-OWNED: the AVD objects of proof P-16 in one resource group: one pooled host pool, one desktop application group and one workspace that references it. The host pool carries no registration token: the proof asks for one at run time, keeps it in memory and revokes it again. The proof deletes all three."
+  },
+  "parameters": {
+    "location": {
+      "type": "string",
+      "metadata": {
+        "description": "The region that a person designated for the AVD objects. They are metadata only: the session hosts can be in any region."
+      }
+    },
+    "hostPoolName": {
+      "type": "string"
+    },
+    "applicationGroupName": {
+      "type": "string"
+    },
+    "workspaceName": {
+      "type": "string"
+    },
+    "tags": {
+      "type": "object"
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.DesktopVirtualization/hostPools",
+      "apiVersion": "2026-04-16",
+      "name": "[parameters('hostPoolName')]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "hostPoolType": "Pooled",
+        "loadBalancerType": "BreadthFirst",
+        "maxSessionLimit": 1,
+        "preferredAppGroupType": "Desktop",
+        "customRdpProperty": "targetisaadjoined:i:1;enablerdsaadauth:i:1;",
+        "startVMOnConnect": false,
+        "validationEnvironment": false
+      }
+    },
+    {
+      "type": "Microsoft.DesktopVirtualization/applicationGroups",
+      "apiVersion": "2026-04-16",
+      "name": "[parameters('applicationGroupName')]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.DesktopVirtualization/hostPools', parameters('hostPoolName'))]"
+      ],
+      "properties": {
+        "applicationGroupType": "Desktop",
+        "hostPoolArmPath": "[resourceId('Microsoft.DesktopVirtualization/hostPools', parameters('hostPoolName'))]",
+        "friendlyName": "RISE proef"
+      }
+    },
+    {
+      "type": "Microsoft.DesktopVirtualization/workspaces",
+      "apiVersion": "2026-04-16",
+      "name": "[parameters('workspaceName')]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.DesktopVirtualization/applicationGroups', parameters('applicationGroupName'))]"
+      ],
+      "properties": {
+        "applicationGroupReferences": [
+          "[resourceId('Microsoft.DesktopVirtualization/applicationGroups', parameters('applicationGroupName'))]"
+        ],
+        "friendlyName": "RISE proef"
+      }
+    }
+  ]
+}

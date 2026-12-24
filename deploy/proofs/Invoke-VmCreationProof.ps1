@@ -49,8 +49,22 @@ places more VMs in a region than Azure accepts. It shows how RISE handles a refu
 .PARAMETER SkipPolicyTest
 Leaves out P-13.
 
+.PARAMETER Avd
+Adds proof P-16 after the VM rounds: some of the VMs become session hosts of one AVD host pool
+(Microsoft Entra join, agent, registration, restart, drain). It needs AvdRegion. It makes the VMs
+with a SYSTEM-assigned identity and a computer name that carries the run, gives each region of a
+chosen VM outbound access through a NAT gateway, and deletes everything again.
+
+.PARAMETER AvdHosts
+How many VMs become session hosts (1 to 6, at most the number of VMs that must be ready).
+
+.PARAMETER AvdRegion
+The region of the AVD objects (host pool, application group, workspace). A person designates it:
+there is no default. The session hosts can be in any region.
+
 .PARAMETER CleanupOnly
-Deletes the groups of this run and the expired groups of earlier proofs, and nothing else.
+Deletes the groups of this run and the expired groups of earlier proofs, and nothing else. A group
+with AVD objects is taken down in order first (token, workspace, application group, host pool).
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
@@ -69,6 +83,16 @@ param(
 
     [Parameter(ParameterSetName = 'Run')]
     [switch] $SkipPolicyTest,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch] $Avd,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidateRange(1, 6)]
+    [int] $AvdHosts = 3,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string] $AvdRegion = '',
 
     [Parameter(Mandatory, ParameterSetName = 'Cleanup')]
     [switch] $CleanupOnly
@@ -103,9 +127,14 @@ function Assert-ProofPipeline {
 $context = Assert-ProofPipeline
 Import-Module (Join-Path $script:RepositoryRoot 'deploy\lib\RiseCommon.psm1') -Force
 Import-Module (Join-Path $script:RepositoryRoot 'deploy\lib\RiseProof.psm1') -Force
+Import-Module (Join-Path $script:RepositoryRoot 'deploy\lib\RiseAvdProof.psm1') -Force
 
 $subscriptionId = $context.SubscriptionId
 $runTag = $context.RunTag
+# Everything before the cleanup must end while the first sign-in of the job is still valid (the
+# OIDC session lasts about an hour). The cleanup step signs in again.
+$startUtc = [datetime]::UtcNow
+$deadlineUtc = $startUtc.AddMinutes(55)
 
 function Write-ProofLog {
     param(
@@ -142,6 +171,9 @@ if ($CleanupOnly) {
     foreach ($name in $notDone) {
         Write-ProofLog "Niet verwijderd: $name"
     }
+    foreach ($name in @(@($mine.AvdIncomplete) + @($older.AvdIncomplete))) {
+        Write-ProofLog "De AVD-objecten in $name zijn niet allemaal netjes verwijderd; de verwijdering van de groep zelf is wel gevraagd."
+    }
     $removed = @($mine.Requested).Count + @($older.Requested).Count -
         @($mine.Remaining).Count - @($older.Remaining).Count
     Write-ProofLog "Verwijderd en gecontroleerd: $removed."
@@ -153,6 +185,14 @@ if ($CleanupOnly) {
 
 # Before anything is made or read in Azure: the names reach the public log.
 $requested = @(Get-ProofRegionList -Regions $Regions)
+if ($Avd) {
+    if ([string]::IsNullOrWhiteSpace($AvdRegion)) {
+        throw 'AvdRegion is verplicht bij -Avd: een mens wijst de regio van de AVD-objecten aan, er is geen standaard.'
+    }
+    if ($AvdHosts -gt $RequiredVms) {
+        throw 'AvdHosts mag niet groter zijn dan het aantal VM''s dat klaar moet staan.'
+    }
+}
 $imageReference = Resolve-ProofImage -Image $Image -SubscriptionId $subscriptionId
 # P-13 tests the policy on locations, not the image: it always uses a Marketplace image,
 # so that a gallery image that is not replicated to the region cannot hide the policy.
@@ -163,7 +203,7 @@ $workRoot = Join-Path $env:RUNNER_TEMP "rise-proof-$runTag"
 $templatePath = Join-Path $PSScriptRoot 'vm.template.json'
 $subnetsPath = Join-Path $workRoot 'subnets.json'
 $adminSecret = New-ProofPassword
-Write-Host "::add-mask::$adminSecret"
+Register-ProofSecretMask -Value $adminSecret
 $deleteAfter = [datetime]::UtcNow.ToString(
     'yyyy-MM-dd',
     [System.Globalization.CultureInfo]::InvariantCulture)
@@ -180,12 +220,14 @@ $state = [pscustomobject]@{
     InjectQuota = [bool] $InjectQuotaFailure
     InjectedVCpus = $injectedVCpus
     PolicyTest = 'Niet uitgevoerd.'
+    Avd = $null
     Cleanup = 'Niet uitgevoerd.'
     EstimatedCost = [decimal] 0
     Notes = [System.Collections.Generic.List[string]]::new()
 }
 $groupsToDelete = [System.Collections.Generic.List[string]]::new()
 $policyPassed = $SkipPolicyTest.IsPresent
+$avdPassed = -not $Avd
 $failed = $false
 
 try {
@@ -199,7 +241,7 @@ try {
     $planDll = $planFile.FullName
 
     Write-ProofLog '== Rechten van de pipeline-identiteit'
-    Assert-ProofAccess -SubscriptionId $subscriptionId
+    Assert-ProofAccess -SubscriptionId $subscriptionId -Avd:$Avd
 
     Write-ProofLog '== Opruimen van eerdere proeven met een verstreken delete-after'
     try {
@@ -311,12 +353,24 @@ try {
     $runVms = {
         param($Vms)
         Write-ProofLog "== VM's maken: $(@($Vms).Count) aanvragen"
-        $results = Invoke-ProofVmRound `
-            -Vms $Vms `
-            -SubscriptionId $subscriptionId `
-            -TemplatePath $templatePath `
-            -Tags $tags `
-            -Password $adminSecret
+        $results = if ($Avd) {
+            Invoke-ProofVmRound `
+                -Vms $Vms `
+                -SubscriptionId $subscriptionId `
+                -TemplatePath $templatePath `
+                -Tags $tags `
+                -Password $adminSecret `
+                -ComputerNameRunTag $runTag `
+                -SystemAssignedIdentity
+        }
+        else {
+            Invoke-ProofVmRound `
+                -Vms $Vms `
+                -SubscriptionId $subscriptionId `
+                -TemplatePath $templatePath `
+                -Tags $tags `
+                -Password $adminSecret
+        }
         foreach ($result in $results) {
             Write-ProofLog ("{0} | {1} | {2} | {3} | {4} | {5}" -f @(
                 $result.Name, $result.Region, $result.Zone, $result.VmSize,
@@ -333,7 +387,7 @@ try {
         -InjectQuotaFailure:$InjectQuotaFailure `
         -InjectedVCpus $injectedVCpus `
         -ReservedVms $(if ($SkipPolicyTest) { 0 } else { 1 }) `
-        -MaxMinutes 45
+        -MaxMinutes $(if ($Avd) { 25 } else { 45 })
     $state.Rounds = @($rounds.Rounds)
     $state.ReadyVms = [int] $rounds.ReadyVms
     foreach ($note in $rounds.Notes) {
@@ -362,6 +416,30 @@ try {
     else {
         $state.PolicyTest = 'Overgeslagen op verzoek.'
     }
+
+    if ($Avd) {
+        Write-ProofLog '== P-16: AVD-omgeving op de VM''s'
+        $readyVms = @(
+            @($state.Rounds) |
+                ForEach-Object { @($_.Results) } |
+                Where-Object { $_.Status -eq 'geslaagd' }
+        )
+        $avdOutcome = Invoke-ProofAvd `
+            -ReadyVms $readyVms `
+            -Networks @($networks) `
+            -SubscriptionId $subscriptionId `
+            -RunTag $runTag `
+            -AvdRegion $AvdRegion `
+            -AllowedLocations $allowed `
+            -HostCount $AvdHosts `
+            -Tags $tags `
+            -ProofDirectory $PSScriptRoot `
+            -DeadlineUtc $deadlineUtc `
+            -GroupsToDelete $groupsToDelete
+        $state.Avd = $avdOutcome
+        $avdPassed = [bool] $avdOutcome.Passed
+        Write-ProofLog $avdOutcome.Verdict
+    }
 }
 catch {
     $failed = $true
@@ -378,6 +456,9 @@ finally {
             ) | Sort-Object -Unique
         )
         $cleanup = Remove-ProofGroups -Names $everything -SubscriptionId $subscriptionId -RunTag $runTag
+        if (@($cleanup.AvdIncomplete).Count -gt 0) {
+            $state.Notes.Add('De AVD-objecten zijn niet allemaal netjes verwijderd; de verwijdering van de groep zelf is wel gevraagd.')
+        }
         if (@($cleanup.Remaining).Count -eq 0 -and @($cleanup.Failed).Count -eq 0) {
             $state.Cleanup = "Alle $(@($cleanup.Requested).Count) resource groups van de proef zijn verwijderd en daarna gecontroleerd."
         }
@@ -395,13 +476,20 @@ finally {
     try {
         # An upper bound: the VMs count until the cleanup was finished.
         $state.EstimatedCost = Get-ProofCostEstimate -Rounds @($state.Rounds) -EndUtc ([datetime]::UtcNow)
+        if ($null -ne $state.Avd -and $null -ne $state.Avd.EgressStartedUtc) {
+            $egressHours = ([datetime]::UtcNow - $state.Avd.EgressStartedUtc).TotalHours
+            $state.EstimatedCost += Get-ProofAvdEgressCost `
+                -RegionCount @($state.Avd.EgressRegions).Count `
+                -Hours $egressHours
+        }
     }
     catch {
         $state.Notes.Add('De kostenraming kon niet worden gemaakt.')
     }
     $state.Passed = (-not $failed) -and
         $state.ReadyVms -ge $RequiredVms -and
-        $policyPassed
+        $policyPassed -and
+        $avdPassed
     try {
         $markdown = Protect-RiseText -Text (Format-ProofSummary -State $state)
         Write-ProofSummaryFile -Markdown $markdown
