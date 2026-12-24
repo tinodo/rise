@@ -170,6 +170,27 @@ try {
     # 6. Een programma dat niet bestaat: stap create, fout 2, geen uitzondering.
     $info = Invoke-Step -Step 'missing' -Program (Join-Path $system32 'rise-bestaat-niet.exe')
 
+    # 6b. Alleen een METING, geen eis: wat geeft robocopy als de student een bestand in C:\Windows\Tasks en C:\Windows\Temp neerzet? De aanvalstest laat de student dat doen (win-tasks en win-temp) en
+    # kreeg op de runner voor win-tasks afsluitcode 0 zonder bestand.
+    try {
+        $robocopy = Join-Path $system32 'robocopy.exe'
+        [System.IO.File]::WriteAllText((Join-Path $profilePath 'rise-live-sample.txt'), 'rise', [System.Text.Encoding]::ASCII)
+        Copy-Item -LiteralPath (Join-Path $system32 'hostname.exe') -Destination (Join-Path $profilePath 'rise-live-sample.exe') -Force
+        foreach ($folder in 'Tasks', 'Temp') {
+            $target = Join-Path $env:SystemRoot $folder
+            foreach ($name in 'rise-live-sample.txt', 'rise-live-sample.exe') {
+                $step = 'robocopy-' + $folder.ToLowerInvariant() + '-' + $name.Substring($name.LastIndexOf('.') + 1)
+                $null = Invoke-Step -Step $step -Program $robocopy -Arguments ('"' + $profilePath + '" "' + $target + '" ' + $name + ' /R:0 /W:0 /NJH /NJS /NP')
+                $arrived = [System.IO.File]::Exists((Join-Path $target $name))
+                Write-Fact ($step + '.fileExists') $arrived
+                if ($arrived) { Remove-Item -LiteralPath (Join-Path $target $name) -Force -ErrorAction SilentlyContinue }
+            }
+            $acl = (@(& (Join-Path $system32 'icacls.exe') $target 2>&1 | ForEach-Object { [string] $_ }) -join ' | ')
+            Write-Meting ('icacls ' + $target + ': ' + $acl)
+        }
+    }
+    catch { Write-Meting ('de meting van robocopy mislukte: ' + [string] $_.Exception.Message) }
+
     # 7. Een verkeerd wachtwoord: stap logon, fout 1326 (en geen terugval naar een ander aanmeldtype).
     $summary = Start-RiseStudentProcess -Name 'wrong' -Program (Join-Path $system32 'hostname.exe') -User $script:UserName -Password 'Verkeerd-Wachtwoord-1!'
     Write-Fact 'wrong.started' $summary.Started
