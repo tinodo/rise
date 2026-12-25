@@ -1113,7 +1113,7 @@ function Invoke-ProofAvdCiEvidence {
         [double] $BudgetScale = 1,
 
         [ValidateRange(1, 60)]
-        [int] $MaxChunks = 12,
+        [int] $MaxChunks = 40,
 
         [string] $ToolPath = '',
 
@@ -1158,9 +1158,17 @@ function Invoke-ProofAvdCiEvidence {
         -ScriptText ($selectText + [System.IO.File]::ReadAllText($exportFile)) `
         -TimeoutMinutes (8 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -ScriptTimeoutSeconds 600
     $selected = ConvertFrom-ProofAvdFacts -Output $export.Output
+    $directories = @(
+        @('cidira', 'cidirb', 'cidirc', 'cidird', 'cidire', 'cidirf') |
+            Where-Object { $selected.ContainsKey($_) } |
+            ForEach-Object { $selected[$_] }
+    )
     $result.Selected = [pscustomobject]@{
         Source = $(if ($selected.ContainsKey('cisource')) { $selected['cisource'] } else { '?' })
+        Files = $(if ($selected.ContainsKey('cifiles')) { $selected['cifiles'] } else { '?' })
+        Hits = $(if ($selected.ContainsKey('cihits')) { $selected['cihits'] } else { '?' })
         Matched = $(if ($selected.ContainsKey('cimatched')) { $selected['cimatched'] } else { '?' })
+        Directories = @($directories)
     }
     $header = ConvertFrom-ProofAvdEvidenceHeader -Output $export.Output
     if ($null -eq $header) {
@@ -1292,7 +1300,7 @@ function Invoke-ProofAvd {
         [switch] $CollectCiSigners,
 
         [ValidateRange(1, 60)]
-        [int] $CiMaxChunks = 12,
+        [int] $CiMaxChunks = 40,
 
         [string] $CiToolPath = '',
 

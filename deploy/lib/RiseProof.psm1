@@ -1209,8 +1209,11 @@ function Format-ProofAvdCiLines {
     $lines.Add('')
     $seen = ''
     if ($null -ne $selected) {
+        $folders = @(Get-ProofValue -InputObject $selected -Name 'Directories' -Default @())
         $seen = "De VM las $(Get-ProofValue -InputObject $selected -Name 'Source' -Default '?') gebeurtenissen 3076, 3077 en 3089 van Code Integrity; " +
-            "$(Get-ProofValue -InputObject $selected -Name 'Matched' -Default '?') daarvan hoorden bij een bestand in een map van de AVD-agent (\Microsoft RDInfra\ of \DeployAgent\). "
+            "$(Get-ProofValue -InputObject $selected -Name 'Files' -Default '?') daarvan (3076 en 3077) gingen over een bestand. Bij $(Get-ProofValue -InputObject $selected -Name 'Hits' -Default '?') van die " +
+            'gebeurtenissen stond in de tekst (het bestand zelf of het proces dat het laadde) een pad in een map van de AVD-agent (\Microsoft RDInfra\ of \DeployAgent\). ' +
+            $(if ($folders.Count -gt 0) { "De mappen waar de bestanden in staan (aantal en de eerste twee mappen van het pad, de meeste eerst): $($folders -join ', '). " } else { '' })
     }
     switch ($status) {
         'ok' {

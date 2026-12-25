@@ -354,10 +354,10 @@ function global:az {
                 elseif ($text -like '*rise-ci-avd.xml*') {
                     $fake.Events.Add("ci-export:$vm")
                     switch ($fake.Scenario.CiMode) {
-                        'no-header' { $output = "rise.cisource=10`nrise.cimatched=0`n" }
-                        'empty' { $output = "rise.cisource=10`nrise.cimatched=0`nRISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=0 sha256=$('0' * 64)`n" }
-                        'too-big' { $output = "rise.cisource=900`nrise.cimatched=700`nRISE-EVIDENCE read=700 groups=300 unique=250 kept=700 truncated=0 length=90000 sha256=$('a' * 64)`n" }
-                        default { $output = "rise.cisource=120`nrise.cimatched=$($evidence.Kept)`nRISE-EVIDENCE read=$($evidence.Kept) groups=1 unique=1 kept=$($evidence.Kept) truncated=0 length=$($evidence.Length) sha256=$($evidence.Sha256)`n" }
+                        'no-header' { $output = "rise.cisource=10`nrise.cifiles=6`nrise.cihits=0`nrise.cimatched=0`nrise.cidira=6x-Windows-System32`n" }
+                        'empty' { $output = "rise.cisource=10`nrise.cifiles=6`nrise.cihits=0`nrise.cimatched=0`nrise.cidira=4x-Windows-System32`nrise.cidirb=2x-Users`nRISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=0 sha256=$('0' * 64)`n" }
+                        'too-big' { $output = "rise.cisource=900`nrise.cifiles=800`nrise.cihits=300`nrise.cimatched=700`nrise.cidira=300x-Program-Files-Microsoft-RDInfra`nRISE-EVIDENCE read=700 groups=300 unique=250 kept=700 truncated=0 length=90000 sha256=$('a' * 64)`n" }
+                        default { $output = "rise.cisource=120`nrise.cifiles=90`nrise.cihits=3`nrise.cimatched=$($evidence.Kept)`nrise.cidira=60x-Windows-System32`nrise.cidirb=3x-Program-Files-Microsoft-RDInfra`nRISE-EVIDENCE read=$($evidence.Kept) groups=1 unique=1 kept=$($evidence.Kept) truncated=0 length=$($evidence.Length) sha256=$($evidence.Sha256)`n" }
                     }
                 }
                 elseif ($text -match '\$RiseChunkIndex = (?<k>\d+)') {
@@ -1621,6 +1621,9 @@ Invoke-RiseTest -Name 'AVD: de gebeurtenissen van Code Integrity komen in stukke
         -Message "de gebeurtenissen kwamen binnen (toestand $($ci.Status): $(@($ci.Notes) -join ' '))"
     $document = $ci.Json | ConvertFrom-Json
     Assert-True -Condition (@($document.candidates).Count -ge 1 -and $document.tool -eq 'Get-AppControlAuditSigners') -Message 'de tool van het image maakte er kandidaat-ondertekenaars van'
+    Assert-True -Condition ($ci.Selected.Source -eq '120' -and $ci.Selected.Files -eq '90' -and $ci.Selected.Hits -eq '3' -and $ci.Selected.Matched -eq '2' `
+            -and @($ci.Selected.Directories).Count -eq 2 -and $ci.Selected.Directories[0] -eq '60x-Windows-System32' -and $ci.Selected.Directories[1] -eq '3x-Program-Files-Microsoft-RDInfra') `
+        -Message "de tellingen van het filter en de mappen staan in de uitkomst ($($ci.Selected | ConvertTo-Json -Compress))"
     Assert-Sequence -Commands @($fake.Events) -ExpectedInOrder @(
         'ci-put:', 'ci-delete:', 'rc-put:', 'rc-delete:', 'token-delete', 'restart:', 'check-put:', 'drain:', 'session-list',
         'ci-put:', 'ci-export:', 'ci-delete:', 'ci-chunk:', 'ci-chunk:'
@@ -1637,6 +1640,8 @@ Invoke-RiseTest -Name 'AVD: de gebeurtenissen van Code Integrity komen in stukke
     Assert-True -Condition ($markdown -match '### Code Integrity \(audit\): de AVD-onderdelen' -and $markdown -match '<details><summary>De JSON van de tool</summary>' -and $markdown -match 'kandidaat-ondertekenaar') `
         -Message 'de samenvatting toont de lijst van de tool in een uitklapblok'
     Assert-True -Condition ($markdown -notmatch '<Event |xmlns=|SystemTime') -Message 'geen ruwe XML in de samenvatting'
+    Assert-True -Condition ($markdown -match '120 gebeurtenissen' -and $markdown -match '90 daarvan \(3076 en 3077\) gingen over een bestand' -and $markdown -match 'Bij 3 van die gebeurtenissen' -and $markdown -match '60x-Windows-System32, 3x-Program-Files-Microsoft-RDInfra') `
+        -Message 'de samenvatting toont de tellingen en de mappen, zodat een uitkomst van nul te begrijpen is'
 }
 
 Invoke-RiseTest -Name 'AVD: een ontbrekende kopregel, te veel stukken, een kapot stuk of niets te melden wordt gemeld en is nooit fataal' -Action {
@@ -1659,6 +1664,9 @@ Invoke-RiseTest -Name 'AVD: een ontbrekende kopregel, te veel stukken, een kapot
     Assert-True -Condition ($noHeader.Status -eq 'no-header' -and $noHeader.Notes.Count -eq 1 -and $noHeader.Selected.Source -eq '10') -Message 'zonder kopregel: een melding en de aantallen van het filter'
     $empty = & $collect 'empty'
     Assert-True -Condition ($empty.Status -eq 'empty' -and $empty.Chunks -eq 0 -and $empty.Json -eq '') -Message 'niets over AVD-onderdelen: leeg, zonder stukken'
+    $emptyText = (Format-ProofAvdCiLines -Ci $empty) -join "`n"
+    Assert-True -Condition ($emptyText -match 'Geen enkele gebeurtenis ging over een AVD-onderdeel' -and $emptyText -match '6 daarvan \(3076 en 3077\) gingen over een bestand' -and $emptyText -match 'Bij 0 van die gebeurtenissen' -and $emptyText -match '4x-Windows-System32, 2x-Users') `
+        -Message 'bij een leeg resultaat zegt de samenvatting waar de gebeurtenissen wel over gingen'
     $tooBig = & $collect 'too-big'
     Assert-True -Condition ($tooBig.Status -eq 'too-large' -and $tooBig.Chunks -eq 30 -and $tooBig.Notes[0] -match '90000 tekens' -and @($global:AVD_FAKE.Events | Where-Object { $_ -like 'ci-chunk:*' }).Count -eq 0) `
         -Message 'te groot: geen enkel stuk wordt opgehaald'
@@ -1685,6 +1693,89 @@ Invoke-RiseTest -Name 'AVD: een ontbrekende kopregel, te veel stukken, een kapot
     $run = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall image -CollectCiSigners -Scenario @{ CiMode = 'no-header'; CiEvidence = $evidence; CiLogFails = @('riseproof-02', 'riseproof-03') }
     Assert-True -Condition ($run.State.Passed -and $run.State.CiSigners.Status -eq 'no-header') -Message 'de run slaagt, ook als de gebeurtenissen niet te halen zijn'
     Assert-True -Condition (@($run.State.Notes | Where-Object { $_ -like 'De grootte van het logboek*' }).Count -eq 1) -Message 'het niet kunnen vergroten van het logboek staat als melding in de uitkomst'
+}
+
+Invoke-RiseTest -Name 'AVD: het filter van de VM kiest de gebeurtenissen over de AVD-mappen, ook als het pad in een ander veld of in het proces staat, en telt per map' -Action {
+    # The real filter and the export script of the image run in a child process (Windows PowerShell, the shell of the VM, when
+    # it is there), with a made-up Get-WinEvent and SystemRoot in a temp folder: nothing is read from the real log and nothing
+    # is written under C:\Windows.
+    $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $shell)) {
+        $shell = (Get-Process -Id $PID).Path
+    }
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-ci-filter-' + [guid]::NewGuid().ToString('N'))
+    [void] [System.IO.Directory]::CreateDirectory((Join-Path $work 'Temp'))
+    try {
+        $harnessText = @'
+param([string] $Repo, [string] $Work)
+$ErrorActionPreference = 'Stop'
+$env:SystemRoot = $Work
+$fixture = [IO.File]::ReadAllText((Join-Path $Repo 'image\tests\fixtures\appcontrol-audit\platform.xml'))
+$parts = @([regex]::Split($fixture, '(?=<Event )') | Where-Object { $_.Trim() -ne '' })
+$fileXml = $parts[0]
+$signatureXml = $parts[1]
+$otherActivity = '00000000-0000-0000-0000-000000000004'
+$avdActivity = '00000000-0000-0000-0000-000000000101'
+$bufferActivity = '00000000-0000-0000-0000-000000000102'
+$processActivity = '00000000-0000-0000-0000-000000000103'
+$avdPath = '\Device\HarddiskVolume3\Program Files\Microsoft RDInfra\RDAgent_1.0.99\RDAgent.exe'
+function New-Variant {
+    param([string] $Xml, [string] $From, [string] $To, [int] $Record)
+    return (($Xml -replace [regex]::Escape($From), $To) -replace 'EventRecordID>\d+<', ('EventRecordID>' + $Record + '<'))
+}
+function New-Record {
+    param([int] $Id, [string] $Activity, [string] $Xml)
+    $record = [pscustomobject]@{ Id = $Id; ActivityId = [guid] $Activity; Xml = $Xml }
+    Add-Member -InputObject $record -MemberType ScriptMethod -Name ToXml -Value { return $this.Xml }
+    return $record
+}
+$avdFile = (New-Variant -Xml $fileXml -From $otherActivity -To $avdActivity -Record 2007) -replace '\\Device\\HarddiskVolume3\\WindowsAzure\\[^<]*', $avdPath
+$bufferFile = (New-Variant -Xml $avdFile -From $avdActivity -To $bufferActivity -Record 2009) -replace 'Name="File Name"', 'Name="FileNameBuffer"'
+$processFile = ((New-Variant -Xml $avdFile -From $avdActivity -To $processActivity -Record 2011) -replace [regex]::Escape($avdPath), '\Device\HarddiskVolume3\Windows\System32\foo.dll') -replace '</EventData>', ('<Data Name="Process Name">' + $avdPath + '</Data></EventData>')
+$script:Records = @(
+    (New-Record -Id 3076 -Activity $otherActivity -Xml $fileXml),
+    (New-Record -Id 3089 -Activity $otherActivity -Xml $signatureXml),
+    (New-Record -Id 3076 -Activity $avdActivity -Xml $avdFile),
+    (New-Record -Id 3089 -Activity $avdActivity -Xml (New-Variant -Xml $signatureXml -From $otherActivity -To $avdActivity -Record 2008)),
+    (New-Record -Id 3076 -Activity $bufferActivity -Xml $bufferFile),
+    (New-Record -Id 3089 -Activity $bufferActivity -Xml (New-Variant -Xml $signatureXml -From $otherActivity -To $bufferActivity -Record 2010)),
+    (New-Record -Id 3076 -Activity $processActivity -Xml $processFile),
+    (New-Record -Id 3089 -Activity $processActivity -Xml (New-Variant -Xml $signatureXml -From $otherActivity -To $processActivity -Record 2012))
+)
+function Get-WinEvent {
+    [CmdletBinding()]
+    param([hashtable] $FilterHashtable, [switch] $Oldest)
+    $ids = @($FilterHashtable.Id)
+    return @($script:Records | Where-Object { $ids -contains $_.Id })
+}
+$combined = [IO.File]::ReadAllText((Join-Path $Repo 'deploy\proofs\guest\Select-AvdCiEvents.ps1')) + [IO.File]::ReadAllText((Join-Path $Repo 'image\build\runcommand\Export-CodeIntegrityEvents.ps1'))
+$path = Join-Path $Work 'combined.ps1'
+[IO.File]::WriteAllText($path, $combined, (New-Object System.Text.UTF8Encoding($false)))
+$output = @(. $path)
+$output | ForEach-Object { 'OUT: ' + $_ }
+$bytes = [Convert]::FromBase64String([IO.File]::ReadAllText((Join-Path $Work 'Temp\rise-ci-evidence.b64')))
+$stream = New-Object System.IO.MemoryStream(, $bytes)
+$reader = New-Object System.IO.StreamReader((New-Object System.IO.Compression.GZipStream($stream, [System.IO.Compression.CompressionMode]::Decompress)))
+$xml = $reader.ReadToEnd()
+'XML-EVENTS: ' + ([regex]::Matches($xml, '<Event ')).Count
+'XML-AVD: ' + ($xml -match 'Microsoft RDInfra')
+'XML-OTHER: ' + ($xml -match 'WindowsAzure')
+'XML-ROOT: ' + $xml.StartsWith('<Events>')
+'@
+        $harness = Join-Path $work 'harness.ps1'
+        [System.IO.File]::WriteAllText($harness, $harnessText, $script:Utf8)
+        $text = ((& $shell -NoProfile -ExecutionPolicy Bypass -File $harness -Repo $script:Repository -Work $work 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+        Assert-True -Condition ($LASTEXITCODE -eq 0 -and $text -match '(?m)^OUT: RISE-EVIDENCE read=6 groups=3 unique=3 kept=6 truncated=0 ') -Message "het filter en het script van het image slagen samen ($text)"
+        Assert-True -Condition ($text -match '(?m)^OUT: rise\.cisource=8$' -and $text -match '(?m)^OUT: rise\.cifiles=4$' -and $text -match '(?m)^OUT: rise\.cihits=3$' -and $text -match '(?m)^OUT: rise\.cimatched=6$') `
+            -Message "de tellingen kloppen: 8 gebeurtenissen, 4 over een bestand, 3 over de AVD-mappen (het pad in het bestand, in een ander veld en in het proces), 6 gekozen ($text)"
+        Assert-True -Condition ($text -match '(?m)^OUT: rise\.cidira=2x-Program-Files-Microsoft-RDInfra$' -and $text -match '(?m)^OUT: rise\.cidir[b-f]=1x-Windows-System32$' -and $text -match '(?m)^OUT: rise\.cidir[b-f]=1x-WindowsAzure-GuestAgent_') `
+            -Message "de mappen staan er per telling, de grootste eerst ($text)"
+        Assert-True -Condition ($text -match '(?m)^XML-EVENTS: 6$' -and $text -match '(?m)^XML-AVD: True$' -and $text -match '(?m)^XML-OTHER: False$' -and $text -match '(?m)^XML-ROOT: True$') `
+            -Message "alleen de groepen over de AVD-mappen komen in het resultaat, onder <Events> ($text)"
+    }
+    finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Invoke-RiseTest -Name 'AVD: de workflow en het script hebben de invoer agent_install en ci_signers en keuren een onmogelijke combinatie af vóór de goedkeuring' -Action {
