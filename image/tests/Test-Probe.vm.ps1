@@ -37,7 +37,7 @@ Invoke-ImageTest -Name 'Probe: alles in orde geeft ready true, een regel JSON, g
         Assert-Equal '2026.12.1' $probe.imageVersion 'imageVersion uit build-info.json'
         Assert-Equal '26200.1000' $probe.windowsBuild 'windowsBuild uit build-info.json'
         Assert-Equal 'exam-sample' $probe.profile 'profiel-id'
-        Assert-Equal 24 @($probe.checks.PSObject.Properties).Count 'vierentwintig checks: de vijftien vaste, rebootDone, policyFilesMatch, machinePolicyEffective, platformAppsPresent, appControlNoForeignPacks, commandLineAuditingOff, captureLeftoverProfile, buildMarkerAbsent en xamlFixPresent'
+        Assert-Equal 25 @($probe.checks.PSObject.Properties).Count 'vijfentwintig checks: de vijftien vaste, rebootDone, policyFilesMatch, machinePolicyEffective, platformAppsPresent, appControlNoForeignPacks, commandLineAuditingOff, captureLeftoverProfile, buildMarkerAbsent, xamlFixPresent en accessibilityMatches'
         Assert-Equal 0 $LASTEXITCODE 'afsluitcode 0'
     }
     finally {
@@ -255,7 +255,7 @@ Invoke-ImageTest -Name 'Probe: met de echte providers en zonder de andere module
         Assert-True (-not $probe.ready) 'een machine zonder eerste start is niet gereed'
         Assert-True (@($probe.reasons) -contains 'first-boot-incomplete') 'eerste start niet gedaan'
         Assert-True (@($probe.reasons) -contains 'probe-error') 'ontbrekende modules geven probe-error'
-        Assert-Equal 24 @($probe.checks.PSObject.Properties).Count 'alle checks aanwezig'
+        Assert-Equal 25 @($probe.checks.PSObject.Properties).Count 'alle checks aanwezig'
     }
     finally {
         Remove-RuntimeWorkspace -Path $workspace

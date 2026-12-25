@@ -45,6 +45,16 @@
       "description": "Optioneel: het id van de Entra-tenant waarin de VM moet zijn gejoind. first-boot.ps1 vergelijkt het met TenantId van dsregcmd /status en stopt bij een afwijking. Zonder tenantId wordt de tenant alleen gelogd.",
       "type": "string",
       "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+    },
+    "accessibility": {
+      "description": "Optioneel: hulpmiddelen voor toegankelijkheid die studenten mogen starten. Standaard staan ze allemaal uit: AppLocker weigert ze. true zet een hulpmiddel aan en mag alleen als het plafond (policy/ceiling.json, accessibility) het noemt; false is altijd toegestaan. utilman.exe en sethc.exe staan buiten het plafond en bestaan hier niet. Zie image/policy/applocker/README.md voor de risico's per hulpmiddel (Narrator Home en het schermtoetsenbord kunnen andere programma's of koppelingen openen).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "magnifier": { "type": "boolean", "description": "Vergrootglas (magnify.exe)." },
+        "narrator": { "type": "boolean", "description": "Schermlezer (narrator.exe)." },
+        "osk": { "type": "boolean", "description": "Schermtoetsenbord (osk.exe)." }
+      }
     }
   }
 }

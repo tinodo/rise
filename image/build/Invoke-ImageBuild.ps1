@@ -205,7 +205,7 @@ function Invoke-ImageBuildPreflight {
     [void] (New-TestVmParameters -Plan $testPlans[0] -Settings $postBuild -ImageDefinitionName $config.imageDefinition -ImageVersion '2000.1.1' `
             -Tags ([ordered]@{ 'rise-owner' = 'rise' }) -ProfileJson $testProfile.Json -AdminPassword (New-TestVmPassword) -Phase Vm)
     if ($postBuild.Enabled) {
-        Write-SafeLine "Tests na de build: aan. $plannedTestVms test-VM('s) van maat $($postBuild.VmSize), modus van de applicatiecontrole $($appControl.Mode), eerste start binnen $($postBuild.FirstBootTimeoutMinutes) minuten. Samen met de build-VM hoogstens $($plannedTestVms + 1) van de 20 VM's per proef."
+        Write-SafeLine "Tests na de build: aan. $plannedTestVms test-VM('s) van maat $($postBuild.VmSize), modus van de applicatiecontrole $($appControl.Mode)$(if ($appControl.HasOverride) { " (verbodsbasis $($appControl.DenyBase), toegestane lijst $($appControl.AllowList))" }), eerste start binnen $($postBuild.FirstBootTimeoutMinutes) minuten. Samen met de build-VM hoogstens $($plannedTestVms + 1) van de 20 VM's per proef."
     }
     else {
         Write-SafeLine 'Tests na de build: uit (postBuild.enabled staat niet op true in de configuratie).'

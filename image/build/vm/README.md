@@ -26,16 +26,16 @@ De lockdown dekt zich daarnaast in: zonder `-Apply` en zonder `-Plan` voert `Loc
 ```text
 Build-Policy.ps1 [-Apply] [-Root C:\RISE] [-BuildRoot C:\RISE-build] [-AppControlMode audit|enforced]
                  [-ShellDirectory <map>] [-LibPath <map>] [-ConfigPath <bestand>] [-AllowSkeleton]
-                 [-Compiler <scriptblock>] [-Scanner <scriptblock>] [-FolderScanner <scriptblock>]
+                 [-Compiler <scriptblock>] [-Scanner <scriptblock>] [-FolderScanner <scriptblock>] [-LogResizer <scriptblock>]
 ```
 
-`-AllowSkeleton`, `-Compiler`, `-Scanner` en `-FolderScanner` zijn voor tests (zie hieronder).
+`-AllowSkeleton`, `-Compiler`, `-Scanner`, `-FolderScanner` en `-LogResizer` zijn voor tests (zie hieronder).
 
 ### Invoer
 
 | Bron | Waarvoor |
 |---|---|
-| `C:\RISE-build\config.json` | de gekozen configuratie: pakketten, websites (`edge.allowedSites`) en de modus (`appControl.mode`). Het manifest zet hem neer (klasse `build`). |
+| `C:\RISE-build\config.json` | de gekozen configuratie: pakketten, websites (`edge.allowedSites`), de hulpmiddelen voor toegankelijkheid (`accessibility.allowed`) en de modus (`appControl.mode`, met per beleid `appControl.denyBase` en `appControl.allowList`). Het manifest zet hem neer (klasse `build`). |
 | `C:\RISE-build\policy\**` | de bronnen en generatoren van `image/policy` (class `build`) |
 | `C:\RISE\bin\**`, `C:\RISE\probe.ps1`, `C:\RISE\bin\lib\*.psm1` | de RISE-scripts en -modules (class `runtime`, al neergezet). De modules `RiseVm.psm1` en `RisePolicy.psm1` komen uit `-LibPath` (standaard `C:\RISE\bin\lib`). |
 | `C:\RISE\packs\<pakket>\pack.json` | de beschrijving van elk pakket van de configuratie |
@@ -55,7 +55,7 @@ Dit is wat het script schrijft. De namen en vormen zijn die van het runtime-cont
 | `firewall\base.json` | kopie van `image/policy/firewall/base.json` |
 | `firewall\packs\<pakket>.json` | de firewallregels van een pakket met eindpunten (zie hieronder) |
 | `gpo\machine\Registry.pol`, `gpo\nonadmin\Registry.pol` | de vaste instellingen uit `image/policy/registry`: `Get-RiseRegistrySettings` en `ConvertTo-RiseRegistryPol -Scope` |
-| `ceiling.json` | het plafond (`ceiling.schema.json`): per pakket de `id`'s van de startbestanden, en de websites uit de configuratie |
+| `ceiling.json` | het plafond (`ceiling.schema.json`): per pakket de `id`'s van de startbestanden, de websites uit de configuratie en, als de configuratie ze noemt, de hulpmiddelen voor toegankelijkheid (`accessibility`) |
 | `manifest.json` | de SHA-256 van elk bestand hierboven en van `RiseShell.exe` (zie hieronder) |
 
 De tussenbestanden (de XML van de beleidsbestanden) staan in `C:\RISE-build\work\appcontrol\`. Ze blijven niet in het image: `C:\RISE-build` gaat weg bij de lockdown.
@@ -81,6 +81,23 @@ De bron in `image/policy/applocker/` verandert niet. De scan loopt na de pakkett
 
 - `audit`: optie 3 (`Enabled:Audit Mode`) staat in beide basisbeleiden. Onopgeloste platformonderdelen in `platform-signers.json` geven een waarschuwing.
 - `enforced`: optie 3 staat nergens. Het script weigert zolang `platform-signers.json` onopgeloste onderdelen heeft (`platform-signers-unresolved`) en laat `Test-RiseAppControlPolicyMode -RequireEnforced` over de XML lopen. Dat is dezelfde weigering als die van de generator.
+
+**Een modus per beleid** (25 december 2026). `appControl.denyBase` (de verbodsbasis, `RISE-AppControl-Deny`) en `appControl.allowList` (de toegestane lijst, `RISE-AppControl-Allow`) overschrijven `mode` voor een van de twee, zodat de eerste gehandhaafde bouw alleen de verbodsbasis kan handhaven (`mode: audit`, `denyBase: enforced`). Zonder sleutel geldt `mode`. Wat daarbij geldt:
+
+- Een override wint van `-AppControlMode` (de pipeline geeft de modus van de configuratie door; een parameter die de override wegneemt, zou de keuze ongedaan maken). De uitvoer noemt de bron per beleid (`- modus per beleid: verbodsbasis enforced (configuratie), toegestane lijst audit (parameter)`).
+- `mode: enforced` met een override `audit` (of `-AppControlMode enforced` met een override `audit`) is een fout (`mode-override-audit`), in het plan en bij `-Apply`: een gehandhaafde bouw heeft geen van beide beleidsregels in audit. De pipeline weigert dezelfde configuratie al in de preflight (`Get-AppControlMode`).
+- De platformondertekenaars (`platform-signers.json`) moeten alleen opgelost zijn als de **toegestane lijst** gehandhaafd is; een bouw met alleen de verbodsbasis gehandhaafd mag ze onopgelost laten (een waarschuwing, net als in audit).
+- Elk basisbeleid krijgt zijn eigen modus en de controle `Test-RiseAppControlPolicyMode` loopt per beleid (`mode-mismatch` als de XML iets anders zegt dan gevraagd).
+- De pipeline (`Get-AppControlMode`) noemt de modus van de bouw `enforced` alleen als **beide** gehandhaafd zijn. Een gemengde bouw is een auditversie en nooit bruikbaar voor een examen (de banner en `geslaagd (auditversie)`); het oordeel van de test-VM laat dan de aanvalstest en de probe meetellen (alleen de reden van het beleid in audit is verwacht) en zoekt het bewijs van de ondertekenaars (3076).
+- De probe blijft streng: `ready` alleen als beide basisbeleiden gehandhaafd zijn. Een gemengde bouw is dus nooit `ready`.
+
+### Het plafond en de toegankelijkheid
+
+`ceiling.json` krijgt de eigenschap `accessibility` (de hulpmiddelen die een profiel mag aanzetten: `magnifier`, `narrator`, `osk`) uit `accessibility.allowed` van de configuratie; is de lijst leeg of ontbreekt de sectie, dan staat de eigenschap er niet en blijft het bestand zoals het was. `utilman` en `sethc` kunnen er niet in (`config-accessibility`). Zie `image/policy/applocker/README.md`, 'Toegankelijkheid'.
+
+### Het logboek van Code Integrity
+
+De laatste stap van `-Apply` zet de maximale grootte van `Microsoft-Windows-CodeIntegrity/Operational` op 64 MB (`wevtutil sl <logboek> /ms:67108864`) en leest haar terug (`wevtutil gl`, regel `maxSize`). Reden: de standaardgrootte (1 MB, gemeten op een werkplek: 1052672 bytes) loopt in een auditronde of een gehandhaafde ronde vol en overschrijft dan de oudste gebeurtenissen (3076, 3077 en 3089), het bewijs van wat het beleid blokkeerde of zou blokkeren. Een mislukking of een andere teruggelezen grootte laat de bouw mislukken (`ci-log-size`). **NIET GEMETEN:** dat de grootte sysprep (generalize) en het vastleggen overleeft; de instelling staat in het register van de logboekservice, dus dat is de verwachting. De test-VM zet de grootte, als het veiligheidsnet aan staat (`postBuild.safetyNetMinutes`), zelf ook nog eens (`Install-SafetyNet.ps1`), zodat de meting dan niet van deze aanname afhangt; de sectie 'Welke laag deed wat' noemt de grootte die de VM aan het eind had. De lockdown wist het logboek aan het eind van de bouw (`eventLogs.clear`); wissen laat de grootte staan (afgeleid).
 
 De RISE-bestanden die de toegestane lijst op hash toestaat, zijn alle `.ps1`, `.psm1` en `.psd1` onder `C:\RISE\bin`, `C:\RISE\probe.ps1` en `RiseShell.exe`. ConfigCI maakt met `-ScriptFileNames` voor een `.ps1` en een `.psm1` elk drie hashregels: `Authenticode SIP Sha256`, `Sha1` en `Sha256` van het bestand (gemeten op een werkplek met ConfigCI; de live toets telt de regels op de runner). Een module die niet op hash is toegestaan, draait onder een gehandhaafd beleid in Constrained Language Mode; dat het zo gaat bij een echt gehandhaafd beleid is niet gemeten (proef 3).
 

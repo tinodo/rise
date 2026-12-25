@@ -265,7 +265,7 @@ Invoke-ImageTest -Name 'RiseVm in PowerShell 7: wat de VM-code oplevert, volgt d
 Invoke-ImageTest -Name 'Profiel: Test-RiseProfile en profile.schema.json zijn het eens' -Action {
     Import-Module -Name $moduleFile -Force -DisableNameChecking
     try {
-        $ceiling = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]},{"name":"rise-matlab","apps":["matlab","matlab-doc"]}],"sites":["exam.example.nl","docs.example.nl"]}' | ConvertFrom-Json
+        $ceiling = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]},{"name":"rise-matlab","apps":["matlab","matlab-doc"]}],"sites":["exam.example.nl","docs.example.nl"],"accessibility":["magnifier","osk"]}' | ConvertFrom-Json
         $base = '{"schemaVersion":1,"profileId":"exam-sample","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"]}'
         $cases = New-Object System.Collections.Generic.List[object]
         # Test-Json van PowerShell 7.1 vergelijkt een enum los: "1" is gelijk aan 1. De code hoort dat strenger te doen.
@@ -337,6 +337,25 @@ Invoke-ImageTest -Name 'Profiel: Test-RiseProfile en profile.schema.json zijn he
         Add-Case 'tenantId null' (& $tenantId $null) $false
         Add-Case 'tenantId als getal' (& $tenantId 5)  $false
 
+        # accessibility: osk, narrator en magnifier (true of false, standaard uit); true mag alleen als het plafond het hulpmiddel noemt (het plafond van deze test: magnifier en osk).
+        $accessibility = { param($Value) (Edit-Doc $base { param($d) $d | Add-Member -NotePropertyName accessibility -NotePropertyValue $Value }.GetNewClosure()) }
+        Add-Case 'accessibility: alles uit' (& $accessibility ([pscustomobject]@{ osk = $false; narrator = $false; magnifier = $false })) $true
+        Add-Case 'accessibility: een leeg object' (& $accessibility ([pscustomobject]@{})) $true
+        Add-Case 'accessibility: osk aan, binnen het plafond' (& $accessibility ([pscustomobject]@{ osk = $true })) $true
+        Add-Case 'accessibility: osk en magnifier aan, narrator uit' (& $accessibility ([pscustomobject]@{ osk = $true; magnifier = $true; narrator = $false })) $true
+        Add-Case 'accessibility: narrator aan, buiten het plafond' (& $accessibility ([pscustomobject]@{ narrator = $true })) $false -CodeOnly
+        Add-Case 'accessibility: narrator uit mag altijd' (& $accessibility ([pscustomobject]@{ narrator = $false })) $true
+        Add-Case 'accessibility: utilman bestaat niet' (& $accessibility ([pscustomobject]@{ utilman = $true })) $false
+        Add-Case 'accessibility: utilman uit bestaat ook niet' (& $accessibility ([pscustomobject]@{ utilman = $false })) $false
+        Add-Case 'accessibility: sethc bestaat niet' (& $accessibility ([pscustomobject]@{ sethc = $true })) $false
+        Add-Case 'accessibility: hoofdletters' (& $accessibility ([pscustomobject]@{ Osk = $true })) $false
+        Add-Case 'accessibility: de waarde is tekst' (& $accessibility ([pscustomobject]@{ osk = 'true' })) $false
+        Add-Case 'accessibility: de waarde is een getal' (& $accessibility ([pscustomobject]@{ osk = 1 })) $false
+        Add-Case 'accessibility: de waarde is null' (& $accessibility ([pscustomobject]@{ osk = $null })) $false
+        Add-Case 'accessibility: een lijst' (& $accessibility @('osk')) $false
+        Add-Case 'accessibility: tekst' (& $accessibility 'osk') $false
+        Add-Case 'accessibility: null' (& $accessibility $null) $false
+
         foreach ($case in $cases) {
             $profileObject = $case.Json | ConvertFrom-Json
             $byCode = [bool] (Test-RiseProfile -Profile $profileObject -Ceiling $ceiling).Valid
@@ -358,7 +377,10 @@ Invoke-ImageTest -Name 'Plafond en pakket: de code wijst niet af wat het schema 
         $ceilings = @(
             '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}',
             '{"schemaVersion":1,"packs":[],"sites":["exam.example.nl"]}',
-            '{"schemaVersion":1,"packs":[],"sites":[]}'
+            '{"schemaVersion":1,"packs":[],"sites":[]}',
+            '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":[]}',
+            '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":["osk"]}',
+            '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":["magnifier","narrator","osk"]}'
         )
         foreach ($json in $ceilings) {
             Assert-True (Test-Doc -Json $json -Schema 'ceiling.schema.json') 'plafond volgens het schema'
@@ -366,9 +388,13 @@ Invoke-ImageTest -Name 'Plafond en pakket: de code wijst niet af wat het schema 
         }
         foreach ($json in '{"schemaVersion":1,"packs":[],"sites":["*.example.nl"]}', '{"schemaVersion":1,"packs":[{"name":"Hoofdletters","apps":[]}],"sites":[]}',
             '{"schemaVersion":1,"packs":[],"sites":[],"extra":1}', '{"schemaVersion":1,"packs":[]}',
-            '{"schemaVersion":1,"packs":[{"name":"rise-a1","apps":["edge"]}],"sites":["exam.example.nl"]}') {
-            Assert-True (-not (Test-Doc -Json $json -Schema 'ceiling.schema.json')) 'ongeldig plafond volgens het schema'
-            Assert-True (-not [bool] (Test-RiseCeiling -Ceiling ($json | ConvertFrom-Json)).Valid) 'ongeldig plafond volgens de code'
+            '{"schemaVersion":1,"packs":[{"name":"rise-a1","apps":["edge"]}],"sites":["exam.example.nl"]}',
+            '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":["utilman"]}', '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":["sethc"]}',
+            '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":["osk","osk"]}', '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":["Osk"]}',
+            '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":"osk"}', '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":null}',
+            '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":{"osk":true}}') {
+            Assert-True (-not (Test-Doc -Json $json -Schema 'ceiling.schema.json')) ('ongeldig plafond volgens het schema: ' + $json)
+            Assert-True (-not [bool] (Test-RiseCeiling -Ceiling ($json | ConvertFrom-Json)).Valid) ('ongeldig plafond volgens de code: ' + $json)
         }
 
         $pack = '{"schemaVersion":1,"name":"rise-testapp","displayName":"RISE testapplicatie","publisher":"RISE","version":"1.0.0","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"rise-testapp","path":"testapp.exe","displayName":"Testapplicatie","arguments":["--vast"]}],"canExecuteCode":false,"updatesDisabled":true}'

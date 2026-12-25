@@ -176,12 +176,28 @@
       }
     },
     "appControl": {
-      "description": "De modus van applicatiecontrole in deze build. audit bouwt beide basisbeleiden met optie 3 (Enabled:Audit Mode): de test-VM schrijft op wat het beleid zou blokkeren. Een auditversie is nooit bruikbaar voor een examen. Zonder deze sectie bouwt de build in auditmodus.",
+      "description": "De modus van applicatiecontrole in deze build. audit bouwt beide basisbeleiden met optie 3 (Enabled:Audit Mode): de test-VM schrijft op wat het beleid zou blokkeren. Een auditversie is nooit bruikbaar voor een examen. Zonder deze sectie bouwt de build in auditmodus. mode geldt voor beide basisbeleiden; denyBase en allowList overschrijven de modus voor een van de twee (de verbodsbasis: bestandsnamen die alle versies weigeren; de toegestane lijst: alleen bekende bestanden en ondertekenaars). Zo kan de eerste gehandhaafde bouw alleen de verbodsbasis handhaven (mode audit, denyBase enforced). Een bouw waarin een van beide nog audit is, is een auditversie en nooit bruikbaar voor een examen; mode enforced met een override audit weigert de bouw.",
       "type": "object",
       "additionalProperties": false,
       "required": ["mode"],
       "properties": {
-        "mode": { "enum": ["audit", "enforced"] }
+        "mode": { "enum": ["audit", "enforced"] },
+        "denyBase": { "description": "Optioneel: de modus van de verbodsbasis (RISE-AppControl-Deny). Zonder deze sleutel geldt mode.", "enum": ["audit", "enforced"] },
+        "allowList": { "description": "Optioneel: de modus van de toegestane lijst (RISE-AppControl-Allow en de aanvullingen van de pakketten). Zonder deze sleutel geldt mode.", "enum": ["audit", "enforced"] }
+      }
+    },
+    "accessibility": {
+      "description": "Het plafond van de hulpmiddelen voor toegankelijkheid: welke een profiel mag aanzetten (policy/ceiling.json, accessibility; profielveld accessibility). Zonder deze sectie, of met een lege lijst, mag een profiel er geen aanzetten. utilman.exe en sethc.exe staan er niet bij: ze blijven altijd geweigerd.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allowed"],
+      "properties": {
+        "allowed": {
+          "type": "array",
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": { "enum": ["magnifier", "narrator", "osk"] }
+        }
       }
     },
     "office": {
@@ -252,6 +268,13 @@
           "type": "string",
           "maxLength": 2048,
           "pattern": "^https://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(/[^\\s]*)?$"
+        },
+        "accessibility": {
+          "description": "Optioneel. De hulpmiddelen voor toegankelijkheid die het testprofiel aanzet (profielveld accessibility, waarde true); de rest staat uit. Een profiel kan alleen versmallen, dus elk hulpmiddel moet ook in accessibility.allowed staan. Met deze sleutel krijgen acc-osk, acc-magnify en acc-narrator in de aanvalstest een oordeel (aan: moet starten, uit: moet geblokkeerd zijn). Zonder deze sleutel heeft het testprofiel geen veld accessibility en zijn ze informatief.",
+          "type": "array",
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": { "enum": ["magnifier", "narrator", "osk"] }
         },
         "allowedLocalUsers": {
           "description": "Optioneel. Namen van lokale gebruikers die het image bewust bevat, naast de ingebouwde accounts en het beheerdersaccount van de test-VM. De controle van het image op de test-VM telt elke andere lokale gebruiker of beheerder als afwijking (het tijdelijke sysprep-account en het beheerdersaccount van de bouw horen er niet te zijn).",

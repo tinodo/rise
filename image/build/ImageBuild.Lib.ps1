@@ -364,6 +364,13 @@ function Assert-ImageConfig {
                 }
             }
         }
+        # De hulpmiddelen voor toegankelijkheid van het testprofiel (postBuild.accessibility): een profiel kan alleen versmallen, dus elk hulpmiddel staat ook in het plafond (accessibility.allowed).
+        $allowedAccessibility = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $config -Name 'accessibility') -Name 'allowed' -Default @())
+        foreach ($tool in @(Get-OptionalProperty -InputObject $postBuild -Name 'accessibility' -Default @())) {
+            if ($allowedAccessibility -cnotcontains [string] $tool) {
+                $problems.Add("postBuild.accessibility: '$tool' staat niet in accessibility.allowed. Het testprofiel kan alleen versmallen: elk hulpmiddel moet in het plafond van het image staan.")
+            }
+        }
         # Het veiligheidsnet van de test-VM: 0 is uit, anders 5 tot en met 30 minuten (korter geeft de eerste start geen kans, langer is een uur verloren aan een VM zonder agent).
         $safetyNetMinutes = Get-OptionalProperty -InputObject $postBuild -Name 'safetyNetMinutes'
         if ($null -ne $safetyNetMinutes -and [int] $safetyNetMinutes -ne 0 -and ([int] $safetyNetMinutes -lt 5 -or [int] $safetyNetMinutes -gt 30)) {
@@ -1835,13 +1842,42 @@ function Get-AppControlMode {
 
     $section = Get-OptionalProperty -InputObject $Config -Name 'appControl'
     $mode = Get-OptionalProperty -InputObject $section -Name 'mode'
+    # Per beleid een eigen modus (appControl.denyBase: de verbodsbasis, appControl.allowList: de toegestane lijst). Zonder sleutel geldt mode. De eerste gehandhaafde bouw kan zo
+    # alleen de verbodsbasis handhaven. Mode is alleen enforced als beide beleidsregels gehandhaafd zijn: een bouw waarin een van beide audit is, is een auditversie (Test-AuditVersion).
+    $overrides = [ordered]@{ denyBase = (Get-OptionalProperty -InputObject $section -Name 'denyBase'); allowList = (Get-OptionalProperty -InputObject $section -Name 'allowList') }
+    foreach ($name in @($overrides.Keys)) {
+        $value = $overrides[$name]
+        if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string] $value) -and $value -cnotin 'audit', 'enforced') {
+            throw "appControl.$name is audit of enforced, niet '$value'."
+        }
+        if ($null -eq $value -or [string]::IsNullOrWhiteSpace([string] $value)) { $overrides[$name] = $null }
+    }
+    $fromConfig = $true
     if ($null -eq $mode -or [string]::IsNullOrWhiteSpace([string] $mode)) {
-        return [pscustomobject]@{ Mode = 'audit'; FromConfig = $false }
+        $base = 'audit'
+        $fromConfig = $false
     }
-    if ($mode -cnotin 'audit', 'enforced') {
-        throw "appControl.mode is audit of enforced, niet '$mode'."
+    else {
+        if ($mode -cnotin 'audit', 'enforced') {
+            throw "appControl.mode is audit of enforced, niet '$mode'."
+        }
+        $base = [string] $mode
     }
-    return [pscustomobject]@{ Mode = [string] $mode; FromConfig = $true }
+    $deny = $(if ($null -ne $overrides['denyBase']) { [string] $overrides['denyBase'] } else { $base })
+    $allow = $(if ($null -ne $overrides['allowList']) { [string] $overrides['allowList'] } else { $base })
+    # De productiecontrole: een bouw met mode enforced heeft geen van beide beleidsregels in audit (Build-Policy.ps1 weigert dat ook, mode-override-audit).
+    if ($base -ceq 'enforced' -and ($deny -ceq 'audit' -or $allow -ceq 'audit')) {
+        throw "appControl.mode is enforced, maar $(if ($deny -ceq 'audit') { 'appControl.denyBase' } else { 'appControl.allowList' }) is audit. Een gehandhaafde bouw heeft geen van beide beleidsregels in auditmodus; kies mode audit met een override enforced voor een testbouw, of haal de override weg."
+    }
+    $overall = $(if ($deny -ceq 'enforced' -and $allow -ceq 'enforced') { 'enforced' } else { 'audit' })
+    return [pscustomobject]@{
+        Mode = $overall
+        FromConfig = $fromConfig
+        DenyBase = $deny
+        AllowList = $allow
+        Mixed = ($deny -cne $allow)
+        HasOverride = ($null -ne $overrides['denyBase'] -or $null -ne $overrides['allowList'])
+    }
 }
 
 # Is de applicatiecontrole van deze configuratie een audit? Dan is elke versie die ermee gebouwd of getest wordt een auditversie: nooit bruikbaar voor een examen (AuditVersionBanner). Gooit niet.
@@ -1896,6 +1932,9 @@ function Get-PostBuildSettings {
         Sites = @($sites | ForEach-Object { [string] $_ })
         SitesFromConfig = ($null -ne $sitesProperty)
         StartPage = [string] (Get-OptionalProperty -InputObject $section -Name 'startPage' -Default '')
+        # De hulpmiddelen voor toegankelijkheid die het testprofiel aanzet (profielveld accessibility, true); de andere twee staan uit (false) zodra deze sleutel er is.
+        Accessibility = @(@(Get-OptionalProperty -InputObject $section -Name 'accessibility' -Default @()) | Where-Object { $_ } | ForEach-Object { [string] $_ })
+        AccessibilityFromConfig = ($null -ne $section -and $null -ne $section.PSObject.Properties['accessibility'])
         AllowedLocalUsers = @(@(Get-OptionalProperty -InputObject $section -Name 'allowedLocalUsers' -Default @()) | Where-Object { $_ } | ForEach-Object { [string] $_ })
     }
 }
@@ -1953,6 +1992,14 @@ function New-PostBuildProfile {
     }
     if ($settings.StartPage) {
         $profile['startPage'] = $settings.StartPage
+    }
+    # Met postBuild.accessibility (ook een lege lijst) zegt het testprofiel iets over alle drie de hulpmiddelen: aan (true) voor de genoemde, uit (false) voor de rest.
+    if ($settings.AccessibilityFromConfig) {
+        $accessibility = [ordered]@{}
+        foreach ($tool in 'magnifier', 'narrator', 'osk') {
+            $accessibility[$tool] = (@($settings.Accessibility) -ccontains $tool)
+        }
+        $profile['accessibility'] = $accessibility
     }
     $json = ConvertTo-Json -InputObject $profile -Depth 5 -Compress
     $check = Test-JsonAgainstSchema -Json $json -SchemaFile (Join-Path $script:ImageBuildImageRoot 'schemas\profile.schema.json')

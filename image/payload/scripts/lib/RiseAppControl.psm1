@@ -631,6 +631,7 @@ function Read-RiseAppLockerData {
     if ($null -ne $sources) { $sourceKeys = @($sources.PSObject.Properties | ForEach-Object { [string] $_.Name }) }
     $evidenceKinds = @('gemeten', 'afgeleid', 'richtlijn', 'derde')
     $macroPattern = '^(%WINDIR%|%SYSTEM32%)\\'
+    $accessibilityIds = @{}
 
     foreach ($tool in $list) {
         $file = [string] (Get-RiseValue $tool 'file' '')
@@ -652,6 +653,14 @@ function Read-RiseAppLockerData {
         if ($sourceKeys.Count -gt 0 -and ($origin -eq '' -or $sourceKeys -notcontains $origin)) { throw "applocker.json: $file heeft origin '$origin', dat niet in bronnen staat." }
         $evidence = [string] (Get-RiseValue $tool 'evidence' '')
         if ($sourceKeys.Count -gt 0 -and $evidenceKinds -cnotcontains $evidence) { throw "applocker.json: $file heeft evidence '$evidence'; verwacht gemeten, afgeleid, richtlijn of derde." }
+        # Een hulpmiddel dat een profiel kan aanzetten heeft een accessibilityId (osk, narrator of magnifier, dezelfde namen als het profielveld accessibility) en is een hulpmiddel voor toegankelijkheid.
+        $accessibilityId = [string] (Get-RiseValue $tool 'accessibilityId' '')
+        if ($accessibilityId -ne '') {
+            if ($accessibilityId -cnotmatch '^(osk|narrator|magnifier)$') { throw "applocker.json: $file heeft accessibilityId '$accessibilityId'; verwacht osk, narrator of magnifier." }
+            if ((Get-RiseValue $tool 'toegankelijkheid' $false) -ne $true) { throw "applocker.json: $file heeft een accessibilityId maar is niet gemarkeerd met toegankelijkheid true." }
+            if ($accessibilityIds.ContainsKey($accessibilityId)) { throw "applocker.json: de accessibilityId $accessibilityId staat bij twee hulpprogramma's." }
+            $accessibilityIds[$accessibilityId] = $file
+        }
     }
 
     # Mappen onder de map Windows waarin gebruikers kunnen schrijven: uitzonderingen op de toestemmingsregel voor Windows.
@@ -981,6 +990,10 @@ function Get-RiseAppLockerXml {
     -Apps: objecten met Path en optioneel Hash (SHA-256, AppLocker-hash), Publisher (PublisherName van AppLocker),
     ProductName en BinaryName. Een packaged app heeft PackageName en Publisher. Neem ook de kindprocessen van de
     pakketten op: AppLocker beoordeelt elk programma dat een student start, ook als een applicatie het zelf start.
+    -Accessibility: de id's (osk, narrator, magnifier) van de hulpmiddelen voor toegankelijkheid die het profiel aanzet.
+    Voor die hulpmiddelen krijgt de regel voor de map Windows geen uitzondering, dus studenten mogen ze starten;
+    de andere blijven geweigerd (standaard allemaal, ook utilman.exe en sethc.exe, die buiten het plafond staan).
+    Een onbekend id is een fout. Dezelfde uitzondering staat maar een keer in de XML.
     #>
     [CmdletBinding()]
     [OutputType([string])]
@@ -990,7 +1003,8 @@ function Get-RiseAppLockerXml {
         [string] $ShellPath,
         [string] $ShellHash,
         [switch] $AuditOnly,
-        [string] $StudentGroupSid
+        [string] $StudentGroupSid,
+        [AllowEmptyCollection()] [AllowNull()] [string[]] $Accessibility = @()
     )
     $data = Read-RiseAppLockerData -PolicyRoot $PolicyRoot
     $everyone = [string] $data.sids.everyone
@@ -1000,6 +1014,19 @@ function Get-RiseAppLockerXml {
     $mode = [string] $toolRules.mode
     $tools = @($toolRules.tools)
     $enforcement = $(if ($AuditOnly) { 'AuditOnly' } else { 'Enabled' })
+
+    # De hulpmiddelen voor toegankelijkheid die het profiel aanzet: elk id moet bij een hulpprogramma met een accessibilityId horen.
+    $selectableIds = @($tools | Where-Object { $null -ne $_.PSObject.Properties['accessibilityId'] } | ForEach-Object { [string] $_.accessibilityId } | Select-Object -Unique)
+    $enabledAccessibility = @{}
+    foreach ($accessId in @($Accessibility | Where-Object { -not [string]::IsNullOrEmpty($_) })) {
+        if ($selectableIds -cnotcontains $accessId) { throw ("Onbekend hulpmiddel voor toegankelijkheid '" + $accessId + "'; verwacht " + ($selectableIds -join ', ') + '. utilman.exe en sethc.exe staan buiten het plafond.') }
+        $enabledAccessibility[$accessId] = $true
+    }
+    $isEnabledTool = {
+        param($Tool)
+        if ($null -eq $Tool.PSObject.Properties['accessibilityId']) { return $false }
+        return $enabledAccessibility.ContainsKey([string] $Tool.accessibilityId)
+    }
 
     $denySid = $StudentGroupSid
     if ([string]::IsNullOrWhiteSpace($denySid)) { $denySid = [string] (Get-RiseValue $toolRules 'studentGroupSid' '') }
@@ -1099,13 +1126,26 @@ function Get-RiseAppLockerXml {
     # Uitzonderingen op de regel voor de map Windows: de mappen waarin gebruikers kunnen schrijven (altijd) en de
     # hulpprogramma's (in de vorm exceptions), op uitgever en originele bestandsnaam of, zonder naam, op pad.
     $exceptions = @()
+    $exceptionKeys = @{}
     if ($mode -eq 'exceptions') {
         foreach ($tool in $tools) {
+            if (& $isEnabledTool $tool) { continue }
             $toolBinary = [string] (Get-RiseValue $tool 'binaryName' '')
             if ($toolBinary -ne '') {
-                $exceptions += [pscustomobject]@{ Publisher = $publisher; Product = [string] (Get-RiseValue $tool 'productName' '*'); Binary = $toolBinary }
+                $toolProduct = [string] (Get-RiseValue $tool 'productName' '*')
+                $exceptionKey = ($publisher + '|' + $toolProduct + '|' + $toolBinary).ToLowerInvariant()
+                if (-not $exceptionKeys.ContainsKey($exceptionKey)) {
+                    $exceptionKeys[$exceptionKey] = $true
+                    $exceptions += [pscustomobject]@{ Publisher = $publisher; Product = $toolProduct; Binary = $toolBinary }
+                }
             }
-            foreach ($toolPath in @(Get-RiseValue $tool 'paths' @())) { $exceptions += [pscustomobject]@{ Path = [string] $toolPath } }
+            foreach ($toolPath in @(Get-RiseValue $tool 'paths' @())) {
+                $exceptionKey = ('path|' + [string] $toolPath).ToLowerInvariant()
+                if (-not $exceptionKeys.ContainsKey($exceptionKey)) {
+                    $exceptionKeys[$exceptionKey] = $true
+                    $exceptions += [pscustomobject]@{ Path = [string] $toolPath }
+                }
+            }
         }
     }
     foreach ($folder in $folderExceptionList) { $exceptions += [pscustomobject]@{ Path = [string] $folder.path } }
@@ -1140,6 +1180,7 @@ function Get-RiseAppLockerXml {
 
     if ($mode -eq 'deny') {
         foreach ($tool in $tools) {
+            if (& $isEnabledTool $tool) { continue }
             $toolBinary = [string] (Get-RiseValue $tool 'binaryName' '')
             if ($toolBinary -ne '') {
                 Add-RiseAlRule -Collection $exe -Kind Publisher -Key ('exe/deny/' + ([string] $tool.file).ToLowerInvariant() + '/' + $toolBinary.ToLowerInvariant()) -Name ('Studenten: ' + $tool.file + ' niet toegestaan') -Description 'Verbod op uitgever en originele bestandsnaam.' -Sid $denySid -Action Deny -Publisher $publisher -Product ([string] (Get-RiseValue $tool 'productName' '*')) -Binary $toolBinary
@@ -1415,6 +1456,54 @@ function Get-RiseAppLockerState {
     }
 }
 
+function Get-RiseAppLockerAccessibility {
+    <#
+    .SYNOPSIS
+    Welke hulpmiddelen voor toegankelijkheid een student volgens het effectieve AppLocker-beleid kan starten, voor de probe.
+    .DESCRIPTION
+    Leest het effectieve beleid (Get-RiseAppLockerState) en zoekt de uitzonderingen op de regel voor de map Windows voor Everyone (collectie Exe).
+    Een hulpprogramma met toegankelijkheid true in applocker.json dat daar geen uitzondering heeft, mag een student starten. Het resultaat heeft
+    PolicyPresent (de regel voor de map Windows is gevonden), Open (de id's van de hulpmiddelen die een profiel kan aanzetten en die nu starten:
+    osk, narrator en magnifier) en FixedOpen (de bestanden zonder id, utilman.exe en sethc.exe, die nu starten en dat nooit mogen). -State is een
+    al gelezen Get-RiseAppLockerState; -Runner vervangt de echte aanroepen (zie Get-RiseAppLockerState).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $PolicyRoot,
+        [scriptblock] $Runner,
+        $State
+    )
+    $data = Read-RiseAppLockerData -PolicyRoot $PolicyRoot
+    if ($null -eq $State) { $State = Get-RiseAppLockerState -Runner $Runner }
+    $everyone = [string] $data.sids.everyone
+    $publisher = ([string] $data.toolRules.publisher).ToLowerInvariant()
+    $windowsCondition = 'path:' + ([string] $data.windowsFolder.path).ToLowerInvariant()
+    $exceptions = $null
+    foreach ($collection in @($State.Collections | Where-Object { $_.Type -ceq 'Exe' })) {
+        foreach ($rule in @($collection.Rules)) {
+            if ($rule.Kind -ceq 'Path' -and $rule.Action -ceq 'Allow' -and $rule.Sid -ceq $everyone -and $rule.Condition -ceq $windowsCondition) {
+                $exceptions = @($rule.Exceptions | ForEach-Object { [string] $_ })
+            }
+        }
+    }
+    $open = New-Object System.Collections.Generic.List[string]
+    $fixedOpen = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $exceptions) {
+        foreach ($tool in @($data.toolRules.tools | Where-Object { $null -ne $_.PSObject.Properties['toegankelijkheid'] -and $_.toegankelijkheid -eq $true })) {
+            $key = 'publisher:' + $publisher + '|' + ([string] (Get-RiseValue $tool 'productName' '*')).ToLowerInvariant() + '|' + ([string] (Get-RiseValue $tool 'binaryName' '')).ToLowerInvariant() + '|'
+            $blocked = (@($exceptions | Where-Object { $_.StartsWith($key, [System.StringComparison]::Ordinal) }).Count -gt 0)
+            if ($blocked) { continue }
+            if ($null -ne $tool.PSObject.Properties['accessibilityId']) { $open.Add([string] $tool.accessibilityId) }
+            else { $fixedOpen.Add(([string] $tool.file).ToLowerInvariant()) }
+        }
+    }
+    return [pscustomobject]@{
+        PolicyPresent = ($null -ne $exceptions)
+        Open = [string[]] @($open.ToArray() | Sort-Object)
+        FixedOpen = [string[]] @($fixedOpen.ToArray() | Sort-Object)
+    }
+}
+
 #endregion
 
 Export-ModuleMember -Function @(
@@ -1430,5 +1519,6 @@ Export-ModuleMember -Function @(
     'Get-RiseAppLockerSummary',
     'Get-RiseAppLockerFingerprint',
     'Set-RiseAppLockerPolicy',
-    'Get-RiseAppLockerState'
+    'Get-RiseAppLockerState',
+    'Get-RiseAppLockerAccessibility'
 )

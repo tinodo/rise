@@ -41,7 +41,10 @@ function New-BuildPolicyEnvironment {
     param(
         [string] $ConfigMode = 'audit',
         [switch] $ResolveSigners,
-        [string] $Workspace
+        [string] $Workspace,
+        [string] $DenyBase,
+        [string] $AllowList,
+        [string[]] $Accessibility = @()
     )
     if (-not $Workspace) { $Workspace = New-RuntimeWorkspace }
     $imageRoot = $script:BuildPolicyImageRoot
@@ -64,6 +67,17 @@ function New-BuildPolicyEnvironment {
     $config = [System.IO.File]::ReadAllText((Join-Path $imageRoot 'config\rise-test.json'))
     if ($ConfigMode -eq '') { $config = [regex]::Replace($config, '"appControl"\s*:\s*\{[^}]*\}\s*,', '') }
     else { $config = $config.Replace('"mode": "audit"', ('"mode": "' + $ConfigMode + '"')) }
+    # Een modus per beleid (appControl.denyBase en appControl.allowList) en het plafond van de toegankelijkheid (accessibility.allowed).
+    if ($DenyBase -or $AllowList) {
+        $extra = ''
+        if ($DenyBase) { $extra += ', "denyBase": "' + $DenyBase + '"' }
+        if ($AllowList) { $extra += ', "allowList": "' + $AllowList + '"' }
+        $config = [regex]::Replace($config, '("appControl"\s*:\s*\{\s*"mode"\s*:\s*"[a-z]+")', ('${1}' + $extra))
+    }
+    if (@($Accessibility).Count -gt 0) {
+        $listText = (@($Accessibility | ForEach-Object { '"' + $_ + '"' })) -join ', '
+        $config = [regex]::Replace($config, '("edge"\s*:\s*\{[^}]*\}\s*,)', ('${1}' + "`n  " + '"accessibility": { "allowed": [' + $listText + '] },'))
+    }
     [System.IO.File]::WriteAllText((Join-Path $build 'config.json'), $config, [System.Text.Encoding]::ASCII)
     if ($ResolveSigners) { Write-ResolvedPlatformSigners -Path (Join-Path $build 'policy\appcontrol\platform-signers.json') }
 
@@ -88,10 +102,20 @@ function New-BuildPolicyHooks {
         FailCompile = $false
         WritableFolders = @()
         FolderScans = 0
+        LogCalls = (New-Object System.Collections.Generic.List[string])
+        LogSize = 67108864
+        FailLog = $false
     }
     $folderScanner = {
         $state.FolderScans++
         return $state.WritableFolders
+    }.GetNewClosure()
+    # Het zetten van de grootte van het logboek van Code Integrity (wevtutil): de nep geeft de teruggelezen grootte terug.
+    $logResizer = {
+        param($LogName, $MaxBytes)
+        [void] $state.LogCalls.Add($LogName + '|' + $MaxBytes)
+        if ($state.FailLog) { throw 'wevtutil mislukt (nep)' }
+        return $state.LogSize
     }.GetNewClosure()
     $compiler = {
         param($XmlPath, $CipPath)
@@ -121,7 +145,7 @@ function New-BuildPolicyHooks {
         }
         return (New-RiseCiInventory -Hashes $hashes)
     }.GetNewClosure()
-    return [pscustomobject]@{ State = $state; Compiler = $compiler; Scanner = $scanner; FolderScanner = $folderScanner }
+    return [pscustomobject]@{ State = $state; Compiler = $compiler; Scanner = $scanner; FolderScanner = $folderScanner; LogResizer = $logResizer }
 }
 
 # Draait Build-Policy.ps1 met de omgeving en de haken. Geeft de afsluitcode en de uitvoer terug.
@@ -145,6 +169,7 @@ function Invoke-BuildPolicyScript {
         $arguments['Compiler'] = $Hooks.Compiler
         $arguments['Scanner'] = $Hooks.Scanner
         $arguments['FolderScanner'] = $Hooks.FolderScanner
+        $arguments['LogResizer'] = $Hooks.LogResizer
     }
     elseif ($null -ne $Hooks) {
         if ($null -ne $Hooks.Scanner) { $arguments['Scanner'] = $Hooks.Scanner }

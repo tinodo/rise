@@ -9,7 +9,8 @@ $sampleProfileJson = [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples '
 $ceilingJson = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
 $fixedCheckNames = @('firstBootCompleted', 'rebootDone', 'profileValid', 'profileApplied', 'appControlAllowEnforced', 'appControlDenyEnforced',
     'appControlNoForeignPacks', 'commandLineAuditingOff', 'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
-    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent', 'captureLeftoverProfile', 'buildMarkerAbsent', 'xamlFixPresent')
+    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent', 'captureLeftoverProfile', 'buildMarkerAbsent', 'xamlFixPresent',
+    'accessibilityMatches')
 
 # Providers waarbij alles klopt. Een test verandert een provider om een fout na te bootsen.
 function New-GoodProviders {
@@ -28,7 +29,7 @@ Invoke-ImageTest -Name 'Gereed: alle checks waar, in de vaste volgorde en met de
     $readiness = Get-RiseReadiness -Providers (New-GoodProviders)
     Assert-True $readiness.Ready ('gereed: ' + ($readiness.Reasons -join ','))
     Assert-Equal 0 $readiness.Reasons.Count 'geen redenen'
-    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 24 checks'
+    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 25 checks'
     foreach ($name in $fixedCheckNames) { Assert-True ($readiness.Checks[$name] -eq $true) "$name is waar" }
     Assert-Equal 'exam-sample' $readiness.ProfileId 'profiel-id'
     Assert-Equal 0 $readiness.Errors.Count 'geen providerfouten'
@@ -547,6 +548,59 @@ Invoke-ImageTest -Name 'Gereed: Edge als platformapplicatie moet op zijn pad sta
     Assert-True (Get-RiseReadiness -Providers $p).Ready 'uit of niet geconfigureerd: gereed'
 }
 
+Invoke-ImageTest -Name 'Gereed: accessibilityMatches vergelijkt het effectieve AppLocker-beleid met het profiel (utilman en sethc nooit)' -Action {
+    $profileOn = '{"schemaVersion":1,"profileId":"exam-sample","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/start","accessibility":{"osk":true,"magnifier":true,"narrator":false}}'
+    $ceilingWith = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"],"accessibility":["magnifier","osk"]}'
+    $state = { param([bool] $Present, [string[]] $Open, [string[]] $Fixed) [pscustomobject]@{ PolicyPresent = $Present; Open = [string[]] $Open; FixedOpen = [string[]] $Fixed } }
+
+    # Zonder het veld in het profiel: geen enkel hulpmiddel open.
+    Assert-True (Get-RiseReadiness -Providers (New-GoodProviders)).Ready 'zonder het veld en met alles geweigerd: gereed'
+    $p = New-GoodProviders; $open = & $state $true @('osk') @()
+    $p.AppLockerAccessibility = { $open }.GetNewClosure()
+    Assert-OnlyFails $p 'accessibilityMatches' 'accessibility-differs' 'osk is open terwijl het profiel er niets over zegt'
+    $p = New-GoodProviders; $open = & $state $true @() @('sethc.exe')
+    $p.AppLockerAccessibility = { $open }.GetNewClosure()
+    Assert-OnlyFails $p 'accessibilityMatches' 'accessibility-differs' 'sethc is open: dat mag nooit'
+    $p = New-GoodProviders; $open = & $state $true @() @('utilman.exe', 'sethc.exe')
+    $p.AppLockerAccessibility = { $open }.GetNewClosure()
+    Assert-OnlyFails $p 'accessibilityMatches' 'accessibility-differs' 'utilman en sethc zijn open'
+
+    # Met het veld: precies de hulpmiddelen met true zijn open.
+    $p = New-RuntimeGoodProviders -ProfileJson $profileOn -CeilingJson $ceilingWith; $open = & $state $true @('magnifier', 'osk') @()
+    $p.AppLockerAccessibility = { $open }.GetNewClosure()
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'osk en magnifier aan en open: gereed'
+    $p = New-RuntimeGoodProviders -ProfileJson $profileOn -CeilingJson $ceilingWith; $open = & $state $true @('osk', 'magnifier') @()
+    $p.AppLockerAccessibility = { $open }.GetNewClosure()
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'de volgorde van de lijst doet er niet toe'
+    $p = New-RuntimeGoodProviders -ProfileJson $profileOn -CeilingJson $ceilingWith; $open = & $state $true @('osk') @()
+    $p.AppLockerAccessibility = { $open }.GetNewClosure()
+    Assert-OnlyFails $p 'accessibilityMatches' 'accessibility-differs' 'magnifier aan in het profiel maar geweigerd in AppLocker'
+    $p = New-RuntimeGoodProviders -ProfileJson $profileOn -CeilingJson $ceilingWith; $open = & $state $true @() @()
+    $p.AppLockerAccessibility = { $open }.GetNewClosure()
+    Assert-OnlyFails $p 'accessibilityMatches' 'accessibility-differs' 'het profiel zet ze aan maar AppLocker weigert alles'
+    $p = New-RuntimeGoodProviders -ProfileJson $profileOn -CeilingJson $ceilingWith; $open = & $state $true @('magnifier', 'narrator', 'osk') @()
+    $p.AppLockerAccessibility = { $open }.GetNewClosure()
+    Assert-OnlyFails $p 'accessibilityMatches' 'accessibility-differs' 'narrator is open terwijl het profiel hem uitzet'
+
+    # Het beleid is niet gelezen of de provider antwoordt niet: niet in orde.
+    $p = New-GoodProviders; $open = & $state $false @() @()
+    $p.AppLockerAccessibility = { $open }.GetNewClosure()
+    Assert-OnlyFails $p 'accessibilityMatches' 'accessibility-differs' 'de regel voor de map Windows is niet gevonden in het effectieve beleid'
+    $p = New-GoodProviders; $p.AppLockerAccessibility = { $null }
+    Assert-OnlyFails $p 'accessibilityMatches' 'accessibility-differs' 'geen antwoord'
+    $p = New-GoodProviders; $p.AppLockerAccessibility = { throw 'boem' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'accessibility-differs,probe-error' ($readiness.Reasons -join ',') 'een providerfout geeft de reden en probe-error'
+    $p = New-GoodProviders; $p.Remove('AppLockerAccessibility')
+    Assert-Equal 'accessibility-differs,probe-error' ((Get-RiseReadiness -Providers $p).Reasons -join ',') 'een ontbrekende provider'
+
+    # Een profiel dat buiten het plafond valt, is al profile-invalid; de check zelf vergelijkt alleen de stand.
+    $p = New-RuntimeGoodProviders -ProfileJson $profileOn -CeilingJson '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'; $open = & $state $true @('magnifier', 'osk') @()
+    $p.AppLockerAccessibility = { $open }.GetNewClosure()
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'profile-invalid' ($readiness.Reasons -join ',') 'zonder plafond voor toegankelijkheid is het profiel ongeldig; de stand komt wel overeen met het profiel'
+}
+
 Invoke-ImageTest -Name 'Gereed: een providerfout maakt de check onwaar en voegt probe-error toe' -Action {
     $p = New-GoodProviders; $p.Listeners = { throw 'boem' }
     $readiness = Get-RiseReadiness -Providers $p
@@ -590,7 +644,7 @@ Invoke-ImageTest -Name 'Probe-resultaat: geldig volgens het schema, compact, ASC
     Assert-Equal '2026.12.1' $parsed.imageVersion 'imageVersion'
     Assert-Equal '26200.1000' $parsed.windowsBuild 'windowsBuild'
     Assert-Equal 'exam-sample' $parsed.profile 'profiel'
-    Assert-Equal 24 @($parsed.checks.PSObject.Properties).Count 'vierentwintig checks'
+    Assert-Equal 25 @($parsed.checks.PSObject.Properties).Count 'vijfentwintig checks'
 
     $p = New-GoodProviders; $p.Listeners = { , @(5986) }
     $json = New-RiseProbeResult -Readiness (Get-RiseReadiness -Providers $p) -ImageInfo $info -ProfileId 'exam-sample'

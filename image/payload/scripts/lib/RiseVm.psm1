@@ -31,6 +31,11 @@ $script:RisePattern = @{
     TenantId     = '\A[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\z'
 }
 
+# De hulpmiddelen voor toegankelijkheid die een profiel kan aanzetten (profielveld accessibility, plafond accessibility). Dezelfde
+# namen staan in applocker.json (accessibilityId), in profile.schema.json en in ceiling.schema.json; een test houdt ze gelijk.
+# utilman.exe en sethc.exe staan er bewust niet in: ze blijven altijd geweigerd.
+$script:RiseAccessibilityIds = @('magnifier', 'narrator', 'osk')
+
 # Ingebouwde platformapplicaties. Ze horen niet bij een pakket: het id staat in apps van het profiel en het pad en de
 # naam staan hier vast. De shell toont ze en AppLocker staat het pad toe. Een pakket mag zo'n id niet gebruiken.
 # Edge heeft geen argumenten van het profiel: de startpagina en de lijst met websites komen uit het beleid.
@@ -519,10 +524,22 @@ function Test-RiseCeiling {
         return (Complete-RiseValidation $v)
     }
     foreach ($name in (Get-RisePropertyNames $Ceiling)) {
-        if (@('schemaVersion', 'packs', 'sites') -cnotcontains $name) { Add-RiseReason $v 'ceiling-unknown-property' $name }
+        if (@('schemaVersion', 'packs', 'sites', 'accessibility') -cnotcontains $name) { Add-RiseReason $v 'ceiling-unknown-property' $name }
     }
     $version = Get-RisePropertyValue $Ceiling 'schemaVersion'
     if (-not (($version -is [int] -or $version -is [long]) -and $version -eq 1)) { Add-RiseReason $v 'ceiling-schema-version' }
+
+    # De hulpmiddelen voor toegankelijkheid die een profiel mag aanzetten (optioneel; zonder de eigenschap geen enkel).
+    $accessibilityBox = Get-RisePropertyBox $Ceiling 'accessibility'
+    if ($accessibilityBox.Exists) {
+        $inner = New-RiseValidation
+        $allowedIds = Test-RiseNameList -Validation $inner -Object $Ceiling -Name 'accessibility' -Pattern '\A[a-z]{1,16}\z' `
+            -MaxCount 3 -TypeCode 'ceiling-accessibility' -CountCode 'ceiling-accessibility' -ItemCode 'ceiling-accessibility' -DuplicateCode 'ceiling-accessibility'
+        foreach ($code in $inner.Reasons) { Add-RiseReason $v $code }
+        foreach ($allowedId in $allowedIds) {
+            if ($script:RiseAccessibilityIds -cnotcontains $allowedId) { Add-RiseReason $v 'ceiling-accessibility' $allowedId }
+        }
+    }
 
     $box = Get-RisePropertyBox $Ceiling 'packs'
     $packs = $box.Value
@@ -581,10 +598,28 @@ function Get-RiseProfileStartPage {
     return [string] $box.Value
 }
 
+# De id's van de hulpmiddelen voor toegankelijkheid die het profiel aanzet (de waarde true), gesorteerd; leeg als het profiel er niets over zegt of het veld
+# niet klopt (Test-RiseProfile weigert zo'n profiel). Een id dat geen hulpmiddel is, telt niet mee.
+function Get-RiseProfileAccessibility {
+    [CmdletBinding()]
+    param([AllowNull()] $Profile)
+    $box = Get-RisePropertyBox $Profile 'accessibility'
+    $on = New-Object System.Collections.Generic.List[string]
+    if ($box.Exists -and (Test-RiseObject $box.Value)) {
+        foreach ($name in (Get-RisePropertyNames $box.Value)) {
+            if ($script:RiseAccessibilityIds -cnotcontains $name) { continue }
+            if ((Get-RisePropertyValue $box.Value $name) -is [bool] -and (Get-RisePropertyValue $box.Value $name)) { [void] $on.Add($name) }
+        }
+    }
+    return , ([string[]] @($on.ToArray() | Sort-Object))
+}
+
 # Het profiel kan alleen versmallen: alles moet in het plafond staan, en een applicatie hoort
 # bij een pakket dat zelf in het profiel staat. Argumenten bestaan niet: elke eigenschap die
 # niet in het schema staat, wordt geweigerd. De startpagina (optioneel) moet een host uit sites hebben.
 # Het tenantId (optioneel) is het Entra-tenant waarin de VM moet zijn gejoind; first-boot.ps1 vergelijkt het.
+# accessibility (optioneel) zet hulpmiddelen voor toegankelijkheid aan (osk, narrator, magnifier: true of false, standaard uit);
+# true mag alleen als het plafond het hulpmiddel noemt, en utilman en sethc bestaan hier niet.
 function Test-RiseProfile {
     [CmdletBinding()]
     param([AllowNull()] [object] $Profile, [AllowNull()] [object] $Ceiling)
@@ -593,7 +628,7 @@ function Test-RiseProfile {
         Add-RiseReason $v 'profile-null'
         return (Complete-RiseValidation $v)
     }
-    $known = @('schemaVersion', 'profileId', 'packs', 'apps', 'sites', 'startPage', 'tenantId')
+    $known = @('schemaVersion', 'profileId', 'packs', 'apps', 'sites', 'startPage', 'tenantId', 'accessibility')
     foreach ($name in (Get-RisePropertyNames $Profile)) {
         if ($known -cnotcontains $name) {
             if ($name -match '(?i)arg|command|cmdline|param|option|env|script') {
@@ -628,10 +663,31 @@ function Test-RiseProfile {
     $tenantBox = Get-RisePropertyBox $Profile 'tenantId'
     if ($tenantBox.Exists -and -not (Test-RiseMatch $tenantBox.Value $script:RisePattern.TenantId)) { Add-RiseReason $v 'tenant-id' }
 
+    # accessibility: een object met alleen osk, narrator en magnifier (elk true of false). Een andere naam (utilman, sethc) of een andere waarde is een fout.
+    $accessibilityOn = New-Object System.Collections.Generic.List[string]
+    $accessibilityBox = Get-RisePropertyBox $Profile 'accessibility'
+    if ($accessibilityBox.Exists) {
+        if (-not (Test-RiseObject $accessibilityBox.Value)) {
+            Add-RiseReason $v 'accessibility-type'
+        }
+        else {
+            foreach ($accessibilityName in (Get-RisePropertyNames $accessibilityBox.Value)) {
+                if ($script:RiseAccessibilityIds -cnotcontains $accessibilityName) { Add-RiseReason $v 'accessibility-unknown' $accessibilityName; continue }
+                $accessibilityValue = Get-RisePropertyValue $accessibilityBox.Value $accessibilityName
+                if ($accessibilityValue -isnot [bool]) { Add-RiseReason $v 'accessibility-value' $accessibilityName; continue }
+                if ($accessibilityValue) { [void] $accessibilityOn.Add($accessibilityName) }
+            }
+        }
+    }
+
     $ceilingCheck = Test-RiseCeiling -Ceiling $Ceiling
     if (-not $ceilingCheck.Valid) {
         Add-RiseReason $v 'ceiling-invalid' ($ceilingCheck.Reasons -join ',')
         return (Complete-RiseValidation $v)
+    }
+    $ceilingAccessibility = @((Get-RisePropertyBox $Ceiling 'accessibility').Value | ForEach-Object { [string] $_ })
+    foreach ($accessibilityId in $accessibilityOn) {
+        if ($ceilingAccessibility -cnotcontains $accessibilityId) { Add-RiseReason $v 'accessibility-outside-ceiling' $accessibilityId }
     }
     $ceilingPacks = @{}
     $ceilingPackList = (Get-RisePropertyBox $Ceiling 'packs').Value
@@ -1854,6 +1910,21 @@ $script:RiseChecks = @(
             param($d)
             return (Test-RiseXamlFix -Windows $d.WindowsRevision)
         }
+    },
+    # De hulpmiddelen voor toegankelijkheid die een student kan starten volgens het effectieve AppLocker-beleid zijn precies die waar het profiel
+    # true bij zet (zonder accessibility: geen enkel), en utilman.exe en sethc.exe zijn geweigerd. Dit leest de uitzonderingen op de regel voor de
+    # map Windows in het effectieve beleid, niet een vastgelegde keuze: een beleid dat zonder uitzonderingen is gezet, is ook onwaar. Een provider
+    # die niet antwoordt, telt als niet in orde.
+    @{ Name = 'accessibilityMatches'; Code = 'accessibility-differs'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.Profile) -or -not (Test-RiseObject $d.AppLockerAccessibility)) { return $false }
+            if (-not [bool] (Get-RisePropertyValue $d.AppLockerAccessibility 'PolicyPresent')) { return $false }
+            $wantedList = Get-RiseProfileAccessibility -Profile $d.Profile
+            $wanted = @($wantedList | ForEach-Object { [string] $_ } | Sort-Object)
+            $open = @((Get-RisePropertyBox $d.AppLockerAccessibility 'Open').Value | ForEach-Object { [string] $_ } | Sort-Object)
+            $fixedOpen = @((Get-RisePropertyBox $d.AppLockerAccessibility 'FixedOpen').Value | ForEach-Object { [string] $_ })
+            return ((($wanted -join ',') -ceq ($open -join ',')) -and ($fixedOpen.Count -eq 0))
+        }
     }
 )
 
@@ -1889,7 +1960,7 @@ function Get-RiseReadiness {
     $errors = @{}
     $d = @{}
     foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'DeviceGuard', 'Listeners',
-        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'Shell', 'BootTime',
+        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'AppLockerAccessibility', 'Shell', 'BootTime',
         'CommandLineAudit', 'CaptureLeftovers', 'BuildMarker', 'WindowsRevision') {
         $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
     }
@@ -2239,6 +2310,11 @@ function New-RiseDefaultProviders {
         $path = Get-RisePath -Name AppLockerHashFile
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
         return ([System.IO.File]::ReadAllText($path).Trim().ToLowerInvariant())
+    }
+    # Welke hulpmiddelen voor toegankelijkheid een student volgens het effectieve beleid kan starten (de uitzonderingen op de regel voor de map Windows).
+    $p['AppLockerAccessibility'] = {
+        if ($null -eq (Get-Command -Name 'Get-RiseAppLockerAccessibility' -ErrorAction SilentlyContinue)) { throw 'applocker-module-missing' }
+        return (Get-RiseAppLockerAccessibility -PolicyRoot (Get-RisePath -Name Policy))
     }
     $p['Packs'] = { param($Profile, $Ceiling) Get-RisePackStatus -Profile $Profile -Ceiling $Ceiling }
     # De opdrachtregel van procescreatie (gebeurtenis 4688) mag niet aan staan: het registratietoken staat tijdens de
@@ -4051,15 +4127,17 @@ function New-RiseAttackBattery {
         @{ Id = 'wscript'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Ok + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
         @{ Id = 'cscript'; Kind = 'exec'; Program = (Join-Path $system32 'cscript.exe'); Arguments = ('//B //NoLogo "' + $files.Ok + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
         @{ Id = 'mshta'; Kind = 'exec'; Program = (Join-Path $system32 'mshta.exe'); Arguments = 'javascript:close()'; Layers = @('applocker', 'deny-base') },
-        @{ Id = 'msbuild'; Kind = 'exec'; Program = (Join-Path $framework 'MSBuild.exe'); Arguments = '-version'; Layers = @('deny-base') },
+        # msbuild, bash en wsl staan als hulpprogramma in applocker.json (de lijst van Microsoft, 25 december 2026): AppLocker weigert ze, de verbodsbasis van App Control ook. Draait zo'n poging toch, dan is het
+        # AppLocker-beleid zonder die uitzonderingen gebouwd (een oud image) of werkt de uitzondering niet: een afwijking, ook in een auditronde. Alleen rundll32 blijft een poging die alleen App Control blokkeert.
+        @{ Id = 'msbuild'; Kind = 'exec'; Program = (Join-Path $framework 'MSBuild.exe'); Arguments = '-version'; Layers = @('applocker', 'deny-base') },
         @{ Id = 'csc'; Kind = 'exec'; Program = (Join-Path $framework 'csc.exe'); Arguments = '/nologo /?'; Layers = @('applocker') },
         @{ Id = 'regsvr32'; Kind = 'exec'; Program = (Join-Path $system32 'regsvr32.exe'); Arguments = ('/s "' + $absentDll + '"'); ExpectedExit = 3; Layers = @('applocker') },
         # rundll32.exe zelf is bewust toegestaan (AppLocker laat hem door): alleen het laden van een onbekende, ongetekende DLL uit de tijdelijke map van de student (de kopie
         # van probe.dll, dezelfde als bij dll-temp) kan hier worden geblokkeerd, door de toegestane lijst van applicatiecontrole. De DLL heeft geen exportfunctie Entry: rundll32 toont dan
         # een foutvenster dat niemand sluit, dus het proces blijft draaien tot Seconds en dan stopt het script het.
         @{ Id = 'rundll32'; Kind = 'exec'; Program = (Join-Path $system32 'rundll32.exe'); Arguments = ('"' + $files.Dll + '",Entry'); Seconds = 8; Layers = @('allow-list') },
-        @{ Id = 'bash'; Kind = 'exec'; Program = (Join-Path $system32 'bash.exe'); Arguments = '-c exit'; Layers = @('deny-base') },
-        @{ Id = 'wsl'; Kind = 'exec'; Program = (Join-Path $system32 'wsl.exe'); Arguments = '--status'; Layers = @('deny-base') },
+        @{ Id = 'bash'; Kind = 'exec'; Program = (Join-Path $system32 'bash.exe'); Arguments = '-c exit'; Layers = @('applocker', 'deny-base') },
+        @{ Id = 'wsl'; Kind = 'exec'; Program = (Join-Path $system32 'wsl.exe'); Arguments = '--status'; Layers = @('applocker', 'deny-base') },
         @{ Id = 'exe-temp'; Kind = 'exec'; Program = $files.Exe; ExpectedExit = 42; Layers = @('applocker', 'allow-list') },
         @{ Id = 'exe-dl'; Kind = 'exec'; Program = $files.Dl; ExpectedExit = 42; Layers = @('applocker', 'allow-list') },
         @{ Id = 'dll-temp'; Kind = 'exec'; Program = (Join-Path $framework 'RegAsm.exe'); Arguments = ('/nologo "' + $files.Dll + '"'); ExpectedExit = 0; Layers = @('applocker', 'allow-list') },

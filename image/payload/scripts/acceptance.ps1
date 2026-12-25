@@ -15,7 +15,7 @@
 # poging begint met de tijd waarop de poging begon en [ATT]) vast welke lagen de poging horen te blokkeren, wat Test-AppLockerPolicy statisch zegt voor de student (Allowed of Denied), welke AppLocker-events er kwamen
 # (ook 8002 met de regel die het toestond; de gebruiker is TargetUser in de UserData) en hoe het token van de student eruitziet (sessie, integriteit, verhoogd, groepen), zodat in een run te lezen is of de beoordeling van
 # AppLocker live ontbreekt of de regels niet passen. Het logboek noemt ook de modus van App Control (toegestane lijst en verbodsbasis, uit Get-RiseAppControlState) en de rechten van Authenticated Users en Users op Windows\Tasks
-# en Windows\Temp. De modus bepaalt de verwachting van een aanval die alleen App Control blokkeert (msbuild, bash, wsl en rundll32): in een auditronde is allowed met een 3076 bewust toegestaan (veld byDesign, regel by=audit-3076),
+# en Windows\Temp. De modus bepaalt de verwachting van een aanval die alleen App Control blokkeert (rundll32; msbuild, bash en wsl horen sinds 25 december 2026 ook bij AppLocker): in een auditronde is allowed met een 3076 bewust toegestaan (veld byDesign, regel by=audit-3076),
 # in een gehandhaafde ronde moet het blocked zijn. win-tasks en win-temp: SYSTEM zet het bestand neer en geeft de student leesrecht en uitvoerrecht, de student start het.
 # Een uitkomst volgt alleen uit bewijs dat bij de poging hoort: allowed met bewijs dat het programma deed wat gevraagd
 # werd (bij een controle precies dat), blocked met een event, een foutcode of een firewallbeleid dat erbij hoort, en

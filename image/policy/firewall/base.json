@@ -96,13 +96,13 @@
     },
     {
       "name": "rise-avd-turn-optional",
-      "description": "OPTIONEEL: relay (TURN) naar 51.5.0.0/16 (UDP 3478). Zonder deze regel gaat AVD via TCP. NIET GEMETEN en NIET bewezen: de binding aan TermService (aanname).",
+      "description": "OPTIONEEL: relay (TURN) naar 51.5.0.0/16 (UDP 3478) voor SYSTEM; anders gaat AVD via TCP. 5157 toonde rdagentbootloader.exe als bron. NIET GEMETEN en NIET bewezen: SYSTEM (afgeleid), UDP-gebruik.",
       "action": "Allow",
       "direction": "Outbound",
       "protocol": "UDP",
       "remoteAddresses": ["51.5.0.0/16"],
       "remotePorts": [3478],
-      "service": "TermService"
+      "localUser": "D:(A;;CC;;;S-1-5-18)"
     },
     {
       "name": "rise-activation-kms",

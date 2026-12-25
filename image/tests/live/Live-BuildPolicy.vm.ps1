@@ -76,6 +76,13 @@ Invoke-ImageTest -Name 'Live: Build-Shell.ps1 en Build-Policy.ps1 bouwen de boom
         # De bouw scant de map Windows met de echte functie (verhoogd, volledig) en voegt wat nieuw is toe aan applocker.json.
         Assert-True ($result.Text -match 'de scan van de map Windows vond (\d+) beschrijfbare map\(pen\), (\d+) nog geen uitzondering') 'de bouw heeft de map Windows gescand'
         ('SCAN-BOUW: ' + $matches[1] + ' beschrijfbare mappen onder Windows gevonden, ' + $matches[2] + ' daarvan nog geen uitzondering in applocker.json') | Out-Host
+        # De laatste stap zet het logboek van Code Integrity op 64 MB met het echte wevtutil en leest het terug (verhoogd op de runner).
+        Assert-True ($result.Text -match '- logboek Microsoft-Windows-CodeIntegrity/Operational: maximale grootte 67108864 bytes') 'de bouw zette het logboek van Code Integrity op 64 MB en las het terug'
+        $wevtutil = Join-Path $env:SystemRoot 'Sysnative\wevtutil.exe'
+        if (-not (Test-Path -LiteralPath $wevtutil)) { $wevtutil = Join-Path $env:SystemRoot 'System32\wevtutil.exe' }
+        $logInfo = @(& $wevtutil gl 'Microsoft-Windows-CodeIntegrity/Operational' | ForEach-Object { [string] $_ })
+        Assert-True (@($logInfo | Where-Object { $_ -match '^\s*maxSize:\s*67108864\s*$' }).Count -eq 1) ('wevtutil gl meldt maxSize 67108864: ' + (($logInfo | Where-Object { $_ -match 'maxSize' }) -join ' '))
+        ('METING: het logboek van Code Integrity is na de stap ' + (($logInfo | Where-Object { $_ -match 'maxSize' }) -join ' ').Trim()) | Out-Host
 
         $policy = $environment.Policy
         $expected = @('appcontrol\base-allow.cip', 'appcontrol\base-deny.cip', 'appcontrol\packs\rise-testapp.cip', 'applocker\applocker.json',

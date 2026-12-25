@@ -405,6 +405,61 @@ Invoke-ImageTest -Name 'apply-profile: een profiel met alleen Edge en een plafon
     }
 }
 
+Invoke-ImageTest -Name 'apply-profile: accessibility in het profiel haalt de uitzonderingen van die hulpmiddelen uit AppLocker; zonder het veld blijven ze geweigerd; utilman en sethc blijven altijd geweigerd; buiten het plafond is het profiel ongeldig' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $profilePath = Join-Path $environment.Root 'state\profile.json'
+        [IO.File]::WriteAllText((Join-Path $environment.Root 'policy\ceiling.json'), '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"],"accessibility":["magnifier","osk"]}')
+        $base = '{"schemaVersion":1,"profileId":"exam-sample","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"]'
+        # De originele bestandsnamen die AppLocker voor studenten weigert (uitzonderingen op de regel voor de map Windows).
+        $refused = {
+            param([string] $Xml)
+            $document = [xml] $Xml
+            $rule = $document.SelectSingleNode('//RuleCollection[@Type="Exe"]/FilePathRule[Conditions/FilePathCondition/@Path="%WINDIR%\*"]')
+            return @($rule.SelectNodes('Exceptions/FilePublisherCondition') | ForEach-Object { $_.GetAttribute('BinaryName') })
+        }
+        $tools = @{ osk = 'OSK.EXE'; narrator = 'SR.EXE'; magnifier = 'SCREENMAGNIFIER.EXE' }
+
+        # Zonder het veld: alles geweigerd.
+        [IO.File]::WriteAllText($profilePath, ($base + '}'))
+        $none = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $none.Exit ('zonder het veld: ' + $none.Text)
+        Assert-True ($none.Text -match 'startpagina geen; toegankelijkheid geen') 'het overzicht noemt geen hulpmiddelen'
+        $names = & $refused $environment.Seen.Xml
+        foreach ($name in (@($tools.Values) + @('UTILMAN2.EXE', 'SETHC.EXE'))) { Assert-True ($names -contains $name) "geweigerd zonder het veld: $name" }
+
+        # osk en magnifier aan, narrator uit: alleen die twee zijn niet meer geweigerd.
+        Reset-ApplyOutputs -Environment $environment
+        [IO.File]::WriteAllText($profilePath, ($base + ',"accessibility":{"osk":true,"magnifier":true,"narrator":false}}'))
+        $result = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $result.Exit ('met osk en magnifier: ' + $result.Text)
+        Assert-True ($result.Text -match 'toegankelijkheid magnifier,osk') ('het overzicht noemt de hulpmiddelen: ' + $result.Text)
+        $names = & $refused $environment.Seen.Xml
+        Assert-True ($names -notcontains $tools.osk -and $names -notcontains $tools.magnifier) 'osk en magnifier staan niet meer tussen de uitzonderingen'
+        Assert-True ($names -contains $tools.narrator) 'narrator blijft geweigerd'
+        Assert-True ($names -contains 'UTILMAN2.EXE' -and $names -contains 'SETHC.EXE') 'utilman en sethc blijven geweigerd'
+        $fingerprint = ([IO.File]::ReadAllText((Join-Path $environment.Root 'state\applocker.sha256'))).Trim()
+        Assert-True ($fingerprint -match '^[0-9a-f]{64}$') 'de vingerafdruk is vastgelegd'
+
+        # Buiten het plafond: ongeldig, en er verandert niets.
+        Reset-ApplyOutputs -Environment $environment
+        [IO.File]::WriteAllText($profilePath, ($base + ',"accessibility":{"narrator":true}}'))
+        $outside = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $outside.Exit 'narrator staat niet in het plafond'
+        Assert-True ($outside.Text -match 'FOUT: het profiel is ongeldig: accessibility-outside-ceiling') ('de reden: ' + $outside.Text)
+        Assert-Equal 0 $environment.Seen.AppLocker.Count 'AppLocker is niet aangeraakt'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applied-profile.json'))) 'niets vastgelegd als toegepast'
+        # utilman bestaat niet in het profiel.
+        [IO.File]::WriteAllText($profilePath, ($base + ',"accessibility":{"utilman":true}}'))
+        $utilman = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 1 $utilman.Exit 'utilman bestaat niet'
+        Assert-True ($utilman.Text -match 'accessibility-unknown') ('de reden: ' + $utilman.Text)
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
 Invoke-ImageTest -Name 'apply-profile: zonder startpagina wordt er geen startpagina gezet' -Action {
     $environment = New-ApplyEnvironment
     try {
