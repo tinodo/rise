@@ -841,6 +841,18 @@ Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goe
         -Message 'het opruimen draait altijd, ook na een mislukking of annulering, zodra de eerste aanmelding gelukt is'
     Assert-True -Condition ($text -match '(?m)^    if: \$\{\{ always\(\) && needs\.check\.result == ''success'' && github\.ref == ''refs/heads/main'' \}\}\s*$') `
         -Message 'de Azure-job loopt door na een annulering, zodat de opruimstap niet na 5 minuten wordt afgebroken'
+    $azureJob = $text.Substring($text.IndexOf("`n  vm-creation:"))
+    $azureSteps = @($azureJob -split '(?m)^      - name: ' | Select-Object -Skip 1)
+    Assert-True -Condition ($azureSteps.Count -ge 8) -Message 'de Azure-job heeft zijn stappen'
+    foreach ($step in $azureSteps) {
+        $stepName = ($step -split "`r?`n")[0]
+        $stepCondition = [regex]::Match($step, '(?m)^        if: (?<value>[^\r\n]+)').Groups['value'].Value.Trim()
+        if ($stepCondition -match 'always\(\)') {
+            continue
+        }
+        Assert-Equal '${{ success() && !cancelled() }}' $stepCondition `
+            "de stap '$stepName' stopt bij een annulering: zonder voorwaarde blijft success() waar en loopt de stap door (gemeten in run 51736681836)"
+    }
     Assert-Equal 3 ([regex]::Matches($text, '(?m)^        uses: azure/login@')).Count `
         'drie aanmeldingen: een voor de proef, een nieuwe voor het opruimen en een tweede poging daarvan'
     Assert-True -Condition ($text -match '(?s)- name: Sign in to Azure again for the cleanup\s+id: login-again\s+if: \$\{\{ always\(\) && steps\.login\.outcome == ''success'' \}\}\s+continue-on-error: true') `
