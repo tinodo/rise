@@ -18,7 +18,10 @@ Assert-LiveEnvironment
 #     een draaiend proces blijft Running en Stop-RiseStudentProcess stopt het (267014); een programma dat niet bestaat geeft stap create met fout 2; een verkeerd wachtwoord stap logon met fout 1326;
 #   - na alle Close-aanroepen draait er geen exe meer en blijft er geen uitwisselmap over;
 #   - een aanroeper die verdwijnt zonder Close (zijn proces wordt gestopt): de exe stopt het proces van de student en zichzelf binnen enkele seconden (METING: hoe lang, en dat de map achterblijft tot de opruiming van twee uur);
-#   - het wachtwoord staat in geen enkel bestand van de uitwisselmap.
+#   - het wachtwoord staat in geen enkel bestand van de uitwisselmap;
+#   - twintig korte processen achter elkaar (cmd.exe /c exit 0) starten zonder te wachten: de exe meldt phase=started en direct daarna phase=exited en de aanroeper mag die uitkomst niet missen
+#     (de fout van 25 december: hij wachtte dan 315 seconden, stopte de exe en liet het profiel geladen achter; de volle live ronden 51820979613 en 51821486691 faalden zo, de eerste start of de start van whoami);
+#   - de opruiming wacht tot 60 seconden op het profiel en meldt wat er staat (METING profile.*) en hoe lang elk deel duurde (METING t.*, seconden sinds het begin van het meetscript).
 # Niet gemeten op de runner (Windows Server 2025): wat dit onder een gehandhaafde toegestane lijst op een Azure-VM met Windows 11 doet (de exe op hash op de lijst, Defender, Constrained Language Mode).
 $moduleFile = Join-Path (Get-ImageRoot) 'payload\scripts\lib\RiseLaunch.psm1'
 $sourceFile = Join-Path (Get-ImageRoot) 'payload\src\RiseLaunchHelper.cs'
@@ -94,6 +97,11 @@ function Get-HelperProcess {
     param([string] $Path)
     return @(Get-Process -Name 'RiseLaunchHelper' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Path })
 }
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+function Write-Time {
+    param([string] $Label)
+    Write-Fact ('t.' + $Label) ([int] [Math]::Ceiling($clock.Elapsed.TotalSeconds))
+}
 $script:UserName = 'rise-lih-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $script:Secret = New-Secret
 $sid = $null
@@ -114,6 +122,7 @@ try {
     $exe = Join-Path $rise 'bin\RiseLaunchHelper.exe'
     Write-Fact 'build.exeExists' ([System.IO.File]::Exists($exe))
     Write-Fact 'build.selftest' ([bool] ($buildLines -match '"selftest":"ok"'))
+    Write-Time 'build'
 
     # 2. De route is de exe; de uitwisselmappen zijn beschermd.
     Import-Module -Name (Join-Path $rise 'bin\lib\RiseLaunch.psm1') -Force -DisableNameChecking
@@ -196,6 +205,31 @@ try {
     Write-Fact 'helpersLeft' @(Get-HelperProcess -Path $exe).Count
     Write-Fact 'runDirsLeft' @(Get-ChildItem -LiteralPath $runRoot -Directory -ErrorAction SilentlyContinue).Count
 
+    # 2b. Korte processen achter elkaar. De exe meldt phase=started en minstens 100 milliseconden later phase=exited; de aanroeper moet de uitkomst van de start ook zien als hij alleen
+    # phase=exited leest. Een start die de 315 seconden haalt, is de fout (de lus stopt dan bij de eerste mislukking, zodat een terugval de toets niet een uur laat duren).
+    $rapidFailed = 0
+    $rapidMax = 0
+    $rapidDone = 0
+    for ($index = 1; $index -le 20; $index++) {
+        $rapidName = 'rapid' + $index
+        $rapidWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $rapid = Start-RiseStudentProcess -Name $rapidName -Program (Join-Path $system32 'cmd.exe') -Arguments '/c exit 0' -User $script:UserName -Password $script:Secret
+        $rapidMs = [int] $rapidWatch.Elapsed.TotalMilliseconds
+        if ($rapidMs -gt $rapidMax) { $rapidMax = $rapidMs }
+        $rapidInfo = Wait-Ready -Name $rapidName -Seconds 10
+        [void] (Close-RiseStudentProcess -Name $rapidName)
+        $rapidDone = $index
+        if (-not $rapid.Started -or $rapidInfo.State -ne 'Ready' -or [string] $rapidInfo.LastResult -ne '0') {
+            $rapidFailed++
+            Write-Meting ('rapid' + $index + ': ' + $rapid.Note)
+            break
+        }
+    }
+    Write-Fact 'rapid.done' $rapidDone
+    Write-Fact 'rapid.failed' $rapidFailed
+    Write-Fact 'rapid.maxStartMs' $rapidMax
+    Write-Time 'steps'
+
     # 3. Een aanroeper die verdwijnt zonder Close: een kind-PowerShell (als SYSTEM) start een lang proces via de exe en wordt dan hard gestopt. De exe ziet dat zijn aanroeper weg is,
     # stopt het proces van de student en sluit zichzelf; de map blijft achter (de opruiming van twee uur haalt hem weg).
     $childFile = Join-Path (Split-Path -Parent $out) 'orphan.ps1'
@@ -242,6 +276,7 @@ try {
     Write-Fact 'orphan.seconds' ([int] [Math]::Ceiling($watch.Elapsed.TotalSeconds))
     Write-Fact 'orphan.runDirLeft' @(Get-ChildItem -LiteralPath $runRoot -Directory -ErrorAction SilentlyContinue).Count
     foreach ($leftover in @(Get-ChildItem -LiteralPath $runRoot -Directory -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $leftover.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Time 'orphan'
 }
 catch {
     Write-Fact 'error' ([string] $_.Exception.Message)
@@ -257,24 +292,41 @@ finally {
         # Het profiel kan pas weg als geen proces (ook de exe zelf) het meer open heeft.
         $settle = [System.Diagnostics.Stopwatch]::StartNew()
         while ($settle.Elapsed.TotalSeconds -lt 15 -and (@(Get-Process -Name 'RiseLaunchHelper' -ErrorAction SilentlyContinue | Where-Object { $_.Path -like ($rise + '\*') }).Count -gt 0 -or @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like ('*\' + $script:UserName) }).Count -gt 0)) { Start-Sleep -Milliseconds 250 }
-        if ($sid) {
-            for ($round = 1; $round -le 8; $round++) {
+    }
+    catch { Write-Fact 'cleanupError.processes' ([string] $_.Exception.Message) }
+    if ($sid) {
+        # Een profiel dat net is ontladen blijft nog even in gebruik: tot 60 seconden proberen.
+        try {
+            $removeError = ''
+            $rounds = 0
+            while ($rounds -lt 30) {
+                $rounds++
                 try {
                     Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction SilentlyContinue | Remove-CimInstance -ErrorAction Stop
+                    $removeError = ''
                     break
                 }
-                catch { Start-Sleep -Seconds 2 }
+                catch {
+                    $removeError = [string] $_.Exception.Message
+                    Start-Sleep -Seconds 2
+                }
             }
+            Write-Fact 'profile.removeRounds' $rounds
+            if ($removeError) { Write-Fact 'profile.removeError' $removeError.Substring(0, [Math]::Min(160, $removeError.Length)) }
         }
-        if (Get-LocalUser -Name $script:UserName -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $script:UserName -ErrorAction Stop }
+        catch { Write-Fact 'cleanupError.profile' ([string] $_.Exception.Message) }
     }
-    catch { Write-Fact 'cleanupError' ([string] $_.Exception.Message) }
+    try { if (Get-LocalUser -Name $script:UserName -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $script:UserName -ErrorAction Stop } }
+    catch { Write-Fact 'cleanupError.user' ([string] $_.Exception.Message) }
     try {
         Write-Fact 'userGone' (-not [bool] (Get-LocalUser -Name $script:UserName -ErrorAction SilentlyContinue))
-        $profileLeft = $false
-        if ($sid) { $profileLeft = [bool] (Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction SilentlyContinue) }
-        if ($profilePath -and [System.IO.Directory]::Exists($profilePath)) { $profileLeft = $true }
-        Write-Fact 'profileGone' (-not $profileLeft)
+        $cimLeft = $false
+        if ($sid) { $cimLeft = [bool] (Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction SilentlyContinue) }
+        $dirLeft = [bool] ($profilePath -and [System.IO.Directory]::Exists($profilePath))
+        Write-Fact 'profile.cimLeft' $cimLeft
+        Write-Fact 'profile.dirLeft' $dirLeft
+        Write-Fact 'profileGone' (-not ($cimLeft -or $dirLeft))
+        Write-Time 'cleanup'
     }
     catch { Write-Fact 'finalError' ([string] $_.Exception.Message) }
     Write-OutLine 'KLAAR'
@@ -341,6 +393,10 @@ Invoke-ImageTest -Name 'Live: de hulp-exe van de launcher start als SYSTEM echt 
         Assert-Equal 'True' $facts['envSecretAbsent'] 'het wachtwoord staat niet in de omgeving van de aanroeper'
         Assert-Equal '0' $facts['helpersLeft'] 'na alle Close-aanroepen draait er geen exe meer'
         Assert-Equal '0' $facts['runDirsLeft'] 'en blijft er geen uitwisselmap over'
+
+        Assert-Equal '0' $facts['rapid.failed'] ('korte processen achter elkaar: geen start loopt af omdat de aanroeper phase=exited mist (gestart: ' + $facts['rapid.done'] + ')')
+        Assert-Equal '20' $facts['rapid.done'] 'alle twintig korte processen zijn gestart en klaar'
+        Assert-True ([int] $facts['rapid.maxStartMs'] -lt 30000) ('en geen start duurde 30 seconden of langer: ' + $facts['rapid.maxStartMs'] + ' milliseconden')
 
         Assert-Equal 'True' $facts['orphan.started'] 'het proces van de verdwijnende aanroeper startte'
         Assert-Equal 'True' $facts['orphan.pingGone'] 'een aanroeper die verdwijnt zonder Close: de exe stopt het proces van de student'
