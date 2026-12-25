@@ -45,8 +45,9 @@ $script:FirstBootFailureCheckFromPoll = 2
 # wachten, geen eindtoestand. applocker-not-enforcing (de kanarie van de VM blokkeerde nooit, ook niet na de ladder) en applocker-proof-error (de kanarie kon niet starten) zijn in elke modus een fout: AppLocker staat altijd op Enabled.
 $script:ProofPendingReason = 'applocker-proof-pending'
 $script:ProofFailureReasons = @('applocker-not-enforcing', 'applocker-proof-error')
-# Zoveel minuten telt het wachten op dat bewijs niet mee voor de tijdslimiet van de eerste start of van na de herstart (de kanarie en de ladder van de VM duren samen tot ongeveer 9 minuten; een korte limiet, zoals de 5 minuten van de overlay-configuratie, mag dat niet afkappen).
-$script:ProofPendingAllowanceMinutes = 12
+# Hoeveel minuten de pipeline hoogstens wacht op dat bewijs: het wachten telt zoveel minuten niet mee voor de tijdslimiet van de eerste start of van na de herstart (een korte limiet, zoals de 5 minuten van de overlay-configuratie, mag een VM die zichzelf
+# herstelt niet afkappen) en blijft het bewijs daarna uit, dan is applocker-proof-pending de eindtoestand van de probe en een fout van de VM in het oordeel (de kanarie en de ladder van de VM duren samen tot ongeveer 9 minuten; een VM waarop de taak niet draait, houdt de run zo niet vast).
+$script:ProofPendingMinutes = 15
 
 # De echte staat van de Entra-join (dsregcmd /status op de VM) komt binnen enkele minuten na de extensie; de pipeline wacht hoogstens zo lang.
 $script:EntraJoinTimeoutMinutes = 5
@@ -382,7 +383,8 @@ function Get-ProofPendingNote {
 # Pollt de probe tot ze ready zegt, een herstart vraagt of (bij een eindtoestand die niet klopt) niet meer verandert, of tot de limiet.
 # In de modus audit is elke toestand zonder first-boot-incomplete, reboot-pending, probe-error en proof-pending een eindtoestand: er blokkeert dan
 # niets en de redenen worden alleen gemeld. In de modus enforced telt not-ready pas als eindtoestand na een aantal polls achter elkaar.
-# Zegt de probe proof-pending (de kanarie van de VM zelf heeft voor deze opstart nog geen uitkomst), dan wacht de pipeline door, in elke modus: dat wachten telt tot ProofPendingAllowanceMinutes niet mee voor de tijdslimiet.
+# Zegt de probe proof-pending (de kanarie van de VM zelf heeft voor deze opstart nog geen uitkomst), dan wacht de pipeline door, in elke modus: dat wachten telt tot ProofPendingMinutes niet mee voor de tijdslimiet. Blijft het bewijs daarna uit, dan is de
+# probe de eindtoestand (Kind not-ready, de reden applocker-proof-pending blijft in de probe staan) en telt het oordeel haar als fout.
 # Zegt de probe first-boot-incomplete, dan leest de pipeline vanaf de tweede meting ook first-boot.json: staat daar result=failed, dan is de eerste start mislukt en wacht ze
 # de rest van de limiet niet af (Kind first-boot-failed; de diagnose volgt direct). Een staat die niet te lezen is, telt niet: de pipeline pollt door.
 function Wait-ProbeResult {
@@ -426,6 +428,11 @@ function Wait-ProbeResult {
         elseif ($one.Kind -eq 'not-ready') {
             $done = ($Session.Mode -eq 'audit') -or ($State.Stable -ge $StablePolls)
         }
+        elseif ($one.Kind -eq 'proof-pending' -and $State.PendingSeconds -ge ($script:ProofPendingMinutes * 60)) {
+            # Het bewijs van de VM zelf blijft uit: langer wachten helpt niet. De probe is de eindtoestand; het oordeel telt applocker-proof-pending als fout.
+            $one = [pscustomobject]@{ Kind = 'not-ready'; Probe = $one.Probe; Detail = "het bewijs van de VM zelf ($($script:ProofPendingReason)) bleef na $(Format-Minute -Seconds $State.PendingSeconds) minuten wachten uit" }
+            $done = $true
+        }
         elseif ($one.Kind -eq 'unreachable' -and $null -ne $State.Guard -and $State.Guard.Reach.GaveUp) {
             # De agent is te lang onbereikbaar en er loopt geen net: doorpollen kost alleen tijd.
             $one = [pscustomobject]@{ Kind = 'agent-unreachable'; Probe = $one.Probe; Detail = [string] $State.Guard.Reach.GiveUpText }
@@ -443,9 +450,9 @@ function Wait-ProbeResult {
         }
         [pscustomobject]@{ Done = $done; Value = $one }
     }
-    # De tijd die de pipeline wachtte op een VM die niet antwoordde terwijl het veiligheidsnet liep, telt niet mee voor de tijdslimiet. Hetzelfde geldt voor het wachten op het bewijs van de VM zelf (proof-pending), tot de grens.
+    # De tijd die de pipeline wachtte op een VM die niet antwoordde terwijl het veiligheidsnet liep, telt niet mee voor de tijdslimiet. Hetzelfde geldt voor het wachten op het bewijs van de VM zelf (proof-pending), tot ProofPendingMinutes.
     $excusedBefore = if ($null -ne $guard) { [double] $guard.Reach.ExcusedSeconds } else { [double] 0 }
-    $allowance = [double] ($script:ProofPendingAllowanceMinutes * 60)
+    $allowance = [double] ($script:ProofPendingMinutes * 60)
     $extra = {
         $excused = $(if ($null -ne $guard) { [double] $guard.Reach.ExcusedSeconds - $excusedBefore } else { [double] 0 })
         $excused + [math]::Min([double] $state.PendingSeconds, $allowance)

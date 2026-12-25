@@ -1063,7 +1063,7 @@ try {
         Assert-True ($w.Passed -and ($w.Warnings -join ' ') -match 'niet uit de modus volgen: vbs-not-running') 'een andere onverwachte reden blijft in de auditronde een waarschuwing'
     }
 
-    Invoke-ImageTest -Name 'Wachten op het bewijs van de VM zelf: na de herstart pollt de pipeline door zolang de probe applocker-proof-pending zegt (ook in de auditronde en voorbij een korte limiet), tot er een uitkomst is; blijft het bewijs uit, dan meldt de limiet dat de probe daarop wachtte' -Action {
+    Invoke-ImageTest -Name 'Wachten op het bewijs van de VM zelf: na de herstart pollt de pipeline door zolang de probe applocker-proof-pending zegt (ook in de auditronde en voorbij een korte limiet), tot er een uitkomst is; blijft het bewijs na 15 minuten uit, dan is dat de eindtoestand en een fout van de VM, en de test gaat door' -Action {
         $pending = @{ Ready = $false; Reasons = @('applocker-proof-pending', 'appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }
         $settled = @{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }
         $blocked = 'Kanarie: blokkade' + "`n" + 'RISE-CANARY {"ok":true,"action":"canary","enforced":true,"stop":"blocked","attempts":1,"failed":0,"first":42,"last":42,"blockedAt":42,"blockedApply":192,"minutes":12,"seconds":720,"cleanup":true,"lines":0,"length":0,"sha256":"' + ('ab' * 32) + '","clipped":false}'
@@ -1078,15 +1078,16 @@ try {
         Assert-True ($null -ne $result.Results[0].Probe -and ($result.Results[0].Probe.reasons -join ',') -eq 'appcontrol-allow-not-enforced,appcontrol-deny-not-enforced') 'de probe van het resultaat is die zonder proof-pending'
         Assert-True ($result.Results[0].Failure -eq '') 'zonder fout'
 
-        # Het bewijs komt nooit: de limiet (5 minuten plus 12 minuten voor het wachten op het bewijs) verloopt en de melding zegt waarop de probe wachtte.
+        # Het bewijs komt nooit: na 15 minuten wachten (ProofPendingMinutes) is applocker-proof-pending de eindtoestand van de probe, ook met een limiet van 5 minuten. De test gaat door (de rest van het bewijs wordt nog verzameld) en mislukt met die reden, zonder fout in een stap.
         Set-FakeAz -Options @{ Probes = $before; ProbesAfterRestart = @($pending); Evidence = $fixture; Canary = $blocked }
         $context = New-HookContext -Name 'w2' -NoAppControl -PostBuild @{ firstBootTimeoutMinutes = 5 }
         $stuck = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
-        $failure = $stuck.Results[0].Failure
-        Assert-True (-not $stuck.Passed -and $failure -match '^Na de herstart was de probe na 5 minuten niet klaar\. Laatste staat: proof-pending \(\d+ metingen\)\. De probe wachtte op het bewijs van de VM zelf \(de kanarie van het image, de taak RISE Boot Canary, state\\enforcement\.json\): ze had voor deze opstart na \d+\.\d minuten wachten nog geen uitkomst \(applocker-proof-pending\)\.') "de melding noemt proof-pending en wat de probe wachtte`n$failure"
-        $minutes = [double] ([regex]::Match($failure, 'na (\d+\.\d) minuten wachten').Groups[1].Value)
-        Assert-True ($minutes -ge 11 -and $minutes -le 18) "de pipeline wachtte ongeveer 5 + 12 minuten ($minutes)"
-        Assert-True ($script:VmFake.ProbeAfterIndex -ge 25 -and $script:VmFake.ProbeAfterIndex -le 40) "en pollde elke 30 seconden ($($script:VmFake.ProbeAfterIndex) metingen)"
+        $vm = $stuck.Results[0]
+        Assert-True (-not $stuck.Passed -and $vm.Failure -eq '' -and $null -ne $vm.Acceptance) "de wachttijd verliep niet als fout van een stap: de test ging door tot en met de aanvalstest (fout: '$($vm.Failure)')"
+        Assert-Equal 1 @($vm.Problems).Count 'het enige probleem is het bewijs van de VM zelf'
+        Assert-True ($vm.Problems[0].StartsWith('De probe meldt applocker-proof-pending: de kanarie van de VM zelf (de taak RISE Boot Canary) had na het wachten nog geen uitkomst voor deze opstart. AppLocker staat in elke configuratie op Enabled')) "het oordeel telt applocker-proof-pending als fout`n$($vm.Problems[0])"
+        Assert-True ($null -ne $vm.Probe -and @($vm.Probe.reasons) -contains 'applocker-proof-pending') 'de probe van het resultaat houdt de reden'
+        Assert-True ($script:VmFake.ProbeAfterIndex -ge 25 -and $script:VmFake.ProbeAfterIndex -le 36) "de pipeline pollde elke 30 seconden tot 15 minuten ($($script:VmFake.ProbeAfterIndex) metingen)"
         Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
 
         # Zonder proof-pending verandert er niets: een eindtoestand in de auditronde is meteen een eindtoestand.
