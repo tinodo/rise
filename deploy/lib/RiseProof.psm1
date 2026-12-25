@@ -966,15 +966,15 @@ function Format-ProofAvdLines {
     }
     $lines.Add('')
     if ($hosts.Count -gt 0) {
-        $lines.Add('| VM | Computernaam | Regio | Maat | Schijfcontroller | Entra-join | Agent | Boot loader | Available na (s) | Status | Na herstart (s) | Status na herstart | Gedraind | Mislukte controles | Reden |')
-        $lines.Add('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+        $lines.Add('| VM | Computernaam | Regio | Maat | Schijfcontroller | Entra-join | Agent | Boot loader | Available na (s) | Status | Na herstart (s) | Status na herstart | Gedraind | Mislukte controles | VM aanmaken (s) | Reden |')
+        $lines.Add('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
         foreach ($item in $hosts) {
             $checks = @(Get-ProofValue -InputObject $item -Name 'FailedChecks' -Default @())
             $checkDetails = @(Get-ProofValue -InputObject $item -Name 'FailedDetails' -Default @())
             $checksText = $(if ($checkDetails.Count -gt 0) { $checkDetails -join '; ' } elseif ($checks.Count -gt 0) { $checks -join ', ' } else { '-' })
             $drained = if ([bool] (Get-ProofValue -InputObject $item -Name 'Drained' -Default $false)) { 'ja' } else { 'nee' }
             $lines.Add(
-                '| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} | {9} | {10} | {11} | {12} | {13} | {14} |' -f @(
+                '| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} | {9} | {10} | {11} | {12} | {13} | {14} | {15} |' -f @(
                     (Get-ProofValue -InputObject $item -Name 'VmName' -Default '-'),
                     (Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'),
                     (Get-ProofValue -InputObject $item -Name 'Region' -Default '-'),
@@ -989,6 +989,7 @@ function Format-ProofAvdLines {
                     (Get-ProofValue -InputObject $item -Name 'StatusAfterRestart' -Default '-'),
                     $drained,
                     $checksText,
+                    (Format-ProofSeconds -Seconds (Get-ProofValue -InputObject $item -Name 'CreateSeconds')),
                     $(if ([string] (Get-ProofValue -InputObject $item -Name 'Failure' -Default '')) { Get-ProofValue -InputObject $item -Name 'Failure' } else { '-' })))
         }
         $lines.Add('')
@@ -1178,6 +1179,71 @@ function Format-ProofAvdLines {
                 $parts.Add($diagnosis)
             }
             $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $($parts -join '; ').")
+        }
+        $lines.Add('')
+    }
+    $timelineHosts = @($hosts | Where-Object { @(Get-ProofValue -InputObject $_ -Name 'Timeline' -Default @()).Count -gt 0 })
+    if ($timelineHosts.Count -gt 0) {
+        $lines.Add('Verloop na het verzoek om te herstarten, zoals de AVD-dienst het meldt (seconden na het verzoek; een hartslag of statusmelding met een minteken kwam van vóór het opstarten van de VM):')
+        $lines.Add('')
+        foreach ($item in $timelineHosts) {
+            $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $(@(Get-ProofValue -InputObject $item -Name 'Timeline') -join '; ').")
+        }
+        $lines.Add('')
+    }
+    $eventHosts = @($hosts | Where-Object { $null -ne (Get-ProofValue -InputObject $_ -Name 'AgentEvents') })
+    if ($eventHosts.Count -gt 0) {
+        $lines.Add(
+            'Wat de agent, de installatie en de beveiliging in de VM sinds het opstarten opschreven, van een host die niet door de keten kwam ' +
+            '(per regel: eerste en laatste keer in seconden ten opzichte van het opstarten, aantal, niveau, bron en nummer van de gebeurtenis, en het begin van de tekst; ' +
+            'identificaties, mailadressen, privéadressen en lange reeksen tekens zijn weggelaten):')
+        $lines.Add('')
+        foreach ($item in $eventHosts) {
+            $events = Get-ProofValue -InputObject $item -Name 'AgentEvents'
+            $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $(Get-ProofValue -InputObject $events -Name 'Header' -Default '-').")
+            $lines.Add('')
+            $lines.Add('```text')
+            foreach ($row in @(Get-ProofValue -InputObject $events -Name 'Rows' -Default @())) {
+                $lines.Add([string] $row)
+            }
+            $lines.Add('```')
+            $lines.Add('')
+        }
+    }
+    $lockerHosts = @($hosts | Where-Object { $null -ne (Get-ProofValue -InputObject $_ -Name 'AppLocker') })
+    if ($lockerHosts.Count -gt 0) {
+        $lines.Add(
+            'AppLocker in de VM na de herstart (alleen lezen: het beleid in het register, de gebeurtenissen 8001 tot en met 8007 van beide AppLocker-logboeken sinds het opstarten ' +
+            'en de meest voorkomende paden van wat is geblokkeerd of in audit zou zijn geblokkeerd; tijden in seconden ten opzichte van het opstarten). ' +
+            'De duur van het aanmaken van de VM staat erbij: het image handhaaft AppLocker volgens de eigenaar van het image vooral op VM''s die snel worden aangemaakt:')
+        $lines.Add('')
+        foreach ($item in $lockerHosts) {
+            $locker = Get-ProofValue -InputObject $item -Name 'AppLocker'
+            $lines.Add(
+                "- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-') ($(Get-ProofValue -InputObject $item -Name 'VmSize' -Default '-'), " +
+                "VM aanmaken $(Format-ProofSeconds -Seconds (Get-ProofValue -InputObject $item -Name 'CreateSeconds')) s): $(Get-ProofValue -InputObject $locker -Name 'Header' -Default '-').")
+            $lines.Add('')
+            $lines.Add('```text')
+            foreach ($row in @(Get-ProofValue -InputObject $locker -Name 'Rows' -Default @())) {
+                $lines.Add([string] $row)
+            }
+            $lines.Add('```')
+            $lines.Add('')
+        }
+    }
+    $recoveryHosts = @($hosts | Where-Object { $null -ne (Get-ProofValue -InputObject $_ -Name 'Recovery') })
+    if ($recoveryHosts.Count -gt 0) {
+        $lines.Add(
+            'Herstelproef voor een host zonder hartslag na de herstart (een meting, geen onderdeel van het oordeel): eerst de dienst van de boot loader ' +
+            'herstarten en, komt er dan geen hartslag, de VM nog een keer herstarten:')
+        $lines.Add('')
+        foreach ($item in $recoveryHosts) {
+            $recovery = Get-ProofValue -InputObject $item -Name 'Recovery'
+            $service = [string] (Get-ProofValue -InputObject $recovery -Name 'Service' -Default '')
+            $vm = [string] (Get-ProofValue -InputObject $recovery -Name 'Vm' -Default '')
+            $lines.Add(
+                "- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): de dienst herstarten: $(if ($service) { $service } else { 'niet gedaan' })" +
+                $(if ($vm) { "; de VM nog een keer herstarten: $vm" } else { '' }) + '.')
         }
         $lines.Add('')
     }
