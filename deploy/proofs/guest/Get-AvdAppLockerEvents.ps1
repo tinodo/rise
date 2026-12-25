@@ -1,16 +1,19 @@
 # Runs inside a Windows 11 VM, as SYSTEM, through a managed Run Command of proof P-16, on its own (one Run Command per VM,
-# deleted afterwards), after the VM was restarted. It answers one question: does AppLocker enforce on this VM, and what did it
-# block or would it have blocked since this boot. The image of RISE enforces AppLocker on some VMs and not on others (the image
-# owner measured that VMs that are created quickly enforce), and an enforced rule that blocks an agent update or a script of
-# the agent would explain a host that is Available but sends no heartbeat after a restart.
+# deleted afterwards), after the VM was restarted. It answers one question: what do the AppLocker logs of this VM say. The image
+# of RISE enforces AppLocker on some VMs and not on others; the image owner tells them apart by the number and the moments of event
+# 8001 (policy applied) around the step apply-profile of the first start, and an enforced rule that blocks an agent update or a
+# script of the agent would explain a host that is Available but sends no heartbeat after a restart.
 #
 # It reads and writes nothing: cmdlets and casts only. In FullLanguage the XML of a block event gives the path and the user
 # of the event (SYSTEM or not); in Constrained Language Mode (no method calls) only the text of the event is used, without
 # the user. The output is a list of short lines of a fixed shape (the pipeline drops every other line):
 #   RISE-APPLOCKER boot=<yyyyMMddHHmmss> mode=<language mode> svc=<AppIDSvc status>-<start type>
 #   r <Exe|Dll|Msi|Script|Appx> <0|1|none>           EnforcementMode in the policy of the registry (1: enforced, 0: audit only)
-#   s appid-start <seconds after the boot|none>      when the Application Identity service entered the running state
-#   c <e|m> <8001..8007> <count, -1: log not readable> <first> <last>      (e: EXE and DLL log, m: MSI and Script log)
+#   f <start|entra-join|profile|services|apply-profile|self-check> <seconds after the start of the first start>   (first-boot.json)
+#   q <code>                                         what becomes active only after a restart (first-boot.json, field pending)
+#   w <count, -1: log not readable>                  every 8001 (policy applied) of the whole history of the EXE and DLL log
+#   t <o|b> <seconds>                                the moment of each of them: after the start of the first start (o) or after this boot (b)
+#   c <e|m> <8001..8007> <count, -1: log not readable> <first> <last>      (e: EXE and DLL log, m: MSI and Script log; since this boot)
 #   p <8003|8004|8006|8007> <count> <S|U|M|?> <path>     most frequent paths (S: SYSTEM, U: another user, M: both, ?: unknown)
 # Every path is cut to its last 80 characters and masked (identifiers, user folders, long strings) before it leaves the VM.
 # The script never reads the registration token.
@@ -31,6 +34,18 @@ function Protect-PathText {
         $line = '~' + ($line -replace '^.*?(.{79})$', '$1')
     }
     return $line
+}
+
+function ConvertTo-LocalTime {
+    param($Value)
+
+    # A moment of first-boot.json as local time. Windows PowerShell 5.1 reads an ISO text as a string, PowerShell 7 as a UTC
+    # DateTime: both end up as the same local moment.
+    $text = $Value
+    if ($Value -is [datetime]) {
+        $text = Get-Date -Date $Value -Format "yyyy-MM-dd'T'HH:mm:ss'Z'"
+    }
+    return [datetime] ([string] $text)
 }
 
 $language = [string] $ExecutionContext.SessionState.LanguageMode
@@ -77,22 +92,6 @@ foreach ($name in @('Exe', 'Dll', 'Msi', 'Script', 'Appx')) {
     }
     Write-Output ('r ' + $name + ' ' + $enforcement)
 }
-
-$appIdStart = 'none'
-try {
-    $running = @(
-        Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7036; StartTime = $since } -MaxEvents 300 -ErrorAction Stop |
-            Where-Object { ([string] $_.Message) -match 'Application Identity.*running' } |
-            Sort-Object -Property TimeCreated
-    )
-    if ($running.Count -gt 0) {
-        $appIdStart = [string] ([int] (($running[0].TimeCreated - $reference).TotalSeconds))
-    }
-}
-catch {
-    $appIdStart = 'none'
-}
-Write-Output ('s appid-start ' + $appIdStart)
 
 $logs = @(
     @{ Key = 'e'; Log = 'Microsoft-Windows-AppLocker/EXE and DLL' },
@@ -184,8 +183,72 @@ foreach ($log in $logs) {
     }
 }
 
-# The blocked paths first (eight each), then the paths that would have been blocked (three each).
-foreach ($pair in @(@(8004, 8), @(8007, 8), @(8003, 3), @(8006, 3))) {
+# The first start of the image (first-boot.json: the moment of the start and of every step that succeeded, and what becomes active
+# only after a restart) and every 8001 of the whole history of the EXE and DLL log, in seconds after the start of the first start.
+# The image owner tells the VMs that enforce from the others by the number and the moments of the 8001 around the step
+# apply-profile. AppLocker logs 8002 and 8004 only for a student, not for SYSTEM: a zero above says nothing about enforcement.
+$state = $null
+try {
+    $state = Get-Content -LiteralPath 'C:\RISE\state\first-boot.json' -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+}
+catch {
+    $state = $null
+}
+$origin = $null
+if ($null -ne $state) {
+    try {
+        $origin = ConvertTo-LocalTime -Value $state.startedTime
+    }
+    catch {
+        $origin = $null
+    }
+}
+if ($null -ne $origin) {
+    Write-Output 'f start 0'
+    foreach ($step in @($state.steps)) {
+        if (([string] $step.status) -eq 'success' -and ([string] $step.name) -match '^[a-z-]{3,20}$') {
+            try {
+                Write-Output ('f ' + [string] $step.name + ' ' + [string] ([int] ((ConvertTo-LocalTime -Value $step.time) - $origin).TotalSeconds))
+            }
+            catch {
+                continue
+            }
+        }
+    }
+    foreach ($code in @($state.pending | Select-Object -First 6)) {
+        if (([string] $code) -match '^[a-z0-9-]{1,48}$') {
+            Write-Output ('q ' + [string] $code)
+        }
+    }
+}
+$applied = @()
+$appliedReadable = $true
+try {
+    $applied = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = 8001 } -MaxEvents 50 -ErrorAction Stop | Sort-Object -Property TimeCreated)
+}
+catch {
+    $applied = @()
+    if (([string] $_.Exception.Message) -notmatch 'No events were found') {
+        $appliedReadable = $false
+    }
+}
+if ($appliedReadable) {
+    Write-Output ('w ' + [string] $applied.Count)
+    foreach ($record in @($applied | Select-Object -First 12)) {
+        if ($null -ne $origin) {
+            Write-Output ('t o ' + [string] ([int] (($record.TimeCreated - $origin).TotalSeconds)))
+        }
+        else {
+            Write-Output ('t b ' + [string] ([int] (($record.TimeCreated - $reference).TotalSeconds)))
+        }
+    }
+}
+else {
+    Write-Output 'w -1'
+}
+
+# The blocked paths first (six each), then the paths that would have been blocked (three each).
+foreach ($pair in @(@(8004, 6), @(8007, 6), @(8003, 3), @(8006, 3))) {
     $top = @($paths.Values | Where-Object { $_['Id'] -eq $pair[0] } | Sort-Object -Property @{ Expression = { $_['N'] }; Descending = $true }, @{ Expression = { $_['Text'] } } | Select-Object -First $pair[1])
     foreach ($entry in $top) {
         Write-Output ('p {0} {1} {2} {3}' -f $entry['Id'], $entry['N'], $entry['Who'], $entry['Text'])

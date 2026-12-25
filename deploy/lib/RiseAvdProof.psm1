@@ -962,7 +962,7 @@ function Add-ProofAvdTimeline {
     }
     $reference = $(if ($null -ne $Item.BootUtc) { $Item.BootUtc } else { $Item.RestartStartedUtc })
     $beat = $(if ($null -ne $Current.Heartbeat) { 'hartslag ' + (Format-ProofAvdSigned -Seconds (($Current.Heartbeat - $reference).TotalSeconds)) + ' s' } else { 'geen hartslag bekend' })
-    $report = $(if ($null -ne $Current.StatusTimestamp) { 'statusmelding ' + (Format-ProofAvdSigned -Seconds (($Current.StatusTimestamp - $reference).TotalSeconds)) + ' s' } else { 'geen statusmelding bekend' })
+    $report = $(if ($null -ne $Current.StatusTimestamp) { ', statusmelding ' + (Format-ProofAvdSigned -Seconds (($Current.StatusTimestamp - $reference).TotalSeconds)) + ' s' } else { '' })
     $update = $(if ($Current.UpdateState) { [string] $Current.UpdateState } else { '-' })
     $key = "$($Current.Status)|$beat|$report|$update"
     if ($key -eq $Item.TimelineKey) {
@@ -970,7 +970,7 @@ function Add-ProofAvdTimeline {
     }
     $Item.TimelineKey = $key
     $since = [int] [math]::Round(([datetime]::UtcNow - $Item.RestartStartedUtc).TotalSeconds)
-    $Item.Timeline.Add("+$since s: $($Current.Status), $beat, $report, bijwerken $update")
+    $Item.Timeline.Add("+$since s: $($Current.Status), $beat$report, bijwerken $update")
 }
 
 function ConvertFrom-ProofAvdAgentEvents {
@@ -1028,12 +1028,16 @@ function ConvertFrom-ProofAvdAppLockerEvents {
         [string] $Output
     )
 
-    # The list of guest\Get-AvdAppLockerEvents.ps1, as lines for the summary: what the policy in the registry says, when the
-    # Application Identity service started, how many events of every number each AppLocker log has since the boot, and the
-    # paths that were (or would have been) blocked. A line that does not have the exact shape of the script is dropped.
+    # The list of guest\Get-AvdAppLockerEvents.ps1, as lines for the summary: what the policy in the registry says, how many events
+    # of every number each AppLocker log has since the boot, and the paths that were (or would have been) blocked. A line that
+    # does not have the exact shape of the script is dropped.
     $header = ''
     $enforcement = [System.Collections.Generic.List[string]]::new()
-    $started = ''
+    $steps = [System.Collections.Generic.List[string]]::new()
+    $pending = [System.Collections.Generic.List[string]]::new()
+    $appliedCount = $null
+    $appliedBase = ''
+    $appliedTimes = [System.Collections.Generic.List[string]]::new()
     $counts = @{ e = [System.Collections.Generic.List[string]]::new(); m = [System.Collections.Generic.List[string]]::new() }
     $paths = [System.Collections.Generic.List[string]]::new()
     $enforcementNames = @{ '1' = 'gehandhaafd'; '0' = 'alleen audit'; 'none' = 'niet ingesteld' }
@@ -1052,13 +1056,24 @@ function ConvertFrom-ProofAvdAppLockerEvents {
             $label = $(if ($enforcementNames.ContainsKey($Matches['mode'])) { $enforcementNames[$Matches['mode']] } else { "waarde $($Matches['mode'])" })
             $enforcement.Add("$($Matches['name']) $label")
         }
-        elseif ($text -match '^s appid-start (?<seconds>-?[0-9]{1,6}|none)$') {
-            $started = $(if ($Matches['seconds'] -eq 'none') {
-                'de dienst Application Identity is sinds het opstarten niet als gestart gemeld'
+        elseif ($text -match '^f (?<name>start|entra-join|profile|services|apply-profile|self-check) (?<seconds>-?[0-9]{1,7})$') {
+            if ($Matches['name'] -ne 'start' -and $steps.Count -lt 8) {
+                $steps.Add("$($Matches['name']) $(Format-ProofAvdSigned -Seconds ([double] $Matches['seconds']))")
             }
-            else {
-                "de dienst Application Identity ging $(Format-ProofAvdSigned -Seconds ([double] $Matches['seconds'])) s na het opstarten draaien"
-            })
+        }
+        elseif ($text -match '^q (?<code>[a-z0-9-]{1,48})$') {
+            if ($pending.Count -lt 6) {
+                $pending.Add($Matches['code'])
+            }
+        }
+        elseif ($text -match '^w (?<count>-?[0-9]{1,4})$') {
+            $appliedCount = [int] $Matches['count']
+        }
+        elseif ($text -match '^t (?<base>[ob]) (?<seconds>-?[0-9]{1,7})$') {
+            if ($appliedTimes.Count -lt 12) {
+                $appliedBase = $Matches['base']
+                $appliedTimes.Add("$(Format-ProofAvdSigned -Seconds ([double] $Matches['seconds'])) s")
+            }
         }
         elseif ($text -match '^c (?<log>[em]) (?<id>800[1-7]) (?<count>[0-9]{1,5}|-1) (?<first>-?[0-9]{1,6}) (?<last>-?[0-9]{1,6})$') {
             $count = [int] $Matches['count']
@@ -1085,8 +1100,23 @@ function ConvertFrom-ProofAvdAppLockerEvents {
     if ($enforcement.Count -gt 0) {
         $rows.Add('beleid in het register (EnforcementMode): ' + ($enforcement -join ', '))
     }
-    if ($started) {
-        $rows.Add($started)
+    if ($steps.Count -gt 0) {
+        $rows.Add('eerste start van het image (first-boot.json), seconden na het begin: ' + ($steps -join '; '))
+    }
+    if ($pending.Count -gt 0) {
+        $rows.Add('pas na een herstart actief volgens first-boot.json: ' + ($pending -join ', '))
+    }
+    if ($null -ne $appliedCount) {
+        $rows.Add($(if ($appliedCount -lt 0) {
+            '8001 (beleid toegepast) in de hele geschiedenis van het EXE-logboek: logboek niet te lezen'
+        }
+        elseif ($appliedCount -eq 0) {
+            '8001 (beleid toegepast) in de hele geschiedenis van het EXE-logboek: 0x'
+        }
+        else {
+            "8001 (beleid toegepast) in de hele geschiedenis van het EXE-logboek: ${appliedCount}x, op " + ($appliedTimes -join ', ') +
+                $(if ($appliedBase -eq 'o') { ' na het begin van de eerste start' } else { ' na deze opstart (first-boot.json was niet te lezen)' })
+        }))
     }
     if ($counts['e'].Count -gt 0) {
         $rows.Add('logboek EXE en DLL: ' + ($counts['e'] -join '; '))

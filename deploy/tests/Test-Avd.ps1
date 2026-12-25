@@ -435,6 +435,9 @@ function global:az {
                             'RISE-APPLOCKER boot=20261225161000 mode=FullLanguage svc=Running-Manual',
                             'r Exe 1', 'r Dll 0', 'r Msi none', 'r Script 1', 'r Appx none',
                             's appid-start 14',
+                            'f start 0', 'f entra-join 12', 'f profile 14', 'f services 20', 'f apply-profile 40', 'f self-check 55', 'f bogus 5',
+                            'q applocker-service', 'q appcontrol-allow', 'q Not A Code',
+                            'w 2', 't o 41', 't o 44',
                             'c e 8001 1 14 14', 'c e 8002 230 16 700', 'c e 8003 0 0 0', 'c e 8004 3 40 300', 'c e 8005 0 0 0', 'c e 8006 0 0 0', 'c e 8007 0 0 0',
                             'c m 8001 0 0 0', 'c m 8002 0 0 0', 'c m 8003 0 0 0', 'c m 8004 0 0 0', 'c m 8005 4 20 90', 'c m 8006 0 0 0', 'c m 8007 -1 0 0',
                             'p 8004 3 M C:\PROGRAM FILES\MICROSOFT RDINFRA\RDAGENT_1.0.1\RDMONITORINGAGENT\X.DLL',
@@ -1202,7 +1205,7 @@ Invoke-RiseTest -Name 'AVD: het verloop na de herstart noteert elke verandering 
     Add-ProofAvdTimeline -Item $item -Current $stale
     Add-ProofAvdTimeline -Item $item -Current $stale
     Assert-Equal 1 $item.Timeline.Count 'dezelfde melding twee keer geeft een regel'
-    Assert-True -Condition ($item.Timeline[0] -match '^\+100 s: Available, hartslag -31 s, geen statusmelding bekend, bijwerken Pending$') -Message "een hartslag van vóór het opstarten krijgt een minteken ($($item.Timeline[0]))"
+    Assert-True -Condition ($item.Timeline[0] -match '^\+100 s: Available, hartslag -31 s, bijwerken Pending$') -Message "een hartslag van vóór het opstarten krijgt een minteken, en een statusmelding die de dienst niet geeft, wordt niet genoemd ($($item.Timeline[0]))"
     foreach ($more in 1..20) {
         Add-ProofAvdTimeline -Item $item -Current ([pscustomobject]@{ Status = 'Unavailable'; UpdateState = ''; Heartbeat = $item.BootUtc.AddSeconds($more); StatusTimestamp = $null })
     }
@@ -1334,21 +1337,23 @@ Invoke-RiseTest -Name 'AVD: AppLocker wordt na de herstart op elke host gemeten,
     Assert-Equal 3 @($fake.Events | Where-Object { $_ -like 'applocker-delete:*' }).Count 'en elk is weer weg'
     Assert-True -Condition ($state.Phases.Contains('applocker')) -Message 'de meting heeft een eigen fase'
     foreach ($item in $state.Hosts) {
-        Assert-True -Condition ($null -ne $item.AppLocker -and @($item.AppLocker.Rows).Count -eq 6 -and $item.AppLocker.Header -eq 'Application Identity (AppIDSvc): Running, starttype Manual; taalmodus van het script: FullLanguage') `
-            -Message "$($item.VmName): de kop en de zes regels met de vaste vorm (de rest valt weg, $(@($item.AppLocker.Rows).Count))"
+        Assert-True -Condition ($null -ne $item.AppLocker -and @($item.AppLocker.Rows).Count -eq 8 -and $item.AppLocker.Header -eq 'Application Identity (AppIDSvc): Running, starttype Manual; taalmodus van het script: FullLanguage') `
+            -Message "$($item.VmName): de kop en de acht regels met de vaste vorm (de rest valt weg, $(@($item.AppLocker.Rows).Count))"
     }
     $rows = @($state.Hosts[0].AppLocker.Rows)
     Assert-Equal 'beleid in het register (EnforcementMode): Exe gehandhaafd, Dll alleen audit, Msi niet ingesteld, Script gehandhaafd, Appx niet ingesteld' $rows[0] 'het beleid in het register'
-    Assert-Equal 'de dienst Application Identity ging +14 s na het opstarten draaien' $rows[1] 'wanneer de dienst startte'
-    Assert-True -Condition ($rows[2] -like 'logboek EXE en DLL: 8001 (beleid toegepast): 1x (+14 s); 8002 (toegestaan): 230x (+16 tot +700 s); 8003 (audit: zou zijn geblokkeerd): 0x; 8004 (geblokkeerd): 3x (+40 tot +300 s); *') `
-        -Message "de aantallen per nummer van het EXE-logboek ($($rows[2]))"
-    Assert-True -Condition ($rows[3] -like 'logboek MSI en script: *8005 (toegestaan): 4x (+20 tot +90 s); 8006 (audit: zou zijn geblokkeerd): 0x; 8007 (geblokkeerd): logboek niet te lezen') `
-        -Message "een logboek dat niet te lezen is, wordt zo gemeld ($($rows[3]))"
-    Assert-Equal 'EXE of DLL, geblokkeerd: 3x door SYSTEM en anderen: C:\PROGRAM FILES\MICROSOFT RDINFRA\RDAGENT_1.0.1\RDMONITORINGAGENT\X.DLL' $rows[4] 'een geblokkeerd pad met wie het was'
-    Assert-Equal 'MSI of script, geblokkeerd: 2x door SYSTEM: %OSDRIVE%\WINDOWS\TEMP\AGENT-UPDATE.MSI' $rows[5] 'ook een MSI'
+    Assert-Equal 'eerste start van het image (first-boot.json), seconden na het begin: entra-join +12; profile +14; services +20; apply-profile +40; self-check +55' $rows[1] 'de stappen van de eerste start'
+    Assert-Equal 'pas na een herstart actief volgens first-boot.json: applocker-service, appcontrol-allow' $rows[2] 'wat pas na de herstart actief wordt'
+    Assert-Equal '8001 (beleid toegepast) in de hele geschiedenis van het EXE-logboek: 2x, op +41 s, +44 s na het begin van de eerste start' $rows[3] 'de gebeurtenissen 8001 van de hele geschiedenis'
+    Assert-True -Condition ($rows[4] -like 'logboek EXE en DLL: 8001 (beleid toegepast): 1x (+14 s); 8002 (toegestaan): 230x (+16 tot +700 s); 8003 (audit: zou zijn geblokkeerd): 0x; 8004 (geblokkeerd): 3x (+40 tot +300 s); *') `
+        -Message "de aantallen per nummer van het EXE-logboek ($($rows[4]))"
+    Assert-True -Condition ($rows[5] -like 'logboek MSI en script: *8005 (toegestaan): 4x (+20 tot +90 s); 8006 (audit: zou zijn geblokkeerd): 0x; 8007 (geblokkeerd): logboek niet te lezen') `
+        -Message "een logboek dat niet te lezen is, wordt zo gemeld ($($rows[5]))"
+    Assert-Equal 'EXE of DLL, geblokkeerd: 3x door SYSTEM en anderen: C:\PROGRAM FILES\MICROSOFT RDINFRA\RDAGENT_1.0.1\RDMONITORINGAGENT\X.DLL' $rows[6] 'een geblokkeerd pad met wie het was'
+    Assert-Equal 'MSI of script, geblokkeerd: 2x door SYSTEM: %OSDRIVE%\WINDOWS\TEMP\AGENT-UPDATE.MSI' $rows[7] 'ook een MSI'
     $text = (Format-ProofAvdLines -Avd $state) -join "`n"
-    Assert-True -Condition ($text -match 'AppLocker in de VM na de herstart' -and $text -match 'VM aanmaken \(s\)' -and $text -notmatch 'registrationtoken|question mark|not one of the four' -and $text -notlike "*$script:Token*") `
-        -Message 'de samenvatting toont de meting, de duur van het aanmaken, en niets van een regel met een andere vorm'
+    Assert-True -Condition ($text -match 'AppLocker in de VM na de herstart' -and $text -match 'VM aanmaken \(s\)' -and $text -match 'Een nul bij 8002 of 8004 zegt niets over handhaving' -and $text -notmatch 'registrationtoken|question mark|not one of the four|appid-start|Not A Code' -and $text -notlike "*$script:Token*") `
+        -Message 'de samenvatting toont de meting, de duur van het aanmaken en dat een nul bij 8002 of 8004 niets zegt, en niets van een regel met een andere vorm'
 
     $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ AppLockerFail = @('riseproof-03') }
     $state = $run.State
@@ -1364,6 +1369,9 @@ Invoke-RiseTest -Name 'AVD: AppLocker wordt na de herstart op elke host gemeten,
             'RISE-APPLOCKER boot=unknown mode=ConstrainedLanguage svc=Stopped-Disabled',
             'r Exe 7', 'r Dll', 'r Other 1',
             's appid-start none',
+            'f start 0', 'f apply-profile 40', 'f bogus 5',
+            'q applocker-service', 'q Bad Code',
+            'w 0',
             'c e 8004 12 5 99',
             'c x 8004 1 1 1',
             'c e 9999 1 1 1',
@@ -1371,11 +1379,17 @@ Invoke-RiseTest -Name 'AVD: AppLocker wordt na de herstart op elke host gemeten,
             ('p 8004 1 S ' + ('x' * 82)),
             'p 8005 1 S %OSDRIVE%\TEMP\B.EXE') -join "`n")
     Assert-Equal 'Application Identity (AppIDSvc): Stopped, starttype Disabled; taalmodus van het script: ConstrainedLanguage' $parsed.Header 'de kop'
-    Assert-Equal 4 @($parsed.Rows).Count 'alleen de regels met de vaste vorm blijven over'
+    Assert-Equal 6 @($parsed.Rows).Count 'alleen de regels met de vaste vorm blijven over'
     Assert-Equal 'beleid in het register (EnforcementMode): Exe waarde 7' $parsed.Rows[0] 'een onbekende waarde wordt als waarde gemeld'
-    Assert-Equal 'de dienst Application Identity is sinds het opstarten niet als gestart gemeld' $parsed.Rows[1] 'een dienst die niet startte'
-    Assert-Equal 'logboek EXE en DLL: 8004 (geblokkeerd): 12x (+5 tot +99 s)' $parsed.Rows[2] 'een telling'
-    Assert-Equal 'EXE of DLL, geblokkeerd: 12x door gebruiker onbekend: %OSDRIVE%\TEMP\A.EXE' $parsed.Rows[3] 'een pad zonder bekende gebruiker'
+    Assert-Equal 'eerste start van het image (first-boot.json), seconden na het begin: apply-profile +40' $parsed.Rows[1] 'een stap van de eerste start (het begin zelf en een onbekende stap niet)'
+    Assert-Equal 'pas na een herstart actief volgens first-boot.json: applocker-service' $parsed.Rows[2] 'een code met een andere vorm valt weg'
+    Assert-Equal '8001 (beleid toegepast) in de hele geschiedenis van het EXE-logboek: 0x' $parsed.Rows[3] 'geen enkele 8001'
+    Assert-Equal 'logboek EXE en DLL: 8004 (geblokkeerd): 12x (+5 tot +99 s)' $parsed.Rows[4] 'een telling'
+    Assert-Equal 'EXE of DLL, geblokkeerd: 12x door gebruiker onbekend: %OSDRIVE%\TEMP\A.EXE' $parsed.Rows[5] 'een pad zonder bekende gebruiker'
+    $history = ConvertFrom-ProofAvdAppLockerEvents -Output ("RISE-APPLOCKER boot=20261225161000 mode=FullLanguage svc=Running-Automatic`nw 1`nt b -17")
+    Assert-Equal '8001 (beleid toegepast) in de hele geschiedenis van het EXE-logboek: 1x, op -17 s na deze opstart (first-boot.json was niet te lezen)' $history.Rows[0] 'zonder first-boot.json staat de tijd ten opzichte van deze opstart'
+    $unreadable = ConvertFrom-ProofAvdAppLockerEvents -Output ("RISE-APPLOCKER boot=20261225161000 mode=FullLanguage svc=Running-Automatic`nw -1")
+    Assert-Equal '8001 (beleid toegepast) in de hele geschiedenis van het EXE-logboek: logboek niet te lezen' $unreadable.Rows[0] 'een logboek dat niet te lezen is'
     Assert-Equal 0 @((ConvertFrom-ProofAvdAppLockerEvents -Output $null).Rows).Count 'geen uitvoer geeft geen regels'
 }
 
@@ -1389,9 +1403,9 @@ Invoke-RiseTest -Name 'AVD: het gastscript voor AppLocker leest alleen, maskeert
     $forbidden = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.CommandAst] -and
-        $node.GetCommandName() -in @('Add-Type', 'New-Object', 'Invoke-Expression', 'Invoke-Command', 'Start-Process', 'Out-File', 'Set-Content', 'Add-Content', 'Remove-Item', 'Set-ItemProperty', 'New-ItemProperty', 'Get-Content', 'Set-Service', 'Stop-Service', 'Start-Service', 'Restart-Service', 'Set-AppLockerPolicy')
+        $node.GetCommandName() -in @('Add-Type', 'New-Object', 'Invoke-Expression', 'Invoke-Command', 'Start-Process', 'Out-File', 'Set-Content', 'Add-Content', 'Remove-Item', 'Set-ItemProperty', 'New-ItemProperty', 'Set-Service', 'Stop-Service', 'Start-Service', 'Restart-Service', 'Set-AppLockerPolicy')
     }, $true))
-    Assert-Equal 0 $forbidden.Count 'het script leest alleen: geen bestanden, geen diensten, geen beleid'
+    Assert-Equal 0 $forbidden.Count 'het script leest alleen: geen bestanden schrijven, geen diensten, geen beleid'
     $methodNames = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true) | ForEach-Object { $_.Member.Value } | Sort-Object -Unique)
     Assert-Equal 'ToXml' ($methodNames -join ',') 'de enige methodeaanroep is ToXml, en die staat achter de controle op FullLanguage'
 
@@ -1400,7 +1414,8 @@ Invoke-RiseTest -Name 'AVD: het gastscript voor AppLocker leest alleen, maskeert
     [void] [System.IO.Directory]::CreateDirectory($root)
     try {
         $fakes = @'
-$global:RiseFakeNow = Get-Date
+$global:RiseFakeNow = [datetime] (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss')
+$global:RiseFirstStart = $global:RiseFakeNow - (New-TimeSpan -Minutes 30)
 function Get-CimInstance {
     param($ClassName, $Filter, $ErrorAction)
     return [pscustomobject]@{ LastBootUpTime = ($global:RiseFakeNow - (New-TimeSpan -Minutes 10)) }
@@ -1415,44 +1430,71 @@ function Get-ItemProperty {
     if ($Path -like '*\Dll') { return [pscustomobject]@{ EnforcementMode = 0 } }
     throw 'Property EnforcementMode does not exist at the path.'
 }
+function Get-Content {
+    param($LiteralPath, [switch] $Raw, $ErrorAction)
+    if ($LiteralPath -notlike '*first-boot.json') {
+        throw 'Cannot find path.'
+    }
+    $at = { param($Seconds) ($global:RiseFirstStart + (New-TimeSpan -Seconds $Seconds)).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+    $steps = @(
+        ('{"name":"entra-join","status":"success","time":"' + (& $at 12) + '","code":"ok"}'),
+        ('{"name":"profile","status":"success","time":"' + (& $at 14) + '","code":"ok"}'),
+        ('{"name":"services","status":"failed","time":"' + (& $at 20) + '","code":"x"}'),
+        ('{"name":"apply-profile","status":"success","time":"' + (& $at 40) + '","code":"ok"}'),
+        ('{"name":"self-check","status":"success","time":"' + (& $at 55) + '","code":"ok"}')
+    )
+    return ('{"result":"success","startedTime":"' + (& $at 0) + '","steps":[' + ($steps -join ',') + '],"pending":["applocker-service","Not A Code"]}')
+}
 function New-FakeRecord {
-    param($Id, $Minutes, $Path, $Text, $User)
+    param($Id, $Minutes, $Path, $Text, $User, $Time)
     $xml = '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><UserData><RuleAndFileData xmlns="http://schemas.microsoft.com/schemas/event/Microsoft.Windows.AppLocker/2009"><TargetUser>' + $User + '</TargetUser><FilePath>' + $Path + '</FilePath></RuleAndFileData></UserData></Event>'
-    $record = [pscustomobject]@{ Id = $Id; Level = 3; TimeCreated = ($global:RiseFakeNow - (New-TimeSpan -Minutes $Minutes)); Message = ($Path + ' ' + $Text); Xml = $xml }
+    if ($null -eq $Time) { $Time = $global:RiseFakeNow - (New-TimeSpan -Minutes $Minutes) }
+    $record = [pscustomobject]@{ Id = $Id; Level = 3; TimeCreated = $Time; Message = ($Path + ' ' + $Text); Xml = $xml }
     $record | Add-Member -MemberType ScriptMethod -Name ToXml -Value { return $this.Xml }
     return $record
 }
 function Get-WinEvent {
     param($FilterHashtable, $MaxEvents, $ErrorAction)
     $log = [string] $FilterHashtable['LogName']
-    if ($log -eq 'System') {
-        return [pscustomobject]@{ Id = 7036; Level = 4; TimeCreated = ($global:RiseFakeNow - (New-TimeSpan -Minutes 9 -Seconds 30)); Message = 'The Application Identity service entered the running state.' }
-    }
     $blocked = 'was prevented from running.'
     $audit = 'was allowed to run but would have been prevented from running if the AppLocker policy were enforced.'
+    $applied = 'The AppLocker policy was applied successfully to this computer.'
+    $records = @()
     if ($log -like '*EXE and DLL') {
-        New-FakeRecord -Id 8001 -Minutes 9 -Path '' -Text 'The AppLocker policy was applied successfully to this computer.' -User ''
-        New-FakeRecord -Id 8002 -Minutes 8 -Path '%WINDIR%\A.EXE' -Text 'was allowed to run.' -User 'S-1-5-18'
-        New-FakeRecord -Id 8002 -Minutes 7 -Path '%WINDIR%\B.EXE' -Text 'was allowed to run.' -User 'S-1-5-18'
-        New-FakeRecord -Id 8002 -Minutes 6 -Path '%WINDIR%\C.EXE' -Text 'was allowed to run.' -User 'S-1-5-18'
-        New-FakeRecord -Id 8003 -Minutes 5 -Path '%PROGRAMFILES%\FOO\A.EXE' -Text $audit -User 'S-1-5-18'
-        New-FakeRecord -Id 8003 -Minutes 4 -Path '%PROGRAMFILES%\FOO\A.EXE' -Text $audit -User 'S-1-5-18'
-        New-FakeRecord -Id 8003 -Minutes 4 -Path '%OSDRIVE%\USERS\ALICE\APPDATA\LOCAL\TEMP\abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ.TMP' -Text $audit -User 'S-1-5-21-1-2-3-1001'
-        New-FakeRecord -Id 8004 -Minutes 3 -Path '%OSDRIVE%\WINDOWS\TEMP\X.DLL' -Text $blocked -User 'S-1-5-18'
-        New-FakeRecord -Id 8004 -Minutes 2 -Path '%OSDRIVE%\WINDOWS\TEMP\X.DLL' -Text $blocked -User 'S-1-5-18'
-        New-FakeRecord -Id 8004 -Minutes 1 -Path '%OSDRIVE%\WINDOWS\TEMP\X.DLL' -Text $blocked -User 'S-1-5-21-1-2-3-1001'
-        return
+        $records = @(
+            (New-FakeRecord -Id 8001 -Time ($global:RiseFirstStart + (New-TimeSpan -Seconds 41)) -Path '' -Text $applied -User ''),
+            (New-FakeRecord -Id 8001 -Time ($global:RiseFirstStart + (New-TimeSpan -Seconds 44)) -Path '' -Text $applied -User ''),
+            (New-FakeRecord -Id 8001 -Minutes 9 -Path '' -Text $applied -User ''),
+            (New-FakeRecord -Id 8002 -Minutes 8 -Path '%WINDIR%\A.EXE' -Text 'was allowed to run.' -User 'S-1-5-18'),
+            (New-FakeRecord -Id 8002 -Minutes 7 -Path '%WINDIR%\B.EXE' -Text 'was allowed to run.' -User 'S-1-5-18'),
+            (New-FakeRecord -Id 8002 -Minutes 6 -Path '%WINDIR%\C.EXE' -Text 'was allowed to run.' -User 'S-1-5-18'),
+            (New-FakeRecord -Id 8003 -Minutes 5 -Path '%PROGRAMFILES%\FOO\A.EXE' -Text $audit -User 'S-1-5-18'),
+            (New-FakeRecord -Id 8003 -Minutes 4 -Path '%PROGRAMFILES%\FOO\A.EXE' -Text $audit -User 'S-1-5-18'),
+            (New-FakeRecord -Id 8003 -Minutes 4 -Path '%OSDRIVE%\USERS\ALICE\APPDATA\LOCAL\TEMP\abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ.TMP' -Text $audit -User 'S-1-5-21-1-2-3-1001'),
+            (New-FakeRecord -Id 8004 -Minutes 3 -Path '%OSDRIVE%\WINDOWS\TEMP\X.DLL' -Text $blocked -User 'S-1-5-18'),
+            (New-FakeRecord -Id 8004 -Minutes 2 -Path '%OSDRIVE%\WINDOWS\TEMP\X.DLL' -Text $blocked -User 'S-1-5-18'),
+            (New-FakeRecord -Id 8004 -Minutes 1 -Path '%OSDRIVE%\WINDOWS\TEMP\X.DLL' -Text $blocked -User 'S-1-5-21-1-2-3-1001')
+        )
     }
-    if ($log -like '*MSI and Script') {
-        New-FakeRecord -Id 8007 -Minutes 2 -Path '%OSDRIVE%\WINDOWS\TEMP\AGENTUPDATE.MSI' -Text $blocked -User 'S-1-5-18'
-        return
+    elseif ($log -like '*MSI and Script') {
+        $records = @((New-FakeRecord -Id 8007 -Minutes 2 -Path '%OSDRIVE%\WINDOWS\TEMP\AGENTUPDATE.MSI' -Text $blocked -User 'S-1-5-18'))
     }
-    throw 'No events were found that match the specified selection criteria.'
+    else {
+        throw 'No events were found that match the specified selection criteria.'
+    }
+    # Like the real cmdlet: only the numbers and the period that were asked for, and an error when nothing is left.
+    $ids = @($FilterHashtable['Id'] | Where-Object { $null -ne $_ })
+    $since = $FilterHashtable['StartTime']
+    $found = @($records | Where-Object { ($ids.Count -eq 0 -or $ids -contains $_.Id) -and ($null -eq $since -or $_.TimeCreated -ge $since) })
+    if ($found.Count -eq 0) {
+        throw 'No events were found that match the specified selection criteria.'
+    }
+    return $found
 }
 '@
         $run = {
-            param($Mode)
-            $harness = Join-Path $root "harness-$Mode.ps1"
+            param($Mode, $Engine)
+            $harness = Join-Path $root ("harness-$Mode-" + [System.IO.Path]::GetFileNameWithoutExtension($Engine) + '.ps1')
             $lines = @(
                 $fakes,
                 $(if ($Mode -eq 'clm') { '$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage''' } else { '$null = 0' }),
@@ -1460,16 +1502,27 @@ function Get-WinEvent {
                 'Write-Output (''exit='' + $LASTEXITCODE)'
             )
             [System.IO.File]::WriteAllText($harness, ($lines -join "`r`n"), $script:Utf8)
-            return ((& $pwsh -NoProfile -File $harness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+            return ((& $Engine -NoProfile -ExecutionPolicy Bypass -File $harness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
         }
-        foreach ($mode in @('full', 'clm')) {
-            $output = & $run $mode
-            $language = $(if ($mode -eq 'clm') { 'ConstrainedLanguage' } else { 'FullLanguage' })
-            $unknown = $(if ($mode -eq 'clm') { '\?' } else { 'S' })
-            $mixed = $(if ($mode -eq 'clm') { '\?' } else { 'M' })
+        # The script runs in the PowerShell of the VM (Windows PowerShell 5.1) and in the one of the test, each in both language modes.
+        $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $engines = @($pwsh)
+        if (Test-Path -LiteralPath $windowsPowerShell) {
+            $engines += $windowsPowerShell
+        }
+        foreach ($engine in $engines) {
+        foreach ($base in @('full', 'clm')) {
+            $mode = [System.IO.Path]::GetFileNameWithoutExtension($engine) + '/' + $base
+            $output = & $run $base $engine
+            $language = $(if ($base -eq 'clm') { 'ConstrainedLanguage' } else { 'FullLanguage' })
+            $unknown = $(if ($base -eq 'clm') { '\?' } else { 'S' })
+            $mixed = $(if ($base -eq 'clm') { '\?' } else { 'M' })
             Assert-True -Condition ($output -match "(?m)^RISE-APPLOCKER boot=\d{14} mode=$language svc=Running-Manual$" -and $output -match '(?m)^exit=0$') -Message "($mode) de kopregel met de taalmodus en de dienst ($output)"
             Assert-True -Condition ($output -match '(?m)^r Exe 1$' -and $output -match '(?m)^r Dll 0$' -and $output -match '(?m)^r Msi none$' -and $output -match '(?m)^r Script none$' -and $output -match '(?m)^r Appx none$') -Message "($mode) het beleid in het register ($output)"
-            Assert-True -Condition ($output -match '(?m)^s appid-start 30$') -Message "($mode) de start van de dienst ($output)"
+            Assert-True -Condition ($output -match '(?m)^f start 0$' -and $output -match '(?m)^f entra-join 12$' -and $output -match '(?m)^f profile 14$' -and $output -match '(?m)^f apply-profile 40$' -and $output -match '(?m)^f self-check 55$' -and $output -notmatch '(?m)^f services' -and $output -match '(?m)^q applocker-service$' -and $output -notmatch 'Not A Code') `
+                -Message "($mode) de stappen van de eerste start (een mislukte stap niet) en de codes die pas na de herstart actief worden ($output)"
+            Assert-True -Condition ($output -match '(?m)^w 3$' -and $output -match '(?m)^t o 41$' -and $output -match '(?m)^t o 44$' -and $output -match '(?m)^t o 1260$') `
+                -Message "($mode) elke 8001 van de hele geschiedenis, ten opzichte van het begin van de eerste start ($output)"
             Assert-True -Condition ($output -match '(?m)^c e 8001 1 60 60$' -and $output -match '(?m)^c e 8002 3 120 240$' -and $output -match '(?m)^c e 8003 3 300 360$' -and $output -match '(?m)^c e 8004 3 420 540$' -and $output -match '(?m)^c e 8005 0 0 0$' -and $output -match '(?m)^c m 8007 1 480 480$' -and $output -match '(?m)^c m 8004 0 0 0$') `
                 -Message "($mode) aantal, eerste en laatste tijd per nummer, met nul waar niets was ($output)"
             Assert-True -Condition ($output -match "(?m)^p 8004 3 $mixed %OSDRIVE%\\WINDOWS\\TEMP\\X\.DLL$" -and $output -match "(?m)^p 8007 1 $unknown %OSDRIVE%\\WINDOWS\\TEMP\\AGENTUPDATE\.MSI$" -and $output -match "(?m)^p 8003 2 $unknown %PROGRAMFILES%\\FOO\\A\.EXE$") `
@@ -1478,6 +1531,7 @@ function Get-WinEvent {
             Assert-True -Condition ($output -notmatch 'Cannot invoke method|Cannot create type|Cannot access|not supported in this language mode') -Message "($mode) geen klacht van Constrained Language Mode"
             $widest = ((($output -split "`n") | ForEach-Object { $_.Length }) | Measure-Object -Maximum).Maximum
             Assert-True -Condition ($widest -lt 110 -and $output.Length -lt 3000) -Message "($mode) korte regels en ruim binnen de 4096 tekens van een Run Command ($widest, $($output.Length))"
+        }
         }
     }
     finally {
