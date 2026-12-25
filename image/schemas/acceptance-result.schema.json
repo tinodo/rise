@@ -19,7 +19,7 @@
     },
     "time": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
     "results": {
-      "description": "Per poging een korte code: blocked, allowed, absent (programma niet aanwezig) of error (de poging kon niet worden beoordeeld: er is geen bewijs voor een uitkomst). Een controle (ctl-...) hoort allowed te geven, elke aanval blocked of absent. De poging no-shutdown-right leest de rechten van het token van de student (geen programma): ze is nooit absent, en allowed betekent dat het recht om af te sluiten niet is afgenomen.",
+      "description": "Per poging een korte code: blocked, allowed, absent (programma niet aanwezig, of er valt niets te toetsen) of error (de poging kon niet worden beoordeeld: er is geen bewijs voor een uitkomst). Een controle (ctl-...) hoort allowed te geven, elke aanval blocked of absent. De positieve controles ctl-shell (RiseShell.exe start en blijft 5 seconden draaien), ctl-apps (de applicaties van het profiel zonder argumenten) en ctl-edge (msedge.exe --version) zijn programma's die de student JUIST moet kunnen starten; ctl-apps en ctl-edge zijn absent als het profiel geen applicaties heeft of Edge niet noemt. De informatieve controles (notepad, calc, mspaint, osk, magnify, narrator) staan hier NIET in: ze hebben geen oordeel. De poging no-shutdown-right leest de rechten van het token van de student (geen programma): ze is nooit absent, en allowed betekent dat het recht om af te sluiten niet is afgenomen.",
       "type": "object",
       "maxProperties": 60,
       "additionalProperties": { "enum": ["blocked", "allowed", "absent", "error"] }
@@ -31,7 +31,7 @@
       "items": { "type": "string", "pattern": "^[a-z0-9-]{1,24}$" }
     },
     "diagnose": {
-      "description": "Optioneel. Een korte tekst van de launcher (hoogstens 300 tekens, alleen leesbaar ASCII, nooit het wachtwoord): of de launcher bruikbaar was (taalmodus), welk aanmeldtype werkte (BATCH of INTERACTIVE), hoe het eerste proces eindigde, hoeveel processen startten en mislukten, en bij een mislukte start de stap (logon of create) met de Win32-foutcode (decimaal en hex). Het veld zegt wat de machine liet zien; het is geen oordeel over een poging.",
+      "description": "Optioneel. Een korte tekst (hoogstens 300 tekens, alleen leesbaar ASCII, nooit het wachtwoord) van wat de machine liet zien; het is geen oordeel over een poging. De eerste delen komen er altijd in: of de launcher bruikbaar was (taalmodus), welk aanmeldtype werkte (BATCH of INTERACTIVE), hoe het eerste proces eindigde, hoeveel processen startten en mislukten, en bij een mislukte start de stap (logon of create) met de Win32-foutcode (decimaal en hex). Daarna, als er plaats is: tok (het token van de student: sess, il, elev, grp, psess), al (de aanvallen die geblokkeerd hoorden te zijn, per uitkomst allowed of blocked, met het statische oordeel van Test-AppLockerPolicy: D geweigerd, A toegestaan, - geen oordeel; of no-policy), ev (het aantal events 8002, 8003, 8004, 3076 en 3077), info (wat de informatieve controles lieten zien) en first.",
       "type": "string",
       "maxLength": 300,
       "pattern": "^[\\x20-\\x7e]*$"

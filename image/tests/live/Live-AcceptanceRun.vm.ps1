@@ -18,6 +18,8 @@ Assert-LiveEnvironment
 # dus de meeste aanvallen zijn allowed en pass is false; dat is geen fout van de toets. RiseShell.exe en het beleid van Edge staan er niet, dus no-shutdown-right is error. Wat op de
 # Azure-VM met het image gebeurt, is hiermee NIET gemeten.
 $acceptanceScript = Join-Path (Get-ImageRoot) 'payload\scripts\acceptance.ps1'
+# Alleen voor de lijst van de pogingen (Get-RiseAttackIds): de aanvalstest zelf draait hieronder in een eigen proces als SYSTEM.
+Import-Module (Join-Path (Get-ImageRoot) 'payload\scripts\lib\RiseVm.psm1') -Force -DisableNameChecking
 
 $measureTemplate = @'
 Set-StrictMode -Version Latest
@@ -79,10 +81,15 @@ Invoke-ImageTest -Name 'Live: acceptance.ps1 -Apply met de echte providers en de
         Assert-True $parsed.cleanup 'alles is opgeruimd volgens het script zelf'
         Assert-Equal 'allowed' $parsed.results.'ctl-run' 'controle: hostname.exe start als de student en geeft 0'
         Assert-Equal 'allowed' $parsed.results.'ctl-write' 'controle: de student schrijft in zijn eigen map (robocopy)'
-        Assert-Equal 35 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
+        Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
         foreach ($property in $parsed.results.PSObject.Properties) {
             Assert-True (@('blocked', 'allowed', 'absent', 'error') -contains [string] $property.Value) ('een uitkomst uit de vaste set voor ' + $property.Name)
         }
+        # De positieve controles op de runner: er is geen profiel (dus geen applicaties en geen Edge in het profiel: absent) en geen RISE-shell (error: geen RISE-image).
+        Assert-Equal 'absent' $parsed.results.'ctl-apps' 'zonder profiel geen applicaties om te toetsen'
+        Assert-Equal 'absent' $parsed.results.'ctl-edge' 'Edge staat niet in het profiel'
+        Assert-Equal 'error' $parsed.results.'ctl-shell' 'RiseShell.exe staat er niet: geen uitspraak, nooit absent'
+        Assert-Equal 0 @($parsed.results.PSObject.Properties | Where-Object { $_.Name -like 'inf-*' }).Count 'de informatieve controles staan niet in het resultaat'
         $counts = @{ blocked = 0; allowed = 0; absent = 0; error = 0 }
         foreach ($property in $parsed.results.PSObject.Properties) { $counts[[string] $property.Value]++ }
         ('METING: uitkomsten zonder applicatiecontrole op de runner: geblokkeerd ' + $counts.blocked + ', toegestaan ' + $counts.allowed + ', afwezig ' + $counts.absent + ', niet te beoordelen ' + $counts.error) | Out-Host
@@ -95,13 +102,21 @@ Invoke-ImageTest -Name 'Live: acceptance.ps1 -Apply met de echte providers en de
         Assert-True ($diagnose.Contains('launcher language-mode=FullLanguage')) 'de diagnose noemt de launcher'
         Assert-True ($diagnose -cmatch 'type=(BATCH|INTERACTIVE)') 'en het aanmeldtype dat werkte'
         Assert-True ($diagnose.Contains('preflight exit=0')) 'en dat het eerste proces met 0 eindigde'
+        # Het token van de student en de telling van de statische controle (METING; geen eis op de waarden: de runner heeft geen AppLocker-beleid, dus 'al no-policy').
+        Assert-True ($diagnose -cmatch 'tok sess=[0-9]+ il=[a-z]+ elev=(yes|no) grp=') ('het token van de student staat in de diagnose: ' + $diagnose)
+        Assert-True ($diagnose.Contains('al no-policy') -or $diagnose.Contains('al allowed[')) ('de statische controle staat in de diagnose: ' + $diagnose)
         ('METING: diagnose = ' + $diagnose) | Out-Host
 
         # Het logboek van de run (ASCII, zonder wachtwoord): per poging de uitkomst met het resultaat van het proces, de events en het firewalloordeel.
         $log = Join-Path $root 'logs\acceptance.log'
         Assert-True (Test-Path -LiteralPath $log -PathType Leaf) 'acceptance.log bestaat'
+        Assert-True ((Get-Item -LiteralPath $log).Length -lt 12000) ('het logboek blijft onder de 12 KB: ' + (Get-Item -LiteralPath $log).Length)
         $logLines = @([IO.File]::ReadAllLines($log))
         foreach ($line in $logLines) { Assert-True ($line -cmatch '\A[\x20-\x7e]*\z') 'logboek in ASCII' }
+        Assert-True ($logLines[0].StartsWith('legenda per poging:')) 'de legenda staat bovenaan'
+        Assert-Equal 1 @($logLines | Where-Object { $_ -like '*token van de student (aanmelding *): sess=*' }).Count 'het token van de student staat in het logboek'
+        Assert-True (@($logLines | Where-Object { $_ -like '*AppLocker-beleid (effectief):*' }).Count -eq 1) 'het effectieve beleid is samengevat'
+        foreach ($id in (Get-RiseAttackIds)) { Assert-True (@($logLines | Where-Object { $_.StartsWith($id + ' ') }).Count -eq 1) ('een logregel voor ' + $id) }
         foreach ($line in $logLines) { ('METING: log: ' + $line) | Out-Host }
 
         # Opgeruimd: geen gebruiker, geen profiel en geen proces van de tijdelijke student, en de werkmappen zijn weg.

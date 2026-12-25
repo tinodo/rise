@@ -20,11 +20,12 @@ $hresult = { param([string] $Hex) [Convert]::ToInt64($Hex, 16) }
 function New-FakeProcess {
     param(
         [bool] $Started = $true, [string] $Stage = '', [int] $Win32 = 0, [string] $LogonType = 'BATCH', [string] $Logon = 'BATCH:ok',
-        [string] $Profile = 'loaded', [string] $EnvBlock = 'ok', [string] $Notes = '', [bool] $Exited = $false, [uint32] $ExitCode = 0, [bool] $ExitCodeKnown = $true
+        [string] $Profile = 'loaded', [string] $EnvBlock = 'ok', [string] $Notes = '', [bool] $Exited = $false, [uint32] $ExitCode = 0, [bool] $ExitCodeKnown = $true,
+        [string] $TokenInfo = 'sess=0 il=medium elev=no grp=BATCH+LOCAL psess=0'
     )
     $process = [pscustomobject]@{
         Started = $Started; Stage = $Stage; Error = $Win32; ProcessId = 4242; LogonType = $LogonType; Logon = $Logon; Profile = $Profile; EnvBlock = $EnvBlock
-        Unload = 'ok'; Notes = $Notes; ExitCodeKnown = $ExitCodeKnown; ExitCode = $ExitCode; Exited = $Exited; TerminateCalls = 0; Disposed = 0
+        Unload = 'ok'; Notes = $Notes; ExitCodeKnown = $ExitCodeKnown; ExitCode = $ExitCode; Exited = $Exited; TerminateCalls = 0; Disposed = 0; TokenInfo = $TokenInfo
     }
     Add-Member -InputObject $process -MemberType ScriptMethod -Name HasExited -Value { return [bool] $this.Exited }
     Add-Member -InputObject $process -MemberType ScriptMethod -Name Terminate -Value {
@@ -100,6 +101,7 @@ Invoke-ImageTest -Name 'launcher: een geslaagde start loopt van Running naar de 
     $text = ($summary | ConvertTo-Json -Depth 4 -Compress)
     Assert-True (-not $text.Contains($secret)) 'het wachtwoord staat niet in de samenvatting'
     Assert-True ($summary.Note -cmatch '\Alogon=BATCH:ok profile=loaded env=ok pid=4242\z') ('de aantekening: ' + $summary.Note)
+    Assert-Equal 'sess=0 il=medium elev=no grp=BATCH+LOCAL psess=0' $summary.TokenInfo 'het token van de student staat in de samenvatting (voor het logboek en de diagnose)'
 
     $info = Get-RiseStudentProcessInfo -Name 'a'
     Assert-Equal 'Running' $info.State 'het proces draait'
@@ -238,12 +240,42 @@ Invoke-ImageTest -Name 'launcher: Test-RiseLauncherAvailable meldt de taalmodus 
     Assert-True ($mode.Detail -cmatch '\Alanguage-mode=[A-Za-z]+\z') ('zonder opgegeven taalmodus leest het de echte: ' + $mode.Detail)
 }
 
+Invoke-ImageTest -Name 'launcher: het token van de student: DescribeToken beschrijft sessie, integriteit, verhoogd en groepen, een fout is een tekst en geen uitzondering, een nep zonder het veld geeft een lege tekst' -Action {
+    Reset-RiseLaunchState
+    $check = Test-RiseLauncherAvailable
+    Assert-True $check.Available ('de bron compileert: ' + $check.Detail)
+    # Het eigen token van deze test (een interactieve aanmelding of een dienst): de vorm, niet de waarden.
+    $own = [RiseStudentLaunch]::DescribeToken([System.Security.Principal.WindowsIdentity]::GetCurrent().Token)
+    Assert-True ($own -cmatch '\Asess=[0-9]+ il=(untrusted|low|medium|high|system|protected) elev=(yes|no) grp=(none|[A-Z]+(\+[A-Z]+)*)\z') ('de vorm van de beschrijving: ' + $own)
+    Assert-True ($own -cmatch '\A[\x20-\x7e]+\z') 'ASCII'
+    $groupText = [regex]::Match($own, 'grp=(\S+)').Groups[1].Value
+    foreach ($name in @($groupText -split '\+' | Where-Object { $_ -ne 'none' })) { Assert-True (@('INTERACTIVE', 'BATCH', 'SERVICE', 'LOCAL', 'NETWORK') -contains $name) ('alleen bekende groepsnamen: ' + $name) }
+    # Een ongeldig token geeft geen uitzondering: elk onderdeel een vraagteken.
+    Assert-Equal 'sess=? il=? elev=? grp=?' ([RiseStudentLaunch]::DescribeToken([IntPtr]::Zero)) 'een token dat niet te lezen is'
+    Assert-Equal 0 ([RiseStudentLaunch]::OpenHandles) 'het lezen van een token laat geen handvat open'
+
+    # Een nep zonder het veld TokenInfo (een ander soort proces): een lege tekst, geen fout.
+    $bare = [pscustomobject]@{ Started = $true; Stage = ''; Error = 0; ProcessId = 1; LogonType = 'BATCH'; Logon = 'BATCH:ok'; Profile = 'loaded'; EnvBlock = 'ok'; Unload = 'ok'; Notes = ''; ExitCodeKnown = $true; ExitCode = [uint32] 0; Exited = $false }
+    Add-Member -InputObject $bare -MemberType ScriptMethod -Name HasExited -Value { return $false }
+    Add-Member -InputObject $bare -MemberType ScriptMethod -Name Terminate -Value { return $false }
+    Add-Member -InputObject $bare -MemberType ScriptMethod -Name Dispose -Value { }
+    $summary = Start-Fake -Name 'bare' -Native (New-FakeNative @($bare))
+    Assert-Equal '' $summary.TokenInfo 'zonder het veld een lege tekst'
+    [void] (Close-RiseStudentProcess -Name 'bare')
+    # Een lange of vreemde tekst wordt ingekort tot korte ASCII.
+    $odd = New-FakeProcess -TokenInfo ('sess=0 ' + [char] 233 + ("`r`n" + ('x' * 300)))
+    $oddSummary = Start-Fake -Name 'odd' -Native (New-FakeNative @($odd))
+    Assert-True ($oddSummary.TokenInfo.Length -le 120 -and $oddSummary.TokenInfo -cmatch '\A[\x20-\x7e]+\z') ('korte ASCII: ' + $oddSummary.TokenInfo)
+    [void] (Close-RiseStudentProcess -Name 'odd')
+    Reset-RiseLaunchState
+}
+
 Invoke-ImageTest -Name 'launcher: de bron van de C# is ASCII, bouwt geen dynamische code en gebruikt het wachtwoord alleen voor LogonUser' -Action {
     $source = Get-RiseLauncherSource
     Assert-True ($source.Length -gt 3000) 'de bron'
     Assert-True ($source -cmatch '\A[\x09\x0a\x0d\x20-\x7e]+\z') 'alleen ASCII'
     Assert-True ($source -notmatch '(?i)Reflection\.Emit|DefineDynamic|Assembly\.Load') 'geen dynamische code'
-    foreach ($needle in 'LogonUser(', 'LoadUserProfile(', 'CreateEnvironmentBlock(', 'CreateProcessAsUser(', 'startup.lpDesktop = ""', 'TerminateProcess(', 'ErrorLogonTypeNotGranted = 1385') {
+    foreach ($needle in 'LogonUser(', 'LoadUserProfile(', 'CreateEnvironmentBlock(', 'CreateProcessAsUser(', 'startup.lpDesktop = ""', 'TerminateProcess(', 'ErrorLogonTypeNotGranted = 1385', 'DescribeToken(', 'GetTokenInformation(', 'ProcessIdToSessionId(') {
         Assert-True ($source.Contains($needle)) "de bron bevat $needle"
     }
     Assert-True ($source -notmatch '\+\s*secret\b|Append\(secret|\bsecret\s*\+|Secret\s*\+|\+\s*Secret\b') 'het wachtwoord komt in geen enkele tekst terecht'

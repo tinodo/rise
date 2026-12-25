@@ -55,6 +55,9 @@ public sealed class RiseStudentProcess : IDisposable
     public string EnvBlock = "";
     public string Unload = "";
     public string Notes = "";
+    // Het token waarmee het proces draait, kort: de sessie, het integriteitsniveau, of het verhoogd is en welke van de groepen INTERACTIVE, BATCH, SERVICE, LOCAL en NETWORK erin zitten
+    // (zie RiseStudentLaunch.DescribeToken). Bij een gestart proces staat de sessie van het proces er ook bij (psess).
+    public string TokenInfo = "";
 
     public bool ExitCodeKnown { get { return known; } }
     public uint ExitCode { get { return code; } }
@@ -178,6 +181,145 @@ public static class RiseStudentLaunch
     [DllImport("kernel32.dll", SetLastError = true)]
     internal static extern bool TerminateProcess(IntPtr process, uint exitCode);
 
+    const int TokenGroupsClass = 2;
+    const int TokenSessionIdClass = 12;
+    const int TokenElevationClass = 20;
+    const int TokenIntegrityLevelClass = 25;
+    const uint GroupEnabled = 0x00000004;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SID_AND_ATTRIBUTES
+    {
+        public IntPtr Sid;
+        public uint Attributes;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetTokenInformation(IntPtr token, int informationClass, IntPtr information, int length, out int returned);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ProcessIdToSessionId(int processId, out int sessionId);
+
+    // Leest een soort informatie uit een token in een buffer die de aanroeper met FreeHGlobal vrijgeeft. IntPtr.Zero als dat niet lukt.
+    static IntPtr ReadToken(IntPtr token, int informationClass)
+    {
+        int needed;
+        GetTokenInformation(token, informationClass, IntPtr.Zero, 0, out needed);
+        if (needed <= 0) { return IntPtr.Zero; }
+        IntPtr buffer = Marshal.AllocHGlobal(needed);
+        int returned;
+        if (!GetTokenInformation(token, informationClass, buffer, needed, out returned))
+        {
+            Marshal.FreeHGlobal(buffer);
+            return IntPtr.Zero;
+        }
+        return buffer;
+    }
+
+    static string IntegrityName(int rid)
+    {
+        if (rid < 4096) { return "untrusted"; }
+        if (rid < 8192) { return "low"; }
+        if (rid < 12288) { return "medium"; }
+        if (rid < 16384) { return "high"; }
+        if (rid < 20480) { return "system"; }
+        return "protected";
+    }
+
+    static void AppendGroup(StringBuilder names, bool present, string name)
+    {
+        if (!present) { return; }
+        if (names.Length > 0) { names.Append('+'); }
+        names.Append(name);
+    }
+
+    // De groepen die aan staan in het token, voor zover het er een van deze vijf is: INTERACTIVE (S-1-5-4), BATCH (S-1-5-3), SERVICE (S-1-5-6), LOCAL (S-1-2-0) en NETWORK (S-1-5-2).
+    static string GroupNames(IntPtr token)
+    {
+        IntPtr buffer = ReadToken(token, TokenGroupsClass);
+        if (buffer == IntPtr.Zero) { return "?"; }
+        try
+        {
+            int count = Marshal.ReadInt32(buffer);
+            int size = Marshal.SizeOf(typeof(SID_AND_ATTRIBUTES));
+            IntPtr first = IntPtr.Add(buffer, IntPtr.Size);
+            bool interactive = false;
+            bool batch = false;
+            bool service = false;
+            bool local = false;
+            bool network = false;
+            for (int i = 0; i < count; i++)
+            {
+                SID_AND_ATTRIBUTES item = (SID_AND_ATTRIBUTES)Marshal.PtrToStructure(IntPtr.Add(first, i * size), typeof(SID_AND_ATTRIBUTES));
+                if ((item.Attributes & GroupEnabled) == 0) { continue; }
+                string sid = new System.Security.Principal.SecurityIdentifier(item.Sid).Value;
+                if (sid == "S-1-5-4") { interactive = true; }
+                else if (sid == "S-1-5-3") { batch = true; }
+                else if (sid == "S-1-5-6") { service = true; }
+                else if (sid == "S-1-2-0") { local = true; }
+                else if (sid == "S-1-5-2") { network = true; }
+            }
+            StringBuilder names = new StringBuilder();
+            AppendGroup(names, interactive, "INTERACTIVE");
+            AppendGroup(names, batch, "BATCH");
+            AppendGroup(names, service, "SERVICE");
+            AppendGroup(names, local, "LOCAL");
+            AppendGroup(names, network, "NETWORK");
+            return names.Length == 0 ? "none" : names.ToString();
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    // Een korte beschrijving van een token voor de diagnose: de sessie (sess), het integriteitsniveau (il), of het token verhoogd is (elev) en de groepen (grp). Een fout is geen
+    // uitzondering maar een tekst die met token-error begint. Alleen lezen: er verandert niets aan het token.
+    public static string DescribeToken(IntPtr token)
+    {
+        try
+        {
+            StringBuilder text = new StringBuilder();
+            IntPtr buffer = ReadToken(token, TokenSessionIdClass);
+            if (buffer != IntPtr.Zero)
+            {
+                try { text.Append("sess=").Append(Marshal.ReadInt32(buffer)); }
+                finally { Marshal.FreeHGlobal(buffer); }
+            }
+            else { text.Append("sess=?"); }
+
+            string level = "?";
+            buffer = ReadToken(token, TokenIntegrityLevelClass);
+            if (buffer != IntPtr.Zero)
+            {
+                try
+                {
+                    string sidText = new System.Security.Principal.SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value;
+                    int dash = sidText.LastIndexOf('-');
+                    int rid;
+                    if (dash >= 0 && int.TryParse(sidText.Substring(dash + 1), out rid)) { level = IntegrityName(rid); }
+                }
+                finally { Marshal.FreeHGlobal(buffer); }
+            }
+            text.Append(" il=").Append(level);
+
+            string elevated = "?";
+            buffer = ReadToken(token, TokenElevationClass);
+            if (buffer != IntPtr.Zero)
+            {
+                try { elevated = Marshal.ReadInt32(buffer) != 0 ? "yes" : "no"; }
+                finally { Marshal.FreeHGlobal(buffer); }
+            }
+            text.Append(" elev=").Append(elevated);
+            text.Append(" grp=").Append(GroupNames(token));
+            return text.ToString();
+        }
+        catch (Exception e)
+        {
+            return "token-error:" + e.GetType().Name;
+        }
+    }
+
     static string TypeName(int type)
     {
         if (type == 4) { return "BATCH"; }
@@ -298,6 +440,7 @@ public static class RiseStudentLaunch
                 return result;
             }
             result.token = token;
+            result.TokenInfo = DescribeToken(token);
 
             PROFILEINFO info = new PROFILEINFO();
             info.dwSize = Marshal.SizeOf(typeof(PROFILEINFO));
@@ -348,6 +491,8 @@ public static class RiseStudentLaunch
             result.process = information.hProcess;
             result.ProcessId = information.dwProcessId;
             result.Started = true;
+            int processSession;
+            if (ProcessIdToSessionId(information.dwProcessId, out processSession)) { result.TokenInfo = result.TokenInfo + " psess=" + processSession; }
             return result;
         }
         catch (Exception e)
@@ -482,6 +627,10 @@ function Start-RiseStudentProcess {
     $script:RiseLaunches[$Name] = $record
     $typeName = [string] $process.LogonType
     if ($typeName -and $script:RiseLaunchTypeNumber.ContainsKey($typeName)) { $script:RiseLaunchLogonTypes = @($script:RiseLaunchTypeNumber[$typeName]) }
+    # Het token van de student (sessie, integriteit, verhoogd en groepen), voor de diagnose; een nep zonder dit veld (de tests) geeft een lege tekst.
+    $tokenInfo = ''
+    $tokenProperty = $process.PSObject.Properties['TokenInfo']
+    if ($null -ne $tokenProperty) { $tokenInfo = ConvertTo-RiseLaunchText -Text ([string] $tokenProperty.Value) -MaxLength 120 }
     return [pscustomobject]@{
         Name      = $Name
         Started   = $started
@@ -490,6 +639,7 @@ function Start-RiseStudentProcess {
         LogonType = $typeName
         Code      = $code
         Note      = (Get-RiseLaunchNote -Process $process)
+        TokenInfo = $tokenInfo
     }
 }
 

@@ -76,7 +76,10 @@ function Invoke-Step {
     Write-Fact ($Step + '.started') $summary.Started
     Write-Fact ($Step + '.stage') $summary.Stage
     Write-Fact ($Step + '.error') $summary.Error
+    Write-Fact ($Step + '.logonType') $summary.LogonType
+    Write-Fact ($Step + '.token') $summary.TokenInfo
     Write-Meting ($Step + ': ' + $summary.Note)
+    Write-Meting ($Step + ' token: ' + $summary.TokenInfo)
     $info = Wait-Ready -Name $Step
     Write-Fact ($Step + '.state') $info.State
     $result = 'null'
@@ -262,6 +265,16 @@ try {
             Assert-Equal '0' $facts['hostname.result'] 'hostname.exe eindigt met afsluitcode 0'
             Assert-Equal 'True' $facts['hostname.profileExists'] 'het profiel van de nieuwe gebruiker bestaat daarna (door LoadUserProfile)'
             Assert-Equal 'True' $facts['hostname.profileDirectory'] 'met zijn map'
+
+            # Het token van de student (RiseStudentLaunch.DescribeToken): sessie, integriteit, verhoogd en de groepen INTERACTIVE, BATCH, SERVICE, LOCAL en NETWORK. De eis: het is beschreven,
+            # een standaardgebruiker is niet verhoogd, en de groep past bij het aanmeldtype dat werkte (INTERACTIVE heeft INTERACTIVE en niet BATCH; BATCH heeft BATCH). De rest is een METING.
+            $tokenText = [string] $facts['hostname.token']
+            Assert-True ($tokenText -cmatch '\Asess=[0-9]+ il=[a-z]+ elev=(yes|no) grp=(none|[A-Z]+(\+[A-Z]+)*) psess=[0-9]+\z') ('het token van de student is beschreven: ' + $tokenText)
+            Assert-True ($tokenText.Contains('elev=no')) ('een standaardgebruiker is niet verhoogd: ' + $tokenText)
+            $logonType = [string] $facts['hostname.logonType']
+            if ($logonType -ceq 'INTERACTIVE') { Assert-True ($tokenText.Contains('INTERACTIVE') -and -not $tokenText.Contains('BATCH')) ('een INTERACTIVE-aanmelding geeft een token met INTERACTIVE en zonder BATCH: ' + $tokenText) }
+            elseif ($logonType -ceq 'BATCH') { Assert-True ($tokenText.Contains('BATCH')) ('een BATCH-aanmelding geeft een token met BATCH: ' + $tokenText) }
+            else { throw ('onbekend aanmeldtype: ' + $logonType) }
 
             Assert-Equal '42' $facts['exit42.result'] 'de afsluitcode 42 komt terug'
             Assert-Equal 'True' $facts['whoami.isStudent'] 'het proces draait als de student (whoami)'
