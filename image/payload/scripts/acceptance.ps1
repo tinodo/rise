@@ -1119,7 +1119,7 @@ function Invoke-CanaryWindow {
         $attemptStart = [datetime] (& $P['Now'])
         $service = ''
         try { $service = [string] (& $P['ServiceStatus'] 'AppIDSvc') } catch { $service = '' }
-        $run = Invoke-Attempt -Attempt $Context.Attempt -LaunchName ('rise-acc-' + $Context.Token + '-c' + $number) -User $Context.User -Password $Context.Password -Token $Context.Token -P $P -Sid $Context.Sid
+        $run = Invoke-Attempt -Attempt $Context.Attempt -LaunchName ('rise-acc-' + $Context.Token + '-c' + $number) -User $Context.User -Password $Context.Logon -Token $Context.Token -P $P -Sid $Context.Sid
         $outcome = Resolve-RiseAttemptOutcome -Attempt $Context.Attempt -Run $run -Evidence $null
         $sinceBoot = $null
         if ($null -ne $Context.BootTime) { $sinceBoot = ($attemptStart - [datetime] $Context.BootTime).TotalSeconds }
@@ -1220,7 +1220,7 @@ function Invoke-Canary {
         Write-RiseLog -Message ('Windows startte op ' + $(if ($null -ne $bootTime) { Format-RiseTime -Time ([datetime] $bootTime) } else { '(onbekend)' }) + '; apply-profile op ' + $(if ($null -ne $applyTime) { Format-RiseTime -Time ([datetime] $applyTime) } else { '(onbekend)' }))
         $canaryAttempt = [pscustomobject]@{ Id = 'canary'; Kind = 'exec'; Program = (Join-Path (Join-Path $env:SystemRoot 'System32') 'cmd.exe'); Arguments = '/c exit 42'; ExpectedExit = 42; Expect = 'blocked'; Target = $null; Plant = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = 'cmd.exe'; Layers = @('applocker'); Seconds = 10; Members = $null; Group = '' }
         $began = & $P['Now']
-        $context = @{ P = $P; Attempt = $canaryAttempt; Token = $token; User = $userName; Password = $logonSecret; Sid = $sid; Number = 0; Records = $records; Began = $began; BootTime = $bootTime; ApplyTime = $applyTime }
+        $context = @{ P = $P; Attempt = $canaryAttempt; Token = $token; User = $userName; Logon = $logonSecret; Sid = $sid; Number = 0; Records = $records; Began = $began; BootTime = $bootTime; ApplyTime = $applyTime }
         $blocked = [bool] (Invoke-CanaryWindow -Context $context -Seconds ($MaxMinutes * 60) -Every $IntervalSeconds)
         if (-not $blocked -and $Ladder) {
             # Geen blokkade binnen de tijd: de herstelladder (dezelfde stappen als de ladder van de pipeline), elke stap gevolgd door een korte kanarie met hetzelfde account. Is AppIDSvc gestopt, dan eerst starten.

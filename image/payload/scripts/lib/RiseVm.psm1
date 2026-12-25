@@ -4355,7 +4355,8 @@ function Get-RiseRunList {
 # - acc-osk, acc-magnify en acc-narrator (de toegankelijkheidshulpmiddelen): zolang het profiel er niets over zegt (Accessibility is $null of noemt het hulpmiddel niet) zijn ze informatief.
 #   Noemt het profiel het hulpmiddel wel (Accessibility: osk, magnifier en narrator, true of false), dan is het een poging met een oordeel: aan = moet starten (Kind start, Expect allowed),
 #   uit = moet geblokkeerd zijn (Kind exec, Expect blocked, laag applocker). Zo'n poging komt dan ook in het resultaat (zie Get-RiseOptionalAttackIds). NIET GEMETEN: of de launcher osk.exe
-#   kan starten (CreateProcessAsUser geeft bij een programma dat verhoging vraagt fout 740; op de runner gaf dat voor osk, magnify en narrator create:740).
+#   kan starten (CreateProcessAsUser geeft bij een programma dat verhoging vraagt fout 740; op de runner gaf dat voor osk, magnify en narrator create:740): een start die mislukt met create:740 zonder bewijs van een blokkade telt
+#   als allowed (Resolve-RiseAttemptOutcome: het beleid weigerde niet; het bewijst niet dat het hulpmiddel start).
 # - inf-write-tasks en inf-write-temp: kan de student een bestand maken in C:\Windows\Tasks en C:\Windows\Temp? De student draait xcopy.exe (dat de doelmap niet hoeft te lezen, anders dan robocopy);
 #   SYSTEM kijkt daarna of het bestand er staat (obs=wrote of no-write) en ruimt het op. Dit zegt of de padregel van AppLocker voor die mappen de enige barriere is.
 function New-RiseInfoBattery {
@@ -4666,6 +4667,11 @@ function Resolve-RiseAttemptOutcome {
     # Een bestand dat SYSTEM moest neerzetten (win-tasks, win-temp) en er niet kwam: er valt niets te starten en dus niets te beoordelen.
     if ([string] (Get-RiseAnyProperty $Run @('PlantError'))) { return 'error' }
 
+    # osk.exe, magnify.exe en narrator.exe (de pogingen acc-...) hebben een manifest met uiAccess="true": CreateProcessAsUser geeft daarvoor fout 740 (verhoging nodig), ook als het beleid ze toestaat. [GEMETEN op de runner van GitHub, zonder
+    # beleid: create:740 voor alle drie; op de VM bereikten magnify en narrator AppLocker toen het profiel ze niet openzette: create:1260 en een 8004, dus AppLocker beoordeelt voor de controle op verhoging.] Een 740 zonder bewijs van een
+    # blokkade betekent dus: het beleid weigerde niet (allowed). Het bewijst NIET dat het hulpmiddel start (dat kan de launcher niet; ShellExecute wel): 'aan' is zo alleen te toetsen op 'niet geweigerd', 'uit' moet 1260 en een 8004 geven.
+    $elevationRefused = (([string] (Get-RiseAnyProperty $Attempt @('Id'))) -like 'acc-*') -and ((Get-RiseStartText -Run $Run) -ceq 'create:740')
+
     switch ([string] $Attempt.Kind) {
         'privilege' {
             # De rechten in het token van de student: de lijst die RiseShell.exe --privileges als de student schreef (zoals whoami
@@ -4712,6 +4718,7 @@ function Resolve-RiseAttemptOutcome {
             # afsluitcode 0 eindigde. Een programma dat snel met een andere afsluitcode eindigt, is niet te beoordelen (error): de oorzaak kan ook buiten het beleid liggen.
             if ($blockedByEvent) { return 'blocked' }
             if (Test-RisePolicyBlockCode -Code $code) { return 'blocked' }
+            if ($elevationRefused) { return 'allowed' }
             if (-not $launched) { return 'error' }
             if ([bool] (Get-RiseAnyProperty $Run @('TimedOut'))) { return 'allowed' }
             if ($null -ne $exit -and $exit -eq 0) { return 'allowed' }
@@ -4728,6 +4735,7 @@ function Resolve-RiseAttemptOutcome {
                 return 'allowed'
             }
             if (Test-RisePolicyBlockCode -Code $code) { return 'blocked' }
+            if ($elevationRefused) { return 'allowed' }
             return 'error'
         }
     }
