@@ -901,6 +901,38 @@ Invoke-ImageTest -Name 'acceptance: een launcher die niet bruikbaar is geeft lau
     }
 }
 
+Invoke-ImageTest -Name 'acceptance: de echte provider LauncherCheck geeft de gekozen route (-Launcher) door aan Test-RiseLauncherAvailable, in de aanvalstest en in de kanarie' -Action {
+    # De provider LauncherCheck van het script zelf blijft de echte (hij ontbreekt in de nepwereld); alleen RiseLaunch.psm1 is een spion die de route in Detail zet. Een lokale variabele $launcher in het script
+    # verborg ooit de parameter -Launcher voor die provider (PowerShell kent geen hoofdletters in variabelennamen): de route was dan leeg en de live toets mislukte met 'Cannot validate argument on parameter Mode'.
+    $world = New-AcceptanceWorld
+    try {
+        $lib = Join-Path $world.Workspace 'lib-spion'
+        New-RuntimeLib -Path $lib
+        $spy = "function Test-RiseLauncherAvailable {`r`n    [CmdletBinding()]`r`n    param([ValidateSet('auto', 'native', 'helper')][string] `$Mode = 'auto')`r`n    return [pscustomobject]@{ Available = `$false; Code = 'launcher-unavailable'; Detail = ('spion route=' + `$Mode) }`r`n}`r`nExport-ModuleMember -Function Test-RiseLauncherAvailable`r`n"
+        [IO.File]::WriteAllText((Join-Path $lib 'RiseLaunch.psm1'), $spy, [Text.Encoding]::ASCII)
+        foreach ($canary in $false, $true) {
+            foreach ($mode in 'helper', 'native', 'auto', '') {
+                $providers = New-AcceptanceProviders -World $world
+                $providers.Remove('LauncherCheck')
+                $arguments = @{ Root = $world.Root; LibPath = $lib; Providers = $providers; AttemptSeconds = 20; Apply = $true }
+                if ($mode) { $arguments['Launcher'] = $mode }
+                if ($canary) { $arguments['Canary'] = $true; $arguments['MaxMinutes'] = 2; $arguments['IntervalSeconds'] = 30 }
+                $output = @(& $acceptanceScript @arguments)
+                $label = $(if ($canary) { 'kanarie' } else { 'aanvalstest' }) + ' met -Launcher ' + $(if ($mode) { $mode } else { '(standaard)' })
+                Assert-Equal 1 $output.Count ($label + ': een uitvoerregel: ' + ($output -join ' | '))
+                $parsed = ([string] $output[0]) | ConvertFrom-Json
+                $expected = $(if ($mode) { $mode } else { 'auto' })
+                Assert-True (([string] $parsed.diagnose).Contains('launcher spion route=' + $expected)) ($label + ': de diagnose noemt de route ' + $expected + ': ' + $parsed.diagnose)
+                Assert-True (-not ([string] $parsed.diagnose).Contains('check-failed')) ($label + ': de controle zelf faalt niet: ' + $parsed.diagnose)
+            }
+        }
+    }
+    finally {
+        Remove-Module -Name RiseLaunch -Force -ErrorAction SilentlyContinue
+        Remove-AcceptanceWorld -World $world
+    }
+}
+
 Invoke-ImageTest -Name 'acceptance: een mislukte start van een aanval is geen blokkade, behalve met een foutcode van het beleid; de diagnose noemt de eerste mislukte start' -Action {
     $scenario = @{
         'cmd'        = @{ Launch = @{ Stage = 'create'; Error = 1260 } }

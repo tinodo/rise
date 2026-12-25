@@ -438,6 +438,11 @@ Invoke-ImageTest -Name 'hulp-exe: Build-LaunchHelper.ps1 plant zonder te bouwen,
         Assert-Equal 0 @(Get-ChildItem -LiteralPath (Join-Path $rise 'bin') -Filter '*.rise-tmp').Count 'geen tijdelijk bestand over'
         Copy-Item -LiteralPath $script:HelperSource -Destination $source -Force
 
+        # Zonder -SelfTest start het script de exe niet en meldt het selftest skipped. Een lokale variabele $selftest verborg ooit de schakelaar -SelfTest (PowerShell kent geen hoofdletters in
+        # variabelennamen): de zelftest draaide dan altijd, ook in de bouwketen waar het beleid de exe nog niet toestaat.
+        $skipped = Invoke-RuntimeChildScript -Script $script:BuilderScript -Arguments @('-Root', $rise, '-Apply') -TimeoutSeconds 300
+        Assert-Equal 0 $skipped.ExitCode ('-Apply zonder -SelfTest slaagt: ' + $skipped.Stdout + $skipped.Stderr)
+        Assert-True ($skipped.Stdout -match '"selftest":"skipped"') ('zonder -SelfTest is het resultaat selftest skipped: ' + $skipped.Stdout)
         foreach ($case in @(
                 @{ Name = 'de bron ontbreekt'; Reason = 'input-missing'; Prepare = { Remove-Item -LiteralPath (Join-Path $rise 'bin\src\RiseLaunchHelper.cs') } }
                 @{ Name = 'RiseLaunch.psm1 ontbreekt'; Reason = 'input-missing'; Prepare = { Remove-Item -LiteralPath (Join-Path $rise 'bin\lib\RiseLaunch.psm1') } }

@@ -129,7 +129,7 @@ function Invoke-BuildLaunchHelper {
     $bytes = (Get-Item -LiteralPath $OutputPath).Length
     Write-Line ('RiseLaunchHelper.exe: ' + $OutputPath + ' sha256 ' + $sha)
 
-    $selftest = 'skipped'
+    $selftestState = 'skipped'
     if ($SelfTest) {
         $process = Start-Process -FilePath $OutputPath -ArgumentList 'selftest' -WindowStyle Hidden -PassThru
         $null = $process.Handle
@@ -138,9 +138,9 @@ function Invoke-BuildLaunchHelper {
             throw (New-BuildFailure -Reason 'selftest-failed' -Message 'RiseLaunchHelper.exe selftest gaf na 30 seconden geen antwoord.')
         }
         if ($process.ExitCode -ne 0) { throw (New-BuildFailure -Reason 'selftest-failed' -Message ('RiseLaunchHelper.exe selftest gaf afsluitcode ' + $process.ExitCode + '.')) }
-        $selftest = 'ok'
+        $selftestState = 'ok'
     }
-    Write-Line ($script:ResultPrefix + (ConvertTo-JsonText -Value ([ordered]@{ ok = $true; path = $OutputPath; sha256 = $sha; bytes = $bytes; selftest = $selftest })))
+    Write-Line ($script:ResultPrefix + (ConvertTo-JsonText -Value ([ordered]@{ ok = $true; path = $OutputPath; sha256 = $sha; bytes = $bytes; selftest = $selftestState })))
     if ($PassThru) { [pscustomobject]@{ Path = $OutputPath; Sha256 = $sha } }
 }
 

@@ -465,8 +465,8 @@ function Invoke-Attempt {
     $started = $false
     $timedOut = $false
     $seconds = $AttemptSeconds
-    $attemptSeconds = Get-RiseAnyProperty $Attempt @('Seconds')
-    if ($null -ne $attemptSeconds -and [int] $attemptSeconds -gt 0) { $seconds = [int] $attemptSeconds }
+    $attemptOverride = Get-RiseAnyProperty $Attempt @('Seconds')
+    if ($null -ne $attemptOverride -and [int] $attemptOverride -gt 0) { $seconds = [int] $attemptOverride }
     $deadline = $start.AddSeconds($seconds)
     $info = $null
     while ($true) {
@@ -817,16 +817,18 @@ function Invoke-Acceptance {
     Write-RiseLog -Keep -Message 'legenda per poging (regel met [ATT]): <id> <uitkomst>/<verwacht> ab=<waarom absent> by=<bewust toegestaan> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event> al=<Test-AppLockerPolicy statisch> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>'
     Write-RiseLog -Keep -Message 'al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script). L: applocker, deny-base, allow-list, user-policy, defender-asr, os, firewall, right, edge. e=8002 toegestaan, 8003 en 3076 audit, 8004 en 3077 geblokkeerd, 1121 ASR. by=audit-3076: bewust toegestaan (alleen App Control, in audit). ab: missing (programma ontbreekt), profile (profiel noemt het niet).'
     # Eerst de launcher: zonder die is er niets te doen en is er nog niets gewijzigd (geen gebruiker, geen profiel, geen bestanden).
-    $launcher = $null
+    # Niet $launcher: PowerShell kent geen hoofdletters in variabelennamen, dus een lokale $launcher zou de parameter -Launcher verbergen voor de provider LauncherCheck (die hij leest) en die
+    # kreeg dan een lege route (de live toets van 25 december 2026 mislukte daarop: 'Cannot validate argument on parameter Mode').
+    $launcherState = $null
     try {
-        $launcher = & $p['LauncherCheck']
+        $launcherState = & $p['LauncherCheck']
     }
     catch {
-        $launcher = [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = ('check-failed: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 140)) }
+        $launcherState = [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = ('check-failed: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 140)) }
     }
-    $launcherDetail = [string] (Get-RiseAnyProperty $launcher @('Detail'))
+    $launcherDetail = [string] (Get-RiseAnyProperty $launcherState @('Detail'))
     $script:Diag.Launcher = $launcherDetail
-    if ($null -eq $launcher -or -not [bool] (Get-RiseAnyProperty $launcher @('Available'))) {
+    if ($null -eq $launcherState -or -not [bool] (Get-RiseAnyProperty $launcherState @('Available'))) {
         Write-RiseLog -Message ('de launcher is niet bruikbaar: ' + $launcherDetail) -Level ERROR
         Stop-RiseLog
         return (ConvertTo-RiseAcceptanceResult -Attempts $null -Outcomes @{} -Setup 'launcher-unavailable' -Cleanup $true -Time (& $p['Now']) -Diagnose (Get-AcceptanceDiagnose))
@@ -1063,16 +1065,16 @@ function Invoke-Canary {
     param($P, $TokenProvider, $PasswordProvider)
     Start-RiseLog -Name 'canary' -Fresh -MaxBytes 12000
     Write-RiseLog -Message ('kanarie: elke ' + $IntervalSeconds + ' seconden cmd.exe /c exit 42 als de student, tot de eerste blokkade of ' + $MaxMinutes + ' minuten')
-    $launcher = $null
+    $launcherState = $null
     try {
-        $launcher = & $P['LauncherCheck']
+        $launcherState = & $P['LauncherCheck']
     }
     catch {
-        $launcher = [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = ('check-failed: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 140)) }
+        $launcherState = [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = ('check-failed: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 140)) }
     }
-    $launcherDetail = [string] (Get-RiseAnyProperty $launcher @('Detail'))
+    $launcherDetail = [string] (Get-RiseAnyProperty $launcherState @('Detail'))
     $script:Diag.Launcher = $launcherDetail
-    if ($null -eq $launcher -or -not [bool] (Get-RiseAnyProperty $launcher @('Available'))) {
+    if ($null -eq $launcherState -or -not [bool] (Get-RiseAnyProperty $launcherState @('Available'))) {
         Write-RiseLog -Message ('de launcher is niet bruikbaar: ' + $launcherDetail) -Level ERROR
         Stop-RiseLog
         return (ConvertTo-RiseCanaryResult -Setup 'launcher-unavailable' -Attempts $null -Interval $IntervalSeconds -MaxMinutes $MaxMinutes -Cleanup $true -Time (& $P['Now']) -Diagnose (Get-CanaryDiagnose))
