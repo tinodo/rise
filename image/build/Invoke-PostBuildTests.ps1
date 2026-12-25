@@ -52,8 +52,11 @@ function Invoke-TestVmCycle {
     $steps = [System.Collections.Generic.List[object]]::new()
     $warnings = [System.Collections.Generic.List[string]]::new()
     $problems = [System.Collections.Generic.List[string]]::new()
-    # De foutinjectie van deze run (Experiment.Lib.ps1): alleen mode test met postBuild.experiment; anders leeg. De naam staat ook in het resultaat als de VM de stap niet bereikt.
+    # De foutinjectie van deze run (Experiment.Lib.ps1): alleen mode test met postBuild.experiment; anders leeg. De naam staat ook in het resultaat als de VM de stap niet bereikt. De fase en de stap komen uit de tabel van de experimenten.
     $experimentName = Get-ExperimentRequested -Settings $Settings -Context $Context
+    $experimentDefinition = Get-ExperimentDefinition -Name $experimentName
+    $experimentPhase = $(if ($null -ne $experimentDefinition) { [string] $experimentDefinition.Phase } else { '' })
+    $experimentStep = $(if ($null -ne $experimentDefinition) { [string] $experimentDefinition.Step } else { '' })
     $result = [ordered]@{
         Index = $Plan.Index
         Gallery = $Plan.Gallery
@@ -148,12 +151,12 @@ function Invoke-TestVmCycle {
             throw "De VM-agent van de test-VM was na $($script:AgentTimeoutMinutes) minuten niet Ready (laatste status: $($agent.Status))."
         }
 
-        # De foutinjectie appid-prestart (Experiment.Lib.ps1; alleen mode test met postBuild.experiment, alleen op deze test-VM): DIRECT nadat de VM-agent antwoordt, in dezelfde stap en voor het veiligheidsnet en voor
+        # De foutinjectie met de fase prestart (Experiment.Lib.ps1; alleen mode test met postBuild.experiment, alleen op deze test-VM; nu appid-prestart): DIRECT nadat de VM-agent antwoordt, in dezelfde stap en voor het veiligheidsnet en voor
         # de extensie van de Entra-join, dus ruim voor apply-profile: de dienst Application Identity starten en wachten tot hij RUNNING is. Het bootst na wat de eigenaar vermoedt dat er in een trage VM gebeurt (de dienst start
         # rond de start van de eerste-start-taak en pakt het beleid in apply-profile dan niet op). De stap gooit niet (wat mislukt, staat in het resultaat) en de test van deze VM telt daarna nooit als geslaagd.
-        if ($experimentName -ceq 'appid-prestart') {
-            $result.Stage = 'experiment-prestart'
-            $result.Experiment = Invoke-TimedStep -Steps $steps -Name 'experiment-prestart' -Clock $clock -Action {
+        if ($experimentPhase -ceq 'prestart') {
+            $result.Stage = $experimentStep
+            $result.Experiment = Invoke-TimedStep -Steps $steps -Name $experimentStep -Clock $clock -Action {
                 Invoke-AppIdExperiment -Session $session -Name $experimentName
             }
             foreach ($warning in @(Get-ExperimentWarning -Experiment $result.Experiment)) { $warnings.Add($warning) }
@@ -267,12 +270,12 @@ function Invoke-TestVmCycle {
                 $needsRestart = $true
             }
         }
-        # De foutinjectie appid-disabled (Experiment.Lib.ps1; alleen mode test met postBuild.experiment, alleen op deze test-VM): na de GESLAAGDE eerste start (en de overlay) en voor de herstart zet de pipeline het starttype van
+        # De foutinjectie met de fase after-first-start (Experiment.Lib.ps1; alleen mode test met postBuild.experiment, alleen op deze test-VM; nu appid-disabled): na de GESLAAGDE eerste start (en de overlay) en voor de herstart zet de pipeline het starttype van
         # de dienst Application Identity op disabled en stopt de dienst. Verwacht: na de herstart handhaaft AppLocker niet; de kanarie, de probe en (zodra ze bestaat) de zelfcontrole van de eerste start moeten dat melden.
         # De stap gooit niet (wat mislukt, staat in het resultaat) en de test van deze VM telt daarna nooit als geslaagd.
-        if ($experimentName -ceq 'appid-disabled') {
-            $result.Stage = 'experiment-uitzetten'
-            $result.Experiment = Invoke-TimedStep -Steps $steps -Name 'experiment-uitzetten' -Clock $clock -Action {
+        if ($experimentPhase -ceq 'after-first-start') {
+            $result.Stage = $experimentStep
+            $result.Experiment = Invoke-TimedStep -Steps $steps -Name $experimentStep -Clock $clock -Action {
                 Invoke-AppIdExperiment -Session $session -Name $experimentName
             }
             foreach ($warning in @(Get-ExperimentWarning -Experiment $result.Experiment)) { $warnings.Add($warning) }

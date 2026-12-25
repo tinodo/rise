@@ -207,7 +207,9 @@ function Invoke-ImageBuildPreflight {
         throw "postBuild.experiment staat aan ($($postBuild.Experiment)), maar dat is alleen voor mode test: de foutinjectie start of stopt op een test-VM de dienst Application Identity om de toestand van een trage VM na te bootsen en bewijst niets over het image. Een build of een controle van een te accepteren versie gebruikt zo'n configuratie niet; kies een gewone configuratie."
     }
     if ($postBuild.Experiment) {
-        Write-SafeLine "postBuild.experiment staat aan: $(Get-ExperimentBanner -Name $postBuild.Experiment). De pipeline $(if ($postBuild.Experiment -ceq 'appid-prestart') { 'start op de test-VM direct nadat de VM-agent antwoordt de dienst Application Identity (voor het veiligheidsnet en de Entra-join, dus ruim voor apply-profile)' } else { 'zet op de test-VM na de geslaagde eerste start en voor de herstart de dienst Application Identity op disabled en stopt hem' }). Het beleid verandert niet."
+        $experimentDefinition = Get-ExperimentDefinition -Name $postBuild.Experiment
+        if ($null -eq $experimentDefinition) { throw "postBuild.experiment $($postBuild.Experiment) staat niet in de tabel met experimenten (Experiment.Lib.ps1): het schema en de tabel horen bij elkaar te passen." }
+        Write-SafeLine "postBuild.experiment staat aan: $(Get-ExperimentBanner -Name $postBuild.Experiment). De pipeline $([string] $experimentDefinition.Announce). Het beleid verandert niet."
     }
     $appControl = Get-AppControlMode -Config $config
     $plannedTestVms = if ($postBuild.Enabled) { @($postBuild.Galleries).Count } else { 0 }
