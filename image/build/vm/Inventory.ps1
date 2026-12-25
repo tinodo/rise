@@ -11,6 +11,7 @@ $script:RiseInventoryCategories = @(
 )
 
 # Categorie naar sleutel in declares van pack.json. Zonder sleutel kan een pakket de wijziging nooit noemen.
+# Executables: alleen een programma (.exe) onder C:\ProgramData, met het exacte pad (pack.schema.json en Test-RisePack weigeren de rest).
 $script:RiseDeclareKey = @{
     Services = 'services'
     ScheduledTasks = 'scheduledTasks'
@@ -18,6 +19,7 @@ $script:RiseDeclareKey = @{
     LocalUsers = 'localUsers'
     FirewallRules = 'firewallRules'
     Drivers = 'drivers'
+    Executables = 'executables'
 }
 
 $script:RiseCategoryLabel = @{
@@ -124,6 +126,10 @@ function Get-RiseItemIdentity {
     $name = ($Item -split '\|', 2)[0]
     if ($Category -eq 'LocalUsers' -and $name.StartsWith('user:')) {
         $name = $name.Substring(5)
+    }
+    # Een programma staat als exe:<pad>|<grootte>; een pakket noemt alleen het pad. Een map (dir:<pad>) blijft zoals ze is en is dus nooit te noemen.
+    if ($Category -eq 'Executables' -and $name.StartsWith('exe:')) {
+        $name = $name.Substring(4)
     }
     return $name
 }
@@ -674,8 +680,13 @@ function Compare-RiseInventory {
         if (@($change.Other).Count -gt 0) {
             $otherText = (@($change.Other | ForEach-Object { Get-RiseInventoryText -Text $_ }) -join ' ; ')
         }
-        $messages.Add(('Ongenoemde wijziging in {0}: {1} {2} ({3}: {4})' -f
-                $script:RiseCategoryLabel[$change.Category], $change.Kind, (Get-RiseInventoryText -Text $change.Item), $side, $otherText))
+        $hint = ''
+        if ($change.Category -eq 'Executables' -and $change.Kind -eq 'toegevoegd' -and
+            (Get-RiseItemIdentity -Category 'Executables' -Item $change.Item).StartsWith('C:\ProgramData\', [StringComparison]::OrdinalIgnoreCase)) {
+            $hint = ' Een programma onder C:\ProgramData noem je met het exacte pad in declares.executables van pack.json.'
+        }
+        $messages.Add(('Ongenoemde wijziging in {0}: {1} {2} ({3}: {4}){5}' -f
+                $script:RiseCategoryLabel[$change.Category], $change.Kind, (Get-RiseInventoryText -Text $change.Item), $side, $otherText, $hint))
     }
     return [pscustomobject]@{
         Ok = ($undeclared.Count -eq 0)

@@ -1041,12 +1041,41 @@ function New-RiseAppControlDenyPolicy {
 
 #region Aanvulling per pakket
 
+function Test-RiseCoveredByIdenticalFile {
+    # De scan (New-CIPolicy) voegt gelijke bestanden samen tot een regel en bewaart van die regel maar een pad. Een startbestand
+    # dat een identieke kopie elders in de scan heeft (bijvoorbeeld een klaargezette update in dezelfde map) staat dan niet
+    # in Sources, terwijl de regel het bestand wel toestaat: de regel is op uitgever, bestandsnaam en versie, of op hash, en niet
+    # op pad. Gedekt is daarom een bestand waarvoor in Sources een bestand met dezelfde naam en dezelfde SHA-256 staat. Een ander
+    # bestand met dezelfde naam dekt niet.
+    param(
+        [Parameter(Mandatory)] [string] $ScanRoot,
+        [Parameter(Mandatory)] [string] $RequiredPath,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]] $Sources
+    )
+    $root = $ScanRoot.TrimEnd('\')
+    $requiredFull = Join-Path $root $RequiredPath.Replace('/', '\')
+    if (-not (Test-Path -LiteralPath $requiredFull -PathType Leaf)) { return $false }
+    $leaf = [System.IO.Path]::GetFileName($requiredFull)
+    $requiredHash = $null
+    foreach ($source in $Sources) {
+        if (-not [System.IO.Path]::GetFileName($source).Equals($leaf, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $sourceFull = Join-Path $root $source
+        if (-not (Test-Path -LiteralPath $sourceFull -PathType Leaf)) { continue }
+        if ($null -eq $requiredHash) { $requiredHash = (Get-FileHash -LiteralPath $requiredFull -Algorithm SHA256).Hash }
+        if ((Get-FileHash -LiteralPath $sourceFull -Algorithm SHA256).Hash -eq $requiredHash) { return $true }
+    }
+    return $false
+}
+
 function Test-RiseCoverage {
-    # Geeft de startbestanden en kindprocessen terug die geen regel hebben gekregen.
+    # Geeft de startbestanden en kindprocessen terug die geen regel hebben gekregen. Met -ScanRoot (de map die de scan las)
+    # telt ook een identiek bestand elders in die map (zelfde naam, zelfde SHA-256); zonder -ScanRoot of als het bestand er niet
+    # staat, telt alleen het pad zelf.
     param(
         [Parameter(Mandatory)] [object] $Pack,
         [Parameter(Mandatory)] [object] $Inventory,
-        [Parameter(Mandatory)] [bool] $ByLeafName
+        [Parameter(Mandatory)] [bool] $ByLeafName,
+        [string] $ScanRoot = ''
     )
     $installDir = ([string] (Get-RiseOptionalProperty $Pack 'installDir' '')).TrimEnd('\')
     $required = New-Object System.Collections.Generic.List[string]
@@ -1070,7 +1099,9 @@ function Test-RiseCoverage {
     }
     foreach ($path in $required) {
         $key = if ($ByLeafName) { ($path -replace '^.*\\', '').ToLowerInvariant() } else { $path.Replace('/', '\').ToLowerInvariant() }
-        if (-not $covered.ContainsKey($key)) { $path }
+        if ($covered.ContainsKey($key)) { continue }
+        if (-not $ByLeafName -and -not [string]::IsNullOrEmpty($ScanRoot) -and (Test-RiseCoveredByIdenticalFile -ScanRoot $ScanRoot -RequiredPath $path -Sources @($Inventory.Sources | ForEach-Object { [string] $_ }))) { continue }
+        $path
     }
 }
 
@@ -1082,7 +1113,9 @@ function New-RisePackSupplemental {
     Een aanvulling kan alleen toestaan. De regels volgen de bestanden van het pakket: FilePublisher (uitgever en
     bestandsnaam) waar het bestand is ondertekend, anders Hash. Nooit een regel op de hele uitgever. Elke DLL
     van een applicatie krijgt een regel, want applicatiecontrole beoordeelt elke geladen DLL. De startbestanden
-    en kindprocessen van het pakket moeten een regel hebben. COM alleen voor de objecten in pack.comObjects, en
+    en kindprocessen van het pakket moeten een regel hebben. De scan bewaart van gelijke bestanden maar een pad; met -ScanRoot
+    (bij -InstallDir die map) telt daarom ook een identiek bestand elders in de scan (zelfde naam, zelfde SHA-256) als gedekt.
+    COM alleen voor de objecten in pack.comObjects, en
     alleen als ze in de vaste lijst staan (-AllowedComObjects; zonder die parameter de lijst van de module, en die is
     leeg: een pakket met comObjects wordt dan geweigerd).
     Het resultaat gaat door Test-RiseAppControlSupplemental; een weigering is een fout.
@@ -1095,6 +1128,7 @@ function New-RisePackSupplemental {
         [Parameter(Mandatory, ParameterSetName = 'InstallDir')] [string] $InstallDir,
         [Parameter(Mandatory, ParameterSetName = 'Files')] [string[]] $Files,
         [Parameter(Mandatory, ParameterSetName = 'Inventory')] [object] $Inventory,
+        [string] $ScanRoot = '',
         [string[]] $AllowedComObjects,
         [switch] $NoProductName,
         [string] $Version = '1.0.0.0'
@@ -1106,12 +1140,12 @@ function New-RisePackSupplemental {
 
     $byLeaf = $false
     switch ($PSCmdlet.ParameterSetName) {
-        'InstallDir' { $inventoryObject = Get-RiseCiFileInventory -Directory $InstallDir -Level FilePublisher -NoProductName:$NoProductName }
+        'InstallDir' { $inventoryObject = Get-RiseCiFileInventory -Directory $InstallDir -Level FilePublisher -NoProductName:$NoProductName; $ScanRoot = $InstallDir }
         'Files' { $inventoryObject = Get-RiseCiFileInventory -Files $Files -Level FilePublisher -NoProductName:$NoProductName; $byLeaf = $true }
         'Inventory' { $inventoryObject = $Inventory }
     }
     if (@($inventoryObject.Hashes).Count -eq 0 -and @($inventoryObject.Signers).Count -eq 0) { throw "Pakket ${packName}: geen enkel bestand kreeg een regel." }
-    $missing = @(Test-RiseCoverage -Pack $Pack -Inventory $inventoryObject -ByLeafName $byLeaf)
+    $missing = @(Test-RiseCoverage -Pack $Pack -Inventory $inventoryObject -ByLeafName $byLeaf -ScanRoot $ScanRoot)
     if ($missing.Count -gt 0) { throw "Pakket ${packName}: geen regel voor het startbestand of kindproces: $($missing -join ', ')" }
 
     $comObjects = @(Get-RiseOptionalProperty $Pack 'comObjects' @())

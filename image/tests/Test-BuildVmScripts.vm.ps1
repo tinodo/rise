@@ -439,6 +439,29 @@ try {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Staging 'packs'))) 'de pakketbestanden zijn verwijderd'
     }
 
+    Invoke-ImageTest -Name 'Pakketten: een programma onder C:\ProgramData dat het pakket met zijn exacte pad noemt (declares.executables) slaagt; een tweede programma in die map laat de build mislukken' -Action {
+        $integrator = 'C:\ProgramData\Microsoft\ClickToRun\{9AC08E99-230B-47e8-9721-4577B7F124EA}\integrator.exe'
+        Reset-FakeMachine
+        $case = New-PackCase 'pexe' -Pack @{ declares = @{ executables = @($integrator) } }
+        $global:TestInstallEffect = { $global:TestMachine['Executables'] = @('exe:C:\ProgramData\Microsoft\ClickToRun\{9AC08E99-230B-47e8-9721-4577B7F124EA}\integrator.exe|6844752') }
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true })
+        Assert-Equal '' $result.Error 'het pakket slaagt'
+        Assert-True ($result.Output -match 'alleen genoemde wijzigingen gedaan \(1 genoemd\)') 'het programma telt als genoemde wijziging'
+        Assert-Equal 1 $global:TestSfcCalls 'sfc draait daarna'
+
+        Reset-FakeMachine
+        $case = New-PackCase 'pexe2' -Pack @{ declares = @{ executables = @($integrator) } }
+        $global:TestInstallEffect = {
+            $global:TestMachine['Executables'] = @(
+                'exe:C:\ProgramData\Microsoft\ClickToRun\{9AC08E99-230B-47e8-9721-4577B7F124EA}\integrator.exe|6844752',
+                'exe:C:\ProgramData\Microsoft\ClickToRun\{9AC08E99-230B-47e8-9721-4577B7F124EA}\andere.exe|5')
+        }
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true })
+        Assert-True ($result.Error -match 'wijzigingen gedaan die het niet noemt: 1 stuks') 'het tweede programma is een fout'
+        Assert-True ($result.Output -match 'FOUT: Ongenoemde wijziging in programma''s buiten Program Files: toegevoegd exe:C:\\ProgramData\\Microsoft\\ClickToRun\\.*andere\.exe') 'de melding noemt het'
+        Assert-Equal 0 $global:TestSfcCalls 'sfc draait niet na een mislukte inventaris'
+    }
+
     Invoke-ImageTest -Name 'Pakketten: werk van Windows zelf (BITS wisselt van starttype) laat de build niet mislukken en staat als INFO in de uitvoer, met voor en na' -Action {
         Reset-FakeMachine
         $bits = 'BITS|{0}|C:\Windows\System32\svchost.exe -k netsvcs -p|LocalSystem'

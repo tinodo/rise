@@ -101,7 +101,7 @@ Invoke-ImageTest -Name 'Vergelijking: genoemde wijzigingen zijn goed, ook zonder
     Assert-Equal 5 @($notAll.Undeclared).Count 'vijf ongenoemd'
 }
 
-Invoke-ImageTest -Name 'Vergelijking: beleidsbestanden, WMI, programma''s buiten Program Files en rechten zijn nooit te noemen' -Action {
+Invoke-ImageTest -Name 'Vergelijking: beleidsbestanden, WMI en rechten in de RISE-mappen zijn nooit te noemen; een programma alleen met zijn exacte pad onder C:\ProgramData' -Action {
     $policy = 'c:\windows\system32\grouppolicy\machine\registry.pol|aaaa'
     $acl = 'c:\rise|D:P(A;;FA;;;SY)'
     $before = New-Snapshot -Items @{ PolicyFiles = @($policy); RiseAcls = @($acl) }
@@ -111,12 +111,42 @@ Invoke-ImageTest -Name 'Vergelijking: beleidsbestanden, WMI, programma''s buiten
         @{ Label = 'programma'; After = @{ PolicyFiles = @($policy); RiseAcls = @($acl); Executables = @('exe:C:\Tools\x.exe|10') } },
         @{ Label = 'RISE-mappen'; After = @{ PolicyFiles = @($policy); RiseAcls = @('c:\rise|D:P(A;;FA;;;SY)(A;;FA;;;BU)') } }
     )
+    # Een naam die bij geen enkel item past: alleen een programma kan nu een eigen sleutel (executables) hebben, en die is een exact pad.
     $declares = New-Declares @{ services = @('*'); policyFiles = @('x'); wmiSubscriptions = @('x'); executables = @('x'); riseAcls = @('x') }
     foreach ($case in $cases) {
         $result = Compare-RiseInventory -Before $before -After (New-Snapshot -Items $case.After) -Declares $declares
         Assert-True (-not $result.Ok) "een wijziging in $($case.Label) kan een pakket niet noemen"
         Assert-True (($result.Messages -join ' ') -match [regex]::Escape($case.Label)) "de melding noemt $($case.Label)"
     }
+}
+
+Invoke-ImageTest -Name 'Vergelijking: een programma onder C:\ProgramData (Office zet ClickToRun\...\integrator.exe) is te noemen met zijn exacte pad; een ander programma, een map of een ander pad niet' -Action {
+    $integrator = 'C:\ProgramData\Microsoft\ClickToRun\{9AC08E99-230B-47e8-9721-4577B7F124EA}\integrator.exe'
+    $before = New-Snapshot
+    $after = New-Snapshot -Items @{ Executables = @("exe:$integrator|6844752") }
+
+    $undeclared = Compare-RiseInventory -Before $before -After $after -Declares (New-Declares)
+    Assert-True (-not $undeclared.Ok) 'zonder verklaring is een nieuw programma een fout'
+    Assert-True ($undeclared.Messages[0] -match 'programma''s buiten Program Files: toegevoegd exe:C:\\ProgramData\\Microsoft\\ClickToRun\\.*integrator\.exe') 'de melding noemt het programma'
+    Assert-True ($undeclared.Messages[0] -match 'declares\.executables') 'en zegt hoe je het noemt'
+
+    $declared = Compare-RiseInventory -Before $before -After $after -Declares (New-Declares @{ executables = @($integrator.ToLowerInvariant()) })
+    Assert-True $declared.Ok 'het exacte pad is genoemd, ook zonder hoofdletters'
+    Assert-Equal 1 @($declared.Changes).Count 'een genoemde wijziging'
+
+    # Wordt het bestand door het pakket vervangen (een andere grootte), dan is dat dezelfde genoemde wijziging.
+    $existing = New-Snapshot -Items @{ Executables = @("exe:$integrator|100") }
+    $replaced = Compare-RiseInventory -Before $existing -After $after -Declares (New-Declares @{ executables = @($integrator) })
+    Assert-True $replaced.Ok 'een vervangen bestand met hetzelfde pad is genoemd'
+
+    # Een tweede programma in dezelfde map, een andere map en een map zelf blijven ongenoemd.
+    $other = 'C:\ProgramData\Microsoft\ClickToRun\{9AC08E99-230B-47e8-9721-4577B7F124EA}\andere.exe'
+    $mixed = Compare-RiseInventory -Before $before -After (New-Snapshot -Items @{ Executables = @("exe:$integrator|1", "exe:$other|2", 'dir:C:\Vendor') }) -Declares (New-Declares @{ executables = @($integrator, 'C:\Vendor') })
+    Assert-True (-not $mixed.Ok) 'wat niet genoemd is, blijft een fout'
+    Assert-Equal 2 @($mixed.Undeclared).Count 'het andere programma en de map'
+    Assert-True (($mixed.Messages -join ' ') -match 'andere\.exe' -and ($mixed.Messages -join ' ') -match 'dir:C:\\Vendor') 'de meldingen noemen allebei'
+    $tools = Compare-RiseInventory -Before $before -After (New-Snapshot -Items @{ Executables = @('exe:C:\Tools\x.exe|1') }) -Declares (New-Declares @{ executables = @($integrator) })
+    Assert-True (-not $tools.Ok -and $tools.Messages[0] -notmatch 'declares\.executables') 'een programma buiten ProgramData wijst niet naar een sleutel die het niet kan noemen'
 }
 Invoke-ImageTest -Name 'Vergelijking: een beheerder toevoegen en iets verwijderen tellen mee' -Action {
     $before = New-Snapshot -Items @{ Services = @('keep|Auto|x'); LocalUsers = @('user:alice|True') }

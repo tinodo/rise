@@ -421,6 +421,13 @@ function Test-RisePack {
                 }
             }
         }
+        # Een programma buiten Program Files is alleen te noemen als exact pad van een .exe in een map onder C:\ProgramData (Office zet er
+        # ClickToRun\...\integrator.exe). Elke andere plek, een map zelf of een ander bestandstype blijft een ongenoemde wijziging en laat de build mislukken.
+        foreach ($entry in @(Get-RiseOptionalProperty -InputObject $declares -Name 'executables' -Default @())) {
+            if ([string] $entry -cnotmatch '^C:\\ProgramData\\[^\\*?<>|"]+(\\[^\\*?<>|"]+)+\.exe$' -or [string] $entry -match '(^|\\)\.\.(\\|$)') {
+                & $add 'declares-programma' "declares.executables noemt '$entry'. Alleen het exacte pad van een .exe in een map onder C:\ProgramData\ (C:\ProgramData\<map>\...\programma.exe) is toegestaan."
+            }
+        }
     }
 
     foreach ($propertyName in @(Get-RisePropertyNameDeep -Node $object)) {

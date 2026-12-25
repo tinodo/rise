@@ -55,3 +55,7 @@ d02b1f73-3407-48ae-ba88-e8213c6761f1
 # Auditbeleid: de GUID van de subcategorie 'Audit Filtering Platform Connection' (gebeurtenis 5157, een geblokkeerde verbinding). Het veiligheidsnet van de test-VM (image/build/runcommand/Install-SafetyNet.ps1) zet
 # die subcategorie met auditpol op GUID op failure, want de naam is per taal anders. Learn: Advanced security audit policy settings, Audit Filtering Platform Connection (hetzelfde ID staat in de uitvoer van auditpol).
 0cce9226-69ae-11d9-bed3-505054503030
+
+# Office (Klik-en-Klaar): de mapnaam onder C:\ProgramData\Microsoft\ClickToRun waar integrator.exe staat. Gemeten op een Microsoft 365-installatie (16.0.20729) en genoemd in openbare bestandsdatabases
+# (systemexplorer.net). Of de naam bij elke installatie hetzelfde is, is niet bewezen; het Office-pakket noemt het exacte pad in declares.executables en de bouw meldt een ander pad als nieuw programma.
+9ac08e99-230b-47e8-9721-4577b7f124ea
