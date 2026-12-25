@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "De installatiebestanden van de AVD-agent en de boot loader (image/policy/vendor/avd-installers.json)",
+  "description": "Gegevens voor de bouwstap Add-AvdVendor.ps1: waar de twee MSI's vandaan komen (vaste Microsoft-adressen uit Learn, met bron en datum), wat ze moeten zijn (uitgever, ProductName, bestandsnaam met versie, grootte) en wat bij de laatste meting is gezien (alleen informatie). Geen geheim.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "description", "source", "readOn", "learnUpdated", "publisher", "installers"],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "source": { "type": "string", "minLength": 1, "maxLength": 400 },
+    "readOn": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "learnUpdated": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "publisher": {
+      "description": "De CN van het bladcertificaat van de handtekening van elk MSI.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9 .,&'()-]{1,80}$"
+    },
+    "installers": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "url", "product", "fileNamePattern", "minBytes", "maxBytes"],
+        "properties": {
+          "id": { "enum": ["agent", "bootloader"] },
+          "url": {
+            "description": "Een vaste omleiding van Microsoft; de stap volgt hoogstens vijf omleidingen en eist https.",
+            "type": "string",
+            "pattern": "^https://go\\.microsoft\\.com/fwlink/\\?linkid=[0-9]{1,10}$"
+          },
+          "product": {
+            "description": "De ProductName in de tabel Property van het MSI (ook de weergavenaam in Programma's en onderdelen).",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "fileNamePattern": {
+            "description": "Reguliere expressie voor de bestandsnaam na de omleiding, met de benoemde groep version.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "minBytes": { "type": "integer", "minimum": 1000, "maximum": 1000000000 },
+          "maxBytes": { "type": "integer", "minimum": 1000, "maximum": 1000000000 },
+          "measured": {
+            "description": "Wat de laatste meting zag. Alleen informatie: de stap vergelijkt er niet mee (Microsoft publiceert nieuwe versies onder dezelfde link).",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["on", "fileName", "version", "bytes", "sha256"],
+            "properties": {
+              "on": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+              "fileName": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,120}$" },
+              "version": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+){3}$" },
+              "bytes": { "type": "integer", "minimum": 1 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "signer": { "type": "string", "maxLength": 200 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -124,13 +124,25 @@ Invoke-ImageTest -Name 'Build-Policy -Apply (audit): de boom van het runtime-con
         $helperSha = (Get-FileHash -LiteralPath (Join-Path $environment.Root 'bin\RiseLaunchHelper.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
         Assert-Equal $helperSha $byPath['C:\RISE\bin\RiseLaunchHelper.exe'] 'de hulp-exe van de launcher staat op zijn pad op de VM met zijn SHA-256'
         Assert-Equal $helperSha (Get-RiseManifestHash -FileName 'RiseLaunchHelper.exe' -Path $manifestPath) 'de runtime leest de hash van RiseLaunchHelper.exe uit manifest.json'
+        # De installatiebestanden van de AVD-agent (stap vendor): pad, SHA-256 en de versie uit de bestandsnaam; register-host.ps1 controleert ze hiertegen.
+        $agentMsi = 'Microsoft.RDInfra.RDAgent.Installer-x64-1.0.16170.300.msi'
+        $bootLoaderMsi = 'Microsoft.RDInfra.RDAgentBootLoader.Installer-x64-1.0.11388.1600.msi'
+        foreach ($msi in @(@{ Name = $agentMsi; Version = '1.0.16170.300' }, @{ Name = $bootLoaderMsi; Version = '1.0.11388.1600' })) {
+            $msiSha = (Get-FileHash -LiteralPath (Join-Path $environment.Root ('vendor\' + $msi.Name)) -Algorithm SHA256).Hash.ToLowerInvariant()
+            Assert-Equal $msiSha $byPath['C:\RISE\vendor\' + $msi.Name] ('het manifest noemt ' + $msi.Name + ' met zijn SHA-256')
+            Assert-Equal $msiSha (Get-RiseManifestHash -FileName $msi.Name -Path $manifestPath) ('de runtime leest de hash van ' + $msi.Name)
+            $entry = @($manifest.files | Where-Object { $_.path -eq ('C:\RISE\vendor\' + $msi.Name) })[0]
+            Assert-Equal $msi.Version ([string] $entry.version) ('de versie van ' + $msi.Name + ' staat in het manifest')
+        }
+        Assert-True (@($manifest.files | Where-Object { $_.path -notlike 'C:\RISE\vendor\*' -and $null -ne $_.PSObject.Properties['version'] }).Count -eq 0) 'alleen de installatiebestanden hebben een versie'
+        Assert-True (($hooks.State.Scans -contains 'rise')) 'de RISE-bestanden zijn gescand'
         foreach ($file in @(Get-ChildItem -LiteralPath $policy -Recurse -File)) {
             if ($file.Name -eq 'manifest.json') { continue }
             $logical = 'C:\RISE' + $file.FullName.Substring($environment.Root.Length)
             Assert-True ($byPath.ContainsKey($logical)) "het manifest noemt $logical"
             Assert-Equal (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() $byPath[$logical] "sha256 van $logical"
         }
-        Assert-Equal ($expectedFiles.Count + 1) $manifest.files.Count 'het manifest noemt de bestanden van policy\ (zonder zichzelf), de shell en de hulp-exe'
+        Assert-Equal ($expectedFiles.Count + 3) $manifest.files.Count 'het manifest noemt de bestanden van policy\ (zonder zichzelf), de shell, de hulp-exe en de twee installatiebestanden van de AVD-agent'
         $paths = @($manifest.files | ForEach-Object { ([string] $_.path).ToLowerInvariant() })
         $sorted = @($paths | Sort-Object)
         Assert-Equal ($sorted -join '|') ($paths -join '|') 'het manifest is gesorteerd'
@@ -569,10 +581,37 @@ Invoke-ImageTest -Name 'Contract: apply-profile.ps1 in plan-modus leest de boom 
     }
 }
 
-Invoke-ImageTest -Name 'Stappen na de pakketten: shell, launchhelper, policy, firstboot, lockdown; elk bestand bestaat, is ASCII en Windows PowerShell 5.1' -Action {
+Invoke-ImageTest -Name 'Build-Policy: de installatiebestanden van de AVD-agent (C:\RISE\vendor): een onbekend bestand of twee van een soort is een fout, zonder de map is het een waarschuwing' -Action {
+    $environment = New-BuildPolicyEnvironment
+    try {
+        [System.IO.File]::WriteAllText((Join-Path $environment.Root 'vendor\setup.exe'), 'nep', [System.Text.Encoding]::ASCII)
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks)
+        Assert-True ($result.Exit -eq 1 -and $result.Text -match 'FOUT: vendor-unexpected') ('een bestand dat geen installatiebestand van de AVD-agent is: ' + $result.Text)
+        Remove-Item -LiteralPath (Join-Path $environment.Root 'vendor\setup.exe')
+        [System.IO.File]::WriteAllText((Join-Path $environment.Root 'vendor\Microsoft.RDInfra.RDAgent.Installer-x64-1.0.16999.100.msi'), 'nep-nieuwer', [System.Text.Encoding]::ASCII)
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks)
+        Assert-True ($result.Exit -eq 1 -and $result.Text -match 'FOUT: vendor-ambiguous') ('twee agents: ' + $result.Text)
+        Assert-True (-not (Test-Path -LiteralPath $environment.Policy)) 'een fout schrijft niets in policy\'
+    }
+    finally { Remove-Environment $environment }
+
+    $environment = New-BuildPolicyEnvironment -NoVendor
+    try {
+        $hooks = New-BuildPolicyHooks
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
+        Assert-Equal 0 $result.Exit ('zonder de map vendor slaagt de bouw: ' + $result.Text)
+        Assert-True ($result.Text -match 'WAARSCHUWING: geen installatiebestanden van de AVD-agent') ('met een waarschuwing: ' + $result.Text)
+        $manifestPath = Join-Path $environment.Policy 'manifest.json'
+        Assert-True (@((Read-Json $manifestPath).files | Where-Object { $_.path -like 'C:\RISE\vendor\*' }).Count -eq 0) 'het manifest noemt dan geen installatiebestand'
+        Assert-True ($null -eq (Get-RiseManifestHash -FileName 'Microsoft.RDInfra.RDAgent.Installer-x64-1.0.16170.300.msi' -Path $manifestPath)) 'en register-host.ps1 vindt er geen hash voor'
+    }
+    finally { Remove-Environment $environment }
+}
+
+Invoke-ImageTest -Name 'Stappen na de pakketten: shell, launchhelper, vendor, policy, firstboot, lockdown; elk bestand bestaat, is ASCII en Windows PowerShell 5.1' -Action {
     $document = Read-Json (Join-Path $imageRoot 'build\post-pack-steps.json')
     Assert-Equal 1 $document.schemaVersion 'schemaVersion 1'
-    Assert-Equal 'shell,launchhelper,policy,firstboot,lockdown' (@($document.steps | ForEach-Object { $_.name }) -join ',') 'de volgorde: de hulp-exe staat na de shell en voor het beleid (dat zijn hash opneemt)'
+    Assert-Equal 'shell,launchhelper,vendor,policy,firstboot,lockdown' (@($document.steps | ForEach-Object { $_.name }) -join ',') 'de volgorde: de hulp-exe en de installatiebestanden van de AVD-agent staan voor het beleid (dat hun hash opneemt)'
     foreach ($step in $document.steps) {
         Assert-True ([string] $step.name -cmatch '\A[a-z0-9][a-z0-9-]{0,62}\z') "naam van stap $($step.name)"
         Assert-True ([string] $step.path -cmatch '\Aimage/[A-Za-z0-9._/-]+\.ps1\z') "pad van stap $($step.name)"

@@ -24,6 +24,13 @@ function New-RegisterEnvironment {
     New-RuntimeLib -Path $lib
     [IO.File]::WriteAllText((Join-Path $root ('vendor\' + $agentName)), 'nep-agent')
     [IO.File]::WriteAllText((Join-Path $root ('vendor\' + $bootLoaderName)), 'nep-bootloader')
+    # De build legt de SHA-256 van de installatiebestanden vast in policy\manifest.json; register-host.ps1 controleert ze daartegen.
+    $entries = @()
+    foreach ($name in $agentName, $bootLoaderName) {
+        $sha = (Get-FileHash -LiteralPath (Join-Path $root ('vendor\' + $name)) -Algorithm SHA256).Hash.ToLowerInvariant()
+        $entries += ('{"path":"C:\\RISE\\vendor\\' + $name + '","sha256":"' + $sha + '","version":"1.0.0.0"}')
+    }
+    [IO.File]::WriteAllText((Join-Path $root 'policy\manifest.json'), ('{"schemaVersion":1,"files":[' + ($entries -join ',') + ']}'))
     if ($FirstBootResult) {
         [IO.File]::WriteAllText((Join-Path $root 'state\first-boot.json'), ('{"schemaVersion":1,"result":"' + $FirstBootResult + '"}'))
     }
@@ -44,7 +51,8 @@ function Remove-RegisterEnvironment {
 # of none (geen bestand). BlockedAfterReads: de staat is running tot de poort hem zoveel keer las en wordt dan blocked (een kanarie die nog loopt).
 function New-RegisterProviders {
     param($Environment, [int[]] $ExitCodes = @(0, 0), [string[]] $Installed = @(), $PolicyValues = @{}, [int] $RegisteredAfter = 1, $AuditValue = $null, [bool] $TokenLeft = $false,
-        [string] $Enforcement = 'blocked', [int] $BlockedAfterReads = 0)
+        [string] $Enforcement = 'blocked', [int] $BlockedAfterReads = 0,
+        [string] $SignatureStatus = 'Valid', [string] $SignatureSubject = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US')
     $runs = $Environment.Runs
     $clock = $Environment.Clock
     $queue = New-Object System.Collections.Generic.Queue[int]
@@ -57,6 +65,8 @@ function New-RegisterProviders {
             [void] $runs.Add($File + '|' + $Arguments)
             return $queue.Dequeue()
         }.GetNewClosure()
+        # De handtekening van een installatiebestand (de nepbestanden zijn niet ondertekend): standaard Valid door Microsoft Corporation.
+        SignatureReader    = { param($Path) [pscustomobject]@{ Status = $SignatureStatus; Subject = $SignatureSubject; Message = 'nep' } }.GetNewClosure()
         InstalledProducts  = { , $Installed }.GetNewClosure()
         PolicyReader       = { param($Name) if ($PolicyValues.ContainsKey($Name)) { $PolicyValues[$Name] } else { $null } }.GetNewClosure()
         AuditReader        = { $audit }.GetNewClosure()
@@ -339,6 +349,118 @@ Invoke-ImageTest -Name 'register-host: -Apply installeert eerst de agent met het
         $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply -AgentMsi $explicitAgent -BootLoaderMsi $explicitBoot
         Assert-Equal 0 $result.Exit 'eigen paden'
         Assert-True ($environment.Runs[0].Contains($explicitAgent) -and $environment.Runs[1].Contains($explicitBoot)) 'de opgegeven bestanden worden gebruikt'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'register-host: de installatiebestanden worden voor elke msiexec gecontroleerd; een mislukking is afsluitcode 2 met een eigen code, zonder installatie en zonder token in de uitvoer' -Action {
+    # Wat klopt: het plan en -Apply tonen de controle van beide bestanden (SHA-256 gelijk aan het manifest, handtekening Valid van Microsoft Corporation).
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment
+        foreach ($apply in $false, $true) {
+            $result = if ($apply) { Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply } else { Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken }
+            Assert-Equal 0 $result.Exit ('de controle slaagt (apply=' + $apply + '): ' + $result.Text)
+            Assert-True ($result.Text -match ('0\. agent: ' + [regex]::Escape($agentName) + ' \(sha256 [0-9a-f]{12}\): handtekening Valid, Microsoft Corporation, SHA-256 gelijk aan policy\\manifest\.json')) ('de regel van de agent: ' + $result.Text)
+            Assert-True ($result.Text -match ('0\. boot loader: ' + [regex]::Escape($bootLoaderName))) 'de regel van de boot loader'
+            Assert-NoToken -Text $result.Text -Where 'de uitvoer'
+        }
+        $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\register-host.log'))
+        Assert-True ($log -match 'installatiebestand van de agent gecontroleerd: sha256 [0-9a-f]{12}, manifest gelijk') 'het logboek noemt de controle'
+        Assert-NoToken -Text $log -Where 'het logboek'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Wat niet klopt: elke mislukking stopt voor msiexec met afsluitcode 2 en een eigen code (plan en -Apply).
+    $cases = @(
+        @{ Name = 'het bestand in de vendor-map is veranderd na de build'; Code = 'msi-hash-mismatch'; Prepare = { param($e) [IO.File]::WriteAllText((Join-Path $e.Root ('vendor\' + $agentName)), 'ander bestand') } },
+        @{ Name = 'het manifest ontbreekt'; Code = 'msi-not-in-manifest'; Prepare = { param($e) Remove-Item -LiteralPath (Join-Path $e.Root 'policy\manifest.json') } },
+        @{ Name = 'het manifest kent de boot loader niet'; Code = 'msi-not-in-manifest'; Prepare = { param($e) $sha = (Get-FileHash -LiteralPath (Join-Path $e.Root ('vendor\' + $agentName)) -Algorithm SHA256).Hash.ToLowerInvariant(); [IO.File]::WriteAllText((Join-Path $e.Root 'policy\manifest.json'), ('{"schemaVersion":1,"files":[{"path":"C:\\RISE\\vendor\\' + $agentName + '","sha256":"' + $sha + '"}]}')) } },
+        @{ Name = 'de handtekening is niet Valid'; Code = 'msi-signature-invalid'; Providers = @{ SignatureStatus = 'NotSigned' } },
+        @{ Name = 'de handtekening is niet Valid (HashMismatch)'; Code = 'msi-signature-invalid'; Providers = @{ SignatureStatus = 'HashMismatch' } },
+        @{ Name = 'een andere uitgever'; Code = 'msi-publisher-mismatch'; Providers = @{ SignatureSubject = 'CN=Contoso Ltd, O=Contoso Ltd, C=NL' } },
+        @{ Name = 'de handtekening is niet te lezen'; Code = 'msi-unreadable'; Reader = { param($Path) throw 'Get-AuthenticodeSignature faalde' } }
+    )
+    foreach ($case in $cases) {
+        foreach ($apply in $false, $true) {
+            $environment = New-RegisterEnvironment
+            try {
+                if ($case.ContainsKey('Prepare')) { & $case.Prepare $environment }
+                $arguments = @{ Environment = $environment }
+                if ($case.ContainsKey('Providers')) { foreach ($key in $case.Providers.Keys) { $arguments[$key] = $case.Providers[$key] } }
+                $providers = New-RegisterProviders @arguments
+                if ($case.ContainsKey('Reader')) { $providers['SignatureReader'] = $case.Reader }
+                $result = if ($apply) { Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply } else { Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken }
+                $label = $case.Name + $(if ($apply) { ' (apply)' } else { ' (plan)' })
+                Assert-Equal 2 $result.Exit "$label geeft afsluitcode 2"
+                Assert-True ($result.Text -match ('FOUT: ' + $case.Code + ': het installatiebestand van de ')) "$label noemt de code $($case.Code): $($result.Text)"
+                Assert-True ($result.Text -notmatch 'Registratiestatus nu|REGISTRATIONTOKEN=<token>') "$label gaat niet door met het plan"
+                Assert-Equal 0 $environment.Runs.Count "${label}: msiexec is niet gestart"
+                Assert-Equal 0 $environment.Clock.Reads "${label}: de registratiestatus is niet gelezen"
+                Assert-NoToken -Text $result.Text -Where "de uitvoer ($label)"
+                Assert-NoToken -Text (Get-EverythingWritten -Environment $environment) "bestanden ($label)"
+                Assert-NoToken -Text ((@($global:Error | ForEach-Object { [string] $_ })) -join "`n") "`$Error ($label)"
+            }
+            finally {
+                Remove-RegisterEnvironment -Environment $environment
+            }
+        }
+    }
+
+    # Een expliciet pad buiten de vendor-map: geen manifest nodig, de handtekening blijft verplicht; in de vendor-map geldt ook het manifest.
+    $environment = New-RegisterEnvironment
+    try {
+        Remove-Item -LiteralPath (Join-Path $environment.Root 'policy\manifest.json')
+        $explicitAgent = Join-Path $environment.Workspace 'eigen-agent.msi'
+        $explicitBoot = Join-Path $environment.Workspace 'eigen-boot.msi'
+        [IO.File]::WriteAllText($explicitAgent, 'x')
+        [IO.File]::WriteAllText($explicitBoot, 'x')
+        $ok = Invoke-Register -Environment $environment -Providers (New-RegisterProviders -Environment $environment) -Token $fakeToken -Apply -AgentMsi $explicitAgent -BootLoaderMsi $explicitBoot
+        Assert-Equal 0 $ok.Exit ('een expliciet pad buiten de map, zonder manifest: ' + $ok.Text)
+        Assert-True ($ok.Text -match 'buiten C:\\RISE\\vendor: alleen de handtekening is gecontroleerd') 'de uitvoer zegt dat alleen de handtekening is gecontroleerd'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+    $environment = New-RegisterEnvironment
+    try {
+        $explicitAgent = Join-Path $environment.Workspace 'eigen-agent.msi'
+        [IO.File]::WriteAllText($explicitAgent, 'x')
+        $bad = Invoke-Register -Environment $environment -Providers (New-RegisterProviders -Environment $environment -SignatureStatus 'NotSigned') -Token $fakeToken -Apply -AgentMsi $explicitAgent
+        Assert-True ($bad.Exit -eq 2 -and $bad.Text -match 'FOUT: msi-signature-invalid') ('ook een expliciet pad moet ondertekend zijn: ' + $bad.Text)
+        Assert-Equal 0 $environment.Runs.Count 'msiexec is niet gestart'
+        [IO.File]::WriteAllText((Join-Path $environment.Root ('vendor\' + $agentName)), 'ander bestand')
+        $inside = Invoke-Register -Environment $environment -Providers (New-RegisterProviders -Environment $environment) -Token $fakeToken -Apply -AgentMsi (Join-Path $environment.Root ('vendor\' + $agentName))
+        Assert-True ($inside.Exit -eq 2 -and $inside.Text -match 'FOUT: msi-hash-mismatch') ('een expliciet pad in de vendor-map heeft de hashcontrole wel: ' + $inside.Text)
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Een product dat er al staat krijgt geen msiexec en dus geen controle; het andere wel, en dat gaat voor de eerste installatie.
+    $environment = New-RegisterEnvironment
+    try {
+        [IO.File]::WriteAllText((Join-Path $environment.Root ('vendor\' + $agentName)), 'ander bestand')
+        $providers = New-RegisterProviders -Environment $environment -Installed @('Remote Desktop Services Infrastructure Agent') -ExitCodes @(0)
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply
+        Assert-Equal 0 $result.Exit ('de agent staat er al, dus zijn bestand wordt niet gecontroleerd: ' + $result.Text)
+        Assert-True ($result.Text -match '0\. agent: staat er al; het installatiebestand wordt niet gestart en niet gecontroleerd') 'de uitvoer zegt het'
+        Assert-Equal 1 $environment.Runs.Count 'alleen de boot loader is geinstalleerd'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+    $environment = New-RegisterEnvironment
+    try {
+        [IO.File]::WriteAllText((Join-Path $environment.Root ('vendor\' + $bootLoaderName)), 'ander bestand')
+        $result = Invoke-Register -Environment $environment -Providers (New-RegisterProviders -Environment $environment) -Token $fakeToken -Apply
+        Assert-Equal 2 $result.Exit 'de boot loader klopt niet'
+        Assert-Equal 0 $environment.Runs.Count 'ook de agent is dan niet geinstalleerd: de controle gaat voor de eerste msiexec'
+        Assert-True ($result.Text -match 'FOUT: msi-hash-mismatch: het installatiebestand van de boot loader') 'de melding noemt de boot loader'
     }
     finally {
         Remove-RegisterEnvironment -Environment $environment
@@ -631,7 +753,7 @@ Invoke-ImageTest -Name 'register-host: weigert te installeren als Windows Instal
     }
 }
 
-Invoke-ImageTest -Name 'register-host: in een eigen proces komt het token niet op de uitvoer of foutuitvoer' -Action {
+Invoke-ImageTest -Name 'register-host: in een eigen proces komt het token niet op de uitvoer of foutuitvoer, en een installatiebestand zonder echte handtekening wordt niet geinstalleerd' -Action {
     $environment = New-RegisterEnvironment
     try {
         # De registratiepoort leest in een eigen proces het echte bestand en de echte opstarttijd: een staat blocked voor de huidige opstart laat het plan door.
@@ -639,13 +761,15 @@ Invoke-ImageTest -Name 'register-host: in een eigen proces komt het token niet o
         Write-RiseJson -Path (Join-Path $environment.Root 'state\enforcement.json') -InputObject $record -Depth 6
         $loggingProblems = Get-RiseMsiLoggingProblems
         $auditProblems = Get-RiseCommandLineAuditingProblems
-        $expectedExit = 0
+        # Het beleid van Windows Installer en de controle van de opdrachtregel gaan voor (afsluitcode 1). Daarna leest het eigen proces de echte Get-AuthenticodeSignature: de nepbestanden zijn
+        # niet ondertekend, dus de controle van de installatiebestanden weigert ze (afsluitcode 2) en msiexec wordt niet gestart.
+        $expectedExit = 2
         if (($loggingProblems.Count + $auditProblems.Count) -gt 0) { $expectedExit = 1 }
         $result = Invoke-RuntimeChildScript -Script $registerScript -Arguments @('-RegistrationToken', $fakeToken, '-Root', $environment.Root, '-LibPath', $environment.Lib)
         Assert-Equal $expectedExit $result.ExitCode ('plan in een eigen proces: ' + $result.Stdout + $result.Stderr)
         Assert-NoToken -Text $result.Stdout -Where 'stdout'
         Assert-NoToken -Text $result.Stderr -Where 'stderr'
-        if ($expectedExit -eq 0) { Assert-True ($result.Stdout -match 'REGISTRATIONTOKEN=<token>') 'het plan toont <token>' }
+        if ($expectedExit -eq 2) { Assert-True ($result.Stdout -match 'FOUT: msi-signature-invalid: het installatiebestand van de agent wordt niet geinstalleerd') 'de echte handtekeningcontrole weigert een bestand dat niet is ondertekend' }
         $bad = Invoke-RuntimeChildScript -Script $registerScript -Arguments @('-RegistrationToken', ($fakeToken + 'a b'), '-Root', $environment.Root, '-LibPath', $environment.Lib)
         Assert-NoToken -Text ($bad.Stdout + $bad.Stderr) 'uitvoer bij een onbruikbaar token'
     }

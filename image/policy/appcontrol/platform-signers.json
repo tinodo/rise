@@ -20,29 +20,29 @@
     {
       "id": "avd-agent",
       "onderdeel": "Remote Desktop Services Infrastructure Agent (RDAgent)",
-      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
-      "hint": "Een van de vier onderdelen die de installatie van de agent aanmaakt (Learn). De map C:\\Program Files\\Microsoft RDInfra is niet op een VM gezien (notitie i2, par. 3.3).",
+      "status": "niet vastgesteld; core levert dit aan uit het logboek van een geregistreerde audit-host",
+      "hint": "Een van de vier onderdelen die de installatie van de agent aanmaakt (Learn). Het MSI zelf staat sinds de stap vendor (Add-AvdVendor.ps1) op hash op de toegestane lijst; wat het installeert (C:\\Program Files\\Microsoft RDInfra\\RDAgent_<versie>\\) en wat de agent daarna zelf bijwerkt (C:\\DeployAgent\\, nieuwe versiemappen) is niet op een VM gezien. Uit het MSI gelezen (runner, 22 december 2026; zie image/build/vm/README.md): 347 bestanden met de ondertekenaar Microsoft Windows en 105 zonder handtekening. Core levert de ondertekenaars aan uit de gebeurtenissen 3076, 3077 en 3089 van een geregistreerde audit-host (image\\tools\\Get-AppControlAuditSigners.ps1 kent \\Program Files\\Microsoft RDInfra\\ en \\DeployAgent\\ al).",
       "signer": null
     },
     {
       "id": "avd-boot-loader",
       "onderdeel": "Remote Desktop Agent Boot Loader (RDAgentBootLoader)",
-      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
-      "hint": "De installatiebestanden van de agent liggen in het image; de agent wordt pas bij de registratie geinstalleerd (besluit 6).",
+      "status": "niet vastgesteld; core levert dit aan uit het logboek van een geregistreerde audit-host",
+      "hint": "Het MSI staat sinds de stap vendor (Add-AvdVendor.ps1) in C:\\RISE\\vendor en op hash op de toegestane lijst; de boot loader zelf wordt pas bij de registratie geinstalleerd (besluit 6). Uit het MSI gelezen (runner, 22 december 2026): RDAgentBootLoader.exe met de ondertekenaar Microsoft Windows (PCA 2011). Op een VM niet gezien: core levert de ondertekenaar aan uit het logboek van een geregistreerde audit-host.",
       "signer": null
     },
     {
       "id": "avd-sxs-network-stack",
       "onderdeel": "Remote Desktop Services SxS Network Stack",
-      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
-      "hint": "Een van de vier onderdelen van de agentinstallatie (Learn, notitie i2).",
+      "status": "niet vastgesteld; core levert dit aan uit het logboek van een geregistreerde audit-host",
+      "hint": "Een van de vier onderdelen van de agentinstallatie (Learn, notitie i2). Op een VM niet gezien; zie avd-agent.",
       "signer": null
     },
     {
       "id": "avd-geneva-agent",
       "onderdeel": "Remote Desktop Services Infrastructure Geneva Agent",
-      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
-      "hint": "Draait als geplande taak (GenevaTask) en werkt zichzelf bij (notitie i2, par. 3.3).",
+      "status": "niet vastgesteld; core levert dit aan uit het logboek van een geregistreerde audit-host",
+      "hint": "Draait als geplande taak (GenevaTask) en werkt zichzelf bij (notitie i2, par. 3.3). Een proef met profiel en dichte firewall zag blokkades voor monagentcore en monagentmanager (Geneva); zie avd-agent voor wie de ondertekenaars aanlevert.",
       "signer": null
     }
   ]

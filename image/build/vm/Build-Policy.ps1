@@ -10,6 +10,8 @@
 #   C:\Program Files\RISE\Shell\RiseShell.exe   de gecompileerde shell (stap 'shell')
 #   C:\RISE\bin\RiseLaunchHelper.exe     de hulp-exe van de launcher (stap 'launchhelper'); hij staat op hash op de toegestane lijst
 #                                        en zijn hash staat in manifest.json (elke bouw geeft een andere hash: draai deze stap na 'launchhelper')
+#   C:\RISE\vendor\*.msi                 de installatiebestanden van de AVD-agent en de boot loader (stap 'vendor', Add-AvdVendor.ps1; mag ontbreken): op hash op de
+#                                        toegestane lijst en in manifest.json met pad, SHA-256 en versie; register-host.ps1 controleert ze daartegen voor msiexec
 # Uitvoer: C:\RISE\policy\ (zie image/build/vm/README.md voor de boom en de vorm van manifest.json).
 # -Root en -BuildRoot verleggen de twee mappen, -ShellDirectory de map van de shell, -LibPath de modules van de
 # runtime. -Compiler, -Scanner, -FolderScanner en -LogResizer zijn haken voor tests: ze vervangen ConvertFrom-CIPolicy, de scan van
@@ -389,6 +391,19 @@ function Invoke-BuildPolicy {
     # De hulp-exe van de launcher (RiseLaunchHelper.exe, stap launchhelper): onder een gehandhaafde toegestane lijst werkt Add-Type niet en start SYSTEM de student via deze exe.
     $helperExe = Join-Path $rootFull 'bin\RiseLaunchHelper.exe'
     if (-not (Test-Path -LiteralPath $helperExe -PathType Leaf)) { throw ('helper-missing: ' + $helperExe + ' ontbreekt. Draai eerst de stap launchhelper (Build-LaunchHelperStep.ps1 of C:\RISE\bin\Build-LaunchHelper.ps1).') }
+    # De installatiebestanden van de AVD-agent en de boot loader (stap vendor, Add-AvdVendor.ps1): op hash op de toegestane lijst en in manifest.json, zodat register-host.ps1 ze controleert.
+    # C:\RISE\vendor bevat alleen die twee bestanden, een van elke soort; een bouw zonder de stap vendor heeft de map niet (register-host.ps1 heeft dan -AgentMsi en -BootLoaderMsi nodig).
+    $vendorDirectory = Join-Path $rootFull 'vendor'
+    $vendorFiles = @()
+    if (Test-Path -LiteralPath $vendorDirectory -PathType Container) { $vendorFiles = @(Get-ChildItem -LiteralPath $vendorDirectory -File | Sort-Object -Property Name) }
+    $vendorKinds = @{}
+    foreach ($vendorFile in $vendorFiles) {
+        $vendorMatch = [regex]::Match($vendorFile.Name, '^Microsoft\.RDInfra\.(RDAgent|RDAgentBootLoader)\.Installer-x64-(?<version>[0-9]+(\.[0-9]+){3})\.msi$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $vendorMatch.Success) { throw ('vendor-unexpected: ' + $vendorFile.FullName + ' is geen installatiebestand van de AVD-agent of de boot loader; C:\RISE\vendor bevat alleen die twee.') }
+        $kind = $vendorMatch.Groups[1].Value.ToLowerInvariant()
+        if ($vendorKinds.ContainsKey($kind)) { throw ('vendor-ambiguous: er is meer dan een installatiebestand van ' + $kind + ' in ' + $vendorDirectory + '.') }
+        $vendorKinds[$kind] = $vendorMatch.Groups['version'].Value
+    }
 
     foreach ($moduleFile in @((Join-Path $LibPath 'RiseVm.psm1'), (Join-Path $LibPath 'RisePolicy.psm1'), (Join-Path $sourceRoot 'appcontrol\RiseAppControlPolicy.psm1'))) {
         Import-Module -Name $moduleFile -Force -Global -DisableNameChecking -ErrorAction Stop
@@ -418,9 +433,15 @@ function Invoke-BuildPolicy {
     [void] $riseFiles.Add((Join-Path $rootFull 'probe.ps1'))
     [void] $riseFiles.Add($shellExe)
     [void] $riseFiles.Add($helperExe)
+    foreach ($vendorFile in $vendorFiles) { [void] $riseFiles.Add($vendorFile.FullName) }
     $sortedRise = $riseFiles.ToArray()
     [System.Array]::Sort($sortedRise, [System.StringComparer]::OrdinalIgnoreCase)
-    Write-Line ('- RISE-bestanden op hash: ' + $sortedRise.Count + ' (scripts, modules, probe.ps1, RiseShell.exe en RiseLaunchHelper.exe)')
+    Write-Line ('- RISE-bestanden op hash: ' + $sortedRise.Count + ' (scripts, modules, probe.ps1, RiseShell.exe, RiseLaunchHelper.exe en ' + $vendorFiles.Count + ' installatiebestand(en) van de AVD-agent)')
+    foreach ($vendorFile in $vendorFiles) {
+        $vendorVersion = ([regex]::Match($vendorFile.Name, '-(?<version>[0-9]+(\.[0-9]+){3})\.msi$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Groups['version'].Value
+        Write-Line ('- AVD-installatiebestand: ' + $vendorFile.Name + ' (versie ' + $vendorVersion + ', ' + $vendorFile.Length + ' bytes)')
+    }
+    if ($vendorFiles.Count -eq 0) { Write-Line '- WAARSCHUWING: geen installatiebestanden van de AVD-agent in C:\RISE\vendor (stap vendor niet gedraaid): register-host.ps1 heeft dan -AgentMsi en -BootLoaderMsi nodig en de toegestane lijst kent ze niet.' }
 
     # 4. De ondertekenaars van de platformonderdelen: een gehandhaafde toegestane lijst weigert ze onopgelost
     $signers = @(Get-RiseAppControlPlatformSigners -Path (Join-Path $sourceRoot 'appcontrol\platform-signers.json'))
@@ -533,15 +554,24 @@ function Invoke-BuildPolicy {
     $entries = New-Object System.Collections.Generic.List[object]
     foreach ($file in @(Get-ChildItem -LiteralPath $policyRoot -Recurse -File)) {
         if ($file.FullName -ieq (Join-Path $policyRoot 'manifest.json')) { continue }
-        [void] $entries.Add([pscustomobject]@{ Path = ('C:\RISE' + $file.FullName.Substring($rootFull.Length)); Sha256 = (Get-Sha256 -Path $file.FullName) })
+        [void] $entries.Add([pscustomobject]@{ Path = ('C:\RISE' + $file.FullName.Substring($rootFull.Length)); Sha256 = (Get-Sha256 -Path $file.FullName); Version = '' })
     }
     $shellSha = Get-Sha256 -Path $shellExe
-    [void] $entries.Add([pscustomobject]@{ Path = 'C:\Program Files\RISE\Shell\RiseShell.exe'; Sha256 = $shellSha })
+    [void] $entries.Add([pscustomobject]@{ Path = 'C:\Program Files\RISE\Shell\RiseShell.exe'; Sha256 = $shellSha; Version = '' })
     $helperSha = Get-Sha256 -Path $helperExe
-    [void] $entries.Add([pscustomobject]@{ Path = 'C:\RISE\bin\RiseLaunchHelper.exe'; Sha256 = $helperSha })
+    [void] $entries.Add([pscustomobject]@{ Path = 'C:\RISE\bin\RiseLaunchHelper.exe'; Sha256 = $helperSha; Version = '' })
+    # De installatiebestanden van de AVD-agent: pad (de bestandsnaam), SHA-256 en de versie uit de bestandsnaam (Add-AvdVendor.ps1 controleerde die tegen ProductVersion van het MSI).
+    foreach ($vendorFile in $vendorFiles) {
+        $vendorVersion = ([regex]::Match($vendorFile.Name, '-(?<version>[0-9]+(\.[0-9]+){3})\.msi$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Groups['version'].Value
+        [void] $entries.Add([pscustomobject]@{ Path = ('C:\RISE\vendor\' + $vendorFile.Name); Sha256 = (Get-Sha256 -Path $vendorFile.FullName); Version = $vendorVersion })
+    }
     $sortedEntries = @($entries | Sort-Object -Property @{ Expression = { $_.Path.ToLowerInvariant() } })
     $manifestFiles = @()
-    foreach ($entry in $sortedEntries) { $manifestFiles += , ([ordered]@{ path = $entry.Path; sha256 = $entry.Sha256 }) }
+    foreach ($entry in $sortedEntries) {
+        $manifestEntry = [ordered]@{ path = $entry.Path; sha256 = $entry.Sha256 }
+        if ($entry.Version) { $manifestEntry['version'] = $entry.Version }
+        $manifestFiles += , $manifestEntry
+    }
     $manifest = [ordered]@{ schemaVersion = 1; files = @($manifestFiles) }
     Write-TextFile -Path (Join-Path $policyRoot 'manifest.json') -Text ((ConvertTo-JsonText -Value $manifest) + "`n")
 

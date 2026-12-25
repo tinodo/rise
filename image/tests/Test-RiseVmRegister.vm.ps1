@@ -51,6 +51,84 @@ Invoke-ImageTest -Name 'MSI: het logbeleid van Windows Installer kan het token i
     Assert-Equal 0 @($empty).Count 'een lege tekenreeks is geen beleid'
 }
 
+Invoke-ImageTest -Name 'MSI: het installatiebestand wordt gecontroleerd voor msiexec: hash uit het manifest voor een bestand in de vendor-map, handtekening Valid en uitgever Microsoft Corporation voor elk bestand' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        $vendor = Join-Path $workspace 'vendor'
+        New-Item -ItemType Directory -Path $vendor | Out-Null
+        $name = 'Microsoft.RDInfra.RDAgent.Installer-x64-1.0.9999.0.msi'
+        $path = Join-Path $vendor $name
+        [IO.File]::WriteAllText($path, 'nep-agent')
+        $sha = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $manifest = Join-Path $workspace 'manifest.json'
+        $microsoft = { param($File) [pscustomobject]@{ Status = 'Valid'; Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US'; Message = 'Signature verified.' } }
+        $write = { param($Hash, $FileName) [IO.File]::WriteAllText($manifest, ('{"schemaVersion":1,"files":[{"path":"C:\\RISE\\vendor\\' + $FileName + '","sha256":"' + $Hash + '","version":"1.0.9999.0"}]}')) }
+        & $write $sha $name
+
+        $ok = Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $microsoft
+        Assert-True ($ok.Ok -and $ok.Code -eq 'ok' -and $ok.InVendor -and $ok.Sha256 -eq $sha) ('een bestand dat klopt: ' + $ok.Detail)
+
+        # Een andere hash in het manifest, geen vermelding, een manifest dat ontbreekt, twee vermeldingen die elkaar tegenspreken.
+        & $write ('0' * 64) $name
+        $mismatch = Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $microsoft
+        Assert-True (-not $mismatch.Ok -and $mismatch.Code -eq 'msi-hash-mismatch' -and $mismatch.InVendor) ('de hash van de build is een andere: ' + $mismatch.Detail)
+        & $write $sha 'Microsoft.RDInfra.RDAgent.Installer-x64-1.0.1.0.msi'
+        Assert-Equal 'msi-not-in-manifest' (Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $microsoft).Code 'het bestand staat niet in het manifest'
+        Assert-Equal 'msi-not-in-manifest' (Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath (Join-Path $workspace 'weg.json') -SignatureReader $microsoft).Code 'zonder manifest'
+        [IO.File]::WriteAllText($manifest, ('{"schemaVersion":1,"files":[{"path":"C:\\RISE\\vendor\\' + $name + '","sha256":"' + $sha + '"},{"path":"C:\\RISE\\old\\' + $name + '","sha256":"' + ('1' * 64) + '"}]}'))
+        Assert-Equal 'msi-not-in-manifest' (Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $microsoft).Code 'tegenstrijdige vermeldingen zijn geen vermelding'
+        & $write $sha $name
+
+        # De handtekening: Status, uitgever, een lezer die faalt, geen handtekeninggegevens.
+        foreach ($status in 'NotSigned', 'HashMismatch', 'NotTrusted', 'UnknownError', 'NotSupportedFileFormat', 'valid') {
+            $statusReader = { param($File) [pscustomobject]@{ Status = $status; Subject = 'CN=Microsoft Corporation, O=Microsoft Corporation'; Message = 'Een melding.' } }.GetNewClosure()
+            $bad = Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $statusReader
+            Assert-True (-not $bad.Ok -and $bad.Code -eq 'msi-signature-invalid' -and $bad.Detail.Contains($status)) ('Status ' + $status + ' is geen Valid: ' + $bad.Code)
+        }
+        foreach ($subject in 'CN=Contoso, O=Contoso', 'CN=Microsoft Corporation Ltd, O=Microsoft Corporation', 'O=Microsoft Corporation', 'CN=Microsoft Corporation, CN=Contoso', 'CN=Contoso, CN=Microsoft Corporation', 'OU=CN=Microsoft Corporation, O=Contoso', '') {
+            $subjectReader = { param($File) [pscustomobject]@{ Status = 'Valid'; Subject = $subject; Message = '' } }.GetNewClosure()
+            $other = Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $subjectReader
+            Assert-True (-not $other.Ok -and $other.Code -eq 'msi-publisher-mismatch') ('de uitgever "' + $subject + '" is niet Microsoft Corporation: ' + $other.Code)
+        }
+        $throws = Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader { param($File) throw 'Er is een fout' }
+        Assert-True (-not $throws.Ok -and $throws.Code -eq 'msi-unreadable') 'een lezer die faalt: msi-unreadable'
+        Assert-Equal 'msi-signature-invalid' (Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader { param($File) $null }).Code 'geen gegevens: geen geldige handtekening'
+        Assert-Equal 'msi-unreadable' (Test-RiseVendorMsi -Path (Join-Path $vendor 'weg.msi') -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $microsoft).Code 'een bestand dat ontbreekt'
+        Assert-Equal 'msi-unreadable' (Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $microsoft -HashReader { param($File) throw 'x' }).Code 'een hash die niet te berekenen is'
+        $real = Test-RiseVendorMsi -Path $path -VendorDirectory $vendor -ManifestPath $manifest
+        Assert-True (-not $real.Ok -and $real.Code -eq 'msi-signature-invalid' -and $real.Detail -match 'Status (NotSigned|UnknownError)') ('de echte Get-AuthenticodeSignature op een tekstbestand met de naam van een MSI (NotSigned of UnknownError, nooit Valid): ' + $real.Code + ' ' + $real.Detail)
+
+        # Een expliciet pad buiten de vendor-map: geen manifest nodig, de handtekening blijft verplicht.
+        $outside = Join-Path $workspace 'elders.msi'
+        [IO.File]::WriteAllText($outside, 'iets anders')
+        $explicit = Test-RiseVendorMsi -Path $outside -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $microsoft
+        Assert-True ($explicit.Ok -and -not $explicit.InVendor) 'buiten de vendor-map telt alleen de handtekening'
+        $explicitBad = Test-RiseVendorMsi -Path $outside -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader { param($File) [pscustomobject]@{ Status = 'NotSigned'; Subject = ''; Message = '' } }
+        Assert-Equal 'msi-signature-invalid' $explicitBad.Code 'ook een expliciet pad moet ondertekend zijn'
+        # Een pad dat met de vendor-map begint maar er niet in staat, en een pad met .. : buiten de map.
+        $sibling = $vendor + '-oud'
+        New-Item -ItemType Directory -Path $sibling | Out-Null
+        [IO.File]::WriteAllText((Join-Path $sibling $name), 'nep-agent')
+        Assert-True (-not (Test-RiseVendorMsi -Path (Join-Path $sibling $name) -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $microsoft).InVendor) 'vendor-oud is niet vendor'
+        Assert-True (-not (Test-RiseVendorMsi -Path (Join-Path $vendor ('..\elders.msi')) -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $microsoft).InVendor) 'een pad met .. wordt eerst genormaliseerd'
+        Assert-True ((Test-RiseVendorMsi -Path (Join-Path $vendor ('..\vendor\' + $name)) -VendorDirectory $vendor -ManifestPath $manifest -SignatureReader $microsoft).InVendor) 'en een pad dat in de map uitkomt is gewoon het bestand in de map'
+    }
+    finally {
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'MSI: de CN uit de Subject van een certificaat' -Action {
+    Assert-Equal 'Microsoft Corporation' ((Get-RiseCertificateCommonName -Subject 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US') -join '|') 'de gewone Subject van het blad'
+    Assert-Equal 'Microsoft Corporation' ((Get-RiseCertificateCommonName -Subject 'O=Microsoft Corporation, CN=Microsoft Corporation') -join '|') 'de CN staat niet vooraan'
+    Assert-Equal 'Contoso, Inc.' ((Get-RiseCertificateCommonName -Subject 'CN="Contoso, Inc.", O=Contoso') -join '|') 'een waarde met een komma tussen aanhalingstekens'
+    Assert-Equal 'A|B' ((Get-RiseCertificateCommonName -Subject 'CN=A, CN=B') -join '|') 'twee CN''s komen allebei terug'
+    Assert-Equal 'B' ((Get-RiseCertificateCommonName -Subject 'OU=CN=A, CN=B') -join '|') 'een CN= in de waarde van een andere component telt niet'
+    Assert-Equal 0 @(Get-RiseCertificateCommonName -Subject 'O=Contoso').Count 'zonder CN'
+    Assert-Equal 0 @(Get-RiseCertificateCommonName -Subject '').Count 'een lege Subject'
+    Assert-Equal 0 @(Get-RiseCertificateCommonName -Subject $null).Count 'geen Subject'
+}
+
 Invoke-ImageTest -Name 'MSI: bestanden zoeken, opdrachtregel voor het plan, exitcodes' -Action {
     $workspace = New-RuntimeWorkspace
     try {
