@@ -1163,12 +1163,24 @@ function Invoke-ProofAvdCiEvidence {
             Where-Object { $selected.ContainsKey($_) } |
             ForEach-Object { $selected[$_] }
     )
+    $signatures = @(
+        foreach ($letter in @('a', 'b', 'c')) {
+            if ($selected.ContainsKey("cisig$letter")) {
+                $issuer = $(if ($selected.ContainsKey("cisigi$letter")) { $selected["cisigi$letter"] } else { '-' })
+                $subject = $(if ($selected.ContainsKey("cisigs$letter")) { $selected["cisigs$letter"] } else { '-' })
+                "$($selected["cisig$letter"]), CA $issuer, uitgever $subject"
+            }
+        }
+    )
     $result.Selected = [pscustomobject]@{
         Source = $(if ($selected.ContainsKey('cisource')) { $selected['cisource'] } else { '?' })
         Files = $(if ($selected.ContainsKey('cifiles')) { $selected['cifiles'] } else { '?' })
         Hits = $(if ($selected.ContainsKey('cihits')) { $selected['cihits'] } else { '?' })
         Matched = $(if ($selected.ContainsKey('cimatched')) { $selected['cimatched'] } else { '?' })
+        Installers = $(if ($selected.ContainsKey('cimsi')) { $selected['cimsi'] } else { '?' })
         Directories = @($directories)
+        SignedFiles = $(if ($selected.ContainsKey('cisigfiles')) { $selected['cisigfiles'] } else { '?' })
+        Signatures = @($signatures)
     }
     $header = ConvertFrom-ProofAvdEvidenceHeader -Output $export.Output
     if ($null -eq $header) {

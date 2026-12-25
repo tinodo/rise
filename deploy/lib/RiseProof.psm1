@@ -1222,10 +1222,15 @@ function Format-ProofAvdCiLines {
     $seen = ''
     if ($null -ne $selected) {
         $folders = @(Get-ProofValue -InputObject $selected -Name 'Directories' -Default @())
+        $signatures = @(Get-ProofValue -InputObject $selected -Name 'Signatures' -Default @())
+        $installers = [string] (Get-ProofValue -InputObject $selected -Name 'Installers' -Default '?')
+        $signedFiles = [string] (Get-ProofValue -InputObject $selected -Name 'SignedFiles' -Default '?')
         $seen = "De VM las $(Get-ProofValue -InputObject $selected -Name 'Source' -Default '?') gebeurtenissen 3076, 3077 en 3089 van Code Integrity; " +
             "$(Get-ProofValue -InputObject $selected -Name 'Files' -Default '?') daarvan (3076 en 3077) gingen over een bestand. Bij $(Get-ProofValue -InputObject $selected -Name 'Hits' -Default '?') van die " +
             'gebeurtenissen stond in de tekst (het bestand zelf of het proces dat het laadde) een pad in een map van de AVD-agent (\Microsoft RDInfra\ of \DeployAgent\). ' +
-            $(if ($folders.Count -gt 0) { "De mappen waar de bestanden in staan (aantal en de eerste twee mappen van het pad, de meeste eerst): $($folders -join ', '). " } else { '' })
+            $(if ($folders.Count -gt 0) { "De mappen waar de bestanden in staan (aantal en de eerste twee mappen van het pad, de meeste eerst): $($folders -join ', '). " } else { '' }) +
+            $(if ($installers -ne '?') { "Over de installatiebestanden die de proef zelf ophaalt (door Microsoft ondertekend, geen onderdeel van Windows; map \Temp\rise-avd\) gingen $installers gebeurtenissen. " } else { '' }) +
+            $(if ($signedFiles -ne '?' -and $signedFiles -ne '0') { "Op schijf staan onder de AVD-mappen $signedFiles bestanden (.exe, .dll, .sys); hun handtekening (aantal, status, naam van de CA die het certificaat uitgaf, naam op het certificaat): $($signatures -join '; '). " } else { '' })
     }
     switch ($status) {
         'ok' {
