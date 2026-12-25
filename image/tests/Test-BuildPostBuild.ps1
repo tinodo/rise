@@ -156,9 +156,9 @@ function New-FakeRiseTree {
     if ($snapshot) { [IO.File]::WriteAllText((Join-Path $Root 'state\firewall-before.wfw'), 'x', [Text.UTF8Encoding]::new($false)) }
 }
 
-# Het bewijs zoals Export-CodeIntegrityEvents.ps1 het maakt: gzip, base64, een kopregel met lengte en controlesom.
+# Het bewijs zoals Export-CodeIntegrityEvents.ps1 het maakt: gzip, base64, een kopregel met lengte en controlesom, met eventueel de feitenregels (RISE-EVIDENCE-LOG enzovoort) ervoor.
 function New-EvidenceFixture {
-    param([Parameter(Mandatory)] [string] $Xml, [int] $Read = 3, [int] $Kept = 3, [bool] $Truncated = $false)
+    param([Parameter(Mandatory)] [string] $Xml, [int] $Read = 3, [int] $Kept = 3, [bool] $Truncated = $false, [string[]] $Facts = @())
     $bytes = [Text.Encoding]::UTF8.GetBytes($Xml)
     $stream = [IO.MemoryStream]::new()
     $gzip = [IO.Compression.GZipStream]::new($stream, [IO.Compression.CompressionMode]::Compress)
@@ -167,7 +167,7 @@ function New-EvidenceFixture {
     $encoded = [Convert]::ToBase64String($stream.ToArray())
     $sha = Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($encoded))
     $header = "RISE-EVIDENCE read=$Read groups=$Kept unique=$Kept kept=$Kept truncated=$([int] $Truncated) length=$($encoded.Length) sha256=$sha"
-    return [pscustomobject]@{ Xml = $Xml; Encoded = $encoded; Header = $header; Length = $encoded.Length }
+    return [pscustomobject]@{ Xml = $Xml; Encoded = $encoded; Header = $header; Length = $encoded.Length; Output = ((@($Facts) + $header) -join "`n") }
 }
 
 function New-EventsXml {
@@ -550,7 +550,7 @@ function Invoke-VmFakeCommand {
             }
             if ($text -match 'RISE-EVIDENCE') {
                 if ($options.ExportFails) { return New-RunCommandAnswer -StdOut '' -StdErr 'Get-WinEvent : er is geen logboek met die naam' }
-                return New-RunCommandAnswer -StdOut $options.Evidence.Header
+                return New-RunCommandAnswer -StdOut $options.Evidence.Output
             }
             if ($text -match '\$RiseChunkIndex = (\d+)') {
                 $index = [int] $Matches[1]
@@ -1205,6 +1205,50 @@ try {
         }
     }
 
+    Invoke-ImageTest -Name 'Bewijs: de feitenregels van de VM (het logboek zelf, de telling per ID, wat de export las, de bestanden per map en het beleid) worden strikt gelezen en tot een paar regels gemaakt; wat ontbreekt is NIET gemeten' -Action {
+        $guidName = '00000000-0000-0000-0000-000000000901'
+        $factText = @(
+            'RISE-EVIDENCE-LOG records=2480 oldest=1 size=1052672 max=1052672 created=2026-10-07T03:09:37Z written=2026-12-24T10:34:35Z'
+            'RISE-EVIDENCE-IDS counted=214 partial=0 3033=7 3076=44 3077=7 3089=57 3099=26 more=2'
+            'RISE-EVIDENCE-READ source=log 3076=38 3077=7 3089=57'
+            'RISE-EVIDENCE-DIR id=3076 events=38 paths=36 azure=31 avd=0 folders=4 d1=30x-WindowsAzure-GuestAgent_2.7.0_1 d2=4x-Windows-Installer d3=1x-Users d4=1x-volume-root'
+            'RISE-EVIDENCE-DIR id=3077 events=0 paths=0 azure=0 avd=0 folders=0'
+            ('RISE-EVIDENCE-POLICY id=3076 events=38 named=36 names=3 p1=30x-RISE-AppControl-Allow-Audit p2=5x-RISE-AppControl-Deny p3=1x-' + $guidName)
+            'RISE-EVIDENCE-POLICY id=3077 events=0 named=0 names=0'
+            'RISE-EVIDENCE read=1 groups=1 unique=1 kept=1 truncated=0 length=1 sha256=x') -join "`n"
+        $facts = ConvertFrom-EvidenceFacts -Text $factText
+        Assert-True ($null -ne $facts -and $facts.Log.Records -eq 2480 -and $facts.Log.Oldest -eq 1 -and $facts.Ids.Counted -eq 214 -and -not $facts.Ids.Partial -and $facts.Ids.Counts['3076'] -eq 44 -and $facts.Ids.More -eq 2) 'het logboek en de telling per ID'
+        Assert-True ($facts.Read.Source -eq 'log' -and $facts.Read.Counts['3076'] -eq 38 -and $facts.Dirs['3076'].Folders -eq 4 -and $facts.Dirs['3076'].Top.Count -eq 4 -and $facts.Dirs['3076'].Top[0].Name -eq 'WindowsAzure-GuestAgent_2.7.0_1' -and $facts.Dirs['3076'].Top[0].Number -eq 30) 'wat de export las en de bestanden per map'
+        Assert-True ($facts.Policies['3076'].Names -eq 3 -and $facts.Policies['3076'].Top.Count -eq 3) 'het beleid'
+
+        $lines = @(Get-EvidenceFactLine -Facts $facts)
+        $text = $lines -join "`n"
+        Assert-True ($text.Contains('Het logboek Microsoft-Windows-CodeIntegrity/Operational zelf (gegevens van het logboek): 2480 records, het oudste is nummer 1: er is nog niets overschreven, 1052672 van 1052672 bytes (100 procent), gemaakt 2026-10-07T03:09:37Z, laatst beschreven 2026-12-24T10:34:35Z.')) "het logboek zelf`n$text"
+        Assert-True ($text.Contains("Telling per ID in het hele logboek (214 gebeurtenissen gelezen): 3076: 44, 3077: 7, 3089: 57; andere ID's: 3033=7, 3099=26 (en 2 andere ID's).")) 'de telling per ID van het hele logboek, ook de ID''s die de export niet leest'
+        Assert-True ($text.Contains('De export las (bron: het logboek), voor het weglaten van dubbele groepen: 3076: 38, 3077: 7, 3089: 57.') -and $text.Contains('VERSCHIL met het logboek zelf: 3076: 38 gelezen tegen 44 in het logboek') -and -not $text.Contains('3077: 7 gelezen tegen')) 'wat de export las, met het verschil met het logboek zelf alleen waar het er is'
+        Assert-True ($text.Contains('Bestanden in de gebeurtenissen 3076: 38 gebeurtenissen, 36 met een pad in 4 mappen; onder \WindowsAzure\ of \Packages\Plugins\ (de VM-agent en de extensies van Azure): 31; onder de AVD-mappen (\Program Files\Microsoft RDInfra\ en \DeployAgent\): 0.') -and $text.Contains('30x WindowsAzure-GuestAgent_2.7.0_1; 4x Windows-Installer; 1x Users; 1x volume-root')) 'de bestanden per map, de eerste twee mappen van het pad'
+        Assert-True ($text.Contains('Bestanden in de gebeurtenissen 3077: geen gebeurtenissen.')) 'zonder gebeurtenissen 3077'
+        Assert-True ($text.Contains('Beleid dat de gebeurtenissen 3076 schreef (het veld PolicyName; de 6 grootste): 30x RISE-AppControl-Allow-Audit; 5x RISE-AppControl-Deny; 1x <id>; zonder beleidsnaam: 2; in totaal 3 beleidsnamen') -or $text.Contains('1x <id>')) 'het beleid, met een GUID gemaskeerd'
+        Assert-True ($text -notmatch [regex]::Escape($guidName)) 'een GUID komt er nooit letterlijk in'
+        Assert-True (@($lines | Where-Object { $_ -match 'NIET gemeten' }).Count -eq 0) 'alles is gemeten'
+
+        $partial = ConvertFrom-EvidenceFacts -Text ((($factText -split "`n") | ForEach-Object { $_ -replace 'partial=0', 'partial=1' }) -join "`n")
+        $partialText = @(Get-EvidenceFactLine -Facts $partial) -join "`n"
+        Assert-True ($partialText.Contains('de telling stopte bij de tijdslimiet en is NIET volledig') -and $partialText.Contains('Een vergelijking met het logboek zelf is niet mogelijk')) 'een telling die bij de tijdslimiet stopte, wordt niet vergeleken'
+        $fromFile = ConvertFrom-EvidenceFacts -Text ($factText -replace 'source=log', 'source=file')
+        Assert-True ((@(Get-EvidenceFactLine -Facts $fromFile) -join "`n").Contains('(bron: een bestand van een filter, niet het logboek)') -and (@(Get-EvidenceFactLine -Facts $fromFile) -join "`n").Contains('Een vergelijking met het logboek zelf zegt dan niets.')) 'een export uit een bestand zegt niets over het logboek'
+        $equal = ConvertFrom-EvidenceFacts -Text ($factText -replace 'RISE-EVIDENCE-READ source=log 3076=38', 'RISE-EVIDENCE-READ source=log 3076=44')
+        Assert-True ((@(Get-EvidenceFactLine -Facts $equal) -join "`n").Contains('Evenveel als het logboek zelf heeft voor deze ID''s: de export liet geen gebeurtenis van deze ID''s weg')) 'evenveel gelezen als in het logboek: de export liet niets weg'
+
+        $broken = ConvertFrom-EvidenceFacts -Text ((@('RISE-EVIDENCE-LOG error=geen-toegang-tot-het-logboek', 'RISE-EVIDENCE-IDS error=geen-toegang', 'RISE-EVIDENCE-DIR id=3076 events=x paths=-1 azure=1.5 avd=abc folders=999999999999999999999 d1=3x-pad/met/slash d2=zonder-x', 'RISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=0 sha256=x') -join "`n"))
+        $brokenText = @(Get-EvidenceFactLine -Facts $broken) -join "`n"
+        Assert-True ($brokenText.Contains('gegevens van het logboek: geen-toegang-tot-het-logboek): NIET gemeten.') -and $brokenText.Contains('De telling per ID van het hele logboek is niet gelukt (geen-toegang): NIET gemeten.') -and $brokenText.Contains('Wat de export las, per ID: de VM meldde er niets over: NIET gemeten.')) "een fout of een ontbrekende regel is NIET gemeten`n$brokenText"
+        Assert-True ($brokenText.Contains('Bestanden in de gebeurtenissen 3076: ? gebeurtenissen, ? met een pad in ? mappen') -and $brokenText.Contains('geen mappen gemeld')) 'een getal dat geen getal is, telt niet mee (een vraagteken); een naam met een schuine streep of zonder aantal telt niet mee'
+        $fixtureHeaderOnly = 'RISE-EVIDENCE read=1 groups=1 unique=1 kept=1 truncated=0 length=1 sha256=x'
+        Assert-True ($null -eq (ConvertFrom-EvidenceFacts -Text $fixtureHeaderOnly) -and $null -eq (ConvertFrom-EvidenceFacts -Text '') -and $null -eq (ConvertFrom-EvidenceFacts -Text $null)) 'zonder feitenregels (een oudere VM-kant) is er niets'
+        Assert-Equal 0 @(Get-EvidenceFactLine -Facts $null).Count 'zonder feiten geen regels'
+    }
+
     Invoke-ImageTest -Name 'Ondertekenaars: de uitvoer van de tool wordt een paar regels met alleen aantallen, zonder namen, paden, hashes en ID''s' -Action {
         $json = @{
             schemaVersion = 1
@@ -1786,7 +1830,12 @@ try {
 
     Invoke-ImageTest -Name 'Audit: de redenen en de niet geblokkeerde aanvallen worden gemeld, een afwijkende aanvalstest laat de test mislukken (AppLocker staat altijd op Enabled), de lagen worden gelezen en het bewijs wordt verzameld vóór de aanvalstest' -Action {
         $xml = New-EventsXml -Count 120
-        $fixture = New-EvidenceFixture -Xml $xml -Read 120 -Kept 120
+        $fixture = New-EvidenceFixture -Xml $xml -Read 120 -Kept 120 -Facts @(
+            'RISE-EVIDENCE-LOG records=2480 oldest=1 size=1052672 max=1052672 created=2026-10-07T03:09:37Z written=2026-12-24T10:34:35Z'
+            'RISE-EVIDENCE-IDS counted=214 partial=0 3076=44 3077=7 3089=57'
+            'RISE-EVIDENCE-READ source=log 3076=44 3077=7 3089=57'
+            'RISE-EVIDENCE-DIR id=3076 events=44 paths=44 azure=31 avd=0 folders=2 d1=31x-WindowsAzure-GuestAgent_2.7.0_1 d2=13x-Windows-Installer'
+            'RISE-EVIDENCE-POLICY id=3076 events=44 named=44 names=1 p1=44x-RISE-AppControl-Allow-Audit')
         Assert-True ($fixture.Length -gt 3000) 'het bewijs is groter dan een stuk'
         Set-FakeAz -Options @{
             Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $false; Reasons = @('reboot-pending') })
@@ -1838,6 +1887,9 @@ try {
         Assert-True ($acceptanceRunIndex -ge 0 -and $layersIndex -gt $acceptanceRunIndex -and $endStateIndex -gt $layersIndex) 'de lagen worden gelezen na de aanvalstest en voor de eindstand, in dezelfde run'
         Assert-True ((@($result.LayersLines) -join "`n").Contains('##### De pogingen van de aanvalstest')) 'de sectie Welke laag deed wat is van deze test-VM'
         Assert-True ($text -match 'Bewijs voor de ondertekenaars: 120 gebeurtenissen gelezen, 120 bewaard in \d+ stukken van hoogstens 3000 tekens; alleen in de werkmap van de run, nooit als artifact') 'het bewijs'
+        Assert-True ($text.Contains('Telling per ID in het hele logboek (214 gebeurtenissen gelezen): 3076: 44, 3077: 7, 3089: 57.') -and $text.Contains('31x WindowsAzure-GuestAgent_2.7.0_1; 13x Windows-Installer')) 'de feiten van de VM staan in het bewijs: de telling per ID van het hele logboek en de bestanden per map'
+        $signerIndex = [regex]::Match($text, 'tool image/tools/Get-AppControlAuditSigners\.ps1 bestaat niet in deze versie|kandidaat-ondertekenaars').Index
+        Assert-True ($signerIndex -gt 0 -and $text.IndexOf('Het logboek Microsoft-Windows-CodeIntegrity/Operational zelf') -ge 0 -and $text.IndexOf('Het logboek Microsoft-Windows-CodeIntegrity/Operational zelf') -lt $signerIndex) 'de feitenregels staan voor de regels van de ondertekenaars'
         Assert-True ($text -match 'tool image/tools/Get-AppControlAuditSigners\.ps1 bestaat niet in deze versie|kandidaat-ondertekenaars') 'de lijst met kandidaten, of de melding dat de tool er niet is'
 
         $chunkCalls = @($script:VmFake.ScriptTexts | Where-Object { $_ -match '\$RiseChunkIndex' })
@@ -1931,6 +1983,26 @@ try {
         $unmeasured = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True $unmeasured.Passed 'een kanarie die niet draaide (een image zonder launcher) is NIET gemeten en geen fout'
         Assert-True (@($unmeasured.Results[0].Warnings | Where-Object { $_ -match 'NIET gemeten' }).Count -ge 1) 'maar wel een waarschuwing'
+    }
+
+    Invoke-ImageTest -Name 'Audit: ook zonder gebeurtenissen 3076, 3077 en 3089 staan de feiten van de VM in de samenvatting (het logboek zelf, de telling per ID); een VM zonder feitenregels geeft er geen' -Action {
+        $facts = @(
+            'RISE-EVIDENCE-LOG records=2480 oldest=1500 size=1052672 max=1052672 created=2026-10-07T03:09:37Z written=2026-12-24T10:34:35Z'
+            'RISE-EVIDENCE-IDS counted=2480 partial=0 3099=26 3114=20'
+            'RISE-EVIDENCE-READ source=log 3076=0 3077=0 3089=0'
+            'RISE-EVIDENCE-DIR id=3076 events=0 paths=0 azure=0 avd=0 folders=0'
+            'RISE-EVIDENCE-DIR id=3077 events=0 paths=0 azure=0 avd=0 folders=0')
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced') }); Evidence = (New-EvidenceFixture -Xml '<Events></Events>' -Read 0 -Kept 0 -Facts $facts) }
+        $context = New-HookContext -Name 's7e' -NoAppControl
+        $empty = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        $text = $empty.Lines -join "`n"
+        Assert-True ($text.Contains('de VM heeft geen gebeurtenissen 3076, 3077 of 3089') -or $text.Contains('0 bewaard')) 'het bewijs is leeg'
+        Assert-True ($text.Contains('het oudste is nummer 1500: de oudste gebeurtenissen zijn overschreven (het logboek is circulair)') -and $text.Contains('Telling per ID in het hele logboek (2480 gebeurtenissen gelezen): 3076: 0, 3077: 0, 3089: 0; andere ID''s: 3099=26, 3114=20.')) 'de feiten staan er ook zonder gebeurtenissen: het logboek zelf en de telling per ID van het hele logboek'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced') }); Evidence = (New-EvidenceFixture -Xml '<Events></Events>' -Read 0 -Kept 0) }
+        $context = New-HookContext -Name 's7f' -NoAppControl
+        $without = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (($without.Lines -join "`n") -notmatch 'Telling per ID in het hele logboek|gegevens van het logboek') 'een VM-kant zonder feitenregels (ouder) geeft geen regels en geen fout'
     }
 
     Invoke-ImageTest -Name 'Audit: met de tool voor de ondertekenaars komen er alleen aantallen in de samenvatting en staat de lijst in de werkmap' -Action {

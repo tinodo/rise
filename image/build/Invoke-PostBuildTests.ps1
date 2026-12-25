@@ -348,8 +348,10 @@ function Invoke-TestVmCycle {
                 $result.Evidence = Invoke-TimedStep -Steps $steps -Name 'bewijs' -Clock $clock -Action {
                     $evidenceFile = Join-Path $Context.WorkDirectory "evidence\$($Plan.VmName)\codeintegrity-events.xml"
                     $received = Receive-VmEvidence -Session $session -OutputFile $evidenceFile
+                    # De feiten van de VM over het logboek zelf, wat de export las en de bestanden per map (zie ConvertFrom-EvidenceFacts): ze staan in de samenvatting ook als er geen gebeurtenissen zijn.
+                    $factLines = @(Get-EvidenceFactLine -Facts $received.Facts)
                     if ($received.Events -eq 0) {
-                        [pscustomobject]@{ Summary = 'de VM heeft geen gebeurtenissen 3076, 3077 of 3089. Het beleid in auditmodus is dan niet actief of het logboek is leeg.'; Lines = @() }
+                        [pscustomobject]@{ Summary = 'de VM heeft geen gebeurtenissen 3076, 3077 of 3089. Het beleid in auditmodus is dan niet actief of het logboek is leeg.'; Lines = @($factLines) }
                     }
                     else {
                         $signers = Invoke-SignerTool -RepositoryRoot $Context.RepositoryRoot -EventsFile $received.File `
@@ -357,7 +359,7 @@ function Invoke-TestVmCycle {
                         $cut = if ($received.Header.Truncated) { ' Het bewijs is ingekort tot wat in de grens past.' } else { '' }
                         [pscustomobject]@{
                             Summary = "$($received.Header.Read) gebeurtenissen gelezen, $($received.Events) bewaard in $($received.Chunks) stukken van hoogstens $($script:EvidenceChunkChars) tekens; alleen in de werkmap van de run, nooit als artifact.$cut"
-                            Lines = @($signers.Lines)
+                            Lines = @($factLines) + @($signers.Lines)
                         }
                     }
                 }
