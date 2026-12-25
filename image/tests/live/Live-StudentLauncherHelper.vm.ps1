@@ -90,6 +90,7 @@ function Invoke-Step {
     return $info
 }
 function Get-HelperProcess {
+    # Een lege lijst komt als niets uit de functie: de aanroeper zet er @() omheen (onder StrictMode heeft $null geen Count).
     param([string] $Path)
     return @(Get-Process -Name 'RiseLaunchHelper' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Path })
 }
@@ -192,7 +193,7 @@ try {
     Write-Meting ('wrong: ' + $summary.Note)
     [void] (Close-RiseStudentProcess -Name 'wrong')
     Write-Fact 'envSecretAbsent' (-not (Test-Path 'Env:\RISE_LAUNCH_SECRET'))
-    Write-Fact 'helpersLeft' (Get-HelperProcess -Path $exe).Count
+    Write-Fact 'helpersLeft' @(Get-HelperProcess -Path $exe).Count
     Write-Fact 'runDirsLeft' @(Get-ChildItem -LiteralPath $runRoot -Directory -ErrorAction SilentlyContinue).Count
 
     # 3. Een aanroeper die verdwijnt zonder Close: een kind-PowerShell (als SYSTEM) start een lang proces via de exe en wordt dan hard gestopt. De exe ziet dat zijn aanroeper weg is,
@@ -232,7 +233,7 @@ try {
     $helperGone = $false
     while ($watch.Elapsed.TotalSeconds -lt 30) {
         $pingGone = ($orphanPid -le 0) -or ($null -eq (Get-Process -Id $orphanPid -ErrorAction SilentlyContinue))
-        $helperGone = ((Get-HelperProcess -Path $exe).Count -eq 0)
+        $helperGone = (@(Get-HelperProcess -Path $exe).Count -eq 0)
         if ($pingGone -and $helperGone) { break }
         Start-Sleep -Milliseconds 250
     }
@@ -253,8 +254,11 @@ finally {
         foreach ($process in @(Get-Process -Name 'RiseLaunchHelper' -ErrorAction SilentlyContinue | Where-Object { $_.Path -like ($rise + '\*') })) {
             try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { $null = $_ }
         }
+        # Het profiel kan pas weg als geen proces (ook de exe zelf) het meer open heeft.
+        $settle = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($settle.Elapsed.TotalSeconds -lt 15 -and (@(Get-Process -Name 'RiseLaunchHelper' -ErrorAction SilentlyContinue | Where-Object { $_.Path -like ($rise + '\*') }).Count -gt 0 -or @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like ('*\' + $script:UserName) }).Count -gt 0)) { Start-Sleep -Milliseconds 250 }
         if ($sid) {
-            for ($round = 1; $round -le 3; $round++) {
+            for ($round = 1; $round -le 8; $round++) {
                 try {
                     Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction SilentlyContinue | Remove-CimInstance -ErrorAction Stop
                     break
