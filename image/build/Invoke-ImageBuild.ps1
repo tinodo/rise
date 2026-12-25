@@ -796,7 +796,9 @@ function Invoke-ImageBuildAzure {
             $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
             $facts.LadderLines = @(Get-OptionalProperty -InputObject $hook -Name 'LadderLines' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
-                throw 'De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.'
+                # De reden staat in de fout, en dus bovenaan de samenvatting (de rij Fout): een kanarie die niet blokkeert, staat altijd eerst.
+                $reason = [string] (Get-OptionalProperty -InputObject $hook -Name 'FailureReason' -Default '')
+                throw "De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.$(if ($reason) { " Reden: $reason" } else { '' })"
             }
         }
     }

@@ -666,7 +666,8 @@ function Get-AcceptanceRoundInfo {
 
 # --- De kanarie en de momentopname na de herstart ---
 
-# De waarschuwingen over de kanarie van een test-VM (Early is $result.Early). Ze laten de test niet mislukken: de late ronde van de aanvalstest is de officiële uitkomst.
+# De waarschuwingen over de kanarie van een test-VM (Early is $result.Early). Ze laten de test niet mislukken: de late ronde van de aanvalstest is de officiële uitkomst. Een kanarie die in het
+# hele venster nooit blokkeerde, is geen waarschuwing meer maar een fout (Get-CanaryNotEnforcingProblem).
 function Get-EarlyRoundWarning {
     [CmdletBinding()]
     param(
@@ -683,9 +684,26 @@ function Get-EarlyRoundWarning {
         $outcome = Get-CanaryOutcome -Canary $canary
         if ($outcome.Kind -in 'skipped', 'failed') { $warnings.Add("De kanarie (hoe snel na het opstarten handhaaft AppLocker) is $($outcome.Text). Dat is NIET gemeten.") }
         elseif ($outcome.Kind -eq 'fails') { $warnings.Add("De kanarie: $($outcome.Text).") }
-        elseif ($outcome.Kind -eq 'never') { $warnings.Add("$($outcome.Text). De late ronde van de aanvalstest is toch uitgevoerd; zie de sectie 'Welke laag deed wat'.") }
     }
     return @($warnings)
+}
+
+# De fout die een kanarie geeft die in het hele venster nooit blokkeerde (Get-CanaryOutcome: soort never). AppLocker staat in elke configuratie op Enabled: appControl.mode audit gaat alleen over
+# App Control (WDAC). Een kanarie die niet blokkeert, betekent dus dat AppLocker niet handhaaft, en dat is in elke modus een fout: de test van de VM mislukt en de versie wordt niet geaccepteerd. Alleen het deel
+# van App Control (WDAC) in de auditronde blijft een waarschuwing. Een kanarie die niet draaide, te weinig tijd had of geen oordeel gaf (fails) is NIET gemeten en blijft een waarschuwing. Leeg als er niets is.
+function Get-CanaryNotEnforcingProblem {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Early
+    )
+
+    if ($null -eq $Early -or (Get-OptionalProperty -InputObject $Early -Name 'Attempted' -Default $false) -ne $true) { return '' }
+    $canary = Get-OptionalProperty -InputObject $Early -Name 'Canary'
+    if ($null -eq $canary) { return '' }
+    $outcome = Get-CanaryOutcome -Canary $canary
+    if ($outcome.Kind -ne 'never') { return '' }
+    return "$($outcome.Text). AppLocker staat in elke configuratie op Enabled (appControl.mode audit geldt alleen voor App Control (WDAC)): dit is in elke modus een fout, de test van deze VM is mislukt en de versie wordt niet geaccepteerd. De late ronde van de aanvalstest is toch uitgevoerd; zie de sectie 'Welke laag deed wat'."
 }
 
 # De rondes van een test-VM uit zijn resultaat: de late ronde (delen en resultaat van de aanvalstest) en wat er na de herstart gemeten is (de kanarie en de momentopname van de tijden). De sectie, de regel van de

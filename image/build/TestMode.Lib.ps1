@@ -211,7 +211,9 @@ function Invoke-ImageTestExisting {
         $facts.OverlayAfterStart = @($hookResults | Where-Object { Test-PayloadOverlayApplied -Result $_ }).Count -gt 0
         $facts.OverlayApplied = $facts.OverlayAfterStart -or (@($hookResults | Where-Object { Test-OverlayExperimentRan -Result $_ }).Count -gt 0)
         if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
-            throw "De tests van versie $version zijn niet geslaagd."
+            # De reden staat in de fout, en dus bovenaan de samenvatting (de rij Fout): een kanarie die niet blokkeert, staat altijd eerst.
+            $reason = [string] (Get-OptionalProperty -InputObject $hook -Name 'FailureReason' -Default '')
+            throw "De tests van versie $version zijn niet geslaagd.$(if ($reason) { " Reden: $reason" } else { '' })"
         }
     }
     catch {

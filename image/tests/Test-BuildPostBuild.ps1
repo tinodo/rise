@@ -944,7 +944,7 @@ try {
         Assert-True (-not (ConvertFrom-AcceptanceOutput -Text ($text -replace '"schema":1', '"schema":2')).Valid) 'een andere schemaversie'
     }
 
-    Invoke-ImageTest -Name 'Oordeel: enforced eist ready en een geslaagde aanvalstest, audit meldt alleen' -Action {
+    Invoke-ImageTest -Name 'Oordeel: enforced en audit eisen allebei een geslaagde aanvalstest; in audit zijn alleen de redenen van App Control (WDAC) verwacht' -Action {
         $ready = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $true)).Probe
         $notReady = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-allow-not-enforced'))).Probe
         $pass = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText)).Result
@@ -955,8 +955,11 @@ try {
         Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'niet ready.*appcontrol-allow-not-enforced') 'enforced: niet ready is een fout met de redenen'
         $v = Get-TestVmVerdict -Mode enforced -Probe $ready -Acceptance $fail -ImageVersion $version
         Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'cmd, powershell') 'enforced: afwijkende aanvallen zijn een fout'
+        Assert-True (($v.Problems -join ' ') -notmatch 'In de auditronde telt') 'en zonder de uitleg van de auditronde'
+        $v = Get-TestVmVerdict -Mode audit -Probe $notReady -Acceptance $pass -ImageVersion $version
+        Assert-True ($v.Passed) 'audit: niet ready door App Control in audit is geen fout als de aanvalstest slaagt'
         $v = Get-TestVmVerdict -Mode audit -Probe $notReady -Acceptance $fail -ImageVersion $version
-        Assert-True $v.Passed 'audit: niet ready en niet geblokkeerde aanvallen zijn geen fout'
+        Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'De aanvalstest slaagde niet\. Afwijkende pogingen: cmd, powershell\. In de auditronde telt alleen wat App Control \(WDAC\) in audit bewust toestaat \(veld byDesign\) niet mee; AppLocker staat altijd op Enabled\.') 'audit: afwijkende aanvallen zijn een fout, want AppLocker staat altijd op Enabled; alleen wat App Control in audit bewust toestaat telt niet mee'
         $v = Get-TestVmVerdict -Mode audit -Probe $null -Acceptance $pass -ImageVersion $version
         Assert-True (-not $v.Passed) 'audit: zonder geldige probe is er niets gemeld'
         $v = Get-TestVmVerdict -Mode audit -Probe $notReady -Acceptance $null -ImageVersion $version
@@ -1039,11 +1042,12 @@ try {
         # Omgekeerd: de toegestane lijst gehandhaafd.
         Assert-True ((Get-TestVmVerdict -Mode audit -Probe $denyOnly -Acceptance $pass -ImageVersion $version -AppControl $reverse).Passed) 'de reden van de verbodsbasis in audit is dan verwacht'
         Assert-True (-not (Get-TestVmVerdict -Mode audit -Probe $allowOnly -Acceptance $pass -ImageVersion $version -AppControl $reverse).Passed) 'en die van de toegestane lijst niet'
-        # De aanvalstest telt mee: een afwijking is een fout (in een gewone auditronde niet).
+        # De aanvalstest telt in elke modus mee: een afwijking is een fout, ook in een gewone auditronde (AppLocker staat altijd op Enabled).
         $v = Get-TestVmVerdict -Mode audit -Probe $allowOnly -Acceptance $fail -ImageVersion $version -AppControl $first
         Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'De aanvalstest slaagde niet\. Afwijkende pogingen: msbuild') 'een afwijkende poging telt in een gemengde ronde'
-        Assert-True ((Get-TestVmVerdict -Mode audit -Probe $allowOnly -Acceptance $fail -ImageVersion $version).Passed) 'zonder AppControl (de gewone auditronde) telt de aanvalstest niet mee: zoals voorheen'
-        Assert-True ((Get-TestVmVerdict -Mode audit -Probe $both -Acceptance $fail -ImageVersion $version -AppControl ([pscustomobject]@{ Mode = 'audit'; DenyBase = 'audit'; AllowList = 'audit'; Mixed = $false; HasOverride = $false })).Passed) 'een AppControl zonder verschil tussen de twee: zoals voorheen'
+        Assert-True (($v.Problems -join ' ') -notmatch 'In de auditronde telt') 'zonder de uitleg van de gewone auditronde'
+        Assert-True (-not (Get-TestVmVerdict -Mode audit -Probe $allowOnly -Acceptance $fail -ImageVersion $version).Passed) 'zonder AppControl (de gewone auditronde) telt de aanvalstest ook mee'
+        Assert-True (-not (Get-TestVmVerdict -Mode audit -Probe $both -Acceptance $fail -ImageVersion $version -AppControl ([pscustomobject]@{ Mode = 'audit'; DenyBase = 'audit'; AllowList = 'audit'; Mixed = $false; HasOverride = $false })).Passed) 'een AppControl zonder verschil tussen de twee: de aanvalstest telt ook mee'
         Assert-True ((Get-TestVmVerdict -Mode enforced -Probe $ready -Acceptance $pass -ImageVersion $version -AppControl ([pscustomobject]@{ Mode = 'enforced'; DenyBase = 'enforced'; AllowList = 'enforced'; Mixed = $false; HasOverride = $false })).Passed) 'enforced blijft zoals voorheen'
 
         # De regel voor de samenvatting noemt per beleid wat verwacht was en wat een fout is.
@@ -1058,7 +1062,7 @@ try {
         $result.Acceptance = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Pass $false -Unexpected @('msbuild'))).Result
         $mixedText = (Format-TestVmLine -Result $result -Mode audit -AppControl $first) -join "`n"
         Assert-True ($mixedText.Contains('Gemengde ronde (appControl.denyBase enforced, appControl.allowList audit): de aanvalstest moet slagen.')) 'de regel voor de gemengde ronde'
-        Assert-True ($mixedText -notmatch 'Auditronde \(appControl\.mode audit\): de modus geldt voor App Control') 'en niet de tekst van de gewone auditronde'
+        Assert-True ($mixedText -notmatch 'Auditronde \(appControl\.mode audit\)') 'en niet de tekst van de gewone auditronde'
         Assert-True (((Format-TestVmLine -Result $result -Mode audit) -join "`n") -match 'Auditronde \(appControl\.mode audit\)') 'zonder AppControl wel'
     }
 
@@ -1748,7 +1752,7 @@ try {
         Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
     }
 
-    Invoke-ImageTest -Name 'Audit: de redenen en de niet geblokkeerde aanvallen worden gemeld zonder te beweren dat audit niets blokkeert, de uitkomst is geslaagd (auditversie), de lagen worden gelezen en het bewijs wordt verzameld vóór de aanvalstest' -Action {
+    Invoke-ImageTest -Name 'Audit: de redenen en de niet geblokkeerde aanvallen worden gemeld, een afwijkende aanvalstest laat de test mislukken (AppLocker staat altijd op Enabled), de lagen worden gelezen en het bewijs wordt verzameld vóór de aanvalstest' -Action {
         $xml = New-EventsXml -Count 120
         $fixture = New-EvidenceFixture -Xml $xml -Read 120 -Kept 120
         Assert-True ($fixture.Length -gt 3000) 'het bewijs is groter dan een stuk'
@@ -1761,16 +1765,18 @@ try {
         $context = New-HookContext -Name 's7' -NoAppControl
         $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
         $result = $captured.Value
-        Assert-True $result.Passed 'in de auditronde slaagt de run als alles draaide en gerapporteerd is'
+        Assert-True (-not $result.Passed) 'in de auditronde is een afwijkende aanvalstest een fout: AppLocker staat altijd op Enabled, alleen het deel van App Control (WDAC) is audit'
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'Modus van de applicatiecontrole: audit \(appControl\.mode staat niet in de configuratie') 'zonder appControl geldt audit en dat staat erbij'
         Assert-True ($text -match 'Probe: ready=false;.*redenen: appcontrol-allow-not-enforced, appcontrol-deny-not-enforced') 'de redenen van de probe'
         Assert-True ($text.Contains('Redenen van de probe die bij de modus horen (appcontrol-allow-not-enforced, appcontrol-deny-not-enforced): audit: niet gehandhaafd, zoals gevraagd (appControl.mode is audit); dat is verwacht en geen fout.')) 'en dat die twee redenen in audit verwacht zijn'
         Assert-Equal 0 @($result.Results[0].Warnings | Where-Object { $_ -match 'niet uit de modus volgen' }).Count 'zonder waarschuwing voor die twee'
         Assert-True ($text -match 'afwijkend \(niet zoals verwacht\): cmd, powershell, exe-temp') 'de aanvallen die niet geblokkeerd werden'
-        Assert-True ($text.Contains('Auditronde (appControl.mode audit): de modus geldt voor App Control (WDAC). Dat AppLocker dan ook niets blokkeert, is NIET vastgesteld')) 'de uitleg: audit geldt voor App Control en dat AppLocker niets blokkeert is niet vastgesteld'
-        Assert-True ($text -notmatch 'In de auditronde blokkeert niets|verwachte resultaat en geen fout\.$') 'de aanname dat audit niets blokkeert staat er niet meer'
-        Assert-True ($text.Contains("Uitkomst van de tests na de build: geslaagd (auditversie)") -and $text.Contains('- AUDITVERSIE: applicatiecontrole staat in audit; deze versie is nooit bruikbaar voor een examen')) 'de uitkomst zegt geslaagd (auditversie) en de waarschuwing staat erbij'
+        Assert-True ($text.Contains('Probleem: De aanvalstest slaagde niet. Afwijkende pogingen: cmd, powershell, exe-temp. In de auditronde telt alleen wat App Control (WDAC) in audit bewust toestaat (veld byDesign) niet mee; AppLocker staat altijd op Enabled.')) 'het probleem: de afwijkende aanvallen tellen mee'
+        Assert-True ($text.Contains('Auditronde (appControl.mode audit): de modus geldt alleen voor App Control (WDAC); AppLocker staat altijd op Enabled. De afwijkende pogingen tellen daarom mee en maken de test mislukt')) 'de uitleg: audit geldt alleen voor App Control, AppLocker staat altijd aan'
+        Assert-True ($text -notmatch 'In de auditronde blokkeert niets|verwachte resultaat en geen fout\.$|is NIET vastgesteld: AppLocker heeft een eigen modus') 'de aanname dat audit niets blokkeert staat er niet meer'
+        Assert-True ($text.Contains("Uitkomst van de tests na de build: NIET geslaagd") -and $text.Contains('- AUDITVERSIE: applicatiecontrole staat in audit; deze versie is nooit bruikbaar voor een examen')) 'de uitkomst zegt NIET geslaagd en de waarschuwing voor een auditversie staat erbij'
+        Assert-True ($result.FailureReason -match '^Test-VM 1 \(gallery [^)]+\): De aanvalstest slaagde niet\. Afwijkende pogingen: cmd, powershell, exe-temp\.' -and $result.FailureReason -notmatch '\|') 'de reden voor de bovenkant van de samenvatting: het eerste probleem van de test-VM, zonder | (de rij is een tabelcel)'
         Assert-True ($text.Contains("Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): 10 van 10 delen gelezen; zie de sectie 'Welke laag deed wat' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
         Assert-Equal 'timeline,timeline,userdata,acceptance,state,events-exe,events-script,events-rules,wdac,defender,acceptance-log' ($script:VmFake.LayersParts -join ',') 'de momentopname na de kanarie, dan de tien delen na de aanvalstest, het logboek als laatste'
         Assert-Equal 1 $script:VmFake.CanaryRuns 'in de auditronde draait de kanarie een keer'
@@ -1817,7 +1823,7 @@ try {
         Assert-Equal 'codeintegrity-events.xml,signers.json' (@($artifacts | ForEach-Object { $_.Name } | Sort-Object) -join ',') 'twee bestanden, in de werkmap: het bewijs en de lijst van de ondertekenaars (de workflow uploadt niets)'
     }
 
-    Invoke-ImageTest -Name 'Audit: een kanarie die nooit blokkeerde start de herstelladder: de staat direct na de kanarie, de stappen aan het einde (na de aanvalstest, de lagen en de eindstand) en de uitkomst van de test verandert niet' -Action {
+    Invoke-ImageTest -Name 'Audit: een kanarie die nooit blokkeerde laat de test mislukken, ook als de aanvalstest slaagt (de reden staat eerst), en start de herstelladder: de staat direct na de kanarie en de stappen aan het einde (na de aanvalstest, de lagen en de eindstand)' -Action {
         $never = 'Kanarie: limit na 29 pogingen' + "`n" + 'RISE-CANARY {"ok":true,"action":"canary","enforced":false,"stop":"limit","attempts":29,"failed":0,"first":42,"last":762,"blockedAt":-1,"blockedApply":-1,"minutes":12,"seconds":720,"cleanup":true,"lines":0,"length":0,"sha256":"' + ('ab' * 32) + '","clipped":false}'
         $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
         Set-FakeAz -Options @{
@@ -1831,7 +1837,12 @@ try {
         $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
         $result = $captured.Value
         $text = $result.Lines -join "`n"
-        Assert-True $result.Passed 'de herstelladder laat de test niet mislukken en verandert de uitkomst niet: de auditronde slaagt zoals zonder ladder'
+        Assert-True (-not $result.Passed) 'een kanarie die nooit blokkeerde is een fout, ook in de auditronde: AppLocker staat altijd op Enabled'
+        $canaryProblem = 'AppLocker handhaaft niet: de kanarie werd in 12 minuten (29 pogingen, van 42 s tot 762 s na het opstarten van Windows) nooit geblokkeerd. AppLocker staat in elke configuratie op Enabled (appControl.mode audit geldt alleen voor App Control (WDAC)): dit is in elke modus een fout, de test van deze VM is mislukt en de versie wordt niet geaccepteerd.'
+        Assert-True ($result.Results[0].Problems[0].StartsWith($canaryProblem)) 'het eerste probleem van de VM is de kanarie, met de tijden en wat het betekent'
+        Assert-True ($result.FailureReason.StartsWith("Test-VM 1 (gallery $($result.Results[0].Gallery)): $canaryProblem")) 'de reden voor de bovenkant van de samenvatting begint met de kanarie'
+        Assert-True ($text.Contains('Uitkomst van de tests na de build: NIET geslaagd')) 'de uitkomst zegt NIET geslaagd'
+        Assert-Equal 0 @($result.Results[0].Warnings | Where-Object { $_ -match 'AppLocker handhaaft niet' }).Count 'en het is geen waarschuwing meer: het is een fout'
         Assert-Equal 'service,policy,grouppolicy,appidsvc,gpupdate' ($script:VmFake.LadderParts -join ',') 'de delen van de ladder: de staat (service, policy, grouppolicy) direct na de kanarie, dan de dienst en gpupdate'
         Assert-Equal 5 $script:VmFake.CanaryRuns 'de kanarie van het venster en vier korte kanaries (een na elke stap)'
         Assert-Equal 2 $script:VmFake.Restarts 'de herstart voor de eerste start en de herstart van stap 4'
@@ -1855,9 +1866,30 @@ try {
         Assert-NoSecrets -Text ($captured.Output + "`n" + $text + "`n" + $section) -Where 'het log en de samenvatting'
     }
 
+    Invoke-ImageTest -Name 'Audit: een kanarie die blokkeert en een geslaagde aanvalstest geven een geslaagde auditversie; een kanarie die niet gemeten is, is een waarschuwing en geen fout' -Action {
+        $blocked = 'Kanarie: blokkade' + "`n" + 'RISE-CANARY {"ok":true,"action":"canary","enforced":true,"stop":"blocked","attempts":1,"failed":0,"first":42,"last":42,"blockedAt":42,"blockedApply":192,"minutes":12,"seconds":720,"cleanup":true,"lines":0,"length":0,"sha256":"' + ('ab' * 32) + '","clipped":false}'
+        $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); Evidence = $fixture; Canary = $blocked }
+        $context = New-HookContext -Name 's7p' -NoAppControl
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        $text = $result.Lines -join "`n"
+        Assert-True $result.Passed 'een kanarie die blokkeert en een geslaagde aanvalstest: de auditronde slaagt'
+        Assert-Equal '' $result.FailureReason 'zonder reden voor een mislukte test'
+        Assert-True ($text.Contains('Uitkomst van de tests na de build: geslaagd (auditversie)')) 'de uitkomst is geslaagd (auditversie)'
+        Assert-Equal 0 @($result.Results[0].Problems).Count 'zonder problemen'
+        Assert-True ($text.Contains('AppLocker blokkeerde de kanarie bij poging 1 na 42 s')) 'de regel van de kanarie zegt dat AppLocker blokkeerde'
+        Assert-Equal 0 $script:VmFake.LadderParts.Count 'de herstelladder draait niet'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); Evidence = $fixture }
+        $context = New-HookContext -Name 's7q' -NoAppControl
+        $unmeasured = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $unmeasured.Passed 'een kanarie die niet draaide (een image zonder launcher) is NIET gemeten en geen fout'
+        Assert-True (@($unmeasured.Results[0].Warnings | Where-Object { $_ -match 'NIET gemeten' }).Count -ge 1) 'maar wel een waarschuwing'
+    }
+
     Invoke-ImageTest -Name 'Audit: met de tool voor de ondertekenaars komen er alleen aantallen in de samenvatting en staat de lijst in de werkmap' -Action {
         $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
-        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced') }); Evidence = $fixture; Acceptance = @{ Pass = $false; Unexpected = @('cmd') } }
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced') }); Evidence = $fixture }
         $repo = Join-Path $work 'signer-repo'
         New-Item -ItemType Directory -Force -Path (Join-Path $repo 'image\tools'), (Join-Path $repo 'image\packs') | Out-Null
         Copy-Item -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\packs\rise-testapp') -Destination (Join-Path $repo 'image\packs') -Recurse
