@@ -49,6 +49,7 @@ function Reset-AvdFake {
             AuditFails = @()
             FirewallDrops = @()
             NoLockdown = @()
+            ProbeSilent = @()
             ExtraSessionHost = $false
             TokenUpdateFails = $false
             EgressFails = $false
@@ -356,9 +357,9 @@ function global:az {
                     $fake.Events.Add("ci-export:$vm")
                     switch ($fake.Scenario.CiMode) {
                         'no-header' { $output = "rise.cisource=10`nrise.cifiles=6`nrise.cihits=0`nrise.cimatched=0`nrise.cidira=6x-Windows-System32`n" }
-                        'empty' { $output = "rise.cisource=10`nrise.cifiles=6`nrise.cihits=0`nrise.cimatched=0`nrise.cidira=4x-Windows-System32`nrise.cidirb=2x-Users`nRISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=0 sha256=$('0' * 64)`n" }
+                        'empty' { $output = "rise.cisource=10`nrise.cifiles=6`nrise.cihits=0`nrise.cimatched=0`nrise.cimsi=0`nrise.cidira=4x-Windows-System32`nrise.cidirb=2x-Users`nRISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=0 sha256=$('0' * 64)`n" }
                         'too-big' { $output = "rise.cisource=900`nrise.cifiles=800`nrise.cihits=300`nrise.cimatched=700`nrise.cidira=300x-Program-Files-Microsoft-RDInfra`nRISE-EVIDENCE read=700 groups=300 unique=250 kept=700 truncated=0 length=90000 sha256=$('a' * 64)`n" }
-                        default { $output = "rise.cisource=120`nrise.cifiles=90`nrise.cihits=3`nrise.cimatched=$($evidence.Kept)`nrise.cidira=60x-Windows-System32`nrise.cidirb=3x-Program-Files-Microsoft-RDInfra`nRISE-EVIDENCE read=$($evidence.Kept) groups=1 unique=1 kept=$($evidence.Kept) truncated=0 length=$($evidence.Length) sha256=$($evidence.Sha256)`n" }
+                        default { $output = "rise.cisource=120`nrise.cifiles=90`nrise.cihits=3`nrise.cimatched=$($evidence.Kept)`nrise.cimsi=2`nrise.cidira=60x-Windows-System32`nrise.cidirb=3x-Program-Files-Microsoft-RDInfra`nrise.cisigfiles=40`nrise.cisiga=38x-Valid`nrise.cisigia=Microsoft-Code-Signing-PCA-2011`nrise.cisigsa=Microsoft-Corporation`nrise.cisigb=2x-NotSigned`nRISE-EVIDENCE read=$($evidence.Kept) groups=1 unique=1 kept=$($evidence.Kept) truncated=0 length=$($evidence.Length) sha256=$($evidence.Sha256)`n" }
                     }
                 }
                 elseif ($text -match '\$RiseChunkIndex = (?<k>\d+)') {
@@ -409,6 +410,7 @@ function global:az {
                     "rise.fbresult=success`nrise.fbfailure=none`nrise.fbreboot=true`nrise.fbfirewall=true`n" +
                     "rise.fwout=Block-Block-Block`nrise.fwon=True-True-True`n" +
                     "rise.probestate=ran`nrise.probeready=false`nrise.probeversion=2026.12.4`nrise.probecount=2`n" +
+                    "rise.probeexit=0`nrise.probeoutlen=300`nrise.probeerrlen=0`nrise.probeerrtext=none`nrise.probekeys=schema.ready.imageVersion`n" +
                     "rise.probereasona=appcontrol-allow-not-enforced`nrise.probereasonb=appcontrol-deny-not-enforced`n" +
                     "rise.agenterrors=0`nrise.lasterrorid=0`nrise.egresslogin=True`nrise.egresscatalog=True`n" +
                     "rise.tcpocsp=True`nrise.tcpmscom=True`nrise.tcpctldl=True`nrise.tcpaikblob=True`nrise.tcpkms=False`nrise.tcpimds=True`n" +
@@ -419,6 +421,12 @@ function global:az {
                 if ($vm -in @($fake.Scenario.FirewallDrops)) {
                     $facts = $facts.Replace('rise.fwdrops=0', 'rise.fwdrops=14').Replace('rise.fwnoise=0', 'rise.fwnoise=9') +
                         "rise.fwdropa=svchost.exe-tcp-80-23.55.1.2-3`nrise.fwdropb=RDAgent.exe-tcp-443-20.50.80.209-2`nrise.partial=true`n"
+                }
+                if ($vm -in @($fake.Scenario.ProbeSilent)) {
+                    $facts = $facts.Replace('rise.probeready=false', 'rise.probeready=unknown').Replace('rise.probeversion=2026.12.4', 'rise.probeversion=unknown').
+                        Replace('rise.probecount=2', 'rise.probecount=0').Replace("rise.probereasona=appcontrol-allow-not-enforced`nrise.probereasonb=appcontrol-deny-not-enforced`n", '').
+                        Replace('rise.probeexit=0', 'rise.probeexit=1').Replace('rise.probeoutlen=300', 'rise.probeoutlen=0').Replace('rise.probeerrlen=0', 'rise.probeerrlen=64').
+                        Replace('rise.probeerrtext=none', 'rise.probeerrtext=File-C--RISE-probe.ps1-cannot-be-loaded').Replace('rise.probekeys=schema.ready.imageVersion', 'rise.probekeys=none')
                 }
                 if ($vm -in @($fake.Scenario.NoLockdown)) {
                     $facts = $facts.Replace('rise.fbresult=success', 'rise.fbresult=failed').Replace('rise.fbfailure=none', 'rise.fbfailure=profile-missing').
@@ -1117,7 +1125,7 @@ Invoke-RiseTest -Name 'AVD: de starttijd uit het gastscript wordt alleen geloofd
     Assert-True -Condition ($text -match "Name 'IsRegistered'" -and $text -notmatch "(?i)Get-ItemProperty[^\r\n]*RDInfraAgent'\s*\)?\s*$") `
         -Message 'uit het register wordt alleen IsRegistered gelezen'
     $facts = @([regex]::Matches($text, "Write-Fact -Name '(?<name>[a-z]+)'") | ForEach-Object { $_.Groups['name'].Value } | Sort-Object -Unique)
-    Assert-Equal 'aadjoined,agenterrors,bootloader,bootstart,boottime,egresscatalog,egresslogin,evbroker,evgateway,evsocket,fbfailure,fbfirewall,fbreboot,fbresult,fwaudit,fwdrops,fwnoise,fwon,fwout,guestagent,lasterrorid,partial,probecount,probeready,probestate,probeversion,rdagent,registered,svctimeouts,termservice,uptime,urlbad,urlgood,urllines,urltool,urlunknown' ($facts -join ',') `
+    Assert-Equal 'aadjoined,agenterrors,bootloader,bootstart,boottime,egresscatalog,egresslogin,evbroker,evgateway,evsocket,fbfailure,fbfirewall,fbreboot,fbresult,fwaudit,fwdrops,fwnoise,fwon,fwout,guestagent,lasterrorid,partial,probecount,probeerrlen,probeerrtext,probeexit,probekeys,probeoutlen,probeready,probestate,probeversion,rdagent,registered,svctimeouts,termservice,uptime,urlbad,urlgood,urllines,urltool,urlunknown' ($facts -join ',') `
         'de feiten die het meetscript meldt'
     $dynamic = @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope', 'fwdropf', 'fwdropg', 'fwdroph', 'fwdropi', 'fwdropj', 'fwdropk', 'fwdropl',
         'urlbada', 'urlbadb', 'urlbadc', 'urlbadd', 'probereasona', 'probereasonb', 'probereasonc', 'probereasond') + @((Get-ProofAvdTcpTargets).Keys)
@@ -1330,7 +1338,7 @@ Invoke-RiseTest -Name 'AVD: het gastscript installeert met een beschermd token e
 }
 
 Invoke-RiseTest -Name 'AVD: de samenvatting toont de keten en wat niet bewezen is, zonder ID''s of tokens, en Assert-ProofAccess eist de AVD-rechten' -Action {
-    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ NeverAvailable = @('riseproof-02'); FirewallDrops = @('riseproof-03'); AuditFails = @('riseproof-04') }
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ NeverAvailable = @('riseproof-02'); FirewallDrops = @('riseproof-03'); AuditFails = @('riseproof-04'); ProbeSilent = @('riseproof-03') }
     $state = [pscustomobject]@{
         Passed = $false; RequiredVms = 4; ReadyVms = 4; Image = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'
         Rounds = @(); RegionsUsed = @('northeurope'); RegionsDropped = @(); InjectQuota = $false; InjectedVCpus = 20
@@ -1351,6 +1359,9 @@ Invoke-RiseTest -Name 'AVD: de samenvatting toont de keten en wat niet bewezen i
         -Message 'van tegengehouden verbindingen staan programma, protocol, poort, openbaar doeladres en aantal in de samenvatting, en een gedeeltelijke meting wordt gemeld'
     Assert-True -Condition ($markdown -match 'rp616492-04: .*de registratie van tegengehouden verbindingen aanzetten mislukte bij de installatie') `
         -Message 'een installatie die de registratie niet kon aanzetten, zegt dat'
+    Assert-True -Condition ($markdown -match 'rp616492-03: .*probe van het image: ready unknown \(het antwoord had niet de verwachte velden: afsluitcode 1, 0 tekens uitvoer, 64 tekens foutuitvoer, eerste foutregel File-C--RISE-probe\.ps1-cannot-be-loaded, velden van het document: none\);') `
+        -Message 'een probe zonder bruikbaar antwoord toont afsluitcode, lengtes, de eerste foutregel en de velden, zodat de oorzaak te zien is'
+    Assert-True -Condition ($markdown -notmatch 'rp616492-02: .*het antwoord had niet de verwachte velden') -Message 'een probe die gewoon antwoordt, krijgt die toelichting niet'
     Assert-True -Condition ($markdown -match 'Niet getoond door deze proef: inloggen door een student') -Message 'wat niet bewezen is, staat erbij'
     Assert-True -Condition ($markdown -notlike "*$script:Token*" -and $markdown -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}' -and $markdown -notmatch 'subscriptions/') `
         -Message 'geen token en geen ID in de samenvatting'
@@ -1630,6 +1641,9 @@ Invoke-RiseTest -Name 'AVD: de gebeurtenissen van Code Integrity komen in stukke
     Assert-True -Condition ($ci.Selected.Source -eq '120' -and $ci.Selected.Files -eq '90' -and $ci.Selected.Hits -eq '3' -and $ci.Selected.Matched -eq '2' `
             -and @($ci.Selected.Directories).Count -eq 2 -and $ci.Selected.Directories[0] -eq '60x-Windows-System32' -and $ci.Selected.Directories[1] -eq '3x-Program-Files-Microsoft-RDInfra') `
         -Message "de tellingen van het filter en de mappen staan in de uitkomst ($($ci.Selected | ConvertTo-Json -Compress))"
+    Assert-True -Condition ($ci.Selected.Installers -eq '2' -and $ci.Selected.SignedFiles -eq '40' -and @($ci.Selected.Signatures).Count -eq 2 `
+            -and $ci.Selected.Signatures[0] -eq '38x-Valid, CA Microsoft-Code-Signing-PCA-2011, uitgever Microsoft-Corporation' -and $ci.Selected.Signatures[1] -eq '2x-NotSigned, CA -, uitgever -') `
+        -Message "de installatiebestanden en de handtekeningen op schijf staan in de uitkomst ($($ci.Selected | ConvertTo-Json -Compress))"
     Assert-Sequence -Commands @($fake.Events) -ExpectedInOrder @(
         'ci-put:', 'ci-delete:', 'rc-put:', 'rc-delete:', 'token-delete', 'restart:', 'check-put:', 'drain:', 'session-list',
         'ci-put:', 'ci-export:', 'ci-delete:', 'ci-chunk:', 'ci-chunk:'
@@ -1648,6 +1662,8 @@ Invoke-RiseTest -Name 'AVD: de gebeurtenissen van Code Integrity komen in stukke
     Assert-True -Condition ($markdown -notmatch '<Event |xmlns=|SystemTime') -Message 'geen ruwe XML in de samenvatting'
     Assert-True -Condition ($markdown -match '120 gebeurtenissen' -and $markdown -match '90 daarvan \(3076 en 3077\) gingen over een bestand' -and $markdown -match 'Bij 3 van die gebeurtenissen' -and $markdown -match '60x-Windows-System32, 3x-Program-Files-Microsoft-RDInfra') `
         -Message 'de samenvatting toont de tellingen en de mappen, zodat een uitkomst van nul te begrijpen is'
+    Assert-True -Condition ($markdown -match 'gingen 2 gebeurtenissen' -and $markdown -match 'Op schijf staan onder de AVD-mappen 40 bestanden' -and $markdown -match '38x-Valid, CA Microsoft-Code-Signing-PCA-2011, uitgever Microsoft-Corporation; 2x-NotSigned, CA -, uitgever -') `
+        -Message 'de samenvatting toont wie de bestanden op schijf ondertekende en hoeveel gebeurtenissen de installatiebestanden gaven'
 }
 
 Invoke-RiseTest -Name 'AVD: een ontbrekende kopregel, te veel stukken, een kapot stuk of niets te melden wordt gemeld en is nooit fataal' -Action {
@@ -1671,7 +1687,7 @@ Invoke-RiseTest -Name 'AVD: een ontbrekende kopregel, te veel stukken, een kapot
     $empty = & $collect 'empty'
     Assert-True -Condition ($empty.Status -eq 'empty' -and $empty.Chunks -eq 0 -and $empty.Json -eq '') -Message 'niets over AVD-onderdelen: leeg, zonder stukken'
     $emptyText = (Format-ProofAvdCiLines -Ci $empty) -join "`n"
-    Assert-True -Condition ($emptyText -match 'Geen enkele gebeurtenis ging over een AVD-onderdeel' -and $emptyText -match '6 daarvan \(3076 en 3077\) gingen over een bestand' -and $emptyText -match 'Bij 0 van die gebeurtenissen' -and $emptyText -match '4x-Windows-System32, 2x-Users') `
+    Assert-True -Condition ($emptyText -match 'Geen enkele gebeurtenis ging over een AVD-onderdeel' -and $emptyText -match '6 daarvan \(3076 en 3077\) gingen over een bestand' -and $emptyText -match 'Bij 0 van die gebeurtenissen' -and $emptyText -match '4x-Windows-System32, 2x-Users' -and $emptyText -match 'gingen 0 gebeurtenissen' -and $emptyText -notmatch 'Op schijf staan') `
         -Message 'bij een leeg resultaat zegt de samenvatting waar de gebeurtenissen wel over gingen'
     $tooBig = & $collect 'too-big'
     Assert-True -Condition ($tooBig.Status -eq 'too-large' -and $tooBig.Chunks -eq 30 -and $tooBig.Notes[0] -match '90000 tekens' -and @($global:AVD_FAKE.Events | Where-Object { $_ -like 'ci-chunk:*' }).Count -eq 0) `
@@ -1713,9 +1729,12 @@ Invoke-RiseTest -Name 'AVD: het filter van de VM kiest de gebeurtenissen over de
     [void] [System.IO.Directory]::CreateDirectory((Join-Path $work 'Temp'))
     try {
         $harnessText = @'
-param([string] $Repo, [string] $Work)
+param([string] $Repo, [string] $Work, [string] $Roots = '')
 $ErrorActionPreference = 'Stop'
 $env:SystemRoot = $Work
+if ($Roots) {
+    $RiseAvdSignatureRoots = @($Roots)
+}
 $fixture = [IO.File]::ReadAllText((Join-Path $Repo 'image\tests\fixtures\appcontrol-audit\platform.xml'))
 $parts = @([regex]::Split($fixture, '(?=<Event )') | Where-Object { $_.Trim() -ne '' })
 $fileXml = $parts[0]
@@ -1724,6 +1743,7 @@ $otherActivity = '00000000-0000-0000-0000-000000000004'
 $avdActivity = '00000000-0000-0000-0000-000000000101'
 $bufferActivity = '00000000-0000-0000-0000-000000000102'
 $processActivity = '00000000-0000-0000-0000-000000000103'
+$msiActivity = '00000000-0000-0000-0000-000000000104'
 $avdPath = '\Device\HarddiskVolume3\Program Files\Microsoft RDInfra\RDAgent_1.0.99\RDAgent.exe'
 function New-Variant {
     param([string] $Xml, [string] $From, [string] $To, [int] $Record)
@@ -1735,18 +1755,23 @@ function New-Record {
     Add-Member -InputObject $record -MemberType ScriptMethod -Name ToXml -Value { return $this.Xml }
     return $record
 }
+# The event log of Windows writes attribute values between single quotes: this one does too.
+$otherFile = $fileXml -replace 'Name="([^"]*)"', "Name='`$1'"
 $avdFile = (New-Variant -Xml $fileXml -From $otherActivity -To $avdActivity -Record 2007) -replace '\\Device\\HarddiskVolume3\\WindowsAzure\\[^<]*', $avdPath
 $bufferFile = (New-Variant -Xml $avdFile -From $avdActivity -To $bufferActivity -Record 2009) -replace 'Name="File Name"', 'Name="FileNameBuffer"'
 $processFile = ((New-Variant -Xml $avdFile -From $avdActivity -To $processActivity -Record 2011) -replace [regex]::Escape($avdPath), '\Device\HarddiskVolume3\Windows\System32\foo.dll') -replace '</EventData>', ('<Data Name="Process Name">' + $avdPath + '</Data></EventData>')
+$msiFile = (New-Variant -Xml $avdFile -From $avdActivity -To $msiActivity -Record 2013) -replace [regex]::Escape($avdPath), '\Device\HarddiskVolume3\Windows\Temp\rise-avd\RDAgent.msi'
 $script:Records = @(
-    (New-Record -Id 3076 -Activity $otherActivity -Xml $fileXml),
+    (New-Record -Id 3076 -Activity $otherActivity -Xml $otherFile),
     (New-Record -Id 3089 -Activity $otherActivity -Xml $signatureXml),
     (New-Record -Id 3076 -Activity $avdActivity -Xml $avdFile),
     (New-Record -Id 3089 -Activity $avdActivity -Xml (New-Variant -Xml $signatureXml -From $otherActivity -To $avdActivity -Record 2008)),
     (New-Record -Id 3076 -Activity $bufferActivity -Xml $bufferFile),
     (New-Record -Id 3089 -Activity $bufferActivity -Xml (New-Variant -Xml $signatureXml -From $otherActivity -To $bufferActivity -Record 2010)),
     (New-Record -Id 3076 -Activity $processActivity -Xml $processFile),
-    (New-Record -Id 3089 -Activity $processActivity -Xml (New-Variant -Xml $signatureXml -From $otherActivity -To $processActivity -Record 2012))
+    (New-Record -Id 3089 -Activity $processActivity -Xml (New-Variant -Xml $signatureXml -From $otherActivity -To $processActivity -Record 2012)),
+    (New-Record -Id 3076 -Activity $msiActivity -Xml $msiFile),
+    (New-Record -Id 3089 -Activity $msiActivity -Xml (New-Variant -Xml $signatureXml -From $otherActivity -To $msiActivity -Record 2014))
 )
 function Get-WinEvent {
     [CmdletBinding()]
@@ -1770,14 +1795,25 @@ $xml = $reader.ReadToEnd()
 '@
         $harness = Join-Path $work 'harness.ps1'
         [System.IO.File]::WriteAllText($harness, $harnessText, $script:Utf8)
-        $text = ((& $shell -NoProfile -ExecutionPolicy Bypass -File $harness -Repo $script:Repository -Work $work 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
-        Assert-True -Condition ($LASTEXITCODE -eq 0 -and $text -match '(?m)^OUT: RISE-EVIDENCE read=6 groups=3 unique=3 kept=6 truncated=0 ') -Message "het filter en het script van het image slagen samen ($text)"
-        Assert-True -Condition ($text -match '(?m)^OUT: rise\.cisource=8$' -and $text -match '(?m)^OUT: rise\.cifiles=4$' -and $text -match '(?m)^OUT: rise\.cihits=3$' -and $text -match '(?m)^OUT: rise\.cimatched=6$') `
-            -Message "de tellingen kloppen: 8 gebeurtenissen, 4 over een bestand, 3 over de AVD-mappen (het pad in het bestand, in een ander veld en in het proces), 6 gekozen ($text)"
-        Assert-True -Condition ($text -match '(?m)^OUT: rise\.cidira=2x-Program-Files-Microsoft-RDInfra$' -and $text -match '(?m)^OUT: rise\.cidir[b-f]=1x-Windows-System32$' -and $text -match '(?m)^OUT: rise\.cidir[b-f]=1x-WindowsAzure-GuestAgent_') `
-            -Message "de mappen staan er per telling, de grootste eerst ($text)"
+        $roots = Join-Path $work 'avd-files'
+        [void] [System.IO.Directory]::CreateDirectory($roots)
+        foreach ($name in @('RDAgent.exe', 'Plugin.dll', 'notes.txt')) {
+            [System.IO.File]::WriteAllText((Join-Path $roots $name), 'not a program', $script:Utf8)
+        }
+        $text = ((& $shell -NoProfile -ExecutionPolicy Bypass -File $harness -Repo $script:Repository -Work $work -Roots $roots 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+        $exitCode = $LASTEXITCODE
+        Assert-True -Condition ($exitCode -eq 0 -and $text -match '(?m)^OUT: RISE-EVIDENCE read=6 groups=3 unique=3 kept=6 truncated=0 ') -Message "het filter en het script van het image slagen samen ($text)"
+        Assert-True -Condition ($text -match '(?m)^OUT: rise\.cisource=10$' -and $text -match '(?m)^OUT: rise\.cifiles=5$' -and $text -match '(?m)^OUT: rise\.cihits=3$' -and $text -match '(?m)^OUT: rise\.cimatched=6$') `
+            -Message "de tellingen kloppen: 10 gebeurtenissen, 5 over een bestand, 3 over de AVD-mappen (het pad in het bestand, in een ander veld en in het proces), 6 gekozen ($text)"
+        Assert-True -Condition ($text -match '(?m)^OUT: rise\.cimsi=1$') -Message "de gebeurtenissen over de installatiebestanden van de proef worden geteld ($text)"
+        Assert-True -Condition ($text -match '(?m)^OUT: rise\.cidira=2x-Program-Files-Microsoft-RDInfra$' -and $text -match '(?m)^OUT: rise\.cidir[b-f]=1x-Windows-System32$' -and $text -match '(?m)^OUT: rise\.cidir[b-f]=1x-Windows-Temp$' -and $text -match '(?m)^OUT: rise\.cidir[b-f]=1x-WindowsAzure-GuestAgent_') `
+            -Message "de mappen staan er per telling, de grootste eerst, ook als het logboek enkele aanhalingstekens gebruikt ($text)"
+        Assert-True -Condition ($text -match '(?m)^OUT: rise\.cisigfiles=2$' -and $text -match '(?m)^OUT: rise\.cisiga=\d+x-[A-Za-z]+$' -and $text -notmatch 'rise\.cisigi') `
+            -Message "de handtekeningen van de .exe en de .dll worden geteld (het tekstbestand niet), zonder naam als er geen certificaat is ($text)"
         Assert-True -Condition ($text -match '(?m)^XML-EVENTS: 6$' -and $text -match '(?m)^XML-AVD: True$' -and $text -match '(?m)^XML-OTHER: False$' -and $text -match '(?m)^XML-ROOT: True$') `
             -Message "alleen de groepen over de AVD-mappen komen in het resultaat, onder <Events> ($text)"
+        $default = ((& $shell -NoProfile -ExecutionPolicy Bypass -File $harness -Repo $script:Repository -Work $work 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+        Assert-True -Condition ($LASTEXITCODE -eq 0 -and $default -match '(?m)^OUT: rise\.cisigfiles=\d+$') -Message "zonder opgegeven mappen zoekt het filter in de AVD-mappen van de VM en geeft het geen fout ($default)"
     }
     finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
