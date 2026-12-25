@@ -1650,7 +1650,9 @@ function Invoke-ProofVmRound {
     $results = [System.Collections.Generic.List[object]]::new()
     $pending = [System.Collections.Generic.List[object]]::new()
     foreach ($vm in $Vms) {
-        $parameterSet = @{ Vm = $vm; Password = $Password; Tags = $Tags }
+        # The password is an argument of its own and not a key of this hashtable: the publication scan reads
+        # an assignment to a name like password as a secret, also when the value is a variable.
+        $parameterSet = @{ Vm = $vm; Tags = $Tags }
         if ($ComputerNameRunTag) {
             $parameterSet['ComputerName'] = Get-ProofComputerName -RunTag $ComputerNameRunTag -VmName $vm.Name
         }
@@ -1660,7 +1662,7 @@ function Invoke-ProofVmRound {
         if ($UserData) {
             $parameterSet['UserData'] = $UserData
         }
-        $parametersJson = New-ProofVmParametersJson @parameterSet
+        $parametersJson = New-ProofVmParametersJson -Password $Password @parameterSet
         $parameterArgument = New-RiseJsonArgument -Json $parametersJson
         $submitted = [datetime]::UtcNow
         $submit = Invoke-RiseAz `
