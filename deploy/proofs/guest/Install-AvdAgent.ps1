@@ -126,6 +126,32 @@ try {
         throw 'NotJoined'
     }
 
+    # On a RISE image the first start joins, reads the profile from the user data and closes the firewall.
+    # The agent has to install and register under that firewall, so wait until the first start is over (at
+    # most eight minutes). Without the folder C:\RISE (any other image) there is nothing to wait for.
+    $firstBoot = 'none'
+    if (Test-Path -LiteralPath (Join-Path $env:SystemDrive 'RISE')) {
+        $firstBoot = 'timeout'
+        $statePath = Join-Path $env:SystemDrive 'RISE\state\first-boot.json'
+        for ($attempt = 0; $attempt -lt 48; $attempt++) {
+            try {
+                if (Test-Path -LiteralPath $statePath -PathType Leaf) {
+                    $firstResult = [string] ([System.IO.File]::ReadAllText($statePath) | ConvertFrom-Json).result
+                    if ($firstResult -cin @('success', 'failed')) {
+                        $firstBoot = $firstResult
+                        break
+                    }
+                }
+            }
+            catch {
+                # A file that is being written: try again.
+                $null = $_
+            }
+            Start-Sleep -Seconds 10
+        }
+    }
+    Write-Fact -Name 'firstboot' -Value $firstBoot
+
     $agent = Get-Installer -Name 'agent' -LinkId '2310011' -Directory $directory
     $loader = Get-Installer -Name 'bootloader' -LinkId '2311028' -Directory $directory
 

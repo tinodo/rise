@@ -77,8 +77,36 @@ function New-ProofAvdState {
         PossibleDevices = @()
         Inventory = $null
         EgressStartedUtc = $null
+        RiseProfileId = ''
         Notes = [System.Collections.Generic.List[string]]::new()
     }
+}
+
+function Get-ProofAvdLockdownProblem {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Facts
+    )
+
+    # Did the lockdown of a RISE image really apply on this VM? From the facts of the guest check: the
+    # first start must have ended with success, and the firewall must block outbound by default on all
+    # three profiles. An empty answer means yes; otherwise a short text says what is the matter. A run on
+    # a RISE image without a lockdown says nothing about a closed firewall, and must never pass as if it did.
+    if ($null -eq $Facts -or $Facts -isnot [System.Collections.IDictionary]) {
+        return 'geen meting van de eerste start en de firewall'
+    }
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $result = if ($Facts.Contains('fbresult')) { [string] $Facts['fbresult'] } else { 'onbekend' }
+    if ($result -cne 'success') {
+        $why = if ($Facts.Contains('fbfailure') -and $Facts['fbfailure'] -ne 'none') { " ($($Facts['fbfailure']))" } else { '' }
+        $problems.Add("eerste start van het image: $result$why")
+    }
+    $outbound = if ($Facts.Contains('fwout')) { [string] $Facts['fwout'] } else { 'onbekend' }
+    if ($outbound -cne 'Block-Block-Block') {
+        $problems.Add("firewall standaard uitgaand: $outbound")
+    }
+    return ($problems -join '; ')
 }
 
 function Get-ProofAvdEgressCost {
@@ -907,12 +935,16 @@ function Invoke-ProofAvd {
         [int] $PollSeconds = 20,
 
         [ValidateRange(0.0001, 1)]
-        [double] $BudgetScale = 1
+        [double] $BudgetScale = 1,
+
+        [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$')]
+        [string] $RiseProfileId = ''
     )
 
     $api = Get-ProofAvdApiVersion
     $names = New-ProofAvdNames -RunTag $RunTag
     $state = New-ProofAvdState -Requested $HostCount -Region $AvdRegion -ApiVersion $api
+    $state.RiseProfileId = $RiseProfileId
     $poolId = "/subscriptions/$SubscriptionId/resourceGroups/$($names.ResourceGroup)" +
         "/providers/Microsoft.DesktopVirtualization/hostPools/$($names.HostPool)"
     $hosts = [System.Collections.Generic.List[object]]::new()
@@ -973,6 +1005,7 @@ function Invoke-ProofAvd {
                 Guest = $null
                 Diagnosis = ''
                 LastHeartbeat = $null
+                LockdownProblem = ''
             })
         }
         $state.Hosts = @($hosts)
@@ -1336,7 +1369,7 @@ function Invoke-ProofAvd {
             }
             $answers = Invoke-ProofAvdGuestCheck `
                 -Hosts $need -SubscriptionId $SubscriptionId -ScriptText $guestCheckScript `
-                -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+                -TimeoutMinutes (4 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
             foreach ($item in $need) {
                 $answer = $answers[$item.VmName]
                 if ($null -eq $answer -or $answer.State -ne 'Succeeded') {
@@ -1514,15 +1547,27 @@ function Invoke-ProofAvd {
         $state.Inventory = $inventory
         $state.Phases['eindcontrole'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
 
+        # With a profile in the user data of the VM the lockdown of the image must have applied. A run that
+        # did not apply it does not pass, whatever the AVD chain did: it would say nothing about a closed firewall.
+        $lockdownOk = $true
+        if ($RiseProfileId) {
+            foreach ($item in $hosts) {
+                $item.LockdownProblem = Get-ProofAvdLockdownProblem -Facts $item.Guest
+            }
+            $lockdownOk = (@($hosts | Where-Object { $_.LockdownProblem }).Count -eq 0)
+        }
+
         $drained = @($hosts | Where-Object { $_.Stage -eq 'drained' }).Count
-        $state.Passed = ($drained -eq $HostCount) -and $tokenRevoked -and $inventoryOk
+        $state.Passed = ($drained -eq $HostCount) -and $tokenRevoked -and $inventoryOk -and $lockdownOk
         $state.Verdict = if ($state.Passed) {
-            "Alle $HostCount session hosts doorliepen de keten: Entra-join, registratie, herstart, drain, en de eindcontrole van de pool klopt."
+            "Alle $HostCount session hosts doorliepen de keten: Entra-join, registratie, herstart, drain, en de eindcontrole van de pool klopt" +
+            $(if ($RiseProfileId) { '. De lockdown van het image was bij elke host toegepast' } else { '' }) + '.'
         }
         else {
             "$drained van de $HostCount session hosts doorliepen de hele keten" +
             $(if (-not $tokenRevoked) { '; het registratietoken is niet bevestigd ingetrokken' } else { '' }) +
-            $(if (-not $inventoryOk) { '; de eindcontrole van de pool klopt niet of kon niet worden gedaan' } else { '' }) + '.'
+            $(if (-not $inventoryOk) { '; de eindcontrole van de pool klopt niet of kon niet worden gedaan' } else { '' }) +
+            $(if (-not $lockdownOk) { "; de lockdown van het image was bij $(@($hosts | Where-Object { $_.LockdownProblem }).Count) host(s) niet toegepast, zodat deze run niets zegt over een dichte firewall" } else { '' }) + '.'
         }
     }
     catch {
@@ -1572,6 +1617,7 @@ Export-ModuleMember -Function @(
     'ConvertFrom-ProofAvdFacts',
     'Get-ProofAvdEgressCost',
     'Get-ProofAvdHostStates',
+    'Get-ProofAvdLockdownProblem',
     'Get-ProofAvdProviderLocations',
     'Invoke-ProofAvd',
     'New-ProofAvdNames',

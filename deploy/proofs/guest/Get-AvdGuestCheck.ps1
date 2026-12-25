@@ -41,6 +41,27 @@ function Get-ServiceFact {
     return [string] $service.Status
 }
 
+function Get-JsonField {
+    param(
+        [AllowNull()]
+        [object] $Object,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    # A field of a parsed JSON object, or null when the object or the field is not there (strict mode
+    # throws on a missing property).
+    if ($null -eq $Object) {
+        return $null
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return $null
+    }
+    return $property.Value
+}
+
 function Test-Tcp443 {
     param(
         [Parameter(Mandatory)]
@@ -224,20 +245,87 @@ function Get-EventCountFact {
     }
 }
 
+function Invoke-RiseProbe {
+    # Runs the probe of the image (C:\RISE\probe.ps1: read-only, no parameters, one compact JSON document, it
+    # never throws) for at most 40 seconds, and keeps only whether the image says it is ready, its version
+    # and the first four reasons, each of a fixed shape. The rest of what it prints is dropped.
+    $result = @{ State = 'none'; Ready = 'unknown'; Version = 'unknown'; Reasons = @(); ReasonCount = 0 }
+    try {
+        $probe = Join-Path $env:SystemDrive 'RISE\probe.ps1'
+        if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) {
+            return $result
+        }
+        $info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+        $info.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $probe + '"'
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $process = [System.Diagnostics.Process]::Start($info)
+        $process.StandardInput.Close()
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $failure = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(40000)) {
+            $process.Kill()
+            $result.State = 'timeout'
+            return $result
+        }
+        if (-not ($output.Wait(5000) -and $failure.Wait(5000))) {
+            $result.State = 'error'
+            return $result
+        }
+        $document = $null
+        try {
+            $document = ([string] $output.Result).Trim() | ConvertFrom-Json
+        }
+        catch {
+            $result.State = 'error'
+            return $result
+        }
+        $result.State = 'ran'
+        $ready = Get-JsonField -Object $document -Name 'ready'
+        if ($ready -is [bool]) {
+            $result.Ready = $(if ($ready) { 'true' } else { 'false' })
+        }
+        $version = [string] (Get-JsonField -Object $document -Name 'imageVersion')
+        if ($version -cmatch '^[0-9]+(\.[0-9]+){1,3}$') {
+            $result.Version = $version
+        }
+        $reasons = @(Get-JsonField -Object $document -Name 'reasons' | Where-Object { ([string] $_) -cmatch '^[a-z0-9-]{1,48}$' } | ForEach-Object { [string] $_ })
+        $result.ReasonCount = $reasons.Count
+        $result.Reasons = @($reasons | Select-Object -First 4)
+        return $result
+    }
+    catch {
+        $result.State = 'error'
+        return $result
+    }
+}
+
 function Invoke-UrlTool {
     # Runs the URL tool that comes with the AVD agent, for at most 45 seconds, and keeps only how many
     # entries it could and could not reach, and the names of the Microsoft services of the unreachable
     # ones (at most four). The rest of what the tool prints is dropped.
     $result = @{ State = 'missing'; Good = 0; Unknown = 0; Bad = @(); BadCount = 0; Lines = 0 }
     try {
-        $tools = @(
-            Get-ChildItem -Path (Join-Path $env:ProgramFiles 'Microsoft RDInfra') -Filter 'WVDAgentUrlTool.exe' -Recurse -ErrorAction SilentlyContinue |
-                Sort-Object -Property FullName -Descending
+        # The agent keeps its files in C:\Program Files\Microsoft RDInfra\RDAgent_<version>: look in those folders
+        # only, newest first, and never through the whole tree.
+        $tool = $null
+        $agentFolders = @(
+            Get-ChildItem -Path (Join-Path $env:ProgramFiles 'Microsoft RDInfra') -Directory -Filter 'RDAgent_*' -ErrorAction SilentlyContinue |
+                Sort-Object -Property Name -Descending
         )
-        if ($tools.Count -eq 0) {
+        foreach ($agentFolder in $agentFolders) {
+            $candidate = Join-Path $agentFolder.FullName 'WVDAgentUrlTool.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $tool = Get-Item -LiteralPath $candidate
+                break
+            }
+        }
+        if ($null -eq $tool) {
             return $result
         }
-        $tool = $tools[0]
         $info = [System.Diagnostics.ProcessStartInfo]::new($tool.FullName)
         $info.WorkingDirectory = $tool.DirectoryName
         $info.UseShellExecute = $false
@@ -343,6 +431,83 @@ catch {
     $joined = 'unknown'
 }
 Write-Fact -Name 'aadjoined' -Value $joined
+
+# The first start of a RISE image (C:\RISE\state\first-boot.json): did it finish, and how. The image closes
+# its firewall and applies its lockdown there, and only with a profile in the user data of the VM; without
+# one the first start ends with profile-missing and the firewall stays open. 'none' means that the file is
+# not there (another image, or the first start has not begun). Only values of a fixed shape are reported.
+$firstResult = 'none'
+$firstFailure = 'none'
+$firstReboot = 'unknown'
+$firstFirewall = 'unknown'
+try {
+    $firstPath = Join-Path $env:SystemDrive 'RISE\state\first-boot.json'
+    if (Test-Path -LiteralPath $firstPath -PathType Leaf) {
+        $first = [System.IO.File]::ReadAllText($firstPath) | ConvertFrom-Json
+        $value = [string] (Get-JsonField -Object $first -Name 'result')
+        $firstResult = $(if ($value -cmatch '^(running|success|failed)$') { $value } else { 'unknown' })
+        $code = [string] (Get-JsonField -Object $first -Name 'failure')
+        if ($code -cmatch '^[a-z0-9-]{1,48}$') {
+            $firstFailure = $code
+        }
+        $firstReboot = $(if ([bool] (Get-JsonField -Object $first -Name 'pendingReboot')) { 'true' } else { 'false' })
+        $blocked = Get-JsonField -Object (Get-JsonField -Object $first -Name 'checks') -Name 'firewallDefaultBlock'
+        if ($null -ne $blocked) {
+            $firstFirewall = $(if ([bool] $blocked) { 'true' } else { 'false' })
+        }
+    }
+}
+catch {
+    $firstResult = 'unreadable'
+}
+Write-Fact -Name 'fbresult' -Value $firstResult
+Write-Fact -Name 'fbfailure' -Value $firstFailure
+Write-Fact -Name 'fbreboot' -Value $firstReboot
+Write-Fact -Name 'fbfirewall' -Value $firstFirewall
+
+# What the firewall of Windows does by default, per profile (Domain, Private, Public, in this order): the
+# action for outbound connections and whether the profile is on.
+$firewallOut = 'unknown'
+$firewallOn = 'unknown'
+try {
+    $profiles = @(Get-NetFirewallProfile -ErrorAction Stop)
+    $outList = @()
+    $onList = @()
+    foreach ($profileName in @('Domain', 'Private', 'Public')) {
+        $found = $profiles | Where-Object { $_.Name -eq $profileName } | Select-Object -First 1
+        if ($null -eq $found) {
+            $outList += 'Missing'
+            $onList += 'Missing'
+            continue
+        }
+        $outList += ([string] $found.DefaultOutboundAction) -replace '[^A-Za-z]', ''
+        $onList += ([string] $found.Enabled) -replace '[^A-Za-z]', ''
+    }
+    $firewallOut = $outList -join '-'
+    $firewallOn = $onList -join '-'
+}
+catch {
+    $firewallOut = 'unknown'
+}
+Write-Fact -Name 'fwout' -Value $firewallOut
+Write-Fact -Name 'fwon' -Value $firewallOn
+
+# The probe of the image: does it say it is ready, which version is this, and why not. A part of the policy only
+# applies after a restart, so this runs after the restart of the proof. An audit version is expected to say
+# not ready, with appcontrol-allow-not-enforced and appcontrol-deny-not-enforced.
+$probeResult = Invoke-RiseProbe
+Write-Fact -Name 'probestate' -Value ([string] $probeResult.State)
+if ($probeResult.State -eq 'ran') {
+    Write-Fact -Name 'probeready' -Value ([string] $probeResult.Ready)
+    Write-Fact -Name 'probeversion' -Value ([string] $probeResult.Version)
+    Write-Fact -Name 'probecount' -Value ([string] $probeResult.ReasonCount)
+    $reasonNames = @('probereasona', 'probereasonb', 'probereasonc', 'probereasond')
+    $reasonSlot = 0
+    foreach ($reason in @($probeResult.Reasons)) {
+        Write-Fact -Name $reasonNames[$reasonSlot] -Value ([string] $reason)
+        $reasonSlot++
+    }
+}
 
 $errors = @()
 try {

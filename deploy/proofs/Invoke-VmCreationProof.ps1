@@ -62,6 +62,13 @@ How many VMs become session hosts (1 to 6, at most the number of VMs that must b
 The region of the AVD objects (host pool, application group, workspace). A person designates it:
 there is no default. The session hosts can be in any region.
 
+.PARAMETER RiseProfile
+With a gallery image of RISE (Image starts with gallery:), gives every VM a RISE profile as user data.
+The first start of such an image closes the firewall and applies the lockdown only when the VM carries
+a profile; without one it ends with profile-missing and nothing is applied. With AVD and a profile the
+proof passes only when the first start succeeded and the firewall blocks outbound by default. Without
+this switch a gallery image runs without a lockdown: a measurement of the open image.
+
 .PARAMETER CleanupOnly
 Deletes the groups of this run and the expired groups of earlier proofs, and nothing else. A group
 with AVD objects is taken down in order first (token, workspace, application group, host pool).
@@ -93,6 +100,9 @@ param(
 
     [Parameter(ParameterSetName = 'Run')]
     [string] $AvdRegion = '',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch] $RiseProfile,
 
     [Parameter(Mandatory, ParameterSetName = 'Cleanup')]
     [switch] $CleanupOnly
@@ -194,6 +204,14 @@ if ($Avd) {
     }
 }
 $imageReference = Resolve-ProofImage -Image $Image -SubscriptionId $subscriptionId
+# A gallery image of RISE closes its firewall at the first start, and only with a profile in the user data of
+# the VM. The profile is part of the run, so that the run measures the image as it is meant to run.
+$riseProfileId = ''
+$userData = ''
+if ($RiseProfile -and $Image -like 'gallery:*') {
+    $riseProfileId = 'avd-proof'
+    $userData = New-ProofRiseProfileUserData -ProfileId $riseProfileId
+}
 # P-13 tests the policy on locations, not the image: it always uses a Marketplace image,
 # so that a gallery image that is not replicated to the region cannot hide the policy.
 $policyImage = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'
@@ -214,6 +232,7 @@ $state = [pscustomobject]@{
     RequiredVms = $RequiredVms
     ReadyVms = 0
     Image = $Image
+    RiseProfile = $riseProfileId
     Rounds = @()
     RegionsUsed = @()
     RegionsDropped = @()
@@ -361,7 +380,8 @@ try {
                 -Tags $tags `
                 -Password $adminSecret `
                 -ComputerNameRunTag $runTag `
-                -SystemAssignedIdentity
+                -SystemAssignedIdentity `
+                -UserData $userData
         }
         else {
             Invoke-ProofVmRound `
@@ -369,7 +389,8 @@ try {
                 -SubscriptionId $subscriptionId `
                 -TemplatePath $templatePath `
                 -Tags $tags `
-                -Password $adminSecret
+                -Password $adminSecret `
+                -UserData $userData
         }
         foreach ($result in $results) {
             Write-ProofLog ("{0} | {1} | {2} | {3} | {4} | {5}" -f @(
@@ -435,7 +456,8 @@ try {
             -Tags $tags `
             -ProofDirectory $PSScriptRoot `
             -DeadlineUtc $deadlineUtc `
-            -GroupsToDelete $groupsToDelete
+            -GroupsToDelete $groupsToDelete `
+            -RiseProfileId $riseProfileId
         $state.Avd = $avdOutcome
         $avdPassed = [bool] $avdOutcome.Passed
         Write-ProofLog $avdOutcome.Verdict

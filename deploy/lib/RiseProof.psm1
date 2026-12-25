@@ -709,7 +709,11 @@ function New-ProofVmParametersJson {
         [ValidatePattern('^$|^[A-Za-z][A-Za-z0-9-]{0,14}$')]
         [string] $ComputerName = '',
 
-        [switch] $SystemAssignedIdentity
+        [switch] $SystemAssignedIdentity,
+
+        [ValidatePattern('^$|^[A-Za-z0-9+/]+={0,2}\z')]
+        [ValidateLength(0, 87384)]
+        [string] $UserData = ''
     )
 
     # The image and the disk controller come from the plan, never from a default:
@@ -745,7 +749,33 @@ function New-ProofVmParametersJson {
     if ($SystemAssignedIdentity) {
         $document.parameters['systemAssignedIdentity'] = @{ value = $true }
     }
+    if ($UserData) {
+        $document.parameters['userData'] = @{ value = $UserData }
+    }
     return ConvertTo-Json -InputObject $document -Depth 8
+}
+
+function New-ProofRiseProfileUserData {
+    [CmdletBinding()]
+    param(
+        [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$')]
+        [string] $ProfileId = 'avd-proof'
+    )
+
+    # The profile that the first start of a RISE image reads from the user data of the VM (schema
+    # image/schemas/profile.schema.json), as base64. Without a profile the first start ends with
+    # profile-missing and the image does not close its firewall: that is how runs 3 and 5 of the AVD proof
+    # measured an open firewall and called it closed. This is the smallest valid profile: no packs, no apps
+    # and no sites. A profile can only narrow what the image allows, so it is inside every ceiling. It is not
+    # a secret.
+    $json = ConvertTo-Json -Compress -InputObject ([ordered]@{
+        schemaVersion = 1
+        profileId = $ProfileId
+        packs = @()
+        apps = @()
+        sites = @()
+    })
+    return [System.Convert]::ToBase64String([System.Text.UTF8Encoding]::new($false).GetBytes($json))
 }
 
 function Get-ProofComputerName {
@@ -880,6 +910,18 @@ function Format-ProofAvdLines {
     if ($egress.Count -gt 0) {
         $lines.Add("- Uitgaand verkeer: een NAT-gateway met een publiek IP-adres per regio ($($egress -join ', ')); alleen uitgaand.")
     }
+    $profileId = [string] (Get-ProofValue -InputObject $Avd -Name 'RiseProfileId' -Default '')
+    if ($profileId) {
+        $problems = @($hosts | Where-Object { [string] (Get-ProofValue -InputObject $_ -Name 'LockdownProblem' -Default '') })
+        $lines.Add(
+            "- Lockdown van het image (profiel $profileId): " +
+            $(if ($problems.Count -eq 0) {
+                'bij elke host toegepast: de eerste start slaagde en de firewall staat standaard uitgaand dicht op alle drie de profielen.'
+            }
+            else {
+                "NIET toegepast bij $($problems.Count) van de $($hosts.Count) hosts. De uitkomst van deze run zegt dan niets over een dichte firewall."
+            }))
+    }
     $phases = Get-ProofValue -InputObject $Avd -Name 'Phases'
     if ($null -ne $phases -and @($phases.Keys).Count -gt 0) {
         $parts = foreach ($key in @($phases.Keys)) {
@@ -957,6 +999,56 @@ function Format-ProofAvdLines {
                 }
                 if ($guest.Contains('aadjoined')) {
                     $parts.Add("Entra-join $($guest['aadjoined'])")
+                }
+                if ($guest.Contains('fbresult')) {
+                    if ($guest['fbresult'] -eq 'none') {
+                        $parts.Add('eerste start van het image: geen gevonden (geen RISE-image)')
+                    }
+                    else {
+                        $firstBootText = "eerste start van het image: $($guest['fbresult'])"
+                        if ($guest.Contains('fbfailure') -and $guest['fbfailure'] -ne 'none') {
+                            $firstBootText += " ($($guest['fbfailure']))"
+                        }
+                        if ($guest.Contains('fbreboot') -and $guest['fbreboot'] -eq 'true') {
+                            $firstBootText += ', een deel van het beleid werkt pas na een herstart'
+                        }
+                        $parts.Add($firstBootText)
+                    }
+                }
+                if ($guest.Contains('fwout')) {
+                    $firewallText = "firewall standaard uitgaand (Domain, Private, Public): $($guest['fwout'])"
+                    if ($guest.Contains('fwon')) {
+                        $firewallText += ", aan: $($guest['fwon'])"
+                    }
+                    $parts.Add($firewallText)
+                }
+                if ($guest.Contains('probestate') -and $guest['probestate'] -ne 'none') {
+                    $parts.Add($(switch ($guest['probestate']) {
+                        'ran' {
+                            $probeText = "probe van het image: ready $($guest['probeready'])"
+                            if ($guest.Contains('probeversion') -and $guest['probeversion'] -ne 'unknown') {
+                                $probeText += ", versie $($guest['probeversion'])"
+                            }
+                            $probeReasons = @(
+                                @('probereasona', 'probereasonb', 'probereasonc', 'probereasond') |
+                                    Where-Object { $guest.Contains($_) } |
+                                    ForEach-Object { $guest[$_] }
+                            )
+                            if ($probeReasons.Count -gt 0) {
+                                $probeText += ", redenen: $($probeReasons -join ', ')"
+                                if ($guest.Contains('probecount') -and [int] $guest['probecount'] -gt $probeReasons.Count) {
+                                    $probeText += " en $([int] $guest['probecount'] - $probeReasons.Count) andere"
+                                }
+                            }
+                            $probeText
+                        }
+                        'timeout' { 'probe van het image: geen antwoord binnen 40 s' }
+                        default { 'probe van het image: gaf een fout' }
+                    }))
+                }
+                $lockdownProblem = [string] (Get-ProofValue -InputObject $item -Name 'LockdownProblem' -Default '')
+                if ($lockdownProblem) {
+                    $parts.Add("DE LOCKDOWN IS NIET TOEGEPAST: $lockdownProblem")
                 }
                 if ($guest.Contains('agenterrors')) {
                     $errorsText = "agentfouten in het logboek (laatste uur) $($guest['agenterrors'])"
@@ -1073,8 +1165,7 @@ function Format-ProofAvdLines {
     }
     $lines.Add(
         'Niet getoond door deze proef: inloggen door een student (de rollen Desktop Virtualization User op de application group en ' +
-        'Virtual Machine User Login op de VM''s kan de pipeline-identiteit niet toewijzen), het image van de image-sessie ' +
-        '(dit is het Marketplace-image), en een netwerk van een klant.')
+        'Virtual Machine User Login op de VM''s kan de pipeline-identiteit niet toewijzen), en een netwerk van een klant.')
     $lines.Add('')
     foreach ($note in @(Get-ProofValue -InputObject $Avd -Name 'Notes' -Default @())) {
         $lines.Add("- $note")
@@ -1112,6 +1203,18 @@ function Format-ProofSummary {
         $lines.Add(
             "- Image: $stateImage. Of een VM SCSI of NVMe krijgt, volgt uit de image en de maat; " +
             'niemand kiest dat.')
+        $stateProfile = [string] (Get-ProofValue -InputObject $State -Name 'RiseProfile' -Default '')
+        if ($stateImage -like 'gallery:*') {
+            $lines.Add(
+                $(if ($stateProfile) {
+                    "- Profiel in de userData van elke VM: $stateProfile (geen pakketten, geen apps, geen sites). " +
+                    'De eerste start van het image hoort daarmee de lockdown toe te passen; de uitkomst staat per host hieronder.'
+                }
+                else {
+                    '- Geen profiel meegegeven: een RISE-image past zijn lockdown dan niet toe (de eerste start eindigt met ' +
+                    'profile-missing en de firewall blijft open). Dit is een nulmeting zonder lockdown.'
+                }))
+        }
     }
     $lines.Add(
         "- Aangewezen testnetwerken (een subnet per regio): $(@($State.RegionsUsed).Count) regio's: " +
@@ -1531,6 +1634,10 @@ function Invoke-ProofVmRound {
 
         [switch] $SystemAssignedIdentity,
 
+        [ValidatePattern('^$|^[A-Za-z0-9+/]+={0,2}\z')]
+        [ValidateLength(0, 87384)]
+        [string] $UserData = '',
+
         [ValidateRange(0.005, 120)]
         [double] $TimeoutMinutes = 25,
 
@@ -1543,17 +1650,17 @@ function Invoke-ProofVmRound {
     $results = [System.Collections.Generic.List[object]]::new()
     $pending = [System.Collections.Generic.List[object]]::new()
     foreach ($vm in $Vms) {
-        $parametersJson = if ($ComputerNameRunTag) {
-            New-ProofVmParametersJson `
-                -Vm $vm -Password $Password -Tags $Tags `
-                -ComputerName (Get-ProofComputerName -RunTag $ComputerNameRunTag -VmName $vm.Name) `
-                -SystemAssignedIdentity:$SystemAssignedIdentity
+        $parameterSet = @{ Vm = $vm; Password = $Password; Tags = $Tags }
+        if ($ComputerNameRunTag) {
+            $parameterSet['ComputerName'] = Get-ProofComputerName -RunTag $ComputerNameRunTag -VmName $vm.Name
         }
-        else {
-            New-ProofVmParametersJson `
-                -Vm $vm -Password $Password -Tags $Tags `
-                -SystemAssignedIdentity:$SystemAssignedIdentity
+        if ($SystemAssignedIdentity) {
+            $parameterSet['SystemAssignedIdentity'] = $true
         }
+        if ($UserData) {
+            $parameterSet['UserData'] = $UserData
+        }
+        $parametersJson = New-ProofVmParametersJson @parameterSet
         $parameterArgument = New-RiseJsonArgument -Json $parametersJson
         $submitted = [datetime]::UtcNow
         $submit = Invoke-RiseAz `
@@ -2454,6 +2561,7 @@ Export-ModuleMember -Function @(
     'New-ProofNetwork',
     'New-ProofPassword',
     'New-ProofRequirementsJson',
+    'New-ProofRiseProfileUserData',
     'New-ProofSubnetsJson',
     'New-ProofVmParametersJson',
     'Register-ProofSecretMask',
