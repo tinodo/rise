@@ -6,12 +6,16 @@ Set-StrictMode -Version Latest
 #     snel na het opstarten handhaaft AppLocker, zelfstandig en zonder overlay) en dan een momentopname van de tijden (BootTimeline.Lib.ps1, runcommand\Read-BootTimeline.ps1): Invoke-EarlyCanaryStep;
 #   - de LATE ronde zoals altijd: de volledige aanvalstest, de officiële uitkomst. De kanarie en de momentopname laten de test nooit mislukken en tellen nergens mee. Er is bewust geen tweede volledige aanvalstest
 #     vroeg na de herstart: die zou het bewijs voor de ondertekenaars (Code Integrity-gebeurtenissen, verzameld voor de aanvalstest) met aanvallen vervuilen.
-# Dit bestand leest het logboek van een ronde (C:\RISE\logs\acceptance.log in het compacte formaat van acceptance.ps1: een regel per poging zonder tijd, de regels met een tijd zijn de context) en maakt de tabel
-# van de pogingen van de late ronde.
-# Wat per poging in het logboek staat (acceptance.ps1, logboek):
-#   <id> <uitkomst>/<verwacht> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event> al=<statisch oordeel van
-#   Test-AppLockerPolicy> alr=<regel> fw=<firewall> fx=<gevolg> pre=<schrijfstap> obs=<waarneming>
-# Een informatieve controle (notepad, calc, mspaint, osk, magnify, narrator: id inf-...) heeft geen uitkomst en verwachting, alleen obs=. De afgeleide kolom 'laag volgens de events' staat in AppControlLayers.Lib.ps1.
+# Dit bestand leest het logboek van een ronde (C:\RISE\logs\acceptance.log van acceptance.ps1) en maakt de tabel van de pogingen van de late ronde. Het logboek heeft drie formaten, afhankelijk van de versie van
+# acceptance.ps1 die draaide (die van het image of, met de overlay, die van de repository); de lezer leest alle drie, elke regel is een eigen record:
+#   - 'att' (de repository sinds #71): <tijd> [ATT] <id> <uitkomst>/<verwacht> by=<bewust toegestaan> L=<lagen> r=<afsluitcode> s=<start> e=<events> rule=<regel> al=<statisch oordeel> alr=<regel> fw=<firewall>
+#     fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>; de tijd is het moment waarop de poging begon;
+#   - 'compact' (#67, zonder tijd): <id> <uitkomst>/<verwacht> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event>
+#     al=<statisch oordeel van Test-AppLockerPolicy> alr=<regel> fw=<firewall> fx=<gevolg> pre=<schrijfstap> obs=<waarneming>;
+#   - 'oud' (het image 2026.12.4 en wat er na een bouw uit dezelfde bron komt, acceptance.ps1 van #59): <tijd> [INFO] <id>: <uitkomst> (resultaat van het proces <afsluitcode>, start <gelukt of mislukt in stap ..>,
+#     events <ids>, firewall <oordeel>, gevolg <True of False>[, schrijfstap: resultaat van het proces <afsluitcode>, bestand <True of False>, stap ..]); zonder verwachting, lagen, statisch oordeel en waarneming.
+# De regels met een tijd en niveau INFO, WARN of ERROR zijn de context van de ronde (behalve een regel van een poging in het oude formaat). Een informatieve controle (notepad, calc, mspaint, osk, magnify, narrator: id
+# inf-...) heeft geen uitkomst en verwachting, alleen obs=. De afgeleide kolom 'laag volgens de events' staat in AppControlLayers.Lib.ps1.
 
 # Het scheidingsteken tussen de regels in de kopie van het logboek (Read-AppControlLayers.ps1, deel acceptance-log).
 $script:RoundLogSeparator = '~NL~'
@@ -87,28 +91,73 @@ function ConvertTo-RoundCell {
 
 # --- Het logboek van een ronde ---
 
-# Een regel van acceptance.log: een poging (<id> <uitkomst>/<verwacht> ...), een informatieve controle (<id> ... obs=...), een regel met een tijd (de context van de ronde: INFO, WARN of ERROR), de legenda,
-# de melding dat het logboek is afgekapt of iets anders. Raw is de regel zoals de VM hem schreef.
-function ConvertFrom-AcceptanceLogLine {
+# Een poging of informatieve controle als object, met alle velden (leeg als het formaat ze niet kent). Value heeft de sleutels Outcome, Expect, Layers (met + ertussen), ByDesign, Exit, Start, Events, Rule, Static,
+# StaticRule, Firewall, Effect, Pre, Plant en Observation.
+function New-AcceptanceRecord {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Id,
+
+        [Parameter(Mandatory)]
+        [string] $Raw,
+
+        [Parameter(Mandatory)]
+        [string] $Format,
+
+        [AllowNull()]
+        [object] $Time = $null,
+
+        [hashtable] $Value = @{}
+    )
+
+    $field = { param([string] $Name) if ($Value.ContainsKey($Name)) { [string] $Value[$Name] } else { '' } }
+    $outcome = & $field 'Outcome'
+    $layerText = & $field 'Layers'
+    return [pscustomobject]@{
+        Kind = $(if ($outcome) { 'attempt' } else { 'info' })
+        Format = $Format
+        Time = $Time
+        Id = $Id
+        Outcome = $outcome
+        Expect = (& $field 'Expect')
+        Layers = @(@($layerText -split '\+') | Where-Object { $_ })
+        ByDesign = (& $field 'ByDesign')
+        Exit = (& $field 'Exit')
+        Start = (& $field 'Start')
+        Events = (& $field 'Events')
+        Rule = (& $field 'Rule')
+        Static = (& $field 'Static')
+        StaticRule = (& $field 'StaticRule')
+        Firewall = (& $field 'Firewall')
+        Effect = (& $field 'Effect')
+        Pre = (& $field 'Pre')
+        Plant = (& $field 'Plant')
+        Observation = (& $field 'Observation')
+        Raw = $Raw
+    }
+}
+
+# Een poging of informatieve controle in het compacte formaat (<id> <uitkomst>/<verwacht> en dan de velden met een sleutel), zonder de tijd en [ATT] ervoor. Geeft $null als de tekst geen van beide is.
+function ConvertFrom-AcceptanceAttemptText {
     [CmdletBinding()]
     param(
         [AllowNull()]
-        [string] $Line
+        [string] $Text,
+
+        [Parameter(Mandatory)]
+        [string] $Raw,
+
+        [AllowNull()]
+        [object] $Time = $null,
+
+        [string] $Format = 'compact'
     )
 
-    $text = [string] $Line
-    $stamp = [regex]::Match($text, '^(?<time>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) \[(?<level>INFO|WARN|ERROR)\] (?<text>.*)$')
-    if ($stamp.Success) {
-        return [pscustomobject]@{ Kind = 'context'; Time = (ConvertTo-LayersUtc -Text $stamp.Groups['time'].Value); Level = $stamp.Groups['level'].Value; Text = $stamp.Groups['text'].Value; Raw = $text }
-    }
-    if ($text.StartsWith('legenda per poging:', [StringComparison]::Ordinal) -or $text.StartsWith('al: ', [StringComparison]::Ordinal)) {
-        return [pscustomobject]@{ Kind = 'legend'; Raw = $text }
-    }
-    if ($text.StartsWith('log afgekapt:', [StringComparison]::Ordinal)) {
-        return [pscustomobject]@{ Kind = 'cut'; Raw = $text }
-    }
-    $head = [regex]::Match($text, '^(?<id>[a-z0-9][a-z0-9-]*) (?<rest>.+)$')
-    if (-not $head.Success) { return [pscustomobject]@{ Kind = 'other'; Raw = $text } }
+    $head = [regex]::Match([string] $Text, '^(?<id>[a-z0-9][a-z0-9-]*) (?<rest>.+)$')
+    if (-not $head.Success) { return $null }
+    $id = $head.Groups['id'].Value
+    if ($id -ceq 'canary') { return $null }
     $rest = $head.Groups['rest'].Value
     $outcome = ''
     $expect = ''
@@ -119,8 +168,8 @@ function ConvertFrom-AcceptanceLogLine {
         $expect = $first.Groups['expect'].Value
         $tail = $first.Groups['tail'].Value
     }
-    $keys = [regex]::Matches($tail, '(?:^| )(?<key>L|rule|alr|al|r|s|e|fw|fx|pre|obs)=')
-    if (-not $outcome -and $keys.Count -eq 0) { return [pscustomobject]@{ Kind = 'other'; Raw = $text } }
+    $keys = [regex]::Matches($tail, '(?:^| )(?<key>L|by|rule|alr|al|r|s|e|fw|fx|pre|pl|obs)=')
+    if (-not $outcome -and $keys.Count -eq 0) { return $null }
     $fields = @{}
     for ($i = 0; $i -lt $keys.Count; $i++) {
         $start = $keys[$i].Index + $keys[$i].Length
@@ -128,25 +177,77 @@ function ConvertFrom-AcceptanceLogLine {
         $fields[$keys[$i].Groups['key'].Value] = $tail.Substring($start, $end - $start).Trim()
     }
     $field = { param([string] $Name) if ($fields.ContainsKey($Name)) { [string] $fields[$Name] } else { '' } }
-    $layerText = & $field 'L'
-    return [pscustomobject]@{
-        Kind = $(if ($outcome) { 'attempt' } else { 'info' })
-        Id = $head.Groups['id'].Value
-        Outcome = $outcome
-        Expect = $expect
-        Layers = @(@($layerText -split '\+') | Where-Object { $_ })
-        Exit = (& $field 'r')
-        Start = (& $field 's')
-        Events = (& $field 'e')
-        Rule = (& $field 'rule')
-        Static = (& $field 'al')
-        StaticRule = (& $field 'alr')
-        Firewall = (& $field 'fw')
-        Effect = (& $field 'fx')
-        Pre = (& $field 'pre')
-        Observation = (& $field 'obs')
-        Raw = $text
+    return (New-AcceptanceRecord -Id $id -Raw $Raw -Format $Format -Time $Time -Value @{
+            Outcome = $outcome; Expect = $expect; Layers = (& $field 'L'); ByDesign = (& $field 'by'); Exit = (& $field 'r'); Start = (& $field 's'); Events = (& $field 'e'); Rule = (& $field 'rule')
+            Static = (& $field 'al'); StaticRule = (& $field 'alr'); Firewall = (& $field 'fw'); Effect = (& $field 'fx'); Pre = (& $field 'pre'); Plant = (& $field 'pl'); Observation = (& $field 'obs')
+        })
+}
+
+# Een poging in het oude formaat: de tekst van een regel met niveau INFO, <id>: <uitkomst> (resultaat van het proces <afsluitcode>, start <gelukt of mislukt in stap ..>, events <ids>, firewall <oordeel>, gevolg
+# <True of False>[, schrijfstap: resultaat van het proces <afsluitcode>, bestand <True of False>, stap ..]). De velden komen in dezelfde vorm als in het compacte formaat (start ok of stap:<stap>, events - als er
+# geen zijn, gevolg 1 of 0, schrijfstap <afsluitcode>/file of nofile). Verwachting, lagen, statisch oordeel en waarneming kent dat formaat niet. Geeft $null als de tekst geen poging is.
+function ConvertFrom-AcceptanceOldAttemptText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text,
+
+        [Parameter(Mandatory)]
+        [string] $Raw,
+
+        [AllowNull()]
+        [object] $Time = $null
+    )
+
+    $pattern = '^(?<id>[a-z0-9][a-z0-9-]*): (?<outcome>blocked|allowed|absent|error) \(resultaat van het proces (?<r>[^,]*), start (?<s>[^,]*), events (?<e>[0-9,]*), firewall (?<fw>[^,]*), gevolg (?<fx>[^,)]*)(?:, schrijfstap: resultaat van het proces (?<pr>[^,]*), bestand (?<pf>[^,]*), stap (?<ps>[^,)]*))?\)$'
+    $match = [regex]::Match([string] $Text, $pattern)
+    if (-not $match.Success) { return $null }
+    $start = $match.Groups['s'].Value.Trim()
+    $stage = [regex]::Match($start, '^mislukt in stap (?<stage>.+)$')
+    if ($start -ceq 'gelukt') { $start = 'ok' } elseif ($stage.Success) { $start = 'stap:' + $stage.Groups['stage'].Value.Trim() }
+    $events = $match.Groups['e'].Value.Trim()
+    $effect = $match.Groups['fx'].Value.Trim()
+    if ($effect -ceq 'True') { $effect = '1' } elseif ($effect -ceq 'False') { $effect = '0' }
+    $pre = ''
+    if ($match.Groups['pr'].Success) {
+        $created = $match.Groups['pf'].Value.Trim()
+        $pre = $match.Groups['pr'].Value.Trim() + '/' + $(if ($created -ceq 'True') { 'file' } else { 'nofile' })
     }
+    return (New-AcceptanceRecord -Id $match.Groups['id'].Value -Raw $Raw -Format 'oud' -Time $Time -Value @{
+            Outcome = $match.Groups['outcome'].Value; Exit = $match.Groups['r'].Value.Trim(); Start = $start; Events = $(if ($events) { $events } else { '-' }); Firewall = $match.Groups['fw'].Value.Trim(); Effect = $effect; Pre = $pre
+        })
+}
+
+# Een regel van acceptance.log: een poging (<id> <uitkomst>/<verwacht> ..., met of zonder tijd en [ATT] ervoor, of in het oude formaat), een informatieve controle (<id> ... obs=...), een regel met een tijd (de context
+# van de ronde: INFO, WARN of ERROR), de legenda, de melding dat het logboek is afgekapt of iets anders. Raw is de regel zoals de VM hem schreef.
+function ConvertFrom-AcceptanceLogLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Line
+    )
+
+    $text = [string] $Line
+    $stamp = [regex]::Match($text, '^(?<time>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) \[(?<level>INFO|WARN|ERROR|ATT)\] (?<text>.*)$')
+    if ($stamp.Success) {
+        $time = ConvertTo-LayersUtc -Text $stamp.Groups['time'].Value
+        $level = $stamp.Groups['level'].Value
+        $body = $stamp.Groups['text'].Value
+        $record = $null
+        if ($level -ceq 'ATT') { $record = ConvertFrom-AcceptanceAttemptText -Text $body -Raw $text -Time $time -Format 'att' }
+        elseif ($level -ceq 'INFO') { $record = ConvertFrom-AcceptanceOldAttemptText -Text $body -Raw $text -Time $time }
+        if ($null -ne $record) { return $record }
+        return [pscustomobject]@{ Kind = 'context'; Time = $time; Level = $level; Text = $body; Raw = $text }
+    }
+    if ($text.StartsWith('legenda per poging:', [StringComparison]::Ordinal) -or $text.StartsWith('al: ', [StringComparison]::Ordinal)) {
+        return [pscustomobject]@{ Kind = 'legend'; Raw = $text }
+    }
+    if ($text.StartsWith('log afgekapt:', [StringComparison]::Ordinal)) {
+        return [pscustomobject]@{ Kind = 'cut'; Raw = $text }
+    }
+    $record = ConvertFrom-AcceptanceAttemptText -Text $text -Raw $text
+    if ($null -ne $record) { return $record }
+    return [pscustomobject]@{ Kind = 'other'; Raw = $text }
 }
 
 # De kopie van het logboek (de regels achter elkaar met ~NL~ ertussen) als regels, pogingen, informatieve controles en context. Start en End zijn de tijd van de eerste en de laatste regel met een tijd
@@ -174,12 +275,14 @@ function ConvertFrom-AcceptanceLogText {
         }
     }
     $times = @($context | Where-Object { $_.Time -is [datetime] } | ForEach-Object { $_.Time })
+    $formats = @($records | ForEach-Object { [string] $_.Format } | Sort-Object -Unique)
     return [pscustomobject]@{
         Raw = @($raw)
         Records = @($records)
         Context = @($context)
         Cut = $cut
         Unrecognized = $other
+        Format = $(if ($formats.Count -eq 0) { '' } elseif ($formats.Count -eq 1) { $formats[0] } else { 'gemengd' })
         Start = $(if ($times.Count -gt 0) { $times[0] } else { $null })
         End = $(if ($times.Count -gt 0) { $times[$times.Count - 1] } else { $null })
     }
@@ -292,6 +395,9 @@ function Get-AcceptanceRoundRow {
             Firewall = $(if ($hasLine) { $record.Firewall } else { '' })
             Effect = $(if ($hasLine) { $record.Effect } else { '' })
             Pre = $(if ($hasLine) { $record.Pre } else { '' })
+            Plant = $(if ($hasLine) { $record.Plant } else { '' })
+            ByDesign = $(if ($hasLine) { $record.ByDesign } else { '' })
+            Time = $(if ($hasLine) { $record.Time } else { $null })
             Observation = $(if ($hasLine) { $record.Observation } else { '' })
             Raw = $(if ($hasLine) { $record.Raw } else { '' })
             HasLog = $hasLine
@@ -301,7 +407,7 @@ function Get-AcceptanceRoundRow {
         }
         $rows.Add($row)
     }
-    return [pscustomobject]@{ Rows = @($rows); Info = @($info); LogOk = $logOk; HasResult = ($observed.Count -gt 0) }
+    return [pscustomobject]@{ Rows = @($rows); Info = @($info); LogOk = $logOk; LogFormat = $(if ($logOk) { [string] (Get-OptionalProperty -InputObject $Log -Name 'Format' -Default '') } else { '' }); HasResult = ($observed.Count -gt 0) }
 }
 
 # De overige cellen van een rij: de lagen die horen te blokkeren, de regel van het event, de statische regel, het firewalloordeel, het gevolg, de schrijfstap en de waarneming.
@@ -322,7 +428,14 @@ function Get-RoundRowRemark {
     if ($Row.Effect -and $Row.Effect -ne '-') { $items.Add("gevolg $($Row.Effect)") }
     $write = Format-RoundWriteStep -Text $Row.Pre
     if ($write) { $items.Add($write) }
+    $byDesign = [string] (Get-OptionalProperty -InputObject $Row -Name 'ByDesign' -Default '')
+    if ($byDesign) { $items.Add("bewust toegestaan: $byDesign") }
+    $plant = [string] (Get-OptionalProperty -InputObject $Row -Name 'Plant' -Default '')
+    if ($plant -ceq 'ok') { $items.Add('bestand neergezet') }
+    elseif ($plant) { $items.Add("bestand NIET neergezet: $plant") }
     if ($Row.Observation) { $items.Add("waarneming $($Row.Observation)") }
+    $began = Get-OptionalProperty -InputObject $Row -Name 'Time' -Default $null
+    if ($began -is [datetime]) { $items.Add("begon $($began.ToUniversalTime().ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))") }
     if (-not $Row.HasLog) {
         $items.Add($(if ($Row.Seen -eq 'absent') { 'niet uitgevoerd (programma ontbreekt)' } elseif ($LogOk) { 'geen regel in acceptance.log' } else { 'logboek niet gelezen' }))
     }
@@ -360,6 +473,13 @@ function Get-AcceptanceRoundSection {
         $lines.Add("- Afsluitcode, start, events, statisch oordeel en de rest per poging zijn NIET gelezen uit acceptance.log$(if ($LogDetail) { " ($LogDetail)" } else { '' }). Hieronder staat alleen wat het resultaat van de aanvalstest zegt.")
     }
     if ($Source) { $lines.Add("- $Source") }
+    $format = [string] (Get-OptionalProperty -InputObject $Table -Name 'LogFormat' -Default '')
+    if ($Table.LogOk -and $format -ceq 'oud') {
+        $lines.Add('- acceptance.log is van het OUDE formaat: de aanvalstest in het image is de versie van het bouwen. Per poging staan alleen de afsluitcode, de start, de events, het oordeel van de firewall en het gevolg erin; het statische oordeel van Test-AppLockerPolicy, de lagen die horen te blokkeren, de AppLocker-regel van het event en de waarneming zijn NIET vastgelegd (die kolommen zijn leeg). Met de overlay van de payload draait de versie uit de repository en staan ze er wel in.')
+    }
+    elseif ($Table.LogOk -and $format -ceq 'gemengd') {
+        $lines.Add('- acceptance.log heeft regels in meer dan een formaat (oud, compact en met [ATT]); wat een formaat niet kent, staat leeg.')
+    }
     $lines.Add('')
     $lines.Add('| Id | Soort | Verwacht | Waargenomen | Afsluitcode | Start | Events | Statisch (AppLocker) | Laag volgens de events (afgeleid) | Overig |')
     $lines.Add('|---|---|---|---|---|---|---|---|---|---|')
@@ -431,7 +551,7 @@ function Get-AcceptanceRoundContext {
     $shown = 0
     $skipped = 0
     foreach ($entry in @($Log.Context)) {
-        $notable = ($entry.Level -ne 'INFO') -or ($entry.Text -match '^(de launcher|tijdelijke gebruiker|eerste proces|token van de student|rechten van de student|AppLocker-beleid|opruimen|diagnose in het resultaat)')
+        $notable = ($entry.Level -in @('WARN', 'ERROR')) -or ($entry.Text -match '^(de launcher|tijdelijke gebruiker|eerste proces|token van de student|rechten van de student|AppLocker-beleid|opruimen|diagnose in het resultaat)')
         if (-not $notable) { continue }
         if ($shown -ge $Maximum) { $skipped++; continue }
         $shown++

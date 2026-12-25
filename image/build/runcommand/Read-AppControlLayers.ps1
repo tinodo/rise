@@ -565,8 +565,9 @@ function Invoke-AcceptancePart {
         else { Add-Line ('PLAN ' + $planIds.Count + ' pogingen uit acceptance.ps1 zonder -Apply (soort en verwachting)') }
     }
 
-    # Hoeveel pogingen hebben een regel in het compacte formaat van het logboek (<id> <uitkomst>/<verwacht> L=... of een informatieve controle <id> r=... obs=...). De regels zelf leest de pipeline uit de kopie
-    # van het deel acceptance-log: ze passen met alle velden niet in de 4096 tekens van een Run Command.
+    # Hoeveel pogingen hebben een regel in het logboek: het compacte formaat (<id> <uitkomst>/<verwacht> L=... of een informatieve controle <id> r=... obs=...), dat met een tijd en [ATT] ervoor, of het oude
+    # formaat van het image (<tijd> [INFO] <id>: <uitkomst> (resultaat van het proces ...)). De regels zelf leest de pipeline uit de kopie van het deel acceptance-log: ze passen met alle velden niet in de 4096 tekens
+    # van een Run Command.
     $log = Get-Data -Name 'LogLines' -Arguments @($acceptanceLog)
     if (-not $log.Ok) {
         Add-Line ('LOG acceptance.log niet gelezen (' + $log.Error + ')')
@@ -574,11 +575,15 @@ function Invoke-AcceptancePart {
     else {
         $rows = @($log.Value)
         $withLine = 0
+        $stamp = '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z '
         foreach ($raw in $rows) {
-            if ([regex]::IsMatch([string] $raw, '^[a-z0-9][a-z0-9-]* (?:(?:blocked|allowed|absent|error)/[a-z]*(?: |$)|(?:L|r|s|e|rule|al|alr|fw|fx|pre|obs)=)')) { $withLine = $withLine + 1 }
+            $text = [string] $raw
+            if ([regex]::IsMatch($text, '^[a-z0-9][a-z0-9-]* (?:(?:blocked|allowed|absent|error)/[a-z]*(?: |$)|(?:L|r|s|e|rule|al|alr|fw|fx|pre|obs)=)')) { $withLine = $withLine + 1 }
+            elseif ([regex]::IsMatch($text, $stamp + '\[ATT\] (?!canary )[a-z0-9][a-z0-9-]* ')) { $withLine = $withLine + 1 }
+            elseif ([regex]::IsMatch($text, $stamp + '\[INFO\] [a-z0-9][a-z0-9-]*: (?:blocked|allowed|absent|error) \(resultaat van het proces ')) { $withLine = $withLine + 1 }
         }
         $stats.log = $withLine
-        Add-Line ('LOG ' + $rows.Count + ' regels in acceptance.log; ' + $withLine + ' pogingen met een regel in het compacte formaat')
+        Add-Line ('LOG ' + $rows.Count + ' regels in acceptance.log; ' + $withLine + ' pogingen met een regel (formaat compact, met [ATT] of oud)')
     }
 
     $stats.attempts = $planIds.Count

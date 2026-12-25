@@ -114,7 +114,7 @@ function New-AllParts {
     return @{
         'timeline' = New-PartText -Part 'timeline' -Lines $timelineLines
         'userdata' = New-PartText -Part 'userdata' -Lines $userDataLines
-        'acceptance' = New-PartText -Part 'acceptance' -Lines (@('PLAN 7 pogingen uit acceptance.ps1 zonder -Apply (soort en verwachting)', 'LOG 12 regels in acceptance.log; 8 pogingen met een regel in het compacte formaat') + $attLines)
+        'acceptance' = New-PartText -Part 'acceptance' -Lines (@('PLAN 7 pogingen uit acceptance.ps1 zonder -Apply (soort en verwachting)', 'LOG 12 regels in acceptance.log; 8 pogingen met een regel (formaat compact, met [ATT] of oud)') + $attLines)
         'state' = New-PartText -Part 'state' -Lines $stateLines
         'events-exe' = New-PartText -Part 'events-exe' -Lines $eventLines
         'events-script' = New-PartText -Part 'events-script' -Lines @('GETAL MSI and Script: 61 gebeurtenissen gelezen; per ID totaal/venster: 8005=40/0 8006=14/4 8007=7/2')
