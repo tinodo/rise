@@ -1348,6 +1348,7 @@ function Invoke-ProofAvd {
                 BootLoaderExit = '-'
                 RegisterExit = '-'
                 InstallVia = ''
+                LanguageMode = '-'
                 AuditSet = '-'
                 Registered = $false
                 RegisteredSeconds = $null
@@ -1626,6 +1627,7 @@ function Invoke-ProofAvd {
                         @('agentexit', 'AgentExit'),
                         @('bootloaderexit', 'BootLoaderExit'),
                         @('regexit', 'RegisterExit'),
+                        @('langmode', 'LanguageMode'),
                         @('auditset', 'AuditSet')
                     )) {
                         if ($facts.ContainsKey($pair[0])) {

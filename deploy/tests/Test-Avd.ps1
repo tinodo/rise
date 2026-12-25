@@ -55,6 +55,7 @@ function Reset-AvdFake {
             HostPoolDeleteFails = $false
             RestFailures = @()
             CiLogFails = @()
+            ConstrainedHosts = @()
             CiMode = 'ok'
             CiEvidence = $null
         }
@@ -470,8 +471,9 @@ function global:az {
                     "rise.agentexit=0`nrise.bootloaderexit=$installerExit`nrise.result=ok`n"
                 $viaImage = $item.AgentScript -like '*register-host.ps1*'
                 if ($viaImage) {
+                    $languageMode = if ($vm -in @($fake.Scenario.ConstrainedHosts)) { 'ConstrainedLanguage' } else { 'FullLanguage' }
                     $facts = "Enable succeeded:`n$script:Token`n" +
-                        "rise.auditset=on`nrise.firstboot=success`nrise.aadjoined=YES`nrise.signatureagent=valid`nrise.signaturebootloader=valid`n" +
+                        "rise.langmode=$languageMode`nrise.auditset=on`nrise.firstboot=success`nrise.aadjoined=YES`nrise.signatureagent=valid`nrise.signaturebootloader=valid`n" +
                         "rise.regexit=0`nrise.result=ok`n"
                 }
                 if ($vm -in @($fake.Scenario.AuditFails)) {
@@ -1513,11 +1515,13 @@ function New-CiFakeEvidence {
 }
 
 Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het script van het image en niet naar een eigen installatiescript' -Action {
-    $run = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall image
+    $run = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ ConstrainedHosts = @('riseproof-04') }
     $state = $run.State
     $fake = $global:AVD_FAKE
     Assert-True -Condition $state.Passed -Message "de keten slaagt met het script van het image ($($state.Verdict))"
     Assert-Equal 'image' $state.AgentInstall 'de uitkomst zegt hoe de agent is geinstalleerd'
+    Assert-Equal 'FullLanguage' (@($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0].LanguageMode) 'de taalmodus van het gastscript staat bij de host'
+    Assert-Equal 'ConstrainedLanguage' (@($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-04' })[0].LanguageMode) 'ook als die ConstrainedLanguage is'
     foreach ($item in $state.Hosts) {
         Assert-True -Condition ($item.InstallVia -eq 'image' -and $item.AgentExit -eq '0' -and $item.BootLoaderExit -eq '0' -and $item.RegisterExit -eq '0' -and $item.Drained) `
             -Message "$($item.VmName): geinstalleerd door het image, exitcode 0, de hele keten doorlopen"
@@ -1537,9 +1541,11 @@ Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het scri
     Assert-True -Condition ($logText -notlike "*$script:Token*" -and $logText -match 'door register-host\.ps1 van het image') -Message 'het log zegt wie installeert en toont het token niet'
     $markdown = (Format-ProofAvdLines -Avd $state) -join "`n"
     Assert-True -Condition ($markdown -match 'geinstalleerd door C:\\RISE\\bin\\register-host\.ps1 van het image') -Message 'de samenvatting zegt dat het image de agent installeerde'
+    Assert-True -Condition ($markdown -match 'Taalmodus van PowerShell in het Run Command van de registratie: ConstrainedLanguage \(1x\), FullLanguage \(1x\)\.') -Message 'de samenvatting toont de taalmodus per soort, met aantallen'
     $scriptRun = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall script
     Assert-True -Condition ($scriptRun.State.Passed -and ((Format-ProofAvdLines -Avd $scriptRun.State) -join "`n") -match 'geinstalleerd door het eigen script van de proef') `
         -Message 'met -AgentInstall script blijft het eigen script van de proef en de samenvatting zegt dat'
+    Assert-True -Condition (((Format-ProofAvdLines -Avd $scriptRun.State) -join "`n") -notmatch 'Taalmodus') -Message 'zonder gemeten taalmodus komt de regel er niet'
 }
 
 Invoke-RiseTest -Name 'AVD: een mislukte installatie door het image toont de reden van register-host.ps1 en houdt de andere hosts niet tegen' -Action {
@@ -1590,8 +1596,8 @@ Invoke-RiseTest -Name 'AVD: het gastscript voor het image gebruikt alleen wat Co
         }
         # No wait at all when there is no outcome of the first start to wait for; one minute is room for a file that is there.
         $noFile = & $run $root 0
-        Assert-True -Condition ($noFile -match '(?m)^mode=ConstrainedLanguage' -and $noFile -match '(?m)^rise\.firstboot=timeout' -and $noFile -match '(?m)^rise\.error=FirstStartNotDone' -and $noFile -match '(?m)^exit=1') `
-            -Message "zonder uitkomst van de eerste start: timeout, FirstStartNotDone, exitcode 1 ($noFile)"
+        Assert-True -Condition ($noFile -match '(?m)^mode=ConstrainedLanguage' -and $noFile -match '(?m)^rise\.langmode=ConstrainedLanguage' -and $noFile -match '(?m)^rise\.firstboot=timeout' -and $noFile -match '(?m)^rise\.error=FirstStartNotDone' -and $noFile -match '(?m)^exit=1') `
+            -Message "zonder uitkomst van de eerste start: timeout, FirstStartNotDone, exitcode 1, en de taalmodus staat in de uitvoer ($noFile)"
         Assert-True -Condition ($noFile -notmatch 'language mode|Cannot invoke method|Cannot create type|not supported') -Message 'geen klacht van Constrained Language Mode'
         [System.IO.File]::WriteAllText((Join-Path $root 'state\first-boot.json'), '{"result":"failed"}', $script:Utf8)
         $failedFirst = & $run $root 1

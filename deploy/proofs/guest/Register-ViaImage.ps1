@@ -36,6 +36,9 @@ function Write-Fact {
     Write-Output ('rise.' + $Name + '=' + $Value)
 }
 
+# The language mode that this Run Command got: FullLanguage, or ConstrainedLanguage under an enforced allow list.
+Write-Fact 'langmode' $ExecutionContext.SessionState.LanguageMode
+
 $failed = $false
 try {
     if (-not (Test-Path -LiteralPath $RiseRoot)) {
