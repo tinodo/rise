@@ -327,7 +327,7 @@ function global:az {
                 & $send @{ properties = @{ provisioningState = $state } }
                 return
             }
-            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-ci$') {
+            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-ci(-[a-z0-9-]+)?$') {
                 $vm = $Matches['vm']
                 $item = Get-AvdFakeVm -Name $vm
                 $item.VmId = $Matches['vmid']
@@ -378,7 +378,7 @@ function global:az {
                 & $send @{ properties = @{ instanceView = @{ executionState = 'Succeeded'; exitCode = 0; output = $output } } }
                 return
             }
-            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-check$') {
+            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-(check|lang)$') {
                 $vm = $Matches['vm']
                 $item = Get-AvdFakeVm -Name $vm
                 $item.VmId = $Matches['vmid']
@@ -926,9 +926,9 @@ Invoke-RiseTest -Name 'AVD: de hele keten slaagt, het token komt nooit in de uit
         -Message 'geen ruwe uitvoer van Azure of van de VM en geen ID in het log'
     $runCommandBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-agent' -and $_.Method -eq 'put' })
     Assert-Equal 3 $runCommandBodies.Count 'een run command voor de agent per host'
-    $checkBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-check' -and $_.Method -eq 'put' -and $_.Json -notmatch 'clmthis' })
+    $checkBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-check' -and $_.Method -eq 'put' })
     Assert-Equal 3 $checkBodies.Count 'een run command voor de meting per host'
-    Assert-Equal 3 @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-check' -and $_.Method -eq 'put' -and $_.Json -match 'clmthis' }).Count 'en een voor de meting van de taalmodus per host'
+    Assert-Equal 3 @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-lang' -and $_.Method -eq 'put' -and $_.Json -match 'clmthis' }).Count 'en een voor de meting van de taalmodus per host, onder een eigen naam (een run command dat net is verwijderd, wordt op de achtergrond verwijderd)'
     foreach ($bodyItem in $checkBodies) {
         Assert-True -Condition ($bodyItem.Json -notlike "*$script:Token*" -and $bodyItem.Json -notmatch 'protectedParameters|RegistrationToken') `
             -Message 'het run command van de meting heeft geen token en geen beschermde parameter'
@@ -1586,8 +1586,9 @@ Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het scri
             -and $markdown -match 'powershell\.exe -File C:\\RISE\\probe\.ps1: exit1-out0-err334 \(eerste foutregel C--RISE-probe\.ps1---Cannot-dot-source-this-command-beca\); de probe met de call-operator: exit0-out480-err0') `
         -Message 'de samenvatting toont wat PowerShell in de VM toestaat en weigert, en wat -File en de call-operator met de probe deden'
     $checkBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-check' -and $_.Method -eq 'put' })
-    Assert-True -Condition (@($checkBodies | Where-Object { $_.Json -match 'clmreduced' -and $_.Json -match 'WaitForExit' }).Count -ge 2 -and @($checkBodies | Where-Object { $_.Json -match 'clmthis' }).Count -eq 2) `
-        -Message 'de meting na de herstart bevat het deel voor een beperkte taalmodus voor het deel met .NET, en de taalmeting is een eigen Run Command per host'
+    Assert-True -Condition (@($checkBodies | Where-Object { $_.Json -match 'clmreduced' -and $_.Json -match 'WaitForExit' }).Count -ge 2 -and @($checkBodies | Where-Object { $_.Json -match 'clmthis' }).Count -eq 0 `
+            -and @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-lang' -and $_.Method -eq 'put' -and $_.Json -match 'clmthis' }).Count -eq 2) `
+        -Message 'de meting na de herstart bevat het deel voor een beperkte taalmodus voor het deel met .NET, en de taalmeting is een eigen Run Command per host onder een eigen naam'
     $scriptRun = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall script
     Assert-True -Condition ($scriptRun.State.Passed -and ((Format-ProofAvdLines -Avd $scriptRun.State) -join "`n") -match 'geinstalleerd door het eigen script van de proef') `
         -Message 'met -AgentInstall script blijft het eigen script van de proef en de samenvatting zegt dat'
@@ -1683,7 +1684,10 @@ Invoke-RiseTest -Name 'AVD: de gebeurtenissen van Code Integrity komen in stukke
         'ci-put:', 'ci-delete:', 'rc-put:', 'rc-delete:', 'token-delete', 'restart:', 'check-put:', 'drain:', 'session-list',
         'ci-put:', 'ci-export:', 'ci-delete:', 'ci-chunk:', 'ci-chunk:'
     ) -Message 'het logboek wordt eerst groter gezet, voor de registratie; de gebeurtenissen worden na de eindcontrole opgehaald'
-    $ciBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-ci' -and $_.Method -eq 'put' })
+    $ciBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-ci-*' -and $_.Method -eq 'put' })
+    Assert-Equal 0 @($ciBodies | Group-Object -Property Path | Where-Object { $_.Count -gt 1 }).Count 'elke aanroep heeft een eigen naam: een run command dat net is verwijderd, wordt op de achtergrond verwijderd en een nieuw onder dezelfde naam kan dan mislukken'
+    Assert-True -Condition (@($ciBodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-ci-log' }).Count -eq 1 -and @($ciBodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-ci-export' }).Count -eq 1 -and @($ciBodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-ci-c0-a1' }).Count -eq 1) `
+        -Message 'de namen zijn log, export en per stuk en poging een eigen naam'
     Assert-True -Condition ($ciBodies[0].Json -match 'wevtutil' -and $ciBodies[0].Json -match '67108864') -Message 'de eerste aanroep zet het logboek op 64 MB'
     Assert-True -Condition ($ciBodies[1].Json -match 'rise-ci-avd\.xml' -and $ciBodies[1].Json -match 'RISE-EVIDENCE' -and $ciBodies[1].Json -match 'RiseEvidenceSource') `
         -Message 'de export is het filter van de proef gevolgd door het script van het image'
