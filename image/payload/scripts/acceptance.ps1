@@ -6,7 +6,9 @@
 # de strategie StartProcess van Prepare-Capture.ps1). Een taak onder een nieuw lokaal account startte op een kale Azure-VM met Windows 11 nooit een proces.
 # De service Secondary Logon blijft uit (geen runas en geen runAsUser). De uitkomst komt uit de afsluitcode van het proces EN uit de logboeken van Windows
 # (App Control 3076/3077, AppLocker 8002/8003/8004/8005/8006/8007/8028/8029, Defender 1121/1122, Security 5157).
-# De launcher heeft Add-Type nodig (volle taalmodus, DLL toegestaan). Onder een gehandhaafde applicatiecontrole stopt het script voor er iets is
+# De launcher heeft Add-Type nodig (volle taalmodus, DLL toegestaan) of, als Add-Type niet kan, de hulp-exe C:\RISE\bin\RiseLaunchHelper.exe (op hash op de toegestane lijst; zie RiseLaunch.psm1 en
+# Build-LaunchHelper.ps1). -Launcher kiest de route: auto (de standaard: Add-Type, anders de exe), native (alleen Add-Type) of helper (alleen de exe, om hem ook in een auditronde te meten);
+# de regel launcher in het logboek noemt de gekozen route. Kan geen van beide, dan stopt het script voor er iets is
 # gewijzigd met de voorbereidingscode launcher-unavailable. Een mislukte start geeft ook een eigen code (batch-logon-denied, logon-failed,
 # launch-failed, profile-missing) en in het resultaat een korte diagnose (veld diagnose: de aanmeldtypen, het profiel, de Win32-foutcode; nooit het wachtwoord).
 # Naast de aanvallen draaien positieve controles (ctl-shell, ctl-apps, ctl-edge: programma's die de student JUIST moet kunnen starten) en informatieve controles
@@ -38,6 +40,7 @@ param(
     [string] $Root = 'C:\RISE',
     [string] $LibPath,
     [int] $AttemptSeconds = 20,
+    [ValidateSet('auto', 'native', 'helper')][string] $Launcher = 'auto',
     [switch] $Canary,
     [ValidateRange(1, 30)][int] $MaxMinutes = 6,
     [ValidateRange(5, 120)][int] $IntervalSeconds = 25,
@@ -204,7 +207,7 @@ function Get-AcceptanceProviders {
     # handvat, ontlaadt het profiel en sluit het token.
     $p['LauncherCheck'] = {
         if ($script:LaunchModuleError) { return [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = $script:LaunchModuleError } }
-        return (Test-RiseLauncherAvailable)
+        return (Test-RiseLauncherAvailable -Mode $Launcher)
     }
     $p['LaunchProcess'] = {
         param($LaunchName, $Program, $Arguments, $User, $Password)

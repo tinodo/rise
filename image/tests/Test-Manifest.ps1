@@ -42,6 +42,8 @@ function New-FakeRepository {
     Write-RepoFile $Root 'image/payload/scripts/notitie.txt' "geen script`n"
     Write-RepoFile $Root 'image/payload/scripts/lib/RiseVm.psm1' "vm`n"
     Write-RepoFile $Root 'image/payload/scripts/lib/RisePolicy.psm1' "policy`n"
+    Write-RepoFile $Root 'image/payload/src/RiseLaunchHelper.cs' "class H {}`n"
+    Write-RepoFile $Root 'image/payload/src/notitie.txt' "geen bron`n"
     Write-RepoFile $Root 'image/payload/shell/Program.cs' "class P {}`n"
     Write-RepoFile $Root 'image/payload/shell/Ui/Bar.cs' "class Bar {}`n"
     Write-RepoFile $Root 'image/policy/applocker/base.xml' "<a/>`n"
@@ -72,6 +74,7 @@ Invoke-ImageTest -Name 'Manifest: de bestanden komen op de doelpaden van image/R
             'image/payload/scripts/register-host.ps1 runtime' = 'C:\RISE\bin\register-host.ps1'
             'image/payload/scripts/lib/RiseVm.psm1 runtime' = 'C:\RISE\bin\lib\RiseVm.psm1'
             'image/payload/scripts/lib/RisePolicy.psm1 runtime' = 'C:\RISE\bin\lib\RisePolicy.psm1'
+            'image/payload/src/RiseLaunchHelper.cs runtime' = 'C:\RISE\bin\src\RiseLaunchHelper.cs'
             'image/payload/shell/Program.cs build' = 'C:\RISE-build\shell\Program.cs'
             'image/payload/shell/Ui/Bar.cs build' = 'C:\RISE-build\shell\Ui\Bar.cs'
             'image/policy/applocker/base.xml build' = 'C:\RISE-build\policy\applocker\base.xml'
@@ -91,6 +94,7 @@ Invoke-ImageTest -Name 'Manifest: de bestanden komen op de doelpaden van image/R
         }
         $sources = @($manifest.Files | ForEach-Object { $_.source })
         Assert-True ($sources -notcontains 'image/payload/scripts/notitie.txt') 'alleen scripts uit scripts\'
+        Assert-True ($sources -notcontains 'image/payload/src/notitie.txt') 'van src alleen de bronbestanden (.cs) van de hulp-exe'
         Assert-True ($sources -notcontains 'image/policy/public-guids.txt') 'van het beleid alleen .json, .xml en de modules'
         Assert-True ($sources -notcontains 'image/policy/appcontrol/README.md') 'uitleg blijft erbuiten'
         Assert-True ($sources -notcontains 'image/build/vm/Install-Payload.ps1') 'Install-Payload.ps1 komt via een eigen stap'
@@ -259,7 +263,7 @@ Invoke-ImageTest -Name 'Manifest: het script schrijft het bestand en meldt aanta
         Assert-True (-not ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB)) 'geen BOM'
         $hash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant()
         Assert-True ((@($line) -join ' ') -match "sha256 $hash") 'de gemelde SHA-256 is die van het bestand'
-        Assert-True ((@($line) -join ' ') -match 'Manifest: 16 bestanden') 'het aantal bestanden'
+        Assert-True ((@($line) -join ' ') -match 'Manifest: 17 bestanden') 'het aantal bestanden'
         $expected = (New-ImageManifest -RepositoryRoot $root -CommitSha $sha -Packs @('rise-one') -GeneratedUtc $time).Json
         Assert-True ([Text.Encoding]::UTF8.GetString($bytes) -ceq $expected) 'dezelfde inhoud als de functie'
         $none = Invoke-ChildPwsh -Arguments @('-File', $scriptPath, '-RepositoryRoot', $root)

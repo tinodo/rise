@@ -1,10 +1,11 @@
-# De stappen na de pakketten: shell, policy, firstboot, lockdown
+# De stappen na de pakketten: shell, launchhelper, policy, firstboot, lockdown
 
-Deze map heeft de scripts die op de build-VM draaien. `Install-Payload.ps1`, `Install-Packs.ps1` en `Inventory.ps1` horen bij de bouwketen (zie `image/build/README.md`). De vier scripts hieronder zijn de stappen die volgen op de pakketten, in deze volgorde (`image/build/post-pack-steps.json`):
+Deze map heeft de scripts die op de build-VM draaien. `Install-Payload.ps1`, `Install-Packs.ps1` en `Inventory.ps1` horen bij de bouwketen (zie `image/build/README.md`). De vijf scripts hieronder zijn de stappen die volgen op de pakketten, in deze volgorde (`image/build/post-pack-steps.json`):
 
 | Stap | Script | Wat |
 |---|---|---|
 | `shell` | `Build-Shell.ps1` | compileert de RISE-shell naar `C:\Program Files\RISE\Shell\RiseShell.exe` |
+| `launchhelper` | `Build-LaunchHelperStep.ps1` | roept `C:\RISE\bin\Build-LaunchHelper.ps1` aan dat de hulp-exe van de launcher compileert naar `C:\RISE\bin\RiseLaunchHelper.exe` (zie hieronder); voor `policy`, want dat zet de exe op hash op de toegestane lijst |
 | `policy` | `Build-Policy.ps1` | bouwt `C:\RISE\policy\` zoals de eerste start het verwacht |
 | `firstboot` | `Install-FirstBoot.ps1` | registreert de taak `RISE First Boot` |
 | `lockdown` | `Lockdown.ps1` | haalt apps weg, deinstalleert OneDrive, zet WebClient en enkele onderdelen uit, neemt iedereen behalve beheerders het recht af om af te sluiten, ruimt op, verwijdert `C:\RISE-build` en schrijft `C:\RISE\state\lockdown.json` (zie `image/policy/lockdown.md`) |
@@ -15,11 +16,15 @@ Alles is Windows PowerShell 5.1 en alleen ASCII. Zonder `-Apply` is elk script e
 
 Het sjabloon (`image/bicep/image-template.bicep`) maakt van elke stap twee Image Builder-stappen, zodat het script met `-Apply` draait: een stap `File` die het script met `sha256Checksum` op een vast pad zet (`C:\Windows\Temp\rise-step-<naam>.ps1`), en een stap `PowerShell` met `inline` die het met `-Apply` aanroept en de afsluitcode doorgeeft. Image Builder kent voor een stap met `scriptUri` geen argumenten, daarom werkt dit zo. Argumenten van een stap staan in `image/build/post-pack-steps.json` (`arguments`, bijvoorbeeld `AppControlMode` voor `policy`, uit de configuratie). De stap `install-payload-final` haalt vlak ervoor alles opnieuw op behalve `vm` en `packs`, zodat een pakket dat als beheerder draaide de bronnen niet kan hebben veranderd. Een test leidt uit het gebouwde sjabloon af dat elke stap `-Apply` heeft. Dit is nog niet in Azure gedraaid.
 
-De lockdown dekt zich daarnaast in: zonder `-Apply` en zonder `-Plan` voert `Lockdown.ps1` uit zodra `C:\RISE-build\policy\lockdown.json` bestaat en er geen `-DataPath` is. Voor `shell`, `policy` en `firstboot` geldt dat niet.
+De lockdown dekt zich daarnaast in: zonder `-Apply` en zonder `-Plan` voert `Lockdown.ps1` uit zodra `C:\RISE-build\policy\lockdown.json` bestaat en er geen `-DataPath` is. Voor `shell`, `launchhelper`, `policy` en `firstboot` geldt dat niet.
 
 ## Build-Shell.ps1
 
 `Build-Shell.ps1 [-Apply] [-BuildRoot C:\RISE-build] [-OutputDirectory <map>] [-PassThru]` roept `C:\RISE-build\shell\build-shell.ps1` aan (met `-Apply` en `-OutputDirectory` als die zijn opgegeven). Met `-Apply` schrijft het een regel `RiseShell.exe: <pad> sha256 <hash>` en controleert het dat het bestand bestaat en de hash een SHA-256 is. De stap schrijft alleen tekst naar de uitvoer: een object op de pijplijn kost de uitvoer van een Run Command (zie `ConvertTo-VmRunScript` in `image/build/VmBuild.Lib.ps1`). Met `-PassThru`, voor de tests, komt er ook een object met `Path` en `Sha256` terug. `Build-Policy.ps1` berekent de hash zelf opnieuw uit het bestand.
+
+## Build-LaunchHelperStep.ps1 en Build-LaunchHelper.ps1
+
+`Build-LaunchHelperStep.ps1 [-Apply] [-Root C:\RISE] [-BuilderPath <script>]` roept `C:\RISE\bin\Build-LaunchHelper.ps1` aan (met `-Root` en, als het `-Apply` heeft, `-Apply`), geeft de uitvoer en de afsluitcode door en meldt `input-missing` als dat script er niet staat (de payload zet het neer). Het echte werk staat in `image/payload/scripts/Build-LaunchHelper.ps1` (runtime, dus ook op een test-VM met de overlay te gebruiken): het schrijft de klassen van `RiseLaunch.psm1` (`Get-RiseLauncherSource`) naar `C:\RISE\bin\src\RiseStudentLaunch.generated.cs`, compileert die samen met `C:\RISE\bin\src\RiseLaunchHelper.cs` met `csc.exe` van .NET Framework 4 (`/target:winexe /optimize+ /platform:anycpu /warnaserror+`, C# 5) naar `C:\RISE\bin\RiseLaunchHelper.exe` en eindigt met `RiseLaunchHelper.exe: <pad> sha256 <hash>` en een regel `RISE-LAUNCHHELPER {"ok":true,"path":...,"sha256":...,"bytes":...,"selftest":...}` (of `{"ok":false,"reason":...}` en afsluitcode 1). Wat de exe doet en hoe de launcher hem gebruikt: `image/payload/README.md`, 'De hulp-exe voor de gehandhaafde ronde'. Elke bouw geeft een andere SHA-256 (`csc.exe` kent geen `/deterministic`), dus deze stap hoort voor `policy`.
 
 ## Build-Policy.ps1
 
@@ -40,6 +45,7 @@ Build-Policy.ps1 [-Apply] [-Root C:\RISE] [-BuildRoot C:\RISE-build] [-AppContro
 | `C:\RISE\bin\**`, `C:\RISE\probe.ps1`, `C:\RISE\bin\lib\*.psm1` | de RISE-scripts en -modules (class `runtime`, al neergezet). De modules `RiseVm.psm1` en `RisePolicy.psm1` komen uit `-LibPath` (standaard `C:\RISE\bin\lib`). |
 | `C:\RISE\packs\<pakket>\pack.json` | de beschrijving van elk pakket van de configuratie |
 | `C:\Program Files\RISE\Shell\RiseShell.exe` | de gecompileerde shell (stap `shell`) |
+| `C:\RISE\bin\RiseLaunchHelper.exe` | de hulp-exe van de launcher (stap `launchhelper`): op hash op de toegestane lijst en in `manifest.json`; zonder hem `helper-missing` |
 | `C:\Program Files\<pakketmap>` | de geïnstalleerde bestanden van elk pakket (`installDir` uit `pack.json`), voor de scan |
 
 ### De boom
@@ -120,14 +126,15 @@ De vorm die `Get-RiseManifestHash` in `RiseVm.psm1` leest, en die dit script sch
   "schemaVersion": 1,
   "files": [
     { "path": "C:\\Program Files\\RISE\\Shell\\RiseShell.exe", "sha256": "<64 kleine hexadecimale tekens>" },
+    { "path": "C:\\RISE\\bin\\RiseLaunchHelper.exe", "sha256": "..." },
     { "path": "C:\\RISE\\policy\\appcontrol\\base-allow.cip", "sha256": "..." }
   ]
 }
 ```
 
-- `path` is het pad op de VM, ook als de test `-Root` of `-ShellDirectory` heeft verlegd. De runtime herkent `RiseShell.exe` op de bestandsnaam; er staat precies een bestand met die naam in.
+- `path` is het pad op de VM, ook als de test `-Root` of `-ShellDirectory` heeft verlegd. De runtime herkent `RiseShell.exe` en `RiseLaunchHelper.exe` op de bestandsnaam; er staat precies een bestand met die naam in.
 - `sha256` is de SHA-256 van de bytes van het bestand (kleine letters).
-- De lijst heeft alles onder `C:\RISE\policy\` behalve `manifest.json` zelf, en de shell. Hij is gesorteerd op pad (zonder hoofdletters) en bevat geen tijd, zodat dezelfde invoer dezelfde bytes geeft.
+- De lijst heeft alles onder `C:\RISE\policy\` behalve `manifest.json` zelf, de shell en de hulp-exe van de launcher. Hij is gesorteerd op pad (zonder hoofdletters) en bevat geen tijd, zodat dezelfde invoer dezelfde bytes geeft.
 - Dit is niet het manifest van de bouwketen (`image/schemas/manifest.schema.json`). Dat noemt bestanden onder `C:\RISE` en `C:\RISE-build` en wordt aan het eind verwijderd.
 
 ### Foutcodes
@@ -140,8 +147,9 @@ De vorm die `Get-RiseManifestHash` in `RiseVm.psm1` leest, en die dit script sch
 | `pack-endpoints-no-program`, `pack-endpoint-protocol` | de firewallregels van een pakket zijn niet te maken |
 | `writable-folder-invalid`, `writable-folders-many` | de scan van de map Windows vond een map die niet als uitzondering kan, of meer dan 500 nieuwe |
 | `shell-missing` | `RiseShell.exe` ontbreekt (draai eerst `Build-Shell.ps1`) |
+| `helper-missing` | `C:\RISE\bin\RiseLaunchHelper.exe` ontbreekt (draai eerst de stap `launchhelper`) |
 | `platform-signers-unresolved` | een gehandhaafde bouw met onopgeloste platformonderdelen |
-| `mode-mismatch`, `cip-missing`, `policy-empty-<laag>`, `policy-unreadable-<laag>`, `manifest-shell` | het resultaat klopt niet na het schrijven |
+| `mode-mismatch`, `cip-missing`, `policy-empty-<laag>`, `policy-unreadable-<laag>`, `manifest-shell`, `manifest-helper` | het resultaat klopt niet na het schrijven |
 
 Fouten van de generators (bijvoorbeeld een aanvulling die de toets weigert, of een pakket met `comObjects`: de lijst met toegestane COM-objecten is leeg) komen als `FOUT: <tekst van de generator>`.
 
@@ -422,7 +430,7 @@ De configuratie komt niet vanzelf op de VM. `New-ImageManifest` neemt hem op als
 
 | Bestand | Wat |
 |---|---|
-| `image/tests/Test-BuildPolicy.vm.ps1` | `Build-Policy.ps1` met de echte generators en bronnen in een tijdelijke map, voor beide modi en voor de fouten; de firewallregels; de scan van de map Windows (met een nep-scan: een nieuwe map wordt een uitzondering, een gedekte map niet); het contract met `apply-profile.ps1` (plan-modus); de stappen na de pakketten (bestaan, ASCII, Windows PowerShell 5.1); `Build-Shell.ps1`, `Install-FirstBoot.ps1` en de weigering van `Lockdown.ps1` buiten een build-VM. ConfigCI is niet nodig: een nep-compiler en een nep-scan vervangen hem. De lockdown heeft eigen tests (`Test-Lockdown.vm.ps1`, `Test-LockdownData.ps1`, `live/Live-Lockdown-Inventory.vm.ps1`). |
+| `image/tests/Test-BuildPolicy.vm.ps1` | `Build-Policy.ps1` met de echte generators en bronnen in een tijdelijke map, voor beide modi en voor de fouten (ook `helper-missing`); de firewallregels; de scan van de map Windows (met een nep-scan: een nieuwe map wordt een uitzondering, een gedekte map niet); het contract met `apply-profile.ps1` (plan-modus); de stappen na de pakketten (volgorde, bestaan, ASCII, Windows PowerShell 5.1); `Build-Shell.ps1`, `Install-FirstBoot.ps1` en de weigering van `Lockdown.ps1` buiten een build-VM; de hash van de hulp-exe in `manifest.json`. ConfigCI is niet nodig: een nep-compiler en een nep-scan vervangen hem. `Test-RiseVmLaunchHelper.vm.ps1` test `Build-LaunchHelperStep.ps1` en `Build-LaunchHelper.ps1` met de echte `csc.exe`. De lockdown heeft eigen tests (`Test-Lockdown.vm.ps1`, `Test-LockdownData.ps1`, `live/Live-Lockdown-Inventory.vm.ps1`). |
 | `image/tests/Test-Manifest.ps1` | onder meer de regel voor `config.json` in het manifest |
 | `image/tests/Test-BuildVmUpdateWindows.vm.ps1` | `Update-Windows.ps1` met nepobjecten voor de Windows Update Agent, de diensten en het register: de uitvoer en de afsluitcode, de uitslag per update (ook `80240024`), de Store-autoupdate, de herstart, de limiet en de uitsluitingen, de fouten en de grens van 3500 bytes |
 | `image/tests/Test-BuildVmPrepareCapture.vm.ps1` | `Prepare-Capture.ps1` met een nepwereld (taak, account, profiel, register, logbestanden, klok) in een tijdelijke map: elke controle, de volgorde van de stappen, het wachtwoord (sterk, anders per run, nergens getoond), beide logontypen, de RDP-waarde, een sysprep dat nog draait (`sysprep-still-running`, niets gestopt), een resultaat dat niet 0 of niet te lezen is, de logboeken en de pakketten bij een fout, de eindcontrole, het profiel dat blijft staan (waarschuwing, of mislukking met `-RequireProfileRemoval`), de opruiming bij elke fout, de resultaatregel en de grens van 3500 bytes. Ook de diagnose van een openstaande herstart (CBS, Windows Update, `PendingFileRenameOperations`: kort, ASCII, zonder gebruikersnamen en ID's), de fase Mark (plan, schrijven, weigeren), de levenscyclus van de markering (Mark, herstart, Capture), het wachten tot de VM 120 seconden draait en tot `TiWorker.exe` stilstaat, het weghalen als laatste voor de start van sysprep, de eindcontrole (`build-marker-left`, `rise-state-left`) en de echte haken voor de markering en de opstarttijd. Ook de waarneming: de statusregel (formaat, elke 30 seconden, het statusbestand dat bij een succes weggaat en bij een mislukking blijft, bronnen die niet te lezen zijn), `-SysprepTimeoutSeconds`, de diagnose bij een mislukte wachttijd (processen, threads, sessies, profiel en de reden dat een logboek ontbreekt, ook een logboek dat sysprep vasthoudt; verzameld voor de opruiming; hoogstens 1800 tekens), de fase Diagnose (delen 1 tot 6: hoogstens 3300 bytes, ASCII, `<guid>` en `<sid>`, alleen lezen, een bron die ontbreekt of niet te lezen is) en het laboratorium (de weigeringen, de zeven strategieen, het meetscript als geldige PowerShell zonder geheim, geen wachtwoord in uitvoer of bestanden). Ook de vroege afbreking (de taak blijft op `Queued` tot de aanloop is verstreken: `sysprep-not-started`; een taakresultaat anders dan 0, `0x41301` en `0x41303` is direct `sysprep-failed` met het resultaat in hex), het logboek van de Taakplanner en de controle op aanmelden die tijdelijk aan gaan en in een `finally` terug (ook bij een fout), de aanmeldingsdiagnose (deel 6 en het blok in de uitvoer: zonder SID's en GUID's, binnen de grenzen, een bron die niet te lezen is), het RID-500-account op de SID (nooit op naam), de native hulpklasse (de lijst met providers, `Add-Type` alleen in `Initialize-RiseNative`, geen `CreateProcessWithLogonW`, `PSCredential` of `Start-Process -FilePath`), de strategie `StartProcess` met de nepprovider voor `LogonUser` en `CreateProcessAsUser` (het gebruikte logontype, het gestarte proces, alles gesloten voor het account verdwijnt, het starten dat mislukt met de volledige tekst), de LOGONPROBE (de drie logontypen met foutcode en duur, de rechten, een proef die niet kan, geen wachtwoord, de regel in deel 6, nooit bij een geslaagde Capture) en de weigering van de strategieen die alleen voor het lab zijn (`strategy-needs-lab`, `strategy-needs-capture-phase`). Ook de gewone Capture met de productieset (`Account`, `TaskS4U` en `StartProcess` zonder `-Lab`): alle productiecontroles, de markering, het tijdelijke account met een eigen wachtwoord, dezelfde wachtlus, de resultaatregel met de strategie, de opruimvolgorde zoals op Azure gemeten (het proces en het profiel sluiten, het profiel verwijderen in hoogstens drie pogingen, het account), elke mislukking met een code en de strategie, geen tweede strategie na een mislukking en de controle `native-hulpklasse` (een `Add-Type` dat faalt, wijzigt niets). Geen echte sysprep |

@@ -8,6 +8,8 @@
 #   C:\RISE\bin\** en C:\RISE\probe.ps1   de RISE-scripts en -modules (runtime, al neergezet)
 #   C:\RISE\packs\<pakket>\pack.json      de beschrijving van elk pakket van de configuratie
 #   C:\Program Files\RISE\Shell\RiseShell.exe   de gecompileerde shell (stap 'shell')
+#   C:\RISE\bin\RiseLaunchHelper.exe     de hulp-exe van de launcher (stap 'launchhelper'); hij staat op hash op de toegestane lijst
+#                                        en zijn hash staat in manifest.json (elke bouw geeft een andere hash: draai deze stap na 'launchhelper')
 # Uitvoer: C:\RISE\policy\ (zie image/build/vm/README.md voor de boom en de vorm van manifest.json).
 # -Root en -BuildRoot verleggen de twee mappen, -ShellDirectory de map van de shell, -LibPath de modules van de
 # runtime. -Compiler, -Scanner, -FolderScanner en -LogResizer zijn haken voor tests: ze vervangen ConvertFrom-CIPolicy, de scan van
@@ -384,6 +386,9 @@ function Invoke-BuildPolicy {
     if (-not (Test-Path -LiteralPath (Join-Path $rootFull 'bin') -PathType Container)) { throw ('input-missing: ' + (Join-Path $rootFull 'bin')) }
     $shellExe = Join-Path $shellFull 'RiseShell.exe'
     if (-not (Test-Path -LiteralPath $shellExe -PathType Leaf)) { throw ('shell-missing: ' + $shellExe + ' ontbreekt. Draai eerst de stap shell (Build-Shell.ps1).') }
+    # De hulp-exe van de launcher (RiseLaunchHelper.exe, stap launchhelper): onder een gehandhaafde toegestane lijst werkt Add-Type niet en start SYSTEM de student via deze exe.
+    $helperExe = Join-Path $rootFull 'bin\RiseLaunchHelper.exe'
+    if (-not (Test-Path -LiteralPath $helperExe -PathType Leaf)) { throw ('helper-missing: ' + $helperExe + ' ontbreekt. Draai eerst de stap launchhelper (Build-LaunchHelperStep.ps1 of C:\RISE\bin\Build-LaunchHelper.ps1).') }
 
     foreach ($moduleFile in @((Join-Path $LibPath 'RiseVm.psm1'), (Join-Path $LibPath 'RisePolicy.psm1'), (Join-Path $sourceRoot 'appcontrol\RiseAppControlPolicy.psm1'))) {
         Import-Module -Name $moduleFile -Force -Global -DisableNameChecking -ErrorAction Stop
@@ -412,9 +417,10 @@ function Invoke-BuildPolicy {
     }
     [void] $riseFiles.Add((Join-Path $rootFull 'probe.ps1'))
     [void] $riseFiles.Add($shellExe)
+    [void] $riseFiles.Add($helperExe)
     $sortedRise = $riseFiles.ToArray()
     [System.Array]::Sort($sortedRise, [System.StringComparer]::OrdinalIgnoreCase)
-    Write-Line ('- RISE-bestanden op hash: ' + $sortedRise.Count + ' (scripts, modules, probe.ps1 en RiseShell.exe)')
+    Write-Line ('- RISE-bestanden op hash: ' + $sortedRise.Count + ' (scripts, modules, probe.ps1, RiseShell.exe en RiseLaunchHelper.exe)')
 
     # 4. De ondertekenaars van de platformonderdelen: een gehandhaafde toegestane lijst weigert ze onopgelost
     $signers = @(Get-RiseAppControlPlatformSigners -Path (Join-Path $sourceRoot 'appcontrol\platform-signers.json'))
@@ -531,6 +537,8 @@ function Invoke-BuildPolicy {
     }
     $shellSha = Get-Sha256 -Path $shellExe
     [void] $entries.Add([pscustomobject]@{ Path = 'C:\Program Files\RISE\Shell\RiseShell.exe'; Sha256 = $shellSha })
+    $helperSha = Get-Sha256 -Path $helperExe
+    [void] $entries.Add([pscustomobject]@{ Path = 'C:\RISE\bin\RiseLaunchHelper.exe'; Sha256 = $helperSha })
     $sortedEntries = @($entries | Sort-Object -Property @{ Expression = { $_.Path.ToLowerInvariant() } })
     $manifestFiles = @()
     foreach ($entry in $sortedEntries) { $manifestFiles += , ([ordered]@{ path = $entry.Path; sha256 = $entry.Sha256 }) }
@@ -548,7 +556,9 @@ function Invoke-BuildPolicy {
     }
     $recorded = Get-RiseManifestHash -FileName 'RiseShell.exe' -Path (Join-Path $policyRoot 'manifest.json')
     if ($recorded -cne $shellSha) { throw 'manifest-shell: de hash van RiseShell.exe in manifest.json is niet te lezen.' }
-    Write-Line ('- manifest.json: ' + $manifestFiles.Count + ' bestanden; RiseShell.exe ' + $shellSha.Substring(0, 12))
+    $recordedHelper = Get-RiseManifestHash -FileName 'RiseLaunchHelper.exe' -Path (Join-Path $policyRoot 'manifest.json')
+    if ($recordedHelper -cne $helperSha) { throw 'manifest-helper: de hash van RiseLaunchHelper.exe in manifest.json is niet te lezen.' }
+    Write-Line ('- manifest.json: ' + $manifestFiles.Count + ' bestanden; RiseShell.exe ' + $shellSha.Substring(0, 12) + ', RiseLaunchHelper.exe ' + $helperSha.Substring(0, 12))
 
     # 11. Het logboek van Code Integrity op 64 MB. De standaardgrootte (1 MB) loopt in een auditronde of een gehandhaafde ronde vol en overschrijft dan
     # de oudste gebeurtenissen (3076, 3077 en 3089): het bewijs van wat het beleid blokkeerde of zou blokkeren. De instelling staat in het register van

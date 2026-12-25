@@ -121,13 +121,16 @@ Invoke-ImageTest -Name 'Build-Policy -Apply (audit): de boom van het runtime-con
             $byPath[[string] $entry.path] = [string] $entry.sha256
         }
         Assert-Equal $shellSha $byPath['C:\Program Files\RISE\Shell\RiseShell.exe'] 'het pad van de shell is het pad op de VM'
+        $helperSha = (Get-FileHash -LiteralPath (Join-Path $environment.Root 'bin\RiseLaunchHelper.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+        Assert-Equal $helperSha $byPath['C:\RISE\bin\RiseLaunchHelper.exe'] 'de hulp-exe van de launcher staat op zijn pad op de VM met zijn SHA-256'
+        Assert-Equal $helperSha (Get-RiseManifestHash -FileName 'RiseLaunchHelper.exe' -Path $manifestPath) 'de runtime leest de hash van RiseLaunchHelper.exe uit manifest.json'
         foreach ($file in @(Get-ChildItem -LiteralPath $policy -Recurse -File)) {
             if ($file.Name -eq 'manifest.json') { continue }
             $logical = 'C:\RISE' + $file.FullName.Substring($environment.Root.Length)
             Assert-True ($byPath.ContainsKey($logical)) "het manifest noemt $logical"
             Assert-Equal (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() $byPath[$logical] "sha256 van $logical"
         }
-        Assert-Equal ($expectedFiles.Count) $manifest.files.Count 'het manifest noemt de acht bestanden en de shell (zonder zichzelf)'
+        Assert-Equal ($expectedFiles.Count + 1) $manifest.files.Count 'het manifest noemt de bestanden van policy\ (zonder zichzelf), de shell en de hulp-exe'
         $paths = @($manifest.files | ForEach-Object { ([string] $_.path).ToLowerInvariant() })
         $sorted = @($paths | Sort-Object)
         Assert-Equal ($sorted -join '|') ($paths -join '|') 'het manifest is gesorteerd'
@@ -484,6 +487,7 @@ Invoke-ImageTest -Name 'Build-Policy: elke fout stopt met afsluitcode 1 en een k
         @{ Name = 'pack.json ontbreekt'; Pattern = 'pack-missing'; Prepare = { param($e) Remove-Item -LiteralPath (Join-Path $e.Root 'packs\rise-testapp\pack.json') } }
         @{ Name = 'pack.json is ongeldig (installDir buiten Program Files)'; Pattern = 'pack-invalid'; Prepare = { param($e) $p = Join-Path $e.Root 'packs\rise-testapp\pack.json'; [System.IO.File]::WriteAllText($p, ([System.IO.File]::ReadAllText($p).Replace('C:\\Program Files\\RISE Testapp', 'C:\\Temp\\Testapp'))) } }
         @{ Name = 'de shell ontbreekt'; Pattern = 'shell-missing'; Prepare = { param($e) Remove-Item -LiteralPath $e.ShellExe } }
+        @{ Name = 'de hulp-exe van de launcher ontbreekt'; Pattern = 'helper-missing'; Prepare = { param($e) Remove-Item -LiteralPath (Join-Path $e.Root 'bin\RiseLaunchHelper.exe') } }
         @{ Name = 'een bron ontbreekt'; Pattern = 'input-missing'; Prepare = { param($e) Remove-Item -LiteralPath (Join-Path $e.BuildRoot 'policy\appcontrol\block-list.json') } }
         @{ Name = 'een module van de runtime ontbreekt'; Pattern = 'input-missing'; Prepare = { param($e) Remove-Item -LiteralPath (Join-Path $e.Lib 'RisePolicy.psm1') } }
         @{ Name = 'eindpunten zonder programma om aan te binden'; Pattern = 'pack-endpoints-no-program'; Prepare = { param($e) [System.IO.File]::WriteAllText((Join-Path $e.Root 'packs\rise-testapp\pack.json'), $packWithEndpoints.Replace('"path":"testapp.exe"', '"path":"start.bat"').Replace('"children":[{"path":"helper\\testhelper.exe","reason":"De testapplicatie start dit hulpprogramma zelf."}]', '"children":[]')) } }
@@ -565,10 +569,10 @@ Invoke-ImageTest -Name 'Contract: apply-profile.ps1 in plan-modus leest de boom 
     }
 }
 
-Invoke-ImageTest -Name 'Stappen na de pakketten: shell, policy, firstboot, lockdown; elk bestand bestaat, is ASCII en Windows PowerShell 5.1' -Action {
+Invoke-ImageTest -Name 'Stappen na de pakketten: shell, launchhelper, policy, firstboot, lockdown; elk bestand bestaat, is ASCII en Windows PowerShell 5.1' -Action {
     $document = Read-Json (Join-Path $imageRoot 'build\post-pack-steps.json')
     Assert-Equal 1 $document.schemaVersion 'schemaVersion 1'
-    Assert-Equal 'shell,policy,firstboot,lockdown' (@($document.steps | ForEach-Object { $_.name }) -join ',') 'de volgorde'
+    Assert-Equal 'shell,launchhelper,policy,firstboot,lockdown' (@($document.steps | ForEach-Object { $_.name }) -join ',') 'de volgorde: de hulp-exe staat na de shell en voor het beleid (dat zijn hash opneemt)'
     foreach ($step in $document.steps) {
         Assert-True ([string] $step.name -cmatch '\A[a-z0-9][a-z0-9-]{0,62}\z') "naam van stap $($step.name)"
         Assert-True ([string] $step.path -cmatch '\Aimage/[A-Za-z0-9._/-]+\.ps1\z') "pad van stap $($step.name)"

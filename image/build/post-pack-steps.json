@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "steps": [
     { "name": "shell", "path": "image/build/vm/Build-Shell.ps1" },
+    { "name": "launchhelper", "path": "image/build/vm/Build-LaunchHelperStep.ps1" },
     {
       "name": "policy",
       "path": "image/build/vm/Build-Policy.ps1",
