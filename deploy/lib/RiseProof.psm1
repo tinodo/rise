@@ -944,6 +944,14 @@ function Format-ProofAvdLines {
             'Onder ConstrainedLanguage beperkt een gehandhaafde lijst van App Control de scripts die de proef in de VM draait.')
     }
     $phases = Get-ProofValue -InputObject $Avd -Name 'Phases'
+    $gateMode = [string] (Get-ProofValue -InputObject $Avd -Name 'RestartGate' -Default 'none')
+    $lines.Add(
+        $(if ($gateMode -eq 'healthy') {
+            '- Herstartpoort aan: voor de herstart wachtte de proef tot de AVD-dienst de controle van de URL''s van de agent als geslaagd meldde, of tot 150 seconden voorbij waren, en hoogstens vier minuten.'
+        }
+        else {
+            '- Herstartpoort uit: de proef herstartte direct nadat de hosts zich hadden geregistreerd.'
+        }))
     if ($null -ne $phases -and @($phases.Keys).Count -gt 0) {
         $parts = foreach ($key in @($phases.Keys)) {
             '{0} {1}' -f $key, (Format-ProofSeconds -Seconds $phases[$key])
@@ -1179,6 +1187,30 @@ function Format-ProofAvdLines {
                 $parts.Add($diagnosis)
             }
             $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $($parts -join '; ').")
+        }
+        $lines.Add('')
+    }
+    $gateHosts = @($hosts | Where-Object {
+        $null -ne (Get-ProofValue -InputObject $_ -Name 'GateSeconds') -or
+        [string] (Get-ProofValue -InputObject $_ -Name 'Checks' -Default '')
+    })
+    if ($gateHosts.Count -gt 0) {
+        $lines.Add('Wachten voor de herstart (seconden vanaf het einde van de registratie van alle hosts), met alle controles die de AVD-dienst op dat moment per host opsomde (ok = geslaagd, fail = mislukt, unk = onbekend):')
+        $lines.Add('')
+        foreach ($item in $gateHosts) {
+            $waited = Get-ProofValue -InputObject $item -Name 'GateSeconds'
+            $reason = $(if ($null -eq $waited) {
+                'geen rustige, gezonde staat bereikt: de herstart ging toch door'
+            }
+            elseif ([bool] (Get-ProofValue -InputObject $item -Name 'GateCheck' -Default $false)) {
+                'de controle van de URL''s stond als geslaagd in de lijst'
+            }
+            else {
+                'de controle van de URL''s stond niet als geslaagd in de lijst: de minimumtijd verstreek'
+            })
+            $checkText = [string] (Get-ProofValue -InputObject $item -Name 'Checks' -Default '')
+            $lines.Add(
+                "- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $(Format-ProofSeconds -Seconds $waited) s, $reason; controles: $(if ($checkText) { $checkText } else { 'geen opgesomd' }).")
         }
         $lines.Add('')
     }

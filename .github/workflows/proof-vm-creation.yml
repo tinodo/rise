@@ -81,6 +81,14 @@ on:
         required: true
         default: false
         type: boolean
+      restart_gate:
+        description: 'Met avd: healthy wacht voor de herstart tot de AVD-dienst de controle van de URL''s van de agent als geslaagd meldt, of tot 150 seconden voorbij zijn (hoogstens vier minuten); een herstart tijdens die eerste controle breekt haar af (fout 1223) en de dienst houdt dat resultaat meer dan tien minuten vast. none herstart direct na de registratie, zoals de proef eerder deed.'
+        required: true
+        default: healthy
+        type: choice
+        options:
+          - healthy
+          - none
 
 permissions:
   contents: read
@@ -225,6 +233,7 @@ jobs:
           RISE_PROOF_RISE_PROFILE: ${{ inputs.rise_profile }}
           RISE_PROOF_AGENT_INSTALL: ${{ inputs.agent_install }}
           RISE_PROOF_CI_SIGNERS: ${{ inputs.ci_signers }}
+          RISE_PROOF_RESTART_GATE: ${{ inputs.restart_gate }}
         run: |
           ./deploy/proofs/Invoke-VmCreationProof.ps1 `
             -RequiredVms ([int] $env:RISE_PROOF_REQUIRED_VMS) `
@@ -237,6 +246,7 @@ jobs:
             -AvdRegion $env:RISE_PROOF_AVD_REGION `
             -RiseProfile:([bool]::Parse($env:RISE_PROOF_RISE_PROFILE)) `
             -AgentInstall $env:RISE_PROOF_AGENT_INSTALL `
+            -RestartGate $env:RISE_PROOF_RESTART_GATE `
             -CiSigners:([bool]::Parse($env:RISE_PROOF_CI_SIGNERS))
 
       # Een tweede aanmelding: de OIDC-sessie van de eerste duurt ongeveer een uur, en de proef kan

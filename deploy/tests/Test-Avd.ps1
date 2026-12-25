@@ -59,6 +59,9 @@ function Reset-AvdFake {
             ConstrainedHosts = @()
             RecoverAfterService = @()
             StaleCheck = @()
+            UrlsCheckLate = @()
+            UrlsCheckUnlisted = @()
+            GateBlocked = @()
             RecoverAfterVm = @()
             EventsFail = @()
             AppLockerFail = @()
@@ -92,6 +95,7 @@ function Get-AvdFakeVm {
             CiPolls = 0
             CiBadDone = $false
             RestartCount = 0
+            ListingsAtRestart = [System.Collections.Generic.List[int]]::new()
             ServiceFixed = $false
             EventsPolls = 0
             LockerPolls = 0
@@ -237,6 +241,7 @@ function global:az {
             $item = Get-AvdFakeVm -Name $vm
             $item.Restarted = [datetime]::UtcNow
             $item.RestartCount++
+            $item.ListingsAtRestart.Add($item.Listings)
             $item.ListsAfterRestart = 0
             return
         }
@@ -645,6 +650,16 @@ function global:az {
                         $status = 'Unavailable'
                         $checks = @(@{ healthCheckName = 'UrlsAccessibleCheck'; healthCheckResult = 'HealthCheckFailed' })
                     }
+                    # The AVD service lists the check of the URLs late, or never, for a host that has not been restarted yet.
+                    if ($null -eq $item.Restarted -and
+                        ($vm -in @($fake.Scenario.UrlsCheckUnlisted) -or ($vm -in @($fake.Scenario.UrlsCheckLate) -and $item.Listings -lt 5))) {
+                        $checks = @(@{ healthCheckName = 'DomainJoinedCheck'; healthCheckResult = 'HealthCheckSucceeded' })
+                    }
+                    # A host that is registered and then gets a failed check before the restart: the gate can never settle.
+                    if ($null -eq $item.Restarted -and $item.Listings -ge 3 -and $vm -in @($fake.Scenario.GateBlocked)) {
+                        $status = 'NeedsAssistance'
+                        $checks = @(@{ healthCheckName = 'UrlsAccessibleCheck'; healthCheckResult = 'HealthCheckFailed' })
+                    }
                     $heartbeat = [datetime]::UtcNow
                     if ($null -ne $item.Restarted) {
                         $item.ListsAfterRestart++
@@ -775,6 +790,11 @@ function Invoke-AvdFakeRun {
 
         [string] $AgentInstall = 'script',
 
+        [ValidateSet('healthy', 'none')]
+        [string] $RestartGate = 'healthy',
+
+        [double] $BudgetScale = 0.002,
+
         [switch] $CollectCiSigners
     )
 
@@ -806,9 +826,10 @@ function Invoke-AvdFakeRun {
         -DeadlineUtc ([datetime]::UtcNow.AddMinutes($DeadlineMinutes)) `
         -GroupsToDelete $groups `
         -PollSeconds 0 `
-        -BudgetScale 0.002 `
+        -BudgetScale $BudgetScale `
         -RiseProfileId $RiseProfileId `
         -AgentInstall $AgentInstall `
+        -RestartGate $RestartGate `
         -CollectCiSigners:$CollectCiSigners *>&1)
     $isState = { $null -ne $_.PSObject.Properties['Verdict'] -and $null -ne $_.PSObject.Properties['Hosts'] }
     $state = @($everything | Where-Object $isState)[0]
@@ -1000,8 +1021,90 @@ Invoke-RiseTest -Name 'AVD: session hosts worden gekoppeld op resource-ID of com
     Assert-Equal '/x/1' $states[0].Id 'het ID van de session host'
     Assert-True -Condition ($states[1].Found -and $states[1].Status -eq 'onbekend' -and $null -eq $states[1].Heartbeat) `
         -Message 'gekoppeld op computernaam; een vreemde status en een vreemde datum worden onschadelijk'
+    Assert-Equal 'DomainJoinedCheck=ok,UrlsAccessibleCheck=fail' $states[0].Checks `
+        'alle controles die de dienst opsomt, met hun uitkomst; een naam met vreemde tekens telt niet'
+    Assert-True -Condition (-not $states[0].UrlsCheckOk -and -not $states[1].UrlsCheckOk -and -not $states[2].UrlsCheckOk -and $states[1].Checks -eq '') `
+        -Message 'de controle van de URL''s is nergens geslaagd en een host zonder lijst heeft een lege lijst'
     Assert-True -Condition (-not $states[2].Found) -Message 'een host zonder session host is niet gevonden'
     Assert-Equal 0 @(Get-ProofAvdHostStates -SessionHosts @() -Hosts @()).Count 'niets in, niets uit'
+}
+
+Invoke-RiseTest -Name 'AVD: een host is klaar voor de herstart als hij Available is zonder mislukte controle en de controle van de URL''s geslaagd is, of als de minimumtijd voorbij is' -Action {
+    $listed = [pscustomobject]@{ Found = $true; Status = 'Available'; FailedChecks = @(); UrlsCheckOk = $true }
+    $unlisted = [pscustomobject]@{ Found = $true; Status = 'Available'; FailedChecks = @(); UrlsCheckOk = $false }
+    $cases = @(
+        @{ Why = 'Available, controle van de URL''s geslaagd'; State = $listed; Waited = 0; Expected = $true },
+        @{ Why = 'Available, controle niet in de lijst, minimumtijd nog niet voorbij'; State = $unlisted; Waited = 149; Expected = $false },
+        @{ Why = 'Available, controle niet in de lijst, minimumtijd voorbij'; State = $unlisted; Waited = 150; Expected = $true },
+        @{ Why = 'NeedsAssistance wacht ook als de controle geslaagd is'; State = [pscustomobject]@{ Found = $true; Status = 'NeedsAssistance'; FailedChecks = @(); UrlsCheckOk = $true }; Waited = 999; Expected = $false },
+        @{ Why = 'Available met een mislukte controle wacht ook na de minimumtijd'; State = [pscustomobject]@{ Found = $true; Status = 'Available'; FailedChecks = @('UrlsAccessibleCheck'); UrlsCheckOk = $false }; Waited = 999; Expected = $false },
+        @{ Why = 'een host die niet in de lijst staat wacht'; State = [pscustomobject]@{ Found = $false; Status = '-'; FailedChecks = @(); UrlsCheckOk = $false }; Waited = 999; Expected = $false }
+    )
+    foreach ($case in $cases) {
+        Assert-Equal $case.Expected (Test-ProofAvdRestartGateSettled -HostState $case.State -WaitedSeconds $case.Waited -MinimumSeconds 150) $case.Why
+    }
+    $sessionHosts = @(
+        [pscustomobject]@{
+            id = '/x/1'; name = 'pool/rp616492-01.contoso.com'
+            properties = [pscustomobject]@{
+                status = 'Available'
+                sessionHostHealthCheckResults = @(
+                    [pscustomobject]@{ healthCheckName = 'DomainJoinedCheck'; healthCheckResult = 'HealthCheckSucceeded' },
+                    [pscustomobject]@{ healthCheckName = 'UrlsAccessibleCheck'; healthCheckResult = 'HealthCheckSucceeded' },
+                    [pscustomobject]@{ healthCheckName = 'SxSStackListenerCheck'; healthCheckResult = 'Unknown' }
+                )
+            }
+        }
+    )
+    $found = @(Get-ProofAvdHostStates -SessionHosts $sessionHosts -Hosts @([pscustomobject]@{ ComputerName = 'rp616492-01'; VmId = '/x/vm' }))[0]
+    Assert-True -Condition ($found.UrlsCheckOk -and $found.Checks -eq 'DomainJoinedCheck=ok,UrlsAccessibleCheck=ok,SxSStackListenerCheck=unk') `
+        -Message "een geslaagde controle van de URL's wordt herkend en elke controle staat met haar uitkomst in de lijst ($($found.Checks))"
+}
+
+Invoke-RiseTest -Name 'AVD: de herstartpoort wacht voor de herstart op de controle van de URL''s, laat een host die niet rustig wordt toch herstarten en kan uit' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -RestartGate none
+    $off = $run.State
+    $without = [int] $global:AVD_FAKE.Vms['riseproof-03'].ListingsAtRestart[0]
+    $offText = (Format-ProofAvdLines -Avd $off) -join "`n"
+    Assert-True -Condition ($off.Passed -and $off.RestartGate -eq 'none' -and -not $off.Phases.Contains('wachten') -and
+        @($off.Hosts | Where-Object { $null -ne $_.GateSeconds -or $_.Checks }).Count -eq 0) `
+        -Message 'zonder poort: geen fase wachten en geen gegevens van de poort bij de hosts'
+    Assert-True -Condition ($offText -match 'Herstartpoort uit' -and $offText -notmatch 'Wachten voor de herstart') -Message 'de samenvatting zegt dat de poort uit stond'
+
+    $run = Invoke-AvdFakeRun -Hosts 3
+    $with = [int] $global:AVD_FAKE.Vms['riseproof-03'].ListingsAtRestart[0]
+    $onText = (Format-ProofAvdLines -Avd $run.State) -join "`n"
+    Assert-True -Condition ($run.State.Passed -and $run.State.RestartGate -eq 'healthy') -Message 'met poort (de standaard) slaagt de keten'
+    Assert-Equal ($without + 1) $with 'de poort kijkt een keer extra in de lijst van de AVD-dienst, en herstart dan, als de controle van de URL''s er al staat'
+    Assert-True -Condition ($onText -match 'Herstartpoort aan' -and $onText -match 'Wachten voor de herstart' -and
+        $onText -match "rp616492-03: [0-9.,]+ s, de controle van de URL's stond als geslaagd in de lijst; controles: DomainJoinedCheck=ok,UrlsAccessibleCheck=ok\.") `
+        -Message "de samenvatting toont per host hoe lang de poort wachtte en welke controles de dienst opsomde ($onText)"
+
+    # The check of the URLs shows up only at the fifth list: the restart must wait for it. A tenfold budget keeps the minimum wait out of reach.
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ UrlsCheckLate = @('riseproof-03') } -BudgetScale 0.02
+    $late = [int] $global:AVD_FAKE.Vms['riseproof-03'].ListingsAtRestart[0]
+    $lateHost = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
+    Assert-True -Condition ($run.State.Passed -and $late -ge 5 -and $late -gt $with -and $lateHost.GateCheck -and $lateHost.Checks -eq 'DomainJoinedCheck=ok,UrlsAccessibleCheck=ok') `
+        -Message "de herstart wacht tot de controle van de URL's in de lijst staat (lijsten: $late, zonder wachten $with)"
+
+    # The service never lists the check: the minimum wait decides, and the restart goes ahead.
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ UrlsCheckUnlisted = @('riseproof-03') }
+    $unlistedHost = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
+    Assert-True -Condition ($run.State.Passed -and -not $unlistedHost.GateCheck -and $unlistedHost.Checks -eq 'DomainJoinedCheck=ok') `
+        -Message 'een controle die de dienst nooit noemt, houdt de herstart niet tegen'
+    Assert-True -Condition ($null -ne $unlistedHost.GateSeconds -or @($run.State.Notes | Where-Object { $_ -like '*geen rustige, gezonde staat*' }).Count -eq 1) `
+        -Message 'de poort gaf een wachttijd (de minimumtijd) of een melding'
+
+    # A host that gets a failed check before the restart never becomes calm: a note, and the restart goes ahead.
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ GateBlocked = @('riseproof-03') }
+    $blocked = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
+    $blockedText = (Format-ProofAvdLines -Avd $run.State) -join "`n"
+    Assert-True -Condition ($run.State.Passed -and $null -eq $blocked.GateSeconds -and $blocked.Checks -eq 'UrlsAccessibleCheck=fail' -and $blocked.Drained) `
+        -Message 'een host zonder rustige staat wordt toch herstarten en kan daarna door de keten'
+    Assert-Equal 1 @($run.State.Notes | Where-Object { $_ -like 'Bij rp616492-03 was er na het wachten voor de herstart geen rustige, gezonde staat*' }).Count 'en er is een melding'
+    Assert-True -Condition ($blockedText -match 'rp616492-03: - s, geen rustige, gezonde staat bereikt: de herstart ging toch door; controles: UrlsAccessibleCheck=fail\.' -and
+        $blockedText -match 'rp616492-02: [0-9.,]+ s, de controle van de URL''s stond als geslaagd in de lijst') `
+        -Message 'de samenvatting zegt het per host'
 }
 
 Invoke-RiseTest -Name 'AVD: de hele keten slaagt, het token komt nooit in de uitvoer en de volgorde klopt' -Action {
@@ -1017,9 +1120,12 @@ Invoke-RiseTest -Name 'AVD: de hele keten slaagt, het token komt nooit in de uit
             $item.RunCommand -eq 'deleted') `
             -Message "$($item.VmName) doorliep de hele keten"
         Assert-True -Condition ($null -ne $item.RegisteredSeconds -and $null -ne $item.RestartSeconds) -Message 'de duren zijn gemeten'
+        Assert-True -Condition ($null -ne $item.GateSeconds -and $item.GateCheck -and $item.Checks -eq 'DomainJoinedCheck=ok,UrlsAccessibleCheck=ok') `
+            -Message "$($item.VmName): de herstartpoort zag de controle van de URL's als geslaagd en bewaarde de lijst van controles"
         Assert-Equal ($item.VmName -eq 'riseproof-03') $item.BootstrapRestart 'alleen de VM waarvan een installer om een herstart vroeg, kreeg er een vóór de registratie'
     }
     Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'restart:*' }).Count 'drie herstarts voor de proef en een na de installatie'
+    Assert-True -Condition ($state.RestartGate -eq 'healthy' -and $state.Phases.Contains('wachten')) -Message 'de herstartpoort stond aan en heeft een eigen fase'
     Assert-Equal 'rp616492-02,rp616492-03,rp616492-04' ($state.LeftBehindDevices -join ',') 'de Entra-apparaten die achterblijven staan met naam in de uitkomst'
     Assert-Equal 0 @($state.PossibleDevices).Count 'geen apparaten waarvan de koppeling onzeker is'
     Assert-True -Condition ($state.Inventory.Checked -and $state.Inventory.SessionHosts -eq 3 -and $state.Inventory.NotOurs -eq 0 -and $state.Inventory.Unhealthy -eq 0) `
@@ -1081,13 +1187,14 @@ Invoke-RiseTest -Name 'AVD: de hele keten slaagt, het token komt nooit in de uit
         'restart:riseproof-03',
         'session-list',
         'token-delete',
+        'session-list',
         'restart:',
         'check-put:',
         'check-delete:',
         'session-list',
         'drain:',
         'session-list'
-    ) -Message 'groep, uitrol, token, extensie, agent, herstart na de installatie, registratie, intrekken, herstart, meting in de VM, hartslag, drain, eindcontrole'
+    ) -Message 'groep, uitrol, token, extensie, agent, herstart na de installatie, registratie, intrekken, wachten op de gezonde staat, herstart, meting in de VM, hartslag, drain, eindcontrole'
     Assert-Equal 6 @($fake.Events | Where-Object { $_ -like 'check-put:*' }).Count 'een meting in de VM per host na de herstart, en een meting van de taalmodus per host na de eindcontrole'
     foreach ($item in $state.Hosts) {
         Assert-True -Condition ($item.Guest -is [hashtable] -and $item.Guest['bootloader'] -eq 'Running' -and $null -ne $item.BootUtc -and
@@ -2513,17 +2620,22 @@ Invoke-RiseTest -Name 'AVD: de meting van de taalmodus meldt per onderdeel ok of
     }
 }
 
-Invoke-RiseTest -Name 'AVD: de workflow en het script hebben de invoer agent_install en ci_signers en keuren een onmogelijke combinatie af vóór de goedkeuring' -Action {
+Invoke-RiseTest -Name 'AVD: de workflow en het script hebben de invoer agent_install, ci_signers en restart_gate en keuren een onmogelijke combinatie af vóór de goedkeuring' -Action {
     $text = [System.IO.File]::ReadAllText((Join-Path $script:Repository '.github\workflows\proof-vm-creation.yml'))
     Assert-True -Condition ($text -match '(?s)\n      agent_install:\s*\r?\n.*?\n        default: auto\s*\r?\n        type: choice\s*\r?\n        options:\s*\r?\n          - auto\s*\r?\n          - image\s*\r?\n          - script') `
         -Message 'agent_install is een keuze met auto, image en script en staat standaard op auto'
+    Assert-True -Condition ($text -match '(?s)\n      restart_gate:\s*\r?\n.*?\n        default: healthy\s*\r?\n        type: choice\s*\r?\n        options:\s*\r?\n          - healthy\s*\r?\n          - none') `
+        -Message 'restart_gate is een keuze met healthy en none en staat standaard op healthy'
     Assert-True -Condition ($text -match '(?s)\n      ci_signers:\s*\r?\n.*?\n        default: false\s*\r?\n        type: boolean') -Message 'ci_signers staat standaard uit'
-    Assert-True -Condition ($text -match '-AgentInstall \$env:RISE_PROOF_AGENT_INSTALL' -and $text -match '-CiSigners:\(\[bool\]::Parse\(\$env:RISE_PROOF_CI_SIGNERS\)\)') `
+    Assert-True -Condition ($text -match '-AgentInstall \$env:RISE_PROOF_AGENT_INSTALL' -and $text -match '-CiSigners:\(\[bool\]::Parse\(\$env:RISE_PROOF_CI_SIGNERS\)\)' -and
+        $text -match 'RISE_PROOF_RESTART_GATE: \$\{\{ inputs\.restart_gate \}\}' -and $text -match '-RestartGate \$env:RISE_PROOF_RESTART_GATE') `
         -Message 'de invoer gaat via omgevingsvariabelen naar het script'
     Assert-True -Condition ($text -match '(?s)\n  check:.*agent_install image vraagt een gallery-image.*ci_signers hoort bij avd.*\n  vm-creation:') -Message 'beide worden gecontroleerd in de job vóór de goedkeuring'
     $proofScript = [System.IO.File]::ReadAllText((Join-Path $script:ProofDirectory 'Invoke-VmCreationProof.ps1'))
     Assert-True -Condition ($proofScript -match "\[ValidateSet\('auto', 'image', 'script'\)\]" -and $proofScript -match 'AgentInstall image vraagt een gallery-image' -and $proofScript -match 'CiSigners hoort bij de AVD-fase') `
         -Message 'het script weigert image zonder RISE-profiel en CiSigners zonder AVD'
+    Assert-True -Condition ($proofScript -match '(?s)\[ValidateSet\(''healthy'', ''none''\)\]\s*\r?\n\s*\[string\] \$RestartGate = ''healthy''' -and $proofScript -match '-RestartGate \$RestartGate') `
+        -Message 'het script heeft RestartGate, standaard healthy, en geeft het door aan de AVD-fase'
 }
 
 Get-TestCounts | ConvertTo-Json -Compress
