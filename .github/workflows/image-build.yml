@@ -88,10 +88,13 @@ jobs:
   azure:
     name: Azure
     needs: offline
-    # Zonder voorwaarde geldt voor de job success(). Wordt de run geannuleerd, dan markeert GitHub zo'n job voor annulering en beeindigt de server hem na
-    # 5 minuten met geweld, ook als de opruimstap (always()) dan nog bezig is. Met always() op jobniveau blijft de job doorlopen en draait de opruimstap tot
-    # zijn eigen tijdslimiet. De controles zonder Azure moeten wel geslaagd zijn: anders start deze job niet, zoals voorheen. De stappen die bouwen of testen
-    # hebben geen always() en stoppen dus bij het annuleren. Bron: docs.github.com, Workflow cancellation reference (afgeleid uit de documentatie, niet gemeten).
+    # Annuleren: met always() op jobniveau overleeft de job een annulering, maar de lopende stap stopt dan NIET (ook niet met success() && !cancelled() op de stap): ze loopt
+    # door tot ze klaar is of haar tijdslimiet haalt, en daarna draait de opruimstap tot zijn eigen tijdslimiet. Gemeten door de proef-workflow van de engine op 25 december 2026
+    # (runs 51736681836 en 51741020920, details bij PR #77); in deze workflow niet apart gemeten. Zonder always() op de job stopt de stap wel, maar beeindigt GitHub de job
+    # 5 minuten na de annulering (gemeten 5 min 2 s), ook midden in de opruiming, en de log van de job is daarna niet meer op te halen. De opruiming van deze pipeline duurt
+    # 3,8 tot 4,8 minuten (gemeten in vier runs), dus die marge is te klein. De keuze is daarom: de opruiming is altijd compleet, en een gewone annulering stopt de run niet.
+    # Noodstop: gh run cancel --force; volgens de documentatie slaat dat het opruimen over (niet gemeten). Draai daarna een herstelrun (mode cleanup, cleanup_older_than_hours 0).
+    # De controles zonder Azure moeten wel geslaagd zijn: anders start deze job niet, zoals voorheen.
     if: ${{ always() && needs.offline.result == 'success' }}
     runs-on: windows-latest
     # Een job op een door GitHub gehoste runner draait hoogstens 360 minuten. De bouwstap (270) en de opruimstap (80) passen daarin;

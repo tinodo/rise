@@ -210,7 +210,7 @@ Invoke-ImageTest -Name 'Workflow: de tijden van de job, de stappen, het opruimen
     Assert-True ($script:DefaultBuildTimeoutMinutes -le $script:MaxBuildTimeoutMinutes) 'de standaardlimiet van de build past'
     $schema = Get-Content -LiteralPath (Join-Path $repositoryRoot 'image\schemas\image-config.schema.json') -Raw | ConvertFrom-Json
     Assert-Equal $script:MaxBuildTimeoutMinutes ([int] $schema.properties.buildVm.properties.buildTimeoutMinutes.maximum) 'het schema laat niet meer toe dan de bouwstap aankan'
-    foreach ($file in 'image\config\rise-test.json', 'image\config\rise-smoke.json', 'image\config\rise-smoke-test.json', 'image\config\rise-smoke-test-overlay.json', 'image\config\rise-smoke-control.json', 'image\config\rise-test-aib.json', 'image\examples\image.sample.json') {
+    foreach ($file in 'image\config\rise-test.json', 'image\config\rise-smoke.json', 'image\config\rise-smoke-deny.json', 'image\config\rise-smoke-test.json', 'image\config\rise-smoke-test-overlay.json', 'image\config\rise-smoke-test-variant.json', 'image\config\rise-smoke-control.json', 'image\config\rise-test-aib.json', 'image\examples\image.sample.json') {
         $config = Get-Content -LiteralPath (Join-Path $repositoryRoot $file) -Raw | ConvertFrom-Json
         Assert-True ($config.buildVm.buildTimeoutMinutes -le $script:MaxBuildTimeoutMinutes) "de limiet in $file past in de bouwstap"
     }
@@ -261,11 +261,12 @@ Invoke-ImageTest -Name 'Workflow: opruimen is de laatste stap en draait altijd, 
 
 Invoke-ImageTest -Name 'Workflow: een geannuleerde run laat de opruimstap afmaken (always() op jobniveau en alleen op de opruimstap), en een stap die de tijd overschrijdt laat hem ook lopen' -Action {
     $azureText = $azure -join "`n"
-    # Zonder voorwaarde op de job markeert GitHub de job bij annuleren voor annulering en beeindigt de server hem na 5 minuten, ook midden in de opruimstap.
+    # Zonder voorwaarde op de job beeindigt de server de job 5 minuten na een annulering, ook midden in de opruimstap (gemeten: 5 min 2 s; de opruiming van deze pipeline duurt 3,8 tot 4,8 minuten).
+    # Met always() op de job loopt de lopende stap bij een annulering wel door (gemeten door de proef-workflow van de engine): de keuze is dat de opruiming altijd compleet is.
     Assert-True ($azureText -match "(?m)^    if: \$\{\{ always\(\) && needs\.offline\.result == 'success' \}\}\s*$") 'de Azure-job heeft always() op jobniveau, met de controles zonder Azure als voorwaarde'
     Assert-True ($azureText -match '(?m)^    needs: offline\s*$') 'en wacht nog steeds op die controles'
     Assert-True (($offline -join "`n") -notmatch 'always\(\)|cancelled\(\)') 'de job zonder Azure stopt bij annuleren: hij heeft geen always()'
-    # Alleen de opruimstap draait na annuleren; de stappen die bouwen of testen stoppen dan.
+    # Alleen de opruimstap heeft always(); de stappen die bouwen of testen hebben geen voorwaarde op een annulering (een !cancelled() stopt de lopende stap niet: gemeten door de proef-workflow).
     $withAlways = @($azureSteps | Where-Object { ($_ -join "`n") -match '(?m)^\s+if: .*(always|cancelled)\(\)' })
     Assert-Equal 1 $withAlways.Count 'precies een stap met always()'
     Assert-True (($withAlways[0] -join "`n") -match 'Invoke-ImageCleanup\.ps1 -Mode Run') 'en dat is de opruimstap'

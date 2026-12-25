@@ -97,9 +97,14 @@ namespace Rise.Shell
             Application.EnableVisualStyles();
             if (!result.Ok)
             {
-                MessageBox.Show(
-                    "Het profiel van dit examen klopt niet. Meld dit aan de surveillant.\r\nCode: " + string.Join(",", result.Reasons.ToArray()),
-                    "RISE", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                // Zonder interactief bureaublad (de aanvalstest start de shell in sessie 0) geeft MessageBox.Show een InvalidOperationException die het proces laat crashen
+                // (CLR-uitzondering 0xE0434352) en de reden verbergt; de afsluitcode 1 (ongeldige invoer) zegt dan hetzelfde.
+                if (Environment.UserInteractive)
+                {
+                    MessageBox.Show(
+                        "Het profiel van dit examen klopt niet. Meld dit aan de surveillant.\r\nCode: " + string.Join(",", result.Reasons.ToArray()),
+                        "RISE", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
                 return 1;
             }
             Application.Run(new ShellForm(result.Apps));
@@ -281,6 +286,9 @@ namespace Rise.Shell
         private static readonly Regex InstallDirPattern = new Regex(@"\AC:\\Program Files( \(x86\))?\\[^\\*?<>|""]+(\\[^\\*?<>|""]+)*\z", RegexOptions.CultureInvariant);
         private static readonly Regex StartPathPattern = new Regex(@"\A[^\\/:*?<>|""][^:*?<>|""]*\z", RegexOptions.CultureInvariant);
         private static readonly Regex ArgumentLikeName = new Regex("arg|command|cmdline|param|option|env|script", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        // De hulpmiddelen voor toegankelijkheid (profielveld en plafond accessibility): dezelfde lijst als $script:RiseAccessibilityIds in RiseVm.psm1. utilman en sethc bestaan hier niet.
+        private static readonly string[] AccessibilityIds = new string[] { "magnifier", "narrator", "osk" };
+        private static readonly Regex AccessibilityIdPattern = new Regex(@"\A[a-z]{1,16}\z", RegexOptions.CultureInvariant);
 
         public static LoadResult Load(string root, bool checkFiles)
         {
@@ -295,11 +303,13 @@ namespace Rise.Shell
             List<string> packs = new List<string>();
             List<string> apps = new List<string>();
             List<string> sites = new List<string>();
-            ValidateProfile(profile, result, packs, apps, sites);
+            List<string> accessibility = new List<string>();
+            ValidateProfile(profile, result, packs, apps, sites, accessibility);
 
             Dictionary<string, List<string>> ceilingPacks = new Dictionary<string, List<string>>(StringComparer.Ordinal);
             List<string> ceilingSites = new List<string>();
-            if (!ValidateCeiling(ceiling, ceilingPacks, ceilingSites))
+            List<string> ceilingAccessibility = new List<string>();
+            if (!ValidateCeiling(ceiling, ceilingPacks, ceilingSites, ceilingAccessibility))
             {
                 result.Fail("ceiling-invalid");
             }
@@ -311,6 +321,10 @@ namespace Rise.Shell
             foreach (string pack in packs)
             {
                 if (!ceilingPacks.ContainsKey(pack)) { result.Fail("pack-outside-ceiling"); }
+            }
+            foreach (string tool in accessibility)
+            {
+                if (!ceilingAccessibility.Contains(tool)) { result.Fail("accessibility-outside-ceiling"); }
             }
             foreach (string app in apps)
             {
@@ -456,9 +470,9 @@ namespace Rise.Shell
             return ok;
         }
 
-        private static void ValidateProfile(Dictionary<string, object> profile, LoadResult result, List<string> packs, List<string> apps, List<string> sites)
+        private static void ValidateProfile(Dictionary<string, object> profile, LoadResult result, List<string> packs, List<string> apps, List<string> sites, List<string> accessibilityOn)
         {
-            List<string> known = new List<string>(new string[] { "schemaVersion", "profileId", "packs", "apps", "sites", "startPage", "tenantId" });
+            List<string> known = new List<string>(new string[] { "schemaVersion", "profileId", "packs", "apps", "sites", "startPage", "tenantId", "accessibility" });
             foreach (string name in profile.Keys)
             {
                 if (!known.Contains(name))
@@ -491,12 +505,30 @@ namespace Rise.Shell
                 string tenantId = value as string;
                 if (tenantId == null || !TenantIdPattern.IsMatch(tenantId)) { result.Fail("tenant-id"); }
             }
+            // accessibility: een object met alleen magnifier, narrator en osk (elk true of false); true mag alleen als het plafond het hulpmiddel noemt (Load).
+            if (profile.TryGetValue("accessibility", out value))
+            {
+                Dictionary<string, object> tools = value as Dictionary<string, object>;
+                if (tools == null)
+                {
+                    result.Fail("accessibility-type");
+                }
+                else
+                {
+                    foreach (KeyValuePair<string, object> tool in tools)
+                    {
+                        if (Array.IndexOf(AccessibilityIds, tool.Key) < 0) { result.Fail("accessibility-unknown"); continue; }
+                        if (!(tool.Value is bool)) { result.Fail("accessibility-value"); continue; }
+                        if ((bool)tool.Value) { accessibilityOn.Add(tool.Key); }
+                    }
+                }
+            }
         }
 
-        private static bool ValidateCeiling(Dictionary<string, object> ceiling, Dictionary<string, List<string>> packs, List<string> sites)
+        private static bool ValidateCeiling(Dictionary<string, object> ceiling, Dictionary<string, List<string>> packs, List<string> sites, List<string> accessibility)
         {
             bool ok = true;
-            List<string> known = new List<string>(new string[] { "schemaVersion", "packs", "sites" });
+            List<string> known = new List<string>(new string[] { "schemaVersion", "packs", "sites", "accessibility" });
             foreach (string name in ceiling.Keys)
             {
                 if (!known.Contains(name)) { ok = false; }
@@ -527,6 +559,15 @@ namespace Rise.Shell
                 }
             }
             if (!StringList(ceiling, "sites", SitePattern, 50, sites, null, null, null, null, null)) { ok = false; }
+            // De hulpmiddelen voor toegankelijkheid die een profiel mag aanzetten (optioneel): hoogstens drie, elk magnifier, narrator of osk, zonder dubbele.
+            if (ceiling.ContainsKey("accessibility"))
+            {
+                if (!StringList(ceiling, "accessibility", AccessibilityIdPattern, 3, accessibility, null, null, null, null, null)) { ok = false; }
+                foreach (string tool in accessibility)
+                {
+                    if (Array.IndexOf(AccessibilityIds, tool) < 0) { ok = false; }
+                }
+            }
             return ok;
         }
 

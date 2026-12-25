@@ -250,6 +250,27 @@
           "description": "Alleen voor mode test en alleen in een eigen configuratie (image/config/rise-smoke-test-overlay.json), nooit in een gewone configuratie: mode build weigert true. De pipeline zet de scripts van de payload uit de gecheckte commit (C:\\RISE\\bin, C:\\RISE\\bin\\lib en C:\\RISE\\probe.ps1, ook bestanden die alleen in de repository staan) over de scripts in het image heen, alleen op de test-VM van de run en met Run Command: na een geslaagde eerste start voor de herstart, de probe, de aanvalstest en de eindstand (zodat de rest van de test met de scripts uit de repository draait) en na een mislukte eerste start voor de diagnose (experiment D: de taak RISE First Boot start dan opnieuw en de pipeline leest wat er gebeurt). De overlay verwijdert niets. Dit bewijst de scripts, niet het image: de test van de versie telt nooit als geslaagd, ook als de overlay slaagt. Standaard false.",
           "type": "boolean"
         },
+        "appControlVariant": {
+          "description": "Alleen voor mode test en alleen in een eigen configuratie (image/config/rise-smoke-test-variant.json), nooit in een configuratie voor een bouw of een controle van een te accepteren versie: mode build en mode check weigeren een gehandhaafde variant. De eerste gehandhaafde ronde testbaar maken zonder volle bouw: de pipeline stuurt de generator van het beleid uit de gecheckte commit naar de test-VM, maakt daar een variant van de verbodsbasis (denyBase) met dezelfde beleids-ID als de auditversie van het image en een hogere versie, plaatst een herstelknop (een taak als SYSTEM op een vast tijdstip, recoveryMinutes later, die met CiTool.exe --update-policy een auditkopie terugzet en herstart), activeert de gehandhaafde variant met CiTool.exe --update-policy en herstart de VM. Komt de VM-agent niet terug, dan wacht de pipeline tot de herstelknop is afgegaan en leest ze een post-mortem (gebeurtenissen 3077 en 3089). Fase 1 doet alleen de verbodsbasis: allowList enforced wordt geweigerd (fase 2). Standaard audit en audit: niets verandert. De test van de versie telt met een gehandhaafde variant nooit als geslaagd.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "denyBase": {
+              "description": "audit (de standaard: de verbodsbasis van het image blijft staan) of enforced (de gehandhaafde variant van de verbodsbasis).",
+              "enum": ["audit", "enforced"]
+            },
+            "allowList": {
+              "description": "audit (de standaard) of enforced. Fase 1 weigert enforced: de toegestane lijst weigert zolang platform-signers.json onopgeloste onderdelen heeft.",
+              "enum": ["audit", "enforced"]
+            },
+            "recoveryMinutes": {
+              "description": "Het aantal minuten na het plaatsen waarop de herstelknop afgaat (20 tot en met 90, standaard 60). Het moet de herstart, de probe, de kanarie, de aanvalstest, de lagen en de eindstand dekken; een lange waarde kost bij een gebroken VM-agent evenveel wachttijd.",
+              "type": "integer",
+              "minimum": 20,
+              "maximum": 90
+            }
+          }
+        },
         "safetyNetMinutes": {
           "description": "Alleen voor de test-VM van de run. Een veiligheidsnet voor een test-VM die zijn Azure VM-agent verliest (bijvoorbeeld door de firewall met standaard dicht): 0 is uit (de standaard), anders het aantal minuten (5 tot en met 30) na de installatie waarna een eenmalige taak op de VM schrijft wat er te zien is (de firewallprofielen en -regels, de geblokkeerde verbindingen, AppLocker, de diensten, WaAppAgent.log, de logboeken van RISE) naar C:\\RISE\\state\\safetynet.txt en daarna de standaard voor uitgaand verkeer op Allow zet, zodat de pipeline kan lezen. De pipeline plaatst het net na de VM-agent en voor de extensie van de Entra-join, verdraagt een onbereikbare VM tot 10 minuten na het afgaan en haalt het net weg als de eerste start klaar is voor het afgaat. Een net dat afging, maakt de VM niet representatief: de test telt dan nooit als geslaagd. Zet het alleen in een configuratie voor een test van een bestaande versie (rise-smoke-test.json en rise-smoke-test-overlay.json).",
           "type": "integer",

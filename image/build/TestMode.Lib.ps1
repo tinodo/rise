@@ -127,6 +127,9 @@ function Invoke-ImageTestExisting {
         EndStateLines = @()
         LayersLines = @()
         OverlayLines = @()
+        VariantLines = @()
+        AppControlVariant = $false
+        VariantRan = $false
         PayloadOverlay = $false
         OverlayApplied = $false
         OverlayAfterStart = $false
@@ -146,6 +149,7 @@ function Invoke-ImageTestExisting {
         Assert-AzResourceProviderRegistered -Namespace @(Get-RequiredResourceProvider -Method 'vm')
         $settings = Get-PostBuildSettings -Config $config
         $facts.PayloadOverlay = [bool] $settings.PayloadOverlay
+        $facts.AppControlVariant = [bool] $settings.AppControlVariant.Active
         $facts.SafetyNetMinutes = [int] $settings.SafetyNetMinutes
         # Experiment D (alleen in deze mode en alleen met postBuild.payloadOverlay in een eigen configuratie): de bestanden van het manifest van deze commit.
         # De diagnose gebruikt ze pas als de eerste start van een test-VM niet klaar komt.
@@ -197,7 +201,9 @@ function Invoke-ImageTestExisting {
         $facts.EndStateLines = @(Get-OptionalProperty -InputObject $hook -Name 'EndStateLines' -Default @())
         $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
         $facts.OverlayLines = @(Get-OptionalProperty -InputObject $hook -Name 'OverlayLines' -Default @())
+        $facts.VariantLines = @(Get-OptionalProperty -InputObject $hook -Name 'VariantLines' -Default @())
         $hookResults = @(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @())
+        $facts.VariantRan = @($hookResults | Where-Object { $null -ne (Get-OptionalProperty -InputObject $_ -Name 'Variant' -Default $null) }).Count -gt 0
         $facts.OverlayAfterStart = @($hookResults | Where-Object { Test-PayloadOverlayApplied -Result $_ }).Count -gt 0
         $facts.OverlayApplied = $facts.OverlayAfterStart -or (@($hookResults | Where-Object { Test-OverlayExperimentRan -Result $_ }).Count -gt 0)
         if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
@@ -266,6 +272,9 @@ function New-TestModeSummaryLine {
             $lines.Add("| Payload-overlay | aan in deze configuratie (postBuild.payloadOverlay), niet toegepast: de VM bereikte de eerste start niet, of het neerzetten mislukte, of er was te weinig tijd (zie de secties Overlay van de payload (experiment) en Diagnose eerste start). $($script:OverlayAfterStartBanner). |")
         }
     }
+    if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'AppControlVariant' -Default $false)) {
+        $lines.Add("| Gehandhaafde variant | aan in deze configuratie (postBuild.appControlVariant): $(if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'VariantRan' -Default $false)) { 'op de test-VM is de verbodsbasis vervangen door een gehandhaafde variant met een herstelknop (zie de sectie Gehandhaafde variant (experiment))' } else { 'niet gestart: de VM bereikte de stap niet (zie de fout en de tests)' }). $($script:VariantBanner). |")
+    }
     $lines.Add("| Duur van de run | $([math]::Round([double] $Facts.DurationMinutes, 1)) minuten |")
     if ($Facts.Error) {
         $lines.Add("| Fout | $($Facts.Error) |")
@@ -292,6 +301,12 @@ function New-TestModeSummaryLine {
         $lines.Add('### Overlay van de payload (experiment)')
         $lines.Add('')
         foreach ($line in @($Facts.OverlayLines)) { $lines.Add($line) }
+    }
+    if (@(Get-OptionalProperty -InputObject $Facts -Name 'VariantLines' -Default @()).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Gehandhaafde variant (experiment)')
+        $lines.Add('')
+        foreach ($line in @($Facts.VariantLines)) { $lines.Add($line) }
     }
     if (@(Get-OptionalProperty -InputObject $Facts -Name 'FirewallLines' -Default @()).Count -gt 0) {
         $lines.Add('')
