@@ -1303,7 +1303,7 @@ Invoke-RiseTest -Name 'AVD: de samenvatting toont de keten en wat niet bewezen i
     Assert-Equal 'ok' (& { Assert-ProofAccess -SubscriptionId 'x' -PermissionReader $contributor -Avd; 'ok' }) 'Contributor zonder roltoewijzingen heeft genoeg voor de AVD-fase'
 }
 
-Invoke-RiseTest -Name 'AVD: de workflow en het script vragen om de AVD-regio, controleren de invoer vóór de goedkeuring en lopen door na annulering' -Action {
+Invoke-RiseTest -Name 'AVD: de workflow en het script vragen om de AVD-regio en controleren de invoer vóór de goedkeuring' -Action {
     $text = [System.IO.File]::ReadAllText((Join-Path $script:Repository '.github\workflows\proof-vm-creation.yml'))
     foreach ($input in @('avd', 'avd_hosts', 'avd_region')) {
         Assert-True -Condition ($text -match "(?m)^      ${input}:\s*$") -Message "invoer $input bestaat"
