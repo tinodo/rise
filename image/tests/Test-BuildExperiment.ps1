@@ -91,30 +91,46 @@ Invoke-ImageTest -Name 'Namen en kader: twee namen, het kader zegt dat de test n
 
 # --- De instellingen, het schema en de twee eigen configuraties ---
 
-Invoke-ImageTest -Name 'Configuratie: postBuild.experiment staat alleen in rise-smoke-deny-appid-prestart.json en rise-smoke-deny-appid-disabled.json (kopieen van rise-smoke-deny.json), en het schema accepteert de twee namen en weigert elke andere' -Action {
+Invoke-ImageTest -Name 'Configuratie: postBuild.experiment staat alleen in de eigen configuraties rise-smoke-deny-<naam>.json (een per experiment in de tabel, gelijk aan rise-smoke-deny.json op wat de test van een bestaande versie leest), en het schema accepteert de namen van de tabel en weigert elke andere' -Action {
     $root = Get-RepositoryRoot
+    $names = @($script:ExperimentDefinitions.Keys | Sort-Object)
+    Assert-True ($names.Count -ge 2) 'de tabel heeft de experimenten'
     $withExperiment = @(Get-ChildItem -LiteralPath (Join-Path $root 'image\config') -Filter '*.json' -File | Where-Object {
             $json = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
             $null -ne (Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $json -Name 'postBuild') -Name 'experiment' -Default $null)
         } | ForEach-Object { $_.Name } | Sort-Object)
-    Assert-Equal 'rise-smoke-deny-appid-disabled.json,rise-smoke-deny-appid-prestart.json' ($withExperiment -join ',') 'alleen de eigen configuraties vragen een injectie, nooit een gewone'
+    Assert-Equal (@($names | ForEach-Object { "rise-smoke-deny-$_.json" }) -join ',') ($withExperiment -join ',') 'alleen de eigen configuraties vragen een injectie (een per experiment in de tabel), nooit een gewone'
+    # mode test bouwt niets: alleen wat de test van een bestaande versie leest, moet gelijk zijn aan rise-smoke-deny.json. De gegevens van een bouw mogen verschillen: de bouw-VM, Windows Update, de bewaartermijn en de
+    # replica's (PR 104 zette de replica's van rise-smoke-deny.json op 3 en brak een toets die de hele bestanden vergeleek). Alles wat hier overblijft (de gallery's en regio's, de pakketten, de sites, de
+    # applicatiecontrole, de toegankelijkheid, de instellingen van de teststap) moet gelijk blijven: anders meet het experiment iets anders dan de gewone run waarmee het vergeleken wordt.
+    $comparable = {
+        param($Config)
+        $copy = $Config | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+        foreach ($section in 'buildVm', 'windowsUpdate', 'versioning') { $copy.PSObject.Properties.Remove($section) }
+        foreach ($gallery in @($copy.galleries)) { foreach ($region in @($gallery.targetRegions)) { $region.PSObject.Properties.Remove('replicaCount') } }
+        if ($null -ne $copy.postBuild) { $copy.postBuild.PSObject.Properties.Remove('experiment') }
+        $copy | ConvertTo-Json -Depth 20
+    }
     $base = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-deny.json') -Raw | ConvertFrom-Json
-    foreach ($case in @(@{ File = 'rise-smoke-deny-appid-prestart.json'; Name = 'appid-prestart' }, @{ File = 'rise-smoke-deny-appid-disabled.json'; Name = 'appid-disabled' })) {
-        $copy = Get-Content -LiteralPath (Join-Path $root "image\config\$($case.File)") -Raw | ConvertFrom-Json
-        Assert-Equal $case.Name $copy.postBuild.experiment "$($case.File) vraagt $($case.Name)"
-        $copy.postBuild.PSObject.Properties.Remove('experiment')
-        Assert-Equal ($base | ConvertTo-Json -Depth 20) ($copy | ConvertTo-Json -Depth 20) "verder is $($case.File) rise-smoke-deny.json"
-        $settings = Get-PostBuildSettings -Config (Read-ImageConfig -Path "image/config/$($case.File)" -CheckPacks)
-        Assert-Equal $case.Name $settings.Experiment "de instellingen: $($case.Name)"
+    foreach ($name in $names) {
+        $file = "rise-smoke-deny-$name.json"
+        $copy = Get-Content -LiteralPath (Join-Path $root "image\config\$file") -Raw | ConvertFrom-Json
+        Assert-Equal $name $copy.postBuild.experiment "$file vraagt $name"
+        Assert-Equal (& $comparable $base) (& $comparable $copy) "verder is $file gelijk aan rise-smoke-deny.json op wat mode test leest"
+        $settings = Get-PostBuildSettings -Config (Read-ImageConfig -Path "image/config/$file" -CheckPacks)
+        Assert-Equal $name $settings.Experiment "de instellingen: $name"
         Assert-True ($settings.Enabled -and $settings.SafetyNetMinutes -eq 12) 'met de tests aan en het veiligheidsnet van 12 minuten, net als rise-smoke-deny.json'
     }
     foreach ($plain in 'rise-smoke-deny.json', 'rise-smoke-test.json', 'rise-smoke.json') {
         Assert-Equal '' (Get-PostBuildSettings -Config (Read-ImageConfig -Path "image/config/$plain" -CheckPacks)).Experiment "een gewone configuratie ($plain) vraagt niets"
     }
     Assert-Equal '' (Get-PostBuildSettings -Config ([pscustomobject]@{ galleries = @([pscustomobject]@{ name = 'g1' }) })).Experiment 'zonder sectie postBuild niets'
-    # Het schema: de twee namen mogen, alles anders niet.
+    # Het schema: de namen van de tabel mogen, alles anders niet; de enum van het schema en de tabel horen bij elkaar.
+    $schema = Get-Content -LiteralPath (Join-Path $root 'image\schemas\image-config.schema.json') -Raw | ConvertFrom-Json
+    $enum = @($schema.properties.postBuild.properties.experiment.enum | Sort-Object)
+    Assert-Equal ($names -join ',') ($enum -join ',') 'de enum postBuild.experiment van het schema is gelijk aan de namen in de tabel van Experiment.Lib.ps1'
     $schemaBase = Read-ImageConfig -Path 'image/config/rise-smoke-deny.json'
-    foreach ($valid in 'appid-prestart', 'appid-disabled') {
+    foreach ($valid in $names) {
         $document = $schemaBase | ConvertTo-Json -Depth 20 | ConvertFrom-Json
         $document.postBuild | Add-Member -NotePropertyName experiment -NotePropertyValue $valid -Force
         Assert-ImageConfig -ConfigText ($document | ConvertTo-Json -Depth 10) -CheckPacks
@@ -409,6 +425,91 @@ Invoke-ImageTest -Name 'Sectie: de kop van de VM, het kader, wat de injectie dee
     Assert-True ($short[0] -eq '#### Test-VM 2 (gallery galerij2, regio westeurope)' -and $short[2] -eq '**EXPERIMENT: foutinjectie appid-disabled; de test telt nooit als geslaagd.**' -and $short[4] -eq '- Uitkomst van de injectie: niet uitgevoerd: de VM bereikte de stap niet (de test stopte in stap vm-agent).') 'een korte sectie: het kader en dat de VM de stap niet bereikte'
     Assert-Equal 0 @(Get-ExperimentSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'g'; Region = 'r'; ExperimentName = ''; Experiment = $null })).Count 'zonder foutinjectie geen sectie'
     Assert-Equal 0 @(Get-ExperimentSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'g'; Region = 'r' })).Count 'een resultaat zonder de velden (een oudere haak): niets gaat stuk'
+}
+
+Invoke-ImageTest -Name 'Uitbreidbaar: een nieuw experiment is een regel in de tabel (script, fase, velden, uitkomst, verwachting): de naam, het kader, de scripttekst, de uitvoer, het effect, de tekst, het probleem, de vergelijking en de sectie lezen die tabel, en een regel zonder eigen scriptblokken krijgt een gewone uitkomst' -Action {
+    $plain = 'appid-voorbeeld'
+    $custom = 'appid-eigen'
+    $fields = @(
+        @{ Name = 'exit'; Type = 'int'; Min = -1 }
+        @{ Name = 'ready'; Type = 'bool' }
+        @{ Name = 'action'; Type = 'token' }
+        @{ Name = 'state'; Type = 'word' }
+    )
+    $script:ExperimentDefinitions[$plain] = @{ Script = 'Run-AppIdExperiment.ps1'; Phase = 'after-first-start'; Step = 'experiment-voorbeeld'; Fields = $fields; Announce = 'doet iets op de test-VM'; What = 'deed iets (een voorbeeld in de test).'; Expected = 'Verwacht: iets.' }
+    $script:ExperimentDefinitions[$custom] = @{
+        Script = 'Run-AppIdExperiment.ps1'; Phase = 'prestart'; Step = 'experiment-eigen'; Fields = $fields; Announce = 'doet iets eigens'; What = 'deed iets eigens.'; Expected = 'Verwacht: iets eigens.'
+        Effect = { param($Data) if ($Data.ready -eq $true) { return 'partial' } else { return 'failed' } }
+        Outcome = { param($Effect, $Data) return "eigen uitkomst: $Effect met actie $($Data.action)" }
+        Compare = { param($Result, $Pattern) return @{ Measured = 'het voorbeeld mat iets.'; Checks = @('match') } }
+    }
+    try {
+        Assert-True ((Test-ExperimentName -Name $plain) -and (Test-ExperimentName -Name $custom)) 'de namen komen uit de tabel'
+        Assert-Equal "EXPERIMENT: foutinjectie $plain; de test telt nooit als geslaagd" (Get-ExperimentBanner -Name $plain) 'het kader'
+        Assert-Equal $plain (Get-ExperimentRequested -Settings ([pscustomobject]@{ Experiment = $plain }) -Context ([pscustomobject]@{ Experiments = $true })) 'een run kan het nieuwe experiment vragen'
+        Assert-Equal '' (Get-ExperimentRequested -Settings ([pscustomobject]@{ Experiment = $plain }) -Context ([pscustomobject]@{ Experiments = $false })) 'maar buiten mode test niet'
+        Assert-True ((Get-ExperimentDefinition -Name $plain).Phase -ceq 'after-first-start' -and (Get-ExperimentDefinition -Name $custom).Phase -ceq 'prestart' -and (Get-ExperimentDefinition -Name $custom).Step -ceq 'experiment-eigen') 'de fase en de stap komen uit de tabel (de cyclus leest ze daar)'
+        Assert-True ((Get-ExperimentScriptText -Name $plain).StartsWith("`$RiseExperimentName = '$plain'`n# Run-AppIdExperiment.ps1 - ")) 'de scripttekst: het voorvoegsel en het script uit de tabel'
+
+        $good = "EXPERIMENT begin $plain`nTIJD begin=2026-12-25T10:00:00Z`nRISE-EXPERIMENT {""ok"":true,""name"":""$plain"",""exit"":0,""ready"":true,""action"":""restart"",""state"":""RUNNING""}"
+        $parsed = ConvertFrom-ExperimentOutput -Text $good -Name $plain
+        Assert-True ($parsed.Valid -and -not $parsed.Truncated -and $parsed.Data.action -eq 'restart' -and $parsed.Data.exit -eq 0) 'de velden van de tabel (int, bool, token en word) worden gelezen'
+        $line = ($good -split "`n")[-1]
+        foreach ($broken in @(($line -replace '"exit":0', '"exit":null'), ($line -replace '"exit":0', '"exit":-2'), ($line -replace '"ready":true', '"ready":1'), ($line -replace '"action":"restart"', '"action":"Restart"'), ($line -replace '"action":"restart"', '"action":"x y"'),
+                ($line -replace '"state":"RUNNING"', '"state":"running"'), ($line -replace ',"state":"RUNNING"', ''), ($line -replace '"name":"appid-voorbeeld"', '"name":"appid-eigen"'))) {
+            Assert-True (-not (ConvertFrom-ExperimentOutput -Text ("EXPERIMENT begin $plain`n" + $broken) -Name $plain).Valid) "een resultaatregel die de velden van de tabel niet volgt is niet geldig: $broken"
+        }
+
+        Reset-Fake -Answers @((New-Reply -StdOut $good))
+        $run = Invoke-AppIdExperiment -Session (New-Session) -Name $plain
+        Assert-True ($run.Ok -and $run.Data.state -eq 'RUNNING' -and $script:FakeCalls[0].Description -eq "foutinjectie uitvoeren ($plain)" -and $script:FakeCalls[0].Text.StartsWith("`$RiseExperimentName = '$plain'`n")) 'uitvoeren met Run Command, met de naam in het voorvoegsel'
+
+        # Een regel zonder eigen scriptblokken: toegepast, de velden als uitkomst, geen waarschuwing, een oordeel dat niets zegt.
+        Assert-Equal 'applied' (Get-ExperimentEffect -Experiment $run) 'zonder Effect: toegepast'
+        Assert-Equal 'uitgevoerd: exit=0; ready=True; action=restart; state=RUNNING' (Get-ExperimentOutcomeText -Experiment $run) 'zonder Outcome: de velden'
+        Assert-Equal 0 @(Get-ExperimentWarning -Experiment $run).Count 'zonder waarschuwing'
+        Assert-True ((Get-ExperimentProblem -Name $plain -Experiment $run).StartsWith("postBuild.experiment staat aan ($plain), dus de test telt niet mee: EXPERIMENT: foutinjectie $plain; de test telt nooit als geslaagd. Uitkomst van de injectie: uitgevoerd: exit=0;")) 'het probleem noemt de naam, het kader en de uitkomst'
+        $comparison = @(Get-ExperimentComparison -Result (New-ExperimentResult -Name $plain -Experiment $run -Canary 'never'))
+        Assert-Equal 'Verwacht: iets.' $comparison[0] 'de verwachting uit de tabel'
+        Assert-Equal 'Gemeten: de kanarie werd in het hele venster nooit geblokkeerd (AppLocker handhaafde niet). Het oordeel: NIET vast te stellen.' $comparison[1] 'zonder Compare meet het alleen de kanarie en oordeelt het niet'
+        $section = (Get-ExperimentSectionLine -Result (New-ExperimentResult -Name $plain -Experiment $run -Canary 'never')) -join "`n"
+        Assert-True ($section.Contains("**EXPERIMENT: foutinjectie $plain; de test telt nooit als geslaagd.**") -and $section.Contains('- Wat: deed iets (een voorbeeld in de test).') -and $section.Contains('- Uitkomst van de injectie: uitgevoerd: exit=0; ready=True; action=restart; state=RUNNING.') -and $section.Contains('- Verwacht: iets.')) 'de sectie: het kader, wat de injectie deed, de uitkomst en de verwachting'
+
+        # Een regel met eigen scriptblokken: die bepalen het effect, de zin en de meting.
+        $customGood = $good.Replace($plain, $custom)
+        Reset-Fake -Answers @((New-Reply -StdOut $customGood))
+        $own = Invoke-AppIdExperiment -Session (New-Session) -Name $custom
+        Assert-True ($own.Ok -and $own.Name -eq $custom) 'het eigen experiment draait'
+        Assert-Equal 'partial' (Get-ExperimentEffect -Experiment $own) 'Effect uit de tabel'
+        Assert-Equal 'eigen uitkomst: partial met actie restart' (Get-ExperimentOutcomeText -Experiment $own) 'Outcome uit de tabel'
+        $warning = @(Get-ExperimentWarning -Experiment $own)
+        Assert-True ($warning.Count -eq 1 -and $warning[0].Contains("De foutinjectie $custom deed niet wat ze moest (eigen uitkomst: partial met actie restart)")) 'een effect dat niet applied is, geeft een waarschuwing met de zin uit de tabel'
+        $ownComparison = @(Get-ExperimentComparison -Result (New-ExperimentResult -Name $custom -Experiment $own -Canary 'never'))
+        Assert-Equal 'Verwacht: iets eigens.' $ownComparison[0] 'de verwachting'
+        Assert-Equal 'Gemeten: het voorbeeld mat iets. Het oordeel: komt overeen met de verwachting (op deze ene VM: dat bewijst niets over de oorzaak in een echte trage VM).' $ownComparison[1] 'Compare uit de tabel bepaalt het oordeel'
+
+        # Zonder regel in de tabel is niets geldig en gooit niets.
+        Assert-True (-not (Test-ExperimentData -Data ([pscustomobject]@{ ok = $true; name = 'appid-onbekend' }) -Name 'appid-onbekend') -and $null -eq (Get-ExperimentDefinition -Name 'appid-onbekend') -and $null -eq (Get-ExperimentDefinition -Name '')) 'een onbekende naam heeft geen regel en is nooit geldig'
+        Assert-Equal 0 @(Get-ExperimentComparison -Result (New-ExperimentResult -Name 'appid-onbekend' -Experiment $null)).Count 'en geeft geen vergelijking'
+        Assert-Throws { Get-ExperimentScriptText -Name 'appid-onbekend' } 'staat niet in de tabel' 'een onbekende naam heeft geen scripttekst'
+
+        # De toets van een regel: elke regel in de tabel is volledig (de verplichte onderdelen, een bekende fase, velden met een bekend type, haken die scriptblokken zijn).
+        foreach ($name in @($script:ExperimentDefinitions.Keys)) {
+            Assert-Equal 0 @(Test-ExperimentDefinition -Name $name).Count "de regel van $name is volledig ($(@(Test-ExperimentDefinition -Name $name) -join '; '))"
+        }
+        $script:ExperimentDefinitions['appid-kapot'] = @{ Script = 'Run-AppIdExperiment.ps1'; Phase = 'later'; Step = ''; Announce = 'x'; Fields = @(@{ Name = 'a'; Type = 'float' }, @{ Name = 'b'; Type = 'int' }); Effect = 'geen blok' }
+        $problems = @(Test-ExperimentDefinition -Name 'appid-kapot') -join ' | '
+        foreach ($expected in 'appid-kapot mist Step', 'appid-kapot mist What', 'appid-kapot mist Expected', 'appid-kapot heeft een onbekende fase (later)', 'appid-kapot heeft een veld dat niet klopt', 'appid-kapot heeft een Effect die geen scriptblok is') {
+            Assert-True $problems.Contains($expected) "een regel die niet klopt, geeft het probleem: $expected ($problems)"
+        }
+        Assert-Equal 1 @(Test-ExperimentDefinition -Name 'appid-bestaat-niet').Count 'een naam die niet in de tabel staat, is een probleem'
+    }
+    finally {
+        $script:ExperimentDefinitions.Remove($plain)
+        $script:ExperimentDefinitions.Remove($custom)
+        $script:ExperimentDefinitions.Remove('appid-kapot')
+    }
+    Assert-True (-not (Test-ExperimentName -Name $plain) -and -not (Test-ExperimentName -Name $custom)) 'de proefregels zijn weer uit de tabel'
 }
 
 Write-TestSummary
