@@ -12,7 +12,7 @@
 #   8 fouten in de logboeken System en Application van het laatste uur
 #   9 het logboek Microsoft-Windows-PowerShell/Operational, als het aan staat
 #   10 het aantal opstarten sinds de uitrol (System: Event 12, 6005, 6006, 6008) en de gebeurtenissen 400 en 403 van het klassieke logboek
-#      Windows PowerShell met first-boot.ps1 als HostApplication: met -Apply is dat de taak, zonder -Apply het plan van deze diagnose
+#      Windows PowerShell met first-boot.ps1 als HostApplication: met -Apply (na -File, of in de tekst van -Command) is dat de taak, zonder -Apply het plan van deze diagnose
 #   11 de inhoud van C:\RISE\bin en C:\RISE\bin\lib
 #   12 de compacte staat voor en na een experiment: state\first-boot.json, de markering, de taak, de opstarten, het klassieke logboek, de
 #      mappen state en logs en de laatste 12 regels van het nieuwste logboek
@@ -476,8 +476,9 @@ $script:Default['LocalUsers'] = {
     }
     $names
 }
-# Het plan van first-boot.ps1 (zonder -Apply) met de opdracht van de taak, als SYSTEM, met een tijdslimiet (standaard 120 seconden). De uitvoer en
-# de fouten komen in een lijst, de afsluitcode erbij.
+# Het plan van first-boot.ps1 (zonder -Apply) met de opdracht van de taak, als SYSTEM, met een tijdslimiet (standaard 120 seconden). De uitvoer en de fouten komen in een lijst, de afsluitcode erbij.
+# De taak van het image gebruikt de call-operator (-Command "try { & 'pad' -Apply; exit $LASTEXITCODE } catch { ... }"), niet -File (gemeten door core op 2026.12.5: onder gehandhaafd beleid geeft -File 'Cannot
+# dot-source this command ...'); het plan draait dezelfde tekst zonder -Apply, een oude taak met -File zoals die was. Anders (taak of opdracht niet te herkennen) maakt het plan zelf de opdracht, nooit met -Apply.
 $script:Default['PlanRun'] = {
     param($Root, $TaskArguments)
     $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -489,14 +490,28 @@ $script:Default['PlanRun'] = {
             if ($token -ieq '-Apply') { continue }
             $tokens += $token
         }
-        $recognized = ($tokens -contains '-File') -or ($tokens -contains '-file')
+        $commandAt = -1
+        for ($i = 0; $i -lt ($tokens.Count - 1); $i++) {
+            if (($commandAt -lt 0) -and ($tokens[$i] -ieq '-Command')) { $commandAt = $i }
+        }
+        if ($commandAt -ge 0) {
+            $text = [regex]::Replace([string] $tokens[$commandAt + 1], '(?i)(&\s*''(?:[^'']|'''')*'')\s+-Apply(?![\w-])', '$1')
+            if ($text -notmatch '(?i)-Apply') { $tokens[$commandAt + 1] = $text; $recognized = $true }
+        }
+        elseif ($tokens -contains '-File') { $recognized = $true }
     }
     if (-not $recognized) {
-        $tokens = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Root 'bin\first-boot.ps1'))
+        $path = (Join-Path $Root 'bin\first-boot.ps1').Replace('''', '''''')
+        $handler = 'catch { $e = ($_.Exception.Message -replace ''\s+'', '' '') -replace ''[^\x20-\x7E]'', ''?''; Write-Output (''FOUT: '' + ($e -replace ''^(.{0,500}).*$'', ''$1'')); exit 1 }'
+        $tokens = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ('try { & ''' + $path + '''; exit $LASTEXITCODE } ' + $handler))
     }
     $seconds = 120
     if (Test-Path variable:RiseDiagnosePlanSeconds) { $seconds = [int] $RiseDiagnosePlanSeconds }
-    $command = (Split-Path -Leaf $exe) + ' ' + ($tokens -join ' ')
+    $shown = @()
+    foreach ($token in $tokens) {
+        if ($token -match '\s') { $shown += ('"' + $token + '"') } else { $shown += $token }
+    }
+    $command = [regex]::Replace((Split-Path -Leaf $exe) + ' ' + ($shown -join ' '), 'catch \{.*\}', 'catch { ... }')
     $run = Invoke-Limited -Seconds $seconds -Arguments @($exe, $tokens) -Block {
         param($Exe, $Tokens)
         $global:LASTEXITCODE = 0
@@ -627,7 +642,7 @@ function Add-TaskLines {
     if ($settingsEnabled.Length -eq 0) { $settingsEnabled = 'niet in de XML (standaard aan)' }
     Add-Line ('TAAK principal: UserId ' + (Get-XmlValue $xml 'UserId') + '; RunLevel ' + $runLevel + '; LogonType ' + $logonType)
     Add-Line ('TAAK instelling: Enabled ' + $settingsEnabled)
-    Add-Line ('TAAK actie: ' + (Get-XmlValue $xml 'Command') + ' ' + (Get-XmlValue $xml 'Arguments'))
+    Add-Line ('TAAK actie: ' + (Get-XmlValue $xml 'Command') + ' ' + [regex]::Replace((Get-XmlValue $xml 'Arguments'), 'catch \{.*\}', 'catch { ... }'))
 }
 
 function Invoke-PartTask {
@@ -655,7 +670,7 @@ function Invoke-PartPlan {
     $r = Get-Data -Name 'PlanRun' -Arguments @($root, $arguments)
     if (-not $r.Ok) { Add-Line ('PLAN first-boot.ps1: niet uitgevoerd (' + $r.Error + ')'); return }
     $run = $r.Value
-    $origin = 'standaardopdracht, de taak is niet gelezen'
+    $origin = 'standaardopdracht met de call-operator; de taak is niet gelezen of de opdracht niet herkend'
     if ($run.FromTask) { $origin = 'argumenten van de taak, zonder -Apply' }
     Add-Line ('PLAN opdracht (' + $origin + '): ' + $run.Command)
     if ($run.TimedOut) {
@@ -829,11 +844,11 @@ function Add-ClassicLogLines {
     if (-not $r.Ok) { Add-Line ('PSKLASSIEK logboek Windows PowerShell: niet te lezen (' + $r.Error + ')'); return }
     if (-not $r.Value.Enabled) { Add-Line 'PSKLASSIEK logboek Windows PowerShell: UIT, dus geen bewijs of de taak powershell startte'; return }
     $events = @($r.Value.Events | Where-Object { $null -ne $_ } | Sort-Object { $_.Time } -Descending)
-    $apply = @($events | Where-Object { $_.HostApplication -match '(?i)\s-Apply(\s|$)' })
-    $plain = @($events | Where-Object { $_.HostApplication -notmatch '(?i)\s-Apply(\s|$)' })
+    $apply = @($events | Where-Object { $_.HostApplication -match '(?i)\s-Apply(?![\w-])' })
+    $plain = @($events | Where-Object { $_.HostApplication -notmatch '(?i)\s-Apply(?![\w-])' })
     Add-Line ('PSKLASSIEK Windows PowerShell, 400 en 403 met first-boot.ps1: ' + $events.Count + ' gebeurtenis(sen); met -Apply (de taak) ' + $apply.Count + '; zonder -Apply (het plan van deze diagnose) ' + $plain.Count)
     if ($apply.Count -eq 0) { Add-Line 'PSKLASSIEK geen gebeurtenis 400 of 403 met first-boot.ps1 en -Apply: in dit logboek staat geen start van de taak' }
-    foreach ($e in @($apply | Select-Object -First 4)) { Add-Line ('PSKLASSIEK taak ' + (Format-Time $e.Time) + ' id ' + $e.Id + ': ' + $e.HostApplication) -Soft }
+    foreach ($e in @($apply | Select-Object -First 4)) { Add-Line ('PSKLASSIEK taak ' + (Format-Time $e.Time) + ' id ' + $e.Id + ': ' + [regex]::Replace([string] $e.HostApplication, 'catch \{.*\}', 'catch { ... }')) -Soft }
 }
 
 function Add-DirectoryLines {

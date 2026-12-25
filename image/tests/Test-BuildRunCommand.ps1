@@ -93,6 +93,10 @@ try {
         foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path (Get-ImageRoot) 'build\runcommand') -Filter '*.ps1' -File)) {
             $bad = @(Get-Content -LiteralPath $file.FullName | Where-Object { $_ -match '^[@-]' })
             Assert-Equal 0 $bad.Count "$($file.Name) heeft geen regel die met @ of - begint"
+            # Onder een gehandhaafde beleidslaag start een nieuw powershell.exe-proces met -File een script dat het beleid vertrouwt niet meer ('Cannot dot-source this command because it was defined in a
+            # different language mode', gemeten door core op 2026.12.5): een taak of een kindproces van een script voor de VM gebruikt de call-operator (zie New-TaskArgument in Install-SafetyNet.ps1).
+            $viaFile = @(Get-Content -LiteralPath $file.FullName | Where-Object { $_ -notmatch '^\s*#' -and $_ -match 'ExecutionPolicy\s+Bypass\s+-File' })
+            Assert-Equal 0 $viaFile.Count "$($file.Name) start geen script met powershell.exe -File (call-operator): $($viaFile -join ' | ')"
         }
         if ($null -eq $windowsPowerShell) {
             'SKIP: powershell.exe (Windows PowerShell 5.1) ontbreekt op deze machine; de syntaxis is niet met de parser van 5.1 gelezen.' | Out-Host
