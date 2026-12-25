@@ -10,9 +10,8 @@
 # de wachtrij van de image-runs (rise-azure) en werken nooit twee runs in dezelfde regio's tegelijk.
 # AVD (proef P-16): met avd aan worden enkele van de VM's session hosts van een host pool, met
 # Microsoft Entra-join, registratie, herstart en drain. De AVD-objecten komen in de regio die een mens
-# aanwijst (avd_region); de VM's blijven in hun eigen regio's. Bij een annulering moet de proefstap stoppen
-# en de job doorlopen (always() op jobniveau), zodat de opruimstap met een nieuwe aanmelding nog draait;
-# zie de toelichting bij de job.
+# aanwijst (avd_region); de VM's blijven in hun eigen regio's. Een annulering stopt de proefstap; de
+# opruimstappen met always() draaien daarna; zie de toelichting bij de job.
 name: Proof VM creation
 
 on:
@@ -146,17 +145,16 @@ jobs:
   vm-creation:
     name: VM-creation proof
     needs: check
-    # Zonder statusfunctie geldt success(). Bij een annulering evalueert de server de voorwaarde van elke draaiende job
-    # opnieuw: een job waarvan die voorwaarde waar blijft, wordt niet voor annulering gemarkeerd en loopt door, en na
-    # 5 minuten beeindigt GitHub alleen wat voor annulering is gemarkeerd. Bron: docs.github.com, Workflow cancellation
-    # reference (stap 1 tot en met 5). Daarom heeft deze job always(): de opruimstap draait tot zijn eigen tijdslimiet.
-    # Gemeten (run 51736681836, annulering tijdens de AVD-fase): met alleen die voorwaarde op de job stopte de annulering
-    # de proefstap niet. Een stap zonder voorwaarde heeft impliciet success(), en dat bleef bij het opnieuw evalueren waar
-    # (stap 3 van de bron): de proef liep na de annulering nog 9,5 minuten door tot hij klaar was en ruimde zelf op.
-    # Daarom hebben alle stappen vóór het opruimen success() && !cancelled(): bij een annulering wordt dat onwaar en
-    # stopt de runner de stap, terwijl de opruimstappen met always() blijven draaien. De controles zonder Azure moeten
-    # wel geslaagd zijn.
-    if: ${{ always() && needs.check.result == 'success' && github.ref == 'refs/heads/main' }}
+    # Een annulering markeert deze job: de runner stopt de lopende stap en de stappen met always() draaien daarna. Volgens
+    # docs.github.com (Workflow cancellation reference, stap 1 tot en met 5) beeindigt GitHub wat voor annulering is
+    # gemarkeerd 5 minuten na de annulering. Daarom vraagt de opruimstap eerst de verwijdering van de groepen met VM's
+    # (Azure handelt die ook af als de runner stopt) en komen de AVD-objecten als laatste; wat dan niet af is, ruimt de
+    # volgende run op via delete-after.
+    # Gemeten: een always() op de job laat de job een annulering overleven, maar de lopende stap stopt dan niet, ook niet met
+    # success() && !cancelled() op de stappen. Runs 51736681836 en 51741020920: de proefstap liep 9,5 en 6,3 minuten na de
+    # annulering door tot hij klaar was en ruimde zelf op. Daarom heeft deze job geen always(). De controles zonder Azure
+    # moeten geslaagd zijn: dat volgt uit needs en de impliciete success().
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: windows-latest
     # Opzetten (ongeveer 5 minuten), de proefstap (65) en de opruimstap (25) passen er met ruimte in.
     timeout-minutes: 120
@@ -167,24 +165,20 @@ jobs:
 
     steps:
       - name: Checkout
-        if: ${{ success() && !cancelled() }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up .NET
-        if: ${{ success() && !cancelled() }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
 
       - name: Build rise-plan
-        if: ${{ success() && !cancelled() }}
         run: dotnet build src/Rise.Plan/Rise.Plan.csproj -c Release
 
       - name: Sign in to Azure
         id: login
-        if: ${{ success() && !cancelled() }}
         uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -192,7 +186,6 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Run proof
-        if: ${{ success() && !cancelled() }}
         timeout-minutes: 65
         shell: pwsh
         env:
