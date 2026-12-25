@@ -384,6 +384,7 @@ function global:az {
                 $item.VmId = $Matches['vmid']
                 if ($method -eq 'put') {
                     $fake.Events.Add("check-put:$vm")
+                    $item.CheckScript = [string] $body.properties.source.script
                     $item.CheckPolls = 0
                     & $send @{ properties = @{ provisioningState = 'Succeeded' } }
                     return
@@ -399,6 +400,27 @@ function global:az {
                 }
                 if ($vm -in @($fake.Scenario.GuestUnreachable)) {
                     & $send @{ properties = @{ instanceView = @{ executionState = 'Failed'; exitCode = 1; output = '' } } }
+                    return
+                }
+                if ($item.CheckScript -like '*clmthis*') {
+                    $constrained = $vm -in @($fake.Scenario.ConstrainedHosts)
+                    $mode = if ($constrained) { 'ConstrainedLanguage' } else { 'FullLanguage' }
+                    $facts = "rise.clmthis=$mode`nrise.clmstrmethod=ok`nrise.clmdatemethod=ok`nrise.clmregexstatic=ok`nrise.clmenvstatic=ok`n"
+                    $facts += if ($constrained) {
+                        "rise.clmfilestatic=refused-Cannot-invoke-method.-Method-invocation-is-support`nrise.clmprocstatic=refused-Cannot-invoke-method.-Method-invocation-is-support`n" +
+                        "rise.clmnewobject=refused-Cannot-create-type.-Only-core-types-are-supported-`nrise.clmaddtype=refused-Cannot-add-type.-Definition-of-new-types-is-not-su`n"
+                    }
+                    else {
+                        "rise.clmfilestatic=ok`nrise.clmprocstatic=ok`nrise.clmnewobject=ok`nrise.clmaddtype=ok`n"
+                    }
+                    $facts += "rise.clmfresh=$mode`nrise.clmfileown=exit0-out22-err0`n"
+                    $facts += if ($constrained) {
+                        "rise.clmfileprobe=exit1-out0-err334`nrise.clmfileprobeerr=C--RISE-probe.ps1---Cannot-dot-source-this-command-beca`nrise.clmcallprobe=exit0-out480-err0`n"
+                    }
+                    else {
+                        "rise.clmfileprobe=exit0-out480-err0`nrise.clmcallprobe=exit0-out480-err0`n"
+                    }
+                    & $send @{ properties = @{ instanceView = @{ executionState = 'Succeeded'; exitCode = 0; output = $facts } } }
                     return
                 }
                 $restarted = $item.Restarted
@@ -904,8 +926,9 @@ Invoke-RiseTest -Name 'AVD: de hele keten slaagt, het token komt nooit in de uit
         -Message 'geen ruwe uitvoer van Azure of van de VM en geen ID in het log'
     $runCommandBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-agent' -and $_.Method -eq 'put' })
     Assert-Equal 3 $runCommandBodies.Count 'een run command voor de agent per host'
-    $checkBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-check' -and $_.Method -eq 'put' })
+    $checkBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-check' -and $_.Method -eq 'put' -and $_.Json -notmatch 'clmthis' })
     Assert-Equal 3 $checkBodies.Count 'een run command voor de meting per host'
+    Assert-Equal 3 @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-check' -and $_.Method -eq 'put' -and $_.Json -match 'clmthis' }).Count 'en een voor de meting van de taalmodus per host'
     foreach ($bodyItem in $checkBodies) {
         Assert-True -Condition ($bodyItem.Json -notlike "*$script:Token*" -and $bodyItem.Json -notmatch 'protectedParameters|RegistrationToken') `
             -Message 'het run command van de meting heeft geen token en geen beschermde parameter'
@@ -949,7 +972,7 @@ Invoke-RiseTest -Name 'AVD: de hele keten slaagt, het token komt nooit in de uit
         'drain:',
         'session-list'
     ) -Message 'groep, uitrol, token, extensie, agent, herstart na de installatie, registratie, intrekken, herstart, meting in de VM, hartslag, drain, eindcontrole'
-    Assert-Equal 3 @($fake.Events | Where-Object { $_ -like 'check-put:*' }).Count 'een meting in de VM per host, na de herstart'
+    Assert-Equal 6 @($fake.Events | Where-Object { $_ -like 'check-put:*' }).Count 'een meting in de VM per host na de herstart, en een meting van de taalmodus per host na de eindcontrole'
     foreach ($item in $state.Hosts) {
         Assert-True -Condition ($item.Guest -is [hashtable] -and $item.Guest['bootloader'] -eq 'Running' -and $null -ne $item.BootUtc -and
             $null -ne $item.BootAfterRequestSeconds -and $item.BootUtc -ge $item.RestartStartedUtc.AddSeconds(-1)) `
@@ -1555,10 +1578,20 @@ Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het scri
     $markdown = (Format-ProofAvdLines -Avd $state) -join "`n"
     Assert-True -Condition ($markdown -match 'geinstalleerd door C:\\RISE\\bin\\register-host\.ps1 van het image') -Message 'de samenvatting zegt dat het image de agent installeerde'
     Assert-True -Condition ($markdown -match 'Taalmodus van PowerShell in het Run Command van de registratie: ConstrainedLanguage \(1x\), FullLanguage \(1x\)\.') -Message 'de samenvatting toont de taalmodus per soort, met aantallen'
+    $language03 = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0].Language
+    $language04 = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-04' })[0].Language
+    Assert-True -Condition ($language03.clmthis -eq 'FullLanguage' -and $language04.clmthis -eq 'ConstrainedLanguage' -and $language04.clmfilestatic -like 'refused-Cannot-invoke-method*') `
+        -Message 'de meting van de taalmodus na de herstart staat per host in de uitkomst, met de reden van een geweigerde aanroep'
+    Assert-True -Condition ($markdown -match 'PowerShell in de VM na de herstart' -and $markdown -match 'rp\d{6}-04: dit script draait in ConstrainedLanguage; een nieuwe sessie van powershell\.exe krijgt ConstrainedLanguage; toegestaan: methode op een tekst, methode op een datum, statische methode van \[regex\], statisch lid van \[System\.Environment\]; geweigerd: statische methode van \[System\.IO\.File\] \(Cannot-invoke-method\.-Method-invocation-is-support\); ' `
+            -and $markdown -match 'powershell\.exe -File C:\\RISE\\probe\.ps1: exit1-out0-err334 \(eerste foutregel C--RISE-probe\.ps1---Cannot-dot-source-this-command-beca\); de probe met de call-operator: exit0-out480-err0') `
+        -Message 'de samenvatting toont wat PowerShell in de VM toestaat en weigert, en wat -File en de call-operator met de probe deden'
+    $checkBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-check' -and $_.Method -eq 'put' })
+    Assert-True -Condition (@($checkBodies | Where-Object { $_.Json -match 'clmreduced' -and $_.Json -match 'WaitForExit' }).Count -ge 2 -and @($checkBodies | Where-Object { $_.Json -match 'clmthis' }).Count -eq 2) `
+        -Message 'de meting na de herstart bevat het deel voor een beperkte taalmodus voor het deel met .NET, en de taalmeting is een eigen Run Command per host'
     $scriptRun = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall script
     Assert-True -Condition ($scriptRun.State.Passed -and ((Format-ProofAvdLines -Avd $scriptRun.State) -join "`n") -match 'geinstalleerd door het eigen script van de proef') `
         -Message 'met -AgentInstall script blijft het eigen script van de proef en de samenvatting zegt dat'
-    Assert-True -Condition (((Format-ProofAvdLines -Avd $scriptRun.State) -join "`n") -notmatch 'Taalmodus') -Message 'zonder gemeten taalmodus komt de regel er niet'
+    Assert-True -Condition (((Format-ProofAvdLines -Avd $scriptRun.State) -join "`n") -notmatch 'Taalmodus van PowerShell in het Run Command van de registratie') -Message 'zonder gemeten taalmodus komt de regel er niet'
 }
 
 Invoke-RiseTest -Name 'AVD: een mislukte installatie door het image toont de reden van register-host.ps1 en houdt de andere hosts niet tegen' -Action {
@@ -1824,6 +1857,106 @@ $xml = $reader.ReadToEnd()
     }
     finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-RiseTest -Name 'AVD: de meting voor een beperkte taalmodus gebruikt alleen wat Constrained Language Mode toestaat, draait daarin, en doet in FullLanguage niets' -Action {
+    $path = Join-Path $script:ProofDirectory 'guest\Get-AvdGuestCheckClm.ps1'
+    $text = [System.IO.File]::ReadAllText($path)
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref] $null, [ref] $parseErrors)
+    Assert-Equal 0 @($parseErrors).Count 'het script is geldig PowerShell'
+    $methodCalls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true))
+    $staticMembers = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.MemberExpressionAst] -and $node.Static }, $true))
+    $typeLiterals = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.TypeExpressionAst] }, $true))
+    $forbidden = @($ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and
+        $node.GetCommandName() -in @('Add-Type', 'New-Object', 'Invoke-Expression', 'Invoke-Command', 'Start-Process', 'Out-File', 'Set-Content', 'Add-Content')
+    }, $true))
+    Assert-Equal 0 $methodCalls.Count 'geen methodeaanroepen'
+    Assert-Equal 0 $staticMembers.Count 'geen statische leden van een type'
+    Assert-Equal 0 $typeLiterals.Count 'geen typeliteralen buiten een cast'
+    Assert-Equal 0 $forbidden.Count 'geen Add-Type, New-Object, Invoke-Expression, Start-Process en geen bestanden schrijven met een cmdlet'
+    Assert-True -Condition ($text -notmatch '[^\x00-\x7F]' -and $text -notmatch 'RegistrationToken') -Message 'alleen ASCII en het token komt er niet in voor'
+
+    # In a session that is switched to Constrained Language Mode the part answers with the facts the pipeline needs and ends the
+    # script; in a normal session it does nothing, so the part that follows (with .NET) runs.
+    $pwsh = (Get-Process -Id $PID).Path
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-clm-check-' + [guid]::NewGuid().ToString('N'))
+    [void] [System.IO.Directory]::CreateDirectory($root)
+    try {
+        $both = Join-Path $root 'both.ps1'
+        [System.IO.File]::WriteAllText($both, ($text + "`nWrite-Output 'after-the-guard'`n"), $script:Utf8)
+        $run = {
+            param($Mode)
+            $harness = Join-Path $root "harness-$Mode.ps1"
+            $lines = @(
+                $(if ($Mode -eq 'clm') { '$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage''' } else { '$null = 0' }),
+                'Write-Output (''mode='' + $ExecutionContext.SessionState.LanguageMode)',
+                "& '$both'",
+                'Write-Output (''exit='' + $LASTEXITCODE)'
+            )
+            [System.IO.File]::WriteAllText($harness, ($lines -join "`r`n"), $script:Utf8)
+            return ((& $pwsh -NoProfile -File $harness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+        }
+        $constrained = & $run 'clm'
+        Assert-True -Condition ($constrained -match '(?m)^mode=ConstrainedLanguage' -and $constrained -match '(?m)^rise\.langmode=ConstrainedLanguage$' -and $constrained -match '(?m)^rise\.clmreduced=yes$' -and $constrained -notmatch 'after-the-guard' -and $constrained -match '(?m)^exit=0') `
+            -Message "in een beperkte sessie antwoordt het deel en eindigt het script ($constrained)"
+        $names = @('boottime', 'uptime', 'bootloader', 'rdagent', 'termservice', 'guestagent', 'registered', 'aadjoined', 'fbresult', 'fbfailure', 'fbreboot', 'fbfirewall', 'fwout', 'fwon', 'fwsource', 'probestate', 'agenterrors', 'lasterrorid', 'fwdrops', 'fwaudit', 'bootstart', 'evgateway', 'evsocket', 'evbroker', 'svctimeouts')
+        $missing = @($names | Where-Object { $constrained -notmatch "(?m)^rise\.$_=\S+$" })
+        Assert-Equal 0 $missing.Count "elk feit dat de proef nodig heeft, staat erin (ontbreekt: $($missing -join ', '))"
+        $facts = ConvertFrom-ProofAvdFacts -Output $constrained
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem
+        $expected = [DateTimeOffset]::new($os.LastBootUpTime.ToUniversalTime()).ToUnixTimeSeconds()
+        Assert-True -Condition ($facts.ContainsKey('boottime') -and [math]::Abs([long] $facts['boottime'] - $expected) -le 3) -Message "de starttijd komt overeen met die van Windows ($($facts['boottime']) tegen $expected)"
+        Assert-True -Condition ($null -ne (ConvertFrom-ProofAvdBootTime -Facts $facts)) -Message 'de pipeline leest de starttijd'
+        Assert-True -Condition ($constrained -notmatch 'Cannot invoke method|Cannot create type|Cannot access|not supported in this language mode') -Message 'geen klacht van Constrained Language Mode'
+        $normal = & $run 'full'
+        Assert-True -Condition ($normal -match '(?m)^mode=FullLanguage' -and $normal -notmatch '(?m)^rise\.' -and $normal -match '(?m)^after-the-guard$') -Message "in een gewone sessie doet het deel niets en loopt het script door ($normal)"
+    }
+    finally {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-RiseTest -Name 'AVD: de meting van de taalmodus meldt per onderdeel ok of geweigerd met een korte reden, en wat -File en de call-operator met een script doen' -Action {
+    $path = Join-Path $script:ProofDirectory 'guest\Measure-LanguageMode.ps1'
+    $text = [System.IO.File]::ReadAllText($path)
+    $parseErrors = $null
+    [void] [System.Management.Automation.Language.Parser]::ParseInput($text, [ref] $null, [ref] $parseErrors)
+    Assert-Equal 0 @($parseErrors).Count 'het script is geldig PowerShell'
+    Assert-True -Condition ($text -notmatch '[^\x00-\x7F]' -and $text -notmatch 'RegistrationToken') -Message 'alleen ASCII en het token komt er niet in voor'
+    $pwsh = (Get-Process -Id $PID).Path
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-clm-measure-' + [guid]::NewGuid().ToString('N'))
+    [void] [System.IO.Directory]::CreateDirectory($root)
+    try {
+        $run = {
+            param($Mode)
+            $harness = Join-Path $root "harness-$Mode.ps1"
+            $lines = @(
+                $(if ($Mode -eq 'clm') { '$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage''' } else { '$null = 0' }),
+                "& '$path'",
+                'Write-Output (''exit='' + $LASTEXITCODE)'
+            )
+            [System.IO.File]::WriteAllText($harness, ($lines -join "`r`n"), $script:Utf8)
+            return ((& $pwsh -NoProfile -File $harness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+        }
+        $constrained = & $run 'clm'
+        Assert-True -Condition ($constrained -match '(?m)^rise\.clmthis=ConstrainedLanguage$' -and $constrained -match '(?m)^rise\.clmstrmethod=ok$' -and $constrained -match '(?m)^rise\.clmdatemethod=ok$' `
+                -and $constrained -match '(?m)^rise\.clmfilestatic=refused-Cannot-invoke-method\.-Method-invocation-is-support$' -and $constrained -match '(?m)^rise\.clmnewobject=refused-Cannot-create-type\.' -and $constrained -match '(?m)^rise\.clmaddtype=refused-Cannot-add-type\.' -and $constrained -match '(?m)^exit=0') `
+            -Message "in een beperkte sessie zijn methoden op kerntypen toegestaan en worden andere types met een korte reden geweigerd ($constrained)"
+        Assert-True -Condition ($constrained -match '(?m)^rise\.clmfresh=(FullLanguage|ConstrainedLanguage)$' -and $constrained -match '(?m)^rise\.clmfileown=exit0-out\d+-err0$' -and $constrained -match '(?m)^rise\.clmfileprobe=none$') `
+            -Message "een nieuwe sessie, een eigen script met -File en het ontbreken van de probe worden gemeld ($constrained)"
+        $normal = & $run 'full'
+        Assert-True -Condition ($normal -match '(?m)^rise\.clmthis=FullLanguage$' -and $normal -match '(?m)^rise\.clmfilestatic=ok$' -and $normal -match '(?m)^rise\.clmnewobject=ok$' -and $normal -match '(?m)^rise\.clmaddtype=ok$') `
+            -Message "in een gewone sessie is alles toegestaan ($normal)"
+        Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'Temp\rise-clm-unsigned.ps1'))) -Message 'het tijdelijke script is weer weg'
+        $facts = ConvertFrom-ProofAvdFacts -Output $constrained
+        Assert-True -Condition ($facts.Count -ge 11) -Message 'de proef leest de feiten (korte waarden van een vaste vorm)'
+    }
+    finally {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 

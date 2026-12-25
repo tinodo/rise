@@ -1389,6 +1389,7 @@ function Invoke-ProofAvd {
                 BootUtc = $null
                 BootAfterRequestSeconds = $null
                 Guest = $null
+                Language = $null
                 Diagnosis = ''
                 LastHeartbeat = $null
                 LockdownProblem = ''
@@ -1564,7 +1565,10 @@ function Invoke-ProofAvd {
         # and ConvertTo-Json then walks the whole drive object (very slow, and it runs out of memory).
         $installFile = if ($AgentInstall -eq 'image') { 'Register-ViaImage.ps1' } else { 'Install-AvdAgent.ps1' }
         $guestScript = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory "guest\$installFile"))
-        $guestCheckScript = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Get-AvdGuestCheck.ps1'))
+        # The check after the restart: a part for a session that is not in FullLanguage (cmdlets only) in front of the
+        # part that uses .NET; in FullLanguage the first does nothing.
+        $guestCheckScript = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Get-AvdGuestCheckClm.ps1')) + "`n" +
+            [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Get-AvdGuestCheck.ps1'))
         Write-ProofAvdLog ("AVD: de agent wordt geinstalleerd {0}." -f $(if ($AgentInstall -eq 'image') { 'door register-host.ps1 van het image' } else { 'door het script van de proef' }))
         foreach ($item in $hosts) {
             $item.InstallVia = $AgentInstall
@@ -1967,6 +1971,29 @@ function Invoke-ProofAvd {
         }
         $state.Inventory = $inventory
         $state.Phases['eindcontrole'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+
+        # 10a. What PowerShell allows in the VM and what happens when a script is started in the ways that matter for RISE
+        # (guest\Measure-LanguageMode.ps1), one Run Command for all drained hosts. Never a reason to fail the proof.
+        $languageHosts = @($hosts | Where-Object { $_.Stage -eq 'drained' })
+        if ($languageHosts.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+            $phaseStart = [datetime]::UtcNow
+            try {
+                $languageText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Measure-LanguageMode.ps1'))
+                $languageAnswers = Invoke-ProofAvdGuestCheck `
+                    -Hosts $languageHosts -SubscriptionId $SubscriptionId -ScriptText $languageText `
+                    -TimeoutMinutes (4 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+                foreach ($item in $languageHosts) {
+                    $answer = $languageAnswers[$item.VmName]
+                    if ($null -ne $answer -and $answer.State -eq 'Succeeded' -and $answer.Facts.ContainsKey('clmthis')) {
+                        $item.Language = $answer.Facts
+                    }
+                }
+            }
+            catch {
+                $state.Notes.Add('De meting van de taalmodus in de VM is niet gelukt: ' + (Protect-RiseText -Text $_.Exception.Message))
+            }
+            $state.Phases['taalmodus'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+        }
 
         # 10b. The audit events of App Control about the AVD components, from the host whose log was made bigger.
         # Meant for the owner of the allow list of the image; never a reason to fail the proof: a problem is a note.
