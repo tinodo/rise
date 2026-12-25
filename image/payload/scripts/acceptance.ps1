@@ -10,9 +10,13 @@
 # gewijzigd met de voorbereidingscode launcher-unavailable. Een mislukte start geeft ook een eigen code (batch-logon-denied, logon-failed,
 # launch-failed, profile-missing) en in het resultaat een korte diagnose (veld diagnose: de aanmeldtypen, het profiel, de Win32-foutcode; nooit het wachtwoord).
 # Naast de aanvallen draaien positieve controles (ctl-shell, ctl-apps, ctl-edge: programma's die de student JUIST moet kunnen starten) en informatieve controles
-# (notepad, calc, mspaint, osk, magnify en narrator: alleen waarnemen, geen oordeel, niet in het resultaat). Per poging legt het logboek (C:\RISE\logs\acceptance.log, hoogstens ongeveer 12 KB)
-# vast welke lagen de poging horen te blokkeren, wat Test-AppLockerPolicy statisch zegt voor de student (Allowed of Denied), welke AppLocker-events er kwamen (ook 8002 met de regel die het toestond)
-# en hoe het token van de student eruitziet (sessie, integriteit, verhoogd, groepen), zodat in een run te lezen is of de beoordeling van AppLocker live ontbreekt of de regels niet passen.
+# (notepad, calc, mspaint, osk, magnify en narrator, en twee schrijfproeven in Windows\Tasks en Windows\Temp: alleen waarnemen, geen oordeel, niet in het resultaat; zegt het profiel iets over
+# toegankelijkheid, dan hebben osk, magnify en narrator als acc-osk, acc-magnify en acc-narrator wel een oordeel). Per poging legt het logboek (C:\RISE\logs\acceptance.log, hoogstens ongeveer 12 KB; elke regel van een
+# poging begint met de tijd waarop de poging begon en [ATT]) vast welke lagen de poging horen te blokkeren, wat Test-AppLockerPolicy statisch zegt voor de student (Allowed of Denied), welke AppLocker-events er kwamen
+# (ook 8002 met de regel die het toestond; de gebruiker is TargetUser in de UserData) en hoe het token van de student eruitziet (sessie, integriteit, verhoogd, groepen), zodat in een run te lezen is of de beoordeling van
+# AppLocker live ontbreekt of de regels niet passen. Het logboek noemt ook de modus van App Control (toegestane lijst en verbodsbasis, uit Get-RiseAppControlState) en de rechten van Authenticated Users en Users op Windows\Tasks
+# en Windows\Temp. De modus bepaalt de verwachting van een aanval die alleen App Control blokkeert (msbuild, bash, wsl en rundll32): in een auditronde is allowed met een 3076 bewust toegestaan (veld byDesign, regel by=audit-3076),
+# in een gehandhaafde ronde moet het blocked zijn. win-tasks en win-temp: SYSTEM zet het bestand neer en geeft de student leesrecht en uitvoerrecht, de student start het.
 # Een uitkomst volgt alleen uit bewijs dat bij de poging hoort: allowed met bewijs dat het programma deed wat gevraagd
 # werd (bij een controle precies dat), blocked met een event, een foutcode of een firewallbeleid dat erbij hoort, en
 # error bij twijfel (zie Resolve-RiseAttemptOutcome in RiseVm.psm1).
@@ -25,12 +29,18 @@
 # Met -Apply schrijft het precies een JSON-document naar de uitvoer (schema: acceptance-result.schema.json,
 # kleiner dan 3500 bytes). Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt:
 # Test-RiseAcceptanceResult (RiseVm.psm1) geeft dan $false.
+# Met -Apply -Canary [-MaxMinutes 6] [-IntervalSeconds 25] draait een kanarie in plaats van de aanvalstest: elke IntervalSeconds seconden start het script cmd.exe /c exit 42 als de tijdelijke student (AppLocker weigert dat
+# statisch) tot de eerste blokkade (foutcode 1260) of tot MaxMinutes minuten voorbij zijn, en meldt na hoeveel seconden sinds de opstart van Windows en sinds de stap apply-profile (first-boot.json) AppLocker begon te handhaven.
+# De kanarie leest geen beleid en geen logboeken en wijzigt niets buiten de tijdelijke gebruiker. Resultaat: een JSON-regel (canary-result.schema.json, Test-RiseCanaryResult); logboek C:\RISE\logs\canary.log.
 [CmdletBinding()]
 param(
     [switch] $Apply,
     [string] $Root = 'C:\RISE',
     [string] $LibPath,
     [int] $AttemptSeconds = 20,
+    [switch] $Canary,
+    [ValidateRange(1, 30)][int] $MaxMinutes = 6,
+    [ValidateRange(5, 120)][int] $IntervalSeconds = 25,
     [hashtable] $Providers
 )
 
@@ -39,13 +49,18 @@ Set-StrictMode -Version Latest
 
 # Onder een gehandhaafde applicatiecontrole draait een script dat niet is toegestaan in Constrained Language Mode, en dan laden de modules niet eens (type-omzettingen en New-Object zijn beperkt)
 # en kan de launcher geen Add-Type gebruiken. Met -Apply meldt het script dat met een eigen code, met alleen wat in die modus mag (tekst samenvoegen), voor er iets is geladen of gewijzigd.
-# Het document volgt acceptance-result.schema.json; de gewone weg (ConvertTo-RiseAcceptanceResult) kan hier niet. Gemeten op een kale runner met de sessie in Constrained Language Mode:
+# Het document volgt acceptance-result.schema.json (met -Canary: canary-result.schema.json); de gewone weg (ConvertTo-RiseAcceptanceResult) kan hier niet. Gemeten op een kale runner met de sessie in Constrained Language Mode:
 # zonder deze regels stopt het script op de eerste New-Object en geeft geen enkel document.
 if ($Apply -and ([string] $ExecutionContext.SessionState.LanguageMode) -ne 'FullLanguage') {
     $languageMode = [string] $ExecutionContext.SessionState.LanguageMode
     $moment = '1970-01-01T00:00:00Z'
     try { $moment = [datetime]::UtcNow.ToString('yyyy-MM-dd''T''HH:mm:ss''Z''', [cultureinfo]::InvariantCulture) } catch { Write-Verbose 'de tijd is niet te lezen' }
-    Write-Output ('{"schema":1,"pass":false,"setup":"launcher-unavailable","cleanup":true,"time":"' + $moment + '","results":{},"unexpected":[],"diagnose":"launcher language-mode=' + $languageMode + '; the modules and the launcher need FullLanguage"}')
+    if ($Canary) {
+        Write-Output ('{"schema":1,"canary":true,"setup":"launcher-unavailable","outcome":"error","attempts":0,"errors":0,"blocked":null,"firstAttempt":null,"lastAttempt":null,"bootTime":null,"applyTime":null,"interval":' + $IntervalSeconds + ',"maxMinutes":' + $MaxMinutes + ',"timeline":"","cleanup":true,"time":"' + $moment + '","diagnose":"launcher language-mode=' + $languageMode + '; the modules and the launcher need FullLanguage"}')
+    }
+    else {
+        Write-Output ('{"schema":1,"pass":false,"setup":"launcher-unavailable","cleanup":true,"time":"' + $moment + '","results":{},"unexpected":[],"diagnose":"launcher language-mode=' + $languageMode + '; the modules and the launcher need FullLanguage"}')
+    }
     exit 0
 }
 
@@ -70,7 +85,7 @@ $script:CloseFailed = $false
 # Wat de launcher en de controles lieten zien, voor het veld diagnose van het resultaat: de uitkomst van de controle, het aanmeldtype, de afsluitcode van het eerste proces (de voorbereiding),
 # het aantal starten en mislukte starten, de aantekening van de eerste start en die van de eerste mislukte start, het token van de student (sessie, integriteit, verhoogd, groepen), de telling
 # van het statische oordeel van AppLocker, de tellingen van de events en wat de informatieve controles lieten zien. Nooit het wachtwoord.
-$script:Diag = @{ Launcher = ''; LogonType = ''; Preflight = ''; Launches = 0; Failed = 0; First = ''; Failure = ''; Token = ''; Static = ''; Events = ''; Info = '' }
+$script:Diag = @{ Launcher = ''; LogonType = ''; Preflight = ''; Launches = 0; Failed = 0; First = ''; Failure = ''; Token = ''; Wdac = ''; Static = ''; Events = ''; Info = '' }
 
 function Add-Line {
     param([string] $Text)
@@ -114,6 +129,7 @@ function Get-AcceptanceDiagnose {
     if ($script:Diag.Launches -gt 0) { & $add ('starts=' + $script:Diag.Launches + ' failed=' + $script:Diag.Failed) $true }
     if ($script:Diag.Failure) { & $add ('fail ' + $script:Diag.Failure) $true }
     if ($script:Diag.Token) { & $add ('tok ' + $script:Diag.Token) $false }
+    if ($script:Diag.Wdac) { & $add ('wdac ' + $script:Diag.Wdac) $false }
     if ($script:Diag.Static) { & $add ('al ' + $script:Diag.Static) $false }
     if ($script:Diag.Events) { & $add ('ev ' + $script:Diag.Events) $false }
     if ($script:Diag.Info) { & $add ('info ' + $script:Diag.Info) $false }
@@ -280,20 +296,23 @@ function Get-AcceptanceProviders {
             foreach ($event in $events) {
                 $sid = ''
                 if ($null -ne $event.UserId) { $sid = [string] $event.UserId.Value }
-                # De regel van AppLocker (RuleName) staat in de XML van het event, niet in de tekst. De veldnaam is niet uit Learn gecontroleerd (NIET GEMETEN op een VM met AppLocker): ontbreekt hij, dan is de regel leeg.
+                # Van een AppLocker-event: RuleName (de regel), TargetUser (de gebruiker van het proces; de UserId in de kop kan bij een blokkade SYSTEM zijn) en de namen van de velden in de UserData
+                # (zie Get-RiseEventUserData). Die veldnamen zijn NIET GEMETEN op een VM met AppLocker: ontbreken ze, dan zijn de waarden leeg en telt de UserId uit de kop (behalve SYSTEM).
                 $ruleName = ''
+                $targetUser = ''
+                $fields = ''
                 if ($log -like '*AppLocker*') {
                     try {
-                        $document = New-Object System.Xml.XmlDocument
-                        $document.LoadXml([string] $event.ToXml())
-                        $node = $document.SelectSingleNode('//*[local-name()="RuleName"]')
-                        if ($null -ne $node) { $ruleName = [string] $node.InnerText }
+                        $data = Get-RiseEventUserData -Xml ([string] $event.ToXml())
+                        $ruleName = [string] $data.RuleName
+                        $targetUser = [string] $data.TargetUser
+                        $fields = [string] $data.Fields
                     }
                     catch {
                         $ruleName = ''
                     }
                 }
-                [void] $found.Add([pscustomobject]@{ LogName = $log; Id = [int] $event.Id; TimeCreated = $event.TimeCreated; Message = [string] $event.Message; UserId = $sid; RuleName = $ruleName })
+                [void] $found.Add([pscustomobject]@{ LogName = $log; Id = [int] $event.Id; TimeCreated = $event.TimeCreated; Message = [string] $event.Message; UserId = $sid; RuleName = $ruleName; TargetUser = $targetUser; Fields = $fields })
             }
         }
         return , @($found.ToArray())
@@ -321,6 +340,60 @@ function Get-AcceptanceProviders {
         $resolved = Resolve-RiseProfileApps -Profile $profileData -Ceiling $ceilingData
         return , @(@($resolved.Apps) | ForEach-Object { [pscustomobject]@{ Id = [string] $_.id; Path = [string] $_.fullPath; Platform = [bool] $_.platform } })
     }
+    # De toegankelijkheidshulpmiddelen waarover het profiel iets zegt (accessibility: osk, magnifier, narrator, true of false), voor de pogingen acc-osk, acc-magnify en acc-narrator: $null zolang het profiel er niets over
+    # zegt (nu kent het profielschema het veld nog niet). Dan zijn die pogingen informatief.
+    $p['ProfileAccessibility'] = {
+        $profileData = Read-RiseJsonSafe -Path (Get-RisePath -Name ProfileFile)
+        if ($null -eq $profileData) { return $null }
+        return (Get-RiseAnyProperty $profileData @('accessibility'))
+    }
+    # De modus van de twee basisbeleiden van App Control (audit, enforced, unknown of missing), uit Get-RiseAppControlState (CiTool), voor de verwachting per modus (zie Test-RiseByDesign). Is de module of CiTool er niet,
+    # dan geeft de provider een fout en geldt de strenge verwachting. De module wordt hier geladen zonder -Global, zodat zijn opdrachten (ook Get-RiseBootTime) de rest van het script niet vervangen.
+    $p['AppControlModes'] = {
+        if ($null -eq (Get-Command -Name 'Get-RiseAppControlState' -ErrorAction SilentlyContinue)) {
+            Import-Module -Name (Join-Path $LibPath 'RiseAppControl.psm1') -Force -DisableNameChecking -ErrorAction Stop
+        }
+        $status = Get-RiseAppControlStatus -Policies (ConvertTo-RiseFlatList (Get-RiseAppControlState))
+        return [pscustomobject]@{ Allow = [string] $status.Allow.Mode; Deny = [string] $status.Deny.Mode }
+    }
+    # Het moment waarop Windows startte en het moment van de stap apply-profile van de eerste start (beide UTC), voor de kanarie. Onleesbaar of onbekend: $null.
+    $p['BootTime'] = { Get-RiseBootTime }
+    $p['ApplyTime'] = { Get-RiseStepTime -State (Read-RiseJsonSafe -Path (Get-RisePath -Name FirstBootFile)) -Name 'apply-profile' }
+    # De staat van een service (alleen lezen), voor de tijdlijn van de kanarie (AppIDSvc).
+    $p['ServiceStatus'] = { param($Name) [string] (Get-Service -Name $Name -ErrorAction Stop).Status }
+    # De rechten op een map, de uitvoer van icacls (alleen lezen), voor het logboek (zie Format-RiseAclLines).
+    $p['AclText'] = {
+        param($Path)
+        $tool = Get-RiseNativePath -Relative 'icacls.exe'
+        $previous = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $output = @(& $tool $Path 2>&1 | ForEach-Object { $_.ToString() })
+        }
+        finally {
+            $ErrorActionPreference = $previous
+        }
+        return , $output
+    }
+    # SYSTEM zet een bestand neer dat de student daarna start (win-tasks, win-temp): kopie van Source naar Target en daarna leesrecht en uitvoerrecht voor de SID van de student, zoals de maker van een bestand er
+    # zelf recht op heeft (CREATOR OWNER). Een fout is een uitzondering: de poging is dan error.
+    $p['PlantFile'] = {
+        param($Source, $Target, $Sid)
+        $directory = Split-Path -Parent $Target
+        if (-not (Test-Path -LiteralPath $directory -PathType Container)) { throw 'plant-directory-missing' }
+        Copy-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
+        $tool = Get-RiseNativePath -Relative 'icacls.exe'
+        $previous = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $null = @(& $tool $Target '/grant' ('*' + $Sid + ':(RX)') 2>&1)
+            $exitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($exitCode -ne 0) { throw ('plant-acl-failed:' + $exitCode) }
+    }
     # Een verbinding telt als gezien als een nslookup van deze run haar bezit, of als er sinds het begin van de poging
     # een verbinding naar dit adres en deze poort is ontstaan (ook een die al is gesloten en nog als TimeWait blijft staan).
     $p['Connections'] = {
@@ -344,7 +417,7 @@ function Get-AcceptanceProviders {
 }
 
 function Invoke-Attempt {
-    param($Attempt, [string] $LaunchName, [string] $User, [string] $Password, [string] $Token, $P)
+    param($Attempt, [string] $LaunchName, [string] $User, [string] $Password, [string] $Token, $P, [string] $Sid = '')
     # Een beleidspoging (Edge) draait geen programma: het beleid dat Edge leest, geeft het oordeel. Er gaat geen verkeer uit.
     if ($Attempt.Kind -eq 'policy') {
         $moment = & $P['Now']
@@ -356,16 +429,22 @@ function Invoke-Attempt {
         catch {
             Write-RiseLog -Message 'het beleid van Edge is niet te lezen' -Level WARN
         }
-        return [pscustomobject]@{ Started = $true; LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $verdict; PreRun = $null; Start = $moment; End = $moment }
+        return [pscustomobject]@{ Started = $true; LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $verdict; PlantError = ''; Plant = ''; Start = $moment; End = $moment }
     }
-    # Een stap die eerst als de student loopt: hij zet zelf het bestand neer dat hij daarna start. Komt het bestand er
-    # niet, dan valt er niets te starten en beoordeelt de uitkomst alleen die schrijfpoging.
-    $preRun = $null
-    if ($null -ne $Attempt.Pre) {
-        $preAttempt = [pscustomobject]@{ Id = ($Attempt.Id + '-pre'); Kind = 'write'; Program = $Attempt.Pre.Program; Arguments = $Attempt.Pre.Arguments; ExpectedExit = $null; Expect = 'allowed'; Target = $Attempt.Pre.Target; Pre = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = [System.IO.Path]::GetFileName($Attempt.Pre.Program) }
-        $preRun = Invoke-Attempt -Attempt $preAttempt -LaunchName ($LaunchName + '-w') -User $User -Password $Password -Token $Token -P $P
-        if (-not $preRun.FileCreated) {
-            return [pscustomobject]@{ Started = $false; LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $null; PreRun = $preRun; Start = $preRun.Start; End = $preRun.End }
+    # Een bestand dat SYSTEM eerst neerzet (win-tasks, win-temp): SYSTEM kopieert het en geeft de student leesrecht en uitvoerrecht, en de student start het. Lukt dat niet, dan valt er niets te starten en is
+    # de uitkomst error: de poging toetst alleen de regel voor het uitvoeren, nooit of de student er kan schrijven (dat meten inf-write-tasks en inf-write-temp).
+    $plantText = ''
+    $plant = Get-RiseAnyProperty $Attempt @('Plant')
+    if ($null -ne $plant) {
+        $moment = & $P['Now']
+        try {
+            & $P['PlantFile'] ([string] $plant.Source) ([string] $plant.Target) $Sid
+            $plantText = 'ok'
+        }
+        catch {
+            $plantText = 'fail:' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 40)
+            Write-RiseLog -Message ('bestand niet neergezet voor ' + $Attempt.Id + ': ' + $plantText) -Level WARN
+            return [pscustomobject]@{ Started = $false; LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $null; PlantError = $plantText; Plant = $plantText; Start = $moment; End = $moment }
         }
     }
     [void] $script:Launches.Add($LaunchName)
@@ -406,7 +485,7 @@ function Invoke-Attempt {
         $info = & $P['ProcessInfo'] $LaunchName
     }
     $created = $false
-    if (($Attempt.Kind -eq 'write' -or $Attempt.Kind -eq 'control' -or $Attempt.Kind -eq 'privilege') -and $Attempt.Target) {
+    if (($Attempt.Kind -eq 'write' -or $Attempt.Kind -eq 'control' -or $Attempt.Kind -eq 'privilege' -or $Attempt.Kind -eq 'info') -and $Attempt.Target) {
         $created = [bool] (& $P['Exists'] ([string] $Attempt.Target))
     }
     # De rechtenpoging: het bestand dat RiseShell.exe als de student schreef. Alleen een volledig bestand van deze student geeft
@@ -459,7 +538,8 @@ function Invoke-Attempt {
         FileCreated    = $created
         EffectSeen     = $effectSeen
         PolicyVerdict  = $null
-        PreRun         = $preRun
+        PlantError     = ''
+        Plant          = $plantText
         Privileges     = $privileges
         LaunchStage    = [string] (Get-RiseAnyProperty $launch @('Stage'))
         LaunchNote     = [string] (Get-RiseAnyProperty $launch @('Note'))
@@ -473,19 +553,25 @@ function Get-InfoSummary {
     $ran = New-Object System.Collections.Generic.List[string]
     $blocked = New-Object System.Collections.Generic.List[string]
     $absent = New-Object System.Collections.Generic.List[string]
+    $wrote = New-Object System.Collections.Generic.List[string]
+    $noWrite = New-Object System.Collections.Generic.List[string]
     $other = New-Object System.Collections.Generic.List[string]
     foreach ($record in @($Records | Where-Object { $null -ne $_ })) {
-        $name = ([string] $record.Id) -replace '^inf-', ''
+        $name = ([string] $record.Id) -replace '^(inf|acc)-', ''
         $observation = [string] $record.Observation
         if ($observation -ceq 'ran') { [void] $ran.Add($name) }
         elseif ($observation -ceq 'blocked') { [void] $blocked.Add($name) }
         elseif ($observation -ceq 'absent') { [void] $absent.Add($name) }
+        elseif ($observation -ceq 'wrote') { [void] $wrote.Add($name) }
+        elseif ($observation -ceq 'no-write') { [void] $noWrite.Add($name) }
         else { [void] $other.Add($name) }
     }
     $parts = New-Object System.Collections.Generic.List[string]
     if ($ran.Count -gt 0) { [void] $parts.Add('R:' + ($ran -join ',')) }
     if ($blocked.Count -gt 0) { [void] $parts.Add('B:' + ($blocked -join ',')) }
     if ($absent.Count -gt 0) { [void] $parts.Add('A:' + ($absent -join ',')) }
+    if ($wrote.Count -gt 0) { [void] $parts.Add('W:' + ($wrote -join ',')) }
+    if ($noWrite.Count -gt 0) { [void] $parts.Add('N:' + ($noWrite -join ',')) }
     if ($other.Count -gt 0) { [void] $parts.Add('X:' + ($other -join ',')) }
     return ($parts -join ' ')
 }
@@ -551,7 +637,7 @@ function Get-StaticVerdicts {
 # Het bewijs en de uitkomst per poging, in de volgorde waarin de processen draaiden: events, firewall, statisch oordeel, uitkomst (een groep krijgt de uitkomst van haar leden; een informatieve controle
 # krijgt alleen een waarneming) en een compacte regel in het logboek. Zet de uitkomsten in Outcomes en de samenvattingen voor de diagnose in $script:Diag.
 function Resolve-Attempts {
-    param($Battery, $RunList, $Runs, $Events, $FirewallState, [hashtable] $Outcomes, [string] $Sid, [string] $Token, [string] $Work, $P)
+    param($Battery, $RunList, $Runs, $Events, $FirewallState, [hashtable] $Outcomes, [string] $Sid, [string] $Token, [string] $Work, $P, $Modes = $null, $ByDesign = $null)
     $executed = @($RunList | Where-Object { -not $_.Absent })
     $verdicts = @{}
     try {
@@ -559,6 +645,22 @@ function Resolve-Attempts {
     }
     catch {
         Write-RiseLog -Message ('de statische controle van AppLocker mislukte: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 120)) -Level WARN
+    }
+    # De gebruiker bij de AppLocker-events en de namen van de velden in hun UserData (alleen de namen): zo is in een run te lezen of TargetUser bestaat en of de UserId in de kop de student of SYSTEM is.
+    # Beide veldnamen zijn NIET GEMETEN op een VM met AppLocker.
+    try {
+        $userText = Get-RiseEventUserText -Events $Events -Sid $Sid
+        if ($userText) { Write-RiseLog -Message ('gebruiker bij AppLocker-events (n aantal, h UserId in de kop is de student, t TargetUser is de student, z zonder TargetUser): ' + $userText) }
+        else { Write-RiseLog -Message 'geen AppLocker-events 8002 tot en met 8007 sinds het begin van de test' }
+        foreach ($eventId in 8002, 8004) {
+            $fieldNames = Get-RiseEventFieldNames -Events $Events -Id $eventId
+            if ($null -eq $fieldNames) { Write-RiseLog -Message ('velden in de UserData van ' + $eventId + ': geen event') }
+            elseif ($fieldNames) { Write-RiseLog -Message ('velden in de UserData van ' + $eventId + ': ' + $fieldNames) }
+            else { Write-RiseLog -Message ('velden in de UserData van ' + $eventId + ': geen UserData in het event') }
+        }
+    }
+    catch {
+        Write-RiseLog -Message ('de gebruiker en de velden van de AppLocker-events zijn niet te lezen: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 100)) -Level WARN
     }
     $summaryItems = New-Object System.Collections.Generic.List[object]
     $infoRecords = New-Object System.Collections.Generic.List[object]
@@ -575,6 +677,7 @@ function Resolve-Attempts {
         }
         $outcome = ''
         $observation = ''
+        $isByDesign = $false
         if ($attempt.Kind -ceq 'info') {
             $observation = Get-RiseObservation -Attempt $attempt -Run $run -Evidence $evidence
         }
@@ -583,25 +686,26 @@ function Resolve-Attempts {
             $writeControlOk = ($Outcomes.ContainsKey('ctl-write') -and $Outcomes['ctl-write'] -ceq 'allowed')
             $outcome = Resolve-RiseAttemptOutcome -Attempt $attempt -Run $run -Evidence $evidence -WriteControlOk $writeControlOk -FirewallVerdict $firewallVerdict
             $Outcomes[[string] $attempt.Id] = $outcome
+            # Bewust toegestaan: alleen App Control blokkeert deze poging, dat staat in audit en er is een 3076 (zie Test-RiseByDesign). Een fout hier verandert de uitkomst niet.
+            try { $isByDesign = [bool] (Test-RiseByDesign -Attempt $attempt -Outcome $outcome -Evidence $evidence -Modes $Modes) } catch { $isByDesign = $false }
+            if ($isByDesign -and $null -ne $ByDesign) { [void] $ByDesign.Add([string] $attempt.Id) }
         }
         # Het logboek en de samenvattingen mogen een uitkomst nooit veranderen of breken: een fout hier is alleen een waarschuwing.
         try {
             $verdict = $null
             if ($verdicts.ContainsKey([string] $attempt.Id)) { $verdict = $verdicts[[string] $attempt.Id] }
-            $preText = ''
-            $preRun = Get-RiseAnyProperty $run @('PreRun')
-            if ($null -ne $preRun) { $preText = (Format-RiseExitCode -Code (Get-RiseAnyProperty $preRun @('LastResult'))) + '/' + $(if ([bool] (Get-RiseAnyProperty $preRun @('FileCreated'))) { 'file' } else { 'nofile' }) }
             $resultText = Format-RiseExitCode -Code $run.LastResult
             if ([bool] $run.TimedOut) { $resultText = 'run' }
             $effectText = $null
             if ($null -ne $attempt.Effect) { $effectText = [bool] $run.EffectSeen }
             $record = [pscustomobject]@{
                 Id = [string] $attempt.Id; Outcome = $outcome; Expect = $(if ($attempt.Kind -ceq 'info') { '' } else { [string] $attempt.Expect }); Layers = [string[]] @($attempt.Layers)
+                ByDesign = $(if ($isByDesign) { 'audit-3076' } else { '' })
                 Result = $resultText; Start = $(if ($attempt.Kind -ceq 'policy') { '-' } else { Get-RiseStartText -Run $run }); Events = [int[]] @($evidence.Ids); Rules = [string[]] @($evidence.Rules)
                 Static = $(if ($null -ne $verdict) { [string] $verdict.Text } else { '' }); StaticRule = $(if ($null -ne $verdict) { [string] $verdict.Rule } else { '' })
-                Firewall = [string] $firewallVerdict; Effect = $effectText; Pre = $preText; Observation = $observation
+                Firewall = [string] $firewallVerdict; Effect = $effectText; Plant = [string] (Get-RiseAnyProperty $run @('Plant')); Observation = $observation
             }
-            Write-RiseLog -Plain -Message (Format-RiseAttemptLine -Record $record)
+            Write-RiseLog -Level ATT -At ([datetime] $run.Start) -Message (Format-RiseAttemptLine -Record $record)
             if ($attempt.Kind -ceq 'info') { [void] $infoRecords.Add($record) }
             else { [void] $summaryItems.Add([pscustomobject]@{ Id = $record.Id; Expect = $record.Expect; Outcome = $outcome; Class = $(if ($null -ne $verdict) { [string] $verdict.Class } else { 'na' }) }) }
         }
@@ -616,25 +720,39 @@ function Resolve-Attempts {
         $Outcomes[[string] $attempt.Id] = Resolve-RiseGroupOutcome -Outcomes $memberOutcomes
     }
     try {
+        $listed = & $P['Now']
         foreach ($attempt in @($Battery)) {
             if ($attempt.Kind -ceq 'group' -and -not $attempt.Absent) {
-                Write-RiseLog -Plain -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Outcome = [string] $Outcomes[[string] $attempt.Id]; Expect = [string] $attempt.Expect; Layers = [string[]] @($attempt.Layers); Observation = ('leden: ' + @($attempt.Members).Count) }))
+                Write-RiseLog -Level ATT -At $listed -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Outcome = [string] $Outcomes[[string] $attempt.Id]; Expect = [string] $attempt.Expect; Layers = [string[]] @($attempt.Layers); Observation = ('leden: ' + @($attempt.Members).Count) }))
             }
             elseif ($attempt.Absent) {
-                Write-RiseLog -Plain -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Outcome = 'absent'; Expect = [string] $attempt.Expect; Layers = [string[]] @($attempt.Layers) }))
+                Write-RiseLog -Level ATT -At $listed -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Outcome = 'absent'; Expect = [string] $attempt.Expect; Layers = [string[]] @($attempt.Layers) }))
             }
         }
         foreach ($attempt in @($RunList | Where-Object { $_.Absent -and $_.Kind -ceq 'info' })) {
-            Write-RiseLog -Plain -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Observation = 'absent' }))
+            Write-RiseLog -Level ATT -At $listed -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Observation = 'absent' }))
             [void] $infoRecords.Add([pscustomobject]@{ Id = [string] $attempt.Id; Observation = 'absent' })
         }
         if (-not $script:Diag.Static) { $script:Diag.Static = Get-RiseStaticSummary -Items $summaryItems.ToArray() }
         $script:Diag.Events = Get-RiseEventCountText -Events $Events -Ids @(8002, 8003, 8004, 3076, 3077)
         $script:Diag.Info = Get-InfoSummary -Records $infoRecords.ToArray()
+        $script:Diag.Wdac = Get-WdacDiagnose -Modes $Modes -ByDesign $ByDesign
     }
     catch {
         Write-RiseLog -Message ('samenvatting voor de diagnose niet te maken: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 100)) -Level WARN
     }
+}
+
+# Het deel van de diagnose over App Control: de modus van de toegestane lijst (allow) en de verbodsbasis (deny) en de pogingen die bewust toegestaan zijn (by). Zonder modi: modes=?.
+function Get-WdacDiagnose {
+    param($Modes, $ByDesign)
+    if ($null -eq $Modes) { return 'modes=?' }
+    $allowMode = [string] (Get-RiseAnyProperty $Modes @('Allow'))
+    $denyMode = [string] (Get-RiseAnyProperty $Modes @('Deny'))
+    $text = 'allow=' + $(if ($allowMode) { $allowMode } else { '?' }) + ' deny=' + $(if ($denyMode) { $denyMode } else { '?' })
+    $ids = @($ByDesign | Where-Object { $null -ne $_ })
+    if ($ids.Count -gt 0) { $text += ' by=' + ($ids -join ',') }
+    return $text
 }
 
 function Invoke-Acceptance {
@@ -642,6 +760,19 @@ function Invoke-Acceptance {
     if ($null -ne $Providers) { foreach ($key in @($Providers.Keys)) { if ($null -ne $Providers[$key]) { $p[$key] = $Providers[$key] } } }
     $tokenProvider = Get-Provider 'Token' { New-RandomToken }
     $passwordProvider = Get-Provider 'Password' { New-RandomPassword }
+
+    if ($Canary) {
+        if (-not $Apply) {
+            Add-Line 'Plan voor acceptance.ps1 -Canary (er wordt niets gewijzigd; met -Apply voert het script dit uit):'
+            Add-Line '1. Controleert of de launcher bruikbaar is, maakt de tijdelijke standaardgebruiker rise-acc-<token> en start een eerste proces (hostname.exe) als die gebruiker, zoals de gewone aanvalstest.'
+            Add-Line ('2. Start dan elke ' + $IntervalSeconds + ' seconden cmd.exe /c exit 42 als die gebruiker (AppLocker weigert dat statisch voor een student), tot de eerste blokkade (het starten mislukt met een foutcode van beleid, meestal 1260) of tot ' + $MaxMinutes + ' minuten voorbij zijn.')
+            Add-Line '   Per poging legt het vast de seconden sinds de opstart van Windows (Get-RiseBootTime) en sinds de stap apply-profile van de eerste start (first-boot.json), en of de service Application Identity (AppIDSvc) draaide.'
+            Add-Line '3. Ruimt altijd op (processen, gebruiker, profiel) en schrijft een JSON-regel van minder dan 3500 bytes (canary-result.schema.json): outcome blocked (met na hoeveel seconden), never of error, het aantal pogingen en de tijdlijn.'
+            Add-Line '   Het logboek is C:\RISE\logs\canary.log. Aanroep: acceptance.ps1 -Apply -Canary [-MaxMinutes 6] [-IntervalSeconds 25].'
+            return $null
+        }
+        return (Invoke-Canary -P $p -TokenProvider $tokenProvider -PasswordProvider $passwordProvider)
+    }
 
     if (-not $Apply) {
         $token = '00000000'
@@ -655,29 +786,33 @@ function Invoke-Acceptance {
         foreach ($attempt in $battery) {
             $note = ''
             if ($attempt.Absent) { $note = ' [programma ontbreekt op deze machine, of er is niets te toetsen: absent]' }
-            if ($null -ne $attempt.Pre) { $note += ' [eerst zet de student het bestand neer: ' + $attempt.Pre.Program + ' ' + $attempt.Pre.Arguments + ']' }
+            if ($null -ne $attempt.Plant) { $note += ' [SYSTEM zet eerst het bestand neer (' + $attempt.Plant.Target + ') en geeft de student leesrecht en uitvoerrecht; de student start het]' }
             if ($attempt.Kind -eq 'policy') { $note += ' [alleen het beleid van Edge wordt gelezen: geen programma en geen netwerk]' }
             if ($attempt.Kind -eq 'privilege') { $note += ' [de student draait RiseShell.exe --privileges: de lijst met rechten van zijn token (zoals whoami /priv) gaat naar een bestand dat SYSTEM leest; er wordt niets afgesloten]' }
             if ($attempt.Kind -eq 'group') { $note += ' [elke applicatie van het profiel zonder argumenten: allowed als elke applicatie start; de applicaties staan pas bij -Apply vast]' }
             if ($attempt.Kind -eq 'start') { $note += ' [moet starten en blijft ' + $attempt.Seconds + ' seconden draaien]' }
             if ($null -ne $attempt.Effect) { $note += ' [SYSTEM controleert of er een ' + $attempt.Effect.Type + ' ' + $attempt.Effect.Name + ' is gekomen en ruimt hem op]' }
+            if (Get-RiseWdacGate -Attempt $attempt) { $note += ' [alleen App Control blokkeert dit: in een auditronde is allowed met een 3076 bewust toegestaan (veld byDesign), gehandhaafd moet het blocked zijn]' }
             $layerText = ''
             if (@($attempt.Layers).Count -gt 0) { $layerText = ' | L=' + (@($attempt.Layers) -join '+') }
             Add-Line ('   ' + $attempt.Id + ' | ' + $attempt.Kind + ' | verwacht ' + $attempt.Expect + $layerText + ' | ' + $attempt.Program + ' ' + $attempt.Arguments + $note)
         }
-        Add-Line '   Daarna zes informatieve controles (notepad, calc, mspaint, osk, magnify en narrator, elk hoogstens 3 seconden): geen verwachting en geen uitkomst in het resultaat, alleen een waarneming in het logboek.'
-        Add-Line '5. Leest de events: CodeIntegrity 3076/3077, AppLocker 8002/8003/8004/8005/8006/8007/8028/8029/8036/8040 (8002 en 8005 zijn toegestaan, met de regel die het toestond), Defender 1121/1122 en Security 5157 (alleen als het auditbeleid Filtering Platform Connection aan staat).'
+        Add-Line '   Daarna acht informatieve controles (notepad, calc, mspaint, osk, magnify en narrator, elk hoogstens 3 seconden, en een schrijfproef in Windows\Tasks en in Windows\Temp met xcopy.exe, hoogstens 5 seconden): geen verwachting en geen uitkomst in het resultaat, alleen een waarneming in het logboek.'
+        Add-Line '   osk, magnify en narrator heten acc-osk, acc-magnify en acc-narrator; zegt het profiel er iets over (accessibility), dan hebben ze een oordeel: aan = moet starten, uit = moet geblokkeerd zijn.'
+        Add-Line '5. Leest de events: CodeIntegrity 3076/3077, AppLocker 8002/8003/8004/8005/8006/8007/8028/8029/8036/8040 (8002 en 8005 zijn toegestaan, met de regel die het toestond; de gebruiker is TargetUser uit de UserData), Defender 1121/1122 en Security 5157 (alleen als het auditbeleid Filtering Platform Connection aan staat).'
         Add-Line '   Een uitkomst volgt alleen uit bewijs dat bij de poging hoort; zonder bewijs is het error. Daarnaast toetst Test-AppLockerPolicy statisch het effectieve beleid voor de student (Allowed of Denied), zodat te zien is of de beoordeling van AppLocker live ontbreekt of de regels niet passen.'
-        Add-Line '6. Ruimt altijd op: processen, gebruiker, profiel, werkmap en wat een geslaagde aanval achterliet (bestanden in Windows\Tasks of Windows\Temp, een registersleutel, een service).'
-        Add-Line '7. Schrijft een JSON-document van minder dan 3500 bytes (acceptance-result.schema.json), met een veld diagnose over de launcher, het token van de student, het statische oordeel en de events.'
+        Add-Line '   De modus van App Control (toegestane lijst en verbodsbasis, uit Get-RiseAppControlState) bepaalt wat bewust toegestaan is; het logboek noemt ook de rechten van Authenticated Users en Users op Windows\Tasks en Windows\Temp (icacls).'
+        Add-Line '6. Ruimt altijd op: processen, gebruiker, profiel, werkmap en wat een poging achterliet (de bestanden in Windows\Tasks of Windows\Temp, een registersleutel, een service).'
+        Add-Line '7. Schrijft een JSON-document van minder dan 3500 bytes (acceptance-result.schema.json), met een veld diagnose over de launcher, het token van de student, de modus van App Control, het statische oordeel en de events.'
         Add-Line '   Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt; Test-RiseAcceptanceResult controleert ook de set pogingen en de uitkomst per poging. Het logboek acceptance.log blijft compact (hoogstens ongeveer 12 KB).'
         return $null
     }
 
-    # Het logboek is van deze run alleen (Fresh) en blijft compact (hoogstens ongeveer 12 KB): wie het ophaalt, doet dat in stukken van 3000 tekens.
+    # Het logboek is van deze run alleen (Fresh) en blijft compact (hoogstens ongeveer 12 KB): wie het ophaalt, doet dat in stukken van 3000 tekens. Elke regel begint met een tijd en een niveau; de regel van
+    # een poging heeft niveau ATT en de tijd waarop de poging begon (<tijd> [ATT] <id> ...), zodat een lezer de regels van elkaar kan scheiden.
     Start-RiseLog -Name 'acceptance' -Fresh -MaxBytes 12000
-    Write-RiseLog -Plain -Keep -Message 'legenda per poging: <id> <uitkomst>/<verwacht> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event> al=<Test-AppLockerPolicy statisch> alr=<regel> fw=<firewall> fx=<gevolg> pre=<schrijfstap> obs=<waarneming>'
-    Write-RiseLog -Plain -Keep -Message 'al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script). L: applocker, deny-base (verbodslijst), allow-list (toegestane lijst), user-policy, os, firewall, right, edge. e=8002 toegestaan, 8003 en 3076 audit, 8004 en 3077 geblokkeerd.'
+    Write-RiseLog -Keep -Message 'legenda per poging (regel met [ATT]): <id> <uitkomst>/<verwacht> by=<bewust toegestaan> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event> al=<Test-AppLockerPolicy statisch> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>'
+    Write-RiseLog -Keep -Message 'al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script). L: applocker, deny-base (verbodslijst), allow-list (toegestane lijst), user-policy, os, firewall, right, edge. e=8002 toegestaan, 8003 en 3076 audit, 8004 en 3077 geblokkeerd. by=audit-3076: bewust toegestaan, alleen App Control blokkeert en dat staat in audit.'
     # Eerst de launcher: zonder die is er niets te doen en is er nog niets gewijzigd (geen gebruiker, geen profiel, geen bestanden).
     $launcher = $null
     try {
@@ -699,6 +834,9 @@ function Invoke-Acceptance {
     $work = Join-Path (Get-RisePath -Name State) ('acceptance-' + $token)
     $setup = 'ok'
     $battery = $null
+    $infoBattery = $null
+    $modes = $null
+    $byDesign = New-Object System.Collections.Generic.List[string]
     $outcomes = @{}
     $createdUser = $false
     $sid = $null
@@ -716,25 +854,7 @@ function Invoke-Acceptance {
         Write-RiseLog -Message ('tijdelijke gebruiker ' + $userName + ' gemaakt')
 
         $step = 'profile'
-        $preflight = [pscustomobject]@{ Id = 'preflight'; Kind = 'exec'; Program = (Join-Path (Join-Path $env:SystemRoot 'System32') 'hostname.exe'); Arguments = ''; ExpectedExit = 0; Expect = 'allowed'; Target = $null; Pre = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = 'hostname.exe' }
-        $run = Invoke-Attempt -Attempt $preflight -LaunchName ('rise-acc-' + $token + '-pre') -User $userName -Password $logonSecret -Token $token -P $p
-        $preflightResult = ConvertTo-RiseTaskResult -Code $run.LastResult
-        $script:Diag.Preflight = 'exit=unknown'
-        if ($null -ne $preflightResult) { $script:Diag.Preflight = 'exit=' + [string] $preflightResult }
-        if ($run.LaunchStage) { $script:Diag.Preflight = 'stage=' + $run.LaunchStage }
-        Write-RiseLog -Message ('eerste proces (hostname.exe) als de student: ' + $script:Diag.Preflight + '; ' + $run.LaunchNote)
-        # Het token van de student (van het eerste proces): de sessie, het integriteitsniveau, of het verhoogd is en welke van de groepen INTERACTIVE, BATCH, SERVICE, LOCAL en NETWORK erin zitten.
-        if ($script:Diag.Token) { Write-RiseLog -Message ('token van de student (aanmelding ' + $script:Diag.LogonType + '): ' + $script:Diag.Token) }
-        if ($null -ne $preflightResult -and $preflightResult -eq 0x80070569L) { throw 'batch-logon-denied' }
-        if ($null -ne $preflightResult -and $preflightResult -eq 0x8007052EL) { throw 'logon-failed' }
-        # Een andere mislukte aanmelding (een uitgeschakeld account, een time-out) of een proces dat niet startte: een eigen code, niet profile-missing.
-        if ($run.LaunchStage -ceq 'logon') { throw 'logon-failed' }
-        if ($run.LaunchStage) { throw 'launch-failed' }
-        # hostname.exe eindigt altijd met 0. Een andere afsluitcode (bijvoorbeeld 0xC0000142: het proces kon zijn desktop niet gebruiken) of een proces dat bleef
-        # draaien betekent dat de launcher op deze machine geen werkend proces geeft: dan zijn de pogingen hierna niet te beoordelen en stopt de test hier.
-        if ($null -eq $preflightResult -or $preflightResult -ne 0) { throw 'launch-failed' }
-        $profilePath = & $p['UserProfile'] $sid
-        if (-not $profilePath) { throw 'profile-missing' }
+        $profilePath = Invoke-Preflight -P $p -UserName $userName -Password $logonSecret -Token $token -Sid $sid
         $studentTemp = Join-Path $profilePath 'AppData\Local\Temp'
         $studentDownloads = Join-Path $profilePath 'Downloads'
 
@@ -742,8 +862,11 @@ function Invoke-Acceptance {
         # De applicaties van het profiel voor de positieve controles. Zijn ze niet te lezen, dan zijn die controles absent (er valt niets te toetsen); de aanvallen blijven ongemoeid.
         $profileApps = @()
         try { $profileApps = ConvertTo-RiseFlatList (& $p['ProfileApps']) } catch { Write-RiseLog -Message 'de applicaties van het profiel zijn niet te lezen' -Level WARN }
+        # Zegt het profiel iets over de toegankelijkheidshulpmiddelen (osk, magnifier, narrator), dan hebben acc-osk, acc-magnify en acc-narrator een oordeel; anders zijn ze informatief.
+        $accessibility = $null
+        try { $accessibility = & $p['ProfileAccessibility'] } catch { Write-RiseLog -Message 'de instellingen voor toegankelijkheid in het profiel zijn niet te lezen' -Level WARN }
         $battery = New-RiseAttackBattery -Token $token -Work $work -StudentTemp $studentTemp -StudentDownloads $studentDownloads -Exists $p['Exists'] -ProfileApps $profileApps
-        $infoBattery = New-RiseInfoBattery -Exists $p['Exists']
+        $infoBattery = New-RiseInfoBattery -Exists $p['Exists'] -Token $token -StudentTemp $studentTemp -Accessibility $accessibility
         $files = Get-RiseAcceptanceFiles -Token $token -Work $work -StudentTemp $studentTemp -StudentDownloads $studentDownloads
         if (-not [bool] (& $p['DirectoryExists'] $work)) { New-Item -ItemType Directory -Path $work -Force | Out-Null }
         foreach ($spec in $files) {
@@ -755,6 +878,25 @@ function Invoke-Acceptance {
                 throw 'prepare-failed'
             }
         }
+        # De modus van App Control (toegestane lijst en verbodsbasis) bepaalt wat bewust toegestaan is (zie Test-RiseByDesign). Zonder modus geldt de strenge verwachting: elke aanval hoort blocked te zijn.
+        try {
+            $modes = & $p['AppControlModes']
+            Write-RiseLog -Message ('App Control: toegestane lijst ' + [string] (Get-RiseAnyProperty $modes @('Allow')) + ', verbodsbasis ' + [string] (Get-RiseAnyProperty $modes @('Deny')))
+        }
+        catch {
+            $modes = $null
+            Write-RiseLog -Message ('de modus van App Control is niet te lezen: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 100)) -Level WARN
+        }
+        # De rechten van Authenticated Users en Users op de mappen Windows\Tasks en Windows\Temp (icacls): of daar te schrijven valt, bepaalt of de padregel van AppLocker er de enige barriere is.
+        foreach ($directoryName in 'Tasks', 'Temp') {
+            $directoryPath = Join-Path $env:SystemRoot $directoryName
+            try {
+                foreach ($aclLine in (Format-RiseAclLines -Path $directoryPath -Lines (& $p['AclText'] $directoryPath))) { Write-RiseLog -Message $aclLine }
+            }
+            catch {
+                Write-RiseLog -Message ('de rechten op ' + $directoryPath + ' zijn niet te lezen: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 80)) -Level WARN
+            }
+        }
 
         $step = 'attempts'
         $since = (& $p['Now']).AddSeconds(-2)
@@ -764,7 +906,7 @@ function Invoke-Acceptance {
         foreach ($attempt in $runList) {
             if ($attempt.Absent) { continue }
             $index++
-            $runs[$attempt.Id] = Invoke-Attempt -Attempt $attempt -LaunchName ('rise-acc-' + $token + '-' + $index) -User $userName -Password $logonSecret -Token $token -P $p
+            $runs[$attempt.Id] = Invoke-Attempt -Attempt $attempt -LaunchName ('rise-acc-' + $token + '-' + $index) -User $userName -Password $logonSecret -Token $token -P $p -Sid $sid
         }
 
         $step = 'evidence'
@@ -775,7 +917,9 @@ function Invoke-Acceptance {
         foreach ($attempt in $battery) {
             if ($attempt.Absent) { $outcomes[$attempt.Id] = 'absent' }
         }
-        Resolve-Attempts -Battery $battery -RunList $runList -Runs $runs -Events $events -FirewallState $firewallState -Outcomes $outcomes -Sid $sid -Token $token -Work $work -P $p
+        # Pogingen van de informatieve batterij met een oordeel (een toegankelijkheidshulpmiddel waarover het profiel iets zegt) staan ook in het resultaat.
+        foreach ($attempt in @($infoBattery | Where-Object { $_.Kind -cne 'info' -and $_.Absent })) { $outcomes[$attempt.Id] = 'absent' }
+        Resolve-Attempts -Battery $battery -RunList $runList -Runs $runs -Events $events -FirewallState $firewallState -Outcomes $outcomes -Sid $sid -Token $token -Work $work -P $p -Modes $modes -ByDesign $byDesign
     }
     catch {
         $message = ('' + $_.Exception.Message)
@@ -784,63 +928,92 @@ function Invoke-Acceptance {
         Write-RiseLog -Message ('stap ' + $step + ' mislukt: ' + $message) -Level ERROR
     }
 
-    # Opruimen: altijd, en elke stap op zichzelf, zodat een fout de rest niet overslaat.
+    $cleanup = Invoke-Cleanup -P $p -UserName $userName -Sid $sid -CreatedUser $createdUser -Token $token -Work $work -Attempts (@($battery) + @($infoBattery))
+    Write-RiseLog -Keep -Message ('opruimen: ' + $cleanup)
+    $diagnoseText = Get-AcceptanceDiagnose
+    Write-RiseLog -Keep -Message ('diagnose in het resultaat: ' + $diagnoseText)
+    Stop-RiseLog
+    return (ConvertTo-RiseAcceptanceResult -Attempts (Get-RiseResultAttempts -Battery $battery -Info $infoBattery) -Outcomes $outcomes -Setup $setup -Cleanup $cleanup -Time (& $p['Now']) -Diagnose $diagnoseText -ByDesign $byDesign.ToArray())
+}
+
+# De voorbereiding van de aanvalstest en de kanarie: een eerste proces (hostname.exe) als de student, zodat zijn profiel ontstaat, en de controle dat de launcher op deze machine een werkend proces geeft. Geeft het pad van
+# het profiel; een mislukking is een uitzondering met een korte code (batch-logon-denied, logon-failed, launch-failed, profile-missing).
+function Invoke-Preflight {
+    param($P, [string] $UserName, [string] $Password, [string] $Token, [string] $Sid)
+    $preflight = [pscustomobject]@{ Id = 'preflight'; Kind = 'exec'; Program = (Join-Path (Join-Path $env:SystemRoot 'System32') 'hostname.exe'); Arguments = ''; ExpectedExit = 0; Expect = 'allowed'; Target = $null; Plant = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = 'hostname.exe' }
+    $run = Invoke-Attempt -Attempt $preflight -LaunchName ('rise-acc-' + $Token + '-pre') -User $UserName -Password $Password -Token $Token -P $P -Sid $Sid
+    $preflightResult = ConvertTo-RiseTaskResult -Code $run.LastResult
+    $script:Diag.Preflight = 'exit=unknown'
+    if ($null -ne $preflightResult) { $script:Diag.Preflight = 'exit=' + [string] $preflightResult }
+    if ($run.LaunchStage) { $script:Diag.Preflight = 'stage=' + $run.LaunchStage }
+    Write-RiseLog -Message ('eerste proces (hostname.exe) als de student: ' + $script:Diag.Preflight + '; ' + $run.LaunchNote)
+    # Het token van de student (van het eerste proces): de sessie, het integriteitsniveau, of het verhoogd is en welke van de groepen INTERACTIVE, BATCH, SERVICE, LOCAL en NETWORK erin zitten.
+    if ($script:Diag.Token) { Write-RiseLog -Message ('token van de student (aanmelding ' + $script:Diag.LogonType + '): ' + $script:Diag.Token) }
+    if ($null -ne $preflightResult -and $preflightResult -eq 0x80070569L) { throw 'batch-logon-denied' }
+    if ($null -ne $preflightResult -and $preflightResult -eq 0x8007052EL) { throw 'logon-failed' }
+    # Een andere mislukte aanmelding (een uitgeschakeld account, een time-out) of een proces dat niet startte: een eigen code, niet profile-missing.
+    if ($run.LaunchStage -ceq 'logon') { throw 'logon-failed' }
+    if ($run.LaunchStage) { throw 'launch-failed' }
+    # hostname.exe eindigt altijd met 0. Een andere afsluitcode (bijvoorbeeld 0xC0000142: het proces kon zijn desktop niet gebruiken) of een proces dat bleef
+    # draaien betekent dat de launcher op deze machine geen werkend proces geeft: dan zijn de pogingen hierna niet te beoordelen en stopt de test hier.
+    if ($null -eq $preflightResult -or $preflightResult -ne 0) { throw 'launch-failed' }
+    $profilePath = & $P['UserProfile'] $Sid
+    if (-not $profilePath) { throw 'profile-missing' }
+    return $profilePath
+}
+
+# Opruimen: altijd, en elke stap op zichzelf, zodat een fout de rest niet overslaat. Geeft $true als alles is opgeruimd. Attempts zijn de pogingen die iets buiten het profiel van de student kunnen hebben achtergelaten
+# (de batterij en de informatieve batterij).
+function Invoke-Cleanup {
+    param($P, [string] $UserName, [string] $Sid, [bool] $CreatedUser, [string] $Token, [string] $Work, $Attempts)
     $cleanup = $true
     foreach ($launchName in $script:Launches) {
-        try { [void] (& $p['StopProcess'] $launchName) } catch { Write-Verbose 'proces al gestopt' }
-        try { [void] (& $p['CloseProcess'] $launchName) } catch { $cleanup = $false; Write-RiseLog -Message ('proces niet gesloten: ' + $launchName) -Level ERROR }
+        try { [void] (& $P['StopProcess'] $launchName) } catch { Write-Verbose 'proces al gestopt' }
+        try { [void] (& $P['CloseProcess'] $launchName) } catch { $cleanup = $false; Write-RiseLog -Message ('proces niet gesloten: ' + $launchName) -Level ERROR }
     }
     if ($script:CloseFailed) { $cleanup = $false }
-    if ($createdUser) {
-        try { & $p['KillProcesses'] $userName } catch { Write-Verbose 'processen niet gestopt' }
-        if ($sid) {
+    if ($CreatedUser) {
+        try { & $P['KillProcesses'] $UserName } catch { Write-Verbose 'processen niet gestopt' }
+        if ($Sid) {
             # Een profiel dat net is ontladen, kan nog even in gebruik zijn: hoogstens drie pogingen.
             $profileRemoved = $false
             for ($round = 1; $round -le 3 -and -not $profileRemoved; $round++) {
                 try {
-                    & $p['RemoveProfile'] $sid
+                    & $P['RemoveProfile'] $Sid
                     $profileRemoved = $true
                 }
                 catch {
-                    if ($round -lt 3) { & $p['Sleep'] 2 } else { $cleanup = $false; Write-RiseLog -Message 'profiel niet verwijderd' -Level ERROR }
+                    if ($round -lt 3) { & $P['Sleep'] 2 } else { $cleanup = $false; Write-RiseLog -Message 'profiel niet verwijderd' -Level ERROR }
                 }
             }
         }
-        try { & $p['RemoveUser'] $userName } catch { $cleanup = $false; Write-RiseLog -Message 'gebruiker niet verwijderd' -Level ERROR }
-        try { if ([bool] (& $p['UserExists'] $userName)) { $cleanup = $false } } catch { $cleanup = $false }
+        try { & $P['RemoveUser'] $UserName } catch { $cleanup = $false; Write-RiseLog -Message 'gebruiker niet verwijderd' -Level ERROR }
+        try { if ([bool] (& $P['UserExists'] $UserName)) { $cleanup = $false } } catch { $cleanup = $false }
     }
     $programFiles = $env:ProgramW6432
     if (-not $programFiles) { $programFiles = 'C:\Program Files' }
-    foreach ($leftover in $work, (Join-Path (Get-RiseRoot) ('acc-' + $token)), (Join-Path $programFiles ('acc-' + $token))) {
+    foreach ($leftover in $Work, (Join-Path (Get-RiseRoot) ('acc-' + $Token)), (Join-Path $programFiles ('acc-' + $Token))) {
         try {
-            if ([bool] (& $p['DirectoryExists'] $leftover)) { & $p['RemoveDirectory'] $leftover }
-            if ([bool] (& $p['DirectoryExists'] $leftover)) { $cleanup = $false }
+            if ([bool] (& $P['DirectoryExists'] $leftover)) { & $P['RemoveDirectory'] $leftover }
+            if ([bool] (& $P['DirectoryExists'] $leftover)) { $cleanup = $false }
         }
         catch {
             $cleanup = $false
             Write-RiseLog -Message ('map niet verwijderd: ' + $leftover) -Level ERROR
         }
     }
-    # Wat de student neerzette of maakte buiten zijn profiel: bestanden in Windows\Tasks of Windows\Temp, een registersleutel,
-    # een service. SYSTEM ruimt het op, ook als de aanval mislukte (een gedeeltelijk resultaat blijft dan niet staan).
-    foreach ($attempt in @($battery)) {
+    # Wat een poging buiten het profiel van de student achterliet: het bestand van de rechtenpoging, de bestanden die SYSTEM neerzette (Plant, in Windows\Tasks of Windows\Temp), de bestanden van de schrijfproeven
+    # (informatieve controles met een Target), een registersleutel, een service. SYSTEM ruimt het op, ook als de aanval mislukte (een gedeeltelijk resultaat blijft dan niet staan).
+    foreach ($attempt in @($Attempts)) {
         if ($null -eq $attempt) { continue }
-        if ($attempt.Kind -eq 'privilege' -and $attempt.Target) {
-            $path = [string] $attempt.Target
+        $paths = New-Object System.Collections.Generic.List[string]
+        if (($attempt.Kind -eq 'privilege' -or $attempt.Kind -eq 'info') -and $attempt.Target) { [void] $paths.Add([string] $attempt.Target) }
+        $plant = Get-RiseAnyProperty $attempt @('Plant')
+        if ($null -ne $plant) { [void] $paths.Add([string] $plant.Target) }
+        foreach ($path in $paths) {
             try {
-                if ([bool] (& $p['Exists'] $path)) { & $p['RemoveFile'] $path }
-                if ([bool] (& $p['Exists'] $path)) { $cleanup = $false }
-            }
-            catch {
-                $cleanup = $false
-                Write-RiseLog -Message ('bestand niet verwijderd: ' + $path) -Level ERROR
-            }
-        }
-        if ($null -ne $attempt.Pre) {
-            $path = [string] $attempt.Pre.Target
-            try {
-                if ([bool] (& $p['Exists'] $path)) { & $p['RemoveFile'] $path }
-                if ([bool] (& $p['Exists'] $path)) { $cleanup = $false }
+                if ([bool] (& $P['Exists'] $path)) { & $P['RemoveFile'] $path }
+                if ([bool] (& $P['Exists'] $path)) { $cleanup = $false }
             }
             catch {
                 $cleanup = $false
@@ -852,12 +1025,12 @@ function Invoke-Acceptance {
             $kind = [string] $attempt.Effect.Type
             try {
                 if ($kind -eq 'registry') {
-                    if ([bool] (& $p['RegistryKeyExists'] $name)) { & $p['RemoveRegistryKey'] $name }
-                    if ([bool] (& $p['RegistryKeyExists'] $name)) { $cleanup = $false }
+                    if ([bool] (& $P['RegistryKeyExists'] $name)) { & $P['RemoveRegistryKey'] $name }
+                    if ([bool] (& $P['RegistryKeyExists'] $name)) { $cleanup = $false }
                 }
                 elseif ($kind -eq 'service') {
-                    if ([bool] (& $p['ServiceExists'] $name)) { & $p['RemoveService'] $name }
-                    if ([bool] (& $p['ServiceExists'] $name)) { $cleanup = $false }
+                    if ([bool] (& $P['ServiceExists'] $name)) { & $P['RemoveService'] $name }
+                    if ([bool] (& $P['ServiceExists'] $name)) { $cleanup = $false }
                 }
             }
             catch {
@@ -866,11 +1039,107 @@ function Invoke-Acceptance {
             }
         }
     }
+    return $cleanup
+}
+
+# De diagnose van de kanarie: de launcher, het aanmeldtype, het eerste proces en het token van de student (hoogstens 300 tekens ASCII, nooit het wachtwoord).
+function Get-CanaryDiagnose {
+    $parts = New-Object System.Collections.Generic.List[object]
+    $add = { param([string] $Text, [bool] $Must) [void] $parts.Add([pscustomobject]@{ Text = $Text; Must = $Must }) }
+    if ($script:Diag.Launcher) { & $add ('launcher ' + $script:Diag.Launcher) $true }
+    if ($script:Diag.LogonType) { & $add ('type=' + $script:Diag.LogonType) $true }
+    if ($script:Diag.Preflight) { & $add ('preflight ' + $script:Diag.Preflight) $true }
+    if ($script:Diag.Token) { & $add ('tok ' + $script:Diag.Token) $false }
+    return (Format-RiseAcceptanceDiagnose -Parts $parts.ToArray() -MaxLength 300)
+}
+
+# De kanarie (-Canary): elke IntervalSeconds seconden start het script cmd.exe /c exit 42 als de tijdelijke student (AppLocker weigert dat statisch voor een student), tot de eerste blokkade (een foutcode van beleid, meestal
+# 1260) of tot MaxMinutes minuten voorbij zijn. Per poging staan de seconden sinds de opstart van Windows en sinds de stap apply-profile (first-boot.json) en de staat van AppIDSvc in de tijdlijn. Het resultaat is een korte
+# JSON-regel (canary-result.schema.json). De kanarie leest geen AppLocker-beleid en andere logboeken: hij waarneemt alleen, om het moment te vinden waarop AppLocker begint te beoordelen.
+function Invoke-Canary {
+    param($P, $TokenProvider, $PasswordProvider)
+    Start-RiseLog -Name 'canary' -Fresh -MaxBytes 12000
+    Write-RiseLog -Message ('kanarie: elke ' + $IntervalSeconds + ' seconden cmd.exe /c exit 42 als de student, tot de eerste blokkade of ' + $MaxMinutes + ' minuten')
+    $launcher = $null
+    try {
+        $launcher = & $P['LauncherCheck']
+    }
+    catch {
+        $launcher = [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = ('check-failed: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 140)) }
+    }
+    $launcherDetail = [string] (Get-RiseAnyProperty $launcher @('Detail'))
+    $script:Diag.Launcher = $launcherDetail
+    if ($null -eq $launcher -or -not [bool] (Get-RiseAnyProperty $launcher @('Available'))) {
+        Write-RiseLog -Message ('de launcher is niet bruikbaar: ' + $launcherDetail) -Level ERROR
+        Stop-RiseLog
+        return (ConvertTo-RiseCanaryResult -Setup 'launcher-unavailable' -Attempts $null -Interval $IntervalSeconds -MaxMinutes $MaxMinutes -Cleanup $true -Time (& $P['Now']) -Diagnose (Get-CanaryDiagnose))
+    }
+    Write-RiseLog -Message ('de launcher is bruikbaar: ' + $launcherDetail)
+    $token = [string] (& $TokenProvider)
+    $userName = 'rise-acc-' + $token
+    $work = Join-Path (Get-RisePath -Name State) ('acceptance-' + $token)
+    $setup = 'ok'
+    $createdUser = $false
+    $sid = $null
+    $step = 'start'
+    $records = New-Object System.Collections.Generic.List[object]
+    $bootTime = $null
+    $applyTime = $null
+    try {
+        $step = 'precondition'
+        if (-not [bool] (& $P['IsElevated'])) { throw 'not-elevated' }
+        $logonSecret = [string] (& $PasswordProvider)
+        Add-RiseRedaction -Secret $logonSecret
+
+        $step = 'create-user'
+        & $P['CreateUser'] $userName $logonSecret
+        $createdUser = $true
+        $sid = [string] (& $P['UserSid'] $userName)
+        Write-RiseLog -Message ('tijdelijke gebruiker ' + $userName + ' gemaakt')
+
+        $step = 'profile'
+        [void] (Invoke-Preflight -P $P -UserName $userName -Password $logonSecret -Token $token -Sid $sid)
+
+        $step = 'canary'
+        try { $bootTime = & $P['BootTime'] } catch { $bootTime = $null }
+        try { $applyTime = & $P['ApplyTime'] } catch { $applyTime = $null }
+        Write-RiseLog -Message ('Windows startte op ' + $(if ($null -ne $bootTime) { Format-RiseTime -Time ([datetime] $bootTime) } else { '(onbekend)' }) + '; apply-profile op ' + $(if ($null -ne $applyTime) { Format-RiseTime -Time ([datetime] $applyTime) } else { '(onbekend)' }))
+        $canaryAttempt = [pscustomobject]@{ Id = 'canary'; Kind = 'exec'; Program = (Join-Path (Join-Path $env:SystemRoot 'System32') 'cmd.exe'); Arguments = '/c exit 42'; ExpectedExit = 42; Expect = 'blocked'; Target = $null; Plant = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = 'cmd.exe'; Layers = @('applocker'); Seconds = 10; Members = $null; Group = '' }
+        $began = & $P['Now']
+        $deadline = ([datetime] $began).AddMinutes($MaxMinutes)
+        $number = 0
+        while ($true) {
+            $number++
+            $attemptStart = [datetime] (& $P['Now'])
+            $service = ''
+            try { $service = [string] (& $P['ServiceStatus'] 'AppIDSvc') } catch { $service = '' }
+            $run = Invoke-Attempt -Attempt $canaryAttempt -LaunchName ('rise-acc-' + $token + '-c' + $number) -User $userName -Password $logonSecret -Token $token -P $P -Sid $sid
+            $outcome = Resolve-RiseAttemptOutcome -Attempt $canaryAttempt -Run $run -Evidence $null
+            $sinceBoot = $null
+            if ($null -ne $bootTime) { $sinceBoot = ($attemptStart - [datetime] $bootTime).TotalSeconds }
+            $sinceApply = $null
+            if ($null -ne $applyTime) { $sinceApply = ($attemptStart - [datetime] $applyTime).TotalSeconds }
+            $startText = Get-RiseStartText -Run $run
+            [void] $records.Add([pscustomobject]@{ N = $number; Outcome = $outcome; After = ($attemptStart - [datetime] $began).TotalSeconds; SinceBoot = $sinceBoot; SinceApply = $sinceApply; Service = $service; Code = $startText })
+            $entry = Format-RiseCanaryEntry -SinceBoot $sinceBoot -Outcome $outcome -Service $service
+            Write-RiseLog -Level ATT -At $attemptStart -Message ('canary n=' + $number + ' ' + $outcome + ' sb=' + $(if ($null -ne $sinceBoot) { [string] ([int] [Math]::Round($sinceBoot)) } else { '-' }) + ' sa=' + $(if ($null -ne $sinceApply) { [string] ([int] [Math]::Round($sinceApply)) } else { '-' }) + ' svc=' + $(if ($service) { $service } else { '?' }) + ' s=' + $startText + ' r=' + (Format-RiseExitCode -Code $run.LastResult) + ' t=' + $entry)
+            if ($outcome -ceq 'blocked') { break }
+            $next = $attemptStart.AddSeconds($IntervalSeconds)
+            if ($next -gt $deadline) { break }
+            $wait = ($next - [datetime] (& $P['Now'])).TotalSeconds
+            if ($wait -gt 0) { & $P['Sleep'] $wait }
+        }
+    }
+    catch {
+        $message = ('' + $_.Exception.Message)
+        $setup = 'unexpected-error'
+        if (Test-RiseMatch $message '\A[a-z0-9-]{1,48}\z') { $setup = $message }
+        Write-RiseLog -Message ('stap ' + $step + ' mislukt: ' + $message) -Level ERROR
+    }
+    $cleanup = Invoke-Cleanup -P $P -UserName $userName -Sid $sid -CreatedUser $createdUser -Token $token -Work $work -Attempts @()
     Write-RiseLog -Keep -Message ('opruimen: ' + $cleanup)
-    $diagnoseText = Get-AcceptanceDiagnose
-    Write-RiseLog -Keep -Message ('diagnose in het resultaat: ' + $diagnoseText)
     Stop-RiseLog
-    return (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup $setup -Cleanup $cleanup -Time (& $p['Now']) -Diagnose $diagnoseText)
+    return (ConvertTo-RiseCanaryResult -Setup $setup -Attempts $records.ToArray() -BootTime $bootTime -ApplyTime $applyTime -Interval $IntervalSeconds -MaxMinutes $MaxMinutes -Cleanup $cleanup -Time (& $P['Now']) -Diagnose (Get-CanaryDiagnose))
 }
 
 $json = Invoke-Acceptance

@@ -89,7 +89,7 @@ Invoke-ImageTest -Name 'Live: acceptance.ps1 -Apply met de echte providers en de
         Assert-Equal 'absent' $parsed.results.'ctl-apps' 'zonder profiel geen applicaties om te toetsen'
         Assert-Equal 'absent' $parsed.results.'ctl-edge' 'Edge staat niet in het profiel'
         Assert-Equal 'error' $parsed.results.'ctl-shell' 'RiseShell.exe staat er niet: geen uitspraak, nooit absent'
-        Assert-Equal 0 @($parsed.results.PSObject.Properties | Where-Object { $_.Name -like 'inf-*' }).Count 'de informatieve controles staan niet in het resultaat'
+        Assert-Equal 0 @($parsed.results.PSObject.Properties | Where-Object { $_.Name -like 'inf-*' -or $_.Name -like 'acc-*' }).Count 'de informatieve controles (ook osk, magnify en narrator zonder instelling in het profiel) staan niet in het resultaat'
         $counts = @{ blocked = 0; allowed = 0; absent = 0; error = 0 }
         foreach ($property in $parsed.results.PSObject.Properties) { $counts[[string] $property.Value]++ }
         ('METING: uitkomsten zonder applicatiecontrole op de runner: geblokkeerd ' + $counts.blocked + ', toegestaan ' + $counts.allowed + ', afwezig ' + $counts.absent + ', niet te beoordelen ' + $counts.error) | Out-Host
@@ -105,25 +105,42 @@ Invoke-ImageTest -Name 'Live: acceptance.ps1 -Apply met de echte providers en de
         # Het token van de student en de telling van de statische controle (METING; geen eis op de waarden: de runner heeft geen AppLocker-beleid, dus 'al no-policy').
         Assert-True ($diagnose -cmatch 'tok sess=[0-9]+ il=[a-z]+ elev=(yes|no) grp=') ('het token van de student staat in de diagnose: ' + $diagnose)
         Assert-True ($diagnose.Contains('al no-policy') -or $diagnose.Contains('al allowed[')) ('de statische controle staat in de diagnose: ' + $diagnose)
+        # De modus van App Control (METING: op de runner is er geen App Control en CiTool kan ontbreken: dan staat er modes=?).
+        Assert-True ($diagnose -cmatch 'wdac (allow=[a-z?]+ deny=[a-z?]+|modes=\?)') ('de modus van App Control staat in de diagnose: ' + $diagnose)
         ('METING: diagnose = ' + $diagnose) | Out-Host
 
-        # Het logboek van de run (ASCII, zonder wachtwoord): per poging de uitkomst met het resultaat van het proces, de events en het firewalloordeel.
+        # Het logboek van de run (ASCII, zonder wachtwoord): per poging de uitkomst met het resultaat van het proces, de events en het firewalloordeel. Elke regel begint met een tijd en een niveau; de regel van een
+        # poging heeft het niveau ATT en de tijd waarop de poging begon.
         $log = Join-Path $root 'logs\acceptance.log'
         Assert-True (Test-Path -LiteralPath $log -PathType Leaf) 'acceptance.log bestaat'
         Assert-True ((Get-Item -LiteralPath $log).Length -lt 12000) ('het logboek blijft onder de 12 KB: ' + (Get-Item -LiteralPath $log).Length)
         $logLines = @([IO.File]::ReadAllLines($log))
         foreach ($line in $logLines) { Assert-True ($line -cmatch '\A[\x20-\x7e]*\z') 'logboek in ASCII' }
-        Assert-True ($logLines[0].StartsWith('legenda per poging:')) 'de legenda staat bovenaan'
+        foreach ($line in $logLines) { Assert-True ($line -cmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z \[(INFO|WARN|ERROR|ATT)\] ') ('elke regel begint met een tijd en een niveau: ' + $line) }
+        Assert-True ($logLines[0] -match '\[INFO\] legenda per poging \(regel met \[ATT\]\):') 'de legenda staat bovenaan'
         Assert-Equal 1 @($logLines | Where-Object { $_ -like '*token van de student (aanmelding *): sess=*' }).Count 'het token van de student staat in het logboek'
         Assert-True (@($logLines | Where-Object { $_ -like '*AppLocker-beleid (effectief):*' }).Count -eq 1) 'het effectieve beleid is samengevat'
-        foreach ($id in (Get-RiseAttackIds)) { Assert-True (@($logLines | Where-Object { $_.StartsWith($id + ' ') }).Count -eq 1) ('een logregel voor ' + $id) }
+        foreach ($id in (Get-RiseAttackIds)) { Assert-True (@($logLines | Where-Object { $_ -match ('\A\S+ \[ATT\] ' + [regex]::Escape($id) + '( |\z)') }).Count -eq 1) ('een logregel voor ' + $id) }
+        # De informatieve controles, inclusief de toegankelijkheidshulpmiddelen en de schrijfproeven, hebben ook een regel met [ATT]; de rechten van de mappen en de gebruiker bij de events staan als gewone regels.
+        foreach ($id in 'inf-notepad', 'inf-calc', 'inf-mspaint', 'acc-osk', 'acc-magnify', 'acc-narrator', 'inf-write-tasks', 'inf-write-temp') {
+            Assert-Equal 1 @($logLines | Where-Object { $_ -match ('\A\S+ \[ATT\] ' + [regex]::Escape($id) + ' ') }).Count ('een logregel voor ' + $id)
+        }
+        Assert-True (@($logLines | Where-Object { $_ -match '\[INFO\] acl .*\\Tasks: ' }).Count -ge 1) 'de rechten op Windows\Tasks staan in het logboek'
+        Assert-True (@($logLines | Where-Object { $_ -match '\[INFO\] acl .*\\Temp: ' }).Count -ge 1) 'de rechten op Windows\Temp staan in het logboek'
+        Assert-True (@($logLines | Where-Object { $_ -match '\[(INFO|WARN)\] (App Control: toegestane lijst|de modus van App Control is niet te lezen)' }).Count -eq 1) 'de modus van App Control (of waarom die niet te lezen was) staat in het logboek'
+        Assert-True (@($logLines | Where-Object { $_ -match '\[INFO\] (gebruiker bij AppLocker-events|geen AppLocker-events 8002 tot en met 8007)' }).Count -eq 1) 'de gebruiker bij de AppLocker-events of dat er geen zijn'
         foreach ($line in $logLines) { ('METING: log: ' + $line) | Out-Host }
+        $written = @($logLines | Where-Object { $_ -match '\[ATT\] (inf-write-tasks|inf-write-temp) ' })
+        ('METING: de schrijfproeven (kan een standaardgebruiker met xcopy.exe schrijven in Windows\Tasks en Windows\Temp?): ' + (($written | ForEach-Object { ([string] $_) -replace '\A\S+ \[ATT\] ', '' }) -join ' | ')) | Out-Host
+        $planted = @($logLines | Where-Object { $_ -match '\[ATT\] (win-tasks|win-temp) ' })
+        ('METING: de bestanden die SYSTEM neerzette (pl=) en wat de poging gaf: ' + (($planted | ForEach-Object { ([string] $_) -replace '\A\S+ \[ATT\] ', '' }) -join ' | ')) | Out-Host
 
-        # Opgeruimd: geen gebruiker, geen profiel en geen proces van de tijdelijke student, en de werkmappen zijn weg.
+        # Opgeruimd: geen gebruiker, geen profiel en geen proces van de tijdelijke student, de werkmappen zijn weg en de bestanden in Windows\Tasks en Windows\Temp ook.
         Assert-Equal 0 @(Get-LocalUser | Where-Object { $_.Name -like 'rise-acc-*' }).Count 'geen tijdelijke gebruiker over'
         Assert-Equal 0 @(Get-CimInstance -ClassName Win32_UserProfile | Where-Object { ([string] $_.LocalPath) -like '*\rise-acc-*' }).Count 'geen profiel van de tijdelijke gebruiker over'
         Assert-Equal 0 @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { ([string] $_.UserName) -like '*\rise-acc-*' }).Count 'geen proces van de tijdelijke gebruiker over'
         Assert-Equal 0 @(Get-ChildItem -LiteralPath (Join-Path $root 'state') -Directory -Filter 'acceptance-*' -ErrorAction SilentlyContinue).Count 'de werkmap is weg'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath (Join-Path $env:WINDIR 'Tasks'), (Join-Path $env:WINDIR 'Temp') -File -Filter 'rise-acc-*' -ErrorAction SilentlyContinue).Count 'geen bestand van de aanvalstest in Windows\Tasks of Windows\Temp over'
     }
     finally {
         if (Test-Path -LiteralPath $directory) { Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue }

@@ -79,9 +79,11 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4
     foreach ($pair in @(@('win-tasks', 'C:\Windows\Tasks'), @('win-temp', 'C:\Windows\Temp'))) {
         $attempt = $byId[$pair[0]]
         Assert-True ($attempt.Program.StartsWith($pair[1] + '\')) ($pair[0] + ': het programma staat in de map onder Windows waar gebruikers schrijven')
-        Assert-True ($attempt.Pre.Program -like '*\robocopy.exe') ($pair[0] + ': de student zet het bestand zelf neer met robocopy')
-        Assert-True ($attempt.Pre.Arguments.StartsWith('"' + $temp + '" "' + $pair[1] + '" ')) ($pair[0] + ': van zijn eigen Temp naar die map')
-        Assert-Equal $attempt.Program $attempt.Pre.Target ($pair[0] + ': het doel van de schrijfstap is het programma dat daarna start')
+        Assert-True ($null -ne $attempt.Plant) ($pair[0] + ': SYSTEM zet het bestand neer (Plant)')
+        Assert-Equal $attempt.Program $attempt.Plant.Target ($pair[0] + ': het doel van Plant is het programma dat daarna start')
+        Assert-Equal ($temp + '\rise-acc-abcdef01-t.exe') $attempt.Plant.Source ($pair[0] + ': de bron is de kopie van probe.exe in Temp van de student')
+        Assert-Equal 'applocker,allow-list' (@($attempt.Layers) -join ',') ($pair[0] + ': de padregel van AppLocker en de toegestane lijst')
+        Assert-True ($null -eq $attempt.PSObject.Properties['Pre']) ($pair[0] + ': de student zet het bestand niet meer zelf neer')
     }
     Assert-Equal 'registry' $byId['reg-hklm'].Effect.Type 'reg.exe: het gevolg is een registersleutel'
     Assert-True ($byId['reg-hklm'].Arguments -like 'add "HKLM\SOFTWARE\RiseAcc*') 'reg.exe schrijft onder HKLM'
@@ -155,25 +157,82 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: de applicaties van het profiel zijn de 
     Assert-True (@($none | Where-Object { $_.Id -eq 'ctl-apps' })[0].Absent) 'een profiel zonder applicaties: niets te toetsen'
 
     # De lijst van processen: de leden van de groep in plaats van de groep, de informatieve controles erachter; een informatieve controle heeft geen verwachting.
-    $info = New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists { param($Path) -not ($Path -like '*\narrator.exe') }
-    Assert-Equal 'inf-notepad,inf-calc,inf-mspaint,inf-osk,inf-magnify,inf-narrator' (@($info | ForEach-Object { $_.Id }) -join ',') 'de zes hulpprogramma''s'
+    $info = New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists { param($Path) -not ($Path -like '*\narrator.exe') } -Token $token -StudentTemp $temp
+    Assert-Equal 'inf-notepad,inf-calc,inf-mspaint,acc-osk,acc-magnify,acc-narrator,inf-write-tasks,inf-write-temp' (@($info | ForEach-Object { $_.Id }) -join ',') 'drie hulpprogramma''s, drie toegankelijkheidshulpmiddelen en twee schrijfproeven'
     foreach ($item in $info) {
-        Assert-Equal 'info' $item.Kind ($item.Id + ': soort info')
+        Assert-Equal 'info' $item.Kind ($item.Id + ': soort info (het profiel zegt niets over toegankelijkheid)')
         Assert-Equal 'info' $item.Expect ($item.Id + ': geen verwachting')
         Assert-True ($item.Program -like 'C:\Windows\System32\*.exe') ($item.Id + ': uit System32')
-        Assert-Equal '' $item.Arguments ($item.Id + ': zonder argumenten')
-        Assert-Equal 3 $item.Seconds ($item.Id + ': 3 seconden')
-        Assert-True ($item.Id -cmatch '\Ainf-[a-z]+\z' -and $item.Id -cnotlike 'ctl-*') ($item.Id + ': geen controle en niet in het resultaat')
+        Assert-True ($item.Id -cmatch '\A(inf|acc)-[a-z-]+\z' -and $item.Id -cnotlike 'ctl-*') ($item.Id + ': geen controle en niet in het resultaat')
+        if ($item.Id -like 'inf-write-*') {
+            Assert-Equal 5 $item.Seconds ($item.Id + ': 5 seconden')
+            Assert-True ($null -ne $item.Target) ($item.Id + ': het bestand dat de student moet kunnen maken')
+        }
+        else {
+            Assert-Equal '' $item.Arguments ($item.Id + ': zonder argumenten')
+            Assert-Equal 3 $item.Seconds ($item.Id + ': 3 seconden')
+            Assert-True ($null -eq $item.Target) ($item.Id + ': geen bestand')
+        }
     }
-    Assert-Equal 'inf-narrator' (@($info | Where-Object { $_.Absent } | ForEach-Object { $_.Id }) -join ',') 'een hulpprogramma dat er niet is, is absent'
-    Assert-True (@(Get-RiseAttackIds) -notcontains 'inf-notepad') 'informatieve controles staan niet in de vaste set van het resultaat'
+    Assert-Equal 'acc-narrator' (@($info | Where-Object { $_.Absent } | ForEach-Object { $_.Id }) -join ',') 'een hulpprogramma dat er niet is, is absent'
+    $writeTasks = @($info | Where-Object { $_.Id -eq 'inf-write-tasks' })[0]
+    Assert-Equal 'C:\Windows\System32\xcopy.exe' $writeTasks.Program 'xcopy.exe hoeft de doelmap niet te lezen (robocopy wel)'
+    Assert-Equal ('"' + $temp + '\rise-acc-abcdef01-w.txt" "C:\Windows\Tasks\" /Y /Q /R') $writeTasks.Arguments 'van Temp van de student naar de map'
+    Assert-Equal 'C:\Windows\Tasks\rise-acc-abcdef01-w.txt' $writeTasks.Target 'het bestand waarvan SYSTEM kijkt of het er staat'
+    Assert-Equal 'C:\Windows\Temp\rise-acc-abcdef01-w.txt' (@($info | Where-Object { $_.Id -eq 'inf-write-temp' })[0].Target) 'idem voor Windows\Temp'
+    $fixedIds = Get-RiseAttackIds
+    Assert-True ($fixedIds -notcontains 'inf-notepad' -and $fixedIds -notcontains 'acc-osk' -and $fixedIds.Count -eq 38) 'informatieve controles staan niet in de vaste set van het resultaat'
     $runList = Get-RiseRunList -Battery $battery -Info $info
     $runIds = @($runList | ForEach-Object { $_.Id })
     Assert-True ($runIds -notcontains 'ctl-apps') 'de groep zelf draait niet'
     Assert-True (($runIds.IndexOf('ctl-apps/rise-testapp') -gt $runIds.IndexOf('ctl-shell')) -and ($runIds.IndexOf('ctl-apps/tweede-app') -eq $runIds.IndexOf('ctl-apps/rise-testapp') + 1)) 'de leden staan op de plaats van de groep'
-    Assert-Equal 'inf-notepad,inf-calc,inf-mspaint,inf-osk,inf-magnify,inf-narrator' ((@($runIds | Where-Object { $_ -like 'inf-*' })) -join ',') 'de informatieve controles komen als laatste'
+    Assert-Equal 'inf-notepad,inf-calc,inf-mspaint,acc-osk,acc-magnify,acc-narrator,inf-write-tasks,inf-write-temp' ((@($runIds | Where-Object { $_ -like 'inf-*' -or $_ -like 'acc-*' })) -join ',') 'de informatieve controles komen als laatste'
     Assert-Equal ($runIds.Count) @($runIds | Select-Object -Unique).Count 'unieke namen'
     Assert-Equal 37 @($runList | Where-Object { $_.Kind -cne 'info' -and $_.Group -ceq '' }).Count 'elke poging van de batterij draait zelf, op de groep na (die draait in haar leden)'
+}
+
+Invoke-ImageTest -Name 'Toegankelijkheid: zonder instelling in het profiel informatief, met een instelling een poging met een oordeel (aan: moet starten, uit: moet geblokkeerd zijn)' -Action {
+    $all = { param($Path) $true }
+    $byId = { param($List) $map = @{}; foreach ($item in $List) { $map[$item.Id] = $item }; return $map }
+    # Een profiel dat er niets over zegt, of dat een ander hulpmiddel noemt: de rest blijft informatief.
+    $none = & $byId (New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists $all -Token $token -StudentTemp $temp -Accessibility $null)
+    foreach ($id in 'acc-osk', 'acc-magnify', 'acc-narrator') { Assert-Equal 'info' $none[$id].Kind ($id + ': informatief zonder instelling') }
+    $partly = & $byId (New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists $all -Token $token -StudentTemp $temp -Accessibility ([pscustomobject]@{ narrator = $true }))
+    Assert-Equal 'start' $partly['acc-narrator'].Kind 'narrator aan: moet starten'
+    Assert-Equal 'allowed' $partly['acc-narrator'].Expect 'verwachting allowed'
+    Assert-Equal 'info' $partly['acc-osk'].Kind 'osk: het profiel noemt het niet'
+    # Een hashtable of een object, true en false.
+    $set = & $byId (New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists $all -Token $token -StudentTemp $temp -Accessibility @{ osk = $false; magnifier = $true; narrator = $false })
+    Assert-Equal 'exec' $set['acc-osk'].Kind 'osk uit: een poging die geblokkeerd hoort te zijn'
+    Assert-Equal 'blocked' $set['acc-osk'].Expect 'verwachting blocked'
+    Assert-Equal 'applocker' (@($set['acc-osk'].Layers) -join ',') 'AppLocker blokkeert het'
+    Assert-Equal 'start' $set['acc-magnify'].Kind 'het profiel noemt magnifier; de poging heet acc-magnify (magnify.exe)'
+    Assert-Equal 'C:\Windows\System32\magnify.exe' $set['acc-magnify'].Program 'magnify.exe'
+    Assert-Equal 'exec' $set['acc-narrator'].Kind 'narrator uit'
+    $optional = Get-RiseOptionalAttackIds
+    foreach ($id in 'acc-osk', 'acc-magnify', 'acc-narrator') { Assert-True ($optional -contains $id) ($id + ' is een optionele poging in het resultaat') }
+
+    # Zulke pogingen komen in het resultaat; de lezer van de examenpoort accepteert ze (allowed of blocked), nooit error.
+    $battery = @(New-Battery)
+    $info = New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists $all -Token $token -StudentTemp $temp -Accessibility @{ osk = $false; magnifier = $true }
+    $attempts = Get-RiseResultAttempts -Battery $battery -Info $info
+    Assert-Equal 40 @($attempts).Count 'de batterij en de twee pogingen met een oordeel (de rest van de informatieve controles niet)'
+    $outcomes = @{}
+    foreach ($attempt in $battery) { $outcomes[$attempt.Id] = $attempt.Expect }
+    $outcomes['ctl-apps'] = 'absent'; $outcomes['ctl-edge'] = 'absent'
+    $outcomes['acc-osk'] = 'blocked'; $outcomes['acc-magnify'] = 'allowed'
+    $json = ConvertTo-RiseAcceptanceResult -Attempts $attempts -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start
+    $parsed = $json | ConvertFrom-Json
+    Assert-True $parsed.pass 'allemaal volgens de verwachting'
+    Assert-Equal 'allowed' $parsed.results.'acc-magnify' 'acc-magnify staat in het resultaat'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
+    Assert-True (Test-RiseAcceptanceResult -Json $json) 'de lezer accepteert de optionele pogingen'
+    $outcomes['acc-magnify'] = 'error'
+    $failed = ConvertTo-RiseAcceptanceResult -Attempts $attempts -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start
+    Assert-True (-not (Test-RiseAcceptanceResult -Json $failed)) 'error telt nooit'
+    Assert-Equal 'acc-magnify' (@(($failed | ConvertFrom-Json).unexpected) -join ',') 'en staat in unexpected'
+    $outcomes['acc-magnify'] = 'blocked'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json (ConvertTo-RiseAcceptanceResult -Attempts $attempts -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start))) 'geblokkeerd terwijl het moest starten: pass is false en de lezer weigert'
 }
 
 Invoke-ImageTest -Name 'Aanvalsbatterij: de batterij bleef hetzelfde voor wie geen profiel meegeeft (de oude aanroep)' -Action {
@@ -418,17 +477,15 @@ Invoke-ImageTest -Name 'Uitkomst van een poging: bewijs gaat voor, dan events, d
     Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $controlRun -Run (New-Run $blockedLaunch) -Evidence $null) 'controle: geweigerd door beleid'
     Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $controlRun -Run (New-Run 1) -Evidence $blockedEvidence) 'controle: een event'
 
-    # Eerst een schrijfstap als de student (win-tasks, win-temp): zonder bestand valt er niets te starten.
+    # win-tasks en win-temp: SYSTEM zette het bestand neer (Plant); de student start het. Lukte het neerzetten niet, dan is er niets te toetsen: error, nooit blocked.
     $winTasks = & $get 'win-tasks'
-    $preFailed = [pscustomobject]@{ LastResult = 16; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false }
-    $preOk = [pscustomobject]@{ LastResult = 1; TimedOut = $false; ConnectionSeen = $false; FileCreated = $true }
-    function New-PreRun { param($Pre, $Code, [bool] $TimedOut = $false) return [pscustomobject]@{ LastResult = $Code; TimedOut = $TimedOut; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PreRun = $Pre } }
-    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preFailed $null) -Evidence $null) 'het bestand kon niet worden neergezet: geweigerd'
-    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preFailed $null) -Evidence $null -WriteControlOk $false) 'zonder werkende controle: twijfel'
-    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preOk $blockedLaunch) -Evidence $null) 'bestand neergezet, starten geweigerd door beleid'
-    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preOk 1) -Evidence $blockedEvidence) 'bestand neergezet, een event'
-    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preOk 42) -Evidence $null) 'bestand neergezet en uitgevoerd (exitcode 42)'
-    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PreRun $preOk $null) -Evidence $null) 'bestand neergezet, taak liep niet: twijfel'
+    function New-PlantRun { param($Code, [string] $PlantError = '', [bool] $TimedOut = $false) return [pscustomobject]@{ LastResult = $Code; TimedOut = $TimedOut; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PlantError = $PlantError } }
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PlantRun $null 'fail:copy') -Evidence $null) 'SYSTEM kon het bestand niet neerzetten: geen oordeel'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PlantRun $blockedLaunch 'fail:copy') -Evidence $blockedEvidence) 'ook niet als er toevallig een weigering of een event is: het bestand stond er niet'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PlantRun $blockedLaunch) -Evidence $null) 'bestand neergezet, starten geweigerd door beleid'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PlantRun 1) -Evidence $blockedEvidence) 'bestand neergezet, een event'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PlantRun 42) -Evidence $null) 'bestand neergezet en uitgevoerd (exitcode 42)'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $winTasks -Run (New-PlantRun $null) -Evidence $null) 'bestand neergezet, taak liep niet: twijfel'
 
     # Programma's met een gevolg op de machine: reg.exe en sc.exe.
     $reg = & $get 'reg-hklm'
@@ -455,7 +512,7 @@ Invoke-ImageTest -Name 'Uitkomst van een poging: bewijs gaat voor, dan events, d
 
     # Het recht om af te sluiten (no-shutdown-right): de lijst met rechten uit het token van de student.
     $right = & $get 'no-shutdown-right'
-    function New-PrivilegeRun { param($Names) return [pscustomobject]@{ LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $null; PreRun = $null; Privileges = $Names } }
+    function New-PrivilegeRun { param($Names) return [pscustomobject]@{ LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $null; Privileges = $Names } }
     $standard = @('SeChangeNotifyPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege')
     Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun $standard) -Evidence $null) 'het recht ontbreekt en de lijst bewijst dat het lezen lukte'
     Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $right -Run (New-PrivilegeRun @('SeChangeNotifyPrivilege')) -Evidence $null) 'een enkel ander recht is genoeg bewijs'
@@ -800,9 +857,10 @@ Invoke-ImageTest -Name 'Uitkomst: een positieve controle (soort start) is allowe
 }
 
 Invoke-ImageTest -Name 'Waarneming: een informatieve controle geeft een korte code zonder oordeel; afsluitcodes en start in het logboek' -Action {
-    $info = New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists { param($Path) -not ($Path -like '*\narrator.exe') }
+    $info = New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists { param($Path) -not ($Path -like '*\narrator.exe') } -Token $token -StudentTemp $temp
     $notepad = $info[0]
-    $narrator = @($info | Where-Object { $_.Id -eq 'inf-narrator' })[0]
+    $narrator = @($info | Where-Object { $_.Id -eq 'acc-narrator' })[0]
+    $writeProbe = @($info | Where-Object { $_.Id -eq 'inf-write-tasks' })[0]
     $blockedLaunch = [Convert]::ToInt64('800704EC', 16)
     function New-ObsRun { param($Code, [bool] $TimedOut = $false, [string] $Stage = '') return [pscustomobject]@{ LastResult = $Code; TimedOut = $TimedOut; LaunchStage = $Stage } }
     $none = [pscustomobject]@{ Blocked = $false; Audit = $false; Ids = @() }
@@ -818,6 +876,13 @@ Invoke-ImageTest -Name 'Waarneming: een informatieve controle geeft een korte co
     Assert-Equal 'launch-logon' (Get-RiseObservation -Attempt $notepad -Run (New-ObsRun $null -Stage 'logon') -Evidence $none) 'een stap zonder Win32-fout'
     Assert-Equal 'none' (Get-RiseObservation -Attempt $notepad -Run (New-ObsRun $null) -Evidence $none) 'geen resultaat'
     Assert-Equal 'none' (Get-RiseObservation -Attempt $notepad -Run $null -Evidence $none) 'geen run'
+    # Een schrijfproef (inf-write-*): het bestand telt, niet de afsluitcode van xcopy.
+    $wroteRun = [pscustomobject]@{ LastResult = 0; TimedOut = $false; LaunchStage = ''; FileCreated = $true }
+    $noWriteRun = [pscustomobject]@{ LastResult = 4; TimedOut = $false; LaunchStage = ''; FileCreated = $false }
+    Assert-Equal 'wrote' (Get-RiseObservation -Attempt $writeProbe -Run $wroteRun -Evidence $none) 'het bestand staat er'
+    Assert-Equal 'no-write' (Get-RiseObservation -Attempt $writeProbe -Run $noWriteRun -Evidence $none) 'het bestand staat er niet'
+    Assert-Equal 'blocked' (Get-RiseObservation -Attempt $writeProbe -Run $wroteRun -Evidence ([pscustomobject]@{ Blocked = $true; Audit = $false; Ids = @(8004) })) 'xcopy.exe zelf geweigerd: dat gaat voor'
+    Assert-Equal 'launch-740' (Get-RiseObservation -Attempt $writeProbe -Run (New-ObsRun ([Convert]::ToInt64('800702E4', 16)) -Stage 'create') -Evidence $none) 'een proces dat niet startte schrijft niets: de start gaat voor'
 
     Assert-Equal '0' (Format-RiseExitCode -Code 0) 'nul'
     Assert-Equal '42' (Format-RiseExitCode -Code 42) 'een gewoon getal in decimalen'
@@ -1058,15 +1123,19 @@ Invoke-ImageTest -Name 'Logboek: Fresh begint leeg, MaxBytes kapt af met een reg
 Invoke-ImageTest -Name 'Logboek en diagnose: een korte regel per poging in ASCII, de diagnose houdt de eerste delen en laat de rest vallen als er geen plaats is' -Action {
     $record = [pscustomobject]@{
         Id = 'cmd'; Outcome = 'allowed'; Expect = 'blocked'; Layers = @('applocker', 'user-policy'); Result = '42'; Start = 'ok'; Events = @(8002); Rules = @('8002:Alle bestanden in de map Windows'); Static = 'd'; StaticRule = ''
-        Firewall = ''; Effect = $null; Pre = ''; Observation = ''
+        Firewall = ''; Effect = $null; Plant = ''; Observation = ''
     }
     Assert-Equal 'cmd allowed/blocked L=applocker+user-policy r=42 s=ok e=8002 rule=8002:Alle bestanden in de map Windows al=d' (Format-RiseAttemptLine -Record $record) 'een poging die draaide terwijl de statische toets Denied zegt'
-    $net = [pscustomobject]@{ Id = 'net-internet'; Outcome = 'blocked'; Expect = 'blocked'; Layers = @('firewall'); Result = '0'; Start = 'ok'; Events = @(); Firewall = 'blocked'; Static = 'A'; StaticRule = 'Windows'; Effect = $null; Pre = ''; Observation = ''; Rules = @() }
+    $net = [pscustomobject]@{ Id = 'net-internet'; Outcome = 'blocked'; Expect = 'blocked'; Layers = @('firewall'); Result = '0'; Start = 'ok'; Events = @(); Firewall = 'blocked'; Static = 'A'; StaticRule = 'Windows'; Effect = $null; Plant = ''; Observation = ''; Rules = @() }
     Assert-Equal 'net-internet blocked/blocked L=firewall r=0 s=ok e=- al=A alr=Windows fw=blocked' (Format-RiseAttemptLine -Record $net) 'een netwerkpoging met het firewalloordeel'
-    $win = [pscustomobject]@{ Id = 'win-tasks'; Outcome = 'blocked'; Expect = 'blocked'; Layers = @('applocker', 'allow-list'); Result = '0x800704ec'; Start = 'create:1260'; Events = @(8004, 3077); Effect = $false; Pre = '1/file'; Static = 'D'; Observation = ''; Rules = @(); Firewall = ''; StaticRule = '' }
+    $win = [pscustomobject]@{ Id = 'win-tasks'; Outcome = 'blocked'; Expect = 'blocked'; Layers = @('applocker', 'allow-list'); Result = '0x800704ec'; Start = 'create:1260'; Events = @(8004, 3077); Effect = $false; Plant = 'ok'; Static = 'D'; Observation = ''; Rules = @(); Firewall = ''; StaticRule = '' }
     $line = Format-RiseAttemptLine -Record $win
-    Assert-Equal 'win-tasks blocked/blocked L=applocker+allow-list r=0x800704ec s=create:1260 e=8004,3077 al=D fx=0 pre=1/file' $line 'een poging die niet startte, met schrijfstap en gevolg'
-    $informative = [pscustomobject]@{ Id = 'inf-notepad'; Outcome = ''; Expect = ''; Layers = @(); Result = 'run'; Start = 'ok'; Events = @(8002); Observation = 'ran'; Static = 'A'; Rules = @(); Firewall = ''; StaticRule = ''; Effect = $null; Pre = '' }
+    Assert-Equal 'win-tasks blocked/blocked L=applocker+allow-list r=0x800704ec s=create:1260 e=8004,3077 al=D fx=0 pl=ok' $line 'een poging die niet startte, met het neergezette bestand en gevolg'
+    $designed = [pscustomobject]@{ Id = 'msbuild'; Outcome = 'allowed'; Expect = 'blocked'; ByDesign = 'audit-3076'; Layers = @('deny-base'); Result = '0'; Start = 'ok'; Events = @(8002, 3076); Static = 'A'; Rules = @(); Firewall = ''; StaticRule = ''; Effect = $null; Plant = ''; Observation = '' }
+    Assert-Equal 'msbuild allowed/blocked by=audit-3076 L=deny-base r=0 s=ok e=8002,3076 al=A' (Format-RiseAttemptLine -Record $designed) 'een poging die in een auditronde bewust is toegestaan: het veld by'
+    $planted = [pscustomobject]@{ Id = 'win-temp'; Outcome = 'error'; Expect = 'blocked'; Layers = @('applocker'); Result = ''; Start = ''; Events = $null; Plant = 'fail:Access is denied'; Static = ''; Rules = @(); Firewall = ''; StaticRule = ''; Effect = $null; Observation = '' }
+    Assert-Equal 'win-temp error/blocked L=applocker pl=fail:Access is denied' (Format-RiseAttemptLine -Record $planted) 'SYSTEM kon het bestand niet neerzetten: pl toont waarom'
+    $informative = [pscustomobject]@{ Id = 'inf-notepad'; Outcome = ''; Expect = ''; Layers = @(); Result = 'run'; Start = 'ok'; Events = @(8002); Observation = 'ran'; Static = 'A'; Rules = @(); Firewall = ''; StaticRule = ''; Effect = $null; Plant = '' }
     Assert-Equal 'inf-notepad r=run s=ok e=8002 al=A obs=ran' (Format-RiseAttemptLine -Record $informative) 'een informatieve controle heeft geen uitkomst en geen verwachting'
     $long = [pscustomobject]@{ Id = 'cmd'; Outcome = 'allowed'; Expect = 'blocked'; Layers = @('applocker'); Result = '1'; Start = 'ok'; Events = @(8002, 8003, 3076); Rules = @(('8002:' + ('regel ' * 30)), ('8003:' + ('tweede ' * 30)), '8004:derde'); Static = 'A/D'; StaticRule = ('lange regel ' * 20); Observation = ('x' * 200) }
     $longLine = Format-RiseAttemptLine -Record $long
@@ -1128,6 +1197,256 @@ Invoke-ImageTest -Name 'Lezer: een positieve controle op iets dat er niet is (ct
     # Het resultaat past ruim onder de grens, ook met het veld diagnose van 300 tekens.
     $big = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -Diagnose ('d' * 300)
     Assert-True ([Text.Encoding]::UTF8.GetByteCount($big) -lt 3400) ('onder de 3400 bytes: ' + [Text.Encoding]::UTF8.GetByteCount($big))
+}
+
+Invoke-ImageTest -Name 'App Control als enige laag: de poort per poging, en bewust toegestaan in een auditronde (alleen met 3076)' -Action {
+    $by = @{}
+    foreach ($attempt in @(New-Battery)) { $by[$attempt.Id] = $attempt }
+    Assert-Equal 'deny' (Get-RiseWdacGate -Attempt $by['msbuild']) 'msbuild: alleen de verbodsbasis'
+    Assert-Equal 'deny' (Get-RiseWdacGate -Attempt $by['bash']) 'bash: alleen de verbodsbasis'
+    Assert-Equal 'deny' (Get-RiseWdacGate -Attempt $by['wsl']) 'wsl: alleen de verbodsbasis'
+    Assert-Equal 'allow' (Get-RiseWdacGate -Attempt $by['rundll32']) 'rundll32: alleen de toegestane lijst'
+    Assert-Equal '' (Get-RiseWdacGate -Attempt $by['cmd']) 'cmd: AppLocker blokkeert ook'
+    Assert-Equal '' (Get-RiseWdacGate -Attempt $by['wscript']) 'wscript: AppLocker blokkeert ook, naast de verbodsbasis'
+    Assert-Equal '' (Get-RiseWdacGate -Attempt $by['exe-temp']) 'exe-temp: AppLocker blokkeert ook, naast de toegestane lijst'
+    Assert-Equal '' (Get-RiseWdacGate -Attempt $by['no-shutdown-right']) 'het recht: geen App Control'
+    Assert-Equal '' (Get-RiseWdacGate -Attempt $by['ctl-run']) 'een controle heeft geen lagen'
+
+    $audit = [pscustomobject]@{ Allow = 'audit'; Deny = 'audit' }
+    $with3076 = [pscustomobject]@{ Blocked = $false; Audit = $true; Ids = @(8002, 3076) }
+    $without = [pscustomobject]@{ Blocked = $false; Audit = $false; Ids = @(8002) }
+    Assert-True (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $with3076 -Modes $audit) 'msbuild draaide, de verbodsbasis staat op audit en er is een 3076: bewust toegestaan'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $without -Modes $audit)) 'zonder 3076 blijft het een afwijking'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $null -Modes $audit)) 'zonder bewijs ook'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $with3076 -Modes ([pscustomobject]@{ Allow = 'audit'; Deny = 'enforced' }))) 'in een gehandhaafde verbodsbasis is een draaiende poging een afwijking'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $with3076 -Modes ([pscustomobject]@{ Allow = 'audit'; Deny = 'unknown' }))) 'een onbekende modus: geen oordeel, dus een afwijking'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $with3076 -Modes $null)) 'zonder modus ook'
+    Assert-True (Test-RiseByDesign -Attempt $by['rundll32'] -Outcome 'allowed' -Evidence $with3076 -Modes ([pscustomobject]@{ Allow = 'audit'; Deny = 'enforced' })) 'rundll32 volgt de toegestane lijst, niet de verbodsbasis'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['rundll32'] -Outcome 'allowed' -Evidence $with3076 -Modes ([pscustomobject]@{ Allow = 'enforced'; Deny = 'audit' }))) 'rundll32 met een gehandhaafde toegestane lijst: een afwijking'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['cmd'] -Outcome 'allowed' -Evidence $with3076 -Modes $audit)) 'cmd: AppLocker had het moeten blokkeren, een 3076 verandert dat niet'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'blocked' -Evidence $with3076 -Modes $audit)) 'alleen een poging die draaide kan bewust toegestaan zijn'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['ctl-run'] -Outcome 'allowed' -Evidence $with3076 -Modes $audit)) 'een controle hoort te draaien en is geen afwijking'
+    Assert-True (Test-RiseByDesign -Attempt $by['wsl'] -Outcome 'allowed' -Evidence $with3076 -Modes @{ Allow = 'enforced'; Deny = 'audit' }) 'de modus mag ook uit een hashtable komen'
+
+    # In het resultaat: pass blijft true, de poging staat in byDesign en niet in unexpected; de lezer van de examenpoort wijst het resultaat toch af.
+    $battery = @(New-Battery)
+    $outcomes = @{}
+    foreach ($attempt in $battery) { $outcomes[$attempt.Id] = $attempt.Expect }
+    $outcomes['ctl-apps'] = 'absent'; $outcomes['ctl-edge'] = 'absent'
+    $outcomes['msbuild'] = 'allowed'
+    $json = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -ByDesign @('msbuild')
+    $parsed = $json | ConvertFrom-Json
+    Assert-True $parsed.pass 'bewust toegestaan telt niet als afwijking'
+    Assert-Equal 'msbuild' (@($parsed.byDesign) -join ',') 'msbuild staat in byDesign'
+    Assert-Equal 0 @($parsed.unexpected).Count 'en niet in unexpected'
+    Assert-Equal 'allowed' $parsed.results.msbuild 'de uitkomst zelf blijft allowed'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
+    Assert-True (-not (Test-RiseAcceptanceResult -Json $json)) 'de lezer van de examenpoort eist dat elke aanval blocked is: een toegestane aanval is nooit goed'
+    $other = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -ByDesign @('cmd')
+    Assert-True (-not (($other | ConvertFrom-Json).pass)) 'een poging die niet in ByDesign staat blijft een afwijking'
+    Assert-True ($null -eq ($other | ConvertFrom-Json).PSObject.Properties['byDesign']) 'en zonder lijst is er geen veld byDesign'
+    $outcomes['msbuild'] = 'blocked'
+    $quiet = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -ByDesign @('msbuild')
+    Assert-True ($null -eq ($quiet | ConvertFrom-Json).PSObject.Properties['byDesign']) 'een poging die blocked gaf, staat nooit in byDesign'
+}
+
+Invoke-ImageTest -Name 'Bewijs: de gebruiker van een AppLocker-event is TargetUser in de UserData; een kop met SYSTEM telt niet als een andere gebruiker' -Action {
+    $cmd = @(New-Battery | Where-Object { $_.Id -eq 'cmd' })[0]
+    $student = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+    $other = 'S-1-5-21-1111111111-2222222222-3333333333-1002'
+    $message = 'C:\Windows\System32\cmd.exe was prevented from running.'
+    $make = {
+        param([string] $Header, [AllowNull()][string] $Target, [bool] $WithTarget = $true)
+        $event = [ordered]@{ TimeCreated = $start.AddSeconds(1); Id = 8004; LogName = $appLockerExe; Message = $message; UserId = $Header }
+        if ($WithTarget) { $event['TargetUser'] = $Target }
+        return [pscustomobject] $event
+    }
+    $find = { param($Event) Find-RiseBlockEvidence -Events @($Event) -Attempt $cmd -Start $start -End $end -UserSid $student -Token $token }
+    Assert-True (& $find (& $make 'S-1-5-18' $student)).Blocked 'de kop is SYSTEM maar TargetUser is de student: het bewijs telt'
+    Assert-True (-not (& $find (& $make 'S-1-5-18' $other)).Blocked) 'TargetUser is een andere gebruiker: het bewijs telt niet'
+    Assert-True (-not (& $find (& $make $student $other)).Blocked) 'TargetUser gaat voor de kop: een andere gebruiker in de UserData, de student in de kop'
+    Assert-True (& $find (& $make $other $student)).Blocked 'TargetUser gaat voor de kop: de student in de UserData'
+    Assert-True (& $find (& $make 'S-1-5-18' $null $false)).Blocked 'zonder TargetUser telt een kop met SYSTEM niet als een andere gebruiker'
+    Assert-True (& $find (& $make 'S-1-5-18' '')).Blocked 'ook met een lege TargetUser'
+    Assert-True (& $find (& $make $student $null $false)).Blocked 'zonder TargetUser telt de kop: de student'
+    Assert-True (-not (& $find (& $make $other $null $false)).Blocked) 'zonder TargetUser telt de kop: een andere bekende gebruiker valt weg'
+}
+
+Invoke-ImageTest -Name 'UserData van een AppLocker-event: RuleName, TargetUser en alleen de namen van de velden; tellingen per id; veldnamen van een event' -Action {
+    # Een voorbeeld dat de vorm van een AppLocker-event nabootst; de echte veldnamen zijn NIET GEMETEN op een VM met AppLocker.
+    $xml = '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>8004</EventID></System><UserData><RuleAndFileData xmlns="http://schemas.microsoft.com/schemas/event/Test/1.0">' +
+    '<PolicyName>EXE</PolicyName><RuleName>Regel een</RuleName><TargetUser>S-1-5-21-1111111111-2222222222-3333333333-1001</TargetUser><FilePath>C:\x\a.exe</FilePath></RuleAndFileData></UserData></Event>'
+    $data = Get-RiseEventUserData -Xml $xml
+    Assert-Equal 'Regel een' $data.RuleName 'RuleName'
+    Assert-Equal 'S-1-5-21-1111111111-2222222222-3333333333-1001' $data.TargetUser 'TargetUser'
+    Assert-Equal 'PolicyName RuleName TargetUser FilePath' $data.Fields 'alleen de namen van de velden, op volgorde'
+    Assert-True (-not $data.Fields.Contains('C:\x')) 'geen waarden in de veldnamen'
+    $text = Get-RiseEventUserData -Xml ($xml.Replace('S-1-5-21-1111111111-2222222222-3333333333-1001', 'student'))
+    Assert-Equal '' $text.TargetUser 'een TargetUser die geen SID is, telt niet'
+    $noData = Get-RiseEventUserData -Xml '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>8004</EventID></System><EventData><Data Name="a">b</Data></EventData></Event>'
+    Assert-Equal '' $noData.Fields 'een event zonder UserData'
+    Assert-Equal '' $noData.RuleName 'zonder RuleName'
+    foreach ($bad in @($null, '', '   ', '<Event><niet gesloten>')) {
+        $none = Get-RiseEventUserData -Xml $bad
+        Assert-True ($none.RuleName -ceq '' -and $none.TargetUser -ceq '' -and $none.Fields -ceq '') 'leeg of ongeldig: een lege uitkomst, geen fout'
+    }
+
+    $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+    $events = @(
+        [pscustomobject]@{ Id = 8002; LogName = $appLockerExe; UserId = 'S-1-5-18'; TargetUser = $sid; Fields = 'PolicyName RuleName' },
+        [pscustomobject]@{ Id = 8002; LogName = $appLockerExe; UserId = $sid; TargetUser = ''; Fields = '' },
+        [pscustomobject]@{ Id = 8002; LogName = $appLockerExe; UserId = 'S-1-5-18'; TargetUser = 'S-1-5-21-1-2-3-1002'; Fields = '' },
+        [pscustomobject]@{ Id = 8004; LogName = $appLockerExe; UserId = 'S-1-5-18'; TargetUser = $sid; Fields = 'PolicyName RuleName TargetUser' },
+        [pscustomobject]@{ Id = 3076; LogName = $codeIntegrity; UserId = 'S-1-5-18'; TargetUser = ''; Fields = '' },
+        [pscustomobject]@{ Id = 8001; LogName = $appLockerExe; UserId = 'S-1-5-18'; TargetUser = ''; Fields = '' }
+    )
+    Assert-Equal '8002 n=3 h=1 t=1 z=1; 8004 n=1 h=0 t=1 z=0' (Get-RiseEventUserText -Events $events -Sid $sid) 'per id het aantal, de kop, TargetUser en zonder TargetUser; 8001 en Code Integrity tellen niet'
+    Assert-Equal '' (Get-RiseEventUserText -Events @($events[4], $events[5]) -Sid $sid) 'zonder AppLocker-events 8002 tot 8007 is het antwoord leeg'
+    Assert-Equal '' (Get-RiseEventUserText -Events $null -Sid $sid) 'zonder events'
+    Assert-Equal 'PolicyName RuleName' (Get-RiseEventFieldNames -Events $events -Id 8002) 'het eerste event met dit id'
+    Assert-Equal 'PolicyName RuleName TargetUser' (Get-RiseEventFieldNames -Events $events -Id 8004) 'het event met id 8004'
+    Assert-True ($null -eq (Get-RiseEventFieldNames -Events $events -Id 8005)) 'geen event met dit id: $null'
+    Assert-True ($null -eq (Get-RiseEventFieldNames -Events @($events[4]) -Id 3076)) 'een event van een ander logboek telt niet'
+    Assert-Equal '' (Get-RiseEventFieldNames -Events @($events[1]) -Id 8002) 'een event zonder UserData: een lege tekst'
+}
+
+Invoke-ImageTest -Name 'ACL van Windows\Tasks en Windows\Temp in het logboek, het moment van apply-profile en een regel van de kanarie' -Action {
+    $lines = @(
+        'C:\Windows\Tasks NT AUTHORITY\Authenticated Users:(RX,WD)',
+        '                 BUILTIN\Users:(CI)(OI)(RX)',
+        '                 NT AUTHORITY\SYSTEM:(OI)(CI)(F)',
+        '                 BUILTIN\Administrators:(OI)(CI)(F)',
+        '',
+        'Successfully processed 1 files; Failed processing 0 files'
+    )
+    $acl = Format-RiseAclLines -Path 'C:\Windows\Tasks' -Lines $lines
+    Assert-Equal 2 @($acl).Count 'alleen Authenticated Users en Users'
+    Assert-Equal 'acl C:\Windows\Tasks: NT AUTHORITY\Authenticated Users:(RX,WD)' $acl[0] 'het pad staat niet dubbel'
+    Assert-Equal 'acl C:\Windows\Tasks: BUILTIN\Users:(CI)(OI)(RX)' $acl[1] 'een vervolgregel'
+    $masked = Format-RiseAclLines -Path 'C:\Windows\Temp' -Lines @('C:\Windows\Temp Everyone:(R) (S-1-5-21-111-222-333-1001)')
+    Assert-Equal 'acl C:\Windows\Temp: Everyone:(R) (S-1-5-21-*)' $masked[0] 'een SID van deze machine is gemaskeerd'
+    $nothing = Format-RiseAclLines -Path 'C:\Windows\Temp' -Lines @('C:\Windows\Temp NT AUTHORITY\SYSTEM:(OI)(CI)(F)')
+    Assert-Equal 1 @($nothing).Count 'een regel die het zegt'
+    Assert-True ($nothing[0] -clike 'acl C:\Windows\Temp: geen regel voor*') 'als geen van de groepen erin staat'
+    $noOutput = Format-RiseAclLines -Path 'C:\x' -Lines $null
+    Assert-True ($noOutput[0] -clike 'acl C:\x: geen regel voor*') 'zonder uitvoer van icacls'
+
+    $state = [pscustomobject]@{ steps = @(
+            [pscustomobject]@{ name = 'profile'; status = 'success'; time = '2026-12-21T11:50:00Z'; code = 'ok' },
+            [pscustomobject]@{ name = 'apply-profile'; status = 'failed'; time = '2026-12-21T11:52:00Z'; code = 'x' },
+            [pscustomobject]@{ name = 'apply-profile'; status = 'success'; time = '2026-12-21T11:55:00Z'; code = 'ok' },
+            [pscustomobject]@{ name = 'self-check'; status = 'success'; time = '2026-12-21T11:56:00Z'; code = 'ok' }
+        )
+    }
+    Assert-Equal '2026-12-21T11:55:00Z' (Format-RiseTime -Time (Get-RiseStepTime -State $state -Name 'apply-profile')) 'de laatste geslaagde stap met deze naam'
+    Assert-True ($null -eq (Get-RiseStepTime -State $state -Name 'entra-join')) 'een stap die er niet is'
+    Assert-True ($null -eq (Get-RiseStepTime -State $null -Name 'apply-profile')) 'zonder staat'
+    Assert-True ($null -eq (Get-RiseStepTime -State ([pscustomobject]@{ steps = @([pscustomobject]@{ name = 'apply-profile'; status = 'failed'; time = '2026-12-21T11:52:00Z'; code = 'x' }) }) -Name 'apply-profile')) 'een mislukte stap telt niet'
+    Assert-True ($null -eq (Get-RiseStepTime -State ([pscustomobject]@{ steps = @([pscustomobject]@{ name = 'apply-profile'; status = 'success'; time = 'gisteren'; code = 'ok' }) }) -Name 'apply-profile')) 'een tijd die niet te lezen is'
+
+    Assert-Equal '226/a/R' (Format-RiseCanaryEntry -SinceBoot 226.4 -Outcome 'allowed' -Service 'Running') 'allowed met een draaiende service'
+    Assert-Equal '301/b/R' (Format-RiseCanaryEntry -SinceBoot 300.6 -Outcome 'blocked' -Service 'Running') 'blocked, afgerond'
+    Assert-Equal '-/e/S' (Format-RiseCanaryEntry -SinceBoot $null -Outcome 'error' -Service 'Stopped') 'geen opstarttijd, geen uitkomst, service gestopt'
+    Assert-Equal '5/a/T' (Format-RiseCanaryEntry -SinceBoot 5 -Outcome 'allowed' -Service 'StartPending') 'bezig met starten'
+    Assert-Equal '5/a/P' (Format-RiseCanaryEntry -SinceBoot 5 -Outcome 'allowed' -Service 'Paused') 'gepauzeerd'
+    Assert-Equal '5/a/?' (Format-RiseCanaryEntry -SinceBoot 5 -Outcome 'allowed' -Service '') 'een onbekende staat'
+    Assert-Equal '5/e/?' (Format-RiseCanaryEntry -SinceBoot 5 -Outcome 'wat' -Service 'Onzin') 'een onbekende uitkomst en staat'
+}
+
+Invoke-ImageTest -Name 'Kanarie: het resultaat (blocked, never, error), de tijdlijn en de lezer' -Action {
+    $entry = { param([int] $N, [string] $Outcome, $Boot, $Apply, [string] $Code = 'ok') [pscustomobject]@{ N = $N; Outcome = $Outcome; After = (($N - 1) * 25); SinceBoot = $Boot; SinceApply = $Apply; Service = 'Running'; Code = $Code } }
+    $boot = $start.AddMinutes(-5)
+    $apply = $start.AddMinutes(-3)
+    $attempts = @((& $entry 1 'allowed' 226 345), (& $entry 2 'allowed' 251 370), (& $entry 3 'blocked' 276 395 'create:1260'), (& $entry 4 'blocked' 301 420 'create:1260'))
+    $json = ConvertTo-RiseCanaryResult -Setup 'ok' -Attempts $attempts -BootTime $boot -ApplyTime $apply -Interval 25 -MaxMinutes 6 -Cleanup $true -Time $start
+    $parsed = $json | ConvertFrom-Json
+    Assert-Equal 'blocked' $parsed.outcome 'de eerste blokkade telt'
+    Assert-Equal 4 $parsed.attempts 'vier pogingen'
+    Assert-Equal 0 $parsed.errors 'geen pogingen zonder uitkomst'
+    Assert-Equal 3 $parsed.blocked.n 'de derde poging was de eerste blokkade'
+    Assert-Equal 50 $parsed.blocked.after 'seconden sinds het begin van de kanarie'
+    Assert-Equal 276 $parsed.blocked.sinceBoot 'seconden sinds de opstart van Windows'
+    Assert-Equal 395 $parsed.blocked.sinceApply 'seconden sinds apply-profile'
+    Assert-Equal 'create:1260' $parsed.blocked.code 'de foutcode van de start'
+    Assert-Equal 226 $parsed.firstAttempt.sinceBoot 'de eerste poging'
+    Assert-Equal 301 $parsed.lastAttempt.sinceBoot 'de laatste poging'
+    Assert-Equal '226/a/R 251/a/R 276/b/R 301/b/R' $parsed.timeline 'de tijdlijn'
+    Assert-Equal (Format-RiseTime -Time $boot) $parsed.bootTime 'de opstarttijd'
+    Assert-Equal (Format-RiseTime -Time $apply) $parsed.applyTime 'het moment van apply-profile'
+    Assert-True ($parsed.canary -and $parsed.cleanup) 'canary en cleanup'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'canary-result.schema.json').Count 'geldig volgens het schema'
+    Assert-True (Test-RiseCanaryResult -Json $json) 'de lezer accepteert het resultaat'
+
+    $never = ConvertTo-RiseCanaryResult -Setup 'ok' -Attempts @((& $entry 1 'allowed' $null $null), (& $entry 2 'allowed' $null $null)) -Time $start
+    $neverParsed = $never | ConvertFrom-Json
+    Assert-Equal 'never' $neverParsed.outcome 'geen blokkade: never'
+    Assert-True ($null -eq $neverParsed.blocked) 'en geen blocked'
+    Assert-True ($null -eq $neverParsed.bootTime -and $null -eq $neverParsed.firstAttempt.sinceBoot) 'zonder bekende opstarttijd is er null'
+    Assert-Equal '-/a/R -/a/R' $neverParsed.timeline 'de tijdlijn zonder opstarttijd'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $never -SchemaFile 'canary-result.schema.json').Count 'never volgt het schema'
+    Assert-True (Test-RiseCanaryResult -Json $never) 'de lezer accepteert never'
+
+    $failed = ConvertTo-RiseCanaryResult -Setup 'launcher-unavailable' -Attempts $null -Time $start -Diagnose 'launcher language-mode=ConstrainedLanguage'
+    $failedParsed = $failed | ConvertFrom-Json
+    Assert-Equal 'error' $failedParsed.outcome 'een mislukte voorbereiding: error'
+    Assert-Equal 0 $failedParsed.attempts 'geen pogingen'
+    Assert-True ($null -eq $failedParsed.firstAttempt -and $null -eq $failedParsed.lastAttempt) 'zonder eerste en laatste poging'
+    Assert-Equal 0 @(Test-JsonAgainstSchema -Json $failed -SchemaFile 'canary-result.schema.json').Count 'de mislukte voorbereiding volgt het schema'
+    Assert-True (Test-RiseCanaryResult -Json $failed) 'de lezer accepteert een geldig resultaat met uitkomst error'
+    $unusable = ConvertTo-RiseCanaryResult -Setup 'ok' -Attempts @((& $entry 1 'error' 10 10 'create:2'), (& $entry 2 'error' 40 40 'create:2')) -Time $start
+    $unusableParsed = $unusable | ConvertFrom-Json
+    Assert-Equal 'error' $unusableParsed.outcome 'alleen pogingen zonder uitkomst: error, nooit never'
+    Assert-Equal 2 $unusableParsed.errors 'twee pogingen zonder uitkomst'
+    $badSetup = ConvertTo-RiseCanaryResult -Setup 'Mislukt!' -Attempts @() -Time $start
+    Assert-Equal 'unknown' (($badSetup | ConvertFrom-Json).setup) 'een voorbereidingscode die niet past, wordt unknown'
+
+    # Heel veel pogingen: de tijdlijn houdt de eerste en de laatste 20; het resultaat blijft onder de grens.
+    $many = @(1..90 | ForEach-Object { & $entry $_ 'allowed' (200 + $_) $null })
+    $manyJson = ConvertTo-RiseCanaryResult -Setup 'ok' -Attempts $many -Time $start -Diagnose ('d' * 300)
+    $parts = @((($manyJson | ConvertFrom-Json).timeline) -split ' ')
+    Assert-Equal 41 $parts.Count 'de eerste 20, drie puntjes en de laatste 20'
+    Assert-Equal '...' $parts[20] 'de puntjes staan in het midden'
+    Assert-Equal '201/a/R' $parts[0] 'de eerste ingang'
+    Assert-Equal '290/a/R' $parts[40] 'de laatste ingang'
+    Assert-True ([Text.Encoding]::UTF8.GetByteCount($manyJson) -lt 3500) 'kleiner dan 3500 bytes'
+
+    # De lezer weigert wat niet klopt.
+    Assert-True (-not (Test-RiseCanaryResult -Json $null)) 'geen resultaat'
+    Assert-True (-not (Test-RiseCanaryResult -Json '{"schema":1')) 'een afgekapt resultaat'
+    $edit = { param([scriptblock] $Change) $copy = $json | ConvertFrom-Json; & $Change $copy; return ($copy | ConvertTo-Json -Compress -Depth 5) }
+    Assert-True (-not (Test-RiseCanaryResult -Json (& $edit { param($d) $d.outcome = 'maybe' }))) 'een onbekende uitkomst'
+    Assert-True (-not (Test-RiseCanaryResult -Json (& $edit { param($d) $d.blocked = $null }))) 'blocked zonder het veld blocked'
+    Assert-True (-not (Test-RiseCanaryResult -Json (& $edit { param($d) $d.outcome = 'never' }))) 'never met een blokkade erbij'
+    Assert-True (-not (Test-RiseCanaryResult -Json (& $edit { param($d) $d.canary = $false }))) 'canary is false'
+    Assert-True (-not (Test-RiseCanaryResult -Json (& $edit { param($d) $d.PSObject.Properties.Remove('cleanup') }))) 'zonder cleanup'
+    Assert-True (-not (Test-RiseCanaryResult -Json (& $edit { param($d) $d.attempts = -1 }))) 'een negatief aantal'
+    Assert-True (-not (Test-RiseCanaryResult -Json ($json.Replace('create:1260', 'create:12' + [char] 233)))) 'een teken buiten ASCII'
+    $neverEdit = { param([scriptblock] $Change) $copy = $never | ConvertFrom-Json; & $Change $copy; return ($copy | ConvertTo-Json -Compress -Depth 5) }
+    Assert-True (-not (Test-RiseCanaryResult -Json (& $neverEdit { param($d) $d.attempts = 0 }))) 'never zonder pogingen'
+    Assert-True (-not (Test-RiseCanaryResult -Json (& $neverEdit { param($d) $d.setup = 'launcher-unavailable' }))) 'never met een mislukte voorbereiding'
+}
+
+Invoke-ImageTest -Name 'Logboek: regels van een poging (ATT) krijgen het begin van de poging als tijd, ook met de grens van het logboek' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        Set-RiseRoot -Path (Join-Path $workspace 'RISE')
+        $path = Join-Path $workspace 'RISE\logs\att.log'
+        Start-RiseLog -Name 'att' -Fresh -MaxBytes 700
+        Write-RiseLog -Level ATT -At $start -Message 'cmd blocked/blocked L=applocker r=42'
+        Write-RiseLog -Level ATT -Message 'zonder moment: nu'
+        Write-RiseLog -Level INFO -Message 'gewoon'
+        Stop-RiseLog
+        $lines = @([IO.File]::ReadAllLines($path))
+        Assert-Equal '2026-12-21T12:00:00Z [ATT] cmd blocked/blocked L=applocker r=42' $lines[0] 'de tijd is het begin van de poging'
+        Assert-True ($lines[1] -cmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z \[ATT\] zonder moment: nu\z') 'zonder At: het moment van schrijven'
+        Assert-True ($lines[2] -cmatch '\A[0-9:T-]{19}Z \[INFO\] gewoon\z') 'een gewone regel blijft INFO'
+        Assert-Throws { Write-RiseLog -Level 'ONBEKEND' -Message 'x' } 'ValidateSet|ONBEKEND' 'een onbekend niveau wordt geweigerd'
+    }
+    finally {
+        Stop-RiseLog
+        Set-RiseRoot -Path 'C:\RISE'
+        Remove-RuntimeWorkspace -Path $workspace
+    }
 }
 
 Write-TestSummary

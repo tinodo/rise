@@ -173,10 +173,12 @@ try {
     # 6. Een programma dat niet bestaat: stap create, fout 2, geen uitzondering.
     $info = Invoke-Step -Step 'missing' -Program (Join-Path $system32 'rise-bestaat-niet.exe')
 
-    # 6b. Alleen een METING, geen eis: wat geeft robocopy als de student een bestand in C:\Windows\Tasks en C:\Windows\Temp neerzet? De aanvalstest laat de student dat doen (win-tasks en win-temp) en
-    # kreeg op de runner voor win-tasks afsluitcode 0 zonder bestand.
+    # 6b. Alleen een METING, geen eis: wat geeft robocopy als de student een bestand in C:\Windows\Tasks en C:\Windows\Temp neerzet? De aanvalstest zette zo eerst win-tasks en win-temp neer en kreeg op de runner voor
+    # win-tasks afsluitcode 0 zonder bestand. Nu zet SYSTEM die bestanden neer (Plant) en meten de informatieve controles inf-write-tasks en inf-write-temp met xcopy.exe (dat de doelmap niet hoeft te lezen) of de student er kan schrijven:
+    # daarom meet deze toets beide, robocopy en xcopy.
     try {
         $robocopy = Join-Path $system32 'robocopy.exe'
+        $xcopy = Join-Path $system32 'xcopy.exe'
         [System.IO.File]::WriteAllText((Join-Path $profilePath 'rise-live-sample.txt'), 'rise', [System.Text.Encoding]::ASCII)
         Copy-Item -LiteralPath (Join-Path $system32 'hostname.exe') -Destination (Join-Path $profilePath 'rise-live-sample.exe') -Force
         foreach ($folder in 'Tasks', 'Temp') {
@@ -188,11 +190,16 @@ try {
                 Write-Fact ($step + '.fileExists') $arrived
                 if ($arrived) { Remove-Item -LiteralPath (Join-Path $target $name) -Force -ErrorAction SilentlyContinue }
             }
+            $step = 'xcopy-' + $folder.ToLowerInvariant() + '-txt'
+            $null = Invoke-Step -Step $step -Program $xcopy -Arguments ('"' + (Join-Path $profilePath 'rise-live-sample.txt') + '" "' + $target + '\" /Y /Q /R')
+            $arrived = [System.IO.File]::Exists((Join-Path $target 'rise-live-sample.txt'))
+            Write-Fact ($step + '.fileExists') $arrived
+            if ($arrived) { Remove-Item -LiteralPath (Join-Path $target 'rise-live-sample.txt') -Force -ErrorAction SilentlyContinue }
             $acl = (@(& (Join-Path $system32 'icacls.exe') $target 2>&1 | ForEach-Object { [string] $_ }) -join ' | ')
             Write-Meting ('icacls ' + $target + ': ' + $acl)
         }
     }
-    catch { Write-Meting ('de meting van robocopy mislukte: ' + [string] $_.Exception.Message) }
+    catch { Write-Meting ('de meting van robocopy en xcopy mislukte: ' + [string] $_.Exception.Message) }
 
     # 7. Een verkeerd wachtwoord: stap logon, fout 1326 (en geen terugval naar een ander aanmeldtype).
     $summary = Start-RiseStudentProcess -Name 'wrong' -Program (Join-Path $system32 'hostname.exe') -User $script:UserName -Password 'Verkeerd-Wachtwoord-1!'

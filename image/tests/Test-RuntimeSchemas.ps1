@@ -141,6 +141,35 @@ Invoke-ImageTest -Name 'Schema acceptance-result: uitkomsten en grenzen' -Action
     Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName diagnose -NotePropertyValue ('x' * 301) }) 'acceptance-result.schema.json' 'een diagnose van 301 tekens'
     Assert-Valid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName diagnose -NotePropertyValue ('x' * 300) }) 'acceptance-result.schema.json' 'een diagnose van precies 300 tekens'
     Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName diagnose -NotePropertyValue ('tekst met ' + [char] 233) }) 'acceptance-result.schema.json' 'een diagnose met een teken buiten ASCII'
+    # Het optionele veld byDesign: de aanvallen die in een auditronde bewust zijn toegestaan.
+    Assert-Valid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName byDesign -NotePropertyValue @('msbuild', 'rundll32') }) 'acceptance-result.schema.json' 'byDesign met twee pogingen'
+    Assert-Valid (Edit-Doc $good { param($d) $d.results | Add-Member -NotePropertyName 'acc-magnify' -NotePropertyValue 'allowed' }) 'acceptance-result.schema.json' 'een toegankelijkheidspoging in results'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName byDesign -NotePropertyValue 'msbuild' }) 'acceptance-result.schema.json' 'byDesign is een lijst'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName byDesign -NotePropertyValue @('abcdefghijklmnopqrstuvwxy') }) 'acceptance-result.schema.json' 'een code van 25 tekens bij byDesign'
+}
+
+Invoke-ImageTest -Name 'Schema canary-result: de kanarie van de aanvalstest, uitkomsten en grenzen' -Action {
+    $good = '{"schema":1,"canary":true,"setup":"ok","outcome":"blocked","attempts":4,"errors":0,"blocked":{"n":4,"after":75,"sinceBoot":301,"sinceApply":420,"code":"create:1260"},"firstAttempt":{"sinceBoot":226,"sinceApply":345},"lastAttempt":{"sinceBoot":301,"sinceApply":420},"bootTime":"' + $time + '","applyTime":"' + $time + '","interval":25,"maxMinutes":6,"timeline":"226/a/R 251/a/R 276/a/R 301/b/R","cleanup":true,"time":"' + $time + '"}'
+    Assert-Valid $good 'canary-result.schema.json' 'een kanarie met een blokkade'
+    $never = '{"schema":1,"canary":true,"setup":"ok","outcome":"never","attempts":3,"errors":0,"blocked":null,"firstAttempt":{"sinceBoot":null,"sinceApply":null},"lastAttempt":{"sinceBoot":null,"sinceApply":null},"bootTime":null,"applyTime":null,"interval":25,"maxMinutes":6,"timeline":"-/a/R -/a/R -/a/R","cleanup":true,"time":"' + $time + '"}'
+    Assert-Valid $never 'canary-result.schema.json' 'een kanarie zonder blokkade en zonder bekende opstarttijd'
+    $failed = '{"schema":1,"canary":true,"setup":"launcher-unavailable","outcome":"error","attempts":0,"errors":0,"blocked":null,"firstAttempt":null,"lastAttempt":null,"bootTime":null,"applyTime":null,"interval":25,"maxMinutes":6,"timeline":"","cleanup":true,"time":"' + $time + '","diagnose":"launcher language-mode=ConstrainedLanguage"}'
+    Assert-Valid $failed 'canary-result.schema.json' 'een kanarie waarvan de voorbereiding mislukte'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.outcome = 'maybe' }) 'canary-result.schema.json' 'een onbekende uitkomst'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.PSObject.Properties.Remove('timeline') }) 'canary-result.schema.json' 'zonder tijdlijn'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.PSObject.Properties.Remove('blocked') }) 'canary-result.schema.json' 'zonder het veld blocked (null is toegestaan, weglaten niet)'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.setup = 'Mislukt!' }) 'canary-result.schema.json' 'een voorbereidingscode met hoofdletters'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'canary-result.schema.json' 'een onbekende eigenschap'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.canary = $false }) 'canary-result.schema.json' 'canary is altijd true'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.attempts = -1 }) 'canary-result.schema.json' 'een negatief aantal pogingen'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.interval = 4 }) 'canary-result.schema.json' 'een wachttijd onder de 5 seconden'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.maxMinutes = 31 }) 'canary-result.schema.json' 'een tijdslimiet boven de 30 minuten'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.bootTime = 'gisteren' }) 'canary-result.schema.json' 'een opstarttijd die geen tijd is'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.blocked.code = ('create:1260 ' + [char] 233) }) 'canary-result.schema.json' 'een foutcode met een teken buiten ASCII'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.blocked | Add-Member -NotePropertyName extra -NotePropertyValue 1 }) 'canary-result.schema.json' 'een onbekende eigenschap in blocked'
+    Assert-Invalid (Edit-Doc $good { param($d) $d.firstAttempt.PSObject.Properties.Remove('sinceApply') }) 'canary-result.schema.json' 'firstAttempt zonder sinceApply'
+    Assert-Valid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName diagnose -NotePropertyValue ('x' * 300) }) 'canary-result.schema.json' 'een diagnose van precies 300 tekens'
+    Assert-Invalid (Edit-Doc $good { param($d) $d | Add-Member -NotePropertyName diagnose -NotePropertyValue ('x' * 301) }) 'canary-result.schema.json' 'een diagnose van 301 tekens'
 }
 
 Invoke-ImageTest -Name 'RiseVm in PowerShell 7: wat de VM-code oplevert, volgt de schema''s' -Action {
@@ -179,6 +208,22 @@ Invoke-ImageTest -Name 'RiseVm in PowerShell 7: wat de VM-code oplevert, volgt d
         Assert-Equal 'cmd,no-shutdown-right' (@(($deviation | ConvertFrom-Json).unexpected) -join ',') 'beide afwijkingen staan in unexpected'
         Assert-Valid (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes @{} -Setup 'not-elevated' -Cleanup $true -Time $stamp) 'acceptance-result.schema.json' 'een mislukte voorbereiding'
         Assert-Valid (ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes @{} -Setup 'launcher-unavailable' -Cleanup $true -Time $stamp -Diagnose 'launcher language-mode=ConstrainedLanguage; add-type-failed: Cannot add type') 'acceptance-result.schema.json' 'launcher-unavailable met de diagnose van de launcher'
+
+        # De kanarie: wat de VM-code oplevert, volgt het schema (een blokkade, geen blokkade, een mislukte voorbereiding).
+        $entries = @(
+            [pscustomobject]@{ N = 1; Outcome = 'allowed'; After = 0.4; SinceBoot = 226.2; SinceApply = 345.1; Service = 'Running'; Code = 'ok' },
+            [pscustomobject]@{ N = 2; Outcome = 'allowed'; After = 25.9; SinceBoot = 251.9; SinceApply = 370.8; Service = 'Running'; Code = 'ok' },
+            [pscustomobject]@{ N = 3; Outcome = 'blocked'; After = 51.4; SinceBoot = 277.4; SinceApply = $null; Service = 'Running'; Code = 'create:1260' }
+        )
+        $canary = ConvertTo-RiseCanaryResult -Setup 'ok' -Attempts $entries -BootTime $stamp.AddMinutes(-5) -ApplyTime $stamp.AddMinutes(-3) -Time $stamp
+        Assert-Valid $canary 'canary-result.schema.json' 'de kanarie met een blokkade'
+        Assert-True (Test-RiseCanaryResult -Json $canary) 'de lezer accepteert de kanarie'
+        Assert-Valid (ConvertTo-RiseCanaryResult -Setup 'ok' -Attempts @($entries[0], $entries[1]) -Time $stamp) 'canary-result.schema.json' 'de kanarie zonder blokkade (never)'
+        Assert-Valid (ConvertTo-RiseCanaryResult -Setup 'launcher-unavailable' -Time $stamp -Diagnose 'launcher language-mode=ConstrainedLanguage') 'canary-result.schema.json' 'de kanarie met een mislukte voorbereiding'
+        $many = @(1..300 | ForEach-Object { [pscustomobject]@{ N = $_; Outcome = 'allowed'; After = $_; SinceBoot = (200 + $_); SinceApply = $null; Service = 'Running'; Code = 'ok' } })
+        $long = ConvertTo-RiseCanaryResult -Setup 'ok' -Attempts $many -Time $stamp -Diagnose ('d' * 300)
+        Assert-Valid $long 'canary-result.schema.json' 'een kanarie met heel veel pogingen'
+        Assert-True ([Text.Encoding]::UTF8.GetByteCount($long) -lt 3500) 'ook dan kleiner dan 3500 bytes'
 
         $root = Join-Path ([IO.Path]::GetTempPath()) ('rise-image-test-' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path (Join-Path $root 'state') -Force | Out-Null
