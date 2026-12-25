@@ -30,7 +30,8 @@ concurrency:
 jobs:
   live-tests:
     runs-on: windows-latest
-    timeout-minutes: 40
+    # De live tests duren 28 tot 35 minuten en worden langer met elke toets; 40 minuten bleek te krap.
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
