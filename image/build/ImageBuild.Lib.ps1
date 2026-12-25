@@ -1965,6 +1965,8 @@ function Get-PostBuildSettings {
         SafetyNetMinutes = [int] (Get-OptionalProperty -InputObject $section -Name 'safetyNetMinutes' -Default 0)
         # De gehandhaafde variant (AppControlVariant.Lib.ps1; alleen mode test): welke beleidsregel gehandhaafd wordt, hoe lang de herstelknop wacht. Active zodra een van beide enforced is.
         AppControlVariant = Get-AppControlVariantSetting -Section $section
+        # De foutinjectie van mode test (Experiment.Lib.ps1): appid-prestart of appid-disabled; leeg zonder de sleutel.
+        Experiment = [string] (Get-OptionalProperty -InputObject $section -Name 'experiment' -Default '')
         Sites = @($sites | ForEach-Object { [string] $_ })
         SitesFromConfig = ($null -ne $sitesProperty)
         StartPage = [string] (Get-OptionalProperty -InputObject $section -Name 'startPage' -Default '')

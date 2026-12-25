@@ -52,6 +52,8 @@ function Invoke-TestVmCycle {
     $steps = [System.Collections.Generic.List[object]]::new()
     $warnings = [System.Collections.Generic.List[string]]::new()
     $problems = [System.Collections.Generic.List[string]]::new()
+    # De foutinjectie van deze run (Experiment.Lib.ps1): alleen mode test met postBuild.experiment; anders leeg. De naam staat ook in het resultaat als de VM de stap niet bereikt.
+    $experimentName = Get-ExperimentRequested -Settings $Settings -Context $Context
     $result = [ordered]@{
         Index = $Plan.Index
         Gallery = $Plan.Gallery
@@ -83,6 +85,8 @@ function Invoke-TestVmCycle {
         Variant = $null
         Ladder = $null
         StartEvidence = $null
+        ExperimentName = $experimentName
+        Experiment = $null
         FirstCommand = $null
         AcceptanceStartedUtc = $null
         AppControlMode = $Mode
@@ -144,6 +148,17 @@ function Invoke-TestVmCycle {
             throw "De VM-agent van de test-VM was na $($script:AgentTimeoutMinutes) minuten niet Ready (laatste status: $($agent.Status))."
         }
 
+        # De foutinjectie appid-prestart (Experiment.Lib.ps1; alleen mode test met postBuild.experiment, alleen op deze test-VM): DIRECT nadat de VM-agent antwoordt, in dezelfde stap en voor het veiligheidsnet en voor
+        # de extensie van de Entra-join, dus ruim voor apply-profile: de dienst Application Identity starten en wachten tot hij RUNNING is. Het bootst na wat de eigenaar vermoedt dat er in een trage VM gebeurt (de dienst start
+        # rond de start van de eerste-start-taak en pakt het beleid in apply-profile dan niet op). De stap gooit niet (wat mislukt, staat in het resultaat) en de test van deze VM telt daarna nooit als geslaagd.
+        if ($experimentName -ceq 'appid-prestart') {
+            $result.Stage = 'experiment-prestart'
+            $result.Experiment = Invoke-TimedStep -Steps $steps -Name 'experiment-prestart' -Clock $clock -Action {
+                Invoke-AppIdExperiment -Session $session -Name $experimentName
+            }
+            foreach ($warning in @(Get-ExperimentWarning -Experiment $result.Experiment)) { $warnings.Add($warning) }
+        }
+
         # Het veiligheidsnet (alleen met postBuild.safetyNetMinutes, alleen op deze test-VM): vlak na de VM-agent en VOOR de extensie van de Entra-join. De eerste start van het
         # image wacht in stap 1 op die join (first-boot.ps1, JoinTimeoutSeconds 1200) en komt dus pas daarna bij apply-profile, waar de firewall dichtgaat; zonder de extensie is er
         # geen join. Het net staat er dus altijd voor die stap draait: er is geen race.
@@ -194,7 +209,7 @@ function Invoke-TestVmCycle {
         }
         if ($first.TimedOut) {
             # Antwoordde de VM aan het einde van de wachttijd niet, dan zegt de melding sinds wanneer (de bewaker geeft na AgentGiveUpMinutes op; de diagnose probeert het eerst nog).
-            throw "De eerste start was na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat van de probe: $($first.Kind) ($($first.Polls) metingen$(if ($first.Detail) { "; $($first.Detail)" } else { '' })).$(Get-VmSilenceNote -Guard $guard)"
+            throw "De eerste start was na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat van de probe: $($first.Kind) ($($first.Polls) metingen$(if ($first.Detail) { "; $($first.Detail)" } else { '' })).$(Get-ProofPendingNote -Kind $first.Kind -PendingSeconds $first.PendingSeconds)$(Get-VmSilenceNote -Guard $guard)"
         }
         $result.FirstStart = 'geslaagd'
         # De eerste start is klaar, dus apply-profile (de laatste stap) heeft de firewall dichtgezet: alle Run Commands vanaf hier slaagden of mislukten met de firewall dicht. De markering
@@ -245,12 +260,22 @@ function Invoke-TestVmCycle {
                 throw (Get-FirstBootFailedFailure -Wait $reprobe -Phase 'Na de overlay (scripts uit de repository)' -LimitMinutes $Settings.FirstBootTimeoutMinutes)
             }
             if ($reprobe.TimedOut) {
-                throw "Na de overlay (scripts uit de repository) gaf de probe na $($Settings.FirstBootTimeoutMinutes) minuten geen eindtoestand. Laatste staat van de probe: $($reprobe.Kind) ($($reprobe.Polls) metingen$(if ($reprobe.Detail) { "; $($reprobe.Detail)" } else { '' })). Dit antwoord komt van C:\RISE\probe.ps1 uit de repository, niet van het image.$(Get-VmSilenceNote -Guard $guard)"
+                throw "Na de overlay (scripts uit de repository) gaf de probe na $($Settings.FirstBootTimeoutMinutes) minuten geen eindtoestand. Laatste staat van de probe: $($reprobe.Kind) ($($reprobe.Polls) metingen$(if ($reprobe.Detail) { "; $($reprobe.Detail)" } else { '' })). Dit antwoord komt van C:\RISE\probe.ps1 uit de repository, niet van het image.$(Get-ProofPendingNote -Kind $reprobe.Kind -PendingSeconds $reprobe.PendingSeconds)$(Get-VmSilenceNote -Guard $guard)"
             }
             $final = $reprobe
             if ($reprobe.Kind -eq 'reboot-pending') {
                 $needsRestart = $true
             }
+        }
+        # De foutinjectie appid-disabled (Experiment.Lib.ps1; alleen mode test met postBuild.experiment, alleen op deze test-VM): na de GESLAAGDE eerste start (en de overlay) en voor de herstart zet de pipeline het starttype van
+        # de dienst Application Identity op disabled en stopt de dienst. Verwacht: na de herstart handhaaft AppLocker niet; de kanarie, de probe en (zodra ze bestaat) de zelfcontrole van de eerste start moeten dat melden.
+        # De stap gooit niet (wat mislukt, staat in het resultaat) en de test van deze VM telt daarna nooit als geslaagd.
+        if ($experimentName -ceq 'appid-disabled') {
+            $result.Stage = 'experiment-uitzetten'
+            $result.Experiment = Invoke-TimedStep -Steps $steps -Name 'experiment-uitzetten' -Clock $clock -Action {
+                Invoke-AppIdExperiment -Session $session -Name $experimentName
+            }
+            foreach ($warning in @(Get-ExperimentWarning -Experiment $result.Experiment)) { $warnings.Add($warning) }
         }
         if ($needsRestart) {
             $result.Restarted = $true
@@ -288,7 +313,7 @@ function Invoke-TestVmCycle {
                 throw (Get-FirstBootFailedFailure -Wait $second -Phase 'Na de herstart' -LimitMinutes $Settings.FirstBootTimeoutMinutes)
             }
             if ($second.TimedOut) {
-                throw "Na de herstart was de probe na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat: $($second.Kind) ($($second.Polls) metingen$(if ($second.Detail) { "; $($second.Detail)" } else { '' })).$(Get-VmSilenceNote -Guard $guard)"
+                throw "Na de herstart was de probe na $($Settings.FirstBootTimeoutMinutes) minuten niet klaar. Laatste staat: $($second.Kind) ($($second.Polls) metingen$(if ($second.Detail) { "; $($second.Detail)" } else { '' })).$(Get-ProofPendingNote -Kind $second.Kind -PendingSeconds $second.PendingSeconds)$(Get-VmSilenceNote -Guard $guard)"
             }
             if ($second.Kind -eq 'reboot-pending') {
                 throw 'De probe vraagt na de herstart opnieuw om een herstart. Er is één herstart toegestaan (restart-limiet).'
@@ -466,6 +491,10 @@ function Invoke-TestVmCycle {
         if ($null -ne $result.Variant) {
             $problems.Add((Get-AppControlVariantProblem -State $result.Variant))
         }
+        # Een test met een foutinjectie (Experiment.Lib.ps1) bewijst het image niet: ze telt nooit als geslaagd, ook als de VM de stap niet bereikte of de injectie mislukte.
+        if ($experimentName) {
+            $problems.Add((Get-ExperimentProblem -Name $experimentName -Experiment $result.Experiment))
+        }
         # Een test-VM met een veiligheidsnet dat afging en de verbinding herstelde (of waarvan niet vast te stellen is wat het deed), is niet representatief voor het image (de
         # standaard voor uitgaand verkeer staat dan op Allow), en een net dat niet is weggehaald, kan nog afgaan: zo'n test telt nooit als geslaagd. Een net dat afging en de
         # agent gezond vond, deed niets: dan telt de uitkomst gewoon (Get-SafetyNetProblem).
@@ -564,7 +593,8 @@ function Invoke-TestVmCycle {
 # DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose), FirewallLines (de sectie Firewall bij de eerste start: wat de eerste
 # start met de firewall deed, per test-VM), EndStateLines (de sectie Geblokkeerd in de eindstand: wat de dichte firewall na de aanvalstest blokkeert, of de agent dan gezond is en hoeveel
 # Run Commands er slaagden), OverlayLines (de sectie Overlay van de payload (experiment): alleen met postBuild.payloadOverlay na een geslaagde eerste start), VariantLines (de sectie Gehandhaafde variant (experiment):
-# alleen met postBuild.appControlVariant: de verbodsbasis gehandhaafd met een variant en een herstelknop, de 3077-lijst en de post-mortem), LayersLines (de sectie Welke laag deed wat: per poging van
+# alleen met postBuild.appControlVariant: de verbodsbasis gehandhaafd met een variant en een herstelknop, de 3077-lijst en de post-mortem), ExperimentLines (de sectie Foutinjectie (experiment): alleen met postBuild.experiment: wat de
+# injectie op de VM deed, de uitkomst en de verwachting naast de meting), LayersLines (de sectie Welke laag deed wat: per poging van
 # de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen), LadderLines (de sectie Herstelladder van de kanarie: alleen als de kanarie nooit blokkeerde: wat de stappen
 # deden en of de kanarie erna blokkeerde; anders leeg), StartLines (de sectie Opstart en AppLocker: alleen in de auditronde: de meldingen van de dienstenbeheerder over AppIDSvc met hun tijden, AppLocker op schijf en in het register, de vingerafdruk van de host
 # en de opstartprestatie van Windows, alleen gelezen), PatternRows (de rijen VM aanmaken en Opstartpatroon voor de bovenkant van de samenvatting: naam en tekst) en SafetyNetLines (de sectie
@@ -608,6 +638,7 @@ function Invoke-PostBuildTests {
     $endStateLines = [System.Collections.Generic.List[string]]::new()
     $overlayLines = [System.Collections.Generic.List[string]]::new()
     $variantLines = [System.Collections.Generic.List[string]]::new()
+    $experimentLines = [System.Collections.Generic.List[string]]::new()
     $layersLines = [System.Collections.Generic.List[string]]::new()
     $ladderLines = [System.Collections.Generic.List[string]]::new()
     $startLines = [System.Collections.Generic.List[string]]::new()
@@ -639,6 +670,7 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Get-EndStateSectionLine -Result $cycle)) { $endStateLines.Add($line) }
             foreach ($line in @(Get-PayloadOverlaySectionLine -Result $cycle)) { $overlayLines.Add($line) }
             foreach ($line in @(Get-AppControlVariantSectionLine -Result $cycle)) { $variantLines.Add($line) }
+            foreach ($line in @(Get-ExperimentSectionLine -Result $cycle)) { $experimentLines.Add($line) }
             foreach ($line in @(Get-LayersSectionLine -Result $cycle)) { $layersLines.Add($line) }
             foreach ($line in @(Get-CanaryLadderSectionLine -Result $cycle)) { $ladderLines.Add($line) }
             foreach ($line in @(Get-StartEvidenceSectionLine -Result $cycle)) { $startLines.Add($line) }
@@ -661,5 +693,5 @@ function Invoke-PostBuildTests {
     if ($failed) { $reasons.Add($beforeText) }
     $vmReason = Get-PostBuildFailureReason -Results @($results)
     if ($vmReason) { $reasons.Add($vmReason) }
-    return [pscustomobject]@{ Passed = $passed; FailureReason = ($reasons -join ' '); TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); LayersLines = @($layersLines); LadderLines = @($ladderLines); StartLines = @($startLines); PatternRows = @(Get-StartPatternRow -Results @($results)) }
+    return [pscustomobject]@{ Passed = $passed; FailureReason = ($reasons -join ' '); TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); ExperimentLines = @($experimentLines); LayersLines = @($layersLines); LadderLines = @($ladderLines); StartLines = @($startLines); PatternRows = @(Get-StartPatternRow -Results @($results)) }
 }
