@@ -80,6 +80,7 @@ function Invoke-TestVmCycle {
         EndState = $null
         Layers = $null
         Early = $null
+        Variant = $null
         AcceptanceStartedUtc = $null
         AppControlMode = $Mode
         AppControlPolicies = $(if ($appControlInfo.HasOverride) { "verbodsbasis $($appControlInfo.DenyBase), toegestane lijst $($appControlInfo.AllowList)" } else { '' })
@@ -346,6 +347,28 @@ function Invoke-TestVmCycle {
             }
         }
 
+        # De gehandhaafde variant (AppControlVariant.Lib.ps1; alleen mode test met postBuild.appControlVariant, alleen op deze test-VM, alleen op een image in auditmodus): na het bewijs en voor de
+        # aanvalstest bouwt de VM een gehandhaafde variant van de verbodsbasis, de pipeline plaatst de herstelknop, activeert de variant en herstart; de probe, de kanarie, de aanvalstest, de lagen en de
+        # eindstand draaien daarna in het gehandhaafde venster. De stap gooit alleen als de VM na het venster van de herstelknop niet meer te lezen is; wat er verder misgaat, staat in $result.Variant.
+        # De test van deze VM telt daarna nooit als geslaagd.
+        $variantRequested = ((Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false) -eq $true) -and (Test-AppControlVariantRequested -Settings $Settings)
+        if ($variantRequested) {
+            if ($Mode -ne 'audit') {
+                $warnings.Add('postBuild.appControlVariant staat aan, maar de variant vervangt de auditversie van het image en werkt alleen als appControl.mode audit is; de variant is overgeslagen.')
+            }
+            elseif ($appControlInfo.DenyBase -ceq 'enforced') {
+                $warnings.Add('postBuild.appControlVariant staat aan, maar de verbodsbasis van het image is al gehandhaafd (appControl.denyBase is enforced): er is geen auditversie om te vervangen; de variant is overgeslagen.')
+            }
+            else {
+                $result.Stage = 'variant'
+                $result.Variant = New-AppControlVariantState -Settings $Settings
+                [void] (Invoke-TimedStep -Steps $steps -Name 'variant' -Clock $clock -Action {
+                        Invoke-AppControlVariantStart -Session $session -Guard $guard -State $result.Variant -Context $Context -Settings $Settings
+                    })
+                foreach ($warning in @(Get-AppControlVariantWarning -State $result.Variant)) { $warnings.Add($warning) }
+            }
+        }
+
         $result.Stage = 'aanvalstest'
         # Het moment waarop de aanvalstest begon (de klok van de runner): de eindstand deelt de geblokkeerde verbindingen in voor en vanaf dat moment (EndState.Lib.ps1).
         $acceptanceStarted = & $clock
@@ -382,12 +405,24 @@ function Invoke-TestVmCycle {
         }
         foreach ($warning in @(Get-EndStateWarning -EndState $result.EndState)) { $warnings.Add($warning) }
 
+        # Het einde van de variant: de 3077-lijst van het gehandhaafde venster lezen en de herstelknop weghalen (of, als ze afging, de post-mortem). Gooit nooit een fout.
+        if ($null -ne $result.Variant) {
+            $result.Stage = 'variant-einde'
+            [void] (Invoke-TimedStep -Steps $steps -Name 'variant-einde' -Clock $clock -Action {
+                    Complete-AppControlVariant -Session $session -Guard $guard -State $result.Variant
+                })
+        }
+
         $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion -AppControl $appControlInfo
         foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
         foreach ($warning in @($verdict.Warnings)) { $warnings.Add($warning) }
         # Een test waarin de scripts uit de repository over het image zijn gezet (of dat is geprobeerd) bewijst het image niet: ze telt nooit als geslaagd.
         if ($null -ne $result.Overlay) {
             $problems.Add((Get-PayloadOverlayProblem -Overlay $result.Overlay))
+        }
+        # Een test waarin de verbodsbasis van het image op de test-VM door een variant is vervangen (of dat is geprobeerd) bewijst het image niet: ze telt nooit als geslaagd.
+        if ($null -ne $result.Variant) {
+            $problems.Add((Get-AppControlVariantProblem -State $result.Variant))
         }
         # Een test-VM met een veiligheidsnet dat afging en de verbinding herstelde (of waarvan niet vast te stellen is wat het deed), is niet representatief voor het image (de
         # standaard voor uitgaand verkeer staat dan op Allow), en een net dat niet is weggehaald, kan nog afgaan: zo'n test telt nooit als geslaagd. Een net dat afging en de
@@ -482,7 +517,8 @@ function Invoke-TestVmCycle {
 # Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results,
 # DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose), FirewallLines (de sectie Firewall bij de eerste start: wat de eerste
 # start met de firewall deed, per test-VM), EndStateLines (de sectie Geblokkeerd in de eindstand: wat de dichte firewall na de aanvalstest blokkeert, of de agent dan gezond is en hoeveel
-# Run Commands er slaagden), OverlayLines (de sectie Overlay van de payload (experiment): alleen met postBuild.payloadOverlay na een geslaagde eerste start), LayersLines (de sectie Welke laag deed wat: per poging van
+# Run Commands er slaagden), OverlayLines (de sectie Overlay van de payload (experiment): alleen met postBuild.payloadOverlay na een geslaagde eerste start), VariantLines (de sectie Gehandhaafde variant (experiment):
+# alleen met postBuild.appControlVariant: de verbodsbasis gehandhaafd met een variant en een herstelknop, de 3077-lijst en de post-mortem), LayersLines (de sectie Welke laag deed wat: per poging van
 # de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen) en SafetyNetLines (de sectie
 # Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes). De regel 'Uitkomst van de tests na de build' zegt bij een geslaagde test in de modus audit 'geslaagd (auditversie)': een auditversie is nooit bruikbaar voor een examen.
 function Invoke-PostBuildTests {
@@ -523,6 +559,7 @@ function Invoke-PostBuildTests {
     $firewallLines = [System.Collections.Generic.List[string]]::new()
     $endStateLines = [System.Collections.Generic.List[string]]::new()
     $overlayLines = [System.Collections.Generic.List[string]]::new()
+    $variantLines = [System.Collections.Generic.List[string]]::new()
     $layersLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })$(if ($modeInfo.HasOverride) { "; per beleid: verbodsbasis $($modeInfo.DenyBase), toegestane lijst $($modeInfo.AllowList)$(if ($modeInfo.Mixed) { ' (gemengde ronde: het beleid in audit is verwacht, het gehandhaafde beleid en AppLocker tellen mee)' })" })")
@@ -550,6 +587,7 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Get-FirstBootFirewallSectionLine -Result $cycle)) { $firewallLines.Add($line) }
             foreach ($line in @(Get-EndStateSectionLine -Result $cycle)) { $endStateLines.Add($line) }
             foreach ($line in @(Get-PayloadOverlaySectionLine -Result $cycle)) { $overlayLines.Add($line) }
+            foreach ($line in @(Get-AppControlVariantSectionLine -Result $cycle)) { $variantLines.Add($line) }
             foreach ($line in @(Get-LayersSectionLine -Result $cycle)) { $layersLines.Add($line) }
         }
     }
@@ -564,5 +602,5 @@ function Invoke-PostBuildTests {
     if ($modeInfo.Mode -eq 'audit') {
         $lines.Add("- $($script:AuditVersionBanner)")
     }
-    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); LayersLines = @($layersLines) }
+    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); LayersLines = @($layersLines) }
 }

@@ -88,6 +88,8 @@ function New-VmGuard {
             Episodes = [System.Collections.Generic.List[object]]::new()
         }
         Net = $null
+        # De herstelknop van de gehandhaafde variant (AppControlVariant.Lib.ps1), of $null: zolang het venster loopt (tot het tijdstip van de knop plus de herstart) geeft de bewaker niet op.
+        Variant = $null
         # Het logboek van de Run Commands van deze VM (omschrijving, of ze slaagde en wanneer) en markeringen daarin (een naam en het aantal aanroepen op dat moment): zo
         # telt de pipeline hoeveel stappen er slaagden nadat de firewall dicht was en na de herstart (EndState.Lib.ps1).
         Journal = [System.Collections.Generic.List[object]]::new()
@@ -268,6 +270,68 @@ function Test-SafetyNetPending {
     return ($Now -lt $net.GraceUntilUtc)
 }
 
+# De herstelknop van de gehandhaafde variant (AppControlVariant.Lib.ps1) is geplaatst: de bewaker wacht op de VM tot het tijdstip van de knop plus de herstart (RecoveryUtc en MarginMinutes), want een
+# gehandhaafde verbodsbasis kan de VM-agent breken en de knop herstelt hem dan. Clear-VmGuardVariant haalt het weg (de knop is weg, afgegaan of niet meer nodig).
+function Set-VmGuardVariant {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Guard,
+
+        [Parameter(Mandatory)]
+        [datetime] $RecoveryUtc,
+
+        [int] $MarginMinutes = 12
+    )
+
+    $Guard.Variant = [pscustomobject]@{ RecoveryUtc = $RecoveryUtc; GraceUntilUtc = $RecoveryUtc.AddMinutes($MarginMinutes); Cleared = $false }
+}
+
+function Clear-VmGuardVariant {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Guard
+    )
+
+    if ($null -ne $Guard.Variant) { $Guard.Variant.Cleared = $true }
+}
+
+function Test-VmGuardVariantPending {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Guard,
+
+        [Parameter(Mandatory)]
+        [datetime] $Now
+    )
+
+    $variant = $Guard.Variant
+    if ($null -eq $variant -or $variant.Cleared) { return $false }
+    return ($Now -lt $variant.GraceUntilUtc)
+}
+
+# Wacht de bewaker nu op de VM (het veiligheidsnet of de herstelknop van de variant loopt)? Geeft $null, of Until (het laatste tijdstip waarop de bewaker nog wacht) en What (wat er loopt, in woorden).
+function Get-VmGuardPending {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Guard,
+
+        [Parameter(Mandatory)]
+        [datetime] $Now
+    )
+
+    $net = Test-SafetyNetPending -Guard $Guard -Now $Now
+    $variant = Test-VmGuardVariantPending -Guard $Guard -Now $Now
+    if (-not $net -and -not $variant) { return $null }
+    $until = $(if ($net) { [datetime] $Guard.Net.GraceUntilUtc } else { [datetime] $Guard.Variant.GraceUntilUtc })
+    if ($net -and $variant -and ([datetime] $Guard.Variant.GraceUntilUtc) -gt $until) { $until = [datetime] $Guard.Variant.GraceUntilUtc }
+    $what = $(if ($net -and $variant) { 'het veiligheidsnet en de herstelknop van de gehandhaafde variant lopen' } elseif ($net) { 'het veiligheidsnet loopt' } else { 'de herstelknop van de gehandhaafde variant loopt' })
+    return [pscustomobject]@{ Until = $until; What = $what }
+}
+
 # De bewaker geeft op: de tekst die erbij hoort, met de laatste agentstatus uit de instance view.
 function Set-VmGuardGaveUp {
     [CmdletBinding()]
@@ -287,6 +351,10 @@ function Set-VmGuardGaveUp {
     }
     elseif ($null -ne $net -and $net.Installed) {
         $netText = "het veiligheidsnet ($($net.Minutes) minuten) is verlopen: N + $($script:SafetyNetGraceMinutes) minuten na de installatie kwam de agent niet terug"
+    }
+    $variant = $Guard.Variant
+    if ($null -ne $variant -and -not $variant.Cleared) {
+        $netText += "; de herstelknop van de gehandhaafde variant (tijdstip $(Format-UtcStamp -Time $variant.RecoveryUtc), venster tot $(Format-UtcStamp -Time $variant.GraceUntilUtc)) herstelde de agent niet"
     }
     $reach.GaveUp = $true
     $reach.GaveUpUtc = $now
@@ -311,13 +379,14 @@ function Wait-VmGuardReady {
         return [pscustomobject]@{ GiveUp = $false; Text = '' }
     }
     $now = & $Guard.Clock
-    if (Test-SafetyNetPending -Guard $Guard -Now $now) {
-        # De VM antwoordt niet en het net loopt: wachten met leesaanroepen van de instance view (een paar seconden) in plaats van met Run Commands (minuten, en ze mislukken
+    $pending = Get-VmGuardPending -Guard $Guard -Now $now
+    if ($null -ne $pending) {
+        # De VM antwoordt niet en het net of de herstelknop loopt: wachten met leesaanroepen van de instance view (een paar seconden) in plaats van met Run Commands (minuten, en ze mislukken
         # toch). De tijd telt niet mee voor de tijdslimiet van de wachtlus van de aanroeper.
         $waitStart = $now
-        $until = $Guard.Net.GraceUntilUtc
+        $until = [datetime] $pending.Until
         $ready = $false
-        Write-SafeLine "De VM antwoordt niet; het veiligheidsnet loopt (tot $(Format-UtcStamp -Time $until)). Wachten op de VM-agent met leesaanroepen van de instance view."
+        Write-SafeLine "De VM antwoordt niet; $($pending.What) (tot $(Format-UtcStamp -Time $until)). Wachten op de VM-agent met leesaanroepen van de instance view."
         while ($true) {
             $status = Get-AzVmAgentStatusText -ResourceGroup $Guard.ResourceGroup -VmName $Guard.VmName
             $reach.LastAgentText = $status

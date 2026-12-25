@@ -376,6 +376,14 @@ function Assert-ImageConfig {
         if ($null -ne $safetyNetMinutes -and [int] $safetyNetMinutes -ne 0 -and ([int] $safetyNetMinutes -lt 5 -or [int] $safetyNetMinutes -gt 30)) {
             $problems.Add("postBuild.safetyNetMinutes is $safetyNetMinutes. Toegestaan is 0 (uit) of 5 tot en met 30 minuten.")
         }
+        # De gehandhaafde variant (AppControlVariant.Lib.ps1, alleen mode test): fase 1 doet alleen de verbodsbasis; de toegestane lijst volgt in fase 2.
+        $variantSetting = Get-AppControlVariantSetting -Section $postBuild
+        if ($variantSetting.AllowList -ceq 'enforced') {
+            $problems.Add('postBuild.appControlVariant.allowList is enforced, maar fase 1 van de gehandhaafde variant doet alleen de verbodsbasis (denyBase): de toegestane lijst weigert zolang platform-signers.json onopgeloste onderdelen heeft en volgt in fase 2.')
+        }
+        if ($variantSetting.RecoveryMinutes -lt 20 -or $variantSetting.RecoveryMinutes -gt 90) {
+            $problems.Add("postBuild.appControlVariant.recoveryMinutes is $($variantSetting.RecoveryMinutes). Toegestaan is 20 tot en met 90 minuten: het venster moet de herstart, de probe, de aanvalstest, de lagen en de eindstand dekken.")
+        }
         $startPage = [string] (Get-OptionalProperty -InputObject $postBuild -Name 'startPage' -Default '')
         if ($startPage) {
             $startHost = ([uri] $startPage).Host
@@ -1896,6 +1904,27 @@ function Test-AuditVersion {
     }
 }
 
+# De gehandhaafde variant van mode test (postBuild.appControlVariant, zie AppControlVariant.Lib.ps1): welke beleidsregel gehandhaafd wordt (denyBase en allowList, standaard audit) en hoeveel minuten
+# de herstelknop wacht (standaard 60). Active is true zodra een van beide enforced is. Zonder de sleutel verandert er niets.
+function Get-AppControlVariantSetting {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Section
+    )
+
+    $variant = Get-OptionalProperty -InputObject $Section -Name 'appControlVariant' -Default $null
+    $deny = [string] (Get-OptionalProperty -InputObject $variant -Name 'denyBase' -Default 'audit')
+    $allow = [string] (Get-OptionalProperty -InputObject $variant -Name 'allowList' -Default 'audit')
+    return [pscustomobject]@{
+        DenyBase = $deny
+        AllowList = $allow
+        RecoveryMinutes = [int] (Get-OptionalProperty -InputObject $variant -Name 'recoveryMinutes' -Default 60)
+        Active = ($deny -ceq 'enforced' -or $allow -ceq 'enforced')
+        FromConfig = ($null -ne $variant)
+    }
+}
+
 function Get-PostBuildSettings {
     [CmdletBinding()]
     param(
@@ -1929,6 +1958,8 @@ function Get-PostBuildSettings {
         PayloadOverlay = (Get-OptionalProperty -InputObject $section -Name 'payloadOverlay' -Default $false) -eq $true
         # Het veiligheidsnet van de test-VM (SafetyNet.Lib.ps1): 0 is uit, anders het aantal minuten (5 tot en met 30) tot het net afgaat.
         SafetyNetMinutes = [int] (Get-OptionalProperty -InputObject $section -Name 'safetyNetMinutes' -Default 0)
+        # De gehandhaafde variant (AppControlVariant.Lib.ps1; alleen mode test): welke beleidsregel gehandhaafd wordt, hoe lang de herstelknop wacht. Active zodra een van beide enforced is.
+        AppControlVariant = Get-AppControlVariantSetting -Section $section
         Sites = @($sites | ForEach-Object { [string] $_ })
         SitesFromConfig = ($null -ne $sitesProperty)
         StartPage = [string] (Get-OptionalProperty -InputObject $section -Name 'startPage' -Default '')
