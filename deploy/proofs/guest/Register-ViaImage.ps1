@@ -21,6 +21,11 @@ param(
     [ValidateRange(0, 60)]
     [int] $FirstStartMinutes = 12,
 
+    # How long register-host.ps1 may wait for the boot canary to prove that AppLocker refused a student in this boot (the
+    # registration gate of the image). About 600 seconds is enough for a VM that runs the whole repair ladder of the canary.
+    [ValidateRange(0, 3600)]
+    [int] $EnforcementWaitSeconds = 600,
+
     # The pipeline never changes this. The tests of the script turn the measurement aid off, because auditpol changes
     # the audit policy of the machine that runs the test.
     [ValidateSet('yes', 'no')]
@@ -131,9 +136,42 @@ try {
         $paths[$installer.Name] = $path
     }
 
-    $output = @(& $registerScript -RegistrationToken $RegistrationToken -AgentMsi $paths['agent'] -BootLoaderMsi $paths['bootloader'] -Apply 2>&1)
+    # The registration gate of the image (register-host.ps1 asks the boot canary for proof about this boot, and refuses with exit
+    # code 3 without it) is newer than image 2026.12.5: only a script that has the parameter gets it.
+    $gateSupported = Select-String -LiteralPath $registerScript -Pattern 'EnforcementWaitSeconds' -Quiet
+    Write-Fact 'regate' $(if ($gateSupported) { 'yes' } else { 'no' })
+    $registerArguments = @{ RegistrationToken = $RegistrationToken; AgentMsi = $paths['agent']; BootLoaderMsi = $paths['bootloader'] }
+    if ($gateSupported) {
+        $registerArguments['EnforcementWaitSeconds'] = $EnforcementWaitSeconds
+    }
+    $registerStart = Get-Date
+    $output = @(& $registerScript @registerArguments -Apply 2>&1)
     $registerExit = $LASTEXITCODE
+    Write-Fact 'regseconds' ([string] [int] (New-TimeSpan -Start $registerStart -End (Get-Date)).TotalSeconds)
     Write-Fact 'regexit' ([string] $registerExit)
+
+    # What the boot canary wrote about this boot: the proof that the gate asked for. Short values of a fixed form only.
+    $enforcePath = Join-Path $RiseRoot 'state\enforcement.json'
+    if (Test-Path -LiteralPath $enforcePath -PathType Leaf) {
+        try {
+            $enforce = Get-Content -LiteralPath $enforcePath -Raw | ConvertFrom-Json
+            $enforceState = [string] ($enforce | Select-Object -Property state).state
+            if ($enforceState -match '^[a-z]{3,12}$') {
+                Write-Fact 'enfstate' $enforceState
+            }
+            $enforceAfter = [string] ($enforce | Select-Object -Property blockedAfterSeconds).blockedAfterSeconds
+            if ($enforceAfter -match '^[0-9]{1,6}$') {
+                Write-Fact 'enfafter' $enforceAfter
+            }
+            $enforceRepair = [string] ($enforce | Select-Object -Property repairedBy).repairedBy
+            if ($enforceRepair -match '^[a-z-]{3,30}$') {
+                Write-Fact 'enfrepair' $enforceRepair
+            }
+        }
+        catch {
+            $null = $_
+        }
+    }
     if ($registerExit -ne 0) {
         # The first line that register-host.ps1 calls an error, cut down to the characters that a fact may hold.
         # The token is not in that text (the script redacts it); a line that holds it anyway is not shown.

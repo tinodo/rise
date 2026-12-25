@@ -62,6 +62,10 @@ function Reset-AvdFake {
             UrlsCheckLate = @()
             UrlsCheckUnlisted = @()
             GateBlocked = @()
+            FirstStartFails = @()
+            FirstStartHangs = @()
+            GateRefuses = @()
+            NoGate = @()
             RecoverAfterVm = @()
             EventsFail = @()
             AppLockerFail = @()
@@ -96,6 +100,8 @@ function Get-AvdFakeVm {
             CiBadDone = $false
             RestartCount = 0
             ListingsAtRestart = [System.Collections.Generic.List[int]]::new()
+            FirstPolls = 0
+            FirstScript = ''
             ServiceFixed = $false
             EventsPolls = 0
             LockerPolls = 0
@@ -572,6 +578,39 @@ function global:az {
                 }
                 return
             }
+            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-first$') {
+                $vm = $Matches['vm']
+                $item = Get-AvdFakeVm -Name $vm
+                $item.VmId = $Matches['vmid']
+                if ($method -eq 'put') {
+                    $fake.Events.Add("first-put:$vm")
+                    $item.FirstScript = [string] $body.properties.source.script
+                    $item.FirstPolls = 0
+                    & $send @{ properties = @{ provisioningState = 'Succeeded' } }
+                    return
+                }
+                if ($method -eq 'delete') {
+                    $fake.Events.Add("first-delete:$vm")
+                    return
+                }
+                $item.FirstPolls++
+                if ($item.FirstPolls -lt 2 -or $vm -in @($fake.Scenario.FirstStartHangs)) {
+                    & $send @{ properties = @{ instanceView = @{ executionState = 'Running' } } }
+                    return
+                }
+                if ($vm -in @($fake.Scenario.FirstStartFails)) {
+                    & $send @{ properties = @{ instanceView = @{
+                        executionState = 'Failed'; exitCode = 1
+                        output = "rise.langmode=FullLanguage`nrise.firstboot=failed`nrise.firstseconds=95`nrise.firstpending=2`nrise.error=FirstStartNotDone`n"
+                    } } }
+                    return
+                }
+                & $send @{ properties = @{ instanceView = @{
+                    executionState = 'Succeeded'; exitCode = 0
+                    output = "rise.langmode=FullLanguage`nrise.firstboot=success`nrise.firstseconds=74`nrise.firstpending=2`nrise.result=ok`n"
+                } } }
+                return
+            }
             if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-agent$') {
                 $vm = $Matches['vm']
                 $item = Get-AvdFakeVm -Name $vm
@@ -605,6 +644,12 @@ function global:az {
                     $facts = "Enable succeeded:`n$script:Token`n" +
                         "rise.langmode=$languageMode`nrise.auditset=on`nrise.firstboot=success`nrise.aadjoined=YES`nrise.signatureagent=valid`nrise.signaturebootloader=valid`n" +
                         "rise.regexit=0`nrise.result=ok`n"
+                    $facts = $facts + $(if ($vm -in @($fake.Scenario.NoGate)) {
+                        "rise.regate=no`nrise.regseconds=61`n"
+                    }
+                    else {
+                        "rise.regate=yes`nrise.regseconds=118`nrise.enfstate=blocked`nrise.enfafter=52`n"
+                    })
                 }
                 if ($vm -in @($fake.Scenario.AuditFails)) {
                     $facts = $facts.Replace('rise.auditset=on', 'rise.auditset=failed')
@@ -620,6 +665,12 @@ function global:az {
                     else {
                         "rise.aadjoined=YES`nrise.agentexit=1603`nrise.error=AgentInstallFailed`n"
                     }
+                }
+                if ($viaImage -and $vm -in @($fake.Scenario.GateRefuses)) {
+                    $execution = 'Failed'
+                    $exit = 1
+                    $facts = "rise.aadjoined=YES`nrise.regate=yes`nrise.regseconds=602`nrise.regexit=3`nrise.enfstate=running`n" +
+                        "rise.reason=FOUT-applocker-proof-pending-de-kanarie-bij-het-opstarten-h`nrise.error=RegisterHostFailed`n"
                 }
                 if ($vm -in @($fake.Scenario.NotJoined)) {
                     $execution = 'Failed'
@@ -2212,6 +2263,24 @@ Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het scri
     $fake = $global:AVD_FAKE
     Assert-True -Condition $state.Passed -Message "de keten slaagt met het script van het image ($($state.Verdict))"
     Assert-Equal 'image' $state.AgentInstall 'de uitkomst zegt hoe de agent is geinstalleerd'
+    Assert-Sequence -Commands @($fake.Events) -ExpectedInOrder @(
+        'ext-put:', 'first-put:', 'first-delete:', 'restart:', 'rc-put:', 'rc-delete:', 'token-delete', 'session-list', 'restart:', 'check-put:'
+    ) -Message 'de volgorde van de engine: extensie, de eerste start afwachten, herstarten, dan pas de registratie; de herstart van de proef komt daarna'
+    Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'restart:*' }).Count 'elke VM wordt twee keer herstart: na de eerste start en na de registratie'
+    Assert-True -Condition ($state.Phases.Contains('eerste-start')) -Message 'de eerste start en de herstart hebben een eigen fase'
+    $firstBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-first' -and $_.Method -eq 'put' })
+    Assert-Equal 2 $firstBodies.Count 'een run command voor de eerste start per host'
+    foreach ($bodyItem in $firstBodies) {
+        $json = $bodyItem.Json | ConvertFrom-Json
+        Assert-True -Condition ($json.properties.source.script -match 'first-boot\.json' -and $json.properties.source.script -notmatch 'RegistrationToken|msiexec|Start-Process' -and
+            $null -eq $json.properties.PSObject.Properties['protectedParameters'] -and $json.properties.timeoutInSeconds -eq 900) `
+            -Message 'dat run command wacht alleen op de eerste start: geen token, geen installatie'
+    }
+    foreach ($item in $state.Hosts) {
+        Assert-True -Condition ($item.FirstSeconds -eq '74' -and $item.FirstPending -eq '2' -and $null -ne $item.FirstRestartSeconds -and $item.RegisterGate -eq 'yes' -and
+            $item.RegisterSeconds -eq '118' -and $item.EnforceState -eq 'blocked' -and $item.EnforceAfter -eq '52') `
+            -Message "$($item.VmName): de eerste start, de herstart, de registratie en het bewijs van de kanarie staan bij de host"
+    }
     Assert-Equal 'FullLanguage' (@($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0].LanguageMode) 'de taalmodus van het gastscript staat bij de host'
     Assert-Equal 'ConstrainedLanguage' (@($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-04' })[0].LanguageMode) 'ook als die ConstrainedLanguage is'
     foreach ($item in $state.Hosts) {
@@ -2233,6 +2302,9 @@ Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het scri
     Assert-True -Condition ($logText -notlike "*$script:Token*" -and $logText -match 'door register-host\.ps1 van het image') -Message 'het log zegt wie installeert en toont het token niet'
     $markdown = (Format-ProofAvdLines -Avd $state) -join "`n"
     Assert-True -Condition ($markdown -match 'geinstalleerd door C:\\RISE\\bin\\register-host\.ps1 van het image') -Message 'de samenvatting zegt dat het image de agent installeerde'
+    Assert-True -Condition ($markdown -match 'De volgorde van de engine op een RISE-image' -and
+        $markdown -match 'rp\d{6}-03: eerste start 74 s \(2 onderdeel/onderdelen van het beleid wachten op een herstart\); herstart \d+ s; register-host\.ps1 118 s \(exitcode 0; het script van het image kent de registratiepoort\); kanarie: blocked na 52 s\.') `
+        -Message 'de samenvatting toont per host de eerste start, de herstart, de registratie en het bewijs van de kanarie'
     Assert-True -Condition ($markdown -match 'Taalmodus van PowerShell in het Run Command van de registratie: ConstrainedLanguage \(1x\), FullLanguage \(1x\)\.') -Message 'de samenvatting toont de taalmodus per soort, met aantallen'
     $language03 = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0].Language
     $language04 = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-04' })[0].Language
@@ -2259,6 +2331,45 @@ Invoke-RiseTest -Name 'AVD: een mislukte installatie door het image toont de red
     Assert-Equal 'agent: RegisterHostFailed (FOUT-registration-not-confirmed)' $failed.Failure 'de reden noemt de fout van het script, kort en zonder ruwe tekst'
     Assert-Equal '1' $failed.RegisterExit 'de exitcode van het script staat bij de host'
     Assert-Equal 2 @($state.Hosts | Where-Object { $_.Drained }).Count 'de andere hosts doorliepen de keten'
+}
+
+Invoke-RiseTest -Name 'AVD: een host waarvan de eerste start mislukt of niet klaar komt, of die de registratiepoort van het image weigert, valt uit met een reden en houdt de andere niet tegen' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ FirstStartFails = @('riseproof-04') }
+    $fake = $global:AVD_FAKE
+    $failed = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-04' })[0]
+    Assert-True -Condition (-not $run.State.Passed -and $failed.Failure -eq 'eerste start: FirstStartNotDone (failed)' -and $failed.FirstSeconds -eq '95') `
+        -Message "een mislukte eerste start: de reden en de duur staan bij de host ($($failed.Failure))"
+    Assert-Equal 0 @($fake.Events | Where-Object { $_ -eq 'restart:riseproof-04' -or $_ -eq 'rc-put:riseproof-04' }).Count 'zo''n host wordt niet herstart en krijgt het token niet'
+    Assert-Equal 2 @($run.State.Hosts | Where-Object { $_.Drained }).Count 'de andere hosts doorliepen de keten'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ FirstStartHangs = @('riseproof-02') }
+    $hung = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-02' })[0]
+    Assert-True -Condition (-not $run.State.Passed -and $hung.Failure -eq 'eerste start: niet klaar binnen de tijd' -and @($run.State.Hosts | Where-Object { $_.Drained }).Count -eq 2) `
+        -Message "een eerste start die niet klaar komt, valt binnen de tijd uit ($($hung.Failure))"
+    Assert-Equal 1 @($global:AVD_FAKE.Events | Where-Object { $_ -eq 'first-delete:riseproof-02' }).Count 'ook van die host is het run command weg'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ GateRefuses = @('riseproof-03') }
+    $refused = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
+    $text = (Format-ProofAvdLines -Avd $run.State) -join "`n"
+    Assert-True -Condition (-not $run.State.Passed -and $refused.Failure -eq 'agent: RegisterHostFailed (FOUT-applocker-proof-pending-de-kanarie-bij-het-opstarten-h)' -and $refused.RegisterExit -eq '3' -and
+        $refused.EnforceState -eq 'running' -and @($run.State.Hosts | Where-Object { $_.Drained }).Count -eq 2) `
+        -Message "de registratiepoort weigert: exitcode 3 en de reden staan bij de host, de andere hosts lopen door ($($refused.Failure))"
+    Assert-True -Condition ($text -match 'rp\d{6}-03: .*register-host\.ps1 602 s \(exitcode 3; het script van het image kent de registratiepoort\); kanarie: running\.') `
+        -Message 'de samenvatting zegt het per host'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ NoGate = @('riseproof-03') }
+    $text = (Format-ProofAvdLines -Avd $run.State) -join "`n"
+    Assert-True -Condition ($run.State.Passed -and $text -match 'rp\d{6}-03: .*register-host\.ps1 61 s \(exitcode 0; dit image kent de registratiepoort niet\)\.') `
+        -Message 'een image zonder registratiepoort registreert zoals voorheen, en de samenvatting zegt dat de poort ontbrak'
+}
+
+Invoke-RiseTest -Name 'AVD: zonder image blijft de volgorde zoals ze was: geen eerste start apart en geen extra herstart' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -AgentInstall script
+    $fake = $global:AVD_FAKE
+    Assert-True -Condition ($run.State.Passed -and @($fake.Events | Where-Object { $_ -like 'first-*' }).Count -eq 0 -and -not $run.State.Phases.Contains('eerste-start') -and
+        @($fake.Events | Where-Object { $_ -like 'restart:*' }).Count -eq 3) `
+        -Message 'met het eigen script van de proef is er geen eerste start om af te wachten en een herstart per host'
+    Assert-True -Condition (((Format-ProofAvdLines -Avd $run.State) -join "`n") -notmatch 'De volgorde van de engine op een RISE-image') -Message 'en de samenvatting heeft dat deel niet'
 }
 
 Invoke-RiseTest -Name 'AVD: het gastscript voor het image gebruikt alleen wat Constrained Language Mode toestaat en draait in zo''n sessie' -Action {
@@ -2315,6 +2426,140 @@ Invoke-RiseTest -Name 'AVD: het gastscript voor het image gebruikt alleen wat Co
     }
     finally {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-RiseTest -Name 'AVD: het gastscript voor de eerste start gebruikt alleen wat Constrained Language Mode toestaat en meldt hoe de eerste start afliep' -Action {
+    $path = Join-Path $script:ProofDirectory 'guest\Wait-FirstStart.ps1'
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput([System.IO.File]::ReadAllText($path), [ref] $null, [ref] $parseErrors)
+    Assert-Equal 0 @($parseErrors).Count 'het script is geldig PowerShell'
+    Assert-Equal 0 @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)).Count 'geen methodeaanroepen'
+    Assert-Equal 0 @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.MemberExpressionAst] -and $node.Static }, $true)).Count 'geen statische leden'
+    Assert-Equal 0 @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.TypeExpressionAst] }, $true)).Count 'geen typeliteralen buiten een cast'
+    Assert-Equal 0 @($ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and
+        $node.GetCommandName() -in @('Add-Type', 'New-Object', 'Invoke-Expression', 'Invoke-Command')
+    }, $true)).Count 'geen Add-Type, New-Object of Invoke-Expression'
+    Assert-True -Condition ([System.IO.File]::ReadAllText($path) -notmatch '[^\x00-\x7F]') -Message 'alleen ASCII, zoals de scripts van het image'
+
+    $pwsh = (Get-Process -Id $PID).Path
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-first-' + [guid]::NewGuid().ToString('N'))
+    [void] [System.IO.Directory]::CreateDirectory((Join-Path $root 'state'))
+    try {
+        $harness = Join-Path $root 'harness.ps1'
+        $run = {
+            param($RiseRoot, $Minutes)
+            $lines = @(
+                '$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage''',
+                "& '$path' -RiseRoot '$RiseRoot' -FirstStartMinutes $Minutes",
+                'Write-Output (''exit='' + $LASTEXITCODE)'
+            )
+            [System.IO.File]::WriteAllText($harness, ($lines -join "`r`n"), $script:Utf8)
+            return ((& $pwsh -NoProfile -File $harness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+        }
+        $noRise = & $run (Join-Path $root 'bestaat-niet') 0
+        Assert-True -Condition ($noRise -match '(?m)^rise\.langmode=ConstrainedLanguage' -and $noRise -match '(?m)^rise\.error=NoRiseImage' -and $noRise -match '(?m)^exit=1') `
+            -Message "zonder C:\RISE is dit geen RISE-image ($noRise)"
+        $none = & $run $root 0
+        Assert-True -Condition ($none -match '(?m)^rise\.firstboot=timeout' -and $none -match '(?m)^rise\.error=FirstStartNotDone' -and $none -match '(?m)^exit=1' -and $none -notmatch 'Cannot invoke method|Cannot create type|language mode') `
+            -Message "zonder uitkomst: timeout, FirstStartNotDone, afsluitcode 1, en geen klacht van Constrained Language Mode ($none)"
+        [System.IO.File]::WriteAllText((Join-Path $root 'state\first-boot.json'), '{"result":"failed","startedTime":"2026-12-25T21:00:00.0000000Z","finishedTime":"2026-12-25T21:01:35.0000000Z","pending":[]}', $script:Utf8)
+        $failedFirst = & $run $root 1
+        Assert-True -Condition ($failedFirst -match '(?m)^rise\.firstboot=failed' -and $failedFirst -match '(?m)^rise\.firstseconds=95' -and $failedFirst -match '(?m)^rise\.firstpending=0' -and
+            $failedFirst -match '(?m)^rise\.error=FirstStartNotDone' -and $failedFirst -notmatch '(?m)^rise\.result=' -and $failedFirst -match '(?m)^exit=1') `
+            -Message "een mislukte eerste start: de duur staat erbij en het script faalt ($failedFirst)"
+        [System.IO.File]::WriteAllText((Join-Path $root 'state\first-boot.json'), '{"result":"success","startedTime":"2026-12-25T21:00:00.0000000Z","finishedTime":"2026-12-25T21:01:14.0000000Z","pending":["appcontrol-allow","appcontrol-deny"]}', $script:Utf8)
+        $good = & $run $root 1
+        Assert-True -Condition ($good -match '(?m)^rise\.firstboot=success' -and $good -match '(?m)^rise\.firstseconds=74' -and $good -match '(?m)^rise\.firstpending=2' -and $good -match '(?m)^rise\.result=ok' -and $good -match '(?m)^exit=0') `
+            -Message "een geslaagde eerste start: duur en aantal wachtende onderdelen ($good)"
+        [System.IO.File]::WriteAllText((Join-Path $root 'state\first-boot.json'), '{"result":"success"}', $script:Utf8)
+        $bare = & $run $root 1
+        Assert-True -Condition ($bare -match '(?m)^rise\.firstboot=success' -and $bare -notmatch '(?m)^rise\.firstseconds=' -and $bare -match '(?m)^rise\.result=ok' -and $bare -match '(?m)^exit=0') `
+            -Message "zonder tijden in het bestand ontbreekt alleen de duur ($bare)"
+    }
+    finally {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-RiseTest -Name 'AVD: het registratiescript geeft register-host.ps1 de wachttijd voor de kanarie mee als het script die kent, en meldt wat de kanarie schreef' -Action {
+    $path = Join-Path $script:ProofDirectory 'guest\Register-ViaImage.ps1'
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $shells = @((Get-Process -Id $PID).Path)
+    if (Test-Path -LiteralPath $windowsPowerShell) {
+        $shells += $windowsPowerShell
+    }
+    $stubNew = @'
+param([string] $RegistrationToken, [string] $AgentMsi, [string] $BootLoaderMsi, [int] $EnforcementWaitSeconds = -1, [switch] $Apply)
+Set-Content -LiteralPath (Join-Path $PSScriptRoot 'called.txt') -Value ('wait=' + $EnforcementWaitSeconds + ' apply=' + $Apply.IsPresent + ' agent=' + (Split-Path -Leaf $AgentMsi) + ' loader=' + (Split-Path -Leaf $BootLoaderMsi))
+if ($env:RISE_STUB_EXIT) {
+    Write-Output ('FOUT: applocker-not-enforcing: de kanarie vond geen blokkade' + $(if ($env:RISE_STUB_LEAK) { ' ' + $RegistrationToken } else { '' }))
+    exit ([int] $env:RISE_STUB_EXIT)
+}
+exit 0
+'@
+    $stubOld = @'
+param([string] $RegistrationToken, [string] $AgentMsi, [string] $BootLoaderMsi, [switch] $Apply)
+Set-Content -LiteralPath (Join-Path $PSScriptRoot 'called.txt') -Value ('wait=none apply=' + $Apply.IsPresent)
+exit 0
+'@
+    foreach ($shell in $shells) {
+        $label = Split-Path -Leaf (Split-Path -Parent $shell)
+        $root = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-reg-' + [guid]::NewGuid().ToString('N'))
+        foreach ($directory in @('state', 'bin', 'work')) {
+            [void] [System.IO.Directory]::CreateDirectory((Join-Path $root $directory))
+        }
+        try {
+            [System.IO.File]::WriteAllText((Join-Path $root 'state\first-boot.json'), '{"result":"success"}', $script:Utf8)
+            $harness = Join-Path $root 'harness.ps1'
+            $lines = @(
+                'function Invoke-WebRequest { param([switch] $UseBasicParsing, $Uri, $OutFile, $MaximumRedirection, $TimeoutSec) Set-Content -LiteralPath $OutFile -Value (''msi '' + $Uri) }',
+                'function Get-AuthenticodeSignature { param($FilePath) [pscustomobject]@{ Status = ''Valid''; SignerCertificate = [pscustomobject]@{ Subject = ''CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond'' } } }',
+                "& '$path' -RegistrationToken 'tokentokentoken' -RiseRoot '$root' -WorkDirectory '$(Join-Path $root 'work')' -FirstStartMinutes 1 -DropAudit no -EnforcementWaitSeconds 77",
+                'Write-Output (''exit='' + $LASTEXITCODE)'
+            )
+            [System.IO.File]::WriteAllText($harness, ($lines -join "`r`n"), $script:Utf8)
+            $run = {
+                return ((& $shell -NoProfile -ExecutionPolicy Bypass -File $harness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+            }
+            $called = Join-Path $root 'bin\called.txt'
+
+            [System.IO.File]::WriteAllText((Join-Path $root 'bin\register-host.ps1'), $stubNew, $script:Utf8)
+            [System.IO.File]::WriteAllText((Join-Path $root 'state\enforcement.json'), '{"schemaVersion":1,"phase":"boot","state":"blocked","blockedAfterSeconds":52,"repairedBy":"service-restart"}', $script:Utf8)
+            $good = & $run
+            Assert-True -Condition ($good -match '(?m)^rise\.regate=yes' -and $good -match '(?m)^rise\.regseconds=\d+' -and $good -match '(?m)^rise\.regexit=0' -and $good -match '(?m)^rise\.enfstate=blocked' -and
+                $good -match '(?m)^rise\.enfafter=52' -and $good -match '(?m)^rise\.enfrepair=service-restart' -and $good -match '(?m)^rise\.result=ok' -and $good -match '(?m)^exit=0' -and $good -notmatch 'tokentokentoken') `
+                -Message "$label met de poort: de wachttijd gaat mee, het bewijs van de kanarie wordt gemeld en het token staat niet in de uitvoer ($good)"
+            Assert-Equal 'wait=77 apply=True agent=agent.msi loader=bootloader.msi' ([System.IO.File]::ReadAllText($called).Trim()) "$label register-host.ps1 kreeg -EnforcementWaitSeconds en de twee installatiebestanden"
+
+            $env:RISE_STUB_EXIT = '3'
+            try {
+                [System.IO.File]::WriteAllText((Join-Path $root 'state\enforcement.json'), '{"schemaVersion":1,"phase":"boot","state":"never","blockedAfterSeconds":null,"repairedBy":null}', $script:Utf8)
+                $refused = & $run
+                Assert-True -Condition ($refused -match '(?m)^rise\.regexit=3' -and $refused -match '(?m)^rise\.enfstate=never' -and $refused -notmatch '(?m)^rise\.enfafter=' -and $refused -notmatch '(?m)^rise\.enfrepair=' -and
+                    $refused -match '(?m)^rise\.reason=FOUT-applocker-not-enforcing-de-kanarie-vond-geen-blokkade$' -and $refused -match '(?m)^rise\.error=RegisterHostFailed' -and $refused -match '(?m)^exit=1') `
+                    -Message "$label een weigering van de poort: exitcode 3, de staat van de kanarie en de reden ($refused)"
+                $env:RISE_STUB_LEAK = '1'
+                $leaked = & $run
+                Assert-True -Condition ($leaked -notmatch 'tokentokentoken' -and $leaked -match '(?m)^rise\.reason=FOUT-token-in-output$') -Message "$label een regel met het token wordt niet getoond ($leaked)"
+            }
+            finally {
+                Remove-Item -LiteralPath Env:\RISE_STUB_EXIT -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath Env:\RISE_STUB_LEAK -ErrorAction SilentlyContinue
+            }
+
+            [System.IO.File]::WriteAllText((Join-Path $root 'bin\register-host.ps1'), $stubOld, $script:Utf8)
+            Remove-Item -LiteralPath (Join-Path $root 'state\enforcement.json') -Force
+            $old = & $run
+            Assert-True -Condition ($old -match '(?m)^rise\.regate=no' -and $old -match '(?m)^rise\.regexit=0' -and $old -notmatch '(?m)^rise\.enfstate=' -and $old -match '(?m)^rise\.result=ok' -and $old -match '(?m)^exit=0') `
+                -Message "$label een register-host.ps1 zonder de poort krijgt de parameter niet ($old)"
+            Assert-Equal 'wait=none apply=True' ([System.IO.File]::ReadAllText($called).Trim()) "$label en wordt toch aangeroepen met -Apply"
+        }
+        finally {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
