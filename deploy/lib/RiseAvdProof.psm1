@@ -20,6 +20,9 @@ $script:CheckRunCommandName = 'rise-avd-check'
 # Upper bound of what a NAT gateway and a Standard public IP cost together per hour: the list price
 # of a NAT gateway is about 0.045 USD and of the address 0.005 USD. The data volume is negligible.
 $script:EgressUsdPerHourPerRegion = [decimal] 0.06
+# The service domains of Microsoft whose names may appear in a report of a failed check. A tenant domain
+# (contoso.onmicrosoft.com) or the name of a VM is not in it.
+$script:ServiceDomainPattern = '(?:^|\.)(?:microsoft\.com|windows\.net|azureedge\.net|microsoftonline\.com|azure\.com|azure\.net|windowsazure\.com|digicert\.com|windowsupdate\.com|msftconnecttest\.com|msocsp\.com|msauth\.net|live\.com|office\.com|windows\.com|trafficmanager\.net|azure-dns\.com|azure-dns\.net|sfx\.ms|aka\.ms|microsoft)$'
 
 function Write-ProofAvdLog {
     param(
@@ -322,6 +325,10 @@ function Get-ProofAvdHostStates {
                 Found = $false
                 Status = '-'
                 FailedChecks = @()
+                FailedDetails = @()
+                FailedCheckedUtc = $null
+                AgentVersion = ''
+                UpdateState = ''
                 Heartbeat = $null
                 AllowNewSession = $null
                 Id = ''
@@ -335,6 +342,40 @@ function Get-ProofAvdHostStates {
                 ForEach-Object { [string] (Get-ProofValue -InputObject $_ -Name 'healthCheckName' -Default '') } |
                 Where-Object { $_ -match '^[A-Za-z0-9]{3,60}$' }
         )
+        # What Azure says about a failed check: the code, the Microsoft service addresses in the message
+        # (for example the address that a URL check could not reach) and when the check ran. Nothing else
+        # of the text is ever used.
+        $checkedAt = [System.Collections.Generic.List[datetime]]::new()
+        $details = @(
+            foreach ($check in @(Get-ProofValue -InputObject $properties -Name 'sessionHostHealthCheckResults' -Default @())) {
+                if ((Get-ProofValue -InputObject $check -Name 'healthCheckResult' -Default '') -ne 'HealthCheckFailed') {
+                    continue
+                }
+                $checkName = [string] (Get-ProofValue -InputObject $check -Name 'healthCheckName' -Default '')
+                if ($checkName -notmatch '^[A-Za-z0-9]{3,60}$') {
+                    continue
+                }
+                $info = Get-ProofValue -InputObject $check -Name 'additionalFailureDetails'
+                $code = [string] (Get-ProofValue -InputObject $info -Name 'errorCode' -Default '')
+                $serviceHosts = @(Get-ProofAvdServiceHosts -Text ([string] (Get-ProofValue -InputObject $info -Name 'message' -Default '')))
+                $stamp = [datetimeoffset]::MinValue
+                if ([datetimeoffset]::TryParse(
+                        [string] (Get-ProofValue -InputObject $info -Name 'lastHealthCheckDateTime' -Default ''),
+                        [System.Globalization.CultureInfo]::InvariantCulture,
+                        [System.Globalization.DateTimeStyles]::AssumeUniversal,
+                        [ref] $stamp)) {
+                    $checkedAt.Add($stamp.UtcDateTime)
+                }
+                $text = $checkName
+                if ($code -match '^-?[0-9]{1,10}$') {
+                    $text += " (code $code)"
+                }
+                if ($serviceHosts.Count -gt 0) {
+                    $text += ': ' + ($serviceHosts -join ', ')
+                }
+                $text
+            }
+        )
         $heartbeat = $null
         $beat = [datetimeoffset]::MinValue
         if ([datetimeoffset]::TryParse(
@@ -345,16 +386,47 @@ function Get-ProofAvdHostStates {
             $heartbeat = $beat.UtcDateTime
         }
         $status = [string] (Get-ProofValue -InputObject $properties -Name 'status' -Default '-')
+        $agentVersion = [string] (Get-ProofValue -InputObject $properties -Name 'agentVersion' -Default '')
+        $updateState = [string] (Get-ProofValue -InputObject $properties -Name 'updateState' -Default '')
         [pscustomobject]@{
             ComputerName = $item.ComputerName
             Found = $true
             Status = $(if ($status -match '^[A-Za-z]{3,40}$') { $status } else { 'onbekend' })
             FailedChecks = $failed
+            FailedDetails = $details
+            FailedCheckedUtc = $(if ($checkedAt.Count -gt 0) { ($checkedAt | Measure-Object -Maximum).Maximum } else { $null })
+            AgentVersion = $(if ($agentVersion -match '^[0-9.]{1,30}$') { $agentVersion } else { '' })
+            UpdateState = $(if ($updateState -match '^[A-Za-z]{3,30}$') { $updateState } else { '' })
             Heartbeat = $heartbeat
             AllowNewSession = Get-ProofValue -InputObject $properties -Name 'allowNewSession'
             Id = [string] (Get-ProofValue -InputObject $match -Name 'id' -Default '')
         }
     }
+}
+
+function Get-ProofAvdServiceHosts {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    # The addresses of Microsoft services that a text names, at most four, in lower case. Only the
+    # known service domains count: a name of the tenant (contoso.onmicrosoft.com) or of a VM never
+    # passes, and nothing else of the text is ever used.
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return @()
+    }
+    return @(
+        [regex]::Matches(
+            $Text,
+            '(?i)(?<![A-Za-z0-9.-])[a-z0-9][a-z0-9-]{0,40}(?:\.[a-z0-9][a-z0-9-]{0,40}){1,5}(?![A-Za-z0-9-])') |
+            ForEach-Object { $_.Value.ToLowerInvariant() } |
+            Where-Object {
+                $_.Length -le 60 -and $_ -match $script:ServiceDomainPattern
+            } |
+            Select-Object -Unique -First 4
+    )
 }
 
 function Wait-ProofAvdCondition {
@@ -875,10 +947,15 @@ function Invoke-ProofAvd {
                 AadJoined = '-'
                 AgentExit = '-'
                 BootLoaderExit = '-'
+                AuditSet = '-'
                 Registered = $false
                 RegisteredSeconds = $null
                 Status = '-'
                 FailedChecks = @()
+                FailedDetails = @()
+                FailedCheckedUtc = $null
+                AgentVersion = ''
+                UpdateState = ''
                 RestartSeconds = $null
                 StatusAfterRestart = '-'
                 Drained = $false
@@ -1120,7 +1197,8 @@ function Invoke-ProofAvd {
                     foreach ($pair in @(
                         @('aadjoined', 'AadJoined'),
                         @('agentexit', 'AgentExit'),
-                        @('bootloaderexit', 'BootLoaderExit')
+                        @('bootloaderexit', 'BootLoaderExit'),
+                        @('auditset', 'AuditSet')
                     )) {
                         if ($facts.ContainsKey($pair[0])) {
                             $item.($pair[1]) = $facts[$pair[0]]
@@ -1200,6 +1278,10 @@ function Invoke-ProofAvd {
                     }
                     $item.Status = $current.Status
                     $item.FailedChecks = @($current.FailedChecks)
+                    $item.FailedDetails = @($current.FailedDetails)
+                    $item.FailedCheckedUtc = $current.FailedCheckedUtc
+                    $item.AgentVersion = $current.AgentVersion
+                    $item.UpdateState = $current.UpdateState
                     $item.SessionHostId = $current.Id
                     if ($current.Status -eq 'Available' -and $current.FailedChecks.Count -eq 0) {
                         $item.Registered = $true
@@ -1306,6 +1388,10 @@ function Invoke-ProofAvd {
                     if ($current.Found) {
                         $item.StatusAfterRestart = $current.Status
                         $item.FailedChecks = @($current.FailedChecks)
+                        $item.FailedDetails = @($current.FailedDetails)
+                        $item.FailedCheckedUtc = $current.FailedCheckedUtc
+                        $item.AgentVersion = $current.AgentVersion
+                        $item.UpdateState = $current.UpdateState
                         $item.LastHeartbeat = $current.Heartbeat
                     }
                     if ($current.Found -and
@@ -1321,7 +1407,14 @@ function Invoke-ProofAvd {
             })
         foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'restarting' })) {
             $why = if (@($item.FailedChecks).Count -gt 0) {
-                'gezondheidscontrole mislukt: ' + (@($item.FailedChecks) -join ', ')
+                $text = 'gezondheidscontrole mislukt: ' + $(
+                    if (@($item.FailedDetails).Count -gt 0) { @($item.FailedDetails) -join '; ' } else { @($item.FailedChecks) -join ', ' })
+                if ($null -ne $item.FailedCheckedUtc -and $null -ne $item.BootUtc) {
+                    $text += ' (laatst gecontroleerd ' +
+                        [int] [math]::Abs(($item.FailedCheckedUtc - $item.BootUtc).TotalSeconds) + ' s ' +
+                        $(if ($item.FailedCheckedUtc -lt $item.BootUtc) { 'vóór' } else { 'na' }) + ' het opstarten)'
+                }
+                $text
             }
             elseif ($item.StatusAfterRestart -ne 'Available') {
                 "status $($item.StatusAfterRestart)"

@@ -101,6 +101,19 @@ $failed = $false
 try {
     [void] [System.IO.Directory]::CreateDirectory($directory)
 
+    # Measurement aid for the check after the restart: from here on the firewall of Windows writes down
+    # the connections that it drops (event 5157), so that the check can say what a closed firewall holds
+    # back. This VM is a proof VM that is deleted at the end of the run.
+    $auditSet = 'failed'
+    try {
+        [void] (& "$env:SystemRoot\System32\auditpol.exe" /set '/subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}' /failure:enable 2>&1)
+        $auditSet = $(if ($LASTEXITCODE -eq 0) { 'on' } else { 'failed' })
+    }
+    catch {
+        $auditSet = 'failed'
+    }
+    Write-Fact -Name 'auditset' -Value $auditSet
+
     $joined = $false
     for ($attempt = 0; $attempt -lt 60 -and -not $joined; $attempt++) {
         $joined = Test-EntraJoined

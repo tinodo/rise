@@ -566,6 +566,30 @@ $script:ProofGalleryInputPattern = '(?i)^gallery:(?<group>rg-rise-gallery-[a-z0-
 # The resource ID of that gallery image version, as the plan names it.
 $script:ProofGalleryIdPattern = '(?i)^/subscriptions/(?<sub>[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/resourceGroups/rg-rise-gallery-[a-z0-9-]{1,60}/providers/Microsoft\.Compute/galleries/[A-Za-z0-9][A-Za-z0-9._]{0,79}/images/[A-Za-z0-9][A-Za-z0-9._-]{0,79}/versions/[0-9]+\.[0-9]+\.[0-9]+$'
 
+# The other addresses that Azure Virtual Desktop needs (the page 'Required FQDNs and endpoints for Azure
+# Virtual Desktop' of Microsoft Learn), as `name:port`, by the name of the fact that the guest check
+# of the AVD proof reports about each of them. The guest script holds the same table: a test keeps them equal.
+$script:ProofAvdTcpTargets = [ordered]@{
+    tcpocsp = 'oneocsp.microsoft.com:80'
+    tcpmscom = 'www.microsoft.com:80'
+    tcpctldl = 'ctldl.windowsupdate.com:80'
+    tcpaikblob = 'azcsprodeusaikpublish.blob.core.windows.net:80'
+    tcpkms = 'azkms.core.windows.net:1688'
+    tcpimds = '169.254.169.254:80'
+    tcpwire = '168.63.129.16:80'
+    tcpbroker = 'rdbroker.wvd.microsoft.com:443'
+    tcpmonitor = 'gcs.prod.monitoring.core.windows.net:443'
+    tcpagentstore = 'mrsglobalsteus2prod.blob.core.windows.net:443'
+    tcpportal = 'wvdportalstorageblob.blob.core.windows.net:443'
+}
+
+function Get-ProofAvdTcpTargets {
+    [CmdletBinding()]
+    param()
+
+    return $script:ProofAvdTcpTargets
+}
+
 function Test-ProofImageInput {
     [CmdletBinding()]
     param(
@@ -883,6 +907,8 @@ function Format-ProofAvdLines {
         $lines.Add('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
         foreach ($item in $hosts) {
             $checks = @(Get-ProofValue -InputObject $item -Name 'FailedChecks' -Default @())
+            $checkDetails = @(Get-ProofValue -InputObject $item -Name 'FailedDetails' -Default @())
+            $checksText = $(if ($checkDetails.Count -gt 0) { $checkDetails -join '; ' } elseif ($checks.Count -gt 0) { $checks -join ', ' } else { '-' })
             $drained = if ([bool] (Get-ProofValue -InputObject $item -Name 'Drained' -Default $false)) { 'ja' } else { 'nee' }
             $lines.Add(
                 '| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} | {9} | {10} | {11} | {12} | {13} | {14} |' -f @(
@@ -899,7 +925,7 @@ function Format-ProofAvdLines {
                     (Format-ProofSeconds -Seconds (Get-ProofValue -InputObject $item -Name 'RestartSeconds')),
                     (Get-ProofValue -InputObject $item -Name 'StatusAfterRestart' -Default '-'),
                     $drained,
-                    $(if ($checks.Count -gt 0) { $checks -join ', ' } else { '-' }),
+                    $checksText,
                     $(if ([string] (Get-ProofValue -InputObject $item -Name 'Failure' -Default '')) { Get-ProofValue -InputObject $item -Name 'Failure' } else { '-' })))
         }
         $lines.Add('')
@@ -942,14 +968,85 @@ function Format-ProofAvdLines {
                 if ($guest.Contains('egresslogin') -and $guest.Contains('egresscatalog')) {
                     $parts.Add("uitgaand: login $($guest['egresslogin']), catalogus $($guest['egresscatalog'])")
                 }
-                if ($guest.Contains('fwdrops') -and $guest['fwdrops'] -ne '0') {
-                    $top = @(
-                        @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope') |
-                            Where-Object { $guest.Contains($_) } |
-                            ForEach-Object { $guest[$_] }
-                    )
-                    $parts.Add("firewall hield $($guest['fwdrops']) verbinding(en) tegen (programma-poort-aantal): $($top -join ', ')")
+                if ($guest.Contains('fwdrops')) {
+                    if ($guest['fwdrops'] -ne '0') {
+                        $top = @(
+                            @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope', 'fwdropf', 'fwdropg', 'fwdroph', 'fwdropi', 'fwdropj', 'fwdropk', 'fwdropl') |
+                                Where-Object { $guest.Contains($_) } |
+                                ForEach-Object { $guest[$_] }
+                        )
+                        $noiseText = $(if ($guest.Contains('fwnoise') -and $guest['fwnoise'] -ne '0') { ", waarvan $($guest['fwnoise']) naar niet-routeerbare adressen" } else { '' })
+                        $parts.Add(
+                            "firewall hield $($guest['fwdrops']) uitgaande verbinding(en) tegen$noiseText" +
+                            $(if ($top.Count -gt 0) { " (programma-protocol-poort-adres-aantal): $($top -join ', ')" } else { '' }))
+                    }
+                    elseif ($guest.Contains('fwaudit')) {
+                        $parts.Add($(switch ($guest['fwaudit']) {
+                            'failure' { 'firewall hield niets tegen (de registratie van tegengehouden verbindingen staat aan)' }
+                            'none' { 'firewall: de registratie van tegengehouden verbindingen staat uit, een tegengehouden verbinding blijft onzichtbaar' }
+                            default { 'firewall: of tegengehouden verbindingen worden geregistreerd is onbekend' }
+                        }))
+                    }
                 }
+                if ($guest.Contains('bootstart') -and $guest['bootstart'] -ne 'unknown') {
+                    $parts.Add("boot loader start: $($guest['bootstart'])")
+                }
+                foreach ($pair in @(
+                    @('evgateway', 'adres van de gateway onbereikbaar (3703)'),
+                    @('evsocket', 'adressen voor de websocket onbereikbaar (3019)'),
+                    @('evbroker', 'fout bij broker of registratie (3277)'))) {
+                    if ($guest.Contains($pair[0]) -and $guest[$pair[0]] -notin @('0', 'unknown')) {
+                        $parts.Add("agentmelding sinds het opstarten: $($pair[1]), $($guest[$pair[0]])x")
+                    }
+                }
+                if ($guest.Contains('svctimeouts') -and $guest['svctimeouts'] -notin @('0', 'unknown')) {
+                    $parts.Add("start-timeouts van de boot loader sinds het opstarten: $($guest['svctimeouts'])")
+                }
+                if ($guest.Contains('urltool')) {
+                    $parts.Add($(switch ($guest['urltool']) {
+                        'ran' {
+                            $urlText = "adrestool van de agent: $($guest['urlgood']) bereikbaar, $($guest['urlbad']) niet bereikbaar"
+                            $unreachable = @(
+                                @('urlbada', 'urlbadb', 'urlbadc', 'urlbadd') |
+                                    Where-Object { $guest.Contains($_) } |
+                                    ForEach-Object { $guest[$_] }
+                            )
+                            if ($unreachable.Count -gt 0) {
+                                $urlText += " ($($unreachable -join ', '))"
+                            }
+                            if ($guest.Contains('urlunknown') -and $guest['urlunknown'] -ne '0') {
+                                $urlText += ", $($guest['urlunknown']) zonder duidelijke uitkomst"
+                            }
+                            if ($guest['urlgood'] -eq '0' -and $guest['urlbad'] -eq '0' -and $guest['urlunknown'] -eq '0') {
+                                $urlText += " (de uitvoer had $($guest['urllines']) regels en liet zich niet lezen)"
+                            }
+                            $urlText
+                        }
+                        'timeout' { 'adrestool van de agent: geen antwoord binnen 45 s' }
+                        'error' { 'adrestool van de agent: gaf een fout' }
+                        default { 'adrestool van de agent: niet gevonden in de VM' }
+                    }))
+                }
+                $tested = @($script:ProofAvdTcpTargets.Keys | Where-Object { $guest.Contains($_) })
+                if ($tested.Count -gt 0) {
+                    $missed = @($tested | Where-Object { $guest[$_] -ne 'True' } | ForEach-Object { $script:ProofAvdTcpTargets[$_] })
+                    $tcpText = "TCP-test als SYSTEM vanuit PowerShell (niet de agent zelf): $($tested.Count - $missed.Count) van $($tested.Count) bereikt"
+                    if ($missed.Count -gt 0) {
+                        $tcpText += "; niet bereikt: $($missed -join ', ')"
+                    }
+                    $parts.Add($tcpText)
+                }
+                if ($guest.Contains('partial') -and $guest['partial'] -eq 'true') {
+                    $parts.Add('de meting in de VM was niet volledig: een onderdeel gaf een fout')
+                }
+            }
+            if ([string] (Get-ProofValue -InputObject $item -Name 'AuditSet' -Default '-') -eq 'failed') {
+                $parts.Add('de registratie van tegengehouden verbindingen aanzetten mislukte bij de installatie')
+            }
+            $agentVersion = [string] (Get-ProofValue -InputObject $item -Name 'AgentVersion' -Default '')
+            if ($agentVersion) {
+                $updateState = [string] (Get-ProofValue -InputObject $item -Name 'UpdateState' -Default '')
+                $parts.Add("agentversie $agentVersion" + $(if ($updateState) { " (bijwerken: $updateState)" } else { '' }))
             }
             $diagnosis = [string] (Get-ProofValue -InputObject $item -Name 'Diagnosis' -Default '')
             if ($diagnosis) {
@@ -2336,6 +2433,7 @@ Export-ModuleMember -Function @(
     'Format-ProofSummary',
     'Get-ProofAllowedLocations',
     'Get-ProofAvdApiVersion',
+    'Get-ProofAvdTcpTargets',
     'Get-ProofComputerName',
     'Get-ProofCostEstimate',
     'Get-ProofExclusion',
