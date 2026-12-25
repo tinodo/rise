@@ -1157,6 +1157,13 @@ function Format-ProofAvdLines {
                 if ($guest.Contains('partial') -and $guest['partial'] -eq 'true') {
                     $parts.Add('de meting in de VM was niet volledig: een onderdeel gaf een fout')
                 }
+                if ($guest.Contains('clmreduced') -and $guest['clmreduced'] -eq 'yes') {
+                    $parts.Add('DE METING DRAAIDE IN ' + $(if ($guest.Contains('langmode')) { $guest['langmode'] } else { 'een beperkte taalmodus' }) +
+                        ' en is daarom beperkt (alleen cmdlets, zonder TCP-test, adrestool en lijst van geblokkeerde verbindingen)')
+                }
+                if ($guest.Contains('fwsource') -and $guest['fwsource'] -eq 'registry') {
+                    $parts.Add('de firewall is uit het register gelezen (de cmdlets van de firewall laadden niet)')
+                }
             }
             if ([string] (Get-ProofValue -InputObject $item -Name 'AuditSet' -Default '-') -eq 'failed') {
                 $parts.Add('de registratie van tegengehouden verbindingen aanzetten mislukte bij de installatie')
@@ -1169,6 +1176,54 @@ function Format-ProofAvdLines {
             $diagnosis = [string] (Get-ProofValue -InputObject $item -Name 'Diagnosis' -Default '')
             if ($diagnosis) {
                 $parts.Add($diagnosis)
+            }
+            $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $($parts -join '; ').")
+        }
+        $lines.Add('')
+    }
+    $languageHosts = @($hosts | Where-Object { Get-ProofValue -InputObject $_ -Name 'Language' })
+    if ($languageHosts.Count -gt 0) {
+        $constructLabels = [ordered]@{
+            clmstrmethod = 'methode op een tekst'
+            clmdatemethod = 'methode op een datum'
+            clmregexstatic = 'statische methode van [regex]'
+            clmenvstatic = 'statisch lid van [System.Environment]'
+            clmfilestatic = 'statische methode van [System.IO.File]'
+            clmprocstatic = 'statische methode van [System.Diagnostics.Process]'
+            clmnewobject = 'New-Object met een .NET-type'
+            clmaddtype = 'Add-Type'
+        }
+        $lines.Add('PowerShell in de VM na de herstart (een eigen Run Command, per host; wat een script mag dat de proef daar draait):')
+        $lines.Add('')
+        foreach ($item in $languageHosts) {
+            $facts = Get-ProofValue -InputObject $item -Name 'Language'
+            $allowed = @()
+            $refused = @()
+            foreach ($key in @($constructLabels.Keys)) {
+                if (-not $facts.Contains($key)) {
+                    continue
+                }
+                if ($facts[$key] -ceq 'ok') {
+                    $allowed += $constructLabels[$key]
+                }
+                else {
+                    $refused += "$($constructLabels[$key]) ($($facts[$key] -replace '^refused-', ''))"
+                }
+            }
+            $parts = [System.Collections.Generic.List[string]]::new()
+            $parts.Add("dit script draait in $($facts['clmthis'])")
+            if ($facts.Contains('clmfresh')) {
+                $parts.Add("een nieuwe sessie van powershell.exe krijgt $($facts['clmfresh'])")
+            }
+            $parts.Add("toegestaan: $(if ($allowed.Count -gt 0) { $allowed -join ', ' } else { 'niets van de geteste onderdelen' })")
+            $parts.Add("geweigerd: $(if ($refused.Count -gt 0) { $refused -join '; ' } else { 'niets van de geteste onderdelen' })")
+            foreach ($pair in @(
+                @('clmfileown', 'powershell.exe -File op een eigen ongetekend script', 'clmfileownerr'),
+                @('clmfileprobe', 'powershell.exe -File C:\RISE\probe.ps1', 'clmfileprobeerr'),
+                @('clmcallprobe', 'de probe met de call-operator', 'clmcallprobeerr'))) {
+                if ($facts.Contains($pair[0])) {
+                    $parts.Add("$($pair[1]): $($facts[$pair[0]])" + $(if ($facts.Contains($pair[2])) { " (eerste foutregel $($facts[$pair[2]]))" } else { '' }))
+                }
             }
             $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $($parts -join '; ').")
         }
