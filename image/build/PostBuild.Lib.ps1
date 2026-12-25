@@ -12,6 +12,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'AcceptanceRounds.Lib.ps1')
 . (Join-Path $PSScriptRoot 'EnforcementCanary.Lib.ps1')
 . (Join-Path $PSScriptRoot 'AppControlVariant.Lib.ps1')
+. (Join-Path $PSScriptRoot 'CanaryLadder.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -1981,6 +1982,10 @@ function Format-TestVmLine {
     $earlyRound = Get-OptionalProperty -InputObject $Result -Name 'Early'
     if ($null -ne $earlyRound -and (Get-OptionalProperty -InputObject $earlyRound -Name 'Attempted' -Default $false) -eq $true) {
         $lines.Add("  - Kanarie (hoe snel na het opstarten handhaaft AppLocker, $($earlyRound.When)): $(Get-CanaryStatusText -Canary (Get-OptionalProperty -InputObject $earlyRound -Name 'Canary')); zie de sectie 'Welke laag deed wat'.")
+    }
+    $ladderView = Get-CanaryLadderView -Result $Result
+    if ($null -ne $ladderView) {
+        $lines.Add("  - Herstelladder van de kanarie (alleen omdat de kanarie nooit blokkeerde): $(Get-CanaryLadderStatusText -Ladder $ladderView); zie de sectie 'Herstelladder van de kanarie' hieronder.")
     }
     if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Diagnose')) {
         $lines.Add("  - Diagnose van de eerste start: zie de sectie 'Diagnose eerste start' hieronder.")

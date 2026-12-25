@@ -122,7 +122,7 @@ function New-CanaryProvider {
 
 # Draait Run-EnforcementCanary.ps1 met nepbronnen en de bestanden in $Work. Geeft de uitvoerregels, de kopregel als object, het resultaatbestand (de regels, de lengte, de SHA-256) en het Record van de bronnen.
 function Invoke-Canary {
-    param([string] $Work, [hashtable] $RecordInit = @{}, [hashtable] $Override = @{}, [object] $Minutes = $null, [string] $ResultFile = '', [switch] $OwnPassword, [switch] $KeepFiles)
+    param([string] $Work, [hashtable] $RecordInit = @{}, [hashtable] $Override = @{}, [object] $Minutes = $null, [object] $Seconds = $null, [object] $Interval = $null, [object] $Jitter = $null, [string] $ResultFile = '', [switch] $OwnPassword, [switch] $KeepFiles)
     $Record = New-CanaryRecord
     foreach ($key in $RecordInit.Keys) { $Record[$key] = $RecordInit[$key] }
     if (-not $ResultFile) { $ResultFile = Join-Path $Work 'pipeline-canary.txt' }
@@ -135,6 +135,9 @@ function Invoke-Canary {
     $RiseCanaryFirstBoot = Join-Path $Work 'first-boot.json'
     $RiseCanaryModule = Join-Path $Work 'RiseLaunch.psm1'
     if ($null -ne $Minutes) { $RiseCanaryMinutes = [int] $Minutes }
+    if ($null -ne $Seconds) { $RiseCanarySeconds = [int] $Seconds }
+    if ($null -ne $Interval) { $RiseCanaryInterval = [int] $Interval }
+    if ($null -ne $Jitter) { $RiseCanaryJitter = [int] $Jitter }
     $RiseCanaryProviders = New-CanaryProvider -Override $Override
     if (-not $OwnPassword) { $RiseCanaryProviders['Password'] = { [string] $Record.Secret } }
     $output = @(& $canaryScript)
@@ -232,6 +235,18 @@ try {
 
         $big = Invoke-Canary -Work $work -Minutes 60
         Assert-True ($big.Header.ok -and $big.Header.clipped -and $big.Header.length -eq 20000 -and $big.ResultText.Length -eq 20000 -and $big.Header.sha256 -eq (Get-TextSha256 -Text $big.ResultText)) "een resultaat van meer dan 20000 tekens wordt afgekapt, met clipped true en de SHA-256 van wat er staat`n$($big.Last)"
+        Assert-True ($h.seconds -eq 720 -and $oneMinute.Header.seconds -eq 60) 'de kopregel heeft seconds: het venster in seconden (minutes maal 60 zonder voorvoegsel voor seconden)'
+    }
+
+    Invoke-ImageTest -Name 'Run-EnforcementCanary.ps1: een venster in seconden met een eigen interval zonder uitloop (de korte kanaries van de herstelladder): 90 seconden is 7 pogingen van 15 seconden, een blokkade stopt de meting, en zonder voorvoegsel verandert er niets' -Action {
+        $short = Invoke-Canary -Work $work -Seconds 90 -Interval 15 -Jitter 0
+        $h = $short.Header
+        Assert-True ($h.ok -and -not $h.enforced -and $h.stop -eq 'limit' -and $h.attempts -eq 7 -and $h.seconds -eq 90 -and $h.minutes -eq 12 -and $h.first -eq 30 -and $h.last -eq 120 -and $h.cleanup) "90 seconden met een poging elke 15 seconden`n$($short.Last)"
+        Assert-Equal '15,15,15,15,15,15' ((@($short.Record.Sleeps) | ForEach-Object { [string] [int] $_ }) -join ',') 'de pauzes zijn 15 seconden, zonder spreiding'
+        $blocked = Invoke-Canary -Work $work -Seconds 90 -Interval 15 -Jitter 0 -RecordInit @{ Launch = 'blocked'; BlockAt = 3 }
+        Assert-True ($blocked.Header.enforced -and $blocked.Header.stop -eq 'blocked' -and $blocked.Header.attempts -eq 3 -and $blocked.Header.blockedAt -eq 60 -and $blocked.Header.seconds -eq 90) "een blokkade bij poging 3 na 60 seconden`n$($blocked.Last)"
+        $odd = Invoke-Canary -Work $work -Seconds 100 -Interval 15 -Jitter 0
+        Assert-True ($odd.Header.attempts -eq 8 -and (($odd.Record.Sleeps | Measure-Object -Sum).Sum -eq 100) -and $odd.Header.seconds -eq 100) 'de laatste pauze is ingekort tot het einde van het venster'
     }
 
     Invoke-ImageTest -Name 'Run-EnforcementCanary.ps1: het effectieve beleid wordt bij elke poging gehasht (gelijk zolang het gelijk blijft, een andere SHA-256 zodra het verandert) en een bron die faalt breekt de meting niet af' -Action {

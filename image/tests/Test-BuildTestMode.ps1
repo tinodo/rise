@@ -359,7 +359,7 @@ try {
             Config = 'rise-smoke.json'; ImageVersion = '2026.12.4'; Location = 'westeurope'; BuildMethod = 'vm'; NetworkMode = 'eigen'; BuildVmSize = 'Standard_D4ds_v5'; BuildStarted = $true
             RunState = 'Succeeded'; RunSubState = ''; DurationMinutes = 60.0; BuildNetworkMinutes = 60.0; BuildSteps = @(); BuildNotes = @(); StepResults = @(); SourceExactVersion = '26200.1'
             Versions = @(); Staging = $null; Activity = $null; Locks = @(); Validations = @(); TestVms = @(); TestLines = @('- Test-VM 1: GESLAAGD', '- Uitkomst van de tests na de build: geslaagd (auditversie)')
-            EndStateLines = @('- eindstand'); LayersLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- laag'); DiagnoseLines = @('- diagnose'); Warnings = @(); Error = ''
+            EndStateLines = @('- eindstand'); LayersLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- laag'); LadderLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- ladder'); DiagnoseLines = @('- diagnose'); Warnings = @(); Error = ''
         }
         $banner = 'AUDITVERSIE: applicatiecontrole staat in audit; deze versie is nooit bruikbaar voor een examen'
         Assert-True (((New-BuildSummaryLine -Facts $facts) -join "`n") -cnotmatch 'AUDITVERSIE') 'een bouw zonder audit: de regel staat er niet'
@@ -371,14 +371,21 @@ try {
         $buildText = $build -join "`n"
         Assert-True ($buildText.IndexOf('### Geblokkeerd in de eindstand') -lt $buildText.IndexOf('### Welke laag deed wat (applicatiecontrole, alleen lezen)') -and $buildText.IndexOf('### Welke laag deed wat (applicatiecontrole, alleen lezen)') -lt $buildText.IndexOf('### Diagnose eerste start') -and $buildText.IndexOf('### Diagnose eerste start') -lt $buildText.IndexOf('### Telling voor het gedeelde budget')) 'bouw: de sectie Welke laag deed wat na de eindstand en voor de diagnose'
         Assert-True ($buildText -match '### Welke laag deed wat \(applicatiecontrole, alleen lezen\)\s+#### Test-VM 1 \(gallery g, regio r\)') 'bouw: de regels van de teststap staan in de sectie'
+        Assert-True ($buildText.IndexOf('### Welke laag deed wat (applicatiecontrole, alleen lezen)') -lt $buildText.IndexOf('### Herstelladder van de kanarie') -and $buildText.IndexOf('### Herstelladder van de kanarie') -lt $buildText.IndexOf('### Diagnose eerste start') -and $buildText -match '### Herstelladder van de kanarie\s+#### Test-VM 1 \(gallery g, regio r\)\s+- ladder') 'bouw: de sectie Herstelladder van de kanarie staat na Welke laag deed wat en voor de diagnose'
+        $facts['LadderLines'] = @()
+        Assert-True (((New-BuildSummaryLine -Facts $facts) -join "`n") -notmatch 'Herstelladder') 'bouw zonder regels van de ladder (de gewone, goede run): geen sectie'
+        $facts['LadderLines'] = @('#### Test-VM 1 (gallery g, regio r)', '', '- ladder')
         Assert-True ($buildText -notmatch 'Waarschuwing') 'het woord Waarschuwing is voor echte waarschuwingen'
 
-        $mode = [ordered]@{ Config = 'rise-smoke-test.json'; Version = '2026.12.4'; Readings = @(); TestVms = @(); TestLines = @('- t'); EndStateLines = @('- eindstand'); LayersLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- laag'); DiagnoseLines = @('- d'); Warnings = @(); Activity = $null; DurationMinutes = 1.0; Error = ''; AuditVersion = $true }
+        $mode = [ordered]@{ Config = 'rise-smoke-test.json'; Version = '2026.12.4'; Readings = @(); TestVms = @(); TestLines = @('- t'); EndStateLines = @('- eindstand'); LayersLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- laag'); LadderLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- ladder'); DiagnoseLines = @('- d'); Warnings = @(); Activity = $null; DurationMinutes = 1.0; Error = ''; AuditVersion = $true }
         $test = @(New-TestModeSummaryLine -Facts $mode)
         $testResult = [array]::IndexOf($test, '| Resultaat | gelukt |')
         Assert-True ($test[$testResult + 1].StartsWith("| Auditversie | **$banner** (in mode test volgt dit uit appControl.mode van de configuratie van deze run;")) 'test: de regel AUDITVERSIE staat direct onder Resultaat, met de aantekening dat de modus uit de configuratie komt'
         $testText = $test -join "`n"
         Assert-True ($testText.IndexOf('### Geblokkeerd in de eindstand') -lt $testText.IndexOf('### Welke laag deed wat (applicatiecontrole, alleen lezen)') -and $testText.IndexOf('### Welke laag deed wat (applicatiecontrole, alleen lezen)') -lt $testText.IndexOf('### Diagnose eerste start')) 'test: de sectie Welke laag deed wat na de eindstand en voor de diagnose'
+        Assert-True ($testText.IndexOf('### Welke laag deed wat (applicatiecontrole, alleen lezen)') -lt $testText.IndexOf('### Herstelladder van de kanarie') -and $testText.IndexOf('### Herstelladder van de kanarie') -lt $testText.IndexOf('### Diagnose eerste start') -and $testText -match '### Herstelladder van de kanarie\s+#### Test-VM 1 \(gallery g, regio r\)\s+- ladder') 'test: de sectie Herstelladder van de kanarie staat na Welke laag deed wat en voor de diagnose'
+        $mode['LadderLines'] = @()
+        Assert-True (((New-TestModeSummaryLine -Facts $mode) -join "`n") -notmatch 'Herstelladder') 'test zonder regels van de ladder: geen sectie'
         $mode['AuditVersion'] = $false
         Assert-True (((New-TestModeSummaryLine -Facts $mode) -join "`n") -cnotmatch 'AUDITVERSIE') 'test zonder audit: de regel staat er niet'
         Assert-True (Test-AuditVersion -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'audit' } })) 'een configuratie met mode audit is een auditversie'

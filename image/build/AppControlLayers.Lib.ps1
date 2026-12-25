@@ -178,13 +178,19 @@ function ConvertFrom-LayersOutput {
 function Get-LayersScriptText {
     [CmdletBinding()]
     param(
-        [string] $Name = $script:LayersScriptName
+        [string] $Name = $script:LayersScriptName,
+
+        # Haalt ook de inspringing weg (de regels beginnen dan zonder spaties): alleen voor scripts die anders te groot worden (Run-CanaryLadder.ps1). De tokens blijven gelijk; de scripts hebben geen tekst over meer regels.
+        [switch] $TrimIndent
     )
 
     $lines = (Get-RunCommandScriptText -Name $Name) -split "`n"
     $keepFirst = $true
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if (-not $lines[$i].TrimStart().StartsWith('#', [StringComparison]::Ordinal)) { continue }
+        if (-not $lines[$i].TrimStart().StartsWith('#', [StringComparison]::Ordinal)) {
+            if ($TrimIndent) { $lines[$i] = $lines[$i].TrimStart() }
+            continue
+        }
         if ($keepFirst) { $keepFirst = $false; continue }
         $lines[$i] = ''
     }

@@ -81,6 +81,7 @@ function Invoke-TestVmCycle {
         Layers = $null
         Early = $null
         Variant = $null
+        Ladder = $null
         AcceptanceStartedUtc = $null
         AppControlMode = $Mode
         AppControlPolicies = $(if ($appControlInfo.HasOverride) { "verbodsbasis $($appControlInfo.DenyBase), toegestane lijst $($appControlInfo.AllowList)" } else { '' })
@@ -413,6 +414,23 @@ function Invoke-TestVmCycle {
                 })
         }
 
+        # De herstelladder van de kanarie (CanaryLadder.Lib.ps1): alleen als de kanarie in het hele venster nooit blokkeerde, op deze wegwerp test-VM, aan het EINDE van de test: na de late ronde van de aanvalstest, de lagen en de
+        # eindstand, want de stappen veranderen iets (de dienst herstarten, gpupdate, de VM herstarten) en zouden de officiele uitkomst anders op een hersteld image laten draaien. De staat (stap 1) is al direct na de
+        # kanarie gelezen. De stap gooit nooit een fout, laat de test niet mislukken en verandert de uitkomst niet; een gewone, goede run draait hem niet (en krijgt dus ook geen stap in de lijst). Draaide op deze VM de
+        # gehandhaafde variant, dan zijn de stappen overgeslagen: de variant heeft het beleid van de VM veranderd.
+        if (Test-CanaryLadderTriggered -Early $result.Early) {
+            $result.Stage = 'herstelladder'
+            $ladderSkip = $(if ($null -ne $result.Variant) { 'op deze test-VM draaide de gehandhaafde variant (postBuild.appControlVariant): die heeft het beleid van de VM veranderd, dus de stappen en hun kanaries zouden niet het image meten' } else { '' })
+            try {
+                $result.Ladder = Invoke-TimedStep -Steps $steps -Name 'herstelladder' -Clock $clock -Action {
+                    Invoke-CanaryLadder -Session $session -Early $result.Early -SkipReason $ladderSkip
+                }
+            }
+            catch {
+                $warnings.Add("De herstelladder van de kanarie brak af: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)")
+            }
+            foreach ($warning in @(Get-CanaryLadderWarning -Result ([pscustomobject] $result))) { $warnings.Add($warning) }
+        }
         $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion -AppControl $appControlInfo
         foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
         foreach ($warning in @($verdict.Warnings)) { $warnings.Add($warning) }
@@ -519,7 +537,8 @@ function Invoke-TestVmCycle {
 # start met de firewall deed, per test-VM), EndStateLines (de sectie Geblokkeerd in de eindstand: wat de dichte firewall na de aanvalstest blokkeert, of de agent dan gezond is en hoeveel
 # Run Commands er slaagden), OverlayLines (de sectie Overlay van de payload (experiment): alleen met postBuild.payloadOverlay na een geslaagde eerste start), VariantLines (de sectie Gehandhaafde variant (experiment):
 # alleen met postBuild.appControlVariant: de verbodsbasis gehandhaafd met een variant en een herstelknop, de 3077-lijst en de post-mortem), LayersLines (de sectie Welke laag deed wat: per poging van
-# de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen) en SafetyNetLines (de sectie
+# de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen), LadderLines (de sectie Herstelladder van de kanarie: alleen als de kanarie nooit blokkeerde: wat de stappen
+# deden en of de kanarie erna blokkeerde; anders leeg) en SafetyNetLines (de sectie
 # Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes). De regel 'Uitkomst van de tests na de build' zegt bij een geslaagde test in de modus audit 'geslaagd (auditversie)': een auditversie is nooit bruikbaar voor een examen.
 function Invoke-PostBuildTests {
     [CmdletBinding()]
@@ -561,6 +580,7 @@ function Invoke-PostBuildTests {
     $overlayLines = [System.Collections.Generic.List[string]]::new()
     $variantLines = [System.Collections.Generic.List[string]]::new()
     $layersLines = [System.Collections.Generic.List[string]]::new()
+    $ladderLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })$(if ($modeInfo.HasOverride) { "; per beleid: verbodsbasis $($modeInfo.DenyBase), toegestane lijst $($modeInfo.AllowList)$(if ($modeInfo.Mixed) { ' (gemengde ronde: het beleid in audit is verwacht, het gehandhaafde beleid en AppLocker tellen mee)' })" })")
     $failed = $false
@@ -589,6 +609,7 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Get-PayloadOverlaySectionLine -Result $cycle)) { $overlayLines.Add($line) }
             foreach ($line in @(Get-AppControlVariantSectionLine -Result $cycle)) { $variantLines.Add($line) }
             foreach ($line in @(Get-LayersSectionLine -Result $cycle)) { $layersLines.Add($line) }
+            foreach ($line in @(Get-CanaryLadderSectionLine -Result $cycle)) { $ladderLines.Add($line) }
         }
     }
     catch {
@@ -602,5 +623,5 @@ function Invoke-PostBuildTests {
     if ($modeInfo.Mode -eq 'audit') {
         $lines.Add("- $($script:AuditVersionBanner)")
     }
-    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); LayersLines = @($layersLines) }
+    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); LayersLines = @($layersLines); LadderLines = @($ladderLines) }
 }

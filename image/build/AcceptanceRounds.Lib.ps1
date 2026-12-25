@@ -768,6 +768,7 @@ function Invoke-EarlyCanaryStep {
         Timeline = $null
         SnapshotUtc = $null
         Canary = $null
+        Ladder = $null
     }
     try {
         $remaining = Get-RunRemainingMinutes -Clock $Session.Clock
@@ -785,6 +786,11 @@ function Invoke-EarlyCanaryStep {
         $early.Timeline = Get-LayersPart -Layers $snapshot -Name 'timeline'
         if ($null -ne $early.Timeline -and $early.Timeline.Skipped) {
             $early.Detail = "overgeslagen: $($early.Timeline.Detail)"
+        }
+        # Stap 1 van de herstelladder (CanaryLadder.Lib.ps1): werd de kanarie in het hele venster nooit geblokkeerd, dan nu de staat lezen (alleen lezen, dus de late ronde merkt er niets van): de dienst, de driver,
+        # de AppLocker-gebeurtenissen, de registersleutels en de bestanden. De stappen die iets veranderen, draaien aan het einde van de test (Invoke-CanaryLadder).
+        if (Test-CanaryLadderTriggered -Early $early) {
+            $early.Ladder = Invoke-CanaryLadderRead -Session $Session
         }
     }
     catch {

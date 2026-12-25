@@ -36,7 +36,7 @@ function ConvertFrom-CanaryRunOutput {
     }
     $blank = [ordered]@{
         Valid = $false; Ok = $false; Reason = ''; Detail = ''; Enforced = $false; Stop = ''; Attempts = 0; Failed = 0; First = -1; Last = -1; BlockedAt = -1; BlockedApply = -1
-        Minutes = 0; Cleanup = $false; Lines = 0; Length = 0; Sha256 = ''; Clipped = $false
+        Minutes = 0; Seconds = 0; Cleanup = $false; Lines = 0; Length = 0; Sha256 = ''; Clipped = $false
     }
     if ($null -eq $document -or (Get-OptionalProperty -InputObject $document -Name 'action') -ne 'canary') { return [pscustomobject] $blank }
     if ((Get-OptionalProperty -InputObject $document -Name 'ok' -Default $false) -ne $true) {
@@ -66,6 +66,10 @@ function ConvertFrom-CanaryRunOutput {
     $blank.BlockedAt = [int] $values['blockedAt']
     $blank.BlockedApply = [int] $values['blockedApply']
     $blank.Minutes = [int] $values['minutes']
+    # Het venster in seconden (de kanaries van de herstelladder); een kopregel zonder seconds (de kanarie van 12 minuten van vroeger) geeft minutes maal 60.
+    $windowSeconds = [int64] 0
+    $blank.Seconds = [int] ($blank.Minutes * 60)
+    if ([int64]::TryParse([string] (Get-OptionalProperty -InputObject $document -Name 'seconds' -Default ''), [ref] $windowSeconds) -and $windowSeconds -gt 0 -and $windowSeconds -le 86400) { $blank.Seconds = [int] $windowSeconds }
     $blank.Cleanup = ((Get-OptionalProperty -InputObject $document -Name 'cleanup' -Default $false) -eq $true)
     $blank.Lines = [int] $values['lines']
     $blank.Length = [int] [math]::Min($values['length'], [int]::MaxValue)
@@ -130,32 +134,44 @@ function New-CanarySkipped {
     )
 
     return [pscustomobject]@{
-        Attempted = $false; Ok = $false; Problem = ''; Skipped = $Reason; Reason = ''; Minutes = $script:CanaryMinutes; Stop = ''; Enforced = $false; Attempts = 0; Failed = 0
-        First = -1; Last = -1; BlockedAt = -1; BlockedApply = -1; Cleanup = $false; Info = @(); Rows = @(); Samples = @(); End = ''; StartedUtc = $null; FinishedUtc = $null; Chunks = 0
+        Attempted = $false; Ok = $false; Problem = ''; Skipped = $Reason; Reason = ''; Minutes = $script:CanaryMinutes; Seconds = ($script:CanaryMinutes * 60); Stop = ''; Enforced = $false; Attempts = 0; Failed = 0
+        First = -1; Last = -1; BlockedAt = -1; BlockedApply = -1; Cleanup = $false; Info = @(); Rows = @(); Samples = @(); End = ''; StartedUtc = $null; FinishedUtc = $null; Chunks = 0; RunSkipped = $false
     }
 }
 
 # De kanarie draaien en het resultaat ophalen. Geeft altijd een object: Ok zegt of de kanarie draaide en het resultaat volledig binnenkwam, Problem waarom niet. De uitkomst staat in Enforced (er was een blokkade),
-# Stop (blocked, limit of fails), Attempts, First, Last, BlockedAt en BlockedApply (seconden sinds de start van Windows en sinds apply-profile; -1 is onbekend). Gooit niet.
+# Stop (blocked, limit of fails), Attempts, First, Last, BlockedAt en BlockedApply (seconden sinds de start van Windows en sinds apply-profile; -1 is onbekend). Gooit niet. Seconds geeft een venster in seconden in
+# plaats van Minutes (de korte kanaries van de herstelladder, CanaryLadder.Lib.ps1) en IntervalSeconds de tijd tussen de pogingen (zonder uitloop); zonder beide is alles zoals het was. RunSkipped is waar als de
+# bewaker van de VM opgaf (de agent antwoordt niet): dan is er niets aangeroepen.
 function Invoke-EnforcementCanary {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
         [object] $Session,
 
-        [int] $Minutes = $script:CanaryMinutes
+        [int] $Minutes = $script:CanaryMinutes,
+
+        [int] $Seconds = 0,
+
+        [int] $IntervalSeconds = 0
     )
 
     $canary = New-CanarySkipped -Reason ''
     $canary.Attempted = $true
     $canary.Minutes = $Minutes
+    $window = $(if ($Seconds -gt 0) { $Seconds } else { $Minutes * 60 })
+    $canary.Seconds = $window
     try {
         $canary.StartedUtc = & $Session.Clock
-        $text = "`$RiseCanaryMinutes = $Minutes`n" + (Get-RunCommandScriptText -Name $script:CanaryRunScriptName)
+        $prefix = "`$RiseCanaryMinutes = $Minutes`n"
+        if ($Seconds -gt 0) { $prefix = $prefix + "`$RiseCanarySeconds = $Seconds`n" }
+        if ($IntervalSeconds -gt 0) { $prefix = $prefix + "`$RiseCanaryInterval = $IntervalSeconds`n`$RiseCanaryJitter = 0`n" }
+        $text = $prefix + (Get-RunCommandScriptText -Name $script:CanaryRunScriptName)
         $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
-            -ScriptText $text -Description 'kanarie: hoe snel na het opstarten handhaaft AppLocker' -TimeoutSeconds ($Minutes * 60 + $script:CanaryExtraSeconds)
+            -ScriptText $text -Description 'kanarie: hoe snel na het opstarten handhaaft AppLocker' -TimeoutSeconds ($window + $script:CanaryExtraSeconds)
         $canary.FinishedUtc = & $Session.Clock
         if (-not $run.Success) {
+            $canary.RunSkipped = [bool] (Get-OptionalProperty -InputObject $run -Name 'Skipped' -Default $false)
             $canary.Problem = "Run Command gaf geen antwoord: $($run.Detail)"
             return $canary
         }
@@ -188,6 +204,7 @@ function Invoke-EnforcementCanary {
         $canary.BlockedAt = $header.BlockedAt
         $canary.BlockedApply = $header.BlockedApply
         $canary.Cleanup = $header.Cleanup
+        if ($header.Seconds -gt 0) { $canary.Seconds = $header.Seconds }
         if ($header.Clipped) { $canary.Problem = 'de uitvoer van de kanarie was langer dan het maximum van de VM: het resultaat is afgekapt'; return $canary }
         if ($header.Length -gt $script:CanaryMaxChars) { $canary.Problem = "de uitvoer van de kanarie is $($header.Length) tekens lang; de pipeline leest hoogstens $($script:CanaryMaxChars)"; return $canary }
         $receipt = $(if ($header.Length -eq 0) { New-AcceptanceReceipt -Text '' -Chunks 0 -Header $header } else { Receive-VmChunkedText -Session $Session -Header $header -Path $script:CanaryResultPath -What 'de kanarie' })
@@ -227,6 +244,8 @@ function Get-CanaryOutcome {
     $first = [int] (Get-OptionalProperty -InputObject $Canary -Name 'First' -Default -1)
     $last = [int] (Get-OptionalProperty -InputObject $Canary -Name 'Last' -Default -1)
     $minutes = [int] (Get-OptionalProperty -InputObject $Canary -Name 'Minutes' -Default $script:CanaryMinutes)
+    $windowSeconds = [int] (Get-OptionalProperty -InputObject $Canary -Name 'Seconds' -Default ($minutes * 60))
+    $windowText = $(if ($windowSeconds -gt 0 -and $windowSeconds % 60 -eq 0) { "$([int] ($windowSeconds / 60)) minuten" } elseif ($windowSeconds -gt 0) { "$windowSeconds seconden" } else { "$minutes minuten" })
     $seconds = { param([int] $Value) if ($Value -ge 0) { "$Value s" } else { 'onbekend' } }
     if ((Get-OptionalProperty -InputObject $Canary -Name 'Enforced' -Default $false) -eq $true) {
         $atBoot = [int] (Get-OptionalProperty -InputObject $Canary -Name 'BlockedAt' -Default -1)
@@ -236,7 +255,7 @@ function Get-CanaryOutcome {
     if ($stop -eq 'fails') {
         return [pscustomobject]@{ Kind = 'fails'; Text = "niet te beoordelen: de eerste $attempts starten van de kanarie mislukten met een andere fout dan 1260 (aanmelding of profiel), dus er is NIET gemeten of AppLocker blokkeert" }
     }
-    return [pscustomobject]@{ Kind = 'never'; Text = "AppLocker handhaaft niet: de kanarie werd in $minutes minuten ($attempts pogingen, van $(& $seconds $first) tot $(& $seconds $last) na het opstarten van Windows) nooit geblokkeerd" }
+    return [pscustomobject]@{ Kind = 'never'; Text = "AppLocker handhaaft niet: de kanarie werd in $windowText ($attempts pogingen, van $(& $seconds $first) tot $(& $seconds $last) na het opstarten van Windows) nooit geblokkeerd" }
 }
 
 # Een korte zin voor de regel van de test-VM.
