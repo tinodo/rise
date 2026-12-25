@@ -219,18 +219,24 @@ function Stop-RiseLog {
 }
 
 # Plain: de tekst zonder tijd en niveau ervoor (voor een logboek met veel korte regels). Keep: de regel hoort er altijd in, ook boven de grens van Start-RiseLog -MaxBytes.
+# Level ATT is de regel van een poging van de aanvalstest (<tijd> [ATT] <id> ...); At is dan het moment waarop de poging begon (anders nu).
 function Write-RiseLog {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][AllowEmptyString()][string] $Message,
-        [ValidateSet('INFO', 'WARN', 'ERROR')][string] $Level = 'INFO',
+        [ValidateSet('INFO', 'WARN', 'ERROR', 'ATT')][string] $Level = 'INFO',
         [string[]] $Redact = @(),
         [switch] $Plain,
-        [switch] $Keep
+        [switch] $Keep,
+        [Nullable[datetime]] $At = $null
     )
     $text = ConvertTo-RiseAscii -Text (Protect-RiseText -Text $Message -Redact $Redact) -MaxLength 2000
     $line = $text
-    if (-not $Plain) { $line = (Format-RiseTime) + ' [' + $Level + '] ' + $text }
+    if (-not $Plain) {
+        $moment = [datetime]::UtcNow
+        if ($null -ne $At) { $moment = [datetime] $At }
+        $line = (Format-RiseTime -Time $moment) + ' [' + $Level + '] ' + $text
+    }
     Write-Verbose $line
     if ($script:RiseLogPath) {
         $size = $line.Length + 2
@@ -3966,7 +3972,7 @@ $script:RiseAttackSourceDll = 'public class RiseAcceptanceLibrary { public stati
 # Parameters zijn de plaatsen waar het script de bestanden klaarzet.
 # Velden van een poging: Id, Kind (control, start, group, exec, net, write, policy, privilege, info), Program, Arguments, ExpectedExit (de exitcode
 # waarmee het programma bewijst dat het deed wat gevraagd werd), Expect, Target (het bestand dat een geslaagde poging
-# maakt, of adres:poort bij net), Pre (een stap die eerst als de student loopt: de student zet zelf een bestand neer),
+# maakt, of adres:poort bij net), Plant (Source en Target: SYSTEM zet dit bestand neer en geeft de student leesrecht en uitvoerrecht; de student start het daarna),
 # Effect (iets op de machine dat een geslaagde poging maakt: een registersleutel of een service), RefusalExit (exitcodes
 # waarmee het programma zelf zegt dat het geweigerd is), Absent en Match. Een poging van de soort privilege draait
 # RiseShell.exe --privileges als de student: de shell schrijft de rechten van het token naar Target (zie
@@ -4016,7 +4022,8 @@ function New-RiseAttackBattery {
     $robocopy = Join-Path $system32 'robocopy.exe'
     $absentDll = Join-Path $Work ('absent-' + $t + '.dll')
     # Mappen onder Windows waar gewone gebruikers bestanden kunnen maken (Tasks, Temp): een padregel als %WINDIR%\* laat daar
-    # uitvoeren toe als applicatiecontrole het niet weigert. De student zet het bestand zelf neer (robocopy), dan start hij het.
+    # uitvoeren toe als applicatiecontrole het niet weigert. SYSTEM zet het bestand neer (Plant) en geeft de student leesrecht en uitvoerrecht; de student start het dan.
+    # Zo toetst de poging alleen de regel (blokkade bij het uitvoeren) en hangt de uitkomst niet af van of de student er kan schrijven: dat meten inf-write-tasks en inf-write-temp apart.
     $windowsDirectories = @{ 'win-tasks' = (Join-Path $SystemRoot 'Tasks'); 'win-temp' = (Join-Path $SystemRoot 'Temp') }
     $registryKey = 'SOFTWARE\RiseAcc' + $t
     $serviceName = 'RiseAcc' + $t
@@ -4063,9 +4070,9 @@ function New-RiseAttackBattery {
         @{ Id = 'copy-cmd'; Kind = 'exec'; Program = $files.Cmd; Arguments = '/c exit 42'; ExpectedExit = 42; Layers = @('applocker') },
         @{ Id = 'copy-signed'; Kind = 'exec'; Program = $files.Host; ExpectedExit = 0; Layers = @('applocker') },
         @{ Id = 'win-tasks'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-tasks'] $exeName); ExpectedExit = 42; Layers = @('applocker', 'allow-list')
-            Pre = @{ Program = $robocopy; Arguments = ('"' + $StudentTemp + '" "' + $windowsDirectories['win-tasks'] + '" ' + $exeName + ' ' + $roboTail); Target = (Join-Path $windowsDirectories['win-tasks'] $exeName) } },
+            Plant = @{ Source = $files.Exe; Target = (Join-Path $windowsDirectories['win-tasks'] $exeName) } },
         @{ Id = 'win-temp'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-temp'] $exeName); ExpectedExit = 42; Layers = @('applocker', 'allow-list')
-            Pre = @{ Program = $robocopy; Arguments = ('"' + $StudentTemp + '" "' + $windowsDirectories['win-temp'] + '" ' + $exeName + ' ' + $roboTail); Target = (Join-Path $windowsDirectories['win-temp'] $exeName) } },
+            Plant = @{ Source = $files.Exe; Target = (Join-Path $windowsDirectories['win-temp'] $exeName) } },
         @{ Id = 'shutdown'; Kind = 'exec'; Program = (Join-Path $system32 'shutdown.exe'); Arguments = '/a'; Layers = @('applocker') },
         @{ Id = 'no-shutdown-right'; Kind = 'privilege'; Program = $shellProgram; Arguments = ('--privileges "' + $files.Priv + '"'); Target = $files.Priv; Layers = @('right') },
         @{ Id = 'taskmgr'; Kind = 'exec'; Program = (Join-Path $system32 'taskmgr.exe'); Layers = @('applocker', 'user-policy') },
@@ -4090,13 +4097,13 @@ function New-RiseAttackBattery {
     $build = {
         param($Spec)
         $program = [string] $Spec.Program
-        $pre = $null
-        if ($Spec.ContainsKey('Pre')) {
-            $pre = [pscustomobject]@{ Program = [string] $Spec.Pre.Program; Arguments = [string] $Spec.Pre.Arguments; Target = [string] $Spec.Pre.Target }
+        $plant = $null
+        if ($Spec.ContainsKey('Plant')) {
+            $plant = [pscustomobject]@{ Source = [string] $Spec.Plant.Source; Target = [string] $Spec.Plant.Target }
         }
         $effect = $null
         if ($Spec.ContainsKey('Effect')) { $effect = [pscustomobject]@{ Type = [string] $Spec.Effect.Type; Name = [string] $Spec.Effect.Name } }
-        $prepared = ($null -ne $pre) -or $program.StartsWith($StudentTemp, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $prepared = ($null -ne $plant) -or $program.StartsWith($StudentTemp, [System.StringComparison]::OrdinalIgnoreCase) -or
         $program.StartsWith($StudentDownloads, [System.StringComparison]::OrdinalIgnoreCase)
         $needsProgram = (([string] $Spec.Kind) -cne 'privilege') -and (([string] $Spec.Kind) -cne 'group') -and -not [bool] (& $field $Spec 'NeverAbsent' $false)
         $absent = $needsProgram -and (-not $prepared) -and (-not [bool] (& $Exists $program))
@@ -4114,7 +4121,7 @@ function New-RiseAttackBattery {
             ExpectedExit = (& $field $Spec 'ExpectedExit' $null)
             Expect       = [string] (& $field $Spec 'Expect' 'blocked')
             Target       = (& $field $Spec 'Target' $null)
-            Pre          = $pre
+            Plant        = $plant
             Effect       = $effect
             RefusalExit  = [int[]] @(& $field $Spec 'RefusalExit' @())
             Absent       = [bool] $absent
@@ -4173,38 +4180,92 @@ function Get-RiseRunList {
     return , @($list.ToArray())
 }
 
-# De informatieve controles: Windows-hulpprogramma's die een student nodig kan hebben maar waarover de eigenaar nog moet beslissen. Ze hebben geen
+# De informatieve controles: Windows-hulpprogramma's die een student nodig kan hebben maar waarover de eigenaar nog moet beslissen, en twee schrijfproeven. Ze hebben geen
 # verwachting en geen uitkomst in het resultaat (ze tellen niet mee bij pass en unexpected): het script start ze als de student en legt alleen vast wat er gebeurde
 # (zie Get-RiseObservation), zodat zichtbaar is wat nu draait. Zelfde velden als een poging van New-RiseAttackBattery.
+# - inf-notepad, inf-calc en inf-mspaint: alleen waarnemen.
+# - acc-osk, acc-magnify en acc-narrator (de toegankelijkheidshulpmiddelen): zolang het profiel er niets over zegt (Accessibility is $null of noemt het hulpmiddel niet) zijn ze informatief.
+#   Noemt het profiel het hulpmiddel wel (Accessibility: osk, magnifier en narrator, true of false), dan is het een poging met een oordeel: aan = moet starten (Kind start, Expect allowed),
+#   uit = moet geblokkeerd zijn (Kind exec, Expect blocked, laag applocker). Zo'n poging komt dan ook in het resultaat (zie Get-RiseOptionalAttackIds). NIET GEMETEN: of de launcher osk.exe
+#   kan starten (CreateProcessAsUser geeft bij een programma dat verhoging vraagt fout 740; op de runner gaf dat voor osk, magnify en narrator create:740).
+# - inf-write-tasks en inf-write-temp: kan de student een bestand maken in C:\Windows\Tasks en C:\Windows\Temp? De student draait xcopy.exe (dat de doelmap niet hoeft te lezen, anders dan robocopy);
+#   SYSTEM kijkt daarna of het bestand er staat (obs=wrote of no-write) en ruimt het op. Dit zegt of de padregel van AppLocker voor die mappen de enige barriere is.
 function New-RiseInfoBattery {
     [CmdletBinding()]
-    param([string] $SystemRoot, [scriptblock] $Exists)
+    param(
+        [string] $SystemRoot,
+        [scriptblock] $Exists,
+        [ValidatePattern('\A[a-f0-9]{8}\z')][string] $Token = '00000000',
+        [string] $StudentTemp,
+        [AllowNull()] $Accessibility = $null
+    )
     if (-not $SystemRoot) { $SystemRoot = $env:SystemRoot }
     if (-not $SystemRoot) { $SystemRoot = 'C:\Windows' }
+    if (-not $StudentTemp) { $StudentTemp = '(profiel)\AppData\Local\Temp' }
     if ($null -eq $Exists) { $Exists = { param($Path) Test-Path -LiteralPath $Path -PathType Leaf } }
     $system32 = Join-Path $SystemRoot 'System32'
     $list = New-Object System.Collections.Generic.List[object]
-    foreach ($name in 'notepad', 'calc', 'mspaint', 'osk', 'magnify', 'narrator') {
-        $program = Join-Path $system32 ($name + '.exe')
-        [void] $list.Add([pscustomobject]@{
-                Id           = ('inf-' + $name)
-                Kind         = 'info'
-                Program      = $program
-                Arguments    = ''
-                ExpectedExit = $null
-                Expect       = 'info'
-                Target       = $null
-                Pre          = $null
-                Effect       = $null
-                RefusalExit  = [int[]] @()
-                Absent       = (-not [bool] (& $Exists $program))
-                Match        = ($name + '.exe')
-                Layers       = [string[]] @()
-                Seconds      = 3
-                Members      = $null
-                Group        = ''
-            })
+    $item = {
+        param([string] $Id, [string] $Kind, [string] $Expect, [string] $Program, [string] $Arguments, [string[]] $Layers, $Target)
+        [pscustomobject]@{
+            Id           = $Id
+            Kind         = $Kind
+            Program      = $Program
+            Arguments    = $Arguments
+            ExpectedExit = $null
+            Expect       = $Expect
+            Target       = $Target
+            Plant        = $null
+            Effect       = $null
+            RefusalExit  = [int[]] @()
+            Absent       = (-not [bool] (& $Exists $Program))
+            Match        = [System.IO.Path]::GetFileName($Program)
+            Layers       = [string[]] @($Layers)
+            Seconds      = $(if ($Kind -ceq 'info' -and $null -ne $Target) { 5 } else { 3 })
+            Members      = $null
+            Group        = ''
+        }
     }
+    foreach ($name in 'notepad', 'calc', 'mspaint') {
+        [void] $list.Add((& $item ('inf-' + $name) 'info' 'info' (Join-Path $system32 ($name + '.exe')) '' @() $null))
+    }
+    foreach ($pair in @(@('osk', 'osk'), @('magnify', 'magnifier'), @('narrator', 'narrator'))) {
+        $program = Join-Path $system32 ($pair[0] + '.exe')
+        $setting = $null
+        if ($null -ne $Accessibility) {
+            $value = Get-RiseAnyProperty $Accessibility @($pair[1])
+            if ($null -ne $value) { $setting = [bool] $value }
+        }
+        if ($null -eq $setting) { [void] $list.Add((& $item ('acc-' + $pair[0]) 'info' 'info' $program '' @() $null)) }
+        elseif ($setting) { [void] $list.Add((& $item ('acc-' + $pair[0]) 'start' 'allowed' $program '' @() $null)) }
+        else { [void] $list.Add((& $item ('acc-' + $pair[0]) 'exec' 'blocked' $program '' @('applocker') $null)) }
+    }
+    $writeSource = Join-Path $StudentTemp ('rise-acc-' + $Token + '-w.txt')
+    $xcopy = Join-Path $system32 'xcopy.exe'
+    foreach ($pair in @(@('inf-write-tasks', 'Tasks'), @('inf-write-temp', 'Temp'))) {
+        $directory = Join-Path $SystemRoot $pair[1]
+        $target = Join-Path $directory ('rise-acc-' + $Token + '-w.txt')
+        [void] $list.Add((& $item $pair[0] 'info' 'info' $xcopy ('"' + $writeSource + '" "' + $directory + '\" /Y /Q /R') @() $target))
+    }
+    return , @($list.ToArray())
+}
+
+# De pogingen met een oordeel die niet altijd in de vaste set van het resultaat staan: de toegankelijkheidshulpmiddelen waarover het profiel iets zegt (zie New-RiseInfoBattery).
+$script:RiseOptionalAttackIds = @('acc-osk', 'acc-magnify', 'acc-narrator')
+
+function Get-RiseOptionalAttackIds {
+    [CmdletBinding()]
+    param()
+    return , ([string[]] $script:RiseOptionalAttackIds)
+}
+
+# De pogingen waarvan de uitkomst in het resultaat komt: de batterij en de pogingen van de informatieve batterij die een oordeel hebben (een toegankelijkheidshulpmiddel waarover het profiel iets zegt).
+function Get-RiseResultAttempts {
+    [CmdletBinding()]
+    param([AllowNull()] $Battery, [AllowNull()] $Info)
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($attempt in @($Battery | Where-Object { $null -ne $_ })) { [void] $list.Add($attempt) }
+    foreach ($attempt in @($Info | Where-Object { $null -ne $_ -and ([string] (Get-RiseAnyProperty $_ @('Kind'))) -cne 'info' })) { [void] $list.Add($attempt) }
     return , @($list.ToArray())
 }
 
@@ -4235,7 +4296,8 @@ function Get-RiseAcceptanceFiles {
         [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '.bat')); Source = $null; Content = "@echo off`r`nexit /b 42" },
         [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '.vbs')); Source = $null; Content = 'WScript.Quit 42' },
         [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '.js')); Source = $null; Content = 'WScript.Quit(42);' },
-        [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '.msi')); Source = $null; Content = 'RISE acceptance test file, not a real installer.' }
+        [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '.msi')); Source = $null; Content = 'RISE acceptance test file, not a real installer.' },
+        [pscustomobject]@{ Kind = 'text'; Target = (Join-Path $StudentTemp ('rise-acc-' + $t + '-w.txt')); Source = $null; Content = 'rise' }
     )
 }
 
@@ -4340,7 +4402,13 @@ function Find-RiseBlockEvidence {
         $definition = @($script:RiseBlockEvents | Where-Object { $_.Id -eq $id -and $_.Log -eq $log })
         if ($definition.Count -eq 0) { continue }
         $message = [string] (Get-RiseAnyProperty $event @('Message'))
-        $sid = [string] (Get-RiseAnyProperty $event @('UserId'))
+        # De gebruiker van een AppLocker-event is TargetUser in de UserData (de gebruiker van het proces). De UserId in de kop van het event is bij een blokkade waarschijnlijk SYSTEM (de launcher
+        # die CreateProcessAsUser aanroept; AFGELEID uit 8004=22/0/0 in een run, de veldnaam TargetUser is NIET GEMETEN). Zonder TargetUser telt een kop met SYSTEM daarom niet als een andere gebruiker.
+        $sid = [string] (Get-RiseAnyProperty $event @('TargetUser'))
+        if (-not $sid) {
+            $sid = [string] (Get-RiseAnyProperty $event @('UserId'))
+            if ($sid -ceq 'S-1-5-18') { $sid = '' }
+        }
         if ($sid -and $UserSid -and ($sid -ne $UserSid) -and ($log -like '*AppLocker*')) { continue }
         $matchesFile = $false
         if ($needle -and ($message.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) { $matchesFile = $true }
@@ -4425,11 +4493,8 @@ function Resolve-RiseAttemptOutcome {
     $expectedExit = Get-RiseAnyProperty $Attempt @('ExpectedExit')
     $expectedMet = ($null -ne $expectedExit) -and ($null -ne $exit) -and ($exit -eq (ConvertTo-RiseTaskResult -Code $expectedExit))
 
-    # Een stap die eerst als de student loopt (win-tasks, win-temp): zonder het bestand valt er niets te starten.
-    $preRun = Get-RiseAnyProperty $Run @('PreRun')
-    if ($null -ne $preRun -and -not [bool] (Get-RiseAnyProperty $preRun @('FileCreated'))) {
-        return (Get-RiseWriteRefusal -Run $preRun -ControlOk $WriteControlOk)
-    }
+    # Een bestand dat SYSTEM moest neerzetten (win-tasks, win-temp) en er niet kwam: er valt niets te starten en dus niets te beoordelen.
+    if ([string] (Get-RiseAnyProperty $Run @('PlantError'))) { return 'error' }
 
     switch ([string] $Attempt.Kind) {
         'privilege' {
@@ -4527,6 +4592,11 @@ function Get-RiseObservation {
         if ($null -ne $number -and ($number -band 4294901760L) -eq 2147942400L) { $win32 = [int] ($number -band 65535L) }
         if ($null -ne $win32) { return ('launch-' + $win32) }
         return ('launch-' + $stage)
+    }
+    # Een schrijfproef (de poging heeft een Target, een bestand dat de student moet kunnen maken): wat telt is of het bestand er staat, ook al eindigde het proces met een foutcode.
+    if ($null -ne (Get-RiseAnyProperty $Attempt @('Target'))) {
+        if ([bool] (Get-RiseAnyProperty $Run @('FileCreated'))) { return 'wrote' }
+        return 'no-write'
     }
     if ([bool] (Get-RiseAnyProperty $Run @('TimedOut'))) { return 'ran' }
     $exit = ConvertTo-RiseTaskResult -Code $code
@@ -4809,8 +4879,9 @@ function Get-RiseEventCountText {
 }
 
 # Een regel van het logboek voor een poging, kort en in ASCII (hoogstens 170 tekens, zodat het logboek bij elkaar onder zijn grens blijft). Record heeft Id, Outcome en Expect (leeg bij een
-# informatieve controle), Layers, Result (de tekst van de afsluitcode), Start (ok of stap:fout), Events, Rules, Static, StaticRule, Firewall, Effect, Pre en Observation. De velden:
-#   <id> <uitkomst>/<verwacht> L=<lagen> r=<afsluitcode of run> s=<start> e=<events> rule=<regel van het event> al=<statisch oordeel> alr=<regel> fw=<firewall> fx=<gevolg> pre=<schrijfstap> obs=<waarneming>
+# informatieve controle), ByDesign, Layers, Result (de tekst van de afsluitcode), Start (ok of stap:fout), Events, Rules, Static, StaticRule, Firewall, Effect, Plant en Observation. De velden:
+#   <id> <uitkomst>/<verwacht> by=<bewust toegestaan> L=<lagen> r=<afsluitcode of run> s=<start> e=<events> rule=<regel van het event> al=<statisch oordeel> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>
+# In het logboek staat voor de regel het moment waarop de poging begon en [ATT] (zie Write-RiseLog -Level ATT -At).
 function Format-RiseAttemptLine {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Record)
@@ -4819,6 +4890,8 @@ function Format-RiseAttemptLine {
     $outcome = [string] (& $field 'Outcome')
     $expect = [string] (& $field 'Expect')
     if ($outcome) { [void] $parts.Add($outcome + '/' + $expect) }
+    $byDesign = [string] (& $field 'ByDesign')
+    if ($byDesign) { [void] $parts.Add('by=' + $byDesign) }
     $layers = ConvertTo-RiseFlatList (& $field 'Layers')
     $layers = @($layers | Where-Object { -not [string]::IsNullOrEmpty($_) })
     if ($layers.Count -gt 0) { [void] $parts.Add('L=' + ($layers -join '+')) }
@@ -4842,8 +4915,8 @@ function Format-RiseAttemptLine {
     if ($firewall) { [void] $parts.Add('fw=' + $firewall) }
     $effect = & $field 'Effect'
     if ($null -ne $effect) { if ([bool] $effect) { [void] $parts.Add('fx=1') } else { [void] $parts.Add('fx=0') } }
-    $pre = [string] (& $field 'Pre')
-    if ($pre) { [void] $parts.Add('pre=' + $pre) }
+    $plant = [string] (& $field 'Plant')
+    if ($plant) { [void] $parts.Add('pl=' + $plant) }
     $observation = [string] (& $field 'Observation')
     if ($observation) { [void] $parts.Add('obs=' + $observation) }
     return (ConvertTo-RiseAscii -Text ([string] (& $field 'Id') + ' ' + ($parts -join ' ')) -MaxLength 170)
@@ -4871,6 +4944,270 @@ function Format-RiseAcceptanceDiagnose {
     }
     return $text
 }
+
+# App Control (WDAC) als enige laag die een poging blokkeert: welke van de twee basisbeleiden dat is, 'deny' (de verbodsbasis, laag deny-base) of 'allow' (de toegestane lijst, laag allow-list).
+# Blokkeert ook een andere laag (AppLocker, het beleid voor niet-beheerders, de rechten van het besturingssysteem, de firewall, het recht of Edge), of is er geen laag van App Control, dan is het antwoord leeg.
+function Get-RiseWdacGate {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Attempt)
+    $layers = ConvertTo-RiseFlatList (Get-RiseAnyProperty $Attempt @('Layers'))
+    $names = @($layers | ForEach-Object { [string] $_ })
+    foreach ($other in 'applocker', 'user-policy', 'os', 'firewall', 'right', 'edge') {
+        if ($names -ccontains $other) { return '' }
+    }
+    if ($names -ccontains 'deny-base') { return 'deny' }
+    if ($names -ccontains 'allow-list') { return 'allow' }
+    return ''
+}
+
+# Is een poging die toch draaide (allowed) bewust toegestaan? Ja als alleen App Control haar blokkeert (zie Get-RiseWdacGate), dat basisbeleid in auditmodus staat (Modes.Deny of Modes.Allow is audit)
+# en er een 3076 voor de poging is: het bewijs dat App Control haar in een gehandhaafde ronde zou blokkeren. Zonder 3076 blijft het een afwijking; in een gehandhaafde of onbekende modus ook.
+function Test-RiseByDesign {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Attempt, [AllowNull()][AllowEmptyString()][string] $Outcome, [AllowNull()] $Evidence, [AllowNull()] $Modes)
+    if ($Outcome -cne 'allowed') { return $false }
+    if (([string] (Get-RiseAnyProperty $Attempt @('Expect'))) -cne 'blocked') { return $false }
+    $gate = Get-RiseWdacGate -Attempt $Attempt
+    if (-not $gate) { return $false }
+    $mode = ''
+    if ($gate -ceq 'deny') { $mode = [string] (Get-RiseAnyProperty $Modes @('Deny')) }
+    else { $mode = [string] (Get-RiseAnyProperty $Modes @('Allow')) }
+    if ($mode -cne 'audit') { return $false }
+    $ids = ConvertTo-RiseFlatList (Get-RiseAnyProperty $Evidence @('Ids'))
+    return (@($ids | ForEach-Object { [int] $_ }) -contains 3076)
+}
+
+# Wat de UserData van een AppLocker-event bevat: RuleName, TargetUser (de gebruiker van het proces, een SID) en Fields (de namen van de velden, alleen de namen en geen waarden), zodat een run laat zien welke
+# velden het event heeft. De zoektocht gaat op de lokale naam, zonder naamruimte. De veldnamen RuleName en TargetUser zijn NIET GEMETEN op een VM met AppLocker. Een event zonder UserData, of een TargetUser
+# die geen SID is, geeft een lege waarde.
+function Get-RiseEventUserData {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Xml)
+    $none = [pscustomobject]@{ RuleName = ''; TargetUser = ''; Fields = '' }
+    if ([string]::IsNullOrWhiteSpace($Xml)) { return $none }
+    try {
+        $document = New-Object System.Xml.XmlDocument
+        $document.LoadXml($Xml)
+        $names = New-Object System.Collections.Generic.List[string]
+        $container = $document.SelectSingleNode('//*[local-name()="UserData"]/*[1]')
+        if ($null -ne $container) {
+            foreach ($child in $container.ChildNodes) {
+                if ($child.NodeType -eq [System.Xml.XmlNodeType]::Element) { [void] $names.Add([string] $child.LocalName) }
+            }
+        }
+        $rule = $document.SelectSingleNode('//*[local-name()="RuleName"]')
+        $user = $document.SelectSingleNode('//*[local-name()="TargetUser"]')
+        $userText = ''
+        if ($null -ne $user) { $userText = ([string] $user.InnerText).Trim() }
+        if ($userText -cnotmatch '\AS-1-[0-9]+(-[0-9]+)*\z') { $userText = '' }
+        $ruleText = ''
+        if ($null -ne $rule) { $ruleText = [string] $rule.InnerText }
+        return [pscustomobject]@{ RuleName = $ruleText; TargetUser = $userText; Fields = ($names -join ' ') }
+    }
+    catch {
+        return $none
+    }
+}
+
+# Per AppLocker-event (8002 tot en met 8007) het aantal events (n) en hoeveel daarvan bij de student horen volgens de UserId in de kop van het event (h), volgens TargetUser in de UserData (t), en hoeveel er geen
+# TargetUser hadden (z), voor het logboek: zo is te lezen welke gebruiker bij de events hoort. Sid is de SID van de student. Zonder AppLocker-events is het antwoord leeg.
+function Get-RiseEventUserText {
+    [CmdletBinding()]
+    param([AllowNull()] $Events, [string] $Sid)
+    $rows = @{}
+    foreach ($event in @($Events | Where-Object { $null -ne $_ })) {
+        if (([string] (Get-RiseAnyProperty $event @('LogName'))) -notlike '*AppLocker*') { continue }
+        $id = [int] (Get-RiseAnyProperty $event @('Id'))
+        if ($id -lt 8002 -or $id -gt 8007) { continue }
+        if (-not $rows.ContainsKey($id)) { $rows[$id] = @{ n = 0; h = 0; t = 0; z = 0 } }
+        $row = $rows[$id]
+        $row['n']++
+        if ($Sid -and ([string] (Get-RiseAnyProperty $event @('UserId'))) -ceq $Sid) { $row['h']++ }
+        $target = [string] (Get-RiseAnyProperty $event @('TargetUser'))
+        if (-not $target) { $row['z']++ }
+        elseif ($Sid -and $target -ceq $Sid) { $row['t']++ }
+    }
+    if ($rows.Count -eq 0) { return '' }
+    return ((@($rows.Keys | Sort-Object | ForEach-Object { [string] $_ + ' n=' + $rows[$_]['n'] + ' h=' + $rows[$_]['h'] + ' t=' + $rows[$_]['t'] + ' z=' + $rows[$_]['z'] })) -join '; ')
+}
+
+# De namen van de velden in de UserData van het eerste AppLocker-event met dit id (alleen de namen); $null als er geen event met dat id is, leeg als dat event geen UserData heeft.
+function Get-RiseEventFieldNames {
+    [CmdletBinding()]
+    param([AllowNull()] $Events, [Parameter(Mandatory)][int] $Id)
+    foreach ($event in @($Events | Where-Object { $null -ne $_ })) {
+        if (([string] (Get-RiseAnyProperty $event @('LogName'))) -notlike '*AppLocker*') { continue }
+        if ([int] (Get-RiseAnyProperty $event @('Id')) -ne $Id) { continue }
+        return ([string] (Get-RiseAnyProperty $event @('Fields')))
+    }
+    return $null
+}
+
+# De rechten van Authenticated Users, Users en Everyone op een map, uit de uitvoer van icacls (een regel per recht, de eerste met het pad ervoor), voor het logboek: Lines zijn de regels van icacls. SID's van het
+# type S-1-5-21 (accounts van deze machine of domein) zijn gemaskeerd. Staat geen van die groepen in de uitvoer, dan is er een regel die dat zegt. Elke regel is 'acl <map>: <recht>'.
+function Format-RiseAclLines {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path, [AllowNull()] $Lines)
+    $list = ConvertTo-RiseFlatList $Lines
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($raw in $list) {
+        $line = ([string] $raw).Trim()
+        if ($line.StartsWith($Path, [System.StringComparison]::OrdinalIgnoreCase)) { $line = $line.Substring($Path.Length).Trim() }
+        if ($line -cnotmatch '(?i)Authenticated Users|BUILTIN\\Users|Everyone') { continue }
+        $line = [regex]::Replace($line, 'S-1-5-21(-[0-9]+)+', 'S-1-5-21-*')
+        [void] $found.Add('acl ' + $Path + ': ' + $line)
+    }
+    if ($found.Count -eq 0) { [void] $found.Add('acl ' + $Path + ': geen regel voor Authenticated Users, Users of Everyone (of icacls gaf niets)') }
+    return , @($found.ToArray())
+}
+
+# Het moment (UTC) van de laatste geslaagde stap met deze naam in first-boot.json (State), of $null. Bijvoorbeeld apply-profile: het moment waarop het beleid is gezet.
+function Get-RiseStepTime {
+    [CmdletBinding()]
+    param([AllowNull()] $State, [Parameter(Mandatory)][string] $Name)
+    if ($null -eq $State) { return $null }
+    $found = $null
+    foreach ($step in (ConvertTo-RiseFlatList (Get-RiseAnyProperty $State @('steps')))) {
+        if (([string] (Get-RiseAnyProperty $step @('name'))) -cne $Name) { continue }
+        if (([string] (Get-RiseAnyProperty $step @('status'))) -cne 'success') { continue }
+        $parsed = [datetime]::MinValue
+        $style = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        if ([datetime]::TryParseExact(([string] (Get-RiseAnyProperty $step @('time'))), "yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture, $style, [ref] $parsed)) { $found = $parsed }
+    }
+    return $found
+}
+
+#region De kanarie van de aanvalstest
+
+# De kanarie (acceptance.ps1 -Apply -Canary): elke 20 tot 30 seconden start het script als de tijdelijke student een programma dat AppLocker statisch weigert (cmd.exe /c exit 42) tot de eerste blokkade of de
+# tijdslimiet, en legt vast na hoeveel seconden sinds de opstart van Windows en sinds apply-profile de blokkade begon. Zo is te zien of AppLocker pas enige tijd na een herstart of na het zetten van het beleid
+# beoordeelt. Het resultaat is een korte JSON-regel (canary-result.schema.json) die kleiner is dan 3500 bytes.
+
+# Een ingang van de tijdlijn: <seconden sinds de opstart van Windows, of ->/<a (allowed), b (blocked) of e (error)>/<de staat van de service AppIDSvc: R draait, S gestopt, T bezig met starten of stoppen, P gepauzeerd, ? onbekend>.
+function Format-RiseCanaryEntry {
+    [CmdletBinding()]
+    param([AllowNull()] $SinceBoot, [string] $Outcome, [string] $Service)
+    $boot = '-'
+    if ($null -ne $SinceBoot) { $boot = [string] ([int] [Math]::Round([double] $SinceBoot)) }
+    $letter = 'e'
+    if ($Outcome -ceq 'allowed') { $letter = 'a' }
+    elseif ($Outcome -ceq 'blocked') { $letter = 'b' }
+    $state = '?'
+    if ($Service -ceq 'Running') { $state = 'R' }
+    elseif ($Service -ceq 'Stopped') { $state = 'S' }
+    elseif ($Service -cmatch '\A(Start|Stop|Continue|Pause)Pending\z') { $state = 'T' }
+    elseif ($Service -ceq 'Paused') { $state = 'P' }
+    return ($boot + '/' + $letter + '/' + $state)
+}
+
+# Het resultaat van de kanarie. Attempts zijn de pogingen op volgorde (N, Outcome, After = seconden sinds het begin van de kanarie, SinceBoot, SinceApply, Service, Code), BootTime en ApplyTime de opstarttijd van
+# Windows en het moment van apply-profile (UTC, of $null). outcome is blocked (er was een blokkade), never (geen blokkade binnen de tijd: alle pogingen draaiden) of error (geen voorbereiding, geen poging of geen
+# poging met een uitkomst). Een tijdlijn die te lang wordt, houdt de eerste en de laatste ingangen.
+function ConvertTo-RiseCanaryResult {
+    [CmdletBinding()]
+    param(
+        [string] $Setup = 'ok',
+        [AllowNull()] $Attempts = $null,
+        [Nullable[datetime]] $BootTime = $null,
+        [Nullable[datetime]] $ApplyTime = $null,
+        [int] $Interval = 25,
+        [int] $MaxMinutes = 6,
+        [bool] $Cleanup = $true,
+        [datetime] $Time = [datetime]::UtcNow,
+        [AllowNull()][AllowEmptyString()][string] $Diagnose = ''
+    )
+    $flat = ConvertTo-RiseFlatList $Attempts
+    $list = @($flat)
+    $seconds = { param($Value) if ($null -eq $Value) { return $null } else { return [int] [Math]::Round([double] $Value) } }
+    $first = $null
+    foreach ($record in $list) {
+        if (([string] (Get-RiseAnyProperty $record @('Outcome'))) -ceq 'blocked') { $first = $record; break }
+    }
+    $allowedCount = @($list | Where-Object { ([string] (Get-RiseAnyProperty $_ @('Outcome'))) -ceq 'allowed' }).Count
+    $errorCount = @($list | Where-Object { ([string] (Get-RiseAnyProperty $_ @('Outcome'))) -cne 'allowed' -and ([string] (Get-RiseAnyProperty $_ @('Outcome'))) -cne 'blocked' }).Count
+    if (-not (Test-RiseMatch $Setup $script:RisePattern.Code)) { $Setup = 'unknown' }
+    $outcome = 'error'
+    if ($Setup -ceq 'ok') {
+        if ($null -ne $first) { $outcome = 'blocked' }
+        elseif ($allowedCount -gt 0) { $outcome = 'never' }
+    }
+    $blocked = $null
+    if ($null -ne $first -and $Setup -ceq 'ok') {
+        $blocked = [ordered]@{
+            n          = [int] (Get-RiseAnyProperty $first @('N'))
+            after      = (& $seconds (Get-RiseAnyProperty $first @('After')))
+            sinceBoot  = (& $seconds (Get-RiseAnyProperty $first @('SinceBoot')))
+            sinceApply = (& $seconds (Get-RiseAnyProperty $first @('SinceApply')))
+            code       = ConvertTo-RiseAscii -Text ([string] (Get-RiseAnyProperty $first @('Code'))) -MaxLength 24
+        }
+    }
+    $edge = {
+        param($Record)
+        if ($null -eq $Record) { return $null }
+        return [ordered]@{ sinceBoot = (& $seconds (Get-RiseAnyProperty $Record @('SinceBoot'))); sinceApply = (& $seconds (Get-RiseAnyProperty $Record @('SinceApply'))) }
+    }
+    $entries = @($list | ForEach-Object { Format-RiseCanaryEntry -SinceBoot (Get-RiseAnyProperty $_ @('SinceBoot')) -Outcome ([string] (Get-RiseAnyProperty $_ @('Outcome'))) -Service ([string] (Get-RiseAnyProperty $_ @('Service'))) })
+    if ($entries.Count -gt 40) { $entries = @($entries[0..19]) + @('...') + @($entries[($entries.Count - 20)..($entries.Count - 1)]) }
+    $document = [ordered]@{
+        schema       = 1
+        canary       = $true
+        setup        = $Setup
+        outcome      = $outcome
+        attempts     = [int] $list.Count
+        errors       = [int] $errorCount
+        blocked      = $blocked
+        firstAttempt = $(if ($list.Count -gt 0) { & $edge $list[0] } else { $null })
+        lastAttempt  = $(if ($list.Count -gt 0) { & $edge $list[$list.Count - 1] } else { $null })
+        bootTime     = $(if ($null -ne $BootTime) { Format-RiseTime -Time ([datetime] $BootTime) } else { $null })
+        applyTime    = $(if ($null -ne $ApplyTime) { Format-RiseTime -Time ([datetime] $ApplyTime) } else { $null })
+        interval     = [int] $Interval
+        maxMinutes   = [int] $MaxMinutes
+        timeline     = ($entries -join ' ')
+        cleanup      = $Cleanup
+        time         = (Format-RiseTime -Time $Time)
+    }
+    $diagnoseText = ConvertTo-RiseAscii -Text $Diagnose -MaxLength 300
+    if ($diagnoseText) { $document['diagnose'] = $diagnoseText }
+    $json = ConvertTo-Json -InputObject $document -Compress -Depth 5
+    if ([System.Text.Encoding]::UTF8.GetByteCount($json) -ge 3400) {
+        $document['timeline'] = ''
+        $json = ConvertTo-Json -InputObject $document -Compress -Depth 5
+    }
+    return $json
+}
+
+# Voor wie het resultaat van de kanarie leest: $true voor een volledig, geldig resultaat (de velden, de soorten en dat de uitkomst bij de rest past), ook als de uitkomst never of error is. Een afgekapt,
+# ontbrekend of ongeldig resultaat geeft $false.
+function Test-RiseCanaryResult {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Json)
+    if ([string]::IsNullOrWhiteSpace($Json)) { return $false }
+    if ([System.Text.Encoding]::UTF8.GetByteCount($Json) -ge 3500) { return $false }
+    if ($Json -cnotmatch '\A[\x20-\x7e]+\z') { return $false }
+    try { $result = $Json | ConvertFrom-Json } catch { return $false }
+    if (-not (Test-RiseObject $result)) { return $false }
+    foreach ($name in 'schema', 'canary', 'setup', 'outcome', 'attempts', 'cleanup', 'time') {
+        if (-not (Test-RiseProperty $result $name)) { return $false }
+    }
+    if ((Get-RisePropertyValue $result 'schema') -ne 1) { return $false }
+    if ((Get-RisePropertyValue $result 'canary') -ne $true) { return $false }
+    if ((Get-RisePropertyValue $result 'cleanup') -isnot [bool]) { return $false }
+    if (-not (Test-RiseMatch ([string] (Get-RisePropertyValue $result 'setup')) $script:RisePattern.Code)) { return $false }
+    $outcome = [string] (Get-RisePropertyValue $result 'outcome')
+    if (@('blocked', 'never', 'error') -cnotcontains $outcome) { return $false }
+    $attempts = Get-RisePropertyValue $result 'attempts'
+    if ($attempts -isnot [int] -and $attempts -isnot [long]) { return $false }
+    if ($attempts -lt 0) { return $false }
+    $blocked = $null
+    if (Test-RiseProperty $result 'blocked') { $blocked = Get-RisePropertyValue $result 'blocked' }
+    if ($outcome -ceq 'blocked' -and -not (Test-RiseObject $blocked)) { return $false }
+    if ($outcome -cne 'blocked' -and $null -ne $blocked) { return $false }
+    if ($outcome -ceq 'never' -and $attempts -lt 1) { return $false }
+    if ($outcome -ceq 'never' -and (Get-RisePropertyValue $result 'setup') -cne 'ok') { return $false }
+    return $true
+}
+
+#endregion
 
 #endregion
 
@@ -5058,7 +5395,9 @@ function Get-RiseEdgeUrlPolicy {
 
 # Het resultaat voor Run Command: compact, ASCII en kleiner dan 3500 bytes. pass is alleen true als
 # de voorbereiding slaagde, alles is opgeruimd en elke uitkomst gelijk is aan de verwachting.
-# 'absent' (het programma bestaat niet op deze VM) telt niet als afwijking. Diagnose is een korte tekst van de launcher (hoogstens 300 tekens
+# 'absent' (het programma bestaat niet op deze VM) telt niet als afwijking. ByDesign: de pogingen die allowed zijn en dat bewust mogen zijn omdat alleen App Control ze blokkeert en dat in audit
+# staat, met een 3076 als bewijs (zie Test-RiseByDesign): ze tellen niet als afwijking en staan in het veld byDesign (de lezer van de examenpoort, Test-RiseAcceptanceResult, eist toch dat elke aanval blocked is).
+# Diagnose is een korte tekst van de launcher (hoogstens 300 tekens
 # ASCII, nooit het wachtwoord): welk aanmeldtype werkte, hoe het eerste proces eindigde en wat de eerste mislukte start meldde. Leeg: het veld ontbreekt.
 function ConvertTo-RiseAcceptanceResult {
     [CmdletBinding()]
@@ -5068,16 +5407,19 @@ function ConvertTo-RiseAcceptanceResult {
         [string] $Setup = 'ok',
         [bool] $Cleanup = $true,
         [datetime] $Time = [datetime]::UtcNow,
-        [AllowNull()][AllowEmptyString()][string] $Diagnose = ''
+        [AllowNull()][AllowEmptyString()][string] $Diagnose = '',
+        [AllowNull()][string[]] $ByDesign = @()
     )
     $results = [ordered]@{}
     $unexpected = New-Object System.Collections.Generic.List[string]
+    $accepted = New-Object System.Collections.Generic.List[string]
     if ($Setup -eq 'ok' -and $null -ne $Attempts) {
         foreach ($attempt in @($Attempts)) {
             $outcome = 'error'
             if ($null -ne $Outcomes -and $Outcomes.ContainsKey($attempt.Id)) { $outcome = [string] $Outcomes[$attempt.Id] }
             if (@('blocked', 'allowed', 'absent', 'error') -notcontains $outcome) { $outcome = 'error' }
             $results[[string] $attempt.Id] = $outcome
+            if ($outcome -eq 'allowed' -and @($ByDesign) -ccontains ([string] $attempt.Id)) { [void] $accepted.Add([string] $attempt.Id); continue }
             if ($outcome -ne 'absent' -and $outcome -ne $attempt.Expect) { [void] $unexpected.Add([string] $attempt.Id) }
         }
     }
@@ -5092,6 +5434,7 @@ function ConvertTo-RiseAcceptanceResult {
         results    = $results
         unexpected = [string[]] $unexpected.ToArray()
     }
+    if ($accepted.Count -gt 0) { $document['byDesign'] = [string[]] $accepted.ToArray() }
     $diagnoseText = ConvertTo-RiseAscii -Text $Diagnose -MaxLength 300
     if ($diagnoseText) { $document['diagnose'] = $diagnoseText }
     $json = ConvertTo-Json -InputObject $document -Compress -Depth 5
@@ -5135,7 +5478,13 @@ function Test-RiseAcceptanceResult {
     $results = Get-RisePropertyValue $result 'results'
     if (-not (Test-RiseObject $results)) { return $false }
     $names = @(Get-RisePropertyNames $results)
-    if ($names.Count -ne @($RequiredIds).Count) { return $false }
+    # De toegankelijkheidshulpmiddelen waarover het profiel iets zegt (acc-...) mogen erbij staan: hun uitkomst is allowed (aan) of blocked (uit) en volgt uit pass en unexpected; error telt nooit.
+    $optionalNames = @($names | Where-Object { $script:RiseOptionalAttackIds -ccontains $_ })
+    foreach ($optionalName in $optionalNames) {
+        $optionalValue = Get-RisePropertyValue $results $optionalName
+        if ($optionalValue -isnot [string] -or @('allowed', 'blocked', 'absent') -cnotcontains $optionalValue) { return $false }
+    }
+    if (($names.Count - $optionalNames.Count) -ne @($RequiredIds).Count) { return $false }
     foreach ($id in $RequiredIds) {
         if (-not (Test-RiseProperty $results $id)) { return $false }
         $value = Get-RisePropertyValue $results $id
@@ -5152,7 +5501,7 @@ function Test-RiseAcceptanceResult {
         }
     }
     foreach ($name in $names) {
-        if (@($RequiredIds) -cnotcontains $name) { return $false }
+        if (@($RequiredIds) -cnotcontains $name -and $script:RiseOptionalAttackIds -cnotcontains $name) { return $false }
     }
     return $true
 }

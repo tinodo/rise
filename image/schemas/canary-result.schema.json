@@ -1,0 +1,74 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Uitvoer van acceptance.ps1 -Apply -Canary (de kanarie van de aanvalstest)",
+  "description": "Een JSON-regel van minder dan 3500 bytes, voor Run Command (hoogstens 4 KB terug). De kanarie start elke 20 tot 30 seconden als de tijdelijke student een programma dat AppLocker statisch weigert (cmd.exe /c exit 42), tot de eerste blokkade (foutcode 1260) of de tijdslimiet. Zo is te zien na hoeveel seconden sinds de opstart van Windows (en sinds apply-profile) AppLocker begint te handhaven. Het is een waarneming en geen oordeel over een aanval; wie het leest, gebruikt Test-RiseCanaryResult. Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "canary", "setup", "outcome", "attempts", "errors", "blocked", "firstAttempt", "lastAttempt", "bootTime", "applyTime", "interval", "maxMinutes", "timeline", "cleanup", "time"],
+  "properties": {
+    "schema": { "enum": [1] },
+    "canary": { "enum": [true] },
+    "setup": {
+      "description": "ok, of de korte code van de stap die de voorbereiding liet mislukken (zie acceptance-result.schema.json): launcher-unavailable, batch-logon-denied, logon-failed, launch-failed, profile-missing, prepare-failed, not-elevated of unexpected-error. Dan is outcome error en is er niets gestart.",
+      "type": "string",
+      "pattern": "^[a-z0-9-]{1,48}$"
+    },
+    "outcome": {
+      "description": "blocked: een poging kreeg de blokkade (AppLocker handhaaft). never: geen blokkade binnen de tijd, elke poging draaide (AppLocker handhaafde in die tijd niet, of de poging wordt niet geblokkeerd). error: de voorbereiding mislukte of geen poging had een uitkomst.",
+      "enum": ["blocked", "never", "error"]
+    },
+    "attempts": { "description": "Het aantal pogingen dat is gedaan.", "type": "integer", "minimum": 0, "maximum": 400 },
+    "errors": { "description": "Het aantal pogingen zonder uitkomst (niet te beoordelen: het proces startte niet om een andere reden dan beleid).", "type": "integer", "minimum": 0, "maximum": 400 },
+    "blocked": {
+      "description": "De eerste poging met een blokkade, of null. after: seconden sinds het begin van de kanarie; sinceBoot en sinceApply: seconden sinds de opstart van Windows en sinds de stap apply-profile van de eerste start (null als dat moment onbekend is); code: de foutcode van de start (create:1260).",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["n", "after", "sinceBoot", "sinceApply", "code"],
+      "properties": {
+        "n": { "type": "integer", "minimum": 1, "maximum": 400 },
+        "after": { "type": ["integer", "null"] },
+        "sinceBoot": { "type": ["integer", "null"] },
+        "sinceApply": { "type": ["integer", "null"] },
+        "code": { "type": "string", "maxLength": 24, "pattern": "^[\\x20-\\x7e]*$" }
+      }
+    },
+    "firstAttempt": {
+      "description": "De eerste poging: seconden sinds de opstart van Windows en sinds apply-profile (null als onbekend), of null zonder pogingen.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["sinceBoot", "sinceApply"],
+      "properties": {
+        "sinceBoot": { "type": ["integer", "null"] },
+        "sinceApply": { "type": ["integer", "null"] }
+      }
+    },
+    "lastAttempt": {
+      "description": "De laatste poging, in dezelfde vorm als firstAttempt.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["sinceBoot", "sinceApply"],
+      "properties": {
+        "sinceBoot": { "type": ["integer", "null"] },
+        "sinceApply": { "type": ["integer", "null"] }
+      }
+    },
+    "bootTime": { "description": "De opstarttijd van Windows (UTC), of null als die niet te lezen was.", "type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "applyTime": { "description": "Het moment van de stap apply-profile in first-boot.json (UTC), of null.", "type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "interval": { "description": "De wachttijd tussen twee pogingen in seconden (de parameter -IntervalSeconds).", "type": "integer", "minimum": 5, "maximum": 120 },
+    "maxMinutes": { "description": "De tijdslimiet in minuten (de parameter -MaxMinutes).", "type": "integer", "minimum": 1, "maximum": 30 },
+    "timeline": {
+      "description": "Per poging <seconden sinds de opstart van Windows, of ->/<a allowed, b blocked, e error>/<de staat van AppIDSvc: R draait, S gestopt, T bezig, P gepauzeerd, ? onbekend>, gescheiden door een spatie. Bij meer dan 40 pogingen de eerste 20, '...' en de laatste 20. Leeg als het resultaat anders te groot werd.",
+      "type": "string",
+      "maxLength": 3000,
+      "pattern": "^[\\x20-\\x7e]*$"
+    },
+    "cleanup": { "description": "True als de tijdelijke gebruiker, zijn profiel, de processen en de werkmap weg zijn.", "type": "boolean" },
+    "time": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "diagnose": {
+      "description": "Optioneel. Een korte tekst (hoogstens 300 tekens, alleen leesbaar ASCII, nooit het wachtwoord) van wat de launcher liet zien, zoals bij acceptance-result.schema.json.",
+      "type": "string",
+      "maxLength": 300,
+      "pattern": "^[\\x20-\\x7e]*$"
+    }
+  }
+}
