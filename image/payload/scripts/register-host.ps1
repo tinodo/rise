@@ -8,6 +8,9 @@
 # in HKLM\SOFTWARE\Microsoft\RDInfraAgent is IsRegistered 1 en RegistrationToken leeg. Geinstalleerd is niet geregistreerd:
 # zonder die status slaagt het script niet, ook niet als beide MSI's er al stonden.
 # Het script herstart de machine nooit: de engine herstart de VM nadat de extensie is geslaagd.
+# Voor er een msiexec start, controleert het de installatiebestanden (Test-RiseVendorMsi): een bestand in C:\RISE\vendor heeft de SHA-256 uit policy\manifest.json en elk bestand
+# (ook een expliciet -AgentMsi of -BootLoaderMsi) is ondertekend, Status Valid, door Microsoft Corporation. Een mislukking is afsluitcode 2 met een eigen code (msi-not-in-manifest,
+# msi-hash-mismatch, msi-signature-invalid, msi-publisher-mismatch, msi-unreadable); afsluitcode 1 is elke andere fout.
 # Het token wordt nergens getoond of weggeschreven: niet in de uitvoer, niet in het logboek en niet in
 # een foutmelding. Zonder -Apply is dit een plan: de commando's staan er met <token> in plaats van het token.
 # Het script weigert te draaien als de eerste start niet is geslaagd, als de kanarie bij het opstarten voor DEZE opstart niet heeft bewezen dat AppLocker een student weigert (de registratiepoort, afsluitcode 3), als Windows Installer
@@ -16,7 +19,7 @@
 # eerste start, dus de volgorde voor de engine is: eerste start, herstart, bewijs, registratie. Met -Apply wacht het script hoogstens -EnforcementWaitSeconds (standaard 0: een enkele controle; ongeveer 600 is genoeg voor een
 # kanarie die de herstelladder loopt) op een kanarie die nog loopt; een plan wacht nooit. Weigering: afsluitcode 3 en een regel FOUT met de reden applocker-proof-pending (nog niet bewezen: later opnieuw proberen),
 # applocker-not-enforcing of applocker-proof-error (definitief voor deze opstart: de VM herstarten of vervangen). Dit geldt voor elk image met een profiel, ook een auditversie: AppLocker staat altijd op Enabled.
-# Afsluitcodes: 0 geregistreerd (of het plan); 1 een fout (token, eerste start, installatie, registratie); 3 de registratiepoort.
+# Afsluitcodes: 0 geregistreerd (of het plan); 1 een fout (token, eerste start, installatie, registratie); 2 een installatiebestand dat niet klopt (hierboven); 3 de registratiepoort.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
@@ -136,12 +139,23 @@ function Invoke-Register {
         $vendor = Get-RisePath -Name Vendor
         $agent = $AgentMsi
         $bootLoader = $BootLoaderMsi
+        # Een ontbrekend of dubbel installatiebestand is nooit een stille uitkomst: afsluitcode 1 met de naam van het bestand, de map en wat eraan te doen is. Er is dan niets geinstalleerd en het token is nergens gebruikt.
+        # Twee regels, want een regel is hoogstens 400 tekens en het pad van de map kan lang zijn: wat eraan te doen is, mag er nooit afgekapt worden.
+        $vendorHint = 'De bouwstap vendor zet ze daar neer; een image zonder die stap heeft -AgentMsi en -BootLoaderMsi nodig. De host wordt niet geregistreerd.'
         try {
             if (-not $agent) { $agent = Find-RiseVendorMsi -Directory $vendor -Pattern 'Microsoft.RDInfra.RDAgent.Installer-x64*.msi' }
+        }
+        catch {
+            Add-Line ('FOUT: ' + $_.Exception.Message + ': installatiebestand van de agent (Microsoft.RDInfra.RDAgent.Installer-x64*.msi). Er staat geen (eenduidig) installatiebestand in ' + $vendor + '.')
+            Add-Line $vendorHint
+            return 1
+        }
+        try {
             if (-not $bootLoader) { $bootLoader = Find-RiseVendorMsi -Directory $vendor -Pattern 'Microsoft.RDInfra.RDAgentBootLoader.Installer-x64*.msi' }
         }
         catch {
-            Add-Line ('FOUT: installatiebestand van de agent: ' + $_.Exception.Message)
+            Add-Line ('FOUT: ' + $_.Exception.Message + ': installatiebestand van de boot loader (Microsoft.RDInfra.RDAgentBootLoader.Installer-x64*.msi). Er staat geen (eenduidig) installatiebestand in ' + $vendor + '.')
+            Add-Line $vendorHint
             return 1
         }
         foreach ($path in $agent, $bootLoader) {
@@ -155,6 +169,26 @@ function Invoke-Register {
         $installed = @($installedList)
         $agentInstalled = @($installed | Where-Object { $_ -eq 'Remote Desktop Services Infrastructure Agent' }).Count -gt 0
         $bootLoaderInstalled = @($installed | Where-Object { $_ -eq 'Remote Desktop Agent Boot Loader' }).Count -gt 0
+
+        # De installatiebestanden controleren voor er een msiexec start (ook in het plan): een bestand in C:\RISE\vendor heeft de SHA-256 die de build in policy\manifest.json legde, en elk
+        # bestand (ook een expliciet -AgentMsi of -BootLoaderMsi) is ondertekend (Status Valid) door Microsoft Corporation. Een mislukking is afsluitcode 2 met een eigen code; er is dan
+        # niets geinstalleerd en het token is nergens gebruikt. Een product dat er al staat krijgt geen msiexec en dus geen controle.
+        foreach ($entry in @(@{ Label = 'agent'; Path = $agent; Installed = $agentInstalled }, @{ Label = 'boot loader'; Path = $bootLoader; Installed = $bootLoaderInstalled })) {
+            if ($entry.Installed) {
+                Add-Line ('0. ' + $entry.Label + ': staat er al; het installatiebestand wordt niet gestart en niet gecontroleerd.')
+                continue
+            }
+            $check = Test-RiseVendorMsi -Path $entry.Path -VendorDirectory $vendor -SignatureReader (Get-Provider 'SignatureReader' $null) -HashReader (Get-Provider 'FileHasher' $null)
+            if (-not $check.Ok) {
+                Add-Line ('FOUT: ' + $check.Code + ': het installatiebestand van de ' + $entry.Label + ' wordt niet geinstalleerd (' + $check.Detail + ').')
+                Write-RiseLog -Message ('installatiebestand van de ' + $entry.Label + ' geweigerd: ' + $check.Code) -Level ERROR
+                return 2
+            }
+            $where = ', SHA-256 gelijk aan policy\manifest.json'
+            if (-not $check.InVendor) { $where = ', buiten C:\RISE\vendor: alleen de handtekening is gecontroleerd' }
+            Add-Line ('0. ' + $entry.Label + ': ' + [System.IO.Path]::GetFileName($entry.Path) + ' (sha256 ' + $check.Sha256.Substring(0, 12) + '): handtekening Valid, Microsoft Corporation' + $where + '.')
+            Write-RiseLog -Message ('installatiebestand van de ' + $entry.Label + ' gecontroleerd: sha256 ' + $check.Sha256.Substring(0, 12) + $(if ($check.InVendor) { ', manifest gelijk' } else { ', buiten vendor' }))
+        }
 
         $agentProperties = @('REGISTRATIONTOKEN=' + $RegistrationToken)
         Add-Line ('0. Eist dat de kanarie bij het opstarten voor deze opstart heeft bewezen dat AppLocker een student weigert (state\enforcement.json: blocked, fase boot). Zonder dat bewijs weigert het script met afsluitcode 3' + $(if ($Apply -and $EnforcementWaitSeconds -gt 0) { ' na hoogstens ' + $EnforcementWaitSeconds + ' seconden wachten' } else { ' (zonder wachttijd; geef -EnforcementWaitSeconds mee om te wachten)' }) + '.')

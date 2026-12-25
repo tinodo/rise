@@ -44,7 +44,8 @@ function New-BuildPolicyEnvironment {
         [string] $Workspace,
         [string] $DenyBase,
         [string] $AllowList,
-        [string[]] $Accessibility = @()
+        [string[]] $Accessibility = @(),
+        [switch] $NoVendor
     )
     if (-not $Workspace) { $Workspace = New-RuntimeWorkspace }
     $imageRoot = $script:BuildPolicyImageRoot
@@ -65,6 +66,12 @@ function New-BuildPolicyEnvironment {
     [System.IO.File]::WriteAllText((Join-Path $shell 'RiseShell.exe'), 'nep-shell', [System.Text.Encoding]::ASCII)
     New-Item -ItemType Directory -Path (Join-Path $root 'bin') -Force | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $root 'bin\RiseLaunchHelper.exe'), 'nep-helper', [System.Text.Encoding]::ASCII)
+    # De installatiebestanden van de AVD-agent en de boot loader (stap vendor): nepbestanden met de bestandsnamen van de echte MSI's.
+    if (-not $NoVendor) {
+        New-Item -ItemType Directory -Path (Join-Path $root 'vendor') -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $root 'vendor\Microsoft.RDInfra.RDAgent.Installer-x64-1.0.16170.300.msi'), 'nep-agent-msi', [System.Text.Encoding]::ASCII)
+        [System.IO.File]::WriteAllText((Join-Path $root 'vendor\Microsoft.RDInfra.RDAgentBootLoader.Installer-x64-1.0.11388.1600.msi'), 'nep-bootloader-msi', [System.Text.Encoding]::ASCII)
+    }
 
     $config = [System.IO.File]::ReadAllText((Join-Path $imageRoot 'config\rise-test.json'))
     if ($ConfigMode -eq '') { $config = [regex]::Replace($config, '"appControl"\s*:\s*\{[^}]*\}\s*,', '') }

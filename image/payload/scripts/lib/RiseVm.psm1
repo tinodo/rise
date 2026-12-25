@@ -3937,6 +3937,104 @@ function Find-RiseVendorMsi {
     return $files[0].FullName
 }
 
+# De Authenticode-handtekening van een bestand, kort: Status (Valid of een andere waarde van Get-AuthenticodeSignature), de Subject van het bladcertificaat en de melding.
+# Een fout van de cmdlet is een uitzondering. Gemeten op een werkplek met de twee MSI's van de AVD-agent (25 december 2026): Valid, CN=Microsoft Corporation.
+# NIET GEMETEN: of de cmdlet op een VM met een dichte firewall (geen toegang tot de CRL's) en onder gehandhaafde applicatiecontrole dezelfde uitkomst geeft.
+function Get-RiseFileSignature {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+    $subject = ''
+    if ($null -ne $signature.SignerCertificate) { $subject = [string] $signature.SignerCertificate.Subject }
+    return [pscustomobject]@{ Status = [string] $signature.Status; Subject = $subject; Message = [string] $signature.StatusMessage }
+}
+
+# De CN's uit de Subject van een certificaat ('CN=Microsoft Corporation, O=...'): een waarde tussen aanhalingstekens (met een komma erin) blijft heel. Meestal is er een. De aanroeper
+# zet er @() omheen: een lege uitkomst geeft dan niets terug. Een komma-omhulsel (zoals andere functies hier hebben) zou een lege lijst in een tweede lijst brengen en Count 1 geven,
+# waarna een Subject zonder CN door de controle op de uitgever zou glippen.
+function Get-RiseCertificateCommonName {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Subject)
+    $names = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrEmpty($Subject)) {
+        foreach ($match in [regex]::Matches($Subject, '(?:^|,\s*)CN=(?:"((?:[^"]|"")*)"|([^,]*))')) {
+            if ($match.Groups[1].Success) { [void] $names.Add($match.Groups[1].Value.Replace('""', '"').Trim()) }
+            else { [void] $names.Add($match.Groups[2].Value.Trim()) }
+        }
+    }
+    return $names.ToArray()
+}
+
+# Controleert een installatiebestand van de AVD-agent of de boot loader voordat msiexec het start (register-host.ps1). Geeft een object met Ok, Code (ok of een korte code), Detail,
+# Sha256 en InVendor; het gooit nooit een uitzondering en het token komt er nergens in. De controles:
+#   - een bestand in de vendor-map (C:\RISE\vendor) heeft een SHA-256 die gelijk is aan die in policy\manifest.json (de build legde hem vast: msi-not-in-manifest, msi-hash-mismatch);
+#     een bestand buiten die map (een -AgentMsi of -BootLoaderMsi die de aanroeper expliciet meegeeft, voor de tests en voor een VM zonder bestanden in het image) heeft die controle niet;
+#   - de handtekening is Valid en de CN van het bladcertificaat is precies Publisher (Microsoft Corporation), ook voor een expliciet pad (msi-signature-invalid, msi-publisher-mismatch).
+# SignatureReader en HashReader zijn voor de tests.
+function Test-RiseVendorMsi {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][string] $VendorDirectory,
+        [AllowNull()][AllowEmptyString()][string] $ManifestPath,
+        [AllowNull()][scriptblock] $SignatureReader,
+        [AllowNull()][scriptblock] $HashReader,
+        [string] $Publisher = 'Microsoft Corporation'
+    )
+    $fail = {
+        param($Code, $Detail, $Sha, $InVendor)
+        return [pscustomobject]@{ Ok = $false; Code = $Code; Detail = (ConvertTo-RiseAscii -Text $Detail -MaxLength 160); Sha256 = $Sha; InVendor = $InVendor }
+    }
+    $full = ''
+    $inVendor = $false
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        $vendorFull = [System.IO.Path]::GetFullPath($VendorDirectory).TrimEnd('\') + '\'
+        $inVendor = $full.StartsWith($vendorFull, [System.StringComparison]::OrdinalIgnoreCase)
+    }
+    catch {
+        return (& $fail 'msi-unreadable' 'het pad is ongeldig' '' $false)
+    }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return (& $fail 'msi-unreadable' 'het bestand ontbreekt' '' $inVendor) }
+    $name = [System.IO.Path]::GetFileName($full)
+    $sha = ''
+    try {
+        if ($null -eq $HashReader) { $sha = [string] (Get-FileHash -LiteralPath $full -Algorithm SHA256 -ErrorAction Stop).Hash }
+        else { $sha = [string] (& $HashReader $full) }
+        $sha = $sha.ToLowerInvariant()
+    }
+    catch {
+        return (& $fail 'msi-unreadable' 'de SHA-256 is niet te berekenen' '' $inVendor)
+    }
+    if ($inVendor) {
+        $expected = Get-RiseManifestHash -FileName $name -Path $ManifestPath
+        if ($null -eq $expected) { return (& $fail 'msi-not-in-manifest' ($name + ' staat niet (eenduidig) in policy\manifest.json') $sha $true) }
+        if ($expected -cne $sha) { return (& $fail 'msi-hash-mismatch' ($name + ': de SHA-256 is niet die van de build (' + $sha.Substring(0, [Math]::Min(12, $sha.Length)) + ' tegen ' + $expected.Substring(0, 12) + ')') $sha $true) }
+    }
+    $signature = $null
+    try {
+        if ($null -eq $SignatureReader) { $signature = Get-RiseFileSignature -Path $full }
+        else { $signature = & $SignatureReader $full }
+    }
+    catch {
+        return (& $fail 'msi-unreadable' ('de handtekening is niet te lezen: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 100)) $sha $inVendor)
+    }
+    $status = ''
+    $subject = ''
+    $message = ''
+    if ($null -ne $signature) {
+        $status = [string] (Get-RiseAnyProperty $signature @('Status'))
+        $subject = [string] (Get-RiseAnyProperty $signature @('Subject'))
+        $message = [string] (Get-RiseAnyProperty $signature @('Message'))
+    }
+    if ($status -cne 'Valid') { return (& $fail 'msi-signature-invalid' ($name + ': de handtekening geeft Status ' + $status + $(if ($message) { ' (' + (ConvertTo-RiseAscii -Text $message -MaxLength 80) + ')' } else { '' })) $sha $inVendor) }
+    $commonNames = @(Get-RiseCertificateCommonName -Subject $subject)
+    if ($commonNames.Count -ne 1 -or $commonNames[0] -cne $Publisher) {
+        return (& $fail 'msi-publisher-mismatch' ($name + ': de uitgever is ' + (ConvertTo-RiseAscii -Text ($commonNames -join ' | ') -MaxLength 60) + ', verwacht ' + $Publisher) $sha $inVendor)
+    }
+    return [pscustomobject]@{ Ok = $true; Code = 'ok'; Detail = ($name + ': handtekening Valid, ' + $Publisher); Sha256 = $sha; InVendor = $inVendor }
+}
+
 function Get-RiseInstalledProductNames {
     [CmdletBinding()]
     param()

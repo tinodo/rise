@@ -45,6 +45,7 @@ C:\RISE\                         SYSTEM en beheerders schrijven; gebruikers leze
     gpo\machine\Registry.pol     beleid voor de computer
     gpo\nonadmin\Registry.pol    beleid voor de laag niet-beheerders (S-1-5-32-545)
   packs\<pack>\pack.json         kopie van de beschrijving van een geïnstalleerd pakket
+  vendor\                        de MSI's van de AVD-agent en de boot loader (build-stap vendor); register-host.ps1 controleert ze
   state\                         alleen SYSTEM schrijft
     profile.json                 het toegepaste profiel
     first-boot.json              stappen en uitkomst van de eerste start
