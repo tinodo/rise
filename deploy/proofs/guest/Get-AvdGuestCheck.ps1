@@ -643,9 +643,11 @@ catch {
 }
 Write-Fact -Name 'fwaudit' -Value $audit
 
-# How the boot loader starts, and what the log says since the start of this boot about the agent
-# (3703: gateway address not reachable, 3019: web socket addresses not reachable, 3277: broker or
-# registration error) and about service start timeouts of the boot loader.
+# How the boot loader starts, and what the log says since the start of this boot about the agent: the number of events
+# with a number that Microsoft names for network and registration problems (3703: gateway address not reachable, 3019: web
+# socket addresses not reachable, 3277: broker or registration error). Measured: in these VMs 3019 is also the message
+# 'Connected to broker. WebSocket State: Open' of a healthy agent, so a count of 3019 alone says nothing about a problem.
+# Also the service start timeouts of the boot loader.
 $bootStart = 'unknown'
 try {
     $loader = Get-CimInstance -ClassName Win32_Service -Filter "Name='RDAgentBootLoader'" -ErrorAction Stop

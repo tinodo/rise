@@ -1111,9 +1111,9 @@ function Format-ProofAvdLines {
                     $parts.Add("boot loader start: $($guest['bootstart'])")
                 }
                 foreach ($pair in @(
-                    @('evgateway', 'adres van de gateway onbereikbaar (3703)'),
-                    @('evsocket', 'adressen voor de websocket onbereikbaar (3019)'),
-                    @('evbroker', 'fout bij broker of registratie (3277)'))) {
+                    @('evgateway', 'gebeurtenis 3703 van de agent (volgens Microsoft: adres van de gateway onbereikbaar)'),
+                    @('evsocket', 'gebeurtenis 3019 van de agent (in deze VM''s meestal de melding Connected to broker, WebSocket State Open; volgens Microsoft ook: adressen voor de websocket onbereikbaar)'),
+                    @('evbroker', 'gebeurtenis 3277 van de agent (volgens Microsoft: fout bij de broker of de registratie)'))) {
                     if ($guest.Contains($pair[0]) -and $guest[$pair[0]] -notin @('0', 'unknown')) {
                         $parts.Add("agentmelding sinds het opstarten: $($pair[1]), $($guest[$pair[0]])x")
                     }
@@ -1194,13 +1194,14 @@ function Format-ProofAvdLines {
     $eventHosts = @($hosts | Where-Object { $null -ne (Get-ProofValue -InputObject $_ -Name 'AgentEvents') })
     if ($eventHosts.Count -gt 0) {
         $lines.Add(
-            'Wat de agent, de installatie en de beveiliging in de VM sinds het opstarten opschreven, van een host die niet door de keten kwam ' +
+            'Wat de agent, de installatie en de beveiliging in de VM sinds het opstarten opschreven, per host; bij een host die door de keten kwam is het de vergelijking voor een host die dat niet deed ' +
             '(per regel: eerste en laatste keer in seconden ten opzichte van het opstarten, aantal, niveau, bron en nummer van de gebeurtenis, en het begin van de tekst; ' +
             'identificaties, mailadressen, privéadressen en lange reeksen tekens zijn weggelaten):')
         $lines.Add('')
         foreach ($item in $eventHosts) {
             $events = Get-ProofValue -InputObject $item -Name 'AgentEvents'
-            $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $(Get-ProofValue -InputObject $events -Name 'Header' -Default '-').")
+            $outcome = $(if ((Get-ProofValue -InputObject $item -Name 'Stage' -Default '') -eq 'drained') { 'door de keten gekomen' } else { 'niet door de keten gekomen' })
+            $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-') ($outcome): $(Get-ProofValue -InputObject $events -Name 'Header' -Default '-').")
             $lines.Add('')
             $lines.Add('```text')
             foreach ($row in @(Get-ProofValue -InputObject $events -Name 'Rows' -Default @())) {
@@ -1235,8 +1236,8 @@ function Format-ProofAvdLines {
     $recoveryHosts = @($hosts | Where-Object { $null -ne (Get-ProofValue -InputObject $_ -Name 'Recovery') })
     if ($recoveryHosts.Count -gt 0) {
         $lines.Add(
-            'Herstelproef voor een host zonder hartslag na de herstart (een meting, geen onderdeel van het oordeel): eerst de dienst van de boot loader ' +
-            'herstarten en, komt er dan geen hartslag, de VM nog een keer herstarten:')
+            'Herstelproef voor een host die na de herstart geen hartslag geeft of een mislukte controle van vóór de herstart houdt (een meting, geen onderdeel van het oordeel): eerst de dienst van de boot loader ' +
+            'herstarten en, is de host dan niet weer Available zonder mislukte controle, de VM nog een keer herstarten:')
         $lines.Add('')
         foreach ($item in $recoveryHosts) {
             $recovery = Get-ProofValue -InputObject $item -Name 'Recovery'

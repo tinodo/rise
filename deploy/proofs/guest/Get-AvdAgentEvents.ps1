@@ -1,8 +1,9 @@
 # Runs inside a Windows 11 VM, as SYSTEM, through a managed Run Command of proof P-16, on its own (one Run Command per VM,
-# deleted afterwards), and only for a host that did not get through the chain. It answers one question: what did the AVD
-# agent, its boot loader, the Windows Installer, the Service Control Manager, AppLocker and Code Integrity write down since
-# this boot, and which of the agent programs run. Without this a host that is Available but sends no heartbeat after a
-# restart cannot be told from a host whose agent is stuck, whose update was interrupted or whose installer was blocked.
+# deleted afterwards), for a host that did not get through the chain and, as the comparison, for a host that did. It answers
+# one question: what did the AVD agent, its boot loader, the Windows Installer, the Service Control Manager, AppLocker and Code
+# Integrity write down since this boot, and which of the agent programs run. Without this a host that is Available but sends
+# no heartbeat after a restart cannot be told from a host whose agent is stuck, whose update was interrupted or whose
+# installer was blocked.
 #
 # Cmdlets and casts only, so that the script also runs in Constrained Language Mode: no method calls, no types, no files.
 # The output is a list of short lines of a fixed shape (the pipeline drops every other line):
@@ -10,6 +11,8 @@
 #   g <first> <last> <count> <level E|W|I|O> <source w|b|m|s|a|c> <id> <text>     (seconds after the boot; a minus sign: before it)
 #   p <program> <count> <seconds after the boot of the oldest one>
 #   n <applocker-exe|applocker-msi|ci-block> <count of the events that mean: would be, or was, blocked; -1: log not readable>
+#   u <count, -1: log not readable>                  every 3701 of the agent (the URLs that it can reach) of the whole log
+#   v <seconds after the boot; a minus sign: before it>     the moment of each of them
 # Every text is masked (identifiers, mail addresses, private addresses, long strings) and cut at 80 characters before it
 # leaves the VM. The script never reads the registration token.
 $ErrorActionPreference = 'Continue'
@@ -176,4 +179,28 @@ foreach ($program in @('RDAgent.exe', 'RDAgentBootLoader.exe', 'msiexec.exe')) {
 Write-Output ('n applocker-exe ' + [string] $blockedExe)
 Write-Output ('n applocker-msi ' + [string] $blockedMsi)
 Write-Output ('n ci-block ' + [string] $blockedCi)
+
+# Every 3701 of the agent (the report of the URLs that it can reach) of the whole log, in seconds after this boot (a minus sign:
+# before it): the time between two of them on a healthy host is how often the agent repeats the check that the AVD service
+# turns into the health check UrlsAccessibleCheck.
+$urlChecks = @()
+$urlReadable = $true
+try {
+    $urlChecks = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'WVD-Agent'; Id = 3701 } -MaxEvents 50 -ErrorAction Stop | Sort-Object -Property TimeCreated)
+}
+catch {
+    $urlChecks = @()
+    if (([string] $_.Exception.Message) -notmatch 'No events were found') {
+        $urlReadable = $false
+    }
+}
+if ($urlReadable) {
+    Write-Output ('u ' + [string] $urlChecks.Count)
+    foreach ($record in @($urlChecks | Select-Object -First 12)) {
+        Write-Output ('v ' + [string] ([int] (($record.TimeCreated - $reference).TotalSeconds)))
+    }
+}
+else {
+    Write-Output 'u -1'
+}
 exit 0
