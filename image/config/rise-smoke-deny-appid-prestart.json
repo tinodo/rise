@@ -30,7 +30,7 @@
       "resourceGroup": "rg-rise-gallery-primary",
       "location": "westeurope",
       "targetRegions": [
-        { "name": "westeurope", "replicaCount": 1 }
+        { "name": "westeurope", "replicaCount": 3 }
       ]
     }
   ],
