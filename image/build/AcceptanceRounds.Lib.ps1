@@ -154,7 +154,7 @@ function ConvertFrom-AcceptanceAttemptText {
         [string] $Format = 'compact'
     )
 
-    $head = [regex]::Match([string] $Text, '^(?<id>[a-z0-9][a-z0-9-]*) (?<rest>.+)$')
+    $head = [regex]::Match([string] $Text, '^(?<id>[a-z0-9][a-z0-9/._-]*) (?<rest>.+)$')
     if (-not $head.Success) { return $null }
     $id = $head.Groups['id'].Value
     if ($id -ceq 'canary') { return $null }
@@ -199,7 +199,7 @@ function ConvertFrom-AcceptanceOldAttemptText {
         [object] $Time = $null
     )
 
-    $pattern = '^(?<id>[a-z0-9][a-z0-9-]*): (?<outcome>blocked|allowed|absent|error) \(resultaat van het proces (?<r>[^,]*), start (?<s>[^,]*), events (?<e>[0-9,]*), firewall (?<fw>[^,]*), gevolg (?<fx>[^,)]*)(?:, schrijfstap: resultaat van het proces (?<pr>[^,]*), bestand (?<pf>[^,]*), stap (?<ps>[^,)]*))?\)$'
+    $pattern = '^(?<id>[a-z0-9][a-z0-9/._-]*): (?<outcome>blocked|allowed|absent|error) \(resultaat van het proces (?<r>[^,]*), start (?<s>[^,]*), events (?<e>[0-9,]*), firewall (?<fw>[^,]*), gevolg (?<fx>[^,)]*)(?:, schrijfstap: resultaat van het proces (?<pr>[^,]*), bestand (?<pf>[^,]*), stap (?<ps>[^,)]*))?\)$'
     $match = [regex]::Match([string] $Text, $pattern)
     if (-not $match.Success) { return $null }
     $start = $match.Groups['s'].Value.Trim()
@@ -379,9 +379,11 @@ function Get-AcceptanceRoundRow {
         if ($null -ne $Result) { if ($observed.ContainsKey($id)) { $deviates = ($unexpected -contains $id) } }
         elseif ($source -and $expect -ne '?') { $deviates = ($seen -ne $expect -and -not ($seen -eq 'absent' -and $expect -eq 'blocked')) }
         $hasLine = ($null -ne $record)
+        $reading = Get-LayersEventReading -Events $(if ($hasLine) { $record.Events } else { '' }) -Firewall $(if ($hasLine) { $record.Firewall } else { '' })
+        $kind = $(if ($null -ne $planned) { [string] $planned.Kind } elseif ($id.StartsWith('inf-', [StringComparison]::Ordinal)) { 'info' } elseif ($id.Contains('/')) { 'lid van ' + $id.Substring(0, $id.IndexOf('/')) } else { '?' })
         $row = [pscustomobject]@{
             Id = $id
-            Kind = $(if ($null -ne $planned) { [string] $planned.Kind } elseif ($id.StartsWith('inf-', [StringComparison]::Ordinal)) { 'info' } else { '?' })
+            Kind = $kind
             Expect = $expect
             Seen = $seen
             SeenSource = $source
@@ -403,11 +405,51 @@ function Get-AcceptanceRoundRow {
             HasLog = $hasLine
             InPlan = ($null -ne $planned)
             Deviates = $deviates
-            Reading = (Get-LayersEventReading -Events $(if ($hasLine) { $record.Events } else { '' }) -Firewall $(if ($hasLine) { $record.Firewall } else { '' }))
+            Reading = $reading
+            LayerDeviation = $(if ($hasLine -and $seen -ne 'absent') { Get-RoundLayerDeviation -Layers @($record.Layers) -Reading $reading -Firewall $record.Firewall } else { '' })
         }
         $rows.Add($row)
     }
     return [pscustomobject]@{ Rows = @($rows); Info = @($info); LogOk = $logOk; LogFormat = $(if ($logOk) { [string] (Get-OptionalProperty -InputObject $Log -Name 'Format' -Default '') } else { '' }); HasResult = ($observed.Count -gt 0) }
+}
+
+# Wijkt de laag die de events van een poging noemen af van de lagen die de poging horen te blokkeren (L in het logboek van acceptance.ps1)? Alleen voor de lagen waarvan een event te verwachten is: applocker
+# (8003, 8004, 8006 of 8007), deny-base en allow-list (3076 of 3077) en firewall (5157 of een firewalloordeel). De lagen user-policy, os, right en edge hebben geen event. Events van een laag die L niet noemt (Defender
+# 1121 of 1122, of App Control of AppLocker zonder dat L die laag noemt) worden ook gemeld: ze zeggen dat een andere laag de poging zag of blokkeerde dan de bedoelde. Leeg als er niets afwijkt of L leeg is.
+function Get-RoundLayerDeviation {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [string[]] $Layers = @(),
+
+        [Parameter(Mandatory)]
+        [object] $Reading,
+
+        [AllowNull()]
+        [string] $Firewall = ''
+    )
+
+    $expected = @($Layers | Where-Object { $_ })
+    if ($expected.Count -eq 0) { return '' }
+    $categories = @($Reading.Categories)
+    $appLocker = ($categories -contains 'applocker-block') -or ($categories -contains 'applocker-audit')
+    $appControl = ($categories -contains 'appcontrol-block') -or ($categories -contains 'appcontrol-audit')
+    $firewallSeen = ($categories -contains 'firewall') -or ($Firewall -and $Firewall -ne '-')
+    $missing = [System.Collections.Generic.List[string]]::new()
+    if ($expected -contains 'applocker' -and -not $appLocker) { $missing.Add('applocker') }
+    if ($expected -contains 'deny-base' -and -not $appControl) { $missing.Add('deny-base') }
+    if ($expected -contains 'allow-list' -and -not $appControl) { $missing.Add('allow-list') }
+    if ($expected -contains 'firewall' -and -not $firewallSeen) { $missing.Add('firewall') }
+    $extra = [System.Collections.Generic.List[string]]::new()
+    if ($categories -contains 'defender') { $extra.Add('Defender') }
+    if ($appControl -and $expected -notcontains 'deny-base' -and $expected -notcontains 'allow-list') { $extra.Add('App Control') }
+    if ($appLocker -and $expected -notcontains 'applocker') { $extra.Add('AppLocker') }
+    if ($categories -contains 'firewall' -and $expected -notcontains 'firewall') { $extra.Add('firewall') }
+    $notes = [System.Collections.Generic.List[string]]::new()
+    if ($missing.Count -gt 0) { $notes.Add("L noemt $($missing -join '+') maar de events hebben daar geen blokkade of audit van") }
+    if ($extra.Count -gt 0) { $notes.Add("de events noemen ook $($extra -join ', '), dat L niet noemt") }
+    return ($notes -join '; ')
 }
 
 # De overige cellen van een rij: de lagen die horen te blokkeren, de regel van het event, de statische regel, het firewalloordeel, het gevolg, de schrijfstap en de waarneming.
@@ -421,7 +463,6 @@ function Get-RoundRowRemark {
     )
 
     $items = [System.Collections.Generic.List[string]]::new()
-    if (@($Row.Layers).Count -gt 0) { $items.Add("hoort te blokkeren: $(@($Row.Layers) -join '+')") }
     if ($Row.Rule) { $items.Add("regel van het event: $($Row.Rule)") }
     if ($Row.StaticRule) { $items.Add("statische regel: $($Row.StaticRule)") }
     if ($Row.Firewall -and $Row.Firewall -ne '-') { $items.Add("firewall $($Row.Firewall)") }
@@ -481,31 +522,40 @@ function Get-AcceptanceRoundSection {
         $lines.Add('- acceptance.log heeft regels in meer dan een formaat (oud, compact en met [ATT]); wat een formaat niet kent, staat leeg.')
     }
     $lines.Add('')
-    $lines.Add('| Id | Soort | Verwacht | Waargenomen | Afsluitcode | Start | Events | Statisch (AppLocker) | Laag volgens de events (afgeleid) | Overig |')
-    $lines.Add('|---|---|---|---|---|---|---|---|---|---|')
+    $lines.Add('| Id | Soort | Verwacht | Waargenomen | L (hoort te blokkeren) | Afsluitcode | Start | Events | Statisch (AppLocker) | Laag volgens de events (afgeleid) | Overig |')
+    $lines.Add('|---|---|---|---|---|---|---|---|---|---|---|')
     $shown = 0
     foreach ($row in $Table.Rows) {
         if ($shown -ge $script:RoundMaxRows) { break }
         $shown++
         $seen = $(if ($row.Deviates -eq $true) { "**$($row.Seen)**" } else { $row.Seen })
         $layer = $(if ($row.HasLog) { $row.Reading.Text } else { 'niet te zeggen' })
+        $layerDeviation = [string] (Get-OptionalProperty -InputObject $row -Name 'LayerDeviation' -Default '')
+        if ($layerDeviation) { $layer = "$layer; **AFWIJKING van L: $layerDeviation**" }
+        $layers = $(if (@($row.Layers).Count -gt 0) { @($row.Layers) -join '+' } else { '-' })
         $remark = Get-RoundRowRemark -Row $row -LogOk $Table.LogOk
-        $lines.Add("| $(ConvertTo-RoundCell $row.Id 40) | $(ConvertTo-RoundCell $row.Kind 20) | $(ConvertTo-RoundCell $row.Expect 20) | $(ConvertTo-RoundCell $seen 30) | $(ConvertTo-RoundCell $row.Exit 24) | $(ConvertTo-RoundCell $row.Start 30) | $(ConvertTo-RoundCell $row.Events 40) | $(ConvertTo-RoundCell $row.Static 16) | $(ConvertTo-RoundCell $layer 120) | $(ConvertTo-RoundCell $remark 240) |")
+        $lines.Add("| $(ConvertTo-RoundCell $row.Id 40) | $(ConvertTo-RoundCell $row.Kind 24) | $(ConvertTo-RoundCell $row.Expect 20) | $(ConvertTo-RoundCell $seen 30) | $(ConvertTo-RoundCell $layers 50) | $(ConvertTo-RoundCell $row.Exit 24) | $(ConvertTo-RoundCell $row.Start 30) | $(ConvertTo-RoundCell $row.Events 40) | $(ConvertTo-RoundCell $row.Static 16) | $(ConvertTo-RoundCell $layer 260) | $(ConvertTo-RoundCell $remark 240) |")
     }
     if ($Table.Rows.Count -gt $shown) { $lines.Add("- Nog $($Table.Rows.Count - $shown) pogingen zijn niet getoond.") }
     $lines.Add('')
+    # Een regel van een lid van een groep (ctl-apps/<app>) is een aanvulling op de regel van de groep: ze telt niet mee in de aantallen.
+    $countable = @($Table.Rows | Where-Object { -not ([string] $_.Kind).StartsWith('lid van ', [StringComparison]::Ordinal) })
     $counts = [ordered]@{ blocked = 0; allowed = 0; absent = 0; error = 0; other = 0 }
-    foreach ($row in $Table.Rows) {
+    foreach ($row in $countable) {
         $key = $(if ($counts.Contains($row.Seen)) { $row.Seen } else { 'other' })
         $counts[$key]++
     }
-    $deviating = @($Table.Rows | Where-Object { $_.Deviates -eq $true })
+    $deviating = @($countable | Where-Object { $_.Deviates -eq $true })
     $lines.Add("- Waargenomen in de ${Label}: geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error)$(if ($counts.other -gt 0) { ", niet gelezen $($counts.other)" } else { '' }); afwijkend van de verwachting: $($deviating.Count)$(if ($deviating.Count -gt 0) { " ($((@($deviating | ForEach-Object { $_.Id }) -join ', ')))" } else { '' }).")
-    $errorRows = @($Table.Rows | Where-Object { $_.Seen -eq 'error' })
+    $layerDeviating = @($countable | Where-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'LayerDeviation' -Default '') })
+    if ($Table.LogOk) {
+        $lines.Add("- L is de lijst met lagen die de poging volgens acceptance.ps1 horen te blokkeren (applocker, deny-base, allow-list, user-policy, os, firewall, right, edge). De laag volgens de events is AFGELEID van de event-ID's van de regel van de poging zelf (8004 en 8007 AppLocker blokkeerde, 8003 en 8006 AppLocker audit, 3077 App Control blokkeerde, 3076 App Control audit, 1121 Defender blokkeerde (ASR), 5157 firewall, 8002 en 8005 AppLocker stond het toe); een laag zonder event (user-policy, os, right, edge) valt buiten de vergelijking. Afwijking tussen L en de laag volgens de events: $($layerDeviating.Count) pogingen$(if ($layerDeviating.Count -gt 0) { " ($((@($layerDeviating | ForEach-Object { $_.Id }) -join ', ')))" } else { '' }). Een afwijking zegt dat een andere laag de poging zag of blokkeerde dan de bedoelde, of dat de bedoelde laag er geen event van heeft; ze verandert niets aan de uitkomst van de test.")
+    }
+    $errorRows = @($countable | Where-Object { $_.Seen -eq 'error' })
     if ($errorRows.Count -gt 0) {
         $lines.Add("- Niet te beoordelen (error): $($errorRows.Count) pogingen ($((@($errorRows | ForEach-Object { $_.Id }) -join ', '))). Volgens acceptance.ps1 volgt een uitkomst alleen uit bewijs dat bij de poging hoort en is het zonder bewijs error: die pogingen tellen niet als toegestaan. De kolom Overig en het logboek tonen wat de VM per poging noteerde.")
     }
-    $open = @($Table.Rows | Where-Object { $_.Expect -eq 'blocked' -and $_.Seen -eq 'allowed' })
+    $open = @($countable | Where-Object { $_.Expect -eq 'blocked' -and $_.Seen -eq 'allowed' })
     if ($Table.LogOk -and $open.Count -gt 0) {
         $with = { param($category) @($open | Where-Object { $_.HasLog -and $_.Reading.Categories -contains $category }).Count }
         $nothing = @($open | Where-Object { $_.HasLog -and $_.Reading.Categories -contains 'none' }).Count
@@ -551,7 +601,7 @@ function Get-AcceptanceRoundContext {
     $shown = 0
     $skipped = 0
     foreach ($entry in @($Log.Context)) {
-        $notable = ($entry.Level -in @('WARN', 'ERROR')) -or ($entry.Text -match '^(de launcher|tijdelijke gebruiker|eerste proces|token van de student|rechten van de student|AppLocker-beleid|opruimen|diagnose in het resultaat)')
+        $notable = ($entry.Level -in @('WARN', 'ERROR')) -or ($entry.Text -match '^(de launcher|tijdelijke gebruiker|eerste proces|token van de student|rechten van de student|AppLocker-beleid|App Control:|acl |opruimen|diagnose in het resultaat)')
         if (-not $notable) { continue }
         if ($shown -ge $Maximum) { $skipped++; continue }
         $shown++

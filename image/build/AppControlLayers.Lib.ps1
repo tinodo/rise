@@ -388,16 +388,22 @@ function Get-LayersEventReading {
     $ids = @(Get-LayersEventId -Events $Events)
     $parts = [System.Collections.Generic.List[string]]::new()
     $categories = [System.Collections.Generic.List[string]]::new()
+    # Dezelfde ID meer dan een keer (bijvoorbeeld vier keer 3076 voor een proces dat vier bestanden laadt) staat een keer, met het aantal.
+    $counts = [ordered]@{}
     foreach ($id in $ids) {
+        if ($counts.Contains($id)) { $counts[$id]++ } else { $counts[$id] = 1 }
+    }
+    foreach ($id in @($counts.Keys)) {
+        $suffix = $(if ($counts[$id] -gt 1) { ", $($counts[$id])x" } else { '' })
         if ($script:LayersEventMap.ContainsKey($id)) {
             $entry = $script:LayersEventMap[$id]
-            $parts.Add("$($entry[0]) $($entry[1]) ($id)")
+            $parts.Add("$($entry[0]) $($entry[1]) ($id$suffix)")
             $category = switch ($entry[0]) { 'AppLocker' { 'applocker' } 'App Control' { 'appcontrol' } 'Defender' { 'defender' } default { 'firewall' } }
             if ($category -in 'applocker', 'appcontrol') { $category = $category + $(if ($entry[1] -eq 'blokkeerde') { '-block' } elseif ($entry[1] -eq 'stond het toe') { '-allow' } else { '-audit' }) }
             if (-not $categories.Contains($category)) { $categories.Add($category) }
         }
         else {
-            $parts.Add("overig event $id")
+            $parts.Add("overig event $id$suffix")
             if (-not $categories.Contains('other')) { $categories.Add('other') }
         }
     }
@@ -464,7 +470,7 @@ function Get-LayersAttemptSection {
     )
 
     $late = Get-LayersLateRound -Layers $Layers -Acceptance $Acceptance
-    $source = 'Bron: de waarneming (kolom Waargenomen) komt uit het resultaat van de aanvalstest; soort en verwachting uit het plan van acceptance.ps1 (zonder -Apply) op de VM; afsluitcode, start, events, statisch oordeel, firewalloordeel, gevolg en waarneming uit C:\RISE\logs\acceptance.log (een regel per poging, in de volgorde waarin de processen draaiden). Een poging die absent is, wordt niet uitgevoerd.'
+    $source = 'Bron: de waarneming (kolom Waargenomen) komt uit het resultaat van de aanvalstest; soort en verwachting uit het plan van acceptance.ps1 (zonder -Apply) op de VM; L (de lagen die de poging horen te blokkeren), afsluitcode, start, events, statisch oordeel, firewalloordeel, gevolg en waarneming uit C:\RISE\logs\acceptance.log (een regel per poging, in de volgorde waarin de processen draaiden). Een poging die absent is, wordt niet uitgevoerd.'
     return @(Get-AcceptanceRoundSection -Title '##### De pogingen van de aanvalstest (de late ronde: de uitkomst van de test)' -Label 'late ronde' -Table $late.Table -Source $source -LogDetail $late.LogDetail)
 }
 
