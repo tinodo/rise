@@ -61,6 +61,7 @@ try {
         $code = (($text -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '//*' }) -join "`n"
         Assert-True ($code -notmatch '(?i)WebBrowser|WebView|WebClient|HttpClient|HttpWebRequest|Assembly\.(Load|LoadFrom|LoadFile)|LoadLibrary|cmd\.exe|powershell') 'geen browser, geen netwerk, geen assembly laden, geen scripthost'
         Assert-True ($text -notmatch '(?i)UseShellExecute\s*=\s*true') 'UseShellExecute is nooit true'
+        Assert-True ($text -match '(?s)if \(!result\.Ok\)\s*\{[^}]*if \(Environment\.UserInteractive\)\s*\{\s*MessageBox\.Show\(') 'de melding over een ongeldig profiel is alleen in een interactieve sessie (anders geeft MessageBox een uitzondering en crasht de shell in sessie 0)'
         Assert-Equal 1 ([regex]::Matches($text, 'Process\.Start\(').Count) 'een plek waar een programma start'
         Assert-True ($text -match 'new ProcessStartInfo\(app\.FullPath\)') 'het pad komt uit het pakket'
         Assert-True ($text -match 'info\.Arguments = JoinArguments\(app\.Arguments\)') 'de argumenten komen uit het pakket'
@@ -324,7 +325,21 @@ try {
             @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantId":null}'; Valid = $false },
             @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantId":5}'; Valid = $false },
             @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"tenantid":"00000000-0000-0000-0000-000000000001"}'; Valid = $false },
-            @{ Json = ('{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/' + ('a' * 2030) + '"}'); Valid = $false }
+            @{ Json = ('{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/' + ('a' * 2030) + '"}'); Valid = $false },
+            # Het profielveld accessibility (een plafond zonder accessibility: aanzetten mag niet, uitzetten en leeg mogen wel).
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{}}'; Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"magnifier":false,"osk":false,"narrator":false}}'; Valid = $true },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"magnifier":true}}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"utilman":false}}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"sethc":true}}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"Osk":false}}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"osk":"yes"}}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"osk":1}}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"osk":null}}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":["osk"]}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":"osk"}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":null}'; Valid = $false },
+            @{ Json = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"Accessibility":{"osk":false}}'; Valid = $false }
         )
         $root = New-ShellRoot
         foreach ($case in $cases) {
@@ -334,6 +349,49 @@ try {
             Assert-Equal $case.Valid $moduleVerdict ('Test-RiseProfile: ' + $case.Json)
             Assert-Equal $case.Valid $shellVerdict ('RiseShell.exe --validate: ' + $case.Json)
         }
+    }
+
+    # Het plafond (policy\ceiling.json) heeft sinds Build-Policy het veld accessibility schrijft een eigenschap die de shell eerst niet kende: elke start gaf dan ceiling-invalid, ook voor een profiel
+    # zonder accessibility. De shell en Test-RiseProfile geven hier hetzelfde oordeel, met de uitkomst per plafond en per profiel.
+    Invoke-ImageTest -Name 'Shell en Test-RiseProfile geven hetzelfde oordeel over een plafond met accessibility en over een profiel dat hulpmiddelen aanzet' -Action {
+        $packs = '"packs":[{"name":"rise-testapp","apps":["rise-testapp"]},{"name":"rise-matlab","apps":["matlab","matlab-doc"]}],"sites":["exam.example.nl","docs.example.nl"]'
+        $plain = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"]}'
+        $cases = @(
+            @{ Name = 'plafond met drie hulpmiddelen, profiel zonder accessibility'; Accessibility = '["magnifier","narrator","osk"]'; Profile = $plain; Valid = $true },
+            @{ Name = 'plafond met een lege lijst, profiel zonder accessibility'; Accessibility = '[]'; Profile = $plain; Valid = $true },
+            @{ Name = 'profiel zet magnifier aan en het plafond noemt het'; Accessibility = '["magnifier"]'; Profile = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"magnifier":true}}'; Valid = $true },
+            @{ Name = 'profiel zet alles aan en het plafond noemt alles'; Accessibility = '["magnifier","narrator","osk"]'; Profile = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"osk":true,"magnifier":true,"narrator":true}}'; Valid = $true },
+            @{ Name = 'profiel zet een hulpmiddel uit dat het plafond niet noemt'; Accessibility = '["magnifier"]'; Profile = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"magnifier":true,"osk":false}}'; Valid = $true },
+            @{ Name = 'profiel zet osk aan maar het plafond noemt alleen magnifier'; Accessibility = '["magnifier"]'; Profile = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"osk":true}}'; Valid = $false },
+            @{ Name = 'profiel zet narrator aan, plafond met een lege lijst'; Accessibility = '[]'; Profile = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"narrator":true}}'; Valid = $false },
+            @{ Name = 'plafond noemt utilman'; Accessibility = '["utilman"]'; Profile = $plain; Valid = $false },
+            @{ Name = 'plafond noemt sethc'; Accessibility = '["osk","sethc"]'; Profile = $plain; Valid = $false },
+            @{ Name = 'plafond met een dubbel hulpmiddel'; Accessibility = '["osk","osk"]'; Profile = $plain; Valid = $false },
+            @{ Name = 'plafond met vier hulpmiddelen'; Accessibility = '["magnifier","narrator","osk","osk"]'; Profile = $plain; Valid = $false },
+            @{ Name = 'plafond met een hoofdletter'; Accessibility = '["Osk"]'; Profile = $plain; Valid = $false },
+            @{ Name = 'plafond met een tekst in plaats van een lijst'; Accessibility = '"osk"'; Profile = $plain; Valid = $false },
+            @{ Name = 'plafond met een object in plaats van een lijst'; Accessibility = '{"osk":true}'; Profile = $plain; Valid = $false },
+            @{ Name = 'plafond met null'; Accessibility = 'null'; Profile = $plain; Valid = $false },
+            @{ Name = 'plafond met een getal in de lijst'; Accessibility = '[1]'; Profile = $plain; Valid = $false }
+        )
+        $root = New-ShellRoot
+        foreach ($case in $cases) {
+            $ceilingJson = '{"schemaVersion":1,' + $packs + ',"accessibility":' + $case.Accessibility + '}'
+            Set-RootFile $root 'policy\ceiling.json' $ceilingJson
+            Set-RootFile $root 'state\profile.json' $case.Profile
+            $shellVerdict = (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).ExitCode -eq 0
+            $moduleVerdict = [bool] (Test-RiseProfile -Profile ($case.Profile | ConvertFrom-Json) -Ceiling ($ceilingJson | ConvertFrom-Json)).Valid
+            Assert-Equal $case.Valid $moduleVerdict ('Test-RiseProfile: ' + $case.Name + ': ' + $ceilingJson)
+            Assert-Equal $case.Valid $shellVerdict ('RiseShell.exe --validate: ' + $case.Name + ': ' + $ceilingJson)
+        }
+        # De redenen van de shell voor de twee gevallen die het meest voorkomen.
+        Set-RootFile $root 'policy\ceiling.json' ('{"schemaVersion":1,' + $packs + ',"accessibility":["magnifier"]}')
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"osk":true,"utilman":true,"narrator":"ja"}}'
+        Assert-Equal 'FAIL accessibility-unknown,accessibility-value' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'een onbekend hulpmiddel en een waarde die geen boolean is'
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"osk":true}}'
+        Assert-Equal 'FAIL accessibility-outside-ceiling' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'aanzetten buiten het plafond'
+        Set-RootFile $root 'policy\ceiling.json' ('{"schemaVersion":1,' + $packs + ',"accessibility":["utilman"]}')
+        Assert-Equal 'FAIL ceiling-invalid' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'utilman in het plafond'
     }
 }
 finally {
