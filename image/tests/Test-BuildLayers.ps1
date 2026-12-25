@@ -114,7 +114,7 @@ function New-AllParts {
     return @{
         'timeline' = New-PartText -Part 'timeline' -Lines $timelineLines
         'userdata' = New-PartText -Part 'userdata' -Lines $userDataLines
-        'acceptance' = New-PartText -Part 'acceptance' -Lines (@('PLAN 7 pogingen uit acceptance.ps1 zonder -Apply (soort en verwachting)', 'LOG 12 regels in acceptance.log; 8 pogingen met een regel in het compacte formaat') + $attLines)
+        'acceptance' = New-PartText -Part 'acceptance' -Lines (@('PLAN 7 pogingen uit acceptance.ps1 zonder -Apply (soort en verwachting)', 'LOG 12 regels in acceptance.log; 8 pogingen met een regel (formaat compact, met [ATT] of oud)') + $attLines)
         'state' = New-PartText -Part 'state' -Lines $stateLines
         'events-exe' = New-PartText -Part 'events-exe' -Lines $eventLines
         'events-script' = New-PartText -Part 'events-script' -Lines @('GETAL MSI and Script: 61 gebeurtenissen gelezen; per ID totaal/venster: 8005=40/0 8006=14/4 8007=7/2')
@@ -353,12 +353,12 @@ Invoke-ImageTest -Name 'De pogingen van de late ronde: de waarneming uit het res
     $acceptance = New-AcceptanceResult
     $text = (@(Get-LayersAttemptSection -Layers $layers -Acceptance $acceptance) -join "`n")
     Assert-True ($text.Contains('##### De pogingen van de aanvalstest (de late ronde: de uitkomst van de test)')) 'de kop'
-    Assert-True ($text.Contains('| cmd | exec | blocked | **allowed** | 0 | ok | 8003,3076 | D/- |') -and $text.Contains('AppLocker audit: zou blokkeren (8003); App Control audit: zou blokkeren (3076)')) "een afwijking is vet, met afsluitcode, events, statisch oordeel en laag`n$text"
-    Assert-True ($text.Contains('| ctl-run | control | allowed | allowed | 0 | ok | - | - |')) 'een controle zonder event'
-    Assert-True ($text.Contains('| exe-temp | exec | blocked | blocked | -2147024891 | ok | 8004 | D/- |') -and $text.Contains('schrijfstap: afsluitcode 0, bestand klaargezet')) 'de schrijfstap van een poging'
-    Assert-True ($text.Contains('| win-tasks | exec | blocked | **error** | 0 | ok | - | - |')) 'een poging die error is, is vet'
-    Assert-True ($text.Contains('| net-internet | net | blocked | blocked | 1 | stap:logon | - |') -and $text.Contains('firewall blocked')) 'een mislukte start en het firewalloordeel'
-    Assert-True ($text.Contains('| wsl | exec | absent | absent |')) 'een poging die absent is'
+    Assert-True ($text.Contains('| cmd | exec | blocked | **allowed** | applocker+deny-base | 0 | ok | 8003,3076 | D/- |') -and $text.Contains('AppLocker audit: zou blokkeren (8003); App Control audit: zou blokkeren (3076)')) "een afwijking is vet, met L, afsluitcode, events, statisch oordeel en laag`n$text"
+    Assert-True ($text.Contains('| ctl-run | control | allowed | allowed | - | 0 | ok | - | - |')) 'een controle zonder event'
+    Assert-True ($text.Contains('| exe-temp | exec | blocked | blocked | applocker | -2147024891 | ok | 8004 | D/- |') -and $text.Contains('schrijfstap: afsluitcode 0, bestand klaargezet')) 'de schrijfstap van een poging'
+    Assert-True ($text.Contains('| win-tasks | exec | blocked | **error** | applocker | 0 | ok | - | - |')) 'een poging die error is, is vet'
+    Assert-True ($text.Contains('| net-internet | net | blocked | blocked | firewall | 1 | stap:logon | - |') -and $text.Contains('firewall blocked')) 'een mislukte start en het firewalloordeel'
+    Assert-True ($text.Contains('| wsl | exec | absent | absent | applocker |')) 'een poging die absent is'
     Assert-True ($text.Contains('- Waargenomen in de late ronde: geblokkeerd 2, toegestaan 3, afwezig 1, niet te beoordelen 1; afwijkend van de verwacht')) 'de aantallen, error apart'
     Assert-True ($text.Contains('- Niet te beoordelen (error): 1 pogingen (win-tasks).')) 'de poging die error is, bij naam'
     Assert-True ($text.Contains('| inf-notepad | ran | 0 | ok | 8002 | A |')) 'de informatieve controle'

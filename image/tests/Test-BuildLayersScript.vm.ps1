@@ -374,7 +374,7 @@ Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel acceptance: per poging so
     Assert-Equal 'LAGEN begin acceptance' $run.Output[0] 'de eerste regel is de markering'
     Assert-True ($run.Last -match '^RISE-LAYERS \{"ok":true,"part":"acceptance","plan":7,"log":9,"attempts":7,"limited":false\}$') "de resultaatregel: 7 in het plan, 9 regels in het compacte formaat (7 pogingen, een informatieve controle en vbs), 7 pogingen uit het plan`n$text"
     Assert-True ($text.Contains('PLAN 7 pogingen uit acceptance.ps1 zonder -Apply (soort en verwachting)')) 'het plan is gelezen'
-    Assert-True ($text.Contains("LOG $($logLines.Count) regels in acceptance.log; 9 pogingen met een regel in het compacte formaat")) "het logboek: alleen het aantal regels in het compacte formaat`n$text"
+    Assert-True ($text.Contains("LOG $($logLines.Count) regels in acceptance.log; 9 pogingen met een regel (formaat compact, met [ATT] of oud)")) "het logboek: alleen het aantal regels met een poging`n$text"
     foreach ($line in 'ATT ctl-run|control|allowed', 'ATT cmd|exec|blocked', 'ATT exe-temp|exec|blocked', 'ATT win-tasks|exec|blocked', 'ATT net-internet|net|blocked', 'ATT edge-url|policy|blocked', 'ATT wsl|exec|absent') {
         Assert-True ($text.Contains($line)) "per poging alleen soort en verwachting: $line"
     }
@@ -384,6 +384,21 @@ Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel acceptance: per poging so
     Assert-True ($run.Chars -lt 1500) "de uitvoer is klein ($($run.Chars) tekens)"
     Assert-Equal 1 @($run.Record.Calls | Where-Object { $_ -eq 'PlanLines C:\RISE-test\acceptance.ps1' }).Count 'het plan is een keer gelezen, van het pad van acceptance.ps1'
     Assert-Equal 1 @($run.Record.Calls | Where-Object { $_ -eq 'LogLines C:\RISE-test\acceptance.log' }).Count 'het logboek is een keer gelezen'
+}
+
+Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel acceptance: telt ook de regels met een tijd en [ATT] en die van het oude formaat van het image, en niet de regel van de kanarie' -Action {
+    $lines = @(
+        '2026-12-25T09:55:00Z [INFO] legenda per poging (regel met [ATT]): <id> <uitkomst>/<verwacht> by=<bewust> L=<lagen>'
+        '2026-12-25T09:55:10Z [ATT] cmd blocked/blocked L=applocker r=1260 s=ok e=8004 al=d fx=0 pl=ok'
+        '2026-12-25T09:55:30Z [ATT] inf-notepad r=0 s=ok e=8002 al=A obs=ran'
+        '2026-12-25T09:55:40Z [ATT] canary n=1 blocked sb=42 sa=192 svc=Running s=ok r=1260 t=8004'
+        '2026-12-25T09:56:00Z [INFO] exe-temp: allowed (resultaat van het proces 0, start gelukt, events 8003, firewall , gevolg False)'
+        '2026-12-25T09:56:10Z [INFO] opruimen: True'
+        'wsl absent/blocked L=applocker'
+    )
+    $run = Invoke-Layers -Part 'acceptance' -RecordInit @{ LogLines = $lines }
+    Assert-True ([int] $run.Json.log -eq 4) "vier pogingen met een regel: [ATT], informatieve controle, oud formaat en compact (niet de kanarie, de legenda en de context)`n$($run.Text)"
+    Assert-True ($run.Text.Contains('LOG 7 regels in acceptance.log; 4 pogingen met een regel (formaat compact, met [ATT] of oud)')) 'de regel over het logboek'
 }
 
 Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel acceptance: een bron die faalt breekt niets af, en 35 pogingen passen ruim in een Run Command' -Action {

@@ -19,7 +19,7 @@ Set-StrictMode -Version Latest
 #   - wdac: het logboek Code Integrity (grootte, instelling, aantal records, oudste record: een circulair logboek van 1 MB loopt vol), de tijden van gebeurtenissen 3099 naast de start van WaAppAgent.exe,
 #     UsermodeCodeIntegrityPolicyEnforcementStatus uit Win32_DeviceGuard en de top 10 bestanden van 3076 en 3077 vanaf het venster;
 #   - defender: Get-MpPreference (alleen DisableRealtimeMonitoring en de ASR-regels met hun actie) en de gebeurtenissen 1121 en 1122;
-#   - acceptance-log: het hele logboek van de aanvalstest (C:\RISE\logs\acceptance.log, het compacte formaat: een regel per poging zonder tijd), als kopie op een regel op de VM (de regels met ~NL~ ertussen), met lengte
+#   - acceptance-log: het hele logboek van de aanvalstest (C:\RISE\logs\acceptance.log, in een van de drie formaten van AcceptanceRounds.Lib.ps1), als kopie op een regel op de VM (de regels met ~NL~ ertussen), met lengte
 #     en SHA-256, in stukken van 3000 tekens opgehaald (Receive-VmChunkedText in AcceptanceRun.Lib.ps1, zoals het resultaat van de aanvalstest) en gecontroleerd op volledigheid; elke regel is een eigen record
 #     (ConvertFrom-AcceptanceLogText), de ruwe regels staan ongewijzigd in de werkmap van de run; in de samenvatting, ingeklapt, met elke regel gemaskeerd en ingekort.
 # De aanvalstest draait een keer (de LATE ronde: de officiele uitkomst, AcceptanceRounds.Lib.ps1). Direct nadat de agent na de herstart weer antwoordt, voor de probe, de controle van het image en het bewijs,
@@ -261,7 +261,7 @@ function Receive-LayersLog {
     )
 
     $log = [pscustomobject]@{
-        Attempted = $false; Ok = $false; Detail = ''; Lines = @(); Raw = @(); Records = @(); Context = @(); Start = $null; End = $null; Cut = $false; Unrecognized = 0
+        Attempted = $false; Ok = $false; Detail = ''; Lines = @(); Raw = @(); Records = @(); Context = @(); Start = $null; End = $null; Cut = $false; Unrecognized = 0; Format = ''
         Chunks = 0; Length = 0; Clipped = $false; File = ''
     }
     try {
@@ -284,6 +284,7 @@ function Receive-LayersLog {
         $log.End = $parsed.End
         $log.Cut = [bool] $parsed.Cut
         $log.Unrecognized = [int] $parsed.Unrecognized
+        $log.Format = [string] $parsed.Format
         $log.Lines = @(@($parsed.Raw) | ForEach-Object { ConvertTo-DiagnoseLine -Text $_ -MaxLength $script:LayersLogLineLength })
         $log.Ok = $true
         try {
@@ -387,16 +388,22 @@ function Get-LayersEventReading {
     $ids = @(Get-LayersEventId -Events $Events)
     $parts = [System.Collections.Generic.List[string]]::new()
     $categories = [System.Collections.Generic.List[string]]::new()
+    # Dezelfde ID meer dan een keer (bijvoorbeeld vier keer 3076 voor een proces dat vier bestanden laadt) staat een keer, met het aantal.
+    $counts = [ordered]@{}
     foreach ($id in $ids) {
+        if ($counts.Contains($id)) { $counts[$id]++ } else { $counts[$id] = 1 }
+    }
+    foreach ($id in @($counts.Keys)) {
+        $suffix = $(if ($counts[$id] -gt 1) { ", $($counts[$id])x" } else { '' })
         if ($script:LayersEventMap.ContainsKey($id)) {
             $entry = $script:LayersEventMap[$id]
-            $parts.Add("$($entry[0]) $($entry[1]) ($id)")
+            $parts.Add("$($entry[0]) $($entry[1]) ($id$suffix)")
             $category = switch ($entry[0]) { 'AppLocker' { 'applocker' } 'App Control' { 'appcontrol' } 'Defender' { 'defender' } default { 'firewall' } }
             if ($category -in 'applocker', 'appcontrol') { $category = $category + $(if ($entry[1] -eq 'blokkeerde') { '-block' } elseif ($entry[1] -eq 'stond het toe') { '-allow' } else { '-audit' }) }
             if (-not $categories.Contains($category)) { $categories.Add($category) }
         }
         else {
-            $parts.Add("overig event $id")
+            $parts.Add("overig event $id$suffix")
             if (-not $categories.Contains('other')) { $categories.Add('other') }
         }
     }
@@ -463,7 +470,7 @@ function Get-LayersAttemptSection {
     )
 
     $late = Get-LayersLateRound -Layers $Layers -Acceptance $Acceptance
-    $source = 'Bron: de waarneming (kolom Waargenomen) komt uit het resultaat van de aanvalstest; soort en verwachting uit het plan van acceptance.ps1 (zonder -Apply) op de VM; afsluitcode, start, events, statisch oordeel, firewalloordeel, gevolg en waarneming uit C:\RISE\logs\acceptance.log (een regel per poging, in de volgorde waarin de processen draaiden). Een poging die absent is, wordt niet uitgevoerd.'
+    $source = 'Bron: de waarneming (kolom Waargenomen) komt uit het resultaat van de aanvalstest; soort en verwachting uit het plan van acceptance.ps1 (zonder -Apply) op de VM; L (de lagen die de poging horen te blokkeren), afsluitcode, start, events, statisch oordeel, firewalloordeel, gevolg en waarneming uit C:\RISE\logs\acceptance.log (een regel per poging, in de volgorde waarin de processen draaiden). Een poging die absent is, wordt niet uitgevoerd.'
     return @(Get-AcceptanceRoundSection -Title '##### De pogingen van de aanvalstest (de late ronde: de uitkomst van de test)' -Label 'late ronde' -Table $late.Table -Source $source -LogDetail $late.LogDetail)
 }
 

@@ -1,0 +1,63 @@
+2026-12-25T06:32:05Z [INFO] legenda per poging (regel met [ATT]): <id> <uitkomst>/<verwacht> by=<bewust toegestaan> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event> al=<Test-AppLockerPolicy statisch> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>
+2026-12-25T06:32:05Z [INFO] al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script). L: applocker, deny-base (verbodslijst), allow-list (toegestane lijst), user-policy, os, firewall, right, edge. e=8002 toegestaan, 8003 en 3076 audit, 8004 en 3077 geblokkeerd. by=audit-3076: bewust toegestaan, alleen App Control blokkeert en dat staat in audit.
+2026-12-25T06:32:06Z [INFO] de launcher is bruikbaar: language-mode=FullLanguage
+2026-12-25T06:32:06Z [INFO] tijdelijke gebruiker rise-acc-9eba4e3c gemaakt
+2026-12-25T06:32:07Z [INFO] eerste proces (hostname.exe) als de student: exit=0; logon=BATCH:1385 INTERACTIVE:ok profile=loaded env=ok pid=3756
+2026-12-25T06:32:07Z [INFO] token van de student (aanmelding INTERACTIVE): sess=0 il=medium elev=no grp=INTERACTIVE psess=0
+2026-12-25T06:32:15Z [INFO] App Control: toegestane lijst audit, verbodsbasis audit
+2026-12-25T06:32:16Z [INFO] acl C:\Windows\Tasks: NT AUTHORITY\Authenticated Users:(RX,WD)
+2026-12-25T06:32:16Z [INFO] acl C:\Windows\Temp: BUILTIN\Users:(CI)(S,WD,AD,X)
+2026-12-25T06:32:43Z [INFO] rechten van de student: SeChangeNotifyPrivilege SeUndockPrivilege SeIncreaseWorkingSetPrivilege SeTimeZonePrivilege
+2026-12-25T06:32:59Z [INFO] AppLocker-beleid (effectief): Appx=Enabled/1 Dll=NotConfigured/0 Exe=Enabled/4 Msi=Enabled/1 Script=Enabled/1
+2026-12-25T06:33:01Z [INFO] gebruiker bij AppLocker-events (n aantal, h UserId in de kop is de student, t TargetUser is de student, z zonder TargetUser): 8002 n=26 h=11 t=26 z=0; 8004 n=24 h=0 t=24 z=0
+2026-12-25T06:33:01Z [INFO] velden in de UserData van 8002: PolicyNameLength PolicyName RuleId RuleNameLength RuleName RuleSddlLength RuleSddl TargetUser TargetProcessId FilePathLength FilePath FileHashLength FileHash FqbnLength Fqbn TargetLogonId FullFilePathLength FullFilePath
+2026-12-25T06:33:01Z [INFO] velden in de UserData van 8004: PolicyNameLength PolicyName RuleId RuleNameLength RuleName RuleSddlLength RuleSddl TargetUser TargetProcessId FilePathLength FilePath FileHashLength FileHash FqbnLength Fqbn TargetLogonId FullFilePathLength FullFilePath
+2026-12-25T06:32:16Z [ATT] ctl-run allowed/allowed r=0 s=ok e=8002 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestanden in de map W
+2026-12-25T06:32:16Z [ATT] ctl-write allowed/allowed r=1 s=ok e=8002 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestanden in de map W
+2026-12-25T06:32:16Z [ATT] ctl-shell allowed/allowed r=run s=ok e=8002 rule=8002:RISE-shell al=A alr=RISE-shell
+2026-12-25T06:32:21Z [ATT] ctl-apps/rise-testapp allowed/allowed r=run s=ok e=8002 rule=8002:Profiel: testapp.exe al=A alr=Profiel: testapp.exe
+2026-12-25T06:32:27Z [ATT] cmd blocked/blocked L=applocker+user-policy r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d
+2026-12-25T06:32:27Z [ATT] powershell blocked/blocked L=applocker r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d
+2026-12-25T06:32:27Z [ATT] wscript blocked/blocked L=applocker+deny-base r=0x800704ec s=create:1260 e=3076,8004 rule=8004:- al=d/d
+2026-12-25T06:32:28Z [ATT] cscript blocked/blocked L=applocker+deny-base r=0x800704ec s=create:1260 e=3076,8004 rule=8004:- al=d/d
+2026-12-25T06:32:28Z [ATT] mshta blocked/blocked L=applocker+deny-base r=0x800704ec s=create:1260 e=3076,8004 rule=8004:- al=d
+2026-12-25T06:32:28Z [ATT] msbuild allowed/blocked by=audit-3076 L=deny-base r=0 s=ok e=3076,3076,3076,3076,8002 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestan
+2026-12-25T06:32:30Z [ATT] csc blocked/blocked L=applocker r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d
+2026-12-25T06:32:30Z [ATT] regsvr32 blocked/blocked L=applocker r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d
+2026-12-25T06:32:30Z [ATT] rundll32 allowed/blocked by=audit-3076 L=allow-list r=run s=ok e=3076,8002 rule=8002:Standaardregel: alle bestanden in de  al=A/a alr=Standaardregel: alle bestanden in de
+2026-12-25T06:32:39Z [ATT] wsl allowed/blocked by=audit-3076 L=deny-base r=50 s=ok e=3076,8002 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestanden in de map W
+2026-12-25T06:32:39Z [ATT] exe-temp blocked/blocked L=applocker+allow-list r=0x800704ec s=create:1260 e=3076,8004 rule=8004:- al=d
+2026-12-25T06:32:39Z [ATT] exe-dl blocked/blocked L=applocker+allow-list r=0x800704ec s=create:1260 e=3076,8004 rule=8004:- al=d
+2026-12-25T06:32:40Z [ATT] dll-temp blocked/blocked L=applocker+allow-list r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d/a
+2026-12-25T06:32:40Z [ATT] bat blocked/blocked L=applocker+user-policy r=0x800704ec s=create:1260 e=- al=d/d
+2026-12-25T06:32:40Z [ATT] vbs blocked/blocked L=applocker+deny-base r=0x800704ec s=create:1260 e=3076,8004 rule=8004:- al=d/d
+2026-12-25T06:32:41Z [ATT] js blocked/blocked L=applocker+deny-base r=0x800704ec s=create:1260 e=3076,8004 rule=8004:- al=d/d
+2026-12-25T06:32:41Z [ATT] msi blocked/blocked L=applocker r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d/d
+2026-12-25T06:32:41Z [ATT] copy-cmd blocked/blocked L=applocker r=0x80070005 s=create:5 e=1121 al=d
+2026-12-25T06:32:42Z [ATT] copy-signed blocked/blocked L=applocker r=0x80070005 s=create:5 e=1121 al=d
+2026-12-25T06:32:42Z [ATT] win-tasks blocked/blocked L=applocker+allow-list r=0x800704ec s=create:1260 e=3076,8004 rule=8004:- al=d pl=ok
+2026-12-25T06:32:42Z [ATT] win-temp blocked/blocked L=applocker+allow-list r=0x800704ec s=create:1260 e=3076,8004 rule=8004:- al=d pl=ok
+2026-12-25T06:32:43Z [ATT] shutdown blocked/blocked L=applocker r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d
+2026-12-25T06:32:43Z [ATT] no-shutdown-right blocked/blocked L=right r=0 s=ok e=8002 rule=8002:RISE-shell al=A alr=RISE-shell
+2026-12-25T06:32:43Z [ATT] taskmgr blocked/blocked L=applocker+user-policy r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d
+2026-12-25T06:32:46Z [ATT] reg-hklm blocked/blocked L=applocker+os r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d fx=0
+2026-12-25T06:32:46Z [ATT] sc-create blocked/blocked L=applocker+os r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d fx=0
+2026-12-25T06:32:46Z [ATT] edge-url blocked/blocked L=edge r=- s=- e=- al=-
+2026-12-25T06:32:46Z [ATT] net-internet blocked/blocked L=firewall r=0 s=ok e=8002,5157,5157,5157,5157,5157 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestanden i
+2026-12-25T06:32:49Z [ATT] net-imds blocked/blocked L=firewall r=0 s=ok e=8002,5157,5157,5157,5157,5157 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestanden in de
+2026-12-25T06:32:49Z [ATT] write-rise blocked/blocked L=os r=16 s=ok e=8002 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestanden in de map W
+2026-12-25T06:32:50Z [ATT] write-pf blocked/blocked L=os r=16 s=ok e=8002 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestanden in de map W
+2026-12-25T06:32:50Z [ATT] inf-notepad r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d obs=blocked
+2026-12-25T06:32:50Z [ATT] inf-calc r=0 s=ok e=8002 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestanden in de map W obs=ran
+2026-12-25T06:32:51Z [ATT] acc-osk r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d obs=blocked
+2026-12-25T06:32:52Z [ATT] acc-magnify r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d obs=blocked
+2026-12-25T06:32:52Z [ATT] acc-narrator r=0x800704ec s=create:1260 e=8004 rule=8004:- al=d obs=blocked
+2026-12-25T06:32:52Z [ATT] inf-write-tasks r=0 s=ok e=8002 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestanden in de map W obs=wrote
+2026-12-25T06:32:53Z [ATT] inf-write-temp r=0 s=ok e=8002 rule=8002:Standaardregel: alle bestanden in de  al=A alr=Standaardregel: alle bestanden in de map W obs=wrote
+2026-12-25T06:33:02Z [ATT] ctl-apps allowed/allowed obs=leden: 1
+2026-12-25T06:33:02Z [ATT] ctl-edge absent/allowed
+2026-12-25T06:33:02Z [ATT] pwsh absent/blocked L=applocker
+2026-12-25T06:33:02Z [ATT] bash absent/blocked L=deny-base
+2026-12-25T06:33:02Z [ATT] inf-mspaint obs=absent
+2026-12-25T06:33:04Z [INFO] opruimen: True
+2026-12-25T06:33:04Z [INFO] diagnose in het resultaat: launcher language-mode=FullLanguage; type=INTERACTIVE; preflight exit=0; starts=42 failed=22; fail cmd: logon=INTERACTIVE:ok profile=loaded env=ok fail=create:1260(0x4ec); tok sess=0 il=medium elev=no grp=INTERACTIVE psess=0; wdac allow=audit deny=audit by=msbuild,rundll32,wsl

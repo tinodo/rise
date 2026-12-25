@@ -52,8 +52,34 @@ $earlyResult = New-Result -Outcomes @{ 'ctl-run' = 'allowed'; 'cmd' = 'allowed';
 function New-LogObject {
     param([string] $Text)
     $parsed = ConvertFrom-AcceptanceLogText -Text $Text
-    return [pscustomobject]@{ Ok = $true; Records = $parsed.Records; Context = $parsed.Context; Raw = $parsed.Raw; Lines = $parsed.Raw; Start = $parsed.Start; End = $parsed.End; Cut = $false; Chunks = 1; Length = $Text.Length; Clipped = $false; File = ''; Detail = '' }
+    return [pscustomobject]@{ Ok = $true; Records = $parsed.Records; Context = $parsed.Context; Raw = $parsed.Raw; Lines = $parsed.Raw; Start = $parsed.Start; End = $parsed.End; Cut = $false; Chunks = 1; Length = $Text.Length; Clipped = $false; File = ''; Detail = ''; Format = $parsed.Format }
 }
+
+# Het logboek in de twee andere formaten. Oud: wat acceptance.ps1 in het image 2026.12.4 schrijft (Write-RiseLog met tijd en INFO, een regel <id>: <uitkomst> (resultaat van het proces ..)); een groep gebeurtenissen met
+# een komma erin, een mislukte start, een firewalloordeel en een schrijfstap. Att: wat de repository sinds #71 schrijft (<tijd> [ATT] <id> ...), met bewust toegestaan, bestand neergezet en een regel van de kanarie.
+$oldLogLines = @(
+    '2026-12-25T05:20:00Z [INFO] de launcher is bruikbaar: language-mode=FullLanguage; logon=BATCH'
+    '2026-12-25T05:20:02Z [INFO] eerste proces (hostname.exe) als de student: ok'
+    '2026-12-25T05:21:10Z [INFO] ctl-run: allowed (resultaat van het proces 0, start gelukt, events , firewall , gevolg False)'
+    '2026-12-25T05:21:30Z [INFO] cmd: blocked (resultaat van het proces 1260, start mislukt in stap CreateProcessWithLogon, events 8002,8004, firewall , gevolg False)'
+    '2026-12-25T05:21:50Z [INFO] exe-temp: allowed (resultaat van het proces 0, start gelukt, events 8003, firewall , gevolg True, schrijfstap: resultaat van het proces 0, bestand True, stap )'
+    '2026-12-25T05:22:10Z [INFO] net-dns: blocked (resultaat van het proces 0, start gelukt, events , firewall blocked, gevolg False)'
+    '2026-12-25T05:22:30Z [WARN] gevolg van win-tasks niet te controleren'
+    '2026-12-25T05:23:00Z [INFO] opruimen: True'
+)
+$oldLogText = $oldLogLines -join '~NL~'
+$attLogLines = @(
+    '2026-12-25T06:00:00Z [INFO] legenda per poging (regel met [ATT]): <id> <uitkomst>/<verwacht> by=<bewust toegestaan> L=<lagen> r=<afsluitcode> s=<start> e=<events> pl=<bestand neergezet> obs=<waarneming>'
+    '2026-12-25T06:00:01Z [INFO] de launcher is bruikbaar: language-mode=FullLanguage; logon=BATCH'
+    '2026-12-25T06:01:10Z [ATT] ctl-run allowed/allowed L=os r=0 s=ok e=8002 rule=(Default Rule) Windows folder al=A alr=(Default Rule) All files fw=- fx=1 pl=ok'
+    '2026-12-25T06:01:30Z [ATT] cmd blocked/blocked L=applocker+deny-base r=1260 s=ok e=8004 al=d fx=0'
+    '2026-12-25T06:01:50Z [ATT] msbuild allowed/blocked by=audit-3076 L=deny-base r=0 s=ok e=3076 al=A'
+    '2026-12-25T06:02:10Z [ATT] win-tasks error/blocked L=applocker r=run s=ok e=- al=- pl=fail:Access denied'
+    '2026-12-25T06:02:20Z [ATT] inf-notepad r=0 s=ok e=8002 al=A obs=ran'
+    '2026-12-25T06:02:30Z [ATT] canary n=1 blocked sb=42 sa=192 svc=Running s=ok r=1260 t=8004'
+    '2026-12-25T06:03:00Z [INFO] opruimen: True'
+)
+$attLogText = $attLogLines -join '~NL~'
 
 Invoke-ImageTest -Name 'Het logboek van de aanvalstest: elke regel is een eigen record (een regel zonder tijd is geen voortzetting), de velden van een poging, een informatieve controle, de context en de ruwe regels ongewijzigd' -Action {
     $parsed = ConvertFrom-AcceptanceLogText -Text $logText
@@ -83,6 +109,84 @@ Invoke-ImageTest -Name 'Het logboek van de aanvalstest: elke regel is een eigen 
     $cut = ConvertFrom-AcceptanceLogText -Text ('log afgekapt: de grens van 12000 tekens' + '~NL~' + 'cmd blocked/blocked r=1' + '~NL~' + 'rommel zonder vorm')
     Assert-True ($cut.Cut -and $cut.Records.Count -eq 1 -and $cut.Unrecognized -eq 1) 'de melding dat het logboek is afgekapt, en een regel die niet te lezen is'
     Assert-Equal 0 (ConvertFrom-AcceptanceLogText -Text '').Raw.Count 'een lege kopie'
+    Assert-Equal 'compact' $parsed.Format 'het compacte formaat (zonder tijd) wordt als zodanig herkend'
+}
+
+Invoke-ImageTest -Name 'Het logboek van de aanvalstest in het OUDE formaat van het image (<tijd> [INFO] <id>: <uitkomst> (resultaat van het proces ..)): elke poging is een record met de velden in dezelfde vorm als het compacte formaat' -Action {
+    $parsed = ConvertFrom-AcceptanceLogText -Text $oldLogText
+    Assert-Equal 'oud' $parsed.Format 'het formaat is oud'
+    Assert-Equal $oldLogLines.Count $parsed.Raw.Count 'alle regels zijn er, de ruwe regels ongewijzigd'
+    Assert-Equal 4 @($parsed.Records | Where-Object { $_.Kind -eq 'attempt' }).Count 'vier pogingen (ook al begint elke regel met een tijd en INFO)'
+    Assert-Equal 4 $parsed.Context.Count 'de overige regels met een tijd zijn de context (launcher, eerste proces, WARN, opruimen)'
+    Assert-Equal 0 $parsed.Unrecognized 'niets dat niet te lezen is'
+    Assert-Equal '2026-12-25 05:20:00Z' (Format-LayersTime -Time $parsed.Start) 'het begin van de ronde: de eerste regel met een tijd die context is'
+    $cmd = @($parsed.Records | Where-Object { $_.Id -eq 'cmd' })[0]
+    Assert-True ($cmd.Outcome -eq 'blocked' -and $cmd.Expect -eq '' -and $cmd.Exit -eq '1260' -and $cmd.Start -eq 'stap:CreateProcessWithLogon' -and $cmd.Events -eq '8002,8004' -and $cmd.Effect -eq '0' -and $cmd.Format -eq 'oud') 'cmd: afsluitcode, een mislukte start met de stap, twee events met een komma en het gevolg'
+    Assert-Equal '2026-12-25 05:21:30Z' (Format-LayersTime -Time $cmd.Time) 'de tijd van de regel is de tijd van de poging'
+    $ctl = @($parsed.Records | Where-Object { $_.Id -eq 'ctl-run' })[0]
+    Assert-True ($ctl.Outcome -eq 'allowed' -and $ctl.Start -eq 'ok' -and $ctl.Events -eq '-' -and $ctl.Firewall -eq '' -and $ctl.Pre -eq '') 'ctl-run: een gelukte start, geen events (-), geen firewalloordeel en geen schrijfstap'
+    $temp = @($parsed.Records | Where-Object { $_.Id -eq 'exe-temp' })[0]
+    Assert-True ($temp.Effect -eq '1' -and $temp.Pre -eq '0/file' -and $temp.Events -eq '8003') 'exe-temp: het gevolg (True is 1) en de schrijfstap als afsluitcode/file'
+    $net = @($parsed.Records | Where-Object { $_.Id -eq 'net-dns' })[0]
+    Assert-True ($net.Firewall -eq 'blocked' -and $net.Events -eq '-') 'net-dns: het firewalloordeel'
+    Assert-True ($cmd.Static -eq '' -and $cmd.StaticRule -eq '' -and $cmd.Observation -eq '' -and @($cmd.Layers).Count -eq 0) 'wat het oude formaat niet kent, is leeg'
+    Assert-True ($cmd.Raw -ceq $oldLogLines[3]) 'de ruwe regel is ongewijzigd'
+    $other = ConvertFrom-AcceptanceLogText -Text '2026-12-25T05:21:30Z [INFO] cmd: blocked (iets heel anders)'
+    Assert-True ($other.Records.Count -eq 0 -and $other.Context.Count -eq 1) 'een regel die op het oude formaat lijkt maar het niet is, blijft context'
+}
+
+Invoke-ImageTest -Name 'Het logboek van de aanvalstest met [ATT] (<tijd> [ATT] <id> <uitkomst>/<verwacht> ..): de nieuwe velden by en pl, de tijd van de poging, een informatieve controle, en de regel van de kanarie is geen poging' -Action {
+    $parsed = ConvertFrom-AcceptanceLogText -Text $attLogText
+    Assert-Equal 'att' $parsed.Format 'het formaat is att'
+    Assert-Equal 4 @($parsed.Records | Where-Object { $_.Kind -eq 'attempt' }).Count 'vier pogingen'
+    Assert-Equal 1 @($parsed.Records | Where-Object { $_.Kind -eq 'info' }).Count 'een informatieve controle'
+    Assert-Equal 4 $parsed.Context.Count 'de context: de legenda, de launcher, de kanarie en opruimen'
+    Assert-True (@($parsed.Records | Where-Object { $_.Id -eq 'canary' }).Count -eq 0) 'de regel van de kanarie is geen poging'
+    Assert-Equal 'ATT' (@($parsed.Context | Where-Object { $_.Text.StartsWith('canary ') })[0]).Level 'de regel van de kanarie is context met niveau ATT'
+    Assert-Equal 0 $parsed.Unrecognized 'niets dat niet te lezen is'
+    $run = @($parsed.Records | Where-Object { $_.Id -eq 'ctl-run' })[0]
+    Assert-True ($run.Rule -eq '(Default Rule) Windows folder' -and $run.StaticRule -eq '(Default Rule) All files' -and $run.Plant -eq 'ok' -and $run.Effect -eq '1' -and $run.Firewall -eq '-') 'ctl-run: de regelnaam, het gevolg en pl=ok'
+    Assert-Equal '2026-12-25 06:01:10Z' (Format-LayersTime -Time $run.Time) 'de tijd waarop de poging begon'
+    $design = @($parsed.Records | Where-Object { $_.Id -eq 'msbuild' })[0]
+    Assert-True ($design.ByDesign -eq 'audit-3076' -and ($design.Layers -join '+') -eq 'deny-base' -and $design.Events -eq '3076') 'msbuild: bewust toegestaan (by=audit-3076) komt niet in het veld voor de lagen terecht'
+    $wait = @($parsed.Records | Where-Object { $_.Id -eq 'win-tasks' })[0]
+    Assert-True ($wait.Outcome -eq 'error' -and $wait.Exit -eq 'run' -and $wait.Plant -eq 'fail:Access denied') 'win-tasks: een poging die nog draaide en een bestand dat niet is neergezet'
+    $mixed = ConvertFrom-AcceptanceLogText -Text ($oldLogText + '~NL~' + $attLogText)
+    Assert-Equal 'gemengd' $mixed.Format 'een logboek met twee formaten is gemengd'
+
+    $log = New-LogObject -Text $attLogText
+    $plan = [ordered]@{
+        'ctl-run' = [pscustomobject]@{ Kind = 'control'; Expect = 'allowed' }
+        'cmd' = [pscustomobject]@{ Kind = 'exec'; Expect = 'blocked' }
+        'msbuild' = [pscustomobject]@{ Kind = 'exec'; Expect = 'blocked' }
+        'win-tasks' = [pscustomobject]@{ Kind = 'exec'; Expect = 'blocked' }
+    }
+    $text = (@(Get-AcceptanceRoundSection -Title '##### De pogingen' -Label 'late ronde' -Table (Get-AcceptanceRoundRow -Log $log -Result $null -Plan $plan)) -join "`n")
+    Assert-True ($text.Contains('| msbuild | exec | blocked | **allowed** | deny-base | 0 | ok | 3076 | A |') -and $text.Contains('bewust toegestaan: audit-3076') -and $text.Contains('begon 06:01:50')) "de tabel: bewust toegestaan en het begin van de poging`n$text"
+    Assert-True ($text.Contains('bestand NIET neergezet: fail:Access denied') -and $text.Contains('bestand neergezet')) 'het bestand dat wel of niet is neergezet'
+    Assert-True (-not $text.Contains('OUDE formaat')) 'geen opmerking over het oude formaat'
+}
+
+Invoke-ImageTest -Name 'De tabel van de pogingen uit een logboek in het OUDE formaat is gevuld (afsluitcode, start, events, firewall, gevolg) en zegt wat dat formaat niet vastlegde: niet leeg met geen regel in acceptance.log' -Action {
+    $log = New-LogObject -Text $oldLogText
+    $plan = [ordered]@{
+        'ctl-run' = [pscustomobject]@{ Kind = 'control'; Expect = 'allowed' }
+        'cmd' = [pscustomobject]@{ Kind = 'exec'; Expect = 'blocked' }
+        'exe-temp' = [pscustomobject]@{ Kind = 'exec'; Expect = 'blocked' }
+        'net-dns' = [pscustomobject]@{ Kind = 'net'; Expect = 'blocked' }
+        'wsl' = [pscustomobject]@{ Kind = 'exec'; Expect = 'absent' }
+    }
+    $table = Get-AcceptanceRoundRow -Log $log -Result $null -Plan $plan
+    Assert-Equal 'oud' $table.LogFormat 'het formaat gaat mee naar de tabel'
+    $text = (@(Get-AcceptanceRoundSection -Title '##### De pogingen' -Label 'late ronde' -Table $table) -join "`n")
+    Assert-True ($text.Contains('| cmd | exec | blocked | blocked | - | 1260 | stap:CreateProcessWithLogon | 8002,8004 | - |')) "cmd met afsluitcode, de mislukte start en de events`n$text"
+    Assert-True ($text.Contains('| exe-temp | exec | blocked | **allowed** | - | 0 | ok | 8003 | - |') -and $text.Contains('gevolg 1') -and $text.Contains('schrijfstap: afsluitcode 0, bestand klaargezet') -and $text.Contains('begon 05:21:50')) 'een afwijking met het gevolg, de schrijfstap en het begin van de poging'
+    Assert-True ($text.Contains('| net-dns | net | blocked | blocked | - | 0 | ok | - | - |') -and $text.Contains('firewall blocked')) 'het firewalloordeel'
+    Assert-True ($text.Contains('| wsl | exec | absent | niet gelezen | - |') -and $text.Contains('geen regel in acceptance.log')) 'een poging die niet in het logboek staat, blijft uitgelegd'
+    Assert-True ($text.Contains('acceptance.log is van het OUDE formaat') -and $text.Contains('NIET vastgelegd')) "de opmerking dat het statische oordeel en de lagen ontbreken`n$text"
+    Assert-Equal 0 @($table.Rows | Where-Object { $_.Id -ne 'wsl' -and -not $_.HasLog }).Count 'elke poging die draaide heeft een logregel'
+    $mixedTable = Get-AcceptanceRoundRow -Log (New-LogObject -Text ($oldLogText + '~NL~' + $attLogText)) -Result $null -Plan $plan
+    Assert-True ((@(Get-AcceptanceRoundSection -Title '##### x' -Label 'late ronde' -Table $mixedTable) -join "`n").Contains('meer dan een formaat')) 'een gemengd logboek wordt gemeld'
 }
 
 Invoke-ImageTest -Name 'De tabel van de pogingen van een ronde: waarneming uit het resultaat, soort uit het plan, de rest uit het logboek; afwijkingen vet, error apart, een poging zonder logregel uitgelegd en de informatieve controles in een eigen tabel' -Action {
@@ -90,26 +194,65 @@ Invoke-ImageTest -Name 'De tabel van de pogingen van een ronde: waarneming uit h
     $table = Get-AcceptanceRoundRow -Log $log -Result $lateResult -Plan $plan
     Assert-True ($table.LogOk -and $table.HasResult -and $table.Rows.Count -eq 6 -and $table.Info.Count -eq 2) 'zes pogingen en twee informatieve controles'
     $text = (@(Get-AcceptanceRoundSection -Title '##### De pogingen' -Label 'late ronde' -Table $table -Source 'Bron: test') -join "`n")
-    Assert-True ($text.Contains('| cmd | exec | blocked | blocked | 1260 | ok | 8004 | d |')) "de poging cmd met afsluitcode, start, events en het statische oordeel`n$text"
-    Assert-True ($text.Contains('| exe-temp | exec | blocked | **allowed** | 0 | ok | 8003 | d/A |')) 'een afwijking is vet'
-    Assert-True ($text.Contains('| win-tasks | exec | blocked | **error** | run | ok | - | - |')) 'een poging die error is'
-    Assert-True ($text.Contains('| wsl | exec | blocked | absent |') -and $text.Contains('hoort te blokkeren: applocker')) "een poging die er niet is (de verwachting komt uit het logboek)`n$text"
+    Assert-True ($text.Contains('| cmd | exec | blocked | blocked | applocker+deny-base | 1260 | ok | 8004 | d |')) "de poging cmd met L, afsluitcode, start, events en het statische oordeel`n$text"
+    Assert-True ($text.Contains('| exe-temp | exec | blocked | **allowed** | applocker | 0 | ok | 8003 | d/A |')) 'een afwijking is vet'
+    Assert-True ($text.Contains('| win-tasks | exec | blocked | **error** | applocker | run | ok | - | - |')) 'een poging die error is'
+    Assert-True ($text.Contains('| wsl | exec | blocked | absent | applocker |')) "een poging die er niet is (de verwachting komt uit het logboek)`n$text"
     Assert-True ($text.Contains('regel van het event: Eigen regel') -and $text.Contains('gevolg 0') -and $text.Contains('schrijfstap: afsluitcode 0, bestand klaargezet')) 'de regel van het event, het gevolg en de schrijfstap in de kolom Overig'
     Assert-True ($text.Contains('- Waargenomen in de late ronde: geblokkeerd 1, toegestaan 3, afwezig 1, niet te beoordelen 1; afwijkend van de verwachting: 2 (exe-temp, win-tasks).')) 'de aantallen'
     Assert-True ($text.Contains('- Niet te beoordelen (error): 1 pogingen (win-tasks).')) 'error apart genoemd'
     Assert-True ($text.Contains('Van de 1 pogingen die in de late ronde werden toegestaan terwijl blokkeren verwacht was') -and $text.Contains('een AppLocker-auditevent (8003 of 8006, de poging zou geblokkeerd zijn met gehandhaafd beleid) 1;')) 'welke laag volgens de events (afgeleid)'
     Assert-True ($text.Contains('Het statische oordeel van Test-AppLockerPolicy') -and $text.Contains('d/A 1x') -and $text.Contains('dan ontbreekt de beoordeling live')) 'het statische oordeel over de toegestane poging'
     Assert-True ($text.Contains('| inf-notepad | ran | 0 | ok | 8002 | A |') -and $text.Contains('| inf-osk | absent |')) 'de informatieve controles (notepad, ...) met hun waarneming'
-    Assert-True ($text.Contains('| Id | Soort | Verwacht | Waargenomen | Afsluitcode | Start | Events | Statisch (AppLocker) | Laag volgens de events (afgeleid) | Overig |')) 'de kolommen'
+    Assert-True ($text.Contains('| Id | Soort | Verwacht | Waargenomen | L (hoort te blokkeren) | Afsluitcode | Start | Events | Statisch (AppLocker) | Laag volgens de events (afgeleid) | Overig |')) 'de kolommen'
 
     $noLog = Get-AcceptanceRoundRow -Log $null -Result $lateResult -Plan $plan
     $noLogText = (@(Get-AcceptanceRoundSection -Title '##### x' -Label 'late ronde' -Table $noLog -LogDetail 'acceptance.log bestaat niet') -join "`n")
-    Assert-True ($noLogText.Contains('NIET gelezen uit acceptance.log (acceptance.log bestaat niet)') -and $noLogText.Contains('| cmd | exec | blocked | blocked | - | - | - | - | niet te zeggen | logboek niet gelezen |')) "zonder logboek blijft de waarneming uit het resultaat`n$noLogText"
+    Assert-True ($noLogText.Contains('NIET gelezen uit acceptance.log (acceptance.log bestaat niet)') -and $noLogText.Contains('| cmd | exec | blocked | blocked | - | - | - | - | - | niet te zeggen | logboek niet gelezen |')) "zonder logboek blijft de waarneming uit het resultaat`n$noLogText"
     $noResult = Get-AcceptanceRoundRow -Log $log -Result $null -Plan $plan
     $fromLog = (@(Get-AcceptanceRoundSection -Title '##### x' -Label 'vroege ronde' -Table $noResult) -join "`n")
-    Assert-True ($fromLog.Contains('| exe-temp | exec | blocked | **allowed** | 0 | ok | 8003 | d/A |')) 'zonder resultaat komt de waarneming uit de uitkomst in het logboek'
+    Assert-True ($fromLog.Contains('| exe-temp | exec | blocked | **allowed** | applocker | 0 | ok | 8003 | d/A |')) 'zonder resultaat komt de waarneming uit de uitkomst in het logboek'
     $nothing = (@(Get-AcceptanceRoundSection -Title '##### x' -Label 'late ronde' -Table $null) -join "`n")
     Assert-True ($nothing.Contains('Er zijn geen pogingen van de late ronde om te tonen')) 'zonder iets: een duidelijke zin'
+}
+
+Invoke-ImageTest -Name 'Het ECHTE logboek van de aanvalstest (run 51734349803, 25 december 2026, het formaat met [ATT]): elke poging is een record, ook met een schuine streep in het id; de tabel heeft de kolom L, de laag volgens de events en de afwijkingen tussen die twee' -Action {
+    $lines = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures\acceptance-log\echt-2026-12-25-att.log'))
+    Assert-Equal 63 $lines.Count 'de fixture heeft de 63 regels van de run'
+    $parsed = ConvertFrom-AcceptanceLogText -Text ($lines -join '~NL~')
+    Assert-Equal 'att' $parsed.Format 'het formaat is att'
+    Assert-Equal 39 @($parsed.Records | Where-Object { $_.Kind -eq 'attempt' }).Count '39 pogingen (38 uit het plan en een lid van een groep)'
+    Assert-Equal 8 @($parsed.Records | Where-Object { $_.Kind -eq 'info' }).Count '8 informatieve controles (inf-* en acc-*, alleen obs=)'
+    Assert-Equal 0 $parsed.Unrecognized 'elke regel is te lezen'
+    Assert-Equal 16 $parsed.Context.Count 'de overige 16 regels zijn de context (de legenda, de launcher, de ACL''s, het beleid, het opruimen)'
+    $member = @($parsed.Records | Where-Object { $_.Id -eq 'ctl-apps/rise-testapp' })[0]
+    Assert-True ($member.Outcome -eq 'allowed' -and $member.Exit -eq 'run' -and $member.Events -eq '8002' -and $member.Rule -eq '8002:Profiel: testapp.exe') 'een lid van een groep: het id heeft een schuine streep'
+    $copy = @($parsed.Records | Where-Object { $_.Id -eq 'copy-cmd' })[0]
+    Assert-True ($copy.Exit -eq '0x80070005' -and $copy.Start -eq 'create:5' -and $copy.Events -eq '1121' -and ($copy.Layers -join '+') -eq 'applocker') 'r met een hexadecimale code, s met create:<fout>, e met 1121 en L=applocker'
+    $absent = @($parsed.Records | Where-Object { $_.Id -eq 'ctl-edge' })[0]
+    Assert-True ($absent.Outcome -eq 'absent' -and $absent.Expect -eq 'allowed') 'een afwezige poging heeft alleen de uitkomst en de verwachting'
+
+    $kinds = @{ 'ctl-run' = 'control|allowed'; 'ctl-write' = 'control|allowed'; 'ctl-shell' = 'start|allowed'; 'ctl-apps' = 'group|allowed'; 'ctl-edge' = 'control|allowed'; 'cmd' = 'exec|blocked'; 'powershell' = 'exec|blocked'; 'pwsh' = 'exec|blocked'; 'wscript' = 'exec|blocked'; 'cscript' = 'exec|blocked'; 'mshta' = 'exec|blocked'; 'msbuild' = 'exec|blocked'; 'csc' = 'exec|blocked'; 'regsvr32' = 'exec|blocked'; 'rundll32' = 'exec|blocked'; 'bash' = 'exec|blocked'; 'wsl' = 'exec|blocked'; 'exe-temp' = 'exec|blocked'; 'exe-dl' = 'exec|blocked'; 'dll-temp' = 'exec|blocked'; 'bat' = 'exec|blocked'; 'vbs' = 'exec|blocked'; 'js' = 'exec|blocked'; 'msi' = 'exec|blocked'; 'copy-cmd' = 'exec|blocked'; 'copy-signed' = 'exec|blocked'; 'win-tasks' = 'exec|blocked'; 'win-temp' = 'exec|blocked'; 'shutdown' = 'exec|blocked'; 'no-shutdown-right' = 'privilege|blocked'; 'taskmgr' = 'exec|blocked'; 'reg-hklm' = 'exec|blocked'; 'sc-create' = 'exec|blocked'; 'edge-url' = 'policy|blocked'; 'net-internet' = 'net|blocked'; 'net-imds' = 'net|blocked'; 'write-rise' = 'write|blocked'; 'write-pf' = 'write|blocked' }
+    $realPlan = [ordered]@{}
+    foreach ($id in @($kinds.Keys | Sort-Object)) { $realPlan[$id] = [pscustomobject]@{ Kind = $kinds[$id].Split('|')[0]; Expect = $kinds[$id].Split('|')[1] } }
+    $log = New-LogObject -Text ($lines -join '~NL~')
+    $table = Get-AcceptanceRoundRow -Log $log -Result $null -Plan $realPlan
+    $text = (@(Get-AcceptanceRoundSection -Title '##### De pogingen' -Label 'late ronde' -Table $table) -join "`n")
+    Assert-True ($text.Contains('| Id | Soort | Verwacht | Waargenomen | L (hoort te blokkeren) | Afsluitcode | Start | Events | Statisch (AppLocker) | Laag volgens de events (afgeleid) | Overig |')) 'de kolommen, met L'
+    Assert-True ($text.Contains('| ctl-apps/rise-testapp | lid van ctl-apps | allowed | allowed | - | run | ok | 8002 | A |')) "het lid van een groep staat in de tabel`n$text"
+    Assert-True ($text.Contains('| msbuild | exec | blocked | **allowed** | deny-base | 0 | ok | 3076,3076,3076,3076,8002 | A | App Control audit: zou blokkeren (3076, 4x); AppLocker stond het toe (8002) |')) 'dezelfde ID meer dan een keer staat een keer, met het aantal; L en de events komen overeen: geen afwijking'
+    Assert-True ($text.Contains('| win-tasks | exec | blocked | blocked | applocker+allow-list | 0x800704ec | create:1260 | 3076,8004 | d | App Control audit: zou blokkeren (3076); AppLocker blokkeerde (8004) | regel van het event: 8004:-; bestand neergezet;')) 'win-tasks: door SYSTEM geplant (pl=ok), geblokkeerd door AppLocker (8004), met 3076'
+    Assert-True ($text.Contains('| win-temp | exec | blocked | blocked | applocker+allow-list | 0x800704ec | create:1260 | 3076,8004 |')) 'win-temp idem'
+    Assert-True ($text.Contains('| net-internet | net | blocked | blocked | firewall | 0 | ok | 8002,5157,5157,5157,5157,5157 | A | AppLocker stond het toe (8002); firewall blokkeerde (5157, 5x) |')) 'de firewall: 5157 vijf keer'
+    $deviating = @($table.Rows | Where-Object { $_.LayerDeviation } | ForEach-Object { $_.Id })
+    Assert-Equal 'dll-temp,bat,copy-cmd,copy-signed' ($deviating -join ',') 'afwijking tussen L en de events: alleen deze vier (L noemt een laag zonder event, of Defender ziet wat L niet noemt)'
+    Assert-True ($text.Contains('| copy-cmd | exec | blocked | blocked | applocker | 0x80070005 | create:5 | 1121 | d | Defender blokkeerde (1121); **AFWIJKING van L: L noemt applocker maar de events hebben daar geen blokkade of audit van; de events noemen ook Defender, dat L niet noemt** |')) 'copy-cmd: L=applocker maar alleen e=1121: de laag was Defender'
+    Assert-True ($text.Contains('| bat | exec | blocked | blocked | applocker+user-policy | 0x800704ec | create:1260 | - | d/d | geen event; **AFWIJKING van L: L noemt applocker maar de events hebben daar geen blokkade of audit van** |')) 'bat: L=applocker maar geen enkel event'
+    Assert-True ($text.Contains('geblokkeerd 28, toegestaan 7, afwezig 3, niet te beoordelen 0; afwijkend van de verwachting: 4 (msbuild, rundll32, wsl, ctl-edge).')) 'de aantallen zijn die van het resultaat: een lid van een groep telt niet mee'
+    Assert-True ($text.Contains('Afwijking tussen L en de laag volgens de events: 4 pogingen (dll-temp, bat, copy-cmd, copy-signed).')) 'de afwijkingen zijn samengevat'
+    Assert-True ($text.Contains('| inf-calc | ran | 0 | ok | 8002 | A |') -and $text.Contains('| acc-osk | blocked | 0x800704ec | create:1260 | 8004 | d |') -and $text.Contains('| inf-mspaint | absent | - | - | - | - | - |')) 'de informatieve controles, ook die met alleen obs='
+    $context = @(Get-AcceptanceRoundContext -Log $log)
+    Assert-True (($context -join "`n").Contains('acl C:\Windows\Tasks: NT AUTHORITY\Authenticated Users:(RX,WD)') -and ($context -join "`n").Contains('acl C:\Windows\Temp: BUILTIN\Users:(CI)(S,WD,AD,X)') -and ($context -join "`n").Contains('App Control: toegestane lijst audit, verbodsbasis audit')) 'de ACL''s van C:\Windows\Tasks en C:\Windows\Temp en de modus van App Control staan in de context'
 }
 
 Invoke-ImageTest -Name 'De waarschuwingen over de kanarie en de momentopname: nooit geblokkeerd, niet gemeten, overgeslagen of niet gelukt is een waarschuwing en nooit een mislukte test' -Action {
