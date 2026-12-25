@@ -1047,6 +1047,11 @@ function Format-ProofAvdLines {
                     $parts.Add($(switch ($guest['probestate']) {
                         'ran' {
                             $probeText = "probe van het image: ready $($guest['probeready'])"
+                            if ($guest['probeready'] -eq 'unknown' -and $guest.Contains('probeexit')) {
+                                $probeText += " (het antwoord had niet de verwachte velden: afsluitcode $($guest['probeexit']), $($guest['probeoutlen']) tekens uitvoer, " +
+                                    "$($guest['probeerrlen']) tekens foutuitvoer$(if ($guest.Contains('probeerrtext') -and $guest['probeerrtext'] -ne 'none') { ", eerste foutregel $($guest['probeerrtext'])" } else { '' }), " +
+                                    "velden van het document: $(if ($guest.Contains('probekeys')) { $guest['probekeys'] } else { 'onbekend' }))"
+                            }
                             if ($guest.Contains('probeversion') -and $guest['probeversion'] -ne 'unknown') {
                                 $probeText += ", versie $($guest['probeversion'])"
                             }

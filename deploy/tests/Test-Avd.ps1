@@ -49,6 +49,7 @@ function Reset-AvdFake {
             AuditFails = @()
             FirewallDrops = @()
             NoLockdown = @()
+            ProbeSilent = @()
             ExtraSessionHost = $false
             TokenUpdateFails = $false
             EgressFails = $false
@@ -409,6 +410,7 @@ function global:az {
                     "rise.fbresult=success`nrise.fbfailure=none`nrise.fbreboot=true`nrise.fbfirewall=true`n" +
                     "rise.fwout=Block-Block-Block`nrise.fwon=True-True-True`n" +
                     "rise.probestate=ran`nrise.probeready=false`nrise.probeversion=2026.12.4`nrise.probecount=2`n" +
+                    "rise.probeexit=0`nrise.probeoutlen=300`nrise.probeerrlen=0`nrise.probeerrtext=none`nrise.probekeys=schema.ready.imageVersion`n" +
                     "rise.probereasona=appcontrol-allow-not-enforced`nrise.probereasonb=appcontrol-deny-not-enforced`n" +
                     "rise.agenterrors=0`nrise.lasterrorid=0`nrise.egresslogin=True`nrise.egresscatalog=True`n" +
                     "rise.tcpocsp=True`nrise.tcpmscom=True`nrise.tcpctldl=True`nrise.tcpaikblob=True`nrise.tcpkms=False`nrise.tcpimds=True`n" +
@@ -419,6 +421,12 @@ function global:az {
                 if ($vm -in @($fake.Scenario.FirewallDrops)) {
                     $facts = $facts.Replace('rise.fwdrops=0', 'rise.fwdrops=14').Replace('rise.fwnoise=0', 'rise.fwnoise=9') +
                         "rise.fwdropa=svchost.exe-tcp-80-23.55.1.2-3`nrise.fwdropb=RDAgent.exe-tcp-443-20.50.80.209-2`nrise.partial=true`n"
+                }
+                if ($vm -in @($fake.Scenario.ProbeSilent)) {
+                    $facts = $facts.Replace('rise.probeready=false', 'rise.probeready=unknown').Replace('rise.probeversion=2026.12.4', 'rise.probeversion=unknown').
+                        Replace('rise.probecount=2', 'rise.probecount=0').Replace("rise.probereasona=appcontrol-allow-not-enforced`nrise.probereasonb=appcontrol-deny-not-enforced`n", '').
+                        Replace('rise.probeexit=0', 'rise.probeexit=1').Replace('rise.probeoutlen=300', 'rise.probeoutlen=0').Replace('rise.probeerrlen=0', 'rise.probeerrlen=64').
+                        Replace('rise.probeerrtext=none', 'rise.probeerrtext=File-C--RISE-probe.ps1-cannot-be-loaded').Replace('rise.probekeys=schema.ready.imageVersion', 'rise.probekeys=none')
                 }
                 if ($vm -in @($fake.Scenario.NoLockdown)) {
                     $facts = $facts.Replace('rise.fbresult=success', 'rise.fbresult=failed').Replace('rise.fbfailure=none', 'rise.fbfailure=profile-missing').
@@ -1117,7 +1125,7 @@ Invoke-RiseTest -Name 'AVD: de starttijd uit het gastscript wordt alleen geloofd
     Assert-True -Condition ($text -match "Name 'IsRegistered'" -and $text -notmatch "(?i)Get-ItemProperty[^\r\n]*RDInfraAgent'\s*\)?\s*$") `
         -Message 'uit het register wordt alleen IsRegistered gelezen'
     $facts = @([regex]::Matches($text, "Write-Fact -Name '(?<name>[a-z]+)'") | ForEach-Object { $_.Groups['name'].Value } | Sort-Object -Unique)
-    Assert-Equal 'aadjoined,agenterrors,bootloader,bootstart,boottime,egresscatalog,egresslogin,evbroker,evgateway,evsocket,fbfailure,fbfirewall,fbreboot,fbresult,fwaudit,fwdrops,fwnoise,fwon,fwout,guestagent,lasterrorid,partial,probecount,probeready,probestate,probeversion,rdagent,registered,svctimeouts,termservice,uptime,urlbad,urlgood,urllines,urltool,urlunknown' ($facts -join ',') `
+    Assert-Equal 'aadjoined,agenterrors,bootloader,bootstart,boottime,egresscatalog,egresslogin,evbroker,evgateway,evsocket,fbfailure,fbfirewall,fbreboot,fbresult,fwaudit,fwdrops,fwnoise,fwon,fwout,guestagent,lasterrorid,partial,probecount,probeerrlen,probeerrtext,probeexit,probekeys,probeoutlen,probeready,probestate,probeversion,rdagent,registered,svctimeouts,termservice,uptime,urlbad,urlgood,urllines,urltool,urlunknown' ($facts -join ',') `
         'de feiten die het meetscript meldt'
     $dynamic = @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope', 'fwdropf', 'fwdropg', 'fwdroph', 'fwdropi', 'fwdropj', 'fwdropk', 'fwdropl',
         'urlbada', 'urlbadb', 'urlbadc', 'urlbadd', 'probereasona', 'probereasonb', 'probereasonc', 'probereasond') + @((Get-ProofAvdTcpTargets).Keys)
@@ -1330,7 +1338,7 @@ Invoke-RiseTest -Name 'AVD: het gastscript installeert met een beschermd token e
 }
 
 Invoke-RiseTest -Name 'AVD: de samenvatting toont de keten en wat niet bewezen is, zonder ID''s of tokens, en Assert-ProofAccess eist de AVD-rechten' -Action {
-    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ NeverAvailable = @('riseproof-02'); FirewallDrops = @('riseproof-03'); AuditFails = @('riseproof-04') }
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ NeverAvailable = @('riseproof-02'); FirewallDrops = @('riseproof-03'); AuditFails = @('riseproof-04'); ProbeSilent = @('riseproof-03') }
     $state = [pscustomobject]@{
         Passed = $false; RequiredVms = 4; ReadyVms = 4; Image = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'
         Rounds = @(); RegionsUsed = @('northeurope'); RegionsDropped = @(); InjectQuota = $false; InjectedVCpus = 20
@@ -1351,6 +1359,9 @@ Invoke-RiseTest -Name 'AVD: de samenvatting toont de keten en wat niet bewezen i
         -Message 'van tegengehouden verbindingen staan programma, protocol, poort, openbaar doeladres en aantal in de samenvatting, en een gedeeltelijke meting wordt gemeld'
     Assert-True -Condition ($markdown -match 'rp616492-04: .*de registratie van tegengehouden verbindingen aanzetten mislukte bij de installatie') `
         -Message 'een installatie die de registratie niet kon aanzetten, zegt dat'
+    Assert-True -Condition ($markdown -match 'rp616492-03: .*probe van het image: ready unknown \(het antwoord had niet de verwachte velden: afsluitcode 1, 0 tekens uitvoer, 64 tekens foutuitvoer, eerste foutregel File-C--RISE-probe\.ps1-cannot-be-loaded, velden van het document: none\);') `
+        -Message 'een probe zonder bruikbaar antwoord toont afsluitcode, lengtes, de eerste foutregel en de velden, zodat de oorzaak te zien is'
+    Assert-True -Condition ($markdown -notmatch 'rp616492-02: .*het antwoord had niet de verwachte velden') -Message 'een probe die gewoon antwoordt, krijgt die toelichting niet'
     Assert-True -Condition ($markdown -match 'Niet getoond door deze proef: inloggen door een student') -Message 'wat niet bewezen is, staat erbij'
     Assert-True -Condition ($markdown -notlike "*$script:Token*" -and $markdown -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}' -and $markdown -notmatch 'subscriptions/') `
         -Message 'geen token en geen ID in de samenvatting'
