@@ -3,8 +3,9 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
 
-# De scripts van de VM draaien in Windows PowerShell 5.1 en worden met -File gestart: door de taak RISE First Boot (first-boot.ps1), door Run Command en door de
-# extensies (acceptance.ps1, register-host.ps1), en door Install-Packs.ps1 (install.ps1 van een pakket). In een script met [CmdletBinding()] (alle scripts van de VM) vult Windows
+# De scripts van de VM draaien in Windows PowerShell 5.1 en worden door de taak RISE First Boot (first-boot.ps1), door Run Command en door de extensies (acceptance.ps1, register-host.ps1) met de call-operator gestart
+# (zie image/payload/README.md, 'Een script van de VM starten'), maar een mens of een oudere opdracht kan ze nog met -File starten, net als Install-Packs.ps1 het install.ps1 van een pakket. In een script met [CmdletBinding()]
+# (alle scripts van de VM) vult Windows
 # PowerShell 5.1 $PSScriptRoot onder -File pas in het scriptlichaam en nog niet tijdens het berekenen van de standaardwaarden van param() (PowerShell/PowerShell #4688). Een standaardwaarde als
 # [string] $LibPath = (Join-Path $PSScriptRoot 'lib') faalt daardoor met 'Cannot bind argument to parameter Path because it is an empty string', voor het script
 # een regel logboek of staat heeft geschreven. Zo bleef de eerste start van de eerste test-VM uit: first-boot.ps1 stierf bij het binden van de parameters.
