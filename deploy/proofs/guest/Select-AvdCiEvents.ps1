@@ -67,15 +67,22 @@ foreach ($riseAvdRecord in $riseAvdAll) {
 }
 [System.IO.File]::WriteAllText($riseAvdSource, ('<Events>' + ($riseAvdParts -join '') + '</Events>'), (New-Object System.Text.UTF8Encoding($false)))
 
-# Who signed the files that are on disk under the AVD folders: status, issuer name and subject name, per kind.
+# Who signed the files that are on disk under the AVD folders: status, issuer name and subject name, per kind. It stops
+# after 90 seconds (the guest may be unable to reach a certificate server), and says so.
 $riseAvdSigs = @{}
 $riseAvdSigFiles = 0
+$riseAvdSigCut = $false
+$riseAvdSigClock = [System.Diagnostics.Stopwatch]::StartNew()
 foreach ($riseAvdRoot in $riseAvdRoots) {
     if (-not (Test-Path -LiteralPath $riseAvdRoot)) {
         continue
     }
     $riseAvdItems = @(Get-ChildItem -LiteralPath $riseAvdRoot -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.exe', '.dll', '.sys' } | Select-Object -First 600)
     foreach ($riseAvdItem in $riseAvdItems) {
+        if ($riseAvdSigClock.Elapsed.TotalSeconds -gt 90) {
+            $riseAvdSigCut = $true
+            break
+        }
         $riseAvdSig = Get-AuthenticodeSignature -LiteralPath $riseAvdItem.FullName -ErrorAction SilentlyContinue
         if ($null -eq $riseAvdSig) {
             continue
@@ -89,6 +96,9 @@ foreach ($riseAvdRoot in $riseAvdRoots) {
         }
         $riseAvdKey = (([string] $riseAvdSig.Status) + '|' + $riseAvdIssuer + '|' + $riseAvdSubject)
         $riseAvdSigs[$riseAvdKey] = 1 + [int] $riseAvdSigs[$riseAvdKey]
+    }
+    if ($riseAvdSigCut) {
+        break
     }
 }
 
@@ -105,6 +115,9 @@ for ($riseAvdIndex = 0; $riseAvdIndex -lt $riseAvdTop.Count; $riseAvdIndex++) {
     }
 }
 Write-Output ('rise.cisigfiles=' + $riseAvdSigFiles)
+if ($riseAvdSigCut) {
+    Write-Output 'rise.cisigcut=yes'
+}
 $riseAvdSigTop = @($riseAvdSigs.GetEnumerator() | Sort-Object -Property @{ Expression = 'Value'; Descending = $true }, @{ Expression = 'Key' } | Select-Object -First 3)
 $riseAvdSigLetters = @('a', 'b', 'c')
 for ($riseAvdIndex = 0; $riseAvdIndex -lt $riseAvdSigTop.Count; $riseAvdIndex++) {

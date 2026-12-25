@@ -1180,6 +1180,7 @@ function Invoke-ProofAvdCiEvidence {
         Installers = $(if ($selected.ContainsKey('cimsi')) { $selected['cimsi'] } else { '?' })
         Directories = @($directories)
         SignedFiles = $(if ($selected.ContainsKey('cisigfiles')) { $selected['cisigfiles'] } else { '?' })
+        SignatureCut = ($selected.ContainsKey('cisigcut') -and $selected['cisigcut'] -eq 'yes')
         Signatures = @($signatures)
     }
     $header = ConvertFrom-ProofAvdEvidenceHeader -Output $export.Output
