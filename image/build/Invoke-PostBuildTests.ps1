@@ -77,6 +77,8 @@ function Invoke-TestVmCycle {
         Firewall = $null
         EndState = $null
         Layers = $null
+        Early = $null
+        AcceptanceStartedUtc = $null
         AppControlMode = $Mode
         Overlay = $null
         Reach = $null
@@ -258,6 +260,16 @@ function Invoke-TestVmCycle {
                 })
             # De Run Commands vanaf hier zijn van na de herstart (EndState.Lib.ps1).
             Set-VmGuardMark -Guard $guard -Name 'herstart'
+            # De stap met de KANARIE (AcceptanceRounds.Lib.ps1, Invoke-EarlyCanaryStep): direct nu de agent na de herstart weer antwoordt, voor de probe, de controle van het image en het bewijs. Eerst de kanarie (hoe
+            # snel na het opstarten handhaaft AppLocker), dan een momentopname van de tijden. Doel: zien of handhaving van het moment na het opstarten afhangt. De stap gooit niet, laat de test nooit mislukken en telt
+            # nergens mee: de late ronde (de volledige aanvalstest) is de uitkomst. Alleen in de auditronde: de kanarie gebruikt de launcher van het image (Add-Type, FullLanguage), en onder een gehandhaafde
+            # applicatiecontrole draait een Run Command in Constrained Language Mode.
+            if ($Mode -eq 'audit') {
+                $result.Stage = 'kanarie'
+                $result.Early = Invoke-TimedStep -Steps $steps -Name 'kanarie' -Clock $clock -Action {
+                    Invoke-EarlyCanaryStep -Session $session -When 'direct nadat de VM-agent na de herstart weer antwoordde'
+                }
+            }
             $result.Stage = 'na-herstart'
             $second = Invoke-TimedStep -Steps $steps -Name 'na-herstart' -Clock $clock -Action {
                 Wait-ProbeResult -Session $session -TimeoutMinutes $Settings.FirstBootTimeoutMinutes
@@ -275,6 +287,13 @@ function Invoke-TestVmCycle {
                 throw 'De probe vraagt na de herstart opnieuw om een herstart. Er is één herstart toegestaan (restart-limiet).'
             }
             $final = $second
+        }
+        if ($Mode -eq 'audit' -and $null -eq $result.Early) {
+            # Zonder herstart is de eerste start klaar en antwoordt de agent: de kanarie volgt direct daarna, voor de controle van het image en het bewijs (zie hierboven).
+            $result.Stage = 'kanarie'
+            $result.Early = Invoke-TimedStep -Steps $steps -Name 'kanarie' -Clock $clock -Action {
+                Invoke-EarlyCanaryStep -Session $session -When 'direct na de eerste start (er was geen herstart)'
+            }
         }
         $result.Probe = $final.Probe
         if ($final.Kind -eq 'ready') {
@@ -327,6 +346,7 @@ function Invoke-TestVmCycle {
         $result.Stage = 'aanvalstest'
         # Het moment waarop de aanvalstest begon (de klok van de runner): de eindstand deelt de geblokkeerde verbindingen in voor en vanaf dat moment (EndState.Lib.ps1).
         $acceptanceStarted = & $clock
+        $result.AcceptanceStartedUtc = $acceptanceStarted
         $acceptance = Invoke-TimedStep -Steps $steps -Name 'aanvalstest' -Clock $clock -Action {
             Invoke-AcceptanceRun -Session $session
         }
@@ -341,10 +361,14 @@ function Invoke-TestVmCycle {
         # Het toont per poging wat het plan en het logboek van de aanvalstest zeggen, de staat van AppLocker (de dienst, het effectieve beleid per collectie, de vingerafdruk), de AppLocker-gebeurtenissen en CiTool.
         # De stap gooit nooit een fout en maakt de test niet mislukt: een deel dat niet te lezen is, is een waarschuwing en NIET gemeten. Is de agent onbereikbaar, dan slaat ze de overige delen over.
         $result.Stage = 'lagen'
+        # Het venster voor de eerste gebeurtenissen van een studentproces begint bij de eerste ronde (de kanarie of de late ronde): de student bestaat alleen tijdens een ronde.
+        $timelineSince = Get-RoundsWindowStart -Early $result.Early -AcceptanceStarted $acceptanceStarted
         $result.Layers = Invoke-TimedStep -Steps $steps -Name 'lagen' -Clock $clock -Action {
-            Get-AppControlLayers -Session $session -AcceptanceStarted $acceptanceStarted
+            Get-AppControlLayers -Session $session -AcceptanceStarted $acceptanceStarted -TimelineSince $timelineSince
         }
         foreach ($warning in @(Get-LayersWarning -Layers $result.Layers)) { $warnings.Add($warning) }
+        # De kanarie: AppLocker handhaaft niet, is niet gemeten of de momentopname lukte niet. Dat is een waarschuwing (de late ronde is de uitkomst).
+        foreach ($warning in @(Get-AcceptanceRoundsWarning -Result ([pscustomobject] $result))) { $warnings.Add($warning) }
         # De eindstand van de firewall (EndState.Lib.ps1, runcommand\Read-EndState.ps1): wat de dichte firewall aan het einde blokkeert (Security 5157, gegroepeerd), of de VM-agent dan
         # gezond is (dezelfde regels als het veiligheidsnet; alleen lezen) en hoeveel Run Commands er slaagden nadat de firewall dicht was. Alleen lezen; de VM wordt daarna verwijderd. De stap
         # gooit nooit een fout en maakt de test niet mislukt: een ongezonde agent of een eindstand die niet te lezen is, is een waarschuwing.
