@@ -1767,11 +1767,24 @@ function Get-TestVmVerdict {
         [object] $Acceptance,
 
         [Parameter(Mandatory)]
-        [string] $ImageVersion
+        [string] $ImageVersion,
+
+        # De uitkomst van Get-AppControlMode: bij een gemengde ronde (appControl.denyBase of appControl.allowList wijkt af van mode, bijvoorbeeld de verbodsbasis gehandhaafd en de toegestane
+        # lijst audit) tellen de redenen van het beleid in audit als verwacht, is elke andere reden een fout en moet de aanvalstest slagen (het script legt zelf vast welke pogingen alleen een
+        # beleid in audit blokkeert, met een 3076 als bewijs: byDesign). Zonder deze parameter, of zonder verschil tussen de twee, geldt Mode zoals voorheen.
+        [AllowNull()]
+        [object] $AppControl = $null
     )
 
     $problems = [System.Collections.Generic.List[string]]::new()
     $warnings = [System.Collections.Generic.List[string]]::new()
+    $mixed = ($null -ne $AppControl -and [bool] (Get-OptionalProperty -InputObject $AppControl -Name 'Mixed' -Default $false))
+    $expectedReasons = @($script:AuditExpectedProbeReasons)
+    if ($mixed) {
+        $expectedReasons = @()
+        if ((Get-OptionalProperty -InputObject $AppControl -Name 'AllowList') -eq 'audit') { $expectedReasons += 'appcontrol-allow-not-enforced' }
+        if ((Get-OptionalProperty -InputObject $AppControl -Name 'DenyBase') -eq 'audit') { $expectedReasons += 'appcontrol-deny-not-enforced' }
+    }
     if ($null -eq $Probe) {
         $problems.Add('Er is geen geldig resultaat van de probe.')
     }
@@ -1793,7 +1806,14 @@ function Get-TestVmVerdict {
             $tail = if ($modeReasons.Count -gt 0) { " $($modeReasons -join ' en ') betekent dat het beleid van de applicatiecontrole niet gehandhaafd is, terwijl appControl.mode enforced vraagt." } else { '' }
             $problems.Add("De probe zegt niet ready. Redenen: $reasonText.$tail")
         }
-        if ($Mode -eq 'audit') {
+        if ($mixed) {
+            # Gemengde ronde: alleen de redenen van het beleid in audit zijn verwacht; een reden van een beleid dat gehandhaafd had moeten zijn, of een andere reden, is een fout.
+            $surprise = @($reasons | Where-Object { $expectedReasons -notcontains $_ -and $_ -ne 'first-boot-incomplete' })
+            if ($surprise.Count -gt 0) {
+                $problems.Add("De probe meldt in de gemengde ronde redenen die niet bij het beleid in audit horen: $($surprise -join ', '). Verwacht: $(if ($expectedReasons.Count -gt 0) { $expectedReasons -join ' en ' } else { 'geen' }) (appControl.denyBase is $($AppControl.DenyBase), appControl.allowList is $($AppControl.AllowList)).")
+            }
+        }
+        elseif ($Mode -eq 'audit') {
             $unexplained = @($reasons | Where-Object { $script:AuditExpectedProbeReasons -notcontains $_ -and $_ -ne 'first-boot-incomplete' })
             if ($unexplained.Count -gt 0) {
                 $warnings.Add("De probe meldt in de auditronde redenen die niet uit de modus volgen: $($unexplained -join ', '). Alleen $($script:AuditExpectedProbeReasons -join ' en ') zijn in audit verwacht ($($script:AuditNotEnforcedNote)).")
@@ -1809,7 +1829,7 @@ function Get-TestVmVerdict {
             $problems.Add("De voorbereiding van de aanvalstest mislukte (code $($Acceptance.setup))$(if ($diagnose) { "; diagnose van de launcher op de VM: $diagnose" } else { '' }).")
         }
         $unexpected = @($Acceptance.unexpected)
-        if ($Mode -eq 'enforced' -and $Acceptance.pass -ne $true) {
+        if (($Mode -eq 'enforced' -or $mixed) -and $Acceptance.pass -ne $true) {
             $problems.Add("De aanvalstest slaagde niet. Afwijkende pogingen: $(if ($unexpected.Count -gt 0) { $unexpected -join ', ' } else { 'geen gemeld' }).")
         }
         if ($Acceptance.cleanup -ne $true) {
@@ -1827,9 +1847,14 @@ function Format-TestVmLine {
         [object] $Result,
 
         [Parameter(Mandatory)]
-        [string] $Mode
+        [string] $Mode,
+
+        # De uitkomst van Get-AppControlMode (zie Get-TestVmVerdict): bij een gemengde ronde noemt de regel per beleid wat verwacht was.
+        [AllowNull()]
+        [object] $AppControl = $null
     )
 
+    $mixed = ($null -ne $AppControl -and [bool] (Get-OptionalProperty -InputObject $AppControl -Name 'Mixed' -Default $false))
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("- Test-VM $($Result.Index) (gallery $($Result.Gallery), regio $($Result.Region)): $(if ($Result.Passed) { 'GESLAAGD' } else { 'MISLUKT' })")
     if ($Result.Failure) {
@@ -1874,7 +1899,20 @@ function Format-TestVmLine {
         $lines.Add("  - Probe: ready=$(([string] $Result.Probe.ready).ToLowerInvariant()); imageversie $(if ($Result.Probe.imageVersion) { $Result.Probe.imageVersion } else { '(leeg)' }); Windows-build $(if ($Result.Probe.windowsBuild) { $Result.Probe.windowsBuild } else { '(leeg)' }); redenen: $(if ($reasons.Count -gt 0) { $reasons -join ', ' } else { 'geen' })$repositoryNote")
         $modeReasons = @($reasons | Where-Object { $script:AuditExpectedProbeReasons -contains $_ })
         if ($modeReasons.Count -gt 0) {
-            if ($Mode -eq 'audit') {
+            if ($mixed) {
+                # Gemengde ronde: per reden zeggen of het beleid in audit stond (verwacht) of gehandhaafd had moeten zijn (een fout).
+                $auditPolicyOf = @{ 'appcontrol-allow-not-enforced' = [string] (Get-OptionalProperty -InputObject $AppControl -Name 'AllowList'); 'appcontrol-deny-not-enforced' = [string] (Get-OptionalProperty -InputObject $AppControl -Name 'DenyBase') }
+                $nameOf = @{ 'appcontrol-allow-not-enforced' = 'appControl.allowList'; 'appcontrol-deny-not-enforced' = 'appControl.denyBase' }
+                $expectedHere = @($modeReasons | Where-Object { $auditPolicyOf[$_] -eq 'audit' })
+                $wrongHere = @($modeReasons | Where-Object { $auditPolicyOf[$_] -ne 'audit' })
+                if ($expectedHere.Count -gt 0) {
+                    $lines.Add("  - Redenen van de probe die bij de modus horen ($($expectedHere -join ', ')): $($script:AuditNotEnforcedNote) ($(@($expectedHere | ForEach-Object { $nameOf[$_] + ' is audit' }) -join ' en ')); dat is verwacht en geen fout.")
+                }
+                if ($wrongHere.Count -gt 0) {
+                    $lines.Add("  - Redenen van de probe die bij de modus horen ($($wrongHere -join ', ')): FOUT: $(@($wrongHere | ForEach-Object { $nameOf[$_] + ' is enforced' }) -join ' en '), dus dat beleid had gehandhaafd moeten zijn.")
+                }
+            }
+            elseif ($Mode -eq 'audit') {
                 $lines.Add("  - Redenen van de probe die bij de modus horen ($($modeReasons -join ', ')): $($script:AuditNotEnforcedNote) (appControl.mode is audit); dat is verwacht en geen fout.")
             }
             else {
@@ -1893,8 +1931,11 @@ function Format-TestVmLine {
         if ($acceptanceDiagnose) {
             $lines.Add("  - Diagnose van de launcher van de aanvalstest (gemeten op de VM: taalmodus, aanmeldtype, afsluitcode van het eerste proces, mislukte starten): $acceptanceDiagnose")
         }
-        if ($Mode -eq 'audit' -and $unexpected.Count -gt 0) {
+        if ($Mode -eq 'audit' -and -not $mixed -and $unexpected.Count -gt 0) {
             $lines.Add("  - Auditronde (appControl.mode audit): de modus geldt voor App Control (WDAC). Dat AppLocker dan ook niets blokkeert, is NIET vastgesteld: AppLocker heeft een eigen modus per collectie en apply-profile.ps1 maakt het beleid zonder -AuditOnly. De afwijkende pogingen tellen in de auditronde niet als fout van deze test, maar ze zijn ook niet 'verwacht omdat audit niets blokkeert': welke laag wat deed, staat in de sectie 'Welke laag deed wat'.")
+        }
+        if ($mixed) {
+            $lines.Add("  - Gemengde ronde (appControl.denyBase $($AppControl.DenyBase), appControl.allowList $($AppControl.AllowList)): de aanvalstest moet slagen. Een poging die alleen het beleid in audit blokkeert, telt als bewust toegestaan als er een 3076 voor is (veld byDesign); elke andere poging die draait, is een afwijking. Dit is een auditversie: nooit bruikbaar voor een examen.")
         }
     }
     if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Hygiene')) {

@@ -641,9 +641,22 @@
         "reason": "Afsluiten op afstand is alleen voor beheerders. Op een Windows-client staat dit recht standaard al op Administrators; de lockdown legt het vast, zodat een eerdere wijziging niet blijft.",
         "source": "Learn: Force shutdown from a remote system (standaardwaarde van een client: Administrators); codereview van de eigenaar: beide rechten alleen voor Administrators",
         "evidence": "BRON"
+      },
+      {
+        "right": "SeUndockPrivilege",
+        "principals": ["*S-1-5-32-544"],
+        "reason": "Een VM heeft geen dockingstation: het recht om een computer uit een dockingstation te halen heeft hier geen functie. Op een Windows-client hebben Administrators en Users het standaard en stond het in het token van de student (aanvalstest van 25 december 2026). Alleen Administrators houden het.",
+        "source": "Learn: Remove computer from docking station (het recht gaat over het losmaken van een draagbare computer uit zijn dockingstation zonder aan te melden); aanvalstest 25 december 2026, rechten van het token van de student",
+        "evidence": "AFGELEID"
       }
     ],
     "keep": [
+      {
+        "name": "SeTimeZonePrivilege",
+        "reason": "Users houdt het recht om de tijdzone te wijzigen. Learn noemt het risico klein: de systeemtijd verandert niet en de student heeft SeSystemtimePrivilege niet. Of tijdzone-omleiding van AVD of het automatisch instellen van de tijdzone het recht van Users nodig heeft, is niet gemeten; daarom blijft het staan.",
+        "source": "Learn: Change the time zone (standaardwaarden van een client: Administrators, LOCAL SERVICE en Users; 'little vulnerability because the system time is not affected'); Learn: Allow time zone redirection (RDS); aanvalstest 25 december 2026, rechten van het token van de student",
+        "evidence": "AFGELEID"
+      },
       {
         "name": "SeNetworkLogonRight",
         "reason": "Image Builder verbindt tot sysprep via WinRM; dat is een netwerkaanmelding. De lockdown laat dit recht ongemoeid.",

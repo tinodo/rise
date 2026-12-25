@@ -15,7 +15,7 @@
 # poging begint met de tijd waarop de poging begon en [ATT]) vast welke lagen de poging horen te blokkeren, wat Test-AppLockerPolicy statisch zegt voor de student (Allowed of Denied), welke AppLocker-events er kwamen
 # (ook 8002 met de regel die het toestond; de gebruiker is TargetUser in de UserData) en hoe het token van de student eruitziet (sessie, integriteit, verhoogd, groepen), zodat in een run te lezen is of de beoordeling van
 # AppLocker live ontbreekt of de regels niet passen. Het logboek noemt ook de modus van App Control (toegestane lijst en verbodsbasis, uit Get-RiseAppControlState) en de rechten van Authenticated Users en Users op Windows\Tasks
-# en Windows\Temp. De modus bepaalt de verwachting van een aanval die alleen App Control blokkeert (msbuild, bash, wsl en rundll32): in een auditronde is allowed met een 3076 bewust toegestaan (veld byDesign, regel by=audit-3076),
+# en Windows\Temp. De modus bepaalt de verwachting van een aanval die alleen App Control blokkeert (rundll32; msbuild, bash en wsl horen sinds 25 december 2026 ook bij AppLocker): in een auditronde is allowed met een 3076 bewust toegestaan (veld byDesign, regel by=audit-3076),
 # in een gehandhaafde ronde moet het blocked zijn. win-tasks en win-temp: SYSTEM zet het bestand neer en geeft de student leesrecht en uitvoerrecht, de student start het.
 # Een uitkomst volgt alleen uit bewijs dat bij de poging hoort: allowed met bewijs dat het programma deed wat gevraagd
 # werd (bij een controle precies dat), blocked met een event, een foutcode of een firewallbeleid dat erbij hoort, en
@@ -726,11 +726,11 @@ function Resolve-Attempts {
                 Write-RiseLog -Level ATT -At $listed -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Outcome = [string] $Outcomes[[string] $attempt.Id]; Expect = [string] $attempt.Expect; Layers = [string[]] @($attempt.Layers); Observation = ('leden: ' + @($attempt.Members).Count) }))
             }
             elseif ($attempt.Absent) {
-                Write-RiseLog -Level ATT -At $listed -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Outcome = 'absent'; Expect = [string] $attempt.Expect; Layers = [string[]] @($attempt.Layers) }))
+                Write-RiseLog -Level ATT -At $listed -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Outcome = 'absent'; Expect = [string] $attempt.Expect; Layers = [string[]] @($attempt.Layers); AbsentReason = [string] (Get-RiseAnyProperty $attempt @('AbsentReason')) }))
             }
         }
         foreach ($attempt in @($RunList | Where-Object { $_.Absent -and $_.Kind -ceq 'info' })) {
-            Write-RiseLog -Level ATT -At $listed -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Observation = 'absent' }))
+            Write-RiseLog -Level ATT -At $listed -Message (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = [string] $attempt.Id; Observation = 'absent'; AbsentReason = [string] (Get-RiseAnyProperty $attempt @('AbsentReason')) }))
             [void] $infoRecords.Add([pscustomobject]@{ Id = [string] $attempt.Id; Observation = 'absent' })
         }
         if (-not $script:Diag.Static) { $script:Diag.Static = Get-RiseStaticSummary -Items $summaryItems.ToArray() }
@@ -811,8 +811,8 @@ function Invoke-Acceptance {
     # Het logboek is van deze run alleen (Fresh) en blijft compact (hoogstens ongeveer 12 KB): wie het ophaalt, doet dat in stukken van 3000 tekens. Elke regel begint met een tijd en een niveau; de regel van
     # een poging heeft niveau ATT en de tijd waarop de poging begon (<tijd> [ATT] <id> ...), zodat een lezer de regels van elkaar kan scheiden.
     Start-RiseLog -Name 'acceptance' -Fresh -MaxBytes 12000
-    Write-RiseLog -Keep -Message 'legenda per poging (regel met [ATT]): <id> <uitkomst>/<verwacht> by=<bewust toegestaan> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event> al=<Test-AppLockerPolicy statisch> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>'
-    Write-RiseLog -Keep -Message 'al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script). L: applocker, deny-base (verbodslijst), allow-list (toegestane lijst), user-policy, os, firewall, right, edge. e=8002 toegestaan, 8003 en 3076 audit, 8004 en 3077 geblokkeerd. by=audit-3076: bewust toegestaan, alleen App Control blokkeert en dat staat in audit.'
+    Write-RiseLog -Keep -Message 'legenda per poging (regel met [ATT]): <id> <uitkomst>/<verwacht> ab=<waarom absent> by=<bewust toegestaan> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event> al=<Test-AppLockerPolicy statisch> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>'
+    Write-RiseLog -Keep -Message 'al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script). L: applocker, deny-base, allow-list, user-policy, defender-asr, os, firewall, right, edge. e=8002 toegestaan, 8003 en 3076 audit, 8004 en 3077 geblokkeerd, 1121 ASR. by=audit-3076: bewust toegestaan (alleen App Control, in audit). ab: missing (programma ontbreekt), profile (profiel noemt het niet).'
     # Eerst de launcher: zonder die is er niets te doen en is er nog niets gewijzigd (geen gebruiker, geen profiel, geen bestanden).
     $launcher = $null
     try {

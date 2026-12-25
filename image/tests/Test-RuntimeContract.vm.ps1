@@ -372,6 +372,7 @@ function New-RuntimeGoodProviders {
     $p.AppLockerStartType = { 'Automatic' }
     $p.AppLockerHash = { $hash }.GetNewClosure()
     $p.AppLockerExpected = { $hash }.GetNewClosure()
+    $p.AppLockerAccessibility = { [pscustomobject]@{ PolicyPresent = $true; Open = [string[]] @(); FixedOpen = [string[]] @() } }
     $p.Packs = { param($Profile, $Ceiling) , @([pscustomobject]@{ Name = 'rise-testapp'; Ok = $true }) }
     $p.PlatformApps = { param($Profile) , @() }
     $p.ForeignPacks = { param($Profile, $Ceiling) , [string[]] @() }

@@ -107,7 +107,9 @@ try {
             } | Sort-Object)
         $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
         $expected = @($data.toolRules.tools | Where-Object { $null -ne $_.PSObject.Properties['binaryName'] } | ForEach-Object { $_.binaryName + '|' + $_.productName + '|' + $microsoft })
-        Assert-Equal (($expected | Sort-Object) -join "`n") ($actual -join "`n") 'de uitzonderingen op uitgever zijn precies de hulpprogramma''s uit applocker.json'
+        # Dezelfde uitzondering (scp.exe, sftp.exe en ssh-keygen.exe delen de regel van ssh.exe: het product OpenSSH voor Windows) staat een keer in de XML.
+        Assert-Equal ((@($expected | Sort-Object -Unique)) -join "`n") ($actual -join "`n") 'de uitzonderingen op uitgever zijn precies de hulpprogramma''s uit applocker.json, elke uitzondering een keer'
+        Assert-Equal (@($actual | Select-Object -Unique).Count) @($actual).Count 'geen dubbele uitzonderingen'
         # De hulpprogramma's uit het ontwerp staan er nog, met dezelfde namen.
         $design = @()
         foreach ($tool in $expectedTools.Keys) {
@@ -207,6 +209,181 @@ try {
         }
         $pcalua = @($data.toolRules.tools | Where-Object { ([string] $_.file) -eq 'pcalua.exe' })[0]
         Assert-True (@($pcalua.paths) -contains '%WINDIR%\WinSxS\*\pcalua.exe') 'pcalua.exe is ook geweigerd in de componentmappen van WinSxS (daar heeft het bestand geen naam om op te letten)'
+    }
+
+    Invoke-ImageTest -Name 'applocker.json: de lijst van Microsoft (elf namen) en de bruikbare LOLBAS-bestanden (veertien) staan erin, elk met bron en bewijsstatus; wat een student of een pakket nodig heeft, staat er niet in' -Action {
+        $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
+        $byFile = @{}
+        foreach ($tool in $data.toolRules.tools) { $byFile[([string] $tool.file).ToLowerInvariant()] = $tool }
+        $microsoftList = [ordered]@{
+            'msbuild.exe' = 'MSBUILD.EXE'; 'wsl.exe' = 'WSL.EXE'; 'wslconfig.exe' = 'WSLCONFIG.EXE'; 'bash.exe' = 'BASH.EXE'; 'installutil.exe' = 'INSTALLUTIL.EXE'
+            'addinprocess.exe' = 'ADDINPROCESS.EXE'; 'addinprocess32.exe' = 'ADDINPROCESS32.EXE'; 'addinutil.exe' = 'ADDINUTIL.EXE'; 'aspnet_compiler.exe' = 'ASPNET_COMPILER.EXE'
+            'infdefaultinstall.exe' = 'INFDEFAULTINSTALL.EXE'; 'microsoft.workflow.compiler.exe' = 'MICROSOFT.WORKFLOW.COMPILER.EXE'
+        }
+        foreach ($file in $microsoftList.Keys) {
+            Assert-True ($byFile.ContainsKey($file)) "$file (lijst van Microsoft) staat in applocker.json"
+            $entry = $byFile[$file]
+            Assert-Equal 'learn-bypass' $entry.origin "$file heeft de bron van de lijst van Microsoft"
+            Assert-Equal $microsoftList[$file] $entry.binaryName "$file heeft de originele bestandsnaam zoals AppLocker die leest"
+            Assert-True (@('gemeten', 'afgeleid') -contains $entry.evidence) "$file heeft een bewijsstatus"
+        }
+        $lolbas = [ordered]@{
+            'diantz.exe' = 'DIANTZ.EXE'; 'makecab.exe' = 'MAKECAB.EXE'; 'fsutil.exe' = 'FSUTIL.EXE'; 'ie4uinit.exe' = 'IE4UINIT.EXE'; 'ngentask.exe' = 'NGENTASK.EXE'
+            'pnputil.exe' = 'PNPUTIL.EXE'; 'setres.exe' = 'SETRES.EXE'; 'stordiag.exe' = 'STORDIAG.EXE'; 'unregmp2.exe' = 'UNREGMP2.EXE'; 'setupugc.exe' = 'SETUPUGC.EXE'
+            'dnscmd.exe' = 'DNSCMD.EXE'; 'scp.exe' = '*'; 'sftp.exe' = '*'; 'ssh-keygen.exe' = '*'
+        }
+        foreach ($file in $lolbas.Keys) {
+            Assert-True ($byFile.ContainsKey($file)) "$file (LOLBAS) staat in applocker.json"
+            $entry = $byFile[$file]
+            Assert-Equal 'lolbas' $entry.origin "$file heeft de bron LOLBAS"
+            Assert-Equal $lolbas[$file] $entry.binaryName "$file heeft de originele bestandsnaam zoals AppLocker die leest"
+            Assert-True (@('gemeten', 'afgeleid') -contains $entry.evidence) "$file heeft een bewijsstatus"
+            Assert-True (([string] $entry.note) -match 'LOLBAS') "$file noemt zijn LOLBAS-categorie"
+        }
+        foreach ($file in 'scp.exe', 'sftp.exe', 'ssh-keygen.exe') {
+            Assert-Equal 'OPENSSH FOR WINDOWS' $byFile[$file].productName "${file}: de regel op het product, zoals ssh.exe"
+            Assert-Equal 'gemeten' $byFile[$file].evidence "${file}: gemeten (geen originele bestandsnaam, wel het product)"
+        }
+        # Wat niet op deze machine gemeten is, is afgeleid en heeft een tweede vangnet op pad.
+        foreach ($file in 'diantz.exe', 'setres.exe', 'dnscmd.exe') {
+            Assert-Equal 'afgeleid' $byFile[$file].evidence "$file stond niet op de werkplek: afgeleid"
+            Assert-True (@($byFile[$file].paths).Count -gt 0) "$file heeft de paden als tweede vangnet"
+        }
+        foreach ($file in 'msbuild.exe', 'wsl.exe', 'bash.exe', 'installutil.exe', 'makecab.exe', 'fsutil.exe', 'pnputil.exe') {
+            Assert-Equal 'gemeten' $byFile[$file].evidence "$file is op de werkplek gemeten"
+        }
+        foreach ($source in 'learn-bypass', 'lolbas', 'meting-werkplek-25dec') {
+            $entry = $data.bronnen.PSObject.Properties[$source]
+            Assert-True ($null -ne $entry) "de bron $source staat in bronnen"
+            Assert-True (([string] $entry.Value.naam).Length -gt 0) "de bron $source heeft een naam"
+        }
+        Assert-True (([string] $data.bronnen.'learn-bypass'.url) -match '^https://learn\.microsoft\.com/') 'de lijst van Microsoft heeft een Learn-adres'
+        Assert-Equal '2026-05-13' $data.bronnen.'learn-bypass'.bijgewerkt 'met de datum waarop Learn de pagina bijwerkte'
+        # De exceptions staan in de XML en maken een student niet blind voor wat de sessie nodig heeft: niets uit de lijst staat ook als applicatie van een pakket of als hulpprogramma voor de sessie.
+        $newFiles = @($microsoftList.Keys) + @($lolbas.Keys)
+        $needed = @('conhost.exe', 'dllhost.exe', 'taskhostw.exe', 'RuntimeBroker.exe', 'ctfmon.exe', 'sihost.exe', 'userinit.exe', 'rdpclip.exe', 'fontdrvhost.exe', 'WerFault.exe', 'rundll32.exe',
+            'svchost.exe', 'dwm.exe', 'winlogon.exe', 'LogonUI.exe', 'ApplicationFrameHost.exe', 'backgroundTaskHost.exe', 'smartscreen.exe', 'whoami.exe', 'hostname.exe', 'runonce.exe', 'explorer.exe', 'msedge.exe')
+        foreach ($file in $needed) { Assert-True ($newFiles -notcontains $file.ToLowerInvariant()) "$file is nodig voor de sessie en is niet nieuw in de lijst" }
+        $packFiles = @(Get-ChildItem -LiteralPath (Join-Path (Get-ImageRoot) 'packs') -Filter 'pack.json' -Recurse -File)
+        Assert-True ($packFiles.Count -ge 1) 'er is minstens een pakket'
+        foreach ($packFile in $packFiles) {
+            $pack = Get-Content -LiteralPath $packFile.FullName -Raw | ConvertFrom-Json
+            $programs = @(@($pack.startFiles | ForEach-Object { [string] $_.path }) + @(@($pack.children) | Where-Object { $null -ne $_ } | ForEach-Object { [string] $_.path }))
+            foreach ($program in $programs) {
+                $leaf = [System.IO.Path]::GetFileName($program.Replace('/', '\')).ToLowerInvariant()
+                Assert-True ($newFiles -notcontains $leaf) ("het pakket " + $pack.name + ' start ' + $leaf + ', dat studenten niet mogen starten')
+            }
+        }
+        # Elke uitzondering staat in de XML van een leeg profiel (de regel voor de map Windows).
+        $emptyDoc = Get-AppLockerDocument -Xml (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @())
+        $windowsRule = @(Get-Rules -Doc $emptyDoc -Collection 'Exe' | Where-Object { $_.GetAttribute('UserOrGroupSid') -eq $everyone -and $_.LocalName -eq 'FilePathRule' -and $_.SelectSingleNode('Conditions/FilePathCondition').GetAttribute('Path') -eq '%WINDIR%\*' })[0]
+        $binaryNames = @($windowsRule.SelectNodes('Exceptions/FilePublisherCondition') | ForEach-Object { $_.GetAttribute('BinaryName') })
+        foreach ($file in $microsoftList.Keys) { Assert-True ($binaryNames -contains $microsoftList[$file]) ("de XML weigert " + $microsoftList[$file]) }
+        foreach ($file in 'diantz.exe', 'makecab.exe', 'fsutil.exe', 'ie4uinit.exe', 'ngentask.exe', 'pnputil.exe', 'setres.exe', 'stordiag.exe', 'unregmp2.exe', 'setupugc.exe', 'dnscmd.exe') {
+            Assert-True ($binaryNames -contains $lolbas[$file]) ("de XML weigert " + $lolbas[$file])
+        }
+        Assert-True ($binaryNames -contains '*') 'de regel op het product OpenSSH voor Windows (ssh, scp, sftp en ssh-keygen) staat erin'
+        $paths = @($windowsRule.SelectNodes('Exceptions/FilePathCondition') | ForEach-Object { $_.GetAttribute('Path') })
+        foreach ($path in '%WINDIR%\System32\diantz.exe', '%WINDIR%\SysWOW64\dnscmd.exe', '%WINDIR%\System32\setres.exe') { Assert-True ($paths -contains $path) "de XML weigert ook het pad $path" }
+    }
+
+    Invoke-ImageTest -Name 'Toegankelijkheid: -Accessibility haalt de uitzondering voor osk, narrator en magnifier uit de regel voor Windows; utilman en sethc blijven geweigerd; onbekende id''s zijn een fout' -Action {
+        $data = Get-Content -LiteralPath (Join-Path $policyRoot 'applocker\applocker.json') -Raw | ConvertFrom-Json
+        $ids = @{ osk = 'OSK.EXE'; narrator = 'SR.EXE'; magnifier = 'SCREENMAGNIFIER.EXE' }
+        # De id's in applocker.json zijn dezelfde als in het profielschema en in het plafond.
+        $marked = @($data.toolRules.tools | Where-Object { $null -ne $_.PSObject.Properties['accessibilityId'] })
+        Assert-Equal 'magnifier,narrator,osk' ((@($marked | ForEach-Object { $_.accessibilityId }) | Sort-Object) -join ',') 'drie hulpmiddelen hebben een id'
+        $profileSchema = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'schemas\profile.schema.json') -Raw | ConvertFrom-Json
+        Assert-Equal 'magnifier,narrator,osk' ((@($profileSchema.properties.accessibility.properties.PSObject.Properties.Name) | Sort-Object) -join ',') 'het profielschema kent dezelfde id''s'
+        $ceilingSchema = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'schemas\ceiling.schema.json') -Raw | ConvertFrom-Json
+        Assert-Equal 'magnifier,narrator,osk' ((@($ceilingSchema.properties.accessibility.items.enum) | Sort-Object) -join ',') 'het plafondschema kent dezelfde id''s'
+        $configSchema = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'schemas\image-config.schema.json') -Raw | ConvertFrom-Json
+        Assert-Equal 'magnifier,narrator,osk' ((@($configSchema.properties.accessibility.properties.allowed.items.enum) | Sort-Object) -join ',') 'het configuratieschema kent dezelfde id''s'
+        Assert-Equal 'magnifier,narrator,osk' ((@($configSchema.properties.postBuild.properties.accessibility.items.enum) | Sort-Object) -join ',') 'ook voor het testprofiel'
+        # utilman en sethc zijn toegankelijkheid maar hebben geen id: buiten het plafond.
+        foreach ($file in 'utilman.exe', 'sethc.exe') {
+            $entry = @($data.toolRules.tools | Where-Object { $_.file -eq $file })[0]
+            Assert-True ($entry.toegankelijkheid -eq $true -and $null -eq $entry.PSObject.Properties['accessibilityId']) "$file is toegankelijkheid zonder id"
+        }
+
+        $getExceptions = {
+            param([string] $Xml)
+            $document = Get-AppLockerDocument -Xml $Xml
+            $rule = @(Get-Rules -Doc $document -Collection 'Exe' | Where-Object { $_.GetAttribute('UserOrGroupSid') -eq $everyone -and $_.LocalName -eq 'FilePathRule' -and $_.SelectSingleNode('Conditions/FilePathCondition').GetAttribute('Path') -eq '%WINDIR%\*' })[0]
+            return @($rule.SelectNodes('Exceptions/FilePublisherCondition') | ForEach-Object { $_.GetAttribute('BinaryName') })
+        }
+        $none = & $getExceptions (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @())
+        foreach ($name in @($ids.Values) + @('UTILMAN2.EXE', 'SETHC.EXE')) { Assert-True ($none -contains $name) "standaard geweigerd: $name" }
+        $emptyList = & $getExceptions (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility @())
+        Assert-Equal ($none -join ',') ($emptyList -join ',') 'een lege lijst verandert niets'
+        $nullList = & $getExceptions (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility $null)
+        Assert-Equal ($none -join ',') ($nullList -join ',') 'null verandert niets'
+        foreach ($case in @(@('osk'), @('narrator'), @('magnifier'), @('osk', 'magnifier'), @('osk', 'narrator', 'magnifier'), @('osk', 'osk'))) {
+            $names = & $getExceptions (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility $case)
+            foreach ($id in $ids.Keys) {
+                if ($case -contains $id) { Assert-True ($names -notcontains $ids[$id]) ("met " + ($case -join ',') + ": $id staat niet meer tussen de uitzonderingen") }
+                else { Assert-True ($names -contains $ids[$id]) ("met " + ($case -join ',') + ": $id blijft geweigerd") }
+            }
+            Assert-True ($names -contains 'UTILMAN2.EXE' -and $names -contains 'SETHC.EXE') ("met " + ($case -join ',') + ': utilman en sethc blijven geweigerd')
+            Assert-Equal ($none.Count - @($case | Select-Object -Unique).Count) $names.Count ("met " + ($case -join ',') + ': precies die uitzonderingen zijn weg')
+        }
+        # Het beleid verandert alleen daardoor: de vingerafdruk is anders met osk dan zonder, en gelijk bij een tweede keer.
+        $withOsk = Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility @('osk')
+        $plain = Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @()
+        Assert-True ((Get-RiseAppLockerFingerprint -Xml $withOsk) -ne (Get-RiseAppLockerFingerprint -Xml $plain)) 'andere vingerafdruk met osk'
+        Assert-Equal (Get-RiseAppLockerFingerprint -Xml $withOsk) (Get-RiseAppLockerFingerprint -Xml (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility @('osk'))) 'dezelfde vingerafdruk bij dezelfde invoer'
+        Assert-Equal (Get-RiseAppLockerFingerprint -Xml $withOsk) (Get-RiseAppLockerFingerprint -Xml (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility @('osk', 'osk'))) 'ook bij een dubbele id'
+        # Onbekende id's.
+        foreach ($bad in 'utilman', 'sethc', 'utilman.exe', 'Osk', 'magnify', 'x', 'osk,narrator') {
+            Assert-Throws -Action { Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility @($bad) } -Pattern 'Onbekend hulpmiddel voor toegankelijkheid' -Message ("een onbekend id: $bad")
+        }
+        Assert-Throws -Action { Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility @('osk', 'sethc') } -Pattern 'utilman\.exe en sethc\.exe staan buiten het plafond' -Message 'sethc naast een geldig id'
+        # De gegevens zelf: een accessibilityId moet kloppen.
+        foreach ($case in @(
+                @{ Name = 'bad-id'; Pattern = 'accessibilityId'; Edit = { param($d) $t = @($d.toolRules.tools | Where-Object { $_.file -eq 'osk.exe' })[0]; $t.accessibilityId = 'utilman' } },
+                @{ Name = 'id-without-flag'; Pattern = 'toegankelijkheid true'; Edit = { param($d) $t = @($d.toolRules.tools | Where-Object { $_.file -eq 'osk.exe' })[0]; $t.toegankelijkheid = $false } },
+                @{ Name = 'double-id'; Pattern = 'twee hulpprogramma'; Edit = { param($d) $t = @($d.toolRules.tools | Where-Object { $_.file -eq 'narrator.exe' })[0]; $t.accessibilityId = 'osk' } }
+            )) {
+            $badRoot = New-PolicyRootCopy -Name ('acc-' + $case.Name) -Edit $case.Edit
+            Assert-Throws -Action { Get-RiseAppLockerXml -PolicyRoot $badRoot -Apps @() } -Pattern $case.Pattern -Message ('applocker.json: ' + $case.Name)
+        }
+        # In de vorm deny maken de hulpmiddelen die aan staan ook geen verbodsregel.
+        $denyRoot = New-PolicyRootCopy -Name 'acc-deny' -Edit { param($d) $d.toolRules.mode = 'deny'; $d.toolRules.studentGroupSid = 'S-1-5-21-1000000000-2000000000-3000000000-1001' }
+        $denyDoc = Get-AppLockerDocument -Xml (Get-RiseAppLockerXml -PolicyRoot $denyRoot -Apps @() -Accessibility @('osk'))
+        $denyBinaries = @(Get-Rules -Doc $denyDoc -Collection 'Exe' | Where-Object { $_.GetAttribute('Action') -eq 'Deny' } | ForEach-Object { $_.SelectSingleNode('Conditions/FilePublisherCondition') } | Where-Object { $null -ne $_ } | ForEach-Object { $_.GetAttribute('BinaryName') })
+        Assert-True ($denyBinaries -notcontains 'OSK.EXE' -and $denyBinaries -contains 'SR.EXE') 'in de vorm deny: osk krijgt geen verbod, narrator wel'
+    }
+
+    Invoke-ImageTest -Name 'Get-RiseAppLockerAccessibility: leest uit het effectieve beleid welke hulpmiddelen een student kan starten' -Action {
+        $stateFor = {
+            param([string] $Xml)
+            $runner = { param($Action, $Arguments) if ($Action -eq 'service-state') { return [pscustomobject]@{ StartType = 'Automatic'; Status = 'Running' } }; return $Xml }.GetNewClosure()
+            return Get-RiseAppLockerState -Runner $runner
+        }
+        $result = Get-RiseAppLockerAccessibility -PolicyRoot $policyRoot -State (& $stateFor (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @()))
+        Assert-True $result.PolicyPresent 'de regel voor de map Windows is gevonden'
+        Assert-Equal 0 @($result.Open).Count 'standaard is niets open'
+        Assert-Equal 0 @($result.FixedOpen).Count 'en utilman en sethc zijn geweigerd'
+        $result = Get-RiseAppLockerAccessibility -PolicyRoot $policyRoot -State (& $stateFor (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility @('osk', 'magnifier')))
+        Assert-Equal 'magnifier,osk' (@($result.Open) -join ',') 'osk en magnifier zijn open'
+        Assert-Equal 0 @($result.FixedOpen).Count 'utilman en sethc blijven geweigerd'
+        # Via de Runner van de module (dezelfde weg als de probe).
+        $runner = { param($Action, $Arguments) if ($Action -eq 'service-state') { return [pscustomobject]@{ StartType = 'Automatic'; Status = 'Running' } }; return (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility @('narrator')) }.GetNewClosure()
+        $viaRunner = Get-RiseAppLockerAccessibility -PolicyRoot $policyRoot -Runner $runner
+        Assert-Equal 'narrator' (@($viaRunner.Open) -join ',') 'via de runner'
+        # Een beleid zonder uitzonderingen laat ook utilman en sethc starten: dat meldt FixedOpen.
+        $noExceptions = Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility @('osk', 'narrator', 'magnifier')
+        $document = Get-AppLockerDocument -Xml $noExceptions
+        foreach ($node in @($document.SelectNodes("//FilePublisherCondition[ancestor::Exceptions and (@BinaryName='UTILMAN2.EXE' or @BinaryName='SETHC.EXE')]"))) { [void] $node.ParentNode.RemoveChild($node) }
+        $opened = Get-RiseAppLockerAccessibility -PolicyRoot $policyRoot -State (& $stateFor $document.OuterXml)
+        Assert-Equal 'magnifier,narrator,osk' (@($opened.Open) -join ',') 'alles open'
+        Assert-Equal 'sethc.exe,utilman.exe' (@($opened.FixedOpen) -join ',') 'utilman en sethc zijn open: dat mag nooit'
+        # Geen beleid, of een beleid zonder de regel voor de map Windows: PolicyPresent is onwaar.
+        $empty = Get-RiseAppLockerAccessibility -PolicyRoot $policyRoot -State (& $stateFor '<AppLockerPolicy Version="1"></AppLockerPolicy>')
+        Assert-True (-not $empty.PolicyPresent) 'geen collecties: geen beleid'
+        $failing = { param($Action, $Arguments) throw 'geen AppLocker' }
+        $none = Get-RiseAppLockerAccessibility -PolicyRoot $policyRoot -Runner $failing
+        Assert-True (-not $none.PolicyPresent) 'een beleid dat niet te lezen is'
     }
 
     Invoke-ImageTest -Name 'Applicaties van het profiel: hash, uitgever of volledig pad, en de RISE-shell op hash' -Action {
@@ -459,7 +636,13 @@ catch {
             @{ Name = 'dezelfde bestandsnaam in kleine letters'; App = @{ Path = $demoPath; Publisher = $microsoft; BinaryName = 'powershell.exe' }; Pattern = 'powershell\.exe' }
             @{ Name = 'de tweede originele naam van pwsh'; App = @{ Path = $demoPath; Publisher = $microsoft; BinaryName = 'PWSH.DLL' }; Pattern = 'pwsh\.exe' }
             @{ Name = 'een patroon voor de uitgever'; App = @{ Path = $demoPath; Publisher = 'O=MICROSOFT*'; BinaryName = 'MSHTA.EXE' }; Pattern = 'mshta\.exe' }
-            @{ Name = 'het product van ssh.exe (alle programma''s van OpenSSH)'; App = @{ Path = 'C:\Program Files\OpenSSH\sftp.exe'; Publisher = $microsoft; ProductName = 'OPENSSH FOR WINDOWS' }; Pattern = 'ssh\.exe' }
+            @{ Name = 'het product van ssh.exe (alle programma''s van OpenSSH)'; App = @{ Path = 'C:\Program Files\OpenSSH\ssh-agent.exe'; Publisher = $microsoft; ProductName = 'OPENSSH FOR WINDOWS' }; Pattern = 'ssh\.exe' }
+            @{ Name = 'een Microsoft-applicatie met de originele bestandsnaam van msbuild (lijst van Microsoft)'; App = @{ Path = $demoPath; Publisher = $microsoft; BinaryName = 'MSBUILD.EXE' }; Pattern = 'msbuild\.exe' }
+            @{ Name = 'een Microsoft-applicatie met de originele bestandsnaam van installutil (lijst van Microsoft)'; App = @{ Path = $demoPath; Publisher = $microsoft; BinaryName = 'INSTALLUTIL.EXE' }; Pattern = 'installutil\.exe' }
+            @{ Name = 'een Microsoft-applicatie met de originele bestandsnaam van makecab (LOLBAS)'; App = @{ Path = $demoPath; Publisher = $microsoft; BinaryName = 'MAKECAB.EXE' }; Pattern = 'makecab\.exe' }
+            @{ Name = 'een applicatie die scp.exe heet'; App = @{ Path = 'C:\Program Files\Demo\scp.exe' }; Pattern = 'scp\.exe is een hulpprogramma' }
+            @{ Name = 'een applicatie die wsl.exe heet'; App = @{ Path = 'C:\Program Files\Demo\wsl.exe' }; Pattern = 'wsl\.exe is een hulpprogramma' }
+            @{ Name = 'het pad van diantz.exe (zonder gemeten bestandsnaam)'; App = @{ Path = (Join-Path $env:WINDIR 'System32\diantz.exe') }; Pattern = 'hulpprogramma' }
             @{ Name = 'een jokerteken als bestandsnaam'; App = @{ Path = $demoPath; Publisher = $microsoft; BinaryName = '*' }; Pattern = 'jokerteken' }
             @{ Name = 'een jokerteken als uitgever'; App = @{ Path = $demoPath; Publisher = '*'; BinaryName = 'DEMO.EXE' }; Pattern = 'verplicht' }
             @{ Name = 'een pad met de naam van cmd.exe in Program Files'; App = @{ Path = 'C:\Program Files\Demo\cmd.exe' }; Pattern = 'hulpprogramma' }
@@ -709,6 +892,50 @@ catch {
         }
         ('METING: ' + $found + ' van ' + $needed.Count + ' programma''s voor de sessie staan op deze machine en zijn toegestaan') | Out-Host
         Assert-True ($found -ge 5) 'er zijn programma''s getoetst'
+    }
+
+    # Een proefmap die Windows nabootst: de macro's %WINDIR% en %SYSTEM32% in het beleid wijzen naar de proefmap. Zo laat de toets zien
+    # dat een kopie van een programma dat Windows toestaat in een beschrijfbare map niet start, en in de mappen eromheen wel.
+    Invoke-ImageTest -Name 'AppLocker van Windows (als aanwezig): met accessibility mogen studenten osk, narrator en magnify starten (de originelen in System32), utilman en sethc niet, en beheerders alles' -Action {
+        $tools = [ordered]@{ osk = 'osk.exe'; narrator = 'narrator.exe'; magnifier = 'magnify.exe' }
+        $system32 = Join-Path $env:WINDIR 'System32'
+        $variants = [ordered]@{
+            standaard = @()
+            osk = @('osk')
+            alles = @('osk', 'narrator', 'magnifier')
+        }
+        $queries = New-Object System.Collections.Generic.List[object]
+        foreach ($name in $variants.Keys) {
+            $policyPath = Join-Path $workspace ('accessibility-' + $name + '.xml')
+            Set-Content -LiteralPath $policyPath -Value (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @() -Accessibility $variants[$name]) -Encoding UTF8
+            foreach ($file in @($tools.Values) + @('utilman.exe', 'sethc.exe', 'cmd.exe')) {
+                $queries.Add([pscustomobject]@{ Id = $name + '|student|' + $file; Xml = $policyPath; User = $studentsSid; Path = (Join-Path $system32 $file) })
+                $queries.Add([pscustomobject]@{ Id = $name + '|beheerder|' + $file; Xml = $policyPath; User = $administrators; Path = (Join-Path $system32 $file) })
+            }
+        }
+        $answers = Invoke-AppLockerQueries -Queries $queries.ToArray() -Workspace $workspace
+        if ($null -eq $answers) {
+            'SKIP: AppLocker ontbreekt' | Out-Host
+            return
+        }
+        $measured = 0
+        foreach ($name in $variants.Keys) {
+            foreach ($file in @($tools.Values) + @('utilman.exe', 'sethc.exe', 'cmd.exe')) {
+                $student = $answers[$name + '|student|' + $file]
+                $admin = $answers[$name + '|beheerder|' + $file]
+                Assert-True ($null -ne $student -and $student.Decision -ne 'FOUT') ("antwoord voor $name $file")
+                if ($student.Decision -eq 'BESTAAT-NIET') { continue }
+                $measured++
+                $id = @($tools.Keys | Where-Object { $tools[$_] -eq $file })
+                $expected = 'Denied'
+                if ($id.Count -eq 1 -and $variants[$name] -contains $id[0]) { $expected = 'Allowed' }
+                if ($expected -eq 'Allowed') { Assert-Equal 'Allowed' $student.Decision ("$name : $file mag voor een student starten") }
+                else { Assert-True ($student.Decision -in 'Denied', 'DeniedByDefault') ("$name : $file mag niet voor een student starten, kreeg " + $student.Decision) }
+                Assert-Equal 'Allowed' $admin.Decision ("$name : $file mag voor beheerders")
+                ('METING: ' + $name + ' ' + $file + ' voor een student: ' + $student.Decision + $(if ($student.Rule) { ' | ' + $student.Rule } else { '' })) | Out-Host
+            }
+        }
+        Assert-True ($measured -ge 6) 'er zijn bestanden getoetst'
     }
 
     # Een proefmap die Windows nabootst: de macro's %WINDIR% en %SYSTEM32% in het beleid wijzen naar de proefmap. Zo laat de toets zien

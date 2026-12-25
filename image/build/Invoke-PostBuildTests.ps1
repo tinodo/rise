@@ -39,6 +39,8 @@ function Invoke-TestVmCycle {
     $clock = $Context.Clock
     $sleep = $Context.Sleep
     $group = $Context.RunResourceGroup
+    # De modus per beleid (appControl.denyBase en appControl.allowList): bij een gemengde ronde telt de aanvalstest mee en zoekt de pipeline het bewijs voor de ondertekenaars (3076).
+    $appControlInfo = Get-AppControlMode -Config $Context.Config
     $session = [pscustomobject]@{
         ResourceGroup = $group
         VmName = $Plan.VmName
@@ -80,6 +82,7 @@ function Invoke-TestVmCycle {
         Early = $null
         AcceptanceStartedUtc = $null
         AppControlMode = $Mode
+        AppControlPolicies = $(if ($appControlInfo.HasOverride) { "verbodsbasis $($appControlInfo.DenyBase), toegestane lijst $($appControlInfo.AllowList)" } else { '' })
         Overlay = $null
         Reach = $null
     }
@@ -318,7 +321,7 @@ function Invoke-TestVmCycle {
             $warnings.Add('Een deel van de controle van het image is niet gemeten; zie de punten in de samenvatting.')
         }
 
-        if ($Mode -eq 'audit') {
+        if ($Mode -eq 'audit' -or $appControlInfo.Mixed) {
             $result.Stage = 'bewijs'
             try {
                 $result.Evidence = Invoke-TimedStep -Steps $steps -Name 'bewijs' -Clock $clock -Action {
@@ -379,7 +382,7 @@ function Invoke-TestVmCycle {
         }
         foreach ($warning in @(Get-EndStateWarning -EndState $result.EndState)) { $warnings.Add($warning) }
 
-        $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion
+        $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion -AppControl $appControlInfo
         foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
         foreach ($warning in @($verdict.Warnings)) { $warnings.Add($warning) }
         # Een test waarin de scripts uit de repository over het image zijn gezet (of dat is geprobeerd) bewijst het image niet: ze telt nooit als geslaagd.
@@ -522,7 +525,7 @@ function Invoke-PostBuildTests {
     $overlayLines = [System.Collections.Generic.List[string]]::new()
     $layersLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
-    $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })")
+    $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })$(if ($modeInfo.HasOverride) { "; per beleid: verbodsbasis $($modeInfo.DenyBase), toegestane lijst $($modeInfo.AllowList)$(if ($modeInfo.Mixed) { ' (gemengde ronde: het beleid in audit is verwacht, het gehandhaafde beleid en AppLocker tellen mee)' })" })")
     $failed = $false
     try {
         $plans = @(Get-TestVmPlan -Config $Context.Config -Settings $settings -RunId ([string] $Context.RunId) -RunAttempt $effective.RunAttempt)
@@ -541,7 +544,7 @@ function Invoke-PostBuildTests {
             }
             $cycle = Invoke-TestVmCycle -Context $effective -Settings $settings -Mode $modeInfo.Mode -Plan $plan -PostProfile $postProfile -ImageVersion $version -Sink $sink
             $results.Add($cycle)
-            foreach ($line in @(Format-TestVmLine -Result $cycle -Mode $modeInfo.Mode)) { $lines.Add($line) }
+            foreach ($line in @(Format-TestVmLine -Result $cycle -Mode $modeInfo.Mode -AppControl $modeInfo)) { $lines.Add($line) }
             foreach ($line in @(Get-FirstBootDiagnoseSectionLine -Result $cycle)) { $diagnoseLines.Add($line) }
             foreach ($line in @(Get-SafetyNetSectionLine -Result $cycle)) { $safetyNetLines.Add($line) }
             foreach ($line in @(Get-FirstBootFirewallSectionLine -Result $cycle)) { $firewallLines.Add($line) }

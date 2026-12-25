@@ -500,7 +500,11 @@ function Get-LayersStateSection {
         [object] $Probe,
 
         [AllowNull()]
-        [string] $Mode
+        [string] $Mode,
+
+        # Per beleid, alleen als de configuratie een modus per beleid heeft (appControl.denyBase of appControl.allowList): bijvoorbeeld 'verbodsbasis enforced, toegestane lijst audit'.
+        [AllowNull()]
+        [string] $Policies
     )
 
     $lines = [System.Collections.Generic.List[string]]::new()
@@ -556,7 +560,7 @@ function Get-LayersStateSection {
         $lines.Add("- De probe (gelezen na de eerste start) meldde $(if ($appLockerReasons.Count -gt 0) { 'de AppLocker-redenen ' + ($appLockerReasons -join ', ') } else { 'geen AppLocker-reden (geen applocker-not-running en geen applocker-rules-differ)' }). De probe controleert dezelfde vingerafdruk en of de dienst draait.")
     }
     $modeText = $(if ($Mode) { $Mode } else { 'onbekend' })
-    $lines.Add("- appControl.mode van deze run: $modeText. Die modus bepaalt de basisbeleiden van App Control (WDAC, zie hieronder). apply-profile.ps1 maakt het AppLocker-beleid zonder -AuditOnly (gelezen in de code, niet gemeten): de EnforcementMode van AppLocker staat in de tabel hierboven en volgt niet uit appControl.mode.")
+    $lines.Add("- appControl.mode van deze run: $modeText$(if ($Policies) { " ($Policies)" }). Die modus bepaalt de basisbeleiden van App Control (WDAC, zie hieronder). apply-profile.ps1 maakt het AppLocker-beleid zonder -AuditOnly (gelezen in de code, niet gemeten): de EnforcementMode van AppLocker staat in de tabel hierboven en volgt niet uit appControl.mode.")
     $ciLines = @(Get-LayersPrefixedLine -Part $part -Prefix 'CITOOL')
     $lines.Add('')
     if ($ciLines.Count -eq 0) {
@@ -698,7 +702,7 @@ function Get-LayersWdacSection {
     if ([int] $data.logsize -ge 0 -and [int] $data.maxsize -gt 0) {
         $percent = [int] [math]::Round(100.0 * [double] $data.logsize / [double] $data.maxsize, 0)
         $wrapped = $(if ([int] $data.oldest -gt 1) { "; het oudste record dat er nog is, heeft nummer $($data.oldest) (nummer 1 is de eerste gebeurtenis van het logboek: records ervoor zijn overschreven, want het logboek is circulair)" } elseif ([int] $data.oldest -eq 1) { '; het oudste record is nummer 1: er is nog niets overschreven' } else { '' })
-        $lines.Add("- Het logboek Microsoft-Windows-CodeIntegrity/Operational is $($data.logsize) bytes groot bij een maximum van $($data.maxsize) bytes ($percent%), met $($data.records) records$wrapped. $(if ([int] $data.maxsize -eq 67108864) { 'Het maximum is 64 MB: dat heeft het veiligheidsnet gezet (sectie Veiligheidsnet).' } else { 'Het maximum is niet 64 MB: het veiligheidsnet zette het niet (er was geen net, of het zetten mislukte) of het is later veranderd.' })")
+        $lines.Add("- Het logboek Microsoft-Windows-CodeIntegrity/Operational is $($data.logsize) bytes groot bij een maximum van $($data.maxsize) bytes ($percent%), met $($data.records) records$wrapped. $(if ([int] $data.maxsize -eq 67108864) { 'Het maximum is 64 MB: dat heeft het veiligheidsnet gezet (sectie Veiligheidsnet) of de bouw van het image (Build-Policy.ps1, sinds 25 december 2026).' } else { 'Het maximum is niet 64 MB: het veiligheidsnet zette het niet (er was geen net, of het zetten mislukte), het image heeft het niet gebakken (een image van voor 25 december 2026) of het is later veranderd.' })")
     }
     else {
         $lines.Add('- De grootte en het maximum van het logboek Code Integrity zijn NIET (volledig) gelezen: zie de regels CILOG hieronder.')
@@ -804,7 +808,7 @@ function Get-LayersSectionLine {
     }
 
     foreach ($line in @(Get-LayersLogSection -Part $late.LogPart)) { $lines.Add($line) }
-    foreach ($line in @(Get-LayersStateSection -Layers $layers -Probe (Get-OptionalProperty -InputObject $Result -Name 'Probe') -Mode $mode)) { $lines.Add($line) }
+    foreach ($line in @(Get-LayersStateSection -Layers $layers -Probe (Get-OptionalProperty -InputObject $Result -Name 'Probe') -Mode $mode -Policies ([string] (Get-OptionalProperty -InputObject $Result -Name 'AppControlPolicies' -Default '')))) { $lines.Add($line) }
     foreach ($line in @(Get-LayersEventSection -Layers $layers)) { $lines.Add($line) }
     foreach ($line in @(Get-LayersUserDataSection -Part (Get-LayersPart -Layers $layers -Name 'userdata'))) { $lines.Add($line) }
     foreach ($line in @(Get-LayersWdacSection -Layers $layers)) { $lines.Add($line) }

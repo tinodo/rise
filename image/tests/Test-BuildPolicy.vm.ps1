@@ -264,6 +264,178 @@ Invoke-ImageTest -Name 'Build-Policy: de modus komt uit de parameter, anders uit
     finally { Remove-Environment $environment }
 }
 
+Invoke-ImageTest -Name 'Build-Policy: een modus per beleid (appControl.denyBase en appControl.allowList): de eerste gehandhaafde bouw handhaaft alleen de verbodsbasis, en wat een auditversie is, zegt de bouw' -Action {
+    # Verbodsbasis gehandhaafd, toegestane lijst in audit: onopgeloste ondertekenaars zijn dan toegestaan (de toegestane lijst staat in audit).
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit' -DenyBase 'enforced'
+    try {
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 0 $result.Exit ('alleen de verbodsbasis gehandhaafd: ' + $result.Text)
+        Assert-True ($result.Text -match 'modus van applicatiecontrole: audit \(configuratie\)') 'de modus voor beide blijft audit'
+        Assert-True ($result.Text -match 'modus per beleid: verbodsbasis enforced \(configuratie\), toegestane lijst audit \(configuratie\); een van beide is audit: dit is een auditversie en nooit bruikbaar voor een examen') ('de regel per beleid: ' + $result.Text)
+        $work = Join-Path $environment.BuildRoot 'work\appcontrol'
+        $denyText = [System.IO.File]::ReadAllText((Join-Path $work 'base-deny.xml'))
+        $allowText = [System.IO.File]::ReadAllText((Join-Path $work 'base-allow.xml'))
+        Assert-True (-not ($denyText -match '(?i)Enabled:Audit Mode')) 'de verbodsbasis heeft optie 3 niet'
+        Assert-True ($allowText -match '(?i)Enabled:Audit Mode') 'de toegestane lijst heeft optie 3 wel'
+        $deny = @(Test-RiseAppControlPolicyMode -Path @((Join-Path $work 'base-deny.xml')) -RequireEnforced)
+        Assert-Equal 'enforced' $deny[0].Mode 'de verbodsbasis is gehandhaafd'
+        $allow = @(Test-RiseAppControlPolicyMode -Path @((Join-Path $work 'base-allow.xml')))
+        Assert-Equal 'audit' $allow[0].Mode 'de toegestane lijst is audit'
+        Assert-True ($deny[0].Name -notmatch 'Audit' -and $allow[0].Name -match 'Audit') ('de namen volgen de modus: ' + $deny[0].Name + ' en ' + $allow[0].Name)
+        $plan = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks)
+        Assert-Equal 0 $plan.Exit 'het plan slaagt ook'
+        Assert-True ($plan.Text -match 'modus per beleid: verbodsbasis enforced') 'het plan noemt de modus per beleid'
+    }
+    finally { Remove-Environment $environment }
+
+    # Een override wint van de parameter -AppControlMode (de pipeline geeft de modus van de configuratie door): audit uit de parameter laat de override staan.
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'enforced' -DenyBase 'enforced' -AllowList 'enforced' -ResolveSigners
+    try {
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 0 $result.Exit ('beide gehandhaafd met een override die hetzelfde zegt: ' + $result.Text)
+        Assert-True ($result.Text -match 'modus per beleid: verbodsbasis enforced \(configuratie\), toegestane lijst enforced \(configuratie\)\r?\n') 'de regel per beleid noemt geen auditversie'
+        Assert-True (-not ($result.Text -match 'auditversie')) 'een gehandhaafde bouw noemt geen auditversie'
+        $work = Join-Path $environment.BuildRoot 'work\appcontrol'
+        $modes = @(Test-RiseAppControlPolicyMode -Path @((Join-Path $work 'base-allow.xml'), (Join-Path $work 'base-deny.xml')) -RequireEnforced)
+        Assert-Equal 'enforced,enforced' (($modes | ForEach-Object { $_.Mode }) -join ',') 'allebei gehandhaafd'
+    }
+    finally { Remove-Environment $environment }
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'enforced' -DenyBase 'enforced'
+    try {
+        $viaParameter = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Mode audit -Apply
+        Assert-Equal 0 $viaParameter.Exit ('de parameter audit met de override enforced: ' + $viaParameter.Text)
+        Assert-True ($viaParameter.Text -match 'modus van applicatiecontrole: audit \(parameter\)') 'de modus komt uit de parameter'
+        Assert-True ($viaParameter.Text -match 'modus per beleid: verbodsbasis enforced \(configuratie\), toegestane lijst audit \(parameter\)') ('de override wint van de parameter: ' + $viaParameter.Text)
+    }
+    finally { Remove-Environment $environment }
+
+    # De toegestane lijst gehandhaafd en de verbodsbasis in audit kan ook; de toegestane lijst weigert dan onopgeloste ondertekenaars.
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit' -AllowList 'enforced'
+    try {
+        $refused = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 1 $refused.Exit 'een gehandhaafde toegestane lijst weigert onopgeloste ondertekenaars, ook als de modus audit is'
+        Assert-True ($refused.Text -match 'FOUT: platform-signers-unresolved') ('de reden: ' + $refused.Text)
+        Assert-True (-not (Test-Path -LiteralPath $environment.Policy)) 'er is niets geschreven'
+    }
+    finally { Remove-Environment $environment }
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit' -AllowList 'enforced' -ResolveSigners
+    try {
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 0 $result.Exit ('met vastgestelde ondertekenaars slaagt het: ' + $result.Text)
+        $work = Join-Path $environment.BuildRoot 'work\appcontrol'
+        Assert-True ([System.IO.File]::ReadAllText((Join-Path $work 'base-deny.xml')) -match '(?i)Enabled:Audit Mode') 'de verbodsbasis staat in audit'
+        Assert-True (-not ([System.IO.File]::ReadAllText((Join-Path $work 'base-allow.xml')) -match '(?i)Enabled:Audit Mode')) 'de toegestane lijst is gehandhaafd'
+    }
+    finally { Remove-Environment $environment }
+
+    # Een productiebouw (mode enforced) met een beleid in audit bestaat niet: dat is een fout, in het plan en bij -Apply, en er wordt niets geschreven.
+    foreach ($case in @(@{ Name = 'denyBase'; Deny = 'audit'; Allow = '' }, @{ Name = 'allowList'; Deny = ''; Allow = 'audit' })) {
+        $environment = New-BuildPolicyEnvironment -ConfigMode 'enforced' -DenyBase $case.Deny -AllowList $case.Allow -ResolveSigners
+        try {
+            foreach ($apply in $false, $true) {
+                $label = $case.Name + $(if ($apply) { ' (apply)' } else { ' (plan)' })
+                $result = if ($apply) { Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply } else { Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) }
+                Assert-Equal 1 $result.Exit "mode enforced met $label op audit is een fout"
+                Assert-True ($result.Text -match 'FOUT: mode-override-audit') ('de reden bij ' + $label + ': ' + $result.Text)
+                Assert-True (-not (Test-Path -LiteralPath $environment.Policy)) "$label schrijft niets"
+            }
+        }
+        finally { Remove-Environment $environment }
+    }
+    # Ook de parameter -AppControlMode enforced met een override audit uit de configuratie.
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit' -DenyBase 'audit' -ResolveSigners
+    try {
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Mode enforced
+        Assert-Equal 1 $result.Exit 'de parameter enforced met denyBase audit is een fout'
+        Assert-True ($result.Text -match 'FOUT: mode-override-audit') ('de reden: ' + $result.Text)
+    }
+    finally { Remove-Environment $environment }
+
+    # Een onbekende waarde is een fout van de configuratie.
+    foreach ($case in @(@{ Key = 'denyBase'; Pattern = 'config-mode-deny-base'; Deny = 'bijna'; Allow = '' }, @{ Key = 'allowList'; Pattern = 'config-mode-allow-list'; Deny = ''; Allow = 'bijna' })) {
+        $environment = New-BuildPolicyEnvironment -ConfigMode 'audit' -DenyBase $case.Deny -AllowList $case.Allow
+        try {
+            $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks)
+            Assert-Equal 1 $result.Exit ('een onbekende waarde voor ' + $case.Key)
+            Assert-True ($result.Text -match ('FOUT: ' + $case.Pattern)) ('de reden: ' + $result.Text)
+        }
+        finally { Remove-Environment $environment }
+    }
+}
+
+Invoke-ImageTest -Name 'Build-Policy: het plafond krijgt de toegankelijkheid uit de configuratie en volgt ceiling.schema.json; zonder de sectie blijft het plafond zoals het was' -Action {
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit' -Accessibility @('osk', 'magnifier')
+    try {
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 0 $result.Exit ('met toegankelijkheid in het plafond: ' + $result.Text)
+        Assert-True ($result.Text -match 'toegankelijkheid in het plafond: magnifier,osk') 'de bouw noemt de hulpmiddelen, gesorteerd'
+        $json = [System.IO.File]::ReadAllText((Join-Path $environment.Policy 'ceiling.json'))
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'ceiling.schema.json').Count 'ceiling.json volgt het schema'
+        $ceiling = $json | ConvertFrom-Json
+        Assert-Equal 'magnifier,osk' (@($ceiling.accessibility) -join ',') 'het plafond noemt magnifier en osk'
+        Assert-True ($json -cmatch '"accessibility": \[\r?\n\s+"magnifier",\r?\n\s+"osk"\r?\n\s+\]') 'vaste volgorde en inspringing'
+        # De runtime leest het plafond met zijn eigen lezer: een profiel dat osk aanzet, is geldig; narrator niet.
+        $profile = ConvertFrom-Json '{"schemaVersion":1,"profileId":"p1","packs":[],"apps":[],"sites":[],"accessibility":{"osk":true,"narrator":false}}'
+        Assert-True (Test-RiseProfile -Profile $profile -Ceiling $ceiling).Valid 'een profiel binnen het plafond'
+        $outside = ConvertFrom-Json '{"schemaVersion":1,"profileId":"p1","packs":[],"apps":[],"sites":[],"accessibility":{"narrator":true}}'
+        Assert-True (@((Test-RiseProfile -Profile $outside -Ceiling $ceiling).Reasons) -contains 'accessibility-outside-ceiling') 'narrator staat niet in het plafond'
+    }
+    finally { Remove-Environment $environment }
+
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit'
+    try {
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 0 $result.Exit ('zonder de sectie: ' + $result.Text)
+        Assert-True ($result.Text -match 'toegankelijkheid in het plafond: geen') 'de bouw noemt geen hulpmiddelen'
+        $json = [System.IO.File]::ReadAllText((Join-Path $environment.Policy 'ceiling.json'))
+        Assert-True ($json -notmatch 'accessibility') 'ceiling.json heeft de eigenschap niet'
+    }
+    finally { Remove-Environment $environment }
+
+    foreach ($case in @(@{ Name = 'utilman'; List = @('utilman'); Pattern = 'config-accessibility' }, @{ Name = 'sethc'; List = @('sethc'); Pattern = 'config-accessibility' }, @{ Name = 'dubbel'; List = @('osk', 'osk'); Pattern = 'config-accessibility-duplicate' })) {
+        $environment = New-BuildPolicyEnvironment -ConfigMode 'audit' -Accessibility $case.List
+        try {
+            $result = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks)
+            Assert-Equal 1 $result.Exit ($case.Name + ' staat buiten het plafond')
+            Assert-True ($result.Text -match ('FOUT: ' + $case.Pattern)) ('de reden bij ' + $case.Name + ': ' + $result.Text)
+        }
+        finally { Remove-Environment $environment }
+    }
+}
+
+Invoke-ImageTest -Name 'Build-Policy: het logboek van Code Integrity krijgt 64 MB en wordt teruggelezen; een mislukking of een andere grootte stopt de bouw' -Action {
+    $environment = New-BuildPolicyEnvironment
+    try {
+        $hooks = New-BuildPolicyHooks
+        $plan = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks
+        Assert-Equal 0 $plan.Exit ('het plan: ' + $plan.Text)
+        Assert-Equal 0 $hooks.State.LogCalls.Count 'het plan zet niets'
+        Assert-True ($plan.Text -match 'PLAN: het logboek Microsoft-Windows-CodeIntegrity/Operational krijgt een maximale grootte van 64 MB') 'het plan noemt de stap'
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
+        Assert-Equal 0 $result.Exit ('-Apply: ' + $result.Text)
+        Assert-Equal 1 $hooks.State.LogCalls.Count 'een keer gezet'
+        Assert-Equal 'Microsoft-Windows-CodeIntegrity/Operational|67108864' $hooks.State.LogCalls[0] 'het logboek van Code Integrity, 64 MB'
+        Assert-True ($result.Text -match '- logboek Microsoft-Windows-CodeIntegrity/Operational: maximale grootte 67108864 bytes') 'de bouw meldt de teruggelezen grootte'
+        $lines = @($result.Lines)
+        Assert-Equal 'Build-Policy.ps1 klaar.' $lines[$lines.Count - 1] 'de laatste regel blijft klaar'
+    }
+    finally { Remove-Environment $environment }
+
+    foreach ($case in @(@{ Name = 'wevtutil mislukt'; Fail = $true; Size = 67108864; Pattern = 'FOUT: ci-log-size: wevtutil mislukt \(nep\)' }, @{ Name = 'een andere grootte teruggelezen'; Fail = $false; Size = 1052672; Pattern = 'FOUT: ci-log-size: de grootte van Microsoft-Windows-CodeIntegrity/Operational is 1052672 bytes' })) {
+        $environment = New-BuildPolicyEnvironment
+        try {
+            $hooks = New-BuildPolicyHooks
+            $hooks.State.FailLog = $case.Fail
+            $hooks.State.LogSize = $case.Size
+            $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
+            Assert-Equal 1 $result.Exit ($case.Name + ': de bouw stopt')
+            Assert-True ($result.Text -match $case.Pattern) ($case.Name + ': ' + $result.Text)
+            foreach ($line in $result.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7e]{0,700}\z') ($case.Name + ': ASCII') }
+        }
+        finally { Remove-Environment $environment }
+    }
+}
+
 Invoke-ImageTest -Name 'Build-Policy: firewallregels per eindpunt en per programma van het pakket, gebonden aan het programma' -Action {
     $environment = New-BuildPolicyEnvironment
     try {

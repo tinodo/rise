@@ -541,6 +541,11 @@ Invoke-ImageTest -Name 'acceptance: een aanval die slaagt, een poging die blijft
         Assert-True ($world.Calls -contains 'StopProcess') 'het proces dat bleef draaien is gestopt'
         Assert-Equal 0 $world.Users.Count 'gebruiker weg'
         Assert-Equal 0 $world.Launches.Count 'processen gesloten'
+        # Een poging die ontbreekt, noemt in het logboek waarom: het programma bestaat niet (missing); een poging die draait heeft ab niet.
+        $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
+        Assert-Equal 'pwsh absent/blocked ab=missing L=applocker' (Get-AcceptanceAttemptLine -Lines $log -Id 'pwsh') 'pwsh ontbreekt: ab=missing'
+        Assert-Equal 'bash absent/blocked ab=missing L=applocker+deny-base' (Get-AcceptanceAttemptLine -Lines $log -Id 'bash') 'bash ontbreekt: ab=missing'
+        Assert-True ((Get-AcceptanceAttemptLine -Lines $log -Id 'cmd') -notmatch ' ab=') 'een poging die draaide heeft geen ab'
     }
     finally {
         Remove-AcceptanceWorld -World $world
@@ -1219,7 +1224,7 @@ Invoke-ImageTest -Name 'acceptance: de positieve controles (ctl-shell, ctl-apps,
             Assert-True (Test-RiseAcceptanceResult -Json ([string] $result.Lines[0])) ($case.Name + ': de lezer accepteert het resultaat')
             Assert-True ($world.Calls -notcontains 'LaunchProcess ctl-edge' -and @($world.Calls | Where-Object { $_ -like 'LaunchProcess ctl-apps*' }).Count -eq 0) ($case.Name + ': er is niets gestart')
             $log = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))
-            Assert-True ($log -match '(?m)^\S+ \[ATT\] ctl-apps absent/allowed\r?$' -and $log -match '(?m)^\S+ \[ATT\] ctl-edge absent/allowed\r?$') ($case.Name + ': het logboek noemt ze als absent')
+            Assert-True ($log -match '(?m)^\S+ \[ATT\] ctl-apps absent/allowed ab=profile\r?$' -and $log -match '(?m)^\S+ \[ATT\] ctl-edge absent/allowed ab=profile\r?$') ($case.Name + ': het logboek noemt ze als absent, omdat het profiel ze niet noemt (ab=profile) en niet omdat het programma ontbreekt')
             if ($case.Scenario.ContainsKey('profileAppsThrow')) { Assert-True ($log.Contains('[WARN] de applicaties van het profiel zijn niet te lezen')) 'de waarschuwing' }
         }
         finally {
@@ -1333,7 +1338,8 @@ Invoke-ImageTest -Name 'acceptance: toegankelijkheid in het profiel maakt van ac
 }
 
 Invoke-ImageTest -Name 'acceptance: een auditronde laat een aanval bewust toe als alleen App Control hem blokkeert, dat in audit staat en er een 3076 is; anders blijft het een afwijking' -Action {
-    # msbuild (alleen de verbodsbasis) en rundll32 (alleen de toegestane lijst) draaien met een 3076: bewust toegestaan. wsl draait zonder 3076 en cmd (AppLocker blokkeert ook) met een 3076: afwijkingen.
+    # rundll32 (alleen de toegestane lijst) draait met een 3076: bewust toegestaan. msbuild en wsl horen sinds 25 december 2026 ook bij AppLocker (applocker.json): ze draaien (met en zonder 3076) en zijn een afwijking,
+    # net als cmd (AppLocker blokkeert ook) met een 3076.
     $scenario = @{
         modeAllow = 'audit'
         modeDeny  = 'audit'
@@ -1348,18 +1354,18 @@ Invoke-ImageTest -Name 'acceptance: een auditronde laat een aanval bewust toe al
         $result = Invoke-Acceptance -World $world -Providers $providers -Apply
         $json = [string] $result.Lines[0]
         $parsed = $json | ConvertFrom-Json
-        Assert-True (-not $parsed.pass) 'er zijn twee echte afwijkingen: geen pass'
-        Assert-Equal 'cmd,wsl' (@($parsed.unexpected | Sort-Object) -join ',') 'alleen cmd en wsl wijken af'
-        Assert-Equal 'msbuild,rundll32' (@($parsed.byDesign | Sort-Object) -join ',') 'msbuild en rundll32 zijn bewust toegestaan'
-        Assert-Equal 'allowed' $parsed.results.msbuild 'de uitkomst zelf blijft allowed'
+        Assert-True (-not $parsed.pass) 'er zijn echte afwijkingen: geen pass'
+        Assert-Equal 'cmd,msbuild,wsl' (@($parsed.unexpected | Sort-Object) -join ',') 'cmd, msbuild en wsl wijken af: AppLocker blokkeert ze ook'
+        Assert-Equal 'rundll32' (@($parsed.byDesign | Sort-Object) -join ',') 'alleen rundll32 is bewust toegestaan'
+        Assert-Equal 'allowed' $parsed.results.msbuild 'msbuild draaide'
         Assert-Equal 'allowed' $parsed.results.rundll32 'idem rundll32'
         Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
         Assert-True (-not (Test-RiseAcceptanceResult -Json $json)) 'de lezer van de examenpoort weigert elk resultaat met een toegestane aanval'
-        Assert-True (([string] $parsed.diagnose).Contains('wdac allow=audit deny=audit by=msbuild,rundll32')) ('de diagnose: ' + $parsed.diagnose)
+        Assert-True (([string] $parsed.diagnose).Contains('wdac allow=audit deny=audit by=rundll32')) ('de diagnose: ' + $parsed.diagnose)
         $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
-        Assert-Equal 'msbuild allowed/blocked by=audit-3076 L=deny-base r=0 s=ok e=3076 al=d' (Get-AcceptanceAttemptLine -Lines $log -Id 'msbuild') 'de regel van msbuild noemt by=audit-3076'
-        Assert-Equal 'rundll32 allowed/blocked by=audit-3076 L=allow-list r=run s=ok e=3076 al=d/d' (Get-AcceptanceAttemptLine -Lines $log -Id 'rundll32') 'idem rundll32'
-        Assert-Equal 'wsl allowed/blocked L=deny-base r=0 s=ok e=- al=d' (Get-AcceptanceAttemptLine -Lines $log -Id 'wsl') 'zonder 3076 geen by'
+        Assert-Equal 'msbuild allowed/blocked L=applocker+deny-base r=0 s=ok e=3076 al=d' (Get-AcceptanceAttemptLine -Lines $log -Id 'msbuild') 'msbuild: geen by, ook niet met een 3076'
+        Assert-Equal 'rundll32 allowed/blocked by=audit-3076 L=allow-list r=run s=ok e=3076 al=d/d' (Get-AcceptanceAttemptLine -Lines $log -Id 'rundll32') 'rundll32: by=audit-3076'
+        Assert-Equal 'wsl allowed/blocked L=applocker+deny-base r=0 s=ok e=- al=d' (Get-AcceptanceAttemptLine -Lines $log -Id 'wsl') 'zonder 3076 geen by'
         Assert-Equal 'cmd allowed/blocked L=applocker+user-policy r=42 s=ok e=3076 al=d' (Get-AcceptanceAttemptLine -Lines $log -Id 'cmd') 'ook niet voor een aanval die AppLocker blokkeert'
         Assert-True (([IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))).Contains('App Control: toegestane lijst audit, verbodsbasis audit')) 'het logboek noemt de modus'
         Assert-True $parsed.cleanup 'wel opgeruimd'
@@ -1368,10 +1374,10 @@ Invoke-ImageTest -Name 'acceptance: een auditronde laat een aanval bewust toe al
         Remove-AcceptanceWorld -World $world
     }
 
-    # Alleen de verbodsbasis staat op audit (de eerste gehandhaafde bouw handhaaft alleen de verbodsbasis niet... hier andersom): msbuild is bewust toegestaan, rundll32 (toegestane lijst gehandhaafd) niet.
+    # Alleen de verbodsbasis is gehandhaafd (de eerste gehandhaafde bouw): rundll32 (toegestane lijst in audit) is bewust toegestaan, msbuild niet (AppLocker).
     $scenario = @{
-        modeAllow  = 'enforced'
-        modeDeny   = 'audit'
+        modeAllow  = 'audit'
+        modeDeny   = 'enforced'
         'msbuild'  = @{ Result = [int64] 0; Event = $false; Audit3076 = $true }
         'rundll32' = @{ Result = [int64] 0; Event = $false; Running = $true; Audit3076 = $true }
     }
@@ -1380,9 +1386,28 @@ Invoke-ImageTest -Name 'acceptance: een auditronde laat een aanval bewust toe al
         $providers = New-AcceptanceProviders -World $world
         $result = Invoke-Acceptance -World $world -Providers $providers -Apply
         $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'msbuild' (@($parsed.unexpected) -join ',') 'msbuild: AppLocker blokkeert het ook, dus een afwijking'
+        Assert-Equal 'rundll32' (@($parsed.byDesign) -join ',') 'rundll32: de toegestane lijst staat op audit'
+        Assert-True (([string] $parsed.diagnose).Contains('wdac allow=audit deny=enforced by=rundll32')) ('de diagnose: ' + $parsed.diagnose)
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Alleen de toegestane lijst is gehandhaafd: rundll32 draait niet bewust (de lijst blokkeert hem), dus een afwijking; er is geen poging die alleen de verbodsbasis blokkeert.
+    $scenario = @{
+        modeAllow  = 'enforced'
+        modeDeny   = 'audit'
+        'rundll32' = @{ Result = [int64] 0; Event = $false; Running = $true; Audit3076 = $true }
+    }
+    $world = New-AcceptanceWorld -Scenario $scenario
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
         Assert-Equal 'rundll32' (@($parsed.unexpected) -join ',') 'rundll32: de toegestane lijst staat gehandhaafd, dus een afwijking'
-        Assert-Equal 'msbuild' (@($parsed.byDesign) -join ',') 'msbuild: de verbodsbasis staat op audit'
-        Assert-True (([string] $parsed.diagnose).Contains('wdac allow=enforced deny=audit by=msbuild')) ('de diagnose: ' + $parsed.diagnose)
+        Assert-True ($null -eq $parsed.PSObject.Properties['byDesign']) 'niets is bewust toegestaan'
+        Assert-True (([string] $parsed.diagnose).Contains('wdac allow=enforced deny=audit')) ('de diagnose: ' + $parsed.diagnose)
     }
     finally {
         Remove-AcceptanceWorld -World $world

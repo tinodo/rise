@@ -956,6 +956,91 @@ try {
         Assert-True ($v.Passed -and ($v.Warnings -join ' ') -match 'opruimen') 'opruimen op de VM dat niet lukte, is een waarschuwing'
     }
 
+    Invoke-ImageTest -Name 'Modus per beleid: Get-AppControlMode geeft per beleid de modus, mode is alleen enforced als beide gehandhaafd zijn, en mode enforced met een override audit is een fout' -Action {
+        $config = [pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'audit' } }
+        $plain = Get-AppControlMode -Config $config
+        Assert-True ($plain.DenyBase -eq 'audit' -and $plain.AllowList -eq 'audit' -and -not $plain.Mixed -and -not $plain.HasOverride) 'zonder overrides geldt mode voor beide'
+        $first = Get-AppControlMode -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'audit'; denyBase = 'enforced' } })
+        Assert-Equal 'audit' $first.Mode 'de eerste gehandhaafde bouw is nog een auditversie (de toegestane lijst staat in audit)'
+        Assert-True ($first.DenyBase -eq 'enforced' -and $first.AllowList -eq 'audit' -and $first.Mixed -and $first.HasOverride -and $first.FromConfig) 'alleen de verbodsbasis gehandhaafd'
+        Assert-True (Test-AuditVersion -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'audit'; denyBase = 'enforced' } })) 'een gemengde bouw is een auditversie: nooit bruikbaar voor een examen'
+        $reverse = Get-AppControlMode -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'audit'; allowList = 'enforced' } })
+        Assert-True ($reverse.Mode -eq 'audit' -and $reverse.AllowList -eq 'enforced' -and $reverse.DenyBase -eq 'audit' -and $reverse.Mixed) 'alleen de toegestane lijst gehandhaafd'
+        $both = Get-AppControlMode -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'audit'; denyBase = 'enforced'; allowList = 'enforced' } })
+        Assert-True ($both.Mode -eq 'enforced' -and -not $both.Mixed -and $both.HasOverride) 'beide gehandhaafd via de overrides: enforced'
+        Assert-True (-not (Test-AuditVersion -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'audit'; denyBase = 'enforced'; allowList = 'enforced' } }))) 'en dan geen auditversie'
+        $same = Get-AppControlMode -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'enforced'; denyBase = 'enforced' } })
+        Assert-True ($same.Mode -eq 'enforced' -and $same.HasOverride -and -not $same.Mixed) 'mode enforced met een override enforced'
+        $noMode = Get-AppControlMode -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ denyBase = 'enforced' } })
+        Assert-True ($noMode.Mode -eq 'audit' -and -not $noMode.FromConfig -and $noMode.DenyBase -eq 'enforced') 'zonder mode geldt audit voor wat geen override heeft'
+        Assert-Throws { Get-AppControlMode -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'enforced'; denyBase = 'audit' } }) } 'appControl\.mode is enforced, maar appControl\.denyBase is audit' 'mode enforced met denyBase audit is een fout'
+        Assert-Throws { Get-AppControlMode -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'enforced'; allowList = 'audit' } }) } 'appControl\.mode is enforced, maar appControl\.allowList is audit' 'mode enforced met allowList audit is een fout'
+        Assert-Throws { Get-AppControlMode -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'audit'; denyBase = 'Enforced' } }) } 'appControl\.denyBase is audit of enforced' 'een andere schrijfwijze is geen modus'
+        Assert-Throws { Get-AppControlMode -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'audit'; allowList = 'misschien' } }) } 'appControl\.allowList is audit of enforced' 'een onbekende waarde'
+        Assert-True (-not (Test-AuditVersion -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'enforced'; denyBase = 'audit' } }))) 'Test-AuditVersion gooit niet bij een tegenstrijdige configuratie'
+        # Het schema kent de sleutels en weigert een onbekende waarde.
+        $schemaBase = Read-ImageConfig -Path 'image/config/rise-test.json'
+        foreach ($valid in @{ mode = 'audit'; denyBase = 'enforced' }, @{ mode = 'audit'; allowList = 'enforced' }, @{ mode = 'audit'; denyBase = 'enforced'; allowList = 'audit' }) {
+            $copy = $schemaBase | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+            $copy.appControl = [pscustomobject] $valid
+            Assert-ImageConfig -ConfigText ($copy | ConvertTo-Json -Depth 10) -CheckPacks
+        }
+        foreach ($invalid in @{ mode = 'audit'; denyBase = 'bijna' }, @{ mode = 'audit'; allowList = 'Enforced' }, @{ mode = 'audit'; extra = 'x' }, @{ denyBase = 'enforced' }) {
+            $copy = $schemaBase | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+            $copy.appControl = [pscustomobject] $invalid
+            Assert-Throws { Assert-ImageConfig -ConfigText ($copy | ConvertTo-Json -Depth 10) -CheckPacks } 'schema' ('het schema weigert ' + ($invalid | ConvertTo-Json -Compress))
+        }
+    }
+
+    Invoke-ImageTest -Name 'Oordeel in een gemengde ronde: de redenen van het beleid in audit zijn verwacht, elke andere reden is een fout, en de aanvalstest moet slagen' -Action {
+        $pass = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText)).Result
+        $fail = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Pass $false -Unexpected @('msbuild'))).Result
+        $version = '2026.12.2'
+        $first = [pscustomobject]@{ Mode = 'audit'; DenyBase = 'enforced'; AllowList = 'audit'; Mixed = $true; HasOverride = $true }
+        $reverse = [pscustomobject]@{ Mode = 'audit'; DenyBase = 'audit'; AllowList = 'enforced'; Mixed = $true; HasOverride = $true }
+        $allowOnly = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-allow-not-enforced'))).Probe
+        $denyOnly = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-deny-not-enforced'))).Probe
+        $both = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced'))).Probe
+        $ready = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $true)).Probe
+        $other = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-allow-not-enforced', 'accessibility-differs'))).Probe
+
+        # Verbodsbasis gehandhaafd, toegestane lijst audit: alleen appcontrol-allow-not-enforced is verwacht.
+        $v = Get-TestVmVerdict -Mode audit -Probe $allowOnly -Acceptance $pass -ImageVersion $version -AppControl $first
+        Assert-True ($v.Passed -and @($v.Problems).Count -eq 0 -and @($v.Warnings).Count -eq 0) 'de reden van de toegestane lijst in audit is verwacht'
+        $v = Get-TestVmVerdict -Mode audit -Probe $denyOnly -Acceptance $pass -ImageVersion $version -AppControl $first
+        Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'gemengde ronde redenen die niet bij het beleid in audit horen: appcontrol-deny-not-enforced\. Verwacht: appcontrol-allow-not-enforced \(appControl\.denyBase is enforced, appControl\.allowList is audit\)') 'de verbodsbasis hoort gehandhaafd te zijn: een fout'
+        $v = Get-TestVmVerdict -Mode audit -Probe $both -Acceptance $pass -ImageVersion $version -AppControl $first
+        Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'appcontrol-deny-not-enforced') 'allebei: de verbodsbasis is een fout'
+        $v = Get-TestVmVerdict -Mode audit -Probe $other -Acceptance $pass -ImageVersion $version -AppControl $first
+        Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'redenen die niet bij het beleid in audit horen: accessibility-differs') 'elke andere reden is in een gemengde ronde een fout (in een gewone auditronde een waarschuwing)'
+        $v = Get-TestVmVerdict -Mode audit -Probe $ready -Acceptance $pass -ImageVersion $version -AppControl $first
+        Assert-True ($v.Passed) 'een probe die ready is, mag ook'
+        # Omgekeerd: de toegestane lijst gehandhaafd.
+        Assert-True ((Get-TestVmVerdict -Mode audit -Probe $denyOnly -Acceptance $pass -ImageVersion $version -AppControl $reverse).Passed) 'de reden van de verbodsbasis in audit is dan verwacht'
+        Assert-True (-not (Get-TestVmVerdict -Mode audit -Probe $allowOnly -Acceptance $pass -ImageVersion $version -AppControl $reverse).Passed) 'en die van de toegestane lijst niet'
+        # De aanvalstest telt mee: een afwijking is een fout (in een gewone auditronde niet).
+        $v = Get-TestVmVerdict -Mode audit -Probe $allowOnly -Acceptance $fail -ImageVersion $version -AppControl $first
+        Assert-True (-not $v.Passed -and ($v.Problems -join ' ') -match 'De aanvalstest slaagde niet\. Afwijkende pogingen: msbuild') 'een afwijkende poging telt in een gemengde ronde'
+        Assert-True ((Get-TestVmVerdict -Mode audit -Probe $allowOnly -Acceptance $fail -ImageVersion $version).Passed) 'zonder AppControl (de gewone auditronde) telt de aanvalstest niet mee: zoals voorheen'
+        Assert-True ((Get-TestVmVerdict -Mode audit -Probe $both -Acceptance $fail -ImageVersion $version -AppControl ([pscustomobject]@{ Mode = 'audit'; DenyBase = 'audit'; AllowList = 'audit'; Mixed = $false; HasOverride = $false })).Passed) 'een AppControl zonder verschil tussen de twee: zoals voorheen'
+        Assert-True ((Get-TestVmVerdict -Mode enforced -Probe $ready -Acceptance $pass -ImageVersion $version -AppControl ([pscustomobject]@{ Mode = 'enforced'; DenyBase = 'enforced'; AllowList = 'enforced'; Mixed = $false; HasOverride = $false })).Passed) 'enforced blijft zoals voorheen'
+
+        # De regel voor de samenvatting noemt per beleid wat verwacht was en wat een fout is.
+        $result = [pscustomobject]@{ Index = 1; Gallery = 'g'; Region = 'r'; Passed = $true; Failure = ''; Problems = @(); Warnings = @(); Steps = @(); TimeToReadySeconds = $null; Restarted = $false
+            Probe = $both; Acceptance = $null; Evidence = $null; FirstBootState = @(); Deleted = $true }
+        $text = (Format-TestVmLine -Result $result -Mode audit -AppControl $first) -join "`n"
+        Assert-True ($text.Contains('Redenen van de probe die bij de modus horen (appcontrol-allow-not-enforced): audit: niet gehandhaafd, zoals gevraagd (appControl.allowList is audit); dat is verwacht en geen fout.')) 'de toegestane lijst in audit is verwacht'
+        Assert-True ($text.Contains('Redenen van de probe die bij de modus horen (appcontrol-deny-not-enforced): FOUT: appControl.denyBase is enforced, dus dat beleid had gehandhaafd moeten zijn.')) 'de verbodsbasis hoort gehandhaafd te zijn'
+        Assert-True ($text -match 'Probe: ready=false;.*redenen: appcontrol-allow-not-enforced, appcontrol-deny-not-enforced') 'de ruwe redenen blijven zoals de probe ze meldt'
+        $plainText = (Format-TestVmLine -Result $result -Mode audit) -join "`n"
+        Assert-True ($plainText.Contains('(appControl.mode is audit); dat is verwacht en geen fout.')) 'zonder AppControl: de uitleg zoals voorheen'
+        $result.Acceptance = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Pass $false -Unexpected @('msbuild'))).Result
+        $mixedText = (Format-TestVmLine -Result $result -Mode audit -AppControl $first) -join "`n"
+        Assert-True ($mixedText.Contains('Gemengde ronde (appControl.denyBase enforced, appControl.allowList audit): de aanvalstest moet slagen.')) 'de regel voor de gemengde ronde'
+        Assert-True ($mixedText -notmatch 'Auditronde \(appControl\.mode audit\): de modus geldt voor App Control') 'en niet de tekst van de gewone auditronde'
+        Assert-True (((Format-TestVmLine -Result $result -Mode audit) -join "`n") -match 'Auditronde \(appControl\.mode audit\)') 'zonder AppControl wel'
+    }
+
     Invoke-ImageTest -Name 'Probe en modus: appcontrol-allow-not-enforced en appcontrol-deny-not-enforced zijn in audit verwacht (audit: niet gehandhaafd, zoals gevraagd) en in enforced een fout' -Action {
         $both = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced'))).Probe
         $pass = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText)).Result

@@ -278,6 +278,54 @@ Invoke-ImageTest -Name 'Profiel: het profiel kan alleen versmallen (plafond)' -A
     foreach ($code in $bad.Reasons) { Assert-True ($code -match '^[a-z0-9-]{1,48}$') 'redenen zijn korte codes' }
 }
 
+Invoke-ImageTest -Name 'Profiel: accessibility zet hulpmiddelen voor toegankelijkheid aan, alleen binnen het plafond; utilman en sethc bestaan niet' -Action {
+    $head = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":'
+    $withOsk = '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":["magnifier","osk"]}'
+    $noAccessibility = '{"schemaVersion":1,"packs":[],"sites":[]}'
+    $empty = '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":[]}'
+    # Valide: standaard uit; aan binnen het plafond; uit mag altijd.
+    Assert-Equal 0 (Get-ProfileReasons '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[]}' $noAccessibility).Count 'zonder het veld: alles uit, ook zonder plafond voor toegankelijkheid'
+    Assert-Equal 0 (Get-ProfileReasons ($head + '{"osk":true,"magnifier":true,"narrator":false}}') $withOsk).Count 'osk en magnifier aan binnen het plafond, narrator uit'
+    Assert-Equal 0 (Get-ProfileReasons ($head + '{"osk":false,"narrator":false,"magnifier":false}}') $noAccessibility).Count 'alles uit mag zonder plafond voor toegankelijkheid'
+    Assert-Equal 0 (Get-ProfileReasons ($head + '{}}') $noAccessibility).Count 'een leeg object'
+    # Buiten het plafond: een profiel kan alleen versmallen.
+    Assert-True ((Get-ProfileReasons ($head + '{"narrator":true}}') $withOsk) -contains 'accessibility-outside-ceiling') 'narrator staat niet in het plafond'
+    Assert-True ((Get-ProfileReasons ($head + '{"osk":true}}') $noAccessibility) -contains 'accessibility-outside-ceiling') 'zonder plafond voor toegankelijkheid mag er niets aan'
+    Assert-True ((Get-ProfileReasons ($head + '{"osk":true}}') $empty) -contains 'accessibility-outside-ceiling') 'een leeg plafond voor toegankelijkheid ook niet'
+    # Vorm.
+    foreach ($case in @(
+            @('utilman', '{"utilman":true}', 'accessibility-unknown'),
+            @('utilman uit', '{"utilman":false}', 'accessibility-unknown'),
+            @('sethc', '{"sethc":true}', 'accessibility-unknown'),
+            @('hoofdletters', '{"Osk":true}', 'accessibility-unknown'),
+            @('een argument', '{"osk":true,"arguments":"x"}', 'accessibility-unknown'),
+            @('tekst als waarde', '{"osk":"true"}', 'accessibility-value'),
+            @('een getal als waarde', '{"osk":1}', 'accessibility-value'),
+            @('null als waarde', '{"osk":null}', 'accessibility-value'),
+            @('een lijst', '["osk"]', 'accessibility-type'),
+            @('tekst', '"osk"', 'accessibility-type'),
+            @('null', 'null', 'accessibility-type')
+        )) {
+        $reasons = Get-ProfileReasons ($head + $case[1] + '}') $withOsk
+        Assert-True ($reasons -contains $case[2]) ('"' + $case[0] + '" geeft ' + $case[2] + ' (kreeg ' + ($reasons -join ',') + ')')
+    }
+    # Een plafond dat utilman of sethc noemt, is ongeldig; het profiel is dan ook ongeldig.
+    foreach ($badCeiling in '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":["utilman"]}', '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":["osk","osk"]}', '{"schemaVersion":1,"packs":[],"sites":[],"accessibility":"osk"}') {
+        Assert-True (-not (Test-RiseCeiling -Ceiling ($badCeiling | ConvertFrom-Json)).Valid) ('weigert ' + $badCeiling)
+        Assert-True ((Get-ProfileReasons ($head + '{"osk":false}}') $badCeiling) -contains 'ceiling-invalid') ('een profiel bij ' + $badCeiling)
+    }
+    foreach ($code in (Get-ProfileReasons ($head + '{"utilman":1,"narrator":true}}') $noAccessibility)) { Assert-True ($code -cmatch '^[a-z0-9-]{1,48}$') "geldige code: $code" }
+    # Get-RiseProfileAccessibility: de id's met true, gesorteerd; een veld dat niet klopt telt niet. De functie geeft een lijst terug met een komma: eerst toewijzen, niet in @() zetten.
+    $on = Get-RiseProfileAccessibility -Profile ($head + '{"osk":true,"narrator":false,"magnifier":true}}' | ConvertFrom-Json)
+    Assert-Equal 'magnifier,osk' ($on -join ',') 'de id''s die aan staan, gesorteerd'
+    $on = Get-RiseProfileAccessibility -Profile ('{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[]}' | ConvertFrom-Json)
+    Assert-Equal 0 $on.Count 'zonder het veld: niets'
+    $on = Get-RiseProfileAccessibility -Profile ($head + '{"utilman":true,"osk":"true"}}' | ConvertFrom-Json)
+    Assert-Equal 0 $on.Count 'een onbekende naam of een waarde die geen boolean is, telt niet'
+    $on = Get-RiseProfileAccessibility -Profile $null
+    Assert-Equal 0 $on.Count 'geen profiel'
+}
+
 Invoke-ImageTest -Name 'Plafond: Test-RiseCeiling weigert wat niet klopt' -Action {
     Assert-True (Test-RiseCeiling -Ceiling ($ceilingJson | ConvertFrom-Json)).Valid 'geldig plafond'
     Assert-True (-not (Test-RiseCeiling -Ceiling $null).Valid) 'null'

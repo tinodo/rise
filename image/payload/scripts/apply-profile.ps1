@@ -119,10 +119,13 @@ function Invoke-ApplyProfile {
         $profilePacks = [string[]] @((Get-RisePropertyBox $profile 'packs').Value | ForEach-Object { [string] $_ })
         $profileApps = [string[]] @((Get-RisePropertyBox $profile 'apps').Value | ForEach-Object { [string] $_ })
         $profileSites = [string[]] @((Get-RisePropertyBox $profile 'sites').Value | ForEach-Object { [string] $_ })
+        $profileAccessibility = Get-RiseProfileAccessibility -Profile $profile
         $startPage = Get-RiseProfileStartPage -Profile $profile
         $startText = 'geen'
         if ($null -ne $startPage) { $startText = $startPage }
-        Add-Line ('profiel ' + $profileId + ': pakketten ' + ($profilePacks -join ',') + '; applicaties ' + ($profileApps -join ',') + '; websites ' + ($profileSites -join ',') + '; startpagina ' + $startText)
+        $accessibilityText = 'geen'
+        if ($profileAccessibility.Count -gt 0) { $accessibilityText = ($profileAccessibility -join ',') }
+        Add-Line ('profiel ' + $profileId + ': pakketten ' + ($profilePacks -join ',') + '; applicaties ' + ($profileApps -join ',') + '; websites ' + ($profileSites -join ',') + '; startpagina ' + $startText + '; toegankelijkheid ' + $accessibilityText)
 
         $step = 'apps'
         $resolved = Resolve-RiseProfileApps -Profile $profile -Ceiling $ceiling
@@ -217,6 +220,7 @@ function Invoke-ApplyProfile {
         $step = 'applocker'
         $xmlArguments = @{ PolicyRoot = $policyRoot; Apps = @($apps); ShellPath = $shellPath }
         if ($ShellHash) { $xmlArguments['ShellHash'] = $ShellHash }
+        if ($profileAccessibility.Count -gt 0) { $xmlArguments['Accessibility'] = $profileAccessibility }
         $xml = Get-RiseAppLockerXml @xmlArguments
         $setArguments = @{ Xml = $xml }
         if ($Apply) { $setArguments['Apply'] = $true }

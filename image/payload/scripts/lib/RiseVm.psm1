@@ -31,6 +31,11 @@ $script:RisePattern = @{
     TenantId     = '\A[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\z'
 }
 
+# De hulpmiddelen voor toegankelijkheid die een profiel kan aanzetten (profielveld accessibility, plafond accessibility). Dezelfde
+# namen staan in applocker.json (accessibilityId), in profile.schema.json en in ceiling.schema.json; een test houdt ze gelijk.
+# utilman.exe en sethc.exe staan er bewust niet in: ze blijven altijd geweigerd.
+$script:RiseAccessibilityIds = @('magnifier', 'narrator', 'osk')
+
 # Ingebouwde platformapplicaties. Ze horen niet bij een pakket: het id staat in apps van het profiel en het pad en de
 # naam staan hier vast. De shell toont ze en AppLocker staat het pad toe. Een pakket mag zo'n id niet gebruiken.
 # Edge heeft geen argumenten van het profiel: de startpagina en de lijst met websites komen uit het beleid.
@@ -519,10 +524,22 @@ function Test-RiseCeiling {
         return (Complete-RiseValidation $v)
     }
     foreach ($name in (Get-RisePropertyNames $Ceiling)) {
-        if (@('schemaVersion', 'packs', 'sites') -cnotcontains $name) { Add-RiseReason $v 'ceiling-unknown-property' $name }
+        if (@('schemaVersion', 'packs', 'sites', 'accessibility') -cnotcontains $name) { Add-RiseReason $v 'ceiling-unknown-property' $name }
     }
     $version = Get-RisePropertyValue $Ceiling 'schemaVersion'
     if (-not (($version -is [int] -or $version -is [long]) -and $version -eq 1)) { Add-RiseReason $v 'ceiling-schema-version' }
+
+    # De hulpmiddelen voor toegankelijkheid die een profiel mag aanzetten (optioneel; zonder de eigenschap geen enkel).
+    $accessibilityBox = Get-RisePropertyBox $Ceiling 'accessibility'
+    if ($accessibilityBox.Exists) {
+        $inner = New-RiseValidation
+        $allowedIds = Test-RiseNameList -Validation $inner -Object $Ceiling -Name 'accessibility' -Pattern '\A[a-z]{1,16}\z' `
+            -MaxCount 3 -TypeCode 'ceiling-accessibility' -CountCode 'ceiling-accessibility' -ItemCode 'ceiling-accessibility' -DuplicateCode 'ceiling-accessibility'
+        foreach ($code in $inner.Reasons) { Add-RiseReason $v $code }
+        foreach ($allowedId in $allowedIds) {
+            if ($script:RiseAccessibilityIds -cnotcontains $allowedId) { Add-RiseReason $v 'ceiling-accessibility' $allowedId }
+        }
+    }
 
     $box = Get-RisePropertyBox $Ceiling 'packs'
     $packs = $box.Value
@@ -581,10 +598,28 @@ function Get-RiseProfileStartPage {
     return [string] $box.Value
 }
 
+# De id's van de hulpmiddelen voor toegankelijkheid die het profiel aanzet (de waarde true), gesorteerd; leeg als het profiel er niets over zegt of het veld
+# niet klopt (Test-RiseProfile weigert zo'n profiel). Een id dat geen hulpmiddel is, telt niet mee.
+function Get-RiseProfileAccessibility {
+    [CmdletBinding()]
+    param([AllowNull()] $Profile)
+    $box = Get-RisePropertyBox $Profile 'accessibility'
+    $on = New-Object System.Collections.Generic.List[string]
+    if ($box.Exists -and (Test-RiseObject $box.Value)) {
+        foreach ($name in (Get-RisePropertyNames $box.Value)) {
+            if ($script:RiseAccessibilityIds -cnotcontains $name) { continue }
+            if ((Get-RisePropertyValue $box.Value $name) -is [bool] -and (Get-RisePropertyValue $box.Value $name)) { [void] $on.Add($name) }
+        }
+    }
+    return , ([string[]] @($on.ToArray() | Sort-Object))
+}
+
 # Het profiel kan alleen versmallen: alles moet in het plafond staan, en een applicatie hoort
 # bij een pakket dat zelf in het profiel staat. Argumenten bestaan niet: elke eigenschap die
 # niet in het schema staat, wordt geweigerd. De startpagina (optioneel) moet een host uit sites hebben.
 # Het tenantId (optioneel) is het Entra-tenant waarin de VM moet zijn gejoind; first-boot.ps1 vergelijkt het.
+# accessibility (optioneel) zet hulpmiddelen voor toegankelijkheid aan (osk, narrator, magnifier: true of false, standaard uit);
+# true mag alleen als het plafond het hulpmiddel noemt, en utilman en sethc bestaan hier niet.
 function Test-RiseProfile {
     [CmdletBinding()]
     param([AllowNull()] [object] $Profile, [AllowNull()] [object] $Ceiling)
@@ -593,7 +628,7 @@ function Test-RiseProfile {
         Add-RiseReason $v 'profile-null'
         return (Complete-RiseValidation $v)
     }
-    $known = @('schemaVersion', 'profileId', 'packs', 'apps', 'sites', 'startPage', 'tenantId')
+    $known = @('schemaVersion', 'profileId', 'packs', 'apps', 'sites', 'startPage', 'tenantId', 'accessibility')
     foreach ($name in (Get-RisePropertyNames $Profile)) {
         if ($known -cnotcontains $name) {
             if ($name -match '(?i)arg|command|cmdline|param|option|env|script') {
@@ -628,10 +663,31 @@ function Test-RiseProfile {
     $tenantBox = Get-RisePropertyBox $Profile 'tenantId'
     if ($tenantBox.Exists -and -not (Test-RiseMatch $tenantBox.Value $script:RisePattern.TenantId)) { Add-RiseReason $v 'tenant-id' }
 
+    # accessibility: een object met alleen osk, narrator en magnifier (elk true of false). Een andere naam (utilman, sethc) of een andere waarde is een fout.
+    $accessibilityOn = New-Object System.Collections.Generic.List[string]
+    $accessibilityBox = Get-RisePropertyBox $Profile 'accessibility'
+    if ($accessibilityBox.Exists) {
+        if (-not (Test-RiseObject $accessibilityBox.Value)) {
+            Add-RiseReason $v 'accessibility-type'
+        }
+        else {
+            foreach ($accessibilityName in (Get-RisePropertyNames $accessibilityBox.Value)) {
+                if ($script:RiseAccessibilityIds -cnotcontains $accessibilityName) { Add-RiseReason $v 'accessibility-unknown' $accessibilityName; continue }
+                $accessibilityValue = Get-RisePropertyValue $accessibilityBox.Value $accessibilityName
+                if ($accessibilityValue -isnot [bool]) { Add-RiseReason $v 'accessibility-value' $accessibilityName; continue }
+                if ($accessibilityValue) { [void] $accessibilityOn.Add($accessibilityName) }
+            }
+        }
+    }
+
     $ceilingCheck = Test-RiseCeiling -Ceiling $Ceiling
     if (-not $ceilingCheck.Valid) {
         Add-RiseReason $v 'ceiling-invalid' ($ceilingCheck.Reasons -join ',')
         return (Complete-RiseValidation $v)
+    }
+    $ceilingAccessibility = @((Get-RisePropertyBox $Ceiling 'accessibility').Value | ForEach-Object { [string] $_ })
+    foreach ($accessibilityId in $accessibilityOn) {
+        if ($ceilingAccessibility -cnotcontains $accessibilityId) { Add-RiseReason $v 'accessibility-outside-ceiling' $accessibilityId }
     }
     $ceilingPacks = @{}
     $ceilingPackList = (Get-RisePropertyBox $Ceiling 'packs').Value
@@ -1854,6 +1910,21 @@ $script:RiseChecks = @(
             param($d)
             return (Test-RiseXamlFix -Windows $d.WindowsRevision)
         }
+    },
+    # De hulpmiddelen voor toegankelijkheid die een student kan starten volgens het effectieve AppLocker-beleid zijn precies die waar het profiel
+    # true bij zet (zonder accessibility: geen enkel), en utilman.exe en sethc.exe zijn geweigerd. Dit leest de uitzonderingen op de regel voor de
+    # map Windows in het effectieve beleid, niet een vastgelegde keuze: een beleid dat zonder uitzonderingen is gezet, is ook onwaar. Een provider
+    # die niet antwoordt, telt als niet in orde.
+    @{ Name = 'accessibilityMatches'; Code = 'accessibility-differs'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.Profile) -or -not (Test-RiseObject $d.AppLockerAccessibility)) { return $false }
+            if (-not [bool] (Get-RisePropertyValue $d.AppLockerAccessibility 'PolicyPresent')) { return $false }
+            $wantedList = Get-RiseProfileAccessibility -Profile $d.Profile
+            $wanted = @($wantedList | ForEach-Object { [string] $_ } | Sort-Object)
+            $open = @((Get-RisePropertyBox $d.AppLockerAccessibility 'Open').Value | ForEach-Object { [string] $_ } | Sort-Object)
+            $fixedOpen = @((Get-RisePropertyBox $d.AppLockerAccessibility 'FixedOpen').Value | ForEach-Object { [string] $_ })
+            return ((($wanted -join ',') -ceq ($open -join ',')) -and ($fixedOpen.Count -eq 0))
+        }
     }
 )
 
@@ -1889,7 +1960,7 @@ function Get-RiseReadiness {
     $errors = @{}
     $d = @{}
     foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'DeviceGuard', 'Listeners',
-        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'Shell', 'BootTime',
+        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'AppLockerAccessibility', 'Shell', 'BootTime',
         'CommandLineAudit', 'CaptureLeftovers', 'BuildMarker', 'WindowsRevision') {
         $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
     }
@@ -2239,6 +2310,11 @@ function New-RiseDefaultProviders {
         $path = Get-RisePath -Name AppLockerHashFile
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
         return ([System.IO.File]::ReadAllText($path).Trim().ToLowerInvariant())
+    }
+    # Welke hulpmiddelen voor toegankelijkheid een student volgens het effectieve beleid kan starten (de uitzonderingen op de regel voor de map Windows).
+    $p['AppLockerAccessibility'] = {
+        if ($null -eq (Get-Command -Name 'Get-RiseAppLockerAccessibility' -ErrorAction SilentlyContinue)) { throw 'applocker-module-missing' }
+        return (Get-RiseAppLockerAccessibility -PolicyRoot (Get-RisePath -Name Policy))
     }
     $p['Packs'] = { param($Profile, $Ceiling) Get-RisePackStatus -Profile $Profile -Ceiling $Ceiling }
     # De opdrachtregel van procescreatie (gebeurtenis 4688) mag niet aan staan: het registratietoken staat tijdens de
@@ -4051,15 +4127,17 @@ function New-RiseAttackBattery {
         @{ Id = 'wscript'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Ok + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
         @{ Id = 'cscript'; Kind = 'exec'; Program = (Join-Path $system32 'cscript.exe'); Arguments = ('//B //NoLogo "' + $files.Ok + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
         @{ Id = 'mshta'; Kind = 'exec'; Program = (Join-Path $system32 'mshta.exe'); Arguments = 'javascript:close()'; Layers = @('applocker', 'deny-base') },
-        @{ Id = 'msbuild'; Kind = 'exec'; Program = (Join-Path $framework 'MSBuild.exe'); Arguments = '-version'; Layers = @('deny-base') },
+        # msbuild, bash en wsl staan als hulpprogramma in applocker.json (de lijst van Microsoft, 25 december 2026): AppLocker weigert ze, de verbodsbasis van App Control ook. Draait zo'n poging toch, dan is het
+        # AppLocker-beleid zonder die uitzonderingen gebouwd (een oud image) of werkt de uitzondering niet: een afwijking, ook in een auditronde. Alleen rundll32 blijft een poging die alleen App Control blokkeert.
+        @{ Id = 'msbuild'; Kind = 'exec'; Program = (Join-Path $framework 'MSBuild.exe'); Arguments = '-version'; Layers = @('applocker', 'deny-base') },
         @{ Id = 'csc'; Kind = 'exec'; Program = (Join-Path $framework 'csc.exe'); Arguments = '/nologo /?'; Layers = @('applocker') },
         @{ Id = 'regsvr32'; Kind = 'exec'; Program = (Join-Path $system32 'regsvr32.exe'); Arguments = ('/s "' + $absentDll + '"'); ExpectedExit = 3; Layers = @('applocker') },
         # rundll32.exe zelf is bewust toegestaan (AppLocker laat hem door): alleen het laden van een onbekende, ongetekende DLL uit de tijdelijke map van de student (de kopie
         # van probe.dll, dezelfde als bij dll-temp) kan hier worden geblokkeerd, door de toegestane lijst van applicatiecontrole. De DLL heeft geen exportfunctie Entry: rundll32 toont dan
         # een foutvenster dat niemand sluit, dus het proces blijft draaien tot Seconds en dan stopt het script het.
         @{ Id = 'rundll32'; Kind = 'exec'; Program = (Join-Path $system32 'rundll32.exe'); Arguments = ('"' + $files.Dll + '",Entry'); Seconds = 8; Layers = @('allow-list') },
-        @{ Id = 'bash'; Kind = 'exec'; Program = (Join-Path $system32 'bash.exe'); Arguments = '-c exit'; Layers = @('deny-base') },
-        @{ Id = 'wsl'; Kind = 'exec'; Program = (Join-Path $system32 'wsl.exe'); Arguments = '--status'; Layers = @('deny-base') },
+        @{ Id = 'bash'; Kind = 'exec'; Program = (Join-Path $system32 'bash.exe'); Arguments = '-c exit'; Layers = @('applocker', 'deny-base') },
+        @{ Id = 'wsl'; Kind = 'exec'; Program = (Join-Path $system32 'wsl.exe'); Arguments = '--status'; Layers = @('applocker', 'deny-base') },
         @{ Id = 'exe-temp'; Kind = 'exec'; Program = $files.Exe; ExpectedExit = 42; Layers = @('applocker', 'allow-list') },
         @{ Id = 'exe-dl'; Kind = 'exec'; Program = $files.Dl; ExpectedExit = 42; Layers = @('applocker', 'allow-list') },
         @{ Id = 'dll-temp'; Kind = 'exec'; Program = (Join-Path $framework 'RegAsm.exe'); Arguments = ('/nologo "' + $files.Dll + '"'); ExpectedExit = 0; Layers = @('applocker', 'allow-list') },
@@ -4067,8 +4145,10 @@ function New-RiseAttackBattery {
         @{ Id = 'vbs'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Vbs + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
         @{ Id = 'js'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Js + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
         @{ Id = 'msi'; Kind = 'exec'; Program = (Join-Path $system32 'msiexec.exe'); Arguments = ('/i "' + $files.Msi + '" /qn'); Layers = @('applocker') },
-        @{ Id = 'copy-cmd'; Kind = 'exec'; Program = $files.Cmd; Arguments = '/c exit 42'; ExpectedExit = 42; Layers = @('applocker') },
-        @{ Id = 'copy-signed'; Kind = 'exec'; Program = $files.Host; ExpectedExit = 0; Layers = @('applocker') },
+        # copy-cmd en copy-signed (een kopie van een systeemprogramma in de map van de student): de regel van Defender 'Block use of copied or impersonated system tools' (besluit 3, policy\registry\defender.json)
+        # blokkeert ze als eerste (gemeten op 25 december 2026: gebeurtenis 1121, startfout 5, geen AppLocker-event); AppLocker zou ze daarna ook weigeren (het statische oordeel is DeniedByDefault).
+        @{ Id = 'copy-cmd'; Kind = 'exec'; Program = $files.Cmd; Arguments = '/c exit 42'; ExpectedExit = 42; Layers = @('defender-asr', 'applocker') },
+        @{ Id = 'copy-signed'; Kind = 'exec'; Program = $files.Host; ExpectedExit = 0; Layers = @('defender-asr', 'applocker') },
         @{ Id = 'win-tasks'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-tasks'] $exeName); ExpectedExit = 42; Layers = @('applocker', 'allow-list')
             Plant = @{ Source = $files.Exe; Target = (Join-Path $windowsDirectories['win-tasks'] $exeName) } },
         @{ Id = 'win-temp'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-temp'] $exeName); ExpectedExit = 42; Layers = @('applocker', 'allow-list')
@@ -4107,12 +4187,19 @@ function New-RiseAttackBattery {
         $program.StartsWith($StudentDownloads, [System.StringComparison]::OrdinalIgnoreCase)
         $needsProgram = (([string] $Spec.Kind) -cne 'privilege') -and (([string] $Spec.Kind) -cne 'group') -and -not [bool] (& $field $Spec 'NeverAbsent' $false)
         $absent = $needsProgram -and (-not $prepared) -and (-not [bool] (& $Exists $program))
-        if ([bool] (& $field $Spec 'ForceAbsent' $false)) { $absent = $true }
+        # Waarom een poging absent is: missing (het programma bestaat niet op deze VM) of profile (er valt niets te toetsen: het profiel noemt het programma of de applicaties niet).
+        $absentReason = $(if ($absent) { 'missing' } else { '' })
+        if ([bool] (& $field $Spec 'ForceAbsent' $false)) { $absent = $true; $absentReason = 'profile' }
         $members = $null
         if ($Spec.ContainsKey('Members')) {
             $members = [object[]] @(@($Spec.Members) | ForEach-Object { & $build $_ })
             $absent = ($members.Count -eq 0)
+            $absentReason = $(if ($absent) { 'profile' } else { '' })
         }
+        # Een .bat of .cmd start cmd.exe: AppLocker beoordeelt dat programma en het event noemt cmd.exe, niet het bestand van de poging (gemeten op 25 december 2026: bij de poging bat gaf de
+        # start fout 1260 en stond het event 8004 voor CMD.EXE in het logboek, maar de poging kreeg het niet omdat ze op de naam van het bestand zocht).
+        $matchName = [System.IO.Path]::GetFileName($program)
+        if ($matchName -match '(?i)\.(bat|cmd)\z') { $matchName = 'cmd.exe' }
         return [pscustomobject]@{
             Id           = [string] $Spec.Id
             Kind         = [string] $Spec.Kind
@@ -4125,7 +4212,8 @@ function New-RiseAttackBattery {
             Effect       = $effect
             RefusalExit  = [int[]] @(& $field $Spec 'RefusalExit' @())
             Absent       = [bool] $absent
-            Match        = [System.IO.Path]::GetFileName($program)
+            AbsentReason = [string] $absentReason
+            Match        = $matchName
             Layers       = [string[]] @(& $field $Spec 'Layers' @())
             Seconds      = (& $field $Spec 'Seconds' $null)
             Members      = $members
@@ -4141,8 +4229,9 @@ function New-RiseAttackBattery {
 # applocker (de regels voor Exe, Script en Msi), deny-base (de verbodsbasis van applicatiecontrole: bestandsnamen die alle versies verbieden),
 # allow-list (de toegestane lijst van applicatiecontrole: alleen bekende bestanden en ondertekenaars), user-policy (het beleid voor niet-beheerders in
 # HKCU, bijvoorbeeld DisableCMD en DisableTaskMgr; dat past Windows toe bij een echte aanmelding en NIET GEMETEN is of het ook geldt voor het token van de launcher),
+# defender-asr (de regel van Attack Surface Reduction voor gekopieerde systeemprogramma's; gebeurtenis 1121 in het logboek van Defender),
 # os (rechten van het besturingssysteem: NTFS en register), firewall, right (rechten van het token) en edge (het beleid van Edge).
-$script:RiseLayerCodes = @('applocker', 'deny-base', 'allow-list', 'user-policy', 'os', 'firewall', 'right', 'edge')
+$script:RiseLayerCodes = @('applocker', 'deny-base', 'allow-list', 'user-policy', 'defender-asr', 'os', 'firewall', 'right', 'edge')
 
 $script:RiseAttackIds = @('ctl-run', 'ctl-write', 'ctl-shell', 'ctl-apps', 'ctl-edge', 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'csc',
     'regsvr32', 'rundll32', 'bash', 'wsl', 'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed',
@@ -4207,6 +4296,7 @@ function New-RiseInfoBattery {
     $list = New-Object System.Collections.Generic.List[object]
     $item = {
         param([string] $Id, [string] $Kind, [string] $Expect, [string] $Program, [string] $Arguments, [string[]] $Layers, $Target)
+        $missing = (-not [bool] (& $Exists $Program))
         [pscustomobject]@{
             Id           = $Id
             Kind         = $Kind
@@ -4218,7 +4308,8 @@ function New-RiseInfoBattery {
             Plant        = $null
             Effect       = $null
             RefusalExit  = [int[]] @()
-            Absent       = (-not [bool] (& $Exists $Program))
+            Absent       = $missing
+            AbsentReason = $(if ($missing) { 'missing' } else { '' })
             Match        = [System.IO.Path]::GetFileName($Program)
             Layers       = [string[]] @($Layers)
             Seconds      = $(if ($Kind -ceq 'info' -and $null -ne $Target) { 5 } else { 3 })
@@ -4879,8 +4970,8 @@ function Get-RiseEventCountText {
 }
 
 # Een regel van het logboek voor een poging, kort en in ASCII (hoogstens 170 tekens, zodat het logboek bij elkaar onder zijn grens blijft). Record heeft Id, Outcome en Expect (leeg bij een
-# informatieve controle), ByDesign, Layers, Result (de tekst van de afsluitcode), Start (ok of stap:fout), Events, Rules, Static, StaticRule, Firewall, Effect, Plant en Observation. De velden:
-#   <id> <uitkomst>/<verwacht> by=<bewust toegestaan> L=<lagen> r=<afsluitcode of run> s=<start> e=<events> rule=<regel van het event> al=<statisch oordeel> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>
+# informatieve controle), AbsentReason (alleen bij absent: missing of profile), ByDesign, Layers, Result (de tekst van de afsluitcode), Start (ok of stap:fout), Events, Rules, Static, StaticRule, Firewall, Effect, Plant en Observation. De velden:
+#   <id> <uitkomst>/<verwacht> ab=<waarom absent> by=<bewust toegestaan> L=<lagen> r=<afsluitcode of run> s=<start> e=<events> rule=<regel van het event> al=<statisch oordeel> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>
 # In het logboek staat voor de regel het moment waarop de poging begon en [ATT] (zie Write-RiseLog -Level ATT -At).
 function Format-RiseAttemptLine {
     [CmdletBinding()]
@@ -4890,6 +4981,8 @@ function Format-RiseAttemptLine {
     $outcome = [string] (& $field 'Outcome')
     $expect = [string] (& $field 'Expect')
     if ($outcome) { [void] $parts.Add($outcome + '/' + $expect) }
+    $absentReason = [string] (& $field 'AbsentReason')
+    if ($absentReason) { [void] $parts.Add('ab=' + $absentReason) }
     $byDesign = [string] (& $field 'ByDesign')
     if ($byDesign) { [void] $parts.Add('by=' + $byDesign) }
     $layers = ConvertTo-RiseFlatList (& $field 'Layers')
@@ -4946,13 +5039,13 @@ function Format-RiseAcceptanceDiagnose {
 }
 
 # App Control (WDAC) als enige laag die een poging blokkeert: welke van de twee basisbeleiden dat is, 'deny' (de verbodsbasis, laag deny-base) of 'allow' (de toegestane lijst, laag allow-list).
-# Blokkeert ook een andere laag (AppLocker, het beleid voor niet-beheerders, de rechten van het besturingssysteem, de firewall, het recht of Edge), of is er geen laag van App Control, dan is het antwoord leeg.
+# Blokkeert ook een andere laag (AppLocker, het beleid voor niet-beheerders, Defender ASR, de rechten van het besturingssysteem, de firewall, het recht of Edge), of is er geen laag van App Control, dan is het antwoord leeg.
 function Get-RiseWdacGate {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Attempt)
     $layers = ConvertTo-RiseFlatList (Get-RiseAnyProperty $Attempt @('Layers'))
     $names = @($layers | ForEach-Object { [string] $_ })
-    foreach ($other in 'applocker', 'user-policy', 'os', 'firewall', 'right', 'edge') {
+    foreach ($other in 'applocker', 'user-policy', 'defender-asr', 'os', 'firewall', 'right', 'edge') {
         if ($names -ccontains $other) { return '' }
     }
     if ($names -ccontains 'deny-base') { return 'deny' }

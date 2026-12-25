@@ -10,8 +10,13 @@
 #   C:\Program Files\RISE\Shell\RiseShell.exe   de gecompileerde shell (stap 'shell')
 # Uitvoer: C:\RISE\policy\ (zie image/build/vm/README.md voor de boom en de vorm van manifest.json).
 # -Root en -BuildRoot verleggen de twee mappen, -ShellDirectory de map van de shell, -LibPath de modules van de
-# runtime. -Compiler, -Scanner en -FolderScanner zijn haken voor tests: ze vervangen ConvertFrom-CIPolicy, de scan van
-# ConfigCI en de scan van de map Windows (Get-RiseWritableWindowsFolders).
+# runtime. -Compiler, -Scanner, -FolderScanner en -LogResizer zijn haken voor tests: ze vervangen ConvertFrom-CIPolicy, de scan van
+# ConfigCI, de scan van de map Windows (Get-RiseWritableWindowsFolders) en het zetten van de grootte van het logboek van Code Integrity (wevtutil).
+#
+# Modus van applicatiecontrole: appControl.mode van de configuratie geldt voor de verbodsbasis en de toegestane lijst samen;
+# appControl.denyBase en appControl.allowList overschrijven hem per beleid (zodat de eerste gehandhaafde bouw alleen de verbodsbasis
+# kan handhaven). -AppControlMode wint van mode, niet van een override. Een bouw waarin een van beide nog audit is, is een auditversie
+# en nooit bruikbaar voor een examen; mode enforced met een override audit is een fout (mode-override-audit).
 [CmdletBinding()]
 param(
     [switch] $Apply,
@@ -25,7 +30,8 @@ param(
     [switch] $AllowSkeleton,
     [scriptblock] $Compiler,
     [scriptblock] $Scanner,
-    [scriptblock] $FolderScanner
+    [scriptblock] $FolderScanner,
+    [scriptblock] $LogResizer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -138,7 +144,23 @@ function Read-BuildConfig {
     $appControl = Get-Member2 $config 'appControl' $null
     $mode = [string] (Get-Member2 $appControl 'mode' '')
     if ($mode -ne '' -and $mode -cne 'audit' -and $mode -cne 'enforced') { throw ('config-mode: appControl.mode is audit of enforced, niet ' + $mode) }
-    return [pscustomobject]@{ Packs = $packs; Sites = $uniqueSites.ToArray(); Mode = $mode }
+    # Per beleid een eigen modus: de verbodsbasis (denyBase) en de toegestane lijst (allowList). Zonder sleutel geldt mode.
+    $denyBase = [string] (Get-Member2 $appControl 'denyBase' '')
+    if ($denyBase -ne '' -and $denyBase -cne 'audit' -and $denyBase -cne 'enforced') { throw ('config-mode-deny-base: appControl.denyBase is audit of enforced, niet ' + $denyBase) }
+    $allowList = [string] (Get-Member2 $appControl 'allowList' '')
+    if ($allowList -ne '' -and $allowList -cne 'audit' -and $allowList -cne 'enforced') { throw ('config-mode-allow-list: appControl.allowList is audit of enforced, niet ' + $allowList) }
+    # Het plafond van de hulpmiddelen voor toegankelijkheid (ceiling.json, accessibility): welke een profiel mag aanzetten.
+    $accessibilitySection = Get-Member2 $config 'accessibility' $null
+    $accessibilityList = New-Object System.Collections.Generic.List[string]
+    foreach ($tool in @(Get-Member2 $accessibilitySection 'allowed' @())) {
+        $toolName = [string] $tool
+        if (@('magnifier', 'narrator', 'osk') -cnotcontains $toolName) { throw ('config-accessibility: accessibility.allowed noemt ' + $toolName + '; toegestaan zijn magnifier, narrator en osk (utilman en sethc staan buiten het plafond).') }
+        if ($accessibilityList.Contains($toolName)) { throw ('config-accessibility-duplicate: ' + $toolName) }
+        [void] $accessibilityList.Add($toolName)
+    }
+    $sortedAccessibility = $accessibilityList.ToArray()
+    [System.Array]::Sort($sortedAccessibility, [System.StringComparer]::Ordinal)
+    return [pscustomobject]@{ Packs = $packs; Sites = $uniqueSites.ToArray(); Mode = $mode; DenyBase = $denyBase; AllowList = $allowList; Accessibility = $sortedAccessibility }
 }
 
 function Get-PackProgram {
@@ -275,6 +297,42 @@ function Add-WritableFolders {
     return [pscustomobject]@{ Found = $found.Count; Added = $kept.Count; Folders = @($kept | ForEach-Object { $_.Relative }) }
 }
 
+$script:CodeIntegrityLogName = 'Microsoft-Windows-CodeIntegrity/Operational'
+$script:CodeIntegrityLogBytes = 67108864
+
+function Set-CodeIntegrityLogSize {
+    # Zet de maximale grootte van het logboek van Code Integrity op 64 MB (wevtutil sl) en leest haar terug (wevtutil gl, regel maxSize). De haak
+    # -LogResizer (tests) krijgt de naam en de grootte en geeft de teruggelezen grootte terug. Een mislukking of een andere grootte is een fout (ci-log-size).
+    $size = 0
+    try {
+        if ($null -ne $LogResizer) {
+            $size = [long] (& $LogResizer $script:CodeIntegrityLogName $script:CodeIntegrityLogBytes)
+        }
+        else {
+            $tool = Get-RiseNativePath -Relative 'wevtutil.exe'
+            $previous = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $setOutput = @(& $tool sl $script:CodeIntegrityLogName ('/ms:' + $script:CodeIntegrityLogBytes) 2>&1 | ForEach-Object { $_.ToString() })
+                $setExit = [int] $LASTEXITCODE
+                $getOutput = @(& $tool gl $script:CodeIntegrityLogName 2>&1 | ForEach-Object { $_.ToString() })
+                $getExit = [int] $LASTEXITCODE
+            }
+            finally { $ErrorActionPreference = $previous }
+            if ($setExit -ne 0) { throw ('wevtutil sl gaf afsluitcode ' + $setExit + ': ' + (($setOutput -join ' ').Trim())) }
+            if ($getExit -ne 0) { throw ('wevtutil gl gaf afsluitcode ' + $getExit + ': ' + (($getOutput -join ' ').Trim())) }
+            $line = @($getOutput | Where-Object { $_ -match '^\s*maxSize:\s*[0-9]+\s*$' } | Select-Object -First 1)
+            if ($line.Count -eq 0) { throw 'wevtutil gl noemt maxSize niet.' }
+            $size = [long] ([regex]::Match([string] $line[0], '[0-9]+').Value)
+        }
+    }
+    catch {
+        throw ('ci-log-size: ' + $_.Exception.Message)
+    }
+    if ($size -ne $script:CodeIntegrityLogBytes) { throw ('ci-log-size: de grootte van ' + $script:CodeIntegrityLogName + ' is ' + $size + ' bytes na het zetten, gevraagd was ' + $script:CodeIntegrityLogBytes + '.') }
+    return $size
+}
+
 function Invoke-BuildPolicy {
     $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
     $buildFull = [System.IO.Path]::GetFullPath($BuildRoot).TrimEnd('\')
@@ -291,9 +349,23 @@ function Invoke-BuildPolicy {
     $modeSource = 'parameter'
     if (-not $selected) { $selected = $config.Mode; $modeSource = 'configuratie' }
     if (-not $selected) { $selected = 'audit'; $modeSource = 'standaard' }
-    $audit = ($selected -ceq 'audit')
     Write-Line ('- modus van applicatiecontrole: ' + $selected + ' (' + $modeSource + ')')
-    Write-Line ('- pakketten: ' + ($config.Packs -join ', ') + '; websites in het plafond: ' + $config.Sites.Count)
+    # Per beleid: een override van de configuratie wint van de modus voor beide.
+    $denyMode = $selected
+    $allowMode = $selected
+    $denySource = $modeSource
+    $allowSource = $modeSource
+    if ($config.DenyBase) { $denyMode = $config.DenyBase; $denySource = 'configuratie' }
+    if ($config.AllowList) { $allowMode = $config.AllowList; $allowSource = 'configuratie' }
+    if ($selected -ceq 'enforced' -and ($denyMode -ceq 'audit' -or $allowMode -ceq 'audit')) {
+        throw ('mode-override-audit: de modus is enforced, maar ' + $(if ($denyMode -ceq 'audit') { 'de verbodsbasis' } else { 'de toegestane lijst' }) + ' staat op audit. Een gehandhaafde bouw heeft geen van beide beleidsregels in auditmodus. Kies mode audit met een override enforced (een testbouw, nooit voor een examen) of haal de override weg.')
+    }
+    $denyAudit = ($denyMode -ceq 'audit')
+    $allowAudit = ($allowMode -ceq 'audit')
+    if ($config.DenyBase -or $config.AllowList) {
+        Write-Line ('- modus per beleid: verbodsbasis ' + $denyMode + ' (' + $denySource + '), toegestane lijst ' + $allowMode + ' (' + $allowSource + ')' + $(if ($denyAudit -or $allowAudit) { '; een van beide is audit: dit is een auditversie en nooit bruikbaar voor een examen' } else { '' }))
+    }
+    Write-Line ('- pakketten: ' + ($config.Packs -join ', ') + '; websites in het plafond: ' + $config.Sites.Count + '; toegankelijkheid in het plafond: ' + $(if ($config.Accessibility.Count -gt 0) { $config.Accessibility -join ',' } else { 'geen' }))
 
     $required = @(
         (Join-Path $sourceRoot 'appcontrol\RiseAppControlPolicy.psm1'),
@@ -344,12 +416,12 @@ function Invoke-BuildPolicy {
     [System.Array]::Sort($sortedRise, [System.StringComparer]::OrdinalIgnoreCase)
     Write-Line ('- RISE-bestanden op hash: ' + $sortedRise.Count + ' (scripts, modules, probe.ps1 en RiseShell.exe)')
 
-    # 4. De ondertekenaars van de platformonderdelen: een gehandhaafd beleid weigert ze onopgelost
+    # 4. De ondertekenaars van de platformonderdelen: een gehandhaafde toegestane lijst weigert ze onopgelost
     $signers = @(Get-RiseAppControlPlatformSigners -Path (Join-Path $sourceRoot 'appcontrol\platform-signers.json'))
     $unresolved = @($signers | Where-Object { -not $_.IsResolved } | ForEach-Object { $_.Id })
     if ($unresolved.Count -gt 0) {
-        if (-not $audit) { throw ('platform-signers-unresolved: een gehandhaafd beleid weigert zolang platform-signers.json onopgeloste onderdelen heeft: ' + ($unresolved -join ', ') + '. Bouw eerst een auditversie (appControl.mode audit) en vul het bestand (proef 2).') }
-        Write-Line ('- WAARSCHUWING: platformonderdelen zonder vastgestelde ondertekenaar (alleen in een auditbouw toegestaan): ' + ($unresolved -join ', '))
+        if (-not $allowAudit) { throw ('platform-signers-unresolved: een gehandhaafd beleid weigert zolang platform-signers.json onopgeloste onderdelen heeft: ' + ($unresolved -join ', ') + '. Bouw eerst een auditversie (appControl.mode audit, of appControl.allowList audit met alleen de verbodsbasis gehandhaafd) en vul het bestand (proef 2).') }
+        Write-Line ('- WAARSCHUWING: platformonderdelen zonder vastgestelde ondertekenaar (alleen toegestaan zolang de toegestane lijst in audit staat): ' + ($unresolved -join ', '))
     }
 
     $outputs = New-Object System.Collections.Generic.List[string]
@@ -367,6 +439,7 @@ function Invoke-BuildPolicy {
     if (-not $Apply) {
         foreach ($relative in $outputs) { Write-Line ('PLAN: ' + (Join-Path $policyRoot $relative)) }
         Write-Line 'PLAN: de map Windows wordt gescand op mappen waarin gebruikers kunnen schrijven; wat nog geen uitzondering is, komt in applocker\applocker.json.'
+        Write-Line ('PLAN: het logboek ' + $script:CodeIntegrityLogName + ' krijgt een maximale grootte van 64 MB (wevtutil sl); het script leest de grootte terug.')
         Write-Line 'PLAN: de modules en bronnen zijn gelezen en de pakketten gecontroleerd; er is niets geschreven.'
         return
     }
@@ -384,8 +457,8 @@ function Invoke-BuildPolicy {
     else { $riseInventory = Get-RiseCiFileInventory -Files $sortedRise -Level Hash -IncludeScripts }
     $allowXml = Join-Path $work 'base-allow.xml'
     $denyXml = Join-Path $work 'base-deny.xml'
-    $allow = New-RiseAppControlAllowPolicy -OutputPath $allowXml -Audit:$audit -RiseFileInventory $riseInventory -PlatformSignersPath (Join-Path $sourceRoot 'appcontrol\platform-signers.json') @skeleton
-    $deny = New-RiseAppControlDenyPolicy -OutputPath $denyXml -Audit:$audit -BlockListPath (Join-Path $sourceRoot 'appcontrol\block-list.json') @skeleton
+    $allow = New-RiseAppControlAllowPolicy -OutputPath $allowXml -Audit:$allowAudit -RiseFileInventory $riseInventory -PlatformSignersPath (Join-Path $sourceRoot 'appcontrol\platform-signers.json') @skeleton
+    $deny = New-RiseAppControlDenyPolicy -OutputPath $denyXml -Audit:$denyAudit -BlockListPath (Join-Path $sourceRoot 'appcontrol\block-list.json') @skeleton
     $xmlFiles = New-Object System.Collections.Generic.List[string]
     [void] $xmlFiles.Add($allowXml)
     [void] $xmlFiles.Add($denyXml)
@@ -398,10 +471,15 @@ function Invoke-BuildPolicy {
         $packXml[$item.Name] = $xml
         [void] $xmlFiles.Add($xml)
     }
-    # Een productiebouw heeft optie 3 (auditmodus) in geen van beide basisbeleiden; een auditbouw in allebei.
-    $modes = @(Test-RiseAppControlPolicyMode -Path @($allowXml, $denyXml) -RequireEnforced:(-not $audit))
-    foreach ($entry in $modes) {
-        if ($entry.Mode -cne $selected) { throw ('mode-mismatch: ' + $entry.Name + ' heeft modus ' + $entry.Mode + ', gevraagd was ' + $selected) }
+    # Een bouw met een beleid in gehandhaafde modus heeft optie 3 (auditmodus) daar nergens; een beleid in auditmodus heeft hem wel. Elk basisbeleid
+    # volgt zijn eigen modus: de toegestane lijst (allow) en de verbodsbasis (deny).
+    $allowEntry = @(Test-RiseAppControlPolicyMode -Path @($allowXml) -RequireEnforced:(-not $allowAudit))
+    $denyEntry = @(Test-RiseAppControlPolicyMode -Path @($denyXml) -RequireEnforced:(-not $denyAudit))
+    foreach ($entry in $allowEntry) {
+        if ($entry.Mode -cne $allowMode) { throw ('mode-mismatch: ' + $entry.Name + ' heeft modus ' + $entry.Mode + ', gevraagd was ' + $allowMode) }
+    }
+    foreach ($entry in $denyEntry) {
+        if ($entry.Mode -cne $denyMode) { throw ('mode-mismatch: ' + $entry.Name + ' heeft modus ' + $entry.Mode + ', gevraagd was ' + $denyMode) }
     }
     Write-Line ('- beleid gemaakt: ' + $allow.Name + ' (' + $allow.HashRules + ' hashregels, ' + $allow.SignerRules + ' ondertekenaarsregels), ' + $deny.Name + ' (' + $deny.DenyRules + ' verbodsregels)')
 
@@ -438,10 +516,11 @@ function Invoke-BuildPolicy {
         Write-Line ('- Registry.pol ' + $scope + ': ' + $written.Entries + ' instellingen')
     }
 
-    # 8. Het plafond
+    # 8. Het plafond (de hulpmiddelen voor toegankelijkheid staan er alleen in als de configuratie er een noemt)
     $ceilingPacks = @()
     foreach ($item in $packs) { $ceilingPacks += , ([ordered]@{ name = $item.Name; apps = @($item.Apps) }) }
     $ceiling = [ordered]@{ schemaVersion = 1; packs = @($ceilingPacks); sites = @($config.Sites) }
+    if ($config.Accessibility.Count -gt 0) { $ceiling['accessibility'] = @($config.Accessibility) }
     Write-TextFile -Path (Join-Path $policyRoot 'ceiling.json') -Text ((ConvertTo-JsonText -Value $ceiling) + "`n")
 
     # 9. Het manifest: alles onder policy\ en de shell, met de SHA-256 van elk bestand
@@ -470,6 +549,12 @@ function Invoke-BuildPolicy {
     $recorded = Get-RiseManifestHash -FileName 'RiseShell.exe' -Path (Join-Path $policyRoot 'manifest.json')
     if ($recorded -cne $shellSha) { throw 'manifest-shell: de hash van RiseShell.exe in manifest.json is niet te lezen.' }
     Write-Line ('- manifest.json: ' + $manifestFiles.Count + ' bestanden; RiseShell.exe ' + $shellSha.Substring(0, 12))
+
+    # 11. Het logboek van Code Integrity op 64 MB. De standaardgrootte (1 MB) loopt in een auditronde of een gehandhaafde ronde vol en overschrijft dan
+    # de oudste gebeurtenissen (3076, 3077 en 3089): het bewijs van wat het beleid blokkeerde of zou blokkeren. De instelling staat in het register van
+    # de logboekservice; of ze sysprep (generalize) en het vastleggen overleeft, is NIET GEMETEN (de test-VM zet de grootte zelf nog eens in het veiligheidsnet).
+    $logResult = Set-CodeIntegrityLogSize
+    Write-Line ('- logboek ' + $script:CodeIntegrityLogName + ': maximale grootte ' + $logResult + ' bytes (wevtutil sl en teruggelezen)')
     Write-Line 'Build-Policy.ps1 klaar.'
 }
 

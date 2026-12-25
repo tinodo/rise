@@ -243,7 +243,7 @@ Invoke-ImageTest -Name 'Firewallgegevens: geen blokregels; elke toestemming is g
     # een regel per service past nooit op hun verkeer. Daarom staan ze hier niet, en is het platform aan SYSTEM gebonden.
     $known = @('Dnscache', 'Dhcp', 'RDAgentBootLoader', 'TermService', 'sppsvc', 'CryptSvc')
     $system = 'D:(A;;CC;;;S-1-5-18)'
-    $systemRules = @('rise-wireserver-system', 'rise-imds-system', 'rise-azure-https-system')
+    $systemRules = @('rise-wireserver-system', 'rise-imds-system', 'rise-azure-https-system', 'rise-avd-turn-optional')
     foreach ($rule in $script:Rules) {
         Assert-True ($rule.name.StartsWith('rise-')) "naam begint met rise-: $($rule.name)"
         Assert-Equal 'Allow' $rule.action "geen blokregel: $($rule.name)"
@@ -263,12 +263,12 @@ Invoke-ImageTest -Name 'Firewallgegevens: geen blokregels; elke toestemming is g
         Assert-True ($rule.hosts.Count -eq 0 -or $rule.remoteAddresses.Count -eq 0) "hosts of adressen, niet allebei: $($rule.name)"
     }
     $withUser = @($script:Rules | Where-Object { $null -ne $_.localUser } | ForEach-Object { $_.name } | Sort-Object)
-    Assert-Equal (@($systemRules | Sort-Object) -join ',') ($withUser -join ',') 'precies drie regels voor SYSTEM'
+    Assert-Equal (@($systemRules | Sort-Object) -join ',') ($withUser -join ',') 'precies vier regels voor SYSTEM (drie van het platform en de optionele TURN-regel)'
     Assert-Equal 0 @($script:Rules | Where-Object { @('WindowsAzureGuestAgent', 'RdAgent') -ccontains $_.service }).Count 'geen regel is aan de services van de Azure-agent gebonden'
     foreach ($file in (Get-ChildItem -LiteralPath $firewallDirectory -Filter '*.json' -File)) {
         $raw = [System.IO.File]::ReadAllText($file.FullName)
         Assert-True ($raw -notmatch '"action"\s*:\s*"Block"') "$($file.Name) bevat geen blokregel"
-        Assert-Equal 3 ([regex]::Matches($raw, '"localUser"')).Count "$($file.Name) heeft precies drie regels voor SYSTEM"
+        Assert-Equal 4 ([regex]::Matches($raw, '"localUser"')).Count "$($file.Name) heeft precies vier regels voor SYSTEM"
         Assert-True ($raw -notmatch '"service"\s*:\s*"(WindowsAzureGuestAgent|RdAgent)"') "$($file.Name) bindt niets aan de services van de Azure-agent"
     }
 }

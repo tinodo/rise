@@ -181,6 +181,60 @@ try {
         Assert-ConfigValid -Config $defaultPage
     }
 
+    Invoke-ImageTest -Name 'Toegankelijkheid: accessibility.allowed is het plafond, postBuild.accessibility zet hulpmiddelen aan in het testprofiel (de rest uit) en is een deelverzameling van het plafond' -Action {
+        $good = Read-ConfigObject -Name 'rise-test.json'
+        # Zonder de sleutels verandert er niets: geen veld accessibility in het testprofiel.
+        $plain = (New-PostBuildProfile -Config $good).Json | ConvertFrom-Json
+        Assert-True ($null -eq $plain.PSObject.Properties['accessibility']) 'zonder postBuild.accessibility geen veld accessibility in het testprofiel'
+        $settings = Get-PostBuildSettings -Config $good
+        Assert-Equal 0 @($settings.Accessibility).Count 'standaard geen hulpmiddelen'
+        Assert-True (-not $settings.AccessibilityFromConfig) 'en dat is de standaard'
+
+        $copy = Copy-Object -InputObject $good
+        $copy | Add-Member -NotePropertyName accessibility -NotePropertyValue ([pscustomobject]@{ allowed = @('osk', 'magnifier', 'narrator') }) -Force
+        $copy.postBuild | Add-Member -NotePropertyName accessibility -NotePropertyValue @('osk', 'magnifier') -Force
+        Assert-ConfigValid -Config $copy
+        $generated = New-PostBuildProfile -Config $copy
+        $profile = $generated.Json | ConvertFrom-Json
+        Assert-Equal 'magnifier,narrator,osk' (@($profile.accessibility.PSObject.Properties.Name | Sort-Object) -join ',') 'alle drie de hulpmiddelen staan in het testprofiel'
+        Assert-True ($profile.accessibility.osk -eq $true -and $profile.accessibility.magnifier -eq $true -and $profile.accessibility.narrator -eq $false) 'osk en magnifier aan, narrator uit'
+        $check = Test-JsonAgainstSchema -Json $generated.Json -SchemaFile (Join-Path (Get-ImageRoot) 'schemas\profile.schema.json')
+        Assert-True $check.Valid "het testprofiel volgt profile.schema.json ($(@($check.Errors) -join '; '))"
+        Assert-True ($generated.Json -notmatch '\s') 'compact'
+
+        # Een lege lijst zegt ook iets: alles uit (false), zodat acc-osk, acc-magnify en acc-narrator een oordeel hebben (moet geblokkeerd zijn).
+        $none = Copy-Object -InputObject $good
+        $none.postBuild | Add-Member -NotePropertyName accessibility -NotePropertyValue @() -Force
+        $noneProfile = (New-PostBuildProfile -Config $none).Json | ConvertFrom-Json
+        Assert-True ($noneProfile.accessibility.osk -eq $false -and $noneProfile.accessibility.magnifier -eq $false -and $noneProfile.accessibility.narrator -eq $false) 'een lege lijst: alles uit'
+        Assert-True (Get-PostBuildSettings -Config $none).AccessibilityFromConfig 'en dat is een keuze van de configuratie'
+
+        $mutations = @(
+            @{ Pattern = 'schema'; Name = 'utilman in het plafond'; Change = { param($c) $c | Add-Member -NotePropertyName accessibility -NotePropertyValue ([pscustomobject]@{ allowed = @('utilman') }) -Force } },
+            @{ Pattern = 'schema'; Name = 'sethc in het plafond'; Change = { param($c) $c | Add-Member -NotePropertyName accessibility -NotePropertyValue ([pscustomobject]@{ allowed = @('sethc') }) -Force } },
+            @{ Pattern = 'schema'; Name = 'hetzelfde hulpmiddel twee keer in het plafond'; Change = { param($c) $c | Add-Member -NotePropertyName accessibility -NotePropertyValue ([pscustomobject]@{ allowed = @('osk', 'osk') }) -Force } },
+            @{ Pattern = 'schema'; Name = 'een tekst in plaats van een lijst'; Change = { param($c) $c | Add-Member -NotePropertyName accessibility -NotePropertyValue ([pscustomobject]@{ allowed = 'osk' }) -Force } },
+            @{ Pattern = 'schema'; Name = 'het plafond zonder allowed'; Change = { param($c) $c | Add-Member -NotePropertyName accessibility -NotePropertyValue ([pscustomobject]@{}) -Force } },
+            @{ Pattern = 'schema'; Name = 'een onbekende eigenschap in het plafond'; Change = { param($c) $c | Add-Member -NotePropertyName accessibility -NotePropertyValue ([pscustomobject]@{ allowed = @(); extra = 1 }) -Force } },
+            @{ Pattern = 'schema'; Name = 'utilman in het testprofiel'; Change = { param($c) $c.postBuild | Add-Member -NotePropertyName accessibility -NotePropertyValue @('utilman') -Force } },
+            @{ Pattern = 'schema'; Name = 'hoofdletters in het testprofiel'; Change = { param($c) $c.postBuild | Add-Member -NotePropertyName accessibility -NotePropertyValue @('Osk') -Force } },
+            @{ Pattern = "postBuild\.accessibility: 'osk' staat niet in accessibility\.allowed"; Name = 'een hulpmiddel zonder plafond'; Change = { param($c) $c.postBuild | Add-Member -NotePropertyName accessibility -NotePropertyValue @('osk') -Force } },
+            @{ Pattern = "postBuild\.accessibility: 'narrator' staat niet in accessibility\.allowed"; Name = 'een hulpmiddel buiten het plafond'; Change = { param($c) $c | Add-Member -NotePropertyName accessibility -NotePropertyValue ([pscustomobject]@{ allowed = @('osk') }) -Force; $c.postBuild | Add-Member -NotePropertyName accessibility -NotePropertyValue @('osk', 'narrator') -Force } }
+        )
+        foreach ($mutation in $mutations) {
+            $variant = Copy-Object -InputObject $good
+            & $mutation.Change $variant
+            Assert-Throws { Assert-ConfigValid -Config $variant } $mutation.Pattern "de configuratie weigert: $($mutation.Name)"
+        }
+        # Een plafond zonder testprofiel, en een leeg plafond, zijn geldig.
+        $onlyCeiling = Copy-Object -InputObject $good
+        $onlyCeiling | Add-Member -NotePropertyName accessibility -NotePropertyValue ([pscustomobject]@{ allowed = @('narrator') }) -Force
+        Assert-ConfigValid -Config $onlyCeiling
+        $emptyCeiling = Copy-Object -InputObject $good
+        $emptyCeiling | Add-Member -NotePropertyName accessibility -NotePropertyValue ([pscustomobject]@{ allowed = @() }) -Force
+        Assert-ConfigValid -Config $emptyCeiling
+    }
+
     Invoke-ImageTest -Name 'Naamomzetting: wat een fout betekent (geen adres of tijdelijk) en dat een time-out of een lege uitkomst zonder netwerk wordt herkend' -Action {
         $notFound = ConvertTo-HostResolutionError -Exception (New-SocketFault -Code HostNotFound)
         Assert-True ($notFound.Outcome -eq 'no-such-host' -and $notFound.Detail -eq 'HostNotFound') 'HostNotFound is geen adres'

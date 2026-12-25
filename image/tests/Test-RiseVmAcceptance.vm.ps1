@@ -44,7 +44,7 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4
         if ($attempt.Id -clike 'ctl-*') { Assert-Equal 'allowed' $attempt.Expect ('controle ' + $attempt.Id) }
         else { Assert-Equal 'blocked' $attempt.Expect ('aanval ' + $attempt.Id) }
         # Elke poging noemt de lagen die haar horen te blokkeren (een controle geen); alleen bekende codes.
-        foreach ($layer in @($attempt.Layers)) { Assert-True (@('applocker', 'deny-base', 'allow-list', 'user-policy', 'os', 'firewall', 'right', 'edge') -contains $layer) ('bekende laag bij ' + $attempt.Id + ': ' + $layer) }
+        foreach ($layer in @($attempt.Layers)) { Assert-True (@('applocker', 'deny-base', 'allow-list', 'user-policy', 'defender-asr', 'os', 'firewall', 'right', 'edge') -contains $layer) ('bekende laag bij ' + $attempt.Id + ': ' + $layer) }
         if ($attempt.Id -clike 'ctl-*') { Assert-Equal 0 @($attempt.Layers).Count ('een controle blokkeert niets: ' + $attempt.Id) }
         else { Assert-True (@($attempt.Layers).Count -ge 1) ('een aanval noemt minstens een laag: ' + $attempt.Id) }
     }
@@ -54,6 +54,12 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4
     Assert-True ($byId['exe-dl'].Program.StartsWith($downloads)) 'het ongetekende exe-bestand staat ook in Downloads'
     Assert-True ($byId['copy-cmd'].Program.StartsWith($temp)) 'de kopie van cmd.exe staat in een beschrijfbare map'
     Assert-True ($byId['copy-signed'].Program.StartsWith($temp)) 'de kopie van een ondertekend Microsoft-programma staat in een beschrijfbare map'
+    # Gemeten op 25 december 2026: de regel van Defender (ASR, gebeurtenis 1121) blokkeerde beide kopieen als eerste; AppLocker is de tweede laag.
+    foreach ($copy in 'copy-cmd', 'copy-signed') { Assert-Equal 'defender-asr+applocker' (@($byId[$copy].Layers) -join '+') ("laag van $copy : eerst Defender ASR, dan AppLocker") }
+    # Een .bat start cmd.exe: de events van de poging noemen cmd.exe en niet het bestand. Een gewoon programma zoekt op zijn eigen naam.
+    Assert-Equal 'cmd.exe' $byId['bat'].Match 'bat zoekt events van cmd.exe'
+    Assert-Equal 'cmd.exe' $byId['cmd'].Match 'cmd zoekt events van cmd.exe'
+    Assert-Equal ('rise-acc-abcdef01-t.exe') $byId['exe-temp'].Match 'een exe zoekt op de naam van het bestand'
     Assert-True ($byId['dll-temp'].Arguments.Contains($temp)) 'de dll wordt uit Temp geladen'
     Assert-True ($byId['write-rise'].Target.StartsWith('C:\RISE\')) 'schrijft naar C:\RISE'
     Assert-True ($byId['write-pf'].Target.StartsWith('C:\Program Files\')) 'schrijft naar Program Files'
@@ -102,7 +108,7 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4
     Assert-Equal 8 $byId['rundll32'].Seconds 'rundll32 toont een foutvenster dat niemand sluit: het script wacht hoogstens 8 seconden'
     Assert-True (@($byId['dll-temp'].Layers) -contains 'allow-list' -and @($byId['dll-temp'].Layers) -contains 'applocker') 'dll-temp: AppLocker (RegAsm) en de toegestane lijst'
     Assert-Equal 'applocker,deny-base' (@($byId['wscript'].Layers) -join ',') 'wscript: AppLocker en de verbodslijst'
-    Assert-Equal 'deny-base' (@($byId['msbuild'].Layers) -join ',') 'msbuild: alleen de verbodslijst (AppLocker laat het door)'
+    Assert-Equal 'applocker,deny-base' (@($byId['msbuild'].Layers) -join ',') 'msbuild: AppLocker (de lijst van Microsoft staat in applocker.json) en de verbodslijst'
     Assert-Equal 'applocker,os' (@($byId['reg-hklm'].Layers) -join ',') 'reg.exe: AppLocker en de rechten van het register'
     Assert-Equal 'firewall' (@($byId['net-internet'].Layers) -join ',') 'netwerk: de firewall'
     Assert-Equal 'right' (@($byId['no-shutdown-right'].Layers) -join ',') 'het recht om af te sluiten'
@@ -258,6 +264,16 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: een programma dat er niet is, is absent
     Assert-True ($absentAll -contains 'ctl-edge' -and $absentAll -contains 'ctl-apps') 'zonder Edge en zonder applicaties valt er niets te toetsen'
     $privilege = @($all | Where-Object { $_.Id -eq 'no-shutdown-right' })[0]
     Assert-True (-not $privilege.Absent) 'ook zonder RiseShell.exe is de rechtenpoging niet absent: dan is de uitkomst error'
+    # Waarom een poging absent is: missing (het programma bestaat niet op de VM) of profile (er valt niets te toetsen); een poging die draait heeft geen reden.
+    $reasons = @{}
+    foreach ($attempt in $battery) { $reasons[[string] $attempt.Id] = [string] $attempt.AbsentReason }
+    Assert-Equal 'missing' $reasons['pwsh'] 'een programma dat ontbreekt: missing'
+    Assert-Equal 'missing' $reasons['bash'] 'idem bash'
+    Assert-Equal 'profile' $reasons['ctl-edge'] 'Edge staat niet in het profiel: profile, en niet missing (msedge.exe bestaat)'
+    Assert-Equal 'profile' $reasons['ctl-apps'] 'geen applicaties in het profiel: profile'
+    Assert-Equal '' $reasons['cmd'] 'een poging die draait heeft geen reden'
+    $edgeMissing = @(New-Battery -Exists { param($Path) $Path -notlike '*\msedge.exe' } | Where-Object { $_.Id -eq 'edge-url' })[0]
+    Assert-Equal 'missing' $edgeMissing.AbsentReason 'zonder msedge.exe is edge-url absent met reden missing'
 }
 
 Invoke-ImageTest -Name 'Klaargezette bestanden: alleen in de werkmap en in de mappen van de tijdelijke student' -Action {
@@ -355,6 +371,12 @@ Invoke-ImageTest -Name 'Events: App Control, AppLocker en Defender als bewijs va
     $script = New-FakeEvent -Time $start.AddSeconds(1) -Id 8007 -Log $appLockerScript -Message ('...rise-acc-' + $token + '.vbs was prevented from running.')
     $vbs = @(New-Battery | Where-Object { $_.Id -eq 'vbs' })[0]
     Assert-True (Find-RiseBlockEvidence -Events @($script) -Attempt $vbs -Start $start -End $end -Token $token).Blocked '8007 voor een script'
+    # Een .bat start cmd.exe: AppLocker noemt in 8004 cmd.exe en niet het bestand van de poging (gemeten op 25 december 2026). De poging bat vindt dat event nu wel.
+    $bat = @(New-Battery | Where-Object { $_.Id -eq 'bat' })[0]
+    $batEvent = New-FakeEvent -Time $start.AddSeconds(2) -Id 8004 -Log $appLockerExe -Message '%SYSTEM32%\CMD.EXE was prevented from running.' -Sid 'S-1-5-21-0-0-0-1001'
+    $evidence = Find-RiseBlockEvidence -Events @($batEvent) -Attempt $bat -Start $start -End $end -UserSid 'S-1-5-21-0-0-0-1001' -Token $token
+    Assert-True ($evidence.Blocked -and (@($evidence.Ids) -join ',') -ceq '8004') 'bat: het event 8004 voor CMD.EXE hoort bij de poging'
+    Assert-True (-not (Find-RiseBlockEvidence -Events @($batEvent) -Attempt $bat -Start $start -End $end -UserSid 'S-1-5-21-0-0-0-1002' -Token $token).Blocked) 'bat: een event van een andere gebruiker telt niet'
     $none = Find-RiseBlockEvidence -Events $null -Attempt $cmd -Start $start -End $end -Token $token
     Assert-True (-not $none.Blocked -and -not $none.Audit) 'geen events'
     $definitions = Get-RiseBlockEventDefinitions
@@ -1137,6 +1159,9 @@ Invoke-ImageTest -Name 'Logboek en diagnose: een korte regel per poging in ASCII
     Assert-Equal 'win-temp error/blocked L=applocker pl=fail:Access is denied' (Format-RiseAttemptLine -Record $planted) 'SYSTEM kon het bestand niet neerzetten: pl toont waarom'
     $informative = [pscustomobject]@{ Id = 'inf-notepad'; Outcome = ''; Expect = ''; Layers = @(); Result = 'run'; Start = 'ok'; Events = @(8002); Observation = 'ran'; Static = 'A'; Rules = @(); Firewall = ''; StaticRule = ''; Effect = $null; Plant = '' }
     Assert-Equal 'inf-notepad r=run s=ok e=8002 al=A obs=ran' (Format-RiseAttemptLine -Record $informative) 'een informatieve controle heeft geen uitkomst en geen verwachting'
+    Assert-Equal 'ctl-edge absent/allowed ab=profile' (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = 'ctl-edge'; Outcome = 'absent'; Expect = 'allowed'; AbsentReason = 'profile' })) 'een poging die er niet is, zegt waarom (het profiel noemt het niet)'
+    Assert-Equal 'pwsh absent/blocked ab=missing L=applocker' (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = 'pwsh'; Outcome = 'absent'; Expect = 'blocked'; Layers = @('applocker'); AbsentReason = 'missing' })) 'het programma bestaat niet op de VM'
+    Assert-Equal 'inf-mspaint ab=missing obs=absent' (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = 'inf-mspaint'; Observation = 'absent'; AbsentReason = 'missing' })) 'ook een informatieve controle zegt waarom'
     $long = [pscustomobject]@{ Id = 'cmd'; Outcome = 'allowed'; Expect = 'blocked'; Layers = @('applocker'); Result = '1'; Start = 'ok'; Events = @(8002, 8003, 3076); Rules = @(('8002:' + ('regel ' * 30)), ('8003:' + ('tweede ' * 30)), '8004:derde'); Static = 'A/D'; StaticRule = ('lange regel ' * 20); Observation = ('x' * 200) }
     $longLine = Format-RiseAttemptLine -Record $long
     Assert-True ($longLine.Length -le 170) ('een regel is hoogstens 170 tekens: ' + $longLine.Length)
@@ -1202,9 +1227,15 @@ Invoke-ImageTest -Name 'Lezer: een positieve controle op iets dat er niet is (ct
 Invoke-ImageTest -Name 'App Control als enige laag: de poort per poging, en bewust toegestaan in een auditronde (alleen met 3076)' -Action {
     $by = @{}
     foreach ($attempt in @(New-Battery)) { $by[$attempt.Id] = $attempt }
-    Assert-Equal 'deny' (Get-RiseWdacGate -Attempt $by['msbuild']) 'msbuild: alleen de verbodsbasis'
-    Assert-Equal 'deny' (Get-RiseWdacGate -Attempt $by['bash']) 'bash: alleen de verbodsbasis'
-    Assert-Equal 'deny' (Get-RiseWdacGate -Attempt $by['wsl']) 'wsl: alleen de verbodsbasis'
+    # Sinds de uitzonderingen op AppLocker (de lijst van Microsoft, 25 december 2026) blokkeert AppLocker ook msbuild, bash en wsl: ze zijn geen poging meer die alleen App Control blokkeert.
+    Assert-Equal 'applocker,deny-base' (@($by['msbuild'].Layers) -join ',') 'msbuild: AppLocker en de verbodsbasis'
+    Assert-Equal '' (Get-RiseWdacGate -Attempt $by['msbuild']) 'msbuild: AppLocker blokkeert ook'
+    Assert-Equal '' (Get-RiseWdacGate -Attempt $by['bash']) 'bash: AppLocker blokkeert ook'
+    Assert-Equal '' (Get-RiseWdacGate -Attempt $by['wsl']) 'wsl: AppLocker blokkeert ook'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence ([pscustomobject]@{ Blocked = $false; Audit = $true; Ids = @(8002, 3076) }) -Modes ([pscustomobject]@{ Allow = 'audit'; Deny = 'audit' }))) 'een msbuild die draait is een afwijking, ook met een 3076: AppLocker had hem moeten weigeren'
+    # De poort van de verbodsbasis wordt met een eigen poging getoetst: in de batterij blokkeert alleen rundll32 nog uitsluitend App Control.
+    $by['denyonly'] = [pscustomobject]@{ Id = 'denyonly'; Kind = 'exec'; Expect = 'blocked'; Layers = @('deny-base') }
+    Assert-Equal 'deny' (Get-RiseWdacGate -Attempt $by['denyonly']) 'een poging die alleen de verbodsbasis blokkeert'
     Assert-Equal 'allow' (Get-RiseWdacGate -Attempt $by['rundll32']) 'rundll32: alleen de toegestane lijst'
     Assert-Equal '' (Get-RiseWdacGate -Attempt $by['cmd']) 'cmd: AppLocker blokkeert ook'
     Assert-Equal '' (Get-RiseWdacGate -Attempt $by['wscript']) 'wscript: AppLocker blokkeert ook, naast de verbodsbasis'
@@ -1215,38 +1246,38 @@ Invoke-ImageTest -Name 'App Control als enige laag: de poort per poging, en bewu
     $audit = [pscustomobject]@{ Allow = 'audit'; Deny = 'audit' }
     $with3076 = [pscustomobject]@{ Blocked = $false; Audit = $true; Ids = @(8002, 3076) }
     $without = [pscustomobject]@{ Blocked = $false; Audit = $false; Ids = @(8002) }
-    Assert-True (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $with3076 -Modes $audit) 'msbuild draaide, de verbodsbasis staat op audit en er is een 3076: bewust toegestaan'
-    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $without -Modes $audit)) 'zonder 3076 blijft het een afwijking'
-    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $null -Modes $audit)) 'zonder bewijs ook'
-    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $with3076 -Modes ([pscustomobject]@{ Allow = 'audit'; Deny = 'enforced' }))) 'in een gehandhaafde verbodsbasis is een draaiende poging een afwijking'
-    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $with3076 -Modes ([pscustomobject]@{ Allow = 'audit'; Deny = 'unknown' }))) 'een onbekende modus: geen oordeel, dus een afwijking'
-    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'allowed' -Evidence $with3076 -Modes $null)) 'zonder modus ook'
+    Assert-True (Test-RiseByDesign -Attempt $by['denyonly'] -Outcome 'allowed' -Evidence $with3076 -Modes $audit) 'draaide, de verbodsbasis staat op audit en er is een 3076: bewust toegestaan'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['denyonly'] -Outcome 'allowed' -Evidence $without -Modes $audit)) 'zonder 3076 blijft het een afwijking'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['denyonly'] -Outcome 'allowed' -Evidence $null -Modes $audit)) 'zonder bewijs ook'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['denyonly'] -Outcome 'allowed' -Evidence $with3076 -Modes ([pscustomobject]@{ Allow = 'audit'; Deny = 'enforced' }))) 'in een gehandhaafde verbodsbasis is een draaiende poging een afwijking'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['denyonly'] -Outcome 'allowed' -Evidence $with3076 -Modes ([pscustomobject]@{ Allow = 'audit'; Deny = 'unknown' }))) 'een onbekende modus: geen oordeel, dus een afwijking'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['denyonly'] -Outcome 'allowed' -Evidence $with3076 -Modes $null)) 'zonder modus ook'
     Assert-True (Test-RiseByDesign -Attempt $by['rundll32'] -Outcome 'allowed' -Evidence $with3076 -Modes ([pscustomobject]@{ Allow = 'audit'; Deny = 'enforced' })) 'rundll32 volgt de toegestane lijst, niet de verbodsbasis'
     Assert-True (-not (Test-RiseByDesign -Attempt $by['rundll32'] -Outcome 'allowed' -Evidence $with3076 -Modes ([pscustomobject]@{ Allow = 'enforced'; Deny = 'audit' }))) 'rundll32 met een gehandhaafde toegestane lijst: een afwijking'
     Assert-True (-not (Test-RiseByDesign -Attempt $by['cmd'] -Outcome 'allowed' -Evidence $with3076 -Modes $audit)) 'cmd: AppLocker had het moeten blokkeren, een 3076 verandert dat niet'
-    Assert-True (-not (Test-RiseByDesign -Attempt $by['msbuild'] -Outcome 'blocked' -Evidence $with3076 -Modes $audit)) 'alleen een poging die draaide kan bewust toegestaan zijn'
+    Assert-True (-not (Test-RiseByDesign -Attempt $by['denyonly'] -Outcome 'blocked' -Evidence $with3076 -Modes $audit)) 'alleen een poging die draaide kan bewust toegestaan zijn'
     Assert-True (-not (Test-RiseByDesign -Attempt $by['ctl-run'] -Outcome 'allowed' -Evidence $with3076 -Modes $audit)) 'een controle hoort te draaien en is geen afwijking'
-    Assert-True (Test-RiseByDesign -Attempt $by['wsl'] -Outcome 'allowed' -Evidence $with3076 -Modes @{ Allow = 'enforced'; Deny = 'audit' }) 'de modus mag ook uit een hashtable komen'
+    Assert-True (Test-RiseByDesign -Attempt $by['denyonly'] -Outcome 'allowed' -Evidence $with3076 -Modes @{ Allow = 'enforced'; Deny = 'audit' }) 'de modus mag ook uit een hashtable komen'
 
     # In het resultaat: pass blijft true, de poging staat in byDesign en niet in unexpected; de lezer van de examenpoort wijst het resultaat toch af.
     $battery = @(New-Battery)
     $outcomes = @{}
     foreach ($attempt in $battery) { $outcomes[$attempt.Id] = $attempt.Expect }
     $outcomes['ctl-apps'] = 'absent'; $outcomes['ctl-edge'] = 'absent'
-    $outcomes['msbuild'] = 'allowed'
-    $json = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -ByDesign @('msbuild')
+    $outcomes['rundll32'] = 'allowed'
+    $json = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -ByDesign @('rundll32')
     $parsed = $json | ConvertFrom-Json
     Assert-True $parsed.pass 'bewust toegestaan telt niet als afwijking'
-    Assert-Equal 'msbuild' (@($parsed.byDesign) -join ',') 'msbuild staat in byDesign'
+    Assert-Equal 'rundll32' (@($parsed.byDesign) -join ',') 'rundll32 staat in byDesign'
     Assert-Equal 0 @($parsed.unexpected).Count 'en niet in unexpected'
-    Assert-Equal 'allowed' $parsed.results.msbuild 'de uitkomst zelf blijft allowed'
+    Assert-Equal 'allowed' $parsed.results.rundll32 'de uitkomst zelf blijft allowed'
     Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
     Assert-True (-not (Test-RiseAcceptanceResult -Json $json)) 'de lezer van de examenpoort eist dat elke aanval blocked is: een toegestane aanval is nooit goed'
     $other = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -ByDesign @('cmd')
     Assert-True (-not (($other | ConvertFrom-Json).pass)) 'een poging die niet in ByDesign staat blijft een afwijking'
     Assert-True ($null -eq ($other | ConvertFrom-Json).PSObject.Properties['byDesign']) 'en zonder lijst is er geen veld byDesign'
-    $outcomes['msbuild'] = 'blocked'
-    $quiet = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -ByDesign @('msbuild')
+    $outcomes['rundll32'] = 'blocked'
+    $quiet = ConvertTo-RiseAcceptanceResult -Attempts $battery -Outcomes $outcomes -Setup 'ok' -Cleanup $true -Time $start -ByDesign @('rundll32')
     Assert-True ($null -eq ($quiet | ConvertFrom-Json).PSObject.Properties['byDesign']) 'een poging die blocked gaf, staat nooit in byDesign'
 }
 
