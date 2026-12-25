@@ -1011,6 +1011,9 @@ function New-LaunchHelperProxy {
 # Start een student-proces via de exe en wacht op de uitkomst van de start (phase started, failed of done). Mislukt de exe zelf (niet te starten, verdwenen of te
 # traag), dan is het een mislukte start met Stage native en de reden in Notes (helper-start-failed, helper-died:<code>, helper-timeout of launch-request-invalid), zoals een
 # mislukte stap van de C# dat is; er komt geen uitzondering.
+# De tijd die de exe krijgt: twee aanmeldtijden (BATCH en INTERACTIVE), 45 seconden voor de rest en ProfileSeconds voor het maken van het profiel. De eerste start van een nieuw
+# account maakt zijn profiel (LoadUserProfile, geen eigen tijdslimiet in de C#; de directe route wachtte er onbegrensd op). Gemeten op de runner van GitHub (Windows Server 2025): 20 seconden
+# op een rustige runner (de gerichte toets) en meer dan 75 seconden op een drukke (de volle live ronde: de eerste een of twee starts liepen af, de derde duurde 120 milliseconden).
 function Start-LaunchHelperProcess {
     [CmdletBinding()]
     param(
@@ -1021,7 +1024,8 @@ function Start-LaunchHelperProcess {
         [Parameter(Mandatory)][string] $Directory,
         [Parameter(Mandatory)][int[]] $Types,
         [int] $LogonSeconds = 15,
-        [int] $MaxSeconds = 600
+        [int] $MaxSeconds = 600,
+        [int] $ProfileSeconds = 240
     )
     $helper = Get-RiseLaunchHelperPath
     $run = ''
@@ -1048,7 +1052,7 @@ function Start-LaunchHelperProcess {
         else { $failure = 'helper-start-failed: ' + (ConvertTo-RiseLaunchText -Text (Hide-LaunchSecret -Text $message -Secret $Password) -MaxLength 100) }
     }
     if (-not $failure) {
-        $deadline = (Invoke-LaunchHook -Name 'UtcNow').AddSeconds((2 * $LogonSeconds) + 45)
+        $deadline = (Invoke-LaunchHook -Name 'UtcNow').AddSeconds((2 * $LogonSeconds) + 45 + $ProfileSeconds)
         while ($true) {
             $status = Read-LaunchHelperStatus -Directory $run
             if (@('started', 'failed', 'done') -contains $status.Phase) { break }

@@ -319,7 +319,7 @@ Invoke-ImageTest -Name 'hulp-exe: een exe die niet start, verdwijnt of niet antw
         $stops = $world.StopHelpers
         $silent = Start-HelperProcess -Name 'silent'
         Assert-True (-not $silent.Started -and $silent.Note.Contains('helper-timeout')) ('een exe die niet antwoordt: ' + $silent.Note)
-        Assert-True (($world.Clock - $clock).TotalSeconds -ge 75 -and ($world.Clock - $clock).TotalSeconds -lt 80) 'na twee aanmeldtijden plus 45 seconden'
+        Assert-True (($world.Clock - $clock).TotalSeconds -ge 315 -and ($world.Clock - $clock).TotalSeconds -lt 320) 'na twee aanmeldtijden plus 45 seconden plus 240 seconden voor het profiel'
         Assert-Equal ($stops + 1) $world.StopHelpers 'de exe die niet antwoordt wordt gestopt'
         Assert-Equal '' (Close-RiseStudentProcess -Name 'silent') 'sluiten'
         Assert-Equal 0 @(Get-ChildItem -LiteralPath $world.RunRoot -Directory).Count 'alle mappen zijn weg'
