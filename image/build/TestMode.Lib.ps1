@@ -125,10 +125,12 @@ function Invoke-ImageTestExisting {
         SafetyNetLines = @()
         FirewallLines = @()
         EndStateLines = @()
+        LayersLines = @()
         OverlayLines = @()
         PayloadOverlay = $false
         OverlayApplied = $false
         OverlayAfterStart = $false
+        AuditVersion = (Test-AuditVersion -Config $config)
         SafetyNetMinutes = 0
         Warnings = @()
         Activity = $null
@@ -193,6 +195,7 @@ function Invoke-ImageTestExisting {
         $facts.SafetyNetLines = @(Get-OptionalProperty -InputObject $hook -Name 'SafetyNetLines' -Default @())
         $facts.FirewallLines = @(Get-OptionalProperty -InputObject $hook -Name 'FirewallLines' -Default @())
         $facts.EndStateLines = @(Get-OptionalProperty -InputObject $hook -Name 'EndStateLines' -Default @())
+        $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
         $facts.OverlayLines = @(Get-OptionalProperty -InputObject $hook -Name 'OverlayLines' -Default @())
         $hookResults = @(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @())
         $facts.OverlayAfterStart = @($hookResults | Where-Object { Test-PayloadOverlayApplied -Result $_ }).Count -gt 0
@@ -241,6 +244,10 @@ function New-TestModeSummaryLine {
     $lines.Add('| Onderdeel | Waarde |')
     $lines.Add('|---|---|')
     $lines.Add("| Resultaat | $(if ($Facts.Error) { 'mislukt' } else { 'gelukt' }) |")
+    # Een auditversie is nooit bruikbaar voor een examen: de regel staat vlak onder 'Resultaat'. In mode test komt de modus uit de configuratie van deze run; de modus waarmee de versie is gebouwd, wordt niet gelezen.
+    if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'AuditVersion' -Default $false)) {
+        $lines.Add("| Auditversie | **$($script:AuditVersionBanner)** (in mode test volgt dit uit appControl.mode van de configuratie van deze run; de modus waarmee de versie is gebouwd, is niet gelezen) |")
+    }
     $lines.Add('| Modus | test: alleen lezen en testen van een bestaande versie; geen bouw-VM, geen nieuwe versie en geen wijziging in de galleries |')
     $lines.Add("| Configuratie | $($Facts.Config) |")
     $lines.Add("| Versie | $($Facts.Version) |")
@@ -297,6 +304,12 @@ function New-TestModeSummaryLine {
         $lines.Add('### Geblokkeerd in de eindstand')
         $lines.Add('')
         foreach ($line in @($Facts.EndStateLines)) { $lines.Add($line) }
+    }
+    if (@(Get-OptionalProperty -InputObject $Facts -Name 'LayersLines' -Default @()).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Welke laag deed wat (applicatiecontrole, alleen lezen)')
+        $lines.Add('')
+        foreach ($line in @($Facts.LayersLines)) { $lines.Add($line) }
     }
     if (@($Facts.DiagnoseLines).Count -gt 0) {
         $lines.Add('')

@@ -464,6 +464,10 @@ function New-BuildSummaryLine {
     $lines.Add('| Onderdeel | Waarde |')
     $lines.Add('|---|---|')
     $lines.Add("| Resultaat | $(if ($Facts.Error) { 'mislukt' } else { 'gelukt' }) |")
+    # Een auditversie is nooit bruikbaar voor een examen: de regel staat vlak onder 'Resultaat', zodat een geslaagde auditbouw niet voor een geaccepteerde versie wordt aangezien.
+    if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'AuditVersion' -Default $false)) {
+        $lines.Add("| Auditversie | **$($script:AuditVersionBanner)** |")
+    }
     $lines.Add("| Configuratie | $($Facts.Config) |")
     $lines.Add("| Bouwmethode | $(if ($method -eq 'vm') { 'vm: eigen bouw-VM met Run Command, zonder Image Builder en zonder opslagonderdeel van ons' } else { 'aib: Azure VM Image Builder' }) |")
     $lines.Add("| $(if ($method -eq 'vm') { 'Regio van de bouw-VM' } else { 'Regio van het sjabloon' }) | $($Facts.Location) |")
@@ -567,6 +571,14 @@ function New-BuildSummaryLine {
         $lines.Add('### Geblokkeerd in de eindstand')
         $lines.Add('')
         foreach ($line in $endStateLines) { $lines.Add($line) }
+    }
+    # Welke laag van de applicatiecontrole wat deed (AppControlLayers.Lib.ps1): per poging van de aanvalstest, de staat van AppLocker en App Control, de gebeurtenissen, het logboek van de aanvalstest en Defender, alleen gelezen.
+    $layersLines = @(Get-OptionalProperty -InputObject $Facts -Name 'LayersLines' -Default @())
+    if ($layersLines.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Welke laag deed wat (applicatiecontrole, alleen lezen)')
+        $lines.Add('')
+        foreach ($line in $layersLines) { $lines.Add($line) }
     }
     # De diagnose van een eerste start die niet klaar kwam (FirstBootDiagnose.Lib.ps1): per test-VM een korte regel of de volledige diagnose.
     $diagnoseLines = @(Get-OptionalProperty -InputObject $Facts -Name 'DiagnoseLines' -Default @())
@@ -673,6 +685,8 @@ function Invoke-ImageBuildAzure {
         SafetyNetLines = @()
         FirewallLines = @()
         EndStateLines = @()
+        LayersLines = @()
+        AuditVersion = (Test-AuditVersion -Config $config)
         Warnings = @()
         Error = ''
     }
@@ -764,6 +778,7 @@ function Invoke-ImageBuildAzure {
             $facts.SafetyNetLines = @(Get-OptionalProperty -InputObject $hook -Name 'SafetyNetLines' -Default @())
             $facts.FirewallLines = @(Get-OptionalProperty -InputObject $hook -Name 'FirewallLines' -Default @())
             $facts.EndStateLines = @(Get-OptionalProperty -InputObject $hook -Name 'EndStateLines' -Default @())
+            $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
                 throw 'De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.'
             }

@@ -5,10 +5,13 @@
 #   a. zet met auditpol de subcategorie 'Filtering Platform Connection' (op GUID, dus onafhankelijk van de taal) op failure, zodat Windows een geblokkeerde verbinding in
 #      Security vastlegt (gebeurtenis 5157; het image zet dat zelf niet aan); wat de instelling was, staat in de resultaatregel, zodat de pipeline hem kan terugzetten als
 #      het net niet nodig blijkt;
+#   a2. zet de maximale grootte van het logboek Microsoft-Windows-CodeIntegrity/Operational op 64 MB (wevtutil sl /ms:67108864). Het logboek is standaard 1 MB groot en circulair: het loopt vol en dan
+#      verdwijnen de oudste gebeurtenissen (het laden van de beleidsbestanden, de start van de Azure-agent). Het geldt alleen voor deze wegwerp test-VM; een image dat dit zelf instelt (gebakken in de
+#      bouw) is een zaak van de payload. De gebeurtenissen die er al uit zijn, komen niet terug;
 #   b. schrijft SafetyNet.ps1 naar C:\RISE\state\safetynet.ps1;
 #   c. registreert de eenmalige taak RISE-TestSafetyNet (SYSTEM, TimeTrigger over N minuten, StartWhenAvailable, tijdslimiet 3 minuten) en de eenmalige taak
 #      RISE-TestSafetyNet-Restore (4 minuten later, neemt alleen het besluit over als de eerste taak blijft hangen: een ongezonde agent herstelt, een gezonde niet).
-# De laatste regel is RISE-SAFETYNET {"ok":true,"action":"install","minutes":N,"auditBefore":"...","audit":"set|already|failed|unreadable"} of
+# De laatste regel is RISE-SAFETYNET {"ok":true,"action":"install","minutes":N,"auditBefore":"...","audit":"set|already|failed|unreadable","ciLog":"set|unverified|failed"} of
 # RISE-SAFETYNET {"ok":false,"reason":"..."}. Het script gebruikt alleen cmdlets en gewone operators (Constrained Language Mode). De subcategorie wordt op GUID gezocht en
 # gezet, maar de tekst van de instelling die auditpol toont, is Engels: op een VM in een andere taal blijft de instelling ongemoeid. De tests zetten $RiseSafetyNetRoot,
 # $RiseSafetyNetTaskName en $RiseSafetyNetProviders.
@@ -49,6 +52,19 @@ $script:Default['EnsureDirectory'] = {
     if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Force -Path $Path | Out-Null }
 }
 $script:Default['WriteScript'] = { param($Path, $Text) Set-Content -LiteralPath $Path -Value $Text -Encoding Ascii -ErrorAction Stop }
+# De maximale grootte van een logboek zetten (wevtutil sl /ms:<bytes>) en teruglezen (wevtutil gl, de regel maxSize). wevtutil werkt in elke taalmodus.
+$script:Default['CiLogSize'] = {
+    param($Log, $Bytes)
+    $exe = Join-Path $env:SystemRoot 'System32\wevtutil.exe'
+    $null = @(& $exe sl $Log ('/ms:' + $Bytes) 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw ('wevtutil sl mislukte (afsluitcode ' + $LASTEXITCODE + ')') }
+    $max = ''
+    foreach ($line in @(& $exe gl $Log 2>&1 | ForEach-Object { "$_" })) {
+        $m = [regex]::Match([string] $line, '^\s*maxSize:\s*([0-9]+)')
+        if ($m.Success) { $max = $m.Groups[1].Value }
+    }
+    $max
+}
 # De instelling van de subcategorie: de tekst van auditpol /get ... /r (Success, Failure, Success and Failure of No Auditing), of $null als die niet te lezen is. De rij
 # wordt gevonden op de GUID (het vierde veld); de tekst van de instelling is Engels.
 $script:Default['AuditGet'] = {
@@ -148,6 +164,20 @@ else {
     Write-Output ('AUDIT ' + $subcategory + ': niet te lezen, de instelling blijft ongemoeid (' + $why + ')')
 }
 
+# a2. Het logboek Code Integrity op 64 MB, zodat de gebeurtenissen van deze test blijven staan (zie de kop van dit script).
+$ciLog = 'Microsoft-Windows-CodeIntegrity/Operational'
+$ciBytes = 67108864
+$ciResult = 'failed'
+$sized = Get-Data -Name 'CiLogSize' -Arguments @($ciLog, $ciBytes)
+if ($sized.Ok) {
+    $ciResult = 'unverified'
+    if ([string] $sized.Value -eq [string] $ciBytes) { $ciResult = 'set' }
+    Write-Output ('CILOG ' + $ciLog + ': maximale grootte gezet op ' + $ciBytes + ' bytes (daarna gelezen: ' + [string] $sized.Value + '); resultaat ' + $ciResult)
+}
+else {
+    Write-Output ('CILOG ' + $ciLog + ': de maximale grootte zetten mislukte (' + $sized.Error + ')')
+}
+
 # b. Het script van het net.
 $null = Get-Data -Name 'EnsureDirectory' -Arguments @($root)
 $wrote = Get-Data -Name 'WriteScript' -Arguments @($scriptPath, $body)
@@ -181,5 +211,5 @@ if ($restoreOk) { Write-Output ('TAAK ' + $restoreName + ': geregistreerd; gaat 
 else { Write-Output ('TAAK ' + $restoreName + ': registreren mislukte (' + $restore.Error + '); zonder die taak neemt alleen de eerste taak het besluit') }
 $restoreWord = 'true'
 if (-not $restoreOk) { $restoreWord = 'false' }
-Write-Result ('{"ok":true,"action":"install","minutes":' + $minutes + ',"auditBefore":"' + $auditBefore + '","audit":"' + $auditResult + '","restoreTask":' + $restoreWord + '}')
+Write-Result ('{"ok":true,"action":"install","minutes":' + $minutes + ',"auditBefore":"' + $auditBefore + '","audit":"' + $auditResult + '","ciLog":"' + $ciResult + '","restoreTask":' + $restoreWord + '}')
 exit 0

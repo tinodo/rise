@@ -498,6 +498,14 @@ $RiseSafetyNetProviders = @{
     WriteScript = { param($Path, $Text) $Record.Calls = $Record.Calls + 'WriteScript'; $Record.Written = $Text; $Record.WrittenPath = $Path; if ($Record.WriteFails) { throw 'schrijven kapot' } }
     AuditGet = { if ($Record.AuditThrows) { throw 'auditpol kapot' }; $Record.AuditBefore }
     AuditSet = { param($Success, $Failure) $Record.Calls = $Record.Calls + 'AuditSet'; $Record.AuditSet = @($Success, $Failure); if ($Record.AuditSetFails) { throw 'auditpol /set kapot' } }
+    CiLogSize = {
+        param($Log, $Bytes)
+        $Record.Calls = $Record.Calls + 'CiLogSize'
+        $Record.CiLog = @($Log, $Bytes)
+        if ($Record.CiLogFails) { throw 'wevtutil sl kapot' }
+        if ($Record.CiLogReadBack -ne '') { return $Record.CiLogReadBack }
+        [string] $Bytes
+    }
     RegisterTask = {
         param($Name, $When, $Argument, $LimitMinutes)
         $Record.Calls = $Record.Calls + ('RegisterTask ' + $Name)
@@ -512,7 +520,7 @@ function Invoke-Install {
     param([hashtable] $RecordInit = @{}, [object] $Minutes = 12, [object] $Body = $null)
     $work = New-TestWorkspace
     try {
-        $Record = @{ Calls = @(); Tasks = @(); Written = ''; WrittenPath = ''; AuditBefore = 'No Auditing'; AuditThrows = $false; AuditSet = $null; AuditSetFails = $false; RegisterFails = @(); WriteFails = $false }
+        $Record = @{ Calls = @(); Tasks = @(); Written = ''; WrittenPath = ''; AuditBefore = 'No Auditing'; AuditThrows = $false; AuditSet = $null; AuditSetFails = $false; RegisterFails = @(); WriteFails = $false; CiLog = $null; CiLogFails = $false; CiLogReadBack = '' }
         foreach ($key in $RecordInit.Keys) { $Record[$key] = $RecordInit[$key] }
         $RiseSafetyNetRoot = Join-Path $work 'state'
         $RiseSafetyNetMinutes = $Minutes
@@ -535,6 +543,10 @@ Invoke-ImageTest -Name 'Install-SafetyNet.ps1: de controle op mislukte verbindin
     Assert-Equal 'No Auditing' $run.Json.auditBefore 'wat de instelling was'
     Assert-Equal 'set' $run.Json.audit 'de controle is aangezet'
     Assert-True ($run.Json.restoreTask -eq $true) 'de tweede taak bestaat'
+    Assert-Equal 'set' $run.Json.ciLog 'het logboek Code Integrity is op 64 MB gezet en teruggelezen'
+    Assert-Equal 'Microsoft-Windows-CodeIntegrity/Operational,67108864' ($run.Record.CiLog -join ',') 'wevtutil sl kreeg het logboek en 64 MB in bytes'
+    Assert-True ($run.Text.Contains('CILOG Microsoft-Windows-CodeIntegrity/Operational: maximale grootte gezet op 67108864 bytes (daarna gelezen: 67108864); resultaat set')) 'de uitvoer noemt het logboek'
+    Assert-True (@($run.Record.Calls).IndexOf('CiLogSize') -lt @($run.Record.Calls).IndexOf('WriteScript')) 'het logboek gaat voor het script en de taken: ook als daarna iets mislukt, is de grootte gezet'
     Assert-Equal 'False,True' ($run.Record.AuditSet -join ',') 'alleen failure aan, success uit zoals het was'
     Assert-Equal ([IO.File]::ReadAllText($netScript)) $run.Record.Written 'het script is de tekst van SafetyNet.ps1'
     Assert-True ($run.Record.WrittenPath -like '*\state\safetynet.ps1') 'het script staat in de map state'
@@ -591,6 +603,10 @@ Invoke-ImageTest -Name 'Install-SafetyNet.ps1: weigeringen en fouten (minuten bu
     Assert-Equal 0 @($unreadable.Record.Calls | Where-Object { $_ -eq 'AuditSet' }).Count 'er is niets gezet'
     $throws = Invoke-Install -RecordInit @{ AuditThrows = $true }
     Assert-True ($throws.Json.ok -eq $true -and $throws.Json.audit -eq 'unreadable') 'auditpol /get die mislukt'
+    $ciFails = Invoke-Install -RecordInit @{ CiLogFails = $true }
+    Assert-True ($ciFails.Json.ok -eq $true -and $ciFails.Json.ciLog -eq 'failed' -and $ciFails.Text.Contains('CILOG Microsoft-Windows-CodeIntegrity/Operational: de maximale grootte zetten mislukte (wevtutil sl kapot)')) 'een logboek dat niet te vergroten is, laat het net bestaan en staat in de resultaatregel'
+    $ciOther = Invoke-Install -RecordInit @{ CiLogReadBack = '1052672' }
+    Assert-True ($ciOther.Json.ok -eq $true -and $ciOther.Json.ciLog -eq 'unverified' -and $ciOther.Text.Contains('(daarna gelezen: 1052672); resultaat unverified')) 'een grootte die na het zetten anders is, is niet bevestigd'
 }
 
 $disarmProviderText = @'

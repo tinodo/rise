@@ -7,6 +7,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'AcceptanceRun.Lib.ps1')
 . (Join-Path $PSScriptRoot 'FirstBootFirewall.Lib.ps1')
 . (Join-Path $PSScriptRoot 'EndState.Lib.ps1')
+. (Join-Path $PSScriptRoot 'AppControlLayers.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -1740,8 +1741,9 @@ function Get-EntraJoinSectionLine {
 
 # --- Het oordeel ---
 
-# enforced: de probe moet ready zijn en de aanvalstest moet slagen. audit: er blokkeert niets, dus slaagt de VM als de stappen
-# draaiden en de uitkomst geldig is; de redenen van de probe en de aanvallen die niet geblokkeerd zijn, worden gemeld.
+# enforced: de probe moet ready zijn en de aanvalstest moet slagen. audit: de uitkomst van de aanvalstest telt niet mee voor het oordeel (de modus is audit: App Control (WDAC) staat dan in audit), dus slaagt de VM als de stappen
+# draaiden en de uitkomst geldig is; de redenen van de probe en de aanvallen die niet geblokkeerd zijn, worden gemeld. Dat 'audit niets blokkeert' is NIET vastgesteld: apply-profile.ps1 maakt het AppLocker-beleid zonder
+# -AuditOnly, dus AppLocker kan in een auditbouw wel handhaven. Welke laag wat deed, meet de sectie 'Welke laag deed wat' (AppControlLayers.Lib.ps1).
 # De probe weet niet welke modus de build vroeg: ze leest de beleidsbestanden zoals ze geladen zijn en meldt appcontrol-allow-not-enforced en appcontrol-deny-not-enforced zodra
 # een basisbeleid niet in de modus enforced staat. Dat is in de auditronde (appControl.mode audit) per definitie zo: een auditbeleid is niet gehandhaafd. Het oordeel hangt daarom
 # van de modus af: in audit zijn die twee redenen verwacht en geen fout, in enforced zijn ze een fout. Elke andere reden in audit blijft een melding (een waarschuwing).
@@ -1889,7 +1891,7 @@ function Format-TestVmLine {
             $lines.Add("  - Diagnose van de launcher van de aanvalstest (gemeten op de VM: taalmodus, aanmeldtype, afsluitcode van het eerste proces, mislukte starten): $acceptanceDiagnose")
         }
         if ($Mode -eq 'audit' -and $unexpected.Count -gt 0) {
-            $lines.Add('  - In de auditronde blokkeert niets: de afwijkende pogingen zijn hier het verwachte resultaat en geen fout.')
+            $lines.Add("  - Auditronde (appControl.mode audit): de modus geldt voor App Control (WDAC). Dat AppLocker dan ook niets blokkeert, is NIET vastgesteld: AppLocker heeft een eigen modus per collectie en apply-profile.ps1 maakt het beleid zonder -AuditOnly. De afwijkende pogingen tellen in de auditronde niet als fout van deze test, maar ze zijn ook niet 'verwacht omdat audit niets blokkeert': welke laag wat deed, staat in de sectie 'Welke laag deed wat'.")
         }
     }
     if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Hygiene')) {
@@ -1922,6 +1924,10 @@ function Format-TestVmLine {
     $endState = Get-OptionalProperty -InputObject $Result -Name 'EndState'
     if ($null -ne $endState) {
         $lines.Add("  - Eindstand na de aanvalstest: $(Get-EndStateStatusText -EndState $endState); zie de sectie 'Geblokkeerd in de eindstand' hieronder.")
+    }
+    $layers = Get-OptionalProperty -InputObject $Result -Name 'Layers'
+    if ($null -ne $layers) {
+        $lines.Add("  - Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): $(Get-LayersStatusText -Layers $layers); zie de sectie 'Welke laag deed wat' hieronder.")
     }
     if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Diagnose')) {
         $lines.Add("  - Diagnose van de eerste start: zie de sectie 'Diagnose eerste start' hieronder.")

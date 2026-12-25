@@ -434,6 +434,7 @@ function New-SafetyNetState {
         GraceUntilUtc = $null
         AuditBefore = ''
         Audit = ''
+        CiLog = ''
         RestoreTask = $false
         Disarmed = $false
         DisarmedUtc = $null
@@ -561,6 +562,7 @@ function Install-VmSafetyNet {
         $before = [string] (Get-OptionalProperty -InputObject $parsed.Result -Name 'auditBefore' -Default '')
         $net.AuditBefore = $(if ($script:SafetyNetAuditValues -contains $before) { $before } else { '' })
         $net.Audit = Get-SafeName -Value ([string] (Get-OptionalProperty -InputObject $parsed.Result -Name 'audit' -Default '')) -MaxLength 20
+        $net.CiLog = Get-SafeName -Value ([string] (Get-OptionalProperty -InputObject $parsed.Result -Name 'ciLog' -Default '')) -MaxLength 20
         $net.RestoreTask = ([string] (Get-OptionalProperty -InputObject $parsed.Result -Name 'restoreTask' -Default $false)) -eq 'True'
         $net.Installed = $true
         $net.InstalledUtc = $now
@@ -906,6 +908,13 @@ function Get-SafetyNetSectionLine {
         default { 'de controle op mislukte verbindingen was niet te lezen (alleen Engelse tekst van auditpol wordt herkend) en is niet aangezet' }
     }
     $lines.Add("- Geplaatst na de VM-agent en voor de extensie van de Entra-join, in $($net.InstallSeconds) seconden; gaat af $($net.Minutes) minuten later, met een tweede taak 4 minuten daarna die het besluit alleen neemt als het verzamelen blijft hangen ($(if ($net.RestoreTask) { 'geplaatst' } else { 'NIET geplaatst' })); $audit. Het net herstelt de verbinding alleen als de VM-agent ongezond is (WaAppAgent.log van de laatste 3 minuten: een regel met 'forbidden by its access permissions' of 'Unable to retrieve the Fabric goal state', een agent die niet meer logt of een heartbeat ouder dan 5 minuten); is hij gezond, dan doet het niets aan de firewall. Het kijkt een keer.")
+    $ciLogText = switch ([string] $net.CiLog) {
+        'set' { 'de maximale grootte is op 64 MB gezet en teruggelezen (wevtutil sl /ms:67108864): het logboek Microsoft-Windows-CodeIntegrity/Operational is standaard 1 MB groot en circulair en loopt dan vol, waarna de oudste gebeurtenissen verdwijnen (de gebeurtenissen die er al uit waren, komen niet terug). Dit geldt alleen voor deze test-VM; een image dat dit zelf instelt (gebakken in de bouw) is een zaak van de payload, bij de volgende bouw' }
+        'unverified' { 'de maximale grootte is gezet (wevtutil sl /ms:67108864) maar na het zetten anders teruggelezen: niet bevestigd, het logboek kan nog 1 MB zijn' }
+        'failed' { 'de maximale grootte zetten mislukte (wevtutil sl /ms:67108864): het logboek heeft zijn standaardgrootte van 1 MB en kan volgelopen zijn' }
+        default { 'niet vastgesteld (het script meldde niets over de grootte)' }
+    }
+    $lines.Add("- Logboek Code Integrity (Microsoft-Windows-CodeIntegrity/Operational): $ciLogText.")
     $read = Get-OptionalProperty -InputObject $net -Name 'Read'
     if ($null -ne $reach) {
         foreach ($episode in @($reach.Episodes)) {
