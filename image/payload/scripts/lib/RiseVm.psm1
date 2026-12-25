@@ -77,7 +77,7 @@ function Get-RisePath {
     param(
         [Parameter(Mandatory)]
         [ValidateSet('Root', 'State', 'Logs', 'Policy', 'Packs', 'Bin', 'Vendor', 'ImageFile', 'ProfileFile',
-            'FirstBootFile', 'AppliedFile', 'FirewallExpectedFile', 'FirewallSnapshotFile', 'AppLockerHashFile', 'CeilingFile', 'ManifestFile', 'BuildMarkerFile')]
+            'FirstBootFile', 'AppliedFile', 'FirewallExpectedFile', 'FirewallSnapshotFile', 'AppLockerHashFile', 'CeilingFile', 'ManifestFile', 'BuildMarkerFile', 'EnforcementFile')]
         [string] $Name
     )
     $root = $script:RiseRoot
@@ -99,6 +99,7 @@ function Get-RisePath {
         'CeilingFile' { return [System.IO.Path]::Combine($root, 'policy\ceiling.json') }
         'ManifestFile' { return [System.IO.Path]::Combine($root, 'policy\manifest.json') }
         'BuildMarkerFile' { return [System.IO.Path]::Combine($root, 'state\build-vm.marker') }
+        'EnforcementFile' { return [System.IO.Path]::Combine($root, 'state\enforcement.json') }
     }
 }
 
@@ -1887,6 +1888,21 @@ $script:RiseChecks = @(
             return ($expected -ceq $actual)
         }
     },
+    # De RISE-shell neemt dit profiel aan: RiseShell.exe --validate --check-files (dezelfde controle als bij het starten van de balk; Loader.Load) geeft afsluitcode 0 en 'OK profile=<id> apps=<n>'. shellPresent
+    # bewijst alleen de hash van het bestand: de shell die een profiel of plafond afwijst (bijvoorbeeld een veld dat hij niet kent) liet de student zonder balk zitten terwijl de probe ready zei (ctl-shell, 25 december 2026).
+    # Een provider die niet antwoordt, een time-out of een andere uitvoer telt als niet in orde.
+    @{ Name = 'shellValidates'; Code = 'shell-rejects-profile'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.ShellValidation) -or -not (Test-RiseObject $d.Profile)) { return $false }
+            if ((Get-RisePropertyValue $d.ShellValidation 'TimedOut') -eq $true) { return $false }
+            $exit = Get-RisePropertyValue $d.ShellValidation 'ExitCode'
+            if (($exit -isnot [int]) -and ($exit -isnot [long])) { return $false }
+            if ($exit -ne 0) { return $false }
+            $profileId = Get-RisePropertyValue $d.Profile 'profileId'
+            if ($profileId -isnot [string]) { return $false }
+            return (Test-RiseMatch (Get-RisePropertyValue $d.ShellValidation 'Output') ('\AOK profile=' + [regex]::Escape($profileId) + ' apps=[0-9]{1,3}\z'))
+        }
+    },
     # Het profiel van het tijdelijke account waarmee het image is vastgelegd (Prepare-Capture.ps1) is bij de eerste start opgeruimd. Een
     # provider die niet antwoordt, telt als niet in orde: dan is niet vast te stellen dat het weg is.
     @{ Name = 'captureLeftoverProfile'; Code = 'capture-leftover-profile'; Test = {
@@ -1925,6 +1941,20 @@ $script:RiseChecks = @(
             $fixedOpen = @((Get-RisePropertyBox $d.AppLockerAccessibility 'FixedOpen').Value | ForEach-Object { [string] $_ })
             return ((($wanted -join ',') -ceq ($open -join ',')) -and ($fixedOpen.Count -eq 0))
         }
+    },
+    # AppLocker heeft in DEZE opstart een student geweigerd: de kanarie bij het opstarten (taak 'RISE Enforcement Canary', acceptance.ps1 -Canary -RecordState) startte als een tijdelijke standaardgebruiker een
+    # programma dat het beleid weigert en schreef state\enforcement.json met uitkomst blocked en de opstarttijd van deze Windows-sessie. Zolang dat bewijs er niet is, is de VM niet gereed (fail-closed): de reden is
+    # applocker-proof-pending (de kanarie loopt nog, of heeft deze opstart nog niet gedraaid: wachten) of applocker-not-enforcing (de kanarie vond geen blokkade of kon niet starten: herstarten of de VM vervangen).
+    # Waarom per opstart: op een nieuwe VM handhaafde AppLocker na een herstart soms niet, terwijl de dienst draaide en het effectieve beleid klopte (drie runs op 25 december 2026).
+    @{ Name = 'enforcementProven'; Code = 'applocker-not-enforcing'
+        CodeFor = {
+            param($d)
+            return [string] (Test-RiseEnforcementProven -State $d.EnforcementState -BootTime $d.BootTime).Code
+        }
+        Test = {
+            param($d)
+            return [bool] (Test-RiseEnforcementProven -State $d.EnforcementState -BootTime $d.BootTime).Proven
+        }
     }
 )
 
@@ -1960,7 +1990,7 @@ function Get-RiseReadiness {
     $errors = @{}
     $d = @{}
     foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'DeviceGuard', 'Listeners',
-        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'AppLockerAccessibility', 'Shell', 'BootTime',
+        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'AppLockerAccessibility', 'Shell', 'ShellValidation', 'EnforcementState', 'BootTime',
         'CommandLineAudit', 'CaptureLeftovers', 'BuildMarker', 'WindowsRevision') {
         $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
     }
@@ -2010,7 +2040,15 @@ function Get-RiseReadiness {
             $errors[$entry.Name] = 'check-exception'
         }
         $checks[$entry.Name] = $ok
-        if (-not $ok) { [void] $reasons.Add([string] $entry.Code) }
+        if (-not $ok) {
+            # Een check kan de reden zelf bepalen (CodeFor), zoals enforcementProven: wachten of niet handhaven. Een code die niet klopt, valt terug op de vaste code.
+            $code = [string] $entry.Code
+            if ($entry.ContainsKey('CodeFor')) {
+                try { $code = [string] (& $entry.CodeFor $d) } catch { $code = [string] $entry.Code }
+                if (-not (Test-RiseMatch $code $script:RisePattern.Code)) { $code = [string] $entry.Code }
+            }
+            [void] $reasons.Add($code)
+        }
     }
     if ($errors.Count -gt 0) { [void] $reasons.Add('probe-error') }
     $profileId = $null
@@ -2338,6 +2376,9 @@ function New-RiseDefaultProviders {
             Actual   = (Get-RiseFileSha256 -Path (Get-RiseShellPath))
         }
     }
+    # RiseShell.exe --validate --check-files als SYSTEM (alleen lezen) voor shellValidates, en de staat van de kanarie bij het opstarten voor enforcementProven.
+    $p['ShellValidation'] = { Invoke-RiseShellValidation }
+    $p['EnforcementState'] = { Read-RiseJsonSafe -Path (Get-RisePath -Name EnforcementFile) }
     return $p
 }
 
@@ -2468,7 +2509,7 @@ function Set-RiseFirstBootStep {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] $State,
-        [Parameter(Mandatory)][ValidateSet('entra-join', 'profile', 'services', 'apply-profile', 'self-check')][string] $Name,
+        [Parameter(Mandatory)][ValidateSet('entra-join', 'profile', 'services', 'apply-profile', 'applocker-proof', 'self-check')][string] $Name,
         [Parameter(Mandatory)][ValidateSet('success', 'failed', 'skipped')][string] $Status,
         [string] $Code = 'ok',
         [datetime] $Time = [datetime]::UtcNow
