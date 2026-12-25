@@ -118,7 +118,7 @@ try {
     }
 
     Invoke-ImageTest -Name 'Configuraties: de volle builds testen hun eigen plafond met een host die bestaat; de testconfiguraties van de bestaande versie testen geen sites' -Action {
-        foreach ($name in 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-test.json', 'rise-test-aib.json', 'rise-smoke-control.json') {
+        foreach ($name in 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-smoke-deny-appid-prestart.json', 'rise-smoke-deny-appid-disabled.json', 'rise-test.json', 'rise-test-aib.json', 'rise-smoke-control.json') {
             $config = Read-ConfigObject -Name $name
             Assert-Equal 'example.com' (@($config.edge.allowedSites) -join ',') "$name : het plafond is example.com (IANA: lost op en luistert op 443)"
             Assert-True ($null -eq $config.postBuild.PSObject.Properties['sites']) "$name : geen postBuild.sites, dus het testprofiel krijgt het plafond"

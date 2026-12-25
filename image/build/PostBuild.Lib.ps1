@@ -14,6 +14,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'AppControlVariant.Lib.ps1')
 . (Join-Path $PSScriptRoot 'CanaryLadder.Lib.ps1')
 . (Join-Path $PSScriptRoot 'StartEvidence.Lib.ps1')
+. (Join-Path $PSScriptRoot 'Experiment.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -38,6 +39,14 @@ $script:ProbeIntervalSeconds = 30
 $script:StablePolls = 3
 # Vanaf welke meting van de probe (bij first-boot-incomplete) de pipeline ook first-boot.json leest, om een mislukte eerste start te zien.
 $script:FirstBootFailureCheckFromPoll = 2
+
+# Het bewijs van de VM zelf (image/payload/README.md, 'AppLocker handhaaft'; PR 3b van de eigenaar van de payload, bij het schrijven nog een draft: de namen van de redenen bij het mergen nalopen): de taak RISE Boot Canary bewijst bij elke
+# opstart, 45 seconden na het opstarten, dat AppLocker een student weigert, en probeert zo nodig een herstelladder (samen hoogstens ongeveer 9 minuten). Tot er een uitkomst voor deze opstart is, zegt de probe applocker-proof-pending: dat is
+# wachten, geen eindtoestand. applocker-not-enforcing (de kanarie van de VM blokkeerde nooit, ook niet na de ladder) en applocker-proof-error (de kanarie kon niet starten) zijn in elke modus een fout: AppLocker staat altijd op Enabled.
+$script:ProofPendingReason = 'applocker-proof-pending'
+$script:ProofFailureReasons = @('applocker-not-enforcing', 'applocker-proof-error')
+# Zoveel minuten telt het wachten op dat bewijs niet mee voor de tijdslimiet van de eerste start of van na de herstart (de kanarie en de ladder van de VM duren samen tot ongeveer 9 minuten; een korte limiet, zoals de 5 minuten van de overlay-configuratie, mag dat niet afkappen).
+$script:ProofPendingAllowanceMinutes = 12
 
 # De echte staat van de Entra-join (dsregcmd /status op de VM) komt binnen enkele minuten na de extensie; de pipeline wacht hoogstens zo lang.
 $script:EntraJoinTimeoutMinutes = 5
@@ -285,7 +294,7 @@ function ConvertFrom-ProbeOutput {
     return [pscustomobject]@{ Valid = $true; Probe = ($json | ConvertFrom-Json); Problem = ''; Shape = '' }
 }
 
-# ready, daarna de toestanden waarin de pipeline nog wacht of herstart, en not-ready voor een eindtoestand die niet klopt.
+# ready, daarna de toestanden waarin de pipeline nog wacht of herstart (first-boot-incomplete, reboot-pending, probe-error, proof-pending: de kanarie van de VM zelf heeft voor deze opstart nog geen uitkomst), en not-ready voor een eindtoestand die niet klopt.
 function Get-ProbeKind {
     [CmdletBinding()]
     param(
@@ -305,6 +314,9 @@ function Get-ProbeKind {
     }
     if ($reasons -contains 'probe-error') {
         return 'probe-error'
+    }
+    if ($reasons -contains $script:ProofPendingReason) {
+        return 'proof-pending'
     }
     return 'not-ready'
 }
@@ -351,9 +363,26 @@ function Get-FirstBootFailureCheck {
     }
 }
 
+# Een zin voor de melding als de limiet verliep terwijl de probe nog op het bewijs van de VM zelf wachtte (proof-pending); leeg bij een andere toestand.
+function Get-ProofPendingNote {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Kind,
+
+        [AllowNull()]
+        [object] $PendingSeconds = 0
+    )
+
+    if ($Kind -ne 'proof-pending') { return '' }
+    $seconds = $(if ($null -ne $PendingSeconds) { [double] $PendingSeconds } else { [double] 0 })
+    return " De probe wachtte op het bewijs van de VM zelf (de kanarie van het image, de taak RISE Boot Canary, state\enforcement.json): ze had voor deze opstart na $(Format-Minute -Seconds $seconds) minuten wachten nog geen uitkomst ($($script:ProofPendingReason))."
+}
+
 # Pollt de probe tot ze ready zegt, een herstart vraagt of (bij een eindtoestand die niet klopt) niet meer verandert, of tot de limiet.
-# In de modus audit is elke toestand zonder first-boot-incomplete, reboot-pending en probe-error een eindtoestand: er blokkeert dan
+# In de modus audit is elke toestand zonder first-boot-incomplete, reboot-pending, probe-error en proof-pending een eindtoestand: er blokkeert dan
 # niets en de redenen worden alleen gemeld. In de modus enforced telt not-ready pas als eindtoestand na een aantal polls achter elkaar.
+# Zegt de probe proof-pending (de kanarie van de VM zelf heeft voor deze opstart nog geen uitkomst), dan wacht de pipeline door, in elke modus: dat wachten telt tot ProofPendingAllowanceMinutes niet mee voor de tijdslimiet.
 # Zegt de probe first-boot-incomplete, dan leest de pipeline vanaf de tweede meting ook first-boot.json: staat daar result=failed, dan is de eerste start mislukt en wacht ze
 # de rest van de limiet niet af (Kind first-boot-failed; de diagnose volgt direct). Een staat die niet te lezen is, telt niet: de pipeline pollt door.
 function Wait-ProbeResult {
@@ -371,7 +400,7 @@ function Wait-ProbeResult {
     )
 
     $guard = Get-VmGuardFor -ResourceGroup ([string] $Session.ResourceGroup) -VmName ([string] $Session.VmName)
-    $state = [pscustomobject]@{ Polls = 0; Stable = 0; Unreachable = 0; Invalid = 0; LastProbe = $null; Guard = $guard; FirstBootFailure = $null; StateReads = 0 }
+    $state = [pscustomobject]@{ Polls = 0; Stable = 0; Unreachable = 0; Invalid = 0; LastProbe = $null; Guard = $guard; FirstBootFailure = $null; StateReads = 0; PendingSeconds = [double] 0; LastAt = $null; LastPending = $false }
     $poll = {
         param($Session, $State, $StablePolls)
 
@@ -381,6 +410,11 @@ function Wait-ProbeResult {
         if ($one.Kind -eq 'unreachable') { $State.Unreachable++ }
         if ($one.Kind -eq 'invalid') { $State.Invalid++ }
         if ($one.Kind -eq 'not-ready') { $State.Stable++ } else { $State.Stable = 0 }
+        # De tijd tussen twee metingen waarvan de eerste proof-pending zei, telt als wachten op het bewijs van de VM zelf.
+        $now = & $Session.Clock
+        if ($State.LastPending -and $null -ne $State.LastAt) { $State.PendingSeconds += ($now - $State.LastAt).TotalSeconds }
+        $State.LastAt = $now
+        $State.LastPending = ($one.Kind -eq 'proof-pending')
 
         $text = if ($null -ne $one.Probe) { "redenen: $(if (@($one.Probe.reasons).Count -gt 0) { @($one.Probe.reasons) -join ', ' } else { 'geen' })" } else { $one.Detail }
         Write-SafeLine "  probe $($State.Polls): $($one.Kind); $text"
@@ -409,9 +443,13 @@ function Wait-ProbeResult {
         }
         [pscustomobject]@{ Done = $done; Value = $one }
     }
-    # De tijd die de pipeline wachtte op een VM die niet antwoordde terwijl het veiligheidsnet liep, telt niet mee voor de tijdslimiet.
+    # De tijd die de pipeline wachtte op een VM die niet antwoordde terwijl het veiligheidsnet liep, telt niet mee voor de tijdslimiet. Hetzelfde geldt voor het wachten op het bewijs van de VM zelf (proof-pending), tot de grens.
     $excusedBefore = if ($null -ne $guard) { [double] $guard.Reach.ExcusedSeconds } else { [double] 0 }
-    $extra = { if ($null -ne $guard) { [double] $guard.Reach.ExcusedSeconds - $excusedBefore } else { [double] 0 } }.GetNewClosure()
+    $allowance = [double] ($script:ProofPendingAllowanceMinutes * 60)
+    $extra = {
+        $excused = $(if ($null -ne $guard) { [double] $guard.Reach.ExcusedSeconds - $excusedBefore } else { [double] 0 })
+        $excused + [math]::Min([double] $state.PendingSeconds, $allowance)
+    }.GetNewClosure()
     $wait = Invoke-WithPolling -Probe $poll -ProbeArgument @($Session, $state, $StablePolls) -TimeoutSeconds ($TimeoutMinutes * 60) `
         -IntervalSeconds $IntervalSeconds -Sleep $Session.Sleep -Clock $Session.Clock -ExtraSeconds $extra
     $failedCheck = $state.FirstBootFailure
@@ -429,6 +467,7 @@ function Wait-ProbeResult {
         FirstBootFailure = $(if ($null -ne $failedCheck) { [string] $failedCheck.Failure } else { '' })
         FirstBootAttempts = $(if ($null -ne $failedCheck) { $failedCheck.Attempts } else { $null })
         StateReads = $state.StateReads
+        PendingSeconds = [int] $state.PendingSeconds
     }
 }
 
@@ -2040,6 +2079,16 @@ function Get-TestVmVerdict {
         if ($reasons -contains 'first-boot-incomplete') {
             $problems.Add('De eerste start is niet klaar.')
         }
+        # Het bewijs van de VM zelf (de kanarie van het image bij elke opstart, state\enforcement.json): een reden daarvan is in elke modus een fout, ook in de auditronde: AppLocker staat altijd op Enabled.
+        $proofReasons = @($reasons | Where-Object { $_ -in $script:ProofFailureReasons -or $_ -eq $script:ProofPendingReason })
+        foreach ($proof in $proofReasons) {
+            $meaning = switch ($proof) {
+                'applocker-not-enforcing' { 'de kanarie van de VM zelf (de taak RISE Boot Canary) zag in deze opstart geen blokkade, ook niet na haar herstelladder' }
+                'applocker-proof-error' { 'de kanarie van de VM zelf (de taak RISE Boot Canary) kon niet starten (de launcher of het account)' }
+                default { 'de kanarie van de VM zelf (de taak RISE Boot Canary) had na het wachten nog geen uitkomst voor deze opstart' }
+            }
+            $problems.Add("De probe meldt ${proof}: $meaning. AppLocker staat in elke configuratie op Enabled (appControl.mode audit geldt alleen voor App Control (WDAC)): dit is in elke modus een fout.")
+        }
         $reported = [string] $Probe.imageVersion
         if ([string]::IsNullOrEmpty($reported)) {
             $warnings.Add('De probe meldt geen imageversie (build-info.json heeft er geen). De test-VM is wel gemaakt van de exacte versie.')
@@ -2053,13 +2102,13 @@ function Get-TestVmVerdict {
         }
         if ($mixed) {
             # Gemengde ronde: alleen de redenen van het beleid in audit zijn verwacht; een reden van een beleid dat gehandhaafd had moeten zijn, of een andere reden, is een fout.
-            $surprise = @($reasons | Where-Object { $expectedReasons -notcontains $_ -and $_ -ne 'first-boot-incomplete' })
+            $surprise = @($reasons | Where-Object { $expectedReasons -notcontains $_ -and $_ -ne 'first-boot-incomplete' -and $proofReasons -notcontains $_ })
             if ($surprise.Count -gt 0) {
                 $problems.Add("De probe meldt in de gemengde ronde redenen die niet bij het beleid in audit horen: $($surprise -join ', '). Verwacht: $(if ($expectedReasons.Count -gt 0) { $expectedReasons -join ' en ' } else { 'geen' }) (appControl.denyBase is $($AppControl.DenyBase), appControl.allowList is $($AppControl.AllowList)).")
             }
         }
         elseif ($Mode -eq 'audit') {
-            $unexplained = @($reasons | Where-Object { $script:AuditExpectedProbeReasons -notcontains $_ -and $_ -ne 'first-boot-incomplete' })
+            $unexplained = @($reasons | Where-Object { $script:AuditExpectedProbeReasons -notcontains $_ -and $_ -ne 'first-boot-incomplete' -and $proofReasons -notcontains $_ })
             if ($unexplained.Count -gt 0) {
                 $warnings.Add("De probe meldt in de auditronde redenen die niet uit de modus volgen: $($unexplained -join ', '). Alleen $($script:AuditExpectedProbeReasons -join ' en ') zijn in audit verwacht ($($script:AuditNotEnforcedNote)).")
             }
@@ -2246,6 +2295,11 @@ function Format-TestVmLine {
     $safetyNet = Get-OptionalProperty -InputObject $Result -Name 'SafetyNet'
     if ($null -ne $safetyNet) {
         $lines.Add("  - Veiligheidsnet (alleen test-VM): $(Get-SafetyNetStatusText -Net $safetyNet); zie de sectie 'Veiligheidsnet (alleen test-VM)' hieronder.")
+    }
+    # De foutinjectie (Experiment.Lib.ps1): ook als de VM de stap niet bereikte, staat de regel er (de configuratie vroeg erom).
+    $experimentName = [string] (Get-OptionalProperty -InputObject $Result -Name 'ExperimentName' -Default '')
+    if ($experimentName) {
+        $lines.Add("  - Foutinjectie (experiment): $(Get-ExperimentBanner -Name $experimentName); $(Get-ExperimentOutcomeText -Experiment (Get-OptionalProperty -InputObject $Result -Name 'Experiment' -Default $null)); zie de sectie 'Foutinjectie (experiment)' hieronder.")
     }
     $endState = Get-OptionalProperty -InputObject $Result -Name 'EndState'
     if ($null -ne $endState) {

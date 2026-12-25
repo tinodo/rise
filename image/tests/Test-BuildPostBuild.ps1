@@ -240,6 +240,15 @@ function New-LadderFakeText {
     return (@("LADDER begin $Part", "REGEL van het deel $Part", ('RISE-LADDER ' + $json)) -join "`n")
 }
 
+# De uitvoer van Run-AppIdExperiment.ps1 zoals de VM hem geeft, per experiment (met een paar echte regels, zonder echte metingen).
+function New-ExperimentFakeText {
+    param([string] $Name)
+    if ($Name -eq 'appid-disabled') {
+        return (@('EXPERIMENT begin appid-disabled', 'TIJD begin=2026-12-21T20:30:00Z', 'VOOR toestand=RUNNING starttype=DEMAND_START', 'SC config exit=0 uitvoer=[SC] ChangeServiceConfig SUCCESS', 'SC stop exit=0 uitvoer=SERVICE_NAME: appidsvc / STATE : 3 STOP_PENDING', 'WACHT gestopt=true seconden=2 toestand=STOPPED', 'NA starttype=DISABLED', 'TIJD einde=2026-12-21T20:30:03Z', 'RISE-EXPERIMENT {"ok":true,"name":"appid-disabled","configExit":0,"stopExit":0,"stopped":true,"seconds":2,"before":"RUNNING","state":"STOPPED","startType":"DISABLED"}') -join "`n")
+    }
+    return (@('EXPERIMENT begin appid-prestart', 'TIJD begin=2026-12-21T20:30:00Z', 'VOOR toestand=STOPPED starttype=DEMAND_START', 'SC start exit=0 uitvoer=SERVICE_NAME: appidsvc / STATE : 2 START_PENDING', 'WACHT bereikt=true seconden=3 toestand=RUNNING', 'TIJD einde=2026-12-21T20:30:04Z', 'RISE-EXPERIMENT {"ok":true,"name":"appid-prestart","startExit":0,"reached":true,"seconds":3,"before":"STOPPED","state":"RUNNING"}') -join "`n")
+}
+
 # De uitvoer van Read-StartEvidence.ps1 zoals de VM hem geeft, per deel (met een paar echte regels, zonder echte metingen).
 function New-StartEvidenceFakeText {
     param([string] $Part)
@@ -288,6 +297,7 @@ function Set-FakeAz {
         Layers = $null
         Canary = $null
         StartEvidence = $null
+        Experiment = $null
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -316,6 +326,7 @@ function Set-FakeAz {
         LayersReads = 0
         LayersParts = [System.Collections.Generic.List[string]]::new()
         StartEvidenceParts = [System.Collections.Generic.List[string]]::new()
+        ExperimentRuns = [System.Collections.Generic.List[string]]::new()
         CanaryRuns = 0
         LadderParts = [System.Collections.Generic.List[string]]::new()
         ReplicationCalls = 0
@@ -501,6 +512,17 @@ function Invoke-VmFakeCommand {
                 $ladderPart = [regex]::Match($text, "(?m)^\`$RiseLadderPart = '([a-z]+)'").Groups[1].Value
                 $fake.LadderParts.Add($ladderPart)
                 return New-RunCommandAnswer -StdOut (New-LadderFakeText -Part $ladderPart)
+            }
+            if ($text -match '(?m)^# Run-AppIdExperiment\.ps1 - ') {
+                # De echte uitvoer van het script is getest in Test-BuildExperimentScript.vm.ps1 en Test-BuildExperiment.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm.
+                $experimentName = [regex]::Match($text, "(?m)^\`$RiseExperimentName = '([a-z-]+)'").Groups[1].Value
+                $fake.ExperimentRuns.Add($experimentName)
+                $experimentOption = $options.Experiment
+                if ($experimentOption -is [string]) {
+                    if ($experimentOption -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                    return New-RunCommandAnswer -StdOut $experimentOption
+                }
+                return New-RunCommandAnswer -StdOut (New-ExperimentFakeText -Name $experimentName)
             }
             if ($text -match '(?m)^# Read-StartEvidence\.ps1 - ') {
                 # De echte uitvoer van het script is getest in Test-BuildStartEvidenceScript.vm.ps1 en Test-BuildStartEvidence.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm.
@@ -961,6 +983,13 @@ try {
         Assert-Equal 'reboot-pending' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('reboot-pending', 'appcontrol-allow-not-enforced'))).Probe) 'reboot-pending'
         Assert-Equal 'probe-error' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('probe-error'))).Probe) 'probe-error'
         Assert-Equal 'not-ready' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('vbs-not-running'))).Probe) 'een eindtoestand die niet klopt'
+        Assert-Equal 'proof-pending' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-deny-not-enforced', 'applocker-proof-pending'))).Probe) 'het bewijs van de VM zelf is er nog niet: wachten, ook naast de redenen van de modus'
+        Assert-Equal 'reboot-pending' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('applocker-proof-pending', 'reboot-pending'))).Probe) 'een herstart gaat voor het wachten op het bewijs'
+        Assert-Equal 'first-boot-incomplete' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('applocker-proof-pending', 'first-boot-incomplete'))).Probe) 'en de eerste start gaat ervoor'
+        Assert-Equal 'not-ready' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('applocker-not-enforcing'))).Probe) 'de kanarie van de VM blokkeerde nooit: een eindtoestand'
+        Assert-Equal 'not-ready' (Get-ProbeKind -Probe (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('applocker-proof-error'))).Probe) 'de kanarie van de VM kon niet starten: een eindtoestand'
+        Assert-Equal '' (Get-ProofPendingNote -Kind 'not-ready' -PendingSeconds 600) 'zonder proof-pending geen zin voor de melding'
+        Assert-True ((Get-ProofPendingNote -Kind 'proof-pending' -PendingSeconds 600) -match 'wachtte op het bewijs van de VM zelf .*na 10\.0 minuten wachten nog geen uitkomst \(applocker-proof-pending\)') 'met proof-pending de zin met de wachttijd'
     }
 
     Invoke-ImageTest -Name 'Aanvalstest: het resultaat wordt gecontroleerd op de velden en de uitkomsten' -Action {
@@ -1009,6 +1038,62 @@ try {
         $dirty = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText -Pass $true -Cleanup $false)).Result
         $v = Get-TestVmVerdict -Mode audit -Probe $notReady -Acceptance $dirty -ImageVersion $version
         Assert-True ($v.Passed -and ($v.Warnings -join ' ') -match 'opruimen') 'opruimen op de VM dat niet lukte, is een waarschuwing'
+    }
+
+    Invoke-ImageTest -Name 'Oordeel: een reden van het bewijs van de VM zelf (applocker-not-enforcing, applocker-proof-error, of nog applocker-proof-pending) is in elke modus een fout, ook in de auditronde, en geen extra waarschuwing' -Action {
+        $pass = (ConvertFrom-AcceptanceOutput -Text (New-AcceptanceText)).Result
+        $version = '2026.12.2'
+        $auditReasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced')
+        $plain = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons $auditReasons)).Probe
+        Assert-True (Get-TestVmVerdict -Mode audit -Probe $plain -Acceptance $pass -ImageVersion $version).Passed 'zonder de redenen van het bewijs slaagt de auditronde (de basis)'
+        foreach ($reason in 'applocker-not-enforcing', 'applocker-proof-error', 'applocker-proof-pending') {
+            $probe = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons ($auditReasons + $reason))).Probe
+            $v = Get-TestVmVerdict -Mode audit -Probe $probe -Acceptance $pass -ImageVersion $version
+            Assert-True (-not $v.Passed -and @($v.Problems).Count -eq 1 -and $v.Problems[0].StartsWith("De probe meldt ${reason}: de kanarie van de VM zelf (de taak RISE Boot Canary) ") -and $v.Problems[0].EndsWith('AppLocker staat in elke configuratie op Enabled (appControl.mode audit geldt alleen voor App Control (WDAC)): dit is in elke modus een fout.')) "audit, ${reason}: een fout met uitleg`n$($v.Problems -join "`n")"
+            Assert-Equal 0 @($v.Warnings | Where-Object { $_ -match 'niet uit de modus volgen' }).Count "audit, ${reason}: geen dubbele waarschuwing"
+            $e = Get-TestVmVerdict -Mode enforced -Probe $probe -Acceptance $pass -ImageVersion $version
+            Assert-True (-not $e.Passed -and @($e.Problems | Where-Object { $_.StartsWith("De probe meldt ${reason}: ") }).Count -eq 1) "enforced, ${reason}: ook een fout"
+            $mixedMode = [pscustomobject]@{ Mode = 'audit'; DenyBase = 'enforced'; AllowList = 'audit'; Mixed = $true; HasOverride = $true }
+            $mixedProbe = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons @('appcontrol-allow-not-enforced', $reason))).Probe
+            $m = Get-TestVmVerdict -Mode audit -Probe $mixedProbe -Acceptance $pass -ImageVersion $version -AppControl $mixedMode
+            Assert-True (-not $m.Passed -and @($m.Problems).Count -eq 1 -and $m.Problems[0].StartsWith("De probe meldt ${reason}: ")) "gemengde ronde, ${reason}: een fout, en niet nog eens als reden die niet bij het beleid in audit hoort"
+        }
+        $other = (ConvertFrom-ProbeOutput -Text (New-ProbeText -Ready $false -Reasons ($auditReasons + 'vbs-not-running'))).Probe
+        $w = Get-TestVmVerdict -Mode audit -Probe $other -Acceptance $pass -ImageVersion $version
+        Assert-True ($w.Passed -and ($w.Warnings -join ' ') -match 'niet uit de modus volgen: vbs-not-running') 'een andere onverwachte reden blijft in de auditronde een waarschuwing'
+    }
+
+    Invoke-ImageTest -Name 'Wachten op het bewijs van de VM zelf: na de herstart pollt de pipeline door zolang de probe applocker-proof-pending zegt (ook in de auditronde en voorbij een korte limiet), tot er een uitkomst is; blijft het bewijs uit, dan meldt de limiet dat de probe daarop wachtte' -Action {
+        $pending = @{ Ready = $false; Reasons = @('applocker-proof-pending', 'appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }
+        $settled = @{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }
+        $blocked = 'Kanarie: blokkade' + "`n" + 'RISE-CANARY {"ok":true,"action":"canary","enforced":true,"stop":"blocked","attempts":1,"failed":0,"first":42,"last":42,"blockedAt":42,"blockedApply":192,"minutes":12,"seconds":720,"cleanup":true,"lines":0,"length":0,"sha256":"' + ('ab' * 32) + '","clipped":false}'
+        $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
+        $before = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $false; Reasons = @('reboot-pending') })
+        # 14 metingen met proof-pending (ruim 7 minuten) en dan de eindtoestand, met een limiet van 5 minuten: zonder de ruimte voor het wachten op het bewijs liep de limiet af.
+        Set-FakeAz -Options @{ Probes = $before; ProbesAfterRestart = @((1..14 | ForEach-Object { $pending }) + @($settled)); Evidence = $fixture; Canary = $blocked }
+        $context = New-HookContext -Name 'w1' -NoAppControl -PostBuild @{ firstBootTimeoutMinutes = 5 }
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $result.Passed "de pipeline wachtte op het bewijs en de auditronde slaagde (fout: $($result.FailureReason))"
+        Assert-Equal 15 $script:VmFake.ProbeAfterIndex 'veertien metingen met proof-pending en een met de eindtoestand'
+        Assert-True ($null -ne $result.Results[0].Probe -and ($result.Results[0].Probe.reasons -join ',') -eq 'appcontrol-allow-not-enforced,appcontrol-deny-not-enforced') 'de probe van het resultaat is die zonder proof-pending'
+        Assert-True ($result.Results[0].Failure -eq '') 'zonder fout'
+
+        # Het bewijs komt nooit: de limiet (5 minuten plus 12 minuten voor het wachten op het bewijs) verloopt en de melding zegt waarop de probe wachtte.
+        Set-FakeAz -Options @{ Probes = $before; ProbesAfterRestart = @($pending); Evidence = $fixture; Canary = $blocked }
+        $context = New-HookContext -Name 'w2' -NoAppControl -PostBuild @{ firstBootTimeoutMinutes = 5 }
+        $stuck = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        $failure = $stuck.Results[0].Failure
+        Assert-True (-not $stuck.Passed -and $failure -match '^Na de herstart was de probe na 5 minuten niet klaar\. Laatste staat: proof-pending \(\d+ metingen\)\. De probe wachtte op het bewijs van de VM zelf \(de kanarie van het image, de taak RISE Boot Canary, state\\enforcement\.json\): ze had voor deze opstart na \d+\.\d minuten wachten nog geen uitkomst \(applocker-proof-pending\)\.') "de melding noemt proof-pending en wat de probe wachtte`n$failure"
+        $minutes = [double] ([regex]::Match($failure, 'na (\d+\.\d) minuten wachten').Groups[1].Value)
+        Assert-True ($minutes -ge 11 -and $minutes -le 18) "de pipeline wachtte ongeveer 5 + 12 minuten ($minutes)"
+        Assert-True ($script:VmFake.ProbeAfterIndex -ge 25 -and $script:VmFake.ProbeAfterIndex -le 40) "en pollde elke 30 seconden ($($script:VmFake.ProbeAfterIndex) metingen)"
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
+
+        # Zonder proof-pending verandert er niets: een eindtoestand in de auditronde is meteen een eindtoestand.
+        Set-FakeAz -Options @{ Probes = $before; ProbesAfterRestart = @($settled); Evidence = $fixture; Canary = $blocked }
+        $context = New-HookContext -Name 'w3' -NoAppControl
+        $quick = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True ($quick.Passed -and $script:VmFake.ProbeAfterIndex -eq 1) 'zonder proof-pending een meting na de herstart, zoals altijd'
     }
 
     Invoke-ImageTest -Name 'Modus per beleid: Get-AppControlMode geeft per beleid de modus, mode is alleen enforced als beide gehandhaafd zijn, en mode enforced met een override audit is een fout' -Action {
@@ -2003,6 +2088,97 @@ try {
         $context = New-HookContext -Name 's7f' -NoAppControl
         $without = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True (($without.Lines -join "`n") -notmatch 'Telling per ID in het hele logboek|gegevens van het logboek') 'een VM-kant zonder feitenregels (ouder) geeft geen regels en geen fout'
+    }
+
+    Invoke-ImageTest -Name 'Foutinjectie appid-prestart (alleen mode test): direct nadat de VM-agent antwoordt en voor de Entra-join; de test slaagt nooit, het kader staat in het probleem, de reden bovenaan, de regel van de VM en de sectie, en zonder de sleutel of buiten mode test gebeurt er niets' -Action {
+        $banner = 'EXPERIMENT: foutinjectie appid-prestart; de test telt nooit als geslaagd'
+        $blocked = 'Kanarie: blokkade' + "`n" + 'RISE-CANARY {"ok":true,"action":"canary","enforced":true,"stop":"blocked","attempts":1,"failed":0,"first":42,"last":42,"blockedAt":42,"blockedApply":192,"minutes":12,"seconds":720,"cleanup":true,"lines":0,"length":0,"sha256":"' + ('ab' * 32) + '","clipped":false}'
+        $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); Evidence = $fixture; Canary = $blocked }
+        $context = New-HookContext -Name 'x1' -NoAppControl -PostBuild @{ experiment = 'appid-prestart' }
+        $context | Add-Member -NotePropertyName Experiments -NotePropertyValue $true
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        $vm = $result.Results[0]
+        $text = $result.Lines -join "`n"
+        Assert-True (-not $result.Passed -and -not $vm.Passed) 'de test slaagt nooit met een foutinjectie, ook niet als al het andere slaagt (de kanarie blokkeerde, de aanvalstest slaagde)'
+        Assert-Equal 1 @($vm.Problems).Count 'het enige probleem is het kader van de foutinjectie'
+        Assert-True ($vm.Problems[0].StartsWith("postBuild.experiment staat aan (appid-prestart), dus de test telt niet mee: $banner. Uitkomst van de injectie: uitgevoerd: sc start appidsvc gaf afsluitcode 0; de dienst was voor het starten STOPPED en was na 3 s RUNNING.")) "het probleem noemt het kader en de uitkomst`n$($vm.Problems[0])"
+        Assert-True ($result.FailureReason.Contains("Test-VM 1 (gallery $($vm.Gallery)): postBuild.experiment staat aan (appid-prestart)") -and $result.FailureReason.Contains($banner)) 'de reden bovenaan de samenvatting'
+        Assert-True ($text.Contains('Uitkomst van de tests na de build: NIET geslaagd')) 'de uitkomst zegt NIET geslaagd'
+        Assert-Equal 'appid-prestart' ($script:VmFake.ExperimentRuns -join ',') 'een Run Command voor de injectie'
+        Assert-True ($script:VmFake.ScriptTexts[0].StartsWith("`$RiseExperimentName = 'appid-prestart'`n# Run-AppIdExperiment.ps1 - ")) 'de allereerste Run Command op de VM is de injectie, met het voorvoegsel'
+        $names = @($vm.Steps | ForEach-Object { $_.Name })
+        Assert-True ($names.IndexOf('vm-agent') -ge 0 -and $names.IndexOf('experiment-prestart') -eq ($names.IndexOf('vm-agent') + 1) -and $names.IndexOf('entra-extensie') -gt $names.IndexOf('experiment-prestart') -and $names.IndexOf('entra-join') -gt $names.IndexOf('entra-extensie') -and $names.IndexOf('eerste-start') -gt $names.IndexOf('entra-join')) "de stap staat direct na vm-agent en voor de extensie van de Entra-join en de eerste start ($($names -join ', '))"
+        Assert-True ($null -ne $vm.Experiment -and $vm.Experiment.Ok -and $vm.Experiment.Name -eq 'appid-prestart' -and $vm.Experiment.Data.state -eq 'RUNNING' -and $vm.Experiment.Data.seconds -eq 3 -and $vm.ExperimentName -eq 'appid-prestart') 'het resultaat van de VM: de naam, de gegevens van het script'
+        Assert-Equal 0 @($vm.Warnings | Where-Object { $_ -match 'deed niet wat ze moest' }).Count 'zonder waarschuwing als de injectie deed wat ze moest'
+        Assert-True ($text.Contains("Foutinjectie (experiment): $banner; uitgevoerd: sc start appidsvc gaf afsluitcode 0; de dienst was voor het starten STOPPED en was na 3 s RUNNING; zie de sectie 'Foutinjectie (experiment)' hieronder.")) 'de regel van de test-VM'
+        $section = @($result.ExperimentLines) -join "`n"
+        Assert-True ($section.StartsWith('#### Test-VM 1 (gallery ') -and $section.Contains("**$banner.**") -and $section.Contains('SC start exit=0 uitvoer=SERVICE_NAME: appidsvc / STATE : 2 START_PENDING') -and $section.Contains('- Gemeten: de kanarie werd geblokkeerd (AppLocker handhaafde)')) 'de sectie is van deze test-VM: het kader, de regels van de VM en de meting naast de verwachting'
+        Assert-True ($text -match 'Duur per stap: .* vm-agent [0-9.]+ min; experiment-prestart [0-9.]+ min; entra-extensie ') 'de injectie is een eigen stap in de duur per stap'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text + "`n" + $section) -Where 'het log en de samenvatting'
+
+        # De injectie mislukt (de agent antwoordt niet): de test gaat door, meldt dat de rest NIET de beoogde toestand meet en slaagt nog steeds niet.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); Evidence = $fixture; Canary = $blocked; Experiment = 'ERROR' }
+        $context = New-HookContext -Name 'x1b' -NoAppControl -PostBuild @{ experiment = 'appid-prestart' }
+        $context | Add-Member -NotePropertyName Experiments -NotePropertyValue $true
+        $broken = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value.Results[0]
+        Assert-True (-not $broken.Passed -and $null -ne $broken.Experiment -and -not $broken.Experiment.Ok -and $broken.Experiment.Detail -match 'de Run Command mislukte') 'een injectie die mislukte: niet gelukt, met de reden'
+        Assert-Equal 2 $script:VmFake.ExperimentRuns.Count 'met een tweede poging'
+        Assert-True (@($broken.Warnings | Where-Object { $_ -match 'De foutinjectie appid-prestart deed niet wat ze moest' -and $_ -match 'NIET de beoogde toestand' }).Count -eq 1 -and ($broken.Problems -join ' ').Contains('Uitkomst van de injectie: niet gelukt: de Run Command mislukte')) 'een waarschuwing en een probleem met de reden'
+        Assert-True ($null -ne $broken.Acceptance -and $broken.Acceptance.pass -eq $true) 'de test ging door tot en met de aanvalstest'
+
+        # Zonder de sleutel (ook met Experiments) en met de sleutel buiten mode test (Experiments niet waar): geen injectie, geen stap en geen probleem.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); Evidence = $fixture; Canary = $blocked }
+        $plain = New-HookContext -Name 'x1c' -NoAppControl
+        $plain | Add-Member -NotePropertyName Experiments -NotePropertyValue $true
+        $none = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $plain }).Value
+        Assert-True ($none.Passed -and $script:VmFake.ExperimentRuns.Count -eq 0 -and $null -eq $none.Results[0].Experiment -and $none.Results[0].ExperimentName -eq '' -and @($none.ExperimentLines).Count -eq 0 -and $none.Lines -join "`n" -notmatch 'Foutinjectie') 'zonder de sleutel gebeurt er niets, ook in mode test'
+        Assert-Equal 0 @($none.Results[0].Steps | Where-Object { $_.Name -like 'experiment-*' }).Count 'en er is geen stap'
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); Evidence = $fixture; Canary = $blocked }
+        $build = New-HookContext -Name 'x1d' -NoAppControl -PostBuild @{ experiment = 'appid-prestart' }
+        $buildResult = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $build }).Value
+        Assert-True ($buildResult.Passed -and $script:VmFake.ExperimentRuns.Count -eq 0 -and $buildResult.Results[0].ExperimentName -eq '' -and @($buildResult.ExperimentLines).Count -eq 0) 'buiten mode test (Experiments niet waar) voert de teststap de injectie nooit uit, ook niet als de configuratie de sleutel heeft'
+    }
+
+    Invoke-ImageTest -Name 'Foutinjectie appid-disabled (alleen mode test): na de geslaagde eerste start en voor de herstart; een kanarie die daarna niet blokkeert staat eerst in de problemen, daarna het kader; het resultaat toont de probe van na de herstart' -Action {
+        $banner = 'EXPERIMENT: foutinjectie appid-disabled; de test telt nooit als geslaagd'
+        $never = 'Kanarie: limit na 29 pogingen' + "`n" + 'RISE-CANARY {"ok":true,"action":"canary","enforced":false,"stop":"limit","attempts":29,"failed":0,"first":42,"last":762,"blockedAt":-1,"blockedApply":-1,"minutes":12,"seconds":720,"cleanup":true,"lines":0,"length":0,"sha256":"' + ('ab' * 32) + '","clipped":false}'
+        $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
+        Set-FakeAz -Options @{
+            Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $false; Reasons = @('reboot-pending') })
+            ProbesAfterRestart = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') })
+            Evidence = $fixture
+            Canary = $never
+        }
+        $context = New-HookContext -Name 'x2' -NoAppControl -PostBuild @{ experiment = 'appid-disabled' }
+        $context | Add-Member -NotePropertyName Experiments -NotePropertyValue $true
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        $vm = $result.Results[0]
+        $text = $result.Lines -join "`n"
+        Assert-True (-not $result.Passed -and -not $vm.Passed) 'de test slaagt nooit'
+        Assert-True ($vm.Problems[0].StartsWith('AppLocker handhaaft niet: de kanarie werd in 12 minuten') -and @($vm.Problems | Where-Object { $_.StartsWith("postBuild.experiment staat aan (appid-disabled), dus de test telt niet mee: $banner. Uitkomst van de injectie: uitgevoerd: sc config gaf afsluitcode 0 en sc stop afsluitcode 0; het starttype is DISABLED en de dienst is na 2 s STOPPED.") }).Count -eq 1) 'de kanarie die niet blokkeert staat eerst, het kader van de foutinjectie staat er ook'
+        Assert-Equal 'appid-disabled' ($script:VmFake.ExperimentRuns -join ',') 'een Run Command voor de injectie'
+        $names = @($vm.Steps | ForEach-Object { $_.Name })
+        $firstStart = $names.IndexOf('eerste-start'); $firewall = $names.IndexOf('firewall-eerste-start'); $experiment = $names.IndexOf('experiment-uitzetten'); $restart = $names.IndexOf('herstart'); $canary = $names.IndexOf('kanarie')
+        Assert-True ($firstStart -ge 0 -and $firewall -gt $firstStart -and $experiment -eq ($firewall + 1) -and $restart -eq ($experiment + 1) -and $canary -eq ($restart + 1)) "de stap staat na de eerste start en de firewall en direct voor de herstart ($($names -join ', '))"
+        Assert-True ($names.IndexOf('experiment-prestart') -lt 0) 'de andere injectie draait niet'
+        $experimentIndex = -1; $canaryIndex = -1
+        for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-AppIdExperiment\.ps1 - ' -and $experimentIndex -lt 0) { $experimentIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-EnforcementCanary\.ps1 - ' -and $canaryIndex -lt 0) { $canaryIndex = $i }
+        }
+        Assert-True ($experimentIndex -gt 0 -and $canaryIndex -gt $experimentIndex) 'de injectie komt op de VM voor de kanarie (en dus voor de herstart)'
+        Assert-True ($vm.Experiment.Ok -and $vm.Experiment.Data.stopped -eq $true -and $vm.Experiment.Data.startType -eq 'DISABLED' -and $vm.Restarted) 'de gegevens van het script, en de VM is daarna herstart'
+        Assert-True ($text.Contains("Foutinjectie (experiment): $banner; uitgevoerd: sc config gaf afsluitcode 0 en sc stop afsluitcode 0;")) 'de regel van de test-VM'
+        $section = @($result.ExperimentLines) -join "`n"
+        Assert-True ($section.Contains('NA starttype=DISABLED') -and $section.Contains('de kanarie werd in het hele venster nooit geblokkeerd (AppLocker handhaafde niet); de probe van na de herstart zegt ready=false, redenen: appcontrol-allow-not-enforced, appcontrol-deny-not-enforced.')) 'de sectie: de regels van de VM en de meting met de probe van na de herstart'
+        Assert-True ($section.Contains('Het oordeel: komt overeen met de verwachting (op deze ene VM: dat bewijst niets over de oorzaak in een echte trage VM).')) 'de kanarie blokkeerde nooit, zoals verwacht'
+        Assert-True ($script:VmFake.LadderParts.Count -gt 0) 'de herstelladder van de kanarie draait zoals altijd als de kanarie nooit blokkeerde (de injectie wordt nergens teruggedraaid)'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text + "`n" + $section) -Where 'het log en de samenvatting'
     }
 
     Invoke-ImageTest -Name 'Audit: met de tool voor de ondertekenaars komen er alleen aantallen in de samenvatting en staat de lijst in de werkmap' -Action {

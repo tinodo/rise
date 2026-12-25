@@ -203,6 +203,12 @@ function Invoke-ImageBuildPreflight {
     if ($postBuild.AppControlVariant.Active) {
         Write-SafeLine "postBuild.appControlVariant staat aan: de pipeline activeert op de test-VM een gehandhaafde variant van $(Get-VariantPolicyNames -State ([pscustomobject]@{ Policies = [string] $postBuild.AppControlVariant.Policies })) (denyBase $($postBuild.AppControlVariant.DenyBase), allowList $($postBuild.AppControlVariant.AllowList)) met een herstelknop na $($postBuild.AppControlVariant.RecoveryMinutes) minuten. Dit bewijst het beleid van de variant, NIET het image; de test van de versie telt nooit als geslaagd."
     }
+    if ($postBuild.Experiment -and $Context.Mode -ne 'test') {
+        throw "postBuild.experiment staat aan ($($postBuild.Experiment)), maar dat is alleen voor mode test: de foutinjectie start of stopt op een test-VM de dienst Application Identity om de toestand van een trage VM na te bootsen en bewijst niets over het image. Een build of een controle van een te accepteren versie gebruikt zo'n configuratie niet; kies een gewone configuratie."
+    }
+    if ($postBuild.Experiment) {
+        Write-SafeLine "postBuild.experiment staat aan: $(Get-ExperimentBanner -Name $postBuild.Experiment). De pipeline $(if ($postBuild.Experiment -ceq 'appid-prestart') { 'start op de test-VM direct nadat de VM-agent antwoordt de dienst Application Identity (voor het veiligheidsnet en de Entra-join, dus ruim voor apply-profile)' } else { 'zet op de test-VM na de geslaagde eerste start en voor de herstart de dienst Application Identity op disabled en stopt hem' }). Het beleid verandert niet."
+    }
     $appControl = Get-AppControlMode -Config $config
     $plannedTestVms = if ($postBuild.Enabled) { @($postBuild.Galleries).Count } else { 0 }
     [void] (Assert-VmBudget -TestVmCount $plannedTestVms)

@@ -131,6 +131,9 @@ function Invoke-ImageTestExisting {
         PatternRows = @()
         OverlayLines = @()
         VariantLines = @()
+        ExperimentLines = @()
+        Experiment = ''
+        ExperimentRan = $false
         AppControlVariant = $false
         VariantPolicies = ''
         VariantRan = $false
@@ -156,6 +159,8 @@ function Invoke-ImageTestExisting {
         $facts.AppControlVariant = [bool] $settings.AppControlVariant.Active
         $facts.VariantPolicies = [string] $settings.AppControlVariant.Policies
         $facts.SafetyNetMinutes = [int] $settings.SafetyNetMinutes
+        # De foutinjectie (Experiment.Lib.ps1): alleen de naam uit de configuratie; of ze draaide, volgt uit de resultaten van de teststap.
+        $facts.Experiment = $(if (Test-ExperimentName -Name ([string] $settings.Experiment)) { [string] $settings.Experiment } else { '' })
         # Experiment D (alleen in deze mode en alleen met postBuild.payloadOverlay in een eigen configuratie): de bestanden van het manifest van deze commit.
         # De diagnose gebruikt ze pas als de eerste start van een test-VM niet klaar komt.
         $overlay = $null
@@ -210,7 +215,9 @@ function Invoke-ImageTestExisting {
         $facts.PatternRows = @(Get-OptionalProperty -InputObject $hook -Name 'PatternRows' -Default @())
         $facts.OverlayLines = @(Get-OptionalProperty -InputObject $hook -Name 'OverlayLines' -Default @())
         $facts.VariantLines = @(Get-OptionalProperty -InputObject $hook -Name 'VariantLines' -Default @())
+        $facts.ExperimentLines = @(Get-OptionalProperty -InputObject $hook -Name 'ExperimentLines' -Default @())
         $hookResults = @(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @())
+        $facts.ExperimentRan = @($hookResults | Where-Object { $null -ne (Get-OptionalProperty -InputObject $_ -Name 'Experiment' -Default $null) }).Count -gt 0
         $facts.VariantRan = @($hookResults | Where-Object { $null -ne (Get-OptionalProperty -InputObject $_ -Name 'Variant' -Default $null) }).Count -gt 0
         $facts.OverlayAfterStart = @($hookResults | Where-Object { Test-PayloadOverlayApplied -Result $_ }).Count -gt 0
         $facts.OverlayApplied = $facts.OverlayAfterStart -or (@($hookResults | Where-Object { Test-OverlayExperimentRan -Result $_ }).Count -gt 0)
@@ -260,6 +267,12 @@ function New-TestModeSummaryLine {
     $lines.Add('| Onderdeel | Waarde |')
     $lines.Add('|---|---|')
     $lines.Add("| Resultaat | $(if ($Facts.Error) { 'mislukt' } else { 'gelukt' }) |")
+    # Een foutinjectie (postBuild.experiment, Experiment.Lib.ps1) staat vlak onder 'Resultaat': de test telt dan nooit als geslaagd en bewijst niets over het image.
+    $experimentName = [string] (Get-OptionalProperty -InputObject $Facts -Name 'Experiment' -Default '')
+    if ($experimentName) {
+        $ran = [bool] (Get-OptionalProperty -InputObject $Facts -Name 'ExperimentRan' -Default $false)
+        $lines.Add("| Experiment | **$(Get-ExperimentBanner -Name $experimentName)** (postBuild.experiment in deze configuratie): $(if ($ran) { 'de foutinjectie is op de test-VM gestart; de uitkomst staat in de sectie Foutinjectie (experiment)' } else { 'niet gestart: de VM bereikte de stap niet (zie de fout en de tests)' }). Het beleid is niet veranderd; dit bewijst niets over het image. |")
+    }
     # Een auditversie is nooit bruikbaar voor een examen: de regel staat vlak onder 'Resultaat'. In mode test komt de modus uit de configuratie van deze run; de modus waarmee de versie is gebouwd, wordt niet gelezen.
     if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'AuditVersion' -Default $false)) {
         $lines.Add("| Auditversie | **$($script:AuditVersionBanner)** (in mode test volgt dit uit appControl.mode van de configuratie van deze run; de modus waarmee de versie is gebouwd, is niet gelezen) |")
@@ -319,6 +332,12 @@ function New-TestModeSummaryLine {
         $lines.Add('### Gehandhaafde variant (experiment)')
         $lines.Add('')
         foreach ($line in @($Facts.VariantLines)) { $lines.Add($line) }
+    }
+    if (@(Get-OptionalProperty -InputObject $Facts -Name 'ExperimentLines' -Default @()).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Foutinjectie (experiment)')
+        $lines.Add('')
+        foreach ($line in @($Facts.ExperimentLines)) { $lines.Add($line) }
     }
     if (@(Get-OptionalProperty -InputObject $Facts -Name 'FirewallLines' -Default @()).Count -gt 0) {
         $lines.Add('')

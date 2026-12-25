@@ -128,7 +128,7 @@ function Invoke-PostBuildTests {
         $Context.TestVmSink.Add(@{ Size = 'Standard_D4s_v5'; Minutes = [double] 30; NetworkMinutes = [double] 30; Region = 'westeurope'; Gallery = 'rise_exam_primary' })
         $script:Fake.Vms.Add("vm-risetest-$i")
     }
-    return [pscustomobject]@{ Passed = [bool] $hook.Passed; FailureReason = $(if ($hook.ContainsKey('FailureReason')) { [string] $hook.FailureReason } else { '' }); TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }); OverlayLines = $(if ($hook.ContainsKey('OverlayLines')) { @($hook.OverlayLines) } else { @() }); VariantLines = $(if ($hook.ContainsKey('VariantLines')) { @($hook.VariantLines) } else { @() }) }
+    return [pscustomobject]@{ Passed = [bool] $hook.Passed; FailureReason = $(if ($hook.ContainsKey('FailureReason')) { [string] $hook.FailureReason } else { '' }); TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }); OverlayLines = $(if ($hook.ContainsKey('OverlayLines')) { @($hook.OverlayLines) } else { @() }); VariantLines = $(if ($hook.ContainsKey('VariantLines')) { @($hook.VariantLines) } else { @() }); ExperimentLines = $(if ($hook.ContainsKey('ExperimentLines')) { @($hook.ExperimentLines) } else { @() }) }
 }
 
 function Invoke-Capture {
@@ -593,6 +593,63 @@ try {
         $telling = $after.Summary.IndexOf('### Telling voor het gedeelde budget')
         Assert-True ($tests -ge 0 -and $section -gt $tests -and $telling -gt $section) 'de sectie Gehandhaafde variant staat na Tests na de build en voor de telling'
         Assert-True ($after.Summary -match '(?s)### Gehandhaafde variant \(experiment\)\s+#### Test-VM 1 \(gallery rise_exam_primary, regio westeurope\)') 'met de regels van de teststap'
+    }
+
+    Invoke-ImageTest -Name 'Mode test met postBuild.experiment: alleen in de twee eigen configuraties (rise-smoke-deny-appid-prestart.json en -appid-disabled.json), mode build en check weigeren die configuraties vóór er iets gebeurt, en de samenvatting zegt bovenaan dat de test nooit als geslaagd telt en toont de sectie' -Action {
+        $prestartConfig = 'image/config/rise-smoke-deny-appid-prestart.json'
+        $disabledConfig = 'image/config/rise-smoke-deny-appid-disabled.json'
+        $banner = 'EXPERIMENT: foutinjectie appid-prestart; de test telt nooit als geslaagd'
+        $plain = Invoke-ModeRun -Name 'e0'
+        Assert-Equal '' $plain.Error "een gewone configuratie slaagt (fout: '$($plain.Error)')"
+        Assert-True ($plain.Summary -notmatch '\| Experiment \|' -and $plain.Summary -notmatch 'Foutinjectie' -and $plain.Output -notmatch 'postBuild\.experiment') 'een gewone configuratie: geen rij, geen sectie en geen regel in het log'
+
+        # De offline controle: mode test laat beide door en meldt de foutinjectie, een build en een controle weigeren ze voordat er iets gebeurt.
+        $ok = Invoke-ModeRun -Name 'e1' -Config $prestartConfig -PreflightOnly
+        Assert-Equal '' $ok.Error "mode test laat appid-prestart door (fout: '$($ok.Error)')"
+        Assert-True ($ok.Output -match 'De controles zonder Azure zijn geslaagd' -and $ok.Output.Contains("postBuild.experiment staat aan: $banner. De pipeline start op de test-VM direct nadat de VM-agent antwoordt de dienst Application Identity (voor het veiligheidsnet en de Entra-join, dus ruim voor apply-profile). Het beleid verandert niet.")) 'de offline controle slaagt en het log meldt de foutinjectie'
+        Assert-Equal 0 $script:Calls.Count 'en vraagt niets aan Azure'
+        $okDisabled = Invoke-ModeRun -Name 'e1b' -Config $disabledConfig -PreflightOnly
+        Assert-Equal '' $okDisabled.Error "mode test laat appid-disabled door (fout: '$($okDisabled.Error)')"
+        Assert-True ($okDisabled.Output.Contains('postBuild.experiment staat aan: EXPERIMENT: foutinjectie appid-disabled; de test telt nooit als geslaagd. De pipeline zet op de test-VM na de geslaagde eerste start en voor de herstart de dienst Application Identity op disabled en stopt hem. Het beleid verandert niet.')) 'ook het log van appid-disabled'
+        foreach ($config in $prestartConfig, $disabledConfig) {
+            foreach ($mode in 'build', 'check') {
+                $context = New-ModeContext -Name "e2$mode" -Mode $mode -Version '' -Config $config
+                $refused = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context -Mode $mode -PreflightOnly }
+                Assert-True ($refused.Error -match 'postBuild\.experiment staat aan \(appid-(prestart|disabled)\), maar dat is alleen voor mode test') "mode $mode weigert $config (fout: '$($refused.Error)')"
+                Assert-True ($refused.Error -match 'bewijst niets over het image') "mode ${mode}: met de reden"
+            }
+        }
+
+        # Een hele run: de teststap kreeg Experiments, de samenvatting zegt bovenaan dat de test nooit slaagt, en de rij zegt dat de injectie niet is gestart als de teststap niets meldt.
+        $run = Invoke-ModeRun -Name 'e3' -Config $prestartConfig
+        Assert-Equal '' $run.Error "met de configuratie slaagt de run als de teststap slaagt (fout: '$($run.Error)')"
+        Assert-True ($script:HookContext.Experiments -eq $true) 'in mode test, met de experimenten'
+        $resultRow = [array]::IndexOf(@($run.Summary -split "`r?`n"), '| Resultaat | gelukt |')
+        $rows = @($run.Summary -split "`r?`n")
+        Assert-True ($resultRow -ge 0 -and $rows[$resultRow + 1] -eq "| Experiment | **$banner** (postBuild.experiment in deze configuratie): niet gestart: de VM bereikte de stap niet (zie de fout en de tests). Het beleid is niet veranderd; dit bewijst niets over het image. |") "de rij Experiment staat vlak onder Resultaat, met het kader`n$($rows[$resultRow + 1])"
+        Assert-True ($run.Summary -notmatch '### Foutinjectie \(experiment\)') 'zonder regels van de teststap geen sectie'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'sig image-version create', 'sig image-version update', 'sig image-version delete', 'vm create', 'deployment group create' }).Count 'nog steeds niets gebouwd en niets in de galleries gewijzigd'
+
+        $ran = [pscustomobject]@{ Experiment = [pscustomobject]@{ Name = 'appid-prestart'; Ok = $true } }
+        $sectionLines = @('#### Test-VM 1 (gallery rise_exam_primary, regio westeurope)', '', "**$banner.**", '', '- Uitkomst van de injectie: uitgevoerd.')
+        $hook = @{ Passed = $false; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT'); DiagnoseLines = @(); Vms = 1; Results = @($ran); ExperimentLines = $sectionLines; FailureReason = "Test-VM 1 (gallery rise_exam_primary): postBuild.experiment staat aan (appid-prestart), dus de test telt niet mee: $banner." }
+        $after = Invoke-ModeRun -Name 'e4' -Config $prestartConfig -Option @{ Hook = $hook }
+        Assert-True ($after.Error -match 'De tests van versie 2026\.12\.1 zijn niet geslaagd' -and $after.Error.Contains("Reden: Test-VM 1 (gallery rise_exam_primary): postBuild.experiment staat aan (appid-prestart), dus de test telt niet mee: $banner.")) 'de run mislukt, want de test slaagt nooit met een foutinjectie, en de reden met het kader staat in de fout (dus bovenaan de samenvatting)'
+        $afterRows = @($after.Summary -split "`r?`n")
+        $afterResult = [array]::IndexOf($afterRows, '| Resultaat | mislukt |')
+        Assert-True ($afterResult -ge 0 -and $afterRows[$afterResult + 1] -eq "| Experiment | **$banner** (postBuild.experiment in deze configuratie): de foutinjectie is op de test-VM gestart; de uitkomst staat in de sectie Foutinjectie (experiment). Het beleid is niet veranderd; dit bewijst niets over het image. |") 'de rij: de foutinjectie is gestart'
+        $tests = $after.Summary.IndexOf('### Tests na de build')
+        $section = $after.Summary.IndexOf('### Foutinjectie (experiment)')
+        $telling = $after.Summary.IndexOf('### Telling voor het gedeelde budget')
+        Assert-True ($tests -ge 0 -and $section -gt $tests -and $telling -gt $section) 'de sectie Foutinjectie staat na Tests na de build en voor de telling'
+        Assert-True ($after.Summary -match '(?s)### Foutinjectie \(experiment\)\s+#### Test-VM 1 \(gallery rise_exam_primary, regio westeurope\)\s+\*\*EXPERIMENT: foutinjectie appid-prestart; de test telt nooit als geslaagd\.\*\*') 'met de regels van de teststap'
+
+        # Een auditversie: de rij Experiment staat boven de rij Auditversie en de rijen van het patroon (het kader is het eerste dat de lezer ziet).
+        $auditRows = @((New-TestModeSummaryLine -Facts ([ordered]@{ Config = 'rise-smoke-deny-appid-prestart.json'; Version = '2026.12.4'; Readings = @(); TestVms = @(); TestLines = @('- t'); DiagnoseLines = @('- d'); Warnings = @(); Activity = $null; DurationMinutes = 1.0; Error = ''; AuditVersion = $true; Experiment = 'appid-disabled'; ExperimentRan = $true; PatternRows = @([pscustomobject]@{ Name = 'VM aanmaken'; Text = 'VM 1 2.1 min' }) })) )
+        $auditResult = [array]::IndexOf($auditRows, '| Resultaat | gelukt |')
+        Assert-True ($auditRows[$auditResult + 1].StartsWith('| Experiment | **EXPERIMENT: foutinjectie appid-disabled; de test telt nooit als geslaagd** ') -and $auditRows[$auditResult + 2].StartsWith('| Auditversie | ') -and $auditRows[$auditResult + 3].StartsWith('| VM aanmaken | ')) 'de volgorde onder Resultaat: Experiment, Auditversie, VM aanmaken'
+        $noFacts = @((New-TestModeSummaryLine -Facts ([ordered]@{ Config = 'c.json'; Version = '2026.12.1'; Readings = @(); TestVms = @(); TestLines = @('- t'); DiagnoseLines = @('- d'); Warnings = @(); Activity = $null; DurationMinutes = 1.0; Error = '' }))) -join "`n"
+        Assert-True ($noFacts -notmatch 'Experiment' -and $noFacts -notmatch 'Foutinjectie') 'facts zonder de velden (een oudere haak): niets gaat stuk'
     }
 
     Invoke-ImageTest -Name 'Context: de stap van mode test heeft een eigen tijdslimiet en de versie en mode zitten in de context' -Action {
