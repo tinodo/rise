@@ -62,6 +62,11 @@ on:
         required: false
         default: ''
         type: string
+      rise_profile:
+        description: "Bij een gallery-image van RISE: geef elke VM een profiel als userData. Zonder profiel sluit de eerste start van het image de firewall niet en past hij zijn lockdown niet toe (profile-missing): dan meet de run een open image. Met profiel en avd slaagt de run alleen als de eerste start slaagde en de firewall standaard uitgaand dicht staat. Zonder effect bij een Marketplace-image."
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -190,6 +195,7 @@ jobs:
           RISE_PROOF_AVD: ${{ inputs.avd }}
           RISE_PROOF_AVD_HOSTS: ${{ inputs.avd_hosts }}
           RISE_PROOF_AVD_REGION: ${{ inputs.avd_region }}
+          RISE_PROOF_RISE_PROFILE: ${{ inputs.rise_profile }}
         run: |
           ./deploy/proofs/Invoke-VmCreationProof.ps1 `
             -RequiredVms ([int] $env:RISE_PROOF_REQUIRED_VMS) `
@@ -199,7 +205,8 @@ jobs:
             -SkipPolicyTest:([bool]::Parse($env:RISE_PROOF_SKIP_POLICY)) `
             -Avd:([bool]::Parse($env:RISE_PROOF_AVD)) `
             -AvdHosts ([int] $env:RISE_PROOF_AVD_HOSTS) `
-            -AvdRegion $env:RISE_PROOF_AVD_REGION
+            -AvdRegion $env:RISE_PROOF_AVD_REGION `
+            -RiseProfile:([bool]::Parse($env:RISE_PROOF_RISE_PROFILE))
 
       # Een tweede aanmelding: de OIDC-sessie van de eerste duurt ongeveer een uur, en de proef kan
       # langer lopen of zijn geannuleerd. Mislukt de aanmelding, dan volgt een tweede poging; mislukken

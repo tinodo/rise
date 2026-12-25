@@ -62,6 +62,13 @@
         "description": "Give the VM a SYSTEM-assigned identity. The AVD proof needs it for the Entra login extension."
       }
     },
+    "userData": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "The user data of the VM as base64 (at most 64 KB). On a RISE image it holds the profile that the first start applies; without one the image does not close its firewall. Empty means none. Not secret."
+      }
+    },
     "tags": {
       "type": "object"
     }
@@ -106,6 +113,7 @@
           "vmSize": "[parameters('vmSize')]"
         },
         "licenseType": "Windows_Client",
+        "userData": "[if(empty(parameters('userData')), json('null'), parameters('userData'))]",
         "osProfile": {
           "computerName": "[if(empty(parameters('computerName')), take(parameters('vmName'), 15), parameters('computerName'))]",
           "adminUsername": "[parameters('adminUsername')]",

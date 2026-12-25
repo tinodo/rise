@@ -48,6 +48,7 @@ function Reset-AvdFake {
             RestartFails = @()
             AuditFails = @()
             FirewallDrops = @()
+            NoLockdown = @()
             ExtraSessionHost = $false
             TokenUpdateFails = $false
             EgressFails = $false
@@ -346,6 +347,10 @@ function global:az {
                 $bootloader = if ($vm -in @($fake.Scenario.ServicesDown)) { 'Stopped' } else { 'Running' }
                 $facts = "rise.boottime=$epoch`nrise.uptime=60`nrise.bootloader=$bootloader`nrise.rdagent=Running`n" +
                     "rise.termservice=Running`nrise.guestagent=Running`nrise.registered=1`nrise.aadjoined=YES`n" +
+                    "rise.fbresult=success`nrise.fbfailure=none`nrise.fbreboot=true`nrise.fbfirewall=true`n" +
+                    "rise.fwout=Block-Block-Block`nrise.fwon=True-True-True`n" +
+                    "rise.probestate=ran`nrise.probeready=false`nrise.probeversion=2026.12.4`nrise.probecount=2`n" +
+                    "rise.probereasona=appcontrol-allow-not-enforced`nrise.probereasonb=appcontrol-deny-not-enforced`n" +
                     "rise.agenterrors=0`nrise.lasterrorid=0`nrise.egresslogin=True`nrise.egresscatalog=True`n" +
                     "rise.tcpocsp=True`nrise.tcpmscom=True`nrise.tcpctldl=True`nrise.tcpaikblob=True`nrise.tcpkms=False`nrise.tcpimds=True`n" +
                     "rise.tcpwire=True`nrise.tcpbroker=True`nrise.tcpmonitor=True`nrise.tcpagentstore=True`nrise.tcpportal=True`n" +
@@ -355,6 +360,11 @@ function global:az {
                 if ($vm -in @($fake.Scenario.FirewallDrops)) {
                     $facts = $facts.Replace('rise.fwdrops=0', 'rise.fwdrops=14').Replace('rise.fwnoise=0', 'rise.fwnoise=9') +
                         "rise.fwdropa=svchost.exe-tcp-80-23.55.1.2-3`nrise.fwdropb=RDAgent.exe-tcp-443-20.50.80.209-2`nrise.partial=true`n"
+                }
+                if ($vm -in @($fake.Scenario.NoLockdown)) {
+                    $facts = $facts.Replace('rise.fbresult=success', 'rise.fbresult=failed').Replace('rise.fbfailure=none', 'rise.fbfailure=profile-missing').
+                        Replace('rise.fbfirewall=true', 'rise.fbfirewall=unknown').Replace('rise.fbreboot=true', 'rise.fbreboot=false').
+                        Replace('rise.fwout=Block-Block-Block', 'rise.fwout=Allow-Allow-Allow')
                 }
                 & $send @{ properties = @{ instanceView = @{ executionState = 'Succeeded'; exitCode = 0; output = $facts } } }
                 return
@@ -397,7 +407,7 @@ function global:az {
                 # The VM echoes the token on purpose: the proof must never print the raw output.
                 $installerExit = if ($vm -in @($fake.Scenario.RebootHosts)) { '3010' } else { '0' }
                 $facts = "Enable succeeded:`n$script:Token`n" +
-                    "rise.auditset=on`nrise.aadjoined=YES`nrise.signatureagent=valid`nrise.signaturebootloader=valid`n" +
+                    "rise.auditset=on`nrise.aadjoined=YES`nrise.firstboot=success`nrise.signatureagent=valid`nrise.signaturebootloader=valid`n" +
                     "rise.agentexit=0`nrise.bootloaderexit=$installerExit`nrise.result=ok`n"
                 if ($vm -in @($fake.Scenario.AuditFails)) {
                     $facts = $facts.Replace('rise.auditset=on', 'rise.auditset=failed')
@@ -541,7 +551,9 @@ function Invoke-AvdFakeRun {
 
         [string] $AvdRegion = 'northeurope',
 
-        [double] $DeadlineMinutes = 30
+        [double] $DeadlineMinutes = 30,
+
+        [string] $RiseProfileId = ''
     )
 
     Reset-AvdFake
@@ -572,7 +584,8 @@ function Invoke-AvdFakeRun {
         -DeadlineUtc ([datetime]::UtcNow.AddMinutes($DeadlineMinutes)) `
         -GroupsToDelete $groups `
         -PollSeconds 0 `
-        -BudgetScale 0.002 *>&1)
+        -BudgetScale 0.002 `
+        -RiseProfileId $RiseProfileId *>&1)
     $isState = { $null -ne $_.PSObject.Properties['Verdict'] -and $null -ne $_.PSObject.Properties['Hosts'] }
     $state = @($everything | Where-Object $isState)[0]
     $log = @(
@@ -1026,10 +1039,10 @@ Invoke-RiseTest -Name 'AVD: de starttijd uit het gastscript wordt alleen geloofd
     Assert-True -Condition ($text -match "Name 'IsRegistered'" -and $text -notmatch "(?i)Get-ItemProperty[^\r\n]*RDInfraAgent'\s*\)?\s*$") `
         -Message 'uit het register wordt alleen IsRegistered gelezen'
     $facts = @([regex]::Matches($text, "Write-Fact -Name '(?<name>[a-z]+)'") | ForEach-Object { $_.Groups['name'].Value } | Sort-Object -Unique)
-    Assert-Equal 'aadjoined,agenterrors,bootloader,bootstart,boottime,egresscatalog,egresslogin,evbroker,evgateway,evsocket,fwaudit,fwdrops,fwnoise,guestagent,lasterrorid,partial,rdagent,registered,svctimeouts,termservice,uptime,urlbad,urlgood,urllines,urltool,urlunknown' ($facts -join ',') `
+    Assert-Equal 'aadjoined,agenterrors,bootloader,bootstart,boottime,egresscatalog,egresslogin,evbroker,evgateway,evsocket,fbfailure,fbfirewall,fbreboot,fbresult,fwaudit,fwdrops,fwnoise,fwon,fwout,guestagent,lasterrorid,partial,probecount,probeready,probestate,probeversion,rdagent,registered,svctimeouts,termservice,uptime,urlbad,urlgood,urllines,urltool,urlunknown' ($facts -join ',') `
         'de feiten die het meetscript meldt'
     $dynamic = @('fwdropa', 'fwdropb', 'fwdropc', 'fwdropd', 'fwdrope', 'fwdropf', 'fwdropg', 'fwdroph', 'fwdropi', 'fwdropj', 'fwdropk', 'fwdropl',
-        'urlbada', 'urlbadb', 'urlbadc', 'urlbadd') + @((Get-ProofAvdTcpTargets).Keys)
+        'urlbada', 'urlbadb', 'urlbadc', 'urlbadd', 'probereasona', 'probereasonb', 'probereasonc', 'probereasond') + @((Get-ProofAvdTcpTargets).Keys)
     foreach ($fact in @($facts) + $dynamic) {
         Assert-True -Condition (ConvertFrom-ProofAvdFacts -Output "rise.$fact=True").ContainsKey($fact) -Message "de proef leest het feit $fact"
     }
@@ -1229,8 +1242,8 @@ Invoke-RiseTest -Name 'AVD: het gastscript installeert met een beschermd token e
     $facts = @([regex]::Matches($text, $factPattern) | ForEach-Object {
         if ($_.Groups['name'].Success) { $_.Groups['name'].Value } else { $_.Groups['prefix'].Value + '*' }
     } | Sort-Object -Unique)
-    Assert-Equal 'aadjoined,agentexit,auditset,bootloaderexit,error,result,signature*' ($facts -join ',') 'de feiten die het script meldt'
-    foreach ($fact in @('aadjoined', 'agentexit', 'auditset', 'bootloaderexit', 'error', 'result', 'signatureagent', 'signaturebootloader')) {
+    Assert-Equal 'aadjoined,agentexit,auditset,bootloaderexit,error,firstboot,result,signature*' ($facts -join ',') 'de feiten die het script meldt'
+    foreach ($fact in @('aadjoined', 'agentexit', 'auditset', 'bootloaderexit', 'error', 'firstboot', 'result', 'signatureagent', 'signaturebootloader')) {
         Assert-True -Condition (ConvertFrom-ProofAvdFacts -Output "rise.$fact=ok").ContainsKey($fact) -Message "de proef leest het feit $fact"
     }
     Assert-True -Condition ($text -match 'auditpol\.exe" /set ''/subcategory:\{0CCE9226-69AE-11D9-BED3-505054503030\}'' /failure:enable') `
@@ -1251,7 +1264,7 @@ Invoke-RiseTest -Name 'AVD: de samenvatting toont de keten en wat niet bewezen i
         -Message 'het AVD-deel staat in de samenvatting'
     Assert-True -Condition ($markdown -match 'rp616492-02' -and $markdown -match 'UrlsAccessibleCheck' -and $markdown -match 'Achtergebleven in Microsoft Entra') `
         -Message 'de hosts, de mislukte controle en de achtergebleven apparaten staan erin'
-    Assert-True -Condition ($markdown -match 'Gemeten in de VM na de herstart' -and $markdown -match 'rp616492-02: .*BootLoader Running; RdAgent Running; TermService Running; VM-agent Running; geregistreerd 1; Entra-join YES; agentfouten in het logboek \(laatste uur\) 0; uitgaand: login True, catalogus True; ') `
+    Assert-True -Condition ($markdown -match 'Gemeten in de VM na de herstart' -and $markdown -match 'rp616492-02: .*BootLoader Running; RdAgent Running; TermService Running; VM-agent Running; geregistreerd 1; Entra-join YES; eerste start van het image: success, een deel van het beleid werkt pas na een herstart; firewall standaard uitgaand \(Domain, Private, Public\): Block-Block-Block, aan: True-True-True; probe van het image: ready false, versie 2026\.12\.4, redenen: appcontrol-allow-not-enforced, appcontrol-deny-not-enforced; agentfouten in het logboek \(laatste uur\) 0; uitgaand: login True, catalogus True; ') `
         -Message 'wat de VM van zichzelf zegt, staat bij de mislukte host'
     Assert-True -Condition ($markdown -match 'uitgaand: login True, catalogus True; firewall hield niets tegen \(de registratie van tegengehouden verbindingen staat aan\); boot loader start: delayed; agentmelding sinds het opstarten: fout bij broker of registratie \(3277\), 2x; adrestool van de agent: 4 bereikbaar, 2 niet bereikbaar \(gcs\.prod\.monitoring\.core\.windows\.net, azkms\.core\.windows\.net\); TCP-test als SYSTEM vanuit PowerShell \(niet de agent zelf\): 10 van 11 bereikt; niet bereikt: azkms\.core\.windows\.net:1688; agentversie 1\.0\.9999\.1200 \(bijwerken: Succeeded\); VM: ProvisioningState/succeeded, PowerState/running; VM-agent: Ready 2\.7\.41491\.1124\.') `
         -Message 'de uitkomst van de firewall, de boot loader, de agentmeldingen, de adrestool, de TCP-test en de agentversie staan erbij, en wat Azure van de VM zegt'
@@ -1308,6 +1321,96 @@ Invoke-RiseTest -Name 'AVD: de workflow en het script vragen om de AVD-regio, co
     Assert-True -Condition ($script -match 'AvdRegion is verplicht bij -Avd') -Message 'het script weigert -Avd zonder regio'
     Assert-True -Condition ($script -match 'AddMinutes\(50\)' -and $script -match '-MaxMinutes \$\(if \(\$Avd\) \{ 25 \} else \{ 45 \}\)') `
         -Message 'een harde tijdgrens voor alles vóór het opruimen en kortere VM-rondes met AVD'
+    Assert-True -Condition ($text -match "(?m)^      rise_profile:\s*$" -and $text -match '(?s)\n      rise_profile:\s*\r?\n.*?\n        default: true\s*\r?\n        type: boolean' -and
+        $text -match '-RiseProfile:\(\[bool\]::Parse\(\$env:RISE_PROOF_RISE_PROFILE\)\)') `
+        -Message 'de invoer rise_profile staat standaard aan en gaat naar het script'
+    Assert-True -Condition ($script -match "-like 'gallery:\*'" -and $script -match 'New-ProofRiseProfileUserData' -and $script -match '-UserData \$userData' -and $script -match '-RiseProfileId \$riseProfileId') `
+        -Message 'bij een gallery-image gaat het profiel als userData naar elke VM en de AVD-fase weet het'
+}
+
+Invoke-RiseTest -Name 'AVD: het profiel gaat als userData naar de VM en een run zonder lockdown slaagt niet' -Action {
+    # The profile: valid for the first start of a RISE image, as small as possible.
+    $userData = New-ProofRiseProfileUserData
+    $profile = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($userData)) | ConvertFrom-Json
+    Assert-True -Condition ($profile.schemaVersion -eq 1 -and $profile.profileId -eq 'avd-proof' -and $profile.packs -is [array] -and $profile.apps -is [array] -and $profile.sites -is [array]) `
+        -Message 'het profiel heeft de vorm van het schema van het image'
+    Assert-Equal 0 (@($profile.packs).Count + @($profile.apps).Count + @($profile.sites).Count) 'geen pakketten, apps of sites: het kleinste geldige profiel'
+    Assert-Equal 'apps,packs,profileId,schemaVersion,sites' ((@($profile.PSObject.Properties.Name) | Sort-Object) -join ',') 'alleen de velden van het schema'
+    $threw = $false
+    try { [void] (New-ProofRiseProfileUserData -ProfileId 'geen spaties') } catch { $threw = $true }
+    Assert-True -Condition $threw -Message 'een profileId buiten het patroon van het schema wordt geweigerd'
+
+    # The VM parameters only carry userData when it is given.
+    $vm = [pscustomobject]@{
+        Name = 'riseproof-01'; Region = 'westeurope'; Zone = '3'; VmSize = 'Standard_D4s_v5'; SubnetId = '/subscriptions/x/resourceGroups/y/providers/Microsoft.Network/virtualNetworks/v/subnets/s'
+        DiskController = 'SCSI'; Image = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'
+    }
+    $tags = [ordered]@{ a = 'b' }
+    $without = New-ProofVmParametersJson -Vm $vm -Password 'x' -Tags $tags | ConvertFrom-Json
+    Assert-True -Condition ($null -eq $without.parameters.PSObject.Properties['userData']) -Message 'zonder profiel gaat er geen userData mee'
+    $with = New-ProofVmParametersJson -Vm $vm -Password 'x' -Tags $tags -UserData $userData | ConvertFrom-Json
+    Assert-Equal $userData $with.parameters.userData.value 'met profiel gaat het als parameter userData mee'
+    foreach ($bad in @("abc`n", 'a b', '<script>', 'abc!')) {
+        $threw = $false
+        try { [void] (New-ProofVmParametersJson -Vm $vm -Password 'x' -Tags $tags -UserData $bad) } catch { $threw = $true }
+        Assert-True -Condition $threw -Message "userData is alleen base64: '$($bad.Trim())' wordt geweigerd"
+    }
+
+    # The template turns an empty value into no property at all.
+    $template = [System.IO.File]::ReadAllText((Join-Path $script:ProofDirectory 'vm.template.json')) | ConvertFrom-Json
+    Assert-True -Condition ($template.parameters.userData.type -eq 'string' -and $template.parameters.userData.defaultValue -eq '') -Message 'de sjabloonparameter userData is een tekst, standaard leeg'
+    $vmResource = @($template.resources | Where-Object { $_.type -eq 'Microsoft.Compute/virtualMachines' })[0]
+    Assert-True -Condition ($vmResource.properties.userData -like "*empty(parameters('userData'))*json('null')*parameters('userData')*") `
+        -Message 'een lege userData laat de eigenschap weg'
+
+    # Whether the lockdown applied, from the facts of the guest check.
+    $good = @{ fbresult = 'success'; fbfailure = 'none'; fwout = 'Block-Block-Block' }
+    Assert-Equal '' (Get-ProofAvdLockdownProblem -Facts $good) 'eerste start geslaagd en firewall dicht: in orde'
+    Assert-Equal 'eerste start van het image: failed (profile-missing); firewall standaard uitgaand: Allow-Allow-Allow' `
+        (Get-ProofAvdLockdownProblem -Facts @{ fbresult = 'failed'; fbfailure = 'profile-missing'; fwout = 'Allow-Allow-Allow' }) 'zonder profiel: beide problemen'
+    Assert-Equal 'firewall standaard uitgaand: Block-Allow-Block' (Get-ProofAvdLockdownProblem -Facts @{ fbresult = 'success'; fwout = 'Block-Allow-Block' }) 'één profiel dat openstaat'
+    Assert-Equal 'eerste start van het image: none; firewall standaard uitgaand: Allow-Allow-Allow' `
+        (Get-ProofAvdLockdownProblem -Facts @{ fbresult = 'none'; fwout = 'Allow-Allow-Allow' }) 'geen eerste start gevonden telt als niet toegepast'
+    Assert-Equal 'geen meting van de eerste start en de firewall' (Get-ProofAvdLockdownProblem -Facts $null) 'zonder meting is er geen bewijs'
+    Assert-Equal 'eerste start van het image: onbekend; firewall standaard uitgaand: onbekend' (Get-ProofAvdLockdownProblem -Facts @{}) 'lege feiten zijn onbekend'
+
+    # In a run: with a profile the run passes only when the lockdown applied on every host.
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof'
+    Assert-True -Condition ($run.State.Passed -and $run.State.Verdict -like '*De lockdown van het image was bij elke host toegepast*') -Message "met lockdown slaagt de run ($($run.State.Verdict))"
+    Assert-Equal 0 @($run.State.Hosts | Where-Object { $_.LockdownProblem }).Count 'geen host met een probleem'
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -Scenario @{ NoLockdown = @('riseproof-03') }
+    $open = @($run.State.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
+    Assert-True -Condition (-not $run.State.Passed) -Message 'een host zonder lockdown laat de run niet slagen, ook al doorliep de keten'
+    Assert-Equal 3 @($run.State.Hosts | Where-Object { $_.Drained }).Count 'de keten zelf liep voor alle hosts door'
+    Assert-Equal 'eerste start van het image: failed (profile-missing); firewall standaard uitgaand: Allow-Allow-Allow' $open.LockdownProblem 'de host noemt wat er mis was'
+    Assert-True -Condition ($run.State.Verdict -like '*de lockdown van het image was bij 1 host(s) niet toegepast*niets zegt over een dichte firewall*') -Message 'de uitkomst zegt het ook'
+    $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ NoLockdown = @('riseproof-03') }
+    Assert-True -Condition $run.State.Passed -Message 'zonder profiel (Marketplace-image of een nulmeting) is de lockdown geen eis'
+}
+
+Invoke-RiseTest -Name 'AVD: de samenvatting zegt of het profiel is meegegeven en per host of de lockdown is toegepast' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -Scenario @{ NoLockdown = @('riseproof-04') }
+    $state = [pscustomobject]@{
+        Passed = $false; RequiredVms = 4; ReadyVms = 4; Image = 'gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/2026.12.4'; RiseProfile = 'avd-proof'
+        Rounds = @(); RegionsUsed = @('westeurope'); RegionsDropped = @(); InjectQuota = $false; InjectedVCpus = 20
+        PolicyTest = 'Overgeslagen op verzoek.'; Avd = $run.State; Cleanup = 'Alles verwijderd.'
+        EstimatedCost = [decimal] 1.5; Notes = [System.Collections.Generic.List[string]]::new()
+    }
+    $markdown = Format-ProofSummary -State $state
+    Assert-True -Condition ($markdown -match 'Profiel in de userData van elke VM: avd-proof \(geen pakketten, geen apps, geen sites\)') -Message 'het profiel staat in de eisen'
+    Assert-True -Condition ($markdown -match 'Lockdown van het image \(profiel avd-proof\): NIET toegepast bij 1 van de 3 hosts') -Message 'de samenvatting van de AVD-fase zegt hoeveel hosts geen lockdown hadden'
+    Assert-True -Condition ($markdown -match 'rp616492-04: .*eerste start van het image: failed \(profile-missing\); firewall standaard uitgaand \(Domain, Private, Public\): Allow-Allow-Allow, aan: True-True-True;') `
+        -Message 'bij de host staan de eerste start en de firewall'
+    Assert-True -Condition ($markdown -match 'rp616492-04: .*DE LOCKDOWN IS NIET TOEGEPAST: eerste start van het image: failed \(profile-missing\); firewall standaard uitgaand: Allow-Allow-Allow') `
+        -Message 'en met hoofdletters dat de lockdown ontbrak'
+    Assert-True -Condition ($markdown -notmatch 'rp616492-02: .*DE LOCKDOWN IS NIET TOEGEPAST') -Message 'een host met lockdown krijgt die melding niet'
+    $noProfile = $state.PSObject.Copy()
+    $noProfile.RiseProfile = ''
+    Assert-True -Condition ((Format-ProofSummary -State $noProfile) -match 'Geen profiel meegegeven: een RISE-image past zijn lockdown dan niet toe') -Message 'zonder profiel zegt de samenvatting dat het een nulmeting is'
+    $marketplace = $state.PSObject.Copy()
+    $marketplace.Image = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'
+    $marketplace.RiseProfile = ''
+    Assert-True -Condition ((Format-ProofSummary -State $marketplace) -notmatch '(?m)^- (Geen profiel|Profiel)') -Message 'bij een Marketplace-image komt het profiel niet ter sprake bij de eisen'
 }
 
 Get-TestCounts | ConvertTo-Json -Compress
