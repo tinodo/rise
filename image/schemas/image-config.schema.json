@@ -251,16 +251,16 @@
           "type": "boolean"
         },
         "appControlVariant": {
-          "description": "Alleen voor mode test en alleen in een eigen configuratie (image/config/rise-smoke-test-variant.json), nooit in een configuratie voor een bouw of een controle van een te accepteren versie: mode build en mode check weigeren een gehandhaafde variant. De eerste gehandhaafde ronde testbaar maken zonder volle bouw: de pipeline stuurt de generator van het beleid uit de gecheckte commit naar de test-VM, maakt daar een variant van de verbodsbasis (denyBase) met dezelfde beleids-ID als de auditversie van het image en een hogere versie, plaatst een herstelknop (een taak als SYSTEM op een vast tijdstip, recoveryMinutes later, die met CiTool.exe --update-policy een auditkopie terugzet en herstart), activeert de gehandhaafde variant met CiTool.exe --update-policy en herstart de VM. Komt de VM-agent niet terug, dan wacht de pipeline tot de herstelknop is afgegaan en leest ze een post-mortem (gebeurtenissen 3077 en 3089). Fase 1 doet alleen de verbodsbasis: allowList enforced wordt geweigerd (fase 2). Standaard audit en audit: niets verandert. De test van de versie telt met een gehandhaafde variant nooit als geslaagd.",
+          "description": "Alleen voor mode test en alleen in een eigen configuratie (image/config/rise-smoke-test-variant.json voor de verbodsbasis, -variant-lijst.json voor de toegestane lijst, -variant-beide.json voor beide), nooit in een configuratie voor een bouw of een controle van een te accepteren versie: mode build en mode check weigeren een gehandhaafde variant. De gehandhaafde ronde testbaar maken zonder volle bouw: de pipeline stuurt de generatoren van het beleid uit de gecheckte commit naar de test-VM, maakt daar per gevraagd beleid (denyBase, allowList) een variant met dezelfde beleids-ID als de auditversie van het image en een hogere versie, plaatst een herstelknop (een taak als SYSTEM op een vast tijdstip, recoveryMinutes later, die met CiTool.exe --update-policy een auditkopie per beleid terugzet en herstart), activeert de gehandhaafde varianten met CiTool.exe --update-policy (de verbodsbasis eerst; de toegestane lijst werkt direct) en herstart de VM. De toegestane lijst wordt gebouwd met de RISE-bestanden die op de test-VM staan en MET de platformonderdelen zonder vastgestelde ondertekenaar (platform-signers.json): dat is de proef, want de post-mortem toont wat zo'n lijst blokkeert. Komt de VM-agent niet terug, dan wacht de pipeline tot de herstelknop is afgegaan en leest ze een post-mortem (gebeurtenissen 3077 en 3089, per uitgever en per map). Zonder enige beleidsregel op enforced wordt de sleutel geweigerd. De test van de versie telt met een gehandhaafde variant nooit als geslaagd.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "denyBase": {
-              "description": "audit (de standaard: de verbodsbasis van het image blijft staan) of enforced (de gehandhaafde variant van de verbodsbasis).",
+              "description": "audit (de standaard: de verbodsbasis van het image blijft staan) of enforced (de gehandhaafde variant van de verbodsbasis; werkt pas na een herstart).",
               "enum": ["audit", "enforced"]
             },
             "allowList": {
-              "description": "audit (de standaard) of enforced. Fase 1 weigert enforced: de toegestane lijst weigert zolang platform-signers.json onopgeloste onderdelen heeft.",
+              "description": "audit (de standaard: de toegestane lijst van het image blijft staan) of enforced (de gehandhaafde variant van de toegestane lijst; optie 16, dus ze werkt direct en kan de VM-agent breken voor de herstart).",
               "enum": ["audit", "enforced"]
             },
             "recoveryMinutes": {

@@ -1,23 +1,28 @@
 # Build-AppControlVariant.ps1 - draait met Run Command op de test-VM (SYSTEM, Windows PowerShell 5.1 in FullLanguage, alleen ASCII), alleen voor de gehandhaafde variant van mode test
 # (postBuild.appControlVariant), alleen op de wegwerp test-VM van de run. De test-VM heeft de beleidsbestanden van het image (auditversies) maar niet de bronnen en de generatoren: de pipeline
 # stuurt ze in stukken (runcommand\Write-OverlayChunk.ps1, met de map chunks hieronder als $RiseOverlayStaging) en dit script
-#   a. voegt de stukken samen, controleert de lengte en de SHA-256 van het geheel en van elk bestand (alleen RiseAppControlPolicy.psm1 en block-list.json) en pakt ze uit;
-#   b. leest met CiTool welke versie de verbodsbasis nu heeft (de auditversie van het image) en maakt met de generator van de repository twee varianten met DEZELFDE beleids-ID: de gehandhaafde
-#      variant (versie +1, zonder optie 3) en de herstelvariant (versie +2, mee met optie 3, dus een auditkopie), en compileert ze met ConvertFrom-CIPolicy (de modules van de repository);
-#   c. registreert de HERSTELKNOP: een eenmalige taak RISE-Variant-Recovery als SYSTEM over $RiseVariantMinutes minuten (op de klok van de VM) met twee native acties, CiTool.exe --update-policy
-#      <herstelvariant> en shutdown.exe /r. Geen script, dus geen probleem met Constrained Language Mode, en beide programma's zijn door Windows ondertekend. De herstelvariant heeft een hogere
-#      versie dan de gehandhaafde: CiTool werkt dus een beleid bij en de herstart laadt de auditkopie.
+#   a. voegt de stukken samen, controleert de lengte en de SHA-256 van het geheel en van elk bestand (alleen RiseAppControlPolicy.psm1, block-list.json voor de verbodsbasis en
+#      platform-signers.json voor de toegestane lijst) en pakt ze uit;
+#   b. leest met CiTool welke versie het beleid nu heeft (de auditversie van het image) en maakt met de generator van de repository per gevraagd beleid twee varianten met DEZELFDE beleids-ID: de
+#      gehandhaafde variant (versie +1, zonder optie 3) en de herstelvariant (versie +2, mee met optie 3, dus een auditkopie), en compileert ze met ConvertFrom-CIPolicy (de modules van de repository).
+#      $RiseVariantPolicies zegt welke: deny (de verbodsbasis), allow (de toegestane lijst) of both. De toegestane lijst wordt gebouwd met de RISE-bestanden die op deze VM staan (C:\RISE\bin, probe.ps1
+#      en de shell, op hash) en met -AllowUnresolvedPlatformSigners: de ondertekenaars van de platformonderdelen zijn nog niet vastgesteld en de proef is juist om te zien wat een gehandhaafde lijst
+#      blokkeert. Een beleid dat al gehandhaafd is, wordt overgeslagen (skipped);
+#   c. registreert de HERSTELKNOP: een eenmalige taak RISE-Variant-Recovery als SYSTEM over $RiseVariantMinutes minuten (op de klok van de VM) met een native actie CiTool.exe --update-policy
+#      <herstelvariant> per beleid en daarna shutdown.exe /r. Geen script, dus geen probleem met Constrained Language Mode, en beide programma's zijn door Windows ondertekend. De herstelvariant
+#      heeft een hogere versie dan de gehandhaafde: CiTool werkt dus een beleid bij en de herstart laadt de auditkopie.
 # Het script activeert niets: dat doet Control-AppControlVariant.ps1 (deel activate), nadat de pipeline de herstelknop heeft gezien. De pipeline zet voor dit script $RiseVariantChunks,
-# $RiseVariantLength en $RiseVariantSha256 (het pakket) en $RiseVariantMinutes (10 tot en met 90). De tests zetten ook $RiseVariantRoot, $RiseVariantAllowSkeleton, $RiseVariantTaskName en
-# $RiseVariantProviders (nepbronnen). De uitvoer is een regel VARIANT <tekst> per stap en de laatste regel
-# RISE-VARIANT {"ok":true,"action":"build","activeVersion":"1.0.0.0","enforcedVersion":"1.0.0.1","recoveryVersion":"1.0.0.2","cip":"{ID}.cip",...} of RISE-VARIANT {"ok":false,"reason":"..."}.
+# $RiseVariantLength en $RiseVariantSha256 (het pakket), $RiseVariantPolicies en $RiseVariantMinutes (10 tot en met 90). De tests zetten ook $RiseVariantRoot, $RiseVariantAllowSkeleton,
+# $RiseVariantTaskName en $RiseVariantProviders (nepbronnen). De uitvoer is een regel VARIANT <tekst> per stap en de laatste regel
+# RISE-VARIANT {"ok":true,"action":"build","policies":"deny,allow","minutes":60,...,"deny":{"activeVersion":"1.0.0.0","enforcedVersion":"1.0.0.1","recoveryVersion":"1.0.0.2","cip":"{ID}.cip",...},
+# "allow":{...}} of RISE-VARIANT {"ok":false,"reason":"..."}.
 # Het script gebruikt .NET-typen (SHA-256, gzip) en weigert daarom in Constrained Language Mode (reason language-mode).
 $ErrorActionPreference = 'Stop'
 $out = @()
 $final = ''
 $script:Detail = ''
-$known = @('param', 'chunk-missing', 'length', 'sha256', 'format', 'target', 'dubbel', 'file-sha256', 'empty', 'language-mode', 'module', 'deny-not-active', 'version', 'generate', 'mode', 'compile', 'task', 'task-missing')
-$allowedNames = @('RiseAppControlPolicy.psm1', 'block-list.json')
+$known = @('param', 'chunk-missing', 'length', 'sha256', 'format', 'target', 'dubbel', 'file-sha256', 'empty', 'language-mode', 'module', 'deny-not-active', 'allow-not-active', 'nothing-to-do', 'inventory', 'version', 'generate', 'mode', 'compile', 'task', 'task-missing')
+$allowedNames = @('RiseAppControlPolicy.psm1', 'block-list.json', 'platform-signers.json')
 
 function Get-Sha256Text {
     param([byte[]] $Bytes)
@@ -65,15 +70,15 @@ $script:Default['Compile'] = {
     param($XmlPath, $CipPath)
     $null = ConvertTo-RiseCip -XmlPath $XmlPath -CipPath $CipPath
 }
-# De herstelknop: een eenmalige taak als SYSTEM met twee native acties (CiTool en shutdown), op het gegeven tijdstip (de klok van de VM).
+# De herstelknop: een eenmalige taak als SYSTEM met native acties (CiTool per beleid, daarna shutdown), op het gegeven tijdstip (de klok van de VM). $Actions is een lijst van @{ Exe; Args }.
 $script:Default['RegisterTask'] = {
-    param($Name, $When, $Executable1, $Arguments1, $Executable2, $Arguments2, $LimitMinutes)
-    $first = New-ScheduledTaskAction -Execute $Executable1 -Argument $Arguments1
-    $second = New-ScheduledTaskAction -Execute $Executable2 -Argument $Arguments2
+    param($Name, $When, $Actions, $LimitMinutes)
+    $actionList = @()
+    foreach ($item in @($Actions)) { $actionList += (New-ScheduledTaskAction -Execute ([string] $item.Exe) -Argument ([string] $item.Args)) }
     $trigger = New-ScheduledTaskTrigger -Once -At $When
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes $LimitMinutes) -MultipleInstances IgnoreNew
-    $null = Register-ScheduledTask -TaskName $Name -Action @($first, $second) -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop
+    $null = Register-ScheduledTask -TaskName $Name -Action $actionList -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop
 }
 $script:Default['TaskInfo'] = {
     param($Name)
@@ -83,6 +88,25 @@ $script:Default['TaskInfo'] = {
     $next = $null
     try { $next = (Get-ScheduledTaskInfo -TaskName $Name -ErrorAction Stop).NextRunTime } catch { $next = $null }
     @{ Found = $true; State = "$($task.State)"; Next = $next; Actions = @($task.Actions).Count }
+}
+# De RISE-bestanden die de toegestane lijst op hash toestaat, zoals Build-Policy.ps1 ze neemt: de scripts en modules onder bin, probe.ps1 en de shell. $RiseRoot en $ShellExe zijn de plekken op deze VM.
+$script:Default['RiseFiles'] = {
+    param($RiseRoot, $ShellExe)
+    $files = @()
+    $binFolder = Join-Path $RiseRoot 'bin'
+    if (Test-Path -LiteralPath $binFolder -PathType Container) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $binFolder -Recurse -File)) {
+            if (@('.ps1', '.psm1', '.psd1') -contains $file.Extension.ToLowerInvariant()) { $files += $file.FullName }
+        }
+    }
+    $probe = Join-Path $RiseRoot 'probe.ps1'
+    if (Test-Path -LiteralPath $probe -PathType Leaf) { $files += $probe }
+    if (Test-Path -LiteralPath $ShellExe -PathType Leaf) { $files += $ShellExe }
+    @($files)
+}
+$script:Default['RiseInventory'] = {
+    param($Files)
+    Get-RiseCiFileInventory -Files @($Files) -Level Hash -IncludeScripts
 }
 
 function Get-Data {
@@ -111,7 +135,19 @@ try {
     $expectedLength = [int] $RiseVariantLength
     $expectedSha = [string] $RiseVariantSha256
     $minutes = [int] $RiseVariantMinutes
+    $policies = 'deny'
+    if (Test-Path variable:RiseVariantPolicies) { $policies = [string] $RiseVariantPolicies }
     if ($count -lt 1 -or $count -gt 99 -or $expectedSha -notmatch '^[0-9a-f]{64}$' -or $minutes -lt 10 -or $minutes -gt 90 -or $taskName -notmatch '^[A-Za-z0-9-]{3,40}$') { throw 'param' }
+    if (@('deny', 'allow', 'both') -cnotcontains $policies) { throw 'param' }
+    $wantDeny = ($policies -ceq 'deny' -or $policies -ceq 'both')
+    $wantAllow = ($policies -ceq 'allow' -or $policies -ceq 'both')
+    $required = @('RiseAppControlPolicy.psm1')
+    if ($wantDeny) { $required += 'block-list.json' }
+    if ($wantAllow) { $required += 'platform-signers.json' }
+    $riseRoot = 'C:\RISE'
+    if (Test-Path variable:RiseVariantRiseRoot) { $riseRoot = [string] $RiseVariantRiseRoot }
+    $shellExe = Join-Path (Join-Path $(if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }) 'RISE\Shell') 'RiseShell.exe'
+    if (Test-Path variable:RiseVariantShellExe) { $shellExe = [string] $RiseVariantShellExe }
 
     # a. De stukken samenvoegen en alles controleren, dan pas uitpakken.
     $builder = New-Object System.Text.StringBuilder
@@ -142,7 +178,9 @@ try {
         if ($bytes.Length -ne [int] $fields[2] -or (Get-Sha256Text -Bytes $bytes) -ne $fields[1]) { throw 'file-sha256' }
         $items.Add(@{ Name = $fields[0]; Bytes = $bytes })
     }
-    if ($items.Count -ne $allowedNames.Count) { throw 'empty' }
+    # Precies de bestanden die de gevraagde beleidsregels nodig hebben: een ontbrekend bestand is empty, een bestand dat erbij hoort maar niet gevraagd is target.
+    foreach ($name in $required) { if (-not $seen.ContainsKey($name)) { throw 'empty' } }
+    foreach ($name in @($seen.Keys)) { if ($required -notcontains $name) { throw 'target' } }
     foreach ($folder in 'src', 'enforced', 'recovery') {
         $path = Join-Path $root $folder
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
@@ -150,74 +188,123 @@ try {
     }
     foreach ($item in $items) { [System.IO.File]::WriteAllBytes((Join-Path (Join-Path $root 'src') $item.Name), $item.Bytes) }
     Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
-    $out += ('VARIANT bronnen: ' + $items.Count + ' bestanden, lengte en SHA-256 van het geheel en van elk bestand kloppen')
+    $out += ('VARIANT bronnen: ' + $items.Count + ' bestanden, lengte en SHA-256 van het geheel en van elk bestand kloppen; gevraagd: ' + $policies)
 
-    # b. De modules van de repository, de actieve verbodsbasis en de twee varianten.
+    # b. De modules van de repository, de actieve beleidsbestanden en per gevraagd beleid twee varianten.
     $module = Join-Path (Join-Path $root 'src') 'RiseAppControlPolicy.psm1'
     $blockList = Join-Path (Join-Path $root 'src') 'block-list.json'
+    $platformSigners = Join-Path (Join-Path $root 'src') 'platform-signers.json'
     try { Import-Module -Name $module -Force -DisableNameChecking -ErrorAction Stop } catch { Stop-Step 'module' (ConvertTo-Safe $_.Exception.Message) }
     $denyId = (Get-RiseAppControlPolicyId -Role DenyBase).ToString('D').ToLowerInvariant()
     $denyIdText = (Get-RiseAppControlPolicyId -Role DenyBase).ToString('B').ToUpperInvariant()
     $allowId = (Get-RiseAppControlPolicyId -Role AllowBase).ToString('D').ToLowerInvariant()
+    $allowIdText = (Get-RiseAppControlPolicyId -Role AllowBase).ToString('B').ToUpperInvariant()
     $active = @(Get-Data -Name 'CiToolList')
-    $deny = @($active | Where-Object { [string] $_.Id -eq $denyId }) | Select-Object -First 1
-    $allow = @($active | Where-Object { [string] $_.Id -eq $allowId }) | Select-Object -First 1
-    if ($null -eq $deny) { Stop-Step 'deny-not-active' 'de verbodsbasis van het image is niet actief' }
-    $activeVersion = $null
-    if (-not [version]::TryParse([string] $deny.Version, [ref] $activeVersion)) { Stop-Step 'version' ('onleesbare versie ' + (ConvertTo-Safe ([string] $deny.Version) 20)) }
-    $revision = [Math]::Max(0, [int] $activeVersion.Revision)
-    $baseBuild = [Math]::Max(0, [int] $activeVersion.Build)
-    $enforcedVersion = [version]::new($activeVersion.Major, $activeVersion.Minor, $baseBuild, ($revision + 1))
-    $recoveryVersion = [version]::new($activeVersion.Major, $activeVersion.Minor, $baseBuild, ($revision + 2))
-    $activeAudit = (@($deny.Options | Where-Object { ([string] $_).Trim() -ieq 'Enabled:Audit Mode' }).Count -gt 0)
-    $allowVersion = 'onbekend'
-    if ($null -ne $allow) { $allowVersion = [string] $allow.Version }
-    $out += ('VARIANT actief: verbodsbasis versie ' + $activeVersion.ToString() + ' (' + $(if ($activeAudit) { 'audit' } else { 'gehandhaafd' }) + ', geladen ' + (ConvertTo-Safe ([string] $deny.Enforced) 8) + '), toegestane lijst versie ' + (ConvertTo-Safe $allowVersion 20))
+    $denyActive = @($active | Where-Object { [string] $_.Id -eq $denyId }) | Select-Object -First 1
+    $allowActive = @($active | Where-Object { [string] $_.Id -eq $allowId }) | Select-Object -First 1
+    if ($null -ne $denyActive) { $out += ('VARIANT actief: verbodsbasis versie ' + (ConvertTo-Safe ([string] $denyActive.Version) 20) + ' (' + $(if (@($denyActive.Options | Where-Object { ([string] $_).Trim() -ieq 'Enabled:Audit Mode' }).Count -gt 0) { 'audit' } else { 'gehandhaafd' }) + ', geladen ' + (ConvertTo-Safe ([string] $denyActive.Enforced) 8) + ')') }
+    if ($null -ne $allowActive) { $out += ('VARIANT actief: toegestane lijst versie ' + (ConvertTo-Safe ([string] $allowActive.Version) 20) + ' (' + $(if (@($allowActive.Options | Where-Object { ([string] $_).Trim() -ieq 'Enabled:Audit Mode' }).Count -gt 0) { 'audit' } else { 'gehandhaafd' }) + ', geladen ' + (ConvertTo-Safe ([string] $allowActive.Enforced) 8) + ')') }
+
+    # Per beleid: de actieve versie (+1 gehandhaafd, +2 herstel). Een beleid dat al gehandhaafd is, hoeft niet vervangen te worden. Staat geen van de gevraagde beleidsregels in audit, dan is er niets te doen.
+    $roles = New-Object System.Collections.Generic.List[object]
+    $skipped = @()
+    foreach ($roleName in 'deny', 'allow') {
+        if (($roleName -ceq 'deny' -and -not $wantDeny) -or ($roleName -ceq 'allow' -and -not $wantAllow)) { continue }
+        $current = $(if ($roleName -ceq 'deny') { $denyActive } else { $allowActive })
+        if ($null -eq $current) { Stop-Step ($roleName + '-not-active') ('de ' + $(if ($roleName -ceq 'deny') { 'verbodsbasis' } else { 'toegestane lijst' }) + ' van het image is niet actief') }
+        $activeVersion = $null
+        if (-not [version]::TryParse([string] $current.Version, [ref] $activeVersion)) { Stop-Step 'version' ('onleesbare versie van ' + $roleName + ': ' + (ConvertTo-Safe ([string] $current.Version) 20)) }
+        $isAudit = (@($current.Options | Where-Object { ([string] $_).Trim() -ieq 'Enabled:Audit Mode' }).Count -gt 0)
+        if (-not $isAudit) { $skipped += ($roleName + ':al-gehandhaafd'); continue }
+        $revision = [Math]::Max(0, [int] $activeVersion.Revision)
+        $baseBuild = [Math]::Max(0, [int] $activeVersion.Build)
+        [void] $roles.Add(@{
+                Role = $roleName
+                ActiveVersion = $activeVersion
+                EnforcedVersion = [version]::new($activeVersion.Major, $activeVersion.Minor, $baseBuild, ($revision + 1))
+                RecoveryVersion = [version]::new($activeVersion.Major, $activeVersion.Minor, $baseBuild, ($revision + 2))
+                IdText = $(if ($roleName -ceq 'deny') { $denyIdText } else { $allowIdText })
+                Rules = 0
+                Unresolved = ''
+            })
+    }
+    if ($roles.Count -eq 0) { Stop-Step 'nothing-to-do' ('geen van de gevraagde beleidsregels staat in audit: ' + ($skipped -join ', ')) }
 
     $skeleton = @{}
     if (Test-Path variable:RiseVariantAllowSkeleton) { if ([bool] $RiseVariantAllowSkeleton) { $skeleton = @{ AllowSkeleton = $true } } }
-    $enforcedXml = Join-Path (Join-Path $root 'enforced') 'deny.xml'
-    $recoveryXml = Join-Path (Join-Path $root 'recovery') 'deny.xml'
-    $denyRules = 0
-    try {
-        $made = New-RiseAppControlDenyPolicy -OutputPath $enforcedXml -BlockListPath $blockList -Version $enforcedVersion.ToString() @skeleton
-        $denyRules = [int] $made.DenyRules
-        $null = New-RiseAppControlDenyPolicy -OutputPath $recoveryXml -BlockListPath $blockList -Audit -Version $recoveryVersion.ToString() @skeleton
+    $inventory = $null
+    foreach ($role in $roles) {
+        $enforcedXml = Join-Path (Join-Path $root 'enforced') ($role.Role + '.xml')
+        $recoveryXml = Join-Path (Join-Path $root 'recovery') ($role.Role + '.xml')
+        try {
+            if ($role.Role -ceq 'deny') {
+                $made = New-RiseAppControlDenyPolicy -OutputPath $enforcedXml -BlockListPath $blockList -Version $role.EnforcedVersion.ToString() @skeleton
+                $role.Rules = [int] $made.DenyRules
+                $null = New-RiseAppControlDenyPolicy -OutputPath $recoveryXml -BlockListPath $blockList -Audit -Version $role.RecoveryVersion.ToString() @skeleton
+            }
+            else {
+                if ($null -eq $inventory) {
+                    $riseFiles = @(Get-Data -Name 'RiseFiles' -Arguments @($riseRoot, $shellExe))
+                    if ($riseFiles.Count -eq 0) { Stop-Step 'inventory' ('geen RISE-bestanden gevonden onder ' + (ConvertTo-Safe $riseRoot 60)) }
+                    $inventory = Get-Data -Name 'RiseInventory' -Arguments @(, $riseFiles)
+                    $out += ('VARIANT RISE-bestanden op hash voor de toegestane lijst: ' + $riseFiles.Count)
+                }
+                $made = New-RiseAppControlAllowPolicy -OutputPath $enforcedXml -RiseFileInventory $inventory -PlatformSignersPath $platformSigners -AllowUnresolvedPlatformSigners -Version $role.EnforcedVersion.ToString() @skeleton
+                $role.Rules = [int] $made.HashRules + [int] $made.SignerRules
+                $role.Unresolved = (@($made.PlatformSignersUnresolved | ForEach-Object { ConvertTo-Safe ([string] $_) 40 }) -join ',')
+                $null = New-RiseAppControlAllowPolicy -OutputPath $recoveryXml -Audit -RiseFileInventory $inventory -PlatformSignersPath $platformSigners -AllowUnresolvedPlatformSigners -Version $role.RecoveryVersion.ToString() @skeleton
+            }
+        }
+        catch {
+            if ("$($_.Exception.Message)" -in $known) { throw }
+            Stop-Step 'generate' ($role.Role + ': ' + (ConvertTo-Safe $_.Exception.Message))
+        }
+        $enforcedMode = @(Test-RiseAppControlPolicyMode -Path $enforcedXml)[0]
+        $recoveryMode = @(Test-RiseAppControlPolicyMode -Path $recoveryXml)[0]
+        if ($enforcedMode.Mode -cne 'enforced' -or $recoveryMode.Mode -cne 'audit') { Stop-Step 'mode' ($role.Role + ' gehandhaafd: ' + $enforcedMode.Mode + ', herstel: ' + $recoveryMode.Mode) }
+        $out += ('VARIANT beleid ' + $role.Role + ': gehandhaafd versie ' + $role.EnforcedVersion.ToString() + ' (opties ' + (@($enforcedMode.Options) -join ',') + '), herstel versie ' + $role.RecoveryVersion.ToString() + ' (opties ' + (@($recoveryMode.Options) -join ',') + '), ' + $role.Rules + ' regels' + $(if ($role.Unresolved) { ', platformonderdelen zonder ondertekenaar: ' + $role.Unresolved } else { '' }))
+        $cipName = $role.IdText + '.cip'
+        $role.Cip = $cipName
+        $role.EnforcedCip = Join-Path (Join-Path $root 'enforced') $cipName
+        $role.RecoveryCip = Join-Path (Join-Path $root 'recovery') $cipName
+        try {
+            Get-Data -Name 'Compile' -Arguments @($enforcedXml, $role.EnforcedCip)
+            Get-Data -Name 'Compile' -Arguments @($recoveryXml, $role.RecoveryCip)
+        }
+        catch { Stop-Step 'compile' ($role.Role + ': ' + (ConvertTo-Safe $_.Exception.Message)) }
+        $role.EnforcedSha = Get-Sha256Text -Bytes ([System.IO.File]::ReadAllBytes($role.EnforcedCip))
+        $role.RecoverySha = Get-Sha256Text -Bytes ([System.IO.File]::ReadAllBytes($role.RecoveryCip))
+        $out += ('VARIANT gecompileerd ' + $role.Role + ': gehandhaafd ' + (Get-Item -LiteralPath $role.EnforcedCip).Length + ' bytes sha256 ' + $role.EnforcedSha.Substring(0, 12) + ', herstel ' + (Get-Item -LiteralPath $role.RecoveryCip).Length + ' bytes sha256 ' + $role.RecoverySha.Substring(0, 12))
     }
-    catch { Stop-Step 'generate' (ConvertTo-Safe $_.Exception.Message) }
-    $enforcedMode = @(Test-RiseAppControlPolicyMode -Path $enforcedXml)[0]
-    $recoveryMode = @(Test-RiseAppControlPolicyMode -Path $recoveryXml)[0]
-    if ($enforcedMode.Mode -cne 'enforced' -or $recoveryMode.Mode -cne 'audit') { Stop-Step 'mode' ('gehandhaafd: ' + $enforcedMode.Mode + ', herstel: ' + $recoveryMode.Mode) }
-    $out += ('VARIANT beleid: gehandhaafd versie ' + $enforcedVersion.ToString() + ' (opties ' + (@($enforcedMode.Options) -join ',') + '), herstel versie ' + $recoveryVersion.ToString() + ' (opties ' + (@($recoveryMode.Options) -join ',') + '), ' + $denyRules + ' verbodsregels')
-    $cipName = $denyIdText + '.cip'
-    $enforcedCip = Join-Path (Join-Path $root 'enforced') $cipName
-    $recoveryCip = Join-Path (Join-Path $root 'recovery') $cipName
-    try {
-        Get-Data -Name 'Compile' -Arguments @($enforcedXml, $enforcedCip)
-        Get-Data -Name 'Compile' -Arguments @($recoveryXml, $recoveryCip)
-    }
-    catch { Stop-Step 'compile' (ConvertTo-Safe $_.Exception.Message) }
-    $enforcedSha = Get-Sha256Text -Bytes ([System.IO.File]::ReadAllBytes($enforcedCip))
-    $recoverySha = Get-Sha256Text -Bytes ([System.IO.File]::ReadAllBytes($recoveryCip))
-    $out += ('VARIANT gecompileerd: gehandhaafd ' + (Get-Item -LiteralPath $enforcedCip).Length + ' bytes sha256 ' + $enforcedSha.Substring(0, 12) + ', herstel ' + (Get-Item -LiteralPath $recoveryCip).Length + ' bytes sha256 ' + $recoverySha.Substring(0, 12))
 
-    # c. De herstelknop: de taak met twee native acties.
+    # c. De herstelknop: de taak met een native actie per beleid (CiTool met de herstelvariant) en daarna shutdown.
     $now = Get-Date
     $read = Get-Data -Name 'Now'
     if ($read -is [datetime]) { $now = $read }
     $when = $now.AddMinutes($minutes)
     $ciTool = Join-Path $env:SystemRoot 'System32\CiTool.exe'
     $shutdown = Join-Path $env:SystemRoot 'System32\shutdown.exe'
+    $actions = @()
+    foreach ($role in $roles) { $actions += @{ Exe = $ciTool; Args = ('--update-policy "' + $role.RecoveryCip + '"') } }
+    $actions += @{ Exe = $shutdown; Args = '/r /f /t 10 /c "RISE herstelknop"' }
     try {
-        Get-Data -Name 'RegisterTask' -Arguments @($taskName, $when, $ciTool, ('--update-policy "' + $recoveryCip + '"'), $shutdown, '/r /f /t 10 /c "RISE herstelknop"', 10)
+        Get-Data -Name 'RegisterTask' -Arguments @($taskName, $when, @($actions), 10)
     }
     catch { Stop-Step 'task' (ConvertTo-Safe $_.Exception.Message) }
     $info = Get-Data -Name 'TaskInfo' -Arguments @($taskName)
     if (-not $info.Found) { Stop-Step 'task-missing' 'de taak is er na het registreren niet' }
     $boot = $null
     try { $boot = Get-Data -Name 'BootTime' } catch { $boot = $null }
-    $out += ('VARIANT herstelknop ' + $taskName + ': ' + $minutes + ' minuten na ' + $now.ToString('HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture) + ' op de klok van de VM (UTC ' + (Format-Utc $when) + '), acties CiTool --update-policy (herstelvariant) en shutdown /r')
-    $final = 'RISE-VARIANT {"ok":true,"action":"build","activeVersion":"' + $activeVersion.ToString() + '","activeAudit":' + $activeAudit.ToString().ToLowerInvariant() + ',"allowVersion":"' + (ConvertTo-Safe $allowVersion 20) + '","enforcedVersion":"' + $enforcedVersion.ToString() + '","recoveryVersion":"' + $recoveryVersion.ToString() + '","cip":"' + $cipName + '","enforcedSha":"' + $enforcedSha + '","recoverySha":"' + $recoverySha + '","denyRules":' + $denyRules + ',"minutes":' + $minutes + ',"nowUtc":"' + (Format-Utc $now) + '","fireUtc":"' + (Format-Utc $when) + '","bootUtc":"' + $(if ($boot -is [datetime]) { Format-Utc $boot } else { '' }) + '","task":"' + $taskName + '"}'
+    $out += ('VARIANT herstelknop ' + $taskName + ': ' + $minutes + ' minuten na ' + $now.ToString('HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture) + ' op de klok van de VM (UTC ' + (Format-Utc $when) + '), acties: CiTool --update-policy met de herstelvariant van ' + (@($roles | ForEach-Object { $_.Role }) -join ' en ') + ' en shutdown /r')
+    $json = New-Object System.Collections.Generic.List[string]
+    foreach ($role in $roles) {
+        $one = '"' + $role.Role + '":{"activeVersion":"' + $role.ActiveVersion.ToString() + '","enforcedVersion":"' + $role.EnforcedVersion.ToString() + '","recoveryVersion":"' + $role.RecoveryVersion.ToString() + '","cip":"' + $role.Cip + '","enforcedSha":"' + $role.EnforcedSha + '","recoverySha":"' + $role.RecoverySha + '","rules":' + $role.Rules
+        if ($role.Role -ceq 'allow') { $one += ',"unresolved":"' + $role.Unresolved + '"' }
+        [void] $json.Add($one + '}')
+    }
+    $builtNames = @($roles | ForEach-Object { $_.Role })
+    $builtPolicies = $(if ($builtNames.Count -eq 2) { 'both' } else { [string] $builtNames[0] })
+    $final = 'RISE-VARIANT {"ok":true,"action":"build","policies":"' + $builtPolicies + '","skipped":"' + ($skipped -join ',') + '","minutes":' + $minutes + ',"nowUtc":"' + (Format-Utc $now) + '","fireUtc":"' + (Format-Utc $when) + '","bootUtc":"' + $(if ($boot -is [datetime]) { Format-Utc $boot } else { '' }) + '","task":"' + $taskName + '",' + ($json -join ',') + '}'
 }
 catch {
     $reason = 'error'

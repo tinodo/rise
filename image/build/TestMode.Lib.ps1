@@ -130,6 +130,7 @@ function Invoke-ImageTestExisting {
         OverlayLines = @()
         VariantLines = @()
         AppControlVariant = $false
+        VariantPolicies = ''
         VariantRan = $false
         PayloadOverlay = $false
         OverlayApplied = $false
@@ -151,6 +152,7 @@ function Invoke-ImageTestExisting {
         $settings = Get-PostBuildSettings -Config $config
         $facts.PayloadOverlay = [bool] $settings.PayloadOverlay
         $facts.AppControlVariant = [bool] $settings.AppControlVariant.Active
+        $facts.VariantPolicies = [string] $settings.AppControlVariant.Policies
         $facts.SafetyNetMinutes = [int] $settings.SafetyNetMinutes
         # Experiment D (alleen in deze mode en alleen met postBuild.payloadOverlay in een eigen configuratie): de bestanden van het manifest van deze commit.
         # De diagnose gebruikt ze pas als de eerste start van een test-VM niet klaar komt.
@@ -275,7 +277,7 @@ function New-TestModeSummaryLine {
         }
     }
     if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'AppControlVariant' -Default $false)) {
-        $lines.Add("| Gehandhaafde variant | aan in deze configuratie (postBuild.appControlVariant): $(if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'VariantRan' -Default $false)) { 'op de test-VM is de verbodsbasis vervangen door een gehandhaafde variant met een herstelknop (zie de sectie Gehandhaafde variant (experiment))' } else { 'niet gestart: de VM bereikte de stap niet (zie de fout en de tests)' }). $($script:VariantBanner). |")
+        $lines.Add("| Gehandhaafde variant | aan in deze configuratie (postBuild.appControlVariant): $(if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'VariantRan' -Default $false)) { "op de test-VM is $(Get-VariantPolicyNames -State ([pscustomobject]@{ Policies = [string] (Get-OptionalProperty -InputObject $Facts -Name 'VariantPolicies' -Default 'deny') })) vervangen door een gehandhaafde variant met een herstelknop (zie de sectie Gehandhaafde variant (experiment))" } else { 'niet gestart: de VM bereikte de stap niet (zie de fout en de tests)' }). $(Get-VariantBanner -Policies ([string] (Get-OptionalProperty -InputObject $Facts -Name 'VariantPolicies' -Default 'deny'))). |")
     }
     $lines.Add("| Duur van de run | $([math]::Round([double] $Facts.DurationMinutes, 1)) minuten |")
     if ($Facts.Error) {
