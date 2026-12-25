@@ -800,16 +800,20 @@ function Invoke-ProofAvdGuestCheck {
         [datetime] $DeadlineUtc,
 
         [ValidateRange(0, 300)]
-        [int] $PollSeconds = 20
+        [int] $PollSeconds = 20,
+
+        [string] $Name = ''
     )
 
     # Asks every VM what it looks like from inside: one managed Run Command per VM, without a secret,
-    # read until it ends, deleted again. The answer per VM is a state and the allow-listed facts.
+    # read until it ends, deleted again. The answer per VM is a state and the allow-listed facts. A Run Command that is
+    # deleted is deleted in the background: a call that needs another one gives it a name of its own.
+    $runName = $(if ($Name) { $Name } else { $script:CheckRunCommandName })
     $results = @{}
     $submitted = [System.Collections.Generic.List[object]]::new()
     foreach ($item in $Hosts) {
         $put = Invoke-ProofAvdRest `
-            -Method put -ResourceId "$($item.VmId)/runCommands/$script:CheckRunCommandName" `
+            -Method put -ResourceId "$($item.VmId)/runCommands/$runName" `
             -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
             -Body @{
                 location = $item.Region
@@ -824,7 +828,7 @@ function Invoke-ProofAvdGuestCheck {
             $submitted.Add($item)
         }
         else {
-            $results[$item.VmName] = [pscustomobject]@{ State = 'niet gestart'; Facts = @{} }
+            $results[$item.VmName] = [pscustomobject]@{ State = 'niet gestart'; Facts = @{}; Reason = (Get-ProofFailureReason -Text $put.FailureText) }
         }
     }
     [void] (Wait-ProofAvdCondition `
@@ -832,7 +836,7 @@ function Invoke-ProofAvdGuestCheck {
         -Condition {
             foreach ($item in @($submitted | Where-Object { -not $results.ContainsKey($_.VmName) })) {
                 $get = Invoke-ProofAvdRest `
-                    -Method get -ResourceId "$($item.VmId)/runCommands/$script:CheckRunCommandName" `
+                    -Method get -ResourceId "$($item.VmId)/runCommands/$runName" `
                     -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
                     -QueryParameters @('$expand=instanceView') -Attempts 1
                 if (-not $get.Success) {
@@ -847,16 +851,17 @@ function Invoke-ProofAvdGuestCheck {
                 $results[$item.VmName] = [pscustomobject]@{
                     State = $execution
                     Facts = ConvertFrom-ProofAvdFacts -Output ([string] (Get-ProofValue -InputObject $view -Name 'output' -Default ''))
+                    Reason = ''
                 }
             }
             return (@($submitted | Where-Object { -not $results.ContainsKey($_.VmName) }).Count -eq 0)
         })
     foreach ($item in $submitted) {
         if (-not $results.ContainsKey($item.VmName)) {
-            $results[$item.VmName] = [pscustomobject]@{ State = 'tijdslimiet'; Facts = @{} }
+            $results[$item.VmName] = [pscustomobject]@{ State = 'tijdslimiet'; Facts = @{}; Reason = '' }
         }
         [void] (Invoke-ProofAvdRest `
-            -Method delete -ResourceId "$($item.VmId)/runCommands/$script:CheckRunCommandName" `
+            -Method delete -ResourceId "$($item.VmId)/runCommands/$runName" `
             -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
             -Attempts 2 -RetrySeconds $PollSeconds)
     }
@@ -945,7 +950,7 @@ function Invoke-ProofAvdVmScript {
         } `
         -RetrySeconds $PollSeconds
     if (-not $put.Success) {
-        return [pscustomobject]@{ State = 'niet gestart'; Output = '' }
+        return [pscustomobject]@{ State = 'niet gestart'; Output = ''; Reason = (Get-ProofFailureReason -Text $put.FailureText) }
     }
     $answer = @{ State = 'tijdslimiet'; Output = '' }
     [void] (Wait-ProofAvdCondition `
@@ -970,7 +975,7 @@ function Invoke-ProofAvdVmScript {
     [void] (Invoke-ProofAvdRest `
         -Method delete -ResourceId $resource -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
         -Attempts 2 -RetrySeconds $PollSeconds)
-    return [pscustomobject]@{ State = [string] $answer.State; Output = [string] $answer.Output }
+    return [pscustomobject]@{ State = [string] $answer.State; Output = [string] $answer.Output; Reason = '' }
 }
 
 function ConvertFrom-ProofAvdEvidenceHeader {
@@ -1154,7 +1159,7 @@ function Invoke-ProofAvdCiEvidence {
 
     $selectText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Select-AvdCiEvents.ps1'))
     $export = Invoke-ProofAvdVmScript `
-        -Item $Item -SubscriptionId $SubscriptionId -Name $script:CiRunCommandName `
+        -Item $Item -SubscriptionId $SubscriptionId -Name "$script:CiRunCommandName-export" `
         -ScriptText ($selectText + [System.IO.File]::ReadAllText($exportFile)) `
         -TimeoutMinutes (8 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -ScriptTimeoutSeconds 600
     $selected = ConvertFrom-ProofAvdFacts -Output $export.Output
@@ -1210,16 +1215,22 @@ function Invoke-ProofAvdCiEvidence {
     for ($index = 0; $index -lt $chunkCount; $index++) {
         $expected = if ($index -lt $chunkCount - 1) { $script:CiChunkChars } else { $header.Length - ($index * $script:CiChunkChars) }
         $chunk = $null
+        $lastProblem = ''
         for ($attempt = 1; $attempt -le 3 -and $null -eq $chunk -and [datetime]::UtcNow -lt $DeadlineUtc; $attempt++) {
+            # A name of its own for every call: a Run Command that was just deleted is deleted in the background, and
+            # a new one with the same name right behind it can fail (run 51802084416: chunk 1 of 8, three times).
             $answer = Invoke-ProofAvdVmScript `
-                -Item $Item -SubscriptionId $SubscriptionId -Name $script:CiRunCommandName `
+                -Item $Item -SubscriptionId $SubscriptionId -Name "$script:CiRunCommandName-c$index-a$attempt" `
                 -ScriptText ("`$RiseChunkIndex = $index`n" + $chunkScript) `
                 -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -ScriptTimeoutSeconds 120
             $chunk = Get-ProofAvdEvidenceChunk -Output $answer.Output -ExpectedLength $expected
+            if ($null -eq $chunk) {
+                $lastProblem = $(if ($answer.State -eq 'niet gestart') { "het Run Command startte niet ($($answer.Reason))" } else { "Run Command $($answer.State), $(([string] $answer.Output).Length) tekens uitvoer, $expected verwacht" })
+            }
         }
         if ($null -eq $chunk) {
             $result.Status = 'chunk-lost'
-            $result.Notes.Add("Stuk $($index + 1) van $chunkCount van de gebeurtenissen is niet binnengekomen.")
+            $result.Notes.Add("Stuk $($index + 1) van $chunkCount van de gebeurtenissen is niet binnengekomen$(if ($lastProblem) { ": $lastProblem" } else { '' }).")
             return $result
         }
         $parts.Add($chunk)
@@ -1593,7 +1604,7 @@ function Invoke-ProofAvd {
             else {
                 $ciHostName = $ciHost.VmName
                 $logAnswer = Invoke-ProofAvdVmScript `
-                    -Item $ciHost -SubscriptionId $SubscriptionId -Name $script:CiRunCommandName -ScriptText $script:CiLogScript `
+                    -Item $ciHost -SubscriptionId $SubscriptionId -Name "$script:CiRunCommandName-log" -ScriptText $script:CiLogScript `
                     -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -ScriptTimeoutSeconds 120
                 $logFacts = ConvertFrom-ProofAvdFacts -Output $logAnswer.Output
                 if (-not ($logFacts.ContainsKey('cilog') -and $logFacts['cilog'] -eq 'on')) {
@@ -1980,12 +1991,16 @@ function Invoke-ProofAvd {
             try {
                 $languageText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Measure-LanguageMode.ps1'))
                 $languageAnswers = Invoke-ProofAvdGuestCheck `
-                    -Hosts $languageHosts -SubscriptionId $SubscriptionId -ScriptText $languageText `
+                    -Hosts $languageHosts -SubscriptionId $SubscriptionId -ScriptText $languageText -Name 'rise-avd-lang' `
                     -TimeoutMinutes (4 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
                 foreach ($item in $languageHosts) {
                     $answer = $languageAnswers[$item.VmName]
                     if ($null -ne $answer -and $answer.State -eq 'Succeeded' -and $answer.Facts.ContainsKey('clmthis')) {
                         $item.Language = $answer.Facts
+                    }
+                    else {
+                        $why = $(if ($null -eq $answer) { 'geen antwoord' } elseif ($answer.State -eq 'Succeeded') { 'het antwoord had niet het verwachte feit' } else { $answer.State })
+                        $state.Notes.Add("De meting van de taalmodus gaf van $($item.ComputerName) geen bruikbaar antwoord: $why$(if ($null -ne $answer -and $answer.Reason) { " ($($answer.Reason))" } else { '' }).")
                     }
                 }
             }
