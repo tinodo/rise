@@ -92,6 +92,10 @@ function Get-ImageManifestEntry {
     foreach ($file in Get-ManifestRepositoryFile -RepositoryRoot $RepositoryRoot -RelativeDirectory 'image/payload/scripts/lib' -Extension '.psm1', '.psd1', '.ps1') {
         & $add $file (ConvertTo-ManifestTarget 'C:\RISE\bin\lib\' $file.Inner) 'runtime'
     }
+    # De bron van de hulp-exe van de launcher (RiseLaunchHelper.cs): Build-LaunchHelper.ps1 compileert hem op de build-VM en op een test-VM.
+    foreach ($file in Get-ManifestRepositoryFile -RepositoryRoot $RepositoryRoot -RelativeDirectory 'image/payload/src' -Extension '.cs') {
+        & $add $file (ConvertTo-ManifestTarget 'C:\RISE\bin\src\' $file.Inner) 'runtime'
+    }
     foreach ($file in Get-ManifestRepositoryFile -RepositoryRoot $RepositoryRoot -RelativeDirectory 'image/payload/shell' -Recurse) {
         & $add $file (ConvertTo-ManifestTarget 'C:\RISE-build\shell\' $file.Inner) 'build'
     }

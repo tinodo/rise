@@ -62,6 +62,7 @@ In de repository heten de mappen anders dan op de VM. De publicatiescan slaat ma
 | `image/payload/probe.ps1` | `C:\RISE\probe.ps1` |
 | `image/payload/scripts/*.ps1` | `C:\RISE\bin\` |
 | `image/payload/scripts/lib/*.psm1` | `C:\RISE\bin\lib\` |
+| `image/payload/src/*.cs` | `C:\RISE\bin\src\` (de bron van de hulp-exe van de launcher; `Build-LaunchHelper.ps1` compileert hem naar `C:\RISE\bin\RiseLaunchHelper.exe`, dat op hash op de toegestane lijst staat) |
 | `image/payload/shell/` | de bron van de RISE-shell; de build compileert hem naar `C:\Program Files\RISE\Shell\` |
 | uitvoer van de generatoren in `image/policy/` | `C:\RISE\policy\` |
 | `image/packs/<pack>/` | de build installeert het pakket; `pack.json` komt als kopie in `C:\RISE\packs\<pack>\` |

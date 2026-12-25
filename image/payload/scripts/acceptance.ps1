@@ -6,7 +6,9 @@
 # de strategie StartProcess van Prepare-Capture.ps1). Een taak onder een nieuw lokaal account startte op een kale Azure-VM met Windows 11 nooit een proces.
 # De service Secondary Logon blijft uit (geen runas en geen runAsUser). De uitkomst komt uit de afsluitcode van het proces EN uit de logboeken van Windows
 # (App Control 3076/3077, AppLocker 8002/8003/8004/8005/8006/8007/8028/8029, Defender 1121/1122, Security 5157).
-# De launcher heeft Add-Type nodig (volle taalmodus, DLL toegestaan). Onder een gehandhaafde applicatiecontrole stopt het script voor er iets is
+# De launcher heeft Add-Type nodig (volle taalmodus, DLL toegestaan) of, als Add-Type niet kan, de hulp-exe C:\RISE\bin\RiseLaunchHelper.exe (op hash op de toegestane lijst; zie RiseLaunch.psm1 en
+# Build-LaunchHelper.ps1). -Launcher kiest de route: auto (de standaard: Add-Type, anders de exe), native (alleen Add-Type) of helper (alleen de exe, om hem ook in een auditronde te meten);
+# de regel launcher in het logboek noemt de gekozen route. Kan geen van beide, dan stopt het script voor er iets is
 # gewijzigd met de voorbereidingscode launcher-unavailable. Een mislukte start geeft ook een eigen code (batch-logon-denied, logon-failed,
 # launch-failed, profile-missing) en in het resultaat een korte diagnose (veld diagnose: de aanmeldtypen, het profiel, de Win32-foutcode; nooit het wachtwoord).
 # Naast de aanvallen draaien positieve controles (ctl-shell, ctl-apps, ctl-edge: programma's die de student JUIST moet kunnen starten) en informatieve controles
@@ -38,6 +40,7 @@ param(
     [string] $Root = 'C:\RISE',
     [string] $LibPath,
     [int] $AttemptSeconds = 20,
+    [ValidateSet('auto', 'native', 'helper')][string] $Launcher = 'auto',
     [switch] $Canary,
     [ValidateRange(1, 30)][int] $MaxMinutes = 6,
     [ValidateRange(5, 120)][int] $IntervalSeconds = 25,
@@ -204,7 +207,7 @@ function Get-AcceptanceProviders {
     # handvat, ontlaadt het profiel en sluit het token.
     $p['LauncherCheck'] = {
         if ($script:LaunchModuleError) { return [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = $script:LaunchModuleError } }
-        return (Test-RiseLauncherAvailable)
+        return (Test-RiseLauncherAvailable -Mode $Launcher)
     }
     $p['LaunchProcess'] = {
         param($LaunchName, $Program, $Arguments, $User, $Password)
@@ -462,8 +465,8 @@ function Invoke-Attempt {
     $started = $false
     $timedOut = $false
     $seconds = $AttemptSeconds
-    $attemptSeconds = Get-RiseAnyProperty $Attempt @('Seconds')
-    if ($null -ne $attemptSeconds -and [int] $attemptSeconds -gt 0) { $seconds = [int] $attemptSeconds }
+    $attemptOverride = Get-RiseAnyProperty $Attempt @('Seconds')
+    if ($null -ne $attemptOverride -and [int] $attemptOverride -gt 0) { $seconds = [int] $attemptOverride }
     $deadline = $start.AddSeconds($seconds)
     $info = $null
     while ($true) {
@@ -814,16 +817,18 @@ function Invoke-Acceptance {
     Write-RiseLog -Keep -Message 'legenda per poging (regel met [ATT]): <id> <uitkomst>/<verwacht> ab=<waarom absent> by=<bewust toegestaan> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event> al=<Test-AppLockerPolicy statisch> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>'
     Write-RiseLog -Keep -Message 'al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script). L: applocker, deny-base, allow-list, user-policy, defender-asr, os, firewall, right, edge. e=8002 toegestaan, 8003 en 3076 audit, 8004 en 3077 geblokkeerd, 1121 ASR. by=audit-3076: bewust toegestaan (alleen App Control, in audit). ab: missing (programma ontbreekt), profile (profiel noemt het niet).'
     # Eerst de launcher: zonder die is er niets te doen en is er nog niets gewijzigd (geen gebruiker, geen profiel, geen bestanden).
-    $launcher = $null
+    # Niet $launcher: PowerShell kent geen hoofdletters in variabelennamen, dus een lokale $launcher zou de parameter -Launcher verbergen voor de provider LauncherCheck (die hij leest) en die
+    # kreeg dan een lege route (de live toets van 25 december 2026 mislukte daarop: 'Cannot validate argument on parameter Mode').
+    $launcherState = $null
     try {
-        $launcher = & $p['LauncherCheck']
+        $launcherState = & $p['LauncherCheck']
     }
     catch {
-        $launcher = [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = ('check-failed: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 140)) }
+        $launcherState = [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = ('check-failed: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 140)) }
     }
-    $launcherDetail = [string] (Get-RiseAnyProperty $launcher @('Detail'))
+    $launcherDetail = [string] (Get-RiseAnyProperty $launcherState @('Detail'))
     $script:Diag.Launcher = $launcherDetail
-    if ($null -eq $launcher -or -not [bool] (Get-RiseAnyProperty $launcher @('Available'))) {
+    if ($null -eq $launcherState -or -not [bool] (Get-RiseAnyProperty $launcherState @('Available'))) {
         Write-RiseLog -Message ('de launcher is niet bruikbaar: ' + $launcherDetail) -Level ERROR
         Stop-RiseLog
         return (ConvertTo-RiseAcceptanceResult -Attempts $null -Outcomes @{} -Setup 'launcher-unavailable' -Cleanup $true -Time (& $p['Now']) -Diagnose (Get-AcceptanceDiagnose))
@@ -1060,16 +1065,16 @@ function Invoke-Canary {
     param($P, $TokenProvider, $PasswordProvider)
     Start-RiseLog -Name 'canary' -Fresh -MaxBytes 12000
     Write-RiseLog -Message ('kanarie: elke ' + $IntervalSeconds + ' seconden cmd.exe /c exit 42 als de student, tot de eerste blokkade of ' + $MaxMinutes + ' minuten')
-    $launcher = $null
+    $launcherState = $null
     try {
-        $launcher = & $P['LauncherCheck']
+        $launcherState = & $P['LauncherCheck']
     }
     catch {
-        $launcher = [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = ('check-failed: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 140)) }
+        $launcherState = [pscustomobject]@{ Available = $false; Code = 'launcher-unavailable'; Detail = ('check-failed: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 140)) }
     }
-    $launcherDetail = [string] (Get-RiseAnyProperty $launcher @('Detail'))
+    $launcherDetail = [string] (Get-RiseAnyProperty $launcherState @('Detail'))
     $script:Diag.Launcher = $launcherDetail
-    if ($null -eq $launcher -or -not [bool] (Get-RiseAnyProperty $launcher @('Available'))) {
+    if ($null -eq $launcherState -or -not [bool] (Get-RiseAnyProperty $launcherState @('Available'))) {
         Write-RiseLog -Message ('de launcher is niet bruikbaar: ' + $launcherDetail) -Level ERROR
         Stop-RiseLog
         return (ConvertTo-RiseCanaryResult -Setup 'launcher-unavailable' -Attempts $null -Interval $IntervalSeconds -MaxMinutes $MaxMinutes -Cleanup $true -Time (& $P['Now']) -Diagnose (Get-CanaryDiagnose))

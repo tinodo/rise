@@ -396,7 +396,7 @@ function Invoke-FirstBoot {
             Set-RiseFirstBootStep -State $state -Name 'apply-profile' -Status skipped -Code 'already-applied' -Time (& $now)
         }
         else {
-            $apply = Get-Provider 'ApplyProfile' {
+            $applyProfile = Get-Provider 'ApplyProfile' {
                 param($ApplyRoot, $ApplyLibPath)
                 $arguments = @{ Root = $ApplyRoot; LibPath = $ApplyLibPath; Apply = $true }
                 if ($GroupPolicyRoot) { $arguments['GroupPolicyRoot'] = $GroupPolicyRoot }
@@ -406,7 +406,7 @@ function Invoke-FirstBoot {
                 $output = & (Join-Path $PSScriptRoot 'apply-profile.ps1') @arguments
                 return [int] $LASTEXITCODE
             }
-            $code = [int] (& $apply $Root $LibPath)
+            $code = [int] (& $applyProfile $Root $LibPath)
             # apply-profile.ps1 laadt de modules opnieuw en sluit het logboek af; hier gaat het eigen logboek verder.
             Set-RiseRoot -Path $Root
             Start-RiseLog -Name 'first-boot'

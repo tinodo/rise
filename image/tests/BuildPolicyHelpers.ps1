@@ -63,6 +63,8 @@ function New-BuildPolicyEnvironment {
     Copy-Item -LiteralPath (Join-Path $imageRoot 'policy') -Destination (Join-Path $build 'policy') -Recurse
     Copy-Item -LiteralPath (Join-Path $imageRoot 'packs\rise-testapp\pack.json') -Destination (Join-Path $root 'packs\rise-testapp\pack.json')
     [System.IO.File]::WriteAllText((Join-Path $shell 'RiseShell.exe'), 'nep-shell', [System.Text.Encoding]::ASCII)
+    New-Item -ItemType Directory -Path (Join-Path $root 'bin') -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $root 'bin\RiseLaunchHelper.exe'), 'nep-helper', [System.Text.Encoding]::ASCII)
 
     $config = [System.IO.File]::ReadAllText((Join-Path $imageRoot 'config\rise-test.json'))
     if ($ConfigMode -eq '') { $config = [regex]::Replace($config, '"appControl"\s*:\s*\{[^}]*\}\s*,', '') }
