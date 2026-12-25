@@ -64,6 +64,8 @@ function New-World {
         UserRights = @{
             SeShutdownPrivilege = @('*S-1-5-32-544', '*S-1-5-32-551', '*S-1-5-32-545')
             SeRemoteShutdownPrivilege = @('*S-1-5-32-544')
+            SeUndockPrivilege = @('*S-1-5-32-544', '*S-1-5-32-545')
+            SeTimeZonePrivilege = @('*S-1-5-32-544', '*S-1-5-19', '*S-1-5-32-545')
             SeBackupPrivilege = @('*S-1-5-32-544', '*S-1-5-32-551')
             SeNetworkLogonRight = @('*S-1-1-0', '*S-1-5-32-544', '*S-1-5-32-545', '*S-1-5-32-551')
             SeRemoteInteractiveLogonRight = @('*S-1-5-32-544', '*S-1-5-32-555')
@@ -664,19 +666,22 @@ try {
         Assert-Equal '' $result.Error "uitvoeren slaagt: $($result.Output)"
         $calls = @(Get-WorldCalls 'SetUserRights *')
         Assert-Equal 1 $calls.Count 'een keer geschreven'
-        Assert-Equal 'SetUserRights SeShutdownPrivilege=*S-1-5-32-544 staging=True' $calls[0] 'alleen SeShutdownPrivilege, alleen Administrators, voordat C:\RISE-build weggaat'
+        Assert-Equal 'SetUserRights SeShutdownPrivilege=*S-1-5-32-544;SeUndockPrivilege=*S-1-5-32-544 staging=True' $calls[0] 'alleen SeShutdownPrivilege en SeUndockPrivilege, alleen Administrators, voordat C:\RISE-build weggaat'
         Assert-Equal '*S-1-5-32-544' (@($world.UserRights['SeShutdownPrivilege']) -join ',') 'afsluiten alleen voor Administrators'
+        Assert-Equal '*S-1-5-32-544' (@($world.UserRights['SeUndockPrivilege']) -join ',') 'uit een dockingstation halen alleen voor Administrators'
+        Assert-Equal '*S-1-5-32-544,*S-1-5-19,*S-1-5-32-545' (@($world.UserRights['SeTimeZonePrivilege']) -join ',') 'de tijdzone blijft bij Users (niet gemeten of AVD of het automatisch instellen het recht nodig heeft)'
         foreach ($name in @($before.Keys)) {
-            if ($name -eq 'SeShutdownPrivilege') { continue }
+            if ($name -eq 'SeShutdownPrivilege' -or $name -eq 'SeUndockPrivilege') { continue }
             Assert-Equal $before[$name] (@($world.UserRights[$name]) -join ',') "$name is ongemoeid"
         }
         Assert-True ($result.Output -match 'GELEZEN: SeShutdownPrivilege = \*S-1-5-32-544,\*S-1-5-32-551,\*S-1-5-32-545') 'de uitvoer noemt de oude waarde'
         Assert-True ($result.Output -match 'AL KLAAR: SeRemoteShutdownPrivilege is \*S-1-5-32-544') 'het tweede recht stond al goed'
         Assert-True ($result.Output -match 'OK: SeShutdownPrivilege is nu \*S-1-5-32-544') 'de uitvoer noemt de nieuwe waarde'
+        Assert-True ($result.Output -match 'OK: SeUndockPrivilege is nu \*S-1-5-32-544') 'ook voor het recht om uit een dockingstation te halen'
         $step = Get-Step (Get-State $case) 'user-rights'
-        Assert-Equal 'SeShutdownPrivilege' (@($step.changed) -join ',') 'de staat noemt wat veranderde'
+        Assert-Equal 'SeShutdownPrivilege,SeUndockPrivilege' (@($step.changed) -join ',') 'de staat noemt wat veranderde'
         Assert-Equal 'SeRemoteShutdownPrivilege' (@($step.unchanged) -join ',') 'en wat al goed was'
-        Assert-Equal 'SeShutdownPrivilege: 3 account(s) voor, 1 erna' (@($step.notes) -join ',') 'aantallen en geen SID''s van de VM'
+        Assert-Equal 'SeShutdownPrivilege: 3 account(s) voor, 1 erna,SeUndockPrivilege: 2 account(s) voor, 1 erna' (@($step.notes) -join ',') 'aantallen en geen SID''s van de VM'
         $json = Get-Content -LiteralPath (Join-Path $case.Root 'state\lockdown.json') -Raw
         Assert-True ($json -notmatch 'S-1-5-32-551|S-1-5-32-545') 'de staat bevat de oude accounts niet'
     }
@@ -685,11 +690,12 @@ try {
         $case = New-Case 'rights-done'
         $world = New-World $case
         $world.UserRights['SeShutdownPrivilege'] = @('*s-1-5-32-544')
+        $world.UserRights['SeUndockPrivilege'] = @('*S-1-5-32-544')
         $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
         Assert-Equal '' $result.Error "uitvoeren slaagt: $($result.Output)"
         Assert-Equal 0 @(Get-WorldCalls 'SetUserRights *').Count 'niets geschreven'
         $step = Get-Step (Get-State $case) 'user-rights'
-        Assert-Equal 'SeShutdownPrivilege,SeRemoteShutdownPrivilege' (@($step.unchanged) -join ',') 'de staat noemt beide onder unchanged'
+        Assert-Equal 'SeShutdownPrivilege,SeRemoteShutdownPrivilege,SeUndockPrivilege' (@($step.unchanged) -join ',') 'de staat noemt alle drie onder unchanged'
         Assert-Equal 0 @($step.changed).Count 'niets veranderd'
 
         $case = New-Case 'rights-missing'
@@ -697,7 +703,7 @@ try {
         $world.UserRights.Remove('SeRemoteShutdownPrivilege')
         $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
         Assert-Equal '' $result.Error "uitvoeren slaagt: $($result.Output)"
-        Assert-Equal 'SetUserRights SeRemoteShutdownPrivilege=*S-1-5-32-544;SeShutdownPrivilege=*S-1-5-32-544 staging=True' @(Get-WorldCalls 'SetUserRights *')[0] 'beide in een aanroep'
+        Assert-Equal 'SetUserRights SeRemoteShutdownPrivilege=*S-1-5-32-544;SeShutdownPrivilege=*S-1-5-32-544;SeUndockPrivilege=*S-1-5-32-544 staging=True' @(Get-WorldCalls 'SetUserRights *')[0] 'alle drie in een aanroep'
         Assert-True ($result.Output -match 'GELEZEN: SeRemoteShutdownPrivilege = niemand') 'een ontbrekend recht heeft niemand'
     }
 
@@ -707,6 +713,8 @@ try {
         $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Plan = $true } -ReadOnly)
         Assert-Equal '' $result.Error 'plan-modus slaagt, ook als schrijven een fout geeft'
         Assert-True ($result.Output -match 'PLAN: recht SeShutdownPrivilege instellen op \*S-1-5-32-544 \(nu: \*S-1-5-32-544,\*S-1-5-32-551,\*S-1-5-32-545\)') 'het plan noemt oud en nieuw'
+        Assert-True ($result.Output -match 'PLAN: recht SeUndockPrivilege instellen op \*S-1-5-32-544 \(nu: \*S-1-5-32-544,\*S-1-5-32-545\)') 'ook voor het recht om uit een dockingstation te halen'
+        Assert-True ($result.Output -notmatch 'SeTimeZonePrivilege') 'de tijdzone staat niet in het plan: het recht blijft ongemoeid'
         Assert-True ($result.Output -match 'GELEZEN: \d+ rechten in de export van secedit') 'het plan leest de rechten'
         Assert-Equal 0 $world.Calls.Count 'geen schrijfactie'
 

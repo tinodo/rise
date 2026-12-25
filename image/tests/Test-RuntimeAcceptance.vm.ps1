@@ -541,6 +541,11 @@ Invoke-ImageTest -Name 'acceptance: een aanval die slaagt, een poging die blijft
         Assert-True ($world.Calls -contains 'StopProcess') 'het proces dat bleef draaien is gestopt'
         Assert-Equal 0 $world.Users.Count 'gebruiker weg'
         Assert-Equal 0 $world.Launches.Count 'processen gesloten'
+        # Een poging die ontbreekt, noemt in het logboek waarom: het programma bestaat niet (missing); een poging die draait heeft ab niet.
+        $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
+        Assert-Equal 'pwsh absent/blocked ab=missing L=applocker' (Get-AcceptanceAttemptLine -Lines $log -Id 'pwsh') 'pwsh ontbreekt: ab=missing'
+        Assert-Equal 'bash absent/blocked ab=missing L=applocker+deny-base' (Get-AcceptanceAttemptLine -Lines $log -Id 'bash') 'bash ontbreekt: ab=missing'
+        Assert-True ((Get-AcceptanceAttemptLine -Lines $log -Id 'cmd') -notmatch ' ab=') 'een poging die draaide heeft geen ab'
     }
     finally {
         Remove-AcceptanceWorld -World $world
@@ -1219,7 +1224,7 @@ Invoke-ImageTest -Name 'acceptance: de positieve controles (ctl-shell, ctl-apps,
             Assert-True (Test-RiseAcceptanceResult -Json ([string] $result.Lines[0])) ($case.Name + ': de lezer accepteert het resultaat')
             Assert-True ($world.Calls -notcontains 'LaunchProcess ctl-edge' -and @($world.Calls | Where-Object { $_ -like 'LaunchProcess ctl-apps*' }).Count -eq 0) ($case.Name + ': er is niets gestart')
             $log = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))
-            Assert-True ($log -match '(?m)^\S+ \[ATT\] ctl-apps absent/allowed\r?$' -and $log -match '(?m)^\S+ \[ATT\] ctl-edge absent/allowed\r?$') ($case.Name + ': het logboek noemt ze als absent')
+            Assert-True ($log -match '(?m)^\S+ \[ATT\] ctl-apps absent/allowed ab=profile\r?$' -and $log -match '(?m)^\S+ \[ATT\] ctl-edge absent/allowed ab=profile\r?$') ($case.Name + ': het logboek noemt ze als absent, omdat het profiel ze niet noemt (ab=profile) en niet omdat het programma ontbreekt')
             if ($case.Scenario.ContainsKey('profileAppsThrow')) { Assert-True ($log.Contains('[WARN] de applicaties van het profiel zijn niet te lezen')) 'de waarschuwing' }
         }
         finally {

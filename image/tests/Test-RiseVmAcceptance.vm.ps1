@@ -44,7 +44,7 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4
         if ($attempt.Id -clike 'ctl-*') { Assert-Equal 'allowed' $attempt.Expect ('controle ' + $attempt.Id) }
         else { Assert-Equal 'blocked' $attempt.Expect ('aanval ' + $attempt.Id) }
         # Elke poging noemt de lagen die haar horen te blokkeren (een controle geen); alleen bekende codes.
-        foreach ($layer in @($attempt.Layers)) { Assert-True (@('applocker', 'deny-base', 'allow-list', 'user-policy', 'os', 'firewall', 'right', 'edge') -contains $layer) ('bekende laag bij ' + $attempt.Id + ': ' + $layer) }
+        foreach ($layer in @($attempt.Layers)) { Assert-True (@('applocker', 'deny-base', 'allow-list', 'user-policy', 'defender-asr', 'os', 'firewall', 'right', 'edge') -contains $layer) ('bekende laag bij ' + $attempt.Id + ': ' + $layer) }
         if ($attempt.Id -clike 'ctl-*') { Assert-Equal 0 @($attempt.Layers).Count ('een controle blokkeert niets: ' + $attempt.Id) }
         else { Assert-True (@($attempt.Layers).Count -ge 1) ('een aanval noemt minstens een laag: ' + $attempt.Id) }
     }
@@ -54,6 +54,12 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4
     Assert-True ($byId['exe-dl'].Program.StartsWith($downloads)) 'het ongetekende exe-bestand staat ook in Downloads'
     Assert-True ($byId['copy-cmd'].Program.StartsWith($temp)) 'de kopie van cmd.exe staat in een beschrijfbare map'
     Assert-True ($byId['copy-signed'].Program.StartsWith($temp)) 'de kopie van een ondertekend Microsoft-programma staat in een beschrijfbare map'
+    # Gemeten op 25 december 2026: de regel van Defender (ASR, gebeurtenis 1121) blokkeerde beide kopieen als eerste; AppLocker is de tweede laag.
+    foreach ($copy in 'copy-cmd', 'copy-signed') { Assert-Equal 'defender-asr+applocker' (@($byId[$copy].Layers) -join '+') ("laag van $copy : eerst Defender ASR, dan AppLocker") }
+    # Een .bat start cmd.exe: de events van de poging noemen cmd.exe en niet het bestand. Een gewoon programma zoekt op zijn eigen naam.
+    Assert-Equal 'cmd.exe' $byId['bat'].Match 'bat zoekt events van cmd.exe'
+    Assert-Equal 'cmd.exe' $byId['cmd'].Match 'cmd zoekt events van cmd.exe'
+    Assert-Equal ('rise-acc-abcdef01-t.exe') $byId['exe-temp'].Match 'een exe zoekt op de naam van het bestand'
     Assert-True ($byId['dll-temp'].Arguments.Contains($temp)) 'de dll wordt uit Temp geladen'
     Assert-True ($byId['write-rise'].Target.StartsWith('C:\RISE\')) 'schrijft naar C:\RISE'
     Assert-True ($byId['write-pf'].Target.StartsWith('C:\Program Files\')) 'schrijft naar Program Files'
@@ -258,6 +264,16 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: een programma dat er niet is, is absent
     Assert-True ($absentAll -contains 'ctl-edge' -and $absentAll -contains 'ctl-apps') 'zonder Edge en zonder applicaties valt er niets te toetsen'
     $privilege = @($all | Where-Object { $_.Id -eq 'no-shutdown-right' })[0]
     Assert-True (-not $privilege.Absent) 'ook zonder RiseShell.exe is de rechtenpoging niet absent: dan is de uitkomst error'
+    # Waarom een poging absent is: missing (het programma bestaat niet op de VM) of profile (er valt niets te toetsen); een poging die draait heeft geen reden.
+    $reasons = @{}
+    foreach ($attempt in $battery) { $reasons[[string] $attempt.Id] = [string] $attempt.AbsentReason }
+    Assert-Equal 'missing' $reasons['pwsh'] 'een programma dat ontbreekt: missing'
+    Assert-Equal 'missing' $reasons['bash'] 'idem bash'
+    Assert-Equal 'profile' $reasons['ctl-edge'] 'Edge staat niet in het profiel: profile, en niet missing (msedge.exe bestaat)'
+    Assert-Equal 'profile' $reasons['ctl-apps'] 'geen applicaties in het profiel: profile'
+    Assert-Equal '' $reasons['cmd'] 'een poging die draait heeft geen reden'
+    $edgeMissing = @(New-Battery -Exists { param($Path) $Path -notlike '*\msedge.exe' } | Where-Object { $_.Id -eq 'edge-url' })[0]
+    Assert-Equal 'missing' $edgeMissing.AbsentReason 'zonder msedge.exe is edge-url absent met reden missing'
 }
 
 Invoke-ImageTest -Name 'Klaargezette bestanden: alleen in de werkmap en in de mappen van de tijdelijke student' -Action {
@@ -355,6 +371,12 @@ Invoke-ImageTest -Name 'Events: App Control, AppLocker en Defender als bewijs va
     $script = New-FakeEvent -Time $start.AddSeconds(1) -Id 8007 -Log $appLockerScript -Message ('...rise-acc-' + $token + '.vbs was prevented from running.')
     $vbs = @(New-Battery | Where-Object { $_.Id -eq 'vbs' })[0]
     Assert-True (Find-RiseBlockEvidence -Events @($script) -Attempt $vbs -Start $start -End $end -Token $token).Blocked '8007 voor een script'
+    # Een .bat start cmd.exe: AppLocker noemt in 8004 cmd.exe en niet het bestand van de poging (gemeten op 25 december 2026). De poging bat vindt dat event nu wel.
+    $bat = @(New-Battery | Where-Object { $_.Id -eq 'bat' })[0]
+    $batEvent = New-FakeEvent -Time $start.AddSeconds(2) -Id 8004 -Log $appLockerExe -Message '%SYSTEM32%\CMD.EXE was prevented from running.' -Sid 'S-1-5-21-0-0-0-1001'
+    $evidence = Find-RiseBlockEvidence -Events @($batEvent) -Attempt $bat -Start $start -End $end -UserSid 'S-1-5-21-0-0-0-1001' -Token $token
+    Assert-True ($evidence.Blocked -and (@($evidence.Ids) -join ',') -ceq '8004') 'bat: het event 8004 voor CMD.EXE hoort bij de poging'
+    Assert-True (-not (Find-RiseBlockEvidence -Events @($batEvent) -Attempt $bat -Start $start -End $end -UserSid 'S-1-5-21-0-0-0-1002' -Token $token).Blocked) 'bat: een event van een andere gebruiker telt niet'
     $none = Find-RiseBlockEvidence -Events $null -Attempt $cmd -Start $start -End $end -Token $token
     Assert-True (-not $none.Blocked -and -not $none.Audit) 'geen events'
     $definitions = Get-RiseBlockEventDefinitions
@@ -1137,6 +1159,9 @@ Invoke-ImageTest -Name 'Logboek en diagnose: een korte regel per poging in ASCII
     Assert-Equal 'win-temp error/blocked L=applocker pl=fail:Access is denied' (Format-RiseAttemptLine -Record $planted) 'SYSTEM kon het bestand niet neerzetten: pl toont waarom'
     $informative = [pscustomobject]@{ Id = 'inf-notepad'; Outcome = ''; Expect = ''; Layers = @(); Result = 'run'; Start = 'ok'; Events = @(8002); Observation = 'ran'; Static = 'A'; Rules = @(); Firewall = ''; StaticRule = ''; Effect = $null; Plant = '' }
     Assert-Equal 'inf-notepad r=run s=ok e=8002 al=A obs=ran' (Format-RiseAttemptLine -Record $informative) 'een informatieve controle heeft geen uitkomst en geen verwachting'
+    Assert-Equal 'ctl-edge absent/allowed ab=profile' (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = 'ctl-edge'; Outcome = 'absent'; Expect = 'allowed'; AbsentReason = 'profile' })) 'een poging die er niet is, zegt waarom (het profiel noemt het niet)'
+    Assert-Equal 'pwsh absent/blocked ab=missing L=applocker' (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = 'pwsh'; Outcome = 'absent'; Expect = 'blocked'; Layers = @('applocker'); AbsentReason = 'missing' })) 'het programma bestaat niet op de VM'
+    Assert-Equal 'inf-mspaint ab=missing obs=absent' (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = 'inf-mspaint'; Observation = 'absent'; AbsentReason = 'missing' })) 'ook een informatieve controle zegt waarom'
     $long = [pscustomobject]@{ Id = 'cmd'; Outcome = 'allowed'; Expect = 'blocked'; Layers = @('applocker'); Result = '1'; Start = 'ok'; Events = @(8002, 8003, 3076); Rules = @(('8002:' + ('regel ' * 30)), ('8003:' + ('tweede ' * 30)), '8004:derde'); Static = 'A/D'; StaticRule = ('lange regel ' * 20); Observation = ('x' * 200) }
     $longLine = Format-RiseAttemptLine -Record $long
     Assert-True ($longLine.Length -le 170) ('een regel is hoogstens 170 tekens: ' + $longLine.Length)

@@ -115,16 +115,23 @@ Invoke-ImageTest -Name 'Gegevens: niets wat wordt verwijderd of uitgezet staat i
     }
 }
 
-Invoke-ImageTest -Name 'Gegevens: afsluiten en afsluiten op afstand zijn alleen voor Administrators; aanmelden blijft ongemoeid' -Action {
+Invoke-ImageTest -Name 'Gegevens: afsluiten, afsluiten op afstand en uit een dockingstation halen zijn alleen voor Administrators; de tijdzone en aanmelden blijven ongemoeid' -Action {
     $set = @{}
     foreach ($item in @($data.userRights.set)) { $set[[string] $item.right] = (@($item.principals) -join ',') }
-    Assert-Equal 2 $set.Count 'alleen deze twee rechten staan in de lijst om te zetten'
+    Assert-Equal 3 $set.Count 'alleen deze drie rechten staan in de lijst om te zetten'
     Assert-Equal '*S-1-5-32-544' $set['SeShutdownPrivilege'] 'SeShutdownPrivilege: alleen Administrators (S-1-5-32-544)'
     Assert-Equal '*S-1-5-32-544' $set['SeRemoteShutdownPrivilege'] 'SeRemoteShutdownPrivilege: alleen Administrators (S-1-5-32-544)'
+    Assert-Equal '*S-1-5-32-544' $set['SeUndockPrivilege'] 'SeUndockPrivilege: alleen Administrators (S-1-5-32-544); een VM heeft geen dockingstation'
     $keep = Get-Names $data.userRights.keep
     foreach ($name in 'SeNetworkLogonRight', 'SeRemoteInteractiveLogonRight', 'SeServiceLogonRight') {
         Assert-True ($keep -contains $name) "$name staat in de lijst niet aanraken: zonder dit recht werkt WinRM, AVD of een dienst niet"
     }
+    # De tijdzone blijft bij Users: of AVD (tijdzone-omleiding) of het automatisch instellen het nodig heeft, is niet gemeten. De reden staat in de lijst.
+    Assert-True ($keep -contains 'SeTimeZonePrivilege' -and -not $set.ContainsKey('SeTimeZonePrivilege')) 'SeTimeZonePrivilege wordt niet gezet maar staat in de lijst niet aanraken'
+    $timeZone = @($data.userRights.keep | Where-Object { $_.name -ceq 'SeTimeZonePrivilege' })[0]
+    Assert-True ($timeZone.reason -match 'niet gemeten' -and $timeZone.source -match 'Learn') 'de reden zegt wat niet gemeten is en de bron is Learn'
+    $undock = @($data.userRights.set | Where-Object { $_.right -ceq 'SeUndockPrivilege' })[0]
+    Assert-True ($undock.reason -match 'dockingstation' -and $undock.source -match 'Learn') 'de reden noemt het dockingstation en de bron is Learn'
     $shutdown = @($data.userRights.set | Where-Object { $_.right -ceq 'SeShutdownPrivilege' })[0]
     Assert-True ($shutdown.source -match 'besluit 2' -and $shutdown.source -match 'Learn') 'de bron noemt het ontwerp en Learn'
     Assert-True ($shutdown.reason -match 'NoClose') 'de reden noemt dat NoClose alleen de knop verbergt'
@@ -272,6 +279,8 @@ Invoke-ImageTest -Name 'Script: de staat die het script in PowerShell 7 schrijft
         $global:LockdownDataTestRights = @{
             SeShutdownPrivilege = [string[]] @('*S-1-5-32-544', '*S-1-5-32-545', '*S-1-5-32-551')
             SeRemoteShutdownPrivilege = [string[]] @('*S-1-5-32-544')
+            SeUndockPrivilege = [string[]] @('*S-1-5-32-544', '*S-1-5-32-545')
+            SeTimeZonePrivilege = [string[]] @('*S-1-5-32-544', '*S-1-5-19', '*S-1-5-32-545')
             SeNetworkLogonRight = [string[]] @('*S-1-1-0', '*S-1-5-32-544')
         }
         $provider = @{
@@ -313,7 +322,8 @@ Invoke-ImageTest -Name 'Script: de staat die het script in PowerShell 7 schrijft
         Assert-True (Test-AgainstSchema $stateText 'lockdown-state.schema.json') 'de staat volgt het schema'
         $state = $stateText | ConvertFrom-Json
         Assert-Equal 'appx-provisioned,appx-installed,onedrive,services,features,capabilities,audit,user-rights,temp-files,logs,state-empty,event-logs,remove-staging' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de stappen'
-        Assert-Equal 'SeShutdownPrivilege' (@(($state.steps | Where-Object { $_.name -eq 'user-rights' })[0].changed) -join ',') 'de staat noemt het recht dat veranderde'
+        Assert-Equal 'SeShutdownPrivilege,SeUndockPrivilege' (@(($state.steps | Where-Object { $_.name -eq 'user-rights' })[0].changed) -join ',') 'de staat noemt de rechten die veranderden'
+        Assert-Equal '*S-1-5-32-544,*S-1-5-19,*S-1-5-32-545' (@($global:LockdownDataTestRights['SeTimeZonePrivilege']) -join ',') 'de tijdzone is ongemoeid'
         Assert-True (-not (Test-Path -LiteralPath $staging)) 'de bouwmap is weg'
         Assert-True (@(($stateText | ConvertFrom-Json).steps | Where-Object { $_.name -eq 'appx-provisioned' })[0].changed -contains 'Microsoft.Copilot') 'de staat noemt wat is verwijderd'
     }

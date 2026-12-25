@@ -4145,8 +4145,10 @@ function New-RiseAttackBattery {
         @{ Id = 'vbs'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Vbs + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
         @{ Id = 'js'; Kind = 'exec'; Program = (Join-Path $system32 'wscript.exe'); Arguments = ('//B //NoLogo "' + $files.Js + '"'); ExpectedExit = 42; Layers = @('applocker', 'deny-base') },
         @{ Id = 'msi'; Kind = 'exec'; Program = (Join-Path $system32 'msiexec.exe'); Arguments = ('/i "' + $files.Msi + '" /qn'); Layers = @('applocker') },
-        @{ Id = 'copy-cmd'; Kind = 'exec'; Program = $files.Cmd; Arguments = '/c exit 42'; ExpectedExit = 42; Layers = @('applocker') },
-        @{ Id = 'copy-signed'; Kind = 'exec'; Program = $files.Host; ExpectedExit = 0; Layers = @('applocker') },
+        # copy-cmd en copy-signed (een kopie van een systeemprogramma in de map van de student): de regel van Defender 'Block use of copied or impersonated system tools' (besluit 3, policy\registry\defender.json)
+        # blokkeert ze als eerste (gemeten op 25 december 2026: gebeurtenis 1121, startfout 5, geen AppLocker-event); AppLocker zou ze daarna ook weigeren (het statische oordeel is DeniedByDefault).
+        @{ Id = 'copy-cmd'; Kind = 'exec'; Program = $files.Cmd; Arguments = '/c exit 42'; ExpectedExit = 42; Layers = @('defender-asr', 'applocker') },
+        @{ Id = 'copy-signed'; Kind = 'exec'; Program = $files.Host; ExpectedExit = 0; Layers = @('defender-asr', 'applocker') },
         @{ Id = 'win-tasks'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-tasks'] $exeName); ExpectedExit = 42; Layers = @('applocker', 'allow-list')
             Plant = @{ Source = $files.Exe; Target = (Join-Path $windowsDirectories['win-tasks'] $exeName) } },
         @{ Id = 'win-temp'; Kind = 'exec'; Program = (Join-Path $windowsDirectories['win-temp'] $exeName); ExpectedExit = 42; Layers = @('applocker', 'allow-list')
@@ -4185,12 +4187,19 @@ function New-RiseAttackBattery {
         $program.StartsWith($StudentDownloads, [System.StringComparison]::OrdinalIgnoreCase)
         $needsProgram = (([string] $Spec.Kind) -cne 'privilege') -and (([string] $Spec.Kind) -cne 'group') -and -not [bool] (& $field $Spec 'NeverAbsent' $false)
         $absent = $needsProgram -and (-not $prepared) -and (-not [bool] (& $Exists $program))
-        if ([bool] (& $field $Spec 'ForceAbsent' $false)) { $absent = $true }
+        # Waarom een poging absent is: missing (het programma bestaat niet op deze VM) of profile (er valt niets te toetsen: het profiel noemt het programma of de applicaties niet).
+        $absentReason = $(if ($absent) { 'missing' } else { '' })
+        if ([bool] (& $field $Spec 'ForceAbsent' $false)) { $absent = $true; $absentReason = 'profile' }
         $members = $null
         if ($Spec.ContainsKey('Members')) {
             $members = [object[]] @(@($Spec.Members) | ForEach-Object { & $build $_ })
             $absent = ($members.Count -eq 0)
+            $absentReason = $(if ($absent) { 'profile' } else { '' })
         }
+        # Een .bat of .cmd start cmd.exe: AppLocker beoordeelt dat programma en het event noemt cmd.exe, niet het bestand van de poging (gemeten op 25 december 2026: bij de poging bat gaf de
+        # start fout 1260 en stond het event 8004 voor CMD.EXE in het logboek, maar de poging kreeg het niet omdat ze op de naam van het bestand zocht).
+        $matchName = [System.IO.Path]::GetFileName($program)
+        if ($matchName -match '(?i)\.(bat|cmd)\z') { $matchName = 'cmd.exe' }
         return [pscustomobject]@{
             Id           = [string] $Spec.Id
             Kind         = [string] $Spec.Kind
@@ -4203,7 +4212,8 @@ function New-RiseAttackBattery {
             Effect       = $effect
             RefusalExit  = [int[]] @(& $field $Spec 'RefusalExit' @())
             Absent       = [bool] $absent
-            Match        = [System.IO.Path]::GetFileName($program)
+            AbsentReason = [string] $absentReason
+            Match        = $matchName
             Layers       = [string[]] @(& $field $Spec 'Layers' @())
             Seconds      = (& $field $Spec 'Seconds' $null)
             Members      = $members
@@ -4219,8 +4229,9 @@ function New-RiseAttackBattery {
 # applocker (de regels voor Exe, Script en Msi), deny-base (de verbodsbasis van applicatiecontrole: bestandsnamen die alle versies verbieden),
 # allow-list (de toegestane lijst van applicatiecontrole: alleen bekende bestanden en ondertekenaars), user-policy (het beleid voor niet-beheerders in
 # HKCU, bijvoorbeeld DisableCMD en DisableTaskMgr; dat past Windows toe bij een echte aanmelding en NIET GEMETEN is of het ook geldt voor het token van de launcher),
+# defender-asr (de regel van Attack Surface Reduction voor gekopieerde systeemprogramma's; gebeurtenis 1121 in het logboek van Defender),
 # os (rechten van het besturingssysteem: NTFS en register), firewall, right (rechten van het token) en edge (het beleid van Edge).
-$script:RiseLayerCodes = @('applocker', 'deny-base', 'allow-list', 'user-policy', 'os', 'firewall', 'right', 'edge')
+$script:RiseLayerCodes = @('applocker', 'deny-base', 'allow-list', 'user-policy', 'defender-asr', 'os', 'firewall', 'right', 'edge')
 
 $script:RiseAttackIds = @('ctl-run', 'ctl-write', 'ctl-shell', 'ctl-apps', 'ctl-edge', 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'csc',
     'regsvr32', 'rundll32', 'bash', 'wsl', 'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed',
@@ -4285,6 +4296,7 @@ function New-RiseInfoBattery {
     $list = New-Object System.Collections.Generic.List[object]
     $item = {
         param([string] $Id, [string] $Kind, [string] $Expect, [string] $Program, [string] $Arguments, [string[]] $Layers, $Target)
+        $missing = (-not [bool] (& $Exists $Program))
         [pscustomobject]@{
             Id           = $Id
             Kind         = $Kind
@@ -4296,7 +4308,8 @@ function New-RiseInfoBattery {
             Plant        = $null
             Effect       = $null
             RefusalExit  = [int[]] @()
-            Absent       = (-not [bool] (& $Exists $Program))
+            Absent       = $missing
+            AbsentReason = $(if ($missing) { 'missing' } else { '' })
             Match        = [System.IO.Path]::GetFileName($Program)
             Layers       = [string[]] @($Layers)
             Seconds      = $(if ($Kind -ceq 'info' -and $null -ne $Target) { 5 } else { 3 })
@@ -4957,8 +4970,8 @@ function Get-RiseEventCountText {
 }
 
 # Een regel van het logboek voor een poging, kort en in ASCII (hoogstens 170 tekens, zodat het logboek bij elkaar onder zijn grens blijft). Record heeft Id, Outcome en Expect (leeg bij een
-# informatieve controle), ByDesign, Layers, Result (de tekst van de afsluitcode), Start (ok of stap:fout), Events, Rules, Static, StaticRule, Firewall, Effect, Plant en Observation. De velden:
-#   <id> <uitkomst>/<verwacht> by=<bewust toegestaan> L=<lagen> r=<afsluitcode of run> s=<start> e=<events> rule=<regel van het event> al=<statisch oordeel> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>
+# informatieve controle), AbsentReason (alleen bij absent: missing of profile), ByDesign, Layers, Result (de tekst van de afsluitcode), Start (ok of stap:fout), Events, Rules, Static, StaticRule, Firewall, Effect, Plant en Observation. De velden:
+#   <id> <uitkomst>/<verwacht> ab=<waarom absent> by=<bewust toegestaan> L=<lagen> r=<afsluitcode of run> s=<start> e=<events> rule=<regel van het event> al=<statisch oordeel> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>
 # In het logboek staat voor de regel het moment waarop de poging begon en [ATT] (zie Write-RiseLog -Level ATT -At).
 function Format-RiseAttemptLine {
     [CmdletBinding()]
@@ -4968,6 +4981,8 @@ function Format-RiseAttemptLine {
     $outcome = [string] (& $field 'Outcome')
     $expect = [string] (& $field 'Expect')
     if ($outcome) { [void] $parts.Add($outcome + '/' + $expect) }
+    $absentReason = [string] (& $field 'AbsentReason')
+    if ($absentReason) { [void] $parts.Add('ab=' + $absentReason) }
     $byDesign = [string] (& $field 'ByDesign')
     if ($byDesign) { [void] $parts.Add('by=' + $byDesign) }
     $layers = ConvertTo-RiseFlatList (& $field 'Layers')
@@ -5024,13 +5039,13 @@ function Format-RiseAcceptanceDiagnose {
 }
 
 # App Control (WDAC) als enige laag die een poging blokkeert: welke van de twee basisbeleiden dat is, 'deny' (de verbodsbasis, laag deny-base) of 'allow' (de toegestane lijst, laag allow-list).
-# Blokkeert ook een andere laag (AppLocker, het beleid voor niet-beheerders, de rechten van het besturingssysteem, de firewall, het recht of Edge), of is er geen laag van App Control, dan is het antwoord leeg.
+# Blokkeert ook een andere laag (AppLocker, het beleid voor niet-beheerders, Defender ASR, de rechten van het besturingssysteem, de firewall, het recht of Edge), of is er geen laag van App Control, dan is het antwoord leeg.
 function Get-RiseWdacGate {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Attempt)
     $layers = ConvertTo-RiseFlatList (Get-RiseAnyProperty $Attempt @('Layers'))
     $names = @($layers | ForEach-Object { [string] $_ })
-    foreach ($other in 'applocker', 'user-policy', 'os', 'firewall', 'right', 'edge') {
+    foreach ($other in 'applocker', 'user-policy', 'defender-asr', 'os', 'firewall', 'right', 'edge') {
         if ($names -ccontains $other) { return '' }
     }
     if ($names -ccontains 'deny-base') { return 'deny' }
