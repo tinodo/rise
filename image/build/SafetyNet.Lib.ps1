@@ -115,7 +115,7 @@ function Exit-VmGuard {
     $script:VmGuard = $null
 }
 
-# Een Run Command in het logboek van de bewaker zetten: de omschrijving en of de aanroep slaagde (az slaagde en het antwoord had een StdOut).
+# Een Run Command in het logboek van de bewaker zetten: de omschrijving, of de aanroep slaagde (az slaagde en het antwoord had een StdOut), wanneer ze klaar was en hoe lang ze duurde in seconden (-1: niet bekend).
 function Add-VmGuardJournal {
     [CmdletBinding()]
     param(
@@ -126,10 +126,12 @@ function Add-VmGuardJournal {
         [string] $Description,
 
         [Parameter(Mandatory)]
-        [bool] $Success
+        [bool] $Success,
+
+        [double] $Seconds = -1
     )
 
-    $Guard.Journal.Add([pscustomobject]@{ Description = $Description; Success = $Success; Time = (& $Guard.Clock) })
+    $Guard.Journal.Add([pscustomobject]@{ Description = $Description; Success = $Success; Time = (& $Guard.Clock); Seconds = $Seconds })
 }
 
 # Een markering in het logboek: alles wat erna komt, telt als 'na' die markering (bijvoorbeeld firewall-dicht en herstart).
@@ -162,6 +164,29 @@ function Get-VmGuardJournalAfter {
     }
     # De komma houdt een lege lijst een lege lijst (zonder haar zou de functie niets teruggeven en leest de aanroeper $null: 'markering niet gezet').
     return , @($Guard.Journal | Select-Object -Skip ([int] $Guard.Marks[$Mark]))
+}
+
+# De eerste Run Command van de VM die slaagde: wat het was, wanneer ze klaar was (seconden na het begin van de uitrol, op de klok van de runner) en hoe lang de aanroep duurde (DurationSeconds, -1: niet bekend).
+# $null zonder bewaker, zonder begin van de uitrol of zonder een geslaagde aanroep. Het verschil met het einde van vm-maken is de wachttijd op de VM-agent plus de aanroep zelf (StartEvidence.Lib.ps1).
+function Get-VmGuardFirstSuccess {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Guard,
+
+        [AllowNull()]
+        [object] $DeployStarted
+    )
+
+    if ($null -eq $Guard -or $DeployStarted -isnot [datetime]) { return $null }
+    $entry = @($Guard.Journal | Where-Object { $_.Success -eq $true }) | Select-Object -First 1
+    if ($null -eq $entry) { return $null }
+    $duration = [double] (Get-OptionalProperty -InputObject $entry -Name 'Seconds' -Default -1)
+    return [pscustomobject]@{
+        Description = [string] $entry.Description
+        AfterSeconds = [int] [math]::Round(($entry.Time - $DeployStarted).TotalSeconds)
+        DurationSeconds = $duration
+    }
 }
 
 # De bewaker als hij bij deze VM hoort, anders $null: een Run Command op een andere VM (of zonder test-VM) wordt niet bewaakt en niet gevolgd.

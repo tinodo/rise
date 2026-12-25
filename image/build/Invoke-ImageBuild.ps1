@@ -474,6 +474,8 @@ function New-BuildSummaryLine {
     if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'AuditVersion' -Default $false)) {
         $lines.Add("| Auditversie | **$($script:AuditVersionBanner)** |")
     }
+    # Het opstartpatroon per run direct zichtbaar (StartEvidence.Lib.ps1): hoe lang het maken van de test-VM duurde (snel of traag) en wat de tijdlijn zegt over het AppLocker-beleid in de eerste start.
+    foreach ($row in @(Get-OptionalProperty -InputObject $Facts -Name 'PatternRows' -Default @())) { $lines.Add("| $($row.Name) | $($row.Text) |") }
     $lines.Add("| Configuratie | $($Facts.Config) |")
     $lines.Add("| Bouwmethode | $(if ($method -eq 'vm') { 'vm: eigen bouw-VM met Run Command, zonder Image Builder en zonder opslagonderdeel van ons' } else { 'aib: Azure VM Image Builder' }) |")
     $lines.Add("| $(if ($method -eq 'vm') { 'Regio van de bouw-VM' } else { 'Regio van het sjabloon' }) | $($Facts.Location) |")
@@ -585,6 +587,14 @@ function New-BuildSummaryLine {
         $lines.Add('### Welke laag deed wat (applicatiecontrole, alleen lezen)')
         $lines.Add('')
         foreach ($line in $layersLines) { $lines.Add($line) }
+    }
+    # Opstart en AppLocker (StartEvidence.Lib.ps1): wat de dienstenbeheerder over AppIDSvc zei, AppLocker op schijf en in het register (alleen metadata), de vingerafdruk van de host en de opstartprestatie van Windows, alleen gelezen.
+    $startLines = @(Get-OptionalProperty -InputObject $Facts -Name 'StartLines' -Default @())
+    if ($startLines.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Opstart en AppLocker (evidentie, alleen lezen)')
+        $lines.Add('')
+        foreach ($line in $startLines) { $lines.Add($line) }
     }
     # De herstelladder van de kanarie (CanaryLadder.Lib.ps1): alleen als de kanarie op een test-VM in het hele venster nooit blokkeerde: wat de stappen deden en of de kanarie erna blokkeerde.
     $ladderLines = @(Get-OptionalProperty -InputObject $Facts -Name 'LadderLines' -Default @())
@@ -701,6 +711,8 @@ function Invoke-ImageBuildAzure {
         EndStateLines = @()
         LayersLines = @()
         LadderLines = @()
+        StartLines = @()
+        PatternRows = @()
         AuditVersion = (Test-AuditVersion -Config $config)
         Warnings = @()
         Error = ''
@@ -795,6 +807,8 @@ function Invoke-ImageBuildAzure {
             $facts.EndStateLines = @(Get-OptionalProperty -InputObject $hook -Name 'EndStateLines' -Default @())
             $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
             $facts.LadderLines = @(Get-OptionalProperty -InputObject $hook -Name 'LadderLines' -Default @())
+            $facts.StartLines = @(Get-OptionalProperty -InputObject $hook -Name 'StartLines' -Default @())
+            $facts.PatternRows = @(Get-OptionalProperty -InputObject $hook -Name 'PatternRows' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
                 # De reden staat in de fout, en dus bovenaan de samenvatting (de rij Fout): een kanarie die niet blokkeert, staat altijd eerst.
                 $reason = [string] (Get-OptionalProperty -InputObject $hook -Name 'FailureReason' -Default '')

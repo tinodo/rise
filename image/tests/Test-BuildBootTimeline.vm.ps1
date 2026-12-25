@@ -107,7 +107,7 @@ function New-TimelineRecord {
     return @{
         Calls = @()
         Failing = @()
-        FirstBoot = @{ Result = 'success'; Attempts = '1'; Started = '2026-12-25T01:50:00Z'; Finished = '2026-12-25T01:52:30Z'; BootTime = '2026-12-25T01:49:00Z'; PendingReboot = 'True'; Apply = '2026-12-25T01:52:20Z' }
+        FirstBoot = @{ Result = 'success'; Attempts = '1'; Started = '2026-12-25T01:50:00Z'; Finished = '2026-12-25T01:52:30Z'; BootTime = '2026-12-25T01:49:00Z'; PendingReboot = 'True'; Apply = '2026-12-25T01:52:20Z'; Previous = '2026-12-25T01:51:00Z' }
         AppId = @{ Status = 'Running'; StartType = 'Automatic'; DisplayName = 'Application Identity' }
         ScDriver = @('SERVICE_NAME: appid', '        TYPE               : 1  KERNEL_DRIVER', '        STATE              : 4  RUNNING', '        WIN32_EXIT_CODE    : 0  (0x0)')
         ServiceEvents = @(@{ Time = '2026-12-25T02:00:40.5000000Z'; State = 'running' }, @{ Time = '2026-12-25T01:52:00.0000000Z'; State = 'stopped' })
@@ -176,7 +176,7 @@ Invoke-ImageTest -Name 'Read-BootTimeline.ps1 deel timeline: de opstarttijd, de 
             'LAGEN begin timeline',
             'TIJD nu=2026-12-25T02:08:00Z',
             'OPSTART tijd=2026-12-25T02:00:00Z',
-            'EERSTESTART result=success poging=1 begon=2026-12-25T01:50:00Z klaar=2026-12-25T01:52:30Z opstart=2026-12-25T01:49:00Z herstart=True apply=2026-12-25T01:52:20Z',
+            'EERSTESTART result=success poging=1 begon=2026-12-25T01:50:00Z klaar=2026-12-25T01:52:30Z opstart=2026-12-25T01:49:00Z herstart=True apply=2026-12-25T01:52:20Z vorige=2026-12-25T01:51:00Z',
             'APPIDSVC status=Running starttype=Automatic',
             'DRIVER appid status=RUNNING',
             'APPIDSVC-START tijd=2026-12-25T02:00:40Z melding=running aantal=1',
@@ -252,7 +252,7 @@ Invoke-ImageTest -Name 'Read-BootTimeline.ps1 deel timeline: alle 20 gebeurtenis
     Assert-True ($run.Chars -lt 3700 -and $run.Json.ok -and -not $run.Json.limited) "de uitvoer past in een Run Command ($($run.Chars) tekens)"
 
     $masked = Invoke-Timeline -RecordInit @{ FirstBoot = @{ Result = 'success'; Attempts = '1'; Started = ('x ' + $mail); Finished = '2026-12-25T01:52:30Z'; BootTime = ''; PendingReboot = 'False'; Apply = '' } }
-    Assert-True (-not $masked.Text.Contains('jan.jansen') -and $masked.Text.Contains('begon=-') -and $masked.Text.Contains('apply=-')) 'een veld dat geen tijd is, wordt een streepje en niets lekt'
+    Assert-True (-not $masked.Text.Contains('jan.jansen') -and $masked.Text.Contains('begon=-') -and $masked.Text.Contains('apply=-') -and $masked.Text.Contains('vorige=-')) 'een veld dat geen tijd is, wordt een streepje en niets lekt (ook zonder de tijd van de stap ervoor)'
 }
 
 Invoke-ImageTest -Name 'Read-BootTimeline.ps1 deel userdata: een ruwe, gemaskeerde UserData van een 8002 en een 8004 (de nieuwste van een student), met veldnamen en zonder namen en SID''s; zonder student de nieuwste' -Action {
@@ -312,7 +312,7 @@ Invoke-ImageTest -Name 'Read-BootTimeline.ps1 met een echt first-boot.json: de u
         $RiseTimelineFirstBoot = $file
         $output = @(& $timelineScript)
         $text = $output -join "`n"
-        Assert-True ($text.Contains('EERSTESTART result=success poging=2 begon=2026-12-25T01:50:00Z klaar=2026-12-25T01:52:30Z opstart=2026-12-25T01:49:00Z herstart=False apply=2026-12-25T01:52:20Z')) "het echte bestand, met de tijd van apply-profile`n$text"
+        Assert-True ($text.Contains('EERSTESTART result=success poging=2 begon=2026-12-25T01:50:00Z klaar=2026-12-25T01:52:30Z opstart=2026-12-25T01:49:00Z herstart=False apply=2026-12-25T01:52:20Z vorige=2026-12-25T01:51:00Z')) "het echte bestand, met de tijd van apply-profile en die van de stap ervoor (het begin van apply-profile)`n$text"
         $RiseTimelineFirstBoot = Join-Path $work 'bestaat-niet.json'
         $text = (@(& $timelineScript) -join "`n")
         Assert-True ($text.Contains('EERSTESTART niet gelezen (first-boot.json bestaat niet)')) 'een bestand dat er niet is'

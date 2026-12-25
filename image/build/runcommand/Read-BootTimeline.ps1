@@ -2,7 +2,7 @@
 # (image/build/AppControlLayers.Lib.ps1 en AcceptanceRounds.Lib.ps1) draait het direct na de kanarie (de stap na de herstart) en na de late ronde van de aanvalstest, en zet de uitkomst in de sectie 'Welke laag deed wat' van de samenvatting.
 # Aanleiding: in de eerste auditbouw (2026.12.4) werden 20 van 35 pogingen toegestaan en in een latere testrun op hetzelfde image 26 geblokkeerd: handhaaft AppLocker soms niet, bijvoorbeeld vlak na het opstarten?
 # Het script verandert niets op de VM en beoordeelt niets. Twee delen ($RiseTimelinePart), elk onder ~3600 tekens (Run Command geeft er hoogstens 4096 terug):
-#   timeline  de tijden op de klok van de VM (UTC, op de seconde): de start van Windows (LastBootUpTime), first-boot.json (uitkomst, poging, begin, klaar en de tijd van de stap apply-profile), de toestand van AppIDSvc en de driver appid, wanneer
+#   timeline  de tijden op de klok van de VM (UTC, op de seconde): de start van Windows (LastBootUpTime), first-boot.json (uitkomst, poging, begin, klaar, de tijd van de stap apply-profile en die van de stap ervoor, vorige=), de toestand van AppIDSvc en de driver appid, wanneer
 #             AppIDSvc in de toestand running kwam (System, Service Control Manager 7036; zonder die melding de starttijd van het proces dat de dienst draait), ALLE gebeurtenissen 8001 (het AppLocker-beleid
 #             is toegepast) met hun tijd (de nieuwste 20 per logboek), per ID de eerste en de laatste gebeurtenis, de eerste gebeurtenis 8002 en 8004 van een SYSTEM-proces en van een studentproces (volgens
 #             TargetUser in UserData) en de tijden van de gebeurtenissen 3099 (een Code Integrity-beleid is geladen).
@@ -139,14 +139,19 @@ $script:Default['BootTime'] = {
     if ($os.Count -eq 0) { throw 'Win32_OperatingSystem gaf geen exemplaar' }
     $os[0].LastBootUpTime
 }
-# De staat van de eerste start (first-boot.json): de uitkomst, de poging, het begin, het einde en de opstarttijd waarin hij liep.
+# De staat van de eerste start (first-boot.json): de uitkomst, de poging, het begin, het einde, de opstarttijd waarin hij liep, de tijd van de stap apply-profile en de tijd van de stap ervoor (het begin van apply-profile).
 $script:Default['FirstBootFile'] = {
     param($Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'first-boot.json bestaat niet' }
     $d = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json
     $applyTime = ''
-    foreach ($step in @($d.steps)) { if ((Get-Scalar $step 'name') -eq 'apply-profile') { $applyTime = (Get-Scalar $step 'time') } }
-    @{ Result = (Get-Scalar $d 'result'); Attempts = (Get-Scalar $d 'attempts'); Started = (Get-Scalar $d 'startedTime'); Finished = (Get-Scalar $d 'finishedTime'); BootTime = (Get-Scalar $d 'bootTime'); PendingReboot = (Get-Scalar $d 'pendingReboot'); Apply = $applyTime }
+    $previousTime = ''
+    $lastTime = ''
+    foreach ($step in @($d.steps)) {
+        if ((Get-Scalar $step 'name') -eq 'apply-profile') { $applyTime = (Get-Scalar $step 'time'); $previousTime = $lastTime }
+        $lastTime = (Get-Scalar $step 'time')
+    }
+    @{ Result = (Get-Scalar $d 'result'); Attempts = (Get-Scalar $d 'attempts'); Started = (Get-Scalar $d 'startedTime'); Finished = (Get-Scalar $d 'finishedTime'); BootTime = (Get-Scalar $d 'bootTime'); PendingReboot = (Get-Scalar $d 'pendingReboot'); Apply = $applyTime; Previous = $previousTime }
 }
 $script:Default['AppId'] = {
     $service = Get-Service -Name 'appidsvc' -ErrorAction Stop
@@ -375,7 +380,7 @@ function Invoke-TimelinePart {
     $first = Get-Data -Name 'FirstBootFile' -Arguments @($firstBootFile)
     if ($first.Ok) {
         $v = $first.Value
-        Add-Line ('EERSTESTART result=' + (ConvertTo-Word (Get-Scalar $v 'Result')) + ' poging=' + (ConvertTo-Number (Get-Scalar $v 'Attempts')) + ' begon=' + (ConvertTo-StampField (Get-Scalar $v 'Started')) + ' klaar=' + (ConvertTo-StampField (Get-Scalar $v 'Finished')) + ' opstart=' + (ConvertTo-StampField (Get-Scalar $v 'BootTime')) + ' herstart=' + (ConvertTo-Word (Get-Scalar $v 'PendingReboot')) + ' apply=' + (ConvertTo-StampField (Get-Scalar $v 'Apply'))) -Max 220
+        Add-Line ('EERSTESTART result=' + (ConvertTo-Word (Get-Scalar $v 'Result')) + ' poging=' + (ConvertTo-Number (Get-Scalar $v 'Attempts')) + ' begon=' + (ConvertTo-StampField (Get-Scalar $v 'Started')) + ' klaar=' + (ConvertTo-StampField (Get-Scalar $v 'Finished')) + ' opstart=' + (ConvertTo-StampField (Get-Scalar $v 'BootTime')) + ' herstart=' + (ConvertTo-Word (Get-Scalar $v 'PendingReboot')) + ' apply=' + (ConvertTo-StampField (Get-Scalar $v 'Apply')) + ' vorige=' + (ConvertTo-StampField (Get-Scalar $v 'Previous'))) -Max 240
     }
     else { Add-Line ('EERSTESTART niet gelezen (' + $first.Error + ')') }
 

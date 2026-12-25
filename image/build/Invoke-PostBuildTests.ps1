@@ -82,6 +82,8 @@ function Invoke-TestVmCycle {
         Early = $null
         Variant = $null
         Ladder = $null
+        StartEvidence = $null
+        FirstCommand = $null
         AcceptanceStartedUtc = $null
         AppControlMode = $Mode
         AppControlPolicies = $(if ($appControlInfo.HasOverride) { "verbodsbasis $($appControlInfo.DenyBase), toegestane lijst $($appControlInfo.AllowList)" } else { '' })
@@ -305,6 +307,23 @@ function Invoke-TestVmCycle {
             $result.TimeToReadySeconds = [int] ((& $clock) - $started).TotalSeconds
         }
 
+        # De evidentie van de start (StartEvidence.Lib.ps1, runcommand\Read-StartEvidence.ps1): alleen lezen, in de auditronde direct na de kanarie, de probe en de herstart en voor de controle van het image. Ze meldt wat de dienstenbeheerder
+        # over AppIDSvc en het stuurprogramma appid zei (met de tijden), wat er op schijf en in het register van AppLocker staat (alleen metadata), de vingerafdruk van de host en de opstartprestatie van Windows: bewijs voor de vraag waarom AppLocker
+        # op sommige test-VM's niet handhaaft en op andere wel. De stap vertraagt de kanarie niet (die is al geweest), gooit nooit een fout, laat de test niet mislukken en verandert niets op de VM.
+        $result.FirstCommand = Get-VmGuardFirstSuccess -Guard $guard -DeployStarted $started
+        if ($Mode -eq 'audit') {
+            $result.Stage = 'opstart-evidentie'
+            try {
+                $result.StartEvidence = Invoke-TimedStep -Steps $steps -Name 'opstart-evidentie' -Clock $clock -Action {
+                    Invoke-StartEvidenceRead -Session $session
+                }
+            }
+            catch {
+                $warnings.Add("De evidentie van de start brak af: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)")
+            }
+            foreach ($warning in @(Get-StartEvidenceWarning -Evidence $result.StartEvidence)) { $warnings.Add($warning) }
+        }
+
         # De controle van het image (computernaam, bouwaccounts, extensies, cdrom, de resten van het vastleggen: geen map rise-* onder Users, geen
         # markering van de bouw-VM en de probe-checks captureLeftoverProfile en buildMarkerAbsent, en de XAML-pakketten van Windows: de probe-check
         # xamlFixPresent (een afwijking) en de Status van de drie pakketten (alleen gemeld, een waarschuwing als hij afwijkt). Een map van een extensie telt alleen als hij
@@ -506,6 +525,10 @@ function Invoke-TestVmCycle {
         }
     }
     finally {
+        # De eerste Run Command die slaagde, ook als de test eerder stopte (StartEvidence.Lib.ps1, het opstartpatroon).
+        if ($null -eq $result.FirstCommand -and $null -ne $guard) {
+            $result.FirstCommand = Get-VmGuardFirstSuccess -Guard $guard -DeployStarted $started
+        }
         # De VM verdwijnt zo: de bewaker hoort niet langer bij een VM die er is.
         Exit-VmGuard
         if ($created) {
@@ -541,7 +564,8 @@ function Invoke-TestVmCycle {
 # Run Commands er slaagden), OverlayLines (de sectie Overlay van de payload (experiment): alleen met postBuild.payloadOverlay na een geslaagde eerste start), VariantLines (de sectie Gehandhaafde variant (experiment):
 # alleen met postBuild.appControlVariant: de verbodsbasis gehandhaafd met een variant en een herstelknop, de 3077-lijst en de post-mortem), LayersLines (de sectie Welke laag deed wat: per poging van
 # de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen), LadderLines (de sectie Herstelladder van de kanarie: alleen als de kanarie nooit blokkeerde: wat de stappen
-# deden en of de kanarie erna blokkeerde; anders leeg) en SafetyNetLines (de sectie
+# deden en of de kanarie erna blokkeerde; anders leeg), StartLines (de sectie Opstart en AppLocker: alleen in de auditronde: de meldingen van de dienstenbeheerder over AppIDSvc met hun tijden, AppLocker op schijf en in het register, de vingerafdruk van de host
+# en de opstartprestatie van Windows, alleen gelezen), PatternRows (de rijen VM aanmaken en Opstartpatroon voor de bovenkant van de samenvatting: naam en tekst) en SafetyNetLines (de sectie
 # Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes). De regel 'Uitkomst van de tests na de build' zegt bij een geslaagde test in de modus audit 'geslaagd (auditversie)': een auditversie is nooit bruikbaar voor een examen.
 function Invoke-PostBuildTests {
     [CmdletBinding()]
@@ -584,6 +608,7 @@ function Invoke-PostBuildTests {
     $variantLines = [System.Collections.Generic.List[string]]::new()
     $layersLines = [System.Collections.Generic.List[string]]::new()
     $ladderLines = [System.Collections.Generic.List[string]]::new()
+    $startLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })$(if ($modeInfo.HasOverride) { "; per beleid: verbodsbasis $($modeInfo.DenyBase), toegestane lijst $($modeInfo.AllowList)$(if ($modeInfo.Mixed) { ' (gemengde ronde: het beleid in audit is verwacht, het gehandhaafde beleid en AppLocker tellen mee)' })" })")
     $failed = $false
@@ -614,6 +639,7 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Get-AppControlVariantSectionLine -Result $cycle)) { $variantLines.Add($line) }
             foreach ($line in @(Get-LayersSectionLine -Result $cycle)) { $layersLines.Add($line) }
             foreach ($line in @(Get-CanaryLadderSectionLine -Result $cycle)) { $ladderLines.Add($line) }
+            foreach ($line in @(Get-StartEvidenceSectionLine -Result $cycle)) { $startLines.Add($line) }
         }
     }
     catch {
@@ -633,5 +659,5 @@ function Invoke-PostBuildTests {
     if ($failed) { $reasons.Add($beforeText) }
     $vmReason = Get-PostBuildFailureReason -Results @($results)
     if ($vmReason) { $reasons.Add($vmReason) }
-    return [pscustomobject]@{ Passed = $passed; FailureReason = ($reasons -join ' '); TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); LayersLines = @($layersLines); LadderLines = @($ladderLines) }
+    return [pscustomobject]@{ Passed = $passed; FailureReason = ($reasons -join ' '); TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); LayersLines = @($layersLines); LadderLines = @($ladderLines); StartLines = @($startLines); PatternRows = @(Get-StartPatternRow -Results @($results)) }
 }
