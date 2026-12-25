@@ -130,7 +130,7 @@ Invoke-ImageTest -Name 'Configuratie: bij buildMethod vm is network niet nodig, 
     $default.PSObject.Properties.Remove('buildMethod')
     Assert-True (Test-AgainstSchema ($default | ConvertTo-Json -Depth 20) 'image-config.schema.json') 'zonder buildMethod geldt vm en is network niet nodig'
 
-    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
+    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw
         Assert-True (Test-AgainstSchema $json 'image-config.schema.json') "de configuratie $name voldoet aan het schema"
     }
@@ -146,11 +146,11 @@ Invoke-ImageTest -Name 'Configuratie: buildVm.continueAfterStepFailure is een bo
     Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een tekst is geen boolean'
     $config.buildVm.continueAfterStepFailure = 1
     Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een getal ook niet'
-    foreach ($name in 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-control.json', 'rise-test.json', 'rise-test-aib.json') {
+    foreach ($name in 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-control.json', 'rise-test.json', 'rise-test-aib.json') {
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
         $value = $null
         if ($null -ne $json.buildVm.PSObject.Properties['continueAfterStepFailure']) { $value = $json.buildVm.continueAfterStepFailure }
-        Assert-Equal ($name -in 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-control.json') ($value -eq $true) "continueAfterStepFailure in $name"
+        Assert-Equal ($name -in 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-control.json') ($value -eq $true) "continueAfterStepFailure in $name"
     }
 }
 
@@ -163,7 +163,7 @@ Invoke-ImageTest -Name 'Configuratie: postBuild.payloadOverlay is een boolean en
     Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een tekst is geen boolean'
     $config.postBuild.payloadOverlay = 1
     Assert-True (-not (Test-AgainstSchema ($config | ConvertTo-Json -Depth 20) 'image-config.schema.json')) 'een getal ook niet'
-    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
+    foreach ($name in 'rise-test.json', 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-smoke-test.json', 'rise-smoke-control.json', 'rise-test-aib.json') {
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
         Assert-True ($null -eq $json.postBuild.PSObject.Properties['payloadOverlay'] -or $json.postBuild.payloadOverlay -ne $true) "payloadOverlay staat niet aan in $name"
     }
@@ -189,10 +189,19 @@ Invoke-ImageTest -Name 'Configuratie: postBuild.safetyNetMinutes is een geheel g
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
         Assert-True ($null -eq $json.postBuild.PSObject.Properties['safetyNetMinutes']) "het veiligheidsnet staat niet aan in $name"
     }
-    foreach ($name in 'rise-smoke.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json') {
+    foreach ($name in 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-smoke-test.json', 'rise-smoke-test-overlay.json') {
         $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$name") -Raw | ConvertFrom-Json
         Assert-Equal 12 ([int] $json.postBuild.safetyNetMinutes) "het veiligheidsnet staat op 12 minuten in $name"
     }
+}
+
+Invoke-ImageTest -Name 'Configuratie: rise-smoke-deny.json bouwt een auditversie met alleen de verbodsbasis gehandhaafd en zet in het testprofiel alleen het vergrootglas aan' -Action {
+    $json = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'config\rise-smoke-deny.json') -Raw | ConvertFrom-Json
+    Assert-Equal 'audit' $json.appControl.mode 'mode is audit: de toegestane lijst staat in audit'
+    Assert-Equal 'enforced' $json.appControl.denyBase 'de verbodsbasis wordt gehandhaafd'
+    Assert-True ($null -eq $json.appControl.PSObject.Properties['allowList']) 'de toegestane lijst volgt mode'
+    Assert-Equal 'magnifier,narrator,osk' (@($json.accessibility.allowed) -join ',') 'het plafond laat de drie hulpmiddelen toe'
+    Assert-Equal 'magnifier' (@($json.postBuild.accessibility) -join ',') 'het testprofiel zet alleen het vergrootglas aan, zodat osk en narrator geblokkeerd blijven'
 }
 
 Invoke-ImageTest -Name 'Configuratie: buildVm.sysprepTimeoutMinutes (2 tot 50) en buildVm.sysprepLab (strategieen, control, timeoutMinutes) volgen het schema' -Action {
