@@ -154,6 +154,8 @@ jobs:
     # success() && !cancelled() op de stappen. Runs 51736681836 en 51741020920: de proefstap liep 9,5 en 6,3 minuten na de
     # annulering door tot hij klaar was en ruimde zelf op. Daarom heeft deze job geen always(). De controles zonder Azure
     # moeten geslaagd zijn: dat volgt uit needs en de impliciete success().
+    # Gemeten zonder always() (run 51745280430): de proefstap stopte 12 s na de annulering, de opruiming duurde 268 s en
+    # slaagde, GitHub beeindigde de job na 5 min 2 s. De marge is klein, en de log van de job blijft na een annulering weg.
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: windows-latest
     # Opzetten (ongeveer 5 minuten), de proefstap (65) en de opruimstap (25) passen er met ruimte in.
