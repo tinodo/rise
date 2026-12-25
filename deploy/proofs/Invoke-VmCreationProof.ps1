@@ -79,6 +79,12 @@ With AVD on a RISE image that runs the allow list of App Control in audit mode: 
 AVD components from one host and let image/tools/Get-AppControlAuditSigners.ps1 turn them into candidate signers for the
 allow list of the image. The result is a part of the summary; a problem here is a note, never a reason to fail.
 
+.PARAMETER RestartGate
+With AVD: healthy (the default) lets the proof wait before the restart until the AVD service lists the check of the URLs of the
+agent as succeeded, or until 150 seconds have passed, at most four minutes. A restart that arrives while that first check runs
+cancels it (error 1223, measured), and the service keeps that failed result for more than ten minutes. none restarts at once
+after the registration, as the proof did before.
+
 .PARAMETER CleanupOnly
 Deletes the groups of this run and the expired groups of earlier proofs, and nothing else. A group
 with AVD objects is taken down in order first (token, workspace, application group, host pool).
@@ -120,6 +126,10 @@ param(
 
     [Parameter(ParameterSetName = 'Run')]
     [switch] $CiSigners,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidateSet('healthy', 'none')]
+    [string] $RestartGate = 'healthy',
 
     [Parameter(Mandatory, ParameterSetName = 'Cleanup')]
     [switch] $CleanupOnly
@@ -487,6 +497,7 @@ try {
             -GroupsToDelete $groupsToDelete `
             -RiseProfileId $riseProfileId `
             -AgentInstall $agentInstallMode `
+            -RestartGate $RestartGate `
             -CollectCiSigners:$CiSigners
         $state.Avd = $avdOutcome
         $avdPassed = [bool] $avdOutcome.Passed

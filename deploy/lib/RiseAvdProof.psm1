@@ -103,6 +103,7 @@ function New-ProofAvdState {
         EgressStartedUtc = $null
         RiseProfileId = ''
         AgentInstall = 'script'
+        RestartGate = 'none'
         CiSigners = $null
         Notes = [System.Collections.Generic.List[string]]::new()
     }
@@ -385,6 +386,8 @@ function Get-ProofAvdHostStates {
                 UpdateState = ''
                 Heartbeat = $null
                 StatusTimestamp = $null
+                Checks = ''
+                UrlsCheckOk = $false
                 AllowNewSession = $null
                 Id = ''
             }
@@ -450,6 +453,18 @@ function Get-ProofAvdHostStates {
             $reported = $reportedAt.UtcDateTime
         }
         $status = [string] (Get-ProofValue -InputObject $properties -Name 'status' -Default '-')
+        # Every check that the AVD service lists, with its result (ok, fail or unk), and whether the check of the URLs succeeded.
+        $checkList = @(
+            foreach ($check in @(Get-ProofValue -InputObject $properties -Name 'sessionHostHealthCheckResults' -Default @())) {
+                $checkName = [string] (Get-ProofValue -InputObject $check -Name 'healthCheckName' -Default '')
+                if ($checkName -notmatch '^[A-Za-z0-9]{3,60}$') {
+                    continue
+                }
+                $checkResult = [string] (Get-ProofValue -InputObject $check -Name 'healthCheckResult' -Default '')
+                $short = $(switch ($checkResult) { 'HealthCheckSucceeded' { 'ok' } 'HealthCheckFailed' { 'fail' } default { 'unk' } })
+                "$checkName=$short"
+            }
+        ) | Select-Object -First 14
         $agentVersion = [string] (Get-ProofValue -InputObject $properties -Name 'agentVersion' -Default '')
         $updateState = [string] (Get-ProofValue -InputObject $properties -Name 'updateState' -Default '')
         [pscustomobject]@{
@@ -463,6 +478,8 @@ function Get-ProofAvdHostStates {
             UpdateState = $(if ($updateState -match '^[A-Za-z]{3,30}$') { $updateState } else { '' })
             Heartbeat = $heartbeat
             StatusTimestamp = $reported
+            Checks = ($checkList -join ',')
+            UrlsCheckOk = (@($checkList | Where-Object { $_ -ceq 'UrlsAccessibleCheck=ok' }).Count -gt 0)
             AllowNewSession = Get-ProofValue -InputObject $properties -Name 'allowNewSession'
             Id = [string] (Get-ProofValue -InputObject $match -Name 'id' -Default '')
         }
@@ -492,6 +509,27 @@ function Get-ProofAvdServiceHosts {
             } |
             Select-Object -Unique -First 4
     )
+}
+
+function Test-ProofAvdRestartGateSettled {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $HostState,
+
+        [Parameter(Mandatory)]
+        [double] $WaitedSeconds,
+
+        [Parameter(Mandatory)]
+        [double] $MinimumSeconds
+    )
+
+    # Is a host calm enough to be restarted? It must be Available without a failed check, and the AVD service must list the
+    # check of the URLs as succeeded; if the service never lists a check that succeeded, the minimum wait has to pass instead.
+    if (-not [bool] $HostState.Found -or $HostState.Status -ne 'Available' -or @($HostState.FailedChecks).Count -gt 0) {
+        return $false
+    }
+    return ([bool] $HostState.UrlsCheckOk -or $WaitedSeconds -ge $MinimumSeconds)
 }
 
 function Wait-ProofAvdCondition {
@@ -1728,6 +1766,12 @@ function Invoke-ProofAvd {
         # that runs the allow list in audit mode) and let the tool of the image turn them into candidate signers.
         [switch] $CollectCiSigners,
 
+        # healthy: before the restart, wait until the AVD service lists the check of the URLs of the agent as succeeded (the first
+        # check of the agent that a restart can cancel: measured, error 1223), or until 150 seconds have passed, and at most four
+        # minutes. none: restart at once, as the proof did before.
+        [ValidateSet('healthy', 'none')]
+        [string] $RestartGate = 'healthy',
+
         [ValidateRange(1, 60)]
         [int] $CiMaxChunks = 40,
 
@@ -1741,6 +1785,7 @@ function Invoke-ProofAvd {
     $state = New-ProofAvdState -Requested $HostCount -Region $AvdRegion -ApiVersion $api
     $state.RiseProfileId = $RiseProfileId
     $state.AgentInstall = $AgentInstall
+    $state.RestartGate = $RestartGate
     $poolId = "/subscriptions/$SubscriptionId/resourceGroups/$($names.ResourceGroup)" +
         "/providers/Microsoft.DesktopVirtualization/hostPools/$($names.HostPool)"
     $hosts = [System.Collections.Generic.List[object]]::new()
@@ -1809,6 +1854,9 @@ function Invoke-ProofAvd {
                 LockdownProblem = ''
                 Timeline = [System.Collections.Generic.List[string]]::new()
                 TimelineKey = ''
+                GateSeconds = $null
+                GateCheck = $false
+                Checks = ''
                 AgentEvents = $null
                 AppLocker = $null
                 Recovery = $null
@@ -2182,6 +2230,50 @@ function Invoke-ProofAvd {
         $tokenRevoked = $revoke.Success
         $token = $null
         $state.TokenRevoked = $tokenRevoked
+
+        # 7b. The restart waits for the first health check of the agent. A restart that arrives while that check runs cancels it
+        # (error 1223, measured on hosts that were created fast), and the AVD service keeps that failed result for more than ten
+        # minutes. Until the service lists the check of the URLs as succeeded, or 150 seconds have passed, the hosts are left alone.
+        $gateHosts = @($hosts | Where-Object { $_.Stage -eq 'registered' })
+        if ($RestartGate -ne 'none' -and $gateHosts.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+            $phaseStart = [datetime]::UtcNow
+            $gateStart = [datetime]::UtcNow
+            $gateMinimum = 150 * $BudgetScale
+            [void] (Wait-ProofAvdCondition `
+                -TimeoutMinutes (4 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
+                -Condition {
+                    $list = Invoke-ProofAvdRest `
+                        -Method get -ResourceId "$poolId/sessionHosts" -ApiVersion $api `
+                        -SubscriptionId $SubscriptionId -Attempts 1
+                    if (-not $list.Success) {
+                        return $false
+                    }
+                    $found = @(Get-ProofAvdHostStates `
+                        -SessionHosts @(Get-ProofValue -InputObject $list.Data -Name 'value' -Default @()) -Hosts $gateHosts)
+                    $waited = ([datetime]::UtcNow - $gateStart).TotalSeconds
+                    foreach ($item in $gateHosts) {
+                        if ($null -ne $item.GateSeconds) {
+                            continue
+                        }
+                        $current = @($found | Where-Object { $_.ComputerName -eq $item.ComputerName })[0]
+                        if (-not $current.Found) {
+                            continue
+                        }
+                        $item.Checks = $current.Checks
+                        if (Test-ProofAvdRestartGateSettled -HostState $current -WaitedSeconds $waited -MinimumSeconds $gateMinimum) {
+                            $item.GateSeconds = $waited
+                            $item.GateCheck = [bool] $current.UrlsCheckOk
+                        }
+                    }
+                    return (@($gateHosts | Where-Object { $null -eq $_.GateSeconds }).Count -eq 0)
+                })
+            foreach ($item in @($gateHosts | Where-Object { $null -eq $_.GateSeconds })) {
+                $state.Notes.Add("Bij $($item.ComputerName) was er na het wachten voor de herstart geen rustige, gezonde staat: de herstart gaat toch door.")
+            }
+            $state.Phases['wachten'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+            Write-ProofAvdLog ("AVD: herstartpoort: {0} van {1} host(s) waren rustig na {2} s; de herstart gaat door." -f
+                @($gateHosts | Where-Object { $null -ne $_.GateSeconds }).Count, $gateHosts.Count, [math]::Round($state.Phases['wachten']))
+        }
 
         # 8. A restart. Three things must hold, in this order: the restart operation ends (az vm restart
         # waits for it); the VM says from the inside that it booted after our request (a Run Command reads
@@ -2634,6 +2726,7 @@ Export-ModuleMember -Function @(
     'Select-ProofAvdHosts',
     'Stop-ProofAvdHostsAtDeadline',
     'Test-ProofAvdSessionHostMatch',
+    'Test-ProofAvdRestartGateSettled',
     'Get-ProofAvdUnmatchedCount',
     'Get-ProofAvdVmView',
     'ConvertFrom-ProofAvdBootTime',
