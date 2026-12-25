@@ -586,6 +586,14 @@ function New-BuildSummaryLine {
         $lines.Add('')
         foreach ($line in $layersLines) { $lines.Add($line) }
     }
+    # De herstelladder van de kanarie (CanaryLadder.Lib.ps1): alleen als de kanarie op een test-VM in het hele venster nooit blokkeerde: wat de stappen deden en of de kanarie erna blokkeerde.
+    $ladderLines = @(Get-OptionalProperty -InputObject $Facts -Name 'LadderLines' -Default @())
+    if ($ladderLines.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Herstelladder van de kanarie')
+        $lines.Add('')
+        foreach ($line in $ladderLines) { $lines.Add($line) }
+    }
     # De diagnose van een eerste start die niet klaar kwam (FirstBootDiagnose.Lib.ps1): per test-VM een korte regel of de volledige diagnose.
     $diagnoseLines = @(Get-OptionalProperty -InputObject $Facts -Name 'DiagnoseLines' -Default @())
     if ($diagnoseLines.Count -gt 0) {
@@ -692,6 +700,7 @@ function Invoke-ImageBuildAzure {
         FirewallLines = @()
         EndStateLines = @()
         LayersLines = @()
+        LadderLines = @()
         AuditVersion = (Test-AuditVersion -Config $config)
         Warnings = @()
         Error = ''
@@ -785,6 +794,7 @@ function Invoke-ImageBuildAzure {
             $facts.FirewallLines = @(Get-OptionalProperty -InputObject $hook -Name 'FirewallLines' -Default @())
             $facts.EndStateLines = @(Get-OptionalProperty -InputObject $hook -Name 'EndStateLines' -Default @())
             $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
+            $facts.LadderLines = @(Get-OptionalProperty -InputObject $hook -Name 'LadderLines' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
                 throw 'De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.'
             }

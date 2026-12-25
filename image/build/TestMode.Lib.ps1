@@ -126,6 +126,7 @@ function Invoke-ImageTestExisting {
         FirewallLines = @()
         EndStateLines = @()
         LayersLines = @()
+        LadderLines = @()
         OverlayLines = @()
         VariantLines = @()
         AppControlVariant = $false
@@ -200,6 +201,7 @@ function Invoke-ImageTestExisting {
         $facts.FirewallLines = @(Get-OptionalProperty -InputObject $hook -Name 'FirewallLines' -Default @())
         $facts.EndStateLines = @(Get-OptionalProperty -InputObject $hook -Name 'EndStateLines' -Default @())
         $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
+        $facts.LadderLines = @(Get-OptionalProperty -InputObject $hook -Name 'LadderLines' -Default @())
         $facts.OverlayLines = @(Get-OptionalProperty -InputObject $hook -Name 'OverlayLines' -Default @())
         $facts.VariantLines = @(Get-OptionalProperty -InputObject $hook -Name 'VariantLines' -Default @())
         $hookResults = @(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @())
@@ -325,6 +327,12 @@ function New-TestModeSummaryLine {
         $lines.Add('### Welke laag deed wat (applicatiecontrole, alleen lezen)')
         $lines.Add('')
         foreach ($line in @($Facts.LayersLines)) { $lines.Add($line) }
+    }
+    if (@(Get-OptionalProperty -InputObject $Facts -Name 'LadderLines' -Default @()).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Herstelladder van de kanarie')
+        $lines.Add('')
+        foreach ($line in @($Facts.LadderLines)) { $lines.Add($line) }
     }
     if (@($Facts.DiagnoseLines).Count -gt 0) {
         $lines.Add('')

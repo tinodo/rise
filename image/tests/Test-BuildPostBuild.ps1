@@ -226,6 +226,20 @@ function New-LayersFakeText {
     return (@("LAGEN begin $Part", ('RISE-LAYERS ' + $json)) -join "`n")
 }
 
+# De uitvoer van Run-CanaryLadder.ps1 zoals de VM hem geeft, per deel (zonder echte metingen).
+function New-LadderFakeText {
+    param([string] $Part)
+    $json = switch ($Part) {
+        'service' { '{"ok":true,"part":"service","boot":1,"services":2,"events":3,"limited":false}' }
+        'policy' { '{"ok":true,"part":"policy","keys":2,"files":2,"effective":5,"limited":false}' }
+        'grouppolicy' { '{"ok":true,"part":"grouppolicy","entries":13,"srpv2":6,"edge":6,"gptVersion":65537,"extensions":4,"limited":false}' }
+        'appidsvc' { '{"ok":true,"part":"appidsvc","stopExit":5,"startExit":1056,"stopped":false,"running":true,"pidBefore":1234,"pidAfter":1234,"reloads":0,"limited":false}' }
+        'gpupdate' { '{"ok":true,"part":"gpupdate","exit":0,"seconds":12,"reloads":1,"limited":false}' }
+        default { ('{"ok":true,"part":"' + $Part + '","limited":false}') }
+    }
+    return (@("LADDER begin $Part", "REGEL van het deel $Part", ('RISE-LADDER ' + $json)) -join "`n")
+}
+
 # Een stateful nep van Azure voor een test-VM. De opties staan in $script:VmFake.Options.
 function Set-FakeAz {
     param([Parameter(Mandatory)] [hashtable] $Options)
@@ -283,6 +297,7 @@ function Set-FakeAz {
         LayersReads = 0
         LayersParts = [System.Collections.Generic.List[string]]::new()
         CanaryRuns = 0
+        LadderParts = [System.Collections.Generic.List[string]]::new()
         ReplicationCalls = 0
         AgentPolls = 0
         ProbeIndex = 0
@@ -460,6 +475,12 @@ function Invoke-VmFakeCommand {
                     return New-RunCommandAnswer -StdOut $canaryOption
                 }
                 return New-RunCommandAnswer -StdOut ('De kanarie draaide niet: module-missing: RiseLaunch.psm1 ontbreekt' + "`n" + 'RISE-CANARY {"ok":false,"action":"canary","reason":"module-missing","detail":"C:\\RISE\\bin\\lib\\RiseLaunch.psm1 ontbreekt op de VM"}')
+            }
+            if ($text -match '(?m)^# Run-CanaryLadder\.ps1 - ') {
+                # De echte uitvoer van het script is getest in Test-BuildLadderScript.vm.ps1 en Test-BuildLadder.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm.
+                $ladderPart = [regex]::Match($text, "(?m)^\`$RiseLadderPart = '([a-z]+)'").Groups[1].Value
+                $fake.LadderParts.Add($ladderPart)
+                return New-RunCommandAnswer -StdOut (New-LadderFakeText -Part $ladderPart)
             }
             if ($text -match '(?m)^# Read-BootTimeline\.ps1 - ') {
                 $fake.LayersReads++
@@ -1753,6 +1774,7 @@ try {
         Assert-True ($text.Contains("Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): 10 van 10 delen gelezen; zie de sectie 'Welke laag deed wat' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
         Assert-Equal 'timeline,timeline,userdata,acceptance,state,events-exe,events-script,events-rules,wdac,defender,acceptance-log' ($script:VmFake.LayersParts -join ',') 'de momentopname na de kanarie, dan de tien delen na de aanvalstest, het logboek als laatste'
         Assert-Equal 1 $script:VmFake.CanaryRuns 'in de auditronde draait de kanarie een keer'
+        Assert-True (@($result.LadderLines).Count -eq 0 -and $script:VmFake.LadderParts.Count -eq 0 -and $text -notmatch 'erstelladder' -and @($result.Results[0].Steps | Where-Object { $_.Name -eq 'herstelladder' }).Count -eq 0) 'een kanarie die niet draaide laat de herstelladder achterwege: niets op de VM, geen sectie en geen stap in de lijst'
         Assert-True ($text.Contains('Kanarie (hoe snel na het opstarten handhaaft AppLocker, direct nadat de VM-agent na de herstart weer antwoordde): niet gelukt: de kanarie draaide niet op de VM: C:\RISE\bin\lib\RiseLaunch.psm1 ontbreekt op de VM')) 'de regel van de test-VM over de kanarie: een image zonder launcher is NIET gemeten, geen mislukte test'
         Assert-True (@($result.Results[0].Warnings | Where-Object { $_ -match 'De kanarie \(hoe snel na het opstarten handhaaft AppLocker\) is niet gelukt' -and $_ -match 'NIET gemeten' }).Count -eq 1) 'en een waarschuwing, geen fout'
         $layersIndex = -1; $acceptanceRunIndex = -1; $endStateIndex = -1
@@ -1793,6 +1815,44 @@ try {
         Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'
         $artifacts = @(Get-ChildItem -LiteralPath $context.WorkDirectory -Recurse -File | Where-Object { $_.FullName -match 'evidence' })
         Assert-Equal 'codeintegrity-events.xml,signers.json' (@($artifacts | ForEach-Object { $_.Name } | Sort-Object) -join ',') 'twee bestanden, in de werkmap: het bewijs en de lijst van de ondertekenaars (de workflow uploadt niets)'
+    }
+
+    Invoke-ImageTest -Name 'Audit: een kanarie die nooit blokkeerde start de herstelladder: de staat direct na de kanarie, de stappen aan het einde (na de aanvalstest, de lagen en de eindstand) en de uitkomst van de test verandert niet' -Action {
+        $never = 'Kanarie: limit na 29 pogingen' + "`n" + 'RISE-CANARY {"ok":true,"action":"canary","enforced":false,"stop":"limit","attempts":29,"failed":0,"first":42,"last":762,"blockedAt":-1,"blockedApply":-1,"minutes":12,"seconds":720,"cleanup":true,"lines":0,"length":0,"sha256":"' + ('ab' * 32) + '","clipped":false}'
+        $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
+        Set-FakeAz -Options @{
+            Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $false; Reasons = @('reboot-pending') })
+            ProbesAfterRestart = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') })
+            Acceptance = @{ Pass = $false; Unexpected = @('cmd') }
+            Evidence = $fixture
+            Canary = $never
+        }
+        $context = New-HookContext -Name 's7l' -NoAppControl
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        $text = $result.Lines -join "`n"
+        Assert-True $result.Passed 'de herstelladder laat de test niet mislukken en verandert de uitkomst niet: de auditronde slaagt zoals zonder ladder'
+        Assert-Equal 'service,policy,grouppolicy,appidsvc,gpupdate' ($script:VmFake.LadderParts -join ',') 'de delen van de ladder: de staat (service, policy, grouppolicy) direct na de kanarie, dan de dienst en gpupdate'
+        Assert-Equal 5 $script:VmFake.CanaryRuns 'de kanarie van het venster en vier korte kanaries (een na elke stap)'
+        Assert-Equal 2 $script:VmFake.Restarts 'de herstart voor de eerste start en de herstart van stap 4'
+        $stateIndex = -1; $actionIndex = -1; $acceptanceIndex = -1; $endStateIndex = -1; $layersIndex = -1
+        for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
+            $item = $script:VmFake.ScriptTexts[$i]
+            if ($item -match "(?m)^\`$RiseLadderPart = 'service'" -and $stateIndex -lt 0) { $stateIndex = $i }
+            if ($item -match "(?m)^\`$RiseLadderPart = 'appidsvc'" -and $actionIndex -lt 0) { $actionIndex = $i }
+            if ($item -match '(?m)^# Run-Acceptance\.ps1 - ') { $acceptanceIndex = $i }
+            if ($item -match '(?m)^# Read-AppControlLayers\.ps1 - ') { $layersIndex = $i }
+            if ($item -match '(?m)^# Read-EndState\.ps1 - ') { $endStateIndex = $i }
+        }
+        Assert-True ($stateIndex -ge 0 -and $stateIndex -lt $acceptanceIndex) 'de staat (alleen lezen) wordt direct na de kanarie gelezen, voor de aanvalstest'
+        Assert-True ($actionIndex -gt $acceptanceIndex -and $actionIndex -gt $layersIndex -and $actionIndex -gt $endStateIndex) 'de stappen die iets veranderen draaien na de late ronde van de aanvalstest, de lagen en de eindstand'
+        Assert-True ($text.Contains("Herstelladder van de kanarie (alleen omdat de kanarie nooit blokkeerde): geen enkele stap herstelde de handhaving: de kanarie werd na elke stap (ook na de herstart van de VM) niet geblokkeerd; zie de sectie 'Herstelladder van de kanarie' hieronder.")) 'de regel van de test-VM'
+        $section = (@($result.LadderLines) -join "`n")
+        Assert-True ($section.Contains('#### Test-VM 1 (gallery ') -and $section.Contains('| Stap | Wat is uitgevoerd |') -and $section.Contains('az vm restart: gelukt; VM-agent Ready: ja') -and $section.Contains('REGEL van het deel service') -and $section.Contains('REGEL van het deel gpupdate')) 'de sectie van de ladder staat in de uitkomst van de hook'
+        Assert-True (@($result.Results[0].Warnings | Where-Object { $_ -match 'Herstelladder van de kanarie \(AppLocker handhaafde op deze test-VM in de kanarie niet\): geen enkele stap herstelde de handhaving' }).Count -eq 1) 'een waarschuwing, geen fout'
+        Assert-True ($text -match 'Duur per stap: .* eindstand .* herstelladder ') 'de herstelladder is een eigen stap in de duur per stap, na de eindstand'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is daarna verwijderd'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text + "`n" + $section) -Where 'het log en de samenvatting'
     }
 
     Invoke-ImageTest -Name 'Audit: met de tool voor de ondertekenaars komen er alleen aantallen in de samenvatting en staat de lijst in de werkmap' -Action {

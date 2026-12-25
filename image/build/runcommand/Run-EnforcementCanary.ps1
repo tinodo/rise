@@ -15,11 +15,14 @@
 # "lines":14,"length":N,"sha256":"<64 hexadecimale tekens>","clipped":false}, of RISE-CANARY {"ok":false,"action":"canary","reason":"<code>","detail":"<korte tekst>"} met als reden language-mode, module-missing,
 # module-not-loaded, launcher-unavailable, user-failed, write-failed of hash-failed. Seconden die niet te bepalen zijn staan als -1. De pipeline haalt het bestand in stukken van 3000 tekens op met een controlesom.
 # De launcher heeft de taalmodus FullLanguage nodig (Add-Type): onder een gehandhaafde applicatiecontrole (Constrained Language Mode) meldt het script language-mode of launcher-unavailable en meet het niets.
-# De tests zetten $RiseCanaryProviders (een hashtable met scriptblokken per bron) en $RiseCanaryMinutes, $RiseCanaryInterval, $RiseCanaryJitter, $RiseCanaryModule, $RiseCanaryFirstBoot, $RiseCanaryResult en $RiseCanaryPolicyFile.
+# De pipeline kan het venster ook in seconden geven ($RiseCanarySeconds, bijvoorbeeld 90 met $RiseCanaryInterval = 15 en $RiseCanaryJitter = 0): de korte kanaries van de herstelladder (image/build/CanaryLadder.Lib.ps1). De kopregel heeft dan
+# seconds (het venster in seconden); zonder $RiseCanarySeconds is dat minutes maal 60.
+# De tests zetten $RiseCanaryProviders (een hashtable met scriptblokken per bron) en $RiseCanaryMinutes, $RiseCanarySeconds, $RiseCanaryInterval, $RiseCanaryJitter, $RiseCanaryModule, $RiseCanaryFirstBoot, $RiseCanaryResult en $RiseCanaryPolicyFile.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
 $minutes = 12
+$windowSeconds = 0
 $interval = 20
 $jitter = 10
 $modulePath = 'C:\RISE\bin\lib\RiseLaunch.psm1'
@@ -31,6 +34,7 @@ $maxFailures = 3
 $exitWaitSeconds = 15
 $override = @{}
 if (Test-Path variable:RiseCanaryMinutes) { $minutes = [int] $RiseCanaryMinutes }
+if (Test-Path variable:RiseCanarySeconds) { $windowSeconds = [int] $RiseCanarySeconds }
 if (Test-Path variable:RiseCanaryInterval) { $interval = [int] $RiseCanaryInterval }
 if (Test-Path variable:RiseCanaryJitter) { $jitter = [int] $RiseCanaryJitter }
 if (Test-Path variable:RiseCanaryModule) { $modulePath = [string] $RiseCanaryModule }
@@ -390,6 +394,7 @@ $report += ('INFO statisch oordeel van Test-AppLockerPolicy voor cmd.exe en de s
 
 $begin = Get-Now
 $limit = $minutes * 60
+if ($windowSeconds -gt 0) { $limit = $windowSeconds }
 $attempts = 0
 $failed = 0
 $consecutive = 0
@@ -503,5 +508,5 @@ if ($blockedAt -ge 0 -or $stop -eq 'blocked') { $enforcedWord = 'true' }
 $cleanupJson = 'true'
 if (-not $cleanup.Ok) { $cleanupJson = 'false' }
 Write-Output ('Kanarie: ' + $stop + ' na ' + $attempts + ' pogingen; AppLocker blokkeerde ' + $(if ($enforcedWord -eq 'true') { ('na ' + $blockedAt + ' s sinds het opstarten') } else { 'niet' }))
-Write-Header ('{"ok":true,"action":"canary","enforced":' + $enforcedWord + ',"stop":"' + $stop + '","attempts":' + $attempts + ',"failed":' + $failed + ',"first":' + $firstAt + ',"last":' + $lastAt + ',"blockedAt":' + $blockedAt + ',"blockedApply":' + $blockedApply + ',"minutes":' + $minutes + ',"cleanup":' + $cleanupJson + ',"lines":' + @($all).Count + ',"length":' + $text.Length + ',"sha256":"' + $sha + '","clipped":' + $clipped + '}')
+Write-Header ('{"ok":true,"action":"canary","enforced":' + $enforcedWord + ',"stop":"' + $stop + '","attempts":' + $attempts + ',"failed":' + $failed + ',"first":' + $firstAt + ',"last":' + $lastAt + ',"blockedAt":' + $blockedAt + ',"blockedApply":' + $blockedApply + ',"minutes":' + $minutes + ',"seconds":' + $limit + ',"cleanup":' + $cleanupJson + ',"lines":' + @($all).Count + ',"length":' + $text.Length + ',"sha256":"' + $sha + '","clipped":' + $clipped + '}')
 exit 0
