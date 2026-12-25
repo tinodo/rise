@@ -990,6 +990,8 @@ function ConvertFrom-ProofAvdAgentEvents {
         'ci-block' = 'Code Integrity, geblokkeerd (gebeurtenis 3077)'
     }
     $header = ''
+    $urlCount = $null
+    $urlTimes = [System.Collections.Generic.List[string]]::new()
     $rows = [System.Collections.Generic.List[string]]::new()
     foreach ($line in @(([string] $Output) -split "`r?`n")) {
         if ($rows.Count -ge 40) {
@@ -1017,6 +1019,25 @@ function ConvertFrom-ProofAvdAgentEvents {
         elseif ($text -match '^n (?<name>applocker-exe|applocker-msi|ci-block) (?<count>-?[0-9]{1,5})$') {
             $rows.Add("$($counters[$Matches['name']]): $(if ([int] $Matches['count'] -lt 0) { 'het logboek was niet te lezen' } else { $Matches['count'] })")
         }
+        elseif ($text -match '^u (?<count>-?[0-9]{1,4})$') {
+            $urlCount = [int] $Matches['count']
+        }
+        elseif ($text -match '^v (?<seconds>-?[0-9]{1,7})$') {
+            if ($urlTimes.Count -lt 12) {
+                $urlTimes.Add("$(Format-ProofAvdSigned -Seconds ([double] $Matches['seconds'])) s")
+            }
+        }
+    }
+    if ($null -ne $urlCount) {
+        $rows.Add($(if ($urlCount -lt 0) {
+            'gebeurtenis 3701 van de agent (de bereikbare adressen) in de hele geschiedenis van het logboek: het logboek was niet te lezen'
+        }
+        elseif ($urlCount -eq 0) {
+            'gebeurtenis 3701 van de agent (de bereikbare adressen) in de hele geschiedenis van het logboek: 0x'
+        }
+        else {
+            "gebeurtenis 3701 van de agent (de bereikbare adressen) in de hele geschiedenis van het logboek: ${urlCount}x, op " + ($urlTimes -join ', ') + ' ten opzichte van het opstarten'
+        }))
     }
     return [pscustomobject]@{ Header = $header; Rows = @($rows) }
 }
@@ -1176,6 +1197,7 @@ function Wait-ProofAvdHeartbeat {
                 if ($current.Found -and
                     -not $seen.ContainsKey($current.ComputerName) -and
                     $current.Status -eq 'Available' -and
+                    $current.FailedChecks.Count -eq 0 -and
                     $null -ne $current.Heartbeat -and
                     $current.Heartbeat -gt $After[$current.ComputerName]) {
                     $seen[$current.ComputerName] = ([datetime]::UtcNow - $After[$current.ComputerName]).TotalSeconds
@@ -1246,10 +1268,10 @@ function Invoke-ProofAvdRecovery {
         foreach ($item in $waiting) {
             if ($seen.ContainsKey($item.ComputerName)) {
                 $recovered[$item.ComputerName] = $true
-                $item.Recovery.Service = "hartslag $([int] [math]::Round($seen[$item.ComputerName])) s na het herstarten van de dienst"
+                $item.Recovery.Service = "weer Available zonder mislukte controle, $([int] [math]::Round($seen[$item.ComputerName])) s na het herstarten van de dienst"
             }
             else {
-                $item.Recovery.Service = "geen hartslag, na $waited s wachten"
+                $item.Recovery.Service = "niet weer Available zonder mislukte controle na $waited s wachten"
             }
         }
     }
@@ -1277,10 +1299,10 @@ function Invoke-ProofAvdRecovery {
             $waited = [int] [math]::Round(([datetime]::UtcNow - $startedWaiting).TotalSeconds)
             foreach ($item in $vmWaiting) {
                 $item.Recovery.Vm = $(if ($seenVm.ContainsKey($item.ComputerName)) {
-                    "hartslag $([int] [math]::Round($seenVm[$item.ComputerName])) s na de tweede herstart"
+                    "weer Available zonder mislukte controle, $([int] [math]::Round($seenVm[$item.ComputerName])) s na de tweede herstart"
                 }
                 else {
-                    "geen hartslag, na $waited s wachten"
+                    "niet weer Available zonder mislukte controle na $waited s wachten"
                 })
             }
         }
@@ -2371,10 +2393,11 @@ function Invoke-ProofAvd {
             $state.Phases['diagnose'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
         }
 
-        # 9c. A host that stays Available but sends no heartbeat after the restart: what brings it back (a measurement for the repair
-        # step that RISE will need; never part of the verdict).
+        # 9c. A host that stays Available but sends no heartbeat after the restart, or that keeps a failed health check from before the
+        # restart: what brings it back (a measurement for the repair step that RISE will need; never part of the verdict).
         $silent = @($hosts | Where-Object {
-            $_.Stage -eq 'failed' -and ([string] $_.Failure) -like 'herstart: geen hartslag*' -and $null -ne $_.Guest
+            $_.Stage -eq 'failed' -and $null -ne $_.Guest -and
+            (([string] $_.Failure) -like 'herstart: geen hartslag*' -or ([string] $_.Failure) -like 'herstart: gezondheidscontrole mislukt*')
         })
         if ($silent.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
             $phaseStart = [datetime]::UtcNow
@@ -2477,6 +2500,33 @@ function Invoke-ProofAvd {
                 $state.Notes.Add('De meting van AppLocker in de VM is niet gelukt: ' + (Protect-RiseText -Text $_.Exception.Message))
             }
             $state.Phases['applocker'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+        }
+
+        # 10a3. The list of the agent (guest\Get-AvdAgentEvents.ps1) also for the hosts that did get through the chain: the comparison
+        # for a host that did not. Never a reason to fail the proof.
+        $baselineHosts = @($hosts | Where-Object { $_.Stage -eq 'drained' })
+        if ($baselineHosts.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+            $phaseStart = [datetime]::UtcNow
+            try {
+                $baselineText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Get-AvdAgentEvents.ps1'))
+                $baselineAnswers = Invoke-ProofAvdGuestCheck `
+                    -Hosts $baselineHosts -SubscriptionId $SubscriptionId -ScriptText $baselineText -Name 'rise-avd-events' `
+                    -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+                foreach ($item in $baselineHosts) {
+                    $answer = $baselineAnswers[$item.VmName]
+                    $parsed = $(if ($null -ne $answer -and $answer.State -eq 'Succeeded') { ConvertFrom-ProofAvdAgentEvents -Output $answer.Output } else { $null })
+                    if ($null -ne $parsed -and $parsed.Header) {
+                        $item.AgentEvents = $parsed
+                    }
+                    else {
+                        $state.Notes.Add("De gebeurtenissen van de agent gaven van $($item.ComputerName) geen bruikbaar antwoord.")
+                    }
+                }
+            }
+            catch {
+                $state.Notes.Add('De gebeurtenissen van de agent in de VM zijn niet opgehaald: ' + (Protect-RiseText -Text $_.Exception.Message))
+            }
+            $state.Phases['agent-gebeurtenissen'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
         }
 
         # 10b. The audit events of App Control about the AVD components, from the host whose log was made bigger.

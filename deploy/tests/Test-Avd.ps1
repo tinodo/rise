@@ -58,6 +58,7 @@ function Reset-AvdFake {
             CiLogFails = @()
             ConstrainedHosts = @()
             RecoverAfterService = @()
+            StaleCheck = @()
             RecoverAfterVm = @()
             EventsFail = @()
             AppLockerFail = @()
@@ -465,6 +466,7 @@ function global:az {
                         'n applocker-exe 0',
                         'n applocker-msi -1',
                         'n ci-block 0',
+                        'u 2', 'v -50', 'v 68',
                         "rise.registrationtoken=$script:Token"
                     ) -join "`n"
                 }
@@ -648,7 +650,21 @@ function global:az {
                         $item.ListsAfterRestart++
                         $healed = ($vm -in @($fake.Scenario.RecoverAfterService) -and $item.ServiceFixed) -or
                             ($vm -in @($fake.Scenario.RecoverAfterVm) -and $item.RestartCount -ge 2)
-                        if (-not $healed -and ($vm -in @($fake.Scenario.NoNewHeartbeat) -or $item.ListsAfterRestart -lt 2)) {
+                        if ($vm -in @($fake.Scenario.StaleCheck) -and -not $healed) {
+                            # A heartbeat from after the boot, but a failed check that dates from just before it and is not refreshed.
+                            $heartbeat = $item.Restarted.AddSeconds(29)
+                            $status = 'NeedsAssistance'
+                            $checks = @(@{
+                                healthCheckName = 'UrlsAccessibleCheck'
+                                healthCheckResult = 'HealthCheckFailed'
+                                additionalFailureDetails = @{
+                                    errorCode = 1223
+                                    message = 'The operation was canceled.'
+                                    lastHealthCheckDateTime = $item.Restarted.AddSeconds(-9).ToString('o')
+                                }
+                            })
+                        }
+                        elseif (-not $healed -and ($vm -in @($fake.Scenario.NoNewHeartbeat) -or $item.ListsAfterRestart -lt 2)) {
                             $heartbeat = $item.Restarted.AddSeconds(-30)
                             $status = 'Available'
                         }
@@ -1130,22 +1146,27 @@ Invoke-RiseTest -Name 'AVD: een host die faalt, houdt de andere niet tegen en la
         -Message 'ook een host waarvan de installatie mislukte, krijgt een diagnose: de VM antwoordt dan vaak nog'
 }
 
-Invoke-RiseTest -Name 'AVD: een host zonder hartslag na de herstart krijgt de gebeurtenissen van de agent en een herstelproef, die niets aan het oordeel veranderen' -Action {
+Invoke-RiseTest -Name 'AVD: een host zonder hartslag of met een oude mislukte controle na de herstart krijgt de gebeurtenissen van de agent en een herstelproef, die niets aan het oordeel veranderen' -Action {
+    $silentLike = 'herstart: geen hartslag na het opstarten*'
+    $staleLike = 'herstart: gezondheidscontrole mislukt: UrlsAccessibleCheck (code 1223) (laatst gecontroleerd * s vóór het opstarten)'
+    $notBack = 'niet weer Available zonder mislukte controle na * s wachten'
     $cases = @(
-        @{ Scenario = @{ NoNewHeartbeat = @('riseproof-03') }; Service = 'geen hartslag, na * s wachten'; Vm = 'geen hartslag, na * s wachten'; Restarts = 2 },
-        @{ Scenario = @{ NoNewHeartbeat = @('riseproof-03'); RecoverAfterService = @('riseproof-03') }; Service = 'hartslag * s na het herstarten van de dienst'; Vm = ''; Restarts = 1 },
-        @{ Scenario = @{ NoNewHeartbeat = @('riseproof-03'); RecoverAfterVm = @('riseproof-03') }; Service = 'geen hartslag, na * s wachten'; Vm = 'hartslag * s na de tweede herstart'; Restarts = 2 }
+        @{ Scenario = @{ NoNewHeartbeat = @('riseproof-03') }; FailureLike = $silentLike; Service = $notBack; Vm = $notBack; Restarts = 2 },
+        @{ Scenario = @{ NoNewHeartbeat = @('riseproof-03'); RecoverAfterService = @('riseproof-03') }; FailureLike = $silentLike; Service = 'weer Available zonder mislukte controle, * s na het herstarten van de dienst'; Vm = ''; Restarts = 1 },
+        @{ Scenario = @{ NoNewHeartbeat = @('riseproof-03'); RecoverAfterVm = @('riseproof-03') }; FailureLike = $silentLike; Service = $notBack; Vm = 'weer Available zonder mislukte controle, * s na de tweede herstart'; Restarts = 2 },
+        @{ Scenario = @{ StaleCheck = @('riseproof-03'); RecoverAfterService = @('riseproof-03') }; FailureLike = $staleLike; Service = 'weer Available zonder mislukte controle, * s na het herstarten van de dienst'; Vm = ''; Restarts = 1 },
+        @{ Scenario = @{ StaleCheck = @('riseproof-03') }; FailureLike = $staleLike; Service = $notBack; Vm = $notBack; Restarts = 2 }
     )
     foreach ($case in $cases) {
         $run = Invoke-AvdFakeRun -Hosts 3 -Scenario $case.Scenario
         $fake = $global:AVD_FAKE
         $state = $run.State
         $silent = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
-        Assert-True -Condition (-not $state.Passed -and $silent.Stage -eq 'failed' -and $silent.Failure -like 'herstart: geen hartslag na het opstarten*') `
-            -Message 'de host zonder hartslag blijft mislukt, ook als hij na de herstelproef weer een hartslag geeft'
+        Assert-True -Condition (-not $state.Passed -and $silent.Stage -eq 'failed' -and $silent.Failure -like $case.FailureLike) `
+            -Message "de host blijft mislukt, ook als hij na de herstelproef weer gezond is ($($silent.Failure))"
         Assert-True -Condition ($state.Verdict -like '2 van de 3 session hosts*') -Message 'het oordeel telt alleen de hosts die zonder hulp door de keten kwamen'
-        Assert-True -Condition ($null -ne $silent.AgentEvents -and @($silent.AgentEvents.Rows).Count -eq 9 -and $silent.AgentEvents.Header -like '9 gebeurtenis*in 4 groep*') `
-            -Message "van de lijst van de agent blijven alleen de regels met de vaste vorm (negen), niet de rest ($(@($silent.AgentEvents.Rows).Count))"
+        Assert-True -Condition ($null -ne $silent.AgentEvents -and @($silent.AgentEvents.Rows).Count -eq 10 -and $silent.AgentEvents.Header -like '9 gebeurtenis*in 4 groep*') `
+            -Message "van de lijst van de agent blijven alleen de regels met de vaste vorm (tien), niet de rest ($(@($silent.AgentEvents.Rows).Count))"
         Assert-True -Condition ($silent.Recovery.Service -like $case.Service) -Message "de dienst herstarten: '$($silent.Recovery.Service)' hoort bij '$($case.Service)'"
         if ($case.Vm) {
             Assert-True -Condition ($silent.Recovery.Vm -like $case.Vm) -Message "de tweede herstart: '$($silent.Recovery.Vm)' hoort bij '$($case.Vm)'"
@@ -1158,13 +1179,15 @@ Invoke-RiseTest -Name 'AVD: een host zonder hartslag na de herstart krijgt de ge
             -Message 'eerst de diagnose, dan de gebeurtenissen, dan de herstelproef'
         Assert-Equal 1 @($fake.Events | Where-Object { $_ -eq 'events-delete:riseproof-03' }).Count 'het run command met de gebeurtenissen is weer weg'
         Assert-Equal 1 @($fake.Events | Where-Object { $_ -eq 'fix-delete:riseproof-03' }).Count 'en dat van de herstelproef ook'
-        Assert-Equal 0 @($fake.Events | Where-Object { $_ -like 'events-put:riseproof-02' -or $_ -like 'events-put:riseproof-04' -or $_ -like 'fix-put:riseproof-0[24]' }).Count 'een host die door de keten kwam, krijgt geen van beide'
-        Assert-True -Condition ($state.Phases.Contains('herstelproef') -and $state.Phases.Contains('diagnose')) -Message 'de herstelproef heeft een eigen fase'
+        Assert-Equal 0 @($fake.Events | Where-Object { $_ -like 'fix-put:riseproof-0[24]' }).Count 'een host die door de keten kwam, krijgt geen herstelproef'
+        Assert-Equal 1 @($fake.Events | Where-Object { $_ -eq 'events-put:riseproof-02' }).Count 'maar wel de lijst van de agent, als vergelijking'
+        Assert-True -Condition ($null -ne @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-02' })[0].AgentEvents) -Message 'en die lijst staat bij de host'
+        Assert-True -Condition ($state.Phases.Contains('herstelproef') -and $state.Phases.Contains('diagnose') -and $state.Phases.Contains('agent-gebeurtenissen')) -Message 'de herstelproef en de lijsten hebben een eigen fase'
         $text = (Format-ProofAvdLines -Avd $state) -join "`n"
-        Assert-True -Condition ($text -match 'Verloop na het verzoek om te herstarten' -and $text -match 'Wat de agent, de installatie en de beveiliging in de VM sinds het opstarten opschreven' -and $text -match 'Herstelproef voor een host zonder hartslag') `
-            -Message 'de samenvatting toont het verloop, de gebeurtenissen en de herstelproef'
-        Assert-True -Condition ($text -match 'tot \+80 s, 2x waarschuwing, WVD-Agent 3019: Transport received an exception while connecting to <id>' -and $text -match 'programma RDAgent\.exe: 1 actief, het oudste gestart \+14 s' -and $text -match 'programma msiexec\.exe: niet actief' -and $text -match 'AppLocker, MSI en script \(gebeurtenissen 8006 en 8007\): het logboek was niet te lezen') `
-            -Message 'een gebeurtenis, een programma en een logboek dat niet te lezen was, staan er leesbaar in'
+        Assert-True -Condition ($text -match 'Verloop na het verzoek om te herstarten' -and $text -match 'Wat de agent, de installatie en de beveiliging in de VM sinds het opstarten opschreven, per host' -and $text -match 'Herstelproef voor een host die na de herstart geen hartslag geeft' -and $text -match '\(door de keten gekomen\)' -and $text -match '\(niet door de keten gekomen\)') `
+            -Message 'de samenvatting toont het verloop, de gebeurtenissen van elke host en de herstelproef'
+        Assert-True -Condition ($text -match 'tot \+80 s, 2x waarschuwing, WVD-Agent 3019: Transport received an exception while connecting to <id>' -and $text -match 'programma RDAgent\.exe: 1 actief, het oudste gestart \+14 s' -and $text -match 'programma msiexec\.exe: niet actief' -and $text -match 'AppLocker, MSI en script \(gebeurtenissen 8006 en 8007\): het logboek was niet te lezen' -and $text -match 'gebeurtenis 3701 van de agent \(de bereikbare adressen\) in de hele geschiedenis van het logboek: 2x, op -50 s, \+68 s ten opzichte van het opstarten') `
+            -Message 'een gebeurtenis, een programma, een logboek dat niet te lezen was en de tijden van 3701 staan er leesbaar in'
         Assert-True -Condition ($text -notmatch 'registrationtoken|question mark|unknown source' -and $text -notlike "*$script:Token*") `
             -Message 'een regel van een andere vorm, met een niet-toegestaan teken of met een token, haalt de samenvatting niet'
     }
@@ -1175,8 +1198,9 @@ Invoke-RiseTest -Name 'AVD: een host zonder hartslag na de herstart krijgt de ge
         -Message 'een lijst die niet komt, is een melding en houdt de herstelproef niet tegen'
 
     $run = Invoke-AvdFakeRun -Hosts 3 -Scenario @{ NeverAvailable = @('riseproof-02') }
-    Assert-Equal 0 @($global:AVD_FAKE.Events | Where-Object { $_ -like 'fix-put:*' -or $_ -like 'events-put:riseproof-0[34]' }).Count 'zonder een host zonder hartslag geen herstelproef, en geen lijst van een host die door de keten kwam'
+    Assert-Equal 0 @($global:AVD_FAKE.Events | Where-Object { $_ -like 'fix-put:*' }).Count 'zonder een host zonder hartslag geen herstelproef'
     Assert-Equal 1 @($global:AVD_FAKE.Events | Where-Object { $_ -eq 'events-put:riseproof-02' }).Count 'een host die niet registreert, krijgt wel de lijst van de agent'
+    Assert-Equal 1 @($global:AVD_FAKE.Events | Where-Object { $_ -eq 'events-put:riseproof-03' }).Count 'en een host die door de keten kwam, krijgt hem als vergelijking'
 }
 
 Invoke-RiseTest -Name 'AVD: het verloop na de herstart noteert elke verandering van wat de AVD-dienst meldt, ook bij een host die slaagt' -Action {
@@ -1226,14 +1250,17 @@ Invoke-RiseTest -Name 'AVD: de lijst van de agent behoudt alleen regels met de v
             'p notepad.exe 1 11',
             'n ci-block 4',
             'n something-else 1',
+            'u 2', 'v -50', 'v 68', 'v bad',
             'rise.x=1') -join "`n")
     Assert-Equal '3 gebeurtenis(sen) in 2 groep(en)' $parsed.Header 'de kopregel'
-    Assert-Equal 5 @($parsed.Rows).Count 'vijf regels hebben de vorm; de rest valt weg'
+    Assert-Equal 6 @($parsed.Rows).Count 'zes regels hebben de vorm; de rest valt weg'
     Assert-Equal '-5 s, 1x fout, Windows Installer 11708: Installation failed' $parsed.Rows[0] 'een gebeurtenis met een tijd van vóór het opstarten'
     Assert-Equal '+7 tot +99 s, 12x informatie, WVD-Agent 3701' $parsed.Rows[1] 'een gebeurtenis zonder tekst'
     Assert-True -Condition ($parsed.Rows[2] -like '+1 tot +2 s, 3x waarschuwing, WVD-Agent 3019: text with a semicolon; and (parentheses) and a-b_c <id>') -Message 'de toegestane tekens blijven staan'
     Assert-Equal 'programma RDAgent.exe: 2 actief, het oudste gestart +11 s' $parsed.Rows[3] 'een programma'
     Assert-Equal 'Code Integrity, geblokkeerd (gebeurtenis 3077): 4' $parsed.Rows[4] 'een teller'
+    Assert-Equal 'gebeurtenis 3701 van de agent (de bereikbare adressen) in de hele geschiedenis van het logboek: 2x, op -50 s, +68 s ten opzichte van het opstarten' $parsed.Rows[5] 'de 3701 van de hele geschiedenis'
+    Assert-Equal 'gebeurtenis 3701 van de agent (de bereikbare adressen) in de hele geschiedenis van het logboek: het logboek was niet te lezen' @((ConvertFrom-ProofAvdAgentEvents -Output "u -1").Rows)[0] 'een logboek dat niet te lezen is'
     Assert-Equal 0 @((ConvertFrom-ProofAvdAgentEvents -Output $null).Rows).Count 'geen uitvoer geeft geen regels'
 
     $path = Join-Path $script:ProofDirectory 'guest\Get-AvdAgentEvents.ps1'
@@ -1281,20 +1308,30 @@ function Get-WinEvent {
         param($Id, $Level, $Minutes, $Message)
         [pscustomobject]@{ Id = $Id; Level = $Level; TimeCreated = ($global:RiseFakeNow - (New-TimeSpan -Minutes $Minutes)); Message = $Message }
     }
+    $records = @()
     if ($provider -eq 'WVD-Agent') {
-        & $make 3019 3 8 ('Websocket error for 00000000-0000-0000-0000-000000000042 user a.b' + '@' + 'contoso.invalid on 10.1.2.3 token abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH and some more text that goes on and on')
-        & $make 3019 3 7 'Websocket error again'
-        & $make 3701 4 9 'Heartbeat started'
-        return
+        $records = @(
+            (& $make 3019 3 8 ('Websocket error for 00000000-0000-0000-0000-000000000042 user a.b' + '@' + 'contoso.invalid on 10.1.2.3 token abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH and some more text that goes on and on')),
+            (& $make 3019 3 7 'Websocket error again'),
+            (& $make 3701 4 9 'Heartbeat started')
+        )
     }
-    if ($provider -eq 'MsiInstaller') {
-        & $make 11708 2 6 'Product: Remote Desktop Services Infrastructure Agent -- Installation failed.'
-        return
+    elseif ($provider -eq 'MsiInstaller') {
+        $records = @((& $make 11708 2 6 'Product: Remote Desktop Services Infrastructure Agent -- Installation failed.'))
     }
-    if ($log -like '*CodeIntegrity*') {
+    elseif ($log -like '*CodeIntegrity*') {
         throw 'The specified channel could not be found.'
     }
-    throw 'No events were found that match the specified selection criteria.'
+    else {
+        throw 'No events were found that match the specified selection criteria.'
+    }
+    # Like the real cmdlet: only the numbers that were asked for, and an error when nothing is left.
+    $ids = @($FilterHashtable['Id'] | Where-Object { $null -ne $_ })
+    $found = @($records | Where-Object { $ids.Count -eq 0 -or $ids -contains $_.Id })
+    if ($found.Count -eq 0) {
+        throw 'No events were found that match the specified selection criteria.'
+    }
+    return $found
 }
 '@
         $run = {
@@ -1318,6 +1355,7 @@ function Get-WinEvent {
                 -Message "($mode) een fout van de installer en een melding zonder niveau-probleem ($output)"
             Assert-True -Condition ($output -match '(?m)^p RDAgent\.exe 1 60$' -and $output -match '(?m)^p RDAgentBootLoader\.exe 0 0$' -and $output -match '(?m)^p msiexec\.exe 0 0$' -and $output -match '(?m)^n applocker-exe 0$' -and $output -match '(?m)^n ci-block -1$') `
                 -Message "($mode) programma's, een leeg logboek (0) en een logboek dat niet te lezen is (-1) ($output)"
+            Assert-True -Condition ($output -match '(?m)^u 1$' -and $output -match '(?m)^v 60$') -Message "($mode) elke 3701 van de hele geschiedenis, in seconden na het opstarten ($output)"
             Assert-True -Condition ($output -notmatch 'Cannot invoke method|Cannot create type|Cannot access|not supported in this language mode') -Message "($mode) geen klacht van Constrained Language Mode"
             $lengths = @(($output -split "`n") | Where-Object { $_ -match '^g ' } | ForEach-Object { $_.Length })
             Assert-True -Condition (($lengths | Measure-Object -Maximum).Maximum -lt 130) -Message "($mode) een regel is kort ($($lengths -join ','))"
@@ -1335,7 +1373,9 @@ Invoke-RiseTest -Name 'AVD: AppLocker wordt na de herstart op elke host gemeten,
     Assert-True -Condition $state.Passed -Message "de keten slaagt ($($state.Verdict))"
     Assert-Equal 3 @($fake.Events | Where-Object { $_ -like 'applocker-put:*' }).Count 'een run command voor AppLocker per gedraineerde host'
     Assert-Equal 3 @($fake.Events | Where-Object { $_ -like 'applocker-delete:*' }).Count 'en elk is weer weg'
-    Assert-True -Condition ($state.Phases.Contains('applocker')) -Message 'de meting heeft een eigen fase'
+    Assert-Equal 3 @($fake.Events | Where-Object { $_ -like 'events-put:*' }).Count 'en een voor de lijst van de agent, ook van een host die slaagt (de vergelijking)'
+    Assert-True -Condition (@($state.Hosts | Where-Object { $null -ne $_.AgentEvents -and @($_.AgentEvents.Rows).Count -eq 10 }).Count -eq 3) -Message 'elke host heeft die lijst'
+    Assert-True -Condition ($state.Phases.Contains('applocker') -and $state.Phases.Contains('agent-gebeurtenissen')) -Message 'de metingen hebben een eigen fase'
     foreach ($item in $state.Hosts) {
         Assert-True -Condition ($null -ne $item.AppLocker -and @($item.AppLocker.Rows).Count -eq 8 -and $item.AppLocker.Header -eq 'Application Identity (AppIDSvc): Running, starttype Manual; taalmodus van het script: FullLanguage') `
             -Message "$($item.VmName): de kop en de acht regels met de vaste vorm (de rest valt weg, $(@($item.AppLocker.Rows).Count))"
@@ -1886,7 +1926,7 @@ Invoke-RiseTest -Name 'AVD: de samenvatting toont de keten en wat niet bewezen i
         -Message 'de hosts, de mislukte controle en de achtergebleven apparaten staan erin'
     Assert-True -Condition ($markdown -match 'Gemeten in de VM na de herstart' -and $markdown -match 'rp616492-02: .*BootLoader Running; RdAgent Running; TermService Running; VM-agent Running; geregistreerd 1; Entra-join YES; eerste start van het image: success, een deel van het beleid werkt pas na een herstart; firewall standaard uitgaand \(Domain, Private, Public\): Block-Block-Block, aan: True-True-True; probe van het image: ready false, versie 2026\.12\.4, redenen: appcontrol-allow-not-enforced, appcontrol-deny-not-enforced; agentfouten in het logboek \(laatste uur\) 0; uitgaand: login True, catalogus True; ') `
         -Message 'wat de VM van zichzelf zegt, staat bij de mislukte host'
-    Assert-True -Condition ($markdown -match 'uitgaand: login True, catalogus True; firewall hield niets tegen \(de registratie van tegengehouden verbindingen staat aan\); boot loader start: delayed; agentmelding sinds het opstarten: fout bij broker of registratie \(3277\), 2x; adrestool van de agent: 4 bereikbaar, 2 niet bereikbaar \(gcs\.prod\.monitoring\.core\.windows\.net, azkms\.core\.windows\.net\); TCP-test als SYSTEM vanuit PowerShell \(niet de agent zelf\): 10 van 11 bereikt; niet bereikt: azkms\.core\.windows\.net:1688; agentversie 1\.0\.9999\.1200 \(bijwerken: Succeeded\); VM: ProvisioningState/succeeded, PowerState/running; VM-agent: Ready 2\.7\.41491\.1124\.') `
+    Assert-True -Condition ($markdown -match 'uitgaand: login True, catalogus True; firewall hield niets tegen \(de registratie van tegengehouden verbindingen staat aan\); boot loader start: delayed; agentmelding sinds het opstarten: gebeurtenis 3277 van de agent \(volgens Microsoft: fout bij de broker of de registratie\), 2x; adrestool van de agent: 4 bereikbaar, 2 niet bereikbaar \(gcs\.prod\.monitoring\.core\.windows\.net, azkms\.core\.windows\.net\); TCP-test als SYSTEM vanuit PowerShell \(niet de agent zelf\): 10 van 11 bereikt; niet bereikt: azkms\.core\.windows\.net:1688; agentversie 1\.0\.9999\.1200 \(bijwerken: Succeeded\); VM: ProvisioningState/succeeded, PowerState/running; VM-agent: Ready 2\.7\.41491\.1124\.') `
         -Message 'de uitkomst van de firewall, de boot loader, de agentmeldingen, de adrestool, de TCP-test en de agentversie staan erbij, en wat Azure van de VM zegt'
     Assert-True -Condition ($markdown -match 'rp616492-03: .*firewall hield 14 uitgaande verbinding\(en\) tegen, waarvan 9 naar niet-routeerbare adressen \(programma-protocol-poort-adres-aantal\): svchost\.exe-tcp-80-23\.55\.1\.2-3, RDAgent\.exe-tcp-443-20\.50\.80\.209-2;' -and
             $markdown -match 'rp616492-03: .*de meting in de VM was niet volledig: een onderdeel gaf een fout') `
@@ -2355,7 +2395,7 @@ $xml = $reader.ReadToEnd()
         }
         $text = ((& $shell -NoProfile -ExecutionPolicy Bypass -File $harness -Repo $script:Repository -Work $work -Roots $roots 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
         $exitCode = $LASTEXITCODE
-        Assert-True -Condition ($exitCode -eq 0 -and $text -match '(?m)^OUT: RISE-EVIDENCE read=8 groups=4 unique=4 kept=8 truncated=0 ') -Message "het filter en het script van het image slagen samen ($text)"
+        Assert-True -Condition ($exitCode -eq 0 -and $text -match '(?m)^OUT: RISE-EVIDENCE read=8 groups=4 unique=4 kept=8 truncated=0 ') -Message "het filter en het script van het image slagen samen (afsluitcode $exitCode; $text)"
         Assert-True -Condition ($text -match '(?m)^OUT: rise\.cisource=10$' -and $text -match '(?m)^OUT: rise\.cifiles=5$' -and $text -match '(?m)^OUT: rise\.cihits=3$' -and $text -match '(?m)^OUT: rise\.ciazure=1$' -and $text -match '(?m)^OUT: rise\.cimatched=8$') `
             -Message "de tellingen kloppen: 10 gebeurtenissen, 5 over een bestand, 3 over de AVD-mappen (het pad in het bestand, in een ander veld en in het proces), 1 over een Azure-map, 8 gekozen ($text)"
         Assert-True -Condition ($text -match '(?m)^OUT: rise\.cimsi=1$') -Message "de gebeurtenissen over de installatiebestanden van de proef worden geteld ($text)"
