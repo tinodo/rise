@@ -18,6 +18,8 @@
 # Zonder -Apply is dit een plan: het leest het gegevensbestand, controleert het en toont wat het zou doen; het gebruikt het netwerk niet en schrijft niets. Met -Apply
 # schrijft het alleen tekst naar de uitvoer en eindigt met een regel RISE-AVDVENDOR met JSON ({"ok":true,"files":[...]} of {"ok":false,"reason":...}); afsluitcode 0 of 1.
 # -Root verlegt C:\RISE, -BuildRoot C:\RISE-build, -DataPath het gegevensbestand (standaard <BuildRoot>\policy\vendor\avd-installers.json).
+# Een netwerkfout of een fout van het CDN bij het ophalen wordt herhaald: hoogstens -DownloadAttempts pogingen per bestand (standaard 3) met -RetryDelaySeconds seconden ertussen
+# (standaard 15). Een uitkomst die deterministisch is (geen https, te groot, te veel omleidingen, een tijdsoverschrijding van -TimeoutSeconds) en elke controle hierboven wordt niet herhaald.
 # -Downloader, -SignatureReader en -PropertyReader zijn haken voor tests: ze vervangen het downloaden, Get-AuthenticodeSignature en het lezen van de tabel Property.
 [CmdletBinding()]
 param(
@@ -26,6 +28,8 @@ param(
     [string] $BuildRoot = 'C:\RISE-build',
     [string] $DataPath,
     [ValidateRange(60, 3600)] [int] $TimeoutSeconds = 900,
+    [ValidateRange(1, 5)] [int] $DownloadAttempts = 3,
+    [ValidateRange(0, 120)] [int] $RetryDelaySeconds = 15,
     [scriptblock] $Downloader,
     [scriptblock] $SignatureReader,
     [scriptblock] $PropertyReader
@@ -304,8 +308,23 @@ function Invoke-AddAvdVendor {
         foreach ($item in @($data.installers)) {
             $temporary = Join-Path $work ([string] $item.id + '.download')
             $downloaded = $null
-            try { $downloaded = & $fetch ([string] $item.url) $temporary ([int64] $item.maxBytes) $TimeoutSeconds }
-            catch { throw (New-VendorFailure -Reason 'download-failed' -Message ([string] $item.id + ': ' + (ConvertTo-ShortText -Text ([string] $_.Exception.Message) -Max 160))) }
+            # Een netwerkfout of een fout van het CDN (een time-out, een 503, een verbroken verbinding) geeft hoogstens $DownloadAttempts pogingen met een pauze ertussen: zo kost een storing van een
+            # paar seconden niet een hele bouw. Een controle die faalt (grootte, naam, handtekening, uitgever, product, versie) is deterministisch en wordt NIET herhaald.
+            for ($attempt = 1; $attempt -le $DownloadAttempts; $attempt++) {
+                try {
+                    $downloaded = & $fetch ([string] $item.url) $temporary ([int64] $item.maxBytes) $TimeoutSeconds
+                    break
+                }
+                catch {
+                    $rawMessage = [string] $_.Exception.Message
+                    $reasonText = ConvertTo-ShortText -Text $rawMessage -Max 160
+                    $deterministic = [regex]::IsMatch($rawMessage, '^download-(not-https|too-large|too-many-redirects|redirect-without-location|timeout|status-[0-9]+)$')
+                    if ($deterministic -or $attempt -ge $DownloadAttempts) { throw (New-VendorFailure -Reason 'download-failed' -Message ([string] $item.id + ': ' + $reasonText + ' (na ' + $attempt + ' poging(en))')) }
+                    Write-Line ('- ' + [string] $item.id + ': poging ' + $attempt + ' van ' + $DownloadAttempts + ' mislukt (' + $reasonText + '); opnieuw na ' + $RetryDelaySeconds + ' seconden')
+                    if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+                    if ($RetryDelaySeconds -gt 0) { Start-Sleep -Seconds $RetryDelaySeconds }
+                }
+            }
             $checked = Test-VendorDownload -Installer $item -Download $downloaded -Path $temporary -Publisher $publisher -Signature $readSignature -Property $readProperty
             Write-Line ('- ' + $checked.Id + ': ' + $checked.Name + ', versie ' + $checked.Version + ', ' + $checked.Bytes + ' bytes, handtekening Valid (' + $publisher + '), product "' + $checked.Product + '", SHA-256 ' + $checked.Sha256 + ', van ' + $checked.FinalHost)
             $measured = $null

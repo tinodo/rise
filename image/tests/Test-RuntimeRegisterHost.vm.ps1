@@ -746,7 +746,23 @@ Invoke-ImageTest -Name 'register-host: weigert te installeren als Windows Instal
         $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply
         Assert-Equal 1 $result.Exit 'boot loader ontbreekt'
         Assert-True ($result.Text -match 'msi-not-found') 'reden'
+        Assert-True ($result.Text -match 'FOUT: msi-not-found: installatiebestand van de boot loader \(Microsoft\.RDInfra\.RDAgentBootLoader\.Installer-x64\*\.msi\)\. Er staat geen \(eenduidig\) installatiebestand in .+vendor: de bouwstap vendor zet ze daar neer; een image zonder die stap heeft -AgentMsi en -BootLoaderMsi nodig\. De host wordt niet geregistreerd\.') ('de melding noemt het bestand, de map en wat eraan te doen is: ' + $result.Text)
         Assert-Equal 0 $environment.Runs.Count 'niets geinstalleerd zonder compleet stel bestanden'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Een image zonder de bouwstap vendor heeft de map niet: geen stille uitkomst, afsluitcode 1, niets geinstalleerd, en het token staat nergens.
+    $environment = New-RegisterEnvironment
+    try {
+        Remove-Item -LiteralPath (Join-Path $environment.Root 'vendor') -Recurse -Force
+        $providers = New-RegisterProviders -Environment $environment
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply
+        Assert-Equal 1 $result.Exit 'zonder vendor-map'
+        Assert-True ($result.Text -match 'FOUT: msi-not-found: installatiebestand van de agent \(Microsoft\.RDInfra\.RDAgent\.Installer-x64\*\.msi\)\. Er staat geen \(eenduidig\) installatiebestand in .+vendor: de bouwstap vendor zet ze daar neer') ('de melding noemt de agent en de bouwstap: ' + $result.Text)
+        Assert-Equal 0 $environment.Runs.Count 'niets geinstalleerd zonder vendor-map'
+        Assert-True (-not $result.Text.Contains($fakeToken)) 'het token staat niet in de uitvoer'
     }
     finally {
         Remove-RegisterEnvironment -Environment $environment

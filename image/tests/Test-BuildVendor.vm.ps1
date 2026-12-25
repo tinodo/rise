@@ -34,8 +34,8 @@ function New-VendorFakes {
     $state = [pscustomobject]@{
         Calls = (New-Object System.Collections.Generic.List[string])
         Download = @{
-            agent      = @{ FinalUrl = 'https://res.cdn.office.net/s01-remote-desktop-agent/aaaa/' + $script:AgentName; FileName = $script:AgentName; Size = 4096; Magic = $true; Fail = '' }
-            bootloader = @{ FinalUrl = 'https://res.cdn.office.net/s01-remote-desktop-agent/bbbb/' + $script:BootLoaderName; FileName = $script:BootLoaderName; Size = 3072; Magic = $true; Fail = '' }
+            agent      = @{ FinalUrl = 'https://res.cdn.office.net/s01-remote-desktop-agent/aaaa/' + $script:AgentName; FileName = $script:AgentName; Size = 4096; Magic = $true; Fail = ''; FailTimes = 0; FailMessage = '' }
+            bootloader = @{ FinalUrl = 'https://res.cdn.office.net/s01-remote-desktop-agent/bbbb/' + $script:BootLoaderName; FileName = $script:BootLoaderName; Size = 3072; Magic = $true; Fail = ''; FailTimes = 0; FailMessage = '' }
         }
         Signature = @{
             agent      = @{ Status = 'Valid'; Subject = $script:Microsoft; Message = 'Signature verified.'; Throw = $false }
@@ -53,6 +53,8 @@ function New-VendorFakes {
         $kind = & $kindOf $Url
         $spec = $state.Download[$kind]
         if ($spec.Fail) { throw $spec.Fail }
+        # Een storing die na FailTimes pogingen over is (een netwerkfout of een 503 van het CDN).
+        if ([int] $spec.FailTimes -gt 0) { $spec.FailTimes = [int] $spec.FailTimes - 1; throw $spec.FailMessage }
         $bytes = New-Object byte[] $spec.Size
         for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [byte] (65 + ($i % 26)) }
         if ($spec.Magic) { [byte[]] $magic = 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1; [Array]::Copy($magic, $bytes, 8) }
@@ -73,9 +75,11 @@ function New-VendorFakes {
 }
 
 function Invoke-VendorScript {
-    param($Environment, $Fakes, [switch] $Apply, [string] $DataPath)
-    $arguments = @{ Root = $Environment.Root; BuildRoot = $Environment.Build }
+    param($Environment, $Fakes, [switch] $Apply, [string] $DataPath, [int] $DownloadAttempts = 0)
+    # De pauze tussen pogingen is 0: de toets wacht niet op de echte 15 seconden.
+    $arguments = @{ Root = $Environment.Root; BuildRoot = $Environment.Build; RetryDelaySeconds = 0 }
     if ($DataPath) { $arguments['DataPath'] = $DataPath }
+    if ($DownloadAttempts -gt 0) { $arguments['DownloadAttempts'] = $DownloadAttempts }
     if ($Apply) { $arguments['Apply'] = $true }
     if ($null -ne $Fakes) { $arguments['Downloader'] = $Fakes.Download; $arguments['SignatureReader'] = $Fakes.Signature; $arguments['PropertyReader'] = $Fakes.Property }
     $global:LASTEXITCODE = 0
@@ -262,6 +266,97 @@ Invoke-ImageTest -Name 'vendor: elke fout laat de stap falen (afsluitcode 1, een
         Assert-Equal 'oud' ([IO.File]::ReadAllText($old)) 'en de eerdere versie is niet weggehaald'
     }
     finally { Remove-RuntimeWorkspace -Path $environment.Workspace }
+}
+
+Invoke-ImageTest -Name 'vendor: een storing van het netwerk of het CDN wordt herhaald (hoogstens 3 pogingen, een pauze ertussen); een uitkomst die niet verandert en een controle die faalt worden niet herhaald' -Action {
+    $outage = 'De externe server heeft een fout geretourneerd: (503) Server niet beschikbaar.'
+
+    # Een keer mislukt, dan raak: de stap slaagt en de uitvoer noemt de mislukte poging.
+    $environment = New-VendorEnvironment
+    try {
+        $fakes = New-VendorFakes
+        $fakes.State.Download.agent.FailTimes = 1
+        $fakes.State.Download.agent.FailMessage = $outage
+        $run = Invoke-VendorScript -Environment $environment -Fakes $fakes -Apply
+        Assert-Equal 0 $run.Exit ('een storing die na een poging over is: ' + $run.Text)
+        Assert-Equal 'https://go.microsoft.com/fwlink/?linkid=2310011,https://go.microsoft.com/fwlink/?linkid=2310011,https://go.microsoft.com/fwlink/?linkid=2311028' ($fakes.State.Calls -join ',') 'de agent twee keer, de boot loader een keer'
+        Assert-True ($run.Text.Contains('- agent: poging 1 van 3 mislukt (' + $outage) -and $run.Text.Contains('opnieuw na 0 seconden')) ('de uitvoer noemt de mislukte poging: ' + $run.Text)
+        $result = Get-VendorResult -Run $run
+        Assert-True ($result.ok -eq $true -and @($result.files).Count -eq 2 -and $result.files[0].bytes -eq 4096) 'de resultaatregel is ok met beide bestanden'
+        Assert-True ((Test-Path -LiteralPath (Join-Path $environment.Vendor $script:AgentName) -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $environment.Vendor $script:BootLoaderName) -PathType Leaf)) 'beide bestanden staan in de vendor-map'
+        foreach ($line in $run.Lines) { Assert-True ($line -cmatch '\A[\x20-\x7e]{0,900}\z') 'ASCII' }
+    }
+    finally { Remove-RuntimeWorkspace -Path $environment.Workspace }
+
+    # Twee keer mislukt, dan raak (de derde poging is de laatste).
+    $environment = New-VendorEnvironment
+    try {
+        $fakes = New-VendorFakes
+        $fakes.State.Download.bootloader.FailTimes = 2
+        $fakes.State.Download.bootloader.FailMessage = $outage
+        $run = Invoke-VendorScript -Environment $environment -Fakes $fakes -Apply
+        Assert-Equal 0 $run.Exit ('een storing die na twee pogingen over is: ' + $run.Text)
+        Assert-Equal 4 $fakes.State.Calls.Count 'een poging voor de agent en drie voor de boot loader'
+        Assert-True ($run.Text.Contains('bootloader: poging 1 van 3 mislukt') -and $run.Text.Contains('bootloader: poging 2 van 3 mislukt') -and -not $run.Text.Contains('poging 3 van 3 mislukt')) 'de uitvoer noemt poging 1 en 2'
+    }
+    finally { Remove-RuntimeWorkspace -Path $environment.Workspace }
+
+    # Een storing die blijft: na de laatste poging is het een fout, en er staat niets in de vendor-map.
+    $environment = New-VendorEnvironment
+    try {
+        $fakes = New-VendorFakes
+        $fakes.State.Download.bootloader.FailTimes = 9
+        $fakes.State.Download.bootloader.FailMessage = $outage
+        $run = Invoke-VendorScript -Environment $environment -Fakes $fakes -Apply
+        Assert-Equal 1 $run.Exit 'een storing die blijft: afsluitcode 1'
+        Assert-True ($run.Text -match 'FOUT: download-failed: bootloader: ' -and $run.Text.Contains('(na 3 poging(en))') -and $run.Text.Contains('"reason":"download-failed"')) ('na de derde poging is het een fout: ' + $run.Text)
+        Assert-Equal 4 $fakes.State.Calls.Count 'een poging voor de agent en precies drie voor de boot loader'
+        Assert-True (-not (Test-Path -LiteralPath $environment.Vendor) -or @(Get-ChildItem -LiteralPath $environment.Vendor -File).Count -eq 0) 'er staat niets in de vendor-map'
+        Assert-True (-not (Test-Path -LiteralPath $environment.Work)) 'de werkmap is opgeruimd'
+    }
+    finally { Remove-RuntimeWorkspace -Path $environment.Workspace }
+
+    # -DownloadAttempts 1: geen herhaling.
+    $environment = New-VendorEnvironment
+    try {
+        $fakes = New-VendorFakes
+        $fakes.State.Download.agent.FailTimes = 1
+        $fakes.State.Download.agent.FailMessage = $outage
+        $run = Invoke-VendorScript -Environment $environment -Fakes $fakes -Apply -DownloadAttempts 1
+        Assert-True ($run.Exit -eq 1 -and $run.Text.Contains('(na 1 poging(en))') -and $fakes.State.Calls.Count -eq 1) ('met een poging: geen herhaling: ' + $run.Text)
+    }
+    finally { Remove-RuntimeWorkspace -Path $environment.Workspace }
+
+    # Wat niet verandert wordt niet herhaald: een omleiding zonder https, een te groot bestand, een tijdsoverschrijding.
+    foreach ($case in @('download-not-https', 'download-too-large', 'download-too-many-redirects', 'download-redirect-without-location', 'download-timeout', 'download-status-204')) {
+        $environment = New-VendorEnvironment
+        try {
+            $fakes = New-VendorFakes
+            $fakes.State.Download.agent.Fail = $case
+            $run = Invoke-VendorScript -Environment $environment -Fakes $fakes -Apply
+            Assert-True ($run.Exit -eq 1 -and $run.Text.Contains('FOUT: download-failed: agent: ' + $case) -and $run.Text.Contains('(na 1 poging(en))')) ($case + ': een fout na een poging: ' + $run.Text)
+            Assert-Equal 1 $fakes.State.Calls.Count ($case + ': niet herhaald')
+            Assert-True (-not $run.Text.Contains('poging 1 van 3 mislukt')) ($case + ': geen melding van een nieuwe poging')
+        }
+        finally { Remove-RuntimeWorkspace -Path $environment.Workspace }
+    }
+
+    # Een controle die faalt (handtekening, grootte) wordt niet herhaald: het downloaden is dan al gelukt.
+    foreach ($case in @(
+            @{ Name = 'een handtekening die niet Valid is'; Setup = { param($s) $s.Signature.agent.Status = 'NotSigned' } },
+            @{ Name = 'een grootte buiten de grenzen'; Setup = { param($s) $s.Download.agent.Size = 500 } }
+        )) {
+        $environment = New-VendorEnvironment
+        try {
+            $fakes = New-VendorFakes
+            & $case.Setup $fakes.State
+            $run = Invoke-VendorScript -Environment $environment -Fakes $fakes -Apply
+            Assert-Equal 1 $run.Exit ($case.Name + ': afsluitcode 1')
+            Assert-Equal 1 $fakes.State.Calls.Count ($case.Name + ': een keer opgehaald, niet opnieuw')
+            Assert-True (-not $run.Text.Contains('poging 1 van 3 mislukt')) ($case.Name + ': geen melding van een nieuwe poging')
+        }
+        finally { Remove-RuntimeWorkspace -Path $environment.Workspace }
+    }
 }
 
 Write-TestSummary
