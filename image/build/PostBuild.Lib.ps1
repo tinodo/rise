@@ -1965,7 +1965,7 @@ function Format-TestVmLine {
     }
     $variantState = Get-OptionalProperty -InputObject $Result -Name 'Variant'
     if ($null -ne $variantState) {
-        $lines.Add("  - Gehandhaafde variant (experiment, verbodsbasis op de test-VM): $(Get-AppControlVariantStatusText -State $variantState); zie de sectie 'Gehandhaafde variant (experiment)' hieronder. $($script:VariantBanner).")
+        $lines.Add("  - Gehandhaafde variant (experiment, $(Get-VariantPolicyNames -State $variantState) op de test-VM): $(Get-AppControlVariantStatusText -State $variantState); zie de sectie 'Gehandhaafde variant (experiment)' hieronder. $(Get-VariantBanner -Policies ([string] (Get-OptionalProperty -InputObject $variantState -Name 'Policies' -Default 'deny'))).")
     }
     $safetyNet = Get-OptionalProperty -InputObject $Result -Name 'SafetyNet'
     if ($null -ne $safetyNet) {
