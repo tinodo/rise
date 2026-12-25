@@ -1235,7 +1235,8 @@ function Format-ProofAvdCiLines {
             'gebeurtenissen stond in de tekst (het bestand zelf of het proces dat het laadde) een pad in een map van de AVD-agent (\Microsoft RDInfra\ of \DeployAgent\). ' +
             $(if ($folders.Count -gt 0) { "De mappen waar de bestanden in staan (aantal en de eerste twee mappen van het pad, de meeste eerst): $($folders -join ', '). " } else { '' }) +
             $(if ($installers -ne '?') { "Over de installatiebestanden die de proef zelf ophaalt (door Microsoft ondertekend, geen onderdeel van Windows; map \Temp\rise-avd\) gingen $installers gebeurtenissen. " } else { '' }) +
-            $(if ($signedFiles -ne '?' -and $signedFiles -ne '0') { "Op schijf staan onder de AVD-mappen $signedFiles bestanden (.exe, .dll, .sys); hun handtekening (aantal, status, naam van de CA die het certificaat uitgaf, naam op het certificaat): $($signatures -join '; '). " } else { '' })
+            $(if ($signedFiles -ne '?' -and $signedFiles -ne '0') { "Op schijf staan onder de AVD-mappen $signedFiles bestanden (.exe, .dll, .sys); hun handtekening (aantal, status, naam van de CA die het certificaat uitgaf, naam op het certificaat): $($signatures -join '; '). " } else { '' }) +
+            $(if ([bool] (Get-ProofValue -InputObject $selected -Name 'SignatureCut' -Default $false)) { 'Het lezen van de handtekeningen is na 90 seconden afgebroken: de aantallen gaan alleen over de bestanden die tot dan toe zijn gelezen. ' } else { '' })
     }
     switch ($status) {
         'ok' {

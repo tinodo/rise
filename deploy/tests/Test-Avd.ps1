@@ -358,7 +358,7 @@ function global:az {
                     switch ($fake.Scenario.CiMode) {
                         'no-header' { $output = "rise.cisource=10`nrise.cifiles=6`nrise.cihits=0`nrise.cimatched=0`nrise.cidira=6x-Windows-System32`n" }
                         'empty' { $output = "rise.cisource=10`nrise.cifiles=6`nrise.cihits=0`nrise.cimatched=0`nrise.cimsi=0`nrise.cidira=4x-Windows-System32`nrise.cidirb=2x-Users`nRISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=0 sha256=$('0' * 64)`n" }
-                        'too-big' { $output = "rise.cisource=900`nrise.cifiles=800`nrise.cihits=300`nrise.cimatched=700`nrise.cidira=300x-Program-Files-Microsoft-RDInfra`nRISE-EVIDENCE read=700 groups=300 unique=250 kept=700 truncated=0 length=90000 sha256=$('a' * 64)`n" }
+                        'too-big' { $output = "rise.cisource=900`nrise.cifiles=800`nrise.cihits=300`nrise.cimatched=700`nrise.cidira=300x-Program-Files-Microsoft-RDInfra`nrise.cisigfiles=7`nrise.cisiga=7x-Valid`nrise.cisigcut=yes`nRISE-EVIDENCE read=700 groups=300 unique=250 kept=700 truncated=0 length=90000 sha256=$('a' * 64)`n" }
                         default { $output = "rise.cisource=120`nrise.cifiles=90`nrise.cihits=3`nrise.cimatched=$($evidence.Kept)`nrise.cimsi=2`nrise.cidira=60x-Windows-System32`nrise.cidirb=3x-Program-Files-Microsoft-RDInfra`nrise.cisigfiles=40`nrise.cisiga=38x-Valid`nrise.cisigia=Microsoft-Code-Signing-PCA-2011`nrise.cisigsa=Microsoft-Corporation`nrise.cisigb=2x-NotSigned`nRISE-EVIDENCE read=$($evidence.Kept) groups=1 unique=1 kept=$($evidence.Kept) truncated=0 length=$($evidence.Length) sha256=$($evidence.Sha256)`n" }
                     }
                 }
@@ -1692,6 +1692,8 @@ Invoke-RiseTest -Name 'AVD: een ontbrekende kopregel, te veel stukken, een kapot
     $tooBig = & $collect 'too-big'
     Assert-True -Condition ($tooBig.Status -eq 'too-large' -and $tooBig.Chunks -eq 30 -and $tooBig.Notes[0] -match '90000 tekens' -and @($global:AVD_FAKE.Events | Where-Object { $_ -like 'ci-chunk:*' }).Count -eq 0) `
         -Message 'te groot: geen enkel stuk wordt opgehaald'
+    Assert-True -Condition ($tooBig.Selected.SignatureCut -and ((Format-ProofAvdCiLines -Ci $tooBig) -join "`n") -match 'na 90 seconden afgebroken') `
+        -Message 'een afgebroken lezing van de handtekeningen staat in de samenvatting'
     $retry = & $collect 'bad-chunk-once'
     Assert-True -Condition ($retry.Status -eq 'ok' -and @($global:AVD_FAKE.Events | Where-Object { $_ -like 'ci-chunk:*:1' }).Count -eq 2) -Message 'een stuk van de verkeerde lengte wordt opnieuw gevraagd'
     $lost = & $collect 'bad-chunk-always'
