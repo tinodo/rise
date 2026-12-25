@@ -580,4 +580,88 @@ Invoke-ImageTest -Name 'Format-RiseRelativeTime: seconden ten opzichte van een m
     }
 }
 
+Invoke-ImageTest -Name 'Registratiepoort: Wait-RiseEnforcementProven wacht alleen op een kanarie die nog loopt, nooit op een definitieve uitkomst, en een oude staat running is een fout' -Action {
+    $boot = [datetime]::SpecifyKind([datetime] '2026-12-25T12:00:00', 'Utc')
+    $clock = @{ Now = $boot.AddMinutes(3); Sleeps = 0; Reads = 0 }
+    $nowReader = { $clock.Now }.GetNewClosure()
+    $sleeper = { param($Seconds) $clock.Sleeps++; $clock.Now = $clock.Now.AddSeconds($Seconds) }.GetNewClosure()
+    $bootReader = { $boot }.GetNewClosure()
+    $newState = {
+        param([string] $Name, $Written, [string] $Phase = 'boot', $Recorded = $null)
+        if ($null -eq $Recorded) { $Recorded = $boot }
+        return [pscustomobject]@{ schemaVersion = 1; phase = $Phase; state = $Name; bootTime = (Format-RiseTime -Time $Recorded); startedTime = (Format-RiseTime -Time $Recorded.AddSeconds(50)); time = (Format-RiseTime -Time $Written); attempts = 3 }
+    }
+    $reset = { $clock.Now = $boot.AddMinutes(3); $clock.Sleeps = 0; $clock.Reads = 0 }
+    $wait = {
+        param([scriptblock] $StateReader, [int] $Timeout = 0, [int] $Poll = 10, [scriptblock] $BootReaderOverride = $null)
+        $arguments = @{ TimeoutSeconds = $Timeout; PollSeconds = $Poll; StateReader = $StateReader; BootTimeReader = $bootReader; Sleep = $sleeper; Now = $nowReader }
+        if ($null -ne $BootReaderOverride) { $arguments['BootTimeReader'] = $BootReaderOverride }
+        return (Wait-RiseEnforcementProven @arguments)
+    }
+
+    # Bewezen: meteen, zonder te slapen.
+    & $reset
+    $blockedReader = { & $newState 'blocked' $clock.Now }.GetNewClosure()
+    $proven = & $wait $blockedReader 60
+    Assert-True ($proven.Proven -and $proven.Code -ceq '' -and $proven.Polls -eq 1 -and $proven.State -ceq 'blocked' -and $proven.BootKnown) 'blocked voor deze opstart: bewezen na een controle'
+    Assert-Equal 0 $clock.Sleeps 'zonder te wachten'
+
+    # Een kanarie die nog loopt: wachten tot het bewijs er is.
+    & $reset
+    $running = { $clock.Reads++; if ($clock.Reads -ge 3) { return (& $newState 'blocked' $clock.Now) }; return (& $newState 'running' $clock.Now) }.GetNewClosure()
+    $later = & $wait $running 60 10
+    Assert-True ($later.Proven -and $later.Polls -eq 3) ('het bewijs komt bij de derde controle: ' + $later.Polls)
+    Assert-Equal 2 $clock.Sleeps 'twee keer gewacht'
+
+    # Het bewijs komt niet: pending na de wachttijd.
+    & $reset
+    $runningReader = { & $newState 'running' $clock.Now }.GetNewClosure()
+    $never = & $wait $runningReader 30 10
+    Assert-True (-not $never.Proven -and $never.Code -ceq 'applocker-proof-pending' -and $never.State -ceq 'running') 'running tot de tijd om is: pending'
+    Assert-Equal 4 $never.Polls 'gelezen op 0, 10, 20 en 30 seconden'
+    Assert-Equal 3 $clock.Sleeps 'drie keer gewacht'
+    & $reset
+    $once = & $wait $runningReader 0
+    Assert-True ($once.Polls -eq 1 -and $clock.Sleeps -eq 0 -and $once.Code -ceq 'applocker-proof-pending') 'zonder wachttijd een enkele controle'
+
+    # Definitieve uitkomsten wachten niet, ook niet met een lange wachttijd.
+    foreach ($case in @(@{ State = 'never'; Code = 'applocker-not-enforcing' }, @{ State = 'error'; Code = 'applocker-proof-error' })) {
+        & $reset
+        $finalReader = { & $newState $case.State $clock.Now }.GetNewClosure()
+        $final = & $wait $finalReader 600
+        Assert-True (-not $final.Proven -and $final.Code -ceq $case.Code -and $final.Polls -eq 1) ($case.State + ': ' + $case.Code + ' na een controle')
+        Assert-Equal 0 $clock.Sleeps ($case.State + ': niet gewacht')
+    }
+
+    # Een staat running die al langer dan 15 minuten niets meer schreef: de kanarie is zonder uitkomst gestopt.
+    & $reset
+    $staleReader = { & $newState 'running' $clock.Now.AddMinutes(-16) }.GetNewClosure()
+    $stale = & $wait $staleReader 600
+    Assert-True ($stale.Code -ceq 'applocker-proof-error' -and $clock.Sleeps -eq 0) 'running van 16 minuten geleden: applocker-proof-error, zonder te wachten'
+    & $reset
+    $freshReader = { & $newState 'running' $clock.Now.AddMinutes(-14) }.GetNewClosure()
+    $fresh = & $wait $freshReader 20 10
+    Assert-True ($fresh.Code -ceq 'applocker-proof-pending' -and $clock.Sleeps -eq 2) 'running van 14 minuten geleden: nog gewoon pending'
+    Assert-True ((Test-RiseEnforcementProven -State (& $newState 'running' $boot) -BootTime $boot).Code -ceq 'applocker-proof-pending') 'zonder -Now geen controle op de leeftijd (de probe wacht gewoon)'
+    Assert-True ((Test-RiseEnforcementProven -State (& $newState 'running' $boot) -BootTime $boot -Now $boot.AddMinutes(16)).Code -ceq 'applocker-proof-error') 'met -Now is een oude running een fout'
+
+    # Geen bewijs voor deze opstart: een andere opstart, een andere fase, geen staat, een lezer die faalt, een onbekende opstarttijd.
+    $otherBootReader = { & $newState 'blocked' $clock.Now 'boot' $boot.AddHours(-3) }.GetNewClosure()
+    $otherPhaseReader = { & $newState 'blocked' $clock.Now 'first-start' }.GetNewClosure()
+    foreach ($case in @(
+            @{ Name = 'blocked van een eerdere opstart'; Reader = $otherBootReader },
+            @{ Name = 'blocked in een andere fase'; Reader = $otherPhaseReader },
+            @{ Name = 'geen staat'; Reader = { $null } },
+            @{ Name = 'een lezer die faalt'; Reader = { throw 'bestand niet te lezen' } })) {
+        & $reset
+        $result = & $wait $case.Reader 20 10
+        Assert-True (-not $result.Proven -and $result.Code -ceq 'applocker-proof-pending') ($case.Name + ': pending, geen bewijs')
+        Assert-Equal 2 $clock.Sleeps ($case.Name + ': er is gewacht (het kan nog komen)')
+    }
+    & $reset
+    $noBootReader = { throw 'opstarttijd niet te lezen' }
+    $noBoot = & $wait $blockedReader 0 10 $noBootReader
+    Assert-True (-not $noBoot.Proven -and $noBoot.Code -ceq 'applocker-proof-pending' -and -not $noBoot.BootKnown) 'een opstarttijd die niet te lezen is: nooit bewezen, en BootKnown zegt het'
+}
+
 Write-TestSummary

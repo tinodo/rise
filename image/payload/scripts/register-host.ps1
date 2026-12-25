@@ -10,8 +10,13 @@
 # Het script herstart de machine nooit: de engine herstart de VM nadat de extensie is geslaagd.
 # Het token wordt nergens getoond of weggeschreven: niet in de uitvoer, niet in het logboek en niet in
 # een foutmelding. Zonder -Apply is dit een plan: de commando's staan er met <token> in plaats van het token.
-# Het script weigert te draaien als de eerste start niet is geslaagd, als Windows Installer logt, en als de
-# opdrachtregel van nieuwe processen in het beveiligingslogboek komt (het token staat op de opdrachtregel van msiexec).
+# Het script weigert te draaien als de eerste start niet is geslaagd, als de kanarie bij het opstarten voor DEZE opstart niet heeft bewezen dat AppLocker een student weigert (de registratiepoort, afsluitcode 3), als Windows Installer
+# logt, en als de opdrachtregel van nieuwe processen in het beveiligingslogboek komt (het token staat op de opdrachtregel van msiexec).
+# De registratiepoort. state\enforcement.json (de taak RISE Boot Canary, acceptance.ps1 -Canary -RecordState) moet voor de huidige opstart van Windows de staat blocked hebben (fase boot). Dat bewijs komt na de herstart van de
+# eerste start, dus de volgorde voor de engine is: eerste start, herstart, bewijs, registratie. Met -Apply wacht het script hoogstens -EnforcementWaitSeconds (standaard 0: een enkele controle; ongeveer 600 is genoeg voor een
+# kanarie die de herstelladder loopt) op een kanarie die nog loopt; een plan wacht nooit. Weigering: afsluitcode 3 en een regel FOUT met de reden applocker-proof-pending (nog niet bewezen: later opnieuw proberen),
+# applocker-not-enforcing of applocker-proof-error (definitief voor deze opstart: de VM herstarten of vervangen). Dit geldt voor elk image met een profiel, ook een auditversie: AppLocker staat altijd op Enabled.
+# Afsluitcodes: 0 geregistreerd (of het plan); 1 een fout (token, eerste start, installatie, registratie); 3 de registratiepoort.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
@@ -22,6 +27,8 @@ param(
     [string] $LibPath,
     [ValidateRange(0, 3600)] [int] $RegistrationTimeoutSeconds = 300,
     [ValidateRange(1, 300)] [int] $RegistrationPollSeconds = 5,
+    [ValidateRange(0, 3600)] [int] $EnforcementWaitSeconds = 0,
+    [ValidateRange(1, 120)] [int] $EnforcementPollSeconds = 10,
     [switch] $Apply,
     [hashtable] $Providers
 )
@@ -58,6 +65,22 @@ function Get-RegistrationVerdict {
     return (Test-RiseHostRegistered -State $state)
 }
 
+# De uitleg bij een weigering van de registratiepoort, per reden (zonder iets uit het token).
+function Get-EnforcementGateText {
+    param([string] $Code, [string] $State, [bool] $BootKnown)
+    if ($Code -ceq 'applocker-proof-pending') {
+        $seen = 'geen staat voor deze opstart'
+        if ($State) { $seen = 'staat ' + $State }
+        $boot = ''
+        if (-not $BootKnown) { $boot = '; de opstarttijd van Windows is niet te lezen' }
+        return ('de kanarie bij het opstarten heeft voor deze opstart nog niet bewezen dat AppLocker een student weigert (state\enforcement.json: ' + $seen + $boot + '). De host wordt niet geregistreerd. Probeer het later opnieuw, of geef -EnforcementWaitSeconds mee om op de kanarie te wachten.')
+    }
+    if ($Code -ceq 'applocker-not-enforcing') {
+        return 'de kanarie vond in deze opstart geen blokkade door AppLocker, ook niet na de herstelladder. De host wordt niet geregistreerd; herstart de VM of vervang hem.'
+    }
+    return 'de kanarie kon in deze opstart niet starten of stopte zonder uitkomst (de launcher, het account of de taak). De host wordt niet geregistreerd; herstart de VM of vervang hem.'
+}
+
 function Invoke-Register {
     if ($Apply) { Start-RiseLog -Name 'register-host' }
     try {
@@ -78,6 +101,21 @@ function Invoke-Register {
             Write-RiseLog -Message 'eerste start niet geslaagd; registratie geweigerd' -Level ERROR
             return 1
         }
+
+        # De registratiepoort: de agent komt er pas als AppLocker in DEZE opstart een student heeft geweigerd (zie de kop van dit script). Alleen met -Apply wacht het script op een kanarie die nog loopt.
+        $gateArguments = @{ TimeoutSeconds = 0; PollSeconds = $EnforcementPollSeconds }
+        if ($Apply) { $gateArguments['TimeoutSeconds'] = $EnforcementWaitSeconds }
+        foreach ($pair in @(@('EnforcementState', 'StateReader'), @('BootTime', 'BootTimeReader'), @('Sleep', 'Sleep'), @('Now', 'Now'))) {
+            $override = Get-Provider $pair[0] $null
+            if ($null -ne $override) { $gateArguments[$pair[1]] = $override }
+        }
+        $gate = Wait-RiseEnforcementProven @gateArguments
+        if (-not $gate.Proven) {
+            Add-Line ('FOUT: ' + $gate.Code + ': ' + (Get-EnforcementGateText -Code $gate.Code -State $gate.State -BootKnown $gate.BootKnown))
+            Write-RiseLog -Message ('registratie geweigerd: ' + $gate.Code + ' (staat ' + $(if ($gate.State) { $gate.State } else { 'geen' }) + ', ' + $gate.Polls + ' controle(s))') -Level ERROR
+            return 3
+        }
+        Write-RiseLog -Message ('registratiepoort: AppLocker weigerde een student in deze opstart (' + $gate.Polls + ' controle(s))')
 
         $problems = Get-RiseMsiLoggingProblems -Reader (Get-Provider 'PolicyReader' $null)
         if (@($problems).Count -gt 0) {
@@ -119,6 +157,7 @@ function Invoke-Register {
         $bootLoaderInstalled = @($installed | Where-Object { $_ -eq 'Remote Desktop Agent Boot Loader' }).Count -gt 0
 
         $agentProperties = @('REGISTRATIONTOKEN=' + $RegistrationToken)
+        Add-Line ('0. Eist dat de kanarie bij het opstarten voor deze opstart heeft bewezen dat AppLocker een student weigert (state\enforcement.json: blocked, fase boot). Zonder dat bewijs weigert het script met afsluitcode 3' + $(if ($Apply -and $EnforcementWaitSeconds -gt 0) { ' na hoogstens ' + $EnforcementWaitSeconds + ' seconden wachten' } else { ' (zonder wachttijd; geef -EnforcementWaitSeconds mee om te wachten)' }) + '.')
         Add-Line ('1. ' + (Get-RiseMsiCommandText -MsiPath $agent -Properties @('REGISTRATIONTOKEN=<token>')) + $(if ($agentInstalled) { ' (staat er al: wordt overgeslagen)' } else { '' }))
         Add-Line ('2. ' + (Get-RiseMsiCommandText -MsiPath $bootLoader) + $(if ($bootLoaderInstalled) { ' (staat er al: wordt overgeslagen)' } else { '' }))
         Add-Line ('3. Controleert de registratiestatus in HKLM\SOFTWARE\Microsoft\RDInfraAgent (IsRegistered 1 en RegistrationToken leeg), hoogstens ' + $RegistrationTimeoutSeconds + ' seconden, elke ' + $RegistrationPollSeconds + ' seconden. Zonder die status is het script mislukt, ook als agent en boot loader er al stonden.')
