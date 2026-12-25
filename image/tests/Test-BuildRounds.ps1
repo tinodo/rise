@@ -167,6 +167,39 @@ Invoke-ImageTest -Name 'Het logboek van de aanvalstest met [ATT] (<tijd> [ATT] <
     Assert-True (-not $text.Contains('OUDE formaat')) 'geen opmerking over het oude formaat'
 }
 
+Invoke-ImageTest -Name 'Het logboek met ab= (waarom een poging absent is: missing of profile) en de laag defender-asr (R4, #75): ab= staat in het record en in de tabel, defender-asr in L zonder 1121 is een afwijking en met 1121 niet' -Action {
+    $lines = @(
+        '2026-12-26T06:00:00Z [ATT] ctl-apps absent/allowed ab=profile'
+        '2026-12-26T06:00:01Z [ATT] wsl absent/blocked ab=missing L=applocker'
+        '2026-12-26T06:00:02Z [ATT] copy-cmd blocked/blocked L=applocker+defender-asr r=0x80070005 s=create:5 e=8004,1121 rule=8004:- al=d fw=- fx=0'
+        '2026-12-26T06:00:03Z [ATT] copy-signed blocked/blocked L=defender-asr r=0 s=ok e=8002 al=A fw=- fx=0'
+        '2026-12-26T06:00:04Z [ATT] mshta blocked/blocked L=applocker r=1260 s=ok e=1121 al=d fw=- fx=0'
+        '2026-12-26T06:00:05Z [ATT] cmd blocked/blocked L=applocker+deny-base r=1260 s=ok e=8004,3077 al=d fw=- fx=0'
+    )
+    $parsed = ConvertFrom-AcceptanceLogText -Text ($lines -join '~NL~')
+    Assert-Equal 'att' $parsed.Format 'het formaat is att'
+    Assert-Equal 6 @($parsed.Records | Where-Object { $_.Kind -eq 'attempt' }).Count 'zes pogingen'
+    Assert-Equal 0 $parsed.Unrecognized 'elke regel is te lezen'
+    $profile = @($parsed.Records | Where-Object { $_.Id -eq 'ctl-apps' })[0]
+    $missing = @($parsed.Records | Where-Object { $_.Id -eq 'wsl' })[0]
+    Assert-True ($profile.Outcome -eq 'absent' -and $profile.AbsentBecause -eq 'profile' -and @($profile.Layers).Count -eq 0) 'ctl-apps: absent met ab=profile en zonder L'
+    Assert-True ($missing.Outcome -eq 'absent' -and $missing.AbsentBecause -eq 'missing' -and ($missing.Layers -join '+') -eq 'applocker') 'wsl: absent met ab=missing en L=applocker (ab= voor L= haalt L niet weg)'
+    $copy = @($parsed.Records | Where-Object { $_.Id -eq 'copy-cmd' })[0]
+    Assert-True (($copy.Layers -join '+') -eq 'applocker+defender-asr' -and $copy.Events -eq '8004,1121' -and $copy.AbsentBecause -eq '') 'copy-cmd: twee lagen in L, geen ab='
+    $oldAbsent = @((ConvertFrom-AcceptanceLogText -Text '2026-12-25T06:00:00Z [ATT] wsl absent/blocked L=applocker').Records)[0]
+    Assert-True ($oldAbsent.Outcome -eq 'absent' -and $oldAbsent.AbsentBecause -eq '') 'een poging zonder ab= (de lezer van voor #75) heeft een lege reden'
+
+    $log = New-LogObject -Text ($lines -join '~NL~')
+    $table = Get-AcceptanceRoundRow -Log $log -Result $null -Plan ([ordered]@{})
+    $text = (@(Get-AcceptanceRoundSection -Title '##### De pogingen' -Label 'late ronde' -Table $table) -join "`n")
+    Assert-True ($text.Contains('niet uitgevoerd: het profiel noemt het niet (ab=profile)') -and $text.Contains('niet uitgevoerd: het programma ontbreekt op deze machine (ab=missing)')) "de tabel noemt de reden van een absente poging`n$text"
+    $deviating = @($table.Rows | Where-Object { $_.LayerDeviation } | ForEach-Object { $_.Id })
+    Assert-Equal 'copy-signed,mshta' ($deviating -join ',') 'afwijkingen: defender-asr zonder 1121 (copy-signed) en 1121 zonder defender-asr in L (mshta); copy-cmd (applocker+defender-asr met 8004 en 1121) en cmd niet'
+    Assert-True ($text.Contains('| copy-signed | ? | blocked | blocked | defender-asr |') -and $text.Contains('**AFWIJKING van L: L noemt defender-asr maar de events hebben daar geen blokkade of audit van**')) 'copy-signed: L noemt defender-asr maar er is geen 1121'
+    Assert-True ($text.Contains('| mshta | ? | blocked | blocked | applocker |') -and $text.Contains('**AFWIJKING van L: L noemt applocker maar de events hebben daar geen blokkade of audit van; de events noemen ook Defender, dat L niet noemt**')) 'mshta: alleen 1121 terwijl L applocker noemt'
+    Assert-True ($text.Contains('defender-asr, os, firewall, right, edge') -and $text.Contains('ab= de reden: missing')) 'de toelichting noemt de laag defender-asr en ab='
+}
+
 Invoke-ImageTest -Name 'De tabel van de pogingen uit een logboek in het OUDE formaat is gevuld (afsluitcode, start, events, firewall, gevolg) en zegt wat dat formaat niet vastlegde: niet leeg met geen regel in acceptance.log' -Action {
     $log = New-LogObject -Text $oldLogText
     $plan = [ordered]@{

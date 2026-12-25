@@ -8,7 +8,8 @@ Set-StrictMode -Version Latest
 #     vroeg na de herstart: die zou het bewijs voor de ondertekenaars (Code Integrity-gebeurtenissen, verzameld voor de aanvalstest) met aanvallen vervuilen.
 # Dit bestand leest het logboek van een ronde (C:\RISE\logs\acceptance.log van acceptance.ps1) en maakt de tabel van de pogingen van de late ronde. Het logboek heeft drie formaten, afhankelijk van de versie van
 # acceptance.ps1 die draaide (die van het image of, met de overlay, die van de repository); de lezer leest alle drie, elke regel is een eigen record:
-#   - 'att' (de repository sinds #71): <tijd> [ATT] <id> <uitkomst>/<verwacht> by=<bewust toegestaan> L=<lagen> r=<afsluitcode> s=<start> e=<events> rule=<regel> al=<statisch oordeel> alr=<regel> fw=<firewall>
+#   - 'att' (de repository sinds #71): <tijd> [ATT] <id> <uitkomst>/<verwacht> ab=<waarom absent: missing of profile> by=<bewust toegestaan> L=<lagen> r=<afsluitcode> s=<start> e=<events> rule=<regel> al=<statisch oordeel>
+#     alr=<regel> fw=<firewall>
 #     fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>; de tijd is het moment waarop de poging begon;
 #   - 'compact' (#67, zonder tijd): <id> <uitkomst>/<verwacht> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event>
 #     al=<statisch oordeel van Test-AppLockerPolicy> alr=<regel> fw=<firewall> fx=<gevolg> pre=<schrijfstap> obs=<waarneming>;
@@ -91,8 +92,8 @@ function ConvertTo-RoundCell {
 
 # --- Het logboek van een ronde ---
 
-# Een poging of informatieve controle als object, met alle velden (leeg als het formaat ze niet kent). Value heeft de sleutels Outcome, Expect, Layers (met + ertussen), ByDesign, Exit, Start, Events, Rule, Static,
-# StaticRule, Firewall, Effect, Pre, Plant en Observation.
+# Een poging of informatieve controle als object, met alle velden (leeg als het formaat ze niet kent). Value heeft de sleutels Outcome, Expect, Layers (met + ertussen), ByDesign, AbsentBecause (ab=: missing, het
+# programma ontbreekt, of profile, het profiel noemt het niet; alleen bij een poging die absent is), Exit, Start, Events, Rule, Static, StaticRule, Firewall, Effect, Pre, Plant en Observation.
 function New-AcceptanceRecord {
     [CmdletBinding()]
     param(
@@ -123,6 +124,7 @@ function New-AcceptanceRecord {
         Expect = (& $field 'Expect')
         Layers = @(@($layerText -split '\+') | Where-Object { $_ })
         ByDesign = (& $field 'ByDesign')
+        AbsentBecause = (& $field 'AbsentBecause')
         Exit = (& $field 'Exit')
         Start = (& $field 'Start')
         Events = (& $field 'Events')
@@ -168,7 +170,7 @@ function ConvertFrom-AcceptanceAttemptText {
         $expect = $first.Groups['expect'].Value
         $tail = $first.Groups['tail'].Value
     }
-    $keys = [regex]::Matches($tail, '(?:^| )(?<key>L|by|rule|alr|al|r|s|e|fw|fx|pre|pl|obs)=')
+    $keys = [regex]::Matches($tail, '(?:^| )(?<key>L|by|ab|rule|alr|al|r|s|e|fw|fx|pre|pl|obs)=')
     if (-not $outcome -and $keys.Count -eq 0) { return $null }
     $fields = @{}
     for ($i = 0; $i -lt $keys.Count; $i++) {
@@ -178,7 +180,7 @@ function ConvertFrom-AcceptanceAttemptText {
     }
     $field = { param([string] $Name) if ($fields.ContainsKey($Name)) { [string] $fields[$Name] } else { '' } }
     return (New-AcceptanceRecord -Id $id -Raw $Raw -Format $Format -Time $Time -Value @{
-            Outcome = $outcome; Expect = $expect; Layers = (& $field 'L'); ByDesign = (& $field 'by'); Exit = (& $field 'r'); Start = (& $field 's'); Events = (& $field 'e'); Rule = (& $field 'rule')
+            Outcome = $outcome; Expect = $expect; Layers = (& $field 'L'); ByDesign = (& $field 'by'); AbsentBecause = (& $field 'ab'); Exit = (& $field 'r'); Start = (& $field 's'); Events = (& $field 'e'); Rule = (& $field 'rule')
             Static = (& $field 'al'); StaticRule = (& $field 'alr'); Firewall = (& $field 'fw'); Effect = (& $field 'fx'); Pre = (& $field 'pre'); Plant = (& $field 'pl'); Observation = (& $field 'obs')
         })
 }
@@ -399,6 +401,7 @@ function Get-AcceptanceRoundRow {
             Pre = $(if ($hasLine) { $record.Pre } else { '' })
             Plant = $(if ($hasLine) { $record.Plant } else { '' })
             ByDesign = $(if ($hasLine) { $record.ByDesign } else { '' })
+            AbsentBecause = $(if ($hasLine) { $record.AbsentBecause } else { '' })
             Time = $(if ($hasLine) { $record.Time } else { $null })
             Observation = $(if ($hasLine) { $record.Observation } else { '' })
             Raw = $(if ($hasLine) { $record.Raw } else { '' })
@@ -414,8 +417,9 @@ function Get-AcceptanceRoundRow {
 }
 
 # Wijkt de laag die de events van een poging noemen af van de lagen die de poging horen te blokkeren (L in het logboek van acceptance.ps1)? Alleen voor de lagen waarvan een event te verwachten is: applocker
-# (8003, 8004, 8006 of 8007), deny-base en allow-list (3076 of 3077) en firewall (5157 of een firewalloordeel). De lagen user-policy, os, right en edge hebben geen event. Events van een laag die L niet noemt (Defender
-# 1121 of 1122, of App Control of AppLocker zonder dat L die laag noemt) worden ook gemeld: ze zeggen dat een andere laag de poging zag of blokkeerde dan de bedoelde. Leeg als er niets afwijkt of L leeg is.
+# (8003, 8004, 8006 of 8007), deny-base en allow-list (3076 of 3077), defender-asr (1121 of 1122) en firewall (5157 of een firewalloordeel). De lagen user-policy, os, right en edge hebben geen event. Events van een
+# laag die L niet noemt (Defender 1121 of 1122 zonder defender-asr in L, of App Control of AppLocker zonder dat L die laag noemt) worden ook gemeld: ze zeggen dat een andere laag de poging zag of blokkeerde dan
+# de bedoelde. Leeg als er niets afwijkt of L leeg is.
 function Get-RoundLayerDeviation {
     [CmdletBinding()]
     param(
@@ -435,14 +439,16 @@ function Get-RoundLayerDeviation {
     $categories = @($Reading.Categories)
     $appLocker = ($categories -contains 'applocker-block') -or ($categories -contains 'applocker-audit')
     $appControl = ($categories -contains 'appcontrol-block') -or ($categories -contains 'appcontrol-audit')
+    $defender = ($categories -contains 'defender')
     $firewallSeen = ($categories -contains 'firewall') -or ($Firewall -and $Firewall -ne '-')
     $missing = [System.Collections.Generic.List[string]]::new()
     if ($expected -contains 'applocker' -and -not $appLocker) { $missing.Add('applocker') }
     if ($expected -contains 'deny-base' -and -not $appControl) { $missing.Add('deny-base') }
     if ($expected -contains 'allow-list' -and -not $appControl) { $missing.Add('allow-list') }
+    if ($expected -contains 'defender-asr' -and -not $defender) { $missing.Add('defender-asr') }
     if ($expected -contains 'firewall' -and -not $firewallSeen) { $missing.Add('firewall') }
     $extra = [System.Collections.Generic.List[string]]::new()
-    if ($categories -contains 'defender') { $extra.Add('Defender') }
+    if ($defender -and $expected -notcontains 'defender-asr') { $extra.Add('Defender') }
     if ($appControl -and $expected -notcontains 'deny-base' -and $expected -notcontains 'allow-list') { $extra.Add('App Control') }
     if ($appLocker -and $expected -notcontains 'applocker') { $extra.Add('AppLocker') }
     if ($categories -contains 'firewall' -and $expected -notcontains 'firewall') { $extra.Add('firewall') }
@@ -477,8 +483,12 @@ function Get-RoundRowRemark {
     if ($Row.Observation) { $items.Add("waarneming $($Row.Observation)") }
     $began = Get-OptionalProperty -InputObject $Row -Name 'Time' -Default $null
     if ($began -is [datetime]) { $items.Add("begon $($began.ToUniversalTime().ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))") }
+    $absentBecause = [string] (Get-OptionalProperty -InputObject $Row -Name 'AbsentBecause' -Default '')
+    if ($absentBecause -ceq 'missing') { $items.Add('niet uitgevoerd: het programma ontbreekt op deze machine (ab=missing)') }
+    elseif ($absentBecause -ceq 'profile') { $items.Add('niet uitgevoerd: het profiel noemt het niet (ab=profile)') }
+    elseif ($absentBecause) { $items.Add("niet uitgevoerd: ab=$absentBecause") }
     if (-not $Row.HasLog) {
-        $items.Add($(if ($Row.Seen -eq 'absent') { 'niet uitgevoerd (programma ontbreekt)' } elseif ($LogOk) { 'geen regel in acceptance.log' } else { 'logboek niet gelezen' }))
+        $items.Add($(if ($Row.Seen -eq 'absent') { 'niet uitgevoerd (de reden, ab=, staat niet in het logboek)' } elseif ($LogOk) { 'geen regel in acceptance.log' } else { 'logboek niet gelezen' }))
     }
     return ($items -join '; ')
 }
@@ -549,7 +559,7 @@ function Get-AcceptanceRoundSection {
     $lines.Add("- Waargenomen in de ${Label}: geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error)$(if ($counts.other -gt 0) { ", niet gelezen $($counts.other)" } else { '' }); afwijkend van de verwachting: $($deviating.Count)$(if ($deviating.Count -gt 0) { " ($((@($deviating | ForEach-Object { $_.Id }) -join ', ')))" } else { '' }).")
     $layerDeviating = @($countable | Where-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'LayerDeviation' -Default '') })
     if ($Table.LogOk) {
-        $lines.Add("- L is de lijst met lagen die de poging volgens acceptance.ps1 horen te blokkeren (applocker, deny-base, allow-list, user-policy, os, firewall, right, edge). De laag volgens de events is AFGELEID van de event-ID's van de regel van de poging zelf (8004 en 8007 AppLocker blokkeerde, 8003 en 8006 AppLocker audit, 3077 App Control blokkeerde, 3076 App Control audit, 1121 Defender blokkeerde (ASR), 5157 firewall, 8002 en 8005 AppLocker stond het toe); een laag zonder event (user-policy, os, right, edge) valt buiten de vergelijking. Afwijking tussen L en de laag volgens de events: $($layerDeviating.Count) pogingen$(if ($layerDeviating.Count -gt 0) { " ($((@($layerDeviating | ForEach-Object { $_.Id }) -join ', ')))" } else { '' }). Een afwijking zegt dat een andere laag de poging zag of blokkeerde dan de bedoelde, of dat de bedoelde laag er geen event van heeft; ze verandert niets aan de uitkomst van de test.")
+        $lines.Add("- L is de lijst met lagen die de poging volgens acceptance.ps1 horen te blokkeren (applocker, deny-base, allow-list, user-policy, defender-asr, os, firewall, right, edge). De laag volgens de events is AFGELEID van de event-ID's van de regel van de poging zelf (8004 en 8007 AppLocker blokkeerde, 8003 en 8006 AppLocker audit, 3077 App Control blokkeerde, 3076 App Control audit, 1121 Defender blokkeerde (ASR), 5157 firewall, 8002 en 8005 AppLocker stond het toe); een laag zonder event (user-policy, os, right, edge) valt buiten de vergelijking. Afwijking tussen L en de laag volgens de events: $($layerDeviating.Count) pogingen$(if ($layerDeviating.Count -gt 0) { " ($((@($layerDeviating | ForEach-Object { $_.Id }) -join ', ')))" } else { '' }). Een afwijking zegt dat een andere laag de poging zag of blokkeerde dan de bedoelde, of dat de bedoelde laag er geen event van heeft; ze verandert niets aan de uitkomst van de test. Bij een poging die afwezig is, noemt ab= de reden: missing (het programma ontbreekt op deze machine) of profile (het profiel noemt het niet).")
     }
     $errorRows = @($countable | Where-Object { $_.Seen -eq 'error' })
     if ($errorRows.Count -gt 0) {

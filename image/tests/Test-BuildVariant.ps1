@@ -300,11 +300,12 @@ function Invoke-Capture {
 
 # De context van de teststap, zoals de pipeline hem maakt, met of zonder Experiments (mode test) en met of zonder postBuild.appControlVariant.
 function New-CycleContext {
-    param([string] $Name, [string] $AppControlMode = 'audit', [bool] $Experiments = $true, [bool] $WithVariant = $true)
+    param([string] $Name, [string] $AppControlMode = 'audit', [bool] $Experiments = $true, [bool] $WithVariant = $true, [string] $DenyBase = '')
 
     $config = Read-ImageConfig -Path 'image/config/rise-test.json'
     $config.postBuild.enabled = $true
     $config.appControl.mode = $AppControlMode
+    if ($DenyBase) { $config.appControl | Add-Member -NotePropertyName denyBase -NotePropertyValue $DenyBase -Force }
     $config.postBuild | Add-Member -NotePropertyName firstBootTimeoutMinutes -NotePropertyValue 10 -Force
     if ($WithVariant) {
         $config.postBuild | Add-Member -NotePropertyName appControlVariant -NotePropertyValue ([pscustomobject]@{ denyBase = 'enforced'; allowList = 'audit'; recoveryMinutes = 60 }) -Force
@@ -332,10 +333,10 @@ function New-CycleContext {
 
 # Een hele cyclus van een test-VM met de echte teststap en de nep-VM van de variant.
 function Invoke-VariantCycle {
-    param([string] $Name, [string] $Scenario = 'enforced', [hashtable] $Option = @{}, [string] $AppControlMode = 'audit', [bool] $Experiments = $true, [bool] $WithVariant = $true)
+    param([string] $Name, [string] $Scenario = 'enforced', [hashtable] $Option = @{}, [string] $AppControlMode = 'audit', [bool] $Experiments = $true, [bool] $WithVariant = $true, [string] $DenyBase = '')
 
     Reset-Sim -Scenario $Scenario -Option $Option
-    $context = New-CycleContext -Name $Name -AppControlMode $AppControlMode -Experiments $Experiments -WithVariant $WithVariant
+    $context = New-CycleContext -Name $Name -AppControlMode $AppControlMode -Experiments $Experiments -WithVariant $WithVariant -DenyBase $DenyBase
     $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
     $hook = $captured.Value
     return [pscustomobject]@{
@@ -654,6 +655,35 @@ try {
         Assert-True ($pending.What -eq 'de herstelknop van de gehandhaafde variant loopt' -and $pending.Until -eq $baseTime.AddMinutes(37)) 'de bewaker wacht op de herstelknop tot het einde van het venster'
     }
 
+    Invoke-ImageTest -Name 'De launcher-helper (haak voor Build-LaunchHelper.ps1 van de eigenaar van de payload): zonder script doet de plaatshouder niets en de sectie zegt het; een haak die mislukt stopt de variant voor er iets is gebouwd; een haak die slaagt laat de keten doorgaan' -Action {
+        $run = Invoke-Start -Scenario 'enforced' -Complete
+        $helper = $run.State.LaunchHelper
+        Assert-True ($null -ne $helper -and -not $helper.Ran -and $helper.Ok -and $helper.Detail.StartsWith('plaatshouder:')) 'de plaatshouder: niet gedraaid, niet mislukt, met de reden'
+        Assert-Equal 'gehandhaafd' $run.State.Outcome 'de keten loopt gewoon door'
+        $text = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $run.State; Acceptance = $null })) -join "`n")
+        Assert-True ($text.Contains('- Launcher-helper (RiseLaunch.exe') -and $text.Contains('niet gebouwd (plaatshouder: Build-LaunchHelper.ps1') -and $text.Contains('NIET gemeten (draait Run Command dan in Constrained Language Mode')) "de sectie noemt de helper`n$text"
+        try {
+            $script:VariantLaunchHelperHook = { param($Session, $State, $Settings) [pscustomobject]@{ Ran = $true; Ok = $false; Detail = 'csc.exe gaf afsluitcode 1' } }
+            $failed = Invoke-Start -Scenario 'enforced' -Complete
+            Assert-Equal 'launcher-helper-mislukt' $failed.State.Outcome 'een haak die mislukt'
+            Assert-Equal '' ($script:Sim.Parts -join ',') 'er is geen enkel controledeel gedraaid'
+            Assert-True ($script:Sim.Restarts -eq 0 -and $script:Sim.Chunks.Count -eq 0 -and -not $script:Sim.TaskRegistered -and $null -eq $failed.Guard.Variant) 'niets gebouwd, geen stuk gestuurd, geen herstelknop, niet herstart'
+            Assert-True ((@($failed.State.Notes) -join ' ').Contains('de launcher-helper kon niet worden gebouwd: csc.exe gaf afsluitcode 1; er is niets geactiveerd')) 'de notitie'
+            Assert-True ((Get-AppControlVariantOutcomeText -State $failed.State).StartsWith('niet geactiveerd: de launcher-helper kon niet worden gebouwd')) 'de uitkomst in woorden'
+            $failedText = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $failed.State; Acceptance = $null })) -join "`n")
+            Assert-True ($failedText.Contains('Launcher-helper (RiseLaunch.exe') -and $failedText.Contains('NIET gebouwd (csc.exe gaf afsluitcode 1)')) 'de sectie: NIET gebouwd met de reden'
+
+            $script:VariantLaunchHelperHook = { param($Session, $State, $Settings) [pscustomobject]@{ Ran = $true; Ok = $true; Detail = '' } }
+            $built = Invoke-Start -Scenario 'enforced' -Complete
+            Assert-Equal 'gehandhaafd' $built.State.Outcome 'een haak die slaagt: de keten gaat door'
+            $builtText = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $built.State; Acceptance = $null })) -join "`n")
+            Assert-True ($builtText.Contains('gebouwd op de test-VM voor de variant')) 'de sectie: gebouwd'
+        }
+        finally {
+            $script:VariantLaunchHelperHook = $null
+        }
+    }
+
     Invoke-ImageTest -Name 'De cyclus: met Experiments (mode test) en postBuild.appControlVariant draait de stap variant tussen het bewijs en de aanvalstest en variant-einde na de eindstand; de test telt nooit als geslaagd' -Action {
         $run = Invoke-VariantCycle -Name 'cycle-1'
         $cycle = $run.Cycle
@@ -696,6 +726,13 @@ try {
         Assert-Equal 1 @($run.Cycle.Warnings | Where-Object { $_.Contains('werkt alleen als appControl.mode audit is') }).Count 'de waarschuwing'
     }
 
+    Invoke-ImageTest -Name 'De cyclus: is de verbodsbasis van het image al gehandhaafd (appControl.denyBase enforced, een gemengde ronde), dan is er geen auditversie om te vervangen en wordt de variant overgeslagen met een waarschuwing' -Action {
+        $run = Invoke-VariantCycle -Name 'cycle-3b' -DenyBase 'enforced'
+        Assert-True ($null -eq $run.Cycle.Variant) 'geen variant'
+        Assert-Equal 0 @($run.Sim.Parts).Count 'geen controledeel op de VM'
+        Assert-Equal 1 @($run.Cycle.Warnings | Where-Object { $_.Contains('de verbodsbasis van het image is al gehandhaafd') }).Count 'de waarschuwing'
+    }
+
     Invoke-ImageTest -Name 'De cyclus: een gehandhaafde ronde die de VM-agent breekt zonder herstel geeft een fout van de VM, de sectie meldt het en de VM wordt toch verwijderd' -Action {
         $run = Invoke-VariantCycle -Name 'cycle-4' -Scenario 'dead'
         $cycle = $run.Cycle
@@ -725,4 +762,6 @@ finally {
     $env:AZURE_SUBSCRIPTION_ID = $previousSubscription
     Remove-TestWorkspace -Path $work
 }
+
+Write-TestSummary
 

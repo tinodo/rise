@@ -69,6 +69,7 @@ function New-AppControlVariantState {
         Notes = [System.Collections.Generic.List[string]]::new()
         Times = [System.Collections.Generic.List[object]]::new()
         Package = $null
+        LaunchHelper = $null
         BlockNames = @()
         Build = $null
         Before = $null
@@ -609,6 +610,32 @@ function Stop-VariantGuard {
     if ($null -ne $Guard) { Clear-VmGuardVariant -Guard $Guard }
 }
 
+# De haak voor de launcher-helper (RiseLaunch.exe) van de eigenaar van de payload. Onder een gehandhaafde toegestane lijst werkt Add-Type niet meer, dus de launcher van de aanvalstest en de kanarie hebben een helper nodig
+# die bij de bouw met csc.exe is gecompileerd. Die helper moet op de test-VM staan VOORDAT de variant wordt gebouwd, want de VM draait dan nog in FullLanguage. Het VM-kant script (Build-LaunchHelper.ps1, een plan-modus
+# en -Apply, als SYSTEM) is er nog niet: deze functie is de PLAATSHOUDER en doet niets. Zodra de interface bekend is, zet een volgende commit in $script:VariantLaunchHelperHook een scriptblock
+# { param($Session, $State, $Settings) } dat het script draait en { Ran; Ok; Detail } teruggeeft; zonder codewijziging in de keten zelf. Ok onwaar stopt de variant voor er iets is gebouwd of geactiveerd.
+$script:VariantLaunchHelperHook = $null
+
+function Invoke-VariantLaunchHelper {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [object] $State,
+
+        [Parameter(Mandatory)]
+        [object] $Settings
+    )
+
+    if ($null -eq $script:VariantLaunchHelperHook) {
+        return [pscustomobject]@{ Ran = $false; Ok = $true; Detail = 'plaatshouder: Build-LaunchHelper.ps1 van de eigenaar van de payload is er nog niet, dus de stap doet niets' }
+    }
+    $result = & $script:VariantLaunchHelperHook $Session $State $Settings
+    return [pscustomobject]@{ Ran = ((Get-OptionalProperty -InputObject $result -Name 'Ran' -Default $false) -eq $true); Ok = ((Get-OptionalProperty -InputObject $result -Name 'Ok' -Default $false) -eq $true); Detail = [string] (Get-OptionalProperty -InputObject $result -Name 'Detail' -Default '') }
+}
+
 # De start van de variant, tussen het bewijs en de aanvalstest: bouwen, de herstelknop plaatsen, activeren, herstarten, wachten op de agent, de staat controleren en in het gehandhaafde venster de probe en de
 # kanarie draaien. Gooit alleen als de VM na het venster van de herstelknop niet meer te lezen is (dan kan de rest van de test niet draaien); al het andere staat in State (Outcome, Notes, ...). Wat er
 # daarna in de cyclus draait (aanvalstest, lagen, eindstand) draait in het gehandhaafde venster, en Complete-AppControlVariant sluit af.
@@ -642,6 +669,14 @@ function Invoke-AppControlVariantStart {
         if ($null -ne $remaining -and $remaining -lt $needed) {
             $State.Outcome = 'overgeslagen-tijd'
             $notes.Add("de run heeft nog $([int] [math]::Floor([math]::Max([double] 0, [double] $remaining))) minuten en de variant heeft er minstens $needed nodig (het venster van de herstelknop van $($State.RecoveryMinutes) minuten en ongeveer $($script:VariantWorkMinutes) minuten voor bouwen, herstarten en de tests)")
+            return
+        }
+        $State.Phase = 'launcher-helper'
+        $helper = Invoke-VariantLaunchHelper -Session $Session -State $State -Settings $Settings
+        $State.LaunchHelper = $helper
+        if (-not $helper.Ok) {
+            $State.Outcome = 'launcher-helper-mislukt'
+            $notes.Add("de launcher-helper kon niet worden gebouwd: $($helper.Detail); er is niets geactiveerd")
             return
         }
         $State.Phase = 'pakket'
@@ -886,6 +921,7 @@ function Get-AppControlVariantOutcomeText {
         'niet-geladen' { return "de variant is niet geladen na de herstart (nog de versie van het image)$detail" }
         'overgeslagen-tijd' { return "overgeslagen: te weinig tijd$detail" }
         'pakket-mislukt' { return "overgeslagen: het pakket met de bronnen kon niet worden gemaakt$detail" }
+        'launcher-helper-mislukt' { return "niet geactiveerd: de launcher-helper kon niet worden gebouwd$detail" }
         'bouwen-mislukt' { return "niet geactiveerd: de bouwstap op de VM mislukte$detail" }
         'staat-onleesbaar' { return "niet geactiveerd of niet te beoordelen: de staat van de VM is niet te lezen$detail" }
         'activeren-mislukt' { return "niet geactiveerd: CiTool weigerde de variant$detail" }
@@ -958,6 +994,11 @@ function Get-AppControlVariantSectionLine {
     $lines.Add('')
     $lines.Add("- $($script:VariantBanner).")
     $lines.Add("- Variant: verbodsbasis $($state.DenyBase) (de auditversie van het image wordt vervangen door een gehandhaafde versie met dezelfde beleids-ID), toegestane lijst $($state.AllowList) (niet gewijzigd). Herstelknop: $($state.RecoveryMinutes) minuten.")
+    $helper = Get-OptionalProperty -InputObject $state -Name 'LaunchHelper' -Default $null
+    if ($null -ne $helper) {
+        $helperText = $(if ($helper.Ran -and $helper.Ok) { 'gebouwd op de test-VM voor de variant' } elseif ($helper.Ran) { 'NIET gebouwd' } else { 'niet gebouwd' })
+        $lines.Add("- Launcher-helper (RiseLaunch.exe, bij de bouw met csc.exe gecompileerd, nodig omdat Add-Type onder een gehandhaafde toegestane lijst niet werkt): $helperText$(if ($helper.Detail) { " ($($helper.Detail))" } else { '' }). De verbodsbasis van fase 1 heeft hem naar verwachting niet nodig voor het beleid zelf; of de launcher van de kanarie en de aanvalstest in het gehandhaafde venster werkt, is NIET gemeten (draait Run Command dan in Constrained Language Mode, dan melden ze launcher-unavailable).")
+    }
     $lines.Add("- Uitkomst: $(Get-AppControlVariantOutcomeText -State $state).")
     $build = $state.Build
     if ($null -ne $build -and $build.Ok) {
