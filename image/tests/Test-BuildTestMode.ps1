@@ -128,7 +128,7 @@ function Invoke-PostBuildTests {
         $Context.TestVmSink.Add(@{ Size = 'Standard_D4s_v5'; Minutes = [double] 30; NetworkMinutes = [double] 30; Region = 'westeurope'; Gallery = 'rise_exam_primary' })
         $script:Fake.Vms.Add("vm-risetest-$i")
     }
-    return [pscustomobject]@{ Passed = [bool] $hook.Passed; TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }); OverlayLines = $(if ($hook.ContainsKey('OverlayLines')) { @($hook.OverlayLines) } else { @() }); VariantLines = $(if ($hook.ContainsKey('VariantLines')) { @($hook.VariantLines) } else { @() }) }
+    return [pscustomobject]@{ Passed = [bool] $hook.Passed; FailureReason = $(if ($hook.ContainsKey('FailureReason')) { [string] $hook.FailureReason } else { '' }); TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }); OverlayLines = $(if ($hook.ContainsKey('OverlayLines')) { @($hook.OverlayLines) } else { @() }); VariantLines = $(if ($hook.ContainsKey('VariantLines')) { @($hook.VariantLines) } else { @() }) }
 }
 
 function Invoke-Capture {
@@ -309,9 +309,12 @@ try {
     }
 
     Invoke-ImageTest -Name 'Mode test: een mislukte teststap laat de run mislukken met de samenvatting, de diagnose en de kosten van de VM; daarna ruimt de opruimstap de VM en de groep op' -Action {
-        $hook = @{ Passed = $false; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT', '  - Fout in stap eerste-start: De eerste start was na 10 minuten niet klaar.'); DiagnoseLines = @('#### Test-VM 1 (gallery rise_exam_primary, regio westeurope)', '', 'Alles is ruw en afgekapt.'); Vms = 1 }
+        $hook = @{ Passed = $false; FailureReason = 'Test-VM 1 (gallery rise_exam_primary): AppLocker handhaaft niet: de kanarie werd in 12 minuten (29 pogingen, van 57 s tot 777 s na het opstarten van Windows) nooit geblokkeerd. AppLocker staat in elke configuratie op Enabled.'; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT', '  - Fout in stap eerste-start: De eerste start was na 10 minuten niet klaar.'); DiagnoseLines = @('#### Test-VM 1 (gallery rise_exam_primary, regio westeurope)', '', 'Alles is ruw en afgekapt.'); Vms = 1 }
         $run = Invoke-ModeRun -Name 'f1' -Option @{ Hook = $hook }
         Assert-True ($run.Error -match 'De tests van versie 2026\.12\.1 zijn niet geslaagd') "de run mislukt (fout: '$($run.Error)')"
+        Assert-True ($run.Error.Contains('Reden: Test-VM 1 (gallery rise_exam_primary): AppLocker handhaaft niet: de kanarie werd in 12 minuten')) "de reden van de teststap staat in de fout (fout: '$($run.Error)')"
+        $topTable = ($run.Summary -split "`n" | Select-Object -First 16) -join "`n"
+        Assert-True ($topTable -match '\| Resultaat \| mislukt \|' -and $topTable -match '\| Fout \| De tests van versie 2026\.12\.1 zijn niet geslaagd\. Reden: Test-VM 1 \(gallery rise_exam_primary\): AppLocker handhaaft niet:') 'de reden staat bovenaan de samenvatting, in de rij Fout van de tabel'
         Assert-True ($run.Summary -match '\| Resultaat \| mislukt \|') 'de samenvatting zegt mislukt'
         Assert-True ($run.Summary -match 'Fout in stap eerste-start') 'met de regels van de teststap'
         Assert-True ($run.Summary -match '### Diagnose eerste start\s+#### Test-VM 1') 'en de diagnose'

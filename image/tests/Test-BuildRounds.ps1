@@ -288,19 +288,26 @@ Invoke-ImageTest -Name 'Het ECHTE logboek van de aanvalstest (run 51734349803, 2
     Assert-True (($context -join "`n").Contains('acl C:\Windows\Tasks: NT AUTHORITY\Authenticated Users:(RX,WD)') -and ($context -join "`n").Contains('acl C:\Windows\Temp: BUILTIN\Users:(CI)(S,WD,AD,X)') -and ($context -join "`n").Contains('App Control: toegestane lijst audit, verbodsbasis audit')) 'de ACL''s van C:\Windows\Tasks en C:\Windows\Temp en de modus van App Control staan in de context'
 }
 
-Invoke-ImageTest -Name 'De waarschuwingen over de kanarie en de momentopname: nooit geblokkeerd, niet gemeten, overgeslagen of niet gelukt is een waarschuwing en nooit een mislukte test' -Action {
+Invoke-ImageTest -Name 'De waarschuwingen en de fout over de kanarie: nooit geblokkeerd is een fout van de test (in elke modus), niet gemeten, overgeslagen of niet gelukt blijft een waarschuwing' -Action {
     $canary = { param([hashtable] $Fields) $base = @{ Attempted = $true; Ok = $true; Problem = ''; Skipped = ''; Enforced = $false; Stop = 'limit'; Attempts = 2; First = 96; Last = 123; BlockedAt = -1; BlockedApply = -1; Minutes = 12; Cleanup = $true; Samples = @() }; foreach ($key in $Fields.Keys) { $base[$key] = $Fields[$key] }; [pscustomobject] $base }
     $early = { param($Canary, [string] $Detail = '') [pscustomobject]@{ Attempted = $true; When = 'x'; Detail = $Detail; Timeline = $null; SnapshotUtc = $null; Canary = $Canary } }
     Assert-Equal 0 @(Get-EarlyRoundWarning -Early $null).Count 'zonder kanarie-stap geen waarschuwing'
+    Assert-Equal '' (Get-CanaryNotEnforcingProblem -Early $null) 'zonder kanarie-stap geen fout'
     Assert-Equal 0 @(Get-EarlyRoundWarning -Early (& $early (& $canary @{ Enforced = $true; Stop = 'blocked'; BlockedAt = 123; BlockedApply = 583 }))).Count 'een kanarie die blokkeerde: geen waarschuwing'
-    $never = @(Get-EarlyRoundWarning -Early (& $early (& $canary @{})))
-    Assert-True ($never.Count -eq 1 -and $never[0].StartsWith('AppLocker handhaaft niet: de kanarie werd in 12 minuten (2 pogingen, van 96 s tot 123 s na het opstarten van Windows) nooit geblokkeerd.') -and $never[0].Contains('De late ronde van de aanvalstest is toch uitgevoerd')) "nooit geblokkeerd ($($never -join ' | '))"
+    Assert-Equal '' (Get-CanaryNotEnforcingProblem -Early (& $early (& $canary @{ Enforced = $true; Stop = 'blocked'; BlockedAt = 123; BlockedApply = 583 }))) 'een kanarie die blokkeerde: geen fout'
+    $neverEarly = & $early (& $canary @{})
+    Assert-Equal 0 @(Get-EarlyRoundWarning -Early $neverEarly).Count 'een kanarie die nooit blokkeerde is geen waarschuwing meer'
+    $never = Get-CanaryNotEnforcingProblem -Early $neverEarly
+    Assert-True ($never.StartsWith('AppLocker handhaaft niet: de kanarie werd in 12 minuten (2 pogingen, van 96 s tot 123 s na het opstarten van Windows) nooit geblokkeerd. AppLocker staat in elke configuratie op Enabled (appControl.mode audit geldt alleen voor App Control (WDAC)): dit is in elke modus een fout') -and $never.Contains('de versie wordt niet geaccepteerd') -and $never.Contains('De late ronde van de aanvalstest is toch uitgevoerd')) "nooit geblokkeerd is een fout ($never)"
     $fails = @(Get-EarlyRoundWarning -Early (& $early (& $canary @{ Stop = 'fails'; Attempts = 3 })))
     Assert-True ($fails.Count -eq 1 -and $fails[0].Contains('niet te beoordelen') -and $fails[0].Contains('NIET gemeten')) 'starten die mislukten zonder oordeel over AppLocker'
+    Assert-Equal '' (Get-CanaryNotEnforcingProblem -Early (& $early (& $canary @{ Stop = 'fails'; Attempts = 3 }))) 'zonder oordeel is geen fout: het is NIET gemeten'
     $skipped = @(Get-EarlyRoundWarning -Early (& $early (New-CanarySkipped -Reason 'er zijn nog maar 30 minuten over')))
     Assert-True ($skipped.Count -eq 1 -and $skipped[0].Contains('is overgeslagen: er zijn nog maar 30 minuten over') -and $skipped[0].Contains('NIET gemeten')) 'een overgeslagen kanarie'
+    Assert-Equal '' (Get-CanaryNotEnforcingProblem -Early (& $early (New-CanarySkipped -Reason 'er zijn nog maar 30 minuten over'))) 'een overgeslagen kanarie is geen fout'
     $notRun = @(Get-EarlyRoundWarning -Early (& $early (& $canary @{ Ok = $false; Problem = 'de kanarie draaide niet op de VM: de launcher is niet bruikbaar (Add-Type)' })))
     Assert-True ($notRun.Count -eq 1 -and $notRun[0].Contains('niet gelukt: de kanarie draaide niet op de VM') -and $notRun[0].Contains('NIET gemeten')) 'een kanarie die niet draaide'
+    Assert-Equal '' (Get-CanaryNotEnforcingProblem -Early (& $early (& $canary @{ Ok = $false; Problem = 'de kanarie draaide niet op de VM' }))) 'een kanarie die niet draaide is geen fout'
     $noSnapshot = @(Get-EarlyRoundWarning -Early (& $early (& $canary @{ Enforced = $true; Stop = 'blocked'; BlockedAt = 123; BlockedApply = 583 }) 'overgeslagen: agent onbereikbaar'))
     Assert-True ($noSnapshot.Count -eq 1 -and $noSnapshot[0].Contains('De momentopname van de tijden na de kanarie is niet gelukt: overgeslagen: agent onbereikbaar') -and $noSnapshot[0].Contains('NIET gemeten')) 'een momentopname die niet lukte'
     Assert-True ((Get-CanaryStatusText -Canary (& $canary @{})).StartsWith('AppLocker handhaaft niet:') -and (Get-CanaryStatusText -Canary $null) -eq 'niet gedraaid') 'de zin voor de regel van de test-VM'
@@ -577,7 +584,7 @@ Invoke-ImageTest -Name 'De sectie over de kanarie: de uitkomst vet (ook AppLocke
     Assert-True ((@(Get-CanarySection -Canary $null -Boot $null) -join "`n").Contains('De kanarie is niet gedraaid: de stap direct na de herstart draait alleen in de test van een auditbouw')) 'zonder kanarie'
 }
 
-Invoke-ImageTest -Name 'De stap na de herstart: eerst de kanarie, dan de momentopname van de tijden (met het venster vanaf de kanarie); een kanarie die nooit blokkeert houdt de momentopname niet tegen en niets laat de test mislukken' -Action {
+Invoke-ImageTest -Name 'De stap na de herstart: eerst de kanarie, dan de momentopname van de tijden (met het venster vanaf de kanarie); een kanarie die nooit blokkeert houdt de momentopname niet tegen en is een fout van de test, een kanarie die niet draaide een waarschuwing' -Action {
     Reset-Fake
     $file = New-CanaryFile -Kind 'never'
     $script:Replies['canary'] = (New-Reply -StdOut (New-CanaryHeader -Kind 'never' -File $file))
@@ -591,7 +598,8 @@ Invoke-ImageTest -Name 'De stap na de herstart: eerst de kanarie, dan de momento
     $timelineCall = @($script:Calls | Where-Object { $_.Text -match '\$RiseTimelinePart' })[0]
     Assert-True ($timelineCall.Text -match "(?m)^\`$RiseTimelineSince = '\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z'\r?$") 'de momentopname krijgt een venster vanaf de kanarie (de student bestaat alleen tijdens een ronde)'
     $warnings = @(Get-EarlyRoundWarning -Early $early)
-    Assert-True ($warnings.Count -eq 1 -and $warnings[0].StartsWith('AppLocker handhaaft niet: de kanarie werd in 12 minuten')) "AppLocker handhaaft niet is een waarschuwing, geen mislukte test ($($warnings -join ' | '))"
+    Assert-Equal 0 $warnings.Count "AppLocker handhaaft niet is geen waarschuwing meer ($($warnings -join ' | '))"
+    Assert-True ((Get-CanaryNotEnforcingProblem -Early $early).StartsWith('AppLocker handhaaft niet: de kanarie werd in 12 minuten')) 'maar een fout van de test (Get-CanaryNotEnforcingProblem)'
 
     # Een kanarie die niet draait (een ouder image zonder launcher) laat de momentopname doorgaan.
     Reset-Fake
