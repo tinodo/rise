@@ -8,6 +8,9 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'FirstBootFirewall.Lib.ps1')
 . (Join-Path $PSScriptRoot 'EndState.Lib.ps1')
 . (Join-Path $PSScriptRoot 'AppControlLayers.Lib.ps1')
+. (Join-Path $PSScriptRoot 'BootTimeline.Lib.ps1')
+. (Join-Path $PSScriptRoot 'AcceptanceRounds.Lib.ps1')
+. (Join-Path $PSScriptRoot 'EnforcementCanary.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -1928,6 +1931,10 @@ function Format-TestVmLine {
     $layers = Get-OptionalProperty -InputObject $Result -Name 'Layers'
     if ($null -ne $layers) {
         $lines.Add("  - Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): $(Get-LayersStatusText -Layers $layers); zie de sectie 'Welke laag deed wat' hieronder.")
+    }
+    $earlyRound = Get-OptionalProperty -InputObject $Result -Name 'Early'
+    if ($null -ne $earlyRound -and (Get-OptionalProperty -InputObject $earlyRound -Name 'Attempted' -Default $false) -eq $true) {
+        $lines.Add("  - Kanarie (hoe snel na het opstarten handhaaft AppLocker, $($earlyRound.When)): $(Get-CanaryStatusText -Canary (Get-OptionalProperty -InputObject $earlyRound -Name 'Canary')); zie de sectie 'Welke laag deed wat'.")
     }
     if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Diagnose')) {
         $lines.Add("  - Diagnose van de eerste start: zie de sectie 'Diagnose eerste start' hieronder.")

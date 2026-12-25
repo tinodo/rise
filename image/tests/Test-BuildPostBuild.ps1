@@ -214,6 +214,8 @@ function New-EndStateFakeText {
 function New-LayersFakeText {
     param([string] $Part)
     $json = switch ($Part) {
+        'timeline' { '{"ok":true,"part":"timeline","boot":0,"appidstart":0,"events":0,"limited":false}' }
+        'userdata' { '{"ok":true,"part":"userdata","events":0,"limited":false}' }
         'acceptance' { '{"ok":true,"part":"acceptance","plan":0,"log":0,"attempts":0,"limited":false}' }
         'state' { '{"ok":true,"part":"state","appid":"Running","collections":0,"enforced":0,"audit":0,"fingerprint":"unknown","citool":0,"limited":false}' }
         'wdac' { '{"ok":true,"part":"wdac","logsize":-1,"maxsize":-1,"records":-1,"oldest":-1,"usermode":-1,"events3099":-1,"read":0,"window":0,"capped":false,"limited":false}' }
@@ -252,6 +254,7 @@ function Set-FakeAz {
         EntraLog = $null
         EndState = $null
         Layers = $null
+        Canary = $null
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -279,6 +282,7 @@ function Set-FakeAz {
         EndStateScripts = [System.Collections.Generic.List[string]]::new()
         LayersReads = 0
         LayersParts = [System.Collections.Generic.List[string]]::new()
+        CanaryRuns = 0
         ReplicationCalls = 0
         AgentPolls = 0
         ProbeIndex = 0
@@ -446,6 +450,27 @@ function Invoke-VmFakeCommand {
                     return New-RunCommandAnswer -StdOut $endState
                 }
                 return New-RunCommandAnswer -StdOut (New-EndStateFakeText -Fields $(if ($null -ne $endState) { $endState } else { @{} }))
+            }
+            if ($text -match '(?m)^# Run-EnforcementCanary\.ps1 - ') {
+                # De echte uitvoer van de kanarie is getest in Test-BuildCanary.vm.ps1 en Test-BuildRounds.ps1; hier antwoordt de nep-VM met een image zonder launcher (de kanarie draait dan niet) of met de tekst van de optie Canary.
+                $fake.CanaryRuns++
+                $canaryOption = $options.Canary
+                if ($canaryOption -is [string]) {
+                    if ($canaryOption -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                    return New-RunCommandAnswer -StdOut $canaryOption
+                }
+                return New-RunCommandAnswer -StdOut ('De kanarie draaide niet: module-missing: RiseLaunch.psm1 ontbreekt' + "`n" + 'RISE-CANARY {"ok":false,"action":"canary","reason":"module-missing","detail":"C:\\RISE\\bin\\lib\\RiseLaunch.psm1 ontbreekt op de VM"}')
+            }
+            if ($text -match '(?m)^# Read-BootTimeline\.ps1 - ') {
+                $fake.LayersReads++
+                $timelinePart = [regex]::Match($text, "(?m)^\`$RiseTimelinePart = '([a-z-]+)'").Groups[1].Value
+                $fake.LayersParts.Add($timelinePart)
+                $layers = $options.Layers
+                if ($layers -is [string]) {
+                    if ($layers -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                    return New-RunCommandAnswer -StdOut $layers
+                }
+                return New-RunCommandAnswer -StdOut (New-LayersFakeText -Part $timelinePart)
             }
             if ($text -match '(?m)^# Read-AppControlLayers\.ps1 - ') {
                 # De echte uitvoer van het script is getest in Test-BuildLayersScript.vm.ps1 en Test-BuildLayers.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm (zonder logboek van de aanvalstest).
@@ -1155,17 +1180,20 @@ try {
         $all = $script:VmFake.ScriptTexts
         Assert-True ($all[$all.Count - 1] -match '(?m)^# Read-EndState\.ps1 - ') 'de eindstand is de laatste Run Command-aanroep, na de aanvalstest en na de lagen'
         Assert-True (@(2..9 | Where-Object { $all[$all.Count - $_] -match '(?m)^# Read-AppControlLayers\.ps1 - ' }).Count -eq 8) 'daarvoor de acht delen van Welke laag deed wat'
-        Assert-True ($all[$all.Count - 10] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'daarvoor het laatste stuk van de aanvalstest'
+        Assert-True ($all[$all.Count - 10] -match '(?m)^# Read-BootTimeline\.ps1 - ' -and $all[$all.Count - 10] -match "(?m)^\`$RiseTimelinePart = 'userdata'" -and $all[$all.Count - 11] -match "(?m)^\`$RiseTimelinePart = 'timeline'") 'en daarvoor de tijden en de ruwe UserData (Read-BootTimeline.ps1)'
+        Assert-True ($all[$all.Count - 12] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'daarvoor het laatste stuk van de aanvalstest'
+        Assert-Equal 0 $script:VmFake.CanaryRuns 'in de gehandhaafde ronde draait de kanarie niet: ze heeft FullLanguage nodig (de launcher)'
+        Assert-Equal 0 @($all | Where-Object { $_ -match '(?m)^# Run-EnforcementCanary\.ps1 - ' }).Count 'er is geen kanarie en geen vroege ronde van de aanvalstest in de gehandhaafde ronde'
         Assert-Equal 1 $script:VmFake.EndStateReads 'de eindstand is een keer gelezen'
         Assert-Equal 1 $script:VmFake.AcceptanceRuns 'de aanvalstest draaide een keer (Run-Acceptance.ps1, met -Apply)'
         Assert-True ($script:VmFake.AcceptanceChunkReads -ge 1) 'en het resultaat is in stukken gelezen'
         Assert-Equal 1 $script:VmFake.FirewallReads 'de firewall van de eerste start is een keer gelezen'
 
         $texts = @($script:VmFake.ScriptTexts | ForEach-Object { $_.Trim() })
-        $clmSafe = 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState|Read-AppControlLayers)\.ps1 - '
+        $clmSafe = 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState|Read-AppControlLayers|Read-BootTimeline)\.ps1 - '
         $outsiders = @($texts | Where-Object { $_ -ne 'C:\RISE\probe.ps1' -and $_ -notmatch $clmSafe })
         Assert-Equal 0 $outsiders.Count "in de gehandhaafde ronde draait alleen wat in het image staat, op de scripts na die voor Constrained Language Mode zijn geschreven (de controle van het image, de aanvalstest met haar stukken, het lezen van de firewall, de lagen en de eindstand): $(@($outsiders | ForEach-Object { $_.Substring(0, [math]::Min(60, $_.Length)) }) -join ' | ')"
-        foreach ($name in 'Run-Acceptance', 'Read-AcceptanceChunk', 'Read-FirstBootFirewall', 'Read-EndState', 'Read-AppControlLayers') {
+        foreach ($name in 'Run-Acceptance', 'Read-AcceptanceChunk', 'Read-FirstBootFirewall', 'Read-EndState', 'Read-AppControlLayers', 'Read-BootTimeline') {
             $own = @($texts | Where-Object { $_ -match "(?m)^# $name\.ps1 - " })
             Assert-True ($own.Count -ge 1 -and @($own | Where-Object { $_ -match '\[(?!regex\]|string\])[A-Za-z.]+\]::' }).Count -eq 0) "$name.ps1 gebruikt alleen [regex] en [string] als .NET-aanroep (Constrained Language Mode)"
         }
@@ -1637,8 +1665,11 @@ try {
         Assert-True ($text.Contains('Auditronde (appControl.mode audit): de modus geldt voor App Control (WDAC). Dat AppLocker dan ook niets blokkeert, is NIET vastgesteld')) 'de uitleg: audit geldt voor App Control en dat AppLocker niets blokkeert is niet vastgesteld'
         Assert-True ($text -notmatch 'In de auditronde blokkeert niets|verwachte resultaat en geen fout\.$') 'de aanname dat audit niets blokkeert staat er niet meer'
         Assert-True ($text.Contains("Uitkomst van de tests na de build: geslaagd (auditversie)") -and $text.Contains('- AUDITVERSIE: applicatiecontrole staat in audit; deze versie is nooit bruikbaar voor een examen')) 'de uitkomst zegt geslaagd (auditversie) en de waarschuwing staat erbij'
-        Assert-True ($text.Contains("Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): 8 van 8 delen gelezen; zie de sectie 'Welke laag deed wat' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
-        Assert-Equal 'acceptance,state,events-exe,events-script,events-rules,wdac,defender,acceptance-log' ($script:VmFake.LayersParts -join ',') 'de acht delen zijn gelezen, het logboek als laatste'
+        Assert-True ($text.Contains("Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): 10 van 10 delen gelezen; zie de sectie 'Welke laag deed wat' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
+        Assert-Equal 'timeline,timeline,userdata,acceptance,state,events-exe,events-script,events-rules,wdac,defender,acceptance-log' ($script:VmFake.LayersParts -join ',') 'de momentopname na de kanarie, dan de tien delen na de aanvalstest, het logboek als laatste'
+        Assert-Equal 1 $script:VmFake.CanaryRuns 'in de auditronde draait de kanarie een keer'
+        Assert-True ($text.Contains('Kanarie (hoe snel na het opstarten handhaaft AppLocker, direct nadat de VM-agent na de herstart weer antwoordde): niet gelukt: de kanarie draaide niet op de VM: C:\RISE\bin\lib\RiseLaunch.psm1 ontbreekt op de VM')) 'de regel van de test-VM over de kanarie: een image zonder launcher is NIET gemeten, geen mislukte test'
+        Assert-True (@($result.Results[0].Warnings | Where-Object { $_ -match 'De kanarie \(hoe snel na het opstarten handhaaft AppLocker\) is niet gelukt' -and $_ -match 'NIET gemeten' }).Count -eq 1) 'en een waarschuwing, geen fout'
         $layersIndex = -1; $acceptanceRunIndex = -1; $endStateIndex = -1
         for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
             if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Read-AppControlLayers\.ps1 - ' -and $layersIndex -lt 0) { $layersIndex = $i }
@@ -1662,6 +1693,13 @@ try {
             if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-Acceptance\.ps1 - ') { $acceptanceIndex = $i }
         }
         Assert-True ($exportIndex -gt 0 -and $acceptanceIndex -gt $exportIndex) 'het bewijs is verzameld voor de aanvalstest, zodat de aanvallen het niet vervuilen'
+        $canaryIndex = -1; $snapshotIndex = -1
+        for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-EnforcementCanary\.ps1 - ' -and $canaryIndex -lt 0) { $canaryIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Read-BootTimeline\.ps1 - ' -and $snapshotIndex -lt 0) { $snapshotIndex = $i }
+        }
+        Assert-True ($canaryIndex -ge 0 -and $snapshotIndex -gt $canaryIndex -and $exportIndex -gt $snapshotIndex) 'de kanarie en de momentopname komen direct na de herstart, voor het bewijs en de aanvalstest'
+        Assert-True ($text -match 'Duur per stap: .* herstart .* kanarie .* na-herstart .* aanvalstest .* lagen .* eindstand') 'de kanarie is een eigen stap in de duur per stap'
         $file = Join-Path $context.WorkDirectory 'evidence\vm-risetest-1\codeintegrity-events.xml'
         Assert-True (Test-Path -LiteralPath $file) 'het samengevoegde bewijs staat in de werkmap'
         Assert-Equal $xml ([IO.File]::ReadAllText($file)) 'en is gelijk aan wat de VM exporteerde'
@@ -1878,7 +1916,7 @@ try {
         Assert-Equal 2 $script:VmFake.Deleted 'beide zijn verwijderd'
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'Test-VM 2 \(gallery rise_exam_standby, regio swedencentral\): GESLAAGD') 'de tweede VM in de samenvatting'
-        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -ne 'C:\RISE\probe.ps1' -and $_ -notmatch 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState|Read-AppControlLayers)\.ps1 - ' }).Count 'alleen scripts uit het image, op de scripts na die voor Constrained Language Mode zijn geschreven'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -ne 'C:\RISE\probe.ps1' -and $_ -notmatch 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState|Read-AppControlLayers|Read-BootTimeline)\.ps1 - ' }).Count 'alleen scripts uit het image, op de scripts na die voor Constrained Language Mode zijn geschreven'
     }
 
     Invoke-ImageTest -Name 'Meer galleries: mislukt de eerste VM, dan wordt de tweede toch getest en blijft de run rood' -Action {

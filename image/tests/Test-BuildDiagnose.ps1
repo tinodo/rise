@@ -319,6 +319,10 @@ function Invoke-FakeCommand {
                 $running = if ($o.TaskRunningBeforeStart -and $fake.StopFirstUsed) { "TAAK draaide nog (de oude uitvoering): stoppen gelukt; staat nu Ready`n" } else { '' }
                 return New-RunCommandAnswer -StdOut "TAAK RISE First Boot voor het starten: staat $(if ($running) { 'Running' } else { 'Ready' }); laatste resultaat 0x00041303`n${running}Start-ScheduledTask: gelukt`nTAAK 5 seconden na het starten: staat Running; laatste resultaat 0x00041301`nRISE-EXPERIMENT {`"ok`":true,`"started`":true}"
             }
+            if ($text -match '(?m)^# (Run-EnforcementCanary|Read-BootTimeline)\.ps1 - ') {
+                # De kanarie en de tijden hebben in dit script geen eigen antwoord: ze noemen first-boot.json maar zijn geen meting van de staat (de echte uitvoer staat in Test-BuildCanary.vm.ps1 en Test-BuildBootTimeline.vm.ps1).
+                return New-RunCommandAnswer -StdOut ''
+            }
             if ($text -match 'first-boot\.json') {
                 if ($fake.ManualStarted) { $fake.StatePollsAfterManual++ } elseif ($fake.Restarted) { $fake.StatePollsAfterRestart++ }
                 if (Test-FakeStateVisible) {
@@ -982,7 +986,7 @@ try {
         # De volgorde op de VM: de probe uit het image, de staat, de stukken, het neerzetten, de staat, en pas daarna de probe uit de repository en de aanvalstest.
         $texts = $script:Fake.ScriptTexts
         $probes = @(0..($texts.Count - 1) | Where-Object { $texts[$_].Trim() -eq 'C:\RISE\probe.ps1' })
-        $stateReads = @(0..($texts.Count - 1) | Where-Object { $texts[$_] -match 'first-boot\.json' -and $texts[$_] -notmatch 'RiseDiagnosePart' })
+        $stateReads = @(0..($texts.Count - 1) | Where-Object { $texts[$_] -match 'first-boot\.json' -and $texts[$_] -notmatch 'RiseDiagnosePart' -and $texts[$_] -notmatch '(?m)^# (Run-EnforcementCanary|Read-BootTimeline)\.ps1 - ' })
         $chunk0 = Get-ScriptIndex -Pattern '(?s)\A\$RiseOverlayIndex = 0\r?\n'
         $apply = Get-ScriptIndex -Pattern '(?s)\A\$RiseOverlayChunks = '
         Assert-Equal 2 $stateReads.Count 'de staat van de eerste start is twee keer gelezen: voor en na het neerzetten'

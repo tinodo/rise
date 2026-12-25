@@ -3,21 +3,23 @@
 # samenvatting. Aanleiding: in de auditbouw 2026.12.4 werden 20 van 35 aanvalspogingen niet geblokkeerd, terwijl apply-profile.ps1 het AppLocker-beleid zonder -AuditOnly maakt en alleen
 # App Control (WDAC) in audit staat: 'audit blokkeert niets' verklaart dat dus niet vanzelf. Dit script verandert niets op de VM en beoordeelt niets: het geeft wat de VM zegt.
 # Run Command geeft hoogstens 4096 tekens terug, dus de pipeline roept het in delen aan ($RiseLayersPart):
-#   acceptance     per poging van de aanvalstest: soort en verwachting uit het plan van acceptance.ps1 (zonder -Apply: dat wijzigt niets) en afsluitcode, start, events, firewalloordeel en
-#                  gevolg uit C:\RISE\logs\acceptance.log (de laatste regel per poging). Het resultaat van de aanvalstest zelf (JSON) heeft die velden niet.
+#   acceptance     per poging van de aanvalstest: soort en verwachting uit het plan van acceptance.ps1 (zonder -Apply: dat wijzigt niets). Wat er per poging gebeurde (afsluitcode, start, events, statisch
+#                  oordeel, firewall, gevolg, waarneming) staat in C:\RISE\logs\acceptance.log: een compact logboek (hoogstens ongeveer 12 KB, een regel per poging van hoogstens 170 tekens) dat de pipeline
+#                  in zijn geheel ophaalt (deel acceptance-log) en zelf leest. Dit deel telt alleen hoeveel pogingen er een regel in dat formaat hebben.
 #   state          de dienst Application Identity (AppIDSvc; sc query appidsvc, de driver sc query appid en sc qtriggerinfo appidsvc), het EFFECTIEVE AppLocker-beleid (Get-AppLockerPolicy -Effective -Xml; per collectie
 #                  alleen het type, de EnforcementMode en het aantal regels, nooit de regels zelf; zonder cmdlet de registersleutel SrpV2 als terugval), of dat beleid de bedoelde RISE-regels zijn (de vingerafdruk in
 #                  C:\RISE\state\applocker.sha256 tegen die van Get-RiseAppLockerState uit het image, zoals de probe) en CiTool --list-policies -json (per beleid FriendlyName, IsEnforced,
 #                  IsAuthorized en PolicyOptions; geen inhoud).
 #   events-exe     het logboek Microsoft-Windows-AppLocker/EXE and DLL: het aantal per gebeurtenis-ID (totaal en vanaf het venster) en de top 10 paden van 8003 (audit: zou blokkeren) en 8004 (blokkeerde).
 #   events-script  de logboeken MSI and Script en Packaged app-Execution: dezelfde tellingen en de top 10 paden van 8006 (audit) en 8007 (blokkeerde) uit MSI and Script.
-#   events-rules   per AppLocker-logboek en per ID 8000 tot en met 8007 het aantal vanaf het venster, verdeeld naar SYSTEM, student en overig (de SID in UserId; nooit een naam), en de namen van de regels
+#   events-rules   per AppLocker-logboek en per ID 8000 tot en met 8007 het aantal vanaf het venster, verdeeld naar SYSTEM, student en overig volgens TargetUser in UserData van de gebeurtenis (en ter vergelijking
+#                  de SID in de kop: dat is bij AppLocker de aanroeper, de SYSTEM-launcher; nooit een naam), en de namen van de regels
 #                  (RuleName) per ID van 8002 tot en met 8007: 8002 en 8005 (toegestaan) bewijzen dat AppLocker de processen beoordeelt.
 #   wdac           het logboek Code Integrity (wevtutil gli en gl: grootte, instelling, aantal records, oudste record), de tijden van gebeurtenissen 3099 naast de start van Windows en van WaAppAgent.exe, de
 #                  status uit Win32_DeviceGuard (UsermodeCodeIntegrityPolicyEnforcementStatus) en de top 10 bestanden van 3076 en 3077 vanaf het venster.
 #   defender       Get-MpPreference (alleen DisableRealtimeMonitoring en de ASR-regels met hun actie, het ID op acht tekens na) en de gebeurtenissen 1121 en 1122 van Defender vanaf het venster.
-#   acceptance-log het hele logboek van de aanvalstest als een regel in een kopie (C:\RISE\state\pipeline-acceptance-log.txt) met lengte en SHA-256; de pipeline haalt de kopie in stukken van 3000 tekens op
-#                  met Read-AcceptanceChunk.ps1 en controleert die (zoals bij het resultaat van de aanvalstest).
+#   acceptance-log het hele logboek van de aanvalstest als een regel in een kopie (C:\RISE\state\pipeline-acceptance-log.txt; de regels staan achter elkaar met ~NL~ ertussen) met lengte en SHA-256;
+#                  de pipeline haalt de kopie in stukken van 3000 tekens op met Read-AcceptanceChunk.ps1 en controleert die (zoals bij het resultaat van de aanvalstest).
 # De pipeline geeft het script voorvoegsels: $RiseLayersPart en $RiseLayersSince (het begin van het venster voor de gebeurtenissen, UTC, yyyy-MM-ddTHH:mm:ssZ: een minuut voor het begin
 # van de aanvalstest; mag leeg zijn). De uitvoer begint met 'LAGEN begin <deel>', blijft onder ~3600 tekens (daarna vallen regels weg en zegt een regel dat) en eindigt met
 # RISE-LAYERS {"ok":true,"part":"<deel>",...} met alleen getallen, codes en true of false. Alles is ingekort, ASCII en gemaskeerd (GUID's, SID's, profielmappen, e-mailadressen, de naam van deze
@@ -301,24 +303,35 @@ $script:Default['LocalSids'] = {
 $script:Default['LocalSidsCim'] = {
     @(Get-CimInstance -ClassName 'Win32_UserAccount' -Filter 'LocalAccount=True' -ErrorAction Stop | ForEach-Object { "$($_.SID)" })
 }
-# Het aantal gebeurtenissen per ID en gebruiker (de SID in UserId van de gebeurtenis) vanaf het begin van het venster: de sleutel is '<ID>|<SID>'.
+# Het aantal gebeurtenissen per ID en gebruiker vanaf het begin van het venster: de sleutel is '<ID>|<TargetUser>|<SID in de kop>'. TargetUser staat in UserData van de gebeurtenis (de naam van het veld is
+# afgeleid en niet gemeten: het element TargetUser, anders het eerste element met User in de naam; Fields telt per gevonden veldnaam); de SID in de kop (Security UserID) is de gebruiker die de gebeurtenis
+# schreef, bij AppLocker de aanroeper: de SYSTEM-launcher van de aanvalstest, niet de student. De XML komt van wevtutil qe (ToXml() bestaat niet in Constrained Language Mode).
 $script:Default['EventUsers'] = {
     param($Log, $Ids, $Since, $Max)
-    $filter = @{ LogName = $Log; Id = $Ids }
-    if ($null -ne $Since) { $filter['StartTime'] = $Since }
-    $found = @()
-    try {
-        $found = @(Get-WinEvent -FilterHashtable $filter -MaxEvents $Max -ErrorAction Stop)
-    }
-    catch {
-        if ("$($_.FullyQualifiedErrorId)" -notlike 'NoMatchingEventsFound*') { throw }
-    }
+    $events = @(Invoke-WevtQuery -Log $Log -Query (Get-WevtQuery -Ids @($Ids) -Since $Since) -Max $Max)
     $counts = @{}
-    foreach ($e in $found) {
-        $key = "$($e.Id)|$($e.UserId)"
+    $fields = @{}
+    foreach ($item in $events) {
+        $e = [string] $item
+        $id = ''
+        $m = [regex]::Match($e, '<EventID[^>]*>(\d+)</EventID>')
+        if ($m.Success) { $id = $m.Groups[1].Value }
+        $header = ''
+        $m = [regex]::Match($e, '<Security UserID=[''"]([^''"]*)[''"]')
+        if ($m.Success) { $header = $m.Groups[1].Value }
+        $target = ''
+        $name = '(geen)'
+        $block = [regex]::Match($e, '(?s)<UserData>(.*?)</UserData>')
+        if ($block.Success) {
+            $u = [regex]::Match($block.Groups[1].Value, '<(TargetUser)>([^<]*)</\1>')
+            if (-not $u.Success) { $u = [regex]::Match($block.Groups[1].Value, '<([A-Za-z]*User[A-Za-z]*)>([^<]*)</\1>') }
+            if ($u.Success) { $name = $u.Groups[1].Value; $target = $u.Groups[2].Value }
+        }
+        $fields[$name] = 1 + [int] $fields[$name]
+        $key = $id + '|' + $target + '|' + $header
         $counts[$key] = 1 + [int] $counts[$key]
     }
-    @{ Read = [int] $found.Count; Counts = $counts }
+    @{ Read = [int] $events.Count; Counts = $counts; Fields = $fields }
 }
 # De gebeurtenissen als XML-tekst (wevtutil qe werkt in elke taalmodus; ToXml() op een gebeurtenis niet). Een element per gebeurtenis, de nieuwste eerst.
 function Get-WevtQuery {
@@ -552,80 +565,25 @@ function Invoke-AcceptancePart {
         else { Add-Line ('PLAN ' + $planIds.Count + ' pogingen uit acceptance.ps1 zonder -Apply (soort en verwachting)') }
     }
 
-    $byId = @{}
-    $logOrder = @()
-    $others = @()
-    $duplicates = 0
+    # Hoeveel pogingen hebben een regel in het compacte formaat van het logboek (<id> <uitkomst>/<verwacht> L=... of een informatieve controle <id> r=... obs=...). De regels zelf leest de pipeline uit de kopie
+    # van het deel acceptance-log: ze passen met alle velden niet in de 4096 tekens van een Run Command.
     $log = Get-Data -Name 'LogLines' -Arguments @($acceptanceLog)
     if (-not $log.Ok) {
-        Add-Line ('LOG acceptance.log niet gelezen (' + $log.Error + '): afsluitcode, start, events en firewalloordeel ontbreken')
+        Add-Line ('LOG acceptance.log niet gelezen (' + $log.Error + ')')
     }
     else {
         $rows = @($log.Value)
+        $withLine = 0
         foreach ($raw in $rows) {
-            $line = [string] $raw
-            $m = [regex]::Match($line, '^(\S+) \[(?:INFO|WARN|ERROR)\] ([a-z0-9][a-z0-9-]*): (blocked|allowed|absent|error) \((.*)\)\s*$')
-            if ($m.Success) {
-                $id = $m.Groups[2].Value
-                $detail = $m.Groups[4].Value
-                $row = @{ Outcome = $m.Groups[3].Value; Exit = '-'; Start = '-'; Events = '-'; Firewall = '-'; Effect = '-'; Pre = '-' }
-                $d = [regex]::Match($detail, '^resultaat van het proces (.*?), start (gelukt|mislukt in stap .*?), events (.*?), firewall (.*?), gevolg (.*?)(?:, schrijfstap: (.*))?$')
-                if ($d.Success) {
-                    $row.Exit = ConvertTo-Field -Text $d.Groups[1].Value -Max 16
-                    $startText = $d.Groups[2].Value
-                    if ($startText -eq 'gelukt') { $row.Start = 'ok' } else { $row.Start = ConvertTo-Field -Text ($startText -replace '^mislukt in stap ', 'mislukt:') -Max 24 }
-                    $row.Events = ConvertTo-Field -Text $d.Groups[3].Value -Max 24
-                    $row.Firewall = ConvertTo-Field -Text $d.Groups[4].Value -Max 12
-                    $row.Effect = ConvertTo-Field -Text $d.Groups[5].Value -Max 12
-                    if ($d.Groups[6].Success) {
-                        # De schrijfstap van een poging (de student zet eerst een bestand neer): afsluitcode, of het bestand er kwam en de stap die mislukte.
-                        $w = [regex]::Match($d.Groups[6].Value, '^resultaat van het proces (.*?), bestand (.*?), stap (.*)$')
-                        if ($w.Success) { $row.Pre = 'w=' + (ConvertTo-Field -Text $w.Groups[1].Value -Max 14) + '/' + (ConvertTo-Field -Text $w.Groups[2].Value -Max 8) + '/' + (ConvertTo-Field -Text $w.Groups[3].Value -Max 16) }
-                        else { $row.Pre = ConvertTo-Field -Text $d.Groups[6].Value -Max 50 }
-                    }
-                }
-                else {
-                    $row.Pre = ConvertTo-Field -Text ('logregel niet herkend: ' + $detail) -Max 60
-                }
-                if ($byId.ContainsKey($id)) { $duplicates = $duplicates + 1 } else { $logOrder += $id }
-                $byId[$id] = $row
-                continue
-            }
-            $o = [regex]::Match($line, '^\S+ \[(INFO|WARN|ERROR)\] (.*)$')
-            if ($o.Success) {
-                $level = $o.Groups[1].Value
-                $text = $o.Groups[2].Value
-                if (($level -ne 'INFO') -or ($text -match '^(de launcher|eerste proces|opruimen)')) { $others += ($level + ' ' + $text) }
-            }
+            if ([regex]::IsMatch([string] $raw, '^[a-z0-9][a-z0-9-]* (?:(?:blocked|allowed|absent|error)/[a-z]*(?: |$)|(?:L|r|s|e|rule|al|alr|fw|fx|pre|obs)=)')) { $withLine = $withLine + 1 }
         }
-        $stats.log = $byId.Count
-        $dupText = ''
-        if ($duplicates -gt 0) { $dupText = '; ' + $duplicates + ' pogingen kwamen vaker voor (de laatste regel telt)' }
-        Add-Line ('LOG ' + $rows.Count + ' regels in acceptance.log; ' + $byId.Count + ' pogingen met een resultaatregel' + $dupText)
-        $shown = 0
-        foreach ($text in $others) {
-            if ($shown -ge 6) { break }
-            $shown = $shown + 1
-            Add-Line ('LOGREGEL ' + $text) -Max 150
-        }
-        if ($others.Count -gt $shown) { Add-Line ('LOGREGEL nog ' + ($others.Count - $shown) + ' andere regels niet getoond') }
+        $stats.log = $withLine
+        Add-Line ('LOG ' + $rows.Count + ' regels in acceptance.log; ' + $withLine + ' pogingen met een regel in het compacte formaat')
     }
 
-    $ids = @()
-    foreach ($id in $planIds) { $ids += $id }
-    foreach ($id in $logOrder) { if ($planIds -notcontains $id) { $ids += $id } }
-    $stats.attempts = $ids.Count
-    foreach ($id in $ids) {
-        $kind = '?'
-        $expect = '?'
-        if ($planKind.ContainsKey($id)) { $kind = [string] $planKind[$id]; $expect = [string] $planExpect[$id] }
-        if ($byId.ContainsKey($id)) {
-            $r = $byId[$id]
-            Add-Line ('ATT ' + $id + '|' + $kind + '|' + $expect + '|' + $r.Outcome + '|' + $r.Exit + '|' + $r.Start + '|' + $r.Events + '|' + $r.Firewall + '|' + $r.Effect + '|' + $r.Pre) -Max 230
-        }
-        else {
-            Add-Line ('ATT ' + $id + '|' + $kind + '|' + $expect + '|-|-|-|-|-|-|geen resultaatregel in acceptance.log') -Max 230
-        }
+    $stats.attempts = $planIds.Count
+    foreach ($id in $planIds) {
+        Add-Line ('ATT ' + $id + '|' + [string] $planKind[$id] + '|' + [string] $planExpect[$id])
     }
     return $stats
 }
@@ -848,8 +806,9 @@ function Get-UserClass {
     return 'overig'
 }
 
-# Deel events-rules: per AppLocker-logboek (EXE and DLL, MSI and Script) en per gebeurtenis-ID 8000 tot en met 8007 het aantal vanaf het venster, verdeeld naar SYSTEM, student en overig (de SID in
-# UserId; nooit een naam), en per ID van 8002 tot en met 8007 de namen van de regels (RuleName) die de gebeurtenissen noemden. 8002 en 8005 (toegestaan) bewijzen dat AppLocker de processen beoordeelt.
+# Deel events-rules: per AppLocker-logboek (EXE and DLL, MSI and Script) en per gebeurtenis-ID 8000 tot en met 8007 het aantal vanaf het venster, verdeeld naar SYSTEM, student, overig en zonder veld volgens
+# TargetUser in UserData (de naam van het veld is niet gemeten: de regel VELD telt per veldnaam), met tussen haakjes de verdeling volgens de SID in de kop (de aanroeper); nooit een naam. Per ID van 8002
+# tot en met 8007 de namen van de regels (RuleName) die de gebeurtenissen noemden. 8002 en 8005 (toegestaan) bewijzen dat AppLocker de processen beoordeelt.
 function Invoke-RulesPart {
     $stats = @{ logs = 0; read = 0; window = 0; capped = $false }
     $since = ConvertFrom-StampText -Text $sinceText
@@ -888,14 +847,19 @@ function Invoke-RulesPart {
         $stats.read = $stats.read + [int] $users.Value.Read
         if ([int] $users.Value.Read -ge $script:MaxEvents) { $stats.capped = $true }
         $table = @{}
+        $headTable = @{}
         foreach ($key in @($users.Value.Counts.Keys)) {
-            $pair = [string] $key
-            $bar = $pair.IndexOf('|')
-            $id = $pair.Substring(0, $bar)
-            $class = Get-UserClass -Sid $pair.Substring($bar + 1) -Existing $existing -Prefix $prefix
-            if (-not $table.ContainsKey($id)) { $table[$id] = @{ SYSTEM = 0; student = 0; overig = 0 } }
-            $table[$id][$class] = $table[$id][$class] + [int] $users.Value.Counts[$key]
-            $stats.window = $stats.window + [int] $users.Value.Counts[$key]
+            $pieces = ([string] $key).Split('|')
+            $id = $pieces[0]
+            $n = [int] $users.Value.Counts[$key]
+            $targetClass = 'zonder'
+            if ($pieces[1].Length -gt 0) { $targetClass = Get-UserClass -Sid $pieces[1] -Existing $existing -Prefix $prefix }
+            $headClass = Get-UserClass -Sid $pieces[2] -Existing $existing -Prefix $prefix
+            if (-not $table.ContainsKey($id)) { $table[$id] = @{ SYSTEM = 0; student = 0; overig = 0; zonder = 0 } }
+            if (-not $headTable.ContainsKey($id)) { $headTable[$id] = @{ SYSTEM = 0; student = 0; overig = 0 } }
+            $table[$id][$targetClass] = $table[$id][$targetClass] + $n
+            $headTable[$id][$headClass] = $headTable[$id][$headClass] + $n
+            $stats.window = $stats.window + $n
         }
         $ids = @($table.Keys | Sort-Object { [int] $_ })
         if ($ids.Count -eq 0) {
@@ -903,8 +867,11 @@ function Invoke-RulesPart {
             continue
         }
         $parts = @()
-        foreach ($id in $ids) { $parts += ($id + ' ' + $table[$id].SYSTEM + '/' + $table[$id].student + '/' + $table[$id].overig) }
-        Add-Line ('GEBRUIKER ' + $log.Short + ' (SYSTEM/student/overig, vanaf het venster): ' + ($parts -join '; ')) -Max 260
+        foreach ($id in $ids) { $parts += ($id + ' ' + $table[$id].SYSTEM + '/' + $table[$id].student + '/' + $table[$id].overig + '/' + $table[$id].zonder + ' (kop ' + $headTable[$id].SYSTEM + '/' + $headTable[$id].student + '/' + $headTable[$id].overig + ')') }
+        Add-Line ('GEBRUIKER ' + $log.Short + ' (SYSTEM/student/overig/zonder veld volgens TargetUser in UserData; tussen haakjes volgens de SID in de kop; vanaf het venster): ' + ($parts -join '; ')) -Max 320
+        $fieldParts = @()
+        foreach ($fieldName in @($users.Value.Fields.Keys | Sort-Object)) { $fieldParts += ($fieldName + '=' + $users.Value.Fields[$fieldName]) }
+        Add-Line ('VELD ' + $log.Short + ': het gebruikersveld in UserData per gebeurtenis (de naam is niet gemeten): ' + ($fieldParts -join ' ')) -Max 200
         foreach ($id in $ids) {
             if ([int] $id -lt 8002) { continue }
             $names = Get-Data -Name 'RuleNames' -Arguments @($log.Name, [int] $id, $since, 400)
@@ -1112,9 +1079,10 @@ function Invoke-DefenderPart {
     return $stats
 }
 
-# Deel acceptance-log: het logboek van de aanvalstest (C:\RISE\logs\acceptance.log) als een regel in een kopie (regeleinden en tabs worden spaties, tekens buiten ASCII een vraagteken, hoogstens
-# $RiseLayersLogMax tekens) met de lengte en de SHA-256 van die kopie. De pipeline leest de kopie daarna in stukken van 3000 tekens (Read-AcceptanceChunk.ps1) en controleert de lengte en de controlesom,
-# zoals bij het resultaat van de aanvalstest zelf. De kopie is een bestand van de pipeline op de wegwerp test-VM; het logboek zelf verandert niet.
+# Deel acceptance-log: het logboek van de aanvalstest (C:\RISE\logs\acceptance.log) als een regel in een kopie (elke regel schoon: tabs worden spaties, tekens buiten ASCII een vraagteken; de regels staan achter
+# elkaar met ~NL~ ertussen, zodat de pipeline ze weer als aparte regels leest; hoogstens $RiseLayersLogMax tekens) met de lengte en de SHA-256 van die kopie. De pipeline leest de kopie daarna in stukken
+# van 3000 tekens (Read-AcceptanceChunk.ps1) en controleert de lengte en de controlesom, zoals bij het resultaat van de aanvalstest zelf. De kopie is een bestand van de pipeline op de wegwerp test-VM;
+# het logboek zelf verandert niet. Het logboek is van de laatste run alleen: de pipeline haalt het op voordat een volgende ronde het vervangt.
 function Invoke-LogPart {
     $stats = @{ state = 'failed'; length = 0; sha256 = ''; lines = 0; clipped = $false }
     $text = Get-Data -Name 'LogText' -Arguments @($acceptanceLog)
@@ -1124,10 +1092,14 @@ function Invoke-LogPart {
         return $stats
     }
     $raw = [string] $text.Value
-    $lineCount = 0
-    foreach ($line in [regex]::Split($raw, '\r?\n')) { if ($line.Trim().Length -gt 0) { $lineCount = $lineCount + 1 } }
-    $one = [regex]::Replace($raw, '[\r\n\t]+', ' ')
-    $one = [regex]::Replace($one, '[^\x20-\x7E]', '?').Trim()
+    $kept = @()
+    foreach ($line in [regex]::Split($raw, '\r?\n')) {
+        $clean = [regex]::Replace($line, '\t+', ' ')
+        $clean = [regex]::Replace($clean, '[^\x20-\x7E]', '?').Trim()
+        if ($clean.Length -gt 0) { $kept += $clean }
+    }
+    $lineCount = $kept.Count
+    $one = ($kept -join '~NL~')
     if ($one.Length -gt $logMax) {
         $one = $one.Substring(0, $logMax)
         $stats.clipped = $true

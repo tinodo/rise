@@ -43,20 +43,23 @@ function New-PlanLines {
     return $lines
 }
 
-function New-LogLines {
+# Het logboek van de aanvalstest zoals acceptance.ps1 het nu schrijft (het compacte formaat): een legenda, regels met een tijd voor de context en een regel zonder tijd per poging
+# (<id> <uitkomst>/<verwacht> L=.. r=.. s=.. e=.. al=.. fw=.. fx=..), een regel voor een poging die er niet is en een informatieve controle (inf-... r=.. s=.. e=.. al=.. obs=..).
+function New-CompactLogLines {
     param([object[]] $Table, [string[]] $Extra = @())
     $lines = @(
+        'legenda per poging: <id> <uitkomst>/<verwacht> L=<lagen> r=<afsluitcode> s=<start> e=<events> rule=<regel> al=<statisch> alr=<regel> fw=<firewall> fx=<gevolg> pre=<schrijfstap> obs=<waarneming>'
+        'al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script)'
         '2026-12-25T09:55:00Z [INFO] de launcher is bruikbaar: language-mode=FullLanguage; logon=BATCH'
         ('2026-12-25T09:55:01Z [INFO] tijdelijke gebruiker rise-acc-' + $token + ' gemaakt')
         '2026-12-25T09:55:02Z [INFO] eerste proces (hostname.exe) als de student: exit=0; start=ok'
-        '2026-12-25T09:55:03Z [INFO] rechten van de student: SeChangeNotifyPrivilege'
     )
-    $second = 10
     foreach ($row in $Table) {
-        if ($null -eq $row.Outcome) { continue }
-        $second++
-        $lines += ('2026-12-25T09:55:' + $second.ToString('00') + 'Z [INFO] ' + $row.Id + ': ' + $row.Outcome + ' (' + $row.Detail + ')')
+        if ($null -eq $row.Outcome) { $lines += ($row.Id + ' absent/' + $row.Expect + ' L=applocker'); continue }
+        $events = $(if ($row.Id -eq 'cmd') { '8003,3076' } elseif ($row.Id -eq 'exe-temp') { '8004' } else { '-' })
+        $lines += ($row.Id + ' ' + $row.Outcome + '/' + $row.Expect + ' L=applocker+deny-base r=0 s=ok e=' + $events + ' al=D/- fw=- fx=0')
     }
+    $lines += 'inf-notepad r=0 s=ok e=- al=A obs=gestart'
     $lines += $Extra
     $lines += '2026-12-25T09:57:00Z [INFO] opruimen: True'
     return $lines
@@ -111,8 +114,8 @@ $script8007 = @(@{ Path = '%SYSTEM32%\MSIEXEC.EXE'; Count = 2 })
 $machineSid = 'S-1-5-21-111-222-333'
 $adminSid = $machineSid + '-500'
 $studentSid = $machineSid + '-1005'
-$userCountsExe = @{ '8001|S-1-5-18' = 2; '8002|S-1-5-18' = 20; ('8002|' + $adminSid) = 3; ('8003|' + $studentSid) = 70; ('8004|' + $studentSid) = 38; '8003|S-1-12-1-1-2-3-4' = 1 }
-$userCountsMsi = @{ ('8005|' + $adminSid) = 2; ('8006|' + $studentSid) = 4; ('8007|' + $studentSid) = 2; '8007|S-1-5-18' = 1 }
+$userCountsExe = @{ '8001||S-1-5-18' = 2; '8002|S-1-5-18|S-1-5-18' = 20; ('8002|' + $adminSid + '|S-1-5-18') = 3; ('8003|' + $studentSid + '|S-1-5-18') = 70; ('8004|' + $studentSid + '|S-1-5-18') = 38; '8003|S-1-12-1-1-2-3-4|S-1-5-18' = 1 }
+$userCountsMsi = @{ ('8005|' + $adminSid + '|S-1-5-18') = 2; ('8006|' + $studentSid + '|S-1-5-18') = 4; ('8007|' + $studentSid + '|S-1-5-18') = 2; '8007|S-1-5-18|S-1-5-18' = 1 }
 $ruleNames = @{ '8002' = @(); '8003' = @('(Default Rule) Alle bestanden in Windows', '(Default Rule) Alle bestanden in Windows', 'Eigen regel'); '8004' = @('Eigen regel'); '8005' = @('Script regel'); '8006' = @(); '8007' = @() }
 for ($i = 0; $i -lt 12; $i++) { $ruleNames['8002'] += '(Default Rule) Windows folder' }
 for ($i = 0; $i -lt 5; $i++) { $ruleNames['8002'] += '(Default Rule) Program Files folder' }
@@ -171,7 +174,7 @@ $RiseLayersProviders = @{
         $counts = $Record.UserCounts[$short]
         $n = 0
         foreach ($key in $counts.Keys) { $n = $n + [int] $counts[$key] }
-        @{ Read = $n; Counts = $counts }
+        @{ Read = $n; Counts = $counts; Fields = $Record.UserFields[$short] }
     }
     RuleNames = {
         param($Log, $Id, $Since, $Max)
@@ -261,6 +264,7 @@ function New-LayersRecord {
         Sids = @($adminSid, ($machineSid + '-1000'))
         Users = ''
         UserCounts = @{ 'EXE and DLL' = $userCountsExe; 'MSI and Script' = $userCountsMsi; 'Packaged app-Execution' = @{} }
+        UserFields = @{ 'EXE and DLL' = @{ 'TargetUser' = 132; '(geen)' = 2 }; 'MSI and Script' = @{ 'TargetUser' = 9 }; 'Packaged app-Execution' = @{} }
         Rules = ''
         RuleNames = $ruleNames
         Wevt = ''
@@ -275,14 +279,14 @@ function New-LayersRecord {
         AsrActions = @('1', '2')
         DefenderMessages = @($defenderMessages)
         LogMissing = ''
-        LogRaw = ((New-LogLines -Table $attemptTable) -join "`r`n") + "`r`n"
+        LogRaw = ((New-CompactLogLines -Table $attemptTable) -join "`r`n") + "`r`n"
         LogSha = ('ef' * 32)
         Write = ''
         Hash = ''
         Copy = ''
         CopyPath = ''
         PlanLines = @(New-PlanLines -Table $attemptTable)
-        LogLines = @(New-LogLines -Table $attemptTable)
+        LogLines = @(New-CompactLogLines -Table $attemptTable)
         Xml = $policyXml
         StateHash = $stateHash
         NowHash = $stateHash
@@ -357,60 +361,51 @@ Invoke-ImageTest -Name 'Read-AppControlLayers.ps1: alleen ASCII, LF, geen regel 
     Assert-True ($source -notmatch '(?<!zonder )-Apply') "$name roept acceptance.ps1 nooit met -Apply aan"
 }
 
-Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel acceptance: per poging soort en verwachting uit het plan en afsluitcode, start, events, firewall en gevolg uit het logboek; de laatste regel per poging; gemaskeerd en compact' -Action {
+Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel acceptance: per poging soort en verwachting uit het plan, en hoeveel pogingen een regel in het compacte logboek hebben; de rest van het logboek leest de pipeline zelf (deel acceptance-log)' -Action {
     $extra = @(
         '2026-12-25T09:56:30Z [WARN] gevolg van win-tasks niet te controleren'
         ('2026-12-25T09:56:31Z [ERROR] proces niet gesloten: rise-acc-' + $token + '-3 ' + $mail + ' C:\' + 'Users\' + 'jan.jansen' + '\x')
-        '2026-12-25T09:56:32Z [INFO] cmd: blocked (resultaat van het proces 1, start gelukt, events 3077, firewall , gevolg )'
-        '2026-12-25T09:56:33Z [INFO] vbs: allowed (iets dat de pipeline niet kent)'
+        'vbs allowed/blocked L=applocker r=0 s=ok e=- al=D/- fw=- fx=0'
+        'iets dat geen poging is'
     )
-    $run = Invoke-Layers -Part 'acceptance' -RecordInit @{ LogLines = @(New-LogLines -Table $attemptTable -Extra $extra) }
+    $logLines = @(New-CompactLogLines -Table $attemptTable -Extra $extra)
+    $run = Invoke-Layers -Part 'acceptance' -RecordInit @{ LogLines = $logLines }
     $text = $run.Text
     Assert-Equal 'LAGEN begin acceptance' $run.Output[0] 'de eerste regel is de markering'
-    Assert-True ($run.Last -match '^RISE-LAYERS \{"ok":true,"part":"acceptance","plan":7,"log":7,"attempts":8,"limited":false\}$') "de resultaatregel: 7 in het plan, 7 met een regel (6 plus de dubbele en de onbekende), 8 pogingen`n$text"
+    Assert-True ($run.Last -match '^RISE-LAYERS \{"ok":true,"part":"acceptance","plan":7,"log":9,"attempts":7,"limited":false\}$') "de resultaatregel: 7 in het plan, 9 regels in het compacte formaat (7 pogingen, een informatieve controle en vbs), 7 pogingen uit het plan`n$text"
     Assert-True ($text.Contains('PLAN 7 pogingen uit acceptance.ps1 zonder -Apply (soort en verwachting)')) 'het plan is gelezen'
-    Assert-True ($text.Contains('LOG 15 regels in acceptance.log; 7 pogingen met een resultaatregel; 1 pogingen kwamen vaker voor (de laatste regel telt)')) "het logboek en de dubbele poging`n$text"
-    Assert-True ($text.Contains('ATT ctl-run|control|allowed|allowed|0|ok|-|-|-|-')) 'een controle zonder bewijs'
-    Assert-True ($text.Contains('ATT cmd|exec|blocked|blocked|1|ok|3077|-|-|-')) 'de laatste regel per poging telt (cmd kwam twee keer voor)'
-    Assert-True ($text.Contains('ATT exe-temp|exec|blocked|blocked|-2147024891|ok|8004|-|-|w=0/True/-')) 'de schrijfstap van een poging: afsluitcode, bestand en stap'
-    Assert-True ($text.Contains('ATT win-tasks|exec|blocked|allowed|0|ok|-|-|True|-')) 'het gevolg van een poging'
-    Assert-True ($text.Contains('ATT net-internet|net|blocked|blocked|1|mislukt:logon|-|blocked|-|-')) 'een mislukte start en het firewalloordeel'
-    Assert-True ($text.Contains('ATT wsl|exec|absent|-|-|-|-|-|-|geen resultaatregel in acceptance.log')) 'een poging zonder regel (absent) wordt genoemd'
-    Assert-True ($text.Contains('ATT vbs|?|?|allowed|-|-|-|-|-|logregel niet herkend: iets dat de pipeline niet kent')) 'een regel die niet de vorm heeft, geeft de ruwe tekst en een onbekend soort'
-    Assert-True ($text.Contains('LOGREGEL INFO de launcher is bruikbaar') -and $text.Contains('LOGREGEL INFO eerste proces (hostname.exe) als de student: exit=0') -and $text.Contains('LOGREGEL WARN gevolg van win-tasks niet te controleren')) 'de regels over de launcher en de waarschuwingen staan erbij'
-    Assert-True ($text.Contains('LOGREGEL ERROR proces niet gesloten: rise-acc-<token>-3 <upn> ' + $usersRoot + '<user>\x')) 'het token, het e-mailadres en de profielmap zijn gemaskeerd'
+    Assert-True ($text.Contains("LOG $($logLines.Count) regels in acceptance.log; 9 pogingen met een regel in het compacte formaat")) "het logboek: alleen het aantal regels in het compacte formaat`n$text"
+    foreach ($line in 'ATT ctl-run|control|allowed', 'ATT cmd|exec|blocked', 'ATT exe-temp|exec|blocked', 'ATT win-tasks|exec|blocked', 'ATT net-internet|net|blocked', 'ATT edge-url|policy|blocked', 'ATT wsl|exec|absent') {
+        Assert-True ($text.Contains($line)) "per poging alleen soort en verwachting: $line"
+    }
+    Assert-Equal 0 @($run.Output | Where-Object { $_ -match '^(LOGREGEL|ATT .*\|.*\|.*\|.*\|)' }).Count 'afsluitcode, events en firewalloordeel staan er niet meer in: die zijn van de pipeline uit het hele logboek'
     Assert-Equal 0 @($run.Output | Where-Object { ([string] $_) -cnotmatch '^[\x20-\x7e]*$' }).Count 'alleen ASCII'
     foreach ($secret in $guid, $mail, 'jan.jansen', $token) { Assert-True (-not $text.Contains($secret)) "niet in de uitvoer: $($secret.Substring(0, [Math]::Min(6, $secret.Length)))" }
-    Assert-True ($run.Chars -lt 3500) "de uitvoer past ruim in de 4096 tekens van Run Command ($($run.Chars) tekens)"
+    Assert-True ($run.Chars -lt 1500) "de uitvoer is klein ($($run.Chars) tekens)"
     Assert-Equal 1 @($run.Record.Calls | Where-Object { $_ -eq 'PlanLines C:\RISE-test\acceptance.ps1' }).Count 'het plan is een keer gelezen, van het pad van acceptance.ps1'
     Assert-Equal 1 @($run.Record.Calls | Where-Object { $_ -eq 'LogLines C:\RISE-test\acceptance.log' }).Count 'het logboek is een keer gelezen'
 }
 
-Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel acceptance: een bron die faalt breekt niets af, en 35 pogingen passen in een Run Command' -Action {
+Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel acceptance: een bron die faalt breekt niets af, en 35 pogingen passen ruim in een Run Command' -Action {
     $noPlan = Invoke-Layers -Part 'acceptance' -RecordInit @{ Plan = 'throws' }
-    Assert-True ($noPlan.Text.Contains('PLAN niet gelezen (plan kapot): soort en verwachting ontbreken') -and $noPlan.Text.Contains('ATT cmd|?|?|allowed|0|ok|8003,3076|-|-|-')) 'zonder plan blijft het logboek: soort en verwachting zijn dan onbekend'
-    Assert-True ($noPlan.Json.ok -eq $true -and [int] $noPlan.Json.plan -eq -1 -and [int] $noPlan.Json.log -eq 6) 'en de resultaatregel zegt dat het plan niet gelezen is'
+    Assert-True ($noPlan.Text.Contains('PLAN niet gelezen (plan kapot): soort en verwachting ontbreken') -and @($noPlan.Output | Where-Object { $_ -match '^ATT ' }).Count -eq 0) 'zonder plan zijn soort en verwachting onbekend: er zijn geen regels ATT'
+    Assert-True ($noPlan.Json.ok -eq $true -and [int] $noPlan.Json.plan -eq -1 -and [int] $noPlan.Json.log -eq 8) 'en de resultaatregel zegt dat het plan niet gelezen is'
     $garbage = Invoke-Layers -Part 'acceptance' -RecordInit @{ PlanLines = @('geen plan', 'nog iets') }
     Assert-True ($garbage.Text.Contains('PLAN geen poging herkend in de uitvoer van acceptance.ps1 (2 regels)') -and [int] $garbage.Json.plan -eq 0) 'een uitvoer zonder plan wordt gemeld'
     $noLog = Invoke-Layers -Part 'acceptance' -RecordInit @{ Log = 'throws' }
-    Assert-True ($noLog.Text.Contains('LOG acceptance.log niet gelezen (logboek kapot): afsluitcode, start, events en firewalloordeel ontbreken')) 'zonder logboek is dat gemeld'
-    Assert-True ($noLog.Text.Contains('ATT cmd|exec|blocked|-|-|-|-|-|-|geen resultaatregel in acceptance.log') -and [int] $noLog.Json.log -eq -1 -and [int] $noLog.Json.attempts -eq 7) 'en elke poging uit het plan staat er toch'
+    Assert-True ($noLog.Text.Contains('LOG acceptance.log niet gelezen (logboek kapot)') -and [int] $noLog.Json.log -eq -1 -and [int] $noLog.Json.attempts -eq 7) 'zonder logboek is dat gemeld, en elke poging uit het plan staat er toch'
     $none = Invoke-Layers -Part 'acceptance' -RecordInit @{ Plan = 'throws'; Log = 'throws' }
     Assert-True ($none.Json.ok -eq $true -and [int] $none.Json.attempts -eq 0 -and $none.Last.StartsWith('RISE-LAYERS ')) 'zonder beide bronnen is de resultaatregel er toch, zonder pogingen'
 
     $big = @()
-    for ($i = 1; $i -le 35; $i++) {
-        $detail = 'resultaat van het proces -1073740791, start gelukt, events 3076,8003,8006, firewall allowed, gevolg False'
-        if ($i % 4 -eq 0) { $detail += ', schrijfstap: resultaat van het proces 0, bestand True, stap ' }
-        $big += @{ Id = ('poging-' + $i.ToString('00')); Kind = 'exec'; Expect = 'blocked'; Outcome = 'allowed'; Detail = $detail }
-    }
-    $full = Invoke-Layers -Part 'acceptance' -RecordInit @{ PlanLines = @(New-PlanLines -Table $big); LogLines = @(New-LogLines -Table $big) }
+    for ($i = 1; $i -le 35; $i++) { $big += @{ Id = ('poging-' + $i.ToString('00')); Kind = 'exec'; Expect = 'blocked'; Outcome = 'allowed'; Detail = '' } }
+    $full = Invoke-Layers -Part 'acceptance' -RecordInit @{ PlanLines = @(New-PlanLines -Table $big); LogLines = @(New-CompactLogLines -Table $big) }
     Assert-Equal 35 @($full.Output | Where-Object { $_ -match '^ATT poging-' }).Count 'alle 35 pogingen staan in een uitvoer'
-    Assert-True ($full.Chars -lt 3850) "de uitvoer van 35 pogingen met veel gegevens past in een Run Command ($($full.Chars) tekens)"
+    Assert-True ($full.Chars -lt 2500) "de uitvoer van 35 pogingen past ruim in een Run Command ($($full.Chars) tekens)"
     Assert-True ($full.Json.limited -eq $false) 'en is niet begrensd'
     $huge = @()
-    for ($i = 1; $i -le 120; $i++) { $huge += @{ Id = ('poging-' + $i.ToString('000')); Kind = 'exec'; Expect = 'blocked'; Outcome = 'allowed'; Detail = 'resultaat van het proces -1073740791, start gelukt, events 3076,8003,8006, firewall allowed, gevolg False, schrijfstap: resultaat van het proces 0, bestand True, stap ' } }
-    $limited = Invoke-Layers -Part 'acceptance' -RecordInit @{ PlanLines = @(New-PlanLines -Table $huge); LogLines = @(New-LogLines -Table $huge) }
+    for ($i = 1; $i -le 250; $i++) { $huge += @{ Id = ('poging-' + $i.ToString('000')); Kind = 'exec'; Expect = 'blocked'; Outcome = 'allowed'; Detail = '' } }
+    $limited = Invoke-Layers -Part 'acceptance' -RecordInit @{ PlanLines = @(New-PlanLines -Table $huge); LogLines = @(New-CompactLogLines -Table $huge) }
     Assert-True ($limited.Chars -lt 3850 -and $limited.Json.limited -eq $true -and $limited.Text -match 'LAGEN uitvoer begrensd: nog \d+ regels niet getoond') "te veel pogingen: de uitvoer blijft onder de grens en zegt dat ($($limited.Chars) tekens)"
 }
 
@@ -532,8 +527,9 @@ Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel events-rules: per ID 8000
     $text = $run.Text
     Assert-Equal 'LAGEN begin events-rules' $run.Output[0] 'de eerste regel is de markering'
     Assert-True ($text.Contains('ACCOUNTS 2 lokale accounts bestaan nu; student = een lokaal account met RID 1000 of hoger dat niet meer bestaat')) 'de bestaande accounts'
-    Assert-True ($text.Contains('GEBRUIKER EXE and DLL (SYSTEM/student/overig, vanaf het venster): 8001 2/0/0; 8002 20/0/3; 8003 0/70/1; 8004 0/38/0')) "de gebruikersklassen van EXE and DLL`n$text"
-    Assert-True ($text.Contains('GEBRUIKER MSI and Script (SYSTEM/student/overig, vanaf het venster): 8005 0/0/2; 8006 0/4/0; 8007 1/2/0')) 'de gebruikersklassen van MSI and Script'
+    Assert-True ($text.Contains('GEBRUIKER EXE and DLL (SYSTEM/student/overig/zonder veld volgens TargetUser in UserData; tussen haakjes volgens de SID in de kop; vanaf het venster): 8001 0/0/0/2 (kop 2/0/0); 8002 20/0/3/0 (kop 23/0/0); 8003 0/70/1/0 (kop 71/0/0); 8004 0/38/0/0 (kop 38/0/0)')) "de gebruikersklassen van EXE and DLL volgens TargetUser, met tussen haakjes die van de kop (de SYSTEM-launcher)`n$text"
+    Assert-True ($text.Contains('GEBRUIKER MSI and Script (SYSTEM/student/overig/zonder veld volgens TargetUser in UserData; tussen haakjes volgens de SID in de kop; vanaf het venster): 8005 0/0/2/0 (kop 2/0/0); 8006 0/4/0/0 (kop 4/0/0); 8007 1/2/0/0 (kop 3/0/0)')) 'de gebruikersklassen van MSI and Script'
+    Assert-True ($text.Contains('VELD EXE and DLL: het gebruikersveld in UserData per gebeurtenis (de naam is niet gemeten): (geen)=2 TargetUser=132') -and $text.Contains('VELD MSI and Script: het gebruikersveld in UserData per gebeurtenis (de naam is niet gemeten): TargetUser=9')) 'welk veld de gebeurtenissen hadden (de naam is niet gemeten)'
     Assert-True ($text.Contains('REGEL EXE and DLL 8002 (22 gebeurtenissen, 6 regels): 12x (Default Rule) Windows folder | 5x (Default Rule) Program Files folder | 2x Bijzondere regel van <upn>')) 'de top 3 namen van de regels van 8002, met het e-mailadres gemaskeerd'
     Assert-True ($text.Contains('REGEL EXE and DLL 8003 (3 gebeurtenissen, 2 regels): 2x (Default Rule) Alle bestanden in Windows | 1x Eigen regel') -and $text.Contains('REGEL EXE and DLL 8004 (1 gebeurtenissen, 1 regels): 1x Eigen regel')) 'de namen van 8003 en 8004'
     Assert-True ($text.Contains('REGEL MSI and Script 8005 (1 gebeurtenissen, 1 regels): 1x Script regel') -and $text.Contains('REGEL MSI and Script 8006: geen RuleName gevonden')) 'de namen in MSI and Script, en een ID zonder naam'
@@ -546,7 +542,7 @@ Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel events-rules: per ID 8000
     Assert-True ($run.Chars -lt 3850) "compact ($($run.Chars) tekens)"
 
     $noAccounts = Invoke-Layers -Part 'events-rules' -RecordInit @{ LocalSids = 'throws' }
-    Assert-True ($noAccounts.Text.Contains('ACCOUNTS bestaande accounts niet gelezen (Get-LocalUser: Get-LocalUser kapot; CIM: CIM kapot); student is dan elk lokaal account met RID 1000 of hoger') -and $noAccounts.Text.Contains('8002 20/0/3')) 'zonder de lijst met accounts: student is elk lokaal account met RID 1000 of hoger (RID 500 blijft overig)'
+    Assert-True ($noAccounts.Text.Contains('ACCOUNTS bestaande accounts niet gelezen (Get-LocalUser: Get-LocalUser kapot; CIM: CIM kapot); student is dan elk lokaal account met RID 1000 of hoger') -and $noAccounts.Text.Contains('8002 20/0/3/0')) 'zonder de lijst met accounts: student is elk lokaal account met RID 1000 of hoger (RID 500 blijft overig)'
     $viaCim = Invoke-Layers -Part 'events-rules' -RecordInit @{ LocalSids = 'throws'; LocalCim = 'ok' }
     Assert-True ($viaCim.Text.Contains('ACCOUNTS 2 lokale accounts bestaan nu (via CIM; Get-LocalUser: Get-LocalUser kapot); student = een lokaal account met RID 1000 of hoger dat niet meer bestaat')) 'als Get-LocalUser niet laadt, zijn de accounts via CIM de terugval'
     $noUsers = Invoke-Layers -Part 'events-rules' -RecordInit @{ Users = 'throws' }
@@ -605,18 +601,20 @@ Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel defender: DisableRealtime
     Assert-True ($none.Text.Contains('AttackSurfaceReductionRules_Ids: 0 regels') -and $none.Text.Contains('PADEN 1121: geen gebeurtenissen in het venster') -and $none.Text -notmatch '(?m)^ASR ') 'zonder ASR-regels en zonder meldingen'
 }
 
-Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel acceptance-log: het logboek van de aanvalstest als een regel in een kopie, met de lengte en de SHA-256 voor het ophalen in stukken' -Action {
+Invoke-ImageTest -Name 'Read-AppControlLayers.ps1 deel acceptance-log: het logboek van de aanvalstest als een regel in een kopie (de regels gescheiden door ~NL~, regels zonder tijd blijven eigen regels), met de lengte en de SHA-256 voor het ophalen in stukken' -Action {
     $run = Invoke-Layers -Part 'acceptance-log'
-    $expected = ((New-LogLines -Table $attemptTable) -join ' ')
+    $compact = @(New-CompactLogLines -Table $attemptTable)
+    $expected = ($compact -join '~NL~')
     Assert-Equal 'LAGEN begin acceptance-log' $run.Output[0] 'de eerste regel is de markering'
-    Assert-True ($run.Text.Contains("LOGBESTAND acceptance.log: 11 regels, $($expected.Length) tekens in de kopie")) "de kop`n$($run.Text)"
-    Assert-Equal $expected $run.Record.Copy 'de kopie is het logboek op een regel (regeleinden worden spaties)'
+    Assert-True ($run.Text.Contains("LOGBESTAND acceptance.log: $($compact.Count) regels, $($expected.Length) tekens in de kopie")) "de kop`n$($run.Text)"
+    Assert-Equal $expected $run.Record.Copy 'de kopie is het logboek op een regel (de regeleinden worden ~NL~: de pipeline kan de regels zonder tijd zo uit elkaar houden)'
+    Assert-True ($run.Record.Copy.Contains('~NL~cmd allowed/blocked L=applocker+deny-base r=0 s=ok e=8003,3076 al=D/- fw=- fx=0~NL~')) 'een regel van een poging blijft een eigen regel'
     Assert-Equal 'C:\RISE-test\pipeline-acceptance-log.txt' $run.Record.CopyPath 'de kopie staat op het pad van de pipeline'
-    Assert-Equal ('RISE-LAYERS {"ok":true,"part":"acceptance-log","state":"ok","length":' + $expected.Length + ',"sha256":"' + ('ef' * 32) + '","lines":11,"clipped":false,"limited":false}') $run.Last 'de resultaatregel met de lengte en de SHA-256'
+    Assert-Equal ('RISE-LAYERS {"ok":true,"part":"acceptance-log","state":"ok","length":' + $expected.Length + ',"sha256":"' + ('ef' * 32) + '","lines":' + $compact.Count + ',"clipped":false,"limited":false}') $run.Last 'de resultaatregel met de lengte en de SHA-256'
     $clipped = Invoke-Layers -Part 'acceptance-log' -LogMax 100
     Assert-True ($clipped.Json.clipped -eq $true -and [int] $clipped.Json.length -eq 100 -and $clipped.Record.Copy.Length -eq 100 -and $clipped.Text.Contains('(afgekapt op 100 tekens: het einde van het logboek is niet opgehaald)')) 'een logboek dat te lang is, wordt afgekapt en dat staat er'
-    $odd = Invoke-Layers -Part 'acceptance-log' -RecordInit @{ LogRaw = "2026-12-25T09:55:00Z [INFO] a`tb`r`n2026-12-25T09:55:01Z [INFO] caf" + [char] 0x00E9 + "`r`n" }
-    Assert-Equal "2026-12-25T09:55:00Z [INFO] a b 2026-12-25T09:55:01Z [INFO] caf?" $odd.Record.Copy 'een tab wordt een spatie en een teken buiten ASCII een vraagteken'
+    $odd = Invoke-Layers -Part 'acceptance-log' -RecordInit @{ LogRaw = "2026-12-25T09:55:00Z [INFO] a`tb`r`n`r`ncmd allowed/blocked r=0`r`n2026-12-25T09:55:01Z [INFO] caf" + [char] 0x00E9 + "`r`n" }
+    Assert-Equal "2026-12-25T09:55:00Z [INFO] a b~NL~cmd allowed/blocked r=0~NL~2026-12-25T09:55:01Z [INFO] caf?" $odd.Record.Copy 'een tab wordt een spatie, een lege regel valt weg en een teken buiten ASCII wordt een vraagteken'
     $empty = Invoke-Layers -Part 'acceptance-log' -RecordInit @{ LogRaw = '' }
     Assert-Equal ('RISE-LAYERS {"ok":true,"part":"acceptance-log","state":"ok","length":0,"sha256":"' + $emptySha + '","lines":0,"clipped":false,"limited":false}') $empty.Last 'een leeg logboek heeft de vaste SHA-256 van een lege tekst, zonder dat de VM hem hoeft te berekenen'
     Assert-Equal 0 @($empty.Record.Calls | Where-Object { $_ -like 'Sha256*' }).Count 'en de bron Sha256 is er niet voor aangeroepen'
@@ -651,7 +649,7 @@ if ($null -ne $windowsPowerShell) {
         $driver.Add('$RiseLayersStateFile = ''' + (Join-Path $Work 'bestaat-niet\applocker.sha256') + '''')
         $driver.Add('$RiseLayersModule = ''' + (Join-Path $Work 'bestaat-niet\RiseAppControl.psm1') + '''')
         if (-not $Real) {
-            $driver.Add('$Record = @{ Calls = @(); Plan = ''''; Log = ''''; AppId = ''''; AppIdSc = ''''; PolicyXml = ''''; Registry = ''''; StateFile = ''''; Fingerprint = ''''; CiTool = ''''; Events = ''''; Messages = ''''; PlanLines = ' + (ConvertTo-LiteralList -Items (New-PlanLines -Table $attemptTable)) + '; LogLines = ' + (ConvertTo-LiteralList -Items (New-LogLines -Table $attemptTable)) + '; Xml = ''' + $policyXml.Replace("'", "''") + '''; StateHash = ''' + $stateHash + '''; NowHash = ''' + $stateHash + '''; Policies = @(@{ Name = ''RISE-Allow''; System = ''False''; Enforced = ''True''; Authorized = ''True''; Options = @(''enabled:audit mode'') }, @{ Name = ''DefaultPolicy''; System = ''True''; Enforced = ''True''; Authorized = ''True''; Options = @(''a'') }) }')
+            $driver.Add('$Record = @{ Calls = @(); Plan = ''''; Log = ''''; AppId = ''''; AppIdSc = ''''; PolicyXml = ''''; Registry = ''''; StateFile = ''''; Fingerprint = ''''; CiTool = ''''; Events = ''''; Messages = ''''; PlanLines = ' + (ConvertTo-LiteralList -Items (New-PlanLines -Table $attemptTable)) + '; LogLines = ' + (ConvertTo-LiteralList -Items (New-CompactLogLines -Table $attemptTable)) + '; Xml = ''' + $policyXml.Replace("'", "''") + '''; StateHash = ''' + $stateHash + '''; NowHash = ''' + $stateHash + '''; Policies = @(@{ Name = ''RISE-Allow''; System = ''False''; Enforced = ''True''; Authorized = ''True''; Options = @(''enabled:audit mode'') }, @{ Name = ''DefaultPolicy''; System = ''True''; Enforced = ''True''; Authorized = ''True''; Options = @(''a'') }) }')
             $rec = New-LayersRecord
             $driver.Add('$Record.Sc = ''''; $Record.ScService = ' + (ConvertTo-LiteralList -Items $rec.ScService) + '; $Record.ScDriver = ' + (ConvertTo-LiteralList -Items $rec.ScDriver) + '; $Record.ScTrigger = ' + (ConvertTo-LiteralList -Items $rec.ScTrigger))
             $driver.Add('$Record.Exe8003 = @(@{ Id = 8003; Message = ''%SYSTEM32%\CMD.EXE was allowed to run but would have been prevented from running if the AppLocker policy were enforced.''; First = '''' }, @{ Id = 8003; Message = ''%SYSTEM32%\CMD.EXE was allowed to run but would have been prevented from running if the AppLocker policy were enforced.''; First = '''' })')
@@ -690,7 +688,7 @@ if ($null -ne $windowsPowerShell) {
                 Assert-Equal $full.Stdout $clm.Stdout "deel $part : dezelfde uitvoer als in FullLanguage"
             }
             $acceptance = Invoke-LayersChild -Work $work -Part 'acceptance' -Clm $true -Real $false
-            Assert-True ($acceptance.Stdout -match '(?m)^ATT cmd\|exec\|blocked\|allowed\|0\|ok\|8003,3076\|-\|-\|-\r?$') 'in Constrained Language Mode is de poging cmd er met zijn gegevens'
+            Assert-True ($acceptance.Stdout -match '(?m)^ATT cmd\|exec\|blocked\r?$') 'in Constrained Language Mode is de poging cmd er met soort en verwachting'
             $state = Invoke-LayersChild -Work $work -Part 'state' -Clm $true -Real $false
             Assert-True ($state.Stdout -match '(?m)^COLL Exe \| Enabled \| 4 regels \(allow 3, deny 1\); diensten Enabled\r?$' -and $state.Stdout -match '(?m)^CITOOL RISE-Allow \| IsEnforced=True') 'in Constrained Language Mode zijn de collecties en CiTool er'
             $events = Invoke-LayersChild -Work $work -Part 'events-exe' -Clm $true -Real $false
@@ -705,9 +703,9 @@ if ($null -ne $windowsPowerShell) {
         $work = New-TestWorkspace
         try {
             $source = Join-Path $work 'acceptance.log'
-            $logLines = @(New-LogLines -Table $attemptTable)
+            $logLines = @(New-CompactLogLines -Table $attemptTable)
             [IO.File]::WriteAllText($source, (($logLines -join "`r`n") + "`r`n"), (New-Object System.Text.ASCIIEncoding))
-            $expectedText = ($logLines -join ' ')
+            $expectedText = ($logLines -join '~NL~')
             foreach ($clmMode in $false, $true) {
                 $mode = $(if ($clmMode) { 'Constrained Language Mode' } else { 'FullLanguage' })
                 $copy = Join-Path $work ('copy-' + [int] $clmMode + '.txt')
@@ -732,9 +730,9 @@ if ($null -ne $windowsPowerShell) {
                 $process.WaitForExit()
                 Assert-Equal 0 $process.ExitCode "$mode : het kindproces slaagt ($stderr $stdout)"
                 $copyText = [IO.File]::ReadAllText($copy)
-                Assert-Equal $expectedText $copyText "$mode : de kopie is het logboek op een regel"
+                Assert-Equal $expectedText $copyText "$mode : de kopie is het logboek op een regel (de regels gescheiden door ~NL~)"
                 $sha = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant()
-                Assert-True ($stdout -match ('(?m)^RISE-LAYERS \{"ok":true,"part":"acceptance-log","state":"ok","length":' + $expectedText.Length + ',"sha256":"' + $sha + '","lines":11,"clipped":false,"limited":false\}')) "$mode : de lengte en de SHA-256 in de resultaatregel kloppen met de kopie ($sha)`n$stdout"
+                Assert-True ($stdout -match ('(?m)^RISE-LAYERS \{"ok":true,"part":"acceptance-log","state":"ok","length":' + $expectedText.Length + ',"sha256":"' + $sha + '","lines":' + $logLines.Count + ',"clipped":false,"limited":false\}')) "$mode : de lengte en de SHA-256 in de resultaatregel kloppen met de kopie ($sha)`n$stdout"
             }
         }
         finally {
