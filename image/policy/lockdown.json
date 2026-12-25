@@ -442,8 +442,8 @@
       },
       {
         "name": "Schedule",
-        "reason": "Taakplanner: de taak RISE First Boot draait erdoor.",
-        "source": "image/payload/README.md (Install-FirstBootTask)",
+        "reason": "Taakplanner: de taken RISE First Boot en RISE Boot Canary draaien erdoor (de tweede bij elke opstart).",
+        "source": "image/payload/README.md (Install-FirstBootTask, Install-BootCanaryTask)",
         "evidence": "BRON"
       },
       {
