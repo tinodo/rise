@@ -1213,9 +1213,10 @@ function Format-ProofAvdLines {
     $lockerHosts = @($hosts | Where-Object { $null -ne (Get-ProofValue -InputObject $_ -Name 'AppLocker') })
     if ($lockerHosts.Count -gt 0) {
         $lines.Add(
-            'AppLocker in de VM na de herstart (alleen lezen: het beleid in het register, de gebeurtenissen 8001 tot en met 8007 van beide AppLocker-logboeken sinds het opstarten ' +
-            'en de meest voorkomende paden van wat is geblokkeerd of in audit zou zijn geblokkeerd; tijden in seconden ten opzichte van het opstarten). ' +
-            'De duur van het aanmaken van de VM staat erbij: het image handhaaft AppLocker volgens de eigenaar van het image vooral op VM''s die snel worden aangemaakt:')
+            'AppLocker in de VM na de herstart (alleen lezen): het beleid in het register, de stappen van de eerste start (first-boot.json), elke gebeurtenis 8001 (beleid toegepast) uit de hele geschiedenis van het logboek ' +
+            'met de tijd ten opzichte van het begin van de eerste start, de aantallen 8001 tot en met 8007 sinds deze opstart (seconden ten opzichte van het opstarten) en de meest voorkomende paden van wat is geblokkeerd of in audit zou zijn geblokkeerd. ' +
+            'Een nul bij 8002 of 8004 zegt niets over handhaving: AppLocker legt die alleen vast voor een student, niet voor SYSTEM. ' +
+            'Het signaal volgens de eigenaar van het image zijn het aantal en de tijden van 8001 rond de stap apply-profile (snelle VM''s: twee, kort na elkaar; trage: geen). De duur van het aanmaken van de VM staat erbij:')
         $lines.Add('')
         foreach ($item in $lockerHosts) {
             $locker = Get-ProofValue -InputObject $item -Name 'AppLocker'
