@@ -27,6 +27,20 @@ if ($LASTEXITCODE -eq 0) { Write-Output 'rise.cilog=on' } else { Write-Output 'r
 '@
 $script:CiChunkChars = 3000
 $script:CiMaxXmlChars = 64000000
+# What a host without a heartbeat gets first, in the repair measurement: a restart of the boot loader service (which restarts
+# the agent) and, when the agent service stays down, a start of it. Cmdlets only.
+$script:RestartAgentScript = @'
+$ErrorActionPreference = 'Stop'
+try {
+    Restart-Service -Name 'RDAgentBootLoader' -Force
+    $agent = Get-Service -Name 'RdAgent' -ErrorAction SilentlyContinue
+    if ($null -ne $agent -and [string] $agent.Status -ne 'Running') { Start-Service -Name 'RdAgent' }
+    Write-Output 'rise.fixservice=restarted'
+}
+catch {
+    Write-Output 'rise.fixservice=failed'
+}
+'@
 # Upper bound of what a NAT gateway and a Standard public IP cost together per hour: the list price
 # of a NAT gateway is about 0.045 USD and of the address 0.005 USD. The data volume is negligible.
 $script:EgressUsdPerHourPerRegion = [decimal] 0.06
@@ -370,6 +384,7 @@ function Get-ProofAvdHostStates {
                 AgentVersion = ''
                 UpdateState = ''
                 Heartbeat = $null
+                StatusTimestamp = $null
                 AllowNewSession = $null
                 Id = ''
             }
@@ -425,6 +440,15 @@ function Get-ProofAvdHostStates {
                 [ref] $beat)) {
             $heartbeat = $beat.UtcDateTime
         }
+        $reported = $null
+        $reportedAt = [datetimeoffset]::MinValue
+        if ([datetimeoffset]::TryParse(
+                [string] (Get-ProofValue -InputObject $properties -Name 'statusTimestamp' -Default ''),
+                [System.Globalization.CultureInfo]::InvariantCulture,
+                [System.Globalization.DateTimeStyles]::AssumeUniversal,
+                [ref] $reportedAt)) {
+            $reported = $reportedAt.UtcDateTime
+        }
         $status = [string] (Get-ProofValue -InputObject $properties -Name 'status' -Default '-')
         $agentVersion = [string] (Get-ProofValue -InputObject $properties -Name 'agentVersion' -Default '')
         $updateState = [string] (Get-ProofValue -InputObject $properties -Name 'updateState' -Default '')
@@ -438,6 +462,7 @@ function Get-ProofAvdHostStates {
             AgentVersion = $(if ($agentVersion -match '^[0-9.]{1,30}$') { $agentVersion } else { '' })
             UpdateState = $(if ($updateState -match '^[A-Za-z]{3,30}$') { $updateState } else { '' })
             Heartbeat = $heartbeat
+            StatusTimestamp = $reported
             AllowNewSession = Get-ProofValue -InputObject $properties -Name 'allowNewSession'
             Id = [string] (Get-ProofValue -InputObject $match -Name 'id' -Default '')
         }
@@ -828,7 +853,7 @@ function Invoke-ProofAvdGuestCheck {
             $submitted.Add($item)
         }
         else {
-            $results[$item.VmName] = [pscustomobject]@{ State = 'niet gestart'; Facts = @{}; Reason = (Get-ProofFailureReason -Text $put.FailureText) }
+            $results[$item.VmName] = [pscustomobject]@{ State = 'niet gestart'; Facts = @{}; Output = ''; Reason = (Get-ProofFailureReason -Text $put.FailureText) }
         }
     }
     [void] (Wait-ProofAvdCondition `
@@ -851,6 +876,7 @@ function Invoke-ProofAvdGuestCheck {
                 $results[$item.VmName] = [pscustomobject]@{
                     State = $execution
                     Facts = ConvertFrom-ProofAvdFacts -Output ([string] (Get-ProofValue -InputObject $view -Name 'output' -Default ''))
+                    Output = [string] (Get-ProofValue -InputObject $view -Name 'output' -Default '')
                     Reason = ''
                 }
             }
@@ -858,7 +884,7 @@ function Invoke-ProofAvdGuestCheck {
         })
     foreach ($item in $submitted) {
         if (-not $results.ContainsKey($item.VmName)) {
-            $results[$item.VmName] = [pscustomobject]@{ State = 'tijdslimiet'; Facts = @{}; Reason = '' }
+            $results[$item.VmName] = [pscustomobject]@{ State = 'tijdslimiet'; Facts = @{}; Output = ''; Reason = '' }
         }
         [void] (Invoke-ProofAvdRest `
             -Method delete -ResourceId "$($item.VmId)/runCommands/$runName" `
@@ -905,6 +931,330 @@ function Get-ProofAvdVmView {
         $agentVersion = ''
     }
     return ("VM: $($codes -join ', '); VM-agent: $agentStatus $agentVersion").Trim()
+}
+
+function Format-ProofAvdSigned {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [double] $Seconds
+    )
+
+    # Whole seconds with a plus or minus sign: +41, -31 or 0.
+    return ('{0:+#;-#;0}' -f [int] [math]::Round($Seconds))
+}
+
+function Add-ProofAvdTimeline {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Item,
+
+        [Parameter(Mandatory)]
+        [object] $Current
+    )
+
+    # The restart as the AVD service shows it, one line per change, in seconds after the request to restart: the status, how old the
+    # last heartbeat and the last status report are against the boot of the VM (a minus sign: from before the boot), and the state
+    # of the agent update. It shows whether the service ever noticed the restart. At most twelve lines per host.
+    if ($null -eq $Item.RestartStartedUtc -or @($Item.Timeline).Count -ge 12) {
+        return
+    }
+    $reference = $(if ($null -ne $Item.BootUtc) { $Item.BootUtc } else { $Item.RestartStartedUtc })
+    $beat = $(if ($null -ne $Current.Heartbeat) { 'hartslag ' + (Format-ProofAvdSigned -Seconds (($Current.Heartbeat - $reference).TotalSeconds)) + ' s' } else { 'geen hartslag bekend' })
+    $report = $(if ($null -ne $Current.StatusTimestamp) { 'statusmelding ' + (Format-ProofAvdSigned -Seconds (($Current.StatusTimestamp - $reference).TotalSeconds)) + ' s' } else { 'geen statusmelding bekend' })
+    $update = $(if ($Current.UpdateState) { [string] $Current.UpdateState } else { '-' })
+    $key = "$($Current.Status)|$beat|$report|$update"
+    if ($key -eq $Item.TimelineKey) {
+        return
+    }
+    $Item.TimelineKey = $key
+    $since = [int] [math]::Round(([datetime]::UtcNow - $Item.RestartStartedUtc).TotalSeconds)
+    $Item.Timeline.Add("+$since s: $($Current.Status), $beat, $report, bijwerken $update")
+}
+
+function ConvertFrom-ProofAvdAgentEvents {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output
+    )
+
+    # The list that guest\Get-AvdAgentEvents.ps1 prints, as lines for the summary. A line that does not have the exact shape of
+    # the script is dropped: only numbers, fixed words and short texts of allowed characters get through.
+    $sources = @{ w = 'WVD-Agent'; b = 'RDAgentBootLoader'; m = 'Windows Installer'; s = 'Service Control Manager'; a = 'AppLocker'; c = 'Code Integrity' }
+    $levels = @{ E = 'fout'; W = 'waarschuwing'; I = 'informatie'; O = 'overig' }
+    $counters = @{
+        'applocker-exe' = 'AppLocker, EXE en DLL (gebeurtenissen 8003 en 8004)'
+        'applocker-msi' = 'AppLocker, MSI en script (gebeurtenissen 8006 en 8007)'
+        'ci-block' = 'Code Integrity, geblokkeerd (gebeurtenis 3077)'
+    }
+    $header = ''
+    $rows = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in @(([string] $Output) -split "`r?`n")) {
+        if ($rows.Count -ge 40) {
+            break
+        }
+        $text = $line.Trim()
+        if ($text -match '^RISE-AGENT-EVENTS boot=(?:[0-9]{14}|unknown) events=(?<events>[0-9]{1,6}) groups=(?<groups>[0-9]{1,4})$') {
+            $header = "$($Matches['events']) gebeurtenis(sen) in $($Matches['groups']) groep(en)"
+        }
+        elseif ($text -match '^g (?<first>-?[0-9]{1,6}) (?<last>-?[0-9]{1,6}) (?<count>[0-9]{1,5}) (?<level>[EWIO]) (?<source>[wbmsac]) (?<id>[0-9]{1,6})(?: (?<text>[A-Za-z0-9 .,:;/()=<>_-]{0,80}))?$') {
+            $first = Format-ProofAvdSigned -Seconds ([double] $Matches['first'])
+            $last = Format-ProofAvdSigned -Seconds ([double] $Matches['last'])
+            $when = $(if ($first -eq $last) { "$first s" } else { "$first tot $last s" })
+            $detail = $(if ($Matches['text'] -and $Matches['text'].Trim()) { ': ' + $Matches['text'].Trim() } else { '' })
+            $rows.Add("$when, $($Matches['count'])x $($levels[$Matches['level']]), $($sources[$Matches['source']]) $($Matches['id'])$detail")
+        }
+        elseif ($text -match '^p (?<name>RDAgent\.exe|RDAgentBootLoader\.exe|msiexec\.exe) (?<count>[0-9]{1,4}) (?<start>-?[0-9]{1,6})$') {
+            $rows.Add($(if ([int] $Matches['count'] -gt 0) {
+                "programma $($Matches['name']): $($Matches['count']) actief, het oudste gestart $(Format-ProofAvdSigned -Seconds ([double] $Matches['start'])) s"
+            }
+            else {
+                "programma $($Matches['name']): niet actief"
+            }))
+        }
+        elseif ($text -match '^n (?<name>applocker-exe|applocker-msi|ci-block) (?<count>-?[0-9]{1,5})$') {
+            $rows.Add("$($counters[$Matches['name']]): $(if ([int] $Matches['count'] -lt 0) { 'het logboek was niet te lezen' } else { $Matches['count'] })")
+        }
+    }
+    return [pscustomobject]@{ Header = $header; Rows = @($rows) }
+}
+
+function ConvertFrom-ProofAvdAppLockerEvents {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output
+    )
+
+    # The list of guest\Get-AvdAppLockerEvents.ps1, as lines for the summary: what the policy in the registry says, when the
+    # Application Identity service started, how many events of every number each AppLocker log has since the boot, and the
+    # paths that were (or would have been) blocked. A line that does not have the exact shape of the script is dropped.
+    $header = ''
+    $enforcement = [System.Collections.Generic.List[string]]::new()
+    $started = ''
+    $counts = @{ e = [System.Collections.Generic.List[string]]::new(); m = [System.Collections.Generic.List[string]]::new() }
+    $paths = [System.Collections.Generic.List[string]]::new()
+    $enforcementNames = @{ '1' = 'gehandhaafd'; '0' = 'alleen audit'; 'none' = 'niet ingesteld' }
+    $idNames = @{
+        '8001' = 'beleid toegepast'; '8002' = 'toegestaan'; '8003' = 'audit: zou zijn geblokkeerd'; '8004' = 'geblokkeerd'
+        '8005' = 'toegestaan'; '8006' = 'audit: zou zijn geblokkeerd'; '8007' = 'geblokkeerd'
+    }
+    $whoNames = @{ S = 'SYSTEM'; U = 'een andere gebruiker'; M = 'SYSTEM en anderen'; '?' = 'gebruiker onbekend' }
+    $pathNames = @{ '8003' = 'EXE of DLL, audit'; '8004' = 'EXE of DLL, geblokkeerd'; '8006' = 'MSI of script, audit'; '8007' = 'MSI of script, geblokkeerd' }
+    foreach ($line in @(([string] $Output) -split "`r?`n")) {
+        $text = $line.Trim()
+        if ($text -match '^RISE-APPLOCKER boot=(?:[0-9]{14}|unknown) mode=(?<mode>[A-Za-z]{3,30}) svc=(?<status>[A-Za-z]{3,20})-(?<start>[A-Za-z]{3,20})$') {
+            $header = "Application Identity (AppIDSvc): $($Matches['status']), starttype $($Matches['start']); taalmodus van het script: $($Matches['mode'])"
+        }
+        elseif ($text -match '^r (?<name>Exe|Dll|Msi|Script|Appx) (?<mode>[0-9]{1,2}|none)$') {
+            $label = $(if ($enforcementNames.ContainsKey($Matches['mode'])) { $enforcementNames[$Matches['mode']] } else { "waarde $($Matches['mode'])" })
+            $enforcement.Add("$($Matches['name']) $label")
+        }
+        elseif ($text -match '^s appid-start (?<seconds>-?[0-9]{1,6}|none)$') {
+            $started = $(if ($Matches['seconds'] -eq 'none') {
+                'de dienst Application Identity is sinds het opstarten niet als gestart gemeld'
+            }
+            else {
+                "de dienst Application Identity ging $(Format-ProofAvdSigned -Seconds ([double] $Matches['seconds'])) s na het opstarten draaien"
+            })
+        }
+        elseif ($text -match '^c (?<log>[em]) (?<id>800[1-7]) (?<count>[0-9]{1,5}|-1) (?<first>-?[0-9]{1,6}) (?<last>-?[0-9]{1,6})$') {
+            $count = [int] $Matches['count']
+            $label = "$($Matches['id']) ($($idNames[$Matches['id']]))"
+            if ($count -lt 0) {
+                $counts[$Matches['log']].Add("${label}: logboek niet te lezen")
+            }
+            elseif ($count -eq 0) {
+                $counts[$Matches['log']].Add("${label}: 0x")
+            }
+            else {
+                $first = Format-ProofAvdSigned -Seconds ([double] $Matches['first'])
+                $last = Format-ProofAvdSigned -Seconds ([double] $Matches['last'])
+                $counts[$Matches['log']].Add("${label}: ${count}x ($(if ($first -eq $last) { "$first s" } else { "$first tot $last s" }))")
+            }
+        }
+        elseif ($text -match '^p (?<id>800[3467]) (?<count>[0-9]{1,5}) (?<who>[SUM?]) (?<path>[A-Za-z0-9 .,:;/()=<>_\\%$~+-]{1,81})$') {
+            if ($paths.Count -lt 30) {
+                $paths.Add("$($pathNames[$Matches['id']]): $($Matches['count'])x door $($whoNames[$Matches['who']]): $($Matches['path'].Trim())")
+            }
+        }
+    }
+    $rows = [System.Collections.Generic.List[string]]::new()
+    if ($enforcement.Count -gt 0) {
+        $rows.Add('beleid in het register (EnforcementMode): ' + ($enforcement -join ', '))
+    }
+    if ($started) {
+        $rows.Add($started)
+    }
+    if ($counts['e'].Count -gt 0) {
+        $rows.Add('logboek EXE en DLL: ' + ($counts['e'] -join '; '))
+    }
+    if ($counts['m'].Count -gt 0) {
+        $rows.Add('logboek MSI en script: ' + ($counts['m'] -join '; '))
+    }
+    foreach ($row in $paths) {
+        $rows.Add($row)
+    }
+    return [pscustomobject]@{ Header = $header; Rows = @($rows) }
+}
+
+function Wait-ProofAvdHeartbeat {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object[]] $Items,
+
+        [Parameter(Mandatory)]
+        [hashtable] $After,
+
+        [Parameter(Mandatory)]
+        [string] $PoolId,
+
+        [Parameter(Mandatory)]
+        [string] $ApiVersion,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [double] $TimeoutMinutes,
+
+        [Parameter(Mandatory)]
+        [datetime] $DeadlineUtc,
+
+        [ValidateRange(0, 300)]
+        [int] $PollSeconds = 20
+    )
+
+    # Per host (by computer name): the seconds after the moment in $After at which the session host was Available with a
+    # heartbeat from after that moment. A host that did not get there in time is not in the answer.
+    $seen = @{}
+    [void] (Wait-ProofAvdCondition `
+        -TimeoutMinutes $TimeoutMinutes -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
+        -Condition {
+            $list = Invoke-ProofAvdRest `
+                -Method get -ResourceId "$PoolId/sessionHosts" -ApiVersion $ApiVersion `
+                -SubscriptionId $SubscriptionId -Attempts 1
+            if (-not $list.Success) {
+                return $false
+            }
+            $found = @(Get-ProofAvdHostStates `
+                -SessionHosts @(Get-ProofValue -InputObject $list.Data -Name 'value' -Default @()) -Hosts $Items)
+            foreach ($current in $found) {
+                if ($current.Found -and
+                    -not $seen.ContainsKey($current.ComputerName) -and
+                    $current.Status -eq 'Available' -and
+                    $null -ne $current.Heartbeat -and
+                    $current.Heartbeat -gt $After[$current.ComputerName]) {
+                    $seen[$current.ComputerName] = ([datetime]::UtcNow - $After[$current.ComputerName]).TotalSeconds
+                }
+            }
+            return (@($Items | Where-Object { -not $seen.ContainsKey($_.ComputerName) }).Count -eq 0)
+        })
+    return $seen
+}
+
+function Invoke-ProofAvdRecovery {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Hosts,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [string] $PoolId,
+
+        [Parameter(Mandatory)]
+        [string] $ApiVersion,
+
+        [Parameter(Mandatory)]
+        [datetime] $DeadlineUtc,
+
+        [ValidateRange(0, 300)]
+        [int] $PollSeconds = 20,
+
+        [ValidateRange(0.0001, 10)]
+        [double] $BudgetScale = 1
+    )
+
+    # A measurement for a host that stays Available but shows no heartbeat after the restart, never part of the verdict: what
+    # brings such a host back? First a restart of the agent service in the VM; a host that does not come back from that is
+    # restarted once more as a VM. The answer per host says what was tried and after how many seconds a heartbeat came, or that
+    # none came. A repair step of RISE needs to know this before it exists.
+    $recovered = @{}
+    $afterService = @{}
+    $waiting = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in $Hosts) {
+        $item.Recovery = [pscustomobject]@{ Service = ''; Vm = '' }
+        if ([datetime]::UtcNow -ge $DeadlineUtc) {
+            $item.Recovery.Service = 'niet geprobeerd: de tijd van de hele proef was op'
+            continue
+        }
+        $run = Invoke-ProofAvdVmScript `
+            -Item $item -SubscriptionId $SubscriptionId -Name 'rise-avd-fix' -ScriptText $script:RestartAgentScript `
+            -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -ScriptTimeoutSeconds 120
+        if ($run.State -eq 'Succeeded' -and $run.Output -match '(?m)^rise\.fixservice=restarted\s*$') {
+            $waiting.Add($item)
+            $afterService[$item.ComputerName] = [datetime]::UtcNow
+        }
+        else {
+            $why = $(if ($run.State -eq 'Succeeded') { 'het script meldde een fout' } else { [string] $run.State })
+            $item.Recovery.Service = "de dienst herstarten lukte niet ($why)"
+        }
+    }
+    if ($waiting.Count -gt 0) {
+        $startedWaiting = [datetime]::UtcNow
+        $seen = Wait-ProofAvdHeartbeat `
+            -Items @($waiting) -After $afterService -PoolId $PoolId -ApiVersion $ApiVersion -SubscriptionId $SubscriptionId `
+            -TimeoutMinutes (2.5 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+        $waited = [int] [math]::Round(([datetime]::UtcNow - $startedWaiting).TotalSeconds)
+        foreach ($item in $waiting) {
+            if ($seen.ContainsKey($item.ComputerName)) {
+                $recovered[$item.ComputerName] = $true
+                $item.Recovery.Service = "hartslag $([int] [math]::Round($seen[$item.ComputerName])) s na het herstarten van de dienst"
+            }
+            else {
+                $item.Recovery.Service = "geen hartslag, na $waited s wachten"
+            }
+        }
+    }
+
+    $again = @($Hosts | Where-Object { -not $recovered.ContainsKey($_.ComputerName) -and $_.Recovery.Service -notlike 'niet geprobeerd*' })
+    if ($again.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+        $afterVm = @{}
+        $vmWaiting = [System.Collections.Generic.List[object]]::new()
+        $restarted = @(Restart-ProofAvdVms -Hosts $again -SubscriptionId $SubscriptionId)
+        foreach ($item in $again) {
+            $done = @($restarted | Where-Object { $_.VmName -eq $item.VmName })[0]
+            if ($null -ne $done -and $done.Success) {
+                $vmWaiting.Add($item)
+                $afterVm[$item.ComputerName] = $done.CompletedUtc
+            }
+            else {
+                $item.Recovery.Vm = 'de tweede herstart van de VM lukte niet'
+            }
+        }
+        if ($vmWaiting.Count -gt 0) {
+            $startedWaiting = [datetime]::UtcNow
+            $seenVm = Wait-ProofAvdHeartbeat `
+                -Items @($vmWaiting) -After $afterVm -PoolId $PoolId -ApiVersion $ApiVersion -SubscriptionId $SubscriptionId `
+                -TimeoutMinutes (5 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+            $waited = [int] [math]::Round(([datetime]::UtcNow - $startedWaiting).TotalSeconds)
+            foreach ($item in $vmWaiting) {
+                $item.Recovery.Vm = $(if ($seenVm.ContainsKey($item.ComputerName)) {
+                    "hartslag $([int] [math]::Round($seenVm[$item.ComputerName])) s na de tweede herstart"
+                }
+                else {
+                    "geen hartslag, na $waited s wachten"
+                })
+            }
+        }
+    }
 }
 
 function Invoke-ProofAvdVmScript {
@@ -1369,6 +1719,7 @@ function Invoke-ProofAvd {
                 Region = [string] $vm.Region
                 VmSize = [string] $vm.VmSize
                 DiskController = [string] (Get-ProofValue -InputObject $vm -Name 'DiskController' -Default '')
+                CreateSeconds = Get-ProofValue -InputObject $vm -Name 'Seconds'
                 Extension = '-'
                 AadJoined = '-'
                 AgentExit = '-'
@@ -1404,6 +1755,11 @@ function Invoke-ProofAvd {
                 Diagnosis = ''
                 LastHeartbeat = $null
                 LockdownProblem = ''
+                Timeline = [System.Collections.Generic.List[string]]::new()
+                TimelineKey = ''
+                AgentEvents = $null
+                AppLocker = $null
+                Recovery = $null
             })
         }
         $state.Hosts = @($hosts)
@@ -1862,6 +2218,7 @@ function Invoke-ProofAvd {
                         $item.AgentVersion = $current.AgentVersion
                         $item.UpdateState = $current.UpdateState
                         $item.LastHeartbeat = $current.Heartbeat
+                        Add-ProofAvdTimeline -Item $item -Current $current
                     }
                     if ($current.Found -and
                         $current.Status -eq 'Available' -and
@@ -1946,7 +2303,60 @@ function Invoke-ProofAvd {
                 }
                 $item.Diagnosis = $diagnosis
             }
+            # What the agent and AppLocker wrote down since the boot, from every host that still answers: one Run Command per script,
+            # all hosts next to each other.
+            $answering = @($diagnose | Where-Object { $null -ne $_.Guest })
+            if ($answering.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+                $eventsText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Get-AvdAgentEvents.ps1'))
+                $eventAnswers = Invoke-ProofAvdGuestCheck `
+                    -Hosts $answering -SubscriptionId $SubscriptionId -ScriptText $eventsText -Name 'rise-avd-events' `
+                    -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+                foreach ($item in $answering) {
+                    $answer = $eventAnswers[$item.VmName]
+                    $parsed = $(if ($null -ne $answer -and $answer.State -eq 'Succeeded') { ConvertFrom-ProofAvdAgentEvents -Output $answer.Output } else { $null })
+                    if ($null -ne $parsed -and $parsed.Header) {
+                        $item.AgentEvents = $parsed
+                    }
+                    else {
+                        $state.Notes.Add("De gebeurtenissen van de agent zijn van $($item.ComputerName) niet opgehaald: de VM gaf geen bruikbaar antwoord.")
+                    }
+                }
+            }
+            if ($answering.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+                $lockerText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Get-AvdAppLockerEvents.ps1'))
+                $lockerAnswers = Invoke-ProofAvdGuestCheck `
+                    -Hosts $answering -SubscriptionId $SubscriptionId -ScriptText $lockerText -Name 'rise-avd-applocker' `
+                    -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+                foreach ($item in $answering) {
+                    $answer = $lockerAnswers[$item.VmName]
+                    $parsed = $(if ($null -ne $answer -and $answer.State -eq 'Succeeded') { ConvertFrom-ProofAvdAppLockerEvents -Output $answer.Output } else { $null })
+                    if ($null -ne $parsed -and $parsed.Header) {
+                        $item.AppLocker = $parsed
+                    }
+                    else {
+                        $state.Notes.Add("De meting van AppLocker is van $($item.ComputerName) niet opgehaald: de VM gaf geen bruikbaar antwoord.")
+                    }
+                }
+            }
             $state.Phases['diagnose'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+        }
+
+        # 9c. A host that stays Available but sends no heartbeat after the restart: what brings it back (a measurement for the repair
+        # step that RISE will need; never part of the verdict).
+        $silent = @($hosts | Where-Object {
+            $_.Stage -eq 'failed' -and ([string] $_.Failure) -like 'herstart: geen hartslag*' -and $null -ne $_.Guest
+        })
+        if ($silent.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+            $phaseStart = [datetime]::UtcNow
+            try {
+                Invoke-ProofAvdRecovery `
+                    -Hosts $silent -SubscriptionId $SubscriptionId -PoolId $poolId -ApiVersion $api `
+                    -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -BudgetScale $BudgetScale
+            }
+            catch {
+                $state.Notes.Add('De herstelproef voor een host zonder hartslag stopte: ' + (Protect-RiseText -Text $_.Exception.Message))
+            }
+            $state.Phases['herstelproef'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
         }
 
         # 10. One last look at the whole pool, in one answer: exactly our hosts and no others, each
@@ -2008,6 +2418,35 @@ function Invoke-ProofAvd {
                 $state.Notes.Add('De meting van de taalmodus in de VM is niet gelukt: ' + (Protect-RiseText -Text $_.Exception.Message))
             }
             $state.Phases['taalmodus'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+        }
+
+        # 10a2. AppLocker in the VM after the restart (guest\Get-AvdAppLockerEvents.ps1), one Run Command for all drained hosts: does the
+        # policy enforce on this VM, and what did it block? The image enforces AppLocker on some VMs and not on others, and a host that
+        # stops sending heartbeats may be one that enforces. Never a reason to fail the proof.
+        $lockerHosts = @($hosts | Where-Object { $_.Stage -eq 'drained' })
+        if ($lockerHosts.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+            $phaseStart = [datetime]::UtcNow
+            try {
+                $lockerText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Get-AvdAppLockerEvents.ps1'))
+                $lockerAnswers = Invoke-ProofAvdGuestCheck `
+                    -Hosts $lockerHosts -SubscriptionId $SubscriptionId -ScriptText $lockerText -Name 'rise-avd-applocker' `
+                    -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+                foreach ($item in $lockerHosts) {
+                    $answer = $lockerAnswers[$item.VmName]
+                    $parsed = $(if ($null -ne $answer -and $answer.State -eq 'Succeeded') { ConvertFrom-ProofAvdAppLockerEvents -Output $answer.Output } else { $null })
+                    if ($null -ne $parsed -and $parsed.Header) {
+                        $item.AppLocker = $parsed
+                    }
+                    else {
+                        $why = $(if ($null -eq $answer) { 'geen antwoord' } elseif ($answer.State -eq 'Succeeded') { 'het antwoord had niet de verwachte vorm' } else { $answer.State })
+                        $state.Notes.Add("De meting van AppLocker gaf van $($item.ComputerName) geen bruikbaar antwoord: $why.")
+                    }
+                }
+            }
+            catch {
+                $state.Notes.Add('De meting van AppLocker in de VM is niet gelukt: ' + (Protect-RiseText -Text $_.Exception.Message))
+            }
+            $state.Phases['applocker'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
         }
 
         # 10b. The audit events of App Control about the AVD components, from the host whose log was made bigger.
@@ -2118,6 +2557,9 @@ Export-ModuleMember -Function @(
     'Get-ProofAvdUnmatchedCount',
     'Get-ProofAvdVmView',
     'ConvertFrom-ProofAvdBootTime',
+    'ConvertFrom-ProofAvdAgentEvents',
+    'ConvertFrom-ProofAvdAppLockerEvents',
+    'Add-ProofAvdTimeline',
     'Invoke-ProofAvdGuestCheck',
     'Restart-ProofAvdVms',
     'Wait-ProofAvdCondition'
