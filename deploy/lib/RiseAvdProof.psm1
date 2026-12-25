@@ -1164,11 +1164,12 @@ function Invoke-ProofAvdCiEvidence {
             ForEach-Object { $selected[$_] }
     )
     $signatures = @(
-        foreach ($letter in @('a', 'b', 'c')) {
+        foreach ($letter in @('a', 'b', 'c', 'd', 'e', 'f')) {
             if ($selected.ContainsKey("cisig$letter")) {
                 $issuer = $(if ($selected.ContainsKey("cisigi$letter")) { $selected["cisigi$letter"] } else { '-' })
                 $subject = $(if ($selected.ContainsKey("cisigs$letter")) { $selected["cisigs$letter"] } else { '-' })
-                "$($selected["cisig$letter"]), CA $issuer, uitgever $subject"
+                $folder = $(if ($selected.ContainsKey("cisigf$letter")) { $selected["cisigf$letter"] } else { '-' })
+                "$($selected["cisig$letter"]), CA $issuer, uitgever $subject, eerste bestand in map $folder"
             }
         }
     )
@@ -1176,9 +1177,11 @@ function Invoke-ProofAvdCiEvidence {
         Source = $(if ($selected.ContainsKey('cisource')) { $selected['cisource'] } else { '?' })
         Files = $(if ($selected.ContainsKey('cifiles')) { $selected['cifiles'] } else { '?' })
         Hits = $(if ($selected.ContainsKey('cihits')) { $selected['cihits'] } else { '?' })
+        Azure = $(if ($selected.ContainsKey('ciazure')) { $selected['ciazure'] } else { '?' })
         Matched = $(if ($selected.ContainsKey('cimatched')) { $selected['cimatched'] } else { '?' })
         Installers = $(if ($selected.ContainsKey('cimsi')) { $selected['cimsi'] } else { '?' })
         Directories = @($directories)
+        SignedFound = $(if ($selected.ContainsKey('cisigfound')) { $selected['cisigfound'] } else { '?' })
         SignedFiles = $(if ($selected.ContainsKey('cisigfiles')) { $selected['cisigfiles'] } else { '?' })
         SignatureCut = ($selected.ContainsKey('cisigcut') -and $selected['cisigcut'] -eq 'yes')
         Signatures = @($signatures)

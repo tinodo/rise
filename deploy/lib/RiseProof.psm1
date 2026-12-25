@@ -1212,9 +1212,10 @@ function Format-ProofAvdCiLines {
         [object] $Ci
     )
 
-    # The audit events of App Control about the AVD components, for the owner of the allow list of the image. What is
-    # shown is the JSON of image/tools/Get-AppControlAuditSigners.ps1 (publishers, certificate authorities, TBS hashes,
-    # file names and versions; no path of the VM that is not under an AVD folder, no computer name, no raw XML).
+    # The audit events of App Control about the platform components (AVD, the VM agent and the extension handlers), for the
+    # owner of the allow list of the image. What is shown is the JSON of image/tools/Get-AppControlAuditSigners.ps1
+    # (publishers, certificate authorities, TBS hashes, file names and versions; no path of the VM that is not under one of
+    # those folders, no computer name, no raw XML).
     if ($null -eq $Ci) {
         return @()
     }
@@ -1222,7 +1223,7 @@ function Format-ProofAvdCiLines {
     $status = [string] (Get-ProofValue -InputObject $Ci -Name 'Status' -Default 'not-run')
     $header = Get-ProofValue -InputObject $Ci -Name 'Header'
     $selected = Get-ProofValue -InputObject $Ci -Name 'Selected'
-    $lines.Add('### Code Integrity (audit): de AVD-onderdelen')
+    $lines.Add('### Code Integrity (audit): de onderdelen van AVD en Azure')
     $lines.Add('')
     $seen = ''
     if ($null -ne $selected) {
@@ -1230,12 +1231,15 @@ function Format-ProofAvdCiLines {
         $signatures = @(Get-ProofValue -InputObject $selected -Name 'Signatures' -Default @())
         $installers = [string] (Get-ProofValue -InputObject $selected -Name 'Installers' -Default '?')
         $signedFiles = [string] (Get-ProofValue -InputObject $selected -Name 'SignedFiles' -Default '?')
+        $signedFound = [string] (Get-ProofValue -InputObject $selected -Name 'SignedFound' -Default '?')
+        $azure = [string] (Get-ProofValue -InputObject $selected -Name 'Azure' -Default '?')
         $seen = "De VM las $(Get-ProofValue -InputObject $selected -Name 'Source' -Default '?') gebeurtenissen 3076, 3077 en 3089 van Code Integrity; " +
             "$(Get-ProofValue -InputObject $selected -Name 'Files' -Default '?') daarvan (3076 en 3077) gingen over een bestand. Bij $(Get-ProofValue -InputObject $selected -Name 'Hits' -Default '?') van die " +
-            'gebeurtenissen stond in de tekst (het bestand zelf of het proces dat het laadde) een pad in een map van de AVD-agent (\Microsoft RDInfra\ of \DeployAgent\). ' +
+            'gebeurtenissen stond in de tekst (het bestand zelf of het proces dat het laadde) een pad in een map van de AVD-agent (\Microsoft RDInfra\ of \DeployAgent\)' +
+            $(if ($azure -ne '?') { ", bij $azure een pad in een map van de VM-agent of de extensies van Azure (\WindowsAzure\ of \Packages\Plugins\). " } else { '. ' }) +
             $(if ($folders.Count -gt 0) { "De mappen waar de bestanden in staan (aantal en de eerste twee mappen van het pad, de meeste eerst): $($folders -join ', '). " } else { '' }) +
             $(if ($installers -ne '?') { "Over de installatiebestanden die de proef zelf ophaalt (door Microsoft ondertekend, geen onderdeel van Windows; map \Temp\rise-avd\) gingen $installers gebeurtenissen. " } else { '' }) +
-            $(if ($signedFiles -ne '?' -and $signedFiles -ne '0') { "Op schijf staan onder de AVD-mappen $signedFiles bestanden (.exe, .dll, .sys); hun handtekening (aantal, status, naam van de CA die het certificaat uitgaf, naam op het certificaat): $($signatures -join '; '). " } else { '' }) +
+            $(if ($signedFiles -ne '?' -and $signedFiles -ne '0') { "Op schijf staan onder de AVD-mappen $signedFound bestanden (.exe, .dll, .sys), waarvan er $signedFiles zijn gelezen (alle programma's en per map hoogstens 40 bibliotheken); hun handtekening (aantal, status, naam van de CA die het certificaat uitgaf, naam op het certificaat, map van het eerste bestand): $($signatures -join '; '). " } else { '' }) +
             $(if ([bool] (Get-ProofValue -InputObject $selected -Name 'SignatureCut' -Default $false)) { 'Het lezen van de handtekeningen is na 90 seconden afgebroken: de aantallen gaan alleen over de bestanden die tot dan toe zijn gelezen. ' } else { '' })
     }
     switch ($status) {
@@ -1248,7 +1252,7 @@ function Format-ProofAvdCiLines {
         }
         'empty' {
             $lines.Add(
-                $seen + 'Geen enkele gebeurtenis ging over een AVD-onderdeel. Of de toegestane lijst liet die onderdelen al toe, ' +
+                $seen + 'Geen enkele gebeurtenis ging over een onderdeel van AVD of Azure. Of de toegestane lijst liet die onderdelen al toe, ' +
                 'of de gebeurtenissen staan niet in het logboek (het logboek was te klein, of de lijst staat niet in auditmodus).')
         }
         default {

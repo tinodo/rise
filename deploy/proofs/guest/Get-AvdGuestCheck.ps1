@@ -256,7 +256,10 @@ function Invoke-RiseProbe {
             return $result
         }
         $info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
-        $info.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $probe + '"'
+        # With the call operator, not -File: -File runs the script dot-sourced, and PowerShell refuses to dot-source a
+        # script that the policy trusts into a session that is in another language mode (measured on 2026.12.5: exit
+        # code 1, no output, "Cannot dot-source this command because it was defined in a different language mode").
+        $info.Arguments = '-NoProfile -ExecutionPolicy Bypass -Command "& ''' + $probe + '''"'
         $info.UseShellExecute = $false
         $info.CreateNoWindow = $true
         $info.RedirectStandardInput = $true
