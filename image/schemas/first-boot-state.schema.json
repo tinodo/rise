@@ -44,7 +44,7 @@
         "additionalProperties": false,
         "required": ["name", "status", "time", "code"],
         "properties": {
-          "name": { "enum": ["entra-join", "profile", "services", "apply-profile", "self-check"] },
+          "name": { "enum": ["entra-join", "profile", "services", "apply-profile", "applocker-proof", "self-check"] },
           "status": { "enum": ["success", "failed", "skipped"] },
           "time": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
           "code": { "type": "string", "pattern": "^[a-z0-9-]{1,48}$" }

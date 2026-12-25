@@ -15,6 +15,7 @@ $providerNames = @('CreateUser', 'UserSid', 'UserExists', 'UserProfile', 'Remove
     'LaunchProcess', 'StopProcess', 'CloseProcess', 'ProcessInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'RemoveFile', 'PrepareFile', 'Events',
     'Connections', 'RegistryKeyExists', 'RemoveRegistryKey', 'ServiceExists', 'RemoveService', 'FirewallState', 'EdgeUrlPolicy', 'ReadText',
     'AppLockerPolicy', 'AppLockerEval', 'ProfileApps', 'ProfileAccessibility', 'AppControlModes', 'BootTime', 'ApplyTime', 'ServiceStatus', 'AclText', 'PlantFile',
+    'BuildMarker', 'FirstBootResult', 'LeftoverCleanup', 'StateWriter', 'Repair',
     'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
 
 # Het effectieve AppLocker-beleid van de nepwereld: een beleid met een regel (de inhoud doet er niet toe; de statische controle is ook een nep).
@@ -61,6 +62,8 @@ function New-AcceptanceWorld {
         BootTime    = $null
         ApplyTime   = $null
         CanaryLaunches = 0
+        States      = (New-Object System.Collections.Generic.List[object])
+        RepairsDone = (New-Object System.Collections.Generic.List[string])
     }
     Set-RiseRoot -Path $root
     $work = Join-Path (Get-RisePath -Name State) ('acceptance-' + $token)
@@ -199,6 +202,11 @@ function New-AcceptanceProviders {
             $w.CanaryLaunches++
             if ($w.CanaryLaunches -le [int] $w.Scenario['canaryBlockAfter']) { $behavior = @{ Result = [int64] 42; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false } }
             else { $behavior = @{ Launch = @{ Stage = 'create'; Error = 1260 }; Result = $blockedLaunch; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false } }
+        }
+        # Scenario blockAfterRepair (de naam van een herstelstap): de kanarie wordt pas geblokkeerd nadat de provider Repair die stap heeft gedaan; daarvoor draait cmd.exe (exitcode 42).
+        if ($id -eq 'cmd' -and $w.Scenario.ContainsKey('blockAfterRepair')) {
+            if ($w.RepairsDone -contains [string] $w.Scenario['blockAfterRepair']) { $behavior = @{ Launch = @{ Stage = 'create'; Error = 1260 }; Result = $blockedLaunch; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false } }
+            else { $behavior = @{ Result = [int64] 42; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false } }
         }
         $w['Current'] = $id
         if ($id -eq 'preflight' -and $w.Scenario.ContainsKey('preflight')) { $behavior = $w.Scenario['preflight'] }
@@ -366,6 +374,25 @@ function New-AcceptanceProviders {
         if ($w.Scenario.ContainsKey('serviceStatus')) { return [string] $w.Scenario['serviceStatus'] }
         return 'Running'
     }.GetNewClosure()
+    # De kanarie bij het opstarten (-RecordState): de markering van de bouw-VM (scenario buildMarker), de uitkomst van de eerste start (scenario firstBootResult, standaard success), het opruimen van resten
+    # (scenario leftoverCleanupThrows), de staat wegschrijven (scenario stateWriterThrows; de records staan in World.States) en een herstelstap (scenario repairFails: de namen van stappen die mislukken, repairThrows:
+    # de namen van stappen die een fout gooien; elke stap staat in World.RepairsDone).
+    $p['BuildMarker'] = { if ($w.Scenario.ContainsKey('buildMarker')) { return $true }; return $false }.GetNewClosure()
+    $p['FirstBootResult'] = { if ($w.Scenario.ContainsKey('firstBootResult')) { return [string] $w.Scenario['firstBootResult'] }; return 'success' }.GetNewClosure()
+    $p['LeftoverCleanup'] = { [void] $w.Calls.Add('LeftoverCleanup'); if ($w.Scenario.ContainsKey('leftoverCleanupThrows')) { throw 'Get-LocalUser mislukte' }; return 2 }.GetNewClosure()
+    $p['StateWriter'] = { param($Record)
+        [void] $w.Calls.Add('StateWriter ' + [string] $Record['state'])
+        if ($w.Scenario.ContainsKey('stateWriterThrows')) { throw 'de schijf is vol' }
+        [void] $w.States.Add($Record)
+    }.GetNewClosure()
+    $p['Repair'] = { param($Step)
+        [void] $w.Calls.Add('Repair ' + $Step)
+        [void] $w.RepairsDone.Add([string] $Step)
+        if ($w.Scenario.ContainsKey('repairThrows') -and (@($w.Scenario['repairThrows']) -contains $Step)) { throw 'sc.exe weigert' }
+        $ok = $true
+        if ($w.Scenario.ContainsKey('repairFails') -and (@($w.Scenario['repairFails']) -contains $Step)) { $ok = $false }
+        return [pscustomobject]@{ Step = $Step; Ok = $ok; Detail = ('nep ' + $Step) }
+    }.GetNewClosure()
     # De uitvoer van icacls voor een map (alleen lezen): een gewone Windows-map met schrijfrecht voor gebruikers; scenario aclThrows laat de provider falen, aclText kiest de tekst.
     $p['AclText'] = { param($Path)
         [void] $w.Calls.Add('AclText ' + (Split-Path -Leaf $Path))
@@ -418,10 +445,13 @@ function New-AcceptanceProviders {
 }
 
 function Invoke-Acceptance {
-    param($World, [hashtable] $Providers, [switch] $Apply, [switch] $Canary, [int] $MaxMinutes = 0, [int] $IntervalSeconds = 0)
+    param($World, [hashtable] $Providers, [switch] $Apply, [switch] $Canary, [int] $MaxMinutes = 0, [int] $IntervalSeconds = 0, [switch] $RecordState, [switch] $Ladder, [string] $Phase = '')
     $arguments = @{ Root = $World.Root; LibPath = $script:RuntimeLib; Providers = $Providers; AttemptSeconds = 20 }
     if ($Apply) { $arguments['Apply'] = $true }
     if ($Canary) { $arguments['Canary'] = $true }
+    if ($RecordState) { $arguments['RecordState'] = $true }
+    if ($Ladder) { $arguments['Ladder'] = $true }
+    if ($Phase) { $arguments['Phase'] = $Phase }
     if ($MaxMinutes -gt 0) { $arguments['MaxMinutes'] = $MaxMinutes }
     if ($IntervalSeconds -gt 0) { $arguments['IntervalSeconds'] = $IntervalSeconds }
     $output = & $acceptanceScript @arguments
@@ -1730,6 +1760,199 @@ Invoke-ImageTest -Name 'acceptance -Canary: never zonder blokkade, error zonder 
     }
 }
 
+Invoke-ImageTest -Name 'acceptance -Canary -RecordState: de staat van de kanarie voor deze opstart (running, dan blocked), een eigen account rise-boot-<token>, resten eerst opgeruimd, een eigen logboek' -Action {
+    $world = New-AcceptanceWorld -Scenario @{ canaryBlockAfter = 2 }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -MaxMinutes 6 -IntervalSeconds 25
+        Assert-Equal 0 $result.Exit 'afsluitcode 0'
+        Assert-Equal 1 $result.Lines.Count 'een uitvoerregel'
+        $json = [string] $result.Lines[0]
+        Assert-True (Test-RiseCanaryResult -Json $json) 'het resultaat van de kanarie blijft geldig'
+        Assert-Equal 'blocked' ($json | ConvertFrom-Json).outcome 'er was een blokkade'
+        $written = @($world.Calls | Where-Object { $_ -like 'StateWriter *' })
+        Assert-Equal 'StateWriter running,StateWriter blocked' ($written -join ',') 'eerst running, dan de uitkomst'
+        Assert-True ([array]::IndexOf(@($world.Calls), 'LeftoverCleanup') -lt [array]::IndexOf(@($world.Calls), 'CreateUser')) 'resten van een eerdere kanarie zijn eerst opgeruimd'
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json ($final | ConvertTo-Json -Depth 6 -Compress) -SchemaFile 'enforcement-state.schema.json').Count 'geldig volgens enforcement-state.schema.json'
+        Assert-Equal 'boot' $final['phase'] 'phase boot'
+        Assert-Equal 'blocked' $final['state'] 'state blocked'
+        Assert-Equal (Format-RiseTime -Time $world.BootTime) $final['bootTime'] 'de opstarttijd van Windows is de ijkwaarde'
+        Assert-Equal 3 $final['attempts'] 'drie pogingen'
+        Assert-True ($final['blockedAfterSeconds'] -ge 285 -and $final['blockedAfterSeconds'] -lt 320) ('na ongeveer 290 seconden sinds de opstart (de opstart lag 240 seconden voor het begin, de derde poging 50 seconden erna): ' + $final['blockedAfterSeconds'])
+        Assert-True ($null -eq $final['repairedBy'] -and @($final['ladder']).Count -eq 0) 'geen herstel nodig'
+        Assert-True (Test-RiseObject $final) 'een record'
+        Assert-Equal 'running' $world.States[0]['state'] 'het eerste record is running'
+        Assert-True ($world.Users.Count -eq 0) 'de gebruiker is weg'
+        Assert-True (Test-Path -LiteralPath (Join-Path $world.Root 'logs\boot-canary.log')) 'het logboek heet boot-canary.log'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $world.Root 'logs\canary.log'))) 'en niet canary.log'
+        $logText = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\boot-canary.log'))
+        Assert-True ($logText -match 'uitkomst: blocked [0-9]+ seconden na het opstarten') 'het logboek noemt de uitkomst'
+        Assert-True ($logText -match 'rise-boot-1a2b3c4d') 'het account heet rise-boot-<token>'
+        Assert-True (-not $logText.Contains($logonSecret)) 'het wachtwoord staat nergens'
+        # Zonder -RecordState blijft alles zoals het was: geen staat, geen opruimen van resten, het account rise-acc-.
+        $world2 = New-AcceptanceWorld -Scenario @{ canaryBlockAfter = 1 }
+        try {
+            $providers2 = New-AcceptanceProviders -World $world2
+            $plain = Invoke-Acceptance -World $world2 -Providers $providers2 -Apply -Canary -MaxMinutes 6 -IntervalSeconds 25
+            Assert-Equal 'blocked' (([string] $plain.Lines[0]) | ConvertFrom-Json).outcome 'blocked'
+            Assert-Equal 0 @($world2.Calls | Where-Object { $_ -like 'StateWriter*' -or $_ -eq 'LeftoverCleanup' }).Count 'zonder -RecordState geen staat en geen opruimen van resten'
+            Assert-True (Test-Path -LiteralPath (Join-Path $world2.Root 'logs\canary.log')) 'het logboek heet canary.log'
+        }
+        finally { Remove-AcceptanceWorld -World $world2 }
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance -Canary -RecordState: op de bouw-VM en voor een geslaagde eerste start doet het script niets; -Phase first-start telt de eerste start niet' -Action {
+    foreach ($case in @(
+            @{ Name = 'markering van de bouw-VM'; Scenario = @{ buildMarker = $true }; Setup = 'build-vm' },
+            @{ Name = 'de eerste start is mislukt'; Scenario = @{ firstBootResult = 'failed' }; Setup = 'first-boot-incomplete' },
+            @{ Name = 'de eerste start loopt nog'; Scenario = @{ firstBootResult = 'running' }; Setup = 'first-boot-incomplete' },
+            @{ Name = 'er is geen eerste start geweest'; Scenario = @{ firstBootResult = '' }; Setup = 'first-boot-incomplete' })) {
+        $world = New-AcceptanceWorld -Scenario $case.Scenario
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -MaxMinutes 2 -IntervalSeconds 30
+            Assert-Equal 0 $result.Exit ($case.Name + ': afsluitcode 0')
+            $json = [string] $result.Lines[0]
+            Assert-True (Test-RiseCanaryResult -Json $json) ($case.Name + ': een geldig document')
+            $parsed = $json | ConvertFrom-Json
+            Assert-Equal $case.Setup $parsed.setup ($case.Name + ': de reden')
+            Assert-Equal 'error' $parsed.outcome ($case.Name + ': uitkomst error')
+            Assert-Equal 0 $parsed.attempts ($case.Name + ': geen pogingen')
+            foreach ($call in 'CreateUser', 'LeftoverCleanup', 'LauncherCheck', 'StateWriter running', 'StateWriter error') { Assert-True ($world.Calls -notcontains $call) ($case.Name + ': ' + $call + ' is niet aangeroepen') }
+            Assert-Equal 0 $world.States.Count ($case.Name + ': geen staat geschreven')
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $world.Root 'logs'))) ($case.Name + ': geen logboek')
+        }
+        finally {
+            Remove-AcceptanceWorld -World $world
+        }
+    }
+    # De fase first-start kijkt niet naar de uitkomst van de eerste start (die loopt dan nog), de markering van de bouw-VM blijft wel gelden.
+    $world = New-AcceptanceWorld -Scenario @{ firstBootResult = 'running'; canaryBlockAfter = 1 }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Phase first-start -MaxMinutes 2 -IntervalSeconds 30
+        Assert-Equal 'blocked' (([string] $result.Lines[0]) | ConvertFrom-Json).outcome 'de kanarie draait in de fase first-start'
+        Assert-Equal 'first-start' $world.States[$world.States.Count - 1]['phase'] 'de fase staat in de staat'
+        # De probe telt alleen de fase boot.
+        Assert-True (-not (Test-RiseEnforcementProven -State ([pscustomobject] $world.States[$world.States.Count - 1]) -BootTime $world.BootTime).Proven) 'een kanarie van de fase first-start telt niet als bewijs'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance -Canary -RecordState zonder blokkade: zonder -Ladder is de uitkomst never, met -Ladder volgt de herstelladder en na welke stap de blokkade kwam' -Action {
+    $alwaysRuns = @{ Result = [int64] 42; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false }
+    # Zonder -Ladder: never, geen herstelstap.
+    $world = New-AcceptanceWorld -Scenario @{ 'cmd' = $alwaysRuns }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -MaxMinutes 1 -IntervalSeconds 25
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'never' $final['state'] 'never'
+        Assert-True ($null -eq $final['blockedAfterSeconds'] -and $null -eq $final['repairedBy']) 'geen blokkade, geen herstel'
+        Assert-Equal 0 @($world.Calls | Where-Object { $_ -like 'Repair *' }).Count 'zonder -Ladder geen herstelstap'
+        Assert-Equal 'never' (([string] $result.Lines[0]) | ConvertFrom-Json).outcome 'het resultaat zegt ook never'
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+
+    # Met -Ladder en een stap die helpt: de blokkade komt na converter-task en de rest van de ladder blijft achterwege.
+    $world = New-AcceptanceWorld -Scenario @{ blockAfterRepair = 'converter-task' }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 1 -IntervalSeconds 25
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'blocked' $final['state'] 'blocked'
+        Assert-Equal 'converter-task' $final['repairedBy'] 'de eerste stap herstelde het'
+        Assert-Equal 'converter-task' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'alleen de eerste stap is gedaan'
+        Assert-True ($final['ladder'][0]['ok'] -eq $true -and $final['ladder'][0]['detail'] -eq 'nep converter-task') 'de stap en zijn detail staan in de staat'
+        Assert-Equal 'Repair converter-task' (@($world.Calls | Where-Object { $_ -like 'Repair *' }) -join ',') 'alleen de eerste stap is aangeroepen'
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json ($final | ConvertTo-Json -Depth 6 -Compress) -SchemaFile 'enforcement-state.schema.json').Count 'geldig volgens het schema'
+        Assert-True (Test-RiseCanaryResult -Json ([string] $result.Lines[0])) 'het resultaat blijft geldig'
+        $logText = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\boot-canary.log'))
+        Assert-True ($logText -match 'herstelstap converter-task: ok' -and $logText -match 'hersteld door converter-task') 'het logboek noemt de stap en dat die hielp'
+        Assert-True (@($world.States | Where-Object { $_['state'] -ceq 'running' -and @($_['ladder']).Count -gt 0 }).Count -ge 1) 'de staat met de stap erin is tussendoor weggeschreven'
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+
+    # De derde stap helpt: de volgorde is converter-task, service-restart, gpupdate en elke stap kreeg zijn eigen venster.
+    $world = New-AcceptanceWorld -Scenario @{ blockAfterRepair = 'gpupdate'; repairFails = @('converter-task') }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 1 -IntervalSeconds 25
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'blocked' $final['state'] 'blocked na de derde stap'
+        Assert-Equal 'gpupdate' $final['repairedBy'] 'gpupdate herstelde het'
+        Assert-Equal 'converter-task,service-restart,gpupdate' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'de volgorde van de ladder'
+        Assert-Equal 'False,True,True' (@($final['ladder'] | ForEach-Object { [string] $_['ok'] }) -join ',') 'een stap die mislukte staat als niet ok, de ladder gaat door'
+        Assert-True ($final['attempts'] -ge 8) ('elke stap kreeg een venster met pogingen: ' + $final['attempts'])
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+
+    # Niets helpt, een stap gooit een fout en de service is gestopt: start-service komt eerst, de uitkomst is never.
+    $world = New-AcceptanceWorld -Scenario @{ 'cmd' = $alwaysRuns; serviceStatus = 'Stopped'; repairThrows = @('service-restart') }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 1 -IntervalSeconds 25
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'never' $final['state'] 'never: niets hielp'
+        Assert-Equal 'start-service,converter-task,service-restart,gpupdate' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'start-service eerst, dan de ladder'
+        $restart = @($final['ladder'] | Where-Object { $_['step'] -ceq 'service-restart' })[0]
+        Assert-True ($restart['ok'] -eq $false -and $restart['detail'].StartsWith('fout: ')) 'een stap die een fout gooit is niet ok, met de reden'
+        Assert-True ($null -eq $final['repairedBy']) 'niets herstelde het'
+        $json = [string] $result.Lines[0]
+        Assert-True (Test-RiseCanaryResult -Json $json) 'het resultaat blijft geldig, ook met veel pogingen'
+        Assert-Equal 'never' ($json | ConvertFrom-Json).outcome 'het resultaat zegt never'
+        Assert-Equal 0 $world.Users.Count 'de gebruiker is weg'
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+}
+
+Invoke-ImageTest -Name 'acceptance -Canary -RecordState: een fout bij het schrijven van de staat of het opruimen van resten stopt de kanarie niet, en een launcher die niet bruikbaar is geeft de staat error' -Action {
+    $world = New-AcceptanceWorld -Scenario @{ canaryBlockAfter = 1; stateWriterThrows = $true; leftoverCleanupThrows = $true }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -MaxMinutes 2 -IntervalSeconds 30
+        Assert-Equal 0 $result.Exit 'afsluitcode 0'
+        Assert-Equal 'blocked' (([string] $result.Lines[0]) | ConvertFrom-Json).outcome 'de kanarie liep door en vond de blokkade'
+        $logText = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\boot-canary.log'))
+        Assert-True ($logText -match 'de staat is niet geschreven: de schijf is vol') 'de fout staat in het logboek'
+        Assert-True ($logText -match 'resten van een eerdere kanarie niet opgeruimd: Get-LocalUser mislukte') 'ook die fout'
+        Assert-Equal 0 $world.Users.Count 'de gebruiker is weg'
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+
+    $world = New-AcceptanceWorld -Scenario @{ launcherUnavailable = 'language-mode=ConstrainedLanguage; add-type-failed: Cannot add type' }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -MaxMinutes 2 -IntervalSeconds 30
+        Assert-Equal 'launcher-unavailable' (([string] $result.Lines[0]) | ConvertFrom-Json).setup 'launcher-unavailable'
+        Assert-Equal 'StateWriter running,StateWriter error' (@($world.Calls | Where-Object { $_ -like 'StateWriter *' }) -join ',') 'running en daarna error'
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'error' $final['state'] 'de staat is error'
+        Assert-True (([string] $final['diagnose']).Contains('ConstrainedLanguage')) 'de diagnose noemt de reden'
+        Assert-True ($world.Calls -notcontains 'CreateUser') 'er is geen gebruiker gemaakt'
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+
+    # De voorbereiding mislukt (geen batch-logon): de staat is error en het account is opgeruimd.
+    $world = New-AcceptanceWorld -Scenario @{ preflight = @{ Launch = @{ Stage = 'logon'; Error = 1385 } } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -MaxMinutes 2 -IntervalSeconds 30
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'error' $final['state'] 'error'
+        Assert-Equal 0 $final['attempts'] 'geen pogingen'
+        Assert-Equal 0 $world.Users.Count 'het account is opgeruimd'
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+}
+
 Invoke-ImageTest -Name 'acceptance -Canary: onder Constrained Language Mode meldt -Apply -Canary launcher-unavailable met een document van de kanarie' -Action {
     $workspace = New-RuntimeWorkspace
     try {
@@ -1762,6 +1985,51 @@ Write-Output ('exit=' + $LASTEXITCODE)
         Assert-True (([string] $parsed.diagnose).Contains('language-mode=ConstrainedLanguage')) ('de diagnose noemt de taalmodus: ' + $parsed.diagnose)
         Assert-True (Test-RiseCanaryResult -Json $json) 'de lezer accepteert het document'
         Assert-True (-not (Test-Path -LiteralPath $root)) 'er is niets aangemaakt: geen map, geen logboek'
+    }
+    finally {
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance -Canary -RecordState: onder Constrained Language Mode schrijft het script state\enforcement.json met uitkomst error, zodat de probe niet eeuwig wacht' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        $root = Join-Path $workspace 'RISE'
+        New-Item -ItemType Directory -Path (Join-Path $root 'state') -Force | Out-Null
+        $driver = Join-Path $workspace 'driver.ps1'
+        $quoted = (($providerNames | ForEach-Object { "'" + $_ + "'" }) -join ',')
+        $text = @'
+$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'
+Write-Output ('mode=' + $ExecutionContext.SessionState.LanguageMode)
+$providers = @{}
+foreach ($n in @@NAMES@@) { $providers[$n] = { throw 'tripwire' } }
+& '@@SCRIPT@@' -Apply -Canary -RecordState -Ladder -MaxMinutes 2 -IntervalSeconds 30 -Root '@@ROOT@@' -Providers $providers
+Write-Output ('exit=' + $LASTEXITCODE)
+'@
+        $text = $text.Replace('@@NAMES@@', $quoted).Replace('@@SCRIPT@@', $acceptanceScript).Replace('@@ROOT@@', $root)
+        [IO.File]::WriteAllText($driver, $text, [Text.Encoding]::ASCII)
+        $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $output = @(& $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $driver 2>&1 | ForEach-Object { [string] $_ })
+        Assert-Equal 'mode=ConstrainedLanguage' $output[0] ('de sessie draait in Constrained Language Mode: ' + ($output -join ' | '))
+        Assert-Equal 'exit=0' $output[$output.Count - 1] 'afsluitcode 0'
+        $statePath = Join-Path $root 'state\enforcement.json'
+        Assert-True (Test-Path -LiteralPath $statePath -PathType Leaf) ('de staat is geschreven: ' + ($output -join ' | '))
+        $stateText = [IO.File]::ReadAllText($statePath)
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json $stateText -SchemaFile 'enforcement-state.schema.json').Count 'geldig volgens enforcement-state.schema.json'
+        $state = $stateText | ConvertFrom-Json
+        Assert-Equal 'error' $state.state 'de uitkomst is error'
+        Assert-Equal 'boot' $state.phase 'de fase is boot'
+        Assert-True (([string] $state.diagnose).Contains('ConstrainedLanguage')) ('de diagnose noemt de taalmodus: ' + $state.diagnose)
+        $proven = Test-RiseEnforcementProven -State $state -BootTime ([datetime]::Parse($state.bootTime, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal))
+        Assert-Equal 'applocker-proof-error' $proven.Code 'de probe meldt applocker-proof-error en wacht niet eeuwig'
+
+        # Op de bouw-VM (markering) schrijft het script niets: Prepare-Capture.ps1 eist dat state daar leeg is (controle rise-state-leeg), ook na de herstart voor het vastleggen.
+        Remove-Item -LiteralPath $statePath
+        [IO.File]::WriteAllText((Join-Path $root 'state\build-vm.marker'), 'build-vm', [Text.Encoding]::ASCII)
+        $buildOutput = @(& $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $driver 2>&1 | ForEach-Object { [string] $_ })
+        Assert-Equal 'exit=0' $buildOutput[$buildOutput.Count - 1] ('afsluitcode 0 op de bouw-VM: ' + ($buildOutput -join ' | '))
+        Assert-True (-not (Test-Path -LiteralPath $statePath)) ('met de markering van de bouw-VM schrijft het script geen staat: ' + ($buildOutput -join ' | '))
+        Assert-Equal 'build-vm.marker' (@(Get-ChildItem -LiteralPath (Join-Path $root 'state') -Force | ForEach-Object { $_.Name }) -join ',') 'er staat alleen de markering in state'
     }
     finally {
         Remove-RuntimeWorkspace -Path $workspace

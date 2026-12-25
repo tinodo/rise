@@ -1,0 +1,583 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+. (Join-Path $PSScriptRoot 'Test-RuntimeContract.vm.ps1')
+Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
+
+# Het bewijs dat AppLocker het beleid omzet (Invoke-RiseAppLockerProof en wat erbij hoort) en de herstelladder, met nephaken: geen test raakt de service, de taak, gpupdate, het register of de logboeken van de machine aan.
+# De nepwereld heeft een klok die alleen vooruitgaat als de code slaapt, een service, een lijst meldingen 8001 en een lijst omgezette bestanden. Scenario's:
+#   service           de staat van AppIDSvc bij het begin (Running of Stopped)
+#   convertOn         de haak waarvan de aanroep de omzetting veroorzaakt (StartService, StartConverter, StopService, GroupPolicyRefresh), of niets
+#   convertAtSeconds  de omzetting komt vanzelf na zo veel seconden sinds het begin van de test (zoals de vertraagde omzetting na een verse service: gemeten 110 tot 130 seconden)
+#   convertVia        8001 (standaard) of Exe.AppLocker: wat de omzetting laat zien
+#   eventsThrow, filesThrow, serviceThrows, srpThrows, taskThrows, policyFilesThrows   de haak gooit een fout
+#   startFails, stopFails, converterFails, gpupdateFails  de actie mislukt (of gooit een fout)
+function New-ProofWorld {
+    param([hashtable] $Scenario = @{})
+    $start = [datetime]::SpecifyKind([datetime] '2026-12-25T12:00:00', 'Utc')
+    $world = @{
+        Scenario  = $Scenario
+        Start     = $start
+        Clock     = $start
+        Service   = 'Running'
+        Calls     = (New-Object System.Collections.Generic.List[string])
+        Events    = (New-Object System.Collections.Generic.List[object])
+        Files     = (New-Object System.Collections.Generic.List[object])
+        Converted = $false
+        Sleeps    = 0
+    }
+    if ($Scenario.ContainsKey('service')) { $world.Service = [string] $Scenario['service'] }
+    return $world
+}
+
+# Een scenariowaarde 'throw' laat de haak een fout gooien; een getal is de afsluitcode die de haak teruggeeft.
+# De nephaken zijn closures en zien alleen globale functies: daarom global:.
+function global:Get-ProofExit {
+    param($Value, [string] $Message)
+    if (([string] $Value) -ceq 'throw') { throw $Message }
+    return [int] $Value
+}
+
+# De omzetting laten gebeuren: een 8001 (of een nieuwe Exe.AppLocker) op het huidige moment.
+function global:Add-ProofConversion {
+    param($World)
+    if ($World.Converted) { return }
+    $World.Converted = $true
+    $via = '8001'
+    if ($World.Scenario.ContainsKey('convertVia')) { $via = [string] $World.Scenario['convertVia'] }
+    if ($via -ceq '8001') {
+        [void] $World.Events.Add([pscustomobject]@{ Time = $World.Clock.AddSeconds(0.5); Id = 8001 })
+        [void] $World.Events.Add([pscustomobject]@{ Time = $World.Clock.AddSeconds(0.6); Id = 8001 })
+    }
+    else {
+        [void] $World.Files.Add([pscustomobject]@{ Name = 'Exe.AppLocker'; Length = [int64] 24222; Time = $World.Clock.AddSeconds(0.5) })
+    }
+}
+
+function New-ProofProviders {
+    param($World)
+    $w = $World
+    $p = @{}
+    $p['Now'] = { $w.Clock }.GetNewClosure()
+    $p['Sleep'] = { param($Seconds)
+        $w.Sleeps++
+        $w.Clock = $w.Clock.AddSeconds([double] $Seconds)
+        if ($w.Scenario.ContainsKey('convertAtSeconds') -and ($w.Clock - $w.Start).TotalSeconds -ge [double] $w.Scenario['convertAtSeconds']) { Add-ProofConversion -World $w }
+    }.GetNewClosure()
+    $p['AppIdService'] = {
+        if ($w.Scenario.ContainsKey('serviceThrows')) { throw 'Win32_Service niet te lezen' }
+        [pscustomobject]@{ Exists = $true; Status = $w.Service; StartType = 'Auto'; ProcessId = 4321; ProcessStart = $w.Clock.AddSeconds(-30); Driver = 'Running'; Filter = 'Stopped' }
+    }.GetNewClosure()
+    $p['ServiceEvents'] = { param($Since)
+        if ($w.Scenario.ContainsKey('scmThrows')) { throw 'Service Control Manager niet te lezen' }
+        , @([pscustomobject]@{ Time = $w.Start.AddSeconds(-20); State = 'running' })
+    }.GetNewClosure()
+    $p['AppliedEvents'] = { param($Since)
+        if ($w.Scenario.ContainsKey('eventsThrow')) { throw 'Get-WinEvent: toegang geweigerd' }
+        , @($w.Events.ToArray() | Where-Object { $_.Time -ge $Since })
+    }.GetNewClosure()
+    $p['CompiledFiles'] = {
+        if ($w.Scenario.ContainsKey('filesThrow')) { throw 'map niet te lezen' }
+        , @($w.Files.ToArray())
+    }.GetNewClosure()
+    $p['ConverterTask'] = {
+        if ($w.Scenario.ContainsKey('taskThrows')) { throw 'taak niet gevonden' }
+        [pscustomobject]@{ State = 'Disabled'; LastRun = $null; LastResult = [int64] 267011 }
+    }.GetNewClosure()
+    $p['Srp'] = {
+        if ($w.Scenario.ContainsKey('srpThrows')) { throw 'register niet te lezen' }
+        [pscustomobject]@{ GpValues = [string[]] @('RuleCount:DWord:4', 'LastGpNotifyTime:QWord:8'); RuleCount = 13; Collections = [string[]] @('Exe modus=0 regels=2 grootste=21145', 'Dll afwezig') }
+    }.GetNewClosure()
+    $p['PolicyFiles'] = {
+        if ($w.Scenario.ContainsKey('policyFilesThrows')) { throw 'Registry.pol niet te lezen' }
+        [pscustomobject]@{ PolExists = $true; PolLength = [int64] 52000; PolTime = $w.Start.AddSeconds(-5); Entries = 40; NoneEntries = 12; SrpEntries = 12; GptExists = $true; GptVersion = '131074'; GptExtensions = 3 }
+    }.GetNewClosure()
+    $p['StartService'] = { param($Name)
+        [void] $w.Calls.Add('StartService ' + $Name)
+        if ($w.Scenario.ContainsKey('startFails')) { return (Get-ProofExit -Value $w.Scenario['startFails'] -Message 'sc.exe weigert') }
+        $w.Service = 'Running'
+        if ($w.Scenario.ContainsKey('convertOn') -and $w.Scenario['convertOn'] -ceq 'StartService') { Add-ProofConversion -World $w }
+        return 0
+    }.GetNewClosure()
+    $p['StopService'] = { param($Name)
+        [void] $w.Calls.Add('StopService ' + $Name)
+        if ($w.Scenario.ContainsKey('stopFails')) { return (Get-ProofExit -Value $w.Scenario['stopFails'] -Message 'sc.exe weigert') }
+        $w.Service = 'Stopped'
+        if ($w.Scenario.ContainsKey('convertOn') -and $w.Scenario['convertOn'] -ceq 'StopService') { Add-ProofConversion -World $w }
+        return 0
+    }.GetNewClosure()
+    $p['EnableConverter'] = {
+        [void] $w.Calls.Add('EnableConverter')
+        if ($w.Scenario.ContainsKey('converterFails') -and $w.Scenario['converterFails'] -ceq 'enable') { throw 'toegang geweigerd' }
+    }.GetNewClosure()
+    $p['StartConverter'] = {
+        [void] $w.Calls.Add('StartConverter')
+        if ($w.Scenario.ContainsKey('converterFails')) { throw 'toegang geweigerd' }
+        if ($w.Scenario.ContainsKey('convertOn') -and $w.Scenario['convertOn'] -ceq 'StartConverter') { Add-ProofConversion -World $w }
+    }.GetNewClosure()
+    $p['GroupPolicyRefresh'] = {
+        [void] $w.Calls.Add('GroupPolicyRefresh')
+        if ($w.Scenario.ContainsKey('gpupdateFails')) { return (Get-ProofExit -Value $w.Scenario['gpupdateFails'] -Message 'gpupdate niet te starten') }
+        if ($w.Scenario.ContainsKey('convertOn') -and $w.Scenario['convertOn'] -ceq 'GroupPolicyRefresh') { Add-ProofConversion -World $w }
+        return 0
+    }.GetNewClosure()
+    return $p
+}
+
+function Invoke-Proof {
+    param($World, [hashtable] $Providers, [switch] $Apply, [string[]] $Ladder, [int] $Initial = 25, [int] $StepWait = 40, [int] $Poll = 2)
+    $arguments = @{ Since = $World.Start; Providers = $Providers; InitialWaitSeconds = $Initial; StepWaitSeconds = $StepWait; PollSeconds = $Poll }
+    if ($Apply) { $arguments['Apply'] = $true }
+    if ($null -ne $Ladder) { $arguments['Ladder'] = $Ladder }
+    return (Invoke-RiseAppLockerProof @arguments)
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: de nephaken dekken alle haken van Get-RiseAppLockerProviders, en de standaardhaken zijn scriptblocks' -Action {
+    $defaults = Get-RiseAppLockerProviders
+    $world = New-ProofWorld
+    $fake = New-ProofProviders -World $world
+    Assert-Equal (@($defaults.Keys | Sort-Object) -join ',') (@($fake.Keys | Sort-Object) -join ',') 'dezelfde haken: wat hier ontbreekt, zou de echte machine raken'
+    foreach ($key in $defaults.Keys) { Assert-True ($defaults[$key] -is [scriptblock]) ('de haak ' + $key + ' is een scriptblock') }
+    $overridden = Get-RiseAppLockerProviders -Overrides @{ Now = { 'nep' }; Onbekend = { 1 } }
+    Assert-Equal 'nep' (& $overridden['Now']) 'een haak is te vervangen'
+    Assert-True ($overridden.ContainsKey('Onbekend')) 'een eigen haak wordt bewaard'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: Test-RiseAppLockerConverted ziet een 8001 of een nieuwe Exe.AppLocker sinds het begin, met twee seconden speling, en geen bewijs zonder die' -Action {
+    $world = New-ProofWorld
+    $p = New-ProofProviders -World $world
+    $none = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
+    Assert-True (-not $none.Converted -and $none.Via -eq '' -and $none.Applied -eq 0) 'zonder meldingen en bestanden is er geen bewijs'
+
+    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(-30); Id = 8001 })
+    Assert-True (-not (Test-RiseAppLockerConverted -Since $world.Start -Providers $p).Converted) 'een 8001 van 30 seconden voor het begin telt niet'
+    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(-1.5); Id = 8001 })
+    $slack = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
+    Assert-True ($slack.Converted -and $slack.Via -ceq '8001') 'een 8001 anderhalve seconde voor het begin telt wel (speling voor de klok)'
+    $world.Events.Clear()
+
+    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(5); Id = 8000 })
+    $failed = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
+    Assert-True (-not $failed.Converted -and $failed.Failed -eq 1) 'een 8000 (niet omgezet) is geen bewijs en wordt geteld'
+    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(6); Id = 8001 })
+    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(7); Id = 8001 })
+    $found = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
+    Assert-True ($found.Converted -and $found.Via -ceq '8001' -and $found.Applied -eq 2 -and $found.Failed -eq 1) 'een 8001 is bewijs'
+    Assert-Equal $world.Start.AddSeconds(6) $found.Time 'de tijd is die van de eerste 8001'
+    $world.Events.Clear()
+
+    [void] $world.Files.Add([pscustomobject]@{ Name = 'Appx.AppLocker'; Length = [int64] 852; Time = $world.Start.AddSeconds(10) })
+    Assert-True (-not (Test-RiseAppLockerConverted -Since $world.Start -Providers $p).Converted) 'alleen Exe.AppLocker telt'
+    [void] $world.Files.Add([pscustomobject]@{ Name = 'Exe.AppLocker'; Length = [int64] 24222; Time = $world.Start.AddSeconds(-60) })
+    Assert-True (-not (Test-RiseAppLockerConverted -Since $world.Start -Providers $p).Converted) 'een Exe.AppLocker van voor het begin telt niet'
+    $world.Files.Clear()
+    [void] $world.Files.Add([pscustomobject]@{ Name = 'Exe.AppLocker'; Length = [int64] 24222; Time = $world.Start.AddSeconds(3) })
+    $viaFile = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
+    Assert-True ($viaFile.Converted -and $viaFile.Via -ceq 'Exe.AppLocker' -and $viaFile.Applied -eq 0) 'een nieuwe Exe.AppLocker is bewijs'
+    Assert-Equal $world.Start.AddSeconds(3) $viaFile.Time 'met zijn wijzigingstijd'
+
+    # Een haak die niet antwoordt, is geen bewijs; de andere haak telt nog.
+    $world2 = New-ProofWorld -Scenario @{ eventsThrow = $true; filesThrow = $true }
+    $p2 = New-ProofProviders -World $world2
+    $broken = Test-RiseAppLockerConverted -Since $world2.Start -Providers $p2
+    Assert-True (-not $broken.Converted) 'zonder antwoord geen bewijs'
+    Assert-True ($broken.Notes -match 'events: Get-WinEvent: toegang geweigerd' -and $broken.Notes -match 'bestanden: map niet te lezen') ('de notities zeggen waarom: ' + $broken.Notes)
+    $world3 = New-ProofWorld -Scenario @{ eventsThrow = $true }
+    $p3 = New-ProofProviders -World $world3
+    [void] $world3.Files.Add([pscustomobject]@{ Name = 'Exe.AppLocker'; Length = [int64] 1; Time = $world3.Start.AddSeconds(1) })
+    Assert-True ((Test-RiseAppLockerConverted -Since $world3.Start -Providers $p3).Converted) 'de gebeurtenissen niet te lezen maar het bestand is er: bewijs'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: de momentopname is alleen lezen, ASCII, kort per regel en zonder de inhoud van een regel, en een haak die faalt geeft niet te lezen' -Action {
+    $world = New-ProofWorld
+    $p = New-ProofProviders -World $world
+    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(4); Id = 8001 })
+    [void] $world.Files.Add([pscustomobject]@{ Name = 'Exe.AppLocker'; Length = [int64] 24222; Time = $world.Start.AddSeconds(4.5) })
+    $lines = @(Get-RiseAppLockerSnapshot -Label 'begin' -Since $world.Start -Providers $p)
+    Assert-True ($lines.Count -ge 9) ('een regel per onderdeel: ' + $lines.Count)
+    foreach ($line in $lines) { Assert-True (([string] $line) -cmatch '\A[\x20-\x7e]{1,380}\z') ('ASCII en niet te lang: ' + $line) }
+    $text = $lines -join "`n"
+    Assert-True ($text -match 'momentopname begin' -and $text -match 'AppIDSvc Running/Auto, proces 4321 gestart -30\.0s') 'de dienst en de starttijd van haar proces ten opzichte van het begin'
+    Assert-True ($text -match 'stuurprogramma appid Running, applockerfltr Stopped') 'de stuurprogramma''s'
+    Assert-True ($text -match '7036 van Application Identity .*running -20\.0s') 'de melding 7036'
+    Assert-True ($text -match '8001 \(omgezet\): \+4\.0s' -and $text -match '8000 \(niet omgezet\): geen') 'de 8001 en 8000'
+    Assert-True ($text -match 'Exe\.AppLocker 24222 B \+4\.5s') 'de omgezette bestanden'
+    Assert-True ($text -match 'taak PolicyConverter: Disabled, laatste run geen, resultaat 267011') 'de taak'
+    Assert-True ($text -match 'Srp\\Gp: RuleCount:DWord:4 LastGpNotifyTime:QWord:8; RuleCount 13' -and $text -match 'SrpV2: Exe modus=0 regels=2 grootste=21145 ; Dll afwezig') 'Srp\Gp en SrpV2: namen, soorten en lengtes'
+    Assert-True ($text -match 'Registry\.pol \(machine\): 52000 B, gewijzigd -5\.0s, 40 regels \(REG_NONE 12, SrpV2 12\)' -and $text -match 'gpt\.ini \(machine\): versie 131074, 3 extensies') 'Registry.pol en gpt.ini'
+    Assert-True ($text -notmatch '<|FilePathRule|Condition') 'nooit de inhoud van een regel van het beleid'
+    Assert-Equal 0 $world.Calls.Count 'alleen lezen: geen enkele actie'
+
+    $broken = New-ProofWorld -Scenario @{ serviceThrows = $true; scmThrows = $true; eventsThrow = $true; filesThrow = $true; taskThrows = $true; srpThrows = $true; policyFilesThrows = $true }
+    $pb = New-ProofProviders -World $broken
+    $brokenLines = @(Get-RiseAppLockerSnapshot -Label 'stuk' -Since $broken.Start -Providers $pb)
+    $brokenText = $brokenLines -join "`n"
+    foreach ($part in 'dienst: niet te lezen \(Win32_Service', '7036: niet te lezen', '8000 en 8001: niet te lezen', 'omgezette bestanden: niet te lezen', 'taak PolicyConverter: niet te lezen', 'Srp\\Gp en SrpV2: niet te lezen', 'Registry\.pol en gpt\.ini: niet te lezen') {
+        Assert-True ($brokenText -match $part) ('een haak die faalt geeft niet te lezen: ' + $part)
+    }
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: elke herstelstap doet wat hij zegt, in de volgorde van de haken, en zonder -Apply is het een plan' -Action {
+    $world = New-ProofWorld
+    $p = New-ProofProviders -World $world
+    $plan = Invoke-RiseAppLockerRepairStep -Step 'service-restart' -Providers $p
+    Assert-True ($plan.Ok -and $plan.Detail -ceq 'plan' -and $world.Calls.Count -eq 0) 'zonder -Apply verandert niets'
+
+    $task = Invoke-RiseAppLockerRepairStep -Step 'converter-task' -Providers $p -Apply
+    Assert-True ($task.Ok -and $task.Detail -ceq 'aanzetten ok; starten ok') ('converter-task: ' + $task.Detail)
+    Assert-Equal 'EnableConverter,StartConverter' ($world.Calls -join ',') 'eerst aanzetten, dan starten'
+
+    $world.Calls.Clear()
+    $restart = Invoke-RiseAppLockerRepairStep -Step 'service-restart' -Providers $p -Apply
+    Assert-True ($restart.Ok -and $restart.Detail -match 'sc stop 0; gestopt ja; sc start 0; dienst Running; taak ok') ('service-restart: ' + $restart.Detail)
+    Assert-Equal 'StopService AppIDSvc,StartService AppIDSvc,EnableConverter,StartConverter' ($world.Calls -join ',') 'stop, start, dan de taak (een verse service zet pas na ongeveer twee minuten om)'
+    Assert-True ($world.Sleeps -ge 1) 'tussen de start en de taak wacht het even'
+
+    $world.Calls.Clear()
+    $gp = Invoke-RiseAppLockerRepairStep -Step 'gpupdate' -Providers $p -Apply
+    Assert-True ($gp.Ok -and $gp.Detail -ceq 'afsluitcode 0') ('gpupdate: ' + $gp.Detail)
+    Assert-Equal 'GroupPolicyRefresh' ($world.Calls -join ',') 'alleen gpupdate'
+
+    # start-service: een draaiende service blijft draaien; een gestopte wordt gestart.
+    $world.Calls.Clear()
+    $stopped = New-ProofWorld -Scenario @{ service = 'Stopped' }
+    $ps = New-ProofProviders -World $stopped
+    $start = Invoke-RiseAppLockerRepairStep -Step 'start-service' -Providers $ps -Apply
+    Assert-True ($start.Ok -and $start.Detail -match 'sc start 0; dienst Running') ('start-service: ' + $start.Detail)
+    Assert-Equal 'Running' $stopped.Service 'de dienst draait'
+
+    # Mislukkingen: sc.exe geeft een foutcode, gooit een fout, de dienst komt niet terug, gpupdate faalt, de taak is er niet.
+    $cases = @(
+        @{ Name = 'start-service: sc start geeft 5 en de dienst blijft gestopt'; Step = 'start-service'; Scenario = @{ service = 'Stopped'; startFails = 5 }; Ok = $false; Detail = 'sc start 5; dienst Stopped' },
+        @{ Name = 'start-service: sc start gooit een fout'; Step = 'start-service'; Scenario = @{ service = 'Stopped'; startFails = 'throw' }; Ok = $false; Detail = 'sc start fout: sc.exe weigert; dienst Stopped' },
+        @{ Name = 'service-restart: stoppen mislukt, de dienst draait nog en start geeft 5'; Step = 'service-restart'; Scenario = @{ stopFails = 5; startFails = 5 }; Ok = $true; Detail = 'sc stop 5; gestopt nee (Running)' },
+        @{ Name = 'service-restart: stop gooit een fout en de dienst start niet meer'; Step = 'service-restart'; Scenario = @{ stopFails = 'throw'; service = 'Stopped'; startFails = 5 }; Ok = $false; Detail = 'sc stop fout: sc.exe weigert' },
+        @{ Name = 'converter-task: de taak start niet'; Step = 'converter-task'; Scenario = @{ converterFails = 'start' }; Ok = $false; Detail = 'aanzetten ok; starten fout: toegang geweigerd' },
+        @{ Name = 'converter-task: aanzetten en starten mislukken'; Step = 'converter-task'; Scenario = @{ converterFails = 'enable' }; Ok = $false; Detail = 'aanzetten fout: toegang geweigerd; starten fout: toegang geweigerd' },
+        @{ Name = 'gpupdate: afsluitcode 1'; Step = 'gpupdate'; Scenario = @{ gpupdateFails = 1 }; Ok = $false; Detail = 'afsluitcode 1' },
+        @{ Name = 'gpupdate: gooit een fout'; Step = 'gpupdate'; Scenario = @{ gpupdateFails = 'throw' }; Ok = $false; Detail = 'fout: gpupdate niet te starten' }
+    )
+    foreach ($case in $cases) {
+        $fw = New-ProofWorld -Scenario $case.Scenario
+        $pf = New-ProofProviders -World $fw
+        $result = Invoke-RiseAppLockerRepairStep -Step $case.Step -Providers $pf -Apply
+        Assert-True ($result.Ok -eq $case.Ok) ($case.Name + ': Ok ' + $case.Ok + ' (' + $result.Detail + ')')
+        Assert-True ($result.Detail.Contains($case.Detail)) ($case.Name + ': detail "' + $result.Detail + '" bevat "' + $case.Detail + '"')
+        Assert-True ($result.Detail -cmatch '\A[\x20-\x7e]{0,160}\z') ($case.Name + ': ASCII en hoogstens 160 tekens')
+    }
+    $unknown = $false
+    try { [void] (Invoke-RiseAppLockerRepairStep -Step 'herstart-de-vm' -Providers $p -Apply) } catch { $unknown = $true }
+    Assert-True $unknown 'een andere stap (zoals de herstart van de VM) kent het script niet: die doet de engine of de pipeline'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: is het beleid al omgezet, dan is het bewijs applied en doet de ladder niets' -Action {
+    $world = New-ProofWorld
+    $p = New-ProofProviders -World $world
+    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(3); Id = 8001 })
+    $result = Invoke-Proof -World $world -Providers $p -Apply
+    Assert-True ($result.Ok -and $result.Code -ceq 'applied' -and $result.Via -ceq '8001') ('applied: ' + $result.Code)
+    Assert-Equal 0 @($result.Steps).Count 'geen herstelstap'
+    Assert-Equal 0 $world.Calls.Count 'geen actie op de machine'
+    Assert-Equal 0 $world.Sleeps 'geen seconde gewacht'
+
+    # Zonder -Apply is het een controle: alleen lezen.
+    $world2 = New-ProofWorld
+    $p2 = New-ProofProviders -World $world2
+    $plain = Invoke-Proof -World $world2 -Providers $p2
+    Assert-True (-not $plain.Ok -and $plain.Code -ceq 'applocker-not-applied') 'zonder omzetting en zonder -Apply: applocker-not-applied'
+    Assert-Equal 0 $world2.Calls.Count 'zonder -Apply geen enkele actie'
+    Assert-Equal 0 $world2.Sleeps 'en geen wachttijd'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: de omzetting komt binnen de wachttijd (een verse service), zonder herstelstap' -Action {
+    $world = New-ProofWorld -Scenario @{ convertAtSeconds = 14 }
+    $p = New-ProofProviders -World $world
+    $result = Invoke-Proof -World $world -Providers $p -Apply
+    Assert-True ($result.Ok -and $result.Code -ceq 'applied') ('applied: ' + $result.Code)
+    Assert-Equal 0 @($result.Steps).Count 'geen herstelstap'
+    Assert-Equal 0 $world.Calls.Count 'geen actie op de machine'
+    Assert-True ($result.Seconds -ge 14 -and $result.Seconds -le 18) ('na ongeveer 14 seconden: ' + $result.Seconds)
+
+    # Via een nieuwe Exe.AppLocker in plaats van een 8001.
+    $world2 = New-ProofWorld -Scenario @{ convertAtSeconds = 6; convertVia = 'Exe.AppLocker' }
+    $p2 = New-ProofProviders -World $world2
+    $result2 = Invoke-Proof -World $world2 -Providers $p2 -Apply
+    Assert-True ($result2.Ok -and $result2.Code -ceq 'applied' -and $result2.Via -ceq 'Exe.AppLocker') 'ook een nieuwe Exe.AppLocker is bewijs'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: een gestopte service wordt eerst gestart, en komt de omzetting daarna, dan is de code repaired-start-service' -Action {
+    $world = New-ProofWorld -Scenario @{ service = 'Stopped'; convertOn = 'StartService' }
+    $p = New-ProofProviders -World $world
+    $result = Invoke-Proof -World $world -Providers $p -Apply
+    Assert-True ($result.Ok -and $result.Code -ceq 'repaired-start-service') ('repaired-start-service: ' + $result.Code)
+    Assert-Equal 'start-service' (@($result.Steps | ForEach-Object { $_.Step }) -join ',') 'een stap'
+    Assert-Equal 'StartService AppIDSvc' ($world.Calls -join ',') 'alleen de service is gestart'
+
+    # Een gestopte service die niet start en nooit omzet: de ladder loopt volledig en de uitkomst is applocker-service-failed.
+    $world2 = New-ProofWorld -Scenario @{ service = 'Stopped'; startFails = 5; stopFails = 5 }
+    $p2 = New-ProofProviders -World $world2
+    $result2 = Invoke-Proof -World $world2 -Providers $p2 -Apply
+    Assert-True (-not $result2.Ok -and $result2.Code -ceq 'applocker-service-failed') ('de service draait niet: ' + $result2.Code)
+    Assert-Equal 'start-service,converter-task,service-restart,gpupdate' (@($result2.Steps | ForEach-Object { $_.Step }) -join ',') 'start-service en daarna de hele ladder'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: de ladder loopt in volgorde en stopt bij de eerste stap waarna de omzetting er is' -Action {
+    $restartCalls = 'StopService AppIDSvc,StartService AppIDSvc,EnableConverter,StartConverter'
+    foreach ($case in @(
+            @{ On = 'StartConverter'; Code = 'repaired-converter-task'; Steps = 'converter-task'; Calls = 'EnableConverter,StartConverter' },
+            @{ On = 'StopService'; Code = 'repaired-service-restart'; Steps = 'converter-task,service-restart'; Calls = ('EnableConverter,StartConverter,' + $restartCalls) },
+            @{ On = 'GroupPolicyRefresh'; Code = 'repaired-gpupdate'; Steps = 'converter-task,service-restart,gpupdate'; Calls = ('EnableConverter,StartConverter,' + $restartCalls + ',GroupPolicyRefresh') })) {
+        # De taak start in de eerste stap altijd, maar de omzetting laat zich alleen door de gekozen haak veroorzaken: StartConverter doet in de andere gevallen niets meer dan de aanroep onthouden.
+        $world = New-ProofWorld -Scenario @{ convertOn = $case.On }
+        $p = New-ProofProviders -World $world
+        if ($case.On -ne 'StartConverter') {
+            $p['StartConverter'] = { [void] $world.Calls.Add('StartConverter') }.GetNewClosure()
+        }
+        $result = Invoke-Proof -World $world -Providers $p -Apply
+        Assert-True ($result.Ok -and $result.Code -ceq $case.Code) ($case.On + ': ' + $result.Code)
+        Assert-Equal $case.Steps (@($result.Steps | ForEach-Object { $_.Step }) -join ',') ($case.On + ': de stappen tot en met de stap die hielp')
+        Assert-Equal $case.Calls ($world.Calls -join ',') ($case.On + ': de aanroepen, daarna niets meer')
+        $afters = @($result.Steps | ForEach-Object { [double] $_.After })
+        for ($i = 1; $i -lt $afters.Count; $i++) { Assert-True ($afters[$i] -gt $afters[$i - 1]) ($case.On + ': de stappen volgen elkaar op in de tijd') }
+    }
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: blijft de omzetting uit, dan mislukt het bewijs na de hele ladder, begrensd in tijd, zonder fout' -Action {
+    $world = New-ProofWorld
+    $p = New-ProofProviders -World $world
+    $result = Invoke-Proof -World $world -Providers $p -Apply
+    Assert-True (-not $result.Ok -and $result.Code -ceq 'applocker-conversion-failed') ('applocker-conversion-failed: ' + $result.Code)
+    Assert-Equal 'converter-task,service-restart,gpupdate' (@($result.Steps | ForEach-Object { $_.Step }) -join ',') 'de hele ladder, in volgorde'
+    Assert-True (@($result.Steps | Where-Object { -not $_.Ok }).Count -eq 0) 'elke stap zelf lukte'
+    # 25 seconden wachten, dan drie stappen met elk 40 seconden wachten en wat de stappen zelf kosten (de herstart van de service wacht een paar seconden).
+    Assert-True ($result.Seconds -ge 140 -and $result.Seconds -le 175) ('begrensd in tijd: ' + $result.Seconds + ' seconden')
+    Assert-True ($world.Sleeps -lt 400) 'het aantal pogingen is begrensd'
+
+    # Een eigen ladder en eigen wachttijden worden gevolgd.
+    $world2 = New-ProofWorld
+    $p2 = New-ProofProviders -World $world2
+    $custom = Invoke-Proof -World $world2 -Providers $p2 -Apply -Ladder @('gpupdate') -Initial 6 -StepWait 10 -Poll 2
+    Assert-Equal 'gpupdate' (@($custom.Steps | ForEach-Object { $_.Step }) -join ',') 'alleen de gekozen stap'
+    Assert-True ($custom.Seconds -ge 16 -and $custom.Seconds -le 20) ('6 seconden wachten, de stap, 10 seconden wachten: ' + $custom.Seconds)
+
+    # Haken die falen veranderen niets aan het besluit en geven geen uitzondering.
+    $world3 = New-ProofWorld -Scenario @{ serviceThrows = $true; scmThrows = $true; eventsThrow = $true; filesThrow = $true; taskThrows = $true; srpThrows = $true; policyFilesThrows = $true; converterFails = 'enable'; stopFails = 'throw'; startFails = 'throw'; gpupdateFails = 'throw' }
+    $p3 = New-ProofProviders -World $world3
+    $threw = $false
+    $broken = $null
+    try { $broken = Invoke-Proof -World $world3 -Providers $p3 -Apply -Initial 4 -StepWait 4 } catch { $threw = $true }
+    Assert-True (-not $threw) 'geen uitzondering, ook niet als elke haak faalt'
+    Assert-True (-not $broken.Ok -and $broken.Code -cmatch '\A[a-z0-9-]{1,48}\z') ('een mislukt bewijs met een geldige code: ' + $broken.Code)
+    Assert-True ($broken.Code -ceq 'applocker-service-failed') 'de dienst is niet te lezen, dus niet aan het draaien'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: alles wat gebeurt staat in het logboek van de eerste start, in ASCII, met tijden ten opzichte van het begin' -Action {
+    $workspace = New-RuntimeWorkspace
+    $previousRoot = Get-RiseRoot
+    try {
+        Set-RiseRoot -Path (Join-Path $workspace 'RISE')
+        Start-RiseLog -Name 'first-boot'
+        $world = New-ProofWorld -Scenario @{ convertOn = 'StopService' }
+        $p = New-ProofProviders -World $world
+        $result = Invoke-Proof -World $world -Providers $p -Apply
+        Stop-RiseLog
+        Assert-True ($result.Ok -and $result.Code -ceq 'repaired-service-restart') ('repaired-service-restart: ' + $result.Code)
+        $log = [IO.File]::ReadAllText((Join-Path $workspace 'RISE\logs\first-boot.log'))
+        Assert-True ($log -cmatch '\A[\x20-\x7e\r\n]+\z') 'het logboek is ASCII'
+        foreach ($part in 'applocker: bewijs van de omzetting sinds 2026-12-25T12:00:00Z', 'applocker: momentopname begin', 'applocker: geen omzetting na 25 seconden; de herstelladder: converter-task, service-restart, gpupdate',
+            'applocker: stap converter-task: ok \(aanzetten ok; starten ok\)', 'applocker: stap service-restart: ok', 'applocker: momentopname na service-restart', 'applocker: bewijs geleverd: repaired-service-restart na [0-9]+ seconden \(omgezet via 8001 \+[0-9.]+s\)') {
+            Assert-True ($log -match $part) ('het logboek noemt: ' + $part)
+        }
+        $failedWorld = New-ProofWorld
+        $pf = New-ProofProviders -World $failedWorld
+        Start-RiseLog -Name 'first-boot-2'
+        $failed = Invoke-Proof -World $failedWorld -Providers $pf -Apply
+        Stop-RiseLog
+        $log2 = [IO.File]::ReadAllText((Join-Path $workspace 'RISE\logs\first-boot-2.log'))
+        Assert-True ($log2 -match '\[ERROR\] .*applocker: bewijs NIET geleverd: applocker-conversion-failed') 'een mislukt bewijs staat als ERROR'
+        Assert-True ($log2 -match '\[WARN\] .*applocker: geen omzetting na 25 seconden') 'het begin van de ladder staat als WARN'
+    }
+    finally {
+        Stop-RiseLog
+        Set-RiseRoot -Path $previousRoot
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'Kanarie bij het opstarten: de staat (New-RiseEnforcementState en Write-RiseEnforcementState) volgt het schema, bevat geen geheim en wordt beschermd' -Action {
+    $workspace = New-RuntimeWorkspace
+    $previousRoot = Get-RiseRoot
+    try {
+        Set-RiseRoot -Path (Join-Path $workspace 'RISE')
+        New-Item -ItemType Directory -Path (Join-Path $workspace 'RISE\state') -Force | Out-Null
+        $boot = [datetime]::SpecifyKind([datetime] '2026-12-25T12:00:00', 'Utc')
+        $started = $boot.AddSeconds(50)
+        $ladder = @(
+            [pscustomobject]@{ step = 'converter-task'; ok = $true; after = 63.4; detail = 'aanzetten ok; starten ok' },
+            [pscustomobject]@{ step = 'service-restart'; ok = $false; after = 130; detail = ('x' * 400) + [char] 233 })
+        $record = New-RiseEnforcementState -Phase boot -State blocked -BootTime $boot -StartedTime $started -Time $boot.AddSeconds(200) -Attempts 9 -BlockedAfterSeconds 187.6 -RepairedBy 'service-restart' -Ladder $ladder -Diagnose ('launcher ok' + [char] 233)
+        $json = $record | ConvertTo-Json -Depth 6 -Compress
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'enforcement-state.schema.json').Count 'geldig volgens enforcement-state.schema.json'
+        Assert-Equal 188 $record['blockedAfterSeconds'] 'afgerond op hele seconden'
+        Assert-Equal 'service-restart' $record['repairedBy'] 'welke stap herstelde'
+        Assert-Equal 63 $record['ladder'][0]['after'] 'de tijd van een stap is een geheel getal'
+        Assert-True ($record['ladder'][1]['detail'].Length -le 160 -and $record['ladder'][1]['detail'] -cmatch '\A[\x20-\x7e]*\z') 'het detail is ASCII en hoogstens 160 tekens'
+        Assert-Equal 'launcher ok?' $record['diagnose'] 'een teken buiten ASCII wordt een vraagteken'
+
+        $running = New-RiseEnforcementState -State running -BootTime $boot -StartedTime $started -Time $started
+        Assert-True ($null -eq $running['blockedAfterSeconds'] -and $null -eq $running['repairedBy'] -and @($running['ladder']).Count -eq 0) 'running: geen blokkade, geen herstel, geen stappen'
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json ($running | ConvertTo-Json -Depth 6 -Compress) -SchemaFile 'enforcement-state.schema.json').Count 'running is ook geldig'
+
+        $protected = New-Object System.Collections.Generic.List[string]
+        $protector = { param($Path) [void] $protected.Add([IO.Path]::GetFileName($Path)) }.GetNewClosure()
+        Write-RiseEnforcementState -Record $record -Protector $protector
+        $path = Join-Path $workspace 'RISE\state\enforcement.json'
+        Assert-True (Test-Path -LiteralPath $path -PathType Leaf) 'state\enforcement.json is geschreven'
+        Assert-Equal 'enforcement.json' ($protected -join ',') 'en beschermd (alleen SYSTEM en beheerders schrijven)'
+        $read = Read-RiseJsonSafe -Path $path
+        Assert-Equal 'blocked' $read.state 'terug te lezen'
+        Assert-True (([IO.File]::ReadAllText($path)) -cmatch '\A[\x20-\x7e\r\n]+\z') 'het bestand is ASCII'
+        Assert-True ((Test-RiseEnforcementProven -State $read -BootTime $boot).Proven) 'de probe-check: bewezen voor deze opstart'
+        Assert-True ((Test-RiseEnforcementProven -State $read -BootTime $boot.AddSeconds(4)).Proven) 'met vijf seconden speling'
+        Assert-True (-not (Test-RiseEnforcementProven -State $read -BootTime $boot.AddMinutes(10)).Proven) 'niet bewezen voor een latere opstart'
+        Assert-Equal 'applocker-proof-pending' (Test-RiseEnforcementProven -State $read -BootTime $boot.AddMinutes(10)).Code 'met de reden wachten'
+
+        $badState = $false
+        try { [void] (New-RiseEnforcementState -State 'bijna' -BootTime $boot -StartedTime $started -Time $started) } catch { $badState = $true }
+        Assert-True $badState 'een onbekende staat wordt geweigerd'
+        $badPhase = $false
+        try { [void] (New-RiseEnforcementState -Phase 'ergens' -State 'blocked' -BootTime $boot -StartedTime $started -Time $started) } catch { $badPhase = $true }
+        Assert-True $badPhase 'een onbekende fase wordt geweigerd'
+    }
+    finally {
+        Set-RiseRoot -Path $previousRoot
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'Taak RISE Boot Canary: XML bij elke opstart, als SYSTEM, met de call-operator en zonder -File, een tijdslimiet en zonder herstart bij een fout' -Action {
+    $xmlText = New-RiseBootCanaryTaskXml
+    Assert-True ($xmlText -cmatch '\A[\x20-\x7e\r\n]+\z') 'ASCII'
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.LoadXml($xmlText.Substring($xmlText.IndexOf('<Task')))
+    $namespace = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+    $namespace.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+    Assert-True ($null -ne $xml.SelectSingleNode('//t:Triggers/t:BootTrigger', $namespace)) 'start bij het opstarten'
+    Assert-Equal 'PT45S' $xml.SelectSingleNode('//t:BootTrigger/t:Delay', $namespace).InnerText 'vertraagd, na de eerste start (30 seconden)'
+    Assert-Equal 'S-1-5-18' $xml.SelectSingleNode('//t:Principal/t:UserId', $namespace).InnerText 'SYSTEM'
+    Assert-Equal 'HighestAvailable' $xml.SelectSingleNode('//t:Principal/t:RunLevel', $namespace).InnerText 'hoogste rechten'
+    Assert-Equal 'PT30M' $xml.SelectSingleNode('//t:ExecutionTimeLimit', $namespace).InnerText 'tijdslimiet'
+    Assert-Equal 'IgnoreNew' $xml.SelectSingleNode('//t:MultipleInstancesPolicy', $namespace).InnerText 'nooit twee tegelijk'
+    Assert-True ($null -eq $xml.SelectSingleNode('//t:RestartOnFailure', $namespace)) 'geen nieuwe pogingen bij een fout: de probe meldt het'
+    Assert-Equal 'false' $xml.SelectSingleNode('//t:StartWhenAvailable', $namespace).InnerText 'geen inhaalrun na een gemiste start'
+    Assert-Equal 'true' $xml.SelectSingleNode('//t:Settings/t:Enabled', $namespace).InnerText 'aan; de taak zet zichzelf nooit uit'
+    $arguments = [string] $xml.SelectSingleNode('//t:Exec/t:Arguments', $namespace).InnerText
+    Assert-True ($arguments.StartsWith('-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { & ''C:\RISE\bin\acceptance.ps1'' -Apply -Canary -RecordState -Ladder -Phase boot -MaxMinutes 4 -IntervalSeconds 20; exit $LASTEXITCODE } catch {')) ('de opdrachtregel: ' + $arguments)
+    Assert-Equal (New-RiseScriptCommandLine -ScriptPath 'C:\RISE\bin\acceptance.ps1' -ScriptArguments '-Apply -Canary -RecordState -Ladder -Phase boot -MaxMinutes 4 -IntervalSeconds 20') $arguments 'dezelfde opdrachtregel als New-RiseScriptCommandLine'
+    Assert-True ($arguments -cnotmatch '(?i)(^|\s)-File\b') 'geen -File (core, 25 december 2026)'
+    Assert-True ($xml.SelectSingleNode('//t:Exec/t:Command', $namespace).InnerText -like '*\WindowsPowerShell\v1.0\powershell.exe') 'Windows PowerShell 5.1'
+    $custom = New-RiseBootCanaryTaskXml -ScriptPath 'C:\RISE & co\<bin>\acceptance.ps1' -MaxMinutes 2 -IntervalSeconds 15 -PowerShellPath 'C:\x\powershell.exe'
+    $check = New-Object System.Xml.XmlDocument
+    $check.LoadXml($custom.Substring($custom.IndexOf('<Task')))
+    Assert-True ($custom -match 'C:\\RISE &amp; co') 'tekens in het pad worden ge-escaped'
+    Assert-True ($custom -match '-MaxMinutes 2 -IntervalSeconds 15') 'de parameters zijn aan te passen'
+}
+
+Invoke-ImageTest -Name 'Install-BootCanaryTask.ps1: plan toont de taak, -Apply registreert hem alleen via de haak van de test, een fout geeft afsluitcode 1' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        $lib = Join-Path $workspace 'lib'
+        New-RuntimeLib -Path $lib
+        $script = Join-Path $script:RuntimePayload 'scripts\Install-BootCanaryTask.ps1'
+        $global:LASTEXITCODE = 0
+        $plan = @(& $script -LibPath $lib)
+        Assert-Equal 0 $global:LASTEXITCODE ('plan: afsluitcode 0: ' + ($plan -join ' '))
+        Assert-True (($plan -join "`n") -match 'Plan \(er wordt niets gewijzigd\)' -and ($plan -join "`n") -match 'RISE Boot Canary' -and ($plan -join "`n") -match '<Task ') 'het plan toont de taak'
+        $registered = New-Object System.Collections.Generic.List[string]
+        $providers = @{ Register = { param($Name, $Xml) [void] $registered.Add($Name + '|' + ($Xml -match 'RecordState')) }.GetNewClosure() }
+        $global:LASTEXITCODE = 0
+        $apply = @(& $script -LibPath $lib -Apply -Providers $providers)
+        Assert-Equal 0 $global:LASTEXITCODE ('apply: afsluitcode 0: ' + ($apply -join ' '))
+        Assert-Equal 'RISE Boot Canary|True' ($registered -join ',') 'een keer geregistreerd, met de XML van de kanarie'
+        $failing = @{ Register = { param($Name, $Xml) throw 'Task Scheduler weigert (nep)' } }
+        $global:LASTEXITCODE = 0
+        $fail = @(& $script -LibPath $lib -Apply -Providers $failing)
+        Assert-Equal 1 $global:LASTEXITCODE 'een mislukte registratie geeft afsluitcode 1'
+        Assert-True (($fail -join ' ') -match 'Taak niet geregistreerd: Task Scheduler weigert') 'met de reden'
+        Assert-Equal 0 @(($plan + $apply + $fail) | Where-Object { ([string] $_) -cmatch '[^\x20-\x7e\r\n]' }).Count 'alles ASCII'
+    }
+    finally {
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'RiseShell.exe --validate: Invoke-RiseShellValidation geeft afsluitcode, de eerste regel en time-out, en een fout van de runner is een time-out' -Action {
+    $seen = New-Object System.Collections.Generic.List[string]
+    $ok = { param($FilePath, $Arguments, $Seconds) [void] $seen.Add($FilePath + '|' + $Arguments + '|' + $Seconds); [pscustomobject]@{ ExitCode = 0; Output = "OK profile=exam-sample apps=2`r`nmeer`r`n"; TimedOut = $false } }.GetNewClosure()
+    $result = Invoke-RiseShellValidation -ShellPath 'C:\Program Files\RISE\Shell\RiseShell.exe' -RootPath 'C:\RISE' -Runner $ok
+    Assert-True ($result.ExitCode -eq 0 -and $result.Output -ceq 'OK profile=exam-sample apps=2' -and -not $result.TimedOut) 'afsluitcode 0 en de eerste regel'
+    Assert-Equal 'C:\Program Files\RISE\Shell\RiseShell.exe|--validate --root "C:\RISE" --check-files|30' ($seen -join ',') 'het pad, de argumenten (met --check-files) en de tijdslimiet van 30 seconden'
+
+    $bad = Invoke-RiseShellValidation -ShellPath 'x' -RootPath 'C:\RISE' -Runner { param($FilePath, $Arguments, $Seconds) [pscustomobject]@{ ExitCode = 1; Output = ('FOUT: ' + ('onbekend veld ' * 40) + [char] 233); TimedOut = $false } }
+    Assert-True ($bad.ExitCode -eq 1 -and $bad.Output.Length -le 120 -and $bad.Output -cmatch '\A[\x20-\x7e]+\z') 'een afsluitcode anders dan 0; de uitvoer is ASCII en kort'
+    $slow = Invoke-RiseShellValidation -ShellPath 'x' -RootPath 'C:\RISE' -Runner { param($FilePath, $Arguments, $Seconds) [pscustomobject]@{ ExitCode = -1; Output = ''; TimedOut = $true } }
+    Assert-True ($slow.TimedOut -and $slow.ExitCode -eq -1) 'een time-out'
+    $throws = Invoke-RiseShellValidation -ShellPath 'x' -RootPath 'C:\RISE' -Runner { param($FilePath, $Arguments, $Seconds) throw 'RiseShell.exe ontbreekt' }
+    Assert-True ($throws.TimedOut -and $throws.ExitCode -eq -1 -and $throws.Output -ceq '') 'een fout van de runner is een time-out zonder uitvoer: de check is dan onwaar'
+    $strange = Invoke-RiseShellValidation -ShellPath 'x' -RootPath 'C:\RISE' -Runner { param($FilePath, $Arguments, $Seconds) [pscustomobject]@{ ExitCode = 'nul'; Output = $null; TimedOut = $false } }
+    Assert-True ($strange.ExitCode -eq -1) 'een afsluitcode die geen getal is, is -1'
+
+    # De echte runner: een bestand dat geen programma is, geeft een fout van de runner (time-out zonder uitvoer), nooit een uitzondering.
+    $workspace = New-RuntimeWorkspace
+    try {
+        $missing = Invoke-RiseShellValidation -ShellPath (Join-Path $workspace 'bestaat-niet.exe') -RootPath $workspace -TimeoutSeconds 5
+        Assert-True ($missing.TimedOut -and $missing.ExitCode -eq -1) 'een shell die niet bestaat'
+    }
+    finally {
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'Invoke-RiseBoundedProcess en Invoke-RiseGuardedCall: afsluitcode, time-out met stoppen van het proces, en een aanroep die nooit gooit' -Action {
+    $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $three = Invoke-RiseBoundedProcess -FilePath $cmd -ArgumentList @('/c', 'exit', '3') -TimeoutSeconds 20
+    Assert-True ($three.ExitCode -eq 3 -and -not $three.TimedOut) 'de afsluitcode van het proces'
+    $zero = Invoke-RiseBoundedProcess -FilePath $cmd -ArgumentList @('/c', 'exit', '0') -TimeoutSeconds 20
+    Assert-True ($zero.ExitCode -eq 0 -and -not $zero.TimedOut) 'afsluitcode 0'
+    $ping = Join-Path $env:SystemRoot 'System32\PING.EXE'
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $slow = Invoke-RiseBoundedProcess -FilePath $ping -ArgumentList @('-n', '37', '127.0.0.1') -TimeoutSeconds 2
+    $watch.Stop()
+    Assert-True ($slow.TimedOut -and $slow.ExitCode -eq -1) 'een time-out'
+    Assert-True ($watch.Elapsed.TotalSeconds -lt 20) 'de aanroep wacht niet op het einde van het proces'
+    Start-Sleep -Milliseconds 500
+    $leftover = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='PING.EXE'" | Where-Object { ([string] $_.CommandLine) -like '*-n 37 127.0.0.1*' })
+    Assert-Equal 0 $leftover.Count 'het proces is gestopt'
+    $threw = $false
+    try { [void] (Invoke-RiseBoundedProcess -FilePath (Join-Path $env:SystemRoot 'System32\bestaat-niet.exe') -TimeoutSeconds 5) } catch { $threw = $true }
+    Assert-True $threw 'een programma dat niet bestaat is een fout van de aanroeper (Invoke-RiseGuardedCall vangt die af)'
+
+    $good = Invoke-RiseGuardedCall -Action { param($a, $b) $a + $b } -Arguments @(2, 3)
+    Assert-True ($good.Ok -and $good.Value -eq 5 -and $good.Error -ceq '') 'een geslaagde aanroep'
+    $bad = Invoke-RiseGuardedCall -Action { throw ('kapot' + [char] 233) }
+    Assert-True (-not $bad.Ok -and $bad.Error -ceq 'kapot?') 'een mislukte aanroep: Ok onwaar en een korte ASCII-fout'
+}
+
+Invoke-ImageTest -Name 'Format-RiseRelativeTime: seconden ten opzichte van een moment, met teken en een decimaal, ook onder een andere cultuur' -Action {
+    $base = [datetime]::SpecifyKind([datetime] '2026-12-25T12:00:00', 'Utc')
+    Assert-Equal '+12.3s' (Format-RiseRelativeTime -Time $base.AddSeconds(12.34) -Base $base) 'later'
+    Assert-Equal '-5.0s' (Format-RiseRelativeTime -Time $base.AddSeconds(-5) -Base $base) 'eerder'
+    Assert-Equal '+0.0s' (Format-RiseRelativeTime -Time $base -Base $base) 'gelijk'
+    Assert-Equal 'geen' (Format-RiseRelativeTime -Time $null -Base $base) 'zonder tijd'
+    $previous = [System.Threading.Thread]::CurrentThread.CurrentCulture
+    try {
+        [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('nl-NL')
+        Assert-Equal '+12.3s' (Format-RiseRelativeTime -Time $base.AddSeconds(12.34) -Base $base) 'in nl-NL geen komma'
+    }
+    finally {
+        [System.Threading.Thread]::CurrentThread.CurrentCulture = $previous
+    }
+}
+
+Write-TestSummary

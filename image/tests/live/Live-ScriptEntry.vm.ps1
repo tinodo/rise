@@ -74,6 +74,7 @@ function Get-ShortLine {
 $targets = @(
     @{ Name = 'first-boot.ps1'; Path = 'payload\scripts\first-boot.ps1'; Arguments = ''; Header = '^Plan voor first-boot\.ps1 \('; Exit = @(0) },
     @{ Name = 'Install-FirstBootTask.ps1'; Path = 'payload\scripts\Install-FirstBootTask.ps1'; Arguments = ''; Header = '^Plan \(er wordt niets gewijzigd\)\. Met -Apply registreert dit script de taak'; Exit = @(0) },
+    @{ Name = 'Install-BootCanaryTask.ps1'; Path = 'payload\scripts\Install-BootCanaryTask.ps1'; Arguments = ''; Header = '^Plan \(er wordt niets gewijzigd\)\. Met -Apply registreert dit script de taak'; Exit = @(0) },
     @{ Name = 'acceptance.ps1'; Path = 'payload\scripts\acceptance.ps1'; Arguments = ''; Header = '^Plan voor acceptance\.ps1 \('; Exit = @(0) },
     @{ Name = 'apply-profile.ps1'; Path = 'payload\scripts\apply-profile.ps1'; Arguments = ''; Header = '^apply-profile\.ps1 \(plan\)'; Exit = @(0, 1) },
     @{ Name = 'register-host.ps1'; Path = 'payload\scripts\register-host.ps1'; Arguments = '-RegistrationToken plan-token'; Header = '^register-host\.ps1 \(plan\)'; Exit = @(0, 1) },

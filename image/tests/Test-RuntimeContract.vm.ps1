@@ -400,6 +400,11 @@ function New-RuntimeGoodProviders {
     }.GetNewClosure()
     $p.MachineRegistry = { param($Keys) $machineActual }.GetNewClosure()
     $p.Shell = { [pscustomobject]@{ Expected = ('b' * 64); Actual = ('b' * 64) } }
+    # RiseShell.exe --validate --check-files neemt het profiel aan (afsluitcode 0 en 'OK profile=<id> apps=<n>'), en de kanarie van deze opstart (de BootTime hierboven) heeft AppLocker zien weigeren.
+    $p.ShellValidation = { [pscustomobject]@{ ExitCode = 0; Output = ('OK profile=' + [string] $profileObject.profileId + ' apps=' + @($profileObject.apps).Count); TimedOut = $false } }.GetNewClosure()
+    $p.EnforcementState = {
+        [pscustomobject]@{ schemaVersion = 1; phase = 'boot'; state = 'blocked'; bootTime = '2026-12-21T12:30:00Z'; startedTime = '2026-12-21T12:31:00Z'; time = '2026-12-21T12:32:00Z'; attempts = 2; blockedAfterSeconds = 95; repairedBy = $null; ladder = @(); diagnose = '' }
+    }
     return $p
 }
 
@@ -535,7 +540,7 @@ Invoke-ImageTest -Name 'Contract: de scripts van de VM gebruiken geen COM-object
     Assert-True (-not ('WScript.Quit(0)' -match $pattern)) 'WScript.Quit in een aanvalsbestand is geen COM-gebruik van de scripts zelf'
 
     $payload = Join-Path $script:RuntimeRepositoryRoot 'image\payload'
-    $relative = @('probe.ps1', 'scripts\first-boot.ps1', 'scripts\apply-profile.ps1', 'scripts\register-host.ps1', 'scripts\acceptance.ps1', 'scripts\Install-FirstBootTask.ps1', 'scripts\lib\RiseVm.psm1', 'shell\build-shell.ps1', 'shell\RiseShell.cs')
+    $relative = @('probe.ps1', 'scripts\first-boot.ps1', 'scripts\apply-profile.ps1', 'scripts\register-host.ps1', 'scripts\acceptance.ps1', 'scripts\Install-FirstBootTask.ps1', 'scripts\Install-BootCanaryTask.ps1', 'scripts\lib\RiseVm.psm1', 'shell\build-shell.ps1', 'shell\RiseShell.cs')
     foreach ($file in $relative) {
         $path = Join-Path $payload $file
         Assert-True (Test-Path -LiteralPath $path) "$file bestaat"

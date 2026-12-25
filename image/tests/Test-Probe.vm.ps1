@@ -37,7 +37,7 @@ Invoke-ImageTest -Name 'Probe: alles in orde geeft ready true, een regel JSON, g
         Assert-Equal '2026.12.1' $probe.imageVersion 'imageVersion uit build-info.json'
         Assert-Equal '26200.1000' $probe.windowsBuild 'windowsBuild uit build-info.json'
         Assert-Equal 'exam-sample' $probe.profile 'profiel-id'
-        Assert-Equal 25 @($probe.checks.PSObject.Properties).Count 'vijfentwintig checks: de vijftien vaste, rebootDone, policyFilesMatch, machinePolicyEffective, platformAppsPresent, appControlNoForeignPacks, commandLineAuditingOff, captureLeftoverProfile, buildMarkerAbsent, xamlFixPresent en accessibilityMatches'
+        Assert-Equal 27 @($probe.checks.PSObject.Properties).Count 'zevenentwintig checks: de vijftien vaste, rebootDone, policyFilesMatch, machinePolicyEffective, platformAppsPresent, appControlNoForeignPacks, commandLineAuditingOff, shellValidates, captureLeftoverProfile, buildMarkerAbsent, xamlFixPresent, accessibilityMatches en enforcementProven'
         Assert-Equal 0 $LASTEXITCODE 'afsluitcode 0'
     }
     finally {
@@ -84,6 +84,9 @@ Invoke-ImageTest -Name 'Probe: een mislukte check geeft ready false met de juist
             @{ Name = 'MachineRegistry'; Block = { param($Keys) @{} }; Check = 'machinePolicyEffective'; Reason = 'machine-policy-not-effective' },
             @{ Name = 'MachineRegistry'; Block = { param($Keys) @{ 'software\policies\microsoft\edge' = @{ 'downloadrestrictions' = 0 } } }; Check = 'machinePolicyEffective'; Reason = 'machine-policy-not-effective' },
             @{ Name = 'Shell'; Block = { [pscustomobject]@{ Expected = ('b' * 64); Actual = ('c' * 64) } }; Check = 'shellPresent'; Reason = 'shell-mismatch' },
+            @{ Name = 'ShellValidation'; Block = { [pscustomobject]@{ ExitCode = 1; Output = 'FOUT: onbekend veld'; TimedOut = $false } }; Check = 'shellValidates'; Reason = 'shell-rejects-profile' },
+            @{ Name = 'EnforcementState'; Block = { $null }; Check = 'enforcementProven'; Reason = 'applocker-proof-pending' },
+            @{ Name = 'EnforcementState'; Block = { [pscustomobject]@{ schemaVersion = 1; phase = 'boot'; state = 'never'; bootTime = '2026-12-21T12:30:00Z'; startedTime = '2026-12-21T12:31:00Z'; time = '2026-12-21T12:40:00Z'; attempts = 20; blockedAfterSeconds = $null; repairedBy = $null; ladder = @(); diagnose = '' } }; Check = 'enforcementProven'; Reason = 'applocker-not-enforcing' },
             @{ Name = 'CaptureLeftovers'; Block = { , @([pscustomobject]@{ Name = 'rise-sysprep'; Path = 'x'; Sid = 'S-1-5-21-1-2-3-1001'; Source = 'profile'; Loaded = $false }) }; Check = 'captureLeftoverProfile'; Reason = 'capture-leftover-profile' },
             @{ Name = 'BuildMarker'; Block = { $true }; Check = 'buildMarkerAbsent'; Reason = 'build-marker-present' },
             @{ Name = 'WindowsRevision'; Block = { [pscustomobject]@{ Build = '26200'; Revision = 8737 } }; Check = 'xamlFixPresent'; Reason = 'xaml-fix-missing' }
@@ -126,13 +129,14 @@ Invoke-ImageTest -Name 'Probe: voor de herstart is de machine niet gereed (pendi
         Assert-ValidProbeJson -Json $output[0] -Message 'voor de herstart'
         $probe = $output[0] | ConvertFrom-Json
         Assert-True (-not $probe.ready) 'niet gereed voor de herstart'
-        Assert-Equal 'reboot-pending,appcontrol-allow-not-enforced,appcontrol-deny-not-enforced,applocker-not-running' (@($probe.reasons) -join ',') 'de redenen: herstart nodig en wat nog niet actief is'
+        Assert-Equal 'reboot-pending,appcontrol-allow-not-enforced,appcontrol-deny-not-enforced,applocker-not-running,applocker-proof-pending' (@($probe.reasons) -join ',') 'de redenen: herstart nodig, wat nog niet actief is en het bewijs van de kanarie voor deze opstart dat er nog niet is'
         Assert-True ($probe.checks.rebootDone -eq $false) 'rebootDone onwaar'
 
-        # Na de herstart: de machine is later opgestart en alles is actief.
+        # Na de herstart: de machine is later opgestart en alles is actief; de kanarie bij het opstarten heeft voor deze opstart bewezen dat AppLocker weigert.
         $after = New-RuntimeGoodProviders
         $after['FirstBoot'] = { $pending }.GetNewClosure()
         $after['BootTime'] = { [datetime]::SpecifyKind([datetime]::new(2026, 12, 21, 12, 20, 0), [System.DateTimeKind]::Utc) }
+        $after['EnforcementState'] = { [pscustomobject]@{ schemaVersion = 1; phase = 'boot'; state = 'blocked'; bootTime = '2026-12-21T12:20:00Z'; startedTime = '2026-12-21T12:21:00Z'; time = '2026-12-21T12:22:00Z'; attempts = 1; blockedAfterSeconds = 70; repairedBy = $null; ladder = @(); diagnose = '' } }
         $output = Invoke-Probe -Root $root -Lib $lib -Providers $after
         Assert-ValidProbeJson -Json $output[0] -Message 'na de herstart'
         $probe = $output[0] | ConvertFrom-Json
@@ -255,7 +259,7 @@ Invoke-ImageTest -Name 'Probe: met de echte providers en zonder de andere module
         Assert-True (-not $probe.ready) 'een machine zonder eerste start is niet gereed'
         Assert-True (@($probe.reasons) -contains 'first-boot-incomplete') 'eerste start niet gedaan'
         Assert-True (@($probe.reasons) -contains 'probe-error') 'ontbrekende modules geven probe-error'
-        Assert-Equal 25 @($probe.checks.PSObject.Properties).Count 'alle checks aanwezig'
+        Assert-Equal 27 @($probe.checks.PSObject.Properties).Count 'alle checks aanwezig'
     }
     finally {
         Remove-RuntimeWorkspace -Path $workspace

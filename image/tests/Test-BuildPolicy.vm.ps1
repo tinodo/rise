@@ -655,17 +655,31 @@ $path = Join-Path $OutputDirectory 'RiseShell.exe'
         Assert-Equal 0 $global:LASTEXITCODE ('Install-FirstBoot in plan-modus: ' + (@($taskPlan) -join ' '))
         Assert-True ((@($taskPlan) -join "`n") -match 'Install-FirstBoot\.ps1 \(plan\)') 'het is een plan'
         Assert-True ((@($taskPlan) -join "`n") -match '<Task') 'het plan toont de taak als XML'
+        Assert-Equal 2 ([regex]::Matches((@($taskPlan) -join "`n"), '<Task ').Count) 'het plan toont twee taken als XML (RISE First Boot en RISE Boot Canary)'
+        Assert-True ((@($taskPlan) -join "`n") -match 'Install-BootCanaryTask|-Canary -RecordState -Ladder -Phase boot') 'het plan toont de taak van de kanarie bij het opstarten'
         $registered = New-Object System.Collections.Generic.List[string]
         $providers = @{ Register = { param($Name, $Xml) [void] $registered.Add($Name) }.GetNewClosure() }
         $global:LASTEXITCODE = 0
         $taskApply = @(& $installFirstBoot -Apply -Root $environment.Root -Providers $providers)
         Assert-Equal 0 $global:LASTEXITCODE ('Install-FirstBoot -Apply: ' + (@($taskApply) -join ' '))
-        Assert-Equal 'RISE First Boot' ($registered -join ',') 'de taak RISE First Boot is een keer geregistreerd'
+        Assert-Equal 'RISE First Boot,RISE Boot Canary' ($registered -join ',') 'de taken RISE First Boot en RISE Boot Canary zijn elk een keer geregistreerd, in die volgorde'
         $failing = @{ Register = { param($Name, $Xml) throw 'registratie mislukt (nep)' } }
         $global:LASTEXITCODE = 0
         $taskFail = @(& $installFirstBoot -Apply -Root $environment.Root -Providers $failing)
         Assert-Equal 1 $global:LASTEXITCODE 'een mislukte registratie geeft afsluitcode 1'
         Assert-True ((@($taskFail) -join ' ') -match 'FOUT: firstboot-task') 'met de reden'
+        # Een mislukte registratie van de tweede taak is een eigen reden.
+        $failSecond = @{ Register = { param($Name, $Xml) if ($Name -ceq 'RISE Boot Canary') { throw 'registratie mislukt (nep)' } } }
+        $global:LASTEXITCODE = 0
+        $taskFailSecond = @(& $installFirstBoot -Apply -Root $environment.Root -Providers $failSecond)
+        Assert-Equal 1 $global:LASTEXITCODE 'een mislukte registratie van de tweede taak geeft afsluitcode 1'
+        Assert-True ((@($taskFailSecond) -join ' ') -match 'FOUT: bootcanary-task') 'met een eigen reden'
+        Remove-Item -LiteralPath (Join-Path $environment.Root 'bin\Install-BootCanaryTask.ps1')
+        $global:LASTEXITCODE = 0
+        $registered.Clear()
+        $noCanary = @(& $installFirstBoot -Apply -Root $environment.Root -Providers $providers)
+        Assert-Equal 1 $global:LASTEXITCODE 'zonder Install-BootCanaryTask.ps1 een fout'
+        Assert-Equal 0 $registered.Count 'en er is niets geregistreerd (eerst worden beide scripts gecontroleerd)'
         Remove-Item -LiteralPath (Join-Path $environment.Root 'bin\Install-FirstBootTask.ps1')
         $global:LASTEXITCODE = 0
         $none = @(& $installFirstBoot -Root $environment.Root)
