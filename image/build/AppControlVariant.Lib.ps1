@@ -1,17 +1,19 @@
 Set-StrictMode -Version Latest
 
 # De gehandhaafde variant van mode test (postBuild.appControlVariant): de eerste gehandhaafde ronde testbaar maken zonder volle bouw van ruim 90 minuten. De test-VM heeft de beleidsbestanden van het image
-# (auditversies, C:\RISE\policy) maar niet de bronnen en de generatoren. De pipeline stuurt daarom de generator van de repository (RiseAppControlPolicy.psm1 en block-list.json, in stukken met SHA-256, zoals de
-# overlay van de payload) naar een tijdelijke map op de VM, laat Build-AppControlVariant.ps1 daar twee varianten van de VERBODSBASIS maken met dezelfde beleids-ID als de auditversie (de gehandhaafde variant
-# met een hogere versie, en een auditkopie met een nog hogere versie voor het herstel), en activeert de gehandhaafde variant met CiTool.exe --update-policy (Control-AppControlVariant.ps1, deel activate); de
-# verbodsbasis heeft geen optie 16 en werkt daarom pas na een herstart. Fase 1 doet alleen de verbodsbasis (postBuild.appControlVariant.denyBase enforced, allowList audit): de toegestane lijst weigert
-# zolang platform-signers.json onopgeloste onderdelen heeft en volgt in fase 2.
+# (auditversies, C:\RISE\policy) maar niet de bronnen en de generatoren. De pipeline stuurt daarom de generator van de repository (RiseAppControlPolicy.psm1 plus block-list.json voor de verbodsbasis en
+# platform-signers.json voor de toegestane lijst, in stukken met SHA-256, zoals de overlay van de payload) naar een tijdelijke map op de VM, laat Build-AppControlVariant.ps1 daar per gevraagd beleid twee
+# varianten maken met dezelfde beleids-ID als de auditversie (de gehandhaafde variant met een hogere versie, en een auditkopie met een nog hogere versie voor het herstel), en activeert de gehandhaafde
+# varianten met CiTool.exe --update-policy (Control-AppControlVariant.ps1, deel activate): eerst de verbodsbasis (geen optie 16: werkt pas na een herstart), dan de toegestane lijst (optie 16: werkt direct, dus
+# de VM-agent kan sneuvelen voor het antwoord van die stap terug is). postBuild.appControlVariant.denyBase en .allowList zeggen welke gehandhaafd worden (deny, allow of both). De toegestane lijst wordt
+# gebouwd met de RISE-bestanden die op de test-VM staan (op hash) en MET de platformonderdelen zonder vastgestelde ondertekenaar (platform-signers.json is 'niet vastgesteld'): de proef is juist om te zien wat
+# een gehandhaafde lijst blokkeert; de post-mortem toont het per uitgever en per map.
 #
 # De HERSTELKNOP: voor de activering registreert Build-AppControlVariant.ps1 een eenmalige taak als SYSTEM op een vast tijdstip (standaard 60 minuten later, postBuild.appControlVariant.recoveryMinutes) die niets
-# anders doet dan CiTool.exe --update-policy met de auditkopie en daarna shutdown /r: twee native programma's, geen script, dus geen probleem met Constrained Language Mode. Een gehandhaafde verbodsbasis kan de
-# VM-agent breken (dan is de VM niet meer te lezen); de knop zet het beleid terug en herstart, en de bewaker van de VM (SafetyNet.Lib.ps1, Set-VmGuardVariant) wacht tot dat tijdstip plus de herstart in plaats van
-# na 10 minuten op te geven. Komt de agent terug, dan leest de pipeline een POST-MORTEM (gebeurtenissen 3077 en 3089 van het gehandhaafde venster) en meldt 'de gehandhaafde ronde brak de VM-agent: dit werd
-# geblokkeerd: ...'. Slaagt de gehandhaafde ronde, dan haalt de pipeline de taak weg na de eindstand.
+# anders doet dan CiTool.exe --update-policy met de auditkopie van elk gehandhaafd beleid en daarna shutdown /r: native programma's, geen script, dus geen probleem met Constrained Language Mode. Een gehandhaafd
+# beleid kan de VM-agent breken (dan is de VM niet meer te lezen); de knop zet het beleid terug en herstart, en de bewaker van de VM (SafetyNet.Lib.ps1, Set-VmGuardVariant) wacht tot dat tijdstip plus de
+# herstart in plaats van na 10 minuten op te geven. Komt de agent terug, dan leest de pipeline een POST-MORTEM (gebeurtenissen 3077 en 3089 van het gehandhaafde venster) en meldt 'de gehandhaafde ronde brak
+# de VM-agent: dit werd geblokkeerd: ...'. Slaagt de gehandhaafde ronde, dan haalt de pipeline de taak weg na de eindstand.
 #
 # Wat draait waar: voor de activering (FullLanguage): de bouwstap. Na de activering draait Run Command naar verwachting in Constrained Language Mode (NIET gemeten): Control-AppControlVariant.ps1, de probe
 # en de lezers zijn daarvoor geschreven; de kanarie en de aanvalstest hebben FullLanguage nodig en melden dan 'launcher-unavailable' (dat is een meting, geen fout van de pipeline).
@@ -21,7 +23,9 @@ $script:VariantTaskName = 'RISE-Variant-Recovery'
 $script:VariantBuildScriptName = 'Build-AppControlVariant.ps1'
 $script:VariantControlScriptName = 'Control-AppControlVariant.ps1'
 $script:VariantRoot = 'C:\Windows\Temp\rise-variant'
-$script:VariantSourceFiles = @('RiseAppControlPolicy.psm1', 'block-list.json')
+# De bronbestanden: de generator zelf en per beleid het bestand dat die gebruikt (de verbodslijst, de ondertekenaars van de platformonderdelen).
+$script:VariantModuleFile = 'RiseAppControlPolicy.psm1'
+$script:VariantRoleFile = [ordered]@{ deny = 'block-list.json'; allow = 'platform-signers.json' }
 $script:VariantDefaultRecoveryMinutes = 60
 $script:VariantMinimumRecoveryMinutes = 20
 $script:VariantMaximumRecoveryMinutes = 90
@@ -33,8 +37,22 @@ $script:VariantAgentPollSeconds = 30
 $script:VariantAfterRestartSeconds = 45
 $script:VariantControlTimeoutSeconds = 300
 $script:VariantMaxLostSeconds = 600
-$script:VariantBanner = 'experiment: de verbodsbasis is op de test-VM gehandhaafd met een variant van het beleid uit de repository; dit bewijst dat beleid, NIET het image; de test telt nooit als geslaagd'
 $script:VariantPackageChunkChars = 20000
+
+# De waarschuwing die in de samenvatting en in het probleem van de test staat; zegt welk beleid is gehandhaafd (deny, allow of both).
+function Get-VariantBanner {
+    [CmdletBinding()]
+    param(
+        [string] $Policies = 'deny'
+    )
+
+    $what = switch ($Policies) {
+        'allow' { 'de toegestane lijst' }
+        'both' { 'de verbodsbasis en de toegestane lijst' }
+        default { 'de verbodsbasis' }
+    }
+    return "experiment: $what is op de test-VM gehandhaafd met een variant van het beleid uit de repository; dit bewijst dat beleid, NIET het image; de test telt nooit als geslaagd"
+}
 
 function Test-AppControlVariantRequested {
     [CmdletBinding()]
@@ -49,20 +67,76 @@ function Test-AppControlVariantRequested {
     return ((Get-OptionalProperty -InputObject $variant -Name 'Active' -Default $false) -eq $true)
 }
 
-# De staat van de variant voor een test-VM. De cyclus maakt hem voor de start, zodat wat al gebeurd is bewaard blijft als een stap een fout gooit.
+# Welke beleidsregels de variant op deze test-VM echt vervangt: wat de configuratie vraagt (enforced) en wat het image nog in audit heeft. Een beleid dat het image al gehandhaafd heeft, heeft geen auditversie
+# om te vervangen. Geeft Policies (deny, allow, both of leeg) en Warnings (waarom iets is overgeslagen).
+function Get-AppControlVariantPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Settings,
+
+        [Parameter(Mandatory)]
+        [object] $AppControl
+    )
+
+    $variant = Get-OptionalProperty -InputObject $Settings -Name 'AppControlVariant' -Default $null
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    if ([string] $AppControl.Mode -ne 'audit') {
+        $warnings.Add('postBuild.appControlVariant staat aan, maar de variant vervangt de auditversie van het image en werkt alleen als appControl.mode audit is; de variant is overgeslagen.')
+        return [pscustomobject]@{ Policies = ''; Warnings = @($warnings) }
+    }
+    $wantDeny = ([string] (Get-OptionalProperty -InputObject $variant -Name 'DenyBase' -Default 'audit') -ceq 'enforced')
+    $wantAllow = ([string] (Get-OptionalProperty -InputObject $variant -Name 'AllowList' -Default 'audit') -ceq 'enforced')
+    $deny = $wantDeny
+    $allow = $wantAllow
+    if ($wantDeny -and [string] $AppControl.DenyBase -ceq 'enforced') {
+        $deny = $false
+        $warnings.Add('postBuild.appControlVariant.denyBase staat aan, maar de verbodsbasis van het image is al gehandhaafd (appControl.denyBase is enforced): er is geen auditversie om te vervangen; die beleidsregel van de variant is overgeslagen.')
+    }
+    if ($wantAllow -and [string] $AppControl.AllowList -ceq 'enforced') {
+        $allow = $false
+        $warnings.Add('postBuild.appControlVariant.allowList staat aan, maar de toegestane lijst van het image is al gehandhaafd (appControl.allowList is enforced): er is geen auditversie om te vervangen; die beleidsregel van de variant is overgeslagen.')
+    }
+    $policies = ''
+    if ($deny -and $allow) { $policies = 'both' } elseif ($deny) { $policies = 'deny' } elseif ($allow) { $policies = 'allow' }
+    if (-not $policies) { $warnings.Add('Er blijft geen beleidsregel over voor de variant; de variant is overgeslagen.') }
+    return [pscustomobject]@{ Policies = $policies; Warnings = @($warnings) }
+}
+
+# De rollen (deny, allow) van een waarde als deny, allow of both, in de volgorde van de activering: de verbodsbasis eerst, de toegestane lijst (die direct werkt) als laatste.
+function Get-VariantRole {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Policies
+    )
+
+    switch ($Policies) {
+        'both' { return @('deny', 'allow') }
+        'allow' { return @('allow') }
+        default { return @('deny') }
+    }
+}
+
+# De staat van de variant voor een test-VM. De cyclus maakt hem voor de start, zodat wat al gebeurd is bewaard blijft als een stap een fout gooit. Policies zegt welke beleidsregels de
+# variant echt vervangt (deny, allow of both; zie Get-AppControlVariantPlan), standaard wat de configuratie vraagt.
 function New-AppControlVariantState {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [object] $Settings
+        [object] $Settings,
+
+        [string] $Policies = ''
     )
 
     $variant = Get-OptionalProperty -InputObject $Settings -Name 'AppControlVariant' -Default $null
     $minutes = [int] (Get-OptionalProperty -InputObject $variant -Name 'RecoveryMinutes' -Default $script:VariantDefaultRecoveryMinutes)
+    if (-not $Policies) { $Policies = [string] (Get-OptionalProperty -InputObject $variant -Name 'Policies' -Default 'deny') }
     return [pscustomobject]@{
         Requested = $true
         DenyBase = [string] (Get-OptionalProperty -InputObject $variant -Name 'DenyBase' -Default 'audit')
         AllowList = [string] (Get-OptionalProperty -InputObject $variant -Name 'AllowList' -Default 'audit')
+        Policies = $Policies
         RecoveryMinutes = $minutes
         Outcome = 'niet-gestart'
         Phase = ''
@@ -75,6 +149,7 @@ function New-AppControlVariantState {
         Before = $null
         After = $null
         Activation = $null
+        Activations = [System.Collections.Generic.List[object]]::new()
         RecoveryUtc = $null
         GraceUntilUtc = $null
         ActivatedUtc = $null
@@ -116,12 +191,15 @@ function Add-VariantTime {
 
 # --- Het pakket met de bronnen ---
 
-# Het pakket: RiseAppControlPolicy.psm1 en block-list.json uit image\policy\appcontrol, elk naar LF, gzip en base64 ('naam|sha256|bytes|base64', met ~ ertussen) in stukken. BlockNames zijn de namen uit de verbodslijst.
+# Het pakket: RiseAppControlPolicy.psm1 en per gevraagd beleid zijn bestand (block-list.json voor de verbodsbasis, platform-signers.json voor de toegestane lijst) uit image\policy\appcontrol, elk naar LF, gzip en
+# base64 ('naam|sha256|bytes|base64', met ~ ertussen) in stukken. BlockNames zijn de namen uit de verbodslijst (alleen als de verbodsbasis erbij zit).
 function New-AppControlVariantPackage {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
         [string] $RepositoryRoot,
+
+        [string] $Policies = 'deny',
 
         [int] $ChunkChars = $script:VariantPackageChunkChars
     )
@@ -130,7 +208,9 @@ function New-AppControlVariantPackage {
     $lines = [System.Collections.Generic.List[string]]::new()
     $files = [System.Collections.Generic.List[object]]::new()
     $blockNames = @()
-    foreach ($name in $script:VariantSourceFiles) {
+    $names = @($script:VariantModuleFile)
+    foreach ($role in @(Get-VariantRole -Policies $Policies)) { $names += [string] $script:VariantRoleFile[$role] }
+    foreach ($name in $names) {
         $path = Join-Path $folder $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Het bronbestand $name van de variant bestaat niet in de checkout (image/policy/appcontrol)."
@@ -318,7 +398,7 @@ function Get-VariantState {
 
 # --- Bouwen, activeren, weghalen en lezen ---
 
-# De stukken naar de VM en dan de bouwstap. Gooit niet: Ok en Detail zeggen hoe het ging; Json heeft de versies, de controlesommen en het tijdstip van de herstelknop.
+# De stukken naar de VM en dan de bouwstap. Gooit niet: Ok en Detail zeggen hoe het ging; Json heeft per beleid (deny, allow) de versies, de controlesommen en het tijdstip van de herstelknop.
 function Invoke-VariantBuild {
     [CmdletBinding()]
     param(
@@ -329,7 +409,9 @@ function Invoke-VariantBuild {
         [object] $Package,
 
         [Parameter(Mandatory)]
-        [int] $Minutes
+        [int] $Minutes,
+
+        [string] $Policies = 'deny'
     )
 
     $staging = "$($script:VariantRoot)\chunks"
@@ -339,20 +421,71 @@ function Invoke-VariantBuild {
             return [pscustomobject]@{ Ok = $false; Reason = 'chunk'; Detail = "stuk $index van $(@($Package.Chunks).Count): $($sent.Detail)"; Json = $null; Lines = @() }
         }
     }
-    $variable = [ordered]@{ RiseVariantChunks = [int] @($Package.Chunks).Count; RiseVariantLength = [int] $Package.Length; RiseVariantSha256 = [string] $Package.Sha256; RiseVariantMinutes = $Minutes }
+    $variable = [ordered]@{ RiseVariantChunks = [int] @($Package.Chunks).Count; RiseVariantLength = [int] $Package.Length; RiseVariantSha256 = [string] $Package.Sha256; RiseVariantPolicies = $Policies; RiseVariantMinutes = $Minutes }
     $run = Invoke-VariantScript -Session $Session -Name $script:VariantBuildScriptName -Variable $variable -Marker 'RISE-VARIANT' -Description 'variant: de varianten bouwen en de herstelknop plaatsen' -TimeoutSeconds 900
     $reason = ''
     if ($null -ne $run.Json) { $reason = [string] (Get-OptionalProperty -InputObject $run.Json -Name 'reason' -Default '') }
     if (-not $run.Ok) {
         return [pscustomobject]@{ Ok = $false; Reason = $(if ($reason) { $reason } else { 'run-command' }); Detail = $run.Detail; Json = $run.Json; Lines = @($run.Lines) }
     }
-    $cip = [string] (Get-OptionalProperty -InputObject $run.Json -Name 'cip' -Default '')
-    if ($cip -notmatch '^\{[0-9A-Fa-f-]{36}\}\.cip$' -or [string] (Get-OptionalProperty -InputObject $run.Json -Name 'enforcedSha' -Default '') -notmatch '^[0-9a-f]{64}$') {
-        return [pscustomobject]@{ Ok = $false; Reason = 'result'; Detail = 'de resultaatregel van de bouwstap mist de naam of de controlesom van het beleidsbestand'; Json = $run.Json; Lines = @($run.Lines) }
+    # Elk beleid dat de bouwstap meldt (de rol zonder auditversie die al gehandhaafd was, ontbreekt) heeft een naam van het beleidsbestand en een controlesom.
+    $built = @(Get-VariantBuiltRole -Build ([pscustomobject]@{ Json = $run.Json }))
+    if ($built.Count -eq 0) {
+        return [pscustomobject]@{ Ok = $false; Reason = 'result'; Detail = 'de resultaatregel van de bouwstap noemt geen enkel beleid'; Json = $run.Json; Lines = @($run.Lines) }
+    }
+    foreach ($role in $built) {
+        $entry = Get-OptionalProperty -InputObject $run.Json -Name $role -Default $null
+        $cip = [string] (Get-OptionalProperty -InputObject $entry -Name 'cip' -Default '')
+        if ($cip -notmatch '^\{[0-9A-Fa-f-]{36}\}\.cip$' -or [string] (Get-OptionalProperty -InputObject $entry -Name 'enforcedSha' -Default '') -notmatch '^[0-9a-f]{64}$') {
+            return [pscustomobject]@{ Ok = $false; Reason = 'result'; Detail = "de resultaatregel van de bouwstap mist de naam of de controlesom van het beleidsbestand ($role)"; Json = $run.Json; Lines = @($run.Lines) }
+        }
     }
     return [pscustomobject]@{ Ok = $true; Reason = ''; Detail = ''; Json = $run.Json; Lines = @($run.Lines) }
 }
 
+# De rollen (deny, allow) waarvoor de bouwstap een gehandhaafde variant en een herstelvariant maakte, in de volgorde van de activering.
+function Get-VariantBuiltRole {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Build
+    )
+
+    if ($null -eq $Build) { return @() }
+    $json = Get-OptionalProperty -InputObject $Build -Name 'Json' -Default $null
+    if ($null -eq $json) { return @() }
+    $roles = [System.Collections.Generic.List[string]]::new()
+    foreach ($role in @('deny', 'allow')) {
+        if ($null -ne (Get-OptionalProperty -InputObject $json -Name $role -Default $null)) { $roles.Add($role) }
+    }
+    return @($roles)
+}
+
+# Een veld van een beleid (deny of allow) uit de resultaatregel van de bouwstap, of de standaardwaarde.
+function Get-VariantBuildField {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Build,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('deny', 'allow')]
+        [string] $Role,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [object] $Default = ''
+    )
+
+    if ($null -eq $Build) { return $Default }
+    $json = Get-OptionalProperty -InputObject $Build -Name 'Json' -Default $null
+    $entry = Get-OptionalProperty -InputObject $json -Name $Role -Default $null
+    return (Get-OptionalProperty -InputObject $entry -Name $Name -Default $Default)
+}
+
+# Activeert de gehandhaafde variant van een beleid met CiTool.exe --update-policy (deel activate van het controlescript). Ok is onwaar als het script niet antwoordde of CiTool faalde; Reached zegt of de VM antwoordde:
+# een antwoord dat zoek is (Reached onwaar) is onzeker, want de toegestane lijst werkt direct en kan de VM-agent breken voor het antwoord terug is.
 function Invoke-VariantActivate {
     [CmdletBinding()]
     param(
@@ -360,12 +493,15 @@ function Invoke-VariantActivate {
         [object] $Session,
 
         [Parameter(Mandatory)]
-        [object] $Build
+        [object] $Build,
+
+        [ValidateSet('deny', 'allow')]
+        [string] $Role = 'deny'
     )
 
-    $cip = [string] $Build.Json.cip
+    $cip = [string] (Get-VariantBuildField -Build $Build -Role $Role -Name 'cip')
     $path = "$($script:VariantRoot)\enforced\$cip"
-    return (Invoke-VariantControl -Session $Session -Part 'activate' -Extra ([ordered]@{ RiseVariantCip = $path; RiseVariantCipSha = [string] $Build.Json.enforcedSha }))
+    return (Invoke-VariantControl -Session $Session -Part 'activate' -Extra ([ordered]@{ RiseVariantCip = $path; RiseVariantCipSha = [string] (Get-VariantBuildField -Build $Build -Role $Role -Name 'enforcedSha') }))
 }
 
 function Get-VariantTask {
@@ -428,10 +564,13 @@ function Read-VariantWindow {
     $run = Invoke-VariantControl -Session $Session -Part 'window' -Extra ([ordered]@{ RiseVariantSince = $stamp })
     $json = $run.Json
     $blocks = [System.Collections.Generic.List[object]]::new()
+    $publishers = [System.Collections.Generic.List[object]]::new()
+    $folders = [System.Collections.Generic.List[object]]::new()
     foreach ($line in @($run.Lines)) {
         $match = [regex]::Match($line, '^BLOK (?<count>[0-9]+)x (?<leaf>[^|]+?) \| pad (?<path>[^|]*?) \| proces (?<process>[^|]*?) \| uitgever (?<publisher>[^|]*?) \| niveau (?<level>[^|]*?) \| beleid (?<policy>.*)$')
         if ($match.Success) {
             $leaf = $match.Groups['leaf'].Value.Trim()
+            $policy = $match.Groups['policy'].Value.Trim()
             $blocks.Add([pscustomobject]@{
                     Count = [int] $match.Groups['count'].Value
                     Leaf = $leaf
@@ -439,9 +578,21 @@ function Read-VariantWindow {
                     Process = $match.Groups['process'].Value.Trim()
                     Publisher = $match.Groups['publisher'].Value.Trim()
                     Level = $match.Groups['level'].Value.Trim()
-                    Policy = $match.Groups['policy'].Value.Trim()
+                    Policy = $policy
+                    Role = $(if ($policy -match 'Deny') { 'deny' } elseif ($policy -match 'Allow') { 'allow' } else { '' })
                     InBlockList = (@($BlockNames) -contains $leaf.ToLowerInvariant())
                 })
+            continue
+        }
+        $match = [regex]::Match($line, '^(?<kind>UITGEVER|MAP) (?<name>.+?) \| (?<files>[0-9]+) bestanden, (?<blocks>[0-9]+)x \| bijv\. (?<examples>.*)$')
+        if ($match.Success) {
+            $row = [pscustomobject]@{
+                Name = $match.Groups['name'].Value.Trim()
+                Files = [int] $match.Groups['files'].Value
+                Blocks = [int] $match.Groups['blocks'].Value
+                Examples = $match.Groups['examples'].Value.Trim()
+            }
+            if ($match.Groups['kind'].Value -eq 'UITGEVER') { $publishers.Add($row) } else { $folders.Add($row) }
         }
     }
     return [pscustomobject]@{
@@ -450,12 +601,18 @@ function Read-VariantWindow {
         Detail = $run.Detail
         Since = $Since
         Blocks = [int] (Get-OptionalProperty -InputObject $json -Name 'blocks' -Default 0)
+        DenyBlocks = [int] (Get-OptionalProperty -InputObject $json -Name 'denyBlocks' -Default 0)
+        AllowBlocks = [int] (Get-OptionalProperty -InputObject $json -Name 'allowBlocks' -Default 0)
         Distinct = [int] (Get-OptionalProperty -InputObject $json -Name 'distinct' -Default 0)
         Read = [int] (Get-OptionalProperty -InputObject $json -Name 'read' -Default 0)
+        PublisherCount = [int] (Get-OptionalProperty -InputObject $json -Name 'publishers' -Default 0)
+        FolderCount = [int] (Get-OptionalProperty -InputObject $json -Name 'folders' -Default 0)
         Capped = ([string] (Get-OptionalProperty -InputObject $json -Name 'capped' -Default '') -eq 'true')
         First = [string] (Get-OptionalProperty -InputObject $json -Name 'first' -Default '')
         Last = [string] (Get-OptionalProperty -InputObject $json -Name 'last' -Default '')
         Items = @($blocks)
+        Publishers = @($publishers)
+        Folders = @($folders)
     }
 }
 
@@ -503,8 +660,55 @@ function Wait-VariantAgentBack {
     }
 }
 
-# Wat de staat na de herstart zegt over de variant: enforced (de gehandhaafde versie is geladen en staat niet in audit), fired (de herstelversie is geladen: de herstelknop ging af), loaded-not-enforced (de gehandhaafde
-# versie is er maar niet actief of in audit) of unchanged (nog de versie van het image).
+# De staat van een beleid (deny of allow) uit een staat van de VM: versie, of het geladen is en of de auditoptie erin staat.
+function Get-VariantRoleReading {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Read,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('deny', 'allow')]
+        [string] $Role
+    )
+
+    $prefix = $(if ($Role -eq 'deny') { 'Deny' } else { 'Allow' })
+    return [pscustomobject]@{
+        Version = [string] (Get-OptionalProperty -InputObject $Read -Name "${prefix}Version" -Default '')
+        Active = [string] (Get-OptionalProperty -InputObject $Read -Name "${prefix}Active" -Default '')
+        Audit = (Get-OptionalProperty -InputObject $Read -Name "${prefix}Audit" -Default $null)
+    }
+}
+
+# Wat de staat na de herstart zegt over een beleid van de variant: enforced (de gehandhaafde versie is geladen en staat niet in audit), fired (de herstelversie is geladen: de herstelknop ging af),
+# loaded-not-enforced (de gehandhaafde versie is er maar niet actief of in audit), unchanged (nog de versie van het image) of unknown.
+function Get-VariantRoleClassification {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Read,
+
+        [Parameter(Mandatory)]
+        [object] $Build,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('deny', 'allow')]
+        [string] $Role
+    )
+
+    if ($null -eq $Read -or -not $Read.Ok) { return 'unknown' }
+    $reading = Get-VariantRoleReading -Read $Read -Role $Role
+    if ([string]::IsNullOrEmpty($reading.Version)) { return 'unknown' }
+    if ($reading.Version -eq [string] (Get-VariantBuildField -Build $Build -Role $Role -Name 'recoveryVersion')) { return 'fired' }
+    if ($reading.Version -eq [string] (Get-VariantBuildField -Build $Build -Role $Role -Name 'enforcedVersion')) {
+        if ($reading.Audit -eq $false -and $reading.Active -eq 'True') { return 'enforced' }
+        return 'loaded-not-enforced'
+    }
+    return 'unchanged'
+}
+
+# Wat de staat na de herstart zegt over de variant als geheel: enforced (elk gevraagd beleid is gehandhaafd), fired (een beleid heeft weer de herstelversie: de herstelknop ging af), loaded-not-enforced (een beleid is
+# geladen maar niet gehandhaafd, of maar een deel is gehandhaafd), unchanged (nog de versies van het image) of unknown (een beleid is niet te lezen).
 function Get-VariantClassification {
     [CmdletBinding()]
     param(
@@ -515,18 +719,67 @@ function Get-VariantClassification {
         [object] $Build
     )
 
-    if ($null -eq $Read -or -not $Read.Ok -or [string]::IsNullOrEmpty([string] $Read.DenyVersion)) { return 'unknown' }
-    $enforcedVersion = [string] $Build.Json.enforcedVersion
-    $recoveryVersion = [string] $Build.Json.recoveryVersion
-    if ($Read.DenyVersion -eq $recoveryVersion) { return 'fired' }
-    if ($Read.DenyVersion -eq $enforcedVersion) {
-        if ($Read.DenyAudit -eq $false -and $Read.DenyActive -eq 'True') { return 'enforced' }
-        return 'loaded-not-enforced'
-    }
-    return 'unchanged'
+    $roles = @(Get-VariantBuiltRole -Build $Build)
+    if ($roles.Count -eq 0) { return 'unknown' }
+    $each = @($roles | ForEach-Object { Get-VariantRoleClassification -Read $Read -Build $Build -Role $_ })
+    if ($each -contains 'unknown') { return 'unknown' }
+    if ($each -contains 'fired') { return 'fired' }
+    if (@($each | Where-Object { $_ -ne 'enforced' }).Count -eq 0) { return 'enforced' }
+    if (@($each | Where-Object { $_ -ne 'unchanged' }).Count -eq 0) { return 'unchanged' }
+    return 'loaded-not-enforced'
 }
 
-# De tekst voor de melding bij een herstelknop die afging: de belangrijkste blokkades uit het venster.
+# De staat van elk beleid van de variant in een zin, voor de meldingen: 'verbodsbasis versie 1.0.0.1, geladen True, audit False; toegestane lijst ...'.
+function Get-VariantReadingText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Read,
+
+        [Parameter(Mandatory)]
+        [object] $Build
+    )
+
+    $names = @{ deny = 'verbodsbasis'; allow = 'toegestane lijst' }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($role in @(Get-VariantBuiltRole -Build $Build)) {
+        $reading = Get-VariantRoleReading -Read $Read -Role $role
+        $parts.Add("$($names[$role]) versie $(if ($reading.Version) { $reading.Version } else { 'onbekend' }), geladen $(if ($reading.Active) { $reading.Active } else { 'onbekend' }), audit $(if ($null -ne $reading.Audit) { $reading.Audit } else { 'onbekend' }) ($(Get-VariantRoleClassification -Read $Read -Build $Build -Role $role))")
+    }
+    return ($parts -join '; ')
+}
+
+# De staat van de beleidsregels van de variant in woorden voor de melding bij het herstel: 'fired' noemt per beleid dat weer de herstelversie heeft ('de verbodsbasis heeft weer de herstelversie 1.0.0.2 (auditkopie)'),
+# 'variant' noemt per beleid dat nog de versie van de variant heeft. Een beleid dat niet te lezen is, staat erbij.
+function Get-VariantStateEvidence {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Read,
+
+        [Parameter(Mandatory)]
+        [object] $Build,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('fired', 'variant')]
+        [string] $Kind
+    )
+
+    $names = @{ deny = 'de verbodsbasis'; allow = 'de toegestane lijst' }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($role in @(Get-VariantBuiltRole -Build $Build)) {
+        $class = Get-VariantRoleClassification -Read $Read -Build $Build -Role $role
+        if ($Kind -eq 'fired' -and $class -eq 'fired') {
+            $parts.Add("$($names[$role]) heeft weer de herstelversie $(Get-VariantBuildField -Build $Build -Role $role -Name 'recoveryVersion') (auditkopie)")
+        }
+        elseif ($Kind -eq 'variant' -and $class -in 'enforced', 'loaded-not-enforced') {
+            $parts.Add("$($names[$role]) heeft nog de versie van de variant ($(Get-VariantBuildField -Build $Build -Role $role -Name 'enforcedVersion'))")
+        }
+    }
+    return ($parts -join ' en ')
+}
+
+# De tekst voor de melding bij een herstelknop die afging: de belangrijkste blokkades uit het venster, en bij veel bestanden (een gehandhaafde toegestane lijst) ook per uitgever.
 function Get-VariantBlockedText {
     [CmdletBinding()]
     param(
@@ -540,7 +793,12 @@ function Get-VariantBlockedText {
     $items = @($Window.Items)
     if ($items.Count -eq 0) { return "geen enkele gebeurtenis 3077 in het venster ($($Window.Read) gebeurtenissen gelezen)" }
     $shown = @($items | Select-Object -First $Maximum | ForEach-Object { "$($_.Leaf) ($($_.Count)x$(if ($_.Publisher -and $_.Publisher -ne '-') { ", uitgever $($_.Publisher)" } else { ', uitgever niet gemeld' }))" })
-    return "$($shown -join '; ')$(if ($items.Count -gt $shown.Count) { "; nog $($items.Count - $shown.Count) bestanden" } else { '' })"
+    $text = "$($shown -join '; ')$(if ($items.Count -gt $shown.Count) { "; nog $($items.Count - $shown.Count) bestanden" } else { '' })"
+    $publishers = @(Get-OptionalProperty -InputObject $Window -Name 'Publishers' -Default @())
+    if ($publishers.Count -gt 0) {
+        $text += "; per uitgever: $((@($publishers | Select-Object -First 4 | ForEach-Object { "$($_.Name) ($($_.Files) bestanden)" })) -join ', ')"
+    }
+    return $text
 }
 
 # De post-mortem als de herstelknop afging: de gebeurtenissen van het gehandhaafde venster en de staat van de taak. De VM antwoordt weer (de knop herstelde het beleid en herstartte).
@@ -560,7 +818,7 @@ function Invoke-VariantPostMortem {
     $State.Task = Get-VariantTask -Session $Session
 }
 
-# Leest of de herstelknop afging (de taak en de versie van de verbodsbasis) en zet Fired en FiredEvidence. Leest ook de staat van de VM.
+# Leest of de herstelknop afging (de taak en de versies van de beleidsregels) en zet Fired en FiredEvidence. Leest ook de staat van de VM.
 function Update-VariantFired {
     [CmdletBinding()]
     param(
@@ -580,11 +838,11 @@ function Update-VariantFired {
     $fired = $null
     if ($classified -eq 'fired') {
         $fired = $true
-        $evidence.Add("de verbodsbasis heeft weer de herstelversie $($State.Build.Json.recoveryVersion) (auditkopie)")
+        $evidence.Add((Get-VariantStateEvidence -Read $(if ($read.Ok) { $read } else { $null }) -Build $State.Build -Kind 'fired'))
     }
     elseif ($classified -in 'enforced', 'loaded-not-enforced') {
         $fired = $false
-        $evidence.Add("de verbodsbasis heeft nog de versie van de variant ($($State.Build.Json.enforcedVersion))")
+        $evidence.Add((Get-VariantStateEvidence -Read $(if ($read.Ok) { $read } else { $null }) -Build $State.Build -Kind 'variant'))
     }
     if ($task.Ok -and $task.Ran -eq $true) {
         $fired = $true
@@ -681,7 +939,7 @@ function Invoke-AppControlVariantStart {
         }
         $State.Phase = 'pakket'
         try {
-            $package = New-AppControlVariantPackage -RepositoryRoot ([string] $Context.RepositoryRoot)
+            $package = New-AppControlVariantPackage -RepositoryRoot ([string] $Context.RepositoryRoot) -Policies $State.Policies
         }
         catch {
             $State.Outcome = 'pakket-mislukt'
@@ -692,13 +950,16 @@ function Invoke-AppControlVariantStart {
         $State.BlockNames = @($package.BlockNames)
 
         $State.Phase = 'bouwen'
-        $build = Invoke-VariantBuild -Session $Session -Package $package -Minutes $State.RecoveryMinutes
+        $build = Invoke-VariantBuild -Session $Session -Package $package -Minutes $State.RecoveryMinutes -Policies $State.Policies
         $State.Build = $build
         if (-not $build.Ok) {
             $State.Outcome = 'bouwen-mislukt'
             $notes.Add("de varianten zijn niet gebouwd en er is niets geactiveerd: $($build.Detail)")
             return
         }
+        $roles = @(Get-VariantBuiltRole -Build $build)
+        $skippedByBuild = [string] (Get-OptionalProperty -InputObject $build.Json -Name 'skipped' -Default '')
+        if ($skippedByBuild) { $notes.Add("de bouwstap sloeg een beleid over dat op de VM al gehandhaafd was ($skippedByBuild)") }
         $builtUtc = & $clock
         Add-VariantTime -State $State -Name 'gebouwd, herstelknop geplaatst' -Utc $builtUtc
         $nowVm = ConvertTo-LayersUtc -Text ([string] $build.Json.nowUtc)
@@ -714,28 +975,40 @@ function Invoke-AppControlVariantStart {
         $State.Phase = 'voor'
         $before = Get-VariantState -Session $Session
         $State.Before = $before
-        if (-not $before.Ok -or [string]::IsNullOrEmpty([string] $before.DenyVersion)) {
+        $unreadable = @($roles | Where-Object { [string]::IsNullOrEmpty((Get-VariantRoleReading -Read $before -Role $_).Version) })
+        if (-not $before.Ok -or $unreadable.Count -gt 0) {
             $State.Outcome = 'staat-onleesbaar'
-            $notes.Add("de staat van de VM voor de activering is niet te lezen$(if ($before.Detail) { ": $($before.Detail)" } else { ' (CiTool gaf geen verbodsbasis van RISE)' }); er is niets geactiveerd en de herstelknop wordt weggehaald")
+            $notes.Add("de staat van de VM voor de activering is niet te lezen$(if ($before.Detail) { ": $($before.Detail)" } elseif ($unreadable.Count -gt 0) { " (CiTool gaf geen beleid van RISE voor: $($unreadable -join ', '))" } else { '' }); er is niets geactiveerd en de herstelknop wordt weggehaald")
             [void] (Remove-VariantTask -Session $Session)
             Stop-VariantGuard -Guard $Guard
             return
         }
         $State.BootBeforeUtc = $before.Boot
 
+        # Eerst de verbodsbasis (werkt pas na de herstart), dan de toegestane lijst (optie 16: werkt direct, dus de VM-agent kan sneuvelen voor het antwoord terug is). Een antwoord dat zoek is (de VM
+        # antwoordt niet) is onzeker, geen mislukking: de herstelknop staat er, dus de pipeline herstart en leest daarna wat er echt staat. Een antwoord met een fout van CiTool is wel een mislukking.
         $State.Phase = 'activeren'
-        $activation = Invoke-VariantActivate -Session $Session -Build $build
-        $State.Activation = $activation
-        if (-not $activation.Ok) {
+        $names = @{ deny = 'verbodsbasis'; allow = 'toegestane lijst' }
+        $uncertain = [System.Collections.Generic.List[string]]::new()
+        foreach ($role in $roles) {
+            $activation = Invoke-VariantActivate -Session $Session -Build $build -Role $role
+            $State.Activation = $activation
+            $State.Activations.Add([pscustomobject]@{ Role = $role; Ok = $activation.Ok; Reached = $activation.Reached; Detail = $activation.Detail; Lines = @($activation.Lines) })
+            if ($activation.Ok) { continue }
+            if (-not $activation.Reached) {
+                $uncertain.Add($role)
+                $notes.Add("het antwoord van de activering van de $($names[$role]) is niet binnengekomen ($($activation.Detail)): of CiTool het beleid zette is onzeker; de pipeline herstart en leest daarna wat er staat, met de herstelknop als vangnet")
+                continue
+            }
             $State.Outcome = 'activeren-mislukt'
-            $notes.Add("CiTool activeerde de gehandhaafde variant niet: $($activation.Detail)$(if (@($activation.Lines).Count -gt 0) { '; ' + (@($activation.Lines) | Select-Object -First 3) -join ' | ' })")
+            $notes.Add("CiTool activeerde de gehandhaafde variant niet ($($names[$role])): $($activation.Detail)$(if (@($activation.Lines).Count -gt 0) { '; ' + (@($activation.Lines) | Select-Object -First 3) -join ' | ' })")
             [void] (Remove-VariantTask -Session $Session)
             Stop-VariantGuard -Guard $Guard
             return
         }
         $State.ActivatedUtc = & $clock
         Add-VariantTime -State $State -Name 'geactiveerd (CiTool --update-policy)' -Utc $State.ActivatedUtc
-        Write-SafeLine "De gehandhaafde variant (verbodsbasis) is op de test-VM geactiveerd; de herstelknop gaat af om $(Format-UtcStamp -Time $State.RecoveryUtc) (venster tot $(Format-UtcStamp -Time $State.GraceUntilUtc))."
+        Write-SafeLine "De gehandhaafde variant ($(@($roles | ForEach-Object { $names[$_] }) -join ' en ')) is op de test-VM geactiveerd$(if ($uncertain.Count -gt 0) { ' (het antwoord van een stap is onzeker)' } else { '' }); de herstelknop gaat af om $(Format-UtcStamp -Time $State.RecoveryUtc) (venster tot $(Format-UtcStamp -Time $State.GraceUntilUtc))."
 
         $State.Phase = 'herstart'
         $restart = Restart-AzTestVm -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName
@@ -775,7 +1048,7 @@ function Invoke-AppControlVariantStart {
             $State.Fired = $true
             $State.Outcome = 'herstelknop-afgegaan'
             $State.AgentLost = $true
-            $State.FiredEvidence = "de verbodsbasis heeft weer de herstelversie $($build.Json.recoveryVersion) (auditkopie)"
+            $State.FiredEvidence = (Get-VariantStateEvidence -Read $wait.State -Build $build -Kind 'fired')
             Invoke-VariantPostMortem -Session $Session -State $State
             $notes.Add($(if ($null -ne $State.Window) { "de gehandhaafde ronde brak de VM-agent: dit werd geblokkeerd: $(Get-VariantBlockedText -Window $State.Window)" } else { 'de gehandhaafde ronde brak de VM-agent' }))
             Stop-VariantGuard -Guard $Guard
@@ -783,7 +1056,7 @@ function Invoke-AppControlVariantStart {
         }
         if ($classified -ne 'enforced') {
             $State.Outcome = $(if ($classified -eq 'loaded-not-enforced') { 'niet-gehandhaafd' } elseif ($classified -eq 'unchanged') { 'niet-geladen' } else { 'staat-onleesbaar' })
-            $notes.Add("na de herstart is de verbodsbasis niet gehandhaafd ($classified): versie $($wait.State.DenyVersion), geladen $($wait.State.DenyActive), audit $($wait.State.DenyAudit); de tests hieronder draaien niet in een gehandhaafde ronde")
+            $notes.Add("na de herstart zijn de beleidsregels niet (allemaal) gehandhaafd ($classified): $(Get-VariantReadingText -Read $wait.State -Build $build); de tests hieronder draaien niet in een gehandhaafde ronde")
             Invoke-VariantPostMortem -Session $Session -State $State
             [void] (Remove-VariantTask -Session $Session)
             Stop-VariantGuard -Guard $Guard
@@ -791,7 +1064,7 @@ function Invoke-AppControlVariantStart {
         }
         $State.Enforced = $true
         $State.Outcome = 'gehandhaafd'
-        Write-SafeLine "De verbodsbasis is na de herstart gehandhaafd (versie $($wait.State.DenyVersion)); taalmodus van Run Command: $($wait.State.Language)."
+        Write-SafeLine "De gehandhaafde variant is na de herstart gehandhaafd ($(Get-VariantReadingText -Read $wait.State -Build $build)); taalmodus van Run Command: $($wait.State.Language)."
 
         # De probe in het gehandhaafde venster. In de modus audit is elke toestand zonder first-boot-incomplete, reboot-pending en probe-error een eindtoestand.
         $State.Phase = 'probe'
@@ -885,7 +1158,7 @@ function Complete-AppControlVariant {
             $State.Outcome = 'herstelknop-afgegaan'
             $State.AgentLost = $true
             Invoke-VariantPostMortem -Session $Session -State $State
-            $State.Notes.Add("de herstelknop ging af tijdens de tests (de verbodsbasis staat weer in audit): dit werd geblokkeerd: $(Get-VariantBlockedText -Window $State.Window)")
+            $State.Notes.Add("de herstelknop ging af tijdens de tests ($(Get-VariantPolicyNames -State $State) $(if ([string] (Get-OptionalProperty -InputObject $State -Name 'Policies' -Default 'deny') -eq 'both') { 'staan' } else { 'staat' }) weer in audit): dit werd geblokkeerd: $(Get-VariantBlockedText -Window $State.Window)")
         }
         else {
             $State.Window = Read-VariantWindow -Session $Session -Since $State.ActivatedUtc -BlockNames @($State.BlockNames)
@@ -903,6 +1176,22 @@ function Complete-AppControlVariant {
 
 # --- De samenvatting ---
 
+# De beleidsregels van deze variant in woorden: 'de verbodsbasis', 'de toegestane lijst' of 'de verbodsbasis en de toegestane lijst'. Plural is waar bij beide.
+function Get-VariantPolicyNames {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $State
+    )
+
+    $policies = [string] (Get-OptionalProperty -InputObject $State -Name 'Policies' -Default 'deny')
+    switch ($policies) {
+        'allow' { return 'de toegestane lijst' }
+        'both' { return 'de verbodsbasis en de toegestane lijst' }
+        default { return 'de verbodsbasis' }
+    }
+}
+
 function Get-AppControlVariantOutcomeText {
     [CmdletBinding()]
     param(
@@ -913,11 +1202,13 @@ function Get-AppControlVariantOutcomeText {
     if ($null -eq $State) { return 'niet gedraaid' }
     $notes = @($State.Notes)
     $detail = $(if ($notes.Count -gt 0) { " ($($notes -join '; '))" } else { '' })
+    $names = Get-VariantPolicyNames -State $State
+    $plural = ([string] (Get-OptionalProperty -InputObject $State -Name 'Policies' -Default 'deny') -eq 'both')
     switch ([string] $State.Outcome) {
-        'gehandhaafd' { return 'de verbodsbasis was na de herstart gehandhaafd en de agent bleef bereikbaar' + $(if ($State.Fired -eq $false) { '; de herstelknop is niet afgegaan' } else { '' }) + $detail }
-        'herstelknop-afgegaan' { return "de gehandhaafde ronde brak de VM-agent, de herstelknop ging af en zette de verbodsbasis terug in audit$detail" }
+        'gehandhaafd' { return "$names $(if ($plural) { 'waren' } else { 'was' }) na de herstart gehandhaafd en de agent bleef bereikbaar" + $(if ($State.Fired -eq $false) { '; de herstelknop is niet afgegaan' } else { '' }) + $detail }
+        'herstelknop-afgegaan' { return "de gehandhaafde ronde brak de VM-agent, de herstelknop ging af en zette $names terug in audit$detail" }
         'agent-dood-niet-hersteld' { return "de gehandhaafde ronde brak de VM-agent en de herstelknop herstelde hem niet binnen het venster$detail" }
-        'niet-gehandhaafd' { return "de variant is geladen maar de verbodsbasis is niet gehandhaafd$detail" }
+        'niet-gehandhaafd' { return "de variant is geladen maar $names $(if ($plural) { 'zijn niet allebei' } else { 'is niet' }) gehandhaafd$detail" }
         'niet-geladen' { return "de variant is niet geladen na de herstart (nog de versie van het image)$detail" }
         'overgeslagen-tijd' { return "overgeslagen: te weinig tijd$detail" }
         'pakket-mislukt' { return "overgeslagen: het pakket met de bronnen kon niet worden gemaakt$detail" }
@@ -951,7 +1242,7 @@ function Get-AppControlVariantProblem {
     )
 
     if ($null -eq $State) { return '' }
-    return "postBuild.appControlVariant staat aan, dus de test telt niet mee: $($script:VariantBanner). Uitkomst van de variant: $(Get-AppControlVariantOutcomeText -State $State)."
+    return "postBuild.appControlVariant staat aan, dus de test telt niet mee: $(Get-VariantBanner -Policies ([string] (Get-OptionalProperty -InputObject $State -Name 'Policies' -Default 'deny'))). Uitkomst van de variant: $(Get-AppControlVariantOutcomeText -State $State)."
 }
 
 # Een waarschuwing als de variant niet gehandhaafd werd: de aanvalstest draaide dan in de auditstand van het image of na het herstel.
@@ -965,7 +1256,7 @@ function Get-AppControlVariantWarning {
     if ($null -eq $State) { return @() }
     $outcome = [string] $State.Outcome
     if ($outcome -eq 'gehandhaafd') { return @() }
-    return @("De gehandhaafde variant is niet (blijvend) gehandhaafd ($(Get-AppControlVariantOutcomeText -State $State)). De aanvalstest en de lagen hieronder draaiden daarom NIET in een gehandhaafde ronde van de verbodsbasis: ze zijn de auditstand van het image (of de stand na het herstel).")
+    return @("De gehandhaafde variant is niet (blijvend) gehandhaafd ($(Get-AppControlVariantOutcomeText -State $State)). De aanvalstest en de lagen hieronder draaiden daarom NIET in een gehandhaafde ronde van $(Get-VariantPolicyNames -State $State): ze zijn de auditstand van het image (of de stand na het herstel).")
 }
 
 function Get-VariantTimeText {
@@ -989,26 +1280,49 @@ function Get-AppControlVariantSectionLine {
 
     $state = Get-OptionalProperty -InputObject $Result -Name 'Variant' -Default $null
     if ($null -eq $state) { return @() }
+    $policies = [string] (Get-OptionalProperty -InputObject $state -Name 'Policies' -Default 'deny')
+    $names = Get-VariantPolicyNames -State $state
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("#### Test-VM $($Result.Index) (gallery $($Result.Gallery))")
     $lines.Add('')
-    $lines.Add("- $($script:VariantBanner).")
-    $lines.Add("- Variant: verbodsbasis $($state.DenyBase) (de auditversie van het image wordt vervangen door een gehandhaafde versie met dezelfde beleids-ID), toegestane lijst $($state.AllowList) (niet gewijzigd). Herstelknop: $($state.RecoveryMinutes) minuten.")
+    $lines.Add("- $(Get-VariantBanner -Policies $policies).")
+    $lines.Add("- Variant: verbodsbasis $($state.DenyBase), toegestane lijst $($state.AllowList) in de configuratie; vervangen op deze test-VM: $names (de auditversie van het image wordt vervangen door een gehandhaafde versie met dezelfde beleids-ID; wat niet genoemd is, blijft zoals het image het heeft). Herstelknop: $($state.RecoveryMinutes) minuten.")
     $helper = Get-OptionalProperty -InputObject $state -Name 'LaunchHelper' -Default $null
     if ($null -ne $helper) {
         $helperText = $(if ($helper.Ran -and $helper.Ok) { 'gebouwd op de test-VM voor de variant' } elseif ($helper.Ran) { 'NIET gebouwd' } else { 'niet gebouwd' })
-        $lines.Add("- Launcher-helper (RiseLaunch.exe, bij de bouw met csc.exe gecompileerd, nodig omdat Add-Type onder een gehandhaafde toegestane lijst niet werkt): $helperText$(if ($helper.Detail) { " ($($helper.Detail))" } else { '' }). De verbodsbasis van fase 1 heeft hem naar verwachting niet nodig voor het beleid zelf; of de launcher van de kanarie en de aanvalstest in het gehandhaafde venster werkt, is NIET gemeten (draait Run Command dan in Constrained Language Mode, dan melden ze launcher-unavailable).")
+        $lines.Add("- Launcher-helper (RiseLaunch.exe, bij de bouw met csc.exe gecompileerd, nodig omdat Add-Type onder een gehandhaafde toegestane lijst niet werkt): $helperText$(if ($helper.Detail) { " ($($helper.Detail))" } else { '' }). De verbodsbasis heeft hem naar verwachting niet nodig voor het beleid zelf, de toegestane lijst wel voor de launcher; of de launcher van de kanarie en de aanvalstest in het gehandhaafde venster werkt, is NIET gemeten (draait Run Command dan in Constrained Language Mode, dan melden ze launcher-unavailable).")
     }
     $lines.Add("- Uitkomst: $(Get-AppControlVariantOutcomeText -State $state).")
     $build = $state.Build
     if ($null -ne $build -and $build.Ok) {
         $json = $build.Json
-        $lines.Add("- Beleid: actieve versie van de verbodsbasis $($json.activeVersion) ($(if ($json.activeAudit -eq $true) { 'audit' } else { 'gehandhaafd' })), gehandhaafde variant $($json.enforcedVersion), herstelvariant (auditkopie) $($json.recoveryVersion); $($json.denyRules) verbodsregels uit block-list.json van deze commit; alleen de verbodsbasis, met dezelfde beleids-ID als de auditversie. De bronnen gingen in $($state.Package.Chunks) stukken naar de VM, elk bestand en het geheel gecontroleerd op SHA-256 ($($state.Package.Bytes) bytes). Het beleid is gemaakt met de generator van de repository (New-RiseAppControlDenyPolicy), niet met Build-Policy.ps1: dat volgt in fase 2 voor de toegestane lijst.")
+        $lines.Add("- Beleid per beleidsregel (alleen wat de bouwstap op de VM maakte, met dezelfde beleids-ID als de auditversie van het image; de bronnen gingen in $($state.Package.Chunks) stukken naar de VM, elk bestand en het geheel gecontroleerd op SHA-256, $($state.Package.Bytes) bytes). Gemaakt met de generatoren van de repository (New-RiseAppControlDenyPolicy en New-RiseAppControlAllowPolicy), niet met Build-Policy.ps1: dat bouwt het hele beleid van het image, de variant alleen deze beleidsregels:")
+        $lines.Add('')
+        $lines.Add('| Beleid | Actief in het image (versie) | Gehandhaafde variant | Herstelvariant (auditkopie) | Regels | Platformonderdelen zonder ondertekenaar |')
+        $lines.Add('|---|---|---|---|---|---|')
+        foreach ($role in @(Get-VariantBuiltRole -Build $build)) {
+            $entry = Get-OptionalProperty -InputObject $json -Name $role -Default $null
+            $roleName = $(if ($role -eq 'deny') { 'verbodsbasis' } else { 'toegestane lijst' })
+            $rulesText = $(if ($role -eq 'deny') { "$(Get-OptionalProperty -InputObject $entry -Name 'rules' -Default 0) verbodsregels uit block-list.json" } else { "$(Get-OptionalProperty -InputObject $entry -Name 'rules' -Default 0) regels (hash van de RISE-bestanden op de VM en de ondertekenaars die platform-signers.json wel kent)" })
+            $unresolved = [string] (Get-OptionalProperty -InputObject $entry -Name 'unresolved' -Default '')
+            $lines.Add("| $roleName | $(Get-OptionalProperty -InputObject $entry -Name 'activeVersion' -Default '?') (audit) | $(Get-OptionalProperty -InputObject $entry -Name 'enforcedVersion' -Default '?') | $(Get-OptionalProperty -InputObject $entry -Name 'recoveryVersion' -Default '?') | $(ConvertTo-RoundCell $rulesText 90) | $(if ($role -eq 'deny') { 'n.v.t.' } elseif ($unresolved) { ConvertTo-RoundCell $unresolved 120 } else { 'geen (alle ondertekenaars bekend)' }) |")
+        }
+        $lines.Add('')
+        $skippedByBuild = [string] (Get-OptionalProperty -InputObject $json -Name 'skipped' -Default '')
+        if ($skippedByBuild) { $lines.Add("- De bouwstap sloeg over: $skippedByBuild (stond op de VM al gehandhaafd).") }
+        if (@(Get-VariantBuiltRole -Build $build) -contains 'allow') {
+            $lines.Add('- De toegestane lijst van de variant bevat de platformonderdelen waarvan platform-signers.json de ondertekenaar al kent, maar NIET de onderdelen die daar nog niet zijn vastgesteld (de VM-agent, de extensies, Run Command, de Entra-extensie, de AVD-agent: zie de kolom hierboven). Dat is bedoeld: de proef laat zien wat een gehandhaafde lijst blokkeert, zodat platform-signers.json daarmee kan worden gevuld; een gehandhaafd image zonder die ondertekenaars is nog niet bruikbaar.')
+        }
         $firedText = $(if ($state.Fired -eq $true) { 'JA' } elseif ($state.Fired -eq $false) { 'nee' } else { 'niet te zeggen' })
-        $lines.Add("- Herstelknop (taak als SYSTEM met CiTool --update-policy en shutdown /r): gepland om $(Get-VariantTimeText -Utc $state.RecoveryUtc) (venster van de pipeline tot $(Get-VariantTimeText -Utc $state.GraceUntilUtc)); afgegaan: $firedText$(if ($state.FiredEvidence) { " ($($state.FiredEvidence))" } else { '' }); $(if ($null -ne $state.Removal -and $state.Removal.Removed) { 'weggehaald na de tests' } elseif ($state.Fired -eq $true) { 'een eenmalige taak die is afgegaan' } else { 'niet weggehaald (zie hierboven)' }).")
+        $lines.Add("- Herstelknop (taak als SYSTEM met CiTool --update-policy per beleid en shutdown /r): gepland om $(Get-VariantTimeText -Utc $state.RecoveryUtc) (venster van de pipeline tot $(Get-VariantTimeText -Utc $state.GraceUntilUtc)); afgegaan: $firedText$(if ($state.FiredEvidence) { " ($($state.FiredEvidence))" } else { '' }); $(if ($null -ne $state.Removal -and $state.Removal.Removed) { 'weggehaald na de tests' } elseif ($state.Fired -eq $true) { 'een eenmalige taak die is afgegaan' } else { 'niet weggehaald (zie hierboven)' }).")
     }
     elseif ($null -ne $build) {
         $lines.Add("- Bouwstap op de VM: mislukt ($($build.Reason)): $($build.Detail)")
+    }
+    $activations = @(Get-OptionalProperty -InputObject $state -Name 'Activations' -Default @())
+    if ($activations.Count -gt 0) {
+        $roleNames = @{ deny = 'verbodsbasis'; allow = 'toegestane lijst' }
+        $lines.Add("- Activering met CiTool --update-policy (in deze volgorde): $((@($activations | ForEach-Object { "$($roleNames[[string] $_.Role]): $(if ($_.Ok) { 'gelukt' } elseif (-not $_.Reached) { 'het antwoord kwam niet binnen (onzeker)' } else { 'mislukt' })" })) -join '; ').")
     }
     $times = @($state.Times | ForEach-Object { "$($_.Name) $(Get-VariantTimeText -Utc $_.Utc)" })
     if ($times.Count -gt 0) { $lines.Add("- Tijden (klok van de runner): $($times -join '; ').") }
@@ -1022,7 +1336,12 @@ function Get-AppControlVariantSectionLine {
     if ($null -ne $state.Probe) {
         $probe = $state.Probe
         $reasons = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $probe -Name 'Probe' -Default $null) -Name 'reasons' -Default @())
-        $lines.Add("- Probe in het gehandhaafde venster: $($probe.Kind); redenen: $(if ($reasons.Count -gt 0) { $reasons -join ', ' } else { 'geen' }); in een gehandhaafde verbodsbasis hoort appcontrol-deny-not-enforced weg te zijn en blijft appcontrol-allow-not-enforced (de toegestane lijst staat in audit).")
+        $expected = switch ($policies) {
+            'allow' { 'in een gehandhaafde toegestane lijst hoort appcontrol-allow-not-enforced weg te zijn en blijft appcontrol-deny-not-enforced (de verbodsbasis staat in audit of was al gehandhaafd door het image)' }
+            'both' { 'bij beide gehandhaafd horen appcontrol-deny-not-enforced en appcontrol-allow-not-enforced weg te zijn' }
+            default { 'in een gehandhaafde verbodsbasis hoort appcontrol-deny-not-enforced weg te zijn en blijft appcontrol-allow-not-enforced (de toegestane lijst staat in audit)' }
+        }
+        $lines.Add("- Probe in het gehandhaafde venster: $($probe.Kind); redenen: $(if ($reasons.Count -gt 0) { $reasons -join ', ' } else { 'geen' }); $expected.")
     }
     if ($null -ne $state.Canary) {
         $canary = Get-OptionalProperty -InputObject $state.Canary -Name 'Canary' -Default $null
@@ -1032,25 +1351,54 @@ function Get-AppControlVariantSectionLine {
     if ($null -ne $acceptance) {
         $counts = @{ blocked = 0; allowed = 0; absent = 0; error = 0 }
         foreach ($property in $acceptance.results.PSObject.Properties) { if ($counts.ContainsKey([string] $property.Value)) { $counts[[string] $property.Value]++ } }
-        $lines.Add("- Aanvalstest (late ronde van deze VM, na de start van de variant): voorbereiding $($acceptance.setup); geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error). $(if ($state.Outcome -eq 'gehandhaafd') { 'De verbodsbasis was gehandhaafd; de toegestane lijst stond in audit, dus een poging die alleen de toegestane lijst blokkeert hoort nog toegestaan te zijn (zie de tabel in de sectie Welke laag deed wat).' } else { 'De variant was niet (meer) gehandhaafd: dit is niet de gehandhaafde ronde.' })")
+        $roundText = switch ($policies) {
+            'allow' { 'De toegestane lijst was gehandhaafd; de verbodsbasis stond in audit (of was al gehandhaafd door het image). Wat niet op de lijst staat, hoort geblokkeerd te zijn; een poging die toch is toegestaan, is een bevinding (zie de tabel in de sectie Welke laag deed wat).' }
+            'both' { 'Beide beleidsregels waren gehandhaafd: elke poging hoort geblokkeerd of afwezig te zijn, behalve wat de lijst voor het platform en voor RISE toestaat; een poging die toch is toegestaan, is een bevinding (zie de tabel in de sectie Welke laag deed wat).' }
+            default { 'De verbodsbasis was gehandhaafd; de toegestane lijst stond in audit, dus een poging die alleen de toegestane lijst blokkeert hoort nog toegestaan te zijn (zie de tabel in de sectie Welke laag deed wat).' }
+        }
+        $lines.Add("- Aanvalstest (late ronde van deze VM, na de start van de variant): voorbereiding $($acceptance.setup); geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error). $(if ($state.Outcome -eq 'gehandhaafd') { $roundText } else { 'De variant was niet (meer) gehandhaafd: dit is niet de gehandhaafde ronde.' })")
     }
     $window = $state.Window
     if ($null -ne $window -and $window.Ok) {
         $lines.Add('')
-        $lines.Add("Wat de gehandhaafde variant blokkeerde (gebeurtenissen 3077 van Code Integrity vanaf het activeren, $(Get-VariantTimeText -Utc $window.Since), met een marge van een minuut: $($window.Blocks) blokkades van $($window.Distinct) bestanden; $($window.Read) gebeurtenissen gelezen$(if ($window.Capped) { ', afgekapt op de nieuwste' } else { '' })):")
+        $lines.Add("Wat de gehandhaafde variant blokkeerde (gebeurtenissen 3077 van Code Integrity vanaf het activeren, $(Get-VariantTimeText -Utc $window.Since), met een marge van een minuut: $($window.Blocks) blokkades van $($window.Distinct) bestanden, waarvan door de verbodsbasis $($window.DenyBlocks) en door de toegestane lijst $($window.AllowBlocks); $($window.Read) gebeurtenissen gelezen$(if ($window.Capped) { ', afgekapt op de nieuwste' } else { '' })):")
         $lines.Add('')
         if (@($window.Items).Count -eq 0) {
-            $lines.Add('- Geen enkele blokkade in het venster: de verbodsbasis blokkeerde niets (wat de aanvalstest probeerde, ging dus niet via 3077).')
+            $lines.Add("- Geen enkele blokkade in het venster: $names blokkeerde niets (wat de aanvalstest probeerde, ging dus niet via 3077).")
         }
         else {
-            $lines.Add('| Bestand | Aantal | In de verbodslijst | Uitgever (3089) | Niveau | Proces | Pad |')
-            $lines.Add('|---|---|---|---|---|---|---|')
-            foreach ($item in @($window.Items)) {
-                $lines.Add("| $(ConvertTo-RoundCell $item.Leaf 40) | $($item.Count) | $(if ($item.InBlockList) { 'ja (verwacht)' } else { '**nee (onverwacht)**' }) | $(ConvertTo-RoundCell $item.Publisher 50) | $(ConvertTo-RoundCell $item.Level 20) | $(ConvertTo-RoundCell $item.Process 30) | $(ConvertTo-RoundCell $item.Path 90) |")
+            if (@($window.Publishers).Count -gt 0) {
+                $lines.Add('Per uitgever (gebeurtenissen 3089, de uitgever van het geblokkeerde bestand; de kandidaten voor platform-signers.json):')
+                $lines.Add('')
+                $lines.Add('| Uitgever | Bestanden | Blokkades | Voorbeelden |')
+                $lines.Add('|---|---|---|---|')
+                foreach ($row in @($window.Publishers)) {
+                    $lines.Add("| $(ConvertTo-RoundCell $row.Name 60) | $($row.Files) | $($row.Blocks) | $(ConvertTo-RoundCell $row.Examples 90) |")
+                }
+                if ($window.PublisherCount -gt @($window.Publishers).Count) { $lines.Add("| (nog $($window.PublisherCount - @($window.Publishers).Count) uitgevers niet getoond: de uitvoer van Run Command is begrensd) | | | |") }
+                $lines.Add('')
             }
-            $unexpected = @($window.Items | Where-Object { -not $_.InBlockList })
+            if (@($window.Folders).Count -gt 0) {
+                $lines.Add('Per map (de eerste twee niveaus):')
+                $lines.Add('')
+                $lines.Add('| Map | Bestanden | Blokkades | Voorbeelden |')
+                $lines.Add('|---|---|---|---|')
+                foreach ($row in @($window.Folders)) {
+                    $lines.Add("| $(ConvertTo-RoundCell $row.Name 70) | $($row.Files) | $($row.Blocks) | $(ConvertTo-RoundCell $row.Examples 90) |")
+                }
+                if ($window.FolderCount -gt @($window.Folders).Count) { $lines.Add("| (nog $($window.FolderCount - @($window.Folders).Count) mappen niet getoond) | | | |") }
+                $lines.Add('')
+            }
+            $lines.Add('| Bestand | Aantal | In de verbodslijst | Uitgever (3089) | Niveau | Proces | Pad | Beleid |')
+            $lines.Add('|---|---|---|---|---|---|---|---|')
+            foreach ($item in @($window.Items)) {
+                $inList = $(if ($item.Role -eq 'allow') { 'n.v.t. (toegestane lijst)' } elseif ($item.InBlockList) { 'ja (verwacht)' } else { '**nee (onverwacht)**' })
+                $lines.Add("| $(ConvertTo-RoundCell $item.Leaf 40) | $($item.Count) | $inList | $(ConvertTo-RoundCell $item.Publisher 50) | $(ConvertTo-RoundCell $item.Level 20) | $(ConvertTo-RoundCell $item.Process 30) | $(ConvertTo-RoundCell $item.Path 90) | $(ConvertTo-RoundCell $item.Policy 30) |")
+            }
+            if ($window.Distinct -gt @($window.Items).Count) { $lines.Add("- Nog $($window.Distinct - @($window.Items).Count) geblokkeerde bestanden staan niet in deze tabel: de uitvoer van Run Command is begrensd; de tabellen per uitgever en per map hierboven tellen wel alles.") }
+            $unexpected = @($window.Items | Where-Object { $_.Role -ne 'allow' -and -not $_.InBlockList })
             $lines.Add('')
-            $lines.Add("- Wat een student of het systeem nodig heeft maar niet mag, is aan de eigenaar: $(if ($unexpected.Count -gt 0) { "$($unexpected.Count) geblokkeerde bestanden staan NIET in block-list.json en zijn dus onverwacht ($((@($unexpected | Select-Object -First 8 | ForEach-Object { $_.Leaf })) -join ', ')); een deny-only beleid hoort alleen de namen uit de lijst te blokkeren" } else { 'alle geblokkeerde bestanden staan in block-list.json (verwacht)' }). Of een student een van deze programma's nodig heeft, is NIET vastgesteld.")
+            $lines.Add("- Wat een student of het systeem nodig heeft maar niet mag, is aan de eigenaar: $(if ($unexpected.Count -gt 0) { "$($unexpected.Count) door de verbodsbasis geblokkeerde bestanden staan NIET in block-list.json en zijn dus onverwacht ($((@($unexpected | Select-Object -First 8 | ForEach-Object { $_.Leaf })) -join ', ')); een deny-only beleid hoort alleen de namen uit de lijst te blokkeren" } elseif ($policies -eq 'allow') { 'bij de toegestane lijst blokkeert alles wat niet is toegestaan; welke blokkades het platform of de student nodig heeft, volgt uit de tabellen hierboven' } else { 'alle door de verbodsbasis geblokkeerde bestanden staan in block-list.json (verwacht)' }). Of een student of het platform een van deze programma's nodig heeft, is NIET vastgesteld.")
         }
     }
     elseif ($null -ne $window) {
@@ -1060,7 +1408,7 @@ function Get-AppControlVariantSectionLine {
         $lines.Add("- POST-MORTEM: de gehandhaafde ronde brak de VM-agent: dit werd geblokkeerd: $(Get-VariantBlockedText -Window $window).")
     }
     $lines.Add('')
-    $lines.Add("- NIET gemeten: of Run Command in het gehandhaafde venster FullLanguage of Constrained Language Mode draait (de staat hierboven meldt de taalmodus als de VM antwoordde), of CiTool --update-policy een beleid zonder optie 16 pas na de herstart laadt (dat is hier de uitkomst), of de agent en de extensies de bestanden van de verbodslijst nodig hebben, en of dit beleid van de variant hetzelfde is als wat een gebouwd image krijgt: Build-Policy.ps1 maakt ook de pakketten en de AppLocker-regels; deze variant is alleen de verbodsbasis uit dezelfde generator.")
+    $lines.Add("- NIET gemeten: of Run Command in het gehandhaafde venster FullLanguage of Constrained Language Mode draait (de staat hierboven meldt de taalmodus als de VM antwoordde), of CiTool --update-policy een beleid zonder optie 16 (de verbodsbasis) pas na de herstart laadt en een beleid met optie 16 (de toegestane lijst) direct, of een taak met drie acties (CiTool per beleid en shutdown) alle acties uitvoert ook als een ervan faalt, of de agent en de extensies de bestanden van de verbodslijst of de platformonderdelen van de toegestane lijst nodig hebben, en of dit beleid van de variant hetzelfde is als wat een gebouwd image krijgt: Build-Policy.ps1 maakt ook de pakketten en de AppLocker-regels; deze variant gebruikt dezelfde generatoren voor de gevraagde beleidsregels.")
     $lines.Add('')
     return @($lines)
 }

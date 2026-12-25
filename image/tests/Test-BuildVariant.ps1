@@ -13,7 +13,9 @@ $runGroup = 'rg-riseproof-image-1234567890'
 $vmName = 'vm-risetest-1'
 $baseTime = [datetime]::Parse('2026-12-25T10:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
 $policyFile = '{00000000-0000-0000-0000-000000000801}.cip'
+$allowPolicyFile = '{00000000-0000-0000-0000-000000000802}.cip'
 $enforcedSha = ('ab' * 32)
+$allowEnforcedSha = ('ef' * 32)
 $work = New-TestWorkspace
 $subscription = '00000000-0000-0000-0000-000000000101'
 $previousSubscription = $env:AZURE_SUBSCRIPTION_ID
@@ -44,7 +46,7 @@ function New-RunCommandAnswer {
 function New-ProbeText {
     param([string[]] $Reasons)
     $document = [ordered]@{
-        schema = 1; ready = $false; imageVersion = '2026.12.4'; windowsBuild = '26200.1234'; profile = 'posttest'; reasons = @($Reasons)
+        schema = 1; ready = (@($Reasons).Count -eq 0); imageVersion = '2026.12.4'; windowsBuild = '26200.1234'; profile = 'posttest'; reasons = @($Reasons)
         checks = [ordered]@{ firstBootCompleted = $true; rebootDone = $true; captureLeftoverProfile = $true; buildMarkerAbsent = $true; xamlFixPresent = $true }
         time = '2026-12-25T10:30:00Z'
     }
@@ -58,12 +60,13 @@ function Format-SimTime {
 
 # --- De nep-VM voor de variant ---
 
-# Scenario's: enforced (de verbodsbasis wordt gehandhaafd en de agent blijft antwoorden), fired (de gehandhaafde variant breekt de agent: de herstelknop gaat af, zet de auditkopie terug en herstart), dead (de agent komt
+# Scenario's: enforced (de beleidsregels worden gehandhaafd en de agent blijft antwoorden), fired (de gehandhaafde variant breekt de agent: de herstelknop gaat af, zet de auditkopie terug en herstart), dead (de agent komt
 # nooit terug en de herstelknop gaat niet af), fired-late (de variant werkt voor de probe, de herstelknop gaat af tijdens de tests), build-fails, activate-fails, not-enforced (geladen maar niet gehandhaafd),
-# unchanged (de herstart laadt de variant niet) en state-unreadable (de staat voor de activering is niet te lezen).
+# unchanged (de herstart laadt de variant niet), state-unreadable (de staat voor de activering is niet te lezen) en allow-lost (de toegestane lijst werkt direct en breekt de agent voor het antwoord van de activering
+# terug is; de herstart brengt de agent niet terug, de herstelknop wel).
 function Reset-Sim {
     param([string] $Scenario = 'enforced', [hashtable] $Option = @{})
-    $defaults = @{ FireAfterMinutes = 0; CanarySeconds = 30; Blocks = 'default'; LanguageMode = 'ConstrainedLanguage'; TaskRemoveFails = $false; WindowFails = $false }
+    $defaults = @{ FireAfterMinutes = 0; CanarySeconds = 30; Blocks = 'default'; LanguageMode = 'ConstrainedLanguage'; TaskRemoveFails = $false; WindowFails = $false; ActivateFailsFor = '' }
     foreach ($key in $Option.Keys) { $defaults[$key] = $Option[$key] }
     $script:Now = $baseTime
     Clear-AzDeploymentValidation
@@ -76,6 +79,10 @@ function Reset-Sim {
         Restarts = 0
         Loaded = 'audit'
         Staged = $false
+        AllowLoaded = 'audit'
+        AllowStaged = $false
+        Activations = [System.Collections.Generic.List[string]]::new()
+        BuildPolicies = ''
         BootUtc = $baseTime.AddMinutes(-20)
         TaskRegistered = $false
         TaskFireUtc = $null
@@ -99,13 +106,14 @@ function Reset-Sim {
     }
 }
 
-# De herstelknop gaat af als het tijdstip voorbij is (alleen in de scenario's waarin ze afgaat): de auditkopie komt terug, de VM herstart en de agent antwoordt na 2 minuten weer.
+# De herstelknop gaat af als het tijdstip voorbij is (alleen in de scenario's waarin ze afgaat): de auditkopie van elk geactiveerd beleid komt terug, de VM herstart en de agent antwoordt na 2 minuten weer.
 function Update-Sim {
     $sim = $script:Sim
-    if ($sim.TaskRegistered -and -not $sim.TaskRan -and $sim.Scenario -in 'fired', 'fired-late' -and $script:Now -ge $sim.TaskFireUtc) {
+    if ($sim.TaskRegistered -and -not $sim.TaskRan -and $sim.Scenario -in 'fired', 'fired-late', 'allow-lost' -and $script:Now -ge $sim.TaskFireUtc) {
         $sim.TaskRan = $true
         $sim.TaskLastRunUtc = $sim.TaskFireUtc
-        $sim.Loaded = 'recovery'
+        if ($sim.Staged -or $sim.Scenario -ne 'allow-lost') { $sim.Loaded = 'recovery' }
+        if ($sim.AllowStaged) { $sim.AllowLoaded = 'recovery' }
         $sim.BootUtc = $sim.TaskFireUtc.AddSeconds(15)
         $sim.DownUntil = $sim.TaskFireUtc.AddSeconds(135)
         $sim.Dead = $false
@@ -127,6 +135,14 @@ function New-SimDenyLine {
     return [pscustomobject]@{ Version = $version; Audit = $audit; Active = $(if ($sim.Scenario -eq 'not-enforced' -and $sim.Loaded -eq 'enforced') { 'False' } else { 'True' }) }
 }
 
+function New-SimAllowLine {
+    $sim = $script:Sim
+    $version = switch ($sim.AllowLoaded) { 'enforced' { '2.0.0.1' } 'recovery' { '2.0.0.2' } default { '2.0.0.0' } }
+    $audit = ($sim.AllowLoaded -ne 'enforced')
+    return [pscustomobject]@{ Version = $version; Audit = $audit; Active = 'True' }
+}
+
+# Een Run Command van het controlescript waarvan het antwoord zoek raakt: de VM-agent is weg voor het antwoord terug was. Geeft $null; de nep-VM maakt er een fout van de VM-agent van.
 function Get-SimControlAnswer {
     param([string] $Text)
     $sim = $script:Sim
@@ -137,15 +153,24 @@ function Get-SimControlAnswer {
         'state' {
             if ($sim.Scenario -eq 'state-unreadable' -and $sim.Loaded -eq 'audit' -and -not $sim.Staged) { return 'RISE-VCONTROL {"ok":false,"part":"state","now":"","boot":"","lang":"FullLanguage","policies":-1}' }
             $deny = New-SimDenyLine
-            $lang = $(if ($sim.Loaded -eq 'audit') { 'FullLanguage' } else { $sim.Option.LanguageMode })
-            return ("TIJD nu $(Format-SimTime $script:Now); taalmodus van deze sessie $lang`nBELEID deny RISE-AppControl-Deny version $($deny.Version)`n" + 'RISE-VCONTROL {"ok":true,"part":"state","now":"' + (Format-SimTime $script:Now) + '","boot":"' + (Format-SimTime $sim.BootUtc) + '","lang":"' + $lang + '","denyVersion":"' + $deny.Version + '","denyActive":"' + $deny.Active + '","denyAudit":"' + $deny.Audit.ToString().ToLowerInvariant() + '","allowVersion":"1.0.0.0","allowActive":"True","allowAudit":"true","policies":2}')
+            $allow = New-SimAllowLine
+            $lang = $(if ($sim.Loaded -eq 'audit' -and $sim.AllowLoaded -eq 'audit') { 'FullLanguage' } else { $sim.Option.LanguageMode })
+            return ("TIJD nu $(Format-SimTime $script:Now); taalmodus van deze sessie $lang`nBELEID deny RISE-AppControl-Deny version $($deny.Version)`n" + 'RISE-VCONTROL {"ok":true,"part":"state","now":"' + (Format-SimTime $script:Now) + '","boot":"' + (Format-SimTime $sim.BootUtc) + '","lang":"' + $lang + '","denyVersion":"' + $deny.Version + '","denyActive":"' + $deny.Active + '","denyAudit":"' + $deny.Audit.ToString().ToLowerInvariant() + '","allowVersion":"' + $allow.Version + '","allowActive":"' + $allow.Active + '","allowAudit":"' + $allow.Audit.ToString().ToLowerInvariant() + '","policies":2}')
         }
         'activate' {
             $sha = [regex]::Match($Text, "(?m)^\`$RiseVariantCipSha = '([0-9a-f]{64})'").Groups[1].Value
             $sim.ActivatedPath = [regex]::Match($Text, "(?m)^\`$RiseVariantCip = '([^']*)'").Groups[1].Value
-            if ($sim.Scenario -eq 'activate-fails') { return "ACTIVEER CiTool --update-policy gaf afsluitcode 5`nRISE-VCONTROL {`"ok`":false,`"part`":`"activate`",`"exit`":5}" }
-            if ($sha -ne $enforcedSha) { return 'RISE-VCONTROL {"ok":false,"part":"activate","reason":"sha256"}' }
-            $sim.Staged = $true
+            $role = $(if ($sim.ActivatedPath.EndsWith($allowPolicyFile)) { 'allow' } else { 'deny' })
+            $sim.Activations.Add($role)
+            if ($sim.Scenario -eq 'activate-fails' -and ($sim.Option.ActivateFailsFor -eq '' -or $sim.Option.ActivateFailsFor -eq $role)) { return "ACTIVEER CiTool --update-policy gaf afsluitcode 5`nRISE-VCONTROL {`"ok`":false,`"part`":`"activate`",`"exit`":5}" }
+            if ($sha -ne $(if ($role -eq 'allow') { $allowEnforcedSha } else { $enforcedSha })) { return 'RISE-VCONTROL {"ok":false,"part":"activate","reason":"sha256"}' }
+            if ($role -eq 'deny') { $sim.Staged = $true }
+            else {
+                # De toegestane lijst heeft optie 16: hij werkt direct.
+                $sim.AllowStaged = $true
+                $sim.AllowLoaded = 'enforced'
+                if ($sim.Scenario -eq 'allow-lost') { $sim.Dead = $true; return $null }
+            }
             return "ACTIVEER CiTool --update-policy gaf afsluitcode 0`nRISE-VCONTROL {`"ok`":true,`"part`":`"activate`",`"exit`":0}"
         }
         'task' {
@@ -167,9 +192,33 @@ function Get-SimControlAnswer {
             )
             if ($sim.Option.Blocks -eq 'agent') { $rows = @('BLOK 9x waappagent.exe | pad <vol>\WindowsAzure\GuestAgent_2.7.41491.1175\WaAppAgent.exe | proces services.exe | uitgever - | niveau 0 | beleid RISE-AppControl-Deny') + $rows }
             if ($sim.Option.Blocks -eq 'none') { $rows = @() }
+            $aggregate = @()
+            if ($sim.Option.Blocks -in 'allow', 'both') {
+                # Een gehandhaafde toegestane lijst blokkeert veel: de uitvoer heeft dan eerst de lijnen per uitgever en per map, dan de eerste bestanden.
+                $aggregate = @(
+                    'UITGEVER Microsoft Corporation | 21 bestanden, 88x | bijv. waappagent.exe, windowsazureguestagent.exe, collectguestlogs.exe, rdagent.exe'
+                    'UITGEVER - | 3 bestanden, 3x | bijv. unsigned-tool.exe, helper.dll'
+                    'UITGEVER nog 2 uitgevers niet getoond'
+                    'MAP \WindowsAzure\GuestAgent_2.7.41491.1175 | 12 bestanden, 40x | bijv. waappagent.exe, windowsazureguestagent.exe'
+                    'MAP \Packages\Plugins | 9 bestanden, 51x | bijv. runcommandextension.exe'
+                )
+                $rows = @(
+                    'BLOK 30x waappagent.exe | pad <vol>\WindowsAzure\GuestAgent_2.7.41491.1175\WaAppAgent.exe | proces services.exe | uitgever Microsoft Corporation | niveau 12 | beleid RISE-AppControl-Allow'
+                    'BLOK 9x runcommandextension.exe | pad <vol>\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\1.1.19\bin\runcommandextension.exe | proces waappagent.exe | uitgever Microsoft Corporation | niveau 12 | beleid RISE-AppControl-Allow'
+                )
+                if ($sim.Option.Blocks -eq 'both') { $rows += 'BLOK 4x msbuild.exe | pad <vol>\Windows\Microsoft.NET\Framework64\v4.0.30319\msbuild.exe | proces cmd.exe | uitgever Microsoft Windows | niveau 8 | beleid RISE-AppControl-Deny' }
+            }
             $total = 0
-            foreach ($row in $rows) { $total += [int] ([regex]::Match($row, '^BLOK ([0-9]+)x').Groups[1].Value) }
-            return ((@($rows) + ('RISE-VCONTROL {"ok":true,"part":"window","blocks":' + $total + ',"distinct":' + @($rows).Count + ',"read":' + ($total * 2) + ',"capped":"false","first":"2026-12-25T10:20:00Z","last":"2026-12-25T10:45:00Z"}')) -join "`n")
+            $allowTotal = 0
+            $denyTotal = 0
+            foreach ($row in $rows) {
+                $count = [int] ([regex]::Match($row, '^BLOK ([0-9]+)x').Groups[1].Value)
+                $total += $count
+                if ($row.EndsWith('Allow')) { $allowTotal += $count } else { $denyTotal += $count }
+            }
+            $manyBlocks = ($sim.Option.Blocks -in 'allow', 'both')
+            $distinct = @($rows).Count + $(if ($manyBlocks) { 21 } else { 0 })
+            return ((@($aggregate) + @($rows) + ('RISE-VCONTROL {"ok":true,"part":"window","blocks":' + $total + ',"denyBlocks":' + $denyTotal + ',"allowBlocks":' + $allowTotal + ',"distinct":' + $distinct + ',"read":' + ($total * 2) + ',"publishers":' + $(if ($manyBlocks) { 4 } else { 0 }) + ',"folders":' + $(if ($manyBlocks) { 5 } else { 0 }) + ',"capped":"false","first":"2026-12-25T10:20:00Z","last":"2026-12-25T10:45:00Z"}')) -join "`n")
         }
     }
     return 'RISE-VCONTROL {"ok":false,"part":"x","reason":"unknown-part"}'
@@ -179,13 +228,22 @@ function Get-SimBuildAnswer {
     param([string] $Text)
     $sim = $script:Sim
     $minutes = [int] ([regex]::Match($Text, '(?m)^\$RiseVariantMinutes = ([0-9]+)').Groups[1].Value)
+    $policies = [regex]::Match($Text, "(?m)^\`$RiseVariantPolicies = '([a-z]+)'").Groups[1].Value
     $sim.MinutesAsked = $minutes
+    $sim.BuildPolicies = $policies
     if ($sim.Scenario -eq 'build-fails') { return 'RISE-VARIANT {"ok":false,"action":"build","reason":"deny-not-active","detail":"de verbodsbasis van het image is niet actief"}' }
     $fireMinutes = $(if ([int] $sim.Option.FireAfterMinutes -gt 0) { [int] $sim.Option.FireAfterMinutes } else { $minutes })
     $sim.TaskRegistered = $true
     $sim.TaskFireUtc = $script:Now.AddMinutes($fireMinutes)
     $shownFire = $script:Now.AddMinutes($minutes)
-    return ("VARIANT bronnen: 2 bestanden`nVARIANT actief: verbodsbasis versie 1.0.0.0 (audit)`n" + 'RISE-VARIANT {"ok":true,"action":"build","activeVersion":"1.0.0.0","activeAudit":true,"allowVersion":"1.0.0.0","enforcedVersion":"1.0.0.1","recoveryVersion":"1.0.0.2","cip":"' + $policyFile + '","enforcedSha":"' + $enforcedSha + '","recoverySha":"' + ('cd' * 32) + '","denyRules":46,"minutes":' + $minutes + ',"nowUtc":"' + (Format-SimTime $script:Now) + '","fireUtc":"' + (Format-SimTime $(if ($sim.Option.FireAfterMinutes -gt 0) { $sim.TaskFireUtc } else { $shownFire })) + '","bootUtc":"' + (Format-SimTime $sim.BootUtc) + '","task":"RISE-Variant-Recovery"}')
+    $entries = @()
+    if ($policies -in 'deny', 'both') {
+        $entries += ('"deny":{"activeVersion":"1.0.0.0","enforcedVersion":"1.0.0.1","recoveryVersion":"1.0.0.2","cip":"' + $policyFile + '","enforcedSha":"' + $enforcedSha + '","recoverySha":"' + ('cd' * 32) + '","rules":46}')
+    }
+    if ($policies -in 'allow', 'both') {
+        $entries += ('"allow":{"activeVersion":"2.0.0.0","enforcedVersion":"2.0.0.1","recoveryVersion":"2.0.0.2","cip":"' + $allowPolicyFile + '","enforcedSha":"' + $allowEnforcedSha + '","recoverySha":"' + ('12' * 32) + '","rules":97,"unresolved":"vm-agent,run-command"}')
+    }
+    return ("VARIANT bronnen: 2 bestanden`nVARIANT actief: verbodsbasis versie 1.0.0.0 (audit)`n" + 'RISE-VARIANT {"ok":true,"action":"build","policies":"' + $policies + '","skipped":"","minutes":' + $minutes + ',"nowUtc":"' + (Format-SimTime $script:Now) + '","fireUtc":"' + (Format-SimTime $(if ($sim.Option.FireAfterMinutes -gt 0) { $sim.TaskFireUtc } else { $shownFire })) + '","bootUtc":"' + (Format-SimTime $sim.BootUtc) + '","task":"RISE-Variant-Recovery",' + ($entries -join ',') + '}')
 }
 
 function Invoke-SimCommand {
@@ -204,7 +262,7 @@ function Invoke-SimCommand {
         'vm restart' {
             $sim.Restarts++
             if ($sim.Staged -and $sim.Loaded -eq 'audit') {
-                if ($sim.Scenario -in 'enforced', 'not-enforced', 'fired', 'dead', 'fired-late') { $sim.Loaded = 'enforced' }
+                if ($sim.Scenario -in 'enforced', 'not-enforced', 'fired', 'dead', 'fired-late', 'allow-lost') { $sim.Loaded = 'enforced' }
                 if ($sim.Scenario -eq 'dead' -or $sim.Scenario -eq 'fired') { $sim.Dead = $true }
             }
             $sim.BootUtc = $script:Now
@@ -219,7 +277,8 @@ function Invoke-SimCommand {
             if ($text -match 'RISE-ENTRA \{') { return New-RunCommandAnswer -StdOut 'RISE-ENTRA {"azureAdJoined":"YES","domainJoined":"NO"}' }
             if ($text.Trim() -eq 'C:\RISE\probe.ps1') {
                 $sim.ProbeCalls++
-                $reasons = @('appcontrol-allow-not-enforced')
+                $reasons = @()
+                if ($sim.AllowLoaded -ne 'enforced') { $reasons += 'appcontrol-allow-not-enforced' }
                 if ($sim.Loaded -ne 'enforced') { $reasons += 'appcontrol-deny-not-enforced' }
                 return New-RunCommandAnswer -StdOut (New-ProbeText -Reasons $reasons)
             }
@@ -230,7 +289,12 @@ function Invoke-SimCommand {
                 return New-RunCommandAnswer -StdOut ('RISE-OVERLAY-CHUNK {"ok":true,"index":' + $index + ',"length":' + $chunk.Groups[2].Value.Length + '}')
             }
             if ($text -match '(?m)^# Build-AppControlVariant\.ps1 - ') { return New-RunCommandAnswer -StdOut (Get-SimBuildAnswer -Text $text) }
-            if ($text -match '(?m)^# Control-AppControlVariant\.ps1 - ') { return New-RunCommandAnswer -StdOut (Get-SimControlAnswer -Text $text) }
+            if ($text -match '(?m)^# Control-AppControlVariant\.ps1 - ') {
+                $controlAnswer = Get-SimControlAnswer -Text $text
+                # Een antwoord dat zoek raakt: de VM-agent was weg voor het antwoord terug was.
+                if ($null -eq $controlAnswer) { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet meer' }
+                return New-RunCommandAnswer -StdOut $controlAnswer
+            }
             return New-RunCommandAnswer -StdOut ''
         }
         default { return $null }
@@ -257,10 +321,16 @@ function New-Session {
     }
 }
 
-$script:VariantSettings = [pscustomobject]@{
-    FirstBootTimeoutMinutes = 10
-    AppControlVariant = [pscustomobject]@{ DenyBase = 'enforced'; AllowList = 'audit'; RecoveryMinutes = 60; Active = $true; FromConfig = $true }
+function New-VariantSettings {
+    param([string] $Deny = 'enforced', [string] $Allow = 'audit')
+    $policies = $(if ($Deny -eq 'enforced' -and $Allow -eq 'enforced') { 'both' } elseif ($Deny -eq 'enforced') { 'deny' } elseif ($Allow -eq 'enforced') { 'allow' } else { '' })
+    return [pscustomobject]@{
+        FirstBootTimeoutMinutes = 10
+        AppControlVariant = [pscustomobject]@{ DenyBase = $Deny; AllowList = $Allow; RecoveryMinutes = 60; Active = ($policies -ne ''); Policies = $policies; FromConfig = $true }
+    }
 }
+
+$script:VariantSettings = New-VariantSettings
 $script:VariantContext = [pscustomobject]@{ RepositoryRoot = (Get-RepositoryRoot) }
 
 # De aanvalstest en het lezen van de firewall van de eerste start hebben eigen tests; in de cyclus hieronder geven ze een vast antwoord.
@@ -298,17 +368,19 @@ function Invoke-Capture {
     return [pscustomobject]@{ Output = ($lines -join "`n"); Error = $failure; Value = $value }
 }
 
-# De context van de teststap, zoals de pipeline hem maakt, met of zonder Experiments (mode test) en met of zonder postBuild.appControlVariant.
+# De context van de teststap, zoals de pipeline hem maakt, met of zonder Experiments (mode test) en met of zonder postBuild.appControlVariant (VariantDeny en VariantAllow zijn de modi daarin; AllowList is de
+# modus van de toegestane lijst van het image zelf).
 function New-CycleContext {
-    param([string] $Name, [string] $AppControlMode = 'audit', [bool] $Experiments = $true, [bool] $WithVariant = $true, [string] $DenyBase = '')
+    param([string] $Name, [string] $AppControlMode = 'audit', [bool] $Experiments = $true, [bool] $WithVariant = $true, [string] $DenyBase = '', [string] $AllowList = '', [string] $VariantDeny = 'enforced', [string] $VariantAllow = 'audit')
 
     $config = Read-ImageConfig -Path 'image/config/rise-test.json'
     $config.postBuild.enabled = $true
     $config.appControl.mode = $AppControlMode
     if ($DenyBase) { $config.appControl | Add-Member -NotePropertyName denyBase -NotePropertyValue $DenyBase -Force }
+    if ($AllowList) { $config.appControl | Add-Member -NotePropertyName allowList -NotePropertyValue $AllowList -Force }
     $config.postBuild | Add-Member -NotePropertyName firstBootTimeoutMinutes -NotePropertyValue 10 -Force
     if ($WithVariant) {
-        $config.postBuild | Add-Member -NotePropertyName appControlVariant -NotePropertyValue ([pscustomobject]@{ denyBase = 'enforced'; allowList = 'audit'; recoveryMinutes = 60 }) -Force
+        $config.postBuild | Add-Member -NotePropertyName appControlVariant -NotePropertyValue ([pscustomobject]@{ denyBase = $VariantDeny; allowList = $VariantAllow; recoveryMinutes = 60 }) -Force
     }
     $directory = Join-Path $work $Name
     New-Item -ItemType Directory -Force -Path $directory | Out-Null
@@ -333,10 +405,10 @@ function New-CycleContext {
 
 # Een hele cyclus van een test-VM met de echte teststap en de nep-VM van de variant.
 function Invoke-VariantCycle {
-    param([string] $Name, [string] $Scenario = 'enforced', [hashtable] $Option = @{}, [string] $AppControlMode = 'audit', [bool] $Experiments = $true, [bool] $WithVariant = $true, [string] $DenyBase = '')
+    param([string] $Name, [string] $Scenario = 'enforced', [hashtable] $Option = @{}, [string] $AppControlMode = 'audit', [bool] $Experiments = $true, [bool] $WithVariant = $true, [string] $DenyBase = '', [string] $AllowList = '', [string] $VariantDeny = 'enforced', [string] $VariantAllow = 'audit')
 
     Reset-Sim -Scenario $Scenario -Option $Option
-    $context = New-CycleContext -Name $Name -AppControlMode $AppControlMode -Experiments $Experiments -WithVariant $WithVariant -DenyBase $DenyBase
+    $context = New-CycleContext -Name $Name -AppControlMode $AppControlMode -Experiments $Experiments -WithVariant $WithVariant -DenyBase $DenyBase -AllowList $AllowList -VariantDeny $VariantDeny -VariantAllow $VariantAllow
     $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
     $hook = $captured.Value
     return [pscustomobject]@{
@@ -350,16 +422,17 @@ function Invoke-VariantCycle {
     }
 }
 
-# Draait de start van de variant met een bewaker, zoals de cyclus dat doet. Geeft de staat, de bewaker en een eventuele fout.
+# Draait de start van de variant met een bewaker, zoals de cyclus dat doet. Geeft de staat, de bewaker en een eventuele fout. Policies is deny (de standaard), allow of both.
 function Invoke-Start {
-    param([string] $Scenario, [hashtable] $Option = @{}, [switch] $Complete, [int] $DeadlineMinutes = 0)
+    param([string] $Scenario, [hashtable] $Option = @{}, [switch] $Complete, [int] $DeadlineMinutes = 0, [string] $Policies = 'deny')
     Reset-Sim -Scenario $Scenario -Option $Option
     if ($DeadlineMinutes -gt 0) { Set-RunDeadline -Utc $baseTime.AddMinutes($DeadlineMinutes) }
+    $settings = New-VariantSettings -Deny $(if ($Policies -in 'deny', 'both') { 'enforced' } else { 'audit' }) -Allow $(if ($Policies -in 'allow', 'both') { 'enforced' } else { 'audit' })
     $session = New-Session
     $guard = Enter-VmGuard -Session $session
-    $state = New-AppControlVariantState -Settings $script:VariantSettings
+    $state = New-AppControlVariantState -Settings $settings -Policies $Policies
     $failure = ''
-    try { Invoke-AppControlVariantStart -Session $session -Guard $guard -State $state -Context $script:VariantContext -Settings $script:VariantSettings }
+    try { Invoke-AppControlVariantStart -Session $session -Guard $guard -State $state -Context $script:VariantContext -Settings $settings }
     catch { $failure = $_.Exception.Message }
     finally { Set-RunDeadline -Utc $null }
     if ($Complete -and -not $failure) { Complete-AppControlVariant -Session $session -Guard $guard -State $state }
@@ -371,22 +444,28 @@ function Invoke-Start {
 # --- De toetsen ---
 
 try {
-    Invoke-ImageTest -Name 'Configuratie: postBuild.appControlVariant staat alleen in rise-smoke-test-variant.json (een kopie van rise-smoke-test.json), het schema weigert onbekende sleutels en een te korte of te lange knop, en fase 1 weigert allowList enforced' -Action {
+    Invoke-ImageTest -Name 'Configuratie: postBuild.appControlVariant staat alleen in de drie eigen configuraties (kopieen van rise-smoke-test.json: verbodsbasis, toegestane lijst, beide), het schema weigert onbekende sleutels en een te korte of te lange knop, en een sleutel zonder enige beleidsregel op enforced wordt geweigerd' -Action {
         $withVariant = @(Get-ChildItem -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config') -Filter '*.json' -File | Where-Object {
                 $json = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
                 $postBuild = Get-OptionalProperty -InputObject $json -Name 'postBuild'
                 $null -ne (Get-OptionalProperty -InputObject $postBuild -Name 'appControlVariant' -Default $null)
-            } | ForEach-Object { $_.Name })
-        Assert-Equal 'rise-smoke-test-variant.json' ($withVariant -join ',') 'alleen de eigen configuratie vraagt de variant, nooit een gewone'
+            } | ForEach-Object { $_.Name } | Sort-Object)
+        Assert-Equal 'rise-smoke-test-variant-beide.json,rise-smoke-test-variant-lijst.json,rise-smoke-test-variant.json' ($withVariant -join ',') 'alleen de eigen configuraties vragen de variant, nooit een gewone'
         $base = Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config\rise-smoke-test.json') -Raw | ConvertFrom-Json
-        $copy = Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config\rise-smoke-test-variant.json') -Raw | ConvertFrom-Json
-        $copy.postBuild.PSObject.Properties.Remove('appControlVariant')
-        Assert-Equal ($base | ConvertTo-Json -Depth 20) ($copy | ConvertTo-Json -Depth 20) 'verder is het rise-smoke-test.json'
-        $config = Read-ImageConfig -Path 'image/config/rise-smoke-test-variant.json' -CheckPacks
-        $settings = Get-PostBuildSettings -Config $config
-        Assert-True ($settings.AppControlVariant.Active -and $settings.AppControlVariant.DenyBase -eq 'enforced' -and $settings.AppControlVariant.AllowList -eq 'audit' -and $settings.AppControlVariant.RecoveryMinutes -eq 60) 'de instellingen: de verbodsbasis gehandhaafd, de toegestane lijst audit, 60 minuten'
+        $expected = @{ 'rise-smoke-test-variant.json' = @('enforced', 'audit', 'deny'); 'rise-smoke-test-variant-lijst.json' = @('audit', 'enforced', 'allow'); 'rise-smoke-test-variant-beide.json' = @('enforced', 'enforced', 'both') }
+        foreach ($name in $expected.Keys) {
+            $copy = Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) "image\config\$name") -Raw | ConvertFrom-Json
+            $copy.postBuild.PSObject.Properties.Remove('appControlVariant')
+            Assert-Equal ($base | ConvertTo-Json -Depth 20) ($copy | ConvertTo-Json -Depth 20) "$name : verder is het rise-smoke-test.json"
+            $config = Read-ImageConfig -Path "image/config/$name" -CheckPacks
+            $settings = Get-PostBuildSettings -Config $config
+            $variant = $settings.AppControlVariant
+            Assert-True ($variant.Active -and $variant.DenyBase -eq $expected[$name][0] -and $variant.AllowList -eq $expected[$name][1] -and $variant.Policies -eq $expected[$name][2] -and $variant.RecoveryMinutes -eq 60) "$name : de instellingen ($($variant.DenyBase), $($variant.AllowList), $($variant.Policies), $($variant.RecoveryMinutes) minuten)"
+            Assert-ImageConfig -ConfigText (Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) "image\config\$name") -Raw)
+        }
         $plain = Get-PostBuildSettings -Config (Read-ImageConfig -Path 'image/config/rise-smoke-test.json' -CheckPacks)
-        Assert-True (-not $plain.AppControlVariant.Active -and -not $plain.AppControlVariant.FromConfig -and $plain.AppControlVariant.DenyBase -eq 'audit' -and $plain.AppControlVariant.AllowList -eq 'audit') 'zonder de sleutel verandert er niets: audit en audit'
+        Assert-True (-not $plain.AppControlVariant.Active -and -not $plain.AppControlVariant.FromConfig -and $plain.AppControlVariant.DenyBase -eq 'audit' -and $plain.AppControlVariant.AllowList -eq 'audit' -and $plain.AppControlVariant.Policies -eq '') 'zonder de sleutel verandert er niets: audit en audit'
+        $settings = Get-PostBuildSettings -Config (Read-ImageConfig -Path 'image/config/rise-smoke-test-variant.json' -CheckPacks)
         Assert-True (-not (Test-AppControlVariantRequested -Settings $plain) -and (Test-AppControlVariantRequested -Settings $settings) -and -not (Test-AppControlVariantRequested -Settings $null)) 'Test-AppControlVariantRequested'
 
         $text = Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config\rise-smoke-test-variant.json') -Raw
@@ -396,7 +475,7 @@ try {
             @{ Pattern = 'schema'; Name = 'een onbekende modus'; Change = { param($c) $c.postBuild.appControlVariant.denyBase = 'maybe' } },
             @{ Pattern = 'schema'; Name = 'een knop van 5 minuten'; Change = { param($c) $c.postBuild.appControlVariant.recoveryMinutes = 5 } },
             @{ Pattern = 'schema'; Name = 'een knop van 120 minuten'; Change = { param($c) $c.postBuild.appControlVariant.recoveryMinutes = 120 } },
-            @{ Pattern = 'fase 1'; Name = 'allowList enforced'; Change = { param($c) $c.postBuild.appControlVariant.allowList = 'enforced' } }
+            @{ Pattern = 'geen van beide beleidsregels'; Name = 'beide beleidsregels op audit'; Change = { param($c) $c.postBuild.appControlVariant.denyBase = 'audit' } }
         )
         foreach ($mutation in $mutations) {
             $changed = Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config\rise-smoke-test-variant.json') -Raw | ConvertFrom-Json
@@ -405,6 +484,30 @@ try {
             try { Assert-ImageConfig -ConfigText ($changed | ConvertTo-Json -Depth 10) } catch { $threw = $_.Exception.Message }
             Assert-True ($threw -match $mutation.Pattern) "$($mutation.Name) wordt geweigerd (fout: '$threw')"
         }
+    }
+
+    Invoke-ImageTest -Name 'Welke beleidsregels de variant echt vervangt: wat de configuratie vraagt en wat het image nog in audit heeft; een beleid dat het image al gehandhaafd heeft wordt overgeslagen met een waarschuwing' -Action {
+        $both = New-VariantSettings -Deny 'enforced' -Allow 'enforced'
+        $denyOnly = New-VariantSettings -Deny 'enforced' -Allow 'audit'
+        $allowOnly = New-VariantSettings -Deny 'audit' -Allow 'enforced'
+        $cases = @(
+            @{ Name = 'beide in audit in het image'; Settings = $both; Image = @{ Mode = 'audit'; DenyBase = 'audit'; AllowList = 'audit' }; Policies = 'both'; Warnings = 0 }
+            @{ Name = 'alleen de verbodsbasis gevraagd'; Settings = $denyOnly; Image = @{ Mode = 'audit'; DenyBase = 'audit'; AllowList = 'audit' }; Policies = 'deny'; Warnings = 0 }
+            @{ Name = 'alleen de lijst gevraagd'; Settings = $allowOnly; Image = @{ Mode = 'audit'; DenyBase = 'audit'; AllowList = 'audit' }; Policies = 'allow'; Warnings = 0 }
+            @{ Name = 'beide gevraagd, het image heeft de verbodsbasis al gehandhaafd (een gemengde bouw)'; Settings = $both; Image = @{ Mode = 'audit'; DenyBase = 'enforced'; AllowList = 'audit' }; Policies = 'allow'; Warnings = 1 }
+            @{ Name = 'de verbodsbasis gevraagd, het image heeft hem al gehandhaafd'; Settings = $denyOnly; Image = @{ Mode = 'audit'; DenyBase = 'enforced'; AllowList = 'audit' }; Policies = ''; Warnings = 2 }
+            @{ Name = 'het hele image is gehandhaafd'; Settings = $both; Image = @{ Mode = 'enforced'; DenyBase = 'enforced'; AllowList = 'enforced' }; Policies = ''; Warnings = 1 }
+        )
+        foreach ($case in $cases) {
+            $plan = Get-AppControlVariantPlan -Settings $case.Settings -AppControl ([pscustomobject] $case.Image)
+            Assert-Equal $case.Policies $plan.Policies "$($case.Name): de beleidsregels"
+            Assert-Equal $case.Warnings @($plan.Warnings).Count "$($case.Name): het aantal waarschuwingen ($(@($plan.Warnings) -join ' | '))"
+        }
+        Assert-Equal 'deny' (@(Get-VariantRole -Policies 'deny') -join ',') 'rollen: deny'
+        Assert-Equal 'allow' (@(Get-VariantRole -Policies 'allow') -join ',') 'rollen: allow'
+        Assert-Equal 'deny,allow' (@(Get-VariantRole -Policies 'both') -join ',') 'rollen: de verbodsbasis eerst, de toegestane lijst (die direct werkt) als laatste'
+        Assert-True ((Get-VariantBanner -Policies 'deny') -eq 'experiment: de verbodsbasis is op de test-VM gehandhaafd met een variant van het beleid uit de repository; dit bewijst dat beleid, NIET het image; de test telt nooit als geslaagd') 'de banner van de verbodsbasis'
+        Assert-True ((Get-VariantBanner -Policies 'allow').Contains('de toegestane lijst is op de test-VM gehandhaafd') -and (Get-VariantBanner -Policies 'both').Contains('de verbodsbasis en de toegestane lijst is op de test-VM gehandhaafd')) 'de banner van de lijst en van beide'
     }
 
     Invoke-ImageTest -Name 'Het pakket met de bronnen: twee bestanden (de generator en block-list.json), SHA-256 per bestand en van het geheel, stukken van hoogstens 20000 tekens die samen het pakket zijn, en de namen uit de verbodslijst' -Action {
@@ -446,6 +549,17 @@ try {
         $marker = ConvertFrom-VariantMarker -Text "VARIANT regel`nRISE-VARIANT {`"ok`":true,`"n`":1}`nRISE-VARIANT {`"ok`":false,`"n`":2}" -Marker 'RISE-VARIANT'
         Assert-True ($marker.n -eq 2 -and $marker.ok -eq $false) 'de laatste resultaatregel telt'
         Assert-True ($null -eq (ConvertFrom-VariantMarker -Text 'RISE-VARIANT {kapot' -Marker 'RISE-VARIANT') -and $null -eq (ConvertFrom-VariantMarker -Text '' -Marker 'RISE-VARIANT')) 'een kapotte of lege uitvoer geeft niets'
+
+        # Per beleid zijn de bestanden anders: de lijst heeft platform-signers.json nodig, niet block-list.json; beide heeft ze alle drie.
+        $allow = New-AppControlVariantPackage -RepositoryRoot (Get-RepositoryRoot) -Policies 'allow'
+        Assert-Equal 'RiseAppControlPolicy.psm1,platform-signers.json' (@($allow.Files | ForEach-Object { $_.Name }) -join ',') 'allow: de generator en platform-signers.json'
+        Assert-Equal 0 @($allow.BlockNames).Count 'allow: geen namen uit de verbodslijst'
+        $both = New-AppControlVariantPackage -RepositoryRoot (Get-RepositoryRoot) -Policies 'both'
+        Assert-Equal 'RiseAppControlPolicy.psm1,block-list.json,platform-signers.json' (@($both.Files | ForEach-Object { $_.Name }) -join ',') 'both: de generator, de verbodslijst en de ondertekenaars'
+        Assert-True (@($both.BlockNames) -contains 'msbuild.exe') 'both: de namen uit de verbodslijst'
+        Assert-True (@($both.Chunks | Where-Object { $_.Length -gt 20000 }).Count -eq 0 -and $both.Text -match '^[A-Za-z0-9+/=|~._-]+$') 'both: stukken van hoogstens 20000 tekens met alleen toegestane tekens'
+        $withPolicies = New-VariantScriptText -Name 'Build-AppControlVariant.ps1' -Variable ([ordered]@{ RiseVariantPolicies = 'both'; RiseVariantMinutes = 60 })
+        Assert-True ($withPolicies.StartsWith("`$RiseVariantPolicies = 'both'`n`$RiseVariantMinutes = 60`n")) 'de variabele met de beleidsregels staat in het voorvoegsel'
     }
 
     Invoke-ImageTest -Name 'De variant, scenario gehandhaafd: bouwen, de herstelknop, activeren, herstarten, de agent terug, de probe en de kanarie in het gehandhaafde venster; aan het einde de 3077-lijst en de herstelknop weg' -Action {
@@ -477,10 +591,10 @@ try {
         $result = [pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $state; Acceptance = $null }
         $text = (@(Get-AppControlVariantSectionLine -Result $result) -join "`n")
         Assert-True ($text.Contains('- Uitkomst: de verbodsbasis was na de herstart gehandhaafd en de agent bleef bereikbaar; de herstelknop is niet afgegaan.')) "de uitkomst`n$text"
-        Assert-True ($text.Contains('actieve versie van de verbodsbasis 1.0.0.0 (audit), gehandhaafde variant 1.0.0.1, herstelvariant (auditkopie) 1.0.0.2; 46 verbodsregels')) 'de versies'
+        Assert-True ($text.Contains('| verbodsbasis | 1.0.0.0 (audit) | 1.0.0.1 | 1.0.0.2 | 46 verbodsregels uit block-list.json | n.v.t. |')) "de versies in de tabel`n$text"
         Assert-True ($text.Contains('afgegaan: nee (de verbodsbasis heeft nog de versie van de variant (1.0.0.1); de taak is niet afgegaan); weggehaald na de tests')) 'de herstelknop: niet afgegaan en weggehaald'
         Assert-True ($text.Contains('Taalmodus van de Run Command op de VM: ConstrainedLanguage (de kanarie en de aanvalstest hebben FullLanguage nodig en kunnen dan niet draaien)')) 'de taalmodus'
-        Assert-True ($text.Contains('| msbuild.exe | 4 | ja (verwacht) | Microsoft Windows | 8 | cmd.exe |') -and $text.Contains('alle geblokkeerde bestanden staan in block-list.json (verwacht)')) 'de lijst met blokkades, alle in de verbodslijst'
+        Assert-True ($text.Contains('| msbuild.exe | 4 | ja (verwacht) | Microsoft Windows | 8 | cmd.exe |') -and $text.Contains('alle door de verbodsbasis geblokkeerde bestanden staan in block-list.json (verwacht)')) 'de lijst met blokkades, alle in de verbodslijst'
         Assert-True ($text.Contains('NIET gemeten: of Run Command in het gehandhaafde venster FullLanguage of Constrained Language Mode draait')) 'wat niet gemeten is'
         Assert-True ($text -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') 'geen ID in de sectie'
         Assert-True ((Get-AppControlVariantStatusText -State $state).StartsWith('de verbodsbasis was na de herstart gehandhaafd')) 'de zin voor de regel van de VM'
@@ -537,6 +651,103 @@ try {
         Assert-True $run.Guard.Variant.Cleared 'de bewaker wacht niet meer'
         $text = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $state; Acceptance = $null })) -join "`n")
         Assert-True ($text.Contains('afgegaan: JA') -and $text.Contains('een eenmalige taak die is afgegaan') -and $text.Contains('POST-MORTEM:')) 'de sectie: afgegaan, de taak is niet weggehaald, de post-mortem'
+    }
+
+    Invoke-ImageTest -Name 'De variant, alleen de toegestane lijst (allow): het pakket heeft platform-signers.json, alleen de lijst wordt geactiveerd (en werkt direct), de verbodsbasis blijft in audit, en de sectie toont de tabellen per uitgever en per map' -Action {
+        $run = Invoke-Start -Scenario 'enforced' -Policies 'allow' -Option @{ Blocks = 'allow' } -Complete
+        $state = $run.State
+        $sim = $script:Sim
+        Assert-Equal '' $run.Failure "geen fout (fout: '$($run.Failure)')"
+        Assert-Equal 'gehandhaafd' $state.Outcome "de uitkomst (notities: $(@($state.Notes) -join ' | '))"
+        Assert-Equal 'allow' $sim.BuildPolicies 'de bouwstap kreeg RiseVariantPolicies = allow'
+        Assert-Equal 'allow' ($sim.Activations -join ',') 'alleen de toegestane lijst is geactiveerd'
+        Assert-Equal ('C:\Windows\Temp\rise-variant\enforced\' + $allowPolicyFile) $sim.ActivatedPath 'CiTool kreeg het beleidsbestand van de lijst'
+        Assert-True ($sim.AllowLoaded -eq 'enforced' -and $sim.Loaded -eq 'audit') 'de lijst is gehandhaafd, de verbodsbasis bleef audit'
+        Assert-Equal 'state,activate,state,state,task,state,window,remove' ($sim.Parts -join ',') 'dezelfde volgorde als bij de verbodsbasis, met een activering'
+        Assert-True ($state.After.AllowVersion -eq '2.0.0.1' -and $state.After.AllowAudit -eq $false -and $state.After.DenyVersion -eq '1.0.0.0' -and $state.After.DenyAudit -eq $true) 'de staat na de herstart: de lijst 2.0.0.1 zonder audit, de verbodsbasis nog 1.0.0.0 in audit'
+        Assert-Equal 'appcontrol-deny-not-enforced' (@($state.Probe.Probe.reasons) -join ',') 'de probe: alleen de verbodsbasis is niet gehandhaafd'
+        Assert-True ((Get-VariantBuiltRole -Build $state.Build) -join ',' -eq 'allow') 'de bouwstap maakte alleen het beleid allow'
+        $package = $state.Package.Files | ForEach-Object { $_.Name }
+        Assert-Equal 'RiseAppControlPolicy.psm1,platform-signers.json' ($package -join ',') 'het pakket: de generator en de ondertekenaars'
+        Assert-Equal 0 @($state.BlockNames).Count 'geen namen uit de verbodslijst'
+
+        $text = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $state; Acceptance = $null })) -join "`n")
+        Assert-True ($text.Contains('experiment: de toegestane lijst is op de test-VM gehandhaafd')) 'de banner noemt de lijst'
+        Assert-True ($text.Contains('| toegestane lijst | 2.0.0.0 (audit) | 2.0.0.1 | 2.0.0.2 |') -and $text.Contains('vm-agent,run-command')) "de tabel met het beleid en de onopgeloste platformonderdelen`n$text"
+        Assert-True ($text.Contains('| Microsoft Corporation | 21 | 88 |') -and $text.Contains('Per uitgever') -and $text.Contains('Per map') -and $text.Contains('| \Packages\Plugins | 9 | 51 |')) "de tabellen per uitgever en per map`n$text"
+        Assert-True ($text.Contains('(nog 2 uitgevers niet getoond: de uitvoer van Run Command is begrensd)')) 'het aantal niet getoonde uitgevers'
+        Assert-True ($text.Contains('| waappagent.exe | 30 | n.v.t. (toegestane lijst) | Microsoft Corporation | 12 | services.exe |') -and -not $text.Contains('**nee (onverwacht)**')) 'een blokkade van de lijst staat niet in de verbodslijst en is daarom niet onverwacht'
+        Assert-True ($text.Contains('Nog 21 geblokkeerde bestanden staan niet in deze tabel')) "de rest van de bestanden wordt geteld`n$text"
+        Assert-True ($text.Contains('door de verbodsbasis 0 en door de toegestane lijst 39')) 'de blokkades per beleid'
+        Assert-True ($text.Contains('in een gehandhaafde toegestane lijst hoort appcontrol-allow-not-enforced weg te zijn')) 'de verwachting van de probe voor de lijst'
+        Assert-True ($text.Contains('NIET gemeten: of Run Command in het gehandhaafde venster FullLanguage of Constrained Language Mode draait')) 'wat niet gemeten is'
+        Assert-True ((Get-AppControlVariantProblem -State $state).Contains('experiment: de toegestane lijst is op de test-VM gehandhaafd')) 'de test telt nooit als geslaagd, met de banner van de lijst'
+        Assert-True ((Get-AppControlVariantOutcomeText -State $state).StartsWith('de toegestane lijst was na de herstart gehandhaafd en de agent bleef bereikbaar')) 'de uitkomst in woorden'
+    }
+
+    Invoke-ImageTest -Name 'De variant, beide beleidsregels (both), scenario gehandhaafd: de verbodsbasis eerst, de lijst als laatste, elk met de eigen beleids-ID en controlesom; na de herstart zijn beide gehandhaafd' -Action {
+        $run = Invoke-Start -Scenario 'enforced' -Policies 'both' -Option @{ Blocks = 'both' } -Complete
+        $state = $run.State
+        $sim = $script:Sim
+        Assert-Equal '' $run.Failure "geen fout (fout: '$($run.Failure)')"
+        Assert-Equal 'gehandhaafd' $state.Outcome "de uitkomst (notities: $(@($state.Notes) -join ' | '))"
+        Assert-Equal 'both' $sim.BuildPolicies 'de bouwstap kreeg RiseVariantPolicies = both'
+        Assert-Equal 'deny,allow' ($sim.Activations -join ',') 'de verbodsbasis eerst, de lijst (die direct werkt) als laatste'
+        Assert-Equal 'state,activate,activate,state,state,task,state,window,remove' ($sim.Parts -join ',') 'staat, twee activeringen, staat na de herstart, staat na de probe, taak, staat, venster en weghalen'
+        Assert-True ($sim.Loaded -eq 'enforced' -and $sim.AllowLoaded -eq 'enforced') 'beide zijn gehandhaafd geladen'
+        Assert-Equal 2 @($state.Activations).Count 'twee activeringen bewaard'
+        Assert-True ($state.Enforced -and $state.Fired -eq $false -and $state.Removal.Removed) 'gehandhaafd, de knop niet afgegaan en weggehaald'
+        Assert-Equal 0 @($state.Probe.Probe.reasons).Count 'de probe heeft geen enkele reden meer: beide beleidsregels zijn gehandhaafd'
+        Assert-Equal 3 @($state.Package.Files).Count 'het pakket heeft de generator, de verbodslijst en de ondertekenaars'
+        Assert-True (@($state.BlockNames) -contains 'msbuild.exe') 'de namen uit de verbodslijst zijn bekend'
+        $text = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $state; Acceptance = $null })) -join "`n")
+        Assert-True ($text.Contains('experiment: de verbodsbasis en de toegestane lijst is op de test-VM gehandhaafd')) 'de banner noemt beide'
+        Assert-True ($text.Contains('| verbodsbasis | 1.0.0.0 (audit) | 1.0.0.1 | 1.0.0.2 |') -and $text.Contains('| toegestane lijst | 2.0.0.0 (audit) | 2.0.0.1 | 2.0.0.2 |')) 'een rij per beleid'
+        Assert-True ($text.Contains('Activering met CiTool --update-policy (in deze volgorde): verbodsbasis: gelukt; toegestane lijst: gelukt')) "de activeringen in de sectie`n$text"
+        Assert-True ($text.Contains('| msbuild.exe | 4 | ja (verwacht) |') -and $text.Contains('| waappagent.exe | 30 | n.v.t. (toegestane lijst) |')) 'een blokkade van de verbodsbasis wordt tegen de verbodslijst gelegd, die van de lijst niet'
+        Assert-True ($text.Contains('door de verbodsbasis 4 en door de toegestane lijst 39')) 'de blokkades per beleid'
+        Assert-True ((Get-AppControlVariantOutcomeText -State $state).StartsWith('de verbodsbasis en de toegestane lijst waren na de herstart gehandhaafd')) 'de uitkomst in woorden, meervoud'
+    }
+
+    Invoke-ImageTest -Name 'De variant, de toegestane lijst breekt de VM-agent voor het antwoord van de activering terug is: het antwoord is onzeker, de pipeline herstart toch, wacht op de herstelknop en leest de post-mortem met de uitgevers' -Action {
+        $run = Invoke-Start -Scenario 'allow-lost' -Policies 'both' -Option @{ Blocks = 'both' } -Complete
+        $state = $run.State
+        $sim = $script:Sim
+        Assert-Equal '' $run.Failure "geen fout (fout: '$($run.Failure)')"
+        Assert-Equal 'herstelknop-afgegaan' $state.Outcome "de uitkomst (notities: $(@($state.Notes) -join ' | '))"
+        Assert-Equal 'deny,allow' ($sim.Activations -join ',') 'beide activeringen zijn gevraagd; het antwoord van de tweede kwam niet terug'
+        Assert-Equal 'state,activate,activate,state,window,task' ($sim.Parts -join ',') 'na de herstelknop: staat, venster en taak (post-mortem)'
+        Assert-Equal 1 $sim.Restarts 'de pipeline herstartte toch'
+        $notes = (@($state.Notes) -join ' | ')
+        Assert-True ($notes.Contains('het antwoord van de activering van de toegestane lijst is niet binnengekomen')) "de notitie noemt het zoekgeraakte antwoord: $notes"
+        Assert-True ($notes.Contains('met de herstelknop als vangnet')) 'de notitie noemt het vangnet'
+        Assert-True ($state.Fired -eq $true -and $state.AgentLost -and $state.PostMortem -and -not $state.Enforced) 'afgegaan, agent verloren, post-mortem gedaan'
+        Assert-Equal 'recovery,recovery' "$($sim.Loaded),$($sim.AllowLoaded)" 'beide beleidsregels hebben weer de herstelversie'
+        Assert-True ($state.FiredEvidence.Contains('de verbodsbasis heeft weer de herstelversie 1.0.0.2 (auditkopie) en de toegestane lijst heeft weer de herstelversie 2.0.0.2 (auditkopie)')) "het bewijs noemt beide: $($state.FiredEvidence)"
+        Assert-True ($notes.Contains('dit werd geblokkeerd: waappagent.exe (30x, uitgever Microsoft Corporation)') -and $notes.Contains('per uitgever: Microsoft Corporation (21 bestanden)')) "de melding noemt de bestanden en de uitgevers: $notes"
+        Assert-True ($run.Guard.Variant.Cleared) 'de bewaker wacht niet meer'
+        $text = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $state; Acceptance = $null })) -join "`n")
+        Assert-True ($text.Contains('Activering met CiTool --update-policy (in deze volgorde): verbodsbasis: gelukt; toegestane lijst: het antwoord kwam niet binnen (onzeker)')) "de sectie: de tweede activering was onzeker`n$text"
+        Assert-True ($text.Contains('POST-MORTEM: de gehandhaafde ronde brak de VM-agent: dit werd geblokkeerd: waappagent.exe')) 'de POST-MORTEM-regel'
+        Assert-True ((Get-AppControlVariantOutcomeText -State $state).Contains('zette de verbodsbasis en de toegestane lijst terug in audit')) 'de uitkomst in woorden: beide terug in audit'
+    }
+
+    Invoke-ImageTest -Name 'De variant, CiTool weigert de tweede activering (de lijst): een echte mislukking, geen herstart, de herstelknop wordt weggehaald en de notitie noemt welk beleid' -Action {
+        $run = Invoke-Start -Scenario 'activate-fails' -Policies 'both' -Option @{ ActivateFailsFor = 'allow' } -Complete
+        $state = $run.State
+        $sim = $script:Sim
+        Assert-Equal 'activeren-mislukt' $state.Outcome 'de uitkomst'
+        Assert-Equal 'deny,allow' ($sim.Activations -join ',') 'de verbodsbasis lukte, de lijst niet'
+        Assert-Equal 'state,activate,activate,remove' ($sim.Parts -join ',') 'staat, twee activeringen, de knop weghalen'
+        Assert-True ($sim.Restarts -eq 0 -and -not $sim.TaskRegistered -and $run.Guard.Variant.Cleared) 'geen herstart, de knop is weg en de bewaker wacht niet meer'
+        Assert-True ((@($state.Notes) -join ' ').Contains('CiTool activeerde de gehandhaafde variant niet (toegestane lijst)')) 'de notitie noemt de toegestane lijst'
+    }
+
+    Invoke-ImageTest -Name 'De variant, bouwen mislukt omdat het beleid van het image niet actief is, of een rol zonder auditversie: de bouwstap meldt de reden en er wordt niets geactiveerd' -Action {
+        $run = Invoke-Start -Scenario 'build-fails' -Policies 'allow' -Complete
+        Assert-Equal 'bouwen-mislukt' $run.State.Outcome 'de uitkomst'
+        Assert-Equal '' ($script:Sim.Parts -join ',') 'geen enkel controledeel draaide'
+        Assert-Equal 'allow' $script:Sim.BuildPolicies 'ook hier vroeg de pipeline om de lijst'
     }
 
     Invoke-ImageTest -Name 'De variant, bouwen mislukt: er wordt niets geactiveerd, niet herstart en geen herstelknop gezet' -Action {
@@ -703,7 +914,7 @@ try {
         Assert-Equal 'state,activate,state,state,task,state,window,remove' ($run.Sim.Parts -join ',') 'de delen van de variant op de VM'
         Assert-True ($run.Section.Contains('#### Test-VM 1') -and $run.Section.Contains('- Uitkomst: de verbodsbasis was na de herstart gehandhaafd')) "de sectie: $($run.Section)"
         Assert-True ($run.Section.Contains('voorbereiding ok; geblokkeerd 4, toegestaan 1, afwezig 1, niet te beoordelen 0')) 'de aanvalstest van deze VM staat in de sectie'
-        Assert-True ($run.Lines.Contains("Gehandhaafde variant (experiment, verbodsbasis op de test-VM): de verbodsbasis was na de herstart gehandhaafd")) "de regel van de VM: $($run.Lines)"
+        Assert-True ($run.Lines.Contains("Gehandhaafde variant (experiment, de verbodsbasis op de test-VM): de verbodsbasis was na de herstart gehandhaafd")) "de regel van de VM: $($run.Lines)"
         Assert-True ($run.Output.Contains('De gehandhaafde variant (verbodsbasis) is op de test-VM geactiveerd')) 'de uitvoer meldt de activering'
     }
 
@@ -731,6 +942,32 @@ try {
         Assert-True ($null -eq $run.Cycle.Variant) 'geen variant'
         Assert-Equal 0 @($run.Sim.Parts).Count 'geen controledeel op de VM'
         Assert-Equal 1 @($run.Cycle.Warnings | Where-Object { $_.Contains('de verbodsbasis van het image is al gehandhaafd') }).Count 'de waarschuwing'
+    }
+
+    Invoke-ImageTest -Name 'De cyclus: beide beleidsregels gevraagd op een image waarvan de verbodsbasis al gehandhaafd is (een gemengde bouw): alleen de lijst wordt vervangen, met een waarschuwing voor de verbodsbasis' -Action {
+        $run = Invoke-VariantCycle -Name 'cycle-3c' -DenyBase 'enforced' -VariantDeny 'enforced' -VariantAllow 'enforced' -Option @{ Blocks = 'allow' }
+        $cycle = $run.Cycle
+        Assert-Equal '' $run.Error "geen fout van de teststap: $($run.Error)"
+        Assert-True ($null -ne $cycle.Variant -and $cycle.Variant.Policies -eq 'allow') "alleen de lijst blijft over (beleidsregels: $($cycle.Variant.Policies))"
+        Assert-Equal 'allow' $run.Sim.BuildPolicies 'de bouwstap kreeg alleen de lijst'
+        Assert-Equal 'allow' ($run.Sim.Activations -join ',') 'alleen de lijst is geactiveerd'
+        Assert-Equal 1 @($cycle.Warnings | Where-Object { $_.Contains('de verbodsbasis van het image is al gehandhaafd') }).Count 'de waarschuwing voor de verbodsbasis'
+        Assert-True (-not $cycle.Passed) 'de test telt nooit als geslaagd'
+        Assert-Equal 1 @($cycle.Problems | Where-Object { $_.StartsWith('postBuild.appControlVariant staat aan, dus de test telt niet mee: experiment: de toegestane lijst is op de test-VM gehandhaafd') }).Count 'het bezwaar noemt de lijst'
+    }
+
+    Invoke-ImageTest -Name 'De cyclus: met beide beleidsregels op enforced in de configuratie draait de variant met beide, de regel van de VM en het bezwaar noemen beide, en de sectie staat in de samenvatting' -Action {
+        $run = Invoke-VariantCycle -Name 'cycle-6' -VariantDeny 'enforced' -VariantAllow 'enforced' -Option @{ Blocks = 'both' }
+        $cycle = $run.Cycle
+        Assert-Equal '' $run.Error "geen fout van de teststap: $($run.Error)"
+        Assert-Equal '' $cycle.Failure "geen fout van de cyclus: $($cycle.Failure)"
+        Assert-True ($null -ne $cycle.Variant -and $cycle.Variant.Policies -eq 'both' -and $cycle.Variant.Outcome -eq 'gehandhaafd') "beide gehandhaafd (uitkomst: $($cycle.Variant.Outcome); notities: $(@($cycle.Variant.Notes) -join ' | '))"
+        Assert-Equal 'both' $run.Sim.BuildPolicies 'de bouwstap kreeg beide'
+        Assert-Equal 'deny,allow' ($run.Sim.Activations -join ',') 'de verbodsbasis eerst, de lijst als laatste'
+        Assert-True (-not $cycle.Passed) 'de test telt nooit als geslaagd'
+        Assert-Equal 1 @($cycle.Problems | Where-Object { $_.StartsWith('postBuild.appControlVariant staat aan, dus de test telt niet mee: experiment: de verbodsbasis en de toegestane lijst is op de test-VM gehandhaafd') }).Count 'het bezwaar noemt beide'
+        Assert-True ($run.Lines.Contains('Gehandhaafde variant (experiment, de verbodsbasis en de toegestane lijst op de test-VM): de verbodsbasis en de toegestane lijst waren na de herstart gehandhaafd')) "de regel van de VM: $($run.Lines)"
+        Assert-True ($run.Section.Contains('| toegestane lijst | 2.0.0.0 (audit) | 2.0.0.1 | 2.0.0.2 |') -and $run.Section.Contains('| Microsoft Corporation | 21 | 88 |')) 'de sectie heeft de tabellen van de lijst'
     }
 
     Invoke-ImageTest -Name 'De cyclus: een gehandhaafde ronde die de VM-agent breekt zonder herstel geeft een fout van de VM, de sectie meldt het en de VM wordt toch verwijderd' -Action {

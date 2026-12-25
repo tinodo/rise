@@ -502,14 +502,14 @@ try {
         }
     }
 
-    Invoke-ImageTest -Name 'Mode test met postBuild.appControlVariant: alleen in rise-smoke-test-variant.json (een kopie van rise-smoke-test.json), mode build en check weigeren die configuratie vóór er iets gebeurt, en de samenvatting noemt de variant en toont de sectie' -Action {
+    Invoke-ImageTest -Name 'Mode test met postBuild.appControlVariant: alleen in de drie eigen configuraties (rise-smoke-test-variant.json, -lijst en -beide, kopieen van rise-smoke-test.json), mode build en check weigeren die configuraties vóór er iets gebeurt, en de samenvatting noemt de variant en toont de sectie' -Action {
         $variantConfig = 'image/config/rise-smoke-test-variant.json'
         $banner = 'experiment: de verbodsbasis is op de test-VM gehandhaafd met een variant van het beleid uit de repository; dit bewijst dat beleid, NIET het image; de test telt nooit als geslaagd'
         $withVariant = @(Get-ChildItem -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config') -Filter '*.json' -File | Where-Object {
                 $json = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
                 $null -ne (Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $json -Name 'postBuild') -Name 'appControlVariant' -Default $null)
-            } | ForEach-Object { $_.Name })
-        Assert-Equal 'rise-smoke-test-variant.json' ($withVariant -join ',') 'alleen de eigen configuratie vraagt de variant, nooit een gewone'
+            } | ForEach-Object { $_.Name } | Sort-Object)
+        Assert-Equal 'rise-smoke-test-variant-beide.json,rise-smoke-test-variant-lijst.json,rise-smoke-test-variant.json' ($withVariant -join ',') 'alleen de eigen configuraties vragen de variant, nooit een gewone'
         $settings = Get-PostBuildSettings -Config (Read-ImageConfig -Path $variantConfig -CheckPacks)
         Assert-True ($settings.AppControlVariant.Active -and $settings.AppControlVariant.DenyBase -eq 'enforced' -and $settings.AppControlVariant.AllowList -eq 'audit' -and $settings.AppControlVariant.RecoveryMinutes -eq 60) 'de instellingen: de verbodsbasis gehandhaafd, de toegestane lijst audit, 60 minuten'
         Assert-True (-not (Get-PostBuildSettings -Config (Read-ImageConfig -Path $testConfig -CheckPacks)).AppControlVariant.Active) 'de gewone rooktest heeft hem niet'

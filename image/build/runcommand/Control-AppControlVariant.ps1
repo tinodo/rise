@@ -6,7 +6,8 @@
 #   task      de staat van de herstelknop (de taak RISE-Variant-Recovery): bestaat ze, is ze afgegaan (laatste uitvoering en uitkomst) en wanneer gaat ze af;
 #   remove    de herstelknop weghalen (Unregister-ScheduledTask, anders schtasks /delete) en controleren dat ze weg is;
 #   window    wat de gehandhaafde variant blokkeerde vanaf $RiseVariantSince (yyyy-MM-ddTHH:mm:ssZ): gebeurtenissen 3077 van Code Integrity, per bestand geteld, met de uitgever uit 3089 (zelfde
-#             ActivityID), het proces, het ondertekeningsniveau en het beleid. Alleen lezen; de XML komt van wevtutil qe.
+#             ActivityID), het proces, het ondertekeningsniveau en het beleid (de rol volgt uit de naam: RISE-AppControl-Deny of -Allow). Bij meer dan 8 bestanden (een gehandhaafde toegestane lijst)
+#             eerst per uitgever (UITGEVER) en per map (MAP) het aantal bestanden en voorbeelden. Alleen lezen; de XML komt van wevtutil qe.
 # De uitvoer is korter dan 4096 tekens (de grens van Run Command), gemaskeerd (GUID's, SID's, gebruikersmappen, namen van e-mailadressen) en eindigt met
 # RISE-VCONTROL {"ok":true,"part":"state",...}. De tests zetten $RiseVariantProviders (nepbronnen) en $RiseVariantRoot.
 $ErrorActionPreference = 'Continue'
@@ -223,6 +224,16 @@ function Get-Leaf {
     return $m.Value
 }
 
+# Telt een bestand mee in een samenvattende tabel (per uitgever of per map): het aantal bestanden, het aantal blokkades en tot vier voorbeelden.
+function Add-Aggregate {
+    param($Table, [string] $Key, [int] $Count, [string] $Example)
+    if (-not $Table.ContainsKey($Key)) { $Table[$Key] = @{ Files = 0; Blocks = 0; Examples = @() } }
+    $row = $Table[$Key]
+    $row['Files'] = 1 + [int] $row['Files']
+    $row['Blocks'] = $Count + [int] $row['Blocks']
+    if (@($row['Examples']).Count -lt 4) { $row['Examples'] = @($row['Examples']) + @($Example) }
+}
+
 # Een beleid van RISE: de rol (deny of allow, anders leeg), uit de naam die de generator zet (RISE-AppControl-Deny[-Audit] en RISE-AppControl-Allow[-Audit]).
 function Get-Role {
     param([string] $Name)
@@ -362,6 +373,8 @@ function Invoke-WindowPart {
     $publishers = @{}
     $groups = @{}
     $blocks = 0
+    $denyBlocks = 0
+    $allowBlocks = 0
     $first = ''
     $last = ''
     foreach ($item in $events) {
@@ -389,12 +402,51 @@ function Invoke-WindowPart {
         $file = Get-XmlData -Event $e -Names @('File Name', 'FileNameBuffer', 'FileName')
         $key = (Get-Leaf -Path $file).ToLower()
         if ($key -eq '') { $key = '(geen bestandsnaam)' }
+        $policyName = Get-XmlData -Event $e -Names @('PolicyName', 'PolicyNameBuffer')
+        $roleName = Get-Role -Name $policyName
+        if ($roleName -eq 'deny') { $denyBlocks = $denyBlocks + 1 }
+        if ($roleName -eq 'allow') { $allowBlocks = $allowBlocks + 1 }
         if (-not $groups.ContainsKey($key)) {
-            $groups[$key] = @{ Count = 0; File = $file; Process = (Get-Leaf -Path (Get-XmlData -Event $e -Names @('Process Name'))); Level = (Get-XmlData -Event $e -Names @('Validated Signing Level')); Policy = (Get-XmlData -Event $e -Names @('PolicyName', 'PolicyNameBuffer')); Activity = $activity }
+            $groups[$key] = @{ Count = 0; File = $file; Process = (Get-Leaf -Path (Get-XmlData -Event $e -Names @('Process Name'))); Level = (Get-XmlData -Event $e -Names @('Validated Signing Level')); Policy = $policyName; Activity = $activity }
         }
         $groups[$key]['Count'] = 1 + [int] $groups[$key]['Count']
     }
-    Add-Line ('VENSTER 3077 vanaf ' + (Format-Time $since) + ': ' + $blocks + ' blokkades van ' + $groups.Count + ' bestanden (' + $events.Count + ' gebeurtenissen gelezen, nieuwste eerst)')
+    Add-Line ('VENSTER 3077 vanaf ' + (Format-Time $since) + ': ' + $blocks + ' blokkades van ' + $groups.Count + ' bestanden (' + $events.Count + ' gebeurtenissen gelezen, nieuwste eerst; deny ' + $denyBlocks + ', allow ' + $allowBlocks + ')')
+    # Bij veel bestanden (een gehandhaafde toegestane lijst) past niet elk bestand in de uitvoer: eerst per uitgever (uit 3089) en per map wat geblokkeerd werd, dan de bestanden zelf.
+    $publisherCount = 0
+    $folderCount = 0
+    if ($groups.Count -gt 8) {
+        $byPublisher = @{}
+        $byFolder = @{}
+        foreach ($key in @($groups.Keys)) {
+            $g = $groups[$key]
+            $publisher = '-'
+            if (($g['Activity'] -ne '') -and $publishers.ContainsKey($g['Activity'])) { $publisher = [string] $publishers[$g['Activity']] }
+            Add-Aggregate -Table $byPublisher -Key $publisher -Count ([int] $g['Count']) -Example $key
+            $folder = '(hoofdmap)'
+            $fm = [regex]::Match([string] $g['File'], '^(?:\\Device\\HarddiskVolume[0-9]+|[A-Za-z]:)?((?:\\[^\\]+){1,2})\\')
+            if ($fm.Success) { $folder = $fm.Groups[1].Value }
+            Add-Aggregate -Table $byFolder -Key $folder -Count ([int] $g['Count']) -Example $key
+        }
+        $publisherCount = $byPublisher.Count
+        $folderCount = $byFolder.Count
+        $shownPublishers = 0
+        foreach ($key in @($byPublisher.Keys | Sort-Object { - [int] $byPublisher[$_]['Files'] }, { $_ })) {
+            if ($shownPublishers -ge 5) { break }
+            $shownPublishers = $shownPublishers + 1
+            $row = $byPublisher[$key]
+            Add-Line ('UITGEVER ' + $key + ' | ' + $row['Files'] + ' bestanden, ' + $row['Blocks'] + 'x | bijv. ' + (@($row['Examples']) -join ', ')) 170
+        }
+        if ($byPublisher.Count -gt $shownPublishers) { Add-Line ('UITGEVER nog ' + ($byPublisher.Count - $shownPublishers) + ' uitgevers niet getoond') }
+        $shownFolders = 0
+        foreach ($key in @($byFolder.Keys | Sort-Object { - [int] $byFolder[$_]['Files'] }, { $_ })) {
+            if ($shownFolders -ge 5) { break }
+            $shownFolders = $shownFolders + 1
+            $row = $byFolder[$key]
+            Add-Line ('MAP ' + $key + ' | ' + $row['Files'] + ' bestanden, ' + $row['Blocks'] + 'x | bijv. ' + (@($row['Examples']) -join ', ')) 150
+        }
+        if ($byFolder.Count -gt $shownFolders) { Add-Line ('MAP nog ' + ($byFolder.Count - $shownFolders) + ' mappen niet getoond') }
+    }
     $shown = 0
     foreach ($key in @($groups.Keys | Sort-Object { - [int] $groups[$_]['Count'] }, { $_ })) {
         if ($shown -ge 22) { break }
@@ -411,7 +463,7 @@ function Invoke-WindowPart {
     if ($groups.Count -gt $shown) { Add-Line ('BLOK nog ' + ($groups.Count - $shown) + ' bestanden niet getoond') }
     $capped = 'false'
     if ($events.Count -ge $max) { $capped = 'true' }
-    return (',"blocks":' + $blocks + ',"distinct":' + $groups.Count + ',"read":' + $events.Count + ',"capped":"' + $capped + '","first":"' + (ConvertTo-Token $first 30) + '","last":"' + (ConvertTo-Token $last 30) + '"')
+    return (',"blocks":' + $blocks + ',"distinct":' + $groups.Count + ',"read":' + $events.Count + ',"denyBlocks":' + $denyBlocks + ',"allowBlocks":' + $allowBlocks + ',"publishers":' + $publisherCount + ',"folders":' + $folderCount + ',"capped":"' + $capped + '","first":"' + (ConvertTo-Token $first 30) + '","last":"' + (ConvertTo-Token $last 30) + '"')
 }
 
 $tail = ''

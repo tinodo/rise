@@ -201,7 +201,7 @@ function Invoke-ImageBuildPreflight {
         throw 'postBuild.appControlVariant heeft een beleidsregel op enforced, maar dat is alleen voor mode test: de variant vervangt op een test-VM de auditversie van de verbodsbasis door een gehandhaafde versie met een herstelknop en bewijst dat beleid, niet het image. Een build of een controle van een te accepteren versie gebruikt zo''n configuratie niet; kies een gewone configuratie.'
     }
     if ($postBuild.AppControlVariant.Active) {
-        Write-SafeLine "postBuild.appControlVariant staat aan: de pipeline activeert op de test-VM een gehandhaafde variant van de verbodsbasis (denyBase $($postBuild.AppControlVariant.DenyBase), allowList $($postBuild.AppControlVariant.AllowList)) met een herstelknop na $($postBuild.AppControlVariant.RecoveryMinutes) minuten. Dit bewijst het beleid van de variant, NIET het image; de test van de versie telt nooit als geslaagd."
+        Write-SafeLine "postBuild.appControlVariant staat aan: de pipeline activeert op de test-VM een gehandhaafde variant van $(Get-VariantPolicyNames -State ([pscustomobject]@{ Policies = [string] $postBuild.AppControlVariant.Policies })) (denyBase $($postBuild.AppControlVariant.DenyBase), allowList $($postBuild.AppControlVariant.AllowList)) met een herstelknop na $($postBuild.AppControlVariant.RecoveryMinutes) minuten. Dit bewijst het beleid van de variant, NIET het image; de test van de versie telt nooit als geslaagd."
     }
     $appControl = Get-AppControlMode -Config $config
     $plannedTestVms = if ($postBuild.Enabled) { @($postBuild.Galleries).Count } else { 0 }

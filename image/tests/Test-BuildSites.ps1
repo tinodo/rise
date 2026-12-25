@@ -125,7 +125,7 @@ try {
             $settings = Get-PostBuildSettings -Config $config
             Assert-Equal 'example.com' ($settings.Sites -join ',') "$name : het testprofiel heeft example.com, zodat rise-edge-sites-N echt wordt getest"
         }
-        foreach ($name in 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-test-variant.json') {
+        foreach ($name in 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-test-variant.json', 'rise-smoke-test-variant-lijst.json', 'rise-smoke-test-variant-beide.json') {
             $config = Read-ConfigObject -Name $name
             Assert-Equal 'exam.example.nl' (@($config.edge.allowedSites) -join ',') "$name : het plafond van de bestaande versie 2026.12.2"
             Assert-True ($null -ne $config.postBuild.PSObject.Properties['sites'] -and @($config.postBuild.sites).Count -eq 0) "$name : postBuild.sites is leeg"

@@ -353,15 +353,12 @@ function Invoke-TestVmCycle {
         # De test van deze VM telt daarna nooit als geslaagd.
         $variantRequested = ((Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false) -eq $true) -and (Test-AppControlVariantRequested -Settings $Settings)
         if ($variantRequested) {
-            if ($Mode -ne 'audit') {
-                $warnings.Add('postBuild.appControlVariant staat aan, maar de variant vervangt de auditversie van het image en werkt alleen als appControl.mode audit is; de variant is overgeslagen.')
-            }
-            elseif ($appControlInfo.DenyBase -ceq 'enforced') {
-                $warnings.Add('postBuild.appControlVariant staat aan, maar de verbodsbasis van het image is al gehandhaafd (appControl.denyBase is enforced): er is geen auditversie om te vervangen; de variant is overgeslagen.')
-            }
-            else {
+            # Welke beleidsregels de variant echt vervangt: wat de configuratie vraagt en wat het image nog in audit heeft. Een beleid dat het image al gehandhaafd heeft, heeft geen auditversie om te vervangen.
+            $variantPlan = Get-AppControlVariantPlan -Settings $Settings -AppControl $appControlInfo
+            foreach ($warning in @($variantPlan.Warnings)) { $warnings.Add($warning) }
+            if ($variantPlan.Policies) {
                 $result.Stage = 'variant'
-                $result.Variant = New-AppControlVariantState -Settings $Settings
+                $result.Variant = New-AppControlVariantState -Settings $Settings -Policies $variantPlan.Policies
                 [void] (Invoke-TimedStep -Steps $steps -Name 'variant' -Clock $clock -Action {
                         Invoke-AppControlVariantStart -Session $session -Guard $guard -State $result.Variant -Context $Context -Settings $Settings
                     })
