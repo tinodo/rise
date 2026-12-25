@@ -7,7 +7,7 @@ Deze map heeft de scripts die op de build-VM draaien. `Install-Payload.ps1`, `In
 | `shell` | `Build-Shell.ps1` | compileert de RISE-shell naar `C:\Program Files\RISE\Shell\RiseShell.exe` |
 | `launchhelper` | `Build-LaunchHelperStep.ps1` | roept `C:\RISE\bin\Build-LaunchHelper.ps1` aan dat de hulp-exe van de launcher compileert naar `C:\RISE\bin\RiseLaunchHelper.exe` (zie hieronder); voor `policy`, want dat zet de exe op hash op de toegestane lijst |
 | `policy` | `Build-Policy.ps1` | bouwt `C:\RISE\policy\` zoals de eerste start het verwacht |
-| `firstboot` | `Install-FirstBoot.ps1` | registreert de taak `RISE First Boot` |
+| `firstboot` | `Install-FirstBoot.ps1` | registreert de taken `RISE First Boot` en `RISE Boot Canary` |
 | `lockdown` | `Lockdown.ps1` | haalt apps weg, deinstalleert OneDrive, zet WebClient en enkele onderdelen uit, neemt iedereen behalve beheerders het recht af om af te sluiten, ruimt op, verwijdert `C:\RISE-build` en schrijft `C:\RISE\state\lockdown.json` (zie `image/policy/lockdown.md`) |
 
 Alles is Windows PowerShell 5.1 en alleen ASCII. Zonder `-Apply` is elk script een plan: het leest en controleert, schrijft op wat het zou doen en wijzigt niets. Een fout geeft afsluitcode 1 en een korte regel `FOUT: <code>: <uitleg>`.
@@ -159,7 +159,7 @@ Fouten van de generators (bijvoorbeeld een aanvulling die de toets weigert, of e
 
 ## Install-FirstBoot.ps1
 
-`Install-FirstBoot.ps1 [-Apply] [-Root C:\RISE] [-LibPath <map>]` roept `C:\RISE\bin\Install-FirstBootTask.ps1` aan (met `-Apply` als dat is opgegeven) en geeft de afsluitcode door. Zonder `-Apply` toont het de taak als XML. De build schrijft alleen bestanden en deze taak: de rest van de eerste start gebeurt in `first-boot.ps1`.
+`Install-FirstBoot.ps1 [-Apply] [-Root C:\RISE] [-LibPath <map>]` roept `C:\RISE\bin\Install-FirstBootTask.ps1` en daarna `C:\RISE\bin\Install-BootCanaryTask.ps1` aan (met `-Apply` als dat is opgegeven) en geeft de afsluitcode door; ontbreekt een van beide scripts, dan registreert het niets (`input-missing`) en een mislukte registratie heeft een eigen reden (`firstboot-task` of `bootcanary-task`). Zonder `-Apply` toont het de taken als XML. De build schrijft alleen bestanden en deze taken: de rest van de eerste start gebeurt in `first-boot.ps1`. De tweede taak, `RISE Boot Canary`, draait bij elke opstart (45 seconden vertraagd, als SYSTEM) `acceptance.ps1 -Apply -Canary -RecordState -Ladder -Phase boot` en bewijst dat AppLocker een student weigert (`state\enforcement.json`; zie `image/payload/README.md`, 'AppLocker handhaaft'). Op de bouw-VM doet ze niets en schrijft ze niets zolang `state\build-vm.marker` bestaat, dus ook niet bij de herstart voor het vastleggen: `Prepare-Capture.ps1` eist dat `state` en `logs` dan leeg zijn (controles `rise-state-leeg` en `rise-logs-leeg`). Ook onder Constrained Language Mode schrijft het script op de bouw-VM geen staat (getoetst in `Test-RuntimeAcceptance.vm.ps1`). NIET GEMETEN op een echte bouw-VM: dat de taak bij de herstart na `-Phase Mark` niets achterlaat.
 
 ## Lockdown.ps1
 

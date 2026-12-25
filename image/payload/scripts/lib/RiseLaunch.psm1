@@ -1008,12 +1008,16 @@ function New-LaunchHelperProxy {
     return $proxy
 }
 
-# Start een student-proces via de exe en wacht op de uitkomst van de start (phase started, failed of done). Mislukt de exe zelf (niet te starten, verdwenen of te
-# traag), dan is het een mislukte start met Stage native en de reden in Notes (helper-start-failed, helper-died:<code>, helper-timeout of launch-request-invalid), zoals een
+# Start een student-proces via de exe en wacht op de uitkomst van de start (phase started, failed, exited of done). Mislukt de exe zelf (niet te starten, verdwenen of te
+# traag), dan is het een mislukte start met Stage native en de reden in Notes (helper-start-failed, helper-died:<code>, helper-timeout:phase=<laatste phase of none> of launch-request-invalid), zoals een
 # mislukte stap van de C# dat is; er komt geen uitzondering.
+# Een kort proces (hostname.exe, cmd.exe /c exit) is soms al klaar voor de eerste lezing: de exe meldt dan phase=started en minstens 100 milliseconden later phase=exited, en de laatste
+# phase telt. Wie alleen op started wacht, mist dat en wacht tot de tijdslimiet: de start is dan gelukt, maar wordt na 315 seconden als helper-timeout gemeld en de exe wordt gestopt (met het
+# profiel nog geladen). Gemeten op de runner (run 51831065658): status.txt had na 15 seconden al started=1 en phase=exited, de aanroeper gaf pas na 315 seconden op. Daarom is ook exited
+# een uitkomst: de velden van de start (started, pid, logon, tokeninfo) staan dan al in de status.
 # De tijd die de exe krijgt: twee aanmeldtijden (BATCH en INTERACTIVE), 45 seconden voor de rest en ProfileSeconds voor het maken van het profiel. De eerste start van een nieuw
-# account maakt zijn profiel (LoadUserProfile, geen eigen tijdslimiet in de C#; de directe route wachtte er onbegrensd op). Gemeten op de runner van GitHub (Windows Server 2025): 20 seconden
-# op een rustige runner (de gerichte toets) en meer dan 75 seconden op een drukke (de volle live ronde: de eerste een of twee starts liepen af, de derde duurde 120 milliseconden).
+# account maakt zijn profiel (LoadUserProfile, geen eigen tijdslimiet in de C#; de directe route wachtte er onbegrensd op). Gemeten op de runner van GitHub (Windows Server 2025): 17 tot 26
+# seconden (vier runs zonder het verloren started).
 function Start-LaunchHelperProcess {
     [CmdletBinding()]
     param(
@@ -1055,14 +1059,19 @@ function Start-LaunchHelperProcess {
         $deadline = (Invoke-LaunchHook -Name 'UtcNow').AddSeconds((2 * $LogonSeconds) + 45 + $ProfileSeconds)
         while ($true) {
             $status = Read-LaunchHelperStatus -Directory $run
-            if (@('started', 'failed', 'done') -contains $status.Phase) { break }
+            if (@('started', 'failed', 'exited', 'done') -contains $status.Phase) { break }
             if ([bool] (Invoke-LaunchHook -Name 'HelperExited' -Arguments @($handle))) {
                 $status = Read-LaunchHelperStatus -Directory $run
-                if (@('started', 'failed', 'done') -contains $status.Phase) { break }
+                if (@('started', 'failed', 'exited', 'done') -contains $status.Phase) { break }
                 $failure = 'helper-died:' + [string] (Invoke-LaunchHook -Name 'HelperExitCode' -Arguments @($handle))
                 break
             }
-            if ((Invoke-LaunchHook -Name 'UtcNow') -ge $deadline) { $failure = 'helper-timeout'; break }
+            if ((Invoke-LaunchHook -Name 'UtcNow') -ge $deadline) {
+                $lastPhase = 'none'
+                if ($status.Phase) { $lastPhase = [string] $status.Phase }
+                $failure = 'helper-timeout:phase=' + $lastPhase
+                break
+            }
             Invoke-LaunchHook -Name 'Sleep' -Arguments @(100) | Out-Null
         }
     }

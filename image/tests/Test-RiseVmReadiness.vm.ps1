@@ -9,8 +9,8 @@ $sampleProfileJson = [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples '
 $ceilingJson = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
 $fixedCheckNames = @('firstBootCompleted', 'rebootDone', 'profileValid', 'profileApplied', 'appControlAllowEnforced', 'appControlDenyEnforced',
     'appControlNoForeignPacks', 'commandLineAuditingOff', 'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
-    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent', 'captureLeftoverProfile', 'buildMarkerAbsent', 'xamlFixPresent',
-    'accessibilityMatches')
+    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent', 'shellValidates', 'captureLeftoverProfile', 'buildMarkerAbsent', 'xamlFixPresent',
+    'accessibilityMatches', 'enforcementProven')
 
 # Providers waarbij alles klopt. Een test verandert een provider om een fout na te bootsen.
 function New-GoodProviders {
@@ -29,7 +29,7 @@ Invoke-ImageTest -Name 'Gereed: alle checks waar, in de vaste volgorde en met de
     $readiness = Get-RiseReadiness -Providers (New-GoodProviders)
     Assert-True $readiness.Ready ('gereed: ' + ($readiness.Reasons -join ','))
     Assert-Equal 0 $readiness.Reasons.Count 'geen redenen'
-    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 25 checks'
+    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 27 checks'
     foreach ($name in $fixedCheckNames) { Assert-True ($readiness.Checks[$name] -eq $true) "$name is waar" }
     Assert-Equal 'exam-sample' $readiness.ProfileId 'profiel-id'
     Assert-Equal 0 $readiness.Errors.Count 'geen providerfouten'
@@ -601,6 +601,62 @@ Invoke-ImageTest -Name 'Gereed: accessibilityMatches vergelijkt het effectieve A
     Assert-Equal 'profile-invalid' ($readiness.Reasons -join ',') 'zonder plafond voor toegankelijkheid is het profiel ongeldig; de stand komt wel overeen met het profiel'
 }
 
+Invoke-ImageTest -Name 'Gereed: shellValidates eist dat de RISE-shell het profiel aanneemt' -Action {
+    $p = New-GoodProviders; $p.ShellValidation = { [pscustomobject]@{ ExitCode = 1; Output = 'FOUT: onbekend veld accessibility'; TimedOut = $false } }
+    Assert-OnlyFails $p 'shellValidates' 'shell-rejects-profile' 'de shell weigert het profiel (afsluitcode 1)'
+    $p = New-GoodProviders; $p.ShellValidation = { [pscustomobject]@{ ExitCode = -1; Output = ''; TimedOut = $true } }
+    Assert-OnlyFails $p 'shellValidates' 'shell-rejects-profile' 'de shell antwoordt niet (time-out)'
+    $p = New-GoodProviders; $p.ShellValidation = { [pscustomobject]@{ ExitCode = 0; Output = 'OK profile=een-ander-profiel apps=1'; TimedOut = $false } }
+    Assert-OnlyFails $p 'shellValidates' 'shell-rejects-profile' 'de shell noemt een ander profiel'
+    $p = New-GoodProviders; $p.ShellValidation = { [pscustomobject]@{ ExitCode = 0; Output = 'OK profile=exam-sample apps=veel'; TimedOut = $false } }
+    Assert-OnlyFails $p 'shellValidates' 'shell-rejects-profile' 'het aantal applicaties is geen getal'
+    $p = New-GoodProviders; $p.ShellValidation = { [pscustomobject]@{ ExitCode = 0; Output = 'prima'; TimedOut = $false } }
+    Assert-OnlyFails $p 'shellValidates' 'shell-rejects-profile' 'andere uitvoer dan OK profile=<id> apps=<n>'
+    $p = New-GoodProviders; $p.ShellValidation = { $null }
+    Assert-OnlyFails $p 'shellValidates' 'shell-rejects-profile' 'geen antwoord'
+    $p = New-GoodProviders; $p.Remove('ShellValidation')
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'shell-rejects-profile,probe-error' ($readiness.Reasons -join ',') 'een ontbrekende provider'
+    $p = New-GoodProviders; $p.ShellValidation = { throw 'RiseShell.exe ontbreekt' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'shell-rejects-profile,probe-error' ($readiness.Reasons -join ',') 'een provider die een fout gooit'
+}
+
+Invoke-ImageTest -Name 'Gereed: enforcementProven eist een kanarie van deze opstart met uitkomst blocked (wachten, niet handhaven of niet te bewijzen)' -Action {
+    $good = New-GoodProviders
+    $record = { param($Changes) $base = [ordered]@{ schemaVersion = 1; phase = 'boot'; state = 'blocked'; bootTime = '2026-12-21T12:30:00Z'; startedTime = '2026-12-21T12:31:00Z'; time = '2026-12-21T12:32:00Z'; attempts = 2; blockedAfterSeconds = 95; repairedBy = $null; ladder = @(); diagnose = '' }; foreach ($key in $Changes.Keys) { $base[$key] = $Changes[$key] }; [pscustomobject] $base }
+    $cases = @(
+        @{ Name = 'geen bestand'; State = $null; Code = 'applocker-proof-pending' },
+        @{ Name = 'de kanarie loopt nog'; State = (& $record @{ state = 'running' }); Code = 'applocker-proof-pending' },
+        @{ Name = 'bewijs van een eerdere opstart'; State = (& $record @{ bootTime = '2026-12-21T11:00:00Z' }); Code = 'applocker-proof-pending' },
+        @{ Name = 'bewijs van een andere opstart, zes seconden ernaast'; State = (& $record @{ bootTime = '2026-12-21T12:29:54Z' }); Code = 'applocker-proof-pending' },
+        @{ Name = 'de fase first-start telt niet'; State = (& $record @{ phase = 'first-start' }); Code = 'applocker-proof-pending' },
+        @{ Name = 'een onbekende versie'; State = (& $record @{ schemaVersion = 2 }); Code = 'applocker-proof-pending' },
+        @{ Name = 'een opstarttijd die geen tijd is'; State = (& $record @{ bootTime = 'gisteren' }); Code = 'applocker-proof-pending' },
+        @{ Name = 'geen blokkade na de ladder'; State = (& $record @{ state = 'never'; blockedAfterSeconds = $null }); Code = 'applocker-not-enforcing' },
+        @{ Name = 'de kanarie kon niet starten'; State = (& $record @{ state = 'error'; blockedAfterSeconds = $null }); Code = 'applocker-proof-error' },
+        @{ Name = 'een staat die niet bestaat'; State = (& $record @{ state = 'misschien' }); Code = 'applocker-proof-pending' }
+    )
+    foreach ($case in $cases) {
+        $p = New-GoodProviders; $state = $case.State; $p.EnforcementState = { $state }.GetNewClosure()
+        Assert-OnlyFails $p 'enforcementProven' $case.Code $case.Name
+    }
+    foreach ($ok in @(
+            @{ Name = 'blocked voor deze opstart'; State = (& $record @{}) },
+            @{ Name = 'blocked, vijf seconden ernaast (de klok)'; State = (& $record @{ bootTime = '2026-12-21T12:30:05Z' }) },
+            @{ Name = 'blocked na een herstelstap'; State = (& $record @{ repairedBy = 'converter-task'; ladder = @([pscustomobject]@{ step = 'converter-task'; ok = $true; after = 20; detail = 'aanzetten ok; starten ok' }) }) })) {
+        $p = New-GoodProviders; $state = $ok.State; $p.EnforcementState = { $state }.GetNewClosure()
+        $readiness = Get-RiseReadiness -Providers $p
+        Assert-True ($readiness.Ready -and $readiness.Checks['enforcementProven']) ($ok.Name + ': gereed')
+    }
+    $p = New-GoodProviders; $p.Remove('EnforcementState')
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'applocker-proof-pending,probe-error' ($readiness.Reasons -join ',') 'een ontbrekende provider: wachten en probe-error'
+    $p = New-GoodProviders; $p.EnforcementState = { throw 'bestand vergrendeld' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'applocker-proof-pending,probe-error' ($readiness.Reasons -join ',') 'een provider die een fout gooit'
+}
+
 Invoke-ImageTest -Name 'Gereed: een providerfout maakt de check onwaar en voegt probe-error toe' -Action {
     $p = New-GoodProviders; $p.Listeners = { throw 'boem' }
     $readiness = Get-RiseReadiness -Providers $p
@@ -644,7 +700,7 @@ Invoke-ImageTest -Name 'Probe-resultaat: geldig volgens het schema, compact, ASC
     Assert-Equal '2026.12.1' $parsed.imageVersion 'imageVersion'
     Assert-Equal '26200.1000' $parsed.windowsBuild 'windowsBuild'
     Assert-Equal 'exam-sample' $parsed.profile 'profiel'
-    Assert-Equal 25 @($parsed.checks.PSObject.Properties).Count 'vijfentwintig checks'
+    Assert-Equal 27 @($parsed.checks.PSObject.Properties).Count 'zevenentwintig checks'
 
     $p = New-GoodProviders; $p.Listeners = { , @(5986) }
     $json = New-RiseProbeResult -Readiness (Get-RiseReadiness -Providers $p) -ImageInfo $info -ProfileId 'exam-sample'

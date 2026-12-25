@@ -7,7 +7,8 @@
 #      heeft het profiel een tenantId, dan moet de tenant van de join daaraan gelijk zijn
 #   3. WinRM en Secondary Logon uitzetten
 #   4. apply-profile.ps1 aanroepen
-#   5. controleren wat meteen actief is en of de rest klaarstaat voor de herstart
+#   4b. het bewijs dat AppLocker het beleid heeft omgezet (een nieuwe 8001 of Exe.AppLocker), met de herstelladder; zonder bewijs mislukt de eerste start
+#   5. controleren wat meteen actief is en of de rest klaarstaat voor de herstart (ook: de RISE-shell neemt het profiel aan)
 #   6. de staat wegschrijven (state\first-boot.json), met pendingReboot en de opstarttijd
 # Het script registreert de host niet en herstart de machine niet: de engine roept register-host.ps1 aan
 # en herstart de VM na het succes van die extensie. Wat pas na de herstart actief wordt (applicatiecontrole,
@@ -150,7 +151,7 @@ function Invoke-SelfCheck {
     $checks = [ordered]@{}
     $d = @{}
     foreach ($name in 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'Listeners', 'FirewallProfiles', 'FirewallRules',
-        'FirewallExpected', 'AppLockerExpected', 'AppLockerHash', 'AppLockerService', 'AppLockerStartType', 'BootTime') {
+        'FirewallExpected', 'AppLockerExpected', 'AppLockerHash', 'AppLockerService', 'AppLockerStartType', 'BootTime', 'ShellValidation') {
         $d[$name] = Get-Fact -ReadinessProviders $readinessProviders -Name $name -Errors $errors
     }
     $d['FirewallDetails'] = $null
@@ -160,7 +161,7 @@ function Invoke-SelfCheck {
             $d['FirewallDetails'] = Get-Fact -ReadinessProviders $readinessProviders -Name 'FirewallDetails' -Errors $errors -Arguments @(, $firewallNames)
         }
     }
-    foreach ($name in 'firewallDefaultBlock', 'winrmClosed', 'appLockerRulesMatch', 'firewallRulesMatch', 'profileApplied') {
+    foreach ($name in 'firewallDefaultBlock', 'winrmClosed', 'appLockerRulesMatch', 'firewallRulesMatch', 'profileApplied', 'shellValidates') {
         try { $checks[$name] = [bool] (Invoke-RiseCheck -Name $name -Data $d) } catch { $checks[$name] = $false }
     }
     $checks['servicesDisabled'] = (@($ServiceResults | Where-Object { -not $_.Ok }).Count -eq 0)
@@ -256,7 +257,8 @@ function Invoke-FirstBoot {
         }
         Add-Line '3. Controleert dat niets luistert op TCP 5985 en 5986.'
         Add-Line ('4. Roept ' + (Join-Path $PSScriptRoot 'apply-profile.ps1') + ' -Apply aan (zie het plan van dat script). De firewall gaat daarin als transactie en als laatste dicht, met een controle als SYSTEM (WireServer, DNS); mislukt die, dan wordt alles teruggedraaid en is de reden firewall-agent-unreachable, firewall-dns-unreachable, firewall-apply-failed of firewall-rollback-failed. Is dit profiel al toegepast en slaagt de eigen controle (stap 5) nu, dan wordt de stap overgeslagen; anders wordt het profiel opnieuw toegepast.')
-        Add-Line '5. Eigen controle. Moet nu kloppen: firewall standaard dicht op de drie profielen, actieve regels gelijk aan de verwachte lijst, AppLocker-regels gelijk aan de vastgelegde vingerafdruk, Application Identity op automatisch, profiel toegepast, WinRM en Secondary Logon uit, de .cip-bestanden van applicatiecontrole (twee basisbeleiden en de aanvullingen) gekopieerd, beide lagen van Registry.pol compleet en elk met een gpt.ini met de extensielijst van het register. Mag na de herstart pas actief zijn (pendingReboot): applicatiecontrole, de service Application Identity en het beleid van de computer.'
+        Add-Line '4b. AppLocker-bewijs: start Application Identity als ze niet draait en wacht begrensd op een NIEUWE 8001 of Exe.AppLocker sinds het begin van stap 4. Anders de herstelladder (de taak PolicyConverter, de service herstarten, gpupdate). Blijft het uit, dan mislukt de eerste start met applocker-conversion-failed of applocker-service-failed (de host wordt niet geregistreerd).'
+        Add-Line '5. Eigen controle. Moet nu kloppen: firewall standaard dicht op de drie profielen, actieve regels gelijk aan de verwachte lijst, AppLocker-regels gelijk aan de vastgelegde vingerafdruk, Application Identity op automatisch, profiel toegepast, de RISE-shell neemt het profiel aan (RiseShell.exe --validate --check-files), WinRM en Secondary Logon uit, de .cip-bestanden van applicatiecontrole (twee basisbeleiden en de aanvullingen) gekopieerd, beide lagen van Registry.pol compleet en elk met een gpt.ini met de extensielijst van het register. Mag na de herstart pas actief zijn (pendingReboot): applicatiecontrole, de service Application Identity en het beleid van de computer.'
         Add-Line ('6. Schrijft ' + (Get-RisePath -Name FirstBootFile) + ' (met pendingReboot en de opstarttijd) en zet de taak ''RISE First Boot'' uit. Het script registreert de host niet en herstart de machine niet; de probe zegt pas ready na een herstart als pendingReboot waar is.')
         if ($previousResult -eq 'success') { Add-Line 'Let op: de eerste start is al geslaagd; een uitvoering met -Apply doet niets meer.' }
         return 0
@@ -379,12 +381,16 @@ function Invoke-FirstBoot {
         $self = $null
         $skipApply = $false
         $reapply = $false
+        # Het begin van stap 4: het bewijs van de omzetting van AppLocker (stap 4b) zoekt een 8001 vanaf dit moment.
+        $proofSince = [datetime] (& $now)
         $applied = Read-RiseJsonSafe -Path (Get-RisePath -Name AppliedFile)
         if ((Test-RiseObject $applied) -and ((Get-RisePropertyValue $applied 'profileSha256') -ceq $profileHash)) {
             $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults
             $failedBefore = @($self.Checks.Keys | Where-Object { -not $self.Checks[$_] })
             if ($failedBefore.Count -eq 0) {
                 $skipApply = $true
+                # De stap wordt overgeslagen: de omzetting kan in een eerdere poging zijn gebeurd, dus het bewijs telt vanaf de opstart van Windows.
+                if ($null -ne $self.BootTime -and $null -ne (ConvertTo-RiseUtcTime $self.BootTime)) { $proofSince = [datetime] (ConvertTo-RiseUtcTime $self.BootTime) }
             }
             else {
                 Write-RiseLog -Message ('profiel was al toegepast maar de eigen controle mislukt (' + ($failedBefore -join ',') + '); het wordt opnieuw toegepast') -Level WARN
@@ -417,7 +423,23 @@ function Invoke-FirstBoot {
         }
         Save-RiseFirstBootState -State $state
 
-        # 5. Eigen controle
+        # 4b. Het bewijs dat AppLocker het beleid heeft omgezet (een nieuwe 8001 of Exe.AppLocker sinds het begin van stap 4), met de herstelladder (de taak PolicyConverter, de service herstarten, gpupdate). Blijft de omzetting
+        # uit, dan mislukt de eerste start (fail-closed): de host wordt niet geregistreerd. Dat AppLocker daarna ook een student weigert, bewijst de kanarie bij het opstarten (RISE Boot Canary, state\enforcement.json).
+        $proofProvider = Get-Provider 'AppLockerProof' {
+            param($ProofSince)
+            return (Invoke-RiseAppLockerProof -Since $ProofSince -Apply)
+        }
+        $proof = $null
+        try { $proof = & $proofProvider $proofSince }
+        catch { $proof = [pscustomobject]@{ Ok = $false; Code = 'applocker-proof-error'; Via = ''; Seconds = 0; Steps = @() } }
+        $proofCode = [string] (Get-RisePropertyValue $proof 'Code')
+        if (-not (Test-RiseMatch $proofCode '\A[a-z0-9-]{1,48}\z')) { $proofCode = 'applocker-proof-error' }
+        if (-not [bool] (Get-RisePropertyValue $proof 'Ok')) {
+            Write-RiseLog -Message ('AppLocker-bewijs mislukt: ' + $proofCode) -Level ERROR
+            return (Stop-WithFailure -State $state -Step 'applocker-proof' -Code $proofCode)
+        }
+        Set-RiseFirstBootStep -State $state -Name 'applocker-proof' -Status success -Code $proofCode -Time (& $now)
+        Save-RiseFirstBootState -State $state
         if ($null -eq $self) { $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults }
         $checks = $self.Checks
         $state['checks'] = $checks

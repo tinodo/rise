@@ -44,6 +44,9 @@ param(
     [switch] $Canary,
     [ValidateRange(1, 30)][int] $MaxMinutes = 6,
     [ValidateRange(5, 120)][int] $IntervalSeconds = 25,
+    [switch] $RecordState,
+    [switch] $Ladder,
+    [ValidateSet('boot', 'first-start')][string] $Phase = 'boot',
     [hashtable] $Providers
 )
 
@@ -53,13 +56,25 @@ Set-StrictMode -Version Latest
 # Onder een gehandhaafde applicatiecontrole draait een script dat niet is toegestaan in Constrained Language Mode, en dan laden de modules niet eens (type-omzettingen en New-Object zijn beperkt)
 # en kan de launcher geen Add-Type gebruiken. Met -Apply meldt het script dat met een eigen code, met alleen wat in die modus mag (tekst samenvoegen), voor er iets is geladen of gewijzigd.
 # Het document volgt acceptance-result.schema.json (met -Canary: canary-result.schema.json); de gewone weg (ConvertTo-RiseAcceptanceResult) kan hier niet. Gemeten op een kale runner met de sessie in Constrained Language Mode:
-# zonder deze regels stopt het script op de eerste New-Object en geeft geen enkel document.
+# zonder deze regels stopt het script op de eerste New-Object en geeft geen enkel document. Met -RecordState schrijft het ook state\enforcement.json met uitkomst error (de probe meldt dan applocker-proof-error in
+# plaats van eeuwig te wachten); dat kan hier met alleen cmdlets en tekst.
 if ($Apply -and ([string] $ExecutionContext.SessionState.LanguageMode) -ne 'FullLanguage') {
     $languageMode = [string] $ExecutionContext.SessionState.LanguageMode
     $moment = '1970-01-01T00:00:00Z'
     try { $moment = [datetime]::UtcNow.ToString('yyyy-MM-dd''T''HH:mm:ss''Z''', [cultureinfo]::InvariantCulture) } catch { Write-Verbose 'de tijd is niet te lezen' }
     if ($Canary) {
         Write-Output ('{"schema":1,"canary":true,"setup":"launcher-unavailable","outcome":"error","attempts":0,"errors":0,"blocked":null,"firstAttempt":null,"lastAttempt":null,"bootTime":null,"applyTime":null,"interval":' + $IntervalSeconds + ',"maxMinutes":' + $MaxMinutes + ',"timeline":"","cleanup":true,"time":"' + $moment + '","diagnose":"launcher language-mode=' + $languageMode + '; the modules and the launcher need FullLanguage"}')
+        if ($RecordState) {
+            try {
+                # Op de bouw-VM (markering) schrijft het script niets: Prepare-Capture.ps1 eist dat state daar leeg is (controle rise-state-leeg), ook na de herstart voor het vastleggen.
+                if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $Root 'state') 'build-vm.marker'))) {
+                    $bootText = ([datetime] (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime).ToUniversalTime().ToString('yyyy-MM-dd''T''HH:mm:ss''Z''', [cultureinfo]::InvariantCulture)
+                    $stateText = '{"schemaVersion":1,"phase":"' + $Phase + '","state":"error","bootTime":"' + $bootText + '","startedTime":"' + $moment + '","time":"' + $moment + '","attempts":0,"blockedAfterSeconds":null,"repairedBy":null,"ladder":[],"diagnose":"language-mode=' + $languageMode + '; the script needs FullLanguage"}'
+                    Set-Content -LiteralPath (Join-Path (Join-Path $Root 'state') 'enforcement.json') -Value $stateText -Encoding ASCII -ErrorAction Stop
+                }
+            }
+            catch { Write-Verbose 'de staat is niet te schrijven' }
+        }
     }
     else {
         Write-Output ('{"schema":1,"pass":false,"setup":"launcher-unavailable","cleanup":true,"time":"' + $moment + '","results":{},"unexpected":[],"diagnose":"launcher language-mode=' + $languageMode + '; the modules and the launcher need FullLanguage"}')
@@ -364,6 +379,24 @@ function Get-AcceptanceProviders {
     $p['ApplyTime'] = { Get-RiseStepTime -State (Read-RiseJsonSafe -Path (Get-RisePath -Name FirstBootFile)) -Name 'apply-profile' }
     # De staat van een service (alleen lezen), voor de tijdlijn van de kanarie (AppIDSvc).
     $p['ServiceStatus'] = { param($Name) [string] (Get-Service -Name $Name -ErrorAction Stop).Status }
+    # Voor de kanarie van het opstarten (-RecordState): de markering van de bouw-VM, de uitkomst van de eerste start, het opruimen van wat een eerdere kanarie achterliet (een account rise-boot-<token> met zijn
+    # profiel en processen), de staat wegschrijven (state\enforcement.json) en een herstelstap van AppLocker (Invoke-RiseAppLockerRepairStep: converter-task, service-restart of gpupdate).
+    $p['BuildMarker'] = { Test-RiseBuildMarker }
+    $p['FirstBootResult'] = { [string] (Get-RisePropertyValue (Read-RiseJsonSafe -Path (Get-RisePath -Name FirstBootFile)) 'result') }
+    $p['LeftoverCleanup'] = {
+        $removed = 0
+        foreach ($leftover in @(Get-LocalUser -ErrorAction Stop | Where-Object { ([string] $_.Name) -cmatch '\Arise-boot-[0-9a-f]{8}\z' })) {
+            foreach ($process in @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like ('*\' + $leftover.Name) })) {
+                try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { Write-Verbose 'proces niet gestopt' }
+            }
+            try { Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $leftover.SID.Value + "'") -ErrorAction SilentlyContinue | Remove-CimInstance -ErrorAction Stop } catch { Write-Verbose 'profiel niet verwijderd' }
+            Remove-LocalUser -Name $leftover.Name -ErrorAction Stop
+            $removed++
+        }
+        return $removed
+    }
+    $p['StateWriter'] = { param($Record) Write-RiseEnforcementState -Record $Record }
+    $p['Repair'] = { param($Step) Invoke-RiseAppLockerRepairStep -Step $Step -Apply }
     # De rechten op een map, de uitvoer van icacls (alleen lezen), voor het logboek (zie Format-RiseAclLines).
     $p['AclText'] = {
         param($Path)
@@ -1058,13 +1091,87 @@ function Get-CanaryDiagnose {
     return (Format-RiseAcceptanceDiagnose -Parts $parts.ToArray() -MaxLength 300)
 }
 
+# De staat van de kanarie wegschrijven (state\enforcement.json), alleen met -RecordState. De opstarttijd is die van Windows; kent het script haar niet, dan staat er 1970 (de probe wacht dan eeuwig: niet bewezen).
+# Een fout bij het schrijven stopt de kanarie niet: ze staat in het logboek.
+function Save-CanaryState {
+    param($P, [string] $State, [int] $Attempts = 0, $BlockedAfter = $null, [AllowNull()][string] $RepairedBy = $null, [string] $Diagnose = '')
+    if (-not [bool] $script:CanaryState['Recording']) { return }
+    try {
+        $boot = $script:CanaryState['Boot']
+        if ($null -eq $boot) { $boot = [datetime]::SpecifyKind([datetime] '1970-01-01T00:00:00', 'Utc') }
+        $record = New-RiseEnforcementState -Phase $Phase -State $State -BootTime ([datetime] $boot) -StartedTime ([datetime] $script:CanaryState['Started']) -Time ([datetime] (& $P['Now'])) -Attempts $Attempts -BlockedAfterSeconds $BlockedAfter -RepairedBy $RepairedBy -Ladder @($script:CanaryState['Ladder'].ToArray()) -Diagnose $Diagnose
+        & $P['StateWriter'] $record
+    }
+    catch {
+        Write-RiseLog -Message ('de staat is niet geschreven: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 120)) -Level ERROR
+    }
+}
+
+# Een venster van de kanarie: elke Every seconden een poging (cmd.exe /c exit 42 als de student), tot de eerste blokkade of tot Seconds voorbij zijn. Context houdt de gemeenschappelijke gegevens vast (de haken,
+# het account, de teller en de lijst met pogingen). Geeft $true bij een blokkade.
+function Invoke-CanaryWindow {
+    param($Context, [double] $Seconds, [int] $Every)
+    $P = $Context.P
+    $deadline = ([datetime] (& $P['Now'])).AddSeconds($Seconds)
+    while ($true) {
+        $Context.Number++
+        $number = [int] $Context.Number
+        $attemptStart = [datetime] (& $P['Now'])
+        $service = ''
+        try { $service = [string] (& $P['ServiceStatus'] 'AppIDSvc') } catch { $service = '' }
+        $run = Invoke-Attempt -Attempt $Context.Attempt -LaunchName ('rise-acc-' + $Context.Token + '-c' + $number) -User $Context.User -Password $Context.Logon -Token $Context.Token -P $P -Sid $Context.Sid
+        $outcome = Resolve-RiseAttemptOutcome -Attempt $Context.Attempt -Run $run -Evidence $null
+        $sinceBoot = $null
+        if ($null -ne $Context.BootTime) { $sinceBoot = ($attemptStart - [datetime] $Context.BootTime).TotalSeconds }
+        $sinceApply = $null
+        if ($null -ne $Context.ApplyTime) { $sinceApply = ($attemptStart - [datetime] $Context.ApplyTime).TotalSeconds }
+        $startText = Get-RiseStartText -Run $run
+        [void] $Context.Records.Add([pscustomobject]@{ N = $number; Outcome = $outcome; After = ($attemptStart - [datetime] $Context.Began).TotalSeconds; SinceBoot = $sinceBoot; SinceApply = $sinceApply; Service = $service; Code = $startText })
+        $entry = Format-RiseCanaryEntry -SinceBoot $sinceBoot -Outcome $outcome -Service $service
+        Write-RiseLog -Level ATT -At $attemptStart -Message ('canary n=' + $number + ' ' + $outcome + ' sb=' + $(if ($null -ne $sinceBoot) { [string] ([int] [Math]::Round($sinceBoot)) } else { '-' }) + ' sa=' + $(if ($null -ne $sinceApply) { [string] ([int] [Math]::Round($sinceApply)) } else { '-' }) + ' svc=' + $(if ($service) { $service } else { '?' }) + ' s=' + $startText + ' r=' + (Format-RiseExitCode -Code $run.LastResult) + ' t=' + $entry)
+        if ($outcome -ceq 'blocked') { return $true }
+        $next = $attemptStart.AddSeconds($Every)
+        if ($next -gt $deadline) { return $false }
+        $wait = ($next - [datetime] (& $P['Now'])).TotalSeconds
+        if ($wait -gt 0) { & $P['Sleep'] $wait }
+    }
+}
+
 # De kanarie (-Canary): elke IntervalSeconds seconden start het script cmd.exe /c exit 42 als de tijdelijke student (AppLocker weigert dat statisch voor een student), tot de eerste blokkade (een foutcode van beleid, meestal
 # 1260) of tot MaxMinutes minuten voorbij zijn. Per poging staan de seconden sinds de opstart van Windows en sinds de stap apply-profile (first-boot.json) en de staat van AppIDSvc in de tijdlijn. Het resultaat is een korte
 # JSON-regel (canary-result.schema.json). De kanarie leest geen AppLocker-beleid en andere logboeken: hij waarneemt alleen, om het moment te vinden waarop AppLocker begint te beoordelen.
 function Invoke-Canary {
     param($P, $TokenProvider, $PasswordProvider)
-    Start-RiseLog -Name 'canary' -Fresh -MaxBytes 12000
-    Write-RiseLog -Message ('kanarie: elke ' + $IntervalSeconds + ' seconden cmd.exe /c exit 42 als de student, tot de eerste blokkade of ' + $MaxMinutes + ' minuten')
+    $recording = [bool] $RecordState
+    if ($recording) {
+        # Op de bouw-VM en voor een geslaagde eerste start is er niets te bewijzen: niets doen en niets schrijven (geen logboek, geen staat, geen account).
+        $skip = ''
+        try { if ([bool] (& $P['BuildMarker'])) { $skip = 'build-vm' } } catch { $skip = '' }
+        if (-not $skip -and $Phase -ceq 'boot') {
+            $firstBootResult = ''
+            try { $firstBootResult = [string] (& $P['FirstBootResult']) } catch { $firstBootResult = '' }
+            if ($firstBootResult -cne 'success') { $skip = 'first-boot-incomplete' }
+        }
+        if ($skip) {
+            return (ConvertTo-RiseCanaryResult -Setup $skip -Attempts $null -Interval $IntervalSeconds -MaxMinutes $MaxMinutes -Cleanup $true -Time (& $P['Now']) -Diagnose ('overgeslagen: ' + $skip))
+        }
+        Start-RiseLog -Name 'boot-canary' -Fresh -MaxBytes 40000
+    }
+    else {
+        Start-RiseLog -Name 'canary' -Fresh -MaxBytes 12000
+    }
+    Write-RiseLog -Message ('kanarie: elke ' + $IntervalSeconds + ' seconden cmd.exe /c exit 42 als de student, tot de eerste blokkade of ' + $MaxMinutes + ' minuten' + $(if ($Ladder) { '; zonder blokkade de herstelladder (converter-task, service-restart, gpupdate)' } else { '' }) + $(if ($recording) { '; de uitkomst komt in state\enforcement.json (fase ' + $Phase + ')' } else { '' }))
+    # De staat voor deze opstart (alleen met -RecordState): eerst running, daarna de uitkomst. De opstarttijd is de ijkwaarde: de probe vergelijkt haar met die van nu. Een account van een eerdere kanarie die halverwege
+    # stopte (de VM viel uit) ruimt het script eerst op.
+    $script:CanaryState = @{ Recording = $recording; Started = [datetime] (& $P['Now']); Boot = $null; Ladder = (New-Object System.Collections.Generic.List[object]) }
+    $bootTime = $null
+    try { $bootTime = & $P['BootTime'] } catch { $bootTime = $null }
+    $script:CanaryState['Boot'] = $bootTime
+    if ($recording) {
+        try { Write-RiseLog -Message ('resten van een eerdere kanarie opgeruimd: ' + [string] (& $P['LeftoverCleanup'])) }
+        catch { Write-RiseLog -Message ('resten van een eerdere kanarie niet opgeruimd: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 120)) -Level WARN }
+        Save-CanaryState -P $P -State 'running'
+    }
     $launcherState = $null
     try {
         $launcherState = & $P['LauncherCheck']
@@ -1076,20 +1183,23 @@ function Invoke-Canary {
     $script:Diag.Launcher = $launcherDetail
     if ($null -eq $launcherState -or -not [bool] (Get-RiseAnyProperty $launcherState @('Available'))) {
         Write-RiseLog -Message ('de launcher is niet bruikbaar: ' + $launcherDetail) -Level ERROR
+        Save-CanaryState -P $P -State 'error' -Diagnose (Get-CanaryDiagnose)
         Stop-RiseLog
         return (ConvertTo-RiseCanaryResult -Setup 'launcher-unavailable' -Attempts $null -Interval $IntervalSeconds -MaxMinutes $MaxMinutes -Cleanup $true -Time (& $P['Now']) -Diagnose (Get-CanaryDiagnose))
     }
     Write-RiseLog -Message ('de launcher is bruikbaar: ' + $launcherDetail)
     $token = [string] (& $TokenProvider)
-    $userName = 'rise-acc-' + $token
+    $userPrefix = 'rise-acc-'
+    if ($recording) { $userPrefix = 'rise-boot-' }
+    $userName = $userPrefix + $token
     $work = Join-Path (Get-RisePath -Name State) ('acceptance-' + $token)
     $setup = 'ok'
     $createdUser = $false
     $sid = $null
     $step = 'start'
     $records = New-Object System.Collections.Generic.List[object]
-    $bootTime = $null
     $applyTime = $null
+    $blocked = $false
     try {
         $step = 'precondition'
         if (-not [bool] (& $P['IsElevated'])) { throw 'not-elevated' }
@@ -1106,33 +1216,32 @@ function Invoke-Canary {
         [void] (Invoke-Preflight -P $P -UserName $userName -Password $logonSecret -Token $token -Sid $sid)
 
         $step = 'canary'
-        try { $bootTime = & $P['BootTime'] } catch { $bootTime = $null }
         try { $applyTime = & $P['ApplyTime'] } catch { $applyTime = $null }
         Write-RiseLog -Message ('Windows startte op ' + $(if ($null -ne $bootTime) { Format-RiseTime -Time ([datetime] $bootTime) } else { '(onbekend)' }) + '; apply-profile op ' + $(if ($null -ne $applyTime) { Format-RiseTime -Time ([datetime] $applyTime) } else { '(onbekend)' }))
         $canaryAttempt = [pscustomobject]@{ Id = 'canary'; Kind = 'exec'; Program = (Join-Path (Join-Path $env:SystemRoot 'System32') 'cmd.exe'); Arguments = '/c exit 42'; ExpectedExit = 42; Expect = 'blocked'; Target = $null; Plant = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = 'cmd.exe'; Layers = @('applocker'); Seconds = 10; Members = $null; Group = '' }
         $began = & $P['Now']
-        $deadline = ([datetime] $began).AddMinutes($MaxMinutes)
-        $number = 0
-        while ($true) {
-            $number++
-            $attemptStart = [datetime] (& $P['Now'])
-            $service = ''
-            try { $service = [string] (& $P['ServiceStatus'] 'AppIDSvc') } catch { $service = '' }
-            $run = Invoke-Attempt -Attempt $canaryAttempt -LaunchName ('rise-acc-' + $token + '-c' + $number) -User $userName -Password $logonSecret -Token $token -P $P -Sid $sid
-            $outcome = Resolve-RiseAttemptOutcome -Attempt $canaryAttempt -Run $run -Evidence $null
-            $sinceBoot = $null
-            if ($null -ne $bootTime) { $sinceBoot = ($attemptStart - [datetime] $bootTime).TotalSeconds }
-            $sinceApply = $null
-            if ($null -ne $applyTime) { $sinceApply = ($attemptStart - [datetime] $applyTime).TotalSeconds }
-            $startText = Get-RiseStartText -Run $run
-            [void] $records.Add([pscustomobject]@{ N = $number; Outcome = $outcome; After = ($attemptStart - [datetime] $began).TotalSeconds; SinceBoot = $sinceBoot; SinceApply = $sinceApply; Service = $service; Code = $startText })
-            $entry = Format-RiseCanaryEntry -SinceBoot $sinceBoot -Outcome $outcome -Service $service
-            Write-RiseLog -Level ATT -At $attemptStart -Message ('canary n=' + $number + ' ' + $outcome + ' sb=' + $(if ($null -ne $sinceBoot) { [string] ([int] [Math]::Round($sinceBoot)) } else { '-' }) + ' sa=' + $(if ($null -ne $sinceApply) { [string] ([int] [Math]::Round($sinceApply)) } else { '-' }) + ' svc=' + $(if ($service) { $service } else { '?' }) + ' s=' + $startText + ' r=' + (Format-RiseExitCode -Code $run.LastResult) + ' t=' + $entry)
-            if ($outcome -ceq 'blocked') { break }
-            $next = $attemptStart.AddSeconds($IntervalSeconds)
-            if ($next -gt $deadline) { break }
-            $wait = ($next - [datetime] (& $P['Now'])).TotalSeconds
-            if ($wait -gt 0) { & $P['Sleep'] $wait }
+        $context = @{ P = $P; Attempt = $canaryAttempt; Token = $token; User = $userName; Logon = $logonSecret; Sid = $sid; Number = 0; Records = $records; Began = $began; BootTime = $bootTime; ApplyTime = $applyTime }
+        $blocked = [bool] (Invoke-CanaryWindow -Context $context -Seconds ($MaxMinutes * 60) -Every $IntervalSeconds)
+        if (-not $blocked -and $Ladder) {
+            # Geen blokkade binnen de tijd: de herstelladder (dezelfde stappen als de ladder van de pipeline), elke stap gevolgd door een korte kanarie met hetzelfde account. Is AppIDSvc gestopt, dan eerst starten.
+            $ladderSteps = New-Object System.Collections.Generic.List[string]
+            $serviceNow = ''
+            try { $serviceNow = [string] (& $P['ServiceStatus'] 'AppIDSvc') } catch { $serviceNow = '' }
+            if ($serviceNow -cne 'Running') { [void] $ladderSteps.Add('start-service') }
+            foreach ($ladderName in 'converter-task', 'service-restart', 'gpupdate') { [void] $ladderSteps.Add($ladderName) }
+            Write-RiseLog -Message ('geen blokkade na ' + $MaxMinutes + ' minuten; de herstelladder: ' + ($ladderSteps -join ', ')) -Level WARN
+            foreach ($ladderStep in $ladderSteps) {
+                $repair = $null
+                try { $repair = & $P['Repair'] $ladderStep }
+                catch { $repair = [pscustomobject]@{ Step = $ladderStep; Ok = $false; Detail = ('fout: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 100)) } }
+                $repairOk = [bool] (Get-RisePropertyValue $repair 'Ok')
+                $repairDetail = [string] (Get-RisePropertyValue $repair 'Detail')
+                [void] $script:CanaryState['Ladder'].Add([pscustomobject]@{ step = $ladderStep; ok = $repairOk; after = (([datetime] (& $P['Now'])) - [datetime] $began).TotalSeconds; detail = $repairDetail })
+                Write-RiseLog -Message ('herstelstap ' + $ladderStep + ': ' + $(if ($repairOk) { 'ok' } else { 'mislukt' }) + ' (' + $repairDetail + ')') -Level $(if ($repairOk) { 'INFO' } else { 'WARN' })
+                Save-CanaryState -P $P -State 'running' -Attempts $records.Count
+                $blocked = [bool] (Invoke-CanaryWindow -Context $context -Seconds 60 -Every 15)
+                if ($blocked) { break }
+            }
         }
     }
     catch {
@@ -1143,6 +1252,21 @@ function Invoke-Canary {
     }
     $cleanup = Invoke-Cleanup -P $P -UserName $userName -Sid $sid -CreatedUser $createdUser -Token $token -Work $work -Attempts @()
     Write-RiseLog -Keep -Message ('opruimen: ' + $cleanup)
+    # De uitkomst voor deze opstart: blocked (een blokkade, ook na een herstelstap: dan staat die stap in repairedBy), never (geen blokkade: alle pogingen draaiden) of error (de kanarie kon niet starten).
+    $firstBlocked = $null
+    foreach ($record in @($records.ToArray())) { if ($null -eq $firstBlocked -and ([string] $record.Outcome) -ceq 'blocked') { $firstBlocked = $record } }
+    $allowedCount = @($records.ToArray() | Where-Object { ([string] $_.Outcome) -ceq 'allowed' }).Count
+    $finalState = 'error'
+    if ($setup -ceq 'ok') {
+        if ($null -ne $firstBlocked) { $finalState = 'blocked' }
+        elseif ($allowedCount -gt 0) { $finalState = 'never' }
+    }
+    $repairedBy = $null
+    if ($finalState -ceq 'blocked' -and $script:CanaryState['Ladder'].Count -gt 0) { $repairedBy = [string] $script:CanaryState['Ladder'][$script:CanaryState['Ladder'].Count - 1].step }
+    $blockedAfter = $null
+    if ($null -ne $firstBlocked -and $null -ne $firstBlocked.SinceBoot) { $blockedAfter = [double] $firstBlocked.SinceBoot }
+    Write-RiseLog -Keep -Message ('uitkomst: ' + $finalState + $(if ($null -ne $blockedAfter) { ' ' + [string] ([int] [Math]::Round($blockedAfter)) + ' seconden na het opstarten' } else { '' }) + $(if ($repairedBy) { '; hersteld door ' + $repairedBy } else { '' }))
+    Save-CanaryState -P $P -State $finalState -Attempts $records.Count -BlockedAfter $blockedAfter -RepairedBy $repairedBy -Diagnose (Get-CanaryDiagnose)
     Stop-RiseLog
     return (ConvertTo-RiseCanaryResult -Setup $setup -Attempts $records.ToArray() -BootTime $bootTime -ApplyTime $applyTime -Interval $IntervalSeconds -MaxMinutes $MaxMinutes -Cleanup $cleanup -Time (& $P['Now']) -Diagnose (Get-CanaryDiagnose))
 }

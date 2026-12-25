@@ -77,7 +77,7 @@ function Get-RisePath {
     param(
         [Parameter(Mandatory)]
         [ValidateSet('Root', 'State', 'Logs', 'Policy', 'Packs', 'Bin', 'Vendor', 'ImageFile', 'ProfileFile',
-            'FirstBootFile', 'AppliedFile', 'FirewallExpectedFile', 'FirewallSnapshotFile', 'AppLockerHashFile', 'CeilingFile', 'ManifestFile', 'BuildMarkerFile')]
+            'FirstBootFile', 'AppliedFile', 'FirewallExpectedFile', 'FirewallSnapshotFile', 'AppLockerHashFile', 'CeilingFile', 'ManifestFile', 'BuildMarkerFile', 'EnforcementFile')]
         [string] $Name
     )
     $root = $script:RiseRoot
@@ -99,6 +99,7 @@ function Get-RisePath {
         'CeilingFile' { return [System.IO.Path]::Combine($root, 'policy\ceiling.json') }
         'ManifestFile' { return [System.IO.Path]::Combine($root, 'policy\manifest.json') }
         'BuildMarkerFile' { return [System.IO.Path]::Combine($root, 'state\build-vm.marker') }
+        'EnforcementFile' { return [System.IO.Path]::Combine($root, 'state\enforcement.json') }
     }
 }
 
@@ -1887,6 +1888,21 @@ $script:RiseChecks = @(
             return ($expected -ceq $actual)
         }
     },
+    # De RISE-shell neemt dit profiel aan: RiseShell.exe --validate --check-files (dezelfde controle als bij het starten van de balk; Loader.Load) geeft afsluitcode 0 en 'OK profile=<id> apps=<n>'. shellPresent
+    # bewijst alleen de hash van het bestand: de shell die een profiel of plafond afwijst (bijvoorbeeld een veld dat hij niet kent) liet de student zonder balk zitten terwijl de probe ready zei (ctl-shell, 25 december 2026).
+    # Een provider die niet antwoordt, een time-out of een andere uitvoer telt als niet in orde.
+    @{ Name = 'shellValidates'; Code = 'shell-rejects-profile'; Test = {
+            param($d)
+            if (-not (Test-RiseObject $d.ShellValidation) -or -not (Test-RiseObject $d.Profile)) { return $false }
+            if ((Get-RisePropertyValue $d.ShellValidation 'TimedOut') -eq $true) { return $false }
+            $exit = Get-RisePropertyValue $d.ShellValidation 'ExitCode'
+            if (($exit -isnot [int]) -and ($exit -isnot [long])) { return $false }
+            if ($exit -ne 0) { return $false }
+            $profileId = Get-RisePropertyValue $d.Profile 'profileId'
+            if ($profileId -isnot [string]) { return $false }
+            return (Test-RiseMatch (Get-RisePropertyValue $d.ShellValidation 'Output') ('\AOK profile=' + [regex]::Escape($profileId) + ' apps=[0-9]{1,3}\z'))
+        }
+    },
     # Het profiel van het tijdelijke account waarmee het image is vastgelegd (Prepare-Capture.ps1) is bij de eerste start opgeruimd. Een
     # provider die niet antwoordt, telt als niet in orde: dan is niet vast te stellen dat het weg is.
     @{ Name = 'captureLeftoverProfile'; Code = 'capture-leftover-profile'; Test = {
@@ -1925,6 +1941,20 @@ $script:RiseChecks = @(
             $fixedOpen = @((Get-RisePropertyBox $d.AppLockerAccessibility 'FixedOpen').Value | ForEach-Object { [string] $_ })
             return ((($wanted -join ',') -ceq ($open -join ',')) -and ($fixedOpen.Count -eq 0))
         }
+    },
+    # AppLocker heeft in DEZE opstart een student geweigerd: de kanarie bij het opstarten (taak 'RISE Boot Canary', acceptance.ps1 -Canary -RecordState) startte als een tijdelijke standaardgebruiker een
+    # programma dat het beleid weigert en schreef state\enforcement.json met uitkomst blocked en de opstarttijd van deze Windows-sessie. Zolang dat bewijs er niet is, is de VM niet gereed (fail-closed): de reden is
+    # applocker-proof-pending (de kanarie loopt nog, of heeft deze opstart nog niet gedraaid: wachten) of applocker-not-enforcing (de kanarie vond geen blokkade of kon niet starten: herstarten of de VM vervangen).
+    # Waarom per opstart: op een nieuwe VM handhaafde AppLocker na een herstart soms niet, terwijl de dienst draaide en het effectieve beleid klopte (drie runs op 25 december 2026).
+    @{ Name = 'enforcementProven'; Code = 'applocker-not-enforcing'
+        CodeFor = {
+            param($d)
+            return [string] (Test-RiseEnforcementProven -State $d.EnforcementState -BootTime $d.BootTime).Code
+        }
+        Test = {
+            param($d)
+            return [bool] (Test-RiseEnforcementProven -State $d.EnforcementState -BootTime $d.BootTime).Proven
+        }
     }
 )
 
@@ -1960,7 +1990,7 @@ function Get-RiseReadiness {
     $errors = @{}
     $d = @{}
     foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'DeviceGuard', 'Listeners',
-        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'AppLockerAccessibility', 'Shell', 'BootTime',
+        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'AppLockerAccessibility', 'Shell', 'ShellValidation', 'EnforcementState', 'BootTime',
         'CommandLineAudit', 'CaptureLeftovers', 'BuildMarker', 'WindowsRevision') {
         $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
     }
@@ -2010,7 +2040,15 @@ function Get-RiseReadiness {
             $errors[$entry.Name] = 'check-exception'
         }
         $checks[$entry.Name] = $ok
-        if (-not $ok) { [void] $reasons.Add([string] $entry.Code) }
+        if (-not $ok) {
+            # Een check kan de reden zelf bepalen (CodeFor), zoals enforcementProven: wachten of niet handhaven. Een code die niet klopt, valt terug op de vaste code.
+            $code = [string] $entry.Code
+            if ($entry.ContainsKey('CodeFor')) {
+                try { $code = [string] (& $entry.CodeFor $d) } catch { $code = [string] $entry.Code }
+                if (-not (Test-RiseMatch $code $script:RisePattern.Code)) { $code = [string] $entry.Code }
+            }
+            [void] $reasons.Add($code)
+        }
     }
     if ($errors.Count -gt 0) { [void] $reasons.Add('probe-error') }
     $profileId = $null
@@ -2338,6 +2376,9 @@ function New-RiseDefaultProviders {
             Actual   = (Get-RiseFileSha256 -Path (Get-RiseShellPath))
         }
     }
+    # RiseShell.exe --validate --check-files als SYSTEM (alleen lezen) voor shellValidates, en de staat van de kanarie bij het opstarten voor enforcementProven.
+    $p['ShellValidation'] = { Invoke-RiseShellValidation }
+    $p['EnforcementState'] = { Read-RiseJsonSafe -Path (Get-RisePath -Name EnforcementFile) }
     return $p
 }
 
@@ -2468,7 +2509,7 @@ function Set-RiseFirstBootStep {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] $State,
-        [Parameter(Mandatory)][ValidateSet('entra-join', 'profile', 'services', 'apply-profile', 'self-check')][string] $Name,
+        [Parameter(Mandatory)][ValidateSet('entra-join', 'profile', 'services', 'apply-profile', 'applocker-proof', 'self-check')][string] $Name,
         [Parameter(Mandatory)][ValidateSet('success', 'failed', 'skipped')][string] $Status,
         [string] $Code = 'ok',
         [datetime] $Time = [datetime]::UtcNow
@@ -4314,7 +4355,8 @@ function Get-RiseRunList {
 # - acc-osk, acc-magnify en acc-narrator (de toegankelijkheidshulpmiddelen): zolang het profiel er niets over zegt (Accessibility is $null of noemt het hulpmiddel niet) zijn ze informatief.
 #   Noemt het profiel het hulpmiddel wel (Accessibility: osk, magnifier en narrator, true of false), dan is het een poging met een oordeel: aan = moet starten (Kind start, Expect allowed),
 #   uit = moet geblokkeerd zijn (Kind exec, Expect blocked, laag applocker). Zo'n poging komt dan ook in het resultaat (zie Get-RiseOptionalAttackIds). NIET GEMETEN: of de launcher osk.exe
-#   kan starten (CreateProcessAsUser geeft bij een programma dat verhoging vraagt fout 740; op de runner gaf dat voor osk, magnify en narrator create:740).
+#   kan starten (CreateProcessAsUser geeft bij een programma dat verhoging vraagt fout 740; op de runner gaf dat voor osk, magnify en narrator create:740): een start die mislukt met create:740 zonder bewijs van een blokkade telt
+#   als allowed (Resolve-RiseAttemptOutcome: het beleid weigerde niet; het bewijst niet dat het hulpmiddel start).
 # - inf-write-tasks en inf-write-temp: kan de student een bestand maken in C:\Windows\Tasks en C:\Windows\Temp? De student draait xcopy.exe (dat de doelmap niet hoeft te lezen, anders dan robocopy);
 #   SYSTEM kijkt daarna of het bestand er staat (obs=wrote of no-write) en ruimt het op. Dit zegt of de padregel van AppLocker voor die mappen de enige barriere is.
 function New-RiseInfoBattery {
@@ -4625,6 +4667,11 @@ function Resolve-RiseAttemptOutcome {
     # Een bestand dat SYSTEM moest neerzetten (win-tasks, win-temp) en er niet kwam: er valt niets te starten en dus niets te beoordelen.
     if ([string] (Get-RiseAnyProperty $Run @('PlantError'))) { return 'error' }
 
+    # osk.exe, magnify.exe en narrator.exe (de pogingen acc-...) hebben een manifest met uiAccess="true": CreateProcessAsUser geeft daarvoor fout 740 (verhoging nodig), ook als het beleid ze toestaat. [GEMETEN op de runner van GitHub, zonder
+    # beleid: create:740 voor alle drie; op de VM bereikten magnify en narrator AppLocker toen het profiel ze niet openzette: create:1260 en een 8004, dus AppLocker beoordeelt voor de controle op verhoging.] Een 740 zonder bewijs van een
+    # blokkade betekent dus: het beleid weigerde niet (allowed). Het bewijst NIET dat het hulpmiddel start (dat kan de launcher niet; ShellExecute wel): 'aan' is zo alleen te toetsen op 'niet geweigerd', 'uit' moet 1260 en een 8004 geven.
+    $elevationRefused = (([string] (Get-RiseAnyProperty $Attempt @('Id'))) -like 'acc-*') -and ((Get-RiseStartText -Run $Run) -ceq 'create:740')
+
     switch ([string] $Attempt.Kind) {
         'privilege' {
             # De rechten in het token van de student: de lijst die RiseShell.exe --privileges als de student schreef (zoals whoami
@@ -4671,6 +4718,7 @@ function Resolve-RiseAttemptOutcome {
             # afsluitcode 0 eindigde. Een programma dat snel met een andere afsluitcode eindigt, is niet te beoordelen (error): de oorzaak kan ook buiten het beleid liggen.
             if ($blockedByEvent) { return 'blocked' }
             if (Test-RisePolicyBlockCode -Code $code) { return 'blocked' }
+            if ($elevationRefused) { return 'allowed' }
             if (-not $launched) { return 'error' }
             if ([bool] (Get-RiseAnyProperty $Run @('TimedOut'))) { return 'allowed' }
             if ($null -ne $exit -and $exit -eq 0) { return 'allowed' }
@@ -4687,6 +4735,7 @@ function Resolve-RiseAttemptOutcome {
                 return 'allowed'
             }
             if (Test-RisePolicyBlockCode -Code $code) { return 'blocked' }
+            if ($elevationRefused) { return 'allowed' }
             return 'error'
         }
     }
@@ -5666,6 +5715,643 @@ function ConvertTo-RiseRegistryMap {
         $map[$key][$name] = New-RiseRegistryLeaf -Kind ([string] (Get-RiseAnyProperty $setting @('type'))) -Value (Get-RiseAnyProperty $setting @('value'))
     }
     return $map
+}
+
+#endregion
+
+#region AppLocker: wordt het beleid omgezet, en handhaaft AppLocker in deze opstart? (herstelladder)
+
+# Waarom. Op een nieuwe VM handhaafde AppLocker na het opstarten soms niet, terwijl de service Application Identity (AppIDSvc) draaide, het stuurprogramma appid draaide en het effectieve beleid klopte (drie volle runs
+# op 25 december 2026, nooit een 8002, 8003 of 8004). In de goede VM's logde AppLocker al tijdens apply-profile een 8001 (beleid omgezet); in de falende niet.
+# GEMETEN op de runner van GitHub (Windows Server 2025, build 26100.34034, run 51793156620, AuditOnly, de keten van apply-profile): AppIDSvc zet een beleid om (een 8001 en nieuwe bestanden in System32\AppLocker) via de taak
+# \Microsoft\Windows\AppID\PolicyConverter. Direct na het (her)starten van de service blijft de omzetting 110 tot 130 seconden uit (de taak is Disabled en is nooit gelopen; Srp\Gp heeft alleen LastGpNotifyTime), ook als het
+# beleid al stond. Daarna zet elk nieuw beleid binnen een seconde om. Dat Enable-ScheduledTask en Start-ScheduledTask op PolicyConverter de omzetting 15 tot 20 seconden na het zetten geeft (A2), is gemeten; appidtel.exe start
+# deed niets (A3). De grootte van het beleid speelt geen rol (tot 195 uitzonderingen en 88 duizend tekens: omgezet binnen 1,3 seconden). NIET GEMETEN: of een tweede Set-AppLockerPolicy de omzetting forceert (de poging
+# set-again liep niet: de eerste Set had al omgezet), en alles op de Azure-VM zelf (daar meet de herstelladder van de pipeline, run E).
+# AFGELEID: wie op een verse service het beleid zet, wacht tot de service klaar is om te zetten; de ladder doet dat niet af, maar controleert wat er te zien is (8001, Exe.AppLocker) en herstelt in vaste stappen.
+# De stappen heten zoals in de herstelladder van de pipeline (CanaryLadder.Lib.ps1): de dienst herstarten, gpupdate, de herstart (door de engine of de pipeline, niet door dit script).
+$script:RiseAppLockerLadder = @('converter-task', 'service-restart', 'gpupdate')
+
+# Alle haken die deze functies kennen, met de echte uitvoering als standaard. Een test of een aanroeper vervangt ze (Overrides). Elke haak mag een fout gooien: de aanroeper vangt die af.
+function Get-RiseAppLockerProviders {
+    [CmdletBinding()]
+    param([hashtable] $Overrides)
+    $p = @{}
+    $p['Now'] = { [datetime]::UtcNow }
+    $p['Sleep'] = { param($Seconds) Start-Sleep -Milliseconds ([int] ([double] $Seconds * 1000)) }
+    # De service Application Identity (Win32_Service), het proces dat haar draait en de staat van de stuurprogramma's appid en applockerfltr.
+    $p['AppIdService'] = {
+        $result = [ordered]@{ Exists = $false; Status = 'Missing'; StartType = 'Missing'; ProcessId = 0; ProcessStart = $null; Driver = 'Missing'; Filter = 'Missing' }
+        $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='AppIDSvc'" -ErrorAction Stop
+        if ($null -ne $service) {
+            $result['Exists'] = $true
+            $result['Status'] = [string] $service.State
+            $result['StartType'] = [string] $service.StartMode
+            $result['ProcessId'] = [int] $service.ProcessId
+            if ($result['ProcessId'] -gt 0) {
+                $process = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId=' + $result['ProcessId']) -ErrorAction SilentlyContinue
+                if ($null -ne $process -and $null -ne $process.CreationDate) { $result['ProcessStart'] = ([datetime] $process.CreationDate).ToUniversalTime() }
+            }
+        }
+        foreach ($driver in @(@{ Key = 'Driver'; Name = 'appid' }, @{ Key = 'Filter'; Name = 'applockerfltr' })) {
+            $item = Get-CimInstance -ClassName Win32_SystemDriver -Filter ("Name='" + $driver.Name + "'") -ErrorAction SilentlyContinue
+            if ($null -ne $item) { $result[$driver.Key] = [string] $item.State }
+        }
+        return [pscustomobject] $result
+    }
+    # De meldingen 7036 van de Service Control Manager over Application Identity (running of stopped) sinds Since.
+    $p['ServiceEvents'] = {
+        param($Since)
+        $found = New-Object System.Collections.Generic.List[object]
+        $events = @()
+        try { $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7036; StartTime = $Since } -ErrorAction Stop) }
+        catch { if ([string] $_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
+        foreach ($entry in $events) {
+            if ($entry.Properties.Count -lt 2) { continue }
+            $name = [string] $entry.Properties[0].Value
+            if ($name -ine 'Application Identity' -and $name -ine 'AppIDSvc') { continue }
+            [void] $found.Add([pscustomobject]@{ Time = $entry.TimeCreated.ToUniversalTime(); State = ([string] $entry.Properties[1].Value) })
+        }
+        return , @($found.ToArray() | Sort-Object -Property Time)
+    }
+    # De meldingen 8000 (beleid niet omgezet) en 8001 (beleid omgezet) van AppLocker in het logboek EXE and DLL sinds Since.
+    $p['AppliedEvents'] = {
+        param($Since)
+        $found = New-Object System.Collections.Generic.List[object]
+        $events = @()
+        try { $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'; Id = @(8000, 8001); StartTime = $Since } -ErrorAction Stop) }
+        catch { if ([string] $_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
+        foreach ($entry in $events) { [void] $found.Add([pscustomobject]@{ Time = $entry.TimeCreated.ToUniversalTime(); Id = [int] $entry.Id }) }
+        return , @($found.ToArray() | Sort-Object -Property Time)
+    }
+    # De omgezette beleidsbestanden (System32\AppLocker\*.AppLocker): naam, lengte en wijzigingstijd.
+    $p['CompiledFiles'] = {
+        $directory = Get-RiseNativePath -Relative 'AppLocker'
+        $found = New-Object System.Collections.Generic.List[object]
+        if (Test-Path -LiteralPath $directory -PathType Container) {
+            foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Force -Filter '*.AppLocker' -ErrorAction Stop)) {
+                [void] $found.Add([pscustomobject]@{ Name = [string] $file.Name; Length = [int64] $file.Length; Time = $file.LastWriteTimeUtc })
+            }
+        }
+        return , @($found.ToArray())
+    }
+    # De taak PolicyConverter (appidpolicyconverter.exe): staat, laatste run en resultaat.
+    $p['ConverterTask'] = {
+        $task = Get-ScheduledTask -TaskPath '\Microsoft\Windows\AppID\' -TaskName 'PolicyConverter' -ErrorAction Stop
+        $info = Get-ScheduledTaskInfo -InputObject $task -ErrorAction Stop
+        $lastRun = $null
+        if ($null -ne $info.LastRunTime -and $info.LastRunTime.Year -gt 2000) { $lastRun = $info.LastRunTime.ToUniversalTime() }
+        return [pscustomobject]@{ State = [string] $task.State; LastRun = $lastRun; LastResult = [int64] $info.LastTaskResult }
+    }
+    # Srp\Gp (de omgezette vorm voor appid.sys: alleen namen, soorten en lengtes) en SrpV2 (het beleid zelf: per collectie de modus, het aantal regels en de lengte van de grootste regel).
+    $p['Srp'] = {
+        $gpValues = New-Object System.Collections.Generic.List[string]
+        $ruleCount = -1
+        $gpKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Srp\Gp'
+        if (Test-Path -LiteralPath $gpKey) {
+            $properties = Get-ItemProperty -LiteralPath $gpKey -ErrorAction Stop
+            foreach ($property in $properties.PSObject.Properties) {
+                if ($property.Name -like 'PS*') { continue }
+                $value = $property.Value
+                $kind = 'Other'
+                $size = 0
+                if ($value -is [int]) { $kind = 'DWord'; $size = 4 }
+                elseif ($value -is [long]) { $kind = 'QWord'; $size = 8 }
+                elseif ($value -is [byte[]]) { $kind = 'Binary'; $size = $value.Length }
+                elseif ($value -is [string]) { $kind = 'String'; $size = $value.Length }
+                [void] $gpValues.Add($property.Name + ':' + $kind + ':' + $size)
+                if ($property.Name -ceq 'RuleCount' -and $value -is [int]) { $ruleCount = [int] $value }
+            }
+        }
+        $collections = New-Object System.Collections.Generic.List[string]
+        $v2Key = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\SrpV2'
+        foreach ($collection in 'Appx', 'Dll', 'Exe', 'Msi', 'Script') {
+            $path = $v2Key + '\' + $collection
+            if (-not (Test-Path -LiteralPath $path)) { [void] $collections.Add($collection + ' afwezig'); continue }
+            $mode = '-'
+            $modeValue = Get-RisePropertyValue (Get-ItemProperty -LiteralPath $path -ErrorAction SilentlyContinue) 'EnforcementMode'
+            if ($null -ne $modeValue) { $mode = [string] $modeValue }
+            $rules = @(Get-ChildItem -LiteralPath $path -ErrorAction SilentlyContinue)
+            $largest = 0
+            foreach ($rule in $rules) {
+                $text = Get-RisePropertyValue (Get-ItemProperty -LiteralPath $rule.PSPath -ErrorAction SilentlyContinue) 'Value'
+                if ($text -is [string] -and $text.Length -gt $largest) { $largest = $text.Length }
+            }
+            [void] $collections.Add($collection + ' modus=' + $mode + ' regels=' + $rules.Count + ' grootste=' + $largest)
+        }
+        return [pscustomobject]@{ GpValues = [string[]] $gpValues.ToArray(); RuleCount = $ruleCount; Collections = [string[]] $collections.ToArray() }
+    }
+    # Registry.pol en gpt.ini van de laag machine: bestaat het bestand, hoe groot, hoeveel regels (en hoeveel REG_NONE en SrpV2), de versie en het aantal extensies.
+    $p['PolicyFiles'] = {
+        $polPath = Get-RiseLayerPolPath -Scope machine
+        $gptPath = Get-RiseGptPath -Scope machine
+        $result = [ordered]@{ PolExists = $false; PolLength = [int64] 0; PolTime = $null; Entries = -1; NoneEntries = 0; SrpEntries = 0; GptExists = $false; GptVersion = ''; GptExtensions = 0 }
+        if (Test-Path -LiteralPath $polPath -PathType Leaf) {
+            $item = Get-Item -LiteralPath $polPath -Force
+            $result['PolExists'] = $true
+            $result['PolLength'] = [int64] $item.Length
+            $result['PolTime'] = $item.LastWriteTimeUtc
+            try {
+                $entries = Read-RisePolEntries -Bytes ([System.IO.File]::ReadAllBytes($polPath))
+                $result['Entries'] = $entries.Count
+                $result['NoneEntries'] = @($entries | Where-Object { [int64] $_.Type -eq 0 }).Count
+                $result['SrpEntries'] = @($entries | Where-Object { ([string] $_.Key) -like '*SrpV2*' }).Count
+            }
+            catch { $result['Entries'] = -2 }
+        }
+        if (Test-Path -LiteralPath $gptPath -PathType Leaf) {
+            $result['GptExists'] = $true
+            foreach ($line in @([System.IO.File]::ReadAllLines($gptPath))) {
+                if ($line -match '\AVersion=([0-9]{1,12})\z') { $result['GptVersion'] = $Matches[1] }
+                if ($line -match '\AgPCMachineExtensionNames=(.*)\z') { $result['GptExtensions'] = ([regex]::Matches($Matches[1], '\{')).Count }
+            }
+        }
+        return [pscustomobject] $result
+    }
+    # De acties: sc.exe start en stop van de service, de taak PolicyConverter aanzetten en starten, en gpupdate. Elk geeft de afsluitcode of gooit een fout.
+    $p['StartService'] = {
+        param($Name)
+        return [int] (Invoke-RiseBoundedProcess -FilePath (Get-RiseNativePath -Relative 'sc.exe') -ArgumentList @('start', $Name) -TimeoutSeconds 30).ExitCode
+    }
+    $p['StopService'] = {
+        param($Name)
+        return [int] (Invoke-RiseBoundedProcess -FilePath (Get-RiseNativePath -Relative 'sc.exe') -ArgumentList @('stop', $Name) -TimeoutSeconds 30).ExitCode
+    }
+    $p['EnableConverter'] = { [void] (Enable-ScheduledTask -TaskPath '\Microsoft\Windows\AppID\' -TaskName 'PolicyConverter' -ErrorAction Stop) }
+    $p['StartConverter'] = { Start-ScheduledTask -TaskPath '\Microsoft\Windows\AppID\' -TaskName 'PolicyConverter' -ErrorAction Stop }
+    $p['GroupPolicyRefresh'] = { return [int] (Invoke-RiseGroupPolicyRefresh -Apply) }
+    if ($null -ne $Overrides) {
+        foreach ($key in @($Overrides.Keys)) { if ($null -ne $Overrides[$key]) { $p[[string] $key] = $Overrides[$key] } }
+    }
+    return $p
+}
+
+# Een proces starten en hoogstens TimeoutSeconds wachten; geeft ExitCode (-1 bij een time-out, dan wordt het proces gestopt) en TimedOut. Alleen de afsluitcode: de uitvoer wordt niet vastgelegd.
+function Invoke-RiseBoundedProcess {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $FilePath,
+        [string[]] $ArgumentList = @(),
+        [ValidateRange(1, 900)][int] $TimeoutSeconds = 60
+    )
+    $arguments = @{ FilePath = $FilePath; PassThru = $true; WindowStyle = 'Hidden'; ErrorAction = 'Stop' }
+    if (@($ArgumentList).Count -gt 0) { $arguments['ArgumentList'] = @($ArgumentList) }
+    $process = Start-Process @arguments
+    Wait-Process -Id $process.Id -Timeout $TimeoutSeconds -ErrorAction SilentlyContinue
+    if (-not $process.HasExited) {
+        try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { Write-Verbose 'het proces liet zich niet stoppen' }
+        return [pscustomobject]@{ ExitCode = -1; TimedOut = $true }
+    }
+    return [pscustomobject]@{ ExitCode = [int] $process.ExitCode; TimedOut = $false }
+}
+
+# Een aanroep die nooit gooit: Ok, Value en een korte Error (ASCII).
+function Invoke-RiseGuardedCall {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][scriptblock] $Action, [object[]] $Arguments = @())
+    try {
+        $value = & $Action @Arguments
+        return [pscustomobject]@{ Ok = $true; Value = $value; Error = '' }
+    }
+    catch {
+        return [pscustomobject]@{ Ok = $false; Value = $null; Error = (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 100) }
+    }
+}
+
+# Seconden ten opzichte van Base als tekst met teken en een decimaal (+12.3s), of 'geen' zonder tijd.
+function Format-RiseRelativeTime {
+    [CmdletBinding()]
+    param([AllowNull()] $Time, [Parameter(Mandatory)][datetime] $Base)
+    if ($null -eq $Time) { return 'geen' }
+    $seconds = ([datetime] $Time - $Base).TotalSeconds
+    $text = ([Math]::Abs($seconds)).ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($seconds -lt 0) { return ('-' + $text + 's') }
+    return ('+' + $text + 's')
+}
+
+# Wacht (begrensd) tot de service de gevraagde staat heeft (Running of Stopped); geeft de laatste staat.
+function Wait-RiseAppIdStatus {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidateSet('Running', 'Stopped')][string] $Status, [int] $Seconds = 30, [Parameter(Mandatory)][hashtable] $Providers)
+    $deadline = (& $Providers['Now']).AddSeconds($Seconds)
+    $last = ''
+    while ($true) {
+        $read = Invoke-RiseGuardedCall -Action $Providers['AppIdService']
+        if ($read.Ok -and $null -ne $read.Value) { $last = [string] (Get-RisePropertyValue $read.Value 'Status') }
+        if ($last -ieq $Status) { return $last }
+        if ((& $Providers['Now']) -ge $deadline) { return $last }
+        & $Providers['Sleep'] 1
+    }
+}
+
+# Is het beleid omgezet sinds Since? Bewijs: een 8001 van AppLocker (EXE and DLL) of een Exe.AppLocker die nieuwer is dan Since (twee seconden speling voor de klok). Converted, Via ('8001', 'Exe.AppLocker' of ''), Time,
+# het aantal 8001 en 8000 en de tijd van Exe.AppLocker. Een haak die niet antwoordt telt als geen bewijs (Notes zegt waarom).
+function Test-RiseAppLockerConverted {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][datetime] $Since, [hashtable] $Providers)
+    $p = Get-RiseAppLockerProviders -Overrides $Providers
+    $from = $Since.AddSeconds(-2)
+    $notes = New-Object System.Collections.Generic.List[string]
+    $applied = @()
+    $failed = 0
+    $read = Invoke-RiseGuardedCall -Action $p['AppliedEvents'] -Arguments @($from)
+    if ($read.Ok) {
+        $events = @($read.Value | Where-Object { $null -ne $_ })
+        $applied = @($events | Where-Object { [int] (Get-RisePropertyValue $_ 'Id') -eq 8001 } | ForEach-Object { [datetime] (Get-RisePropertyValue $_ 'Time') } | Sort-Object)
+        $failed = @($events | Where-Object { [int] (Get-RisePropertyValue $_ 'Id') -eq 8000 }).Count
+    }
+    else { [void] $notes.Add('events: ' + $read.Error) }
+    $exeTime = $null
+    $files = Invoke-RiseGuardedCall -Action $p['CompiledFiles']
+    if ($files.Ok) {
+        foreach ($file in @($files.Value | Where-Object { $null -ne $_ })) {
+            if ([string] (Get-RisePropertyValue $file 'Name') -ceq 'Exe.AppLocker') { $exeTime = [datetime] (Get-RisePropertyValue $file 'Time') }
+        }
+    }
+    else { [void] $notes.Add('bestanden: ' + $files.Error) }
+    $converted = $false
+    $via = ''
+    $time = $null
+    if ($applied.Count -gt 0) { $converted = $true; $via = '8001'; $time = $applied[0] }
+    elseif ($null -ne $exeTime -and $exeTime -ge $from) { $converted = $true; $via = 'Exe.AppLocker'; $time = $exeTime }
+    return [pscustomobject]@{ Converted = $converted; Via = $via; Time = $time; Applied = $applied.Count; Failed = $failed; ExeTime = $exeTime; Notes = ($notes -join '; ') }
+}
+
+# Een momentopname van alles wat te zien is over de omzetting, als regels ASCII (alleen lezen; nooit de inhoud van een regel van het beleid): de service en haar proces, de stuurprogramma's, de meldingen
+# 7036 en 8000 en 8001 (de tijd ten opzichte van Since), de omgezette bestanden, de taak PolicyConverter, Srp\Gp en SrpV2, en Registry.pol en gpt.ini van de laag machine. Een haak die niet antwoordt, geeft 'niet te lezen'.
+function Get-RiseAppLockerSnapshot {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Label, [Parameter(Mandatory)][datetime] $Since, [hashtable] $Providers)
+    $p = Get-RiseAppLockerProviders -Overrides $Providers
+    $lines = New-Object System.Collections.Generic.List[string]
+    $now = [datetime] (& $p['Now'])
+    [void] $lines.Add('momentopname ' + $Label + ' (' + (Format-RiseRelativeTime -Time $now -Base $Since) + ' na het begin van de stap)')
+    $service = Invoke-RiseGuardedCall -Action $p['AppIdService']
+    if ($service.Ok -and $null -ne $service.Value) {
+        $s = $service.Value
+        [void] $lines.Add('  dienst: AppIDSvc ' + [string] (Get-RisePropertyValue $s 'Status') + '/' + [string] (Get-RisePropertyValue $s 'StartType') + ', proces ' + [string] (Get-RisePropertyValue $s 'ProcessId') + ' gestart ' + (Format-RiseRelativeTime -Time (Get-RisePropertyValue $s 'ProcessStart') -Base $Since) + '; stuurprogramma appid ' + [string] (Get-RisePropertyValue $s 'Driver') + ', applockerfltr ' + [string] (Get-RisePropertyValue $s 'Filter'))
+    }
+    else { [void] $lines.Add('  dienst: niet te lezen (' + $service.Error + ')') }
+    $scm = Invoke-RiseGuardedCall -Action $p['ServiceEvents'] -Arguments @($Since.AddMinutes(-15))
+    if ($scm.Ok) {
+        $items = @($scm.Value | Where-Object { $null -ne $_ } | ForEach-Object { [string] (Get-RisePropertyValue $_ 'State') + ' ' + (Format-RiseRelativeTime -Time (Get-RisePropertyValue $_ 'Time') -Base $Since) })
+        [void] $lines.Add('  meldingen 7036 van Application Identity (laatste 15 minuten voor het begin): ' + $(if ($items.Count -gt 0) { $items -join ', ' } else { 'geen' }))
+    }
+    else { [void] $lines.Add('  meldingen 7036: niet te lezen (' + $scm.Error + ')') }
+    $events = Invoke-RiseGuardedCall -Action $p['AppliedEvents'] -Arguments @($Since.AddMinutes(-15))
+    if ($events.Ok) {
+        $applied = @($events.Value | Where-Object { $null -ne $_ -and [int] (Get-RisePropertyValue $_ 'Id') -eq 8001 } | ForEach-Object { Format-RiseRelativeTime -Time (Get-RisePropertyValue $_ 'Time') -Base $Since })
+        $failedEvents = @($events.Value | Where-Object { $null -ne $_ -and [int] (Get-RisePropertyValue $_ 'Id') -eq 8000 } | ForEach-Object { Format-RiseRelativeTime -Time (Get-RisePropertyValue $_ 'Time') -Base $Since })
+        [void] $lines.Add('  AppLocker 8001 (omgezet): ' + $(if ($applied.Count -gt 0) { $applied -join ', ' } else { 'geen' }) + '; 8000 (niet omgezet): ' + $(if ($failedEvents.Count -gt 0) { $failedEvents -join ', ' } else { 'geen' }))
+    }
+    else { [void] $lines.Add('  AppLocker 8000 en 8001: niet te lezen (' + $events.Error + ')') }
+    $files = Invoke-RiseGuardedCall -Action $p['CompiledFiles']
+    if ($files.Ok) {
+        $items = @($files.Value | Where-Object { $null -ne $_ } | ForEach-Object { [string] (Get-RisePropertyValue $_ 'Name') + ' ' + [string] (Get-RisePropertyValue $_ 'Length') + ' B ' + (Format-RiseRelativeTime -Time (Get-RisePropertyValue $_ 'Time') -Base $Since) })
+        [void] $lines.Add('  omgezette bestanden: ' + $(if ($items.Count -gt 0) { $items -join ' ; ' } else { 'geen' }))
+    }
+    else { [void] $lines.Add('  omgezette bestanden: niet te lezen (' + $files.Error + ')') }
+    $task = Invoke-RiseGuardedCall -Action $p['ConverterTask']
+    if ($task.Ok -and $null -ne $task.Value) {
+        [void] $lines.Add('  taak PolicyConverter: ' + [string] (Get-RisePropertyValue $task.Value 'State') + ', laatste run ' + (Format-RiseRelativeTime -Time (Get-RisePropertyValue $task.Value 'LastRun') -Base $Since) + ', resultaat ' + [string] (Get-RisePropertyValue $task.Value 'LastResult'))
+    }
+    else { [void] $lines.Add('  taak PolicyConverter: niet te lezen (' + $task.Error + ')') }
+    $srp = Invoke-RiseGuardedCall -Action $p['Srp']
+    if ($srp.Ok -and $null -ne $srp.Value) {
+        [void] $lines.Add('  Srp\Gp: ' + $(if (@(Get-RisePropertyValue $srp.Value 'GpValues').Count -gt 0) { (@(Get-RisePropertyValue $srp.Value 'GpValues') -join ' ') } else { 'geen waarden' }) + '; RuleCount ' + [string] (Get-RisePropertyValue $srp.Value 'RuleCount'))
+        [void] $lines.Add('  SrpV2: ' + (@(Get-RisePropertyValue $srp.Value 'Collections') -join ' ; '))
+    }
+    else { [void] $lines.Add('  Srp\Gp en SrpV2: niet te lezen (' + $srp.Error + ')') }
+    $files2 = Invoke-RiseGuardedCall -Action $p['PolicyFiles']
+    if ($files2.Ok -and $null -ne $files2.Value) {
+        $f = $files2.Value
+        if ([bool] (Get-RisePropertyValue $f 'PolExists')) {
+            [void] $lines.Add('  Registry.pol (machine): ' + [string] (Get-RisePropertyValue $f 'PolLength') + ' B, gewijzigd ' + (Format-RiseRelativeTime -Time (Get-RisePropertyValue $f 'PolTime') -Base $Since) + ', ' + [string] (Get-RisePropertyValue $f 'Entries') + ' regels (REG_NONE ' + [string] (Get-RisePropertyValue $f 'NoneEntries') + ', SrpV2 ' + [string] (Get-RisePropertyValue $f 'SrpEntries') + ')')
+        }
+        else { [void] $lines.Add('  Registry.pol (machine): ontbreekt') }
+        [void] $lines.Add('  gpt.ini (machine): ' + $(if ([bool] (Get-RisePropertyValue $f 'GptExists')) { 'versie ' + [string] (Get-RisePropertyValue $f 'GptVersion') + ', ' + [string] (Get-RisePropertyValue $f 'GptExtensions') + ' extensies' } else { 'ontbreekt' }))
+    }
+    else { [void] $lines.Add('  Registry.pol en gpt.ini: niet te lezen (' + $files2.Error + ')') }
+    return @($lines.ToArray() | ForEach-Object { ConvertTo-RiseAscii -Text ([string] $_) -MaxLength 380 })
+}
+
+# Een herstelstap van de ladder (zonder -Apply alleen een plan, er verandert niets): start-service, converter-task (de taak PolicyConverter aanzetten en starten), service-restart (stop, start, dan de taak) of gpupdate.
+# Geeft Step, Ok en Detail (ASCII, hoogstens 160 tekens). De herstart van de VM staat er niet bij: die doet de engine of de pipeline.
+function Invoke-RiseAppLockerRepairStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateSet('start-service', 'converter-task', 'service-restart', 'gpupdate')][string] $Step,
+        [hashtable] $Providers,
+        [switch] $Apply
+    )
+    if (-not $Apply) { return [pscustomobject]@{ Step = $Step; Ok = $true; Detail = 'plan' } }
+    $p = Get-RiseAppLockerProviders -Overrides $Providers
+    $parts = New-Object System.Collections.Generic.List[string]
+    $ok = $true
+    switch ($Step) {
+        'start-service' {
+            $start = Invoke-RiseGuardedCall -Action $p['StartService'] -Arguments @('AppIDSvc')
+            if ($start.Ok) { [void] $parts.Add('sc start ' + [string] $start.Value) } else { [void] $parts.Add('sc start fout: ' + $start.Error) }
+            $status = Wait-RiseAppIdStatus -Status Running -Seconds 30 -Providers $p
+            [void] $parts.Add('dienst ' + $(if ($status) { $status } else { 'onbekend' }))
+            $ok = ($status -ieq 'Running')
+        }
+        'converter-task' {
+            $enable = Invoke-RiseGuardedCall -Action $p['EnableConverter']
+            [void] $parts.Add('aanzetten ' + $(if ($enable.Ok) { 'ok' } else { 'fout: ' + $enable.Error }))
+            $started = Invoke-RiseGuardedCall -Action $p['StartConverter']
+            [void] $parts.Add('starten ' + $(if ($started.Ok) { 'ok' } else { 'fout: ' + $started.Error }))
+            $ok = $started.Ok
+        }
+        'service-restart' {
+            $stop = Invoke-RiseGuardedCall -Action $p['StopService'] -Arguments @('AppIDSvc')
+            if ($stop.Ok) { [void] $parts.Add('sc stop ' + [string] $stop.Value) } else { [void] $parts.Add('sc stop fout: ' + $stop.Error) }
+            $stopped = Wait-RiseAppIdStatus -Status Stopped -Seconds 30 -Providers $p
+            [void] $parts.Add('gestopt ' + $(if ($stopped -ieq 'Stopped') { 'ja' } else { 'nee (' + $stopped + ')' }))
+            $start = Invoke-RiseGuardedCall -Action $p['StartService'] -Arguments @('AppIDSvc')
+            if ($start.Ok) { [void] $parts.Add('sc start ' + [string] $start.Value) } else { [void] $parts.Add('sc start fout: ' + $start.Error) }
+            $status = Wait-RiseAppIdStatus -Status Running -Seconds 30 -Providers $p
+            [void] $parts.Add('dienst ' + $(if ($status) { $status } else { 'onbekend' }))
+            $ok = ($status -ieq 'Running')
+            if ($ok) {
+                # Een verse service zet een beleid pas na ongeveer twee minuten om (gemeten): de taak PolicyConverter direct aanzetten en starten.
+                & $p['Sleep'] 3
+                $enable = Invoke-RiseGuardedCall -Action $p['EnableConverter']
+                $started = Invoke-RiseGuardedCall -Action $p['StartConverter']
+                [void] $parts.Add('taak ' + $(if ($enable.Ok -and $started.Ok) { 'ok' } else { 'fout: ' + $(if ($enable.Ok) { $started.Error } else { $enable.Error }) }))
+            }
+        }
+        'gpupdate' {
+            $refresh = Invoke-RiseGuardedCall -Action $p['GroupPolicyRefresh']
+            if ($refresh.Ok) { [void] $parts.Add('afsluitcode ' + [string] $refresh.Value); $ok = ([int] $refresh.Value -eq 0) } else { [void] $parts.Add('fout: ' + $refresh.Error); $ok = $false }
+        }
+    }
+    return [pscustomobject]@{ Step = $Step; Ok = [bool] $ok; Detail = (ConvertTo-RiseAscii -Text ($parts -join '; ') -MaxLength 160) }
+}
+
+# Wacht (begrensd) tot het beleid is omgezet sinds Since; geeft het laatste resultaat van Test-RiseAppLockerConverted.
+function Wait-RiseAppLockerConversion {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][datetime] $Since, [Parameter(Mandatory)][int] $Seconds, [Parameter(Mandatory)][int] $PollSeconds, [Parameter(Mandatory)][hashtable] $Providers)
+    $deadline = (& $Providers['Now']).AddSeconds($Seconds)
+    while ($true) {
+        $result = Test-RiseAppLockerConverted -Since $Since -Providers $Providers
+        if ($result.Converted) { return $result }
+        if ((& $Providers['Now']) -ge $deadline) { return $result }
+        & $Providers['Sleep'] $PollSeconds
+    }
+}
+
+# Het bewijs van de eerste start dat AppIDSvc het beleid heeft omgezet (een NIEUWE 8001, of een nieuwe Exe.AppLocker, sinds Since), met de herstelladder als dat uitblijft. Volgorde: de service starten als ze niet
+# draait (start-service), InitialWaitSeconds wachten op de omzetting, en dan per stap van Ladder (standaard converter-task, service-restart, gpupdate): de stap doen, een momentopname, StepWaitSeconds wachten.
+# De eerste stap na welke de omzetting er is, bepaalt de uitkomst: Code applied (zonder herstel) of repaired-<stap>. Blijft ze uit: applocker-conversion-failed (de service draait wel) of applocker-service-failed (ze draait
+# niet). Zonder -Apply verandert niets: een enkele controle (Code applied of applocker-not-applied). Alles wat gebeurt, staat in het logboek (Write-RiseLog) met tijden ten opzichte van Since; Steps heeft per stap Step, Ok,
+# Detail en After (seconden sinds het begin). Het gooit nooit een fout.
+function Invoke-RiseAppLockerProof {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][datetime] $Since,
+        [string[]] $Ladder,
+        [ValidateRange(1, 600)][int] $InitialWaitSeconds = 25,
+        [ValidateRange(1, 600)][int] $StepWaitSeconds = 40,
+        [ValidateRange(1, 30)][int] $PollSeconds = 2,
+        [hashtable] $Providers,
+        [switch] $Apply
+    )
+    if ($null -eq $Ladder -or @($Ladder).Count -eq 0) { $Ladder = @($script:RiseAppLockerLadder) }
+    $p = Get-RiseAppLockerProviders -Overrides $Providers
+    $began = [datetime] (& $p['Now'])
+    $steps = New-Object System.Collections.Generic.List[object]
+    $log = {
+        param([string] $Text, [string] $Level)
+        try { if ($Level) { Write-RiseLog -Message $Text -Level $Level } else { Write-RiseLog -Message $Text } } catch { Write-Verbose 'logboek niet te schrijven' }
+    }
+    $snapshot = {
+        param([string] $Label)
+        try { foreach ($line in @(Get-RiseAppLockerSnapshot -Label $Label -Since $Since -Providers $p)) { & $log ('applocker: ' + $line) '' } }
+        catch { & $log ('applocker: momentopname ' + $Label + ' mislukt: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 100)) 'WARN' }
+    }
+    $finish = {
+        param([bool] $Ok, [string] $Code, $Conversion)
+        $after = ([datetime] (& $p['Now']) - $began).TotalSeconds
+        & $log ('applocker: bewijs ' + $(if ($Ok) { 'geleverd' } else { 'NIET geleverd' }) + ': ' + $Code + ' na ' + ([int] [Math]::Round($after)) + ' seconden' + $(if ($null -ne $Conversion -and $Conversion.Converted) { ' (omgezet via ' + $Conversion.Via + ' ' + (Format-RiseRelativeTime -Time $Conversion.Time -Base $Since) + ')' } else { '' })) $(if ($Ok) { '' } else { 'ERROR' })
+        return [pscustomobject]@{ Ok = $Ok; Code = $Code; Via = $(if ($null -ne $Conversion) { [string] $Conversion.Via } else { '' }); Seconds = [int] [Math]::Round($after); Steps = @($steps.ToArray()) }
+    }
+    & $log ('applocker: bewijs van de omzetting sinds ' + (Format-RiseTime -Time $Since) + $(if ($Apply) { '' } else { ' (plan: alleen lezen)' })) ''
+    & $snapshot 'begin'
+    $conversion = Test-RiseAppLockerConverted -Since $Since -Providers $p
+    if ($conversion.Converted) {
+        & $snapshot 'omgezet'
+        return (& $finish $true 'applied' $conversion)
+    }
+    if (-not $Apply) { return (& $finish $false 'applocker-not-applied' $conversion) }
+    # De service draait niet: starten (zonder service geen omzetting).
+    $service = Invoke-RiseGuardedCall -Action $p['AppIdService']
+    $running = ($service.Ok -and $null -ne $service.Value -and ([string] (Get-RisePropertyValue $service.Value 'Status')) -ieq 'Running')
+    if (-not $running) {
+        $record = Invoke-RiseAppLockerRepairStep -Step 'start-service' -Providers $p -Apply
+        [void] $steps.Add([pscustomobject]@{ Step = $record.Step; Ok = [bool] $record.Ok; Detail = [string] $record.Detail; After = ([datetime] (& $p['Now']) - $began).TotalSeconds })
+        & $log ('applocker: stap start-service: ' + $record.Detail) $(if ($record.Ok) { '' } else { 'WARN' })
+    }
+    $conversion = Wait-RiseAppLockerConversion -Since $Since -Seconds $InitialWaitSeconds -PollSeconds $PollSeconds -Providers $p
+    if ($conversion.Converted) {
+        & $snapshot 'omgezet'
+        $code = 'applied'
+        if (@($steps.ToArray() | Where-Object { $_.Step -ceq 'start-service' }).Count -gt 0) { $code = 'repaired-start-service' }
+        return (& $finish $true $code $conversion)
+    }
+    & $log ('applocker: geen omzetting na ' + $InitialWaitSeconds + ' seconden; de herstelladder: ' + ($Ladder -join ', ')) 'WARN'
+    foreach ($stepName in $Ladder) {
+        $record = Invoke-RiseAppLockerRepairStep -Step $stepName -Providers $p -Apply
+        [void] $steps.Add([pscustomobject]@{ Step = $record.Step; Ok = [bool] $record.Ok; Detail = [string] $record.Detail; After = ([datetime] (& $p['Now']) - $began).TotalSeconds })
+        & $log ('applocker: stap ' + $record.Step + ': ' + $(if ($record.Ok) { 'ok' } else { 'mislukt' }) + ' (' + $record.Detail + ')') $(if ($record.Ok) { '' } else { 'WARN' })
+        $conversion = Wait-RiseAppLockerConversion -Since $Since -Seconds $StepWaitSeconds -PollSeconds $PollSeconds -Providers $p
+        & $snapshot ('na ' + $record.Step)
+        if ($conversion.Converted) { return (& $finish $true ('repaired-' + $record.Step) $conversion) }
+    }
+    $service = Invoke-RiseGuardedCall -Action $p['AppIdService']
+    $running = ($service.Ok -and $null -ne $service.Value -and ([string] (Get-RisePropertyValue $service.Value 'Status')) -ieq 'Running')
+    $code = 'applocker-conversion-failed'
+    if (-not $running) { $code = 'applocker-service-failed' }
+    return (& $finish $false $code $conversion)
+}
+
+# De staat van de kanarie bij het opstarten (state\enforcement.json): een record met phase (boot of first-start), state (running, blocked, never of error), de opstarttijd waarvoor het geldt, de tijden, het aantal
+# pogingen, na hoeveel seconden sinds de opstart AppLocker voor het eerst blokkeerde, de herstelstappen (step, ok, after, detail) en welke stap herstelde. Schema: enforcement-state.schema.json.
+function New-RiseEnforcementState {
+    [CmdletBinding()]
+    param(
+        [ValidateSet('boot', 'first-start')][string] $Phase = 'boot',
+        [Parameter(Mandatory)][ValidateSet('running', 'blocked', 'never', 'error')][string] $State,
+        [Parameter(Mandatory)][datetime] $BootTime,
+        [Parameter(Mandatory)][datetime] $StartedTime,
+        [Parameter(Mandatory)][datetime] $Time,
+        [int] $Attempts = 0,
+        [AllowNull()] $BlockedAfterSeconds = $null,
+        [AllowNull()][AllowEmptyString()][string] $RepairedBy = $null,
+        [object[]] $Ladder = @(),
+        [string] $Diagnose = ''
+    )
+    $steps = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in @($Ladder | Where-Object { $null -ne $_ })) {
+        $detail = ConvertTo-RiseAscii -Text ([string] (Get-RisePropertyValue $entry 'detail')) -MaxLength 160
+        $stepName = [string] (Get-RisePropertyValue $entry 'step')
+        $stepOk = [bool] (Get-RisePropertyValue $entry 'ok')
+        $stepAfter = [int] [Math]::Round([double] (Get-RisePropertyValue $entry 'after'))
+        [void] $steps.Add([ordered]@{ step = $stepName; ok = $stepOk; after = $stepAfter; detail = $detail })
+    }
+    $blocked = $null
+    if ($null -ne $BlockedAfterSeconds) { $blocked = [int] [Math]::Round([double] $BlockedAfterSeconds) }
+    $repaired = $null
+    if (-not [string]::IsNullOrEmpty($RepairedBy)) { $repaired = $RepairedBy }
+    return [ordered]@{
+        schemaVersion       = 1
+        phase               = $Phase
+        state               = $State
+        bootTime            = (Format-RiseTime -Time $BootTime)
+        startedTime         = (Format-RiseTime -Time $StartedTime)
+        time                = (Format-RiseTime -Time $Time)
+        attempts            = [int] $Attempts
+        blockedAfterSeconds = $blocked
+        repairedBy          = $repaired
+        ladder              = @($steps.ToArray())
+        diagnose            = (ConvertTo-RiseAscii -Text $Diagnose -MaxLength 300)
+    }
+}
+
+function Write-RiseEnforcementState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Record, [scriptblock] $Protector)
+    $path = Get-RisePath -Name EnforcementFile
+    Write-RiseJson -Path $path -InputObject $Record -Depth 6
+    Protect-RiseStateFile -Path $path -Protector $Protector
+}
+
+# Is er bewijs dat AppLocker in DEZE opstart een student weigerde? Proven alleen bij een staat blocked voor deze opstarttijd (vijf seconden speling). Code: '' (bewezen), applocker-proof-pending (geen staat, een andere
+# opstart of de kanarie loopt nog: wachten), applocker-not-enforcing (de kanarie vond na de ladder geen blokkade) of applocker-proof-error (de kanarie kon niet starten: de launcher of het account).
+function Test-RiseEnforcementProven {
+    [CmdletBinding()]
+    param([AllowNull()] $State, [AllowNull()] $BootTime)
+    if (-not (Test-RiseObject $State)) { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-pending' } }
+    if ((Get-RisePropertyValue $State 'schemaVersion') -ne 1) { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-pending' } }
+    $boot = ConvertTo-RiseUtcTime $BootTime
+    $recorded = ConvertTo-RiseUtcTime (Get-RisePropertyValue $State 'bootTime')
+    if ($null -eq $boot -or $null -eq $recorded) { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-pending' } }
+    if ([Math]::Abs(([datetime] $boot - [datetime] $recorded).TotalSeconds) -gt 5) { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-pending' } }
+    if ([string] (Get-RisePropertyValue $State 'phase') -cne 'boot') { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-pending' } }
+    switch ([string] (Get-RisePropertyValue $State 'state')) {
+        'blocked' { return [pscustomobject]@{ Proven = $true; Code = '' } }
+        'never' { return [pscustomobject]@{ Proven = $false; Code = 'applocker-not-enforcing' } }
+        'error' { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-error' } }
+        default { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-pending' } }
+    }
+}
+
+# De RISE-shell neemt dit profiel aan: RiseShell.exe --validate --root <map> --check-files (alleen lezen). Geeft ExitCode, Output (de eerste regel, ASCII) en TimedOut. Een Runner (voor tests) krijgt het pad,
+# de argumenten en de tijdslimiet en geeft zo'n object terug; een fout van de runner is een time-out zonder uitvoer.
+function Invoke-RiseShellValidation {
+    [CmdletBinding()]
+    param([string] $ShellPath, [string] $RootPath, [ValidateRange(1, 300)][int] $TimeoutSeconds = 30, [scriptblock] $Runner)
+    if ([string]::IsNullOrEmpty($ShellPath)) { $ShellPath = Get-RiseShellPath }
+    if ([string]::IsNullOrEmpty($RootPath)) { $RootPath = Get-RisePath -Name Root }
+    if ($null -eq $Runner) {
+        $Runner = {
+            param($FilePath, $Arguments, $Seconds)
+            $start = New-Object System.Diagnostics.ProcessStartInfo
+            $start.FileName = $FilePath
+            $start.Arguments = $Arguments
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $process = [System.Diagnostics.Process]::Start($start)
+            $standardOutput = $process.StandardOutput.ReadToEndAsync()
+            $standardError = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit($Seconds * 1000)) {
+                try { $process.Kill() } catch { Write-Verbose 'het proces liet zich niet stoppen' }
+                $process.Dispose()
+                return [pscustomobject]@{ ExitCode = -1; Output = ''; TimedOut = $true }
+            }
+            $process.WaitForExit()
+            $code = [int] $process.ExitCode
+            $text = [string] $standardOutput.Result
+            $null = $standardError.Result
+            $process.Dispose()
+            return [pscustomobject]@{ ExitCode = $code; Output = $text; TimedOut = $false }
+        }
+    }
+    $arguments = '--validate --root "' + $RootPath + '" --check-files'
+    try {
+        $run = & $Runner $ShellPath $arguments $TimeoutSeconds
+        $first = ''
+        $lines = @(([string] (Get-RisePropertyValue $run 'Output')) -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+        if ($lines.Count -gt 0) { $first = ConvertTo-RiseAscii -Text ([string] $lines[0]).Trim() -MaxLength 120 }
+        $exit = Get-RisePropertyValue $run 'ExitCode'
+        if (($exit -isnot [int]) -and ($exit -isnot [long])) { $exit = -1 }
+        return [pscustomobject]@{ ExitCode = [int] $exit; Output = $first; TimedOut = ((Get-RisePropertyValue $run 'TimedOut') -eq $true) }
+    }
+    catch {
+        return [pscustomobject]@{ ExitCode = -1; Output = ''; TimedOut = $true }
+    }
+}
+
+# De taak 'RISE Boot Canary': bij elke opstart (vertraagd), als SYSTEM, acceptance.ps1 -Apply -Canary -RecordState -Ladder -Phase boot: een tijdelijke standaardgebruiker start een programma dat AppLocker weigert, en het
+# resultaat staat in state\enforcement.json voor deze opstart (de probe-check enforcementProven). Het script start met de call-operator (zie New-RiseScriptCommandLine), niet met -File. De taak draait nooit twee keer tegelijk
+# (IgnoreNew), heeft een tijdslimiet van 30 minuten en probeert het niet opnieuw bij een fout: de probe meldt het dan als applocker-proof-error of applocker-not-enforcing.
+function New-RiseBootCanaryTaskXml {
+    [CmdletBinding()]
+    param(
+        [string] $ScriptPath = 'C:\RISE\bin\acceptance.ps1',
+        [string] $PowerShellPath,
+        [ValidateRange(1, 30)][int] $MaxMinutes = 4,
+        [ValidateRange(5, 120)][int] $IntervalSeconds = 20
+    )
+    if (-not $PowerShellPath) {
+        $windows = $env:SystemRoot
+        if ([string]::IsNullOrEmpty($windows)) { $windows = 'C:\Windows' }
+        $PowerShellPath = Join-Path $windows 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    }
+    $arguments = New-RiseScriptCommandLine -ScriptPath $ScriptPath -ScriptArguments ('-Apply -Canary -RecordState -Ladder -Phase boot -MaxMinutes ' + $MaxMinutes + ' -IntervalSeconds ' + $IntervalSeconds)
+    $lines = @(
+        '<?xml version="1.0" encoding="UTF-16"?>',
+        '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+        '  <RegistrationInfo>',
+        '    <Description>RISE: bewijs bij elke opstart dat AppLocker een student weigert (een tijdelijke standaardgebruiker start een geweigerd programma). Het resultaat staat in C:\RISE\state\enforcement.json.</Description>',
+        '  </RegistrationInfo>',
+        '  <Triggers>',
+        '    <BootTrigger>',
+        '      <Enabled>true</Enabled>',
+        '      <Delay>PT45S</Delay>',
+        '    </BootTrigger>',
+        '  </Triggers>',
+        '  <Principals>',
+        '    <Principal id="Author">',
+        '      <UserId>S-1-5-18</UserId>',
+        '      <RunLevel>HighestAvailable</RunLevel>',
+        '    </Principal>',
+        '  </Principals>',
+        '  <Settings>',
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>',
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>',
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>',
+        '    <AllowHardTerminate>true</AllowHardTerminate>',
+        '    <StartWhenAvailable>false</StartWhenAvailable>',
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>',
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>',
+        '    <Enabled>true</Enabled>',
+        '    <Hidden>false</Hidden>',
+        '    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>',
+        '    <Priority>7</Priority>',
+        '  </Settings>',
+        '  <Actions Context="Author">',
+        '    <Exec>',
+        ('      <Command>' + [System.Security.SecurityElement]::Escape($PowerShellPath) + '</Command>'),
+        ('      <Arguments>' + [System.Security.SecurityElement]::Escape($arguments) + '</Arguments>'),
+        '    </Exec>',
+        '  </Actions>',
+        '</Task>'
+    )
+    return ($lines -join "`r`n")
 }
 
 #endregion

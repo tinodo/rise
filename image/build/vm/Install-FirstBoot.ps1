@@ -1,9 +1,9 @@
-# Install-FirstBoot.ps1 - zet de taak 'RISE First Boot' klaar op de build-VM. Dit is de stap 'firstboot' na de
+# Install-FirstBoot.ps1 - zet de taken 'RISE First Boot' en 'RISE Boot Canary' klaar op de build-VM. Dit is de stap 'firstboot' na de
 # pakketten (image/build/post-pack-steps.json). Windows PowerShell 5.1, alleen ASCII.
-# Zonder -Apply is dit een plan: het toont de taak als XML en registreert niets.
-# Met -Apply roept het C:\RISE\bin\Install-FirstBootTask.ps1 -Apply aan. De taak draait first-boot.ps1 bij het
-# opstarten van elke nieuwe VM; de build schrijft alleen bestanden en deze taak (besluit 13).
-# -Root verlegt C:\RISE, -LibPath de modules; -Providers geeft een test door aan Install-FirstBootTask.ps1.
+# Zonder -Apply is dit een plan: het toont de taken als XML en registreert niets.
+# Met -Apply roept het C:\RISE\bin\Install-FirstBootTask.ps1 -Apply en C:\RISE\bin\Install-BootCanaryTask.ps1 -Apply aan. De eerste taak draait first-boot.ps1 bij het
+# opstarten van elke nieuwe VM; de build schrijft alleen bestanden en deze taken (besluit 13). De tweede taak bewijst bij elke opstart dat AppLocker een student weigert (state\enforcement.json).
+# -Root verlegt C:\RISE, -LibPath de modules; -Providers geeft een test door aan beide scripts.
 [CmdletBinding()]
 param(
     [switch] $Apply,
@@ -17,17 +17,26 @@ Set-StrictMode -Version Latest
 
 $exitCode = 0
 try {
-    $taskScript = Join-Path $Root 'bin\Install-FirstBootTask.ps1'
-    if (-not (Test-Path -LiteralPath $taskScript -PathType Leaf)) { throw ('input-missing: ' + $taskScript + ' ontbreekt.') }
-    $arguments = @{ LibPath = $LibPath }
-    if ($Apply) { $arguments['Apply'] = $true }
-    if ($null -ne $Providers) { $arguments['Providers'] = $Providers }
-    $global:LASTEXITCODE = 0
-    $output = @(& $taskScript @arguments)
-    $code = [int] $global:LASTEXITCODE
+    $taskScripts = @(
+        @{ Name = 'Install-FirstBootTask.ps1'; Label = 'firstboot-task' },
+        @{ Name = 'Install-BootCanaryTask.ps1'; Label = 'bootcanary-task' }
+    )
+    foreach ($taskScriptInfo in $taskScripts) {
+        $taskScript = Join-Path $Root ('bin\' + $taskScriptInfo.Name)
+        if (-not (Test-Path -LiteralPath $taskScript -PathType Leaf)) { throw ('input-missing: ' + $taskScript + ' ontbreekt.') }
+    }
     Write-Output ('Install-FirstBoot.ps1 (' + $(if ($Apply) { 'apply' } else { 'plan' }) + ')')
-    foreach ($line in $output) { Write-Output ([string] $line) }
-    if ($code -ne 0) { throw ('firstboot-task: Install-FirstBootTask.ps1 gaf afsluitcode ' + $code + '.') }
+    foreach ($taskScriptInfo in $taskScripts) {
+        $taskScript = Join-Path $Root ('bin\' + $taskScriptInfo.Name)
+        $arguments = @{ LibPath = $LibPath }
+        if ($Apply) { $arguments['Apply'] = $true }
+        if ($null -ne $Providers) { $arguments['Providers'] = $Providers }
+        $global:LASTEXITCODE = 0
+        $output = @(& $taskScript @arguments)
+        $code = [int] $global:LASTEXITCODE
+        foreach ($line in $output) { Write-Output ([string] $line) }
+        if ($code -ne 0) { throw ($taskScriptInfo.Label + ': ' + $taskScriptInfo.Name + ' gaf afsluitcode ' + $code + '.') }
+    }
 }
 catch {
     $exitCode = 1

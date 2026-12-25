@@ -27,8 +27,8 @@ function New-FirstBootEnvironment {
         Shell              = (Join-Path $root 'shell\RiseShell.exe')
         ShellHash          = $shellHash
         Events             = (New-Object System.Collections.Generic.List[string])
-        Clock              = @{ Now = [datetime]::SpecifyKind([datetime] '2026-12-21T12:00:00', 'Utc'); Boot = [datetime]::SpecifyKind([datetime] '2026-12-21T11:55:00', 'Utc'); Sleeps = 0; JoinCalls = 0; Fetches = 0; Applies = 0; Disables = 0 }
-        Seen               = @{ AppLocker = (New-Object System.Collections.Generic.List[string]); Xml = $null; Plans = (New-Object System.Collections.Generic.List[object]) }
+        Clock              = @{ Now = [datetime]::SpecifyKind([datetime] '2026-12-21T12:00:00', 'Utc'); Boot = [datetime]::SpecifyKind([datetime] '2026-12-21T11:55:00', 'Utc'); Sleeps = 0; JoinCalls = 0; Fetches = 0; Applies = 0; Disables = 0; Proofs = 0 }
+        Seen               = @{ AppLocker = (New-Object System.Collections.Generic.List[string]); Xml = $null; Plans = (New-Object System.Collections.Generic.List[object]); ProofSince = $null }
         # Wat de machine na het toepassen laat zien. Standaard zoals op een echte VM voor de herstart: applicatiecontrole
         # is nog niet geladen en Application Identity draait nog niet; het beleid van de computer is wel verwerkt.
         AppControl         = (New-RuntimeAppControlState -AllowActive $false -DenyActive $false -PacksActive $false)
@@ -117,6 +117,9 @@ function New-FirstBootProviders {
             return [int] $LASTEXITCODE
         }.GetNewClosure()
         Listeners          = { , @(135, 445, 3389) }
+        # Het bewijs van de omzetting van AppLocker (stap 4b: Invoke-RiseAppLockerProof met de echte machine) en RiseShell.exe --validate (de eigen controle): geen van beide raakt de machine aan.
+        AppLockerProof     = { param($ProofSince) $clock.Proofs++; $seen.ProofSince = $ProofSince; [void] $events.Add('applocker-proof'); [pscustomobject]@{ Ok = $true; Code = 'applied'; Via = '8001'; Seconds = 1; Steps = @() } }.GetNewClosure()
+        ShellValidation    = { [pscustomobject]@{ ExitCode = 0; Output = 'OK profile=exam-sample apps=1'; TimedOut = $false } }
         FirewallProfiles   = { , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
                 [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
                 [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' }) }
@@ -205,9 +208,11 @@ Invoke-ImageTest -Name 'first-boot: het plan leest alleen en wijzigt niets' -Act
         $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers
         Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
         Assert-True ($result.Text -match 'Plan voor first-boot\.ps1') 'het is een plan'
-        foreach ($step in '0\. Verweesde profielen', '1\. Entra-join', '2\. Profiel', '3\. Dienst WinRM', '3\. Dienst seclogon', '4\. Roept', '5\. Eigen controle', '6\. Schrijft') {
+        foreach ($step in '0\. Verweesde profielen', '1\. Entra-join', '2\. Profiel', '3\. Dienst WinRM', '3\. Dienst seclogon', '4\. Roept', '4b\. AppLocker-bewijs', '5\. Eigen controle', '6\. Schrijft') {
             Assert-True ($result.Text -match $step) "het plan noemt stap $step"
         }
+        Assert-True ($result.Text -match 'applocker-conversion-failed') 'het plan noemt de fout van het AppLocker-bewijs'
+        Assert-Equal 0 $environment.Clock.Proofs 'het plan roept het AppLocker-bewijs niet aan'
         Assert-True ($result.Text -match 'Nu gevonden: 0\.') 'het plan noemt hoeveel verweesde profielen er nu staan'
         Assert-Equal 'capture-cleanup False' (@($environment.Events | Where-Object { $_ -like 'capture-cleanup*' }) -join ',') 'het plan vraagt alleen een plan en verandert niets'
         Assert-True ($result.Text -match 'registreert de host niet en herstart de machine niet') 'het plan zegt dat er niet wordt geregistreerd of herstart'
@@ -326,7 +331,7 @@ Invoke-ImageTest -Name 'first-boot: de hele volgorde slaagt, in de goede volgord
         Assert-Equal 0 $result.Exit ('afsluitcode: ' + $result.Text)
         Assert-True ($result.Text -match 'Eerste start geslaagd\. Pas na een herstart actief: appcontrol-allow,appcontrol-deny,applocker-service') 'melding met wat pas na de herstart actief is'
 
-        $order = @('join', 'fetch', 'protect profile.json', 'stop WinRM', 'disable WinRM', 'stop seclogon', 'disable seclogon', 'apply-profile', 'disable-task RISE First Boot')
+        $order = @('join', 'fetch', 'protect profile.json', 'stop WinRM', 'disable WinRM', 'stop seclogon', 'disable seclogon', 'apply-profile', 'applocker-proof', 'disable-task RISE First Boot')
         $previous = -1
         foreach ($name in $order) {
             $index = Get-EventIndex -Events $environment.Events -Name $name
@@ -342,11 +347,14 @@ Invoke-ImageTest -Name 'first-boot: de hele volgorde slaagt, in de goede volgord
         Assert-Equal 1 $state.attempts 'een poging'
         Assert-Equal 'exam-sample' $state.profileId 'profiel-id'
         Assert-Equal (Get-RiseFileSha256 -Path (Join-Path $environment.Root 'state\profile.json')) $state.profileSha256 'hash van profile.json'
-        Assert-Equal 'entra-join,profile,services,apply-profile,self-check' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'stappen'
+        Assert-Equal 'entra-join,profile,services,apply-profile,applocker-proof,self-check' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'stappen'
         Assert-True (@($state.steps | Where-Object { $_.status -ne 'success' }).Count -eq 0) 'alle stappen geslaagd'
+        Assert-Equal 'applied' (@($state.steps | Where-Object { $_.name -eq 'applocker-proof' })[0]).code 'het bewijs van de omzetting van AppLocker: applied'
+        Assert-Equal 1 $environment.Clock.Proofs 'het bewijs is een keer gevraagd'
+        Assert-True ($null -ne $environment.Seen.ProofSince -and ([datetime] $environment.Seen.ProofSince) -le $environment.Clock.Now -and ([datetime] $environment.Seen.ProofSince) -ge [datetime]::SpecifyKind([datetime] '2026-12-21T12:00:00', 'Utc')) 'het bewijs zoekt vanaf het begin van stap 4 (de eerste klokstand van die stap)'
         Assert-Equal 'pending-reboot' (@($state.steps | Where-Object { $_.name -eq 'self-check' })[0]).code 'de eigen controle meldt pending-reboot'
         $names = @($state.checks.PSObject.Properties | ForEach-Object { $_.Name }) | Sort-Object
-        Assert-Equal 'appLockerAutoStart,appLockerRulesMatch,cipStaged,firewallDefaultBlock,firewallRulesMatch,machinePolicyStaged,nonAdminPolicyStaged,profileApplied,servicesDisabled,winrmClosed' ($names -join ',') 'de tien controles van de eigen controle'
+        Assert-Equal 'appLockerAutoStart,appLockerRulesMatch,cipStaged,firewallDefaultBlock,firewallRulesMatch,machinePolicyStaged,nonAdminPolicyStaged,profileApplied,servicesDisabled,shellValidates,winrmClosed' ($names -join ',') 'de elf controles van de eigen controle'
         foreach ($property in $state.checks.PSObject.Properties) { Assert-True ($property.Value -eq $true) ('controle ' + $property.Name) }
         Assert-True ($state.pendingReboot -eq $true) 'pendingReboot'
         Assert-Equal 'appcontrol-allow,appcontrol-deny,applocker-service' (@($state.pending) -join ',') 'wat pas na de herstart actief is'
@@ -396,7 +404,7 @@ Invoke-ImageTest -Name 'first-boot: verweesde profielen van het vastleggen worde
         Assert-True ($log -match 'verweesd profiel van het vastleggen blijft staan: rise-vast \(failed: staat er nog\)') 'het logboek meldt een mislukking met de reden'
         $state = Read-FirstBootState -Environment $environment
         Assert-Equal 'success' $state.result 'de staat is success'
-        Assert-Equal 'entra-join,profile,services,apply-profile,self-check' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de opruiming is geen stap in de staat'
+        Assert-Equal 'entra-join,profile,services,apply-profile,applocker-proof,self-check' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de opruiming is geen stap in de staat'
     }
     finally {
         Remove-FirstBootEnvironment -Environment $environment
@@ -709,6 +717,102 @@ Invoke-ImageTest -Name 'first-boot: hervatten na een fout leest het vastgelegde 
         Assert-Equal 2 $state.attempts 'tweede poging'
         $profileStep = @($state.steps | Where-Object { $_.name -eq 'profile' })[0]
         Assert-Equal 'reused' $profileStep.code 'profiel hergebruikt'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: het AppLocker-bewijs (stap 4b) mislukt na de ladder: de eerste start mislukt, de eigen controle draait niet en de taak blijft aan' -Action {
+    $cases = @(
+        @{ Code = 'applocker-conversion-failed'; Expected = 'applocker-conversion-failed' },
+        @{ Code = 'applocker-service-failed'; Expected = 'applocker-service-failed' },
+        @{ Code = 'Dit Is Geen Code'; Expected = 'applocker-proof-error' }
+    )
+    foreach ($case in $cases) {
+        $environment = New-FirstBootEnvironment
+        try {
+            $setup = New-FirstBootProviders -Environment $environment
+            $proofCode = [string] $case.Code
+            $setup.Providers['AppLockerProof'] = { param($ProofSince) $environment.Clock.Proofs++; [pscustomobject]@{ Ok = $false; Code = $proofCode; Via = ''; Seconds = 200; Steps = @() } }.GetNewClosure()
+            $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+            Assert-Equal 1 $result.Exit ('de eerste start mislukt bij ' + $case.Code)
+            $state = Read-FirstBootState -Environment $environment
+            Assert-Equal 'failed' $state.result 'result failed'
+            Assert-Equal $case.Expected $state.failure ('de reden: ' + $case.Expected)
+            Assert-Equal 'entra-join,profile,services,apply-profile,applocker-proof' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de eigen controle is niet gedraaid'
+            $step = @($state.steps | Where-Object { $_.name -eq 'applocker-proof' })[0]
+            Assert-Equal ('failed|' + $case.Expected) ($step.status + '|' + $step.code) 'de stap is mislukt met de code'
+            Assert-Equal 0 $environment.Clock.Disables 'de taak blijft aan: een volgende start probeert het opnieuw'
+            Assert-True ($result.Text -match ('stap applocker-proof: ' + $case.Expected)) 'de uitvoer noemt stap en code'
+            Assert-True (([IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))) -match 'AppLocker-bewijs mislukt') 'het logboek noemt het'
+        }
+        finally {
+            Remove-FirstBootEnvironment -Environment $environment
+        }
+    }
+
+    # Een haak die een fout gooit, is applocker-proof-error: de eerste start mislukt, er komt geen uitzondering.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['AppLockerProof'] = { param($ProofSince) throw 'logboek vergrendeld' }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'afsluitcode 1'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'applocker-proof-error' $state.failure 'de reden'
+        Assert-True ($result.Text -notmatch 'logboek vergrendeld') 'de tekst van de fout staat niet in de uitvoer'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: een herstelstap van het AppLocker-bewijs staat als code van de stap, en een tweede poging na een overgeslagen apply-profile zoekt vanaf de opstart van Windows' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['AppLockerProof'] = { param($ProofSince) $environment.Clock.Proofs++; $environment.Seen.ProofSince = $ProofSince; [pscustomobject]@{ Ok = $true; Code = 'repaired-converter-task'; Via = '8001'; Seconds = 90; Steps = @([pscustomobject]@{ Step = 'converter-task'; Ok = $true; Detail = 'x'; After = 30 }) } }.GetNewClosure()
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('de eerste start slaagt na een herstelstap: ' + $result.Text)
+        $step = @((Read-FirstBootState -Environment $environment).steps | Where-Object { $_.name -eq 'applocker-proof' })[0]
+        Assert-Equal 'success|repaired-converter-task' ($step.status + '|' + $step.code) 'de stap meldt welk herstel hielp'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Strandt de eerste poging op de eigen controle en slaagt de tweede zonder apply-profile (al toegepast), dan telt het bewijs vanaf de opstart van Windows: de omzetting kan in de eerste poging zijn gebeurd.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $good = $setup.Providers['FirewallRules']
+        $setup.Providers['FirewallRules'] = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1', 'ingebouwde-regel') }
+        [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        Assert-Equal 1 $environment.Clock.Proofs 'de eerste poging vroeg het bewijs'
+        $setup.Providers['FirewallRules'] = $good
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('tweede poging: ' + $result.Text)
+        Assert-Equal 1 $environment.Clock.Applies 'apply-profile is niet opnieuw gedraaid'
+        Assert-Equal 2 $environment.Clock.Proofs 'het bewijs is opnieuw gevraagd'
+        Assert-Equal $environment.Clock.Boot ([datetime] $environment.Seen.ProofSince) 'vanaf de opstart van Windows'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'first-boot: de eigen controle eist dat de RISE-shell het profiel aanneemt (shellValidates)' -Action {
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['ShellValidation'] = { [pscustomobject]@{ ExitCode = 1; Output = 'FOUT: onbekend veld'; TimedOut = $false } }
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'de eigen controle mislukt'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'self-check-failed' $state.failure 'de reden'
+        Assert-True ($state.checks.shellValidates -eq $false) 'shellValidates is onwaar'
+        Assert-True ($state.checks.winrmClosed -eq $true) 'de rest klopt'
     }
     finally {
         Remove-FirstBootEnvironment -Environment $environment

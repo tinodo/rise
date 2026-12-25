@@ -148,7 +148,7 @@ Invoke-ImageTest -Name 'Geen opdrachtregel in de payload of de README met powers
     foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $imageRoot 'payload') -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1', '.md' })) { [void] $files.Add($file.FullName) }
     foreach ($name in 'README.md', 'AGENTS.md') { [void] $files.Add((Join-Path $imageRoot $name)) }
     [void] $files.Add((Join-Path $imageRoot 'build\vm\Install-FirstBoot.ps1'))
-    $names = 'first-boot|apply-profile|acceptance|register-host|probe|Install-FirstBootTask|build-shell|Build-LaunchHelper'
+    $names = 'first-boot|apply-profile|acceptance|register-host|probe|Install-FirstBootTask|Install-BootCanaryTask|build-shell|Build-LaunchHelper'
     # powershell.exe, dan alleen opties (met eventueel een waarde, zoals -ExecutionPolicy Bypass), dan -File met een script van het image. Een zin die powershell.exe noemt en elders -File uitlegt, valt hier niet onder.
     $pattern = '(?i)powershell(\.exe)?"?\s+(-[A-Za-z]+(\s+[A-Za-z]+)?\s+)*-File\s+["'']?(C:\\RISE\\|([^\s"'']*\\)?(' + $names + ')\.ps1)'
     $found = New-Object System.Collections.Generic.List[string]

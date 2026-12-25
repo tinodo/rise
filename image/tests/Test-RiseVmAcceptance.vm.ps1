@@ -878,6 +878,42 @@ Invoke-ImageTest -Name 'Uitkomst: een positieve controle (soort start) is allowe
     Assert-Equal 'allowed' (Resolve-RiseGroupOutcome -Outcomes @('allowed')) 'een lid'
 }
 
+Invoke-ImageTest -Name 'Uitkomst: osk, magnify en narrator (acc-...) geven create:740 (uiAccess); dat telt als niet geweigerd door beleid, en elke blokkade en elke andere poging blijft zoals ze was' -Action {
+    $blockedLaunch = [Convert]::ToInt64('800704EC', 16)
+    $elevation = [Convert]::ToInt64('800702E4', 16)
+    $fileNotFound = [Convert]::ToInt64('80070002', 16)
+    $blockedEvidence = [pscustomobject]@{ Blocked = $true; Audit = $false; Ids = @(8004) }
+    $auditEvidence = [pscustomobject]@{ Blocked = $false; Audit = $true; Ids = @(8003) }
+    function New-LaunchRun { param($Code, [string] $Stage = 'create') return [pscustomobject]@{ LastResult = $Code; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; LaunchStage = $Stage } }
+    $info = New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists { param($Path) $true } -Token $token -StudentTemp $temp -Accessibility ([pscustomobject]@{ osk = $false; magnifier = $true; narrator = $true })
+    $on = @($info | Where-Object { $_.Id -eq 'acc-magnify' })[0]
+    $off = @($info | Where-Object { $_.Id -eq 'acc-osk' })[0]
+    Assert-True ($on.Kind -ceq 'start' -and $off.Kind -ceq 'exec') 'aan: een poging die moet starten; uit: een poging die geblokkeerd hoort te zijn'
+
+    # Aan: 740 is niet geweigerd door beleid. Een blokkade (foutcode of event) gaat voor; een ander mislukt starten blijft niet te beoordelen.
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $on -Run (New-LaunchRun $elevation) -Evidence $null) 'aan: create:740 is niet geweigerd'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $on -Run (New-LaunchRun ([uint32] $elevation)) -Evidence $auditEvidence) 'aan: de foutcode als UInt32 en alleen een auditevent'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $on -Run (New-LaunchRun $blockedLaunch) -Evidence $null) 'aan maar geweigerd: create:1260'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $on -Run (New-LaunchRun $elevation) -Evidence $blockedEvidence) 'een event dat een blokkade bewijst gaat voor 740'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $on -Run (New-LaunchRun $fileNotFound) -Evidence $null) 'aan: het bestand staat er niet (create:2): niet te beoordelen'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $on -Run (New-LaunchRun $elevation 'logon') -Evidence $null) 'alleen de stap create telt: 740 bij een andere stap is geen uiAccess'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $on -Run (New-LaunchRun $null) -Evidence $null) 'aan: geen resultaat'
+
+    # Uit: het beleid moet weigeren (1260 en een 8004). Een 740 betekent dat het beleid niet weigerde: allowed, dus een afwijking.
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $off -Run (New-LaunchRun $blockedLaunch) -Evidence $blockedEvidence) 'uit en geweigerd: 1260 en een 8004'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $off -Run (New-LaunchRun $elevation) -Evidence $null) 'uit maar 740: het beleid weigerde niet, dus een afwijking (allowed)'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $off -Run (New-LaunchRun $elevation) -Evidence $blockedEvidence) 'uit met 740 en een 8004: het event bewijst de blokkade'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $off -Run (New-LaunchRun $fileNotFound) -Evidence $null) 'uit: create:2 is niet te beoordelen'
+
+    # Alleen de toegankelijkheidspogingen: voor elke andere poging blijft 740 een mislukte start (niet te beoordelen).
+    $battery = @(New-Battery)
+    $shell = @($battery | Where-Object { $_.Id -eq 'ctl-shell' })[0]
+    $cmd = @($battery | Where-Object { $_.Id -eq 'cmd' })[0]
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $shell -Run (New-LaunchRun $elevation) -Evidence $null) 'ctl-shell: 740 is een fout van de shell, geen uiAccess'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $cmd -Run (New-LaunchRun $elevation) -Evidence $null) 'cmd: 740 is niet te beoordelen'
+    Assert-Equal 'launch-740' (Get-RiseObservation -Attempt (@($info | Where-Object { $_.Id -eq 'acc-narrator' })[0]) -Run (New-LaunchRun $elevation) -Evidence $null) 'de waarneming blijft launch-740 (het logboek toont s=create:740)'
+}
+
 Invoke-ImageTest -Name 'Waarneming: een informatieve controle geeft een korte code zonder oordeel; afsluitcodes en start in het logboek' -Action {
     $info = New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists { param($Path) -not ($Path -like '*\narrator.exe') } -Token $token -StudentTemp $temp
     $notepad = $info[0]

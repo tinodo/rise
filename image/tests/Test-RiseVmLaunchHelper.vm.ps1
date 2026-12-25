@@ -16,7 +16,7 @@ $script:BuilderScript = Join-Path $script:RuntimePayload 'scripts\Build-LaunchHe
 $script:StepScript = Join-Path $script:RuntimeRepositoryRoot 'image\build\vm\Build-LaunchHelperStep.ps1'
 $script:HelperSource = Join-Path $script:RuntimePayload 'src\RiseLaunchHelper.cs'
 
-# Een nep van de exe en de machine. Scenario: ok (start en blijft draaien), logon-failed (de aanmelding mislukt met 1326), died (de exe verdwijnt zonder iets te melden), silent (de exe leeft en meldt niets),
+# Een nep van de exe en de machine. Scenario: ok (start en blijft draaien), fast-exit (het proces is al klaar voor de eerste lezing: status.txt heeft phase=started en direct daarna phase=exited), logon-failed (de aanmelding mislukt met 1326), died (de exe verdwijnt zonder iets te melden), silent (de exe leeft en meldt niets),
 # hang-on-close (de exe sluit niet na close.flag) en unload-failed (het profiel is niet te ontladen). Step is de toestandsmachine van de exe; ze loopt bij elke wachttijd van de module.
 function New-HelperWorld {
     param([string] $Scenario = 'ok', [Parameter(Mandatory)][string] $Root)
@@ -86,6 +86,10 @@ function Install-HelperWorld {
             }
             'died' { $w.Alive = $false; $w.ExitCode = 3 }
             'silent' { $w.Alive = $true }
+            'fast-exit' {
+                Set-Content -LiteralPath $status -Value "started=1`nstage=`nerror=0`nlogontype=INTERACTIVE`nlogon=BATCH:1385 INTERACTIVE:ok`nprofile=loaded`nenv=ok`npid=4242`ntokeninfo=sess=0 il=medium elev=no grp=INTERACTIVE psess=0`nnotes=`nphase=started`nexitknown=1`nexitcode=0`nphase=exited" -Encoding ASCII
+                $w.Alive = $true; $w.Phase = 'exited'
+            }
             default {
                 Set-Content -LiteralPath $status -Value "started=1`nstage=`nerror=0`nlogontype=BATCH`nlogon=BATCH:ok`nprofile=loaded`nenv=ok`npid=4242`ntokeninfo=sess=0 il=medium elev=no grp=BATCH+LOCAL psess=0`nnotes=`nphase=started" -Encoding ASCII
                 $w.Alive = $true; $w.Phase = 'started'
@@ -287,6 +291,29 @@ Invoke-ImageTest -Name 'hulp-exe: een mislukte aanmelding geeft Stage logon, Err
     finally { Reset-RiseLaunchState; Remove-RuntimeWorkspace -Path $root }
 }
 
+Invoke-ImageTest -Name 'hulp-exe: een proces dat al klaar is voor de eerste lezing (phase=started en direct phase=exited) is een geslaagde start en geen time-out van 315 seconden' -Action {
+    $root = New-HelperRoot
+    try {
+        Reset-RiseLaunchState
+        $world = New-HelperWorld -Scenario 'fast-exit' -Root $root
+        Install-HelperWorld -World $world
+        [void] (Test-RiseLauncherAvailable -Mode helper -LanguageMode 'FullLanguage')
+        $clock = $world.Clock
+        $summary = Start-HelperProcess -Name 'fast'
+        Assert-True $summary.Started ('de start is gelukt, ook als de eerste lezing al phase=exited ziet: ' + $summary.Note)
+        Assert-Equal '' $summary.Stage 'geen mislukte stap'
+        Assert-True ($summary.Note -cmatch '\Alogon=BATCH:1385 INTERACTIVE:ok profile=loaded env=ok pid=4242\z') ('de velden van de start staan in de samenvatting: ' + $summary.Note)
+        Assert-True (($world.Clock - $clock).TotalSeconds -lt 1) ('de aanroeper wacht niet: ' + ($world.Clock - $clock).TotalSeconds + ' seconden')
+        Assert-Equal 0 $world.StopHelpers 'de exe wordt niet gestopt'
+        $info = Get-RiseStudentProcessInfo -Name 'fast'
+        Assert-True ($info.State -eq 'Ready' -and $info.LastResult -eq 0) 'het einde van het proces is al bekend: klaar met afsluitcode 0'
+        Assert-Equal '' (Close-RiseStudentProcess -Name 'fast') 'sluiten: het profiel is ontladen'
+        Assert-Equal 0 $world.StopHelpers 'ook bij het sluiten is er geen exe gestopt'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $world.RunRoot -Directory).Count 'de map is weg'
+    }
+    finally { Reset-RiseLaunchState; Remove-RuntimeWorkspace -Path $root }
+}
+
 Invoke-ImageTest -Name 'hulp-exe: een exe die niet start, verdwijnt of niet antwoordt is een mislukte start met een reden, zonder het wachtwoord, en geen uitzondering' -Action {
     $root = New-HelperRoot
     try {
@@ -318,7 +345,7 @@ Invoke-ImageTest -Name 'hulp-exe: een exe die niet start, verdwijnt of niet antw
         $clock = $world.Clock
         $stops = $world.StopHelpers
         $silent = Start-HelperProcess -Name 'silent'
-        Assert-True (-not $silent.Started -and $silent.Note.Contains('helper-timeout')) ('een exe die niet antwoordt: ' + $silent.Note)
+        Assert-True (-not $silent.Started -and $silent.Note.Contains('helper-timeout:phase=none')) ('een exe die niet antwoordt (en nog geen phase meldde): ' + $silent.Note)
         Assert-True (($world.Clock - $clock).TotalSeconds -ge 315 -and ($world.Clock - $clock).TotalSeconds -lt 320) 'na twee aanmeldtijden plus 45 seconden plus 240 seconden voor het profiel'
         Assert-Equal ($stops + 1) $world.StopHelpers 'de exe die niet antwoordt wordt gestopt'
         Assert-Equal '' (Close-RiseStudentProcess -Name 'silent') 'sluiten'
