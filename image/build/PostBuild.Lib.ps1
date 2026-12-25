@@ -737,6 +737,247 @@ function ConvertFrom-EvidenceHeader {
     }
 }
 
+# De feitenregels die Export-CodeIntegrityEvents.ps1 voor de kopregel schrijft (RISE-EVIDENCE-LOG, -IDS, -READ, -DIR en -POLICY): wat het logboek zelf heeft (de gegevens van het logboek en een telling per
+# ID van het HELE logboek), wat de export las, de bestanden per map en het beleid dat de gebeurtenissen 3076 en 3077 schreef. Alles komt van de VM: een getal moet een getal zijn en een naam moet uit
+# letters, cijfers en ._- bestaan (hoogstens 45 tekens), anders telt de waarde niet mee. Geeft $null als de VM geen enkele feitenregel gaf (een oudere VM-kant).
+function ConvertFrom-EvidenceFacts {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $null
+    }
+    $number = {
+        param($Value)
+        $parsed = 0L
+        if ($null -ne $Value -and ([string] $Value) -match '^[0-9]{1,15}$' -and [long]::TryParse([string] $Value, [ref] $parsed)) { return $parsed }
+        return $null
+    }
+    $label = {
+        param($Value)
+        if ($null -ne $Value -and ([string] $Value) -match '^[A-Za-z0-9._-]{1,45}$') { return [string] $Value }
+        return $null
+    }
+    $time = {
+        param($Value)
+        if ($null -ne $Value -and ([string] $Value) -match '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') { return [string] $Value }
+        return $null
+    }
+    $countsOf = {
+        param($Values)
+        $counts = [ordered]@{}
+        foreach ($key in @($Values.Keys | Where-Object { $_ -match '^[0-9]{1,5}$' } | Sort-Object { [int] $_ })) {
+            $parsed = & $number $Values[$key]
+            if ($null -ne $parsed) { $counts[[string] $key] = $parsed }
+        }
+        return $counts
+    }
+    $topOf = {
+        param($Values, $Prefix, $Maximum)
+        $top = [System.Collections.Generic.List[object]]::new()
+        for ($rank = 1; $rank -le $Maximum; $rank++) {
+            $entry = [regex]::Match([string] $Values["$Prefix$rank"], '^([0-9]{1,15})x-([A-Za-z0-9._-]{1,45})$')
+            if ($entry.Success) { $top.Add([pscustomobject]@{ Number = [long] $entry.Groups[1].Value; Name = $entry.Groups[2].Value }) }
+        }
+        return , @($top)
+    }
+
+    $log = $null
+    $ids = $null
+    $read = $null
+    $dirs = @{}
+    $policies = @{}
+    $found = $false
+    foreach ($line in @($Text -split "`r?`n")) {
+        $head = [regex]::Match($line, '^RISE-EVIDENCE-(LOG|IDS|READ|DIR|POLICY)(?:\s+(.*))?$')
+        if (-not $head.Success) {
+            continue
+        }
+        $found = $true
+        $values = @{}
+        foreach ($token in @($head.Groups[2].Value -split '\s+' | Where-Object { $_ -ne '' })) {
+            $pair = [regex]::Match($token, '^([A-Za-z0-9]{1,12})=(.*)$')
+            if ($pair.Success -and -not $values.ContainsKey($pair.Groups[1].Value)) { $values[$pair.Groups[1].Value] = $pair.Groups[2].Value }
+        }
+        switch ($head.Groups[1].Value) {
+            'LOG' {
+                $log = [pscustomobject]@{
+                    Error = (& $label $values['error']); Records = (& $number $values['records']); Oldest = (& $number $values['oldest'])
+                    Size = (& $number $values['size']); Max = (& $number $values['max']); Created = (& $time $values['created']); Written = (& $time $values['written'])
+                }
+            }
+            'IDS' {
+                $ids = [pscustomobject]@{
+                    Error = (& $label $values['error']); Counted = (& $number $values['counted']); Partial = ($values['partial'] -eq '1')
+                    More = (& $number $values['more']); Counts = (& $countsOf $values)
+                }
+            }
+            'READ' {
+                $source = [string] $values['source']
+                if ($source -notin 'log', 'file') { $source = '' }
+                $read = [pscustomobject]@{ Source = $source; Counts = (& $countsOf $values) }
+            }
+            'DIR' {
+                $id = [string] $values['id']
+                if ($id -match '^[0-9]{1,5}$') {
+                    $dirs[$id] = [pscustomobject]@{
+                        Events = (& $number $values['events']); Paths = (& $number $values['paths']); Azure = (& $number $values['azure']); Avd = (& $number $values['avd'])
+                        Folders = (& $number $values['folders']); Top = (& $topOf $values 'd' 8)
+                    }
+                }
+            }
+            'POLICY' {
+                $id = [string] $values['id']
+                if ($id -match '^[0-9]{1,5}$') {
+                    $policies[$id] = [pscustomobject]@{
+                        Events = (& $number $values['events']); Named = (& $number $values['named']); Names = (& $number $values['names']); Top = (& $topOf $values 'p' 6)
+                    }
+                }
+            }
+        }
+    }
+    if (-not $found) {
+        return $null
+    }
+    return [pscustomobject]@{ Log = $log; Ids = $ids; Read = $read; Dirs = $dirs; Policies = $policies }
+}
+
+# De regels voor de samenvatting van de feiten (ConvertFrom-EvidenceFacts): alleen aantallen en de namen van mappen en beleid die de VM al tot letters, cijfers en ._- terugbracht (een GUID wordt
+# weggelakt). Wat de VM niet meldde, is NIET gemeten en staat er zo. Een vergelijking van wat de export las met het logboek zelf alleen als beide van dezelfde bron en volledig zijn.
+function Get-EvidenceFactLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Facts
+    )
+
+    if ($null -eq $Facts) {
+        return @()
+    }
+    $logLabel = 'Microsoft-Windows-CodeIntegrity/Operational'
+    $mask = { param($Value) return (ConvertTo-SafeText -Text ([string] $Value)) }
+    $lines = [System.Collections.Generic.List[string]]::new()
+
+    $log = $Facts.Log
+    if ($null -eq $log) {
+        $lines.Add("Het logboek $logLabel zelf (gegevens van het logboek): de VM meldde er niets over: NIET gemeten.")
+    }
+    elseif ($null -ne $log.Error) {
+        $lines.Add("Het logboek $logLabel zelf is niet gelezen (gegevens van het logboek: $(& $mask $log.Error)): NIET gemeten.")
+    }
+    else {
+        $parts = [System.Collections.Generic.List[string]]::new()
+        if ($null -ne $log.Records) { $parts.Add("$($log.Records) records") }
+        if ($null -ne $log.Oldest) {
+            if ($log.Oldest -le 1) { $parts.Add("het oudste is nummer $($log.Oldest): er is nog niets overschreven") }
+            else { $parts.Add("het oudste is nummer $($log.Oldest): de oudste gebeurtenissen zijn overschreven (het logboek is circulair)") }
+        }
+        if ($null -ne $log.Size -and $null -ne $log.Max -and $log.Max -gt 0) { $parts.Add("$($log.Size) van $($log.Max) bytes ($([math]::Round(100.0 * $log.Size / $log.Max)) procent)") }
+        elseif ($null -ne $log.Size) { $parts.Add("$($log.Size) bytes") }
+        if ($null -ne $log.Created) { $parts.Add("gemaakt $($log.Created)") }
+        if ($null -ne $log.Written) { $parts.Add("laatst beschreven $($log.Written)") }
+        $lines.Add("Het logboek $logLabel zelf (gegevens van het logboek): $($parts -join ', ').")
+    }
+
+    $ids = $Facts.Ids
+    $focus = @('3076', '3077', '3089')
+    if ($null -ne $Facts.Read) { $focus = @($Facts.Read.Counts.Keys) }
+    if ($null -eq $ids) {
+        $lines.Add('De telling per ID van het hele logboek: de VM meldde er niets over: NIET gemeten.')
+    }
+    elseif ($null -ne $ids.Error) {
+        $lines.Add("De telling per ID van het hele logboek is niet gelukt ($(& $mask $ids.Error)): NIET gemeten.")
+    }
+    else {
+        $main = [System.Collections.Generic.List[string]]::new()
+        foreach ($key in $focus) {
+            $inLog = 0
+            if ($ids.Counts.Contains($key)) { $inLog = $ids.Counts[$key] }
+            $main.Add("${key}: $inLog")
+        }
+        $others = [System.Collections.Generic.List[string]]::new()
+        foreach ($key in @($ids.Counts.Keys)) {
+            if ($focus -notcontains $key) { $others.Add("${key}=$($ids.Counts[$key])") }
+        }
+        $counted = '?'
+        if ($null -ne $ids.Counted) { $counted = [string] $ids.Counted }
+        $note = ''
+        if ($ids.Partial) { $note = '; de telling stopte bij de tijdslimiet en is NIET volledig' }
+        $otherText = ''
+        if ($others.Count -gt 0) {
+            $otherText = "; andere ID's: $($others -join ', ')"
+            if ($null -ne $ids.More -and $ids.More -gt 0) { $otherText += " (en $($ids.More) andere ID's)" }
+        }
+        $lines.Add("Telling per ID in het hele logboek ($counted gebeurtenissen gelezen$note): $($main -join ', ')$otherText.")
+    }
+
+    $read = $Facts.Read
+    if ($null -eq $read) {
+        $lines.Add('Wat de export las, per ID: de VM meldde er niets over: NIET gemeten.')
+    }
+    else {
+        $sourceText = 'een onbekende bron'
+        if ($read.Source -eq 'log') { $sourceText = 'het logboek' }
+        elseif ($read.Source -eq 'file') { $sourceText = 'een bestand van een filter, niet het logboek' }
+        $readParts = [System.Collections.Generic.List[string]]::new()
+        $differences = [System.Collections.Generic.List[string]]::new()
+        foreach ($key in @($read.Counts.Keys)) {
+            $readParts.Add("${key}: $($read.Counts[$key])")
+            $inLog = 0
+            if ($null -ne $ids -and $null -eq $ids.Error -and $ids.Counts.Contains($key)) { $inLog = $ids.Counts[$key] }
+            if ($read.Counts[$key] -ne $inLog) { $differences.Add("${key}: $($read.Counts[$key]) gelezen tegen $inLog in het logboek") }
+        }
+        $comparison = ''
+        if ($read.Source -eq 'file') {
+            $comparison = ' Een vergelijking met het logboek zelf zegt dan niets.'
+        }
+        elseif ($null -eq $ids -or $null -ne $ids.Error -or $ids.Partial) {
+            $comparison = ' Een vergelijking met het logboek zelf is niet mogelijk: de telling van het logboek ontbreekt of is niet volledig.'
+        }
+        elseif ($differences.Count -eq 0) {
+            $comparison = ' Evenveel als het logboek zelf heeft voor deze ID''s: de export liet geen gebeurtenis van deze ID''s weg (daarna vallen dubbele groepen weg en wordt een te groot resultaat ingekort; zie de aantallen gelezen en bewaard bovenaan deze sectie).'
+        }
+        else {
+            $comparison = " VERSCHIL met het logboek zelf: $($differences -join '; ') (de telling van het logboek volgt kort na het lezen: een gebeurtenis die daartussen kwam, kan het verklaren)."
+        }
+        $lines.Add("De export las (bron: $sourceText), voor het weglaten van dubbele groepen: $($readParts -join ', ').$comparison")
+    }
+
+    foreach ($id in @($Facts.Dirs.Keys | Sort-Object { [int] $_ })) {
+        $dir = $Facts.Dirs[$id]
+        if ($null -ne $dir.Events -and $dir.Events -eq 0) {
+            $lines.Add("Bestanden in de gebeurtenissen $($id): geen gebeurtenissen.")
+            continue
+        }
+        $shown = @{}
+        foreach ($name in 'Events', 'Paths', 'Folders', 'Azure', 'Avd') {
+            $shown[$name] = '?'
+            if ($null -ne $dir.$name) { $shown[$name] = [string] $dir.$name }
+        }
+        $top = @($dir.Top | ForEach-Object { "$($_.Number)x $(& $mask $_.Name)" })
+        $topText = 'geen mappen gemeld'
+        if ($top.Count -gt 0) { $topText = $top -join '; ' }
+        $lines.Add("Bestanden in de gebeurtenissen $($id): $($shown['Events']) gebeurtenissen, $($shown['Paths']) met een pad in $($shown['Folders']) mappen; onder \WindowsAzure\ of \Packages\Plugins\ (de VM-agent en de extensies van Azure): $($shown['Azure']); onder de AVD-mappen (\Program Files\Microsoft RDInfra\ en \DeployAgent\): $($shown['Avd']). Per map (de eerste twee mappen van het pad zonder het volume; onder Users alleen Users; hoogstens 45 tekens; de 8 grootste): $topText.")
+    }
+    foreach ($id in @($Facts.Policies.Keys | Sort-Object { [int] $_ })) {
+        $policy = $Facts.Policies[$id]
+        if ($null -eq $policy.Events -or $policy.Events -eq 0) {
+            continue
+        }
+        $top = @($policy.Top | ForEach-Object { "$($_.Number)x $(& $mask $_.Name)" })
+        $topText = 'geen beleid gemeld'
+        if ($top.Count -gt 0) { $topText = $top -join '; ' }
+        $extra = ''
+        if ($null -ne $policy.Named -and $policy.Named -lt $policy.Events) { $extra += "; zonder beleidsnaam: $($policy.Events - $policy.Named)" }
+        if ($null -ne $policy.Names -and $policy.Names -gt $top.Count) { $extra += "; in totaal $($policy.Names) beleidsnamen" }
+        $lines.Add("Beleid dat de gebeurtenissen $($id) schreef (het veld PolicyName; de 6 grootste): $topText$extra.")
+    }
+    return @($lines)
+}
+
 # Controleert lengte en controlesom van de samengevoegde stukken en pakt het bewijs uit. Het uitpakken is begrensd.
 function ConvertFrom-EvidencePayload {
     [CmdletBinding()]
@@ -831,11 +1072,12 @@ function Receive-VmEvidence {
     if ($null -eq $header) {
         throw "De VM gaf geen kopregel van het bewijs terug (uitvoer: $(Get-OutputShape -Text $export.StdOut); foutuitvoer: $(Get-OutputShape -Text $export.StdErr); de tekst zelf wordt niet getoond)."
     }
+    $facts = ConvertFrom-EvidenceFacts -Text $export.StdOut
     if ($header.Length -gt $script:EvidenceMaxChars) {
         throw "Het bewijs is $($header.Length) tekens lang. De grens is $($script:EvidenceMaxChars)."
     }
     if ($header.Length -eq 0) {
-        return [pscustomobject]@{ Header = $header; Chunks = 0; File = $null; Events = 0 }
+        return [pscustomobject]@{ Header = $header; Chunks = 0; File = $null; Events = 0; Facts = $facts }
     }
 
     $chunkCount = [int] [math]::Ceiling($header.Length / [double] $script:EvidenceChunkChars)
@@ -865,7 +1107,7 @@ function Receive-VmEvidence {
     }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutputFile) | Out-Null
     [IO.File]::WriteAllText($OutputFile, $xml, [Text.UTF8Encoding]::new($false))
-    return [pscustomobject]@{ Header = $header; Chunks = $chunkCount; File = $OutputFile; Events = $header.Kept }
+    return [pscustomobject]@{ Header = $header; Chunks = $chunkCount; File = $OutputFile; Events = $header.Kept; Facts = $facts }
 }
 
 # Een naam uit de gegevens van de test-VM die de samenvatting toont (uitgever, bestandsnaam): alleen letters, cijfers en gewone leestekens.

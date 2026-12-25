@@ -51,15 +51,24 @@ function New-BigEventsXml {
 }
 
 # Een stuk driverscript: zet de variabelen voor een geval en roept het echte script aan (de variabelen zijn zichtbaar in het script).
+# De feiten over het logboek zelf lezen standaard niet het echte logboek (LogInfo en LogCounts zijn dan een vaste, kleine invoer), behalve met -RealLog.
+$defaultLogInfo = @(
+    'name: Microsoft-Windows-CodeIntegrity/Operational', 'creationTime: 2026-12-10T01:19:53.6485450Z', 'lastAccessTime: 2026-12-25T12:44:19.5679210Z', 'lastWriteTime: 2026-12-25T12:44:19.5679210Z',
+    'fileSize: 1118208', 'attributes: 32', 'numberOfLogRecords: 203', 'oldestRecordNumber: 1', 'enabled: true', 'logging:', '  retention: false', '  maxSize: 67108864')
 function Add-ExportCase {
-    param([System.Collections.Generic.List[string]] $Lines, [string] $Name, [string] $Source, [string] $Output, [int] $MaxChars = 0, [string] $Log = '', [string] $Ids = '')
-    $Lines.Add('Remove-Variable RiseEvidenceSource, RiseEvidenceMaxChars, RiseEvidenceLog, RiseEvidenceIds -ErrorAction SilentlyContinue')
+    param([System.Collections.Generic.List[string]] $Lines, [string] $Name, [string] $Source, [string] $Output, [int] $MaxChars = 0, [string] $Log = '', [string] $Ids = '', [string[]] $LogInfo = $defaultLogInfo, [string] $LogCounts = '@{ 3076 = 44; 3077 = 7; 3089 = 57 }', [switch] $RealLog, [int] $CountSeconds = 5)
+    $Lines.Add('Remove-Variable RiseEvidenceSource, RiseEvidenceMaxChars, RiseEvidenceLog, RiseEvidenceIds, RiseEvidenceLogInfo, RiseEvidenceLogCounts, RiseEvidenceCountSeconds -ErrorAction SilentlyContinue')
     if ($Source) { $Lines.Add("`$RiseEvidenceSource = '$Source'") }
     if ($MaxChars -gt 0) { $Lines.Add("`$RiseEvidenceMaxChars = $MaxChars") }
     if ($Log) { $Lines.Add("`$RiseEvidenceLog = '$Log'") }
     if ($Ids) { $Lines.Add("`$RiseEvidenceIds = @($Ids)") }
+    if ($RealLog) { $Lines.Add("`$RiseEvidenceCountSeconds = $CountSeconds") }
+    else {
+        $Lines.Add("`$RiseEvidenceLogInfo = @($(($LogInfo | ForEach-Object { "'" + $_ + "'" }) -join ', '))")
+        $Lines.Add("`$RiseEvidenceLogCounts = $LogCounts")
+    }
     $Lines.Add("`$RiseEvidenceOutput = '$Output'")
-    $Lines.Add("Write-Output ('CASE $Name ' + (& '$exportScript'))")
+    $Lines.Add("foreach (`$caseLine in @(& '$exportScript')) { Write-Output ('CASE $Name ' + `$caseLine) }")
 }
 
 $work = New-TestWorkspace
@@ -123,7 +132,8 @@ try {
             [IO.File]::WriteAllText($big, $bigText)
             $empty = Join-Path $folder 'leeg.xml'
             [IO.File]::WriteAllText($empty, '<Events/>')
-            $outputs = @{ klein = (Join-Path $folder 'klein.b64'); groot = (Join-Path $folder 'groot.b64'); kort = (Join-Path $folder 'kort.b64'); leeg = (Join-Path $folder 'leeg.b64'); niets = (Join-Path $folder 'niets.b64'); live = (Join-Path $folder 'live.b64') }
+            $outputs = @{ klein = (Join-Path $folder 'klein.b64'); groot = (Join-Path $folder 'groot.b64'); kort = (Join-Path $folder 'kort.b64'); leeg = (Join-Path $folder 'leeg.b64'); niets = (Join-Path $folder 'niets.b64'); live = (Join-Path $folder 'live.b64')
+                tijd = (Join-Path $folder 'tijd.b64'); fout = (Join-Path $folder 'fout.b64') }
 
             $lines = [System.Collections.Generic.List[string]]::new()
             $lines.Add("`$ErrorActionPreference = 'Stop'")
@@ -132,7 +142,9 @@ try {
             Add-ExportCase -Lines $lines -Name 'kort' -Source $big -Output $outputs.kort -MaxChars 6000
             Add-ExportCase -Lines $lines -Name 'leeg' -Source $empty -Output $outputs.leeg
             Add-ExportCase -Lines $lines -Name 'niets' -Output $outputs.niets -Log 'Application' -Ids '64998, 64999'
-            Add-ExportCase -Lines $lines -Name 'live' -Output $outputs.live -Log 'System' -Ids '6005, 6006, 7040, 7036'
+            Add-ExportCase -Lines $lines -Name 'live' -Output $outputs.live -Log 'System' -Ids '6005, 6006, 7040, 7036' -RealLog
+            Add-ExportCase -Lines $lines -Name 'tijd' -Source $small -Output $outputs.tijd -Log 'System' -RealLog -CountSeconds 0
+            Add-ExportCase -Lines $lines -Name 'fout' -Source $small -Output $outputs.fout -Log 'Bestaat-niet-RISE' -RealLog
             # De stukken van het grote bewijs, een regel per stuk, en een stuk voorbij het einde.
             $lines.Add("`$RiseChunkFile = '$($outputs.groot)'")
             $lines.Add('$RiseChunkSize = 3000')
@@ -140,11 +152,19 @@ try {
             $run = Invoke-WindowsPowerShell -ScriptText ($lines -join "`n") -Folder $folder
             Assert-Equal 0 $run.ExitCode "de scripts voor de VM draaien: $($run.StdErr)"
             $cases = @{}
+            $caseText = @{}
             $chunks = @{}
             foreach ($line in ($run.StdOut -split "`r?`n")) {
-                if ($line -match '^CASE (\w+) (.*)$') { $cases[$Matches[1]] = ConvertFrom-EvidenceHeader -Text $Matches[2] }
+                if ($line -match '^CASE (\w+) (.*)$') {
+                    $caseName = $Matches[1]
+                    $caseRest = $Matches[2]
+                    $previous = ''
+                    if ($caseText.ContainsKey($caseName)) { $previous = $caseText[$caseName] + "`n" }
+                    $caseText[$caseName] = $previous + $caseRest
+                }
                 elseif ($line -match '^CHUNK (\d+) ?(.*)$') { $chunks[[int] $Matches[1]] = $Matches[2] }
             }
+            foreach ($caseName in @($caseText.Keys)) { $cases[$caseName] = ConvertFrom-EvidenceHeader -Text $caseText[$caseName] }
 
             $header = $cases['klein']
             Assert-True ($null -ne $header) 'de kopregel van het kleine bewijs is te lezen'
@@ -212,6 +232,131 @@ try {
                 Assert-True ($liveXml -match '<Events><Event xmlns=') 'met het element Event per gebeurtenis'
                 "Het live leespad las $($live.Read) gebeurtenissen van het logboek System en bewaarde er $($live.Kept)." | Out-Host
             }
+
+            # De feiten over het logboek zelf, echt gelezen: de gegevens van het logboek en een telling per ID met een tijdslimiet. De kopregel blijft de laatste regel.
+            $liveLines = @($caseText['live'] -split "`n")
+            Assert-True ($liveLines[$liveLines.Count - 1] -match '^RISE-EVIDENCE read=') 'de kopregel is de laatste regel van de uitvoer'
+            Assert-True (($liveLines | Where-Object { $_ -match '^RISE-EVIDENCE-(LOG|IDS|READ|DIR|POLICY)\s' }).Count -eq 7) 'zeven feitenregels: LOG, IDS, READ en DIR en POLICY voor 3076 en 3077'
+            $liveFacts = ConvertFrom-EvidenceFacts -Text $caseText['live']
+            Assert-True ($null -ne $liveFacts -and $null -ne $liveFacts.Log -and $null -ne $liveFacts.Ids -and $null -ne $liveFacts.Read) 'de feitenregels zijn te lezen'
+            Assert-Equal 'log' $liveFacts.Read.Source 'zonder bronbestand leest de export het logboek'
+            if ($null -ne $liveFacts.Log.Error -or $null -ne $liveFacts.Ids.Error) {
+                "SKIP: het logboek System van deze machine gaf geen feiten (LOG: '$($liveFacts.Log.Error)'; IDS: '$($liveFacts.Ids.Error)'): het echte pad met wevtutil en de EventLogReader is niet geprobeerd." | Out-Host
+            }
+            else {
+                Assert-True ($liveFacts.Log.Records -ge 1 -and $liveFacts.Log.Oldest -ge 1 -and $liveFacts.Log.Size -gt 0 -and $liveFacts.Log.Max -gt 0 -and $null -ne $liveFacts.Log.Created -and $null -ne $liveFacts.Log.Written) 'de gegevens van het logboek geven records, het oudste recordnummer, de grootte, het maximum en de tijden'
+                Assert-True ($liveFacts.Ids.Counted -ge 1 -and $liveFacts.Ids.Counts.Count -ge 1) 'de EventLogReader telde gebeurtenissen per ID'
+                "Het echte pad las het logboek System: $($liveFacts.Log.Records) records volgens de gegevens van het logboek; $($liveFacts.Ids.Counted) gebeurtenissen geteld (volledig: $(-not $liveFacts.Ids.Partial))." | Out-Host
+            }
+
+            # Een tijdslimiet van 0 seconden: de telling stopt na de eerste 200 gebeurtenissen en zegt dat ze niet volledig is.
+            $timed = ConvertFrom-EvidenceFacts -Text $caseText['tijd']
+            if ($null -ne $timed.Ids.Error) { "SKIP: de telling van het logboek System gaf een fout ($($timed.Ids.Error)); de tijdslimiet is niet geprobeerd." | Out-Host }
+            elseif ($timed.Ids.Counted -lt 200) { "SKIP: het logboek System van deze machine heeft minder dan 200 gebeurtenissen; de tijdslimiet is niet geprobeerd." | Out-Host }
+            else {
+                Assert-True ($timed.Ids.Partial -and $timed.Ids.Counted -eq 200) 'bij een tijdslimiet van 0 seconden stopt de telling na 200 gebeurtenissen en zegt partial=1'
+                Assert-True ((@(Get-EvidenceFactLine -Facts $timed) -join "`n").Contains('de telling stopte bij de tijdslimiet en is NIET volledig')) 'de samenvatting zegt dat de telling niet volledig is'
+            }
+
+            # Een logboek dat niet bestaat: de feitenregels melden de fout en het bewijs en de kopregel blijven gewoon.
+            $failed = ConvertFrom-EvidenceFacts -Text $caseText['fout']
+            Assert-True ($null -ne $failed.Log.Error -and $null -ne $failed.Ids.Error) 'een logboek dat niet te lezen is, geeft error= op beide regels'
+            Assert-True ($null -ne $cases['fout'] -and $cases['fout'].Read -eq 7) 'en het bewijs is gewoon gemaakt (7 gebeurtenissen uit het bronbestand)'
+            Assert-True (((@(Get-EvidenceFactLine -Facts $failed) -join "`n") -match 'NIET gemeten') -and (@(Get-EvidenceFactLine -Facts $failed) -join "`n") -notmatch 'records') 'de samenvatting zegt NIET gemeten en toont geen getallen die er niet zijn'
+        }
+
+        Invoke-ImageTest -Name 'Bewijs op de VM: de feitenregels tellen het logboek zelf, wat de export las, de bestanden per map (zonder gebruikersnamen) en het beleid; de kopregel blijft de laatste regel' -Action {
+            # De nep-VM van de AVD-proef (deploy/tests/Test-Avd.ps1) herkent het script dat het logboek aanzet aan het woord wevtutil en geeft dan geen kopregel; het script van het image noemt die opdracht dus niet.
+            Assert-True ((Get-Content -LiteralPath $exportScript -Raw) -notmatch '(?i)wevtutil') 'Export-CodeIntegrityEvents.ps1 noemt wevtutil niet (ook niet in commentaar): de nep-VM van de AVD-proef zou het voor het script voor het logboek aanzien'
+            $folder = Join-Path $work 'facts'
+            New-Item -ItemType Directory -Force -Path $folder | Out-Null
+            $volume = '\Device\HarddiskVolume3\'
+            $state = @{ Record = 0 }
+            $events = [System.Collections.Generic.List[string]]::new()
+            $add = {
+                param([int] $Id, [string] $Path, [string] $Policy, [int] $Times, [string] $PathField = 'File Name', [string] $PolicyField = 'PolicyName', [string] $Quote = '"')
+                for ($n = 0; $n -lt $Times; $n++) {
+                    $state.Record++
+                    $data = ''
+                    if ($Path) { $data += "<Data Name=$Quote$PathField$Quote>$Path</Data>" }
+                    if ($Policy) { $data += "<Data Name=$Quote$PolicyField$Quote>$Policy</Data>" }
+                    $events.Add((New-EventText -Id $Id -Activity ('{0:D12}' -f (5000 + $state.Record)) -Record $state.Record -Data $data))
+                }
+            }
+            $allow = 'RISE-AppControl-Allow-Audit'
+            # Een gebruikersnaam en een pad naar een profiel staan niet als tekst in de repository: ze worden hier samengesteld.
+            $profilePath = $volume + 'Users\' + 'jan.jansen' + '\AppData\Local\Temp\rise-acc-1-t.exe'
+            & $add 3076 ($volume + 'WindowsAzure\GuestAgent_2.7.41491.1129_2026-12-01_000000\WaAppAgent.exe') $allow 3
+            & $add 3076 ($volume + 'Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\1.1.19\RunCommandExtension.exe') $allow 2
+            & $add 3076 ($volume + 'Program Files\Microsoft RDInfra\RDAgent_1.0.5\RDAgent.exe') $allow 1
+            & $add 3076 ($volume + 'Windows\System32\foo.dll') 'Microsoft Windows Driver Policy' 3
+            & $add 3076 ($volume + 'Windows\System32\bar.dll') 'Microsoft Windows Driver Policy' 1 'FileNameBuffer' 'PolicyNameBuffer' "'"
+            & $add 3076 $profilePath $allow 2
+            & $add 3076 ($volume + 'Windows\notepad.exe') $allow 1
+            & $add 3076 ($volume + 'setup.exe') $allow 1
+            & $add 3076 ($volume + 'Program Files (x86)\Some App\app.exe') $allow 1
+            & $add 3076 ($volume + ('A' * 60) + '\b\c.dll') $allow 1
+            & $add 3076 ($volume + 'ProgramData\Contoso\x.exe') $allow 1
+            & $add 3076 ($volume + 'Windows\Temp\x.exe') $allow 2
+            & $add 3076 ($volume + 'Windows\Tasks\x.exe') $allow 1
+            & $add 3076 '' $allow 1
+            & $add 3077 ($volume + 'Windows\System32\wscript.exe') 'RISE-AppControl-Deny' 2
+            & $add 3089 '' '' 6
+            $source = Join-Path $folder 'feiten.xml'
+            [IO.File]::WriteAllText($source, '<Events>' + ($events -join '') + '</Events>')
+
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $lines.Add("`$ErrorActionPreference = 'Stop'")
+            Add-ExportCase -Lines $lines -Name 'feiten' -Source $source -Output (Join-Path $folder 'feiten.b64')
+            Add-ExportCase -Lines $lines -Name 'zonder' -Source $source -Output (Join-Path $folder 'zonder.b64') -LogInfo @('niets bruikbaars')
+            Add-ExportCase -Lines $lines -Name 'meer' -Source $source -Output (Join-Path $folder 'meer.b64') -LogCounts '@{ 3076 = 21; 3077 = 2; 3089 = 6; 3099 = 21; 3033 = 7 }'
+            $run = Invoke-WindowsPowerShell -ScriptText ($lines -join "`n") -Folder $folder
+            Assert-Equal 0 $run.ExitCode "het script voor de VM draait: $($run.StdErr)"
+            $caseLines = @{}
+            foreach ($line in ($run.StdOut -split "`r?`n")) {
+                if ($line -match '^CASE (\w+) (.*)$') {
+                    if (-not $caseLines.ContainsKey($Matches[1])) { $caseLines[$Matches[1]] = [System.Collections.Generic.List[string]]::new() }
+                    $caseLines[$Matches[1]].Add($Matches[2])
+                }
+            }
+            $output = @($caseLines['feiten'])
+            Assert-Equal 8 $output.Count 'zeven feitenregels en de kopregel'
+            Assert-True ($output[7] -match '^RISE-EVIDENCE read=29 ') 'de kopregel is de laatste regel van de uitvoer en telt 29 gelezen gebeurtenissen (21 + 2 + 6, voor het weglaten van dubbele groepen)'
+            Assert-Equal 'RISE-EVIDENCE-LOG records=203 oldest=1 size=1118208 max=67108864 created=2026-12-10T01:19:53Z written=2026-12-25T12:44:19Z' $output[0] 'de gegevens van het logboek: records, oudste recordnummer, grootte, maximum en de tijden zonder breuken van seconden'
+            Assert-Equal 'RISE-EVIDENCE-IDS counted=108 partial=0 3076=44 3077=7 3089=57' $output[1] 'de telling per ID van het hele logboek (hier een vaste invoer), op ID gesorteerd'
+            Assert-Equal 'RISE-EVIDENCE-READ source=file 3076=21 3077=2 3089=6' $output[2] 'wat de export las, per ID, voor het weglaten van dubbele groepen, en dat de bron een bestand was'
+            $dir = $output[3]
+            Assert-True ($dir -match '^RISE-EVIDENCE-DIR id=3076 events=21 paths=20 azure=5 avd=1 folders=12 d1=') "de bestanden van 3076: 21 gebeurtenissen, 20 met een pad, 5 onder de Azure-mappen, 1 onder de AVD-mappen, 12 mappen`n$dir"
+            $expectedTop = @('4x-Windows-System32', '3x-WindowsAzure-GuestAgent_2.7.41491.1129_2026-1', '2x-Packages-Plugins', '2x-Users', '2x-Windows-Temp', ('1x-' + ('A' * 45)), '1x-Program-Files--x86--Some-App', '1x-Program-Files-Microsoft-RDInfra')
+            for ($rank = 1; $rank -le 8; $rank++) {
+                Assert-True ($dir -match " d$rank=$([regex]::Escape($expectedTop[$rank - 1]))( |$)") "map $rank van 3076: $($expectedTop[$rank - 1]) (het grootste aantal eerst, bij gelijk aantal op naam, hoogstens 45 tekens)`n$dir"
+            }
+            Assert-True ($dir -notmatch ' d9=') 'alleen de 8 grootste mappen'
+            Assert-True ($dir -notmatch 'jan\.jansen|notepad|setup\.exe|WaAppAgent') 'geen naam van een gebruiker en geen bestandsnaam: onder Users alleen Users, en een bestand direct in een map telt voor die map'
+            Assert-Equal 'RISE-EVIDENCE-POLICY id=3076 events=21 named=21 names=2 p1=17x-RISE-AppControl-Allow-Audit p2=4x-Microsoft-Windows-Driver-Policy' $output[4] 'het beleid dat de gebeurtenissen 3076 schreef; een naam met spaties wordt gekoppeld; ook het veld PolicyNameBuffer telt'
+            Assert-Equal 'RISE-EVIDENCE-DIR id=3077 events=2 paths=2 azure=0 avd=0 folders=1 d1=2x-Windows-System32' $output[5] 'de bestanden van 3077'
+            Assert-Equal 'RISE-EVIDENCE-POLICY id=3077 events=2 named=2 names=1 p1=2x-RISE-AppControl-Deny' $output[6] 'het beleid van 3077'
+            Assert-Equal 0 @($output | Where-Object { $_ -match '[^\x20-\x7e]' }).Count 'alleen ASCII'
+            Assert-True ((($output[0..6] | ForEach-Object { $_.Length }) | Measure-Object -Sum).Sum -lt 2500) 'de feitenregels samen zijn kort genoeg voor de 4 KB van Run Command'
+
+            # De pipeline leest ze terug en maakt er regels van.
+            $facts = ConvertFrom-EvidenceFacts -Text ($output -join "`n")
+            Assert-Equal 203L $facts.Log.Records 'LOG: records'
+            Assert-Equal 108L $facts.Ids.Counted 'IDS: geteld'
+            Assert-Equal 'file' $facts.Read.Source 'READ: bron'
+            Assert-Equal 8 $facts.Dirs['3076'].Top.Count 'DIR: acht mappen'
+            $shown = (Get-EvidenceFactLine -Facts $facts) -join "`n"
+            Assert-True ($shown.Contains('een bestand van een filter, niet het logboek') -and $shown.Contains('Een vergelijking met het logboek zelf zegt dan niets.')) 'met een bronbestand zegt de samenvatting dat een vergelijking niets zegt'
+            Assert-True ($shown -notmatch 'jan\.jansen') 'ook in de samenvatting geen gebruikersnaam'
+
+            # Zonder bruikbare invoer van wevtutil: een foutregel voor het logboek, de rest en de kopregel blijven.
+            $without = @($caseLines['zonder'])
+            Assert-Equal 8 $without.Count 'zonder bruikbare invoer van wevtutil blijven er acht regels'
+            Assert-Equal 'RISE-EVIDENCE-LOG error=geen-bruikbare-velden' $without[0] 'LOG meldt de fout'
+            Assert-True ($without[7] -match '^RISE-EVIDENCE read=') 'de kopregel is er toch'
+
+            # Een telling van het logboek met meer ID's: ze staan op ID gesorteerd en het totaal is de som.
+            Assert-Equal 'RISE-EVIDENCE-IDS counted=57 partial=0 3033=7 3076=21 3077=2 3089=6 3099=21' @($caseLines['meer'])[1] 'de telling per ID, op ID gesorteerd'
         }
 
         Invoke-ImageTest -Name 'Eerste start lezen: het hulpscript werkt ook in Constrained Language Mode en toont de stappen' -Action {
