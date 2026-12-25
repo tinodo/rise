@@ -68,7 +68,7 @@ on:
         default: true
         type: boolean
       agent_install:
-        description: 'Met avd: wie de AVD-agent installeert. script: de proef zelf, met een eigen script (elk image). image: het script C:\RISE\bin\register-host.ps1 van een RISE-image, via een Run Command dat op de eerste start wacht (alleen met een gallery-image en rise_profile). auto: image voor een gallery-image met profiel, anders script.'
+        description: 'Met avd: wie de AVD-agent installeert. script: de proef zelf, met een eigen script (elk image). image: het script C:\RISE\bin\register-host.ps1 van een RISE-image, in de volgorde van de motor: een Run Command wacht op de eerste start, de VM wordt herstart, dan registreert een tweede Run Command (alleen met een gallery-image en rise_profile). auto: image voor een gallery-image met profiel, anders script.'
         required: true
         default: auto
         type: choice

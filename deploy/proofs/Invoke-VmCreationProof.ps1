@@ -71,8 +71,9 @@ this switch a gallery image runs without a lockdown: a measurement of the open i
 
 .PARAMETER AgentInstall
 Who installs the AVD agent on the session hosts. script: the proof, with its own script (any image). image: the script
-of a RISE image, C:\RISE\bin\register-host.ps1, started by a Run Command that waits for the first start of the image
-(only with a gallery image and a profile). auto (the default): image for a gallery image with a profile, script otherwise.
+of a RISE image, C:\RISE\bin\register-host.ps1, in the order of the engine: a Run Command waits for the first start of the
+image, the VM restarts, and then a second Run Command registers (only with a gallery image and a profile). auto (the default):
+image for a gallery image with a profile, script otherwise.
 
 .PARAMETER CiSigners
 With AVD on a RISE image that runs the allow list of App Control in audit mode: also fetch the audit events about the

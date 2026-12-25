@@ -926,7 +926,7 @@ function Format-ProofAvdLines {
     $lines.Add(
         $(if ($installVia -eq 'image') {
             '- Agent en boot loader: geinstalleerd door C:\RISE\bin\register-host.ps1 van het image, met installatiebestanden die de proef zelf ophaalt en op de handtekening van Microsoft controleert (de vendor-map van het image is nog leeg). ' +
-            'Dat script wacht niet op de eerste start maar weigert zonder; het Run Command wacht erop. De kolommen Agent en Boot loader tonen de exitcode van dat ene script.'
+            'Dat script wacht niet op de eerste start maar weigert zonder, en een image met de registratiepoort weigert ook zonder bewijs van de kanarie voor deze opstart: een eerste Run Command wacht daarom op de eerste start, de VM wordt herstart, en pas dan registreert het Run Command met het token. De kolommen Agent en Boot loader tonen de exitcode van dat ene script.'
         }
         else {
             '- Agent en boot loader: geinstalleerd door het eigen script van de proef (guest\Install-AvdAgent.ps1), dat de installatiebestanden ophaalt en op de handtekening van Microsoft controleert.'
@@ -999,6 +999,47 @@ function Format-ProofAvdLines {
                     $checksText,
                     (Format-ProofSeconds -Seconds (Get-ProofValue -InputObject $item -Name 'CreateSeconds')),
                     $(if ([string] (Get-ProofValue -InputObject $item -Name 'Failure' -Default '')) { Get-ProofValue -InputObject $item -Name 'Failure' } else { '-' })))
+        }
+        $lines.Add('')
+    }
+    $orderHosts = @($hosts | Where-Object {
+        $null -ne (Get-ProofValue -InputObject $_ -Name 'FirstRestartSeconds') -or
+        [string] (Get-ProofValue -InputObject $_ -Name 'FirstSeconds' -Default '-') -ne '-' -or
+        [string] (Get-ProofValue -InputObject $_ -Name 'RegisterSeconds' -Default '-') -ne '-' -or
+        [string] (Get-ProofValue -InputObject $_ -Name 'EnforceState' -Default '-') -ne '-'
+    })
+    if ($orderHosts.Count -gt 0) {
+        $lines.Add(
+            'De volgorde van de engine op een RISE-image: de eerste start afwachten, de VM herstarten en dan registreren. register-host.ps1 van het image wacht daarbij op het bewijs van de kanarie bij het opstarten ' +
+            '(de registratiepoort, vanaf 2026.12.6) en weigert zonder dat bewijs met exitcode 3. Per host (tijden in seconden):')
+        $lines.Add('')
+        foreach ($item in $orderHosts) {
+            $parts = [System.Collections.Generic.List[string]]::new()
+            $firstSeconds = [string] (Get-ProofValue -InputObject $item -Name 'FirstSeconds' -Default '-')
+            if ($firstSeconds -ne '-') {
+                $pending = [string] (Get-ProofValue -InputObject $item -Name 'FirstPending' -Default '-')
+                $parts.Add("eerste start $firstSeconds s" + $(if ($pending -ne '-') { " ($pending onderdeel/onderdelen van het beleid wachten op een herstart)" } else { '' }))
+            }
+            $restartSeconds = Get-ProofValue -InputObject $item -Name 'FirstRestartSeconds'
+            if ($null -ne $restartSeconds) {
+                $parts.Add("herstart $(Format-ProofSeconds -Seconds $restartSeconds) s")
+            }
+            $registerSeconds = [string] (Get-ProofValue -InputObject $item -Name 'RegisterSeconds' -Default '-')
+            if ($registerSeconds -ne '-') {
+                $gateKnown = [string] (Get-ProofValue -InputObject $item -Name 'RegisterGate' -Default '-')
+                $parts.Add(
+                    "register-host.ps1 $registerSeconds s (exitcode $(Get-ProofValue -InputObject $item -Name 'RegisterExit' -Default '-'); " +
+                    $(switch ($gateKnown) { 'yes' { 'het script van het image kent de registratiepoort' } 'no' { 'dit image kent de registratiepoort niet' } default { 'registratiepoort onbekend' } }) + ')')
+            }
+            $enforceState = [string] (Get-ProofValue -InputObject $item -Name 'EnforceState' -Default '-')
+            if ($enforceState -ne '-') {
+                $enforceAfter = [string] (Get-ProofValue -InputObject $item -Name 'EnforceAfter' -Default '-')
+                $enforceRepair = [string] (Get-ProofValue -InputObject $item -Name 'EnforceRepair' -Default '-')
+                $parts.Add(
+                    "kanarie: $enforceState" + $(if ($enforceAfter -ne '-') { " na $enforceAfter s" } else { '' }) +
+                    $(if ($enforceRepair -ne '-') { ", hersteld door $enforceRepair" } else { '' }))
+            }
+            $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $($parts -join '; ').")
         }
         $lines.Add('')
     }

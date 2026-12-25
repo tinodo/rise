@@ -16,6 +16,7 @@ Import-Module (Join-Path $PSScriptRoot 'RiseProof.psm1')
 $script:ComputeApiVersion = '2024-07-01'
 $script:ExtensionName = 'AADLoginForWindows'
 $script:RunCommandName = 'rise-avd-agent'
+$script:FirstRunCommandName = 'rise-avd-first'
 $script:CheckRunCommandName = 'rise-avd-check'
 $script:CiRunCommandName = 'rise-avd-ci'
 # The Code Integrity log is 1 MB and circular by default: the events about the AVD components, which come after the
@@ -865,7 +866,10 @@ function Invoke-ProofAvdGuestCheck {
         [ValidateRange(0, 300)]
         [int] $PollSeconds = 20,
 
-        [string] $Name = ''
+        [string] $Name = '',
+
+        [ValidateRange(30, 3600)]
+        [int] $ScriptTimeoutSeconds = 300
     )
 
     # Asks every VM what it looks like from inside: one managed Run Command per VM, without a secret,
@@ -883,7 +887,7 @@ function Invoke-ProofAvdGuestCheck {
                 properties = @{
                     source = @{ script = $ScriptText }
                     asyncExecution = $true
-                    timeoutInSeconds = 300
+                    timeoutInSeconds = $ScriptTimeoutSeconds
                 }
             } `
             -RetrySeconds $PollSeconds
@@ -1857,6 +1861,14 @@ function Invoke-ProofAvd {
                 GateSeconds = $null
                 GateCheck = $false
                 Checks = ''
+                FirstSeconds = '-'
+                FirstPending = '-'
+                FirstRestartSeconds = $null
+                RegisterGate = '-'
+                RegisterSeconds = '-'
+                EnforceState = '-'
+                EnforceAfter = '-'
+                EnforceRepair = '-'
                 AgentEvents = $null
                 AppLocker = $null
                 Recovery = $null
@@ -2025,6 +2037,68 @@ function Invoke-ProofAvd {
         }
         $state.Phases['extensie'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
 
+        # 4b. The order of the engine on a RISE image: first start, restart, proof from the boot canary, registration. The
+        # registration gate of the image (register-host.ps1) refuses to register before the restart that follows the first
+        # start, so on the image route the proof waits for the first start, restarts the VM, and lets the Run Command of
+        # the registration wait for the canary of the new boot. An image without the gate does not mind the extra restart.
+        if ($AgentInstall -eq 'image') {
+            $phaseStart = [datetime]::UtcNow
+            [void] (Stop-ProofAvdHostsAtDeadline -Hosts @($hosts) -Stages @('extension-done') -DeadlineUtc $DeadlineUtc -What 'eerste start')
+            $firstHosts = @($hosts | Where-Object { $_.Stage -eq 'extension-done' })
+            if ($firstHosts.Count -gt 0) {
+                Write-ProofAvdLog ("AVD: de eerste start van {0} VM('s) wordt afgewacht; daarna herstart de proef ze, zoals de motor straks doet." -f $firstHosts.Count)
+                $firstScript = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Wait-FirstStart.ps1'))
+                $firstAnswers = Invoke-ProofAvdGuestCheck `
+                    -Hosts $firstHosts -SubscriptionId $SubscriptionId -ScriptText $firstScript `
+                    -TimeoutMinutes (16 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
+                    -Name $script:FirstRunCommandName -ScriptTimeoutSeconds 900
+                foreach ($item in $firstHosts) {
+                    $answer = $firstAnswers[$item.VmName]
+                    $facts = if ($null -ne $answer) { $answer.Facts } else { @{} }
+                    foreach ($pair in @(@('firstseconds', 'FirstSeconds'), @('firstpending', 'FirstPending'))) {
+                        if ($facts.ContainsKey($pair[0])) {
+                            $item.($pair[1]) = $facts[$pair[0]]
+                        }
+                    }
+                    if ($null -ne $answer -and $answer.State -eq 'Succeeded' -and $facts.ContainsKey('result') -and $facts['result'] -eq 'ok') {
+                        continue
+                    }
+                    $reason = if ($null -eq $answer) {
+                        'geen antwoord'
+                    }
+                    elseif ($answer.State -eq 'niet gestart') {
+                        "niet gestart ($($answer.Reason))"
+                    }
+                    elseif ($answer.State -eq 'tijdslimiet') {
+                        'niet klaar binnen de tijd'
+                    }
+                    elseif ($facts.ContainsKey('error')) {
+                        [string] $facts['error'] + $(if ($facts.ContainsKey('firstboot')) { " ($($facts['firstboot']))" } else { '' })
+                    }
+                    else {
+                        [string] $answer.State
+                    }
+                    $item.Failure = "eerste start: $reason"
+                    $item.Stage = 'failed'
+                }
+                [void] (Stop-ProofAvdHostsAtDeadline -Hosts @($hosts) -Stages @('extension-done') -DeadlineUtc $DeadlineUtc -What 'herstart na de eerste start')
+                $restartHosts = @($firstHosts | Where-Object { $_.Stage -eq 'extension-done' })
+                if ($restartHosts.Count -gt 0) {
+                    $restartStart = [datetime]::UtcNow
+                    foreach ($done in @(Restart-ProofAvdVms -Hosts $restartHosts -SubscriptionId $SubscriptionId)) {
+                        $item = @($restartHosts | Where-Object { $_.VmName -eq $done.VmName })[0]
+                        if ($done.Success) {
+                            $item.FirstRestartSeconds = ($done.CompletedUtc - $restartStart).TotalSeconds
+                        }
+                        else {
+                            $item.Failure = 'herstart na de eerste start: niet gelukt'
+                            $item.Stage = 'failed'
+                        }
+                    }
+                }
+            }
+            $state.Phases['eerste-start'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+        }
         # 5. The agent: one managed Run Command per VM; the token is a protected parameter. With -AgentInstall image
         # the Run Command waits for the first start of the image and lets register-host.ps1 of the image do the work.
         $phaseStart = [datetime]::UtcNow
@@ -2115,7 +2189,12 @@ function Invoke-ProofAvd {
                         @('bootloaderexit', 'BootLoaderExit'),
                         @('regexit', 'RegisterExit'),
                         @('langmode', 'LanguageMode'),
-                        @('auditset', 'AuditSet')
+                        @('auditset', 'AuditSet'),
+                        @('regate', 'RegisterGate'),
+                        @('regseconds', 'RegisterSeconds'),
+                        @('enfstate', 'EnforceState'),
+                        @('enfafter', 'EnforceAfter'),
+                        @('enfrepair', 'EnforceRepair')
                     )) {
                         if ($facts.ContainsKey($pair[0])) {
                             $item.($pair[1]) = $facts[$pair[0]]
