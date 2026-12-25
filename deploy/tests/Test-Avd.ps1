@@ -54,6 +54,9 @@ function Reset-AvdFake {
             EgressFails = $false
             HostPoolDeleteFails = $false
             RestFailures = @()
+            CiLogFails = @()
+            CiMode = 'ok'
+            CiEvidence = $null
         }
     }
 }
@@ -75,6 +78,10 @@ function Get-AvdFakeVm {
             Restarted = $null
             ListsAfterRestart = 0
             AllowNewSession = $true
+            AgentScript = ''
+            CiScript = ''
+            CiPolls = 0
+            CiBadDone = $false
         }
     }
     return $fake.Vms[$Name]
@@ -318,6 +325,57 @@ function global:az {
                 & $send @{ properties = @{ provisioningState = $state } }
                 return
             }
+            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-ci$') {
+                $vm = $Matches['vm']
+                $item = Get-AvdFakeVm -Name $vm
+                $item.VmId = $Matches['vmid']
+                if ($method -eq 'put') {
+                    $fake.Events.Add("ci-put:$vm")
+                    $item.CiScript = [string] $body.properties.source.script
+                    $item.CiPolls = 0
+                    & $send @{ properties = @{ provisioningState = 'Succeeded' } }
+                    return
+                }
+                if ($method -eq 'delete') {
+                    $fake.Events.Add("ci-delete:$vm")
+                    return
+                }
+                $item.CiPolls++
+                if ($item.CiPolls -lt 2) {
+                    & $send @{ properties = @{ instanceView = @{ executionState = 'Running' } } }
+                    return
+                }
+                $text = $item.CiScript
+                $evidence = $fake.Scenario.CiEvidence
+                $output = ''
+                if ($text -like '*wevtutil*') {
+                    $output = if ($vm -in @($fake.Scenario.CiLogFails)) { "rise.cilog=failed`n" } else { "rise.cilog=on`n" }
+                }
+                elseif ($text -like '*rise-ci-avd.xml*') {
+                    $fake.Events.Add("ci-export:$vm")
+                    switch ($fake.Scenario.CiMode) {
+                        'no-header' { $output = "rise.cisource=10`nrise.cimatched=0`n" }
+                        'empty' { $output = "rise.cisource=10`nrise.cimatched=0`nRISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=0 sha256=$('0' * 64)`n" }
+                        'too-big' { $output = "rise.cisource=900`nrise.cimatched=700`nRISE-EVIDENCE read=700 groups=300 unique=250 kept=700 truncated=0 length=90000 sha256=$('a' * 64)`n" }
+                        default { $output = "rise.cisource=120`nrise.cimatched=$($evidence.Kept)`nRISE-EVIDENCE read=$($evidence.Kept) groups=1 unique=1 kept=$($evidence.Kept) truncated=0 length=$($evidence.Length) sha256=$($evidence.Sha256)`n" }
+                    }
+                }
+                elseif ($text -match '\$RiseChunkIndex = (?<k>\d+)') {
+                    $k = [int] $Matches['k']
+                    $fake.Events.Add("ci-chunk:${vm}:$k")
+                    $chunk = [string] $evidence.Chunks[$k]
+                    if ($fake.Scenario.CiMode -eq 'bad-chunk-once' -and $k -eq 1 -and -not $item.CiBadDone) {
+                        $item.CiBadDone = $true
+                        $chunk = $chunk.Substring(0, $chunk.Length - 5)
+                    }
+                    if ($fake.Scenario.CiMode -eq 'bad-chunk-always' -and $k -eq 1) {
+                        $chunk = $chunk.Substring(0, $chunk.Length - 5)
+                    }
+                    $output = "Enable succeeded:`n$chunk`n"
+                }
+                & $send @{ properties = @{ instanceView = @{ executionState = 'Succeeded'; exitCode = 0; output = $output } } }
+                return
+            }
             if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-check$') {
                 $vm = $Matches['vm']
                 $item = Get-AvdFakeVm -Name $vm
@@ -390,6 +448,7 @@ function global:az {
                 if ($method -eq 'put') {
                     $fake.Events.Add("rc-put:$vm")
                     Write-Host 'FAKE runcommand-put'
+                    $item.AgentScript = [string] $body.properties.source.script
                     $item.RcPolls = 0
                     & $send @{ properties = @{ provisioningState = 'Succeeded' } }
                     return
@@ -409,6 +468,12 @@ function global:az {
                 $facts = "Enable succeeded:`n$script:Token`n" +
                     "rise.auditset=on`nrise.aadjoined=YES`nrise.firstboot=success`nrise.signatureagent=valid`nrise.signaturebootloader=valid`n" +
                     "rise.agentexit=0`nrise.bootloaderexit=$installerExit`nrise.result=ok`n"
+                $viaImage = $item.AgentScript -like '*register-host.ps1*'
+                if ($viaImage) {
+                    $facts = "Enable succeeded:`n$script:Token`n" +
+                        "rise.auditset=on`nrise.firstboot=success`nrise.aadjoined=YES`nrise.signatureagent=valid`nrise.signaturebootloader=valid`n" +
+                        "rise.regexit=0`nrise.result=ok`n"
+                }
                 if ($vm -in @($fake.Scenario.AuditFails)) {
                     $facts = $facts.Replace('rise.auditset=on', 'rise.auditset=failed')
                 }
@@ -417,7 +482,12 @@ function global:az {
                 if ($vm -in @($fake.Scenario.AgentFails)) {
                     $execution = 'Failed'
                     $exit = 1
-                    $facts = "rise.aadjoined=YES`nrise.agentexit=1603`nrise.error=AgentInstallFailed`n"
+                    $facts = if ($viaImage) {
+                        "rise.aadjoined=YES`nrise.regexit=1`nrise.reason=FOUT-registration-not-confirmed`nrise.error=RegisterHostFailed`n"
+                    }
+                    else {
+                        "rise.aadjoined=YES`nrise.agentexit=1603`nrise.error=AgentInstallFailed`n"
+                    }
                 }
                 if ($vm -in @($fake.Scenario.NotJoined)) {
                     $execution = 'Failed'
@@ -553,7 +623,11 @@ function Invoke-AvdFakeRun {
 
         [double] $DeadlineMinutes = 30,
 
-        [string] $RiseProfileId = ''
+        [string] $RiseProfileId = '',
+
+        [string] $AgentInstall = 'script',
+
+        [switch] $CollectCiSigners
     )
 
     Reset-AvdFake
@@ -585,7 +659,9 @@ function Invoke-AvdFakeRun {
         -GroupsToDelete $groups `
         -PollSeconds 0 `
         -BudgetScale 0.002 `
-        -RiseProfileId $RiseProfileId *>&1)
+        -RiseProfileId $RiseProfileId `
+        -AgentInstall $AgentInstall `
+        -CollectCiSigners:$CollectCiSigners *>&1)
     $isState = { $null -ne $_.PSObject.Properties['Verdict'] -and $null -ne $_.PSObject.Properties['Hosts'] }
     $state = @($everything | Where-Object $isState)[0]
     $log = @(
@@ -1411,6 +1487,217 @@ Invoke-RiseTest -Name 'AVD: de samenvatting zegt of het profiel is meegegeven en
     $marketplace.Image = 'MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest'
     $marketplace.RiseProfile = ''
     Assert-True -Condition ((Format-ProofSummary -State $marketplace) -notmatch '(?m)^- (Geen profiel|Profiel)') -Message 'bij een Marketplace-image komt het profiel niet ter sprake bij de eisen'
+}
+
+function New-CiFakeEvidence {
+    # The result of Export-CodeIntegrityEvents.ps1 as the fake VM hands it out: gzip and base64 of <Events> with the events of
+    # the fixture of the tool, and a comment of random text that does not compress (the tool skips comments), so that
+    # more than one chunk is needed.
+    $fixture = [System.IO.File]::ReadAllText((Join-Path $script:Repository 'image\tests\fixtures\appcontrol-audit\platform.xml'))
+    $random = [byte[]]::new(5000)
+    [System.Random]::new(7).NextBytes($random)
+    $text = '<Events><!-- ' + [Convert]::ToBase64String($random) + ' -->' + $fixture + '</Events>'
+    $bytes = $script:Utf8.GetBytes($text)
+    $stream = [System.IO.MemoryStream]::new()
+    $gzip = [System.IO.Compression.GZipStream]::new($stream, [System.IO.Compression.CompressionMode]::Compress)
+    $gzip.Write($bytes, 0, $bytes.Length)
+    $gzip.Dispose()
+    $base64 = [Convert]::ToBase64String($stream.ToArray())
+    $chunks = [System.Collections.Generic.List[string]]::new()
+    for ($offset = 0; $offset -lt $base64.Length; $offset += 3000) {
+        $chunks.Add($base64.Substring($offset, [Math]::Min(3000, $base64.Length - $offset)))
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $hash = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($base64))).Replace('-', '').ToLowerInvariant()
+    return @{ Chunks = @($chunks); Length = $base64.Length; Sha256 = $hash; Kept = 2 }
+}
+
+Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het script van het image en niet naar een eigen installatiescript' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall image
+    $state = $run.State
+    $fake = $global:AVD_FAKE
+    Assert-True -Condition $state.Passed -Message "de keten slaagt met het script van het image ($($state.Verdict))"
+    Assert-Equal 'image' $state.AgentInstall 'de uitkomst zegt hoe de agent is geinstalleerd'
+    foreach ($item in $state.Hosts) {
+        Assert-True -Condition ($item.InstallVia -eq 'image' -and $item.AgentExit -eq '0' -and $item.BootLoaderExit -eq '0' -and $item.RegisterExit -eq '0' -and $item.Drained) `
+            -Message "$($item.VmName): geinstalleerd door het image, exitcode 0, de hele keten doorlopen"
+    }
+    $bodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-agent' -and $_.Method -eq 'put' })
+    Assert-Equal 2 $bodies.Count 'een run command voor de agent per host'
+    foreach ($bodyItem in $bodies) {
+        $json = $bodyItem.Json | ConvertFrom-Json
+        $scriptText = [string] $json.properties.source.script
+        Assert-True -Condition ($scriptText -match 'register-host\.ps1' -and $scriptText -match '-Apply' -and $scriptText -match 'first-boot\.json' -and $scriptText -notmatch 'msiexec|Start-Process') `
+            -Message 'het run command wacht op de eerste start en roept register-host.ps1 aan; het installeert zelf niets'
+        Assert-Equal 'RegistrationToken' $json.properties.protectedParameters[0].name 'het token gaat als beschermde parameter'
+        Assert-True -Condition ($scriptText -notlike "*$script:Token*" -and $null -eq $json.properties.PSObject.Properties['parameters']) `
+            -Message 'het token staat niet in het script en niet als gewone parameter'
+    }
+    $logText = (@($run.Log | Where-Object { $_ -notlike '::add-mask::*' })) -join "`n"
+    Assert-True -Condition ($logText -notlike "*$script:Token*" -and $logText -match 'door register-host\.ps1 van het image') -Message 'het log zegt wie installeert en toont het token niet'
+    $markdown = (Format-ProofAvdLines -Avd $state) -join "`n"
+    Assert-True -Condition ($markdown -match 'geinstalleerd door C:\\RISE\\bin\\register-host\.ps1 van het image') -Message 'de samenvatting zegt dat het image de agent installeerde'
+    $scriptRun = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall script
+    Assert-True -Condition ($scriptRun.State.Passed -and ((Format-ProofAvdLines -Avd $scriptRun.State) -join "`n") -match 'geinstalleerd door het eigen script van de proef') `
+        -Message 'met -AgentInstall script blijft het eigen script van de proef en de samenvatting zegt dat'
+}
+
+Invoke-RiseTest -Name 'AVD: een mislukte installatie door het image toont de reden van register-host.ps1 en houdt de andere hosts niet tegen' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ AgentFails = @('riseproof-04') }
+    $state = $run.State
+    Assert-True -Condition (-not $state.Passed) -Message 'de run slaagt niet'
+    $failed = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-04' })[0]
+    Assert-Equal 'agent: RegisterHostFailed (FOUT-registration-not-confirmed)' $failed.Failure 'de reden noemt de fout van het script, kort en zonder ruwe tekst'
+    Assert-Equal '1' $failed.RegisterExit 'de exitcode van het script staat bij de host'
+    Assert-Equal 2 @($state.Hosts | Where-Object { $_.Drained }).Count 'de andere hosts doorliepen de keten'
+}
+
+Invoke-RiseTest -Name 'AVD: het gastscript voor het image gebruikt alleen wat Constrained Language Mode toestaat en draait in zo''n sessie' -Action {
+    $path = Join-Path $script:ProofDirectory 'guest\Register-ViaImage.ps1'
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput([System.IO.File]::ReadAllText($path), [ref] $null, [ref] $parseErrors)
+    Assert-Equal 0 @($parseErrors).Count 'het script is geldig PowerShell'
+    $methodCalls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true))
+    $staticMembers = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.MemberExpressionAst] -and $node.Static }, $true))
+    $typeLiterals = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.TypeExpressionAst] }, $true))
+    $forbidden = @($ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and
+        $node.GetCommandName() -in @('Add-Type', 'New-Object', 'Invoke-Expression', 'Invoke-Command')
+    }, $true))
+    Assert-Equal 0 $methodCalls.Count 'geen methodeaanroepen: Constrained Language Mode staat ze alleen op kerntypen toe'
+    Assert-Equal 0 $staticMembers.Count 'geen statische leden van een type ([Type]::Lid)'
+    Assert-Equal 0 $typeLiterals.Count 'geen typeliteralen buiten een cast'
+    Assert-Equal 0 $forbidden.Count 'geen Add-Type, New-Object of Invoke-Expression'
+    Assert-True -Condition ([System.IO.File]::ReadAllText($path) -notmatch '[^\x00-\x7F]') -Message 'alleen ASCII, zoals de scripts van het image'
+
+    # The script runs in a session that is switched to Constrained Language Mode, for the paths that need no network.
+    $pwsh = (Get-Process -Id $PID).Path
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-clm-' + [guid]::NewGuid().ToString('N'))
+    [void] [System.IO.Directory]::CreateDirectory((Join-Path $root 'state'))
+    try {
+        $harness = Join-Path $root 'harness.ps1'
+        $run = {
+            param($RiseRoot, $Minutes)
+            $lines = @(
+                '$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage''',
+                'Write-Output (''mode='' + $ExecutionContext.SessionState.LanguageMode)',
+                "& '$path' -RegistrationToken 'tokentokentoken' -RiseRoot '$RiseRoot' -WorkDirectory '$(Join-Path $root 'work')' -FirstStartMinutes $Minutes -DropAudit no",
+                'Write-Output (''exit='' + $LASTEXITCODE)'
+            )
+            [System.IO.File]::WriteAllText($harness, ($lines -join "`r`n"), $script:Utf8)
+            return ((& $pwsh -NoProfile -File $harness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+        }
+        # No wait at all when there is no outcome of the first start to wait for; one minute is room for a file that is there.
+        $noFile = & $run $root 0
+        Assert-True -Condition ($noFile -match '(?m)^mode=ConstrainedLanguage' -and $noFile -match '(?m)^rise\.firstboot=timeout' -and $noFile -match '(?m)^rise\.error=FirstStartNotDone' -and $noFile -match '(?m)^exit=1') `
+            -Message "zonder uitkomst van de eerste start: timeout, FirstStartNotDone, exitcode 1 ($noFile)"
+        Assert-True -Condition ($noFile -notmatch 'language mode|Cannot invoke method|Cannot create type|not supported') -Message 'geen klacht van Constrained Language Mode'
+        [System.IO.File]::WriteAllText((Join-Path $root 'state\first-boot.json'), '{"result":"failed"}', $script:Utf8)
+        $failedFirst = & $run $root 1
+        Assert-True -Condition ($failedFirst -match '(?m)^rise\.firstboot=failed' -and $failedFirst -match '(?m)^rise\.error=FirstStartNotDone' -and $failedFirst -notmatch '(?m)^rise\.aadjoined') `
+            -Message "een mislukte eerste start stopt het script, zonder Entra-join te melden ($failedFirst)"
+        [System.IO.File]::WriteAllText((Join-Path $root 'state\first-boot.json'), '{"result":"success"}', $script:Utf8)
+        $noScript = & $run $root 1
+        Assert-True -Condition ($noScript -match '(?m)^rise\.firstboot=success' -and $noScript -match '(?m)^rise\.aadjoined=YES' -and $noScript -match '(?m)^rise\.error=RegisterHostMissing' -and $noScript -notmatch 'tokentokentoken') `
+            -Message "een geslaagde eerste start zonder register-host.ps1 geeft RegisterHostMissing, en het token staat niet in de uitvoer ($noScript)"
+        $noRise = & $run (Join-Path $root 'bestaat-niet') 0
+        Assert-True -Condition ($noRise -match '(?m)^rise\.error=NoRiseImage') -Message 'zonder C:\RISE is dit geen RISE-image'
+    }
+    finally {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-RiseTest -Name 'AVD: de gebeurtenissen van Code Integrity komen in stukken van de VM, worden gecontroleerd en door de tool van het image omgezet' -Action {
+    $evidence = New-CiFakeEvidence
+    Assert-True -Condition ($evidence.Chunks.Count -ge 2) -Message 'de proefdata heeft meer dan een stuk'
+    $run = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall image -CollectCiSigners -Scenario @{ CiEvidence = $evidence }
+    $state = $run.State
+    $fake = $global:AVD_FAKE
+    Assert-True -Condition $state.Passed -Message "de keten slaagt ($($state.Verdict))"
+    $ci = $state.CiSigners
+    Assert-True -Condition ($null -ne $ci -and $ci.Status -eq 'ok' -and $ci.Chunks -eq $evidence.Chunks.Count -and $ci.Header.Sha256 -eq $evidence.Sha256) `
+        -Message "de gebeurtenissen kwamen binnen (toestand $($ci.Status): $(@($ci.Notes) -join ' '))"
+    $document = $ci.Json | ConvertFrom-Json
+    Assert-True -Condition (@($document.candidates).Count -ge 1 -and $document.tool -eq 'Get-AppControlAuditSigners') -Message 'de tool van het image maakte er kandidaat-ondertekenaars van'
+    Assert-Sequence -Commands @($fake.Events) -ExpectedInOrder @(
+        'ci-put:', 'ci-delete:', 'rc-put:', 'rc-delete:', 'token-delete', 'restart:', 'check-put:', 'drain:', 'session-list',
+        'ci-put:', 'ci-export:', 'ci-delete:', 'ci-chunk:', 'ci-chunk:'
+    ) -Message 'het logboek wordt eerst groter gezet, voor de registratie; de gebeurtenissen worden na de eindcontrole opgehaald'
+    $ciBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-ci' -and $_.Method -eq 'put' })
+    Assert-True -Condition ($ciBodies[0].Json -match 'wevtutil' -and $ciBodies[0].Json -match '67108864') -Message 'de eerste aanroep zet het logboek op 64 MB'
+    Assert-True -Condition ($ciBodies[1].Json -match 'rise-ci-avd\.xml' -and $ciBodies[1].Json -match 'RISE-EVIDENCE' -and $ciBodies[1].Json -match 'RiseEvidenceSource') `
+        -Message 'de export is het filter van de proef gevolgd door het script van het image'
+    Assert-True -Condition ($ciBodies[2].Json -match 'RiseChunkIndex = 0' -and $ciBodies[3].Json -match 'RiseChunkIndex = 1') -Message 'elk stuk heeft zijn eigen nummer'
+    Assert-Equal (2 + $evidence.Chunks.Count) $ciBodies.Count 'het logboek, de export en een aanroep per stuk'
+    Assert-Equal 1 @($fake.Events | Where-Object { $_ -like 'ci-export:*' }).Count 'een export, van een host'
+    Assert-True -Condition ($state.Phases.Contains('code-integrity')) -Message 'de duur van deze stap staat in de samenvatting'
+    $markdown = (Format-ProofAvdLines -Avd $state) -join "`n"
+    Assert-True -Condition ($markdown -match '### Code Integrity \(audit\): de AVD-onderdelen' -and $markdown -match '<details><summary>De JSON van de tool</summary>' -and $markdown -match 'kandidaat-ondertekenaar') `
+        -Message 'de samenvatting toont de lijst van de tool in een uitklapblok'
+    Assert-True -Condition ($markdown -notmatch '<Event |xmlns=|SystemTime') -Message 'geen ruwe XML in de samenvatting'
+}
+
+Invoke-RiseTest -Name 'AVD: een ontbrekende kopregel, te veel stukken, een kapot stuk of niets te melden wordt gemeld en is nooit fataal' -Action {
+    $evidence = New-CiFakeEvidence
+    $item = [pscustomobject]@{
+        VmName = 'riseproof-01'
+        Region = 'northeurope'
+        VmId = "/subscriptions/$script:Subscription/resourceGroups/rg-riseproof-test/providers/Microsoft.Compute/virtualMachines/riseproof-01"
+    }
+    $collect = {
+        param($Mode)
+        Reset-AvdFake
+        $global:AVD_FAKE.Scenario.CiMode = $Mode
+        $global:AVD_FAKE.Scenario.CiEvidence = $evidence
+        return (Invoke-ProofAvdCiEvidence `
+            -Item $item -SubscriptionId $script:Subscription -ProofDirectory $script:ProofDirectory `
+            -DeadlineUtc ([datetime]::UtcNow.AddMinutes(30)) -PollSeconds 0 -BudgetScale 0.002 -MaxChunks 5)
+    }
+    $noHeader = & $collect 'no-header'
+    Assert-True -Condition ($noHeader.Status -eq 'no-header' -and $noHeader.Notes.Count -eq 1 -and $noHeader.Selected.Source -eq '10') -Message 'zonder kopregel: een melding en de aantallen van het filter'
+    $empty = & $collect 'empty'
+    Assert-True -Condition ($empty.Status -eq 'empty' -and $empty.Chunks -eq 0 -and $empty.Json -eq '') -Message 'niets over AVD-onderdelen: leeg, zonder stukken'
+    $tooBig = & $collect 'too-big'
+    Assert-True -Condition ($tooBig.Status -eq 'too-large' -and $tooBig.Chunks -eq 30 -and $tooBig.Notes[0] -match '90000 tekens' -and @($global:AVD_FAKE.Events | Where-Object { $_ -like 'ci-chunk:*' }).Count -eq 0) `
+        -Message 'te groot: geen enkel stuk wordt opgehaald'
+    $retry = & $collect 'bad-chunk-once'
+    Assert-True -Condition ($retry.Status -eq 'ok' -and @($global:AVD_FAKE.Events | Where-Object { $_ -like 'ci-chunk:*:1' }).Count -eq 2) -Message 'een stuk van de verkeerde lengte wordt opnieuw gevraagd'
+    $lost = & $collect 'bad-chunk-always'
+    Assert-True -Condition ($lost.Status -eq 'chunk-lost' -and @($global:AVD_FAKE.Events | Where-Object { $_ -like 'ci-chunk:*:1' }).Count -eq 3 -and $lost.Json -eq '') `
+        -Message 'na drie pogingen geeft de stap het op, met een melding'
+    $tampered = $evidence.Clone()
+    $tampered.Sha256 = ('f' * 64)
+    Reset-AvdFake
+    $global:AVD_FAKE.Scenario.CiEvidence = $tampered
+    $invalid = Invoke-ProofAvdCiEvidence -Item $item -SubscriptionId $script:Subscription -ProofDirectory $script:ProofDirectory `
+        -DeadlineUtc ([datetime]::UtcNow.AddMinutes(30)) -PollSeconds 0 -BudgetScale 0.002 -MaxChunks 5
+    Assert-True -Condition ($invalid.Status -eq 'invalid' -and $invalid.Notes[0] -match 'controlesom') -Message 'een verkeerde controlesom wordt niet uitgepakt'
+    $missingTool = $null
+    Reset-AvdFake
+    $global:AVD_FAKE.Scenario.CiEvidence = $evidence
+    $missingTool = Invoke-ProofAvdCiEvidence -Item $item -SubscriptionId $script:Subscription -ProofDirectory $script:ProofDirectory `
+        -DeadlineUtc ([datetime]::UtcNow.AddMinutes(30)) -PollSeconds 0 -BudgetScale 0.002 -MaxChunks 5 -ToolPath (Join-Path $script:Repository 'bestaat-niet.ps1')
+    Assert-True -Condition ($missingTool.Status -eq 'missing' -and @($global:AVD_FAKE.Events).Count -eq 0) -Message 'een ontbrekende tool: een melding, en er wordt niets in de VM gedaan'
+
+    # A problem in this step never fails the proof: the whole run still passes.
+    $run = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall image -CollectCiSigners -Scenario @{ CiMode = 'no-header'; CiEvidence = $evidence; CiLogFails = @('riseproof-02', 'riseproof-03') }
+    Assert-True -Condition ($run.State.Passed -and $run.State.CiSigners.Status -eq 'no-header') -Message 'de run slaagt, ook als de gebeurtenissen niet te halen zijn'
+    Assert-True -Condition (@($run.State.Notes | Where-Object { $_ -like 'De grootte van het logboek*' }).Count -eq 1) -Message 'het niet kunnen vergroten van het logboek staat als melding in de uitkomst'
+}
+
+Invoke-RiseTest -Name 'AVD: de workflow en het script hebben de invoer agent_install en ci_signers en keuren een onmogelijke combinatie af vóór de goedkeuring' -Action {
+    $text = [System.IO.File]::ReadAllText((Join-Path $script:Repository '.github\workflows\proof-vm-creation.yml'))
+    Assert-True -Condition ($text -match '(?s)\n      agent_install:\s*\r?\n.*?\n        default: auto\s*\r?\n        type: choice\s*\r?\n        options:\s*\r?\n          - auto\s*\r?\n          - image\s*\r?\n          - script') `
+        -Message 'agent_install is een keuze met auto, image en script en staat standaard op auto'
+    Assert-True -Condition ($text -match '(?s)\n      ci_signers:\s*\r?\n.*?\n        default: false\s*\r?\n        type: boolean') -Message 'ci_signers staat standaard uit'
+    Assert-True -Condition ($text -match '-AgentInstall \$env:RISE_PROOF_AGENT_INSTALL' -and $text -match '-CiSigners:\(\[bool\]::Parse\(\$env:RISE_PROOF_CI_SIGNERS\)\)') `
+        -Message 'de invoer gaat via omgevingsvariabelen naar het script'
+    Assert-True -Condition ($text -match '(?s)\n  check:.*agent_install image vraagt een gallery-image.*ci_signers hoort bij avd.*\n  vm-creation:') -Message 'beide worden gecontroleerd in de job vóór de goedkeuring'
+    $proofScript = [System.IO.File]::ReadAllText((Join-Path $script:ProofDirectory 'Invoke-VmCreationProof.ps1'))
+    Assert-True -Condition ($proofScript -match "\[ValidateSet\('auto', 'image', 'script'\)\]" -and $proofScript -match 'AgentInstall image vraagt een gallery-image' -and $proofScript -match 'CiSigners hoort bij de AVD-fase') `
+        -Message 'het script weigert image zonder RISE-profiel en CiSigners zonder AVD'
 }
 
 Get-TestCounts | ConvertTo-Json -Compress

@@ -922,6 +922,15 @@ function Format-ProofAvdLines {
                 "NIET toegepast bij $($problems.Count) van de $($hosts.Count) hosts. De uitkomst van deze run zegt dan niets over een dichte firewall."
             }))
     }
+    $installVia = [string] (Get-ProofValue -InputObject $Avd -Name 'AgentInstall' -Default 'script')
+    $lines.Add(
+        $(if ($installVia -eq 'image') {
+            '- Agent en boot loader: geinstalleerd door C:\RISE\bin\register-host.ps1 van het image, met installatiebestanden die de proef zelf ophaalt en op de handtekening van Microsoft controleert (de vendor-map van het image is nog leeg). ' +
+            'Dat script wacht niet op de eerste start maar weigert zonder; het Run Command wacht erop. De kolommen Agent en Boot loader tonen de exitcode van dat ene script.'
+        }
+        else {
+            '- Agent en boot loader: geinstalleerd door het eigen script van de proef (guest\Install-AvdAgent.ps1), dat de installatiebestanden ophaalt en op de handtekening van Microsoft controleert.'
+        }))
     $phases = Get-ProofValue -InputObject $Avd -Name 'Phases'
     if ($null -ne $phases -and @($phases.Keys).Count -gt 0) {
         $parts = foreach ($key in @($phases.Keys)) {
@@ -1148,6 +1157,9 @@ function Format-ProofAvdLines {
         }
         $lines.Add('')
     }
+    foreach ($ciLine in @(Format-ProofAvdCiLines -Ci (Get-ProofValue -InputObject $Avd -Name 'CiSigners'))) {
+        $lines.Add($ciLine)
+    }
     $devices = @(Get-ProofValue -InputObject $Avd -Name 'LeftBehindDevices' -Default @())
     $possible = @(Get-ProofValue -InputObject $Avd -Name 'PossibleDevices' -Default @())
     if ($devices.Count -gt 0 -or $possible.Count -gt 0) {
@@ -1171,6 +1183,85 @@ function Format-ProofAvdLines {
         $lines.Add("- $note")
     }
     if (@(Get-ProofValue -InputObject $Avd -Name 'Notes' -Default @()).Count -gt 0) {
+        $lines.Add('')
+    }
+    return @($lines)
+}
+
+function Format-ProofAvdCiLines {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Ci
+    )
+
+    # The audit events of App Control about the AVD components, for the owner of the allow list of the image. What is
+    # shown is the JSON of image/tools/Get-AppControlAuditSigners.ps1 (publishers, certificate authorities, TBS hashes,
+    # file names and versions; no path of the VM that is not under an AVD folder, no computer name, no raw XML).
+    if ($null -eq $Ci) {
+        return @()
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $status = [string] (Get-ProofValue -InputObject $Ci -Name 'Status' -Default 'not-run')
+    $header = Get-ProofValue -InputObject $Ci -Name 'Header'
+    $selected = Get-ProofValue -InputObject $Ci -Name 'Selected'
+    $lines.Add('### Code Integrity (audit): de AVD-onderdelen')
+    $lines.Add('')
+    $seen = ''
+    if ($null -ne $selected) {
+        $seen = "De VM las $(Get-ProofValue -InputObject $selected -Name 'Source' -Default '?') gebeurtenissen 3076, 3077 en 3089 van Code Integrity; " +
+            "$(Get-ProofValue -InputObject $selected -Name 'Matched' -Default '?') daarvan hoorden bij een bestand in een map van de AVD-agent (\Microsoft RDInfra\ of \DeployAgent\). "
+    }
+    switch ($status) {
+        'ok' {
+            $chunks = [int] (Get-ProofValue -InputObject $Ci -Name 'Chunks' -Default 0)
+            $lines.Add(
+                $seen + "Van een host zijn $(Get-ProofValue -InputObject $header -Name 'Kept' -Default '?') gebeurtenissen opgehaald " +
+                "(na groeperen en ontdubbelen: $(Get-ProofValue -InputObject $header -Name 'Unique' -Default '?') groepen; $chunks stuk(ken) van hoogstens 3000 tekens; lengte en SHA-256 gecontroleerd) " +
+                'en door image/tools/Get-AppControlAuditSigners.ps1 omgezet in kandidaat-ondertekenaars. Een mens kiest wat in platform-signers.json komt.')
+        }
+        'empty' {
+            $lines.Add(
+                $seen + 'Geen enkele gebeurtenis ging over een AVD-onderdeel. Of de toegestane lijst liet die onderdelen al toe, ' +
+                'of de gebeurtenissen staan niet in het logboek (het logboek was te klein, of de lijst staat niet in auditmodus).')
+        }
+        default {
+            $lines.Add($seen + "De gebeurtenissen zijn niet (helemaal) opgehaald (toestand: $status).")
+        }
+    }
+    $lines.Add('')
+    foreach ($note in @(Get-ProofValue -InputObject $Ci -Name 'Notes' -Default @())) {
+        $lines.Add("- $note")
+    }
+    if (@(Get-ProofValue -InputObject $Ci -Name 'Notes' -Default @()).Count -gt 0) {
+        $lines.Add('')
+    }
+    $json = [string] (Get-ProofValue -InputObject $Ci -Name 'Json' -Default '')
+    if ($json) {
+        $pretty = $json
+        try {
+            $document = $json | ConvertFrom-Json
+            $candidates = @($document.candidates | Where-Object { $null -ne $_ })
+            $unsigned = @($document.unsigned | Where-Object { $null -ne $_ })
+            $lines.Add("De tool vond $($candidates.Count) kandidaat-ondertekenaar(s) en $($unsigned.Count) bestand(en) zonder bruikbare handtekening.")
+            $lines.Add('')
+            $pretty = ($document | ConvertTo-Json -Depth 50)
+        }
+        catch {
+            $pretty = $json
+        }
+        if ($pretty.Length -gt 400000) {
+            $pretty = $pretty.Substring(0, 400000)
+            $lines.Add('De lijst is ingekort op 400000 tekens.')
+            $lines.Add('')
+        }
+        $lines.Add('<details><summary>De JSON van de tool</summary>')
+        $lines.Add('')
+        $lines.Add('```json')
+        $lines.Add($pretty)
+        $lines.Add('```')
+        $lines.Add('')
+        $lines.Add('</details>')
         $lines.Add('')
     }
     return @($lines)
@@ -2539,6 +2630,7 @@ Export-ModuleMember -Function @(
     'ConvertTo-ProofImageReference',
     'ConvertTo-ProofTagArguments',
     'Format-ProofAvdLines',
+    'Format-ProofAvdCiLines',
     'Format-ProofSummary',
     'Get-ProofAllowedLocations',
     'Get-ProofAvdApiVersion',
