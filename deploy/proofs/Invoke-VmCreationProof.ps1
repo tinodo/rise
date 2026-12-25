@@ -69,6 +69,16 @@ a profile; without one it ends with profile-missing and nothing is applied. With
 proof passes only when the first start succeeded and the firewall blocks outbound by default. Without
 this switch a gallery image runs without a lockdown: a measurement of the open image.
 
+.PARAMETER AgentInstall
+Who installs the AVD agent on the session hosts. script: the proof, with its own script (any image). image: the script
+of a RISE image, C:\RISE\bin\register-host.ps1, started by a Run Command that waits for the first start of the image
+(only with a gallery image and a profile). auto (the default): image for a gallery image with a profile, script otherwise.
+
+.PARAMETER CiSigners
+With AVD on a RISE image that runs the allow list of App Control in audit mode: also fetch the audit events about the
+AVD components from one host and let image/tools/Get-AppControlAuditSigners.ps1 turn them into candidate signers for the
+allow list of the image. The result is a part of the summary; a problem here is a note, never a reason to fail.
+
 .PARAMETER CleanupOnly
 Deletes the groups of this run and the expired groups of earlier proofs, and nothing else. A group
 with AVD objects is taken down in order first (token, workspace, application group, host pool).
@@ -103,6 +113,13 @@ param(
 
     [Parameter(ParameterSetName = 'Run')]
     [switch] $RiseProfile,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidateSet('auto', 'image', 'script')]
+    [string] $AgentInstall = 'auto',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch] $CiSigners,
 
     [Parameter(Mandatory, ParameterSetName = 'Cleanup')]
     [switch] $CleanupOnly
@@ -211,6 +228,17 @@ $userData = ''
 if ($RiseProfile -and $Image -like 'gallery:*') {
     $riseProfileId = 'avd-proof'
     $userData = New-ProofRiseProfileUserData -ProfileId $riseProfileId
+}
+# Who installs the AVD agent: the script of the image needs a RISE image that has run its first start with a profile.
+$agentInstallMode = $AgentInstall
+if ($AgentInstall -eq 'auto') {
+    $agentInstallMode = if ($riseProfileId) { 'image' } else { 'script' }
+}
+if ($Avd -and $agentInstallMode -eq 'image' -and -not $riseProfileId) {
+    throw 'AgentInstall image vraagt een gallery-image van RISE met een profiel (RiseProfile): zonder profiel doet de eerste start van het image niets en weigert register-host.ps1.'
+}
+if ($CiSigners -and -not $Avd) {
+    throw 'CiSigners hoort bij de AVD-fase: zet ook Avd aan.'
 }
 # P-13 tests the policy on locations, not the image: it always uses a Marketplace image,
 # so that a gallery image that is not replicated to the region cannot hide the policy.
@@ -457,7 +485,9 @@ try {
             -ProofDirectory $PSScriptRoot `
             -DeadlineUtc $deadlineUtc `
             -GroupsToDelete $groupsToDelete `
-            -RiseProfileId $riseProfileId
+            -RiseProfileId $riseProfileId `
+            -AgentInstall $agentInstallMode `
+            -CollectCiSigners:$CiSigners
         $state.Avd = $avdOutcome
         $avdPassed = [bool] $avdOutcome.Passed
         Write-ProofLog $avdOutcome.Verdict

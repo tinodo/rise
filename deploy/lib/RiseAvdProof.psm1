@@ -17,6 +17,16 @@ $script:ComputeApiVersion = '2024-07-01'
 $script:ExtensionName = 'AADLoginForWindows'
 $script:RunCommandName = 'rise-avd-agent'
 $script:CheckRunCommandName = 'rise-avd-check'
+$script:CiRunCommandName = 'rise-avd-ci'
+# The Code Integrity log is 1 MB and circular by default: the events about the AVD components, which come after the
+# first start, would push out older ones. One line with a native command and cmdlets, so that it also runs in
+# Constrained Language Mode. The size is the one that the image asks for (64 MB).
+$script:CiLogScript = @'
+$null = & (Join-Path $env:SystemRoot 'System32\wevtutil.exe') sl 'Microsoft-Windows-CodeIntegrity/Operational' '/ms:67108864' 2>&1
+if ($LASTEXITCODE -eq 0) { Write-Output 'rise.cilog=on' } else { Write-Output 'rise.cilog=failed' }
+'@
+$script:CiChunkChars = 3000
+$script:CiMaxXmlChars = 64000000
 # Upper bound of what a NAT gateway and a Standard public IP cost together per hour: the list price
 # of a NAT gateway is about 0.045 USD and of the address 0.005 USD. The data volume is negligible.
 $script:EgressUsdPerHourPerRegion = [decimal] 0.06
@@ -78,6 +88,8 @@ function New-ProofAvdState {
         Inventory = $null
         EgressStartedUtc = $null
         RiseProfileId = ''
+        AgentInstall = 'script'
+        CiSigners = $null
         Notes = [System.Collections.Generic.List[string]]::new()
     }
 }
@@ -890,6 +902,336 @@ function Get-ProofAvdVmView {
     return ("VM: $($codes -join ', '); VM-agent: $agentStatus $agentVersion").Trim()
 }
 
+function Invoke-ProofAvdVmScript {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Item,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [Parameter(Mandatory)]
+        [string] $ScriptText,
+
+        [Parameter(Mandatory)]
+        [double] $TimeoutMinutes,
+
+        [Parameter(Mandatory)]
+        [datetime] $DeadlineUtc,
+
+        [ValidateRange(0, 300)]
+        [int] $PollSeconds = 20,
+
+        [ValidateRange(30, 3600)]
+        [int] $ScriptTimeoutSeconds = 300
+    )
+
+    # One managed Run Command on one VM, without a secret: submitted, read until it ends, deleted again. The answer is
+    # the state and the raw output; the caller uses only what it can check (a header, a chunk of exactly the expected length).
+    $resource = "$($Item.VmId)/runCommands/$Name"
+    $put = Invoke-ProofAvdRest `
+        -Method put -ResourceId $resource -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+        -Body @{
+            location = $Item.Region
+            properties = @{
+                source = @{ script = $ScriptText }
+                asyncExecution = $true
+                timeoutInSeconds = $ScriptTimeoutSeconds
+            }
+        } `
+        -RetrySeconds $PollSeconds
+    if (-not $put.Success) {
+        return [pscustomobject]@{ State = 'niet gestart'; Output = '' }
+    }
+    $answer = @{ State = 'tijdslimiet'; Output = '' }
+    [void] (Wait-ProofAvdCondition `
+        -TimeoutMinutes $TimeoutMinutes -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
+        -Condition {
+            $get = Invoke-ProofAvdRest `
+                -Method get -ResourceId $resource -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+                -QueryParameters @('$expand=instanceView') -Attempts 1
+            if (-not $get.Success) {
+                return $false
+            }
+            $view = Get-ProofValue -InputObject (
+                Get-ProofValue -InputObject $get.Data -Name 'properties') -Name 'instanceView'
+            $execution = [string] (Get-ProofValue -InputObject $view -Name 'executionState' -Default '')
+            if ($execution -notin @('Succeeded', 'Failed', 'TimedOut', 'Canceled')) {
+                return $false
+            }
+            $answer.State = $execution
+            $answer.Output = [string] (Get-ProofValue -InputObject $view -Name 'output' -Default '')
+            return $true
+        })
+    [void] (Invoke-ProofAvdRest `
+        -Method delete -ResourceId $resource -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+        -Attempts 2 -RetrySeconds $PollSeconds)
+    return [pscustomobject]@{ State = [string] $answer.State; Output = [string] $answer.Output }
+}
+
+function ConvertFrom-ProofAvdEvidenceHeader {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output
+    )
+
+    # The one header line of Export-CodeIntegrityEvents.ps1 of the image: RISE-EVIDENCE read=.. groups=.. unique=..
+    # kept=.. truncated=0|1 length=.. sha256=<64 hex>. Anything else is no header.
+    $line = @(([string] $Output) -split "`r?`n" | Where-Object { $_ -match '^\s*RISE-EVIDENCE\s' }) | Select-Object -First 1
+    if ($null -eq $line) {
+        return $null
+    }
+    $fields = @{}
+    foreach ($pair in ($line.Trim() -split '\s+')) {
+        if ($pair -match '^([a-z0-9]+)=(.*)$') {
+            $fields[$Matches[1]] = $Matches[2]
+        }
+    }
+    $numbers = @{}
+    foreach ($name in 'read', 'groups', 'unique', 'kept', 'length') {
+        $value = 0
+        if (-not $fields.ContainsKey($name) -or -not [int]::TryParse($fields[$name], [ref] $value) -or $value -lt 0) {
+            return $null
+        }
+        $numbers[$name] = $value
+    }
+    if (-not $fields.ContainsKey('sha256') -or $fields['sha256'] -notmatch '^[0-9a-f]{64}$' -or
+        -not $fields.ContainsKey('truncated') -or $fields['truncated'] -notin '0', '1') {
+        return $null
+    }
+    return [pscustomobject]@{
+        Read = $numbers['read']
+        Groups = $numbers['groups']
+        Unique = $numbers['unique']
+        Kept = $numbers['kept']
+        Truncated = ($fields['truncated'] -eq '1')
+        Length = $numbers['length']
+        Sha256 = $fields['sha256']
+    }
+}
+
+function Get-ProofAvdEvidenceChunk {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output,
+
+        [Parameter(Mandatory)]
+        [int] $ExpectedLength
+    )
+
+    # A chunk is one line of base64 text of exactly the length that the header implies; the lines around it that
+    # Run Command adds are never one. Anything else is no chunk.
+    foreach ($line in @(([string] $Output) -split "`r?`n")) {
+        $text = $line.Trim()
+        if ($text.Length -eq $ExpectedLength -and $text -match '^[A-Za-z0-9+/=]+$') {
+            return $text
+        }
+    }
+    return $null
+}
+
+function ConvertFrom-ProofAvdEvidencePayload {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Base64,
+
+        [Parameter(Mandatory)]
+        [string] $ExpectedSha256,
+
+        [Parameter(Mandatory)]
+        [int] $ExpectedLength
+    )
+
+    # Checks length and checksum of the joined chunks and unpacks them (gzip, bounded).
+    if ($Base64.Length -ne $ExpectedLength) {
+        throw "De lengte van de gebeurtenissen ($($Base64.Length)) is niet de lengte die de VM meldde ($ExpectedLength)."
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($Base64))
+    }
+    finally {
+        $sha.Dispose()
+    }
+    if ([System.BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant() -ne $ExpectedSha256.ToLowerInvariant()) {
+        throw 'De controlesom van de gebeurtenissen klopt niet: een stuk is verloren gegaan of veranderd.'
+    }
+    try {
+        $compressed = [System.Convert]::FromBase64String($Base64)
+    }
+    catch {
+        throw 'De gebeurtenissen zijn geen geldige base64.'
+    }
+    $source = [System.IO.MemoryStream]::new($compressed)
+    $gzip = [System.IO.Compression.GZipStream]::new($source, [System.IO.Compression.CompressionMode]::Decompress)
+    $reader = [System.IO.StreamReader]::new($gzip, [System.Text.UTF8Encoding]::new($false))
+    $builder = [System.Text.StringBuilder]::new()
+    $buffer = [char[]]::new(65536)
+    try {
+        while (($count = $reader.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            [void] $builder.Append($buffer, 0, $count)
+            if ($builder.Length -gt $script:CiMaxXmlChars) {
+                throw 'De uitgepakte gebeurtenissen zijn groter dan de grens van 64 miljoen tekens.'
+            }
+        }
+    }
+    catch [System.IO.InvalidDataException] {
+        throw 'De gebeurtenissen zijn geen geldige gzip.'
+    }
+    finally {
+        $reader.Dispose()
+    }
+    return $builder.ToString()
+}
+
+function Invoke-ProofAvdCiEvidence {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Item,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [Parameter(Mandatory)]
+        [string] $ProofDirectory,
+
+        [Parameter(Mandatory)]
+        [datetime] $DeadlineUtc,
+
+        [ValidateRange(0, 300)]
+        [int] $PollSeconds = 20,
+
+        [ValidateRange(0.0001, 1)]
+        [double] $BudgetScale = 1,
+
+        [ValidateRange(1, 60)]
+        [int] $MaxChunks = 12,
+
+        [string] $ToolPath = '',
+
+        [string] $SignersFile = ''
+    )
+
+    # The audit events of App Control (Code Integrity) about the AVD components of one registered host, for the owner of
+    # the allow list of the image: the events 3076, 3077 and 3089 about files under \Microsoft RDInfra\ and \DeployAgent\.
+    # The VM selects them (guest\Select-AvdCiEvents.ps1) and the export script of the image groups, compresses and
+    # summarises them (image\build\runcommand\Export-CodeIntegrityEvents.ps1); the pipeline fetches the result in chunks of
+    # at most 3000 characters (Run Command returns at most 4 KB), checks length and SHA-256, unpacks it on the runner and lets
+    # image\tools\Get-AppControlAuditSigners.ps1 (PowerShell 7) turn it into candidate signers. Never a reason to fail the
+    # proof: what goes wrong becomes a note.
+    $result = [pscustomobject]@{
+        Status = 'not-run'
+        Notes = [System.Collections.Generic.List[string]]::new()
+        Header = $null
+        Selected = $null
+        Chunks = 0
+        Json = ''
+    }
+    $repository = [System.IO.Path]::GetFullPath((Join-Path $ProofDirectory '..\..'))
+    $exportFile = Join-Path $repository 'image\build\runcommand\Export-CodeIntegrityEvents.ps1'
+    $chunkFile = Join-Path $repository 'image\build\runcommand\Read-EvidenceChunk.ps1'
+    if (-not $ToolPath) {
+        $ToolPath = Join-Path $repository 'image\tools\Get-AppControlAuditSigners.ps1'
+    }
+    if (-not $SignersFile) {
+        $SignersFile = Join-Path $repository 'image\policy\appcontrol\platform-signers.json'
+    }
+    foreach ($needed in @($exportFile, $chunkFile, $ToolPath)) {
+        if (-not (Test-Path -LiteralPath $needed -PathType Leaf)) {
+            $result.Status = 'missing'
+            $result.Notes.Add("Het bestand $(Split-Path -Leaf $needed) ontbreekt in deze versie van de repository: de gebeurtenissen van Code Integrity zijn niet opgehaald.")
+            return $result
+        }
+    }
+
+    $selectText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Select-AvdCiEvents.ps1'))
+    $export = Invoke-ProofAvdVmScript `
+        -Item $Item -SubscriptionId $SubscriptionId -Name $script:CiRunCommandName `
+        -ScriptText ($selectText + [System.IO.File]::ReadAllText($exportFile)) `
+        -TimeoutMinutes (8 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -ScriptTimeoutSeconds 600
+    $selected = ConvertFrom-ProofAvdFacts -Output $export.Output
+    $result.Selected = [pscustomobject]@{
+        Source = $(if ($selected.ContainsKey('cisource')) { $selected['cisource'] } else { '?' })
+        Matched = $(if ($selected.ContainsKey('cimatched')) { $selected['cimatched'] } else { '?' })
+    }
+    $header = ConvertFrom-ProofAvdEvidenceHeader -Output $export.Output
+    if ($null -eq $header) {
+        $result.Status = 'no-header'
+        $result.Notes.Add("De VM gaf geen kopregel van de gebeurtenissen terug (toestand van het Run Command: $($export.State)).")
+        return $result
+    }
+    $result.Header = $header
+    if ($header.Length -eq 0) {
+        $result.Status = 'empty'
+        return $result
+    }
+    $chunkCount = [int] [math]::Ceiling($header.Length / [double] $script:CiChunkChars)
+    $result.Chunks = $chunkCount
+    if ($chunkCount -gt $MaxChunks) {
+        $result.Status = 'too-large'
+        $result.Notes.Add("De gebeurtenissen zijn $($header.Length) tekens lang: $chunkCount stukken van $($script:CiChunkChars) tekens, meer dan de grens van $MaxChunks. Alleen de aantallen zijn opgehaald.")
+        return $result
+    }
+
+    $chunkScript = [System.IO.File]::ReadAllText($chunkFile)
+    $parts = [System.Collections.Generic.List[string]]::new()
+    for ($index = 0; $index -lt $chunkCount; $index++) {
+        $expected = if ($index -lt $chunkCount - 1) { $script:CiChunkChars } else { $header.Length - ($index * $script:CiChunkChars) }
+        $chunk = $null
+        for ($attempt = 1; $attempt -le 3 -and $null -eq $chunk -and [datetime]::UtcNow -lt $DeadlineUtc; $attempt++) {
+            $answer = Invoke-ProofAvdVmScript `
+                -Item $Item -SubscriptionId $SubscriptionId -Name $script:CiRunCommandName `
+                -ScriptText ("`$RiseChunkIndex = $index`n" + $chunkScript) `
+                -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -ScriptTimeoutSeconds 120
+            $chunk = Get-ProofAvdEvidenceChunk -Output $answer.Output -ExpectedLength $expected
+        }
+        if ($null -eq $chunk) {
+            $result.Status = 'chunk-lost'
+            $result.Notes.Add("Stuk $($index + 1) van $chunkCount van de gebeurtenissen is niet binnengekomen.")
+            return $result
+        }
+        $parts.Add($chunk)
+    }
+    try {
+        $xml = ConvertFrom-ProofAvdEvidencePayload -Base64 ($parts -join '') -ExpectedSha256 $header.Sha256 -ExpectedLength $header.Length
+    }
+    catch {
+        $result.Status = 'invalid'
+        $result.Notes.Add((Protect-RiseText -Text $_.Exception.Message))
+        return $result
+    }
+
+    $folder = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-ci-' + [guid]::NewGuid().ToString('N'))
+    [void] [System.IO.Directory]::CreateDirectory($folder)
+    try {
+        $eventsFile = Join-Path $folder 'events.xml'
+        [System.IO.File]::WriteAllText($eventsFile, $xml, [System.Text.UTF8Encoding]::new($false))
+        $arguments = @{ Path = $eventsFile; Compress = $true }
+        if (Test-Path -LiteralPath $SignersFile -PathType Leaf) {
+            $arguments['ExistingSigners'] = $SignersFile
+        }
+        $output = @(& $ToolPath @arguments)
+        $result.Json = (($output | ForEach-Object { [string] $_ }) -join "`n")
+        $result.Status = 'ok'
+    }
+    catch {
+        $result.Status = 'tool-failed'
+        $result.Notes.Add("De tool Get-AppControlAuditSigners.ps1 mislukte ($($_.Exception.GetType().Name)); de tekst van de fout wordt niet getoond.")
+    }
+    finally {
+        Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return $result
+}
+
 function Invoke-ProofAvd {
     [CmdletBinding()]
     param(
@@ -938,13 +1280,30 @@ function Invoke-ProofAvd {
         [double] $BudgetScale = 1,
 
         [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$')]
-        [string] $RiseProfileId = ''
+        [string] $RiseProfileId = '',
+
+        # script: the proof installs the agent with its own script (any image). image: the proof lets
+        # C:\RISE\bin\register-host.ps1 of a RISE image do it, as the engine will.
+        [ValidateSet('script', 'image')]
+        [string] $AgentInstall = 'script',
+
+        # Also fetch the audit events of App Control about the AVD components from one host (needs a RISE image
+        # that runs the allow list in audit mode) and let the tool of the image turn them into candidate signers.
+        [switch] $CollectCiSigners,
+
+        [ValidateRange(1, 60)]
+        [int] $CiMaxChunks = 12,
+
+        [string] $CiToolPath = '',
+
+        [string] $CiSignersFile = ''
     )
 
     $api = Get-ProofAvdApiVersion
     $names = New-ProofAvdNames -RunTag $RunTag
     $state = New-ProofAvdState -Requested $HostCount -Region $AvdRegion -ApiVersion $api
     $state.RiseProfileId = $RiseProfileId
+    $state.AgentInstall = $AgentInstall
     $poolId = "/subscriptions/$SubscriptionId/resourceGroups/$($names.ResourceGroup)" +
         "/providers/Microsoft.DesktopVirtualization/hostPools/$($names.HostPool)"
     $hosts = [System.Collections.Generic.List[object]]::new()
@@ -979,6 +1338,8 @@ function Invoke-ProofAvd {
                 AadJoined = '-'
                 AgentExit = '-'
                 BootLoaderExit = '-'
+                RegisterExit = '-'
+                InstallVia = ''
                 AuditSet = '-'
                 Registered = $false
                 RegisteredSeconds = $null
@@ -1171,12 +1532,18 @@ function Invoke-ProofAvd {
         }
         $state.Phases['extensie'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
 
-        # 5. The agent: one managed Run Command per VM; the token is a protected parameter.
+        # 5. The agent: one managed Run Command per VM; the token is a protected parameter. With -AgentInstall image
+        # the Run Command waits for the first start of the image and lets register-host.ps1 of the image do the work.
         $phaseStart = [datetime]::UtcNow
         # ReadAllText, not Get-Content: Get-Content decorates the string with provider properties
         # and ConvertTo-Json then walks the whole drive object (very slow, and it runs out of memory).
-        $guestScript = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Install-AvdAgent.ps1'))
+        $installFile = if ($AgentInstall -eq 'image') { 'Register-ViaImage.ps1' } else { 'Install-AvdAgent.ps1' }
+        $guestScript = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory "guest\$installFile"))
         $guestCheckScript = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Get-AvdGuestCheck.ps1'))
+        Write-ProofAvdLog ("AVD: de agent wordt geinstalleerd {0}." -f $(if ($AgentInstall -eq 'image') { 'door register-host.ps1 van het image' } else { 'door het script van de proef' }))
+        foreach ($item in $hosts) {
+            $item.InstallVia = $AgentInstall
+        }
         $removeRunCommand = {
             param($Item)
             $delete = Invoke-ProofAvdRest `
@@ -1186,6 +1553,25 @@ function Invoke-ProofAvd {
             $Item.RunCommand = if ($delete.Success -or $delete.NotFound) { 'deleted' } else { 'delete-failed' }
         }
         [void] (Stop-ProofAvdHostsAtDeadline -Hosts @($hosts) -Stages @('extension-done') -DeadlineUtc $DeadlineUtc -What 'agent')
+        # The events about the AVD components come after the registration: the log of Code Integrity must be big
+        # enough by then (it is 1 MB and circular by default), so on the host that the events are read from it is set now.
+        $ciHostName = ''
+        if ($CollectCiSigners) {
+            $ciHost = @($hosts | Where-Object { $_.Stage -eq 'extension-done' })[0]
+            if ($null -eq $ciHost) {
+                $state.Notes.Add('Er was geen host om de gebeurtenissen van Code Integrity van op te halen.')
+            }
+            else {
+                $ciHostName = $ciHost.VmName
+                $logAnswer = Invoke-ProofAvdVmScript `
+                    -Item $ciHost -SubscriptionId $SubscriptionId -Name $script:CiRunCommandName -ScriptText $script:CiLogScript `
+                    -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -ScriptTimeoutSeconds 120
+                $logFacts = ConvertFrom-ProofAvdFacts -Output $logAnswer.Output
+                if (-not ($logFacts.ContainsKey('cilog') -and $logFacts['cilog'] -eq 'on')) {
+                    $state.Notes.Add('De grootte van het logboek van Code Integrity zetten mislukte op de host waarvan de gebeurtenissen worden opgehaald: het logboek is dan 1 MB en cirkelvormig, zodat oudere gebeurtenissen kunnen ontbreken.')
+                }
+            }
+        }
         foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'extension-done' })) {
             $put = Invoke-ProofAvdRest `
                 -Method put -ResourceId "$($item.VmId)/runCommands/$script:RunCommandName" `
@@ -1231,11 +1617,17 @@ function Invoke-ProofAvd {
                         @('aadjoined', 'AadJoined'),
                         @('agentexit', 'AgentExit'),
                         @('bootloaderexit', 'BootLoaderExit'),
+                        @('regexit', 'RegisterExit'),
                         @('auditset', 'AuditSet')
                     )) {
                         if ($facts.ContainsKey($pair[0])) {
                             $item.($pair[1]) = $facts[$pair[0]]
                         }
+                    }
+                    if ($AgentInstall -eq 'image' -and $facts.ContainsKey('regexit')) {
+                        # One script installs both: the columns of the table show the exit code of that script.
+                        $item.AgentExit = $facts['regexit']
+                        $item.BootLoaderExit = $facts['regexit']
                     }
                     $item.ScriptDoneUtc = [datetime]::UtcNow
                     if ($execution -eq 'Succeeded' -and $facts['result'] -eq 'ok' -and $item.AadJoined -eq 'YES') {
@@ -1244,6 +1636,9 @@ function Invoke-ProofAvd {
                     }
                     else {
                         $reason = if ($facts.ContainsKey('error')) { $facts['error'] } else { $execution }
+                        if ($facts.ContainsKey('reason') -and $facts['reason'] -ne 'none') {
+                            $reason += " ($($facts['reason']))"
+                        }
                         $item.Failure = "agent: $reason"
                         $item.Stage = 'failed'
                     }
@@ -1547,6 +1942,28 @@ function Invoke-ProofAvd {
         $state.Inventory = $inventory
         $state.Phases['eindcontrole'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
 
+        # 10b. The audit events of App Control about the AVD components, from the host whose log was made bigger.
+        # Meant for the owner of the allow list of the image; never a reason to fail the proof: a problem is a note.
+        if ($CollectCiSigners -and $ciHostName) {
+            $ciItem = @($hosts | Where-Object { $_.VmName -eq $ciHostName -and $_.Stage -ne 'new' })[0]
+            if ($null -eq $ciItem -or [datetime]::UtcNow -ge $DeadlineUtc) {
+                $state.Notes.Add('De gebeurtenissen van Code Integrity zijn niet opgehaald: de host kwam niet zo ver, of de tijd van de hele proef was op.')
+            }
+            else {
+                $phaseStart = [datetime]::UtcNow
+                try {
+                    $state.CiSigners = Invoke-ProofAvdCiEvidence `
+                        -Item $ciItem -SubscriptionId $SubscriptionId -ProofDirectory $ProofDirectory -DeadlineUtc $DeadlineUtc `
+                        -PollSeconds $PollSeconds -BudgetScale $BudgetScale -MaxChunks $CiMaxChunks `
+                        -ToolPath $CiToolPath -SignersFile $CiSignersFile
+                }
+                catch {
+                    $state.Notes.Add('De gebeurtenissen van Code Integrity zijn niet opgehaald: ' + (Protect-RiseText -Text $_.Exception.Message))
+                }
+                $state.Phases['code-integrity'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+            }
+        }
+
         # With a profile in the user data of the VM the lockdown of the image must have applied. A run that
         # did not apply it does not pass, whatever the AVD chain did: it would say nothing about a closed firewall.
         $lockdownOk = $true
@@ -1620,6 +2037,11 @@ Export-ModuleMember -Function @(
     'Get-ProofAvdLockdownProblem',
     'Get-ProofAvdProviderLocations',
     'Invoke-ProofAvd',
+    'Invoke-ProofAvdVmScript',
+    'Invoke-ProofAvdCiEvidence',
+    'ConvertFrom-ProofAvdEvidenceHeader',
+    'Get-ProofAvdEvidenceChunk',
+    'ConvertFrom-ProofAvdEvidencePayload',
     'New-ProofAvdNames',
     'New-ProofAvdState',
     'Select-ProofAvdHosts',

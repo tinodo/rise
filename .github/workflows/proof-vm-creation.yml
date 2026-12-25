@@ -67,6 +67,20 @@ on:
         required: true
         default: true
         type: boolean
+      agent_install:
+        description: 'Met avd: wie de AVD-agent installeert. script: de proef zelf, met een eigen script (elk image). image: het script C:\RISE\bin\register-host.ps1 van een RISE-image, via een Run Command dat op de eerste start wacht (alleen met een gallery-image en rise_profile). auto: image voor een gallery-image met profiel, anders script.'
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - image
+          - script
+      ci_signers:
+        description: 'Met avd op een RISE-image waarvan de toegestane lijst in auditmodus staat: haal de auditgebeurtenissen van App Control over de AVD-onderdelen van een host op en laat de tool van het image er kandidaat-ondertekenaars van maken, voor de toegestane lijst. Een probleem hierbij is een melding en geen reden om te falen.'
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -100,6 +114,8 @@ jobs:
           RISE_PROOF_AVD: ${{ inputs.avd }}
           RISE_PROOF_AVD_HOSTS: ${{ inputs.avd_hosts }}
           RISE_PROOF_AVD_REGION: ${{ inputs.avd_region }}
+          RISE_PROOF_AGENT_INSTALL: ${{ inputs.agent_install }}
+          RISE_PROOF_CI_SIGNERS: ${{ inputs.ci_signers }}
         run: |
           $vms = 0
           if (-not [int]::TryParse($env:RISE_PROOF_REQUIRED_VMS, [ref] $vms) -or $vms -lt 1 -or $vms -gt 14) {
@@ -124,6 +140,12 @@ jobs:
             if ($env:RISE_PROOF_AVD_REGION -notmatch '^[a-z]{4,30}[0-9]{0,2}$') {
               throw 'avd_region is verplicht bij avd: de regio van de AVD-objecten, in kleine letters met hooguit twee cijfers aan het eind.'
             }
+            if ($env:RISE_PROOF_AGENT_INSTALL -eq 'image' -and $env:RISE_PROOF_IMAGE -notlike 'gallery:*') {
+              throw 'agent_install image vraagt een gallery-image van RISE.'
+            }
+          }
+          if ([bool]::Parse($env:RISE_PROOF_CI_SIGNERS) -and -not [bool]::Parse($env:RISE_PROOF_AVD)) {
+            throw 'ci_signers hoort bij avd: zet ook avd aan.'
           }
 
       - name: Set up .NET
@@ -201,6 +223,8 @@ jobs:
           RISE_PROOF_AVD_HOSTS: ${{ inputs.avd_hosts }}
           RISE_PROOF_AVD_REGION: ${{ inputs.avd_region }}
           RISE_PROOF_RISE_PROFILE: ${{ inputs.rise_profile }}
+          RISE_PROOF_AGENT_INSTALL: ${{ inputs.agent_install }}
+          RISE_PROOF_CI_SIGNERS: ${{ inputs.ci_signers }}
         run: |
           ./deploy/proofs/Invoke-VmCreationProof.ps1 `
             -RequiredVms ([int] $env:RISE_PROOF_REQUIRED_VMS) `
@@ -211,7 +235,9 @@ jobs:
             -Avd:([bool]::Parse($env:RISE_PROOF_AVD)) `
             -AvdHosts ([int] $env:RISE_PROOF_AVD_HOSTS) `
             -AvdRegion $env:RISE_PROOF_AVD_REGION `
-            -RiseProfile:([bool]::Parse($env:RISE_PROOF_RISE_PROFILE))
+            -RiseProfile:([bool]::Parse($env:RISE_PROOF_RISE_PROFILE)) `
+            -AgentInstall $env:RISE_PROOF_AGENT_INSTALL `
+            -CiSigners:([bool]::Parse($env:RISE_PROOF_CI_SIGNERS))
 
       # Een tweede aanmelding: de OIDC-sessie van de eerste duurt ongeveer een uur, en de proef kan
       # langer lopen of zijn geannuleerd. Mislukt de aanmelding, dan volgt een tweede poging; mislukken
