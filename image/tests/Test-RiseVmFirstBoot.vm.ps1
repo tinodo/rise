@@ -255,7 +255,10 @@ Invoke-ImageTest -Name 'Taak: de XML van RISE First Boot' -Action {
     Assert-Equal '3' $xml.SelectSingleNode('//t:RestartOnFailure/t:Count', $namespace).InnerText 'beperkt aantal herhalingen'
     Assert-Equal 'PT1H' $xml.SelectSingleNode('//t:ExecutionTimeLimit', $namespace).InnerText 'tijdslimiet'
     $arguments = $xml.SelectSingleNode('//t:Exec/t:Arguments', $namespace).InnerText
-    Assert-True ($arguments -ceq '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\RISE\bin\first-boot.ps1" -Apply') 'opdrachtregel'
+    # De taak start first-boot.ps1 met de call-operator en niet met -File: onder een gehandhaafde beleidslaag weigert -File een script dat het beleid vertrouwt (zie New-RiseScriptCommandText).
+    Assert-True ($arguments -ceq (New-RiseScriptCommandLine -ScriptPath 'C:\RISE\bin\first-boot.ps1' -ScriptArguments '-Apply')) 'opdrachtregel: de call-operator met de afsluitcode van het script (New-RiseScriptCommandLine)'
+    Assert-True ($arguments.StartsWith('-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { & ''C:\RISE\bin\first-boot.ps1'' -Apply; exit $LASTEXITCODE } catch {')) 'opdrachtregel: de vaste vorm'
+    Assert-True ($arguments -cnotmatch '(?i)(^|\s)-File\b') 'geen -File'
     Assert-True ($xml.SelectSingleNode('//t:Exec/t:Command', $namespace).InnerText -like '*\WindowsPowerShell\v1.0\powershell.exe') 'Windows PowerShell 5.1'
     Assert-True ($xmlText -cmatch '\A[\x20-\x7e\r\n]+\z') 'ASCII'
 
@@ -445,7 +448,7 @@ Invoke-ImageTest -Name 'Taak: Taakplanner zelf leest de XML zonder fout (alleen 
     Assert-Equal 1 ([int] $definition.Actions.Count) 'een actie'
     $action = $definition.Actions.Item(1)
     Assert-True ($action.Path -like '*\WindowsPowerShell\v1.0\powershell.exe') 'Windows PowerShell 5.1'
-    Assert-True ($action.Arguments -ceq '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\RISE\bin\first-boot.ps1" -Apply') 'opdrachtregel'
+    Assert-True ($action.Arguments -ceq (New-RiseScriptCommandLine -ScriptPath 'C:\RISE\bin\first-boot.ps1' -ScriptArguments '-Apply')) 'opdrachtregel zoals de Taakplanner haar teruggeeft'
 }
 
 Invoke-ImageTest -Name 'Echte lezers: dsregcmd en een dienst in plan-modus veranderen niets' -Action {

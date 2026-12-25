@@ -35,8 +35,9 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-# De taak start dit script met -File. In een script met [CmdletBinding()] vult Windows PowerShell 5.1 $PSScriptRoot dan pas in het scriptlichaam en nog niet in de standaardwaarden van param()
-# (PowerShell/PowerShell #4688): een standaardwaarde met $PSScriptRoot in param() faalt hier met 'Cannot bind argument to parameter Path because it is an
+# De taak start dit script met de call-operator (New-RiseScriptCommandLine), niet met -File: onder een gehandhaafd beleid weigert -File een script dat in een andere taalmodus is gedefinieerd (README, 'Een script van de VM
+# starten'). Onder -File (een mens op een VM zonder beleid) vult Windows PowerShell 5.1 in een script met [CmdletBinding()] $PSScriptRoot pas in het scriptlichaam en nog niet in de standaardwaarden van param()
+# (PowerShell/PowerShell #4688): een standaardwaarde met $PSScriptRoot in param() faalt dan met 'Cannot bind argument to parameter Path because it is an
 # empty string', voor er een logboek of een staat is. Daarom staat de standaardwaarde hier. Zie image/payload/README.md, 'Geen $PSScriptRoot in param()'.
 if ([string]::IsNullOrEmpty($LibPath)) { $LibPath = Join-Path $PSScriptRoot 'lib' }
 

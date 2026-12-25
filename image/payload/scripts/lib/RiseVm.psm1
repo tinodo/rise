@@ -2671,6 +2671,44 @@ function Protect-RiseStateFile {
     & $Protector $Path
 }
 
+# De opdracht waarmee een taak, Run Command of een extensie een script van de VM start: de call-operator, niet -File.
+# Waarom. Onder een gehandhaafde beleidslaag (App Control of AppLocker) start een nieuwe powershell.exe in Constrained Language Mode, en een script dat het beleid vertrouwt draait in FullLanguage
+# (Learn, about_Language_Modes: 'any script ... allowed by the policy runs in FullLanguage mode'; 'additional restrictions to dot-sourcing'). -File voert het script uit in het bereik van de nieuwe sessie ('dot-sourced',
+# Learn, about_PowerShell_exe), en een FullLanguage-script laat PowerShell niet in een ConstrainedLanguage-sessie dot-sourcen (PowerShell-team, 'PowerShell Constrained Language mode and the Dot-Source Operator': 'omit the . operator').
+# Gemeten door core op 25 december 2026 op 2026.12.5 (gehandhaafde verbodsbasis, toegestane lijst in audit): een nieuw powershell.exe-proces met -NoProfile -ExecutionPolicy Bypass -File C:\RISE\probe.ps1, als SYSTEM gestart, gaf afsluitcode 1 en
+# 'Cannot dot-source this command because it was defined in a different language mode'; met de call-operator werkte het; op 2026.12.4 (alles audit) werkte -File nog.
+# De afsluitcode. -Command maakt van elke afsluitcode behalve 0 en 1 een 1 (Learn, about_PowerShell_exe), en een script met een syntaxfout geeft met alleen '; exit $LASTEXITCODE' afsluitcode 0 (gemeten in Windows PowerShell 5.1):
+# daarom 'try { & <script> ...; exit $LASTEXITCODE } catch { ...; exit 1 }'. Het script krijgt zo zijn eigen afsluitcode terug en elke fout die het script zelf niet afvangt (een uitzondering, een syntaxfout, een script dat ontbreekt) is 1.
+# Gemeten (Windows PowerShell 5.1): met -File blijft de foutuitvoer van zo'n fout zichtbaar (een Run Command toont hem), met een catch zonder uitvoer verdween hij: de catch schrijft daarom een regel 'FOUT: <bericht>'
+# (witruimte samengevouwen, alleen ASCII, hoogstens 500 tekens; alleen operatoren, geen .NET-aanroepen, zodat het ook in Constrained Language Mode werkt).
+# Een verschil met -File (gemeten): een script dat zonder eigen exit eindigt geeft met -File afsluitcode 0, maar met de call-operator de laatste $LASTEXITCODE van een programma dat het zelf startte. Elk script dat dit start eindigt daarom
+# met een eigen exit (Test-RuntimeScriptEntry.vm.ps1 controleert dat).
+# Het pad staat tussen enkele aanhalingstekens (een enkel teken erin wordt verdubbeld); een dubbel aanhalingsteken of een regeleinde in het pad of de argumenten kan niet (het geheel staat tussen dubbele aanhalingstekens).
+# Een bindingsfout van een parameter kan de opgegeven waarde in zijn bericht noemen: een parameter met een geheim (-RegistrationToken) heeft daarom geen Validate*-attribuut (Test-RuntimeScriptEntry.vm.ps1 controleert dat).
+function New-RiseScriptCommandText {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $ScriptPath,
+        [AllowEmptyString()][string] $ScriptArguments = ''
+    )
+    if ($ScriptPath -cmatch '["\r\n]') { throw 'script-path-invalid' }
+    if ($ScriptArguments -cmatch '["\r\n]') { throw 'script-arguments-invalid' }
+    $call = '& ''' + $ScriptPath.Replace('''', '''''') + ''''
+    if (-not [string]::IsNullOrWhiteSpace($ScriptArguments)) { $call += ' ' + $ScriptArguments.Trim() }
+    $handler = 'catch { $e = ($_.Exception.Message -replace ''\s+'', '' '') -replace ''[^\x20-\x7E]'', ''?''; Write-Output (''FOUT: '' + ($e -replace ''^(.{0,500}).*$'', ''$1'')); exit 1 }'
+    return ('try { ' + $call + '; exit $LASTEXITCODE } ' + $handler)
+}
+
+# De argumenten van powershell.exe voor een taak (de actie in de XML) of een opdrachtregel: -Command met de tekst van New-RiseScriptCommandText.
+function New-RiseScriptCommandLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $ScriptPath,
+        [AllowEmptyString()][string] $ScriptArguments = ''
+    )
+    return ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + (New-RiseScriptCommandText -ScriptPath $ScriptPath -ScriptArguments $ScriptArguments) + '"')
+}
+
 function New-RiseFirstBootTaskXml {
     [CmdletBinding()]
     param(
@@ -2682,7 +2720,7 @@ function New-RiseFirstBootTaskXml {
         if ([string]::IsNullOrEmpty($windows)) { $windows = 'C:\Windows' }
         $PowerShellPath = Join-Path $windows 'System32\WindowsPowerShell\v1.0\powershell.exe'
     }
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $ScriptPath + '" -Apply'
+    $arguments = New-RiseScriptCommandLine -ScriptPath $ScriptPath -ScriptArguments '-Apply'
     $lines = @(
         '<?xml version="1.0" encoding="UTF-16"?>',
         '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',

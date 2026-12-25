@@ -64,8 +64,8 @@ if ($Apply -and ([string] $ExecutionContext.SessionState.LanguageMode) -ne 'Full
     exit 0
 }
 
-# Run Command start dit script met -File: in een script met [CmdletBinding()] is $PSScriptRoot onder Windows PowerShell 5.1 dan nog leeg in de standaardwaarden van param() (PowerShell/PowerShell #4688).
-# Daarom staat de standaardwaarde van -LibPath hier. Zie image/payload/README.md, 'Geen $PSScriptRoot in param()'.
+# Run Command start dit script met de call-operator (README, 'Een script van de VM starten'), niet met -File. Onder -File is in een script met [CmdletBinding()] $PSScriptRoot onder Windows PowerShell 5.1 nog leeg
+# in de standaardwaarden van param() (PowerShell/PowerShell #4688). Daarom staat de standaardwaarde van -LibPath hier. Zie image/payload/README.md, 'Geen $PSScriptRoot in param()'.
 if ([string]::IsNullOrEmpty($LibPath)) { $LibPath = Join-Path $PSScriptRoot 'lib' }
 
 Import-Module -Name (Join-Path $LibPath 'RiseVm.psm1') -Force -Global -DisableNameChecking -ErrorAction Stop
