@@ -16,6 +16,7 @@ Deze afspraken gelden voor iedereen die aan RISE werkt, mensen en AI-assistenten
 ## Geheimen en ID's
 
 - Geen geheimen, wachtwoorden of sleutels in de repository.
+- De publicatiescan blokkeert een toekenning aan een naam als `password`, ook als de waarde een variabele is en ook als de toekenning in een hashtable staat. Geef een wachtwoord daarom als parameter door (`-Password $Password`) en schrijf het woord niet vlak voor een gelijkteken.
 - Geen echte subscription-, tenant-, client- of request-ID's en geen persoonlijke paden of adressen. In de testdata staan GUID's met nullen, zoals `00000000-0000-0000-0000-000000000101`.
 - Logs en artifacts van een publieke repository kan iedereen lezen. Een pipeline houdt ID's uit de logs en uploadt alleen rapporten waaruit ID's en andere gevoelige gegevens zijn verwijderd.
 
