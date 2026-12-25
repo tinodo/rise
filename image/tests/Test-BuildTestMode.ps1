@@ -128,7 +128,7 @@ function Invoke-PostBuildTests {
         $Context.TestVmSink.Add(@{ Size = 'Standard_D4s_v5'; Minutes = [double] 30; NetworkMinutes = [double] 30; Region = 'westeurope'; Gallery = 'rise_exam_primary' })
         $script:Fake.Vms.Add("vm-risetest-$i")
     }
-    return [pscustomobject]@{ Passed = [bool] $hook.Passed; TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }); OverlayLines = $(if ($hook.ContainsKey('OverlayLines')) { @($hook.OverlayLines) } else { @() }) }
+    return [pscustomobject]@{ Passed = [bool] $hook.Passed; TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }); OverlayLines = $(if ($hook.ContainsKey('OverlayLines')) { @($hook.OverlayLines) } else { @() }); VariantLines = $(if ($hook.ContainsKey('VariantLines')) { @($hook.VariantLines) } else { @() }) }
 }
 
 function Invoke-Capture {
@@ -500,6 +500,55 @@ try {
             Assert-True ($refused.Error -match 'postBuild\.payloadOverlay staat aan, maar dat is alleen voor mode test') "mode $mode weigert de overlay (fout: '$($refused.Error)')"
             Assert-True ($refused.Error -match 'bewijst de scripts, niet het image') "mode ${mode}: met de reden"
         }
+    }
+
+    Invoke-ImageTest -Name 'Mode test met postBuild.appControlVariant: alleen in rise-smoke-test-variant.json (een kopie van rise-smoke-test.json), mode build en check weigeren die configuratie vóór er iets gebeurt, en de samenvatting noemt de variant en toont de sectie' -Action {
+        $variantConfig = 'image/config/rise-smoke-test-variant.json'
+        $banner = 'experiment: de verbodsbasis is op de test-VM gehandhaafd met een variant van het beleid uit de repository; dit bewijst dat beleid, NIET het image; de test telt nooit als geslaagd'
+        $withVariant = @(Get-ChildItem -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config') -Filter '*.json' -File | Where-Object {
+                $json = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+                $null -ne (Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $json -Name 'postBuild') -Name 'appControlVariant' -Default $null)
+            } | ForEach-Object { $_.Name })
+        Assert-Equal 'rise-smoke-test-variant.json' ($withVariant -join ',') 'alleen de eigen configuratie vraagt de variant, nooit een gewone'
+        $settings = Get-PostBuildSettings -Config (Read-ImageConfig -Path $variantConfig -CheckPacks)
+        Assert-True ($settings.AppControlVariant.Active -and $settings.AppControlVariant.DenyBase -eq 'enforced' -and $settings.AppControlVariant.AllowList -eq 'audit' -and $settings.AppControlVariant.RecoveryMinutes -eq 60) 'de instellingen: de verbodsbasis gehandhaafd, de toegestane lijst audit, 60 minuten'
+        Assert-True (-not (Get-PostBuildSettings -Config (Read-ImageConfig -Path $testConfig -CheckPacks)).AppControlVariant.Active) 'de gewone rooktest heeft hem niet'
+
+        $plain = Invoke-ModeRun -Name 'v0'
+        Assert-True ($plain.Summary -notmatch 'Gehandhaafde variant') 'een gewone configuratie: geen rij en geen sectie in de samenvatting'
+
+        # De offline controle: mode test laat hem door, een build en een controle weigeren hem voordat er iets gebeurt.
+        $ok = Invoke-ModeRun -Name 'v1' -Config $variantConfig -PreflightOnly
+        Assert-Equal '' $ok.Error "mode test laat hem door (fout: '$($ok.Error)')"
+        Assert-True ($ok.Output -match 'De controles zonder Azure zijn geslaagd' -and $ok.Output.Contains('postBuild.appControlVariant staat aan: de pipeline activeert op de test-VM een gehandhaafde variant van de verbodsbasis (denyBase enforced, allowList audit) met een herstelknop na 60 minuten')) 'de offline controle slaagt en het log meldt de variant'
+        Assert-Equal 0 $script:Calls.Count 'en vraagt niets aan Azure'
+        foreach ($mode in 'build', 'check') {
+            $context = New-ModeContext -Name "v2$mode" -Mode $mode -Version '' -Config $variantConfig
+            $refused = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context -Mode $mode -PreflightOnly }
+            Assert-True ($refused.Error -match 'postBuild\.appControlVariant heeft een beleidsregel op enforced, maar dat is alleen voor mode test') "mode $mode weigert de variant (fout: '$($refused.Error)')"
+            Assert-True ($refused.Error -match 'bewijst dat beleid|bewijst het image|niet het image') "mode ${mode}: met de reden"
+        }
+
+        # Een hele run: de teststap kreeg Experiments, de samenvatting zegt dat de variant niet is gestart als de teststap niets meldt, en toont rij en sectie als ze draaide.
+        $run = Invoke-ModeRun -Name 'v3' -Config $variantConfig
+        Assert-Equal '' $run.Error "met de variantconfiguratie slaagt de run als de teststap slaagt (fout: '$($run.Error)')"
+        Assert-True ($script:HookContext.Experiments -eq $true) 'in mode test, met de experimenten'
+        Assert-True ($run.Summary -match '\| Gehandhaafde variant \| aan in deze configuratie \(postBuild\.appControlVariant\): niet gestart: de VM bereikte de stap niet') 'de rij: aan, niet gestart'
+        Assert-True ($run.Summary.Contains($banner)) 'met het kader van de variant'
+        Assert-True ($run.Summary -notmatch '### Gehandhaafde variant \(experiment\)') 'zonder regels van de teststap geen sectie'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'sig image-version create', 'sig image-version update', 'sig image-version delete', 'vm create', 'deployment group create' }).Count 'nog steeds niets gebouwd en niets in de galleries gewijzigd'
+
+        $ran = [pscustomobject]@{ Variant = [pscustomobject]@{ Outcome = 'gehandhaafd' } }
+        $sectionLines = @('#### Test-VM 1 (gallery rise_exam_primary, regio westeurope)', '', "- $banner.", '- Uitkomst: de verbodsbasis was na de herstart gehandhaafd.')
+        $hook = @{ Passed = $false; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT'); DiagnoseLines = @(); Vms = 1; Results = @($ran); VariantLines = $sectionLines }
+        $after = Invoke-ModeRun -Name 'v4' -Config $variantConfig -Option @{ Hook = $hook }
+        Assert-True ($after.Error -match 'De tests van versie 2026\.12\.1 zijn niet geslaagd') 'de run mislukt, want de test slaagt nooit met de variant'
+        Assert-True ($after.Summary -match '\| Gehandhaafde variant \| aan in deze configuratie \(postBuild\.appControlVariant\): op de test-VM is de verbodsbasis vervangen door een gehandhaafde variant met een herstelknop') 'de rij: aan en op de test-VM gedraaid'
+        $tests = $after.Summary.IndexOf('### Tests na de build')
+        $section = $after.Summary.IndexOf('### Gehandhaafde variant (experiment)')
+        $telling = $after.Summary.IndexOf('### Telling voor het gedeelde budget')
+        Assert-True ($tests -ge 0 -and $section -gt $tests -and $telling -gt $section) 'de sectie Gehandhaafde variant staat na Tests na de build en voor de telling'
+        Assert-True ($after.Summary -match '(?s)### Gehandhaafde variant \(experiment\)\s+#### Test-VM 1 \(gallery rise_exam_primary, regio westeurope\)') 'met de regels van de teststap'
     }
 
     Invoke-ImageTest -Name 'Context: de stap van mode test heeft een eigen tijdslimiet en de versie en mode zitten in de context' -Action {

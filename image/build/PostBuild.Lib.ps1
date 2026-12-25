@@ -11,6 +11,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'BootTimeline.Lib.ps1')
 . (Join-Path $PSScriptRoot 'AcceptanceRounds.Lib.ps1')
 . (Join-Path $PSScriptRoot 'EnforcementCanary.Lib.ps1')
+. (Join-Path $PSScriptRoot 'AppControlVariant.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -1960,6 +1961,10 @@ function Format-TestVmLine {
     $overlayAfterStart = Get-OptionalProperty -InputObject $Result -Name 'Overlay'
     if ($null -ne $overlayAfterStart) {
         $lines.Add("  - Overlay van de payload (experiment, na de geslaagde eerste start): $(Get-PayloadOverlayStatusText -Overlay $overlayAfterStart); zie de sectie 'Overlay van de payload (experiment)' hieronder. $($script:OverlayAfterStartBanner).")
+    }
+    $variantState = Get-OptionalProperty -InputObject $Result -Name 'Variant'
+    if ($null -ne $variantState) {
+        $lines.Add("  - Gehandhaafde variant (experiment, verbodsbasis op de test-VM): $(Get-AppControlVariantStatusText -State $variantState); zie de sectie 'Gehandhaafde variant (experiment)' hieronder. $($script:VariantBanner).")
     }
     $safetyNet = Get-OptionalProperty -InputObject $Result -Name 'SafetyNet'
     if ($null -ne $safetyNet) {

@@ -115,11 +115,21 @@ function Send-OverlayChunk {
         [int] $Index,
 
         [Parameter(Mandatory)]
-        [string] $Data
+        [string] $Data,
+
+        # De map op de VM waar de stukken komen (standaard die van de overlay); de gehandhaafde variant (AppControlVariant.Lib.ps1) gebruikt een eigen map.
+        [string] $Staging = '',
+
+        [string] $Label = 'overlay'
     )
 
     $body = Get-RunCommandScriptText -Name $script:OverlayWriteScriptName
-    $text = "`$RiseOverlayIndex = $Index`n`$RiseOverlayData = '$Data'`n" + $body
+    $text = "`$RiseOverlayIndex = $Index`n`$RiseOverlayData = '$Data'`n"
+    if ($Staging) {
+        if ($Staging -notmatch '^[A-Za-z0-9:\\._ -]+$') { throw 'Ongeldige map voor de stukken op de VM.' }
+        $text += "`$RiseOverlayStaging = '$Staging'`n"
+    }
+    $text += $body
     $detail = ''
     for ($attempt = 1; $attempt -le $script:OverlayChunkRetries; $attempt++) {
         if ($attempt -gt 1) {
@@ -127,7 +137,7 @@ function Send-OverlayChunk {
             & $Session.Sleep $script:OverlayRetryWaitSeconds
         }
         $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
-            -ScriptText $text -Description "overlay: stuk $Index naar de VM"
+            -ScriptText $text -Description "${Label}: stuk $Index naar de VM"
         if (-not $run.Success) {
             $detail = "de Run Command mislukte: $($run.Detail)"
             continue

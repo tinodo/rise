@@ -1,0 +1,709 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+
+# Build-AppControlVariant.ps1 en Control-AppControlVariant.ps1 (de gehandhaafde variant van mode test), zoals de VM ze draait: Windows PowerShell 5.1, met nepbronnen ($RiseVariantProviders) en de
+# variabelen uit het voorvoegsel van de pipeline. Het bouwscript draait in FullLanguage (het heeft .NET-typen en de generator nodig) en weigert in Constrained Language Mode; het controlescript draait in elke
+# taalmodus en krijgt daarom ook een kindproces in Constrained Language Mode. Er verandert niets aan deze machine: de nepbronnen registreren geen taak en activeren geen beleid, en de echte bronnen worden alleen
+# gelezen. De gegevens zijn gemaakt: de GUID's zijn synthetisch en wat een profielmap of een e-mailadres lijkt, wordt hier opgebouwd, zodat geen bestand in de repository zoiets bevat. De kant van de pipeline
+# (het pakket, de stappen, de bewaker en de sectie) staat in Test-BuildVariant.ps1.
+
+$runcommand = Join-Path (Get-ImageRoot) 'build\runcommand'
+$buildScript = Join-Path $runcommand 'Build-AppControlVariant.ps1'
+$controlScript = Join-Path $runcommand 'Control-AppControlVariant.ps1'
+$policyFolder = Join-Path (Get-ImageRoot) 'policy\appcontrol'
+$windowsPowerShell = Get-Command powershell.exe -ErrorAction SilentlyContinue
+
+$activity1 = '00000000-0000-0000-0000-000000000811'
+$activity2 = '00000000-0000-0000-0000-000000000812'
+$activity3 = '00000000-0000-0000-0000-000000000813'
+$activity4 = '00000000-0000-0000-0000-000000000814'
+$providerGuid = '00000000-0000-0000-0000-000000000820'
+$stateGuid = '00000000-0000-0000-0000-000000000830'
+$volume = '\Device\' + 'HarddiskVolume3'
+$mail = 'student' + '@' + 'example.com'
+$cipName = '{' + '00000000-0000-0000-0000-000000000801' + '}.cip'
+$variantRoot = 'C:\RISE-test\rise-variant'
+$cipSha = ('ab' * 32)
+
+function Get-Sha256Hex {
+    param([byte[]] $Bytes)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash($Bytes) } finally { $sha.Dispose() }
+    return (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+# Het pakket zoals New-AppControlVariantPackage het maakt: 'naam|sha256|bytes|base64 van de gzip', gescheiden door ~. Een vermelding mag een eigen Sha of Length hebben (voor de weigeringen).
+function New-PackageText {
+    param([object[]] $Entries)
+    $lines = @()
+    foreach ($entry in $Entries) {
+        $bytes = [byte[]] $entry.Bytes
+        $sha = $(if ($entry.ContainsKey('Sha')) { [string] $entry.Sha } else { Get-Sha256Hex $bytes })
+        $length = $(if ($entry.ContainsKey('Length')) { [string] $entry.Length } else { [string] $bytes.Length })
+        $memory = New-Object System.IO.MemoryStream
+        $gzip = New-Object System.IO.Compression.GZipStream($memory, [System.IO.Compression.CompressionMode]::Compress)
+        $gzip.Write($bytes, 0, $bytes.Length)
+        $gzip.Dispose()
+        $lines += ($entry.Name + '|' + $sha + '|' + $length + '|' + [Convert]::ToBase64String($memory.ToArray()))
+    }
+    return ($lines -join '~')
+}
+
+$moduleBytes = [IO.File]::ReadAllBytes((Join-Path $policyFolder 'RiseAppControlPolicy.psm1'))
+$blockBytes = [IO.File]::ReadAllBytes((Join-Path $policyFolder 'block-list.json'))
+$blockCount = @(([Text.Encoding]::UTF8.GetString($blockBytes) | ConvertFrom-Json).entries).Count
+$defaultEntries = @(@{ Name = 'RiseAppControlPolicy.psm1'; Bytes = $moduleBytes }, @{ Name = 'block-list.json'; Bytes = $blockBytes })
+
+Import-Module -Name (Join-Path $policyFolder 'RiseAppControlPolicy.psm1') -Force -DisableNameChecking
+$denyId = (Get-RiseAppControlPolicyId -Role DenyBase).ToString('D').ToLowerInvariant()
+$allowId = (Get-RiseAppControlPolicyId -Role AllowBase).ToString('D').ToLowerInvariant()
+$denyIdText = (Get-RiseAppControlPolicyId -Role DenyBase).ToString('B').ToUpperInvariant()
+
+# --- Statische toetsen ---
+
+foreach ($path in $buildScript, $controlScript) {
+    $name = Split-Path -Leaf $path
+    Invoke-ImageTest -Name "${name}: alleen ASCII, LF, geen regel die met @ of - begint, parst zonder fouten en begint met een toelichting" -Action {
+        $bytes = [IO.File]::ReadAllBytes($path)
+        Assert-Equal 0 @($bytes | Where-Object { $_ -gt 127 }).Count "$name bevat alleen ASCII"
+        Assert-Equal 0 @($bytes | Where-Object { $_ -eq 13 }).Count "$name heeft LF als regeleinde"
+        Assert-Equal 0 @(Get-Content -LiteralPath $path | Where-Object { $_ -match '^[@-]' }).Count "$name heeft geen regel die met @ of - begint (az --scripts @bestand)"
+        $tokens = $null
+        $errors = $null
+        [void] [System.Management.Automation.Language.Parser]::ParseFile($path, [ref] $tokens, [ref] $errors)
+        Assert-Equal 0 $errors.Count "$name parst zonder fouten ($(@($errors | ForEach-Object { $_.Message }) -join '; '))"
+        Assert-True ((@(Get-Content -LiteralPath $path | Select-Object -First 2) -join ' ') -match '^# ') "$name begint met een toelichting"
+        Assert-True ([IO.File]::ReadAllText($path).Length -lt 30000) "$name blijft ruim onder de 40 KB voor Run Command ($([IO.File]::ReadAllText($path).Length) tekens)"
+    }
+}
+
+Invoke-ImageTest -Name 'Control-AppControlVariant.ps1: geen constructie die Constrained Language Mode blokkeert, en alleen de twee wijzigingen die het nodig heeft (CiTool --update-policy en de herstelknop weghalen)' -Action {
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($controlScript, [ref] $tokens, [ref] $errors)
+    $allowedTypes = @('regex', 'string', 'int', 'int64', 'bool', 'datetime', 'scriptblock', 'switch', 'object[]', 'hashtable')
+    $types = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.TypeExpressionAst] -or $node -is [System.Management.Automation.Language.TypeConstraintAst] }, $true) | ForEach-Object { $_.TypeName.Name })
+    foreach ($type in @($types | Select-Object -Unique)) {
+        Assert-True ($allowedTypes -contains $type.ToLowerInvariant()) "het controlescript gebruikt het type [$type], dat niet in Constrained Language Mode hoort"
+    }
+    $calls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Static }, $true) | ForEach-Object { $_.Expression.TypeName.Name.ToLowerInvariant() + '::' + $_.Member.Value })
+    foreach ($call in @($calls | Select-Object -Unique)) {
+        Assert-True ($call -match '^(regex|string)::') "het controlescript roept alleen statische methoden van [regex] en [string] aan: $call"
+    }
+    $source = (@(Get-Content -LiteralPath $controlScript | Where-Object { $_ -notmatch '^\s*#' }) -join "`n")
+    Assert-True ($source -notmatch 'New-Object|Add-Type|\.PSObject|Generic\.List|\[math\]|\[pscustomobject\]|\[array\]|Reverse\(') 'geen New-Object, Add-Type, PSObject, generieke lijsten, [math], [pscustomobject] of [array]'
+    Assert-True ($source -notmatch 'Set-AppLocker|Set-Service|Set-NetFirewall|Set-ItemProperty|New-ItemProperty|Stop-|Restart-|(?<!Un)Register-ScheduledTask|Out-File|Add-Content|Set-Content|New-Item|Copy-Item|(?<!Re)Move-Item|Remove-Item|--remove-policy|wevtutil.{0,40}\ssl\s|shutdown|Start-Process') 'geen schrijfcmdlet, geen herstart en geen CiTool --remove-policy'
+    Assert-Equal 1 ([regex]::Matches($source, '& \$exe --update-policy').Count) 'CiTool --update-policy wordt op een plek aangeroepen (de bron CiToolUpdate); elders staat de tekst alleen in een melding'
+    Assert-Equal 1 ([regex]::Matches($source, 'Unregister-ScheduledTask').Count) 'Unregister-ScheduledTask komt op een plek voor (de bron RemoveTask)'
+    Assert-True ($source -match "(?s)Default\['CiToolUpdate'\] = \{.*?--update-policy \`$Path") 'CiTool krijgt alleen het pad dat het deel activate controleerde'
+    Assert-True ($source -match "ConvertTo-Token \(.{0,80}ToString\('yyyy-MM-ddTHH:mm:ss'\)") 'de tijden in de resultaatregel hebben de vorm van ConvertTo-LayersUtc'
+}
+
+Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: verandert alleen de map van de variant, de taak van de herstelknop en niets anders; CiTool --update-policy staat alleen in een argument van de taak' -Action {
+    $source = (@(Get-Content -LiteralPath $buildScript | Where-Object { $_ -notmatch '^\s*#' }) -join "`n")
+    Assert-True ($source -notmatch 'Invoke-Expression|\biex\b|Start-Process|Restart-Computer|Stop-Computer|Set-AppLocker|Set-Service|Set-NetFirewall|Set-ItemProperty|New-ItemProperty|Out-File|Add-Content|Set-Content|Copy-Item|(?<!Re)Move-Item|--remove-policy|Unregister-ScheduledTask') 'geen herstart, geen uitvoer van tekst, geen schrijfcmdlet buiten de map van de variant'
+    Assert-Equal 1 ([regex]::Matches($source, "'--update-policy `"'").Count) '--update-policy staat op een plek als argument van een actie van de taak (elders alleen in een melding)'
+    Assert-True ($source -notmatch '&\s*\$(ciTool|shutdown)\b') 'het script roept CiTool en shutdown nergens zelf aan (alleen --list-policies leest, in de bron CiToolList)'
+    Assert-Equal 1 ([regex]::Matches($source, '&\s*\$exe').Count) 'de enige aanroep van een programma is de bron CiToolList (--list-policies)'
+    Assert-True ($source -match "--list-policies -json") 'dat is --list-policies'
+    Assert-True ($source.Contains("('--update-policy `"' + `$recoveryCip + '`"')")) '--update-policy staat in het argument van de eerste actie van de taak, met de herstelvariant'
+    Assert-Equal 1 ([regex]::Matches($source, "System32\\shutdown\.exe").Count) 'shutdown.exe staat alleen als pad van de tweede actie'
+    Assert-Equal 2 ([regex]::Matches($source, 'Remove-Item').Count) 'Remove-Item komt op twee plekken voor: de submappen en de stukken, allebei onder de map van de variant'
+    Assert-True ($source -match "-Execute \`$Executable1 -Argument \`$Arguments1" -and $source -match "-Execute \`$Executable2 -Argument \`$Arguments2") 'de taak heeft twee acties met een programma, geen script'
+    Assert-True ($source -match "-UserId 'SYSTEM'" -and $source -match '-StartWhenAvailable') 'de taak draait als SYSTEM en start alsnog als de VM op het tijdstip uit stond'
+}
+
+# --- Het bouwscript ---
+
+# Het register van de nepbronnen van het bouwscript. Active is wat CiTool meldt: de verbodsbasis en de toegestane lijst van het image (auditversies).
+function New-BuildRecord {
+    param([hashtable] $Init = @{})
+    $record = @{
+        Calls = @()
+        List = ''
+        Compile = ''
+        Task = ''
+        Registered = $null
+        Active = @(
+            @{ Id = $denyId; Name = 'RISE-AppControl-Deny-Audit'; Version = '1.0.0.0'; Enforced = 'True'; Options = @('Enabled:Unsigned System Integrity Policy', 'Enabled:Audit Mode') }
+            @{ Id = $allowId; Name = 'RISE-AppControl-Allow-Audit'; Version = '1.0.0.0'; Enforced = 'True'; Options = @('Enabled:Unsigned System Integrity Policy', 'Enabled:Audit Mode') }
+        )
+    }
+    foreach ($key in $Init.Keys) { $record[$key] = $Init[$key] }
+    return $record
+}
+
+$buildProviderText = @'
+$RiseVariantProviders = @{
+    Now = { [datetime]::SpecifyKind([datetime] '2026-12-25T11:00:00', [DateTimeKind]::Utc) }
+    BootTime = { [datetime]::SpecifyKind([datetime] '2026-12-25T10:05:00', [DateTimeKind]::Utc) }
+    CiToolList = {
+        if ($Record.List -eq 'fail') { throw 'CiTool kapot' }
+        $Record.Active
+    }
+    Compile = {
+        param($XmlPath, $CipPath)
+        $Record.Calls = $Record.Calls + ('Compile ' + $XmlPath)
+        if ($Record.Compile -eq 'fail') { throw 'compileren mislukte' }
+        [IO.File]::WriteAllBytes($CipPath, [IO.File]::ReadAllBytes($XmlPath))
+    }
+    RegisterTask = {
+        param($Name, $When, $Executable1, $Arguments1, $Executable2, $Arguments2, $LimitMinutes)
+        if ($Record.Task -eq 'fail') { throw 'registreren mislukte' }
+        $Record.Registered = @{ Name = $Name; When = $When; Exe1 = $Executable1; Args1 = $Arguments1; Exe2 = $Executable2; Args2 = $Arguments2; Limit = $LimitMinutes }
+    }
+    TaskInfo = {
+        param($Name)
+        if ($null -ne $Record.Registered -and $Record.Task -ne 'missing') { return @{ Found = $true; State = 'Ready'; Next = $Record.Registered.When; Actions = 2 } }
+        @{ Found = $false }
+    }
+}
+'@
+
+# Draait het bouwscript met een pakket in stukken in de map van de variant. ChunkCount verdeelt het pakket over dat aantal stukken; SkipChunk laat een stuk weg; ShaOverride en LengthDelta
+# verknoeien de gegevens van het geheel. Geeft de uitvoer, de JSON van de resultaatregel, het register van de nepbronnen en de map.
+function Invoke-Build {
+    param(
+        [string] $Work,
+        [string] $Name,
+        [hashtable] $RecordInit = @{},
+        [int] $Minutes = 60,
+        [object[]] $Entries = $null,
+        [int] $ChunkCount = 2,
+        [int] $SkipChunk = -1,
+        [string] $ShaOverride = '',
+        [int] $LengthDelta = 0
+    )
+    $text = New-PackageText -Entries $(if ($null -ne $Entries) { $Entries } else { $defaultEntries })
+    $root = Join-Path $Work $Name
+    $staging = Join-Path $root 'chunks'
+    [void] (New-Item -ItemType Directory -Force -Path $staging)
+    $size = [int] [math]::Ceiling($text.Length / [double] $ChunkCount)
+    for ($i = 0; $i -lt $ChunkCount; $i++) {
+        if ($i -eq $SkipChunk) { continue }
+        $part = $text.Substring($i * $size, [math]::Min($size, $text.Length - $i * $size))
+        [IO.File]::WriteAllText((Join-Path $staging ('chunk-{0:D4}.txt' -f $i)), $part, (New-Object System.Text.ASCIIEncoding))
+    }
+    $Record = New-BuildRecord -Init $RecordInit
+    $RiseVariantRoot = $root
+    $RiseVariantChunks = $ChunkCount
+    $RiseVariantLength = $text.Length + $LengthDelta
+    $RiseVariantSha256 = $(if ($ShaOverride) { $ShaOverride } else { Get-Sha256Hex ([Text.Encoding]::ASCII.GetBytes($text)) })
+    $RiseVariantMinutes = $Minutes
+    $RiseVariantAllowSkeleton = $true
+    $RiseVariantTaskName = 'RISE-Variant-Test'
+    $RiseVariantProviders = & ([scriptblock]::Create($buildProviderText + "`n`$RiseVariantProviders"))
+    $output = @(& $buildScript)
+    $last = [string] $output[$output.Count - 1]
+    $json = $null
+    if ($last -match '^RISE-VARIANT (\{.*\})$') { $json = $Matches[1] | ConvertFrom-Json }
+    return [pscustomobject]@{ Output = $output; Text = ($output -join "`n"); Last = $last; Json = $json; Record = $Record; Root = $root; Text2 = $text }
+}
+
+Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: pakt de stukken uit, maakt twee varianten met dezelfde beleids-ID (versie +1 gehandhaafd, +2 auditkopie), compileert ze en registreert de herstelknop met twee native acties' -Action {
+    $work = New-TestWorkspace
+    try {
+        $run = Invoke-Build -Work $work -Name 'ok'
+        Assert-True ($null -ne $run.Json -and $run.Json.ok -eq $true) "de resultaatregel zegt ok`n$($run.Text)"
+        $json = $run.Json
+        Assert-True ($json.action -eq 'build' -and $json.activeVersion -eq '1.0.0.0' -and $json.activeAudit -eq $true -and $json.allowVersion -eq '1.0.0.0') 'de actieve versie van het image'
+        Assert-True ($json.enforcedVersion -eq '1.0.0.1' -and $json.recoveryVersion -eq '1.0.0.2') 'de gehandhaafde variant is versie +1 en de herstelvariant versie +2'
+        Assert-Equal ($denyIdText + '.cip') $json.cip 'de naam van het beleidsbestand is de beleids-ID (hoofdletters, accolades)'
+        Assert-True ($json.denyRules -eq $blockCount -and $blockCount -gt 20) "alle $blockCount verbodsregels van block-list.json staan in het beleid"
+        Assert-True ($json.minutes -eq 60 -and $json.nowUtc -eq '2026-12-25T11:00:00Z' -and $json.fireUtc -eq '2026-12-25T12:00:00Z' -and $json.bootUtc -eq '2026-12-25T10:05:00Z') 'de tijden: nu, het tijdstip van de herstelknop (60 minuten later) en de opstarttijd'
+
+        $enforcedXml = Join-Path $run.Root 'enforced\deny.xml'
+        $recoveryXml = Join-Path $run.Root 'recovery\deny.xml'
+        $enforced = [xml] ([IO.File]::ReadAllText($enforcedXml))
+        $recovery = [xml] ([IO.File]::ReadAllText($recoveryXml))
+        Assert-True ($enforced.SiPolicy.PolicyID -eq $denyIdText -and $recovery.SiPolicy.PolicyID -eq $denyIdText -and $enforced.SiPolicy.BasePolicyID -eq $denyIdText) 'beide varianten hebben de beleids-ID van de verbodsbasis van het image'
+        Assert-True ($enforced.SiPolicy.VersionEx -eq '1.0.0.1' -and $recovery.SiPolicy.VersionEx -eq '1.0.0.2') 'de versies in het XML'
+        $enforcedOptions = @($enforced.SiPolicy.Rules.Rule | ForEach-Object { [string] $_.Option })
+        $recoveryOptions = @($recovery.SiPolicy.Rules.Rule | ForEach-Object { [string] $_.Option })
+        Assert-True ($enforcedOptions -notcontains 'Enabled:Audit Mode' -and $recoveryOptions -contains 'Enabled:Audit Mode') 'de gehandhaafde variant heeft optie 3 niet, de herstelvariant wel'
+        Assert-True ($enforcedOptions -notcontains 'Enabled:Update Policy No Reboot') 'de verbodsbasis heeft geen optie 16: een update vraagt een herstart (zoals in het image)'
+        Assert-Equal ($enforcedOptions -join ',') (@($recoveryOptions | Where-Object { $_ -ne 'Enabled:Audit Mode' }) -join ',') 'verder zijn de opties gelijk'
+
+        $enforcedCip = Join-Path $run.Root ('enforced\' + $json.cip)
+        $recoveryCip = Join-Path $run.Root ('recovery\' + $json.cip)
+        Assert-Equal (Get-Sha256Hex ([IO.File]::ReadAllBytes($enforcedCip))) $json.enforcedSha 'de SHA-256 van de gehandhaafde variant'
+        Assert-Equal (Get-Sha256Hex ([IO.File]::ReadAllBytes($recoveryCip))) $json.recoverySha 'de SHA-256 van de herstelvariant'
+        Assert-True ($json.enforcedSha -ne $json.recoverySha) 'de twee varianten verschillen'
+        Assert-True (@($run.Record.Calls | Where-Object { $_ -like 'Compile *' }).Count -eq 2) 'twee keer compileren'
+
+        $task = $run.Record.Registered
+        Assert-True ($null -ne $task -and $task.Name -eq 'RISE-Variant-Test' -and $task.Limit -eq 10) 'de taak is geregistreerd met een limiet van 10 minuten'
+        Assert-Equal '2026-12-25T12:00:00.0000000Z' $task.When.ToUniversalTime().ToString('o') 'de taak gaat af 60 minuten na nu'
+        Assert-True ($task.Exe1.EndsWith('System32\CiTool.exe') -and $task.Args1 -eq ('--update-policy "' + $recoveryCip + '"')) "de eerste actie is CiTool --update-policy met de herstelvariant: $($task.Args1)"
+        Assert-True ($task.Exe2.EndsWith('System32\shutdown.exe') -and $task.Args2 -eq '/r /f /t 10 /c "RISE herstelknop"') "de tweede actie is shutdown /r: $($task.Args2)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $run.Root 'chunks'))) 'de stukken zijn opgeruimd'
+        Assert-True ((Test-Path -LiteralPath (Join-Path $run.Root 'src\RiseAppControlPolicy.psm1')) -and (Test-Path -LiteralPath (Join-Path $run.Root 'src\block-list.json'))) 'de bronnen staan in src'
+        Assert-True ($run.Text.Contains('VARIANT bronnen: 2 bestanden') -and $run.Text.Contains('VARIANT actief: verbodsbasis versie 1.0.0.0 (audit') -and $run.Text.Contains('VARIANT herstelknop RISE-Variant-Test: 60 minuten na 11:00:00')) "de regels per stap`n$($run.Text)"
+        $guidPattern = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+        Assert-True (($run.Text.Replace($run.Last, '') -notmatch $guidPattern) -and ([regex]::Matches($run.Last, $guidPattern, 'IgnoreCase').Count -eq 1)) 'geen ID in de regels per stap; in de resultaatregel alleen de naam van het beleidsbestand (de pipeline heeft die nodig)'
+        Assert-True ($run.Text.Length -lt 3900) "past in een Run Command ($($run.Text.Length) tekens)"
+    }
+    finally {
+        Remove-TestWorkspace -Path $work
+    }
+}
+
+Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: de herstelvariant krijgt ook een hogere versie als de actieve versie al hoger is, en een versie met drie delen wordt vier delen' -Action {
+    $work = New-TestWorkspace
+    try {
+        $active = @(@{ Id = $denyId; Name = 'RISE-AppControl-Deny'; Version = '1.2.3.7'; Enforced = 'True'; Options = @('Enabled:Unsigned System Integrity Policy') })
+        $run = Invoke-Build -Work $work -Name 'versie' -RecordInit @{ Active = $active }
+        Assert-True ($run.Json.ok -eq $true -and $run.Json.activeVersion -eq '1.2.3.7' -and $run.Json.activeAudit -eq $false -and $run.Json.enforcedVersion -eq '1.2.3.8' -and $run.Json.recoveryVersion -eq '1.2.3.9') "versie 1.2.3.7 geeft 1.2.3.8 en 1.2.3.9`n$($run.Text)"
+        Assert-True ($run.Json.allowVersion -eq 'onbekend') 'zonder toegestane lijst in CiTool staat er onbekend'
+        $three = @(@{ Id = $denyId; Name = 'RISE-AppControl-Deny'; Version = '1.2.3'; Enforced = 'True'; Options = @() })
+        $run = Invoke-Build -Work $work -Name 'drie' -RecordInit @{ Active = $three }
+        Assert-True ($run.Json.ok -eq $true -and $run.Json.enforcedVersion -eq '1.2.3.1' -and $run.Json.recoveryVersion -eq '1.2.3.2') "een versie met drie delen: $($run.Last)"
+    }
+    finally {
+        Remove-TestWorkspace -Path $work
+    }
+}
+
+Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: weigert een pakket dat niet klopt (SHA-256, lengte, stuk ontbreekt, bestand, naam, dubbel, vorm, ontbrekend bestand, kapotte module) en een knop buiten 10 tot en met 90 minuten, zonder iets te registreren' -Action {
+    $work = New-TestWorkspace
+    try {
+        $wrongName = @(@{ Name = 'RiseAppControlPolicy.psm1'; Bytes = $moduleBytes }, @{ Name = 'evil.ps1'; Bytes = [Text.Encoding]::ASCII.GetBytes('x') })
+        $double = @(@{ Name = 'block-list.json'; Bytes = $blockBytes }, @{ Name = 'block-list.json'; Bytes = $blockBytes })
+        $wrongFileSha = @(@{ Name = 'RiseAppControlPolicy.psm1'; Bytes = $moduleBytes; Sha = ('cd' * 32) }, @{ Name = 'block-list.json'; Bytes = $blockBytes })
+        $wrongFileLength = @(@{ Name = 'RiseAppControlPolicy.psm1'; Bytes = $moduleBytes; Length = 5 }, @{ Name = 'block-list.json'; Bytes = $blockBytes })
+        $missingFile = @(@{ Name = 'block-list.json'; Bytes = $blockBytes })
+        $brokenModule = @(@{ Name = 'RiseAppControlPolicy.psm1'; Bytes = [Text.Encoding]::ASCII.GetBytes('function Broken { if ( {') }, @{ Name = 'block-list.json'; Bytes = $blockBytes })
+        $cases = @(
+            @{ Name = 'sha'; Reason = 'sha256'; Args = @{ ShaOverride = ('cd' * 32) } }
+            @{ Name = 'lengte'; Reason = 'length'; Args = @{ LengthDelta = 1 } }
+            @{ Name = 'stuk'; Reason = 'chunk-missing'; Args = @{ SkipChunk = 1 } }
+            @{ Name = 'naam'; Reason = 'target'; Args = @{ Entries = $wrongName } }
+            @{ Name = 'dubbel'; Reason = 'dubbel'; Args = @{ Entries = $double } }
+            @{ Name = 'bestandssha'; Reason = 'file-sha256'; Args = @{ Entries = $wrongFileSha } }
+            @{ Name = 'bestandslengte'; Reason = 'file-sha256'; Args = @{ Entries = $wrongFileLength } }
+            @{ Name = 'ontbreekt'; Reason = 'empty'; Args = @{ Entries = $missingFile } }
+            @{ Name = 'module'; Reason = 'module'; Args = @{ Entries = $brokenModule } }
+            @{ Name = 'kort'; Reason = 'param'; Args = @{ Minutes = 5 } }
+            @{ Name = 'lang'; Reason = 'param'; Args = @{ Minutes = 91 } }
+        )
+        foreach ($case in $cases) {
+            $args1 = $case.Args
+            $run = Invoke-Build -Work $work -Name ('weiger-' + $case.Name) @args1
+            Assert-True ($null -ne $run.Json -and $run.Json.ok -eq $false -and $run.Json.reason -eq $case.Reason) "$($case.Name): reden $($case.Reason) (kreeg: $($run.Last))"
+            Assert-True ($null -eq $run.Record.Registered) "$($case.Name): er is geen herstelknop geregistreerd"
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $run.Root 'enforced\deny.xml'))) "$($case.Name): er is geen beleid gemaakt"
+            Assert-True (@($run.Record.Calls).Count -eq 0) "$($case.Name): er is niet gecompileerd"
+        }
+        $badSize = Invoke-Build -Work $work -Name 'weiger-size' -ChunkCount 2 -SkipChunk 0
+        Assert-True ($badSize.Json.reason -eq 'chunk-missing' -and -not (Test-Path -LiteralPath (Join-Path $badSize.Root 'src'))) 'zonder het eerste stuk wordt er niets uitgepakt'
+    }
+    finally {
+        Remove-TestWorkspace -Path $work
+    }
+}
+
+Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: weigert als de verbodsbasis niet actief is of een versie heeft die niet te lezen is, en meldt een fout bij het compileren en bij de herstelknop' -Action {
+    $work = New-TestWorkspace
+    try {
+        $onlyAllow = @(@{ Id = $allowId; Name = 'RISE-AppControl-Allow-Audit'; Version = '1.0.0.0'; Enforced = 'True'; Options = @() })
+        $run = Invoke-Build -Work $work -Name 'geen-deny' -RecordInit @{ Active = $onlyAllow }
+        Assert-True ($run.Json.ok -eq $false -and $run.Json.reason -eq 'deny-not-active' -and $run.Json.detail -match 'verbodsbasis') "geen verbodsbasis in CiTool: $($run.Last)"
+        $badVersion = @(@{ Id = $denyId; Name = 'RISE-AppControl-Deny-Audit'; Version = 'x.y'; Enforced = 'True'; Options = @() })
+        $run = Invoke-Build -Work $work -Name 'versie-kapot' -RecordInit @{ Active = $badVersion }
+        Assert-True ($run.Json.ok -eq $false -and $run.Json.reason -eq 'version') "een versie die niet te lezen is: $($run.Last)"
+        $run = Invoke-Build -Work $work -Name 'citool-kapot' -RecordInit @{ List = 'fail' }
+        Assert-True ($run.Json.ok -eq $false -and $run.Json.reason -eq 'error' -and $run.Json.detail -match 'CiTool kapot') "CiTool gaf een fout: $($run.Last)"
+        $run = Invoke-Build -Work $work -Name 'compile-kapot' -RecordInit @{ Compile = 'fail' }
+        Assert-True ($run.Json.ok -eq $false -and $run.Json.reason -eq 'compile' -and $run.Json.detail -match 'compileren mislukte' -and $null -eq $run.Record.Registered) "compileren mislukte: $($run.Last)"
+        $run = Invoke-Build -Work $work -Name 'taak-kapot' -RecordInit @{ Task = 'fail' }
+        Assert-True ($run.Json.ok -eq $false -and $run.Json.reason -eq 'task' -and $run.Json.detail -match 'registreren mislukte') "de herstelknop kon niet worden geregistreerd: $($run.Last)"
+        $run = Invoke-Build -Work $work -Name 'taak-weg' -RecordInit @{ Task = 'missing' }
+        Assert-True ($run.Json.ok -eq $false -and $run.Json.reason -eq 'task-missing') "de taak is er na het registreren niet: $($run.Last)"
+        Assert-True ($run.Last -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') 'geen ID in de resultaatregel'
+    }
+    finally {
+        Remove-TestWorkspace -Path $work
+    }
+}
+
+# --- Het controlescript ---
+
+# De XML van de gebeurtenissen zoals wevtutil qe /f:xml ze geeft, de nieuwste eerst.
+function New-EventXml {
+    param([int] $Id, [string] $Time, [string] $Activity, [string] $Data)
+    return ('<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-CodeIntegrity" Guid="{' + $providerGuid + '}"/><EventID>' + $Id + '</EventID><Version>0</Version><Level>3</Level><TimeCreated SystemTime="' + $Time + '"/><EventRecordID>1</EventRecordID><Correlation ActivityID="{' + $Activity + '}"/><Channel>Microsoft-Windows-CodeIntegrity/Operational</Channel><Computer>vm-risetest-1</Computer></System><EventData>' + $Data + '</EventData></Event>')
+}
+
+function New-Block3077 {
+    param([string] $Time, [string] $Activity, [string] $File, [string] $Process = ($volume + '\Windows\System32\cmd.exe'), [string] $Level = '8', [string] $Policy = 'RISE-AppControl-Deny')
+    return (New-EventXml -Id 3077 -Time $Time -Activity $Activity -Data ('<Data Name="File Name">' + $File + '</Data><Data Name="Process Name">' + $Process + '</Data><Data Name="Requested Signing Level">8</Data><Data Name="Validated Signing Level">' + $Level + '</Data><Data Name="Status">0xc0e90002</Data><Data Name="PolicyName">' + $Policy + '</Data><Data Name="PolicyID">{' + $stateGuid + '}</Data>'))
+}
+
+function New-Publisher3089 {
+    param([string] $Time, [string] $Activity, [string] $Publisher)
+    return (New-EventXml -Id 3089 -Time $Time -Activity $Activity -Data ('<Data Name="TotalSignatureCount">1</Data><Data Name="Signature">0</Data><Data Name="PublisherName">' + $Publisher + '</Data><Data Name="IssuerName">Microsoft Code Signing PCA</Data>'))
+}
+
+$userFile = $volume + '\Users\' + 'student1' + '\AppData\Local\Temp\tool-' + $stateGuid + '.exe'
+$mailFile = $volume + '\Temp\' + $mail + '\run.exe'
+$events = @(
+    (New-Block3077 -Time '2026-12-25T10:40:03.1234567Z' -Activity $activity1 -File ($volume + '\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe'))
+    (New-Publisher3089 -Time '2026-12-25T10:40:03.1200000Z' -Activity $activity1 -Publisher 'Microsoft Windows')
+    (New-Block3077 -Time '2026-12-25T10:39:00.5000000Z' -Activity $activity2 -File ($volume + '\Windows\Microsoft.NET\Framework\v4.0.30319\msbuild.exe'))
+    (New-Block3077 -Time '2026-12-25T10:38:00.5000000Z' -Activity $activity3 -File ($volume + '\Windows\System32\wsl.exe') -Level '0')
+    (New-EventXml -Id 3076 -Time '2026-12-25T10:37:00.0000000Z' -Activity $activity4 -Data ('<Data Name="File Name">' + $volume + '\Windows\System32\audit-only.exe</Data>'))
+    (New-Block3077 -Time '2026-12-25T10:36:00.5000000Z' -Activity $activity4 -File $userFile -Process ($volume + '\Windows\explorer.exe'))
+    (New-Block3077 -Time '2026-12-25T10:35:00.5000000Z' -Activity $activity4 -File $mailFile)
+    (New-Block3077 -Time '2026-12-25T10:34:00.5000000Z' -Activity $activity4 -File ($volume + '\Windows\System32\wsl.exe') -Level '0')
+    (New-EventXml -Id 3099 -Time '2026-12-25T10:33:00.0000000Z' -Activity $activity4 -Data '<Data Name="Opt in">1</Data>')
+)
+$eventsXml = ($events -join "`n")
+$manyEvents = @($events)
+for ($i = 1; $i -le 25; $i++) {
+    $manyEvents += (New-Block3077 -Time ('2026-12-25T10:20:{0:D2}.0000000Z' -f $i) -Activity $activity4 -File ($volume + '\Windows\System32\tool' + $i.ToString('D2') + '.exe'))
+}
+$manyEventsXml = ($manyEvents -join "`n")
+
+function New-ControlRecord {
+    param([hashtable] $Init = @{})
+    $record = @{
+        Calls = @()
+        List = ''
+        Boot = ''
+        Update = ''
+        UpdateExit = 0
+        Sha = ''
+        ShaValue = $cipSha
+        TaskFound = $true
+        TaskState = 'Ready'
+        TaskLast = [datetime] '1999-11-30T00:00:00Z'
+        TaskResult = 267011
+        TaskNext = [datetime] '2026-12-25T11:30:00Z'
+        TaskInfo = ''
+        Remove = ''
+        Events = ''
+        EventsXml = $eventsXml
+        Policies = @(
+            @{ Name = 'RISE-AppControl-Deny'; Version = '1.0.0.1'; Enforced = 'True'; Authorized = 'True'; Options = @('Enabled:Unsigned System Integrity Policy', 'Enabled:Advanced Boot Options Menu', 'Enabled:Boot Audit On Failure', 'Enabled:Script Enforcement', 'Enabled:Dynamic Code Security') }
+            @{ Name = 'RISE-AppControl-Allow-Audit'; Version = '1.0.0.0'; Enforced = 'True'; Authorized = 'True'; Options = @('Enabled:Unsigned System Integrity Policy', ' enabled:audit mode ') }
+            @{ Name = 'DefaultWindows'; Version = '10.0.0.0'; Enforced = 'True'; Authorized = 'True'; Options = @() }
+        )
+    }
+    foreach ($key in $Init.Keys) { $record[$key] = $Init[$key] }
+    return $record
+}
+
+$controlProviderText = @'
+$RiseVariantProviders = @{
+    Now = { [datetime] '2026-12-25T10:30:00Z' }
+    BootTime = {
+        if ($Record.Boot -eq 'fail') { throw 'geen opstarttijd' }
+        [datetime] '2026-12-25T10:05:00Z'
+    }
+    CiTool = {
+        if ($Record.List -eq 'fail') { throw 'CiTool kapot' }
+        $Record.Policies
+    }
+    CiToolUpdate = {
+        param($Path)
+        $Record.Calls = $Record.Calls + ('CiToolUpdate ' + $Path)
+        if ($Record.Update -eq 'fail') { throw 'CiTool draait niet' }
+        @{ Exit = $Record.UpdateExit; Lines = @('CiTool klaar', 'tweede regel') }
+    }
+    Sha256 = {
+        param($Path)
+        $Record.Calls = $Record.Calls + ('Sha256 ' + $Path)
+        if ($Record.Sha -eq 'fail') { throw 'geen controlesom' }
+        $Record.ShaValue
+    }
+    TaskInfo = {
+        param($Name)
+        if ($Record.TaskInfo -eq 'fail') { throw 'taken niet te lezen' }
+        if (-not $Record.TaskFound) { return @{ Found = $false } }
+        @{ Found = $true; State = $Record.TaskState; Last = $Record.TaskLast; Result = $Record.TaskResult; Next = $Record.TaskNext }
+    }
+    RemoveTask = {
+        param($Name)
+        $Record.Calls = $Record.Calls + ('RemoveTask ' + $Name)
+        if ($Record.Remove -eq 'fail') { throw 'weghalen mislukte' }
+        $Record.TaskFound = $false
+    }
+    Events = {
+        param($Log, $Since, $Max)
+        $Record.Calls = $Record.Calls + ('Events ' + $Log + ' ' + $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') + ' ' + $Max)
+        if ($Record.Events -eq 'fail') { throw 'wevtutil qe mislukte' }
+        @([regex]::Matches($Record.EventsXml, '(?s)<Event[ >].*?</Event>') | ForEach-Object { $_.Value })
+    }
+}
+'@
+
+# Draait het controlescript met nepbronnen. Geeft de uitvoerregels, de tekst, de JSON van de resultaatregel en het register.
+function Invoke-Control {
+    param([string] $Part, [hashtable] $RecordInit = @{}, [string] $Since = '2026-12-25T10:00:00Z', [string] $Cip = ($variantRoot + '\enforced\' + $cipName), [string] $CipSha = $cipSha)
+    $Record = New-ControlRecord -Init $RecordInit
+    $RiseVariantPart = $Part
+    $RiseVariantRoot = $variantRoot
+    $RiseVariantTaskName = 'RISE-Variant-Test'
+    $RiseVariantSince = $Since
+    $RiseVariantCip = $Cip
+    $RiseVariantCipSha = $CipSha
+    $RiseVariantProviders = & ([scriptblock]::Create($controlProviderText + "`n`$RiseVariantProviders"))
+    $output = @(& $controlScript)
+    $last = [string] $output[$output.Count - 1]
+    $json = $null
+    if ($last -match '^RISE-VCONTROL (\{.*\})$') { $json = $Matches[1] | ConvertFrom-Json }
+    $chars = 0
+    foreach ($line in $output) { $chars += ([string] $line).Length + 1 }
+    return [pscustomobject]@{ Output = $output; Text = ($output -join "`n"); Last = $last; Json = $json; Record = $Record; Chars = $chars }
+}
+
+Invoke-ImageTest -Name 'Control-AppControlVariant.ps1 deel state: de beleidsbestanden van RISE volgens CiTool (versie, geladen, auditoptie), de opstarttijd, de tijd en de taalmodus, zonder ID''s en zonder beleid van Windows' -Action {
+    $run = Invoke-Control -Part 'state'
+    $json = $run.Json
+    Assert-True ($null -ne $json -and $json.ok -eq $true -and $json.part -eq 'state') "een geldige resultaatregel`n$($run.Text)"
+    Assert-True ($json.now -eq '2026-12-25T10:30:00Z' -and $json.boot -eq '2026-12-25T10:05:00Z' -and $json.lang -eq 'FullLanguage') 'de tijd, de opstarttijd en de taalmodus staan in het formaat dat de pipeline leest (yyyy-MM-ddTHH:mm:ssZ)'
+    Assert-True ($json.denyVersion -eq '1.0.0.1' -and $json.denyActive -eq 'True' -and $json.denyAudit -eq 'false') 'de verbodsbasis: versie, geladen, geen audit'
+    Assert-True ($json.allowVersion -eq '1.0.0.0' -and $json.allowActive -eq 'True' -and $json.allowAudit -eq 'true') 'de toegestane lijst: audit, ook met spaties en kleine letters in de optie'
+    Assert-Equal 2 $json.policies 'twee beleidsbestanden van RISE; DefaultWindows telt niet mee'
+    Assert-True ($run.Text.Contains('BELEID deny RISE-AppControl-Deny versie 1.0.0.1 geladen True toegestaan True audit false opties 5') -and $run.Text.Contains('BELEID allow RISE-AppControl-Allow-Audit versie 1.0.0.0') -and -not $run.Text.Contains('DefaultWindows')) "de regels per beleid`n$($run.Text)"
+    Assert-True ($run.Text -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -and $run.Text.StartsWith('VARIANT-CONTROL begin state')) 'geen ID in de uitvoer'
+    $failed = Invoke-Control -Part 'state' -RecordInit @{ List = 'fail'; Boot = 'fail' }
+    Assert-True ($failed.Json.ok -eq $true -and $failed.Json.policies -eq -1 -and $failed.Json.boot -eq '' -and $failed.Text.Contains('BELEID niet gelezen (CiTool kapot)') -and $failed.Text.Contains('opgestart onbekend')) "een bron die faalt breekt niets af`n$($failed.Text)"
+    $none = Invoke-Control -Part 'state' -RecordInit @{ Policies = @(@{ Name = 'DefaultWindows'; Version = '10.0.0.0'; Enforced = 'True'; Authorized = 'True'; Options = @() }) }
+    Assert-True ($none.Json.policies -eq 0 -and $none.Text.Contains('geen beleid van RISE')) 'zonder beleid van RISE: een regel met de reden'
+}
+
+Invoke-ImageTest -Name 'Control-AppControlVariant.ps1 deel activate: CiTool --update-policy alleen met een beleidsbestand onder de map van de variant en de SHA-256 van de bouwstap; elke andere vraag wordt geweigerd zonder CiTool' -Action {
+    $run = Invoke-Control -Part 'activate'
+    Assert-True ($run.Json.ok -eq $true -and $run.Json.exit -eq 0) "CiTool draaide met afsluitcode 0`n$($run.Text)"
+    Assert-Equal 'Sha256 ' (@($run.Record.Calls)[0]).Substring(0, 7) 'eerst de controlesom'
+    Assert-Equal ('CiToolUpdate ' + $variantRoot + '\enforced\' + $cipName) (@($run.Record.Calls)[1]) 'dan CiTool met het pad uit de pipeline'
+    Assert-True ($run.Text.Contains('ACTIVEER CiTool --update-policy gaf afsluitcode 0') -and $run.Text.Contains('ACTIVEER uitvoer: CiTool klaar')) 'de uitvoer'
+    $recovery = Invoke-Control -Part 'activate' -Cip ($variantRoot + '\recovery\' + $cipName)
+    Assert-True ($recovery.Json.ok -eq $true) 'ook de herstelvariant mag'
+
+    foreach ($bad in @(
+            @{ Name = 'een pad buiten de map'; Cip = ('C:\Windows\Temp\other\enforced\' + $cipName); Sha = $cipSha },
+            @{ Name = 'een pad met ..'; Cip = ($variantRoot + '\enforced\..\evil\' + $cipName); Sha = $cipSha },
+            @{ Name = 'een andere extensie'; Cip = ($variantRoot + '\enforced\' + '{00000000-0000-0000-0000-000000000801}.exe'); Sha = $cipSha },
+            @{ Name = 'een andere submap'; Cip = ($variantRoot + '\src\' + $cipName); Sha = $cipSha },
+            @{ Name = 'een naam zonder GUID'; Cip = ($variantRoot + '\enforced\policy.cip'); Sha = $cipSha },
+            @{ Name = 'een controlesom in hoofdletters'; Cip = ($variantRoot + '\enforced\' + $cipName); Sha = ('AB' * 32) },
+            @{ Name = 'een te korte controlesom'; Cip = ($variantRoot + '\enforced\' + $cipName); Sha = 'abcd' },
+            @{ Name = 'geen pad'; Cip = ''; Sha = $cipSha }
+        )) {
+        $refused = Invoke-Control -Part 'activate' -Cip $bad.Cip -CipSha $bad.Sha
+        Assert-True ($refused.Json.ok -eq $false -and $refused.Json.reason -eq 'param' -and @($refused.Record.Calls).Count -eq 0) "$($bad.Name): geweigerd zonder een bron aan te roepen`n$($refused.Text)"
+    }
+    $mismatch = Invoke-Control -Part 'activate' -RecordInit @{ ShaValue = ('cd' * 32) }
+    Assert-True ($mismatch.Json.ok -eq $false -and $mismatch.Json.reason -eq 'sha256' -and -not (@($mismatch.Record.Calls) -join ' ').Contains('CiToolUpdate')) 'een andere SHA-256: geweigerd en CiTool is niet aangeroepen'
+    $unreadable = Invoke-Control -Part 'activate' -RecordInit @{ Sha = 'fail' }
+    Assert-True ($unreadable.Json.ok -eq $false -and $unreadable.Json.reason -eq 'sha256-unreadable' -and -not (@($unreadable.Record.Calls) -join ' ').Contains('CiToolUpdate')) 'een controlesom die niet te berekenen is: geweigerd'
+    $crash = Invoke-Control -Part 'activate' -RecordInit @{ Update = 'fail' }
+    Assert-True ($crash.Json.ok -eq $false -and $crash.Json.reason -eq 'citool' -and $crash.Text.Contains('CiTool draaide niet')) 'CiTool dat niet draait: ok false'
+    $exit = Invoke-Control -Part 'activate' -RecordInit @{ UpdateExit = 5 }
+    Assert-True ($exit.Json.ok -eq $false -and $exit.Json.exit -eq 5) 'een afsluitcode die niet 0 is: ok false met de code'
+}
+
+Invoke-ImageTest -Name 'Control-AppControlVariant.ps1 deel task: bestaat de herstelknop, is ze afgegaan (laatste uitvoering en uitkomst) en wanneer gaat ze af' -Action {
+    $never = Invoke-Control -Part 'task'
+    Assert-True ($never.Json.ok -eq $true -and $never.Json.found -eq 'true' -and $never.Json.ran -eq 'false' -and $never.Json.state -eq 'Ready' -and $never.Json.lastResult -eq '267011' -and $never.Json.last -eq '') "een taak die nooit liep (laatste uitvoering in 1999)`n$($never.Text)"
+    Assert-True ($never.Text.Contains('laatste uitvoering nooit met uitkomst 267011') -and $never.Text.Contains('volgende 2026-12-25 11:30:00Z')) 'de regel'
+    $ran = Invoke-Control -Part 'task' -RecordInit @{ TaskLast = [datetime] '2026-12-25T11:00:05Z'; TaskResult = 0; TaskState = 'Ready' }
+    Assert-True ($ran.Json.ran -eq 'true' -and $ran.Json.last -eq '2026-12-25T11:00:05Z' -and $ran.Json.lastResult -eq '0') "een taak die afging`n$($ran.Text)"
+    $absent = Invoke-Control -Part 'task' -RecordInit @{ TaskFound = $false }
+    Assert-True ($absent.Json.ok -eq $true -and $absent.Json.found -eq 'false' -and $absent.Json.ran -eq 'false' -and $absent.Text.Contains('bestaat niet')) 'een taak die er niet is'
+    $broken = Invoke-Control -Part 'task' -RecordInit @{ TaskInfo = 'fail' }
+    Assert-True ($broken.Json.ok -eq $false -and $broken.Json.found -eq 'unknown' -and $broken.Text.Contains('TAAK niet gelezen (taken niet te lezen)')) 'een bron die faalt: ok false, onbekend'
+}
+
+Invoke-ImageTest -Name 'Control-AppControlVariant.ps1 deel remove: haalt de herstelknop weg en controleert dat ze weg is; ok false als ze blijft staan' -Action {
+    $run = Invoke-Control -Part 'remove'
+    Assert-True ($run.Json.ok -eq $true -and $run.Json.existed -eq 'true' -and $run.Json.removed -eq 'true' -and $run.Text.Contains('HERSTELKNOP RISE-Variant-Test: weggehaald')) "weggehaald`n$($run.Text)"
+    Assert-True (@($run.Record.Calls) -contains 'RemoveTask RISE-Variant-Test') 'de bron RemoveTask is aangeroepen'
+    $absent = Invoke-Control -Part 'remove' -RecordInit @{ TaskFound = $false }
+    Assert-True ($absent.Json.ok -eq $true -and $absent.Json.existed -eq 'false' -and $absent.Json.removed -eq 'true' -and $absent.Text.Contains('was er niet') -and @($absent.Record.Calls).Count -eq 0) 'een taak die er niet is: niets aangeroepen, ok'
+    $stays = Invoke-Control -Part 'remove' -RecordInit @{ Remove = 'fail' }
+    Assert-True ($stays.Json.ok -eq $false -and $stays.Json.removed -eq 'false' -and $stays.Text.Contains('NIET weggehaald') -and $stays.Text.Contains('weghalen mislukte')) 'een taak die blijft staan: ok false'
+}
+
+Invoke-ImageTest -Name 'Control-AppControlVariant.ps1 deel window: de blokkades 3077 per bestand (nieuwste eerst), met de uitgever uit 3089, het proces, het niveau en het beleid; gemaskeerd, begrensd en zonder 3076' -Action {
+    $run = Invoke-Control -Part 'window'
+    $json = $run.Json
+    Assert-True ($null -ne $json -and $json.ok -eq $true -and $json.part -eq 'window') "een geldige resultaatregel`n$($run.Text)"
+    Assert-True ($json.blocks -eq 6 -and $json.distinct -eq 4 -and $json.read -eq 9 -and $json.capped -eq 'false') "6 blokkades van 4 bestanden uit 9 gebeurtenissen (3076, 3089 en 3099 tellen niet als blokkade): $($run.Last)"
+    Assert-True ($json.first -eq '2026-12-25T10:34:00.5000000Z' -and $json.last -eq '2026-12-25T10:40:03.1234567Z') 'de eerste en de laatste tijd'
+    Assert-True ($run.Text.Contains('VENSTER 3077 vanaf 2026-12-25 10:00:00Z: 6 blokkades van 4 bestanden (9 gebeurtenissen gelezen')) 'de kop'
+    Assert-True ($run.Text.Contains('BLOK 2x msbuild.exe | pad <vol>\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe | proces cmd.exe | uitgever Microsoft Windows | niveau 8 | beleid RISE-AppControl-Deny')) "msbuild.exe: twee keer (twee hoofdletters), de uitgever uit 3089 van dezelfde activiteit, gemaskeerd volume`n$($run.Text)"
+    Assert-True ($run.Text.Contains('BLOK 2x wsl.exe | pad <vol>\Windows\System32\wsl.exe | proces cmd.exe | uitgever - | niveau 0 | beleid RISE-AppControl-Deny')) 'wsl.exe: zonder 3089 een streepje als uitgever'
+    Assert-True ($run.Text.Contains('<vol>\Users\<user>\AppData\Local\Temp\tool-<id>.exe') -and -not $run.Text.Contains('student1') -and $run.Text.Contains('| proces explorer.exe |')) 'een profielmap en een GUID zijn gemaskeerd'
+    Assert-True ($run.Text.Contains('<upn>') -and -not $run.Text.Contains($mail)) 'een e-mailadres is gemaskeerd'
+    Assert-True ($run.Text -notmatch 'audit-only\.exe') '3076 telt niet mee'
+    $order = @($run.Output | Where-Object { $_ -like 'BLOK *x *' } | ForEach-Object { ($_ -split ' ')[1] })
+    Assert-Equal '2x,2x,1x,1x' ($order -join ',') 'de bestanden staan op aantal (aflopend)'
+    Assert-Equal 'Events Microsoft-Windows-CodeIntegrity/Operational 2026-12-25T10:00:00Z 1500' (@($run.Record.Calls)[0]) 'de bron kreeg het logboek, het begin van het venster en de grens'
+    Assert-True ($run.Chars -lt 3900 -and @($run.Output | Where-Object { $_ -cnotmatch '^[\x20-\x7e]*$' }).Count -eq 0) "ASCII en korter dan 4096 tekens ($($run.Chars))"
+
+    $many = Invoke-Control -Part 'window' -RecordInit @{ EventsXml = $manyEventsXml }
+    Assert-True ($many.Json.ok -eq $true -and $many.Json.blocks -eq 31 -and $many.Json.distinct -eq 29) "29 bestanden: $($many.Last)"
+    Assert-True ($many.Chars -lt 3900) "de uitvoer past in een Run Command ($($many.Chars) tekens)"
+    Assert-True ($many.Text -match '(?m)^BLOK nog 7 bestanden niet getoond$|(?m)^\(nog \d+ regels niet getoond: de uitvoer is begrensd\)$') 'wat niet getoond is, staat erbij (22 bestanden getoond, 7 niet)'
+
+    $empty = Invoke-Control -Part 'window' -RecordInit @{ EventsXml = '' }
+    Assert-True ($empty.Json.ok -eq $true -and $empty.Json.blocks -eq 0 -and $empty.Json.distinct -eq 0 -and $empty.Json.read -eq 0 -and $empty.Json.first -eq '') 'zonder gebeurtenissen: nul blokkades'
+    $broken = Invoke-Control -Part 'window' -RecordInit @{ Events = 'fail' }
+    Assert-True ($broken.Json.ok -eq $false -and $broken.Json.reason -eq 'read' -and $broken.Text.Contains('wevtutil qe mislukte')) 'een logboek dat niet te lezen is: ok false'
+    foreach ($badSince in '', 'gisteren', '2026-12-25 10:00:00', '2026-12-25T10:00:00') {
+        $refused = Invoke-Control -Part 'window' -Since $badSince
+        Assert-True ($refused.Json.ok -eq $false -and $refused.Json.reason -eq 'since' -and @($refused.Record.Calls).Count -eq 0) "een begintijd die niet klopt ('$badSince'): niets gelezen"
+    }
+}
+
+Invoke-ImageTest -Name 'Control-AppControlVariant.ps1: een onbekend deel geeft een regel en een resultaatregel zonder het deel te gebruiken' -Action {
+    $run = Invoke-Control -Part 'iets-anders; Remove-Item'
+    Assert-True ($run.Last -eq 'RISE-VCONTROL {"ok":false,"part":"iets-anders;Remove-Item","reason":"unknown-part"}' -or $run.Last -match '^RISE-VCONTROL \{"ok":false,"part":"[A-Za-z0-9._-]*","reason":"unknown-part"\}$') "een onbekend deel`n$($run.Last)"
+    Assert-Equal 0 @($run.Record.Calls).Count 'er is geen bron aangeroepen'
+}
+
+if ($null -ne $windowsPowerShell) {
+    # Een waarde als tekst in een script: hashtables, lijsten, getallen, tijden en teksten, zodat de gegevens als letterlijke tekst in een kindproces in Constrained Language Mode komen.
+    function ConvertTo-LiteralText {
+        param($Value)
+        if ($null -eq $Value) { return '$null' }
+        if ($Value -is [bool]) { return $(if ($Value) { '$true' } else { '$false' }) }
+        if ($Value -is [int]) { return [string] $Value }
+        if ($Value -is [datetime]) { return ('[datetime] ''' + $Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') + '''') }
+        if ($Value -is [hashtable]) {
+            $pairs = @()
+            foreach ($key in $Value.Keys) { $pairs += ($key + ' = ' + (ConvertTo-LiteralText $Value[$key])) }
+            return ('@{ ' + ($pairs -join '; ') + ' }')
+        }
+        if ($Value -is [array]) { return ('@(' + ((@($Value | ForEach-Object { ConvertTo-LiteralText $_ })) -join ', ') + ')') }
+        return ('''' + ([string] $Value).Replace('''', '''''') + '''')
+    }
+
+    function Start-Child {
+        param([string] $File)
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $windowsPowerShell.Source
+        $info.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $File + '"'
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.UseShellExecute = $false
+        $process = [System.Diagnostics.Process]::Start($info)
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $stderr = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; Stdout = $stdout; Stderr = $stderr }
+    }
+
+    # Het kindproces voor het controlescript: de variabelen van de pipeline, het register als letterlijke tekst, de nepbronnen als tekst, en met Clm de taalmodus Constrained Language Mode.
+    function Invoke-ControlChild {
+        param([string] $Work, [string] $Part, [bool] $Clm, [bool] $Real, [hashtable] $RecordInit = @{}, [string] $Since = '2026-12-25T10:00:00Z', [string] $Cip = ($variantRoot + '\enforced\' + $cipName))
+        $driver = New-Object System.Collections.Generic.List[string]
+        $driver.Add('$ErrorActionPreference = ''Stop''')
+        $driver.Add('$RiseVariantPart = ''' + $Part + '''')
+        $driver.Add('$RiseVariantSince = ''' + $Since + '''')
+        $driver.Add('$RiseVariantCip = ''' + $Cip + '''')
+        $driver.Add('$RiseVariantCipSha = ''' + $cipSha + '''')
+        if ($Real) {
+            $driver.Add('$RiseVariantRoot = ''' + (Join-Path $Work 'rise-variant') + '''')
+            $driver.Add('$RiseVariantTaskName = ''RISE-Variant-Test-Absent''')
+        }
+        else {
+            $driver.Add('$RiseVariantRoot = ''' + $variantRoot + '''')
+            $driver.Add('$RiseVariantTaskName = ''RISE-Variant-Test''')
+            $driver.Add('$Record = ' + (ConvertTo-LiteralText (New-ControlRecord -Init $RecordInit)))
+            $driver.Add($controlProviderText)
+        }
+        if ($Clm) { $driver.Add('$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage''') }
+        $driver.Add('& ''' + $controlScript + '''')
+        $file = Join-Path $Work ('driver-control-' + $Part + '-' + [int] $Clm + '-' + [int] $Real + '.ps1')
+        [IO.File]::WriteAllText($file, ($driver -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        return (Start-Child -File $file)
+    }
+
+    Invoke-ImageTest -Name 'Constrained Language Mode: elk deel van het controlescript draait met de nepbronnen in een kindproces (Windows PowerShell 5.1) zonder blokkade en geeft dezelfde uitvoer als in FullLanguage' -Action {
+        $work = New-TestWorkspace
+        try {
+            foreach ($part in 'state', 'activate', 'task', 'remove', 'window') {
+                $full = Invoke-ControlChild -Work $work -Part $part -Clm $false -Real $false
+                $clm = Invoke-ControlChild -Work $work -Part $part -Clm $true -Real $false
+                Assert-Equal 0 $full.ExitCode "deel $part : het kindproces slaagt in FullLanguage ($($full.Stderr) $($full.Stdout))"
+                Assert-Equal 0 $clm.ExitCode "deel $part : het kindproces slaagt in Constrained Language Mode ($($clm.Stderr) $($clm.Stdout))"
+                Assert-True ($clm.Stdout -notmatch 'Cannot invoke method|supported only on core types|not allowed in this language mode|Cannot convert|is not recognized') "deel $part : geen blokkade van Constrained Language Mode in de uitvoer`n$($clm.Stdout)"
+                Assert-True ($clm.Stdout -match "(?m)^VARIANT-CONTROL begin $part" -and $clm.Stdout -match "(?m)^RISE-VCONTROL \{""ok"":true,""part"":""$part""") "deel $part : de uitvoer gaat door tot de resultaatregel`n$($clm.Stdout)"
+                if ($part -eq 'state') {
+                    Assert-Equal ($full.Stdout -replace 'FullLanguage', 'LANG') ($clm.Stdout -replace 'ConstrainedLanguage', 'LANG') 'deel state: dezelfde uitvoer, behalve de taalmodus'
+                    Assert-True ($clm.Stdout.Contains('"lang":"ConstrainedLanguage"')) 'deel state: de taalmodus van de sessie staat in de resultaatregel'
+                }
+                else {
+                    Assert-Equal $full.Stdout $clm.Stdout "deel $part : dezelfde uitvoer als in FullLanguage"
+                }
+            }
+            $window = Invoke-ControlChild -Work $work -Part 'window' -Clm $true -Real $false
+            Assert-True ($window.Stdout.Contains('BLOK 2x msbuild.exe | pad <vol>\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe | proces cmd.exe | uitgever Microsoft Windows')) 'in Constrained Language Mode groeperen en maskeren de blokkades'
+            $state = Invoke-ControlChild -Work $work -Part 'state' -Clm $true -Real $false
+            Assert-True ($state.Stdout.Contains('"denyVersion":"1.0.0.1"') -and $state.Stdout.Contains('"boot":"2026-12-25T10:05:00Z"')) 'in Constrained Language Mode zijn de versie en de opstarttijd er'
+        }
+        finally {
+            Remove-TestWorkspace -Path $work
+        }
+    }
+
+    Invoke-ImageTest -Name 'Control-AppControlVariant.ps1 met de echte standaardbronnen (alleen lezen; activate weigert een pad buiten de map), in FullLanguage en in Constrained Language Mode: elk deel eindigt met een geldige resultaatregel' -Action {
+        $work = New-TestWorkspace
+        try {
+            foreach ($clmMode in $false, $true) {
+                $mode = $(if ($clmMode) { 'Constrained Language Mode' } else { 'FullLanguage' })
+                foreach ($part in 'state', 'activate', 'task', 'remove', 'window', 'onbekend') {
+                    $run = Invoke-ControlChild -Work $work -Part $part -Clm $clmMode -Real $true -Cip 'C:\Windows\Temp\ergens-anders\enforced\x.cip'
+                    Assert-Equal 0 $run.ExitCode "$mode, deel ${part}: het kindproces slaagt ($($run.Stderr) $($run.Stdout))"
+                    Assert-True ($run.Stdout -match "(?m)^VARIANT-CONTROL begin $part\r?$") "$mode, deel ${part}: de eerste regel"
+                    Assert-True ($run.Stdout -match "(?m)^RISE-VCONTROL \{""ok"":(true|false),""part"":""$part""") "$mode, deel ${part}: een geldige resultaatregel`n$($run.Stdout)"
+                    Assert-True ($run.Stdout -notmatch 'Cannot invoke method|supported only on core types|not allowed in this language mode') "$mode, deel ${part}: geen blokkade van de taalmode"
+                    Assert-True (@($run.Stdout -split "`r?`n" | Where-Object { $_ -cnotmatch '^[\x20-\x7e]*$' }).Count -eq 0) "$mode, deel ${part}: alleen ASCII"
+                    Assert-True ($run.Stdout.Length -lt 3900) "$mode, deel ${part}: past in een Run Command ($($run.Stdout.Length) tekens)"
+                    if ($part -eq 'state') { Assert-True ($run.Stdout -match '(?m)^TIJD nu ') "$mode : de tijd en de taalmodus geven een regel" }
+                    if ($part -eq 'activate') { Assert-True ($run.Stdout.Contains('"reason":"param"')) "$mode : een pad buiten de map wordt geweigerd" }
+                    if ($part -eq 'task') { Assert-True ($run.Stdout.Contains('"found":"false"')) "$mode : de taak die er niet is" }
+                    if ($part -eq 'remove') { Assert-True ($run.Stdout.Contains('"existed":"false"')) "$mode : een taak die er niet is, wordt niet aangeraakt" }
+                }
+            }
+        }
+        finally {
+            Remove-TestWorkspace -Path $work
+        }
+    }
+
+    Invoke-ImageTest -Name 'Build-AppControlVariant.ps1 in Constrained Language Mode: weigert direct met reden language-mode, zonder iets te doen' -Action {
+        $work = New-TestWorkspace
+        try {
+            $driver = @(
+                '$ErrorActionPreference = ''Stop'''
+                '$RiseVariantChunks = 1'
+                '$RiseVariantLength = 10'
+                ('$RiseVariantSha256 = ''' + $cipSha + '''')
+                '$RiseVariantMinutes = 60'
+                ('$RiseVariantRoot = ''' + (Join-Path $work 'rise-variant') + '''')
+                '$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage'''
+                ('& ''' + $buildScript + '''')) -join "`n"
+            $file = Join-Path $work 'driver-build-clm.ps1'
+            [IO.File]::WriteAllText($file, $driver, (New-Object System.Text.UTF8Encoding($false)))
+            $run = Start-Child -File $file
+            Assert-Equal 0 $run.ExitCode "het kindproces slaagt ($($run.Stderr) $($run.Stdout))"
+            Assert-True ($run.Stdout -match '(?m)^RISE-VARIANT \{"ok":false,"action":"build","reason":"language-mode","detail":""\}\r?$') "de reden is language-mode`n$($run.Stdout)"
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $work 'rise-variant'))) 'er is niets aangemaakt'
+        }
+        finally {
+            Remove-TestWorkspace -Path $work
+        }
+    }
+}
+else {
+    'SKIP: powershell.exe ontbreekt; de proeven in Windows PowerShell 5.1 en Constrained Language Mode zijn niet gedraaid.' | Out-Host
+}
+
+Write-TestSummary

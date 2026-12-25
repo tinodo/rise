@@ -1,0 +1,434 @@
+# Control-AppControlVariant.ps1 - draait met Run Command op de test-VM (SYSTEM, Windows PowerShell 5.1, alleen ASCII), alleen voor de gehandhaafde variant van mode test (postBuild.appControlVariant) en
+# alleen op de wegwerp test-VM van de run. Het script gebruikt alleen cmdlets, native opdrachten en gewone operators, zodat het ook draait als Run Command onder de gehandhaafde variant in Constrained
+# Language Mode loopt (Build-AppControlVariant.ps1 heeft FullLanguage nodig en draait daarom alleen voor de activering). De pipeline zet voor dit script $RiseVariantPart en de gegevens van het deel:
+#   state     de beleidsbestanden van RISE volgens CiTool (verbodsbasis en toegestane lijst: versie, geladen, auditoptie), de opstarttijd en de taalmodus van deze sessie;
+#   activate  CiTool.exe --update-policy met de gehandhaafde variant ($RiseVariantCip, $RiseVariantCipSha): het pad moet onder $RiseVariantRoot\enforced of \recovery staan en de SHA-256 moet kloppen;
+#   task      de staat van de herstelknop (de taak RISE-Variant-Recovery): bestaat ze, is ze afgegaan (laatste uitvoering en uitkomst) en wanneer gaat ze af;
+#   remove    de herstelknop weghalen (Unregister-ScheduledTask, anders schtasks /delete) en controleren dat ze weg is;
+#   window    wat de gehandhaafde variant blokkeerde vanaf $RiseVariantSince (yyyy-MM-ddTHH:mm:ssZ): gebeurtenissen 3077 van Code Integrity, per bestand geteld, met de uitgever uit 3089 (zelfde
+#             ActivityID), het proces, het ondertekeningsniveau en het beleid. Alleen lezen; de XML komt van wevtutil qe.
+# De uitvoer is korter dan 4096 tekens (de grens van Run Command), gemaskeerd (GUID's, SID's, gebruikersmappen, namen van e-mailadressen) en eindigt met
+# RISE-VCONTROL {"ok":true,"part":"state",...}. De tests zetten $RiseVariantProviders (nepbronnen) en $RiseVariantRoot.
+$ErrorActionPreference = 'Continue'
+$part = ''
+if (Test-Path variable:RiseVariantPart) { $part = [string] $RiseVariantPart }
+$root = 'C:\Windows\Temp\rise-variant'
+if (Test-Path variable:RiseVariantRoot) { $root = [string] $RiseVariantRoot }
+$taskName = 'RISE-Variant-Recovery'
+if (Test-Path variable:RiseVariantTaskName) { $taskName = [string] $RiseVariantTaskName }
+$sinceText = ''
+if (Test-Path variable:RiseVariantSince) { $sinceText = [string] $RiseVariantSince }
+$cipPath = ''
+if (Test-Path variable:RiseVariantCip) { $cipPath = [string] $RiseVariantCip }
+$cipSha = ''
+if (Test-Path variable:RiseVariantCipSha) { $cipSha = [string] $RiseVariantCipSha }
+$override = @{}
+if (Test-Path variable:RiseVariantProviders) { $override = $RiseVariantProviders }
+$script:Lines = @()
+$script:Chars = 0
+$script:Skipped = 0
+$script:MaxChars = 3500
+$ciLog = 'Microsoft-Windows-CodeIntegrity/Operational'
+
+# Maskeert wat niet in een samenvatting van een publieke repository hoort: GUID's, SID's, profielmappen en e-mailadressen.
+function Protect-Text {
+    param([AllowNull()][string] $Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $t = [regex]::Replace($Text, '(?i)\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?', '<id>')
+    $t = [regex]::Replace($t, '(?i)S-1-(?:5-21|12-1|5-5)(?:-[0-9]+)+', 'S-1-<sid>')
+    $t = [regex]::Replace($t, '(?i)(\\Users\\)(?!(?:Public|Default|Default User|All Users)(?:\\|$|[\s"''<>|]))([^\\\s"''<>|]+)', '$1<user>')
+    $t = [regex]::Replace($t, '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+', '<upn>')
+    $t = [regex]::Replace($t, '(?i)\\Device\\HarddiskVolume[0-9]+', '<vol>')
+    return $t
+}
+
+function ConvertTo-Ascii {
+    param([AllowNull()][string] $Text, [int] $Max = 150)
+    if ($null -eq $Text) { return '' }
+    $t = [regex]::Replace($Text, '[\r\n\t]+', ' ')
+    $t = [regex]::Replace($t, '[^\x20-\x7E]', '?')
+    $t = [regex]::Replace($t, ' {2,}', ' ')
+    $t = $t.Trim()
+    if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max - 3) + '...' }
+    return $t
+}
+
+function Get-Excerpt {
+    param([AllowNull()][string] $Text, [int] $Max = 150)
+    return (ConvertTo-Ascii -Text (Protect-Text -Text $Text) -Max $Max)
+}
+
+function Add-Line {
+    param([AllowNull()][string] $Text, [int] $Max = 160)
+    $line = Get-Excerpt -Text $Text -Max $Max
+    if (($script:Chars + $line.Length + 1) -gt $script:MaxChars) {
+        $script:Skipped = $script:Skipped + 1
+        return
+    }
+    $script:Lines += $line
+    $script:Chars = $script:Chars + $line.Length + 1
+}
+
+# Een woord of getal voor een JSON-waarde: alleen letters, cijfers, punt, min, underscore en dubbele punt (de tijden).
+function ConvertTo-Token {
+    param([AllowNull()][string] $Text, [int] $Max = 40)
+    $t = [regex]::Replace([string] $Text, '[^A-Za-z0-9._:-]', '')
+    if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max) }
+    return $t
+}
+
+function Get-Scalar {
+    param($Object, [string] $Name)
+    if ($null -eq $Object) { return '' }
+    if ($Object -is [hashtable]) {
+        if ($Object.ContainsKey($Name)) { return [string] $Object[$Name] }
+        return ''
+    }
+    $items = @($Object | Select-Object -ExpandProperty $Name -ErrorAction SilentlyContinue)
+    if ($items.Count -eq 0) { return '' }
+    return [string] $items[0]
+}
+
+function Get-List {
+    param($Object, [string] $Name)
+    if ($null -eq $Object) { return @() }
+    if ($Object -is [hashtable]) {
+        if ($Object.ContainsKey($Name)) { return @($Object[$Name]) }
+        return @()
+    }
+    return @($Object | Select-Object -ExpandProperty $Name -ErrorAction SilentlyContinue)
+}
+
+function Format-Time {
+    param($Time)
+    if ($Time -is [datetime]) { return ($Time.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + 'Z') }
+    return 'onbekend'
+}
+
+# De standaardbronnen: alleen cmdlets en native opdrachten.
+$script:Default = @{}
+$script:Default['Now'] = { Get-Date }
+$script:Default['BootTime'] = {
+    $os = @(Get-CimInstance -ClassName 'Win32_OperatingSystem' -ErrorAction Stop | Select-Object -First 1)
+    if ($os.Count -eq 0) { throw 'Win32_OperatingSystem gaf geen exemplaar' }
+    $os[0].LastBootUpTime
+}
+$script:Default['CiTool'] = {
+    $exe = Join-Path $env:SystemRoot 'System32\CiTool.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'CiTool.exe bestaat niet' }
+    $out = @('' | & $exe --list-policies -json 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE -ne 0) { throw ('CiTool gaf afsluitcode ' + $LASTEXITCODE) }
+    $text = ($out -join "`n").Trim()
+    $brace = $text.IndexOf('{')
+    if ($brace -lt 0) { throw 'de uitvoer van CiTool bevat geen JSON' }
+    $data = $text.Substring($brace) | ConvertFrom-Json
+    $list = @($data | Select-Object -ExpandProperty Policies -ErrorAction SilentlyContinue)
+    if ($list.Count -eq 0) { $list = @($data) }
+    @($list | ForEach-Object {
+            @{ Name = (Get-Scalar $_ 'FriendlyName'); Version = (Get-Scalar $_ 'VersionString'); Enforced = (Get-Scalar $_ 'IsEnforced'); Authorized = (Get-Scalar $_ 'IsAuthorized'); Options = @(Get-List $_ 'PolicyOptions') }
+        })
+}
+# CiTool.exe --update-policy <pad>: de afsluitcode en de eerste regels van de uitvoer.
+$script:Default['CiToolUpdate'] = {
+    param($Path)
+    $exe = Join-Path $env:SystemRoot 'System32\CiTool.exe'
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'CiTool.exe bestaat niet' }
+    $out = @('' | & $exe --update-policy $Path 2>&1 | ForEach-Object { "$_" })
+    @{ Exit = [int] $LASTEXITCODE; Lines = @($out | Select-Object -First 4) }
+}
+$script:Default['Sha256'] = {
+    param($Path)
+    try {
+        $hash = [string] (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+        if ($hash -match '^[0-9A-Fa-f]{64}$') { return $hash.ToLower() }
+    }
+    catch { $hash = '' }
+    $exe = Join-Path $env:SystemRoot 'System32\certutil.exe'
+    foreach ($line in @(& $exe -hashfile $Path SHA256 2>&1 | ForEach-Object { "$_" })) {
+        $candidate = [regex]::Replace($line, '\s', '')
+        if ($candidate -match '^[0-9A-Fa-f]{64}$') { return $candidate.ToLower() }
+    }
+    throw 'de controlesom kon niet worden berekend'
+}
+# De herstelknop: Get-ScheduledTask en Get-ScheduledTaskInfo (laatste uitvoering en uitkomst, volgende uitvoering).
+$script:Default['TaskInfo'] = {
+    param($Name)
+    $task = $null
+    try { $task = Get-ScheduledTask -TaskName $Name -ErrorAction Stop } catch { $task = $null }
+    if ($null -eq $task) { return @{ Found = $false } }
+    $info = $null
+    try { $info = Get-ScheduledTaskInfo -TaskName $Name -ErrorAction Stop } catch { $info = $null }
+    @{ Found = $true; State = (Get-Scalar $task 'State'); Last = (Get-Scalar $info 'LastRunTime'); Result = (Get-Scalar $info 'LastTaskResult'); Next = (Get-Scalar $info 'NextRunTime') }
+}
+$script:Default['RemoveTask'] = {
+    param($Name)
+    try { Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction Stop }
+    catch {
+        $exe = Join-Path $env:SystemRoot 'System32\schtasks.exe'
+        $null = @(& $exe /delete /tn $Name /f 2>&1)
+    }
+}
+# De gebeurtenissen als XML-tekst (wevtutil qe werkt in elke taalmodus), een element per gebeurtenis, de nieuwste eerst.
+$script:Default['Events'] = {
+    param($Log, $Since, $Max)
+    $query = '*[System[(EventID=3077 or EventID=3089)'
+    if ($null -ne $Since) { $query = $query + " and TimeCreated[@SystemTime>='" + $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.000Z') + "']" }
+    $query = $query + ']]'
+    $exe = Join-Path $env:SystemRoot 'System32\wevtutil.exe'
+    $lines = @(& $exe qe $Log ('/q:' + $query) ('/c:' + $Max) '/rd:true' '/f:xml' 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE -ne 0) { throw ('wevtutil qe mislukte (afsluitcode ' + $LASTEXITCODE + ')') }
+    @([regex]::Matches(($lines -join "`n"), '(?s)<Event[ >].*?</Event>') | ForEach-Object { $_.Value })
+}
+
+function Get-Data {
+    param([string] $Name, [object[]] $Arguments = @())
+    try {
+        $block = $null
+        if ($override.ContainsKey($Name)) { $block = $override[$Name] } else { $block = $script:Default[$Name] }
+        if ($null -eq $block) { throw ('bron ' + $Name + ' is onbekend') }
+        $value = & $block @Arguments
+        return @{ Ok = $true; Value = $value }
+    }
+    catch {
+        $message = ''
+        try { $message = [string] $_.Exception.Message } catch { $message = 'onbekende fout' }
+        return @{ Ok = $false; Error = (Get-Excerpt -Text $message -Max 120) }
+    }
+}
+
+function ConvertFrom-StampText {
+    param([AllowNull()][string] $Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $null }
+    if (-not [regex]::IsMatch($Text, '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')) { return $null }
+    $time = $null
+    try { $time = [datetime] $Text } catch { $time = $null }
+    return $time
+}
+
+function Get-XmlData {
+    param([string] $Event, [object[]] $Names)
+    foreach ($name in $Names) {
+        $m = [regex]::Match($Event, '(?s)<Data Name=[''"]' + [regex]::Escape($name) + '[''"]>(.*?)</Data>')
+        if ($m.Success) {
+            $t = [string] $m.Groups[1].Value
+            return $t.Replace('&lt;', '<').Replace('&gt;', '>').Replace('&quot;', '"').Replace('&apos;', "'").Replace('&amp;', '&')
+        }
+    }
+    return ''
+}
+
+function Get-Leaf {
+    param([string] $Path)
+    $m = [regex]::Match([string] $Path, '[^\\/]*$')
+    return $m.Value
+}
+
+# Een beleid van RISE: de rol (deny of allow, anders leeg), uit de naam die de generator zet (RISE-AppControl-Deny[-Audit] en RISE-AppControl-Allow[-Audit]).
+function Get-Role {
+    param([string] $Name)
+    if ($Name -like 'RISE-AppControl-Deny*') { return 'deny' }
+    if ($Name -like 'RISE-AppControl-Allow*') { return 'allow' }
+    return ''
+}
+
+$stats = @{ ok = 'true' }
+$extra = ''
+
+function Invoke-StatePart {
+    $now = Get-Data -Name 'Now'
+    $nowTime = Get-Date
+    if ($now.Ok -and ($now.Value -is [datetime])) { $nowTime = $now.Value }
+    $lang = [string] $ExecutionContext.SessionState.LanguageMode
+    $boot = Get-Data -Name 'BootTime'
+    $bootTime = $null
+    if ($boot.Ok -and ($boot.Value -is [datetime])) { $bootTime = $boot.Value }
+    Add-Line ('TIJD nu ' + (Format-Time $nowTime) + '; opgestart ' + (Format-Time $bootTime) + '; taalmodus van deze sessie ' + $lang)
+    $extra = ',"now":"' + (ConvertTo-Token ($nowTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') + 'Z') 30) + '","boot":"' + $(if ($bootTime -is [datetime]) { ConvertTo-Token ($bootTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') + 'Z') 30 } else { '' }) + '","lang":"' + (ConvertTo-Token $lang 30) + '"'
+    $citool = Get-Data -Name 'CiTool'
+    $count = 0
+    $seen = @{}
+    if (-not $citool.Ok) {
+        Add-Line ('BELEID niet gelezen (' + $citool.Error + ')')
+        $extra = $extra + ',"policies":-1'
+        return $extra
+    }
+    foreach ($row in @($citool.Value)) {
+        $name = Get-Scalar $row 'Name'
+        $role = Get-Role -Name $name
+        if ($role -eq '') { continue }
+        $count = $count + 1
+        $options = @(Get-List $row 'Options' | ForEach-Object { [string] $_ })
+        $audit = 'false'
+        foreach ($option in $options) { if (([string] $option).Trim() -ieq 'Enabled:Audit Mode') { $audit = 'true' } }
+        $version = Get-Scalar $row 'Version'
+        $active = Get-Scalar $row 'Enforced'
+        Add-Line ('BELEID ' + $role + ' ' + $name + ' versie ' + $version + ' geladen ' + $active + ' toegestaan ' + (Get-Scalar $row 'Authorized') + ' audit ' + $audit + ' opties ' + $options.Count)
+        if (-not $seen.ContainsKey($role)) {
+            $seen[$role] = 'x'
+            $extra = $extra + ',"' + $role + 'Version":"' + (ConvertTo-Token $version 30) + '","' + $role + 'Active":"' + (ConvertTo-Token $active 10) + '","' + $role + 'Audit":"' + $audit + '"'
+        }
+    }
+    $extra = $extra + ',"policies":' + $count
+    if ($count -eq 0) { Add-Line 'BELEID geen beleid van RISE in de lijst van CiTool' }
+    return $extra
+}
+
+function Invoke-ActivatePart {
+    $prefix = $root.TrimEnd('\') + '\'
+    $pattern = '^' + [regex]::Escape($prefix) + '(enforced|recovery)\\\{[0-9A-Fa-f-]{36}\}\.cip$'
+    if (-not [regex]::IsMatch($cipPath, $pattern) -or -not [regex]::IsMatch($cipSha, '^[0-9a-f]{64}$')) {
+        Add-Line 'ACTIVEER geweigerd: het pad of de controlesom klopt niet met wat de pipeline mag vragen'
+        $script:stats['ok'] = 'false'
+        return ',"reason":"param"'
+    }
+    $sha = Get-Data -Name 'Sha256' -Arguments @($cipPath)
+    if (-not $sha.Ok) {
+        Add-Line ('ACTIVEER geweigerd: de controlesom van het beleidsbestand is niet te berekenen (' + $sha.Error + ')')
+        $script:stats['ok'] = 'false'
+        return ',"reason":"sha256-unreadable"'
+    }
+    if ([string] $sha.Value -ne $cipSha) {
+        Add-Line 'ACTIVEER geweigerd: de SHA-256 van het beleidsbestand is niet die van de bouwstap'
+        $script:stats['ok'] = 'false'
+        return ',"reason":"sha256"'
+    }
+    $run = Get-Data -Name 'CiToolUpdate' -Arguments @($cipPath)
+    if (-not $run.Ok) {
+        Add-Line ('ACTIVEER CiTool draaide niet (' + $run.Error + ')')
+        $script:stats['ok'] = 'false'
+        return ',"reason":"citool"'
+    }
+    $exit = [int] (Get-Scalar $run.Value 'Exit')
+    Add-Line ('ACTIVEER CiTool --update-policy gaf afsluitcode ' + $exit)
+    foreach ($line in @(Get-List $run.Value 'Lines')) { Add-Line ('ACTIVEER uitvoer: ' + [string] $line) }
+    if ($exit -ne 0) { $script:stats['ok'] = 'false' }
+    return (',"exit":' + $exit)
+}
+
+function Invoke-TaskPart {
+    $info = Get-Data -Name 'TaskInfo' -Arguments @($taskName)
+    if (-not $info.Ok) {
+        Add-Line ('TAAK niet gelezen (' + $info.Error + ')')
+        $script:stats['ok'] = 'false'
+        return ',"found":"unknown"'
+    }
+    if ((Get-Scalar $info.Value 'Found') -ne 'True') {
+        Add-Line ('TAAK ' + $taskName + ' bestaat niet')
+        return ',"found":"false","ran":"false"'
+    }
+    $last = $null
+    $lastText = Get-Scalar $info.Value 'Last'
+    if ($lastText -ne '') { try { $last = [datetime] $lastText } catch { $last = $null } }
+    $ran = 'false'
+    if (($last -is [datetime]) -and ($last.Year -gt 2000)) { $ran = 'true' }
+    $next = $null
+    $nextText = Get-Scalar $info.Value 'Next'
+    if ($nextText -ne '') { try { $next = [datetime] $nextText } catch { $next = $null } }
+    $result = Get-Scalar $info.Value 'Result'
+    Add-Line ('TAAK ' + $taskName + ' bestaat; staat ' + (Get-Scalar $info.Value 'State') + '; laatste uitvoering ' + $(if ($ran -eq 'true') { Format-Time $last } else { 'nooit' }) + ' met uitkomst ' + $result + '; volgende ' + $(if ($next -is [datetime]) { Format-Time $next } else { 'geen' }))
+    return (',"found":"true","ran":"' + $ran + '","state":"' + (ConvertTo-Token (Get-Scalar $info.Value 'State') 20) + '","lastResult":"' + (ConvertTo-Token $result 20) + '","last":"' + $(if ($ran -eq 'true') { ConvertTo-Token ($last.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') + 'Z') 30 } else { '' }) + '"')
+}
+
+function Invoke-RemovePart {
+    $before = Get-Data -Name 'TaskInfo' -Arguments @($taskName)
+    $existed = $false
+    if ($before.Ok -and ((Get-Scalar $before.Value 'Found') -eq 'True')) { $existed = $true }
+    if ($existed) {
+        $removed = Get-Data -Name 'RemoveTask' -Arguments @($taskName)
+        if (-not $removed.Ok) { Add-Line ('HERSTELKNOP weghalen gaf een fout (' + $removed.Error + ')') }
+    }
+    $after = Get-Data -Name 'TaskInfo' -Arguments @($taskName)
+    $gone = ($after.Ok -and ((Get-Scalar $after.Value 'Found') -ne 'True'))
+    Add-Line ('HERSTELKNOP ' + $taskName + ': ' + $(if (-not $existed) { 'was er niet' } elseif ($gone) { 'weggehaald' } else { 'NIET weggehaald' }))
+    if (-not $gone) { $script:stats['ok'] = 'false' }
+    return (',"existed":"' + $existed.ToString().ToLower() + '","removed":"' + $gone.ToString().ToLower() + '"')
+}
+
+function Invoke-WindowPart {
+    $since = ConvertFrom-StampText -Text $sinceText
+    if ($null -eq $since) {
+        Add-Line 'VENSTER geen geldige begintijd van het venster: er is niets gelezen'
+        $script:stats['ok'] = 'false'
+        return ',"reason":"since"'
+    }
+    $max = 1500
+    $read = Get-Data -Name 'Events' -Arguments @($ciLog, $since, $max)
+    if (-not $read.Ok) {
+        Add-Line ('VENSTER ' + $ciLog + ' niet gelezen (' + $read.Error + ')')
+        $script:stats['ok'] = 'false'
+        return ',"reason":"read"'
+    }
+    $events = @($read.Value)
+    $publishers = @{}
+    $groups = @{}
+    $blocks = 0
+    $first = ''
+    $last = ''
+    foreach ($item in $events) {
+        $e = [string] $item
+        $id = ''
+        $m = [regex]::Match($e, '<EventID[^>]*>(\d+)</EventID>')
+        if ($m.Success) { $id = $m.Groups[1].Value }
+        $activity = ''
+        $m = [regex]::Match($e, '<Correlation[^>]*ActivityID=[''"]\{?([0-9A-Fa-f-]+)\}?[''"]')
+        if ($m.Success) { $activity = $m.Groups[1].Value.ToLower() }
+        $time = ''
+        $m = [regex]::Match($e, '<TimeCreated SystemTime=[''"]([^''"]+)[''"]')
+        if ($m.Success) { $time = $m.Groups[1].Value }
+        if ($id -eq '3089') {
+            $publisher = Get-XmlData -Event $e -Names @('PublisherName')
+            if (($activity -ne '') -and ($publisher -ne '') -and -not $publishers.ContainsKey($activity)) { $publishers[$activity] = $publisher }
+            continue
+        }
+        if ($id -ne '3077') { continue }
+        $blocks = $blocks + 1
+        if ($time -ne '') {
+            if (($first -eq '') -or ($time -lt $first)) { $first = $time }
+            if (($last -eq '') -or ($time -gt $last)) { $last = $time }
+        }
+        $file = Get-XmlData -Event $e -Names @('File Name', 'FileNameBuffer', 'FileName')
+        $key = (Get-Leaf -Path $file).ToLower()
+        if ($key -eq '') { $key = '(geen bestandsnaam)' }
+        if (-not $groups.ContainsKey($key)) {
+            $groups[$key] = @{ Count = 0; File = $file; Process = (Get-Leaf -Path (Get-XmlData -Event $e -Names @('Process Name'))); Level = (Get-XmlData -Event $e -Names @('Validated Signing Level')); Policy = (Get-XmlData -Event $e -Names @('PolicyName', 'PolicyNameBuffer')); Activity = $activity }
+        }
+        $groups[$key]['Count'] = 1 + [int] $groups[$key]['Count']
+    }
+    Add-Line ('VENSTER 3077 vanaf ' + (Format-Time $since) + ': ' + $blocks + ' blokkades van ' + $groups.Count + ' bestanden (' + $events.Count + ' gebeurtenissen gelezen, nieuwste eerst)')
+    $shown = 0
+    foreach ($key in @($groups.Keys | Sort-Object { - [int] $groups[$_]['Count'] }, { $_ })) {
+        if ($shown -ge 22) { break }
+        $shown = $shown + 1
+        $g = $groups[$key]
+        $publisher = '-'
+        if (($g['Activity'] -ne '') -and $publishers.ContainsKey($g['Activity'])) { $publisher = [string] $publishers[$g['Activity']] }
+        $level = [string] $g['Level']
+        if ($level -eq '') { $level = '-' }
+        $policy = [string] $g['Policy']
+        if ($policy -eq '') { $policy = '-' }
+        Add-Line ('BLOK ' + $g['Count'] + 'x ' + $key + ' | pad ' + [string] $g['File'] + ' | proces ' + [string] $g['Process'] + ' | uitgever ' + $publisher + ' | niveau ' + $level + ' | beleid ' + $policy) 200
+    }
+    if ($groups.Count -gt $shown) { Add-Line ('BLOK nog ' + ($groups.Count - $shown) + ' bestanden niet getoond') }
+    $capped = 'false'
+    if ($events.Count -ge $max) { $capped = 'true' }
+    return (',"blocks":' + $blocks + ',"distinct":' + $groups.Count + ',"read":' + $events.Count + ',"capped":"' + $capped + '","first":"' + (ConvertTo-Token $first 30) + '","last":"' + (ConvertTo-Token $last 30) + '"')
+}
+
+$tail = ''
+$known = $true
+if ($part -eq 'state') { $tail = Invoke-StatePart }
+elseif ($part -eq 'activate') { $tail = Invoke-ActivatePart }
+elseif ($part -eq 'task') { $tail = Invoke-TaskPart }
+elseif ($part -eq 'remove') { $tail = Invoke-RemovePart }
+elseif ($part -eq 'window') { $tail = Invoke-WindowPart }
+else { $known = $false }
+
+Write-Output ('VARIANT-CONTROL begin ' + (ConvertTo-Token $part 20))
+foreach ($line in $script:Lines) { Write-Output $line }
+if ($script:Skipped -gt 0) { Write-Output ('(nog ' + $script:Skipped + ' regels niet getoond: de uitvoer is begrensd)') }
+if (-not $known) {
+    Write-Output ('RISE-VCONTROL {"ok":false,"part":"' + (ConvertTo-Token $part 20) + '","reason":"unknown-part"}')
+}
+else {
+    Write-Output ('RISE-VCONTROL {"ok":' + $stats['ok'] + ',"part":"' + $part + '"' + $tail + '}')
+}
