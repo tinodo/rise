@@ -11,6 +11,7 @@ Aan RISE werken twee sessies tegelijk: die van de engine en die van het image. O
 - Wijzig niets in een pad van de ander. Heb je daar een wijziging nodig, vraag die dan aan met een bericht met de exacte tekst. De eigenaar van het pad voert haar zelf door.
 - Werk op een branch `image/<onderwerp>`, open een PR en laat CI groen worden. Merge met squash na een rebase op `origin/main`. Push nooit direct naar `main`.
 - Azure-jobs van het image gebruiken `concurrency: group: rise-azure` met `cancel-in-progress: false`. De proef-workflow van de engine draait in een eigen wachtrij (`rise-azure-engine`) en blijft uit de regio's in `image/config`, zodat een image-run en een proef tegelijk mogen draaien. Het quotum geldt per regio (20 vCPU per regio). Een regio die in een configuratie staat, telt automatisch als regio van het image.
+- Annuleer een Azure-run van het image niet in de verwachting dat hij stopt: de job heeft `always()` op jobniveau, zodat de opruiming altijd compleet is, en daardoor stopt een gewone annulering de lopende stap niet (gemeten door de proef-workflow van de engine). Een geforceerde annulering (`gh run cancel --force`) is de noodstop en slaat volgens de documentatie het opruimen over; draai daarna een herstelrun (mode `cleanup`, `cleanup_older_than_hours` 0). Zie `image/build/README.md`, de alinea 'Annuleren en een stap die de tijd overschrijdt'.
 
 ## Azure
 
