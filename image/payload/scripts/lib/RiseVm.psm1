@@ -6229,9 +6229,11 @@ function Write-RiseEnforcementState {
 
 # Is er bewijs dat AppLocker in DEZE opstart een student weigerde? Proven alleen bij een staat blocked voor deze opstarttijd (vijf seconden speling). Code: '' (bewezen), applocker-proof-pending (geen staat, een andere
 # opstart of de kanarie loopt nog: wachten), applocker-not-enforcing (de kanarie vond na de ladder geen blokkade) of applocker-proof-error (de kanarie kon niet starten: de launcher of het account).
+# Met -Now telt ook een staat running die al langer dan StaleMinutes (15) niets meer schreef: de kanarie schrijft de staat bij het begin en na elke herstelstap (elke paar minuten), dus een oudere running is een
+# kanarie die zonder uitkomst stopte (de taak werd afgebroken of de VM viel uit): applocker-proof-error. Zonder -Now geen controle op de leeftijd (de probe wacht dan gewoon).
 function Test-RiseEnforcementProven {
     [CmdletBinding()]
-    param([AllowNull()] $State, [AllowNull()] $BootTime)
+    param([AllowNull()] $State, [AllowNull()] $BootTime, [AllowNull()][Nullable[datetime]] $Now = $null, [int] $StaleMinutes = 15)
     if (-not (Test-RiseObject $State)) { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-pending' } }
     if ((Get-RisePropertyValue $State 'schemaVersion') -ne 1) { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-pending' } }
     $boot = ConvertTo-RiseUtcTime $BootTime
@@ -6243,7 +6245,49 @@ function Test-RiseEnforcementProven {
         'blocked' { return [pscustomobject]@{ Proven = $true; Code = '' } }
         'never' { return [pscustomobject]@{ Proven = $false; Code = 'applocker-not-enforcing' } }
         'error' { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-error' } }
-        default { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-pending' } }
+        default {
+            if ($null -ne $Now) {
+                $written = ConvertTo-RiseUtcTime (Get-RisePropertyValue $State 'time')
+                if ($null -ne $written -and (([datetime] $Now) - ([datetime] $written)).TotalMinutes -gt $StaleMinutes) { return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-error' } }
+            }
+            return [pscustomobject]@{ Proven = $false; Code = 'applocker-proof-pending' }
+        }
+    }
+}
+
+# De registratiepoort van register-host.ps1: wacht (begrensd) tot de kanarie bij het opstarten voor DEZE opstart heeft bewezen dat AppLocker een student weigert (Test-RiseEnforcementProven). Een uitkomst die voor deze
+# opstart vaststaat zonder bewijs (applocker-not-enforcing, applocker-proof-error, ook een kanarie die al langer dan 15 minuten niets schreef) is definitief voor deze opstart: geen wachttijd. Alleen applocker-proof-pending
+# (nog geen staat voor deze opstart, of de kanarie loopt) wordt afgewacht, hoogstens TimeoutSeconds (0: een enkele controle). Een lezer die faalt, of een opstarttijd die niet te lezen is, geeft pending (nooit bewezen).
+# Geeft Proven, Code, State (de staat uit het bestand, of leeg), Polls en BootKnown.
+function Wait-RiseEnforcementProven {
+    [CmdletBinding()]
+    param(
+        [ValidateRange(0, 3600)][int] $TimeoutSeconds = 0,
+        [ValidateRange(1, 120)][int] $PollSeconds = 10,
+        [scriptblock] $StateReader,
+        [scriptblock] $BootTimeReader,
+        [scriptblock] $Sleep,
+        [scriptblock] $Now
+    )
+    if ($null -eq $StateReader) { $StateReader = { Read-RiseJsonSafe -Path (Get-RisePath -Name EnforcementFile) } }
+    if ($null -eq $BootTimeReader) { $BootTimeReader = { Get-RiseBootTime } }
+    if ($null -eq $Sleep) { $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds } }
+    if ($null -eq $Now) { $Now = { [datetime]::UtcNow } }
+    $deadline = ([datetime] (& $Now)).AddSeconds($TimeoutSeconds)
+    $polls = 0
+    while ($true) {
+        $polls++
+        $state = $null
+        $boot = $null
+        try { $state = & $StateReader } catch { $state = $null }
+        try { $boot = & $BootTimeReader } catch { $boot = $null }
+        $verdict = Test-RiseEnforcementProven -State $state -BootTime $boot -Now ([datetime] (& $Now))
+        if ($verdict.Proven -or $verdict.Code -cne 'applocker-proof-pending' -or ([datetime] (& $Now)) -ge $deadline) {
+            $stateName = ''
+            if (Test-RiseObject $state) { $stateName = ConvertTo-RiseAscii -Text ([string] (Get-RisePropertyValue $state 'state')) -MaxLength 20 }
+            return [pscustomobject]@{ Proven = [bool] $verdict.Proven; Code = [string] $verdict.Code; State = $stateName; Polls = $polls; BootKnown = ($null -ne (ConvertTo-RiseUtcTime $boot)) }
+        }
+        & $Sleep $PollSeconds
     }
 }
 

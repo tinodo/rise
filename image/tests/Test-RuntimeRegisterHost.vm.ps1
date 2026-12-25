@@ -40,14 +40,18 @@ function Remove-RegisterEnvironment {
 
 # RegisteredAfter: bij de hoeveelste keer lezen de agent geregistreerd is (1 = meteen, 0 = nooit).
 # TokenLeft: het token staat nog in het register (IsRegistered is dan 1, maar de registratie is niet af).
+# Enforcement: wat state\enforcement.json zegt voor de registratiepoort: blocked (bewezen), never, error, running, running-stale (de kanarie schreef al 30 minuten niets), other-boot (een staat van een eerdere opstart)
+# of none (geen bestand). BlockedAfterReads: de staat is running tot de poort hem zoveel keer las en wordt dan blocked (een kanarie die nog loopt).
 function New-RegisterProviders {
-    param($Environment, [int[]] $ExitCodes = @(0, 0), [string[]] $Installed = @(), $PolicyValues = @{}, [int] $RegisteredAfter = 1, $AuditValue = $null, [bool] $TokenLeft = $false)
+    param($Environment, [int[]] $ExitCodes = @(0, 0), [string[]] $Installed = @(), $PolicyValues = @{}, [int] $RegisteredAfter = 1, $AuditValue = $null, [bool] $TokenLeft = $false,
+        [string] $Enforcement = 'blocked', [int] $BlockedAfterReads = 0)
     $runs = $Environment.Runs
     $clock = $Environment.Clock
     $queue = New-Object System.Collections.Generic.Queue[int]
     foreach ($code in $ExitCodes) { $queue.Enqueue($code) }
     $audit = $AuditValue
     if ($null -eq $audit) { $audit = [pscustomobject]@{ Exists = $false; Kind = $null; Value = $null } }
+    $bootTime = [datetime]::SpecifyKind([datetime] '2026-12-21T11:00:00', 'Utc')
     return @{
         Runner             = { param($File, $Arguments, $Seconds)
             [void] $runs.Add($File + '|' + $Arguments)
@@ -63,19 +67,34 @@ function New-RegisterProviders {
             if ($registered -or $TokenLeft) { $value = 1 }
             return [pscustomobject]@{ KeyExists = $true; IsRegisteredKind = 'DWord'; IsRegistered = $value; TokenBlank = ($registered -and -not $TokenLeft) }
         }.GetNewClosure()
+        EnforcementState   = {
+            if (-not $clock.ContainsKey('StateReads')) { $clock['StateReads'] = 0 }
+            $clock['StateReads']++
+            if ($Enforcement -ceq 'none') { return $null }
+            $state = $Enforcement
+            $recordedBoot = $bootTime
+            $written = $clock.Now
+            if ($Enforcement -ceq 'other-boot') { $state = 'blocked'; $recordedBoot = $bootTime.AddHours(-3) }
+            if ($Enforcement -ceq 'running-stale') { $state = 'running'; $written = $clock.Now.AddMinutes(-30) }
+            if ($BlockedAfterReads -gt 0) { $state = 'running'; if ($clock['StateReads'] -ge $BlockedAfterReads) { $state = 'blocked' } }
+            return [pscustomobject]@{ schemaVersion = 1; phase = 'boot'; state = $state; bootTime = (Format-RiseTime -Time $recordedBoot); startedTime = (Format-RiseTime -Time $recordedBoot.AddSeconds(50)); time = (Format-RiseTime -Time $written); attempts = 3 }
+        }.GetNewClosure()
+        BootTime           = { $bootTime }.GetNewClosure()
         Sleep              = { param($Seconds) $clock.Sleeps++; $clock.Now = $clock.Now.AddSeconds($Seconds) }.GetNewClosure()
         Now                = { $clock.Now }.GetNewClosure()
     }
 }
 
 function Invoke-Register {
-    param($Environment, [hashtable] $Providers, [string] $Token, [switch] $Apply, [string] $AgentMsi, [string] $BootLoaderMsi, [int] $TimeoutSeconds = 0, [int] $PollSeconds = 0)
+    param($Environment, [hashtable] $Providers, [string] $Token, [switch] $Apply, [string] $AgentMsi, [string] $BootLoaderMsi, [int] $TimeoutSeconds = 0, [int] $PollSeconds = 0, [int] $EnforcementWait = 0, [int] $EnforcementPoll = 0)
     $arguments = @{ RegistrationToken = $Token; Root = $Environment.Root; LibPath = $Environment.Lib; Providers = $Providers }
     if ($Apply) { $arguments['Apply'] = $true }
     if ($AgentMsi) { $arguments['AgentMsi'] = $AgentMsi }
     if ($BootLoaderMsi) { $arguments['BootLoaderMsi'] = $BootLoaderMsi }
     if ($TimeoutSeconds -gt 0) { $arguments['RegistrationTimeoutSeconds'] = $TimeoutSeconds }
     if ($PollSeconds -gt 0) { $arguments['RegistrationPollSeconds'] = $PollSeconds }
+    if ($EnforcementWait -gt 0) { $arguments['EnforcementWaitSeconds'] = $EnforcementWait }
+    if ($EnforcementPoll -gt 0) { $arguments['EnforcementPollSeconds'] = $EnforcementPoll }
     $global:Error.Clear()
     $output = & $registerScript @arguments
     return [pscustomobject]@{ Exit = $LASTEXITCODE; Lines = @($output); Text = (@($output) -join "`n") }
@@ -153,6 +172,108 @@ Invoke-ImageTest -Name 'register-host: weigert zonder geslaagde eerste start of 
         Assert-True (-not $result.Text.Contains('extra-argument')) 'ook niet een deel van het token'
         Assert-Equal 0 $environment.Runs.Count 'msiexec niet gestart'
         Assert-NoToken -Text (Get-EverythingWritten -Environment $environment) 'bestanden bij een onbruikbaar token'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'register-host: de registratiepoort weigert zonder bewijs dat AppLocker in deze opstart een student weigerde (afsluitcode 3, de reden, niets geinstalleerd)' -Action {
+    $cases = @(
+        @{ Enforcement = 'none'; Code = 'applocker-proof-pending'; Name = 'geen bestand' },
+        @{ Enforcement = 'running'; Code = 'applocker-proof-pending'; Name = 'de kanarie loopt' },
+        @{ Enforcement = 'other-boot'; Code = 'applocker-proof-pending'; Name = 'een staat van een eerdere opstart' },
+        @{ Enforcement = 'never'; Code = 'applocker-not-enforcing'; Name = 'geen blokkade na de ladder' },
+        @{ Enforcement = 'error'; Code = 'applocker-proof-error'; Name = 'de kanarie kon niet starten' },
+        @{ Enforcement = 'running-stale'; Code = 'applocker-proof-error'; Name = 'de kanarie schreef al 30 minuten niets' })
+    foreach ($case in $cases) {
+        $environment = New-RegisterEnvironment
+        try {
+            $providers = New-RegisterProviders -Environment $environment -Enforcement $case.Enforcement
+            foreach ($apply in $false, $true) {
+                $result = if ($apply) { Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply } else { Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken }
+                $label = $case.Name + ' (apply=' + $apply + ')'
+                Assert-Equal 3 $result.Exit ($label + ': afsluitcode 3: ' + $result.Text)
+                Assert-True ($result.Text -cmatch ('FOUT: ' + $case.Code + ': ')) ($label + ': de reden ' + $case.Code + ' staat in de uitvoer')
+                Assert-True ($result.Text -match 'De host wordt niet geregistreerd') ($label + ': de uitvoer zegt dat de host niet wordt geregistreerd')
+                Assert-NoToken -Text $result.Text -Where ('de uitvoer (' + $label + ')')
+            }
+            Assert-Equal 0 $environment.Runs.Count ($case.Name + ': msiexec is niet gestart')
+            Assert-Equal 0 $environment.Clock.Sleeps ($case.Name + ': zonder -EnforcementWaitSeconds wacht het script niet')
+            $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\register-host.log'))
+            Assert-True ($log -match ('registratie geweigerd: ' + $case.Code)) ($case.Name + ': het logboek noemt de reden')
+            Assert-NoToken -Text (Get-EverythingWritten -Environment $environment) ('bestanden (' + $case.Name + ')')
+        }
+        finally {
+            Remove-RegisterEnvironment -Environment $environment
+        }
+    }
+}
+
+Invoke-ImageTest -Name 'register-host: -EnforcementWaitSeconds wacht op een kanarie die nog loopt, maar nooit op een definitieve uitkomst, en een plan wacht nooit' -Action {
+    # Het bewijs komt tijdens het wachten: daarna volgt de installatie.
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment -Enforcement 'blocked' -BlockedAfterReads 3
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply -EnforcementWait 120 -EnforcementPoll 10
+        Assert-Equal 0 $result.Exit ('het bewijs komt na twee keer wachten: geregistreerd: ' + $result.Text)
+        Assert-Equal 2 $environment.Clock.Sleeps 'twee keer gewacht (de derde keer lezen is bewezen)'
+        Assert-Equal 2 $environment.Runs.Count 'daarna zijn agent en boot loader geinstalleerd'
+        Assert-NoToken -Text $result.Text -Where 'de uitvoer na het wachten'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Het bewijs komt niet binnen de tijd: afsluitcode 3 na ongeveer de wachttijd, niets geinstalleerd.
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment -Enforcement 'running'
+        $started = $environment.Clock.Now
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply -EnforcementWait 60 -EnforcementPoll 10
+        Assert-Equal 3 $result.Exit ('zonder bewijs binnen de tijd: afsluitcode 3: ' + $result.Text)
+        Assert-True ($result.Text -cmatch 'FOUT: applocker-proof-pending: ') 'de reden is pending: later opnieuw proberen'
+        Assert-Equal 6 $environment.Clock.Sleeps 'elke 10 seconden gelezen, 60 seconden lang'
+        Assert-Equal 60 ([int] ($environment.Clock.Now - $started).TotalSeconds) 'de wachttijd is de opgegeven tijd'
+        Assert-Equal 0 $environment.Runs.Count 'niets geinstalleerd'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Een definitieve uitkomst (never, error) wacht niet, ook niet met een lange wachttijd.
+    foreach ($final in 'never', 'error') {
+        $environment = New-RegisterEnvironment
+        try {
+            $providers = New-RegisterProviders -Environment $environment -Enforcement $final
+            $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -Apply -EnforcementWait 600 -EnforcementPoll 10
+            Assert-Equal 3 $result.Exit ($final + ': afsluitcode 3')
+            Assert-Equal 0 $environment.Clock.Sleeps ($final + ': er is niet gewacht: de uitkomst is definitief voor deze opstart')
+        }
+        finally {
+            Remove-RegisterEnvironment -Environment $environment
+        }
+    }
+
+    # Een plan wacht nooit, ook niet met -EnforcementWaitSeconds.
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment -Enforcement 'running'
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken -EnforcementWait 600 -EnforcementPoll 10
+        Assert-Equal 3 $result.Exit 'een plan zonder bewijs weigert ook (afsluitcode 3)'
+        Assert-Equal 0 $environment.Clock.Sleeps 'maar wacht niet'
+    }
+    finally {
+        Remove-RegisterEnvironment -Environment $environment
+    }
+
+    # Met bewijs toont het plan de poort als regel 0.
+    $environment = New-RegisterEnvironment
+    try {
+        $providers = New-RegisterProviders -Environment $environment -Enforcement 'blocked'
+        $result = Invoke-Register -Environment $environment -Providers $providers -Token $fakeToken
+        Assert-Equal 0 $result.Exit ('met bewijs slaagt het plan: ' + $result.Text)
+        Assert-True ($result.Text -match '0\. Eist dat de kanarie bij het opstarten voor deze opstart heeft bewezen dat AppLocker een student weigert') 'het plan noemt de registratiepoort'
     }
     finally {
         Remove-RegisterEnvironment -Environment $environment
@@ -513,6 +634,9 @@ Invoke-ImageTest -Name 'register-host: weigert te installeren als Windows Instal
 Invoke-ImageTest -Name 'register-host: in een eigen proces komt het token niet op de uitvoer of foutuitvoer' -Action {
     $environment = New-RegisterEnvironment
     try {
+        # De registratiepoort leest in een eigen proces het echte bestand en de echte opstarttijd: een staat blocked voor de huidige opstart laat het plan door.
+        $record = New-RiseEnforcementState -Phase boot -State blocked -BootTime (Get-RiseBootTime) -StartedTime ([datetime]::UtcNow) -Time ([datetime]::UtcNow) -Attempts 2 -BlockedAfterSeconds 50
+        Write-RiseJson -Path (Join-Path $environment.Root 'state\enforcement.json') -InputObject $record -Depth 6
         $loggingProblems = Get-RiseMsiLoggingProblems
         $auditProblems = Get-RiseCommandLineAuditingProblems
         $expectedExit = 0
