@@ -81,6 +81,7 @@ function Invoke-TestVmCycle {
         Layers = $null
         Early = $null
         Variant = $null
+        Ladder = $null
         AcceptanceStartedUtc = $null
         AppControlMode = $Mode
         AppControlPolicies = $(if ($appControlInfo.HasOverride) { "verbodsbasis $($appControlInfo.DenyBase), toegestane lijst $($appControlInfo.AllowList)" } else { '' })
@@ -353,15 +354,12 @@ function Invoke-TestVmCycle {
         # De test van deze VM telt daarna nooit als geslaagd.
         $variantRequested = ((Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false) -eq $true) -and (Test-AppControlVariantRequested -Settings $Settings)
         if ($variantRequested) {
-            if ($Mode -ne 'audit') {
-                $warnings.Add('postBuild.appControlVariant staat aan, maar de variant vervangt de auditversie van het image en werkt alleen als appControl.mode audit is; de variant is overgeslagen.')
-            }
-            elseif ($appControlInfo.DenyBase -ceq 'enforced') {
-                $warnings.Add('postBuild.appControlVariant staat aan, maar de verbodsbasis van het image is al gehandhaafd (appControl.denyBase is enforced): er is geen auditversie om te vervangen; de variant is overgeslagen.')
-            }
-            else {
+            # Welke beleidsregels de variant echt vervangt: wat de configuratie vraagt en wat het image nog in audit heeft. Een beleid dat het image al gehandhaafd heeft, heeft geen auditversie om te vervangen.
+            $variantPlan = Get-AppControlVariantPlan -Settings $Settings -AppControl $appControlInfo
+            foreach ($warning in @($variantPlan.Warnings)) { $warnings.Add($warning) }
+            if ($variantPlan.Policies) {
                 $result.Stage = 'variant'
-                $result.Variant = New-AppControlVariantState -Settings $Settings
+                $result.Variant = New-AppControlVariantState -Settings $Settings -Policies $variantPlan.Policies
                 [void] (Invoke-TimedStep -Steps $steps -Name 'variant' -Clock $clock -Action {
                         Invoke-AppControlVariantStart -Session $session -Guard $guard -State $result.Variant -Context $Context -Settings $Settings
                     })
@@ -413,9 +411,32 @@ function Invoke-TestVmCycle {
                 })
         }
 
+        # De herstelladder van de kanarie (CanaryLadder.Lib.ps1): alleen als de kanarie in het hele venster nooit blokkeerde, op deze wegwerp test-VM, aan het EINDE van de test: na de late ronde van de aanvalstest, de lagen en de
+        # eindstand, want de stappen veranderen iets (de dienst herstarten, gpupdate, de VM herstarten) en zouden de officiele uitkomst anders op een hersteld image laten draaien. De staat (stap 1) is al direct na de
+        # kanarie gelezen. De stap gooit nooit een fout, laat de test niet mislukken en verandert de uitkomst niet; een gewone, goede run draait hem niet (en krijgt dus ook geen stap in de lijst). Draaide op deze VM de
+        # gehandhaafde variant, dan zijn de stappen overgeslagen: de variant heeft het beleid van de VM veranderd.
+        if (Test-CanaryLadderTriggered -Early $result.Early) {
+            $result.Stage = 'herstelladder'
+            $ladderSkip = $(if ($null -ne $result.Variant) { 'op deze test-VM draaide de gehandhaafde variant (postBuild.appControlVariant): die heeft het beleid van de VM veranderd, dus de stappen en hun kanaries zouden niet het image meten' } else { '' })
+            try {
+                $result.Ladder = Invoke-TimedStep -Steps $steps -Name 'herstelladder' -Clock $clock -Action {
+                    Invoke-CanaryLadder -Session $session -Early $result.Early -SkipReason $ladderSkip
+                }
+            }
+            catch {
+                $warnings.Add("De herstelladder van de kanarie brak af: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)")
+            }
+            foreach ($warning in @(Get-CanaryLadderWarning -Result ([pscustomobject] $result))) { $warnings.Add($warning) }
+        }
         $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion -AppControl $appControlInfo
         foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
         foreach ($warning in @($verdict.Warnings)) { $warnings.Add($warning) }
+        # Een kanarie die in het hele venster nooit blokkeerde: AppLocker handhaaft niet. AppLocker staat in elke configuratie op Enabled (appControl.mode audit gaat alleen over App Control (WDAC)), dus dit is in elke
+        # modus een fout. Het staat vooraan in de problemen van deze VM, en daarmee bovenaan de samenvatting (Get-PostBuildFailureReason).
+        $canaryProblem = Get-CanaryNotEnforcingProblem -Early $result.Early
+        if ($canaryProblem) {
+            $problems.Insert(0, $canaryProblem)
+        }
         # Een test waarin de scripts uit de repository over het image zijn gezet (of dat is geprobeerd) bewijst het image niet: ze telt nooit als geslaagd.
         if ($null -ne $result.Overlay) {
             $problems.Add((Get-PayloadOverlayProblem -Overlay $result.Overlay))
@@ -514,12 +535,13 @@ function Invoke-TestVmCycle {
 # Experiments (alleen mode test: na een mislukte eerste start mag de diagnose de test-VM herstarten en de taak starten; standaard false) en
 # PayloadOverlay ({RepositoryRoot, Files, CommitSha}: de bestanden van het manifest voor de overlay van de payload; alleen gebruikt met Experiments en postBuild.payloadOverlay: na een
 # mislukte eerste start voor de diagnose (experiment D) en na een geslaagde eerste start voor de rest van de test, voor de herstart, de probe, de aanvalstest en de eindstand).
-# Het resultaat heeft Passed, TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results,
+# Het resultaat heeft Passed, FailureReason (de reden van een mislukte test voor de bovenkant van de samenvatting; leeg als alles slaagde), TestVms (Size, Minutes, NetworkMinutes, Region en Gallery per VM), Lines voor de samenvatting, Results,
 # DiagnoseLines (de sectie Diagnose eerste start, per test-VM een korte regel of de volledige diagnose), FirewallLines (de sectie Firewall bij de eerste start: wat de eerste
 # start met de firewall deed, per test-VM), EndStateLines (de sectie Geblokkeerd in de eindstand: wat de dichte firewall na de aanvalstest blokkeert, of de agent dan gezond is en hoeveel
 # Run Commands er slaagden), OverlayLines (de sectie Overlay van de payload (experiment): alleen met postBuild.payloadOverlay na een geslaagde eerste start), VariantLines (de sectie Gehandhaafde variant (experiment):
 # alleen met postBuild.appControlVariant: de verbodsbasis gehandhaafd met een variant en een herstelknop, de 3077-lijst en de post-mortem), LayersLines (de sectie Welke laag deed wat: per poging van
-# de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen) en SafetyNetLines (de sectie
+# de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen), LadderLines (de sectie Herstelladder van de kanarie: alleen als de kanarie nooit blokkeerde: wat de stappen
+# deden en of de kanarie erna blokkeerde; anders leeg) en SafetyNetLines (de sectie
 # Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes). De regel 'Uitkomst van de tests na de build' zegt bij een geslaagde test in de modus audit 'geslaagd (auditversie)': een auditversie is nooit bruikbaar voor een examen.
 function Invoke-PostBuildTests {
     [CmdletBinding()]
@@ -561,9 +583,11 @@ function Invoke-PostBuildTests {
     $overlayLines = [System.Collections.Generic.List[string]]::new()
     $variantLines = [System.Collections.Generic.List[string]]::new()
     $layersLines = [System.Collections.Generic.List[string]]::new()
+    $ladderLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })$(if ($modeInfo.HasOverride) { "; per beleid: verbodsbasis $($modeInfo.DenyBase), toegestane lijst $($modeInfo.AllowList)$(if ($modeInfo.Mixed) { ' (gemengde ronde: het beleid in audit is verwacht, het gehandhaafde beleid en AppLocker tellen mee)' })" })")
     $failed = $false
+    $beforeText = ''
     try {
         $plans = @(Get-TestVmPlan -Config $Context.Config -Settings $settings -RunId ([string] $Context.RunId) -RunAttempt $effective.RunAttempt)
         [void] (Assert-VmBudget -TestVmCount $plans.Count)
@@ -589,11 +613,13 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Get-PayloadOverlaySectionLine -Result $cycle)) { $overlayLines.Add($line) }
             foreach ($line in @(Get-AppControlVariantSectionLine -Result $cycle)) { $variantLines.Add($line) }
             foreach ($line in @(Get-LayersSectionLine -Result $cycle)) { $layersLines.Add($line) }
+            foreach ($line in @(Get-CanaryLadderSectionLine -Result $cycle)) { $ladderLines.Add($line) }
         }
     }
     catch {
         $failed = $true
-        $lines.Add("- Fout voordat of terwijl de test-VM's draaiden: $(Get-ShortText -Text $_.Exception.Message -MaxLength 400)")
+        $beforeText = Get-ShortText -Text $_.Exception.Message -MaxLength 400
+        $lines.Add("- Fout voordat of terwijl de test-VM's draaiden: $beforeText")
     }
     $failedVms = @($results | Where-Object { -not $_.Passed })
     $passed = (-not $failed) -and $results.Count -gt 0 -and $failedVms.Count -eq 0
@@ -602,5 +628,10 @@ function Invoke-PostBuildTests {
     if ($modeInfo.Mode -eq 'audit') {
         $lines.Add("- $($script:AuditVersionBanner)")
     }
-    return [pscustomobject]@{ Passed = $passed; TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); LayersLines = @($layersLines) }
+    # De reden voor de bovenkant van de samenvatting (de rij Fout): de fout voor of tijdens de test-VM's en per mislukte test-VM het eerste probleem; een kanarie die niet blokkeert staat altijd eerst.
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    if ($failed) { $reasons.Add($beforeText) }
+    $vmReason = Get-PostBuildFailureReason -Results @($results)
+    if ($vmReason) { $reasons.Add($vmReason) }
+    return [pscustomobject]@{ Passed = $passed; FailureReason = ($reasons -join ' '); TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); LayersLines = @($layersLines); LadderLines = @($ladderLines) }
 }

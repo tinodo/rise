@@ -249,14 +249,17 @@ function Invoke-RiseProbe {
     # Runs the probe of the image (C:\RISE\probe.ps1: read-only, no parameters, one compact JSON document, it
     # never throws) for at most 40 seconds, and keeps only whether the image says it is ready, its version
     # and the first four reasons, each of a fixed shape. The rest of what it prints is dropped.
-    $result = @{ State = 'none'; Ready = 'unknown'; Version = 'unknown'; Reasons = @(); ReasonCount = 0 }
+    $result = @{ State = 'none'; Ready = 'unknown'; Version = 'unknown'; Reasons = @(); ReasonCount = 0; Exit = 'unknown'; OutLength = 'unknown'; ErrLength = 'unknown'; ErrText = 'none'; Keys = 'none' }
     try {
         $probe = Join-Path $env:SystemDrive 'RISE\probe.ps1'
         if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) {
             return $result
         }
         $info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
-        $info.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $probe + '"'
+        # With the call operator, not -File: -File runs the script dot-sourced, and PowerShell refuses to dot-source a
+        # script that the policy trusts into a session that is in another language mode (measured on 2026.12.5: exit
+        # code 1, no output, "Cannot dot-source this command because it was defined in a different language mode").
+        $info.Arguments = '-NoProfile -ExecutionPolicy Bypass -Command "& ''' + $probe + '''"'
         $info.UseShellExecute = $false
         $info.CreateNoWindow = $true
         $info.RedirectStandardInput = $true
@@ -275,6 +278,16 @@ function Invoke-RiseProbe {
             $result.State = 'error'
             return $result
         }
+        # What the probe did, in a few short values: when it says nothing useful, these show why (exit code, how much it
+        # printed, the first line of its error output in letters and digits only, the names of the fields of the document).
+        $result.Exit = [string] $process.ExitCode
+        $result.OutLength = [string] ([string] $output.Result).Length
+        $errorText = ([string] $failure.Result).Trim()
+        $result.ErrLength = [string] $errorText.Length
+        if ($errorText) {
+            $errorLine = (($errorText -split "`r?`n")[0]) -replace '[^A-Za-z0-9._-]', '-'
+            $result.ErrText = $errorLine.Substring(0, [math]::Min(55, $errorLine.Length))
+        }
         $document = $null
         try {
             $document = ([string] $output.Result).Trim() | ConvertFrom-Json
@@ -284,6 +297,12 @@ function Invoke-RiseProbe {
             return $result
         }
         $result.State = 'ran'
+        if ($null -ne $document) {
+            $fieldNames = (@($document.PSObject.Properties | ForEach-Object { $_.Name }) -join '.') -replace '[^A-Za-z0-9._-]', '-'
+            if ($fieldNames) {
+                $result.Keys = $fieldNames.Substring(0, [math]::Min(55, $fieldNames.Length))
+            }
+        }
         $ready = Get-JsonField -Object $document -Name 'ready'
         if ($ready -is [bool]) {
             $result.Ready = $(if ($ready) { 'true' } else { 'false' })
@@ -497,6 +516,13 @@ Write-Fact -Name 'fwon' -Value $firewallOn
 # not ready, with appcontrol-allow-not-enforced and appcontrol-deny-not-enforced.
 $probeResult = Invoke-RiseProbe
 Write-Fact -Name 'probestate' -Value ([string] $probeResult.State)
+if ($probeResult.State -ne 'none') {
+    Write-Fact -Name 'probeexit' -Value ([string] $probeResult.Exit)
+    Write-Fact -Name 'probeoutlen' -Value ([string] $probeResult.OutLength)
+    Write-Fact -Name 'probeerrlen' -Value ([string] $probeResult.ErrLength)
+    Write-Fact -Name 'probeerrtext' -Value ([string] $probeResult.ErrText)
+    Write-Fact -Name 'probekeys' -Value ([string] $probeResult.Keys)
+}
 if ($probeResult.State -eq 'ran') {
     Write-Fact -Name 'probeready' -Value ([string] $probeResult.Ready)
     Write-Fact -Name 'probeversion' -Value ([string] $probeResult.Version)

@@ -126,9 +126,11 @@ function Invoke-ImageTestExisting {
         FirewallLines = @()
         EndStateLines = @()
         LayersLines = @()
+        LadderLines = @()
         OverlayLines = @()
         VariantLines = @()
         AppControlVariant = $false
+        VariantPolicies = ''
         VariantRan = $false
         PayloadOverlay = $false
         OverlayApplied = $false
@@ -150,6 +152,7 @@ function Invoke-ImageTestExisting {
         $settings = Get-PostBuildSettings -Config $config
         $facts.PayloadOverlay = [bool] $settings.PayloadOverlay
         $facts.AppControlVariant = [bool] $settings.AppControlVariant.Active
+        $facts.VariantPolicies = [string] $settings.AppControlVariant.Policies
         $facts.SafetyNetMinutes = [int] $settings.SafetyNetMinutes
         # Experiment D (alleen in deze mode en alleen met postBuild.payloadOverlay in een eigen configuratie): de bestanden van het manifest van deze commit.
         # De diagnose gebruikt ze pas als de eerste start van een test-VM niet klaar komt.
@@ -200,6 +203,7 @@ function Invoke-ImageTestExisting {
         $facts.FirewallLines = @(Get-OptionalProperty -InputObject $hook -Name 'FirewallLines' -Default @())
         $facts.EndStateLines = @(Get-OptionalProperty -InputObject $hook -Name 'EndStateLines' -Default @())
         $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
+        $facts.LadderLines = @(Get-OptionalProperty -InputObject $hook -Name 'LadderLines' -Default @())
         $facts.OverlayLines = @(Get-OptionalProperty -InputObject $hook -Name 'OverlayLines' -Default @())
         $facts.VariantLines = @(Get-OptionalProperty -InputObject $hook -Name 'VariantLines' -Default @())
         $hookResults = @(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @())
@@ -207,7 +211,9 @@ function Invoke-ImageTestExisting {
         $facts.OverlayAfterStart = @($hookResults | Where-Object { Test-PayloadOverlayApplied -Result $_ }).Count -gt 0
         $facts.OverlayApplied = $facts.OverlayAfterStart -or (@($hookResults | Where-Object { Test-OverlayExperimentRan -Result $_ }).Count -gt 0)
         if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
-            throw "De tests van versie $version zijn niet geslaagd."
+            # De reden staat in de fout, en dus bovenaan de samenvatting (de rij Fout): een kanarie die niet blokkeert, staat altijd eerst.
+            $reason = [string] (Get-OptionalProperty -InputObject $hook -Name 'FailureReason' -Default '')
+            throw "De tests van versie $version zijn niet geslaagd.$(if ($reason) { " Reden: $reason" } else { '' })"
         }
     }
     catch {
@@ -273,7 +279,7 @@ function New-TestModeSummaryLine {
         }
     }
     if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'AppControlVariant' -Default $false)) {
-        $lines.Add("| Gehandhaafde variant | aan in deze configuratie (postBuild.appControlVariant): $(if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'VariantRan' -Default $false)) { 'op de test-VM is de verbodsbasis vervangen door een gehandhaafde variant met een herstelknop (zie de sectie Gehandhaafde variant (experiment))' } else { 'niet gestart: de VM bereikte de stap niet (zie de fout en de tests)' }). $($script:VariantBanner). |")
+        $lines.Add("| Gehandhaafde variant | aan in deze configuratie (postBuild.appControlVariant): $(if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'VariantRan' -Default $false)) { "op de test-VM is $(Get-VariantPolicyNames -State ([pscustomobject]@{ Policies = [string] (Get-OptionalProperty -InputObject $Facts -Name 'VariantPolicies' -Default 'deny') })) vervangen door een gehandhaafde variant met een herstelknop (zie de sectie Gehandhaafde variant (experiment))" } else { 'niet gestart: de VM bereikte de stap niet (zie de fout en de tests)' }). $(Get-VariantBanner -Policies ([string] (Get-OptionalProperty -InputObject $Facts -Name 'VariantPolicies' -Default 'deny'))). |")
     }
     $lines.Add("| Duur van de run | $([math]::Round([double] $Facts.DurationMinutes, 1)) minuten |")
     if ($Facts.Error) {
@@ -325,6 +331,12 @@ function New-TestModeSummaryLine {
         $lines.Add('### Welke laag deed wat (applicatiecontrole, alleen lezen)')
         $lines.Add('')
         foreach ($line in @($Facts.LayersLines)) { $lines.Add($line) }
+    }
+    if (@(Get-OptionalProperty -InputObject $Facts -Name 'LadderLines' -Default @()).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Herstelladder van de kanarie')
+        $lines.Add('')
+        foreach ($line in @($Facts.LadderLines)) { $lines.Add($line) }
     }
     if (@($Facts.DiagnoseLines).Count -gt 0) {
         $lines.Add('')

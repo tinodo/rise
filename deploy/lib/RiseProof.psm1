@@ -1047,6 +1047,11 @@ function Format-ProofAvdLines {
                     $parts.Add($(switch ($guest['probestate']) {
                         'ran' {
                             $probeText = "probe van het image: ready $($guest['probeready'])"
+                            if ($guest['probeready'] -eq 'unknown' -and $guest.Contains('probeexit')) {
+                                $probeText += " (het antwoord had niet de verwachte velden: afsluitcode $($guest['probeexit']), $($guest['probeoutlen']) tekens uitvoer, " +
+                                    "$($guest['probeerrlen']) tekens foutuitvoer$(if ($guest.Contains('probeerrtext') -and $guest['probeerrtext'] -ne 'none') { ", eerste foutregel $($guest['probeerrtext'])" } else { '' }), " +
+                                    "velden van het document: $(if ($guest.Contains('probekeys')) { $guest['probekeys'] } else { 'onbekend' }))"
+                            }
                             if ($guest.Contains('probeversion') -and $guest['probeversion'] -ne 'unknown') {
                                 $probeText += ", versie $($guest['probeversion'])"
                             }
@@ -1152,6 +1157,13 @@ function Format-ProofAvdLines {
                 if ($guest.Contains('partial') -and $guest['partial'] -eq 'true') {
                     $parts.Add('de meting in de VM was niet volledig: een onderdeel gaf een fout')
                 }
+                if ($guest.Contains('clmreduced') -and $guest['clmreduced'] -eq 'yes') {
+                    $parts.Add('DE METING DRAAIDE IN ' + $(if ($guest.Contains('langmode')) { $guest['langmode'] } else { 'een beperkte taalmodus' }) +
+                        ' en is daarom beperkt (alleen cmdlets, zonder TCP-test, adrestool en lijst van geblokkeerde verbindingen)')
+                }
+                if ($guest.Contains('fwsource') -and $guest['fwsource'] -eq 'registry') {
+                    $parts.Add('de firewall is uit het register gelezen (de cmdlets van de firewall laadden niet)')
+                }
             }
             if ([string] (Get-ProofValue -InputObject $item -Name 'AuditSet' -Default '-') -eq 'failed') {
                 $parts.Add('de registratie van tegengehouden verbindingen aanzetten mislukte bij de installatie')
@@ -1164,6 +1176,54 @@ function Format-ProofAvdLines {
             $diagnosis = [string] (Get-ProofValue -InputObject $item -Name 'Diagnosis' -Default '')
             if ($diagnosis) {
                 $parts.Add($diagnosis)
+            }
+            $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $($parts -join '; ').")
+        }
+        $lines.Add('')
+    }
+    $languageHosts = @($hosts | Where-Object { Get-ProofValue -InputObject $_ -Name 'Language' })
+    if ($languageHosts.Count -gt 0) {
+        $constructLabels = [ordered]@{
+            clmstrmethod = 'methode op een tekst'
+            clmdatemethod = 'methode op een datum'
+            clmregexstatic = 'statische methode van [regex]'
+            clmenvstatic = 'statisch lid van [System.Environment]'
+            clmfilestatic = 'statische methode van [System.IO.File]'
+            clmprocstatic = 'statische methode van [System.Diagnostics.Process]'
+            clmnewobject = 'New-Object met een .NET-type'
+            clmaddtype = 'Add-Type'
+        }
+        $lines.Add('PowerShell in de VM na de herstart (een eigen Run Command, per host; wat een script mag dat de proef daar draait):')
+        $lines.Add('')
+        foreach ($item in $languageHosts) {
+            $facts = Get-ProofValue -InputObject $item -Name 'Language'
+            $allowed = @()
+            $refused = @()
+            foreach ($key in @($constructLabels.Keys)) {
+                if (-not $facts.Contains($key)) {
+                    continue
+                }
+                if ($facts[$key] -ceq 'ok') {
+                    $allowed += $constructLabels[$key]
+                }
+                else {
+                    $refused += "$($constructLabels[$key]) ($($facts[$key] -replace '^refused-', ''))"
+                }
+            }
+            $parts = [System.Collections.Generic.List[string]]::new()
+            $parts.Add("dit script draait in $($facts['clmthis'])")
+            if ($facts.Contains('clmfresh')) {
+                $parts.Add("een nieuwe sessie van powershell.exe krijgt $($facts['clmfresh'])")
+            }
+            $parts.Add("toegestaan: $(if ($allowed.Count -gt 0) { $allowed -join ', ' } else { 'niets van de geteste onderdelen' })")
+            $parts.Add("geweigerd: $(if ($refused.Count -gt 0) { $refused -join '; ' } else { 'niets van de geteste onderdelen' })")
+            foreach ($pair in @(
+                @('clmfileown', 'powershell.exe -File op een eigen ongetekend script', 'clmfileownerr'),
+                @('clmfileprobe', 'powershell.exe -File C:\RISE\probe.ps1', 'clmfileprobeerr'),
+                @('clmcallprobe', 'de probe met de call-operator', 'clmcallprobeerr'))) {
+                if ($facts.Contains($pair[0])) {
+                    $parts.Add("$($pair[1]): $($facts[$pair[0]])" + $(if ($facts.Contains($pair[2])) { " (eerste foutregel $($facts[$pair[2]]))" } else { '' }))
+                }
             }
             $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $($parts -join '; ').")
         }
@@ -1207,9 +1267,10 @@ function Format-ProofAvdCiLines {
         [object] $Ci
     )
 
-    # The audit events of App Control about the AVD components, for the owner of the allow list of the image. What is
-    # shown is the JSON of image/tools/Get-AppControlAuditSigners.ps1 (publishers, certificate authorities, TBS hashes,
-    # file names and versions; no path of the VM that is not under an AVD folder, no computer name, no raw XML).
+    # The audit events of App Control about the platform components (AVD, the VM agent and the extension handlers), for the
+    # owner of the allow list of the image. What is shown is the JSON of image/tools/Get-AppControlAuditSigners.ps1
+    # (publishers, certificate authorities, TBS hashes, file names and versions; no path of the VM that is not under one of
+    # those folders, no computer name, no raw XML).
     if ($null -eq $Ci) {
         return @()
     }
@@ -1217,15 +1278,24 @@ function Format-ProofAvdCiLines {
     $status = [string] (Get-ProofValue -InputObject $Ci -Name 'Status' -Default 'not-run')
     $header = Get-ProofValue -InputObject $Ci -Name 'Header'
     $selected = Get-ProofValue -InputObject $Ci -Name 'Selected'
-    $lines.Add('### Code Integrity (audit): de AVD-onderdelen')
+    $lines.Add('### Code Integrity (audit): de onderdelen van AVD en Azure')
     $lines.Add('')
     $seen = ''
     if ($null -ne $selected) {
         $folders = @(Get-ProofValue -InputObject $selected -Name 'Directories' -Default @())
+        $signatures = @(Get-ProofValue -InputObject $selected -Name 'Signatures' -Default @())
+        $installers = [string] (Get-ProofValue -InputObject $selected -Name 'Installers' -Default '?')
+        $signedFiles = [string] (Get-ProofValue -InputObject $selected -Name 'SignedFiles' -Default '?')
+        $signedFound = [string] (Get-ProofValue -InputObject $selected -Name 'SignedFound' -Default '?')
+        $azure = [string] (Get-ProofValue -InputObject $selected -Name 'Azure' -Default '?')
         $seen = "De VM las $(Get-ProofValue -InputObject $selected -Name 'Source' -Default '?') gebeurtenissen 3076, 3077 en 3089 van Code Integrity; " +
             "$(Get-ProofValue -InputObject $selected -Name 'Files' -Default '?') daarvan (3076 en 3077) gingen over een bestand. Bij $(Get-ProofValue -InputObject $selected -Name 'Hits' -Default '?') van die " +
-            'gebeurtenissen stond in de tekst (het bestand zelf of het proces dat het laadde) een pad in een map van de AVD-agent (\Microsoft RDInfra\ of \DeployAgent\). ' +
-            $(if ($folders.Count -gt 0) { "De mappen waar de bestanden in staan (aantal en de eerste twee mappen van het pad, de meeste eerst): $($folders -join ', '). " } else { '' })
+            'gebeurtenissen stond in de tekst (het bestand zelf of het proces dat het laadde) een pad in een map van de AVD-agent (\Microsoft RDInfra\ of \DeployAgent\)' +
+            $(if ($azure -ne '?') { ", bij $azure een pad in een map van de VM-agent of de extensies van Azure (\WindowsAzure\ of \Packages\Plugins\). " } else { '. ' }) +
+            $(if ($folders.Count -gt 0) { "De mappen waar de bestanden in staan (aantal en de eerste twee mappen van het pad, de meeste eerst): $($folders -join ', '). " } else { '' }) +
+            $(if ($installers -ne '?') { "Over de installatiebestanden die de proef zelf ophaalt (door Microsoft ondertekend, geen onderdeel van Windows; map \Temp\rise-avd\) gingen $installers gebeurtenissen. " } else { '' }) +
+            $(if ($signedFiles -ne '?' -and $signedFiles -ne '0') { "Op schijf staan onder de AVD-mappen $signedFound bestanden (.exe, .dll, .sys), waarvan er $signedFiles zijn gelezen (alle programma's en per map hoogstens 40 bibliotheken); hun handtekening (aantal, status, naam van de CA die het certificaat uitgaf, naam op het certificaat, map van het eerste bestand): $($signatures -join '; '). " } else { '' }) +
+            $(if ([bool] (Get-ProofValue -InputObject $selected -Name 'SignatureCut' -Default $false)) { 'Het lezen van de handtekeningen is na 90 seconden afgebroken: de aantallen gaan alleen over de bestanden die tot dan toe zijn gelezen. ' } else { '' })
     }
     switch ($status) {
         'ok' {
@@ -1237,7 +1307,7 @@ function Format-ProofAvdCiLines {
         }
         'empty' {
             $lines.Add(
-                $seen + 'Geen enkele gebeurtenis ging over een AVD-onderdeel. Of de toegestane lijst liet die onderdelen al toe, ' +
+                $seen + 'Geen enkele gebeurtenis ging over een onderdeel van AVD of Azure. Of de toegestane lijst liet die onderdelen al toe, ' +
                 'of de gebeurtenissen staan niet in het logboek (het logboek was te klein, of de lijst staat niet in auditmodus).')
         }
         default {

@@ -12,6 +12,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'AcceptanceRounds.Lib.ps1')
 . (Join-Path $PSScriptRoot 'EnforcementCanary.Lib.ps1')
 . (Join-Path $PSScriptRoot 'AppControlVariant.Lib.ps1')
+. (Join-Path $PSScriptRoot 'CanaryLadder.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -1745,9 +1746,10 @@ function Get-EntraJoinSectionLine {
 
 # --- Het oordeel ---
 
-# enforced: de probe moet ready zijn en de aanvalstest moet slagen. audit: de uitkomst van de aanvalstest telt niet mee voor het oordeel (de modus is audit: App Control (WDAC) staat dan in audit), dus slaagt de VM als de stappen
-# draaiden en de uitkomst geldig is; de redenen van de probe en de aanvallen die niet geblokkeerd zijn, worden gemeld. Dat 'audit niets blokkeert' is NIET vastgesteld: apply-profile.ps1 maakt het AppLocker-beleid zonder
-# -AuditOnly, dus AppLocker kan in een auditbouw wel handhaven. Welke laag wat deed, meet de sectie 'Welke laag deed wat' (AppControlLayers.Lib.ps1).
+# enforced: de probe moet ready zijn en de aanvalstest moet slagen. audit: App Control (WDAC) staat in audit (appControl.mode gaat alleen daarover), AppLocker staat altijd op Enabled. De redenen van de probe die alleen
+# zeggen dat App Control niet gehandhaafd is (appcontrol-allow-not-enforced en appcontrol-deny-not-enforced) zijn dan verwacht en geen fout, en wat alleen App Control blokkeert en in audit bewust is toegestaan (met een
+# 3076 als bewijs: byDesign) staat niet in de afwijkende pogingen. Al het andere telt mee, ook in audit: de aanvalstest moet slagen (pass), en een kanarie die nooit blokkeerde is een fout (Get-CanaryNotEnforcingProblem).
+# Welke laag wat deed, meet de sectie 'Welke laag deed wat' (AppControlLayers.Lib.ps1).
 # De probe weet niet welke modus de build vroeg: ze leest de beleidsbestanden zoals ze geladen zijn en meldt appcontrol-allow-not-enforced en appcontrol-deny-not-enforced zodra
 # een basisbeleid niet in de modus enforced staat. Dat is in de auditronde (appControl.mode audit) per definitie zo: een auditbeleid is niet gehandhaafd. Het oordeel hangt daarom
 # van de modus af: in audit zijn die twee redenen verwacht en geen fout, in enforced zijn ze een fout. Elke andere reden in audit blijft een melding (een waarschuwing).
@@ -1771,8 +1773,7 @@ function Get-TestVmVerdict {
         [string] $ImageVersion,
 
         # De uitkomst van Get-AppControlMode: bij een gemengde ronde (appControl.denyBase of appControl.allowList wijkt af van mode, bijvoorbeeld de verbodsbasis gehandhaafd en de toegestane
-        # lijst audit) tellen de redenen van het beleid in audit als verwacht, is elke andere reden een fout en moet de aanvalstest slagen (het script legt zelf vast welke pogingen alleen een
-        # beleid in audit blokkeert, met een 3076 als bewijs: byDesign). Zonder deze parameter, of zonder verschil tussen de twee, geldt Mode zoals voorheen.
+        # lijst audit) tellen alleen de redenen van het beleid in audit als verwacht en is elke andere reden een fout. De aanvalstest moet in elke modus slagen.
         [AllowNull()]
         [object] $AppControl = $null
     )
@@ -1830,14 +1831,42 @@ function Get-TestVmVerdict {
             $problems.Add("De voorbereiding van de aanvalstest mislukte (code $($Acceptance.setup))$(if ($diagnose) { "; diagnose van de launcher op de VM: $diagnose" } else { '' }).")
         }
         $unexpected = @($Acceptance.unexpected)
-        if (($Mode -eq 'enforced' -or $mixed) -and $Acceptance.pass -ne $true) {
-            $problems.Add("De aanvalstest slaagde niet. Afwijkende pogingen: $(if ($unexpected.Count -gt 0) { $unexpected -join ', ' } else { 'geen gemeld' }).")
+        # De aanvalstest moet in elke modus slagen. In audit staat wat alleen App Control (WDAC) blokkeert en bewust is toegestaan (byDesign, met een 3076) niet in de afwijkende pogingen: het script van het image
+        # legt dat zelf vast. AppLocker staat altijd op Enabled, dus een afwijking in de auditronde is een echte afwijking (een versie van het image van vóór 25 december 2026 kent byDesign niet).
+        if ($Acceptance.pass -ne $true) {
+            $tail = $(if ($Mode -eq 'audit' -and -not $mixed) { ' In de auditronde telt alleen wat App Control (WDAC) in audit bewust toestaat (veld byDesign) niet mee; AppLocker staat altijd op Enabled.' } else { '' })
+            $problems.Add("De aanvalstest slaagde niet. Afwijkende pogingen: $(if ($unexpected.Count -gt 0) { $unexpected -join ', ' } else { 'geen gemeld' }).$tail")
         }
         if ($Acceptance.cleanup -ne $true) {
             $warnings.Add('De aanvalstest meldt dat het opruimen op de VM niet gelukt is.')
         }
     }
     return [pscustomobject]@{ Passed = ($problems.Count -eq 0); Problems = @($problems); Warnings = @($warnings) }
+}
+
+# De reden van een mislukte test voor de bovenkant van de samenvatting (de rij Fout): per mislukte test-VM de fout van de stap, of anders het eerste probleem (een kanarie die niet blokkeert staat altijd eerst; zie
+# Invoke-TestVmCycle), ingekort en zonder | of regeleinden (de rij is een tabelcel); zijn er meer problemen, dan staat het aantal erbij. Leeg als geen enkele test-VM mislukte.
+function Get-PostBuildFailureReason {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object[]] $Results
+    )
+
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($item in @($Results)) {
+        if ($null -eq $item -or (Get-OptionalProperty -InputObject $item -Name 'Passed' -Default $false) -eq $true) { continue }
+        $problems = @(@(Get-OptionalProperty -InputObject $item -Name 'Problems' -Default @()) | Where-Object { $_ })
+        $failure = [string] (Get-OptionalProperty -InputObject $item -Name 'Failure' -Default '')
+        $main = ''
+        $others = $problems.Count
+        if ($failure) { $main = "fout in stap $([string] (Get-OptionalProperty -InputObject $item -Name 'Stage' -Default '?')): $failure" }
+        elseif ($problems.Count -gt 0) { $main = [string] $problems[0]; $others = $problems.Count - 1 }
+        else { continue }
+        $more = $(if ($others -gt 0) { " (en nog $others $(if ($others -eq 1) { 'probleem' } else { 'problemen' }): zie de regel van de test-VM)" } else { '' })
+        $parts.Add(("Test-VM $([string] (Get-OptionalProperty -InputObject $item -Name 'Index' -Default '?')) (gallery $([string] (Get-OptionalProperty -InputObject $item -Name 'Gallery' -Default '?'))): $(Get-ShortText -Text $main -MaxLength 500)$more").Replace('|', '/'))
+    }
+    return ($parts -join ' ')
 }
 
 # De regels voor de samenvatting van een test-VM, zonder ID's.
@@ -1933,7 +1962,7 @@ function Format-TestVmLine {
             $lines.Add("  - Diagnose van de launcher van de aanvalstest (gemeten op de VM: taalmodus, aanmeldtype, afsluitcode van het eerste proces, mislukte starten): $acceptanceDiagnose")
         }
         if ($Mode -eq 'audit' -and -not $mixed -and $unexpected.Count -gt 0) {
-            $lines.Add("  - Auditronde (appControl.mode audit): de modus geldt voor App Control (WDAC). Dat AppLocker dan ook niets blokkeert, is NIET vastgesteld: AppLocker heeft een eigen modus per collectie en apply-profile.ps1 maakt het beleid zonder -AuditOnly. De afwijkende pogingen tellen in de auditronde niet als fout van deze test, maar ze zijn ook niet 'verwacht omdat audit niets blokkeert': welke laag wat deed, staat in de sectie 'Welke laag deed wat'.")
+            $lines.Add("  - Auditronde (appControl.mode audit): de modus geldt alleen voor App Control (WDAC); AppLocker staat altijd op Enabled. De afwijkende pogingen tellen daarom mee en maken de test mislukt; alleen wat alleen App Control blokkeert en in audit bewust is toegestaan (veld byDesign, met een 3076) staat er niet bij. Welke laag wat deed, staat in de sectie 'Welke laag deed wat'.")
         }
         if ($mixed) {
             $lines.Add("  - Gemengde ronde (appControl.denyBase $($AppControl.DenyBase), appControl.allowList $($AppControl.AllowList)): de aanvalstest moet slagen. Een poging die alleen het beleid in audit blokkeert, telt als bewust toegestaan als er een 3076 voor is (veld byDesign); elke andere poging die draait, is een afwijking. Dit is een auditversie: nooit bruikbaar voor een examen.")
@@ -1964,7 +1993,7 @@ function Format-TestVmLine {
     }
     $variantState = Get-OptionalProperty -InputObject $Result -Name 'Variant'
     if ($null -ne $variantState) {
-        $lines.Add("  - Gehandhaafde variant (experiment, verbodsbasis op de test-VM): $(Get-AppControlVariantStatusText -State $variantState); zie de sectie 'Gehandhaafde variant (experiment)' hieronder. $($script:VariantBanner).")
+        $lines.Add("  - Gehandhaafde variant (experiment, $(Get-VariantPolicyNames -State $variantState) op de test-VM): $(Get-AppControlVariantStatusText -State $variantState); zie de sectie 'Gehandhaafde variant (experiment)' hieronder. $(Get-VariantBanner -Policies ([string] (Get-OptionalProperty -InputObject $variantState -Name 'Policies' -Default 'deny'))).")
     }
     $safetyNet = Get-OptionalProperty -InputObject $Result -Name 'SafetyNet'
     if ($null -ne $safetyNet) {
@@ -1981,6 +2010,10 @@ function Format-TestVmLine {
     $earlyRound = Get-OptionalProperty -InputObject $Result -Name 'Early'
     if ($null -ne $earlyRound -and (Get-OptionalProperty -InputObject $earlyRound -Name 'Attempted' -Default $false) -eq $true) {
         $lines.Add("  - Kanarie (hoe snel na het opstarten handhaaft AppLocker, $($earlyRound.When)): $(Get-CanaryStatusText -Canary (Get-OptionalProperty -InputObject $earlyRound -Name 'Canary')); zie de sectie 'Welke laag deed wat'.")
+    }
+    $ladderView = Get-CanaryLadderView -Result $Result
+    if ($null -ne $ladderView) {
+        $lines.Add("  - Herstelladder van de kanarie (alleen omdat de kanarie nooit blokkeerde): $(Get-CanaryLadderStatusText -Ladder $ladderView); zie de sectie 'Herstelladder van de kanarie' hieronder.")
     }
     if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Diagnose')) {
         $lines.Add("  - Diagnose van de eerste start: zie de sectie 'Diagnose eerste start' hieronder.")

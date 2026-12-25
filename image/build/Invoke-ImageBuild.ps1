@@ -201,7 +201,7 @@ function Invoke-ImageBuildPreflight {
         throw 'postBuild.appControlVariant heeft een beleidsregel op enforced, maar dat is alleen voor mode test: de variant vervangt op een test-VM de auditversie van de verbodsbasis door een gehandhaafde versie met een herstelknop en bewijst dat beleid, niet het image. Een build of een controle van een te accepteren versie gebruikt zo''n configuratie niet; kies een gewone configuratie.'
     }
     if ($postBuild.AppControlVariant.Active) {
-        Write-SafeLine "postBuild.appControlVariant staat aan: de pipeline activeert op de test-VM een gehandhaafde variant van de verbodsbasis (denyBase $($postBuild.AppControlVariant.DenyBase), allowList $($postBuild.AppControlVariant.AllowList)) met een herstelknop na $($postBuild.AppControlVariant.RecoveryMinutes) minuten. Dit bewijst het beleid van de variant, NIET het image; de test van de versie telt nooit als geslaagd."
+        Write-SafeLine "postBuild.appControlVariant staat aan: de pipeline activeert op de test-VM een gehandhaafde variant van $(Get-VariantPolicyNames -State ([pscustomobject]@{ Policies = [string] $postBuild.AppControlVariant.Policies })) (denyBase $($postBuild.AppControlVariant.DenyBase), allowList $($postBuild.AppControlVariant.AllowList)) met een herstelknop na $($postBuild.AppControlVariant.RecoveryMinutes) minuten. Dit bewijst het beleid van de variant, NIET het image; de test van de versie telt nooit als geslaagd."
     }
     $appControl = Get-AppControlMode -Config $config
     $plannedTestVms = if ($postBuild.Enabled) { @($postBuild.Galleries).Count } else { 0 }
@@ -586,6 +586,14 @@ function New-BuildSummaryLine {
         $lines.Add('')
         foreach ($line in $layersLines) { $lines.Add($line) }
     }
+    # De herstelladder van de kanarie (CanaryLadder.Lib.ps1): alleen als de kanarie op een test-VM in het hele venster nooit blokkeerde: wat de stappen deden en of de kanarie erna blokkeerde.
+    $ladderLines = @(Get-OptionalProperty -InputObject $Facts -Name 'LadderLines' -Default @())
+    if ($ladderLines.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Herstelladder van de kanarie')
+        $lines.Add('')
+        foreach ($line in $ladderLines) { $lines.Add($line) }
+    }
     # De diagnose van een eerste start die niet klaar kwam (FirstBootDiagnose.Lib.ps1): per test-VM een korte regel of de volledige diagnose.
     $diagnoseLines = @(Get-OptionalProperty -InputObject $Facts -Name 'DiagnoseLines' -Default @())
     if ($diagnoseLines.Count -gt 0) {
@@ -692,6 +700,7 @@ function Invoke-ImageBuildAzure {
         FirewallLines = @()
         EndStateLines = @()
         LayersLines = @()
+        LadderLines = @()
         AuditVersion = (Test-AuditVersion -Config $config)
         Warnings = @()
         Error = ''
@@ -785,8 +794,11 @@ function Invoke-ImageBuildAzure {
             $facts.FirewallLines = @(Get-OptionalProperty -InputObject $hook -Name 'FirewallLines' -Default @())
             $facts.EndStateLines = @(Get-OptionalProperty -InputObject $hook -Name 'EndStateLines' -Default @())
             $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
+            $facts.LadderLines = @(Get-OptionalProperty -InputObject $hook -Name 'LadderLines' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
-                throw 'De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.'
+                # De reden staat in de fout, en dus bovenaan de samenvatting (de rij Fout): een kanarie die niet blokkeert, staat altijd eerst.
+                $reason = [string] (Get-OptionalProperty -InputObject $hook -Name 'FailureReason' -Default '')
+                throw "De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.$(if ($reason) { " Reden: $reason" } else { '' })"
             }
         }
     }
