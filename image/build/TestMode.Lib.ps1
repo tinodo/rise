@@ -127,6 +127,8 @@ function Invoke-ImageTestExisting {
         EndStateLines = @()
         LayersLines = @()
         LadderLines = @()
+        StartLines = @()
+        PatternRows = @()
         OverlayLines = @()
         VariantLines = @()
         AppControlVariant = $false
@@ -204,6 +206,8 @@ function Invoke-ImageTestExisting {
         $facts.EndStateLines = @(Get-OptionalProperty -InputObject $hook -Name 'EndStateLines' -Default @())
         $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
         $facts.LadderLines = @(Get-OptionalProperty -InputObject $hook -Name 'LadderLines' -Default @())
+        $facts.StartLines = @(Get-OptionalProperty -InputObject $hook -Name 'StartLines' -Default @())
+        $facts.PatternRows = @(Get-OptionalProperty -InputObject $hook -Name 'PatternRows' -Default @())
         $facts.OverlayLines = @(Get-OptionalProperty -InputObject $hook -Name 'OverlayLines' -Default @())
         $facts.VariantLines = @(Get-OptionalProperty -InputObject $hook -Name 'VariantLines' -Default @())
         $hookResults = @(Get-OptionalProperty -InputObject $hook -Name 'Results' -Default @())
@@ -260,6 +264,8 @@ function New-TestModeSummaryLine {
     if ([bool] (Get-OptionalProperty -InputObject $Facts -Name 'AuditVersion' -Default $false)) {
         $lines.Add("| Auditversie | **$($script:AuditVersionBanner)** (in mode test volgt dit uit appControl.mode van de configuratie van deze run; de modus waarmee de versie is gebouwd, is niet gelezen) |")
     }
+    # Het opstartpatroon per run direct zichtbaar (StartEvidence.Lib.ps1): hoe lang het maken van de VM duurde (snel of traag) en wat de tijdlijn zegt over het AppLocker-beleid in de eerste start.
+    foreach ($row in @(Get-OptionalProperty -InputObject $Facts -Name 'PatternRows' -Default @())) { $lines.Add("| $($row.Name) | $($row.Text) |") }
     $lines.Add('| Modus | test: alleen lezen en testen van een bestaande versie; geen bouw-VM, geen nieuwe versie en geen wijziging in de galleries |')
     $lines.Add("| Configuratie | $($Facts.Config) |")
     $lines.Add("| Versie | $($Facts.Version) |")
@@ -331,6 +337,12 @@ function New-TestModeSummaryLine {
         $lines.Add('### Welke laag deed wat (applicatiecontrole, alleen lezen)')
         $lines.Add('')
         foreach ($line in @($Facts.LayersLines)) { $lines.Add($line) }
+    }
+    if (@(Get-OptionalProperty -InputObject $Facts -Name 'StartLines' -Default @()).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Opstart en AppLocker (evidentie, alleen lezen)')
+        $lines.Add('')
+        foreach ($line in @($Facts.StartLines)) { $lines.Add($line) }
     }
     if (@(Get-OptionalProperty -InputObject $Facts -Name 'LadderLines' -Default @()).Count -gt 0) {
         $lines.Add('')

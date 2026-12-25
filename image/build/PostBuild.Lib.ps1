@@ -13,6 +13,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'EnforcementCanary.Lib.ps1')
 . (Join-Path $PSScriptRoot 'AppControlVariant.Lib.ps1')
 . (Join-Path $PSScriptRoot 'CanaryLadder.Lib.ps1')
+. (Join-Path $PSScriptRoot 'StartEvidence.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -176,13 +177,13 @@ function Invoke-AzVmRunCommand {
         $detail = Get-ShortText -Text $answer.SafeError
         if ($null -ne $guard) {
             Register-VmGuardResult -Guard $guard -Reached $false -Started $startedAt -Detail $detail
-            Add-VmGuardJournal -Guard $guard -Description $Description -Success $false
+            Add-VmGuardJournal -Guard $guard -Description $Description -Success $false -Seconds ((& $guard.Clock) - $startedAt).TotalSeconds
         }
         return [pscustomobject]@{ Success = $false; StdOut = ''; StdErr = ''; Detail = $detail; Reached = $false; Skipped = $false }
     }
     if ($null -ne $guard) { Register-VmGuardResult -Guard $guard -Reached $true -Started $startedAt }
     $result = ConvertFrom-RunCommandResult -Raw $answer.Raw
-    if ($null -ne $guard) { Add-VmGuardJournal -Guard $guard -Description $Description -Success ([bool] $result.Parsed) }
+    if ($null -ne $guard) { Add-VmGuardJournal -Guard $guard -Description $Description -Success ([bool] $result.Parsed) -Seconds ((& $guard.Clock) - $startedAt).TotalSeconds }
     $detail = if ($result.Parsed) { '' } else { 'het antwoord van Run Command bevat geen StdOut' }
     return [pscustomobject]@{ Success = $result.Parsed; StdOut = $result.StdOut; StdErr = $result.StdErr; Detail = $detail; Reached = $true; Skipped = $false }
 }
@@ -1895,6 +1896,11 @@ function Format-TestVmLine {
     if (@($Result.Steps).Count -gt 0) {
         $lines.Add("  - Duur per stap: $(@($Result.Steps | ForEach-Object { "$($_.Name) $(Format-Minute -Seconds $_.Seconds) min" }) -join '; ')")
     }
+    # Het opstartpatroon (StartEvidence.Lib.ps1): hoe lang vm-maken duurde (snel of traag), het eerste 8001 na het begin van de eerste-start-taak, het aantal 8001 tijdens apply-profile, de eerste Run Command en de kanarie.
+    $startPattern = Get-StartPattern -Result $Result
+    if ($null -ne $startPattern.CreateSeconds) {
+        $lines.Add("  - Opstartpatroon: $(Get-StartPatternText -Pattern $startPattern)$(if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'StartEvidence')) { "; zie de sectie 'Opstart en AppLocker' hieronder" } else { '' }).")
+    }
     $computerName = [string] (Get-OptionalProperty -InputObject $Result -Name 'ComputerName' -Default '')
     # Na de overlay van de payload draaien de probe en de aanvalstest met de scripts uit de repository: de regels zeggen dat.
     $repositoryNote = if (Test-PayloadOverlayApplied -Result $Result) { ' [experiment: gemeten met de scripts uit de repository, niet met die uit het image]' } else { '' }
@@ -2006,6 +2012,10 @@ function Format-TestVmLine {
     $layers = Get-OptionalProperty -InputObject $Result -Name 'Layers'
     if ($null -ne $layers) {
         $lines.Add("  - Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): $(Get-LayersStatusText -Layers $layers); zie de sectie 'Welke laag deed wat' hieronder.")
+    }
+    $startEvidenceView = Get-OptionalProperty -InputObject $Result -Name 'StartEvidence'
+    if ($null -ne $startEvidenceView) {
+        $lines.Add("  - Opstart en AppLocker (evidentie, alleen lezen, na de herstart en de probe): $(Get-StartEvidenceStatusText -Evidence $startEvidenceView); zie de sectie 'Opstart en AppLocker' hieronder.")
     }
     $earlyRound = Get-OptionalProperty -InputObject $Result -Name 'Early'
     if ($null -ne $earlyRound -and (Get-OptionalProperty -InputObject $earlyRound -Name 'Attempted' -Default $false) -eq $true) {

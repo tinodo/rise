@@ -240,6 +240,24 @@ function New-LadderFakeText {
     return (@("LADDER begin $Part", "REGEL van het deel $Part", ('RISE-LADDER ' + $json)) -join "`n")
 }
 
+# De uitvoer van Read-StartEvidence.ps1 zoals de VM hem geeft, per deel (met een paar echte regels, zonder echte metingen).
+function New-StartEvidenceFakeText {
+    param([string] $Part)
+    $lines = switch ($Part) {
+        'scm' { @('TIJD nu=2026-12-21T20:50:00Z', 'OPSTART tijd=2026-12-21T20:40:00Z', 'SCM tijd=2026-12-21T20:40:40Z id=7036 bron=dienst toestand=running', 'SCMTEL dienst:7036=1') }
+        'applocker' { @('MAP C:\Windows\System32\AppLocker aantal=0') }
+        'host' { @('CPU naam=Fake logisch=2 sockets=1') }
+        default { @('PRESTATIE gelezen: opstarttijden=1 degradaties=0 scm-timeouts=0 (de nieuwste, zonder venster)') }
+    }
+    $json = switch ($Part) {
+        'scm' { '{"ok":true,"part":"scm","events":1,"limited":false}' }
+        'applocker' { '{"ok":true,"part":"applocker","collections":0,"files":0,"limited":false}' }
+        'host' { '{"ok":true,"part":"host","cpu":1,"names":0,"limited":false}' }
+        default { '{"ok":true,"part":"boot","boot":1,"degradation":0,"timeouts":0,"limited":false}' }
+    }
+    return ((@("START begin $Part") + $lines + ('RISE-START ' + $json)) -join "`n")
+}
+
 # Een stateful nep van Azure voor een test-VM. De opties staan in $script:VmFake.Options.
 function Set-FakeAz {
     param([Parameter(Mandatory)] [hashtable] $Options)
@@ -269,6 +287,7 @@ function Set-FakeAz {
         EndState = $null
         Layers = $null
         Canary = $null
+        StartEvidence = $null
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -296,6 +315,7 @@ function Set-FakeAz {
         EndStateScripts = [System.Collections.Generic.List[string]]::new()
         LayersReads = 0
         LayersParts = [System.Collections.Generic.List[string]]::new()
+        StartEvidenceParts = [System.Collections.Generic.List[string]]::new()
         CanaryRuns = 0
         LadderParts = [System.Collections.Generic.List[string]]::new()
         ReplicationCalls = 0
@@ -481,6 +501,17 @@ function Invoke-VmFakeCommand {
                 $ladderPart = [regex]::Match($text, "(?m)^\`$RiseLadderPart = '([a-z]+)'").Groups[1].Value
                 $fake.LadderParts.Add($ladderPart)
                 return New-RunCommandAnswer -StdOut (New-LadderFakeText -Part $ladderPart)
+            }
+            if ($text -match '(?m)^# Read-StartEvidence\.ps1 - ') {
+                # De echte uitvoer van het script is getest in Test-BuildStartEvidenceScript.vm.ps1 en Test-BuildStartEvidence.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm.
+                $startPart = [regex]::Match($text, "(?m)^\`$RiseStartPart = '([a-z]+)'").Groups[1].Value
+                $fake.StartEvidenceParts.Add($startPart)
+                $startOption = $options.StartEvidence
+                if ($startOption -is [string]) {
+                    if ($startOption -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                    return New-RunCommandAnswer -StdOut $startOption
+                }
+                return New-RunCommandAnswer -StdOut (New-StartEvidenceFakeText -Part $startPart)
             }
             if ($text -match '(?m)^# Read-BootTimeline\.ps1 - ') {
                 $fake.LayersReads++
@@ -1294,6 +1325,7 @@ try {
         Assert-True ($all[$all.Count - 12] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'daarvoor het laatste stuk van de aanvalstest'
         Assert-Equal 0 $script:VmFake.CanaryRuns 'in de gehandhaafde ronde draait de kanarie niet: ze heeft FullLanguage nodig (de launcher)'
         Assert-Equal 0 @($all | Where-Object { $_ -match '(?m)^# Run-EnforcementCanary\.ps1 - ' }).Count 'er is geen kanarie en geen vroege ronde van de aanvalstest in de gehandhaafde ronde'
+        Assert-Equal 0 @($all | Where-Object { $_ -match '(?m)^# Read-StartEvidence\.ps1 - ' }).Count 'en ook geen evidentie van de start: die draait alleen in de auditronde'
         Assert-Equal 1 $script:VmFake.EndStateReads 'de eindstand is een keer gelezen'
         Assert-Equal 1 $script:VmFake.AcceptanceRuns 'de aanvalstest draaide een keer (Run-Acceptance.ps1, met -Apply)'
         Assert-True ($script:VmFake.AcceptanceChunkReads -ge 1) 'en het resultaat is in stukken gelezen'
@@ -1780,6 +1812,20 @@ try {
         Assert-True ($text.Contains("Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): 10 van 10 delen gelezen; zie de sectie 'Welke laag deed wat' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
         Assert-Equal 'timeline,timeline,userdata,acceptance,state,events-exe,events-script,events-rules,wdac,defender,acceptance-log' ($script:VmFake.LayersParts -join ',') 'de momentopname na de kanarie, dan de tien delen na de aanvalstest, het logboek als laatste'
         Assert-Equal 1 $script:VmFake.CanaryRuns 'in de auditronde draait de kanarie een keer'
+        Assert-Equal 'scm,applocker,host,boot' ($script:VmFake.StartEvidenceParts -join ',') 'de evidentie van de start: vier delen, een Run Command per deel'
+        Assert-True ($null -ne $result.Results[0].StartEvidence -and $result.Results[0].StartEvidence.Ok -and @($result.Results[0].Steps | Where-Object { $_.Name -eq 'opstart-evidentie' }).Count -eq 1) 'de evidentie staat bij de test-VM en is een eigen stap in de duur per stap'
+        Assert-True ($text -match 'na-herstart [0-9.]+ min; opstart-evidentie [0-9.]+ min; image-controle [0-9.]+ min') 'de stap opstart-evidentie staat na de probe van na de herstart en voor de controle van het image'
+        Assert-True ($text.Contains("Opstart en AppLocker (evidentie, alleen lezen, na de herstart en de probe): 4 van 4 delen gelezen; zie de sectie 'Opstart en AppLocker' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
+        Assert-True ($text -match 'Opstartpatroon: vm-maken [0-9.]+ min \((snel|traag) t\.o\.v\. 1\.2 min\); eerste 8001 ' -and $text -match 'eerste geslaagde Run Command \(') 'het opstartpatroon staat bij de test-VM: vm-maken snel of traag, het eerste 8001 en de eerste Run Command'
+        Assert-True ((@($result.StartLines) -join "`n").Contains('##### Meldingen over AppIDSvc en het stuurprogramma appid') -and (@($result.StartLines) -join "`n").Contains('| 2026-12-21 20:40:40Z |')) 'de sectie Opstart en AppLocker is van deze test-VM, met de tabel van de meldingen'
+        Assert-True (@($result.PatternRows).Count -eq 2 -and $result.PatternRows[0].Name -eq 'VM aanmaken' -and $result.PatternRows[1].Name -eq 'Opstartpatroon' -and $null -ne $result.Results[0].FirstCommand) 'de rijen voor de bovenkant van de samenvatting en de eerste Run Command die slaagde'
+        Assert-Equal 0 @($result.Results[0].Warnings | Where-Object { $_ -match "Opstart en AppLocker" }).Count 'geen waarschuwing als alle delen gelezen zijn'
+        $startIndex = -1; $hygieneIndex = -1
+        for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Read-StartEvidence\.ps1 - ' -and $startIndex -lt 0) { $startIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i] -match 'RISE-HYGIENE' -and $hygieneIndex -lt 0) { $hygieneIndex = $i }
+        }
+        Assert-True ($startIndex -gt 0 -and $hygieneIndex -gt $startIndex) 'de evidentie van de start komt na de kanarie en de probe en voor de controle van het image'
         Assert-True (@($result.LadderLines).Count -eq 0 -and $script:VmFake.LadderParts.Count -eq 0 -and $text -notmatch 'erstelladder' -and @($result.Results[0].Steps | Where-Object { $_.Name -eq 'herstelladder' }).Count -eq 0) 'een kanarie die niet draaide laat de herstelladder achterwege: niets op de VM, geen sectie en geen stap in de lijst'
         Assert-True ($text.Contains('Kanarie (hoe snel na het opstarten handhaaft AppLocker, direct nadat de VM-agent na de herstart weer antwoordde): niet gelukt: de kanarie draaide niet op de VM: C:\RISE\bin\lib\RiseLaunch.psm1 ontbreekt op de VM')) 'de regel van de test-VM over de kanarie: een image zonder launcher is NIET gemeten, geen mislukte test'
         Assert-True (@($result.Results[0].Warnings | Where-Object { $_ -match 'De kanarie \(hoe snel na het opstarten handhaaft AppLocker\) is niet gelukt' -and $_ -match 'NIET gemeten' }).Count -eq 1) 'en een waarschuwing, geen fout'

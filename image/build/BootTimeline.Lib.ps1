@@ -45,6 +45,7 @@ function ConvertFrom-LayersTimeline {
                 $timeline.FirstBoot = [pscustomobject]@{
                     Result = (& $value $text 'result'); Attempts = (& $value $text 'poging'); Started = (ConvertTo-LayersUtc -Text (& $value $text 'begon')); Finished = (ConvertTo-LayersUtc -Text (& $value $text 'klaar'))
                     Boot = (ConvertTo-LayersUtc -Text (& $value $text 'opstart')); PendingReboot = (& $value $text 'herstart'); Apply = (ConvertTo-LayersUtc -Text (& $value $text 'apply'))
+                    Previous = (ConvertTo-LayersUtc -Text (& $value $text 'vorige'))
                 }
             }
         }
@@ -228,6 +229,108 @@ function Format-LayersFirstCell {
     return "geen$(if ($note) { " ($note)" } else { '' })"
 }
 
+# De marge na het einde van de stap apply-profile (seconden): de tijd van een stap in first-boot.json is het moment waarop first-boot.ps1 hem als klaar noteerde, dus een 8001 van de stap staat er meestal vlak voor.
+$script:LayersApplyMarginSeconds = 10
+
+# Wanneer het AppLocker-beleid (gebeurtenis 8001, het beleid is toegepast) in de eerste start werd toegepast, uit de tijden van een momentopname (het deel timeline): (1) het eerste 8001 vanaf de opstart waarin de eerste
+# start liep, in seconden na het begin van de eerste-start-taak (negatief: ervoor), en (2) het aantal 8001 tijdens apply-profile: vanaf het einde van de stap ervoor tot LayersApplyMarginSeconds na het einde van de stap
+# apply-profile. Het zijn tellingen van wat het logboek zegt (de nieuwste 20 gebeurtenissen); of een 8001 het beleid ook in het geheugen van AppIDSvc laadde, is niet gemeten. Geeft altijd een object en gooit niet.
+# FirstState en ApplyState zijn read (gemeten), none (gelezen: er is geen) of unknown (niet te lezen; de reden staat erbij).
+function Get-LayersStartFact {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Timeline,
+
+        [string] $Log = 'EXE and DLL'
+    )
+
+    $fact = [pscustomobject]@{
+        Log = $Log
+        FirstState = 'unknown'; FirstTime = $null; FirstSeconds = $null; FirstReason = ''
+        ApplyState = 'unknown'; ApplyCount = $null; ApplyTimes = @(); ApplyReason = ''
+    }
+    if ($null -eq $Timeline) {
+        $fact.FirstReason = 'het deel timeline is niet gelezen'
+        $fact.ApplyReason = $fact.FirstReason
+        return $fact
+    }
+    $policy = $(if ($Timeline.Policy.Contains($Log)) { $Timeline.Policy[$Log] } else { $null })
+    if ($null -eq $policy -or $policy.Unread) {
+        $fact.FirstReason = "de gebeurtenissen 8001 van $Log zijn niet gelezen"
+        $fact.ApplyReason = $fact.FirstReason
+        return $fact
+    }
+    $times = @(@($policy.Times) | Where-Object { $_ -is [datetime] } | Sort-Object)
+    $first = $Timeline.FirstBoot
+    if ($null -eq $first) {
+        $fact.FirstReason = 'first-boot.json is niet gelezen'
+        $fact.ApplyReason = $fact.FirstReason
+        return $fact
+    }
+    if ($first.Started -isnot [datetime]) {
+        $fact.FirstReason = 'het begin van de eerste start staat niet in first-boot.json'
+    }
+    else {
+        $since = $(if ($first.Boot -is [datetime]) { $first.Boot } else { $first.Started })
+        $after = @($times | Where-Object { $_ -ge $since })
+        if ($after.Count -eq 0) {
+            $fact.FirstState = 'none'
+        }
+        else {
+            $fact.FirstState = 'read'
+            $fact.FirstTime = $after[0]
+            $fact.FirstSeconds = [int] [math]::Round(($after[0] - $first.Started).TotalSeconds)
+        }
+    }
+    if ($first.Apply -isnot [datetime]) {
+        $fact.ApplyReason = 'de tijd van de stap apply-profile staat niet in first-boot.json'
+    }
+    elseif ($first.Previous -isnot [datetime]) {
+        $fact.ApplyReason = 'de tijd van de stap voor apply-profile is niet gelezen (een script van de VM van voor deze meting, of apply-profile was de eerste stap)'
+    }
+    else {
+        $end = $first.Apply.AddSeconds($script:LayersApplyMarginSeconds)
+        $inside = @($times | Where-Object { $_ -ge $first.Previous -and $_ -le $end })
+        $fact.ApplyState = $(if ($inside.Count -gt 0) { 'read' } else { 'none' })
+        $fact.ApplyCount = $inside.Count
+        $fact.ApplyTimes = @($inside)
+    }
+    return $fact
+}
+
+# De cel met het eerste 8001 vanaf de opstart van de eerste start, ten opzichte van het begin van de eerste-start-taak.
+function Format-LayersStartFirstCell {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Timeline
+    )
+
+    if ($null -eq $Timeline) { return 'NIET gelezen' }
+    $fact = Get-LayersStartFact -Timeline $Timeline
+    if ($fact.FirstState -eq 'read') {
+        return "$(Format-LayersSeconds -Seconds $fact.FirstSeconds) na het begin van de eerste-start-taak ($($fact.FirstTime.ToUniversalTime().ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)))"
+    }
+    if ($fact.FirstState -eq 'none') { return 'geen gebeurtenis 8001 vanaf de opstart van de eerste start' }
+    return "NIET vast te stellen: $($fact.FirstReason)"
+}
+
+# De cel met het aantal 8001 tijdens apply-profile.
+function Format-LayersStartApplyCell {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Timeline
+    )
+
+    if ($null -eq $Timeline) { return 'NIET gelezen' }
+    $fact = Get-LayersStartFact -Timeline $Timeline
+    if ($fact.ApplyState -eq 'read') { return "$($fact.ApplyCount) keer: $(Format-LayersTimeList -Times @($fact.ApplyTimes) -Boot $Timeline.Boot)" }
+    if ($fact.ApplyState -eq 'none') { return '0 keer: geen gebeurtenis 8001 tijdens apply-profile' }
+    return "NIET vast te stellen: $($fact.ApplyReason)"
+}
+
 # De tabel van de tijden: wat er gebeurde direct na de kanarie (de momentopname vlak daarna, de VM is net opgestart) en na de late ronde, op de klok van de VM, met de seconden na het opstarten van Windows; daarna
 # de late ronde zelf. Early en Late zijn de objecten van ConvertFrom-LayersTimeline (of $null als het deel niet gelezen is); LateRound is dat van Get-AcceptanceRoundInfo.
 function Get-LayersTimelineSection {
@@ -263,6 +366,8 @@ function Get-LayersTimelineSection {
         $rows.Add((& $both 'Eerste start begon' { param($t) if ($null -eq $t.FirstBoot) { 'onbekend' } else { Format-LayersMoment -Time $t.FirstBoot.Started -Boot $t.Boot } }))
         $rows.Add((& $both 'Eerste start klaar' { param($t) if ($null -eq $t.FirstBoot) { 'onbekend' } else { Format-LayersMoment -Time $t.FirstBoot.Finished -Boot $t.Boot } }))
         $rows.Add((& $both 'Stap apply-profile klaar (het AppLocker-beleid is dan gezet)' { param($t) if ($null -eq $t.FirstBoot) { 'onbekend' } else { Format-LayersMoment -Time $t.FirstBoot.Apply -Boot $t.Boot } }))
+        $rows.Add(@('AppLocker EXE and DLL: eerste 8001 vanaf de opstart van de eerste start, na het begin van de eerste-start-taak', (Format-LayersStartFirstCell -Timeline $Early), (Format-LayersStartFirstCell -Timeline $Late)))
+        $rows.Add(@("AppLocker EXE and DLL: 8001 tijdens apply-profile (van het einde van de stap ervoor tot $($script:LayersApplyMarginSeconds) s na het einde van apply-profile)", (Format-LayersStartApplyCell -Timeline $Early), (Format-LayersStartApplyCell -Timeline $Late)))
         $rows.Add((& $both 'AppIDSvc (Application Identity)' { param($t) if (-not $t.AppId) { 'onbekend' } else { "Status $($t.AppId), starttype $($t.AppIdStartType)" } }))
         $rows.Add((& $both 'Driver appid' { param($t) if ($t.Driver) { "STATE $($t.Driver)" } else { 'onbekend' } }))
         $rows.Add((& $both 'AppIDSvc gestart' { param($t) if ($null -eq $t.AppIdStart) { 'niet vastgesteld' } else { "$(Format-LayersMoment -Time $t.AppIdStart -Boot $t.Boot) volgens $($t.AppIdStartSource)" } }))
@@ -282,7 +387,7 @@ function Get-LayersTimelineSection {
         $ciCell = { param($t) if ($null -eq $t.Ci3099) { 'NIET gelezen' } elseif ($t.Ci3099.Unread) { 'NIET gelezen' } elseif ($t.Ci3099.None) { 'geen gebeurtenis 3099' } else { "$(@($t.Ci3099.Times).Count) keer: $(Format-LayersTimeList -Times @($t.Ci3099.Times) -Boot $t.Boot)" } }
         $rows.Add((& $both 'Code Integrity: 3099 (een beleid is geladen), de nieuwste 12' $ciCell))
         foreach ($row in $rows) {
-            $lines.Add("| $(ConvertTo-RoundCell $row[0] 90) | $(ConvertTo-RoundCell $row[1] 420) | $(ConvertTo-RoundCell $row[2] 420) |")
+            $lines.Add("| $(ConvertTo-RoundCell $row[0] 130) | $(ConvertTo-RoundCell $row[1] 420) | $(ConvertTo-RoundCell $row[2] 420) |")
         }
         $lines.Add('')
         $bootEarly = $(if ($null -ne $Early) { $Early.Boot } else { $null })

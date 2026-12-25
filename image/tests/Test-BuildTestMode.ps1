@@ -397,6 +397,40 @@ try {
         Assert-True (-not (Test-AuditVersion -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'misschien' } }))) 'een ongeldige modus gooit niet en is geen auditversie'
     }
 
+    Invoke-ImageTest -Name 'Samenvatting: de rijen VM aanmaken en Opstartpatroon staan onder Resultaat en Auditversie, en de sectie Opstart en AppLocker staat na Welke laag deed wat en voor de herstelladder (bouw en test); zonder regels geen rijen en geen sectie' -Action {
+        $rows = @([pscustomobject]@{ Name = 'VM aanmaken'; Text = 'VM 1 (gallery g) 2.1 min: traag t.o.v. 1.2 min' }, [pscustomobject]@{ Name = 'Opstartpatroon'; Text = 'VM 1 (gallery g): vm-maken 2.1 min (traag t.o.v. 1.2 min); eerste 8001 +6 s na start eerste-start-taak; 8001 tijdens apply-profile: 0' })
+        $startLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- opstart')
+        $facts = [ordered]@{
+            Config = 'rise-smoke.json'; ImageVersion = '2026.12.4'; Location = 'westeurope'; BuildMethod = 'vm'; NetworkMode = 'eigen'; BuildVmSize = 'Standard_D4ds_v5'; BuildStarted = $true
+            RunState = 'Succeeded'; RunSubState = ''; DurationMinutes = 60.0; BuildNetworkMinutes = 60.0; BuildSteps = @(); BuildNotes = @(); StepResults = @(); SourceExactVersion = '26200.1'
+            Versions = @(); Staging = $null; Activity = $null; Locks = @(); Validations = @(); TestVms = @(); TestLines = @('- Test-VM 1: GESLAAGD')
+            LayersLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- laag'); LadderLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- ladder'); DiagnoseLines = @('- diagnose'); Warnings = @(); Error = ''; AuditVersion = $true
+            PatternRows = $rows; StartLines = $startLines
+        }
+        $build = @(New-BuildSummaryLine -Facts $facts)
+        $resultIndex = [array]::IndexOf($build, '| Resultaat | gelukt |')
+        Assert-True ($build[$resultIndex + 1].StartsWith('| Auditversie | ') -and $build[$resultIndex + 2] -eq "| VM aanmaken | $($rows[0].Text) |" -and $build[$resultIndex + 3] -eq "| Opstartpatroon | $($rows[1].Text) |") 'bouw: de regel AUDITVERSIE blijft direct onder Resultaat, daaronder de twee rijen van het patroon'
+        $buildText = $build -join "`n"
+        Assert-True ($buildText.IndexOf('### Welke laag deed wat (applicatiecontrole, alleen lezen)') -lt $buildText.IndexOf('### Opstart en AppLocker (evidentie, alleen lezen)') -and $buildText.IndexOf('### Opstart en AppLocker (evidentie, alleen lezen)') -lt $buildText.IndexOf('### Herstelladder van de kanarie') -and $buildText -match '### Opstart en AppLocker \(evidentie, alleen lezen\)\s+#### Test-VM 1 \(gallery g, regio r\)\s+- opstart') 'bouw: de sectie Opstart en AppLocker staat na Welke laag deed wat en voor de herstelladder'
+        $facts['PatternRows'] = @()
+        $facts['StartLines'] = @()
+        $plain = (New-BuildSummaryLine -Facts $facts) -join "`n"
+        Assert-True ($plain -notmatch 'VM aanmaken|Opstartpatroon|Opstart en AppLocker') 'bouw zonder rijen en regels (geen test-VM of geen auditronde): geen rijen en geen sectie'
+
+        $mode = [ordered]@{ Config = 'rise-smoke-test.json'; Version = '2026.12.4'; Readings = @(); TestVms = @(); TestLines = @('- t'); LayersLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- laag'); LadderLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- ladder'); DiagnoseLines = @('- d'); Warnings = @(); Activity = $null; DurationMinutes = 1.0; Error = ''; AuditVersion = $true; PatternRows = $rows; StartLines = $startLines }
+        $test = @(New-TestModeSummaryLine -Facts $mode)
+        $testResult = [array]::IndexOf($test, '| Resultaat | gelukt |')
+        Assert-True ($test[$testResult + 1].StartsWith('| Auditversie | ') -and $test[$testResult + 2] -eq "| VM aanmaken | $($rows[0].Text) |" -and $test[$testResult + 3] -eq "| Opstartpatroon | $($rows[1].Text) |") 'test: de regel AUDITVERSIE blijft direct onder Resultaat, daaronder de twee rijen van het patroon'
+        $testText = $test -join "`n"
+        Assert-True ($testText.IndexOf('### Welke laag deed wat (applicatiecontrole, alleen lezen)') -lt $testText.IndexOf('### Opstart en AppLocker (evidentie, alleen lezen)') -and $testText.IndexOf('### Opstart en AppLocker (evidentie, alleen lezen)') -lt $testText.IndexOf('### Herstelladder van de kanarie') -and $testText -match '### Opstart en AppLocker \(evidentie, alleen lezen\)\s+#### Test-VM 1 \(gallery g, regio r\)\s+- opstart') 'test: de sectie Opstart en AppLocker staat na Welke laag deed wat en voor de herstelladder'
+        $mode['PatternRows'] = @()
+        $mode['StartLines'] = @()
+        Assert-True (((New-TestModeSummaryLine -Facts $mode) -join "`n") -notmatch 'VM aanmaken|Opstartpatroon|Opstart en AppLocker') 'test zonder rijen en regels: geen rijen en geen sectie'
+        $mode.Remove('PatternRows')
+        $mode.Remove('StartLines')
+        Assert-True (((New-TestModeSummaryLine -Facts $mode) -join "`n") -notmatch 'Opstartpatroon') 'facts zonder de velden (een oudere haak): niets gaat stuk'
+    }
+
     Invoke-ImageTest -Name 'Samenvatting: de sectie Veiligheidsnet (alleen test-VM) staat bij mode build en mode test alleen als de teststap regels geeft, na de diagnose en voor de telling' -Action {
         $net = @('#### Test-VM 1 (gallery g, regio r)', '', '- de pipeline heeft na 12 minuten de standaard voor uitgaand verkeer op Allow gezet om te kunnen lezen; de VM is daarna NIET representatief; dit bewijst het image niet')
         $facts = [ordered]@{
