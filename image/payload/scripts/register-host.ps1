@@ -140,19 +140,22 @@ function Invoke-Register {
         $agent = $AgentMsi
         $bootLoader = $BootLoaderMsi
         # Een ontbrekend of dubbel installatiebestand is nooit een stille uitkomst: afsluitcode 1 met de naam van het bestand, de map en wat eraan te doen is. Er is dan niets geinstalleerd en het token is nergens gebruikt.
-        $vendorHint = 'Er staat geen (eenduidig) installatiebestand in ' + $vendor + ': de bouwstap vendor zet ze daar neer; een image zonder die stap heeft -AgentMsi en -BootLoaderMsi nodig. De host wordt niet geregistreerd.'
+        # Twee regels, want een regel is hoogstens 400 tekens en het pad van de map kan lang zijn: wat eraan te doen is, mag er nooit afgekapt worden.
+        $vendorHint = 'De bouwstap vendor zet ze daar neer; een image zonder die stap heeft -AgentMsi en -BootLoaderMsi nodig. De host wordt niet geregistreerd.'
         try {
             if (-not $agent) { $agent = Find-RiseVendorMsi -Directory $vendor -Pattern 'Microsoft.RDInfra.RDAgent.Installer-x64*.msi' }
         }
         catch {
-            Add-Line ('FOUT: ' + $_.Exception.Message + ': installatiebestand van de agent (Microsoft.RDInfra.RDAgent.Installer-x64*.msi). ' + $vendorHint)
+            Add-Line ('FOUT: ' + $_.Exception.Message + ': installatiebestand van de agent (Microsoft.RDInfra.RDAgent.Installer-x64*.msi). Er staat geen (eenduidig) installatiebestand in ' + $vendor + '.')
+            Add-Line $vendorHint
             return 1
         }
         try {
             if (-not $bootLoader) { $bootLoader = Find-RiseVendorMsi -Directory $vendor -Pattern 'Microsoft.RDInfra.RDAgentBootLoader.Installer-x64*.msi' }
         }
         catch {
-            Add-Line ('FOUT: ' + $_.Exception.Message + ': installatiebestand van de boot loader (Microsoft.RDInfra.RDAgentBootLoader.Installer-x64*.msi). ' + $vendorHint)
+            Add-Line ('FOUT: ' + $_.Exception.Message + ': installatiebestand van de boot loader (Microsoft.RDInfra.RDAgentBootLoader.Installer-x64*.msi). Er staat geen (eenduidig) installatiebestand in ' + $vendor + '.')
+            Add-Line $vendorHint
             return 1
         }
         foreach ($path in $agent, $bootLoader) {
