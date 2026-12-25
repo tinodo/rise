@@ -11,6 +11,7 @@
 #   b. schrijft SafetyNet.ps1 naar C:\RISE\state\safetynet.ps1;
 #   c. registreert de eenmalige taak RISE-TestSafetyNet (SYSTEM, TimeTrigger over N minuten, StartWhenAvailable, tijdslimiet 3 minuten) en de eenmalige taak
 #      RISE-TestSafetyNet-Restore (4 minuten later, neemt alleen het besluit over als de eerste taak blijft hangen: een ongezonde agent herstelt, een gezonde niet).
+#      De taken starten het script met de call-operator, niet met -File (zie New-TaskArgument).
 # De laatste regel is RISE-SAFETYNET {"ok":true,"action":"install","minutes":N,"auditBefore":"...","audit":"set|already|failed|unreadable","ciLog":"set|unverified|failed"} of
 # RISE-SAFETYNET {"ok":false,"reason":"..."}. Het script gebruikt alleen cmdlets en gewone operators (Constrained Language Mode). De subcategorie wordt op GUID gezocht en
 # gezet, maar de tekst van de instelling die auditpol toont, is Engels: op een VM in een andere taal blijft de instelling ongemoeid. De tests zetten $RiseSafetyNetRoot,
@@ -42,6 +43,16 @@ function Get-ErrorText {
     $t = [regex]::Replace($t, '[^\x20-\x7E]', '?')
     if ($t.Length -gt 160) { $t = $t.Substring(0, 157) + '...' }
     return $t
+}
+
+# De argumenten van powershell.exe voor een taak: het script met de call-operator, niet met -File (onder een gehandhaafde beleidslaag geeft -File 'Cannot dot-source this command because it was
+# defined in a different language mode', gemeten door core op 2026.12.5). Dezelfde vorm als New-RiseScriptCommandText in de payload (RiseVm.psm1): de afsluitcode van het script komt terug, een fout
+# die het script niet zelf afvangt is afsluitcode 1 met een regel FOUT, en het script eindigt met een eigen exit (SafetyNet.ps1 doet dat). Het pad staat tussen enkele aanhalingstekens.
+function New-TaskArgument {
+    param([string] $ScriptPath, [string] $ScriptArguments)
+    $handler = 'catch { $e = ($_.Exception.Message -replace ''\s+'', '' '') -replace ''[^\x20-\x7E]'', ''?''; Write-Output (''FOUT: '' + ($e -replace ''^(.{0,500}).*$'', ''$1'')); exit 1 }'
+    $call = '& ''' + $ScriptPath.Replace('''', '''''') + ''' ' + $ScriptArguments
+    return ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { ' + $call + '; exit $LASTEXITCODE } ' + $handler + '"')
 }
 
 # De standaardbronnen: alleen cmdlets en native opdrachten.
@@ -194,14 +205,13 @@ $base = Get-Date
 if ($now.Ok -and ($now.Value -is [datetime])) { $base = $now.Value }
 $when = $base.AddMinutes($minutes)
 $whenRestore = $base.AddMinutes($minutes + 4)
-$common = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $scriptPath + '"'
-$main = Get-Data -Name 'RegisterTask' -Arguments @($mainName, $when, ($common + ' -Minutes ' + $minutes), 3)
+$main = Get-Data -Name 'RegisterTask' -Arguments @($mainName, $when, (New-TaskArgument -ScriptPath $scriptPath -ScriptArguments ('-Minutes ' + $minutes)), 3)
 if (-not $main.Ok) {
     Write-Output ('TAAK ' + $mainName + ': registreren mislukte (' + $main.Error + ')')
     Write-Result '{"ok":false,"reason":"task-register-failed"}'
     exit 0
 }
-$restore = Get-Data -Name 'RegisterTask' -Arguments @($restoreName, $whenRestore, ($common + ' -RestoreOnly'), 3)
+$restore = Get-Data -Name 'RegisterTask' -Arguments @($restoreName, $whenRestore, (New-TaskArgument -ScriptPath $scriptPath -ScriptArguments '-RestoreOnly'), 3)
 $mainInfo = Get-Data -Name 'TaskInfo' -Arguments @($mainName)
 $nextText = 'onbekend'
 if ($mainInfo.Ok -and $mainInfo.Value.Found) { $nextText = Format-Time $mainInfo.Value.Next }

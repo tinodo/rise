@@ -53,7 +53,7 @@ $RiseDiagnoseProviders = @{
     Task = {
         param($Name)
         @{ Found = $true; Source = 'Get-ScheduledTask'; Note = ''; State = 'Ready'; LastRun = [datetime] '1999-11-30T00:00:00Z'; NextRun = $null; LastResult = 267011; Missed = 0
-            Xml = '<Task><Triggers><BootTrigger><Enabled>true</Enabled><Delay>PT30S</Delay></BootTrigger></Triggers><Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe</Command><Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\RISE\bin\first-boot.ps1" -Apply</Arguments></Exec></Actions></Task>' }
+            Xml = '<Task><Triggers><BootTrigger><Enabled>true</Enabled><Delay>PT30S</Delay></BootTrigger></Triggers><Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe</Command><Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { &amp; &apos;C:\RISE\bin\first-boot.ps1&apos; -Apply; exit $LASTEXITCODE } catch { $e = ($_.Exception.Message -replace &apos;\s+&apos;, &apos; &apos;) -replace &apos;[^\x20-\x7E]&apos;, &apos;?&apos;; Write-Output (&apos;FOUT: &apos; + ($e -replace &apos;^(.{0,500}).*$&apos;, &apos;$1&apos;)); exit 1 }"</Arguments></Exec></Actions></Task>' }
     }
     TaskEvents = { param($Name, $Since) @{ Enabled = $false; Events = @() } }
     Events = { param($LogName, $Since) @() }
@@ -157,7 +157,8 @@ Invoke-ImageTest -Name 'Deel 2: de taak (staat, laatste uitvoering als hex, prin
     Assert-True ($run.Text.Contains('gemiste uitvoeringen 0')) 'NumberOfMissedRuns'
     Assert-True ($run.Text.Contains('TAAK triggers: BootTrigger (Enabled true; Delay PT30S)')) 'de trigger uit de XML: alleen een BootTrigger'
     Assert-True ($run.Text.Contains('TAAK principal: UserId S-1-5-18; RunLevel HighestAvailable')) 'de principal'
-    Assert-True ($run.Text.Contains('first-boot.ps1" -Apply')) 'de actie'
+    Assert-True ($run.Text.Contains('-Command "try { & ''C:\RISE\bin\first-boot.ps1'' -Apply; exit $LASTEXITCODE } catch { ... }"')) "de actie: de call-operator in -Command, met een korte catch ($($run.Text))"
+    Assert-True ($run.Text -notmatch 'TAAK actie: .*-File') 'de actie van de taak heeft geen -File meer'
     Assert-True ($run.Text.Contains('TAAK instelling: Enabled true')) 'de instelling Enabled staat op een eigen regel, buiten het bereik van een lange actie'
     Assert-True ($run.Text.Contains('TAAKLOG Microsoft-Windows-TaskScheduler/Operational: UIT')) 'het logboek van de Taakplanner staat uit'
     Assert-True ($run.Json.task -eq 'found') 'de resultaatregel zegt dat de taak er is'
@@ -229,6 +230,42 @@ Invoke-ImageTest -Name 'Deel 3: het plan van first-boot.ps1 zonder -Apply, met d
         Assert-True ($broken.Text -match 'PLAN afsluitcode: 1') 'een script dat stuk is, geeft afsluitcode 1'
         Assert-True ($broken.Text -match 'bestaat-niet\.psm1') 'de foutmelding staat erbij'
         Assert-True ($broken.Text -match 'first-boot\.ps1:1') 'en de positie in het script'
+
+        # De taak van het image (New-RiseFirstBootTaskXml in de payload) start het script met de call-operator in -Command, niet met -File: onder een gehandhaafde beleidslaag geeft -File
+        # 'Cannot dot-source this command ...' (gemeten door core op 2026.12.5). Het plan draait dezelfde tekst zonder -Apply, ook als de taak niet te lezen of niet te herkennen is.
+        $handlerText = 'catch { $e = ($_.Exception.Message -replace ''\s+'', '' '') -replace ''[^\x20-\x7E]'', ''?''; Write-Output (''FOUT: '' + ($e -replace ''^(.{0,500}).*$'', ''$1'')); exit 1 }'
+        $newProvider = {
+            param([string] $TaskText)
+            $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + $TaskText + '"'
+            $xml = '<Task><Actions><Exec><Command>powershell.exe</Command><Arguments>' + $arguments.Replace('&', '&amp;').Replace('''', '&apos;') + '</Arguments></Exec></Actions></Task>'
+            $p = New-FakeProvider
+            $p.Remove('PlanRun')
+            $p['Task'] = { param($Name) @{ Found = $true; Source = 'Get-ScheduledTask'; Note = ''; State = 'Ready'; LastRun = $null; NextRun = $null; LastResult = 0; Missed = 0; Xml = $xml } }.GetNewClosure()
+            $p
+        }
+        $callText = 'try { & ''' + $stub.Replace('''', '''''') + ''' -Apply; exit $LASTEXITCODE } ' + $handlerText
+        [IO.File]::WriteAllText($stub, "param([switch] `$Apply)`nWrite-Output ('APPLY=' + `$Apply.IsPresent)`nWrite-Output 'Plan voor first-boot.ps1'`nexit 3`n")
+        $call = Invoke-DiagnosePart -Part 3 -Provider (& $newProvider $callText) -Root $work
+        Assert-Report -Run $call -Part 3 -Where 'deel 3 met de call-operator van de taak'
+        Assert-True ($call.Text.Contains('PLAN opdracht (argumenten van de taak, zonder -Apply): powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { & ''')) "de opdracht komt uit de taak en gebruikt de call-operator ($($call.Text))"
+        Assert-True ($call.Text.Contains('| APPLY=False')) 'het script kreeg -Apply niet'
+        Assert-True ($call.Text.Contains('PLAN afsluitcode: 3')) 'de afsluitcode van het script komt terug (niet 1)'
+        Assert-True ($call.Text -notmatch 'PLAN opdracht .*-File|powershell\.exe .*-Apply') 'de opdracht heeft geen -File en geen -Apply'
+
+        [IO.File]::WriteAllText($stub, "Import-Module -Name (Join-Path `$PSScriptRoot 'bestaat-niet.psm1') -ErrorAction Stop`nexit 0`n")
+        $callBroken = Invoke-DiagnosePart -Part 3 -Provider (& $newProvider $callText) -Root $work
+        Assert-True ($callBroken.Text -match 'PLAN afsluitcode: 1') 'een script dat stuk is, geeft afsluitcode 1'
+        Assert-True ($callBroken.Text -match '\| FOUT: .*bestaat-niet\.psm1') 'met een regel FOUT en de foutmelding van de catch'
+
+        [IO.File]::WriteAllText($stub, "param([switch] `$Apply)`nWrite-Output ('APPLY=' + `$Apply.IsPresent)`nexit 3`n")
+        $notFound = New-FakeProvider
+        $notFound.Remove('PlanRun')
+        $notFound['Task'] = { param($Name) @{ Found = $false; Source = ''; Note = 'No MSFT_ScheduledTask objects found'; State = ''; LastRun = $null; NextRun = $null; LastResult = $null; Missed = $null; Xml = '' } }
+        $standard = Invoke-DiagnosePart -Part 3 -Provider $notFound -Root $work
+        Assert-True ($standard.Text.Contains('PLAN opdracht (standaardopdracht met de call-operator; de taak is niet gelezen of de opdracht niet herkend): powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { & ''')) "zonder taak maakt het plan zelf een opdracht met de call-operator ($($standard.Text))"
+        Assert-True ($standard.Text.Contains('| APPLY=False') -and $standard.Text.Contains('PLAN afsluitcode: 3')) 'die het script zonder -Apply draait'
+        $other = Invoke-DiagnosePart -Part 3 -Provider (& $newProvider 'Start-Process x -ArgumentList -Apply') -Root $work
+        Assert-True ($other.Text.Contains('PLAN opdracht (standaardopdracht met de call-operator;') -and $other.Text.Contains('| APPLY=False')) 'een tekst waarin -Apply blijft staan, wordt niet gedraaid: het plan maakt zelf de opdracht'
 
         [IO.File]::WriteAllText($stub, "Start-Sleep -Seconds 120`nexit 0`n")
         $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -312,20 +349,26 @@ Invoke-ImageTest -Name 'Deel 8 en 9: fouten van het laatste uur per id en bron, 
 }
 
 Invoke-ImageTest -Name 'Deel 10: het aantal opstarten sinds de uitrol en de klassieke gebeurtenissen 400 en 403 van first-boot.ps1, met -Apply (de taak) of zonder (het plan)' -Action {
+    $handlerFull = 'catch { $e = ($_.Exception.Message -replace ''\s+'', '' '') -replace ''[^\x20-\x7E]'', ''?''; Write-Output (''FOUT: '' + ($e -replace ''^(.{0,500}).*$'', ''$1'')); exit 1 }'
+    $callApply = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { & ''C:\RISE\bin\first-boot.ps1'' -Apply; exit $LASTEXITCODE } ' + $handlerFull + '"'
+    $callPlan = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { & ''C:\RISE\bin\first-boot.ps1''; exit $LASTEXITCODE } ' + $handlerFull + '"'
     $classic = {
         param($Since)
         @{ Enabled = $true; Events = @(
                 @{ Time = [datetime] '2026-12-24T01:11:00Z'; Id = 400; HostApplication = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\RISE\bin\first-boot.ps1 -Apply' },
                 @{ Time = [datetime] '2026-12-24T01:11:30Z'; Id = 403; HostApplication = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\RISE\bin\first-boot.ps1 -Apply' },
-                @{ Time = [datetime] '2026-12-24T01:50:00Z'; Id = 400; HostApplication = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\RISE\bin\first-boot.ps1' }) }
-    }
+                @{ Time = [datetime] '2026-12-24T01:50:00Z'; Id = 400; HostApplication = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\RISE\bin\first-boot.ps1' },
+                @{ Time = [datetime] '2026-12-24T01:12:00Z'; Id = 400; HostApplication = $callApply },
+                @{ Time = [datetime] '2026-12-24T01:51:00Z'; Id = 400; HostApplication = $callPlan }) }
+    }.GetNewClosure()
     $boots = { param($Since) @{ Items = @(@{ Time = [datetime] '2026-12-24T01:05:00Z'; Id = 12 }, @{ Time = [datetime] '2026-12-24T01:10:00Z'; Id = 12 }, @{ Time = [datetime] '2026-12-24T01:10:05Z'; Id = 6005 }, @{ Time = [datetime] '2026-12-24T01:04:50Z'; Id = 6006 }, @{ Time = [datetime] '2026-12-24T01:04:00Z'; Id = 6008 }) } }
     $run = Invoke-DiagnosePart -Part 10 -Provider (New-FakeProvider -Override @{ ClassicLog = $classic; BootEvents = $boots })
     Assert-Report -Run $run -Part 10 -Where 'deel 10'
     Assert-True ($run.Text.Contains('OPSTARTEN sinds de uitrol van de VM (2026-12-24 01:00:00Z): Event 12 (Kernel-General, het besturingssysteem startte) x2; 6005 (logboekdienst gestart) x1; 6006 (netjes gestopt) x1; 6008 (onverwacht gestopt) x1')) 'het aantal opstarten per gebeurtenis'
     Assert-True ($run.Text.Contains('OPSTARTEN de laatste Event 12, nieuwste eerst: 2026-12-24 01:10:00Z; 2026-12-24 01:05:00Z')) 'de tijden van de opstarten'
-    Assert-True ($run.Text.Contains('met -Apply (de taak) 2; zonder -Apply (het plan van deze diagnose) 1')) 'het onderscheid tussen de taak en het plan'
+    Assert-True ($run.Text.Contains('met -Apply (de taak) 3; zonder -Apply (het plan van deze diagnose) 2')) 'het onderscheid tussen de taak en het plan, ook als -Apply voor een puntkomma staat (de call-operator)'
     Assert-True ($run.Text -match 'PSKLASSIEK taak 2026-12-24 01:11:30Z id 403: .*first-boot\.ps1 -Apply') 'de gebeurtenissen van de taak, nieuwste eerst'
+    Assert-True ($run.Text.Contains('PSKLASSIEK taak 2026-12-24 01:12:00Z id 400: ') -and $run.Text.Contains('-Command "try { & ''C:\RISE\bin\first-boot.ps1'' -Apply;')) 'de start van de taak met de call-operator'
     $none = Invoke-DiagnosePart -Part 10
     Assert-True ($none.Text.Contains('PSKLASSIEK geen gebeurtenis 400 of 403 met first-boot.ps1 en -Apply: in dit logboek staat geen start van de taak')) 'zonder start van de taak zegt het deel dat'
     $off = Invoke-DiagnosePart -Part 10 -Provider (New-FakeProvider -Override @{ ClassicLog = { param($Since) @{ Enabled = $false; Events = @() } } })

@@ -557,8 +557,11 @@ Invoke-ImageTest -Name 'Install-SafetyNet.ps1: de controle op mislukte verbindin
     Assert-Equal 'RISE-TestSafetyNet-Restore' $restore.Name 'de tweede taak'
     Assert-Equal ([datetime] '2026-12-24T09:12:00') $main.When 'de eerste taak gaat 12 minuten na de installatie af'
     Assert-Equal ([datetime] '2026-12-24T09:16:00') $restore.When 'de tweede taak 4 minuten later'
-    Assert-True ($main.Argument -match '^-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ".*\\state\\safetynet\.ps1" -Minutes 12$') "de opdracht van de eerste taak: $($main.Argument)"
-    Assert-True ($restore.Argument -match '-File ".*\\state\\safetynet\.ps1" -RestoreOnly$') "de opdracht van de tweede taak: $($restore.Argument)"
+    $callStart = '^-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try \{ & ''.*\\state\\safetynet\.ps1'' '
+    $callEnd = '; exit \$LASTEXITCODE \} catch \{ .* exit 1 \}"$'
+    Assert-True ($main.Argument -match ($callStart + '-Minutes 12' + $callEnd)) "de opdracht van de eerste taak: $($main.Argument)"
+    Assert-True ($restore.Argument -match ($callStart + '-RestoreOnly' + $callEnd)) "de opdracht van de tweede taak: $($restore.Argument)"
+    Assert-True ($main.Argument -notmatch '-File' -and $restore.Argument -notmatch '-File') 'de taken starten het script met de call-operator, niet met -File'
     Assert-Equal 3 ([int] $main.Limit) 'een tijdslimiet van 3 minuten, korter dan de tweede taak (die 4 minuten later start)'
     Assert-True ($run.Text -match 'AUDIT Filtering Platform Connection: voor No Auditing; resultaat set') 'de uitvoer noemt de controle'
     Assert-True ($run.Text -match 'TAAK RISE-TestSafetyNet: geregistreerd; gaat af om 2026-12-24 09:12:00') 'en de taak'
@@ -783,6 +786,62 @@ Invoke-ImageTest -Name 'Read-SafetyNet.ps1 met de echte bronnen: een tijdelijk b
 }
 
 if ($null -ne $windowsPowerShell) {
+    # Een ruwe opdrachtregel, zoals de Taakplanner powershell.exe start: de argumenten van de taak zoals Install-SafetyNet.ps1 ze registreert.
+    function Invoke-TaskCommandLine {
+        param([string] $Argument)
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $windowsPowerShell.Source
+        $info.Arguments = $Argument
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.UseShellExecute = $false
+        $process = [System.Diagnostics.Process]::Start($info)
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $stderr = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        return [pscustomobject]@{ Code = $process.ExitCode; Lines = @($stdout -split "`r?`n" | Where-Object { $_ -ne '' }); Error = $stderr }
+    }
+
+    Invoke-ImageTest -Name 'Install-SafetyNet.ps1: de opdracht van de taken start het script met de call-operator als ruwe opdrachtregel (zoals de Taakplanner): afsluitcode en argumenten komen door, een fout geeft 1 met een regel FOUT, ook bij een pad met een spatie en een apostrof' -Action {
+        $work = New-TestWorkspace
+        try {
+            $state = Join-Path $work ('sta te' + [string] [char] 39 + 's')
+            $Record = @{ Calls = @(); Tasks = @(); Written = ''; WrittenPath = ''; AuditBefore = 'Failure'; AuditThrows = $false; AuditSet = $null; AuditSetFails = $false; RegisterFails = @(); WriteFails = $false; CiLog = $null; CiLogFails = $false; CiLogReadBack = '' }
+            $RiseSafetyNetRoot = $state
+            $RiseSafetyNetMinutes = 12
+            $RiseSafetyNetBody = "param([int] `$Minutes = 99, [switch] `$RestoreOnly)`nWrite-Output ('Minutes=' + `$Minutes + ' RestoreOnly=' + `$RestoreOnly.IsPresent)`nexit 7`n"
+            $RiseSafetyNetProviders = (& ([scriptblock]::Create($installProviderText + "`n`$RiseSafetyNetProviders")))
+            $RiseSafetyNetProviders['WriteScript'] = { param($Path, $Text) [IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false))) }
+            $installed = @(& $installScript)
+            Assert-True ([string] $installed[$installed.Count - 1] -match '^RISE-SAFETYNET \{"ok":true,"action":"install"') "het net is geplaatst ($($installed[$installed.Count - 1]))"
+            $script1 = Join-Path $state 'safetynet.ps1'
+            Assert-True (Test-Path -LiteralPath $script1) 'het script staat in de map met een spatie en een apostrof'
+            Assert-Equal 2 @($Record.Tasks).Count 'twee taken'
+            $mainArgument = [string] $Record.Tasks[0].Argument
+            $restoreArgument = [string] $Record.Tasks[1].Argument
+
+            $main = Invoke-TaskCommandLine -Argument $mainArgument
+            Assert-Equal 7 $main.Code "de afsluitcode van het script komt terug, niet 0 of 1 ($($main.Error))"
+            Assert-Equal 'Minutes=12 RestoreOnly=False' ($main.Lines -join '|') 'de eerste taak geeft -Minutes 12 mee'
+            $restore = Invoke-TaskCommandLine -Argument $restoreArgument
+            Assert-Equal 7 $restore.Code 'ook de tweede taak'
+            Assert-Equal 'Minutes=99 RestoreOnly=True' ($restore.Lines -join '|') 'de tweede taak geeft -RestoreOnly mee'
+
+            [IO.File]::WriteAllText($script1, "throw 'kapot'`nexit 0`n", (New-Object System.Text.UTF8Encoding($false)))
+            $thrown = Invoke-TaskCommandLine -Argument $mainArgument
+            Assert-Equal 1 $thrown.Code 'een uitzondering in het script is afsluitcode 1'
+            Assert-True (@($thrown.Lines | Where-Object { $_ -eq 'FOUT: kapot' }).Count -eq 1) "met een regel FOUT en het bericht ($($thrown.Lines -join '|'))"
+
+            Remove-Item -LiteralPath $script1 -Force
+            $missing = Invoke-TaskCommandLine -Argument $restoreArgument
+            Assert-Equal 1 $missing.Code 'een script dat ontbreekt is afsluitcode 1'
+            Assert-True (@($missing.Lines | Where-Object { $_ -match '^FOUT: .*safetynet\.ps1' }).Count -eq 1 -and ($missing.Lines -join '') -cmatch '^[\x20-\x7e]+$') 'met een regel FOUT die de naam van het script noemt, alleen ASCII'
+        }
+        finally {
+            Remove-TestWorkspace -Path $work
+        }
+    }
+
     Invoke-ImageTest -Name 'SafetyNet.ps1: het besluit met de echte bron (WaAppAgent.log van een tijdelijk bestand), in FullLanguage en in Constrained Language Mode, voor beide vormen van de tijd in het logboek' -Action {
         $work = New-TestWorkspace
         try {
