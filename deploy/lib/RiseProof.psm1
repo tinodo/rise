@@ -931,6 +931,18 @@ function Format-ProofAvdLines {
         else {
             '- Agent en boot loader: geinstalleerd door het eigen script van de proef (guest\Install-AvdAgent.ps1), dat de installatiebestanden ophaalt en op de handtekening van Microsoft controleert.'
         }))
+    $knownModes = @('FullLanguage', 'ConstrainedLanguage', 'RestrictedLanguage', 'NoLanguage')
+    $modes = @(
+        @($hosts | ForEach-Object {
+            $mode = [string] (Get-ProofValue -InputObject $_ -Name 'LanguageMode' -Default '-')
+            if ($mode -in $knownModes) { $mode } elseif ($mode -ne '-') { 'onbekend' }
+        }) | Group-Object | Sort-Object -Property Name | ForEach-Object { "$($_.Name) ($($_.Count)x)" }
+    )
+    if ($modes.Count -gt 0) {
+        $lines.Add(
+            "- Taalmodus van PowerShell in het Run Command van de registratie: $($modes -join ', '). " +
+            'Onder ConstrainedLanguage beperkt een gehandhaafde lijst van App Control de scripts die de proef in de VM draait.')
+    }
     $phases = Get-ProofValue -InputObject $Avd -Name 'Phases'
     if ($null -ne $phases -and @($phases.Keys).Count -gt 0) {
         $parts = foreach ($key in @($phases.Keys)) {
