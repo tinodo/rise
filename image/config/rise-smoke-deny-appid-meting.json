@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "buildMethod": "vm",
+  "imageDefinition": "rise-win11-exam",
+  "windows": {
+    "publisher": "MicrosoftWindowsDesktop",
+    "offer": "windows-11",
+    "sku": "win11-25h2-ent",
+    "version": "latest"
+  },
+  "windowsUpdate": {
+    "enabled": false
+  },
+  "buildVm": {
+    "size": "Standard_D4ds_v5",
+    "osDiskSizeGB": 128,
+    "buildTimeoutMinutes": 120,
+    "continueAfterStepFailure": true,
+    "sysprepTimeoutMinutes": 8,
+    "sysprepStrategy": "StartProcess",
+    "sysprepLab": {
+      "control": false,
+      "strategies": ["TaskS4U", "TaskBuiltinAdmin", "StartProcessBuiltinAdmin"],
+      "timeoutMinutes": 5
+    }
+  },
+  "galleries": [
+    {
+      "name": "rise_exam_primary",
+      "resourceGroup": "rg-rise-gallery-primary",
+      "location": "westeurope",
+      "targetRegions": [
+        { "name": "westeurope", "replicaCount": 3 }
+      ]
+    }
+  ],
+  "packs": ["rise-testapp"],
+  "edge": {
+    "allowedSites": ["example.com"]
+  },
+  "appControl": {
+    "mode": "audit",
+    "denyBase": "enforced"
+  },
+  "accessibility": {
+    "allowed": ["magnifier", "narrator", "osk"]
+  },
+  "office": {
+    "licensing": "user"
+  },
+  "versioning": {
+    "endOfLifeDays": 30
+  },
+  "postBuild": {
+    "enabled": true,
+    "galleries": ["rise_exam_primary"],
+    "vmSize": "Standard_D4s_v5",
+    "firstBootTimeoutMinutes": 30,
+    "entraJoin": true,
+    "safetyNetMinutes": 12,
+    "accessibility": ["magnifier"],
+    "experiment": "appid-meting"
+  }
+}
