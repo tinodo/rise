@@ -570,10 +570,13 @@ function Get-RiseAppControlBlockList {
 function Get-RiseAppControlPlatformSigners {
     <#
     .SYNOPSIS
-    Leest platform-signers.json. Een regel telt alleen mee als status met 'vastgesteld' begint en de ondertekenaar is ingevuld.
+    Leest platform-signers.json. Een regel telt als opgelost met status 'vastgesteld' (en een ondertekenaar of paden) of status 'gedekt'.
     .DESCRIPTION
     Een mens zet de status op 'vastgesteld' nadat hij het resultaat van image\tools\Get-AppControlAuditSigners.ps1 heeft
     gelezen. De velden issuer en ekus van een ondertekenaar zijn informatie voor de lezer en komen niet in het beleid.
+    Een vastgestelde ondertekenaar heeft altijd bestanden: een regel zonder bestanden staat alles toe wat die CA en uitgever tekenen (ook
+    PsExec en ProcDump bij Microsoft Code Signing PCA 2024), en dat is geen platformonderdeel. Het veld paths (pad-regels, FilePath) telt bij
+    status 'vastgesteld'. Status 'gedekt' betekent dat DefaultWindows het onderdeel al toestaat: geen regel, geen ondertekenaar en geen paden.
     #>
     [CmdletBinding()]
     param([string] $Path)
@@ -585,9 +588,25 @@ function Get-RiseAppControlPlatformSigners {
         if ([string]::IsNullOrWhiteSpace($id)) { throw 'platform-signers.json: een regel zonder id.' }
         $status = [string] (Get-RiseOptionalProperty $entry 'status' '')
         $signer = Get-RiseOptionalProperty $entry 'signer' $null
-        $resolved = $false
+        $established = $status.StartsWith('vastgesteld', [StringComparison]::OrdinalIgnoreCase)
+        $covered = $status.StartsWith('gedekt', [StringComparison]::OrdinalIgnoreCase)
+        $patterns = @()
+        foreach ($pattern in @(Get-RiseOptionalProperty $entry 'paths' @())) {
+            $check = Test-RiseAppControlPlatformPath -Pattern ([string] $pattern)
+            if (-not $check.Valid) { throw ("platform-signers.json: $id heeft een ongeldig pad '$pattern' (" + ($check.Reasons -join ', ') + ').') }
+            $patterns += [string] $pattern
+        }
+        if ($covered -and ($null -ne $signer -or $patterns.Count -gt 0)) {
+            throw "platform-signers.json: $id is 'gedekt' (DefaultWindows staat het al toe) maar heeft een signer of paths: een gedekt onderdeel krijgt geen regel."
+        }
+        $resolved = $covered
         $inventorySigner = $null
-        if ($status.StartsWith('vastgesteld', [StringComparison]::OrdinalIgnoreCase) -and $null -ne $signer) {
+        $activePaths = @()
+        if ($established -and $patterns.Count -gt 0) {
+            $resolved = $true
+            $activePaths = $patterns
+        }
+        if ($established -and $null -ne $signer) {
             $root = Get-RiseOptionalProperty $signer 'certRoot' $null
             $rootType = [string] (Get-RiseOptionalProperty $root 'type' '')
             $rootValue = [string] (Get-RiseOptionalProperty $root 'value' '')
@@ -607,6 +626,9 @@ function Get-RiseAppControlPlatformSigners {
                     Source = $id
                 }
             }
+            if ($files.Count -eq 0) {
+                throw "platform-signers.json: $id is 'vastgesteld' zonder files: dat staat alle software van deze CA en uitgever toe (Microsoft Code Signing PCA 2024 tekent ook PsExec en ProcDump). Noem de bestanden (FilePublisher), of kies een pad-regel."
+            }
             $inventorySigner = [pscustomobject]@{
                 Name = $name
                 RootType = $rootType
@@ -624,7 +646,9 @@ function Get-RiseAppControlPlatformSigners {
             Component = [string] (Get-RiseOptionalProperty $entry 'onderdeel' '')
             Status = $status
             IsResolved = $resolved
+            IsCovered = $covered
             Signer = $inventorySigner
+            Paths = [string[]] $activePaths
         }
     }
 }
@@ -969,6 +993,38 @@ function Add-RiseCiInventoryRules {
     return $summary
 }
 
+function Add-RiseCiPlatformPathRules {
+    <#
+    .SYNOPSIS
+    Zet pad-regels (FilePath) voor platformonderdelen in een beleid: een Allow-regel per patroon, voor gebruikersmodus (scenario 12).
+    .DESCRIPTION
+    Een pad-regel vertrouwt elk bestand dat op dat pad staat. Daarom weigert de functie elk patroon dat Test-RiseAppControlPlatformPath
+    niet goedkeurt (alleen %OSDRIVE%\WindowsAzure\ en %OSDRIVE%\Packages\Plugins\, met een eerste deel van minstens vijf vaste tekens),
+    en zet ze de optie 'Disabled:Runtime FilePath Rule Protection' (18) nooit aan: App Control controleert dan bij het draaien zelf dat
+    alleen beheerders in het pad kunnen schrijven [BRON, Learn: Select the types of rules to create]. De volgorde is vast (op patroon).
+    #>
+    param(
+        [Parameter(Mandatory)] [System.Xml.XmlDocument] $Doc,
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]] $Patterns
+    )
+    $root = $Doc.DocumentElement
+    $fileRules = Confirm-RiseCiChild -Parent $root -Name 'FileRules'
+    $count = 0
+    foreach ($pattern in @($Patterns | Sort-Object { $_.ToLowerInvariant() } -Unique)) {
+        $check = Test-RiseAppControlPlatformPath -Pattern $pattern
+        if (-not $check.Valid) { throw ("Een pad-regel voor een platformonderdeel moet onder %OSDRIVE%\WindowsAzure\ of %OSDRIVE%\Packages\Plugins\ blijven en smal zijn: '" + $pattern + "' (" + ($check.Reasons -join ', ') + ').') }
+        $count++
+        $id = 'ID_ALLOW_RISE_PATH_' + $count
+        [void] (Add-RiseCiElement -Parent $fileRules -Name 'Allow' -Attributes ([ordered]@{
+                    ID = $id
+                    FriendlyName = 'RISE platformpad ' + $pattern
+                    FilePath = $pattern
+                }))
+        Add-RiseCiFileRuleRef -Doc $Doc -RuleId $id
+    }
+    return $count
+}
+
 #endregion
 
 #region Basisbeleid: toegestane lijst en verbodslijst
@@ -997,6 +1053,8 @@ function New-RiseAppControlAllowPolicy {
     Bijlage C van het ontwerp: opties 0, 4, 6, 10, 12, 16, 17, 19 en 20 aan; 13, 14 en 18 niet; 11 nooit.
     Met -Audit komt optie 3 erbij. Een gehandhaafd beleid weigert zolang platformonderdelen in platform-signers.json
     'niet vastgesteld' zijn (de eerste bouw is een auditbouw) en zolang er geen RISE-bestanden zijn opgegeven.
+    Per platformonderdeel: een ondertekenaar met bestanden geeft FilePublisher-regels, het veld paths geeft pad-regels (FilePath, alleen onder
+    WindowsAzure en Packages\Plugins) en een onderdeel met status 'gedekt' (DefaultWindows staat het al toe) geeft geen regel.
     #>
     [CmdletBinding()]
     param(
@@ -1029,7 +1087,7 @@ function New-RiseAppControlAllowPolicy {
     }
 
     $inventories = New-Object System.Collections.Generic.List[object]
-    $inventories.Add((New-RiseCiInventory -Signers @($signers | Where-Object { $_.IsResolved } | ForEach-Object { $_.Signer })))
+    $inventories.Add((New-RiseCiInventory -Signers @($signers | Where-Object { $_.IsResolved -and $null -ne $_.Signer } | ForEach-Object { $_.Signer })))
     $hasRise = ($null -ne $RiseFiles -and $RiseFiles.Count -gt 0) -or ($null -ne $RiseFileInventory)
     if ($null -ne $RiseFiles -and $RiseFiles.Count -gt 0) {
         $inventories.Add((Get-RiseCiFileInventory -Files $RiseFiles -Level Hash -IncludeScripts))
@@ -1039,6 +1097,9 @@ function New-RiseAppControlAllowPolicy {
         throw 'Een gehandhaafd beleid zonder de RISE-scripts en de RISE-shell (op hash) laat het controlescript in Constrained Language Mode draaien. Geef -RiseFiles of -RiseFileInventory mee.'
     }
     $summary = Add-RiseCiInventoryRules -Doc $doc -Inventory (Merge-RiseCiInventory -Inventory $inventories.ToArray())
+    # De pad-regels van de platformonderdelen (veld paths): elk pad verschijnt een keer, ook als twee onderdelen het noemen.
+    $pathPatterns = @($signers | Where-Object { $_.IsResolved } | ForEach-Object { @($_.Paths) } | Where-Object { $_ })
+    $pathRules = Add-RiseCiPlatformPathRules -Doc $doc -Patterns ([string[]] $pathPatterns)
 
     $path = Save-RiseCiXml -Doc $doc -Path $OutputPath
     return [pscustomobject]@{
@@ -1049,10 +1110,12 @@ function New-RiseAppControlAllowPolicy {
         Mode = $(if ($Audit) { 'audit' } else { 'enforced' })
         Options = @($options | Sort-Object -Unique)
         TemplateSource = $template.Source
-        PlatformSignersApplied = @($signers | Where-Object { $_.IsResolved } | ForEach-Object { $_.Id })
+        PlatformSignersApplied = @($signers | Where-Object { $_.IsResolved -and -not $_.IsCovered } | ForEach-Object { $_.Id })
+        PlatformSignersCovered = @($signers | Where-Object { $_.IsCovered } | ForEach-Object { $_.Id })
         PlatformSignersUnresolved = $unresolved
         HashRules = $summary.HashRules
         SignerRules = $summary.SignerRules
+        PathRules = $pathRules
     }
 }
 
