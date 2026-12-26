@@ -3,10 +3,10 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
 
-# Read-EnforcementEvidence.ps1: wat de kanarie bij het opstarten (state\enforcement.json en logs\boot-canary.log) en het AppLocker-bewijs van de eerste start (logs\first-boot.log, first-boot.json) zeggen (Run Command, SYSTEM),
+# Read-EnforcementEvidence.ps1: wat de kanarie bij het opstarten (state\enforcement.json) en het AppLocker-bewijs van de eerste start (first-boot.json) zeggen (Run Command, SYSTEM),
 # zoals de VM het script draait: Windows PowerShell 5.1, met nepbronnen ($RiseStartProviders), een deel uit het voorvoegsel van de pipeline ($RiseStartPart) en, voor first-boot.json, een nepbron. Er verandert niets aan deze
 # machine: het script leest alleen. De gegevens zijn gemaakt: de GUID's en de SID's zijn synthetisch en wat een profielmap of een e-mailadres lijkt, wordt hier opgebouwd, zodat geen bestand in de repository zoiets bevat. De
-# pipeline-kant (de sectie met de tabellen) staat in Test-BuildStartEvidence.ps1.
+# pipeline-kant (de sectie met de tabellen) staat in Test-BuildStartEvidence.ps1; de logboeken (boot-canary.log en first-boot.log) leest Read-LogPage.ps1 (Test-BuildLogPageScript.vm.ps1).
 
 $runcommand = Join-Path (Get-ImageRoot) 'build\runcommand'
 $enforcementScript = Join-Path $runcommand 'Read-EnforcementEvidence.ps1'
@@ -39,37 +39,10 @@ $RiseStartProviders = @{
         if ($null -eq $found) { throw 'het bestand bestaat niet' }
         @{ Length = $found.Length; Time = [datetime] $found.Time }
     }
-    LogLines = {
-        param($Path)
-        $leaf = ($Path -split '\\')[-1]
-        $Record.Calls = $Record.Calls + ('LogLines ' + $leaf)
-        if ($Record.Failing -contains ('LogLines:' + $leaf)) { throw 'het bestand bestaat niet' }
-        if ($leaf -eq 'boot-canary.log') { return @($Record.CanaryLog) }
-        @($Record.FirstBootLog)
-    }
 }
 '@
 
 function New-EnforcementRecord {
-    $canary = @(
-        '2026-12-26T00:15:47Z [INFO] kanarie: elke 20 seconden cmd.exe /c exit 42 als de student'
-        '2026-12-26T00:16:10Z [INFO] de launcher is bruikbaar: helper'
-        '2026-12-26T00:16:20Z [ATT] canary n=1 allowed sb=80 sa=500 svc=Running s=ok r=42 t=80 allowed Running'
-        '2026-12-26T00:20:10Z [WARN] geen blokkade na 4 minuten; de herstelladder: converter-task, service-restart, gpupdate'
-        '2026-12-26T00:20:20Z [INFO] herstelstap converter-task: ok (aanzetten ok; starten ok)'
-        '2026-12-26T00:22:09Z [ATT] canary n=26 blocked sb=414 sa=800 svc=Running s=1260 r=- t=414 blocked Running'
-        '2026-12-26T00:22:10Z [ERROR] iets mislukte')
-    $firstBoot = @(
-        '2026-12-25T23:55:00Z [INFO] eerste start, poging 1'
-        '2026-12-25T23:55:10Z [INFO] profiel abc vastgelegd'
-        '2026-12-25T23:58:00Z [INFO] applocker: bewijs van de omzetting sinds 2026-12-25T23:57:00Z'
-        '2026-12-25T23:58:01Z [INFO] applocker: momentopname begin (+1 s na het begin van de stap)'
-        '2026-12-25T23:58:01Z [INFO] applocker:   dienst: AppIDSvc Running/Automatic, proces 1234 gestart +0 s; stuurprogramma appid Running'
-        '2026-12-25T23:58:01Z [INFO] applocker:   Srp\Gp: geen waarden; RuleCount 0'
-        '2026-12-25T23:58:30Z [WARN] applocker: geen omzetting na 25 seconden; de herstelladder: converter-task, service-restart, gpupdate'
-        '2026-12-25T23:58:35Z [INFO] applocker: stap converter-task: ok (aanzetten ok; starten ok)'
-        '2026-12-25T23:59:10Z [INFO] applocker: bewijs geleverd: repaired-converter-task na 70 seconden (omgezet via Exe.AppLocker +40 s)'
-        '2026-12-25T23:59:20Z [INFO] eerste start geslaagd; pas na de herstart actief: x')
     return @{
         Calls = @()
         Failing = @()
@@ -77,8 +50,6 @@ function New-EnforcementRecord {
         FirstBoot = @{ Started = '2026-12-25T23:55:00Z'; Finished = '2026-12-25T23:59:20Z'; BootTime = '2026-12-25T23:54:00Z'; Apply = '2026-12-25T23:57:00Z'; Previous = '2026-12-25T23:56:00Z'
             Steps = @(@{ Name = 'join'; Status = 'success'; Code = 'joined'; Time = '2026-12-25T23:55:30Z' }, @{ Name = 'apply-profile'; Status = 'success'; Code = 'applied'; Time = '2026-12-25T23:57:00Z' }, @{ Name = 'applocker-proof'; Status = 'success'; Code = 'repaired-converter-task'; Time = '2026-12-25T23:59:10Z' }) }
         Files = @{ 'enforcement.json' = @{ Length = '612'; Time = '2026-12-26T00:22:09Z' }; 'boot-canary.log' = @{ Length = '4096'; Time = '2026-12-26T00:22:10Z' }; 'first-boot.log' = @{ Length = '22000'; Time = '2026-12-25T23:59:20Z' } }
-        CanaryLog = $canary
-        FirstBootLog = $firstBoot
     }
 }
 
@@ -168,7 +139,6 @@ Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1 deel enforcement: de refere
     Assert-True (@($run.Output | Where-Object { ([string] $_) -cnotmatch '^[\x20-\x7e]*$' }).Count -eq 0) 'alleen ASCII'
     $calls = $run.Record.Calls -join "`n"
     Assert-True ($calls.Contains('StateJson enforcement.json')) 'de staat komt uit enforcement.json'
-    Assert-True (-not $calls.Contains('LogLines')) 'het deel leest de logboeken niet'
 }
 
 Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1 deel enforcement: een ander formaat van enforcement.json (een nieuw veld, null, een lege tekst, een lege ladder, een geneste waarde, een lijst van tekst, een lijst van andere objecten) breekt niets: elk veld staat erin' -Action {
@@ -229,109 +199,16 @@ Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1 deel enforcement: een staat
     Assert-True ($run.Text.Contains('STAAT state=never') -and $run.Text.Contains('LIJST ladder 1 step=stap-1')) 'de belangrijkste regels staan er wel'
 }
 
-Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1 deel canary-log: de laatste 60 regels met tijd, het niveau alleen bij WARN en ERROR, een regel zonder tijd, en bij te weinig ruimte de nieuwste regels met het aantal weggelaten' -Action {
-    $run = Invoke-Enforcement -Part 'canary-log'
-    Assert-True ($run.Json.ok -and $run.Json.part -eq 'canary-log' -and $run.Json.lines -eq 7 -and $run.Json.shown -eq 7 -and -not $run.Json.limited) "de resultaatregel`n$($run.Last)"
-    foreach ($needle in @(
-            'START begin canary-log',
-            'KANARIELOG regels=7 getoond=7 weggelaten=0 (de nieuwste regels van de laatste 60)',
-            'L 2026-12-26T00:15:47Z kanarie: elke 20 seconden cmd.exe /c exit 42 als de student',
-            'L 2026-12-26T00:16:20Z canary n=1 allowed sb=80 sa=500 svc=Running s=ok r=42 t=80 allowed Running',
-            'L 2026-12-26T00:20:10Z [WARN] geen blokkade na 4 minuten; de herstelladder: converter-task, service-restart, gpupdate',
-            'L 2026-12-26T00:22:09Z canary n=26 blocked sb=414 sa=800 svc=Running s=1260 r=- t=414 blocked Running',
-            'L 2026-12-26T00:22:10Z [ERROR] iets mislukte')) {
-        Assert-True ($run.Text.Contains($needle)) "in de uitvoer: $needle`n$($run.Text)"
-    }
-    $times = @($run.Output | Where-Object { ([string] $_).StartsWith('L ') } | ForEach-Object { ([string] $_).Substring(2, 20) })
-    Assert-Equal (@($times | Sort-Object) -join ',') ($times -join ',') 'de regels staan op volgorde van de tijd'
-
-    $plain = Invoke-Enforcement -Part 'canary-log' -RecordInit @{ CanaryLog = @('een regel zonder tijd', '', '2026-12-26T00:22:09.1234567Z [INFO] met fracties') }
-    Assert-True ($plain.Text.Contains('L - een regel zonder tijd') -and $plain.Text.Contains('L 2026-12-26T00:22:09Z met fracties') -and $plain.Json.lines -eq 2) 'een regel zonder tijd krijgt een streepje, fracties van seconden vallen weg en lege regels tellen niet'
-
-    # Meer dan 60 regels: de laatste 60; en met lange regels alleen de nieuwste die in het budget passen.
-    $eighty = @(1..80 | ForEach-Object { '2026-12-26T00:{0:D2}:00Z [ATT] canary n={1} allowed' -f ($_ % 60), $_ })
-    $window = Invoke-Enforcement -Part 'canary-log' -RecordInit @{ CanaryLog = $eighty }
-    Assert-True ($window.Json.lines -eq 80 -and $window.Json.shown -eq 60 -and $window.Text.Contains('KANARIELOG regels=80 getoond=60 weggelaten=20') -and $window.Text.Contains('canary n=80 allowed') -and $window.Text.Contains('canary n=21 allowed') -and -not $window.Text.Contains('canary n=20 allowed')) 'meer dan 60 regels: de laatste 60'
-    $longLines = @(1..60 | ForEach-Object { '2026-12-26T00:{0:D2}:00Z [INFO] regel {1} {2}' -f ($_ % 60), $_, ('x' * 200) })
-    $budget = Invoke-Enforcement -Part 'canary-log' -RecordInit @{ CanaryLog = $longLines }
-    Assert-True ($budget.Json.ok -and $budget.Json.shown -lt 60 -and $budget.Json.shown -gt 10 -and $budget.Chars -lt 3700 -and $budget.Text.Contains(' regel 60 ') -and -not $budget.Text.Contains(' regel 1 x')) "te weinig ruimte: de nieuwste regels blijven, de oudste vallen weg ($($budget.Json.shown) van 60 regels, $($budget.Chars) tekens)"
-    Assert-True ($budget.Text.Contains('weggelaten=' + (60 - [int] $budget.Json.shown))) 'de kop zegt hoeveel er weggelaten zijn'
-
-    foreach ($case in @(
-            @{ Init = @{ Failing = @('LogLines:boot-canary.log') }; Needle = 'KANARIELOG niet gelezen (het bestand bestaat niet)' }
-            @{ Init = @{ CanaryLog = @() }; Needle = 'KANARIELOG het logboek is leeg' })) {
-        $failed = Invoke-Enforcement -Part 'canary-log' -RecordInit $case.Init
-        Assert-True ($failed.Text.Contains($case.Needle) -and $failed.Json.ok -and $failed.Json.lines -eq 0) "$($case.Needle)`n$($failed.Text)"
-    }
-}
-
-Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1 deel first-boot-log: de regels over AppLocker en stap 4b op volgorde van de tijd; de conclusies en de stappen gaan voor de momentopnamen als er te veel regels zijn' -Action {
-    $run = Invoke-Enforcement -Part 'first-boot-log'
-    Assert-True ($run.Json.ok -and $run.Json.part -eq 'first-boot-log' -and $run.Json.lines -eq 10 -and $run.Json.matched -eq 9 -and $run.Json.shown -eq 9 -and -not $run.Json.limited) "de resultaatregel`n$($run.Last)"
-    foreach ($needle in @(
-            'START begin first-boot-log',
-            'EERSTESTARTLOG regels=10 kandidaten=9 getoond=9 weggelaten=0 (de conclusies en de stappen eerst)',
-            'L 2026-12-25T23:55:00Z eerste start, poging 1',
-            'L 2026-12-25T23:58:00Z applocker: bewijs van de omzetting sinds 2026-12-25T23:57:00Z',
-            'L 2026-12-25T23:58:01Z applocker: momentopname begin (+1 s na het begin van de stap)',
-            'L 2026-12-25T23:58:30Z [WARN] applocker: geen omzetting na 25 seconden; de herstelladder: converter-task, service-restart, gpupdate',
-            'L 2026-12-25T23:58:35Z applocker: stap converter-task: ok (aanzetten ok; starten ok)',
-            'L 2026-12-25T23:59:10Z applocker: bewijs geleverd: repaired-converter-task na 70 seconden (omgezet via Exe.AppLocker +40 s)',
-            'L 2026-12-25T23:59:20Z eerste start geslaagd; pas na de herstart actief: x')) {
-        Assert-True ($run.Text.Contains($needle)) "in de uitvoer: $needle`n$($run.Text)"
-    }
-    Assert-True (-not $run.Text.Contains('profiel abc vastgelegd')) 'een regel die er niet over gaat, staat er niet'
-    $times = @($run.Output | Where-Object { ([string] $_).StartsWith('L ') } | ForEach-Object { ([string] $_).Substring(2, 20) })
-    Assert-Equal (@($times | Sort-Object) -join ',') ($times -join ',') 'de regels staan op volgorde van de tijd'
-
-    # Het logboek van een trage VM: veel momentopnamen (elk met tien regels) en een paar conclusies. De conclusies en de stappen staan er altijd.
-    $big = @('2026-12-25T23:55:00Z [INFO] eerste start, poging 1')
-    for ($i = 0; $i -lt 40; $i++) {
-        $stamp = '2026-12-25T23:58:{0:D2}Z' -f ($i % 60)
-        $big += ($stamp + ' [INFO] applocker: momentopname stap' + $i + ' (+1 s na het begin van de stap)')
-        foreach ($detail in 'dienst: AppIDSvc Running/Automatic, proces 1234 gestart +0 s', 'meldingen 7036 van Application Identity: geen', 'AppLocker 8001 (omgezet): geen; 8000 (niet omgezet): geen', 'omgezette bestanden: Exe.AppLocker 123 B +12 s ; Dll.AppLocker 99 B +12 s', 'taak PolicyConverter: Ready, laatste run onbekend, resultaat 0', 'Srp\Gp: geen waarden; RuleCount 0', 'SrpV2: Exe 1 5 12 ; Dll 1 4 9', 'Registry.pol (machine): 2048 B, gewijzigd +1 s, 12 regels', 'gpt.ini (machine): versie 5, 2 extensies') {
-            $big += ($stamp + ' [INFO] applocker:   ' + $detail)
-        }
-    }
-    $big += '2026-12-25T23:59:30Z [WARN] applocker: geen omzetting na 25 seconden; de herstelladder: converter-task, service-restart, gpupdate'
-    $big += '2026-12-25T23:59:35Z [INFO] applocker: stap converter-task: ok (aanzetten ok; starten ok)'
-    $big += '2026-12-25T23:59:50Z [INFO] applocker: stap service-restart: ok (sc stop 0; gestopt ja)'
-    $big += '2026-12-25T23:59:59Z [INFO] applocker: bewijs geleverd: repaired-service-restart na 120 seconden (omgezet via 8001 +100 s)'
-    $busy = Invoke-Enforcement -Part 'first-boot-log' -RecordInit @{ FirstBootLog = $big }
-    Assert-True ($busy.Json.ok -and $busy.Json.lines -eq $big.Count -and $busy.Json.matched -eq $big.Count -and $busy.Json.shown -lt $busy.Json.matched -and $busy.Chars -lt 3700) "te veel regels: een deel past ($($busy.Json.shown) van $($busy.Json.matched), $($busy.Chars) tekens)"
-    foreach ($needle in @('applocker: geen omzetting na 25 seconden', 'applocker: stap converter-task: ok', 'applocker: stap service-restart: ok', 'applocker: bewijs geleverd: repaired-service-restart na 120 seconden (omgezet via 8001 +100 s)', 'eerste start, poging 1')) {
-        Assert-True ($busy.Text.Contains($needle)) "de conclusies en de stappen staan er altijd: $needle"
-    }
-    $busyTimes = @($busy.Output | Where-Object { ([string] $_).StartsWith('L ') } | ForEach-Object { ([string] $_).Substring(2, 20) })
-    Assert-Equal (@($busyTimes | Sort-Object) -join ',') ($busyTimes -join ',') 'ook dan op volgorde van de tijd'
-    Assert-True ($busy.Text.Contains('weggelaten=' + ([int] $busy.Json.matched - [int] $busy.Json.shown))) 'de kop zegt hoeveel er weggelaten zijn'
-
-    # Een ander formaat van het bewijs (de bestanden in plaats van een 8001) wordt gewoon getoond.
-    $newFormat = Invoke-Enforcement -Part 'first-boot-log' -RecordInit @{ FirstBootLog = @('2026-12-25T23:58:10Z [INFO] applocker: bewijs: bestanden vers (Exe.AppLocker +4 s na het begin van stap 4)', '2026-12-25T23:58:11Z [INFO] iets anders') }
-    Assert-True ($newFormat.Text.Contains('L 2026-12-25T23:58:10Z applocker: bewijs: bestanden vers (Exe.AppLocker +4 s na het begin van stap 4)') -and $newFormat.Json.matched -eq 1) 'een andere tekst van het bewijs staat er ook'
-
-    foreach ($case in @(
-            @{ Init = @{ Failing = @('LogLines:first-boot.log') }; Needle = 'EERSTESTARTLOG niet gelezen (het bestand bestaat niet)' }
-            @{ Init = @{ FirstBootLog = @('geen belangrijke regel', 'nog een regel') }; Needle = 'EERSTESTARTLOG regels=2 geen regel over AppLocker of het bewijs' })) {
-        $failed = Invoke-Enforcement -Part 'first-boot-log' -RecordInit $case.Init
-        Assert-True ($failed.Text.Contains($case.Needle) -and $failed.Json.ok) "$($case.Needle)`n$($failed.Text)"
-    }
-}
-
-Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1: wat een GUID, een SID, een profielmap, een e-mailadres of een computernaam lijkt, wordt gemaskeerd in de staat en in de logboeken, en een onbekend deel geeft een regel en een geldige resultaatregel' -Action {
+Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1: wat een GUID, een SID, een profielmap, een e-mailadres of een computernaam lijkt, wordt gemaskeerd in de staat, en een onbekend deel (ook een logboek: dat leest Read-LogPage.ps1) geeft een regel en een geldige resultaatregel' -Action {
     $dirty = $usersRoot + 'jan.jansen\x ' + $mail + ' {' + $guid + '} ' + $studentSid
     $state = '{"state":"blocked","diagnose":' + (ConvertTo-Json -InputObject $dirty) + ',"ladder":[{"step":"x","ok":true,"after":1,"detail":' + (ConvertTo-Json -InputObject $dirty) + '}]}'
     $run = Invoke-Enforcement -Part 'enforcement' -RecordInit @{ StateText = $state }
     Assert-True ($run.Text -notmatch [regex]::Escape($guid) -and $run.Text -notmatch 'S-1-5-21-111' -and $run.Text -notmatch 'jan\.jansen' -and $run.Text -notmatch 'example\.com') "niets lekt in de staat`n$($run.Text)"
     Assert-True ($run.Text -match ('STAAT diagnose=' + [regex]::Escape($usersRoot) + '<user>\\x <upn> <id> S-1-<sid>')) "de maskers staan erin`n$($run.Text)"
-    $logLine = '2026-12-26T00:22:09Z [INFO] ' + $dirty
-    $canary = Invoke-Enforcement -Part 'canary-log' -RecordInit @{ CanaryLog = @($logLine) }
-    $first = Invoke-Enforcement -Part 'first-boot-log' -RecordInit @{ FirstBootLog = @(('2026-12-25T23:58:10Z [INFO] applocker: ' + $dirty)) }
-    foreach ($item in $canary, $first) {
-        Assert-True ($item.Text -notmatch [regex]::Escape($guid) -and $item.Text -notmatch 'S-1-5-21-111' -and $item.Text -notmatch 'jan\.jansen' -and $item.Text -notmatch 'example\.com') "niets lekt in een logboek`n$($item.Text)"
-    }
     $unknown = Invoke-Enforcement -Part 'onbekend'
     Assert-True ($unknown.Text.Contains('START onbekend deel: onbekend') -and $unknown.Json.part -eq 'unknown' -and $unknown.Json.ok) 'een onbekend deel geeft een regel en een geldige resultaatregel'
+    $log = Invoke-Enforcement -Part 'canary-log'
+    Assert-True ($log.Text.Contains('START onbekend deel: canary-log') -and $log.Json.part -eq 'unknown' -and $log.Json.ok) 'de logboeken zijn geen deel meer van dit script (Read-LogPage.ps1 leest ze)'
 }
 
 if ($null -ne $windowsPowerShell) {
@@ -374,10 +251,10 @@ if ($null -ne $windowsPowerShell) {
         return [pscustomobject]@{ ExitCode = $process.ExitCode; Stdout = $stdout; Stderr = $stderr }
     }
 
-    Invoke-ImageTest -Name 'Constrained Language Mode: alle drie de delen draaien met de nepbronnen in een kindproces (Windows PowerShell 5.1) zonder blokkade en geven dezelfde uitvoer als in FullLanguage' -Action {
+    Invoke-ImageTest -Name 'Constrained Language Mode: het deel enforcement draait met de nepbronnen in een kindproces (Windows PowerShell 5.1) zonder blokkade en geeft dezelfde uitvoer als in FullLanguage' -Action {
         $work = New-TestWorkspace
         try {
-            foreach ($part in 'enforcement', 'canary-log', 'first-boot-log') {
+            foreach ($part in 'enforcement') {
                 $full = Invoke-EnforcementChild -Work $work -Part $part -Clm $false -Real $false
                 $clm = Invoke-EnforcementChild -Work $work -Part $part -Clm $true -Real $false
                 Assert-Equal 0 $full.ExitCode "deel $part : het kindproces slaagt in FullLanguage ($($full.Stderr) $($full.Stdout))"
@@ -394,12 +271,12 @@ if ($null -ne $windowsPowerShell) {
         }
     }
 
-    Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1 met de echte standaardbronnen (alleen lezen), in FullLanguage en in Constrained Language Mode: elk deel eindigt met een geldige resultaatregel, ook als de bestanden ontbreken' -Action {
+    Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1 met de echte standaardbronnen (alleen lezen), in FullLanguage en in Constrained Language Mode: het deel eindigt met een geldige resultaatregel, ook als de bestanden ontbreken' -Action {
         $work = New-TestWorkspace
         try {
             foreach ($clmMode in $false, $true) {
                 $mode = $(if ($clmMode) { 'Constrained Language Mode' } else { 'FullLanguage' })
-                foreach ($part in 'enforcement', 'canary-log', 'first-boot-log') {
+                foreach ($part in 'enforcement') {
                     $run = Invoke-EnforcementChild -Work $work -Part $part -Clm $clmMode -Real $true
                     Assert-Equal 0 $run.ExitCode "$mode, deel ${part}: het kindproces slaagt ($($run.Stderr) $($run.Stdout))"
                     Assert-True ($run.Stdout -match "(?m)^START begin $part\r?$") "$mode, deel ${part}: de eerste regel"

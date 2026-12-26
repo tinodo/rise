@@ -274,8 +274,6 @@ function New-StartEvidenceFakeText {
         'applocker' { @('MAP C:\Windows\System32\AppLocker aantal=0') }
         'host' { @('CPU naam=Fake logisch=2 sockets=1') }
         'enforcement' { @('TIJD nu=2026-12-21T20:50:00Z', 'OPSTART tijd=2026-12-21T20:40:00Z', 'STAAT state=blocked', 'STAAT blockedAfterSeconds=61', 'BESTAND naam=enforcement.json map=state grootte=300 tijd=2026-12-21T20:41:10Z') }
-        'canary-log' { @('KANARIELOG regels=1 getoond=1 weggelaten=0 (de nieuwste regels van de laatste 60)', 'L 2026-12-21T20:41:01Z canary n=1 blocked sb=61') }
-        'first-boot-log' { @('EERSTESTARTLOG regels=3 geen regel over AppLocker of het bewijs') }
         default { @('PRESTATIE gelezen: opstarttijden=1 degradaties=0 scm-timeouts=0 (de nieuwste, zonder venster)') }
     }
     $json = switch ($Part) {
@@ -283,11 +281,18 @@ function New-StartEvidenceFakeText {
         'applocker' { '{"ok":true,"part":"applocker","collections":0,"files":0,"limited":false}' }
         'host' { '{"ok":true,"part":"host","cpu":1,"names":0,"limited":false}' }
         'enforcement' { '{"ok":true,"part":"enforcement","fields":2,"files":1,"items":0,"steps":0,"limited":false}' }
-        'canary-log' { '{"ok":true,"part":"canary-log","lines":1,"shown":1,"limited":false}' }
-        'first-boot-log' { '{"ok":true,"part":"first-boot-log","lines":3,"matched":0,"shown":0,"limited":false}' }
         default { '{"ok":true,"part":"boot","boot":1,"degradation":0,"timeouts":0,"limited":false}' }
     }
     return ((@("START begin $Part") + $lines + ('RISE-START ' + $json)) -join "`n")
+}
+
+# De uitvoer van Read-LogPage.ps1 zoals de VM hem geeft voor de twee logboeken van de sectie Opstart en AppLocker (een pagina, alles gelezen).
+function New-LogPageFakeText {
+    param([string] $File)
+    if ($File -eq 'boot-canary.log') {
+        return (@('LOGPAGE begin boot-canary.log', 'L 0 2026-12-21T20:41:01Z canary n=1 blocked sb=61', 'RISE-LOGPAGE {"ok":true,"file":"boot-canary.log","filter":"all","read":true,"total":1,"selected":1,"floor":0,"from":0,"to":1,"count":1,"more":false,"cut":0}') -join "`n")
+    }
+    return (@('LOGPAGE begin first-boot.log', 'LOGPAGE geen regel (het logboek is leeg of geen regel past bij het filter)', 'RISE-LOGPAGE {"ok":true,"file":"first-boot.log","filter":"applocker","read":true,"total":3,"selected":0,"floor":0,"from":0,"to":0,"count":0,"more":false,"cut":0}') -join "`n")
 }
 
 # Een stateful nep van Azure voor een test-VM. De opties staan in $script:VmFake.Options.
@@ -350,6 +355,7 @@ function Set-FakeAz {
         LayersReads = 0
         LayersParts = [System.Collections.Generic.List[string]]::new()
         StartEvidenceParts = [System.Collections.Generic.List[string]]::new()
+        LogPageFiles = [System.Collections.Generic.List[string]]::new()
         ExperimentRuns = [System.Collections.Generic.List[string]]::new()
         MeasurementRuns = 0
         MeasurementChunkReads = 0
@@ -596,6 +602,17 @@ function Invoke-VmFakeCommand {
                     return New-RunCommandAnswer -StdOut $startOption
                 }
                 return New-RunCommandAnswer -StdOut (New-StartEvidenceFakeText -Part $startPart)
+            }
+            if ($text -match '(?m)^# Read-LogPage\.ps1 - ') {
+                # De echte uitvoer van het script is getest in Test-BuildLogPageScript.vm.ps1 en Test-BuildLogPages.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm.
+                $logFile = [regex]::Match($text, "(?m)^\`$RiseLogFile = '([A-Za-z0-9._-]*)'").Groups[1].Value
+                $fake.LogPageFiles.Add($logFile)
+                $startOption = $options.StartEvidence
+                if ($startOption -is [string]) {
+                    if ($startOption -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                    return New-RunCommandAnswer -StdOut $startOption
+                }
+                return New-RunCommandAnswer -StdOut (New-LogPageFakeText -File $logFile)
             }
             if ($text -match '(?m)^# Read-BootTimeline\.ps1 - ') {
                 $fake.LayersReads++
@@ -2009,7 +2026,8 @@ try {
         Assert-True ($text.Contains("Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): 10 van 10 delen gelezen; zie de sectie 'Welke laag deed wat' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
         Assert-Equal 'timeline,timeline,userdata,acceptance,state,events-exe,events-script,events-rules,wdac,defender,acceptance-log' ($script:VmFake.LayersParts -join ',') 'de momentopname na de kanarie, dan de tien delen na de aanvalstest, het logboek als laatste'
         Assert-Equal 1 $script:VmFake.CanaryRuns 'in de auditronde draait de kanarie een keer'
-        Assert-Equal 'scm,applocker,host,boot,enforcement,canary-log,first-boot-log' ($script:VmFake.StartEvidenceParts -join ',') 'de evidentie van de start: zeven delen, een Run Command per deel'
+        Assert-Equal 'scm,applocker,host,boot,enforcement' ($script:VmFake.StartEvidenceParts -join ',') 'de evidentie van de start: vijf delen met een eigen script, een Run Command per deel'
+        Assert-Equal 'boot-canary.log,first-boot.log' ($script:VmFake.LogPageFiles -join ',') 'en de twee logboeken op volle breedte, een pagina per logboek (Read-LogPage.ps1)'
         Assert-True ($null -ne $result.Results[0].StartEvidence -and $result.Results[0].StartEvidence.Ok -and @($result.Results[0].Steps | Where-Object { $_.Name -eq 'opstart-evidentie' }).Count -eq 1) 'de evidentie staat bij de test-VM en is een eigen stap in de duur per stap'
         Assert-True ($text -match 'na-herstart [0-9.]+ min; opstart-evidentie [0-9.]+ min; image-controle [0-9.]+ min') 'de stap opstart-evidentie staat na de probe van na de herstart en voor de controle van het image'
         Assert-True ($text.Contains("Opstart en AppLocker (evidentie, alleen lezen, na de herstart en de probe): 7 van 7 delen gelezen; zie de sectie 'Opstart en AppLocker' hieronder.")) 'de regel van de test-VM wijst naar de sectie'

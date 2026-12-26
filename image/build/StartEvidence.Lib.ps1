@@ -7,8 +7,8 @@ Set-StrictMode -Version Latest
 #   1. Het patroon per VM (Get-StartPattern, geen Run Command: het komt uit wat de test al weet): hoe lang vm-maken duurde en of dat snel of traag was ten opzichte van de referentie (de grens StartFastCreateSeconds is een
 #      leeshulp tussen de twee groepen van eerdere runs, geen meting van een oorzaak), hoe lang de VM-agent erover deed, de eerste Run Command die slaagde en wanneer (seconden na het begin van de uitrol), en uit de
 #      tijdlijn van de VM (BootTimeline.Lib.ps1, Get-LayersStartFact) het eerste 8001 na het begin van de eerste-start-taak en het aantal 8001 tijdens apply-profile, plus de uitkomst van de kanarie.
-#   2. De evidentie van de VM (Invoke-StartEvidenceRead, runcommand\Read-StartEvidence.ps1 en runcommand\Read-EnforcementEvidence.ps1, zeven delen, een Run Command per deel, alleen lezen, in de auditronde na de herstart en
-#      de probe en voor de controle van het image; ze vertraagt de kanarie niet en laat de test nooit mislukken):
+#   2. De evidentie van de VM (Invoke-StartEvidenceRead, runcommand\Read-StartEvidence.ps1, runcommand\Read-EnforcementEvidence.ps1 en runcommand\Read-LogPage.ps1, zeven delen, een Run Command per deel of, voor de logboeken, per pagina, alleen
+#      lezen, in de auditronde na de herstart en de probe en voor de controle van het image; ze vertraagt de kanarie niet en laat de test nooit mislukken):
 #        scm        de meldingen 7036, 7040, 7000, 7009, 7011, 7023, 7024, 7031 en 7034 van de dienstenbeheerder over de dienst Application Identity en het stuurprogramma appid, met hun tijd en de seconden na het opstarten van
 #                   Windows, na het begin van de eerste-start-taak en na apply-profile;
 #        applocker  alleen metadata: de bestanden in C:\Windows\System32\AppLocker (naam, grootte, LastWriteTime, met de seconden na het opstarten en of de tijd voor, tijdens of na apply-profile ligt), per collectie onder
@@ -20,15 +20,22 @@ Set-StrictMode -Version Latest
 #                         stappen van first-boot.json (ook applocker-proof);
 #        canary-log       de laatste regels van logs\boot-canary.log, met de seconden na het opstarten;
 #        first-boot-log   de regels van logs\first-boot.log over AppLocker en stap 4b (het bewijs van de omzetting en de stappen van de herstelladder), met de seconden na het begin van de eerste-start-taak en na apply-profile.
-#      De delen enforcement, canary-log en first-boot-log komen van Read-EnforcementEvidence.ps1, dat geen vaste velden of regels kent: elk veld en elke regel die er is, staat er ook, zodat een ander formaat van
-#      enforcement.json of first-boot.log (een nieuw veld, een andere tekst van het bewijs) niets breekt.
+#      Het deel enforcement komt van Read-EnforcementEvidence.ps1, dat geen vaste velden of regels kent: elk veld en elke regel die er is, staat er ook, zodat een ander formaat van enforcement.json (een nieuw veld) niets
+#      breekt. De delen canary-log en first-boot-log komen van Read-LogPage.ps1 (LogPages.Lib.ps1): de regels op VOLLE breedte (tot 1200 tekens), een Run Command per pagina, van het eind van het logboek naar het begin, in een
+#      codeblok en niet in een tabel (een regel van de tabel stond afgekapt op ongeveer 200 tekens en de VM kortte de regels nog verder in). Het filter voor first-boot.log houdt elke regel over AppLocker, Application Identity,
+#      het bewijs van de omzetting, de herstelladder en de beleidslaag (Srp\Gp, SrpV2, Registry.pol, gpt.ini); een ander formaat van first-boot.log breekt niets.
 # Een deel dat niet te lezen is, staat als NIET gemeten in de sectie en als waarschuwing bij de VM. Zodra de bewaker van de VM opgeeft (de agent antwoordt niet), worden de overige delen overgeslagen.
 
 $script:StartEvidenceScriptName = 'Read-StartEvidence.ps1'
 $script:EnforcementEvidenceScriptName = 'Read-EnforcementEvidence.ps1'
 $script:StartEvidenceParts = @('scm', 'applocker', 'host', 'boot', 'enforcement', 'canary-log', 'first-boot-log')
-# De delen die Read-EnforcementEvidence.ps1 leest; de andere delen komen van Read-StartEvidence.ps1.
-$script:EnforcementEvidenceParts = @('enforcement', 'canary-log', 'first-boot-log')
+# De delen die Read-EnforcementEvidence.ps1 leest; de delen canary-log en first-boot-log gaan via Read-VmLogPages (zie $script:StartEvidenceLogs) en de andere delen komen van Read-StartEvidence.ps1.
+$script:EnforcementEvidenceParts = @('enforcement')
+# De logboeken van de sectie, op volle breedte: het bestand, het filter, het venster (hoeveel regels van het eind), hoeveel pagina's hoogstens (een Run Command van ongeveer een halve minuut elk) en de kop.
+$script:StartEvidenceLogs = @{
+    'canary-log' = @{ File = 'boot-canary.log'; Filter = 'all'; Tail = 60; MaxPages = 3; Label = 'boot-canary.log, de laatste regels' }
+    'first-boot-log' = @{ File = 'first-boot.log'; Filter = 'applocker'; Tail = 300; MaxPages = 6; Label = 'first-boot.log, de regels over AppLocker en stap 4b' }
+}
 $script:StartEvidenceAttempts = 2
 $script:StartEvidenceRetrySeconds = 10
 $script:StartEvidenceTimeoutSeconds = 300
@@ -65,8 +72,6 @@ function Test-StartEvidenceData {
     elseif ($Part -ceq 'host') { $names = @('cpu', 'names') }
     elseif ($Part -ceq 'boot') { $names = @('boot', 'degradation', 'timeouts') }
     elseif ($Part -ceq 'enforcement') { $names = @('fields', 'items', 'files', 'steps') }
-    elseif ($Part -ceq 'canary-log') { $names = @('lines', 'shown') }
-    elseif ($Part -ceq 'first-boot-log') { $names = @('lines', 'matched', 'shown') }
     else { return $false }
     foreach ($name in $names) {
         if (-not (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name $name -Default $null) -Minimum 0)) { return $false }
@@ -106,7 +111,8 @@ function ConvertFrom-StartEvidenceOutput {
     return [pscustomobject]@{ Valid = $valid; Data = $(if ($valid) { $data } else { $null }); Lines = @($body); Truncated = (-not $begin) }
 }
 
-# Het script voor een deel: de drie delen van de kanarie en van het bewijs van de eerste start komen van Read-EnforcementEvidence.ps1, de andere van Read-StartEvidence.ps1.
+# Het script voor een deel: het deel van de kanarie en van het bewijs van de eerste start komt van Read-EnforcementEvidence.ps1, de andere delen van Read-StartEvidence.ps1. De logboeken (canary-log en first-boot-log) hebben
+# geen script van deze bibliotheek: ze gaan via Read-StartEvidenceLogPart.
 function Get-StartEvidenceScriptName {
     [CmdletBinding()]
     param(
@@ -135,6 +141,34 @@ function Get-StartEvidenceScriptText {
     return ($prefix + (Get-LayersScriptText -Name (Get-StartEvidenceScriptName -Part $Part)))
 }
 
+# Een logboek van de sectie lezen op volle breedte (canary-log of first-boot-log): een Run Command per pagina, van het eind naar het begin (LogPages.Lib.ps1). Geeft hetzelfde object als Read-StartEvidencePart, met het resultaat van
+# de lezing in Log; Ok zegt of de VM antwoordde met een geldige pagina (ook als het logboek er niet is: dat staat dan in Log), Skipped of de bewaker van de VM opgaf. Gooit niet.
+function Read-StartEvidenceLogPart {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session,
+
+        [Parameter(Mandatory)]
+        [string] $Part
+    )
+
+    $spec = $script:StartEvidenceLogs[$Part]
+    $state = [pscustomobject]@{ Part = $Part; Attempted = $true; Ok = $false; Skipped = $false; Detail = ''; Data = $null; Lines = @(); Truncated = $false; Log = $null }
+    try {
+        $read = Read-VmLogPages -Session $Session -File ([string] $spec.File) -Filter ([string] $spec.Filter) -Tail ([int] $spec.Tail) -MaxPages ([int] $spec.MaxPages) -Label ([string] $spec.Label)
+        $state.Log = $read
+        $state.Ok = ($read.Ok -eq $true)
+        $state.Skipped = ($read.Skipped -eq $true)
+        if (-not $state.Ok) { $state.Detail = [string] $read.Detail }
+    }
+    catch {
+        $state.Ok = $false
+        $state.Detail = "het lezen brak af: $(Get-ShortText -Text (ConvertTo-SafeText -Text $_.Exception.Message) -MaxLength 300)"
+    }
+    return $state
+}
+
 # Een deel van de VM lezen met Run Command. Geeft altijd een object; Ok zegt of de VM antwoordde met een geldige resultaatregel en Detail waarom niet. Skipped is waar als de bewaker van de VM opgaf (de agent antwoordt niet):
 # dan is er niets aangeroepen. Gooit niet.
 function Read-StartEvidencePart {
@@ -151,6 +185,7 @@ function Read-StartEvidencePart {
     )
 
     $state = [pscustomobject]@{ Part = $Part; Attempted = $true; Ok = $false; Skipped = $false; Detail = ''; Data = $null; Lines = @(); Truncated = $false }
+    if ($script:StartEvidenceLogs.ContainsKey($Part)) { return (Read-StartEvidenceLogPart -Session $Session -Part $Part) }
     try {
         $text = Get-StartEvidenceScriptText -Part $Part -Since $Since
         for ($attempt = 1; $attempt -le $script:StartEvidenceAttempts; $attempt++) {
@@ -550,7 +585,7 @@ function Get-StartEvidenceSectionLine {
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("#### Test-VM $($Result.Index) (gallery $($Result.Gallery), regio $($Result.Region))")
     $lines.Add('')
-    $lines.Add('- Alleen gelezen op de VM (runcommand\Read-StartEvidence.ps1 en runcommand\Read-EnforcementEvidence.ps1: een Run Command per deel, na de herstart en de probe, voor de controle van het image) en op dezelfde VM als de kanarie en de aanvalstest. De pipeline beoordeelt hier niets en stelt geen oorzaak vast: dit is bewijs voor de vraag waarom AppLocker op sommige test-VM''s niet handhaaft en op andere wel. De werkhypothese van de eigenaar (een trage of koude schijf of host laat AppIDSvc het beleid niet oppikken) is NIET gemeten.')
+    $lines.Add('- Alleen gelezen op de VM (runcommand\Read-StartEvidence.ps1, runcommand\Read-EnforcementEvidence.ps1 en, voor de twee logboeken op volle breedte, runcommand\Read-LogPage.ps1: een Run Command per deel, voor de logboeken per pagina, na de herstart en de probe, voor de controle van het image) en op dezelfde VM als de kanarie en de aanvalstest. De pipeline beoordeelt hier niets en stelt geen oorzaak vast: dit is bewijs voor de vraag waarom AppLocker op sommige test-VM''s niet handhaaft en op andere wel. De werkhypothese van de eigenaar (een trage of koude schijf of host laat AppIDSvc het beleid niet oppikken) is NIET gemeten.')
     $lines.Add("- Het patroon van deze VM: $(Get-StartPatternText -Pattern $pattern)$(if ($pattern.FactSource) { " (de 8001 uit de momentopname $($pattern.FactSource))" } else { '' }).")
     $lines.Add("- $(Get-StartEvidenceStatusText -Evidence $evidence).$(if ($evidence.Detail -and -not $evidence.Skipped) { " $($evidence.Detail)" } else { '' })")
     $lines.Add('')
@@ -925,8 +960,8 @@ function Get-StartEvidenceEnforcementSection {
     return @($lines)
 }
 
-# De regels van een logboek (boot-canary.log of first-boot.log) als tabel: de tijd, de seconden na het opstarten (de kanarie) of na het begin van de eerste-start-taak en na apply-profile klaar (de eerste start) en de
-# regel zelf. De kop van het deel (hoeveel regels er waren, hoeveel er staan en hoeveel er wegvielen) staat erboven; de regels staan zoals het logboek ze heeft, gemaskeerd en ingekort.
+# De regels van een logboek (boot-canary.log of first-boot.log) op VOLLE breedte in een codeblok, geen tabel (Read-VmLogPages, LogPages.Lib.ps1): per regel het nummer, de tijd, tussen haakjes de seconden na het opstarten (de kanarie) of na
+# het begin van de eerste-start-taak en na apply-profile klaar (de eerste start) en de tekst zoals het logboek hem heeft, gemaskeerd. De kop zegt hoeveel regels het logboek heeft, hoeveel er na het filter overbleven en hoeveel er staan.
 function Get-StartEvidenceLogSection {
     [CmdletBinding()]
     param(
@@ -942,57 +977,20 @@ function Get-StartEvidenceLogSection {
     )
 
     $canary = ($Kind -ceq 'canary')
-    $title = $(if ($canary) { 'Logboek van de kanarie bij het opstarten (logs\boot-canary.log, de laatste regels)' } else { 'Eerste start: het AppLocker-bewijs (stap 4b) in logs\first-boot.log' })
-    $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add("##### $title")
-    $lines.Add('')
-    if ($null -eq $Part -or (Get-OptionalProperty -InputObject $Part -Name 'Ok' -Default $false) -ne $true) {
+    $title = $(if ($canary) { 'Logboek van de kanarie bij het opstarten (logs\boot-canary.log, de laatste regels, op volle breedte)' } else { 'Eerste start: het AppLocker-bewijs (stap 4b) in logs\first-boot.log, op volle breedte' })
+    $log = Get-OptionalProperty -InputObject $Part -Name 'Log' -Default $null
+    if ($null -eq $Part -or (Get-OptionalProperty -InputObject $Part -Name 'Ok' -Default $false) -ne $true -or $null -eq $log) {
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $lines.Add("##### $title")
+        $lines.Add('')
         $lines.Add((Get-StartEvidenceUnreadLine -Part $Part))
         $lines.Add('')
         return @($lines)
     }
-    $rows = [System.Collections.Generic.List[object]]::new()
-    $notes = [System.Collections.Generic.List[string]]::new()
-    foreach ($line in @($Part.Lines)) {
-        $text = [string] $line
-        if ($text -match '^L (?<t>\S+) (?<x>.*)$') {
-            $rows.Add([pscustomobject]@{ Time = (ConvertTo-LayersUtc -Text $Matches['t']); Text = $Matches['x'] })
-        }
-        elseif ($text -match '^(KANARIELOG|EERSTESTARTLOG) (?<n>.*)$') { $notes.Add($Matches['n']) }
-    }
-    foreach ($note in @($notes)) {
-        $unread = [regex]::Match($note, '^niet gelezen \((?<r>.*)\)$')
-        if ($unread.Success) {
-            $lines.Add("- NIET gelezen: $(ConvertTo-RoundCell $unread.Groups['r'].Value 120). Een image zonder de kanarie bij het opstarten (of een eerste start die nog niet liep) heeft dit logboek niet.")
-        }
-        else { $lines.Add("- $(ConvertTo-RoundCell $note 220).") }
-    }
-    if ($rows.Count -gt 0) {
-        $lines.Add('')
-        if ($canary) {
-            $lines.Add('| Tijd (UTC) | Na opstarten | Regel |')
-            $lines.Add('|---|---|---|')
-        }
-        else {
-            $lines.Add('| Tijd (UTC) | Na begin eerste-start-taak | Na apply-profile klaar | Regel |')
-            $lines.Add('|---|---|---|---|')
-        }
-        $shown = 0
-        foreach ($row in @($rows)) {
-            if ($shown -ge $script:StartEvidenceMaxRows) { break }
-            $shown++
-            $cell = ConvertTo-RoundCell $row.Text 200
-            if ($canary) { $lines.Add("| $(Format-LayersTime -Time $row.Time) | $(if ($null -ne $Reference) { Format-StartOffset -Time $row.Time -Reference $Reference.Boot } else { '-' }) | $cell |") }
-            else { $lines.Add("| $(Format-LayersTime -Time $row.Time) | $(if ($null -ne $Reference) { Format-StartOffset -Time $row.Time -Reference $Reference.Started } else { '-' }) | $(if ($null -ne $Reference) { Format-StartOffset -Time $row.Time -Reference $Reference.Apply } else { '-' }) | $cell |") }
-        }
-        if ($rows.Count -gt $shown) { $lines.Add("| ... | | $(if ($canary) { '' } else { '| ' })nog $($rows.Count - $shown) regels niet getoond |") }
-    }
-    if ((Get-OptionalProperty -InputObject $Part.Data -Name 'limited' -Default $false) -eq $true) {
-        $lines.Add('')
-        $lines.Add('- De uitvoer van dit deel was te lang voor een Run Command: het script heeft regels weggelaten (zie de regel START uitvoer begrensd).')
-    }
-    $lines.Add('')
-    return @($lines)
+    $moments = $(if ($canary) { @(@{ Name = 'opstart'; Time = $(if ($null -ne $Reference) { $Reference.Boot } else { $null }) }) } else {
+            @(@{ Name = 'eerste-start-taak'; Time = $(if ($null -ne $Reference) { $Reference.Started } else { $null }) }, @{ Name = 'apply-profile klaar'; Time = $(if ($null -ne $Reference) { $Reference.Apply } else { $null }) })
+        })
+    return @(Get-LogPageSectionLine -Result $log -Title $title -Reference $moments -Heading '#####')
 }
 
 # De meldingen van de dienstenbeheerder als tabel, met de seconden na het opstarten, na het begin van de eerste-start-taak en na apply-profile.

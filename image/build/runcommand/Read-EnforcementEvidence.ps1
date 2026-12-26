@@ -1,18 +1,15 @@
 # Read-EnforcementEvidence.ps1 - leest op de test-VM, ALLEEN LEZEN, wat de kanarie bij het opstarten en het AppLocker-bewijs van de eerste start zeggen (Run Command, SYSTEM, Windows PowerShell 5.1, alleen ASCII).
 # De pipeline (image/build/StartEvidence.Lib.ps1) draait het in de auditronde na de kanarie, de probe en de herstart en zet de uitkomst in de sectie 'Opstart en AppLocker' van de samenvatting. Aanleiding: op een trage test-VM
-# herstelde de kanarie van het image (RISE Boot Canary) AppLocker pas na een herstelstap, en de pipeline las niet welke stap hielp. Dit script verandert niets op de VM en beoordeelt niets. Drie delen ($RiseStartPart),
-# elk onder ~3600 tekens (Run Command geeft er hoogstens 4096 terug):
+# herstelde de kanarie van het image (RISE Boot Canary) AppLocker pas na een herstelstap, en de pipeline las niet welke stap hielp. Dit script verandert niets op de VM en beoordeelt niets. Een deel ($RiseStartPart),
+# onder ~3600 tekens (Run Command geeft er hoogstens 4096 terug):
 #   enforcement      C:\RISE\state\enforcement.json (de staat van de kanarie): ELK veld (STAAT naam=waarde; de volgorde van het schema eerst, daarna de overige, ook velden die het schema niet kent), een lijst van objecten (de
 #                    ladder met de herstelstappen) als een regel per element (LIJST naam nummer sleutel=waarde ...), de metadata (grootte en LastWriteTime) van enforcement.json, boot-canary.log en first-boot.log, de stappen van
 #                    first-boot.json (naam, status, code en tijd van elke stap, dus ook applocker-proof) en de referentietijden (de start van Windows en de eerste start).
-#   canary-log       de laatste 60 regels van C:\RISE\logs\boot-canary.log (L <tijd> <tekst>; de nieuwste regels die in 3600 tekens passen, het aantal weggelaten oudere regels staat in de kop).
-#   first-boot-log   de regels van C:\RISE\logs\first-boot.log over AppLocker en stap 4b (het bewijs van de omzetting: via, seconden, code en de stappen van de herstelladder), op volgorde van de tijd; een regel is een kandidaat
-#                    als ze over AppLocker, Application Identity, het bewijs of de herstelladder gaat, en bij te veel regels gaan de conclusies en de stappen voor de momentopnamen (de kop zegt hoeveel regels wegvielen).
-# Het script leest geen vaste velden of vaste regels: elk veld en elke regel die erin staat, staat er ook uit, zodat een ander formaat van het bestand of het logboek (een nieuw veld, een andere tekst van het bewijs) niets
-# breekt. De pipeline geeft het script voorvoegsels: $RiseStartPart en $RiseStartSince (niet gebruikt; het voorvoegsel is gelijk aan dat van Read-StartEvidence.ps1). De uitvoer begint met 'START begin <deel>' en eindigt
-# met RISE-START {"ok":true,"part":"<deel>",...} met alleen getallen, codes en true of false. Alles is gemaskeerd en ingekort. Het script gebruikt alleen cmdlets en gewone operators, geen .NET-typen buiten de kern: zo
-# werkt het ook in Constrained Language Mode. Een bron die ontbreekt of niet te lezen is, geeft een regel met de reden; het script breekt nooit af. De tests zetten $RiseStartProviders (een hashtable met scriptblokken
-# per bron) en $RiseStartFirstBoot (het pad van first-boot.json).
+# De logboeken zelf (boot-canary.log en first-boot.log) leest Read-LogPage.ps1, op volle breedte en pagina voor pagina; dit script las ze eerder, maar kortte elke regel in tot ongeveer 170 tot 200 tekens.
+# Het script leest geen vaste velden: elk veld dat erin staat, staat er ook uit, zodat een ander formaat van het bestand (een nieuw veld) niets breekt. De pipeline geeft het script voorvoegsels: $RiseStartPart en
+# $RiseStartSince (niet gebruikt; het voorvoegsel is gelijk aan dat van Read-StartEvidence.ps1). De uitvoer begint met 'START begin <deel>' en eindigt met RISE-START {"ok":true,"part":"<deel>",...} met alleen getallen,
+# codes en true of false. Alles is gemaskeerd en ingekort. Het script gebruikt alleen cmdlets en gewone operators, geen .NET-typen buiten de kern: zo werkt het ook in Constrained Language Mode. Een bron die ontbreekt of niet
+# te lezen is, geeft een regel met de reden; het script breekt nooit af. De tests zetten $RiseStartProviders (een hashtable met scriptblokken per bron) en $RiseStartFirstBoot (het pad van first-boot.json).
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
@@ -174,12 +171,6 @@ $script:Default['FileInfo'] = {
     $item = Get-Item -LiteralPath $Path -ErrorAction Stop
     @{ Length = "$($item.Length)"; Time = $item.LastWriteTimeUtc }
 }
-# De regels van een logboek, een tekst per regel.
-$script:Default['LogLines'] = {
-    param($Path)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'het bestand bestaat niet' }
-    @(Get-Content -LiteralPath $Path -ErrorAction Stop | ForEach-Object { "$_" })
-}
 
 function Get-Data {
     param([string] $Name, [object[]] $Arguments = @())
@@ -334,104 +325,12 @@ function Invoke-EnforcementPart {
     return $stats
 }
 
-# Een regel van een logboek van RISE (<tijd> [NIVEAU] <tekst>) als de uitvoerregel L <tijd> <tekst>: INFO en ATT (een poging) zonder niveau, WARN en ERROR met het niveau voor de tekst; een regel zonder tijd krijgt een streepje.
-function ConvertTo-LogRow {
-    param([string] $Raw, [int] $Max)
-    $m = [regex]::Match($Raw, '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z \[([A-Z]+)\] (.*)$')
-    if ($m.Success) {
-        $text = $m.Groups[3].Value
-        $level = $m.Groups[2].Value
-        if ($level -ne 'INFO' -and $level -ne 'ATT') { $text = '[' + $level + '] ' + $text }
-        return (Get-Excerpt -Text ('L ' + $m.Groups[1].Value + 'Z ' + $text) -Max $Max)
-    }
-    return (Get-Excerpt -Text ('L - ' + $Raw) -Max $Max)
-}
-
-# Deel canary-log: de laatste 60 regels van boot-canary.log; de nieuwste regels die in het budget passen, op volgorde van de tijd.
-function Invoke-CanaryLogPart {
-    $stats = @{ lines = 0; shown = 0 }
-    $read = Get-Data -Name 'LogLines' -Arguments @($canaryLogFile)
-    if (-not $read.Ok) { Add-Line ('KANARIELOG niet gelezen (' + $read.Error + ')'); return $stats }
-    $all = @(Get-ValueList $read.Value | Where-Object { ([string] $_).Trim().Length -gt 0 })
-    $stats.lines = $all.Count
-    if ($all.Count -eq 0) { Add-Line 'KANARIELOG het logboek is leeg'; return $stats }
-    $from = 0
-    if ($all.Count -gt 60) { $from = $all.Count - 60 }
-    $rows = @()
-    for ($i = $from; $i -lt $all.Count; $i++) { $rows = $rows + (ConvertTo-LogRow -Raw ([string] $all[$i]) -Max 170) }
-    $budget = $script:MaxChars - $script:Chars - 200
-    $used = 0
-    $take = 0
-    for ($i = $rows.Count - 1; $i -ge 0; $i--) {
-        $cost = $rows[$i].Length + 1
-        if (($used + $cost) -gt $budget) { break }
-        $used = $used + $cost
-        $take = $take + 1
-    }
-    $stats.shown = $take
-    Add-Line ('KANARIELOG regels=' + $all.Count + ' getoond=' + $take + ' weggelaten=' + ($all.Count - $take) + ' (de nieuwste regels van de laatste 60)')
-    if ($take -gt 0) {
-        foreach ($row in @($rows | Select-Object -Last $take)) { Add-Line $row -Max 170 }
-    }
-    return $stats
-}
-
-# Hoe belangrijk een regel van first-boot.log is voor het bewijs van de omzetting: 1 de conclusies, de stappen en de herstelladder (en het begin en het einde van een poging van de eerste start), 2 de koppen van de
-# momentopnamen, 3 de omgezette bestanden, de service, de gebeurtenissen 8001 en de taak PolicyConverter, 4 al het andere over AppLocker of Application Identity; 0 is een regel die er niet over gaat.
-function Get-LinePriority {
-    param([string] $Text)
-    $about = [regex]::IsMatch($Text, '(?i)applocker|appid|\b4b\b|bewijs|herstelladder|policyconverter|eerste start')
-    if (-not $about) { return 0 }
-    if ([regex]::IsMatch($Text, '(?i)bewijs|herstelladder|geen omzetting|herstelstap|applocker-(proof|conversion|service)|stap (start-service|converter-task|service-restart|gpupdate)|\b4b\b|eerste start')) { return 1 }
-    if ([regex]::IsMatch($Text, '(?i)momentopname')) { return 2 }
-    if ([regex]::IsMatch($Text, '(?i)omgezette bestanden|dienst: appidsvc|8001|policyconverter|exe\.applocker')) { return 3 }
-    return 4
-}
-
-# Deel first-boot-log: de regels over AppLocker en stap 4b uit first-boot.log (op volgorde van de tijd), de belangrijkste eerst als er te veel zijn.
-function Invoke-FirstBootLogPart {
-    $stats = @{ lines = 0; matched = 0; shown = 0 }
-    $read = Get-Data -Name 'LogLines' -Arguments @($firstBootLogFile)
-    if (-not $read.Ok) { Add-Line ('EERSTESTARTLOG niet gelezen (' + $read.Error + ')'); return $stats }
-    $all = @(Get-ValueList $read.Value | Where-Object { ([string] $_).Trim().Length -gt 0 })
-    $stats.lines = $all.Count
-    $candidates = @()
-    for ($i = 0; $i -lt $all.Count; $i++) {
-        $raw = [string] $all[$i]
-        $priority = Get-LinePriority -Text $raw
-        if ($priority -eq 0) { continue }
-        $candidates = $candidates + @{ Index = $i; Priority = $priority; Text = (ConvertTo-LogRow -Raw $raw -Max 200) }
-    }
-    $stats.matched = $candidates.Count
-    if ($candidates.Count -eq 0) { Add-Line ('EERSTESTARTLOG regels=' + $all.Count + ' geen regel over AppLocker of het bewijs'); return $stats }
-    $budget = $script:MaxChars - $script:Chars - 240
-    $used = 0
-    $chosen = @{}
-    foreach ($level in 1, 2, 3, 4) {
-        $atLevel = @($candidates | Where-Object { $_.Priority -eq $level })
-        for ($j = $atLevel.Count - 1; $j -ge 0; $j--) {
-            $cost = $atLevel[$j].Text.Length + 1
-            if (($used + $cost) -gt $budget) { continue }
-            $used = $used + $cost
-            $chosen[[string] $atLevel[$j].Index] = $true
-        }
-    }
-    $stats.shown = $chosen.Count
-    Add-Line ('EERSTESTARTLOG regels=' + $all.Count + ' kandidaten=' + $candidates.Count + ' getoond=' + $chosen.Count + ' weggelaten=' + ($candidates.Count - $chosen.Count) + ' (de conclusies en de stappen eerst)')
-    foreach ($candidate in $candidates) {
-        if ($chosen.ContainsKey([string] $candidate.Index)) { Add-Line $candidate.Text -Max 200 }
-    }
-    return $stats
-}
-
 # --- De uitvoer ---
 
 Add-Line ('START begin ' + $part)
 $stats = @{}
-$known = @('enforcement', 'canary-log', 'first-boot-log')
+$known = @('enforcement')
 if ($part -eq 'enforcement') { $stats = Invoke-EnforcementPart }
-elseif ($part -eq 'canary-log') { $stats = Invoke-CanaryLogPart }
-elseif ($part -eq 'first-boot-log') { $stats = Invoke-FirstBootLogPart }
 else { Add-Line ('START onbekend deel: ' + $part) }
 
 foreach ($line in $script:Lines) { Write-Output $line }
