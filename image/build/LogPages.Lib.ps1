@@ -60,7 +60,7 @@ function ConvertFrom-LogPageOutput {
         }
         if ($line.StartsWith('LOGPAGE begin ', [StringComparison]::Ordinal)) { $begin = $true; continue }
         if ($line.StartsWith('LOGPAGE ', [StringComparison]::Ordinal)) { $notes.Add((ConvertTo-DiagnoseLine -Text $line.Substring(8) -MaxLength 220)); continue }
-        $row = [regex]::Match($line, '^L (?<n>[0-9]+) (?<t>\S+) (?<x>.*)$')
+        $row = [regex]::Match($line, '^L (?<n>[0-9]+) (?<t>\S+)(?: (?<x>.*))?$')
         if ($row.Success) {
             $rows.Add([pscustomobject]@{
                     Index = [int] $row.Groups['n'].Value

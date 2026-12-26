@@ -104,9 +104,11 @@ try {
             'L 5 2026-12-26T00:15:47Z eerste regel'
             $dirty
             'L 7 2026-12-26T00:16:00Z ' + ('z' * 1500)
-            'RISE-LOGPAGE {"ok":true,"file":"first-boot.log","filter":"all","read":true,"total":9,"selected":8,"floor":5,"from":5,"to":8,"count":3,"more":false,"cut":0}') -join "`n"
+            'L 8 2026-12-26T00:16:01Z'
+            'RISE-LOGPAGE {"ok":true,"file":"first-boot.log","filter":"all","read":true,"total":9,"selected":8,"floor":5,"from":5,"to":8,"count":4,"more":false,"cut":0}') -join "`n"
         $parsed = ConvertFrom-LogPageOutput -Text $text
-        Assert-True ($parsed.Valid -and -not $parsed.Refused -and -not $parsed.Truncated -and @($parsed.Rows).Count -eq 3 -and @($parsed.Notes).Count -eq 1) 'een geldige pagina'
+        Assert-True ($parsed.Valid -and -not $parsed.Refused -and -not $parsed.Truncated -and @($parsed.Rows).Count -eq 4 -and @($parsed.Notes).Count -eq 1) 'een geldige pagina'
+        Assert-True ($parsed.Rows[3].Index -eq 8 -and $parsed.Rows[3].Text -eq '') 'een regel met alleen een tijd heeft een lege tekst'
         Assert-True ($parsed.Rows[0].Index -eq 5 -and $parsed.Rows[0].Time -is [datetime] -and $parsed.Rows[0].Time.ToString('HH:mm:ss') -eq '00:15:47' -and $parsed.Rows[0].Text -eq 'eerste regel') 'nummer, tijd en tekst'
         Assert-True ($null -eq $parsed.Rows[1].Time -and $parsed.Rows[1].Text -eq ('regel zonder tijd met ' + $usersRoot + '<user>\x <upn>')) "een regel zonder tijd, gemaskeerd: de map van een gebruiker en een e-mailadres ($($parsed.Rows[1].Text))"
         Assert-True ($parsed.Rows[2].Text.Length -eq 1200 -and $parsed.Rows[2].Text.EndsWith('...')) 'een regel van de pipeline is hoogstens 1200 tekens'
