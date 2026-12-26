@@ -4,7 +4,8 @@
 # onder ~3600 tekens (Run Command geeft er hoogstens 4096 terug):
 #   enforcement      C:\RISE\state\enforcement.json (de staat van de kanarie): ELK veld (STAAT naam=waarde; de volgorde van het schema eerst, daarna de overige, ook velden die het schema niet kent), een lijst van objecten (de
 #                    ladder met de herstelstappen) als een regel per element (LIJST naam nummer sleutel=waarde ...), de metadata (grootte en LastWriteTime) van enforcement.json, boot-canary.log en first-boot.log, de stappen van
-#                    first-boot.json (naam, status, code en tijd van elke stap, dus ook applocker-proof) en de referentietijden (de start van Windows en de eerste start).
+#                    first-boot.json (naam, status, code en tijd van elke stap, dus ook applocker-proof), het bewijs van stap 4b zelf (appLockerProof: BEWIJS4B result, code, via, seconden, sinds, klaar, omgezet, het aantal stappen
+#                    en BEWIJS4B-STAP per herstelstap: stap, ok, na (seconden) en detail; ontbreekt de eigenschap of is ze null, dan zegt BEWIJS4B ontbreekt dat) en de referentietijden (de start van Windows en de eerste start).
 # De logboeken zelf (boot-canary.log en first-boot.log) leest Read-LogPage.ps1, op volle breedte en pagina voor pagina; dit script las ze eerder, maar kortte elke regel in tot ongeveer 170 tot 200 tekens.
 # Het script leest geen vaste velden: elk veld dat erin staat, staat er ook uit, zodat een ander formaat van het bestand (een nieuw veld) niets breekt. De pipeline geeft het script voorvoegsels: $RiseStartPart en
 # $RiseStartSince (niet gebruikt; het voorvoegsel is gelijk aan dat van Read-StartEvidence.ps1). De uitvoer begint met 'START begin <deel>' en eindigt met RISE-START {"ok":true,"part":"<deel>",...} met alleen getallen,
@@ -154,7 +155,18 @@ $script:Default['FirstBootFile'] = {
         $lastTime = (Get-Scalar $step 'time')
         $steps += @{ Name = (Get-Scalar $step 'name'); Status = (Get-Scalar $step 'status'); Code = (Get-Scalar $step 'code'); Time = (Get-Scalar $step 'time') }
     }
-    @{ Started = (Get-Scalar $d 'startedTime'); Finished = (Get-Scalar $d 'finishedTime'); BootTime = (Get-Scalar $d 'bootTime'); Apply = $applyTime; Previous = $previousTime; Steps = $steps }
+    # Het bewijs van stap 4b (appLockerProof): ontbreekt de eigenschap of is ze null, dan is Proof $null (de stap is nog niet gedaan, of het image is van voor deze eigenschap).
+    $proof = $null
+    $proofItems = @($d | Select-Object -ExpandProperty appLockerProof -ErrorAction SilentlyContinue)
+    if ($proofItems.Count -gt 0 -and $null -ne $proofItems[0]) {
+        $one = $proofItems[0]
+        $proofSteps = @()
+        foreach ($s in @($one | Select-Object -ExpandProperty steps -ErrorAction SilentlyContinue)) {
+            $proofSteps += @{ Step = (Get-Scalar $s 'step'); Ok = (Get-Scalar $s 'ok'); After = (Get-Scalar $s 'after'); Detail = (Get-Scalar $s 'detail') }
+        }
+        $proof = @{ Result = (Get-Scalar $one 'result'); Code = (Get-Scalar $one 'code'); Via = (Get-Scalar $one 'via'); Since = (Get-Scalar $one 'since'); Finished = (Get-Scalar $one 'finished'); Converted = (Get-Scalar $one 'convertedTime'); Seconds = (Get-Scalar $one 'seconds'); Steps = $proofSteps }
+    }
+    @{ Started = (Get-Scalar $d 'startedTime'); Finished = (Get-Scalar $d 'finishedTime'); BootTime = (Get-Scalar $d 'bootTime'); Apply = $applyTime; Previous = $previousTime; Steps = $steps; Proof = $proof }
 }
 # De staat van de kanarie: het JSON-object van enforcement.json.
 $script:Default['StateJson'] = {
@@ -312,6 +324,25 @@ function Invoke-EnforcementPart {
     }
 
     if ($null -ne $first) {
+        # Het bewijs van stap 4b eerst: de stappen van de eerste start daarna mogen wegvallen als de uitvoer te lang wordt.
+        $proof = $first['Proof']
+        if ($null -eq $proof) {
+            Add-Line 'BEWIJS4B ontbreekt: first-boot.json heeft geen appLockerProof (de stap is nog niet gedaan, of het image is van voor deze eigenschap)'
+        }
+        else {
+            $proofSteps = @(Get-ValueList $proof['Steps'])
+            Add-Line ('BEWIJS4B result=' + (ConvertTo-Token (Get-Scalar $proof 'Result')) + ' code=' + (ConvertTo-Token (Get-Scalar $proof 'Code')) + ' via=' + (ConvertTo-Token (Get-Scalar $proof 'Via')) + ' seconden=' + (ConvertTo-Number (Get-Scalar $proof 'Seconds')) + ' sinds=' + (ConvertTo-StampField (Get-Scalar $proof 'Since')) + ' klaar=' + (ConvertTo-StampField (Get-Scalar $proof 'Finished')) + ' omgezet=' + (ConvertTo-StampField (Get-Scalar $proof 'Converted')) + ' stappen=' + $proofSteps.Count) -Max 240
+            $shownProof = 0
+            foreach ($proofStep in $proofSteps) {
+                if ($shownProof -ge 6) { break }
+                $shownProof = $shownProof + 1
+                $okText = Get-Scalar $proofStep 'Ok'
+                $okWord = '-'
+                if ($okText -eq 'True') { $okWord = 'ja' } elseif ($okText -eq 'False') { $okWord = 'nee' }
+                Add-Line ('BEWIJS4B-STAP ' + $shownProof + ' stap=' + (ConvertTo-Token (Get-Scalar $proofStep 'Step')) + ' ok=' + $okWord + ' na=' + (ConvertTo-Number (Get-Scalar $proofStep 'After')) + ' detail=' + (Get-Excerpt -Text (Get-Scalar $proofStep 'Detail') -Max 130)) -Max 230
+            }
+            if ($proofSteps.Count -gt $shownProof) { Add-Line ('BEWIJS4B-STAP nog ' + ($proofSteps.Count - $shownProof) + ' stappen niet getoond') }
+        }
         $steps = @(Get-ValueList $first['Steps'])
         $shown = 0
         foreach ($step in $steps) {

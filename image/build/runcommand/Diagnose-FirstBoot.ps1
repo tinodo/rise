@@ -455,12 +455,20 @@ $script:Default['StateFile'] = {
     $problem = ''
     try { $state = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json } catch { $problem = "$($_.Exception.Message)" }
     $steps = @()
+    $proof = $null
     $fields = @{ Result = ''; Failure = ''; Attempts = ''; Pending = '' }
     if ($null -ne $state) {
         $fields = @{ Result = "$($state.result)"; Failure = "$($state.failure)"; Attempts = "$($state.attempts)"; Pending = "$($state.pendingReboot)" }
         foreach ($s in @($state.steps)) { $steps += @{ Name = "$($s.name)"; Status = "$($s.status)"; Code = "$($s.code)"; Time = "$($s.time)" } }
+        # Het bewijs van stap 4b (appLockerProof): $null als de eigenschap er niet is of null is (een image van voor deze eigenschap, of de stap is nog niet gedaan).
+        $p = $state.appLockerProof
+        if ($null -ne $p) {
+            $proofSteps = @()
+            foreach ($ps in @($p.steps)) { $proofSteps += @{ Step = "$($ps.step)"; Ok = "$($ps.ok)"; After = "$($ps.after)"; Detail = "$($ps.detail)" } }
+            $proof = @{ Result = "$($p.result)"; Code = "$($p.code)"; Via = "$($p.via)"; Seconds = "$($p.seconds)"; Since = "$($p.since)"; Finished = "$($p.finished)"; Converted = "$($p.convertedTime)"; Steps = $proofSteps }
+        }
     }
-    @{ Exists = $true; Bytes = [int64] $item.Length; Time = $item.LastWriteTime; Fields = $fields; Steps = $steps; Problem = $problem }
+    @{ Exists = $true; Bytes = [int64] $item.Length; Time = $item.LastWriteTime; Fields = $fields; Steps = $steps; Proof = $proof; Problem = $problem }
 }
 $script:Default['LocalUsers'] = {
     $names = @()
@@ -819,6 +827,15 @@ function Add-StateFileLines {
     $f = $s.Fields
     Add-Line ('STAAT result=' + $f.Result + ' failure=' + $f.Failure + ' attempts=' + $f.Attempts + ' pendingReboot=' + $f.Pending)
     foreach ($step in @($s.Steps | Select-Object -First 10)) { Add-Line ('STAAT stap ' + $step.Name + '=' + $step.Status + ' (' + $step.Code + ') ' + $step.Time) }
+    # Het bewijs van stap 4b: de uitkomst, de tijden en de herstelstappen van de ladder; ontbreekt het veld, dan zegt de regel dat.
+    $proof = $s['Proof']
+    if ($null -eq $proof) {
+        Add-Line 'STAAT appLockerProof: ONTBREEKT in first-boot.json (stap 4b is nog niet gedaan, of het image is van voor deze eigenschap)'
+        return
+    }
+    Add-Line ('STAAT appLockerProof result=' + $proof.Result + ' code=' + $proof.Code + ' via=' + $proof.Via + ' seconds=' + $proof.Seconds + ' since=' + $proof.Since + ' finished=' + $proof.Finished + ' convertedTime=' + $(if ($proof.Converted) { $proof.Converted } else { 'null' }) + ' stappen=' + @($proof.Steps).Count)
+    foreach ($proofStep in @($proof.Steps | Select-Object -First 8)) { Add-Line ('STAAT appLockerProof stap ' + $proofStep.Step + ' ok=' + $proofStep.Ok + ' after=' + $proofStep.After + ' detail=' + $proofStep.Detail) }
+    if (@($proof.Steps).Count -gt 8) { Add-Line ('STAAT appLockerProof nog ' + (@($proof.Steps).Count - 8) + ' stappen niet getoond') }
 }
 
 function Add-BootLines {

@@ -141,6 +141,57 @@ Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1 deel enforcement: de refere
     Assert-True ($calls.Contains('StateJson enforcement.json')) 'de staat komt uit enforcement.json'
 }
 
+Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1 deel enforcement: het bewijs van stap 4b uit first-boot.json (appLockerProof): result, code, via, seconden, tijden en de herstelstappen, voor de stappen van de eerste start; ontbreekt de eigenschap of is ze null, dan zegt een regel dat; ook met het echte bestand' -Action {
+    $steps = @(
+        @{ Step = 'converter-task'; Ok = 'True'; After = '25'; Detail = 'aanzetten ok; starten ok' }
+        @{ Step = 'gpupdate'; Ok = 'True'; After = '70'; Detail = 'gpupdate 0; wachten tot AppIDSvc 140 s draait' }
+        @{ Step = 'service-restart'; Ok = 'False'; After = '225'; Detail = 'NIET uitgevoerd: pid 4812 gelijk' })
+    $first = (New-EnforcementRecord).FirstBoot
+    $first['Proof'] = @{ Result = 'pending-after-restart'; Code = 'applocker-conversion-failed'; Via = 'ladder'; Since = '2026-12-25T23:57:05Z'; Finished = '2026-12-26T00:03:25Z'; Converted = ''; Seconds = '380'; Steps = $steps }
+    $run = Invoke-Enforcement -Part 'enforcement' -RecordInit @{ FirstBoot = $first }
+    foreach ($needle in @(
+            'BEWIJS4B result=pending-after-restart code=applocker-conversion-failed via=ladder seconden=380 sinds=2026-12-25T23:57:05Z klaar=2026-12-26T00:03:25Z omgezet=- stappen=3',
+            'BEWIJS4B-STAP 1 stap=converter-task ok=ja na=25 detail=aanzetten ok; starten ok',
+            'BEWIJS4B-STAP 2 stap=gpupdate ok=ja na=70 detail=gpupdate 0; wachten tot AppIDSvc 140 s draait',
+            'BEWIJS4B-STAP 3 stap=service-restart ok=nee na=225 detail=NIET uitgevoerd: pid 4812 gelijk')) {
+        Assert-True ($run.Text.Contains($needle)) "in de uitvoer: $needle`n$($run.Text)"
+    }
+    Assert-True ($run.Text.IndexOf('BEWIJS4B result=') -lt $run.Text.IndexOf('EERSTESTAP naam=join')) 'het bewijs staat voor de stappen van de eerste start: valt er iets weg, dan zijn dat de stappen'
+    Assert-True ($run.Json.ok -and $run.Json.steps -eq 3 -and -not $run.Json.limited -and $run.Chars -lt 3700 -and @($run.Output | Where-Object { ([string] $_) -cnotmatch '^[\x20-\x7e]*$' }).Count -eq 0) "de resultaatregel, de lengte en alleen ASCII ($($run.Chars) tekens)"
+
+    $many = (New-EnforcementRecord).FirstBoot
+    $many['Proof'] = @{ Result = 'proven'; Code = 'applied'; Via = 'files'; Since = '2026-12-25T23:57:05Z'; Finished = '2026-12-25T23:57:30Z'; Converted = '2026-12-25T23:57:20Z'; Seconds = '25'; Steps = @(1..9 | ForEach-Object { @{ Step = 'gpupdate'; Ok = 'True'; After = [string] $_; Detail = 'x' } }) }
+    $long = Invoke-Enforcement -Part 'enforcement' -RecordInit @{ FirstBoot = $many }
+    Assert-True ($long.Text.Contains('BEWIJS4B result=proven code=applied via=files seconden=25 sinds=2026-12-25T23:57:05Z klaar=2026-12-25T23:57:30Z omgezet=2026-12-25T23:57:20Z stappen=9') -and $long.Text.Contains('BEWIJS4B-STAP 6 ') -and -not $long.Text.Contains('BEWIJS4B-STAP 7 ') -and $long.Text.Contains('BEWIJS4B-STAP nog 3 stappen niet getoond')) "negen stappen: zes getoond, drie geteld`n$($long.Text)"
+
+    $absent = Invoke-Enforcement -Part 'enforcement'
+    Assert-True ($absent.Text.Contains('BEWIJS4B ontbreekt: first-boot.json heeft geen appLockerProof (de stap is nog niet gedaan, of het image is van voor deze eigenschap)') -and -not $absent.Text.Contains('BEWIJS4B result=')) "zonder het bewijs een regel die dat zegt`n$($absent.Text)"
+
+    # Het echte bestand, met de standaardbron FirstBootFile (Windows PowerShell 5.1 leest de tijden als tekst).
+    $work = New-TestWorkspace
+    try {
+        $withProof = '{"startedTime":"2026-12-25T23:55:00Z","finishedTime":"2026-12-25T23:59:20Z","bootTime":"2026-12-25T23:54:00Z","steps":[{"name":"apply-profile","status":"success","code":"applied","time":"2026-12-25T23:57:00Z"}],"appLockerProof":{"result":"proven","code":"repaired-converter-task","via":"ladder","since":"2026-12-25T23:57:05Z","finished":"2026-12-25T23:57:50Z","convertedTime":"2026-12-25T23:57:30Z","seconds":45,"steps":[{"step":"converter-task","ok":true,"after":25,"detail":"aanzetten ok"}]}}'
+        $withNull = '{"startedTime":"2026-12-25T23:55:00Z","steps":[],"appLockerProof":null}'
+        $without = '{"startedTime":"2026-12-25T23:55:00Z","steps":[]}'
+        $cases = @(@{ Name = 'met'; Json = $withProof; Needles = @('BEWIJS4B result=proven code=repaired-converter-task via=ladder seconden=45 sinds=2026-12-25T23:57:05Z klaar=2026-12-25T23:57:50Z omgezet=2026-12-25T23:57:30Z stappen=1', 'BEWIJS4B-STAP 1 stap=converter-task ok=ja na=25 detail=aanzetten ok') }, @{ Name = 'null'; Json = $withNull; Needles = @('BEWIJS4B ontbreekt') }, @{ Name = 'zonder'; Json = $without; Needles = @('BEWIJS4B ontbreekt') })
+        foreach ($case in $cases) {
+            $file = Join-Path $work ('first-boot-' + $case.Name + '.json')
+            [IO.File]::WriteAllText($file, $case.Json, (New-Object System.Text.UTF8Encoding($false)))
+            $Record = New-EnforcementRecord
+            $RiseStartPart = 'enforcement'
+            $RiseStartSince = ''
+            $RiseStartFirstBoot = $file
+            $RiseStartProviders = New-EnforcementProvider
+            $RiseStartProviders.Remove('FirstBootFile')
+            $text = (@(& $enforcementScript) -join "`n")
+            foreach ($needle in $case.Needles) { Assert-True ($text.Contains($needle)) "het echte bestand ($($case.Name)): $needle`n$text" }
+        }
+    }
+    finally {
+        Remove-TestWorkspace -Path $work
+    }
+}
+
 Invoke-ImageTest -Name 'Read-EnforcementEvidence.ps1 deel enforcement: een ander formaat van enforcement.json (een nieuw veld, null, een lege tekst, een lege ladder, een geneste waarde, een lijst van tekst, een lijst van andere objecten) breekt niets: elk veld staat erin' -Action {
     $stateNew = '{"schemaVersion":2,"phase":"boot","state":"blocked","bootTime":"2026-12-26T00:15:00Z","startedTime":"2026-12-26T00:15:47Z","time":"2026-12-26T00:16:00Z","attempts":3,"blockedAfterSeconds":61,"repairedBy":null,"ladder":[],"diagnose":"","filesFresh":true,"proof":{"via":"files","seconds":12,"detail":{"deep":1}},"tags":["a","b"],"freshness":[{"file":"Exe.AppLocker","ageSeconds":12,"verdict":"fresh"},{"file":"Dll.AppLocker","ageSeconds":13,"verdict":"fresh"}],"volgorde":3,"zzz":"laatste"}'
     $run = Invoke-Enforcement -Part 'enforcement' -RecordInit @{ StateText = $stateNew }

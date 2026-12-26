@@ -754,6 +754,7 @@ function ConvertFrom-StartEvidenceEnforcement {
         Lists = [ordered]@{}
         Files = [System.Collections.Generic.List[object]]::new()
         Steps = [System.Collections.Generic.List[object]]::new()
+        Proof = $null
         Notes = [System.Collections.Generic.List[string]]::new()
         Unread = [System.Collections.Generic.List[string]]::new()
     }
@@ -779,6 +780,28 @@ function ConvertFrom-StartEvidenceEnforcement {
             $reason = ''
             if ($text -match 'niet gelezen \((?<r>.*)\)$') { $reason = $Matches['r'] }
             $state.Files.Add([pscustomobject]@{ Name = [string] $fields['naam']; Dir = [string] $fields['map']; Size = [string] $fields['grootte']; Time = (ConvertTo-LayersUtc -Text ([string] $fields['tijd'])); Reason = $reason })
+        }
+        elseif ($text.StartsWith('BEWIJS4B-STAP ', [StringComparison]::Ordinal)) {
+            if ($text -match '^BEWIJS4B-STAP nog ') { $state.Notes.Add($text.Substring(14).Trim()); continue }
+            $fields = ConvertFrom-StartEvidencePairs -Text $text
+            $detail = ''
+            $detailMatch = [regex]::Match($text, ' detail=(?<d>.*)$')
+            if ($detailMatch.Success) { $detail = $detailMatch.Groups['d'].Value.Trim() }
+            if ($null -eq $state.Proof) { $state.Proof = [pscustomobject]@{ Present = $true; Reason = ''; Result = ''; Code = ''; Via = ''; Seconds = ''; Since = $null; Finished = $null; Converted = $null; Steps = [System.Collections.Generic.List[object]]::new(); Count = 0 } }
+            $state.Proof.Steps.Add([pscustomobject]@{ Step = [string] $fields['stap']; Ok = [string] $fields['ok']; After = [string] $fields['na']; Detail = $detail })
+        }
+        elseif ($text.StartsWith('BEWIJS4B ', [StringComparison]::Ordinal)) {
+            if ($text -match '^BEWIJS4B ontbreekt') {
+                $state.Proof = [pscustomobject]@{ Present = $false; Reason = $text.Substring(9).Trim(); Result = ''; Code = ''; Via = ''; Seconds = ''; Since = $null; Finished = $null; Converted = $null; Steps = [System.Collections.Generic.List[object]]::new(); Count = 0 }
+                continue
+            }
+            $fields = ConvertFrom-StartEvidencePairs -Text $text
+            $count = 0
+            if ($fields.Contains('stappen')) { [void] [int]::TryParse([string] $fields['stappen'], [ref] $count) }
+            $previous = $state.Proof
+            $stepList = [System.Collections.Generic.List[object]]::new()
+            if ($null -ne $previous) { $stepList = $previous.Steps }
+            $state.Proof = [pscustomobject]@{ Present = $true; Reason = ''; Result = [string] $fields['result']; Code = [string] $fields['code']; Via = [string] $fields['via']; Seconds = [string] $fields['seconden']; Since = (ConvertTo-LayersUtc -Text ([string] $fields['sinds'])); Finished = (ConvertTo-LayersUtc -Text ([string] $fields['klaar'])); Converted = (ConvertTo-LayersUtc -Text ([string] $fields['omgezet'])); Steps = $stepList; Count = $count }
         }
         elseif ($text.StartsWith('EERSTESTAP ', [StringComparison]::Ordinal)) {
             if ($text -match '^EERSTESTAP nog ') { $state.Notes.Add($text.Substring(11).Trim()); continue }
@@ -938,6 +961,46 @@ function Get-StartEvidenceEnforcementSection {
             $lines.Add("| $(ConvertTo-RoundCell $file.Name 40) | $(ConvertTo-RoundCell $file.Dir 12) | $(ConvertTo-RoundCell $file.Size 12) | $(Format-LayersTime -Time $file.Time) | $(Get-StartOffsetCell -Time $file.Time -Reference $Reference) |")
         }
         $lines.Add('')
+    }
+    $proof = $state.Proof
+    if ($null -eq $proof) {
+        $lines.Add('- Het bewijs van stap 4b (appLockerProof in first-boot.json): NIET gelezen: het script gaf er geen regel over (de uitvoer was begrensd, of het script is van voor deze regel).')
+        $lines.Add('')
+    }
+    elseif (-not $proof.Present) {
+        $lines.Add("- Het bewijs van stap 4b (appLockerProof in first-boot.json): $(ConvertTo-RoundCell $proof.Reason 220). Dan is de stap applocker-proof in de tabel hieronder het enige spoor van stap 4b.")
+        $lines.Add('')
+    }
+    else {
+        $offsetOf = { param($Moment, $Base) if ($Moment -is [datetime] -and $null -ne $Reference -and $null -ne $Base) { Format-StartOffset -Time $Moment -Reference $Base } else { '-' } }
+        $lines.Add('Het bewijs van stap 4b (appLockerProof in first-boot.json): wat de eerste start zag van de omzetting van het beleid door AppLocker en welke herstelstappen ze deed. Volgens het schema (first-boot-state.schema.json) betekent result proven dat de omgezette bestanden er zijn, en pending-after-restart dat de omzetting binnen de ladder niet is gezien: de eerste start slaagt dan toch en de kanarie bij het opstarten en de registratiepoort bewijzen na de herstart dat AppLocker handhaaft.')
+        $lines.Add('')
+        $lines.Add('| Veld | Waarde | Na opstarten | Na begin eerste-start-taak |')
+        $lines.Add('|---|---|---|---|')
+        $lines.Add("| result | $(ConvertTo-RoundCell $proof.Result 40) | - | - |")
+        $lines.Add("| code | $(ConvertTo-RoundCell $proof.Code 60) | - | - |")
+        $lines.Add("| via | $(ConvertTo-RoundCell $proof.Via 30) | - | - |")
+        $lines.Add("| seconds | $(ConvertTo-RoundCell $proof.Seconds 12) | - | - |")
+        $lines.Add("| since | $(Format-LayersTime -Time $proof.Since) | $(& $offsetOf $proof.Since $(if ($null -ne $Reference) { $Reference.Boot } else { $null })) | $(& $offsetOf $proof.Since $(if ($null -ne $Reference) { $Reference.Started } else { $null })) |")
+        $lines.Add("| finished | $(Format-LayersTime -Time $proof.Finished) | $(& $offsetOf $proof.Finished $(if ($null -ne $Reference) { $Reference.Boot } else { $null })) | $(& $offsetOf $proof.Finished $(if ($null -ne $Reference) { $Reference.Started } else { $null })) |")
+        $lines.Add("| convertedTime | $(if ($proof.Converted -is [datetime]) { Format-LayersTime -Time $proof.Converted } else { 'null: geen omgezet bestand gezien' }) | $(& $offsetOf $proof.Converted $(if ($null -ne $Reference) { $Reference.Boot } else { $null })) | $(& $offsetOf $proof.Converted $(if ($null -ne $Reference) { $Reference.Started } else { $null })) |")
+        $lines.Add('')
+        if ($proof.Steps.Count -gt 0) {
+            $lines.Add('De herstelstappen van het bewijs (in de volgorde waarin ze zijn gedaan; na is het aantal seconden sinds het begin van het bewijs; ok nee bij service-restart betekent dat de service niet is herstart):')
+            $lines.Add('')
+            $lines.Add('| Nr | Stap | Gelukt | Na (s) | Detail |')
+            $lines.Add('|---|---|---|---|---|')
+            $proofNumber = 0
+            foreach ($proofStep in @($proof.Steps)) {
+                $proofNumber++
+                $lines.Add("| $proofNumber | $(ConvertTo-RoundCell $proofStep.Step 30) | $(ConvertTo-RoundCell $proofStep.Ok 8) | $(ConvertTo-RoundCell $proofStep.After 8) | $(ConvertTo-RoundCell $proofStep.Detail 170) |")
+            }
+            $lines.Add('')
+        }
+        elseif ($proof.Count -eq 0) {
+            $lines.Add('- Het bewijs had geen herstelstappen: de omgezette bestanden waren er zonder ingreep, of de stap is gestopt voor de ladder begon.')
+            $lines.Add('')
+        }
     }
     if ($state.Steps.Count -gt 0) {
         $lines.Add('De stappen van de eerste start (first-boot.json; de stap applocker-proof is het bewijs van de omzetting, stap 4b):')
