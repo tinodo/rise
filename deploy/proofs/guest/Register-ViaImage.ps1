@@ -11,8 +11,12 @@
 #
 # The registration token arrives as a protected parameter. It is never printed, never logged and never written to a
 # file. The output is a list of facts `rise.<name>=<value>`: the pipeline reads those lines and nothing else.
+#
+# The token parameter has no Parameter(Mandatory) attribute: in run 51910559200 the handler's start of this script with an argument (a protected
+# one and a plain one) was refused ('Cannot dot-source this command because it was defined in a different language mode') while the same
+# text without an argument, and a small script with the same argument, started. Whether that attribute is the cause is what the next run
+# measures; an empty token is checked in the body instead.
 param(
-    [Parameter(Mandatory)]
     [string] $RegistrationToken,
 
     [string] $RiseRoot = 'C:\RISE',
@@ -45,6 +49,12 @@ function Write-Fact {
 
 # The language mode that this Run Command got: FullLanguage, or ConstrainedLanguage under an enforced allow list.
 Write-Fact 'langmode' $ExecutionContext.SessionState.LanguageMode
+
+if (-not $RegistrationToken) {
+    Write-Fact 'regexit' '2'
+    Write-Fact 'error' 'NoRegistrationToken'
+    exit 2
+}
 
 $failed = $false
 try {

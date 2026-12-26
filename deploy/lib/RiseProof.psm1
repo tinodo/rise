@@ -1072,16 +1072,14 @@ function Format-ProofAvdLines {
                 $parts.Add("registratie, $detail")
             }
             foreach ($policy in @(Get-ProofValue -InputObject $item -Name 'ScriptPolicy' -Default @())) {
-                $parts.Add("beleid van PowerShell na de eerste weigering van de registratie, $policy")
+                $parts.Add("beleid van PowerShell, aan het eind van de proef gelezen na een geweigerde registratie, $policy")
             }
             foreach ($control in @(Get-ProofValue -InputObject $item -Name 'RegisterControls' -Default @())) {
-                $parts.Add("controle na de eerste weigering van de registratie, $control")
+                $parts.Add("controle aan het eind van de proef, na een geweigerde registratie, $control")
             }
-            if ([string] (Get-ProofValue -InputObject $item -Name 'TokenVia' -Default 'protected') -eq 'plain') {
-                $parts.Add('het token ging daarna als gewone parameter naar de VM in plaats van als beschermde (een gemeten afwijking van het ontwerp: de Run Command met het token werd na elke poging gewist en het token is aan het eind ingetrokken)')
-            }
-            elseif ([string] (Get-ProofValue -InputObject $item -Name 'TokenVia' -Default 'protected') -eq 'inline') {
-                $parts.Add('het token ging daarna in de tekst van het script naar de VM, zonder parameter (een gemeten afwijking van het ontwerp: de Run Command met het token werd na elke poging gewist en het token is aan het eind ingetrokken)')
+            $tokenVia = [string] (Get-ProofValue -InputObject $item -Name 'TokenVia' -Default 'protected')
+            if ($tokenVia -eq 'inline') {
+                $parts.Add('het token ging in een poging in de tekst van het script naar de VM, zonder parameter, omdat de beschermde parameter geen antwoord van het script gaf (een gemeten afwijking van het ontwerp: de Run Command met het token werd na elke poging gewist, het scriptbestand verwijdert zichzelf als eerste regel en het token is aan het eind ingetrokken)')
             }
             $enforceState = [string] (Get-ProofValue -InputObject $item -Name 'EnforceState' -Default '-')
             if ($enforceState -ne '-') {

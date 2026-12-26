@@ -19,18 +19,18 @@ $script:ExtensionName = 'AADLoginForWindows'
 # 'rise-avd-join', then 'rise-avd-join-b' up to 'rise-avd-join-f'. No name has 'agent' in it: in run 51896765050 the handler started the
 # registration six times, under names with 'agent', and PowerShell refused it every time, while Run Commands under other names started.
 $script:RunCommandNames = @('rise-avd-join') + @('b', 'c', 'd', 'e', 'f' | ForEach-Object { "rise-avd-join-$_" })
-# After the first refusal the script policy of PowerShell is read (rise-avd-policy, before the refused Run Command is deleted: its script
-# file is still there) and five harmless Run Commands say which part of the registration Run Command is refused (the name, the long
-# protected parameter, the text of the script, the mandatory parameter, or protected against plain): see Invoke-ProofAvdRegistrationControls.
+# After a refused registration the script policy of PowerShell is read (rise-avd-policy) and harmless Run Commands say what in the combination
+# of the script text and its argument is refused (see Invoke-ProofAvdRegistrationControls). That happens after the chain: every Run Command
+# costs the VM agent time, and run 51910559200 made about ten of them in front of the restart, after which az vm restart took more than
+# eight minutes.
 $script:PolicyRunCommandName = 'rise-avd-policy'
-$script:ControlNameRunCommand = 'rise-avd-agent-ctl'
-$script:ControlProtectedRunCommand = 'rise-avd-guard'
-$script:ControlBodyRunCommand = 'rise-avd-body'
 $script:ControlBodyProtectedRunCommand = 'rise-avd-bodyp'
-$script:ControlBodyPlainRunCommand = 'rise-avd-bodyu'
-# The made-up value of the protected parameter of the control: as long as a registration token and with the same characters (letters,
-# digits, '-', '_' and '.' between three parts), but no secret.
+$script:ControlBodyShortRunCommand = 'rise-avd-bodys'
+$script:ControlTinyMandatoryRunCommand = 'rise-avd-tinym'
+# The made-up values of the protected parameters of the controls: one as long as a registration token and with the same characters
+# (letters, digits, '-', '_' and '.' between three parts), one short; no secret.
 $script:ControlProtectedValue = ('Zx9Qm3Tp-_' * 30) + '.' + ('Kd4Wn7Vc-_' * 70) + '.' + ('Ab3Zq_' * 60)
+$script:ControlShortValue = 'Zx9Qm3Tp-_' * 4
 $script:FirstRunCommandName = 'rise-avd-first'
 # The wait for the proof of the boot canary after the restart that follows the first start (guest\Wait-AppLockerProof.ps1), under
 # its own name per attempt: 'rise-avd-settle1', 'rise-avd-settle2' ...
@@ -638,7 +638,7 @@ function Restart-ProofAvdVms {
         [string] $SubscriptionId,
 
         [ValidateRange(1, 3600)]
-        [int] $TimeoutSeconds = 480
+        [int] $TimeoutSeconds = 900
     )
 
     # `az vm restart` waits for the restart operation. A plain REST POST answers 202 at once and says
@@ -1147,17 +1147,23 @@ function ConvertTo-ProofAvdInlineScript {
         [string] $Token
     )
 
-    # The registration script with the token as the default of its parameter, for a handler that refuses every parameter of a Run Command
-    # (what the controls can show): the token is then in the text of the script, which is deleted with the Run Command after each attempt.
+    # The registration script with the token as the default of its parameter, for a handler that refuses a Run Command that has an argument
+    # (run 51910559200: the token as a protected parameter gave no answer from the script, the same script with the token in its text
+    # started on every host): the token is then in the text of the script, which is deleted with the Run Command after each attempt.
     # Nothing comes back for a token with an unusual character or a script of another shape: the caller then keeps a parameter.
     if ($Token -notmatch '^[A-Za-z0-9_.~+/=-]{20,4000}$') {
         return $null
     }
-    $match = ([regex] '\[Parameter\(Mandatory\)\]\s*\[string\]\s*\$RegistrationToken\s*,').Match($Script)
-    if (-not $match.Success) {
+    $match = ([regex] '(?:\[Parameter\(Mandatory\)\]\s*)?\[string\]\s*\$RegistrationToken\s*,').Match($Script)
+    $anchor = [regex]::Match($Script, '(?m)^Set-StrictMode -Version Latest[ \t]*\r?$')
+    if (-not $match.Success -or -not $anchor.Success -or $anchor.Index -lt $match.Index) {
         return $null
     }
-    return $Script.Substring(0, $match.Index) + "[string] `$RegistrationToken = '" + $Token + "'," + $Script.Substring($match.Index + $match.Length)
+    # The file that the handler writes from this text holds the token as well: the script removes it first thing (the registration
+    # script is dot-sourced, so $PSCommandPath is that file).
+    $removal = "if (`$PSCommandPath) { Remove-Item -LiteralPath `$PSCommandPath -Force -ErrorAction SilentlyContinue }`n"
+    return $Script.Substring(0, $match.Index) + "[string] `$RegistrationToken = '" + $Token + "'," +
+        $Script.Substring($match.Index + $match.Length, $anchor.Index - ($match.Index + $match.Length)) + $removal + $Script.Substring($anchor.Index)
 }
 
 function Get-ProofAvdScriptPolicy {
@@ -1182,10 +1188,11 @@ function Get-ProofAvdScriptPolicy {
         [double] $BudgetScale = 1
     )
 
-    # The registration Run Command was refused and its script file is still in the Downloads folder of the handler (the Run Command is
-    # deleted after this): what does PowerShell itself say about the language mode of that file, next to the files of Run Commands that
-    # did start, and what did Code Integrity and AppLocker write down about them? One plain Run Command per host
-    # (guest\Get-ScriptPolicy.ps1); the answer is a few lines per host, allow-listed facts only. Never a reason to fail the proof.
+    # The registration Run Command was refused on these hosts (it is deleted by now, and its script file with it): what does PowerShell
+    # itself say about the language mode of the script files that the handler still has, and what did Code Integrity and AppLocker
+    # write down about our scripts? In run 51910559200 (where the policy was read while the file of the refused Run Command was still
+    # there) every file had the verdict Audit, the registration file too. One plain Run Command per host (guest\Get-ScriptPolicy.ps1);
+    # the answer is a few lines per host, allow-listed facts only. Never a reason to fail the proof.
     if ($Hosts.Count -eq 0) {
         return
     }
@@ -1245,38 +1252,38 @@ function Invoke-ProofAvdRegistrationControls {
     )
 
     # The registration Run Command was refused on these hosts: the handler started powershell.exe with -File and PowerShell said that it
-    # cannot dot-source the script because it was defined in a different language mode (run 51896765050). Harmless Run Commands on the
-    # same VMs say which part of the registration Run Command is refused: (1) a name with 'agent' and no parameter, (2) a neutral name
-    # with a long protected parameter (a made-up value shaped like a token), (3) the text of the registration script itself, with the
-    # mandatory parameter taken out and an exit in front of everything else, so that nothing of it runs, (4) that same text with the
-    # mandatory parameter and a protected parameter, and (5) the same with a plain parameter. When (4) is refused and (5) starts, the
-    # host is marked: the registration goes on with a plain parameter (a measured deviation, shown in the summary). Never a reason to
-    # fail the proof.
+    # cannot dot-source the script because it was defined in a different language mode. Run 51910559200 showed that a small script with a
+    # long protected parameter starts, and that the text of the registration script (with [Parameter(Mandatory)]) does not start with an
+    # argument but does without one. This runs after the chain and never in front of the restart (every Run Command costs the VM agent
+    # time), and says what else in that combination is refused, with harmless Run Commands: (1) the text of the registration script
+    # itself, with an exit in front of everything else so that nothing of it runs, and a protected parameter of the length of the token
+    # (a made-up value shaped like a token), (2) that text with a short protected parameter, and (3) a small script with the attribute
+    # [Parameter(Mandatory)] and the long protected parameter. Never a reason to fail the proof.
     if ($Hosts.Count -eq 0) {
         return
     }
     $tinyText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Control-Tiny.ps1'))
-    $length = $script:ControlProtectedValue.Length
+    $longValue = $script:ControlProtectedValue
+    $shortValue = $script:ControlShortValue
     $controls = [System.Collections.Generic.List[object]]::new()
-    $controls.Add(@{ Key = 'agent'; Name = $script:ControlNameRunCommand; Script = $tinyText; Protected = @{}; Plain = @{}; Fact = 'ctl'; Text = "een naam met 'agent', zonder parameter" })
-    $controls.Add(@{ Key = 'protected'; Name = $script:ControlProtectedRunCommand; Script = $tinyText; Protected = @{ Secret = $script:ControlProtectedValue }; Plain = @{}; Fact = 'ctl'
-        Text = "een neutrale naam met een beschermde parameter van $length tekens (een nepwaarde)" })
     $early = "Write-Output 'rise.ctlbody=started'`nif (`$RegistrationToken) { Write-Output ('rise.secretlen=' + `$RegistrationToken.Length) }`nexit 0`n"
     $anchor = [regex]::Match($RegistrationScript, '(?m)^Set-StrictMode -Version Latest[ \t]*\r?$')
     if ($anchor.Success) {
-        $withMandatory = $RegistrationScript.Substring(0, $anchor.Index) + $early + $RegistrationScript.Substring($anchor.Index)
-        $withoutMandatory = ([regex] '\[Parameter\(Mandatory\)\]\s*').Replace($withMandatory, '', 1)
-        $controls.Add(@{ Key = 'body'; Name = $script:ControlBodyRunCommand; Script = $withoutMandatory; Protected = @{}; Plain = @{}; Fact = 'ctlbody'
-            Text = 'de scripttekst van de registratie zonder parameter, waarvan niets wordt uitgevoerd' })
-        $controls.Add(@{ Key = 'bodyprotected'; Name = $script:ControlBodyProtectedRunCommand; Script = $withMandatory; Protected = @{ RegistrationToken = $script:ControlProtectedValue }; Plain = @{}; Fact = 'ctlbody'
-            Text = "de scripttekst van de registratie met een beschermde parameter van $length tekens (een nepwaarde), waarvan niets wordt uitgevoerd" })
-        $controls.Add(@{ Key = 'bodyplain'; Name = $script:ControlBodyPlainRunCommand; Script = $withMandatory; Protected = @{}; Plain = @{ RegistrationToken = $script:ControlProtectedValue }; Fact = 'ctlbody'
-            Text = "dezelfde scripttekst met dezelfde parameter van $length tekens, maar gewoon en niet beschermd" })
+        $withExit = $RegistrationScript.Substring(0, $anchor.Index) + $early + $RegistrationScript.Substring($anchor.Index)
+        $controls.Add(@{ Key = 'longarg'; Name = $script:ControlBodyProtectedRunCommand; Script = $withExit; Protected = @{ RegistrationToken = $longValue }; Fact = 'ctlbody'; Length = $longValue.Length
+            Text = "de scripttekst van de registratie met een beschermde parameter van $($longValue.Length) tekens (een nepwaarde), waarvan niets wordt uitgevoerd" })
+        $controls.Add(@{ Key = 'shortarg'; Name = $script:ControlBodyShortRunCommand; Script = $withExit; Protected = @{ RegistrationToken = $shortValue }; Fact = 'ctlbody'; Length = $shortValue.Length
+            Text = "dezelfde scripttekst met een beschermde parameter van $($shortValue.Length) tekens" })
     }
     else {
         foreach ($item in $Hosts) {
             $item.RegisterControls.Add('de controles met de scripttekst van de registratie zijn niet uitgevoerd: het anker in het script ontbreekt')
         }
+    }
+    $tinyMandatory = ([regex] '\[string\]\s*\$Secret\s*=\s*''''').Replace($tinyText, '[Parameter(Mandatory)] [string] $Secret', 1)
+    if ($tinyMandatory -ne $tinyText) {
+        $controls.Add(@{ Key = 'tinymandatory'; Name = $script:ControlTinyMandatoryRunCommand; Script = $tinyMandatory; Protected = @{ Secret = $longValue }; Fact = 'ctl'; Length = $longValue.Length
+            Text = "een klein script met [Parameter(Mandatory)] en een beschermde parameter van $($longValue.Length) tekens (een nepwaarde)" })
     }
     foreach ($control in $controls) {
         if ([datetime]::UtcNow -ge $DeadlineUtc) {
@@ -1285,17 +1292,13 @@ function Invoke-ProofAvdRegistrationControls {
         $answers = Invoke-ProofAvdGuestCheck `
             -Hosts $Hosts -SubscriptionId $SubscriptionId -ScriptText $control.Script `
             -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
-            -Name $control.Name -ScriptTimeoutSeconds 120 -ProtectedParameters $control.Protected -Parameters $control.Plain
-        $withParameter = ($control.Protected.Count + $control.Plain.Count) -gt 0
+            -Name $control.Name -ScriptTimeoutSeconds 120 -ProtectedParameters $control.Protected
         foreach ($item in $Hosts) {
             $answer = $answers[$item.VmName]
             $facts = $(if ($null -ne $answer) { $answer.Facts } else { @{} })
             if ($null -ne $answer -and $answer.State -eq 'Succeeded' -and $facts.ContainsKey($control.Fact) -and $facts[$control.Fact] -eq 'started') {
                 $mode = $(if ($facts.ContainsKey('langmode')) { ", taalmodus $($facts['langmode'])" } else { '' })
-                $received = $(if ($withParameter) {
-                    if ($facts.ContainsKey('secretlen') -and $facts['secretlen'] -eq [string] $length) { ', de parameter kwam heel aan' } else { ', de parameter kwam NIET heel aan' }
-                }
-                else { '' })
+                $received = $(if ($facts.ContainsKey('secretlen') -and $facts['secretlen'] -eq [string] $control.Length) { ', de parameter kwam heel aan' } else { ', de parameter kwam NIET heel aan' })
                 $item.RegisterControls.Add("$($control.Text): gestart$mode$received")
                 $item.ControlResults[$control.Key] = $true
             }
@@ -1303,20 +1306,6 @@ function Invoke-ProofAvdRegistrationControls {
                 $why = $(if ($null -eq $answer) { 'geen antwoord' } else { "$($answer.State): $($answer.Detail)" })
                 $item.RegisterControls.Add("$($control.Text): niet gestart ($why)")
                 $item.ControlResults[$control.Key] = $false
-            }
-        }
-    }
-    foreach ($item in $Hosts) {
-        $results = $item.ControlResults
-        $started = { param([string] $Key) $results.ContainsKey($Key) -and $results[$Key] }
-        if ($results.ContainsKey('bodyprotected') -and -not $results['bodyprotected']) {
-            if (& $started 'bodyplain') {
-                $item.TokenVia = 'plain'
-                $item.RegisterControls.Add('conclusie: de beschermde parameter wordt geweigerd en dezelfde gewone parameter niet; de registratie gaat verder met een gewone parameter (het token staat dan in de Run Command, die na elke poging wordt gewist)')
-            }
-            elseif (& $started 'body') {
-                $item.TokenVia = 'inline'
-                $item.RegisterControls.Add('conclusie: elke parameter wordt geweigerd en dezelfde tekst zonder parameter niet; de registratie gaat verder met het token in de tekst van het script (het token staat dan in de Run Command, die na elke poging wordt gewist)')
             }
         }
     }
@@ -2659,13 +2648,10 @@ function Invoke-ProofAvd {
                     asyncExecution = $true
                     timeoutInSeconds = 1500
                 }
-                # The token is a protected parameter, unless the controls on this host showed that the handler refuses that: a plain
-                # parameter, or (when it refuses every parameter) the token in the text of the script (TokenVia). The Run Command then
-                # holds the token in plain sight, for the minutes until it is deleted.
-                if ($item.TokenVia -eq 'plain') {
-                    $registerProperties['parameters'] = @(@{ name = 'RegistrationToken'; value = $token })
-                }
-                elseif ($item.TokenVia -eq 'inline') {
+                # The token is a protected parameter. After an attempt that gave no fact the next one carries it in the text of the script
+                # (TokenVia inline), without an argument: the Run Command then holds the token in plain sight, for the minutes until it
+                # is deleted. A plain argument is not used: it was refused like the protected one (run 51910559200).
+                if ($item.TokenVia -eq 'inline') {
                     $inlineScript = ConvertTo-ProofAvdInlineScript -Script $guestScript -Token $token
                     if ($null -eq $inlineScript) {
                         $state.Notes.Add("Bij $($item.ComputerName) kon het token niet in de tekst van het script worden gezet; de registratie gebruikt weer een beschermde parameter.")
@@ -2696,7 +2682,6 @@ function Invoke-ProofAvd {
                     $item.Stage = 'failed'
                 }
             }
-            $kept = [System.Collections.Generic.List[object]]::new()
             [void] (Wait-ProofAvdCondition `
                 -TimeoutMinutes (18 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
                 -Condition {
@@ -2752,6 +2737,11 @@ function Invoke-ProofAvd {
                             }
                             if ($facts.Count -eq 0 -and $registerAttempt -lt $registerNames.Count) {
                                 $item.Stage = 'extension-done'
+                                # A start that gave no fact on the protected parameter: the next attempt carries the token in the text of
+                                # the script, which started on every host in run 51910559200 (a measured deviation, in the summary).
+                                if ($item.TokenVia -eq 'protected') {
+                                    $item.TokenVia = 'inline'
+                                }
                             }
                             else {
                                 $reason = if ($facts.ContainsKey('error')) { $facts['error'] } else { $execution }
@@ -2765,14 +2755,8 @@ function Invoke-ProofAvd {
                                 $item.Stage = 'failed'
                             }
                         }
-                        # The Run Command holds the token: it goes now. Only the first one of a host where the script never ran stays a
-                        # little longer: its script file is read first (Get-ProofAvdScriptPolicy), and the Run Command goes right after that.
-                        if ($registerAttempt -eq 1 -and $item.Stage -eq 'extension-done') {
-                            $kept.Add($item)
-                        }
-                        else {
-                            & $removeRunCommand $item $runName
-                        }
+                        # The Run Command holds the token: it goes now.
+                        & $removeRunCommand $item $runName
                     }
                     return (@($hosts | Where-Object { $_.Stage -eq 'script' }).Count -eq 0)
                 })
@@ -2781,34 +2765,6 @@ function Invoke-ProofAvd {
                 $item.Stage = 'failed'
                 # The script may still be running in the VM: take the Run Command away with its token.
                 & $removeRunCommand $item $runName
-            }
-            # After the first refusal: what does PowerShell say about the script file of the refused Run Command (it is still there),
-            # then that Run Command goes, and harmless Run Commands say which part of it is refused.
-            if ($registerAttempt -eq 1) {
-                $refused = @($kept)
-                if ($refused.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
-                    try {
-                        Get-ProofAvdScriptPolicy `
-                            -Hosts $refused -SubscriptionId $SubscriptionId -ProofDirectory $ProofDirectory `
-                            -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -BudgetScale $BudgetScale
-                    }
-                    catch {
-                        $state.Notes.Add('Het beleid van PowerShell voor de scriptbestanden is niet opgehaald: ' + (Protect-RiseText -Text $_.Exception.Message))
-                    }
-                }
-                foreach ($item in $refused) {
-                    & $removeRunCommand $item $runName
-                }
-                if ($refused.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
-                    try {
-                        Invoke-ProofAvdRegistrationControls `
-                            -Hosts $refused -SubscriptionId $SubscriptionId -ProofDirectory $ProofDirectory -RegistrationScript $guestScript `
-                            -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -BudgetScale $BudgetScale
-                    }
-                    catch {
-                        $state.Notes.Add('De controles na de eerste weigering van de registratie zijn niet gelukt: ' + (Protect-RiseText -Text $_.Exception.Message))
-                    }
-                }
             }
         }
         $state.Phases['agent'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
@@ -3144,6 +3100,27 @@ function Invoke-ProofAvd {
                 }
             }
             $state.Phases['diagnose'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+        }
+
+        # 9b1. A host whose registration gave no fact at least once: what does PowerShell say about the script files that the handler
+        # left, and what in the combination of the script text and its argument is refused? Only now, after the chain and in front of the
+        # log of the handler (so that the starts of these Run Commands show there): every Run Command costs the VM agent time, and run
+        # 51910559200 made about ten of them in front of the restart, after which az vm restart took more than eight minutes.
+        $refusedHosts = @($hosts | Where-Object { $_.RegisterDetails.Count -gt 0 -and -not [string]::IsNullOrEmpty($_.VmId) })
+        if ($refusedHosts.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+            $phaseStart = [datetime]::UtcNow
+            try {
+                Get-ProofAvdScriptPolicy `
+                    -Hosts $refusedHosts -SubscriptionId $SubscriptionId -ProofDirectory $ProofDirectory `
+                    -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -BudgetScale $BudgetScale
+                Invoke-ProofAvdRegistrationControls `
+                    -Hosts $refusedHosts -SubscriptionId $SubscriptionId -ProofDirectory $ProofDirectory -RegistrationScript $guestScript `
+                    -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -BudgetScale $BudgetScale
+            }
+            catch {
+                $state.Notes.Add('De meting na een geweigerde registratie (beleid van PowerShell en controles) is niet gelukt: ' + (Protect-RiseText -Text $_.Exception.Message))
+            }
+            $state.Phases['weigering'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
         }
 
         # 9b2. A Run Command that ended without a single fact never ran its script: what did the Run Command handler in the VM write
