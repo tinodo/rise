@@ -1,7 +1,8 @@
 # Runs inside a RISE image VM, as SYSTEM, through a managed Run Command of proof P-16, on a host where an earlier Run Command ended
 # without a single fact in its output (the script never ran). It reads what the Run Command handler itself wrote down: the files
-# it left (names and sizes), the start of its stdout and stderr files, and the lines of its logs that name one of our Run Commands
-# or an error. It changes nothing and needs no token.
+# it left (names and sizes), the start of its stdout and stderr files, the starts of powershell.exe for a script file (time and
+# script path, never the parameters) and the lines of its logs that name one of our Run Commands or an error. It changes nothing
+# and needs no token.
 #
 # Written to run in Constrained Language Mode: only cmdlets, operators, casts and property reads. Every line it prints is cut
 # to a short ASCII text; the pipeline masks it again and shows nothing of another form.
@@ -11,7 +12,10 @@ param(
     [string] $PackageRoot = 'C:\Packages\Plugins',
 
     [ValidateRange(1, 20)]
-    [int] $MaxLogLines = 12
+    [int] $MaxLogLines = 12,
+
+    [ValidateRange(1, 20)]
+    [int] $MaxStartLines = 6
 )
 
 Set-StrictMode -Version Latest
@@ -48,6 +52,32 @@ foreach ($directory in $directories) {
 foreach ($file in @($outputFiles | Select-Object -First 4)) {
     $first = @(Get-Content -LiteralPath $file.FullName -TotalCount 2 -ErrorAction SilentlyContinue)
     Write-Output ('o ' + (Format-Text $file.Name 12) + ' ' + (Format-Text ($first -join ' | ') 110))
+}
+
+# Did the handler start powershell.exe at all? The classic log of Windows PowerShell has an event 400 for every start of the engine, with
+# the command line of the host application: only what comes before the first .ps1 is printed (the part after it can hold parameters,
+# and a registration token is one). The time is in seconds after the start of Windows.
+$bootedAt = $null
+try {
+    $bootedAt = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime
+}
+catch {
+    $null = $_
+}
+$starts = @(Get-WinEvent -FilterHashtable @{ LogName = 'Windows PowerShell'; Id = 400 } -MaxEvents 60 -ErrorAction SilentlyContinue)
+$shown = 0
+foreach ($start in $starts) {
+    if ($shown -ge $MaxStartLines) {
+        break
+    }
+    if ([string] $start.Message -match 'HostApplication=(?<host>[^\r\n]*?\.ps1)') {
+        $since = ''
+        if ($null -ne $bootedAt) {
+            $since = '+' + [string] [int] (New-TimeSpan -Start $bootedAt -End $start.TimeCreated).TotalSeconds + ' s '
+        }
+        Write-Output ('p ' + $since + (Format-Text $Matches['host'] 130))
+        $shown++
+    }
 }
 
 $wanted = @()
