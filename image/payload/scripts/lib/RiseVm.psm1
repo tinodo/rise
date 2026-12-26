@@ -6060,9 +6060,14 @@ function Get-RiseAppLockerProviders {
     }
     $p['StartServices'] = {
         param($Names)
+        # sc.exe start werkt ook voor een stuurprogramma (zoals applockerfltr), Start-Service niet; 1056 is al gestart.
         $failed = New-Object System.Collections.Generic.List[string]
         foreach ($name in @($Names)) {
-            try { Start-Service -Name ([string] $name) -ErrorAction Stop } catch { [void] $failed.Add([string] $name) }
+            $exit = -1
+            if (([string] $name) -match '\A[A-Za-z0-9_.$-]{1,80}\z') {
+                try { $exit = [int] (Invoke-RiseBoundedProcess -FilePath (Get-RiseNativePath -Relative 'sc.exe') -ArgumentList @('start', [string] $name) -TimeoutSeconds 30).ExitCode } catch { $exit = -1 }
+            }
+            if ($exit -ne 0 -and $exit -ne 1056) { [void] $failed.Add([string] $name) }
         }
         return [string] ($failed.ToArray() -join ',')
     }

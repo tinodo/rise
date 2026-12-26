@@ -626,6 +626,26 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: alles wat gebeurt staat in het logboek
     }
 }
 
+Invoke-ImageTest -Name 'AppLocker-bewijs: New-RiseAppLockerProofRecord maakt het record voor first-boot.json (proven of pending-after-restart) met tijden, begrensde ASCII-tekst en alleen bekende stappen' -Action {
+    $since = [datetime]::SpecifyKind([datetime] '2026-12-25T12:00:00', 'Utc')
+    $proof = [pscustomobject]@{ Ok = $true; Code = 'repaired-gpupdate'; Via = 'bestanden'; Seconds = 104; Time = $since.AddSeconds(100); Steps = @(
+            [pscustomobject]@{ Step = 'converter-task'; Ok = $true; Detail = 'aanzetten ok; starten ok'; After = 25.6 },
+            [pscustomobject]@{ Step = 'gpupdate'; Ok = $true; Detail = ('x' * 400); After = 100.2 },
+            [pscustomobject]@{ Step = 'herstart-de-vm'; Ok = $true; Detail = 'x'; After = 1 }) }
+    $record = New-RiseAppLockerProofRecord -Proof $proof -Since $since -Finished $since.AddSeconds(104)
+    Assert-Equal 'proven' $record.result 'een bewijs is proven'
+    Assert-Equal 'repaired-gpupdate|bestanden' ($record.code + '|' + $record.via) 'code en via'
+    Assert-Equal '2026-12-25T12:00:00Z|2026-12-25T12:01:44Z|2026-12-25T12:01:40Z' ($record.since + '|' + $record.finished + '|' + $record.convertedTime) 'de tijden: begin, einde en het moment van het laatste bestand'
+    Assert-Equal 104 $record.seconds 'de duur'
+    Assert-Equal 'converter-task,gpupdate' (@($record.steps | ForEach-Object { $_.step }) -join ',') 'een stap die het script niet kent (de herstart van de VM) valt weg'
+    Assert-Equal 26 $record.steps[0].after 'de tijd van een stap in hele seconden'
+    Assert-True ($record.steps[1].detail.Length -le 160 -and $record.steps[1].detail -cmatch '\A[\x20-\x7e]*\z') 'het detail is ASCII en hoogstens 160 tekens'
+
+    $pending = New-RiseAppLockerProofRecord -Proof ([pscustomobject]@{ Ok = $false; Code = 'Geen Code'; Via = ''; Seconds = 5000 }) -Since $since -Finished $since.AddSeconds(5000)
+    Assert-Equal 'pending-after-restart|applocker-proof-error' ($pending.result + '|' + $pending.code) 'zonder bewijs en met een ongeldige code: pending-after-restart en applocker-proof-error'
+    Assert-True ($null -eq $pending.convertedTime -and $pending.seconds -eq 3600 -and @($pending.steps).Count -eq 0) 'geen tijd van omzetting, de duur begrensd op 3600 en geen stappen'
+}
+
 Invoke-ImageTest -Name 'Kanarie bij het opstarten: de staat (New-RiseEnforcementState en Write-RiseEnforcementState) volgt het schema, bevat geen geheim en wordt beschermd' -Action {
     $workspace = New-RuntimeWorkspace
     $previousRoot = Get-RiseRoot
