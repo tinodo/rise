@@ -14,8 +14,9 @@
 #                                        toegestane lijst en in manifest.json met pad, SHA-256 en versie; register-host.ps1 controleert ze daartegen voor msiexec
 # Uitvoer: C:\RISE\policy\ (zie image/build/vm/README.md voor de boom en de vorm van manifest.json).
 # -Root en -BuildRoot verleggen de twee mappen, -ShellDirectory de map van de shell, -LibPath de modules van de
-# runtime. -Compiler, -Scanner, -FolderScanner en -LogResizer zijn haken voor tests: ze vervangen ConvertFrom-CIPolicy, de scan van
-# ConfigCI, de scan van de map Windows (Get-RiseWritableWindowsFolders) en het zetten van de grootte van het logboek van Code Integrity (wevtutil).
+# runtime. -Compiler, -Scanner, -FolderScanner, -LogResizer en -PlatformPathChecker zijn haken voor tests: ze vervangen ConvertFrom-CIPolicy, de scan van
+# ConfigCI, de scan van de map Windows (Get-RiseWritableWindowsFolders), het zetten van de grootte van het logboek van Code Integrity (wevtutil) en de controle van de schrijfrechten op de
+# platformpaden (Test-RisePlatformPaths, stap 4b).
 #
 # Modus van applicatiecontrole: appControl.mode van de configuratie geldt voor de verbodsbasis en de toegestane lijst samen;
 # appControl.denyBase en appControl.allowList overschrijven hem per beleid (zodat de eerste gehandhaafde bouw alleen de verbodsbasis
@@ -35,7 +36,8 @@ param(
     [scriptblock] $Compiler,
     [scriptblock] $Scanner,
     [scriptblock] $FolderScanner,
-    [scriptblock] $LogResizer
+    [scriptblock] $LogResizer,
+    [scriptblock] $PlatformPathChecker
 )
 
 $ErrorActionPreference = 'Stop'
@@ -449,6 +451,38 @@ function Invoke-BuildPolicy {
     if ($unresolved.Count -gt 0) {
         if (-not $allowAudit) { throw ('platform-signers-unresolved: een gehandhaafd beleid weigert zolang platform-signers.json onopgeloste onderdelen heeft: ' + ($unresolved -join ', ') + '. Bouw eerst een auditversie (appControl.mode audit, of appControl.allowList audit met alleen de verbodsbasis gehandhaafd) en vul het bestand (proef 2).') }
         Write-Line ('- WAARSCHUWING: platformonderdelen zonder vastgestelde ondertekenaar (alleen toegestaan zolang de toegestane lijst in audit staat): ' + ($unresolved -join ', '))
+    }
+
+    # 4b. De pad-regels van de platformonderdelen (veld paths van platform-signers.json). Een pad-regel vertrouwt elk bestand op dat pad, dus alleen beheerders mogen erin schrijven
+    # (Learn: App Control weigert de regel anders zelf ook). Een gehandhaafde toegestane lijst weigert een schrijfrecht voor een niet-beheerder en een controle die niet kon worden afgerond.
+    # In een auditversie is het een waarschuwing: er wordt dan niets vertrouwd, en de bouw moet de meting van de auditronde nog kunnen leveren. Alleen lezen, dus ook in het plan.
+    $platformPaths = @(Get-RiseAppControlPlatformPaths -Path (Join-Path $sourceRoot 'appcontrol\platform-signers.json'))
+    if ($platformPaths.Count -eq 0) {
+        Write-Line '- platformpaden: platform-signers.json heeft geen pad-regels (veld paths); er is niets te controleren.'
+    }
+    else {
+        if ($null -ne $PlatformPathChecker) { $pathCheck = & $PlatformPathChecker $platformPaths }
+        else { $pathCheck = Test-RisePlatformPaths -Paths $platformPaths }
+        $pathProblems = New-Object System.Collections.Generic.List[string]
+        $pathIncomplete = New-Object System.Collections.Generic.List[string]
+        foreach ($pathEntry in @($pathCheck.Entries)) {
+            $entryProblems = @($pathEntry.Violations)
+            Write-Line ('- platformpad ' + $pathEntry.Id + ' ' + $pathEntry.Pattern + ': ' + $pathEntry.Folders + ' map(pen) en ' + $pathEntry.Files + ' bestand(en) gecontroleerd, ' + $entryProblems.Count + ' probleem/problemen' + $(if (-not $pathEntry.Complete) { ', ONVOLLEDIG' } else { '' }))
+            foreach ($problem in @($entryProblems | Select-Object -First 8)) { Write-Line ('    ' + $problem) }
+            if ($entryProblems.Count -gt 8) { Write-Line ('    ... en ' + ($entryProblems.Count - 8) + ' meer') }
+            foreach ($note in @($pathEntry.Warnings)) { Write-Line ('    waarschuwing: ' + $note) }
+            foreach ($problem in $entryProblems) { [void] $pathProblems.Add($pathEntry.Id + ': ' + $problem) }
+            if (-not $pathEntry.Complete) { [void] $pathIncomplete.Add($pathEntry.Id) }
+        }
+        if ($pathProblems.Count -gt 0) {
+            $sample = (@($pathProblems | Select-Object -First 3)) -join '; '
+            if (-not $allowAudit) { throw ('platform-path-writable: een gehandhaafde toegestane lijst vertrouwt paden waarin een niet-beheerder kan schrijven (' + $pathProblems.Count + '): ' + $sample + '. Herstel de rechten in het image of haal het pad uit platform-signers.json.') }
+            Write-Line ('- WAARSCHUWING: ' + $pathProblems.Count + ' schrijfrecht(en) voor niet-beheerders op platformpaden (alleen toegestaan zolang de toegestane lijst in audit staat; een gehandhaafde bouw weigert dit): ' + $sample)
+        }
+        if ($pathIncomplete.Count -gt 0) {
+            if (-not $allowAudit) { throw ('platform-paths-incomplete: de controle van de platformpaden kon niet worden afgerond voor ' + ($pathIncomplete -join ', ') + ' (een map was niet te lezen of er waren te veel mappen); een gehandhaafde bouw weigert dat.') }
+            Write-Line ('- WAARSCHUWING: de controle van de platformpaden is onvolledig voor ' + ($pathIncomplete -join ', '))
+        }
     }
 
     $outputs = New-Object System.Collections.Generic.List[string]
