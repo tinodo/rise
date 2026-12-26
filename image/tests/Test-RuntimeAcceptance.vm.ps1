@@ -15,7 +15,7 @@ $providerNames = @('CreateUser', 'UserSid', 'UserExists', 'UserProfile', 'Remove
     'LaunchProcess', 'StopProcess', 'CloseProcess', 'ProcessInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'RemoveFile', 'PrepareFile', 'Events',
     'Connections', 'RegistryKeyExists', 'RemoveRegistryKey', 'ServiceExists', 'RemoveService', 'FirewallState', 'EdgeUrlPolicy', 'ReadText',
     'AppLockerPolicy', 'AppLockerEval', 'ProfileApps', 'ProfileAccessibility', 'AppControlModes', 'BootTime', 'ApplyTime', 'ServiceStatus', 'AclText', 'PlantFile',
-    'BuildMarker', 'FirstBootResult', 'LeftoverCleanup', 'StateWriter', 'Repair',
+    'BuildMarker', 'FirstBootResult', 'LeftoverCleanup', 'StateWriter', 'Repair', 'AppLockerArtifacts',
     'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
 
 # Het effectieve AppLocker-beleid van de nepwereld: een beleid met een regel (de inhoud doet er niet toe; de statische controle is ook een nep).
@@ -392,6 +392,17 @@ function New-AcceptanceProviders {
         $ok = $true
         if ($w.Scenario.ContainsKey('repairFails') -and (@($w.Scenario['repairFails']) -contains $Step)) { $ok = $false }
         return [pscustomobject]@{ Step = $Step; Ok = $ok; Detail = ('nep ' + $Step) }
+    }.GetNewClosure()
+    # De omgezette bestanden van AppLocker ten opzichte van het zetten van het beleid (Test-RiseAppLockerArtifactsFresh): scenario artifacts kiest de staat (fresh is de standaard, verder stale, missing of unknown), artifactsThrow laat de
+    # provider falen. Elke aanroep staat in World.Calls als AppLockerArtifacts.
+    $p['AppLockerArtifacts'] = {
+        [void] $w.Calls.Add('AppLockerArtifacts')
+        if ($w.Scenario.ContainsKey('artifactsThrow')) { throw 'state niet te lezen' }
+        $state = 'fresh'
+        if ($w.Scenario.ContainsKey('artifacts')) { $state = [string] $w.Scenario['artifacts'] }
+        $since = $null
+        if ($state -cne 'unknown') { $since = $w.BootTime.AddSeconds(-600) }
+        return [pscustomobject]@{ State = $state; Since = $since; Missing = [string[]] @(); Stale = [string[]] @(); Time = $null; Detail = ('nep ' + $state) }
     }.GetNewClosure()
     # De uitvoer van icacls voor een map (alleen lezen): een gewone Windows-map met schrijfrecht voor gebruikers; scenario aclThrows laat de provider falen, aclText kiest de tekst.
     $p['AclText'] = { param($Path)
@@ -1911,6 +1922,94 @@ Invoke-ImageTest -Name 'acceptance -Canary -RecordState zonder blokkade: zonder 
         Assert-Equal 0 $world.Users.Count 'de gebruiker is weg'
     }
     finally { Remove-AcceptanceWorld -World $world }
+}
+
+Invoke-ImageTest -Name 'acceptance -Canary -RecordState -Ladder: zijn de omgezette bestanden van AppLocker er niet of te oud, dan een enkele poging en meteen de ladder; anders het venster van MaxMinutes minuten' -Action {
+    $alwaysRuns = @{ Result = [int64] 42; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false }
+    # Verse bestanden: het venster van 4 minuten blijft (elke 20 seconden een poging), daarna de ladder.
+    $world = New-AcceptanceWorld -Scenario @{ artifacts = 'fresh'; blockAfterRepair = 'converter-task' }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 4 -IntervalSeconds 20
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'blocked' $final['state'] 'blocked na de ladder'
+        Assert-Equal 'converter-task' $final['repairedBy'] 'de eerste stap herstelde het'
+        Assert-True ($final['attempts'] -ge 12) ('met verse bestanden het hele venster van 4 minuten: ' + $final['attempts'] + ' pogingen')
+        Assert-True ($final['ladder'][0]['after'] -ge 240) ('de eerste stap pas na het venster: ' + $final['ladder'][0]['after'] + ' seconden')
+        Assert-Equal 1 @($world.Calls | Where-Object { $_ -ceq 'AppLockerArtifacts' }).Count 'de bestanden zijn een keer bekeken'
+        $logText = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\boot-canary.log'))
+        Assert-True ($logText -match 'omgezette bestanden van AppLocker: fresh \(nep fresh\)') 'het logboek noemt de staat'
+        Assert-True ($logText -match 'geen blokkade na 4 minuten; de herstelladder: converter-task' -and $logText -notmatch 'meteen de herstelladder') 'de gewone tekst van de ladder'
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+
+    # Ontbrekende of oude bestanden: een enkele poging, dan meteen de ladder; de blokkade komt na de eerste stap.
+    foreach ($state in 'stale', 'missing') {
+        $world = New-AcceptanceWorld -Scenario @{ artifacts = $state; blockAfterRepair = 'converter-task' }
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 4 -IntervalSeconds 20
+            $final = $world.States[$world.States.Count - 1]
+            Assert-Equal 'blocked' $final['state'] ($state + ': blocked')
+            Assert-Equal 'converter-task' $final['repairedBy'] ($state + ': de eerste stap herstelde het')
+            Assert-True ($final['attempts'] -le 3) ($state + ': een enkele poging voor de ladder en een of twee erna: ' + $final['attempts'])
+            Assert-True ($final['ladder'][0]['after'] -lt 60) ($state + ': de eerste stap meteen: ' + $final['ladder'][0]['after'] + ' seconden na het begin')
+            Assert-True ($final['blockedAfterSeconds'] -lt 240 + 60) ($state + ': de blokkade ruim voor het einde van het gewone venster (sinds de opstart, die 240 seconden voor het begin lag): ' + $final['blockedAfterSeconds'])
+            $json = [string] $result.Lines[0]
+            Assert-True (Test-RiseCanaryResult -Json $json) ($state + ': het resultaat blijft geldig')
+            Assert-Equal 0 @(Test-JsonAgainstSchema -Json ($final | ConvertTo-Json -Depth 6 -Compress) -SchemaFile 'enforcement-state.schema.json').Count ($state + ': de staat volgt het schema')
+            $logText = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\boot-canary.log'))
+            Assert-True ($logText -match ('omgezette bestanden van AppLocker: ' + $state + ' \(nep ' + $state + '\); vergeleken met 2026-')) ($state + ': het logboek noemt de staat en het moment waarmee is vergeleken')
+            Assert-True ($logText -match 'geen blokkade bij de eerste poging en de omgezette bestanden van AppLocker zijn niet nieuw; meteen de herstelladder \(geen venster van 4 minuten\): converter-task, service-restart, gpupdate') ($state + ': het logboek zegt waarom de ladder meteen begint')
+            Assert-True ($world.Users.Count -eq 0) ($state + ': de gebruiker is weg')
+        }
+        finally { Remove-AcceptanceWorld -World $world }
+    }
+
+    # Is de eerste poging al geblokkeerd (de bestanden waren niet nodig), dan is er geen ladder en geen herstel.
+    $world = New-AcceptanceWorld -Scenario @{ artifacts = 'stale'; canaryBlockAfter = 0 }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        [void] (Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 4 -IntervalSeconds 20)
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'blocked' $final['state'] 'blocked bij de eerste poging'
+        Assert-True ($final['attempts'] -eq 1 -and $null -eq $final['repairedBy'] -and @($final['ladder']).Count -eq 0) 'een poging, geen herstel'
+        Assert-Equal 0 @($world.Calls | Where-Object { $_ -like 'Repair *' }).Count 'geen herstelstap'
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+
+    # Een gestopte service: start-service eerst. Helpt niets, dan is de uitkomst never, na de hele ladder.
+    $world = New-AcceptanceWorld -Scenario @{ artifacts = 'missing'; 'cmd' = $alwaysRuns; serviceStatus = 'Stopped' }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        [void] (Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 4 -IntervalSeconds 20)
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'never' $final['state'] 'never: niets hielp'
+        Assert-Equal 'start-service,converter-task,service-restart,gpupdate' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'start-service eerst, dan de ladder'
+        Assert-True ($final['ladder'][0]['after'] -lt 60) 'de ladder begint meteen'
+        Assert-True ($null -eq $final['repairedBy']) 'niets herstelde het'
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+
+    # Niet te lezen (unknown, of een provider die faalt) en zonder -Ladder: het venster blijft zoals het was.
+    foreach ($case in @(
+            @{ Name = 'unknown'; Scenario = @{ artifacts = 'unknown'; blockAfterRepair = 'converter-task' }; Ladder = $true; Asked = 1 },
+            @{ Name = 'de provider faalt'; Scenario = @{ artifactsThrow = $true; blockAfterRepair = 'converter-task' }; Ladder = $true; Asked = 1 },
+            @{ Name = 'stale zonder -Ladder'; Scenario = @{ artifacts = 'stale'; canaryBlockAfter = 40 }; Ladder = $false; Asked = 0 })) {
+        $world = New-AcceptanceWorld -Scenario $case.Scenario
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            if ($case.Ladder) { [void] (Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 4 -IntervalSeconds 20) }
+            else { [void] (Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -MaxMinutes 4 -IntervalSeconds 20) }
+            $final = $world.States[$world.States.Count - 1]
+            Assert-True ($final['attempts'] -ge 12) ($case.Name + ': het hele venster van 4 minuten: ' + $final['attempts'] + ' pogingen')
+            Assert-Equal $case.Asked @($world.Calls | Where-Object { $_ -ceq 'AppLockerArtifacts' }).Count ($case.Name + ': aantal keren dat de bestanden zijn bekeken')
+            $logText = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\boot-canary.log'))
+            Assert-True ($logText -notmatch 'meteen de herstelladder') ($case.Name + ': geen directe ladder')
+            if ($case.Name -ceq 'de provider faalt') { Assert-True ($logText -match 'de omgezette bestanden van AppLocker zijn niet te lezen: state niet te lezen' -and $logText -match 'omgezette bestanden van AppLocker: unknown') 'de fout staat in het logboek en de staat is unknown' }
+        }
+        finally { Remove-AcceptanceWorld -World $world }
+    }
 }
 
 Invoke-ImageTest -Name 'acceptance -Canary -RecordState: een fout bij het schrijven van de staat of het opruimen van resten stopt de kanarie niet, en een launcher die niet bruikbaar is geeft de staat error' -Action {

@@ -5830,6 +5830,15 @@ function ConvertTo-RiseRegistryMap {
 # De stappen heten zoals in de herstelladder van de pipeline (CanaryLadder.Lib.ps1): de dienst herstarten, gpupdate, de herstart (door de engine of de pipeline, niet door dit script).
 $script:RiseAppLockerLadder = @('converter-task', 'service-restart', 'gpupdate')
 
+# Het bewijs dat het beleid is omgezet zijn de omgezette bestanden, niet een melding. [GEMETEN door de pipeline op de test-VM van de bouw van 2026.12.6 (run 51851496336, 25 december 2026, een trage VM): een 8001 om +29 s na het
+# einde van apply-profile en een om +124 s na de herstart gaven geen omzetting; alle vijf de bestanden in System32\AppLocker (Exe 30396 B, Dll 72, Appx 852, Msi 746, Script 726) kregen pas op +409 s dezelfde wijzigingstijd en de eerste
+# blokkade kwam 5 seconden later.] Het beleid van RISE (Get-RiseAppLockerXml) zet de collecties Appx, Exe, Msi en Script aan; Dll staat op NotConfigured en telt niet mee. De omzetting is pas klaar als al die bestanden er zijn
+# en niet ouder zijn dan het begin van de stap.
+$script:RiseAppLockerCompiledFiles = @('Appx.AppLocker', 'Exe.AppLocker', 'Msi.AppLocker', 'Script.AppLocker')
+# apply-profile.ps1 schrijft de vingerafdruk van het beleid (state\applocker.sha256) direct na Set-AppLockerPolicy en het teruglezen. [AFGELEID] In een snelle VM zet AppIDSvc binnen ongeveer een seconde om, dus de bestanden kunnen
+# een paar seconden ouder zijn dan dat bestand: wie het moment van zetten uit dat bestand haalt (Get-RiseAppLockerSetSince), trekt deze speling af. NIET GEMETEN op een Azure-VM.
+$script:RiseAppLockerSetSlackSeconds = 60
+
 # Alle haken die deze functies kennen, met de echte uitvoering als standaard. Een test of een aanroeper vervangt ze (Overrides). Elke haak mag een fout gooien: de aanroeper vangt die af.
 function Get-RiseAppLockerProviders {
     [CmdletBinding()]
@@ -5892,6 +5901,12 @@ function Get-RiseAppLockerProviders {
             }
         }
         return , @($found.ToArray())
+    }
+    # Het moment waarop apply-profile.ps1 het beleid zette: de wijzigingstijd van state\applocker.sha256 (UTC), of $null zonder dat bestand.
+    $p['PolicyTime'] = {
+        $path = Get-RisePath -Name AppLockerHashFile
+        if (Test-Path -LiteralPath $path -PathType Leaf) { return (Get-Item -LiteralPath $path -Force -ErrorAction Stop).LastWriteTimeUtc }
+        return $null
     }
     # De taak PolicyConverter (appidpolicyconverter.exe): staat, laatste run en resultaat.
     $p['ConverterTask'] = {
@@ -6042,8 +6057,85 @@ function Wait-RiseAppIdStatus {
     }
 }
 
-# Is het beleid omgezet sinds Since? Bewijs: een 8001 van AppLocker (EXE and DLL) of een Exe.AppLocker die nieuwer is dan Since (twee seconden speling voor de klok). Converted, Via ('8001', 'Exe.AppLocker' of ''), Time,
-# het aantal 8001 en 8000 en de tijd van Exe.AppLocker. Een haak die niet antwoordt telt als geen bewijs (Notes zegt waarom).
+# Zijn de omgezette bestanden van AppLocker (Appx, Exe, Msi en Script, zie $script:RiseAppLockerCompiledFiles) er en niet ouder dan Since (twee seconden speling voor de klok)? State: fresh (alle vier), missing (er ontbreekt er een; Missing
+# noemt ze), stale (ze zijn er allemaal, maar een is ouder dan Since; Stale noemt ze) of unreadable (de haak antwoordt niet; Notes zegt waarom). Time is de laatste wijzigingstijd van de vier, alleen bij fresh. Alleen lezen.
+function Get-RiseAppLockerCompiledState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][datetime] $Since, [hashtable] $Providers)
+    $p = Get-RiseAppLockerProviders -Overrides $Providers
+    $from = $Since.AddSeconds(-2)
+    $files = Invoke-RiseGuardedCall -Action $p['CompiledFiles']
+    if (-not $files.Ok) {
+        return [pscustomobject]@{ State = 'unreadable'; Fresh = $false; Missing = [string[]] @(); Stale = [string[]] @(); Time = $null; Notes = ('bestanden: ' + $files.Error) }
+    }
+    $times = @{}
+    foreach ($file in @($files.Value | Where-Object { $null -ne $_ })) {
+        $times[([string] (Get-RisePropertyValue $file 'Name')).ToLowerInvariant()] = [datetime] (Get-RisePropertyValue $file 'Time')
+    }
+    $missing = New-Object System.Collections.Generic.List[string]
+    $stale = New-Object System.Collections.Generic.List[string]
+    $latest = $null
+    foreach ($name in $script:RiseAppLockerCompiledFiles) {
+        $key = $name.ToLowerInvariant()
+        if (-not $times.ContainsKey($key)) { [void] $missing.Add($name); continue }
+        $time = [datetime] $times[$key]
+        if ($time -lt $from) { [void] $stale.Add($name); continue }
+        if ($null -eq $latest -or $time -gt $latest) { $latest = $time }
+    }
+    $state = 'fresh'
+    if ($missing.Count -gt 0) { $state = 'missing' }
+    elseif ($stale.Count -gt 0) { $state = 'stale' }
+    return [pscustomobject]@{ State = $state; Fresh = ($state -ceq 'fresh'); Missing = [string[]] $missing.ToArray(); Stale = [string[]] $stale.ToArray(); Time = $(if ($state -ceq 'fresh') { $latest } else { $null }); Notes = '' }
+}
+
+# De uitkomst van Get-RiseAppLockerCompiledState als korte tekst voor het logboek.
+function Format-RiseAppLockerCompiledState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Compiled)
+    switch ([string] (Get-RisePropertyValue $Compiled 'State')) {
+        'fresh' { return 'alle omgezette bestanden zijn nieuw' }
+        'unreadable' { return ('niet te lezen (' + [string] (Get-RisePropertyValue $Compiled 'Notes') + ')') }
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    $missing = @(Get-RisePropertyValue $Compiled 'Missing')
+    $stale = @(Get-RisePropertyValue $Compiled 'Stale')
+    if ($missing.Count -gt 0) { [void] $parts.Add('ontbreekt: ' + ($missing -join ', ')) }
+    if ($stale.Count -gt 0) { [void] $parts.Add('ouder dan het begin: ' + ($stale -join ', ')) }
+    return ($parts -join '; ')
+}
+
+# Het moment waarop het beleid is gezet, min de speling van $script:RiseAppLockerSetSlackSeconds: de vroegste tijd waarop de omzetting van dit beleid kan zijn gebeurd. Het komt uit de wijzigingstijd van state\applocker.sha256
+# (haak PolicyTime). $null als dat moment onbekend is: geen bestand, of de haak antwoordt niet.
+function Get-RiseAppLockerSetSince {
+    [CmdletBinding()]
+    param([hashtable] $Providers)
+    $p = Get-RiseAppLockerProviders -Overrides $Providers
+    $read = Invoke-RiseGuardedCall -Action $p['PolicyTime']
+    if (-not $read.Ok -or $null -eq $read.Value) { return $null }
+    $time = ConvertTo-RiseUtcTime $read.Value
+    if ($null -eq $time) { return $null }
+    return ([datetime] $time).AddSeconds(-1 * $script:RiseAppLockerSetSlackSeconds)
+}
+
+# Staan de omgezette bestanden er nog en zijn ze van na het zetten van het beleid (bijvoorbeeld na een herstart)? State: fresh (ja), stale of missing (nee: de omzetting is niet gebeurd of niet af, en de kanarie gaat dan meteen de
+# ladder in), unknown (het moment van zetten of de bestanden zijn niet te lezen: er is niets te zeggen en de kanarie doet wat ze deed). Since is het moment waarmee is vergeleken; Detail is korte tekst voor het logboek. Alleen lezen.
+function Test-RiseAppLockerArtifactsFresh {
+    [CmdletBinding()]
+    param([hashtable] $Providers)
+    $p = Get-RiseAppLockerProviders -Overrides $Providers
+    $since = Get-RiseAppLockerSetSince -Providers $p
+    if ($null -eq $since) {
+        return [pscustomobject]@{ State = 'unknown'; Since = $null; Missing = [string[]] @(); Stale = [string[]] @(); Time = $null; Detail = 'het moment waarop het beleid is gezet is niet te lezen (state\applocker.sha256)' }
+    }
+    $compiled = Get-RiseAppLockerCompiledState -Since $since -Providers $p
+    $state = [string] $compiled.State
+    if ($state -ceq 'unreadable') { $state = 'unknown' }
+    return [pscustomobject]@{ State = $state; Since = $since; Missing = $compiled.Missing; Stale = $compiled.Stale; Time = $compiled.Time; Detail = (Format-RiseAppLockerCompiledState -Compiled $compiled) }
+}
+
+# Is het beleid omgezet sinds Since? Bewijs: de omgezette bestanden (Get-RiseAppLockerCompiledState: Appx, Exe, Msi en Script) zijn er allemaal en geen ervan is ouder dan Since. Een melding 8001 is GEEN bewijs: de bouw van 2026.12.6
+# logde er twee zonder dat een bestand veranderde. Converted, Via ('bestanden' of ''), Time (de laatste wijzigingstijd van de vier), Compiled (de uitkomst van Get-RiseAppLockerCompiledState), het aantal 8001 en 8000 sinds Since
+# (alleen om te melden) en Notes (een haak die niet antwoordt, telt als geen bewijs; Notes zegt waarom).
 function Test-RiseAppLockerConverted {
     [CmdletBinding()]
     param([Parameter(Mandatory)][datetime] $Since, [hashtable] $Providers)
@@ -6059,20 +6151,11 @@ function Test-RiseAppLockerConverted {
         $failed = @($events | Where-Object { [int] (Get-RisePropertyValue $_ 'Id') -eq 8000 }).Count
     }
     else { [void] $notes.Add('events: ' + $read.Error) }
-    $exeTime = $null
-    $files = Invoke-RiseGuardedCall -Action $p['CompiledFiles']
-    if ($files.Ok) {
-        foreach ($file in @($files.Value | Where-Object { $null -ne $_ })) {
-            if ([string] (Get-RisePropertyValue $file 'Name') -ceq 'Exe.AppLocker') { $exeTime = [datetime] (Get-RisePropertyValue $file 'Time') }
-        }
-    }
-    else { [void] $notes.Add('bestanden: ' + $files.Error) }
-    $converted = $false
+    $compiled = Get-RiseAppLockerCompiledState -Since $Since -Providers $p
+    if ($compiled.Notes) { [void] $notes.Add([string] $compiled.Notes) }
     $via = ''
-    $time = $null
-    if ($applied.Count -gt 0) { $converted = $true; $via = '8001'; $time = $applied[0] }
-    elseif ($null -ne $exeTime -and $exeTime -ge $from) { $converted = $true; $via = 'Exe.AppLocker'; $time = $exeTime }
-    return [pscustomobject]@{ Converted = $converted; Via = $via; Time = $time; Applied = $applied.Count; Failed = $failed; ExeTime = $exeTime; Notes = ($notes -join '; ') }
+    if ($compiled.Fresh) { $via = 'bestanden' }
+    return [pscustomobject]@{ Converted = [bool] $compiled.Fresh; Via = $via; Time = $compiled.Time; Applied = $applied.Count; Failed = $failed; Compiled = $compiled; Notes = ($notes -join '; ') }
 }
 
 # Een momentopname van alles wat te zien is over de omzetting, als regels ASCII (alleen lezen; nooit de inhoud van een regel van het beleid): de service en haar proces, de stuurprogramma's, de meldingen
@@ -6100,13 +6183,14 @@ function Get-RiseAppLockerSnapshot {
     if ($events.Ok) {
         $applied = @($events.Value | Where-Object { $null -ne $_ -and [int] (Get-RisePropertyValue $_ 'Id') -eq 8001 } | ForEach-Object { Format-RiseRelativeTime -Time (Get-RisePropertyValue $_ 'Time') -Base $Since })
         $failedEvents = @($events.Value | Where-Object { $null -ne $_ -and [int] (Get-RisePropertyValue $_ 'Id') -eq 8000 } | ForEach-Object { Format-RiseRelativeTime -Time (Get-RisePropertyValue $_ 'Time') -Base $Since })
-        [void] $lines.Add('  AppLocker 8001 (omgezet): ' + $(if ($applied.Count -gt 0) { $applied -join ', ' } else { 'geen' }) + '; 8000 (niet omgezet): ' + $(if ($failedEvents.Count -gt 0) { $failedEvents -join ', ' } else { 'geen' }))
+        [void] $lines.Add('  AppLocker 8001 (melding, telt niet als bewijs): ' + $(if ($applied.Count -gt 0) { $applied -join ', ' } else { 'geen' }) + '; 8000 (niet omgezet): ' + $(if ($failedEvents.Count -gt 0) { $failedEvents -join ', ' } else { 'geen' }))
     }
     else { [void] $lines.Add('  AppLocker 8000 en 8001: niet te lezen (' + $events.Error + ')') }
     $files = Invoke-RiseGuardedCall -Action $p['CompiledFiles']
     if ($files.Ok) {
         $items = @($files.Value | Where-Object { $null -ne $_ } | ForEach-Object { [string] (Get-RisePropertyValue $_ 'Name') + ' ' + [string] (Get-RisePropertyValue $_ 'Length') + ' B ' + (Format-RiseRelativeTime -Time (Get-RisePropertyValue $_ 'Time') -Base $Since) })
         [void] $lines.Add('  omgezette bestanden: ' + $(if ($items.Count -gt 0) { $items -join ' ; ' } else { 'geen' }))
+        [void] $lines.Add('  bewijs (de bestanden Appx, Exe, Msi en Script nieuwer dan het begin): ' + (Format-RiseAppLockerCompiledState -Compiled (Get-RiseAppLockerCompiledState -Since $Since -Providers $p)))
     }
     else { [void] $lines.Add('  omgezette bestanden: niet te lezen (' + $files.Error + ')') }
     $task = Invoke-RiseGuardedCall -Action $p['ConverterTask']
@@ -6200,8 +6284,9 @@ function Wait-RiseAppLockerConversion {
     }
 }
 
-# Het bewijs van de eerste start dat AppIDSvc het beleid heeft omgezet (een NIEUWE 8001, of een nieuwe Exe.AppLocker, sinds Since), met de herstelladder als dat uitblijft. Volgorde: de service starten als ze niet
-# draait (start-service), InitialWaitSeconds wachten op de omzetting, en dan per stap van Ladder (standaard converter-task, service-restart, gpupdate): de stap doen, een momentopname, StepWaitSeconds wachten.
+# Het bewijs van de eerste start dat AppIDSvc het beleid heeft omgezet (de omgezette bestanden Appx, Exe, Msi en Script in System32\AppLocker zijn er allemaal en niet ouder dan Since; een 8001 telt NIET), met de herstelladder
+# als dat uitblijft. Volgorde: de service starten als ze niet draait (start-service), InitialWaitSeconds wachten op de omzetting, en dan per stap van Ladder (standaard converter-task, service-restart, gpupdate): de stap doen,
+# een momentopname, StepWaitSeconds wachten.
 # De eerste stap na welke de omzetting er is, bepaalt de uitkomst: Code applied (zonder herstel) of repaired-<stap>. Blijft ze uit: applocker-conversion-failed (de service draait wel) of applocker-service-failed (ze draait
 # niet). Zonder -Apply verandert niets: een enkele controle (Code applied of applocker-not-applied). Alles wat gebeurt, staat in het logboek (Write-RiseLog) met tijden ten opzichte van Since; Steps heeft per stap Step, Ok,
 # Detail en After (seconden sinds het begin). Het gooit nooit een fout.
@@ -6258,6 +6343,7 @@ function Invoke-RiseAppLockerProof {
         if (@($steps.ToArray() | Where-Object { $_.Step -ceq 'start-service' }).Count -gt 0) { $code = 'repaired-start-service' }
         return (& $finish $true $code $conversion)
     }
+    & $log ('applocker: geen omgezette bestanden die nieuw genoeg zijn (' + (Format-RiseAppLockerCompiledState -Compiled $conversion.Compiled) + '); 8001 gezien sinds het begin: ' + $conversion.Applied + ' (een melding bewijst de omzetting niet)') 'WARN'
     & $log ('applocker: geen omzetting na ' + $InitialWaitSeconds + ' seconden; de herstelladder: ' + ($Ladder -join ', ')) 'WARN'
     foreach ($stepName in $Ladder) {
         $record = Invoke-RiseAppLockerRepairStep -Step $stepName -Providers $p -Apply

@@ -230,8 +230,22 @@ function Invoke-ApplyProfile {
         if (-not $fingerprint) { throw 'applocker-fingerprint-invalid' }
         Add-Line ('- AppLocker: ' + @($apps).Count + ' programma''s van het profiel (met kindprocessen) en de RISE-shell; vingerafdruk ' + $fingerprint.Substring(0, 12))
         if ($Apply) {
-            Write-StateText -Path (Get-RisePath -Name AppLockerHashFile) -Text $fingerprint
-            Write-RiseLog -Message 'vingerafdruk van het AppLocker-beleid vastgelegd'
+            # De wijzigingstijd van dit bestand is het moment waarop dit beleid voor het eerst is gezet: first-boot.ps1 en de kanarie leggen er de omgezette bestanden van AppLocker langs (Get-RiseAppLockerSetSince). Een omzetting van
+            # een gelijk gebleven beleid schrijft de bestanden niet opnieuw: [GEMETEN op de runner (Windows Server 2025), run 51873055290] na het herstarten van de service met de taak PolicyConverter erachter liep de taak (resultaat 0) en
+            # logde AppLocker drie keer 8001, maar bleven alle vijf de bestanden staan met de wijzigingstijd van de eerste omzetting. Dit bestand blijft daarom bij een tweede keer toepassen van hetzelfde beleid staan, zodat de omzetting
+            # van de eerste keer bewijs blijft (na een herstart, bij een tweede poging van de eerste start).
+            $hashPath = Get-RisePath -Name AppLockerHashFile
+            $previousFingerprint = ''
+            if (Test-Path -LiteralPath $hashPath -PathType Leaf) {
+                try { $previousFingerprint = ([System.IO.File]::ReadAllText($hashPath)).Trim() } catch { $previousFingerprint = '' }
+            }
+            if ($previousFingerprint -cne $fingerprint) {
+                Write-StateText -Path $hashPath -Text $fingerprint
+                Write-RiseLog -Message 'vingerafdruk van het AppLocker-beleid vastgelegd'
+            }
+            else {
+                Write-RiseLog -Message 'vingerafdruk van het AppLocker-beleid is ongewijzigd; het bestand blijft zoals het was'
+            }
         }
 
         $step = 'policy'
