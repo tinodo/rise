@@ -73,7 +73,6 @@ function Reset-AvdFake {
             RegisterRefusals = @{}
             RefuseControls = @()
             RefuseProtected = @()
-            RefuseParameters = @()
             HandlerLogOutput = $null
             RecoverAfterVm = @()
             EventsFail = @()
@@ -690,7 +689,7 @@ function global:az {
                 } } }
                 return
             }
-            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/(?<control>rise-avd-agent-ctl|rise-avd-guard|rise-avd-bodyp|rise-avd-bodyu|rise-avd-body|rise-avd-policy)$') {
+            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/(?<control>rise-avd-bodyp|rise-avd-bodys|rise-avd-tinym|rise-avd-policy)$') {
                 $vm = $Matches['vm']
                 $control = $Matches['control']
                 $item = Get-AvdFakeVm -Name $vm
@@ -720,8 +719,7 @@ function global:az {
                 if ($null -ne $stored -and $null -ne $stored.PSObject.Properties['parameters']) {
                     $plainList = @($stored.parameters)
                 }
-                if ($control -in @($fake.Scenario.RefuseControls) -or ($vm -in @($fake.Scenario.RefuseProtected) -and $protectedList.Count -gt 0) -or
-                    ($vm -in @($fake.Scenario.RefuseParameters) -and ($protectedList.Count + $plainList.Count) -gt 0)) {
+                if ($control -in @($fake.Scenario.RefuseControls) -or ($vm -in @($fake.Scenario.RefuseProtected) -and $protectedList.Count -gt 0)) {
                     & $send @{ properties = @{ instanceView = @{
                         executionState = 'Failed'; exitCode = 1; output = ''
                         error = "Script_${control}_0.ps1 : Cannot dot-source this command because it was defined in a different language mode."
@@ -736,7 +734,7 @@ function global:az {
                         "rise.langmode=FullLanguage`nrise.syspol=None`nrise.selfpol=None`nrise.tinypol=None`nrise.files=3`nrise.spa=policy-9120-None`nrise.spb=join-8123-Enforce`nrise.spc=settle1-6104-None`n" +
                         "rise.cia=0`nrise.cib=0`nrise.cic=2`nrise.ala=0`nrise.alb=0`nrise.alc=0`nrise.ald=0`nrise.evnames=join.2`n"
                     }
-                    { $_ -in @('rise-avd-body', 'rise-avd-bodyp', 'rise-avd-bodyu') } { "rise.ctlbody=started`n$lengthFact" }
+                    { $_ -in @('rise-avd-bodyp', 'rise-avd-bodys') } { "rise.ctlbody=started`n$lengthFact" }
                     default { "rise.ctl=started`nrise.langmode=FullLanguage`n$lengthFact" }
                 }
                 & $send @{ properties = @{ instanceView = @{ executionState = 'Succeeded'; exitCode = 0; output = $output } } }
@@ -769,9 +767,7 @@ function global:az {
                 }
                 if ($vm -in @($fake.Scenario.RegisterFailsAlways) -or ($vm -in @($fake.Scenario.RegisterFailsFirst) -and $attemptIndex -le 1) -or
                     ($fake.Scenario.RegisterRefusals.ContainsKey($vm) -and $attemptIndex -le $fake.Scenario.RegisterRefusals[$vm]) -or
-                    ($vm -in @($fake.Scenario.RefuseProtected) -and $null -ne $item.AgentBody -and $null -ne $item.AgentBody.PSObject.Properties['protectedParameters']) -or
-                    ($vm -in @($fake.Scenario.RefuseParameters) -and $null -ne $item.AgentBody -and
-                        ($null -ne $item.AgentBody.PSObject.Properties['protectedParameters'] -or $null -ne $item.AgentBody.PSObject.Properties['parameters']))) {
+                    ($vm -in @($fake.Scenario.RefuseProtected) -and $null -ne $item.AgentBody -and $null -ne $item.AgentBody.PSObject.Properties['protectedParameters'])) {
                     # The handler starts the script with -File and PowerShell refuses it: no fact at all, and a message on the error
                     # stream that holds the token and a mail address (the proof must mask both).
                     $errorText = "Script_rise-avd-join_0.ps1 : Cannot dot-source this command because it was defined in a different language mode. Value $script:Token for " + ('ops' + '@' + 'example.test')
@@ -2639,43 +2635,54 @@ Invoke-RiseTest -Name 'AVD: een registratie die zonder enkel feit eindigt wordt 
     Assert-Equal 1 @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-join-c' -and $_.Method -eq 'put' }).Count 'en de derde ook'
     Assert-True -Condition (@($state.Notes | Where-Object { $_ -eq "Bij $($retried.ComputerName) gaf de registratie 2 keer geen antwoord van het script; poging 3 slaagde." }).Count -eq 1) -Message 'er is een melding'
     Assert-True -Condition ($retried.HandlerLogWanted -and $null -ne $retried.HandlerLog) -Message 'en het logboek van de handler is gelezen'
-    # After the first refusal the script policy of PowerShell is read (while the script file of the refused Run Command is still there) and
-    # five harmless Run Commands say which part of the registration Run Command is refused: only on the host that was refused, once, and
-    # nothing of it holds the token.
-    Assert-Equal 6 @($fake.Events | Where-Object { $_ -like 'control-put:*:riseproof-03' }).Count 'de leesopdracht en vijf controles op de host die werd geweigerd'
+    # The registration starts with the token as a protected parameter; after an attempt that gave no fact the next ones carry it in the text
+    # of the script, without an argument (a measured deviation: that is what started on every host in run 51910559200).
+    Assert-True -Condition ($retried.TokenVia -eq 'inline') -Message 'na een poging zonder antwoord van het script gaat het token in de tekst van het script'
+    $attempt1 = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-join' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
+    Assert-True -Condition ($attempt1.properties.protectedParameters[0].name -eq 'RegistrationToken' -and $attempt1.properties.protectedParameters[0].value -eq $script:Token -and $null -eq $attempt1.properties.PSObject.Properties['parameters'] -and
+        [string] $attempt1.properties.source.script -notmatch [regex]::Escape($script:Token)) `
+        -Message 'de eerste poging draagt het token als beschermde parameter en niet in de tekst'
+    foreach ($suffix in @('b', 'c')) {
+        $later = @($fake.Bodies | Where-Object { $_.Path -like "*/riseproof-03/runCommands/rise-avd-join-$suffix" -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
+        $laterScript = [string] $later.properties.source.script
+        Assert-True -Condition ($null -eq $later.properties.PSObject.Properties['parameters'] -and $null -eq $later.properties.PSObject.Properties['protectedParameters'] -and
+            $laterScript.Contains("[string] `$RegistrationToken = '$script:Token',") -and $laterScript.Contains('Remove-Item -LiteralPath $PSCommandPath') -and
+            $laterScript.IndexOf('Remove-Item -LiteralPath $PSCommandPath') -lt $laterScript.IndexOf('Set-StrictMode -Version Latest')) `
+            -Message "poging $suffix heeft geen argument, het token als standaardwaarde en haalt zijn eigen scriptbestand als eerste weg"
+    }
+    Assert-True -Condition (@($state.Hosts | Where-Object { $_.VmName -ne 'riseproof-03' -and $_.TokenVia -ne 'protected' }).Count -eq 0) -Message 'een host die geen weigering kreeg, houdt de beschermde parameter'
+    # After the chain (not in front of the restart: every Run Command costs the VM agent time) the script policy of PowerShell is read on
+    # the host that was refused and three harmless Run Commands say what in the combination of script text and argument is refused:
+    # only on that host, once, and nothing of it holds the token.
+    Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'control-put:*:riseproof-03' }).Count 'de leesopdracht en drie controles op de host die werd geweigerd'
     Assert-Equal 0 @($fake.Events | Where-Object { $_ -like 'control-put:*' -and $_ -notlike '*:riseproof-03' }).Count 'en geen op de andere hosts'
-    Assert-Sequence -Commands @($fake.Events) -ExpectedInOrder @('rc-put:riseproof-03', 'control-put:rise-avd-policy:riseproof-03', 'rc-delete:riseproof-03', 'control-put:rise-avd-agent-ctl:riseproof-03', 'control-put:rise-avd-guard:riseproof-03', 'control-put:rise-avd-body:riseproof-03', 'control-put:rise-avd-bodyp:riseproof-03', 'control-put:rise-avd-bodyu:riseproof-03', 'rc-put:riseproof-03') `
-        -Message 'het beleid wordt gelezen voordat het geweigerde Run Command wordt gewist, de controles komen daarna en voor de tweede poging'
+    Assert-Sequence -Commands @($fake.Events) -ExpectedInOrder @('rc-put:riseproof-03', 'rc-put:riseproof-03', 'rc-put:riseproof-03', 'restart:riseproof-03', 'control-put:rise-avd-policy:riseproof-03', 'control-put:rise-avd-bodyp:riseproof-03', 'control-put:rise-avd-bodys:riseproof-03', 'control-put:rise-avd-tinym:riseproof-03', 'handler-put:riseproof-03') `
+        -Message 'het beleid en de controles komen na alle pogingen en na de herstart, en voor het logboek van de handler'
     Assert-Equal 3 $retried.ScriptPolicy.Count 'het beleid van PowerShell staat bij de host: drie regels'
     Assert-Equal 'systeem None; dit script None; een eigen klein script None; taalmodus van de sessie FullLanguage' ([string] $retried.ScriptPolicy[0]) 'de eerste regel: het systeem en twee scripts die wel startten'
     Assert-Equal 'scriptbestanden van de handler (3), nieuwste eerst: policy (9120 B): None; join (8123 B): Enforce; settle1 (6104 B): None' ([string] $retried.ScriptPolicy[1]) 'de tweede regel: het oordeel per scriptbestand'
     Assert-True -Condition ([string] $retried.ScriptPolicy[2] -like 'gebeurtenissen die een script van de proef noemen: Code Integrity 3076 0x, 3077 0x, 3089 2x; AppLocker MSI en Script 8028 0x, 8029 0x, 8037 0x, 8038 0x; scripts: join.2') `
         -Message "de derde regel: de gebeurtenissen ($($retried.ScriptPolicy[2]))"
-    Assert-Equal 5 $retried.RegisterControls.Count 'de uitkomst van de vijf controles staat bij de host'
-    Assert-Equal "een naam met 'agent', zonder parameter: gestart, taalmodus FullLanguage" ([string] $retried.RegisterControls[0]) 'de eerste controle: een naam met agent'
-    Assert-Equal 'een neutrale naam met een beschermde parameter van 1362 tekens (een nepwaarde): gestart, taalmodus FullLanguage, de parameter kwam heel aan' ([string] $retried.RegisterControls[1]) 'de tweede controle: een lange beschermde parameter'
-    Assert-Equal 'de scripttekst van de registratie zonder parameter, waarvan niets wordt uitgevoerd: gestart' ([string] $retried.RegisterControls[2]) 'de derde controle: de tekst van de registratie'
-    Assert-Equal 'de scripttekst van de registratie met een beschermde parameter van 1362 tekens (een nepwaarde), waarvan niets wordt uitgevoerd: gestart, de parameter kwam heel aan' ([string] $retried.RegisterControls[3]) 'de vierde controle: de tekst met een beschermde parameter'
-    Assert-Equal 'dezelfde scripttekst met dezelfde parameter van 1362 tekens, maar gewoon en niet beschermd: gestart, de parameter kwam heel aan' ([string] $retried.RegisterControls[4]) 'de vijfde controle: dezelfde tekst met een gewone parameter'
-    Assert-True -Condition ($retried.TokenVia -eq 'protected') -Message 'zolang de beschermde parameter werkt, blijft de registratie die gebruiken'
-    $guardBody = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-guard' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
-    Assert-True -Condition ($guardBody.properties.protectedParameters[0].name -eq 'Secret' -and $guardBody.properties.protectedParameters[0].value.Length -eq 1362 -and $guardBody.properties.protectedParameters[0].value -match '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$' -and
-        $guardBody.properties.source.script -notmatch 'RegistrationToken|register-host' -and $guardBody.properties.timeoutInSeconds -eq 120 -and (ConvertTo-Json -InputObject $guardBody -Depth 6) -notlike "*$script:Token*") `
-        -Message 'de controle met een beschermde parameter draagt een nepwaarde van 1362 tekens, gevormd als een token, en niet het token'
-    $bodyControl = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-body' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
-    $bodyScript = [string] $bodyControl.properties.source.script
+    Assert-Equal 3 $retried.RegisterControls.Count 'de uitkomst van de drie controles staat bij de host'
+    Assert-Equal 'de scripttekst van de registratie met een beschermde parameter van 1362 tekens (een nepwaarde), waarvan niets wordt uitgevoerd: gestart, de parameter kwam heel aan' ([string] $retried.RegisterControls[0]) 'de eerste controle: de tekst van de registratie met een lang argument'
+    Assert-Equal 'dezelfde scripttekst met een beschermde parameter van 40 tekens: gestart, de parameter kwam heel aan' ([string] $retried.RegisterControls[1]) 'de tweede controle: dezelfde tekst met een kort argument'
+    Assert-Equal 'een klein script met [Parameter(Mandatory)] en een beschermde parameter van 1362 tekens (een nepwaarde): gestart, taalmodus FullLanguage, de parameter kwam heel aan' ([string] $retried.RegisterControls[2]) 'de derde controle: een klein script met het verplichte attribuut'
+    $longBody = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-bodyp' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
+    $shortBody = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-bodys' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
+    $bodyScript = [string] $longBody.properties.source.script
     $exitAt = $bodyScript.IndexOf("Write-Output 'rise.ctlbody=started'")
-    Assert-True -Condition ($exitAt -gt 0 -and $exitAt -lt $bodyScript.IndexOf('Set-StrictMode -Version Latest') -and $bodyScript -notmatch '\[Parameter\(Mandatory\)\]' -and $bodyScript -match 'register-host\.ps1' -and $bodyScript -match 'RegistrationToken' -and
-        $null -eq $bodyControl.properties.PSObject.Properties['protectedParameters'] -and $null -eq $bodyControl.properties.PSObject.Properties['parameters'] -and $bodyScript.Length -gt 5000) `
-        -Message 'de controle met de scripttekst van de registratie is dezelfde tekst, zonder het verplichte token en met een exit voor al het andere'
-    $bodyProtected = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-bodyp' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
-    $bodyPlain = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-bodyu' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
-    Assert-True -Condition ([string] $bodyProtected.properties.source.script -match '\[Parameter\(Mandatory\)\]' -and [string] $bodyProtected.properties.source.script -eq [string] $bodyPlain.properties.source.script -and
-        $bodyProtected.properties.protectedParameters[0].name -eq 'RegistrationToken' -and $bodyProtected.properties.protectedParameters[0].value.Length -eq 1362 -and $null -eq $bodyProtected.properties.PSObject.Properties['parameters'] -and
-        $bodyPlain.properties.parameters[0].name -eq 'RegistrationToken' -and $bodyPlain.properties.parameters[0].value.Length -eq 1362 -and $null -eq $bodyPlain.properties.PSObject.Properties['protectedParameters'] -and
-        (ConvertTo-Json -InputObject @($bodyProtected, $bodyPlain) -Depth 8) -notlike "*$script:Token*") `
-        -Message 'de twee controles met het verplichte token zijn dezelfde tekst, een met een beschermde en een met een gewone parameter, beide met een nepwaarde'
-    Assert-Equal 6 @($fake.Events | Where-Object { $_ -like 'control-delete:*:riseproof-03' }).Count 'de leesopdracht en de controles zijn weer weg'
+    Assert-True -Condition ($exitAt -gt 0 -and $exitAt -lt $bodyScript.IndexOf('Set-StrictMode -Version Latest') -and $bodyScript -notmatch '\[Parameter\(Mandatory\)\]' -and $bodyScript -match 'register-host\.ps1' -and $bodyScript.Length -gt 5000 -and
+        $bodyScript -eq [string] $shortBody.properties.source.script) `
+        -Message 'de twee controles met de scripttekst van de registratie zijn dezelfde tekst, met een exit voor al het andere'
+    Assert-True -Condition ($longBody.properties.protectedParameters[0].name -eq 'RegistrationToken' -and $longBody.properties.protectedParameters[0].value.Length -eq 1362 -and $longBody.properties.protectedParameters[0].value -match '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$' -and
+        $shortBody.properties.protectedParameters[0].name -eq 'RegistrationToken' -and $shortBody.properties.protectedParameters[0].value.Length -eq 40 -and
+        $null -eq $longBody.properties.PSObject.Properties['parameters'] -and $longBody.properties.timeoutInSeconds -eq 120 -and (ConvertTo-Json -InputObject @($longBody, $shortBody) -Depth 8) -notlike "*$script:Token*") `
+        -Message 'de nepwaarden zijn 1362 en 40 tekens, de eerste gevormd als een token, en geen van beide is het token'
+    $tinyBody = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-tinym' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
+    Assert-True -Condition ([string] $tinyBody.properties.source.script -match '\[Parameter\(Mandatory\)\] \[string\] \$Secret' -and [string] $tinyBody.properties.source.script -notmatch 'RegistrationToken|register-host' -and
+        $tinyBody.properties.protectedParameters[0].name -eq 'Secret' -and $tinyBody.properties.protectedParameters[0].value.Length -eq 1362) `
+        -Message 'het kleine script krijgt het verplichte attribuut en dezelfde lange nepwaarde'
+    Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'control-delete:*:riseproof-03' }).Count 'de leesopdracht en de controles zijn weer weg'
     Assert-Equal 5 @($fake.Events | Where-Object { $_ -like 'rc-delete:*' }).Count 'elk Run Command met het token is verwijderd, ook die van de eerste pogingen (drie hosts en twee extra pogingen)'
     $text = (Format-ProofAvdLines -Avd $state) -join "`n"
     Assert-True -Condition ($text -match 'rp\d{6}-03: .*registratie, poging 1: Failed; exitcode 1; liep 22 s.*registratie, poging 2: Failed; exitcode 1; liep 22 s' -and $text -notlike "*$script:Token*" -and $text -notmatch 'ops@example') -Message 'de samenvatting toont het en maskeert het'
@@ -2687,7 +2694,7 @@ Invoke-RiseTest -Name 'AVD: een registratie die zonder enkel feit eindigt wordt 
     Assert-True -Condition (-not $state.Passed -and $failed.Stage -eq 'failed' -and $failed.Failure -eq 'agent: Failed (6 pogingen)' -and $failed.RegisterDetails.Count -eq 6 -and $failed.RegisterAttempts -eq 6) `
         -Message "zes pogingen zonder antwoord: de host valt uit met het aantal pogingen ($($failed.Failure))"
     Assert-Equal 6 @($fake.Events | Where-Object { $_ -eq 'rc-put:riseproof-03' }).Count 'en meer dan zes pogingen zijn er niet'
-    Assert-Equal 6 @($fake.Events | Where-Object { $_ -like 'control-put:*:riseproof-03' }).Count 'de leesopdracht en de controles draaien een keer, niet bij elke poging'
+    Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'control-put:*:riseproof-03' }).Count 'de leesopdracht en de controles draaien een keer aan het eind, niet bij elke poging'
     Assert-Equal 2 @($state.Hosts | Where-Object { $_.Drained }).Count 'de andere hosts doorliepen de keten'
     Assert-True -Condition ($null -ne $failed.HandlerLog -and @($fake.Events | Where-Object { $_ -eq 'handler-put:riseproof-03' }).Count -eq 1) -Message 'de diagnose leest het logboek van de handler'
     Assert-True -Condition ($state.Verdict -like '2 van de 3 session hosts*' -and $state.TokenRevoked) -Message 'het oordeel telt de hosts die slaagden en het token is ingetrokken'
@@ -2698,76 +2705,54 @@ Invoke-RiseTest -Name 'AVD: een registratie die zonder enkel feit eindigt wordt 
     Assert-Equal 0 @($fake.Events | Where-Object { $_ -like 'handler-put:*' }).Count 'en leest geen logboek van de handler'
 }
 
-Invoke-RiseTest -Name 'AVD: een controle na de eerste weigering die zelf wordt geweigerd, staat in de samenvatting en verandert het oordeel niet' -Action {
-    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -BudgetScale 0.02 -Scenario @{ RegisterRefusals = @{ 'riseproof-03' = 1 }; RefuseControls = @('rise-avd-guard') }
+Invoke-RiseTest -Name 'AVD: een controle na een geweigerde registratie die zelf wordt geweigerd, staat in de samenvatting en verandert het oordeel niet' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -BudgetScale 0.02 -Scenario @{ RegisterRefusals = @{ 'riseproof-03' = 1 }; RefuseControls = @('rise-avd-tinym') }
     $state = $run.State
     $refused = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
-    Assert-True -Condition ($state.Passed -and $refused.Drained -and $refused.RegisterAttempts -eq 2 -and $refused.RegisterControls.Count -eq 5 -and $refused.TokenVia -eq 'protected') `
+    Assert-True -Condition ($state.Passed -and $refused.Drained -and $refused.RegisterAttempts -eq 2 -and $refused.RegisterControls.Count -eq 3 -and $refused.TokenVia -eq 'inline') `
         -Message "de keten slaagt ook als een controle wordt geweigerd ($($state.Verdict))"
-    Assert-True -Condition ([string] $refused.RegisterControls[1] -like 'een neutrale naam met een beschermde parameter van 1362 tekens (een nepwaarde): niet gestart (Failed: exitcode 1; liep 1 s; melding: RunCommand script execution completed; foutstroom: Script_rise-avd-guard_0.ps1 : Cannot dot-source this command because it was defined in a different language mode.; uitvoer leeg)' -and
-        [string] $refused.RegisterControls[0] -like '*: gestart, taalmodus FullLanguage' -and [string] $refused.RegisterControls[2] -like '*: gestart' -and [string] $refused.RegisterControls[3] -like '*: gestart, de parameter kwam heel aan') `
+    Assert-True -Condition ([string] $refused.RegisterControls[2] -like 'een klein script met [[]Parameter(Mandatory)[]] en een beschermde parameter van 1362 tekens (een nepwaarde): niet gestart (Failed: exitcode 1; liep 1 s; melding: RunCommand script execution completed; foutstroom: Script_rise-avd-tinym_0.ps1 : Cannot dot-source this command because it was defined in a different language mode.; uitvoer leeg)' -and
+        [string] $refused.RegisterControls[0] -like '*: gestart, de parameter kwam heel aan' -and [string] $refused.RegisterControls[1] -like '*: gestart, de parameter kwam heel aan') `
         -Message "een geweigerde controle zegt waarom, de andere zijn gestart ($($refused.RegisterControls -join ' | '))"
     $text = (Format-ProofAvdLines -Avd $state) -join "`n"
-    Assert-True -Condition ($text -match 'rp\d{6}-03: .*beleid van PowerShell na de eerste weigering van de registratie, systeem None; dit script None;.*controle na de eerste weigering van de registratie, een naam met ''agent'', zonder parameter: gestart, taalmodus FullLanguage; controle na de eerste weigering van de registratie, een neutrale naam met een beschermde parameter van 1362 tekens \(een nepwaarde\): niet gestart \(Failed: exitcode 1') `
+    Assert-True -Condition ($text -match 'rp\d{6}-03: .*beleid van PowerShell, aan het eind van de proef gelezen na een geweigerde registratie, systeem None; dit script None;.*controle aan het eind van de proef, na een geweigerde registratie, de scripttekst van de registratie met een beschermde parameter van 1362 tekens \(een nepwaarde\), waarvan niets wordt uitgevoerd: gestart, de parameter kwam heel aan; controle aan het eind van de proef, na een geweigerde registratie, dezelfde scripttekst met een beschermde parameter van 40 tekens: gestart') `
         -Message 'de samenvatting toont het beleid en de controles per host'
-    Assert-True -Condition ($text -notlike "*$script:Token*") -Message 'het token staat niet in de samenvatting'
+    Assert-True -Condition ($text -match 'rp\d{6}-03: .*het token ging in een poging in de tekst van het script naar de VM, zonder parameter' -and $text -notlike "*$script:Token*") -Message 'de samenvatting meldt de afwijking en bevat het token niet'
 }
 
-Invoke-RiseTest -Name 'AVD: weigert de handler een beschermde parameter en een gewone niet, dan gaat de registratie van die host verder met een gewone parameter en zegt de samenvatting dat' -Action {
+Invoke-RiseTest -Name 'AVD: weigert de handler de beschermde parameter, dan gaat het token in de tekst van het script; de omzetting kent alleen het token en laat de rest van het script heel' -Action {
     $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -BudgetScale 0.02 -Scenario @{ RefuseProtected = @('riseproof-03') }
     $fake = $global:AVD_FAKE
     $state = $run.State
-    $plain = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
-    Assert-True -Condition ($state.Passed -and $plain.Drained -and $plain.RegisterAttempts -eq 2 -and $plain.TokenVia -eq 'plain' -and $plain.RegisterControls.Count -eq 6) `
-        -Message "de tweede poging met een gewone parameter slaagt ($($state.Verdict); pogingen $($plain.RegisterAttempts); via $($plain.TokenVia))"
-    Assert-True -Condition ([string] $plain.RegisterControls[1] -like '*(een nepwaarde): niet gestart (Failed: exitcode 1*' -and [string] $plain.RegisterControls[3] -like '*(een nepwaarde), waarvan niets wordt uitgevoerd: niet gestart (Failed*' -and
-        [string] $plain.RegisterControls[4] -like '*maar gewoon en niet beschermd: gestart, de parameter kwam heel aan' -and [string] $plain.RegisterControls[5] -like 'conclusie: de beschermde parameter wordt geweigerd en dezelfde gewone parameter niet*') `
-        -Message "de controles tonen het verschil tussen beschermd en gewoon ($($plain.RegisterControls -join ' | '))"
+    $inline = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
+    Assert-True -Condition ($state.Passed -and $inline.Drained -and $inline.RegisterAttempts -eq 2 -and $inline.TokenVia -eq 'inline' -and $inline.RegisterControls.Count -eq 3) `
+        -Message "de tweede poging met het token in de tekst van het script slaagt ($($state.Verdict); pogingen $($inline.RegisterAttempts); via $($inline.TokenVia))"
+    Assert-True -Condition (@($inline.RegisterControls | Where-Object { $_ -like '*: niet gestart (Failed*' }).Count -eq 3) -Message "de controles met een beschermde parameter worden geweigerd ($($inline.RegisterControls -join ' | '))"
     $first = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-join' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
     $second = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-join-b' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
-    Assert-True -Condition ($first.properties.protectedParameters[0].name -eq 'RegistrationToken' -and $null -eq $first.properties.PSObject.Properties['parameters'] -and
-        $second.properties.parameters[0].name -eq 'RegistrationToken' -and $second.properties.parameters[0].value -eq $script:Token -and $null -eq $second.properties.PSObject.Properties['protectedParameters']) `
-        -Message 'de eerste poging draagt het token als beschermde parameter, de tweede als gewone'
-    $others = @($state.Hosts | Where-Object { $_.VmName -ne 'riseproof-03' })
-    Assert-True -Condition (@($others | Where-Object { $_.TokenVia -ne 'protected' }).Count -eq 0) -Message 'de andere hosts blijven de beschermde parameter gebruiken'
-    foreach ($other in $others) {
-        $body = @($fake.Bodies | Where-Object { $_.Path -like "*/$($other.VmName)/runCommands/rise-avd-join" -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
-        Assert-True -Condition ($null -ne $body.properties.PSObject.Properties['protectedParameters'] -and $null -eq $body.properties.PSObject.Properties['parameters']) -Message "$($other.VmName) kreeg het token als beschermde parameter"
-    }
-    Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'rc-delete:*' }).Count 'ook het Run Command met het gewone token is na de poging gewist (drie hosts en een extra poging)'
-    $text = (Format-ProofAvdLines -Avd $state) -join "`n"
-    Assert-True -Condition ($text -match 'rp\d{6}-03: .*conclusie: de beschermde parameter wordt geweigerd en dezelfde gewone parameter niet.*het token ging daarna als gewone parameter naar de VM in plaats van als beschermde' -and $text -notlike "*$script:Token*") `
-        -Message 'de samenvatting meldt de afwijking en bevat het token niet'
-    Assert-True -Condition ((ConvertTo-Json -InputObject $state -Depth 8) -notlike "*$script:Token*") -Message 'het token staat ook niet in de uitkomst'
-}
-
-Invoke-RiseTest -Name 'AVD: weigert de handler elke parameter, dan gaat het token in de tekst van het script; de omzetting kent alleen het token en laat de rest van het script heel' -Action {
-    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -BudgetScale 0.02 -Scenario @{ RefuseParameters = @('riseproof-03') }
-    $fake = $global:AVD_FAKE
-    $state = $run.State
-    $inline = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
-    Assert-True -Condition ($state.Passed -and $inline.Drained -and $inline.RegisterAttempts -eq 2 -and $inline.TokenVia -eq 'inline' -and $inline.RegisterControls.Count -eq 6) `
-        -Message "de tweede poging met het token in de tekst van het script slaagt ($($state.Verdict); pogingen $($inline.RegisterAttempts); via $($inline.TokenVia))"
-    Assert-True -Condition ([string] $inline.RegisterControls[3] -like '*: niet gestart (Failed*' -and [string] $inline.RegisterControls[4] -like '*: niet gestart (Failed*' -and [string] $inline.RegisterControls[2] -like '*: gestart' -and
-        [string] $inline.RegisterControls[5] -like 'conclusie: elke parameter wordt geweigerd en dezelfde tekst zonder parameter niet*') `
-        -Message "beschermd en gewoon geweigerd, zonder parameter gestart ($($inline.RegisterControls -join ' | '))"
-    $second = @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-join-b' -and $_.Method -eq 'put' })[0].Json | ConvertFrom-Json
     $secondScript = [string] $second.properties.source.script
-    Assert-True -Condition ($null -eq $second.properties.PSObject.Properties['parameters'] -and $null -eq $second.properties.PSObject.Properties['protectedParameters'] -and
-        $secondScript.Contains("[string] `$RegistrationToken = '$script:Token',") -and $secondScript -notmatch '\[Parameter\(Mandatory\)\]\s*\[string\]\s*\$RegistrationToken') `
-        -Message 'de tweede poging heeft geen parameter en het token als standaardwaarde in de tekst van het script'
+    Assert-True -Condition ($first.properties.protectedParameters[0].name -eq 'RegistrationToken' -and $null -eq $second.properties.PSObject.Properties['parameters'] -and $null -eq $second.properties.PSObject.Properties['protectedParameters'] -and
+        $secondScript.Contains("[string] `$RegistrationToken = '$script:Token',")) `
+        -Message 'de eerste poging draagt het token als beschermde parameter, de tweede in de tekst van het script'
+    $others = @($state.Hosts | Where-Object { $_.VmName -ne 'riseproof-03' })
+    Assert-True -Condition (@($others | Where-Object { $_.TokenVia -ne 'protected' -or $_.RegisterAttempts -ne 1 }).Count -eq 0) -Message 'de andere hosts houden de beschermde parameter en slagen in een poging'
+    Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'rc-delete:*' }).Count 'ook het Run Command met het token in de tekst is na de poging gewist (drie hosts en een extra poging)'
     $original = [System.IO.File]::ReadAllText((Join-Path $script:ProofDirectory 'guest\Register-ViaImage.ps1'))
     $converted = ConvertTo-ProofAvdInlineScript -Script $original -Token $script:Token
-    Assert-True -Condition ($null -ne $converted -and $converted.Replace($script:Token, '<token>') -eq ([regex] '\[Parameter\(Mandatory\)\]\s*\[string\]\s*\$RegistrationToken\s*,').Replace($original, "[string] `$RegistrationToken = '<token>',", 1)) `
-        -Message 'de omzetting verandert alleen de declaratie van de parameter'
+    $removal = "if (`$PSCommandPath) { Remove-Item -LiteralPath `$PSCommandPath -Force -ErrorAction SilentlyContinue }`n"
+    $expected = ([regex] '(?:\[Parameter\(Mandatory\)\]\s*)?\[string\]\s*\$RegistrationToken\s*,').Replace($original, "[string] `$RegistrationToken = '<token>',", 1)
+    Assert-True -Condition ($null -ne $converted -and $converted.Replace($script:Token, '<token>').Replace($removal, '') -eq $expected -and $converted.IndexOf($removal) -gt 0 -and $converted.IndexOf($removal) -lt $converted.IndexOf('Set-StrictMode -Version Latest')) `
+        -Message 'de omzetting verandert alleen de declaratie van de parameter en zet als eerste regel het verwijderen van het eigen scriptbestand'
     $errors = $null
     [void] [System.Management.Automation.Language.Parser]::ParseInput($converted, [ref] $null, [ref] $errors)
     Assert-Equal 0 @($errors).Count 'het omgezette script is geldig PowerShell'
+    $withAttribute = $original.Replace('[string] $RegistrationToken,', "[Parameter(Mandatory)]`n    [string] `$RegistrationToken,")
+    Assert-True -Condition ($withAttribute -ne $original -and $null -ne (ConvertTo-ProofAvdInlineScript -Script $withAttribute -Token $script:Token)) -Message 'ook een script met het verplichte attribuut wordt omgezet'
     Assert-True -Condition ($null -eq (ConvertTo-ProofAvdInlineScript -Script $original -Token "a'b; Write-Output 'x' $script:Token") -and $null -eq (ConvertTo-ProofAvdInlineScript -Script $original -Token 'kort') -and
-        $null -eq (ConvertTo-ProofAvdInlineScript -Script 'param([string] $Other)' -Token $script:Token)) `
+        $null -eq (ConvertTo-ProofAvdInlineScript -Script 'param([string] $Other)' -Token $script:Token) -and $null -eq (ConvertTo-ProofAvdInlineScript -Script 'param([string] $RegistrationToken,[int] $X)' -Token $script:Token)) `
         -Message 'een token met een raar teken of een script van een andere vorm geeft niets terug'
     $text = (Format-ProofAvdLines -Avd $state) -join "`n"
-    Assert-True -Condition ($text -match 'rp\d{6}-03: .*conclusie: elke parameter wordt geweigerd.*het token ging daarna in de tekst van het script naar de VM, zonder parameter' -and $text -notlike "*$script:Token*") `
+    Assert-True -Condition ($text -match 'rp\d{6}-03: .*het token ging in een poging in de tekst van het script naar de VM, zonder parameter, omdat de beschermde parameter geen antwoord van het script gaf' -and $text -notlike "*$script:Token*") `
         -Message 'de samenvatting meldt de afwijking en bevat het token niet'
     Assert-True -Condition ((ConvertTo-Json -InputObject $state -Depth 8) -notlike "*$script:Token*") -Message 'het token staat ook niet in de uitkomst'
 }
@@ -2860,6 +2845,12 @@ Invoke-RiseTest -Name 'AVD: het gastscript voor het image gebruikt alleen wat Co
             -Message "een geslaagde eerste start zonder register-host.ps1 geeft RegisterHostMissing, en het token staat niet in de uitvoer ($noScript)"
         $noRise = & $run (Join-Path $root 'bestaat-niet') 0
         Assert-True -Condition ($noRise -match '(?m)^rise\.error=NoRiseImage') -Message 'zonder C:\RISE is dit geen RISE-image'
+        # The token parameter has no [Parameter(Mandatory)] any more: an empty token is refused in the body, before anything is touched.
+        [System.IO.File]::WriteAllText($harness, ((@('$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage''', "& '$path' -RiseRoot '$root' -DropAudit no", 'Write-Output (''exit='' + $LASTEXITCODE)')) -join "`r`n"), $script:Utf8)
+        $noToken = ((& $pwsh -NoProfile -File $harness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+        Assert-True -Condition ($noToken -match '(?m)^rise\.error=NoRegistrationToken' -and $noToken -match '(?m)^rise\.regexit=2' -and $noToken -match '(?m)^exit=2' -and $noToken -notmatch '(?m)^rise\.(auditset|firstboot)') `
+            -Message "zonder token weigert het script zelf, voordat het iets aanraakt ($noToken)"
+        Assert-True -Condition ([System.IO.File]::ReadAllText($path) -notmatch '\[Parameter\(Mandatory\)\]') -Message 'de parameter met het token heeft geen verplicht attribuut'
     }
     finally {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

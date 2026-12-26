@@ -1,11 +1,12 @@
-# Runs inside a RISE image VM, as SYSTEM, through a managed Run Command of proof P-16, right after the registration Run Command was refused
-# ('Cannot dot-source this command because it was defined in a different language mode': PowerShell compares the language mode of the
-# script FILE, which the system policy decides per file, with the language mode of the session). It asks PowerShell itself what the system
-# policy says: the mode of the system (SystemPolicy.GetSystemLockdownPolicy) and, for every script file that the Run Command handler left
-# in its Downloads folder, the mode of that file (SystemPolicy.GetLockdownPolicy: None, Audit or Enforce), next to the verdict for this
-# script itself (which started fine) and for a small own script that it writes next to itself. A different verdict for the registration
-# script than for these two would put the cause in the file. It also counts the events of Code Integrity (3076, 3077, 3089) and of
-# AppLocker for scripts (8028, 8029, 8037, 8038) whose text names one of our Run Command scripts, with the names that they mention.
+# Runs inside a RISE image VM, as SYSTEM, through a managed Run Command of proof P-16, at the end of the run on a host whose registration
+# Run Command was refused ('Cannot dot-source this command because it was defined in a different language mode': PowerShell compares the
+# language mode of the script FILE, which the system policy decides per file, with the language mode of the session). It asks PowerShell
+# itself what the system policy says: the mode of the system (SystemPolicy.GetSystemLockdownPolicy) and, for every script file that the Run
+# Command handler left in its Downloads folder, the mode of that file (SystemPolicy.GetLockdownPolicy: None, Audit or Enforce), next to
+# the verdict for this script itself (which started fine) and for a small own script that it writes next to itself. In run 51910559200
+# (read while the file of the refused Run Command was still there) the system said Enforce and every file, the refused one too, said
+# Audit. It also counts the events of Code Integrity (3076, 3077, 3089) and of AppLocker for scripts (8028, 8029, 8037, 8038) whose text
+# names one of our Run Command scripts, with the names that they mention.
 # It reads, except for the small script that it writes and deletes again, and needs no token.
 #
 # Not written for Constrained Language Mode: it calls .NET methods, like Measure-LanguageMode.ps1. The output is a list of facts
