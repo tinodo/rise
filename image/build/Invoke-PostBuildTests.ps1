@@ -72,6 +72,7 @@ function Invoke-TestVmCycle {
         Probe = $null
         Acceptance = $null
         Evidence = $null
+        PlatformAcl = $null
         Hygiene = $null
         EntraJoin = $null
         FirstBootState = @()
@@ -375,6 +376,8 @@ function Invoke-TestVmCycle {
 
         if ($Mode -eq 'audit' -or $appControlInfo.Mixed) {
             $result.Stage = 'bewijs'
+            # De patronen van de pad-regels in platform-signers.json van de commit: voor de sectie met de blokkades (welke gebeurtenissen een pad-regel dekt) en voor de ACL-meting hierna.
+            $platformPatterns = @((Get-PlatformAclPatterns -RepositoryRoot $Context.RepositoryRoot).Patterns)
             try {
                 $result.Evidence = Invoke-TimedStep -Steps $steps -Name 'bewijs' -Clock $clock -Action {
                     $evidenceFile = Join-Path $Context.WorkDirectory "evidence\$($Plan.VmName)\codeintegrity-events.xml"
@@ -382,15 +385,18 @@ function Invoke-TestVmCycle {
                     # De feiten van de VM over het logboek zelf, wat de export las en de bestanden per map (zie ConvertFrom-EvidenceFacts): ze staan in de samenvatting ook als er geen gebeurtenissen zijn.
                     $factLines = @(Get-EvidenceFactLine -Facts $received.Facts)
                     if ($received.Events -eq 0) {
-                        [pscustomobject]@{ Summary = 'de VM heeft geen gebeurtenissen 3076, 3077 of 3089. Het beleid in auditmodus is dan niet actief of het logboek is leeg.'; Lines = @($factLines) }
+                        [pscustomobject]@{ Summary = 'de VM heeft geen gebeurtenissen 3076, 3077 of 3089. Het beleid in auditmodus is dan niet actief of het logboek is leeg.'; Lines = @($factLines); Blocks = (Get-CiBlockSummary -EventsFile '' -PathPatterns $platformPatterns) }
                     }
                     else {
                         $signers = Invoke-SignerTool -RepositoryRoot $Context.RepositoryRoot -EventsFile $received.File `
                             -OutputFile (Join-Path $Context.WorkDirectory "evidence\$($Plan.VmName)\signers.json")
+                        # Wat de lijst nog blokkeert (CodeIntegrityBlocks.Lib.ps1): per gebeurtenis map, bestand, ondertekenaar en UserWriteable, voor de sectie Platformonderdelen onder de toegestane lijst. Gooit niet.
+                        $blocks = Get-CiBlockSummary -EventsFile $received.File -PathPatterns $platformPatterns
                         $cut = if ($received.Header.Truncated) { ' Het bewijs is ingekort tot wat in de grens past.' } else { '' }
                         [pscustomobject]@{
                             Summary = "$($received.Header.Read) gebeurtenissen gelezen, $($received.Events) bewaard in $($received.Chunks) stukken van hoogstens $($script:EvidenceChunkChars) tekens; alleen in de werkmap van de run, nooit als artifact.$cut"
                             Lines = @($factLines) + @($signers.Lines)
+                            Blocks = $blocks
                         }
                     }
                 }
@@ -398,6 +404,14 @@ function Invoke-TestVmCycle {
             catch {
                 $problems.Add("Het bewijs voor de ondertekenaars is niet verzameld: $(Get-ShortText -Text $_.Exception.Message -MaxLength 400)")
             }
+            # De ACL-meting van de platformpaden (PlatformAcl.Lib.ps1, runcommand\Run-PlatformAclMeasurement.ps1 van de eigenaar van de payload; alleen lezen): kan een niet-beheerder schrijven op een pad waarvoor de
+            # toegestane lijst een pad-regel heeft? Hier, in het venster van het bewijs, want de sessie van Run Command draait dan nog in FullLanguage (het script laadt RiseVm.psm1). De stap gooit nooit een fout en laat
+            # de test niet mislukken: een schrijfrecht of een meting die niet draaide is een waarschuwing, en een image van voor #122 (zonder Test-RisePlatformPaths) een uitkomst.
+            $result.Stage = 'platformpaden'
+            $result.PlatformAcl = Invoke-TimedStep -Steps $steps -Name 'platformpaden' -Clock $clock -Action {
+                Invoke-PlatformAclMeasurement -Session $session -RepositoryRoot $Context.RepositoryRoot
+            }
+            foreach ($warning in @(Get-PlatformAclWarning -State $result.PlatformAcl)) { $warnings.Add($warning) }
         }
 
         # De gehandhaafde variant (AppControlVariant.Lib.ps1; alleen mode test met postBuild.appControlVariant, alleen op deze test-VM, alleen op een image in auditmodus): na het bewijs en voor de
@@ -621,7 +635,7 @@ function Invoke-TestVmCycle {
 # alleen met postBuild.appControlVariant: de verbodsbasis gehandhaafd met een variant en een herstelknop, de 3077-lijst en de post-mortem), ExperimentLines (de sectie Foutinjectie (experiment): alleen met postBuild.experiment: wat de
 # injectie op de VM deed, de uitkomst en de verwachting naast de meting), LayersLines (de sectie Welke laag deed wat: per poging van
 # de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen), LadderLines (de sectie Herstelladder van de kanarie: alleen als de kanarie nooit blokkeerde: wat de stappen
-# deden en of de kanarie erna blokkeerde; anders leeg), StartLines (de sectie Opstart en AppLocker: alleen in de auditronde: de meldingen van de dienstenbeheerder over AppIDSvc met hun tijden, AppLocker op schijf en in het register, de vingerafdruk van de host
+# deden en of de kanarie erna blokkeerde; anders leeg), PlatformLines (de sectie Platformonderdelen onder de toegestane lijst: alleen in de auditronde: wat de lijst nog blokkeert (3076 en 3077 per map, bestand, ondertekenaar en UserWriteable) en de ACL-meting van de platformpaden, alleen lezen), StartLines (de sectie Opstart en AppLocker: alleen in de auditronde: de meldingen van de dienstenbeheerder over AppIDSvc met hun tijden, AppLocker op schijf en in het register, de vingerafdruk van de host
 # en de opstartprestatie van Windows, alleen gelezen), BootLines (de sectie Opstartbewijs zonder agent: wat Azure zonder VM-agent over een test-VM zegt die niet antwoordde: de instance view, de seriele log van de beheerde boot diagnostics en of er een screenshot is, alleen lezen), PatternRows (de rijen VM aanmaken en Opstartpatroon voor de bovenkant van de samenvatting: naam en tekst) en SafetyNetLines (de sectie
 # Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes). De regel 'Uitkomst van de tests na de build' zegt bij een geslaagde test in de modus audit 'geslaagd (auditversie)': een auditversie is nooit bruikbaar voor een examen.
 function Invoke-PostBuildTests {
@@ -666,6 +680,7 @@ function Invoke-PostBuildTests {
     $experimentLines = [System.Collections.Generic.List[string]]::new()
     $layersLines = [System.Collections.Generic.List[string]]::new()
     $ladderLines = [System.Collections.Generic.List[string]]::new()
+    $platformLines = [System.Collections.Generic.List[string]]::new()
     $startLines = [System.Collections.Generic.List[string]]::new()
     $bootLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
@@ -699,6 +714,7 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Get-ExperimentSectionLine -Result $cycle)) { $experimentLines.Add($line) }
             foreach ($line in @(Get-LayersSectionLine -Result $cycle)) { $layersLines.Add($line) }
             foreach ($line in @(Get-CanaryLadderSectionLine -Result $cycle)) { $ladderLines.Add($line) }
+            foreach ($line in @(Get-PlatformSectionLine -Result $cycle)) { $platformLines.Add($line) }
             foreach ($line in @(Get-StartEvidenceSectionLine -Result $cycle)) { $startLines.Add($line) }
             foreach ($line in @(Get-BootEvidenceSectionLine -Result $cycle)) { $bootLines.Add($line) }
         }
@@ -720,5 +736,5 @@ function Invoke-PostBuildTests {
     if ($failed) { $reasons.Add($beforeText) }
     $vmReason = Get-PostBuildFailureReason -Results @($results)
     if ($vmReason) { $reasons.Add($vmReason) }
-    return [pscustomobject]@{ Passed = $passed; FailureReason = ($reasons -join ' '); TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); ExperimentLines = @($experimentLines); LayersLines = @($layersLines); LadderLines = @($ladderLines); StartLines = @($startLines); BootLines = @($bootLines); PatternRows = @(Get-StartPatternRow -Results @($results)) }
+    return [pscustomobject]@{ Passed = $passed; FailureReason = ($reasons -join ' '); TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); ExperimentLines = @($experimentLines); LayersLines = @($layersLines); LadderLines = @($ladderLines); PlatformLines = @($platformLines); StartLines = @($startLines); BootLines = @($bootLines); PatternRows = @(Get-StartPatternRow -Results @($results)) }
 }

@@ -6,8 +6,8 @@ Set-StrictMode -Version Latest
 # varianten maken met dezelfde beleids-ID als de auditversie (de gehandhaafde variant met een hogere versie, en een auditkopie met een nog hogere versie voor het herstel), en activeert de gehandhaafde
 # varianten met CiTool.exe --update-policy (Control-AppControlVariant.ps1, deel activate): eerst de verbodsbasis (geen optie 16: werkt pas na een herstart), dan de toegestane lijst (optie 16: werkt direct, dus
 # de VM-agent kan sneuvelen voor het antwoord van die stap terug is). postBuild.appControlVariant.denyBase en .allowList zeggen welke gehandhaafd worden (deny, allow of both). De toegestane lijst wordt
-# gebouwd met de RISE-bestanden die op de test-VM staan (op hash) en MET de platformonderdelen zonder vastgestelde ondertekenaar (platform-signers.json is 'niet vastgesteld'): de proef is juist om te zien wat
-# een gehandhaafde lijst blokkeert; de post-mortem toont het per uitgever en per map.
+# gebouwd met de RISE-bestanden die op de test-VM staan (op hash) en met de platformonderdelen die platform-signers.json vaststelt (sinds #131: pad-regels voor wat ongetekend is, ondertekenaars en 'gedekt'), maar ZONDER de
+# onderdelen met status 'niet vastgesteld' (een lege lijst als er geen zijn): de proef is juist om te zien wat een gehandhaafde lijst blokkeert; de post-mortem toont het per uitgever en per map.
 #
 # De HERSTELKNOP: voor de activering registreert Build-AppControlVariant.ps1 op een vast tijdstip (standaard 60 minuten later, postBuild.appControlVariant.recoveryMinutes) eenmalige taken als SYSTEM, alle met
 # native programma's en dus zonder probleem met Constrained Language Mode: RISE-Variant-Recovery met CiTool.exe --update-policy naar de auditkopie van elk gehandhaafd beleid, en RISE-Variant-Restart met
@@ -1619,12 +1619,13 @@ function Get-AppControlVariantSectionLine {
         $json = $build.Json
         $lines.Add("- Beleid per beleidsregel (alleen wat de bouwstap op de VM maakte, met dezelfde beleids-ID als de auditversie van het image; de bronnen gingen in $($state.Package.Chunks) stukken naar de VM, elk bestand en het geheel gecontroleerd op SHA-256, $($state.Package.Bytes) bytes). Gemaakt met de generatoren van de repository (New-RiseAppControlDenyPolicy en New-RiseAppControlAllowPolicy), niet met Build-Policy.ps1: dat bouwt het hele beleid van het image, de variant alleen deze beleidsregels:")
         $lines.Add('')
-        $lines.Add('| Beleid | Actief in het image (versie) | Gehandhaafde variant | Herstelvariant (auditkopie) | Regels | Platformonderdelen zonder ondertekenaar |')
+        $lines.Add('| Beleid | Actief in het image (versie) | Gehandhaafde variant | Herstelvariant (auditkopie) | Regels | Platformonderdelen met status niet vastgesteld (niet in de lijst) |')
         $lines.Add('|---|---|---|---|---|---|')
         foreach ($role in @(Get-VariantBuiltRole -Build $build)) {
             $entry = Get-OptionalProperty -InputObject $json -Name $role -Default $null
             $roleName = $(if ($role -eq 'deny') { 'verbodsbasis' } else { 'toegestane lijst' })
-            $rulesText = $(if ($role -eq 'deny') { "$(Get-OptionalProperty -InputObject $entry -Name 'rules' -Default 0) verbodsregels uit block-list.json" } else { "$(Get-OptionalProperty -InputObject $entry -Name 'rules' -Default 0) regels (hash van de RISE-bestanden op de VM en de ondertekenaars die platform-signers.json wel kent)" })
+            $pathRulesText = $(if ($null -ne (Get-OptionalProperty -InputObject $entry -Name 'pathRules' -Default $null)) { ", waarvan $(Get-OptionalProperty -InputObject $entry -Name 'pathRules' -Default 0) pad-regels" } else { '' })
+            $rulesText = $(if ($role -eq 'deny') { "$(Get-OptionalProperty -InputObject $entry -Name 'rules' -Default 0) verbodsregels uit block-list.json" } else { "$(Get-OptionalProperty -InputObject $entry -Name 'rules' -Default 0) regels (hash van de RISE-bestanden op de VM, de ondertekenaars en de pad-regels die platform-signers.json vaststelt$pathRulesText)" })
             $unresolved = [string] (Get-OptionalProperty -InputObject $entry -Name 'unresolved' -Default '')
             $lines.Add("| $roleName | $(Get-OptionalProperty -InputObject $entry -Name 'activeVersion' -Default '?') (audit) | $(Get-OptionalProperty -InputObject $entry -Name 'enforcedVersion' -Default '?') | $(Get-OptionalProperty -InputObject $entry -Name 'recoveryVersion' -Default '?') | $(ConvertTo-RoundCell $rulesText 90) | $(if ($role -eq 'deny') { 'n.v.t.' } elseif ($unresolved) { ConvertTo-RoundCell $unresolved 120 } else { 'geen (alle ondertekenaars bekend)' }) |")
         }
@@ -1632,7 +1633,7 @@ function Get-AppControlVariantSectionLine {
         $skippedByBuild = [string] (Get-OptionalProperty -InputObject $json -Name 'skipped' -Default '')
         if ($skippedByBuild) { $lines.Add("- De bouwstap sloeg over: $skippedByBuild (stond op de VM al gehandhaafd).") }
         if (@(Get-VariantBuiltRole -Build $build) -contains 'allow') {
-            $lines.Add('- De toegestane lijst van de variant bevat de platformonderdelen waarvan platform-signers.json de ondertekenaar al kent, maar NIET de onderdelen die daar nog niet zijn vastgesteld (de VM-agent, de extensies, Run Command, de Entra-extensie, de AVD-agent: zie de kolom hierboven). Dat is bedoeld: de proef laat zien wat een gehandhaafde lijst blokkeert, zodat platform-signers.json daarmee kan worden gevuld; een gehandhaafd image zonder die ondertekenaars is nog niet bruikbaar.')
+            $lines.Add('- De toegestane lijst van de variant bevat de platformonderdelen die platform-signers.json vaststelt (sinds #131: pad-regels voor de ongetekende onderdelen van de Azure-agent en de Entra-extensie, ondertekenaars voor de Run Command-handler, en geen regel voor wat Windows zelf toestaat), maar NIET de onderdelen met status niet vastgesteld (zie de kolom hierboven; leeg als er geen zijn). Dat is bedoeld: de proef laat zien wat een gehandhaafde lijst blokkeert, zodat platform-signers.json daarmee kan worden gevuld. Een pad-regel is alleen veilig als alleen beheerders er kunnen schrijven; dat meet de ACL-meting van de auditronde (zie de sectie Schrijfrechten op de platformpaden).')
         }
         $firedText = $(if ($state.Fired -eq $true) { 'JA' } elseif ($state.Fired -eq $false) { 'nee' } else { 'niet te zeggen' })
         $lines.Add("- Herstelknop (taak als SYSTEM met CiTool --update-policy per beleid en shutdown /r): gepland om $(Get-VariantTimeText -Utc $state.RecoveryUtc) (venster van de pipeline tot $(Get-VariantTimeText -Utc $state.GraceUntilUtc)); afgegaan: $firedText$(if ($state.FiredEvidence) { " ($($state.FiredEvidence))" } else { '' }); $(if ($null -ne $state.Removal -and $state.Removal.Removed) { 'weggehaald na de tests' } elseif ($state.Fired -eq $true) { 'een eenmalige taak die is afgegaan' } else { 'niet weggehaald (zie hierboven)' }).")

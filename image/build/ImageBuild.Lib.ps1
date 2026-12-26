@@ -364,6 +364,19 @@ function Assert-ImageConfig {
                 }
             }
         }
+        # De ingebouwde platformapplicaties van het testprofiel (postBuild.platformApps, nu alleen edge): de VM staat edge alleen toe als de sites van het testprofiel niet leeg zijn en het plafond van het image
+        # (edge.allowedSites) websites heeft. Een profiel zonder die voorwaarden zou de eerste start laten weigeren, dus de preflight weigert het.
+        $platformApps = @(Get-OptionalProperty -InputObject $postBuild -Name 'platformApps' -Default @())
+        if ($platformApps -ccontains 'edge') {
+            $profileSites = $allowedSites
+            if ($null -ne $sitesProperty) { $profileSites = @($sitesProperty.Value) }
+            if ($allowedSites.Count -eq 0) {
+                $problems.Add('postBuild.platformApps noemt edge, maar edge.allowedSites (het plafond van het image) heeft geen websites: de VM staat edge dan niet toe. Zet websites in edge.allowedSites of haal edge uit postBuild.platformApps.')
+            }
+            elseif (@($profileSites).Count -eq 0) {
+                $problems.Add('postBuild.platformApps noemt edge, maar postBuild.sites is leeg: de VM staat edge alleen toe als het testprofiel websites heeft. Zet websites in postBuild.sites (binnen edge.allowedSites) of haal edge uit postBuild.platformApps.')
+            }
+        }
         # De hulpmiddelen voor toegankelijkheid van het testprofiel (postBuild.accessibility): een profiel kan alleen versmallen, dus elk hulpmiddel staat ook in het plafond (accessibility.allowed).
         $allowedAccessibility = @(Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $config -Name 'accessibility') -Name 'allowed' -Default @())
         foreach ($tool in @(Get-OptionalProperty -InputObject $postBuild -Name 'accessibility' -Default @())) {
@@ -1969,6 +1982,8 @@ function Get-PostBuildSettings {
         Experiment = [string] (Get-OptionalProperty -InputObject $section -Name 'experiment' -Default '')
         Sites = @($sites | ForEach-Object { [string] $_ })
         SitesFromConfig = ($null -ne $sitesProperty)
+        # De ingebouwde platformapplicaties (nu alleen edge) die het testprofiel aan apps toevoegt, naast de startbestanden van de pakketten (postBuild.platformApps).
+        PlatformApps = @(@(Get-OptionalProperty -InputObject $section -Name 'platformApps' -Default @()) | Where-Object { $_ } | ForEach-Object { [string] $_ })
         StartPage = [string] (Get-OptionalProperty -InputObject $section -Name 'startPage' -Default '')
         # De hulpmiddelen voor toegankelijkheid die het testprofiel aanzet (profielveld accessibility, true); de andere twee staan uit (false) zodra deze sleutel er is.
         Accessibility = @(@(Get-OptionalProperty -InputObject $section -Name 'accessibility' -Default @()) | Where-Object { $_ } | ForEach-Object { [string] $_ })
@@ -2019,6 +2034,12 @@ function New-PostBuildProfile {
             if ($id -and -not $apps.Contains($id)) {
                 $apps.Add($id)
             }
+        }
+    }
+    # De ingebouwde platformapplicaties (postBuild.platformApps, nu alleen edge) staan na de apps van de pakketten.
+    foreach ($platformApp in @($settings.PlatformApps)) {
+        if ($platformApp -and -not $apps.Contains($platformApp)) {
+            $apps.Add($platformApp)
         }
     }
     $profile = [ordered]@{

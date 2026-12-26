@@ -288,6 +288,13 @@
           "uniqueItems": true,
           "items": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$" }
         },
+        "platformApps": {
+          "description": "Optioneel. De ingebouwde platformapplicaties die het testprofiel aan apps toevoegt, naast de startbestanden van de pakketten. Nu alleen edge: Microsoft Edge heeft een vast pad (C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe) en hoort bij geen pakket, dus de pipeline leidde het niet af uit de pakketten. Bedoeld voor de auditronde van de toegestane lijst: zonder edge in apps is de positieve controle ctl-edge van de aanvalstest 'absent' en start msedge.exe nooit, dus meet de ronde niet of de lijst Edge toestaat. De VM staat edge alleen toe als de sites van het testprofiel niet leeg zijn en het plafond van het image (edge.allowedSites) websites heeft; de preflight weigert platformApps met edge zonder sites. Zonder deze sleutel is apps alleen wat de pakketten noemen.",
+          "type": "array",
+          "maxItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["edge"] }
+        },
         "startPage": {
           "description": "Optioneel. De startpagina van Edge in het testprofiel: een https-adres zonder poort, met een host uit de sites van het testprofiel (postBuild.sites, standaard edge.allowedSites). Zonder deze waarde heeft het testprofiel geen startPage.",
           "type": "string",

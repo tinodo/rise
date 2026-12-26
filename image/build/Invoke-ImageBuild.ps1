@@ -612,6 +612,14 @@ function New-BuildSummaryLine {
         $lines.Add('')
         foreach ($line in $ladderLines) { $lines.Add($line) }
     }
+    # De platformonderdelen onder de toegestane lijst (CodeIntegrityBlocks.Lib.ps1 en PlatformAcl.Lib.ps1): wat de lijst in de auditronde nog blokkeert (3076 en 3077 per map, bestand, ondertekenaar en UserWriteable) en de ACL-meting.
+    $platformLines = @(Get-OptionalProperty -InputObject $Facts -Name 'PlatformLines' -Default @())
+    if ($platformLines.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Platformonderdelen onder de toegestane lijst (alleen lezen)')
+        $lines.Add('')
+        foreach ($line in $platformLines) { $lines.Add($line) }
+    }
     # De diagnose van een eerste start die niet klaar kwam (FirstBootDiagnose.Lib.ps1): per test-VM een korte regel of de volledige diagnose.
     $diagnoseLines = @(Get-OptionalProperty -InputObject $Facts -Name 'DiagnoseLines' -Default @())
     if ($diagnoseLines.Count -gt 0) {
@@ -729,6 +737,7 @@ function Invoke-ImageBuildAzure {
         LadderLines = @()
         StartLines = @()
         BootLines = @()
+        PlatformLines = @()
         PatternRows = @()
         AuditVersion = (Test-AuditVersion -Config $config)
         Warnings = @()
@@ -826,6 +835,7 @@ function Invoke-ImageBuildAzure {
             $facts.LadderLines = @(Get-OptionalProperty -InputObject $hook -Name 'LadderLines' -Default @())
             $facts.StartLines = @(Get-OptionalProperty -InputObject $hook -Name 'StartLines' -Default @())
             $facts.BootLines = @(Get-OptionalProperty -InputObject $hook -Name 'BootLines' -Default @())
+            $facts.PlatformLines = @(Get-OptionalProperty -InputObject $hook -Name 'PlatformLines' -Default @())
             $facts.PatternRows = @(Get-OptionalProperty -InputObject $hook -Name 'PatternRows' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
                 # De reden staat in de fout, en dus bovenaan de samenvatting (de rij Fout): een kanarie die niet blokkeert, staat altijd eerst.

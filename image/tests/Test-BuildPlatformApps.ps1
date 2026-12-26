@@ -1,0 +1,91 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+. (Join-Path (Get-ImageRoot) 'build\PostBuild.Lib.ps1')
+
+# De platformapplicaties van het testprofiel (postBuild.platformApps) en de configuratie voor de auditronde met de toegestane lijst v2 (rise-smoke-deny-audit-edge.json): het schema, de instellingen, het
+# testprofiel (apps), de preflight (edge vraagt websites) en de configuratie zelf (gelijk aan rise-smoke-deny.json op platformApps na).
+
+$root = Get-RepositoryRoot
+$auditFile = Join-Path $root 'image\config\rise-smoke-deny-audit-edge.json'
+$auditText = Get-Content -LiteralPath $auditFile -Raw
+$platformAppsText = '"platformApps": ["edge"]'
+
+Invoke-ImageTest -Name 'Schema: postBuild.platformApps accepteert [edge] en een lege lijst, en weigert een andere naam, hoofdletters, een dubbele naam, twee namen en een tekst in plaats van een lijst' -Action {
+    Assert-True $auditText.Contains($platformAppsText) 'de configuratie vraagt edge'
+    Assert-ImageConfig -ConfigText $auditText -CheckPacks
+    Assert-ImageConfig -ConfigText $auditText.Replace($platformAppsText, '"platformApps": []') -CheckPacks
+    foreach ($invalid in '["chrome"]', '["EDGE"]', '["edge", "edge"]', '["edge", "chrome"]', '"edge"', '[1]') {
+        Assert-Throws { Assert-ImageConfig -ConfigText $auditText.Replace($platformAppsText, "`"platformApps`": $invalid") -CheckPacks } 'schema' "het schema weigert platformApps $invalid"
+    }
+    $schema = Get-Content -LiteralPath (Join-Path $root 'image\schemas\image-config.schema.json') -Raw | ConvertFrom-Json
+    Assert-Equal 'edge' (@($schema.properties.postBuild.properties.platformApps.items.enum) -join ',') 'de enum van het schema'
+}
+
+Invoke-ImageTest -Name 'Instellingen en testprofiel: edge komt na de apps van de pakketten in apps, zonder de sleutel is apps alleen wat de pakketten noemen, en een app die al in een pakket staat komt niet dubbel' -Action {
+    $audit = Read-ImageConfig -Path 'image/config/rise-smoke-deny-audit-edge.json' -CheckPacks
+    $plain = Read-ImageConfig -Path 'image/config/rise-smoke-deny.json' -CheckPacks
+    Assert-Equal 'edge' (@((Get-PostBuildSettings -Config $audit).PlatformApps) -join ',') 'de instelling'
+    Assert-Equal 0 @((Get-PostBuildSettings -Config $plain).PlatformApps).Count 'zonder de sleutel geen platformapplicaties'
+    Assert-Equal 0 @((Get-PostBuildSettings -Config ([pscustomobject]@{ galleries = @([pscustomobject]@{ name = 'g1' }) })).PlatformApps).Count 'zonder sectie postBuild ook niet'
+    $plainApps = @((New-PostBuildProfile -Config $plain).Profile.apps)
+    $auditProfile = New-PostBuildProfile -Config $audit
+    Assert-Equal (($plainApps + 'edge') -join ',') (@($auditProfile.Profile.apps) -join ',') 'edge staat achter de apps van de pakketten'
+    Assert-True ($auditProfile.Json -match '"apps":\[[^\]]*"edge"\]') "het profiel in JSON noemt edge ($($auditProfile.Json))"
+    Assert-True ($null -eq $audit.postBuild.PSObject.Properties['sites']) 'de configuratie heeft zelf geen postBuild.sites'
+    Assert-Equal 'example.com' (@($auditProfile.Profile.sites) -join ',') 'de sites van het profiel zijn het plafond van het image'
+
+    # Een pakket dat zelf een startbestand edge heeft: edge komt maar een keer in apps.
+    $fake = Join-Path ([IO.Path]::GetTempPath()) ('rise-platformapps-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $packFolder = Join-Path $fake 'image\packs\rise-testapp'
+        New-Item -ItemType Directory -Force -Path $packFolder | Out-Null
+        [IO.File]::WriteAllText((Join-Path $packFolder 'pack.json'), '{"schemaVersion":1,"name":"rise-testapp","startFiles":[{"id":"rise-testapp"},{"id":"edge"}]}', [Text.UTF8Encoding]::new($false))
+        $once = New-PostBuildProfile -Config $audit -RepositoryRoot $fake
+        Assert-Equal 'rise-testapp,edge' (@($once.Profile.apps) -join ',') 'edge staat maar een keer in apps'
+    }
+    finally {
+        Remove-Item -LiteralPath $fake -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-ImageTest -Name 'Preflight: edge in postBuild.platformApps vraagt websites: een lege postBuild.sites of een plafond zonder websites wordt geweigerd, en sites binnen het plafond zijn goed' -Action {
+    Assert-ImageConfig -ConfigText $auditText -CheckPacks
+    $emptySites = $auditText.Replace($platformAppsText, $platformAppsText + ",`n    `"sites`": []")
+    Assert-Throws { Assert-ImageConfig -ConfigText $emptySites -CheckPacks } 'postBuild\.platformApps noemt edge, maar postBuild\.sites is leeg' 'een lege lijst sites in het testprofiel'
+    $noCeiling = $auditText.Replace('"allowedSites": ["example.com"]', '"allowedSites": []')
+    Assert-Throws { Assert-ImageConfig -ConfigText $noCeiling -CheckPacks } 'edge\.allowedSites \(het plafond van het image\) heeft geen websites' 'een plafond zonder websites'
+    $narrow = $auditText.Replace($platformAppsText, $platformAppsText + ",`n    `"sites`": [`"example.com`"]")
+    Assert-ImageConfig -ConfigText $narrow -CheckPacks
+    # Zonder edge in platformApps gelden die eisen niet: een leeg testprofiel blijft toegestaan.
+    $withoutEdge = $emptySites.Replace($platformAppsText, '"platformApps": []')
+    Assert-ImageConfig -ConfigText $withoutEdge -CheckPacks
+}
+
+Invoke-ImageTest -Name 'Configuratie rise-smoke-deny-audit-edge.json: gelijk aan rise-smoke-deny.json op platformApps na, geen experiment en geen variant, de applicatiecontrole in audit met de verbodsbasis gehandhaafd, en het testprofiel noemt edge' -Action {
+    $base = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-deny.json') -Raw | ConvertFrom-Json
+    $audit = $auditText | ConvertFrom-Json
+    $audit.postBuild.PSObject.Properties.Remove('platformApps')
+    Assert-Equal ($base | ConvertTo-Json -Depth 20) ($audit | ConvertTo-Json -Depth 20) 'verder gelijk aan rise-smoke-deny.json'
+    $config = Read-ImageConfig -Path 'image/config/rise-smoke-deny-audit-edge.json' -CheckPacks
+    $settings = Get-PostBuildSettings -Config $config
+    Assert-True ($settings.Enabled -and $settings.SafetyNetMinutes -eq 12) 'met de tests aan en het veiligheidsnet van 12 minuten'
+    Assert-Equal '' $settings.Experiment 'geen foutinjectie: dit is een gewone auditronde'
+    Assert-True (-not $settings.AppControlVariant.Active) 'geen gehandhaafde variant: de toegestane lijst staat in audit'
+    Assert-Equal 'audit' $config.appControl.mode 'de applicatiecontrole staat in audit'
+    Assert-Equal 'enforced' $config.appControl.denyBase 'de verbodsbasis is gehandhaafd'
+    Assert-True ($config.edge.allowedSites.Count -gt 0) 'het plafond heeft websites (edge vraagt dat)'
+
+    # De variant met de overlay van de payload (rise-smoke-deny-audit-edge-overlay.json): dezelfde configuratie met postBuild.payloadOverlay, voor een versie van voor #122 (zonder Test-RisePlatformPaths in het image).
+    $overlayText = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-deny-audit-edge-overlay.json') -Raw
+    $overlay = $overlayText | ConvertFrom-Json
+    Assert-True ($overlay.postBuild.payloadOverlay -eq $true) 'de overlay staat aan'
+    $overlay.postBuild.PSObject.Properties.Remove('payloadOverlay')
+    Assert-Equal ($auditText | ConvertFrom-Json | ConvertTo-Json -Depth 20) ($overlay | ConvertTo-Json -Depth 20) 'verder gelijk aan rise-smoke-deny-audit-edge.json'
+    Assert-ImageConfig -ConfigText $overlayText -CheckPacks
+    Assert-True ((Get-PostBuildSettings -Config (Read-ImageConfig -Path 'image/config/rise-smoke-deny-audit-edge-overlay.json' -CheckPacks)).PayloadOverlay) 'de instellingen: de overlay staat aan'
+    Assert-True (-not $settings.PayloadOverlay) 'de gewone auditconfiguratie heeft de overlay niet: haar test telt als een echte test'
+}
+
+Write-TestSummary

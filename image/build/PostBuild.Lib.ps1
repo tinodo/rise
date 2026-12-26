@@ -19,6 +19,8 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'AppIdMeasurement.Lib.ps1')
 . (Join-Path $PSScriptRoot 'ButtonProof.Lib.ps1')
 . (Join-Path $PSScriptRoot 'BootEvidence.Lib.ps1')
+. (Join-Path $PSScriptRoot 'CodeIntegrityBlocks.Lib.ps1')
+. (Join-Path $PSScriptRoot 'PlatformAcl.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -2288,6 +2290,14 @@ function Format-TestVmLine {
     if ($null -ne $Result.Evidence) {
         $lines.Add("  - Bewijs voor de ondertekenaars: $($Result.Evidence.Summary)")
         foreach ($line in @($Result.Evidence.Lines)) { $lines.Add("    - $line") }
+        $blocksSummary = Get-OptionalProperty -InputObject $Result.Evidence -Name 'Blocks' -Default $null
+        if ($null -ne $blocksSummary -and $blocksSummary.Ok) {
+            $lines.Add("  - Wat de toegestane lijst nog blokkeert (alleen lezen): 3076: $($blocksSummary.Counts['3076']), 3077: $($blocksSummary.Counts['3077']) voor $($blocksSummary.Files) verschillende bestanden; zie de sectie 'Platformonderdelen onder de toegestane lijst' hieronder.")
+        }
+    }
+    $platformAcl = Get-OptionalProperty -InputObject $Result -Name 'PlatformAcl' -Default $null
+    if ($null -ne $platformAcl) {
+        $lines.Add("  - ACL-meting van de platformpaden (alleen lezen): $(Get-PlatformAclOutcomeText -State $platformAcl) Zie de sectie 'Platformonderdelen onder de toegestane lijst' hieronder.")
     }
     if ($Result.FirstBootState) {
         $lines.Add('  - Staat van de eerste start op de VM:')
