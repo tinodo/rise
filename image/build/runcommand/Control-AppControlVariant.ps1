@@ -3,15 +3,16 @@
 # Language Mode loopt (Build-AppControlVariant.ps1 heeft FullLanguage nodig en draait daarom alleen voor de activering). De pipeline zet voor dit script $RiseVariantPart en de gegevens van het deel:
 #   state     de beleidsbestanden van RISE volgens CiTool (verbodsbasis en toegestane lijst: versie, geladen, auditoptie), de opstarttijd en de taalmodus van deze sessie;
 #   activate  CiTool.exe --update-policy met de gehandhaafde variant ($RiseVariantCip, $RiseVariantCipSha): het pad moet onder $RiseVariantRoot\enforced of \recovery staan en de SHA-256 moet kloppen;
-#   task      de staat van de herstelknop (de taak RISE-Variant-Recovery): bestaat ze, is ze afgegaan (laatste uitvoering en uitkomst) en wanneer gaat ze af;
-#   remove    de herstelknop weghalen (Unregister-ScheduledTask, anders schtasks /delete) en controleren dat ze weg is;
+#   task      de staat van de herstelknop: de taak RISE-Variant-Recovery (CiTool) en de taak RISE-Variant-Restart (de herstart, los van CiTool): bestaat ze, is ze afgegaan (laatste uitvoering en uitkomst) en wanneer gaat ze af;
+#   remove    de taken van de herstelknop weghalen (RISE-Variant-Recovery, RISE-Variant-Restart en de waarnemer RISE-Variant-Observer; Unregister-ScheduledTask, anders schtasks /delete) en controleren dat ze weg zijn;
 #   window    wat de gehandhaafde variant blokkeerde vanaf $RiseVariantSince (yyyy-MM-ddTHH:mm:ssZ): gebeurtenissen 3077 van Code Integrity, per bestand geteld, met de uitgever uit 3089 (zelfde
 #             ActivityID), het proces, het ondertekeningsniveau en het beleid (de rol volgt uit de naam: RISE-AppControl-Deny of -Allow). Bij meer dan 8 bestanden (een gehandhaafde toegestane lijst)
 #             eerst per uitgever (UITGEVER) en per map (MAP) het aantal bestanden en voorbeelden. Alleen lezen; de XML komt van wevtutil qe.
 #   history   de geschiedenis van de herstelknop volgens Taakplanner (het logboek Microsoft-Windows-TaskScheduler/Operational, dat Build-AppControlVariant.ps1 aanzet): of ze aan staat en per
-#             gebeurtenis van de taak (taak gestart, actie gestart, actie klaar met haar afsluitcode, actie mislukt) de tijd, het nummer, het programma (alleen de bestandsnaam) en de code, plus wat
-#             de pipeline nodig heeft: wanneer de taak begon, hoeveel acties begonnen, klaar waren of mislukten, en de afsluitcode van CiTool (ciExits: bij meer dan een actie met een dubbele punt ertussen, in volgorde)
-#             en van de actie die de VM herstart (rebootExit). Alleen lezen; de XML komt van wevtutil qe.
+#             gebeurtenis van de taken Recovery en Restart (taak gestart, actie gestart, actie klaar met haar afsluitcode, actie mislukt, taak gestopt) de tijd, het nummer, het programma (alleen de bestandsnaam),
+#             de code en de taak (herstel of herstart), plus wat de pipeline nodig heeft: wanneer de taak begon, hoeveel acties begonnen, klaar waren of mislukten, en de afsluitcode van CiTool (ciExits: bij meer dan
+#             een actie met een dubbele punt ertussen, in volgorde) en van de actie die de VM herstart (rebootExit). Alleen lezen; de XML komt van wevtutil qe.
+#   knob      knob.log onder de map van de variant (geschreven door de waarnemer RISE-Variant-Observer): per regel een tijd en wat de waarnemer zag, de laatste regels. Alleen lezen.
 # De uitvoer is korter dan 4096 tekens (de grens van Run Command), gemaskeerd (GUID's, SID's, gebruikersmappen, namen van e-mailadressen) en eindigt met
 # RISE-VCONTROL {"ok":true,"part":"state",...}. De tests zetten $RiseVariantProviders (nepbronnen) en $RiseVariantRoot.
 $ErrorActionPreference = 'Continue'
@@ -21,6 +22,10 @@ $root = 'C:\Windows\Temp\rise-variant'
 if (Test-Path variable:RiseVariantRoot) { $root = [string] $RiseVariantRoot }
 $taskName = 'RISE-Variant-Recovery'
 if (Test-Path variable:RiseVariantTaskName) { $taskName = [string] $RiseVariantTaskName }
+$restartName = 'RISE-Variant-Restart'
+if (Test-Path variable:RiseVariantRestartTaskName) { $restartName = [string] $RiseVariantRestartTaskName }
+$observerName = 'RISE-Variant-Observer'
+if (Test-Path variable:RiseVariantObserverTaskName) { $observerName = [string] $RiseVariantObserverTaskName }
 $sinceText = ''
 if (Test-Path variable:RiseVariantSince) { $sinceText = [string] $RiseVariantSince }
 $cipPath = ''
@@ -184,17 +189,25 @@ $script:Default['Events'] = {
     if ($LASTEXITCODE -ne 0) { throw ('wevtutil qe mislukte (afsluitcode ' + $LASTEXITCODE + ')') }
     @([regex]::Matches(($lines -join "`n"), '(?s)<Event[ >].*?</Event>') | ForEach-Object { $_.Value })
 }
-# De geschiedenis van de taak volgens Taakplanner: of het logboek aan staat (wevtutil gl) en de gebeurtenissen van de taak, de oudste eerst (wevtutil qe; de naam van de taak staat in de gegevens als \naam).
+# De geschiedenis van de taken volgens Taakplanner: of het logboek aan staat (wevtutil gl) en de gebeurtenissen van de taken, de oudste eerst (wevtutil qe; de naam van de taak staat in de gegevens als \naam).
 $script:Default['History'] = {
-    param($Name, $Max)
+    param($Names, $Max)
     $exe = Join-Path $env:SystemRoot 'System32\wevtutil.exe'
     $logName = 'Microsoft-Windows-TaskScheduler/Operational'
     $info = @(& $exe gl $logName 2>&1 | ForEach-Object { "$_" })
     $enabled = [regex]::IsMatch(($info -join "`n"), '(?im)^\s*enabled:\s*true\s*$')
-    $query = "*[EventData[Data[@Name='TaskName']='\" + $Name + "' or Data[@Name='TaskName']='" + $Name + "']]"
+    $terms = @()
+    foreach ($taskLeaf in @($Names)) { $terms += ("Data[@Name='TaskName']='\" + $taskLeaf + "' or Data[@Name='TaskName']='" + $taskLeaf + "'") }
+    $query = '*[EventData[' + ($terms -join ' or ') + ']]'
     $lines = @(& $exe qe $logName ('/q:' + $query) ('/c:' + $Max) '/rd:false' '/f:xml' 2>&1 | ForEach-Object { "$_" })
     if ($LASTEXITCODE -ne 0) { throw ('wevtutil qe mislukte (afsluitcode ' + $LASTEXITCODE + ')') }
     @{ Enabled = $enabled; Events = @([regex]::Matches(($lines -join "`n"), '(?s)<Event[ >].*?</Event>') | ForEach-Object { $_.Value }) }
+}
+# knob.log (de waarnemer schrijft er elke 10 seconden een regel in): de laatste regels; een bestand dat er niet is, geeft Exists false.
+$script:Default['KnobLog'] = {
+    param($Path, $Tail)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ Exists = $false; Lines = @() } }
+    @{ Exists = $true; Lines = @(Get-Content -LiteralPath $Path -Tail $Tail -ErrorAction Stop | ForEach-Object { [string] $_ }) }
 }
 
 function Get-Data {
@@ -332,16 +345,21 @@ function Invoke-ActivatePart {
     return (',"exit":' + $exit)
 }
 
-function Invoke-TaskPart {
-    $info = Get-Data -Name 'TaskInfo' -Arguments @($taskName)
+$taskKeys = @{ Found = 'found'; Ran = 'ran'; State = 'state'; Result = 'lastResult'; Last = 'last' }
+$restartKeys = @{ Found = 'restartFound'; Ran = 'restartRan'; State = 'restartState'; Result = 'restartResult'; Last = 'restartLast' }
+
+# De staat van een taak van de herstelknop: een regel in de uitvoer en de velden van de resultaatregel (de sleutels per taak staan in $Keys).
+function Get-OneTask {
+    param([string] $Name, $Keys)
+    $info = Get-Data -Name 'TaskInfo' -Arguments @($Name)
     if (-not $info.Ok) {
         Add-Line ('TAAK niet gelezen (' + $info.Error + ')')
         $script:stats['ok'] = 'false'
-        return ',"found":"unknown"'
+        return (',"' + $Keys['Found'] + '":"unknown"')
     }
     if ((Get-Scalar $info.Value 'Found') -ne 'True') {
-        Add-Line ('TAAK ' + $taskName + ' bestaat niet')
-        return ',"found":"false","ran":"false"'
+        Add-Line ('TAAK ' + $Name + ' bestaat niet')
+        return (',"' + $Keys['Found'] + '":"false","' + $Keys['Ran'] + '":"false"')
     }
     $last = $null
     $lastText = Get-Scalar $info.Value 'Last'
@@ -352,23 +370,33 @@ function Invoke-TaskPart {
     $nextText = Get-Scalar $info.Value 'Next'
     if ($nextText -ne '') { try { $next = [datetime] $nextText } catch { $next = $null } }
     $result = Get-Scalar $info.Value 'Result'
-    Add-Line ('TAAK ' + $taskName + ' bestaat; staat ' + (Get-Scalar $info.Value 'State') + '; laatste uitvoering ' + $(if ($ran -eq 'true') { Format-Time $last } else { 'nooit' }) + ' met uitkomst ' + $result + '; volgende ' + $(if ($next -is [datetime]) { Format-Time $next } else { 'geen' }))
-    return (',"found":"true","ran":"' + $ran + '","state":"' + (ConvertTo-Token (Get-Scalar $info.Value 'State') 20) + '","lastResult":"' + (ConvertTo-Token $result 20) + '","last":"' + $(if ($ran -eq 'true') { ConvertTo-Token ($last.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') + 'Z') 30 } else { '' }) + '"')
+    Add-Line ('TAAK ' + $Name + ' bestaat; staat ' + (Get-Scalar $info.Value 'State') + '; laatste uitvoering ' + $(if ($ran -eq 'true') { Format-Time $last } else { 'nooit' }) + ' met uitkomst ' + $result + '; volgende ' + $(if ($next -is [datetime]) { Format-Time $next } else { 'geen' }))
+    return (',"' + $Keys['Found'] + '":"true","' + $Keys['Ran'] + '":"' + $ran + '","' + $Keys['State'] + '":"' + (ConvertTo-Token (Get-Scalar $info.Value 'State') 20) + '","' + $Keys['Result'] + '":"' + (ConvertTo-Token $result 20) + '","' + $Keys['Last'] + '":"' + $(if ($ran -eq 'true') { ConvertTo-Token ($last.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') + 'Z') 30 } else { '' }) + '"')
+}
+
+function Invoke-TaskPart {
+    return ((Get-OneTask -Name $taskName -Keys $taskKeys) + (Get-OneTask -Name $restartName -Keys $restartKeys))
 }
 
 function Invoke-RemovePart {
-    $before = Get-Data -Name 'TaskInfo' -Arguments @($taskName)
-    $existed = $false
-    if ($before.Ok -and ((Get-Scalar $before.Value 'Found') -eq 'True')) { $existed = $true }
-    if ($existed) {
-        $removed = Get-Data -Name 'RemoveTask' -Arguments @($taskName)
-        if (-not $removed.Ok) { Add-Line ('HERSTELKNOP weghalen gaf een fout (' + $removed.Error + ')') }
+    $existedAny = $false
+    $allGone = $true
+    foreach ($name in @($taskName, $restartName, $observerName)) {
+        $before = Get-Data -Name 'TaskInfo' -Arguments @($name)
+        $existed = $false
+        if ($before.Ok -and ((Get-Scalar $before.Value 'Found') -eq 'True')) { $existed = $true }
+        if ($existed) {
+            $existedAny = $true
+            $removed = Get-Data -Name 'RemoveTask' -Arguments @($name)
+            if (-not $removed.Ok) { Add-Line ('HERSTELKNOP weghalen gaf een fout (' + $removed.Error + ')') }
+        }
+        $after = Get-Data -Name 'TaskInfo' -Arguments @($name)
+        $gone = ($after.Ok -and ((Get-Scalar $after.Value 'Found') -ne 'True'))
+        Add-Line ('HERSTELKNOP ' + $name + ': ' + $(if (-not $existed) { 'was er niet' } elseif ($gone) { 'weggehaald' } else { 'NIET weggehaald' }))
+        if (-not $gone) { $allGone = $false }
     }
-    $after = Get-Data -Name 'TaskInfo' -Arguments @($taskName)
-    $gone = ($after.Ok -and ((Get-Scalar $after.Value 'Found') -ne 'True'))
-    Add-Line ('HERSTELKNOP ' + $taskName + ': ' + $(if (-not $existed) { 'was er niet' } elseif ($gone) { 'weggehaald' } else { 'NIET weggehaald' }))
-    if (-not $gone) { $script:stats['ok'] = 'false' }
-    return (',"existed":"' + $existed.ToString().ToLower() + '","removed":"' + $gone.ToString().ToLower() + '"')
+    if (-not $allGone) { $script:stats['ok'] = 'false' }
+    return (',"existed":"' + $existedAny.ToString().ToLower() + '","removed":"' + $allGone.ToString().ToLower() + '"')
 }
 
 function Invoke-WindowPart {
@@ -492,7 +520,7 @@ function Get-HistoryCode {
 }
 
 function Invoke-HistoryPart {
-    $read = Get-Data -Name 'History' -Arguments @($taskName, 60)
+    $read = Get-Data -Name 'History' -Arguments @(@($taskName, $restartName), 60)
     if (-not $read.Ok) {
         Add-Line ('GESCHIEDENIS niet gelezen (' + $read.Error + ')')
         $script:stats['ok'] = 'false'
@@ -518,6 +546,10 @@ function Invoke-HistoryPart {
         if ($m.Success) { $time = $m.Groups[1].Value + 'T' + $m.Groups[2].Value + 'Z' }
         $action = Get-Leaf -Path (Get-XmlData -Event $e -Names @('ActionName'))
         if ($action -eq '') { $action = '-' }
+        $taskLeaf = Get-Leaf -Path (Get-XmlData -Event $e -Names @('TaskName'))
+        $taskLabel = '-'
+        if ($taskLeaf -eq $taskName) { $taskLabel = 'herstel' }
+        if ($taskLeaf -eq $restartName) { $taskLabel = 'herstart' }
         $result = Get-HistoryCode -Text (Get-XmlData -Event $e -Names @('ResultCode'))
         $errorCode = Get-HistoryCode -Text (Get-XmlData -Event $e -Names @('ErrorCode'))
         if ((($id -eq '100') -or ($id -eq '129') -or ($id -eq '200')) -and ($started -eq '')) { $started = $time }
@@ -528,9 +560,9 @@ function Invoke-HistoryPart {
             if ($action -like 'shutd*') { $rebootExit = $result }
         }
         if (($id -eq '101') -or ($id -eq '202') -or ($id -eq '203')) { $failed = $failed + 1 }
-        $rows = $rows + @('GEBEURTENIS ' + $(if ($time -ne '') { $time } else { 'onbekend' }) + ' id=' + $id + ' actie=' + $action + ' code=' + $result + ' fout=' + $errorCode)
+        $rows = $rows + @('GEBEURTENIS ' + $(if ($time -ne '') { $time } else { 'onbekend' }) + ' id=' + $id + ' actie=' + $action + ' code=' + $result + ' fout=' + $errorCode + ' taak=' + $taskLabel)
     }
-    Add-Line ('GESCHIEDENIS van Taakplanner ' + $(if ($enabled -eq 'true') { 'aan' } else { 'UIT (er is niets vastgelegd)' }) + '; ' + $events.Count + ' gebeurtenissen van de taak ' + $taskName + '; acties gestart ' + $actions + ', klaar ' + $done + ', mislukt ' + $failed)
+    Add-Line ('GESCHIEDENIS van Taakplanner ' + $(if ($enabled -eq 'true') { 'aan' } else { 'UIT (er is niets vastgelegd)' }) + '; ' + $events.Count + ' gebeurtenissen van de taken ' + $taskName + ' en ' + $restartName + '; acties gestart ' + $actions + ', klaar ' + $done + ', mislukt ' + $failed)
     $shown = 0
     foreach ($row in $rows) {
         if ($shown -ge 24) { break }
@@ -541,6 +573,23 @@ function Invoke-HistoryPart {
     return (',"enabled":"' + $enabled + '","events":' + $events.Count + ',"started":"' + (ConvertTo-Token $started 30) + '","actions":' + $actions + ',"done":' + $done + ',"failed":' + $failed + ',"ciExits":"' + (ConvertTo-Token ($ciExits -join ':') 60) + '","rebootExit":"' + (ConvertTo-Token $rebootExit 14) + '"')
 }
 
+function Invoke-KnobPart {
+    $path = $root.TrimEnd('\') + '\knob.log'
+    $read = Get-Data -Name 'KnobLog' -Arguments @($path, 45)
+    if (-not $read.Ok) {
+        Add-Line ('KNOB knob.log niet gelezen (' + $read.Error + ')')
+        $script:stats['ok'] = 'false'
+        return ',"exists":"unknown","lines":0'
+    }
+    if ((Get-Scalar $read.Value 'Exists') -ne 'True') {
+        Add-Line 'KNOB knob.log bestaat niet: de waarnemer heeft niets geschreven'
+        return ',"exists":"false","lines":0'
+    }
+    $lines = @(Get-List $read.Value 'Lines')
+    foreach ($line in $lines) { Add-Line ('KNOB ' + [string] $line) 170 }
+    return (',"exists":"true","lines":' + $lines.Count)
+}
+
 $tail = ''
 $known = $true
 if ($part -eq 'state') { $tail = Invoke-StatePart }
@@ -549,6 +598,7 @@ elseif ($part -eq 'task') { $tail = Invoke-TaskPart }
 elseif ($part -eq 'remove') { $tail = Invoke-RemovePart }
 elseif ($part -eq 'window') { $tail = Invoke-WindowPart }
 elseif ($part -eq 'history') { $tail = Invoke-HistoryPart }
+elseif ($part -eq 'knob') { $tail = Invoke-KnobPart }
 else { $known = $false }
 
 Write-Output ('VARIANT-CONTROL begin ' + (ConvertTo-Token $part 20))

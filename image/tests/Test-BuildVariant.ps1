@@ -66,7 +66,7 @@ function Format-SimTime {
 # terug is; de herstart brengt de agent niet terug, de herstelknop wel).
 function Reset-Sim {
     param([string] $Scenario = 'enforced', [hashtable] $Option = @{})
-    $defaults = @{ FireAfterMinutes = 0; CanarySeconds = 30; Blocks = 'default'; LanguageMode = 'ConstrainedLanguage'; TaskRemoveFails = $false; WindowFails = $false; ActivateFailsFor = ''; HistoryOff = $false; HistoryFails = $false; CiExit = '0' }
+    $defaults = @{ FireAfterMinutes = 0; CanarySeconds = 30; Blocks = 'default'; LanguageMode = 'ConstrainedLanguage'; TaskRemoveFails = $false; WindowFails = $false; ActivateFailsFor = ''; HistoryOff = $false; HistoryFails = $false; CiExit = '0'; KnobMissing = $false; KnobFails = $false; ObserverOff = $false }
     foreach ($key in $Option.Keys) { $defaults[$key] = $Option[$key] }
     $script:Now = $baseTime
     Clear-AzDeploymentValidation
@@ -108,10 +108,11 @@ function Reset-Sim {
 
 # De herstelknop gaat af als het tijdstip voorbij is (alleen in de scenario's waarin ze afgaat): de auditkopie van elk geactiveerd beleid komt terug, de VM herstart en de agent antwoordt na 2 minuten weer. De scenario's
 # van de proef van de herstelknop (knop-proef, ButtonProof.Lib.ps1) activeren niets: proof (de auditkopie van de verbodsbasis wordt geladen), proof-allow (de verbodsbasis staat al gehandhaafd en de proef gebruikt de lijst),
-# proof-ci-fails (CiTool geeft een fout, de VM herstart toch), proof-dead (de VM komt niet meer terug) en proof-no-fire (de knop gaat nooit af en de VM draait door).
+# proof-ci-fails (CiTool geeft een fout, de VM herstart toch), proof-dead (de VM komt niet meer terug), proof-no-fire (de knop gaat nooit af en de VM draait door), proof-no-restart (CiTool zet de herstelversie maar de
+# VM herstart niet en blijft antwoorden) en proof-ci-hangs (CiTool keert niet terug, het herstelbeleid is wel actief en de herstart van de eigen taak komt toch).
 function Update-Sim {
     $sim = $script:Sim
-    if ($sim.TaskRegistered -and -not $sim.TaskRan -and $sim.Scenario -in 'fired', 'fired-late', 'allow-lost', 'proof', 'proof-allow', 'proof-ci-fails', 'proof-dead' -and $script:Now -ge $sim.TaskFireUtc) {
+    if ($sim.TaskRegistered -and -not $sim.TaskRan -and $sim.Scenario -in 'fired', 'fired-late', 'allow-lost', 'proof', 'proof-allow', 'proof-ci-fails', 'proof-dead', 'proof-no-restart', 'proof-ci-hangs' -and $script:Now -ge $sim.TaskFireUtc) {
         $sim.TaskRan = $true
         $sim.TaskLastRunUtc = $sim.TaskFireUtc
         if ($sim.Scenario -like 'proof*') {
@@ -125,6 +126,8 @@ function Update-Sim {
             if ($sim.AllowStaged) { $sim.AllowLoaded = 'recovery' }
             $sim.Dead = $false
         }
+        # De VM herstart niet: de opstarttijd verandert niet en de agent blijft antwoorden.
+        if ($sim.Scenario -eq 'proof-no-restart') { return }
         $sim.BootUtc = $sim.TaskFireUtc.AddSeconds(15)
         $sim.DownUntil = $sim.TaskFireUtc.AddSeconds(135)
     }
@@ -187,9 +190,10 @@ function Get-SimControlAnswer {
             return "ACTIVEER CiTool --update-policy gaf afsluitcode 0`nRISE-VCONTROL {`"ok`":true,`"part`":`"activate`",`"exit`":0}"
         }
         'task' {
-            if (-not $sim.TaskRegistered) { return 'RISE-VCONTROL {"ok":true,"part":"task","found":"false","ran":"false"}' }
+            if (-not $sim.TaskRegistered) { return 'RISE-VCONTROL {"ok":true,"part":"task","found":"false","ran":"false","restartFound":"false","restartRan":"false"}' }
             $ran = $(if ($sim.TaskRan) { 'true' } else { 'false' })
-            return ('TAAK RISE-Variant-Recovery bestaat' + "`n" + 'RISE-VCONTROL {"ok":true,"part":"task","found":"true","ran":"' + $ran + '","state":"Ready","lastResult":"0","last":"' + $(if ($sim.TaskRan) { Format-SimTime $sim.TaskLastRunUtc } else { '' }) + '"}')
+            $restartRan = $(if ($sim.TaskRan -and $sim.Scenario -ne 'proof-no-restart') { 'true' } else { 'false' })
+            return ('TAAK RISE-Variant-Recovery bestaat' + "`n" + 'RISE-VCONTROL {"ok":true,"part":"task","found":"true","ran":"' + $ran + '","state":"Ready","lastResult":"0","last":"' + $(if ($sim.TaskRan) { Format-SimTime $sim.TaskLastRunUtc } else { '' }) + '","restartFound":"true","restartRan":"' + $restartRan + '","restartState":"Ready","restartResult":"0","restartLast":"' + $(if ($restartRan -eq 'true') { Format-SimTime $sim.TaskLastRunUtc } else { '' }) + '"}')
         }
         'remove' {
             if ($sim.Option.TaskRemoveFails) { return 'HERSTELKNOP RISE-Variant-Recovery: NIET weggehaald' + "`n" + 'RISE-VCONTROL {"ok":false,"part":"remove","existed":"true","removed":"false"}' }
@@ -201,18 +205,44 @@ function Get-SimControlAnswer {
             if ($sim.Option.HistoryFails) { return 'RISE-VCONTROL {"ok":false,"part":"history","enabled":"unknown","events":0}' }
             $enabled = $(if ($sim.Option.HistoryOff) { 'false' } else { 'true' })
             if ($enabled -eq 'false' -or -not $sim.TaskRan) {
-                return ('GESCHIEDENIS van Taakplanner ' + $(if ($enabled -eq 'true') { 'aan' } else { 'UIT (er is niets vastgelegd)' }) + '; 0 gebeurtenissen van de taak RISE-Variant-Recovery; acties gestart 0, klaar 0, mislukt 0' + "`n" + 'RISE-VCONTROL {"ok":true,"part":"history","enabled":"' + $enabled + '","events":0,"started":"","actions":0,"done":0,"failed":0,"ciExits":"","rebootExit":""}')
+                return ('GESCHIEDENIS van Taakplanner ' + $(if ($enabled -eq 'true') { 'aan' } else { 'UIT (er is niets vastgelegd)' }) + '; 0 gebeurtenissen van de taken RISE-Variant-Recovery en RISE-Variant-Restart; acties gestart 0, klaar 0, mislukt 0' + "`n" + 'RISE-VCONTROL {"ok":true,"part":"history","enabled":"' + $enabled + '","events":0,"started":"","actions":0,"done":0,"failed":0,"ciExits":"","rebootExit":""}')
             }
             $start = $sim.TaskLastRunUtc
             $ci = [string] $sim.Option.CiExit
+            $hangs = ($sim.Scenario -eq 'proof-ci-hangs')
+            $noRestart = ($sim.Scenario -eq 'proof-no-restart')
             $rows = @(
-                ('GEBEURTENIS ' + (Format-SimTime $start) + ' id=100 actie=- code=- fout=-')
-                ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(1)) + ' id=200 actie=CiTool.exe code=- fout=-')
-                ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(2)) + ' id=201 actie=CiTool.exe code=' + $ci + ' fout=-')
-                ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(3)) + ' id=200 actie=shutdown.exe code=- fout=-')
-                ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(3)) + ' id=201 actie=shutdown.exe code=0 fout=-')
+                ('GEBEURTENIS ' + (Format-SimTime $start) + ' id=100 actie=- code=- fout=- taak=herstel')
+                ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(1)) + ' id=200 actie=CiTool.exe code=- fout=- taak=herstel')
             )
-            return ((@('GESCHIEDENIS van Taakplanner aan; 5 gebeurtenissen van de taak RISE-Variant-Recovery; acties gestart 2, klaar 2, mislukt 0') + $rows + ('RISE-VCONTROL {"ok":true,"part":"history","enabled":"true","events":5,"started":"' + (Format-SimTime $start) + '","actions":2,"done":2,"failed":0,"ciExits":"' + $ci + '","rebootExit":"0"}')) -join "`n")
+            if (-not $hangs) { $rows += ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(2)) + ' id=201 actie=CiTool.exe code=' + $ci + ' fout=- taak=herstel') }
+            if (-not $noRestart) {
+                $rows += ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(3)) + ' id=200 actie=shutdown.exe code=- fout=- taak=herstart')
+                $rows += ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(3)) + ' id=201 actie=shutdown.exe code=0 fout=- taak=herstart')
+            }
+            $started = 1 + $(if ($noRestart) { 0 } else { 1 })
+            $done = $(if ($hangs) { 0 } else { 1 }) + $(if ($noRestart) { 0 } else { 1 })
+            $exits = $(if ($hangs) { '' } else { $ci })
+            return ((@('GESCHIEDENIS van Taakplanner aan; ' + $rows.Count + ' gebeurtenissen van de taken RISE-Variant-Recovery en RISE-Variant-Restart; acties gestart ' + $started + ', klaar ' + $done + ', mislukt 0') + $rows + ('RISE-VCONTROL {"ok":true,"part":"history","enabled":"true","events":' + $rows.Count + ',"started":"' + (Format-SimTime $start) + '","actions":' + $started + ',"done":' + $done + ',"failed":0,"ciExits":"' + $exits + '","rebootExit":"' + $(if ($noRestart) { '' } else { '0' }) + '"}')) -join "`n")
+        }
+        'knob' {
+            if ($sim.Option.KnobMissing) { return 'KNOB knob.log bestaat niet: de waarnemer heeft niets geschreven' + "`n" + 'RISE-VCONTROL {"ok":true,"part":"knob","exists":"false","lines":0}' }
+            if ($sim.Option.KnobFails) { return 'RISE-VCONTROL {"ok":false,"part":"knob","exists":"unknown","lines":0}' }
+            if (-not $sim.TaskRegistered) { return 'KNOB knob.log bestaat niet: de waarnemer heeft niets geschreven' + "`n" + 'RISE-VCONTROL {"ok":true,"part":"knob","exists":"false","lines":0}' }
+            $fire = $sim.TaskFireUtc
+            $allow = ($sim.BuildPolicies -eq 'allow')
+            $before = $(if ($allow) { 'allow=2.0.0.0/a/True' } else { 'deny=1.0.0.0/a/True' })
+            $afterVersion = $(if ($sim.Scenario -eq 'proof-ci-fails') { $before } elseif ($allow) { 'allow=2.0.0.2/a/True' } else { 'deny=1.0.0.2/a/True' })
+            $hangs = ($sim.Scenario -eq 'proof-ci-hangs')
+            $rows = @(
+                ('KNOB ' + (Format-SimTime $fire.AddSeconds(-30)) + ' WAARNEMER begin')
+                ('KNOB ' + (Format-SimTime $fire.AddSeconds(-29)) + ' POLL citool=0 ' + $before + ' lijst-duur=0s')
+                ('KNOB ' + (Format-SimTime $fire.AddSeconds(1)) + ' POLL citool=1 ' + $before + ' lijst-duur=1s')
+                ('KNOB ' + (Format-SimTime $fire.AddSeconds(11)) + ' POLL citool=' + $(if ($hangs) { '1' } else { '0' }) + ' ' + $afterVersion + ' lijst-duur=0s')
+            )
+            if ($hangs) { $rows += ('KNOB ' + (Format-SimTime $fire.AddSeconds(21)) + ' POLL citool=1 ' + $afterVersion + ' lijst-duur=2s') }
+            if ($sim.Scenario -eq 'proof-no-restart') { $rows += ('KNOB ' + (Format-SimTime $fire.AddSeconds(31)) + ' POLL citool=0 ' + $afterVersion + ' lijst-duur=0s'); $rows += ('KNOB ' + (Format-SimTime $fire.AddSeconds(210)) + ' WAARNEMER einde') }
+            return ((@($rows) + ('RISE-VCONTROL {"ok":true,"part":"knob","exists":"true","lines":' + $rows.Count + '}')) -join "`n")
         }
         'window' {
             if ($sim.Option.WindowFails) { return 'RISE-VCONTROL {"ok":false,"part":"window","reason":"read"}' }
@@ -273,7 +303,7 @@ function Get-SimBuildAnswer {
     if ($policies -in 'allow', 'both') {
         $entries += ('"allow":{"activeVersion":"2.0.0.0","enforcedVersion":"2.0.0.1","recoveryVersion":"2.0.0.2","cip":"' + $allowPolicyFile + '","enforcedSha":"' + $allowEnforcedSha + '","recoverySha":"' + ('12' * 32) + '","rules":97,"unresolved":"vm-agent,run-command"}')
     }
-    return ("VARIANT bronnen: 2 bestanden`nVARIANT actief: verbodsbasis versie 1.0.0.0 (audit)`n" + 'RISE-VARIANT {"ok":true,"action":"build","policies":"' + $policies + '","skipped":"","minutes":' + $minutes + ',"nowUtc":"' + (Format-SimTime $script:Now) + '","fireUtc":"' + (Format-SimTime $(if ($sim.Option.FireAfterMinutes -gt 0) { $sim.TaskFireUtc } else { $shownFire })) + '","bootUtc":"' + (Format-SimTime $sim.BootUtc) + '","task":"RISE-Variant-Recovery","history":"true",' + ($entries -join ',') + '}')
+    return ("VARIANT bronnen: 2 bestanden`nVARIANT actief: verbodsbasis versie 1.0.0.0 (audit)`n" + 'RISE-VARIANT {"ok":true,"action":"build","policies":"' + $policies + '","skipped":"","minutes":' + $minutes + ',"nowUtc":"' + (Format-SimTime $script:Now) + '","fireUtc":"' + (Format-SimTime $(if ($sim.Option.FireAfterMinutes -gt 0) { $sim.TaskFireUtc } else { $shownFire })) + '","bootUtc":"' + (Format-SimTime $sim.BootUtc) + '","task":"RISE-Variant-Recovery","restartTask":"RISE-Variant-Restart","restartSeconds":120,"observer":"' + $(if ($sim.Option.ObserverOff) { 'false' } else { 'true' }) + '","history":"true",' + ($entries -join ',') + '}')
 }
 
 function Invoke-SimCommand {
@@ -653,7 +683,7 @@ try {
         Assert-Equal '' $run.Failure "geen fout (fout: '$($run.Failure)')"
         Assert-Equal 'herstelknop-afgegaan' $state.Outcome 'de uitkomst'
         Assert-True ($state.Fired -eq $true -and $state.AgentLost -and $state.PostMortem -and -not $state.Enforced) 'afgegaan, agent verloren, post-mortem gedaan, niet gehandhaafd'
-        Assert-Equal 'state,activate,state,window,task,history' ($sim.Parts -join ',') 'staat voor, activeren, staat na de knop, dan het venster, de taak en de geschiedenis van Taakplanner (post-mortem); het einde doet niets meer'
+        Assert-Equal 'state,activate,state,window,task,history,knob' ($sim.Parts -join ',') 'staat voor, activeren, staat na de knop, dan het venster, de taak, de geschiedenis van Taakplanner en knob.log (post-mortem); het einde doet niets meer'
         Assert-Equal 1 $sim.Restarts 'een herstart door de pipeline (die van de knop telt de nep-VM zelf)'
         Assert-True ($sim.TaskRan -and $sim.Loaded -eq 'recovery') 'de nep-herstelknop ging af en laadde de auditkopie'
         Assert-True $run.Guard.Variant.Cleared 'de bewaker wacht niet meer'
@@ -691,7 +721,7 @@ try {
         Assert-Equal '' $run.Failure "geen fout (fout: '$($run.Failure)')"
         Assert-Equal 'herstelknop-afgegaan' $state.Outcome 'de uitkomst'
         Assert-True ($state.Enforced -and $state.Fired -eq $true -and $state.AgentLost -and $state.PostMortem) 'eerst gehandhaafd, daarna afgegaan, post-mortem gedaan'
-        Assert-Equal 'state,activate,state,state,task,state,window,task,history' ($sim.Parts -join ',') 'de start, dan het einde: taak, staat, venster, taak en de geschiedenis van Taakplanner'
+        Assert-Equal 'state,activate,state,state,task,state,window,task,history,knob' ($sim.Parts -join ',') 'de start, dan het einde: taak, staat, venster, taak, de geschiedenis van Taakplanner en knob.log'
         Assert-True ($null -eq $state.Removal -and $null -ne $state.Canary -and $state.Probe.Kind -eq 'not-ready') 'de taak is niet weggehaald (ze ging af); de probe en de kanarie draaiden in het gehandhaafde venster'
         Assert-True ((@($state.Notes) -join ' | ').Contains('de herstelknop ging af tijdens de tests (de verbodsbasis staat weer in audit): dit werd geblokkeerd: msbuild.exe (4x, uitgever Microsoft Windows)')) 'de melding'
         Assert-True $run.Guard.Variant.Cleared 'de bewaker wacht niet meer'
@@ -762,7 +792,7 @@ try {
         Assert-Equal '' $run.Failure "geen fout (fout: '$($run.Failure)')"
         Assert-Equal 'herstelknop-afgegaan' $state.Outcome "de uitkomst (notities: $(@($state.Notes) -join ' | '))"
         Assert-Equal 'deny,allow' ($sim.Activations -join ',') 'beide activeringen zijn gevraagd; het antwoord van de tweede kwam niet terug'
-        Assert-Equal 'state,activate,activate,state,window,task,history' ($sim.Parts -join ',') 'na de herstelknop: staat, venster, taak en de geschiedenis van Taakplanner (post-mortem)'
+        Assert-Equal 'state,activate,activate,state,window,task,history,knob' ($sim.Parts -join ',') 'na de herstelknop: staat, venster, taak, de geschiedenis van Taakplanner en knob.log (post-mortem)'
         Assert-Equal 1 $sim.Restarts 'de pipeline herstartte toch'
         $notes = (@($state.Notes) -join ' | ')
         Assert-True ($notes.Contains('het antwoord van de activering van de toegestane lijst is niet binnengekomen')) "de notitie noemt het zoekgeraakte antwoord: $notes"
@@ -830,7 +860,7 @@ try {
             Assert-Equal '' $run.Failure "$($case.Scenario): geen fout"
             Assert-Equal $case.Outcome $state.Outcome "$($case.Scenario): de uitkomst"
             Assert-True (-not $state.Enforced -and $state.PostMortem) "$($case.Scenario): niet gehandhaafd en de post-mortem is gelezen"
-            Assert-Equal 'state,activate,state,window,task,history,remove' ($script:Sim.Parts -join ',') "$($case.Scenario): de volgorde"
+            Assert-Equal 'state,activate,state,window,task,history,knob,remove' ($script:Sim.Parts -join ',') "$($case.Scenario): de volgorde"
             Assert-True (-not $script:Sim.TaskRegistered -and $run.Guard.Variant.Cleared) "$($case.Scenario): de knop is weg en de bewaker wacht niet meer"
             Assert-True ((Get-AppControlVariantOutcomeText -State $state).Contains($case.Text)) "$($case.Scenario): de uitkomst in woorden"
             Assert-Equal 1 @(Get-AppControlVariantWarning -State $state).Count "$($case.Scenario): een waarschuwing"
@@ -1079,7 +1109,7 @@ try {
         Assert-Equal 0 $sim.Activations.Count 'er is niets geactiveerd: de gehandhaafde variant die het script ook maakt, wordt nooit geladen'
         Assert-Equal 0 $sim.Restarts 'de pipeline herstartte de VM niet: dat deed de knop'
         Assert-True ($sim.TaskRan -and $sim.Loaded -eq 'recovery') 'de nep-knop ging af en laadde de auditkopie'
-        Assert-Equal 'task,history' (@($sim.Parts)[-2..-1] -join ',') 'als laatste: de taak en de geschiedenis van Taakplanner'
+        Assert-Equal 'task,history,knob' (@($sim.Parts)[-3..-1] -join ',') 'als laatste: de taak, de geschiedenis van Taakplanner en knob.log van de waarnemer'
         Assert-True ($sim.Parts[0] -eq 'state' -and $sim.Parts -notcontains 'activate' -and $sim.Parts -notcontains 'window' -and $sim.Parts -notcontains 'remove') 'eerst de staat; nooit activeren, het venster lezen of de knop weghalen'
         Assert-True ($run.Guard.Variant.Cleared) 'de bewaker wacht niet meer'
         Assert-Equal 4 ([int] ($e.FireUtc - $e.PlacedUtc).TotalMinutes) 'de knop gaat 4 minuten na het plaatsen af'
@@ -1097,8 +1127,11 @@ try {
         Assert-True ($compare.Verdict.StartsWith('de herstelknop werkte in deze proef: ze ging af, CiTool gaf afsluitcode 0') -and $compare.Verdict.Contains('is NIET gemeten')) "het oordeel: $($compare.Verdict)"
         $lines = @(Get-ButtonProofSection -Result ([pscustomobject]@{ Experiment = $e }) -Experiment $e)
         $section = $lines -join "`n"
-        Assert-True ($section.Contains('| Stap | Wat de proef deed of las |') -and $section.Contains('| Plaatsing | de bouwstap maakte op de VM een herstelkopie van de verbodsbasis (versie 1.0.0.0, auditkopie met versie 1.0.0.2) en plaatste de eenmalige taak RISE-Variant-Recovery (SYSTEM) om ')) "de plaatsing`n$section"
-        Assert-True ($section.Contains('dezelfde taak als in een gehandhaafde ronde, geen extra acties); de geschiedenis van Taakplanner stond bij het plaatsen aan |')) 'de taak is die van de variant en de geschiedenis stond aan'
+        Assert-True ($section.Contains('| Stap | Wat de proef deed of las |') -and $section.Contains('| Plaatsing | de bouwstap maakte op de VM een herstelkopie van de verbodsbasis (versie 1.0.0.0, auditkopie met versie 1.0.0.2) en plaatste twee eenmalige taken (SYSTEM) om ')) "de plaatsing`n$section"
+        Assert-True ($section.Contains('RISE-Variant-Restart (shutdown /r /f /t 120: de herstart is gepland 120 seconden later en wacht niet op CiTool); dezelfde taken als in een gehandhaafde ronde, zonder gehandhaafd beleid |') -and $section.Contains('| Instrumenten | de waarnemer RISE-Variant-Observer (30 seconden voor het tijdstip van de knop, schrijft elke 10 seconden in knob.log) stond bij het plaatsen aan; de geschiedenis van Taakplanner stond bij het plaatsen aan |')) 'de taken zijn die van de variant: de herstart is een eigen taak, de waarnemer en de geschiedenis stonden aan'
+        Assert-True ($section.Contains('| Herstart | JA: Windows is opnieuw opgestart (opgestart om ') -and $section.Contains('de taak RISE-Variant-Restart ging af |')) "de herstart`n$section"
+        Assert-True ($section.Contains('| De waarnemer (knob.log) | de waarnemer schreef 3 peilingen') -and $section.Contains('CiTool.exe was weg bij de peiling van ') -and $section.Contains('ze keerde zelf terug') -and $section.Contains('de herstelversie werd voor het eerst gezien om ') -and $section.Contains('POLL citool=1 deny=1.0.0.0/a/True lijst-duur=1s')) "de waarnemer: de peilingen, CiTool en de herstelversie, met de ruwe regels in een blok`n$section"
+        Assert-True ($d.Restart -eq 'restarted' -and $d.CiToolReturned -eq $true -and $d.Knob.Read -and $d.Knob.Polls -eq 3 -and $null -ne $d.Knob.RecoveryUtc -and $d.Knob.RecoveryOffset -eq 11 -and $d.Knob.CiToolOffset -eq 1 -and $d.Knob.CiToolReturned -eq $true) "de feiten: herstart, CiTool terug, en de peilingen van de waarnemer ten opzichte van het tijdstip van de knop (CiTool +1 s, de herstelversie +11 s)"
         Assert-True ($section.Contains('| Afgegaan | JA: Taakplanner legde vast dat de taak begon om ') -and $section.Contains('| De VM terug | ja: de agent antwoordde weer ') -and $section.Contains('| Staat na | de verbodsbasis: versie 1.0.0.2, audit, geladen True; verwacht de herstelversie 1.0.0.2: ja |')) "afgegaan, de VM terug en de staat na`n$section"
         Assert-True ($section.Contains('afsluitcode van CiTool: 0') -and $section.Contains('actie shutdown.exe om ') -and $section.Contains('GEBEURTENIS ') -and $section.Contains('- NIET gemeten: of de knop onder een gehandhaafd beleid werkt')) 'de acties, de ruwe regels en wat niet gemeten is'
         Assert-True ($section -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -and $section -notmatch '\|\s*\|\s*\|') 'geen ID in de sectie en geen lege cel'
@@ -1157,6 +1190,93 @@ try {
         $unreadable = Invoke-Proof -Scenario 'state-unreadable'
         Assert-True (-not $unreadable.Experiment.Ok -and $unreadable.Experiment.Detail.StartsWith('de staat van de beleidsregels voor de proef is niet te lezen') -and $script:Sim.MinutesAsked -eq 0) 'een staat die niet te lezen is: er is niets gebouwd'
         Assert-Equal 'MISLUKT' ((Get-ButtonProofOutcome -Effect 'failed' -Data $null -Experiment $null) -split ':')[0] 'zonder feiten staat er MISLUKT'
+    }
+
+    Invoke-ImageTest -Name 'De proef van de herstelknop, de herstart: een VM die antwoordt maar niet herstart (er kwam GEEN herstart, een eigen uitkomst naast een agent die niet antwoordt), CiTool dat niet terugkeert terwijl de herstart toch komt, en een knob.log die er niet is of niet te lezen is' -Action {
+        $none = Invoke-Proof -Scenario 'proof-no-restart'
+        $e = $none.Experiment
+        $d = $e.Data
+        Assert-True ($e.Ok -and $d.Fired -eq $true -and -not $d.Back -and $d.Reachable -and $d.Restart -eq 'no-restart' -and -not $d.BootAdvanced -and $d.WaitReason -eq 'no-restart' -and $d.BootAfter -eq $d.BootBefore) "de VM antwoordt maar Windows is niet opnieuw opgestart: de reden van het wachten is no-restart, niet grace ($($d.WaitReason))"
+        Assert-True ($d.VersionAfter -eq '1.0.0.2' -and $d.RestartTaskRan -eq $false) 'de herstelversie is wel actief (CiTool werkte) en de taak voor de herstart is niet afgegaan'
+        Assert-Equal 'failed' (Get-ButtonProofEffect -Data $d -Experiment $e) 'MISLUKT: er kwam geen herstart'
+        $outcome = Get-ButtonProofOutcome -Effect 'failed' -Data $d -Experiment $e
+        Assert-True ($outcome.StartsWith('MISLUKT: de knop ging af (') -and $outcome.Contains('er kwam GEEN herstart: de VM antwoordde wel (de agent was Ready) maar Windows is niet opnieuw opgestart (opgestart om ') -and -not $outcome.Contains('kwam NIET terug')) "de uitkomst noemt dat er geen herstart kwam, niet dat de VM niet terugkwam`n$outcome"
+        $compare = Get-ButtonProofCompare -Result ([pscustomobject]@{ Experiment = $e })
+        Assert-Equal 'match,match,contradict,match' (@($compare.Checks) -join ',') 'afgegaan, CiTool en de herstelversie kloppen; alleen de herstart niet'
+        Assert-True ($compare.Verdict.StartsWith('de herstelknop werkte in deze proef NIET (er kwam GEEN herstart: de VM antwoordde wel maar Windows is niet opnieuw opgestart)') -and $compare.Measured.Contains('er kwam GEEN herstart (de VM antwoordde wel)')) "het oordeel`n$($compare.Verdict)"
+        $section = (@(Get-ButtonProofSection -Result ([pscustomobject]@{ Experiment = $e }) -Experiment $e) -join "`n")
+        Assert-True ($section.Contains('| Herstart | NEE: er kwam GEEN herstart: de VM antwoordt wel (de agent is Ready) maar Windows is niet opnieuw opgestart (opgestart om ') -and $section.Contains('de taak RISE-Variant-Restart is niet afgegaan; dit is iets anders dan een agent die niet antwoordt |') -and $section.Contains('| De VM terug | NEE: er kwam GEEN herstart, dus de VM hoefde niet terug te komen: de agent antwoordde wel') -and -not $section.Contains('antwoordde niet meer binnen het venster')) "de sectie zegt 'er kwam geen herstart' als eigen uitkomst`n$section"
+        Assert-True ($none.Guard.Variant.Cleared) 'de bewaker wacht niet meer'
+
+        $dead = Invoke-Proof -Scenario 'proof-dead'
+        $deadSection = (@(Get-ButtonProofSection -Result ([pscustomobject]@{ Experiment = $dead.Experiment }) -Experiment $dead.Experiment) -join "`n")
+        Assert-True ($dead.Experiment.Data.Restart -eq 'unreachable' -and $deadSection.Contains('| Herstart | niet te zeggen: de agent antwoordde niet meer binnen het venster') -and $deadSection.Contains('| De waarnemer (knob.log) | knob.log is NIET gelezen')) "een agent die niet antwoordt is iets anders dan geen herstart: de herstart is niet te zeggen`n$deadSection"
+
+        $hangs = Invoke-Proof -Scenario 'proof-ci-hangs'
+        $h = $hangs.Experiment.Data
+        Assert-True ($h.Restart -eq 'restarted' -and $h.Back -and $h.CiExits.Count -eq 0 -and $h.CiToolReturned -eq $false -and $h.Knob.CiToolReturned -eq $false -and $h.VersionAfter -eq '1.0.0.2' -and $h.RestartTaskRan -eq $true) 'CiTool keerde niet terug (geen afsluitcode, de waarnemer zag haar tot de laatste peiling) maar de herstart kwam en de herstelversie is actief'
+        Assert-Equal 'applied' (Get-ButtonProofEffect -Data $h -Experiment $hangs.Experiment) 'de knop werkte: de herstart wacht niet op CiTool'
+        $hangOutcome = Get-ButtonProofOutcome -Effect 'applied' -Data $h -Experiment $hangs.Experiment
+        Assert-True ($hangOutcome.Contains('de afsluitcode van CiTool is NIET gemeten (de geschiedenis van Taakplanner gaf er geen); volgens de waarnemer keerde CiTool NIET terug voor de herstart') -and $hangOutcome.Contains('de VM kwam terug')) "de uitkomst`n$hangOutcome"
+        $hangCompare = Get-ButtonProofCompare -Result ([pscustomobject]@{ Experiment = $hangs.Experiment })
+        Assert-Equal 'match,contradict,match,match' (@($hangCompare.Checks) -join ',') 'CiTool keerde niet terug: die controle klopt niet, de rest wel'
+        Assert-True ($hangCompare.Verdict.StartsWith('de herstelknop werkte in deze proef: ze ging af') -and $hangCompare.Verdict.Contains('CiTool keerde in deze proef NIET terug: de herstart wacht daar niet meer op (een eigen taak)')) "het oordeel noemt dat CiTool niet terugkeerde`n$($hangCompare.Verdict)"
+
+        $missing = Invoke-Proof -Scenario 'proof' -Option @{ KnobMissing = $true }
+        $m = $missing.Experiment
+        Assert-True ($m.Ok -and $m.Data.Fired -eq $true -and -not $m.Data.Knob.Read -and $m.Knob.Exists -eq $false -and (Get-ButtonProofEffect -Data $m.Data -Experiment $m) -eq 'applied') 'zonder knob.log is de proef nog steeds te beoordelen (de knop werkte), maar de waarnemer is niet gemeten'
+        $missingSection = (@(Get-ButtonProofSection -Result ([pscustomobject]@{ Experiment = $m }) -Experiment $m) -join "`n")
+        Assert-True ($missingSection.Contains('| De waarnemer (knob.log) | knob.log bestaat niet: de waarnemer RISE-Variant-Observer heeft niets geschreven') -and $missingSection -notmatch 'De regels van knob.log') 'de sectie zegt dat knob.log er niet is en toont geen blok'
+        $unreadable = Invoke-Proof -Scenario 'proof' -Option @{ KnobFails = $true }
+        $unreadableSection = (@(Get-ButtonProofSection -Result ([pscustomobject]@{ Experiment = $unreadable.Experiment }) -Experiment $unreadable.Experiment) -join "`n")
+        Assert-True ($unreadable.Experiment.Ok -and $unreadableSection.Contains('| De waarnemer (knob.log) | knob.log is NIET gelezen')) 'een deel dat niet antwoordt: NIET gelezen'
+        Assert-True ($section -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -and $section -notmatch '\|\s*\|\s*\|') 'geen ID in de sectie en geen lege cel'
+    }
+
+    Invoke-ImageTest -Name 'knob.log lezen: een regel van de waarnemer als gegevens, de feiten (CiTool terug of niet, wanneer de herstelversie actief werd, ten opzichte van het tijdstip van de knop) en een regel die geen regel van de waarnemer is' -Action {
+        $poll = ConvertFrom-VariantKnobLine -Line '2026-12-25T10:04:19Z POLL citool=1 deny=1.0.0.0/a/True allow=2.0.0.1/g/False lijst-duur=2s'
+        Assert-True ($poll.Kind -eq 'POLL' -and $poll.CiTool -eq 1 -and $poll.Deny.Version -eq '1.0.0.0' -and $poll.Deny.Audit -and $poll.Deny.Loaded -and $poll.Allow.Version -eq '2.0.0.1' -and -not $poll.Allow.Audit -and -not $poll.Allow.Loaded -and $poll.Seconds -eq 2 -and $poll.Listed -and $poll.Time -is [datetime]) 'een peiling: CiTool, de twee beleidsregels, de duur en de tijd'
+        $unreadablePoll = ConvertFrom-VariantKnobLine -Line '2026-12-25T10:04:19Z POLL citool=0 lijst=NIET-gelezen lijst-duur=0s'
+        Assert-True (-not $unreadablePoll.Listed -and $null -eq $unreadablePoll.Deny -and $unreadablePoll.CiTool -eq 0) 'een peiling zonder lijst: niet gelezen'
+        $begin = ConvertFrom-VariantKnobLine -Line '2026-12-25T10:03:49Z WAARNEMER begin'
+        Assert-True ($begin.Kind -eq 'WAARNEMER' -and $begin.Text -eq 'begin' -and $begin.CiTool -eq -1) 'het begin'
+        Assert-True ($null -eq (ConvertFrom-VariantKnobLine -Line 'knob.log bestaat niet') -and $null -eq (ConvertFrom-VariantKnobLine -Line $null) -and $null -eq (ConvertFrom-VariantKnobLine -Line '2026-12-25 10:04:19 POLL citool=1')) 'een regel die geen regel van de waarnemer is, geeft niets'
+
+        $fire = [datetime]::Parse('2026-12-25T10:04:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+        $make = {
+            param([string[]] $Lines)
+            [pscustomobject]@{ Ok = $true; Exists = $true; Lines = $Lines; Entries = @($Lines | ForEach-Object { ConvertFrom-VariantKnobLine -Line $_ } | Where-Object { $null -ne $_ }) }
+        }
+        $returned = & $make @(
+            '2026-12-25T10:03:30Z WAARNEMER begin'
+            '2026-12-25T10:03:31Z POLL citool=0 deny=1.0.0.0/a/True lijst-duur=0s'
+            '2026-12-25T10:04:01Z POLL citool=1 deny=1.0.0.0/a/True lijst-duur=1s'
+            '2026-12-25T10:04:11Z POLL citool=0 deny=1.0.0.2/a/True lijst-duur=0s'
+            '2026-12-25T10:06:00Z WAARNEMER einde')
+        $facts = Get-VariantKnobFacts -Knob $returned -Role 'deny' -RecoveryVersion '1.0.0.2' -FireVm $fire
+        Assert-True ($facts.Read -and $facts.Polls -eq 3 -and $facts.CiToolReturned -eq $true -and $facts.CiToolOffset -eq 1 -and $facts.RecoveryOffset -eq 11 -and $facts.BaselineVersion -eq '1.0.0.0' -and $facts.End -is [datetime] -and $facts.Begin -is [datetime] -and $facts.LongestListSeconds -eq 1 -and $facts.ListFailures -eq 0) "CiTool terug, de herstelversie op +11 s, begin en einde: $($facts | ConvertTo-Json -Compress)"
+        $text = (Get-VariantKnobText -Knob $returned -Facts $facts -FireVm $fire) -join ' | '
+        Assert-True ($text.Contains('de waarnemer schreef 3 peilingen') -and $text.Contains('(+1 s ten opzichte van het tijdstip van de knop)') -and $text.Contains('ze keerde zelf terug') -and $text.Contains('(+11 s ten opzichte van het tijdstip van de knop)') -and $text.Contains('einde 2026-12-25 10:06:00Z')) "de zinnen`n$text"
+
+        $stuck = & $make @(
+            '2026-12-25T10:03:30Z WAARNEMER begin'
+            '2026-12-25T10:04:01Z POLL citool=1 deny=1.0.0.0/a/True lijst-duur=1s'
+            '2026-12-25T10:04:11Z POLL citool=1 deny=1.0.0.2/a/True lijst-duur=7s')
+        $stuckFacts = Get-VariantKnobFacts -Knob $stuck -Role 'deny' -RecoveryVersion '1.0.0.2' -FireVm $fire
+        Assert-True ($stuckFacts.CiToolReturned -eq $false -and $null -eq $stuckFacts.End -and $stuckFacts.LongestListSeconds -eq 7) 'CiTool draaide nog bij de laatste peiling: ze keerde niet terug; geen einde'
+        $stuckText = (Get-VariantKnobText -Knob $stuck -Facts $stuckFacts -FireVm $fire) -join ' | '
+        Assert-True ($stuckText.Contains('ze keerde NIET terug voor de waarnemer ophield') -and $stuckText.Contains('ze schreef geen einde') -and $stuckText.Contains('de langste aanroep van CiTool --list-policies duurde 7 s')) "de zinnen bij een CiTool die niet terugkeert`n$stuckText"
+
+        $never = & $make @('2026-12-25T10:03:30Z WAARNEMER begin', '2026-12-25T10:04:01Z POLL citool=0 allow=2.0.0.0/a/True lijst-duur=0s')
+        $neverFacts = Get-VariantKnobFacts -Knob $never -Role 'allow' -RecoveryVersion '2.0.0.2' -FireVm $fire
+        Assert-True ($null -eq $neverFacts.CiToolReturned -and $null -eq $neverFacts.RecoveryUtc -and $neverFacts.BaselineVersion -eq '2.0.0.0') 'CiTool was niet te zien en de herstelversie ook niet: niet gemeten (de rol allow)'
+        $neverText = (Get-VariantKnobText -Knob $never -Facts $neverFacts -FireVm $fire) -join ' | '
+        Assert-True ($neverText.Contains('CiTool.exe was bij geen enkele peiling te zien') -and $neverText.Contains('de herstelversie is bij geen enkele peiling gezien: wanneer ze actief werd, is NIET gemeten')) "wat niet gemeten is, staat er`n$neverText"
+
+        $none = Get-VariantKnobFacts -Knob ([pscustomobject]@{ Ok = $false; Exists = $null }) -Role 'deny' -RecoveryVersion '1.0.0.2' -FireVm $fire
+        Assert-True (-not $none.Read -and $null -eq $none.CiToolReturned) 'een knob.log die niet te lezen was, geeft geen feiten'
+        Assert-True (((Get-VariantKnobText -Knob $null -Facts $none -FireVm $fire) -join ' ').Contains('knob.log is NIET gelezen') -and ((Get-VariantKnobText -Knob ([pscustomobject]@{ Ok = $true; Exists = $false }) -Facts $none -FireVm $fire) -join ' ').Contains('knob.log bestaat niet')) 'de zinnen zonder knob.log'
+        Assert-True (@(Get-VariantKnobBlockLine -Knob $returned).Count -eq 10 -and (@(Get-VariantKnobBlockLine -Knob $returned))[2] -eq '```text' -and @(Get-VariantKnobBlockLine -Knob $null).Count -eq 0) 'het blok met de ruwe regels (een kopregel, een lege regel, het codeblok met de 5 regels en een lege regel) en niets zonder knob.log'
     }
 
     Invoke-ImageTest -Name 'De proef van de herstelknop, te weinig tijd of een VM die niet antwoordt: de proef is overgeslagen met de reden en raakt de VM niet aan' -Action {

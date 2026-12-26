@@ -9,17 +9,25 @@ Set-StrictMode -Version Latest
 # gebouwd met de RISE-bestanden die op de test-VM staan (op hash) en MET de platformonderdelen zonder vastgestelde ondertekenaar (platform-signers.json is 'niet vastgesteld'): de proef is juist om te zien wat
 # een gehandhaafde lijst blokkeert; de post-mortem toont het per uitgever en per map.
 #
-# De HERSTELKNOP: voor de activering registreert Build-AppControlVariant.ps1 een eenmalige taak als SYSTEM op een vast tijdstip (standaard 60 minuten later, postBuild.appControlVariant.recoveryMinutes) die niets
-# anders doet dan CiTool.exe --update-policy met de auditkopie van elk gehandhaafd beleid en daarna shutdown /r: native programma's, geen script, dus geen probleem met Constrained Language Mode. Een gehandhaafd
+# De HERSTELKNOP: voor de activering registreert Build-AppControlVariant.ps1 op een vast tijdstip (standaard 60 minuten later, postBuild.appControlVariant.recoveryMinutes) eenmalige taken als SYSTEM, alle met
+# native programma's en dus zonder probleem met Constrained Language Mode: RISE-Variant-Recovery met CiTool.exe --update-policy naar de auditkopie van elk gehandhaafd beleid, en RISE-Variant-Restart met
+# shutdown /r /f /t 120 (de herstart is dus gepland 120 seconden na het tijdstip van de knop) op hetzelfde tijdstip, LOS van CiTool. De herstart wacht niet op CiTool: in de proef van 26 december 2026
+# keerde CiTool.exe --update-policy in de taak niet terug, Taakplanner brak de taak na de tijdslimiet van 10 minuten af en de tweede actie (de herstart) begon nooit; een taak voert haar acties na elkaar
+# uit (Microsoft Learn, Task Actions, 2025-04-15). Een derde taak, de waarnemer RISE-Variant-Observer, schrijft 30 seconden voor het tijdstip tot de herstart elke 10 seconden in knob.log of CiTool.exe nog draait
+# en welke versie CiTool --list-policies meldt; ze is een meetinstrument en de knop werkt zonder. Een gehandhaafd
 # beleid kan de VM-agent breken (dan is de VM niet meer te lezen); de knop zet het beleid terug en herstart, en de bewaker van de VM (SafetyNet.Lib.ps1, Set-VmGuardVariant) wacht tot dat tijdstip plus de
 # herstart in plaats van na 10 minuten op te geven. Komt de agent terug, dan leest de pipeline een POST-MORTEM (gebeurtenissen 3077 en 3089 van het gehandhaafde venster) en meldt 'de gehandhaafde ronde brak
-# de VM-agent: dit werd geblokkeerd: ...'. Slaagt de gehandhaafde ronde, dan haalt de pipeline de taak weg na de eindstand.
+# de VM-agent: dit werd geblokkeerd: ...'. Slaagt de gehandhaafde ronde, dan haalt de pipeline de taken weg na de eindstand.
 #
 # Wat draait waar: voor de activering (FullLanguage): de bouwstap. Na de activering draait Run Command naar verwachting in Constrained Language Mode (NIET gemeten): Control-AppControlVariant.ps1, de probe
 # en de lezers zijn daarvoor geschreven; de kanarie en de aanvalstest hebben FullLanguage nodig en melden dan 'launcher-unavailable' (dat is een meting, geen fout van de pipeline).
 # De test van deze VM telt nooit als geslaagd (Get-AppControlVariantProblem): het bewijst het beleid van de variant, NIET het image.
 
 $script:VariantTaskName = 'RISE-Variant-Recovery'
+$script:VariantRestartTaskName = 'RISE-Variant-Restart'
+$script:VariantObserverTaskName = 'RISE-Variant-Observer'
+# De herstart van de herstelknop is gepland zoveel seconden na het tijdstip van de knop (shutdown /t): CiTool krijgt zoveel tijd om de herstelversie te zetten, en de herstart wacht er niet op.
+$script:VariantRestartSeconds = 120
 $script:VariantBuildScriptName = 'Build-AppControlVariant.ps1'
 $script:VariantControlScriptName = 'Control-AppControlVariant.ps1'
 $script:VariantRoot = 'C:\Windows\Temp\rise-variant'
@@ -170,6 +178,7 @@ function New-AppControlVariantState {
         Window = $null
         Task = $null
         History = $null
+        Knob = $null
         Removal = $null
         PostMortem = $false
         Seconds = 0
@@ -366,7 +375,7 @@ function Invoke-VariantControl {
         [object] $Session,
 
         [Parameter(Mandatory)]
-        [ValidateSet('state', 'activate', 'task', 'remove', 'window', 'history')]
+        [ValidateSet('state', 'activate', 'task', 'remove', 'window', 'history', 'knob')]
         [string] $Part,
 
         [System.Collections.IDictionary] $Extra = @{},
@@ -374,7 +383,7 @@ function Invoke-VariantControl {
         [int] $TimeoutSeconds = $script:VariantControlTimeoutSeconds
     )
 
-    $variable = [ordered]@{ RiseVariantPart = $Part; RiseVariantRoot = $script:VariantRoot; RiseVariantTaskName = $script:VariantTaskName }
+    $variable = [ordered]@{ RiseVariantPart = $Part; RiseVariantRoot = $script:VariantRoot; RiseVariantTaskName = $script:VariantTaskName; RiseVariantRestartTaskName = $script:VariantRestartTaskName; RiseVariantObserverTaskName = $script:VariantObserverTaskName }
     foreach ($key in @($Extra.Keys)) { $variable[$key] = $Extra[$key] }
     return (Invoke-VariantScript -Session $Session -Name $script:VariantControlScriptName -Variable $variable -Marker 'RISE-VCONTROL' -Description "variant: $Part" -TimeoutSeconds $TimeoutSeconds)
 }
@@ -428,7 +437,11 @@ function Invoke-VariantBuild {
         [Parameter(Mandatory)]
         [int] $Minutes,
 
-        [string] $Policies = 'deny'
+        [string] $Policies = 'deny',
+
+        [int] $RestartSeconds = $script:VariantRestartSeconds,
+
+        [bool] $Observer = $true
     )
 
     $staging = "$($script:VariantRoot)\chunks"
@@ -438,7 +451,11 @@ function Invoke-VariantBuild {
             return [pscustomobject]@{ Ok = $false; Reason = 'chunk'; Detail = "stuk $index van $(@($Package.Chunks).Count): $($sent.Detail)"; Json = $null; Lines = @() }
         }
     }
-    $variable = [ordered]@{ RiseVariantChunks = [int] @($Package.Chunks).Count; RiseVariantLength = [int] $Package.Length; RiseVariantSha256 = [string] $Package.Sha256; RiseVariantPolicies = $Policies; RiseVariantMinutes = $Minutes }
+    $variable = [ordered]@{
+        RiseVariantChunks = [int] @($Package.Chunks).Count; RiseVariantLength = [int] $Package.Length; RiseVariantSha256 = [string] $Package.Sha256; RiseVariantPolicies = $Policies; RiseVariantMinutes = $Minutes
+        RiseVariantTaskName = $script:VariantTaskName; RiseVariantRestartTaskName = $script:VariantRestartTaskName; RiseVariantObserverTaskName = $script:VariantObserverTaskName
+        RiseVariantRestartSeconds = $RestartSeconds; RiseVariantObserve = [int] $(if ($Observer) { 1 } else { 0 })
+    }
     $run = Invoke-VariantScript -Session $Session -Name $script:VariantBuildScriptName -Variable $variable -Marker 'RISE-VARIANT' -Description 'variant: de varianten bouwen en de herstelknop plaatsen' -TimeoutSeconds 900
     $reason = ''
     if ($null -ne $run.Json) { $reason = [string] (Get-OptionalProperty -InputObject $run.Json -Name 'reason' -Default '') }
@@ -532,6 +549,8 @@ function Get-VariantTask {
     $json = $run.Json
     $found = [string] (Get-OptionalProperty -InputObject $json -Name 'found' -Default 'unknown')
     $ran = [string] (Get-OptionalProperty -InputObject $json -Name 'ran' -Default 'unknown')
+    $restartFound = [string] (Get-OptionalProperty -InputObject $json -Name 'restartFound' -Default 'unknown')
+    $restartRan = [string] (Get-OptionalProperty -InputObject $json -Name 'restartRan' -Default 'unknown')
     return [pscustomobject]@{
         Ok = ($run.Ok -and $null -ne $json)
         Reached = $run.Reached
@@ -541,6 +560,10 @@ function Get-VariantTask {
         Ran = $(if ($ran -eq 'true') { $true } elseif ($ran -eq 'false') { $false } else { $null })
         LastRunUtc = $(if ($null -ne $json) { ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name 'last' -Default '')) } else { $null })
         LastResult = [string] (Get-OptionalProperty -InputObject $json -Name 'lastResult' -Default '')
+        RestartFound = $(if ($restartFound -eq 'true') { $true } elseif ($restartFound -eq 'false') { $false } else { $null })
+        RestartRan = $(if ($restartRan -eq 'true') { $true } elseif ($restartRan -eq 'false') { $false } else { $null })
+        RestartLastUtc = $(if ($null -ne $json) { ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name 'restartLast' -Default '')) } else { $null })
+        RestartResult = [string] (Get-OptionalProperty -InputObject $json -Name 'restartResult' -Default '')
     }
 }
 
@@ -559,7 +582,7 @@ function Get-VariantHistory {
     $field = { param([string] $Name) ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name $Name -Default $null) }
     $events = [System.Collections.Generic.List[object]]::new()
     foreach ($line in @($run.Lines)) {
-        $match = [regex]::Match([string] $line, '^GEBEURTENIS (?<time>\S+) id=(?<id>[0-9]+) actie=(?<action>\S+) code=(?<code>\S+) fout=(?<error>\S+)$')
+        $match = [regex]::Match([string] $line, '^GEBEURTENIS (?<time>\S+) id=(?<id>[0-9]+) actie=(?<action>\S+) code=(?<code>\S+) fout=(?<error>\S+)(?: taak=(?<task>\S+))?$')
         if (-not $match.Success) { continue }
         $events.Add([pscustomobject]@{
                 Time = (ConvertTo-LayersUtc -Text $match.Groups['time'].Value)
@@ -567,6 +590,7 @@ function Get-VariantHistory {
                 Action = $match.Groups['action'].Value
                 Code = $match.Groups['code'].Value
                 Error = $match.Groups['error'].Value
+                Task = $(if ($match.Groups['task'].Success) { $match.Groups['task'].Value } else { '-' })
             })
     }
     $read = ($run.Ok -and $null -ne $json)
@@ -628,7 +652,185 @@ function Get-VariantHistoryText {
     foreach ($item in $failed) {
         $parts.Add("MISLUKT: gebeurtenis $($item.Id)$(if ($item.Action -ne '-') { " bij $($item.Action)" }), code $(Format-VariantResultCode -Code $(if ($item.Error -ne '-') { $item.Error } else { $item.Code }))")
     }
+    foreach ($item in @($History.Events | Where-Object { $_.Id -eq 329 })) {
+        $parts.Add("gebeurtenis 329 (taak gestopt; afgeleid: de tijdslimiet van de taak) voor de taak $(if ($item.Task -eq 'herstel') { 'RISE-Variant-Recovery' } elseif ($item.Task -eq 'herstart') { 'RISE-Variant-Restart' } else { 'onbekend' })$(if ($item.Time -is [datetime]) { " om $(Format-UtcStamp -Time $item.Time)" })")
+    }
     return ($parts -join '; ')
+}
+
+# Een regel van knob.log (zonder het voorvoegsel KNOB van het controlescript): de tijd, de soort (WAARNEMER begin of einde, of POLL) en bij POLL of CiTool.exe draaide (aantal processen), per beleid van RISE de versie,
+# of de auditoptie erin staat (a) of niet (g) en of het geladen is, en hoe lang CiTool --list-policies erover deed. Geeft $null voor een regel die geen regel van de waarnemer is. Pure functie.
+function ConvertFrom-VariantKnobLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Line
+    )
+
+    $match = [regex]::Match([string] $Line, '^(?<time>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) (?<kind>WAARNEMER|POLL)(?: (?<rest>.*))?$')
+    if (-not $match.Success) { return $null }
+    $rest = $match.Groups['rest'].Value
+    $kind = $match.Groups['kind'].Value
+    $number = { param([string] $Pattern) $m = [regex]::Match($rest, $Pattern); if ($m.Success) { [int] $m.Groups[1].Value } else { -1 } }
+    $policy = {
+        param([string] $Role)
+        $m = [regex]::Match($rest, '(?:^| )' + $Role + '=(?<version>[0-9.]+)/(?<audit>[ag])/(?<loaded>True|False)')
+        if ($m.Success) { [pscustomobject]@{ Version = $m.Groups['version'].Value; Audit = ($m.Groups['audit'].Value -eq 'a'); Loaded = ($m.Groups['loaded'].Value -eq 'True') } } else { $null }
+    }
+    return [pscustomobject]@{
+        Time = (ConvertTo-LayersUtc -Text $match.Groups['time'].Value)
+        Kind = $kind
+        Text = $rest
+        CiTool = $(if ($kind -eq 'POLL') { & $number 'citool=([0-9]+)' } else { -1 })
+        Deny = $(if ($kind -eq 'POLL') { & $policy 'deny' } else { $null })
+        Allow = $(if ($kind -eq 'POLL') { & $policy 'allow' } else { $null })
+        Seconds = $(if ($kind -eq 'POLL') { & $number 'lijst-duur=([0-9]+)s' } else { -1 })
+        Listed = ($kind -eq 'POLL' -and $rest -notmatch 'lijst=(NIET-gelezen|fout)')
+    }
+}
+
+# knob.log lezen (deel knob van het controlescript): wat de waarnemer RISE-Variant-Observer vanaf 30 seconden voor het tijdstip van de knop elke 10 seconden schreef. Alleen lezen. Gooit niet: Ok zegt of het deel antwoordde,
+# Exists of het bestand er is ($null als dat niet te zeggen is), Lines de regels van het bestand (zonder voorvoegsel), Polls de regels van de waarnemer als gegevens en Notes wat het script zelf meldde.
+function Get-VariantKnobLog {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $run = Invoke-VariantControl -Session $Session -Part 'knob'
+    $json = $run.Json
+    $existsText = $(if ($null -ne $json) { [string] (Get-OptionalProperty -InputObject $json -Name 'exists' -Default 'unknown') } else { 'unknown' })
+    $knobLines = @(@($run.Lines) | Where-Object { ([string] $_).StartsWith('KNOB ', [StringComparison]::Ordinal) } | ForEach-Object { ([string] $_).Substring(5) })
+    $entries = @($knobLines | ForEach-Object { ConvertFrom-VariantKnobLine -Line $_ } | Where-Object { $null -ne $_ })
+    return [pscustomobject]@{
+        Ok = ($run.Ok -and $null -ne $json)
+        Reached = $run.Reached
+        Detail = $run.Detail
+        Exists = $(if ($existsText -eq 'true') { $true } elseif ($existsText -eq 'false') { $false } else { $null })
+        Lines = @($knobLines)
+        Entries = @($entries)
+        Polls = @($entries | Where-Object { $_.Kind -eq 'POLL' })
+        Notes = @($knobLines | Where-Object { $null -eq (ConvertFrom-VariantKnobLine -Line $_) })
+    }
+}
+
+# Wat knob.log zegt over de knop, voor een beleid (Role: deny of allow) met zijn herstelversie, naast het tijdstip van de knop op de klok van de VM (FireVm, uit de resultaatregel van de bouwstap; mag $null zijn).
+# CiTool: Returned is $true als CiTool.exe te zien was en daarna weg was, $false als ze bij de laatste lezing nog draaide (de herstart wachtte er dus niet op, of ze hing), $null als ze niet te zien was (korter dan de
+# 10 seconden van de peiling, of de waarnemer draaide niet). RecoveryUtc is de eerste lezing waarop de herstelversie actief was. Alleen wat gemeten is, staat erin. Pure functie.
+function Get-VariantKnobFacts {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Knob,
+
+        [ValidateSet('deny', 'allow')]
+        [string] $Role = 'deny',
+
+        [AllowNull()]
+        [string] $RecoveryVersion = '',
+
+        [AllowNull()]
+        [object] $FireVm = $null
+    )
+
+    $none = [pscustomobject]@{ Read = $false; Polls = 0; Begin = $null; End = $null; FirstPollUtc = $null; LastPollUtc = $null; CiToolFirstUtc = $null; CiToolGoneUtc = $null; CiToolLastSeenUtc = $null; CiToolReturned = $null; BaselineVersion = ''; RecoveryUtc = $null; RecoveryOffset = $null; CiToolOffset = $null; LongestListSeconds = -1; ListFailures = 0 }
+    if ($null -eq $Knob -or (Get-OptionalProperty -InputObject $Knob -Name 'Ok' -Default $false) -ne $true -or (Get-OptionalProperty -InputObject $Knob -Name 'Exists' -Default $null) -ne $true) { return $none }
+    $entries = @(Get-OptionalProperty -InputObject $Knob -Name 'Entries' -Default @())
+    $polls = @($entries | Where-Object { $_.Kind -eq 'POLL' })
+    $begin = @($entries | Where-Object { $_.Kind -eq 'WAARNEMER' -and $_.Text -like 'begin*' } | Select-Object -First 1)
+    $end = @($entries | Where-Object { $_.Kind -eq 'WAARNEMER' -and $_.Text -like 'einde*' } | Select-Object -Last 1)
+    $field = $(if ($Role -eq 'allow') { 'Allow' } else { 'Deny' })
+    $seen = @($polls | Where-Object { $_.CiTool -ge 1 })
+    $firstSeen = $(if ($seen.Count -gt 0) { $seen[0] } else { $null })
+    $lastSeen = $(if ($seen.Count -gt 0) { $seen[$seen.Count - 1] } else { $null })
+    $gone = $null
+    if ($null -ne $firstSeen) {
+        $after = @($polls | Where-Object { $_.Time -gt $lastSeen.Time -and $_.CiTool -eq 0 } | Select-Object -First 1)
+        if ($after.Count -gt 0) { $gone = $after[0] }
+    }
+    $returned = $null
+    if ($null -ne $firstSeen) { $returned = ($null -ne $gone) }
+    $withVersion = @($polls | Where-Object { $null -ne $_.$field })
+    $baseline = $(if ($withVersion.Count -gt 0) { [string] $withVersion[0].$field.Version } else { '' })
+    $recovery = $null
+    if ($RecoveryVersion) { $recovery = @($withVersion | Where-Object { $_.$field.Version -eq $RecoveryVersion } | Select-Object -First 1) }
+    $recoveryPoll = $(if ($null -ne $recovery -and @($recovery).Count -gt 0) { @($recovery)[0] } else { $null })
+    $offset = { param($Poll) if ($null -ne $Poll -and $FireVm -is [datetime] -and $Poll.Time -is [datetime]) { [int] [math]::Round(($Poll.Time - $FireVm).TotalSeconds) } else { $null } }
+    return [pscustomobject]@{
+        Read = $true
+        Polls = $polls.Count
+        Begin = $(if ($begin.Count -gt 0) { $begin[0].Time } else { $null })
+        End = $(if ($end.Count -gt 0) { $end[0].Time } else { $null })
+        FirstPollUtc = $(if ($polls.Count -gt 0) { $polls[0].Time } else { $null })
+        LastPollUtc = $(if ($polls.Count -gt 0) { $polls[$polls.Count - 1].Time } else { $null })
+        CiToolFirstUtc = $(if ($null -ne $firstSeen) { $firstSeen.Time } else { $null })
+        CiToolLastSeenUtc = $(if ($null -ne $lastSeen) { $lastSeen.Time } else { $null })
+        CiToolGoneUtc = $(if ($null -ne $gone) { $gone.Time } else { $null })
+        CiToolReturned = $returned
+        BaselineVersion = $baseline
+        RecoveryUtc = $(if ($null -ne $recoveryPoll) { $recoveryPoll.Time } else { $null })
+        RecoveryOffset = (& $offset $recoveryPoll)
+        CiToolOffset = (& $offset $firstSeen)
+        LongestListSeconds = $(if ($polls.Count -gt 0) { [int] (@($polls | ForEach-Object { $_.Seconds }) | Measure-Object -Maximum).Maximum } else { -1 })
+        ListFailures = @($polls | Where-Object { -not $_.Listed }).Count
+    }
+}
+
+# De feiten uit knob.log in zinnen voor de samenvatting (een zin per feit). Wat niet gemeten is, staat als NIET gemeten.
+function Get-VariantKnobText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Knob,
+
+        [AllowNull()]
+        [object] $Facts,
+
+        [AllowNull()]
+        [object] $FireVm = $null
+    )
+
+    if ($null -eq $Knob) { return @('knob.log is NIET gelezen') }
+    if ((Get-OptionalProperty -InputObject $Knob -Name 'Ok' -Default $false) -ne $true) { return @("knob.log is NIET gelezen ($(Get-OptionalProperty -InputObject $Knob -Name 'Detail' -Default 'geen antwoord'))") }
+    if ((Get-OptionalProperty -InputObject $Knob -Name 'Exists' -Default $null) -ne $true) { return @('knob.log bestaat niet: de waarnemer RISE-Variant-Observer heeft niets geschreven (zij draaide niet, of zij is geblokkeerd): wat CiTool deed en wanneer de herstelversie actief werd, is NIET gemeten') }
+    $stamp = { param($Time) if ($Time -is [datetime]) { Format-LayersTime -Time $Time } else { 'niet gezien' } }
+    $relative = { param($Time) if ($Time -is [datetime] -and $FireVm -is [datetime]) { $s = [int] [math]::Round(($Time - $FireVm).TotalSeconds); " ($(if ($s -ge 0) { '+' })$s s ten opzichte van het tijdstip van de knop)" } else { '' } }
+    $sentences = [System.Collections.Generic.List[string]]::new()
+    $sentences.Add("de waarnemer schreef $($Facts.Polls) peilingen (eerste $(& $stamp $Facts.FirstPollUtc), laatste $(& $stamp $Facts.LastPollUtc)$(if ($null -eq $Facts.End) { '; ze schreef geen einde: de herstart brak haar af, of CiTool --list-policies keerde niet terug' } else { "; einde $(& $stamp $Facts.End)" }))")
+    if ($null -ne $Facts.CiToolFirstUtc) {
+        $sentences.Add("CiTool.exe draaide bij de eerste peiling waarop ze te zien was, om $(& $stamp $Facts.CiToolFirstUtc)$(& $relative $Facts.CiToolFirstUtc)")
+        if ($Facts.CiToolReturned -eq $true) { $sentences.Add("CiTool.exe was weg bij de peiling van $(& $stamp $Facts.CiToolGoneUtc)$(& $relative $Facts.CiToolGoneUtc): ze keerde zelf terug (de laatste peiling waarop ze nog draaide: $(& $stamp $Facts.CiToolLastSeenUtc))") }
+        else { $sentences.Add("CiTool.exe draaide nog bij de laatste peiling waarop ze te zien was ($(& $stamp $Facts.CiToolLastSeenUtc)$(& $relative $Facts.CiToolLastSeenUtc)) en was daarna niet meer te zien: ze keerde NIET terug voor de waarnemer ophield") }
+    }
+    else {
+        $sentences.Add('CiTool.exe was bij geen enkele peiling te zien (ze deed er korter over dan de 10 seconden van de peiling, of ze liep niet): of CiTool terugkeerde, is hieruit NIET te zeggen')
+    }
+    if ($Facts.BaselineVersion) { $sentences.Add("de eerste versie die CiTool --list-policies meldde: $($Facts.BaselineVersion)") }
+    if ($null -ne $Facts.RecoveryUtc) { $sentences.Add("de herstelversie werd voor het eerst gezien om $(& $stamp $Facts.RecoveryUtc)$(& $relative $Facts.RecoveryUtc)") }
+    else { $sentences.Add('de herstelversie is bij geen enkele peiling gezien: wanneer ze actief werd, is NIET gemeten') }
+    if ($Facts.ListFailures -gt 0) { $sentences.Add("CiTool --list-policies gaf $($Facts.ListFailures) van de $($Facts.Polls) keer geen lijst; de langste aanroep duurde $($Facts.LongestListSeconds) s") }
+    elseif ($Facts.LongestListSeconds -ge 5) { $sentences.Add("de langste aanroep van CiTool --list-policies duurde $($Facts.LongestListSeconds) s") }
+    return @($sentences)
+}
+
+# De regels van knob.log in een codeblok voor de samenvatting (zonder tabel, zodat een regel niet wordt afgekapt), met een kopregel. Leeg als er niets te tonen is.
+function Get-VariantKnobBlockLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Knob
+    )
+
+    if ($null -eq $Knob -or (Get-OptionalProperty -InputObject $Knob -Name 'Exists' -Default $null) -ne $true) { return @() }
+    $rows = @(Get-OptionalProperty -InputObject $Knob -Name 'Lines' -Default @())
+    if ($rows.Count -eq 0) { return @() }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('De regels van knob.log (geschreven door de waarnemer RISE-Variant-Observer, de laatste 45 regels; POLL citool=<aantal processen CiTool.exe> deny=/allow=<versie>/<a: audit, g: gehandhaafd>/<geladen> lijst-duur=<seconden van CiTool --list-policies>):')
+    $lines.Add('')
+    foreach ($line in @(ConvertTo-DiagnoseBlockLine -Line @($rows))) { $lines.Add($line) }
+    $lines.Add('')
+    return @($lines)
 }
 
 function Remove-VariantTask {
@@ -723,7 +925,8 @@ function Read-VariantWindow {
 # --- De start: bouwen, de herstelknop, activeren, herstarten en de agent terug ---
 
 # Wacht tot de VM-agent na de herstart weer antwoordt, of tot het venster van de herstelknop plus de herstart voorbij is. Eerst een korte pauze (Azure moet de herstart zien), dan elke 30 seconden de instance view
-# (goedkoop) en bij Ready de staat van de VM (Run Command). Een staat met dezelfde opstarttijd als voor de activering is van voor de herstart en telt niet. Geeft Back, State (de laatste staat) en Seconds.
+# (goedkoop) en bij Ready de staat van de VM (Run Command). Een staat met dezelfde opstarttijd als voor de activering is van voor de herstart en telt niet. Geeft Back, State (de laatste staat), Seconds en Reason: leeg
+# als de agent terug is, grace (het venster is voorbij en de agent antwoordde niet), no-restart (het venster is voorbij en de VM antwoordde wel, maar Windows is niet opnieuw opgestart: er kwam geen herstart) of tijd.
 function Wait-VariantAgentBack {
     [CmdletBinding()]
     param(
@@ -740,8 +943,10 @@ function Wait-VariantAgentBack {
     $last = $null
     $polls = 0
     $bootRead = $false
+    $answeredNoRestart = $false
     while ($true) {
         $polls++
+        $answeredNoRestart = $false
         $status = Get-AzVmAgentStatusText -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName
         # Een agent die na de herstart nog niet antwoordt: lees een keer wat Azure zonder agent zegt (de instance view, de seriele log en of er een screenshot is), zodat ook zonder post-mortem te zien is of de VM opstartte.
         if (-not $bootRead -and $status -ne 'Ready' -and ((& $clock) - $started).TotalSeconds -ge $script:VariantBootEvidenceSeconds) {
@@ -756,11 +961,13 @@ function Wait-VariantAgentBack {
                 if ($fresh) {
                     return [pscustomobject]@{ Back = $true; State = $read; Seconds = [int] ((& $clock) - $started).TotalSeconds; Polls = $polls; Reason = '' }
                 }
+                # De VM antwoordt, maar Windows is niet opnieuw opgestart: er kwam geen herstart.
+                $answeredNoRestart = $true
             }
         }
         $now = & $clock
         if ($now.AddSeconds($script:VariantAgentPollSeconds) -ge $State.GraceUntilUtc) {
-            return [pscustomobject]@{ Back = $false; State = $last; Seconds = [int] ($now - $started).TotalSeconds; Polls = $polls; Reason = 'grace' }
+            return [pscustomobject]@{ Back = $false; State = $last; Seconds = [int] ($now - $started).TotalSeconds; Polls = $polls; Reason = $(if ($answeredNoRestart) { 'no-restart' } else { 'grace' }) }
         }
         $remaining = Get-RunRemainingMinutes -Clock $clock
         if ($null -ne $remaining -and $remaining -lt 3) {
@@ -928,6 +1135,8 @@ function Invoke-VariantPostMortem {
     $State.Task = Get-VariantTask -Session $Session
     # Wat Windows zelf vastlegde van de acties van de herstelknop (CiTool en shutdown): of de knop afging en met welke afsluitcodes.
     $State.History = Get-VariantHistory -Session $Session
+    # Wat de waarnemer zag (knob.log): of CiTool terugkeerde en wanneer de herstelversie actief werd.
+    $State.Knob = Get-VariantKnobLog -Session $Session
 }
 
 # Leest of de herstelknop afging (de taak en de versies van de beleidsregels) en zet Fired en FiredEvidence. Leest ook de staat van de VM.
@@ -1430,6 +1639,17 @@ function Get-AppControlVariantSectionLine {
         if ($null -ne $state.History) {
             $lines.Add("- Geschiedenis van de herstelknop volgens Taakplanner (Microsoft-Windows-TaskScheduler/Operational, door de bouwstap aangezet): $(Get-VariantHistoryText -History $state.History).")
         }
+        $knob = Get-OptionalProperty -InputObject $state -Name 'Knob' -Default $null
+        if ($null -ne $knob) {
+            $fireVm = ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name 'fireUtc' -Default ''))
+            $knobRoles = @(Get-VariantBuiltRole -Build $build)
+            $knobFacts = Get-VariantKnobFacts -Knob $knob -Role $knobRoles[0] -RecoveryVersion ([string] (Get-VariantBuildField -Build $build -Role $knobRoles[0] -Name 'recoveryVersion')) -FireVm $fireVm
+            $lines.Add("- De waarnemer van de herstelknop (knob.log; het tijdstip van de knop op de klok van de VM: $(Format-LayersTime -Time $fireVm), de herstart is gepland $($script:VariantRestartSeconds) seconden later): $((Get-VariantKnobText -Knob $knob -Facts $knobFacts -FireVm $fireVm) -join '; ').")
+            foreach ($knobRole in @($knobRoles | Select-Object -Skip 1)) {
+                $more = Get-VariantKnobFacts -Knob $knob -Role $knobRole -RecoveryVersion ([string] (Get-VariantBuildField -Build $build -Role $knobRole -Name 'recoveryVersion')) -FireVm $fireVm
+                $lines.Add("- De herstelversie van $(if ($knobRole -eq 'deny') { 'de verbodsbasis' } else { 'de toegestane lijst' }) ($(Get-VariantBuildField -Build $build -Role $knobRole -Name 'recoveryVersion')): $(if ($null -ne $more.RecoveryUtc) { "voor het eerst gezien om $(Format-LayersTime -Time $more.RecoveryUtc)" } else { 'bij geen enkele peiling gezien (NIET gemeten wanneer ze actief werd)' }).")
+            }
+        }
     }
     elseif ($null -ne $build) {
         $lines.Add("- Bouwstap op de VM: mislukt ($($build.Reason)): $($build.Detail)")
@@ -1522,8 +1742,13 @@ function Get-AppControlVariantSectionLine {
     if ($state.Fired -eq $true -and $null -ne $window -and $window.Ok) {
         $lines.Add("- POST-MORTEM: de gehandhaafde ronde brak de VM-agent: dit werd geblokkeerd: $(Get-VariantBlockedText -Window $window).")
     }
+    $knobBlock = @(Get-VariantKnobBlockLine -Knob (Get-OptionalProperty -InputObject $state -Name 'Knob' -Default $null))
+    if ($knobBlock.Count -gt 0) {
+        $lines.Add('')
+        foreach ($line in $knobBlock) { $lines.Add($line) }
+    }
     $lines.Add('')
-    $lines.Add("- NIET gemeten: of Run Command in het gehandhaafde venster FullLanguage of Constrained Language Mode draait (de staat hierboven meldt de taalmodus als de VM antwoordde), of CiTool --update-policy een beleid zonder optie 16 (de verbodsbasis) pas na de herstart laadt en een beleid met optie 16 (de toegestane lijst) direct, of een taak met drie acties (CiTool per beleid en shutdown) alle acties uitvoert ook als een ervan faalt (de geschiedenis van Taakplanner hierboven toont per actie wat Windows vastlegde, maar alleen als de VM terugkwam; een proef van de knop zonder gehandhaafd beleid is het experiment knop-proef), of de agent en de extensies de bestanden van de verbodslijst of de platformonderdelen van de toegestane lijst nodig hebben, en of dit beleid van de variant hetzelfde is als wat een gebouwd image krijgt: Build-Policy.ps1 maakt ook de pakketten en de AppLocker-regels; deze variant gebruikt dezelfde generatoren voor de gevraagde beleidsregels.")
+    $lines.Add("- NIET gemeten: of Run Command in het gehandhaafde venster FullLanguage of Constrained Language Mode draait (de staat hierboven meldt de taalmodus als de VM antwoordde), of CiTool --update-policy een beleid zonder optie 16 (de verbodsbasis) pas na de herstart laadt en een beleid met optie 16 (de toegestane lijst) direct, of de herstelknop onder een gehandhaafd beleid werkt: in de proef van de knop (zonder gehandhaafd beleid, 26 december 2026) keerde CiTool.exe --update-policy in een taak met twee acties niet terug en begon de herstart nooit; sindsdien is de herstart een eigen taak (RISE-Variant-Restart, shutdown /r /f /t 120) en schrijft de waarnemer knob.log, maar onder een gehandhaafd beleid is dat nog niet gemeten (de geschiedenis van Taakplanner hierboven toont per actie wat Windows vastlegde, maar alleen als de VM terugkwam), of de agent en de extensies de bestanden van de verbodslijst of de platformonderdelen van de toegestane lijst nodig hebben, en of dit beleid van de variant hetzelfde is als wat een gebouwd image krijgt: Build-Policy.ps1 maakt ook de pakketten en de AppLocker-regels; deze variant gebruikt dezelfde generatoren voor de gevraagde beleidsregels.")
     $lines.Add('')
     return @($lines)
 }
