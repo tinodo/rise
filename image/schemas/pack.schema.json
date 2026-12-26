@@ -152,7 +152,13 @@
         "startupKeys": { "type": "array", "maxItems": 20, "items": { "type": "string" } },
         "localUsers": { "type": "array", "maxItems": 5, "items": { "type": "string" } },
         "firewallRules": { "type": "array", "maxItems": 20, "items": { "type": "string" } },
-        "drivers": { "type": "array", "maxItems": 5, "items": { "type": "string" } }
+        "drivers": { "type": "array", "maxItems": 5, "items": { "type": "string" } },
+        "executables": {
+          "description": "Programma's die de installatie buiten Program Files neerzet, met het exacte pad: alleen een .exe onder C:\\ProgramData\\<map>\\, zonder jokerteken. Een vendormap onder ProgramData met een eigen programma (Office zet er integrator.exe).",
+          "type": "array",
+          "maxItems": 5,
+          "items": { "type": "string", "pattern": "^C:\\\\ProgramData\\\\[^\\\\*?<>|\"]+(\\\\[^\\\\*?<>|\"]+)+\\.exe$" }
+        }
       }
     }
   }

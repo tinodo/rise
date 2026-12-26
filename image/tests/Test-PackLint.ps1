@@ -270,6 +270,27 @@ Invoke-ImageTest -Name 'Pakkettoets: COM alleen uit een lijst, en declares zonde
     Assert-Refused -Pack $pack -Code 'declares-jokerteken' -MessagePattern 'exacte namen' -Reason 'jokerteken in declares'
 }
 
+Invoke-ImageTest -Name 'Pakkettoets: declares.executables noemt alleen het exacte pad van een .exe in een map onder C:\ProgramData' -Action {
+    $integrator = 'C:\ProgramData\Microsoft\ClickToRun\{9AC08E99-230B-47e8-9721-4577B7F124EA}\integrator.exe'
+    $pack = New-CleanPack
+    $pack.declares = [pscustomobject]@{ executables = @($integrator, 'C:\ProgramData\Vendor\tool.exe') }
+    Assert-True (Test-RisePack -Pack $pack).Valid 'het pad van Office en een exe in een vendormap mogen'
+    foreach ($path in @(
+            'C:\ProgramData\tool.exe', 'C:\ProgramData\Vendor\tool.dll', 'C:\ProgramData\Vendor\tool.cmd', 'C:\ProgramData\Vendor', 'C:\ProgramData\Vendor\',
+            'C:\Tools\tool.exe', 'C:\Windows\System32\tool.exe', 'C:\Program Files\Vendor\tool.exe', 'D:\ProgramData\Vendor\tool.exe', 'c:\programdata\Vendor\tool.exe',
+            'C:\ProgramData\Vendor\..\..\Windows\tool.exe', '%ProgramData%\Vendor\tool.exe', '\\server\share\tool.exe')) {
+        $pack = New-CleanPack
+        $pack.declares = [pscustomobject]@{ executables = @($path) }
+        Assert-Refused -Pack $pack -Code 'declares-programma' -MessagePattern 'C:\\ProgramData' -Reason "executables $path"
+    }
+    $pack = New-CleanPack
+    $pack.declares = [pscustomobject]@{ executables = @('C:\ProgramData\Vendor\*.exe') }
+    Assert-Refused -Pack $pack -Code 'declares-jokerteken' -MessagePattern 'exacte namen' -Reason 'jokerteken in executables'
+    $pack = New-CleanPack
+    $pack.declares = [pscustomobject]@{ executables = @(1..6 | ForEach-Object { "C:\ProgramData\Vendor\tool$_.exe" }) }
+    Assert-Refused -Pack $pack -Code 'schema' -MessagePattern 'schema' -Reason 'te veel programma''s'
+}
+
 Invoke-ImageTest -Name 'Pakkettoets: het schema wordt ook toegepast en een kapotte JSON wordt gemeld' -Action {
     $pack = New-CleanPack
     $pack.schemaVersion = 2

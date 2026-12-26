@@ -630,6 +630,42 @@ try {
         Assert-True (-not (Test-Path -LiteralPath $output)) 'een geweigerde aanvulling laat geen bestand achter'
     }
 
+    Invoke-ImageTest -Name 'Aanvulling: de scan bewaart van gelijke bestanden een pad; een identiek bestand (naam en SHA-256) dekt het startbestand, een ander bestand met dezelfde naam niet' -Action {
+        # Een Office-achtige map: het startbestand staat in root\Office16 en een klaargezette update heeft er een identieke kopie van.
+        $scan = Join-Path $workspace 'dubbel'
+        $original = Join-Path $scan 'root\Office16\app.exe'
+        $copy = Join-Path $scan 'Updates\Download\root\Office16\app.exe'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $original), (Split-Path -Parent $copy) -Force | Out-Null
+        [System.IO.File]::WriteAllText($original, 'dezelfde inhoud')
+        [System.IO.File]::WriteAllText($copy, 'dezelfde inhoud')
+        # New-CIPolicy gaf een regel en bewaarde het pad van de kopie.
+        $deduplicated = New-RiseCiInventory -Hashes @([pscustomobject]@{ Name = 'app.exe Hash Sha256'; Hash = ('12' * 32); Source = 'Updates\Download\root\Office16\app.exe' })
+        $pack = @{ name = 'demo-pack'; version = '1.0.0'; installDir = 'C:\Program Files\Demo'; startFiles = @(@{ path = 'root\Office16\app.exe' }); children = @() }
+        $output = Join-Path $workspace 'pack-dubbel.xml'
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $pack -BasePolicyId $baseGuid -OutputPath $output -Inventory $deduplicated } `
+            -Pattern 'geen regel voor het startbestand' -Message 'zonder de scanmap telt alleen het pad zelf (zoals voorheen)'
+        $result = New-RisePackSupplemental -Pack $pack -BasePolicyId $baseGuid -OutputPath $output -Inventory $deduplicated -ScanRoot $scan
+        Assert-Equal 'demo-pack' $result.Pack 'met de scanmap dekt de identieke kopie het startbestand'
+
+        # Een kindproces met een identieke kopie telt net zo.
+        $withChild = @{} + $pack
+        $withChild['children'] = @(@{ path = 'C:\Program Files\Demo\root\Office16\app.exe' })
+        $result = New-RisePackSupplemental -Pack $withChild -BasePolicyId $baseGuid -OutputPath $output -Inventory $deduplicated -ScanRoot $scan
+        Assert-Equal 'demo-pack' $result.Pack 'ook een kindproces'
+
+        # Dezelfde naam met andere inhoud, of een kopie die er niet meer staat, dekt niet.
+        [System.IO.File]::WriteAllText($copy, 'andere inhoud')
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $pack -BasePolicyId $baseGuid -OutputPath $output -Inventory $deduplicated -ScanRoot $scan } `
+            -Pattern 'geen regel voor het startbestand' -Message 'een ander bestand met dezelfde naam dekt niet'
+        Remove-Item -LiteralPath $copy -Force
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $pack -BasePolicyId $baseGuid -OutputPath $output -Inventory $deduplicated -ScanRoot $scan } `
+            -Pattern 'geen regel voor het startbestand' -Message 'een kopie die niet bestaat dekt niet'
+        # Staat het startbestand zelf niet op schijf, dan valt de controle terug op het pad.
+        Remove-Item -LiteralPath $original -Force
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $pack -BasePolicyId $baseGuid -OutputPath $output -Inventory $deduplicated -ScanRoot $scan } `
+            -Pattern 'geen regel voor het startbestand' -Message 'zonder startbestand op schijf telt alleen het pad'
+    }
+
     $schemaPath = Join-Path $env:WINDIR 'schemas\CodeIntegrity\cipolicy.xsd'
     function Get-SchemaMessages {
         param([Parameter(Mandatory)] [string] $PolicyPath)

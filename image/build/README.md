@@ -519,7 +519,8 @@ Voor elk pakket: de bestanden controleren of ophalen (https en SHA-256), een inv
 | lokale gebruikers en beheerders | `localUsers` |
 | firewallregels | `firewallRules` |
 | drivers | `drivers` |
-| beleidsbestanden, WMI-abonnementen, programma's buiten Program Files, bestanden en rechten in de RISE-mappen | niet te noemen: altijd een fout |
+| programma's onder `C:\ProgramData` (Office zet `ClickToRun\{GUID}\integrator.exe`) | `executables`: het exacte pad van een `.exe` in een map onder `C:\ProgramData`, zonder jokerteken (schema en toets weigeren de rest) |
+| beleidsbestanden, WMI-abonnementen, programma's op een andere plaats buiten Program Files, bestanden en rechten in de RISE-mappen | niet te noemen: altijd een fout |
 
 Na alle pakketten draait `sfc /verifyonly`. Een andere uitkomst dan 0 laat de build mislukken. De inventaris is een vangnet tegen vergissingen. Een pakket draait als beheerder en kan haar omzeilen: daarom komt het pakket bij een pull request met een tweede lezer.
 

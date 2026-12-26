@@ -494,7 +494,7 @@ function Invoke-BuildPolicy {
         if ($null -ne $scan) { $inventory = & $scan 'pack' @() $item.InstallDir }
         else { $inventory = Get-RiseCiFileInventory -Directory $item.InstallDir -Level FilePublisher }
         $xml = Join-Path $work ('packs\' + $item.Name + '.xml')
-        $null = New-RisePackSupplemental -Pack $item.Pack -BasePolicyId $allow.PolicyId -OutputPath $xml -Inventory $inventory -AllowedComObjects @()
+        $null = New-RisePackSupplemental -Pack $item.Pack -BasePolicyId $allow.PolicyId -OutputPath $xml -Inventory $inventory -ScanRoot $item.InstallDir -AllowedComObjects @()
         $packXml[$item.Name] = $xml
         [void] $xmlFiles.Add($xml)
     }
