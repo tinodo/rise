@@ -378,6 +378,12 @@ try {
         $facts['LadderLines'] = @()
         Assert-True (((New-BuildSummaryLine -Facts $facts) -join "`n") -notmatch 'Herstelladder') 'bouw zonder regels van de ladder (de gewone, goede run): geen sectie'
         $facts['LadderLines'] = @('#### Test-VM 1 (gallery g, regio r)', '', '- ladder')
+        # De sectie Platformonderdelen onder de toegestane lijst (alleen in de auditronde): na de herstelladder en voor de diagnose; zonder regels geen sectie.
+        Assert-True (((New-BuildSummaryLine -Facts $facts) -join "`n") -notmatch 'Platformonderdelen onder de toegestane lijst') 'bouw zonder regels van de platformonderdelen: geen sectie'
+        $facts['PlatformLines'] = @('#### Test-VM 1 (gallery g, regio r)', '', '- platform')
+        $buildPlatform = (@(New-BuildSummaryLine -Facts $facts)) -join "`n"
+        Assert-True ($buildPlatform.IndexOf('### Herstelladder van de kanarie') -lt $buildPlatform.IndexOf('### Platformonderdelen onder de toegestane lijst (alleen lezen)') -and $buildPlatform.IndexOf('### Platformonderdelen onder de toegestane lijst (alleen lezen)') -lt $buildPlatform.IndexOf('### Diagnose eerste start') -and $buildPlatform -match '### Platformonderdelen onder de toegestane lijst \(alleen lezen\)\s+#### Test-VM 1 \(gallery g, regio r\)\s+- platform') 'bouw: de sectie Platformonderdelen staat na de herstelladder en voor de diagnose'
+        $facts['PlatformLines'] = @()
         Assert-True ($buildText -notmatch 'Waarschuwing') 'het woord Waarschuwing is voor echte waarschuwingen'
 
         $mode = [ordered]@{ Config = 'rise-smoke-test.json'; Version = '2026.12.4'; Readings = @(); TestVms = @(); TestLines = @('- t'); EndStateLines = @('- eindstand'); LayersLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- laag'); LadderLines = @('#### Test-VM 1 (gallery g, regio r)', '', '- ladder'); DiagnoseLines = @('- d'); Warnings = @(); Activity = $null; DurationMinutes = 1.0; Error = ''; AuditVersion = $true }
@@ -389,6 +395,13 @@ try {
         Assert-True ($testText.IndexOf('### Welke laag deed wat (applicatiecontrole, alleen lezen)') -lt $testText.IndexOf('### Herstelladder van de kanarie') -and $testText.IndexOf('### Herstelladder van de kanarie') -lt $testText.IndexOf('### Diagnose eerste start') -and $testText -match '### Herstelladder van de kanarie\s+#### Test-VM 1 \(gallery g, regio r\)\s+- ladder') 'test: de sectie Herstelladder van de kanarie staat na Welke laag deed wat en voor de diagnose'
         $mode['LadderLines'] = @()
         Assert-True (((New-TestModeSummaryLine -Facts $mode) -join "`n") -notmatch 'Herstelladder') 'test zonder regels van de ladder: geen sectie'
+        Assert-True (((New-TestModeSummaryLine -Facts $mode) -join "`n") -notmatch 'Platformonderdelen onder de toegestane lijst') 'test zonder regels van de platformonderdelen: geen sectie'
+        $mode['LadderLines'] = @('#### Test-VM 1 (gallery g, regio r)', '', '- ladder')
+        $mode['PlatformLines'] = @('#### Test-VM 1 (gallery g, regio r)', '', '- platform')
+        $testPlatform = (@(New-TestModeSummaryLine -Facts $mode)) -join "`n"
+        Assert-True ($testPlatform.IndexOf('### Herstelladder van de kanarie') -lt $testPlatform.IndexOf('### Platformonderdelen onder de toegestane lijst (alleen lezen)') -and $testPlatform.IndexOf('### Platformonderdelen onder de toegestane lijst (alleen lezen)') -lt $testPlatform.IndexOf('### Diagnose eerste start') -and $testPlatform -match '### Platformonderdelen onder de toegestane lijst \(alleen lezen\)\s+#### Test-VM 1 \(gallery g, regio r\)\s+- platform') 'test: de sectie Platformonderdelen staat na de herstelladder en voor de diagnose'
+        $mode['PlatformLines'] = @()
+        $mode['LadderLines'] = @()
         $mode['AuditVersion'] = $false
         Assert-True (((New-TestModeSummaryLine -Facts $mode) -join "`n") -cnotmatch 'AUDITVERSIE') 'test zonder audit: de regel staat er niet'
         Assert-True (Test-AuditVersion -Config ([pscustomobject]@{ appControl = [pscustomobject]@{ mode = 'audit' } })) 'een configuratie met mode audit is een auditversie'
@@ -541,14 +554,14 @@ try {
         Assert-True ($after.Summary -match '(?s)### Overlay van de payload \(experiment\)\s+#### Test-VM 1 \(gallery rise_exam_primary, regio westeurope\)') 'met de regels van de teststap'
     }
 
-    Invoke-ImageTest -Name 'Configuratie: postBuild.payloadOverlay staat alleen in rise-smoke-test-overlay.json (een kopie van rise-smoke-test.json) en alleen mode test accepteert die configuratie' -Action {
+    Invoke-ImageTest -Name 'Configuratie: postBuild.payloadOverlay staat alleen in de eigen configuraties rise-smoke-test-overlay.json (een kopie van rise-smoke-test.json) en rise-smoke-deny-audit-edge-overlay.json, en alleen mode test accepteert die configuratie' -Action {
         $overlayConfig = 'image/config/rise-smoke-test-overlay.json'
         $withOverlay = @(Get-ChildItem -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config') -Filter '*.json' -File | Where-Object {
                 $json = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
                 $postBuild = Get-OptionalProperty -InputObject $json -Name 'postBuild'
                 (Get-OptionalProperty -InputObject $postBuild -Name 'payloadOverlay' -Default $false) -eq $true
-            } | ForEach-Object { $_.Name })
-        Assert-Equal 'rise-smoke-test-overlay.json' ($withOverlay -join ',') 'alleen de eigen configuratie vraagt de overlay, nooit een gewone'
+            } | ForEach-Object { $_.Name } | Sort-Object)
+        Assert-Equal 'rise-smoke-deny-audit-edge-overlay.json,rise-smoke-test-overlay.json' ($withOverlay -join ',') 'alleen de eigen configuraties vragen de overlay, nooit een gewone (de kopie voor de auditronde wordt in Test-BuildPlatformApps.ps1 vergeleken met haar basis)'
         $base = Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config\rise-smoke-test.json') -Raw | ConvertFrom-Json
         $copy = Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) $overlayConfig) -Raw | ConvertFrom-Json
         foreach ($document in $base, $copy) {

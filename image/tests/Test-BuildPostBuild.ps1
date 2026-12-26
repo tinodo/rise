@@ -266,6 +266,26 @@ function New-MeasurementFake {
     return [pscustomobject]@{ Output = ("Meting van appidsvc: query,baseline,stopped,restart,crash,failure,crash; 1 pogingen; de dienst is nu RUNNING`n" + $head); ResultText = $file }
 }
 
+# De uitvoer van Run-PlatformAclMeasurement.ps1 zoals de VM hem geeft (de kopregel met de lengte en de SHA-256 van het resultaatbestand) en het resultaatbestand zelf (regels met ~NL~ ertussen): een kleine, geldige meting
+# zonder schrijfrechten. De echte uitvoer van het script is getest in Test-RuntimePlatformAclMeasurement.vm.ps1 en Test-BuildPlatformAcl.ps1.
+function New-PlatformAclFake {
+    param([string] $Reason = '')
+    if ($Reason) {
+        return [pscustomobject]@{ Output = ("De meting draaide niet: $Reason`n" + 'RISE-PLATFORMACL {"ok":false,"action":"platform-acl","reason":"' + $Reason + '","detail":"nagebootst"}'); ResultText = '' }
+    }
+    $file = (@(
+            'INFO nu=2026-12-21T20:52:00Z patronen=3 schijf=C: taalmodus=FullLanguage',
+            'PAD %OSDRIVE%\WindowsAzure\GuestAgent_*\* mappen=3 bestanden=2 koppelingen=0 schrijfrechten=0 volledig=ja',
+            'PAD %OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe mappen=3 bestanden=2 koppelingen=0 schrijfrechten=0 volledig=ja',
+            'PAD %OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe mappen=3 bestanden=2 koppelingen=0 schrijfrechten=0 volledig=ja',
+            'AGENT GuestAgent_2.7.0_1 aangemaakt=2026-12-20T08:00:00Z eigenaar=S-1-5-18 regels=2 eigen/1 overgenomen sddl=aaaaaaaaaaaa',
+            'AGENT-VERGELIJKING NIET GEMETEN: er is maar een map GuestAgent_*; wat een nieuwe map bij een agent-update erft, is hier niet te zien',
+            'EINDE nu=2026-12-21T20:52:09Z mappen=9 bestanden=6 schrijfrechten=0 waarschuwingen=0 volledig=ja') -join '~NL~')
+    $sha = Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($file))
+    $head = 'RISE-PLATFORMACL {"ok":true,"action":"platform-acl","patterns":3,"folders":9,"files":6,"violations":0,"warnings":0,"complete":true,"agentFolders":1,"agentSameAcl":"onbekend","lines":' + @($file -split '~NL~').Count + ',"length":' + $file.Length + ',"sha256":"' + $sha + '","clipped":false}'
+    return [pscustomobject]@{ Output = ("Meting van de platformpaden: 3 patroon/patronen, 9 map(pen), 6 bestand(en), 0 schrijfrecht(en) voor niet-beheerders; agentmappen 1, gelijke rechten: onbekend`n" + $head); ResultText = $file }
+}
+
 # De uitvoer van Read-StartEvidence.ps1 en Read-EnforcementEvidence.ps1 zoals de VM hem geeft, per deel (met een paar echte regels, zonder echte metingen).
 function New-StartEvidenceFakeText {
     param([string] $Part)
@@ -327,6 +347,7 @@ function Set-FakeAz {
         StartEvidence = $null
         Experiment = $null
         Measurement = $null
+        PlatformAcl = $null
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -359,6 +380,9 @@ function Set-FakeAz {
         ExperimentRuns = [System.Collections.Generic.List[string]]::new()
         MeasurementRuns = 0
         MeasurementChunkReads = 0
+        PlatformAclRuns = 0
+        PlatformAclCalls = [System.Collections.Generic.List[string]]::new()
+        PlatformAclChunkReads = 0
         MeasurementTimelineReads = 0
         MeasurementCalls = [System.Collections.Generic.List[object]]::new()
         CanaryRuns = 0
@@ -533,6 +557,26 @@ function Invoke-VmFakeCommand {
                     return New-RunCommandAnswer -StdOut $measurementOption
                 }
                 return New-RunCommandAnswer -StdOut (New-MeasurementFake).Output
+            }
+            if ($text -match '(?m)^# Run-PlatformAclMeasurement\.ps1 - ') {
+                # De echte uitvoer van het script is getest in Test-RuntimePlatformAclMeasurement.vm.ps1 en Test-BuildPlatformAcl.ps1; hier antwoordt de nep-VM met een kleine, geldige meting, met een reden van het script of met de tekst van de optie PlatformAcl.
+                $fake.PlatformAclRuns++
+                $fake.PlatformAclCalls.Add($text)
+                $aclOption = $options.PlatformAcl
+                if ($aclOption -is [string]) {
+                    if ($aclOption -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                    if ($aclOption -match '^[a-z-]+$') { return New-RunCommandAnswer -StdOut (New-PlatformAclFake -Reason $aclOption).Output }
+                    return New-RunCommandAnswer -StdOut $aclOption
+                }
+                return New-RunCommandAnswer -StdOut (New-PlatformAclFake).Output
+            }
+            if ($text -match '(?m)^# Read-AcceptanceChunk\.ps1 - ' -and $text -match 'pipeline-platform-acl\.txt') {
+                $fake.PlatformAclChunkReads++
+                $aclFile = (New-PlatformAclFake).ResultText
+                $offset = [int] [regex]::Match($text, '(?m)^\$RiseAcceptanceOffset = (\d+)').Groups[1].Value
+                $size = [int] [regex]::Match($text, '(?m)^\$RiseAcceptanceSize = (\d+)').Groups[1].Value
+                $length = [Math]::Min($size, $aclFile.Length - $offset)
+                return New-RunCommandAnswer -StdOut "RISE-ACCEPTANCE-CHUNK offset=$offset length=$length total=$($aclFile.Length) data=[$($aclFile.Substring($offset, $length))]"
             }
             if ($text -match '(?m)^# Read-AcceptanceChunk\.ps1 - ' -and $text -match 'pipeline-appid-measure\.txt') {
                 # Een stuk van het resultaatbestand van de meting (de pipeline noemt het pad van de VM in het voorvoegsel).
@@ -2055,6 +2099,24 @@ try {
         Assert-True ($acceptanceRunIndex -ge 0 -and $layersIndex -gt $acceptanceRunIndex -and $endStateIndex -gt $layersIndex) 'de lagen worden gelezen na de aanvalstest en voor de eindstand, in dezelfde run'
         Assert-True ((@($result.LayersLines) -join "`n").Contains('##### De pogingen van de aanvalstest')) 'de sectie Welke laag deed wat is van deze test-VM'
         Assert-True ($text -match 'Bewijs voor de ondertekenaars: 120 gebeurtenissen gelezen, 120 bewaard in \d+ stukken van hoogstens 3000 tekens; alleen in de werkmap van de run, nooit als artifact') 'het bewijs'
+        # De ACL-meting van de platformpaden en de sectie Platformonderdelen onder de toegestane lijst: in dezelfde auditronde, na het bewijs en voor de aanvalstest, met de patronen van platform-signers.json van de commit.
+        Assert-Equal 1 $script:VmFake.PlatformAclRuns 'de ACL-meting van de platformpaden draait een keer, in de auditronde'
+        Assert-True ($script:VmFake.PlatformAclCalls[0].StartsWith('$RisePlatformPatterns = @(') -and $script:VmFake.PlatformAclCalls[0].Contains("'%OSDRIVE%\WindowsAzure\GuestAgent_*\*'") -and $script:VmFake.PlatformAclCalls[0].Contains("'%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe'")) 'met de patronen van de pad-regels in platform-signers.json van de commit'
+        Assert-True ($script:VmFake.PlatformAclChunkReads -ge 1 -and @($result.Results[0].Steps | Where-Object { $_.Name -eq 'platformpaden' }).Count -eq 1) 'het resultaatbestand is in stukken opgehaald en de meting is een eigen stap'
+        $aclIndex = -1; $evidenceIndex = -1; $acceptanceAfterIndex = -1
+        for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
+            if ($script:VmFake.ScriptTexts[$i] -match 'RISE-EVIDENCE') { $evidenceIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-PlatformAclMeasurement\.ps1 - ') { $aclIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-Acceptance\.ps1 - ') { $acceptanceAfterIndex = $i }
+        }
+        Assert-True ($evidenceIndex -ge 0 -and $aclIndex -gt $evidenceIndex -and $acceptanceAfterIndex -gt $aclIndex) 'de meting draait na het bewijs en voor de aanvalstest, in het venster waarin de sessie nog in FullLanguage draait'
+        $platformText = @($result.PlatformLines) -join "`n"
+        Assert-True ($platformText.StartsWith('#### Test-VM 1 (gallery ') -and $platformText.Contains('**Wat de toegestane lijst nog blokkeert (gebeurtenissen 3076 en 3077)**') -and $platformText.Contains('3076 (auditmodus): 60, 3077 (gehandhaafd): 0, samen 60 voor 60 verschillende bestanden; 3089 (handtekeningen, voor de ondertekenaar): 60')) "de sectie telt de gebeurtenissen van het bewijs`n$platformText"
+        Assert-True ($platformText -match '\| geen 3076 voor WindowsAzure\\GuestAgent_\* \(de gastagent, pad-regel\) \| 60 gebeurtenissen, 60 bestanden \| AFWIJKING \|' -and $platformText.Contains('| 3076 | WindowsAzure\GuestAgent_2.7.0_1 | WaAppAgent') -and $platformText.Contains('Microsoft Corporation') -and $platformText.Contains('Nog 20 rijen niet getoond')) 'de verwachting naast de meting, de tabel met map, bestand en ondertekenaar en het maximum van 40 rijen'
+        Assert-True ($platformText.Contains('**Schrijfrechten op de platformpaden (ACL-meting)**') -and $platformText.Contains('geen schrijfrechten voor niet-beheerders op 9 mappen en 6 bestanden die een pad-regel dekt') -and $platformText.Contains('| %OSDRIVE%\WindowsAzure\GuestAgent_*\* | 3 | 2 | 0 | 0 | ja |')) 'de ACL-meting: de uitkomst en de tabel per patroon'
+        Assert-True ($text.Contains("Wat de toegestane lijst nog blokkeert (alleen lezen): 3076: 60, 3077: 0 voor 60 verschillende bestanden; zie de sectie 'Platformonderdelen onder de toegestane lijst' hieronder.") -and $text.Contains('ACL-meting van de platformpaden (alleen lezen): geen schrijfrechten voor niet-beheerders op 9 mappen en 6 bestanden die een pad-regel dekt. Zie de sectie')) 'de regels van de test-VM wijzen naar de sectie'
+        Assert-True ($platformText -cnotmatch '[^\x20-\x7e\n]') 'alleen ASCII'
+        Assert-Equal 0 @($result.Results[0].Warnings | Where-Object { $_ -match 'ACL-meting' }).Count 'een meting zonder schrijfrechten geeft geen waarschuwing'
         Assert-True ($text.Contains('Telling per ID in het hele logboek (214 gebeurtenissen gelezen): 3076: 44, 3077: 7, 3089: 57.') -and $text.Contains('31x WindowsAzure-GuestAgent_2.7.0_1; 13x Windows-Installer')) 'de feiten van de VM staan in het bewijs: de telling per ID van het hele logboek en de bestanden per map'
         $signerIndex = [regex]::Match($text, 'tool image/tools/Get-AppControlAuditSigners\.ps1 bestaat niet in deze versie|kandidaat-ondertekenaars').Index
         Assert-True ($signerIndex -gt 0 -and $text.IndexOf('Het logboek Microsoft-Windows-CodeIntegrity/Operational zelf') -ge 0 -and $text.IndexOf('Het logboek Microsoft-Windows-CodeIntegrity/Operational zelf') -lt $signerIndex) 'de feitenregels staan voor de regels van de ondertekenaars'
@@ -2151,6 +2213,33 @@ try {
         $unmeasured = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True $unmeasured.Passed 'een kanarie die niet draaide (een image zonder launcher) is NIET gemeten en geen fout'
         Assert-True (@($unmeasured.Results[0].Warnings | Where-Object { $_ -match 'NIET gemeten' }).Count -ge 1) 'maar wel een waarschuwing'
+    }
+
+    Invoke-ImageTest -Name 'Audit: de ACL-meting op een image van voor #122 (function-missing) is een uitkomst zonder waarschuwing, een meting die de VM niet beantwoordt een waarschuwing, en schrijfrechten voor niet-beheerders een waarschuwing met de uitkomst in de sectie; de test slaagt of mislukt om andere redenen' -Action {
+        $xml = New-EventsXml -Count 4
+        $fixture = New-EvidenceFixture -Xml $xml -Read 4 -Kept 4
+        $violations = (New-PlatformAclFake).Output -replace '"violations":0', '"violations":2'
+        $cases = @(
+            @{ Name = 'function-missing'; Option = 'function-missing' }
+            @{ Name = 'error'; Option = 'ERROR' }
+            @{ Name = 'violations'; Option = $violations }
+        )
+        $outcomes = @{}
+        foreach ($case in $cases) {
+            Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); Evidence = $fixture; PlatformAcl = $case.Option }
+            $context = New-HookContext -Name ('acl-' + $case.Name) -NoAppControl
+            $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+            $outcomes[$case.Name] = $captured.Value
+        }
+        $old = $outcomes['function-missing']
+        $oldText = @($old.PlatformLines) -join "`n"
+        Assert-True ($oldText.Contains('- Uitkomst: NIET gemeten: de meting draaide niet op de VM: RiseVm.psm1 van het image heeft Test-RisePlatformPaths niet') -and $oldText.Contains('overlay van de payload')) "een image van voor #122: de uitkomst zegt NIET gemeten en noemt de overlay`n$oldText"
+        Assert-Equal 0 @($old.Results[0].Warnings | Where-Object { $_ -match 'ACL-meting' }).Count 'en geeft geen waarschuwing'
+        $lost = $outcomes['error']
+        Assert-True (@($lost.Results[0].Warnings | Where-Object { $_ -match 'ACL-meting van de platformpaden is niet gelukt' }).Count -eq 1 -and (@($lost.PlatformLines) -join "`n").Contains('- Uitkomst: NIET gemeten: de Run Command mislukte')) 'een meting die de VM niet beantwoordt: een waarschuwing, en de sectie zegt NIET gemeten'
+        $bad = $outcomes['violations']
+        Assert-True (@($bad.Results[0].Warnings | Where-Object { $_ -match 'vond 2 schrijfrecht\(en\) voor niet-beheerders' }).Count -eq 1 -and (@($bad.PlatformLines) -join "`n").Contains('**2 schrijfrecht(en) voor niet-beheerders**')) 'schrijfrechten: een waarschuwing en de uitkomst in de sectie'
+        Assert-True (@($bad.Results[0].Problems | Where-Object { $_ -match 'ACL' }).Count -eq 0) 'en geen probleem: de meting laat de test niet mislukken'
     }
 
     Invoke-ImageTest -Name 'Audit: ook zonder gebeurtenissen 3076, 3077 en 3089 staan de feiten van de VM in de samenvatting (het logboek zelf, de telling per ID); een VM zonder feitenregels geeft er geen' -Action {

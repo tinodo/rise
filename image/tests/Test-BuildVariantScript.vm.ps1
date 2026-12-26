@@ -380,7 +380,29 @@ Invoke-ImageTest -Name 'Build-AppControlVariant.ps1, de toegestane lijst: een ge
         Assert-Equal 1 @($task.Actions).Count 'een actie: CiTool met de herstelvariant van de lijst'
         Assert-True ($task.Actions[0].Args -eq ('--update-policy "' + $recoveryCip + '"') -and $run.Record.RestartRegistered.Actions[0].Exe.EndsWith('System32\shutdown.exe')) 'CiTool in de taak Recovery, shutdown in de taak Restart'
         Assert-True ((Test-Path -LiteralPath (Join-Path $run.Root 'src\platform-signers.json')) -and -not (Test-Path -LiteralPath (Join-Path $run.Root 'src\block-list.json'))) 'de bronnen: de ondertekenaars, niet de verbodslijst'
-        Assert-True ($run.Text.Contains('VARIANT RISE-bestanden op hash voor de toegestane lijst: 3') -and $run.Text.Contains('platformonderdelen zonder ondertekenaar: azure-guest-agent')) "de regels per stap`n$($run.Text)"
+        Assert-True ($run.Text.Contains('VARIANT RISE-bestanden op hash voor de toegestane lijst: 3') -and $run.Text.Contains('platformonderdelen met status niet vastgesteld: azure-guest-agent')) "de regels per stap`n$($run.Text)"
+        Assert-True ($null -ne $allow.PSObject.Properties['pathRules'] -and $run.Text.Contains("3 regels (waarvan $($allow.pathRules) pad-regels)")) "de pad-regels staan apart in het resultaat en in de regel van het beleid`n$($run.Text)"
+        Assert-True ($run.Text.Length -lt 3900) "past in een Run Command ($($run.Text.Length) tekens)"
+    }
+    finally {
+        Remove-TestWorkspace -Path $work
+    }
+}
+
+Invoke-ImageTest -Name 'Build-AppControlVariant.ps1, de toegestane lijst met het echte platform-signers.json van de commit (alles vastgesteld of gedekt, sinds #131): rules is hash plus ondertekenaar plus pad-regels, pathRules staat apart, en er zijn geen platformonderdelen met status niet vastgesteld' -Action {
+    $work = New-TestWorkspace
+    try {
+        $realSigners = [IO.File]::ReadAllBytes((Join-Path $policyFolder 'platform-signers.json'))
+        $realEntries = @(@{ Name = 'RiseAppControlPolicy.psm1'; Bytes = $moduleBytes }, @{ Name = 'platform-signers.json'; Bytes = $realSigners })
+        $run = Invoke-Build -Work $work -Name 'allow-echt' -Policies 'allow' -Entries $realEntries
+        Assert-True ($null -ne $run.Json -and $run.Json.ok -eq $true) "de resultaatregel zegt ok`n$($run.Text)"
+        $allow = $run.Json.allow
+        $enforced = [xml] ([IO.File]::ReadAllText((Join-Path $run.Root 'enforced\allow.xml')))
+        $pathRulesInPolicy = @($enforced.SiPolicy.FileRules.Allow | Where-Object { $null -ne $_.Attributes['FilePath'] }).Count
+        Assert-True ($allow.pathRules -gt 0 -and $allow.pathRules -eq $pathRulesInPolicy) "pathRules is het aantal pad-regels in het beleid ($($allow.pathRules) tegen $pathRulesInPolicy)"
+        Assert-True ($allow.rules -ge (3 + $allow.pathRules)) "rules telt de drie hash-regels en de pad-regels mee ($($allow.rules) regels, $($allow.pathRules) pad-regels)"
+        Assert-Equal '' ([string] $allow.unresolved) 'geen platformonderdelen met status niet vastgesteld'
+        Assert-True ($run.Text.Contains("$($allow.rules) regels (waarvan $($allow.pathRules) pad-regels)") -and -not $run.Text.Contains('met status niet vastgesteld')) "de regel van het beleid noemt de pad-regels en geen onderdelen zonder status`n$($run.Text)"
         Assert-True ($run.Text.Length -lt 3900) "past in een Run Command ($($run.Text.Length) tekens)"
     }
     finally {

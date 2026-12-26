@@ -129,6 +129,7 @@ function Invoke-ImageTestExisting {
         LadderLines = @()
         StartLines = @()
         BootLines = @()
+        PlatformLines = @()
         PatternRows = @()
         OverlayLines = @()
         VariantLines = @()
@@ -214,6 +215,7 @@ function Invoke-ImageTestExisting {
         $facts.LadderLines = @(Get-OptionalProperty -InputObject $hook -Name 'LadderLines' -Default @())
         $facts.StartLines = @(Get-OptionalProperty -InputObject $hook -Name 'StartLines' -Default @())
         $facts.BootLines = @(Get-OptionalProperty -InputObject $hook -Name 'BootLines' -Default @())
+        $facts.PlatformLines = @(Get-OptionalProperty -InputObject $hook -Name 'PlatformLines' -Default @())
         $facts.PatternRows = @(Get-OptionalProperty -InputObject $hook -Name 'PatternRows' -Default @())
         $facts.OverlayLines = @(Get-OptionalProperty -InputObject $hook -Name 'OverlayLines' -Default @())
         $facts.VariantLines = @(Get-OptionalProperty -InputObject $hook -Name 'VariantLines' -Default @())
@@ -370,6 +372,12 @@ function New-TestModeSummaryLine {
         $lines.Add('### Herstelladder van de kanarie')
         $lines.Add('')
         foreach ($line in @($Facts.LadderLines)) { $lines.Add($line) }
+    }
+    if (@(Get-OptionalProperty -InputObject $Facts -Name 'PlatformLines' -Default @()).Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Platformonderdelen onder de toegestane lijst (alleen lezen)')
+        $lines.Add('')
+        foreach ($line in @($Facts.PlatformLines)) { $lines.Add($line) }
     }
     if (@($Facts.DiagnoseLines).Count -gt 0) {
         $lines.Add('')

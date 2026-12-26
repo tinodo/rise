@@ -6,8 +6,8 @@
 #   b. leest met CiTool welke versie het beleid nu heeft (de auditversie van het image) en maakt met de generator van de repository per gevraagd beleid twee varianten met DEZELFDE beleids-ID: de
 #      gehandhaafde variant (versie +1, zonder optie 3) en de herstelvariant (versie +2, mee met optie 3, dus een auditkopie), en compileert ze met ConvertFrom-CIPolicy (de modules van de repository).
 #      $RiseVariantPolicies zegt welke: deny (de verbodsbasis), allow (de toegestane lijst) of both. De toegestane lijst wordt gebouwd met de RISE-bestanden die op deze VM staan (C:\RISE\bin, probe.ps1
-#      en de shell, op hash) en met -AllowUnresolvedPlatformSigners: de ondertekenaars van de platformonderdelen zijn nog niet vastgesteld en de proef is juist om te zien wat een gehandhaafde lijst
-#      blokkeert. Een beleid dat al gehandhaafd is, wordt overgeslagen (skipped);
+#      en de shell, op hash) en met -AllowUnresolvedPlatformSigners: de platformonderdelen met status 'niet vastgesteld' in platform-signers.json blijven er bewust buiten (sinds #131 zijn de gastagent, de handlers en de AVD-onderdelen vastgesteld:
+#      pad-regels, ondertekenaars of 'gedekt') en de proef is juist om te zien wat een gehandhaafde lijst blokkeert. Een beleid dat al gehandhaafd is, wordt overgeslagen (skipped);
 #   c. registreert de HERSTELKNOP: DRIE eenmalige taken als SYSTEM, alle op hetzelfde tijdstip over $RiseVariantMinutes minuten (op de klok van de VM). De herstart wacht niet op CiTool, want in de proef van
 #      26 december 2026 keerde CiTool.exe --update-policy in een taak met meerdere acties niet terug (Taakplanner brak de taak na de tijdslimiet van 10 minuten af en actie 2, de herstart, begon nooit;
 #      Taakplanner voert de acties van een taak na elkaar uit: Microsoft Learn, Task Actions, 2025-04-15):
@@ -302,6 +302,7 @@ try {
                 RecoveryVersion = [version]::new($activeVersion.Major, $activeVersion.Minor, $baseBuild, ($revision + 2))
                 IdText = $(if ($roleName -ceq 'deny') { $denyIdText } else { $allowIdText })
                 Rules = 0
+                PathRules = 0
                 Unresolved = ''
             })
     }
@@ -327,7 +328,10 @@ try {
                     $out += ('VARIANT RISE-bestanden op hash voor de toegestane lijst: ' + $riseFiles.Count)
                 }
                 $made = New-RiseAppControlAllowPolicy -OutputPath $enforcedXml -RiseFileInventory $inventory -PlatformSignersPath $platformSigners -AllowUnresolvedPlatformSigners -Version $role.EnforcedVersion.ToString() @skeleton
-                $role.Rules = [int] $made.HashRules + [int] $made.SignerRules
+                # Het aantal pad-regels (platform-signers.json, veld paths; sinds #131) telt mee in de regels; een generator van een oudere commit kent PathRules niet en geeft dan 0.
+                $pathValue = @($made | Select-Object -ExpandProperty 'PathRules' -ErrorAction SilentlyContinue)
+                if ($pathValue.Count -gt 0) { $role.PathRules = [int] $pathValue[0] }
+                $role.Rules = [int] $made.HashRules + [int] $made.SignerRules + [int] $role.PathRules
                 $role.Unresolved = (@($made.PlatformSignersUnresolved | ForEach-Object { ConvertTo-Safe ([string] $_) 40 }) -join ',')
                 $null = New-RiseAppControlAllowPolicy -OutputPath $recoveryXml -Audit -RiseFileInventory $inventory -PlatformSignersPath $platformSigners -AllowUnresolvedPlatformSigners -Version $role.RecoveryVersion.ToString() @skeleton
             }
@@ -339,7 +343,7 @@ try {
         $enforcedMode = @(Test-RiseAppControlPolicyMode -Path $enforcedXml)[0]
         $recoveryMode = @(Test-RiseAppControlPolicyMode -Path $recoveryXml)[0]
         if ($enforcedMode.Mode -cne 'enforced' -or $recoveryMode.Mode -cne 'audit') { Stop-Step 'mode' ($role.Role + ' gehandhaafd: ' + $enforcedMode.Mode + ', herstel: ' + $recoveryMode.Mode) }
-        $out += ('VARIANT beleid ' + $role.Role + ': gehandhaafd versie ' + $role.EnforcedVersion.ToString() + ' (opties ' + (@($enforcedMode.Options) -join ',') + '), herstel versie ' + $role.RecoveryVersion.ToString() + ' (opties ' + (@($recoveryMode.Options) -join ',') + '), ' + $role.Rules + ' regels' + $(if ($role.Unresolved) { ', platformonderdelen zonder ondertekenaar: ' + $role.Unresolved } else { '' }))
+        $out += ('VARIANT beleid ' + $role.Role + ': gehandhaafd versie ' + $role.EnforcedVersion.ToString() + ' (opties ' + (@($enforcedMode.Options) -join ',') + '), herstel versie ' + $role.RecoveryVersion.ToString() + ' (opties ' + (@($recoveryMode.Options) -join ',') + '), ' + $role.Rules + ' regels' + $(if ($role.Role -ceq 'allow') { ' (waarvan ' + $role.PathRules + ' pad-regels)' } else { '' }) + $(if ($role.Unresolved) { ', platformonderdelen met status niet vastgesteld: ' + $role.Unresolved } else { '' }))
         $cipName = $role.IdText + '.cip'
         $role.Cip = $cipName
         $role.EnforcedCip = Join-Path (Join-Path $root 'enforced') $cipName
@@ -412,7 +416,7 @@ try {
     $json = New-Object System.Collections.Generic.List[string]
     foreach ($role in $roles) {
         $one = '"' + $role.Role + '":{"activeVersion":"' + $role.ActiveVersion.ToString() + '","enforcedVersion":"' + $role.EnforcedVersion.ToString() + '","recoveryVersion":"' + $role.RecoveryVersion.ToString() + '","cip":"' + $role.Cip + '","enforcedSha":"' + $role.EnforcedSha + '","recoverySha":"' + $role.RecoverySha + '","rules":' + $role.Rules
-        if ($role.Role -ceq 'allow') { $one += ',"unresolved":"' + $role.Unresolved + '"' }
+        if ($role.Role -ceq 'allow') { $one += ',"pathRules":' + $role.PathRules + ',"unresolved":"' + $role.Unresolved + '"' }
         [void] $json.Add($one + '}')
     }
     $builtNames = @($roles | ForEach-Object { $_.Role })
