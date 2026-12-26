@@ -15,7 +15,7 @@ $providerNames = @('CreateUser', 'UserSid', 'UserExists', 'UserProfile', 'Remove
     'LaunchProcess', 'StopProcess', 'CloseProcess', 'ProcessInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'RemoveFile', 'PrepareFile', 'Events',
     'Connections', 'RegistryKeyExists', 'RemoveRegistryKey', 'ServiceExists', 'RemoveService', 'FirewallState', 'EdgeUrlPolicy', 'ReadText',
     'AppLockerPolicy', 'AppLockerEval', 'ProfileApps', 'ProfileAccessibility', 'AppControlModes', 'BootTime', 'ApplyTime', 'ServiceStatus', 'AclText', 'PlantFile',
-    'BuildMarker', 'FirstBootResult', 'LeftoverCleanup', 'StateWriter', 'Repair', 'AppLockerArtifacts',
+    'BuildMarker', 'FirstBootResult', 'LeftoverCleanup', 'StateWriter', 'Repair', 'ServiceAge', 'AppLockerArtifacts',
     'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
 
 # Het effectieve AppLocker-beleid van de nepwereld: een beleid met een regel (de inhoud doet er niet toe; de statische controle is ook een nep).
@@ -83,8 +83,10 @@ function New-AcceptanceWorld {
     foreach ($item in $world.InfoBattery) {
         if ($item.Target) { $world.Targets[[string] $item.Target] = $item.Id }
     }
-    # De opstart van Windows en het moment van apply-profile in de nepwereld: 240 en 360 seconden voor het begin van de test.
-    $world.BootTime = $world.Clock.Now.AddSeconds(-240)
+    # De opstart van Windows en het moment van apply-profile in de nepwereld: 240 en 360 seconden voor het begin van de test (scenario bootAgo: een andere opstart, bijvoorbeeld 45 seconden, het begin van de kanarie bij het opstarten).
+    $bootAgo = 240
+    if ($Scenario.ContainsKey('bootAgo')) { $bootAgo = [int] $Scenario['bootAgo'] }
+    $world.BootTime = $world.Clock.Now.AddSeconds(-1 * $bootAgo)
     $world.ApplyTime = $world.Clock.Now.AddSeconds(-360)
     return $world
 }
@@ -203,9 +205,12 @@ function New-AcceptanceProviders {
             if ($w.CanaryLaunches -le [int] $w.Scenario['canaryBlockAfter']) { $behavior = @{ Result = [int64] 42; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false } }
             else { $behavior = @{ Launch = @{ Stage = 'create'; Error = 1260 }; Result = $blockedLaunch; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false } }
         }
-        # Scenario blockAfterRepair (de naam van een herstelstap): de kanarie wordt pas geblokkeerd nadat de provider Repair die stap heeft gedaan; daarvoor draait cmd.exe (exitcode 42).
+        # Scenario blockAfterRepair (de naam van een herstelstap): de kanarie wordt pas geblokkeerd nadat de provider Repair die stap heeft gedaan; daarvoor draait cmd.exe (exitcode 42). Met blockNotBeforeSinceBoot (seconden) ook pas
+        # als Windows zo lang draait: de eerste omzetting van een verse service, ongeveer 117 seconden na haar start, schrijft de bestanden na een melding van het groepsbeleid (gpupdate).
         if ($id -eq 'cmd' -and $w.Scenario.ContainsKey('blockAfterRepair')) {
-            if ($w.RepairsDone -contains [string] $w.Scenario['blockAfterRepair']) { $behavior = @{ Launch = @{ Stage = 'create'; Error = 1260 }; Result = $blockedLaunch; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false } }
+            $late = $true
+            if ($w.Scenario.ContainsKey('blockNotBeforeSinceBoot')) { $late = (($w.Clock.Now - $w.BootTime).TotalSeconds -ge [double] $w.Scenario['blockNotBeforeSinceBoot']) }
+            if ($late -and ($w.RepairsDone -contains [string] $w.Scenario['blockAfterRepair'])) { $behavior = @{ Launch = @{ Stage = 'create'; Error = 1260 }; Result = $blockedLaunch; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false } }
             else { $behavior = @{ Result = [int64] 42; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false } }
         }
         $w['Current'] = $id
@@ -392,6 +397,13 @@ function New-AcceptanceProviders {
         $ok = $true
         if ($w.Scenario.ContainsKey('repairFails') -and (@($w.Scenario['repairFails']) -contains $Step)) { $ok = $false }
         return [pscustomobject]@{ Step = $Step; Ok = $ok; Detail = ('nep ' + $Step) }
+    }.GetNewClosure()
+    # Hoe lang AppIDSvc draait, in seconden (de kanarie wacht na gpupdate tot de service 140 seconden draait): scenario serviceAge (standaard 300, een oude service), serviceAgeThrows laat de provider falen (onbekend).
+    $p['ServiceAge'] = {
+        [void] $w.Calls.Add('ServiceAge')
+        if ($w.Scenario.ContainsKey('serviceAgeThrows')) { throw 'proces niet te lezen' }
+        if ($w.Scenario.ContainsKey('serviceAge')) { return [double] $w.Scenario['serviceAge'] }
+        return [double] 300
     }.GetNewClosure()
     # De omgezette bestanden van AppLocker ten opzichte van het zetten van het beleid (Test-RiseAppLockerArtifactsFresh): scenario artifacts kiest de staat (fresh is de standaard, verder stale, missing of unknown), artifactsThrow laat de
     # provider falen. Elke aanroep staat in World.Calls als AppLockerArtifacts.
@@ -1891,17 +1903,17 @@ Invoke-ImageTest -Name 'acceptance -Canary -RecordState zonder blokkade: zonder 
     }
     finally { Remove-AcceptanceWorld -World $world }
 
-    # De derde stap helpt: de volgorde is converter-task, service-restart, gpupdate en elke stap kreeg zijn eigen venster.
-    $world = New-AcceptanceWorld -Scenario @{ blockAfterRepair = 'gpupdate'; repairFails = @('converter-task') }
+    # De derde stap helpt: de volgorde is converter-task, gpupdate, service-restart en elke stap kreeg zijn eigen venster.
+    $world = New-AcceptanceWorld -Scenario @{ blockAfterRepair = 'service-restart'; repairFails = @('converter-task') }
     try {
         $providers = New-AcceptanceProviders -World $world
         $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 1 -IntervalSeconds 25
         $final = $world.States[$world.States.Count - 1]
         Assert-Equal 'blocked' $final['state'] 'blocked na de derde stap'
-        Assert-Equal 'gpupdate' $final['repairedBy'] 'gpupdate herstelde het'
-        Assert-Equal 'converter-task,service-restart,gpupdate' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'de volgorde van de ladder'
+        Assert-Equal 'service-restart' $final['repairedBy'] 'de herstart van de service herstelde het'
+        Assert-Equal 'converter-task,gpupdate,service-restart' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'de volgorde van de ladder'
         Assert-Equal 'False,True,True' (@($final['ladder'] | ForEach-Object { [string] $_['ok'] }) -join ',') 'een stap die mislukte staat als niet ok, de ladder gaat door'
-        Assert-True ($final['attempts'] -ge 8) ('elke stap kreeg een venster met pogingen: ' + $final['attempts'])
+        Assert-True ($final['attempts'] -ge 4) ('elke stap kreeg een venster met pogingen: ' + $final['attempts'])
     }
     finally { Remove-AcceptanceWorld -World $world }
 
@@ -1912,7 +1924,7 @@ Invoke-ImageTest -Name 'acceptance -Canary -RecordState zonder blokkade: zonder 
         $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 1 -IntervalSeconds 25
         $final = $world.States[$world.States.Count - 1]
         Assert-Equal 'never' $final['state'] 'never: niets hielp'
-        Assert-Equal 'start-service,converter-task,service-restart,gpupdate' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'start-service eerst, dan de ladder'
+        Assert-Equal 'start-service,converter-task,gpupdate,service-restart' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'start-service eerst, dan de ladder'
         $restart = @($final['ladder'] | Where-Object { $_['step'] -ceq 'service-restart' })[0]
         Assert-True ($restart['ok'] -eq $false -and $restart['detail'].StartsWith('fout: ')) 'een stap die een fout gooit is niet ok, met de reden'
         Assert-True ($null -eq $final['repairedBy']) 'niets herstelde het'
@@ -1960,7 +1972,7 @@ Invoke-ImageTest -Name 'acceptance -Canary -RecordState -Ladder: zijn de omgezet
             Assert-Equal 0 @(Test-JsonAgainstSchema -Json ($final | ConvertTo-Json -Depth 6 -Compress) -SchemaFile 'enforcement-state.schema.json').Count ($state + ': de staat volgt het schema')
             $logText = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\boot-canary.log'))
             Assert-True ($logText -match ('omgezette bestanden van AppLocker: ' + $state + ' \(nep ' + $state + '\); vergeleken met 2026-')) ($state + ': het logboek noemt de staat en het moment waarmee is vergeleken')
-            Assert-True ($logText -match 'geen blokkade bij de eerste poging en de omgezette bestanden van AppLocker zijn niet nieuw; meteen de herstelladder \(geen venster van 4 minuten\): converter-task, service-restart, gpupdate') ($state + ': het logboek zegt waarom de ladder meteen begint')
+            Assert-True ($logText -match 'geen blokkade bij de eerste poging en de omgezette bestanden van AppLocker zijn niet nieuw; meteen de herstelladder \(geen venster van 4 minuten\): converter-task, gpupdate, service-restart') ($state + ': het logboek zegt waarom de ladder meteen begint')
             Assert-True ($world.Users.Count -eq 0) ($state + ': de gebruiker is weg')
         }
         finally { Remove-AcceptanceWorld -World $world }
@@ -1985,7 +1997,7 @@ Invoke-ImageTest -Name 'acceptance -Canary -RecordState -Ladder: zijn de omgezet
         [void] (Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 4 -IntervalSeconds 20)
         $final = $world.States[$world.States.Count - 1]
         Assert-Equal 'never' $final['state'] 'never: niets hielp'
-        Assert-Equal 'start-service,converter-task,service-restart,gpupdate' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'start-service eerst, dan de ladder'
+        Assert-Equal 'start-service,converter-task,gpupdate,service-restart' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'start-service eerst, dan de ladder'
         Assert-True ($final['ladder'][0]['after'] -lt 60) 'de ladder begint meteen'
         Assert-True ($null -eq $final['repairedBy']) 'niets herstelde het'
     }
@@ -2007,6 +2019,65 @@ Invoke-ImageTest -Name 'acceptance -Canary -RecordState -Ladder: zijn de omgezet
             $logText = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\boot-canary.log'))
             Assert-True ($logText -notmatch 'meteen de herstelladder') ($case.Name + ': geen directe ladder')
             if ($case.Name -ceq 'de provider faalt') { Assert-True ($logText -match 'de omgezette bestanden van AppLocker zijn niet te lezen: state niet te lezen' -and $logText -match 'omgezette bestanden van AppLocker: unknown') 'de fout staat in het logboek en de staat is unknown' }
+        }
+        finally { Remove-AcceptanceWorld -World $world }
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance -Canary -RecordState -Ladder: een trage VM (bestanden ontbreken, de omzetting komt pas na gpupdate bij de eerste omzetting van de service) herstelt binnen ongeveer drie minuten na het opstarten, met de ladder die de metingen voorschrijven' -Action {
+    # De kanarie start 45 seconden na het opstarten; de bestanden ontbreken, dus meteen de ladder. [AFGELEID uit de metingen op de runner] De service draait dan ongeveer 30 seconden; converter-task schrijft niets (een ongewijzigd beleid);
+    # gpupdate laat een melding van het groepsbeleid wachten tot de eerste omzetting van de service, ongeveer 117 seconden na haar start (hier: 130 seconden na het opstarten); daarna is er een blokkade. NIET GEMETEN op een Azure-VM.
+    $world = New-AcceptanceWorld -Scenario @{ bootAgo = 45; artifacts = 'missing'; serviceAge = 100; blockAfterRepair = 'gpupdate'; blockNotBeforeSinceBoot = 130 }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 4 -IntervalSeconds 20
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'blocked' $final['state'] 'de trage VM herstelt'
+        Assert-Equal 'gpupdate' $final['repairedBy'] 'gpupdate herstelde het'
+        Assert-Equal 'converter-task,gpupdate' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'de herstart van de service was niet nodig'
+        Assert-True ($final['blockedAfterSeconds'] -ge 130 -and $final['blockedAfterSeconds'] -le 180) ('de eerste blokkade binnen ongeveer drie minuten na het opstarten: ' + $final['blockedAfterSeconds'] + ' seconden')
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+
+    # Dezelfde VM, maar gpupdate helpt niet en alleen een echte herstart van de service met gpupdate erna wel: de ladder wacht 150 seconden en haalt het binnen ongeveer vijf minuten na het opstarten.
+    $world = New-AcceptanceWorld -Scenario @{ bootAgo = 45; artifacts = 'missing'; serviceAge = 100; blockAfterRepair = 'service-restart'; blockNotBeforeSinceBoot = 300 }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        [void] (Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 4 -IntervalSeconds 20)
+        $final = $world.States[$world.States.Count - 1]
+        Assert-Equal 'blocked' $final['state'] 'ook na de herstart van de service herstelt de VM, binnen het venster van 150 seconden'
+        Assert-Equal 'converter-task,gpupdate,service-restart' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') 'de hele ladder'
+        Assert-True ($final['blockedAfterSeconds'] -ge 300 -and $final['blockedAfterSeconds'] -le 340) ('binnen ongeveer vijf minuten na het opstarten: ' + $final['blockedAfterSeconds'] + ' seconden')
+    }
+    finally { Remove-AcceptanceWorld -World $world }
+}
+
+Invoke-ImageTest -Name 'acceptance -Canary -RecordState -Ladder: het venster na een herstelstap: 60 seconden, na gpupdate tot de service 140 seconden draait, 150 seconden na een echte herstart en kort na een stap die niets deed' -Action {
+    $alwaysRuns = @{ Result = [int64] 42; Event = $false; Connection = $false; File = $false; Running = $false; Effect = $false }
+    $cases = @(
+        @{ Name = 'een oude service'; Scenario = @{ serviceAge = 300 }; GpMin = 55; GpMax = 75; EndMin = 140; EndMax = 170 },
+        @{ Name = 'een verse service (20 seconden)'; Scenario = @{ serviceAge = 20 }; GpMin = 115; GpMax = 135; EndMin = 140; EndMax = 170 },
+        @{ Name = 'een leeftijd die niet te lezen is'; Scenario = @{ serviceAgeThrows = $true }; GpMin = 140; GpMax = 170; EndMin = 140; EndMax = 170 },
+        @{ Name = 'een herstart die niet gebeurde'; Scenario = @{ serviceAge = 300; repairFails = @('service-restart') }; GpMin = 55; GpMax = 75; EndMin = 0; EndMax = 30 })
+    foreach ($case in $cases) {
+        $scenario = @{ artifacts = 'missing'; 'cmd' = $alwaysRuns }
+        foreach ($key in $case.Scenario.Keys) { $scenario[$key] = $case.Scenario[$key] }
+        $world = New-AcceptanceWorld -Scenario $scenario
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            [void] (Invoke-Acceptance -World $world -Providers $providers -Apply -Canary -RecordState -Ladder -MaxMinutes 4 -IntervalSeconds 20)
+            $final = $world.States[$world.States.Count - 1]
+            Assert-Equal 'converter-task,gpupdate,service-restart' (@($final['ladder'] | ForEach-Object { $_['step'] }) -join ',') ($case.Name + ': de ladder')
+            $afters = @($final['ladder'] | ForEach-Object { [double] $_['after'] })
+            $converterWindow = $afters[1] - $afters[0]
+            $gpWindow = $afters[2] - $afters[1]
+            $started = [datetime] $final['startedTime']
+            $ended = [datetime] $final['time']
+            $endWindow = ($ended - $started).TotalSeconds - $afters[2]
+            Assert-True ($converterWindow -ge 55 -and $converterWindow -le 75) ($case.Name + ': na converter-task ongeveer 60 seconden: ' + [int] $converterWindow)
+            Assert-True ($gpWindow -ge $case.GpMin -and $gpWindow -le $case.GpMax) ($case.Name + ': na gpupdate ' + $case.GpMin + ' tot ' + $case.GpMax + ' seconden: ' + [int] $gpWindow)
+            Assert-True ($endWindow -ge $case.EndMin -and $endWindow -le $case.EndMax) ($case.Name + ': na service-restart ' + $case.EndMin + ' tot ' + $case.EndMax + ' seconden: ' + [int] $endWindow)
+            Assert-Equal 'never' $final['state'] ($case.Name + ': niets hielp')
         }
         finally { Remove-AcceptanceWorld -World $world }
     }

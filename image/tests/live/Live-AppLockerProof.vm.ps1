@@ -147,7 +147,7 @@ Invoke-ImageTest -Name 'Live: het bewijs van de omzetting van AppLocker met de e
         Assert-Equal 'True' $facts['proofOk'] ('het bewijs slaagt: ' + $facts['proofCode'])
         Assert-True ($facts['proofCode'] -cmatch '\A(applied|repaired-(start-service|converter-task|service-restart|gpupdate))\z') ('de code van het bewijs: ' + $facts['proofCode'])
         Assert-Equal 'bestanden' $facts['proofVia'] ('de omzetting is gezien aan de omgezette bestanden (Appx, Exe, Msi en Script nieuwer dan het begin), niet aan een melding: ' + $facts['proofVia'])
-        Assert-True ([int] $facts['proofSeconds'] -lt 200) ('het bewijs is begrensd in tijd (25 seconden wachten, drie stappen van hoogstens 40 seconden): ' + $facts['proofSeconds'])
+        Assert-True ([int] $facts['proofSeconds'] -lt 200) ('het bewijs is begrensd in tijd (het gewone pad: 25 seconden wachten en de eerste stap van de ladder; de hele ladder duurt hoogstens ongeveer 5 minuten): ' + $facts['proofSeconds'])
         foreach ($step in $steps) { Assert-True ($step -match ' ok=(True|False) na [0-9]+ s: ') ('een stap heeft een uitkomst en een tijd: ' + $step) }
         Assert-True ($logLines.Count -ge 10) ('het logboek van de eerste start heeft de regels van het bewijs: ' + $logLines.Count)
         Assert-Equal 0 @($logLines | Where-Object { ([string] $_) -notmatch '\A[\x20-\x7e]+\z' }).Count 'het logboek is ASCII'
@@ -162,6 +162,7 @@ Invoke-ImageTest -Name 'Live: het bewijs van de omzetting van AppLocker met de e
         # dus een nieuwe omzetting na de herstart is hier geen eis en alleen een METING. Wel eisen we dat de bestanden van de eerste omzetting bewijs blijven (stillConverted) en dat de kanarie ze na de herstart als nieuw ziet
         # tegen het moment van zetten (artifactsState).
         Assert-Equal 'True' $facts['restartOk'] ('de herstelstap service-restart: ' + $facts['restartDetail'])
+        Assert-True ($facts['restartDetail'] -match '\Aherstart uitgevoerd: pid [0-9]+ -> [0-9]+; sc stop 0; sc start 0; taak ok; gpupdate 0') ('de herstart gaf een ander proces (proces-id voor en na) en de stap deed daarna de taak en gpupdate: ' + $facts['restartDetail'])
         Assert-Equal 'True' $facts['stillConverted'] 'na de herstart van de service zijn de bestanden van de eerste omzetting nog steeds bewijs (nieuwer dan het begin van stap 4)'
         Assert-Equal 'fresh' $facts['artifactsState'] ('de kanarie ziet de bestanden als nieuw tegen het moment van zetten (state\applocker.sha256): ' + $facts['artifactsDetail'])
         Assert-Equal 'True' $facts['policyCleared'] 'het beleid is leeggemaakt'

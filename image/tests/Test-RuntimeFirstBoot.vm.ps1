@@ -213,7 +213,7 @@ Invoke-ImageTest -Name 'first-boot: het plan leest alleen en wijzigt niets' -Act
         foreach ($step in '0\. Verweesde profielen', '1\. Entra-join', '2\. Profiel', '3\. Dienst WinRM', '3\. Dienst seclogon', '4\. Roept', '4b\. AppLocker-bewijs', '5\. Eigen controle', '6\. Schrijft') {
             Assert-True ($result.Text -match $step) "het plan noemt stap $step"
         }
-        Assert-True ($result.Text -match 'applocker-conversion-failed') 'het plan noemt de fout van het AppLocker-bewijs'
+        Assert-True ($result.Text -match 'applocker-service-failed' -and $result.Text -match 'pending-after-restart') 'het plan noemt de enige fatale fout van het AppLocker-bewijs en pending-after-restart'
         Assert-Equal 0 $environment.Clock.Proofs 'het plan roept het AppLocker-bewijs niet aan'
         Assert-True ($result.Text -match 'Nu gevonden: 0\.') 'het plan noemt hoeveel verweesde profielen er nu staan'
         Assert-Equal 'capture-cleanup False' (@($environment.Events | Where-Object { $_ -like 'capture-cleanup*' }) -join ',') 'het plan vraagt alleen een plan en verandert niets'
@@ -352,6 +352,10 @@ Invoke-ImageTest -Name 'first-boot: de hele volgorde slaagt, in de goede volgord
         Assert-Equal 'entra-join,profile,services,apply-profile,applocker-proof,self-check' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'stappen'
         Assert-True (@($state.steps | Where-Object { $_.status -ne 'success' }).Count -eq 0) 'alle stappen geslaagd'
         Assert-Equal 'applied' (@($state.steps | Where-Object { $_.name -eq 'applocker-proof' })[0]).code 'het bewijs van de omzetting van AppLocker: applied'
+        Assert-Equal 'proven' $state.appLockerProof.result 'appLockerProof: proven'
+        Assert-Equal 'applied|bestanden' ($state.appLockerProof.code + '|' + $state.appLockerProof.via) 'appLockerProof: code en via'
+        Assert-True ($null -eq $state.appLockerProof.convertedTime -and @($state.appLockerProof.steps).Count -eq 0) 'appLockerProof: zonder tijd van omzetting uit de nepwereld en zonder herstelstappen'
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json ([IO.File]::ReadAllText((Join-Path $environment.Root 'state\first-boot.json'))) -SchemaFile 'first-boot-state.schema.json').Count 'first-boot.json met appLockerProof volgens het schema'
         Assert-Equal 1 $environment.Clock.Proofs 'het bewijs is een keer gevraagd'
         Assert-True ($null -ne $environment.Seen.ProofSince -and ([datetime] $environment.Seen.ProofSince) -le $environment.Clock.Now -and ([datetime] $environment.Seen.ProofSince) -ge [datetime]::SpecifyKind([datetime] '2026-12-21T12:00:00', 'Utc')) 'het bewijs zoekt vanaf het begin van stap 4 (de eerste klokstand van die stap)'
         Assert-Equal 'pending-reboot' (@($state.steps | Where-Object { $_.name -eq 'self-check' })[0]).code 'de eigen controle meldt pending-reboot'
@@ -725,44 +729,78 @@ Invoke-ImageTest -Name 'first-boot: hervatten na een fout leest het vastgelegde 
     }
 }
 
-Invoke-ImageTest -Name 'first-boot: het AppLocker-bewijs (stap 4b) mislukt na de ladder: de eerste start mislukt, de eigen controle draait niet en de taak blijft aan' -Action {
-    $cases = @(
+Invoke-ImageTest -Name 'first-boot: het AppLocker-bewijs (stap 4b) blijft uit na de ladder: de eerste start slaagt met pending-after-restart (de kanarie en de registratiepoort beslissen); alleen een service die niet start, mislukt de eerste start' -Action {
+    # Niet bewezen is geen fout van de eerste start: appLockerProof pending-after-restart, de stap overgeslagen, de eigen controle gedraaid, pendingReboot met applocker-proof en de taak uitgezet.
+    $pendingCases = @(
         @{ Code = 'applocker-conversion-failed'; Expected = 'applocker-conversion-failed' },
-        @{ Code = 'applocker-service-failed'; Expected = 'applocker-service-failed' },
         @{ Code = 'Dit Is Geen Code'; Expected = 'applocker-proof-error' }
     )
-    foreach ($case in $cases) {
+    foreach ($case in $pendingCases) {
         $environment = New-FirstBootEnvironment
         try {
             $setup = New-FirstBootProviders -Environment $environment
             $proofCode = [string] $case.Code
-            $setup.Providers['AppLockerProof'] = { param($ProofSince) $environment.Clock.Proofs++; [pscustomobject]@{ Ok = $false; Code = $proofCode; Via = ''; Seconds = 200; Steps = @() } }.GetNewClosure()
+            $setup.Providers['AppLockerProof'] = { param($ProofSince) $environment.Clock.Proofs++; [pscustomobject]@{ Ok = $false; Code = $proofCode; Via = ''; Seconds = 255; Time = $null; Steps = @([pscustomobject]@{ Step = 'gpupdate'; Ok = $true; Detail = 'afsluitcode 0'; After = 31.4 }, [pscustomobject]@{ Step = 'service-restart'; Ok = $false; Detail = 'NIET uitgevoerd: pid 1960 gelijk; sc stop 1051'; After = 75.2 }) } }.GetNewClosure()
             $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
-            Assert-Equal 1 $result.Exit ('de eerste start mislukt bij ' + $case.Code)
+            Assert-Equal 0 $result.Exit ('de eerste start slaagt bij ' + $case.Code + ': ' + $result.Text)
             $state = Read-FirstBootState -Environment $environment
-            Assert-Equal 'failed' $state.result 'result failed'
-            Assert-Equal $case.Expected $state.failure ('de reden: ' + $case.Expected)
-            Assert-Equal 'entra-join,profile,services,apply-profile,applocker-proof' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de eigen controle is niet gedraaid'
+            Assert-Equal 'success' $state.result 'result success'
+            Assert-Equal 'entra-join,profile,services,apply-profile,applocker-proof,self-check' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'ook de eigen controle is gedraaid'
             $step = @($state.steps | Where-Object { $_.name -eq 'applocker-proof' })[0]
-            Assert-Equal ('failed|' + $case.Expected) ($step.status + '|' + $step.code) 'de stap is mislukt met de code'
-            Assert-Equal 0 $environment.Clock.Disables 'de taak blijft aan: een volgende start probeert het opnieuw'
-            Assert-True ($result.Text -match ('stap applocker-proof: ' + $case.Expected)) 'de uitvoer noemt stap en code'
-            Assert-True (([IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))) -match 'AppLocker-bewijs mislukt') 'het logboek noemt het'
+            Assert-Equal 'skipped|pending-after-restart' ($step.status + '|' + $step.code) 'de stap is overgeslagen met de code pending-after-restart'
+            Assert-True ($state.pendingReboot -eq $true) 'pendingReboot'
+            Assert-True (@($state.pending) -contains 'applocker-proof') 'pending noemt applocker-proof'
+            Assert-Equal 'pending-after-restart' $state.appLockerProof.result 'appLockerProof: pending-after-restart'
+            Assert-Equal $case.Expected $state.appLockerProof.code ('appLockerProof: de code ' + $case.Expected)
+            Assert-Equal 'gpupdate,service-restart' (@($state.appLockerProof.steps | ForEach-Object { $_.step }) -join ',') 'appLockerProof: de herstelstappen'
+            Assert-True ($state.appLockerProof.steps[1].ok -eq $false -and $state.appLockerProof.steps[1].detail.StartsWith('NIET uitgevoerd')) 'appLockerProof: een herstart die niet gebeurde staat als niet uitgevoerd'
+            Assert-Equal 31 $state.appLockerProof.steps[0].after 'appLockerProof: de tijd van de stap in seconden'
+            Assert-Equal 255 $state.appLockerProof.seconds 'appLockerProof: de duur'
+            Assert-True ($null -eq $state.appLockerProof.convertedTime) 'appLockerProof: geen tijd van omzetting zonder bewijs'
+            Assert-Equal 0 @(Test-JsonAgainstSchema -Json ([IO.File]::ReadAllText((Join-Path $environment.Root 'state\first-boot.json'))) -SchemaFile 'first-boot-state.schema.json').Count 'first-boot.json volgens het schema'
+            Assert-Equal 1 $environment.Clock.Disables 'de taak is uitgezet: de eerste start is geslaagd'
+            Assert-True ($result.Text -match 'appLockerProof pending-after-restart') 'de uitvoer zegt dat het bewijs nog moet komen'
+            $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))
+            Assert-True ($log -match '\[WARN\] .*AppLocker-omzetting niet bewezen \(' + [regex]::Escape($case.Expected) + '\)') 'het logboek noemt het als WARN'
         }
         finally {
             Remove-FirstBootEnvironment -Environment $environment
         }
     }
 
-    # Een haak die een fout gooit, is applocker-proof-error: de eerste start mislukt, er komt geen uitzondering.
+    # Een service die niet te starten is, blijft fataal.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $setup.Providers['AppLockerProof'] = { param($ProofSince) $environment.Clock.Proofs++; [pscustomobject]@{ Ok = $false; Code = 'applocker-service-failed'; Via = ''; Seconds = 200; Steps = @([pscustomobject]@{ Step = 'start-service'; Ok = $false; Detail = 'sc start 1058; dienst Stopped'; After = 3 }) } }.GetNewClosure()
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 1 $result.Exit 'de eerste start mislukt als de service niet start'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'failed' $state.result 'result failed'
+        Assert-Equal 'applocker-service-failed' $state.failure 'de reden'
+        Assert-Equal 'entra-join,profile,services,apply-profile,applocker-proof' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de eigen controle is niet gedraaid'
+        $step = @($state.steps | Where-Object { $_.name -eq 'applocker-proof' })[0]
+        Assert-Equal 'failed|applocker-service-failed' ($step.status + '|' + $step.code) 'de stap is mislukt met de code'
+        Assert-Equal 'pending-after-restart' $state.appLockerProof.result 'het record van het bewijs staat ook bij een mislukte eerste start'
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json ([IO.File]::ReadAllText((Join-Path $environment.Root 'state\first-boot.json'))) -SchemaFile 'first-boot-state.schema.json').Count 'first-boot.json volgens het schema'
+        Assert-Equal 0 $environment.Clock.Disables 'de taak blijft aan: een volgende start probeert het opnieuw'
+        Assert-True ($result.Text -match 'stap applocker-proof: applocker-service-failed') 'de uitvoer noemt stap en code'
+        Assert-True (([IO.File]::ReadAllText((Join-Path $environment.Root 'logs\first-boot.log'))) -match 'AppLocker-bewijs mislukt') 'het logboek noemt het'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Een haak die een fout gooit, is applocker-proof-error: geen uitzondering, de eerste start slaagt met pending-after-restart.
     $environment = New-FirstBootEnvironment
     try {
         $setup = New-FirstBootProviders -Environment $environment
         $setup.Providers['AppLockerProof'] = { param($ProofSince) throw 'logboek vergrendeld' }
         $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
-        Assert-Equal 1 $result.Exit 'afsluitcode 1'
+        Assert-Equal 0 $result.Exit 'afsluitcode 0'
         $state = Read-FirstBootState -Environment $environment
-        Assert-Equal 'applocker-proof-error' $state.failure 'de reden'
+        Assert-Equal 'applocker-proof-error' $state.appLockerProof.code 'de reden staat in het record'
+        Assert-Equal 'pending-after-restart' $state.appLockerProof.result 'pending-after-restart'
         Assert-True ($result.Text -notmatch 'logboek vergrendeld') 'de tekst van de fout staat niet in de uitvoer'
     }
     finally {
